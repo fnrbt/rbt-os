@@ -88,6 +88,11 @@ let rec private replaceHaltWith (cont: S.Term) (t: S.Term) : S.Term =
 let rec private attachLoopAfter (afterTerm: S.Term) (t: S.Term) : S.Term option =
     match t with
     | S.TLoop(body, None) -> Some(S.TLoop(body, Some afterTerm))
+    | S.TLoop(body, Some existingAfter) ->
+        // The loop already has an after - recurse into it to find a deeper loop
+        match attachLoopAfter afterTerm existingAfter with
+        | Some after' -> Some(S.TLoop(body, Some after'))
+        | None -> None
     | S.TSeq(stmts, inner) ->
         match attachLoopAfter afterTerm inner with
         | Some inner' -> Some(S.TSeq(stmts, inner'))

@@ -10,7 +10,7 @@ open System.Reflection
 [<assembly: System.Reflection.AssemblyCompanyAttribute("fsc")>]
 [<assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")>]
 [<assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")>]
-[<assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0")>]
+[<assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+49ca90fb4e0cc2cf408f5ad4d152ff9fc294225f")>]
 [<assembly: System.Reflection.AssemblyProductAttribute("fsc")>]
 [<assembly: System.Reflection.AssemblyTitleAttribute("fsc")>]
 [<assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")>]
