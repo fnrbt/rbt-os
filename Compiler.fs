@@ -111,6 +111,11 @@ let compileModule (backend: BI.IBackend) (linear: L.LExpr) : CompiledModule =
     funcs |> List.iteri (fun i f -> funcIds.[f.Name] <- i)
 
     let builtinIds = System.Collections.Generic.Dictionary<string, int>()
+    // Register known runtime builtins
+    builtinIds.["print_int_ln"] <- 0
+    builtinIds.["print_int"] <- 1
+    builtinIds.["print_str_ln"] <- 2
+    builtinIds.["print_str"] <- 3
     let typeDescs = ObjectLayout.TypeDescTable()
 
     // 3. Compile each function body

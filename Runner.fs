@@ -7,6 +7,48 @@ open Fsc.RtContext
 open Fsc.ObjectLayout
 
 // ============================================================================
+// Runtime builtin delegates (called from generated x64 code via builtin table)
+// ============================================================================
+
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type BuiltinDelegate = delegate of int64 -> int64
+
+let private printIntLn (n: int64) : int64 =
+    Console.WriteLine(n)
+    0L
+
+let private printInt (n: int64) : int64 =
+    Console.Write(n)
+    0L
+
+let private printStrLn (_n: int64) : int64 =
+    // TODO: implement string support (n is a heap pointer to a string object)
+    Console.WriteLine("<string>")
+    0L
+
+let private printStr (_n: int64) : int64 =
+    Console.Write("<string>")
+    0L
+
+// Keep delegate references alive to prevent GC collection
+let private builtinDelegates = [|
+    BuiltinDelegate(printIntLn)    // index 0: print_int_ln
+    BuiltinDelegate(printInt)      // index 1: print_int
+    BuiltinDelegate(printStrLn)    // index 2: print_str_ln
+    BuiltinDelegate(printStr)      // index 3: print_str
+|]
+
+let private setupBuiltinTable () : nativeint =
+    let numBuiltins = builtinDelegates.Length
+    let table = Marshal.AllocHGlobal(numBuiltins * 8)
+    for i in 0 .. numBuiltins - 1 do
+        let fptr = Marshal.GetFunctionPointerForDelegate(builtinDelegates.[i])
+        Marshal.WriteInt64(table + nativeint (i * 8), int64 fptr)
+    writeCtx64 CtxOff.BuiltinTableBase (int64 table)
+    writeCtx64 CtxOff.BuiltinTableCount (int64 numBuiltins)
+    table
+
+// ============================================================================
 // Executable memory (Linux mmap)
 // ============================================================================
 
@@ -55,8 +97,7 @@ let run (code: byte[]) (typeDescs: TypeDescTable) (stackMaps: RtGc.StackMapEntry
 
     writeCtx64 CtxOff.FuncTableBase 0L
     writeCtx64 CtxOff.FuncTableCount 0L
-    writeCtx64 CtxOff.BuiltinTableBase 0L
-    writeCtx64 CtxOff.BuiltinTableCount 0L
+    let builtinTable = setupBuiltinTable()
 
     let execSize = max 4096 ((code.Length + 4095) &&& ~~~4095)
     let execMem = allocExecutable execSize
@@ -71,6 +112,7 @@ let run (code: byte[]) (typeDescs: TypeDescTable) (stackMaps: RtGc.StackMapEntry
 
     munmap(execMem, unativeint execSize) |> ignore
     if typeDescs.Count > 0 then Marshal.FreeHGlobal(typeDescPtr)
+    Marshal.FreeHGlobal(builtinTable)
     (heap :> IDisposable).Dispose()
     result
 
@@ -113,8 +155,7 @@ let runModule (m: Compiler.CompiledModule) : int64 =
 
     writeCtx64 CtxOff.FuncTableBase (int64 funcTableMem)
     writeCtx64 CtxOff.FuncTableCount (int64 numFuncs)
-    writeCtx64 CtxOff.BuiltinTableBase 0L
-    writeCtx64 CtxOff.BuiltinTableCount 0L
+    let builtinTable = setupBuiltinTable()
 
     // Entry point is at offset 0 (main code)
     let entry = Marshal.GetDelegateForFunctionPointer<EntryDelegate>(execMem)
@@ -128,5 +169,6 @@ let runModule (m: Compiler.CompiledModule) : int64 =
     munmap(execMem, unativeint execSize) |> ignore
     if funcTableMem <> 0n then Marshal.FreeHGlobal(funcTableMem)
     if m.TypeDescs.Count > 0 then Marshal.FreeHGlobal(typeDescPtr)
+    Marshal.FreeHGlobal(builtinTable)
     (heap :> IDisposable).Dispose()
     result

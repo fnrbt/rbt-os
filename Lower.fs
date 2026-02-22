@@ -486,6 +486,77 @@ and private tryLowerOperatorWithArgTypes (v: FSharpMemberOrFunctionOrValue) (raw
         | _ -> None
     | _ -> None
 
+// ── Array comprehension desugaring ──
+// Recursively unwraps ToArray(CreateSequence(Delay(fun() -> Map(f, op_Range(lo,hi))))) :> IEnumerable
+and private tryDesugarArrayComp (gen: NameGen) (args: Expr list) : Expr option =
+    let rec unwrap expr =
+        match expr with
+        | Upcast(inner, _) -> unwrap inner
+        | Call(None, "CreateSequence", _, _, [inner]) -> unwrap inner
+        | Call(None, "Delay", _, _, [Lambda(_, _, body)]) -> unwrap body
+        | Call(None, "Map", _, _, [Lambda(iVar, iTy, body); Call(None, "op_Range", _, _, [lo; hi])]) ->
+            Some(iVar, iTy, body, lo, hi)
+        | _ -> None
+    match args with
+    | [arg] ->
+        match unwrap arg with
+        | Some(iVar, iTy, body, lo, hi) ->
+            Some(desugarArrayComprehension gen iVar iTy body lo hi)
+        | None -> None
+    | _ -> None
+
+and private desugarArrayComprehension (gen: NameGen) (iVar: string) (iTy: Ty) (body: Expr) (loExpr: Expr) (hiExpr: Expr) : Expr =
+    let loV = gen.Fresh("lo")
+    let hiV = gen.Fresh("hi")
+    let sizeV = gen.Fresh("arrSz")
+    let arrV = gen.Fresh("arr")
+    let idxV = gen.Fresh("idx")
+    let lo = Var(loV, TInt W32)
+    let hi = Var(hiV, TInt W32)
+    let idx = Var(idxV, TInt W32)
+    let arr = Var(arrV, TArray(TInt W32))
+    Let(loV, TInt W32, loExpr,
+    Let(hiV, TInt W32, hiExpr,
+    Let(sizeV, TInt W32, Op(IAdd W32, [Op(ISub W32, [hi; lo]); Lit(LInt 1L)]),
+    Let(arrV, TArray(TInt W32), Builtin("array_create", [Var(sizeV, TInt W32); Lit(LInt 0L)]),
+    Seq(
+        Let(idxV, TInt W32, lo,
+            Loop(If(Op(ICmp(W32, Le), [idx; hi]),
+                seqList [
+                    ArraySet(arr, Op(ISub W32, [idx; lo]), Let(iVar, iTy, idx, body))
+                    Set(idxV, Op(IAdd W32, [idx; Lit(LInt 1L)]))
+                    Continue 0
+                ],
+                Break(0, [])))),
+        arr)))))
+
+// ── printfn desugaring ──
+and private tryExtractFormatString (args: Expr list) : string option =
+    match args with
+    | [Upcast(NewObj(_, [Lit(LString fmt)]), _)] -> Some fmt
+    | [NewObj(_, [Lit(LString fmt)])] -> Some fmt
+    | _ -> None
+
+and private desugarPrintfn (gen: NameGen) (fmt: string) (withNewline: bool) : Expr =
+    let suffix = if withNewline then "_ln" else ""
+    // Parse format string to determine which builtin to use
+    match fmt with
+    | "%d" | "%i" ->
+        let arg = gen.Fresh("printArg")
+        Lambda(arg, TInt W32, Builtin("print_int" + suffix, [Var(arg, TInt W32)]))
+    | "%s" ->
+        let arg = gen.Fresh("printArg")
+        Lambda(arg, TString, Builtin("print_str" + suffix, [Var(arg, TString)]))
+    | s when not (s.Contains("%")) ->
+        // No format specifiers — just print the literal string
+        // printfn "hello" takes unit arg
+        let arg = gen.Fresh("_u")
+        Lambda(arg, TUnit, Builtin("print_str" + suffix, [Lit(LString s)]))
+    | _ ->
+        // Unsupported format — return unit function as fallback
+        let arg = gen.Fresh("_u")
+        Lambda(arg, TUnknown, Lit LUnit)
+
 and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FSharpMemberOrFunctionOrValue) (name: string) (loweredArgs: Expr list) (rawArgs: FSharpExpr list) (tyArgs: FSharpType list) (returnTy: Ty) : Expr =
     match name with
     | "op_PipeRight" ->
@@ -530,6 +601,32 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
         match loweredArgs, tyArgs with
         | [e], [targetTy] -> Downcast(e, lowerType targetTy)
         | _ -> Call(None, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── Array comprehension: [| for i in lo..hi -> body |] ──
+    // FCS desugars to: ToArray(CreateSequence(Delay(fun() -> Map(fun(i) -> body, op_Range(lo, hi))))) :> IEnumerable
+    | "ToArray" ->
+        match tryDesugarArrayComp gen loweredArgs with
+        | Some result -> result
+        | None ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── printfn / printf ──
+    // FCS desugars printfn "%d" to: PrintFormatLine(new PrintfFormat("%d") :> PrintfFormat)
+    // which returns a function (int -> unit). We replace with a Lambda calling a print builtin.
+    | "PrintFormatLine" ->
+        match tryExtractFormatString loweredArgs with
+        | Some fmt -> desugarPrintfn gen fmt true
+        | None ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+    | "PrintFormat" ->
+        match tryExtractFormatString loweredArgs with
+        | Some fmt -> desugarPrintfn gen fmt false
+        | None ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
     | _ ->
         let target = objOpt |> Option.map (lowerExpr gen)
         let typeArgsTy = tyArgs |> List.map lowerType
