@@ -23,7 +23,7 @@ let rec private hasControlFlow (e: L.Expr) : bool =
     | L.Return _ | L.Try _ | L.Throw _ | L.Rethrow -> true
     | L.Lit _ | L.Var _ | L.Null _ | L.EnvGet _ | L.DefaultValue _ -> false
     | L.Let(_, _, v, b) -> hasControlFlow v || hasControlFlow b
-    | L.LetRec(_, b) -> hasControlFlow b
+    | L.LetRec _ -> true
     | L.Set(_, v) -> hasControlFlow v
     | L.Lambda _ -> false
     | L.Seq(a, b) -> hasControlFlow a || hasControlFlow b
@@ -437,6 +437,35 @@ and convertTerm (e: L.Expr) : S.Term =
     | L.Rethrow -> S.TRethrow
 
     | L.LetType(_, _, body) -> convertTerm body
+
+    // Calls with control-flow arguments: extract CF args into let-bindings
+    | L.Call(target, name, typeArgs, returnTy, args) when args |> List.exists hasControlFlow ->
+        let mutable binds = []
+        let cleanArgs = args |> List.map (fun a ->
+            if hasControlFlow a then
+                let tmp = freshName "callArg"
+                binds <- (tmp, TUnknown, a) :: binds
+                L.Var(tmp, TUnknown)
+            else a)
+        let callExpr = L.Call(target, name, typeArgs, returnTy, cleanArgs)
+        let result = binds |> List.fold (fun body (n, ty, v) -> L.Let(n, ty, v, body)) callExpr
+        convertTerm result
+
+    | L.Apply(f, arg) when hasControlFlow f || hasControlFlow arg ->
+        let mutable binds = []
+        let f' = if hasControlFlow f then
+                    let tmp = freshName "applyF"
+                    binds <- (tmp, TUnknown, f) :: binds
+                    L.Var(tmp, TUnknown)
+                 else f
+        let arg' = if hasControlFlow arg then
+                     let tmp = freshName "applyA"
+                     binds <- (tmp, TUnknown, arg) :: binds
+                     L.Var(tmp, TUnknown)
+                   else arg
+        let applyExpr = L.Apply(f', arg')
+        let result = binds |> List.fold (fun body (n, ty, v) -> L.Let(n, ty, v, body)) applyExpr
+        convertTerm result
 
     // Everything else: convert to expr and wrap in THalt
     | _ ->

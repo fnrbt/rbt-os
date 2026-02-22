@@ -583,6 +583,25 @@ and private desugarPrintfn (gen: NameGen) (fmt: string) (withNewline: bool) : Ex
 // F# lists are DU: Empty(tag=0) | Cons(tag=1, head, tail)
 // We use the "FSharpList" type name for the union.
 
+and private desugarListAppend (gen: NameGen) (a: Expr) (b: Expr) : Expr =
+    let appN = gen.Fresh("listApp")
+    let aN = gen.Fresh("al")
+    let bN = gen.Fresh("bl")
+    let hdN = gen.Fresh("hd")
+    let tlN = gen.Fresh("tl")
+    LetRec(
+        [(appN, [(aN, TUnknown); (bN, TUnknown)], TUnknown,
+            If(UnionTest(Var(aN, TUnknown), 0),
+                Var(bN, TUnknown),
+                Let(hdN, TUnknown, UnionField(Var(aN, TUnknown), 1, 0),
+                Let(tlN, TUnknown, UnionField(Var(aN, TUnknown), 1, 1),
+                    Union("FSharpList", "Cons", 1,
+                        [Var(hdN, TUnknown);
+                         Call(None, appN, [], TUnknown, [Var(tlN, TUnknown); Var(bN, TUnknown)])])))))
+        ],
+        Call(None, appN, [], TUnknown, [a; b])
+    )
+
 and private desugarListMap (gen: NameGen) (f: Expr) (lst: Expr) : Expr =
     let mapN = gen.Fresh("listMap")
     let fN = gen.Fresh("mf")
@@ -704,6 +723,14 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
         match loweredArgs, tyArgs with
         | [e], [targetTy] -> Downcast(e, lowerType targetTy)
         | _ -> Call(None, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── List.append (a @ b) → recursive append ──
+    | "op_Append" | "Append" ->
+        match loweredArgs with
+        | [a; b] -> desugarListAppend gen a b
+        | _ ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
     // ── List.map f list → recursive map building new list ──
     | "Map" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
