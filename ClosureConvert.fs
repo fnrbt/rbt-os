@@ -274,9 +274,21 @@ let rec private convertExpr (state: ConvertState) (bound: Set<string>) (expr: L.
         L.MakeClosure(funcName, envExprs)
 
     | L.Apply(f, arg) ->
-        let f' = convertExpr state bound f
-        let arg' = convertExpr state bound arg
-        L.ClosureCall(f', [arg'])
+        // Collect chained Apply nodes: Apply(Apply(f, a), b) → (f, [a; b])
+        let rec collectApplyChain expr acc =
+            match expr with
+            | L.Apply(inner, a) -> collectApplyChain inner (a :: acc)
+            | _ -> (expr, acc)
+        let (target, allArgs) = collectApplyChain f [arg]
+        match target with
+        | L.Var(name, _) when state.LetRecNames.Contains(name) && not (state.ClosureNames.Contains(name)) ->
+            // Direct call to a LetRec-bound function (not closure-converted)
+            let args' = allArgs |> List.map (convertExpr state bound)
+            L.Call(None, name, [], TUnknown, args')
+        | _ ->
+            let f' = convertExpr state bound f
+            let arg' = convertExpr state bound arg
+            L.ClosureCall(f', [arg'])
 
     | L.Let(name, ty, value, body) ->
         let value' = convertExpr state bound value

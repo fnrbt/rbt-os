@@ -24,12 +24,12 @@ type FuncInfo = {
 let rec private extractFuncs (e: L.LExpr) : FuncInfo list * L.LExpr =
     match e with
     | L.LLetRec(defs, body) ->
-        let funcs = defs |> List.map (fun d ->
-            { Name = d.Name; Params = d.Params; Body = d.Body })
-        // Recursively extract from function bodies (nested LetRecs)
-        let nestedFuncs = defs |> List.collect (fun d ->
-            let (nested, _) = extractFuncs d.Body
-            nested)
+        // Extract from function bodies AND get rewritten bodies
+        let funcsWithRewritten = defs |> List.map (fun d ->
+            let (nested, rewrittenBody) = extractFuncs d.Body
+            ({ Name = d.Name; Params = d.Params; Body = rewrittenBody }, nested))
+        let funcs = funcsWithRewritten |> List.map fst
+        let nestedFuncs = funcsWithRewritten |> List.collect snd
         // Extract from the continuation body
         let (bodyFuncs, mainBody) = extractFuncs body
         (funcs @ nestedFuncs @ bodyFuncs, mainBody)
