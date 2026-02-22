@@ -50,6 +50,37 @@ let rec private hasControlFlow (e: L.Expr) : bool =
         hasControlFlow baseCall || overrides |> List.exists (fun (_, _, b) -> hasControlFlow b)
     | L.LetType(_, _, body) -> hasControlFlow body
 
+/// Replace TBreak(depth, []) with TBreak(depth, [expr]) in a Term,
+/// adjusting depth as we enter nested blocks/loops.
+let rec private replaceBreakAt (targetDepth: int) (expr: S.Expr) (t: S.Term) : S.Term =
+    match t with
+    | S.TBreak(d, []) when d = targetDepth -> S.TBreak(d, [expr])
+    | S.TSeq(ss, term) -> S.TSeq(ss, replaceBreakAt targetDepth expr term)
+    | S.TIf(c, t1, t2) -> S.TIf(c, replaceBreakAt targetDepth expr t1, replaceBreakAt targetDepth expr t2)
+    | S.TBlock body -> S.TBlock(replaceBreakAt (targetDepth + 1) expr body)
+    | S.TLoop(body, after) -> S.TLoop(replaceBreakAt (targetDepth + 1) expr body, after)
+    | S.TLetRec(defs, body) -> S.TLetRec(defs, replaceBreakAt targetDepth expr body)
+    | S.TTry(body, catch, finally_) ->
+        let body' = replaceBreakAt targetDepth expr body
+        let catch' = catch |> Option.map (fun (v, ty, b) -> (v, ty, replaceBreakAt targetDepth expr b))
+        S.TTry(body', catch', finally_)
+    | _ -> t
+
+/// Find the tail-position TLoop(body, None) in an STX term and attach afterTerm.
+/// Returns Some if a loop was found and modified, None otherwise.
+let rec private attachLoopAfter (afterTerm: S.Term) (t: S.Term) : S.Term option =
+    match t with
+    | S.TLoop(body, None) -> Some(S.TLoop(body, Some afterTerm))
+    | S.TSeq(stmts, inner) ->
+        match attachLoopAfter afterTerm inner with
+        | Some inner' -> Some(S.TSeq(stmts, inner'))
+        | None -> None
+    | S.TIf(c, t1, t2) ->
+        match attachLoopAfter afterTerm t1, attachLoopAfter afterTerm t2 with
+        | Some t1', Some t2' -> Some(S.TIf(c, t1', t2'))
+        | _ -> None
+    | _ -> None
+
 /// Replace all THalt(v) in a Term with cont(v)
 let rec replaceHalt (cont: S.Expr -> S.Term) (t: S.Term) : S.Term =
     match t with
@@ -57,7 +88,9 @@ let rec replaceHalt (cont: S.Expr -> S.Term) (t: S.Term) : S.Term =
     | S.TSeq(stmts, term) -> S.TSeq(stmts, replaceHalt cont term)
     | S.TIf(c, t1, t2) -> S.TIf(c, replaceHalt cont t1, replaceHalt cont t2)
     | S.TBlock body -> S.TBlock(replaceHalt cont body)
-    | S.TLoop body -> S.TLoop(replaceHalt cont body)
+    | S.TLoop(body, after) ->
+        let after' = after |> Option.map (replaceHalt cont)
+        S.TLoop(replaceHalt cont body, after')
     | S.TLetRec(defs, body) -> S.TLetRec(defs, replaceHalt cont body)
     | S.TTry(body, catch, finally_) ->
         let body' = replaceHalt cont body
@@ -304,7 +337,7 @@ and convertTerm (e: L.Expr) : S.Term =
         S.TBlock(convertTerm body)
 
     | L.Loop body ->
-        S.TLoop(convertTerm body)
+        S.TLoop(convertTerm body, None)
 
     | L.Break(d, vs) ->
         if vs |> List.exists hasControlFlow then
@@ -339,7 +372,11 @@ and convertTerm (e: L.Expr) : S.Term =
     | L.Seq(a, b) ->
         if hasControlFlow a then
             let aTerm = convertTerm a
-            replaceHalt (fun _ -> convertTerm b) aTerm
+            let bTerm = convertTerm b
+            // Try to attach b as the loop's "after" continuation
+            match attachLoopAfter bTerm aTerm with
+            | Some result -> result
+            | None -> replaceHalt (fun _ -> bTerm) aTerm
         else
             let sa = stmtsOf a
             wrapStmts sa (convertTerm b)

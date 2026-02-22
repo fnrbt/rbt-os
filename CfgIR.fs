@@ -139,9 +139,9 @@ let buildCFG (term: S.Term) : CfgGraph =
             // If no one jumps to breakTargetId it'll be an empty unreachable block;
             // emit it anyway so the graph is consistent
             if not (builder.GetBlocks() |> List.exists (fun b -> b.Id = breakTargetId)) then
-                builder.AddBlock(breakTargetId, [], THalt(ALit LIR.LUnit))
+                builder.AddBlock(breakTargetId, [], THalt(AVar resultVar))
 
-        | S.TLoop body ->
+        | S.TLoop(body, after) ->
             let loopHeadId = builder.FreshId()
             let breakTargetId = builder.FreshId()
             let resultVar = sprintf "__loop_%d" blockId
@@ -150,9 +150,11 @@ let buildCFG (term: S.Term) : CfgGraph =
             // Build loop body starting at loopHeadId
             let frame = LoopFrame(loopHeadId, breakTargetId, resultVar)
             build loopHeadId [] (frame :: ctrlStack) body
-            // Emit break target if not already emitted
+            // Emit break target: either the "after" continuation or halt
             if not (builder.GetBlocks() |> List.exists (fun b -> b.Id = breakTargetId)) then
-                builder.AddBlock(breakTargetId, [], THalt(ALit LIR.LUnit))
+                match after with
+                | Some afterTerm -> build breakTargetId [] ctrlStack afterTerm
+                | None -> builder.AddBlock(breakTargetId, [], THalt(AVar resultVar))
 
         | S.TBreak(depth, vs) ->
             let frame = ctrlStack |> List.item depth
@@ -161,7 +163,7 @@ let buildCFG (term: S.Term) : CfgGraph =
                 let extraStmts =
                     match vs with
                     | [v] -> [S.SLet(resultVar, TUnknown, v)]
-                    | _ -> []
+                    | _ -> [S.SLet(resultVar, TUnit, S.ELit LIR.LUnit)]
                 builder.AddBlock(blockId, stmts @ extraStmts, TGoto breakTarget)
 
         | S.TContinue depth ->

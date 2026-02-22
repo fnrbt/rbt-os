@@ -34,7 +34,7 @@ let private phiArgsForEdge (ssaBlocks: Map<BlockId, SSABlock>) (fromBlock: Block
         block.Phis |> List.map (fun phi ->
             match Map.tryFind fromBlock phi.Args with
             | Some atom -> atomToValue atom
-            | None -> C.VVar phi.Var)
+            | None -> C.VLit(LIR.LInt 0L))
 
 /// Detect if a block is a loop header (has a back-edge predecessor)
 let private isLoopHeader (blockId: BlockId) (domInfo: DomInfo) (ssaBlocks: Map<BlockId, SSABlock>) : bool =

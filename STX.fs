@@ -44,7 +44,7 @@ type Term =
     | TSeq of Stmt list * Term
     | TIf of Expr * Term * Term
     | TBlock of Term
-    | TLoop of Term
+    | TLoop of body:Term * after:Term option
     | TBreak of depth:int * Expr list
     | TContinue of depth:int
     | TReturn of Expr list
@@ -132,8 +132,11 @@ let rec prettyTerm (t: Term) : string =
         sprintf "if %s then\n  %s\nelse\n  %s" (prettyExpr c) (indent (prettyTerm t)) (indent (prettyTerm e))
     | TBlock body ->
         sprintf "block {\n  %s\n}" (indent (prettyTerm body))
-    | TLoop body ->
-        sprintf "loop {\n  %s\n}" (indent (prettyTerm body))
+    | TLoop(body, after) ->
+        let loopStr = sprintf "loop {\n  %s\n}" (indent (prettyTerm body))
+        match after with
+        | Some a -> sprintf "%s;\n%s" loopStr (prettyTerm a)
+        | None -> loopStr
     | TBreak(d, vs) ->
         if vs.IsEmpty then sprintf "break %d" d
         else sprintf "break %d (%s)" d (vs |> List.map prettyExpr |> String.concat ", ")

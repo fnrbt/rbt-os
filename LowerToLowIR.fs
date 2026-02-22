@@ -15,8 +15,8 @@ type private LowerState() =
     let mutable nextVReg = 0
     let vars = System.Collections.Generic.Dictionary<string, Low.VReg>()
 
-    /// Track current loop continuation for loop detection
-    let mutable currentLoopCont : (string * string list * Low.VReg list) option = None
+    /// Stack of active loop continuations (innermost first) for nested loops
+    let mutable loopContStack : (string * string list * Low.VReg list) list = []
 
     /// Pending one-shot continuations that should be inlined at AppCont sites
     let pendingConts = System.Collections.Generic.Dictionary<string, string list * L.LExpr>()
@@ -40,7 +40,9 @@ type private LowerState() =
     member _.SetVar(name: string, r: Low.VReg) =
         vars.[name] <- r
 
-    member _.LoopCont with get() = currentLoopCont and set(v) = currentLoopCont <- v
+    member _.PushLoop(k, parms, vregs) = loopContStack <- (k, parms, vregs) :: loopContStack
+    member _.PopLoop() = loopContStack <- loopContStack.Tail
+    member _.FindLoop(name) = loopContStack |> List.tryFind (fun (k, _, _) -> k = name)
 
     member _.AddPendingCont(name, parms, body) = pendingConts.[name] <- (parms, body)
     member _.RemovePendingCont(name) = pendingConts.Remove(name) |> ignore
@@ -85,6 +87,43 @@ let rec private hasLoopBack (k: string) (e: L.LExpr) : bool =
     | L.LLetRec(_, body) -> hasLoopBack k body
     | L.LLetTry(body, _, _, inExpr) -> hasLoopBack k body || hasLoopBack k inExpr
     | _ -> false
+
+/// Check if an expression ends with AppCont(k, ...) after prefix LLetVal/LLetPrim bindings
+let rec private trailingAppContTo (k: string) (e: L.LExpr) : bool =
+    match e with
+    | L.LAppCont(name, _) -> name = k
+    | L.LLetVal(_, _, body) | L.LLetPrim(_, _, _, body)
+    | L.LLetDup(_, _, _, body) | L.LDrop(_, body) ->
+        trailingAppContTo k body
+    | _ -> false
+
+/// Lower prefix bindings in the loop init region, then at the trailing AppCont,
+/// initialize loop param VRegs and splice in the loop body (Label + lowered kCbody).
+let rec private lowerLoopInit (st: LowerState) (paramVregs: Low.VReg list) (loopBody: Low.Expr) (e: L.LExpr) : Low.Expr =
+    match e with
+    | L.LAppCont(_, initArgs) ->
+        let argAtoms = initArgs |> List.map (atomOf st)
+        let rec wrap vs atoms inner =
+            match vs, atoms with
+            | [], [] -> inner
+            | v :: vrest, a :: arest -> Low.LetAtom(v, a, wrap vrest arest inner)
+            | _ -> failwith "Mismatched"
+        wrap paramVregs argAtoms loopBody
+    | L.LLetVal(var, value, body) ->
+        let r = st.Bind(var)
+        Low.LetAtom(r, atomOf st value, lowerLoopInit st paramVregs loopBody body)
+    | L.LLetPrim(var, op, args, body) ->
+        let r = st.Bind(var)
+        Low.LetPrim(r, op, atomsOf st args, lowerLoopInit st paramVregs loopBody body)
+    | L.LLetDup(v1, v2, src, body) ->
+        let srcAtom = atomOf st src
+        let r1 = st.Bind(v1)
+        let r2 = st.Bind(v2)
+        Low.LetAtom(r1, srcAtom,
+            Low.LetAtom(r2, Low.Vreg r1, lowerLoopInit st paramVregs loopBody body))
+    | L.LDrop(_, body) ->
+        lowerLoopInit st paramVregs loopBody body
+    | _ -> failwithf "Unexpected node in loop init: %A" e
 
 /// Bind continuation parameters from arguments, return the lowered continuation body
 let private bindParamsAndLower (st: LowerState) (go: L.LExpr -> Low.Expr) (parms: string list) (args: L.LValue list) (body: L.LExpr) : Low.Expr =
@@ -181,24 +220,16 @@ let rec private lowerWithCont (st: LowerState) (go: L.LExpr -> Low.Expr) (contNa
 
     | L.LLetCont(k, kParams, kCbody, kBody) ->
         // Nested LetCont while tracking outer continuation
-        match kBody, hasLoopBack k kCbody with
-        | L.LAppCont(kname, initArgs), true when kname = k ->
-            // Loop
+        if trailingAppContTo k kBody && hasLoopBack k kCbody then
+            // Loop pattern (possibly with prefix bindings before AppCont)
             let paramVregs = kParams |> List.map (fun p -> st.Bind(p))
-            let savedLoop = st.LoopCont
-            st.LoopCont <- Some(k, kParams, paramVregs)
-            let argAtoms = initArgs |> List.map (atomOf st)
+            st.PushLoop(k, kParams, paramVregs)
             let loopLabel = sprintf "loop_%s" k
             let loopBody = Low.Label(loopLabel, lowerWithCont st go contName contParams contBody kCbody)
-            let rec wrap vs atoms inner =
-                match vs, atoms with
-                | [], [] -> inner
-                | v :: vrest, a :: arest -> Low.LetAtom(v, a, wrap vrest arest inner)
-                | _ -> failwith "Mismatched"
-            let result = wrap paramVregs argAtoms loopBody
-            st.LoopCont <- savedLoop
+            let result = lowerLoopInit st paramVregs loopBody kBody
+            st.PopLoop()
             result
-        | _ ->
+        else
             // Not a loop — track as pending and inline
             st.AddPendingCont(k, kParams, kCbody)
             let result = lowerWithCont st go contName contParams contBody kBody
@@ -290,9 +321,9 @@ let rec private lower (st: LowerState) (e: L.LExpr) : Low.Expr =
         | Some(parms, body) ->
             bindParamsAndLower st (lower st) parms args body
         | None ->
-            // Check loop continuation
-            match st.LoopCont with
-            | Some(loopK, loopParams, loopVregs) when name = loopK ->
+            // Check loop continuation stack (supports nested loops)
+            match st.FindLoop(name) with
+            | Some(_, _, loopVregs) ->
                 let argAtoms = args |> List.map (atomOf st)
                 let loopLabel = sprintf "loop_%s" name
                 let rec wrap vs atoms inner =
@@ -301,30 +332,21 @@ let rec private lower (st: LowerState) (e: L.LExpr) : Low.Expr =
                     | v :: vrest, a :: arest -> Low.LetAtom(v, a, wrap vrest arest inner)
                     | _ -> failwith "Mismatched"
                 wrap loopVregs argAtoms (Low.Goto loopLabel)
-            | _ ->
+            | None ->
                 failwithf "Unexpected AppCont to %s (not inlined or loop)" name
 
     | L.LLetCont(k, kParams, kCbody, kBody) ->
-        // Check if this is a loop: body starts with AppCont(k, ...) and cbody loops back
-        match kBody, hasLoopBack k kCbody with
-        | L.LAppCont(kname, initArgs), true when kname = k ->
-            // Loop pattern: allocate VRegs for params, init, label, lower body
+        // Check if this is a loop: body ends with AppCont(k, ...) and cbody loops back
+        if trailingAppContTo k kBody && hasLoopBack k kCbody then
+            // Loop pattern (possibly with prefix bindings before AppCont)
             let paramVregs = kParams |> List.map (fun p -> st.Bind(p))
-            let savedLoop = st.LoopCont
-            st.LoopCont <- Some(k, kParams, paramVregs)
-            let argAtoms = initArgs |> List.map (atomOf st)
+            st.PushLoop(k, kParams, paramVregs)
             let loopLabel = sprintf "loop_%s" k
             let loopBody = Low.Label(loopLabel, lower st kCbody)
-            let rec wrap vs atoms inner =
-                match vs, atoms with
-                | [], [] -> inner
-                | v :: vrest, a :: arest -> Low.LetAtom(v, a, wrap vrest arest inner)
-                | _ -> failwith "Mismatched"
-            let result = wrap paramVregs argAtoms loopBody
-            st.LoopCont <- savedLoop
+            let result = lowerLoopInit st paramVregs loopBody kBody
+            st.PopLoop()
             result
-
-        | _ ->
+        else
             // Not a loop: register as pending continuation and inline at AppCont sites
             st.AddPendingCont(k, kParams, kCbody)
             let result = lowerWithCont st (lower st) k kParams kCbody kBody

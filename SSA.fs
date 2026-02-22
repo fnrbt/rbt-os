@@ -196,7 +196,10 @@ let constructSSA (cfg: CfgGraph) (domInfo: DomInfo) : Map<BlockId, SSABlock> =
             | None -> ()
             | Some succPhis ->
                 for phi in succPhis do
-                    let atom = renameAtom stacks (AVar phi.Var)
+                    let atom =
+                        match Map.tryFind phi.Var stacks with
+                        | Some (top :: _) -> AVar top
+                        | _ -> ALit (LIR.LInt 0L)  // variable not defined on this edge
                     phi.Args <- Map.add blockId atom phi.Args
 
         // 5. Save SSA block
