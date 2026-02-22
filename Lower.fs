@@ -1045,6 +1045,37 @@ and private desugarListIter (gen: NameGen) (f: Expr) (lst: Expr) : Expr =
         Call(None, iterN, [], TUnknown, [f; lst])
     )
 
+// ── List → Array conversion ──
+
+and private desugarListToArray (gen: NameGen) (lst: Expr) : Expr =
+    // 1. Count list length
+    // 2. Create array
+    // 3. Fill from list
+    let lstV = gen.Fresh("la_lst")
+    let lenV = gen.Fresh("la_len")
+    let arrV = gen.Fresh("la_arr")
+    let iV = gen.Fresh("la_i")
+    let curV = gen.Fresh("la_cur")
+    let lstR = Var(lstV, TUnknown)
+    let lenR = Var(lenV, TInt W32)
+    let arrR = Var(arrV, TArray TUnknown)
+    let idxR = Var(iV, TInt W32)
+    let curR = Var(curV, TUnknown)
+    Let(lstV, TUnknown, lst,
+    Let(lenV, TInt W32, desugarListLength gen lstR,
+    Let(arrV, TArray TUnknown, Builtin("array_create", [lenR; Lit(LInt 0L)]),
+    Let(iV, TInt W32, Lit(LInt 0L),
+    Let(curV, TUnknown, lstR,
+    Seq(
+        whileLoop
+            (Op(ICmp(W32, Lt), [idxR; lenR]))
+            (seqList [
+                ArraySet(arrR, idxR, UnionField(curR, 1, 0))
+                Set(curV, UnionField(curR, 1, 1))
+                Set(iV, Op(IAdd W32, [idxR; Lit(LInt 1L)]))
+            ]),
+        arrR))))))
+
 // ── Array operation desugaring ──
 
 and private desugarArrayMap (gen: NameGen) (f: Expr) (arr: Expr) : Expr =
@@ -1396,8 +1427,12 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
         match tryDesugarArrayComp gen loweredArgs with
         | Some result -> result
         | None ->
-            let target = objOpt |> Option.map (lowerExpr gen)
-            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+            // Fallback: convert list to array
+            match loweredArgs with
+            | [lst] -> desugarListToArray gen lst
+            | _ ->
+                let target = objOpt |> Option.map (lowerExpr gen)
+                Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
     // ── printfn / printf ──
     // FCS desugars printfn "%d" to: PrintFormatLine(new PrintfFormat("%d") :> PrintfFormat)
