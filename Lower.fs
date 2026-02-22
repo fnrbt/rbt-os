@@ -241,6 +241,9 @@ let private tryLowerOperator (v: FSharpMemberOrFunctionOrValue) (args: Expr list
     | ("InvalidArg" | "invalidArg"), [_paramName; msg] -> Some(Throw(msg))
     | ("DefaultOf" | "Unchecked.DefaultOf"), _ -> Some(Lit(LInt 0L))
     | "Reraise", _ -> Some(Throw(Lit(LInt 0L)))
+    // List constructors (FCS sometimes represents list literals as op calls)
+    | "op_ColonColon", [h; t] -> Some(Union("FSharpList", "Cons", 1, [h; t]))
+    | ("op_Nil" | "Empty"), [] -> Some(Union("FSharpList", "Empty", 0, []))
     // Ref cells
     | "Ref", [a] -> Some(Record("FSharpRef", [("contents", a)]))
     | ("op_Dereference" | "Dereference"), [a] -> Some(RecordGet(a, "contents"))
@@ -507,6 +510,12 @@ and private lowerCall (gen: NameGen) (objOpt: FSharpExpr option) (m: FSharpMembe
     match m.CompiledName with
     | "DefaultOf" -> Lit(LInt 0L)
     | "Reraise" -> Throw(Lit(LInt 0L))
+    | "get_Empty" | "op_Nil" ->
+        // Empty list constructor
+        Union("FSharpList", "Empty", 0, [])
+    | "get_None" ->
+        // Option.None
+        Union("Option", "None", 0, [])
     | _ ->
 
     // Module-level value access: zero-arg call to a module value → Var
