@@ -125,7 +125,6 @@ let compileModule (backend: BI.IBackend) (linear: L.LExpr) : CompiledModule =
     let mainLow = Fsc.LowerToLowIR.lowerExpr mainExpr
     let (mainCode, mainStackMaps) =
         CodeGen.compileFunction backend "main" mainLow [] funcIds builtinIds typeDescs true
-
     // 5. Layout: [main_code][func0_code][func1_code]...
     let mainOffset = 0
     let mutable currentOffset = mainCode.Length

@@ -66,6 +66,23 @@ let rec private replaceBreakAt (targetDepth: int) (expr: S.Expr) (t: S.Term) : S
         S.TTry(body', catch', finally_)
     | _ -> t
 
+/// Replace THalt with a fixed continuation term
+let rec private replaceHaltWith (cont: S.Term) (t: S.Term) : S.Term =
+    match t with
+    | S.THalt _ -> cont
+    | S.TSeq(stmts, term) -> S.TSeq(stmts, replaceHaltWith cont term)
+    | S.TIf(c, t1, t2) -> S.TIf(c, replaceHaltWith cont t1, replaceHaltWith cont t2)
+    | S.TBlock body -> S.TBlock(replaceHaltWith cont body)
+    | S.TLoop(body, after) ->
+        let after' = after |> Option.map (replaceHaltWith cont)
+        S.TLoop(replaceHaltWith cont body, after')
+    | S.TLetRec(defs, body) -> S.TLetRec(defs, replaceHaltWith cont body)
+    | S.TTry(body, catch, finally_) ->
+        let body' = replaceHaltWith cont body
+        let catch' = catch |> Option.map (fun (v, ty, b) -> (v, ty, replaceHaltWith cont b))
+        S.TTry(body', catch', finally_)
+    | S.TBreak _ | S.TContinue _ | S.TReturn _ | S.TThrow _ | S.TRethrow -> t
+
 /// Find the tail-position TLoop(body, None) in an STX term and attach afterTerm.
 /// Returns Some if a loop was found and modified, None otherwise.
 let rec private attachLoopAfter (afterTerm: S.Term) (t: S.Term) : S.Term option =
@@ -76,9 +93,13 @@ let rec private attachLoopAfter (afterTerm: S.Term) (t: S.Term) : S.Term option 
         | Some inner' -> Some(S.TSeq(stmts, inner'))
         | None -> None
     | S.TIf(c, t1, t2) ->
-        match attachLoopAfter afterTerm t1, attachLoopAfter afterTerm t2 with
+        let r1 = attachLoopAfter afterTerm t1
+        let r2 = attachLoopAfter afterTerm t2
+        match r1, r2 with
         | Some t1', Some t2' -> Some(S.TIf(c, t1', t2'))
-        | _ -> None
+        | Some t1', None -> Some(S.TIf(c, t1', replaceHaltWith afterTerm t2))
+        | None, Some t2' -> Some(S.TIf(c, replaceHaltWith afterTerm t1, t2'))
+        | None, None -> None
     | _ -> None
 
 /// Replace all THalt(v) in a Term with cont(v)

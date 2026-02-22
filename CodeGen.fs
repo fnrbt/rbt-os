@@ -31,6 +31,7 @@ type AllocCtx = {
     FuncIds: System.Collections.Generic.Dictionary<string, int>
     BuiltinIds: System.Collections.Generic.Dictionary<string, int>
     EnvVreg: Low.VReg option
+    LabelLocs: System.Collections.Generic.Dictionary<string, System.Collections.Generic.Dictionary<Low.VReg, Location>>
 }
 
 // ============================================================================
@@ -67,13 +68,15 @@ let rec private countUses (counts: System.Collections.Generic.Dictionary<Low.VRe
     | Low.Return a -> countAtomUse counts a
     | Low.Label(_, body) ->
         // Loop body: multiply use counts by a large factor so VRegs defined
-        // outside the loop are never freed during a single iteration
+        // outside the loop are never freed during a single iteration.
+        // Cap at 1 billion to avoid int32 overflow with deeply nested loops.
         let loopCounts = System.Collections.Generic.Dictionary<Low.VReg, int>()
         countUses loopCounts body
         for kvp in loopCounts do
+            let scaled = min (int64 kvp.Value * 1000L) 1_000_000_000L |> int
             match counts.TryGetValue(kvp.Key) with
-            | true, n -> counts.[kvp.Key] <- n + kvp.Value * 1000
-            | _ -> counts.[kvp.Key] <- kvp.Value * 1000
+            | true, n -> counts.[kvp.Key] <- n + scaled
+            | _ -> counts.[kvp.Key] <- scaled
     | Low.Goto _ -> ()
     | Low.MultiLabel blocks -> blocks |> List.iter (fun (_, _, body) -> countUses counts body)
     | Low.LetTry(body, _, inExpr) -> countUses counts body; countUses counts inExpr
@@ -101,6 +104,7 @@ let private mkCtx (e: Low.Expr) (funcIds: System.Collections.Generic.Dictionary<
         FuncIds = funcIds
         BuiltinIds = builtinIds
         EnvVreg = envVreg
+        LabelLocs = System.Collections.Generic.Dictionary()
     }
 
 let private allocate (ctx: AllocCtx) (vr: Low.VReg) : Location =
@@ -680,6 +684,53 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                         SA.Instr(movMemDisp32Reg Reg.RCX (8 + idx * 8) Reg.RDX)
                         SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)
                     ]
+                | "array_create" ->
+                    // array_create(size, initVal): allocate array, fill with initVal
+                    let sizeAtom = args.[0]
+                    let initAtom = args.[1]
+                    let numElems =
+                        match sizeAtom with
+                        | Low.Lit(Fsc.LIR.LInt n) -> int n
+                        | _ -> failwith "array_create: dynamic size not yet supported"
+                    let slotCount = 1 + numElems
+                    let totalSize = 8 + slotCount * 8
+                    let pointerSlots = Array.create slotCount false
+                    let typeId = ctx.TypeDescs.Register(pointerSlots)
+                    let headerImm = encodeHeader ObjKind.Array 0 slotCount typeId
+                    let loadInit = loadAtom ctx initAtom
+                    freeAtoms ctx args
+                    let fillLabel = freshLabel "fill"
+                    let fillBody = freshLabel "fillb"
+                    let fillDone = freshLabel "filld"
+                    SA.seqList [
+                        loadInit
+                        SA.Instr(X64.push Reg.RAX)  // save initVal across alloc
+                        genBumpAlloc ctx totalSize headerImm (fun () ->
+                            SA.seqList [
+                                // Write length to [RCX + 8]
+                                SA.Instr(X64.movImm64 Reg.RAX (uint64 numElems))
+                                SA.Instr(movMemDisp32Reg Reg.RCX 8 Reg.RAX)
+                                // Fill loop: RDI = ptr, RSI = end, RDX = initVal
+                                SA.Instr(X64.pop Reg.RDX) // initVal
+                                SA.Instr(X64.movRegReg Reg.RDI Reg.RCX)
+                                SA.Instr(X64.addImm32 Reg.RDI 16) // start of elements
+                                SA.Instr(X64.movRegReg Reg.RSI Reg.RCX)
+                                SA.Instr(X64.addImm32 Reg.RSI (16 + numElems * 8)) // end
+                                SA.LabelBlock [
+                                    (fillLabel, SA.seqList [
+                                        SA.Instr(X64.cmpRegReg Reg.RDI Reg.RSI)
+                                        SA.Br(BI.CBelow(Reg.RDI, Reg.RSI), fillBody, fillDone)
+                                    ])
+                                    (fillBody, SA.seqList [
+                                        SA.Instr(movMemReg Reg.RDI Reg.RDX)
+                                        SA.Instr(X64.addImm32 Reg.RDI 8)
+                                        SA.Goto fillLabel
+                                    ])
+                                    (fillDone, SA.Nil)
+                                ]
+                            ])
+                        SA.Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                    ]
                 | "array_get" ->
                     // array_get(arr, idx): result = [arr + 16 + idx*8]
                     // Use push/pop to avoid register conflicts
@@ -771,10 +822,37 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
         SA.seqList [load; genReturnEpilogue]
 
     | Low.Label(name, body) ->
+        // Save VReg→Location mapping so Goto can reconcile
+        ctx.LabelLocs.[name] <- System.Collections.Generic.Dictionary<Low.VReg, Location>(ctx.VRegLoc)
         SA.LabelBlock [(name, gen ctx body)]
 
     | Low.Goto name ->
-        SA.Goto name
+        // Emit moves to put VRegs into the locations the label expects
+        let moves =
+            match ctx.LabelLocs.TryGetValue(name) with
+            | true, targetLocs ->
+                let moveInstrs = ResizeArray()
+                for kvp in targetLocs do
+                    let vr = kvp.Key
+                    let targetLoc = kvp.Value
+                    match ctx.VRegLoc.TryGetValue(vr) with
+                    | true, currentLoc when currentLoc <> targetLoc ->
+                        let loadInstr =
+                            match currentLoc with
+                            | InReg r -> SA.Instr(X64.movRegReg Reg.RAX r)
+                            | OnStack off -> SA.Instr(movRegMemDisp32 Reg.RAX Reg.RBP off)
+                        let storeInstr =
+                            match targetLoc with
+                            | InReg r -> SA.Instr(X64.movRegReg r Reg.RAX)
+                            | OnStack off -> SA.Instr(movMemDisp32Reg Reg.RBP off Reg.RAX)
+                        moveInstrs.Add(loadInstr)
+                        moveInstrs.Add(storeInstr)
+                    | _ -> ()
+                if moveInstrs.Count > 0 then
+                    SA.seqList (List.ofSeq moveInstrs)
+                else SA.Nil
+            | _ -> SA.Nil
+        SA.seqList [moves; SA.Goto name]
 
     | Low.MultiLabel blocks ->
         let items = blocks |> List.map (fun (name, _parms, body) ->

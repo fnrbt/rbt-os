@@ -118,6 +118,9 @@ let rec lower (env: TypeEnv) (expr: H.Expr) : L.Expr =
         | "GetArray", None, [a; i] -> L.ArrayGet(lower env a, lower env i)
         | "SetArray", None, [a; i; v] -> L.ArraySet(lower env a, lower env i, lower env v)
         | "GetLength", None, [a] -> L.Field(lower env a, 0)  // array length is slot 0
+        // Array.create / Array.zeroCreate / Array.init
+        | "Create", None, [size; initVal] -> L.Builtin("array_create", [lower env size; lower env initVal])
+        | "ZeroCreate", None, [size] -> L.Builtin("array_create", [lower env size; L.Lit(L.LInt 0)])
         | _ ->
             L.Call(target |> Option.map (lower env), name, typeArgs, returnTy, args |> List.map (lower env))
     | H.Apply(f, arg) -> L.Apply(lower env f, lower env arg)
