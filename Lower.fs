@@ -241,10 +241,49 @@ let private tryLowerOperator (v: FSharpMemberOrFunctionOrValue) (args: Expr list
     | ("InvalidArg" | "invalidArg"), [_paramName; msg] -> Some(Throw(msg))
     | ("DefaultOf" | "Unchecked.DefaultOf"), _ -> Some(Lit(LInt 0L))
     | "Reraise", _ -> Some(Throw(Lit(LInt 0L)))
+    // Ref cells
+    | "Ref", [a] -> Some(Record("FSharpRef", [("contents", a)]))
+    | ("op_Dereference" | "Dereference"), [a] -> Some(RecordGet(a, "contents"))
+    | ("op_ColonEquals" | "ColonEquals"), [a; b] -> Some(RecordSet(a, "contents", b))
     | ("ToString" | "string"), [a] ->
         let argIsStr = match firstArgType() with Some t -> isStringType t | None -> false
         if argIsStr then Some a
         else Some(Builtin("int_to_str", [a]))
+    // Seq/list operations for list comprehensions
+    | "op_Range", [a; b] ->
+        // [a..b] → build list from a to b by iterating backwards from b to a, consing
+        let r = "__rng_r"
+        let i = "__rng_i"
+        Some(
+            Let(r, TUnknown, Union("list", "Empty", 0, []),
+                Let(i, TInt W32, b,
+                    Seq(
+                        whileLoop
+                            (Op(ICmp(W32, Ge), [Var(i, TInt W32); a]))
+                            (Seq(
+                                Set(r, Union("list", "Cons", 1, [Var(i, TInt W32); Var(r, TUnknown)])),
+                                Set(i, Op(ISub W32, [Var(i, TInt W32); Lit(LInt 1L)])))),
+                        Var(r, TUnknown)))))
+    | "CreateSequence", [a] -> Some a  // identity — already a list
+    | ("ToList" | "Operators.ToList"), [a] -> Some a  // identity
+    | "Delay", [f] -> Some(Apply(f, Lit LUnit))  // call the thunk
+    | "Map", [f; xs] ->
+        // List.map f xs → recursive map building new list
+        let mapFn = "__map_fn"
+        let mapXs = "__map_xs"
+        let mapH = "__map_h"
+        let mapT = "__map_t"
+        Some(
+            LetRec(
+                [(mapFn, [(mapFn + "_f", TUnknown); (mapFn + "_xs", TUnknown)], TUnknown,
+                    If(UnionTest(Var(mapFn + "_xs", TUnknown), 0),
+                        Union("list", "Empty", 0, []),
+                        Let(mapH, TUnknown, UnionField(Var(mapFn + "_xs", TUnknown), 1, 0),
+                            Let(mapT, TUnknown, UnionField(Var(mapFn + "_xs", TUnknown), 1, 1),
+                                Union("list", "Cons", 1,
+                                    [Apply(Var(mapFn + "_f", TUnknown), Var(mapH, TUnknown));
+                                     Call(None, mapFn, [], TUnknown, [Var(mapFn + "_f", TUnknown); Var(mapT, TUnknown)])])))))],
+                Call(None, mapFn, [], TUnknown, [f; xs])))
     | _ -> None
 
 // ============================================================================
@@ -1157,6 +1196,21 @@ and private desugarArraySort (gen: NameGen) (arr: Expr) : Expr =
         res)))))
 
 and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FSharpMemberOrFunctionOrValue) (name: string) (loweredArgs: Expr list) (rawArgs: FSharpExpr list) (tyArgs: FSharpType list) (returnTy: Ty) : Expr =
+    // ── Ref cell property accessors ──
+    let isRefType =
+        m.DeclaringEntity
+        |> Option.map (fun e -> let fn = safeFullName e in fn = "Microsoft.FSharp.Core.FSharpRef`1" || fn.Contains("FSharpRef"))
+        |> Option.defaultValue false
+
+    match name, objOpt with
+    | ("get_Value" | "get_contents"), Some obj when isRefType ->
+        RecordGet(lowerExpr gen obj, "contents")
+    | ("set_Value" | "set_contents"), Some obj when isRefType ->
+        match loweredArgs with
+        | [v] -> RecordSet(lowerExpr gen obj, "contents", v)
+        | _ -> Lit LUnit
+    | _ ->
+
     match name with
     | "op_PipeRight" ->
         match loweredArgs with
