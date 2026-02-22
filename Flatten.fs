@@ -51,12 +51,49 @@ let rec private containsCallTo (name: string) (expr: Expr) : bool =
             | LetType(_, _, b) -> [b]
         children |> List.exists (containsCallTo name)
 
+/// Group consecutive LetDecl functions that form mutual recursion groups.
+/// A group is formed when function A calls function B and/or B calls A (or larger cycles).
+let private groupMutualRec (decls: Decl list) : Decl list =
+    let rec loop acc = function
+        | [] -> List.rev acc
+        | (LetDecl(name, parms, retTy, body) as d) :: rest when not parms.IsEmpty ->
+            // Collect a run of consecutive function LetDecls
+            let rec collectFuncs funcs remaining =
+                match remaining with
+                | LetDecl(n, ps, rt, b) :: more when not ps.IsEmpty ->
+                    collectFuncs ((n, ps, rt, b) :: funcs) more
+                | _ -> List.rev funcs, remaining
+            let allFuncs, remaining = collectFuncs [(name, parms, retTy, body)] rest
+            if allFuncs.Length <= 1 then
+                // Single function, no merging needed
+                loop (d :: acc) rest
+            else
+                // Check if any function calls any other in the group
+                let names = allFuncs |> List.map (fun (n, _, _, _) -> n) |> Set.ofList
+                let hasCrossRef =
+                    allFuncs |> List.exists (fun (_, _, _, b) ->
+                        names |> Set.exists (fun other -> containsCallTo other b))
+                if hasCrossRef then
+                    loop (LetRecDecl allFuncs :: acc) remaining
+                else
+                    // No cross-references, keep as separate LetDecls
+                    let decls' = allFuncs |> List.map (fun (n, ps, rt, b) -> LetDecl(n, ps, rt, b))
+                    loop (List.rev decls' @ acc) remaining
+        | d :: rest -> loop (d :: acc) rest
+    loop [] decls
+
 /// Flatten a list of Decls into a single Expr
 let rec flatten (decls: Decl list) : Expr =
+    let grouped = groupMutualRec decls
+    match grouped with
+    | [] -> Lit LUnit
+    | [decl] -> flattenOne decl (Lit LUnit)
+    | decl :: rest -> flattenOne decl (flattenRest rest)
+and private flattenRest (decls: Decl list) : Expr =
     match decls with
     | [] -> Lit LUnit
     | [decl] -> flattenOne decl (Lit LUnit)
-    | decl :: rest -> flattenOne decl (flatten rest)
+    | decl :: rest -> flattenOne decl (flattenRest rest)
 
 and private flattenOne (decl: Decl) (rest: Expr) : Expr =
     match decl with
