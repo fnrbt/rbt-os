@@ -202,6 +202,17 @@ let private tryLowerOperator (v: FSharpMemberOrFunctionOrValue) (args: Expr list
     | "op_BooleanOr", [a; b] -> Some(If(a, Lit(LBool true), b))
     | "not", [a] | "Not", [a] -> Some(If(a, Lit(LBool false), Lit(LBool true)))
     | "ignore", [_] | "Ignore", [_] -> Some(Lit(LUnit))
+    | ("Abs" | "abs"), [a] ->
+        if isInt then Some(If(Op(ICmp(width(), Lt), [a; Lit(LInt 0L)]), Op(INeg(width()), [a]), a))
+        else None
+    | ("Min" | "min"), [a; b] ->
+        if isFloat then Some(If(Op(FCmp Lt, [a; b]), a, b))
+        elif isInt then Some(If(Op(ICmp(width(), Lt), [a; b]), a, b))
+        else None
+    | ("Max" | "max"), [a; b] ->
+        if isFloat then Some(If(Op(FCmp Gt, [a; b]), a, b))
+        elif isInt then Some(If(Op(ICmp(width(), Gt), [a; b]), a, b))
+        else None
     | _ -> None
 
 // ============================================================================
@@ -466,6 +477,9 @@ and private tryLowerOperatorWithArgTypes (v: FSharpMemberOrFunctionOrValue) (raw
         | "op_LessThanOrEqual", [a; b] -> Some(Op(FCmp Le, [a; b]))
         | "op_GreaterThan", [a; b] -> Some(Op(FCmp Gt, [a; b]))
         | "op_GreaterThanOrEqual", [a; b] -> Some(Op(FCmp Ge, [a; b]))
+        | "Abs", [a] -> Some(If(Op(FCmp Lt, [a; Lit(LFloat 0.0)]), Op(FNeg, [a]), a))
+        | "Min", [a; b] -> Some(If(Op(FCmp Lt, [a; b]), a, b))
+        | "Max", [a; b] -> Some(If(Op(FCmp Gt, [a; b]), a, b))
         | _ -> None
     | Some ty when isIntType ty ->
         let w = widthOf ty
@@ -488,6 +502,9 @@ and private tryLowerOperatorWithArgTypes (v: FSharpMemberOrFunctionOrValue) (raw
         | "op_LessThanOrEqual", [a; b] -> Some(Op(ICmp(w, Le), [a; b]))
         | "op_GreaterThan", [a; b] -> Some(Op(ICmp(w, Gt), [a; b]))
         | "op_GreaterThanOrEqual", [a; b] -> Some(Op(ICmp(w, Ge), [a; b]))
+        | "Abs", [a] -> Some(If(Op(ICmp(w, Lt), [a; Lit(LInt 0L)]), Op(INeg w, [a]), a))
+        | "Min", [a; b] -> Some(If(Op(ICmp(w, Lt), [a; b]), a, b))
+        | "Max", [a; b] -> Some(If(Op(ICmp(w, Gt), [a; b]), a, b))
         | _ -> None
     | _ -> None
 
@@ -804,6 +821,156 @@ and private desugarListIter (gen: NameGen) (f: Expr) (lst: Expr) : Expr =
         Call(None, iterN, [], TUnknown, [f; lst])
     )
 
+// ── Array operation desugaring ──
+
+and private desugarArrayMap (gen: NameGen) (f: Expr) (arr: Expr) : Expr =
+    let arrV = gen.Fresh("src")
+    let lenV = gen.Fresh("len")
+    let resV = gen.Fresh("res")
+    let iV = gen.Fresh("i")
+    let src = Var(arrV, TArray TUnknown)
+    let len = Var(lenV, TInt W32)
+    let res = Var(resV, TArray TUnknown)
+    let idx = Var(iV, TInt W32)
+    Let(arrV, TArray TUnknown, arr,
+    Let(lenV, TInt W32, Builtin("array_length", [src]),
+    Let(resV, TArray TUnknown, Builtin("array_create", [len; Lit(LInt 0L)]),
+    Seq(
+        Let(iV, TInt W32, Lit(LInt 0L),
+            Loop(If(Op(ICmp(W32, Lt), [idx; len]),
+                seqList [
+                    ArraySet(res, idx, Apply(f, ArrayGet(src, idx)))
+                    Set(iV, Op(IAdd W32, [idx; Lit(LInt 1L)]))
+                    Continue 0
+                ],
+                Break(0, [])))),
+        res))))
+
+and private desugarArrayFold (gen: NameGen) (f: Expr) (init: Expr) (arr: Expr) : Expr =
+    let arrV = gen.Fresh("src")
+    let lenV = gen.Fresh("len")
+    let accV = gen.Fresh("acc")
+    let iV = gen.Fresh("i")
+    let src = Var(arrV, TArray TUnknown)
+    let len = Var(lenV, TInt W32)
+    let acc = Var(accV, TUnknown)
+    let idx = Var(iV, TInt W32)
+    Let(arrV, TArray TUnknown, arr,
+    Let(lenV, TInt W32, Builtin("array_length", [src]),
+    Let(accV, TUnknown, init,
+    Seq(
+        Let(iV, TInt W32, Lit(LInt 0L),
+            Loop(If(Op(ICmp(W32, Lt), [idx; len]),
+                seqList [
+                    Set(accV, Apply(Apply(f, acc), ArrayGet(src, idx)))
+                    Set(iV, Op(IAdd W32, [idx; Lit(LInt 1L)]))
+                    Continue 0
+                ],
+                Break(0, [])))),
+        acc))))
+
+and private desugarArrayIter (gen: NameGen) (f: Expr) (arr: Expr) : Expr =
+    let arrV = gen.Fresh("src")
+    let lenV = gen.Fresh("len")
+    let iV = gen.Fresh("i")
+    let src = Var(arrV, TArray TUnknown)
+    let len = Var(lenV, TInt W32)
+    let idx = Var(iV, TInt W32)
+    Let(arrV, TArray TUnknown, arr,
+    Let(lenV, TInt W32, Builtin("array_length", [src]),
+    Let(iV, TInt W32, Lit(LInt 0L),
+        Loop(If(Op(ICmp(W32, Lt), [idx; len]),
+            seqList [
+                Apply(f, ArrayGet(src, idx))
+                Set(iV, Op(IAdd W32, [idx; Lit(LInt 1L)]))
+                Continue 0
+            ],
+            Break(0, []))))))
+
+and private desugarArrayFilter (gen: NameGen) (f: Expr) (arr: Expr) : Expr =
+    let arrV = gen.Fresh("src")
+    let lenV = gen.Fresh("len")
+    let resV = gen.Fresh("res")
+    let iV = gen.Fresh("i")
+    let jV = gen.Fresh("j")
+    let src = Var(arrV, TArray TUnknown)
+    let len = Var(lenV, TInt W32)
+    let res = Var(resV, TArray TUnknown)
+    let idx = Var(iV, TInt W32)
+    let jdx = Var(jV, TInt W32)
+    // Allocate same size, track output index, then set length to j
+    Let(arrV, TArray TUnknown, arr,
+    Let(lenV, TInt W32, Builtin("array_length", [src]),
+    Let(resV, TArray TUnknown, Builtin("array_create", [len; Lit(LInt 0L)]),
+    Let(jV, TInt W32, Lit(LInt 0L),
+    Seq(
+        Let(iV, TInt W32, Lit(LInt 0L),
+            Loop(If(Op(ICmp(W32, Lt), [idx; len]),
+                seqList [
+                    If(Apply(f, ArrayGet(src, idx)),
+                        Seq(ArraySet(res, jdx, ArrayGet(src, idx)),
+                            Set(jV, Op(IAdd W32, [jdx; Lit(LInt 1L)]))),
+                        Lit(LUnit))
+                    Set(iV, Op(IAdd W32, [idx; Lit(LInt 1L)]))
+                    Continue 0
+                ],
+                Break(0, [])))),
+    Seq(Builtin("array_set_length", [res; jdx]),
+        res))))))
+
+and private desugarArraySort (gen: NameGen) (arr: Expr) : Expr =
+    // In-place insertion sort on a copy
+    let arrV = gen.Fresh("src")
+    let lenV = gen.Fresh("len")
+    let resV = gen.Fresh("res")
+    let iV = gen.Fresh("i")
+    let jV = gen.Fresh("j")
+    let keyV = gen.Fresh("key")
+    let src = Var(arrV, TArray TUnknown)
+    let len = Var(lenV, TInt W32)
+    let res = Var(resV, TArray TUnknown)
+    let idx = Var(iV, TInt W32)
+    let jdx = Var(jV, TInt W32)
+    let key = Var(keyV, TInt W32)
+    // Copy the array, then sort in-place
+    Let(arrV, TArray TUnknown, arr,
+    Let(lenV, TInt W32, Builtin("array_length", [src]),
+    Let(resV, TArray TUnknown, Builtin("array_create", [len; Lit(LInt 0L)]),
+    Seq(
+        // Copy
+        Let(iV, TInt W32, Lit(LInt 0L),
+            Loop(If(Op(ICmp(W32, Lt), [idx; len]),
+                seqList [
+                    ArraySet(res, idx, ArrayGet(src, idx))
+                    Set(iV, Op(IAdd W32, [idx; Lit(LInt 1L)]))
+                    Continue 0
+                ],
+                Break(0, [])))),
+    Seq(
+        // Insertion sort
+        Let(iV, TInt W32, Lit(LInt 1L),
+            Loop(If(Op(ICmp(W32, Lt), [idx; len]),
+                seqList [
+                    Let(keyV, TInt W32, ArrayGet(res, idx),
+                    Let(jV, TInt W32, Op(ISub W32, [idx; Lit(LInt 1L)]),
+                    Seq(
+                        Loop(If(
+                            Op(ICmp(W32, Ge), [jdx; Lit(LInt 0L)]),
+                            If(Op(ICmp(W32, Gt), [ArrayGet(res, jdx); key]),
+                                seqList [
+                                    ArraySet(res, Op(IAdd W32, [jdx; Lit(LInt 1L)]), ArrayGet(res, jdx))
+                                    Set(jV, Op(ISub W32, [jdx; Lit(LInt 1L)]))
+                                    Continue 0
+                                ],
+                                Break(0, [])),
+                            Break(0, []))),
+                        ArraySet(res, Op(IAdd W32, [jdx; Lit(LInt 1L)]), key))))
+                    Set(iV, Op(IAdd W32, [idx; Lit(LInt 1L)]))
+                    Continue 0
+                ],
+                Break(0, [])))),
+        res)))))
+
 and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FSharpMemberOrFunctionOrValue) (name: string) (loweredArgs: Expr list) (rawArgs: FSharpExpr list) (tyArgs: FSharpType list) (returnTy: Ty) : Expr =
     match name with
     | "op_PipeRight" ->
@@ -1006,6 +1173,58 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
         match tryExtractFormatString loweredArgs with
         | Some fmt -> desugarPrintfn gen fmt false
         | None ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── Array.map f arr → new array with f applied to each element ──
+    | "Map" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ArrayModule" ->
+        match loweredArgs with
+        | [f; arr] -> desugarArrayMap gen f arr
+        | _ ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── Array.fold f acc arr → fold over array ──
+    | "Fold" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ArrayModule" ->
+        match loweredArgs with
+        | [f; acc; arr] -> desugarArrayFold gen f acc arr
+        | _ ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── Array.iter f arr → apply f to each element ──
+    | "Iterate" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ArrayModule" ->
+        match loweredArgs with
+        | [f; arr] -> desugarArrayIter gen f arr
+        | _ ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── Array.sum arr → fold with + ──
+    | "Sum" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ArrayModule" ->
+        match loweredArgs with
+        | [arr] ->
+            let accN = gen.Fresh("a")
+            let xN = gen.Fresh("x")
+            let addFn = Lambda(accN, TInt W32, Lambda(xN, TInt W32, Op(IAdd W32, [Var(accN, TInt W32); Var(xN, TInt W32)])))
+            desugarArrayFold gen addFn (Lit(LInt 0L)) arr
+        | _ ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── Array.filter f arr → filter elements ──
+    | "Filter" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ArrayModule" ->
+        match loweredArgs with
+        | [f; arr] -> desugarArrayFilter gen f arr
+        | _ ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── Array.sort arr → simple insertion sort ──
+    | "SortArray" | "Sort" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ArrayModule" ->
+        match loweredArgs with
+        | [arr] -> desugarArraySort gen arr
+        | _ ->
             let target = objOpt |> Option.map (lowerExpr gen)
             Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
