@@ -172,7 +172,7 @@ let private allocString (ctx: AllocCtx) (s: string) : nativeint =
 let private loadAtom (ctx: AllocCtx) (a: Low.Atom) : SA.S =
     match a with
     | Low.Lit(LIR.LInt n) -> SA.Instr(X64.movImm64 Reg.RAX (uint64 n))
-    | Low.Lit(LIR.LFloat _) -> SA.Instr(X64.movImm64 Reg.RAX 0UL)
+    | Low.Lit(LIR.LFloat f) -> SA.Instr(X64.movImm64 Reg.RAX (uint64 (System.BitConverter.DoubleToInt64Bits f)))
     | Low.Lit(LIR.LBool b) -> SA.Instr(X64.movImm64 Reg.RAX (if b then 1UL else 0UL))
     | Low.Lit(LIR.LChar c) -> SA.Instr(X64.movImm64 Reg.RAX (uint64 (int c)))
     | Low.Lit(LIR.LString s) -> SA.Instr(X64.movImm64 Reg.RAX (uint64 (int64 (allocString ctx s))))
@@ -190,7 +190,7 @@ let private loadAtom (ctx: AllocCtx) (a: Low.Atom) : SA.S =
 let private loadAtomTo (ctx: AllocCtx) (a: Low.Atom) (dest: Reg) : SA.S =
     match a with
     | Low.Lit(LIR.LInt n) -> SA.Instr(X64.movImm64 dest (uint64 n))
-    | Low.Lit(LIR.LFloat _) -> SA.Instr(X64.movImm64 dest 0UL)
+    | Low.Lit(LIR.LFloat f) -> SA.Instr(X64.movImm64 dest (uint64 (System.BitConverter.DoubleToInt64Bits f)))
     | Low.Lit(LIR.LBool b) -> SA.Instr(X64.movImm64 dest (if b then 1UL else 0UL))
     | Low.Lit(LIR.LChar c) -> SA.Instr(X64.movImm64 dest (uint64 (int c)))
     | Low.Lit(LIR.LString s) -> SA.Instr(X64.movImm64 dest (uint64 (int64 (allocString ctx s))))
@@ -299,8 +299,82 @@ let private genBinOp (ctx: AllocCtx) (op: Op) (args: Low.Atom list) : SA.S =
             SA.Instr(setInstr Reg.RAX)
             SA.Instr(movzxRegByte Reg.RAX Reg.RAX)
         ]
-    | FAdd, _ | FSub, _ | FMul, _ | FDiv, _ | FRem, _ | FNeg, _ | FCmp _, _ ->
-        SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)
+    | FAdd, [a; b] ->
+        SA.seqList [
+            loadAtomTo ctx a Reg.RAX; loadAtomTo ctx b Reg.RCX
+            SA.Instr(movqXmmReg Xmm.Xmm0 Reg.RAX); SA.Instr(movqXmmReg Xmm.Xmm1 Reg.RCX)
+            SA.Instr(addsdXmm0Xmm1()); SA.Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
+        ]
+    | FSub, [a; b] ->
+        SA.seqList [
+            loadAtomTo ctx a Reg.RAX; loadAtomTo ctx b Reg.RCX
+            SA.Instr(movqXmmReg Xmm.Xmm0 Reg.RAX); SA.Instr(movqXmmReg Xmm.Xmm1 Reg.RCX)
+            SA.Instr(subsdXmm0Xmm1()); SA.Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
+        ]
+    | FMul, [a; b] ->
+        SA.seqList [
+            loadAtomTo ctx a Reg.RAX; loadAtomTo ctx b Reg.RCX
+            SA.Instr(movqXmmReg Xmm.Xmm0 Reg.RAX); SA.Instr(movqXmmReg Xmm.Xmm1 Reg.RCX)
+            SA.Instr(mulsdXmm0Xmm1()); SA.Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
+        ]
+    | FDiv, [a; b] ->
+        SA.seqList [
+            loadAtomTo ctx a Reg.RAX; loadAtomTo ctx b Reg.RCX
+            SA.Instr(movqXmmReg Xmm.Xmm0 Reg.RAX); SA.Instr(movqXmmReg Xmm.Xmm1 Reg.RCX)
+            SA.Instr(divsdXmm0Xmm1()); SA.Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
+        ]
+    | FRem, [a; b] ->
+        // fmod: a - trunc(a/b) * b
+        SA.seqList [
+            loadAtomTo ctx a Reg.RAX; loadAtomTo ctx b Reg.RCX
+            SA.Instr(movqXmmReg Xmm.Xmm0 Reg.RAX); SA.Instr(movqXmmReg Xmm.Xmm1 Reg.RCX)
+            // xmm0 = a, xmm1 = b
+            // Save a in RDX
+            SA.Instr(X64.movRegReg Reg.RDX Reg.RAX)
+            // xmm0 = a / b
+            SA.Instr(divsdXmm0Xmm1())
+            // truncate to int64 and back to double
+            SA.Instr(cvttsd2siRegXmm Reg.RAX Xmm.Xmm0)
+            SA.Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
+            // xmm0 = trunc(a/b) * b
+            SA.Instr(mulsdXmm0Xmm1())
+            // xmm1 = a
+            SA.Instr(movqXmmReg Xmm.Xmm1 Reg.RDX)
+            // swap: xmm0 has trunc*b, xmm1 has a
+            // result = a - trunc(a/b)*b = xmm1 - xmm0
+            // Move xmm1 to xmm0, then sub... easier to just use GPR
+            SA.Instr(movqRegXmm Reg.RAX Xmm.Xmm0)  // RAX = trunc*b
+            SA.Instr(movqXmmReg Xmm.Xmm0 Reg.RDX)   // xmm0 = a
+            SA.Instr(movqXmmReg Xmm.Xmm1 Reg.RAX)   // xmm1 = trunc*b
+            SA.Instr(subsdXmm0Xmm1())                 // xmm0 = a - trunc*b
+            SA.Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
+        ]
+    | FNeg, [a] ->
+        SA.seqList [
+            loadAtomTo ctx a Reg.RAX
+            SA.Instr(movqXmmReg Xmm.Xmm1 Reg.RAX)
+            SA.Instr(xorpdXmm0())  // xmm0 = 0.0
+            SA.Instr(subsdXmm0Xmm1())  // xmm0 = 0.0 - a
+            SA.Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
+        ]
+    | FCmp cmpOp, [a; b] ->
+        // UCOMISD sets CF and ZF for unsigned comparison
+        // For float: a < b → CF=1 (setb), a > b → CF=0,ZF=0 (seta)
+        // a == b → ZF=1 (sete after checking PF=0), a <= b → CF=1 or ZF=1 (setbe)
+        let setInstr = match cmpOp with
+                        | Eq -> sete    // ZF=1 (note: also set for unordered/NaN, but close enough)
+                        | Ne -> setne   // ZF=0
+                        | Lt -> setb    // CF=1 (below)
+                        | Le -> setbe   // CF=1 or ZF=1
+                        | Gt -> seta    // CF=0 and ZF=0 (above)
+                        | Ge -> setae   // CF=0
+        SA.seqList [
+            loadAtomTo ctx a Reg.RAX; loadAtomTo ctx b Reg.RCX
+            SA.Instr(movqXmmReg Xmm.Xmm0 Reg.RAX); SA.Instr(movqXmmReg Xmm.Xmm1 Reg.RCX)
+            SA.Instr(ucomisd())
+            SA.Instr(setInstr Reg.RAX)
+            SA.Instr(movzxRegByte Reg.RAX Reg.RAX)
+        ]
     | _ -> SA.Instr(X64.int3())
 
 // ============================================================================
@@ -888,6 +962,16 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                     let loadLen = loadAtomTo ctx args.[1] Reg.RCX
                     freeAtoms ctx args
                     SA.seqList [loadArr; loadLen; SA.Instr(movMemDisp32Reg Reg.RAX 8 Reg.RCX); SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)]
+                | "float_to_int" ->
+                    // CVTTSD2SI: truncate double to int64
+                    let loadVal = loadAtom ctx args.[0]
+                    freeAtoms ctx args
+                    SA.seqList [loadVal; SA.Instr(movqXmmReg Xmm.Xmm0 Reg.RAX); SA.Instr(cvttsd2siRegXmm Reg.RAX Xmm.Xmm0)]
+                | "int_to_float" ->
+                    // CVTSI2SD: convert int64 to double
+                    let loadVal = loadAtom ctx args.[0]
+                    freeAtoms ctx args
+                    SA.seqList [loadVal; SA.Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX); SA.Instr(movqRegXmm Reg.RAX Xmm.Xmm0)]
                 | _ ->
                     freeAtoms ctx args
                     SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)

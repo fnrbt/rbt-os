@@ -322,3 +322,41 @@ let cvtsi2sdXmmReg (xmm: Xmm) (src: Reg) : byte[] =
 /// MOVSD xmm1, xmm0 — Move between XMM regs (F2 0F 10 C8 = movsd xmm1, xmm0)
 let movsdXmm1Xmm0 () : byte[] =
     [| 0xF2uy; 0x0Fuy; 0x10uy; 0xC8uy |]
+
+/// ADDSD xmm0, xmm1 — Add double (F2 0F 58 C1)
+let addsdXmm0Xmm1 () : byte[] =
+    [| 0xF2uy; 0x0Fuy; 0x58uy; 0xC1uy |]
+
+/// SUBSD xmm0, xmm1 — Subtract double (F2 0F 5C C1)
+let subsdXmm0Xmm1 () : byte[] =
+    [| 0xF2uy; 0x0Fuy; 0x5Cuy; 0xC1uy |]
+
+/// MULSD xmm0, xmm1 — Multiply double (F2 0F 59 C1)
+let mulsdXmm0Xmm1 () : byte[] =
+    [| 0xF2uy; 0x0Fuy; 0x59uy; 0xC1uy |]
+
+/// DIVSD xmm0, xmm1 — Divide double (F2 0F 5E C1)
+let divsdXmm0Xmm1 () : byte[] =
+    [| 0xF2uy; 0x0Fuy; 0x5Euy; 0xC1uy |]
+
+/// UCOMISD xmm0, xmm1 — Unordered compare double (66 0F 2E C1)
+let ucomisd () : byte[] =
+    [| 0x66uy; 0x0Fuy; 0x2Euy; 0xC1uy |]
+
+/// CVTTSD2SI r64, xmm0 — Truncate double to int64 (F2 REX.W 0F 2C /r)
+let cvttsd2siRegXmm (dst: Reg) (xmm: Xmm) : byte[] =
+    [| 0xF2uy; rex 1 (hi dst) 0 (int xmm >>> 3); 0x0Fuy; 0x2Cuy;
+       modrm 0b11 (lo dst) (int xmm &&& 7) |]
+
+/// XORPD xmm0, xmm0 — Zero xmm0 (66 0F 57 C0)
+let xorpdXmm0 () : byte[] =
+    [| 0x66uy; 0x0Fuy; 0x57uy; 0xC0uy |]
+
+/// SUBSD xmm0, xmm1 but with xmm1 holding the value — Negate: 0 - x
+/// (Use xorpd xmm0,xmm0 then subsd xmm0,xmm1)
+
+/// SETcc instructions for unsigned comparisons (used after UCOMISD)
+let seta (dst: Reg) = setcc 0x97uy dst   // above (CF=0 and ZF=0)
+let setae (dst: Reg) = setcc 0x93uy dst  // above or equal (CF=0)
+let setb (dst: Reg) = setcc 0x92uy dst   // below (CF=1)
+let setbe (dst: Reg) = setcc 0x96uy dst  // below or equal (CF=1 or ZF=1)

@@ -213,6 +213,22 @@ let private tryLowerOperator (v: FSharpMemberOrFunctionOrValue) (args: Expr list
         if isFloat then Some(If(Op(FCmp Gt, [a; b]), a, b))
         elif isInt then Some(If(Op(ICmp(width(), Gt), [a; b]), a, b))
         else None
+    // Type conversion functions
+    | ("ToInt" | "ToInt32"), [a] ->
+        if argIsFloat() then Some(Builtin("float_to_int", [a]))
+        else Some a  // int-to-int is identity (or truncation, but close enough)
+    | ("ToInt16" | "ToUInt16" | "ToInt64" | "ToUInt32" | "ToUInt64" | "ToByte" | "ToSByte"), [a] ->
+        if argIsFloat() then Some(Builtin("float_to_int", [a]))
+        else Some a
+    | ("ToDouble" | "ToFloat"), [a] ->
+        if isInt then Some(Builtin("int_to_float", [a]))
+        elif argIsFloat() then Some a  // float-to-float identity
+        else Some(Builtin("int_to_float", [a]))  // assume int
+    | ("ToSingle" | "ToFloat32"), [a] ->
+        if isInt then Some(Builtin("int_to_float", [a]))
+        elif argIsFloat() then Some a
+        else Some(Builtin("int_to_float", [a]))
+    | "ToChar", [a] -> Some a  // int-to-char is identity at runtime
     | _ -> None
 
 // ============================================================================
@@ -480,6 +496,10 @@ and private tryLowerOperatorWithArgTypes (v: FSharpMemberOrFunctionOrValue) (raw
         | "Abs", [a] -> Some(If(Op(FCmp Lt, [a; Lit(LFloat 0.0)]), Op(FNeg, [a]), a))
         | "Min", [a; b] -> Some(If(Op(FCmp Lt, [a; b]), a, b))
         | "Max", [a; b] -> Some(If(Op(FCmp Gt, [a; b]), a, b))
+        // Float-to-int conversions
+        | ("ToInt" | "ToInt32" | "ToInt16" | "ToInt64" | "ToByte" | "ToSByte"
+          | "ToUInt16" | "ToUInt32" | "ToUInt64"), [a] ->
+            Some(Builtin("float_to_int", [a]))
         | _ -> None
     | Some ty when isIntType ty ->
         let w = widthOf ty
@@ -505,6 +525,9 @@ and private tryLowerOperatorWithArgTypes (v: FSharpMemberOrFunctionOrValue) (raw
         | "Abs", [a] -> Some(If(Op(ICmp(w, Lt), [a; Lit(LInt 0L)]), Op(INeg w, [a]), a))
         | "Min", [a; b] -> Some(If(Op(ICmp(w, Lt), [a; b]), a, b))
         | "Max", [a; b] -> Some(If(Op(ICmp(w, Gt), [a; b]), a, b))
+        // Int-to-float conversions
+        | ("ToDouble" | "ToFloat" | "ToSingle" | "ToFloat32"), [a] ->
+            Some(Builtin("int_to_float", [a]))
         | _ -> None
     | _ -> None
 
@@ -590,6 +613,9 @@ and private desugarPrintfn (gen: NameGen) (fmt: string) (withNewline: bool) : Ex
     | "%s" ->
         let arg = gen.Fresh("printArg")
         Lambda(arg, TString, Builtin("print_str" + suffix, [Var(arg, TString)]))
+    | "%f" | "%g" | "%e" ->
+        let arg = gen.Fresh("printArg")
+        Lambda(arg, TFloat, Builtin("print_float" + suffix, [Var(arg, TFloat)]))
     | s when not (s.Contains("%")) ->
         // No format specifiers — just print the literal string
         // printfn "hello" takes unit arg

@@ -21,13 +21,38 @@ let private printInt (n: int64) : int64 =
     Console.Write(n)
     0L
 
-let private printStrLn (_n: int64) : int64 =
-    // TODO: implement string support (n is a heap pointer to a string object)
-    Console.WriteLine("<string>")
+let private printStrLn (n: int64) : int64 =
+    // n is a pointer to a string object: [hdr:8][length:8][UTF-8 bytes...]
+    if n <> 0L then
+        let ptr = nativeint n
+        let byteLen = int (Marshal.ReadInt64(ptr, 8))
+        let bytes : byte[] = Array.zeroCreate byteLen
+        Marshal.Copy(ptr + 16n, bytes, 0, byteLen)
+        Console.WriteLine(System.Text.Encoding.UTF8.GetString(bytes))
+    else
+        Console.WriteLine("<null>")
     0L
 
-let private printStr (_n: int64) : int64 =
-    Console.Write("<string>")
+let private printStr (n: int64) : int64 =
+    // n is a pointer to a string object: [hdr:8][length:8][UTF-8 bytes...]
+    if n <> 0L then
+        let ptr = nativeint n
+        let byteLen = int (Marshal.ReadInt64(ptr, 8))
+        let bytes : byte[] = Array.zeroCreate byteLen
+        Marshal.Copy(ptr + 16n, bytes, 0, byteLen)
+        Console.Write(System.Text.Encoding.UTF8.GetString(bytes))
+    else
+        Console.Write("<null>")
+    0L
+
+let private printFloatLn (bits: int64) : int64 =
+    let f = BitConverter.Int64BitsToDouble(bits)
+    Console.WriteLine(f)
+    0L
+
+let private printFloat (bits: int64) : int64 =
+    let f = BitConverter.Int64BitsToDouble(bits)
+    Console.Write(f)
     0L
 
 // Keep delegate references alive to prevent GC collection
@@ -36,6 +61,8 @@ let private builtinDelegates = [|
     BuiltinDelegate(printInt)      // index 1: print_int
     BuiltinDelegate(printStrLn)    // index 2: print_str_ln
     BuiltinDelegate(printStr)      // index 3: print_str
+    BuiltinDelegate(printFloatLn)  // index 4: print_float_ln
+    BuiltinDelegate(printFloat)    // index 5: print_float
 |]
 
 let private setupBuiltinTable () : nativeint =
