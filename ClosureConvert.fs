@@ -114,7 +114,7 @@ let rec modifiedVars (expr: L.Expr) : Set<string> =
 // Pre-boxing: box mutable variables captured by LetRec before closure conversion
 // ============================================================================
 
-/// Find all mutable variables captured by any LetRec binding
+/// Find all mutable variables captured by any LetRec binding or Lambda
 let private collectCapturedMutables (mutVars: Set<string>) (expr: L.Expr) : Set<string> =
     let result = System.Collections.Generic.HashSet<string>()
     let rec walk (e: L.Expr) =
@@ -128,11 +128,16 @@ let private collectCapturedMutables (mutVars: Set<string>) (expr: L.Expr) : Set<
                     result.Add(v) |> ignore
                 walk b
             walk body
+        | L.Lambda(param, _, b) ->
+            // Lambda captures: check if any mutable vars from outer scope are free in the body
+            let free = Set.difference (freeVars b) (Set.singleton param)
+            for v in Set.intersect free mutVars do
+                result.Add(v) |> ignore
+            walk b
         | L.Let(_, _, v, b) -> walk v; walk b
         | L.Seq(a, b) -> walk a; walk b
         | L.If(c, t, e2) -> walk c; walk t; walk e2
         | L.Block b | L.Loop b -> walk b
-        | L.Lambda(_, _, b) -> walk b
         | L.Break(_, vs) | L.Return vs -> vs |> List.iter walk
         | L.Try(b, c, f) ->
             walk b
