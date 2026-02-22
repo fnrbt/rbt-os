@@ -39,6 +39,7 @@ type CfgGraph = {
 type private CtrlFrame =
     | BlockFrame of breakTarget:BlockId * resultVar:string
     | LoopFrame of loopHead:BlockId * breakTarget:BlockId * resultVar:string
+    | TryFrame of catchEntryId:BlockId * catchVar:string
 
 // ============================================================================
 // STX Expr → Atom
@@ -117,8 +118,16 @@ let buildCFG (term: S.Term) : CfgGraph =
             builder.AddBlock(blockId, stmts @ allStmts, TReturn atoms)
 
         | S.TThrow e ->
-            let s, a = exprToAtom e
-            builder.AddBlock(blockId, stmts @ s, TThrowExn a)
+            // Check if inside a try frame — if so, redirect to catch block
+            let tryFrame = ctrlStack |> List.tryFind (function TryFrame _ -> true | _ -> false)
+            match tryFrame with
+            | Some(TryFrame(catchEntryId, catchVar)) ->
+                let s, a = exprToAtom e
+                let assignStmt = S.SLet(catchVar, TUnknown, atomToExpr a)
+                builder.AddBlock(blockId, stmts @ s @ [assignStmt], TGoto catchEntryId)
+            | _ ->
+                let s, a = exprToAtom e
+                builder.AddBlock(blockId, stmts @ s, TThrowExn a)
 
         | S.TRethrow ->
             builder.AddBlock(blockId, stmts, TReturn [ALit LIR.LUnit])
@@ -158,7 +167,9 @@ let buildCFG (term: S.Term) : CfgGraph =
                 | None -> builder.AddBlock(breakTargetId, [], THalt(AVar resultVar))
 
         | S.TBreak(depth, vs) ->
-            let frame = ctrlStack |> List.item depth
+            // TryFrames are transparent to break/continue depth
+            let nonTryFrames = ctrlStack |> List.filter (function TryFrame _ -> false | _ -> true)
+            let frame = nonTryFrames |> List.item depth
             match frame with
             | BlockFrame(breakTarget, resultVar) | LoopFrame(_, breakTarget, resultVar) ->
                 let extraStmts =
@@ -166,21 +177,31 @@ let buildCFG (term: S.Term) : CfgGraph =
                     | [v] -> [S.SLet(resultVar, TUnknown, v)]
                     | _ -> [S.SLet(resultVar, TUnit, S.ELit LIR.LUnit)]
                 builder.AddBlock(blockId, stmts @ extraStmts, TGoto breakTarget)
+            | TryFrame _ -> ()  // unreachable
 
         | S.TContinue depth ->
-            let frame = ctrlStack |> List.item depth
+            // TryFrames are transparent to break/continue depth
+            let nonTryFrames = ctrlStack |> List.filter (function TryFrame _ -> false | _ -> true)
+            let frame = nonTryFrames |> List.item depth
             match frame with
             | LoopFrame(loopHead, _, _) ->
                 builder.AddBlock(blockId, stmts, TGoto loopHead)
             | BlockFrame _ ->
                 builder.AddBlock(blockId, stmts, TReturn [ALit LIR.LUnit])
+            | TryFrame _ -> ()  // unreachable
 
         | S.TLetRec(defs, body) ->
             funDefs <- defs @ funDefs
             build blockId stmts ctrlStack body
 
-        | S.TTry(body, _catch, _finally) ->
-            // Simplified: treat try body as straight-line (exception edges not modeled in CFG)
+        | S.TTry(body, Some(catchVar, _catchTy, catchBody), _finally) ->
+            // Build try body with TryFrame on stack so TThrow redirects to catch block
+            let catchEntryId = builder.FreshId()
+            let frame = TryFrame(catchEntryId, catchVar)
+            build blockId stmts (frame :: ctrlStack) body
+            // Build catch body starting from catchEntryId
+            build catchEntryId [] ctrlStack catchBody
+        | S.TTry(body, None, _finally) ->
             build blockId stmts ctrlStack body
 
     let entryId = builder.FreshId()

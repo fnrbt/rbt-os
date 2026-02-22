@@ -239,6 +239,8 @@ let private tryLowerOperator (v: FSharpMemberOrFunctionOrValue) (args: Expr list
     | ("FailWith" | "failwith"), [msg] -> Some(Throw(msg))
     | ("InvalidOp" | "invalidOp"), [msg] -> Some(Throw(msg))
     | ("InvalidArg" | "invalidArg"), [_paramName; msg] -> Some(Throw(msg))
+    | ("DefaultOf" | "Unchecked.DefaultOf"), _ -> Some(Lit(LInt 0L))
+    | "Reraise", _ -> Some(Throw(Lit(LInt 0L)))
     | _ -> None
 
 // ============================================================================
@@ -458,6 +460,12 @@ and private lowerConst (value: obj) (ty: FSharpType) : Expr =
 // ============================================================================
 
 and private lowerCall (gen: NameGen) (objOpt: FSharpExpr option) (m: FSharpMemberOrFunctionOrValue) (tyArgs: FSharpType list) (args: FSharpExpr list) (returnTy: Ty) : Expr =
+    // Special zero-arg operators
+    match m.CompiledName with
+    | "DefaultOf" -> Lit(LInt 0L)
+    | "Reraise" -> Throw(Lit(LInt 0L))
+    | _ ->
+
     // Module-level value access: zero-arg call to a module value → Var
     match objOpt, args with
     | None, [] when m.IsModuleValueOrMember ->
@@ -708,6 +716,63 @@ and private desugarPrintfn (gen: NameGen) (fmt: string) (withNewline: bool) : Ex
             seqExprs bodyParts
 
         // Wrap in lambdas from outermost to innermost
+        let rec wrapLambdas argNs argTs expr =
+            match argNs, argTs with
+            | [], [] -> expr
+            | [n], [t] -> Lambda(n, t, expr)
+            | n :: ns, t :: ts -> Lambda(n, t, wrapLambdas ns ts expr)
+            | _ -> expr
+        wrapLambdas argNames argTypes body
+
+// ── sprintf desugaring ──
+// sprintf "%d items: %s" → fun (arg1: int) (arg2: string) -> string_concat(string_concat(int_to_str(arg1), " items: "), arg2)
+and private desugarSprintf (gen: NameGen) (fmt: string) : Expr =
+    let segments = parseFormatSegments fmt
+    let specifiers = segments |> List.choose (fun (_, spec) -> spec)
+    if specifiers.IsEmpty then
+        // No format specifiers: just return the literal string
+        let arg = gen.Fresh("_u")
+        Lambda(arg, TUnit, Lit(LString fmt))
+    else
+        let argNames = specifiers |> List.map (fun _ -> gen.Fresh("sArg"))
+        let argTypes = specifiers |> List.map (fun spec ->
+            match spec with
+            | 'd' | 'i' -> TInt W32
+            | 's' -> TString
+            | 'f' | 'g' | 'e' -> TFloat
+            | 'A' -> TUnknown
+            | _ -> TInt W32)
+        // Build the concatenation expression
+        let mutable parts : Expr list = []
+        let mutable argIdx = 0
+        for (lit, spec) in segments do
+            match lit with
+            | Some s when s.Length > 0 ->
+                parts <- parts @ [Lit(LString s)]
+            | _ -> ()
+            match spec with
+            | Some 'd' | Some 'i' ->
+                parts <- parts @ [Builtin("int_to_str", [Var(argNames.[argIdx], argTypes.[argIdx])])]
+                argIdx <- argIdx + 1
+            | Some 's' ->
+                parts <- parts @ [Var(argNames.[argIdx], argTypes.[argIdx])]
+                argIdx <- argIdx + 1
+            | Some 'A' ->
+                // For %A, just use int_to_str as fallback
+                parts <- parts @ [Builtin("int_to_str", [Var(argNames.[argIdx], argTypes.[argIdx])])]
+                argIdx <- argIdx + 1
+            | Some _ ->
+                parts <- parts @ [Builtin("int_to_str", [Var(argNames.[argIdx], argTypes.[argIdx])])]
+                argIdx <- argIdx + 1
+            | None -> ()
+        // Build concat chain
+        let body =
+            match parts with
+            | [] -> Lit(LString "")
+            | [single] -> single
+            | first :: rest ->
+                rest |> List.fold (fun acc part -> Builtin("string_concat", [acc; part])) first
+        // Wrap in lambdas
         let rec wrapLambdas argNs argTs expr =
             match argNs, argTs with
             | [], [] -> expr
@@ -1288,6 +1353,12 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
     | "PrintFormat" ->
         match tryExtractFormatString loweredArgs with
         | Some fmt -> desugarPrintfn gen fmt false
+        | None ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+    | "PrintFormatToString" ->
+        match tryExtractFormatString loweredArgs with
+        | Some fmt -> desugarSprintf gen fmt
         | None ->
             let target = objOpt |> Option.map (lowerExpr gen)
             Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)

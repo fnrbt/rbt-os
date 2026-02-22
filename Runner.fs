@@ -123,6 +123,25 @@ let private stringConcat (a: int64) (b: int64) : int64 =
         RtContext.writeCtx64 RtContext.CtxOff.AllocPtr (allocPtr + int64 totalSize)
         int64 ptr
 
+let private intToStr (a: int64) : int64 =
+    let s = string a
+    let bytes = System.Text.Encoding.UTF8.GetBytes(s)
+    let totalLen = bytes.Length
+    let paddedLen = (totalLen + 7) &&& ~~~7
+    let totalSize = 16 + paddedLen
+    let allocPtr = RtContext.readCtx64 RtContext.CtxOff.AllocPtr
+    let allocEnd = RtContext.readCtx64 RtContext.CtxOff.AllocEnd
+    if allocPtr + int64 totalSize > allocEnd then 0L
+    else
+        let ptr = nativeint allocPtr
+        Marshal.WriteInt64(ptr, 4L)  // header: kind=4 (string)
+        Marshal.WriteInt64(ptr + 8n, int64 totalLen)
+        Marshal.Copy(bytes, 0, ptr + 16n, totalLen)
+        for i in totalLen .. paddedLen - 1 do
+            Marshal.WriteByte(ptr + 16n + nativeint i, 0uy)
+        RtContext.writeCtx64 RtContext.CtxOff.AllocPtr (allocPtr + int64 totalSize)
+        int64 ptr
+
 // Keep delegate references alive to prevent GC collection
 let private builtinDelegates1 : BuiltinDelegate[] = [|
     BuiltinDelegate(printIntLn)    // index 0: print_int_ln
@@ -139,15 +158,26 @@ let private builtinDelegates2 : Builtin2Delegate[] = [|
     Builtin2Delegate(stringConcat) // index 8: string_concat
 |]
 
+let private builtinDelegates3 : BuiltinDelegate[] = [|
+    BuiltinDelegate(intToStr)      // index 9: int_to_str
+|]
+
 let private setupBuiltinTable () : nativeint =
-    let numBuiltins = builtinDelegates1.Length + builtinDelegates2.Length
+    let numBuiltins = builtinDelegates1.Length + builtinDelegates2.Length + builtinDelegates3.Length
     let table = Marshal.AllocHGlobal(numBuiltins * 8)
+    let mutable idx = 0
     for i in 0 .. builtinDelegates1.Length - 1 do
         let fptr = Marshal.GetFunctionPointerForDelegate(builtinDelegates1.[i])
-        Marshal.WriteInt64(table + nativeint (i * 8), int64 fptr)
+        Marshal.WriteInt64(table + nativeint (idx * 8), int64 fptr)
+        idx <- idx + 1
     for i in 0 .. builtinDelegates2.Length - 1 do
         let fptr = Marshal.GetFunctionPointerForDelegate(builtinDelegates2.[i])
-        Marshal.WriteInt64(table + nativeint ((builtinDelegates1.Length + i) * 8), int64 fptr)
+        Marshal.WriteInt64(table + nativeint (idx * 8), int64 fptr)
+        idx <- idx + 1
+    for i in 0 .. builtinDelegates3.Length - 1 do
+        let fptr = Marshal.GetFunctionPointerForDelegate(builtinDelegates3.[i])
+        Marshal.WriteInt64(table + nativeint (idx * 8), int64 fptr)
+        idx <- idx + 1
     writeCtx64 CtxOff.BuiltinTableBase (int64 table)
     writeCtx64 CtxOff.BuiltinTableCount (int64 numBuiltins)
     table
