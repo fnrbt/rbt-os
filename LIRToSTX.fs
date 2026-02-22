@@ -467,6 +467,56 @@ and convertTerm (e: L.Expr) : S.Term =
         let result = binds |> List.fold (fun body (n, ty, v) -> L.Let(n, ty, v, body)) applyExpr
         convertTerm result
 
+    // Op/Alloc/Builtin/ClosureCall with CF args: extract into let-bindings
+    | L.Op(op, args) when args |> List.exists hasControlFlow ->
+        let mutable binds = []
+        let cleanArgs = args |> List.map (fun a ->
+            if hasControlFlow a then
+                let tmp = freshName "opArg"
+                binds <- (tmp, TUnknown, a) :: binds
+                L.Var(tmp, TUnknown)
+            else a)
+        let result = binds |> List.fold (fun body (n, ty, v) -> L.Let(n, ty, v, body)) (L.Op(op, cleanArgs))
+        convertTerm result
+
+    | L.Alloc(tn, tag, fields) when fields |> List.exists hasControlFlow ->
+        let mutable binds = []
+        let cleanFields = fields |> List.map (fun a ->
+            if hasControlFlow a then
+                let tmp = freshName "allocArg"
+                binds <- (tmp, TUnknown, a) :: binds
+                L.Var(tmp, TUnknown)
+            else a)
+        let result = binds |> List.fold (fun body (n, ty, v) -> L.Let(n, ty, v, body)) (L.Alloc(tn, tag, cleanFields))
+        convertTerm result
+
+    | L.Builtin(name, args) when args |> List.exists hasControlFlow ->
+        let mutable binds = []
+        let cleanArgs = args |> List.map (fun a ->
+            if hasControlFlow a then
+                let tmp = freshName "biArg"
+                binds <- (tmp, TUnknown, a) :: binds
+                L.Var(tmp, TUnknown)
+            else a)
+        let result = binds |> List.fold (fun body (n, ty, v) -> L.Let(n, ty, v, body)) (L.Builtin(name, cleanArgs))
+        convertTerm result
+
+    | L.ClosureCall(cl, args) when hasControlFlow cl || args |> List.exists hasControlFlow ->
+        let mutable binds = []
+        let cl' = if hasControlFlow cl then
+                    let tmp = freshName "clArg"
+                    binds <- (tmp, TUnknown, cl) :: binds
+                    L.Var(tmp, TUnknown)
+                  else cl
+        let cleanArgs = args |> List.map (fun a ->
+            if hasControlFlow a then
+                let tmp = freshName "clCallArg"
+                binds <- (tmp, TUnknown, a) :: binds
+                L.Var(tmp, TUnknown)
+            else a)
+        let result = binds |> List.fold (fun body (n, ty, v) -> L.Let(n, ty, v, body)) (L.ClosureCall(cl', cleanArgs))
+        convertTerm result
+
     // Everything else: convert to expr and wrap in THalt
     | _ ->
         let stmts, e' = exprOf e
