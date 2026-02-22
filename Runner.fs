@@ -39,54 +39,94 @@ let allocExecutable (size: int) : nativeint =
 type EntryDelegate = delegate of nativeint -> int64
 
 // ============================================================================
-// Run compiled code
+// Run compiled code (simple, no functions)
 // ============================================================================
 
-/// Run compiled code with the runtime.
-/// code: machine code bytes
-/// typeDescs: type descriptor table
-/// stackMaps: stack map entries for GC safepoints
-/// Returns: value in RAX
 let run (code: byte[]) (typeDescs: TypeDescTable) (stackMaps: RtGc.StackMapEntry[]) : int64 =
-    // Set up heap (4 MB young gen per semispace, 1 MB old gen)
     let heap = new RtHeap.Heap(RtHeap.DefaultYoungSize, RtHeap.DefaultOldSize)
 
-    // Set up type descriptor table
     let typeDescPtr = typeDescs.WriteToNative()
     writeCtx64 CtxOff.TypeDescTable (int64 typeDescPtr)
     writeCtx64 CtxOff.TypeDescCount (int64 typeDescs.Count)
 
-    // Set up GC trampoline
     RtGc.initGcTrampoline()
-
-    // Set up stack maps
     RtGc.stackMapTable <- stackMaps
-
-    // Set up card table
     RtGc.initCardTable(heap.SpaceSize * 2)
 
-    // Function table (empty for now)
     writeCtx64 CtxOff.FuncTableBase 0L
     writeCtx64 CtxOff.FuncTableCount 0L
+    writeCtx64 CtxOff.BuiltinTableBase 0L
+    writeCtx64 CtxOff.BuiltinTableCount 0L
 
-    // Allocate executable memory and copy code
     let execSize = max 4096 ((code.Length + 4095) &&& ~~~4095)
     let execMem = allocExecutable execSize
     Marshal.Copy(code, 0, execMem, code.Length)
 
-    // Create entry delegate and call
     let entry = Marshal.GetDelegateForFunctionPointer<EntryDelegate>(execMem)
     let result =
-        try
-            entry.Invoke(contextPtr)
+        try entry.Invoke(contextPtr)
+        with ex ->
+            eprintfn "[Runner] EXCEPTION: %s\n%s" ex.Message ex.StackTrace
+            -1L
+
+    munmap(execMem, unativeint execSize) |> ignore
+    if typeDescs.Count > 0 then Marshal.FreeHGlobal(typeDescPtr)
+    (heap :> IDisposable).Dispose()
+    result
+
+// ============================================================================
+// Run compiled module (with function table)
+// ============================================================================
+
+let runModule (m: Compiler.CompiledModule) : int64 =
+    let heap = new RtHeap.Heap(RtHeap.DefaultYoungSize, RtHeap.DefaultOldSize)
+
+    let typeDescPtr = m.TypeDescs.WriteToNative()
+    writeCtx64 CtxOff.TypeDescTable (int64 typeDescPtr)
+    writeCtx64 CtxOff.TypeDescCount (int64 m.TypeDescs.Count)
+
+    RtGc.initGcTrampoline()
+    RtGc.stackMapTable <- m.StackMaps
+    RtGc.initCardTable(heap.SpaceSize * 2)
+
+    // Allocate executable memory and copy all code
+    let execSize = max 4096 ((m.Code.Length + 4095) &&& ~~~4095)
+    let execMem = allocExecutable execSize
+    Marshal.Copy(m.Code, 0, execMem, m.Code.Length)
+
+    // Build function pointer table: array of int64 (absolute addresses)
+    let numFuncs = m.FuncTable.Length
+    let funcTableMem =
+        if numFuncs > 0 then
+            let p = Marshal.AllocHGlobal(numFuncs * 8)
+            for i in 0 .. numFuncs - 1 do
+                Marshal.WriteInt64(p, 0L)
+            p
+        else 0n
+
+    // Write function addresses to table
+    // FuncTable is (name, offset) — we need to map name → funcId (index)
+    // The funcIds were assigned in order during compilation
+    m.FuncTable |> List.iteri (fun funcId (_, offset) ->
+        let absAddr = int64 execMem + int64 offset
+        Marshal.WriteInt64(funcTableMem + nativeint (funcId * 8), absAddr))
+
+    writeCtx64 CtxOff.FuncTableBase (int64 funcTableMem)
+    writeCtx64 CtxOff.FuncTableCount (int64 numFuncs)
+    writeCtx64 CtxOff.BuiltinTableBase 0L
+    writeCtx64 CtxOff.BuiltinTableCount 0L
+
+    // Entry point is at offset 0 (main code)
+    let entry = Marshal.GetDelegateForFunctionPointer<EntryDelegate>(execMem)
+    let result =
+        try entry.Invoke(contextPtr)
         with ex ->
             eprintfn "[Runner] EXCEPTION: %s\n%s" ex.Message ex.StackTrace
             -1L
 
     // Clean up
     munmap(execMem, unativeint execSize) |> ignore
-    if typeDescs.Count > 0 then
-        Marshal.FreeHGlobal(typeDescPtr)
+    if funcTableMem <> 0n then Marshal.FreeHGlobal(funcTableMem)
+    if m.TypeDescs.Count > 0 then Marshal.FreeHGlobal(typeDescPtr)
     (heap :> IDisposable).Dispose()
-
     result

@@ -118,6 +118,8 @@ type private ConvertState = {
     mutable Counter: int
     mutable LiftedFuncs: (string * (string * Ty) list * Ty * L.Expr) list
     ModifiedVars: Set<string>
+    /// Names bound to MakeClosure values — Call to these should become ClosureCall
+    ClosureNames: System.Collections.Generic.HashSet<string>
 }
 
 let private freshName (state: ConvertState) (prefix: string) =
@@ -131,13 +133,13 @@ let rec private convertExpr (state: ConvertState) (bound: Set<string>) (expr: L.
     | L.Var _ -> expr
 
     | L.Lambda(param, paramTy, body) ->
-        // Find free variables of this lambda
-        let bodyFree = Set.difference (freeVars body) (Set.singleton param)
-        let captured = Set.intersect bodyFree bound |> Set.toList
-
-        // Convert the body first
+        // Convert the body first, so Call→ClosureCall conversions happen
         let innerBound = Set.add param bound
         let convertedBody = convertExpr state innerBound body
+
+        // Compute free vars on the CONVERTED body (ClosureCall has proper Var refs)
+        let bodyFree = Set.difference (freeVars convertedBody) (Set.singleton param)
+        let captured = Set.intersect bodyFree bound |> Set.toList
 
         // Build the lifted function's body, replacing captured vars with EnvGet
         let funcName = freshName state "closure"
@@ -174,6 +176,10 @@ let rec private convertExpr (state: ConvertState) (bound: Set<string>) (expr: L.
 
     | L.Let(name, ty, value, body) ->
         let value' = convertExpr state bound value
+        // If value is a closure, record so Call(name,...) → ClosureCall
+        match value' with
+        | L.MakeClosure _ -> state.ClosureNames.Add(name) |> ignore
+        | _ -> ()
         let body' = convertExpr state (Set.add name bound) body
         L.Let(name, ty, value', body')
 
@@ -257,6 +263,7 @@ let convert (expr: L.Expr) : L.Expr =
         Counter = 0
         LiftedFuncs = []
         ModifiedVars = modifiedVars expr
+        ClosureNames = System.Collections.Generic.HashSet<string>()
     }
     let converted = convertExpr state Set.empty expr
     if state.LiftedFuncs.IsEmpty then

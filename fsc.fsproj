@@ -34,8 +34,9 @@
     <Compile Include="RtContext.fs" />
     <Compile Include="RtHeap.fs" />
     <Compile Include="RtGc.fs" />
-    <Compile Include="Runner.fs" />
     <Compile Include="CodeGen.fs" />
+    <Compile Include="Compiler.fs" />
+    <Compile Include="Runner.fs" />
     <Compile Include="Main.fs" />
   </ItemGroup>
 

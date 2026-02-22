@@ -27,7 +27,9 @@ module CtxOff =
     let FuncTableCount = 120 // [120:8]
     let ExnChain = 128       // [128:8] exception handler chain
     let ExnValue = 136       // [136:8]
-    let ContextSize = 144
+    let BuiltinTableBase = 144 // [144:8] builtin function pointer table
+    let BuiltinTableCount = 152 // [152:8]
+    let ContextSize = 160
 
 // ============================================================================
 // Global pinned context buffer

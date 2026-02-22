@@ -116,23 +116,19 @@ let main argv =
                 printfn "%s" (Fsc.Linearize.prettyPrint linear)
                 printfn ""
 
-                let lowir = Fsc.LowerToLowIR.lowerExpr linear
-                printfn "=== LowIR: %s ===" m.Name
-                printfn "%s" (Fsc.LowIR.prettyPrint lowir)
-                printfn ""
-
-                let (code, typeDescs, stackMaps) = Fsc.CodeGen.compileWithRuntime Fsc.Asm.X64Backend.x64Backend lowir
-                printfn "=== x64: %s === (%d bytes)" m.Name code.Length
+                // Compile and run via multi-function pipeline
+                let compiled = Fsc.Compiler.compileModule Fsc.Asm.X64Backend.x64Backend linear
+                printfn "=== x64: %s === (%d bytes, %d functions)" m.Name compiled.Code.Length compiled.FuncTable.Length
                 // Print hex dump
-                for i in 0 .. code.Length - 1 do
+                for i in 0 .. compiled.Code.Length - 1 do
                     if i > 0 && i % 16 = 0 then printfn ""
-                    printf "%02x " code.[i]
+                    printf "%02x " compiled.Code.[i]
                 printfn ""
                 printfn ""
 
                 // Run the generated code
                 printfn "=== Running ==="
-                let result = Fsc.Runner.run code typeDescs stackMaps
+                let result = Fsc.Runner.runModule compiled
                 printfn "Result: %d" result
                 printfn ""
             0

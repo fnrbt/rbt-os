@@ -28,6 +28,9 @@ type AllocCtx = {
     TypeDescs: TypeDescTable
     StackMaps: ResizeArray<RtGc.StackMapEntry>
     mutable SafepointCount: int
+    FuncIds: System.Collections.Generic.Dictionary<string, int>
+    BuiltinIds: System.Collections.Generic.Dictionary<string, int>
+    EnvVreg: Low.VReg option
 }
 
 // ============================================================================
@@ -74,7 +77,7 @@ let rec private countUses (counts: System.Collections.Generic.Dictionary<Low.VRe
 /// R14 = context base (callee-saved)
 let allocatableRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RSI; Reg.RDI; Reg.RBX]
 
-let private mkCtx (e: Low.Expr) =
+let private mkCtx (e: Low.Expr) (funcIds: System.Collections.Generic.Dictionary<string, int>) (builtinIds: System.Collections.Generic.Dictionary<string, int>) (typeDescs: TypeDescTable) (envVreg: Low.VReg option) =
     let uses = System.Collections.Generic.Dictionary()
     countUses uses e
     {
@@ -84,9 +87,12 @@ let private mkCtx (e: Low.Expr) =
         VRegUses = uses
         // -8 = saved R12, -16 = saved R14, -24+ = VReg spills
         StackOffset = -24
-        TypeDescs = TypeDescTable()
+        TypeDescs = typeDescs
         StackMaps = ResizeArray()
         SafepointCount = 0
+        FuncIds = funcIds
+        BuiltinIds = builtinIds
+        EnvVreg = envVreg
     }
 
 let private allocate (ctx: AllocCtx) (vr: Low.VReg) : Location =
@@ -176,6 +182,32 @@ let private freeAtom (ctx: AllocCtx) (a: Low.Atom) =
 
 let private freeAtoms (ctx: AllocCtx) (atoms: Low.Atom list) =
     atoms |> List.iter (freeAtom ctx)
+
+// ============================================================================
+// Caller-save register spilling
+// ============================================================================
+
+let private callerSaveRegs = set [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RSI; Reg.RDI]
+
+/// Spill all live VRegs in caller-save registers to stack slots.
+/// After spilling, the registers are freed for arg setup / call.
+let private spillCallerSaveRegs (ctx: AllocCtx) : SA.S =
+    let spills = ResizeArray<SA.S>()
+    for kvp in ctx.VRegLoc |> Seq.toList do
+        let vr = kvp.Key
+        match kvp.Value with
+        | InReg reg when Set.contains reg callerSaveRegs ->
+            // Only spill if this VReg still has remaining uses
+            match ctx.VRegUses.TryGetValue(vr) with
+            | true, n when n > 0 ->
+                let offset = ctx.StackOffset
+                ctx.StackOffset <- ctx.StackOffset - 8
+                spills.Add(SA.Instr(movMemDisp32Reg Reg.RBP offset reg))
+                ctx.VRegLoc.[vr] <- OnStack offset
+                ctx.FreeRegs <- reg :: ctx.FreeRegs
+            | _ -> ()
+        | _ -> ()
+    spills |> Seq.toList |> SA.seqList
 
 // ============================================================================
 // Primitive code generation
@@ -284,21 +316,29 @@ let private genBumpAlloc (ctx: AllocCtx) (totalSize: int) (headerImm: int64) (wr
     ]
 
 // ============================================================================
-// Epilogue helper
+// Epilogue helper (used by Return — always uses internal epilogue style)
+// Main entry wraps externally to save/restore R12/R14
 // ============================================================================
 
-let private genEpilogue : SA.S =
-    SA.seqList [
-        // Sync R12 → context[AllocPtr]
-        SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.AllocPtr Reg.R12)
-        // Restore callee-saved regs
-        SA.Instr(movRegMemDisp32 Reg.R12 Reg.RBP -8)
-        SA.Instr(movRegMemDisp32 Reg.R14 Reg.RBP -16)
-        // Standard epilogue
-        SA.Instr(X64.movRegReg Reg.RSP Reg.RBP)
-        SA.Instr(X64.pop Reg.RBP)
-        SA.Ret
-    ]
+let mutable private isMainFunction = false
+
+let private genReturnEpilogue : SA.S =
+    if isMainFunction then
+        SA.seqList [
+            SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.AllocPtr Reg.R12)
+            SA.Instr(movRegMemDisp32 Reg.R12 Reg.RBP -8)
+            SA.Instr(movRegMemDisp32 Reg.R14 Reg.RBP -16)
+            SA.Instr(X64.movRegReg Reg.RSP Reg.RBP)
+            SA.Instr(X64.pop Reg.RBP)
+            SA.Ret
+        ]
+    else
+        SA.seqList [
+            SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.AllocPtr Reg.R12)
+            SA.Instr(X64.movRegReg Reg.RSP Reg.RBP)
+            SA.Instr(X64.pop Reg.RBP)
+            SA.Ret
+        ]
 
 // ============================================================================
 // Main code generation
@@ -416,7 +456,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
             gen ctx body
         ]
 
-    | Low.LetMakeClosure(vr, _funcName, env, body) ->
+    | Low.LetMakeClosure(vr, funcName, env, body) ->
         let numEnv = List.length env
         let slotCount = 1 + numEnv  // slot 0 = funcPtr, rest = env
         let totalSize = 8 + slotCount * 8
@@ -426,10 +466,23 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
         let headerImm = encodeHeader ObjKind.Closure 0 slotCount typeId
 
         let slotWrites () =
-            let funcPtrWrite = SA.seqList [
-                SA.Instr(X64.movImm64 Reg.RAX 0UL)
-                SA.Instr(movMemDisp32Reg Reg.RCX 8 Reg.RAX)
-            ]
+            // Load funcPtr from function table (or 0 if unknown)
+            let funcPtrWrite =
+                match ctx.FuncIds.TryGetValue(funcName) with
+                | true, funcId ->
+                    SA.seqList [
+                        // Save RCX (object base) — we need RAX as scratch
+                        SA.Instr(X64.push Reg.RCX)
+                        SA.Instr(movRegMemDisp32 Reg.RAX Reg.R14 Ctx.CtxOff.FuncTableBase)
+                        SA.Instr(movRegMemDisp32 Reg.RAX Reg.RAX (funcId * 8))
+                        SA.Instr(X64.pop Reg.RCX)
+                        SA.Instr(movMemDisp32Reg Reg.RCX 8 Reg.RAX)
+                    ]
+                | _ ->
+                    SA.seqList [
+                        SA.Instr(X64.movImm64 Reg.RAX 0UL)
+                        SA.Instr(movMemDisp32Reg Reg.RCX 8 Reg.RAX)
+                    ]
             let envWrites =
                 env |> List.mapi (fun i atom ->
                     SA.seqList [
@@ -481,24 +534,11 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
     // Calls (stubs for now — need function table for full support)
     // ========================================================================
 
-    | Low.LetCall(vr, _target, _funcName, _typeArgs, retTy, args, body) ->
-        freeAtoms ctx args
-        let loc = allocate ctx vr
-        ctx.VRegIsPtr.[vr] <- isPointerTy retTy
-        let store = storeTo loc
-        // TODO: lookup function in table, set up args, call
-        SA.seqList [SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX); SA.Instr(X64.int3()); store; gen ctx body]
-
-    | Low.LetClosureCall(vr, closure, args, retTy, body) ->
-        // Load closure into RCX, funcPtr into R11, set up args, call
-        let loadClosure = loadAtomTo ctx closure Reg.RCX
-        freeAtom ctx closure
-        // Save funcPtr (slot 0 of closure) to R11
-        let loadFuncPtr = SA.Instr(movRegMemDisp32 Reg.R11 Reg.RCX 8)
-        // Set RDI = closure (first arg)
-        let setClosure = SA.Instr(X64.movRegReg Reg.RDI Reg.RCX)
-        // Set remaining args in RSI, RDX, RCX, R8, R9
-        let argRegs = [| Reg.RSI; Reg.RDX; Reg.RCX; Reg.R8; Reg.R9 |]
+    | Low.LetCall(vr, _target, funcName, _typeArgs, retTy, args, body) ->
+        // Spill all live VRegs from caller-save registers before call
+        let spillCode = spillCallerSaveRegs ctx
+        // Set up args in System V registers: RDI, RSI, RDX, RCX, R8, R9
+        let argRegs = [| Reg.RDI; Reg.RSI; Reg.RDX; Reg.RCX; Reg.R8; Reg.R9 |]
         let setArgs =
             args |> List.mapi (fun i arg ->
                 if i < argRegs.Length then loadAtomTo ctx arg argRegs.[i]
@@ -506,26 +546,139 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
         freeAtoms ctx args
         // Sync R12 → context before call
         let syncR12 = SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.AllocPtr Reg.R12)
-        // Call via R11
-        let call = SA.Instr(callReg Reg.R11)
+        // Load function pointer from function table
+        let loadAndCall =
+            match ctx.FuncIds.TryGetValue(funcName) with
+            | true, funcId ->
+                SA.seqList [
+                    SA.Instr(movRegMemDisp32 Reg.RAX Reg.R14 Ctx.CtxOff.FuncTableBase)
+                    SA.Instr(movRegMemDisp32 Reg.RAX Reg.RAX (funcId * 8))
+                    SA.Instr(callReg Reg.RAX)
+                ]
+            | _ ->
+                SA.seqList [SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX); SA.Instr(X64.int3())]
         // Reload R12 after call
         let reloadR12 = SA.Instr(movRegMemDisp32 Reg.R12 Reg.R14 Ctx.CtxOff.AllocPtr)
         let loc = allocate ctx vr
         ctx.VRegIsPtr.[vr] <- isPointerTy retTy
         let store = storeTo loc
+        SA.seqList [spillCode; setArgs; syncR12; loadAndCall; reloadR12; store; gen ctx body]
+
+    | Low.LetClosureCall(vr, closure, args, retTy, body) ->
+        // Spill all live VRegs from caller-save registers before call
+        let spillCode = spillCallerSaveRegs ctx
+        // Load closure into RCX, funcPtr into R11, set up args, call
+        let loadClosure = loadAtomTo ctx closure Reg.RCX
+        freeAtom ctx closure
+        let loadFuncPtr = SA.Instr(movRegMemDisp32 Reg.R11 Reg.RCX 8)
+        let setClosure = SA.Instr(X64.movRegReg Reg.RDI Reg.RCX)
+        let argRegs = [| Reg.RSI; Reg.RDX; Reg.RCX; Reg.R8; Reg.R9 |]
+        let setArgs =
+            args |> List.mapi (fun i arg ->
+                if i < argRegs.Length then loadAtomTo ctx arg argRegs.[i]
+                else SA.Nil) |> SA.seqList
+        freeAtoms ctx args
+        let syncR12 = SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.AllocPtr Reg.R12)
+        let call = SA.Instr(callReg Reg.R11)
+        let reloadR12 = SA.Instr(movRegMemDisp32 Reg.R12 Reg.R14 Ctx.CtxOff.AllocPtr)
+        let loc = allocate ctx vr
+        ctx.VRegIsPtr.[vr] <- isPointerTy retTy
+        let store = storeTo loc
         SA.seqList [
-            loadClosure; loadFuncPtr; setClosure; setArgs
+            spillCode; loadClosure; loadFuncPtr; setClosure; setArgs
             syncR12; call; reloadR12
             store; gen ctx body
         ]
 
-    | Low.LetBuiltin(vr, _builtinName, args, retTy, body) ->
+    | Low.LetBuiltin(vr, builtinName, args, retTy, body) ->
+        // Set up args in System V registers
+        let argRegs = [| Reg.RDI; Reg.RSI; Reg.RDX; Reg.RCX; Reg.R8; Reg.R9 |]
+        let setArgs =
+            args |> List.mapi (fun i arg ->
+                if i < argRegs.Length then loadAtomTo ctx arg argRegs.[i]
+                else SA.Nil) |> SA.seqList
         freeAtoms ctx args
+
+        let callCode =
+            match ctx.BuiltinIds.TryGetValue(builtinName) with
+            | true, bId ->
+                // Dispatch via builtin table (after func table in context)
+                SA.seqList [
+                    SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.AllocPtr Reg.R12)
+                    SA.Instr(movRegMemDisp32 Reg.RAX Reg.R14 Ctx.CtxOff.BuiltinTableBase)
+                    SA.Instr(movRegMemDisp32 Reg.RAX Reg.RAX (bId * 8))
+                    SA.Instr(callReg Reg.RAX)
+                    SA.Instr(movRegMemDisp32 Reg.R12 Reg.R14 Ctx.CtxOff.AllocPtr)
+                ]
+            | _ ->
+                // Inline builtins for common operations
+                match builtinName with
+                | s when s.StartsWith("env_get_") ->
+                    // env_get_N: load env slot N from closure (__env param)
+                    // Closure layout: [header:8][funcPtr:8][env0:8][env1:8]...
+                    let idx = int (s.Substring(8))
+                    match ctx.EnvVreg with
+                    | Some envVr ->
+                        let loadEnv = loadAtomTo ctx (Low.Vreg envVr) Reg.RAX
+                        let offset = 16 + idx * 8  // skip header + funcPtr
+                        SA.seqList [loadEnv; SA.Instr(movRegMemDisp32 Reg.RAX Reg.RAX offset)]
+                    | None ->
+                        SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)
+                | "alloc_box" ->
+                    // Box = heap object with kind=5, 1 slot (the value)
+                    let pointerSlots = [| true |]
+                    let typeId = ctx.TypeDescs.Register(pointerSlots)
+                    let headerImm = encodeHeader ObjKind.Box 0 1 typeId
+                    SA.seqList [
+                        // Save arg (in RDI) to stack temporarily
+                        SA.Instr(X64.push Reg.RDI)
+                        genBumpAlloc ctx 16 headerImm (fun () ->
+                            SA.seqList [
+                                // Write value (saved on stack) to slot 0
+                                SA.Instr(X64.pop Reg.RAX)
+                                SA.Instr(movMemDisp32Reg Reg.RCX 8 Reg.RAX)
+                            ])
+                        SA.Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                    ]
+                | "load_box" ->
+                    // Load value from box: [RDI + 8]
+                    SA.Instr(movRegMemDisp32 Reg.RAX Reg.RDI 8)
+                | "store_box" ->
+                    // Store value to box: [RDI + 8] = RSI
+                    SA.seqList [
+                        SA.Instr(movMemDisp32Reg Reg.RDI 8 Reg.RSI)
+                        SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX) // returns unit
+                    ]
+                | s when s.StartsWith("field_set_") ->
+                    // field_set_N: [RDI + 8 + N*8] = RSI
+                    let idx = int (s.Substring(10))
+                    SA.seqList [
+                        SA.Instr(movMemDisp32Reg Reg.RDI (8 + idx * 8) Reg.RSI)
+                        SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)
+                    ]
+                | "array_get" ->
+                    // array_get(arr, idx): [RDI + 16 + RSI*8]
+                    SA.seqList [
+                        SA.Instr(X64.shlImm Reg.RSI 3) // RSI *= 8
+                        SA.Instr(X64.addRegReg Reg.RSI Reg.RDI)
+                        SA.Instr(movRegMemDisp32 Reg.RAX Reg.RSI 16)
+                    ]
+                | "array_set" ->
+                    // array_set(arr, idx, val): [RDI + 16 + RSI*8] = RDX
+                    SA.seqList [
+                        SA.Instr(X64.shlImm Reg.RSI 3) // RSI *= 8
+                        SA.Instr(X64.addRegReg Reg.RSI Reg.RDI)
+                        SA.Instr(movMemDisp32Reg Reg.RSI 16 Reg.RDX)
+                        SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)
+                    ]
+                | _ ->
+                    // Unknown builtin — return 0
+                    SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)
+
         let loc = allocate ctx vr
         ctx.VRegIsPtr.[vr] <- isPointerTy retTy
         let store = storeTo loc
-        // TODO: dispatch builtins
-        SA.seqList [SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX); store; gen ctx body]
+        SA.seqList [setArgs; callCode; store; gen ctx body]
 
     // ========================================================================
     // Control flow
@@ -550,7 +703,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
     | Low.Return atom ->
         let load = loadAtom ctx atom
         freeAtom ctx atom
-        SA.seqList [load; genEpilogue]
+        SA.seqList [load; genReturnEpilogue]
 
     | Low.Label(name, body) ->
         SA.LabelBlock [(name, gen ctx body)]
@@ -572,29 +725,84 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
         SA.seqList [load; SA.Instr(X64.int3())]
 
 // ============================================================================
+// Prologue / epilogue
+// ============================================================================
+
+/// Main entry point prologue (called from .NET via delegate)
+/// Saves R12/R14, sets R14=RDI (context), loads R12 from context
+let private mainPrologue = SA.seqList [
+    SA.Instr(X64.push Reg.RBP)
+    SA.Instr(X64.movRegReg Reg.RBP Reg.RSP)
+    SA.Instr(X64.subImm32 Reg.RSP 256)
+    SA.Instr(movMemDisp32Reg Reg.RBP -8 Reg.R12)
+    SA.Instr(movMemDisp32Reg Reg.RBP -16 Reg.R14)
+    SA.Instr(X64.movRegReg Reg.R14 Reg.RDI)
+    SA.Instr(movRegMemDisp32 Reg.R12 Reg.R14 Ctx.CtxOff.AllocPtr)
+]
+
+/// Internal function prologue (called from other compiled code)
+/// R14 already set, loads R12 from context
+let private internalPrologue = SA.seqList [
+    SA.Instr(X64.push Reg.RBP)
+    SA.Instr(X64.movRegReg Reg.RBP Reg.RSP)
+    SA.Instr(X64.subImm32 Reg.RSP 256)
+    SA.Instr(movRegMemDisp32 Reg.R12 Reg.R14 Ctx.CtxOff.AllocPtr)
+]
+
+/// Internal function epilogue — sync R12, standard frame teardown
+let private internalEpilogue = SA.seqList [
+    SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.AllocPtr Reg.R12)
+    SA.Instr(X64.movRegReg Reg.RSP Reg.RBP)
+    SA.Instr(X64.pop Reg.RBP)
+    SA.Ret
+]
+
+// ============================================================================
 // Entry points
 // ============================================================================
+
+/// Compile a single function body to structured assembly
+/// funcName: for label naming; paramVregs: VRegs to bind args to
+let compileFunction (backend: BI.IBackend) (funcName: string)
+                    (e: Low.Expr) (paramVregs: Low.VReg list)
+                    (funcIds: System.Collections.Generic.Dictionary<string, int>)
+                    (builtinIds: System.Collections.Generic.Dictionary<string, int>)
+                    (typeDescs: TypeDescTable) (isMain: bool)
+                    : byte[] * RtGc.StackMapEntry[] =
+    labelCounter <- 0
+    isMainFunction <- isMain
+    // For closure functions, first param is __env (the closure pointer)
+    let envVreg = if isMain then None else match paramVregs with vr :: _ -> Some vr | _ -> None
+    let ctx = mkCtx e funcIds builtinIds typeDescs envVreg
+    // Bind parameter VRegs to argument registers
+    let argRegs = [| Reg.RDI; Reg.RSI; Reg.RDX; Reg.RCX; Reg.R8; Reg.R9 |]
+    let paramBinds =
+        paramVregs |> List.mapi (fun i vr ->
+            if i < argRegs.Length then
+                let loc = allocate ctx vr
+                ctx.VRegIsPtr.[vr] <- true // conservative
+                match loc with
+                | InReg reg -> SA.Instr(X64.movRegReg reg argRegs.[i])
+                | OnStack offset -> SA.Instr(movMemDisp32Reg Reg.RBP offset argRegs.[i])
+            else SA.Nil
+        ) |> SA.seqList
+
+    let prologue = if isMain then mainPrologue else internalPrologue
+    let body = gen ctx e
+    let asm = SA.seqList [prologue; paramBinds; body]
+    let code = SA.compile backend funcName asm
+    (code, ctx.StackMaps.ToArray())
 
 /// Generate structured assembly from LowIR, wrapped in function prologue/epilogue
 /// Returns (asm, TypeDescTable, StackMapEntry[])
 let generateWithRuntime (e: Low.Expr) : SA.S * TypeDescTable * RtGc.StackMapEntry[] =
     labelCounter <- 0
-    let ctx = mkCtx e
-    let prologue = SA.seqList [
-        // Standard prologue
-        SA.Instr(X64.push Reg.RBP)
-        SA.Instr(X64.movRegReg Reg.RBP Reg.RSP)
-        SA.Instr(X64.subImm32 Reg.RSP 256)
-        // Save callee-saved regs (R12, R14)
-        SA.Instr(movMemDisp32Reg Reg.RBP -8 Reg.R12)
-        SA.Instr(movMemDisp32Reg Reg.RBP -16 Reg.R14)
-        // R14 = context base (passed in RDI)
-        SA.Instr(X64.movRegReg Reg.R14 Reg.RDI)
-        // R12 = cached AllocPtr from context
-        SA.Instr(movRegMemDisp32 Reg.R12 Reg.R14 Ctx.CtxOff.AllocPtr)
-    ]
+    let funcIds = System.Collections.Generic.Dictionary<string, int>()
+    let builtinIds = System.Collections.Generic.Dictionary<string, int>()
+    let typeDescs = TypeDescTable()
+    let ctx = mkCtx e funcIds builtinIds typeDescs None
     let body = gen ctx e
-    let asm = SA.seqList [prologue; body]
+    let asm = SA.seqList [mainPrologue; body]
     (asm, ctx.TypeDescs, ctx.StackMaps.ToArray())
 
 /// Generate structured assembly (backward-compatible, no runtime info)
