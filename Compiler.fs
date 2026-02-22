@@ -118,6 +118,9 @@ let compileModule (backend: BI.IBackend) (linear: L.LExpr) : CompiledModule =
     builtinIds.["print_str"] <- 3
     builtinIds.["print_float_ln"] <- 4
     builtinIds.["print_float"] <- 5
+    builtinIds.["string_eq"] <- 6
+    builtinIds.["string_cmp"] <- 7
+    builtinIds.["string_concat"] <- 8
     let typeDescs = ObjectLayout.TypeDescTable()
 
     // 3. Compile each function body

@@ -13,6 +13,9 @@ open Fsc.ObjectLayout
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type BuiltinDelegate = delegate of int64 -> int64
 
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type Builtin2Delegate = delegate of int64 * int64 -> int64
+
 let private printIntLn (n: int64) : int64 =
     Console.WriteLine(n)
     0L
@@ -55,8 +58,73 @@ let private printFloat (bits: int64) : int64 =
     Console.Write(f)
     0L
 
+let private readStringBytes (ptr: nativeint) : byte[] =
+    let byteLen = int (Marshal.ReadInt64(ptr, 8))
+    let bytes : byte[] = Array.zeroCreate byteLen
+    Marshal.Copy(ptr + 16n, bytes, 0, byteLen)
+    bytes
+
+let private stringEq (a: int64) (b: int64) : int64 =
+    if a = b then 1L  // same pointer
+    elif a = 0L || b = 0L then 0L
+    else
+        let ba = readStringBytes (nativeint a)
+        let bb = readStringBytes (nativeint b)
+        if ba.Length <> bb.Length then 0L
+        else
+            let mutable eq = true
+            for i in 0 .. ba.Length - 1 do
+                if ba.[i] <> bb.[i] then eq <- false
+            if eq then 1L else 0L
+
+let private stringCmp (a: int64) (b: int64) : int64 =
+    if a = b then 0L
+    elif a = 0L then -1L
+    elif b = 0L then 1L
+    else
+        let ba = readStringBytes (nativeint a)
+        let bb = readStringBytes (nativeint b)
+        let minLen = min ba.Length bb.Length
+        let mutable result = 0
+        let mutable i = 0
+        while i < minLen && result = 0 do
+            result <- int ba.[i] - int bb.[i]
+            i <- i + 1
+        if result <> 0 then int64 result
+        elif ba.Length < bb.Length then -1L
+        elif ba.Length > bb.Length then 1L
+        else 0L
+
+let private stringConcat (a: int64) (b: int64) : int64 =
+    // Allocate a new string object from the heap's bump allocator
+    let ba = if a <> 0L then readStringBytes (nativeint a) else [||]
+    let bb = if b <> 0L then readStringBytes (nativeint b) else [||]
+    let totalLen = ba.Length + bb.Length
+    let paddedLen = (totalLen + 7) &&& ~~~7
+    let totalSize = 16 + paddedLen  // header + length + bytes
+    // Read allocPtr from context
+    let allocPtr = RtContext.readCtx64 RtContext.CtxOff.AllocPtr
+    let allocEnd = RtContext.readCtx64 RtContext.CtxOff.AllocEnd
+    if allocPtr + int64 totalSize > allocEnd then
+        // TODO: trigger GC
+        0L
+    else
+        let ptr = nativeint allocPtr
+        // Write header: kind=4 (string), slotCount=0, typeId=0
+        let header = 4L ||| (int64 0 <<< 16)
+        Marshal.WriteInt64(ptr, header)
+        Marshal.WriteInt64(ptr + 8n, int64 totalLen)
+        Marshal.Copy(ba, 0, ptr + 16n, ba.Length)
+        Marshal.Copy(bb, 0, ptr + 16n + nativeint ba.Length, bb.Length)
+        // Zero-pad
+        for i in totalLen .. paddedLen - 1 do
+            Marshal.WriteByte(ptr + 16n + nativeint i, 0uy)
+        // Update allocPtr
+        RtContext.writeCtx64 RtContext.CtxOff.AllocPtr (allocPtr + int64 totalSize)
+        int64 ptr
+
 // Keep delegate references alive to prevent GC collection
-let private builtinDelegates = [|
+let private builtinDelegates1 : BuiltinDelegate[] = [|
     BuiltinDelegate(printIntLn)    // index 0: print_int_ln
     BuiltinDelegate(printInt)      // index 1: print_int
     BuiltinDelegate(printStrLn)    // index 2: print_str_ln
@@ -65,12 +133,21 @@ let private builtinDelegates = [|
     BuiltinDelegate(printFloat)    // index 5: print_float
 |]
 
+let private builtinDelegates2 : Builtin2Delegate[] = [|
+    Builtin2Delegate(stringEq)     // index 6: string_eq
+    Builtin2Delegate(stringCmp)    // index 7: string_cmp
+    Builtin2Delegate(stringConcat) // index 8: string_concat
+|]
+
 let private setupBuiltinTable () : nativeint =
-    let numBuiltins = builtinDelegates.Length
+    let numBuiltins = builtinDelegates1.Length + builtinDelegates2.Length
     let table = Marshal.AllocHGlobal(numBuiltins * 8)
-    for i in 0 .. numBuiltins - 1 do
-        let fptr = Marshal.GetFunctionPointerForDelegate(builtinDelegates.[i])
+    for i in 0 .. builtinDelegates1.Length - 1 do
+        let fptr = Marshal.GetFunctionPointerForDelegate(builtinDelegates1.[i])
         Marshal.WriteInt64(table + nativeint (i * 8), int64 fptr)
+    for i in 0 .. builtinDelegates2.Length - 1 do
+        let fptr = Marshal.GetFunctionPointerForDelegate(builtinDelegates2.[i])
+        Marshal.WriteInt64(table + nativeint ((builtinDelegates1.Length + i) * 8), int64 fptr)
     writeCtx64 CtxOff.BuiltinTableBase (int64 table)
     writeCtx64 CtxOff.BuiltinTableCount (int64 numBuiltins)
     table

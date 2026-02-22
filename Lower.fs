@@ -105,6 +105,11 @@ let private isFloatType (ty: FSharpType) =
     (let fn = safeFullName ty.TypeDefinition
      fn = "System.Double" || fn = "System.Single" || fn = "float" || fn = "float32")
 
+let private isStringType (ty: FSharpType) =
+    ty.HasTypeDefinition &&
+    (let fn = safeFullName ty.TypeDefinition
+     fn = "System.String" || fn = "string")
+
 let private isIntType (ty: FSharpType) =
     ty.HasTypeDefinition &&
     (let fn = safeFullName ty.TypeDefinition
@@ -500,6 +505,16 @@ and private tryLowerOperatorWithArgTypes (v: FSharpMemberOrFunctionOrValue) (raw
         | ("ToInt" | "ToInt32" | "ToInt16" | "ToInt64" | "ToByte" | "ToSByte"
           | "ToUInt16" | "ToUInt32" | "ToUInt64"), [a] ->
             Some(Builtin("float_to_int", [a]))
+        | _ -> None
+    | Some ty when isStringType ty ->
+        match name, loweredArgs with
+        | "op_Equality", [a; b] -> Some(Builtin("string_eq", [a; b]))
+        | "op_Inequality", [a; b] -> Some(If(Builtin("string_eq", [a; b]), Lit(LBool false), Lit(LBool true)))
+        | "op_LessThan", [a; b] -> Some(Op(ICmp(W32, Lt), [Builtin("string_cmp", [a; b]); Lit(LInt 0L)]))
+        | "op_LessThanOrEqual", [a; b] -> Some(Op(ICmp(W32, Le), [Builtin("string_cmp", [a; b]); Lit(LInt 0L)]))
+        | "op_GreaterThan", [a; b] -> Some(Op(ICmp(W32, Gt), [Builtin("string_cmp", [a; b]); Lit(LInt 0L)]))
+        | "op_GreaterThanOrEqual", [a; b] -> Some(Op(ICmp(W32, Ge), [Builtin("string_cmp", [a; b]); Lit(LInt 0L)]))
+        | "op_Addition", [a; b] -> Some(Builtin("string_concat", [a; b]))
         | _ -> None
     | Some ty when isIntType ty ->
         let w = widthOf ty
