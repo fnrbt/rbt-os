@@ -85,8 +85,15 @@ let private memberName (v: FSharpMemberOrFunctionOrValue) =
 
 /// Get the tag (index) of a union case by finding it in its declaring type
 let private unionCaseTag (uc: FSharpUnionCase) =
-    let parentCases = uc.ReturnType.TypeDefinition.UnionCases
-    parentCases |> Seq.findIndex (fun c -> c.Name = uc.Name)
+    try
+        let parentCases = uc.ReturnType.TypeDefinition.UnionCases
+        parentCases |> Seq.findIndex (fun c -> c.Name = uc.Name)
+    with :? System.Collections.Generic.KeyNotFoundException ->
+        // FSharp.Core types (Option, Result, etc.) — use well-known tags
+        match uc.Name with
+        | "None" -> 0 | "Some" -> 1  // Option<T>
+        | "Ok" -> 0 | "Error" -> 1   // Result<T,E>
+        | _ -> failwithf "Unknown built-in union case: %s" uc.Name
 
 // ============================================================================
 // Operator recognition
