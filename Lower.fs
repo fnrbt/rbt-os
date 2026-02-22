@@ -89,10 +89,11 @@ let private unionCaseTag (uc: FSharpUnionCase) =
         let parentCases = uc.ReturnType.TypeDefinition.UnionCases
         parentCases |> Seq.findIndex (fun c -> c.Name = uc.Name)
     with :? System.Collections.Generic.KeyNotFoundException ->
-        // FSharp.Core types (Option, Result, etc.) — use well-known tags
+        // FSharp.Core types (Option, Result, List, etc.) — use well-known tags
         match uc.Name with
-        | "None" -> 0 | "Some" -> 1  // Option<T>
-        | "Ok" -> 0 | "Error" -> 1   // Result<T,E>
+        | "None" -> 0 | "Some" -> 1          // Option<T>
+        | "Ok" -> 0 | "Error" -> 1           // Result<T,E>
+        | "Empty" | "op_Nil" -> 0 | "op_ColonColon" | "Cons" -> 1 // List<T>: [] = 0, (::) = 1
         | _ -> failwithf "Unknown built-in union case: %s" uc.Name
 
 // ============================================================================
@@ -578,6 +579,87 @@ and private desugarPrintfn (gen: NameGen) (fmt: string) (withNewline: bool) : Ex
         let arg = gen.Fresh("_u")
         Lambda(arg, TUnknown, Lit LUnit)
 
+// ── List operation desugaring ──
+// F# lists are DU: Empty(tag=0) | Cons(tag=1, head, tail)
+// We use the "FSharpList" type name for the union.
+
+and private desugarListMap (gen: NameGen) (f: Expr) (lst: Expr) : Expr =
+    let mapN = gen.Fresh("listMap")
+    let fN = gen.Fresh("mf")
+    let lN = gen.Fresh("ml")
+    let hdN = gen.Fresh("hd")
+    let tlN = gen.Fresh("tl")
+    let newHdN = gen.Fresh("nhd")
+    // letrec listMap(f, lst) = if tag(lst)=0 then [] else let hd=field(lst,1,0) in let tl=field(lst,1,1) in Cons(f(hd), listMap(f, tl))
+    LetRec(
+        [(mapN, [(fN, TUnknown); (lN, TUnknown)], TUnknown,
+            If(UnionTest(Var(lN, TUnknown), 0),
+                Union("FSharpList", "Empty", 0, []),
+                Let(hdN, TUnknown, UnionField(Var(lN, TUnknown), 1, 0),
+                Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
+                Let(newHdN, TUnknown, Apply(Var(fN, TUnknown), Var(hdN, TUnknown)),
+                    Union("FSharpList", "Cons", 1,
+                        [Var(newHdN, TUnknown);
+                         Call(None, mapN, [], TUnknown, [Var(fN, TUnknown); Var(tlN, TUnknown)])])))))
+        )],
+        Call(None, mapN, [], TUnknown, [f; lst])
+    )
+
+and private desugarListFilter (gen: NameGen) (f: Expr) (lst: Expr) : Expr =
+    let filterN = gen.Fresh("listFilter")
+    let fN = gen.Fresh("ff")
+    let lN = gen.Fresh("fl")
+    let hdN = gen.Fresh("hd")
+    let tlN = gen.Fresh("tl")
+    let restN = gen.Fresh("rest")
+    LetRec(
+        [(filterN, [(fN, TUnknown); (lN, TUnknown)], TUnknown,
+            If(UnionTest(Var(lN, TUnknown), 0),
+                Union("FSharpList", "Empty", 0, []),
+                Let(hdN, TUnknown, UnionField(Var(lN, TUnknown), 1, 0),
+                Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
+                Let(restN, TUnknown, Call(None, filterN, [], TUnknown, [Var(fN, TUnknown); Var(tlN, TUnknown)]),
+                    If(Apply(Var(fN, TUnknown), Var(hdN, TUnknown)),
+                        Union("FSharpList", "Cons", 1, [Var(hdN, TUnknown); Var(restN, TUnknown)]),
+                        Var(restN, TUnknown))))))
+        )],
+        Call(None, filterN, [], TUnknown, [f; lst])
+    )
+
+and private desugarListFold (gen: NameGen) (f: Expr) (acc: Expr) (lst: Expr) : Expr =
+    let foldN = gen.Fresh("listFold")
+    let fN = gen.Fresh("fld_f")
+    let aN = gen.Fresh("fld_a")
+    let lN = gen.Fresh("fld_l")
+    let hdN = gen.Fresh("hd")
+    let tlN = gen.Fresh("tl")
+    let newAccN = gen.Fresh("nacc")
+    LetRec(
+        [(foldN, [(fN, TUnknown); (aN, TUnknown); (lN, TUnknown)], TUnknown,
+            If(UnionTest(Var(lN, TUnknown), 0),
+                Var(aN, TUnknown),
+                Let(hdN, TUnknown, UnionField(Var(lN, TUnknown), 1, 0),
+                Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
+                Let(newAccN, TUnknown, Apply(Apply(Var(fN, TUnknown), Var(aN, TUnknown)), Var(hdN, TUnknown)),
+                    Call(None, foldN, [], TUnknown, [Var(fN, TUnknown); Var(newAccN, TUnknown); Var(tlN, TUnknown)])))))
+        )],
+        Call(None, foldN, [], TUnknown, [f; acc; lst])
+    )
+
+and private desugarListLength (gen: NameGen) (lst: Expr) : Expr =
+    let lenN = gen.Fresh("listLen")
+    let lN = gen.Fresh("ll")
+    let tlN = gen.Fresh("tl")
+    LetRec(
+        [(lenN, [(lN, TUnknown)], TUnknown,
+            If(UnionTest(Var(lN, TUnknown), 0),
+                Lit(LInt 0L),
+                Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
+                    Op(IAdd W32, [Lit(LInt 1L); Call(None, lenN, [], TUnknown, [Var(tlN, TUnknown)])]))))
+        ],
+        Call(None, lenN, [], TUnknown, [lst])
+    )
+
 and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FSharpMemberOrFunctionOrValue) (name: string) (loweredArgs: Expr list) (rawArgs: FSharpExpr list) (tyArgs: FSharpType list) (returnTy: Ty) : Expr =
     match name with
     | "op_PipeRight" ->
@@ -622,6 +704,38 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
         match loweredArgs, tyArgs with
         | [e], [targetTy] -> Downcast(e, lowerType targetTy)
         | _ -> Call(None, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── List.map f list → recursive map building new list ──
+    | "Map" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
+        match loweredArgs with
+        | [f; lst] -> desugarListMap gen f lst
+        | _ ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── List.filter f list → recursive filter ──
+    | "Filter" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
+        match loweredArgs with
+        | [f; lst] -> desugarListFilter gen f lst
+        | _ ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── List.fold f acc list → recursive fold ──
+    | "Fold" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
+        match loweredArgs with
+        | [f; acc; lst] -> desugarListFold gen f acc lst
+        | _ ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── List.length list → recursive length count ──
+    | "Length" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
+        match loweredArgs with
+        | [lst] -> desugarListLength gen lst
+        | _ ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
     // ── Array.init n f → create array, fill with f(i) ──
     | "Initialize" ->

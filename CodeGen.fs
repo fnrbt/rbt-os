@@ -32,6 +32,7 @@ type AllocCtx = {
     BuiltinIds: System.Collections.Generic.Dictionary<string, int>
     EnvVreg: Low.VReg option
     LabelLocs: System.Collections.Generic.Dictionary<string, System.Collections.Generic.Dictionary<Low.VReg, Location>>
+    StringPool: System.Collections.Generic.Dictionary<string, nativeint>
 }
 
 // ============================================================================
@@ -109,6 +110,7 @@ let private mkCtx (e: Low.Expr) (funcIds: System.Collections.Generic.Dictionary<
         BuiltinIds = builtinIds
         EnvVreg = envVreg
         LabelLocs = System.Collections.Generic.Dictionary()
+        StringPool = System.Collections.Generic.Dictionary()
     }
 
 let private allocate (ctx: AllocCtx) (vr: Low.VReg) : Location =
@@ -138,6 +140,32 @@ let private free (ctx: AllocCtx) (vr: Low.VReg) =
     | _ -> ()
 
 // ============================================================================
+// String pool — allocate string literals in native memory
+// ============================================================================
+
+let private allocString (ctx: AllocCtx) (s: string) : nativeint =
+    match ctx.StringPool.TryGetValue(s) with
+    | true, ptr -> ptr
+    | false, _ ->
+        let bytes = System.Text.Encoding.UTF8.GetBytes(s)
+        let byteLen = bytes.Length
+        let paddedLen = (byteLen + 7) &&& ~~~7
+        let totalSize = 8 + 8 + paddedLen   // header + length + bytes
+        let ptr = System.Runtime.InteropServices.Marshal.AllocHGlobal(totalSize)
+        // Write header: kind=4 (string), slotCount=byteLen
+        let header = encodeHeader ObjKind.String 0 byteLen 0
+        System.Runtime.InteropServices.Marshal.WriteInt64(ptr, header)
+        // Write length (character count)
+        System.Runtime.InteropServices.Marshal.WriteInt64(ptr + 8n, int64 s.Length)
+        // Write UTF-8 bytes
+        System.Runtime.InteropServices.Marshal.Copy(bytes, 0, ptr + 16n, byteLen)
+        // Zero-pad remaining bytes
+        for i in byteLen .. paddedLen - 1 do
+            System.Runtime.InteropServices.Marshal.WriteByte(ptr + 16n + nativeint i, 0uy)
+        ctx.StringPool.[s] <- ptr
+        ptr
+
+// ============================================================================
 // Load / Store helpers
 // ============================================================================
 
@@ -147,7 +175,7 @@ let private loadAtom (ctx: AllocCtx) (a: Low.Atom) : SA.S =
     | Low.Lit(LIR.LFloat _) -> SA.Instr(X64.movImm64 Reg.RAX 0UL)
     | Low.Lit(LIR.LBool b) -> SA.Instr(X64.movImm64 Reg.RAX (if b then 1UL else 0UL))
     | Low.Lit(LIR.LChar c) -> SA.Instr(X64.movImm64 Reg.RAX (uint64 (int c)))
-    | Low.Lit(LIR.LString _) -> SA.Instr(X64.movImm64 Reg.RAX 0UL)
+    | Low.Lit(LIR.LString s) -> SA.Instr(X64.movImm64 Reg.RAX (uint64 (int64 (allocString ctx s))))
     | Low.Lit LIR.LUnit -> SA.Instr(X64.movImm64 Reg.RAX 0UL)
     | Low.Vreg vr ->
         match ctx.VRegLoc.TryGetValue(vr) with
@@ -165,7 +193,7 @@ let private loadAtomTo (ctx: AllocCtx) (a: Low.Atom) (dest: Reg) : SA.S =
     | Low.Lit(LIR.LFloat _) -> SA.Instr(X64.movImm64 dest 0UL)
     | Low.Lit(LIR.LBool b) -> SA.Instr(X64.movImm64 dest (if b then 1UL else 0UL))
     | Low.Lit(LIR.LChar c) -> SA.Instr(X64.movImm64 dest (uint64 (int c)))
-    | Low.Lit(LIR.LString _) -> SA.Instr(X64.movImm64 dest 0UL)
+    | Low.Lit(LIR.LString s) -> SA.Instr(X64.movImm64 dest (uint64 (int64 (allocString ctx s))))
     | Low.Lit LIR.LUnit -> SA.Instr(X64.movImm64 dest 0UL)
     | Low.Vreg vr ->
         match ctx.VRegLoc.TryGetValue(vr) with
