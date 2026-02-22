@@ -65,7 +65,15 @@ let rec private countUses (counts: System.Collections.Generic.Dictionary<Low.VRe
     | Low.LetMakeClosure(_, _, env, body) -> countAtomsUse counts env; countUses counts body
     | Low.Case(cond, thn, els) -> countAtomUse counts cond; countUses counts thn; countUses counts els
     | Low.Return a -> countAtomUse counts a
-    | Low.Label(_, body) -> countUses counts body
+    | Low.Label(_, body) ->
+        // Loop body: multiply use counts by a large factor so VRegs defined
+        // outside the loop are never freed during a single iteration
+        let loopCounts = System.Collections.Generic.Dictionary<Low.VReg, int>()
+        countUses loopCounts body
+        for kvp in loopCounts do
+            match counts.TryGetValue(kvp.Key) with
+            | true, n -> counts.[kvp.Key] <- n + kvp.Value * 1000
+            | _ -> counts.[kvp.Key] <- kvp.Value * 1000
     | Low.Goto _ -> ()
     | Low.MultiLabel blocks -> blocks |> List.iter (fun (_, _, body) -> countUses counts body)
     | Low.LetTry(body, _, inExpr) -> countUses counts body; countUses counts inExpr
@@ -591,19 +599,19 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
         ]
 
     | Low.LetBuiltin(vr, builtinName, args, retTy, body) ->
-        // Set up args in System V registers
-        let argRegs = [| Reg.RDI; Reg.RSI; Reg.RDX; Reg.RCX; Reg.R8; Reg.R9 |]
-        let setArgs =
-            args |> List.mapi (fun i arg ->
-                if i < argRegs.Length then loadAtomTo ctx arg argRegs.[i]
-                else SA.Nil) |> SA.seqList
-        freeAtoms ctx args
-
-        let callCode =
+        let code =
             match ctx.BuiltinIds.TryGetValue(builtinName) with
             | true, bId ->
-                // Dispatch via builtin table (after func table in context)
+                // External builtin: spill, set up args, call
+                let spillCode = spillCallerSaveRegs ctx
+                let argRegs = [| Reg.RDI; Reg.RSI; Reg.RDX; Reg.RCX; Reg.R8; Reg.R9 |]
+                let setArgs =
+                    args |> List.mapi (fun i arg ->
+                        if i < argRegs.Length then loadAtomTo ctx arg argRegs.[i]
+                        else SA.Nil) |> SA.seqList
+                freeAtoms ctx args
                 SA.seqList [
+                    spillCode; setArgs
                     SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.AllocPtr Reg.R12)
                     SA.Instr(movRegMemDisp32 Reg.RAX Reg.R14 Ctx.CtxOff.BuiltinTableBase)
                     SA.Instr(movRegMemDisp32 Reg.RAX Reg.RAX (bId * 8))
@@ -611,74 +619,111 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                     SA.Instr(movRegMemDisp32 Reg.R12 Reg.R14 Ctx.CtxOff.AllocPtr)
                 ]
             | _ ->
-                // Inline builtins for common operations
+                // Inline builtins — load from VReg locations directly using RAX/RCX/RDX as scratch
                 match builtinName with
                 | s when s.StartsWith("env_get_") ->
-                    // env_get_N: load env slot N from closure (__env param)
-                    // Closure layout: [header:8][funcPtr:8][env0:8][env1:8]...
                     let idx = int (s.Substring(8))
+                    freeAtoms ctx args
                     match ctx.EnvVreg with
                     | Some envVr ->
                         let loadEnv = loadAtomTo ctx (Low.Vreg envVr) Reg.RAX
-                        let offset = 16 + idx * 8  // skip header + funcPtr
+                        let offset = 16 + idx * 8
                         SA.seqList [loadEnv; SA.Instr(movRegMemDisp32 Reg.RAX Reg.RAX offset)]
                     | None ->
                         SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)
                 | "alloc_box" ->
-                    // Box = heap object with kind=5, 1 slot (the value)
+                    // Load value to RAX, push, bump alloc, pop into slot
+                    let loadVal = loadAtom ctx (List.head args)
+                    freeAtoms ctx args
                     let pointerSlots = [| true |]
                     let typeId = ctx.TypeDescs.Register(pointerSlots)
                     let headerImm = encodeHeader ObjKind.Box 0 1 typeId
                     SA.seqList [
-                        // Save arg (in RDI) to stack temporarily
-                        SA.Instr(X64.push Reg.RDI)
+                        loadVal
+                        SA.Instr(X64.push Reg.RAX)
                         genBumpAlloc ctx 16 headerImm (fun () ->
                             SA.seqList [
-                                // Write value (saved on stack) to slot 0
                                 SA.Instr(X64.pop Reg.RAX)
                                 SA.Instr(movMemDisp32Reg Reg.RCX 8 Reg.RAX)
                             ])
                         SA.Instr(X64.movRegReg Reg.RAX Reg.RCX)
                     ]
                 | "load_box" ->
-                    // Load value from box: [RDI + 8]
-                    SA.Instr(movRegMemDisp32 Reg.RAX Reg.RDI 8)
+                    let loadBox = loadAtom ctx (List.head args)
+                    freeAtoms ctx args
+                    SA.seqList [loadBox; SA.Instr(movRegMemDisp32 Reg.RAX Reg.RAX 8)]
                 | "store_box" ->
-                    // Store value to box: [RDI + 8] = RSI
+                    // store_box(box, value): [box + 8] = value
+                    let loadBox = loadAtom ctx args.[0]
+                    let loadVal = loadAtom ctx args.[1]
+                    freeAtoms ctx args
                     SA.seqList [
-                        SA.Instr(movMemDisp32Reg Reg.RDI 8 Reg.RSI)
-                        SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX) // returns unit
+                        loadVal
+                        SA.Instr(X64.push Reg.RAX)
+                        loadBox
+                        SA.Instr(X64.movRegReg Reg.RCX Reg.RAX) // RCX = box
+                        SA.Instr(X64.pop Reg.RDX)               // RDX = val
+                        SA.Instr(movMemDisp32Reg Reg.RCX 8 Reg.RDX)
+                        SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)
                     ]
                 | s when s.StartsWith("field_set_") ->
-                    // field_set_N: [RDI + 8 + N*8] = RSI
                     let idx = int (s.Substring(10))
+                    let loadObj = loadAtom ctx args.[0]
+                    let loadVal = loadAtom ctx args.[1]
+                    freeAtoms ctx args
                     SA.seqList [
-                        SA.Instr(movMemDisp32Reg Reg.RDI (8 + idx * 8) Reg.RSI)
+                        loadVal
+                        SA.Instr(X64.push Reg.RAX)
+                        loadObj
+                        SA.Instr(X64.movRegReg Reg.RCX Reg.RAX) // RCX = obj
+                        SA.Instr(X64.pop Reg.RDX)               // RDX = val
+                        SA.Instr(movMemDisp32Reg Reg.RCX (8 + idx * 8) Reg.RDX)
                         SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)
                     ]
                 | "array_get" ->
-                    // array_get(arr, idx): [RDI + 16 + RSI*8]
+                    // array_get(arr, idx): result = [arr + 16 + idx*8]
+                    // Use push/pop to avoid register conflicts
+                    let loadArr = loadAtom ctx args.[0]
+                    let loadIdx = loadAtom ctx args.[1]
+                    freeAtoms ctx args
                     SA.seqList [
-                        SA.Instr(X64.shlImm Reg.RSI 3) // RSI *= 8
-                        SA.Instr(X64.addRegReg Reg.RSI Reg.RDI)
-                        SA.Instr(movRegMemDisp32 Reg.RAX Reg.RSI 16)
+                        loadArr
+                        SA.Instr(X64.push Reg.RAX)  // save arr on stack
+                        loadIdx
+                        SA.Instr(X64.movRegReg Reg.RCX Reg.RAX) // RCX = idx
+                        SA.Instr(X64.pop Reg.RAX)   // RAX = arr
+                        SA.Instr(X64.shlImm Reg.RCX 3)
+                        SA.Instr(X64.addRegReg Reg.RCX Reg.RAX)
+                        SA.Instr(movRegMemDisp32 Reg.RAX Reg.RCX 16)
                     ]
                 | "array_set" ->
-                    // array_set(arr, idx, val): [RDI + 16 + RSI*8] = RDX
+                    // array_set(arr, idx, val): [arr + 16 + idx*8] = val
+                    let loadArr = loadAtom ctx args.[0]
+                    let loadIdx = loadAtom ctx args.[1]
+                    let loadVal = loadAtom ctx args.[2]
+                    freeAtoms ctx args
                     SA.seqList [
-                        SA.Instr(X64.shlImm Reg.RSI 3) // RSI *= 8
-                        SA.Instr(X64.addRegReg Reg.RSI Reg.RDI)
-                        SA.Instr(movMemDisp32Reg Reg.RSI 16 Reg.RDX)
+                        loadVal
+                        SA.Instr(X64.push Reg.RAX)  // save val
+                        loadArr
+                        SA.Instr(X64.push Reg.RAX)  // save arr
+                        loadIdx
+                        SA.Instr(X64.movRegReg Reg.RCX Reg.RAX) // RCX = idx
+                        SA.Instr(X64.pop Reg.RAX)   // RAX = arr
+                        SA.Instr(X64.pop Reg.RDX)   // RDX = val
+                        SA.Instr(X64.shlImm Reg.RCX 3)
+                        SA.Instr(X64.addRegReg Reg.RCX Reg.RAX)
+                        SA.Instr(movMemDisp32Reg Reg.RCX 16 Reg.RDX)
                         SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)
                     ]
                 | _ ->
-                    // Unknown builtin — return 0
+                    freeAtoms ctx args
                     SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)
 
         let loc = allocate ctx vr
         ctx.VRegIsPtr.[vr] <- isPointerTy retTy
         let store = storeTo loc
-        SA.seqList [setArgs; callCode; store; gen ctx body]
+        SA.seqList [code; store; gen ctx body]
 
     // ========================================================================
     // Control flow
@@ -690,14 +735,34 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
         let caseLabel = freshLabel "case"
         let tLabel = freshLabel "then"
         let fLabel = freshLabel "else"
+        // Snapshot register state so both branches start from the same state
+        let snapFreeRegs = ctx.FreeRegs
+        let snapStackOff = ctx.StackOffset
+        let snapLoc = System.Collections.Generic.Dictionary<Low.VReg, Location>(ctx.VRegLoc)
+        let snapUses = System.Collections.Generic.Dictionary<Low.VReg, int>(ctx.VRegUses)
+        let snapIsPtr = System.Collections.Generic.Dictionary<Low.VReg, bool>(ctx.VRegIsPtr)
+        let thenCode = gen ctx thn
+        let thenStackOff = ctx.StackOffset
+        // Restore snapshot for else branch
+        ctx.FreeRegs <- snapFreeRegs
+        ctx.StackOffset <- snapStackOff
+        ctx.VRegLoc.Clear()
+        for kvp in snapLoc do ctx.VRegLoc.[kvp.Key] <- kvp.Value
+        ctx.VRegUses.Clear()
+        for kvp in snapUses do ctx.VRegUses.[kvp.Key] <- kvp.Value
+        ctx.VRegIsPtr.Clear()
+        for kvp in snapIsPtr do ctx.VRegIsPtr.[kvp.Key] <- kvp.Value
+        let elseCode = gen ctx els
+        // Use the deeper stack offset from either branch
+        ctx.StackOffset <- min thenStackOff ctx.StackOffset
         SA.LabelBlock [
             (caseLabel, SA.seqList [
                 condLoad
                 SA.Instr(X64.testRegReg Reg.RAX Reg.RAX)
                 SA.Br(BI.CNotZero Reg.RAX, tLabel, fLabel)
             ])
-            (tLabel, gen ctx thn)
-            (fLabel, gen ctx els)
+            (tLabel, thenCode)
+            (fLabel, elseCode)
         ]
 
     | Low.Return atom ->

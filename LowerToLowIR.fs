@@ -32,6 +32,16 @@ type private LowerState() =
         vars.[name] <- r
         r
 
+    /// Bind a variable, reusing the existing VReg if already bound
+    member _.BindOrReuse(name: string) =
+        match vars.TryGetValue(name) with
+        | true, r -> r
+        | _ ->
+            let r = nextVReg
+            nextVReg <- nextVReg + 1
+            vars.[name] <- r
+            r
+
     member _.Lookup(name: string) =
         match vars.TryGetValue(name) with
         | true, r -> r
@@ -88,14 +98,39 @@ let rec private hasLoopBack (k: string) (e: L.LExpr) : bool =
     | L.LLetTry(body, _, _, inExpr) -> hasLoopBack k body || hasLoopBack k inExpr
     | _ -> false
 
-/// Check if an expression ends with AppCont(k, ...) after prefix LLetVal/LLetPrim bindings
+/// Check if an expression ends with AppCont(k, ...) after prefix let-bindings
 let rec private trailingAppContTo (k: string) (e: L.LExpr) : bool =
     match e with
     | L.LAppCont(name, _) -> name = k
     | L.LLetVal(_, _, body) | L.LLetPrim(_, _, _, body)
-    | L.LLetDup(_, _, _, body) | L.LDrop(_, body) ->
+    | L.LLetDup(_, _, _, body) | L.LDrop(_, body)
+    | L.LLetCall(_, _, _, _, _, _, body) | L.LLetClosureCall(_, _, _, _, body)
+    | L.LLetBuiltin(_, _, _, _, body) | L.LLetAlloc(_, _, _, _, body)
+    | L.LLetField(_, _, _, body) | L.LLetTag(_, _, body)
+    | L.LLetNewArray(_, _, _, body) | L.LLetNewObj(_, _, _, body)
+    | L.LLetMakeClosure(_, _, _, body) ->
         trailingAppContTo k body
     | _ -> false
+
+/// Pre-bind all variable names in a linear chain of let-bindings (before the trailing AppCont).
+/// This allows the loop body to reference variables defined in the init region.
+let rec private preBindInitVars (st: LowerState) (e: L.LExpr) =
+    match e with
+    | L.LAppCont _ -> ()
+    | L.LLetVal(var, _, body) | L.LLetPrim(var, _, _, body)
+    | L.LLetCall(var, _, _, _, _, _, body) | L.LLetClosureCall(var, _, _, _, body)
+    | L.LLetBuiltin(var, _, _, _, body) | L.LLetField(var, _, _, body)
+    | L.LLetTag(var, _, body) | L.LLetNewArray(var, _, _, body)
+    | L.LLetNewObj(var, _, _, body) | L.LLetMakeClosure(var, _, _, body)
+    | L.LLetAlloc(var, _, _, _, body) ->
+        st.Bind(var) |> ignore
+        preBindInitVars st body
+    | L.LLetDup(v1, v2, _, body) ->
+        st.Bind(v1) |> ignore
+        st.Bind(v2) |> ignore
+        preBindInitVars st body
+    | L.LDrop(_, body) -> preBindInitVars st body
+    | _ -> ()
 
 /// Lower prefix bindings in the loop init region, then at the trailing AppCont,
 /// initialize loop param VRegs and splice in the loop body (Label + lowered kCbody).
@@ -110,19 +145,52 @@ let rec private lowerLoopInit (st: LowerState) (paramVregs: Low.VReg list) (loop
             | _ -> failwith "Mismatched"
         wrap paramVregs argAtoms loopBody
     | L.LLetVal(var, value, body) ->
-        let r = st.Bind(var)
+        let r = st.BindOrReuse(var)
         Low.LetAtom(r, atomOf st value, lowerLoopInit st paramVregs loopBody body)
     | L.LLetPrim(var, op, args, body) ->
-        let r = st.Bind(var)
+        let r = st.BindOrReuse(var)
         Low.LetPrim(r, op, atomsOf st args, lowerLoopInit st paramVregs loopBody body)
     | L.LLetDup(v1, v2, src, body) ->
         let srcAtom = atomOf st src
-        let r1 = st.Bind(v1)
-        let r2 = st.Bind(v2)
+        let r1 = st.BindOrReuse(v1)
+        let r2 = st.BindOrReuse(v2)
         Low.LetAtom(r1, srcAtom,
             Low.LetAtom(r2, Low.Vreg r1, lowerLoopInit st paramVregs loopBody body))
     | L.LDrop(_, body) ->
         lowerLoopInit st paramVregs loopBody body
+    | L.LLetNewArray(var, ty, elems, body) ->
+        let lelems = atomsOf st elems
+        let r = st.BindOrReuse(var)
+        Low.LetNewArray(r, ty, lelems, lowerLoopInit st paramVregs loopBody body)
+    | L.LLetAlloc(var, typeName, tag, fields, body) ->
+        let lfields = atomsOf st fields
+        let r = st.BindOrReuse(var)
+        Low.LetAlloc(r, typeName, tag, lfields, lowerLoopInit st paramVregs loopBody body)
+    | L.LLetCall(var, target, funcName, typeArgs, retTy, args, body) ->
+        let r = st.BindOrReuse(var)
+        Low.LetCall(r, optAtomOf st target, funcName, typeArgs, retTy, atomsOf st args,
+                    lowerLoopInit st paramVregs loopBody body)
+    | L.LLetClosureCall(var, closure, args, retTy, body) ->
+        let r = st.BindOrReuse(var)
+        Low.LetClosureCall(r, atomOf st closure, atomsOf st args, retTy,
+                          lowerLoopInit st paramVregs loopBody body)
+    | L.LLetBuiltin(var, builtinName, args, retTy, body) ->
+        let r = st.BindOrReuse(var)
+        Low.LetBuiltin(r, builtinName, atomsOf st args, retTy,
+                      lowerLoopInit st paramVregs loopBody body)
+    | L.LLetField(var, obj, idx, body) ->
+        let r = st.BindOrReuse(var)
+        Low.LetField(r, atomOf st obj, idx, lowerLoopInit st paramVregs loopBody body)
+    | L.LLetTag(var, obj, body) ->
+        let r = st.BindOrReuse(var)
+        Low.LetTag(r, atomOf st obj, lowerLoopInit st paramVregs loopBody body)
+    | L.LLetNewObj(var, ty, args, body) ->
+        let r = st.BindOrReuse(var)
+        Low.LetNewObj(r, ty, atomsOf st args, lowerLoopInit st paramVregs loopBody body)
+    | L.LLetMakeClosure(var, funcName, env, body) ->
+        let r = st.BindOrReuse(var)
+        Low.LetMakeClosure(r, funcName, atomsOf st env,
+                          lowerLoopInit st paramVregs loopBody body)
     | _ -> failwithf "Unexpected node in loop init: %A" e
 
 /// Bind continuation parameters from arguments, return the lowered continuation body
@@ -224,6 +292,8 @@ let rec private lowerWithCont (st: LowerState) (go: L.LExpr -> Low.Expr) (contNa
             // Loop pattern (possibly with prefix bindings before AppCont)
             let paramVregs = kParams |> List.map (fun p -> st.Bind(p))
             st.PushLoop(k, kParams, paramVregs)
+            // Pre-bind init region variables so the loop body can reference them
+            preBindInitVars st kBody
             let loopLabel = sprintf "loop_%s" k
             let loopBody = Low.Label(loopLabel, lowerWithCont st go contName contParams contBody kCbody)
             let result = lowerLoopInit st paramVregs loopBody kBody
@@ -341,6 +411,8 @@ let rec private lower (st: LowerState) (e: L.LExpr) : Low.Expr =
             // Loop pattern (possibly with prefix bindings before AppCont)
             let paramVregs = kParams |> List.map (fun p -> st.Bind(p))
             st.PushLoop(k, kParams, paramVregs)
+            // Pre-bind init region variables so the loop body can reference them
+            preBindInitVars st kBody
             let loopLabel = sprintf "loop_%s" k
             let loopBody = Low.Label(loopLabel, lower st kCbody)
             let result = lowerLoopInit st paramVregs loopBody kBody

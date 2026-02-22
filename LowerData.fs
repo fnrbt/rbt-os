@@ -113,7 +113,13 @@ let rec lower (env: TypeEnv) (expr: H.Expr) : L.Expr =
     | H.Op(op, args) -> L.Op(op, args |> List.map (lower env))
 
     | H.Call(target, name, typeArgs, returnTy, args) ->
-        L.Call(target |> Option.map (lower env), name, typeArgs, returnTy, args |> List.map (lower env))
+        // FCS represents array indexing as Call to GetArray/SetArray
+        match name, target, args with
+        | "GetArray", None, [a; i] -> L.ArrayGet(lower env a, lower env i)
+        | "SetArray", None, [a; i; v] -> L.ArraySet(lower env a, lower env i, lower env v)
+        | "GetLength", None, [a] -> L.Field(lower env a, 0)  // array length is slot 0
+        | _ ->
+            L.Call(target |> Option.map (lower env), name, typeArgs, returnTy, args |> List.map (lower env))
     | H.Apply(f, arg) -> L.Apply(lower env f, lower env arg)
     | H.Builtin(name, args) -> L.Builtin(name, args |> List.map (lower env))
 
