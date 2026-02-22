@@ -397,7 +397,11 @@ and convertTerm (e: L.Expr) : S.Term =
             // Try to attach b as the loop's "after" continuation
             match attachLoopAfter bTerm aTerm with
             | Some result -> result
-            | None -> replaceHalt (fun _ -> bTerm) aTerm
+            | None ->
+                replaceHalt (fun v ->
+                    match v with
+                    | S.ELit _ | S.EVar _ | S.ENull _ | S.EEnvGet _ | S.EDefaultValue _ -> bTerm
+                    | _ -> S.TSeq([S.SDo v], bTerm)) aTerm
         else
             let sa = stmtsOf a
             wrapStmts sa (convertTerm b)
