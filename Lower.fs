@@ -530,6 +530,27 @@ and private desugarArrayComprehension (gen: NameGen) (iVar: string) (iTy: Ty) (b
                 Break(0, [])))),
         arr)))))
 
+// ── Array.init desugaring ──
+and private desugarArrayInit (gen: NameGen) (nExpr: Expr) (f: Expr) : Expr =
+    let nV = gen.Fresh("n")
+    let arrV = gen.Fresh("arr")
+    let iV = gen.Fresh("i")
+    let n = Var(nV, TInt W32)
+    let arr = Var(arrV, TArray(TInt W32))
+    let idx = Var(iV, TInt W32)
+    Let(nV, TInt W32, nExpr,
+    Let(arrV, TArray(TInt W32), Builtin("array_create", [n; Lit(LInt 0L)]),
+    Seq(
+        Let(iV, TInt W32, Lit(LInt 0L),
+            Loop(If(Op(ICmp(W32, Lt), [idx; n]),
+                seqList [
+                    ArraySet(arr, idx, Apply(f, idx))
+                    Set(iV, Op(IAdd W32, [idx; Lit(LInt 1L)]))
+                    Continue 0
+                ],
+                Break(0, [])))),
+        arr)))
+
 // ── printfn desugaring ──
 and private tryExtractFormatString (args: Expr list) : string option =
     match args with
@@ -601,6 +622,26 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
         match loweredArgs, tyArgs with
         | [e], [targetTy] -> Downcast(e, lowerType targetTy)
         | _ -> Call(None, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── Array.init n f → create array, fill with f(i) ──
+    | "Initialize" ->
+        match loweredArgs with
+        | [nExpr; f] ->
+            desugarArrayInit gen nExpr f
+        | _ ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── arr.Length / Array.length → read length slot ──
+    | "get_Length" | "Length" ->
+        match objOpt with
+        | Some obj -> Builtin("array_length", [lowerExpr gen obj])
+        | None ->
+            match loweredArgs with
+            | [arr] -> Builtin("array_length", [arr])
+            | _ ->
+                let target = objOpt |> Option.map (lowerExpr gen)
+                Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
     // ── Array comprehension: [| for i in lo..hi -> body |] ──
     // FCS desugars to: ToArray(CreateSequence(Delay(fun() -> Map(fun(i) -> body, op_Range(lo, hi))))) :> IEnumerable

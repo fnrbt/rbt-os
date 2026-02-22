@@ -849,6 +849,11 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                         SA.Instr(movMemDisp32Reg Reg.RCX 16 Reg.RDX)
                         SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)
                     ]
+                | "array_length" ->
+                    // array_length(arr): read [arr + 8] (slot 0 = length)
+                    let loadArr = loadAtom ctx args.[0]
+                    freeAtoms ctx args
+                    SA.seqList [loadArr; SA.Instr(movRegMemDisp32 Reg.RAX Reg.RAX 8)]
                 | _ ->
                     freeAtoms ctx args
                     SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)
