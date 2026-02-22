@@ -1,0 +1,354 @@
+/// Lower Linear CPS to Low IR
+/// Eliminates: LetDup (becomes copy), Drop (eliminated), string vars (becomes VRegs)
+/// Converts: LetCont/AppCont → Label/Goto/MultiLabel
+module Fsc.LowerToLowIR
+
+open Fsc.Types
+module L = Fsc.Linearize
+module Low = Fsc.LowIR
+
+// ============================================================================
+// State
+// ============================================================================
+
+type private LowerState() =
+    let mutable nextVReg = 0
+    let vars = System.Collections.Generic.Dictionary<string, Low.VReg>()
+
+    /// Track current loop continuation for loop detection
+    let mutable currentLoopCont : (string * string list * Low.VReg list) option = None
+
+    /// Pending one-shot continuations that should be inlined at AppCont sites
+    let pendingConts = System.Collections.Generic.Dictionary<string, string list * L.LExpr>()
+
+    member _.Fresh() =
+        let v = nextVReg
+        nextVReg <- nextVReg + 1
+        v
+
+    member _.Bind(name: string) =
+        let r = nextVReg
+        nextVReg <- nextVReg + 1
+        vars.[name] <- r
+        r
+
+    member _.Lookup(name: string) =
+        match vars.TryGetValue(name) with
+        | true, r -> r
+        | _ -> failwithf "Variable %s not in scope" name
+
+    member _.SetVar(name: string, r: Low.VReg) =
+        vars.[name] <- r
+
+    member _.LoopCont with get() = currentLoopCont and set(v) = currentLoopCont <- v
+
+    member _.AddPendingCont(name, parms, body) = pendingConts.[name] <- (parms, body)
+    member _.RemovePendingCont(name) = pendingConts.Remove(name) |> ignore
+    member _.TryGetPendingCont(name) =
+        match pendingConts.TryGetValue(name) with
+        | true, v -> Some v
+        | _ -> None
+
+    /// Create a new state for a function body with given param names → VRegs
+    static member ForParams(parms: string list) =
+        let s = LowerState()
+        let vregs = parms |> List.map (fun p -> s.Bind(p))
+        s, vregs
+
+// ============================================================================
+// Lowering
+// ============================================================================
+
+let private atomOf (st: LowerState) (v: L.LValue) : Low.Atom =
+    match v with
+    | L.LLit lit -> Low.Lit lit
+    | L.LVar x -> Low.Vreg(st.Lookup x)
+
+let private atomsOf (st: LowerState) (vs: L.LValue list) : Low.Atom list =
+    vs |> List.map (atomOf st)
+
+let private optAtomOf (st: LowerState) (v: L.LValue option) : Low.Atom option =
+    v |> Option.map (atomOf st)
+
+/// Check if a continuation body contains a loop-back to the given continuation name
+let rec private hasLoopBack (k: string) (e: L.LExpr) : bool =
+    match e with
+    | L.LAppCont(name, _) when name = k -> true
+    | L.LLetVal(_, _, body) | L.LLetPrim(_, _, _, body) | L.LLetDup(_, _, _, body)
+    | L.LDrop(_, body) | L.LLetCall(_, _, _, _, _, _, body) | L.LLetClosureCall(_, _, _, _, body)
+    | L.LLetBuiltin(_, _, _, _, body) | L.LLetAlloc(_, _, _, _, body) | L.LLetField(_, _, _, body)
+    | L.LLetTag(_, _, body) | L.LLetNewArray(_, _, _, body) | L.LLetNewObj(_, _, _, body)
+    | L.LLetMakeClosure(_, _, _, body) ->
+        hasLoopBack k body
+    | L.LIf(_, thn, els) -> hasLoopBack k thn || hasLoopBack k els
+    | L.LLetCont(_, _, cb, b) -> hasLoopBack k cb || hasLoopBack k b
+    | L.LLetRec(_, body) -> hasLoopBack k body
+    | L.LLetTry(body, _, _, inExpr) -> hasLoopBack k body || hasLoopBack k inExpr
+    | _ -> false
+
+/// Bind continuation parameters from arguments, return the lowered continuation body
+let private bindParamsAndLower (st: LowerState) (go: L.LExpr -> Low.Expr) (parms: string list) (args: L.LValue list) (body: L.LExpr) : Low.Expr =
+    // Evaluate all arguments FIRST (before rebinding names)
+    let argAtoms = args |> List.map (atomOf st)
+    let vregs = parms |> List.map (fun p -> st.Bind(p))
+    let loweredBody = go body
+    // Wrap with LetAtom bindings
+    let rec wrap vs atoms inner =
+        match vs, atoms with
+        | [], [] -> inner
+        | v :: vrest, a :: arest -> Low.LetAtom(v, a, wrap vrest arest inner)
+        | _ -> failwith "Mismatched args/params"
+    wrap vregs argAtoms loweredBody
+
+/// Main lowering: inlines a continuation into AppCont sites within an expression
+let rec private lowerWithCont (st: LowerState) (go: L.LExpr -> Low.Expr) (contName: string) (contParams: string list) (contBody: L.LExpr) (e: L.LExpr) : Low.Expr =
+    match e with
+    | L.LAppCont(name, args) when name = contName ->
+        bindParamsAndLower st go contParams args contBody
+
+    | L.LAppCont(name, args) ->
+        // Check pending conts
+        match st.TryGetPendingCont(name) with
+        | Some(kParams, kBody) ->
+            bindParamsAndLower st (fun body -> lowerWithCont st go contName contParams contBody body) kParams args kBody
+        | None ->
+            // Maybe loop back
+            go e
+
+    | L.LLetVal(var, value, body) ->
+        let r = st.Bind(var)
+        Low.LetAtom(r, atomOf st value, lowerWithCont st go contName contParams contBody body)
+
+    | L.LLetPrim(var, op, args, body) ->
+        let r = st.Bind(var)
+        Low.LetPrim(r, op, atomsOf st args, lowerWithCont st go contName contParams contBody body)
+
+    | L.LLetCall(var, target, funcName, typeArgs, retTy, args, body) ->
+        let r = st.Bind(var)
+        Low.LetCall(r, optAtomOf st target, funcName, typeArgs, retTy, atomsOf st args,
+                    lowerWithCont st go contName contParams contBody body)
+
+    | L.LLetClosureCall(var, closure, args, retTy, body) ->
+        let r = st.Bind(var)
+        Low.LetClosureCall(r, atomOf st closure, atomsOf st args, retTy,
+                          lowerWithCont st go contName contParams contBody body)
+
+    | L.LLetBuiltin(var, builtinName, args, retTy, body) ->
+        let r = st.Bind(var)
+        Low.LetBuiltin(r, builtinName, atomsOf st args, retTy,
+                      lowerWithCont st go contName contParams contBody body)
+
+    | L.LLetAlloc(var, typeName, tag, fields, body) ->
+        let r = st.Bind(var)
+        Low.LetAlloc(r, typeName, tag, atomsOf st fields,
+                    lowerWithCont st go contName contParams contBody body)
+
+    | L.LLetField(var, obj, idx, body) ->
+        let r = st.Bind(var)
+        Low.LetField(r, atomOf st obj, idx, lowerWithCont st go contName contParams contBody body)
+
+    | L.LLetTag(var, obj, body) ->
+        let r = st.Bind(var)
+        Low.LetTag(r, atomOf st obj, lowerWithCont st go contName contParams contBody body)
+
+    | L.LLetNewArray(var, ty, elems, body) ->
+        let r = st.Bind(var)
+        Low.LetNewArray(r, ty, atomsOf st elems, lowerWithCont st go contName contParams contBody body)
+
+    | L.LLetNewObj(var, ty, args, body) ->
+        let r = st.Bind(var)
+        Low.LetNewObj(r, ty, atomsOf st args, lowerWithCont st go contName contParams contBody body)
+
+    | L.LLetMakeClosure(var, funcName, env, body) ->
+        let r = st.Bind(var)
+        Low.LetMakeClosure(r, funcName, atomsOf st env,
+                          lowerWithCont st go contName contParams contBody body)
+
+    | L.LLetDup(v1, v2, src, body) ->
+        let srcAtom = atomOf st src  // evaluate BEFORE rebinding
+        let r1 = st.Bind(v1)
+        let r2 = st.Bind(v2)
+        Low.LetAtom(r1, srcAtom,
+            Low.LetAtom(r2, Low.Vreg r1, lowerWithCont st go contName contParams contBody body))
+
+    | L.LDrop(_, body) ->
+        lowerWithCont st go contName contParams contBody body
+
+    | L.LIf(cond, thn, els) ->
+        Low.Case(atomOf st cond,
+                lowerWithCont st go contName contParams contBody thn,
+                lowerWithCont st go contName contParams contBody els)
+
+    | L.LLetCont(k, kParams, kCbody, kBody) ->
+        // Nested LetCont while tracking outer continuation
+        match kBody, hasLoopBack k kCbody with
+        | L.LAppCont(kname, initArgs), true when kname = k ->
+            // Loop
+            let paramVregs = kParams |> List.map (fun p -> st.Bind(p))
+            let savedLoop = st.LoopCont
+            st.LoopCont <- Some(k, kParams, paramVregs)
+            let argAtoms = initArgs |> List.map (atomOf st)
+            let loopLabel = sprintf "loop_%s" k
+            let loopBody = Low.Label(loopLabel, lowerWithCont st go contName contParams contBody kCbody)
+            let rec wrap vs atoms inner =
+                match vs, atoms with
+                | [], [] -> inner
+                | v :: vrest, a :: arest -> Low.LetAtom(v, a, wrap vrest arest inner)
+                | _ -> failwith "Mismatched"
+            let result = wrap paramVregs argAtoms loopBody
+            st.LoopCont <- savedLoop
+            result
+        | _ ->
+            // Not a loop — track as pending and inline
+            st.AddPendingCont(k, kParams, kCbody)
+            let result = lowerWithCont st go contName contParams contBody kBody
+            st.RemovePendingCont(k)
+            result
+
+    | _ -> go e
+
+/// Top-level lowering function
+let rec private lower (st: LowerState) (e: L.LExpr) : Low.Expr =
+    match e with
+    | L.LLetVal(var, value, body) ->
+        let r = st.Bind(var)
+        Low.LetAtom(r, atomOf st value, lower st body)
+
+    | L.LLetPrim(var, op, args, body) ->
+        let r = st.Bind(var)
+        Low.LetPrim(r, op, atomsOf st args, lower st body)
+
+    | L.LLetDup(v1, v2, src, body) ->
+        let srcAtom = atomOf st src  // evaluate BEFORE rebinding
+        let r1 = st.Bind(v1)
+        let r2 = st.Bind(v2)
+        Low.LetAtom(r1, srcAtom,
+            Low.LetAtom(r2, Low.Vreg r1, lower st body))
+
+    | L.LDrop(_, body) ->
+        lower st body
+
+    | L.LLetCall(var, target, funcName, typeArgs, retTy, args, body) ->
+        let ltarget = optAtomOf st target
+        let largs = atomsOf st args
+        let r = st.Bind(var)
+        Low.LetCall(r, ltarget, funcName, typeArgs, retTy, largs, lower st body)
+
+    | L.LLetClosureCall(var, closure, args, retTy, body) ->
+        let lclosure = atomOf st closure
+        let largs = atomsOf st args
+        let r = st.Bind(var)
+        Low.LetClosureCall(r, lclosure, largs, retTy, lower st body)
+
+    | L.LLetBuiltin(var, builtinName, args, retTy, body) ->
+        let largs = atomsOf st args
+        let r = st.Bind(var)
+        Low.LetBuiltin(r, builtinName, largs, retTy, lower st body)
+
+    | L.LLetAlloc(var, typeName, tag, fields, body) ->
+        let lfields = atomsOf st fields
+        let r = st.Bind(var)
+        Low.LetAlloc(r, typeName, tag, lfields, lower st body)
+
+    | L.LLetField(var, obj, idx, body) ->
+        let lobj = atomOf st obj
+        let r = st.Bind(var)
+        Low.LetField(r, lobj, idx, lower st body)
+
+    | L.LLetTag(var, obj, body) ->
+        let lobj = atomOf st obj
+        let r = st.Bind(var)
+        Low.LetTag(r, lobj, lower st body)
+
+    | L.LLetNewArray(var, ty, elems, body) ->
+        let lelems = atomsOf st elems
+        let r = st.Bind(var)
+        Low.LetNewArray(r, ty, lelems, lower st body)
+
+    | L.LLetNewObj(var, ty, args, body) ->
+        let largs = atomsOf st args
+        let r = st.Bind(var)
+        Low.LetNewObj(r, ty, largs, lower st body)
+
+    | L.LLetMakeClosure(var, funcName, env, body) ->
+        let lenv = atomsOf st env
+        let r = st.Bind(var)
+        Low.LetMakeClosure(r, funcName, lenv, lower st body)
+
+    | L.LIf(cond, thn, els) ->
+        Low.Case(atomOf st cond, lower st thn, lower st els)
+
+    | L.LHalt v ->
+        Low.Return(atomOf st v)
+
+    | L.LThrow v ->
+        Low.Throw(atomOf st v)
+
+    | L.LAppCont(name, args) ->
+        // Check pending continuations
+        match st.TryGetPendingCont(name) with
+        | Some(parms, body) ->
+            bindParamsAndLower st (lower st) parms args body
+        | None ->
+            // Check loop continuation
+            match st.LoopCont with
+            | Some(loopK, loopParams, loopVregs) when name = loopK ->
+                let argAtoms = args |> List.map (atomOf st)
+                let loopLabel = sprintf "loop_%s" name
+                let rec wrap vs atoms inner =
+                    match vs, atoms with
+                    | [], [] -> inner
+                    | v :: vrest, a :: arest -> Low.LetAtom(v, a, wrap vrest arest inner)
+                    | _ -> failwith "Mismatched"
+                wrap loopVregs argAtoms (Low.Goto loopLabel)
+            | _ ->
+                failwithf "Unexpected AppCont to %s (not inlined or loop)" name
+
+    | L.LLetCont(k, kParams, kCbody, kBody) ->
+        // Check if this is a loop: body starts with AppCont(k, ...) and cbody loops back
+        match kBody, hasLoopBack k kCbody with
+        | L.LAppCont(kname, initArgs), true when kname = k ->
+            // Loop pattern: allocate VRegs for params, init, label, lower body
+            let paramVregs = kParams |> List.map (fun p -> st.Bind(p))
+            let savedLoop = st.LoopCont
+            st.LoopCont <- Some(k, kParams, paramVregs)
+            let argAtoms = initArgs |> List.map (atomOf st)
+            let loopLabel = sprintf "loop_%s" k
+            let loopBody = Low.Label(loopLabel, lower st kCbody)
+            let rec wrap vs atoms inner =
+                match vs, atoms with
+                | [], [] -> inner
+                | v :: vrest, a :: arest -> Low.LetAtom(v, a, wrap vrest arest inner)
+                | _ -> failwith "Mismatched"
+            let result = wrap paramVregs argAtoms loopBody
+            st.LoopCont <- savedLoop
+            result
+
+        | _ ->
+            // Not a loop: register as pending continuation and inline at AppCont sites
+            st.AddPendingCont(k, kParams, kCbody)
+            let result = lowerWithCont st (lower st) k kParams kCbody kBody
+            st.RemovePendingCont(k)
+            result
+
+    | L.LLetRec(funs, body) ->
+        // Function defs are handled at top level, just lower the body
+        lower st body
+
+    | L.LLetTry(body, catchVar, catchCont, inExpr) ->
+        Low.LetTry(lower st body, catchCont, lower st inExpr)
+
+// ============================================================================
+// Entry points
+// ============================================================================
+
+/// Lower a single linear CPS expression to LowIR
+let lowerExpr (e: L.LExpr) : Low.Expr =
+    let st = LowerState()
+    lower st e
+
+/// Lower a linear CPS expression with known function parameter names
+let lowerFun (paramNames: string list) (e: L.LExpr) : Low.FunDef * Low.VReg list =
+    let st, vregs = LowerState.ForParams(paramNames)
+    let body = lower st e
+    { Name = ""; Params = vregs; Body = body }, vregs

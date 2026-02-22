@@ -1,0 +1,748 @@
+/// Lowering from FSharp.Compiler.Service typed AST to IR
+module Fsc.Lower
+
+open FSharp.Compiler.Symbols
+open Fsc.Types
+open Fsc.IR
+
+// Module alias to avoid name conflicts with IR constructors
+module P = FSharp.Compiler.Symbols.FSharpExprPatterns
+
+// ============================================================================
+// Name generation
+// ============================================================================
+
+type NameGen() =
+    let mutable counter = 0
+    member _.Fresh(prefix: string) =
+        counter <- counter + 1
+        sprintf "%s_%d" prefix counter
+
+// ============================================================================
+// Type lowering: FSharpType → Ty
+// ============================================================================
+
+/// Safe FullName that doesn't throw for built-in types like 'bool'
+let private safeFullName (e: FSharpEntity) =
+    match e.TryGetFullName() with
+    | Some n -> n
+    | None -> e.DisplayName
+
+let rec lowerType (t: FSharpType) : Ty =
+    if t.IsAbbreviation then
+        lowerType t.AbbreviatedType
+    elif t.IsFunctionType then
+        let args = t.GenericArguments |> Seq.toList
+        match args with
+        | [a; r] -> TFun(lowerType a, lowerType r)
+        | _ -> TUnknown
+    elif t.IsTupleType then
+        TTuple(t.GenericArguments |> Seq.map lowerType |> Seq.toList)
+    elif t.HasTypeDefinition then
+        let td = t.TypeDefinition
+        if td.IsArrayType then
+            match t.GenericArguments |> Seq.toList with
+            | [elemTy] -> TArray(lowerType elemTy)
+            | _ -> TArray TUnknown
+        else
+        match safeFullName td with
+        | "System.Int32" -> TInt W32
+        | "System.Int64" -> TInt W64
+        | "System.Int16" -> TInt W16
+        | "System.Byte" | "System.SByte" -> TInt W8
+        | "System.UInt32" -> TInt W32
+        | "System.UInt64" -> TInt W64
+        | "System.UInt16" -> TInt W16
+        | "System.Double" | "System.Single" -> TFloat
+        | "System.Boolean" -> TBool
+        | "System.String" -> TString
+        | "Microsoft.FSharp.Core.Unit" -> TUnit
+        | "System.Char" -> TChar
+        | "System.Object" -> TObject
+        | _ -> TNamed(td.DisplayName)
+    elif t.IsGenericParameter then
+        TGeneric(t.GenericParameter.Name)
+    else
+        TUnknown
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+let private getTypeName (t: FSharpType) =
+    if t.HasTypeDefinition then t.TypeDefinition.DisplayName
+    else t.Format(FSharpDisplayContext.Empty)
+
+let private getFullTypeName (t: FSharpType) =
+    if t.HasTypeDefinition then
+        match t.TypeDefinition.TryGetFullName() with
+        | Some n -> n
+        | None -> t.TypeDefinition.DisplayName
+    else t.Format(FSharpDisplayContext.Empty)
+
+let private memberName (v: FSharpMemberOrFunctionOrValue) =
+    v.CompiledName
+
+/// Get the tag (index) of a union case by finding it in its declaring type
+let private unionCaseTag (uc: FSharpUnionCase) =
+    let parentCases = uc.ReturnType.TypeDefinition.UnionCases
+    parentCases |> Seq.findIndex (fun c -> c.Name = uc.Name)
+
+// ============================================================================
+// Operator recognition
+// ============================================================================
+
+let private isFloatType (ty: FSharpType) =
+    ty.HasTypeDefinition &&
+    (let fn = safeFullName ty.TypeDefinition
+     fn = "System.Double" || fn = "System.Single" || fn = "float" || fn = "float32")
+
+let private isIntType (ty: FSharpType) =
+    ty.HasTypeDefinition &&
+    (let fn = safeFullName ty.TypeDefinition
+     fn = "System.Int32" || fn = "System.Int64" || fn = "System.Int16" || fn = "System.Byte" ||
+     fn = "System.UInt32" || fn = "System.UInt64" || fn = "System.UInt16" || fn = "System.SByte" ||
+     fn = "int" || fn = "int64" || fn = "int16" || fn = "byte" ||
+     fn = "uint32" || fn = "uint64" || fn = "uint16" || fn = "sbyte")
+
+let private widthOf (ty: FSharpType) =
+    if ty.HasTypeDefinition then
+        match safeFullName ty.TypeDefinition with
+        | "System.Byte" | "System.SByte" | "byte" | "sbyte" -> W8
+        | "System.Int16" | "System.UInt16" | "int16" | "uint16" -> W16
+        | "System.Int32" | "System.UInt32" | "int" | "uint32" -> W32
+        | "System.Int64" | "System.UInt64" | "int64" | "uint64" -> W64
+        | _ -> W32
+    else W32
+
+let private tryLowerOperator (v: FSharpMemberOrFunctionOrValue) (args: Expr list) : Expr option =
+    let name = v.CompiledName
+    let retType = v.ReturnParameter.Type
+
+    // For arithmetic, check return type first, fall back to first arg type
+    let firstArgType () =
+        if v.CurriedParameterGroups.Count > 0 && v.CurriedParameterGroups.[0].Count > 0 then
+            Some (v.CurriedParameterGroups.[0].[0].Type)
+        else None
+
+    let isFloat =
+        isFloatType retType ||
+        (match firstArgType() with Some t -> isFloatType t | None -> false)
+    let isInt =
+        isIntType retType ||
+        (match firstArgType() with Some t -> isIntType t | None -> false)
+    let width () =
+        if isIntType retType then widthOf retType
+        else match firstArgType() with Some t when isIntType t -> widthOf t | _ -> W32
+
+    let argIsFloat () =
+        match firstArgType() with Some t -> isFloatType t | None -> false
+
+    let argWidth () =
+        match firstArgType() with Some t when isIntType t -> widthOf t | _ -> W32
+
+    match name, args with
+    | "op_Addition", [a; b] ->
+        if isFloat then Some(Op(FAdd, [a; b]))
+        elif isInt then Some(Op(IAdd(width()), [a; b]))
+        else None
+    | "op_Subtraction", [a; b] ->
+        if isFloat then Some(Op(FSub, [a; b]))
+        elif isInt then Some(Op(ISub(width()), [a; b]))
+        else None
+    | "op_Multiply", [a; b] ->
+        if isFloat then Some(Op(FMul, [a; b]))
+        elif isInt then Some(Op(IMul(width()), [a; b]))
+        else None
+    | "op_Division", [a; b] ->
+        if isFloat then Some(Op(FDiv, [a; b]))
+        elif isInt then Some(Op(IDiv(width()), [a; b]))
+        else None
+    | "op_Modulus", [a; b] ->
+        if isFloat then Some(Op(FRem, [a; b]))
+        elif isInt then Some(Op(IRem(width()), [a; b]))
+        else None
+    | "op_UnaryNegation", [a] ->
+        if isFloat then Some(Op(FNeg, [a]))
+        elif isInt then Some(Op(INeg(width()), [a]))
+        else None
+    | "op_BitwiseAnd", [a; b] -> Some(Op(IAnd(width()), [a; b]))
+    | "op_BitwiseOr", [a; b] -> Some(Op(IOr(width()), [a; b]))
+    | "op_ExclusiveOr", [a; b] -> Some(Op(IXor(width()), [a; b]))
+    | "op_LeftShift", [a; b] -> Some(Op(IShl(width()), [a; b]))
+    | "op_RightShift", [a; b] -> Some(Op(IShr(width()), [a; b]))
+    | "op_LogicalNot", [a] -> Some(Op(INot(width()), [a]))
+    | "op_Equality", [a; b] ->
+        if argIsFloat() then Some(Op(FCmp Eq, [a; b]))
+        else Some(Op(ICmp(argWidth(), Eq), [a; b]))
+    | "op_Inequality", [a; b] ->
+        if argIsFloat() then Some(Op(FCmp Ne, [a; b]))
+        else Some(Op(ICmp(argWidth(), Ne), [a; b]))
+    | "op_LessThan", [a; b] ->
+        if argIsFloat() then Some(Op(FCmp Lt, [a; b]))
+        else Some(Op(ICmp(argWidth(), Lt), [a; b]))
+    | "op_LessThanOrEqual", [a; b] ->
+        if argIsFloat() then Some(Op(FCmp Le, [a; b]))
+        else Some(Op(ICmp(argWidth(), Le), [a; b]))
+    | "op_GreaterThan", [a; b] ->
+        if argIsFloat() then Some(Op(FCmp Gt, [a; b]))
+        else Some(Op(ICmp(argWidth(), Gt), [a; b]))
+    | "op_GreaterThanOrEqual", [a; b] ->
+        if argIsFloat() then Some(Op(FCmp Ge, [a; b]))
+        else Some(Op(ICmp(argWidth(), Ge), [a; b]))
+    | "op_BooleanAnd", [a; b] -> Some(If(a, b, Lit(LBool false)))
+    | "op_BooleanOr", [a; b] -> Some(If(a, Lit(LBool true), b))
+    | "not", [a] -> Some(If(a, Lit(LBool false), Lit(LBool true)))
+    | _ -> None
+
+// ============================================================================
+// Expression lowering
+// ============================================================================
+
+let rec lowerExpr (gen: NameGen) (expr: FSharpExpr) : Expr =
+    match expr with
+    | P.DebugPoint(_, inner) ->
+        lowerExpr gen inner
+
+    | P.Const(value, ty) ->
+        lowerConst value ty
+
+    | P.Value v ->
+        Var(memberName v, lowerType v.FullType)
+
+    | P.ThisValue ty ->
+        Var("this", lowerType ty)
+
+    | P.BaseValue ty ->
+        Var("base", lowerType ty)
+
+    | P.Let((v, rhs, _dbg), body) ->
+        Let(memberName v, lowerType v.FullType, lowerExpr gen rhs, lowerExpr gen body)
+
+    | P.LetRec(bindings, body) ->
+        let lowered = bindings |> List.map (fun (v, rhs, _dbg) ->
+            let name = memberName v
+            let parms, innerBody = extractLambdaParams rhs
+            let typedParms = parms |> List.map (fun (n, t) -> (n, lowerType t))
+            let retTy = lowerType innerBody.Type
+            (name, typedParms, retTy, lowerExpr gen innerBody))
+        LetRec(lowered, lowerExpr gen body)
+
+    | P.Lambda(v, body) ->
+        Lambda(memberName v, lowerType v.FullType, lowerExpr gen body)
+
+    | P.ValueSet(v, value) ->
+        Set(memberName v, lowerExpr gen value)
+
+    | P.Application(f, _tyArgs, args) ->
+        let fExpr = lowerExpr gen f
+        args |> List.fold (fun acc arg -> Apply(acc, lowerExpr gen arg)) fExpr
+
+    | P.Call(objOpt, m, _tyArgs1, tyArgs2, args) ->
+        let returnTy = lowerType expr.Type
+        lowerCall gen objOpt m tyArgs2 args returnTy
+
+    | P.IfThenElse(cond, thn, els) ->
+        If(lowerExpr gen cond, lowerExpr gen thn, lowerExpr gen els)
+
+    | P.Sequential(a, b) ->
+        Seq(lowerExpr gen a, lowerExpr gen b)
+
+    | P.WhileLoop(cond, body, _dbg) ->
+        whileLoop (lowerExpr gen cond) (lowerExpr gen body)
+
+    | P.FastIntegerForLoop(lo, hi, body, isUp, _dbg, _dbg2) ->
+        lowerForLoop gen lo hi body isUp
+
+    | P.DecisionTree(decisionExpr, targets) ->
+        lowerDecisionTree gen decisionExpr targets
+
+    | P.DecisionTreeSuccess(idx, boundValues) ->
+        Builtin("DecisionTreeSuccess", Lit(LInt(int64 idx)) :: (boundValues |> List.map (lowerExpr gen)))
+
+    | P.NewUnionCase(ty, case, fields) ->
+        let typeName = getTypeName ty
+        let tag = unionCaseTag case
+        Union(typeName, case.Name, tag, fields |> List.map (lowerExpr gen))
+
+    | P.UnionCaseTest(expr, _ty, case) ->
+        UnionTest(lowerExpr gen expr, unionCaseTag case)
+
+    | P.UnionCaseGet(expr, _ty, case, field) ->
+        let fieldIdx = case.Fields |> Seq.findIndex (fun f -> f.Name = field.Name)
+        UnionField(lowerExpr gen expr, unionCaseTag case, fieldIdx)
+
+    | P.UnionCaseTag(expr, _ty) ->
+        UnionTag(lowerExpr gen expr)
+
+    | P.NewRecord(ty, fields) ->
+        let typeName = getTypeName ty
+        let fieldNames =
+            if ty.HasTypeDefinition then
+                ty.TypeDefinition.FSharpFields |> Seq.map (fun f -> f.Name) |> Seq.toList
+            else
+                fields |> List.mapi (fun i _ -> sprintf "Field%d" i)
+        Record(typeName, List.zip fieldNames (fields |> List.map (lowerExpr gen)))
+
+    | P.FSharpFieldGet(Some expr, _ty, field) ->
+        RecordGet(lowerExpr gen expr, field.Name)
+
+    | P.FSharpFieldGet(None, _ty, field) ->
+        Var(field.Name, lowerType field.FieldType)
+
+    | P.FSharpFieldSet(Some expr, _ty, field, value) ->
+        RecordSet(lowerExpr gen expr, field.Name, lowerExpr gen value)
+
+    | P.FSharpFieldSet(None, _ty, field, value) ->
+        Set(field.Name, lowerExpr gen value)
+
+    | P.NewTuple(_ty, elems) ->
+        Tuple(elems |> List.map (lowerExpr gen))
+
+    | P.TupleGet(_ty, idx, expr) ->
+        TupleGet(lowerExpr gen expr, idx)
+
+    | P.TryWith(body, _v1, _filterExpr, v2, catchBody, _dbg1, _dbg2) ->
+        Try(lowerExpr gen body, Some(memberName v2, lowerType v2.FullType, lowerExpr gen catchBody), None)
+
+    | P.TryFinally(body, finallyBody, _dbg1, _dbg2) ->
+        match body with
+        | P.TryWith(innerBody, _, _, v2, catchBody, _, _) ->
+            Try(lowerExpr gen innerBody, Some(memberName v2, lowerType v2.FullType, lowerExpr gen catchBody), Some(lowerExpr gen finallyBody))
+        | _ ->
+            Try(lowerExpr gen body, None, Some(lowerExpr gen finallyBody))
+
+    | P.TypeTest(ty, expr) ->
+        TypeTest(lowerExpr gen expr, lowerType ty)
+
+    | P.Coerce(targetTy, expr) ->
+        Upcast(lowerExpr gen expr, lowerType targetTy)
+
+    | P.TypeLambda(_tyParams, body) ->
+        lowerExpr gen body
+
+    | P.NewObject(ctor, _tyArgs, args) ->
+        let ty =
+            match ctor.DeclaringEntity with
+            | Some e -> TNamed(safeFullName e)
+            | None -> TUnknown
+        NewObj(ty, args |> List.map (lowerExpr gen))
+
+    | P.NewArray(elemTy, elems) ->
+        NewArray(lowerType elemTy, elems |> List.map (lowerExpr gen))
+
+    | P.NewDelegate(ty, delegateBody) ->
+        NewDelegate(lowerType ty, lowerExpr gen delegateBody)
+
+    | P.ObjectExpr(ty, baseCall, overrides, ifaces) ->
+        let baseTy = lowerType ty
+        let baseCallExpr = lowerExpr gen baseCall
+        let lowerOverride (ov: FSharpObjectExprOverride) =
+            let name = ov.Signature.Name
+            let parms = ov.CurriedParameterGroups |> List.collect (fun group ->
+                group |> List.map (fun p -> memberName p, lowerType p.FullType))
+            let body = lowerExpr gen ov.Body
+            (name, parms, body)
+        let allOverrides =
+            (overrides |> List.map lowerOverride) @
+            (ifaces |> List.collect (fun (_, ovs) -> ovs |> List.map lowerOverride))
+        ObjectExpr(baseTy, baseCallExpr, allOverrides)
+
+    | P.Quote _e ->
+        Builtin("Unsupported:Quote", [])
+
+    | P.ILAsm(_code, _tyArgs, args) ->
+        Builtin("ILAsm", args |> List.map (lowerExpr gen))
+
+    | P.ILFieldGet(objOpt, declTy, fieldName) ->
+        ILFieldGet(objOpt |> Option.map (lowerExpr gen), getTypeName declTy, fieldName)
+
+    | P.ILFieldSet(objOpt, declTy, fieldName, value) ->
+        ILFieldSet(objOpt |> Option.map (lowerExpr gen), getTypeName declTy, fieldName, lowerExpr gen value)
+
+    | P.DefaultValue ty ->
+        DefaultValue(lowerType ty)
+
+    | P.AddressOf expr ->
+        AddressOf(lowerExpr gen expr)
+
+    | P.AddressSet(expr, value) ->
+        AddressSet(lowerExpr gen expr, lowerExpr gen value)
+
+    | P.UnionCaseSet(expr, _ty, _case, _field, value) ->
+        Builtin("UnionCaseSet", [lowerExpr gen expr; lowerExpr gen value])
+
+    | P.TraitCall(_tys, _name, _memberFlags, _argTys, _retTy, args) ->
+        Builtin("TraitCall", args |> List.map (lowerExpr gen))
+
+    | _ ->
+        Builtin("Unsupported:Unknown", [])
+
+// ============================================================================
+// Const lowering
+// ============================================================================
+
+and private lowerConst (value: obj) (ty: FSharpType) : Expr =
+    match value with
+    | :? int as i -> Lit(LInt(int64 i))
+    | :? int64 as i -> Lit(LInt i)
+    | :? int16 as i -> Lit(LInt(int64 i))
+    | :? sbyte as i -> Lit(LInt(int64 i))
+    | :? uint32 as i -> Lit(LInt(int64 i))
+    | :? uint64 as i -> Lit(LInt(int64 i))
+    | :? uint16 as i -> Lit(LInt(int64 i))
+    | :? byte as i -> Lit(LInt(int64 i))
+    | :? float as f -> Lit(LFloat f)
+    | :? float32 as f -> Lit(LFloat(float f))
+    | :? bool as b -> Lit(LBool b)
+    | :? string as s -> Lit(LString s)
+    | :? char as c -> Lit(LChar c)
+    | null ->
+        let loweredTy = lowerType ty
+        if loweredTy = TUnit then Lit LUnit
+        else Null(loweredTy)
+    | _ -> Lit LUnit
+
+// ============================================================================
+// Call lowering
+// ============================================================================
+
+and private lowerCall (gen: NameGen) (objOpt: FSharpExpr option) (m: FSharpMemberOrFunctionOrValue) (tyArgs: FSharpType list) (args: FSharpExpr list) (returnTy: Ty) : Expr =
+    // Module-level value access: zero-arg call to a non-function module value → Var
+    match objOpt, args with
+    | None, [] when m.IsModuleValueOrMember && not m.FullType.IsFunctionType ->
+        Var(memberName m, returnTy)
+    | _ ->
+
+    let loweredArgs = args |> List.map (lowerExpr gen)
+    let name = memberName m
+
+    match objOpt with
+    | None ->
+        // Try operator recognition with actual arg types (for generic operators)
+        match tryLowerOperatorWithArgTypes m args loweredArgs with
+        | Some e -> e
+        | None ->
+        match tryLowerOperator m loweredArgs with
+        | Some e -> e
+        | None -> lowerCallNormal gen objOpt m name loweredArgs args tyArgs returnTy
+    | Some _ ->
+        lowerCallNormal gen objOpt m name loweredArgs args tyArgs returnTy
+
+/// For generic operators (op_Addition etc.), check actual argument expression types
+and private tryLowerOperatorWithArgTypes (v: FSharpMemberOrFunctionOrValue) (rawArgs: FSharpExpr list) (loweredArgs: Expr list) : Expr option =
+    let name = v.CompiledName
+    // Only for known arithmetic/comparison operators
+    let argType =
+        match rawArgs with
+        | arg :: _ -> Some arg.Type
+        | _ -> None
+
+    match argType with
+    | Some ty when isFloatType ty ->
+        match name, loweredArgs with
+        | "op_Addition", [a; b] -> Some(Op(FAdd, [a; b]))
+        | "op_Subtraction", [a; b] -> Some(Op(FSub, [a; b]))
+        | "op_Multiply", [a; b] -> Some(Op(FMul, [a; b]))
+        | "op_Division", [a; b] -> Some(Op(FDiv, [a; b]))
+        | "op_Modulus", [a; b] -> Some(Op(FRem, [a; b]))
+        | "op_UnaryNegation", [a] -> Some(Op(FNeg, [a]))
+        | "op_Equality", [a; b] -> Some(Op(FCmp Eq, [a; b]))
+        | "op_Inequality", [a; b] -> Some(Op(FCmp Ne, [a; b]))
+        | "op_LessThan", [a; b] -> Some(Op(FCmp Lt, [a; b]))
+        | "op_LessThanOrEqual", [a; b] -> Some(Op(FCmp Le, [a; b]))
+        | "op_GreaterThan", [a; b] -> Some(Op(FCmp Gt, [a; b]))
+        | "op_GreaterThanOrEqual", [a; b] -> Some(Op(FCmp Ge, [a; b]))
+        | _ -> None
+    | Some ty when isIntType ty ->
+        let w = widthOf ty
+        match name, loweredArgs with
+        | "op_Addition", [a; b] -> Some(Op(IAdd w, [a; b]))
+        | "op_Subtraction", [a; b] -> Some(Op(ISub w, [a; b]))
+        | "op_Multiply", [a; b] -> Some(Op(IMul w, [a; b]))
+        | "op_Division", [a; b] -> Some(Op(IDiv w, [a; b]))
+        | "op_Modulus", [a; b] -> Some(Op(IRem w, [a; b]))
+        | "op_UnaryNegation", [a] -> Some(Op(INeg w, [a]))
+        | "op_BitwiseAnd", [a; b] -> Some(Op(IAnd w, [a; b]))
+        | "op_BitwiseOr", [a; b] -> Some(Op(IOr w, [a; b]))
+        | "op_ExclusiveOr", [a; b] -> Some(Op(IXor w, [a; b]))
+        | "op_LeftShift", [a; b] -> Some(Op(IShl w, [a; b]))
+        | "op_RightShift", [a; b] -> Some(Op(IShr w, [a; b]))
+        | "op_LogicalNot", [a] -> Some(Op(INot w, [a]))
+        | "op_Equality", [a; b] -> Some(Op(ICmp(w, Eq), [a; b]))
+        | "op_Inequality", [a; b] -> Some(Op(ICmp(w, Ne), [a; b]))
+        | "op_LessThan", [a; b] -> Some(Op(ICmp(w, Lt), [a; b]))
+        | "op_LessThanOrEqual", [a; b] -> Some(Op(ICmp(w, Le), [a; b]))
+        | "op_GreaterThan", [a; b] -> Some(Op(ICmp(w, Gt), [a; b]))
+        | "op_GreaterThanOrEqual", [a; b] -> Some(Op(ICmp(w, Ge), [a; b]))
+        | _ -> None
+    | _ -> None
+
+and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FSharpMemberOrFunctionOrValue) (name: string) (loweredArgs: Expr list) (rawArgs: FSharpExpr list) (tyArgs: FSharpType list) (returnTy: Ty) : Expr =
+    match name with
+    | "op_PipeRight" ->
+        match loweredArgs with
+        | [x; f] -> Apply(f, x)
+        | _ -> Call(None, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+    | "op_PipeRight2" ->
+        match loweredArgs with
+        | [x; y; f] -> Apply(Apply(f, x), y)
+        | _ -> Call(None, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+    | "op_PipeLeft" ->
+        match loweredArgs with
+        | [f; x] -> Apply(f, x)
+        | _ -> Call(None, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+    | "op_ComposeRight" ->
+        match loweredArgs, rawArgs with
+        | [f; g], [rawF; _] ->
+            let v = gen.Fresh("v")
+            let vTy =
+                let ft = rawF.Type
+                if ft.IsFunctionType then lowerType (ft.GenericArguments |> Seq.head)
+                else TUnknown
+            Lambda(v, vTy, Apply(g, Apply(f, Var(v, vTy))))
+        | _ -> Call(None, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+    | "op_ComposeLeft" ->
+        match loweredArgs, rawArgs with
+        | [g; f], [_; rawF] ->
+            let v = gen.Fresh("v")
+            let vTy =
+                let ft = rawF.Type
+                if ft.IsFunctionType then lowerType (ft.GenericArguments |> Seq.head)
+                else TUnknown
+            Lambda(v, vTy, Apply(g, Apply(f, Var(v, vTy))))
+        | _ -> Call(None, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+    | "Raise" ->
+        match loweredArgs with
+        | [e] -> Throw(e)
+        | _ -> Call(None, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+    | "Reraise" ->
+        Rethrow
+    | "UnboxGeneric" | "Unbox" ->
+        match loweredArgs, tyArgs with
+        | [e], [targetTy] -> Downcast(e, lowerType targetTy)
+        | _ -> Call(None, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+    | _ ->
+        let target = objOpt |> Option.map (lowerExpr gen)
+        let typeArgsTy = tyArgs |> List.map lowerType
+        Call(target, name, typeArgsTy, returnTy, loweredArgs)
+
+// ============================================================================
+// Lambda parameter extraction
+// ============================================================================
+
+and private extractLambdaParams (expr: FSharpExpr) : (string * FSharpType) list * FSharpExpr =
+    match expr with
+    | P.Lambda(v, body) ->
+        let (rest, inner) = extractLambdaParams body
+        ((memberName v, v.FullType) :: rest, inner)
+    | _ -> ([], expr)
+
+// ============================================================================
+// For loop lowering
+// ============================================================================
+
+and private lowerForLoop (gen: NameGen) (lo: FSharpExpr) (hi: FSharpExpr) (body: FSharpExpr) (isUp: bool) : Expr =
+    let loopVar, innerBody =
+        match body with
+        | P.Lambda(v, inner) -> memberName v, inner
+        | _ -> gen.Fresh("i"), body
+    let loopVarTy = TInt W32
+    let loLowered = lowerExpr gen lo
+    let hiLowered = lowerExpr gen hi
+    let bodyLowered = lowerExpr gen innerBody
+    let step =
+        if isUp then Op(IAdd W32, [Var(loopVar, loopVarTy); Lit(LInt 1L)])
+        else Op(ISub W32, [Var(loopVar, loopVarTy); Lit(LInt 1L)])
+    let cond =
+        if isUp then Op(ICmp(W32, Le), [Var(loopVar, loopVarTy); hiLowered])
+        else Op(ICmp(W32, Ge), [Var(loopVar, loopVarTy); hiLowered])
+    Let(loopVar, loopVarTy, loLowered,
+        Loop(If(cond,
+            seqList [bodyLowered; Set(loopVar, step); Continue 0],
+            Break(0, []))))
+
+// ============================================================================
+// Decision tree lowering
+// ============================================================================
+
+and private lowerDecisionTree (gen: NameGen) (decisionExpr: FSharpExpr) (targets: (FSharpMemberOrFunctionOrValue list * FSharpExpr) list) : Expr =
+    let targetRefCounts = Array.create targets.Length 0
+    countTargetRefs decisionExpr targetRefCounts
+    let targetBodies = targets |> List.toArray
+    lowerDecisionExpr gen targetBodies targetRefCounts decisionExpr
+
+and private countTargetRefs (expr: FSharpExpr) (counts: int array) : unit =
+    match expr with
+    | P.DecisionTreeSuccess(idx, _) ->
+        if idx >= 0 && idx < counts.Length then
+            counts.[idx] <- counts.[idx] + 1
+    | P.IfThenElse(_, thn, els) ->
+        countTargetRefs thn counts
+        countTargetRefs els counts
+    | P.Let((_, _, _), body) ->
+        countTargetRefs body counts
+    | P.Sequential(a, b) ->
+        countTargetRefs a counts
+        countTargetRefs b counts
+    | P.DebugPoint(_, inner) ->
+        countTargetRefs inner counts
+    | _ -> ()
+
+and private lowerDecisionExpr (gen: NameGen) (targets: (FSharpMemberOrFunctionOrValue list * FSharpExpr) array) (refCounts: int array) (expr: FSharpExpr) : Expr =
+    match expr with
+    | P.DebugPoint(_, inner) ->
+        lowerDecisionExpr gen targets refCounts inner
+
+    | P.DecisionTreeSuccess(idx, boundValues) ->
+        if idx >= 0 && idx < targets.Length then
+            let (vars, body) = targets.[idx]
+            let loweredValues = boundValues |> List.map (lowerExpr gen)
+            let loweredBody = lowerExpr gen body
+            let typedVars = vars |> List.map (fun v -> memberName v, lowerType v.FullType)
+            List.zip typedVars loweredValues
+            |> List.foldBack (fun ((name, ty), value) acc -> Let(name, ty, value, acc)) <| loweredBody
+        else
+            Builtin("InvalidDecisionTarget", [Lit(LInt(int64 idx))])
+
+    | P.IfThenElse(cond, thn, els) ->
+        If(lowerExpr gen cond, lowerDecisionExpr gen targets refCounts thn, lowerDecisionExpr gen targets refCounts els)
+
+    | P.Let((v, rhs, _), body) ->
+        Let(memberName v, lowerType v.FullType, lowerExpr gen rhs, lowerDecisionExpr gen targets refCounts body)
+
+    | P.Sequential(a, b) ->
+        Seq(lowerExpr gen a, lowerDecisionExpr gen targets refCounts b)
+
+    | _ ->
+        lowerExpr gen expr
+
+// ============================================================================
+// Declaration lowering
+// ============================================================================
+
+let rec lowerDeclaration (gen: NameGen) (decl: FSharpImplementationFileDeclaration) : Decl list =
+    match decl with
+    | FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(v, curriedArgs, body) ->
+        if v.IsCompilerGenerated || isAutoGeneratedMember v then []
+        else
+        let name = memberName v
+        let allParams =
+            curriedArgs
+            |> List.collect (fun group -> group |> List.map (fun p -> memberName p, lowerType p.FullType))
+        let returnTy = lowerType body.Type
+        let loweredBody = lowerExpr gen body
+        [LetDecl(name, allParams, returnTy, loweredBody)]
+
+    | FSharpImplementationFileDeclaration.Entity(entity, subDecls) ->
+        lowerEntity gen entity subDecls
+
+    | FSharpImplementationFileDeclaration.InitAction(expr) ->
+        [DoDecl(lowerExpr gen expr)]
+
+/// Check if a declaration is compiler-generated (auto-generated structural equality, comparison, etc.)
+and private isCompilerGenerated (decl: FSharpImplementationFileDeclaration) =
+    match decl with
+    | FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(v, _, _) ->
+        v.IsCompilerGenerated || isAutoGeneratedMember v
+    | _ -> false
+
+and private isAutoGeneratedMember (v: FSharpMemberOrFunctionOrValue) =
+    // Filter auto-generated structural members for union/record types
+    match v.DeclaringEntity with
+    | Some e when e.IsFSharpUnion || e.IsFSharpRecord ->
+        let n = v.CompiledName
+        n = "CompareTo" || n = "Equals" || n = "GetHashCode" ||
+        n.StartsWith("get_Is") || n = "get_Tag" ||
+        n.StartsWith("get_Item") ||
+        n = "ToString"
+    | _ -> false
+
+and private lowerEntity (gen: NameGen) (entity: FSharpEntity) (subDecls: FSharpImplementationFileDeclaration list) : Decl list =
+    // Filter compiler-generated members for union/record types
+    let userDecls =
+        if entity.IsFSharpUnion || entity.IsFSharpRecord then
+            subDecls |> List.filter (not << isCompilerGenerated)
+        else subDecls
+
+    if entity.IsFSharpModule then
+        let decls = subDecls |> List.collect (lowerDeclaration gen)
+        [ModuleDecl(entity.DisplayName, decls)]
+
+    elif entity.IsFSharpUnion then
+        let cases =
+            entity.UnionCases |> Seq.map (fun uc ->
+                let fields =
+                    uc.Fields |> Seq.map (fun f ->
+                        { Name = f.Name
+                          Ty = lowerType f.FieldType
+                          IsMutable = false }) |> Seq.toList
+                (uc.Name, fields)) |> Seq.toList
+        let extraDecls = userDecls |> List.collect (lowerDeclaration gen)
+        TypeDecl(entity.DisplayName, UnionDef cases) :: extraDecls
+
+    elif entity.IsFSharpRecord then
+        let fields =
+            entity.FSharpFields |> Seq.map (fun f ->
+                { Name = f.Name
+                  Ty = lowerType f.FieldType
+                  IsMutable = f.IsMutable }) |> Seq.toList
+        let extraDecls = userDecls |> List.collect (lowerDeclaration gen)
+        TypeDecl(entity.DisplayName, RecordDef fields) :: extraDecls
+
+    elif entity.IsEnum then
+        let cases =
+            entity.FSharpFields
+            |> Seq.filter (fun f -> f.Name <> "value__")
+            |> Seq.map (fun f ->
+                let value =
+                    match f.LiteralValue with
+                    | Some (:? int as i) -> int64 i
+                    | Some (:? int64 as i) -> i
+                    | Some (:? uint32 as i) -> int64 i
+                    | Some (:? byte as i) -> int64 i
+                    | _ -> 0L
+                (f.Name, value))
+            |> Seq.toList
+        [TypeDecl(entity.DisplayName, EnumDef cases)]
+
+    elif entity.IsFSharpAbbreviation then
+        let target = lowerType entity.AbbreviatedType
+        [TypeDecl(entity.DisplayName, AbbrevDef target)]
+
+    elif entity.IsClass || entity.IsValueType then
+        let members = subDecls |> List.collect (lowerMemberDecl gen)
+        [TypeDecl(entity.DisplayName, ClassDef members)]
+
+    else
+        let decls = subDecls |> List.collect (lowerDeclaration gen)
+        if decls.IsEmpty then []
+        else [ModuleDecl(entity.DisplayName, decls)]
+
+and private lowerMemberDecl (gen: NameGen) (decl: FSharpImplementationFileDeclaration) : MemberDecl list =
+    match decl with
+    | FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(v, curriedArgs, body) ->
+        let name = memberName v
+        let allParams =
+            curriedArgs
+            |> List.collect (fun group -> group |> List.map (fun p -> memberName p, lowerType p.FullType))
+        let loweredBody = lowerExpr gen body
+
+        if v.IsConstructor then
+            [Constructor(allParams, loweredBody)]
+        elif v.IsPropertyGetterMethod then
+            [Property(name.Replace("get_", ""), not v.IsInstanceMember, Some loweredBody, None)]
+        elif v.IsPropertySetterMethod then
+            [Property(name.Replace("set_", ""), not v.IsInstanceMember, None, Some loweredBody)]
+        else
+            [Method(name, not v.IsInstanceMember, allParams, loweredBody)]
+
+    | _ -> []
+
+// ============================================================================
+// Top-level
+// ============================================================================
+
+let lowerFile (gen: NameGen) (file: FSharpImplementationFileContents) : Module =
+    { Name = System.IO.Path.GetFileNameWithoutExtension file.FileName
+      Decls = file.Declarations |> List.collect (lowerDeclaration gen) }

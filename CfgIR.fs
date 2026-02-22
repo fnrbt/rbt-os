@@ -1,0 +1,199 @@
+/// CFG types + STX.Term → CfgGraph builder
+module Fsc.CfgIR
+
+open Fsc.Types
+module S = Fsc.STX
+
+// ============================================================================
+// Types
+// ============================================================================
+
+type BlockId = int
+
+type Atom =
+    | AVar of string
+    | ALit of LIR.Literal
+
+type CfgTerm =
+    | TGoto of BlockId
+    | TIf of S.Expr * BlockId * BlockId
+    | TReturn of Atom list
+    | THalt of Atom
+
+type CfgBlock = {
+    Id: BlockId
+    Stmts: S.Stmt list
+    Term: CfgTerm
+    mutable Preds: BlockId list
+    Succs: BlockId list
+}
+
+type CfgGraph = {
+    Entry: BlockId
+    Blocks: Map<BlockId, CfgBlock>
+    FunDefs: S.FunDef list
+}
+
+/// Control frame for resolving Break/Continue depth
+type private CtrlFrame =
+    | BlockFrame of breakTarget:BlockId * resultVar:string
+    | LoopFrame of loopHead:BlockId * breakTarget:BlockId * resultVar:string
+
+// ============================================================================
+// STX Expr → Atom
+// ============================================================================
+
+let mutable private atomCounter = 0
+let private freshAtomName () =
+    atomCounter <- atomCounter + 1
+    sprintf "__tmp_%d" atomCounter
+
+/// Convert an STX.Expr to an Atom, optionally generating a SLet binding
+let exprToAtom (e: S.Expr) : S.Stmt list * Atom =
+    match e with
+    | S.EVar(v, _) -> [], AVar v
+    | S.ELit lit -> [], ALit lit
+    | _ ->
+        let tmp = freshAtomName()
+        [S.SLet(tmp, TUnknown, e)], AVar tmp
+
+let atomToExpr (a: Atom) : S.Expr =
+    match a with
+    | AVar v -> S.EVar(v, TUnknown)
+    | ALit lit -> S.ELit lit
+
+// ============================================================================
+// Block accumulator
+// ============================================================================
+
+type private Builder() =
+    let mutable nextId = 0
+    let mutable blocks : CfgBlock list = []
+
+    member _.FreshId() =
+        let id = nextId
+        nextId <- nextId + 1
+        id
+
+    member _.AddBlock(id: BlockId, stmts: S.Stmt list, term: CfgTerm) =
+        let succs =
+            match term with
+            | TGoto target -> [target]
+            | TIf(_, t, f) -> [t; f]
+            | TReturn _ | THalt _ -> []
+        blocks <- { Id = id; Stmts = stmts; Term = term; Preds = []; Succs = succs } :: blocks
+
+    member _.GetBlocks() = blocks
+
+// ============================================================================
+// CFG construction
+// ============================================================================
+
+/// Build a CFG from an STX.Term.
+/// `build` takes accumulated stmts for the current block, the current block ID,
+/// the control stack, and the term. It finishes blocks as needed.
+let buildCFG (term: S.Term) : CfgGraph =
+    let builder = Builder()
+    let mutable funDefs : S.FunDef list = []
+
+    /// Process a term. `blockId` is the current block being built, `stmts` are
+    /// the statements accumulated so far for that block.
+    /// This function adds finished blocks to the builder.
+    let rec build (blockId: BlockId) (stmts: S.Stmt list) (ctrlStack: CtrlFrame list) (t: S.Term) : unit =
+        match t with
+        | S.TSeq(ss, t) ->
+            build blockId (stmts @ ss) ctrlStack t
+
+        | S.THalt e ->
+            let extraStmts, atom = exprToAtom e
+            builder.AddBlock(blockId, stmts @ extraStmts, THalt atom)
+
+        | S.TReturn vs ->
+            let allStmts, atoms =
+                vs |> List.fold (fun (ss, atoms) v ->
+                    let s, a = exprToAtom v
+                    ss @ s, atoms @ [a]) ([], [])
+            builder.AddBlock(blockId, stmts @ allStmts, TReturn atoms)
+
+        | S.TThrow e ->
+            // Model throw as a special return (the exception edge is not in the CFG for now)
+            builder.AddBlock(blockId, stmts @ [S.SDo e], TReturn [ALit LIR.LUnit])
+
+        | S.TRethrow ->
+            builder.AddBlock(blockId, stmts, TReturn [ALit LIR.LUnit])
+
+        | S.TIf(cond, thenBranch, elseBranch) ->
+            let thenId = builder.FreshId()
+            let elseId = builder.FreshId()
+            // Finish current block with conditional branch
+            builder.AddBlock(blockId, stmts, TIf(cond, thenId, elseId))
+            // Build branches — they each start fresh blocks
+            build thenId [] ctrlStack thenBranch
+            build elseId [] ctrlStack elseBranch
+
+        | S.TBlock body ->
+            let breakTargetId = builder.FreshId()
+            let resultVar = sprintf "__block_%d" blockId
+            let frame = BlockFrame(breakTargetId, resultVar)
+            build blockId stmts (frame :: ctrlStack) body
+            // If no one jumps to breakTargetId it'll be an empty unreachable block;
+            // emit it anyway so the graph is consistent
+            if not (builder.GetBlocks() |> List.exists (fun b -> b.Id = breakTargetId)) then
+                builder.AddBlock(breakTargetId, [], THalt(ALit LIR.LUnit))
+
+        | S.TLoop body ->
+            let loopHeadId = builder.FreshId()
+            let breakTargetId = builder.FreshId()
+            let resultVar = sprintf "__loop_%d" blockId
+            // Finish current block: jump to loop head
+            builder.AddBlock(blockId, stmts, TGoto loopHeadId)
+            // Build loop body starting at loopHeadId
+            let frame = LoopFrame(loopHeadId, breakTargetId, resultVar)
+            build loopHeadId [] (frame :: ctrlStack) body
+            // Emit break target if not already emitted
+            if not (builder.GetBlocks() |> List.exists (fun b -> b.Id = breakTargetId)) then
+                builder.AddBlock(breakTargetId, [], THalt(ALit LIR.LUnit))
+
+        | S.TBreak(depth, vs) ->
+            let frame = ctrlStack |> List.item depth
+            match frame with
+            | BlockFrame(breakTarget, resultVar) | LoopFrame(_, breakTarget, resultVar) ->
+                let extraStmts =
+                    match vs with
+                    | [v] -> [S.SLet(resultVar, TUnknown, v)]
+                    | _ -> []
+                builder.AddBlock(blockId, stmts @ extraStmts, TGoto breakTarget)
+
+        | S.TContinue depth ->
+            let frame = ctrlStack |> List.item depth
+            match frame with
+            | LoopFrame(loopHead, _, _) ->
+                builder.AddBlock(blockId, stmts, TGoto loopHead)
+            | BlockFrame _ ->
+                builder.AddBlock(blockId, stmts, TReturn [ALit LIR.LUnit])
+
+        | S.TLetRec(defs, body) ->
+            funDefs <- defs @ funDefs
+            build blockId stmts ctrlStack body
+
+        | S.TTry(body, _catch, _finally) ->
+            // Simplified: treat try body as straight-line (exception edges not modeled in CFG)
+            build blockId stmts ctrlStack body
+
+    let entryId = builder.FreshId()
+    build entryId [] [] term
+
+    // Build block map and compute predecessors
+    let blockMap =
+        builder.GetBlocks()
+        |> List.map (fun b -> b.Id, b)
+        |> Map.ofList
+
+    for kvp in blockMap do
+        for succ in kvp.Value.Succs do
+            match Map.tryFind succ blockMap with
+            | Some succBlock ->
+                succBlock.Preds <- kvp.Key :: succBlock.Preds
+            | None -> ()
+
+    { Entry = entryId; Blocks = blockMap; FunDefs = funDefs }

@@ -1,0 +1,385 @@
+/// Convert LIR.Expr → STX.Term
+/// Value-position expressions produce (Stmt list * STX.Expr)
+/// Tail-position expressions produce STX.Term
+module Fsc.LIRToSTX
+
+open Fsc.Types
+module L = Fsc.LIR
+module S = Fsc.STX
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+let private counter = ref 0
+let private freshName prefix =
+    counter.Value <- counter.Value + 1
+    sprintf "%s_%d" prefix counter.Value
+
+/// Does the expression contain control flow that prevents it from being a pure Expr?
+let rec private hasControlFlow (e: L.Expr) : bool =
+    match e with
+    | L.If _ | L.Block _ | L.Loop _ | L.Break _ | L.Continue _
+    | L.Return _ | L.Try _ | L.Throw _ | L.Rethrow -> true
+    | L.Lit _ | L.Var _ | L.Null _ | L.EnvGet _ | L.DefaultValue _ -> false
+    | L.Let(_, _, v, b) -> hasControlFlow v || hasControlFlow b
+    | L.LetRec(_, b) -> hasControlFlow b
+    | L.Set(_, v) -> hasControlFlow v
+    | L.Lambda _ -> false
+    | L.Seq(a, b) -> hasControlFlow a || hasControlFlow b
+    | L.Op(_, args) -> args |> List.exists hasControlFlow
+    | L.Call(target, _, _, _, args) ->
+        (target |> Option.map hasControlFlow |> Option.defaultValue false) ||
+        args |> List.exists hasControlFlow
+    | L.Apply(f, arg) -> hasControlFlow f || hasControlFlow arg
+    | L.Builtin(_, args) -> args |> List.exists hasControlFlow
+    | L.Alloc(_, _, fields) -> fields |> List.exists hasControlFlow
+    | L.Field(e, _) | L.Tag e | L.TagTest(e, _) | L.TypeTest(e, _)
+    | L.Upcast(e, _) | L.Downcast(e, _) | L.LoadBox e | L.AllocBox e
+    | L.AddressOf e | L.NewDelegate(_, e) -> hasControlFlow e
+    | L.FieldSet(e, _, v) | L.ArrayGet(e, v) | L.AddressSet(e, v) | L.StoreBox(e, v) ->
+        hasControlFlow e || hasControlFlow v
+    | L.ArraySet(a, i, v) -> hasControlFlow a || hasControlFlow i || hasControlFlow v
+    | L.NewArray(_, elems) | L.NewObj(_, elems) -> elems |> List.exists hasControlFlow
+    | L.MakeClosure(_, env) -> env |> List.exists hasControlFlow
+    | L.ClosureCall(c, args) -> hasControlFlow c || args |> List.exists hasControlFlow
+    | L.ILFieldGet(e, _, _) -> e |> Option.map hasControlFlow |> Option.defaultValue false
+    | L.ILFieldSet(e, _, _, v) ->
+        (e |> Option.map hasControlFlow |> Option.defaultValue false) || hasControlFlow v
+    | L.ObjectExpr(_, baseCall, overrides) ->
+        hasControlFlow baseCall || overrides |> List.exists (fun (_, _, b) -> hasControlFlow b)
+    | L.LetType(_, _, body) -> hasControlFlow body
+
+/// Replace all THalt(v) in a Term with cont(v)
+let rec replaceHalt (cont: S.Expr -> S.Term) (t: S.Term) : S.Term =
+    match t with
+    | S.THalt e -> cont e
+    | S.TSeq(stmts, term) -> S.TSeq(stmts, replaceHalt cont term)
+    | S.TIf(c, t1, t2) -> S.TIf(c, replaceHalt cont t1, replaceHalt cont t2)
+    | S.TBlock body -> S.TBlock(replaceHalt cont body)
+    | S.TLoop body -> S.TLoop(replaceHalt cont body)
+    | S.TLetRec(defs, body) -> S.TLetRec(defs, replaceHalt cont body)
+    | S.TTry(body, catch, finally_) ->
+        let body' = replaceHalt cont body
+        let catch' = catch |> Option.map (fun (v, ty, b) -> (v, ty, replaceHalt cont b))
+        S.TTry(body', catch', finally_)
+    | S.TBreak _ | S.TContinue _ | S.TReturn _ | S.TThrow _ | S.TRethrow -> t
+
+/// Wrap stmts around a term
+let private wrapStmts (stmts: S.Stmt list) (term: S.Term) : S.Term =
+    if stmts.IsEmpty then term
+    else S.TSeq(stmts, term)
+
+// ============================================================================
+// exprOf: value-position conversion → (Stmt list * STX.Expr)
+// Only for expressions WITHOUT control flow.
+// ============================================================================
+
+let rec exprOf (e: L.Expr) : S.Stmt list * S.Expr =
+    match e with
+    | L.Lit lit -> [], S.ELit lit
+    | L.Var(v, ty) -> [], S.EVar(v, ty)
+    | L.Null ty -> [], S.ENull ty
+    | L.EnvGet i -> [], S.EEnvGet i
+    | L.DefaultValue ty -> [], S.EDefaultValue ty
+
+    | L.Op(op, args) ->
+        let stmts, exprs = exprOfList args
+        stmts, S.EOp(op, exprs)
+
+    | L.Alloc(tn, tag, fields) ->
+        let stmts, exprs = exprOfList fields
+        stmts, S.EAlloc(tn, tag, exprs)
+
+    | L.Field(e, i) ->
+        let stmts, e' = exprOf e
+        stmts, S.EField(e', i)
+
+    | L.Tag e ->
+        let stmts, e' = exprOf e
+        stmts, S.ETag e'
+
+    | L.TagTest(e, t) ->
+        let stmts, e' = exprOf e
+        stmts, S.ETagTest(e', t)
+
+    | L.ArrayGet(a, i) ->
+        let s1, a' = exprOf a
+        let s2, i' = exprOf i
+        s1 @ s2, S.EArrayGet(a', i')
+
+    | L.MakeClosure(name, env) ->
+        let stmts, exprs = exprOfList env
+        stmts, S.EMakeClosure(name, exprs)
+
+    | L.LoadBox e ->
+        let stmts, e' = exprOf e
+        stmts, S.ELoadBox e'
+
+    | L.AllocBox e ->
+        let stmts, e' = exprOf e
+        stmts, S.EAllocBox e'
+
+    | L.Call(target, name, typeArgs, returnTy, args) ->
+        let s1, target' = exprOfOpt target
+        let s2, args' = exprOfList args
+        s1 @ s2, S.ECall(target', name, typeArgs, returnTy, args')
+
+    | L.ClosureCall(closure, args) ->
+        let s1, c' = exprOf closure
+        let s2, args' = exprOfList args
+        s1 @ s2, S.EClosureCall(c', args')
+
+    | L.Apply(f, arg) ->
+        let s1, f' = exprOf f
+        let s2, arg' = exprOf arg
+        s1 @ s2, S.EClosureCall(f', [arg'])
+
+    | L.Builtin(name, args) ->
+        let stmts, args' = exprOfList args
+        stmts, S.EBuiltin(name, args')
+
+    | L.NewArray(ty, elems) ->
+        let stmts, elems' = exprOfList elems
+        stmts, S.ENewArray(ty, elems')
+
+    | L.NewObj(ty, args) ->
+        let stmts, args' = exprOfList args
+        stmts, S.ENewObj(ty, args')
+
+    | L.TypeTest(e, ty) ->
+        let stmts, e' = exprOf e
+        stmts, S.ETypeTest(e', ty)
+
+    | L.Upcast(e, ty) ->
+        let stmts, e' = exprOf e
+        stmts, S.EUpcast(e', ty)
+
+    | L.Downcast(e, ty) ->
+        let stmts, e' = exprOf e
+        stmts, S.EDowncast(e', ty)
+
+    | L.ILFieldGet(e, tn, fn) ->
+        let stmts, e' = exprOfOpt e
+        stmts, S.EILFieldGet(e', tn, fn)
+
+    | L.AddressOf e ->
+        let stmts, e' = exprOf e
+        stmts, S.EAddressOf e'
+
+    | L.Let(name, ty, value, body) when not (hasControlFlow value) ->
+        let s1, v' = exprOf value
+        let s2, b' = exprOf body
+        s1 @ [S.SLet(name, ty, v')] @ s2, b'
+
+    | L.Set(name, value) when not (hasControlFlow value) ->
+        let stmts, v' = exprOf value
+        stmts @ [S.SSet(name, v')], S.ELit LIR.LUnit
+
+    | L.Seq(a, b) when not (hasControlFlow a) ->
+        let sa = stmtsOf a
+        let sb, be = exprOf b
+        sa @ sb, be
+
+    | L.FieldSet(e, i, v) ->
+        let s1, e' = exprOf e
+        let s2, v' = exprOf v
+        s1 @ s2 @ [S.SFieldSet(e', i, v')], S.ELit LIR.LUnit
+
+    | L.ArraySet(a, i, v) ->
+        let s1, a' = exprOf a
+        let s2, i' = exprOf i
+        let s3, v' = exprOf v
+        s1 @ s2 @ s3 @ [S.SArraySet(a', i', v')], S.ELit LIR.LUnit
+
+    | L.StoreBox(e, v) ->
+        let s1, e' = exprOf e
+        let s2, v' = exprOf v
+        s1 @ s2 @ [S.SStoreBox(e', v')], S.ELit LIR.LUnit
+
+    | L.ILFieldSet(e, tn, fn, v) ->
+        let s1, e' = exprOfOpt e
+        let s2, v' = exprOf v
+        s1 @ s2 @ [S.SILFieldSet(e', tn, fn, v')], S.ELit LIR.LUnit
+
+    | L.AddressSet(e, v) ->
+        let s1, e' = exprOf e
+        let s2, v' = exprOf v
+        s1 @ s2 @ [S.SAddressSet(e', v')], S.ELit LIR.LUnit
+
+    // LetType: skip the type binding, just process the body
+    | L.LetType(_, _, body) -> exprOf body
+
+    // Lambda: should not appear after closure conversion, treat as opaque
+    | L.Lambda _ -> [], S.ELit LIR.LUnit
+
+    // NewDelegate/ObjectExpr: opaque for now
+    | L.NewDelegate(_, e) ->
+        let stmts, e' = exprOf e
+        stmts, e'
+
+    | L.ObjectExpr _ -> [], S.ELit LIR.LUnit
+
+    // Control-flow expressions that ended up in value position:
+    // Wrap in a tmp var via convertTerm + replaceHalt
+    | L.Let _ | L.Seq _ | L.Set _ | L.LetRec _
+    | L.If _ | L.Block _ | L.Loop _ | L.Break _ | L.Continue _
+    | L.Return _ | L.Try _ | L.Throw _ | L.Rethrow ->
+        // Should not normally reach here - convertTerm handles these.
+        // But if it does, create a dummy
+        [], S.ELit LIR.LUnit
+
+and private exprOfList (es: L.Expr list) : S.Stmt list * S.Expr list =
+    let pairs = es |> List.map exprOf
+    let stmts = pairs |> List.collect fst
+    let exprs = pairs |> List.map snd
+    stmts, exprs
+
+and private exprOfOpt (e: L.Expr option) : S.Stmt list * S.Expr option =
+    match e with
+    | None -> [], None
+    | Some e ->
+        let stmts, e' = exprOf e
+        stmts, Some e'
+
+/// Convert for effect only: returns stmts
+and stmtsOf (e: L.Expr) : S.Stmt list =
+    match e with
+    | L.Lit _ | L.Var _ | L.Null _ | L.EnvGet _ | L.DefaultValue _ -> []
+    | L.Seq(a, b) -> stmtsOf a @ stmtsOf b
+    | L.Set(name, value) when not (hasControlFlow value) ->
+        let stmts, v' = exprOf value
+        stmts @ [S.SSet(name, v')]
+    | L.Let(name, ty, value, body) when not (hasControlFlow value) ->
+        let s1, v' = exprOf value
+        s1 @ [S.SLet(name, ty, v')] @ stmtsOf body
+    | L.FieldSet(e, i, v) ->
+        let s1, e' = exprOf e
+        let s2, v' = exprOf v
+        s1 @ s2 @ [S.SFieldSet(e', i, v')]
+    | L.ArraySet(a, i, v) ->
+        let s1, a' = exprOf a
+        let s2, i' = exprOf i
+        let s3, v' = exprOf v
+        s1 @ s2 @ s3 @ [S.SArraySet(a', i', v')]
+    | L.StoreBox(e, v) ->
+        let s1, e' = exprOf e
+        let s2, v' = exprOf v
+        s1 @ s2 @ [S.SStoreBox(e', v')]
+    | L.ILFieldSet(e, tn, fn, v) ->
+        let s1, e' = exprOfOpt e
+        let s2, v' = exprOf v
+        s1 @ s2 @ [S.SILFieldSet(e', tn, fn, v')]
+    | L.AddressSet(e, v) ->
+        let s1, e' = exprOf e
+        let s2, v' = exprOf v
+        s1 @ s2 @ [S.SAddressSet(e', v')]
+    | L.LetType(_, _, body) -> stmtsOf body
+    | _ ->
+        if not (hasControlFlow e) then
+            let stmts, e' = exprOf e
+            stmts @ [S.SDo e']
+        else
+            // CF expression in stmt position: should be handled by convertTerm
+            []
+
+// ============================================================================
+// convertTerm: tail-position conversion → STX.Term
+// ============================================================================
+
+and convertTerm (e: L.Expr) : S.Term =
+    match e with
+    | L.If(c, t, el) ->
+        if hasControlFlow c then
+            let cTerm = convertTerm c
+            let tmp = freshName "cond"
+            replaceHalt (fun cv ->
+                S.TSeq([S.SLet(tmp, TBool, cv)],
+                    S.TIf(S.EVar(tmp, TBool), convertTerm t, convertTerm el))) cTerm
+        else
+            let stmts, c' = exprOf c
+            wrapStmts stmts (S.TIf(c', convertTerm t, convertTerm el))
+
+    | L.Block body ->
+        S.TBlock(convertTerm body)
+
+    | L.Loop body ->
+        S.TLoop(convertTerm body)
+
+    | L.Break(d, vs) ->
+        if vs |> List.exists hasControlFlow then
+            // Rare: control flow in break values
+            let stmts, vs' = exprOfList vs
+            wrapStmts stmts (S.TBreak(d, vs'))
+        else
+            let stmts, vs' = exprOfList vs
+            wrapStmts stmts (S.TBreak(d, vs'))
+
+    | L.Continue d ->
+        S.TContinue d
+
+    | L.Return vs ->
+        let stmts, vs' = exprOfList vs
+        wrapStmts stmts (S.TReturn vs')
+
+    | L.Let(name, ty, value, body) ->
+        if hasControlFlow value then
+            let valueTerm = convertTerm value
+            let cont e = S.TSeq([S.SLet(name, ty, e)], convertTerm body)
+            replaceHalt cont valueTerm
+        else
+            let stmts, v' = exprOf value
+            wrapStmts (stmts @ [S.SLet(name, ty, v')]) (convertTerm body)
+
+    | L.LetRec(bindings, body) ->
+        let funDefs = bindings |> List.map (fun (n, ps, retTy, b) ->
+            { S.Name = n; S.Params = ps; S.ReturnTy = retTy; S.Body = convertTerm b })
+        S.TLetRec(funDefs, convertTerm body)
+
+    | L.Seq(a, b) ->
+        if hasControlFlow a then
+            let aTerm = convertTerm a
+            replaceHalt (fun _ -> convertTerm b) aTerm
+        else
+            let sa = stmtsOf a
+            wrapStmts sa (convertTerm b)
+
+    | L.Set(name, value) ->
+        if hasControlFlow value then
+            let valueTerm = convertTerm value
+            replaceHalt (fun v ->
+                S.TSeq([S.SSet(name, v)], S.THalt(S.ELit LIR.LUnit))) valueTerm
+        else
+            let stmts, v' = exprOf value
+            wrapStmts (stmts @ [S.SSet(name, v')]) (S.THalt(S.ELit LIR.LUnit))
+
+    | L.Try(body, catch, fb) ->
+        let body' = convertTerm body
+        let catch' = catch |> Option.map (fun (v, ty, b) -> (v, ty, convertTerm b))
+        let fb' = fb |> Option.map convertTerm
+        S.TTry(body', catch', fb')
+
+    | L.Throw e ->
+        if hasControlFlow e then
+            let term = convertTerm e
+            replaceHalt (fun v -> S.TThrow v) term
+        else
+            let stmts, e' = exprOf e
+            wrapStmts stmts (S.TThrow e')
+
+    | L.Rethrow -> S.TRethrow
+
+    | L.LetType(_, _, body) -> convertTerm body
+
+    // Everything else: convert to expr and wrap in THalt
+    | _ ->
+        let stmts, e' = exprOf e
+        wrapStmts stmts (S.THalt e')
+
+// ============================================================================
+// Entry point
+// ============================================================================
+
+let convert (e: L.Expr) : S.Term =
+    counter.Value <- 0
+    convertTerm e

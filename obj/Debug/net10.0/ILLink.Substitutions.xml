@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<linker>
+  <assembly fullname="fsc">
+    <resource name="FSharpSignatureData.fsc" action="remove"></resource>
+    <resource name="FSharpSignatureCompressedData.fsc" action="remove"></resource>
+    <resource name="FSharpSignatureDataB.fsc" action="remove"></resource>
+    <resource name="FSharpSignatureCompressedDataB.fsc" action="remove"></resource>
+    <resource name="FSharpOptimizationData.fsc" action="remove"></resource>
+    <resource name="FSharpOptimizationCompressedData.fsc" action="remove"></resource>
+    <resource name="FSharpOptimizationDataB.fsc" action="remove"></resource>
+    <resource name="FSharpOptimizationCompressedDataB.fsc" action="remove"></resource>
+    <resource name="FSharpOptimizationInfo.fsc" action="remove"></resource>
+    <resource name="FSharpSignatureInfo.fsc" action="remove"></resource>
+  </assembly>
+</linker>
