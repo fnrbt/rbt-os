@@ -226,6 +226,10 @@ let rec lowerExpr (gen: NameGen) (expr: FSharpExpr) : Expr =
         Var("base", lowerType ty)
 
     | P.Let((v, rhs, _dbg), body) ->
+        // Detect for-in-list pattern: let enumerator = xs.GetEnumerator() in try { while enumerator.MoveNext() do let v = enumerator.get_Current() in body } finally { ... }
+        match tryMatchForInList gen v rhs body with
+        | Some result -> result
+        | None ->
         Let(memberName v, lowerType v.FullType, lowerExpr gen rhs, lowerExpr gen body)
 
     | P.LetRec(bindings, body) ->
@@ -579,6 +583,90 @@ and private desugarPrintfn (gen: NameGen) (fmt: string) (withNewline: bool) : Ex
         let arg = gen.Fresh("_u")
         Lambda(arg, TUnknown, Lit LUnit)
 
+// ── For-in-list desugaring ──
+// FCS desugars `for v in xs do body` into:
+//   let enumerator = (xs :> IEnumerable).GetEnumerator()
+//   try { while enumerator.MoveNext() do let v = enumerator.get_Current() in body }
+//   finally { if enumerator :? IDisposable then (enumerator :?> IDisposable).Dispose() }
+// We detect this pattern and desugar to a simple list traversal loop.
+
+/// Recursively strip DebugPoint wrappers from an FCS expression
+and private stripDebugPoints (e: FSharpExpr) : FSharpExpr =
+    match e with
+    | P.DebugPoint(_, inner) -> stripDebugPoints inner
+    | _ -> e
+
+/// Try to match the for-in-list pattern and desugar it
+and private tryMatchForInList (gen: NameGen) (enumVar: FSharpMemberOrFunctionOrValue) (rhs: FSharpExpr) (body: FSharpExpr) : Expr option =
+    // Check if RHS is a GetEnumerator call
+    let rhs' = stripDebugPoints rhs
+    match rhs' with
+    | P.Call(Some objExpr, m, _, _, _) when m.CompiledName = "GetEnumerator" ->
+        // Extract the collection expression (unwrap Coerce/upcast if present)
+        let rec unwrapCoerce e =
+            match stripDebugPoints e with
+            | P.Coerce(_, inner) -> unwrapCoerce inner
+            | other -> other
+        let collExpr = unwrapCoerce objExpr
+        // Now match the body: TryFinally(WhileLoop(...), ...)
+        match tryExtractForInLoop gen enumVar collExpr (stripDebugPoints body) with
+        | Some result -> Some result
+        | None -> None
+    | _ -> None
+
+/// Extract the loop body from the TryFinally/WhileLoop pattern
+and private tryExtractForInLoop (gen: NameGen) (enumVar: FSharpMemberOrFunctionOrValue) (collExpr: FSharpExpr) (body: FSharpExpr) : Expr option =
+    match body with
+    | P.TryFinally(tryBody, _, _, _) ->
+        tryExtractForInLoop gen enumVar collExpr (stripDebugPoints tryBody)
+    | P.WhileLoop(cond, loopBody, _) ->
+        // cond should be enumerator.MoveNext()
+        let cond' = stripDebugPoints cond
+        match cond' with
+        | P.Call(Some _, m, _, _, _) when m.CompiledName = "MoveNext" ->
+            // loopBody should be: let v = enumerator.get_Current() in realBody
+            match extractForInBody gen enumVar collExpr (stripDebugPoints loopBody) with
+            | Some result -> Some result
+            | None -> None
+        | _ -> None
+    | _ -> None
+
+/// Extract the loop variable and body from get_Current pattern
+and private extractForInBody (gen: NameGen) (_enumVar: FSharpMemberOrFunctionOrValue) (collExpr: FSharpExpr) (body: FSharpExpr) : Expr option =
+    match body with
+    | P.DebugPoint(_, inner) -> extractForInBody gen _enumVar collExpr inner
+    | P.Sequential(first, _rest) ->
+        // Try the first part (the actual body before the unit value)
+        extractForInBody gen _enumVar collExpr (stripDebugPoints first)
+    | P.Let((loopVar, rhs, _), innerBody) ->
+        let rhs' = stripDebugPoints rhs
+        match rhs' with
+        | P.Call(Some _, m, _, _, _) when m.CompiledName = "get_Current" ->
+            // Found the pattern! Desugar to list traversal loop
+            Some(desugarForInList gen (memberName loopVar) (lowerType loopVar.FullType) collExpr innerBody)
+        | _ -> None
+    | _ -> None
+
+/// Desugar for-in-list to a while loop over the list structure
+and private desugarForInList (gen: NameGen) (loopVarName: string) (loopVarTy: Ty) (collExpr: FSharpExpr) (body: FSharpExpr) : Expr =
+    let curN = gen.Fresh("cur")
+    let cur = Var(curN, TUnknown)
+    let loweredColl = lowerExpr gen collExpr
+    let loweredBody = lowerExpr gen body
+    // let mutable cur = collExpr
+    // while cur is Cons do
+    //     let loopVar = cur.head
+    //     body
+    //     cur <- cur.tail
+    Let(curN, TUnknown, loweredColl,
+        Loop(
+            If(UnionTest(cur, 0),  // if cur is Empty (tag 0)
+                Break(0, []),
+                Let(loopVarName, loopVarTy, UnionField(cur, 1, 0),  // head
+                    Seq(loweredBody,
+                        Seq(Set(curN, UnionField(cur, 1, 1)),  // cur = tail
+                            Continue 0))))))
+
 // ── List operation desugaring ──
 // F# lists are DU: Empty(tag=0) | Cons(tag=1, head, tail)
 // We use the "FSharpList" type name for the union.
@@ -679,6 +767,43 @@ and private desugarListLength (gen: NameGen) (lst: Expr) : Expr =
         Call(None, lenN, [], TUnknown, [lst])
     )
 
+and private desugarListRev (gen: NameGen) (lst: Expr) : Expr =
+    let revN = gen.Fresh("listRev")
+    let lN = gen.Fresh("rl")
+    let accN = gen.Fresh("racc")
+    let hdN = gen.Fresh("hd")
+    let tlN = gen.Fresh("tl")
+    LetRec(
+        [(revN, [(lN, TUnknown); (accN, TUnknown)], TUnknown,
+            If(UnionTest(Var(lN, TUnknown), 0),
+                Var(accN, TUnknown),
+                Let(hdN, TUnknown, UnionField(Var(lN, TUnknown), 1, 0),
+                Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
+                    Call(None, revN, [], TUnknown,
+                        [Var(tlN, TUnknown);
+                         Union("FSharpList", "Cons", 1, [Var(hdN, TUnknown); Var(accN, TUnknown)])])))))
+        ],
+        Call(None, revN, [], TUnknown, [lst; Union("FSharpList", "Empty", 0, [])])
+    )
+
+and private desugarListIter (gen: NameGen) (f: Expr) (lst: Expr) : Expr =
+    let iterN = gen.Fresh("listIter")
+    let fN = gen.Fresh("if")
+    let lN = gen.Fresh("il")
+    let hdN = gen.Fresh("hd")
+    let tlN = gen.Fresh("tl")
+    LetRec(
+        [(iterN, [(fN, TUnknown); (lN, TUnknown)], TUnknown,
+            If(UnionTest(Var(lN, TUnknown), 0),
+                Lit(LUnit),
+                Let(hdN, TUnknown, UnionField(Var(lN, TUnknown), 1, 0),
+                Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
+                    Seq(Apply(Var(fN, TUnknown), Var(hdN, TUnknown)),
+                        Call(None, iterN, [], TUnknown, [Var(fN, TUnknown); Var(tlN, TUnknown)]))))))
+        ],
+        Call(None, iterN, [], TUnknown, [f; lst])
+    )
+
 and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FSharpMemberOrFunctionOrValue) (name: string) (loweredArgs: Expr list) (rawArgs: FSharpExpr list) (tyArgs: FSharpType list) (returnTy: Ty) : Expr =
     match name with
     | "op_PipeRight" ->
@@ -763,6 +888,81 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
         | _ ->
             let target = objOpt |> Option.map (lowerExpr gen)
             Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── List.head → first element ──
+    | "Head" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
+        match loweredArgs with
+        | [lst] -> UnionField(lst, 1, 0)
+        | _ ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── List.tail → rest of list ──
+    | "Tail" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
+        match loweredArgs with
+        | [lst] -> UnionField(lst, 1, 1)
+        | _ ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── List.isEmpty → check if empty ──
+    | "IsEmpty" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
+        match loweredArgs with
+        | [lst] -> UnionTest(lst, 0)
+        | _ ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── List.rev → reverse a list ──
+    | "Reverse" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
+        match loweredArgs with
+        | [lst] -> desugarListRev gen lst
+        | _ ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── List.sum → fold with + ──
+    | "Sum" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
+        match loweredArgs with
+        | [lst] ->
+            let accN = gen.Fresh("a")
+            let xN = gen.Fresh("x")
+            let addFn = Lambda(accN, TInt W32, Lambda(xN, TInt W32, Op(IAdd W32, [Var(accN, TInt W32); Var(xN, TInt W32)])))
+            desugarListFold gen addFn (Lit(LInt 0L)) lst
+        | _ ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── List.iter f list → apply f to each element ──
+    | "Iterate" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
+        match loweredArgs with
+        | [f; lst] -> desugarListIter gen f lst
+        | _ ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── list.Head / list.Tail / list.IsEmpty (instance property access) ──
+    | "get_Head" ->
+        match objOpt with
+        | Some obj -> UnionField(lowerExpr gen obj, 1, 0)
+        | None ->
+            match loweredArgs with
+            | [lst] -> UnionField(lst, 1, 0)
+            | _ -> Call(None, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+    | "get_Tail" ->
+        match objOpt with
+        | Some obj -> UnionField(lowerExpr gen obj, 1, 1)
+        | None ->
+            match loweredArgs with
+            | [lst] -> UnionField(lst, 1, 1)
+            | _ -> Call(None, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+    | "get_IsEmpty" ->
+        match objOpt with
+        | Some obj -> UnionTest(lowerExpr gen obj, 0)
+        | None ->
+            match loweredArgs with
+            | [lst] -> UnionTest(lst, 0)
+            | _ -> Call(None, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
     // ── Array.init n f → create array, fill with f(i) ──
     | "Initialize" ->
