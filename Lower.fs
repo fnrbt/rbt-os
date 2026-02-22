@@ -241,6 +241,10 @@ let private tryLowerOperator (v: FSharpMemberOrFunctionOrValue) (args: Expr list
     | ("InvalidArg" | "invalidArg"), [_paramName; msg] -> Some(Throw(msg))
     | ("DefaultOf" | "Unchecked.DefaultOf"), _ -> Some(Lit(LInt 0L))
     | "Reraise", _ -> Some(Throw(Lit(LInt 0L)))
+    | ("ToString" | "string"), [a] ->
+        let argIsStr = match firstArgType() with Some t -> isStringType t | None -> false
+        if argIsStr then Some a
+        else Some(Builtin("int_to_str", [a]))
     | _ -> None
 
 // ============================================================================
@@ -1425,6 +1429,39 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
             Builtin("string_get", [s; idx])
         | _ ->
             let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── String.Contains: s.Contains(sub) → Builtin("string_contains", [s; sub]) ──
+    | "Contains" when objOpt.IsSome && isStringType (objOpt.Value.Type) ->
+        let s = lowerExpr gen objOpt.Value
+        match loweredArgs with
+        | [sub] -> Builtin("string_contains", [s; sub])
+        | _ ->
+            let target = Some (lowerExpr gen objOpt.Value)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── String slicing: s.[start..end] → GetStringSlice ──
+    | "GetStringSlice" ->
+        match loweredArgs with
+        | [s; startOpt; endOpt] ->
+            // FCS passes Option<int> values; extract the int from Some(x)
+            let extractOpt opt def =
+                If(UnionTest(opt, 1), UnionField(opt, 1, 0), def)
+            let startVal = extractOpt startOpt (Lit(LInt 0L))
+            let endVal = extractOpt endOpt (Op(ISub W32, [Builtin("array_length", [s]); Lit(LInt 1L)]))
+            Builtin("string_substr", [s; startVal; endVal])
+        | _ ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── String.Substring ──
+    | "Substring" when objOpt.IsSome && isStringType (objOpt.Value.Type) ->
+        let s = lowerExpr gen objOpt.Value
+        match loweredArgs with
+        | [start; len] -> Builtin("string_substr", [s; start; Op(IAdd W32, [start; Op(ISub W32, [len; Lit(LInt 1L)])])])
+        | [start] -> Builtin("string_substr", [s; start; Op(ISub W32, [Builtin("string_length", [s]); Lit(LInt 1L)])])
+        | _ ->
+            let target = Some (lowerExpr gen objOpt.Value)
             Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
     | _ ->
