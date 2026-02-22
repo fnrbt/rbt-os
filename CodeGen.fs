@@ -962,6 +962,17 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                     let loadLen = loadAtomTo ctx args.[1] Reg.RCX
                     freeAtoms ctx args
                     SA.seqList [loadArr; loadLen; SA.Instr(movMemDisp32Reg Reg.RAX 8 Reg.RCX); SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)]
+                | "string_get" ->
+                    // string_get(str, idx): read byte at [str + 16 + idx]
+                    let loadStr = loadAtom ctx args.[0]
+                    let loadIdx = loadAtomTo ctx args.[1] Reg.RCX
+                    freeAtoms ctx args
+                    SA.seqList [
+                        loadStr; loadIdx
+                        SA.Instr(X64.addImm32 Reg.RAX 16)       // skip header + length
+                        SA.Instr(X64.addRegReg Reg.RAX Reg.RCX) // add index
+                        SA.Instr(movzxRegMemByte Reg.RAX Reg.RAX) // load byte, zero-extend to 64-bit
+                    ]
                 | "float_to_int" ->
                     // CVTTSD2SI: truncate double to int64
                     let loadVal = loadAtom ctx args.[0]

@@ -1269,6 +1269,18 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
             let target = objOpt |> Option.map (lowerExpr gen)
             Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
+    // ── String indexing: s.[i] → Builtin("string_get", [s; i]) ──
+    | "GetString" | "get_Chars" ->
+        match objOpt, loweredArgs with
+        | Some obj, [idx] ->
+            let s = lowerExpr gen obj
+            Builtin("string_get", [s; idx])
+        | None, [s; idx] ->
+            Builtin("string_get", [s; idx])
+        | _ ->
+            let target = objOpt |> Option.map (lowerExpr gen)
+            Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
     | _ ->
         let target = objOpt |> Option.map (lowerExpr gen)
         let typeArgsTy = tyArgs |> List.map lowerType
