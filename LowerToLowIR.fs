@@ -429,8 +429,16 @@ let rec private lower (st: LowerState) (e: L.LExpr) : Low.Expr =
         // Function defs are handled at top level, just lower the body
         lower st body
 
-    | L.LLetTry(body, catchVar, catchCont, inExpr) ->
-        Low.LetTry(lower st body, catchCont, lower st inExpr)
+    | L.LLetTry(body, _catchVar, catchCont, inExpr) ->
+        // Look up the catch continuation and inline its body
+        match st.TryGetPendingCont(catchCont) with
+        | Some([catchParam], catchBody) ->
+            let catchVreg = st.Bind(catchParam)
+            let lowCatch = lower st catchBody
+            Low.LetTry(lower st body, catchVreg, lowCatch, lower st inExpr)
+        | _ ->
+            let catchVreg = st.Fresh()
+            Low.LetTry(lower st body, catchVreg, Low.Return(Low.Lit(LIR.LInt 0L)), lower st inExpr)
 
 // ============================================================================
 // Entry points

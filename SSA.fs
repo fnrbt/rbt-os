@@ -123,6 +123,7 @@ let private renameTerm (stacks: Map<string, string list>) (t: CfgTerm) : CfgTerm
     | TIf(cond, t1, t2) -> TIf(renameExpr stacks cond, t1, t2)
     | TReturn atoms -> TReturn(atoms |> List.map (renameAtom stacks))
     | THalt atom -> THalt(renameAtom stacks atom)
+    | TThrowExn atom -> TThrowExn(renameAtom stacks atom)
 
 // ============================================================================
 // SSA construction

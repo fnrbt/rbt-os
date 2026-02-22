@@ -19,6 +19,7 @@ type CfgTerm =
     | TIf of S.Expr * BlockId * BlockId
     | TReturn of Atom list
     | THalt of Atom
+    | TThrowExn of Atom
 
 type CfgBlock = {
     Id: BlockId
@@ -80,7 +81,7 @@ type private Builder() =
             match term with
             | TGoto target -> [target]
             | TIf(_, t, f) -> [t; f]
-            | TReturn _ | THalt _ -> []
+            | TReturn _ | THalt _ | TThrowExn _ -> []
         blocks <- { Id = id; Stmts = stmts; Term = term; Preds = []; Succs = succs } :: blocks
 
     member _.GetBlocks() = blocks
@@ -116,8 +117,8 @@ let buildCFG (term: S.Term) : CfgGraph =
             builder.AddBlock(blockId, stmts @ allStmts, TReturn atoms)
 
         | S.TThrow e ->
-            // Model throw as a special return (the exception edge is not in the CFG for now)
-            builder.AddBlock(blockId, stmts @ [S.SDo e], TReturn [ALit LIR.LUnit])
+            let s, a = exprToAtom e
+            builder.AddBlock(blockId, stmts @ s, TThrowExn a)
 
         | S.TRethrow ->
             builder.AddBlock(blockId, stmts, TReturn [ALit LIR.LUnit])

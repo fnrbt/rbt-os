@@ -234,6 +234,11 @@ let private tryLowerOperator (v: FSharpMemberOrFunctionOrValue) (args: Expr list
         elif argIsFloat() then Some a
         else Some(Builtin("int_to_float", [a]))
     | "ToChar", [a] -> Some a  // int-to-char is identity at runtime
+    | ("Fst" | "fst"), [a] -> Some(TupleGet(a, 0))
+    | ("Snd" | "snd"), [a] -> Some(TupleGet(a, 1))
+    | ("FailWith" | "failwith"), [msg] -> Some(Throw(msg))
+    | ("InvalidOp" | "invalidOp"), [msg] -> Some(Throw(msg))
+    | ("InvalidArg" | "invalidArg"), [_paramName; msg] -> Some(Throw(msg))
     | _ -> None
 
 // ============================================================================
@@ -618,28 +623,98 @@ and private tryExtractFormatString (args: Expr list) : string option =
     | [NewObj(_, [Lit(LString fmt)])] -> Some fmt
     | _ -> None
 
+and private parseFormatSegments (fmt: string) : (string option * char option) list =
+    // Parse format string into segments: (literal-before, specifier-char) pairs
+    // e.g. "hello %d world %s!" -> [("hello ", Some 'd'); (" world ", Some 's'); ("!", None)]
+    let mutable result = []
+    let mutable i = 0
+    let mutable litStart = 0
+    while i < fmt.Length do
+        if fmt.[i] = '%' && i + 1 < fmt.Length then
+            let lit = if i > litStart then Some(fmt.[litStart..i-1]) else None
+            let spec = fmt.[i + 1]
+            if spec = '%' then
+                // %% → literal %
+                let litBefore = if i > litStart then fmt.[litStart..i-1] + "%" else "%"
+                litStart <- i + 2
+                i <- i + 2
+                // Don't add segment yet, accumulate into next literal
+                result <- result  // nop, will be picked up by next segment
+            else
+                result <- result @ [(lit, Some spec)]
+                i <- i + 2
+                litStart <- i
+        else
+            i <- i + 1
+    // Trailing literal
+    if litStart < fmt.Length then
+        result <- result @ [(Some(fmt.[litStart..fmt.Length-1]), None)]
+    result
+
 and private desugarPrintfn (gen: NameGen) (fmt: string) (withNewline: bool) : Expr =
-    let suffix = if withNewline then "_ln" else ""
-    // Parse format string to determine which builtin to use
-    match fmt with
-    | "%d" | "%i" ->
-        let arg = gen.Fresh("printArg")
-        Lambda(arg, TInt W32, Builtin("print_int" + suffix, [Var(arg, TInt W32)]))
-    | "%s" ->
-        let arg = gen.Fresh("printArg")
-        Lambda(arg, TString, Builtin("print_str" + suffix, [Var(arg, TString)]))
-    | "%f" | "%g" | "%e" ->
-        let arg = gen.Fresh("printArg")
-        Lambda(arg, TFloat, Builtin("print_float" + suffix, [Var(arg, TFloat)]))
-    | s when not (s.Contains("%")) ->
-        // No format specifiers — just print the literal string
-        // printfn "hello" takes unit arg
+    let segments = parseFormatSegments fmt
+    // Collect specifiers to determine how many args we need
+    let specifiers = segments |> List.choose (fun (_, spec) -> spec)
+    if specifiers.IsEmpty then
+        // No format specifiers — just print the literal
         let arg = gen.Fresh("_u")
-        Lambda(arg, TUnit, Builtin("print_str" + suffix, [Lit(LString s)]))
-    | _ ->
-        // Unsupported format — return unit function as fallback
-        let arg = gen.Fresh("_u")
-        Lambda(arg, TUnknown, Lit LUnit)
+        let printName = if withNewline then "print_str_ln" else "print_str"
+        let printCall = Builtin(printName, [Lit(LString fmt)])
+        Lambda(arg, TUnit, printCall)
+    else
+        // Build nested lambdas: one per specifier
+        // The innermost lambda prints the last segment and returns unit
+        // Work from inside out
+        let argNames = specifiers |> List.map (fun _ -> gen.Fresh("printArg"))
+        let argTypes = specifiers |> List.map (fun spec ->
+            match spec with
+            | 'd' | 'i' -> TInt W32
+            | 's' -> TString
+            | 'f' | 'g' | 'e' -> TFloat
+            | _ -> TInt W32)
+
+        // Build the body: sequence of print calls
+        let mutable bodyParts : Expr list = []
+        let mutable argIdx = 0
+        for (lit, spec) in segments do
+            match lit with
+            | Some s when s.Length > 0 ->
+                bodyParts <- bodyParts @ [Builtin("print_str", [Lit(LString s)])]
+            | _ -> ()
+            match spec with
+            | Some 'd' | Some 'i' ->
+                bodyParts <- bodyParts @ [Builtin("print_int", [Var(argNames.[argIdx], argTypes.[argIdx])])]
+                argIdx <- argIdx + 1
+            | Some 's' ->
+                bodyParts <- bodyParts @ [Builtin("print_str", [Var(argNames.[argIdx], argTypes.[argIdx])])]
+                argIdx <- argIdx + 1
+            | Some 'f' | Some 'g' | Some 'e' ->
+                bodyParts <- bodyParts @ [Builtin("print_float", [Var(argNames.[argIdx], argTypes.[argIdx])])]
+                argIdx <- argIdx + 1
+            | _ -> ()
+
+        // Add newline at end if withNewline
+        if withNewline then
+            bodyParts <- bodyParts @ [Builtin("print_str", [Lit(LString "\n")])]
+
+        // Sequence all body parts with Let _ = part in ...
+        let body =
+            let rec seqExprs parts =
+                match parts with
+                | [] -> Lit LUnit
+                | [last] -> last
+                | first :: rest ->
+                    Let(gen.Fresh("_p"), TUnit, first, seqExprs rest)
+            seqExprs bodyParts
+
+        // Wrap in lambdas from outermost to innermost
+        let rec wrapLambdas argNs argTs expr =
+            match argNs, argTs with
+            | [], [] -> expr
+            | [n], [t] -> Lambda(n, t, expr)
+            | n :: ns, t :: ts -> Lambda(n, t, wrapLambdas ns ts expr)
+            | _ -> expr
+        wrapLambdas argNames argTypes body
 
 // ── For-in-list desugaring ──
 // FCS desugars `for v in xs do body` into:

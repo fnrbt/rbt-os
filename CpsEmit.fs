@@ -265,6 +265,9 @@ let emit (ssaBlocks: Map<BlockId, SSABlock>) (domInfo: DomInfo) (entry: BlockId)
         | THalt atom ->
             C.Halt(atomToValue atom)
 
+        | TThrowExn atom ->
+            C.Throw(atomToValue atom)
+
     /// Emit a single block: stmts then terminator
     let emitBlockBody (blockId: BlockId) (block: SSABlock) : C.Expr =
         emitStmts block.Stmts (fun () -> emitTerminator blockId block.Term)
@@ -302,8 +305,65 @@ let emit (ssaBlocks: Map<BlockId, SSABlock>) (domInfo: DomInfo) (entry: BlockId)
     children |> List.fold (fun acc childId ->
         emitDomTree childId acc) entryBody
 
+/// Replace all Halt(v) with AppCont(contName, [v]) in a CPS expression
+let rec private replaceHaltWithCont (contName: string) (expr: C.Expr) : C.Expr =
+    match expr with
+    | C.Halt v -> C.AppCont(contName, [v])
+    | C.LetVal(n, v, body) -> C.LetVal(n, v, replaceHaltWithCont contName body)
+    | C.LetPrim(n, op, args, body) -> C.LetPrim(n, op, args, replaceHaltWithCont contName body)
+    | C.LetCall(n, t, fn, ta, rt, args, body) -> C.LetCall(n, t, fn, ta, rt, args, replaceHaltWithCont contName body)
+    | C.LetClosureCall(n, c, args, rt, body) -> C.LetClosureCall(n, c, args, rt, replaceHaltWithCont contName body)
+    | C.LetBuiltin(n, bn, args, rt, body) -> C.LetBuiltin(n, bn, args, rt, replaceHaltWithCont contName body)
+    | C.LetAlloc(n, tn, tag, fields, body) -> C.LetAlloc(n, tn, tag, fields, replaceHaltWithCont contName body)
+    | C.LetField(n, v, idx, body) -> C.LetField(n, v, idx, replaceHaltWithCont contName body)
+    | C.LetTag(n, v, body) -> C.LetTag(n, v, replaceHaltWithCont contName body)
+    | C.LetNewArray(n, ty, elems, body) -> C.LetNewArray(n, ty, elems, replaceHaltWithCont contName body)
+    | C.LetNewObj(n, ty, args, body) -> C.LetNewObj(n, ty, args, replaceHaltWithCont contName body)
+    | C.LetMakeClosure(n, fn, env, body) -> C.LetMakeClosure(n, fn, env, replaceHaltWithCont contName body)
+    | C.LetCont(n, ps, cb, body) -> C.LetCont(n, ps, replaceHaltWithCont contName cb, replaceHaltWithCont contName body)
+    | C.LetRec(defs, body) ->
+        let defs' = defs |> List.map (fun d -> { d with C.Body = replaceHaltWithCont contName d.Body })
+        C.LetRec(defs', replaceHaltWithCont contName body)
+    | C.If(c, t, e) -> C.If(c, replaceHaltWithCont contName t, replaceHaltWithCont contName e)
+    | C.AppCont _ -> expr
+    | C.LetTry(body, cv, cc, ie) -> C.LetTry(replaceHaltWithCont contName body, cv, cc, replaceHaltWithCont contName ie)
+    | C.Throw _ -> expr
+
+let mutable private tryCounter = 0
+let private freshTryName prefix =
+    tryCounter <- tryCounter + 1
+    sprintf "%s_%d" prefix tryCounter
+
 /// Full pipeline: STX.Term → CPS.Expr, handling LetRec function defs
 let rec emitFromSTX (term: S.Term) : C.Expr =
+    // Handle TTry before it enters the CFG pipeline (which drops catch handlers)
+    match term with
+    | S.TTry(body, Some(catchVar, _catchTy, catchBody), _finally) ->
+        // Process body and catch handler independently through the full pipeline
+        // Both need to produce a result that flows to a join continuation
+        let joinName = freshTryName "K_join"
+        let catchContName = freshTryName "K_catch"
+        let resultVar = freshTryName "__try_res"
+
+        // Process body: replace its Halt with AppCont(join, [result])
+        let bodyCps = emitFromSTX body |> replaceHaltWithCont joinName
+        // Process catch handler: replace its Halt with AppCont(join, [result])
+        let catchCps = emitFromSTX catchBody |> replaceHaltWithCont joinName
+
+        // Build: LetCont(join, [resultVar], Halt(resultVar),
+        //          LetCont(catchCont, [catchVar], catchCps,
+        //            LetTry(bodyCps, catchVar, catchCont, Halt(unreachable))))
+        C.LetCont(joinName, [resultVar], C.Halt(C.VVar resultVar),
+            C.LetCont(catchContName, [catchVar], catchCps,
+                C.LetTry(bodyCps, catchVar, catchContName,
+                    C.Halt(C.VLit LIR.LUnit))))
+    | S.TTry(body, None, Some _finallyBody) ->
+        // try/finally without catch: just run body for now (finally semantics TODO)
+        emitFromSTX body
+    | S.TTry(body, None, None) ->
+        emitFromSTX body
+    | _ ->
+
     let cfg = CfgIR.buildCFG term
     let domInfo = Dominators.computeDominators cfg
     let ssaBlocks = SSA.constructSSA cfg domInfo

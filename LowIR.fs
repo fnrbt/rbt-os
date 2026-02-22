@@ -47,7 +47,7 @@ type Expr =
     | MultiLabel of blocks:(string * VReg list * Expr) list
 
     // Exception handling
-    | LetTry of body:Expr * catchLabel:string * Expr
+    | LetTry of body:Expr * catchVreg:VReg * catchBody:Expr * Expr
     | Throw of Atom
 
 /// Function definition
@@ -144,8 +144,8 @@ let rec prettyPrint (e: Expr) : string =
             sprintf "%s(%s):\n  %s" name parmsStr (ind (prettyPrint body)))
         String.concat "\n" bs
 
-    | LetTry(body, catchLabel, inExpr) ->
-        sprintf "try\n  %s\ncatch -> %s\nin\n%s"
-            (ind (prettyPrint body)) catchLabel (prettyPrint inExpr)
+    | LetTry(body, catchVreg, catchBody, inExpr) ->
+        sprintf "try\n  %s\ncatch v%d ->\n  %s\nin\n%s"
+            (ind (prettyPrint body)) catchVreg (ind (prettyPrint catchBody)) (prettyPrint inExpr)
 
     | Throw a -> sprintf "throw %s" (prettyAtom a)

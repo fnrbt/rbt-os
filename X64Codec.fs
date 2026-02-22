@@ -100,6 +100,14 @@ let leaRegSib (dst: Reg) (baseReg: Reg) (index: Reg) (scale: int) =
        modrm 0b00 (lo dst) 0b100
        byte ((s <<< 6) ||| ((lo index) <<< 3) ||| lo baseReg) |]
 
+/// LEA r64, [base + disp32]
+let leaRegMemDisp32 (dst: Reg) (baseReg: Reg) (disp: int) =
+    let d = System.BitConverter.GetBytes(disp)
+    [| rex 1 (hi dst) 0 (hi baseReg)
+       0x8Duy
+       modrm 0b10 (lo dst) (lo baseReg)
+       d.[0]; d.[1]; d.[2]; d.[3] |]
+
 // ============================================================================
 // Call and Jump
 // ============================================================================

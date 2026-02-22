@@ -80,7 +80,7 @@ let rec private countUses (counts: System.Collections.Generic.Dictionary<Low.VRe
             | _ -> counts.[kvp.Key] <- scaled
     | Low.Goto _ -> ()
     | Low.MultiLabel blocks -> blocks |> List.iter (fun (_, _, body) -> countUses counts body)
-    | Low.LetTry(body, _, inExpr) -> countUses counts body; countUses counts inExpr
+    | Low.LetTry(body, _, catchBody, inExpr) -> countUses counts body; countUses counts catchBody; countUses counts inExpr
     | Low.Throw a -> countAtomUse counts a
 
 /// R8-R11, RSI, RDI, RBX are allocatable
@@ -253,6 +253,11 @@ let private spillCallerSaveRegs (ctx: AllocCtx) : SA.S =
         | _ -> ()
     spills |> Seq.toList |> SA.seqList
 
+let mutable private labelCounter = 0
+let private freshLabel prefix =
+    labelCounter <- labelCounter + 1
+    sprintf "%s_%d" prefix labelCounter
+
 // ============================================================================
 // Primitive code generation
 // ============================================================================
@@ -266,12 +271,53 @@ let private genBinOp (ctx: AllocCtx) (op: Op) (args: Low.Atom list) : SA.S =
     | IMul _, [a; b] ->
         SA.seqList [loadAtomTo ctx a Reg.RAX; loadAtomTo ctx b Reg.RCX; SA.Instr(imulRegReg Reg.RAX Reg.RCX)]
     | IDiv _, [a; b] ->
-        SA.seqList [loadAtomTo ctx a Reg.RAX; loadAtomTo ctx b Reg.RCX; SA.Instr(cqo()); SA.Instr(idivReg Reg.RCX)]
+        let checkLabel = freshLabel "divchk"
+        let okLabel = freshLabel "divok"
+        let throwLabel = freshLabel "divthrow"
+        SA.LabelBlock [
+            (checkLabel, SA.seqList [
+                loadAtomTo ctx a Reg.RAX; loadAtomTo ctx b Reg.RCX
+                SA.Br(BI.CNotZero Reg.RCX, okLabel, throwLabel)
+            ])
+            (throwLabel, SA.seqList [
+                SA.Instr(X64.movImm64 Reg.RAX 0UL)
+                SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.ExnValue Reg.RAX)
+                SA.Instr(movRegMemDisp32 Reg.RCX Reg.R14 Ctx.CtxOff.ExnChain)
+                SA.Instr(movRegMemDisp32 Reg.RDX Reg.RCX 0)
+                SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.ExnChain Reg.RDX)
+                SA.Instr(movRegMemDisp32 Reg.RDX Reg.RCX 8)
+                SA.Instr(movRegMemDisp32 Reg.RBP Reg.RCX 16)
+                SA.Instr(movRegMemDisp32 Reg.RSP Reg.RCX 24)
+                SA.Instr(movRegMemDisp32 Reg.RBX Reg.RBP -8)
+                SA.Instr(jmpReg Reg.RDX)
+            ])
+            (okLabel, SA.seqList [SA.Instr(cqo()); SA.Instr(idivReg Reg.RCX)])
+        ]
     | IRem _, [a; b] ->
-        SA.seqList [
-            loadAtomTo ctx a Reg.RAX; loadAtomTo ctx b Reg.RCX
-            SA.Instr(cqo()); SA.Instr(idivReg Reg.RCX)
-            SA.Instr(X64.movRegReg Reg.RAX Reg.RDX)
+        let checkLabel = freshLabel "remchk"
+        let okLabel = freshLabel "remok"
+        let throwLabel = freshLabel "remthrow"
+        SA.LabelBlock [
+            (checkLabel, SA.seqList [
+                loadAtomTo ctx a Reg.RAX; loadAtomTo ctx b Reg.RCX
+                SA.Br(BI.CNotZero Reg.RCX, okLabel, throwLabel)
+            ])
+            (throwLabel, SA.seqList [
+                SA.Instr(X64.movImm64 Reg.RAX 0UL)
+                SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.ExnValue Reg.RAX)
+                SA.Instr(movRegMemDisp32 Reg.RCX Reg.R14 Ctx.CtxOff.ExnChain)
+                SA.Instr(movRegMemDisp32 Reg.RDX Reg.RCX 0)
+                SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.ExnChain Reg.RDX)
+                SA.Instr(movRegMemDisp32 Reg.RDX Reg.RCX 8)
+                SA.Instr(movRegMemDisp32 Reg.RBP Reg.RCX 16)
+                SA.Instr(movRegMemDisp32 Reg.RSP Reg.RCX 24)
+                SA.Instr(movRegMemDisp32 Reg.RBX Reg.RBP -8)
+                SA.Instr(jmpReg Reg.RDX)
+            ])
+            (okLabel, SA.seqList [
+                SA.Instr(cqo()); SA.Instr(idivReg Reg.RCX)
+                SA.Instr(X64.movRegReg Reg.RAX Reg.RDX)
+            ])
         ]
     | IAnd _, [a; b] ->
         SA.seqList [loadAtomTo ctx a Reg.RAX; loadAtomTo ctx b Reg.RCX; SA.Instr(andRegReg Reg.RAX Reg.RCX)]
@@ -380,11 +426,6 @@ let private genBinOp (ctx: AllocCtx) (op: Op) (args: Low.Atom list) : SA.S =
 // ============================================================================
 // Bump allocation helper
 // ============================================================================
-
-let mutable private labelCounter = 0
-let private freshLabel prefix =
-    labelCounter <- labelCounter + 1
-    sprintf "%s_%d" prefix labelCounter
 
 /// Emit inline bump allocation.
 /// totalSize: bytes to allocate (header + slots, 8-aligned)
@@ -1075,13 +1116,78 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
             (name, gen ctx body))
         SA.LabelBlock items
 
-    | Low.LetTry(body, _catchLabel, inExpr) ->
-        SA.seqList [gen ctx body; gen ctx inExpr]
+    | Low.LetTry(body, catchVreg, catchBody, inExpr) ->
+        // Allocate handler frame on stack (32 bytes)
+        ctx.StackOffset <- ctx.StackOffset - 32
+        let frameBase = ctx.StackOffset
+        let tryEntryLbl = freshLabel "try_entry"
+        let catchLbl = freshLabel "catch"
+        let afterLbl = freshLabel "after_catch"
+
+        // Allocate catch variable
+        let catchLoc = allocate ctx catchVreg
+        ctx.VRegIsPtr.[catchVreg] <- true
+
+        // Entry block: setup handler frame + body + normal exit
+        let entryCode = SA.seqList [
+            // Setup handler frame
+            SA.Instr(movRegMemDisp32 Reg.RCX Reg.R14 Ctx.CtxOff.ExnChain)
+            SA.Instr(movMemDisp32Reg Reg.RBP (frameBase) Reg.RCX)
+            SA.LeaLabel(Reg.RCX, catchLbl)
+            SA.Instr(movMemDisp32Reg Reg.RBP (frameBase + 8) Reg.RCX)
+            SA.Instr(movMemDisp32Reg Reg.RBP (frameBase + 16) Reg.RBP)
+            SA.Instr(movMemDisp32Reg Reg.RBP (frameBase + 24) Reg.RSP)
+            SA.Instr(leaRegMemDisp32 Reg.RCX Reg.RBP frameBase)
+            SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.ExnChain Reg.RCX)
+            // Body
+            gen ctx body
+            // Normal exit: restore previous handler
+            SA.Instr(movRegMemDisp32 Reg.RCX Reg.RBP frameBase)
+            SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.ExnChain Reg.RCX)
+            SA.Goto afterLbl
+        ]
+
+        // Catch block: exception value → catchVreg, then run catchBody
+        let catchCode = SA.seqList [
+            SA.Instr(movRegMemDisp32 Reg.R12 Reg.R14 Ctx.CtxOff.AllocPtr)
+            SA.Instr(movRegMemDisp32 Reg.RAX Reg.R14 Ctx.CtxOff.ExnValue)
+            storeTo catchLoc
+            gen ctx catchBody
+            SA.Goto afterLbl
+        ]
+
+        // After block: continuation
+        let afterCode = gen ctx inExpr
+
+        SA.LabelBlock [
+            (tryEntryLbl, entryCode)
+            (catchLbl, catchCode)
+            (afterLbl, afterCode)
+        ]
 
     | Low.Throw atom ->
         let load = loadAtom ctx atom
         freeAtom ctx atom
-        SA.seqList [load; SA.Instr(X64.int3())]
+        SA.seqList [
+            load
+            // Store exception value in context
+            SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.ExnValue Reg.RAX)
+            // Load handler frame from ExnChain
+            SA.Instr(movRegMemDisp32 Reg.RCX Reg.R14 Ctx.CtxOff.ExnChain)
+            // Pop handler: [R14+ExnChain] = [frame + 0] (previous handler)
+            SA.Instr(movRegMemDisp32 Reg.RDX Reg.RCX 0)
+            SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.ExnChain Reg.RDX)
+            // Load catch address from [frame + 8]
+            SA.Instr(movRegMemDisp32 Reg.RDX Reg.RCX 8)
+            // Restore RBP from [frame + 16]
+            SA.Instr(movRegMemDisp32 Reg.RBP Reg.RCX 16)
+            // Restore RSP from [frame + 24]
+            SA.Instr(movRegMemDisp32 Reg.RSP Reg.RCX 24)
+            // Restore RBX from the restored frame (internal func saves at [rbp-8])
+            SA.Instr(movRegMemDisp32 Reg.RBX Reg.RBP -8)
+            // Jump to catch handler
+            SA.Instr(jmpReg Reg.RDX)
+        ]
 
 // ============================================================================
 // Prologue / epilogue
