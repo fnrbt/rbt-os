@@ -86,7 +86,10 @@ let rec private countUses (counts: System.Collections.Generic.Dictionary<Low.VRe
 /// RAX, RCX, RDX are scratch
 /// R12 = cached AllocPtr (callee-saved)
 /// R14 = context base (callee-saved)
-let allocatableRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RSI; Reg.RDI; Reg.RBX]
+// Ordered so that R8/R9 come last — they overlap with System V arg regs 4/5,
+// so putting them first would cause param-binding conflicts when functions have 5+ params
+// (param 0 in RDI would be allocated to R8, clobbering R8 before param 4 is read from R8).
+let allocatableRegs = [Reg.R10; Reg.R11; Reg.RBX; Reg.RSI; Reg.RDI; Reg.R8; Reg.R9]
 
 let private mkCtx (e: Low.Expr) (funcIds: System.Collections.Generic.Dictionary<string, int>) (builtinIds: System.Collections.Generic.Dictionary<string, int>) (typeDescs: TypeDescTable) (envVreg: Low.VReg option) (isMain: bool) =
     let uses = System.Collections.Generic.Dictionary()
@@ -689,54 +692,127 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                     ]
                 | "array_create" ->
                     // array_create(size, initVal): allocate array, fill with initVal
-                    // Spill caller-save regs because the fill loop clobbers RDI, RSI
                     let spillCode = spillCallerSaveRegs ctx
                     let sizeAtom = args.[0]
                     let initAtom = args.[1]
-                    let numElems =
-                        match sizeAtom with
-                        | Low.Lit(Fsc.LIR.LInt n) -> int n
-                        | _ -> failwith "array_create: dynamic size not yet supported"
-                    let slotCount = 1 + numElems
-                    let totalSize = 8 + slotCount * 8
-                    let pointerSlots = Array.create slotCount false
-                    let typeId = ctx.TypeDescs.Register(pointerSlots)
-                    let headerImm = encodeHeader ObjKind.Array 0 slotCount typeId
-                    let loadInit = loadAtom ctx initAtom
-                    freeAtoms ctx args
                     let fillLabel = freshLabel "fill"
                     let fillBody = freshLabel "fillb"
                     let fillDone = freshLabel "filld"
-                    SA.seqList [
-                        spillCode
-                        loadInit
-                        SA.Instr(X64.push Reg.RAX)  // save initVal across alloc
-                        genBumpAlloc ctx totalSize headerImm (fun () ->
-                            SA.seqList [
-                                // Write length to [RCX + 8]
-                                SA.Instr(X64.movImm64 Reg.RAX (uint64 numElems))
-                                SA.Instr(movMemDisp32Reg Reg.RCX 8 Reg.RAX)
-                                // Fill loop: RDI = ptr, RSI = end, RDX = initVal
-                                SA.Instr(X64.pop Reg.RDX) // initVal
-                                SA.Instr(X64.movRegReg Reg.RDI Reg.RCX)
-                                SA.Instr(X64.addImm32 Reg.RDI 16) // start of elements
-                                SA.Instr(X64.movRegReg Reg.RSI Reg.RCX)
-                                SA.Instr(X64.addImm32 Reg.RSI (16 + numElems * 8)) // end
-                                SA.LabelBlock [
-                                    (fillLabel, SA.seqList [
-                                        SA.Instr(X64.cmpRegReg Reg.RDI Reg.RSI)
-                                        SA.Br(BI.CBelow(Reg.RDI, Reg.RSI), fillBody, fillDone)
-                                    ])
-                                    (fillBody, SA.seqList [
-                                        SA.Instr(movMemReg Reg.RDI Reg.RDX)
-                                        SA.Instr(X64.addImm32 Reg.RDI 8)
-                                        SA.Goto fillLabel
-                                    ])
-                                    (fillDone, SA.Nil)
-                                ]
-                            ])
-                        SA.Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                    ]
+                    match sizeAtom with
+                    | Low.Lit(Fsc.LIR.LInt n) ->
+                        // Static size path (size known at compile time)
+                        let numElems = int n
+                        let slotCount = 1 + numElems
+                        let totalSize = 8 + slotCount * 8
+                        let pointerSlots = Array.create slotCount false
+                        let typeId = ctx.TypeDescs.Register(pointerSlots)
+                        let headerImm = encodeHeader ObjKind.Array 0 slotCount typeId
+                        let loadInit = loadAtom ctx initAtom
+                        freeAtoms ctx args
+                        SA.seqList [
+                            spillCode
+                            loadInit
+                            SA.Instr(X64.push Reg.RAX)  // save initVal across alloc
+                            genBumpAlloc ctx totalSize headerImm (fun () ->
+                                SA.seqList [
+                                    SA.Instr(X64.movImm64 Reg.RAX (uint64 numElems))
+                                    SA.Instr(movMemDisp32Reg Reg.RCX 8 Reg.RAX)
+                                    SA.Instr(X64.pop Reg.RDX) // initVal
+                                    SA.Instr(X64.movRegReg Reg.RDI Reg.RCX)
+                                    SA.Instr(X64.addImm32 Reg.RDI 16)
+                                    SA.Instr(X64.movRegReg Reg.RSI Reg.RCX)
+                                    SA.Instr(X64.addImm32 Reg.RSI (16 + numElems * 8))
+                                    SA.LabelBlock [
+                                        (fillLabel, SA.seqList [
+                                            SA.Instr(X64.cmpRegReg Reg.RDI Reg.RSI)
+                                            SA.Br(BI.CBelow(Reg.RDI, Reg.RSI), fillBody, fillDone)
+                                        ])
+                                        (fillBody, SA.seqList [
+                                            SA.Instr(movMemReg Reg.RDI Reg.RDX)
+                                            SA.Instr(X64.addImm32 Reg.RDI 8)
+                                            SA.Goto fillLabel
+                                        ])
+                                        (fillDone, SA.Nil)
+                                    ]
+                                ])
+                            SA.Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                        ]
+                    | _ ->
+                        // Dynamic size path (size is a VReg)
+                        let pointerSlots = [| false |]
+                        let typeId = ctx.TypeDescs.Register(pointerSlots)
+                        // headerBase = kind=Array | typeId<<40; slotCount filled at runtime
+                        let headerBase = int64 (int ObjKind.Array) ||| (int64 typeId <<< 40)
+                        let loadInit = loadAtom ctx initAtom
+                        let loadSize = loadAtomTo ctx sizeAtom Reg.RDX
+                        freeAtoms ctx args
+                        let allocLabel = freshLabel "dynalloc"
+                        let gcLabel = freshLabel "dyngc"
+                        let okLabel = freshLabel "dynok"
+                        SA.seqList [
+                            spillCode
+                            loadInit
+                            SA.Instr(X64.push Reg.RAX)    // stack: [initVal, ...]
+                            loadSize                       // RDX = numElems
+                            SA.Instr(X64.push Reg.RDX)    // stack: [numElems, initVal, ...]
+                            // Compute totalSize in RDX = 16 + numElems * 8
+                            SA.Instr(X64.shlImm Reg.RDX 3)    // RDX = numElems * 8
+                            SA.Instr(X64.addImm32 Reg.RDX 16) // RDX = totalSize
+                            // Dynamic bump allocation (RDX = totalSize preserved across retry)
+                            SA.LabelBlock [
+                                (allocLabel, SA.seqList [
+                                    SA.Instr(X64.movRegReg Reg.RAX Reg.R12)
+                                    SA.Instr(X64.addRegReg Reg.RAX Reg.RDX)
+                                    SA.Instr(movRegMemDisp32 Reg.RCX Reg.R14 Ctx.CtxOff.AllocEnd)
+                                    SA.Br(BI.CBelow(Reg.RCX, Reg.RAX), gcLabel, okLabel)
+                                ])
+                                (gcLabel, SA.seqList [
+                                    SA.Instr(X64.push Reg.RDX) // save totalSize
+                                    SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.AllocPtr Reg.R12)
+                                    SA.Instr(X64.movImm64 Reg.RDI (uint64 ctx.SafepointCount))
+                                    SA.Instr(X64.movRegReg Reg.RSI Reg.RSP)
+                                    SA.Instr(movRegMemDisp32 Reg.RAX Reg.R14 Ctx.CtxOff.GcTrampoline)
+                                    SA.Instr(X64.callReg Reg.RAX)
+                                    SA.Instr(movRegMemDisp32 Reg.R12 Reg.R14 Ctx.CtxOff.AllocPtr)
+                                    SA.Instr(X64.pop Reg.RDX) // restore totalSize
+                                    SA.Goto allocLabel
+                                ])
+                                (okLabel, SA.seqList [
+                                    // RCX = object base, advance R12
+                                    SA.Instr(X64.movRegReg Reg.RCX Reg.R12)
+                                    SA.Instr(X64.movRegReg Reg.R12 Reg.RAX)
+                                    // Compute header: pop numElems, compute slotCount<<16 | headerBase
+                                    SA.Instr(X64.pop Reg.RAX)     // RAX = numElems
+                                    SA.Instr(X64.push Reg.RAX)    // re-push for length write
+                                    SA.Instr(X64.addImm32 Reg.RAX 1) // slotCount = 1 + numElems
+                                    SA.Instr(X64.shlImm Reg.RAX 16)   // slotCount << 16
+                                    SA.Instr(X64.movImm64 Reg.RDI (uint64 headerBase))
+                                    SA.Instr(orRegReg Reg.RAX Reg.RDI)
+                                    SA.Instr(movMemReg Reg.RCX Reg.RAX) // write header
+                                    // Write length
+                                    SA.Instr(X64.pop Reg.RAX)     // numElems
+                                    SA.Instr(movMemDisp32Reg Reg.RCX 8 Reg.RAX)
+                                    // Fill: RDI = start, RSI = end (R12 = obj + totalSize), RDX = initVal
+                                    SA.Instr(X64.pop Reg.RDX)     // initVal
+                                    SA.Instr(X64.movRegReg Reg.RDI Reg.RCX)
+                                    SA.Instr(X64.addImm32 Reg.RDI 16)
+                                    SA.Instr(X64.movRegReg Reg.RSI Reg.R12) // end = new allocPtr
+                                    SA.LabelBlock [
+                                        (fillLabel, SA.seqList [
+                                            SA.Instr(X64.cmpRegReg Reg.RDI Reg.RSI)
+                                            SA.Br(BI.CBelow(Reg.RDI, Reg.RSI), fillBody, fillDone)
+                                        ])
+                                        (fillBody, SA.seqList [
+                                            SA.Instr(movMemReg Reg.RDI Reg.RDX)
+                                            SA.Instr(X64.addImm32 Reg.RDI 8)
+                                            SA.Goto fillLabel
+                                        ])
+                                        (fillDone, SA.Nil)
+                                    ]
+                                ])
+                            ]
+                            SA.Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                        ]
                 | "array_get" ->
                     // array_get(arr, idx): result = [arr + 16 + idx*8]
                     // Use push/pop to avoid register conflicts
@@ -882,7 +958,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
 let private mainPrologue = SA.seqList [
     SA.Instr(X64.push Reg.RBP)
     SA.Instr(X64.movRegReg Reg.RBP Reg.RSP)
-    SA.Instr(X64.subImm32 Reg.RSP 256)
+    SA.Instr(X64.subImm32 Reg.RSP 4096)
     SA.Instr(movMemDisp32Reg Reg.RBP -8 Reg.R12)
     SA.Instr(movMemDisp32Reg Reg.RBP -16 Reg.R14)
     SA.Instr(movMemDisp32Reg Reg.RBP -24 Reg.RBX)
@@ -895,7 +971,7 @@ let private mainPrologue = SA.seqList [
 let private internalPrologue = SA.seqList [
     SA.Instr(X64.push Reg.RBP)
     SA.Instr(X64.movRegReg Reg.RBP Reg.RSP)
-    SA.Instr(X64.subImm32 Reg.RSP 256)
+    SA.Instr(X64.subImm32 Reg.RSP 4096)
     SA.Instr(movMemDisp32Reg Reg.RBP -8 Reg.RBX)
     SA.Instr(movRegMemDisp32 Reg.R12 Reg.R14 Ctx.CtxOff.AllocPtr)
 ]
