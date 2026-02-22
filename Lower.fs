@@ -199,7 +199,8 @@ let private tryLowerOperator (v: FSharpMemberOrFunctionOrValue) (args: Expr list
         else Some(Op(ICmp(argWidth(), Ge), [a; b]))
     | "op_BooleanAnd", [a; b] -> Some(If(a, b, Lit(LBool false)))
     | "op_BooleanOr", [a; b] -> Some(If(a, Lit(LBool true), b))
-    | "not", [a] -> Some(If(a, Lit(LBool false), Lit(LBool true)))
+    | "not", [a] | "Not", [a] -> Some(If(a, Lit(LBool false), Lit(LBool true)))
+    | "ignore", [_] | "Ignore", [_] -> Some(Lit(LUnit))
     | _ -> None
 
 // ============================================================================
