@@ -88,7 +88,7 @@ let rec private countUses (counts: System.Collections.Generic.Dictionary<Low.VRe
 /// R14 = context base (callee-saved)
 let allocatableRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RSI; Reg.RDI; Reg.RBX]
 
-let private mkCtx (e: Low.Expr) (funcIds: System.Collections.Generic.Dictionary<string, int>) (builtinIds: System.Collections.Generic.Dictionary<string, int>) (typeDescs: TypeDescTable) (envVreg: Low.VReg option) =
+let private mkCtx (e: Low.Expr) (funcIds: System.Collections.Generic.Dictionary<string, int>) (builtinIds: System.Collections.Generic.Dictionary<string, int>) (typeDescs: TypeDescTable) (envVreg: Low.VReg option) (isMain: bool) =
     let uses = System.Collections.Generic.Dictionary()
     countUses uses e
     {
@@ -96,8 +96,9 @@ let private mkCtx (e: Low.Expr) (funcIds: System.Collections.Generic.Dictionary<
         VRegLoc = System.Collections.Generic.Dictionary()
         VRegIsPtr = System.Collections.Generic.Dictionary()
         VRegUses = uses
-        // -8 = saved R12, -16 = saved R14, -24+ = VReg spills
-        StackOffset = -24
+        // Main: -8=R12, -16=R14, -24=RBX, spills at -32+
+        // Internal: -8=RBX, spills at -16+
+        StackOffset = if isMain then -32 else -16
         TypeDescs = typeDescs
         StackMaps = ResizeArray()
         SafepointCount = 0
@@ -334,10 +335,11 @@ let private genBumpAlloc (ctx: AllocCtx) (totalSize: int) (headerImm: int64) (wr
 
 let mutable private isMainFunction = false
 
-let private genReturnEpilogue : SA.S =
+let private genReturnEpilogue () : SA.S =
     if isMainFunction then
         SA.seqList [
             SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.AllocPtr Reg.R12)
+            SA.Instr(movRegMemDisp32 Reg.RBX Reg.RBP -24)
             SA.Instr(movRegMemDisp32 Reg.R12 Reg.RBP -8)
             SA.Instr(movRegMemDisp32 Reg.R14 Reg.RBP -16)
             SA.Instr(X64.movRegReg Reg.RSP Reg.RBP)
@@ -347,6 +349,7 @@ let private genReturnEpilogue : SA.S =
     else
         SA.seqList [
             SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.AllocPtr Reg.R12)
+            SA.Instr(movRegMemDisp32 Reg.RBX Reg.RBP -8)
             SA.Instr(X64.movRegReg Reg.RSP Reg.RBP)
             SA.Instr(X64.pop Reg.RBP)
             SA.Ret
@@ -686,6 +689,8 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                     ]
                 | "array_create" ->
                     // array_create(size, initVal): allocate array, fill with initVal
+                    // Spill caller-save regs because the fill loop clobbers RDI, RSI
+                    let spillCode = spillCallerSaveRegs ctx
                     let sizeAtom = args.[0]
                     let initAtom = args.[1]
                     let numElems =
@@ -703,6 +708,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                     let fillBody = freshLabel "fillb"
                     let fillDone = freshLabel "filld"
                     SA.seqList [
+                        spillCode
                         loadInit
                         SA.Instr(X64.push Reg.RAX)  // save initVal across alloc
                         genBumpAlloc ctx totalSize headerImm (fun () ->
@@ -819,7 +825,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
     | Low.Return atom ->
         let load = loadAtom ctx atom
         freeAtom ctx atom
-        SA.seqList [load; genReturnEpilogue]
+        SA.seqList [load; genReturnEpilogue()]
 
     | Low.Label(name, body) ->
         // Save VReg→Location mapping so Goto can reconcile
@@ -872,29 +878,32 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
 // ============================================================================
 
 /// Main entry point prologue (called from .NET via delegate)
-/// Saves R12/R14, sets R14=RDI (context), loads R12 from context
+/// Saves R12/R14/RBX, sets R14=RDI (context), loads R12 from context
 let private mainPrologue = SA.seqList [
     SA.Instr(X64.push Reg.RBP)
     SA.Instr(X64.movRegReg Reg.RBP Reg.RSP)
     SA.Instr(X64.subImm32 Reg.RSP 256)
     SA.Instr(movMemDisp32Reg Reg.RBP -8 Reg.R12)
     SA.Instr(movMemDisp32Reg Reg.RBP -16 Reg.R14)
+    SA.Instr(movMemDisp32Reg Reg.RBP -24 Reg.RBX)
     SA.Instr(X64.movRegReg Reg.R14 Reg.RDI)
     SA.Instr(movRegMemDisp32 Reg.R12 Reg.R14 Ctx.CtxOff.AllocPtr)
 ]
 
 /// Internal function prologue (called from other compiled code)
-/// R14 already set, loads R12 from context
+/// R14 already set, saves RBX, loads R12 from context
 let private internalPrologue = SA.seqList [
     SA.Instr(X64.push Reg.RBP)
     SA.Instr(X64.movRegReg Reg.RBP Reg.RSP)
     SA.Instr(X64.subImm32 Reg.RSP 256)
+    SA.Instr(movMemDisp32Reg Reg.RBP -8 Reg.RBX)
     SA.Instr(movRegMemDisp32 Reg.R12 Reg.R14 Ctx.CtxOff.AllocPtr)
 ]
 
-/// Internal function epilogue — sync R12, standard frame teardown
+/// Internal function epilogue — sync R12, restore RBX, standard frame teardown
 let private internalEpilogue = SA.seqList [
     SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.AllocPtr Reg.R12)
+    SA.Instr(movRegMemDisp32 Reg.RBX Reg.RBP -8)
     SA.Instr(X64.movRegReg Reg.RSP Reg.RBP)
     SA.Instr(X64.pop Reg.RBP)
     SA.Ret
@@ -916,7 +925,7 @@ let compileFunction (backend: BI.IBackend) (funcName: string)
     isMainFunction <- isMain
     // For closure functions, first param is __env (the closure pointer)
     let envVreg = if isMain then None else match paramVregs with vr :: _ -> Some vr | _ -> None
-    let ctx = mkCtx e funcIds builtinIds typeDescs envVreg
+    let ctx = mkCtx e funcIds builtinIds typeDescs envVreg isMain
     // Bind parameter VRegs to argument registers
     let argRegs = [| Reg.RDI; Reg.RSI; Reg.RDX; Reg.RCX; Reg.R8; Reg.R9 |]
     let paramBinds =
@@ -943,7 +952,8 @@ let generateWithRuntime (e: Low.Expr) : SA.S * TypeDescTable * RtGc.StackMapEntr
     let funcIds = System.Collections.Generic.Dictionary<string, int>()
     let builtinIds = System.Collections.Generic.Dictionary<string, int>()
     let typeDescs = TypeDescTable()
-    let ctx = mkCtx e funcIds builtinIds typeDescs None
+    isMainFunction <- true
+    let ctx = mkCtx e funcIds builtinIds typeDescs None true
     let body = gen ctx e
     let asm = SA.seqList [mainPrologue; body]
     (asm, ctx.TypeDescs, ctx.StackMaps.ToArray())
