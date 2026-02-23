@@ -449,6 +449,13 @@ let private genBumpAlloc (ctx: AllocCtx) (totalSize: int) (headerImm: int64) (wr
             SA.Br(BI.CBelow(Reg.RCX, Reg.RAX), gcLabel, okLabel)
         ])
         (gcLabel, SA.seqList [
+            // Save caller-save registers (may hold live VRegs)
+            SA.Instr(X64.push Reg.R8)
+            SA.Instr(X64.push Reg.R9)
+            SA.Instr(X64.push Reg.R10)
+            SA.Instr(X64.push Reg.R11)
+            SA.Instr(X64.push Reg.RSI)
+            SA.Instr(X64.push Reg.RDI)
             // Sync R12 → context
             SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.AllocPtr Reg.R12)
             // Call GC trampoline(stackMapId, RSP)
@@ -458,6 +465,13 @@ let private genBumpAlloc (ctx: AllocCtx) (totalSize: int) (headerImm: int64) (wr
             SA.Instr(X64.callReg Reg.RAX)
             // Reload R12 from context
             SA.Instr(movRegMemDisp32 Reg.R12 Reg.R14 Ctx.CtxOff.AllocPtr)
+            // Restore caller-save registers
+            SA.Instr(X64.pop Reg.RDI)
+            SA.Instr(X64.pop Reg.RSI)
+            SA.Instr(X64.pop Reg.R11)
+            SA.Instr(X64.pop Reg.R10)
+            SA.Instr(X64.pop Reg.R9)
+            SA.Instr(X64.pop Reg.R8)
             // Retry allocation
             SA.Goto allocLabel
         ])
@@ -910,13 +924,27 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                                     SA.Br(BI.CBelow(Reg.RCX, Reg.RAX), gcLabel, okLabel)
                                 ])
                                 (gcLabel, SA.seqList [
+                                    // Save caller-save registers + totalSize
                                     SA.Instr(X64.push Reg.RDX) // save totalSize
+                                    SA.Instr(X64.push Reg.R8)
+                                    SA.Instr(X64.push Reg.R9)
+                                    SA.Instr(X64.push Reg.R10)
+                                    SA.Instr(X64.push Reg.R11)
+                                    SA.Instr(X64.push Reg.RSI)
+                                    SA.Instr(X64.push Reg.RDI)
                                     SA.Instr(movMemDisp32Reg Reg.R14 Ctx.CtxOff.AllocPtr Reg.R12)
                                     SA.Instr(X64.movImm64 Reg.RDI (uint64 ctx.SafepointCount))
                                     SA.Instr(X64.movRegReg Reg.RSI Reg.RSP)
                                     SA.Instr(movRegMemDisp32 Reg.RAX Reg.R14 Ctx.CtxOff.GcTrampoline)
                                     SA.Instr(X64.callReg Reg.RAX)
                                     SA.Instr(movRegMemDisp32 Reg.R12 Reg.R14 Ctx.CtxOff.AllocPtr)
+                                    // Restore caller-save registers + totalSize
+                                    SA.Instr(X64.pop Reg.RDI)
+                                    SA.Instr(X64.pop Reg.RSI)
+                                    SA.Instr(X64.pop Reg.R11)
+                                    SA.Instr(X64.pop Reg.R10)
+                                    SA.Instr(X64.pop Reg.R9)
+                                    SA.Instr(X64.pop Reg.R8)
                                     SA.Instr(X64.pop Reg.RDX) // restore totalSize
                                     SA.Goto allocLabel
                                 ])
