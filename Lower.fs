@@ -270,23 +270,42 @@ let private tryLowerOperator (v: FSharpMemberOrFunctionOrValue) (args: Expr list
     | "CreateSequence", [a] -> Some a  // identity — already a list
     | ("ToList" | "Operators.ToList"), [a] -> Some a  // identity
     | "Delay", [f] -> Some(Apply(f, Lit LUnit))  // call the thunk
-    | "Map", [f; xs] ->
-        // List.map f xs → recursive map building new list
-        let mapFn = "__map_fn"
-        let mapXs = "__map_xs"
-        let mapH = "__map_h"
-        let mapT = "__map_t"
-        Some(
-            LetRec(
-                [(mapFn, [(mapFn + "_f", TUnknown); (mapFn + "_xs", TUnknown)], TUnknown,
-                    If(UnionTest(Var(mapFn + "_xs", TUnknown), 0),
-                        Union("list", "Empty", 0, []),
-                        Let(mapH, TUnknown, UnionField(Var(mapFn + "_xs", TUnknown), 1, 0),
-                            Let(mapT, TUnknown, UnionField(Var(mapFn + "_xs", TUnknown), 1, 1),
-                                Union("list", "Cons", 1,
-                                    [Apply(Var(mapFn + "_f", TUnknown), Var(mapH, TUnknown));
-                                     Call(None, mapFn, [], TUnknown, [Var(mapFn + "_f", TUnknown); Var(mapT, TUnknown)])])))))],
-                Call(None, mapFn, [], TUnknown, [f; xs])))
+    | "Map", [f; xs] when (v.DeclaringEntity |> Option.map (fun e -> e.CompiledName) |> Option.defaultValue "") <> "ArrayModule" ->
+        // Tail-recursive list map: accumulate reversed, then reverse
+        let goN = "__map_fn"
+        let fN = goN + "_f"
+        let accN = goN + "_acc"
+        let lN = goN + "_xs"
+        let hdN = "__map_h"
+        let tlN = "__map_t"
+        let nhN = "__map_nh"
+        let revN = "__map_rev"
+        let rlN = "__map_rl"
+        let racc = "__map_racc"
+        let rhdN = "__map_rhd"
+        let rtlN = "__map_rtl"
+        let emptyList = Union("FSharpList", "Empty", 0, [])
+        let consExpr hd tl = Union("FSharpList", "Cons", 1, [hd; tl])
+        // Inline reverse function
+        let revBody =
+            If(UnionTest(Var(rlN, TUnknown), 0),
+                Var(racc, TUnknown),
+                Let(rhdN, TUnknown, UnionField(Var(rlN, TUnknown), 1, 0),
+                Let(rtlN, TUnknown, UnionField(Var(rlN, TUnknown), 1, 1),
+                    Call(None, revN, [], TUnknown,
+                        [Var(rtlN, TUnknown); consExpr (Var(rhdN, TUnknown)) (Var(racc, TUnknown))]))))
+        let revCall lst = LetRec([(revN, [(rlN, TUnknown); (racc, TUnknown)], TUnknown, revBody)],
+                                 Call(None, revN, [], TUnknown, [lst; emptyList]))
+        let goBody =
+            If(UnionTest(Var(lN, TUnknown), 0),
+                revCall (Var(accN, TUnknown)),
+                Let(hdN, TUnknown, UnionField(Var(lN, TUnknown), 1, 0),
+                Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
+                Let(nhN, TUnknown, Apply(Var(fN, TUnknown), Var(hdN, TUnknown)),
+                    Call(None, goN, [], TUnknown,
+                        [Var(fN, TUnknown); consExpr (Var(nhN, TUnknown)) (Var(accN, TUnknown)); Var(tlN, TUnknown)])))))
+        Some(LetRec([(goN, [(fN, TUnknown); (accN, TUnknown); (lN, TUnknown)], TUnknown, goBody)],
+                    Call(None, goN, [], TUnknown, [f; emptyList; xs])))
     | _ -> None
 
 // ============================================================================
@@ -941,46 +960,51 @@ and private desugarListAppend (gen: NameGen) (a: Expr) (b: Expr) : Expr =
     )
 
 and private desugarListMap (gen: NameGen) (f: Expr) (lst: Expr) : Expr =
-    let mapN = gen.Fresh("listMap")
-    let fN = gen.Fresh("mf")
-    let lN = gen.Fresh("ml")
-    let hdN = gen.Fresh("hd")
-    let tlN = gen.Fresh("tl")
-    let newHdN = gen.Fresh("nhd")
-    // letrec listMap(f, lst) = if tag(lst)=0 then [] else let hd=field(lst,1,0) in let tl=field(lst,1,1) in Cons(f(hd), listMap(f, tl))
+    // Tail-recursive: accumulate reversed, then reverse at end
+    // let map f lst = let rec go f acc xs = match xs with [] -> rev acc | h::t -> go f (f(h)::acc) t in go f [] lst
+    let goN = gen.Fresh("__map_fn")
+    let fN = gen.Fresh("__map_fn_f")
+    let accN = gen.Fresh("__map_fn_acc")
+    let lN = gen.Fresh("__map_fn_xs")
+    let hdN = gen.Fresh("__map_h")
+    let tlN = gen.Fresh("__map_t")
+    let newHdN = gen.Fresh("__map_nh")
+    let emptyList = Union("FSharpList", "Empty", 0, [])
+    let consNewAcc = Union("FSharpList", "Cons", 1, [Var(newHdN, TUnknown); Var(accN, TUnknown)])
+    let goBody =
+        If(UnionTest(Var(lN, TUnknown), 0),
+            desugarListRev gen (Var(accN, TUnknown)),
+            Let(hdN, TUnknown, UnionField(Var(lN, TUnknown), 1, 0),
+            Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
+            Let(newHdN, TUnknown, Apply(Var(fN, TUnknown), Var(hdN, TUnknown)),
+                Call(None, goN, [], TUnknown, [Var(fN, TUnknown); consNewAcc; Var(tlN, TUnknown)])))))
     LetRec(
-        [(mapN, [(fN, TUnknown); (lN, TUnknown)], TUnknown,
-            If(UnionTest(Var(lN, TUnknown), 0),
-                Union("FSharpList", "Empty", 0, []),
-                Let(hdN, TUnknown, UnionField(Var(lN, TUnknown), 1, 0),
-                Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
-                Let(newHdN, TUnknown, Apply(Var(fN, TUnknown), Var(hdN, TUnknown)),
-                    Union("FSharpList", "Cons", 1,
-                        [Var(newHdN, TUnknown);
-                         Call(None, mapN, [], TUnknown, [Var(fN, TUnknown); Var(tlN, TUnknown)])])))))
-        )],
-        Call(None, mapN, [], TUnknown, [f; lst])
+        [(goN, [(fN, TUnknown); (accN, TUnknown); (lN, TUnknown)], TUnknown, goBody)],
+        Call(None, goN, [], TUnknown, [f; emptyList; lst])
     )
 
 and private desugarListFilter (gen: NameGen) (f: Expr) (lst: Expr) : Expr =
-    let filterN = gen.Fresh("listFilter")
+    // Tail-recursive: accumulate reversed, then reverse at end
+    // let filter f lst = let rec go f acc xs = match xs with [] -> rev acc | h::t -> if f h then go f (h::acc) t else go f acc t in go f [] lst
+    let goN = gen.Fresh("listFilter")
     let fN = gen.Fresh("ff")
+    let accN = gen.Fresh("facc")
     let lN = gen.Fresh("fl")
     let hdN = gen.Fresh("hd")
     let tlN = gen.Fresh("tl")
-    let restN = gen.Fresh("rest")
+    let emptyList = Union("FSharpList", "Empty", 0, [])
+    let consHdAcc = Union("FSharpList", "Cons", 1, [Var(hdN, TUnknown); Var(accN, TUnknown)])
+    let goBody =
+        If(UnionTest(Var(lN, TUnknown), 0),
+            desugarListRev gen (Var(accN, TUnknown)),
+            Let(hdN, TUnknown, UnionField(Var(lN, TUnknown), 1, 0),
+            Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
+                If(Apply(Var(fN, TUnknown), Var(hdN, TUnknown)),
+                    Call(None, goN, [], TUnknown, [Var(fN, TUnknown); consHdAcc; Var(tlN, TUnknown)]),
+                    Call(None, goN, [], TUnknown, [Var(fN, TUnknown); Var(accN, TUnknown); Var(tlN, TUnknown)])))))
     LetRec(
-        [(filterN, [(fN, TUnknown); (lN, TUnknown)], TUnknown,
-            If(UnionTest(Var(lN, TUnknown), 0),
-                Union("FSharpList", "Empty", 0, []),
-                Let(hdN, TUnknown, UnionField(Var(lN, TUnknown), 1, 0),
-                Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
-                Let(restN, TUnknown, Call(None, filterN, [], TUnknown, [Var(fN, TUnknown); Var(tlN, TUnknown)]),
-                    If(Apply(Var(fN, TUnknown), Var(hdN, TUnknown)),
-                        Union("FSharpList", "Cons", 1, [Var(hdN, TUnknown); Var(restN, TUnknown)]),
-                        Var(restN, TUnknown))))))
-        )],
-        Call(None, filterN, [], TUnknown, [f; lst])
+        [(goN, [(fN, TUnknown); (accN, TUnknown); (lN, TUnknown)], TUnknown, goBody)],
+        Call(None, goN, [], TUnknown, [f; emptyList; lst])
     )
 
 and private desugarListFold (gen: NameGen) (f: Expr) (acc: Expr) (lst: Expr) : Expr =
@@ -1004,18 +1028,20 @@ and private desugarListFold (gen: NameGen) (f: Expr) (acc: Expr) (lst: Expr) : E
     )
 
 and private desugarListLength (gen: NameGen) (lst: Expr) : Expr =
-    let lenN = gen.Fresh("listLen")
-    let lN = gen.Fresh("ll")
-    let tlN = gen.Fresh("tl")
-    LetRec(
-        [(lenN, [(lN, TUnknown)], TUnknown,
-            If(UnionTest(Var(lN, TUnknown), 0),
-                Lit(LInt 0L),
-                Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
-                    Op(IAdd W32, [Lit(LInt 1L); Call(None, lenN, [], TUnknown, [Var(tlN, TUnknown)])]))))
-        ],
-        Call(None, lenN, [], TUnknown, [lst])
-    )
+    // Iterative: while cur is not empty, count++, cur = tail
+    let countV = gen.Fresh("lc")
+    let curV = gen.Fresh("lcur")
+    let countR = Var(countV, TInt W32)
+    let curR = Var(curV, TUnknown)
+    Let(countV, TInt W32, Lit(LInt 0L),
+    Let(curV, TUnknown, lst,
+    Seq(
+        whileLoop
+            (If(UnionTest(curR, 0), Lit(LBool false), Lit(LBool true)))
+            (Seq(
+                Set(countV, Op(IAdd W32, [countR; Lit(LInt 1L)])),
+                Set(curV, UnionField(curR, 1, 1)))),
+        countR)))
 
 and private desugarListRev (gen: NameGen) (lst: Expr) : Expr =
     let revN = gen.Fresh("listRev")

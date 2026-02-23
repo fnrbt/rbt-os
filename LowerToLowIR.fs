@@ -61,6 +61,8 @@ type private LowerState() =
         | true, v -> Some v
         | _ -> None
 
+    member _.NextVReg() = nextVReg
+
     /// Create a new state for a function body with given param names → VRegs
     static member ForParams(parms: string list) =
         let s = LowerState()
@@ -441,6 +443,68 @@ let rec private lower (st: LowerState) (e: L.LExpr) : Low.Expr =
             Low.LetTry(lower st body, catchVreg, Low.Return(Low.Lit(LIR.LInt 0L)), lower st inExpr)
 
 // ============================================================================
+// Tail Call Optimization
+// ============================================================================
+
+/// Check if expr effectively just returns the value of vreg r
+/// Handles chains of copies: LetAtom(r2, Vreg r, LetAtom(r3, Vreg r2, Return(Vreg r3)))
+let rec private isEffectiveReturn (r: Low.VReg) (e: Low.Expr) : bool =
+    match e with
+    | Low.Return(Low.Vreg r2) -> r = r2
+    | Low.LetAtom(r2, Low.Vreg r1, body) when r1 = r -> isEffectiveReturn r2 body
+    | _ -> false
+
+/// Replace self-recursive tail calls with parameter updates + Goto
+/// Pattern: LetCall(r, None, self, ..., args, <effective return of r>) → update params, Goto entry
+let private optimizeTCO (funcName: string) (paramVregs: Low.VReg list) (nextVreg: ref<int>) (body: Low.Expr) : Low.Expr =
+    let tcoLabel = sprintf "__tco_%s" funcName
+    let fresh() = let v = !nextVreg in nextVreg := v + 1; v
+    let mutable hasTCO = false
+
+    let rec go (e: Low.Expr) : Low.Expr =
+        match e with
+        | Low.LetCall(r, t, fn, ta, rt, args, body) ->
+            // Check for self-recursive tail call
+            if t = None && fn = funcName && isEffectiveReturn r body && List.length args = List.length paramVregs then
+                hasTCO <- true
+                // Use temps to avoid issues when args reference param VRegs (e.g. swap)
+                let temps = paramVregs |> List.map (fun _ -> fresh())
+                // Assign args to temps, then temps to params, then Goto
+                let gotoInstr = Low.Goto tcoLabel
+                let copyToParams =
+                    List.foldBack2 (fun p t acc -> Low.LetAtom(p, Low.Vreg t, acc))
+                        paramVregs temps gotoInstr
+                List.foldBack2 (fun t a acc -> Low.LetAtom(t, a, acc))
+                    temps args copyToParams
+            else
+                Low.LetCall(r, t, fn, ta, rt, args, go body)
+        | Low.LetAtom(r, a, body) -> Low.LetAtom(r, a, go body)
+        | Low.LetPrim(r, op, args, body) -> Low.LetPrim(r, op, args, go body)
+        | Low.LetClosureCall(r, c, args, rt, body) ->
+            Low.LetClosureCall(r, c, args, rt, go body)
+        | Low.LetBuiltin(r, bn, args, rt, body) ->
+            Low.LetBuiltin(r, bn, args, rt, go body)
+        | Low.LetAlloc(r, tn, tag, fields, body) ->
+            Low.LetAlloc(r, tn, tag, fields, go body)
+        | Low.LetField(r, obj, idx, body) -> Low.LetField(r, obj, idx, go body)
+        | Low.LetTag(r, obj, body) -> Low.LetTag(r, obj, go body)
+        | Low.LetNewArray(r, ty, elems, body) ->
+            Low.LetNewArray(r, ty, elems, go body)
+        | Low.LetNewObj(r, ty, args, body) ->
+            Low.LetNewObj(r, ty, args, go body)
+        | Low.LetMakeClosure(r, fn, env, body) ->
+            Low.LetMakeClosure(r, fn, env, go body)
+        | Low.Case(cond, thn, els) -> Low.Case(cond, go thn, go els)
+        | Low.Label(name, body) -> Low.Label(name, go body)
+        | Low.LetTry(body, cv, cb, ie) -> Low.LetTry(go body, cv, go cb, go ie)
+        | Low.MultiLabel(blocks) ->
+            Low.MultiLabel(blocks |> List.map (fun (n, ps, b) -> (n, ps, go b)))
+        | Low.Return _ | Low.Goto _ | Low.Throw _ -> e
+
+    let optimized = go body
+    if hasTCO then Low.Label(tcoLabel, optimized) else optimized
+
+// ============================================================================
 // Entry points
 // ============================================================================
 
@@ -450,7 +514,9 @@ let lowerExpr (e: L.LExpr) : Low.Expr =
     lower st e
 
 /// Lower a linear CPS expression with known function parameter names
-let lowerFun (paramNames: string list) (e: L.LExpr) : Low.FunDef * Low.VReg list =
+let lowerFun (funcName: string) (paramNames: string list) (e: L.LExpr) : Low.FunDef * Low.VReg list =
     let st, vregs = LowerState.ForParams(paramNames)
     let body = lower st e
-    { Name = ""; Params = vregs; Body = body }, vregs
+    let nextVreg = ref (st.NextVReg())
+    let tcoBody = optimizeTCO funcName vregs nextVreg body
+    { Name = ""; Params = vregs; Body = tcoBody }, vregs

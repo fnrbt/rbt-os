@@ -128,7 +128,7 @@ let compileModule (backend: BI.IBackend) (linear: L.LExpr) : CompiledModule =
 
     // 3. Compile each function body
     let compiledFuncs = funcs |> List.map (fun f ->
-        let (lowDef, paramVregs) = Fsc.LowerToLowIR.lowerFun f.Params f.Body
+        let (lowDef, paramVregs) = Fsc.LowerToLowIR.lowerFun f.Name f.Params f.Body
         let (code, stackMaps) =
             CodeGen.compileFunction backend f.Name lowDef.Body paramVregs funcIds builtinIds typeDescs false
         (f.Name, code, stackMaps)
