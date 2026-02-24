@@ -21,10 +21,10 @@ let private exprToValue (e: S.Expr) : C.Value =
     match e with
     | S.EVar(v, _) -> C.VVar v
     | S.ELit lit -> C.VLit lit
-    | _ -> C.VVar "__complex"
+    | _ -> C.VVar "$complex"
 
 let private contName (blockId: BlockId) : string =
-    sprintf "K_%d" blockId
+    sprintf "$K_%d" blockId
 
 /// Get phi args for an edge from `fromBlock` to `toBlock`
 let private phiArgsForEdge (ssaBlocks: Map<BlockId, SSABlock>) (fromBlock: BlockId) (toBlock: BlockId) : C.Value list =
@@ -56,7 +56,7 @@ let private isLoopHeader (blockId: BlockId) (domInfo: DomInfo) (ssaBlocks: Map<B
 let mutable private stmtCounter = 0
 let private freshName (prefix: string) =
     stmtCounter <- stmtCounter + 1
-    sprintf "%s_%d" prefix stmtCounter
+    sprintf "$%s_%d" prefix stmtCounter
 
 /// Convert an STX.Expr to CPS, wrapping in a let-binding if needed
 let rec private emitExprBinding (e: S.Expr) (cont: C.Value -> C.Expr) : C.Expr =
@@ -332,7 +332,7 @@ let rec private replaceHaltWithCont (contName: string) (expr: C.Expr) : C.Expr =
 let mutable private tryCounter = 0
 let private freshTryName prefix =
     tryCounter <- tryCounter + 1
-    sprintf "%s_%d" prefix tryCounter
+    sprintf "$%s_%d" prefix tryCounter
 
 /// Full pipeline: STX.Term → CPS.Expr, handling LetRec function defs
 let rec emitFromSTX (term: S.Term) : C.Expr =
@@ -343,7 +343,7 @@ let rec emitFromSTX (term: S.Term) : C.Expr =
         // Both need to produce a result that flows to a join continuation
         let joinName = freshTryName "K_join"
         let catchContName = freshTryName "K_catch"
-        let resultVar = freshTryName "__try_res"
+        let resultVar = freshTryName "try_res"
 
         // Process body: replace its Halt with AppCont(join, [result])
         let bodyCps = emitFromSTX body |> replaceHaltWithCont joinName

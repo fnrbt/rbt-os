@@ -21,7 +21,7 @@ type FuncInfo = {
 
 /// Recursively extract all function definitions from a linear CPS expression
 /// Returns (list of function defs, main expression with LetRec bodies preserved)
-let rec private extractFuncs (e: L.LExpr) : FuncInfo list * L.LExpr =
+let rec extractFuncs (e: L.LExpr) : FuncInfo list * L.LExpr =
     match e with
     | L.LLetRec(defs, body) ->
         // Extract from function bodies AND get rewritten bodies
@@ -98,13 +98,15 @@ type CompiledModule = {
     TypeDescs: ObjectLayout.TypeDescTable
     StackMaps: RtGc.StackMapEntry[]
     FuncTable: (string * int) list  // (name, offset in code buffer)
+    FuncGcInfo: RtGc.FuncGcInfo[]   // per-function pointer slot info for caller frame scanning
 }
 
 /// Compile a linear CPS expression to a complete module
 /// Extracts function definitions, compiles each, builds combined code buffer
-let compileModule (backend: BI.IBackend) (linear: L.LExpr) : CompiledModule =
+let compileModule (backend: BI.IBackend) (runtimeFuncs: FuncInfo list) (linear: L.LExpr) : CompiledModule =
     // 1. Extract function definitions
-    let (funcs, mainExpr) = extractFuncs linear
+    let (userFuncs, mainExpr) = extractFuncs linear
+    let funcs = runtimeFuncs @ userFuncs
 
     // 2. Assign function IDs
     let funcIds = System.Collections.Generic.Dictionary<string, int>()
@@ -126,42 +128,52 @@ let compileModule (backend: BI.IBackend) (linear: L.LExpr) : CompiledModule =
     builtinIds.["string_substr"] <- 11
     let typeDescs = ObjectLayout.TypeDescTable()
 
-    // 3. Compile each function body
+    // 3. Compile main body first (safepoint IDs start at 0)
+    let mainLow = Fsc.LowerToLowIR.lowerExpr mainExpr
+    eprintfn "[LOWIR main] %s" (Fsc.LowIR.prettyPrint mainLow)
+    let (mainCode, mainStackMaps, mainPtrSlots) =
+        CodeGen.compileFunction backend "main" mainLow [] funcIds builtinIds typeDescs true 0
+    let mutable nextSmId = mainStackMaps.Length
+
+    // 4. Compile each function body with globally unique safepoint IDs
     let compiledFuncs = funcs |> List.map (fun f ->
         let (lowDef, paramVregs) = Fsc.LowerToLowIR.lowerFun f.Name f.Params f.Body
-        let (code, stackMaps) =
-            CodeGen.compileFunction backend f.Name lowDef.Body paramVregs funcIds builtinIds typeDescs false
-        (f.Name, code, stackMaps)
+        let (code, stackMaps, ptrSlots) =
+            CodeGen.compileFunction backend f.Name lowDef.Body paramVregs funcIds builtinIds typeDescs false nextSmId
+        nextSmId <- nextSmId + stackMaps.Length
+        (f.Name, code, stackMaps, ptrSlots)
     )
 
-    // 4. Compile main body
-    let mainLow = Fsc.LowerToLowIR.lowerExpr mainExpr
-    let (mainCode, mainStackMaps) =
-        CodeGen.compileFunction backend "main" mainLow [] funcIds builtinIds typeDescs true
     // 5. Layout: [main_code][func0_code][func1_code]...
     let mainOffset = 0
     let mutable currentOffset = mainCode.Length
-    let funcOffsets = compiledFuncs |> List.map (fun (name, code, _) ->
+    let funcOffsets = compiledFuncs |> List.map (fun (name, code, _, ptrSlots) ->
         let offset = currentOffset
         currentOffset <- currentOffset + code.Length
-        (name, offset, code))
+        (name, offset, code, ptrSlots))
 
     // 6. Build combined code buffer
     let totalSize = currentOffset
     let combinedCode = Array.zeroCreate totalSize
     System.Array.Copy(mainCode, 0, combinedCode, mainOffset, mainCode.Length)
-    for (_, offset, code) in funcOffsets do
+    for (_, offset, code, _) in funcOffsets do
         System.Array.Copy(code, 0, combinedCode, offset, code.Length)
 
     // 7. Build function table (name → offset)
-    let funcTable = funcOffsets |> List.map (fun (name, offset, _) -> (name, offset))
+    let funcTable = funcOffsets |> List.map (fun (name, offset, _, _) -> (name, offset))
 
-    // 8. Combine stack maps (adjusting offsets)
+    // 8. Combine stack maps from all functions
     let allStackMaps = [|
         yield! mainStackMaps
-        for (_, offset, _) in funcOffsets do
-            // TODO: adjust code offsets by function base offset
-            ()
+        for (_, _, sms, _) in compiledFuncs do
+            yield! sms
+    |]
+
+    // 9. Build per-function GC info for caller frame scanning
+    let funcGcInfo : RtGc.FuncGcInfo[] = [|
+        yield { CodeOffset = mainOffset; CodeSize = mainCode.Length; PointerSlots = mainPtrSlots }
+        for (_, offset, code, ptrSlots) in funcOffsets do
+            yield { CodeOffset = offset; CodeSize = code.Length; PointerSlots = ptrSlots }
     |]
 
     {
@@ -169,4 +181,5 @@ let compileModule (backend: BI.IBackend) (linear: L.LExpr) : CompiledModule =
         TypeDescs = typeDescs
         StackMaps = allStackMaps
         FuncTable = funcTable
+        FuncGcInfo = funcGcInfo
     }

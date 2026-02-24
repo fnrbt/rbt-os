@@ -16,7 +16,7 @@ type NameGen() =
     let mutable counter = 0
     member _.Fresh(prefix: string) =
         counter <- counter + 1
-        sprintf "%s_%d" prefix counter
+        sprintf "$%s_%d" prefix counter
 
 // ============================================================================
 // Type lowering: FSharpType → Ty
@@ -128,7 +128,7 @@ let private widthOf (ty: FSharpType) =
         | _ -> W32
     else W32
 
-let private tryLowerOperator (v: FSharpMemberOrFunctionOrValue) (args: Expr list) : Expr option =
+let private tryLowerOperator (gen: NameGen) (v: FSharpMemberOrFunctionOrValue) (args: Expr list) : Expr option =
     let name = v.CompiledName
     let retType = v.ReturnParameter.Type
 
@@ -254,58 +254,12 @@ let private tryLowerOperator (v: FSharpMemberOrFunctionOrValue) (args: Expr list
         else Some(Builtin("int_to_str", [a]))
     // Seq/list operations for list comprehensions
     | "op_Range", [a; b] ->
-        // [a..b] → build list from a to b by iterating backwards from b to a, consing
-        let r = "__rng_r"
-        let i = "__rng_i"
-        Some(
-            Let(r, TUnknown, Union("list", "Empty", 0, []),
-                Let(i, TInt W32, b,
-                    Seq(
-                        whileLoop
-                            (Op(ICmp(W32, Ge), [Var(i, TInt W32); a]))
-                            (Seq(
-                                Set(r, Union("list", "Cons", 1, [Var(i, TInt W32); Var(r, TUnknown)])),
-                                Set(i, Op(ISub W32, [Var(i, TInt W32); Lit(LInt 1L)])))),
-                        Var(r, TUnknown)))))
+        Some(Call(None, "$rt_listRange", [], TUnknown, [a; b; Union("FSharpList", "Empty", 0, [])]))
     | "CreateSequence", [a] -> Some a  // identity — already a list
     | ("ToList" | "Operators.ToList"), [a] -> Some a  // identity
     | "Delay", [f] -> Some(Apply(f, Lit LUnit))  // call the thunk
     | "Map", [f; xs] when (v.DeclaringEntity |> Option.map (fun e -> e.CompiledName) |> Option.defaultValue "") <> "ArrayModule" ->
-        // Tail-recursive list map: accumulate reversed, then reverse
-        let goN = "__map_fn"
-        let fN = goN + "_f"
-        let accN = goN + "_acc"
-        let lN = goN + "_xs"
-        let hdN = "__map_h"
-        let tlN = "__map_t"
-        let nhN = "__map_nh"
-        let revN = "__map_rev"
-        let rlN = "__map_rl"
-        let racc = "__map_racc"
-        let rhdN = "__map_rhd"
-        let rtlN = "__map_rtl"
-        let emptyList = Union("FSharpList", "Empty", 0, [])
-        let consExpr hd tl = Union("FSharpList", "Cons", 1, [hd; tl])
-        // Inline reverse function
-        let revBody =
-            If(UnionTest(Var(rlN, TUnknown), 0),
-                Var(racc, TUnknown),
-                Let(rhdN, TUnknown, UnionField(Var(rlN, TUnknown), 1, 0),
-                Let(rtlN, TUnknown, UnionField(Var(rlN, TUnknown), 1, 1),
-                    Call(None, revN, [], TUnknown,
-                        [Var(rtlN, TUnknown); consExpr (Var(rhdN, TUnknown)) (Var(racc, TUnknown))]))))
-        let revCall lst = LetRec([(revN, [(rlN, TUnknown); (racc, TUnknown)], TUnknown, revBody)],
-                                 Call(None, revN, [], TUnknown, [lst; emptyList]))
-        let goBody =
-            If(UnionTest(Var(lN, TUnknown), 0),
-                revCall (Var(accN, TUnknown)),
-                Let(hdN, TUnknown, UnionField(Var(lN, TUnknown), 1, 0),
-                Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
-                Let(nhN, TUnknown, Apply(Var(fN, TUnknown), Var(hdN, TUnknown)),
-                    Call(None, goN, [], TUnknown,
-                        [Var(fN, TUnknown); consExpr (Var(nhN, TUnknown)) (Var(accN, TUnknown)); Var(tlN, TUnknown)])))))
-        Some(LetRec([(goN, [(fN, TUnknown); (accN, TUnknown); (lN, TUnknown)], TUnknown, goBody)],
-                    Call(None, goN, [], TUnknown, [f; emptyList; xs])))
+        Some(Call(None, "$rt_listMap", [], TUnknown, [f; xs]))
     | _ -> None
 
 // ============================================================================
@@ -552,7 +506,7 @@ and private lowerCall (gen: NameGen) (objOpt: FSharpExpr option) (m: FSharpMembe
         match tryLowerOperatorWithArgTypes m args loweredArgs with
         | Some e -> e
         | None ->
-        match tryLowerOperator m loweredArgs with
+        match tryLowerOperator gen m loweredArgs with
         | Some e -> e
         | None -> lowerCallNormal gen objOpt m name loweredArgs args tyArgs returnTy
     | Some _ ->
@@ -936,150 +890,6 @@ and private desugarForInList (gen: NameGen) (loopVarName: string) (loopVarTy: Ty
                         Seq(Set(curN, UnionField(cur, 1, 1)),  // cur = tail
                             Continue 0))))))
 
-// ── List operation desugaring ──
-// F# lists are DU: Empty(tag=0) | Cons(tag=1, head, tail)
-// We use the "FSharpList" type name for the union.
-
-and private desugarListAppend (gen: NameGen) (a: Expr) (b: Expr) : Expr =
-    let appN = gen.Fresh("listApp")
-    let aN = gen.Fresh("al")
-    let bN = gen.Fresh("bl")
-    let hdN = gen.Fresh("hd")
-    let tlN = gen.Fresh("tl")
-    LetRec(
-        [(appN, [(aN, TUnknown); (bN, TUnknown)], TUnknown,
-            If(UnionTest(Var(aN, TUnknown), 0),
-                Var(bN, TUnknown),
-                Let(hdN, TUnknown, UnionField(Var(aN, TUnknown), 1, 0),
-                Let(tlN, TUnknown, UnionField(Var(aN, TUnknown), 1, 1),
-                    Union("FSharpList", "Cons", 1,
-                        [Var(hdN, TUnknown);
-                         Call(None, appN, [], TUnknown, [Var(tlN, TUnknown); Var(bN, TUnknown)])])))))
-        ],
-        Call(None, appN, [], TUnknown, [a; b])
-    )
-
-and private desugarListMap (gen: NameGen) (f: Expr) (lst: Expr) : Expr =
-    // Tail-recursive: accumulate reversed, then reverse at end
-    // let map f lst = let rec go f acc xs = match xs with [] -> rev acc | h::t -> go f (f(h)::acc) t in go f [] lst
-    let goN = gen.Fresh("__map_fn")
-    let fN = gen.Fresh("__map_fn_f")
-    let accN = gen.Fresh("__map_fn_acc")
-    let lN = gen.Fresh("__map_fn_xs")
-    let hdN = gen.Fresh("__map_h")
-    let tlN = gen.Fresh("__map_t")
-    let newHdN = gen.Fresh("__map_nh")
-    let emptyList = Union("FSharpList", "Empty", 0, [])
-    let consNewAcc = Union("FSharpList", "Cons", 1, [Var(newHdN, TUnknown); Var(accN, TUnknown)])
-    let goBody =
-        If(UnionTest(Var(lN, TUnknown), 0),
-            desugarListRev gen (Var(accN, TUnknown)),
-            Let(hdN, TUnknown, UnionField(Var(lN, TUnknown), 1, 0),
-            Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
-            Let(newHdN, TUnknown, Apply(Var(fN, TUnknown), Var(hdN, TUnknown)),
-                Call(None, goN, [], TUnknown, [Var(fN, TUnknown); consNewAcc; Var(tlN, TUnknown)])))))
-    LetRec(
-        [(goN, [(fN, TUnknown); (accN, TUnknown); (lN, TUnknown)], TUnknown, goBody)],
-        Call(None, goN, [], TUnknown, [f; emptyList; lst])
-    )
-
-and private desugarListFilter (gen: NameGen) (f: Expr) (lst: Expr) : Expr =
-    // Tail-recursive: accumulate reversed, then reverse at end
-    // let filter f lst = let rec go f acc xs = match xs with [] -> rev acc | h::t -> if f h then go f (h::acc) t else go f acc t in go f [] lst
-    let goN = gen.Fresh("listFilter")
-    let fN = gen.Fresh("ff")
-    let accN = gen.Fresh("facc")
-    let lN = gen.Fresh("fl")
-    let hdN = gen.Fresh("hd")
-    let tlN = gen.Fresh("tl")
-    let emptyList = Union("FSharpList", "Empty", 0, [])
-    let consHdAcc = Union("FSharpList", "Cons", 1, [Var(hdN, TUnknown); Var(accN, TUnknown)])
-    let goBody =
-        If(UnionTest(Var(lN, TUnknown), 0),
-            desugarListRev gen (Var(accN, TUnknown)),
-            Let(hdN, TUnknown, UnionField(Var(lN, TUnknown), 1, 0),
-            Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
-                If(Apply(Var(fN, TUnknown), Var(hdN, TUnknown)),
-                    Call(None, goN, [], TUnknown, [Var(fN, TUnknown); consHdAcc; Var(tlN, TUnknown)]),
-                    Call(None, goN, [], TUnknown, [Var(fN, TUnknown); Var(accN, TUnknown); Var(tlN, TUnknown)])))))
-    LetRec(
-        [(goN, [(fN, TUnknown); (accN, TUnknown); (lN, TUnknown)], TUnknown, goBody)],
-        Call(None, goN, [], TUnknown, [f; emptyList; lst])
-    )
-
-and private desugarListFold (gen: NameGen) (f: Expr) (acc: Expr) (lst: Expr) : Expr =
-    let foldN = gen.Fresh("listFold")
-    let fN = gen.Fresh("fld_f")
-    let aN = gen.Fresh("fld_a")
-    let lN = gen.Fresh("fld_l")
-    let hdN = gen.Fresh("hd")
-    let tlN = gen.Fresh("tl")
-    let newAccN = gen.Fresh("nacc")
-    LetRec(
-        [(foldN, [(fN, TUnknown); (aN, TUnknown); (lN, TUnknown)], TUnknown,
-            If(UnionTest(Var(lN, TUnknown), 0),
-                Var(aN, TUnknown),
-                Let(hdN, TUnknown, UnionField(Var(lN, TUnknown), 1, 0),
-                Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
-                Let(newAccN, TUnknown, Apply(Apply(Var(fN, TUnknown), Var(aN, TUnknown)), Var(hdN, TUnknown)),
-                    Call(None, foldN, [], TUnknown, [Var(fN, TUnknown); Var(newAccN, TUnknown); Var(tlN, TUnknown)])))))
-        )],
-        Call(None, foldN, [], TUnknown, [f; acc; lst])
-    )
-
-and private desugarListLength (gen: NameGen) (lst: Expr) : Expr =
-    // Iterative: while cur is not empty, count++, cur = tail
-    let countV = gen.Fresh("lc")
-    let curV = gen.Fresh("lcur")
-    let countR = Var(countV, TInt W32)
-    let curR = Var(curV, TUnknown)
-    Let(countV, TInt W32, Lit(LInt 0L),
-    Let(curV, TUnknown, lst,
-    Seq(
-        whileLoop
-            (If(UnionTest(curR, 0), Lit(LBool false), Lit(LBool true)))
-            (Seq(
-                Set(countV, Op(IAdd W32, [countR; Lit(LInt 1L)])),
-                Set(curV, UnionField(curR, 1, 1)))),
-        countR)))
-
-and private desugarListRev (gen: NameGen) (lst: Expr) : Expr =
-    let revN = gen.Fresh("listRev")
-    let lN = gen.Fresh("rl")
-    let accN = gen.Fresh("racc")
-    let hdN = gen.Fresh("hd")
-    let tlN = gen.Fresh("tl")
-    LetRec(
-        [(revN, [(lN, TUnknown); (accN, TUnknown)], TUnknown,
-            If(UnionTest(Var(lN, TUnknown), 0),
-                Var(accN, TUnknown),
-                Let(hdN, TUnknown, UnionField(Var(lN, TUnknown), 1, 0),
-                Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
-                    Call(None, revN, [], TUnknown,
-                        [Var(tlN, TUnknown);
-                         Union("FSharpList", "Cons", 1, [Var(hdN, TUnknown); Var(accN, TUnknown)])])))))
-        ],
-        Call(None, revN, [], TUnknown, [lst; Union("FSharpList", "Empty", 0, [])])
-    )
-
-and private desugarListIter (gen: NameGen) (f: Expr) (lst: Expr) : Expr =
-    let iterN = gen.Fresh("listIter")
-    let fN = gen.Fresh("if")
-    let lN = gen.Fresh("il")
-    let hdN = gen.Fresh("hd")
-    let tlN = gen.Fresh("tl")
-    LetRec(
-        [(iterN, [(fN, TUnknown); (lN, TUnknown)], TUnknown,
-            If(UnionTest(Var(lN, TUnknown), 0),
-                Lit(LUnit),
-                Let(hdN, TUnknown, UnionField(Var(lN, TUnknown), 1, 0),
-                Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
-                    Seq(Apply(Var(fN, TUnknown), Var(hdN, TUnknown)),
-                        Call(None, iterN, [], TUnknown, [Var(fN, TUnknown); Var(tlN, TUnknown)]))))))
-        ],
-        Call(None, iterN, [], TUnknown, [f; lst])
-    )
-
 // ── List → Array conversion ──
 
 and private desugarListToArray (gen: NameGen) (lst: Expr) : Expr =
@@ -1097,7 +907,7 @@ and private desugarListToArray (gen: NameGen) (lst: Expr) : Expr =
     let idxR = Var(iV, TInt W32)
     let curR = Var(curV, TUnknown)
     Let(lstV, TUnknown, lst,
-    Let(lenV, TInt W32, desugarListLength gen lstR,
+    Let(lenV, TInt W32, Call(None, "$rt_listLength", [], TInt W32, [lstR]),
     Let(arrV, TArray TUnknown, Builtin("array_create", [lenR; Lit(LInt 0L)]),
     Let(iV, TInt W32, Lit(LInt 0L),
     Let(curV, TUnknown, lstR,
@@ -1345,47 +1155,47 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
         | [e], [targetTy] -> Downcast(e, lowerType targetTy)
         | _ -> Call(None, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
-    // ── List.append (a @ b) → recursive append ──
+    // ── List.append (a @ b) → runtime call ──
     | "op_Append" | "Append" ->
         match loweredArgs with
-        | [a; b] -> desugarListAppend gen a b
+        | [a; b] -> Call(None, "$rt_listAppend", [], TUnknown, [a; b])
         | _ ->
             let target = objOpt |> Option.map (lowerExpr gen)
             Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
-    // ── List.map f list → recursive map building new list ──
+    // ── List.map f list → runtime call ──
     | "Map" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
         match loweredArgs with
-        | [f; lst] -> desugarListMap gen f lst
+        | [f; lst] -> Call(None, "$rt_listMap", [], TUnknown, [f; lst])
         | _ ->
             let target = objOpt |> Option.map (lowerExpr gen)
             Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
-    // ── List.filter f list → recursive filter ──
+    // ── List.filter f list → runtime call ──
     | "Filter" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
         match loweredArgs with
-        | [f; lst] -> desugarListFilter gen f lst
+        | [f; lst] -> Call(None, "$rt_listFilter", [], TUnknown, [f; lst])
         | _ ->
             let target = objOpt |> Option.map (lowerExpr gen)
             Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
-    // ── List.fold f acc list → recursive fold ──
+    // ── List.fold f acc list → runtime call ──
     | "Fold" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
         match loweredArgs with
-        | [f; acc; lst] -> desugarListFold gen f acc lst
+        | [f; acc; lst] -> Call(None, "$rt_listFold", [], TUnknown, [f; acc; lst])
         | _ ->
             let target = objOpt |> Option.map (lowerExpr gen)
             Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
-    // ── List.length list → recursive length count ──
+    // ── List.length list → runtime call ──
     | "Length" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
         match loweredArgs with
-        | [lst] -> desugarListLength gen lst
+        | [lst] -> Call(None, "$rt_listLength", [], TUnknown, [lst])
         | _ ->
             let target = objOpt |> Option.map (lowerExpr gen)
             Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
-    // ── List.head → first element ──
+    // ── List.head → first element (inline, single instruction) ──
     | "Head" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
         match loweredArgs with
         | [lst] -> UnionField(lst, 1, 0)
@@ -1393,7 +1203,7 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
             let target = objOpt |> Option.map (lowerExpr gen)
             Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
-    // ── List.tail → rest of list ──
+    // ── List.tail → rest of list (inline, single instruction) ──
     | "Tail" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
         match loweredArgs with
         | [lst] -> UnionField(lst, 1, 1)
@@ -1401,7 +1211,7 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
             let target = objOpt |> Option.map (lowerExpr gen)
             Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
-    // ── List.isEmpty → check if empty ──
+    // ── List.isEmpty → check if empty (inline, single instruction) ──
     | "IsEmpty" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
         match loweredArgs with
         | [lst] -> UnionTest(lst, 0)
@@ -1409,91 +1219,55 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
             let target = objOpt |> Option.map (lowerExpr gen)
             Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
-    // ── List.rev → reverse a list ──
+    // ── List.rev → runtime call ──
     | "Reverse" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
         match loweredArgs with
-        | [lst] -> desugarListRev gen lst
+        | [lst] -> Call(None, "$rt_listRev", [], TUnknown, [Union("FSharpList", "Empty", 0, []); lst])
         | _ ->
             let target = objOpt |> Option.map (lowerExpr gen)
             Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
-    // ── List.sum → fold with + ──
+    // ── List.sum → fold with + via runtime ──
     | "Sum" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
         match loweredArgs with
         | [lst] ->
             let accN = gen.Fresh("a")
             let xN = gen.Fresh("x")
             let addFn = Lambda(accN, TInt W32, Lambda(xN, TInt W32, Op(IAdd W32, [Var(accN, TInt W32); Var(xN, TInt W32)])))
-            desugarListFold gen addFn (Lit(LInt 0L)) lst
+            Call(None, "$rt_listFold", [], TUnknown, [addFn; Lit(LInt 0L); lst])
         | _ ->
             let target = objOpt |> Option.map (lowerExpr gen)
             Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
-    // ── List.iter f list → apply f to each element ──
+    // ── List.iter f list → runtime call ──
     | "Iterate" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
         match loweredArgs with
-        | [f; lst] -> desugarListIter gen f lst
+        | [f; lst] -> Call(None, "$rt_listIter", [], TUnknown, [f; lst])
         | _ ->
             let target = objOpt |> Option.map (lowerExpr gen)
             Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
-    // ── List.exists / List.forall → recursive predicate check ──
+    // ── List.exists → runtime call ──
     | "Exists" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
         match loweredArgs with
-        | [f; lst] ->
-            let fn = gen.Fresh("listEx")
-            let pN = gen.Fresh("ep")
-            let lN = gen.Fresh("el")
-            let hdN = gen.Fresh("hd")
-            let tlN = gen.Fresh("tl")
-            LetRec(
-                [(fn, [(pN, TUnknown); (lN, TUnknown)], TUnknown,
-                    If(UnionTest(Var(lN, TUnknown), 0),
-                        Lit(LBool false),
-                        Let(hdN, TUnknown, UnionField(Var(lN, TUnknown), 1, 0),
-                        Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
-                            If(Apply(Var(pN, TUnknown), Var(hdN, TUnknown)),
-                                Lit(LBool true),
-                                Call(None, fn, [], TUnknown, [Var(pN, TUnknown); Var(tlN, TUnknown)]))))))],
-                Call(None, fn, [], TUnknown, [f; lst]))
+        | [f; lst] -> Call(None, "$rt_listExists", [], TUnknown, [f; lst])
         | _ -> Call(None, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+    // ── List.forall → runtime call ──
     | "ForAll" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
         match loweredArgs with
-        | [f; lst] ->
-            let fn = gen.Fresh("listAll")
-            let pN = gen.Fresh("ap")
-            let lN = gen.Fresh("al")
-            let hdN = gen.Fresh("hd")
-            let tlN = gen.Fresh("tl")
-            LetRec(
-                [(fn, [(pN, TUnknown); (lN, TUnknown)], TUnknown,
-                    If(UnionTest(Var(lN, TUnknown), 0),
-                        Lit(LBool true),
-                        Let(hdN, TUnknown, UnionField(Var(lN, TUnknown), 1, 0),
-                        Let(tlN, TUnknown, UnionField(Var(lN, TUnknown), 1, 1),
-                            If(Apply(Var(pN, TUnknown), Var(hdN, TUnknown)),
-                                Call(None, fn, [], TUnknown, [Var(pN, TUnknown); Var(tlN, TUnknown)]),
-                                Lit(LBool false))))))],
-                Call(None, fn, [], TUnknown, [f; lst]))
+        | [f; lst] -> Call(None, "$rt_listForall", [], TUnknown, [f; lst])
         | _ -> Call(None, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
-    // ── List.collect f list → flatMap ──
+    // ── List.collect f list → runtime call ──
     | "Collect" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
         match loweredArgs with
-        | [f; lst] ->
-            // collect f xs = fold (fun acc x -> acc @ f x) [] xs
-            let accN = gen.Fresh("ca")
-            let xN = gen.Fresh("cx")
-            let appendFn = Lambda(accN, TUnknown, Lambda(xN, TUnknown,
-                desugarListAppend gen (Var(accN, TUnknown)) (Apply(f, Var(xN, TUnknown)))))
-            desugarListFold gen appendFn (Union("FSharpList", "Empty", 0, [])) lst
+        | [f; lst] -> Call(None, "$rt_listCollect", [], TUnknown, [f; lst])
         | _ -> Call(None, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
-    // ── List.sortBy / List.sort → insertion sort ──
+    // ── List.sortBy / List.sort → convert to array and back ──
     | "SortWith" when m.DeclaringEntity.IsSome && safeFullName m.DeclaringEntity.Value = "Microsoft.FSharp.Collections.ListModule" ->
         match loweredArgs with
         | [cmp; lst] ->
-            // Convert to array, sort, convert back to list
             let arrV = gen.Fresh("sa")
             let arr = Var(arrV, TArray TUnknown)
             Let(arrV, TArray TUnknown, desugarListToArray gen lst,
@@ -1674,6 +1448,26 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
         | _ ->
             let target = Some (lowerExpr gen objOpt.Value)
             Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+
+    // ── Memory intrinsics (recognized by name, compiled to inline builtins) ──
+    | "ptrRead64" -> match loweredArgs with [a] -> Builtin("ptr_read64", [a]) | _ -> Builtin("ptr_read64", loweredArgs)
+    | "ptrWrite64" -> match loweredArgs with [a; v] -> Builtin("ptr_write64", [a; v]) | _ -> Builtin("ptr_write64", loweredArgs)
+    | "ptrRead8" -> match loweredArgs with [a] -> Builtin("ptr_read8", [a]) | _ -> Builtin("ptr_read8", loweredArgs)
+    | "ptrWrite8" -> match loweredArgs with [a; v] -> Builtin("ptr_write8", [a; v]) | _ -> Builtin("ptr_write8", loweredArgs)
+    | "ctxRead64" -> match loweredArgs with [o] -> Builtin("ctx_read64", [o]) | _ -> Builtin("ctx_read64", loweredArgs)
+    | "ctxWrite64" -> match loweredArgs with [o; v] -> Builtin("ctx_write64", [o; v]) | _ -> Builtin("ctx_write64", loweredArgs)
+    | "reloadAllocPtr" -> Builtin("reload_alloc_ptr", [])
+    | "callClosure0" -> match loweredArgs with [a] -> Builtin("call_closure0", [a]) | _ -> Builtin("call_closure0", loweredArgs)
+
+    // ── Cleaner API (redirected to runtime function) ──
+    | "registerCleaner" ->
+        match loweredArgs with
+        | [obj; callback] -> Call(None, "$rt_registerCleaner", [], TUnit, [obj; callback])
+        | _ -> Call(None, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
+    | "cleanerCount" ->
+        Call(None, "$rt_cleanerCount", [], TInt W64, [])
+    | "cleanerCap" ->
+        Call(None, "$rt_cleanerCap", [], TInt W64, [])
 
     | _ ->
         let target = objOpt |> Option.map (lowerExpr gen)

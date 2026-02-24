@@ -108,7 +108,7 @@ type private FreshGen() =
     let mutable counter = 0
     member _.Fresh(prefix: string) =
         counter <- counter + 1
-        sprintf "%s_%d" prefix counter
+        sprintf "$%s_%d" prefix counter
 
 /// Context for linearization
 type private LinearCtx = {

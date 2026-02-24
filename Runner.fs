@@ -305,24 +305,83 @@ let run (code: byte[]) (typeDescs: TypeDescTable) (stackMaps: RtGc.StackMapEntry
     result
 
 // ============================================================================
+// Write stack maps as flat native memory
+// Layout: [numSlots:i64][slot0:i64][slot1:i64]... per entry, concatenated
+// ============================================================================
+
+let private writeStackMapsNative (stackMaps: RtGc.StackMapEntry[]) : nativeint * int =
+    // Calculate total size
+    let mutable totalSize = 0
+    for sm in stackMaps do
+        totalSize <- totalSize + 8 + sm.FrameSlots.Length * 8  // numSlots + slots
+    if totalSize = 0 then (0n, 0)
+    else
+        let ptr = Marshal.AllocHGlobal(totalSize)
+        let mutable offset = 0
+        for sm in stackMaps do
+            Marshal.WriteInt64(ptr + nativeint offset, int64 sm.FrameSlots.Length)
+            offset <- offset + 8
+            for slot in sm.FrameSlots do
+                Marshal.WriteInt64(ptr + nativeint offset, int64 slot)
+                offset <- offset + 8
+        (ptr, stackMaps.Length)
+
+// ============================================================================
+// Write func GC info as flat native memory
+// Layout per entry: [codeOffset:i64][codeSize:i64][numSlots:i64][slot0:i64]...
+// ============================================================================
+
+let private writeFuncGcInfoNative (funcGcInfo: RtGc.FuncGcInfo[]) : nativeint * int =
+    let mutable totalSize = 0
+    for fi in funcGcInfo do
+        totalSize <- totalSize + 24 + fi.PointerSlots.Length * 8  // codeOffset + codeSize + numSlots + slots
+    if totalSize = 0 then (0n, 0)
+    else
+        let ptr = Marshal.AllocHGlobal(totalSize)
+        let mutable offset = 0
+        for fi in funcGcInfo do
+            Marshal.WriteInt64(ptr + nativeint offset, int64 fi.CodeOffset)
+            offset <- offset + 8
+            Marshal.WriteInt64(ptr + nativeint offset, int64 fi.CodeSize)
+            offset <- offset + 8
+            Marshal.WriteInt64(ptr + nativeint offset, int64 fi.PointerSlots.Length)
+            offset <- offset + 8
+            for slot in fi.PointerSlots do
+                Marshal.WriteInt64(ptr + nativeint offset, int64 slot)
+                offset <- offset + 8
+        (ptr, funcGcInfo.Length)
+
+// ============================================================================
 // Run compiled module (with function table)
 // ============================================================================
 
 let runModule (m: Compiler.CompiledModule) : int64 =
-    let heap = new RtHeap.Heap(RtHeap.DefaultYoungSize, RtHeap.DefaultOldSize)
+    let youngSize = match System.Environment.GetEnvironmentVariable("FSC_YOUNG_SIZE") with null -> RtHeap.DefaultYoungSize | s -> int s
+    let oldSize = match System.Environment.GetEnvironmentVariable("FSC_OLD_SIZE") with null -> RtHeap.DefaultOldSize | s -> int s
+    let heap = new RtHeap.Heap(youngSize, oldSize)
 
     let typeDescPtr = m.TypeDescs.WriteToNative()
     writeCtx64 CtxOff.TypeDescTable (int64 typeDescPtr)
     writeCtx64 CtxOff.TypeDescCount (int64 m.TypeDescs.Count)
 
-    RtGc.initGcTrampoline()
-    RtGc.stackMapTable <- m.StackMaps
     RtGc.initCardTable(heap.SpaceSize * 2)
+
+    // Write stack maps as flat native arrays for native GC
+    let (stackMapPtr, stackMapCount) = writeStackMapsNative m.StackMaps
+    writeCtx64 CtxOff.StackMapTable (int64 stackMapPtr)
+    writeCtx64 CtxOff.StackMapCount (int64 stackMapCount)
+
+    // Write func GC info as flat native arrays for native GC caller-frame scanning
+    let (funcGcInfoPtr, funcGcInfoCount) = writeFuncGcInfoNative m.FuncGcInfo
+    writeCtx64 CtxOff.FuncGcInfoBase (int64 funcGcInfoPtr)
+    writeCtx64 CtxOff.FuncGcInfoCount (int64 funcGcInfoCount)
 
     // Allocate executable memory and copy all code
     let execSize = max 4096 ((m.Code.Length + 4095) &&& ~~~4095)
     let execMem = allocExecutable execSize
     Marshal.Copy(m.Code, 0, execMem, m.Code.Length)
+    RtGc.codeBaseAddr <- int64 execMem
+    writeCtx64 CtxOff.CodeBaseAddr (int64 execMem)
 
     // Build function pointer table: array of int64 (absolute addresses)
     let numFuncs = m.FuncTable.Length
@@ -341,9 +400,41 @@ let runModule (m: Compiler.CompiledModule) : int64 =
         let absAddr = int64 execMem + int64 offset
         Marshal.WriteInt64(funcTableMem + nativeint (funcId * 8), absAddr))
 
+    // Debug: print function table and GC info
+    eprintfn "[FuncTable]"
+    m.FuncTable |> List.iteri (fun i (name, offset) ->
+        eprintfn "  [%d] %s offset=%d" i name offset)
+    eprintfn "[FuncGcInfo]"
+    m.FuncGcInfo |> Array.iteri (fun i gi ->
+        eprintfn "  [%d] off=%d sz=%d ptrSlots=%A" i gi.CodeOffset gi.CodeSize gi.PointerSlots)
+
     writeCtx64 CtxOff.FuncTableBase (int64 funcTableMem)
     writeCtx64 CtxOff.FuncTableCount (int64 numFuncs)
     let builtinTable = setupBuiltinTable()
+
+    // Set GC trampoline to native compiled $rt_cheneyCollect
+    let gcFuncId = m.FuncTable |> List.tryFindIndex (fun (name, _) -> name = "$rt_cheneyCollect")
+    match gcFuncId with
+    | Some id ->
+        let gcAddr = Marshal.ReadInt64(funcTableMem + nativeint (id * 8))
+        writeCtx64 CtxOff.GcTrampoline gcAddr
+        eprintfn "[GC] Native GC trampoline at funcId=%d addr=0x%x" id gcAddr
+    | None ->
+        // Fallback to managed GC delegate
+        eprintfn "[GC] WARNING: $rt_cheneyCollect not found, falling back to managed GC"
+        RtGc.initGcTrampoline()
+        RtGc.stackMapTable <- m.StackMaps
+        RtGc.funcGcInfoTable <- m.FuncGcInfo
+        RtGc.codeBaseAddr <- int64 execMem
+
+    // Allocate cleaner table
+    let cleanerCap = 4096
+    let cleanerTable = Marshal.AllocHGlobal(cleanerCap * 16)
+    for i in 0 .. cleanerCap * 16 - 1 do
+        Marshal.WriteByte(cleanerTable + nativeint i, 0uy)
+    writeCtx64 CtxOff.CleanerTableBase (int64 cleanerTable)
+    writeCtx64 CtxOff.CleanerTableCount 0L
+    writeCtx64 CtxOff.CleanerTableCap (int64 cleanerCap)
 
     // Entry point is at offset 0 (main code)
     let entry = Marshal.GetDelegateForFunctionPointer<EntryDelegate>(execMem)
@@ -357,6 +448,9 @@ let runModule (m: Compiler.CompiledModule) : int64 =
     munmap(execMem, unativeint execSize) |> ignore
     if funcTableMem <> 0n then Marshal.FreeHGlobal(funcTableMem)
     if m.TypeDescs.Count > 0 then Marshal.FreeHGlobal(typeDescPtr)
+    if stackMapPtr <> 0n then Marshal.FreeHGlobal(stackMapPtr)
+    if funcGcInfoPtr <> 0n then Marshal.FreeHGlobal(funcGcInfoPtr)
     Marshal.FreeHGlobal(builtinTable)
+    Marshal.FreeHGlobal(cleanerTable)
     (heap :> IDisposable).Dispose()
     result

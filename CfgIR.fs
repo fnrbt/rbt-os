@@ -48,7 +48,7 @@ type private CtrlFrame =
 let mutable private atomCounter = 0
 let private freshAtomName () =
     atomCounter <- atomCounter + 1
-    sprintf "__tmp_%d" atomCounter
+    sprintf "$tmp_%d" atomCounter
 
 /// Convert an STX.Expr to an Atom, optionally generating a SLet binding
 let exprToAtom (e: S.Expr) : S.Stmt list * Atom =
@@ -143,7 +143,7 @@ let buildCFG (term: S.Term) : CfgGraph =
 
         | S.TBlock body ->
             let breakTargetId = builder.FreshId()
-            let resultVar = sprintf "__block_%d" blockId
+            let resultVar = sprintf "$block_%d" blockId
             let frame = BlockFrame(breakTargetId, resultVar)
             build blockId stmts (frame :: ctrlStack) body
             // If no one jumps to breakTargetId it'll be an empty unreachable block;
@@ -154,7 +154,7 @@ let buildCFG (term: S.Term) : CfgGraph =
         | S.TLoop(body, after) ->
             let loopHeadId = builder.FreshId()
             let breakTargetId = builder.FreshId()
-            let resultVar = sprintf "__loop_%d" blockId
+            let resultVar = sprintf "$loop_%d" blockId
             // Finish current block: jump to loop head
             builder.AddBlock(blockId, stmts, TGoto loopHeadId)
             // Build loop body starting at loopHeadId

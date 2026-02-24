@@ -9,6 +9,7 @@ open FSharp.Compiler.Text
 open Fsc.Lower
 open Fsc.IR
 open Fsc.Flatten
+module L = Fsc.Linearize
 
 
 let private findFSharpCore () =
@@ -23,8 +24,535 @@ let private findFSharpCore () =
         if File.Exists fsharpCoreAsm then Some fsharpCoreAsm
         else None
 
-[<EntryPoint>]
-let main argv =
+// ============================================================================
+// Runtime F# source — compiled through the same pipeline as user code
+// ============================================================================
+
+let private runtimeSource = """
+let rec listRev acc xs =
+    match xs with
+    | [] -> acc
+    | h :: t -> listRev (h :: acc) t
+
+let rec listMapGo f acc xs =
+    match xs with
+    | [] -> listRev [] acc
+    | h :: t -> listMapGo f (f h :: acc) t
+
+let listMap f xs = listMapGo f [] xs
+
+let rec listAppendGo acc rest =
+    match rest with
+    | [] -> acc
+    | h :: t -> listAppendGo (h :: acc) t
+
+let listAppend xs ys =
+    let rxs = listRev [] xs
+    listAppendGo ys rxs
+
+let rec listFilterGo f acc xs =
+    match xs with
+    | [] -> listRev [] acc
+    | h :: t ->
+        if f h then listFilterGo f (h :: acc) t
+        else listFilterGo f acc t
+
+let listFilter f xs = listFilterGo f [] xs
+
+let rec listFold f acc xs =
+    match xs with
+    | [] -> acc
+    | h :: t -> listFold f (f acc h) t
+
+let rec listLengthGo n xs =
+    match xs with
+    | [] -> n
+    | _ :: t -> listLengthGo (n + 1) t
+
+let listLength xs = listLengthGo 0 xs
+
+let rec listExists f xs =
+    match xs with
+    | [] -> false
+    | h :: t -> if f h then true else listExists f t
+
+let rec listForall f xs =
+    match xs with
+    | [] -> true
+    | h :: t -> if f h then listForall f t else false
+
+let rec listIter f xs =
+    match xs with
+    | [] -> ()
+    | h :: t -> f h; listIter f t
+
+let listCollect f xs =
+    listFold (fun acc x -> listAppend acc (f x)) [] xs
+
+let rec listRange lo hi acc =
+    if lo > hi then acc
+    else listRange lo (hi - 1) (hi :: acc)
+
+// ============================================================================
+// Memory intrinsics — bodies are placeholders, replaced by compiler
+// ============================================================================
+
+let ptrRead64 (addr: int) : int = 0
+let ptrWrite64 (addr: int) (value: int) : unit = ()
+let ptrRead8 (addr: int) : int = 0
+let ptrWrite8 (addr: int) (value: int) : unit = ()
+let ctxRead64 (offset: int) : int = 0
+let ctxWrite64 (offset: int) (value: int) : unit = ()
+let reloadAllocPtr () : unit = ()
+let callClosure0 (closurePtr: int) : int = 0
+
+// ============================================================================
+// Context offsets (must match RtContext.CtxOff)
+// ============================================================================
+
+[<Literal>]
+let ctxAllocPtr = 0
+[<Literal>]
+let ctxAllocEnd = 8
+[<Literal>]
+let ctxYoungFromBase = 16
+[<Literal>]
+let ctxYoungToBase = 24
+[<Literal>]
+let ctxYoungSize = 32
+[<Literal>]
+let ctxTypeDescTable = 80
+[<Literal>]
+let ctxStackMapTable = 96
+[<Literal>]
+let ctxStackMapCount = 104
+[<Literal>]
+let ctxGcActive = 160
+[<Literal>]
+let ctxGcFreePtr = 168
+[<Literal>]
+let ctxFuncGcInfoBase = 176
+[<Literal>]
+let ctxFuncGcInfoCount = 184
+[<Literal>]
+let ctxCodeBaseAddr = 192
+[<Literal>]
+let ctxCleanerTableBase = 200
+[<Literal>]
+let ctxCleanerTableCount = 208
+[<Literal>]
+let ctxCleanerTableCap = 216
+
+// ============================================================================
+// Cleaner registration
+// ============================================================================
+
+let registerCleaner (obj: int) (callback: int) : unit =
+    let tableBase = ctxRead64 ctxCleanerTableBase
+    let count = ctxRead64 ctxCleanerTableCount
+    let cap = ctxRead64 ctxCleanerTableCap
+    if count < cap then
+        ptrWrite64 (tableBase + count * 16) obj
+        ptrWrite64 (tableBase + count * 16 + 8) callback
+        ctxWrite64 ctxCleanerTableCount (count + 1)
+
+let cleanerCount () : int =
+    ctxRead64 ctxCleanerTableCount
+
+let cleanerCap () : int =
+    ctxRead64 ctxCleanerTableCap
+
+// ============================================================================
+// Header helpers
+// ============================================================================
+
+let headerKind h = h &&& 0xFF
+let headerSlotCount h = (h >>> 16) &&& 0xFFFF
+let headerGcBits h = (h >>> 32) &&& 0xFF
+let headerTypeId h = (h >>> 40) &&& 0xFFFF
+
+let objectSize header =
+    let kind = headerKind header
+    let slots = headerSlotCount header
+    if kind = 4 then
+        let raw = 16 + ((slots + 7) &&& ~~~7)
+        if raw < 16 then 16 else raw
+    else
+        let raw = 8 + slots * 8
+        if raw < 16 then 16 else raw
+
+// ============================================================================
+// GC helpers — top-level to avoid closure allocation
+// Context offsets use [<Literal>] so F# inlines them, preventing closure
+// conversion from capturing them as extra function parameters.
+// ============================================================================
+
+/// Copy or forward a single object. Returns new address or original.
+let gcCopyObject (ptr: int) (fromBase: int) (fromEnd: int) (toBase: int) (toSize: int) : int =
+    if ptr = 0 then 0
+    elif ptr < fromBase then ptr
+    elif ptr >= fromEnd then ptr
+    else
+        let header = ptrRead64 ptr
+        if headerGcBits header = 1 then
+            ptrRead64 (ptr + 8)
+        else
+            let kind = headerKind header
+            if kind > 5 then ptr
+            else
+            let size = objectSize header
+            if size <= 0 then ptr
+            elif size > 65536 then ptr
+            else
+            let fp = ctxRead64 ctxGcFreePtr
+            if fp + size > toBase + toSize then ptr
+            else
+                let mutable i = 0
+                while i < size do
+                    ptrWrite8 (fp + i) (ptrRead8 (ptr + i))
+                    i <- i + 1
+                ctxWrite64 ctxGcFreePtr (fp + size)
+                let fwdHeader = header ||| (1 <<< 32)
+                ptrWrite64 ptr fwdHeader
+                ptrWrite64 (ptr + 8) fp
+                fp
+
+/// Forward pointer slots from a stack map entry.
+let gcForwardSlots (frameRbp: int) (mapAddr: int) (fromBase: int) (fromEnd: int) (toBase: int) (toSize: int) : int =
+    let numSlots = ptrRead64 mapAddr
+    let mutable si = 0
+    while si < numSlots do
+        let slotOffset = ptrRead64 (mapAddr + 8 + si * 8)
+        let slotAddr = frameRbp + slotOffset
+        let slotVal = ptrRead64 slotAddr
+        if slotVal <> 0 then
+            if slotVal >= fromBase then
+                if slotVal < fromEnd then
+                    let newVal = gcCopyObject slotVal fromBase fromEnd toBase toSize
+                    if newVal <> slotVal then
+                        ptrWrite64 slotAddr newVal
+        si <- si + 1
+    0
+
+/// Find func GC info for a return address. Returns pointer to the entry or 0.
+let gcFindFuncInfo (retAddr: int) : int =
+    let codeBase = ctxRead64 ctxCodeBaseAddr
+    if codeBase = 0 then 0
+    else
+    let offset = retAddr - codeBase
+    let infoBase = ctxRead64 ctxFuncGcInfoBase
+    let infoCount = ctxRead64 ctxFuncGcInfoCount
+    let mutable ptr = infoBase
+    let mutable idx = 0
+    let mutable found = 0
+    while idx < infoCount do
+        if found = 0 then
+            let codeOff = ptrRead64 ptr
+            let codeSz = ptrRead64 (ptr + 8)
+            let numSlots = ptrRead64 (ptr + 16)
+            if offset >= codeOff then
+                if offset < codeOff + codeSz then
+                    found <- ptr
+            ptr <- ptr + 24 + numSlots * 8
+        else
+            idx <- infoCount
+        idx <- idx + 1
+    found
+
+/// Forward pointer slots from a func GC info entry for a caller frame.
+let gcForwardCallerSlots (frameRbp: int) (infoPtr: int) (fromBase: int) (fromEnd: int) (toBase: int) (toSize: int) : int =
+    let numSlots = ptrRead64 (infoPtr + 16)
+    let mutable si = 0
+    while si < numSlots do
+        let slotOffset = ptrRead64 (infoPtr + 24 + si * 8)
+        let slotAddr = frameRbp + slotOffset
+        let slotVal = ptrRead64 slotAddr
+        if slotVal <> 0 then
+            if slotVal >= fromBase then
+                if slotVal < fromEnd then
+                    let newVal = gcCopyObject slotVal fromBase fromEnd toBase toSize
+                    if newVal <> slotVal then
+                        ptrWrite64 slotAddr newVal
+        si <- si + 1
+    0
+
+/// Scan a single to-space object's slots, forwarding any from-space pointers.
+let gcScanObject (scanPtr: int) (fromBase: int) (fromEnd: int) (toBase: int) (toSize: int) : int =
+    let header = ptrRead64 scanPtr
+    let kind = headerKind header
+    let slotCount = headerSlotCount header
+    let typeId = headerTypeId header
+
+    let typeDescBase = ctxRead64 ctxTypeDescTable
+    let bitmask =
+        if typeDescBase <> 0 then
+            if typeId >= 0 then ptrRead64 (typeDescBase + typeId * 8)
+            else 0
+        else 0
+
+    let startSlot =
+        if kind = 2 then 1
+        elif kind = 3 then 1
+        else 0
+    let scanCount =
+        if kind = 4 then 0
+        elif kind = 2 then (if slotCount > 1 then slotCount - 1 else 0)
+        elif kind = 3 then (if slotCount > 1 then slotCount - 1 else 0)
+        else slotCount
+
+    let mutable si = startSlot
+    while si < startSlot + scanCount do
+        let shouldScan =
+            if bitmask = 0 then true
+            else (bitmask >>> si) &&& 1 <> 0
+        if shouldScan then
+            let slotAddr = scanPtr + 8 + si * 8
+            let slotVal = ptrRead64 slotAddr
+            if slotVal <> 0 then
+                if slotVal >= fromBase then
+                    if slotVal < fromEnd then
+                        let newVal = gcCopyObject slotVal fromBase fromEnd toBase toSize
+                        if newVal <> slotVal then
+                            ptrWrite64 slotAddr newVal
+        si <- si + 1
+
+    objectSize header
+
+// ============================================================================
+// Cheney copying collector (native) — no closures, no heap allocation
+// ============================================================================
+
+/// Forward cleaner callback closures as strong roots (Phase 1.5)
+let gcForwardCleanerCallbacks (fromBase: int) (fromEnd: int) (toBase: int) (toSize: int) : int =
+    let cleanerBase = ctxRead64 ctxCleanerTableBase
+    let cleanerCount = ctxRead64 ctxCleanerTableCount
+    let mutable ci = 0
+    while ci < cleanerCount do
+        let cbAddr = cleanerBase + ci * 16 + 8
+        let cb = ptrRead64 cbAddr
+        if cb <> 0 then
+            let newCb = gcCopyObject cb fromBase fromEnd toBase toSize
+            if newCb <> cb then ptrWrite64 cbAddr newCb
+        ci <- ci + 1
+    0
+
+/// Detect dead cleaner objects after Cheney scan (Phase 2.5)
+let gcDetectDeadCleaners (fromBase: int) (fromEnd: int) : int =
+    let cleanerBase = ctxRead64 ctxCleanerTableBase
+    let cleanerCount = ctxRead64 ctxCleanerTableCount
+    let mutable ci = 0
+    while ci < cleanerCount do
+        let objAddr = cleanerBase + ci * 16
+        let obj = ptrRead64 objAddr
+        if obj >= fromBase then
+            if obj < fromEnd then
+                let header = ptrRead64 obj
+                if headerGcBits header = 1 then
+                    ptrWrite64 objAddr (ptrRead64 (obj + 8))
+                else
+                    ptrWrite64 objAddr 0
+        ci <- ci + 1
+    0
+
+/// Invoke dead-object cleaner callbacks and compact table (Phase 4)
+let gcRunCleaners () : int =
+    let cleanerBase = ctxRead64 ctxCleanerTableBase
+    let cleanerCount = ctxRead64 ctxCleanerTableCount
+    // Invoke dead-object callbacks
+    let mutable ci = 0
+    while ci < cleanerCount do
+        let obj = ptrRead64 (cleanerBase + ci * 16)
+        if obj = 0 then
+            let cb = ptrRead64 (cleanerBase + ci * 16 + 8)
+            if cb <> 0 then
+                let _ = callClosure0 cb
+                ()
+        ci <- ci + 1
+    // Compact: remove dead entries
+    let mutable wi = 0
+    let mutable ri = 0
+    while ri < cleanerCount do
+        let obj = ptrRead64 (cleanerBase + ri * 16)
+        if obj <> 0 then
+            if wi <> ri then
+                ptrWrite64 (cleanerBase + wi * 16) obj
+                ptrWrite64 (cleanerBase + wi * 16 + 8) (ptrRead64 (cleanerBase + ri * 16 + 8))
+            wi <- wi + 1
+        ri <- ri + 1
+    ctxWrite64 ctxCleanerTableCount wi
+    0
+
+let cheneyCollect (stackMapId: int) (rbpVal: int) : int =
+    if ctxRead64 ctxGcActive <> 0 then 0
+    else
+    ctxWrite64 ctxGcActive 1
+
+    let youngFromBase = ctxRead64 ctxYoungFromBase
+    let youngToBase = ctxRead64 ctxYoungToBase
+    let youngSize = ctxRead64 ctxYoungSize
+    let rawAllocPtr = ctxRead64 ctxAllocPtr
+    let allocLimit = youngFromBase + youngSize
+    let allocPtr = if rawAllocPtr < allocLimit then rawAllocPtr else allocLimit
+
+    // Initialize freePtr in context
+    ctxWrite64 ctxGcFreePtr youngToBase
+
+    // --- Phase 1: Scan stack roots via stack maps ---
+    let stackMapTablePtr = ctxRead64 ctxStackMapTable
+    let stackMapCountVal = ctxRead64 ctxStackMapCount
+
+    if stackMapId >= 0 then
+        if stackMapId < stackMapCountVal then
+            let mutable mapAddr = stackMapTablePtr
+            let mutable idx = 0
+            while idx < stackMapId do
+                let n = ptrRead64 mapAddr
+                mapAddr <- mapAddr + 8 + n * 8
+                idx <- idx + 1
+            let _ = gcForwardSlots rbpVal mapAddr youngFromBase allocPtr youngToBase youngSize
+            ()
+
+    // Walk caller frames via RBP chain with func GC info
+    let mutable retAddr = ptrRead64 (rbpVal + 8)
+    let mutable frameRbp = ptrRead64 rbpVal
+    let mutable depth = 0
+    while frameRbp <> 0 do
+        if depth >= 256 then
+            frameRbp <- 0
+        else
+            let infoPtr = gcFindFuncInfo retAddr
+            if infoPtr <> 0 then
+                let _ = gcForwardCallerSlots frameRbp infoPtr youngFromBase allocPtr youngToBase youngSize
+                ()
+            retAddr <- ptrRead64 (frameRbp + 8)
+            frameRbp <- ptrRead64 frameRbp
+            depth <- depth + 1
+
+    // --- Phase 1.5: Forward cleaner callback closures as strong roots ---
+    let _ = gcForwardCleanerCallbacks youngFromBase allocPtr youngToBase youngSize
+
+    // --- Phase 2: Cheney scan (process to-space) ---
+    let mutable scanPtr = youngToBase
+    let mutable keepScanning = 1
+    while keepScanning <> 0 do
+        let fp = ctxRead64 ctxGcFreePtr
+        if scanPtr >= fp then
+            keepScanning <- 0
+        else
+            let objSize = gcScanObject scanPtr youngFromBase allocPtr youngToBase youngSize
+            scanPtr <- scanPtr + objSize
+
+    // --- Phase 2.5: Detect dead cleaner objects ---
+    let _ = gcDetectDeadCleaners youngFromBase allocPtr
+
+    // --- Phase 3: Flip semispaces ---
+    let finalFreePtr = ctxRead64 ctxGcFreePtr
+    ctxWrite64 ctxYoungFromBase youngToBase
+    ctxWrite64 ctxYoungToBase youngFromBase
+    ctxWrite64 ctxAllocPtr finalFreePtr
+    ctxWrite64 ctxAllocEnd (youngToBase + youngSize)
+    reloadAllocPtr()
+
+    // --- Phase 4: Run cleaner callbacks and compact table ---
+    ctxWrite64 ctxGcActive 0
+    let _ = gcRunCleaners ()
+
+    finalFreePtr - youngToBase
+"""
+
+// ============================================================================
+// Runtime compilation pipeline
+// ============================================================================
+
+/// Rename all function references in an LExpr (function call targets and closure func names)
+let rec private renameFuncs (nameMap: Map<string, string>) (e: L.LExpr) : L.LExpr =
+    let r = renameFuncs nameMap
+    let rn name = match Map.tryFind name nameMap with Some n -> n | None -> name
+    match e with
+    | L.LLetVal(v, value, body) -> L.LLetVal(v, value, r body)
+    | L.LLetPrim(v, op, args, body) -> L.LLetPrim(v, op, args, r body)
+    | L.LLetDup(v1, v2, src, body) -> L.LLetDup(v1, v2, src, r body)
+    | L.LDrop(v, body) -> L.LDrop(v, r body)
+    | L.LLetCall(v, t, fn, ta, rt, args, body) -> L.LLetCall(v, t, rn fn, ta, rt, args, r body)
+    | L.LLetClosureCall(v, c, args, rt, body) -> L.LLetClosureCall(v, c, args, rt, r body)
+    | L.LLetBuiltin(v, bn, args, rt, body) -> L.LLetBuiltin(v, bn, args, rt, r body)
+    | L.LLetAlloc(v, tn, tag, fields, body) -> L.LLetAlloc(v, tn, tag, fields, r body)
+    | L.LLetField(v, obj, idx, body) -> L.LLetField(v, obj, idx, r body)
+    | L.LLetTag(v, obj, body) -> L.LLetTag(v, obj, r body)
+    | L.LLetNewArray(v, ty, elems, body) -> L.LLetNewArray(v, ty, elems, r body)
+    | L.LLetNewObj(v, ty, args, body) -> L.LLetNewObj(v, ty, args, r body)
+    | L.LLetMakeClosure(v, fn, env, body) -> L.LLetMakeClosure(v, rn fn, env, r body)
+    | L.LLetCont(k, ps, cb, body) -> L.LLetCont(k, ps, r cb, r body)
+    | L.LLetRec(defs, body) ->
+        let defs' = defs |> List.map (fun d -> { d with Name = rn d.Name; Body = r d.Body })
+        L.LLetRec(defs', r body)
+    | L.LIf(c, t, e2) -> L.LIf(c, r t, r e2)
+    | L.LLetTry(body, cv, cc, ie) -> L.LLetTry(r body, cv, cc, r ie)
+    | L.LAppCont _ | L.LHalt _ | L.LThrow _ -> e
+
+/// Check a script source through FCS, returning typed implementation files
+let private checkScript (checker: FSharpChecker) (filePath: string) (source: string) =
+    let projOptions, _ =
+        checker.GetProjectOptionsFromScript(
+            filePath,
+            SourceText.ofString source,
+            assumeDotNetFramework=false,
+            useSdkRefs=true)
+        |> Async.RunSynchronously
+    let projOptions =
+        match findFSharpCore() with
+        | Some fscorePath ->
+            let hasRef = projOptions.OtherOptions |> Array.exists (fun o -> o.Contains("FSharp.Core.dll"))
+            if hasRef then projOptions
+            else
+                { projOptions with
+                    OtherOptions = Array.append projOptions.OtherOptions [| "-r:" + fscorePath |] }
+        | None -> projOptions
+    let results = checker.ParseAndCheckProject(projOptions) |> Async.RunSynchronously
+    let hasErrors = results.Diagnostics |> Array.exists (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
+    if hasErrors then
+        for d in results.Diagnostics do
+            if d.Severity = FSharpDiagnosticSeverity.Error then
+                eprintfn "Runtime compilation error: %s" (d.ToString())
+        failwith "Failed to compile runtime library"
+    results.AssemblyContents.ImplementationFiles
+
+/// Lower an FCS implementation file through the full pipeline to linear CPS
+let private lowerThroughPipeline (gen: NameGen) (file: FSharp.Compiler.Symbols.FSharpImplementationFileContents) : L.LExpr =
+    let m = lowerFile gen file
+    let flat = flattenModule m
+    let lir = Fsc.LowerData.lowerExpr flat
+    let closed = Fsc.ClosureConvert.convert lir
+    let stx = Fsc.LIRToSTX.convert closed
+    let cps = Fsc.CpsEmit.emitFromSTX stx
+    Fsc.Linearize.linearizeExpr cps
+
+/// Compile the runtime source and extract function definitions with $rt_ prefix
+let private compileRuntime (checker: FSharpChecker) (gen: NameGen) : Fsc.Compiler.FuncInfo list =
+    // Write runtime source to a temp file for FCS
+    let tmpPath = Path.Combine(Path.GetTempPath(), "fsc_runtime.fsx")
+    File.WriteAllText(tmpPath, runtimeSource)
+    try
+        let files = checkScript checker tmpPath runtimeSource
+        match files with
+        | [] -> failwith "Runtime compilation produced no files"
+        | file :: _ ->
+            let linear = lowerThroughPipeline gen file
+            let (funcs, _mainExpr) = Fsc.Compiler.extractFuncs linear
+            // Build rename map: all extracted function names get $rt_ prefix
+            let nameMap =
+                funcs
+                |> List.map (fun f -> (f.Name, "$rt_" + f.Name))
+                |> Map.ofList
+            // Apply rename to definitions and bodies
+            funcs |> List.map (fun f ->
+                { f with
+                    Name = "$rt_" + f.Name
+                    Body = renameFuncs nameMap f.Body })
+    finally
+        try File.Delete(tmpPath) with _ -> ()
+
+let mainImpl (argv: string[]) =
     if argv.Length < 1 then
         eprintfn "Usage: fsc <file.fsx>"
         1
@@ -36,12 +564,17 @@ let main argv =
         else
 
         let checker = FSharpChecker.Create(keepAssemblyContents=true)
-        let source = File.ReadAllText(filePath)
+        let userPrelude = "let registerCleaner (_obj: 'a) (_callback: unit -> unit) : unit = ()\nlet cleanerCount () : int = 0\nlet cleanerCap () : int = 0\n"
+        let source = userPrelude + File.ReadAllText(filePath)
+
+        // Write modified source to temp file so FCS can read it
+        let tmpUserPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(filePath))
+        File.WriteAllText(tmpUserPath, source)
 
         // Get project options for the script file
         let projOptions, diagnostics =
             checker.GetProjectOptionsFromScript(
-                filePath,
+                tmpUserPath,
                 SourceText.ofString source,
                 assumeDotNetFramework=false,
                 useSdkRefs=true)
@@ -77,6 +610,10 @@ let main argv =
         else
 
         let gen = NameGen()
+
+        // Compile the runtime library
+        let runtimeFuncs = compileRuntime checker gen
+        eprintfn "Runtime: %d functions compiled" runtimeFuncs.Length
 
         match results.AssemblyContents.ImplementationFiles with
         | [] ->
@@ -117,7 +654,7 @@ let main argv =
                 printfn ""
 
                 // Compile and run via multi-function pipeline
-                let compiled = Fsc.Compiler.compileModule Fsc.Asm.X64Backend.x64Backend linear
+                let compiled = Fsc.Compiler.compileModule Fsc.Asm.X64Backend.x64Backend runtimeFuncs linear
                 printfn "=== x64: %s === (%d bytes, %d functions)" m.Name compiled.Code.Length compiled.FuncTable.Length
                 // Print hex dump
                 for i in 0 .. compiled.Code.Length - 1 do
@@ -131,4 +668,9 @@ let main argv =
                 let result = Fsc.Runner.runModule compiled
                 printfn "Result: %d" result
                 printfn ""
+            try File.Delete(tmpUserPath) with _ -> ()
             0
+
+[<EntryPoint>]
+let main (argv: string[]) =
+    mainImpl argv

@@ -17,20 +17,39 @@ type StackMapEntry = {
 let mutable stackMapTable : StackMapEntry[] = [||]
 
 // ============================================================================
+// Per-function GC info (for caller frame scanning)
+// ============================================================================
+
+type FuncGcInfo = {
+    CodeOffset: int       // start of function in code buffer
+    CodeSize: int         // size of function code in bytes
+    PointerSlots: int[]   // RBP-relative offsets of all pointer stack slots
+}
+
+let mutable funcGcInfoTable : FuncGcInfo[] = [||]
+let mutable codeBaseAddr : int64 = 0L
+
+// ============================================================================
 // Cheney copying collector
 // ============================================================================
 
+let mutable gcCount = 0
+
 /// Managed Cheney collect — called from .NET when JIT triggers GC
 /// stackMapId: identifies the safepoint (index into stackMapTable)
-/// stackBottom: RSP value at the safepoint
+/// rbpVal: RBP value of the current function frame
 /// Returns bytes survived
-let managedCheneyCollect (stackMapId: int64) (stackBottom: int64) : int64 =
+let managedCheneyCollect (stackMapId: int64) (rbpVal: int64) : int64 =
+    gcCount <- gcCount + 1
+    let gcNum = gcCount
     let youngFromBase = readCtx64 CtxOff.YoungFromBase
     let youngToBase = readCtx64 CtxOff.YoungToBase
     let youngSize = readCtx64 CtxOff.YoungSize
     let allocPtr = min (readCtx64 CtxOff.AllocPtr) (youngFromBase + youngSize)
 
     let mutable freePtr = youngToBase
+    let mutable copyCount = 0
+    let mutable skipCount = 0
 
     // --- Helper: copy/forward a 64-bit pointer ---
     let copyOrForward (ptr: int64) : int64 =
@@ -44,7 +63,21 @@ let managedCheneyCollect (stackMapId: int64) (stackBottom: int64) : int64 =
                 // Already forwarded — read new pointer from offset 8
                 Marshal.ReadInt64(headerAddr + 8n)
             else
+                let kind = headerKind header
+                // Validate: kind must be 0-5 for a real object header
+                if kind > 5 then
+                    skipCount <- skipCount + 1
+                    ptr  // not a valid object, leave pointer unchanged
+                else
                 let size = objectSize header
+                if size <= 0 || size > 65536 then
+                    skipCount <- skipCount + 1
+                    ptr  // don't copy bad objects
+                elif freePtr + int64 size > youngToBase + youngSize then
+                    skipCount <- skipCount + 1
+                    ptr  // don't copy, to-space is full
+                else
+                copyCount <- copyCount + 1
                 let newAddr = freePtr
                 // Copy object bytes
                 for i in 0 .. size - 1 do
@@ -58,24 +91,49 @@ let managedCheneyCollect (stackMapId: int64) (stackBottom: int64) : int64 =
                 Marshal.WriteInt64(headerAddr + 8n, newAddr)
                 newAddr
 
-    // --- Phase 1: Scan stack roots via stack map ---
-    // Walk the RBP chain, looking up return addresses in the stack map table
-    // For each frame, forward pointer values in the recorded slots
+    // --- Phase 1: Scan stack roots via stack maps ---
+    // Scan the current frame (identified by stackMapId) using precise safepoint
+    // stack maps, then walk the RBP chain to scan caller frames.
     let smId = int stackMapId
-    if smId >= 0 && smId < stackMapTable.Length then
-        let entry = stackMapTable.[smId]
-        // The stackBottom is RSP at the safepoint. RBP is at [RSP] or nearby.
-        // For now, use the frame slots directly relative to RBP.
-        // The caller's RBP should be accessible from the call chain.
-        // Simplified: scan the recorded frame slots relative to the entry's RBP
-        let rbpVal = stackBottom + 8L  // approximate: RSP points below RBP
+
+    let forwardSlots (frameRbp: int64) (entry: StackMapEntry) =
         for slotOffset in entry.FrameSlots do
-            let slotAddr = nativeint (rbpVal + int64 slotOffset)
+            let slotAddr = nativeint (frameRbp + int64 slotOffset)
             let slotVal = Marshal.ReadInt64(slotAddr)
             if slotVal <> 0L && slotVal >= youngFromBase && slotVal < allocPtr then
                 let newVal = copyOrForward slotVal
                 if newVal <> slotVal then
                     Marshal.WriteInt64(slotAddr, newVal)
+
+    // Scan current frame using precise safepoint stack map
+    if smId >= 0 && smId < stackMapTable.Length then
+        forwardSlots rbpVal stackMapTable.[smId]
+
+    // Walk caller frames via RBP chain with precise per-function pointer slots
+    let findFuncInfo (retAddr: int64) =
+        if codeBaseAddr = 0L then None
+        else
+            let offset = int (retAddr - codeBaseAddr)
+            funcGcInfoTable |> Array.tryFind (fun f ->
+                offset >= f.CodeOffset && offset < f.CodeOffset + f.CodeSize)
+
+    let mutable retAddr = Marshal.ReadInt64(nativeint rbpVal + 8n)  // ret addr into caller
+    let mutable rbp = Marshal.ReadInt64(nativeint rbpVal)           // caller's RBP
+    let mutable depth = 0
+    while rbp <> 0L && depth < 256 do
+        match findFuncInfo retAddr with
+        | Some funcInfo ->
+            for slotOffset in funcInfo.PointerSlots do
+                let slotAddr = nativeint (rbp + int64 slotOffset)
+                let slotVal = Marshal.ReadInt64(slotAddr)
+                if slotVal <> 0L && slotVal >= youngFromBase && slotVal < allocPtr then
+                    let newVal = copyOrForward slotVal
+                    if newVal <> slotVal then
+                        Marshal.WriteInt64(slotAddr, newVal)
+        | None -> ()
+        retAddr <- Marshal.ReadInt64(nativeint rbp + 8n)
+        rbp <- Marshal.ReadInt64(nativeint rbp)
+        depth <- depth + 1
 
     // --- Phase 2: Cheney scan (process to-space) ---
     let mutable scanPtr = youngToBase
@@ -121,7 +179,7 @@ let managedCheneyCollect (stackMapId: int64) (stackBottom: int64) : int64 =
     writeCtx64 CtxOff.AllocEnd (youngToBase + youngSize)
 
     let survived = freePtr - youngToBase
-    eprintfn "[GC] collected: survived=%d freed=%d" survived (youngSize - survived)
+    eprintfn "[GC#%d] collected: survived=%d freed=%d copied=%d skipped=%d" gcNum survived (youngSize - survived) copyCount skipCount
     survived
 
 // ============================================================================

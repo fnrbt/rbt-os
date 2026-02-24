@@ -143,7 +143,14 @@ let private collectCapturedMutables (mutVars: Set<string>) (expr: L.Expr) : Set<
             walk b
             c |> Option.iter (fun (_, _, cb) -> walk cb)
             f |> Option.iter walk
-        | L.ObjectExpr(_, bc, ovs) -> walk bc; ovs |> List.iter (fun (_, _, b) -> walk b)
+        | L.ObjectExpr(_, bc, ovs) ->
+            // ObjectExpr overrides are closures that capture from outer scope
+            for (_, ps, b) in ovs do
+                let paramNames = ps |> List.map fst |> Set.ofList
+                let free = Set.difference (freeVars b) paramNames
+                for v in Set.intersect free mutVars do
+                    result.Add(v) |> ignore
+            walk bc; ovs |> List.iter (fun (_, _, b) -> walk b)
         | L.LetType(_, _, b) -> walk b
         | _ -> ()
     walk expr
@@ -210,6 +217,62 @@ let rec private preBoxMutables (toBox: Set<string>) (e: L.Expr) : L.Expr =
     | _ -> e  // Lit, Var (not in toBox), Null, Continue, Rethrow, DefaultValue, EnvGet
 
 // ============================================================================
+// Method slot collection for interface dispatch
+// ============================================================================
+
+/// Scan expression tree to collect method names from ObjectExpr overrides and
+/// instance Call sites. Returns a set of unique method names.
+let rec private collectMethodNames (expr: L.Expr) (acc: Set<string>) : Set<string> =
+    match expr with
+    | L.ObjectExpr(_, baseCall, overrides) ->
+        let acc = collectMethodNames baseCall acc
+        overrides |> List.fold (fun a (name, _, body) ->
+            collectMethodNames body (Set.add name a)) acc
+    | L.Call(Some target, name, _, _, args) ->
+        let acc = Set.add name acc
+        let acc = collectMethodNames target acc
+        args |> List.fold (fun a arg -> collectMethodNames arg a) acc
+    | L.Lit _ | L.Null _ | L.Continue _ | L.Rethrow | L.DefaultValue _ | L.EnvGet _ -> acc
+    | L.Var _ -> acc
+    | L.Let(_, _, value, body) -> collectMethodNames body (collectMethodNames value acc)
+    | L.Set(_, value) -> collectMethodNames value acc
+    | L.LetRec(bindings, body) ->
+        let acc = bindings |> List.fold (fun a (_, _, _, b) -> collectMethodNames b a) acc
+        collectMethodNames body acc
+    | L.Lambda(_, _, body) -> collectMethodNames body acc
+    | L.Seq(a, b) -> collectMethodNames b (collectMethodNames a acc)
+    | L.If(c, t, e) -> collectMethodNames e (collectMethodNames t (collectMethodNames c acc))
+    | L.Block body | L.Loop body -> collectMethodNames body acc
+    | L.Break(_, vs) | L.Return vs -> vs |> List.fold (fun a v -> collectMethodNames v a) acc
+    | L.Op(_, args) | L.Builtin(_, args) | L.NewArray(_, args) | L.NewObj(_, args) ->
+        args |> List.fold (fun a arg -> collectMethodNames arg a) acc
+    | L.Call(None, _, _, _, args) ->
+        args |> List.fold (fun a arg -> collectMethodNames arg a) acc
+    | L.Apply(f, arg) -> collectMethodNames arg (collectMethodNames f acc)
+    | L.Alloc(_, _, fields) -> fields |> List.fold (fun a f -> collectMethodNames f a) acc
+    | L.Field(e, _) | L.Tag e | L.Throw e | L.AddressOf e
+    | L.TypeTest(e, _) | L.Upcast(e, _) | L.Downcast(e, _)
+    | L.NewDelegate(_, e) | L.LoadBox e | L.AllocBox e -> collectMethodNames e acc
+    | L.TagTest(e, _) -> collectMethodNames e acc
+    | L.FieldSet(e, _, v) | L.ArrayGet(e, v) | L.AddressSet(e, v) | L.StoreBox(e, v) ->
+        collectMethodNames v (collectMethodNames e acc)
+    | L.ArraySet(a, i, v) ->
+        collectMethodNames v (collectMethodNames i (collectMethodNames a acc))
+    | L.Try(body, catch, fb) ->
+        let acc = collectMethodNames body acc
+        let acc = match catch with Some(_, _, b) -> collectMethodNames b acc | None -> acc
+        fb |> Option.map (fun f -> collectMethodNames f acc) |> Option.defaultValue acc
+    | L.ILFieldGet(e, _, _) -> e |> Option.map (fun e -> collectMethodNames e acc) |> Option.defaultValue acc
+    | L.ILFieldSet(e, _, _, v) ->
+        let acc = e |> Option.map (fun e -> collectMethodNames e acc) |> Option.defaultValue acc
+        collectMethodNames v acc
+    | L.LetType(_, _, body) -> collectMethodNames body acc
+    | L.MakeClosure(_, env) -> env |> List.fold (fun a e -> collectMethodNames e a) acc
+    | L.ClosureCall(closure, args) ->
+        let acc = collectMethodNames closure acc
+        args |> List.fold (fun a arg -> collectMethodNames arg a) acc
+
+// ============================================================================
 // Closure conversion
 // ============================================================================
 
@@ -224,11 +287,13 @@ type private ConvertState = {
     LetRecNames: System.Collections.Generic.HashSet<string>
     /// Whether any LetRec group was lambda-lifted in this pass
     mutable DidLetRecLift: bool
+    /// Method name → slot index for interface dispatch
+    MethodSlots: Map<string, int>
 }
 
 let private freshName (state: ConvertState) (prefix: string) =
     state.Counter <- state.Counter + 1
-    sprintf "%s_%d" prefix state.Counter
+    sprintf "$%s_%d" prefix state.Counter
 
 /// Convert a single expression, replacing lambdas and applies
 let rec private convertExpr (state: ConvertState) (bound: Set<string>) (expr: L.Expr) : L.Expr =
@@ -248,7 +313,7 @@ let rec private convertExpr (state: ConvertState) (bound: Set<string>) (expr: L.
         // Build the lifted function's body, replacing captured vars with EnvGet
         let funcName = freshName state "closure"
 
-        let envParam = "__env"
+        let envParam = "$env"
         let bodyWithEnvAccess =
             captured |> List.mapi (fun i v -> (v, i))
             |> List.fold (fun acc (v, i) ->
@@ -391,6 +456,17 @@ let rec private convertExpr (state: ConvertState) (bound: Set<string>) (expr: L.
     | L.Return vs -> L.Return(vs |> List.map (convertExpr state bound))
     | L.Op(op, args) -> L.Op(op, args |> List.map (convertExpr state bound))
 
+    | L.Call(Some target, name, _, _, args) when state.MethodSlots.ContainsKey(name) ->
+        // Interface dispatch: load closure from object slot, call with obj as "this"
+        let slotIdx = state.MethodSlots.[name]
+        let target' = convertExpr state bound target
+        let args' = args |> List.map (convertExpr state bound)
+        let objVar = freshName state "obj"
+        let closureVar = freshName state "meth"
+        L.Let(objVar, TUnknown, target',
+            L.Let(closureVar, TUnknown, L.Field(L.Var(objVar, TUnknown), slotIdx),
+                L.ClosureCall(L.Var(closureVar, TUnknown), L.Var(objVar, TUnknown) :: args')))
+
     | L.Call(target, name, typeArgs, returnTy, args) ->
         // If this calls a closure-converted function, convert to ClosureCall
         if target.IsNone && state.ClosureNames.Contains(name) then
@@ -429,11 +505,85 @@ let rec private convertExpr (state: ConvertState) (bound: Set<string>) (expr: L.
     | L.AddressOf e -> L.AddressOf(convertExpr state bound e)
     | L.AddressSet(e, v) -> L.AddressSet(convertExpr state bound e, convertExpr state bound v)
     | L.NewDelegate(ty, e) -> L.NewDelegate(ty, convertExpr state bound e)
-    | L.ObjectExpr(baseTy, baseCall, overrides) ->
-        let overrides' = overrides |> List.map (fun (n, ps, b) ->
-            let paramBound = ps |> List.map fst |> Set.ofList
-            (n, ps, convertExpr state (Set.union bound paramBound) b))
-        L.ObjectExpr(baseTy, convertExpr state bound baseCall, overrides')
+    | L.ObjectExpr(_baseTy, baseCall, overrides) ->
+        // Compile object expression as a record of closures.
+        // Each override becomes a lifted function + MakeClosure, assembled into Alloc(Product).
+
+        // Evaluate base call for side effects (typically unit for interfaces)
+        let baseCall' = convertExpr state bound baseCall
+
+        // Determine total slot count from global method slots
+        let totalSlots =
+            if Map.isEmpty state.MethodSlots then 0
+            else (state.MethodSlots |> Map.toSeq |> Seq.map snd |> Seq.max) + 1
+
+        // Build a closure for each override, mirroring the Lambda lifting pattern
+        let slotClosures = System.Collections.Generic.Dictionary<int, L.Expr>()
+        let mutable closureBindings = []
+
+        for (name, parms, body) in overrides do
+            // Convert the body with params bound
+            let paramBound = parms |> List.map fst |> Set.ofList
+            let convertedBody = convertExpr state (Set.union bound paramBound) body
+
+            // Compute free variables (same pattern as Lambda case)
+            let bodyFree = Set.difference (freeVars convertedBody) paramBound
+            let captured = Set.intersect bodyFree bound |> Set.toList
+
+            // Generate lifted function
+            let funcName = freshName state "objmethod"
+            let envParam = "$env"
+
+            // Build body with env-access for captured variables
+            let bodyWithEnvAccess =
+                captured |> List.mapi (fun i v -> (v, i))
+                |> List.fold (fun acc (v, i) ->
+                    let access =
+                        if Set.contains v state.ModifiedVars then
+                            L.LoadBox(L.EnvGet i)
+                        else
+                            L.EnvGet i
+                    L.Let(v, TUnknown, access, acc)
+                ) convertedBody
+
+            // Lifted function params: $env + override params (which include "this" from FCS)
+            let liftedParams = (envParam, TUnknown) :: parms
+            state.LiftedFuncs <- (funcName, liftedParams, TUnknown, bodyWithEnvAccess) :: state.LiftedFuncs
+
+            // Build environment captures
+            let envExprs = captured |> List.map (fun v ->
+                if Set.contains v state.ModifiedVars then
+                    L.AllocBox(L.Var(v, TUnknown))
+                else
+                    L.Var(v, TUnknown))
+
+            let closureExpr = L.MakeClosure(funcName, envExprs)
+            let closureVar = freshName state "ovclosure"
+            closureBindings <- (closureVar, closureExpr) :: closureBindings
+
+            // Place closure in the appropriate slot
+            match Map.tryFind name state.MethodSlots with
+            | Some idx -> slotClosures.[idx] <- L.Var(closureVar, TUnknown)
+            | None -> ()
+
+        // Build slot array: closure for implemented slots, LUnit for unused
+        let slotExprs =
+            [ for i in 0 .. totalSlots - 1 ->
+                if slotClosures.ContainsKey(i) then slotClosures.[i]
+                else L.Lit L.LUnit ]
+
+        // Assemble: evaluate base call, bind closures, allocate product
+        let objTypeName = freshName state "ObjType"
+        let allocExpr = L.Alloc(objTypeName, 0, slotExprs)
+
+        // Wrap in Let bindings for closures (in reverse order so first-declared is outermost)
+        let result =
+            closureBindings |> List.fold (fun acc (varName, closureExpr) ->
+                L.Let(varName, TUnknown, closureExpr, acc)
+            ) allocExpr
+
+        // Sequence base call (for side effects) before the object allocation
+        L.Seq(baseCall', result)
 
     | L.LetType(name, layout, body) ->
         L.LetType(name, layout, convertExpr state bound body)
@@ -457,6 +607,12 @@ let convert (expr: L.Expr) : L.Expr =
     let capturedMuts = collectCapturedMutables mutVars expr
     let preBoxed = if Set.isEmpty capturedMuts then expr else preBoxMutables capturedMuts expr
 
+    // Collect method names from ObjectExpr overrides and instance Call sites
+    let methodNames = collectMethodNames preBoxed Set.empty
+    let methodSlots =
+        methodNames |> Set.toList |> List.sort
+        |> List.mapi (fun i n -> n, i) |> Map.ofList
+
     let mutable result = preBoxed
     let mutable counter = 0
     let mutable keepGoing = true
@@ -468,6 +624,7 @@ let convert (expr: L.Expr) : L.Expr =
             ClosureNames = System.Collections.Generic.HashSet<string>()
             LetRecNames = System.Collections.Generic.HashSet<string>()
             DidLetRecLift = false
+            MethodSlots = methodSlots
         }
         let converted = convertExpr state Set.empty result
         result <-

@@ -14,7 +14,7 @@ module S = Fsc.STX
 let private counter = ref 0
 let private freshName prefix =
     counter.Value <- counter.Value + 1
-    sprintf "%s_%d" prefix counter.Value
+    sprintf "$%s_%d" prefix counter.Value
 
 /// Does the expression contain control flow that prevents it from being a pure Expr?
 let rec private hasControlFlow (e: L.Expr) : bool =
@@ -277,7 +277,7 @@ let rec exprOf (e: L.Expr) : S.Stmt list * S.Expr =
         let stmts, e' = exprOf e
         stmts, e'
 
-    | L.ObjectExpr _ -> [], S.ELit LIR.LUnit
+    | L.ObjectExpr _ -> failwith "ObjectExpr should have been lowered in ClosureConvert"
 
     // Control-flow expressions that ended up in value position:
     // Wrap in a tmp var via convertTerm + replaceHalt

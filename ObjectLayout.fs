@@ -39,16 +39,17 @@ let headerGcBits (h: int64) : int = int ((h >>> 32) &&& 0xFFL)
 let headerTypeId (h: int64) : int = int ((h >>> 40) &&& 0xFFFFL)
 
 /// Object size in bytes (always 8-byte aligned)
+/// Minimum 16 bytes so the GC can store a forwarding pointer at offset 8
 let objectSize (header: int64) : int =
     let kind = headerKind header
     let slotCount = headerSlotCount header
     if kind = ObjKind.String then
         // header(8) + length(8) + align8(byte count)
         // For strings, slotCount = byte length
-        8 + 8 + ((slotCount + 7) &&& ~~~7)
+        max 16 (8 + 8 + ((slotCount + 7) &&& ~~~7))
     else
-        // header(8) + slotCount * 8
-        8 + slotCount * 8
+        // header(8) + slotCount * 8, minimum 16 for forwarding pointer
+        max 16 (8 + slotCount * 8)
 
 // ============================================================================
 // Pointer type classification

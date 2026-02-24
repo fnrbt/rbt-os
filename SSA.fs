@@ -136,7 +136,7 @@ let constructSSA (cfg: CfgGraph) (domInfo: DomInfo) : Map<BlockId, SSABlock> =
     let mutable counter = 0
     let freshName (v: string) =
         counter <- counter + 1
-        sprintf "%s_%d" v counter
+        sprintf "$%s_%d" v counter
 
     let mutable stacks : Map<string, string list> = Map.empty
 

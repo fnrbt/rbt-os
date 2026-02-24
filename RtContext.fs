@@ -29,7 +29,15 @@ module CtxOff =
     let ExnValue = 136       // [136:8]
     let BuiltinTableBase = 144 // [144:8] builtin function pointer table
     let BuiltinTableCount = 152 // [152:8]
-    let ContextSize = 160
+    let GcActive = 160       // [160:8] re-entrant GC guard
+    let GcFreePtr = 168      // [168:8] GC working state: to-space free pointer
+    let FuncGcInfoBase = 176 // [176:8] pointer to native func GC info array
+    let FuncGcInfoCount = 184// [184:8] number of func GC info entries
+    let CodeBaseAddr = 192   // [192:8] base address of executable code buffer
+    let CleanerTableBase = 200  // [200:8] pointer to native (obj, callback) pair array
+    let CleanerTableCount = 208 // [208:8] current number of entries
+    let CleanerTableCap = 216   // [216:8] max capacity
+    let ContextSize = 224
 
 // ============================================================================
 // Global pinned context buffer

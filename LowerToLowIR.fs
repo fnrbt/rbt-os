@@ -457,7 +457,7 @@ let rec private isEffectiveReturn (r: Low.VReg) (e: Low.Expr) : bool =
 /// Replace self-recursive tail calls with parameter updates + Goto
 /// Pattern: LetCall(r, None, self, ..., args, <effective return of r>) → update params, Goto entry
 let private optimizeTCO (funcName: string) (paramVregs: Low.VReg list) (nextVreg: ref<int>) (body: Low.Expr) : Low.Expr =
-    let tcoLabel = sprintf "__tco_%s" funcName
+    let tcoLabel = sprintf "$tco_%s" funcName
     let fresh() = let v = !nextVreg in nextVreg := v + 1; v
     let mutable hasTCO = false
 
