@@ -74,11 +74,12 @@ let structLayouts = Dictionary<string, Map<string, StructFieldInfo>>()
 
 let private fieldWidthFromFCS (ty: FSharpType) =
     if ty.HasTypeDefinition then
-        match safeFullName ty.TypeDefinition with
-        | "System.Byte" | "System.SByte" -> 1
-        | "System.Int16" | "System.UInt16" -> 2
-        | "System.Int32" | "System.UInt32" -> 4
-        | "System.Int64" | "System.UInt64" | "System.IntPtr" -> 8
+        let fn = safeFullName ty.TypeDefinition
+        match fn with
+        | "System.Byte" | "System.SByte" | "byte" | "sbyte" -> 1
+        | "System.Int16" | "System.UInt16" | "int16" | "uint16" -> 2
+        | "System.Int32" | "System.UInt32" | "int" | "uint32" -> 4
+        | "System.Int64" | "System.UInt64" | "System.IntPtr" | "int64" | "uint64" -> 8
         | _ -> 8
     else 8
 
