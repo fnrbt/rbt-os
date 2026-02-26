@@ -94,17 +94,77 @@ let rec listRange lo hi acc =
     else listRange lo (hi - 1) (hi :: acc)
 
 // ============================================================================
+// Compiler intrinsic attribute — marks functions for inline codegen
+// ============================================================================
+
+type CompilerIntrinsicAttribute(name: string) =
+    inherit System.Attribute()
+
+// ============================================================================
 // Memory intrinsics — bodies are placeholders, replaced by compiler
 // ============================================================================
 
+[<CompilerIntrinsic("ptr_read64")>]
 let ptrRead64 (addr: int) : int = 0
+[<CompilerIntrinsic("ptr_write64")>]
 let ptrWrite64 (addr: int) (value: int) : unit = ()
+[<CompilerIntrinsic("ptr_read8")>]
 let ptrRead8 (addr: int) : int = 0
+[<CompilerIntrinsic("ptr_write8")>]
 let ptrWrite8 (addr: int) (value: int) : unit = ()
+[<CompilerIntrinsic("ptr_read16")>]
+let ptrRead16 (addr: int) : int = 0
+[<CompilerIntrinsic("ptr_write16")>]
+let ptrWrite16 (addr: int) (value: int) : unit = ()
+[<CompilerIntrinsic("ptr_read32")>]
+let ptrRead32 (addr: int) : int = 0
+[<CompilerIntrinsic("ptr_write32")>]
+let ptrWrite32 (addr: int) (value: int) : unit = ()
+[<CompilerIntrinsic("port_in8")>]
+let portIn8 (port: int) : int = 0
+[<CompilerIntrinsic("port_out8")>]
+let portOut8 (port: int) (value: int) : unit = ()
+[<CompilerIntrinsic("port_in16")>]
+let portIn16 (port: int) : int = 0
+[<CompilerIntrinsic("port_out16")>]
+let portOut16 (port: int) (value: int) : unit = ()
+[<CompilerIntrinsic("port_in32")>]
+let portIn32 (port: int) : int = 0
+[<CompilerIntrinsic("port_out32")>]
+let portOut32 (port: int) (value: int) : unit = ()
+[<CompilerIntrinsic("cpu_hlt")>]
+let cpuHlt () : unit = ()
+[<CompilerIntrinsic("cpu_sti")>]
+let cpuSti () : unit = ()
+[<CompilerIntrinsic("cpu_cli")>]
+let cpuCli () : unit = ()
+[<CompilerIntrinsic("cpu_pause")>]
+let cpuPause () : unit = ()
+[<CompilerIntrinsic("cpu_mfence")>]
+let cpuMfence () : unit = ()
+[<CompilerIntrinsic("obj_addr")>]
+let objAddr (x: int) : int = 0
+[<CompilerIntrinsic("ctx_read64")>]
 let ctxRead64 (offset: int) : int = 0
+[<CompilerIntrinsic("ctx_write64")>]
 let ctxWrite64 (offset: int) (value: int) : unit = ()
+[<CompilerIntrinsic("reload_alloc_ptr")>]
 let reloadAllocPtr () : unit = ()
+[<CompilerIntrinsic("call_closure0")>]
 let callClosure0 (closurePtr: int) : int = 0
+[<CompilerIntrinsic("cpu_rdtsc")>]
+let cpuRdtsc () : int = 0
+[<CompilerIntrinsic("cpu_lidt")>]
+let cpuLidt (addr: int) : unit = ()
+[<CompilerIntrinsic("process_switch")>]
+let processSwitch (saveArea: int) (loadArea: int) (newCtx: int) : unit = ()
+[<CompilerIntrinsic("ctx_self_addr")>]
+let ctxSelfAddr () : int = 0
+[<CompilerIntrinsic("cpu_read_cs")>]
+let cpuReadCS () : int = 0
+
+[<CompilerIntrinsic("struct_at")>]
+let structAt<'T> (addr: int) : 'T = Unchecked.defaultof<'T>
 
 // ============================================================================
 // Context offsets (must match RtContext.CtxOff)
@@ -552,8 +612,280 @@ let private compileRuntime (checker: FSharpChecker) (gen: NameGen) : Fsc.Compile
     finally
         try File.Delete(tmpPath) with _ -> ()
 
+// ============================================================================
+// User-visible prelude — prepended to user source for FCS type checking
+// ============================================================================
+
+let private userPrelude = """
+type CompilerIntrinsicAttribute(name: string) =
+    inherit System.Attribute()
+let registerCleaner (_obj: 'a) (_callback: unit -> unit) : unit = ()
+let cleanerCount () : int = 0
+let cleanerCap () : int = 0
+[<CompilerIntrinsic("obj_addr")>]
+let objAddr (_x: 'a) : int = 0
+[<CompilerIntrinsic("ptr_read64")>]
+let ptrRead64 (addr: int) : int = 0
+[<CompilerIntrinsic("ptr_write64")>]
+let ptrWrite64 (addr: int) (value: int) : unit = ()
+[<CompilerIntrinsic("ptr_read8")>]
+let ptrRead8 (addr: int) : int = 0
+[<CompilerIntrinsic("ptr_write8")>]
+let ptrWrite8 (addr: int) (value: int) : unit = ()
+[<CompilerIntrinsic("ptr_read16")>]
+let ptrRead16 (addr: int) : int = 0
+[<CompilerIntrinsic("ptr_write16")>]
+let ptrWrite16 (addr: int) (value: int) : unit = ()
+[<CompilerIntrinsic("ptr_read32")>]
+let ptrRead32 (addr: int) : int = 0
+[<CompilerIntrinsic("ptr_write32")>]
+let ptrWrite32 (addr: int) (value: int) : unit = ()
+[<CompilerIntrinsic("port_in8")>]
+let portIn8 (port: int) : int = 0
+[<CompilerIntrinsic("port_out8")>]
+let portOut8 (port: int) (value: int) : unit = ()
+[<CompilerIntrinsic("port_in16")>]
+let portIn16 (port: int) : int = 0
+[<CompilerIntrinsic("port_out16")>]
+let portOut16 (port: int) (value: int) : unit = ()
+[<CompilerIntrinsic("port_in32")>]
+let portIn32 (port: int) : int = 0
+[<CompilerIntrinsic("port_out32")>]
+let portOut32 (port: int) (value: int) : unit = ()
+[<CompilerIntrinsic("cpu_hlt")>]
+let cpuHlt () : unit = ()
+[<CompilerIntrinsic("cpu_sti")>]
+let cpuSti () : unit = ()
+[<CompilerIntrinsic("cpu_cli")>]
+let cpuCli () : unit = ()
+[<CompilerIntrinsic("cpu_pause")>]
+let cpuPause () : unit = ()
+[<CompilerIntrinsic("cpu_mfence")>]
+let cpuMfence () : unit = ()
+[<CompilerIntrinsic("cpu_rdtsc")>]
+let cpuRdtsc () : int = 0
+[<CompilerIntrinsic("cpu_lidt")>]
+let cpuLidt (addr: int) : unit = ()
+[<CompilerIntrinsic("process_switch")>]
+let processSwitch (saveArea: int) (loadArea: int) (newCtx: int) : unit = ()
+[<CompilerIntrinsic("ctx_self_addr")>]
+let ctxSelfAddr () : int = 0
+[<CompilerIntrinsic("ctx_read64")>]
+let ctxRead64 (offset: int) : int = 0
+[<CompilerIntrinsic("ctx_write64")>]
+let ctxWrite64 (offset: int) (value: int) : unit = ()
+[<CompilerIntrinsic("reload_alloc_ptr")>]
+let reloadAllocPtr () : unit = ()
+[<CompilerIntrinsic("call_closure0")>]
+let callClosure0 (closurePtr: int) : int = 0
+[<CompilerIntrinsic("cpu_read_cs")>]
+let cpuReadCS () : int = 0
+[<CompilerIntrinsic("struct_at")>]
+let structAt<'T> (addr: int) : 'T = Unchecked.defaultof<'T>
+"""
+
+let private emitBin (argv: string[]) =
+    // --emit-bin <output.bin> <input.fsx>
+    if argv.Length < 3 then
+        eprintfn "Usage: fsc --emit-bin <output.bin> <input.fsx>"
+        1
+    else
+    let outPath = argv.[1]
+    let filePath = Path.GetFullPath(argv.[2])
+    if not (File.Exists filePath) then
+        eprintfn "Error: File not found: %s" filePath
+        1
+    else
+
+    let checker = FSharpChecker.Create(keepAssemblyContents=true)
+    let userPrelude = userPrelude
+    let source = userPrelude + File.ReadAllText(filePath)
+    let tmpUserPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(filePath))
+    File.WriteAllText(tmpUserPath, source)
+
+    let projOptions, _ =
+        checker.GetProjectOptionsFromScript(
+            tmpUserPath, SourceText.ofString source,
+            assumeDotNetFramework=false, useSdkRefs=true)
+        |> Async.RunSynchronously
+    let projOptions =
+        match findFSharpCore() with
+        | Some fscorePath ->
+            let hasRef = projOptions.OtherOptions |> Array.exists (fun o -> o.Contains("FSharp.Core.dll"))
+            if hasRef then projOptions
+            else { projOptions with OtherOptions = Array.append projOptions.OtherOptions [| "-r:" + fscorePath |] }
+        | None -> projOptions
+
+    let results = checker.ParseAndCheckProject(projOptions) |> Async.RunSynchronously
+    let hasErrors = results.Diagnostics |> Array.exists (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
+    if hasErrors then
+        for d in results.Diagnostics do
+            if d.Severity = FSharpDiagnosticSeverity.Error then
+                eprintfn "%s" (d.ToString())
+        eprintfn "Compilation failed."
+        1
+    else
+
+    let gen = NameGen()
+    let runtimeFuncs = compileRuntime checker gen
+    eprintfn "Runtime: %d functions compiled" runtimeFuncs.Length
+
+    match results.AssemblyContents.ImplementationFiles with
+    | [] -> eprintfn "No implementation files found."; 1
+    | file :: _ ->
+        let linear = lowerThroughPipeline gen file
+        let compiled = Fsc.Compiler.compileModule Fsc.Asm.X64Backend.x64Backend runtimeFuncs linear
+
+        // Write raw code bytes
+        File.WriteAllBytes(outPath, compiled.Code)
+        eprintfn "Wrote %d bytes to %s" compiled.Code.Length outPath
+
+        // Write function table metadata alongside
+        let metaPath = outPath + ".meta"
+        use w = new StreamWriter(metaPath)
+        w.WriteLine(sprintf "code_size=%d" compiled.Code.Length)
+        w.WriteLine(sprintf "func_count=%d" compiled.FuncTable.Length)
+        for (name, offset) in compiled.FuncTable do
+            w.WriteLine(sprintf "func=%s:%d" name offset)
+        eprintfn "Wrote metadata to %s" metaPath
+
+        try File.Delete(tmpUserPath) with _ -> ()
+        0
+
+let private emitUefi (argv: string[]) =
+    // --emit-uefi <output.img> <input.fsx>
+    if argv.Length < 3 then
+        eprintfn "Usage: fsc --emit-uefi <output.img> <input.fsx>"
+        1
+    else
+    let outPath = argv.[1]
+    let filePath = Path.GetFullPath(argv.[2])
+    if not (File.Exists filePath) then
+        eprintfn "Error: File not found: %s" filePath
+        1
+    else
+
+    let checker = FSharpChecker.Create(keepAssemblyContents=true)
+    let userPrelude = userPrelude
+    let source = userPrelude + File.ReadAllText(filePath)
+    let tmpUserPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(filePath))
+    File.WriteAllText(tmpUserPath, source)
+
+    let projOptions, _ =
+        checker.GetProjectOptionsFromScript(
+            tmpUserPath, SourceText.ofString source,
+            assumeDotNetFramework=false, useSdkRefs=true)
+        |> Async.RunSynchronously
+    let projOptions =
+        match findFSharpCore() with
+        | Some fscorePath ->
+            let hasRef = projOptions.OtherOptions |> Array.exists (fun o -> o.Contains("FSharp.Core.dll"))
+            if hasRef then projOptions
+            else { projOptions with OtherOptions = Array.append projOptions.OtherOptions [| "-r:" + fscorePath |] }
+        | None -> projOptions
+
+    let results = checker.ParseAndCheckProject(projOptions) |> Async.RunSynchronously
+    let hasErrors = results.Diagnostics |> Array.exists (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
+    if hasErrors then
+        for d in results.Diagnostics do
+            if d.Severity = FSharpDiagnosticSeverity.Error then
+                eprintfn "%s" (d.ToString())
+        eprintfn "Compilation failed."
+        1
+    else
+
+    let gen = NameGen()
+    let runtimeFuncs = compileRuntime checker gen
+    eprintfn "Runtime: %d functions compiled" runtimeFuncs.Length
+
+    match results.AssemblyContents.ImplementationFiles with
+    | [] -> eprintfn "No implementation files found."; 1
+    | file :: _ ->
+        let linear = lowerThroughPipeline gen file
+        let compiled = Fsc.Compiler.compileModule Fsc.Asm.X64Backend.x64Backend runtimeFuncs linear
+        eprintfn "Compiled %d bytes of x86-64 code (%d functions)" compiled.Code.Length compiled.FuncTable.Length
+
+        // Build bootable UEFI disk image
+        let diskImage = Fsc.BootImage.buildBootableImage compiled.Code compiled.FuncTable
+        File.WriteAllBytes(outPath, diskImage)
+        eprintfn "Wrote %d byte UEFI disk image to %s" diskImage.Length outPath
+
+        try File.Delete(tmpUserPath) with _ -> ()
+        0
+
+let private emitPE (argv: string[]) =
+    // --emit-pe <output.efi> <input.fsx>
+    if argv.Length < 3 then
+        eprintfn "Usage: fsc --emit-pe <output.efi> <input.fsx>"
+        1
+    else
+    let outPath = argv.[1]
+    let filePath = Path.GetFullPath(argv.[2])
+    if not (File.Exists filePath) then
+        eprintfn "Error: File not found: %s" filePath
+        1
+    else
+
+    let checker = FSharpChecker.Create(keepAssemblyContents=true)
+    let userPrelude = userPrelude
+    let source = userPrelude + File.ReadAllText(filePath)
+    let tmpUserPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(filePath))
+    File.WriteAllText(tmpUserPath, source)
+
+    let projOptions, _ =
+        checker.GetProjectOptionsFromScript(
+            tmpUserPath, SourceText.ofString source,
+            assumeDotNetFramework=false, useSdkRefs=true)
+        |> Async.RunSynchronously
+    let projOptions =
+        match findFSharpCore() with
+        | Some fscorePath ->
+            let hasRef = projOptions.OtherOptions |> Array.exists (fun o -> o.Contains("FSharp.Core.dll"))
+            if hasRef then projOptions
+            else { projOptions with OtherOptions = Array.append projOptions.OtherOptions [| "-r:" + fscorePath |] }
+        | None -> projOptions
+
+    let results = checker.ParseAndCheckProject(projOptions) |> Async.RunSynchronously
+    let hasErrors = results.Diagnostics |> Array.exists (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
+    if hasErrors then
+        for d in results.Diagnostics do
+            if d.Severity = FSharpDiagnosticSeverity.Error then
+                eprintfn "%s" (d.ToString())
+        eprintfn "Compilation failed."
+        1
+    else
+
+    let gen = NameGen()
+    let runtimeFuncs = compileRuntime checker gen
+    eprintfn "Runtime: %d functions compiled" runtimeFuncs.Length
+
+    match results.AssemblyContents.ImplementationFiles with
+    | [] -> eprintfn "No implementation files found."; 1
+    | file :: _ ->
+        let linear = lowerThroughPipeline gen file
+        let compiled = Fsc.Compiler.compileModule Fsc.Asm.X64Backend.x64Backend runtimeFuncs linear
+        eprintfn "Compiled %d bytes of x86-64 code (%d functions)" compiled.Code.Length compiled.FuncTable.Length
+
+        for (name, offset) in compiled.FuncTable do
+            eprintfn "  func[%s] = %d" name offset
+
+        let stub = Fsc.BootImage.generateUefiStub(compiled.FuncTable)
+        let combined = Array.append stub compiled.Code
+        let pe = Fsc.BootImage.buildPE combined
+        File.WriteAllBytes(outPath, pe)
+        eprintfn "Wrote %d byte UEFI PE to %s (stub=%d, code=%d, funcs=%d)" pe.Length outPath stub.Length compiled.Code.Length compiled.FuncTable.Length
+
+        try File.Delete(tmpUserPath) with _ -> ()
+        0
+
 let mainImpl (argv: string[]) =
-    if argv.Length < 1 then
+    if argv.Length >= 1 && argv.[0] = "--emit-pe" then
+        emitPE argv
+    elif argv.Length >= 1 && argv.[0] = "--emit-uefi" then
+        emitUefi argv
+    elif argv.Length >= 1 && argv.[0] = "--emit-bin" then
+        emitBin argv
+    elif argv.Length < 1 then
         eprintfn "Usage: fsc <file.fsx>"
         1
     else
@@ -564,7 +896,7 @@ let mainImpl (argv: string[]) =
         else
 
         let checker = FSharpChecker.Create(keepAssemblyContents=true)
-        let userPrelude = "let registerCleaner (_obj: 'a) (_callback: unit -> unit) : unit = ()\nlet cleanerCount () : int = 0\nlet cleanerCap () : int = 0\n"
+        let userPrelude = userPrelude
         let source = userPrelude + File.ReadAllText(filePath)
 
         // Write modified source to temp file so FCS can read it

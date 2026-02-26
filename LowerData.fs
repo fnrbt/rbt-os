@@ -67,6 +67,10 @@ let private lowerTypeDef (name: string) (td: H.TypeDef) : L.Layout * FieldMap =
     | H.AbbrevDef target ->
         L.Product [resolveValType target], { RecordFields = Map.empty; UnionFields = Map.empty }
 
+    | H.StructDef _ ->
+        // Struct records are not heap-allocated; field access is via ptr_read/ptr_write builtins
+        L.Product [], { RecordFields = Map.empty; UnionFields = Map.empty }
+
     | H.ClassDef _ ->
         // Classes stay as opaque references for now
         L.Product [], { RecordFields = Map.empty; UnionFields = Map.empty }

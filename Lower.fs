@@ -4,6 +4,7 @@ module Fsc.Lower
 open FSharp.Compiler.Symbols
 open Fsc.Types
 open Fsc.IR
+open System.Collections.Generic
 
 // Module alias to avoid name conflicts with IR constructors
 module P = FSharp.Compiler.Symbols.FSharpExprPatterns
@@ -64,6 +65,22 @@ let rec lowerType (t: FSharpType) : Ty =
         TGeneric(t.GenericParameter.Name)
     else
         TUnknown
+
+// ============================================================================
+// Struct layout state
+// ============================================================================
+
+let structLayouts = Dictionary<string, Map<string, StructFieldInfo>>()
+
+let private fieldWidthFromFCS (ty: FSharpType) =
+    if ty.HasTypeDefinition then
+        match safeFullName ty.TypeDefinition with
+        | "System.Byte" | "System.SByte" -> 1
+        | "System.Int16" | "System.UInt16" -> 2
+        | "System.Int32" | "System.UInt32" -> 4
+        | "System.Int64" | "System.UInt64" | "System.IntPtr" -> 8
+        | _ -> 8
+    else 8
 
 // ============================================================================
 // Helpers
@@ -348,6 +365,9 @@ let rec lowerExpr (gen: NameGen) (expr: FSharpExpr) : Expr =
 
     | P.NewRecord(ty, fields) ->
         let typeName = getTypeName ty
+        if structLayouts.ContainsKey(typeName) then
+            Lit(LInt 0L)  // struct records created via structAt, not constructors
+        else
         let fieldNames =
             if ty.HasTypeDefinition then
                 ty.TypeDefinition.FSharpFields |> Seq.map (fun f -> f.Name) |> Seq.toList
@@ -355,14 +375,26 @@ let rec lowerExpr (gen: NameGen) (expr: FSharpExpr) : Expr =
                 fields |> List.mapi (fun i _ -> sprintf "Field%d" i)
         Record(typeName, List.zip fieldNames (fields |> List.map (lowerExpr gen)))
 
-    | P.FSharpFieldGet(Some expr, _ty, field) ->
-        RecordGet(lowerExpr gen expr, field.Name)
+    | P.FSharpFieldGet(Some expr, ty, field) ->
+        let typeName = getTypeName ty
+        match structLayouts.TryGetValue(typeName) with
+        | true, fm ->
+            let info = fm.[field.Name]
+            let addr = Op(IAdd W64, [lowerExpr gen expr; Lit(LInt(int64 info.Offset))])
+            Builtin(sprintf "ptr_read%d" (info.Width * 8), [addr])
+        | _ -> RecordGet(lowerExpr gen expr, field.Name)
 
     | P.FSharpFieldGet(None, _ty, field) ->
         Var(field.Name, lowerType field.FieldType)
 
-    | P.FSharpFieldSet(Some expr, _ty, field, value) ->
-        RecordSet(lowerExpr gen expr, field.Name, lowerExpr gen value)
+    | P.FSharpFieldSet(Some expr, ty, field, value) ->
+        let typeName = getTypeName ty
+        match structLayouts.TryGetValue(typeName) with
+        | true, fm ->
+            let info = fm.[field.Name]
+            let addr = Op(IAdd W64, [lowerExpr gen expr; Lit(LInt(int64 info.Offset))])
+            Builtin(sprintf "ptr_write%d" (info.Width * 8), [addr; lowerExpr gen value])
+        | _ -> RecordSet(lowerExpr gen expr, field.Name, lowerExpr gen value)
 
     | P.FSharpFieldSet(None, _ty, field, value) ->
         Set(field.Name, lowerExpr gen value)
@@ -1096,6 +1128,22 @@ and private desugarArraySort (gen: NameGen) (arr: Expr) : Expr =
         res)))))
 
 and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FSharpMemberOrFunctionOrValue) (name: string) (loweredArgs: Expr list) (rawArgs: FSharpExpr list) (tyArgs: FSharpType list) (returnTy: Ty) : Expr =
+    // ── Check for [<CompilerIntrinsic>] attribute ──
+    let intrinsicName =
+        m.Attributes |> Seq.tryPick (fun attr ->
+            let attrName = attr.AttributeType.DisplayName
+            if attrName = "CompilerIntrinsicAttribute" || attrName = "CompilerIntrinsic" then
+                match attr.ConstructorArguments |> Seq.toList with
+                | [(_ty, (:? string as iname))] -> Some iname
+                | _ -> None
+            else None)
+    match intrinsicName with
+    | Some "struct_at" ->
+        match loweredArgs with [a] -> a | _ -> Builtin("struct_at", loweredArgs)
+    | Some builtinName ->
+        Builtin(builtinName, loweredArgs)
+    | None ->
+
     // ── Ref cell property accessors ──
     let isRefType =
         m.DeclaringEntity
@@ -1449,16 +1497,6 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
             let target = Some (lowerExpr gen objOpt.Value)
             Call(target, name, tyArgs |> List.map lowerType, returnTy, loweredArgs)
 
-    // ── Memory intrinsics (recognized by name, compiled to inline builtins) ──
-    | "ptrRead64" -> match loweredArgs with [a] -> Builtin("ptr_read64", [a]) | _ -> Builtin("ptr_read64", loweredArgs)
-    | "ptrWrite64" -> match loweredArgs with [a; v] -> Builtin("ptr_write64", [a; v]) | _ -> Builtin("ptr_write64", loweredArgs)
-    | "ptrRead8" -> match loweredArgs with [a] -> Builtin("ptr_read8", [a]) | _ -> Builtin("ptr_read8", loweredArgs)
-    | "ptrWrite8" -> match loweredArgs with [a; v] -> Builtin("ptr_write8", [a; v]) | _ -> Builtin("ptr_write8", loweredArgs)
-    | "ctxRead64" -> match loweredArgs with [o] -> Builtin("ctx_read64", [o]) | _ -> Builtin("ctx_read64", loweredArgs)
-    | "ctxWrite64" -> match loweredArgs with [o; v] -> Builtin("ctx_write64", [o; v]) | _ -> Builtin("ctx_write64", loweredArgs)
-    | "reloadAllocPtr" -> Builtin("reload_alloc_ptr", [])
-    | "callClosure0" -> match loweredArgs with [a] -> Builtin("call_closure0", [a]) | _ -> Builtin("call_closure0", loweredArgs)
-
     // ── Cleaner API (redirected to runtime function) ──
     | "registerCleaner" ->
         match loweredArgs with
@@ -1627,6 +1665,18 @@ and private lowerEntity (gen: NameGen) (entity: FSharpEntity) (subDecls: FSharpI
                 (uc.Name, fields)) |> Seq.toList
         let extraDecls = userDecls |> List.collect (lowerDeclaration gen)
         TypeDecl(entity.DisplayName, UnionDef cases) :: extraDecls
+
+    elif entity.IsFSharpRecord && entity.IsValueType then
+        // Struct record: compute sequential layout with natural alignment
+        let structFields =
+            entity.FSharpFields |> Seq.toList |> List.fold (fun (acc, off) f ->
+                let w = fieldWidthFromFCS f.FieldType
+                let aligned = (off + w - 1) / w * w
+                (acc @ [{ Name = f.Name; Offset = aligned; Width = w }], aligned + w)
+            ) ([], 0) |> fst
+        structLayouts.[entity.DisplayName] <- structFields |> List.map (fun f -> f.Name, f) |> Map.ofList
+        let extraDecls = userDecls |> List.collect (lowerDeclaration gen)
+        TypeDecl(entity.DisplayName, StructDef structFields) :: extraDecls
 
     elif entity.IsFSharpRecord then
         let fields =

@@ -25,6 +25,12 @@ type FieldDef = {
     IsMutable: bool
 }
 
+type StructFieldInfo = {
+    Name: string
+    Offset: int
+    Width: int
+}
+
 // ============================================================================
 // Expressions + TypeDef + MemberDecl (mutually recursive)
 // ============================================================================
@@ -100,6 +106,7 @@ type Expr =
 and TypeDef =
     | UnionDef of cases:(string * FieldDef list) list
     | RecordDef of fields:FieldDef list
+    | StructDef of fields:StructFieldInfo list
     | ClassDef of members:MemberDecl list
     | AbbrevDef of target:Ty
     | EnumDef of cases:(string * int64) list
@@ -299,6 +306,10 @@ and prettyPrintDecl (d: Decl) : string =
                 let mutStr = if f.IsMutable then "mutable " else ""
                 sprintf "  %s%s: %s" mutStr f.Name (prettyTy f.Ty))
             sprintf "type %s = {\n%s\n}" name (String.concat "\n" fieldStrs)
+        | StructDef fields ->
+            let fieldStrs = fields |> List.map (fun f ->
+                sprintf "  %s: offset=%d width=%d" f.Name f.Offset f.Width)
+            sprintf "[<Struct>] type %s = {\n%s\n}" name (String.concat "\n" fieldStrs)
         | ClassDef members ->
             let memberStrs = members |> List.map (fun m ->
                 match m with
