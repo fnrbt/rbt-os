@@ -162,6 +162,10 @@ let processSwitch (saveArea: int) (loadArea: int) (newCtx: int) : unit = ()
 let ctxSelfAddr () : int = 0
 [<CompilerIntrinsic("cpu_read_cs")>]
 let cpuReadCS () : int = 0
+[<CompilerIntrinsic("cpu_xchg64")>]
+let cpuXchg64 (addr: int) (value: int) : int = 0
+[<CompilerIntrinsic("cpu_read_cr3")>]
+let cpuReadCr3 () : int = 0
 
 [<CompilerIntrinsic("struct_at")>]
 let structAt<'T> (addr: int) : 'T = Unchecked.defaultof<'T>
@@ -619,6 +623,8 @@ let private compileRuntime (checker: FSharpChecker) (gen: NameGen) : Fsc.Compile
 let private userPrelude = """
 type CompilerIntrinsicAttribute(name: string) =
     inherit System.Attribute()
+type BitsAttribute(n: int) =
+    inherit System.Attribute()
 let registerCleaner (_obj: 'a) (_callback: unit -> unit) : unit = ()
 let cleanerCount () : int = 0
 let cleanerCap () : int = 0
@@ -680,6 +686,10 @@ let reloadAllocPtr () : unit = ()
 let callClosure0 (closurePtr: int) : int = 0
 [<CompilerIntrinsic("cpu_read_cs")>]
 let cpuReadCS () : int = 0
+[<CompilerIntrinsic("cpu_xchg64")>]
+let cpuXchg64 (addr: int) (value: int) : int = 0
+[<CompilerIntrinsic("cpu_read_cr3")>]
+let cpuReadCr3 () : int = 0
 [<CompilerIntrinsic("struct_at")>]
 let structAt<'T> (addr: int) : 'T = Unchecked.defaultof<'T>
 """
@@ -869,11 +879,72 @@ let private emitPE (argv: string[]) =
         for (name, offset) in compiled.FuncTable do
             eprintfn "  func[%s] = %d" name offset
 
-        let stub = Fsc.BootImage.generateUefiStub(compiled.FuncTable)
-        let combined = Array.append stub compiled.Code
-        let pe = Fsc.BootImage.buildPE combined
-        File.WriteAllBytes(outPath, pe)
-        eprintfn "Wrote %d byte UEFI PE to %s (stub=%d, code=%d, funcs=%d)" pe.Length outPath stub.Length compiled.Code.Length compiled.FuncTable.Length
+        // Relocate string literals into code section for PE
+        let code = compiled.Code
+        let codeLen = code.Length
+        if compiled.StringPool.Count > 0 then
+            // Build set of host pointers for fast lookup
+            let hostPtrs = System.Collections.Generic.Dictionary<uint64, int>() // hostPtr → offset in blob
+            let blobParts = ResizeArray<byte[]>()
+            let mutable blobOffset = 0
+            for kvp in compiled.StringPool do
+                let ptr = kvp.Value
+                let header = System.Runtime.InteropServices.Marshal.ReadInt64(ptr)
+                let objSize = Fsc.ObjectLayout.objectSize header
+                let objBytes : byte[] = Array.zeroCreate objSize
+                System.Runtime.InteropServices.Marshal.Copy(ptr, objBytes, 0, objSize)
+                hostPtrs.[uint64 (int64 ptr)] <- blobOffset
+                blobParts.Add(objBytes)
+                blobOffset <- blobOffset + objSize
+            let stringBlob = Array.zeroCreate blobOffset
+            let mutable pos = 0
+            for part in blobParts do
+                System.Array.Copy(part, 0, stringBlob, pos, part.Length)
+                pos <- pos + part.Length
+            // Scan code for movImm64 with string host pointers and replace with lea [rip+rel32]
+            let mutable i = 0
+            while i <= codeLen - 10 do
+                let b0 = code.[i]
+                if (b0 = 0x48uy || b0 = 0x49uy) && code.[i+1] >= 0xB8uy && code.[i+1] <= 0xBFuy then
+                    let imm = System.BitConverter.ToUInt64(code, i + 2)
+                    match hostPtrs.TryGetValue(imm) with
+                    | true, strOff ->
+                        // REX: preserve REX.B bit from original
+                        let rexB = int (b0 &&& 0x01uy)
+                        let low3 = int (code.[i+1]) - 0xB8
+                        // LEA reg, [rip+rel32]: REX.W [0x8D] [modrm]
+                        code.[i]   <- byte (0x48 ||| rexB)  // REX.W (+ REX.B if needed)
+                        code.[i+1] <- 0x8Duy                // LEA opcode
+                        code.[i+2] <- byte ((low3 <<< 3) ||| 0x05) // ModRM: reg, [rip+disp32]
+                        // rel32 = target - (instrAddr + 7), target = codeLen + strOff
+                        let target = codeLen + strOff
+                        let rel = target - (i + 7)
+                        let relBytes = System.BitConverter.GetBytes(int32 rel)
+                        code.[i+3] <- relBytes.[0]
+                        code.[i+4] <- relBytes.[1]
+                        code.[i+5] <- relBytes.[2]
+                        code.[i+6] <- relBytes.[3]
+                        // 3-byte NOP
+                        code.[i+7] <- 0x0Fuy
+                        code.[i+8] <- 0x1Fuy
+                        code.[i+9] <- 0x00uy
+                        i <- i + 10
+                    | _ -> i <- i + 1
+                else
+                    i <- i + 1
+            let relocatedCode = Array.append code stringBlob
+            eprintfn "Relocated %d strings (%d bytes) into code section" compiled.StringPool.Count stringBlob.Length
+            let stub = Fsc.BootImage.generateUefiStub(compiled.FuncTable)
+            let combined = Array.append stub relocatedCode
+            let pe = Fsc.BootImage.buildPE combined
+            File.WriteAllBytes(outPath, pe)
+            eprintfn "Wrote %d byte UEFI PE to %s (stub=%d, code=%d, funcs=%d)" pe.Length outPath stub.Length relocatedCode.Length compiled.FuncTable.Length
+        else
+            let stub = Fsc.BootImage.generateUefiStub(compiled.FuncTable)
+            let combined = Array.append stub code
+            let pe = Fsc.BootImage.buildPE combined
+            File.WriteAllBytes(outPath, pe)
+            eprintfn "Wrote %d byte UEFI PE to %s (stub=%d, code=%d, funcs=%d)" pe.Length outPath stub.Length code.Length compiled.FuncTable.Length
 
         try File.Delete(tmpUserPath) with _ -> ()
         0

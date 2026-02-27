@@ -37,6 +37,7 @@
     <Compile Include="CodeGen.fs" />
     <Compile Include="Compiler.fs" />
     <Compile Include="Runner.fs" />
+    <Compile Include="BootImage.fs" />
     <Compile Include="Main.fs" />
   </ItemGroup>
 

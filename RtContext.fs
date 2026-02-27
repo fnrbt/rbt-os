@@ -40,7 +40,27 @@ module CtxOff =
     let ContextSize = 224
 
 // ============================================================================
-// Global pinned context buffer
+// Per-heap context handle
+// ============================================================================
+
+type HeapContext = { ContextPtr: nativeint }
+
+module HeapContext =
+    let read64 (hc: HeapContext) (offset: int) : int64 =
+        Marshal.ReadInt64(hc.ContextPtr + nativeint offset)
+    let write64 (hc: HeapContext) (offset: int) (value: int64) =
+        Marshal.WriteInt64(hc.ContextPtr + nativeint offset, value)
+
+// ============================================================================
+// Thread-local active context (for .NET builtins)
+// ============================================================================
+
+let private _activeCtx = System.Threading.ThreadLocal<nativeint>(fun () -> 0n)
+let getActiveContextPtr () = _activeCtx.Value
+let setActiveContextPtr (p: nativeint) = _activeCtx.Value <- p
+
+// ============================================================================
+// Global pinned context buffer (legacy — kept for backward compat)
 // ============================================================================
 
 /// Native context buffer. Initially standalone; migrated into heap prefix
@@ -52,7 +72,7 @@ let mutable contextPtr : nativeint =
     p
 
 // ============================================================================
-// Accessors
+// Accessors (legacy — use HeapContext for new code)
 // ============================================================================
 
 let readCtx64 (offset: int) : int64 =

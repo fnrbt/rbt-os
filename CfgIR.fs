@@ -141,15 +141,16 @@ let buildCFG (term: S.Term) : CfgGraph =
             build thenId [] ctrlStack thenBranch
             build elseId [] ctrlStack elseBranch
 
-        | S.TBlock body ->
+        | S.TBlock(body, after) ->
             let breakTargetId = builder.FreshId()
             let resultVar = sprintf "$block_%d" blockId
             let frame = BlockFrame(breakTargetId, resultVar)
             build blockId stmts (frame :: ctrlStack) body
-            // If no one jumps to breakTargetId it'll be an empty unreachable block;
-            // emit it anyway so the graph is consistent
+            // Break target block: continue with "after" if present, else halt
             if not (builder.GetBlocks() |> List.exists (fun b -> b.Id = breakTargetId)) then
-                builder.AddBlock(breakTargetId, [], THalt(AVar resultVar))
+                match after with
+                | Some afterTerm -> build breakTargetId [] ctrlStack afterTerm
+                | None -> builder.AddBlock(breakTargetId, [], THalt(AVar resultVar))
 
         | S.TLoop(body, after) ->
             let loopHeadId = builder.FreshId()

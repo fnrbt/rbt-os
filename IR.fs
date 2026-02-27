@@ -29,6 +29,8 @@ type StructFieldInfo = {
     Name: string
     Offset: int
     Width: int
+    BitOffset: int
+    BitWidth: int
 }
 
 // ============================================================================
@@ -308,7 +310,10 @@ and prettyPrintDecl (d: Decl) : string =
             sprintf "type %s = {\n%s\n}" name (String.concat "\n" fieldStrs)
         | StructDef fields ->
             let fieldStrs = fields |> List.map (fun f ->
-                sprintf "  %s: offset=%d width=%d" f.Name f.Offset f.Width)
+                if f.BitWidth > 0 then
+                    sprintf "  %s: offset=%d width=%d bitOff=%d bitWidth=%d" f.Name f.Offset f.Width f.BitOffset f.BitWidth
+                else
+                    sprintf "  %s: offset=%d width=%d" f.Name f.Offset f.Width)
             sprintf "[<Struct>] type %s = {\n%s\n}" name (String.concat "\n" fieldStrs)
         | ClassDef members ->
             let memberStrs = members |> List.map (fun m ->
@@ -341,55 +346,6 @@ let prettyPrintModule (m: Module) : string =
     let header = sprintf "=== Module: %s ===" m.Name
     let body = m.Decls |> List.map prettyPrintDecl |> String.concat "\n\n"
     sprintf "%s\n\n%s" header body
-
-// ============================================================================
-// Analysis: modified variables
-// ============================================================================
-
-let rec modifiedVars (expr: Expr) : Set<string> =
-    match expr with
-    | Lit _ | Var _ | Null _ | Continue _ | Rethrow | DefaultValue _ -> Set.empty
-    | Let(_, _, value, body) -> Set.union (modifiedVars value) (modifiedVars body)
-    | Set(name, value) -> Set.add name (modifiedVars value)
-    | LetRec(bindings, body) ->
-        let bindingMods = bindings |> List.map (fun (_, _, _, b) -> modifiedVars b) |> Set.unionMany
-        Set.union bindingMods (modifiedVars body)
-    | Lambda(_, _, body) -> modifiedVars body
-    | Seq(a, b) -> Set.union (modifiedVars a) (modifiedVars b)
-    | If(c, t, e) -> Set.unionMany [modifiedVars c; modifiedVars t; modifiedVars e]
-    | Block body | Loop body -> modifiedVars body
-    | Break(_, vs) | Return vs -> vs |> List.map modifiedVars |> Set.unionMany
-    | Op(_, args) | Builtin(_, args) -> args |> List.map modifiedVars |> Set.unionMany
-    | Call(target, _, _, _, args) ->
-        let targetMods = target |> Option.map modifiedVars |> Option.defaultValue Set.empty
-        Set.union targetMods (args |> List.map modifiedVars |> Set.unionMany)
-    | Apply(f, arg) -> Set.union (modifiedVars f) (modifiedVars arg)
-    | Tuple elems | NewArray(_, elems) -> elems |> List.map modifiedVars |> Set.unionMany
-    | TupleGet(e, _) | UnionTag e | Throw e | AddressOf e -> modifiedVars e
-    | Union(_, _, _, fields) -> fields |> List.map modifiedVars |> Set.unionMany
-    | UnionField(e, _, _) | UnionTest(e, _) -> modifiedVars e
-    | Record(_, fields) -> fields |> List.map (snd >> modifiedVars) |> Set.unionMany
-    | RecordGet(e, _) -> modifiedVars e
-    | RecordSet(e, _, v) -> Set.union (modifiedVars e) (modifiedVars v)
-    | ArrayGet(a, i) -> Set.union (modifiedVars a) (modifiedVars i)
-    | ArraySet(a, i, v) -> Set.unionMany [modifiedVars a; modifiedVars i; modifiedVars v]
-    | Try(body, catch, finallyBody) ->
-        Set.unionMany [
-            modifiedVars body
-            catch |> Option.map (fun (_, _, b) -> modifiedVars b) |> Option.defaultValue Set.empty
-            finallyBody |> Option.map modifiedVars |> Option.defaultValue Set.empty
-        ]
-    | TypeTest(e, _) | Upcast(e, _) | Downcast(e, _) -> modifiedVars e
-    | NewObj(_, args) -> args |> List.map modifiedVars |> Set.unionMany
-    | ILFieldGet(e, _, _) -> e |> Option.map modifiedVars |> Option.defaultValue Set.empty
-    | ILFieldSet(e, _, _, v) ->
-        Set.union (e |> Option.map modifiedVars |> Option.defaultValue Set.empty) (modifiedVars v)
-    | AddressSet(e, v) -> Set.union (modifiedVars e) (modifiedVars v)
-    | NewDelegate(_, e) -> modifiedVars e
-    | ObjectExpr(_, baseCall, overrides) ->
-        let ovMods = overrides |> List.map (fun (_, _, b) -> modifiedVars b) |> Set.unionMany
-        Set.union (modifiedVars baseCall) ovMods
-    | LetType(_, _, body) -> modifiedVars body
 
 // ============================================================================
 // Analysis: free variables

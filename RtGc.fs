@@ -192,7 +192,7 @@ type GcDelegate = delegate of int64 * int64 -> int64
 /// Pin the delegate so it isn't collected
 let mutable private gcDelegateHandle : GcDelegate = null
 
-/// Initialize the GC trampoline and write function pointer to context
+/// Initialize the GC trampoline and write function pointer to context (legacy global)
 let initGcTrampoline () =
     gcDelegateHandle <- GcDelegate(fun stackMapId stackBottom ->
         try
@@ -204,6 +204,18 @@ let initGcTrampoline () =
     let gcPtr = Marshal.GetFunctionPointerForDelegate(gcDelegateHandle)
     writeCtx64 CtxOff.GcTrampoline (int64 gcPtr)
 
+/// Initialize the GC trampoline for a specific HeapContext
+let initGcTrampolineFor (ctx: HeapContext) =
+    gcDelegateHandle <- GcDelegate(fun stackMapId stackBottom ->
+        try
+            managedCheneyCollect stackMapId stackBottom
+        with ex ->
+            eprintfn "[GC] EXCEPTION: %s\n%s" ex.Message ex.StackTrace
+            0L
+    )
+    let gcPtr = Marshal.GetFunctionPointerForDelegate(gcDelegateHandle)
+    HeapContext.write64 ctx CtxOff.GcTrampoline (int64 gcPtr)
+
 // ============================================================================
 // Card table
 // ============================================================================
@@ -211,6 +223,7 @@ let initGcTrampoline () =
 let mutable cardTableSize = 0
 let mutable cardTableBase = 0n
 
+/// Initialize card table using legacy global context
 let initCardTable (heapSize: int) =
     let numCards = (heapSize + 511) / 512
     cardTableSize <- numCards
@@ -219,3 +232,12 @@ let initCardTable (heapSize: int) =
     for i in 0 .. numCards - 1 do
         Marshal.WriteByte(cardTableBase + nativeint i, 0uy)
     writeCtx64 CtxOff.CardTableBase (int64 cardTableBase)
+
+/// Initialize card table for a specific HeapContext
+let initCardTableFor (ctx: HeapContext) (heapSize: int) : nativeint =
+    let numCards = (heapSize + 511) / 512
+    let ct = Marshal.AllocHGlobal(numCards)
+    for i in 0 .. numCards - 1 do
+        Marshal.WriteByte(ct + nativeint i, 0uy)
+    HeapContext.write64 ctx CtxOff.CardTableBase (int64 ct)
+    ct

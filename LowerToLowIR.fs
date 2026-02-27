@@ -61,6 +61,10 @@ type private LowerState() =
         | true, v -> Some v
         | _ -> None
 
+    /// Get all pending cont bodies for counting AppCont references
+    member _.PendingContBodies() =
+        [ for kvp in pendingConts -> snd kvp.Value ]
+
     member _.NextVReg() = nextVReg
 
     /// Create a new state for a function body with given param names → VRegs
@@ -99,6 +103,31 @@ let rec private hasLoopBack (k: string) (e: L.LExpr) : bool =
     | L.LLetRec(_, body) -> hasLoopBack k body
     | L.LLetTry(body, _, _, inExpr) -> hasLoopBack k body || hasLoopBack k inExpr
     | _ -> false
+
+/// Count how many times AppCont(k, ...) appears in an expression (not counting inside nested LetConts that shadow k)
+let rec private countAppCont (k: string) (e: L.LExpr) : int =
+    match e with
+    | L.LAppCont(name, _) when name = k -> 1
+    | L.LAppCont _ -> 0
+    | L.LLetVal(_, _, body) | L.LLetPrim(_, _, _, body) | L.LLetDup(_, _, _, body)
+    | L.LDrop(_, body) | L.LLetCall(_, _, _, _, _, _, body) | L.LLetClosureCall(_, _, _, _, body)
+    | L.LLetBuiltin(_, _, _, _, body) | L.LLetAlloc(_, _, _, _, body) | L.LLetField(_, _, _, body)
+    | L.LLetTag(_, _, body) | L.LLetNewArray(_, _, _, body) | L.LLetNewObj(_, _, _, body)
+    | L.LLetMakeClosure(_, _, _, body) ->
+        countAppCont k body
+    | L.LIf(_, thn, els) -> countAppCont k thn + countAppCont k els
+    | L.LLetCont(name, _, cb, b) ->
+        if name = k then 0  // shadowed
+        else countAppCont k cb + countAppCont k b
+    | L.LLetRec(_, body) -> countAppCont k body
+    | L.LLetTry(body, _, _, inExpr) -> countAppCont k body + countAppCont k inExpr
+    | _ -> 0
+
+/// Count total AppCont(k, ...) uses in kBody plus all currently pending cont bodies
+let private countTotalUses (st: LowerState) (k: string) (kBody: L.LExpr) : int =
+    let inBody = countAppCont k kBody
+    let inPending = st.PendingContBodies() |> List.sumBy (countAppCont k)
+    inBody + inPending
 
 /// Check if an expression ends with AppCont(k, ...) after prefix let-bindings
 let rec private trailingAppContTo (k: string) (e: L.LExpr) : bool =
@@ -210,237 +239,297 @@ let private bindParamsAndLower (st: LowerState) (go: L.LExpr -> Low.Expr) (parms
     wrap vregs argAtoms loweredBody
 
 /// Main lowering: inlines a continuation into AppCont sites within an expression
-let rec private lowerWithCont (st: LowerState) (go: L.LExpr -> Low.Expr) (contName: string) (contParams: string list) (contBody: L.LExpr) (e: L.LExpr) : Low.Expr =
-    match e with
-    | L.LAppCont(name, args) when name = contName ->
-        bindParamsAndLower st go contParams args contBody
+/// Iterates the linear body chain to avoid stack overflow.
+let rec private lowerWithCont (st: LowerState) (go: L.LExpr -> Low.Expr) (contName: string) (contParams: string list) (contBody: L.LExpr) (root: L.LExpr) : Low.Expr =
+    let mutable accFrames : (Low.Expr -> Low.Expr) list = []
+    let mutable current = root
+    let mutable result : Low.Expr option = None
 
-    | L.LAppCont(name, args) ->
-        // Check pending conts
-        match st.TryGetPendingCont(name) with
-        | Some(kParams, kBody) ->
-            bindParamsAndLower st (fun body -> lowerWithCont st go contName contParams contBody body) kParams args kBody
-        | None ->
-            // Maybe loop back
-            go e
+    while result.IsNone do
+        match current with
+        | L.LAppCont(name, args) when name = contName ->
+            result <- Some(bindParamsAndLower st go contParams args contBody)
 
-    | L.LLetVal(var, value, body) ->
-        let r = st.Bind(var)
-        Low.LetAtom(r, atomOf st value, lowerWithCont st go contName contParams contBody body)
+        | L.LAppCont(name, args) ->
+            match st.TryGetPendingCont(name) with
+            | Some(kParams, kBody) ->
+                result <- Some(bindParamsAndLower st (fun body -> lowerWithCont st go contName contParams contBody body) kParams args kBody)
+            | None ->
+                result <- Some(go current)
 
-    | L.LLetPrim(var, op, args, body) ->
-        let r = st.Bind(var)
-        Low.LetPrim(r, op, atomsOf st args, lowerWithCont st go contName contParams contBody body)
+        | L.LLetVal(var, value, body) ->
+            let r = st.Bind(var)
+            let a = atomOf st value
+            accFrames <- (fun b -> Low.LetAtom(r, a, b)) :: accFrames
+            current <- body
 
-    | L.LLetCall(var, target, funcName, typeArgs, retTy, args, body) ->
-        let r = st.Bind(var)
-        Low.LetCall(r, optAtomOf st target, funcName, typeArgs, retTy, atomsOf st args,
-                    lowerWithCont st go contName contParams contBody body)
+        | L.LLetPrim(var, op, args, body) ->
+            let r = st.Bind(var)
+            let la = atomsOf st args
+            accFrames <- (fun b -> Low.LetPrim(r, op, la, b)) :: accFrames
+            current <- body
 
-    | L.LLetClosureCall(var, closure, args, retTy, body) ->
-        let r = st.Bind(var)
-        Low.LetClosureCall(r, atomOf st closure, atomsOf st args, retTy,
-                          lowerWithCont st go contName contParams contBody body)
+        | L.LLetCall(var, target, funcName, typeArgs, retTy, args, body) ->
+            let r = st.Bind(var)
+            let lt = optAtomOf st target
+            let la = atomsOf st args
+            accFrames <- (fun b -> Low.LetCall(r, lt, funcName, typeArgs, retTy, la, b)) :: accFrames
+            current <- body
 
-    | L.LLetBuiltin(var, builtinName, args, retTy, body) ->
-        let r = st.Bind(var)
-        Low.LetBuiltin(r, builtinName, atomsOf st args, retTy,
-                      lowerWithCont st go contName contParams contBody body)
+        | L.LLetClosureCall(var, closure, args, retTy, body) ->
+            let r = st.Bind(var)
+            let lc = atomOf st closure
+            let la = atomsOf st args
+            accFrames <- (fun b -> Low.LetClosureCall(r, lc, la, retTy, b)) :: accFrames
+            current <- body
 
-    | L.LLetAlloc(var, typeName, tag, fields, body) ->
-        let r = st.Bind(var)
-        Low.LetAlloc(r, typeName, tag, atomsOf st fields,
-                    lowerWithCont st go contName contParams contBody body)
+        | L.LLetBuiltin(var, builtinName, args, retTy, body) ->
+            let r = st.Bind(var)
+            let la = atomsOf st args
+            accFrames <- (fun b -> Low.LetBuiltin(r, builtinName, la, retTy, b)) :: accFrames
+            current <- body
 
-    | L.LLetField(var, obj, idx, body) ->
-        let r = st.Bind(var)
-        Low.LetField(r, atomOf st obj, idx, lowerWithCont st go contName contParams contBody body)
+        | L.LLetAlloc(var, typeName, tag, fields, body) ->
+            let r = st.Bind(var)
+            let lf = atomsOf st fields
+            accFrames <- (fun b -> Low.LetAlloc(r, typeName, tag, lf, b)) :: accFrames
+            current <- body
 
-    | L.LLetTag(var, obj, body) ->
-        let r = st.Bind(var)
-        Low.LetTag(r, atomOf st obj, lowerWithCont st go contName contParams contBody body)
+        | L.LLetField(var, obj, idx, body) ->
+            let r = st.Bind(var)
+            let lo = atomOf st obj
+            accFrames <- (fun b -> Low.LetField(r, lo, idx, b)) :: accFrames
+            current <- body
 
-    | L.LLetNewArray(var, ty, elems, body) ->
-        let r = st.Bind(var)
-        Low.LetNewArray(r, ty, atomsOf st elems, lowerWithCont st go contName contParams contBody body)
+        | L.LLetTag(var, obj, body) ->
+            let r = st.Bind(var)
+            let lo = atomOf st obj
+            accFrames <- (fun b -> Low.LetTag(r, lo, b)) :: accFrames
+            current <- body
 
-    | L.LLetNewObj(var, ty, args, body) ->
-        let r = st.Bind(var)
-        Low.LetNewObj(r, ty, atomsOf st args, lowerWithCont st go contName contParams contBody body)
+        | L.LLetNewArray(var, ty, elems, body) ->
+            let r = st.Bind(var)
+            let le = atomsOf st elems
+            accFrames <- (fun b -> Low.LetNewArray(r, ty, le, b)) :: accFrames
+            current <- body
 
-    | L.LLetMakeClosure(var, funcName, env, body) ->
-        let r = st.Bind(var)
-        Low.LetMakeClosure(r, funcName, atomsOf st env,
-                          lowerWithCont st go contName contParams contBody body)
+        | L.LLetNewObj(var, ty, args, body) ->
+            let r = st.Bind(var)
+            let la = atomsOf st args
+            accFrames <- (fun b -> Low.LetNewObj(r, ty, la, b)) :: accFrames
+            current <- body
 
-    | L.LLetDup(v1, v2, src, body) ->
-        let srcAtom = atomOf st src  // evaluate BEFORE rebinding
-        let r1 = st.Bind(v1)
-        let r2 = st.Bind(v2)
-        Low.LetAtom(r1, srcAtom,
-            Low.LetAtom(r2, Low.Vreg r1, lowerWithCont st go contName contParams contBody body))
+        | L.LLetMakeClosure(var, funcName, env, body) ->
+            let r = st.Bind(var)
+            let le = atomsOf st env
+            accFrames <- (fun b -> Low.LetMakeClosure(r, funcName, le, b)) :: accFrames
+            current <- body
 
-    | L.LDrop(_, body) ->
-        lowerWithCont st go contName contParams contBody body
+        | L.LLetDup(v1, v2, src, body) ->
+            let srcAtom = atomOf st src
+            let r1 = st.Bind(v1)
+            let r2 = st.Bind(v2)
+            accFrames <- (fun b -> Low.LetAtom(r1, srcAtom, Low.LetAtom(r2, Low.Vreg r1, b))) :: accFrames
+            current <- body
 
-    | L.LIf(cond, thn, els) ->
-        Low.Case(atomOf st cond,
-                lowerWithCont st go contName contParams contBody thn,
-                lowerWithCont st go contName contParams contBody els)
+        | L.LDrop(_, body) ->
+            current <- body
 
-    | L.LLetCont(k, kParams, kCbody, kBody) ->
-        // Nested LetCont while tracking outer continuation
-        if trailingAppContTo k kBody && hasLoopBack k kCbody then
-            // Loop pattern (possibly with prefix bindings before AppCont)
-            let paramVregs = kParams |> List.map (fun p -> st.Bind(p))
-            st.PushLoop(k, kParams, paramVregs)
-            // Pre-bind init region variables so the loop body can reference them
-            preBindInitVars st kBody
-            let loopLabel = sprintf "loop_%s" k
-            let loopBody = Low.Label(loopLabel, lowerWithCont st go contName contParams contBody kCbody)
-            let result = lowerLoopInit st paramVregs loopBody kBody
-            st.PopLoop()
-            result
-        else
-            // Not a loop — track as pending and inline
-            st.AddPendingCont(k, kParams, kCbody)
-            let result = lowerWithCont st go contName contParams contBody kBody
-            st.RemovePendingCont(k)
-            result
+        | L.LIf(cond, thn, els) ->
+            result <- Some(Low.Case(atomOf st cond,
+                    lowerWithCont st go contName contParams contBody thn,
+                    lowerWithCont st go contName contParams contBody els))
 
-    | _ -> go e
+        | L.LLetCont(k, kParams, kCbody, kBody) ->
+            if trailingAppContTo k kBody && hasLoopBack k kCbody then
+                let paramVregs = kParams |> List.map (fun p -> st.Bind(p))
+                st.PushLoop(k, kParams, paramVregs)
+                preBindInitVars st kBody
+                let loopLabel = sprintf "loop_%s" k
+                let loopBody = Low.Label(loopLabel, lowerWithCont st go contName contParams contBody kCbody)
+                let r = lowerLoopInit st paramVregs loopBody kBody
+                st.PopLoop()
+                result <- Some r
+            else
+                let uses = countTotalUses st k kBody
+                if uses > 1 then
+                    let paramVregs = kParams |> List.map (fun p -> st.Bind(p))
+                    st.PushLoop(k, kParams, paramVregs)
+                    let loweredBody = lowerWithCont st go contName contParams contBody kBody
+                    st.PopLoop()
+                    let loweredJoinBody = lowerWithCont st go contName contParams contBody kCbody
+                    let joinLabel = sprintf "loop_%s" k
+                    let entryLabel = sprintf "entry_%s" k
+                    result <- Some(Low.MultiLabel [(entryLabel, [], loweredBody); (joinLabel, paramVregs, loweredJoinBody)])
+                else
+                    st.AddPendingCont(k, kParams, kCbody)
+                    let r = lowerWithCont st go contName contParams contBody kBody
+                    st.RemovePendingCont(k)
+                    result <- Some r
+
+        | _ -> result <- Some(go current)
+
+    accFrames |> List.fold (fun b frame -> frame b) result.Value
 
 /// Top-level lowering function
-let rec private lower (st: LowerState) (e: L.LExpr) : Low.Expr =
-    match e with
-    | L.LLetVal(var, value, body) ->
-        let r = st.Bind(var)
-        Low.LetAtom(r, atomOf st value, lower st body)
+/// Iterates the linear body chain to avoid stack overflow on deeply nested let-chains.
+let rec private lower (st: LowerState) (root: L.LExpr) : Low.Expr =
+    let mutable accFrames : (Low.Expr -> Low.Expr) list = []
+    let mutable current = root
+    let mutable result : Low.Expr option = None
 
-    | L.LLetPrim(var, op, args, body) ->
-        let r = st.Bind(var)
-        Low.LetPrim(r, op, atomsOf st args, lower st body)
+    while result.IsNone do
+        match current with
+        | L.LLetVal(var, value, body) ->
+            let r = st.Bind(var)
+            let a = atomOf st value
+            accFrames <- (fun b -> Low.LetAtom(r, a, b)) :: accFrames
+            current <- body
 
-    | L.LLetDup(v1, v2, src, body) ->
-        let srcAtom = atomOf st src  // evaluate BEFORE rebinding
-        let r1 = st.Bind(v1)
-        let r2 = st.Bind(v2)
-        Low.LetAtom(r1, srcAtom,
-            Low.LetAtom(r2, Low.Vreg r1, lower st body))
+        | L.LLetPrim(var, op, args, body) ->
+            let r = st.Bind(var)
+            let la = atomsOf st args
+            accFrames <- (fun b -> Low.LetPrim(r, op, la, b)) :: accFrames
+            current <- body
 
-    | L.LDrop(_, body) ->
-        lower st body
+        | L.LLetDup(v1, v2, src, body) ->
+            let srcAtom = atomOf st src
+            let r1 = st.Bind(v1)
+            let r2 = st.Bind(v2)
+            accFrames <- (fun b -> Low.LetAtom(r1, srcAtom, Low.LetAtom(r2, Low.Vreg r1, b))) :: accFrames
+            current <- body
 
-    | L.LLetCall(var, target, funcName, typeArgs, retTy, args, body) ->
-        let ltarget = optAtomOf st target
-        let largs = atomsOf st args
-        let r = st.Bind(var)
-        Low.LetCall(r, ltarget, funcName, typeArgs, retTy, largs, lower st body)
+        | L.LDrop(_, body) ->
+            current <- body
 
-    | L.LLetClosureCall(var, closure, args, retTy, body) ->
-        let lclosure = atomOf st closure
-        let largs = atomsOf st args
-        let r = st.Bind(var)
-        Low.LetClosureCall(r, lclosure, largs, retTy, lower st body)
+        | L.LLetCall(var, target, funcName, typeArgs, retTy, args, body) ->
+            let ltarget = optAtomOf st target
+            let largs = atomsOf st args
+            let r = st.Bind(var)
+            accFrames <- (fun b -> Low.LetCall(r, ltarget, funcName, typeArgs, retTy, largs, b)) :: accFrames
+            current <- body
 
-    | L.LLetBuiltin(var, builtinName, args, retTy, body) ->
-        let largs = atomsOf st args
-        let r = st.Bind(var)
-        Low.LetBuiltin(r, builtinName, largs, retTy, lower st body)
+        | L.LLetClosureCall(var, closure, args, retTy, body) ->
+            let lclosure = atomOf st closure
+            let largs = atomsOf st args
+            let r = st.Bind(var)
+            accFrames <- (fun b -> Low.LetClosureCall(r, lclosure, largs, retTy, b)) :: accFrames
+            current <- body
 
-    | L.LLetAlloc(var, typeName, tag, fields, body) ->
-        let lfields = atomsOf st fields
-        let r = st.Bind(var)
-        Low.LetAlloc(r, typeName, tag, lfields, lower st body)
+        | L.LLetBuiltin(var, builtinName, args, retTy, body) ->
+            let largs = atomsOf st args
+            let r = st.Bind(var)
+            accFrames <- (fun b -> Low.LetBuiltin(r, builtinName, largs, retTy, b)) :: accFrames
+            current <- body
 
-    | L.LLetField(var, obj, idx, body) ->
-        let lobj = atomOf st obj
-        let r = st.Bind(var)
-        Low.LetField(r, lobj, idx, lower st body)
+        | L.LLetAlloc(var, typeName, tag, fields, body) ->
+            let lfields = atomsOf st fields
+            let r = st.Bind(var)
+            accFrames <- (fun b -> Low.LetAlloc(r, typeName, tag, lfields, b)) :: accFrames
+            current <- body
 
-    | L.LLetTag(var, obj, body) ->
-        let lobj = atomOf st obj
-        let r = st.Bind(var)
-        Low.LetTag(r, lobj, lower st body)
+        | L.LLetField(var, obj, idx, body) ->
+            let lobj = atomOf st obj
+            let r = st.Bind(var)
+            accFrames <- (fun b -> Low.LetField(r, lobj, idx, b)) :: accFrames
+            current <- body
 
-    | L.LLetNewArray(var, ty, elems, body) ->
-        let lelems = atomsOf st elems
-        let r = st.Bind(var)
-        Low.LetNewArray(r, ty, lelems, lower st body)
+        | L.LLetTag(var, obj, body) ->
+            let lobj = atomOf st obj
+            let r = st.Bind(var)
+            accFrames <- (fun b -> Low.LetTag(r, lobj, b)) :: accFrames
+            current <- body
 
-    | L.LLetNewObj(var, ty, args, body) ->
-        let largs = atomsOf st args
-        let r = st.Bind(var)
-        Low.LetNewObj(r, ty, largs, lower st body)
+        | L.LLetNewArray(var, ty, elems, body) ->
+            let lelems = atomsOf st elems
+            let r = st.Bind(var)
+            accFrames <- (fun b -> Low.LetNewArray(r, ty, lelems, b)) :: accFrames
+            current <- body
 
-    | L.LLetMakeClosure(var, funcName, env, body) ->
-        let lenv = atomsOf st env
-        let r = st.Bind(var)
-        Low.LetMakeClosure(r, funcName, lenv, lower st body)
+        | L.LLetNewObj(var, ty, args, body) ->
+            let largs = atomsOf st args
+            let r = st.Bind(var)
+            accFrames <- (fun b -> Low.LetNewObj(r, ty, largs, b)) :: accFrames
+            current <- body
 
-    | L.LIf(cond, thn, els) ->
-        Low.Case(atomOf st cond, lower st thn, lower st els)
+        | L.LLetMakeClosure(var, funcName, env, body) ->
+            let lenv = atomsOf st env
+            let r = st.Bind(var)
+            accFrames <- (fun b -> Low.LetMakeClosure(r, funcName, lenv, b)) :: accFrames
+            current <- body
 
-    | L.LHalt v ->
-        Low.Return(atomOf st v)
+        | L.LIf(cond, thn, els) ->
+            result <- Some(Low.Case(atomOf st cond, lower st thn, lower st els))
 
-    | L.LThrow v ->
-        Low.Throw(atomOf st v)
+        | L.LHalt v ->
+            result <- Some(Low.Return(atomOf st v))
 
-    | L.LAppCont(name, args) ->
-        // Check pending continuations
-        match st.TryGetPendingCont(name) with
-        | Some(parms, body) ->
-            bindParamsAndLower st (lower st) parms args body
-        | None ->
-            // Check loop continuation stack (supports nested loops)
-            match st.FindLoop(name) with
-            | Some(_, _, loopVregs) ->
-                let argAtoms = args |> List.map (atomOf st)
-                let loopLabel = sprintf "loop_%s" name
-                let rec wrap vs atoms inner =
-                    match vs, atoms with
-                    | [], [] -> inner
-                    | v :: vrest, a :: arest -> Low.LetAtom(v, a, wrap vrest arest inner)
-                    | _ -> failwith "Mismatched"
-                wrap loopVregs argAtoms (Low.Goto loopLabel)
+        | L.LThrow v ->
+            result <- Some(Low.Throw(atomOf st v))
+
+        | L.LAppCont(name, args) ->
+            match st.TryGetPendingCont(name) with
+            | Some(parms, body) ->
+                result <- Some(bindParamsAndLower st (lower st) parms args body)
             | None ->
-                failwithf "Unexpected AppCont to %s (not inlined or loop)" name
+                match st.FindLoop(name) with
+                | Some(_, _, loopVregs) ->
+                    let argAtoms = args |> List.map (atomOf st)
+                    let loopLabel = sprintf "loop_%s" name
+                    let rec wrap vs atoms inner =
+                        match vs, atoms with
+                        | [], [] -> inner
+                        | v :: vrest, a :: arest -> Low.LetAtom(v, a, wrap vrest arest inner)
+                        | _ -> failwith "Mismatched"
+                    result <- Some(wrap loopVregs argAtoms (Low.Goto loopLabel))
+                | None ->
+                    failwithf "Unexpected AppCont to %s (not inlined or loop)" name
 
-    | L.LLetCont(k, kParams, kCbody, kBody) ->
-        // Check if this is a loop: body ends with AppCont(k, ...) and cbody loops back
-        if trailingAppContTo k kBody && hasLoopBack k kCbody then
-            // Loop pattern (possibly with prefix bindings before AppCont)
-            let paramVregs = kParams |> List.map (fun p -> st.Bind(p))
-            st.PushLoop(k, kParams, paramVregs)
-            // Pre-bind init region variables so the loop body can reference them
-            preBindInitVars st kBody
-            let loopLabel = sprintf "loop_%s" k
-            let loopBody = Low.Label(loopLabel, lower st kCbody)
-            let result = lowerLoopInit st paramVregs loopBody kBody
-            st.PopLoop()
-            result
-        else
-            // Not a loop: register as pending continuation and inline at AppCont sites
-            st.AddPendingCont(k, kParams, kCbody)
-            let result = lowerWithCont st (lower st) k kParams kCbody kBody
-            st.RemovePendingCont(k)
-            result
+        | L.LLetCont(k, kParams, kCbody, kBody) ->
+            if trailingAppContTo k kBody && hasLoopBack k kCbody then
+                let paramVregs = kParams |> List.map (fun p -> st.Bind(p))
+                st.PushLoop(k, kParams, paramVregs)
+                preBindInitVars st kBody
+                let loopLabel = sprintf "loop_%s" k
+                let loopBody = Low.Label(loopLabel, lower st kCbody)
+                let r = lowerLoopInit st paramVregs loopBody kBody
+                st.PopLoop()
+                result <- Some r
+            else
+                let uses = countTotalUses st k kBody
+                if uses > 1 then
+                    let paramVregs = kParams |> List.map (fun p -> st.Bind(p))
+                    st.PushLoop(k, kParams, paramVregs)
+                    let loweredBody = lower st kBody
+                    st.PopLoop()
+                    let loweredJoinBody = lower st kCbody
+                    let joinLabel = sprintf "loop_%s" k
+                    let entryLabel = sprintf "entry_%s" k
+                    result <- Some(Low.MultiLabel [(entryLabel, [], loweredBody); (joinLabel, paramVregs, loweredJoinBody)])
+                else
+                    st.AddPendingCont(k, kParams, kCbody)
+                    let r = lowerWithCont st (lower st) k kParams kCbody kBody
+                    st.RemovePendingCont(k)
+                    result <- Some r
 
-    | L.LLetRec(funs, body) ->
-        // Function defs are handled at top level, just lower the body
-        lower st body
+        | L.LLetRec(funs, body) ->
+            current <- body
 
-    | L.LLetTry(body, _catchVar, catchCont, inExpr) ->
-        // Look up the catch continuation and inline its body
-        match st.TryGetPendingCont(catchCont) with
-        | Some([catchParam], catchBody) ->
-            let catchVreg = st.Bind(catchParam)
-            let lowCatch = lower st catchBody
-            Low.LetTry(lower st body, catchVreg, lowCatch, lower st inExpr)
-        | _ ->
-            let catchVreg = st.Fresh()
-            Low.LetTry(lower st body, catchVreg, Low.Return(Low.Lit(LIR.LInt 0L)), lower st inExpr)
+        | L.LLetTry(body, _catchVar, catchCont, inExpr) ->
+            match st.TryGetPendingCont(catchCont) with
+            | Some([catchParam], catchBody) ->
+                let catchVreg = st.Bind(catchParam)
+                let lowCatch = lower st catchBody
+                let lowBody = lower st body
+                accFrames <- (fun ie -> Low.LetTry(lowBody, catchVreg, lowCatch, ie)) :: accFrames
+                current <- inExpr
+            | _ ->
+                let catchVreg = st.Fresh()
+                let lowBody = lower st body
+                accFrames <- (fun ie -> Low.LetTry(lowBody, catchVreg, Low.Return(Low.Lit(LIR.LInt 0L)), ie)) :: accFrames
+                current <- inExpr
+
+    accFrames |> List.fold (fun b frame -> frame b) result.Value
 
 // ============================================================================
 // Tail Call Optimization
@@ -456,50 +545,79 @@ let rec private isEffectiveReturn (r: Low.VReg) (e: Low.Expr) : bool =
 
 /// Replace self-recursive tail calls with parameter updates + Goto
 /// Pattern: LetCall(r, None, self, ..., args, <effective return of r>) → update params, Goto entry
+/// Iterates the linear chain to avoid stack overflow on deeply nested let-chains.
 let private optimizeTCO (funcName: string) (paramVregs: Low.VReg list) (nextVreg: ref<int>) (body: Low.Expr) : Low.Expr =
     let tcoLabel = sprintf "$tco_%s" funcName
     let fresh() = let v = !nextVreg in nextVreg := v + 1; v
     let mutable hasTCO = false
 
-    let rec go (e: Low.Expr) : Low.Expr =
-        match e with
-        | Low.LetCall(r, t, fn, ta, rt, args, body) ->
-            // Check for self-recursive tail call
-            if t = None && fn = funcName && isEffectiveReturn r body && List.length args = List.length paramVregs then
-                hasTCO <- true
-                // Use temps to avoid issues when args reference param VRegs (e.g. swap)
-                let temps = paramVregs |> List.map (fun _ -> fresh())
-                // Assign args to temps, then temps to params, then Goto
-                let gotoInstr = Low.Goto tcoLabel
-                let copyToParams =
-                    List.foldBack2 (fun p t acc -> Low.LetAtom(p, Low.Vreg t, acc))
-                        paramVregs temps gotoInstr
-                List.foldBack2 (fun t a acc -> Low.LetAtom(t, a, acc))
-                    temps args copyToParams
-            else
-                Low.LetCall(r, t, fn, ta, rt, args, go body)
-        | Low.LetAtom(r, a, body) -> Low.LetAtom(r, a, go body)
-        | Low.LetPrim(r, op, args, body) -> Low.LetPrim(r, op, args, go body)
-        | Low.LetClosureCall(r, c, args, rt, body) ->
-            Low.LetClosureCall(r, c, args, rt, go body)
-        | Low.LetBuiltin(r, bn, args, rt, body) ->
-            Low.LetBuiltin(r, bn, args, rt, go body)
-        | Low.LetAlloc(r, tn, tag, fields, body) ->
-            Low.LetAlloc(r, tn, tag, fields, go body)
-        | Low.LetField(r, obj, idx, body) -> Low.LetField(r, obj, idx, go body)
-        | Low.LetTag(r, obj, body) -> Low.LetTag(r, obj, go body)
-        | Low.LetNewArray(r, ty, elems, body) ->
-            Low.LetNewArray(r, ty, elems, go body)
-        | Low.LetNewObj(r, ty, args, body) ->
-            Low.LetNewObj(r, ty, args, go body)
-        | Low.LetMakeClosure(r, fn, env, body) ->
-            Low.LetMakeClosure(r, fn, env, go body)
-        | Low.Case(cond, thn, els) -> Low.Case(cond, go thn, go els)
-        | Low.Label(name, body) -> Low.Label(name, go body)
-        | Low.LetTry(body, cv, cb, ie) -> Low.LetTry(go body, cv, go cb, go ie)
-        | Low.MultiLabel(blocks) ->
-            Low.MultiLabel(blocks |> List.map (fun (n, ps, b) -> (n, ps, go b)))
-        | Low.Return _ | Low.Goto _ | Low.Throw _ -> e
+    let rec go (root: Low.Expr) : Low.Expr =
+        let mutable accFrames : (Low.Expr -> Low.Expr) list = []
+        let mutable current = root
+        let mutable isDone = false
+
+        while not isDone do
+            match current with
+            | Low.LetCall(r, t, fn, ta, rt, args, cbody) ->
+                if t = None && fn = funcName && isEffectiveReturn r cbody && List.length args = List.length paramVregs then
+                    hasTCO <- true
+                    let temps = paramVregs |> List.map (fun _ -> fresh())
+                    let gotoInstr = Low.Goto tcoLabel
+                    let copyToParams =
+                        List.foldBack2 (fun p t acc -> Low.LetAtom(p, Low.Vreg t, acc))
+                            paramVregs temps gotoInstr
+                    current <- List.foldBack2 (fun t a acc -> Low.LetAtom(t, a, acc))
+                        temps args copyToParams
+                    isDone <- true
+                else
+                    accFrames <- (fun b -> Low.LetCall(r, t, fn, ta, rt, args, b)) :: accFrames
+                    current <- cbody
+            | Low.LetAtom(r, a, cbody) ->
+                accFrames <- (fun b -> Low.LetAtom(r, a, b)) :: accFrames
+                current <- cbody
+            | Low.LetPrim(r, op, args, cbody) ->
+                accFrames <- (fun b -> Low.LetPrim(r, op, args, b)) :: accFrames
+                current <- cbody
+            | Low.LetClosureCall(r, c, args, rt, cbody) ->
+                accFrames <- (fun b -> Low.LetClosureCall(r, c, args, rt, b)) :: accFrames
+                current <- cbody
+            | Low.LetBuiltin(r, bn, args, rt, cbody) ->
+                accFrames <- (fun b -> Low.LetBuiltin(r, bn, args, rt, b)) :: accFrames
+                current <- cbody
+            | Low.LetAlloc(r, tn, tag, fields, cbody) ->
+                accFrames <- (fun b -> Low.LetAlloc(r, tn, tag, fields, b)) :: accFrames
+                current <- cbody
+            | Low.LetField(r, obj, idx, cbody) ->
+                accFrames <- (fun b -> Low.LetField(r, obj, idx, b)) :: accFrames
+                current <- cbody
+            | Low.LetTag(r, obj, cbody) ->
+                accFrames <- (fun b -> Low.LetTag(r, obj, b)) :: accFrames
+                current <- cbody
+            | Low.LetNewArray(r, ty, elems, cbody) ->
+                accFrames <- (fun b -> Low.LetNewArray(r, ty, elems, b)) :: accFrames
+                current <- cbody
+            | Low.LetNewObj(r, ty, args, cbody) ->
+                accFrames <- (fun b -> Low.LetNewObj(r, ty, args, b)) :: accFrames
+                current <- cbody
+            | Low.LetMakeClosure(r, fn, env, cbody) ->
+                accFrames <- (fun b -> Low.LetMakeClosure(r, fn, env, b)) :: accFrames
+                current <- cbody
+            | Low.Label(name, cbody) ->
+                accFrames <- (fun b -> Low.Label(name, b)) :: accFrames
+                current <- cbody
+            | Low.Case(cond, thn, els) ->
+                current <- Low.Case(cond, go thn, go els)
+                isDone <- true
+            | Low.LetTry(tbody, cv, cb, ie) ->
+                current <- Low.LetTry(go tbody, cv, go cb, go ie)
+                isDone <- true
+            | Low.MultiLabel(blocks) ->
+                current <- Low.MultiLabel(blocks |> List.map (fun (n, ps, b) -> (n, ps, go b)))
+                isDone <- true
+            | Low.Return _ | Low.Goto _ | Low.Throw _ ->
+                isDone <- true
+
+        accFrames |> List.fold (fun b frame -> frame b) current
 
     let optimized = go body
     if hasTCO then Low.Label(tcoLabel, optimized) else optimized

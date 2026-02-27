@@ -58,6 +58,27 @@ let memzero (addr: int) (bytes: int) =
         i <- i + 8
 
 // ============================================================================
+// Spinlock primitives (defined early so pageAlloc can use them)
+// ============================================================================
+
+// Lock addresses are 0 until perCpuInit() sets them.
+// spinLock/spinUnlock are no-ops when lockAddr = 0 (before SMP init).
+let mutable pageAllocLock = 0
+let mutable schedLock = 0
+
+let spinLock (lockAddr: int) =
+    if lockAddr <> 0 then
+        let mutable old = 1
+        while old <> 0 do
+            old <- cpuXchg64 lockAddr 1
+            if old <> 0 then cpuPause ()
+
+let spinUnlock (lockAddr: int) =
+    if lockAddr <> 0 then
+        ptrWrite64 lockAddr 0
+        cpuMfence ()
+
+// ============================================================================
 // UART serial driver (COM1 at 0x3F8)
 // ============================================================================
 
@@ -92,6 +113,17 @@ let puts (arr: int[]) =
     while i < Array.length arr do
         let c = arr.[i]
         if c = 10 then putc 13  // \n -> \r\n
+        putc c
+        i <- i + 1
+
+let putS (str: string) =
+    let s = objAddr str
+    let hdr = ptrRead64 s
+    let byteLen = (hdr >>> 16) &&& 0xFFFF
+    let mutable i = 0
+    while i < byteLen do
+        let c = ptrRead8 (s + 16 + i)
+        if c = 10 then putc 13
         putc c
         i <- i + 1
 
@@ -287,18 +319,18 @@ let pciScan () =
             let vid = id &&& 0xFFFF
             let did = (id >>> 16) &&& 0xFFFF
             if vid <> 0xFFFF then
-                puts [| 32; 32 |]  // "  "
+                putS "  "
                 putx16 vid; putc 58; putx16 did  // vid:did
                 let classCode = pciRead32 0 dev func 0x08
                 let baseClass = (classCode >>> 24) &&& 0xFF
                 let subClass = (classCode >>> 16) &&& 0xFF
-                puts [| 32; 99; 108; 61 |]  // " cl="
+                putS " cl="
                 putx8 baseClass; putc 46; putx8 subClass  // class.subclass
-                puts [| 32; 100; 101; 118; 61 |]  // " dev="
+                putS " dev="
                 putd dev; putc 46; putd func
                 let bar0 = pciRead32 0 dev func 0x10 &&& ~~~3
                 if bar0 <> 0 then
-                    puts [| 32; 98; 97; 114; 48; 61 |]  // " bar0="
+                    putS " bar0="
                     putx32 bar0
                 nl ()
                 // Check multi-function
@@ -360,18 +392,23 @@ let pageInit () =
         i <- i + 1
 
 let pageAlloc () =
+    spinLock pageAllocLock
     let mutable i = 0
     let mutable found = -1
     while i < maxPages && found = -1 do
         if bitmapTest i = 1 then found <- i
         i <- i + 1
-    if found >= 0 then
-        bitmapClear found
-        freePages <- freePages - 1
-        0x100000 + found * pageSize
-    else 0
+    let result =
+        if found >= 0 then
+            bitmapClear found
+            freePages <- freePages - 1
+            0x100000 + found * pageSize
+        else 0
+    spinUnlock pageAllocLock
+    result
 
 let pageAllocContiguous (count: int) =
+    spinLock pageAllocLock
     let mutable start = -1
     let mutable run = 0
     let mutable i = 0
@@ -383,22 +420,27 @@ let pageAllocContiguous (count: int) =
             run <- 0
             start <- -1
         i <- i + 1
-    if run >= count then
-        let mutable j = start
-        while j < start + count do
-            bitmapClear j
-            j <- j + 1
-        freePages <- freePages - count
-        0x100000 + start * pageSize
-    else 0
+    let result =
+        if run >= count then
+            let mutable j = start
+            while j < start + count do
+                bitmapClear j
+                j <- j + 1
+            freePages <- freePages - count
+            0x100000 + start * pageSize
+        else 0
+    spinUnlock pageAllocLock
+    result
 
 let pageFree (addr: int) =
+    spinLock pageAllocLock
     if addr >= 0x100000 then
         let idx = (addr - 0x100000) / pageSize
         if idx >= 0 && idx < maxPages then
             if bitmapTest idx = 0 then
                 bitmapSet idx
                 freePages <- freePages + 1
+    spinUnlock pageAllocLock
 
 // ============================================================================
 // Virtio-blk PCI discovery + initialization
@@ -966,20 +1008,20 @@ let vgpuInit () =
     vgpuNotify <- virtioPciFindCfg vgpuBus vgpuDev vgpuFunc 2
     vgpuNotifyMul <- virtioNotifyMul vgpuBus vgpuDev vgpuFunc
     if vgpuCommon = 0 || vgpuNotify = 0 then
-        puts [| 91; 71; 80; 85; 93; 32; 78; 111; 32; 99; 97; 112; 115; 10 |]  // "[GPU] No caps\n"
+        putS "[GPU] No caps\n"
     else
 
-    puts [| 91; 71; 80; 85; 93; 32; 99; 111; 109; 109; 111; 110; 61 |]  // "[GPU] common="
+    putS "[GPU] common="
     putx32 vgpuCommon
-    puts [| 32; 110; 111; 116; 105; 102; 121; 61 |]  // " notify="
+    putS " notify="
     putx32 vgpuNotify
-    puts [| 32; 109; 117; 108; 61 |]  // " mul="
+    putS " mul="
     putd vgpuNotifyMul
     nl ()
 
     virtioModernInit vgpuCommon
     let qSize = vqInitQueueModern vgpuQI vgpuCommon 0
-    puts [| 91; 71; 80; 85; 93; 32; 81; 61 |]  // "[GPU] Q="
+    putS "[GPU] Q="
     putd qSize
     nl ()
 
@@ -1001,9 +1043,9 @@ let vgpuInit () =
     else
         vgpuFbW <- dispW
         vgpuFbH <- dispH
-    puts [| 91; 71; 80; 85; 93; 32; 68; 105; 115; 112; 32 |]  // "[GPU] Disp "
+    putS "[GPU] Disp "
     putd vgpuFbW; putc 120; putd vgpuFbH
-    puts [| 32; 101; 110; 61 |]  // " en="
+    putS " en="
     putd dispEn; nl ()
 
     // RESOURCE_CREATE_2D
@@ -1014,7 +1056,7 @@ let vgpuInit () =
     ptrWrite32 (cmd2 + 32) vgpuFbW
     ptrWrite32 (cmd2 + 36) vgpuFbH
     let r2 = vgpuCmd 40 24
-    puts [| 91; 71; 80; 85; 93; 32; 67; 114; 50; 68; 61 |]  // "[GPU] Cr2D="
+    putS "[GPU] Cr2D="
     putx32 r2; nl ()
 
     // Allocate framebuffer
@@ -1034,7 +1076,7 @@ let vgpuInit () =
     ptrWrite32 (cmd3 + 40) fbBytes
     ptrWrite32 (cmd3 + 44) 0
     let r3 = vgpuCmd 48 24
-    puts [| 91; 71; 80; 85; 93; 32; 65; 116; 116; 61 |]  // "[GPU] Att="
+    putS "[GPU] Att="
     putx32 r3; nl ()
 
     // SET_SCANOUT
@@ -1047,7 +1089,7 @@ let vgpuInit () =
     ptrWrite32 (cmd4 + 40) 0           // scanout_id
     ptrWrite32 (cmd4 + 44) 1           // resource_id
     let r4 = vgpuCmd 48 24
-    puts [| 91; 71; 80; 85; 93; 32; 83; 99; 97; 110; 61 |]  // "[GPU] Scan="
+    putS "[GPU] Scan="
     putx32 r4; nl ()
 
     // Draw test bars
@@ -1077,7 +1119,7 @@ let vgpuInit () =
     ptrWrite32 (cmd6 + 48) 1           // resource_id
     ptrWrite32 (cmd6 + 52) 0
     let r6 = vgpuCmd 56 24
-    puts [| 91; 71; 80; 85; 93; 32; 88; 102; 114; 61 |]  // "[GPU] Xfr="
+    putS "[GPU] Xfr="
     putx32 r6; nl ()
 
     // RESOURCE_FLUSH
@@ -1090,7 +1132,7 @@ let vgpuInit () =
     ptrWrite32 (cmd7 + 40) 1           // resource_id
     ptrWrite32 (cmd7 + 44) 0
     let r7 = vgpuCmd 48 24
-    puts [| 91; 71; 80; 85; 93; 32; 70; 108; 115; 61 |]  // "[GPU] Fls="
+    putS "[GPU] Fls="
     putx32 r7; nl ()
 
 // ============================================================================
@@ -1153,7 +1195,7 @@ let virtioScsiInit () =
         vscsiReqBuf <- buf           // 0..50: request header (51 bytes)
         vscsiRespBuf <- buf + 256    // 256..363: response header (108 bytes)
 
-    puts [| 91; 83; 67; 83; 73; 93; 32; 81; 61 |]  // "[SCSI] Q="
+    putS "[SCSI] Q="
     putd qSize
     nl ()
 
@@ -1243,6 +1285,75 @@ let vscsiSubmit (dataAddr: int) (dataLen: int) =
                 if resp = 0 && status = 0 then 1 else 0
             else 0
 
+// Submit a SCSI command with data-out buffer (host → device).
+// Descriptor order: req(readable,NEXT) → data(readable,NEXT) → resp(writable)
+// Virtio requires all readable descriptors before writable ones.
+let vscsiSubmitOut (dataAddr: int) (dataLen: int) =
+    let mutable zi = 0
+    while zi < 108 do
+        ptrWrite8 (vscsiRespBuf + zi) 0
+        zi <- zi + 1
+
+    let qi = vscsiQI
+    let bar0 = vscsiBar0
+    if dataLen > 0 then
+        // 3-descriptor chain: req(readable,NEXT→d1)  d1: data(readable,NEXT→d2)  d2: resp(writable)
+        let d0 = vqAllocDescQ qi
+        let d1 = vqAllocDescQ qi
+        let d2 = vqAllocDescQ qi
+        if d0 < 0 || d1 < 0 || d2 < 0 then 0
+        else
+            vqSetDescChain qi d0 vscsiReqBuf 51 0 d1     // readable, NEXT
+            vqSetDescChain qi d1 dataAddr dataLen 0 d2    // readable, NEXT
+            vqSetDesc qi d2 vscsiRespBuf 108 2            // writable, no NEXT
+
+            vqPushAvail qi d0
+            portOut16 (bar0 + 0x10) 2  // notify queue 2
+
+            let mutable done_ = 0
+            let mutable timeout = 1000000
+            while done_ = 0 && timeout > 0 do
+                let ud = vqPollUsed qi
+                if ud >= 0 then done_ <- 1
+                else
+                    timeout <- timeout - 1
+                    cpuPause ()
+            vqFreeDescQ qi d2
+            vqFreeDescQ qi d1
+            vqFreeDescQ qi d0
+            if done_ = 1 then
+                let resp = ptrRead8 (vscsiRespBuf + 11)
+                let status = ptrRead8 (vscsiRespBuf + 10)
+                if resp = 0 && status = 0 then 1 else 0
+            else 0
+    else
+        // No data — same as vscsiSubmit no-data path
+        let d0 = vqAllocDescQ qi
+        let d1 = vqAllocDescQ qi
+        if d0 < 0 || d1 < 0 then 0
+        else
+            vqSetDescChain qi d0 vscsiReqBuf 51 0 d1
+            vqSetDesc qi d1 vscsiRespBuf 108 2
+
+            vqPushAvail qi d0
+            portOut16 (bar0 + 0x10) 2
+
+            let mutable done_ = 0
+            let mutable timeout = 1000000
+            while done_ = 0 && timeout > 0 do
+                let ud = vqPollUsed qi
+                if ud >= 0 then done_ <- 1
+                else
+                    timeout <- timeout - 1
+                    cpuPause ()
+            vqFreeDescQ qi d1
+            vqFreeDescQ qi d0
+            if done_ = 1 then
+                let resp = ptrRead8 (vscsiRespBuf + 11)
+                let status = ptrRead8 (vscsiRespBuf + 10)
+                if resp = 0 && status = 0 then 1 else 0
+            else 0
+
 // TEST UNIT READY (opcode 0x00, 6-byte CDB)
 let scsiTestUnitReady () =
     vscsiSetupReqHdr ()
@@ -1294,6 +1405,23 @@ let scsiRead (lba: int) (dataBuf: int) (blockSize: int) =
     ptrWrite8 (cdb + 7) 0                       // transfer length high = 0
     ptrWrite8 (cdb + 8) 1                       // transfer length low = 1 block
     vscsiSubmit dataBuf blockSize
+
+// WRITE(10) (opcode 0x2A) — write one sector
+let scsiWrite (lba: int) (dataBuf: int) (blockSize: int) =
+    vscsiSetupReqHdr ()
+    let cdb = vscsiReqBuf + 19
+    let mutable i = 0
+    while i < 32 do
+        ptrWrite8 (cdb + i) 0
+        i <- i + 1
+    ptrWrite8 cdb 0x2A                          // opcode
+    ptrWrite8 (cdb + 2) ((lba >>> 24) &&& 0xFF) // LBA big-endian
+    ptrWrite8 (cdb + 3) ((lba >>> 16) &&& 0xFF)
+    ptrWrite8 (cdb + 4) ((lba >>> 8) &&& 0xFF)
+    ptrWrite8 (cdb + 5) (lba &&& 0xFF)
+    ptrWrite8 (cdb + 7) 0                       // transfer length high = 0
+    ptrWrite8 (cdb + 8) 1                       // transfer length low = 1 block
+    vscsiSubmitOut dataBuf blockSize
 
 // ============================================================================
 // Ring buffer (physical memory, lock-free SPSC)
@@ -1585,6 +1713,39 @@ let tscToLapic (tscDelta: int) =
     else 1000000
 
 // ============================================================================
+// SMP: Per-CPU state
+// ============================================================================
+
+let maxCpus = 4
+let perCpuEntrySize = 64  // bytes per CPU entry
+// Per-CPU layout:
+//  +0:  currentPid (8)
+//  +8:  idleSaveRSP (8)
+//  +16: idleSaveRBP (8)
+//  +24: idleSaveRBX (8)
+//  +32: idleCtxPtr (8)
+//  +40: lastSched (8)
+
+let mutable perCpuTable = 0
+
+let getLapicId () =
+    (ptrRead32 (lapicBase + 0x20)) >>> 24
+
+let getMyPid () = ptrRead64 (perCpuTable + getLapicId () * perCpuEntrySize)
+let setMyPid (pid: int) = ptrWrite64 (perCpuTable + getLapicId () * perCpuEntrySize) pid
+
+let perCpuInit () =
+    perCpuTable <- pageAllocContiguous 1
+    if perCpuTable <> 0 then
+        memzero perCpuTable 4096
+    // Allocate lock page (separate cache lines)
+    let lockPage = pageAllocContiguous 1
+    if lockPage <> 0 then
+        memzero lockPage 4096
+        schedLock <- lockPage
+        pageAllocLock <- lockPage + 64
+
+// ============================================================================
 // Process table
 // ============================================================================
 
@@ -1598,6 +1759,8 @@ let PROC_RUNNING = 2
 let PROC_SLEEPING = 3
 [<Literal>]
 let PROC_DEAD = 4
+[<Literal>]
+let PROC_YIELDING = 5
 
 let maxProcs = 16
 let procEntrySize = 64  // bytes per process descriptor
@@ -1648,14 +1811,28 @@ let mutable newProcessClosure = 0
 
 // Called when a spawned process's closure returns.
 // Marks itself dead and switches back to the scheduler.
+// BSP: acquires schedLock, transfers to scheduler.
+// AP: no lock needed (DEAD not schedulable, so no race).
 let processExit () =
-    let d = procDesc currentPid
-    ptrWrite64 (d + procState) PROC_DEAD
-    let schedD = procDesc 0
-    let schedCtx = ptrRead64 (schedD + procCtxPtr)
-    currentPid <- 0
-    processSwitch (d + procSaveRSP) (schedD + procSaveRSP) schedCtx
-    // Should never reach here
+    let myPid = getMyPid ()
+    let d = procDesc myPid
+    let cpuId = getLapicId ()
+    if cpuId = 0 then
+        spinLock schedLock
+        ptrWrite64 (d + procState) PROC_DEAD
+        let schedD = procDesc 0
+        let schedCtx = ptrRead64 (schedD + procCtxPtr)
+        currentPid <- 0
+        setMyPid 0
+        // schedLock transfers to scheduler (it will inherit the held lock)
+        processSwitch (d + procSaveRSP) (schedD + procSaveRSP) schedCtx
+    else
+        // AP: set DEAD (not schedulable, no race), no lock needed
+        ptrWrite64 (d + procState) PROC_DEAD
+        let save = perCpuTable + cpuId * perCpuEntrySize + 8
+        let ctx = ptrRead64 (perCpuTable + cpuId * perCpuEntrySize + 32)
+        setMyPid 0
+        processSwitch (d + procSaveRSP) save ctx
     ()
 
 // Find a free process slot
@@ -1720,8 +1897,8 @@ let spawn (f: unit -> unit) : int =
             ptrWrite64 (ctx + ctxCleanerTableCount) 0
             ptrWrite64 (ctx + ctxCleanerTableCap) 256
 
-        // Allocate stack (16 pages = 64KB — each function frame is ≥4096 bytes)
-        let stackPages = 16
+        // Allocate stack (32 pages = 128KB — env tuple extraction inflates frames)
+        let stackPages = 32
         let stackBase = pageAllocContiguous stackPages
         if stackBase = 0 then -1
         else
@@ -1753,9 +1930,12 @@ let spawn (f: unit -> unit) : int =
             ptrWrite8 (tramp + ti) trampBytes.[ti]
             ti <- ti + 1
 
-        // Stack: [trampoline address] — processSwitch's `ret` target
-        let newSP = stackTop - 8
-        ptrWrite64 newSP tramp
+        // Stack layout matches processSwitch push order:
+        // [top] resume/trampoline addr, [+8] R15=0, [+16] R13=0
+        let newSP = stackTop - 24
+        ptrWrite64 newSP tramp            // resume address (trampoline)
+        ptrWrite64 (newSP + 8) 0          // R15 (popped at resume label)
+        ptrWrite64 (newSP + 16) 0         // R13 (popped at resume label)
 
         // Save area: RSP, RBP, RBX
         ptrWrite64 (d + procSaveRSP) newSP
@@ -1852,27 +2032,26 @@ let timerPop () =
 // Scheduler
 // ============================================================================
 
-let switchTo (pid: int) =
-    let prevPid = currentPid
-    let prev = procDesc prevPid
-    let next = procDesc pid
-    ptrWrite64 (prev + procState) PROC_READY
-    ptrWrite64 (next + procState) PROC_RUNNING
-    currentPid <- pid
-    let nextCtx = ptrRead64 (next + procCtxPtr)
-    processSwitch (prev + procSaveRSP) (next + procSaveRSP) nextCtx
+// Per-CPU last-scheduled PID for round-robin fairness
+// Stored at perCpuTable + cpuId * perCpuEntrySize + 40
+let getLastSched () =
+    ptrRead64 (perCpuTable + getLapicId () * perCpuEntrySize + 40)
+let setLastSched (pid: int) =
+    ptrWrite64 (perCpuTable + getLapicId () * perCpuEntrySize + 40) pid
 
 let findNextReady () =
-    // Round-robin starting from currentPid + 1
+    // Round-robin starting from last scheduled + 1
+    let last = getLastSched ()
     let mutable i = 1
     let mutable found = -1
     while i < maxProcs && found = -1 do
-        let pid = ((currentPid + i) - ((currentPid + i) / maxProcs) * maxProcs)
+        let pid = ((last + i) - ((last + i) / maxProcs) * maxProcs)
         let pid2 = if pid < 0 then pid + maxProcs else pid
         if pid2 > 0 then  // skip PID 0 (scheduler)
             if ptrRead64 (procDesc pid2 + procState) = PROC_READY then
                 found <- pid2
         i <- i + 1
+    if found > 0 then setLastSched found
     found
 
 let checkTimers () =
@@ -1891,14 +2070,26 @@ let checkTimers () =
             cont <- 0
 
 let yield_ () =
-    let d = procDesc currentPid
-    ptrWrite64 (d + procState) PROC_READY
-    let schedD = procDesc 0
-    ptrWrite64 (schedD + procState) PROC_RUNNING
-    let prevPid = currentPid
-    currentPid <- 0
-    let schedCtx = ptrRead64 (schedD + procCtxPtr)
-    processSwitch (d + procSaveRSP) (schedD + procSaveRSP) schedCtx
+    let myPid = getMyPid ()
+    let d = procDesc myPid
+    let cpuId = getLapicId ()
+    if cpuId = 0 then
+        spinLock schedLock
+        ptrWrite64 (d + procState) PROC_READY
+        let schedD = procDesc 0
+        currentPid <- 0
+        setMyPid 0
+        let schedCtx = ptrRead64 (schedD + procCtxPtr)
+        // schedLock transfers to BSP scheduler
+        processSwitch (d + procSaveRSP) (schedD + procSaveRSP) schedCtx
+    else
+        // AP: set YIELDING (not schedulable until AP scheduler converts to READY)
+        // No lock needed — YIELDING prevents other CPUs from dispatching
+        ptrWrite64 (d + procState) PROC_YIELDING
+        let save = perCpuTable + cpuId * perCpuEntrySize + 8
+        let ctx = ptrRead64 (perCpuTable + cpuId * perCpuEntrySize + 32)
+        setMyPid 0
+        processSwitch (d + procSaveRSP) save ctx
 
 // ============================================================================
 // Channel wakeup (ring buffer + process wake)
@@ -1949,29 +2140,42 @@ let rec clearWaiters (evt: Event) =
 
 // Blocking sync: tries event, if not ready, sleeps until woken
 // Uses double-check pattern for ISR safety (WaitFlag)
+// BSP: acquires schedLock, transfers to scheduler.
+// AP: acquires schedLock for state/waiter setup, releases before processSwitch.
 let sync (evt: Event) (timeoutTsc: int) : int =
     let r = trySync evt
     if r <> NOT_READY then r
     else
-        let d = procDesc currentPid
+        spinLock schedLock
+        let myPid = getMyPid ()
+        let d = procDesc myPid
         ptrWrite64 (d + procState) PROC_SLEEPING
-        registerWaiters evt currentPid
+        registerWaiters evt myPid
         // Double-check: event may have become ready between trySync and registerWaiters
         let r2 = trySync evt
         if r2 <> NOT_READY then
             clearWaiters evt
             ptrWrite64 (d + procState) PROC_RUNNING
+            spinUnlock schedLock
             r2
         else
             if timeoutTsc > 0 then
                 ptrWrite64 (d + procWakeDeadline) (cpuRdtsc () + timeoutTsc)
-            // Switch to scheduler
-            let schedD = procDesc 0
-            ptrWrite64 (schedD + procState) PROC_RUNNING
-            let prevPid = currentPid
-            currentPid <- 0
-            processSwitch (d + procSaveRSP) (schedD + procSaveRSP) (ptrRead64 (schedD + procCtxPtr))
-            // Woken up — try again
+            let cpuId = getLapicId ()
+            if cpuId = 0 then
+                // BSP: schedLock transfers to scheduler
+                let schedD = procDesc 0
+                currentPid <- 0
+                setMyPid 0
+                processSwitch (d + procSaveRSP) (schedD + procSaveRSP) (ptrRead64 (schedD + procCtxPtr))
+            else
+                // AP: release schedLock before processSwitch (SLEEPING not schedulable)
+                spinUnlock schedLock
+                let save = perCpuTable + cpuId * perCpuEntrySize + 8
+                let ctxVal = ptrRead64 (perCpuTable + cpuId * perCpuEntrySize + 32)
+                setMyPid 0
+                processSwitch (d + procSaveRSP) save ctxVal
+            // Woken up — lock is NOT held
             clearWaiters evt
             trySync evt
 
@@ -2108,8 +2312,7 @@ let virtioNetInit () =
     // Unmask MSI-X
     if msixCap <> 0 then
         msixUnmask vnetBus vnetDev vnetFunc msixCap
-        puts [| 91; 78; 69; 84; 93; 32; 77; 83; 73; 45; 88; 32; 101; 110; 97; 98; 108; 101; 100; 10 |]
-        // "[NET] MSI-X enabled\n"
+        putS "[NET] MSI-X enabled\n"
 
     // DRIVER_OK
     portOut8 (bar0 + 0x12) 7
@@ -2117,7 +2320,7 @@ let virtioNetInit () =
     // Read MAC from device config
     // With MSI-X config space is at bar0+0x18, without at bar0+0x14
     let cfgOff = if msixCap <> 0 then 0x18 else 0x14
-    puts [| 91; 78; 69; 84; 93; 32; 77; 65; 67; 61 |]  // "[NET] MAC="
+    putS "[NET] MAC="
     let mutable mi = 0
     while mi < 6 do
         let b = portIn8 (bar0 + cfgOff + mi)
@@ -2126,9 +2329,9 @@ let virtioNetInit () =
         mi <- mi + 1
     nl ()
 
-    puts [| 91; 78; 69; 84; 93; 32; 82; 88; 113; 61 |]  // "[NET] RXq="
+    putS "[NET] RXq="
     putd rxSize
-    puts [| 32; 84; 88; 113; 61 |]  // " TXq="
+    putS " TXq="
     putd txSize
     nl ()
 
@@ -2161,12 +2364,11 @@ let nicDriverProc (rxRing: int) (txReqRing: int) =
     // Notify device (RX queue = 0)
     portOut16 (vnetBar0 + 0x10) 0
 
-    puts [| 91; 78; 69; 84; 93; 32; 82; 88; 32; 112; 111; 115; 116; 101; 100; 32 |]
-    // "[NET] RX posted "
+    putS "[NET] RX posted "
     putd posted
-    puts [| 32; 98; 117; 102; 115; 10 |]  // " bufs\n"
+    putS " bufs\n"
 
-    // Main event loop (while loop — let rec closures don't work in spawned procs)
+    // Main event loop
     let mutable nicRunning = 1
     while nicRunning = 1 do
         // Drain RX used ring
@@ -2196,7 +2398,7 @@ let nicDriverProc (rxRing: int) (txReqRing: int) =
         while txMsg > 0 do
             // Msg layout: [pktLen:i32 at +0][virtio_net_hdr + frame at +4]
             let pktLen = msgReadI32 txMsg 0
-            puts [| 91; 78; 73; 67; 93; 32; 84; 88; 32; 108; 61 |]  // "[NIC] TX l="
+            putS "[NIC] TX l="
             putd pktLen
             let di = vqAllocDescQ vnetTxQI
             if di >= 0 then
@@ -2215,17 +2417,17 @@ let nicDriverProc (rxRing: int) (txReqRing: int) =
                         txTimeout <- txTimeout - 1
                         cpuPause ()
                 if txDone = 1 then
-                    puts [| 32; 111; 107; 10 |]  // " ok\n"
+                    putS " ok\n"
                 else
-                    puts [| 32; 116; 105; 109; 101; 111; 117; 116; 10 |]  // " timeout\n"
+                    putS " timeout\n"
             else
-                puts [| 32; 110; 111; 100; 101; 115; 99; 10 |]  // " nodesc\n"
+                putS " nodesc\n"
             msgRelease txMsg
             txMsg <- ringTryRead txReqRing
 
         // Block: register TX ring waiter manually + sync on WaitFlag for RX
         let pollTimeout = (5000000 / 256) * tscPerLapicX256
-        ringSetWaiter txReqRing currentPid
+        ringSetWaiter txReqRing (getMyPid ())
         if vnetRxFlag <> 0 then
             let _ = sync (WaitFlag vnetRxFlag) pollTimeout
             ()
@@ -2310,11 +2512,10 @@ let sendPing (txReqRing: int) (gwMacBase: int) =
         ptrWrite8 (icmp + 2) ((icmpCk >>> 8) &&& 0xFF)
         ptrWrite8 (icmp + 3) (icmpCk &&& 0xFF)
         let _ = ringTryWriteWake txReqRing ping
-        puts [| 91; 78; 69; 84; 93; 32; 80; 73; 78; 71; 10 |]  // "[NET] PING\n"
+        putS "[NET] PING\n"
 
 let netTestProc (rxRing: int) (txReqRing: int) =
-    puts [| 91; 78; 69; 84; 93; 32; 84; 101; 115; 116; 32; 114; 101; 97; 100; 121; 10 |]
-    // "[NET] Test ready\n"
+    putS "[NET] Test ready\n"
 
     // Send ARP request for gateway (10.0.2.2) to trigger SLIRP response
     let probe = msgAlloc (4 + 10 + 42)  // len prefix + virtio hdr + ARP frame
@@ -2363,10 +2564,9 @@ let netTestProc (rxRing: int) (txReqRing: int) =
         ptrWrite8 (eth + 38) 10; ptrWrite8 (eth + 39) 0
         ptrWrite8 (eth + 40) 2; ptrWrite8 (eth + 41) 2
         let _ = ringTryWriteWake txReqRing probe
-        puts [| 91; 78; 69; 84; 93; 32; 65; 82; 80; 32; 112; 114; 111; 98; 101; 10 |]
-        // "[NET] ARP probe\n"
+        putS "[NET] ARP probe\n"
 
-    // Main event loop (while loop — let rec closures don't work in spawned procs)
+    // Main event loop
     let mutable pktCount = 0
     let mutable testRunning = 1
     while testRunning = 1 do
@@ -2378,11 +2578,11 @@ let netTestProc (rxRing: int) (txReqRing: int) =
             let eth = payload + 10
             let ethertype = (ptrRead8 (eth + 12) <<< 8) ||| ptrRead8 (eth + 13)
 
-            puts [| 91; 78; 69; 84; 93; 32; 82; 88; 35 |]  // "[NET] RX#"
+            putS "[NET] RX#"
             putd pktCount
-            puts [| 32; 108; 61 |]  // " l="
+            putS " l="
             putd pktLen
-            puts [| 32; 101; 116; 61 |]  // " et="
+            putS " et="
             putx16 ethertype
             nl ()
 
@@ -2390,7 +2590,7 @@ let netTestProc (rxRing: int) (txReqRing: int) =
             if ethertype = 0x0806 then
                 let arpOp = (ptrRead8 (eth + 20) <<< 8) ||| ptrRead8 (eth + 21)
                 if arpOp = 2 then  // ARP reply — log gateway MAC and send ping
-                    puts [| 91; 78; 69; 84; 93; 32; 65; 82; 80; 32; 103; 119; 10 |]  // "[NET] ARP gw\n"
+                    putS "[NET] ARP gw\n"
                     // Gateway MAC is at eth+22 (sender hardware address in ARP reply)
                     sendPing txReqRing (eth + 22)
                 else if arpOp = 1 then  // ARP request
@@ -2450,8 +2650,7 @@ let netTestProc (rxRing: int) (txReqRing: int) =
                             qi <- qi + 1
                         // Send ARP reply
                         let _ = ringTryWriteWake txReqRing reply
-                        puts [| 91; 78; 69; 84; 93; 32; 65; 82; 80; 32; 114; 101; 112; 108; 121; 10 |]
-                        // "[NET] ARP reply\n"
+                        putS "[NET] ARP reply\n"
 
             // IPv4 ICMP (ethertype 0x0800, protocol 1)
             else if ethertype = 0x0800 then
@@ -2506,14 +2705,1923 @@ let netTestProc (rxRing: int) (txReqRing: int) =
                             ptrWrite8 (reth + 37) (newCk &&& 0xFF)
                             // Send
                             let _ = ringTryWriteWake txReqRing reply
-                            puts [| 91; 78; 69; 84; 93; 32; 73; 67; 77; 80; 32; 114; 101; 112; 108; 121; 10 |]
-                            // "[NET] ICMP reply\n"
+                            putS "[NET] ICMP reply\n"
                     else if icmpType = 0 then  // Echo reply (PONG)
-                        puts [| 91; 78; 69; 84; 93; 32; 80; 79; 78; 71; 10 |]
-                        // "[NET] PONG\n"
+                        putS "[NET] PONG\n"
 
             msgRelease pktMsg
         pktCount <- pktCount + 1
+
+// ============================================================================
+// xHCI USB 3.0 Host Controller + USB Keyboard / Mouse / Mass Storage
+// ============================================================================
+
+// --- Helpers ---
+let memcpy (dst: int) (src: int) (len: int) =
+    let mutable i = 0
+    while i < len do
+        ptrWrite8 (dst + i) (ptrRead8 (src + i))
+        i <- i + 1
+
+let pciReadBar64 (bus: int) (dev: int) (func: int) (barIdx: int) =
+    let lo = pciRead32 bus dev func (0x10 + barIdx * 4)
+    let hi = pciRead32 bus dev func (0x10 + (barIdx + 1) * 4)
+    (lo &&& ~~~0xF) ||| (hi <<< 32)
+
+// --- TRB type constants ---
+let TRB_NORMAL = 1
+let TRB_SETUP = 2
+let TRB_DATA = 3
+let TRB_STATUS = 4
+let TRB_LINK = 6
+let TRB_ENABLE_SLOT = 9
+let TRB_ADDRESS_DEVICE = 11
+let TRB_CONFIGURE_EP = 12
+let TRB_NOOP_CMD = 23
+let TRB_TRANSFER_EVENT = 32
+let TRB_CMD_COMPLETION = 33
+let TRB_PORT_STATUS_CHANGE = 34
+let CC_SUCCESS = 1
+let CC_SHORT_PACKET = 13
+let XSPEED_FULL = 1
+let XSPEED_LOW = 2
+let XSPEED_HIGH = 3
+let XSPEED_SUPER = 4
+let EP_CONTROL = 4
+let EP_BULK_OUT = 2
+let EP_BULK_IN = 6
+let EP_INTR_IN = 7
+let USB_DESC_DEVICE = 1
+let USB_DESC_CONFIG = 2
+let USB_DESC_INTERFACE = 4
+let USB_DESC_ENDPOINT = 5
+let USB_CLASS_HID = 3
+let USB_CLASS_MSC = 8
+let HID_PROTO_KBD = 1
+let HID_PROTO_MOUSE = 2
+let CBW_SIG = 0x43425355
+let CSW_SIG = 0x53425355
+let CMD_RING_SIZE = 64
+let EVT_RING_SIZE = 256
+let TR_RING_SIZE = 64
+
+// --- Struct types ---
+[<Struct>]
+type Trb = {
+    mutable paramLo: int
+    mutable paramHi: int
+    mutable status: int
+    mutable control: int
+}
+
+[<Struct>]
+type ErstEntry = {
+    mutable rsBaseLo: int
+    mutable rsBaseHi: int
+    mutable rsSize: int
+    mutable rsvd: int
+}
+
+// xHCI Slot Context (32 bytes)
+[<Struct>]
+type XhciSlotCtx = {
+    [<Bits 20>] mutable routeString: int
+    [<Bits 4>]  mutable speed: int
+    [<Bits 1>]  mutable rsvd0: int
+    [<Bits 1>]  mutable mtt: int
+    [<Bits 1>]  mutable hub: int
+    [<Bits 5>]  mutable ctxEntries: int
+    [<Bits 16>] mutable maxExitLatency: int
+    [<Bits 8>]  mutable rootHubPort: int
+    [<Bits 8>]  mutable numPorts: int
+    mutable dw2: int
+    mutable dw3: int
+    mutable dw4: int
+    mutable dw5: int
+    mutable dw6: int
+    mutable dw7: int
+}
+
+// xHCI Endpoint Context (32 bytes)
+[<Struct>]
+type XhciEpCtx = {
+    [<Bits 3>]  mutable epState: int
+    [<Bits 5>]  mutable rsvd0: int
+    [<Bits 2>]  mutable mult: int
+    [<Bits 5>]  mutable maxPStreams: int
+    [<Bits 1>]  mutable rsvd1: int
+    [<Bits 8>]  mutable interval: int
+    [<Bits 8>]  mutable rsvd2: int
+    [<Bits 1>]  mutable rsvd3: int
+    [<Bits 2>]  mutable cErr: int
+    [<Bits 3>]  mutable epType: int
+    [<Bits 2>]  mutable rsvd4: int
+    [<Bits 8>]  mutable maxBurstSize: int
+    [<Bits 16>] mutable maxPacketSize: int
+    mutable trDeqLo: int
+    mutable trDeqHi: int
+    [<Bits 16>] mutable avgTrbLen: int
+    [<Bits 16>] mutable maxESITPayload: int
+    mutable dw5: int
+    mutable dw6: int
+    mutable dw7: int
+}
+
+// xHCI Input Control Context (32 bytes)
+[<Struct>]
+type XhciInputCtrlCtx = {
+    mutable dropFlags: int
+    mutable addFlags: int
+    mutable dw2: int
+    mutable dw3: int
+    mutable dw4: int
+    mutable dw5: int
+    mutable dw6: int
+    mutable dw7: int
+}
+
+// xHCI Interrupter Register Set (32 bytes)
+[<Struct>]
+type XhciIntr = {
+    mutable iman: int
+    mutable imod: int
+    mutable erstsz: int
+    mutable rsvd: int
+    mutable erstbaLo: int
+    mutable erstbaHi: int
+    mutable erdpLo: int
+    mutable erdpHi: int
+}
+
+// --- xHCI global state ---
+let mutable xhciFound = 0
+let mutable xhciBus = 0
+let mutable xhciDev = 0
+let mutable xhciFunc = 0
+let mutable xhciBar = 0
+
+let mutable xhciOpBase = 0
+let mutable xhciRtBase = 0
+let mutable xhciDbBase = 0
+let mutable xhciMaxSlots = 0
+let mutable xhciMaxPorts = 0
+let mutable xhciCtxSize = 32
+
+// Command ring
+let mutable xhciCmdRing = 0
+let mutable xhciCmdIdx = 0
+let mutable xhciCmdCycle = 1
+
+// Event ring
+let mutable xhciEvtRing = 0
+let mutable xhciEvtIdx = 0
+let mutable xhciEvtCycle = 1
+let mutable xhciEvtErst = 0
+
+// DCBAAP
+let mutable xhciDcbaap = 0
+
+// Per-slot context pages
+let mutable xhciOutCtx = Array.zeroCreate<int> 128
+let mutable xhciInCtx = Array.zeroCreate<int> 128
+
+// Transfer rings: indexed by slot*32+dci
+let mutable xhciTrBase = Array.zeroCreate<int> 4096
+let mutable xhciTrIdx = Array.zeroCreate<int> 4096
+let mutable xhciTrCycle = Array.zeroCreate<int> 4096
+
+// Device info per slot
+let mutable xhciSlotPort = Array.zeroCreate<int> 128
+let mutable xhciSlotSpeed = Array.zeroCreate<int> 128
+
+// Interrupt notification
+let mutable xhciEvtFlag = 0
+
+// Current event TRB (set by xhciPollEvent)
+let mutable xEvtParamLo = 0
+let mutable xEvtParamHi = 0
+let mutable xEvtStatus = 0
+let mutable xEvtControl = 0
+
+// USB device tracking
+let mutable usbKbdSlot = 0
+let mutable usbKbdDci = 0
+let mutable usbKbdBuf = 0
+let mutable usbMouseSlot = 0
+let mutable usbMouseDci = 0
+let mutable usbMouseBuf = 0
+let mutable usbMscSlot = 0
+let mutable usbMscDciIn = 0
+let mutable usbMscDciOut = 0
+let mutable usbMscBuf = 0
+let mutable usbMscTag = 0
+
+// --- PCI discovery ---
+let xhciPciScan () =
+    let mutable dev = 0
+    while dev < 32 && xhciFound = 0 do
+        let mutable func = 0
+        while func < 8 && xhciFound = 0 do
+            let id = pciRead32 0 dev func 0x00
+            let vid = id &&& 0xFFFF
+            if vid <> 0xFFFF then
+                let classCode = pciRead32 0 dev func 0x08
+                let baseClass = (classCode >>> 24) &&& 0xFF
+                let subClass = (classCode >>> 16) &&& 0xFF
+                let progIf = (classCode >>> 8) &&& 0xFF
+                if baseClass = 0x0C && subClass = 0x03 && progIf = 0x30 then
+                    xhciBar <- pciReadBar64 0 dev func 0
+                    xhciBus <- 0
+                    xhciDev <- dev
+                    xhciFunc <- func
+                    xhciFound <- 1
+            func <- func + 1
+        dev <- dev + 1
+
+// --- TRB helpers ---
+let trbType (ctrl: int) = (ctrl >>> 10) &&& 0x3F
+let trbSlotId (ctrl: int) = (ctrl >>> 24) &&& 0xFF
+let trbCompCode (st: int) = (st >>> 24) &&& 0xFF
+
+// --- Ring management ---
+let xhciCmdPut (plo: int) (phi: int) (st: int) (ty: int) (flags: int) =
+    let off = xhciCmdRing + xhciCmdIdx * 16
+    let mutable t = structAt<Trb> off
+    t.paramLo <- plo
+    t.paramHi <- phi
+    t.status <- st
+    t.control <- xhciCmdCycle ||| (ty <<< 10) ||| flags
+    xhciCmdIdx <- xhciCmdIdx + 1
+    if xhciCmdIdx >= CMD_RING_SIZE - 1 then
+        let loff = xhciCmdRing + xhciCmdIdx * 16
+        let mutable lt = structAt<Trb> loff
+        lt.paramLo <- xhciCmdRing &&& 0xFFFFFFFF
+        lt.paramHi <- (xhciCmdRing >>> 32) &&& 0xFFFFFFFF
+        lt.status <- 0
+        lt.control <- xhciCmdCycle ||| (TRB_LINK <<< 10) ||| (1 <<< 1)
+        xhciCmdCycle <- xhciCmdCycle ^^^ 1
+        xhciCmdIdx <- 0
+    ptrWrite32 (xhciDbBase + 0) 0
+
+let xhciAllocTrRing (slot: int) (dci: int) =
+    let idx = slot * 32 + dci
+    let page = pageAlloc ()
+    if page <> 0 then
+        memzero page 4096
+        xhciTrBase.[idx] <- page
+        xhciTrIdx.[idx] <- 0
+        xhciTrCycle.[idx] <- 1
+    page
+
+let xhciTrPut (slot: int) (dci: int) (plo: int) (phi: int) (st: int) (ctrl: int) =
+    let idx = slot * 32 + dci
+    let ring = xhciTrBase.[idx]
+    let wi = xhciTrIdx.[idx]
+    let cyc = xhciTrCycle.[idx]
+    let off = ring + wi * 16
+    let mutable t = structAt<Trb> off
+    t.paramLo <- plo
+    t.paramHi <- phi
+    t.status <- st
+    t.control <- (ctrl &&& ~~~1) ||| cyc
+    let nextWi = wi + 1
+    if nextWi >= TR_RING_SIZE - 1 then
+        let loff = ring + nextWi * 16
+        let mutable lt = structAt<Trb> loff
+        lt.paramLo <- ring &&& 0xFFFFFFFF
+        lt.paramHi <- (ring >>> 32) &&& 0xFFFFFFFF
+        lt.status <- 0
+        lt.control <- cyc ||| (TRB_LINK <<< 10) ||| (1 <<< 1)
+        xhciTrCycle.[idx] <- cyc ^^^ 1
+        xhciTrIdx.[idx] <- 0
+    else
+        xhciTrIdx.[idx] <- nextWi
+
+let xhciRingDoorbell (slot: int) (dci: int) =
+    ptrWrite32 (xhciDbBase + slot * 4) dci
+
+let xhciPollEvent () =
+    let off = xhciEvtRing + xhciEvtIdx * 16
+    let ctrl = ptrRead32 (off + 12)
+    if (ctrl &&& 1) = xhciEvtCycle then
+        xEvtParamLo <- ptrRead32 off
+        xEvtParamHi <- ptrRead32 (off + 4)
+        xEvtStatus <- ptrRead32 (off + 8)
+        xEvtControl <- ctrl
+        1
+    else 0
+
+let xhciAckEvent () =
+    xhciEvtIdx <- xhciEvtIdx + 1
+    if xhciEvtIdx >= EVT_RING_SIZE then
+        xhciEvtIdx <- 0
+        xhciEvtCycle <- xhciEvtCycle ^^^ 1
+    let erdp = xhciEvtRing + xhciEvtIdx * 16
+    let mutable intr = structAt<XhciIntr> (xhciRtBase + 0x20)
+    intr.erdpLo <- (erdp &&& 0xFFFFFFFF) ||| 0x8
+    intr.erdpHi <- (erdp >>> 32) &&& 0xFFFFFFFF
+
+let xhciWaitEvent (evtType: int) =
+    let mutable found = 0
+    let mutable loops = 0
+    while found = 0 && loops < 1000000 do
+        if xhciPollEvent () = 1 then
+            let ty = trbType xEvtControl
+            if ty = evtType then
+                found <- 1
+            else
+                xhciAckEvent ()
+        else
+            cpuPause ()
+        loops <- loops + 1
+    if found = 1 then
+        let cc = trbCompCode xEvtStatus
+        xhciAckEvent ()
+        cc
+    else 0
+
+let xhciCommand (plo: int) (phi: int) (st: int) (ty: int) (flags: int) =
+    xhciCmdPut plo phi st ty flags
+    xhciWaitEvent TRB_CMD_COMPLETION
+
+// --- Context helpers using struct types ---
+let xhciInputCtrlCtx (inCtx: int) (addFlags: int) (dropFlags: int) =
+    let mutable ctx = structAt<XhciInputCtrlCtx> inCtx
+    ctx.dropFlags <- dropFlags
+    ctx.addFlags <- addFlags
+    ctx.dw2 <- 0
+    ctx.dw3 <- 0
+    ctx.dw4 <- 0
+    ctx.dw5 <- 0
+    ctx.dw6 <- 0
+    ctx.dw7 <- 0
+
+let xhciWriteSlotCtx (inCtx: int) (spd: int) (routeStr: int) (ctxEntries: int) (port: int) =
+    let mutable sc = structAt<XhciSlotCtx> (inCtx + xhciCtxSize)
+    sc.routeString <- routeStr
+    sc.speed <- spd
+    sc.rsvd0 <- 0
+    sc.mtt <- 0
+    sc.hub <- 0
+    sc.ctxEntries <- ctxEntries
+    sc.maxExitLatency <- 0
+    sc.rootHubPort <- port
+    sc.numPorts <- 0
+    sc.dw2 <- 0
+    sc.dw3 <- 0
+    sc.dw4 <- 0
+    sc.dw5 <- 0
+    sc.dw6 <- 0
+    sc.dw7 <- 0
+
+let xhciWriteEpCtx (inCtx: int) (dci: int) (epTy: int) (maxPacket: int) (maxBurst: int) (intv: int) (trDeqAddr: int) (dcs: int) =
+    let mutable ep = structAt<XhciEpCtx> (inCtx + (dci + 1) * xhciCtxSize)
+    ep.epState <- 0
+    ep.rsvd0 <- 0
+    ep.mult <- 0
+    ep.maxPStreams <- 0
+    ep.rsvd1 <- 0
+    ep.interval <- intv
+    ep.rsvd2 <- 0
+    ep.rsvd3 <- 0
+    ep.cErr <- 3
+    ep.epType <- epTy
+    ep.rsvd4 <- 0
+    ep.maxBurstSize <- maxBurst
+    ep.maxPacketSize <- maxPacket
+    ep.trDeqLo <- (trDeqAddr &&& 0xFFFFFFFF) ||| dcs
+    ep.trDeqHi <- (trDeqAddr >>> 32) &&& 0xFFFFFFFF
+    let avgTrb = if epTy = EP_CONTROL then 8 elif epTy = EP_INTR_IN then maxPacket else 1024
+    ep.avgTrbLen <- avgTrb
+    ep.maxESITPayload <- 0
+    ep.dw5 <- 0
+    ep.dw6 <- 0
+    ep.dw7 <- 0
+
+// --- Controller initialization ---
+let xhciInit () =
+    if xhciFound = 0 then ()
+    else
+
+    let bar = xhciBar
+    pciEnableBusMaster xhciBus xhciDev xhciFunc
+
+    let capLen = ptrRead32 bar &&& 0xFF
+    let hcsParams1 = ptrRead32 (bar + 0x04)
+    let hcsParams2 = ptrRead32 (bar + 0x08)
+    let hccParams1 = ptrRead32 (bar + 0x10)
+    let dbOff = ptrRead32 (bar + 0x14)
+    let rtsOff = ptrRead32 (bar + 0x18)
+
+    xhciOpBase <- bar + capLen
+    xhciDbBase <- bar + (dbOff &&& ~~~3)
+    xhciRtBase <- bar + (rtsOff &&& ~~~0x1F)
+    xhciMaxSlots <- hcsParams1 &&& 0xFF
+    xhciMaxPorts <- (hcsParams1 >>> 24) &&& 0xFF
+    if hccParams1 &&& 0x04 <> 0 then xhciCtxSize <- 64
+
+    putS "[XHCI] slots="
+    putd xhciMaxSlots
+    putS " ports="
+    putd xhciMaxPorts
+    putS " ctx="
+    putd xhciCtxSize
+    nl ()
+
+    let op = xhciOpBase
+
+    // Stop controller
+    let cmd = ptrRead32 op
+    ptrWrite32 op (cmd &&& ~~~1)
+    let mutable w = 0
+    while w < 100000 && (ptrRead32 (op + 0x04) &&& 1) = 0 do
+        cpuPause ()
+        w <- w + 1
+
+    // Reset controller
+    ptrWrite32 op 0x02
+    w <- 0
+    while w < 1000000 && (ptrRead32 op &&& 0x02) <> 0 do
+        cpuPause ()
+        w <- w + 1
+    w <- 0
+    while w < 1000000 && (ptrRead32 (op + 0x04) &&& 0x0800) <> 0 do
+        cpuPause ()
+        w <- w + 1
+
+    putS "[XHCI] Reset OK\n"
+
+    // Configure max device slots
+    let maxSlots = if xhciMaxSlots > 64 then 64 else xhciMaxSlots
+    ptrWrite32 (op + 0x38) maxSlots
+
+    // Allocate DCBAAP
+    xhciDcbaap <- pageAlloc ()
+    memzero xhciDcbaap 4096
+    ptrWrite32 (op + 0x30) (xhciDcbaap &&& 0xFFFFFFFF)
+    ptrWrite32 (op + 0x34) ((xhciDcbaap >>> 32) &&& 0xFFFFFFFF)
+
+    // Handle scratchpad buffers
+    let spHi = (hcsParams2 >>> 21) &&& 0x1F
+    let spLo = (hcsParams2 >>> 27) &&& 0x1F
+    let scratchCount = (spHi <<< 5) ||| spLo
+    if scratchCount > 0 then
+        putS "[XHCI] SP="
+        putd scratchCount
+        nl ()
+        let spArray = pageAlloc ()
+        memzero spArray 4096
+        let mutable si = 0
+        while si < scratchCount && si < 256 do
+            let spPage = pageAlloc ()
+            if spPage <> 0 then
+                memzero spPage 4096
+                ptrWrite64 (spArray + si * 8) spPage
+            si <- si + 1
+        ptrWrite64 xhciDcbaap spArray
+
+    // Allocate command ring
+    xhciCmdRing <- pageAlloc ()
+    memzero xhciCmdRing 4096
+    xhciCmdIdx <- 0
+    xhciCmdCycle <- 1
+    ptrWrite32 (op + 0x18) ((xhciCmdRing &&& 0xFFFFFFFF) ||| 1)
+    ptrWrite32 (op + 0x1C) ((xhciCmdRing >>> 32) &&& 0xFFFFFFFF)
+
+    // Allocate event ring + ERST
+    xhciEvtRing <- pageAllocContiguous 2
+    memzero xhciEvtRing 8192
+    xhciEvtIdx <- 0
+    xhciEvtCycle <- 1
+
+    xhciEvtErst <- pageAlloc ()
+    memzero xhciEvtErst 4096
+    let mutable erst = structAt<ErstEntry> xhciEvtErst
+    erst.rsBaseLo <- xhciEvtRing &&& 0xFFFFFFFF
+    erst.rsBaseHi <- (xhciEvtRing >>> 32) &&& 0xFFFFFFFF
+    erst.rsSize <- EVT_RING_SIZE
+    erst.rsvd <- 0
+
+    // Configure interrupter 0
+    let mutable intr0 = structAt<XhciIntr> (xhciRtBase + 0x20)
+    intr0.erstsz <- 1
+    intr0.erdpLo <- xhciEvtRing &&& 0xFFFFFFFF
+    intr0.erdpHi <- (xhciEvtRing >>> 32) &&& 0xFFFFFFFF
+    intr0.erstbaLo <- xhciEvtErst &&& 0xFFFFFFFF
+    intr0.erstbaHi <- (xhciEvtErst >>> 32) &&& 0xFFFFFFFF
+    intr0.imod <- 0
+    intr0.iman <- 0x02
+
+    // Enable MSI-X if available
+    let msixCap = pciFindCap xhciBus xhciDev xhciFunc 0x11
+    if msixCap > 0 then
+        let evtFlagPage = pageAlloc ()
+        if evtFlagPage <> 0 then
+            memzero evtFlagPage 4096
+            xhciEvtFlag <- evtFlagPage
+            msixEnable xhciBus xhciDev xhciFunc msixCap
+            msixSetEntry msixLastTableBase 0 52
+            msixUnmask xhciBus xhciDev xhciFunc msixCap
+            // Build ISR stub for vector 52
+            if isrStubPage <> 0 then
+                let stub52 = isrStubPage + 256
+                let eoiAddr = (0xFEE <<< 20) + 0xB0
+                let fa0 = xhciEvtFlag &&& 0xFF
+                let fa1 = (xhciEvtFlag >>> 8) &&& 0xFF
+                let fa2 = (xhciEvtFlag >>> 16) &&& 0xFF
+                let fa3 = (xhciEvtFlag >>> 24) &&& 0xFF
+                let ea0 = eoiAddr &&& 0xFF
+                let ea1 = (eoiAddr >>> 8) &&& 0xFF
+                let ea2 = (eoiAddr >>> 16) &&& 0xFF
+                let ea3 = (eoiAddr >>> 24) &&& 0xFF
+                let isrBytes = [| 0x50; 0x51;
+                                  0xB9; fa0; fa1; fa2; fa3;
+                                  0xC7; 0x01; 0x01; 0x00; 0x00; 0x00;
+                                  0xB9; ea0; ea1; ea2; ea3;
+                                  0x31; 0xC0;
+                                  0x89; 0x01;
+                                  0x59; 0x58;
+                                  0x48; 0xCF |]
+                let mutable ii = 0
+                while ii < Array.length isrBytes do
+                    ptrWrite8 (stub52 + ii) isrBytes.[ii]
+                    ii <- ii + 1
+                idtSetEntry 52 stub52
+            putS "[XHCI] MSI-X OK\n"
+
+    // Start controller
+    ptrWrite32 op 0x05
+    w <- 0
+    while w < 10000 do
+        cpuPause ()
+        w <- w + 1
+
+    putS "[XHCI] Running\n"
+
+// --- Control transfer ---
+let xhciControlXfer (slot: int) (bmReqType: int) (bRequest: int) (wValue: int) (wIndex: int) (wLength: int) (dataBuf: int) (dataDir: int) =
+    let dci = 1
+    let setupLo = (bmReqType &&& 0xFF) ||| ((bRequest &&& 0xFF) <<< 8) ||| ((wValue &&& 0xFFFF) <<< 16)
+    let setupHi = (wIndex &&& 0xFFFF) ||| ((wLength &&& 0xFFFF) <<< 16)
+    let trt = if wLength = 0 then 0 elif dataDir = 1 then 3 else 2
+    let setupCtrl = (TRB_SETUP <<< 10) ||| (1 <<< 6) ||| (trt <<< 16)
+    xhciTrPut slot dci setupLo setupHi 8 setupCtrl
+
+    if wLength > 0 then
+        let dataLo = dataBuf &&& 0xFFFFFFFF
+        let dataHi = (dataBuf >>> 32) &&& 0xFFFFFFFF
+        let dir = if dataDir = 1 then (1 <<< 16) else 0
+        let dataCtrl = (TRB_DATA <<< 10) ||| dir
+        xhciTrPut slot dci dataLo dataHi (wLength &&& 0x1FFFF) dataCtrl
+
+    let statusDir = if dataDir = 1 && wLength > 0 then 0 else (1 <<< 16)
+    let statusCtrl = (TRB_STATUS <<< 10) ||| (1 <<< 5) ||| statusDir
+    xhciTrPut slot dci 0 0 0 statusCtrl
+    xhciRingDoorbell slot dci
+    xhciWaitEvent TRB_TRANSFER_EVENT
+
+// --- USB standard requests ---
+let usbGetDescriptor (slot: int) (descType: int) (descIdx: int) (buf: int) (len: int) =
+    xhciControlXfer slot 0x80 6 ((descType <<< 8) ||| descIdx) 0 len buf 1
+
+let usbSetConfig (slot: int) (configVal: int) =
+    xhciControlXfer slot 0x00 9 configVal 0 0 0 0
+
+let usbSetProtocol (slot: int) (ifNum: int) (proto: int) =
+    xhciControlXfer slot 0x21 0x0B proto ifNum 0 0 0
+
+let usbSetIdle (slot: int) (ifNum: int) =
+    xhciControlXfer slot 0x21 0x0A 0 ifNum 0 0 0
+
+// --- Device enumeration ---
+let xhciEp0MaxPacket (spd: int) =
+    if spd = XSPEED_LOW then 8
+    elif spd = XSPEED_FULL then 8
+    elif spd = XSPEED_HIGH then 64
+    elif spd = XSPEED_SUPER then 512
+    else 64
+
+let xhciAddressDevice (port: int) (spd: int) =
+    let cc = xhciCommand 0 0 0 TRB_ENABLE_SLOT 0
+    if cc <> CC_SUCCESS then
+        putS "[XHCI] EnableSlot fail\n"
+        0
+    else
+    let slot = trbSlotId xEvtControl
+    putS "[XHCI] slot="
+    putd slot
+    putS " port="
+    putd port
+    putS " spd="
+    putd spd
+    nl ()
+
+    xhciSlotPort.[slot] <- port
+    xhciSlotSpeed.[slot] <- spd
+
+    let outCtx = pageAlloc ()
+    memzero outCtx 4096
+    xhciOutCtx.[slot] <- outCtx
+    ptrWrite64 (xhciDcbaap + slot * 8) outCtx
+
+    let inCtx = pageAlloc ()
+    memzero inCtx 4096
+    xhciInCtx.[slot] <- inCtx
+
+    let ep0Ring = xhciAllocTrRing slot 1
+    if ep0Ring = 0 then
+        putS "[XHCI] EP0 alloc fail\n"
+        0
+    else
+
+    let maxPkt = xhciEp0MaxPacket spd
+    xhciInputCtrlCtx inCtx 0x03 0
+    xhciWriteSlotCtx inCtx spd 0 1 port
+    xhciWriteEpCtx inCtx 1 EP_CONTROL maxPkt 0 0 ep0Ring 1
+
+    let inCtxLo = inCtx &&& 0xFFFFFFFF
+    let inCtxHi = (inCtx >>> 32) &&& 0xFFFFFFFF
+    let addrCc = xhciCommand inCtxLo inCtxHi 0 TRB_ADDRESS_DEVICE (slot <<< 24)
+    if addrCc <> CC_SUCCESS then
+        putS "[XHCI] Addr fail cc="
+        putd addrCc
+        nl ()
+        0
+    else
+        putS "[XHCI] Addressed\n"
+        slot
+
+let xhciConfigureEndpoints (slot: int) (numEps: int) (epDcis: int) (epTypes: int) (epMaxPkts: int) (epIntervals: int) =
+    let inCtx = xhciInCtx.[slot]
+    memzero inCtx 4096
+    let spd = xhciSlotSpeed.[slot]
+    let port = xhciSlotPort.[slot]
+
+    let mutable addFlags = 1
+    let mutable maxDci = 1
+    let mutable ei = 0
+    while ei < numEps do
+        let dci = ptrRead32 (epDcis + ei * 8)
+        addFlags <- addFlags ||| (1 <<< dci)
+        if dci > maxDci then maxDci <- dci
+        ei <- ei + 1
+
+    xhciInputCtrlCtx inCtx addFlags 0
+    xhciWriteSlotCtx inCtx spd 0 maxDci port
+
+    let ep0Ring = xhciTrBase.[slot * 32 + 1]
+    let ep0MaxPkt = xhciEp0MaxPacket spd
+    xhciWriteEpCtx inCtx 1 EP_CONTROL ep0MaxPkt 0 0 ep0Ring 1
+
+    ei <- 0
+    while ei < numEps do
+        let dci = ptrRead32 (epDcis + ei * 8)
+        let epTy = ptrRead32 (epTypes + ei * 8)
+        let maxPkt = ptrRead32 (epMaxPkts + ei * 8)
+        let intv = ptrRead32 (epIntervals + ei * 8)
+        let trRing = xhciAllocTrRing slot dci
+        xhciWriteEpCtx inCtx dci epTy maxPkt 0 intv trRing 1
+        ei <- ei + 1
+
+    let inCtxLo = inCtx &&& 0xFFFFFFFF
+    let inCtxHi = (inCtx >>> 32) &&& 0xFFFFFFFF
+    xhciCommand inCtxLo inCtxHi 0 TRB_CONFIGURE_EP (slot <<< 24)
+
+// --- Parse config descriptor and enumerate device ---
+let mutable xhciDescBuf = 0
+
+let xhciEnumerateDevice (slot: int) =
+    if xhciDescBuf = 0 then
+        xhciDescBuf <- pageAlloc ()
+        if xhciDescBuf <> 0 then memzero xhciDescBuf 4096
+
+    if xhciDescBuf = 0 then 0
+    else
+
+    let buf = xhciDescBuf
+    memzero buf 4096
+
+    let devCc = usbGetDescriptor slot USB_DESC_DEVICE 0 buf 18
+    if devCc <> CC_SUCCESS && devCc <> CC_SHORT_PACKET then
+        putS "[XHCI] DevDesc fail\n"
+        0
+    else
+
+    let devClass = ptrRead8 (buf + 4)
+    let numConfigs = ptrRead8 (buf + 17)
+    putS "[XHCI] devCls="
+    putx8 devClass
+    putS " cfgs="
+    putd numConfigs
+    nl ()
+
+    if numConfigs = 0 then 0
+    else
+
+    memzero buf 4096
+    let cfgCc = usbGetDescriptor slot USB_DESC_CONFIG 0 buf 9
+    if cfgCc <> CC_SUCCESS && cfgCc <> CC_SHORT_PACKET then 0
+    else
+    let totalLen = ptrRead8 (buf + 2) ||| (ptrRead8 (buf + 3) <<< 8)
+    let configVal = ptrRead8 (buf + 5)
+    let fetchLen = if totalLen > 512 then 512 else totalLen
+
+    memzero buf 4096
+    let cfgCc2 = usbGetDescriptor slot USB_DESC_CONFIG 0 buf fetchLen
+    if cfgCc2 <> CC_SUCCESS && cfgCc2 <> CC_SHORT_PACKET then 0
+    else
+
+    putS "[XHCI] cfgLen="
+    putd totalLen
+    nl ()
+
+    let epDcis = xhciDescBuf + 2048
+    let epTypes = xhciDescBuf + 2048 + 128
+    let epMaxPkts = xhciDescBuf + 2048 + 256
+    let epIntervals = xhciDescBuf + 2048 + 384
+    let mutable numEps = 0
+    let mutable deviceKind = 0
+    let mutable ifClass = 0
+    let mutable ifSubClass = 0
+    let mutable ifProtocol = 0
+    let mutable ifNum = 0
+    let mutable pos = 0
+    while pos < fetchLen - 1 do
+        let dLen = ptrRead8 (buf + pos)
+        let dType = ptrRead8 (buf + pos + 1)
+        if dLen < 2 then pos <- fetchLen
+        else
+        if dType = USB_DESC_INTERFACE then
+            ifNum <- ptrRead8 (buf + pos + 2)
+            ifClass <- ptrRead8 (buf + pos + 5)
+            ifSubClass <- ptrRead8 (buf + pos + 6)
+            ifProtocol <- ptrRead8 (buf + pos + 7)
+            putS "[XHCI] if="
+            putd ifNum
+            putS " cls="
+            putx8 ifClass
+            putc 46; putx8 ifSubClass
+            putc 46; putx8 ifProtocol
+            nl ()
+            if ifClass = USB_CLASS_HID && ifProtocol = HID_PROTO_KBD then
+                deviceKind <- 1
+            elif ifClass = USB_CLASS_HID && ifProtocol = HID_PROTO_MOUSE then
+                deviceKind <- 2
+            elif ifClass = USB_CLASS_MSC then
+                deviceKind <- 3
+        elif dType = USB_DESC_ENDPOINT && numEps < 16 then
+            let epAddr = ptrRead8 (buf + pos + 2)
+            let epAttr = ptrRead8 (buf + pos + 3)
+            let epMaxPkt = ptrRead8 (buf + pos + 4) ||| (ptrRead8 (buf + pos + 5) <<< 8)
+            let epInterval = ptrRead8 (buf + pos + 6)
+            let epNum = epAddr &&& 0x0F
+            let epDirIn = (epAddr >>> 7) &&& 1
+            let dci = epNum * 2 + epDirIn
+            let xferType = epAttr &&& 0x03
+            let epTy =
+                if xferType = 2 then
+                    if epDirIn = 1 then EP_BULK_IN else EP_BULK_OUT
+                elif xferType = 3 then
+                    if epDirIn = 1 then EP_INTR_IN else EP_INTR_IN // both IN for boot protocol
+                else EP_CONTROL
+            let intv =
+                if xferType = 3 then
+                    let sp = xhciSlotSpeed.[slot]
+                    if sp = XSPEED_HIGH || sp = XSPEED_SUPER then
+                        if epInterval > 0 then epInterval else 1
+                    else
+                        if epInterval <= 1 then 3
+                        elif epInterval <= 2 then 4
+                        elif epInterval <= 4 then 5
+                        elif epInterval <= 8 then 6
+                        elif epInterval <= 16 then 7
+                        else 8
+                else 0
+            ptrWrite32 (epDcis + numEps * 8) dci
+            ptrWrite32 (epTypes + numEps * 8) epTy
+            ptrWrite32 (epMaxPkts + numEps * 8) epMaxPkt
+            ptrWrite32 (epIntervals + numEps * 8) intv
+
+            putS "[XHCI] ep"
+            putd epNum
+            if epDirIn = 1 then putS "IN" else putS "OUT"
+            putS " dci="
+            putd dci
+            putS " mp="
+            putd epMaxPkt
+            nl ()
+
+            if deviceKind = 1 && epTy = EP_INTR_IN then
+                usbKbdDci <- dci
+            elif deviceKind = 2 && epTy = EP_INTR_IN then
+                usbMouseDci <- dci
+            elif deviceKind = 3 then
+                if epTy = EP_BULK_IN then usbMscDciIn <- dci
+                elif epTy = EP_BULK_OUT then usbMscDciOut <- dci
+
+            numEps <- numEps + 1
+        pos <- pos + dLen
+
+    if numEps = 0 then 0
+    else
+
+    let setCfgCc = usbSetConfig slot configVal
+    if setCfgCc <> CC_SUCCESS then
+        putS "[XHCI] SetCfg fail\n"
+
+    let cfgCc3 = xhciConfigureEndpoints slot numEps epDcis epTypes epMaxPkts epIntervals
+    if cfgCc3 <> CC_SUCCESS then
+        putS "[XHCI] CfgEP fail cc="
+        putd cfgCc3
+        nl ()
+        0
+    else
+
+    if deviceKind = 1 then
+        usbKbdSlot <- slot
+        let _ = usbSetProtocol slot ifNum 0
+        let _ = usbSetIdle slot ifNum
+        usbKbdBuf <- pageAlloc ()
+        if usbKbdBuf <> 0 then memzero usbKbdBuf 4096
+        putS "[USB] Keyboard ready\n"
+        1
+    elif deviceKind = 2 then
+        usbMouseSlot <- slot
+        let _ = usbSetProtocol slot ifNum 0
+        let _ = usbSetIdle slot ifNum
+        usbMouseBuf <- pageAlloc ()
+        if usbMouseBuf <> 0 then memzero usbMouseBuf 4096
+        putS "[USB] Mouse ready\n"
+        2
+    elif deviceKind = 3 then
+        usbMscSlot <- slot
+        usbMscBuf <- pageAlloc ()
+        if usbMscBuf <> 0 then memzero usbMscBuf 4096
+        usbMscTag <- 1
+        putS "[USB] Storage ready\n"
+        3
+    else
+        putS "[USB] Unknown device\n"
+        0
+
+// --- Port scanning ---
+let xhciEnumeratePorts () =
+    if xhciFound = 0 then ()
+    else
+    if xhciDescBuf = 0 then
+        xhciDescBuf <- pageAlloc ()
+        if xhciDescBuf <> 0 then memzero xhciDescBuf 4096
+
+    let mutable port = 1
+    while port <= xhciMaxPorts do
+        let portsc = ptrRead32 (xhciOpBase + 0x400 + (port - 1) * 16)
+        let ccs = portsc &&& 1
+        let ped = (portsc >>> 1) &&& 1
+        let spd = (portsc >>> 10) &&& 0xF
+        if ccs = 1 then
+            putS "[XHCI] Port "
+            putd port
+            putS " CCS spd="
+            putd spd
+            nl ()
+
+            if ped = 0 then
+                ptrWrite32 (xhciOpBase + 0x400 + (port - 1) * 16) (0x10 ||| (portsc &&& 0x0E000000))
+                let mutable rw = 0
+                while rw < 1000000 do
+                    let ps2 = ptrRead32 (xhciOpBase + 0x400 + (port - 1) * 16)
+                    if (ps2 >>> 21) &&& 1 = 1 then
+                        rw <- 1000000
+                    else
+                        cpuPause ()
+                    rw <- rw + 1
+                let ps3 = ptrRead32 (xhciOpBase + 0x400 + (port - 1) * 16)
+                ptrWrite32 (xhciOpBase + 0x400 + (port - 1) * 16) (ps3 ||| (1 <<< 21))
+
+            let portsc2 = ptrRead32 (xhciOpBase + 0x400 + (port - 1) * 16)
+            let ped2 = (portsc2 >>> 1) &&& 1
+            let spd2 = (portsc2 >>> 10) &&& 0xF
+            if ped2 = 1 && spd2 > 0 then
+                let mutable drain = 1
+                while drain = 1 do
+                    if xhciPollEvent () = 1 then
+                        xhciAckEvent ()
+                    else drain <- 0
+
+                let slot = xhciAddressDevice port spd2
+                if slot > 0 then
+                    let kind = xhciEnumerateDevice slot
+                    if kind > 0 then ()
+        port <- port + 1
+
+// --- HID Keyboard ---
+let usbKbdPoll () =
+    if usbKbdSlot = 0 || usbKbdDci = 0 || usbKbdBuf = 0 then 0
+    else
+    let slot = usbKbdSlot
+    let dci = usbKbdDci
+    let bufLo = usbKbdBuf &&& 0xFFFFFFFF
+    let bufHi = (usbKbdBuf >>> 32) &&& 0xFFFFFFFF
+    let ctrl = (TRB_NORMAL <<< 10) ||| (1 <<< 5)
+    xhciTrPut slot dci bufLo bufHi 8 ctrl
+    xhciRingDoorbell slot dci
+    let cc = xhciWaitEvent TRB_TRANSFER_EVENT
+    if cc = CC_SUCCESS || cc = CC_SHORT_PACKET then
+        let residue = xEvtStatus &&& 0xFFFFFF
+        8 - residue
+    else 0
+
+let usbKbdDecode () =
+    if usbKbdBuf = 0 then 0
+    else
+    let mutable i = 2
+    let mutable key = 0
+    while i < 8 && key = 0 do
+        let k = ptrRead8 (usbKbdBuf + i)
+        if k <> 0 then key <- k
+        i <- i + 1
+    key
+
+// --- HID Mouse ---
+let usbMousePoll () =
+    if usbMouseSlot = 0 || usbMouseDci = 0 || usbMouseBuf = 0 then 0
+    else
+    let slot = usbMouseSlot
+    let dci = usbMouseDci
+    let bufLo = usbMouseBuf &&& 0xFFFFFFFF
+    let bufHi = (usbMouseBuf >>> 32) &&& 0xFFFFFFFF
+    let ctrl = (TRB_NORMAL <<< 10) ||| (1 <<< 5)
+    xhciTrPut slot dci bufLo bufHi 8 ctrl
+    xhciRingDoorbell slot dci
+    let cc = xhciWaitEvent TRB_TRANSFER_EVENT
+    if cc = CC_SUCCESS || cc = CC_SHORT_PACKET then
+        let residue = xEvtStatus &&& 0xFFFFFF
+        8 - residue
+    else 0
+
+let usbMouseDecode () =
+    if usbMouseBuf = 0 then 0
+    else
+    let buttons = ptrRead8 usbMouseBuf
+    let dx = ptrRead8 (usbMouseBuf + 1)
+    let dy = ptrRead8 (usbMouseBuf + 2)
+    let sdx = if dx > 127 then dx - 256 else dx
+    let sdy = if dy > 127 then dy - 256 else dy
+    buttons ||| ((sdx &&& 0xFF) <<< 8) ||| ((sdy &&& 0xFF) <<< 16)
+
+// --- USB Mass Storage Bulk-Only Transport ---
+let usbMscCommand (cdb: int) (cdbLen: int) (dataDir: int) (dataBuf: int) (dataLen: int) =
+    if usbMscSlot = 0 || usbMscBuf = 0 then -1
+    else
+    let slot = usbMscSlot
+    let dciIn = usbMscDciIn
+    let dciOut = usbMscDciOut
+    let cbw = usbMscBuf
+    let csw = usbMscBuf + 64
+
+    memzero cbw 32
+    ptrWrite32 cbw CBW_SIG
+    ptrWrite32 (cbw + 4) usbMscTag
+    usbMscTag <- usbMscTag + 1
+    ptrWrite32 (cbw + 8) dataLen
+    ptrWrite8 (cbw + 12) (if dataDir = 1 then 0x80 else 0x00)
+    ptrWrite8 (cbw + 13) 0
+    ptrWrite8 (cbw + 14) cdbLen
+    let mutable ci = 0
+    while ci < cdbLen && ci < 16 do
+        ptrWrite8 (cbw + 15 + ci) (ptrRead8 (cdb + ci))
+        ci <- ci + 1
+
+    let cbwLo = cbw &&& 0xFFFFFFFF
+    let cbwHi = (cbw >>> 32) &&& 0xFFFFFFFF
+    let outCtrl = (TRB_NORMAL <<< 10) ||| (1 <<< 5)
+    xhciTrPut slot dciOut cbwLo cbwHi 31 outCtrl
+    xhciRingDoorbell slot dciOut
+    let cbwCc = xhciWaitEvent TRB_TRANSFER_EVENT
+    if cbwCc <> CC_SUCCESS then -1
+    else
+
+    if dataLen > 0 then
+        let dataLo = dataBuf &&& 0xFFFFFFFF
+        let dataHi = (dataBuf >>> 32) &&& 0xFFFFFFFF
+        let dataDci = if dataDir = 1 then dciIn else dciOut
+        let dataCtrl = (TRB_NORMAL <<< 10) ||| (1 <<< 5)
+        xhciTrPut slot dataDci dataLo dataHi dataLen dataCtrl
+        xhciRingDoorbell slot dataDci
+        let dataCc = xhciWaitEvent TRB_TRANSFER_EVENT
+        if dataCc <> CC_SUCCESS && dataCc <> CC_SHORT_PACKET then
+            ()
+
+    memzero csw 16
+    let cswLo = csw &&& 0xFFFFFFFF
+    let cswHi = (csw >>> 32) &&& 0xFFFFFFFF
+    let inCtrl = (TRB_NORMAL <<< 10) ||| (1 <<< 5)
+    xhciTrPut slot dciIn cswLo cswHi 13 inCtrl
+    xhciRingDoorbell slot dciIn
+    let cswCc = xhciWaitEvent TRB_TRANSFER_EVENT
+    if cswCc <> CC_SUCCESS && cswCc <> CC_SHORT_PACKET then -1
+    else
+    let cswSig = ptrRead32 csw
+    if cswSig <> CSW_SIG then -1
+    else
+    ptrRead8 (csw + 12)
+
+let usbMscTestUnitReady () =
+    if usbMscBuf = 0 then -1
+    else
+    let cdb = usbMscBuf + 128
+    memzero cdb 16
+    ptrWrite8 cdb 0x00
+    usbMscCommand cdb 6 0 0 0
+
+let usbMscReadCapacity (dataBuf: int) =
+    if usbMscBuf = 0 then -1
+    else
+    let cdb = usbMscBuf + 128
+    memzero cdb 16
+    ptrWrite8 cdb 0x25
+    usbMscCommand cdb 10 1 dataBuf 8
+
+let usbMscRead10 (lba: int) (dataBuf: int) (blockSize: int) =
+    if usbMscBuf = 0 then -1
+    else
+    let cdb = usbMscBuf + 128
+    memzero cdb 16
+    ptrWrite8 cdb 0x28
+    ptrWrite8 (cdb + 2) ((lba >>> 24) &&& 0xFF)
+    ptrWrite8 (cdb + 3) ((lba >>> 16) &&& 0xFF)
+    ptrWrite8 (cdb + 4) ((lba >>> 8) &&& 0xFF)
+    ptrWrite8 (cdb + 5) (lba &&& 0xFF)
+    ptrWrite8 (cdb + 7) 0
+    ptrWrite8 (cdb + 8) 1
+    usbMscCommand cdb 10 1 dataBuf blockSize
+
+let usbMscWrite10 (lba: int) (dataBuf: int) (blockSize: int) =
+    if usbMscBuf = 0 then -1
+    else
+    let cdb = usbMscBuf + 128
+    memzero cdb 16
+    ptrWrite8 cdb 0x2A
+    ptrWrite8 (cdb + 2) ((lba >>> 24) &&& 0xFF)
+    ptrWrite8 (cdb + 3) ((lba >>> 16) &&& 0xFF)
+    ptrWrite8 (cdb + 4) ((lba >>> 8) &&& 0xFF)
+    ptrWrite8 (cdb + 5) (lba &&& 0xFF)
+    ptrWrite8 (cdb + 7) 0
+    ptrWrite8 (cdb + 8) 1
+    usbMscCommand cdb 10 0 dataBuf blockSize
+
+let usbMscInquiry (dataBuf: int) =
+    if usbMscBuf = 0 then -1
+    else
+    let cdb = usbMscBuf + 128
+    memzero cdb 16
+    ptrWrite8 cdb 0x12
+    ptrWrite8 (cdb + 4) 36
+    usbMscCommand cdb 6 1 dataBuf 36
+
+// ============================================================================
+// Block device + FAT32 driver processes
+// ============================================================================
+
+// IPC helper: send LBA to block driver, wait for response msg address
+let blkRead (cmdRing: int) (respRing: int) (lba: int) : int =
+    let _ = ringTryWriteWake cmdRing lba
+    sync (Recv respRing) 0
+
+// IPC helper: write a 512-byte sector via block driver
+// Write command msg payload: [LBA:i32 @0][data:512B @4]
+let blkWrite (wrCmdRing: int) (wrRespRing: int) (lba: int) (srcAddr: int) : int =
+    let cmd = msgAlloc 516
+    if cmd = 0 then 0
+    else
+        let cp = msgPayload cmd
+        ptrWrite32 cp lba
+        memcpy (cp + 4) srcAddr 512
+        let _ = ringTryWriteWake wrCmdRing cmd
+        sync (Recv wrRespRing) 0
+
+// SCSI block device driver process
+let scsiBlkProc (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRespRing: int) =
+    // Init: TUR twice (first clears unit attention), read capacity
+    let tur1 = scsiTestUnitReady ()
+    let tur2 = scsiTestUnitReady ()
+    putS "[SCSI-BLK] TUR="
+    putd tur1
+    putc 47  // '/'
+    putd tur2
+    nl ()
+
+    let capBuf = pageAlloc ()
+    if capBuf <> 0 then
+        memzero capBuf 4096
+        let capOk = scsiReadCapacity capBuf
+        if capOk = 1 then
+            putS "[SCSI-BLK] "
+            putd scsiCapBlocks
+            putS " blocks x "
+            putd scsiCapBlockSz
+            putS "B\n"
+
+            // Event loop: serve read + write requests
+            let mutable running = 1
+            while running = 1 do
+                let rv = ringTryRead cmdRing
+                if rv >= 0 then
+                    let msg = msgAlloc 512
+                    if msg <> 0 then
+                        let payload = msgPayload msg
+                        let ok = scsiRead rv payload scsiCapBlockSz
+                        if ok = 1 then
+                            let _ = ringTryWriteWake respRing msg
+                            ()
+                        else
+                            msgRelease msg
+                            let _ = ringTryWriteWake respRing 0
+                            ()
+                    else
+                        let _ = ringTryWriteWake respRing 0
+                        ()
+                else
+                    let wv = ringTryRead wrCmdRing
+                    if wv >= 0 then
+                        let cp = msgPayload wv
+                        let lba = ptrRead32 cp
+                        let ok = scsiWrite lba (cp + 4) scsiCapBlockSz
+                        msgRelease wv
+                        let _ = ringTryWriteWake wrRespRing (if ok = 1 then 1 else 0)
+                        ()
+                    else
+                        // Block on BOTH rings — encode write addresses as negative
+                        let v = sync (Choose(Wrap(Recv cmdRing, fun x -> x), Wrap(Recv wrCmdRing, fun x -> 0 - x - 1))) 0
+                        if v >= 0 then
+                            let msg = msgAlloc 512
+                            if msg <> 0 then
+                                let payload = msgPayload msg
+                                let ok = scsiRead v payload scsiCapBlockSz
+                                if ok = 1 then
+                                    let _ = ringTryWriteWake respRing msg
+                                    ()
+                                else
+                                    msgRelease msg
+                                    let _ = ringTryWriteWake respRing 0
+                                    ()
+                            else
+                                let _ = ringTryWriteWake respRing 0
+                                ()
+                        else
+                            // Write command: decode address
+                            let waddr = 0 - v - 1
+                            let cp = msgPayload waddr
+                            let lba = ptrRead32 cp
+                            let ok = scsiWrite lba (cp + 4) scsiCapBlockSz
+                            msgRelease waddr
+                            let _ = ringTryWriteWake wrRespRing (if ok = 1 then 1 else 0)
+                            ()
+        else
+            putS "[SCSI-BLK] Cap fail\n"
+
+// USB MSC block device driver process
+let usbBlkProc (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRespRing: int) =
+    let _ = usbMscTestUnitReady ()
+    let _ = usbMscTestUnitReady ()
+    let capBuf = pageAlloc ()
+    if capBuf <> 0 then
+        memzero capBuf 4096
+        let capSt = usbMscReadCapacity capBuf
+        if capSt = 0 then
+            let lastLba = (ptrRead8 capBuf <<< 24) ||| (ptrRead8 (capBuf + 1) <<< 16) ||| (ptrRead8 (capBuf + 2) <<< 8) ||| ptrRead8 (capBuf + 3)
+            let blkSz = (ptrRead8 (capBuf + 4) <<< 24) ||| (ptrRead8 (capBuf + 5) <<< 16) ||| (ptrRead8 (capBuf + 6) <<< 8) ||| ptrRead8 (capBuf + 7)
+            putS "[USB-BLK] "
+            putd (lastLba + 1)
+            putS " blocks x "
+            putd blkSz
+            putS "B\n"
+
+            // Event loop: serve read + write requests
+            let mutable running = 1
+            while running = 1 do
+                let rv = ringTryRead cmdRing
+                if rv >= 0 then
+                    let msg = msgAlloc 512
+                    if msg <> 0 then
+                        let payload = msgPayload msg
+                        let rc = usbMscRead10 rv payload blkSz
+                        if rc = 0 then
+                            let _ = ringTryWriteWake respRing msg
+                            ()
+                        else
+                            msgRelease msg
+                            let _ = ringTryWriteWake respRing 0
+                            ()
+                    else
+                        let _ = ringTryWriteWake respRing 0
+                        ()
+                else
+                    let wv = ringTryRead wrCmdRing
+                    if wv >= 0 then
+                        let cp = msgPayload wv
+                        let lba = ptrRead32 cp
+                        let rc = usbMscWrite10 lba (cp + 4) blkSz
+                        msgRelease wv
+                        let _ = ringTryWriteWake wrRespRing (if rc = 0 then 1 else 0)
+                        ()
+                    else
+                        // Block on BOTH rings — encode write addresses as negative
+                        let v = sync (Choose(Wrap(Recv cmdRing, fun x -> x), Wrap(Recv wrCmdRing, fun x -> 0 - x - 1))) 0
+                        if v >= 0 then
+                            // Read command: v = LBA
+                            let msg = msgAlloc 512
+                            if msg <> 0 then
+                                let payload = msgPayload msg
+                                let rc = usbMscRead10 v payload blkSz
+                                if rc = 0 then
+                                    let _ = ringTryWriteWake respRing msg
+                                    ()
+                                else
+                                    msgRelease msg
+                                    let _ = ringTryWriteWake respRing 0
+                                    ()
+                            else
+                                let _ = ringTryWriteWake respRing 0
+                                ()
+                        else
+                            // Write command: decode address
+                            let waddr = 0 - v - 1
+                            let cp = msgPayload waddr
+                            let lba = ptrRead32 cp
+                            let rc = usbMscWrite10 lba (cp + 4) blkSz
+                            msgRelease waddr
+                            let _ = ringTryWriteWake wrRespRing (if rc = 0 then 1 else 0)
+                            ()
+        else
+            putS "[USB-BLK] Cap fail\n"
+
+// ============================================================================
+// FAT32 helpers — closure-based, device-agnostic via rd/wr functions
+// ============================================================================
+
+// Read a single FAT cluster chain entry
+let fatReadEntry (rd: int -> int) (fatStart: int) (cluster: int) =
+    let off = cluster * 4
+    let fm = rd (fatStart + off / 512)
+    if fm <= 0 then -1
+    else
+        let v = ptrRead32 (msgPayload fm + off % 512) &&& 0x0FFFFFFF
+        msgRelease fm
+        v
+
+// Compare 11-byte 8.3 names
+let name83match (entryAddr: int) (nameAddr: int) : int =
+    let rec cmp i =
+        if i >= 11 then 1
+        else if ptrRead8 (entryAddr + i) <> ptrRead8 (nameAddr + i) then 0
+        else cmp (i + 1)
+    cmp 0
+
+// Fold a function over every valid directory entry in a cluster chain.
+// f receives (acc, entryPtr) — entryPtr is borrowed (valid only during the call).
+let dirFold (rd: int -> int) (fatStart: int) (dataStart: int) (spc: int) (dirCluster: int) (init: int) (f: int -> int -> int) =
+    let mutable clus = dirCluster
+    let mutable acc = init
+    let mutable stop = 0
+    while clus >= 2 && clus < 0x0FFFFFF8 && stop = 0 do
+        let sm = rd (dataStart + (clus - 2) * spc)
+        if sm <= 0 then stop <- 1
+        else
+            let buf = msgPayload sm
+            let mutable off = 0
+            while off < 512 && stop = 0 do
+                let b0 = ptrRead8 (buf + off)
+                if b0 = 0 then stop <- 1
+                else if b0 <> 0xE5 then
+                    let attr = ptrRead8 (buf + off + 11)
+                    if attr &&& 0x0F <> 0x0F then
+                        acc <- f acc (buf + off)
+                off <- off + 32
+            msgRelease sm
+            if stop = 0 then
+                clus <- fatReadEntry rd fatStart clus
+    acc
+
+// Find file by 11-byte name. Returns (cluster, size) via captured mutables.
+let mutable dirFindClus = 0
+let mutable dirFindSize = 0
+let dirFind (rd: int -> int) (fatStart: int) (dataStart: int) (spc: int) (dirCluster: int) (name83: int) =
+    dirFindClus <- 0
+    dirFindSize <- 0
+    let _ = dirFold rd fatStart dataStart spc dirCluster 0 (fun _ entry ->
+        if dirFindClus = 0 && name83match entry name83 = 1 then
+            let ch = ptrRead16 (entry + 20) &&& 0xFFFF
+            let cl = ptrRead16 (entry + 26) &&& 0xFFFF
+            dirFindClus <- (ch <<< 16) ||| cl
+            dirFindSize <- ptrRead32 (entry + 28)
+        0)
+    ()
+
+// Read file data into a page buffer. Returns bytes read or -1 on error.
+let fatReadFile (rd: int -> int) (fatStart: int) (dataStart: int) (spc: int) (fileClus: int) (fileSize: int) (outBuf: int) =
+    let rec readClusters clus bytesLeft outOff =
+        if clus < 2 || clus >= 0x0FFFFFF8 || bytesLeft <= 0 then fileSize - bytesLeft
+        else
+            let rec readSectors si ok =
+                if si >= spc || ok = 0 then ok
+                else
+                    let secLba = dataStart + (clus - 2) * spc + si
+                    let sm = rd secLba
+                    if sm <= 0 then 0
+                    else
+                        let p = msgPayload sm
+                        let copyLen = if bytesLeft - si * 512 < 512 then bytesLeft - si * 512 else 512
+                        let rec copyBytes bi =
+                            if bi >= copyLen then ()
+                            else
+                                ptrWrite8 (outBuf + outOff + si * 512 + bi) (ptrRead8 (p + bi))
+                                copyBytes (bi + 1)
+                        copyBytes 0
+                        msgRelease sm
+                        readSectors (si + 1) 1
+            let ok = readSectors 0 1
+            if ok = 0 then -1
+            else
+                let nextClus = fatReadEntry rd fatStart clus
+                readClusters nextClus (bytesLeft - spc * 512) (outOff + spc * 512)
+    readClusters fileClus fileSize 0
+
+// ============================================================================
+// FAT32 write primitives
+// ============================================================================
+
+// Read-modify-write a FAT entry. Writes to all FAT copies.
+let fatWriteEntry (rd: int -> int) (wr: int -> int -> int) (fatStart: int) (fatSz32: int) (numFats: int) (cluster: int) (value: int) =
+    let fatOff = cluster * 4
+    let secInFat = fatOff / 512
+    let entOff = fatOff % 512
+    let fm = rd (fatStart + secInFat)
+    if fm <= 0 then 0
+    else
+        let buf = msgPayload fm
+        let old = ptrRead32 (buf + entOff)
+        ptrWrite32 (buf + entOff) ((old &&& 0xF0000000) ||| (value &&& 0x0FFFFFFF))
+        let rec writeFats i ok =
+            if i >= numFats || ok = 0 then ok
+            else writeFats (i + 1) (wr (fatStart + i * fatSz32 + secInFat) buf)
+        let result = writeFats 0 1
+        msgRelease fm
+        result
+
+// Find free cluster (FAT entry == 0), mark as end-of-chain (0x0FFFFFFF).
+let fatAllocCluster (rd: int -> int) (wr: int -> int -> int) (fatStart: int) (fatSz32: int) (numFats: int) =
+    let rec scanSectors sec =
+        if sec >= fatSz32 then -1
+        else
+            let fm = rd (fatStart + sec)
+            if fm <= 0 then -1
+            else
+                let buf = msgPayload fm
+                let rec scanEntries off =
+                    if off >= 512 then -1
+                    else
+                        let cluster = (sec * 512 + off) / 4
+                        if cluster >= 2 && ptrRead32 (buf + off) &&& 0x0FFFFFFF = 0 then cluster
+                        else scanEntries (off + 4)
+                let found = scanEntries 0
+                msgRelease fm
+                if found >= 2 then
+                    let ok = fatWriteEntry rd wr fatStart fatSz32 numFats found 0x0FFFFFFF
+                    if ok = 1 then found else -1
+                else scanSectors (sec + 1)
+    scanSectors 0
+
+// Find free directory entry slot (first byte 0x00 or 0xE5).
+// Returns (sectorLBA, offsetInSector) via captured mutables.
+let mutable dirSlotLba = 0
+let mutable dirSlotOff = 0
+let dirFindFreeSlot (rd: int -> int) (fatStart: int) (dataStart: int) (spc: int) (dirCluster: int) =
+    dirSlotLba <- 0
+    dirSlotOff <- 0
+    let rec walkClusters clus =
+        if clus < 2 || clus >= 0x0FFFFFF8 then 0
+        else
+            let secLba = dataStart + (clus - 2) * spc
+            let sm = rd secLba
+            if sm <= 0 then 0
+            else
+                let buf = msgPayload sm
+                let rec scan off =
+                    if off >= 512 then -1
+                    else
+                        let b0 = ptrRead8 (buf + off)
+                        if b0 = 0 || b0 = 0xE5 then off
+                        else scan (off + 32)
+                let found = scan 0
+                msgRelease sm
+                if found >= 0 then
+                    dirSlotLba <- secLba
+                    dirSlotOff <- found
+                    1
+                else walkClusters (fatReadEntry rd fatStart clus)
+    walkClusters dirCluster
+
+// Create a 32-byte directory entry at dirSlotLba/dirSlotOff
+let dirWriteEntry (rd: int -> int) (wr: int -> int -> int) (name83: int) (fileSize: int) (firstClus: int) =
+    let sm = rd dirSlotLba
+    if sm <= 0 then 0
+    else
+        let buf = msgPayload sm
+        let e = buf + dirSlotOff
+        // Copy 11-byte name
+        let rec cpName i =
+            if i >= 11 then ()
+            else
+                ptrWrite8 (e + i) (ptrRead8 (name83 + i))
+                cpName (i + 1)
+        cpName 0
+        ptrWrite8 (e + 11) 0x20  // ATTR_ARCHIVE
+        // Zero reserved bytes
+        let rec zr i =
+            if i >= 20 then ()
+            else (ptrWrite8 (e + i) 0; zr (i + 1))
+        zr 12
+        // Cluster high word
+        ptrWrite16 (e + 20) ((firstClus >>> 16) &&& 0xFFFF)
+        // Zero time/date fields at 22..25
+        ptrWrite16 (e + 22) 0
+        ptrWrite16 (e + 24) 0
+        // Cluster low word
+        ptrWrite16 (e + 26) (firstClus &&& 0xFFFF)
+        // File size
+        ptrWrite32 (e + 28) fileSize
+        // Write sector back
+        let ok = wr dirSlotLba buf
+        msgRelease sm
+        ok
+
+// Top-level create-file: allocate clusters, write data, create dir entry
+let fatWriteFile (rd: int -> int) (wr: int -> int -> int) (fatStart: int) (fatSz32: int) (numFats: int) (dataStart: int) (spc: int) (rootClus: int) (name83: int) (data: int) (dataLen: int) =
+    // Allocate clusters and write data sector by sector
+    let rec allocAndWrite bytesLeft dataOff prevClus firstClus =
+        if bytesLeft <= 0 then firstClus
+        else
+            let c = fatAllocCluster rd wr fatStart fatSz32 numFats
+            if c < 2 then -1
+            else
+                let firstClus2 = if firstClus = 0 then c else firstClus
+                if prevClus > 0 then
+                    let _ = fatWriteEntry rd wr fatStart fatSz32 numFats prevClus c
+                    ()
+                // Write cluster's sectors (spc sectors, but only fill what we have)
+                let rec writeSectors si ok =
+                    if si >= spc || ok = 0 then ok
+                    else
+                        let secBytes = bytesLeft - si * 512
+                        if secBytes <= 0 then ok
+                        else
+                            let lba = dataStart + (c - 2) * spc + si
+                            // Prepare a 512-byte sector buffer
+                            let sbuf = pageAlloc ()
+                            if sbuf = 0 then 0
+                            else
+                                memzero sbuf 512
+                                let copyLen = if secBytes < 512 then secBytes else 512
+                                memcpy sbuf (data + dataOff + si * 512) copyLen
+                                let wok = wr lba sbuf
+                                wok
+                let wok = writeSectors 0 1
+                if wok = 0 then -1
+                else allocAndWrite (bytesLeft - spc * 512) (dataOff + spc * 512) c firstClus2
+    let firstClus = allocAndWrite dataLen 0 0 0
+    if firstClus >= 2 then
+        let fok = dirFindFreeSlot rd fatStart dataStart spc rootClus
+        if fok = 1 then
+            dirWriteEntry rd wr name83 dataLen firstClus
+        else 0
+    else 0
+
+// FAT32 filesystem process — all state is local (supports multiple instances)
+let fat32Proc (tag: string) (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRespRing: int) =
+    let rd = fun lba -> blkRead cmdRing respRing lba
+    let wr = fun lba src -> blkWrite wrCmdRing wrRespRing lba src
+
+    // Read BPB (sector 0)
+    let msg0 = rd 0
+    if msg0 > 0 then
+        let bpb = msgPayload msg0
+        let spc = ptrRead8 (bpb + 13)
+        let reserved = ptrRead16 (bpb + 14) &&& 0xFFFF
+        let numFats = ptrRead8 (bpb + 16)
+        let fatSz32 = ptrRead32 (bpb + 36)
+        let rootClus = ptrRead32 (bpb + 44)
+        let fatStart = reserved
+        let dataStart = reserved + numFats * fatSz32
+        msgRelease msg0
+
+        putS "[FAT32] "
+        putS tag
+        putS " spc="
+        putd spc
+        putS " fat="
+        putd fatStart
+        putS " data="
+        putd dataStart
+        putS " root="
+        putd rootClus
+        nl ()
+
+        // --- List root directory ---
+        putS "[FAT32] "
+        putS tag
+        putS " dir:\n"
+        let _ = dirFold rd fatStart dataStart spc rootClus 0 (fun _ entry ->
+            let mutable ni = 0
+            while ni < 11 do
+                putc (ptrRead8 (entry + ni))
+                ni <- ni + 1
+            putc 32
+            let ch = ptrRead16 (entry + 20) &&& 0xFFFF
+            let cl = ptrRead16 (entry + 26) &&& 0xFFFF
+            putd ((ch <<< 16) ||| cl); putc 32; putd (ptrRead32 (entry + 28)); nl ()
+            0)
+
+        // --- Read HELLO.TXT ---
+        // Build "HELLO   TXT" in a temp buffer
+        let helloName = pageAlloc ()
+        if helloName <> 0 then
+            ptrWrite8 helloName 0x48        // H
+            ptrWrite8 (helloName + 1) 0x45  // E
+            ptrWrite8 (helloName + 2) 0x4C  // L
+            ptrWrite8 (helloName + 3) 0x4C  // L
+            ptrWrite8 (helloName + 4) 0x4F  // O
+            ptrWrite8 (helloName + 5) 0x20  // space
+            ptrWrite8 (helloName + 6) 0x20
+            ptrWrite8 (helloName + 7) 0x20
+            ptrWrite8 (helloName + 8) 0x54  // T
+            ptrWrite8 (helloName + 9) 0x58  // X
+            ptrWrite8 (helloName + 10) 0x54 // T
+
+            dirFind rd fatStart dataStart spc rootClus helloName
+            if dirFindClus > 0 then
+                let outBuf = pageAlloc ()
+                if outBuf <> 0 then
+                    memzero outBuf 4096
+                    let bytesRead = fatReadFile rd fatStart dataStart spc dirFindClus dirFindSize outBuf
+                    if bytesRead >= 0 then
+                        putS "[FAT32] "
+                        putS tag
+                        putS " HELLO.TXT ("
+                        putd dirFindSize
+                        putS "B): "
+                        let rec printChars fi =
+                            if fi < dirFindSize && fi < 80 then
+                                putc (ptrRead8 (outBuf + fi))
+                                printChars (fi + 1)
+                        printChars 0
+                        nl ()
+                    else
+                        putS "[FAT32] "
+                        putS tag
+                        putS " read error\n"
+            else
+                putS "[FAT32] "
+                putS tag
+                putS " file not found\n"
+
+            // --- Create WORLD.TXT ---
+            // Build "WORLD   TXT" 8.3 name
+            let worldName = helloName + 16
+            ptrWrite8 worldName 0x57        // W
+            ptrWrite8 (worldName + 1) 0x4F  // O
+            ptrWrite8 (worldName + 2) 0x52  // R
+            ptrWrite8 (worldName + 3) 0x4C  // L
+            ptrWrite8 (worldName + 4) 0x44  // D
+            ptrWrite8 (worldName + 5) 0x20  // space
+            ptrWrite8 (worldName + 6) 0x20
+            ptrWrite8 (worldName + 7) 0x20
+            ptrWrite8 (worldName + 8) 0x54  // T
+            ptrWrite8 (worldName + 9) 0x58  // X
+            ptrWrite8 (worldName + 10) 0x54 // T
+
+            let worldData = "hello from fat32 write"
+            let worldAddr = objAddr worldData + 16  // skip header + charCount to UTF-8 bytes
+            let worldLen = 22
+            let wResult = fatWriteFile rd wr fatStart fatSz32 numFats dataStart spc rootClus worldName worldAddr worldLen
+            if wResult > 0 then
+                putS "[FAT32] "
+                putS tag
+                putS " created WORLD.TXT\n"
+            else
+                putS "[FAT32] "
+                putS tag
+                putS " write failed\n"
+
+            // --- Re-list directory ---
+            putS "[FAT32] "
+            putS tag
+            putS " dir2:\n"
+            let _ = dirFold rd fatStart dataStart spc rootClus 0 (fun _ entry ->
+                let rec putName i = if i < 11 then (putc (ptrRead8 (entry + i)); putName (i + 1))
+                putName 0; putc 32
+                let ch = ptrRead16 (entry + 20) &&& 0xFFFF
+                let cl = ptrRead16 (entry + 26) &&& 0xFFFF
+                putd ((ch <<< 16) ||| cl); putc 32; putd (ptrRead32 (entry + 28)); nl ()
+                0)
+
+            // --- Re-read WORLD.TXT to verify ---
+            dirFind rd fatStart dataStart spc rootClus worldName
+            if dirFindClus > 0 then
+                let outBuf2 = pageAlloc ()
+                if outBuf2 <> 0 then
+                    memzero outBuf2 4096
+                    let bytesRead2 = fatReadFile rd fatStart dataStart spc dirFindClus dirFindSize outBuf2
+                    if bytesRead2 >= 0 then
+                        putS "[FAT32] "
+                        putS tag
+                        putS " WORLD.TXT ("
+                        putd dirFindSize
+                        putS "B): "
+                        let rec printChars2 fi =
+                            if fi < dirFindSize && fi < 80 then
+                                putc (ptrRead8 (outBuf2 + fi))
+                                printChars2 (fi + 1)
+                        printChars2 0
+                        nl ()
+                    else
+                        putS "[FAT32] "
+                        putS tag
+                        putS " read error\n"
+            else
+                putS "[FAT32] "
+                putS tag
+                putS " WORLD.TXT not found\n"
+
+// ============================================================================
+// SMP: Collect sleep deadlines (moved here so AP/BSP scheduler can use it)
+// ============================================================================
+
+let collectSleepDeadlines () =
+    let mutable pi = 1
+    while pi < maxProcs do
+        let d = procDesc pi
+        let st = ptrRead64 (d + procState)
+        if st = PROC_SLEEPING then
+            let deadline = ptrRead64 (d + procWakeDeadline)
+            if deadline > 0 then
+                ptrWrite64 (d + procWakeDeadline) 0
+                timerInsert deadline pi
+        pi <- pi + 1
+
+// ============================================================================
+// SMP: AP entry function
+// ============================================================================
+
+let mutable apSchedCount = 0  // count of AP-scheduled process switches
+
+// Flag at fixed address 0x8300: 0 = APs wait, 1 = APs may schedule
+let apReadyFlag = 0x8300
+
+let apEntry () =
+    lapicInit ()
+    let cpuId = getLapicId ()
+    setMyPid 0
+    // Store AP's context pointer in per-CPU table
+    ptrWrite64 (perCpuTable + cpuId * perCpuEntrySize + 32) (ctxSelfAddr ())
+    putS "[AP] CPU "
+    putd cpuId
+    putS " online\n"
+    // Wait for BSP to finish init before scheduling
+    while ptrRead64 apReadyFlag = 0 do
+        cpuPause ()
+    // AP scheduler loop (local let rec, smp47-style: no code after processSwitch in then branch)
+    let rec apLoop () =
+        spinLock schedLock
+        // Convert YIELDING→READY (state is now fully saved by processSwitch)
+        let mutable yi = 1
+        while yi < maxProcs do
+            if ptrRead64 (procDesc yi + procState) = PROC_YIELDING then
+                ptrWrite64 (procDesc yi + procState) PROC_READY
+            yi <- yi + 1
+        checkTimers ()
+        let next = findNextReady ()
+        if next <> -1 then
+            let save = perCpuTable + cpuId * perCpuEntrySize + 8
+            ptrWrite64 (procDesc next + procState) PROC_RUNNING
+            setMyPid next
+            let nextCtx = ptrRead64 (procDesc next + procCtxPtr)
+            spinUnlock schedLock
+            processSwitch save (procDesc next + procSaveRSP) nextCtx
+        else
+            spinUnlock schedLock
+        lapicOneShot 5000000
+        cpuSti ()
+        cpuHlt ()
+        cpuCli ()
+        apLoop ()
+    apLoop ()
+
+// ============================================================================
+// SMP: AP trampoline and boot
+// ============================================================================
+
+// Busy-wait loop for INIT-SIPI-SIPI delays
+let busyWait (count: int) =
+    let mutable i = 0
+    while i < count do
+        i <- i + 1
+
+// Write the AP trampoline at physical 0x8000
+// Memory layout:
+//   0x8000: 16-bit real mode code
+//   0x8040: 32-bit protected mode code
+//   0x8080: 64-bit long mode entry
+//   0x8200: GDT (8 entries)
+//   0x8240: GDT pointer
+//   0x8250: BSP CR3 (8 bytes)
+//   0x8258: AP closure address (8 bytes)
+//   0x8260: AP ready counter (8 bytes)
+//   0x8268: IDTR address (8 bytes)
+//   0x8280: per-AP stack tops (8 bytes × maxCpus)
+//   0x82C0: per-AP context ptrs (8 bytes × maxCpus)
+let writeApTrampoline () =
+    // Zero the page first
+    memzero 0x8000 4096
+
+    // --- 16-bit real mode code at 0x8000 ---
+    // cli; xor ax,ax; mov ds,ax; lgdt [0x8240]; mov eax,cr0; or al,1; mov cr0,eax; jmp 0x08:0x8040
+    let code16 = [| 0xFA;                           // cli
+                    0x31; 0xC0;                     // xor ax, ax
+                    0x8E; 0xD8;                     // mov ds, ax
+                    0x66; 0x0F; 0x01; 0x16; 0x40; 0x82; // lgdt [0x8240] (32-bit operand)
+                    0x0F; 0x20; 0xC0;               // mov eax, cr0
+                    0x0C; 0x01;                     // or al, 1
+                    0x0F; 0x22; 0xC0;               // mov cr0, eax
+                    0xEA; 0x40; 0x80; 0x08; 0x00 |] // jmp far 0x0008:0x8040
+    let mutable i = 0
+    while i < Array.length code16 do
+        ptrWrite8 (0x8000 + i) code16.[i]
+        i <- i + 1
+
+    // --- 32-bit protected mode code at 0x8040 ---
+    let code32 = [| 0x66; 0xB8; 0x10; 0x00;        // mov ax, 0x10
+                    0x8E; 0xD8;                     // mov ds, ax
+                    0x8E; 0xC0;                     // mov es, ax
+                    0x8E; 0xD0;                     // mov ss, ax
+                    0x0F; 0x20; 0xE0;               // mov eax, cr4
+                    0x83; 0xC8; 0x20;               // or eax, 0x20 (PAE)
+                    0x0F; 0x22; 0xE0;               // mov cr4, eax
+                    0xA1; 0x50; 0x82; 0x00; 0x00;   // mov eax, [0x8250] (BSP CR3)
+                    0x0F; 0x22; 0xD8;               // mov cr3, eax
+                    0xB9; 0x80; 0x00; 0x00; 0xC0;   // mov ecx, 0xC0000080
+                    0x0F; 0x32;                     // rdmsr
+                    0x0D; 0x00; 0x01; 0x00; 0x00;   // or eax, 0x100 (LME)
+                    0x0F; 0x30;                     // wrmsr
+                    0x0F; 0x20; 0xC0;               // mov eax, cr0
+                    0x0D; 0x00; 0x00; 0x00; 0x80;   // or eax, 0x80000000 (PG)
+                    0x0F; 0x22; 0xC0;               // mov cr0, eax
+                    0xEA; 0x80; 0x80; 0x00; 0x00; 0x38; 0x00 |] // jmp far 0x0038:0x8080
+    i <- 0
+    while i < Array.length code32 do
+        ptrWrite8 (0x8040 + i) code32.[i]
+        i <- i + 1
+
+    // --- 64-bit long mode code at 0x8080 ---
+    let code64 = [| 0xB8; 0x10; 0x00; 0x00; 0x00;  // mov eax, 0x10
+                    0x8E; 0xD8;                     // mov ds, ax
+                    0x8E; 0xD0;                     // mov ss, ax
+                    // Read LAPIC ID
+                    0x67; 0xA1; 0x20; 0x00; 0xE0; 0xFE; // mov eax, [0xFEE00020]
+                    0xC1; 0xE8; 0x18;               // shr eax, 24
+                    // Load per-AP stack
+                    0xB9; 0x80; 0x82; 0x00; 0x00;   // mov ecx, 0x8280
+                    0x48; 0x8B; 0x24; 0xC1;         // mov rsp, [rcx + rax*8]
+                    // Load per-AP context
+                    0xB9; 0xC0; 0x82; 0x00; 0x00;   // mov ecx, 0x82C0
+                    0x4C; 0x8B; 0x34; 0xC1;         // mov r14, [rcx + rax*8]
+                    // Load alloc ptr from context
+                    0x4D; 0x8B; 0x26;               // mov r12, [r14]
+                    // Increment AP ready counter atomically
+                    0xF0; 0x48; 0xFF; 0x04; 0x25; 0x60; 0x82; 0x00; 0x00; // lock inc qword [0x8260]
+                    // Load IDTR address and load IDT
+                    0xB8; 0x68; 0x82; 0x00; 0x00;   // mov eax, 0x8268
+                    0x48; 0x8B; 0x00;               // mov rax, [rax]
+                    0x0F; 0x01; 0x18;               // lidt [rax]
+                    // Load AP closure address
+                    0xB8; 0x58; 0x82; 0x00; 0x00;   // mov eax, 0x8258
+                    0x48; 0x8B; 0x18;               // mov rbx, [rax]
+                    // Enable interrupts
+                    0xFB;                           // sti
+                    // Call closure: mov rdi,rbx; mov r11,[rdi+8]; push rbp; mov rbp,rsp; call r11; hlt; jmp
+                    0x48; 0x89; 0xDF;               // mov rdi, rbx
+                    0x4C; 0x8B; 0x5F; 0x08;         // mov r11, [rdi+8]
+                    0x55;                           // push rbp
+                    0x48; 0x89; 0xE5;               // mov rbp, rsp
+                    0x41; 0xFF; 0xD3;               // call r11
+                    0xF4;                           // hlt
+                    0xEB; 0xFD |]                   // jmp $-1
+    i <- 0
+    while i < Array.length code64 do
+        ptrWrite8 (0x8080 + i) code64.[i]
+        i <- i + 1
+
+    // --- GDT at 0x8200 ---
+    // Entry 0: null
+    ptrWrite64 0x8200 0
+    // Entry 1 (0x08): 32-bit code segment
+    ptrWrite8 0x8208 0xFF; ptrWrite8 0x8209 0xFF   // limit 0-15
+    ptrWrite8 0x820A 0; ptrWrite8 0x820B 0          // base 0-15
+    ptrWrite8 0x820C 0                               // base 16-23
+    ptrWrite8 0x820D 0x9A                            // access: present, exec/read
+    ptrWrite8 0x820E 0xCF                            // flags: G=1, D=1, limit 16-19=F
+    ptrWrite8 0x820F 0                               // base 24-31
+    // Entry 2 (0x10): data segment
+    ptrWrite8 0x8210 0xFF; ptrWrite8 0x8211 0xFF
+    ptrWrite8 0x8212 0; ptrWrite8 0x8213 0
+    ptrWrite8 0x8214 0
+    ptrWrite8 0x8215 0x92                            // access: present, read/write
+    ptrWrite8 0x8216 0xCF
+    ptrWrite8 0x8217 0
+    // Entries 3-6: null (already zeroed)
+    // Entry 7 (0x38): 64-bit code segment
+    ptrWrite8 0x8238 0; ptrWrite8 0x8239 0
+    ptrWrite8 0x823A 0; ptrWrite8 0x823B 0
+    ptrWrite8 0x823C 0
+    ptrWrite8 0x823D 0x9A                            // access: present, exec/read
+    ptrWrite8 0x823E 0x20                            // flags: L=1 (64-bit), D=0
+    ptrWrite8 0x823F 0
+
+    // --- GDT pointer at 0x8240 ---
+    ptrWrite16 0x8240 63           // limit (8 entries × 8 - 1)
+    ptrWrite32 0x8242 0x8200       // base
+
+let bootAPs () =
+    let cr3 = cpuReadCr3 ()
+    writeApTrampoline ()
+
+    // Store BSP's CR3 for APs
+    ptrWrite64 0x8250 cr3
+    // Store AP ready counter = 0
+    ptrWrite64 0x8260 0
+    // Ensure AP ready flag is clear (APs wait for BSP to signal)
+    ptrWrite64 apReadyFlag 0
+    // Store IDTR address (same as BSP's: isrStubPage + 256)
+    ptrWrite64 0x8268 (isrStubPage + 256)
+
+    // Create AP entry closure and store its address
+    let closureAddr = objAddr (fun () -> apEntry ())
+    ptrWrite64 0x8258 closureAddr
+
+    // Allocate per-AP stacks and contexts
+    let mutable cpu = 1
+    while cpu < maxCpus do
+        let stack = pageAllocContiguous 4  // 16KB per AP scheduler stack
+        let ctx = pageAllocContiguous 1
+        if ctx <> 0 then
+            memzero ctx 4096
+            // AP heap: 64 pages (256KB) — closures capture many module globals
+            let apHeapPages = 64
+            let apHeap = pageAllocContiguous apHeapPages
+            if apHeap <> 0 then
+                ptrWrite64 (ctx + ctxAllocPtr) apHeap
+                ptrWrite64 (ctx + ctxAllocEnd) (apHeap + apHeapPages * 4096)
+            // Copy shared tables from BSP context
+            let copyCtxField off = ptrWrite64 (ctx + off) (ctxRead64 off)
+            copyCtxField ctxTypeDescTable; copyCtxField ctxTypeDescCount
+            copyCtxField ctxStackMapTable; copyCtxField ctxStackMapCount
+            copyCtxField ctxFuncTableBase; copyCtxField ctxFuncTableCount
+            copyCtxField ctxBuiltinTableBase; copyCtxField ctxBuiltinTableCount
+            copyCtxField ctxFuncGcInfoBase; copyCtxField ctxFuncGcInfoCount
+            copyCtxField ctxCodeBaseAddr; copyCtxField ctxGcTrampoline
+        // Store stack top and context for this AP
+        if stack <> 0 then
+            ptrWrite64 (0x8280 + cpu * 8) (stack + 4 * 4096)  // stack top
+        if ctx <> 0 then
+            ptrWrite64 (0x82C0 + cpu * 8) ctx
+        cpu <- cpu + 1
+
+    // Send INIT IPI to all APs (broadcast excluding self)
+    // ICR format: bits 18-19 = dest shorthand (11=all-excl-self)
+    //             bits 10-8 = delivery mode (101=INIT)
+    //             bit 14 = level (1=assert)
+    ptrWrite32 (lapicBase + 0x300) 0x000C4500
+    busyWait 10000000  // ~10ms delay
+
+    // Send first SIPI: vector 0x08 → start addr = 0x8000
+    // delivery mode = 110 (Startup), vector = 0x08
+    ptrWrite32 (lapicBase + 0x300) 0x000C4608
+    busyWait 1000000   // ~200μs delay
+
+    // Send second SIPI (per Intel spec)
+    ptrWrite32 (lapicBase + 0x300) 0x000C4608
+    busyWait 1000000
+
+    // Wait for APs to report ready
+    let mutable ready = ptrRead64 0x8260
+    let mutable timeout = 100000000
+    while ready < (maxCpus - 1) && timeout > 0 do
+        cpuPause ()
+        ready <- ptrRead64 0x8260
+        timeout <- timeout - 1
+    putS "[SMP] "
+    putd (ready + 1)
+    putS " CPUs online\n"
 
 // ============================================================================
 // Kernel main
@@ -2521,40 +4629,40 @@ let netTestProc (rxRing: int) (txReqRing: int) =
 
 // --- Init UART ---
 uartInit ()
-puts [| 91; 102; 115; 99; 93; 32 |]  // "[fsc] "
-puts [| 66; 111; 111; 116; 105; 110; 103; 46; 46; 46; 10 |]  // "Booting...\n"
+putS "[fsc] "
+putS "Booting...\n"
 
 // --- Disable legacy PIC ---
 picDisable ()
-puts [| 91; 80; 73; 67; 93; 32; 68; 105; 115; 97; 98; 108; 101; 100; 10 |]  // "[PIC] Disabled\n"
+putS "[PIC] Disabled\n"
 
 // --- Init page allocator ---
 pageInit ()
-puts [| 91; 80; 65; 71; 69; 93; 32 |]  // "[PAGE] "
+putS "[PAGE] "
 putd freePages
-puts [| 32; 102; 114; 101; 101; 32; 112; 97; 103; 101; 115; 10 |]  // " free pages\n"
+putS " free pages\n"
 
 // --- PCI scan ---
-puts [| 91; 80; 67; 73; 93; 32; 66; 117; 115; 32; 115; 99; 97; 110; 58; 10 |]  // "[PCI] Bus scan:\n"
+putS "[PCI] Bus scan:\n"
 pciScan ()
 
 // --- BGA framebuffer ---
 bgaFind ()
 if bgaFound = 1 then
-    puts [| 91; 86; 71; 65; 93; 32; 98; 97; 114; 48; 61 |]  // "[VGA] bar0="
+    putS "[VGA] bar0="
     putx32 bgaFbAddr
     nl ()
     bgaSetMode bgaFbAddr 640 480
-    puts [| 91; 86; 71; 65; 93; 32; 54; 52; 48; 120; 52; 56; 48; 120; 51; 50; 10 |]  // "[VGA] 640x480x32\n"
+    putS "[VGA] 640x480x32\n"
     bgaDrawTestBars ()
-    puts [| 91; 86; 71; 65; 93; 32; 84; 101; 115; 116; 32; 98; 97; 114; 115; 10 |]  // "[VGA] Test bars\n"
+    putS "[VGA] Test bars\n"
 else
-    puts [| 91; 86; 71; 65; 93; 32; 78; 111; 116; 32; 102; 111; 117; 110; 100; 10 |]  // "[VGA] Not found\n"
+    putS "[VGA] Not found\n"
 
 // --- Find virtio-blk ---
 virtioBlkFind ()
 if vblkFound = 1 then
-    puts [| 91; 66; 76; 75; 93; 32; 70; 111; 117; 110; 100; 32; 98; 97; 114; 48; 61 |]  // "[BLK] Found bar0="
+    putS "[BLK] Found bar0="
     putx32 vblkBar0
     nl ()
     pciEnableBusMaster vblkBus vblkDev vblkFunc
@@ -2571,7 +4679,7 @@ if vblkFound = 1 then
 
     // Init queue
     virtioBlkInitQueue ()
-    puts [| 91; 66; 76; 75; 93; 32; 81; 117; 101; 117; 101; 32; 115; 122; 61 |]  // "[BLK] Queue sz="
+    putS "[BLK] Queue sz="
     putd vqSize
     nl ()
 
@@ -2583,7 +4691,7 @@ if vblkFound = 1 then
     if sectorBuf <> 0 then
         let rc = virtioBlkRead 0 sectorBuf
         if rc = 1 then
-            puts [| 91; 66; 76; 75; 93; 32; 83; 101; 99; 116; 111; 114; 32; 48; 58; 32 |]  // "[BLK] Sector 0: "
+            putS "[BLK] Sector 0: "
             // Print first 16 bytes as hex
             let mutable i = 0
             while i < 16 do
@@ -2596,15 +4704,15 @@ if vblkFound = 1 then
             let sig0 = ptrRead8 (sectorBuf + 510)
             let sig1 = ptrRead8 (sectorBuf + 511)
             if sig0 = 0x55 && sig1 = 0xAA then
-                puts [| 91; 66; 76; 75; 93; 32; 86; 97; 108; 105; 100; 32; 98; 111; 111; 116; 32; 115; 105; 103; 10 |]  // "[BLK] Valid boot sig\n"
+                putS "[BLK] Valid boot sig\n"
             else
-                puts [| 91; 66; 76; 75; 93; 32; 78; 111; 32; 98; 111; 111; 116; 32; 115; 105; 103; 10 |]  // "[BLK] No boot sig\n"
+                putS "[BLK] No boot sig\n"
         else
-            puts [| 91; 66; 76; 75; 93; 32; 82; 101; 97; 100; 32; 102; 97; 105; 108; 101; 100; 10 |]  // "[BLK] Read failed\n"
+            putS "[BLK] Read failed\n"
     else
-        puts [| 91; 66; 76; 75; 93; 32; 78; 111; 32; 109; 101; 109; 10 |]  // "[BLK] No mem\n"
+        putS "[BLK] No mem\n"
 else
-    puts [| 91; 66; 76; 75; 93; 32; 78; 111; 116; 32; 102; 111; 117; 110; 100; 10 |]  // "[BLK] Not found\n"
+    putS "[BLK] Not found\n"
 
 // --- Init generalized virtqueue context (needed before SCSI/NET init) ---
 if vqCtxBase = 0 then
@@ -2615,65 +4723,29 @@ if vqCtxBase = 0 then
 // --- Find and init virtio-scsi ---
 virtioScsiFind ()
 if vscsiFound = 1 then
-    puts [| 91; 83; 67; 83; 73; 93; 32; 70; 111; 117; 110; 100; 32; 98; 97; 114; 48; 61 |]  // "[SCSI] Found bar0="
+    putS "[SCSI] Found bar0="
     putx32 vscsiBar0
     nl ()
     virtioScsiInit ()
-
-    // Test SCSI device — first TUR may return CHECK CONDITION (unit attention)
-    let tur1 = scsiTestUnitReady ()
-    let tur2 = scsiTestUnitReady ()  // second clears unit attention
-    puts [| 91; 83; 67; 83; 73; 93; 32; 84; 85; 82; 61 |]  // "[SCSI] TUR="
-    putd tur1
-    putc 47  // '/'
-    putd tur2
-    nl ()
-
-    let capBuf = pageAlloc ()
-    if capBuf <> 0 then
-        memzero capBuf 4096
-        let capOk = scsiReadCapacity capBuf
-        if capOk = 1 then
-            puts [| 91; 83; 67; 83; 73; 93; 32 |]  // "[SCSI] "
-            putd scsiCapBlocks
-            puts [| 32; 98; 108; 111; 99; 107; 115; 32; 120; 32 |]  // " blocks x "
-            putd scsiCapBlockSz
-            puts [| 66; 10 |]  // "B\n"
-
-            // Read sector 0
-            let secBuf = capBuf + 512
-            let rdOk = scsiRead 0 secBuf scsiCapBlockSz
-            if rdOk = 1 then
-                puts [| 91; 83; 67; 83; 73; 93; 32; 83; 48; 58; 32 |]  // "[SCSI] S0: "
-                let mutable si = 0
-                while si < 16 do
-                    putx8 (ptrRead8 (secBuf + si))
-                    putc 32
-                    si <- si + 1
-                nl ()
-            else
-                puts [| 91; 83; 67; 83; 73; 93; 32; 82; 101; 97; 100; 32; 102; 97; 105; 108; 10 |]  // "[SCSI] Read fail\n"
-        else
-            puts [| 91; 83; 67; 83; 73; 93; 32; 67; 97; 112; 32; 102; 97; 105; 108; 10 |]  // "[SCSI] Cap fail\n"
 else
-    puts [| 91; 83; 67; 83; 73; 93; 32; 78; 111; 116; 32; 102; 111; 117; 110; 100; 10 |]  // "[SCSI] Not found\n"
+    putS "[SCSI] Not found\n"
 
 // --- Read current CS for IDT entries ---
 currentCS <- cpuReadCS ()
 
 // --- Init LAPIC ---
 lapicInit ()
-puts [| 91; 76; 65; 80; 73; 67; 93; 32; 73; 110; 105; 116; 10 |]  // "[LAPIC] Init\n"
+putS "[LAPIC] Init\n"
 
 // --- Init IDT ---
 idtInit ()
-puts [| 91; 73; 68; 84; 93; 32; 73; 110; 105; 116; 10 |]  // "[IDT] Init\n"
+putS "[IDT] Init\n"
 
 // --- Calibrate TSC ---
 calibrateTsc ()
-puts [| 91; 84; 83; 67; 93; 32 |]  // "[TSC] "
+putS "[TSC] "
 putd tscPerLapicX256
-puts [| 32; 114; 120; 50; 53; 54; 10 |]  // " rx256\n"
+putS " rx256\n"
 
 // --- LAPIC timer test: fire one-shot, verify HLT wakes up ---
 let timerTestTsc0 = cpuRdtsc ()
@@ -2682,13 +4754,18 @@ cpuSti ()
 cpuHlt ()
 cpuCli ()
 let timerTestTsc1 = cpuRdtsc ()
-puts [| 91; 84; 77; 82; 93; 32 |]  // "[TMR] "
+putS "[TMR] "
 putd (timerTestTsc1 - timerTestTsc0)
-puts [| 32; 116; 115; 99; 10 |]  // " tsc\n"
+putS " tsc\n"
 
 // --- Init process table ---
 procTableInit ()
-puts [| 91; 80; 82; 79; 67; 93; 32; 73; 110; 105; 116; 10 |]  // "[PROC] Init\n"
+putS "[PROC] Init\n"
+
+// --- Init per-CPU state and locks ---
+perCpuInit ()
+setMyPid 0  // BSP is PID 0
+putS "[SMP] Per-CPU init\n"
 
 // --- Init timer queue ---
 timerInit ()
@@ -2696,15 +4773,15 @@ timerInit ()
 // --- Find and init virtio-GPU ---
 vgpuFind ()
 if vgpuFound = 1 then
-    puts [| 91; 71; 80; 85; 93; 32; 70; 111; 117; 110; 100; 10 |]  // "[GPU] Found\n"
+    putS "[GPU] Found\n"
     vgpuInit ()
 else
-    puts [| 91; 71; 80; 85; 93; 32; 78; 111; 116; 32; 102; 111; 117; 110; 100; 10 |]  // "[GPU] Not found\n"
+    putS "[GPU] Not found\n"
 
 // --- Find and init virtio-net ---
 virtioNetFind ()
 if vnetFound = 1 then
-    puts [| 91; 78; 69; 84; 93; 32; 70; 111; 117; 110; 100; 32; 98; 97; 114; 48; 61 |]  // "[NET] Found bar0="
+    putS "[NET] Found bar0="
     putx32 vnetBar0
     nl ()
 
@@ -2720,10 +4797,21 @@ if vnetFound = 1 then
     // Init device (queues, MSI-X, DRIVER_OK, read MAC)
     virtioNetInit ()
 else
-    puts [| 91; 78; 69; 84; 93; 32; 78; 111; 116; 32; 102; 111; 117; 110; 100; 10 |]  // "[NET] Not found\n"
+    putS "[NET] Not found\n"
+
+// --- Find and init xHCI USB controller ---
+xhciPciScan ()
+if xhciFound = 1 then
+    putS "[XHCI] Found bar="
+    putx32 (xhciBar &&& 0xFFFFFFFF)
+    nl ()
+    xhciInit ()
+    xhciEnumeratePorts ()
+else
+    putS "[XHCI] Not found\n"
 
 // --- Direct ptrWrite32/ptrRead32 test ---
-puts [| 91; 80; 51; 50; 93; 32 |]  // "[P32] "
+putS "[P32] "
 let p32buf = pageAllocContiguous 1
 ptrWrite32 p32buf 0xAA
 ptrWrite32 (p32buf + 4) 0xBB
@@ -2735,7 +4823,7 @@ putd p32_v0; putc 32; putd p32_v1; putc 32; putd p32_v2; nl ()
 // Expected: [P32] 170 187 204
 
 // --- Direct ring buffer test (no DU) ---
-puts [| 91; 82; 66; 93; 32 |]  // "[RB] "
+putS "[RB] "
 let rb_test = ringCreate 16
 let _ = ringTryWrite rb_test 111
 let _ = ringTryWrite rb_test 222
@@ -2748,7 +4836,7 @@ putd rb_v1; putc 32; putd rb_v2; putc 32; putd rb_v3; putc 32; putd rb_v4; nl ()
 // Expected: [RB] 111 222 333 -1
 
 // --- CML test (raw memory ring buffers) ---
-puts [| 91; 67; 77; 76; 93; 32 |]  // "[CML] "
+putS "[CML] "
 
 // Test 1: Always
 let cml1 = trySync (Always 42)
@@ -2810,7 +4898,7 @@ nl ()
 // Expected: 42 -1 99 100 200 77 77 30 1007 55
 
 // --- Ref-counted message buffer tests ---
-puts [| 91; 77; 83; 71; 93; 32 |]  // "[MSG] "
+putS "[MSG] "
 
 // Test 1: alloc, write, read payload
 let m1 = msgAlloc 16
@@ -2880,8 +4968,8 @@ let pid1 = spawn (fun () ->
     let _ = ringTryWrite testRb 99
     ()
 )
-puts [| 91; 83; 80; 65; 87; 78; 93; 32 |]  // "[SPAWN] "
-puts [| 112; 105; 100; 61 |]  // "pid="
+putS "[SPAWN] "
+putS "pid="
 putd pid1
 nl ()
 
@@ -2906,12 +4994,40 @@ let pid2 = spawn (fun () ->
     let _ = ringTryWrite sleepTestRb sleepTscTimeout
     ()
 )
-puts [| 91; 83; 76; 69; 69; 80; 93; 32 |]  // "[SLEEP] "
-puts [| 112; 105; 100; 61 |]  // "pid="
+putS "[SLEEP] "
+putS "pid="
 putd pid2
-puts [| 32; 116; 105; 109; 101; 111; 117; 116; 61 |]  // " timeout="
+putS " timeout="
 putd sleepTscTimeout
 nl ()
+
+// --- Spawn SCSI block driver + FAT32 ---
+if vscsiFound = 1 then
+    let scsiCmdRing = ringCreate 16
+    let scsiRespRing = ringCreate 16
+    let scsiWrCmdRing = ringCreate 16
+    let scsiWrRespRing = ringCreate 16
+    let scsiPid = spawn (fun () -> scsiBlkProc scsiCmdRing scsiRespRing scsiWrCmdRing scsiWrRespRing)
+    let scsiFsPid = spawn (fun () -> fat32Proc "SCSI" scsiCmdRing scsiRespRing scsiWrCmdRing scsiWrRespRing)
+    putS "[SCSI] blk="
+    putd scsiPid
+    putS " fs="
+    putd scsiFsPid
+    nl ()
+
+// --- Spawn USB block driver + FAT32 ---
+if usbMscSlot > 0 then
+    let usbCmdRing = ringCreate 16
+    let usbRespRing = ringCreate 16
+    let usbWrCmdRing = ringCreate 16
+    let usbWrRespRing = ringCreate 16
+    let usbPid = spawn (fun () -> usbBlkProc usbCmdRing usbRespRing usbWrCmdRing usbWrRespRing)
+    let usbFsPid = spawn (fun () -> fat32Proc "USB" usbCmdRing usbRespRing usbWrCmdRing usbWrRespRing)
+    putS "[USB] blk="
+    putd usbPid
+    putS " fs="
+    putd usbFsPid
+    nl ()
 
 // --- Spawn NIC driver and test ---
 if vnetFound = 1 then
@@ -2919,47 +5035,66 @@ if vnetFound = 1 then
     let netTxReqRing = ringCreate 64
     let nicPid = spawn (fun () -> nicDriverProc netRxRing netTxReqRing)
     let testPid = spawn (fun () -> netTestProc netRxRing netTxReqRing)
-    puts [| 91; 78; 69; 84; 93; 32; 78; 73; 67; 32; 112; 105; 100; 61 |]  // "[NET] NIC pid="
+    putS "[NET] NIC pid="
     putd nicPid
-    puts [| 32; 116; 101; 115; 116; 61 |]  // " test="
+    putS " test="
     putd testPid
     nl ()
 
+// --- Boot APs ---
+bootAPs ()
+
+// --- SMP test: processes that yield to exercise AP scheduling ---
+let mutable si = 0
+while si < 4 do
+    let p = spawn (fun () ->
+        let mutable j = 0
+        while j < 3 do
+            yield_ ()
+            j <- j + 1
+    )
+    putS "[SMP-T] pid="
+    putd p
+    nl ()
+    si <- si + 1
+
 // --- Done with init, enter scheduler ---
-puts [| 91; 102; 115; 99; 93; 32; 82; 101; 97; 100; 121; 46; 10 |]  // "[fsc] Ready.\n"
+putS "[fsc] Ready.\n"
 
-// Collect sleeping processes' deadlines into the timer queue
-let collectSleepDeadlines () =
-    let mutable pi = 1
-    while pi < maxProcs do
-        let d = procDesc pi
-        let st = ptrRead64 (d + procState)
-        if st = PROC_SLEEPING then
-            let deadline = ptrRead64 (d + procWakeDeadline)
-            if deadline > 0 then
-                // Move deadline from descriptor to timer queue (only once)
-                ptrWrite64 (d + procWakeDeadline) 0
-                timerInsert deadline pi
-        pi <- pi + 1
-
-// Scheduler loop (PID 0)
-// Returns when all non-scheduler processes are free or dead
+let mutable dbgCount = 0
+// BSP Scheduler loop (PID 0)
+// Lock protocol: we hold schedLock at the start of each iteration.
+// On first entry and after HLT, we acquire it explicitly.
+// On return from processSwitch, we inherit it from yield_/processExit/sync.
 let rec schedulerLoop () =
+    // schedLock is held here
+    // Convert YIELDING→READY (AP yield_ sets YIELDING; state saved by processSwitch)
+    let mutable yi = 1
+    while yi < maxProcs do
+        if ptrRead64 (procDesc yi + procState) = PROC_YIELDING then
+            ptrWrite64 (procDesc yi + procState) PROC_READY
+        yi <- yi + 1
     checkTimers ()
     collectSleepDeadlines ()
     checkTimers ()
     let next = findNextReady ()
+    if dbgCount < 30 then
+        dbgCount <- dbgCount + 1
+        putc 66; putd next; putc 32  // 'B' for BSP
     if next = -1 then
         // No ready process — check if any processes are still alive
         let mutable anyAlive = 0
         let mutable pi = 1
         while pi < maxProcs do
             let st = ptrRead64 (procDesc pi + procState)
-            if st = PROC_READY || st = PROC_RUNNING || st = PROC_SLEEPING then
+            if st = PROC_READY || st = PROC_RUNNING || st = PROC_SLEEPING || st = PROC_YIELDING then
                 anyAlive <- 1
             pi <- pi + 1
+        spinUnlock schedLock
         if anyAlive = 0 then
-            puts [| 91; 83; 67; 72; 93; 32; 100; 111; 110; 101; 10 |]  // "[SCH] done\n"
+            putS "[SCH] done ap="
+            putd apSchedCount
+            nl ()
         else
             let deadline = timerPeekDeadline ()
             if deadline > 0 then
@@ -2969,16 +5104,32 @@ let rec schedulerLoop () =
                     lapicOneShot (tscToLapic delta)
             cpuSti ()
             cpuHlt ()
-            cpuCli ()
+            spinLock schedLock
             schedulerLoop ()
     else
-        switchTo next
+        // Mark target RUNNING while holding lock
+        ptrWrite64 (procDesc next + procState) PROC_RUNNING
+        currentPid <- next
+        setMyPid next
+        spinUnlock schedLock
+        // Context switch — when process yields/exits, it acquires schedLock
+        // before processSwitch back to us, so we inherit the lock
+        let prev = procDesc 0
+        let nextCtx = ptrRead64 (procDesc next + procCtxPtr)
+        processSwitch (prev + procSaveRSP) (procDesc next + procSaveRSP) nextCtx
+        // Returned: we hold schedLock (transferred from yield_/processExit/sync)
         schedulerLoop ()
 
+// Signal APs they can start scheduling
+ptrWrite64 apReadyFlag 1
+cpuMfence ()
+
+// Initial lock acquisition, then enter scheduler
+spinLock schedLock
 schedulerLoop ()
 
 // --- Check spawn test results ---
-puts [| 91; 84; 69; 83; 84; 93; 32 |]  // "[TEST] "
+putS "[TEST] "
 let tv1 = ringTryRead testRb
 let tv2 = ringTryRead testRb
 putd tv1; putc 32; putd tv2; nl ()
@@ -2987,20 +5138,20 @@ putd tv1; putc 32; putd tv2; nl ()
 // --- Check sleep test results ---
 let sleepElapsed = ringTryRead sleepTestRb
 let sleepExpected = ringTryRead sleepTestRb
-puts [| 91; 83; 76; 69; 69; 80; 93; 32 |]  // "[SLEEP] "
-puts [| 101; 108; 97; 112; 115; 101; 100; 61 |]  // "elapsed="
+putS "[SLEEP] "
+putS "elapsed="
 putd sleepElapsed
-puts [| 32; 101; 120; 112; 101; 99; 116; 101; 100; 61 |]  // " expected="
+putS " expected="
 putd sleepExpected
 nl ()
 // If elapsed ≈ expected (within ~2x), the timer is working correctly
 // Ratio = elapsed / expected (should be close to 1)
 if sleepExpected > 0 then
     let pct = (sleepElapsed * 100) / sleepExpected
-    puts [| 91; 83; 76; 69; 69; 80; 93; 32 |]  // "[SLEEP] "
-    puts [| 114; 97; 116; 105; 111; 61 |]  // "ratio="
+    putS "[SLEEP] "
+    putS "ratio="
     putd pct
-    puts [| 37; 10 |]  // "%\n"
+    putS "%\n"
 
 // Halt loop
 let rec halt () =

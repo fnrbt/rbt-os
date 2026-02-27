@@ -57,7 +57,7 @@ let rec private replaceBreakAt (targetDepth: int) (expr: S.Expr) (t: S.Term) : S
     | S.TBreak(d, []) when d = targetDepth -> S.TBreak(d, [expr])
     | S.TSeq(ss, term) -> S.TSeq(ss, replaceBreakAt targetDepth expr term)
     | S.TIf(c, t1, t2) -> S.TIf(c, replaceBreakAt targetDepth expr t1, replaceBreakAt targetDepth expr t2)
-    | S.TBlock body -> S.TBlock(replaceBreakAt (targetDepth + 1) expr body)
+    | S.TBlock(body, after) -> S.TBlock(replaceBreakAt (targetDepth + 1) expr body, after |> Option.map (replaceBreakAt targetDepth expr))
     | S.TLoop(body, after) -> S.TLoop(replaceBreakAt (targetDepth + 1) expr body, after)
     | S.TLetRec(defs, body) -> S.TLetRec(defs, replaceBreakAt targetDepth expr body)
     | S.TTry(body, catch, finally_) ->
@@ -72,7 +72,7 @@ let rec private replaceHaltWith (cont: S.Term) (t: S.Term) : S.Term =
     | S.THalt _ -> cont
     | S.TSeq(stmts, term) -> S.TSeq(stmts, replaceHaltWith cont term)
     | S.TIf(c, t1, t2) -> S.TIf(c, replaceHaltWith cont t1, replaceHaltWith cont t2)
-    | S.TBlock body -> S.TBlock(replaceHaltWith cont body)
+    | S.TBlock(body, after) -> S.TBlock(replaceHaltWith cont body, after |> Option.map (replaceHaltWith cont))
     | S.TLoop(body, after) ->
         let after' = after |> Option.map (replaceHaltWith cont)
         S.TLoop(replaceHaltWith cont body, after')
@@ -105,6 +105,14 @@ let rec private attachLoopAfter (afterTerm: S.Term) (t: S.Term) : S.Term option 
         | Some t1', None -> Some(S.TIf(c, t1', replaceHaltWith afterTerm t2))
         | None, Some t2' -> Some(S.TIf(c, replaceHaltWith afterTerm t1, t2'))
         | None, None -> None
+    | S.TBlock(body, Some existingAfter) ->
+        match attachLoopAfter afterTerm existingAfter with
+        | Some after' -> Some(S.TBlock(body, Some after'))
+        | None -> None
+    | S.TBlock(body, None) ->
+        match attachLoopAfter afterTerm body with
+        | Some body' -> Some(S.TBlock(body', None))
+        | None -> None
     | _ -> None
 
 /// Replace all THalt(v) in a Term with cont(v)
@@ -113,7 +121,7 @@ let rec replaceHalt (cont: S.Expr -> S.Term) (t: S.Term) : S.Term =
     | S.THalt e -> cont e
     | S.TSeq(stmts, term) -> S.TSeq(stmts, replaceHalt cont term)
     | S.TIf(c, t1, t2) -> S.TIf(c, replaceHalt cont t1, replaceHalt cont t2)
-    | S.TBlock body -> S.TBlock(replaceHalt cont body)
+    | S.TBlock(body, after) -> S.TBlock(replaceHalt cont body, after |> Option.map (replaceHalt cont))
     | S.TLoop(body, after) ->
         let after' = after |> Option.map (replaceHalt cont)
         S.TLoop(replaceHalt cont body, after')
@@ -360,7 +368,7 @@ and convertTerm (e: L.Expr) : S.Term =
             wrapStmts stmts (S.TIf(c', convertTerm t, convertTerm el))
 
     | L.Block body ->
-        S.TBlock(convertTerm body)
+        S.TBlock(convertTerm body, None)
 
     | L.Loop body ->
         S.TLoop(convertTerm body, None)
@@ -384,8 +392,11 @@ and convertTerm (e: L.Expr) : S.Term =
     | L.Let(name, ty, value, body) ->
         if hasControlFlow value then
             let valueTerm = convertTerm value
-            let cont e = S.TSeq([S.SLet(name, ty, e)], convertTerm body)
-            replaceHalt cont valueTerm
+            let bodyTerm = convertTerm body
+            // Wrap in TBlock: each branch binds name=value then breaks; body continues after
+            let valueWithBreak = replaceHalt (fun v ->
+                S.TSeq([S.SLet(name, ty, v)], S.TBreak(0, [S.ELit LIR.LUnit]))) valueTerm
+            S.TBlock(valueWithBreak, Some bodyTerm)
         else
             let stmts, v' = exprOf value
             wrapStmts (stmts @ [S.SLet(name, ty, v')]) (convertTerm body)
@@ -403,10 +414,14 @@ and convertTerm (e: L.Expr) : S.Term =
             match attachLoopAfter bTerm aTerm with
             | Some result -> result
             | None ->
-                replaceHalt (fun v ->
+                // Wrap aTerm in a TBlock: replace THalt → TBreak to create join point,
+                // then continue with bTerm after the block (avoids duplicating bTerm into branches)
+                let aWithBreak = replaceHalt (fun v ->
                     match v with
-                    | S.ELit _ | S.EVar _ | S.ENull _ | S.EEnvGet _ | S.EDefaultValue _ -> bTerm
-                    | _ -> S.TSeq([S.SDo v], bTerm)) aTerm
+                    | S.ELit _ | S.EVar _ | S.ENull _ | S.EEnvGet _ | S.EDefaultValue _ ->
+                        S.TBreak(0, [v])
+                    | _ -> S.TSeq([S.SDo v], S.TBreak(0, [S.ELit LIR.LUnit]))) aTerm
+                S.TBlock(aWithBreak, Some bTerm)
         else
             let sa = stmtsOf a
             wrapStmts sa (convertTerm b)

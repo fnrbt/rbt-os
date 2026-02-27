@@ -1,5 +1,5 @@
 /// Two-space copying collector heap
-/// Memory layout: [Context:144][YoungFrom:N][YoungTo:N][OldGen:M]
+/// Memory layout: [Context:224][YoungFrom:N][YoungTo:N][OldGen:M]
 module Fsc.RtHeap
 
 open System
@@ -25,24 +25,19 @@ type Heap(youngSize: int, oldSize: int) =
     let oldBase = toBase + nativeint youngSize
 
     do
-        // Migrate context into heap-allocated block
-        let oldCtx = contextPtr
-        for i in 0 .. CtxOff.ContextSize - 1 do
-            Marshal.WriteByte(ctxBase + nativeint i, Marshal.ReadByte(oldCtx + nativeint i))
-        contextPtr <- ctxBase
-        if oldCtx <> ctxBase then Marshal.FreeHGlobal(oldCtx)
+        // Initialize context fields directly — NO global contextPtr mutation
+        let w off v = Marshal.WriteInt64(ctxBase + nativeint off, v)
+        w CtxOff.AllocPtr (int64 fromBase)
+        w CtxOff.AllocEnd (int64 fromBase + int64 youngSize)
+        w CtxOff.YoungFromBase (int64 fromBase)
+        w CtxOff.YoungToBase (int64 toBase)
+        w CtxOff.YoungSize (int64 youngSize)
+        w CtxOff.OldGenBase (int64 oldBase)
+        w CtxOff.OldAllocPtr (int64 oldBase)
+        w CtxOff.OldGenEnd (int64 oldBase + int64 oldSize)
 
-        // Initialize context fields
-        writeCtx64 CtxOff.AllocPtr (int64 fromBase)
-        writeCtx64 CtxOff.AllocEnd (int64 fromBase + int64 youngSize)
-        writeCtx64 CtxOff.YoungFromBase (int64 fromBase)
-        writeCtx64 CtxOff.YoungToBase (int64 toBase)
-        writeCtx64 CtxOff.YoungSize (int64 youngSize)
-        writeCtx64 CtxOff.OldGenBase (int64 oldBase)
-        writeCtx64 CtxOff.OldAllocPtr (int64 oldBase)
-        writeCtx64 CtxOff.OldGenEnd (int64 oldBase + int64 oldSize)
-
-    member _.ContextBase = ctxBase
+    member _.Context : HeapContext = { ContextPtr = ctxBase }
+    member _.ContextPtr = ctxBase
     member _.FromSpaceBase = fromBase
     member _.ToSpaceBase = toBase
     member _.SpaceSize = youngSize
@@ -51,18 +46,14 @@ type Heap(youngSize: int, oldSize: int) =
     /// Allocate from managed side (for setup, not JIT)
     member _.AllocRaw(bytes: int) : nativeint =
         let aligned = (bytes + 7) &&& ~~~7
-        let allocPtr = readCtx64 CtxOff.AllocPtr
+        let allocPtr = Marshal.ReadInt64(ctxBase + nativeint CtxOff.AllocPtr)
         let newPtr = allocPtr + int64 aligned
-        let allocEnd = readCtx64 CtxOff.AllocEnd
+        let allocEnd = Marshal.ReadInt64(ctxBase + nativeint CtxOff.AllocEnd)
         if newPtr > allocEnd then
             failwith "Heap overflow - need GC"
         let ptr = nativeint allocPtr
-        writeCtx64 CtxOff.AllocPtr newPtr
+        Marshal.WriteInt64(ctxBase + nativeint CtxOff.AllocPtr, newPtr)
         ptr
-
-    /// Sync with JIT's allocation pointer (R12 saved to context)
-    member _.SyncWithAllocPtr(ptr: int64) =
-        writeCtx64 CtxOff.AllocPtr ptr
 
     interface IDisposable with
         member _.Dispose() = Marshal.FreeHGlobal(rawMemory)

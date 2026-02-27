@@ -83,6 +83,14 @@ let private fieldWidthFromFCS (ty: FSharpType) =
         | _ -> 8
     else 8
 
+let private tryGetBitsAttr (f: FSharpField) =
+    f.PropertyAttributes |> Seq.tryPick (fun attr ->
+        if attr.AttributeType.DisplayName = "BitsAttribute" || attr.AttributeType.DisplayName = "Bits" then
+            match attr.ConstructorArguments |> Seq.toList with
+            | [(_ty, (:? int as n))] -> Some n
+            | _ -> None
+        else None)
+
 // ============================================================================
 // Helpers
 // ============================================================================
@@ -382,7 +390,15 @@ let rec lowerExpr (gen: NameGen) (expr: FSharpExpr) : Expr =
         | true, fm ->
             let info = fm.[field.Name]
             let addr = Op(IAdd W64, [lowerExpr gen expr; Lit(LInt(int64 info.Offset))])
-            Builtin(sprintf "ptr_read%d" (info.Width * 8), [addr])
+            if info.BitWidth = 0 then
+                Builtin(sprintf "ptr_read%d" (info.Width * 8), [addr])
+            else
+                let raw = Builtin(sprintf "ptr_read%d" (info.Width * 8), [addr])
+                let shifted =
+                    if info.BitOffset = 0 then raw
+                    else Op(IShr W64, [raw; Lit(LInt(int64 info.BitOffset))])
+                let mask = (1L <<< info.BitWidth) - 1L
+                Op(IAnd W64, [shifted; Lit(LInt mask)])
         | _ -> RecordGet(lowerExpr gen expr, field.Name)
 
     | P.FSharpFieldGet(None, _ty, field) ->
@@ -394,7 +410,16 @@ let rec lowerExpr (gen: NameGen) (expr: FSharpExpr) : Expr =
         | true, fm ->
             let info = fm.[field.Name]
             let addr = Op(IAdd W64, [lowerExpr gen expr; Lit(LInt(int64 info.Offset))])
-            Builtin(sprintf "ptr_write%d" (info.Width * 8), [addr; lowerExpr gen value])
+            if info.BitWidth = 0 then
+                Builtin(sprintf "ptr_write%d" (info.Width * 8), [addr; lowerExpr gen value])
+            else
+                let mask = ((1L <<< info.BitWidth) - 1L) <<< info.BitOffset
+                let old = Builtin(sprintf "ptr_read%d" (info.Width * 8), [addr])
+                let cleared = Op(IAnd W64, [old; Lit(LInt(~~~mask))])
+                let shifted = Op(IShl W64, [lowerExpr gen value; Lit(LInt(int64 info.BitOffset))])
+                let masked = Op(IAnd W64, [shifted; Lit(LInt mask)])
+                let merged = Op(IOr W64, [cleared; masked])
+                Builtin(sprintf "ptr_write%d" (info.Width * 8), [addr; merged])
         | _ -> RecordSet(lowerExpr gen expr, field.Name, lowerExpr gen value)
 
     | P.FSharpFieldSet(None, _ty, field, value) ->
@@ -1668,13 +1693,35 @@ and private lowerEntity (gen: NameGen) (entity: FSharpEntity) (subDecls: FSharpI
         TypeDecl(entity.DisplayName, UnionDef cases) :: extraDecls
 
     elif entity.IsFSharpRecord && entity.IsValueType then
-        // Struct record: compute sequential layout with natural alignment
+        // Struct record: compute sequential layout with natural alignment + bitfield packing
         let structFields =
-            entity.FSharpFields |> Seq.toList |> List.fold (fun (acc, off) f ->
-                let w = fieldWidthFromFCS f.FieldType
-                let aligned = (off + w - 1) / w * w
-                (acc @ [{ Name = f.Name; Offset = aligned; Width = w }], aligned + w)
-            ) ([], 0) |> fst
+            entity.FSharpFields |> Seq.toList |> List.fold (fun (acc, off, bitAccum) f ->
+                match tryGetBitsAttr f with
+                | Some n ->
+                    // Bitfield: pack into 32-bit container
+                    let (containerOff, newBitAccum) =
+                        if bitAccum + n > 32 then
+                            // Doesn't fit — start a new 32-bit word (advance past current container)
+                            let pastCurrent = if bitAccum > 0 then off + 4 else off
+                            let aligned = (pastCurrent + 3) / 4 * 4
+                            (aligned, 0)
+                        else
+                            // First bitfield in a new container? Align to 4
+                            let aligned = if bitAccum = 0 then (off + 3) / 4 * 4 else off
+                            (aligned, bitAccum)
+                    let info = { Name = f.Name; Offset = containerOff; Width = 4; BitOffset = newBitAccum; BitWidth = n }
+                    // Don't advance byte offset until the word is closed by a non-bitfield
+                    (acc @ [info], containerOff, newBitAccum + n)
+                | None ->
+                    // Non-bitfield: close any open bitfield word
+                    let baseOff =
+                        if bitAccum > 0 then off + 4  // advance past the open 32-bit word
+                        else off
+                    let w = fieldWidthFromFCS f.FieldType
+                    let aligned = (baseOff + w - 1) / w * w
+                    let info = { Name = f.Name; Offset = aligned; Width = w; BitOffset = 0; BitWidth = 0 }
+                    (acc @ [info], aligned + w, 0)
+            ) ([], 0, 0) |> fun (fields, _, _) -> fields
         structLayouts.[entity.DisplayName] <- structFields |> List.map (fun f -> f.Name, f) |> Map.ofList
         let extraDecls = userDecls |> List.collect (lowerDeclaration gen)
         TypeDecl(entity.DisplayName, StructDef structFields) :: extraDecls

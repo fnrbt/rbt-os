@@ -200,6 +200,51 @@ let setge (dst: Reg) = setcc 0x9Duy dst
 /// MFENCE
 let mfence () = [| 0x0Fuy; 0xAEuy; 0xF0uy |]
 
+/// IN AL, DX — read byte from port in DX
+let inAlDx () = [| 0xECuy |]
+
+/// IN AX, DX — read word from port in DX (needs 0x66 prefix)
+let inAxDx () = [| 0x66uy; 0xEDuy |]
+
+/// IN EAX, DX — read dword from port in DX
+let inEaxDx () = [| 0xEDuy |]
+
+/// OUT DX, AL — write byte to port in DX
+let outDxAl () = [| 0xEEuy |]
+
+/// OUT DX, AX — write word to port in DX (needs 0x66 prefix)
+let outDxAx () = [| 0x66uy; 0xEFuy |]
+
+/// OUT DX, EAX — write dword to port in DX
+let outDxEax () = [| 0xEFuy |]
+
+/// HLT — halt processor
+let hlt () = [| 0xF4uy |]
+
+/// STI — enable interrupts
+let sti () = [| 0xFBuy |]
+
+/// CLI — disable interrupts
+let cli () = [| 0xFAuy |]
+
+/// PAUSE — spin-loop hint
+let pause () = [| 0xF3uy; 0x90uy |]
+
+/// RDTSC — read time-stamp counter into EDX:EAX
+let rdtsc () = [| 0x0Fuy; 0x31uy |]
+
+/// LIDT [RAX] — load interrupt descriptor table register
+let lidt () = [| 0x0Fuy; 0x01uy; 0x18uy |]
+
+/// MOV RAX, CS — read code segment selector
+let readCS () = [| 0x48uy; 0x8Cuy; 0xC8uy |]
+
+/// XCHG [RCX], RAX — atomic exchange (REX.W 0x87 ModRM=01/000/001)
+let xchgRcxMemRax () = [| 0x48uy; 0x87uy; 0x01uy |]
+
+/// MOV RAX, CR3 — read page table base register
+let readCR3 () = [| 0x0Fuy; 0x20uy; 0xD8uy |]
+
 /// MOV r32, [r64+r64]  (SIB, zero-extends to r64)
 let movReg32MemSib (dst: Reg) (baseReg: Reg) (index: Reg) =
     let r = optRex dst index baseReg

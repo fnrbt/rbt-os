@@ -43,7 +43,7 @@ type Stmt =
 type Term =
     | TSeq of Stmt list * Term
     | TIf of Expr * Term * Term
-    | TBlock of Term
+    | TBlock of body:Term * after:Term option
     | TLoop of body:Term * after:Term option
     | TBreak of depth:int * Expr list
     | TContinue of depth:int
@@ -130,8 +130,11 @@ let rec prettyTerm (t: Term) : string =
         (stmtStrs @ [termStr]) |> String.concat ";\n"
     | TIf(c, t, e) ->
         sprintf "if %s then\n  %s\nelse\n  %s" (prettyExpr c) (indent (prettyTerm t)) (indent (prettyTerm e))
-    | TBlock body ->
-        sprintf "block {\n  %s\n}" (indent (prettyTerm body))
+    | TBlock(body, after) ->
+        let blockStr = sprintf "block {\n  %s\n}" (indent (prettyTerm body))
+        match after with
+        | Some a -> sprintf "%s;\n%s" blockStr (prettyTerm a)
+        | None -> blockStr
     | TLoop(body, after) ->
         let loopStr = sprintf "loop {\n  %s\n}" (indent (prettyTerm body))
         match after with
