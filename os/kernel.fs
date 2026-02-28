@@ -417,16 +417,11 @@ if usbMscSlot > 0 then
     putd usbFsPid
     nl ()
 
-// --- Spawn NIC driver and test ---
+// --- Spawn merged network stack process ---
 if vnetFound = 1 then
-    let netRxRing = ringCreate 64
-    let netTxReqRing = ringCreate 64
-    let nicPid = spawn (fun () -> nicDriverProc netRxRing netTxReqRing)
-    let testPid = spawn (fun () -> netTestProc netRxRing netTxReqRing)
-    putS "[NET] NIC pid="
-    putd nicPid
-    putS " test="
-    putd testPid
+    let netPid = spawn (fun () -> netProc ())
+    putS "[NET] pid="
+    putd netPid
     nl ()
 
 // --- Boot APs ---

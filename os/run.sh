@@ -11,7 +11,8 @@ SCSI_DISK="$SCRIPT_DIR/scsi_disk.img"
 USB_DISK="$SCRIPT_DIR/usb_disk.img"
 
 if [ ! -f "$ESP_DIR/EFI/BOOT/BOOTX64.EFI" ]; then
-    echo "Error: BOOTX64.EFI not found. Run: dotnet run -- --emit-pe os/esp/EFI/BOOT/BOOTX64.EFI os/kernel.fsx"
+    echo "Error: BOOTX64.EFI not found. Run from repo root:"
+    echo "  dotnet run -- --emit-pe os/esp/EFI/BOOT/BOOTX64.EFI os/base.fs os/pci.fs os/page.fs os/virtio.fs os/gpu.fs os/scsi.fs os/ipc.fs os/proc.fs os/net.fs os/udp.fs os/tcp.fs os/xhci.fs os/blk.fs os/fat32.fs os/jfs.fs os/ap.fs os/kernel.fs"
     exit 1
 fi
 
@@ -31,12 +32,10 @@ if [ ! -f "$SCSI_DISK" ]; then
     echo "hello from scsi" | mcopy -i "$SCSI_DISK" - ::HELLO.TXT 2>/dev/null || true
 fi
 
-# Create a USB mass storage disk image if it doesn't exist
+# Create a USB mass storage disk image (blank for JFS)
 if [ ! -f "$USB_DISK" ]; then
-    echo "Creating 34MB FAT32 USB disk image..."
+    echo "Creating 34MB blank USB disk image (JFS)..."
     dd if=/dev/zero of="$USB_DISK" bs=1M count=34 2>/dev/null
-    mkfs.fat -F 32 -s 1 "$USB_DISK" >/dev/null 2>&1
-    echo "hello from usb" | mcopy -i "$USB_DISK" - ::HELLO.TXT 2>/dev/null || true
 fi
 
 echo "Booting fsc OS (serial output below)..."
