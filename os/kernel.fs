@@ -1,0 +1,558 @@
+[<AutoOpen>]
+module Kernel
+
+// ============================================================================
+// Kernel main
+// ============================================================================
+
+// --- Init UART ---
+uartInit ()
+putS "[fsc] "
+putS "Booting...\n"
+
+// --- Disable legacy PIC ---
+picDisable ()
+putS "[PIC] Disabled\n"
+
+// --- Init page allocator ---
+pageInit ()
+putS "[PAGE] "
+putd freePages
+putS " free pages\n"
+
+// --- PCI scan ---
+putS "[PCI] Bus scan:\n"
+pciScan ()
+
+// --- BGA framebuffer ---
+bgaFind ()
+if bgaFound = 1 then
+    putS "[VGA] bar0="
+    putx32 bgaFbAddr
+    nl ()
+    bgaSetMode bgaFbAddr 640 480
+    putS "[VGA] 640x480x32\n"
+    bgaDrawTestBars ()
+    putS "[VGA] Test bars\n"
+else
+    putS "[VGA] Not found\n"
+
+// --- Find virtio-blk ---
+virtioBlkFind ()
+if vblkFound = 1 then
+    putS "[BLK] Found bar0="
+    putx32 vblkBar0
+    nl ()
+    pciEnableBusMaster vblkBus vblkDev vblkFunc
+
+    // Reset device
+    let nb = vblkBar0
+    portOut8 (nb + 0x12) 0       // reset
+    portOut8 (nb + 0x12) 1       // ACKNOWLEDGE
+    portOut8 (nb + 0x12) 3       // ACKNOWLEDGE + DRIVER
+
+    // Read and accept features
+    let _ = portIn32 (nb + 0x00)
+    portOut32 (nb + 0x04) 0      // accept no optional features
+
+    // Init queue
+    virtioBlkInitQueue ()
+    putS "[BLK] Queue sz="
+    putd vqSize
+    nl ()
+
+    // DRIVER_OK
+    portOut8 (nb + 0x12) 7
+
+    // Read sector 0 (MBR / FAT boot sector)
+    let sectorBuf = pageAlloc ()
+    if sectorBuf <> 0 then
+        let rc = virtioBlkRead 0 sectorBuf
+        if rc = 1 then
+            putS "[BLK] Sector 0: "
+            // Print first 16 bytes as hex
+            let mutable i = 0
+            while i < 16 do
+                putx8 (ptrRead8 (sectorBuf + i))
+                putc 32
+                i <- i + 1
+            nl ()
+
+            // Check for FAT signature at offset 510: 0x55 0xAA
+            let sig0 = ptrRead8 (sectorBuf + 510)
+            let sig1 = ptrRead8 (sectorBuf + 511)
+            if sig0 = 0x55 && sig1 = 0xAA then
+                putS "[BLK] Valid boot sig\n"
+            else
+                putS "[BLK] No boot sig\n"
+        else
+            putS "[BLK] Read failed\n"
+    else
+        putS "[BLK] No mem\n"
+else
+    putS "[BLK] Not found\n"
+
+// --- Init generalized virtqueue context (needed before SCSI/NET init) ---
+if vqCtxBase = 0 then
+    vqCtxBase <- pageAllocContiguous 1
+    if vqCtxBase <> 0 then
+        memzero vqCtxBase 4096
+
+// --- Find and init virtio-scsi ---
+virtioScsiFind ()
+if vscsiFound = 1 then
+    putS "[SCSI] Found bar0="
+    putx32 vscsiBar0
+    nl ()
+    virtioScsiInit ()
+else
+    putS "[SCSI] Not found\n"
+
+// --- Read current CS for IDT entries ---
+currentCS <- cpuReadCS ()
+
+// --- Init LAPIC ---
+lapicInit ()
+putS "[LAPIC] Init\n"
+
+// --- Init IDT ---
+idtInit ()
+putS "[IDT] Init\n"
+
+// --- Calibrate TSC ---
+calibrateTsc ()
+putS "[TSC] "
+putd tscPerLapicX256
+putS " rx256\n"
+
+// --- LAPIC timer test: fire one-shot, verify HLT wakes up ---
+let timerTestTsc0 = cpuRdtsc ()
+lapicOneShot 1000000
+cpuSti ()
+cpuHlt ()
+cpuCli ()
+let timerTestTsc1 = cpuRdtsc ()
+putS "[TMR] "
+putd (timerTestTsc1 - timerTestTsc0)
+putS " tsc\n"
+
+// --- Init process table ---
+procTableInit ()
+putS "[PROC] Init\n"
+
+// --- Init per-CPU state and locks ---
+perCpuInit ()
+setMyPid 0  // BSP is PID 0
+putS "[SMP] Per-CPU init\n"
+
+// --- Init timer queue ---
+timerInit ()
+
+// --- Find and init virtio-GPU ---
+vgpuFind ()
+if vgpuFound = 1 then
+    putS "[GPU] Found\n"
+    vgpuInit ()
+else
+    putS "[GPU] Not found\n"
+
+// --- Find and init virtio-net ---
+virtioNetFind ()
+if vnetFound = 1 then
+    putS "[NET] Found bar0="
+    putx32 vnetBar0
+    nl ()
+
+    // Allocate notification page
+    notifyPage <- pageAllocContiguous 1
+    if notifyPage <> 0 then
+        memzero notifyPage 4096
+        vnetRxFlag <- notifyPage  // RX flag at notifyPage+0
+
+    // Set up MSI-X ISR stubs (needs isrStubPage from IDT init)
+    msixIsrSetup vnetRxFlag
+
+    // Init device (queues, MSI-X, DRIVER_OK, read MAC)
+    virtioNetInit ()
+else
+    putS "[NET] Not found\n"
+
+// --- Find and init xHCI USB controller ---
+xhciPciScan ()
+if xhciFound = 1 then
+    putS "[XHCI] Found bar="
+    putx32 (xhciBar &&& 0xFFFFFFFF)
+    nl ()
+    xhciInit ()
+    xhciEnumeratePorts ()
+else
+    putS "[XHCI] Not found\n"
+
+// --- Direct ptrWrite32/ptrRead32 test ---
+putS "[P32] "
+let p32buf = pageAllocContiguous 1
+ptrWrite32 p32buf 0xAA
+ptrWrite32 (p32buf + 4) 0xBB
+ptrWrite32 (p32buf + 8) 0xCC
+let p32_v0 = ptrRead32 p32buf
+let p32_v1 = ptrRead32 (p32buf + 4)
+let p32_v2 = ptrRead32 (p32buf + 8)
+putd p32_v0; putc 32; putd p32_v1; putc 32; putd p32_v2; nl ()
+// Expected: [P32] 170 187 204
+
+// --- Direct ring buffer test (no DU) ---
+putS "[RB] "
+let rb_test = ringCreate 16
+let _ = ringTryWrite rb_test 111
+let _ = ringTryWrite rb_test 222
+let _ = ringTryWrite rb_test 333
+let rb_v1 = ringTryRead rb_test
+let rb_v2 = ringTryRead rb_test
+let rb_v3 = ringTryRead rb_test
+let rb_v4 = ringTryRead rb_test
+putd rb_v1; putc 32; putd rb_v2; putc 32; putd rb_v3; putc 32; putd rb_v4; nl ()
+// Expected: [RB] 111 222 333 -1
+
+// --- CML test (raw memory ring buffers) ---
+putS "[CML] "
+
+// Test 1: Always
+let cml1 = trySync (Always 42)
+putd cml1
+putc 32
+
+// Test 2: Never
+let cml2 = trySync Never
+putd cml2
+putc 32
+
+// Test 3: Choose(Never, Always 99)
+let cml3 = trySync (Choose(Never, Always 99))
+putd cml3
+putc 32
+
+// Test 4: Channel recv/send via CML (raw memory ring buffers)
+let ch1 = ringCreate 16
+let _ = ringTryWrite ch1 100
+let _ = ringTryWrite ch1 200
+
+let cml4 = trySync (Recv ch1)
+putd cml4
+putc 32
+
+let cml5 = trySync (Recv ch1)
+putd cml5
+putc 32
+
+// Test 5: Send event
+let ch2 = ringCreate 16
+let cml6 = trySync (Send(ch2, 77))
+putd cml6
+putc 32
+
+let cml7 = trySync (Recv ch2)
+putd cml7
+putc 32
+
+// Test 6: Wrap (closure in DU)
+let cml8 = trySync (Wrap(Always 10, fun x -> x * 3))
+putd cml8
+putc 32
+
+// Test 7: Complex composition
+let ch3 = ringCreate 16
+let _ = ringTryWrite ch3 7
+let cml9 = trySync (Wrap(Choose(Recv ch1, Recv ch3), fun x -> x + 1000))
+putd cml9
+putc 32
+
+// Test 8: Nested choose
+let ch4 = ringCreate 16
+let _ = ringTryWrite ch4 55
+let cml10 = trySync (Choose(Choose(Recv ch1, Recv ch2), Choose(Recv ch3, Recv ch4)))
+putd cml10
+nl ()
+
+// Expected: 42 -1 99 100 200 77 77 30 1007 55
+
+// --- Ref-counted message buffer tests ---
+putS "[MSG] "
+
+// Test 1: alloc, write, read payload
+let m1 = msgAlloc 16
+msgWriteI32 m1 0 1234
+msgWriteI32 m1 4 5678
+let m1_v0 = msgReadI32 m1 0
+let m1_v1 = msgReadI32 m1 4
+let m1_rc = msgRefCount m1
+putd m1_v0; putc 32; putd m1_v1; putc 32; putd m1_rc; putc 32
+// Expected: 1234 5678 1 ...
+
+// Test 2: send msg through ring buffer, recv, read payload
+let msgCh = ringCreate 16
+let m2 = msgAlloc 8
+msgWriteI32 m2 0 4242
+let _ = ringTryWrite msgCh m2
+let m2_recv = ringTryRead msgCh
+let m2_val = msgReadI32 m2_recv 0
+putd m2_val; putc 32
+// Expected: ... 4242 ...
+
+// Test 3: addRef + multi-consumer
+let m3 = msgAlloc 8
+msgWriteI32 m3 0 999
+msgAddRef m3  // refcount = 2
+let chA = ringCreate 16
+let chB = ringCreate 16
+let _ = ringTryWrite chA m3
+let _ = ringTryWrite chB m3
+let m3a = ringTryRead chA
+let m3b = ringTryRead chB
+let m3a_val = msgReadI32 m3a 0
+let m3b_val = msgReadI32 m3b 0
+msgRelease m3a  // refcount 2 -> 1
+let m3_rc_after = msgRefCount m3a
+putd m3a_val; putc 32; putd m3b_val; putc 32; putd m3_rc_after; putc 32
+msgRelease m3b  // refcount 1 -> 0 (freed to slab)
+// Expected: ... 999 999 1 ...
+
+// Test 4: slab reclaim — alloc, release, alloc should reuse same address
+let m4 = msgAlloc 8
+let m4_addr = m4
+msgRelease m4  // freed to slab
+let m5 = msgAlloc 8  // should reuse m4's slot
+let m5_reused = if m5 = m4_addr then 1 else 0
+putd m5_reused; putc 32
+// Expected: ... 1 ...
+
+// Test 5: CML with message buffers
+let cmlCh = ringCreate 16
+let m6 = msgAlloc 8
+msgWriteI32 m6 0 7777
+let cml_send = trySync (Send(cmlCh, m6))
+let cml_recv_msg = trySync (Recv cmlCh)
+let cml_msg_val = msgReadI32 cml_recv_msg 0
+msgRelease cml_recv_msg
+putd cml_msg_val
+nl ()
+// Expected: ... 7777
+// Full line: [MSG] 1234 5678 1 4242 999 999 1 1 7777
+
+// Pre-allocate message arena (16 pages = 64KB) to avoid pageAlloc contention
+let arenaPool = pageAllocContiguous 16
+if arenaPool <> 0 then
+    msgArenaBase <- arenaPool
+    msgArenaOff <- arenaPool
+    msgArenaEnd <- arenaPool + 16 * 4096
+
+// --- Spawn test ---
+let testRb = ringCreate 16
+
+let pid1 = spawn (fun () ->
+    let _ = ringTryWrite testRb 42
+    let _ = ringTryWrite testRb 99
+    ()
+)
+putS "[SPAWN] "
+putS "pid="
+putd pid1
+nl ()
+
+// --- Timed sleep test ---
+// Spawn a process that sleeps for a known TSC duration and reports elapsed time
+let sleepTestRb = ringCreate 16
+
+// Target: ~50ms worth of TSC ticks (use calibration data)
+// LAPIC ticks for 50ms ≈ 50000 * (lapic freq / 1000)
+// We know tscPerLapicTick from calibration, so TSC ticks for N LAPIC ticks = N * tscPerLapicTick
+// Use 500000 LAPIC ticks as the sleep duration
+// Sleep for 100M LAPIC ticks — calculate TSC equivalent using x256 ratio
+let sleepLapicTicks = 100000000
+let sleepTscTimeout = (sleepLapicTicks / 256) * tscPerLapicX256
+
+let pid2 = spawn (fun () ->
+    let tBefore = cpuRdtsc ()
+    let _ = sync Never sleepTscTimeout
+    let tAfter = cpuRdtsc ()
+    let elapsed = tAfter - tBefore
+    let _ = ringTryWrite sleepTestRb elapsed
+    let _ = ringTryWrite sleepTestRb sleepTscTimeout
+    ()
+)
+putS "[SLEEP] "
+putS "pid="
+putd pid2
+putS " timeout="
+putd sleepTscTimeout
+nl ()
+
+// --- Spawn SCSI block driver + FAT32 ---
+if vscsiFound = 1 then
+    let scsiCmdRing = ringCreate 16
+    let scsiRespRing = ringCreate 16
+    let scsiWrCmdRing = ringCreate 16
+    let scsiWrRespRing = ringCreate 16
+    let scsiPid = spawn (fun () -> scsiBlkProc scsiCmdRing scsiRespRing scsiWrCmdRing scsiWrRespRing)
+    let scsiFsPid = spawn (fun () -> fat32Proc "SCSI" scsiCmdRing scsiRespRing scsiWrCmdRing scsiWrRespRing)
+    putS "[SCSI] blk="
+    putd scsiPid
+    putS " fs="
+    putd scsiFsPid
+    nl ()
+
+// --- Spawn USB block driver + JFS ---
+if usbMscSlot > 0 then
+    let usbCmdRing = ringCreate 16
+    let usbRespRing = ringCreate 16
+    let usbWrCmdRing = ringCreate 16
+    let usbWrRespRing = ringCreate 16
+    let usbPid = spawn (fun () -> usbBlkProc usbCmdRing usbRespRing usbWrCmdRing usbWrRespRing)
+    let jfsMem = pageAllocContiguous 19
+    if jfsMem = 0 then putS "[JFS] pre-alloc fail\n"
+    else memzero jfsMem (19 * 4096)
+    let usbFsPid = spawn (fun () -> jfsProc "USB" usbCmdRing usbRespRing usbWrCmdRing usbWrRespRing jfsMem)
+    putS "[USB] blk="
+    putd usbPid
+    putS " jfs="
+    putd usbFsPid
+    nl ()
+
+// --- Spawn NIC driver and test ---
+if vnetFound = 1 then
+    let netRxRing = ringCreate 64
+    let netTxReqRing = ringCreate 64
+    let nicPid = spawn (fun () -> nicDriverProc netRxRing netTxReqRing)
+    let testPid = spawn (fun () -> netTestProc netRxRing netTxReqRing)
+    putS "[NET] NIC pid="
+    putd nicPid
+    putS " test="
+    putd testPid
+    nl ()
+
+// --- Boot APs ---
+bootAPs ()
+
+// --- SMP test: processes that yield to exercise AP scheduling ---
+let mutable si = 0
+while si < 4 do
+    let p = spawn (fun () ->
+        let mutable j = 0
+        while j < 3 do
+            yield_ ()
+            j <- j + 1
+    )
+    putS "[SMP-T] pid="
+    putd p
+    nl ()
+    si <- si + 1
+
+// --- Done with init, enter scheduler ---
+putS "[fsc] Ready.\n"
+
+let mutable dbgCount = 0
+// BSP Scheduler loop (PID 0)
+// Lock protocol: we hold schedLock at the start of each iteration.
+// On first entry and after HLT, we acquire it explicitly.
+// On return from processSwitch, we inherit it from yield_/processExit/sync.
+let rec schedulerLoop () =
+    // schedLock is held here
+    // Convert YIELDING→READY (AP yield_ sets YIELDING; state saved by processSwitch)
+    let mutable yi = 1
+    while yi < maxProcs do
+        if ptrRead64 (procDesc yi + procState) = PROC_YIELDING then
+            ptrWrite64 (procDesc yi + procState) PROC_READY
+        yi <- yi + 1
+    checkTimers ()
+    collectSleepDeadlines ()
+    checkTimers ()
+    let next = findNextReady ()
+    if dbgCount < 20 then
+        dbgCount <- dbgCount + 1
+        putc 66; putd next; putc 32  // 'B' for BSP
+        // Debug: show state of pids 5 and 6
+        putS "s5="; putd (ptrRead64 (procDesc 5 + procState))
+        putS " s6="; putd (ptrRead64 (procDesc 6 + procState))
+        nl ()
+    if next = -1 then
+        // No ready process — check if any processes are still alive
+        let mutable anyAlive = 0
+        let mutable pi = 1
+        while pi < maxProcs do
+            let st = ptrRead64 (procDesc pi + procState)
+            if st = PROC_READY || st = PROC_RUNNING || st = PROC_SLEEPING || st = PROC_YIELDING then
+                anyAlive <- 1
+            pi <- pi + 1
+        spinUnlock schedLock
+        if anyAlive = 0 then
+            putS "[SCH] done ap="
+            putd apSchedCount
+            nl ()
+        else
+            let deadline = timerPeekDeadline ()
+            if deadline > 0 then
+                let now = cpuRdtsc ()
+                let delta = deadline - now
+                if delta > 0 then
+                    lapicOneShot (tscToLapic delta)
+                else
+                    lapicOneShot 100000  // short wakeup for missed deadlines
+            else
+                lapicOneShot 100000  // periodic wakeup to check for newly READY processes
+            cpuSti ()
+            cpuHlt ()
+            spinLock schedLock
+            schedulerLoop ()
+    else
+        // Mark target RUNNING while holding lock
+        ptrWrite64 (procDesc next + procState) PROC_RUNNING
+        currentPid <- next
+        setMyPid next
+        spinUnlock schedLock
+        // Context switch — when process yields/exits, it acquires schedLock
+        // before processSwitch back to us, so we inherit the lock
+        let prev = procDesc 0
+        let nextCtx = ptrRead64 (procDesc next + procCtxPtr)
+        processSwitch (prev + procSaveRSP) (procDesc next + procSaveRSP) nextCtx
+        // Returned: we hold schedLock (transferred from yield_/processExit/sync)
+        schedulerLoop ()
+
+// Signal APs they can start scheduling
+putS "[BSP] setting apReadyFlag\n"
+ptrWrite64 apReadyFlag 1
+cpuMfence ()
+putS "[BSP] flag set, entering scheduler\n"
+
+// Initial lock acquisition, then enter scheduler
+spinLock schedLock
+schedulerLoop ()
+
+// --- Check spawn test results ---
+putS "[TEST] "
+let tv1 = ringTryRead testRb
+let tv2 = ringTryRead testRb
+putd tv1; putc 32; putd tv2; nl ()
+// Expected: [TEST] 42 99
+
+// --- Check sleep test results ---
+let sleepElapsed = ringTryRead sleepTestRb
+let sleepExpected = ringTryRead sleepTestRb
+putS "[SLEEP] "
+putS "elapsed="
+putd sleepElapsed
+putS " expected="
+putd sleepExpected
+nl ()
+// If elapsed ≈ expected (within ~2x), the timer is working correctly
+// Ratio = elapsed / expected (should be close to 1)
+if sleepExpected > 0 then
+    let pct = (sleepElapsed * 100) / sleepExpected
+    putS "[SLEEP] "
+    putS "ratio="
+    putd pct
+    putS "%\n"
+
+// Halt loop
+let rec halt () =
+    cpuHlt ()
+    halt ()
+halt ()
