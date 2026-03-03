@@ -377,6 +377,7 @@ let bitmapTest (idx: int) =
 
 let mutable totalPages = 0
 let mutable freePages = 0
+let mutable nextFreeHint = 0
 
 // Initialize page allocator: mark all pages as free above 10MB (skip GC heap)
 // GC heap uses 2MB-10MB (set up by UEFI stub in BootImage.fs).
@@ -390,18 +391,27 @@ let pageInit () =
         totalPages <- totalPages + 1
         freePages <- freePages + 1
         i <- i + 1
+    nextFreeHint <- startPage
 
 let pageAlloc () =
     spinLock pageAllocLock
-    let mutable i = 0
+    let mutable i = nextFreeHint
     let mutable found = -1
     while i < maxPages && found = -1 do
         if bitmapTest i = 1 then found <- i
         i <- i + 1
+    // Wrap around if nothing found after hint
+    if found = -1 then
+        i <- 0
+        while i < nextFreeHint && found = -1 do
+            if bitmapTest i = 1 then found <- i
+            i <- i + 1
     let result =
         if found >= 0 then
             bitmapClear found
             freePages <- freePages - 1
+            nextFreeHint <- found + 1
+            if nextFreeHint >= maxPages then nextFreeHint <- 0
             0x100000 + found * pageSize
         else 0
     spinUnlock pageAllocLock
@@ -411,7 +421,7 @@ let pageAllocContiguous (count: int) =
     spinLock pageAllocLock
     let mutable start = -1
     let mutable run = 0
-    let mutable i = 0
+    let mutable i = nextFreeHint
     while i < maxPages && run < count do
         if bitmapTest i = 1 then
             if run = 0 then start <- i
@@ -420,6 +430,19 @@ let pageAllocContiguous (count: int) =
             run <- 0
             start <- -1
         i <- i + 1
+    // Wrap around if nothing found
+    if run < count then
+        run <- 0
+        start <- -1
+        i <- 0
+        while i < nextFreeHint && run < count do
+            if bitmapTest i = 1 then
+                if run = 0 then start <- i
+                run <- run + 1
+            else
+                run <- 0
+                start <- -1
+            i <- i + 1
     let result =
         if run >= count then
             let mutable j = start
@@ -427,6 +450,8 @@ let pageAllocContiguous (count: int) =
                 bitmapClear j
                 j <- j + 1
             freePages <- freePages - count
+            nextFreeHint <- start + count
+            if nextFreeHint >= maxPages then nextFreeHint <- 0
             0x100000 + start * pageSize
         else 0
     spinUnlock pageAllocLock
@@ -1474,67 +1499,76 @@ let ringTryRead (rb: int) =
 let mutable msgArenaBase = 0
 let mutable msgArenaOff = 0
 let mutable msgArenaEnd = 0
+let mutable msgAllocLock = 0  // SMP lock for msgAlloc/msgRelease (0 = no-op before init)
 
 // Free lists for small allocations, indexed by (totalSize / 8 - 1).
 // 32 entries covers sizes 8..256 bytes in 8-byte steps.
-let msgFreeLists : int[] = Array.zeroCreate 32
+let msgFreeLists : int[] = Array.zeroCreate 128
 
 let msgAlign8 (n: int) = (n + 7) &&& ~~~7
 
 let msgAlloc (payloadSize: int) : int =
+    spinLock msgAllocLock
     let totalSize = msgAlign8 (8 + payloadSize)
-    if totalSize <= 256 then
-        let idx = totalSize / 8 - 1
-        let head = msgFreeLists.[idx]
-        if head <> 0 then
-            msgFreeLists.[idx] <- ptrRead32 head
-            ptrWrite32 head 1
-            ptrWrite32 (head + 4) payloadSize
-            head
-        else
-            if msgArenaOff + totalSize > msgArenaEnd then
-                let page = pageAlloc ()
-                if page = 0 then 0
+    let result =
+        if totalSize <= 1024 then
+            let idx = totalSize / 8 - 1
+            let head = msgFreeLists.[idx]
+            if head <> 0 then
+                msgFreeLists.[idx] <- ptrRead32 head
+                ptrWrite32 head 1
+                ptrWrite32 (head + 4) payloadSize
+                head
+            else
+                if msgArenaOff + totalSize > msgArenaEnd then
+                    let page = pageAlloc ()
+                    if page = 0 then 0
+                    else
+                        msgArenaBase <- page
+                        msgArenaOff <- page
+                        msgArenaEnd <- page + 4096
+                        let addr = msgArenaOff
+                        msgArenaOff <- addr + totalSize
+                        ptrWrite32 addr 1
+                        ptrWrite32 (addr + 4) payloadSize
+                        addr
                 else
-                    msgArenaBase <- page
-                    msgArenaOff <- page
-                    msgArenaEnd <- page + 4096
                     let addr = msgArenaOff
                     msgArenaOff <- addr + totalSize
                     ptrWrite32 addr 1
                     ptrWrite32 (addr + 4) payloadSize
                     addr
-            else
-                let addr = msgArenaOff
-                msgArenaOff <- addr + totalSize
+        else
+            let pages = (totalSize + 4095) / 4096
+            let addr = pageAllocContiguous pages
+            if addr <> 0 then
                 ptrWrite32 addr 1
                 ptrWrite32 (addr + 4) payloadSize
-                addr
-    else
-        let pages = (totalSize + 4095) / 4096
-        let addr = pageAllocContiguous pages
-        if addr <> 0 then
-            ptrWrite32 addr 1
-            ptrWrite32 (addr + 4) payloadSize
-        addr
+            addr
+    spinUnlock msgAllocLock
+    result
 
 let msgPayload (msg: int) = msg + 8
 let msgSize (msg: int) = ptrRead32 (msg + 4)
 let msgRefCount (msg: int) = ptrRead32 msg
 
 let msgAddRef (msg: int) =
+    spinLock msgAllocLock
     ptrWrite32 msg (ptrRead32 msg + 1)
+    spinUnlock msgAllocLock
 
 let msgRelease (msg: int) =
+    spinLock msgAllocLock
     let rc = ptrRead32 msg - 1
     if rc <= 0 then
         let totalSize = msgAlign8 (8 + ptrRead32 (msg + 4))
-        if totalSize <= 256 then
+        if totalSize <= 1024 then
             let idx = totalSize / 8 - 1
             ptrWrite32 msg msgFreeLists.[idx]
             msgFreeLists.[idx] <- msg
     else
         ptrWrite32 msg rc
+    spinUnlock msgAllocLock
 
 let msgWriteI32 (msg: int) (off: int) (v: int) =
     ptrWrite32 (msg + 8 + off) v
@@ -1724,7 +1758,9 @@ let perCpuEntrySize = 64  // bytes per CPU entry
 //  +16: idleSaveRBP (8)
 //  +24: idleSaveRBX (8)
 //  +32: idleCtxPtr (8)
-//  +40: lastSched (8)
+//  +40: hasLock (4) + padding (4)
+//  +48: lastSched (8)
+//  +56: (reserved 8)
 
 let mutable perCpuTable = 0
 
@@ -1744,6 +1780,7 @@ let perCpuInit () =
         memzero lockPage 4096
         schedLock <- lockPage
         pageAllocLock <- lockPage + 64
+        msgAllocLock <- lockPage + 128
 
 // ============================================================================
 // Process table
@@ -1897,8 +1934,8 @@ let spawn (f: unit -> unit) : int =
             ptrWrite64 (ctx + ctxCleanerTableCount) 0
             ptrWrite64 (ctx + ctxCleanerTableCap) 256
 
-        // Allocate stack (32 pages = 128KB — env tuple extraction inflates frames)
-        let stackPages = 32
+        // Allocate stack (64 pages = 256KB — env tuple extraction inflates frames)
+        let stackPages = 64
         let stackBase = pageAllocContiguous stackPages
         if stackBase = 0 then -1
         else
@@ -2035,9 +2072,9 @@ let timerPop () =
 // Per-CPU last-scheduled PID for round-robin fairness
 // Stored at perCpuTable + cpuId * perCpuEntrySize + 40
 let getLastSched () =
-    ptrRead64 (perCpuTable + getLapicId () * perCpuEntrySize + 40)
+    ptrRead64 (perCpuTable + getLapicId () * perCpuEntrySize + 48)
 let setLastSched (pid: int) =
-    ptrWrite64 (perCpuTable + getLapicId () * perCpuEntrySize + 40) pid
+    ptrWrite64 (perCpuTable + getLapicId () * perCpuEntrySize + 48) pid
 
 let findNextReady () =
     // Round-robin starting from last scheduled + 1
@@ -2107,6 +2144,9 @@ let ringTryWriteWake (rb: int) (value: int) =
     if result = 1 then
         let waiter = ptrRead32 (rb + 12)
         if waiter > 0 then
+            putS "[WAKE] pid="
+            putd waiter
+            nl ()
             ptrWrite32 (rb + 12) 0
             ptrWrite64 (procDesc waiter + procState) PROC_READY
     result
@@ -2169,13 +2209,17 @@ let sync (evt: Event) (timeoutTsc: int) : int =
                 setMyPid 0
                 processSwitch (d + procSaveRSP) (schedD + procSaveRSP) (ptrRead64 (schedD + procCtxPtr))
             else
-                // AP: release schedLock before processSwitch (SLEEPING not schedulable)
-                spinUnlock schedLock
+                // AP: hold schedLock through processSwitch to prevent
+                // dispatch before registers are saved. Transfer lock to
+                // AP idle loop via per-CPU hasLock flag at offset 40.
+                ptrWrite32 (perCpuTable + cpuId * perCpuEntrySize + 40) 1
                 let save = perCpuTable + cpuId * perCpuEntrySize + 8
                 let ctxVal = ptrRead64 (perCpuTable + cpuId * perCpuEntrySize + 32)
                 setMyPid 0
                 processSwitch (d + procSaveRSP) save ctxVal
             // Woken up — lock is NOT held
+            let myPidW = getMyPid ()
+            putS "[SYNC-W] pid="; putd myPidW; nl ()
             clearWaiters evt
             trySync evt
 
@@ -2911,6 +2955,8 @@ let mutable usbMouseSlot = 0
 let mutable usbMouseDci = 0
 let mutable usbMouseBuf = 0
 let mutable usbMscSlot = 0
+let mutable usbBlkReady = 0  // Set to 1 when USB-BLK enters event loop
+let mutable jfsWrBuf = 0    // Shared write command buffer (set by JFS, read by USB-BLK)
 let mutable usbMscDciIn = 0
 let mutable usbMscDciOut = 0
 let mutable usbMscBuf = 0
@@ -3024,7 +3070,7 @@ let xhciAckEvent () =
 let xhciWaitEvent (evtType: int) =
     let mutable found = 0
     let mutable loops = 0
-    while found = 0 && loops < 1000000 do
+    while found = 0 && loops < 5000000 do
         if xhciPollEvent () = 1 then
             let ty = trbType xEvtControl
             if ty = evtType then
@@ -3032,8 +3078,12 @@ let xhciWaitEvent (evtType: int) =
             else
                 xhciAckEvent ()
         else
+            // I/O port access forces QEMU TCG to trap → process device events
+            let _ = portIn8 0x80
             cpuPause ()
         loops <- loops + 1
+    if found = 0 && loops >= 5000000 then
+        putS "[XHCI-TO] idx="; putd xhciEvtIdx; putS " cyc="; putd xhciEvtCycle; nl ()
     if found = 1 then
         let cc = trbCompCode xEvtStatus
         xhciAckEvent ()
@@ -3791,14 +3841,19 @@ let blkRead (cmdRing: int) (respRing: int) (lba: int) : int =
 // IPC helper: write a 512-byte sector via block driver
 // Write command msg payload: [LBA:i32 @0][data:512B @4]
 let blkWrite (wrCmdRing: int) (wrRespRing: int) (lba: int) (srcAddr: int) : int =
-    let cmd = msgAlloc 516
+    // Pass LBA + source address (16 bytes) instead of copying 512B sector data
+    putS "[BW"
+    putd lba
+    putc 93
+    let cmd = msgAlloc 16
     if cmd = 0 then 0
     else
         let cp = msgPayload cmd
         ptrWrite32 cp lba
-        memcpy (cp + 4) srcAddr 512
-        let _ = ringTryWriteWake wrCmdRing cmd
-        sync (Recv wrRespRing) 0
+        ptrWrite32 (cp + 4) srcAddr
+        let wok = ringTryWriteWake wrCmdRing cmd
+        let r = sync (Recv wrRespRing) 0
+        r
 
 // SCSI block device driver process
 let scsiBlkProc (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRespRing: int) =
@@ -3846,8 +3901,9 @@ let scsiBlkProc (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRespRing: int
                     if wv >= 0 then
                         let cp = msgPayload wv
                         let lba = ptrRead32 cp
-                        let ok = scsiWrite lba (cp + 4) scsiCapBlockSz
+                        let sa = ptrRead32 (cp + 4)
                         msgRelease wv
+                        let ok = scsiWrite lba sa scsiCapBlockSz
                         let _ = ringTryWriteWake wrRespRing (if ok = 1 then 1 else 0)
                         ()
                     else
@@ -3873,8 +3929,9 @@ let scsiBlkProc (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRespRing: int
                             let waddr = 0 - v - 1
                             let cp = msgPayload waddr
                             let lba = ptrRead32 cp
-                            let ok = scsiWrite lba (cp + 4) scsiCapBlockSz
+                            let sa = ptrRead32 (cp + 4)
                             msgRelease waddr
+                            let ok = scsiWrite lba sa scsiCapBlockSz
                             let _ = ringTryWriteWake wrRespRing (if ok = 1 then 1 else 0)
                             ()
         else
@@ -3897,7 +3954,9 @@ let usbBlkProc (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRespRing: int)
             putd blkSz
             putS "B\n"
 
-            // Event loop: serve read + write requests
+            // Signal readiness and enter event loop
+            usbBlkReady <- 1
+            cpuMfence ()
             let mutable running = 1
             while running = 1 do
                 let rv = ringTryRead cmdRing
@@ -3919,10 +3978,9 @@ let usbBlkProc (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRespRing: int)
                 else
                     let wv = ringTryRead wrCmdRing
                     if wv >= 0 then
-                        let cp = msgPayload wv
-                        let lba = ptrRead32 cp
-                        let rc = usbMscWrite10 lba (cp + 4) blkSz
-                        msgRelease wv
+                        let lba = ptrRead32 jfsWrBuf
+                        let sa = ptrRead32 (jfsWrBuf + 4)
+                        let rc = usbMscWrite10 lba sa blkSz
                         let _ = ringTryWriteWake wrRespRing (if rc = 0 then 1 else 0)
                         ()
                     else
@@ -3945,12 +4003,10 @@ let usbBlkProc (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRespRing: int)
                                 let _ = ringTryWriteWake respRing 0
                                 ()
                         else
-                            // Write command: decode address
-                            let waddr = 0 - v - 1
-                            let cp = msgPayload waddr
-                            let lba = ptrRead32 cp
-                            let rc = usbMscWrite10 lba (cp + 4) blkSz
-                            msgRelease waddr
+                            // Write command: read params from shared buffer
+                            let lba = ptrRead32 jfsWrBuf
+                            let sa = ptrRead32 (jfsWrBuf + 4)
+                            let rc = usbMscWrite10 lba sa blkSz
                             let _ = ringTryWriteWake wrRespRing (if rc = 0 then 1 else 0)
                             ()
         else
@@ -4353,6 +4409,8 @@ let fat32Proc (tag: string) (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrR
                 putS tag
                 putS " WORLD.TXT not found\n"
 
+#load "jfs.fsx"
+
 // ============================================================================
 // SMP: Collect sleep deadlines (moved here so AP/BSP scheduler can use it)
 // ============================================================================
@@ -4390,9 +4448,16 @@ let apEntry () =
     // Wait for BSP to finish init before scheduling
     while ptrRead64 apReadyFlag = 0 do
         cpuPause ()
-    // AP scheduler loop (local let rec, smp47-style: no code after processSwitch in then branch)
-    let rec apLoop () =
-        spinLock schedLock
+    putS "[AP] sched start cpu="; putd cpuId; nl ()
+    // AP scheduler loop — uses while loop (not let rec) to avoid closure allocation on AP heap
+    let mutable apRunning = 1
+    while apRunning = 1 do
+        // Check if sync transferred schedLock to us via per-CPU flag at offset 40
+        let hasLock = ptrRead32 (perCpuTable + cpuId * perCpuEntrySize + 40)
+        if hasLock = 1 then
+            ptrWrite32 (perCpuTable + cpuId * perCpuEntrySize + 40) 0
+        else
+            spinLock schedLock
         // Convert YIELDING→READY (state is now fully saved by processSwitch)
         let mutable yi = 1
         while yi < maxProcs do
@@ -4402,20 +4467,23 @@ let apEntry () =
         checkTimers ()
         let next = findNextReady ()
         if next <> -1 then
+            apSchedCount <- apSchedCount + 1
+            if apSchedCount < 0 then
+                putS "[AP] d="; putd next; nl ()
             let save = perCpuTable + cpuId * perCpuEntrySize + 8
             ptrWrite64 (procDesc next + procState) PROC_RUNNING
             setMyPid next
             let nextCtx = ptrRead64 (procDesc next + procCtxPtr)
             spinUnlock schedLock
             processSwitch save (procDesc next + procSaveRSP) nextCtx
+            // Resume: immediately re-enter loop (do NOT HLT — sync may have transferred lock)
+            ()
         else
             spinUnlock schedLock
-        lapicOneShot 5000000
-        cpuSti ()
-        cpuHlt ()
-        cpuCli ()
-        apLoop ()
-    apLoop ()
+            lapicOneShot 100000  // short wakeup to check for READY processes
+            cpuSti ()
+            cpuHlt ()
+            cpuCli ()
 
 // ============================================================================
 // SMP: AP trampoline and boot
@@ -4960,6 +5028,13 @@ nl ()
 // Expected: ... 7777
 // Full line: [MSG] 1234 5678 1 4242 999 999 1 1 7777
 
+// Pre-allocate message arena (16 pages = 64KB) to avoid pageAlloc contention
+let arenaPool = pageAllocContiguous 16
+if arenaPool <> 0 then
+    msgArenaBase <- arenaPool
+    msgArenaOff <- arenaPool
+    msgArenaEnd <- arenaPool + 16 * 4096
+
 // --- Spawn test ---
 let testRb = ringCreate 16
 
@@ -5015,17 +5090,21 @@ if vscsiFound = 1 then
     putd scsiFsPid
     nl ()
 
-// --- Spawn USB block driver + FAT32 ---
+// --- Spawn USB block driver + JFS ---
 if usbMscSlot > 0 then
     let usbCmdRing = ringCreate 16
     let usbRespRing = ringCreate 16
     let usbWrCmdRing = ringCreate 16
     let usbWrRespRing = ringCreate 16
     let usbPid = spawn (fun () -> usbBlkProc usbCmdRing usbRespRing usbWrCmdRing usbWrRespRing)
-    let usbFsPid = spawn (fun () -> fat32Proc "USB" usbCmdRing usbRespRing usbWrCmdRing usbWrRespRing)
+    // Pre-allocate JFS memory on BSP (19 contiguous pages) to avoid SMP lock contention
+    let jfsMem = pageAllocContiguous 19
+    if jfsMem = 0 then putS "[JFS] pre-alloc fail\n"
+    else memzero jfsMem (19 * 4096)
+    let usbFsPid = spawn (fun () -> jfsProc "USB" usbCmdRing usbRespRing usbWrCmdRing usbWrRespRing jfsMem)
     putS "[USB] blk="
     putd usbPid
-    putS " fs="
+    putS " jfs="
     putd usbFsPid
     nl ()
 
@@ -5078,9 +5157,13 @@ let rec schedulerLoop () =
     collectSleepDeadlines ()
     checkTimers ()
     let next = findNextReady ()
-    if dbgCount < 30 then
+    if dbgCount < 20 then
         dbgCount <- dbgCount + 1
         putc 66; putd next; putc 32  // 'B' for BSP
+        // Debug: show state of pids 5 and 6
+        putS "s5="; putd (ptrRead64 (procDesc 5 + procState))
+        putS " s6="; putd (ptrRead64 (procDesc 6 + procState))
+        nl ()
     if next = -1 then
         // No ready process — check if any processes are still alive
         let mutable anyAlive = 0
@@ -5102,6 +5185,10 @@ let rec schedulerLoop () =
                 let delta = deadline - now
                 if delta > 0 then
                     lapicOneShot (tscToLapic delta)
+                else
+                    lapicOneShot 100000  // short wakeup for missed deadlines
+            else
+                lapicOneShot 100000  // periodic wakeup to check for newly READY processes
             cpuSti ()
             cpuHlt ()
             spinLock schedLock
@@ -5121,8 +5208,10 @@ let rec schedulerLoop () =
         schedulerLoop ()
 
 // Signal APs they can start scheduling
+putS "[BSP] setting apReadyFlag\n"
 ptrWrite64 apReadyFlag 1
 cpuMfence ()
+putS "[BSP] flag set, entering scheduler\n"
 
 // Initial lock acquisition, then enter scheduler
 spinLock schedLock

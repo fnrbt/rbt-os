@@ -12,7 +12,7 @@ USB_DISK="$SCRIPT_DIR/usb_disk.img"
 
 if [ ! -f "$ESP_DIR/EFI/BOOT/BOOTX64.EFI" ]; then
     echo "Error: BOOTX64.EFI not found. Run from repo root:"
-    echo "  dotnet run -- --emit-pe os/esp/EFI/BOOT/BOOTX64.EFI os/base.fs os/pci.fs os/page.fs os/virtio.fs os/gpu.fs os/scsi.fs os/ipc.fs os/proc.fs os/net.fs os/udp.fs os/tcp.fs os/xhci.fs os/blk.fs os/fat32.fs os/jfs.fs os/ap.fs os/kernel.fs"
+    echo "  dotnet run -- --emit-pe os/esp/EFI/BOOT/BOOTX64.EFI os/base.fs os/pci.fs os/page.fs os/virtio.fs os/gpu.fs os/scsi.fs os/ipc.fs os/proc.fs os/net.fs os/udp.fs os/tcp.fs os/xhci.fs os/blk.fs os/fat32.fs os/jfs.fs os/vfs.fs os/ap.fs os/kernel.fs"
     exit 1
 fi
 
@@ -50,7 +50,7 @@ qemu-system-x86_64 \
     -drive file="$SCSI_DISK",if=none,id=scsi0,format=raw \
     -device virtio-scsi-pci,id=scsi \
     -device scsi-hd,drive=scsi0,bus=scsi.0 \
-    -smp 4 \
+    -smp 1 \
     -m 256 \
     -nographic \
     -serial mon:stdio \

@@ -52,6 +52,25 @@ let private countAtomUse (counts: System.Collections.Generic.Dictionary<Low.VReg
 let private countAtomsUse (counts: System.Collections.Generic.Dictionary<Low.VReg, int>) (atoms: Low.Atom list) =
     atoms |> List.iter (countAtomUse counts)
 
+let rec private collectDefined (e: Low.Expr) (defined: System.Collections.Generic.HashSet<Low.VReg>) =
+    match e with
+    | Low.LetAtom(vr, _, body) -> defined.Add(vr) |> ignore; collectDefined body defined
+    | Low.LetPrim(vr, _, _, body) -> defined.Add(vr) |> ignore; collectDefined body defined
+    | Low.LetCall(vr, _, _, _, _, _, body) -> defined.Add(vr) |> ignore; collectDefined body defined
+    | Low.LetClosureCall(vr, _, _, _, body) -> defined.Add(vr) |> ignore; collectDefined body defined
+    | Low.LetBuiltin(vr, _, _, _, body) -> defined.Add(vr) |> ignore; collectDefined body defined
+    | Low.LetAlloc(vr, _, _, _, body) -> defined.Add(vr) |> ignore; collectDefined body defined
+    | Low.LetField(vr, _, _, body) -> defined.Add(vr) |> ignore; collectDefined body defined
+    | Low.LetTag(vr, _, body) -> defined.Add(vr) |> ignore; collectDefined body defined
+    | Low.LetNewArray(vr, _, _, body) -> defined.Add(vr) |> ignore; collectDefined body defined
+    | Low.LetNewObj(vr, _, _, body) -> defined.Add(vr) |> ignore; collectDefined body defined
+    | Low.LetMakeClosure(vr, _, _, body) -> defined.Add(vr) |> ignore; collectDefined body defined
+    | Low.Case(_, thn, els) -> collectDefined thn defined; collectDefined els defined
+    | Low.Label(_, body) -> collectDefined body defined
+    | Low.Goto _ | Low.Return _ | Low.Throw _ -> ()
+    | Low.MultiLabel blocks -> blocks |> List.iter (fun (_, parms, body) -> for vr in parms do defined.Add(vr) |> ignore; collectDefined body defined)
+    | Low.LetTry(body, catchVr, catchBody, inExpr) -> defined.Add(catchVr) |> ignore; collectDefined body defined; collectDefined catchBody defined; collectDefined inExpr defined
+
 let rec private countUses (counts: System.Collections.Generic.Dictionary<Low.VReg, int>) (e: Low.Expr) =
     match e with
     | Low.LetAtom(_, a, body) -> countAtomUse counts a; countUses counts body
@@ -70,16 +89,25 @@ let rec private countUses (counts: System.Collections.Generic.Dictionary<Low.VRe
     | Low.Case(cond, thn, els) -> countAtomUse counts cond; countUses counts thn; countUses counts els
     | Low.Return a -> countAtomUse counts a
     | Low.Label(_, body) ->
-        // Loop body: multiply use counts by a large factor so VRegs defined
-        // outside the loop are never freed during a single iteration.
-        // Cap at 1 billion to avoid int32 overflow with deeply nested loops.
+        // Loop body: scale use counts for VRegs defined OUTSIDE the loop by 1000x
+        // so they are never freed during a single iteration.  VRegs defined INSIDE
+        // the loop keep their natural count so they are freed after their real uses.
+        let defined = System.Collections.Generic.HashSet<Low.VReg>()
+        collectDefined body defined
         let loopCounts = System.Collections.Generic.Dictionary<Low.VReg, int>()
         countUses loopCounts body
         for kvp in loopCounts do
-            let scaled = min (int64 kvp.Value * 1000L) 1_000_000_000L |> int
-            match counts.TryGetValue(kvp.Key) with
-            | true, n -> counts.[kvp.Key] <- n + scaled
-            | _ -> counts.[kvp.Key] <- scaled
+            if defined.Contains(kvp.Key) then
+                // Loop-internal VReg: natural count (freed at correct time)
+                match counts.TryGetValue(kvp.Key) with
+                | true, n -> counts.[kvp.Key] <- n + kvp.Value
+                | _ -> counts.[kvp.Key] <- kvp.Value
+            else
+                // Loop-external VReg: scale by 1000 (prevent premature freeing)
+                let scaled = min (int64 kvp.Value * 1000L) 1_000_000_000L |> int
+                match counts.TryGetValue(kvp.Key) with
+                | true, n -> counts.[kvp.Key] <- n + scaled
+                | _ -> counts.[kvp.Key] <- scaled
     | Low.Goto _ -> ()
     | Low.MultiLabel blocks -> blocks |> List.iter (fun (_, _, body) -> countUses counts body)
     | Low.LetTry(body, _, catchBody, inExpr) -> countUses counts body; countUses counts catchBody; countUses counts inExpr
@@ -198,6 +226,7 @@ let private loadAtom (ctx: AllocCtx) (a: Low.Atom) : SA.S =
         | true, OnStack offset ->
             SA.Instr(movRegMemDisp32 Reg.RAX Reg.RBP offset)
         | false, _ ->
+            eprintfn "WARNING: loadAtom VReg v%d not in VRegLoc — producing 0" vr
             SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)
 
 let private loadAtomTo (ctx: AllocCtx) (a: Low.Atom) (dest: Reg) : SA.S =
@@ -216,6 +245,7 @@ let private loadAtomTo (ctx: AllocCtx) (a: Low.Atom) (dest: Reg) : SA.S =
         | true, OnStack offset ->
             SA.Instr(movRegMemDisp32 dest Reg.RBP offset)
         | false, _ ->
+            eprintfn "WARNING: loadAtomTo VReg v%d not in VRegLoc — producing 0" vr
             SA.Instr(X64.xorRegReg dest dest)
 
 let private storeTo (loc: Location) : SA.S =

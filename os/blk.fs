@@ -11,21 +11,13 @@ let blkRead (cmdRing: int) (respRing: int) (lba: int) : int =
     sync (Recv respRing) 0
 
 // IPC helper: write a 512-byte sector via block driver
-// Write command msg payload: [LBA:i32 @0][data:512B @4]
-let blkWrite (wrCmdRing: int) (wrRespRing: int) (lba: int) (srcAddr: int) : int =
-    // Pass LBA + source address (16 bytes) instead of copying 512B sector data
-    putS "[BW"
-    putd lba
-    putc 93
-    let cmd = msgAlloc 16
-    if cmd = 0 then 0
-    else
-        let cp = msgPayload cmd
-        ptrWrite32 cp lba
-        ptrWrite32 (cp + 4) srcAddr
-        let wok = ringTryWriteWake wrCmdRing cmd
-        let r = sync (Recv wrRespRing) 0
-        r
+// Uses a dedicated shared buffer (wrBuf) instead of msg allocation
+// wrBuf layout: [LBA:i32 @0][srcAddr:i32 @4]
+let blkWrite (wrCmdRing: int) (wrRespRing: int) (wrBuf: int) (lba: int) (srcAddr: int) : int =
+    ptrWrite32 wrBuf lba
+    ptrWrite32 (wrBuf + 4) srcAddr
+    let _ = ringTryWriteWake wrCmdRing 1
+    sync (Recv wrRespRing) 0
 
 // SCSI block device driver process
 let scsiBlkProc (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRespRing: int) =
@@ -49,6 +41,19 @@ let scsiBlkProc (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRespRing: int
             putd scsiCapBlockSz
             putS "B\n"
 
+            // Allocate write command buffer and send address as ready signal
+            let wrBuf = pageAlloc ()
+            let _ = ringTryWriteWake wrRespRing wrBuf
+            ()
+
+            // Helper: read write command from shared buffer
+            let doWrite () =
+                let lba = ptrRead32 wrBuf
+                let sa = ptrRead32 (wrBuf + 4)
+                let ok = scsiWrite lba sa scsiCapBlockSz
+                let _ = ringTryWriteWake wrRespRing (if ok = 1 then 1 else 0)
+                ()
+
             // Event loop: serve read + write requests
             let mutable running = 1
             while running = 1 do
@@ -71,15 +76,9 @@ let scsiBlkProc (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRespRing: int
                 else
                     let wv = ringTryRead wrCmdRing
                     if wv >= 0 then
-                        let cp = msgPayload wv
-                        let lba = ptrRead32 cp
-                        let sa = ptrRead32 (cp + 4)
-                        msgRelease wv
-                        let ok = scsiWrite lba sa scsiCapBlockSz
-                        let _ = ringTryWriteWake wrRespRing (if ok = 1 then 1 else 0)
-                        ()
+                        doWrite ()
                     else
-                        // Block on BOTH rings — encode write addresses as negative
+                        // Block on BOTH rings — encode write signals as negative
                         let v = sync (Choose(Wrap(Recv cmdRing, fun x -> x), Wrap(Recv wrCmdRing, fun x -> 0 - x - 1))) 0
                         if v >= 0 then
                             let msg = msgAlloc 512
@@ -97,15 +96,7 @@ let scsiBlkProc (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRespRing: int
                                 let _ = ringTryWriteWake respRing 0
                                 ()
                         else
-                            // Write command: decode address
-                            let waddr = 0 - v - 1
-                            let cp = msgPayload waddr
-                            let lba = ptrRead32 cp
-                            let sa = ptrRead32 (cp + 4)
-                            msgRelease waddr
-                            let ok = scsiWrite lba sa scsiCapBlockSz
-                            let _ = ringTryWriteWake wrRespRing (if ok = 1 then 1 else 0)
-                            ()
+                            doWrite ()
         else
             putS "[SCSI-BLK] Cap fail\n"
 
@@ -125,6 +116,19 @@ let usbBlkProc (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRespRing: int)
             putS " blocks x "
             putd blkSz
             putS "B\n"
+
+            // Allocate write command buffer and send address as ready signal
+            let wrBuf = pageAlloc ()
+            let _ = ringTryWriteWake wrRespRing wrBuf
+            ()
+
+            // Helper: read write command from shared buffer
+            let doWrite () =
+                let lba = ptrRead32 wrBuf
+                let sa = ptrRead32 (wrBuf + 4)
+                let rc = usbMscWrite10 lba sa blkSz
+                let _ = ringTryWriteWake wrRespRing (if rc = 0 then 1 else 0)
+                ()
 
             // Enter event loop
             let mutable running = 1
@@ -148,15 +152,9 @@ let usbBlkProc (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRespRing: int)
                 else
                     let wv = ringTryRead wrCmdRing
                     if wv >= 0 then
-                        let cp = msgPayload wv
-                        let lba = ptrRead32 cp
-                        let sa = ptrRead32 (cp + 4)
-                        msgRelease wv
-                        let rc = usbMscWrite10 lba sa blkSz
-                        let _ = ringTryWriteWake wrRespRing (if rc = 0 then 1 else 0)
-                        ()
+                        doWrite ()
                     else
-                        // Block on BOTH rings — encode write addresses as negative
+                        // Block on BOTH rings — encode write signals as negative
                         let v = sync (Choose(Wrap(Recv cmdRing, fun x -> x), Wrap(Recv wrCmdRing, fun x -> 0 - x - 1))) 0
                         if v >= 0 then
                             // Read command: v = LBA
@@ -175,15 +173,6 @@ let usbBlkProc (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRespRing: int)
                                 let _ = ringTryWriteWake respRing 0
                                 ()
                         else
-                            // Write command: decode address
-                            let waddr = 0 - v - 1
-                            let cp = msgPayload waddr
-                            let lba = ptrRead32 cp
-                            let sa = ptrRead32 (cp + 4)
-                            msgRelease waddr
-                            let rc = usbMscWrite10 lba sa blkSz
-                            let _ = ringTryWriteWake wrRespRing (if rc = 0 then 1 else 0)
-                            ()
+                            doWrite ()
         else
             putS "[USB-BLK] Cap fail\n"
-

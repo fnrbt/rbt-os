@@ -50,6 +50,10 @@ let jfsTypeDir  = 2
 let jfsProc (tag: string) (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRespRing: int) (jfsMem: int) =
     putS "[JFS] enter\n"
 
+    // Read FS ring addresses from jfsMem page 18 (stored by kernel before spawn)
+    let fsReqRing = ptrRead64 (jfsMem + 18 * 4096)
+    let fsRespRing = ptrRead64 (jfsMem + 18 * 4096 + 8)
+
     let scratch = jfsMem
     let scratch2 = jfsMem + 4096
     let inodeBmp = jfsMem + 2 * 4096
@@ -83,8 +87,10 @@ let jfsProc (tag: string) (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRes
             1
         else 0
 
+    let mutable wrBufAddr = 0
+
     let secWrite (lba: int) (src: int) =
-        let r = blkWrite wrCmdRing wrRespRing lba src
+        let r = blkWrite wrCmdRing wrRespRing wrBufAddr lba src
         if r > 0 then 1 else 0
 
     // ---------------------------------------------------------------
@@ -475,12 +481,19 @@ let jfsProc (tag: string) (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRes
     // ---------------------------------------------------------------
     let jfsMount () =
         // Read and validate superblock
+        putS "[JFS] mount: reading sb\n"
         let ok = secRead jfsSbSec scratch
+        putS "[JFS] mount: secRead ok="
+        putd ok
+        nl ()
         if ok = 0 then
             putS "[JFS] mount: read sb fail\n"
             0
         else
         let magic = ptrRead32 scratch
+        putS "[JFS] mount: magic="
+        putd magic
+        nl ()
         if magic <> jfsMagic then
             putS "[JFS] mount: bad magic\n"
             0
@@ -489,22 +502,32 @@ let jfsProc (tag: string) (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRes
         sbFreeBlocks <- ptrRead32 (scratch + 56)
         sbMountCount <- ptrRead32 (scratch + 68) + 1
         // Replay journal
+        putS "[JFS] mount: replaying journal\n"
         let jok = jfsJournalReplay ()
+        putS "[JFS] mount: journal="
+        putd jok
+        nl ()
         if jok = 0 then
             putS "[JFS] mount: journal replay fail\n"
             0
         else
         // Load bitmaps
+        putS "[JFS] mount: loading bitmaps\n"
         let bok = loadBitmaps ()
+        putS "[JFS] mount: bitmaps="
+        putd bok
+        nl ()
         if bok = 0 then
             putS "[JFS] mount: load bmp fail\n"
             0
         else
         // Mark dirty
+        putS "[JFS] mount: marking dirty\n"
         let _ = secRead jfsSbSec scratch
         ptrWrite32 (scratch + 68) sbMountCount
         ptrWrite32 (scratch + 72) 1  // state = dirty
         let _ = secWrite jfsSbSec scratch
+        putS "[JFS] mount: done\n"
         1
 
     // ---------------------------------------------------------------
@@ -1256,10 +1279,94 @@ let jfsProc (tag: string) (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRes
             jfsTxnCommit ()
 
     // ---------------------------------------------------------------
-    // Phase 8: Test
+    // Phase 8: Extended attribute helpers + IPC dispatch
     // ---------------------------------------------------------------
 
-    // Format disk
+    // Remove extended attribute
+    let jfsRemovexattr (ino: int) (keyAddr: int) (keyLen: int) =
+        let ok = jfsInodeRead ino inoBuf
+        if ok = 0 then 0
+        else
+        let xb = ptrRead32 (inoBuf + 88)
+        if xb = 0 then 1  // no xattrs = success
+        else
+        let rok = secRead (jfsDataStart + xb) scratch
+        if rok = 0 then 0
+        else
+        let magic = ptrRead32 scratch
+        if magic <> xatrMagic then 0
+        else
+        let count = ptrRead32 (scratch + 4)
+        memzero scratch2 512
+        ptrWrite32 scratch2 xatrMagic
+        let mutable srcPos = 8
+        let mutable dstPos = 8
+        let mutable newCount = 0
+        let mutable si = 0
+        while si < count do
+            let kl = ptrRead8 (scratch + srcPos)
+            let vl = ptrRead8 (scratch + srcPos + 1)
+            let mutable isMatch = 0
+            if kl = keyLen then
+                let mutable ki = 0
+                let mutable eq = 1
+                while ki < kl && eq = 1 do
+                    if ptrRead8 (scratch + srcPos + 2 + ki) <> ptrRead8 (keyAddr + ki) then eq <- 0
+                    ki <- ki + 1
+                if eq = 1 then isMatch <- 1
+            if isMatch = 0 then
+                let entLen = 2 + kl + vl
+                let mutable ci = 0
+                while ci < entLen do
+                    ptrWrite8 (scratch2 + dstPos + ci) (ptrRead8 (scratch + srcPos + ci))
+                    ci <- ci + 1
+                dstPos <- dstPos + entLen
+                newCount <- newCount + 1
+            srcPos <- srcPos + 2 + kl + vl
+            si <- si + 1
+        ptrWrite32 (scratch2 + 4) newCount
+        jfsTxnBegin ()
+        jfsTxnAddBlock (jfsDataStart + xb) scratch2
+        jfsTxnCommit ()
+        1
+
+    // List all extended attributes — writes entries to buf, returns count
+    // Entry format in buf: [keyLen:1][valLen:1][key bytes][val bytes]
+    let jfsListxattr (ino: int) (buf: int) =
+        let ok = jfsInodeRead ino inoBuf
+        if ok = 0 then -1
+        else
+        let xb = ptrRead32 (inoBuf + 88)
+        if xb = 0 then 0
+        else
+        let rok = secRead (jfsDataStart + xb) scratch
+        if rok = 0 then -1
+        else
+        let magic = ptrRead32 scratch
+        if magic <> xatrMagic then -1
+        else
+        let count = ptrRead32 (scratch + 4)
+        let mutable srcPos = 8
+        let mutable dstPos = 0
+        let mutable ci = 0
+        while ci < count do
+            let kl = ptrRead8 (scratch + srcPos)
+            let vl = ptrRead8 (scratch + srcPos + 1)
+            let entLen = 2 + kl + vl
+            let mutable ei = 0
+            while ei < entLen do
+                ptrWrite8 (buf + dstPos + ei) (ptrRead8 (scratch + srcPos + ei))
+                ei <- ei + 1
+            dstPos <- dstPos + entLen
+            srcPos <- srcPos + entLen
+            ci <- ci + 1
+        count
+
+    // Wait for block driver to be ready — receives write buffer address
+    wrBufAddr <- sync (Recv wrRespRing) 0
+    putS "[JFS] blk ready\n"
+
+    // Format + mount (retry on mount failure — first write can fail due to USB timing)
     putS "[JFS] calling mkfs\n"
     let mkOk = jfsMkfs ()
     if mkOk = 0 then
@@ -1269,8 +1376,13 @@ let jfsProc (tag: string) (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRes
     else
     putS "[JFS] mkfs OK\n"
 
-    // Mount
-    let mntOk = jfsMount ()
+    putS "[JFS] calling mount\n"
+    let mutable mntOk = jfsMount ()
+    if mntOk = 0 then
+        // Retry: re-format and mount (first USB write can fail due to device timing)
+        putS "[JFS] mount retry\n"
+        let _ = jfsMkfs ()
+        mntOk <- jfsMount ()
     if mntOk = 0 then
         putS "[JFS] "
         putS tag
@@ -1278,89 +1390,247 @@ let jfsProc (tag: string) (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRes
     else
     putS "[JFS] mount OK\n"
 
-    // mkdir /test
-    let testName = objAddr "test" + 16
-    let testNameLen = 4
-    let mdRes = jfsMkdir 1 testName testNameLen
-    if mdRes < 0 then
-        putS "[JFS] mkdir /test FAIL\n"
-    else
-    putS "[JFS] mkdir /test OK\n"
-
-    // create /test/hello.txt
-    let helloName = objAddr "hello.txt" + 16
-    let helloNameLen = 9
-    let testIno = jfsDirLookup 1 testName testNameLen
-    let crRes = jfsCreate testIno helloName helloNameLen jfsTypeFile
-    if crRes < 0 then
-        putS "[JFS] create /test/hello.txt FAIL\n"
-    else
-    putS "[JFS] create /test/hello.txt OK\n"
-
-    // write "hello from jfs"
-    let writeData = objAddr "hello from jfs" + 16
-    let writeLen = 14
-    let wRes = jfsWrite crRes 0 writeData writeLen
-    if wRes < 0 then
-        putS "[JFS] write FAIL\n"
-    else
-        putS "[JFS] write "
-        putd wRes
-        putS "B OK\n"
-
-    // read back
     let readBuf = jfsMem + 17 * 4096
-    if readBuf <> 0 then
-        memzero readBuf 512
-        let rRes = jfsRead crRes 0 readBuf 14
-        if rRes < 0 then
-            putS "[JFS] read FAIL\n"
-        else
-            putS "[JFS] read: "
-            let mutable ri = 0
-            while ri < rRes do
-                putc (ptrRead8 (readBuf + ri))
-                ri <- ri + 1
-            nl ()
 
-    // setxattr
-    let xkey = objAddr "mykey" + 16
-    let xval = objAddr "myval" + 16
-    let _ = jfsSetxattr crRes xkey 5 xval 5
+    // Signal VFS that we're ready
+    let _ = ringTryWriteWake fsRespRing 1
+    ()
 
-    // getxattr
-    if readBuf <> 0 then
-        memzero readBuf 512
-        let xr = jfsGetxattr crRes xkey 5 readBuf
-        if xr > 0 then
-            putS "[JFS] xattr mykey="
-            let mutable xi = 0
-            while xi < xr do
-                putc (ptrRead8 (readBuf + xi))
-                xi <- xi + 1
-            nl ()
-
-    // unlink /test/hello.txt
-    let ulRes = jfsUnlink testIno helloName helloNameLen
-    if ulRes = 0 then
-        putS "[JFS] unlink FAIL\n"
-    else
-        putS "[JFS] unlink OK\n"
-
-    // rmdir /test
-    let rdRes = jfsRmdir 1 testName testNameLen
-    if rdRes = 0 then
-        putS "[JFS] rmdir FAIL\n"
-    else
-        putS "[JFS] rmdir OK\n"
-
-    // Update superblock: clean state
-    let _ = secRead jfsSbSec scratch
-    ptrWrite32 (scratch + 52) sbFreeInodes
-    ptrWrite32 (scratch + 56) sbFreeBlocks
-    ptrWrite32 (scratch + 72) 0  // state = clean
-    let _ = secWrite jfsSbSec scratch
-    putS "[JFS] "
-    putS tag
-    putS " done\n"
+    // IPC dispatch loop
+    putS "[JFS] dispatch loop\n"
+    let mutable jfsRunning = 1
+    while jfsRunning = 1 do
+        let reqMsg = sync (Recv fsReqRing) 0
+        if reqMsg > 0 then
+            let op = msgReadI32 reqMsg 0
+            if op = 1 then
+                // FS_LOOKUP: [op][dirIno][nameLen][name...]
+                let dirIno = msgReadI32 reqMsg 4
+                let nameLen = msgReadI32 reqMsg 8
+                let nameAddr = msgPayload reqMsg + 12
+                let ino = jfsDirLookup dirIno nameAddr nameLen
+                let resp = msgAlloc 8
+                if resp > 0 then
+                    msgWriteI32 resp 0 (if ino >= 0 then 1 else 0)
+                    msgWriteI32 resp 4 (if ino >= 0 then ino else 0)
+                    let _ = ringTryWriteWake fsRespRing resp
+                    ()
+                msgRelease reqMsg
+            else if op = 2 then
+                // FS_READ: [op][ino][offset][len]
+                let ino = msgReadI32 reqMsg 4
+                let offset = msgReadI32 reqMsg 8
+                let len = msgReadI32 reqMsg 12
+                memzero readBuf len
+                let bytesRead = jfsRead ino offset readBuf len
+                let rlen = if bytesRead > 0 then bytesRead else 0
+                let resp = msgAlloc (8 + rlen)
+                if resp > 0 then
+                    msgWriteI32 resp 0 (if bytesRead >= 0 then 1 else 0)
+                    msgWriteI32 resp 4 (if bytesRead >= 0 then bytesRead else 0)
+                    let rp = msgPayload resp + 8
+                    let mutable i = 0
+                    while i < rlen do
+                        ptrWrite8 (rp + i) (ptrRead8 (readBuf + i))
+                        i <- i + 1
+                    let _ = ringTryWriteWake fsRespRing resp
+                    ()
+                msgRelease reqMsg
+            else if op = 3 then
+                // FS_WRITE: [op][ino][offset][len][data...]
+                let ino = msgReadI32 reqMsg 4
+                let offset = msgReadI32 reqMsg 8
+                let len = msgReadI32 reqMsg 12
+                let dataAddr = msgPayload reqMsg + 16
+                let written = jfsWrite ino offset dataAddr len
+                let resp = msgAlloc 8
+                if resp > 0 then
+                    msgWriteI32 resp 0 (if written >= 0 then 1 else 0)
+                    msgWriteI32 resp 4 (if written >= 0 then written else 0)
+                    let _ = ringTryWriteWake fsRespRing resp
+                    ()
+                msgRelease reqMsg
+            else if op = 4 then
+                // FS_CREATE: [op][dirIno][nameLen][type][name...]
+                let dirIno = msgReadI32 reqMsg 4
+                let nameLen = msgReadI32 reqMsg 8
+                let typ = msgReadI32 reqMsg 12
+                let nameAddr = msgPayload reqMsg + 16
+                let ino = jfsCreate dirIno nameAddr nameLen typ
+                let resp = msgAlloc 8
+                if resp > 0 then
+                    msgWriteI32 resp 0 (if ino >= 0 then 1 else 0)
+                    msgWriteI32 resp 4 (if ino >= 0 then ino else 0)
+                    let _ = ringTryWriteWake fsRespRing resp
+                    ()
+                msgRelease reqMsg
+            else if op = 5 then
+                // FS_DELETE: [op][dirIno][nameLen][name...]
+                let dirIno = msgReadI32 reqMsg 4
+                let nameLen = msgReadI32 reqMsg 8
+                let nameAddr = msgPayload reqMsg + 12
+                let res = jfsUnlink dirIno nameAddr nameLen
+                let resp = msgAlloc 4
+                if resp > 0 then
+                    msgWriteI32 resp 0 (if res > 0 then 1 else 0)
+                    let _ = ringTryWriteWake fsRespRing resp
+                    ()
+                msgRelease reqMsg
+            else if op = 6 then
+                // FS_MKDIR: [op][dirIno][nameLen][name...]
+                let dirIno = msgReadI32 reqMsg 4
+                let nameLen = msgReadI32 reqMsg 8
+                let nameAddr = msgPayload reqMsg + 12
+                let ino = jfsMkdir dirIno nameAddr nameLen
+                let resp = msgAlloc 8
+                if resp > 0 then
+                    msgWriteI32 resp 0 (if ino >= 0 then 1 else 0)
+                    msgWriteI32 resp 4 (if ino >= 0 then ino else 0)
+                    let _ = ringTryWriteWake fsRespRing resp
+                    ()
+                msgRelease reqMsg
+            else if op = 7 then
+                // FS_RMDIR: [op][dirIno][nameLen][name...]
+                let dirIno = msgReadI32 reqMsg 4
+                let nameLen = msgReadI32 reqMsg 8
+                let nameAddr = msgPayload reqMsg + 12
+                let res = jfsRmdir dirIno nameAddr nameLen
+                let resp = msgAlloc 4
+                if resp > 0 then
+                    msgWriteI32 resp 0 (if res > 0 then 1 else 0)
+                    let _ = ringTryWriteWake fsRespRing resp
+                    ()
+                msgRelease reqMsg
+            else if op = 8 then
+                // FS_LIST: [op][dirIno]
+                let dirIno = msgReadI32 reqMsg 4
+                memzero readBuf 4096
+                let entCount = jfsDirFold dirIno 0 (fun acc ent ->
+                    let eIno = ptrRead32 ent
+                    let eType = ptrRead16 (ent + 4)
+                    let eLen = ptrRead16 (ent + 6) &&& 0xFFFF
+                    let off = acc * 64
+                    if off + 64 <= 4096 then
+                        ptrWrite32 (readBuf + off) eIno
+                        ptrWrite16 (readBuf + off + 4) eType
+                        ptrWrite16 (readBuf + off + 6) eLen
+                        let mutable ni = 0
+                        while ni < eLen && ni < 56 do
+                            ptrWrite8 (readBuf + off + 8 + ni) (ptrRead8 (ent + 8 + ni))
+                            ni <- ni + 1
+                        acc + 1
+                    else acc
+                )
+                let resp = msgAlloc (8 + entCount * 64)
+                if resp > 0 then
+                    msgWriteI32 resp 0 1
+                    msgWriteI32 resp 4 entCount
+                    let rp = msgPayload resp + 8
+                    let mutable i = 0
+                    while i < entCount * 64 do
+                        ptrWrite8 (rp + i) (ptrRead8 (readBuf + i))
+                        i <- i + 1
+                    let _ = ringTryWriteWake fsRespRing resp
+                    ()
+                msgRelease reqMsg
+            else if op = 9 then
+                // FS_STAT: [op][ino]
+                let ino = msgReadI32 reqMsg 4
+                let sok = jfsInodeRead ino inoBuf
+                let resp = msgAlloc 12
+                if resp > 0 then
+                    if sok = 1 then
+                        msgWriteI32 resp 0 1
+                        msgWriteI32 resp 4 (ptrRead16 inoBuf)
+                        msgWriteI32 resp 8 (ptrRead32 (inoBuf + 8))
+                    else
+                        msgWriteI32 resp 0 0
+                        msgWriteI32 resp 4 0
+                        msgWriteI32 resp 8 0
+                    let _ = ringTryWriteWake fsRespRing resp
+                    ()
+                msgRelease reqMsg
+            else if op = 10 then
+                // FS_GETXATTR: [op][ino][keyLen][key...]
+                let ino = msgReadI32 reqMsg 4
+                let keyLen = msgReadI32 reqMsg 8
+                let keyAddr = msgPayload reqMsg + 12
+                memzero readBuf 256
+                let valLen = jfsGetxattr ino keyAddr keyLen readBuf
+                let vl = if valLen > 0 then valLen else 0
+                let resp = msgAlloc (8 + vl)
+                if resp > 0 then
+                    msgWriteI32 resp 0 (if valLen >= 0 then 1 else 0)
+                    msgWriteI32 resp 4 (if valLen >= 0 then valLen else 0)
+                    let rp = msgPayload resp + 8
+                    let mutable i = 0
+                    while i < vl do
+                        ptrWrite8 (rp + i) (ptrRead8 (readBuf + i))
+                        i <- i + 1
+                    let _ = ringTryWriteWake fsRespRing resp
+                    ()
+                msgRelease reqMsg
+            else if op = 11 then
+                // FS_SETXATTR: [op][ino][keyLen][valLen][key...][val...]
+                let ino = msgReadI32 reqMsg 4
+                let keyLen = msgReadI32 reqMsg 8
+                let valLen = msgReadI32 reqMsg 12
+                let keyAddr = msgPayload reqMsg + 16
+                let valAddr = msgPayload reqMsg + 16 + keyLen
+                let _ = jfsSetxattr ino keyAddr keyLen valAddr valLen
+                let resp = msgAlloc 4
+                if resp > 0 then
+                    msgWriteI32 resp 0 1
+                    let _ = ringTryWriteWake fsRespRing resp
+                    ()
+                msgRelease reqMsg
+            else if op = 12 then
+                // FS_REMOVEXATTR: [op][ino][keyLen][key...]
+                let ino = msgReadI32 reqMsg 4
+                let keyLen = msgReadI32 reqMsg 8
+                let keyAddr = msgPayload reqMsg + 12
+                let _ = jfsRemovexattr ino keyAddr keyLen
+                let resp = msgAlloc 4
+                if resp > 0 then
+                    msgWriteI32 resp 0 1
+                    let _ = ringTryWriteWake fsRespRing resp
+                    ()
+                msgRelease reqMsg
+            else if op = 13 then
+                // FS_LISTXATTR: [op][ino]
+                let ino = msgReadI32 reqMsg 4
+                memzero readBuf 512
+                let count = jfsListxattr ino readBuf
+                // Calculate total size of entries
+                let mutable totalSz = 0
+                let mutable pos = 0
+                let mutable ci = 0
+                let cnt = if count > 0 then count else 0
+                while ci < cnt do
+                    let kl = ptrRead8 (readBuf + pos)
+                    let vl = ptrRead8 (readBuf + pos + 1)
+                    totalSz <- totalSz + 2 + kl + vl
+                    pos <- pos + 2 + kl + vl
+                    ci <- ci + 1
+                let resp = msgAlloc (8 + totalSz)
+                if resp > 0 then
+                    msgWriteI32 resp 0 (if count >= 0 then 1 else 0)
+                    msgWriteI32 resp 4 cnt
+                    let rp = msgPayload resp + 8
+                    let mutable i = 0
+                    while i < totalSz do
+                        ptrWrite8 (rp + i) (ptrRead8 (readBuf + i))
+                        i <- i + 1
+                    let _ = ringTryWriteWake fsRespRing resp
+                    ()
+                msgRelease reqMsg
+            else
+                // Unknown op
+                let resp = msgAlloc 4
+                if resp > 0 then
+                    msgWriteI32 resp 0 0
+                    let _ = ringTryWriteWake fsRespRing resp
+                    ()
+                msgRelease reqMsg
+        () // end while iteration
 

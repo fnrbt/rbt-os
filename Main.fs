@@ -694,30 +694,28 @@ let cpuReadCr3 () : int = 0
 let structAt<'T> (addr: int) : 'T = Unchecked.defaultof<'T>
 """
 
-let private emitBin (argv: string[]) =
-    // --emit-bin <output.bin> <input.fsx>
-    if argv.Length < 3 then
-        eprintfn "Usage: fsc --emit-bin <output.bin> <input.fsx>"
-        1
-    else
-    let outPath = argv.[1]
-    let filePath = Path.GetFullPath(argv.[2])
-    if not (File.Exists filePath) then
-        eprintfn "Error: File not found: %s" filePath
-        1
-    else
+// ============================================================================
+// Multi-file project support
+// ============================================================================
 
-    let checker = FSharpChecker.Create(keepAssemblyContents=true)
-    let userPrelude = userPrelude
-    let source = userPrelude + File.ReadAllText(filePath)
-    let tmpUserPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(filePath))
-    File.WriteAllText(tmpUserPath, source)
+/// Check multiple .fs files as a project using FCS.
+/// Writes userPrelude as a temp _prelude.fs, gets base options from a dummy script,
+/// then overrides SourceFiles with the prelude + real .fs files.
+let private checkProject (checker: FSharpChecker) (sourceFiles: string list) =
+    // Write userPrelude to a temp file as first source
+    let preludePath = Path.Combine(Path.GetTempPath(), "_prelude.fs")
+    File.WriteAllText(preludePath, "[<AutoOpen>]\nmodule Prelude\n" + userPrelude)
 
-    let projOptions, _ =
+    // Get base options from a dummy script (for FSharp.Core refs etc.)
+    let dummyOpts, _ =
         checker.GetProjectOptionsFromScript(
-            tmpUserPath, SourceText.ofString source,
+            "dummy.fsx", SourceText.ofString "let x = 1",
             assumeDotNetFramework=false, useSdkRefs=true)
         |> Async.RunSynchronously
+
+    // Override SourceFiles with our real .fs files
+    let allFiles = preludePath :: sourceFiles |> Array.ofList
+    let projOptions = { dummyOpts with SourceFiles = allFiles }
     let projOptions =
         match findFSharpCore() with
         | Some fscorePath ->
@@ -732,18 +730,143 @@ let private emitBin (argv: string[]) =
         for d in results.Diagnostics do
             if d.Severity = FSharpDiagnosticSeverity.Error then
                 eprintfn "%s" (d.ToString())
-        eprintfn "Compilation failed."
+        try File.Delete(preludePath) with _ -> ()
+        None
+    else
+        try File.Delete(preludePath) with _ -> ()
+        Some results
+
+/// Unwrap FCS module entities to get inner declarations.
+/// For [<AutoOpen>] module Foo, the file has one Entity wrapping the real decls.
+let rec private unwrapModuleDecls (decls: FSharp.Compiler.Symbols.FSharpImplementationFileDeclaration list) =
+    decls |> List.collect (fun d ->
+        match d with
+        | FSharp.Compiler.Symbols.FSharpImplementationFileDeclaration.Entity(entity, subDecls) when entity.IsFSharpModule ->
+            unwrapModuleDecls subDecls
+        | other -> [other])
+
+/// Lower multiple implementation files by merging all declarations into one Module
+let private lowerMultiFile (gen: NameGen) (results: FSharp.Compiler.CodeAnalysis.FSharpCheckProjectResults) : L.LExpr =
+    let allDecls =
+        results.AssemblyContents.ImplementationFiles
+        |> List.collect (fun f -> unwrapModuleDecls f.Declarations)
+    let merged : Fsc.IR.Module =
+        { Name = "Merged"
+          Decls = allDecls |> List.collect (lowerDeclaration gen) }
+    let flat = flattenModule merged
+    let lir = Fsc.LowerData.lowerExpr flat
+    let closed = Fsc.ClosureConvert.convert lir
+    let stx = Fsc.LIRToSTX.convert closed
+    let cps = Fsc.CpsEmit.emitFromSTX stx
+    Fsc.Linearize.linearizeExpr cps
+
+/// Expand #load "file.fsx" directives by inlining referenced file contents.
+/// Resolves paths relative to the directory of the file containing the directive.
+/// Tracks loaded files to prevent duplicate inclusion and cycles.
+let private expandLoads (baseDir: string) (source: string) =
+    let loaded = System.Collections.Generic.HashSet<string>()
+    let rec expand (dir: string) (text: string) =
+        let lines = text.Split('\n')
+        let sb = System.Text.StringBuilder()
+        for line in lines do
+            let trimmed = line.TrimStart()
+            if trimmed.StartsWith("#load ") then
+                // Extract filename from #load "filename"
+                let rest = trimmed.Substring(6).Trim()
+                if rest.Length >= 2 && rest.[0] = '"' then
+                    let endQuote = rest.IndexOf('"', 1)
+                    if endQuote > 1 then
+                        let relPath = rest.Substring(1, endQuote - 1)
+                        let fullPath = Path.GetFullPath(Path.Combine(dir, relPath))
+                        if loaded.Add(fullPath) then
+                            if File.Exists(fullPath) then
+                                let childDir = Path.GetDirectoryName(fullPath)
+                                let childSource = File.ReadAllText(fullPath)
+                                let expanded = expand childDir childSource
+                                sb.AppendLine(sprintf "// --- #load \"%s\" ---" relPath) |> ignore
+                                sb.Append(expanded : string) |> ignore
+                                sb.AppendLine(sprintf "// --- end #load \"%s\" ---" relPath) |> ignore
+                            else
+                                eprintfn "Warning: #load file not found: %s" fullPath
+                                sb.AppendLine(line) |> ignore
+                        // else: already loaded, skip duplicate
+                    else sb.AppendLine(line) |> ignore
+                else sb.AppendLine(line) |> ignore
+            else sb.AppendLine(line) |> ignore
+        sb.ToString()
+    expand baseDir source
+
+/// Read source file with #load expansion
+let private readSource (filePath: string) =
+    let baseDir = Path.GetDirectoryName(filePath)
+    let raw = File.ReadAllText(filePath)
+    expandLoads baseDir raw
+
+let private emitBin (argv: string[]) =
+    // --emit-bin <output.bin> <input1.fs> [input2.fs ...]
+    if argv.Length < 3 then
+        eprintfn "Usage: fsc --emit-bin <output.bin> <input1.fs> [input2.fs ...]"
         1
     else
+    let outPath = argv.[1]
+    let sourceFiles = argv.[2..] |> Array.toList |> List.map Path.GetFullPath
+    let isMultiFile = sourceFiles.Length > 1 || sourceFiles |> List.forall (fun f -> f.EndsWith(".fs"))
+
+    let missing = sourceFiles |> List.filter (fun f -> not (File.Exists f))
+    if missing.Length > 0 then
+        for f in missing do eprintfn "Error: File not found: %s" f
+        1
+    else
+
+    let checker = FSharpChecker.Create(keepAssemblyContents=true)
+
+    let resultsOpt =
+        if isMultiFile then
+            checkProject checker sourceFiles
+        else
+            let filePath = sourceFiles.Head
+            let source = userPrelude + readSource filePath
+            let tmpUserPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(filePath))
+            File.WriteAllText(tmpUserPath, source)
+            let projOptions, _ =
+                checker.GetProjectOptionsFromScript(
+                    tmpUserPath, SourceText.ofString source,
+                    assumeDotNetFramework=false, useSdkRefs=true)
+                |> Async.RunSynchronously
+            let projOptions =
+                match findFSharpCore() with
+                | Some fscorePath ->
+                    let hasRef = projOptions.OtherOptions |> Array.exists (fun o -> o.Contains("FSharp.Core.dll"))
+                    if hasRef then projOptions
+                    else { projOptions with OtherOptions = Array.append projOptions.OtherOptions [| "-r:" + fscorePath |] }
+                | None -> projOptions
+            let results = checker.ParseAndCheckProject(projOptions) |> Async.RunSynchronously
+            let hasErrors = results.Diagnostics |> Array.exists (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
+            if hasErrors then
+                for d in results.Diagnostics do
+                    if d.Severity = FSharpDiagnosticSeverity.Error then
+                        eprintfn "%s" (d.ToString())
+                eprintfn "Compilation failed."
+                try File.Delete(tmpUserPath) with _ -> ()
+                None
+            else
+                try File.Delete(tmpUserPath) with _ -> ()
+                Some results
+
+    match resultsOpt with
+    | None -> 1
+    | Some results ->
 
     let gen = NameGen()
     let runtimeFuncs = compileRuntime checker gen
     eprintfn "Runtime: %d functions compiled" runtimeFuncs.Length
 
-    match results.AssemblyContents.ImplementationFiles with
-    | [] -> eprintfn "No implementation files found."; 1
-    | file :: _ ->
-        let linear = lowerThroughPipeline gen file
+    if results.AssemblyContents.ImplementationFiles.IsEmpty then
+        eprintfn "No implementation files found."; 1
+    else
+        let linear =
+            if isMultiFile then lowerMultiFile gen results
+            else lowerThroughPipeline gen results.AssemblyContents.ImplementationFiles.Head
         let compiled = Fsc.Compiler.compileModule Fsc.Asm.X64Backend.x64Backend runtimeFuncs linear
 
         // Write raw code bytes
@@ -759,59 +882,73 @@ let private emitBin (argv: string[]) =
             w.WriteLine(sprintf "func=%s:%d" name offset)
         eprintfn "Wrote metadata to %s" metaPath
 
-        try File.Delete(tmpUserPath) with _ -> ()
         0
 
 let private emitUefi (argv: string[]) =
-    // --emit-uefi <output.img> <input.fsx>
+    // --emit-uefi <output.img> <input1.fs> [input2.fs ...]
     if argv.Length < 3 then
-        eprintfn "Usage: fsc --emit-uefi <output.img> <input.fsx>"
+        eprintfn "Usage: fsc --emit-uefi <output.img> <input1.fs> [input2.fs ...]"
         1
     else
     let outPath = argv.[1]
-    let filePath = Path.GetFullPath(argv.[2])
-    if not (File.Exists filePath) then
-        eprintfn "Error: File not found: %s" filePath
+    let sourceFiles = argv.[2..] |> Array.toList |> List.map Path.GetFullPath
+    let isMultiFile = sourceFiles.Length > 1 || sourceFiles |> List.forall (fun f -> f.EndsWith(".fs"))
+
+    let missing = sourceFiles |> List.filter (fun f -> not (File.Exists f))
+    if missing.Length > 0 then
+        for f in missing do eprintfn "Error: File not found: %s" f
         1
     else
 
     let checker = FSharpChecker.Create(keepAssemblyContents=true)
-    let userPrelude = userPrelude
-    let source = userPrelude + File.ReadAllText(filePath)
-    let tmpUserPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(filePath))
-    File.WriteAllText(tmpUserPath, source)
 
-    let projOptions, _ =
-        checker.GetProjectOptionsFromScript(
-            tmpUserPath, SourceText.ofString source,
-            assumeDotNetFramework=false, useSdkRefs=true)
-        |> Async.RunSynchronously
-    let projOptions =
-        match findFSharpCore() with
-        | Some fscorePath ->
-            let hasRef = projOptions.OtherOptions |> Array.exists (fun o -> o.Contains("FSharp.Core.dll"))
-            if hasRef then projOptions
-            else { projOptions with OtherOptions = Array.append projOptions.OtherOptions [| "-r:" + fscorePath |] }
-        | None -> projOptions
+    let resultsOpt =
+        if isMultiFile then
+            checkProject checker sourceFiles
+        else
+            let filePath = sourceFiles.Head
+            let source = userPrelude + readSource filePath
+            let tmpUserPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(filePath))
+            File.WriteAllText(tmpUserPath, source)
+            let projOptions, _ =
+                checker.GetProjectOptionsFromScript(
+                    tmpUserPath, SourceText.ofString source,
+                    assumeDotNetFramework=false, useSdkRefs=true)
+                |> Async.RunSynchronously
+            let projOptions =
+                match findFSharpCore() with
+                | Some fscorePath ->
+                    let hasRef = projOptions.OtherOptions |> Array.exists (fun o -> o.Contains("FSharp.Core.dll"))
+                    if hasRef then projOptions
+                    else { projOptions with OtherOptions = Array.append projOptions.OtherOptions [| "-r:" + fscorePath |] }
+                | None -> projOptions
+            let results = checker.ParseAndCheckProject(projOptions) |> Async.RunSynchronously
+            let hasErrors = results.Diagnostics |> Array.exists (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
+            if hasErrors then
+                for d in results.Diagnostics do
+                    if d.Severity = FSharpDiagnosticSeverity.Error then
+                        eprintfn "%s" (d.ToString())
+                eprintfn "Compilation failed."
+                try File.Delete(tmpUserPath) with _ -> ()
+                None
+            else
+                try File.Delete(tmpUserPath) with _ -> ()
+                Some results
 
-    let results = checker.ParseAndCheckProject(projOptions) |> Async.RunSynchronously
-    let hasErrors = results.Diagnostics |> Array.exists (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
-    if hasErrors then
-        for d in results.Diagnostics do
-            if d.Severity = FSharpDiagnosticSeverity.Error then
-                eprintfn "%s" (d.ToString())
-        eprintfn "Compilation failed."
-        1
-    else
+    match resultsOpt with
+    | None -> 1
+    | Some results ->
 
     let gen = NameGen()
     let runtimeFuncs = compileRuntime checker gen
     eprintfn "Runtime: %d functions compiled" runtimeFuncs.Length
 
-    match results.AssemblyContents.ImplementationFiles with
-    | [] -> eprintfn "No implementation files found."; 1
-    | file :: _ ->
-        let linear = lowerThroughPipeline gen file
+    if results.AssemblyContents.ImplementationFiles.IsEmpty then
+        eprintfn "No implementation files found."; 1
+    else
+        let linear =
+            if isMultiFile then lowerMultiFile gen results
+            else lowerThroughPipeline gen results.AssemblyContents.ImplementationFiles.Head
         let compiled = Fsc.Compiler.compileModule Fsc.Asm.X64Backend.x64Backend runtimeFuncs linear
         eprintfn "Compiled %d bytes of x86-64 code (%d functions)" compiled.Code.Length compiled.FuncTable.Length
 
@@ -820,59 +957,77 @@ let private emitUefi (argv: string[]) =
         File.WriteAllBytes(outPath, diskImage)
         eprintfn "Wrote %d byte UEFI disk image to %s" diskImage.Length outPath
 
-        try File.Delete(tmpUserPath) with _ -> ()
         0
 
 let private emitPE (argv: string[]) =
-    // --emit-pe <output.efi> <input.fsx>
+    // --emit-pe <output.efi> <input1.fs> [input2.fs ...]
+    // Also supports legacy single .fsx file
     if argv.Length < 3 then
-        eprintfn "Usage: fsc --emit-pe <output.efi> <input.fsx>"
+        eprintfn "Usage: fsc --emit-pe <output.efi> <input1.fs> [input2.fs ...]"
         1
     else
     let outPath = argv.[1]
-    let filePath = Path.GetFullPath(argv.[2])
-    if not (File.Exists filePath) then
-        eprintfn "Error: File not found: %s" filePath
+    let sourceFiles = argv.[2..] |> Array.toList |> List.map Path.GetFullPath
+    let isMultiFile = sourceFiles.Length > 1 || sourceFiles |> List.forall (fun f -> f.EndsWith(".fs"))
+
+    // Validate all source files exist
+    let missing = sourceFiles |> List.filter (fun f -> not (File.Exists f))
+    if missing.Length > 0 then
+        for f in missing do eprintfn "Error: File not found: %s" f
         1
     else
 
     let checker = FSharpChecker.Create(keepAssemblyContents=true)
-    let userPrelude = userPrelude
-    let source = userPrelude + File.ReadAllText(filePath)
-    let tmpUserPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(filePath))
-    File.WriteAllText(tmpUserPath, source)
 
-    let projOptions, _ =
-        checker.GetProjectOptionsFromScript(
-            tmpUserPath, SourceText.ofString source,
-            assumeDotNetFramework=false, useSdkRefs=true)
-        |> Async.RunSynchronously
-    let projOptions =
-        match findFSharpCore() with
-        | Some fscorePath ->
-            let hasRef = projOptions.OtherOptions |> Array.exists (fun o -> o.Contains("FSharp.Core.dll"))
-            if hasRef then projOptions
-            else { projOptions with OtherOptions = Array.append projOptions.OtherOptions [| "-r:" + fscorePath |] }
-        | None -> projOptions
+    let resultsOpt =
+        if isMultiFile then
+            // Multi-file .fs project mode
+            checkProject checker sourceFiles
+        else
+            // Legacy single .fsx file mode
+            let filePath = sourceFiles.Head
+            let source = userPrelude + readSource filePath
+            let tmpUserPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(filePath))
+            File.WriteAllText(tmpUserPath, source)
+            let projOptions, _ =
+                checker.GetProjectOptionsFromScript(
+                    tmpUserPath, SourceText.ofString source,
+                    assumeDotNetFramework=false, useSdkRefs=true)
+                |> Async.RunSynchronously
+            let projOptions =
+                match findFSharpCore() with
+                | Some fscorePath ->
+                    let hasRef = projOptions.OtherOptions |> Array.exists (fun o -> o.Contains("FSharp.Core.dll"))
+                    if hasRef then projOptions
+                    else { projOptions with OtherOptions = Array.append projOptions.OtherOptions [| "-r:" + fscorePath |] }
+                | None -> projOptions
+            let results = checker.ParseAndCheckProject(projOptions) |> Async.RunSynchronously
+            let hasErrors = results.Diagnostics |> Array.exists (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
+            if hasErrors then
+                for d in results.Diagnostics do
+                    if d.Severity = FSharpDiagnosticSeverity.Error then
+                        eprintfn "%s" (d.ToString())
+                eprintfn "Compilation failed."
+                try File.Delete(tmpUserPath) with _ -> ()
+                None
+            else
+                try File.Delete(tmpUserPath) with _ -> ()
+                Some results
 
-    let results = checker.ParseAndCheckProject(projOptions) |> Async.RunSynchronously
-    let hasErrors = results.Diagnostics |> Array.exists (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
-    if hasErrors then
-        for d in results.Diagnostics do
-            if d.Severity = FSharpDiagnosticSeverity.Error then
-                eprintfn "%s" (d.ToString())
-        eprintfn "Compilation failed."
-        1
-    else
+    match resultsOpt with
+    | None -> 1
+    | Some results ->
 
     let gen = NameGen()
     let runtimeFuncs = compileRuntime checker gen
     eprintfn "Runtime: %d functions compiled" runtimeFuncs.Length
 
-    match results.AssemblyContents.ImplementationFiles with
-    | [] -> eprintfn "No implementation files found."; 1
-    | file :: _ ->
-        let linear = lowerThroughPipeline gen file
+    if results.AssemblyContents.ImplementationFiles.IsEmpty then
+        eprintfn "No implementation files found."; 1
+    else
+        let linear =
+            if isMultiFile then lowerMultiFile gen results
+            else lowerThroughPipeline gen results.AssemblyContents.ImplementationFiles.Head
         let compiled = Fsc.Compiler.compileModule Fsc.Asm.X64Backend.x64Backend runtimeFuncs linear
         eprintfn "Compiled %d bytes of x86-64 code (%d functions)" compiled.Code.Length compiled.FuncTable.Length
 
@@ -946,7 +1101,6 @@ let private emitPE (argv: string[]) =
             File.WriteAllBytes(outPath, pe)
             eprintfn "Wrote %d byte UEFI PE to %s (stub=%d, code=%d, funcs=%d)" pe.Length outPath stub.Length code.Length compiled.FuncTable.Length
 
-        try File.Delete(tmpUserPath) with _ -> ()
         0
 
 let mainImpl (argv: string[]) =
@@ -968,7 +1122,7 @@ let mainImpl (argv: string[]) =
 
         let checker = FSharpChecker.Create(keepAssemblyContents=true)
         let userPrelude = userPrelude
-        let source = userPrelude + File.ReadAllText(filePath)
+        let source = userPrelude + readSource filePath
 
         // Write modified source to temp file so FCS can read it
         let tmpUserPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(filePath))

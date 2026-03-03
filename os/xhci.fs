@@ -272,6 +272,8 @@ let xhciTrPut (slot: int) (dci: int) (plo: int) (phi: int) (st: int) (ctrl: int)
     t.paramLo <- plo
     t.paramHi <- phi
     t.status <- st
+    // Write control last — cycle bit ownership transfer
+    cpuMfence ()
     t.control <- (ctrl &&& ~~~1) ||| cyc
     let nextWi = wi + 1
     if nextWi >= TR_RING_SIZE - 1 then
@@ -280,6 +282,7 @@ let xhciTrPut (slot: int) (dci: int) (plo: int) (phi: int) (st: int) (ctrl: int)
         lt.paramLo <- ring &&& 0xFFFFFFFF
         lt.paramHi <- (ring >>> 32) &&& 0xFFFFFFFF
         lt.status <- 0
+        cpuMfence ()
         lt.control <- cyc ||| (TRB_LINK <<< 10) ||| (1 <<< 1)
         xhciTrCycle.[idx] <- cyc ^^^ 1
         xhciTrIdx.[idx] <- 0
@@ -287,6 +290,7 @@ let xhciTrPut (slot: int) (dci: int) (plo: int) (phi: int) (st: int) (ctrl: int)
         xhciTrIdx.[idx] <- nextWi
 
 let xhciRingDoorbell (slot: int) (dci: int) =
+    cpuMfence ()
     ptrWrite32 (xhciDbBase + slot * 4) dci
 
 let xhciPollEvent () =
@@ -313,25 +317,37 @@ let xhciAckEvent () =
 let xhciWaitEvent (evtType: int) =
     let mutable found = 0
     let mutable loops = 0
-    while found = 0 && loops < 5000000 do
+    let mutable acks = 0
+    while found = 0 && loops < 2000000 do
         if xhciPollEvent () = 1 then
             let ty = trbType xEvtControl
             if ty = evtType then
                 found <- 1
             else
+                acks <- acks + 1
                 xhciAckEvent ()
         else
             // I/O port access forces QEMU TCG to trap → process device events
-            let _ = portIn8 0x80
+            if loops &&& 15 = 0 then
+                let _ = portIn8 0x80
+                ()
             cpuPause ()
         loops <- loops + 1
-    if found = 0 && loops >= 5000000 then
-        putS "[XHCI-TO] idx="; putd xhciEvtIdx; putS " cyc="; putd xhciEvtCycle; nl ()
     if found = 1 then
         let cc = trbCompCode xEvtStatus
         xhciAckEvent ()
         cc
-    else 0
+    else
+        putS " TO lp="
+        putd loops
+        putS " ack="
+        putd acks
+        putS " idx="
+        putd xhciEvtIdx
+        putS " cyc="
+        putd xhciEvtCycle
+        putS "]\n"
+        0
 
 let xhciCommand (plo: int) (phi: int) (st: int) (ty: int) (flags: int) =
     xhciCmdPut plo phi st ty flags
@@ -991,7 +1007,9 @@ let usbMscCommand (cdb: int) (cdbLen: int) (dataDir: int) (dataBuf: int) (dataLe
     xhciTrPut slot dciOut cbwLo cbwHi 31 outCtrl
     xhciRingDoorbell slot dciOut
     let cbwCc = xhciWaitEvent TRB_TRANSFER_EVENT
-    if cbwCc <> CC_SUCCESS then -1
+    putS "[MC "
+    putd cbwCc
+    if cbwCc <> CC_SUCCESS then putS "!]\n"; -1
     else
 
     if dataLen > 0 then
@@ -1002,6 +1020,7 @@ let usbMscCommand (cdb: int) (cdbLen: int) (dataDir: int) (dataBuf: int) (dataLe
         xhciTrPut slot dataDci dataLo dataHi dataLen dataCtrl
         xhciRingDoorbell slot dataDci
         let dataCc = xhciWaitEvent TRB_TRANSFER_EVENT
+        putc 100; putd dataCc  // 'd' + cc
         if dataCc <> CC_SUCCESS && dataCc <> CC_SHORT_PACKET then
             ()
 
@@ -1012,12 +1031,18 @@ let usbMscCommand (cdb: int) (cdbLen: int) (dataDir: int) (dataBuf: int) (dataLe
     xhciTrPut slot dciIn cswLo cswHi 13 inCtrl
     xhciRingDoorbell slot dciIn
     let cswCc = xhciWaitEvent TRB_TRANSFER_EVENT
-    if cswCc <> CC_SUCCESS && cswCc <> CC_SHORT_PACKET then -1
+    putc 115; putd cswCc  // 's' + cc
+    if cswCc <> CC_SUCCESS && cswCc <> CC_SHORT_PACKET then
+        putS "!]\n"; -1
     else
     let cswSig = ptrRead32 csw
-    if cswSig <> CSW_SIG then -1
+    let cswSt = ptrRead8 (csw + 12)
+    putc 47; putd cswSt  // '/' + status
+    putS "]\n"
+    if cswSig <> CSW_SIG then
+        -1
     else
-    ptrRead8 (csw + 12)
+    cswSt
 
 let usbMscTestUnitReady () =
     if usbMscBuf = 0 then -1

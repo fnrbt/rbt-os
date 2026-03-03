@@ -400,21 +400,235 @@ if vscsiFound = 1 then
     putd scsiFsPid
     nl ()
 
-// --- Spawn USB block driver + JFS ---
+// --- Spawn USB block driver + JFS + VFS ---
 if usbMscSlot > 0 then
     let usbCmdRing = ringCreate 16
     let usbRespRing = ringCreate 16
     let usbWrCmdRing = ringCreate 16
     let usbWrRespRing = ringCreate 16
     let usbPid = spawn (fun () -> usbBlkProc usbCmdRing usbRespRing usbWrCmdRing usbWrRespRing)
+    // FS ring pair (JFS <-> VFS)
+    let fsReqRing = ringCreate 16
+    let fsRespRing = ringCreate 16
     let jfsMem = pageAllocContiguous 19
     if jfsMem = 0 then putS "[JFS] pre-alloc fail\n"
     else memzero jfsMem (19 * 4096)
+    // Store FS ring addresses in jfsMem page 18 (spare) to keep jfsProc at 6 params
+    ptrWrite64 (jfsMem + 18 * 4096) fsReqRing
+    ptrWrite64 (jfsMem + 18 * 4096 + 8) fsRespRing
     let usbFsPid = spawn (fun () -> jfsProc "USB" usbCmdRing usbRespRing usbWrCmdRing usbWrRespRing jfsMem)
+    // VFS ring pair (client <-> VFS)
+    let vfsReqRing = ringCreate 16
+    let vfsRespRing = ringCreate 16
+    let vfsMem = pageAllocContiguous 6
+    if vfsMem = 0 then putS "[VFS] pre-alloc fail\n"
+    else memzero vfsMem (6 * 4096)
+    let vfsPid = spawn (fun () -> vfsProc fsReqRing fsRespRing vfsReqRing vfsRespRing vfsMem)
     putS "[USB] blk="
     putd usbPid
     putS " jfs="
     putd usbFsPid
+    putS " vfs="
+    putd vfsPid
+    nl ()
+    // --- VFS test ---
+    let vfsTestPid = spawn (fun () ->
+        let vfsSend (msg: int) =
+            let _ = ringTryWriteWake vfsReqRing msg
+            sync (Recv vfsRespRing) 0
+        // Helper: copy string bytes into msg payload at offset
+        let copyName (msg: int) (off: int) (strAddr: int) (len: int) =
+            let rp = msgPayload msg + off
+            let mutable i = 0
+            while i < len do
+                ptrWrite8 (rp + i) (ptrRead8 (strAddr + i))
+                i <- i + 1
+        let mutable dataIno = 0
+        let mutable helloIno = 0
+        let mutable capId = 0
+        let mutable appMount = 0
+
+        // 1. Create /data dir (VFS_CREATE=4, mountId=0, dirIno=1, nameLen=4, type=2)
+        let m1 = msgAlloc 28
+        if m1 > 0 then
+            msgWriteI32 m1 0 4
+            msgWriteI32 m1 4 0
+            msgWriteI32 m1 8 1
+            msgWriteI32 m1 12 4
+            msgWriteI32 m1 16 2
+            copyName m1 20 (objAddr "data" + 16) 4
+            let r1 = vfsSend m1
+            if r1 > 0 then
+                if msgReadI32 r1 0 = 1 then dataIno <- msgReadI32 r1 4
+                msgRelease r1
+        putS "[VFS-T] mkdir /data ino="
+        putd dataIno
+        nl ()
+
+        if dataIno > 0 then
+            // 2. Define share label "app" on /data (VFS_DEFINE_SHARE=10)
+            let m2 = msgAlloc 20
+            if m2 > 0 then
+                msgWriteI32 m2 0 10
+                msgWriteI32 m2 4 0
+                msgWriteI32 m2 8 dataIno
+                msgWriteI32 m2 12 3
+                copyName m2 16 (objAddr "app" + 16) 3
+                let r2 = vfsSend m2
+                if r2 > 0 then
+                    putS "[VFS-T] define_share="
+                    putd (msgReadI32 r2 0)
+                    nl ()
+                    msgRelease r2
+
+            // 3. Create /data/hello.txt (VFS_CREATE=4, type=1=file)
+            let m3 = msgAlloc 32
+            if m3 > 0 then
+                msgWriteI32 m3 0 4
+                msgWriteI32 m3 4 0
+                msgWriteI32 m3 8 dataIno
+                msgWriteI32 m3 12 9
+                msgWriteI32 m3 16 1
+                copyName m3 20 (objAddr "hello.txt" + 16) 9
+                let r3 = vfsSend m3
+                if r3 > 0 then
+                    if msgReadI32 r3 0 = 1 then helloIno <- msgReadI32 r3 4
+                    msgRelease r3
+            putS "[VFS-T] create hello.txt ino="
+            putd helloIno
+            nl ()
+
+        if helloIno > 0 then
+            // 4. Write "hello from vfs" (VFS_WRITE=3)
+            let wdata = objAddr "hello from vfs" + 16
+            let m4 = msgAlloc 36
+            if m4 > 0 then
+                msgWriteI32 m4 0 3
+                msgWriteI32 m4 4 0
+                msgWriteI32 m4 8 helloIno
+                msgWriteI32 m4 12 0
+                msgWriteI32 m4 16 14
+                copyName m4 20 wdata 14
+                let r4 = vfsSend m4
+                if r4 > 0 then
+                    putS "[VFS-T] write="
+                    putd (msgReadI32 r4 4)
+                    nl ()
+                    msgRelease r4
+
+            // 5. Read back (VFS_READ=2)
+            let m5 = msgAlloc 20
+            if m5 > 0 then
+                msgWriteI32 m5 0 2
+                msgWriteI32 m5 4 0
+                msgWriteI32 m5 8 helloIno
+                msgWriteI32 m5 12 0
+                msgWriteI32 m5 16 14
+                let r5 = vfsSend m5
+                if r5 > 0 then
+                    let rst = msgReadI32 r5 0
+                    let rlen = msgReadI32 r5 4
+                    putS "[VFS-T] read="
+                    if rst = 1 then
+                        let rrp = msgPayload r5 + 8
+                        let mutable ri = 0
+                        while ri < rlen do
+                            putc (ptrRead8 (rrp + ri))
+                            ri <- ri + 1
+                    else
+                        putS "FAIL"
+                    nl ()
+                    msgRelease r5
+
+        if dataIno > 0 && helloIno > 0 then
+            // 6. SET_PERM p:app=READ on /data (VFS_SET_PERM=11)
+            let m6 = msgAlloc 24
+            if m6 > 0 then
+                msgWriteI32 m6 0 11
+                msgWriteI32 m6 4 0
+                msgWriteI32 m6 8 dataIno
+                msgWriteI32 m6 12 3
+                msgWriteI32 m6 16 1
+                copyName m6 20 (objAddr "app" + 16) 3
+                let r6 = vfsSend m6
+                if r6 > 0 then
+                    putS "[VFS-T] set_perm="
+                    putd (msgReadI32 r6 0)
+                    nl ()
+                    msgRelease r6
+
+            // 7. MAKE_CAP(root=/data, label="app") (VFS_MAKE_CAP=12)
+            let m7 = msgAlloc 20
+            if m7 > 0 then
+                msgWriteI32 m7 0 12
+                msgWriteI32 m7 4 0
+                msgWriteI32 m7 8 dataIno
+                msgWriteI32 m7 12 3
+                copyName m7 16 (objAddr "app" + 16) 3
+                let r7 = vfsSend m7
+                if r7 > 0 then
+                    if msgReadI32 r7 0 = 1 then capId <- msgReadI32 r7 4
+                    putS "[VFS-T] make_cap="
+                    putd capId
+                    nl ()
+                    msgRelease r7
+
+        if capId > 0 then
+            // 8. MOUNT cap (VFS_MOUNT=13)
+            let m8 = msgAlloc 12
+            if m8 > 0 then
+                msgWriteI32 m8 0 13
+                msgWriteI32 m8 4 0
+                msgWriteI32 m8 8 capId
+                let r8 = vfsSend m8
+                if r8 > 0 then
+                    if msgReadI32 r8 0 = 1 then appMount <- msgReadI32 r8 4
+                    putS "[VFS-T] mount="
+                    putd appMount
+                    nl ()
+                    msgRelease r8
+
+        if appMount > 0 && helloIno > 0 then
+            // 9. Read via app mount (should succeed — READ allowed)
+            let m9 = msgAlloc 20
+            if m9 > 0 then
+                msgWriteI32 m9 0 2
+                msgWriteI32 m9 4 appMount
+                msgWriteI32 m9 8 helloIno
+                msgWriteI32 m9 12 0
+                msgWriteI32 m9 16 14
+                let r9 = vfsSend m9
+                if r9 > 0 then
+                    putS "[VFS-T] cap_read="
+                    putd (msgReadI32 r9 0)
+                    nl ()
+                    msgRelease r9
+
+            // 10. Write via app mount (should FAIL — only READ perm)
+            let m10 = msgAlloc 28
+            if m10 > 0 then
+                msgWriteI32 m10 0 3
+                msgWriteI32 m10 4 appMount
+                msgWriteI32 m10 8 helloIno
+                msgWriteI32 m10 12 0
+                msgWriteI32 m10 16 5
+                let wp = msgPayload m10 + 20
+                ptrWrite8 wp 104
+                ptrWrite8 (wp + 1) 97
+                ptrWrite8 (wp + 2) 99
+                ptrWrite8 (wp + 3) 107
+                ptrWrite8 (wp + 4) 0
+                let r10 = vfsSend m10
+                if r10 > 0 then
+                    putS "[VFS-T] cap_write(deny)="
+                    putd (msgReadI32 r10 0)
+                    nl ()
+                    msgRelease r10
+
+        putS "[VFS-T] done\n"
+    )
+    putS "[VFS-T] pid="
+    putd vfsTestPid
     nl ()
 
 // --- Spawn merged network stack process ---
@@ -461,13 +675,7 @@ let rec schedulerLoop () =
     collectSleepDeadlines ()
     checkTimers ()
     let next = findNextReady ()
-    if dbgCount < 20 then
-        dbgCount <- dbgCount + 1
-        putc 66; putd next; putc 32  // 'B' for BSP
-        // Debug: show state of pids 5 and 6
-        putS "s5="; putd (ptrRead64 (procDesc 5 + procState))
-        putS " s6="; putd (ptrRead64 (procDesc 6 + procState))
-        nl ()
+    ()
     if next = -1 then
         // No ready process — check if any processes are still alive
         let mutable anyAlive = 0
@@ -483,18 +691,12 @@ let rec schedulerLoop () =
             putd apSchedCount
             nl ()
         else
-            let deadline = timerPeekDeadline ()
-            if deadline > 0 then
-                let now = cpuRdtsc ()
-                let delta = deadline - now
-                if delta > 0 then
-                    lapicOneShot (tscToLapic delta)
-                else
-                    lapicOneShot 100000  // short wakeup for missed deadlines
-            else
-                lapicOneShot 100000  // periodic wakeup to check for newly READY processes
-            cpuSti ()
-            cpuHlt ()
+            checkTimers ()
+            // Yield CPU time in idle loop (critical for QEMU TCG mode)
+            let mutable idle = 0
+            while idle < 100 do
+                cpuPause ()
+                idle <- idle + 1
             spinLock schedLock
             schedulerLoop ()
     else
