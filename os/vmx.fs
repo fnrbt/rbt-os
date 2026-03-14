@@ -639,15 +639,25 @@ let svmHandleExit (v: int) : int =
         ptrWrite64 (v + VMCB_RIP) (ptrRead64 (v + VMCB_RIP) + 3)
         0
 
+    elif exitCode = 0x7F then
+        // Shutdown (triple fault)
+        putS "[HV] Triple fault @"
+        putx32 (ptrRead64 (v + VMCB_RIP))
+        nl ()
+        1
+
     elif exitCode >= 0x40 && exitCode <= 0x5F then
-        // Exception intercept (0x40 + vector)
         let vec = exitCode - 0x40
-        putS "[HV] Exception #"
+        putS "[HV] #"
         putd vec
         putS " @"
         putx32 (ptrRead64 (v + VMCB_RIP))
+        putS " err="
+        putx32 (ptrRead64 (v + VMCB_EXITINFO1))
+        putS " cr2="
+        putx32 (ptrRead64 (v + 0x640))  // CR2 at VMCB offset 0x640
         nl ()
-        1  // stop on exception
+        1
 
     else
         putS "[HV] Unhandled exit="
@@ -704,29 +714,55 @@ let hvTestHlt () =
     if hdrBuf = 0 then () else
     memzero hdrBuf 4096
 
-    // Load raw kernel binary from blk disk sector 2048
-    // For tiny kernel: just 1 sector. For bzImage: parse header first.
-    let kernelBase = 0x100200  // startup_64 offset for raw kernel
-    putS "[HV] Loading kernel...\n"
-    let rc = virtioBlkRead 2048 hdrBuf
-    if rc <> 1 then
+    // Load bzImage from blk disk sector 2048
+    putS "[HV] Loading bzImage...\n"
+    // Read first 4 sectors for setup header
+    let mutable hdrOk = 1
+    let mutable hs = 0
+    while hs < 4 && hdrOk = 1 do
+        let rc = virtioBlkRead (2048 + hs) (hdrBuf + hs * 512)
+        if rc <> 1 then hdrOk <- 0
+        hs <- hs + 1
+    if hdrOk <> 1 then
         putS "[HV] Blk read failed\n"
     else
-    // Copy to kernel base
-    let mutable bi = 0
-    while bi < 512 do
-        ptrWrite8 (kernelBase + bi) (ptrRead8 (hdrBuf + bi))
-        bi <- bi + 1
-    putS "[HV] @100200: "
-    let mutable hi = 0
-    while hi < 16 do
-        putx8 (ptrRead8 (kernelBase + hi))
-        putc 32
-        hi <- hi + 1
-    nl ()
 
-    // --- For tiny kernel, skip boot params. Just set entry point. ---
-    let guestRipDirect = kernelBase
+    let setupSects = ptrRead8 (hdrBuf + 0x1F1)
+    let sysSize = ptrRead32 (hdrBuf + 0x1F4)
+    let magic = ptrRead32 (hdrBuf + 0x202)
+    if magic <> 0x53726448 then
+        putS "[HV] Bad magic\n"
+    else
+
+    let kernelDiskSector = 2048 + setupSects + 1
+    let kernelBytes = sysSize * 16
+    let kernelSectors = (kernelBytes + 511) / 512
+    putS "[HV] setup="
+    putd setupSects
+    putS " kernel="
+    putd kernelSectors
+    putS " sectors\n"
+
+    // Read kernel to CONFIG_PHYSICAL_START (default 0x1000000 = 16MB)
+    let kernelBase = 0x1000000
+    let mutable sect = 0
+    let mutable readOk = 1
+    while sect < kernelSectors && readOk = 1 do
+        let rc = virtioBlkRead (kernelDiskSector + sect) (kernelBase + sect * 512)
+        if rc <> 1 then readOk <- 0
+        sect <- sect + 1
+        if sect &&& 0x1FF = 0 then putS "."
+    if readOk <> 1 then
+        putS "\n[HV] Read failed at "
+        putd sect
+        nl ()
+    else
+    putS "\n[HV] Loaded "
+    putd kernelBytes
+    putS " bytes\n"
+
+    // 64-bit entry at kernel_base + 0x200 (startup_64)
+    let guestRipDirect = kernelBase + 0x200
 
     // --- (boot params code kept for future bzImage loading) ---
     // --- Set up boot params (zero page) at 0x10000 ---
@@ -779,8 +815,9 @@ let hvTestHlt () =
     else
     memzero guestPml4 4096
     memzero guestPdpt 4096
-    // PML4[0] → PDPT
-    ptrWrite64 guestPml4 (guestPdpt ||| 3)  // present + writable
+    // PML4[0] → PDPT (identity map first 4GB)
+    ptrWrite64 guestPml4 (guestPdpt ||| 3)
+
     // 4 PDPT entries → 4 PDs for 4GB
     let mutable gi = 0
     while gi < 4 do
@@ -795,6 +832,18 @@ let hvTestHlt () =
                 pdi <- pdi + 1
         gi <- gi + 1
 
+    // PML4[511] for kernel high mapping (0xFFFFFFFF80000000 → physical 0)
+    let highPdpt = pageAlloc ()
+    if highPdpt <> 0 then
+        memzero highPdpt 4096
+        // PDPT[510] → same PD as low 0-1GB (now populated)
+        let lowPd0 = ptrRead64 guestPdpt &&& ~~~0xFFF
+        ptrWrite64 (highPdpt + 510 * 8) (lowPd0 ||| 3)
+        // PDPT[511] → same PD as low 1-2GB
+        let lowPd1 = ptrRead64 (guestPdpt + 8) &&& ~~~0xFFF
+        ptrWrite64 (highPdpt + 511 * 8) (lowPd1 ||| 3)
+    ptrWrite64 (guestPml4 + 511 * 8) ((if highPdpt <> 0 then highPdpt else 0) ||| 3)
+
     // Guest GDT (null, code64, data)
     let guestGdtAddr = pageAlloc ()
     if guestGdtAddr <> 0 then
@@ -804,13 +853,10 @@ let hvTestHlt () =
         ptrWrite32 (guestGdtAddr + 16) 0
         ptrWrite32 (guestGdtAddr + 20) 0x00CF9200  // data32 (4GB, ring 0)
 
-    // Guest stack
-    let guestStack = pageAllocContiguous 16  // 64KB stack
-    if guestStack = 0 then () else
-
-    // Build a trampoline: MOV RSI, bootParams; JMP kernel_entry
+    // Trampoline + guest stack (trampoline first so stack doesn't overlap)
     let trampoline = pageAlloc ()
-    if trampoline = 0 then () else
+    let guestStack = pageAllocContiguous 16
+    if trampoline = 0 || guestStack = 0 then () else
     memzero trampoline 4096
     let mutable tp = 0
     // MOV RSI, imm64 (48 BE + 8 bytes)
@@ -828,7 +874,7 @@ let hvTestHlt () =
     ptrWrite8 (trampoline + tp) 0xFF
     ptrWrite8 (trampoline + tp + 1) 0xE0
 
-    let guestRip = guestRipDirect  // Use tiny kernel entry directly
+    let guestRip = trampoline  // Trampoline sets RSI=boot_params then jumps to kernel
     let guestRsp = guestStack + 16 * 4096
 
     putS "[HV] Linux entry="
@@ -957,9 +1003,12 @@ let hvTestHlt () =
         // --- AMD SVM guest setup ---
         let v = svmVmcb
 
-        // Intercepts: HLT, CPUID, MSR, VMRUN, VMMCALL
-        ptrWrite32 (v + VMCB_MISC1_INTERCEPTS) (SVM_INTERCEPT_HLT ||| SVM_INTERCEPT_CPUID ||| SVM_INTERCEPT_MSR)
+        // Intercepts: HLT, CPUID, MSR, VMRUN, VMMCALL + exceptions for debugging
+        // Intercept HLT, CPUID, MSR, SHUTDOWN(triple fault)
+        let SVM_INTERCEPT_SHUTDOWN = 1 <<< 31
+        ptrWrite32 (v + VMCB_MISC1_INTERCEPTS) (SVM_INTERCEPT_HLT ||| SVM_INTERCEPT_CPUID ||| SVM_INTERCEPT_MSR ||| SVM_INTERCEPT_SHUTDOWN)
         ptrWrite32 (v + VMCB_MISC2_INTERCEPTS) (SVM_INTERCEPT_VMRUN ||| SVM_INTERCEPT_VMMCALL)
+        // No exception intercepts — let kernel set up its own IDT and handle faults
 
         // ASID (must be non-zero) + flush TLB on every VMRUN
         ptrWrite32 (v + VMCB_GUEST_ASID) 1
