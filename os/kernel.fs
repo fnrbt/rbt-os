@@ -24,7 +24,7 @@ putS " free pages\n"
 putS "[PCI] Bus scan:\n"
 pciScan ()
 
-// --- BGA framebuffer ---
+// --- BGA framebuffer (legacy, before GPU abstraction takes over) ---
 bgaFind ()
 if bgaFound = 1 then
     putS "[VGA] bar0="
@@ -32,10 +32,6 @@ if bgaFound = 1 then
     nl ()
     bgaSetMode bgaFbAddr 640 480
     putS "[VGA] 640x480x32\n"
-    bgaDrawTestBars ()
-    putS "[VGA] Test bars\n"
-else
-    putS "[VGA] Not found\n"
 
 // --- Find virtio-blk ---
 virtioBlkFind ()
@@ -148,13 +144,33 @@ putS "[SMP] Per-CPU init\n"
 // --- Init timer queue ---
 timerInit ()
 
-// --- Find and init virtio-GPU ---
-vgpuFind ()
-if vgpuFound = 1 then
-    putS "[GPU] Found\n"
-    vgpuInit ()
-else
-    putS "[GPU] Not found\n"
+// --- GPU detection and init ---
+gopReadInfo ()  // Try to read UEFI GOP info from 0x1000
+gpuDetect ()    // Scan PCI for display controllers, bind backend
+if gpuReady = 1 then
+    // Draw test bars via abstraction layer
+    let w = gpuFbWidth
+    let h = gpuFbHeight
+    let barW = if w > 0 then w / 8 else 1
+    let colors = [| 0x00FF0000; 0x0000FF00; 0x000000FF; 0x00FFFF00;
+                    0x0000FFFF; 0x00FF00FF; 0x00FFFFFF; 0x00808080 |]
+    let mutable ty = 0
+    while ty < h do
+        let mutable tx = 0
+        while tx < w do
+            let barIdx = tx / barW
+            let ci = if barIdx < 8 then barIdx else 7
+            ptrWrite32 (gpuFbAddr + (ty * w + tx) * 4) colors.[ci]
+            tx <- tx + 1
+        ty <- ty + 1
+    // Flush via backend (virtio needs transfer+flush)
+    let _ = gpuDoFlush 0 0 w h
+    putS "[GPU] Test bars drawn\n"
+
+// --- Hypervisor init (Intel VMX or AMD SVM) ---
+hvInit ()
+if hvEnabled = 1 then
+    hvTestHlt ()
 
 // --- Find and init virtio-net ---
 virtioNetFind ()
@@ -629,6 +645,15 @@ if usbMscSlot > 0 then
     )
     putS "[VFS-T] pid="
     putd vfsTestPid
+    nl ()
+
+// --- Spawn GPU driver process ---
+if gpuReady = 1 then
+    let gpuReqRing = ringCreate 16
+    let gpuRespRing = ringCreate 16
+    let gpuPid = spawn (fun () -> gpuProc gpuReqRing gpuRespRing)
+    putS "[GPU] pid="
+    putd gpuPid
     nl ()
 
 // --- Spawn merged network stack process ---

@@ -166,6 +166,46 @@ let cpuReadCS () : int = 0
 let cpuXchg64 (addr: int) (value: int) : int = 0
 [<CompilerIntrinsic("cpu_read_cr3")>]
 let cpuReadCr3 () : int = 0
+[<CompilerIntrinsic("cpu_read_cr0")>]
+let cpuReadCr0 () : int = 0
+[<CompilerIntrinsic("cpu_write_cr0")>]
+let cpuWriteCr0 (v: int) : unit = ()
+[<CompilerIntrinsic("cpu_read_cr4")>]
+let cpuReadCr4 () : int = 0
+[<CompilerIntrinsic("cpu_write_cr4")>]
+let cpuWriteCr4 (v: int) : unit = ()
+[<CompilerIntrinsic("cpu_read_msr")>]
+let cpuReadMsr (msr: int) : int = 0
+[<CompilerIntrinsic("cpu_write_msr")>]
+let cpuWriteMsr (msr: int) (v: int) : unit = ()
+[<CompilerIntrinsic("cpu_cpuid")>]
+let cpuCpuid (leaf: int) : int = 0
+[<CompilerIntrinsic("cpu_vmxon")>]
+let cpuVmxon (addr: int) : int = 0
+[<CompilerIntrinsic("cpu_vmptrld")>]
+let cpuVmptrld (addr: int) : int = 0
+[<CompilerIntrinsic("cpu_vmclear")>]
+let cpuVmclear (addr: int) : int = 0
+[<CompilerIntrinsic("cpu_vmwrite")>]
+let cpuVmwrite (field: int) (value: int) : int = 0
+[<CompilerIntrinsic("cpu_vmread")>]
+let cpuVmread (field: int) : int = 0
+[<CompilerIntrinsic("cpu_vmlaunch")>]
+let cpuVmlaunch () : int = 0
+[<CompilerIntrinsic("cpu_vmresume")>]
+let cpuVmresume () : int = 0
+[<CompilerIntrinsic("cpu_invept")>]
+let cpuInvept (type_: int) (desc: int) : int = 0
+[<CompilerIntrinsic("cpu_vmrun")>]
+let cpuVmrun (vmcbAddr: int) : unit = ()
+[<CompilerIntrinsic("cpu_vmload")>]
+let cpuVmload (vmcbAddr: int) : unit = ()
+[<CompilerIntrinsic("cpu_vmsave")>]
+let cpuVmsave (vmcbAddr: int) : unit = ()
+[<CompilerIntrinsic("cpu_clgi")>]
+let cpuClgi () : unit = ()
+[<CompilerIntrinsic("cpu_stgi")>]
+let cpuStgi () : unit = ()
 
 [<CompilerIntrinsic("struct_at")>]
 let structAt<'T> (addr: int) : 'T = Unchecked.defaultof<'T>
@@ -690,6 +730,46 @@ let cpuReadCS () : int = 0
 let cpuXchg64 (addr: int) (value: int) : int = 0
 [<CompilerIntrinsic("cpu_read_cr3")>]
 let cpuReadCr3 () : int = 0
+[<CompilerIntrinsic("cpu_read_cr0")>]
+let cpuReadCr0 () : int = 0
+[<CompilerIntrinsic("cpu_write_cr0")>]
+let cpuWriteCr0 (v: int) : unit = ()
+[<CompilerIntrinsic("cpu_read_cr4")>]
+let cpuReadCr4 () : int = 0
+[<CompilerIntrinsic("cpu_write_cr4")>]
+let cpuWriteCr4 (v: int) : unit = ()
+[<CompilerIntrinsic("cpu_read_msr")>]
+let cpuReadMsr (msr: int) : int = 0
+[<CompilerIntrinsic("cpu_write_msr")>]
+let cpuWriteMsr (msr: int) (v: int) : unit = ()
+[<CompilerIntrinsic("cpu_cpuid")>]
+let cpuCpuid (leaf: int) : int = 0
+[<CompilerIntrinsic("cpu_vmxon")>]
+let cpuVmxon (addr: int) : int = 0
+[<CompilerIntrinsic("cpu_vmptrld")>]
+let cpuVmptrld (addr: int) : int = 0
+[<CompilerIntrinsic("cpu_vmclear")>]
+let cpuVmclear (addr: int) : int = 0
+[<CompilerIntrinsic("cpu_vmwrite")>]
+let cpuVmwrite (field: int) (value: int) : int = 0
+[<CompilerIntrinsic("cpu_vmread")>]
+let cpuVmread (field: int) : int = 0
+[<CompilerIntrinsic("cpu_vmlaunch")>]
+let cpuVmlaunch () : int = 0
+[<CompilerIntrinsic("cpu_vmresume")>]
+let cpuVmresume () : int = 0
+[<CompilerIntrinsic("cpu_invept")>]
+let cpuInvept (type_: int) (desc: int) : int = 0
+[<CompilerIntrinsic("cpu_vmrun")>]
+let cpuVmrun (vmcbAddr: int) : unit = ()
+[<CompilerIntrinsic("cpu_vmload")>]
+let cpuVmload (vmcbAddr: int) : unit = ()
+[<CompilerIntrinsic("cpu_vmsave")>]
+let cpuVmsave (vmcbAddr: int) : unit = ()
+[<CompilerIntrinsic("cpu_clgi")>]
+let cpuClgi () : unit = ()
+[<CompilerIntrinsic("cpu_stgi")>]
+let cpuStgi () : unit = ()
 [<CompilerIntrinsic("struct_at")>]
 let structAt<'T> (addr: int) : 'T = Unchecked.defaultof<'T>
 """

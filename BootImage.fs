@@ -4,6 +4,8 @@ module Fsc.BootImage
 
 open System
 open System.IO
+open Fsc.Asm.Encoding
+open Fsc.Asm.X64Codec
 
 // ============================================================================
 // Binary writing helpers
@@ -41,110 +43,146 @@ let private alignTo boundary value =
 /// funcTable: list of (name, offset) pairs from compiled module.
 let generateUefiStub (funcTable: (string * int) list) : byte[] =
     let numFuncs = funcTable.Length
-    let funcTableBytes = numFuncs * 8  // 8 bytes per function pointer
-    // Align to 16 bytes for stack alignment
+    let funcTableBytes = numFuncs * 8
     let funcTableAligned = alignTo 16 funcTableBytes
-    // Total stack: shadow(32) + context(224) + funcTable + extra(8 for alignment padding if needed)
-    // We want RSP 16-byte aligned before the call.
-    // After 4 pushes (32 bytes), RSP is still 16-byte aligned (assuming it was on entry).
-    // We need sub rsp, N where N keeps alignment.
     let contextSize = 224
     let stackCtxOffset = 0x20  // context starts at rsp+0x20 (after shadow space)
     let stackFuncTableOffset = stackCtxOffset + contextSize  // rsp+0x100
-    let totalStack = 0x20 + contextSize + funcTableAligned
-    // Round up to multiple of 16
-    let totalStack = alignTo 16 totalStack
+    let totalStack = alignTo 16 (0x20 + contextSize + funcTableAligned)
 
     use ms = new MemoryStream()
     let w (bs: byte[]) = ms.Write(bs, 0, bs.Length)
 
-    // Save MS ABI callee-saved registers that fsc may clobber
-    w [| 0x57uy |]                              // push rdi
-    w [| 0x56uy |]                              // push rsi
-    w [| 0x41uy; 0x55uy |]                      // push r13
-    w [| 0x41uy; 0x57uy |]                      // push r15
+    // Save MS ABI callee-saved registers
+    w (X64.push Reg.RDI)
+    w (X64.push Reg.RSI)
+    w (X64.push Reg.R13)
+    w (X64.push Reg.R15)
 
-    // sub rsp, totalStack
-    w [| 0x48uy; 0x81uy; 0xECuy |]
-    w (BitConverter.GetBytes(int32 totalStack))
+    w (X64.subImm32 Reg.RSP (int32 totalStack))
 
-    // Save SystemTable (RDX) and ImageHandle (RCX) for potential later use
-    // We stash them above the context area
-    // mov [rsp+stackFuncTableOffset+funcTableAligned], rcx  -- not needed yet, skip
-
-    // Zero the context + funcTable area using rep stosq
-    // lea rdi, [rsp+0x20]
-    w [| 0x48uy; 0x8Duy; 0x7Cuy; 0x24uy; 0x20uy |]
-    // xor eax, eax
-    w [| 0x31uy; 0xC0uy |]
-    // mov ecx, qwords_to_zero
+    // Zero context + funcTable via rep stosq
+    w (leaRegMemDisp32 Reg.RDI Reg.RSP 0x20)
+    w (X64.xorRegReg Reg.RAX Reg.RAX)
     let qwordsToZero = (contextSize + funcTableAligned) / 8
-    w [| 0xB9uy |]
-    w (BitConverter.GetBytes(int32 qwordsToZero))
-    // rep stosq
-    w [| 0xF3uy; 0x48uy; 0xABuy |]
+    w (X64.movImm32 Reg.RCX (uint32 qwordsToZero))
+    w (repStosq ())
 
-    // --- Set up function table ---
-    // We need the absolute address of the fsc code (which follows this stub).
-    // Use: lea rbx, [rip + 0]  at a known position, then add the distance to code start.
-    // The lea will be patched later once we know the stub size.
-
-    // lea rbx, [rip + 0]  (7 bytes: 48 8D 1D 00 00 00 00)
-    // This loads rbx = address of next instruction. We'll patch the rel32 to point to code start.
+    // --- Function table setup ---
+    // lea rbx, [rip + 0] — patched later to point to fsc code start
     let leaCodeBasePos = int ms.Position
-    w [| 0x48uy; 0x8Duy; 0x1Duy; 0x00uy; 0x00uy; 0x00uy; 0x00uy |]  // lea rbx, [rip+?]
+    w (leaRipRel32 Reg.RBX 0)
 
-    // Now rbx = base of fsc code (after patching)
-    // For each function: compute absolute addr and store in func table on stack
-    // lea rsi, [rsp+stackFuncTableOffset]  -- rsi = func table base
     if numFuncs > 0 then
-        // lea rsi, [rsp + stackFuncTableOffset]
-        w [| 0x48uy; 0x8Duy; 0xB4uy; 0x24uy |]
-        w (BitConverter.GetBytes(int32 stackFuncTableOffset))
+        w (leaRegMemDisp32 Reg.RSI Reg.RSP stackFuncTableOffset)
 
-        // For each function, emit: mov qword [rsi + i*8], rbx + offset
-        // We use rax as scratch
         funcTable |> List.iteri (fun i (_, offset) ->
             if offset = 0 then
-                // mov [rsi + i*8], rbx
-                if i = 0 then
-                    w [| 0x48uy; 0x89uy; 0x1Euy |]  // mov [rsi], rbx
-                else
-                    // mov [rsi + disp32], rbx
-                    w [| 0x48uy; 0x89uy; 0x9Euy |]
-                    w (BitConverter.GetBytes(int32 (i * 8)))
+                if i = 0 then w (movMemReg Reg.RSI Reg.RBX)
+                else w (movMemDisp32Reg Reg.RSI (int32 (i * 8)) Reg.RBX)
             else
-                // lea rax, [rbx + offset]
-                w [| 0x48uy; 0x8Duy; 0x83uy |]
-                w (BitConverter.GetBytes(int32 offset))
-                // mov [rsi + i*8], rax
-                if i = 0 then
-                    w [| 0x48uy; 0x89uy; 0x06uy |]  // mov [rsi], rax
-                else
-                    w [| 0x48uy; 0x89uy; 0x86uy |]
-                    w (BitConverter.GetBytes(int32 (i * 8)))
+                w (leaRegMemDisp32 Reg.RAX Reg.RBX offset)
+                if i = 0 then w (movMemReg Reg.RSI Reg.RAX)
+                else w (movMemDisp32Reg Reg.RSI (int32 (i * 8)) Reg.RAX)
         )
 
         // Write func table pointer into context[FuncTableBase] (offset 112)
-        // mov [rsp+stackCtxOffset+112], rsi
         let ctxFuncTableOff = stackCtxOffset + 112
-        w [| 0x48uy; 0x89uy; 0xB4uy; 0x24uy |]
-        w (BitConverter.GetBytes(int32 ctxFuncTableOff))
+        w (movMemDisp32Reg Reg.RSP (int32 ctxFuncTableOff) Reg.RSI)
 
         // Write func count into context[FuncTableCount] (offset 120)
-        // mov qword [rsp+stackCtxOffset+120], numFuncs
         let ctxFuncCountOff = stackCtxOffset + 120
-        // mov rax, numFuncs
-        w [| 0x48uy; 0xC7uy; 0xC0uy |]
-        w (BitConverter.GetBytes(int32 numFuncs))
-        // mov [rsp+ctxFuncCountOff], rax
-        w [| 0x48uy; 0x89uy; 0x84uy; 0x24uy |]
-        w (BitConverter.GetBytes(int32 ctxFuncCountOff))
+        w (X64.movImm32 Reg.RAX (uint32 numFuncs))
+        w (movMemDisp32Reg Reg.RSP (int32 ctxFuncCountOff) Reg.RAX)
+
+    // --- Query UEFI GOP and store at physical 0x1000 ---
+    // RDX = SystemTable (still intact after rep stosq which only clobbers RDI/RCX/RAX)
+
+    // Save SystemTable into R13
+    w (X64.movRegReg Reg.R13 Reg.RDX)
+
+    // Build GOP GUID on stack (16 bytes)
+    // GUID: 9042a9de-23dc-4a38-96fb-7aded080516a
+    // As two qwords: [rsp+0]=0x4a3823dc_9042a9de, [rsp+8]=0x6a5180d0_de7afb96
+    w (X64.subImm32 Reg.RSP 16)
+    w (X64.movImm64 Reg.RAX 0x4a3823dc9042a9deUL)
+    w (movMemReg Reg.RSP Reg.RAX)
+    w (X64.movImm64 Reg.RAX 0x6a5180d0de7afb96UL)
+    w (movMemDisp8Reg Reg.RSP 8y Reg.RAX)
+
+    // Allocate shadow space (32) + interface result (8) = 40 bytes
+    w (X64.subImm32 Reg.RSP 40)
+
+    // Load BootServices from SystemTable: mov rax, [r13 + 0x60]
+    w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y)
+
+    // LocateProtocol(guid, NULL, &interface) — MS ABI
+    w (leaRegMemDisp8 Reg.RCX Reg.RSP 40y)      // RCX = &guid
+    w (X64.xorRegReg Reg.RDX Reg.RDX)            // RDX = NULL
+    w (leaRegMemDisp8 Reg.R8 Reg.RSP 32y)        // R8 = &interface
+    w (callMemDisp32 Reg.RAX 0x140)              // call [rax + 320]
+
+    // Check result
+    w (X64.testRegReg Reg.RAX Reg.RAX)
+    let jnzGopPos = int ms.Position
+    w (X64.jneRel32 0)  // jnz skip_gop — patched later
+
+    // Success: read GOP info
+    w (movRegMemDisp32 Reg.RSI Reg.RSP 32)       // rsi = GOP* from [rsp+32]
+
+    // GOP->Mode (+24)
+    w (movRegMemDisp8 Reg.RDI Reg.RSI 0x18y)     // rdi = Mode*
+
+    // Store FrameBufferBase (Mode+24) at 0x1000
+    w (movRegMemDisp8 Reg.RAX Reg.RDI 0x18y)
+    w (movabsStoreRax 0x1000L)
+
+    // Store FrameBufferSize (Mode+32) at 0x1008
+    w (movRegMemDisp8 Reg.RAX Reg.RDI 0x20y)
+    w (movabsStoreRax 0x1008L)
+
+    // Load Info pointer (Mode+8)
+    w (movRegMemDisp8 Reg.RSI Reg.RDI 0x08y)
+
+    // Store HorizontalResolution (Info+4) at 0x1010
+    w (movReg32MemDisp8 Reg.RAX Reg.RSI 4y)
+    w (X64.movImm32 Reg.RCX 0x1010u)
+    w (movMemReg32 Reg.RCX Reg.RAX)
+
+    // Store VerticalResolution (Info+8) at 0x1014
+    w (movReg32MemDisp8 Reg.RAX Reg.RSI 8y)
+    w (X64.movImm32 Reg.RCX 0x1014u)
+    w (movMemReg32 Reg.RCX Reg.RAX)
+
+    // Store PixelsPerScanLine (Info+32) at 0x1018
+    w (movReg32MemDisp8 Reg.RAX Reg.RSI 0x20y)
+    w (X64.movImm32 Reg.RCX 0x1018u)
+    w (movMemReg32 Reg.RCX Reg.RAX)
+
+    // Store PixelFormat (Info+12) at 0x101C
+    w (movReg32MemDisp8 Reg.RAX Reg.RSI 0x0Cy)
+    w (X64.movImm32 Reg.RCX 0x101Cu)
+    w (movMemReg32 Reg.RCX Reg.RAX)
+
+    // Write signature 0x474F5021 ("GOP!") at 0x1020
+    w (X64.movImm32 Reg.RAX 0x474F5021u)
+    w (X64.movImm32 Reg.RCX 0x1020u)
+    w (movMemReg32 Reg.RCX Reg.RAX)
+
+    // Patch jnz to skip GOP on failure
+    let skipGopTarget = int ms.Position
+    let jnzBytes = X64.jneRel32 0  // get the instruction size
+    let jnzLen = jnzBytes.Length
+    let jnzRel = skipGopTarget - (jnzGopPos + jnzLen)
+    let patchedJnz = X64.jneRel32 (int32 jnzRel)
+    ms.Seek(int64 jnzGopPos, SeekOrigin.Begin) |> ignore
+    ms.Write(patchedJnz, 0, patchedJnz.Length)
+    ms.Seek(int64 skipGopTarget, SeekOrigin.Begin) |> ignore
+
+    // Clean up GOP stack: GUID(16) + shadow+result(40) = 56
+    w (X64.addImm32 Reg.RSP 56)
 
     // --- Set up heap at fixed physical address ---
-    // On UEFI with QEMU, physical memory below the firmware is available.
-    // We use 2MB..10MB (8MB total) split: 4MB young from-space, 4MB to-space.
-    // This gives enough heap for kernel initialization without UEFI AllocatePages.
     let heapBase = 0x200000L       // 2MB
     let heapSize = 0x400000L       // 4MB per semispace
     let youngFromBase = heapBase
@@ -152,22 +190,15 @@ let generateUefiStub (funcTable: (string * int) list) : byte[] =
     let allocPtr = youngFromBase
     let allocEnd = youngFromBase + heapSize
 
-    // lea rcx, [rsp+stackCtxOffset]  -- rcx = context base
-    w [| 0x48uy; 0x8Duy; 0x8Cuy; 0x24uy |]
-    w (BitConverter.GetBytes(int32 stackCtxOffset))
+    w (leaRegMemDisp32 Reg.RCX Reg.RSP stackCtxOffset)
 
     // Helper: write a 64-bit immediate to context[offset]
-    // Uses: mov rax, imm64; mov [rcx+disp8], rax
     let writeCtx64 (offset: int) (value: int64) =
-        // mov rax, imm64
-        w [| 0x48uy; 0xB8uy |]
-        w (BitConverter.GetBytes(value))
-        // mov [rcx + offset], rax
+        w (X64.movImm64 Reg.RAX (uint64 value))
         if offset < 128 then
-            w [| 0x48uy; 0x89uy; 0x41uy; byte offset |]
+            w (movMemDisp8Reg Reg.RCX (int8 offset) Reg.RAX)
         else
-            w [| 0x48uy; 0x89uy; 0x81uy |]
-            w (BitConverter.GetBytes(int32 offset))
+            w (movMemDisp32Reg Reg.RCX (int32 offset) Reg.RAX)
 
     writeCtx64 0 allocPtr       // AllocPtr
     writeCtx64 8 allocEnd       // AllocEnd
@@ -175,50 +206,36 @@ let generateUefiStub (funcTable: (string * int) list) : byte[] =
     writeCtx64 24 youngToBase   // YoungToBase
     writeCtx64 32 heapSize      // YoungSize
 
-    // Set RDI = context pointer for fsc code (System V ABI)
-    // lea rdi, [rsp+0x20]
-    w [| 0x48uy; 0x8Duy; 0x7Cuy; 0x24uy; 0x20uy |]
+    // Set RDI = context pointer for fsc code
+    w (leaRegMemDisp32 Reg.RDI Reg.RSP 0x20)
 
-    // call fsc entry point (rel32, will be patched)
+    // call fsc entry point (rel32, patched later)
     let callPos = int ms.Position
-    w [| 0xE8uy; 0x00uy; 0x00uy; 0x00uy; 0x00uy |]
+    w (X64.callRel32 0)
 
-    // Cleanup: restore stack and callee-saved registers
-    // add rsp, totalStack
-    w [| 0x48uy; 0x81uy; 0xC4uy |]
-    w (BitConverter.GetBytes(int32 totalStack))
-    // pop r15
-    w [| 0x41uy; 0x5Fuy |]
-    // pop r13
-    w [| 0x41uy; 0x5Duy |]
-    // pop rsi
-    w [| 0x5Euy |]
-    // pop rdi
-    w [| 0x5Fuy |]
-    // xor eax, eax  (return EFI_SUCCESS = 0)
-    w [| 0x31uy; 0xC0uy |]
-    // ret
-    w [| 0xC3uy |]
+    // Epilogue: restore stack and callee-saved registers
+    w (X64.addImm32 Reg.RSP (int32 totalStack))
+    w (X64.pop Reg.R15)
+    w (X64.pop Reg.R13)
+    w (X64.pop Reg.RSI)
+    w (X64.pop Reg.RDI)
+    w (X64.xorRegReg Reg.RAX Reg.RAX)  // return EFI_SUCCESS = 0
+    w (X64.ret ())
 
     let stubBytes = ms.ToArray()
     let stubSize = stubBytes.Length
 
-    // Patch lea rbx, [rip + ?]:  target = stub end (where fsc code starts)
-    // At leaCodeBasePos we have: 48 8D 1D [rel32]
-    // RIP at that point = leaCodeBasePos + 7 (instruction is 7 bytes)
-    // We want rbx = address of byte at stubSize, so rel32 = stubSize - (leaCodeBasePos + 7)
-    let leaRel32 = stubSize - (leaCodeBasePos + 7)
-    stubBytes.[leaCodeBasePos + 3] <- byte (leaRel32 &&& 0xFF)
-    stubBytes.[leaCodeBasePos + 4] <- byte ((leaRel32 >>> 8) &&& 0xFF)
-    stubBytes.[leaCodeBasePos + 5] <- byte ((leaRel32 >>> 16) &&& 0xFF)
-    stubBytes.[leaCodeBasePos + 6] <- byte ((leaRel32 >>> 24) &&& 0xFF)
+    // Patch lea rbx, [rip + ?] to point to fsc code start (= stub end)
+    let leaInstrLen = (leaRipRel32 Reg.RBX 0).Length  // 7 bytes
+    let leaRel = stubSize - (leaCodeBasePos + leaInstrLen)
+    let patchedLea = leaRipRel32 Reg.RBX (int32 leaRel)
+    Array.Copy(patchedLea, 0, stubBytes, leaCodeBasePos, patchedLea.Length)
 
-    // Patch call rel32: target is right after stub
-    let callRel32 = stubSize - (callPos + 5)
-    stubBytes.[callPos + 1] <- byte (callRel32 &&& 0xFF)
-    stubBytes.[callPos + 2] <- byte ((callRel32 >>> 8) &&& 0xFF)
-    stubBytes.[callPos + 3] <- byte ((callRel32 >>> 16) &&& 0xFF)
-    stubBytes.[callPos + 4] <- byte ((callRel32 >>> 24) &&& 0xFF)
+    // Patch call rel32 to point to fsc code start (= stub end)
+    let callInstrLen = (X64.callRel32 0).Length  // 5 bytes
+    let callRel = stubSize - (callPos + callInstrLen)
+    let patchedCall = X64.callRel32 (int32 callRel)
+    Array.Copy(patchedCall, 0, stubBytes, callPos, patchedCall.Length)
 
     stubBytes
 

@@ -1411,6 +1411,173 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                     let loadVal = loadAtom ctx args.[0]
                     freeAtoms ctx args
                     SA.seqList [loadVal; SA.Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX); SA.Instr(movqRegXmm Reg.RAX Xmm.Xmm0)]
+                // --- Control register instructions ---
+                | "cpu_read_cr0" ->
+                    freeAtoms ctx args
+                    SA.Instr(readCR0())
+                | "cpu_write_cr0" ->
+                    let loadVal = loadAtom ctx args.[0]
+                    freeAtoms ctx args
+                    SA.seqList [loadVal; SA.Instr(writeCR0()); SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)]
+                | "cpu_read_cr4" ->
+                    freeAtoms ctx args
+                    SA.Instr(readCR4())
+                | "cpu_write_cr4" ->
+                    let loadVal = loadAtom ctx args.[0]
+                    freeAtoms ctx args
+                    SA.seqList [loadVal; SA.Instr(writeCR4()); SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)]
+                // --- MSR instructions ---
+                | "cpu_read_msr" ->
+                    // RDMSR: ECX=msr → EDX:EAX; combine into RAX
+                    let loadMsr = loadAtom ctx args.[0]
+                    freeAtoms ctx args
+                    SA.seqList [loadMsr;
+                                SA.Instr(X64.movRegReg Reg.RCX Reg.RAX);  // ECX = MSR number
+                                SA.Instr(rdmsr());                         // EDX:EAX = result
+                                SA.Instr(shlRegImm8 Reg.RDX 32uy);        // RDX <<= 32
+                                SA.Instr(orRegReg Reg.RAX Reg.RDX)]       // RAX |= RDX
+                | "cpu_write_msr" ->
+                    // WRMSR: ECX=msr, EDX:EAX=value
+                    let loadMsr = loadAtom ctx args.[0]
+                    let loadVal = loadAtomTo ctx args.[1] Reg.RCX
+                    freeAtoms ctx args
+                    SA.seqList [loadVal; SA.Instr(X64.push Reg.RCX);      // save value
+                                loadMsr; SA.Instr(X64.movRegReg Reg.RCX Reg.RAX);  // RCX = MSR
+                                SA.Instr(X64.pop Reg.RAX);                // RAX = value
+                                SA.Instr(X64.movRegReg Reg.RDX Reg.RAX); // RDX = value
+                                SA.Instr(shrRegImm8 Reg.RDX 32uy);       // RDX = high 32
+                                SA.Instr(wrmsr());                         // write MSR
+                                SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)]
+                // --- CPUID ---
+                | "cpu_cpuid" ->
+                    // CPUID: EAX=leaf → returns ECX (for VMX feature check)
+                    // CPUID clobbers EAX, EBX, ECX, EDX — must save RBX (callee-saved)
+                    let loadLeaf = loadAtom ctx args.[0]
+                    freeAtoms ctx args
+                    SA.seqList [loadLeaf;
+                                SA.Instr(X64.push Reg.RBX);               // save RBX
+                                SA.Instr(X64.xorRegReg Reg.RCX Reg.RCX);  // ECX=0 subleaf
+                                SA.Instr(cpuid());
+                                SA.Instr(X64.movRegReg Reg.RAX Reg.RCX);  // return ECX
+                                SA.Instr(X64.pop Reg.RBX)]                // restore RBX
+                // --- VMX instructions ---
+                | "cpu_vmxon" ->
+                    // VMXON [addr]: addr points to VMXON region physical address
+                    // We need to pass the address of a memory location containing the physical addr
+                    // Since our OS runs identity-mapped, addr IS the physical addr
+                    // VMXON takes [m64] operand — we push addr on stack and use [RSP]
+                    let loadAddr = loadAtom ctx args.[0]
+                    freeAtoms ctx args
+                    SA.seqList [loadAddr;
+                                SA.Instr(X64.push Reg.RAX);               // [RSP] = addr
+                                SA.Instr(X64.movRegReg Reg.RAX Reg.RSP);  // RAX = RSP
+                                SA.Instr(vmxon());                         // VMXON [RAX]
+                                SA.Instr(X64.pop Reg.RCX);                // restore stack
+                                // CF=1 on failure; use SBB to capture: RAX = 0 - CF
+                                SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX);
+                                SA.Instr(sbbRegReg Reg.RAX Reg.RAX);
+                                SA.Instr(andImm32 Reg.RAX 1)]             // RAX = CF (0=ok, 1=fail)
+                | "cpu_vmptrld" ->
+                    let loadAddr = loadAtom ctx args.[0]
+                    freeAtoms ctx args
+                    SA.seqList [loadAddr;
+                                SA.Instr(X64.push Reg.RAX);
+                                SA.Instr(X64.movRegReg Reg.RAX Reg.RSP);
+                                SA.Instr(vmptrld());
+                                SA.Instr(X64.pop Reg.RCX);
+                                SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX);
+                                SA.Instr(sbbRegReg Reg.RAX Reg.RAX);
+                                SA.Instr(andImm32 Reg.RAX 1)]
+                | "cpu_vmclear" ->
+                    let loadAddr = loadAtom ctx args.[0]
+                    freeAtoms ctx args
+                    SA.seqList [loadAddr;
+                                SA.Instr(X64.push Reg.RAX);
+                                SA.Instr(X64.movRegReg Reg.RAX Reg.RSP);
+                                SA.Instr(vmclear());
+                                SA.Instr(X64.pop Reg.RCX);
+                                SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX);
+                                SA.Instr(sbbRegReg Reg.RAX Reg.RAX);
+                                SA.Instr(andImm32 Reg.RAX 1)]
+                | "cpu_vmwrite" ->
+                    // VMWRITE: field in RCX, value in RAX → VMWRITE RCX, RAX
+                    let loadField = loadAtom ctx args.[0]
+                    let loadVal = loadAtomTo ctx args.[1] Reg.RCX
+                    freeAtoms ctx args
+                    SA.seqList [loadVal; SA.Instr(X64.push Reg.RCX);      // save value
+                                loadField; SA.Instr(X64.movRegReg Reg.RCX Reg.RAX);  // RCX = field
+                                SA.Instr(X64.pop Reg.RAX);                // RAX = value
+                                SA.Instr(vmwrite());                       // VMWRITE RCX, RAX
+                                SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX);
+                                SA.Instr(sbbRegReg Reg.RAX Reg.RAX);
+                                SA.Instr(andImm32 Reg.RAX 1)]
+                | "cpu_vmread" ->
+                    // VMREAD: field in RCX → result in RAX via VMREAD RAX, RCX
+                    let loadField = loadAtom ctx args.[0]
+                    freeAtoms ctx args
+                    SA.seqList [loadField;
+                                SA.Instr(X64.movRegReg Reg.RCX Reg.RAX);  // RCX = field
+                                SA.Instr(vmread())]                        // VMREAD RAX, RCX
+                | "cpu_vmlaunch" ->
+                    freeAtoms ctx args
+                    // VMLAUNCH: CF/ZF set on failure
+                    SA.seqList [SA.Instr(vmlaunch());
+                                // If we get here, launch failed (success doesn't return)
+                                SA.Instr(X64.movImm32 Reg.RAX 1u)]        // return 1 = failure
+                | "cpu_vmresume" ->
+                    freeAtoms ctx args
+                    SA.seqList [SA.Instr(vmresume());
+                                SA.Instr(X64.movImm32 Reg.RAX 1u)]
+                | "cpu_invept" ->
+                    // INVEPT type, [desc]: type in RAX, desc addr in RCX
+                    let loadType = loadAtom ctx args.[0]
+                    let loadDesc = loadAtomTo ctx args.[1] Reg.RCX
+                    freeAtoms ctx args
+                    SA.seqList [loadDesc; SA.Instr(X64.push Reg.RCX);
+                                loadType;
+                                SA.Instr(X64.pop Reg.RCX);                // RCX = desc addr
+                                SA.Instr(invept());
+                                SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX);
+                                SA.Instr(sbbRegReg Reg.RAX Reg.RAX);
+                                SA.Instr(andImm32 Reg.RAX 1)]
+                // --- AMD SVM instructions ---
+                | "cpu_vmrun" ->
+                    // VMRUN [RAX]: RAX = physical address of VMCB
+                    // VMRUN clobbers ALL GPRs except RAX and RSP on #VMEXIT
+                    // Must save/restore callee-saved regs and R14 (context ptr)
+                    let loadAddr = loadAtom ctx args.[0]
+                    freeAtoms ctx args
+                    SA.seqList [
+                        SA.Instr(X64.push Reg.RBX)
+                        SA.Instr(X64.push Reg.RBP)
+                        SA.Instr(X64.push Reg.R12)
+                        SA.Instr(X64.push Reg.R13)
+                        SA.Instr(X64.push Reg.R14)
+                        SA.Instr(X64.push Reg.R15)
+                        loadAddr
+                        SA.Instr(vmrun())
+                        SA.Instr(X64.pop Reg.R15)
+                        SA.Instr(X64.pop Reg.R14)
+                        SA.Instr(X64.pop Reg.R13)
+                        SA.Instr(X64.pop Reg.R12)
+                        SA.Instr(X64.pop Reg.RBP)
+                        SA.Instr(X64.pop Reg.RBX)
+                        SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)
+                    ]
+                | "cpu_vmload" ->
+                    let loadAddr = loadAtom ctx args.[0]
+                    freeAtoms ctx args
+                    SA.seqList [loadAddr; SA.Instr(vmload()); SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)]
+                | "cpu_vmsave" ->
+                    let loadAddr = loadAtom ctx args.[0]
+                    freeAtoms ctx args
+                    SA.seqList [loadAddr; SA.Instr(vmsave()); SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)]
+                | "cpu_clgi" ->
+                    freeAtoms ctx args
+                    SA.seqList [SA.Instr(clgi()); SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)]
+                | "cpu_stgi" ->
+                    freeAtoms ctx args
+                    SA.seqList [SA.Instr(stgi()); SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)]
                 | _ ->
                     freeAtoms ctx args
                     SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)

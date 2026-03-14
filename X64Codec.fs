@@ -79,6 +79,15 @@ let movMemReg (baseReg: Reg) (src: Reg) = regMemOp 0x89uy 0b00 src baseReg
 /// SUB r64, r64
 let subRegReg (dst: Reg) (src: Reg) = rrOp 0x29uy dst src
 
+/// SBB r64, r64 — subtract with borrow (captures CF: dst = dst - src - CF)
+let sbbRegReg (dst: Reg) (src: Reg) = rrOp 0x19uy dst src
+
+/// ADC r64, r64 — add with carry (dst = dst + src + CF)
+let adcRegReg (dst: Reg) (src: Reg) = rrOp 0x11uy dst src
+
+/// MUL r64 — unsigned multiply RDX:RAX = RAX * r/m64 (REX.W F7 /4)
+let mulReg (src: Reg) = extOp 0xF7uy 4 src
+
 /// IMUL r64, r64  (2-byte opcode 0F AF, reg=dst, rm=src)
 let imulRegReg (dst: Reg) (src: Reg) = rr2Op 0xAFuy dst src
 
@@ -100,13 +109,164 @@ let leaRegSib (dst: Reg) (baseReg: Reg) (index: Reg) (scale: int) =
        modrm 0b00 (lo dst) 0b100
        byte ((s <<< 6) ||| ((lo index) <<< 3) ||| lo baseReg) |]
 
-/// LEA r64, [base + disp32]
+/// LEA r64, [base + disp32] — handles SIB for RSP/R12
 let leaRegMemDisp32 (dst: Reg) (baseReg: Reg) (disp: int) =
     let d = System.BitConverter.GetBytes(disp)
-    [| rex 1 (hi dst) 0 (hi baseReg)
-       0x8Duy
-       modrm 0b10 (lo dst) (lo baseReg)
+    if lo baseReg = 4 then
+        // RSP/R12 needs SIB byte 0x24 (no index, base=RSP)
+        Array.concat [| [| rex 1 (hi dst) 0 (hi baseReg); 0x8Duy
+                           modrm 0b10 (lo dst) 0b100; 0x24uy |]; d |]
+    else
+        [| rex 1 (hi dst) 0 (hi baseReg)
+           0x8Duy
+           modrm 0b10 (lo dst) (lo baseReg)
+           d.[0]; d.[1]; d.[2]; d.[3] |]
+
+/// LEA r64, [base + disp8] — handles SIB for RSP/R12
+let leaRegMemDisp8 (dst: Reg) (baseReg: Reg) (disp: int8) =
+    if lo baseReg = 4 then
+        [| rex 1 (hi dst) 0 (hi baseReg); 0x8Duy
+           modrm 0b01 (lo dst) 0b100; 0x24uy; byte disp |]
+    else
+        [| rex 1 (hi dst) 0 (hi baseReg); 0x8Duy
+           modrm 0b01 (lo dst) (lo baseReg); byte disp |]
+
+/// LEA r64, [RIP + disp32]
+let leaRipRel32 (dst: Reg) (disp: int32) =
+    let d = System.BitConverter.GetBytes(disp)
+    [| rex 1 (hi dst) 0 0; 0x8Duy
+       modrm 0b00 (lo dst) 0b101
        d.[0]; d.[1]; d.[2]; d.[3] |]
+
+/// REP STOSQ — fill RCX qwords at [RDI] with RAX
+let repStosq () = [| 0xF3uy; 0x48uy; 0xABuy |]
+
+/// CALL [r64 + disp32] — indirect call through memory with 32-bit displacement
+let callMemDisp32 (baseReg: Reg) (disp: int32) =
+    let d = System.BitConverter.GetBytes(disp)
+    if hi baseReg = 1 then
+        if lo baseReg = 4 then
+            Array.concat [| [| rex 0 0 0 1; 0xFFuy; modrm 0b10 2 0b100; 0x24uy |]; d |]
+        else
+            Array.concat [| [| rex 0 0 0 1; 0xFFuy; modrm 0b10 2 (lo baseReg) |]; d |]
+    else
+        if lo baseReg = 4 then
+            Array.concat [| [| 0xFFuy; modrm 0b10 2 0b100; 0x24uy |]; d |]
+        else
+            Array.concat [| [| 0xFFuy; modrm 0b10 2 (lo baseReg) |]; d |]
+
+/// MOV [abs64], RAX — store RAX to absolute 64-bit address (REX.W A3)
+let movabsStoreRax (addr: int64) =
+    Array.append [| 0x48uy; 0xA3uy |] (System.BitConverter.GetBytes(addr))
+
+/// MOV RAX, [abs64] — load RAX from absolute 64-bit address (REX.W A1)
+let movabsLoadRax (addr: int64) =
+    Array.append [| 0x48uy; 0xA1uy |] (System.BitConverter.GetBytes(addr))
+
+/// MOV dword [r64+disp8], imm32 — store immediate 32-bit value, handles SIB for RSP/R12
+let movMemDisp8Imm32 (baseReg: Reg) (disp: int8) (imm: int32) =
+    let d = System.BitConverter.GetBytes(imm)
+    if hi baseReg = 1 then
+        if lo baseReg = 4 then
+            [| rex 0 0 0 1; 0xC7uy; modrm 0b01 0 0b100; 0x24uy; byte disp; d.[0]; d.[1]; d.[2]; d.[3] |]
+        else
+            [| rex 0 0 0 1; 0xC7uy; modrm 0b01 0 (lo baseReg); byte disp; d.[0]; d.[1]; d.[2]; d.[3] |]
+    else
+        if lo baseReg = 4 then
+            [| 0xC7uy; modrm 0b01 0 0b100; 0x24uy; byte disp; d.[0]; d.[1]; d.[2]; d.[3] |]
+        else
+            [| 0xC7uy; modrm 0b01 0 (lo baseReg); byte disp; d.[0]; d.[1]; d.[2]; d.[3] |]
+
+/// MOV dword [r64], imm32 — store immediate 32-bit value, handles SIB for RSP/R12
+let movMemImm32 (baseReg: Reg) (imm: int32) =
+    let d = System.BitConverter.GetBytes(imm)
+    if hi baseReg = 1 then
+        if lo baseReg = 4 then
+            [| rex 0 0 0 1; 0xC7uy; modrm 0b00 0 0b100; 0x24uy; d.[0]; d.[1]; d.[2]; d.[3] |]
+        else
+            [| rex 0 0 0 1; 0xC7uy; modrm 0b00 0 (lo baseReg); d.[0]; d.[1]; d.[2]; d.[3] |]
+    else
+        if lo baseReg = 4 then
+            [| 0xC7uy; modrm 0b00 0 0b100; 0x24uy; d.[0]; d.[1]; d.[2]; d.[3] |]
+        else
+            [| 0xC7uy; modrm 0b00 0 (lo baseReg); d.[0]; d.[1]; d.[2]; d.[3] |]
+
+// ============================================================================
+// Control register and MSR instructions
+// ============================================================================
+
+/// MOV RAX, CR0 (0F 20 C0)
+let readCR0 () = [| 0x0Fuy; 0x20uy; 0xC0uy |]
+
+/// MOV CR0, RAX (0F 22 C0)
+let writeCR0 () = [| 0x0Fuy; 0x22uy; 0xC0uy |]
+
+/// MOV RAX, CR4 (0F 20 E0)
+let readCR4 () = [| 0x0Fuy; 0x20uy; 0xE0uy |]
+
+/// MOV CR4, RAX (0F 22 E0)
+let writeCR4 () = [| 0x0Fuy; 0x22uy; 0xE0uy |]
+
+/// RDMSR — read MSR[ECX] into EDX:EAX (0F 32)
+let rdmsr () = [| 0x0Fuy; 0x32uy |]
+
+/// WRMSR — write EDX:EAX to MSR[ECX] (0F 30)
+let wrmsr () = [| 0x0Fuy; 0x30uy |]
+
+/// CPUID — EAX=leaf → results in EAX,EBX,ECX,EDX (0F A2)
+let cpuid () = [| 0x0Fuy; 0xA2uy |]
+
+// ============================================================================
+// VMX instructions
+// ============================================================================
+
+/// VMXON [RAX] — enable VMX operation (F3 0F C7 /6 with mod=00 rm=RAX)
+let vmxon () = [| 0xF3uy; 0x0Fuy; 0xC7uy; 0x30uy |]
+
+/// VMPTRLD [RAX] — load VMCS pointer (0F C7 /6 with mod=00 rm=RAX)
+let vmptrld () = [| 0x0Fuy; 0xC7uy; 0x30uy |]
+
+/// VMCLEAR [RAX] — clear VMCS (66 0F C7 /6 with mod=00 rm=RAX)
+let vmclear () = [| 0x66uy; 0x0Fuy; 0xC7uy; 0x30uy |]
+
+/// VMWRITE RCX, RAX — write value in RAX to VMCS field in RCX
+/// Encoding: 0F 79 /r with ModRM(11, RAX=0, RCX=1) = 0F 79 C1
+let vmwrite () = [| 0x0Fuy; 0x79uy; 0xC1uy |]
+
+/// VMREAD RAX, RCX — read VMCS field in RCX, store in RAX
+/// Encoding: 0F 78 /r with ModRM(11, RCX=1, RAX=0) = 0F 78 C8
+let vmread () = [| 0x0Fuy; 0x78uy; 0xC8uy |]
+
+/// VMLAUNCH — launch VM (0F 01 C2)
+let vmlaunch () = [| 0x0Fuy; 0x01uy; 0xC2uy |]
+
+/// VMRESUME — resume VM (0F 01 C3)
+let vmresume () = [| 0x0Fuy; 0x01uy; 0xC3uy |]
+
+/// INVEPT RAX, [RCX] — invalidate EPT entries (66 0F 38 80 /r with ModRM(00, RAX=0, RCX=1))
+let invept () = [| 0x66uy; 0x0Fuy; 0x38uy; 0x80uy; 0x01uy |]
+
+// ============================================================================
+// AMD SVM instructions
+// ============================================================================
+
+/// VMRUN [RAX] — run guest VM (0F 01 D8)
+let vmrun () = [| 0x0Fuy; 0x01uy; 0xD8uy |]
+
+/// VMLOAD [RAX] — load guest state from VMCB (0F 01 DA)
+let vmload () = [| 0x0Fuy; 0x01uy; 0xDAuy |]
+
+/// VMSAVE [RAX] — save host state to VMCB (0F 01 DB)
+let vmsave () = [| 0x0Fuy; 0x01uy; 0xDBuy |]
+
+/// CLGI — clear global interrupt flag (0F 01 DD)
+let clgi () = [| 0x0Fuy; 0x01uy; 0xDDuy |]
+
+/// STGI — set global interrupt flag (0F 01 DC)
+let stgi () = [| 0x0Fuy; 0x01uy; 0xDCuy |]
+
+/// VMMCALL — guest hypercall (0F 01 D9)
+let vmmcall () = [| 0x0Fuy; 0x01uy; 0xD9uy |]
 
 // ============================================================================
 // Call and Jump
@@ -141,6 +301,36 @@ let movReg32MemDisp8 (dst: Reg) (src: Reg) (disp: int8) =
     let r = optRex dst (enum 0) src
     if r <> 0uy then [| r; 0x8Buy; 0x40uy + ((byte dst &&& 7uy) <<< 3) + (byte src &&& 7uy); byte disp |]
     else [| 0x8Buy; 0x40uy + ((byte dst &&& 7uy) <<< 3) + byte src; byte disp |]
+
+/// MOV r32, [r64+disp32]
+let movReg32MemDisp32 (dst: Reg) (src: Reg) (disp: int32) =
+    let r = optRex dst (enum 0) src
+    let d = System.BitConverter.GetBytes(disp)
+    let needSib = lo src = 4
+    if needSib then
+        if r <> 0uy then Array.concat [| [| r; 0x8Buy; 0x84uy + ((byte dst &&& 7uy) <<< 3); 0x24uy |]; d |]
+        else Array.concat [| [| 0x8Buy; 0x84uy + ((byte dst &&& 7uy) <<< 3); 0x24uy |]; d |]
+    else
+        if r <> 0uy then Array.concat [| [| r; 0x8Buy; 0x80uy + ((byte dst &&& 7uy) <<< 3) + (byte src &&& 7uy) |]; d |]
+        else Array.concat [| [| 0x8Buy; 0x80uy + ((byte dst &&& 7uy) <<< 3) + byte src |]; d |]
+
+/// MOV [r64+disp32], r32
+let movMemDisp32Reg32 (dst: Reg) (disp: int32) (src: Reg) =
+    let r = optRex src (enum 0) dst
+    let d = System.BitConverter.GetBytes(disp)
+    let needSib = lo dst = 4
+    if needSib then
+        if r <> 0uy then Array.concat [| [| r; 0x89uy; 0x84uy + ((byte src &&& 7uy) <<< 3); 0x24uy |]; d |]
+        else Array.concat [| [| 0x89uy; 0x84uy + ((byte src &&& 7uy) <<< 3); 0x24uy |]; d |]
+    else
+        if r <> 0uy then Array.concat [| [| r; 0x89uy; 0x80uy + ((byte src &&& 7uy) <<< 3) + (byte dst &&& 7uy) |]; d |]
+        else Array.concat [| [| 0x89uy; 0x80uy + ((byte src &&& 7uy) <<< 3) + byte dst |]; d |]
+
+/// MOV [r64+disp8], r32
+let movMemDisp8Reg32 (dst: Reg) (disp: int8) (src: Reg) =
+    let r = optRex src (enum 0) dst
+    if r <> 0uy then [| r; 0x89uy; 0x40uy + ((byte src &&& 7uy) <<< 3) + (byte dst &&& 7uy); byte disp |]
+    else [| 0x89uy; 0x40uy + ((byte src &&& 7uy) <<< 3) + byte dst; byte disp |]
 
 /// MOV [r64], r8  (store byte)
 let movMemReg8 (dst: Reg) (src: Reg) =
@@ -350,18 +540,26 @@ let cmpRegReg32 (dst: Reg) (src: Reg) = rrOp32 0x39uy dst src
 // SSE2 instructions (for float intrinsics)
 // ============================================================================
 
-/// XMM registers (only xmm0/xmm1 used as scratch)
-type Xmm = Xmm0 = 0 | Xmm1 = 1
+/// XMM registers
+type Xmm =
+    | Xmm0 = 0  | Xmm1 = 1  | Xmm2 = 2  | Xmm3 = 3
+    | Xmm4 = 4  | Xmm5 = 5  | Xmm6 = 6  | Xmm7 = 7
+    | Xmm8 = 8  | Xmm9 = 9  | Xmm10 = 10 | Xmm11 = 11
+    | Xmm12 = 12 | Xmm13 = 13 | Xmm14 = 14 | Xmm15 = 15
+
+module Xmm =
+    let inline low3 (x: Xmm) = (int x) &&& 0x7
+    let inline rexBit (x: Xmm) = if int x >= 8 then 1 else 0
 
 /// MOVQ xmm, r64 — Move GP register bits to XMM (66 REX.W 0F 6E /r)
 let movqXmmReg (xmm: Xmm) (src: Reg) : byte[] =
-    [| 0x66uy; rex 1 (int xmm >>> 3) 0 (hi src); 0x0Fuy; 0x6Euy;
-       modrm 0b11 (int xmm &&& 7) (lo src) |]
+    [| 0x66uy; rex 1 (Xmm.rexBit xmm) 0 (hi src); 0x0Fuy; 0x6Euy;
+       modrm 0b11 (Xmm.low3 xmm) (lo src) |]
 
 /// MOVQ r64, xmm — Move XMM bits to GP register (66 REX.W 0F 7E /r)
 let movqRegXmm (dst: Reg) (xmm: Xmm) : byte[] =
-    [| 0x66uy; rex 1 (int xmm >>> 3) 0 (hi dst); 0x0Fuy; 0x7Euy;
-       modrm 0b11 (int xmm &&& 7) (lo dst) |]
+    [| 0x66uy; rex 1 (Xmm.rexBit xmm) 0 (hi dst); 0x0Fuy; 0x7Euy;
+       modrm 0b11 (Xmm.low3 xmm) (lo dst) |]
 
 /// SQRTSD xmm0, xmm0 — Square root of double (F2 0F 51 C0)
 let sqrtsdXmm0 () : byte[] =
@@ -369,8 +567,8 @@ let sqrtsdXmm0 () : byte[] =
 
 /// CVTSI2SD xmm, r64 — Convert int64 to double (F2 REX.W 0F 2A /r)
 let cvtsi2sdXmmReg (xmm: Xmm) (src: Reg) : byte[] =
-    [| 0xF2uy; rex 1 (int xmm >>> 3) 0 (hi src); 0x0Fuy; 0x2Auy;
-       modrm 0b11 (int xmm &&& 7) (lo src) |]
+    [| 0xF2uy; rex 1 (Xmm.rexBit xmm) 0 (hi src); 0x0Fuy; 0x2Auy;
+       modrm 0b11 (Xmm.low3 xmm) (lo src) |]
 
 /// MOVSD xmm1, xmm0 — Move between XMM regs (F2 0F 10 C8 = movsd xmm1, xmm0)
 let movsdXmm1Xmm0 () : byte[] =
@@ -396,10 +594,10 @@ let divsdXmm0Xmm1 () : byte[] =
 let ucomisd () : byte[] =
     [| 0x66uy; 0x0Fuy; 0x2Euy; 0xC1uy |]
 
-/// CVTTSD2SI r64, xmm0 — Truncate double to int64 (F2 REX.W 0F 2C /r)
+/// CVTTSD2SI r64, xmm — Truncate double to int64 (F2 REX.W 0F 2C /r)
 let cvttsd2siRegXmm (dst: Reg) (xmm: Xmm) : byte[] =
-    [| 0xF2uy; rex 1 (hi dst) 0 (int xmm >>> 3); 0x0Fuy; 0x2Cuy;
-       modrm 0b11 (lo dst) (int xmm &&& 7) |]
+    [| 0xF2uy; rex 1 (hi dst) 0 (Xmm.rexBit xmm); 0x0Fuy; 0x2Cuy;
+       modrm 0b11 (lo dst) (Xmm.low3 xmm) |]
 
 /// XORPD xmm0, xmm0 — Zero xmm0 (66 0F 57 C0)
 let xorpdXmm0 () : byte[] =
@@ -413,3 +611,304 @@ let seta (dst: Reg) = setcc 0x97uy dst   // above (CF=0 and ZF=0)
 let setae (dst: Reg) = setcc 0x93uy dst  // above or equal (CF=0)
 let setb (dst: Reg) = setcc 0x92uy dst   // below (CF=1)
 let setbe (dst: Reg) = setcc 0x96uy dst  // below or equal (CF=1 or ZF=1)
+
+// ============================================================================
+// SSE encoding helpers (private)
+// ============================================================================
+
+/// Optional REX for SSE: REX.R from xmm reg field, REX.B from xmm r/m field
+let private sseRex (regHi: int) (rmHi: int) =
+    if regHi <> 0 || rmHi <> 0 then
+        [| 0x40uy ||| (byte regHi <<< 2) ||| byte rmHi |]
+    else [||]
+
+/// [prefix] [REX] 0F opcode ModRM(11, dst, src) — reg-reg SSE
+let private sseRR (prefix: byte) (op: byte) (dst: Xmm) (src: Xmm) =
+    Array.concat [|
+        [| prefix |]; sseRex (Xmm.rexBit dst) (Xmm.rexBit src)
+        [| 0x0Fuy; op; modrm 0b11 (Xmm.low3 dst) (Xmm.low3 src) |]
+    |]
+
+/// No-prefix [REX] 0F opcode ModRM(11, dst, src) — NP SSE
+let private sseRR_NP (op: byte) (dst: Xmm) (src: Xmm) =
+    Array.append
+        (sseRex (Xmm.rexBit dst) (Xmm.rexBit src))
+        [| 0x0Fuy; op; modrm 0b11 (Xmm.low3 dst) (Xmm.low3 src) |]
+
+/// [prefix] [REX] 0F 38 opcode ModRM(11, dst, src) — 3-byte escape SSE
+let private sse38RR (prefix: byte) (op: byte) (dst: Xmm) (src: Xmm) =
+    Array.concat [|
+        [| prefix |]; sseRex (Xmm.rexBit dst) (Xmm.rexBit src)
+        [| 0x0Fuy; 0x38uy; op; modrm 0b11 (Xmm.low3 dst) (Xmm.low3 src) |]
+    |]
+
+/// No-prefix [REX] 0F 38 opcode ModRM(11, dst, src) — NP 3-byte escape
+let private sse38RR_NP (op: byte) (dst: Xmm) (src: Xmm) =
+    Array.append
+        (sseRex (Xmm.rexBit dst) (Xmm.rexBit src))
+        [| 0x0Fuy; 0x38uy; op; modrm 0b11 (Xmm.low3 dst) (Xmm.low3 src) |]
+
+/// [prefix] [REX] 0F 3A opcode ModRM(11, dst, src) imm8
+let private sse3ARI (prefix: byte) (op: byte) (dst: Xmm) (src: Xmm) (imm: byte) =
+    Array.concat [|
+        [| prefix |]; sseRex (Xmm.rexBit dst) (Xmm.rexBit src)
+        [| 0x0Fuy; 0x3Auy; op; modrm 0b11 (Xmm.low3 dst) (Xmm.low3 src); imm |]
+    |]
+
+/// [prefix] [REX] 0F opcode ModRM(11, dst, src) imm8
+let private sseRRI (prefix: byte) (op: byte) (dst: Xmm) (src: Xmm) (imm: byte) =
+    Array.concat [|
+        [| prefix |]; sseRex (Xmm.rexBit dst) (Xmm.rexBit src)
+        [| 0x0Fuy; op; modrm 0b11 (Xmm.low3 dst) (Xmm.low3 src); imm |]
+    |]
+
+/// [prefix] [REX] 0F opcode ModRM(11, ext, rm) imm8 — shift with opcode ext
+let private sseExtI (prefix: byte) (op: byte) (ext: int) (rm: Xmm) (imm: byte) =
+    Array.concat [|
+        [| prefix |]; sseRex 0 (Xmm.rexBit rm)
+        [| 0x0Fuy; op; modrm 0b11 ext (Xmm.low3 rm); imm |]
+    |]
+
+/// [prefix] [REX] 0F opcode ModRM(mod, xmm, gp) [SIB] [disp] — memory
+let private sseMem (prefix: byte) (op: byte) (xmm: Xmm) (base_: Reg) (disp: int) =
+    let xmmR = Xmm.rexBit xmm
+    let baseB = hi base_
+    let rexBytes = sseRex xmmR baseB
+    let needSib = lo base_ = 4  // RSP/R12
+    if disp = 0 && lo base_ <> 5 then  // RBP/R13 needs disp8=0
+        if needSib then
+            Array.concat [| [| prefix |]; rexBytes; [| 0x0Fuy; op; modrm 0b00 (Xmm.low3 xmm) 4; 0x24uy |] |]
+        else
+            Array.concat [| [| prefix |]; rexBytes; [| 0x0Fuy; op; modrm 0b00 (Xmm.low3 xmm) (lo base_) |] |]
+    elif disp >= -128 && disp <= 127 then
+        if needSib then
+            Array.concat [| [| prefix |]; rexBytes; [| 0x0Fuy; op; modrm 0b01 (Xmm.low3 xmm) 4; 0x24uy; byte disp |] |]
+        else
+            Array.concat [| [| prefix |]; rexBytes; [| 0x0Fuy; op; modrm 0b01 (Xmm.low3 xmm) (lo base_); byte disp |] |]
+    else
+        let d = System.BitConverter.GetBytes(disp)
+        if needSib then
+            Array.concat [| [| prefix |]; rexBytes; [| 0x0Fuy; op; modrm 0b10 (Xmm.low3 xmm) 4; 0x24uy; d.[0]; d.[1]; d.[2]; d.[3] |] |]
+        else
+            Array.concat [| [| prefix |]; rexBytes; [| 0x0Fuy; op; modrm 0b10 (Xmm.low3 xmm) (lo base_); d.[0]; d.[1]; d.[2]; d.[3] |] |]
+
+/// Same as sseMem but with 0F 38 escape
+let private sse38Mem (prefix: byte) (op: byte) (xmm: Xmm) (base_: Reg) (disp: int) =
+    let xmmR = Xmm.rexBit xmm
+    let baseB = hi base_
+    let rexBytes = sseRex xmmR baseB
+    let needSib = lo base_ = 4
+    if disp = 0 && lo base_ <> 5 then
+        if needSib then
+            Array.concat [| [| prefix |]; rexBytes; [| 0x0Fuy; 0x38uy; op; modrm 0b00 (Xmm.low3 xmm) 4; 0x24uy |] |]
+        else
+            Array.concat [| [| prefix |]; rexBytes; [| 0x0Fuy; 0x38uy; op; modrm 0b00 (Xmm.low3 xmm) (lo base_) |] |]
+    elif disp >= -128 && disp <= 127 then
+        if needSib then
+            Array.concat [| [| prefix |]; rexBytes; [| 0x0Fuy; 0x38uy; op; modrm 0b01 (Xmm.low3 xmm) 4; 0x24uy; byte disp |] |]
+        else
+            Array.concat [| [| prefix |]; rexBytes; [| 0x0Fuy; 0x38uy; op; modrm 0b01 (Xmm.low3 xmm) (lo base_); byte disp |] |]
+    else
+        let d = System.BitConverter.GetBytes(disp)
+        if needSib then
+            Array.concat [| [| prefix |]; rexBytes; [| 0x0Fuy; 0x38uy; op; modrm 0b10 (Xmm.low3 xmm) 4; 0x24uy; d.[0]; d.[1]; d.[2]; d.[3] |] |]
+        else
+            Array.concat [| [| prefix |]; rexBytes; [| 0x0Fuy; 0x38uy; op; modrm 0b10 (Xmm.low3 xmm) (lo base_); d.[0]; d.[1]; d.[2]; d.[3] |] |]
+
+// ============================================================================
+// SSE data movement
+// ============================================================================
+
+/// MOVDQA xmm, [base+disp] — aligned 128-bit load (66 0F 6F /r)
+let movdqa_load (dst: Xmm) (base_: Reg) (disp: int) = sseMem 0x66uy 0x6Fuy dst base_ disp
+
+/// MOVDQA [base+disp], xmm — aligned 128-bit store (66 0F 7F /r)
+let movdqa_store (base_: Reg) (disp: int) (src: Xmm) = sseMem 0x66uy 0x7Fuy src base_ disp
+
+/// MOVDQU xmm, [base+disp] — unaligned 128-bit load (F3 0F 6F /r)
+let movdqu_load (dst: Xmm) (base_: Reg) (disp: int) = sseMem 0xF3uy 0x6Fuy dst base_ disp
+
+/// MOVDQU [base+disp], xmm — unaligned 128-bit store (F3 0F 7F /r)
+let movdqu_store (base_: Reg) (disp: int) (src: Xmm) = sseMem 0xF3uy 0x7Fuy src base_ disp
+
+/// MOVDQA xmm, xmm — register-to-register copy (66 0F 6F /r)
+let movdqa_rr (dst: Xmm) (src: Xmm) = sseRR 0x66uy 0x6Fuy dst src
+
+/// MOVD xmm, r32 — GP32 to XMM low (66 0F 6E /r, no REX.W)
+let movd_toXmm (dst: Xmm) (src: Reg) =
+    Array.concat [|
+        [| 0x66uy |]; sseRex (Xmm.rexBit dst) (hi src)
+        [| 0x0Fuy; 0x6Euy; modrm 0b11 (Xmm.low3 dst) (lo src) |]
+    |]
+
+/// MOVD r32, xmm — XMM low to GP32 (66 0F 7E /r, no REX.W)
+let movd_fromXmm (dst: Reg) (src: Xmm) =
+    Array.concat [|
+        [| 0x66uy |]; sseRex (Xmm.rexBit src) (hi dst)
+        [| 0x0Fuy; 0x7Euy; modrm 0b11 (Xmm.low3 src) (lo dst) |]
+    |]
+
+// ============================================================================
+// SSE integer arithmetic
+// ============================================================================
+
+/// PADDD xmm, xmm — packed add 32-bit (66 0F FE /r)
+let paddd (dst: Xmm) (src: Xmm) = sseRR 0x66uy 0xFEuy dst src
+
+/// PADDQ xmm, xmm — packed add 64-bit (66 0F D4 /r)
+let paddq (dst: Xmm) (src: Xmm) = sseRR 0x66uy 0xD4uy dst src
+
+/// PMULUDQ xmm, xmm — unsigned multiply 32→64 (66 0F F4 /r)
+let pmuludq (dst: Xmm) (src: Xmm) = sseRR 0x66uy 0xF4uy dst src
+
+// ============================================================================
+// SSE bitwise logic
+// ============================================================================
+
+/// PXOR xmm, xmm (66 0F EF /r)
+let pxor (dst: Xmm) (src: Xmm) = sseRR 0x66uy 0xEFuy dst src
+
+/// POR xmm, xmm (66 0F EB /r)
+let por (dst: Xmm) (src: Xmm) = sseRR 0x66uy 0xEBuy dst src
+
+/// PAND xmm, xmm (66 0F DB /r)
+let pand (dst: Xmm) (src: Xmm) = sseRR 0x66uy 0xDBuy dst src
+
+/// PANDN xmm, xmm (66 0F DF /r)
+let pandn (dst: Xmm) (src: Xmm) = sseRR 0x66uy 0xDFuy dst src
+
+// ============================================================================
+// SSE shifts
+// ============================================================================
+
+/// PSLLD xmm, imm8 — shift left dwords (66 0F 72 /6 ib)
+let pslld_imm (dst: Xmm) (imm: byte) = sseExtI 0x66uy 0x72uy 6 dst imm
+
+/// PSRLD xmm, imm8 — shift right dwords (66 0F 72 /2 ib)
+let psrld_imm (dst: Xmm) (imm: byte) = sseExtI 0x66uy 0x72uy 2 dst imm
+
+/// PSLLQ xmm, imm8 — shift left qwords (66 0F 73 /6 ib)
+let psllq_imm (dst: Xmm) (imm: byte) = sseExtI 0x66uy 0x73uy 6 dst imm
+
+/// PSRLQ xmm, imm8 — shift right qwords (66 0F 73 /2 ib)
+let psrlq_imm (dst: Xmm) (imm: byte) = sseExtI 0x66uy 0x73uy 2 dst imm
+
+/// PSLLDQ xmm, imm8 — byte shift left 128-bit (66 0F 73 /7 ib)
+let pslldq_imm (dst: Xmm) (imm: byte) = sseExtI 0x66uy 0x73uy 7 dst imm
+
+/// PSRLDQ xmm, imm8 — byte shift right 128-bit (66 0F 73 /3 ib)
+let psrldq_imm (dst: Xmm) (imm: byte) = sseExtI 0x66uy 0x73uy 3 dst imm
+
+// ============================================================================
+// SSE shuffle/interleave
+// ============================================================================
+
+/// PSHUFD xmm, xmm, imm8 (66 0F 70 /r ib)
+let pshufd (dst: Xmm) (src: Xmm) (imm: byte) = sseRRI 0x66uy 0x70uy dst src imm
+
+/// PSHUFB xmm, xmm — SSSE3 byte shuffle (66 0F 38 00 /r)
+let pshufb (dst: Xmm) (src: Xmm) = sse38RR 0x66uy 0x00uy dst src
+
+/// PUNPCKLQDQ xmm, xmm — interleave low qwords (66 0F 6C /r)
+let punpcklqdq (dst: Xmm) (src: Xmm) = sseRR 0x66uy 0x6Cuy dst src
+
+/// PUNPCKHQDQ xmm, xmm — interleave high qwords (66 0F 6D /r)
+let punpckhqdq (dst: Xmm) (src: Xmm) = sseRR 0x66uy 0x6Duy dst src
+
+// ============================================================================
+// AES-NI instructions (all 66 0F 38 XX /r)
+// ============================================================================
+
+/// AESENC xmm, xmm (66 0F 38 DC /r)
+let aesenc (dst: Xmm) (src: Xmm) = sse38RR 0x66uy 0xDCuy dst src
+
+/// AESENCLAST xmm, xmm (66 0F 38 DD /r)
+let aesenclast (dst: Xmm) (src: Xmm) = sse38RR 0x66uy 0xDDuy dst src
+
+/// AESDEC xmm, xmm (66 0F 38 DE /r)
+let aesdec (dst: Xmm) (src: Xmm) = sse38RR 0x66uy 0xDEuy dst src
+
+/// AESDECLAST xmm, xmm (66 0F 38 DF /r)
+let aesdeclast (dst: Xmm) (src: Xmm) = sse38RR 0x66uy 0xDFuy dst src
+
+/// AESIMC xmm, xmm — inverse mix columns (66 0F 38 DB /r)
+let aesimc (dst: Xmm) (src: Xmm) = sse38RR 0x66uy 0xDBuy dst src
+
+/// AESKEYGENASSIST xmm, xmm, imm8 (66 0F 3A DF /r ib)
+let aeskeygenassist (dst: Xmm) (src: Xmm) (imm: byte) = sse3ARI 0x66uy 0xDFuy dst src imm
+
+// ============================================================================
+// SHA-NI instructions (NP 0F 38 XX /r — no prefix)
+// ============================================================================
+
+/// SHA256RNDS2 xmm, xmm — implicit XMM0 (NP 0F 38 CB /r)
+let sha256rnds2 (dst: Xmm) (src: Xmm) = sse38RR_NP 0xCBuy dst src
+
+/// SHA256MSG1 xmm, xmm (NP 0F 38 CC /r)
+let sha256msg1 (dst: Xmm) (src: Xmm) = sse38RR_NP 0xCCuy dst src
+
+/// SHA256MSG2 xmm, xmm (NP 0F 38 CD /r)
+let sha256msg2 (dst: Xmm) (src: Xmm) = sse38RR_NP 0xCDuy dst src
+
+// ============================================================================
+// Carry-less multiply
+// ============================================================================
+
+/// PCLMULQDQ xmm, xmm, imm8 (66 0F 3A 44 /r ib)
+let pclmulqdq (dst: Xmm) (src: Xmm) (imm: byte) = sse3ARI 0x66uy 0x44uy dst src imm
+
+// ============================================================================
+// Additional GP instructions
+// ============================================================================
+
+/// ROL r64, imm8 (REX.W C1 /0 ib)
+let rolImm (dst: Reg) (imm: byte) =
+    Array.append (extOp 0xC1uy 0 dst) [| imm |]
+
+/// ROR r64, imm8 (REX.W C1 /1 ib)
+let rorImm (dst: Reg) (imm: byte) =
+    Array.append (extOp 0xC1uy 1 dst) [| imm |]
+
+/// ROL r32, imm8 ([optREX] C1 /0 ib)
+let rolImm32 (dst: Reg) (imm: byte) =
+    Array.append (extOp32 0xC1uy 0 dst) [| imm |]
+
+/// ROR r32, imm8 ([optREX] C1 /1 ib)
+let rorImm32 (dst: Reg) (imm: byte) =
+    Array.append (extOp32 0xC1uy 1 dst) [| imm |]
+
+/// BSWAP r64 (REX.W 0F C8+rd)
+let bswap (dst: Reg) =
+    [| rex 1 0 0 (hi dst); 0x0Fuy; 0xC8uy + byte (lo dst) |]
+
+/// BSWAP r32 ([optREX] 0F C8+rd)
+let bswap32 (dst: Reg) =
+    let r = optRex (enum 0) (enum 0) dst
+    if r <> 0uy then [| r; 0x0Fuy; 0xC8uy + byte (lo dst) |]
+    else [| 0x0Fuy; 0xC8uy + byte (lo dst) |]
+
+/// RDRAND r64 (REX.W 0F C7 /6)
+let rdrand (dst: Reg) =
+    [| rex 1 0 0 (hi dst); 0x0Fuy; 0xC7uy; modrm 0b11 6 (lo dst) |]
+
+/// RDSEED r64 (REX.W 0F C7 /7)
+let rdseed (dst: Reg) =
+    [| rex 1 0 0 (hi dst); 0x0Fuy; 0xC7uy; modrm 0b11 7 (lo dst) |]
+
+/// NOT r64 (REX.W F7 /2)
+let notReg (dst: Reg) = extOp 0xF7uy 2 dst
+
+/// NOT r32 ([optREX] F7 /2)
+let notReg32 (dst: Reg) = extOp32 0xF7uy 2 dst
+
+/// ADD r64, r64 (REX.W 01 /r)
+let addRegReg (dst: Reg) (src: Reg) = rrOp 0x01uy dst src
+
+/// ADD r32, r32 (no REX.W)
+let addRegReg32 (dst: Reg) (src: Reg) = rrOp32 0x01uy dst src
+
+/// CMP r64, r64 (REX.W 39 /r)
+let cmpRegReg (dst: Reg) (src: Reg) = rrOp 0x39uy dst src
+
+/// MOV r64, r64 (REX.W 89 /r)
+let movRegReg (dst: Reg) (src: Reg) = rrOp 0x89uy dst src
