@@ -694,111 +694,30 @@ let hvTestHlt () =
         putS "[HV] Not enabled\n"
     else
 
-    // --- Load Linux bzImage from SCSI disk ---
-    // Initialize SCSI block size if not already done
-    if scsiCapBlockSz = 0 then
-        let _ = scsiTestUnitReady ()
-        let _ = scsiTestUnitReady ()
-        let capBuf = pageAlloc ()
-        if capBuf <> 0 then
-            memzero capBuf 4096
-            let _ = scsiReadCapacity capBuf
-            putS "[HV] SCSI: "
-            putd scsiCapBlocks
-            putS " x "
-            putd scsiCapBlockSz
-            putS "B\n"
-
-    if scsiCapBlockSz = 0 then
-        putS "[HV] No SCSI disk\n"
+    // --- Load Linux bzImage from virtio-blk disk ---
+    // Kernel is at raw sector offset 2048 on the blk disk
+    if vblkFound = 0 then
+        putS "[HV] No virtio-blk\n"
     else
 
-    // Kernel is at raw sector offset 2048 on the SCSI disk
     let hdrBuf = pageAlloc ()
     if hdrBuf = 0 then () else
     memzero hdrBuf 4096
 
-    putS "[HV] Reading bzImage header...\n"
-    // Read first 4 sectors (2KB) with retry
-    let mutable hdrOk = 0
-    let mutable attempt = 0
-    while hdrOk = 0 && attempt < 3 do
-        hdrOk <- 1
-        let mutable hs = 0
-        while hs < 4 && hdrOk = 1 do
-            let rc = scsiRead (2048 + hs) (hdrBuf + hs * 512) scsiCapBlockSz
-            if rc <> 1 then hdrOk <- 0
-            hs <- hs + 1
-        if hdrOk = 0 then
-            let _ = scsiTestUnitReady ()
-            attempt <- attempt + 1
-        else attempt <- 3  // exit
-    if hdrOk <> 1 then
-        putS "[HV] SCSI read failed\n"
+    // Load raw kernel binary from blk disk sector 2048
+    // For tiny kernel: just 1 sector. For bzImage: parse header first.
+    let kernelBase = 0x100200  // startup_64 offset for raw kernel
+    putS "[HV] Loading kernel...\n"
+    let rc = virtioBlkRead 2048 hdrBuf
+    if rc <> 1 then
+        putS "[HV] Blk read failed\n"
     else
-
-    // Parse setup header
-    let setupSects = ptrRead8 (hdrBuf + 0x1F1)
-    let sysSize = ptrRead32 (hdrBuf + 0x1F4)  // in 16-byte paragraphs
-    let headerMagic = ptrRead32 (hdrBuf + 0x202)
-    let bootProto = ptrRead16 (hdrBuf + 0x206)
-    let loadFlags = ptrRead8 (hdrBuf + 0x211)
-    putS "[HV] setup="
-    putd setupSects
-    putS " sys="
-    putx32 sysSize
-    putS " magic="
-    putx32 headerMagic
-    putS " proto="
-    putx16 bootProto
-    nl ()
-
-    // Verify magic "HdrS" = 0x53726448
-    if headerMagic <> 0x53726448 then
-        putS "[HV] Bad bzImage magic\n"
-    else
-
-    // Kernel starts at (setupSects + 1) * 512 bytes into the file
-    // On disk: sector 2048 + (setupSects + 1) = sector for kernel start
-    let kernelDiskSector = 2048 + setupSects + 1
-    let kernelBytes = sysSize * 16
-    // Load full kernel
-    let kernelSectors = (kernelBytes + 511) / 512
-    putS "[HV] Kernel: sector="
-    putd kernelDiskSector
-    putS " size="
-    putd kernelBytes
-    putS " ("
-    putd kernelSectors
-    putS " sectors)\n"
-
-    // Read kernel to physical 0x100000 (1MB) — standard Linux load address
-    // Read in 32KB chunks (64 sectors) for speed
-    let kernelBase = 0x100000
-    let mutable sect = 0
-    let mutable readOk = 1
-    let chunkSectors = 8  // 4KB per SCSI command (1 page)
-    while sect < kernelSectors && readOk = 1 do
-        let dst = kernelBase + sect * 512
-        let remaining = kernelSectors - sect
-        let toRead = if remaining < chunkSectors then remaining else chunkSectors
-        let rc = scsiReadMulti (kernelDiskSector + sect) dst scsiCapBlockSz toRead
-        if rc <> 1 then readOk <- 0
-        sect <- sect + toRead
-        if sect &&& 0x7FF = 0 then  // progress every 1MB
-            putS "."
-
-    if readOk <> 1 then
-        putS "\n[HV] Kernel read failed at sector "
-        putd sect
-        nl ()
-    else
-    putS "\n[HV] Kernel loaded "
-    putd kernelSectors
-    putS " sectors\n"
-
-    // Verify kernel starts with expected bytes
-    putS "[HV] @100000: "
+    // Copy to kernel base
+    let mutable bi = 0
+    while bi < 512 do
+        ptrWrite8 (kernelBase + bi) (ptrRead8 (hdrBuf + bi))
+        bi <- bi + 1
+    putS "[HV] @100200: "
     let mutable hi = 0
     while hi < 16 do
         putx8 (ptrRead8 (kernelBase + hi))
@@ -806,6 +725,10 @@ let hvTestHlt () =
         hi <- hi + 1
     nl ()
 
+    // --- For tiny kernel, skip boot params. Just set entry point. ---
+    let guestRipDirect = kernelBase
+
+    // --- (boot params code kept for future bzImage loading) ---
     // --- Set up boot params (zero page) at 0x10000 ---
     let bootParams = 0x10000
     memzero bootParams 4096
@@ -820,7 +743,7 @@ let hvTestHlt () =
     ptrWrite8 (bootParams + 0x210) 0xFF
 
     // Set loadflags: LOADED_HIGH | CAN_USE_HEAP | KEEP_SEGMENTS
-    ptrWrite8 (bootParams + 0x211) ((loadFlags ||| 1) ||| 0x80)
+    ptrWrite8 (bootParams + 0x211) 0x81  // LOADED_HIGH | CAN_USE_HEAP
 
     // Command line at 0x20000
     let cmdLine = 0x20000
@@ -905,7 +828,7 @@ let hvTestHlt () =
     ptrWrite8 (trampoline + tp) 0xFF
     ptrWrite8 (trampoline + tp + 1) 0xE0
 
-    let guestRip = trampoline
+    let guestRip = guestRipDirect  // Use tiny kernel entry directly
     let guestRsp = guestStack + 16 * 4096
 
     putS "[HV] Linux entry="
