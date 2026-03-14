@@ -1557,6 +1557,16 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                         SA.Instr(X64.push Reg.R14)
                         SA.Instr(X64.push Reg.R15)
                         loadAddr
+                        SA.Instr(X64.push Reg.RAX)
+                        SA.Instr(movabsLoadRax 0xE00L)
+                        SA.Instr(movRegMemDisp8 Reg.RCX Reg.RAX 8y)
+                        SA.Instr(movRegMemDisp8 Reg.RDX Reg.RAX 16y)
+                        SA.Instr(movRegMemDisp8 Reg.RSI Reg.RAX 48y)
+                        SA.Instr(movRegMemDisp8 Reg.RDI Reg.RAX 56y)
+                        SA.Instr(movRegMemDisp32 Reg.R8 Reg.RAX 64)
+                        SA.Instr(movRegMemDisp32 Reg.R9 Reg.RAX 72)
+                        // Skip R10/R11 — KVM nested SVM uses them during VMRUN emulation
+                        SA.Instr(X64.pop Reg.RAX)
                         // --- VMRUN ---
                         SA.Instr(vmrun())
                         // --- #VMEXIT: save guest GPRs ---

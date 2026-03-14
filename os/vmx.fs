@@ -659,9 +659,16 @@ let svmRunLoop (vmcbAddr: int) (maxExits: int) =
         cpuStgi ()
         stop <- svmHandleExit vmcbAddr
         count <- count + 1
-    putS "[HV] Stopped after "
-    putd count
-    putS " exits\n"
+    if count >= maxExits then
+        putS "[HV] Hit max exits="
+        putd maxExits
+        putS " last_exit="
+        putx32 (ptrRead64 (vmcbAddr + VMCB_EXITCODE))
+        nl ()
+    else
+        putS "[HV] Stopped after "
+        putd count
+        putS " exits\n"
 
 // ============================================================================
 // Configure and run guest
@@ -888,7 +895,7 @@ let hvTestHlt () =
         ptrWrite64 (v + VMCB_IDTR + 8) 0
 
         putS "[HV] SVM guest starting...\n"
-        svmRunLoop svmVmcb 100
+        svmRunLoop svmVmcb 10000
 
         putS "[HV] Total exits="
         putd hvExitCount
