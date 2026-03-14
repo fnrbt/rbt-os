@@ -616,22 +616,22 @@ let svmHandleExit (v: int) : int =
     elif exitCode = SVM_EXIT_MSR then
         // MSR access — exitinfo1: 0=RDMSR, 1=WRMSR
         let info1 = ptrRead64 (v + VMCB_EXITINFO1)
-        let msrNum = ptrRead64 (v + 0x548)  // RCX in save area (MSR number)
-        // Actually RCX is at VMCB offset 0x548? No — let me check.
-        // VMCB save area: RCX is NOT directly saved by VMRUN for all regs.
-        // Only RAX, RSP, RIP, RFLAGS are in the standard VMCB save area.
-        // Other regs (RCX, RDX, RBX, etc.) are NOT saved by VMRUN on AMD.
-        // They must be saved/restored manually if needed.
-        // For RDMSR/WRMSR, the MSR number is in ECX — but ECX is a guest register
-        // that's clobbered by VMRUN. We'd need to read it from the VMCB.
-        // Actually, looking at AMD manual: VMCB save area offset 0x548 = RCX.
-        // Wait — 0x548 is listed as CR4 in some sources. Let me use the constants.
-        // RCX is NOT in the standard save area — VMRUN only auto-saves RAX.
-        // For MSR exit handling, KVM saves all GPRs before VMRUN. We don't do that yet.
-        // For now, just advance RIP and return 0 to guest.
-        let nrip = ptrRead64 (v + VMCB_NRIP)
-        if nrip <> 0 then ptrWrite64 (v + VMCB_RIP) nrip
-        else ptrWrite64 (v + VMCB_RIP) (ptrRead64 (v + VMCB_RIP) + 2)
+        let msrNum = hvGetGuestReg v 1  // RCX (index 1) = MSR number
+
+        if info1 = 0 then
+            // RDMSR: pass through to host, return in EDX:EAX
+            let msrVal = cpuReadMsr msrNum
+            ptrWrite64 (v + VMCB_RAX) (msrVal &&& 0xFFFFFFFF)  // EAX = low 32
+            hvSetGuestReg v 2 ((msrVal >>> 32) &&& 0xFFFFFFFF)  // EDX = high 32
+        else
+            // WRMSR: get value from EDX:EAX, write to host MSR
+            let eax = ptrRead64 (v + VMCB_RAX) &&& 0xFFFFFFFF
+            let edx = hvGetGuestReg v 2 &&& 0xFFFFFFFF
+            let msrVal = (edx <<< 32) ||| eax
+            cpuWriteMsr msrNum msrVal
+
+        // RDMSR/WRMSR are 2 bytes (0F 32 / 0F 30)
+        ptrWrite64 (v + VMCB_RIP) (ptrRead64 (v + VMCB_RIP) + 2)
         0
 
     elif exitCode = SVM_EXIT_VMMCALL then
@@ -639,9 +639,21 @@ let svmHandleExit (v: int) : int =
         ptrWrite64 (v + VMCB_RIP) (ptrRead64 (v + VMCB_RIP) + 3)
         0
 
+    elif exitCode >= 0x40 && exitCode <= 0x5F then
+        // Exception intercept (0x40 + vector)
+        let vec = exitCode - 0x40
+        putS "[HV] Exception #"
+        putd vec
+        putS " @"
+        putx32 (ptrRead64 (v + VMCB_RIP))
+        nl ()
+        1  // stop on exception
+
     else
         putS "[HV] Unhandled exit="
         putx32 exitCode
+        putS " @"
+        putx32 (ptrRead64 (v + VMCB_RIP))
         nl ()
         1  // stop
 
@@ -682,51 +694,229 @@ let hvTestHlt () =
         putS "[HV] Not enabled\n"
     else
 
-    // Build guest code: CPUID, serial output, VMMCALL, HLT
-    let guestCode = pageAlloc ()
-    if guestCode = 0 then () else
-    memzero guestCode 4096
-    let mutable pc = 0
+    // --- Load Linux bzImage from SCSI disk ---
+    // Initialize SCSI block size if not already done
+    if scsiCapBlockSz = 0 then
+        let _ = scsiTestUnitReady ()
+        let _ = scsiTestUnitReady ()
+        let capBuf = pageAlloc ()
+        if capBuf <> 0 then
+            memzero capBuf 4096
+            let _ = scsiReadCapacity capBuf
+            putS "[HV] SCSI: "
+            putd scsiCapBlocks
+            putS " x "
+            putd scsiCapBlockSz
+            putS "B\n"
 
-    // Helper: emit OUT DX, AL with DX=0x3F8 for a character
-    let emitSerialChar (ch: int) =
-        // MOV DX, 0x3F8 (66 BA F8 03)
-        ptrWrite8 (guestCode + pc) 0x66; ptrWrite8 (guestCode + pc + 1) 0xBA
-        ptrWrite8 (guestCode + pc + 2) 0xF8; ptrWrite8 (guestCode + pc + 3) 0x03
-        pc <- pc + 4
-        // MOV AL, ch (B0 ch)
-        ptrWrite8 (guestCode + pc) 0xB0; ptrWrite8 (guestCode + pc + 1) ch
-        pc <- pc + 2
-        // OUT DX, AL (EE)
-        ptrWrite8 (guestCode + pc) 0xEE; pc <- pc + 1
+    if scsiCapBlockSz = 0 then
+        putS "[HV] No SCSI disk\n"
+    else
 
-    // 1. Serial output: "VM OK\n"
-    let okMsg = [| 86; 77; 32; 79; 75; 10 |]  // "VM OK\n"
-    let mutable mi = 0
-    while mi < 6 do
-        emitSerialChar okMsg.[mi]
-        mi <- mi + 1
+    // Kernel is at raw sector offset 2048 on the SCSI disk
+    let hdrBuf = pageAlloc ()
+    if hdrBuf = 0 then () else
+    memzero hdrBuf 4096
 
-    // 3. VMMCALL (0F 01 D9)
-    ptrWrite8 (guestCode + pc) 0x0F; ptrWrite8 (guestCode + pc + 1) 0x01
-    ptrWrite8 (guestCode + pc + 2) 0xD9; pc <- pc + 3
+    putS "[HV] Reading bzImage header...\n"
+    // Read first 4 sectors (2KB) with retry
+    let mutable hdrOk = 0
+    let mutable attempt = 0
+    while hdrOk = 0 && attempt < 3 do
+        hdrOk <- 1
+        let mutable hs = 0
+        while hs < 4 && hdrOk = 1 do
+            let rc = scsiRead (2048 + hs) (hdrBuf + hs * 512) scsiCapBlockSz
+            if rc <> 1 then hdrOk <- 0
+            hs <- hs + 1
+        if hdrOk = 0 then
+            let _ = scsiTestUnitReady ()
+            attempt <- attempt + 1
+        else attempt <- 3  // exit
+    if hdrOk <> 1 then
+        putS "[HV] SCSI read failed\n"
+    else
 
-    // 4. Serial output: "OK\n" (after VMMCALL return)
-    let ok2 = [| 79; 75; 10 |]  // "OK\n"
-    let mutable mi2 = 0
-    while mi2 < 3 do
-        emitSerialChar ok2.[mi2]
-        mi2 <- mi2 + 1
+    // Parse setup header
+    let setupSects = ptrRead8 (hdrBuf + 0x1F1)
+    let sysSize = ptrRead32 (hdrBuf + 0x1F4)  // in 16-byte paragraphs
+    let headerMagic = ptrRead32 (hdrBuf + 0x202)
+    let bootProto = ptrRead16 (hdrBuf + 0x206)
+    let loadFlags = ptrRead8 (hdrBuf + 0x211)
+    putS "[HV] setup="
+    putd setupSects
+    putS " sys="
+    putx32 sysSize
+    putS " magic="
+    putx32 headerMagic
+    putS " proto="
+    putx16 bootProto
+    nl ()
 
-    // 5. HLT
-    ptrWrite8 (guestCode + pc) 0xF4
+    // Verify magic "HdrS" = 0x53726448
+    if headerMagic <> 0x53726448 then
+        putS "[HV] Bad bzImage magic\n"
+    else
 
-    // Allocate guest stack
-    let guestStack = pageAllocContiguous 4
+    // Kernel starts at (setupSects + 1) * 512 bytes into the file
+    // On disk: sector 2048 + (setupSects + 1) = sector for kernel start
+    let kernelDiskSector = 2048 + setupSects + 1
+    let kernelBytes = sysSize * 16
+    // Load full kernel
+    let kernelSectors = (kernelBytes + 511) / 512
+    putS "[HV] Kernel: sector="
+    putd kernelDiskSector
+    putS " size="
+    putd kernelBytes
+    putS " ("
+    putd kernelSectors
+    putS " sectors)\n"
+
+    // Read kernel to physical 0x100000 (1MB) — standard Linux load address
+    // Read in 32KB chunks (64 sectors) for speed
+    let kernelBase = 0x100000
+    let mutable sect = 0
+    let mutable readOk = 1
+    let chunkSectors = 8  // 4KB per SCSI command (1 page)
+    while sect < kernelSectors && readOk = 1 do
+        let dst = kernelBase + sect * 512
+        let remaining = kernelSectors - sect
+        let toRead = if remaining < chunkSectors then remaining else chunkSectors
+        let rc = scsiReadMulti (kernelDiskSector + sect) dst scsiCapBlockSz toRead
+        if rc <> 1 then readOk <- 0
+        sect <- sect + toRead
+        if sect &&& 0x7FF = 0 then  // progress every 1MB
+            putS "."
+
+    if readOk <> 1 then
+        putS "\n[HV] Kernel read failed at sector "
+        putd sect
+        nl ()
+    else
+    putS "\n[HV] Kernel loaded "
+    putd kernelSectors
+    putS " sectors\n"
+
+    // Verify kernel starts with expected bytes
+    putS "[HV] @100000: "
+    let mutable hi = 0
+    while hi < 16 do
+        putx8 (ptrRead8 (kernelBase + hi))
+        putc 32
+        hi <- hi + 1
+    nl ()
+
+    // --- Set up boot params (zero page) at 0x10000 ---
+    let bootParams = 0x10000
+    memzero bootParams 4096
+
+    // Copy setup header from bzImage to boot_params (offsets 0x1F1-0x290)
+    let mutable si = 0x1F1
+    while si < 0x290 do
+        ptrWrite8 (bootParams + si) (ptrRead8 (hdrBuf + si))
+        si <- si + 1
+
+    // Set type_of_loader (required, must be non-zero)
+    ptrWrite8 (bootParams + 0x210) 0xFF
+
+    // Set loadflags: LOADED_HIGH | CAN_USE_HEAP | KEEP_SEGMENTS
+    ptrWrite8 (bootParams + 0x211) ((loadFlags ||| 1) ||| 0x80)
+
+    // Command line at 0x20000
+    let cmdLine = 0x20000
+    let cmdStr = [| 99;111;110;115;111;108;101;61;116;116;121;83;48;32;101;97;114;108;121;112;114;105;110;116;107;61;115;101;114;105;97;108;0 |]
+    // "console=ttyS0 earlyprintk=serial\0"
+    let mutable ci = 0
+    while ci < 33 do
+        ptrWrite8 (cmdLine + ci) cmdStr.[ci]
+        ci <- ci + 1
+    ptrWrite32 (bootParams + 0x228) cmdLine
+
+    // E820 memory map — simple: 0-640KB usable, 1MB-256MB usable
+    let e820Base = bootParams + 0x2D0
+    // Entry 0: 0 - 0x9FC00 (639KB) type 1 (usable)
+    ptrWrite64 e820Base 0                    // base
+    ptrWrite64 (e820Base + 8) 0x9FC00        // size
+    ptrWrite32 (e820Base + 16) 1             // type = usable
+    // Entry 1: 0x100000 - 0x10000000 (255MB) type 1 (usable)
+    ptrWrite64 (e820Base + 20) 0x100000
+    ptrWrite64 (e820Base + 28) (0x10000000 - 0x100000)
+    ptrWrite32 (e820Base + 36) 1
+    ptrWrite8 (bootParams + 0x1E8) 2        // e820_entries = 2
+
+    // Heap end pointer
+    ptrWrite16 (bootParams + 0x224) 0xDE00
+
+    // --- Guest page tables (identity-mapped 4GB) ---
+    // PML4 → PDPT → PD (2MB pages)
+    let guestPml4 = pageAlloc ()
+    let guestPdpt = pageAlloc ()
+    if guestPml4 = 0 || guestPdpt = 0 then
+        putS "[HV] Guest PT alloc fail\n"
+    else
+    memzero guestPml4 4096
+    memzero guestPdpt 4096
+    // PML4[0] → PDPT
+    ptrWrite64 guestPml4 (guestPdpt ||| 3)  // present + writable
+    // 4 PDPT entries → 4 PDs for 4GB
+    let mutable gi = 0
+    while gi < 4 do
+        let guestPd = pageAlloc ()
+        if guestPd <> 0 then
+            memzero guestPd 4096
+            ptrWrite64 (guestPdpt + gi * 8) (guestPd ||| 3)
+            let mutable pdi = 0
+            while pdi < 512 do
+                let phys = (gi * 512 + pdi) * 0x200000
+                ptrWrite64 (guestPd + pdi * 8) (phys ||| 0x83)  // present + writable + large
+                pdi <- pdi + 1
+        gi <- gi + 1
+
+    // Guest GDT (null, code64, data)
+    let guestGdtAddr = pageAlloc ()
+    if guestGdtAddr <> 0 then
+        memzero guestGdtAddr 4096
+        ptrWrite32 (guestGdtAddr + 8) 0
+        ptrWrite32 (guestGdtAddr + 12) 0x00209A00  // code64
+        ptrWrite32 (guestGdtAddr + 16) 0
+        ptrWrite32 (guestGdtAddr + 20) 0x00CF9200  // data32 (4GB, ring 0)
+
+    // Guest stack
+    let guestStack = pageAllocContiguous 16  // 64KB stack
     if guestStack = 0 then () else
 
-    let guestRip = guestCode
-    let guestRsp = guestStack + 4 * 4096
+    // Build a trampoline: MOV RSI, bootParams; JMP kernel_entry
+    let trampoline = pageAlloc ()
+    if trampoline = 0 then () else
+    memzero trampoline 4096
+    let mutable tp = 0
+    // MOV RSI, imm64 (48 BE + 8 bytes)
+    ptrWrite8 (trampoline + tp) 0x48
+    ptrWrite8 (trampoline + tp + 1) 0xBE
+    ptrWrite64 (trampoline + tp + 2) bootParams
+    tp <- tp + 10
+    // MOV RAX, imm64 (48 B8 + 8 bytes) — kernel entry
+    let kernelEntry = kernelBase + 0x200
+    ptrWrite8 (trampoline + tp) 0x48
+    ptrWrite8 (trampoline + tp + 1) 0xB8
+    ptrWrite64 (trampoline + tp + 2) kernelEntry
+    tp <- tp + 10
+    // JMP RAX (FF E0)
+    ptrWrite8 (trampoline + tp) 0xFF
+    ptrWrite8 (trampoline + tp + 1) 0xE0
+
+    let guestRip = trampoline
+    let guestRsp = guestStack + 16 * 4096
+
+    putS "[HV] Linux entry="
+    putx32 guestRip
+    putS " rsp="
+    putx32 guestRsp
+    putS " cr3="
+    putx32 guestPml4
+    putS " bp="
+    putx32 bootParams
+    nl ()
 
     if hvType = 1 then
         // --- Intel VMX guest setup ---
@@ -844,8 +1034,8 @@ let hvTestHlt () =
         // --- AMD SVM guest setup ---
         let v = svmVmcb
 
-        // Intercepts: HLT, CPUID, VMRUN
-        ptrWrite32 (v + VMCB_MISC1_INTERCEPTS) (SVM_INTERCEPT_HLT ||| SVM_INTERCEPT_CPUID ||| SVM_INTERCEPT_IOIO)
+        // Intercepts: HLT, CPUID, MSR, VMRUN, VMMCALL
+        ptrWrite32 (v + VMCB_MISC1_INTERCEPTS) (SVM_INTERCEPT_HLT ||| SVM_INTERCEPT_CPUID ||| SVM_INTERCEPT_MSR)
         ptrWrite32 (v + VMCB_MISC2_INTERCEPTS) (SVM_INTERCEPT_VMRUN ||| SVM_INTERCEPT_VMMCALL)
 
         // ASID (must be non-zero) + flush TLB on every VMRUN
@@ -869,11 +1059,11 @@ let hvTestHlt () =
         // Event injection: none (clear field)
         ptrWrite64 (v + 0x0A8) 0
 
-        // Guest state: clone host — ensure EFER.SVME set
+        // Guest state: 64-bit long mode with guest page tables
         let hostEfer = cpuReadMsr IA32_EFER ||| (1 <<< 12)
         ptrWrite64 (v + VMCB_EFER) hostEfer
         ptrWrite64 (v + VMCB_CR0) (cpuReadCr0 ())
-        ptrWrite64 (v + VMCB_CR3) (cpuReadCr3 ())
+        ptrWrite64 (v + VMCB_CR3) guestPml4  // guest's own page tables
         ptrWrite64 (v + VMCB_CR4) (cpuReadCr4 ())
         ptrWrite64 (v + VMCB_DR7) 0x400
         ptrWrite64 (v + VMCB_DR6) 0
@@ -882,6 +1072,11 @@ let hvTestHlt () =
         ptrWrite64 (v + VMCB_RSP) guestRsp
         ptrWrite64 (v + VMCB_RFLAGS) 2
         ptrWrite64 (v + VMCB_RAX) 0
+
+        // Linux boot protocol: RSI = pointer to boot_params
+        // RSI is saved at hvGuestRegs offset 48 (idx 6)
+        if hvGuestRegs <> 0 then
+            ptrWrite64 (hvGuestRegs + 48) bootParams
 
         // CS: 64-bit code (L=1, D=0, P=1, DPL=0, S=1, type=0xB=code+read+accessed)
         svmSetSeg VMCB_CS 0x08 0x029B 0xFFFFFFFF 0
@@ -895,24 +1090,14 @@ let hvTestHlt () =
         svmSetSeg VMCB_TR 0 0x008B 0xFFFF 0
         // LDTR
         svmSetSeg VMCB_LDTR 0 0x0082 0xFFFF 0
-        // Guest GDT
-        let guestGdt = pageAlloc ()
-        if guestGdt <> 0 then
-            memzero guestGdt 4096
-            // Entry 1 (0x08): 64-bit code — high32=0x00209A00, low32=0
-            ptrWrite32 (guestGdt + 8) 0
-            ptrWrite32 (guestGdt + 12) 0x00209A00
-            // Entry 2 (0x10): data — high32=0x00009200, low32=0
-            ptrWrite32 (guestGdt + 16) 0
-            ptrWrite32 (guestGdt + 20) 0x00009200
-        // VMCB GDTR: selector(2)+attrib(2)+limit(4)+base(8)
+        // VMCB GDTR: use guest GDT allocated earlier
         ptrWrite32 (v + VMCB_GDTR + 4) 23
-        ptrWrite64 (v + VMCB_GDTR + 8) (if guestGdt <> 0 then guestGdt else 0)
+        ptrWrite64 (v + VMCB_GDTR + 8) guestGdtAddr
         ptrWrite32 (v + VMCB_IDTR + 4) 0
         ptrWrite64 (v + VMCB_IDTR + 8) 0
 
-        putS "[HV] SVM guest starting...\n"
-        svmRunLoop svmVmcb 10000
+        putS "[HV] Launching Linux...\n"
+        svmRunLoop svmVmcb 1000000
 
         putS "[HV] Total exits="
         putd hvExitCount

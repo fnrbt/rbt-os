@@ -272,6 +272,23 @@ let scsiRead (lba: int) (dataBuf: int) (blockSize: int) =
     ptrWrite8 (cdb + 8) 1                       // transfer length low = 1 block
     vscsiSubmit dataBuf blockSize
 
+// READ(10) multiple sectors — read `count` blocks starting at `lba`
+let scsiReadMulti (lba: int) (dataBuf: int) (blockSize: int) (count: int) =
+    vscsiSetupReqHdr ()
+    let cdb = vscsiReqBuf + 19
+    let mutable i = 0
+    while i < 32 do
+        ptrWrite8 (cdb + i) 0
+        i <- i + 1
+    ptrWrite8 cdb 0x28
+    ptrWrite8 (cdb + 2) ((lba >>> 24) &&& 0xFF)
+    ptrWrite8 (cdb + 3) ((lba >>> 16) &&& 0xFF)
+    ptrWrite8 (cdb + 4) ((lba >>> 8) &&& 0xFF)
+    ptrWrite8 (cdb + 5) (lba &&& 0xFF)
+    ptrWrite8 (cdb + 7) ((count >>> 8) &&& 0xFF)
+    ptrWrite8 (cdb + 8) (count &&& 0xFF)
+    vscsiSubmit dataBuf (blockSize * count)
+
 // WRITE(10) (opcode 0x2A) — write one sector
 let scsiWrite (lba: int) (dataBuf: int) (blockSize: int) =
     vscsiSetupReqHdr ()
