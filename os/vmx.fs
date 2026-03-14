@@ -11,6 +11,13 @@ let mutable hvType = 0
 let mutable hvEnabled = 0
 let mutable hvExitCount = 0
 
+// Guest GPR save area — VMRUN only saves RAX to VMCB, other regs must be saved manually
+// Layout: 16 × 8 bytes = 128 bytes: RAX,RCX,RDX,RBX,RSP,RBP,RSI,RDI,R8..R15
+// Our VMRUN codegen saves host callee-saved regs and restores them after.
+// But guest RCX,RDX,RSI,RDI,R8-R11 (caller-saved) are clobbered.
+// We save them HERE before VMRUN restores host regs, so exit handlers can read them.
+let mutable hvGuestRegs = 0  // pointer to 128-byte save area
+
 // ============================================================================
 // VMCS field encodings (Intel VMX)
 // ============================================================================
@@ -470,6 +477,14 @@ let hvInit () =
 
     if hvEnabled = 1 then
         nptInit ()
+        // Allocate guest GPR save area and store pointer at phys 0xE00
+        hvGuestRegs <- pageAlloc ()
+        if hvGuestRegs <> 0 then
+            memzero hvGuestRegs 4096
+            ptrWrite64 0xE00 hvGuestRegs
+            putS "[HV] Guest regs @"
+            putx32 hvGuestRegs
+            nl ()
         // Allocate MMIO log
         let logPages = (mmioLogSize * 32 + 4095) / 4096
         mmioLogBuf <- pageAllocContiguous logPages
@@ -488,7 +503,168 @@ let svmSetSeg (segOff: int) (sel: int) (attrib: int) (limit: int) (baseAddr: int
     ptrWrite64 (svmVmcb + segOff + 8) baseAddr
 
 // ============================================================================
-// Configure and run a minimal HLT guest (test)
+// SVM VM-exit loop
+// ============================================================================
+
+// Read/write guest GPR by index (0=RAX from VMCB, 1=RCX..15=R15 from save area)
+let hvGetGuestReg (v: int) (idx: int) : int =
+    if idx = 0 then ptrRead64 (v + VMCB_RAX)
+    else ptrRead64 (hvGuestRegs + idx * 8)
+
+let hvSetGuestReg (v: int) (idx: int) (value: int) =
+    if idx = 0 then ptrWrite64 (v + VMCB_RAX) value
+    else ptrWrite64 (hvGuestRegs + idx * 8) value
+
+let svmHandleExit (v: int) : int =
+    let exitCode = ptrRead64 (v + VMCB_EXITCODE)
+    hvExitCount <- hvExitCount + 1
+
+    if exitCode = SVM_EXIT_HLT then
+        putS "[HV] Guest HLT\n"
+        1  // stop
+
+    elif exitCode = SVM_EXIT_CPUID then
+        // Pass through host CPUID — zero results for now
+        // Guest RAX = leaf, RCX = subleaf
+        ptrWrite64 (v + VMCB_RAX) 0                 // EAX result
+        hvSetGuestReg v 3 0                          // EBX result (idx 3 = RBX)
+        hvSetGuestReg v 1 0                          // ECX result (idx 1 = RCX)
+        hvSetGuestReg v 2 0                          // EDX result (idx 2 = RDX)
+        // Advance RIP
+        let nrip = ptrRead64 (v + VMCB_NRIP)
+        if nrip <> 0 then ptrWrite64 (v + VMCB_RIP) nrip
+        else ptrWrite64 (v + VMCB_RIP) (ptrRead64 (v + VMCB_RIP) + 2)
+        0
+
+    elif exitCode = SVM_EXIT_IOIO then
+        // I/O intercept — exitinfo1 has port/direction/size info
+        let info1 = ptrRead64 (v + VMCB_EXITINFO1)
+        let isIn = (info1 >>> 0) &&& 1     // bit 0: 1=IN, 0=OUT
+        let port = (info1 >>> 16) &&& 0xFFFF
+        let sz = if info1 &&& (1 <<< 4) <> 0 then 1
+                 elif info1 &&& (1 <<< 5) <> 0 then 2
+                 else 4
+        let guestRax = ptrRead64 (v + VMCB_RAX)
+
+        if isIn = 0 then
+            // OUT — guest writing to port
+            if port = 0x3F8 then
+                // COM1 serial — forward to host serial
+                putc (guestRax &&& 0xFF)
+            // else: silently drop other port writes
+        else
+            // IN — guest reading from port
+            if port = 0x3F8 then
+                ptrWrite64 (v + VMCB_RAX) 0  // no data available
+            elif port = 0x3FD then
+                // Line status register: transmitter empty + THR empty
+                ptrWrite64 (v + VMCB_RAX) 0x60
+            else
+                ptrWrite64 (v + VMCB_RAX) 0xFF  // default: all bits set
+
+        // Advance RIP
+        let nrip = ptrRead64 (v + VMCB_NRIP)
+        if nrip <> 0 then
+            ptrWrite64 (v + VMCB_RIP) nrip
+        else
+            // Estimate instruction length (IN/OUT are 1-2 bytes)
+            ptrWrite64 (v + VMCB_RIP) (ptrRead64 (v + VMCB_RIP) + 2)
+        0  // continue
+
+    elif exitCode = SVM_EXIT_NPF then
+        let gpa = ptrRead64 (v + VMCB_EXITINFO2)
+        let errCode = ptrRead64 (v + VMCB_EXITINFO1)
+        let guestRip = ptrRead64 (v + VMCB_RIP)
+        let isWrite = (errCode >>> 1) &&& 1
+
+        // Decode instruction at guest RIP
+        let decoded = hvDecodeInsn guestRip
+        if decoded = -1 then
+            putS "[HV] NPF decode fail @"
+            putx32 guestRip
+            putS " gpa="
+            putx32 gpa
+            nl ()
+            1  // stop
+        else
+        let regIdx  = decoded &&& 0xFF
+        let accSize = (decoded >>> 8) &&& 0xFF
+        let iLen    = (decoded >>> 24) &&& 0xFF
+
+        if isWrite = 1 then
+            // Get value from guest register (look up in VMCB save area)
+            // Register mapping: 0=RAX is at VMCB_RAX, others need offset table
+            let value =
+                if regIdx = 0 then ptrRead64 (v + VMCB_RAX)
+                else 0  // TODO: map other regs
+            mmioLogEntry gpa value accSize 1 guestRip
+            if accSize = 1 then ptrWrite8 gpa value
+            elif accSize = 2 then ptrWrite16 gpa value
+            elif accSize = 4 then ptrWrite32 gpa value
+            else ptrWrite64 gpa value
+        else
+            let value =
+                if accSize = 1 then ptrRead8 gpa
+                elif accSize = 2 then ptrRead16 gpa
+                elif accSize = 4 then ptrRead32 gpa
+                else ptrRead64 gpa
+            mmioLogEntry gpa value accSize 0 guestRip
+            if regIdx = 0 then ptrWrite64 (v + VMCB_RAX) value
+            // TODO: write to other guest regs
+
+        ptrWrite64 (v + VMCB_RIP) (guestRip + iLen)
+        0  // continue
+
+    elif exitCode = SVM_EXIT_MSR then
+        // MSR access — exitinfo1: 0=RDMSR, 1=WRMSR
+        let info1 = ptrRead64 (v + VMCB_EXITINFO1)
+        let msrNum = ptrRead64 (v + 0x548)  // RCX in save area (MSR number)
+        // Actually RCX is at VMCB offset 0x548? No — let me check.
+        // VMCB save area: RCX is NOT directly saved by VMRUN for all regs.
+        // Only RAX, RSP, RIP, RFLAGS are in the standard VMCB save area.
+        // Other regs (RCX, RDX, RBX, etc.) are NOT saved by VMRUN on AMD.
+        // They must be saved/restored manually if needed.
+        // For RDMSR/WRMSR, the MSR number is in ECX — but ECX is a guest register
+        // that's clobbered by VMRUN. We'd need to read it from the VMCB.
+        // Actually, looking at AMD manual: VMCB save area offset 0x548 = RCX.
+        // Wait — 0x548 is listed as CR4 in some sources. Let me use the constants.
+        // RCX is NOT in the standard save area — VMRUN only auto-saves RAX.
+        // For MSR exit handling, KVM saves all GPRs before VMRUN. We don't do that yet.
+        // For now, just advance RIP and return 0 to guest.
+        let nrip = ptrRead64 (v + VMCB_NRIP)
+        if nrip <> 0 then ptrWrite64 (v + VMCB_RIP) nrip
+        else ptrWrite64 (v + VMCB_RIP) (ptrRead64 (v + VMCB_RIP) + 2)
+        0
+
+    elif exitCode = SVM_EXIT_VMMCALL then
+        putS "[HV] VMMCALL\n"
+        let nrip = ptrRead64 (v + VMCB_NRIP)
+        if nrip <> 0 then ptrWrite64 (v + VMCB_RIP) nrip
+        else ptrWrite64 (v + VMCB_RIP) (ptrRead64 (v + VMCB_RIP) + 3)
+        0
+
+    else
+        putS "[HV] Unhandled exit="
+        putx32 exitCode
+        nl ()
+        1  // stop
+
+// SVM run loop: VMRUN → handle exit → repeat
+let svmRunLoop (vmcbAddr: int) (maxExits: int) =
+    let mutable stop = 0
+    let mutable count = 0
+    while stop = 0 && count < maxExits do
+        cpuClgi ()
+        cpuVmrun vmcbAddr
+        cpuStgi ()
+        stop <- svmHandleExit vmcbAddr
+        count <- count + 1
+    putS "[HV] Stopped after "
+    putd count
+    putS " exits\n"
+
+// ============================================================================
+// Configure and run guest
 // ============================================================================
 
 let hvTestHlt () =
@@ -496,11 +672,30 @@ let hvTestHlt () =
         putS "[HV] Not enabled\n"
     else
 
-    // Allocate guest code page: just HLT
+    // Build guest code: write to COM1 then HLT
     let guestCode = pageAlloc ()
     if guestCode = 0 then () else
     memzero guestCode 4096
-    ptrWrite8 guestCode 0xF4  // HLT
+    let mutable pc = 0
+    let mutable ci = 0
+    let msgChars = [| 72; 101; 108; 108; 111; 32; 102; 114; 111; 109; 32; 103; 117; 101; 115; 116; 33; 10 |]
+    while ci < 18 do
+        // MOV DX, 0x3F8 (66 BA F8 03)
+        ptrWrite8 (guestCode + pc) 0x66
+        ptrWrite8 (guestCode + pc + 1) 0xBA
+        ptrWrite8 (guestCode + pc + 2) 0xF8
+        ptrWrite8 (guestCode + pc + 3) 0x03
+        pc <- pc + 4
+        // MOV AL, ch (B0 ch)
+        ptrWrite8 (guestCode + pc) 0xB0
+        ptrWrite8 (guestCode + pc + 1) msgChars.[ci]
+        pc <- pc + 2
+        // OUT DX, AL (EE)
+        ptrWrite8 (guestCode + pc) 0xEE
+        pc <- pc + 1
+        ci <- ci + 1
+    // HLT (F4)
+    ptrWrite8 (guestCode + pc) 0xF4
 
     // Allocate guest stack
     let guestStack = pageAllocContiguous 4
@@ -626,7 +821,7 @@ let hvTestHlt () =
         let v = svmVmcb
 
         // Intercepts: HLT, CPUID, VMRUN
-        ptrWrite32 (v + VMCB_MISC1_INTERCEPTS) (SVM_INTERCEPT_HLT ||| SVM_INTERCEPT_CPUID)
+        ptrWrite32 (v + VMCB_MISC1_INTERCEPTS) (SVM_INTERCEPT_HLT ||| SVM_INTERCEPT_CPUID ||| SVM_INTERCEPT_IOIO)
         ptrWrite32 (v + VMCB_MISC2_INTERCEPTS) SVM_INTERCEPT_VMRUN
 
         // ASID (must be non-zero) + flush TLB on every VMRUN
@@ -676,35 +871,6 @@ let hvTestHlt () =
         svmSetSeg VMCB_TR 0 0x008B 0xFFFF 0
         // LDTR
         svmSetSeg VMCB_LDTR 0 0x0082 0xFFFF 0
-        // Debug: dump VMCB state before launch
-        putS "[HV] VMCB asid="
-        putd (ptrRead32 (v + VMCB_GUEST_ASID))
-        putS " np="
-        putx32 (ptrRead64 (v + VMCB_NP_ENABLE))
-        putS " ncr3="
-        putx32 (ptrRead64 (v + VMCB_NCR3))
-        nl ()
-        putS "[HV] gCR0="
-        putx32 (ptrRead64 (v + VMCB_CR0))
-        putS " gCR3="
-        putx32 (ptrRead64 (v + VMCB_CR3))
-        putS " gCR4="
-        putx32 (ptrRead64 (v + VMCB_CR4))
-        putS " gEFER="
-        putx32 (ptrRead64 (v + VMCB_EFER))
-        nl ()
-        putS "[HV] gRIP="
-        putx32 (ptrRead64 (v + VMCB_RIP))
-        putS " gRSP="
-        putx32 (ptrRead64 (v + VMCB_RSP))
-        putS " gCS="
-        putx32 (ptrRead16 (v + VMCB_CS))
-        putS " int1="
-        putx32 (ptrRead32 (v + VMCB_MISC1_INTERCEPTS))
-        putS " int2="
-        putx32 (ptrRead32 (v + VMCB_MISC2_INTERCEPTS))
-        nl ()
-
         // Guest GDT
         let guestGdt = pageAlloc ()
         if guestGdt <> 0 then
@@ -721,60 +887,9 @@ let hvTestHlt () =
         ptrWrite32 (v + VMCB_IDTR + 4) 0
         ptrWrite64 (v + VMCB_IDTR + 8) 0
 
-        // Write a sentinel to exit code before VMRUN to verify it gets modified
-        ptrWrite32 (v + 0x70) 0x12345678
-        ptrWrite32 (v + 0x74) 0
+        putS "[HV] SVM guest starting...\n"
+        svmRunLoop svmVmcb 100
 
-        putS "[HV] iopm="
-        putx32 (ptrRead64 (v + VMCB_IOPM_BASE))
-        putS " msrpm="
-        putx32 (ptrRead64 (v + VMCB_MSRPM_BASE))
+        putS "[HV] Total exits="
+        putd hvExitCount
         nl ()
-        putS "[HV] vmcb="
-        putx32 svmVmcb
-        putS " SVM running HLT guest...\n"
-
-        // CLGI disables interrupts globally (required before VMRUN)
-        cpuClgi ()
-
-        // VMRUN: RAX = physical address of VMCB
-        cpuVmrun svmVmcb
-
-        // Back from #VMEXIT
-        cpuStgi ()
-
-        // Hex dump VMCB control area around exit info (0x60-0x90)
-        putS "[HV] VMCB dump:\n"
-        let mutable di = 0x60
-        while di <= 0x90 do
-            putS "  "
-            putx32 di
-            putS ": "
-            putx32 (ptrRead32 (v + di))
-            putS " "
-            putx32 (ptrRead32 (v + di + 4))
-            nl ()
-            di <- di + 8
-
-        // Read exit info from VMCB
-        let exitCode = ptrRead64 (v + VMCB_EXITCODE)
-        let exitInfo1 = ptrRead64 (v + VMCB_EXITINFO1)
-        let exitInfo2 = ptrRead64 (v + VMCB_EXITINFO2)
-        putS "[HV] Exit="
-        putx32 exitCode
-        if exitCode = SVM_EXIT_HLT then
-            putS " (HLT)\n"
-        elif exitCode = SVM_EXIT_NPF then
-            putS " (NPF gpa="
-            putx32 exitInfo2
-            putS " err="
-            putx32 exitInfo1
-            putS ")\n"
-        elif exitCode = SVM_EXIT_CPUID then
-            putS " (CPUID)\n"
-        else
-            putS " info1="
-            putx32 exitInfo1
-            putS " info2="
-            putx32 exitInfo2
-            nl ()

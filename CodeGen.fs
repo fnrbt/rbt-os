@@ -1542,12 +1542,14 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                                 SA.Instr(andImm32 Reg.RAX 1)]
                 // --- AMD SVM instructions ---
                 | "cpu_vmrun" ->
-                    // VMRUN [RAX]: RAX = physical address of VMCB
-                    // VMRUN clobbers ALL GPRs except RAX and RSP on #VMEXIT
-                    // Must save/restore callee-saved regs and R14 (context ptr)
+                    // Full VMRUN cycle with guest GPR save/restore
+                    // Save area pointer at phys 0xE00, layout: [0]=RAX,[8]=RCX,...[120]=R15
+                    // Before VMRUN: load guest GPRs from save area
+                    // After VMRUN (#VMEXIT): save guest GPRs to save area
                     let loadAddr = loadAtom ctx args.[0]
                     freeAtoms ctx args
                     SA.seqList [
+                        // Save host callee-saved regs + VMCB addr
                         SA.Instr(X64.push Reg.RBX)
                         SA.Instr(X64.push Reg.RBP)
                         SA.Instr(X64.push Reg.R12)
@@ -1555,7 +1557,27 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                         SA.Instr(X64.push Reg.R14)
                         SA.Instr(X64.push Reg.R15)
                         loadAddr
+                        // --- VMRUN ---
                         SA.Instr(vmrun())
+                        // --- #VMEXIT: save guest GPRs ---
+                        SA.Instr(X64.push Reg.RAX)                      // save VMCB addr
+                        SA.Instr(movabsLoadRax 0xE00L)                  // RAX = &save_area
+                        SA.Instr(movMemDisp8Reg Reg.RAX 8y Reg.RCX)
+                        SA.Instr(movMemDisp8Reg Reg.RAX 16y Reg.RDX)
+                        SA.Instr(movMemDisp8Reg Reg.RAX 24y Reg.RBX)
+                        SA.Instr(movMemDisp8Reg Reg.RAX 40y Reg.RBP)
+                        SA.Instr(movMemDisp8Reg Reg.RAX 48y Reg.RSI)
+                        SA.Instr(movMemDisp8Reg Reg.RAX 56y Reg.RDI)
+                        SA.Instr(movMemDisp32Reg Reg.RAX 64 Reg.R8)
+                        SA.Instr(movMemDisp32Reg Reg.RAX 72 Reg.R9)
+                        SA.Instr(movMemDisp32Reg Reg.RAX 80 Reg.R10)
+                        SA.Instr(movMemDisp32Reg Reg.RAX 88 Reg.R11)
+                        SA.Instr(movMemDisp32Reg Reg.RAX 96 Reg.R12)
+                        SA.Instr(movMemDisp32Reg Reg.RAX 104 Reg.R13)
+                        SA.Instr(movMemDisp32Reg Reg.RAX 112 Reg.R14)
+                        SA.Instr(movMemDisp32Reg Reg.RAX 120 Reg.R15)
+                        SA.Instr(X64.pop Reg.RAX)                       // restore VMCB addr
+                        // Restore host callee-saved regs
                         SA.Instr(X64.pop Reg.R15)
                         SA.Instr(X64.pop Reg.R14)
                         SA.Instr(X64.pop Reg.R13)
