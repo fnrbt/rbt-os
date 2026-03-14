@@ -168,7 +168,8 @@ let SVM_INTERCEPT_CPUID  = 1 <<< 18
 let SVM_INTERCEPT_IOIO   = 1 <<< 27
 let SVM_INTERCEPT_MSR    = 1 <<< 28
 // MISC2 at offset 0x10
-let SVM_INTERCEPT_VMRUN  = 1 <<< 0
+let SVM_INTERCEPT_VMRUN   = 1 <<< 0
+let SVM_INTERCEPT_VMMCALL = 1 <<< 1
 
 // MSR numbers
 let IA32_VMX_BASIC         = 0x480
@@ -524,16 +525,13 @@ let svmHandleExit (v: int) : int =
         1  // stop
 
     elif exitCode = SVM_EXIT_CPUID then
-        // Pass through host CPUID — zero results for now
-        // Guest RAX = leaf, RCX = subleaf
-        ptrWrite64 (v + VMCB_RAX) 0                 // EAX result
-        hvSetGuestReg v 3 0                          // EBX result (idx 3 = RBX)
-        hvSetGuestReg v 1 0                          // ECX result (idx 1 = RCX)
-        hvSetGuestReg v 2 0                          // EDX result (idx 2 = RDX)
-        // Advance RIP
-        let nrip = ptrRead64 (v + VMCB_NRIP)
-        if nrip <> 0 then ptrWrite64 (v + VMCB_RIP) nrip
-        else ptrWrite64 (v + VMCB_RIP) (ptrRead64 (v + VMCB_RIP) + 2)
+        // Zero CPUID results for now
+        ptrWrite64 (v + VMCB_RAX) 0
+        hvSetGuestReg v 3 0  // EBX
+        hvSetGuestReg v 1 0  // ECX
+        hvSetGuestReg v 2 0  // EDX
+        // CPUID is 2 bytes (0F A2)
+        ptrWrite64 (v + VMCB_RIP) (ptrRead64 (v + VMCB_RIP) + 2)
         0
 
     elif exitCode = SVM_EXIT_IOIO then
@@ -637,10 +635,8 @@ let svmHandleExit (v: int) : int =
         0
 
     elif exitCode = SVM_EXIT_VMMCALL then
-        putS "[HV] VMMCALL\n"
-        let nrip = ptrRead64 (v + VMCB_NRIP)
-        if nrip <> 0 then ptrWrite64 (v + VMCB_RIP) nrip
-        else ptrWrite64 (v + VMCB_RIP) (ptrRead64 (v + VMCB_RIP) + 3)
+        // VMMCALL is 3 bytes (0F 01 D9)
+        ptrWrite64 (v + VMCB_RIP) (ptrRead64 (v + VMCB_RIP) + 3)
         0
 
     else
@@ -657,6 +653,13 @@ let svmRunLoop (vmcbAddr: int) (maxExits: int) =
         cpuClgi ()
         cpuVmrun vmcbAddr
         cpuStgi ()
+        let exitCode = ptrRead64 (vmcbAddr + VMCB_EXITCODE)
+        if exitCode <> SVM_EXIT_HLT && exitCode <> SVM_EXIT_IOIO then
+            putS "[HV] exit="
+            putx32 exitCode
+            putS " rip="
+            putx32 (ptrRead64 (vmcbAddr + VMCB_RIP))
+            nl ()
         stop <- svmHandleExit vmcbAddr
         count <- count + 1
     if count >= maxExits then
@@ -679,29 +682,43 @@ let hvTestHlt () =
         putS "[HV] Not enabled\n"
     else
 
-    // Build guest code: write to COM1 then HLT
+    // Build guest code: CPUID, serial output, VMMCALL, HLT
     let guestCode = pageAlloc ()
     if guestCode = 0 then () else
     memzero guestCode 4096
     let mutable pc = 0
-    let mutable ci = 0
-    let msgChars = [| 72; 101; 108; 108; 111; 32; 102; 114; 111; 109; 32; 103; 117; 101; 115; 116; 33; 10 |]
-    while ci < 18 do
+
+    // Helper: emit OUT DX, AL with DX=0x3F8 for a character
+    let emitSerialChar (ch: int) =
         // MOV DX, 0x3F8 (66 BA F8 03)
-        ptrWrite8 (guestCode + pc) 0x66
-        ptrWrite8 (guestCode + pc + 1) 0xBA
-        ptrWrite8 (guestCode + pc + 2) 0xF8
-        ptrWrite8 (guestCode + pc + 3) 0x03
+        ptrWrite8 (guestCode + pc) 0x66; ptrWrite8 (guestCode + pc + 1) 0xBA
+        ptrWrite8 (guestCode + pc + 2) 0xF8; ptrWrite8 (guestCode + pc + 3) 0x03
         pc <- pc + 4
         // MOV AL, ch (B0 ch)
-        ptrWrite8 (guestCode + pc) 0xB0
-        ptrWrite8 (guestCode + pc + 1) msgChars.[ci]
+        ptrWrite8 (guestCode + pc) 0xB0; ptrWrite8 (guestCode + pc + 1) ch
         pc <- pc + 2
         // OUT DX, AL (EE)
-        ptrWrite8 (guestCode + pc) 0xEE
-        pc <- pc + 1
-        ci <- ci + 1
-    // HLT (F4)
+        ptrWrite8 (guestCode + pc) 0xEE; pc <- pc + 1
+
+    // 1. Serial output: "VM OK\n"
+    let okMsg = [| 86; 77; 32; 79; 75; 10 |]  // "VM OK\n"
+    let mutable mi = 0
+    while mi < 6 do
+        emitSerialChar okMsg.[mi]
+        mi <- mi + 1
+
+    // 3. VMMCALL (0F 01 D9)
+    ptrWrite8 (guestCode + pc) 0x0F; ptrWrite8 (guestCode + pc + 1) 0x01
+    ptrWrite8 (guestCode + pc + 2) 0xD9; pc <- pc + 3
+
+    // 4. Serial output: "OK\n" (after VMMCALL return)
+    let ok2 = [| 79; 75; 10 |]  // "OK\n"
+    let mutable mi2 = 0
+    while mi2 < 3 do
+        emitSerialChar ok2.[mi2]
+        mi2 <- mi2 + 1
+
+    // 5. HLT
     ptrWrite8 (guestCode + pc) 0xF4
 
     // Allocate guest stack
@@ -829,7 +846,7 @@ let hvTestHlt () =
 
         // Intercepts: HLT, CPUID, VMRUN
         ptrWrite32 (v + VMCB_MISC1_INTERCEPTS) (SVM_INTERCEPT_HLT ||| SVM_INTERCEPT_CPUID ||| SVM_INTERCEPT_IOIO)
-        ptrWrite32 (v + VMCB_MISC2_INTERCEPTS) SVM_INTERCEPT_VMRUN
+        ptrWrite32 (v + VMCB_MISC2_INTERCEPTS) (SVM_INTERCEPT_VMRUN ||| SVM_INTERCEPT_VMMCALL)
 
         // ASID (must be non-zero) + flush TLB on every VMRUN
         ptrWrite32 (v + VMCB_GUEST_ASID) 1
