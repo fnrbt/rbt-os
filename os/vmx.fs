@@ -524,8 +524,8 @@ let svmHandleExit (v: int) : int =
     hvExitCount <- hvExitCount + 1
 
     if exitCode = SVM_EXIT_HLT then
-        putS "[HV] Guest HLT\n"
-        1  // stop
+        // Don't stop on HLT — inject timer tick to wake guest
+        0  // continue
 
     elif exitCode = SVM_EXIT_CPUID then
         // Pass through CPUID by executing it on the host
@@ -694,6 +694,18 @@ let svmHandleExit (v: int) : int =
         ptrWrite64 (v + VMCB_RIP) (ptrRead64 (v + VMCB_RIP) + 3)
         0
 
+    elif exitCode = 0x6E then
+        // RDTSC intercept — pass through real TSC and inject timer periodically
+        let tsc = cpuRdtsc ()
+        ptrWrite64 (v + VMCB_RAX) (tsc &&& 0xFFFFFFFF)  // EAX = low 32
+        hvSetGuestReg v 2 ((tsc >>> 32) &&& 0xFFFFFFFF)  // EDX = high 32
+        // Advance past RDTSC (2 bytes: 0F 31)
+        ptrWrite64 (v + VMCB_RIP) (ptrRead64 (v + VMCB_RIP) + 2)
+        // Inject timer tick every 1000th RDTSC
+        if hvExitCount &&& 0x3FF = 0 && hvExitCount > 0 then
+            ptrWrite32 (v + 0x0A8) ((1 <<< 31) ||| 0xEC)
+        0
+
     elif exitCode = 0x7F then
         // Shutdown (triple fault)
         putS "[HV] Triple fault @"
@@ -743,11 +755,7 @@ let svmRunLoop (vmcbAddr: int) (maxExits: int) =
     let mutable stop = 0
     let mutable count = 0
     while stop = 0 && count < maxExits do
-        // Inject timer interrupt if active
-        if hvTimerActive = 1 then
-            // V_IRQ(bit8) + V_INTR_PRIO(bits19:16) = 0xF (highest) + V_INTR_MASKING(bit24)
-            ptrWrite32 (vmcbAddr + 0x60) ((1 <<< 24) ||| (0xF <<< 16) ||| (1 <<< 8))
-            ptrWrite8 (vmcbAddr + 0x64) hvTimerVector
+        // Timer injection handled in RDTSC exit handler
         cpuClgi ()
         cpuVmrun vmcbAddr
         cpuStgi ()
@@ -1096,7 +1104,9 @@ let hvTestHlt () =
         // Intercepts: HLT, CPUID, MSR, VMRUN, VMMCALL + exceptions for debugging
         // Minimal intercepts: just HLT + SHUTDOWN
         let SVM_INTERCEPT_SHUTDOWN = 1 <<< 31
-        ptrWrite32 (v + VMCB_MISC1_INTERCEPTS) (SVM_INTERCEPT_HLT ||| SVM_INTERCEPT_SHUTDOWN)
+        // Intercept HLT + RDTSC (for timer injection) + SHUTDOWN
+        let SVM_INTERCEPT_RDTSC = 1 <<< 14
+        ptrWrite32 (v + VMCB_MISC1_INTERCEPTS) (SVM_INTERCEPT_RDTSC ||| SVM_INTERCEPT_HLT ||| SVM_INTERCEPT_SHUTDOWN)
         ptrWrite32 (v + VMCB_MISC2_INTERCEPTS) (SVM_INTERCEPT_VMRUN ||| SVM_INTERCEPT_VMMCALL)
         // No exception intercepts
 
@@ -1171,13 +1181,8 @@ let hvTestHlt () =
         putS " exc="
         putx32 (ptrRead32 (svmVmcb + VMCB_EXC_INTERCEPTS))
         nl ()
-        // Trap LAPIC MMIO page for timer virtualization
-        nptTrapPage 0xFEE00000
-        putS "[HV] LAPIC trapped\n"
-
-        // Enable virtual interrupt injection in VMCB
-        // V_INTR_MASKING (bit 24 of int_ctl @ offset 0x60) = guest controls IF
-        ptrWrite32 (v + 0x60) (1 <<< 24)
+        // No LAPIC trap — APIC accesses bypass NPT in SVM
+        // Timer delivery via EVENT_INJ in run loop
 
         putS "[HV] Launching Linux...\n"
         svmRunLoop svmVmcb 1000000
