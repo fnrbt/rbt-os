@@ -1545,18 +1545,24 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                     // Full VMRUN cycle with guest GPR save/restore
                     // Save area pointer at phys 0xE00, layout: [0]=RAX,[8]=RCX,...[120]=R15
                     // Before VMRUN: load guest GPRs from save area
-                    // After VMRUN (#VMEXIT): save guest GPRs to save area
+                    // Load guest RSI before VMRUN, save all GPRs after
                     let loadAddr = loadAtom ctx args.[0]
                     freeAtoms ctx args
                     SA.seqList [
-                        // Save host callee-saved regs + VMCB addr
+                        // Save host callee-saved regs
                         SA.Instr(X64.push Reg.RBX)
                         SA.Instr(X64.push Reg.RBP)
                         SA.Instr(X64.push Reg.R12)
                         SA.Instr(X64.push Reg.R13)
                         SA.Instr(X64.push Reg.R14)
                         SA.Instr(X64.push Reg.R15)
+                        // Load guest RSI from save area (for boot_params on first entry)
                         loadAddr
+                        SA.Instr(X64.push Reg.RAX)                       // save VMCB addr
+                        SA.Instr(movabsLoadRax 0xE00L)                   // RAX = &save_area
+                        SA.Instr(movRegMemDisp8 Reg.RSI Reg.RAX 48y)    // RSI = guest RSI
+                        SA.Instr(movRegMemDisp8 Reg.RDI Reg.RAX 56y)    // RDI = guest RDI
+                        SA.Instr(X64.pop Reg.RAX)                        // restore VMCB addr
                         // --- VMRUN ---
                         SA.Instr(vmrun())
                         // --- #VMEXIT: save guest GPRs ---

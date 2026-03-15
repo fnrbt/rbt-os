@@ -636,6 +636,9 @@ let svmHandleExit (v: int) : int =
 
         // RDMSR/WRMSR are 2 bytes (0F 32 / 0F 30)
         ptrWrite64 (v + VMCB_RIP) (ptrRead64 (v + VMCB_RIP) + 2)
+        // Re-set TF for single-step tracing
+        let rf = ptrRead64 (v + VMCB_RFLAGS)
+        ptrWrite64 (v + VMCB_RFLAGS) (rf ||| (1 <<< 8))
         0
 
     elif exitCode = SVM_EXIT_VMMCALL then
@@ -650,6 +653,22 @@ let svmHandleExit (v: int) : int =
         nl ()
         1
 
+    elif exitCode = 0x41 then
+        // #DB (single-step) — log RIP and continue
+        let rip = ptrRead64 (v + VMCB_RIP)
+        if hvExitCount <= 200 then
+            putS " @"
+            putx32 rip
+        // Re-set TF for next step
+        let rflags = ptrRead64 (v + VMCB_RFLAGS)
+        ptrWrite64 (v + VMCB_RFLAGS) (rflags ||| (1 <<< 8))
+        if hvExitCount > 200 then
+            putS "\n[HV] 200 steps, last="
+            putx32 rip
+            nl ()
+            1  // stop after 50
+        else 0
+
     elif exitCode >= 0x40 && exitCode <= 0x5F then
         let vec = exitCode - 0x40
         putS "[HV] #"
@@ -659,7 +678,7 @@ let svmHandleExit (v: int) : int =
         putS " err="
         putx32 (ptrRead64 (v + VMCB_EXITINFO1))
         putS " cr2="
-        putx32 (ptrRead64 (v + 0x640))  // CR2 at VMCB offset 0x640
+        putx32 (ptrRead64 (v + 0x640))
         nl ()
         1
 
@@ -718,28 +737,41 @@ let hvTestHlt () =
     if hdrBuf = 0 then () else
     memzero hdrBuf 4096
 
-    // Load raw vmlinux from blk disk at sector 2048
-    // .text at file offset 0x200000 → physical 0x1000000, ~7.2MB total
+    // Load vmlinux ELF segments from disk at sector 2048
+    // Seg 0: file 0x200000, phys 0x1000000, size 0x4350D8 (.text+.rodata)
+    // Seg 1: file 0x800000, phys 0x1600000, size 0x0BB000 (.data)
+    // Seg 2: file 0x8BB000, phys 0x16BB000, filesz 0x7A178, memsz 0x15B000 (.init+.bss)
     let kernelBase = 0x1000000
-    let textFileOff = 0x200000
-    let diskStart = 2048 + textFileOff / 512
-    let loadSize = 0x736000  // covers .text + .rodata + .data + .init
-    let kernelSectors = loadSize / 512
-    putS "[HV] Loading vmlinux "
-    putd kernelSectors
-    putS " sectors\n"
-
-    let mutable sect = 0
     let mutable readOk = 1
-    while sect < kernelSectors && readOk = 1 do
-        let rc = virtioBlkRead (diskStart + sect) (kernelBase + sect * 512)
-        if rc <> 1 then readOk <- 0
-        sect <- sect + 1
-        if sect &&& 0x7FF = 0 then putS "."
+
+    let loadSeg (fileOff: int) (physAddr: int) (size: int) =
+        let diskSect = 2048 + fileOff / 512
+        let sectors = (size + 511) / 512
+        putS "[HV] seg "
+        putx32 physAddr
+        putS " "
+        putd sectors
+        putS "s "
+        let mutable s = 0
+        while s < sectors && readOk = 1 do
+            let rc = virtioBlkRead (diskSect + s) (physAddr + s * 512)
+            if rc <> 1 then readOk <- 0
+            s <- s + 1
+            if s &&& 0x7FF = 0 then putS "."
+        if readOk = 1 then putS "ok\n" else putS "FAIL\n"
+
+    loadSeg 0x200000 0x1000000 0x4350D8
+    loadSeg 0x800000 0x1600000 0x0BB000
+    loadSeg 0x8BB000 0x16BB000 0x07A178
+
     if readOk <> 1 then
-        putS "\n[HV] Read fail\n"
+        putS "[HV] Load failed\n"
     else
-    putS "\n[HV] Loaded\n"
+    // Zero BSS
+    let bssStart = 0x16BB000 + 0x7A178
+    let bssEnd   = 0x16BB000 + 0x15B000
+    memzero bssStart (bssEnd - bssStart)
+    putS "[HV] BSS zeroed\n"
 
     // Entry point: 0x1000000 for raw vmlinux, or +0x200 for bzImage
     let guestRipDirect = kernelBase  // raw vmlinux entry
@@ -763,12 +795,15 @@ let hvTestHlt () =
 
     // Command line at 0x20000
     let cmdLine = 0x20000
-    let cmdStr = [| 99;111;110;115;111;108;101;61;116;116;121;83;48;32;101;97;114;108;121;112;114;105;110;116;107;61;115;101;114;105;97;108;0 |]
-    // "console=ttyS0 earlyprintk=serial\0"
+    // Write command line string byte by byte
+    let cmdStr = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr no_timer_check"
     let mutable ci = 0
-    while ci < 33 do
-        ptrWrite8 (cmdLine + ci) cmdStr.[ci]
+    while ci < 76 do
+        let ch =
+            ptrRead8 (objAddr cmdStr + 16 + ci)
+        ptrWrite8 (cmdLine + ci) ch
         ci <- ci + 1
+    ptrWrite8 (cmdLine + 76) 0  // null terminate
     ptrWrite32 (bootParams + 0x228) cmdLine
 
     // E820 memory map — simple: 0-640KB usable, 1MB-256MB usable
@@ -987,11 +1022,11 @@ let hvTestHlt () =
         let v = svmVmcb
 
         // Intercepts: HLT, CPUID, MSR, VMRUN, VMMCALL + exceptions for debugging
-        // Intercept: HLT, IO (for serial), SHUTDOWN
+        // Minimal intercepts: just HLT + SHUTDOWN
         let SVM_INTERCEPT_SHUTDOWN = 1 <<< 31
-        ptrWrite32 (v + VMCB_MISC1_INTERCEPTS) (SVM_INTERCEPT_HLT ||| SVM_INTERCEPT_IOIO ||| SVM_INTERCEPT_MSR ||| SVM_INTERCEPT_SHUTDOWN)
+        ptrWrite32 (v + VMCB_MISC1_INTERCEPTS) (SVM_INTERCEPT_HLT ||| SVM_INTERCEPT_SHUTDOWN)
         ptrWrite32 (v + VMCB_MISC2_INTERCEPTS) (SVM_INTERCEPT_VMRUN ||| SVM_INTERCEPT_VMMCALL)
-        // No exception intercepts — kernel handles its own faults via its IDT
+        // No exception intercepts
 
         // ASID (must be non-zero) + flush TLB on every VMRUN
         ptrWrite32 (v + VMCB_GUEST_ASID) 1
@@ -1002,12 +1037,9 @@ let hvTestHlt () =
         if msrpm <> 0 then memzero msrpm 8192
         ptrWrite64 (v + VMCB_MSRPM_BASE) msrpm
 
-        // IOPM: 12KB (3 pages) — set bit for COM1 (0x3F8-0x3FF)
+        // IOPM: 12KB (3 pages) — all zeros = pass through all IO
         let iopm = pageAllocContiguous 3
-        if iopm <> 0 then
-            memzero iopm 12288
-            // Set bits for ports 0x3F8-0x3FF (serial COM1) — byte 0x7F, bits 0-7
-            ptrWrite8 (iopm + 0x7F) 0xFF  // ports 0x3F8-0x3FF
+        if iopm <> 0 then memzero iopm 12288
         ptrWrite64 (v + VMCB_IOPM_BASE) iopm
 
         // NPT: identity-mapped (enables unrestricted guest execution)
