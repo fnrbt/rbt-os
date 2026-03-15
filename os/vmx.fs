@@ -987,11 +987,9 @@ let hvTestHlt () =
         let v = svmVmcb
 
         // Intercepts: HLT, CPUID, MSR, VMRUN, VMMCALL + exceptions for debugging
-        // Intercept: HLT, SHUTDOWN(triple fault)
-        // NOT CPUID — let guest execute on real CPU for accurate feature detection
-        // NOT MSR with MSRPM=0 — all MSRs pass through
+        // Intercept: HLT, IO (for serial), SHUTDOWN
         let SVM_INTERCEPT_SHUTDOWN = 1 <<< 31
-        ptrWrite32 (v + VMCB_MISC1_INTERCEPTS) (SVM_INTERCEPT_HLT ||| SVM_INTERCEPT_MSR ||| SVM_INTERCEPT_SHUTDOWN)
+        ptrWrite32 (v + VMCB_MISC1_INTERCEPTS) (SVM_INTERCEPT_HLT ||| SVM_INTERCEPT_IOIO ||| SVM_INTERCEPT_MSR ||| SVM_INTERCEPT_SHUTDOWN)
         ptrWrite32 (v + VMCB_MISC2_INTERCEPTS) (SVM_INTERCEPT_VMRUN ||| SVM_INTERCEPT_VMMCALL)
         // No exception intercepts — kernel handles its own faults via its IDT
 
@@ -1004,9 +1002,12 @@ let hvTestHlt () =
         if msrpm <> 0 then memzero msrpm 8192
         ptrWrite64 (v + VMCB_MSRPM_BASE) msrpm
 
-        // IOPM: 12KB (3 pages) — REQUIRED even if IO intercept not set
+        // IOPM: 12KB (3 pages) — set bit for COM1 (0x3F8-0x3FF)
         let iopm = pageAllocContiguous 3
-        if iopm <> 0 then memzero iopm 12288
+        if iopm <> 0 then
+            memzero iopm 12288
+            // Set bits for ports 0x3F8-0x3FF (serial COM1) — byte 0x7F, bits 0-7
+            ptrWrite8 (iopm + 0x7F) 0xFF  // ports 0x3F8-0x3FF
         ptrWrite64 (v + VMCB_IOPM_BASE) iopm
 
         // NPT: identity-mapped (enables unrestricted guest execution)
