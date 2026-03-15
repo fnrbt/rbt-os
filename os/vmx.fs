@@ -825,9 +825,9 @@ let hvTestHlt () =
             if s &&& 0x7FF = 0 then putS "."
         if readOk = 1 then putS "ok\n" else putS "FAIL\n"
 
-    loadSeg 0x200000 0x1000000 0x448224
+    loadSeg 0x200000 0x1000000 0x447114
     loadSeg 0x800000 0x1600000 0x0BF000
-    loadSeg 0x8BF000 0x16BF000 0x080B15
+    loadSeg 0x8BF000 0x16BF000 0x080AFD
 
     if readOk <> 1 then
         putS "[HV] Load failed\n"
@@ -876,14 +876,14 @@ let hvTestHlt () =
     // Command line at 0x20000
     let cmdLine = 0x20000
     // Write command line string byte by byte
-    let cmdStr = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr rdinit=/init no_timer_check"
+    let cmdStr = "earlyprintk=serial console=ttyS0 nokaslr rdinit=/init initcall_debug"
     let mutable ci = 0
-    while ci < 88 do
+    while ci < 68 do
         let ch =
             ptrRead8 (objAddr cmdStr + 16 + ci)
         ptrWrite8 (cmdLine + ci) ch
         ci <- ci + 1
-    ptrWrite8 (cmdLine + 88) 0  // null terminate
+    ptrWrite8 (cmdLine + 68) 0  // null terminate
     ptrWrite32 (bootParams + 0x228) cmdLine
 
     // E820 memory map — simple: 0-640KB usable, 1MB-256MB usable
