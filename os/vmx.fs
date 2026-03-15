@@ -841,7 +841,7 @@ let hvTestHlt () =
     // Load initramfs from disk at sector 24576
     let ramdiskAddr = 0x2000000  // 32MB — after kernel
     let ramdiskDiskSect = 24576
-    let ramdiskSize = 1641223  // bytes
+    let ramdiskSize = 1641229  // bytes
     let ramdiskSectors = (ramdiskSize + 511) / 512
     putS "[HV] initramfs "
     putd ramdiskSectors
@@ -876,14 +876,14 @@ let hvTestHlt () =
     // Command line at 0x20000
     let cmdLine = 0x20000
     // Write command line string byte by byte
-    let cmdStr = "earlyprintk=serial console=ttyS0 nokaslr rdinit=/init initcall_debug"
+    let cmdStr = "earlyprintk=serial console=ttyS0 rdinit=/init idle=poll"
     let mutable ci = 0
-    while ci < 68 do
+    while ci < 55 do
         let ch =
             ptrRead8 (objAddr cmdStr + 16 + ci)
         ptrWrite8 (cmdLine + ci) ch
         ci <- ci + 1
-    ptrWrite8 (cmdLine + 68) 0  // null terminate
+    ptrWrite8 (cmdLine + 55) 0  // null terminate
     ptrWrite32 (bootParams + 0x228) cmdLine
 
     // E820 memory map — simple: 0-640KB usable, 1MB-256MB usable
