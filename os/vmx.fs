@@ -1008,23 +1008,23 @@ let hvTestHlt () =
             if s &&& 0x7FF = 0 then putS "."
         if readOk = 1 then putS "ok\n" else putS "FAIL\n"
 
-    loadSeg 0x200000 0x1000000 0x44A1D4
-    loadSeg 0x800000 0x1600000 0x0C1000
-    loadSeg 0x8C1000 0x16C1000 0x081FB2
+    loadSeg 0x200000 0x1000000 0x44A134
+    loadSeg 0x800000 0x1600000 0x0C0000
+    loadSeg 0x8C0000 0x16C0000 0x07EF38
 
     if readOk <> 1 then
         putS "[HV] Load failed\n"
     else
     // Zero BSS
-    let bssStart = 0x16C1000 + 0x081FB2
-    let bssEnd   = 0x16C1000 + 0x155000
+    let bssStart = 0x16C0000 + 0x07EF38
+    let bssEnd   = 0x16C0000 + 0x156000
     memzero bssStart (bssEnd - bssStart)
     putS "[HV] BSS zeroed\n"
 
     // Load initramfs from disk at sector 24576
     let ramdiskAddr = 0x2000000  // 32MB — after kernel
     let ramdiskDiskSect = 24576
-    let ramdiskSize = 1270984  // bytes
+    let ramdiskSize = 1270925  // bytes
     let ramdiskSectors = (ramdiskSize + 511) / 512
     putS "[HV] initramfs "
     putd ramdiskSectors
@@ -1059,14 +1059,15 @@ let hvTestHlt () =
     // Command line at 0x20000
     let cmdLine = 0x20000
     // Write command line string byte by byte
-    let cmdStr = "earlyprintk=serial console=ttyS0 rdinit=/init idle=poll virtio_mmio.device=4K@0x40000000:5"
+    let cmdStr = "earlyprintk=serial console=ttyS0 rdinit=/init idle=poll"
+    let cmdLen = 55
     let mutable ci = 0
-    while ci < 90 do
+    while ci < cmdLen do
         let ch =
             ptrRead8 (objAddr cmdStr + 16 + ci)
         ptrWrite8 (cmdLine + ci) ch
         ci <- ci + 1
-    ptrWrite8 (cmdLine + 90) 0  // null terminate
+    ptrWrite8 (cmdLine + cmdLen) 0  // null terminate
     ptrWrite32 (bootParams + 0x228) cmdLine
 
     // E820 memory map — simple: 0-640KB usable, 1MB-256MB usable

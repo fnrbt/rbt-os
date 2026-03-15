@@ -39,6 +39,8 @@ qemu-system-x86_64 \
     -drive format=raw,file=fat:rw:"$ESP_DIR" \
     -drive file="$DISK",if=none,id=blk0,format=raw \
     -device virtio-blk-pci,drive=blk0 \
+    -drive file="$SCRIPT_DIR/guest_disk.img",if=none,id=blk1,format=raw \
+    -device virtio-blk-pci,drive=blk1 \
     -drive file="$SCSI_DISK",if=none,id=scsi0,format=raw \
     -device virtio-scsi-pci,id=scsi \
     -device scsi-hd,drive=scsi0,bus=scsi.0 \
