@@ -198,7 +198,7 @@ let mutable hvTimerVector = 0x20
 // Virtio-MMIO block device emulation
 // ============================================================================
 
-let VMMIO_ADDR = 0xD0000000  // physical address of virtio-mmio device
+let VMMIO_ADDR = 0x40000000  // physical address of virtio-mmio device (1GB, < 2^31)
 let VMMIO_IRQ  = 5
 
 // Device state
@@ -421,11 +421,18 @@ let nptTrapPage (gpa: int) =
     let pdpti = (gpa >>> 30) &&& 0x1FF
     let pdi   = (gpa >>> 21) &&& 0x1FF
     let pti   = (gpa >>> 12) &&& 0x1FF
+    putS "[NPT] gpa="
+    putx32 gpa
+    putS " idx="
+    putd pml4i; putc 46; putd pdpti; putc 46; putd pdi; putc 46; putd pti
     let pml4e = ptrRead64 (nptRoot + pml4i * 8)
     let pdpt  = pml4e &&& ~~~0xFFF
     let pdpte = ptrRead64 (pdpt + pdpti * 8)
     let pd    = pdpte &&& ~~~0xFFF
     let pde   = ptrRead64 (pd + pdi * 8)
+    putS " pde="
+    putx32 pde
+    nl ()
     if pde &&& (1 <<< 7) <> 0 then
         let pt = nptAllocPage ()
         if pt <> 0 then
@@ -729,10 +736,11 @@ let svmHandleExit (v: int) : int =
 
     elif exitCode = SVM_EXIT_NPF then
         let gpa = ptrRead64 (v + VMCB_EXITINFO2)
-        if hvExitCount < 5 then
-            putS "[HV] NPF @"
-            putx32 gpa
-            nl ()
+        putS "[HV] NPF @"
+        putx32 gpa
+        putS " rip="
+        putx32 (ptrRead64 (v + VMCB_RIP))
+        nl ()
         // Check if this is virtio-mmio device
         if gpa >= VMMIO_ADDR && gpa < VMMIO_ADDR + 0x1000 then
             let regOff = (gpa - VMMIO_ADDR) &&& 0xFFF
@@ -1051,7 +1059,7 @@ let hvTestHlt () =
     // Command line at 0x20000
     let cmdLine = 0x20000
     // Write command line string byte by byte
-    let cmdStr = "earlyprintk=serial console=ttyS0 rdinit=/init idle=poll virtio_mmio.device=4K@0xd0000000:5"
+    let cmdStr = "earlyprintk=serial console=ttyS0 rdinit=/init idle=poll virtio_mmio.device=4K@0x40000000:5"
     let mutable ci = 0
     while ci < 90 do
         let ch =
@@ -1359,8 +1367,10 @@ let hvTestHlt () =
         putS " exc="
         putx32 (ptrRead32 (svmVmcb + VMCB_EXC_INTERCEPTS))
         nl ()
-        // Trap virtio-mmio device page
+        // Don't trap page 0 (test showed NPF doesn't work in nested KVM)
+        // Trap virtio-mmio device page (for bare metal use)
         nptTrapPage VMMIO_ADDR
+        ()
         // Allocate RAM disk (16MB)
         let rdPages = ramdiskSectors * 512 / 4096
         ramdiskBase <- pageAllocContiguous rdPages
