@@ -811,14 +811,14 @@ let hvTestHlt () =
     // Command line at 0x20000
     let cmdLine = 0x20000
     // Write command line string byte by byte
-    let cmdStr = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr no_timer_check rdinit=/init initcall_debug loglevel=7"
+    let cmdStr = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr rdinit=/init no_timer_check"
     let mutable ci = 0
-    while ci < 114 do
+    while ci < 88 do
         let ch =
             ptrRead8 (objAddr cmdStr + 16 + ci)
         ptrWrite8 (cmdLine + ci) ch
         ci <- ci + 1
-    ptrWrite8 (cmdLine + 114) 0  // null terminate
+    ptrWrite8 (cmdLine + 88) 0  // null terminate
     ptrWrite32 (bootParams + 0x228) cmdLine
 
     // E820 memory map — simple: 0-640KB usable, 1MB-256MB usable
