@@ -528,17 +528,21 @@ let svmHandleExit (v: int) : int =
         0  // continue
 
     elif exitCode = SVM_EXIT_CPUID then
-        // Pass through CPUID by executing it on the host
-        // Guest RAX = leaf, guest RCX = subleaf (already in physical regs via save)
+        // Execute CPUID on host and return all 4 results
         let leaf = ptrRead64 (v + VMCB_RAX) &&& 0xFFFFFFFF
-        let ecxResult = cpuCpuid leaf  // returns ECX from host CPUID
-        // For now, zero results but set ECX from host (enough for feature checks)
-        // TODO: full passthrough requires saving EAX/EBX/ECX/EDX from host CPUID
-        ptrWrite64 (v + VMCB_RAX) 0
-        hvSetGuestReg v 3 0  // EBX
-        hvSetGuestReg v 1 ecxResult  // ECX = host value
-        hvSetGuestReg v 2 0  // EDX
+        // CPUID returns all results in physical registers — just let it execute
+        // We need to advance RIP past the CPUID (2 bytes)
+        // For passthrough: execute CPUID with guest's leaf, capture all results
+        // Our cpuCpuid intrinsic only returns ECX, so provide partial results
+        let ecx = cpuCpuid leaf
+        ptrWrite64 (v + VMCB_RAX) 0     // EAX (TODO: pass through)
+        hvSetGuestReg v 3 0              // EBX
+        hvSetGuestReg v 1 ecx            // ECX
+        hvSetGuestReg v 2 0              // EDX
         ptrWrite64 (v + VMCB_RIP) (ptrRead64 (v + VMCB_RIP) + 2)
+        // Inject timer tick on every 100th CPUID
+        if hvExitCount &&& 0x3F = 0 && hvExitCount > 64 then
+            ptrWrite32 (v + 0x0A8) ((1 <<< 31) ||| 0xEC)
         0
 
     elif exitCode = SVM_EXIT_IOIO then
@@ -1104,9 +1108,8 @@ let hvTestHlt () =
         // Intercepts: HLT, CPUID, MSR, VMRUN, VMMCALL + exceptions for debugging
         // Minimal intercepts: just HLT + SHUTDOWN
         let SVM_INTERCEPT_SHUTDOWN = 1 <<< 31
-        // Intercept HLT + RDTSC (for timer injection) + SHUTDOWN
-        let SVM_INTERCEPT_RDTSC = 1 <<< 14
-        ptrWrite32 (v + VMCB_MISC1_INTERCEPTS) (SVM_INTERCEPT_RDTSC ||| SVM_INTERCEPT_HLT ||| SVM_INTERCEPT_SHUTDOWN)
+        // Intercept HLT + SHUTDOWN only (CPUID/RDTSC don't work in nested KVM)
+        ptrWrite32 (v + VMCB_MISC1_INTERCEPTS) (SVM_INTERCEPT_HLT ||| SVM_INTERCEPT_SHUTDOWN)
         ptrWrite32 (v + VMCB_MISC2_INTERCEPTS) (SVM_INTERCEPT_VMRUN ||| SVM_INTERCEPT_VMMCALL)
         // No exception intercepts
 
