@@ -191,6 +191,9 @@ let MSR_VM_HSAVE_PA        = 0xC0010117
 // MMIO log
 // ============================================================================
 
+let mutable hvTimerActive = 0
+let mutable hvTimerVector = 0x20
+
 let mutable mmioLogBuf = 0
 let mutable mmioLogIdx = 0
 let mmioLogSize        = 4096  // entries, each 32 bytes
@@ -575,6 +578,51 @@ let svmHandleExit (v: int) : int =
 
     elif exitCode = SVM_EXIT_NPF then
         let gpa = ptrRead64 (v + VMCB_EXITINFO2)
+        // Check if this is LAPIC MMIO (0xFEE00000-0xFEE00FFF)
+        if gpa >= 0xFEE00000 && gpa < 0xFEE01000 then
+            let regOff = (gpa - 0xFEE00000) &&& 0xFFF
+            let errCode = ptrRead64 (v + VMCB_EXITINFO1)
+            let isWrite = (errCode >>> 1) &&& 1
+            let guestRip = ptrRead64 (v + VMCB_RIP)
+            // Decode instruction to get register and size
+            let decoded = hvDecodeInsn guestRip
+            if decoded >= 0 then
+                let regIdx  = decoded &&& 0xFF
+                let accSize = (decoded >>> 8) &&& 0xFF
+                let iLen    = (decoded >>> 24) &&& 0xFF
+                if isWrite = 1 then
+                    let value = hvGetGuestReg v regIdx
+                    // Handle LAPIC writes
+                    if regOff = 0x0B0 then ()  // EOI — ignore
+                    elif regOff = 0x0F0 then ()  // SVR — ignore (keep host value)
+                    elif regOff = 0x320 then
+                        // LVT Timer — extract vector
+                        hvTimerVector <- value &&& 0xFF
+                    elif regOff = 0x380 then
+                        // Timer initial count — start/stop periodic injection
+                        if value > 0 then
+                            hvTimerActive <- 1
+                        else
+                            hvTimerActive <- 0
+                    else ()  // other LAPIC writes: silently drop
+                else
+                    // Handle LAPIC reads
+                    let value =
+                        if regOff = 0x020 then 0          // LAPIC ID = 0
+                        elif regOff = 0x030 then 0x50014  // Version: integrated APIC
+                        elif regOff = 0x0F0 then 0x1FF    // SVR: enabled
+                        elif regOff = 0x390 then 0         // Current count = 0
+                        else 0
+                    hvSetGuestReg v regIdx value
+                ptrWrite64 (v + VMCB_RIP) (guestRip + iLen)
+                0  // continue
+            else
+                putS "[HV] LAPIC decode fail @"
+                putx32 (ptrRead64 (v + VMCB_RIP))
+                nl ()
+                1  // stop
+        else
+        let gpa = ptrRead64 (v + VMCB_EXITINFO2)
         let errCode = ptrRead64 (v + VMCB_EXITINFO1)
         let guestRip = ptrRead64 (v + VMCB_RIP)
         let isWrite = (errCode >>> 1) &&& 1
@@ -695,6 +743,11 @@ let svmRunLoop (vmcbAddr: int) (maxExits: int) =
     let mutable stop = 0
     let mutable count = 0
     while stop = 0 && count < maxExits do
+        // Inject timer interrupt if active
+        if hvTimerActive = 1 then
+            // V_IRQ(bit8) + V_INTR_PRIO(bits19:16) = 0xF (highest) + V_INTR_MASKING(bit24)
+            ptrWrite32 (vmcbAddr + 0x60) ((1 <<< 24) ||| (0xF <<< 16) ||| (1 <<< 8))
+            ptrWrite8 (vmcbAddr + 0x64) hvTimerVector
         cpuClgi ()
         cpuVmrun vmcbAddr
         cpuStgi ()
@@ -1118,6 +1171,14 @@ let hvTestHlt () =
         putS " exc="
         putx32 (ptrRead32 (svmVmcb + VMCB_EXC_INTERCEPTS))
         nl ()
+        // Trap LAPIC MMIO page for timer virtualization
+        nptTrapPage 0xFEE00000
+        putS "[HV] LAPIC trapped\n"
+
+        // Enable virtual interrupt injection in VMCB
+        // V_INTR_MASKING (bit 24 of int_ctl @ offset 0x60) = guest controls IF
+        ptrWrite32 (v + 0x60) (1 <<< 24)
+
         putS "[HV] Launching Linux...\n"
         svmRunLoop svmVmcb 1000000
 
