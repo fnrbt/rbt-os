@@ -525,12 +525,16 @@ let svmHandleExit (v: int) : int =
         1  // stop
 
     elif exitCode = SVM_EXIT_CPUID then
-        // Zero CPUID results for now
+        // Pass through CPUID by executing it on the host
+        // Guest RAX = leaf, guest RCX = subleaf (already in physical regs via save)
+        let leaf = ptrRead64 (v + VMCB_RAX) &&& 0xFFFFFFFF
+        let ecxResult = cpuCpuid leaf  // returns ECX from host CPUID
+        // For now, zero results but set ECX from host (enough for feature checks)
+        // TODO: full passthrough requires saving EAX/EBX/ECX/EDX from host CPUID
         ptrWrite64 (v + VMCB_RAX) 0
         hvSetGuestReg v 3 0  // EBX
-        hvSetGuestReg v 1 0  // ECX
+        hvSetGuestReg v 1 ecxResult  // ECX = host value
         hvSetGuestReg v 2 0  // EDX
-        // CPUID is 2 bytes (0F A2)
         ptrWrite64 (v + VMCB_RIP) (ptrRead64 (v + VMCB_RIP) + 2)
         0
 
@@ -714,55 +718,31 @@ let hvTestHlt () =
     if hdrBuf = 0 then () else
     memzero hdrBuf 4096
 
-    // Load bzImage from blk disk sector 2048
-    putS "[HV] Loading bzImage...\n"
-    // Read first 4 sectors for setup header
-    let mutable hdrOk = 1
-    let mutable hs = 0
-    while hs < 4 && hdrOk = 1 do
-        let rc = virtioBlkRead (2048 + hs) (hdrBuf + hs * 512)
-        if rc <> 1 then hdrOk <- 0
-        hs <- hs + 1
-    if hdrOk <> 1 then
-        putS "[HV] Blk read failed\n"
-    else
-
-    let setupSects = ptrRead8 (hdrBuf + 0x1F1)
-    let sysSize = ptrRead32 (hdrBuf + 0x1F4)
-    let magic = ptrRead32 (hdrBuf + 0x202)
-    if magic <> 0x53726448 then
-        putS "[HV] Bad magic\n"
-    else
-
-    let kernelDiskSector = 2048 + setupSects + 1
-    let kernelBytes = sysSize * 16
-    let kernelSectors = (kernelBytes + 511) / 512
-    putS "[HV] setup="
-    putd setupSects
-    putS " kernel="
+    // Load raw vmlinux from blk disk at sector 2048
+    // .text at file offset 0x200000 → physical 0x1000000, ~7.2MB total
+    let kernelBase = 0x1000000
+    let textFileOff = 0x200000
+    let diskStart = 2048 + textFileOff / 512
+    let loadSize = 0x736000  // covers .text + .rodata + .data + .init
+    let kernelSectors = loadSize / 512
+    putS "[HV] Loading vmlinux "
     putd kernelSectors
     putS " sectors\n"
 
-    // Read kernel to CONFIG_PHYSICAL_START (default 0x1000000 = 16MB)
-    let kernelBase = 0x1000000
     let mutable sect = 0
     let mutable readOk = 1
     while sect < kernelSectors && readOk = 1 do
-        let rc = virtioBlkRead (kernelDiskSector + sect) (kernelBase + sect * 512)
+        let rc = virtioBlkRead (diskStart + sect) (kernelBase + sect * 512)
         if rc <> 1 then readOk <- 0
         sect <- sect + 1
-        if sect &&& 0x1FF = 0 then putS "."
+        if sect &&& 0x7FF = 0 then putS "."
     if readOk <> 1 then
-        putS "\n[HV] Read failed at "
-        putd sect
-        nl ()
+        putS "\n[HV] Read fail\n"
     else
-    putS "\n[HV] Loaded "
-    putd kernelBytes
-    putS " bytes\n"
+    putS "\n[HV] Loaded\n"
 
-    // 64-bit entry at kernel_base + 0x200 (startup_64)
-    let guestRipDirect = kernelBase + 0x200
+    // Entry point: 0x1000000 for raw vmlinux, or +0x200 for bzImage
+    let guestRipDirect = kernelBase  // raw vmlinux entry
 
     // --- (boot params code kept for future bzImage loading) ---
     // --- Set up boot params (zero page) at 0x10000 ---
@@ -865,7 +845,7 @@ let hvTestHlt () =
     ptrWrite64 (trampoline + tp + 2) bootParams
     tp <- tp + 10
     // MOV RAX, imm64 (48 B8 + 8 bytes) — kernel entry
-    let kernelEntry = kernelBase + 0x200
+    let kernelEntry = kernelBase  // raw vmlinux: entry at base; bzImage: + 0x200
     ptrWrite8 (trampoline + tp) 0x48
     ptrWrite8 (trampoline + tp + 1) 0xB8
     ptrWrite64 (trampoline + tp + 2) kernelEntry
@@ -874,7 +854,10 @@ let hvTestHlt () =
     ptrWrite8 (trampoline + tp) 0xFF
     ptrWrite8 (trampoline + tp + 1) 0xE0
 
-    let guestRip = trampoline  // Trampoline sets RSI=boot_params then jumps to kernel
+    // Enter kernel directly — set RSI=boot_params via guest GPR save area
+    if hvGuestRegs <> 0 then
+        ptrWrite64 (hvGuestRegs + 48) bootParams  // RSI at index 6 = offset 48
+    let guestRip = kernelBase
     let guestRsp = guestStack + 16 * 4096
 
     putS "[HV] Linux entry="
@@ -1004,17 +987,19 @@ let hvTestHlt () =
         let v = svmVmcb
 
         // Intercepts: HLT, CPUID, MSR, VMRUN, VMMCALL + exceptions for debugging
-        // Intercept HLT, CPUID, MSR, SHUTDOWN(triple fault)
+        // Intercept: HLT, SHUTDOWN(triple fault)
+        // NOT CPUID — let guest execute on real CPU for accurate feature detection
+        // NOT MSR with MSRPM=0 — all MSRs pass through
         let SVM_INTERCEPT_SHUTDOWN = 1 <<< 31
-        ptrWrite32 (v + VMCB_MISC1_INTERCEPTS) (SVM_INTERCEPT_HLT ||| SVM_INTERCEPT_CPUID ||| SVM_INTERCEPT_MSR ||| SVM_INTERCEPT_SHUTDOWN)
+        ptrWrite32 (v + VMCB_MISC1_INTERCEPTS) (SVM_INTERCEPT_HLT ||| SVM_INTERCEPT_MSR ||| SVM_INTERCEPT_SHUTDOWN)
         ptrWrite32 (v + VMCB_MISC2_INTERCEPTS) (SVM_INTERCEPT_VMRUN ||| SVM_INTERCEPT_VMMCALL)
-        // No exception intercepts — let kernel set up its own IDT and handle faults
+        // No exception intercepts — kernel handles its own faults via its IDT
 
         // ASID (must be non-zero) + flush TLB on every VMRUN
         ptrWrite32 (v + VMCB_GUEST_ASID) 1
         ptrWrite8 (v + VMCB_TLB_CONTROL) 1
 
-        // MSRPM: 8KB (2 pages) — REQUIRED even if MSR intercept not set
+        // MSRPM: 8KB (2 pages) — all zeros = pass through all MSRs
         let msrpm = pageAllocContiguous 2
         if msrpm <> 0 then memzero msrpm 8192
         ptrWrite64 (v + VMCB_MSRPM_BASE) msrpm
@@ -1068,6 +1053,19 @@ let hvTestHlt () =
         ptrWrite32 (v + VMCB_IDTR + 4) 0
         ptrWrite64 (v + VMCB_IDTR + 8) 0
 
+        // Verify loaded kernel bytes
+        putS "[HV] @1000000: "
+        let mutable di = 0
+        while di < 16 do
+            putx8 (ptrRead8 (0x1000000 + di))
+            putc 32
+            di <- di + 1
+        nl ()
+        putS "[HV] int1="
+        putx32 (ptrRead32 (svmVmcb + VMCB_MISC1_INTERCEPTS))
+        putS " exc="
+        putx32 (ptrRead32 (svmVmcb + VMCB_EXC_INTERCEPTS))
+        nl ()
         putS "[HV] Launching Linux...\n"
         svmRunLoop svmVmcb 1000000
 
