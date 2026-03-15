@@ -194,6 +194,153 @@ let MSR_VM_HSAVE_PA        = 0xC0010117
 let mutable hvTimerActive = 0
 let mutable hvTimerVector = 0x20
 
+// ============================================================================
+// Virtio-MMIO block device emulation
+// ============================================================================
+
+let VMMIO_ADDR = 0xD0000000  // physical address of virtio-mmio device
+let VMMIO_IRQ  = 5
+
+// Device state
+let mutable vmmioStatus     = 0     // device status register
+let mutable vmmioFeaturesSel = 0    // which feature word guest is reading
+let mutable vmmioDriverFeatures = 0
+let mutable vmmioQueueSel   = 0     // selected queue index
+let mutable vmmioQueueNum   = 0     // queue size set by guest
+let mutable vmmioQueueReady = 0
+let mutable vmmioQueueDescLo = 0    // descriptor table physical address
+let mutable vmmioQueueDescHi = 0
+let mutable vmmioQueueDriverLo = 0  // available ring physical address
+let mutable vmmioQueueDriverHi = 0
+let mutable vmmioQueueDeviceLo = 0  // used ring physical address
+let mutable vmmioQueueDeviceHi = 0
+let mutable vmmioIntStatus  = 0
+
+// RAM disk backing store
+let mutable ramdiskBase     = 0     // physical address of RAM disk data
+let ramdiskSectors          = 8192 // 4MB disk
+
+// Virtio-MMIO register read
+let vmmioRead (regOff: int) : int =
+    if regOff = 0x000 then 0x74726976     // MagicValue "virt"
+    elif regOff = 0x004 then 2             // Version 2 (modern)
+    elif regOff = 0x008 then 2             // DeviceID = 2 (block)
+    elif regOff = 0x00C then 0x554D4551   // VendorID "QEMU" (standard)
+    elif regOff = 0x010 then               // DeviceFeatures
+        if vmmioFeaturesSel = 0 then 0     // no special features
+        elif vmmioFeaturesSel = 1 then 1   // VIRTIO_F_VERSION_1 (bit 32 = word1 bit0)
+        else 0
+    elif regOff = 0x034 then 128           // QueueNumMax
+    elif regOff = 0x044 then vmmioQueueReady
+    elif regOff = 0x060 then vmmioIntStatus // InterruptStatus
+    elif regOff = 0x0FC then 0              // ConfigGeneration
+    // Device-specific config: virtio_blk_config at 0x100+
+    elif regOff = 0x100 then ramdiskSectors &&& 0xFFFFFFFF  // capacity low (in 512-byte sectors)
+    elif regOff = 0x104 then 0              // capacity high
+    else 0
+
+// Process a virtio-blk request from the virtqueue
+let vmmioProcessQueue () =
+    if vmmioQueueReady = 0 || vmmioQueueNum = 0 then ()
+    else
+    let descBase = vmmioQueueDescLo   // descriptor table (identity mapped via NPT)
+    let availBase = vmmioQueueDriverLo // available ring
+    let usedBase = vmmioQueueDeviceLo  // used ring
+
+    // Available ring: [flags:u16][idx:u16][ring:u16*queueNum]
+    let availIdx = ptrRead16 (availBase + 2) &&& 0xFFFF
+    // We track our own last-seen index
+    let mutable lastUsed = ptrRead16 (usedBase + 2) &&& 0xFFFF
+
+    // Process all available entries
+    let mutable ai = lastUsed
+    while ai <> availIdx do
+        let ringEntry = ptrRead16 (availBase + 4 + (ai &&& (vmmioQueueNum - 1)) * 2) &&& 0xFFFF
+        // Follow the descriptor chain
+        // Descriptor: [addr:u64][len:u32][flags:u16][next:u16] = 16 bytes
+        let descOff = descBase + ringEntry * 16
+        let hdrAddr = ptrRead64 descOff
+        let hdrLen  = ptrRead32 (descOff + 8)
+        let hdrFlags = ptrRead16 (descOff + 12)
+        let hdrNext = ptrRead16 (descOff + 14)
+
+        // Parse virtio_blk_req header: type(4) + reserved(4) + sector(8)
+        let reqType = ptrRead32 hdrAddr
+        let reqSector = ptrRead64 (hdrAddr + 8)
+
+        // Second descriptor: data buffer
+        let dataDescOff = descBase + (hdrNext &&& 0xFFFF) * 16
+        let dataAddr = ptrRead64 dataDescOff
+        let dataLen  = ptrRead32 (dataDescOff + 8)
+        let dataFlags = ptrRead16 (dataDescOff + 12)
+        let dataNext = ptrRead16 (dataDescOff + 14)
+
+        // Third descriptor: status byte
+        let statDescOff = descBase + (dataNext &&& 0xFFFF) * 16
+        let statAddr = ptrRead64 statDescOff
+
+        // Process request
+        let status =
+            if reqType = 0 then
+                // READ: copy from ramdisk to data buffer
+                let srcOff = reqSector * 512
+                if srcOff + dataLen > ramdiskSectors * 512 then 1  // IOERR
+                else
+                    let mutable bi = 0
+                    while bi < dataLen do
+                        ptrWrite8 (dataAddr + bi) (ptrRead8 (ramdiskBase + srcOff + bi))
+                        bi <- bi + 1
+                    0  // OK
+            elif reqType = 1 then
+                // WRITE: copy from data buffer to ramdisk
+                let dstOff = reqSector * 512
+                if dstOff + dataLen > ramdiskSectors * 512 then 1
+                else
+                    let mutable bi = 0
+                    while bi < dataLen do
+                        ptrWrite8 (ramdiskBase + dstOff + bi) (ptrRead8 (dataAddr + bi))
+                        bi <- bi + 1
+                    0
+            elif reqType = 4 then 0  // GET_ID: return OK
+            else 2  // UNSUPP
+
+        // Write status byte
+        ptrWrite8 statAddr status
+
+        // Add to used ring: [id:u32][len:u32]
+        let usedIdx = lastUsed &&& (vmmioQueueNum - 1)
+        ptrWrite32 (usedBase + 4 + usedIdx * 8) ringEntry
+        ptrWrite32 (usedBase + 4 + usedIdx * 8 + 4) 1  // written length
+        lastUsed <- lastUsed + 1
+
+        ai <- ai + 1
+
+    // Update used ring index
+    ptrWrite16 (usedBase + 2) lastUsed
+    // Set interrupt status (used buffer notification)
+    vmmioIntStatus <- vmmioIntStatus ||| 1
+
+// Virtio-MMIO register write
+let vmmioWrite (regOff: int) (value: int) =
+    if regOff = 0x014 then vmmioFeaturesSel <- value
+    elif regOff = 0x020 then vmmioDriverFeatures <- value
+    elif regOff = 0x024 then ()  // DriverFeaturesSel
+    elif regOff = 0x030 then vmmioQueueSel <- value
+    elif regOff = 0x038 then vmmioQueueNum <- value
+    elif regOff = 0x044 then vmmioQueueReady <- value
+    elif regOff = 0x050 then vmmioProcessQueue ()
+    elif regOff = 0x064 then vmmioIntStatus <- vmmioIntStatus &&& ~~~value
+    elif regOff = 0x070 then
+        if value = 0 then vmmioStatus <- 0; vmmioQueueReady <- 0
+        else vmmioStatus <- value
+    elif regOff = 0x080 then vmmioQueueDescLo <- value
+    elif regOff = 0x084 then vmmioQueueDescHi <- value
+    elif regOff = 0x090 then vmmioQueueDriverLo <- value
+    elif regOff = 0x094 then vmmioQueueDriverHi <- value
+    elif regOff = 0x0A0 then vmmioQueueDeviceLo <- value
+    elif regOff = 0x0A4 then vmmioQueueDeviceHi <- value
+    else ()
+
 let mutable mmioLogBuf = 0
 let mutable mmioLogIdx = 0
 let mmioLogSize        = 4096  // entries, each 32 bytes
@@ -582,7 +729,35 @@ let svmHandleExit (v: int) : int =
 
     elif exitCode = SVM_EXIT_NPF then
         let gpa = ptrRead64 (v + VMCB_EXITINFO2)
+        if hvExitCount < 5 then
+            putS "[HV] NPF @"
+            putx32 gpa
+            nl ()
+        // Check if this is virtio-mmio device
+        if gpa >= VMMIO_ADDR && gpa < VMMIO_ADDR + 0x1000 then
+            let regOff = (gpa - VMMIO_ADDR) &&& 0xFFF
+            let errCode = ptrRead64 (v + VMCB_EXITINFO1)
+            let isWrite = (errCode >>> 1) &&& 1
+            let guestRip = ptrRead64 (v + VMCB_RIP)
+            let decoded = hvDecodeInsn guestRip
+            if decoded >= 0 then
+                let regIdx  = decoded &&& 0xFF
+                let iLen    = (decoded >>> 24) &&& 0xFF
+                if isWrite = 1 then
+                    let value = hvGetGuestReg v regIdx
+                    vmmioWrite regOff value
+                else
+                    let value = vmmioRead regOff
+                    hvSetGuestReg v regIdx value
+                ptrWrite64 (v + VMCB_RIP) (guestRip + iLen)
+                0
+            else
+                putS "[HV] vmmio decode fail @"
+                putx32 (ptrRead64 (v + VMCB_RIP))
+                nl ()
+                1
         // Check if this is LAPIC MMIO (0xFEE00000-0xFEE00FFF)
+        else
         if gpa >= 0xFEE00000 && gpa < 0xFEE01000 then
             let regOff = (gpa - 0xFEE00000) &&& 0xFFF
             let errCode = ptrRead64 (v + VMCB_EXITINFO1)
@@ -825,23 +1000,23 @@ let hvTestHlt () =
             if s &&& 0x7FF = 0 then putS "."
         if readOk = 1 then putS "ok\n" else putS "FAIL\n"
 
-    loadSeg 0x200000 0x1000000 0x447114
-    loadSeg 0x800000 0x1600000 0x0BF000
-    loadSeg 0x8BF000 0x16BF000 0x080AFD
+    loadSeg 0x200000 0x1000000 0x44A1D4
+    loadSeg 0x800000 0x1600000 0x0C1000
+    loadSeg 0x8C1000 0x16C1000 0x081FB2
 
     if readOk <> 1 then
         putS "[HV] Load failed\n"
     else
     // Zero BSS
-    let bssStart = 0x16BF000 + 0x080B15
-    let bssEnd   = 0x16BF000 + 0x157000
+    let bssStart = 0x16C1000 + 0x081FB2
+    let bssEnd   = 0x16C1000 + 0x155000
     memzero bssStart (bssEnd - bssStart)
     putS "[HV] BSS zeroed\n"
 
     // Load initramfs from disk at sector 24576
     let ramdiskAddr = 0x2000000  // 32MB — after kernel
     let ramdiskDiskSect = 24576
-    let ramdiskSize = 1641229  // bytes
+    let ramdiskSize = 1270984  // bytes
     let ramdiskSectors = (ramdiskSize + 511) / 512
     putS "[HV] initramfs "
     putd ramdiskSectors
@@ -876,14 +1051,14 @@ let hvTestHlt () =
     // Command line at 0x20000
     let cmdLine = 0x20000
     // Write command line string byte by byte
-    let cmdStr = "earlyprintk=serial console=ttyS0 rdinit=/init idle=poll"
+    let cmdStr = "earlyprintk=serial console=ttyS0 rdinit=/init idle=poll virtio_mmio.device=4K@0xd0000000:5"
     let mutable ci = 0
-    while ci < 55 do
+    while ci < 90 do
         let ch =
             ptrRead8 (objAddr cmdStr + 16 + ci)
         ptrWrite8 (cmdLine + ci) ch
         ci <- ci + 1
-    ptrWrite8 (cmdLine + 55) 0  // null terminate
+    ptrWrite8 (cmdLine + 90) 0  // null terminate
     ptrWrite32 (bootParams + 0x228) cmdLine
 
     // E820 memory map — simple: 0-640KB usable, 1MB-256MB usable
@@ -1184,8 +1359,20 @@ let hvTestHlt () =
         putS " exc="
         putx32 (ptrRead32 (svmVmcb + VMCB_EXC_INTERCEPTS))
         nl ()
-        // No LAPIC trap — APIC accesses bypass NPT in SVM
-        // Timer delivery via EVENT_INJ in run loop
+        // Trap virtio-mmio device page
+        nptTrapPage VMMIO_ADDR
+        // Allocate RAM disk (16MB)
+        let rdPages = ramdiskSectors * 512 / 4096
+        ramdiskBase <- pageAllocContiguous rdPages
+        if ramdiskBase <> 0 then
+            memzero ramdiskBase (rdPages * 4096)
+            putS "[HV] virtio-blk ramdisk "
+            putd (ramdiskSectors / 2)
+            putS "K @"
+            putx32 ramdiskBase
+            nl ()
+        else
+            putS "[HV] ramdisk alloc fail\n"
 
         putS "[HV] Launching Linux...\n"
         svmRunLoop svmVmcb 1000000
