@@ -30,7 +30,7 @@ KVER="${KVER:-$(uname -r)}"
 KERNEL="${KERNEL:-$HOME/.cache/gpu-qemu/vmlinuz-$KVER}"
 INITRD="${INITRD:-/tmp/gpu-initramfs-gpu.cpio.gz}"
 MEMORY="${MEMORY:-256}"
-TIMEOUT="${TIMEOUT:-30}"
+TIMEOUT="${TIMEOUT:-90}"   # FSCP dispatch shells out to dotnet — first call is slow.
 SOCK="${SOCK:-/tmp/gpu-fakegpu.sock}"
 TRACE="${TRACE:-0}"
 
@@ -40,6 +40,22 @@ BACKEND_LOG="${BACKEND_LOG:-/tmp/gpu-fakegpu.log}"
 if [[ ! -r "$KERNEL" ]]; then
     echo "[run-gpu] no readable kernel at $KERNEL — run tools/qemu/setup.sh first" >&2
     exit 2
+fi
+
+# Ensure the F# emulator binary is built so the backend can shell out.
+GPU_DLL="$ROOT/src/bin/Debug/net10.0/Gpu.dll"
+if [[ ! -f "$GPU_DLL" ]]; then
+    echo "[run-gpu] building Gpu.dll (one-time)..." >&2
+    dotnet build "$ROOT/src/Gpu.fsproj" -nologo -v q > /dev/null
+fi
+
+# Ensure the guest C driver is compiled.
+GUEST_BIN="${GUEST_BIN:-/tmp/gpu-fscp-vadd}"
+if [[ ! -x "$GUEST_BIN" ]] \
+        || [[ "$ROOT/tools/qemu/guest/fscp_vadd.c" -nt "$GUEST_BIN" ]]; then
+    echo "[run-gpu] compiling guest fscp_vadd (static)..." >&2
+    gcc -O2 -static -Wall -Wextra \
+        -o "$GUEST_BIN" "$ROOT/tools/qemu/guest/fscp_vadd.c"
 fi
 
 # 1. Build an initramfs whose /init enumerates PCI devices and prints a proof.
@@ -52,6 +68,9 @@ build_initramfs () {
     for app in sh mount umount cat ls echo hexdump cp mkdir poweroff sleep find; do
         ln -s busybox "$work/bin/$app"
     done
+    # Drop our guest dispatch driver into /bin so /init can run it.
+    cp "$GUEST_BIN" "$work/bin/fscp_vadd"
+    chmod +x "$work/bin/fscp_vadd"
     cat > "$work/init" <<'EOF'
 #!/bin/sh
 mount -t proc proc /proc
@@ -66,12 +85,16 @@ for d in /sys/bus/pci/devices/*; do
     c=$(cat "$d/class" 2>/dev/null)
     echo "[guest] pci $(basename "$d") vendor=$v device=$p class=$c"
 done
-# Sentinel — if our fake AMD appears, the protocol skeleton is working.
 if grep -q '0x1002' /sys/bus/pci/devices/*/vendor 2>/dev/null; then
     echo "GPU-FAKEGPU-VISIBLE: ok"
 else
     echo "GPU-FAKEGPU-VISIBLE: missing"
+    poweroff -f
 fi
+echo "--- guest fscp_vadd ---"
+/bin/fscp_vadd
+fscp_rc=$?
+echo "[guest] fscp_vadd rc=$fscp_rc"
 poweroff -f
 EOF
     chmod +x "$work/init"
@@ -82,7 +105,7 @@ echo "[run-gpu] initramfs: $INITRD ($(wc -c <"$INITRD") bytes)"
 
 # 2. Start the backend.
 rm -f "$SOCK" "$BACKEND_LOG"
-BACKEND_ARGS=( --sock "$SOCK" )
+BACKEND_ARGS=( --sock "$SOCK" --gpu-dll "$GPU_DLL" )
 if [[ "$TRACE" = "1" ]]; then BACKEND_ARGS+=( --trace ); fi
 python3 "$ROOT/tools/qemu/fake_gpu/server.py" "${BACKEND_ARGS[@]}" \
     >"$BACKEND_LOG" 2>&1 &
@@ -140,10 +163,12 @@ cleanup
 echo "--- backend log ---"
 cat "$BACKEND_LOG"
 
-PROOF=$(grep -E 'GPU-FAKEGPU-VISIBLE: (ok|missing)' "$QEMU_LOG" || true)
-echo "[run-gpu] proof: ${PROOF:-MISSING}  (qemu rc=$rc)"
-case "$PROOF" in
-    *"VISIBLE: ok"*)      exit 0 ;;
-    *"VISIBLE: missing"*) exit 1 ;;
-    *)                    exit 2 ;;
+VISIBLE=$(grep -E 'GPU-FAKEGPU-VISIBLE: (ok|missing)' "$QEMU_LOG" || true)
+FSCP=$(grep -E 'FSCP-VADD: (ok|FAIL)' "$QEMU_LOG" || true)
+echo "[run-gpu] visible: ${VISIBLE:-MISSING}"
+echo "[run-gpu] fscp:    ${FSCP:-MISSING}  (qemu rc=$rc)"
+case "$VISIBLE,$FSCP" in
+    *"VISIBLE: ok"*,*"FSCP-VADD: ok"*) exit 0 ;;
+    *"VISIBLE: ok"*,*)                 exit 1 ;;
+    *)                                 exit 2 ;;
 esac

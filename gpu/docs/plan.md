@@ -80,8 +80,9 @@ submitting batch buffers with shader pointers, the same emitter can feed them.
 | self-tests                 | 16/16    | inc. F# quotation → bytes == LLVM        |
 | LLVM round-trip oracle     | green    | tools/llvm_roundtrip.sh + check_all.sh   |
 | QEMU+Linux chassis         | green    | tools/qemu/{setup,build_initramfs,run}.sh|
-| vfio-user fake-AMD         | skeleton | tools/qemu/fake_gpu/server.py + run_with_gpu.sh |
+| vfio-user fake-AMD         | partial  | + FSCP protocol; dispatch shells to F# emu   |
 | Linux guest sees fake GPU  | green    | 1002:67df enumerated, handshake clean    |
+| Linux→backend→emulator E2E | green    | guest fscp_vadd: 64-lane vadd via emulator |
 | F# quotation frontend      | seed     | Buf<T>, workitemX, +/-/*, .[i] get/set   |
 | IR pretty-printer          | green    | Ir.Print.kernel                          |
 | IR validator               | green    | use-before-def + binding checks          |

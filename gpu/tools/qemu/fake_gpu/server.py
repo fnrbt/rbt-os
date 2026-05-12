@@ -41,7 +41,9 @@ import errno
 import os
 import socket
 import struct
+import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -109,9 +111,35 @@ PCI_SUBSYSTEM   = 0x04E2
 # BAR sizes (must be power-of-two; values picked to satisfy amdgpu's GMC/MMIO
 # expectations enough to let the version handshake complete and the kernel
 # enumerate the device. We grow these as the kernel demands.)
-BAR0_SIZE = 0x40_0000        # 4 MB  (MMIO regs)
+BAR0_SIZE = 0x40_0000        # 4 MB  (MMIO regs + FSCP scratch arena)
 BAR2_SIZE = 0x200_0000       # 32 MB (VRAM aperture stand-in)
 BAR5_SIZE = 0x4_0000         # 256K  (doorbells / ROM region)
+
+# FSCP — "fake-shader compute protocol". The first half of BAR0 (the first
+# 0x10000 bytes) is a control-register window; the rest is a scratch arena
+# the guest uses for shader code + kernel args + I/O buffers. All offsets
+# the kernel sees in kernargs are BAR0-relative; the emulator runs with
+# Memory.Base=0 and Memory.Bytes = BAR0 contents.
+FSCP_MAGIC          = 0x46534350    # 'FSCP'
+FSCP_VERSION        = 1
+FSCP_REG_MAGIC      = 0x00
+FSCP_REG_VERSION    = 0x04
+FSCP_REG_CAPS       = 0x08
+FSCP_REG_SHADER_OFF = 0x10
+FSCP_REG_SHADER_SZ  = 0x14
+FSCP_REG_KERNARG    = 0x18
+FSCP_REG_LANES      = 0x20
+FSCP_REG_DISPATCH   = 0x40
+FSCP_REG_STATUS     = 0x44
+FSCP_REG_ERROR      = 0x48
+FSCP_REG_STEPS      = 0x4C
+
+FSCP_STATUS_IDLE    = 0
+FSCP_STATUS_RUNNING = 2
+FSCP_STATUS_DONE    = 1
+FSCP_STATUS_ERROR   = 0xFFFFFFFF
+
+FSCP_ARENA_OFFSET   = 0x10000
 
 
 # ---------------------------------------------------------------------------
@@ -130,6 +158,7 @@ class DmaRegion:
 @dataclass
 class Device:
     name:        str
+    gpu_dll:     Optional[str] = None
     config:      bytearray = field(default_factory=lambda: bytearray(0x100))
     bar0:        bytearray = field(default_factory=lambda: bytearray(BAR0_SIZE))
     bar2:        bytearray = field(default_factory=lambda: bytearray(BAR2_SIZE))
@@ -138,6 +167,10 @@ class Device:
     trace:       bool      = False
 
     def __post_init__(self) -> None:
+        # FSCP control header: magic + version sit at the top of BAR0 so the
+        # guest can verify it's talking to our device.
+        struct.pack_into("<I", self.bar0, FSCP_REG_MAGIC,   FSCP_MAGIC)
+        struct.pack_into("<I", self.bar0, FSCP_REG_VERSION, FSCP_VERSION)
         c = self.config
         struct.pack_into("<H", c, 0x00, PCI_VENDOR_ID)
         struct.pack_into("<H", c, 0x02, PCI_DEVICE_ID)
@@ -364,15 +397,116 @@ class Handlers:
             print(f"[fakegpu] WRITE region={region} off=0x{offset:x} "
                   f"count={count} data=0x{int.from_bytes(data, 'little'):x}",
                   flush=True)
+        # FSCP doorbell: guest writes 1 to BAR0+0x40 to trigger a dispatch.
+        if (region == VFIO_PCI_BAR0_INDEX
+                and offset <= FSCP_REG_DISPATCH < offset + count
+                and count >= 4):
+            v = struct.unpack_from("<I", data, FSCP_REG_DISPATCH - offset)[0]
+            if v == 1:
+                self._fscp_dispatch()
         return struct.pack("<QII", offset, region, count)
+
+    # -- FSCP dispatch ----------------------------------------------------
+    def _fscp_dispatch(self) -> None:
+        """Run the kernel currently programmed in BAR0 through the F#
+        emulator. BAR0's bytes are the kernel's flat memory; the emulator
+        runs with Memory.Base = 0."""
+        if self.dev.gpu_dll is None or not os.path.exists(self.dev.gpu_dll):
+            print(f"[fakegpu] dispatch: no gpu_dll configured "
+                  f"(got {self.dev.gpu_dll!r})", flush=True)
+            struct.pack_into("<I", self.dev.bar0, FSCP_REG_STATUS, FSCP_STATUS_ERROR)
+            struct.pack_into("<I", self.dev.bar0, FSCP_REG_ERROR, errno.ENOEXEC)
+            return
+
+        struct.pack_into("<I", self.dev.bar0, FSCP_REG_STATUS, FSCP_STATUS_RUNNING)
+        struct.pack_into("<I", self.dev.bar0, FSCP_REG_ERROR, 0)
+        struct.pack_into("<I", self.dev.bar0, FSCP_REG_STEPS, 0)
+
+        shader_off = struct.unpack_from("<I", self.dev.bar0, FSCP_REG_SHADER_OFF)[0]
+        shader_sz  = struct.unpack_from("<I", self.dev.bar0, FSCP_REG_SHADER_SZ)[0]
+        kernarg    = struct.unpack_from("<I", self.dev.bar0, FSCP_REG_KERNARG)[0]
+        lanes      = struct.unpack_from("<I", self.dev.bar0, FSCP_REG_LANES)[0] or 64
+        if lanes > 64 or lanes < 1:
+            lanes = 64
+
+        shader = bytes(self.dev.bar0[shader_off: shader_off + shader_sz])
+
+        with tempfile.NamedTemporaryFile(prefix="fscp-shader-", suffix=".bin",
+                                          delete=False) as sf, \
+             tempfile.NamedTemporaryFile(prefix="fscp-mem-", suffix=".bin",
+                                          delete=False) as mf:
+            sf.write(shader)
+            sf.flush()
+            mf.write(bytes(self.dev.bar0))
+            mf.flush()
+            sh_path, mem_path = sf.name, mf.name
+
+        try:
+            result = subprocess.run(
+                ["dotnet", self.dev.gpu_dll, "exec", "amdgcn3",
+                 "--shader",         sh_path,
+                 "--memory",         mem_path,
+                 "--kernarg-offset", f"0x{kernarg:x}",
+                 "--lanes",          str(lanes)],
+                capture_output=True, text=True, timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            struct.pack_into("<I", self.dev.bar0, FSCP_REG_STATUS, FSCP_STATUS_ERROR)
+            struct.pack_into("<I", self.dev.bar0, FSCP_REG_ERROR, errno.ETIMEDOUT)
+            print("[fakegpu] dispatch: emulator timed out", flush=True)
+            return
+        finally:
+            try: os.unlink(sh_path)
+            except OSError: pass
+
+        if result.returncode != 0:
+            struct.pack_into("<I", self.dev.bar0, FSCP_REG_STATUS, FSCP_STATUS_ERROR)
+            struct.pack_into("<I", self.dev.bar0, FSCP_REG_ERROR,
+                             result.returncode & 0xFFFFFFFF)
+            print(f"[fakegpu] dispatch: emulator rc={result.returncode} "
+                  f"stderr={result.stderr.strip()}", flush=True)
+            try: os.unlink(mem_path)
+            except OSError: pass
+            return
+
+        with open(mem_path, "rb") as f:
+            new_mem = f.read()
+        os.unlink(mem_path)
+        # The emulator mutates only the bytes it touches but writes back
+        # the whole image. Restore the full BAR0 from it.
+        self.dev.bar0[:] = new_mem[: len(self.dev.bar0)]
+        # Re-stamp control header in case the emulator's flat writes
+        # clobbered it (shouldn't happen unless the kernel is buggy, but
+        # keeping the magic stable means the guest can keep polling).
+        struct.pack_into("<I", self.dev.bar0, FSCP_REG_MAGIC,   FSCP_MAGIC)
+        struct.pack_into("<I", self.dev.bar0, FSCP_REG_VERSION, FSCP_VERSION)
+
+        steps = 0
+        for line in result.stdout.splitlines():
+            if "steps=" in line:
+                try:
+                    steps = int(line.split("steps=", 1)[1].split()[0])
+                except (IndexError, ValueError):
+                    pass
+        struct.pack_into("<I", self.dev.bar0, FSCP_REG_STATUS, FSCP_STATUS_DONE)
+        struct.pack_into("<I", self.dev.bar0, FSCP_REG_ERROR,  0)
+        struct.pack_into("<I", self.dev.bar0, FSCP_REG_STEPS,  steps)
+        if self.dev.trace:
+            print(f"[fakegpu] FSCP dispatch ok lanes={lanes} steps={steps}",
+                  flush=True)
 
     # -- DEVICE_RESET -----------------------------------------------------
     def reset(self, _payload: bytes, _fds: list[int]) -> bytes:
         # Zero the BARs but preserve config (Linux re-programs BARs after
-        # reset anyway; preserving config keeps the PCI ID stable).
+        # reset anyway; preserving config keeps the PCI ID stable). Re-stamp
+        # the FSCP header into BAR0 so the guest can identify the device
+        # after a reset — otherwise magic reads as zero and the driver
+        # bails out thinking it has the wrong device.
         self.dev.bar0[:] = b"\x00" * len(self.dev.bar0)
         self.dev.bar2[:] = b"\x00" * len(self.dev.bar2)
         self.dev.bar5[:] = b"\x00" * len(self.dev.bar5)
+        struct.pack_into("<I", self.dev.bar0, FSCP_REG_MAGIC,   FSCP_MAGIC)
+        struct.pack_into("<I", self.dev.bar0, FSCP_REG_VERSION, FSCP_VERSION)
         return b""
 
 
@@ -380,7 +514,7 @@ class Handlers:
 # Dispatch loop
 # ---------------------------------------------------------------------------
 
-def serve(sock_path: str, trace: bool) -> int:
+def serve(sock_path: str, trace: bool, gpu_dll: Optional[str]) -> int:
     if os.path.exists(sock_path):
         os.unlink(sock_path)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -389,7 +523,7 @@ def serve(sock_path: str, trace: bool) -> int:
     print(f"[fakegpu] listening on {sock_path}", flush=True)
 
     conn, _ = srv.accept()
-    dev = Device(name="polaris10", trace=trace)
+    dev = Device(name="polaris10", trace=trace, gpu_dll=gpu_dll)
     h = Handlers(dev)
 
     dispatch = {
@@ -455,8 +589,10 @@ def main() -> int:
                     help="path of the unix socket to listen on")
     ap.add_argument("--trace", action="store_true",
                     help="log every command and BAR access")
+    ap.add_argument("--gpu-dll", default=None,
+                    help="path to the compiled F# Gpu.dll (used by FSCP dispatch)")
     args = ap.parse_args()
-    return serve(args.sock, args.trace)
+    return serve(args.sock, args.trace, args.gpu_dll)
 
 
 if __name__ == "__main__":
