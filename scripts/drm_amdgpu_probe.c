@@ -564,18 +564,72 @@ static void probe_kfd(void)
 
     struct kfd_ioctl_get_process_apertures_args ap;
     memset(&ap, 0, sizeof(ap));
+    uint32_t gpu_id = 0;
     if (try_ioctl(fd, AMDKFD_IOC_GET_PROCESS_APERTURES, &ap,
                   "KFD_GET_PROCESS_APERTURES") == 0) {
         printf("[amdgpu] KFD_GET_PROCESS_APERTURES rc=0 nodes=%u\n",
                ap.num_of_nodes);
         for (unsigned i = 0; i < ap.num_of_nodes && i < 7; i++) {
+            gpu_id = ap.process_apertures[i].gpu_id;
             printf("[amdgpu]   node[%u] gpu_id=%u lds=%llx..%llx gpuvm=%llx..%llx\n",
-                   i, ap.process_apertures[i].gpu_id,
+                   i, gpu_id,
                    (unsigned long long)ap.process_apertures[i].lds_base,
                    (unsigned long long)ap.process_apertures[i].lds_limit,
                    (unsigned long long)ap.process_apertures[i].gpuvm_base,
                    (unsigned long long)ap.process_apertures[i].gpuvm_limit);
         }
+    }
+
+    /* Clock counters — first sensor-ish data path through kfd. */
+    struct kfd_ioctl_get_clock_counters_args clk;
+    memset(&clk, 0, sizeof(clk));
+    clk.gpu_id = gpu_id;
+    if (try_ioctl(fd, AMDKFD_IOC_GET_CLOCK_COUNTERS, &clk,
+                  "KFD_GET_CLOCK_COUNTERS") == 0) {
+        printf("[amdgpu] KFD_GET_CLOCK_COUNTERS rc=0 gpu_clk=%llu cpu_clk=%llu "
+               "sys_clk=%llu sys_freq=%llu\n",
+               (unsigned long long)clk.gpu_clock_counter,
+               (unsigned long long)clk.cpu_clock_counter,
+               (unsigned long long)clk.system_clock_counter,
+               (unsigned long long)clk.system_clock_freq);
+    }
+
+    /* ACQUIRE_VM — binds a drm render fd as this kfd process's VM. */
+    int drm_render = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    if (drm_render >= 0 && gpu_id) {
+        struct kfd_ioctl_acquire_vm_args avm;
+        memset(&avm, 0, sizeof(avm));
+        avm.drm_fd = (uint32_t)drm_render;
+        avm.gpu_id = gpu_id;
+        if (try_ioctl(fd, AMDKFD_IOC_ACQUIRE_VM, &avm, "KFD_ACQUIRE_VM") == 0) {
+            printf("[amdgpu] KFD_ACQUIRE_VM rc=0 gpu_id=%u\n", gpu_id);
+        }
+
+        /* ALLOC_MEMORY_OF_GPU — kfd-tracked allocation. */
+        struct kfd_ioctl_alloc_memory_of_gpu_args alloc;
+        memset(&alloc, 0, sizeof(alloc));
+        alloc.size = 4096;
+        alloc.va_addr = 0x600000;
+        alloc.gpu_id = gpu_id;
+        alloc.flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT;
+        if (try_ioctl(fd, AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &alloc,
+                      "KFD_ALLOC_MEMORY_OF_GPU") == 0) {
+            printf("[amdgpu] KFD_ALLOC_MEMORY_OF_GPU rc=0 handle=0x%llx "
+                   "mmap_offset=0x%llx\n",
+                   (unsigned long long)alloc.handle,
+                   (unsigned long long)alloc.mmap_offset);
+            /* Free what we just allocated to keep the state clean. */
+            struct kfd_ioctl_free_memory_of_gpu_args freeargs;
+            memset(&freeargs, 0, sizeof(freeargs));
+            freeargs.handle = alloc.handle;
+            try_ioctl(fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &freeargs,
+                      "KFD_FREE_MEMORY_OF_GPU");
+        }
+        close(drm_render);
+    } else if (drm_render < 0) {
+        fprintf(stderr, "[amdgpu] open /dev/dri/renderD128 for kfd rc=-1 errno=%d\n",
+                errno);
+        g_fail++;
     }
 
     close(fd);
@@ -886,6 +940,178 @@ out:
     munmap(ib_cpu, 4096);
 }
 
+/* Stress test: SDMA copy of a full 1 MB BO (256 4K pages). Validates that
+ * the VM walker and DMA paths hold up under multi-page contiguous transfers.
+ * Mirrors probe_sdma_real_copy but with much larger BOs. */
+static int alloc_mapped_bo_size(int fd, uint64_t va, uint32_t size,
+                                uint32_t *out_handle,
+                                uint64_t *out_mmap_offset,
+                                const char *label)
+{
+    union drm_amdgpu_gem_create gc;
+    memset(&gc, 0, sizeof(gc));
+    gc.in.bo_size = size;
+    gc.in.alignment = 4096;
+    gc.in.domains = AMDGPU_GEM_DOMAIN_GTT;
+    char l[64];
+    snprintf(l, sizeof(l), "STRESS_%s_CREATE", label);
+    if (try_ioctl(fd, DRM_IOCTL_AMDGPU_GEM_CREATE, &gc, l) < 0)
+        return -1;
+    *out_handle = gc.out.handle;
+
+    struct drm_amdgpu_gem_va va_op;
+    memset(&va_op, 0, sizeof(va_op));
+    va_op.handle = *out_handle;
+    va_op.operation = AMDGPU_VA_OP_MAP;
+    va_op.flags = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_PAGE_EXECUTABLE;
+    va_op.va_address = va;
+    va_op.offset_in_bo = 0;
+    va_op.map_size = size;
+    snprintf(l, sizeof(l), "STRESS_%s_VA_MAP", label);
+    if (try_ioctl(fd, DRM_IOCTL_AMDGPU_GEM_VA, &va_op, l) < 0)
+        return -1;
+
+    union drm_amdgpu_gem_mmap gm;
+    memset(&gm, 0, sizeof(gm));
+    gm.in.handle = *out_handle;
+    snprintf(l, sizeof(l), "STRESS_%s_MMAP", label);
+    if (try_ioctl(fd, DRM_IOCTL_AMDGPU_GEM_MMAP, &gm, l) < 0)
+        return -1;
+    *out_mmap_offset = gm.out.addr_ptr;
+    return 0;
+}
+
+static void probe_sdma_stress_copy(int fd, uint32_t ctx_id)
+{
+    printf("[amdgpu] --- SDMA stress copy (1 MB) ---\n");
+    const uint32_t copy_bytes = 1024 * 1024;
+    const uint64_t va_src = 0x100000;
+    const uint64_t va_dst = 0x300000;
+    const uint64_t va_ib  = 0x500000;
+
+    uint32_t src_handle = 0, dst_handle = 0, ib_handle = 0;
+    uint64_t src_off = 0, dst_off = 0, ib_off = 0;
+    if (alloc_mapped_bo_size(fd, va_src, copy_bytes, &src_handle, &src_off, "src") < 0) return;
+    if (alloc_mapped_bo_size(fd, va_dst, copy_bytes, &dst_handle, &dst_off, "dst") < 0) return;
+    if (alloc_mapped_bo_size(fd, va_ib, 4096, &ib_handle, &ib_off, "ib") < 0) return;
+
+    void *src_cpu = mmap(NULL, copy_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, src_off);
+    void *dst_cpu = mmap(NULL, copy_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, dst_off);
+    void *ib_cpu  = mmap(NULL, 4096,        PROT_READ | PROT_WRITE, MAP_SHARED, fd, ib_off);
+    if (src_cpu == MAP_FAILED || dst_cpu == MAP_FAILED || ib_cpu == MAP_FAILED) {
+        fprintf(stderr, "[amdgpu] stress mmap failed errno=%d\n", errno);
+        g_fail++;
+        return;
+    }
+    g_pass++;
+
+    /* Write a per-page sentinel so we can detect any page that doesn't
+     * propagate. Page N's first 4 bytes are 0xDEAD0000 | N. */
+    uint8_t *src_b = (uint8_t *)src_cpu;
+    memset(src_b, 0x55, copy_bytes);
+    for (uint32_t page = 0; page < copy_bytes / 4096; page++) {
+        uint32_t magic = 0xDEAD0000 | page;
+        memcpy(src_b + page * 4096, &magic, 4);
+    }
+    memset(dst_cpu, 0xAA, copy_bytes);
+    msync(src_cpu, copy_bytes, MS_SYNC);
+    msync(dst_cpu, copy_bytes, MS_SYNC);
+
+    uint32_t *ib = (uint32_t *)ib_cpu;
+    ib[0] = 0x00000001u;             /* SDMA COPY_LINEAR */
+    ib[1] = copy_bytes - 1;          /* byte count minus 1 */
+    ib[2] = 0;
+    ib[3] = (uint32_t)(va_src & 0xFFFFFFFFu);
+    ib[4] = (uint32_t)(va_src >> 32);
+    ib[5] = (uint32_t)(va_dst & 0xFFFFFFFFu);
+    ib[6] = (uint32_t)(va_dst >> 32);
+    msync(ib_cpu, 4096, MS_SYNC);
+
+    struct drm_amdgpu_bo_list_entry entries[3] = {0};
+    entries[0].bo_handle = ib_handle;
+    entries[1].bo_handle = src_handle;
+    entries[2].bo_handle = dst_handle;
+    union drm_amdgpu_bo_list bl;
+    memset(&bl, 0, sizeof(bl));
+    bl.in.operation = AMDGPU_BO_LIST_OP_CREATE;
+    bl.in.bo_number = 3;
+    bl.in.bo_info_size = sizeof(entries[0]);
+    bl.in.bo_info_ptr = (uintptr_t)entries;
+    if (try_ioctl(fd, DRM_IOCTL_AMDGPU_BO_LIST, &bl, "STRESS_BO_LIST") < 0)
+        goto out;
+
+    struct drm_amdgpu_cs_chunk_ib ib_chunk;
+    memset(&ib_chunk, 0, sizeof(ib_chunk));
+    ib_chunk.va_start = va_ib;
+    ib_chunk.ib_bytes = 7 * 4;
+    ib_chunk.ip_type = AMDGPU_HW_IP_DMA;
+
+    struct drm_amdgpu_cs_chunk chunk;
+    memset(&chunk, 0, sizeof(chunk));
+    chunk.chunk_id = AMDGPU_CHUNK_ID_IB;
+    chunk.length_dw = sizeof(ib_chunk) / 4;
+    chunk.chunk_data = (uintptr_t)&ib_chunk;
+    uint64_t chunk_ptrs[1] = { (uintptr_t)&chunk };
+
+    union drm_amdgpu_cs cs;
+    memset(&cs, 0, sizeof(cs));
+    cs.in.ctx_id = ctx_id;
+    cs.in.bo_list_handle = bl.out.list_handle;
+    cs.in.num_chunks = 1;
+    cs.in.chunks = (uintptr_t)chunk_ptrs;
+    if (try_ioctl(fd, DRM_IOCTL_AMDGPU_CS, &cs, "STRESS_CS_SUBMIT") < 0)
+        goto out;
+    printf("[amdgpu] STRESS_CS_SUBMIT rc=0 fence=0x%llx bytes=%u\n",
+           (unsigned long long)cs.out.handle, copy_bytes);
+
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t deadline = (uint64_t)ts.tv_sec * 1000000000ull
+                       + (uint64_t)ts.tv_nsec + 10000000000ull;
+    union drm_amdgpu_wait_cs wcs;
+    memset(&wcs, 0, sizeof(wcs));
+    wcs.in.handle = cs.out.handle;
+    wcs.in.timeout = deadline;
+    wcs.in.ip_type = AMDGPU_HW_IP_DMA;
+    wcs.in.ctx_id = ctx_id;
+    if (try_ioctl(fd, DRM_IOCTL_AMDGPU_WAIT_CS, &wcs, "STRESS_CS_WAIT") < 0)
+        goto out;
+
+    /* Verify every page propagated correctly */
+    uint32_t mismatches = 0;
+    uint32_t first_mismatch_page = 0;
+    uint32_t pages = copy_bytes / 4096;
+    uint8_t *dst_b = (uint8_t *)dst_cpu;
+    for (uint32_t page = 0; page < pages; page++) {
+        uint32_t want = 0xDEAD0000 | page;
+        uint32_t got;
+        memcpy(&got, dst_b + page * 4096, 4);
+        if (got != want) {
+            if (mismatches == 0) first_mismatch_page = page;
+            mismatches++;
+        }
+        /* Also verify the 0x55 fill in middle of page */
+        if (dst_b[page * 4096 + 100] != 0x55) {
+            if (mismatches == 0) first_mismatch_page = page;
+            mismatches++;
+        }
+    }
+    if (mismatches == 0) {
+        printf("[amdgpu] STRESS_VERIFY rc=0 match (%u bytes / %u pages)\n",
+               copy_bytes, pages);
+        g_pass++;
+    } else {
+        printf("[amdgpu] STRESS_VERIFY rc=-1 mismatches=%u first_page=%u\n",
+               mismatches, first_mismatch_page);
+        g_fail++;
+    }
+
+out:
+    munmap(src_cpu, copy_bytes);
+    munmap(dst_cpu, copy_bytes);
+    munmap(ib_cpu, 4096);
+}
+
 static void probe_render_node(const char *path)
 {
     int fd = open_amdgpu_node(path);
@@ -946,6 +1172,7 @@ static void probe_render_node(const char *path)
         probe_cs_submission_ip(fd, ctx_id, AMDGPU_HW_IP_COMPUTE, "compute", 0x20000);
         probe_cs_submission_ip(fd, ctx_id, AMDGPU_HW_IP_DMA,     "dma",     0x30000);
         probe_sdma_real_copy(fd, ctx_id);
+        probe_sdma_stress_copy(fd, ctx_id);
         probe_compute_dispatch(fd, ctx_id);
         memset(&ctx, 0, sizeof(ctx));
         ctx.in.op = AMDGPU_CTX_OP_FREE_CTX;
