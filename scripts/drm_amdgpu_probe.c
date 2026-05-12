@@ -581,6 +581,144 @@ static void probe_kfd(void)
     close(fd);
 }
 
+/* Forward decl — defined below */
+static int alloc_mapped_bo(int fd, uint64_t va, uint32_t *out_handle,
+                           uint64_t *out_mmap_offset, const char *label);
+
+/* PACKET3 header builder. count = num_data_dwords - 1 (so total packet
+ * length = count + 2 dwords including header). */
+#define PACKET3_HEADER(op, count) (0xC0000000u | (((count) & 0x3FFFu) << 16) | (((op) & 0xFFu) << 8))
+#define PACKET3_SET_SH_REG 0x76
+#define PACKET3_DISPATCH_DIRECT 0x15
+
+/* Polaris VI compute SH-register dword offsets (relative to 0x2C00 base) */
+#define mmCOMPUTE_NUM_THREAD_X 0x207
+#define mmCOMPUTE_NUM_THREAD_Y 0x208
+#define mmCOMPUTE_NUM_THREAD_Z 0x209
+#define mmCOMPUTE_PGM_LO       0x20C
+#define mmCOMPUTE_PGM_HI       0x20D
+#define mmCOMPUTE_PGM_RSRC1    0x212
+#define mmCOMPUTE_PGM_RSRC2    0x213
+
+/* End-to-end compute dispatch test. Allocates a shader BO with a trivial
+ * GCN3 program (s_endpgm), allocates an IB BO with SET_SH_REG packets +
+ * DISPATCH_DIRECT, submits on COMPUTE ring, waits for completion. The
+ * backend's dispatch decoder should see and log the shader VA + dims. */
+static void probe_compute_dispatch(int fd, uint32_t ctx_id)
+{
+    printf("[amdgpu] --- compute dispatch ---\n");
+
+    const uint64_t va_shader = 0x80000;
+    const uint64_t va_ib     = 0xA0000;
+
+    uint32_t sh_handle = 0, ib_handle = 0;
+    uint64_t sh_off = 0, ib_off = 0;
+    if (alloc_mapped_bo(fd, va_shader, &sh_handle, &sh_off, "shader") < 0) return;
+    if (alloc_mapped_bo(fd, va_ib,     &ib_handle, &ib_off, "dispatch_ib") < 0) return;
+
+    void *sh_cpu = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, sh_off);
+    void *ib_cpu = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, ib_off);
+    if (sh_cpu == MAP_FAILED || ib_cpu == MAP_FAILED) {
+        fprintf(stderr, "[amdgpu] compute dispatch mmap failed errno=%d\n", errno);
+        g_fail++;
+        return;
+    }
+    g_pass++;
+
+    /* GCN3 s_endpgm. Padding rest of page with NOPs (0xBF800000 = s_nop 0). */
+    uint32_t *shader = (uint32_t *)sh_cpu;
+    shader[0] = 0xBF810000u;  /* s_endpgm */
+    for (int i = 1; i < 1024; i++) shader[i] = 0xBF800000u;  /* s_nop 0 */
+    msync(sh_cpu, 4096, MS_SYNC);
+
+    /* Build the IB. */
+    uint32_t *ib = (uint32_t *)ib_cpu;
+    int i = 0;
+    /* SET_SH_REG: PGM_LO + PGM_HI consecutively (count=2 → header count=2) */
+    ib[i++] = PACKET3_HEADER(PACKET3_SET_SH_REG, 2);
+    ib[i++] = mmCOMPUTE_PGM_LO;
+    ib[i++] = (uint32_t)(va_shader >> 8) & 0xFFFFFFFFu; /* PGM_LO */
+    ib[i++] = (uint32_t)(va_shader >> 40) & 0xFFu;      /* PGM_HI */
+    /* SET_SH_REG: RSRC1 + RSRC2 */
+    ib[i++] = PACKET3_HEADER(PACKET3_SET_SH_REG, 2);
+    ib[i++] = mmCOMPUTE_PGM_RSRC1;
+    ib[i++] = 0x00000040u; /* VGPRS=4 (i.e. 1 block of 4), SGPRS=0 */
+    ib[i++] = 0x00000092u; /* USER_SGPR=2, TGID_X_EN, LDS=0 */
+    /* SET_SH_REG: NUM_THREAD_X/Y/Z */
+    ib[i++] = PACKET3_HEADER(PACKET3_SET_SH_REG, 3);
+    ib[i++] = mmCOMPUTE_NUM_THREAD_X;
+    ib[i++] = 1; /* X */
+    ib[i++] = 1; /* Y */
+    ib[i++] = 1; /* Z */
+    /* DISPATCH_DIRECT: 1x1x1 grid */
+    ib[i++] = PACKET3_HEADER(PACKET3_DISPATCH_DIRECT, 3);
+    ib[i++] = 1; /* dim X */
+    ib[i++] = 1; /* dim Y */
+    ib[i++] = 1; /* dim Z */
+    ib[i++] = 0x00000001u; /* DISPATCH_INITIATOR.COMPUTE_SHADER_EN */
+    __u32 ib_dws = (__u32)i;
+    msync(ib_cpu, 4096, MS_SYNC);
+    printf("[amdgpu] compute IB built dws=%u shader_va=0x%llx ib_va=0x%llx\n",
+           ib_dws, (unsigned long long)va_shader, (unsigned long long)va_ib);
+
+    /* BO list with shader + IB so both are resident */
+    struct drm_amdgpu_bo_list_entry entries[2] = {0};
+    entries[0].bo_handle = ib_handle;
+    entries[1].bo_handle = sh_handle;
+    union drm_amdgpu_bo_list bl;
+    memset(&bl, 0, sizeof(bl));
+    bl.in.operation = AMDGPU_BO_LIST_OP_CREATE;
+    bl.in.bo_number = 2;
+    bl.in.bo_info_size = sizeof(entries[0]);
+    bl.in.bo_info_ptr = (uintptr_t)entries;
+    if (try_ioctl(fd, DRM_IOCTL_AMDGPU_BO_LIST, &bl, "DISPATCH_BO_LIST") < 0)
+        goto out;
+
+    struct drm_amdgpu_cs_chunk_ib ib_chunk;
+    memset(&ib_chunk, 0, sizeof(ib_chunk));
+    ib_chunk.va_start = va_ib;
+    ib_chunk.ib_bytes = ib_dws * 4;
+    ib_chunk.ip_type = AMDGPU_HW_IP_COMPUTE;
+
+    struct drm_amdgpu_cs_chunk chunk;
+    memset(&chunk, 0, sizeof(chunk));
+    chunk.chunk_id = AMDGPU_CHUNK_ID_IB;
+    chunk.length_dw = sizeof(ib_chunk) / 4;
+    chunk.chunk_data = (uintptr_t)&ib_chunk;
+    uint64_t chunk_ptrs[1] = { (uintptr_t)&chunk };
+
+    union drm_amdgpu_cs cs;
+    memset(&cs, 0, sizeof(cs));
+    cs.in.ctx_id = ctx_id;
+    cs.in.bo_list_handle = bl.out.list_handle;
+    cs.in.num_chunks = 1;
+    cs.in.chunks = (uintptr_t)chunk_ptrs;
+    if (try_ioctl(fd, DRM_IOCTL_AMDGPU_CS, &cs, "DISPATCH_CS_SUBMIT") < 0)
+        goto out;
+    printf("[amdgpu] DISPATCH_CS_SUBMIT rc=0 fence=0x%llx\n",
+           (unsigned long long)cs.out.handle);
+
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t deadline = (uint64_t)ts.tv_sec * 1000000000ull
+                       + (uint64_t)ts.tv_nsec + 5000000000ull;
+    union drm_amdgpu_wait_cs wcs;
+    memset(&wcs, 0, sizeof(wcs));
+    wcs.in.handle = cs.out.handle;
+    wcs.in.timeout = deadline;
+    wcs.in.ip_type = AMDGPU_HW_IP_COMPUTE;
+    wcs.in.ctx_id = ctx_id;
+    if (try_ioctl(fd, DRM_IOCTL_AMDGPU_WAIT_CS, &wcs, "DISPATCH_CS_WAIT") < 0)
+        goto out;
+    printf("[amdgpu] DISPATCH_CS_WAIT rc=0 status=%llu (%s)\n",
+           (unsigned long long)wcs.out.status,
+           wcs.out.status == 0 ? "completed" : "still-busy");
+
+out:
+    munmap(sh_cpu, 4096);
+    munmap(ib_cpu, 4096);
+}
+
 /* Allocate a 4K GTT BO mapped at the given GPU VA, return CPU mmap pointer +
  * handle (caller owns and must unmap/close). */
 static int alloc_mapped_bo(int fd, uint64_t va, uint32_t *out_handle,
@@ -808,6 +946,7 @@ static void probe_render_node(const char *path)
         probe_cs_submission_ip(fd, ctx_id, AMDGPU_HW_IP_COMPUTE, "compute", 0x20000);
         probe_cs_submission_ip(fd, ctx_id, AMDGPU_HW_IP_DMA,     "dma",     0x30000);
         probe_sdma_real_copy(fd, ctx_id);
+        probe_compute_dispatch(fd, ctx_id);
         memset(&ctx, 0, sizeof(ctx));
         ctx.in.op = AMDGPU_CTX_OP_FREE_CTX;
         ctx.in.ctx_id = ctx_id;
