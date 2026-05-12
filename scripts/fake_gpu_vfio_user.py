@@ -2699,8 +2699,9 @@ class VfioUserFakeGpu:
             return True
         shader_va = st["shader_va"]
         # Compute IBs run with the same VM context as the IB itself.
-        peek = self._amdgpu_gpu_read(shader_va, 16) if shader_va else None
-        peek_hex = peek.hex() if peek else "n/a"
+        peek_bytes = max(16, self.args.amdgpu_shader_peek_bytes)
+        peek = self._amdgpu_gpu_read(shader_va, peek_bytes) if shader_va else None
+        peek_hex = peek[:16].hex() if peek else "n/a"
         if self.args.trace_access:
             print(
                 f"[vfio-fakegpu] amdgpu {label} dispatch-direct "
@@ -2712,7 +2713,61 @@ class VfioUserFakeGpu:
                 f"initiator={initiator} shader_first16={peek_hex}",
                 flush=True,
             )
+        if peek and self.args.amdgpu_dispatch_dump_dir:
+            self._amdgpu_dispatch_dump(
+                label, dim_x, dim_y, dim_z, st, peek, initiator
+            )
         return True
+
+    def _amdgpu_dispatch_dump(self, label, dim_x, dim_y, dim_z, st, shader_bytes, initiator):
+        """Write a self-contained dispatch dump: shader bytes + JSON metadata.
+
+        Layout per dispatch (atomically named):
+          dispatch_NNN.json — grid, threadgroup, rsrc, user_data, vmid
+          shader_NNN.bin    — raw shader bytes read from guest memory
+
+        This is the hand-off format an ISA emulator (e.g. ../gpu's Gpu.AmdEmu)
+        would consume: load shader_NNN.bin as the GCN3 program, read JSON for
+        the kernel parameters, walk USER_DATA[0..15] to find kernarg pointers
+        (which in turn point into guest RAM the emulator can also read)."""
+        import json
+        import os as os_mod
+        os_mod.makedirs(self.args.amdgpu_dispatch_dump_dir, exist_ok=True)
+        if not hasattr(self, "_amdgpu_dispatch_counter"):
+            self._amdgpu_dispatch_counter = 0
+        idx = self._amdgpu_dispatch_counter
+        self._amdgpu_dispatch_counter += 1
+        base = os_mod.path.join(
+            self.args.amdgpu_dispatch_dump_dir, f"dispatch_{idx:04d}"
+        )
+        with open(base + ".bin", "wb") as fh:
+            fh.write(shader_bytes)
+        meta = {
+            "ring": label,
+            "vmid": self.amdgpu_current_vmid,
+            "shader_va": st["shader_va"],
+            "shader_size": len(shader_bytes),
+            "grid_x": dim_x,
+            "grid_y": dim_y,
+            "grid_z": dim_z,
+            "threadgroup_x": st["num_thread_x"],
+            "threadgroup_y": st["num_thread_y"],
+            "threadgroup_z": st["num_thread_z"],
+            "compute_pgm_rsrc1": st["rsrc1"],
+            "compute_pgm_rsrc2": st["rsrc2"],
+            "user_data": st["user_data"],
+            "dispatch_initiator": initiator,
+            "isa": "amdgcn-gfx803",
+            "format": 1,
+        }
+        with open(base + ".json", "w") as fh:
+            json.dump(meta, fh, indent=2)
+        if self.args.trace_access:
+            print(
+                f"[vfio-fakegpu] amdgpu {label} dispatch-dump idx={idx} "
+                f"base={base} bytes={len(shader_bytes)}",
+                flush=True,
+            )
 
     def _amdgpu_gfx_dispatch_indirect(self, count, ring_base, ring_size_dw, rptr, label="gfx"):
         """PACKET3_DISPATCH_INDIRECT — workgroup count read from memory.
@@ -3738,6 +3793,19 @@ def main():
     parser.add_argument("--amdgpu-polaris-shim", action="store_true")
     parser.add_argument("--amdgpu-vram-mb", type=parse_int, default=16)
     parser.add_argument("--amdgpu-count-low-vram-pixels", action="store_true")
+    parser.add_argument(
+        "--amdgpu-dispatch-dump-dir",
+        default=None,
+        help="When set, every compute DISPATCH_DIRECT writes "
+             "dispatch_NNN.json + shader_NNN.bin into this directory. "
+             "Self-contained hand-off format for downstream ISA emulators.",
+    )
+    parser.add_argument(
+        "--amdgpu-shader-peek-bytes",
+        type=parse_int,
+        default=64,
+        help="How many bytes of shader to read (and dump) per dispatch.",
+    )
     parser.add_argument("--probe-no-fb", action="store_true")
     args = parser.parse_args()
 

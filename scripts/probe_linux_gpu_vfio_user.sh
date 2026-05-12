@@ -266,6 +266,12 @@ fi
 if [[ "$AMDGPU_POLARIS_SHIM" = "1" ]]; then
     BACKEND_ARGS+=(--amdgpu-polaris-shim --amdgpu-vram-mb "$AMDGPU_VRAM_MB")
 fi
+if [[ -n "${AMDGPU_DISPATCH_DUMP_DIR:-}" ]]; then
+    BACKEND_ARGS+=(--amdgpu-dispatch-dump-dir "$AMDGPU_DISPATCH_DUMP_DIR")
+fi
+if [[ -n "${AMDGPU_SHADER_PEEK_BYTES:-}" ]]; then
+    BACKEND_ARGS+=(--amdgpu-shader-peek-bytes "$AMDGPU_SHADER_PEEK_BYTES")
+fi
 if [[ "$PCI_MSI_CAP" = "1" ]]; then
     BACKEND_ARGS+=(--pci-msi-cap)
 fi
