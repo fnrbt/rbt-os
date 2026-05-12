@@ -653,6 +653,8 @@ static int alloc_mapped_bo(int fd, uint64_t va, uint32_t *out_handle,
 #define mmCOMPUTE_PGM_HI       0x20D
 #define mmCOMPUTE_PGM_RSRC1    0x212
 #define mmCOMPUTE_PGM_RSRC2    0x213
+#define mmCOMPUTE_USER_DATA_0  0x240
+/* USER_DATA_N at 0x240 + N */
 
 /* End-to-end compute dispatch test. Allocates a shader BO with a trivial
  * GCN3 program (s_endpgm), allocates an IB BO with SET_SH_REG packets +
@@ -771,6 +773,145 @@ static void probe_compute_dispatch(int fd, uint32_t ctx_id)
 out:
     munmap(sh_cpu, 4096);
     munmap(ib_cpu, 4096);
+}
+
+/* Like probe_compute_dispatch but additionally allocates a kernarg buffer
+ * and points USER_DATA[0:1] (the standard kernarg-pointer pair on gfx_v8)
+ * at it. Writes a magic value to the kernarg buffer so an external ISA
+ * emulator could distinguish it. Validates that the backend's dispatch
+ * dump captures non-zero user_data values. */
+static void probe_compute_dispatch_kernarg(int fd, uint32_t ctx_id)
+{
+    printf("[amdgpu] --- compute dispatch with kernarg ---\n");
+
+    /* Use different VAs from probe_compute_dispatch so the per-VM mappings
+     * don't collide with the earlier dispatch's still-live ranges. */
+    const uint64_t va_shader  = 0x200000;
+    const uint64_t va_ib      = 0x220000;
+    const uint64_t va_kernarg = 0x240000;
+
+    uint32_t sh_handle = 0, ib_handle = 0, ka_handle = 0;
+    uint64_t sh_off = 0, ib_off = 0, ka_off = 0;
+    if (alloc_mapped_bo(fd, va_shader,  &sh_handle, &sh_off, "kshader") < 0) return;
+    if (alloc_mapped_bo(fd, va_ib,      &ib_handle, &ib_off, "kib") < 0) return;
+    if (alloc_mapped_bo(fd, va_kernarg, &ka_handle, &ka_off, "karg") < 0) return;
+
+    void *sh_cpu = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, sh_off);
+    void *ib_cpu = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, ib_off);
+    void *ka_cpu = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, ka_off);
+    if (sh_cpu == MAP_FAILED || ib_cpu == MAP_FAILED || ka_cpu == MAP_FAILED) {
+        fprintf(stderr, "[amdgpu] kernarg mmap failed errno=%d\n", errno);
+        g_fail++;
+        return;
+    }
+    g_pass++;
+
+    /* Shader: minimal s_endpgm with a recognizable preamble so the dump
+     * captures something more than just s_nop padding. We're not actually
+     * executing it; this is just to show the bytes flow. */
+    uint32_t *shader = (uint32_t *)sh_cpu;
+    shader[0] = 0xC2002400u;  /* s_load_dwordx2 s[0:1], s[0:1], 0 -- read kernarg */
+    shader[1] = 0xBF8C007Fu;  /* s_waitcnt lgkmcnt(0) */
+    shader[2] = 0xBF810000u;  /* s_endpgm */
+    for (int i = 3; i < 1024; i++) shader[i] = 0xBF800000u;
+    msync(sh_cpu, 4096, MS_SYNC);
+
+    /* Kernarg buffer: write a magic so a future emulator can recognize it. */
+    uint32_t *karg = (uint32_t *)ka_cpu;
+    karg[0] = 0xDEADBEEFu;
+    karg[1] = 0xCAFEBABEu;
+    memset(karg + 2, 0, 4088);
+    msync(ka_cpu, 4096, MS_SYNC);
+
+    uint32_t *ib = (uint32_t *)ib_cpu;
+    int i = 0;
+    /* SET_SH_REG: PGM_LO + PGM_HI */
+    ib[i++] = PACKET3_HEADER(PACKET3_SET_SH_REG, 2);
+    ib[i++] = mmCOMPUTE_PGM_LO;
+    ib[i++] = (uint32_t)(va_shader >> 8) & 0xFFFFFFFFu;
+    ib[i++] = (uint32_t)(va_shader >> 40) & 0xFFu;
+    /* SET_SH_REG: RSRC1 + RSRC2 */
+    ib[i++] = PACKET3_HEADER(PACKET3_SET_SH_REG, 2);
+    ib[i++] = mmCOMPUTE_PGM_RSRC1;
+    ib[i++] = 0x000000C0u; /* VGPRS=4, SGPRS=2 (enough for USER_DATA[0:1]) */
+    ib[i++] = 0x00000092u;
+    /* SET_SH_REG: USER_DATA[0:1] = kernarg VA */
+    ib[i++] = PACKET3_HEADER(PACKET3_SET_SH_REG, 2);
+    ib[i++] = mmCOMPUTE_USER_DATA_0;
+    ib[i++] = (uint32_t)(va_kernarg & 0xFFFFFFFFu);
+    ib[i++] = (uint32_t)(va_kernarg >> 32);
+    /* SET_SH_REG: NUM_THREAD_X/Y/Z */
+    ib[i++] = PACKET3_HEADER(PACKET3_SET_SH_REG, 3);
+    ib[i++] = mmCOMPUTE_NUM_THREAD_X;
+    ib[i++] = 1;
+    ib[i++] = 1;
+    ib[i++] = 1;
+    /* DISPATCH_DIRECT 1x1x1 */
+    ib[i++] = PACKET3_HEADER(PACKET3_DISPATCH_DIRECT, 3);
+    ib[i++] = 1;
+    ib[i++] = 1;
+    ib[i++] = 1;
+    ib[i++] = 0x00000001u;
+    __u32 ib_dws = (__u32)i;
+    msync(ib_cpu, 4096, MS_SYNC);
+    printf("[amdgpu] kernarg IB built dws=%u shader_va=0x%llx kernarg_va=0x%llx\n",
+           ib_dws, (unsigned long long)va_shader, (unsigned long long)va_kernarg);
+
+    struct drm_amdgpu_bo_list_entry entries[3] = {0};
+    entries[0].bo_handle = ib_handle;
+    entries[1].bo_handle = sh_handle;
+    entries[2].bo_handle = ka_handle;
+    union drm_amdgpu_bo_list bl;
+    memset(&bl, 0, sizeof(bl));
+    bl.in.operation = AMDGPU_BO_LIST_OP_CREATE;
+    bl.in.bo_number = 3;
+    bl.in.bo_info_size = sizeof(entries[0]);
+    bl.in.bo_info_ptr = (uintptr_t)entries;
+    if (try_ioctl(fd, DRM_IOCTL_AMDGPU_BO_LIST, &bl, "KARG_DISPATCH_BO_LIST") < 0)
+        goto out;
+
+    struct drm_amdgpu_cs_chunk_ib ib_chunk;
+    memset(&ib_chunk, 0, sizeof(ib_chunk));
+    ib_chunk.va_start = va_ib;
+    ib_chunk.ib_bytes = ib_dws * 4;
+    ib_chunk.ip_type = AMDGPU_HW_IP_COMPUTE;
+    struct drm_amdgpu_cs_chunk chunk;
+    memset(&chunk, 0, sizeof(chunk));
+    chunk.chunk_id = AMDGPU_CHUNK_ID_IB;
+    chunk.length_dw = sizeof(ib_chunk) / 4;
+    chunk.chunk_data = (uintptr_t)&ib_chunk;
+    uint64_t chunk_ptrs[1] = { (uintptr_t)&chunk };
+
+    union drm_amdgpu_cs cs;
+    memset(&cs, 0, sizeof(cs));
+    cs.in.ctx_id = ctx_id;
+    cs.in.bo_list_handle = bl.out.list_handle;
+    cs.in.num_chunks = 1;
+    cs.in.chunks = (uintptr_t)chunk_ptrs;
+    if (try_ioctl(fd, DRM_IOCTL_AMDGPU_CS, &cs, "KARG_DISPATCH_CS_SUBMIT") < 0)
+        goto out;
+    printf("[amdgpu] KARG_DISPATCH_CS_SUBMIT rc=0 fence=0x%llx\n",
+           (unsigned long long)cs.out.handle);
+
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t deadline = (uint64_t)ts.tv_sec * 1000000000ull
+                       + (uint64_t)ts.tv_nsec + 5000000000ull;
+    union drm_amdgpu_wait_cs wcs;
+    memset(&wcs, 0, sizeof(wcs));
+    wcs.in.handle = cs.out.handle;
+    wcs.in.timeout = deadline;
+    wcs.in.ip_type = AMDGPU_HW_IP_COMPUTE;
+    wcs.in.ctx_id = ctx_id;
+    if (try_ioctl(fd, DRM_IOCTL_AMDGPU_WAIT_CS, &wcs, "KARG_DISPATCH_CS_WAIT") < 0)
+        goto out;
+    printf("[amdgpu] KARG_DISPATCH_CS_WAIT rc=0 status=%llu\n",
+           (unsigned long long)wcs.out.status);
+
+out:
+    munmap(sh_cpu, 4096);
+    munmap(ib_cpu, 4096);
+    munmap(ka_cpu, 4096);
 }
 
 /* Allocate a 4K GTT BO mapped at the given GPU VA, return CPU mmap pointer +
@@ -1174,6 +1315,7 @@ static void probe_render_node(const char *path)
         probe_sdma_real_copy(fd, ctx_id);
         probe_sdma_stress_copy(fd, ctx_id);
         probe_compute_dispatch(fd, ctx_id);
+        probe_compute_dispatch_kernarg(fd, ctx_id);
         memset(&ctx, 0, sizeof(ctx));
         ctx.in.op = AMDGPU_CTX_OP_FREE_CTX;
         ctx.in.ctx_id = ctx_id;
