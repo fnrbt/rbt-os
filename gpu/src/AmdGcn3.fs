@@ -63,6 +63,10 @@ type Instr =
     | VSubU32 of vdst:int * src0:Operand * vsrc1:int
     /// VOP2 v_max_i32 e32 (op=0x0D on gfx8). vdst = max(src0, vsrc1) signed.
     | VMaxI32 of vdst:int * src0:Operand * vsrc1:int
+    /// VOP2 v_max_f32 e32 (op=0x0B on gfx8). IEEE-style max with NaN handling.
+    | VMaxF32 of vdst:int * src0:Operand * vsrc1:int
+    /// VOP2 v_min_f32 e32 (op=0x0A on gfx8).
+    | VMinF32 of vdst:int * src0:Operand * vsrc1:int
     /// VOPC v_cmp_gt_i32_e32 (op=0xC4). vcc.lane = (src0 > vsrc1) per lane.
     /// gfx8: v_cmp_lt_i32=0xC1, eq=0xC2, le=0xC3, gt=0xC4, ne=0xC5, ge=0xC6.
     | VCmpGtI32 of src0:Operand * vsrc1:int
@@ -348,6 +352,8 @@ let decodeOne (words: uint32 []) (i: int) : Instr * int =
         // is 0x19 on gfx8, renumbered on gfx9+).
         | 0x01 -> Instr.VAddF32(vdst, src0, vsrc1), consumed
         | 0x05 -> Instr.VMulF32(vdst, src0, vsrc1), consumed
+        | 0x0A -> Instr.VMinF32(vdst, src0, vsrc1), consumed
+        | 0x0B -> Instr.VMaxF32(vdst, src0, vsrc1), consumed
         | 0x0D -> Instr.VMaxI32(vdst, src0, vsrc1), consumed
         | 0x12 -> Instr.VLshlRevB32(vdst, src0, vsrc1), consumed
         | 0x19 -> Instr.VAddU32(vdst, src0, vsrc1), consumed
@@ -381,7 +387,11 @@ let private opStr =
     | OpExecHi          -> "exec_hi"
     | OpM0              -> "m0"
     | OpInlineInt i     -> sprintf "%d" i
-    | OpInlineFloat f   -> sprintf "%g" f
+    | OpInlineFloat f   ->
+        // Format with a decimal point so it matches LLVM's disasm
+        // ("1.0", not "1").
+        let s = sprintf "%g" f
+        if s.Contains "." || s.Contains "e" then s else s + ".0"
     | OpLiteral u       -> sprintf "0x%x" u
     | OpVgpr v          -> sprintf "v%d" v
 
@@ -451,6 +461,8 @@ let printInstr (i: Instr) : string =
     | Instr.VMulF32(d, s0, v1)   -> sprintf "v_mul_f32_e32 v%d, %s, v%d" d (opStr s0) v1
     | Instr.VSubU32(d, s0, v1)   -> sprintf "v_sub_u32_e32 v%d, vcc, %s, v%d" d (opStr s0) v1
     | Instr.VMaxI32(d, s0, v1)   -> sprintf "v_max_i32_e32 v%d, %s, v%d" d (opStr s0) v1
+    | Instr.VMaxF32(d, s0, v1)   -> sprintf "v_max_f32_e32 v%d, %s, v%d" d (opStr s0) v1
+    | Instr.VMinF32(d, s0, v1)   -> sprintf "v_min_f32_e32 v%d, %s, v%d" d (opStr s0) v1
     | Instr.VCmpGtI32(s0, v1)    -> sprintf "v_cmp_gt_i32_e32 vcc, %s, v%d" (opStr s0) v1
     | Instr.VCmpLtI32(s0, v1)    -> sprintf "v_cmp_lt_i32_e32 vcc, %s, v%d" (opStr s0) v1
     | Instr.VCmpEqI32(s0, v1)    -> sprintf "v_cmp_eq_i32_e32 vcc, %s, v%d" (opStr s0) v1
@@ -597,6 +609,8 @@ let encodeInstr (instr: Instr) : uint32 list =
     | Instr.VAddF32(d, s0, v1)           -> mkVop2 0x01u d v1 s0
     | Instr.VMulF32(d, s0, v1)           -> mkVop2 0x05u d v1 s0
     | Instr.VMaxI32(d, s0, v1)           -> mkVop2 0x0Du d v1 s0
+    | Instr.VMaxF32(d, s0, v1)           -> mkVop2 0x0Bu d v1 s0
+    | Instr.VMinF32(d, s0, v1)           -> mkVop2 0x0Au d v1 s0
     | Instr.VSubU32(d, s0, v1)           -> mkVop2 0x1Au d v1 s0
     | Instr.VCmpLtI32(s0, v1)            -> mkVopc 0xC1u s0 v1
     | Instr.VCmpEqI32(s0, v1)            -> mkVopc 0xC2u s0 v1

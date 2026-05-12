@@ -226,6 +226,22 @@ let private step (w: Wave) (mem: Memory) (p: Program) : bool =
                 w.Vgpr.[lane, d] <- uint32 (max a b)
         w.Pc <- w.Pc + 1; true
 
+    | Instr.VMaxF32(d, s0, v1) ->
+        for lane in 0 .. waveSize - 1 do
+            if (w.Exec >>> lane) &&& 1uL = 1uL then
+                let a = System.BitConverter.UInt32BitsToSingle(readOperand w lane s0)
+                let b = System.BitConverter.UInt32BitsToSingle(w.Vgpr.[lane, v1])
+                w.Vgpr.[lane, d] <- System.BitConverter.SingleToUInt32Bits(max a b)
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.VMinF32(d, s0, v1) ->
+        for lane in 0 .. waveSize - 1 do
+            if (w.Exec >>> lane) &&& 1uL = 1uL then
+                let a = System.BitConverter.UInt32BitsToSingle(readOperand w lane s0)
+                let b = System.BitConverter.UInt32BitsToSingle(w.Vgpr.[lane, v1])
+                w.Vgpr.[lane, d] <- System.BitConverter.SingleToUInt32Bits(min a b)
+        w.Pc <- w.Pc + 1; true
+
     | Instr.VCmpGtI32(s0, v1) ->
         let mutable newVcc = 0uL
         for lane in 0 .. waveSize - 1 do

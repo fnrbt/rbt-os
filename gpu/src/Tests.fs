@@ -615,6 +615,46 @@ let private testGcn3EmulateLdsDemo () : Result<unit, string> =
         | [] -> Ok ()
         | (i, e, g) :: _ -> Error (sprintf "lane %d: expected %u got %u" i e g)
 
+/// f32 max kernel: c[i] = fmax(a[i], b[i]). Exercises v_max_f32 + the
+/// LLVM-canonical "v_mul_f32 by 1.0" NaN-canonicalisation idiom.
+let private testGcn3EmulateFmax () : Result<unit, string> =
+    let path = Path.Combine(testsDir (), "fmax_f32_gfx803.bin")
+    let words = readU32s path
+    let prog  = AmdGcn3.decode words
+    let nLanes = 64
+    let aAddr, bAddr, cAddr, kAddr = 0x1000uL, 0x2000uL, 0x3000uL, 0x4000uL
+    let mem = { AmdEmu.Bytes = Array.zeroCreate 0x10000; AmdEmu.Base = 0uL }
+    let putF32 (addr: uint64) (v: float32) =
+        let bs = BitConverter.GetBytes(v)
+        Buffer.BlockCopy(bs, 0, mem.Bytes, int addr, 4)
+    let put64 (addr: uint64) (v: uint64) =
+        let bs = BitConverter.GetBytes(v)
+        Buffer.BlockCopy(bs, 0, mem.Bytes, int addr, 8)
+    let a = Array.init nLanes (fun i -> 0.5f * float32 i - 8.0f)   // crosses zero
+    let b = Array.init nLanes (fun i -> -0.25f * float32 i + 3.0f) // crosses zero
+    for i in 0 .. nLanes - 1 do
+        putF32 (aAddr + uint64 (i * 4)) a.[i]
+        putF32 (bAddr + uint64 (i * 4)) b.[i]
+    put64 (kAddr +  0uL) aAddr
+    put64 (kAddr +  8uL) bAddr
+    put64 (kAddr + 16uL) cAddr
+    let w = AmdEmu.initWave ()
+    w.Sgpr.[8] <- uint32 (kAddr &&& 0xFFFFFFFFuL)
+    w.Sgpr.[9] <- uint32 (kAddr >>> 32)
+    for lane in 0 .. nLanes - 1 do
+        w.Vgpr.[lane, 0] <- uint32 lane
+    match AmdEmu.run w mem prog 1000 with
+    | Error e -> Error (sprintf "run failed: %s" e)
+    | Ok _ ->
+        let mismatches =
+            [ for i in 0 .. nLanes - 1 ->
+                let got = BitConverter.ToSingle(mem.Bytes, int (cAddr + uint64 (i * 4)))
+                i, max a.[i] b.[i], got ]
+            |> List.filter (fun (_, e, g) -> e <> g)
+        match mismatches with
+        | [] -> Ok ()
+        | (i, e, g) :: _ -> Error (sprintf "lane %d: expected %g got %g" i e g)
+
 /// Sum-reduce: lane 0 sums all elements of a[] (via LDS) into c[0].
 /// Exercises a uniform loop running on a single lane with SCC-based
 /// cbranch — the strongest test yet of the emulator's control flow.
@@ -782,6 +822,7 @@ let private tests : Test list = [
     { Name = "quotation_abs_if_else_interpreted";     Run = testQuotationAbsInterpreted }
     { Name = "gcn3_emulate_lds_demo";                 Run = testGcn3EmulateLdsDemo }
     { Name = "gcn3_emulate_sum_reduce";               Run = testGcn3EmulateSumReduce }
+    { Name = "gcn3_emulate_fmax_f32";                 Run = testGcn3EmulateFmax }
     { Name = "gcn3_decode_vadd_count";                Run = testGcn3DecodeVaddBytes }
     { Name = "gcn3_disasm_matches_llvm";              Run = testGcn3DisasmMatchesLlvm }
     { Name = "gcn3_emulate_vadd_wavefront";           Run = testGcn3EmulateVadd }
