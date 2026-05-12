@@ -59,8 +59,10 @@ build_guest () {
         gcc -O2 -static -Wall -Wextra -o "$out" "$src"
     fi
 }
+GUEST_SUM="${GUEST_SUM:-/tmp/gpu-fscp-sum}"
 build_guest "$GUEST_VADD"    "$ROOT/tools/qemu/guest/fscp_vadd.c"
 build_guest "$GUEST_BRANCHY" "$ROOT/tools/qemu/guest/fscp_branchy.c"
+build_guest "$GUEST_SUM"     "$ROOT/tools/qemu/guest/fscp_sum.c"
 
 # 1. Build an initramfs whose /init enumerates PCI devices and prints a proof.
 build_initramfs () {
@@ -72,10 +74,11 @@ build_initramfs () {
     for app in sh mount umount cat ls echo hexdump cp mkdir poweroff sleep find; do
         ln -s busybox "$work/bin/$app"
     done
-    # Drop both guest dispatch drivers into /bin so /init can run them.
+    # Drop all guest dispatch drivers into /bin so /init can run them.
     cp "$GUEST_VADD"    "$work/bin/fscp_vadd"
     cp "$GUEST_BRANCHY" "$work/bin/fscp_branchy"
-    chmod +x "$work/bin/fscp_vadd" "$work/bin/fscp_branchy"
+    cp "$GUEST_SUM"     "$work/bin/fscp_sum"
+    chmod +x "$work/bin/fscp_vadd" "$work/bin/fscp_branchy" "$work/bin/fscp_sum"
     cat > "$work/init" <<'EOF'
 #!/bin/sh
 mount -t proc proc /proc
@@ -102,6 +105,9 @@ echo "[guest] fscp_vadd rc=$?"
 echo "--- guest fscp_branchy ---"
 /bin/fscp_branchy
 echo "[guest] fscp_branchy rc=$?"
+echo "--- guest fscp_sum ---"
+/bin/fscp_sum
+echo "[guest] fscp_sum rc=$?"
 poweroff -f
 EOF
     chmod +x "$work/init"
@@ -173,12 +179,15 @@ cat "$BACKEND_LOG"
 VISIBLE=$(grep -E 'GPU-FAKEGPU-VISIBLE: (ok|missing)' "$QEMU_LOG" || true)
 VADD=$(grep -E 'FSCP-VADD: (ok|FAIL)' "$QEMU_LOG" || true)
 BRANCHY=$(grep -E 'FSCP-BRANCHY: (ok|FAIL)' "$QEMU_LOG" || true)
+SUM=$(grep -E 'FSCP-SUM: (ok|FAIL)' "$QEMU_LOG" || true)
 echo "[run-gpu] visible: ${VISIBLE:-MISSING}"
 echo "[run-gpu] vadd:    ${VADD:-MISSING}"
-echo "[run-gpu] branchy: ${BRANCHY:-MISSING}  (qemu rc=$rc)"
+echo "[run-gpu] branchy: ${BRANCHY:-MISSING}"
+echo "[run-gpu] sum:     ${SUM:-MISSING}  (qemu rc=$rc)"
 if [[ "$VISIBLE" == *"VISIBLE: ok"* \
         && "$VADD" == *"FSCP-VADD: ok"* \
-        && "$BRANCHY" == *"FSCP-BRANCHY: ok"* ]]; then
+        && "$BRANCHY" == *"FSCP-BRANCHY: ok"* \
+        && "$SUM" == *"FSCP-SUM: ok"* ]]; then
     exit 0
 elif [[ "$VISIBLE" == *"VISIBLE: ok"* ]]; then
     exit 1
