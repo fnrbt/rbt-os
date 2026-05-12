@@ -49,14 +49,18 @@ if [[ ! -f "$GPU_DLL" ]]; then
     dotnet build "$ROOT/src/Gpu.fsproj" -nologo -v q > /dev/null
 fi
 
-# Ensure the guest C driver is compiled.
-GUEST_BIN="${GUEST_BIN:-/tmp/gpu-fscp-vadd}"
-if [[ ! -x "$GUEST_BIN" ]] \
-        || [[ "$ROOT/tools/qemu/guest/fscp_vadd.c" -nt "$GUEST_BIN" ]]; then
-    echo "[run-gpu] compiling guest fscp_vadd (static)..." >&2
-    gcc -O2 -static -Wall -Wextra \
-        -o "$GUEST_BIN" "$ROOT/tools/qemu/guest/fscp_vadd.c"
-fi
+# Ensure the guest C drivers are compiled.
+GUEST_VADD="${GUEST_VADD:-/tmp/gpu-fscp-vadd}"
+GUEST_BRANCHY="${GUEST_BRANCHY:-/tmp/gpu-fscp-branchy}"
+build_guest () {
+    local out="$1" src="$2"
+    if [[ ! -x "$out" ]] || [[ "$src" -nt "$out" ]]; then
+        echo "[run-gpu] compiling $(basename "$out") (static)..." >&2
+        gcc -O2 -static -Wall -Wextra -o "$out" "$src"
+    fi
+}
+build_guest "$GUEST_VADD"    "$ROOT/tools/qemu/guest/fscp_vadd.c"
+build_guest "$GUEST_BRANCHY" "$ROOT/tools/qemu/guest/fscp_branchy.c"
 
 # 1. Build an initramfs whose /init enumerates PCI devices and prints a proof.
 build_initramfs () {
@@ -68,9 +72,10 @@ build_initramfs () {
     for app in sh mount umount cat ls echo hexdump cp mkdir poweroff sleep find; do
         ln -s busybox "$work/bin/$app"
     done
-    # Drop our guest dispatch driver into /bin so /init can run it.
-    cp "$GUEST_BIN" "$work/bin/fscp_vadd"
-    chmod +x "$work/bin/fscp_vadd"
+    # Drop both guest dispatch drivers into /bin so /init can run them.
+    cp "$GUEST_VADD"    "$work/bin/fscp_vadd"
+    cp "$GUEST_BRANCHY" "$work/bin/fscp_branchy"
+    chmod +x "$work/bin/fscp_vadd" "$work/bin/fscp_branchy"
     cat > "$work/init" <<'EOF'
 #!/bin/sh
 mount -t proc proc /proc
@@ -93,8 +98,10 @@ else
 fi
 echo "--- guest fscp_vadd ---"
 /bin/fscp_vadd
-fscp_rc=$?
-echo "[guest] fscp_vadd rc=$fscp_rc"
+echo "[guest] fscp_vadd rc=$?"
+echo "--- guest fscp_branchy ---"
+/bin/fscp_branchy
+echo "[guest] fscp_branchy rc=$?"
 poweroff -f
 EOF
     chmod +x "$work/init"
@@ -164,11 +171,17 @@ echo "--- backend log ---"
 cat "$BACKEND_LOG"
 
 VISIBLE=$(grep -E 'GPU-FAKEGPU-VISIBLE: (ok|missing)' "$QEMU_LOG" || true)
-FSCP=$(grep -E 'FSCP-VADD: (ok|FAIL)' "$QEMU_LOG" || true)
+VADD=$(grep -E 'FSCP-VADD: (ok|FAIL)' "$QEMU_LOG" || true)
+BRANCHY=$(grep -E 'FSCP-BRANCHY: (ok|FAIL)' "$QEMU_LOG" || true)
 echo "[run-gpu] visible: ${VISIBLE:-MISSING}"
-echo "[run-gpu] fscp:    ${FSCP:-MISSING}  (qemu rc=$rc)"
-case "$VISIBLE,$FSCP" in
-    *"VISIBLE: ok"*,*"FSCP-VADD: ok"*) exit 0 ;;
-    *"VISIBLE: ok"*,*)                 exit 1 ;;
-    *)                                 exit 2 ;;
-esac
+echo "[run-gpu] vadd:    ${VADD:-MISSING}"
+echo "[run-gpu] branchy: ${BRANCHY:-MISSING}  (qemu rc=$rc)"
+if [[ "$VISIBLE" == *"VISIBLE: ok"* \
+        && "$VADD" == *"FSCP-VADD: ok"* \
+        && "$BRANCHY" == *"FSCP-BRANCHY: ok"* ]]; then
+    exit 0
+elif [[ "$VISIBLE" == *"VISIBLE: ok"* ]]; then
+    exit 1
+else
+    exit 2
+fi
