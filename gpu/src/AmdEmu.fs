@@ -9,6 +9,10 @@ module Gpu.AmdEmu
 open Gpu.AmdGcn3
 
 /// Per-wavefront state. Lanes are 64. SGPRs are uniform across the wave.
+/// EXEC, VCC are 64-bit masks; SGPRs 106-107 alias VCC_LO/HI and 126-127
+/// alias EXEC_LO/HI, so the emulator can either treat them as live SGPRs
+/// or read from the dedicated EXEC/VCC fields. We do the latter and write
+/// through to the SGPR slots so reads in either form agree.
 type Wave = {
     mutable Sgpr  : uint32 []   // 128 slots, indexed by raw SGPR number
     mutable Vgpr  : uint32 [,]  // [lane=64, vgpr=256]
@@ -17,6 +21,25 @@ type Wave = {
     mutable Scc   : bool
     mutable Pc    : int         // index into Program.Instrs
 }
+
+/// Map a byte offset in the original .text back to an instruction index.
+let private pcOfByteOffset (p: Program) (byteOff: int) : int =
+    let mutable i = 0
+    let mutable found = -1
+    while i < p.Offsets.Length && found < 0 do
+        if p.Offsets.[i] = byteOff then found <- i
+        i <- i + 1
+    if found < 0 then failwithf "branch target +0x%x not in program" byteOff
+    found
+
+/// Resolve a SOPP branch's simm16 against the current PC to a destination
+/// instruction index. Hardware: PC' = PC_of_next_instr + simm16*4
+/// where PC_of_next_instr = current PC + 4 (since SOPP is 4 bytes).
+let private branchTarget (p: Program) (pc: int) (simm16: int16) : int =
+    let curByte  = p.Offsets.[pc]
+    let nextByte = curByte + 4
+    let tgtByte  = nextByte + int simm16 * 4
+    pcOfByteOffset p tgtByte
 
 let private waveSize = 64
 
@@ -46,6 +69,26 @@ let private readOperand (w: Wave) (lane: int) (o: Operand) : uint32 =
 /// Read a 64-bit value from a consecutive SGPR pair (lo, lo+1).
 let readSgprPair64 (w: Wave) (lo: int) : uint64 =
     (uint64 w.Sgpr.[lo]) ||| ((uint64 w.Sgpr.[lo + 1]) <<< 32)
+
+/// Read a 64-bit value from an SGPR pair, honouring the special aliases:
+/// 106..107 = VCC, 126..127 = EXEC. The argument is the *raw 8-bit ssrc
+/// field*. Numeric SGPRs must be even-aligned.
+let private readSgprPair64Or (w: Wave) (ssrc: int) : uint64 =
+    match ssrc with
+    | 106 -> w.Vcc
+    | 126 -> w.Exec
+    | n when n >= 0 && n <= 100 -> readSgprPair64 w n
+    | _ -> failwithf "readSgprPair64Or: unsupported ssrc %d" ssrc
+
+/// Write a 64-bit value to an SGPR pair starting at `lo`. Mirrors the
+/// hardware behaviour where writes to 106/126 update VCC/EXEC respectively.
+let writeSgprPair64 (w: Wave) (lo: int) (v: uint64) =
+    match lo with
+    | 106 -> w.Vcc <- v
+    | 126 -> w.Exec <- v
+    | _ ->
+        w.Sgpr.[lo]     <- uint32 (v &&& 0xFFFFFFFFuL)
+        w.Sgpr.[lo + 1] <- uint32 (v >>> 32)
 
 /// Read a 64-bit value from a consecutive VGPR pair on one lane.
 let readVgprPair64 (w: Wave) (lane: int) (lo: int) : uint64 =
@@ -140,6 +183,139 @@ let private step (w: Wave) (mem: Memory) (p: Program) : bool =
                 let addr = readVgprPair64 w lane a
                 w.Vgpr.[lane, d] <- read32 mem addr
         w.Pc <- w.Pc + 1; true
+
+    | Instr.VAddF32(d, s0, v1) ->
+        for lane in 0 .. waveSize - 1 do
+            if (w.Exec >>> lane) &&& 1uL = 1uL then
+                let a = System.BitConverter.UInt32BitsToSingle(readOperand w lane s0)
+                let b = System.BitConverter.UInt32BitsToSingle(w.Vgpr.[lane, v1])
+                w.Vgpr.[lane, d] <- System.BitConverter.SingleToUInt32Bits(a + b)
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.VMulF32(d, s0, v1) ->
+        for lane in 0 .. waveSize - 1 do
+            if (w.Exec >>> lane) &&& 1uL = 1uL then
+                let a = System.BitConverter.UInt32BitsToSingle(readOperand w lane s0)
+                let b = System.BitConverter.UInt32BitsToSingle(w.Vgpr.[lane, v1])
+                w.Vgpr.[lane, d] <- System.BitConverter.SingleToUInt32Bits(a * b)
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.VSubU32(d, s0, v1) ->
+        let mutable newVcc = 0uL
+        for lane in 0 .. waveSize - 1 do
+            if (w.Exec >>> lane) &&& 1uL = 1uL then
+                let a = readOperand w lane s0
+                let b = w.Vgpr.[lane, v1]
+                let diff = int64 a - int64 b
+                w.Vgpr.[lane, d] <- uint32 (diff &&& 0xFFFFFFFFL)
+                if diff < 0L then newVcc <- newVcc ||| (1uL <<< lane)
+        w.Vcc <- newVcc
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.VMaxI32(d, s0, v1) ->
+        for lane in 0 .. waveSize - 1 do
+            if (w.Exec >>> lane) &&& 1uL = 1uL then
+                let a = int32 (readOperand w lane s0)
+                let b = int32 w.Vgpr.[lane, v1]
+                w.Vgpr.[lane, d] <- uint32 (max a b)
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.VCmpGtI32(s0, v1) ->
+        let mutable newVcc = 0uL
+        for lane in 0 .. waveSize - 1 do
+            if (w.Exec >>> lane) &&& 1uL = 1uL then
+                let a = int32 (readOperand w lane s0)
+                let b = int32 w.Vgpr.[lane, v1]
+                if a > b then newVcc <- newVcc ||| (1uL <<< lane)
+        w.Vcc <- newVcc
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.VCmpLtI32(s0, v1) ->
+        let mutable newVcc = 0uL
+        for lane in 0 .. waveSize - 1 do
+            if (w.Exec >>> lane) &&& 1uL = 1uL then
+                let a = int32 (readOperand w lane s0)
+                let b = int32 w.Vgpr.[lane, v1]
+                if a < b then newVcc <- newVcc ||| (1uL <<< lane)
+        w.Vcc <- newVcc
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.VCmpEqI32(s0, v1) ->
+        let mutable newVcc = 0uL
+        for lane in 0 .. waveSize - 1 do
+            if (w.Exec >>> lane) &&& 1uL = 1uL then
+                let a = int32 (readOperand w lane s0)
+                let b = int32 w.Vgpr.[lane, v1]
+                if a = b then newVcc <- newVcc ||| (1uL <<< lane)
+        w.Vcc <- newVcc
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.SAndSaveExecB64(d, s0) ->
+        // sdst = EXEC; EXEC = ssrc0 & EXEC (where ssrc0 is read first as a
+        // 64-bit pair). The ssrc0 field can be vcc_lo (=106) which means the
+        // 64-bit VCC value.
+        let src64 = readSgprPair64Or w s0
+        let oldExec = w.Exec
+        w.Exec <- src64 &&& oldExec
+        writeSgprPair64 w d oldExec
+        w.Scc <- w.Exec <> 0uL
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.SOrSaveExecB64(d, s0) ->
+        let src64 = readSgprPair64Or w s0
+        let oldExec = w.Exec
+        w.Exec <- src64 ||| oldExec
+        writeSgprPair64 w d oldExec
+        w.Scc <- w.Exec <> 0uL
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.SAndn2SaveExecB64(d, s0) ->
+        // sdst = EXEC; EXEC = ssrc0 & ~EXEC
+        let src64 = readSgprPair64Or w s0
+        let oldExec = w.Exec
+        w.Exec <- src64 &&& ~~~oldExec
+        writeSgprPair64 w d oldExec
+        w.Scc <- w.Exec <> 0uL
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.SAndB64(d, s0, s1) ->
+        let a = readSgprPair64Or w s0
+        let b = readSgprPair64Or w s1
+        let r = a &&& b
+        writeSgprPair64 w d r
+        w.Scc <- r <> 0uL
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.SOrB64(d, s0, s1) ->
+        let a = readSgprPair64Or w s0
+        let b = readSgprPair64Or w s1
+        let r = a ||| b
+        writeSgprPair64 w d r
+        w.Scc <- r <> 0uL
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.SXorB64(d, s0, s1) ->
+        let a = readSgprPair64Or w s0
+        let b = readSgprPair64Or w s1
+        let r = a ^^^ b
+        writeSgprPair64 w d r
+        w.Scc <- r <> 0uL
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.SBranch simm16 ->
+        w.Pc <- branchTarget p w.Pc simm16; true
+
+    | Instr.SCBranchExecz simm16 ->
+        if w.Exec = 0uL
+        then w.Pc <- branchTarget p w.Pc simm16
+        else w.Pc <- w.Pc + 1
+        true
+
+    | Instr.SCBranchExecnz simm16 ->
+        if w.Exec <> 0uL
+        then w.Pc <- branchTarget p w.Pc simm16
+        else w.Pc <- w.Pc + 1
+        true
 
     | Instr.VMulLoU32(d, s0, s1) ->
         for lane in 0 .. waveSize - 1 do

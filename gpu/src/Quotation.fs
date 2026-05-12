@@ -150,9 +150,11 @@ module Compile =
             let av = compileExpr a
             let bv = compileExpr b
             let id = bld.Fresh()
-            // Result type follows F#'s static type. For our supported
-            // subset that's always I32; widen this when we add F32/U32 ops.
-            bld.Emit(Instr.Bin(id, Scalar I32, op, av, bv))
+            // Result type follows the F# static type of the operands. For
+            // arithmetic op_Addition etc. this is the same on both sides
+            // and on the result, so any of the three works.
+            let sty = scalarOf a.Type
+            bld.Emit(Instr.Bin(id, Scalar sty, op, av, bv))
             id
 
         and compileBufLoad (target: Expr) (idxExpr: Expr) : ValueId =

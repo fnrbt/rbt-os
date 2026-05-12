@@ -55,6 +55,39 @@ type Instr =
     /// VOP3a v_mul_lo_u32 (op=0x285). 32-bit unsigned multiply, low 32 bits.
     /// src0/src1 take the full 9-bit unified source map.
     | VMulLoU32 of vdst:int * src0:Operand * src1:Operand
+    /// VOP2 v_add_f32 e32 (op=0x01). f32 addition.
+    | VAddF32 of vdst:int * src0:Operand * vsrc1:int
+    /// VOP2 v_mul_f32 e32 (op=0x05). f32 multiply.
+    | VMulF32 of vdst:int * src0:Operand * vsrc1:int
+    /// VOP2 v_sub_u32 e32 (op=0x1A). vdst = src0 - vsrc1; writes carry to VCC.
+    | VSubU32 of vdst:int * src0:Operand * vsrc1:int
+    /// VOP2 v_max_i32 e32 (op=0x0D on gfx8). vdst = max(src0, vsrc1) signed.
+    | VMaxI32 of vdst:int * src0:Operand * vsrc1:int
+    /// VOPC v_cmp_gt_i32_e32 (op=0xC4). vcc.lane = (src0 > vsrc1) per lane.
+    /// gfx8: v_cmp_lt_i32=0xC1, eq=0xC2, le=0xC3, gt=0xC4, ne=0xC5, ge=0xC6.
+    | VCmpGtI32 of src0:Operand * vsrc1:int
+    | VCmpLtI32 of src0:Operand * vsrc1:int
+    | VCmpEqI32 of src0:Operand * vsrc1:int
+    /// SOP1 s_and_saveexec_b64 (op=0x20). sdst = EXEC; EXEC = ssrc0 & EXEC.
+    /// sdst is the *base* of the SGPR pair (the actual write hits sdst and sdst+1).
+    | SAndSaveExecB64 of sdst:int * ssrc0:int
+    /// SOP1 s_andn2_saveexec_b64 (op=0x23). sdst = EXEC; EXEC = ssrc0 & ~EXEC.
+    | SAndn2SaveExecB64 of sdst:int * ssrc0:int
+    /// SOP1 s_or_saveexec_b64 (op=0x22). sdst = EXEC; EXEC = ssrc0 | EXEC.
+    | SOrSaveExecB64 of sdst:int * ssrc0:int
+    /// SOP2 s_xor_b64 (op=0x09 on gfx8). sdst = ssrc0 ^ ssrc1.
+    | SXorB64 of sdst:int * ssrc0:int * ssrc1:int
+    /// SOP2 s_or_b64 (op=0x07 on gfx8).
+    | SOrB64  of sdst:int * ssrc0:int * ssrc1:int
+    /// SOP2 s_and_b64 (op=0x05 on gfx8).
+    | SAndB64 of sdst:int * ssrc0:int * ssrc1:int
+    /// SOPP s_cbranch_execz (op=0x08). if EXEC==0, PC += simm16*4 + 4.
+    /// We store the resolved target byte offset within the program for the
+    /// emulator's convenience; encode re-derives simm16 from current pc.
+    | SCBranchExecz  of simm16:int16
+    | SCBranchExecnz of simm16:int16
+    /// SOPP s_branch (op=0x02). Unconditional relative branch.
+    | SBranch of simm16:int16
 
 /// Decoded instruction stream: parallel arrays so we can map back to byte
 /// offsets when comparing against the disassembler.
@@ -122,14 +155,52 @@ let decodeOne (words: uint32 []) (i: int) : Instr * int =
     if top9 = 0x17F then
         let op = bits w0 22 16
         let simm16 = bits w0 15 0
+        // simm16 is a signed 16-bit field for branches.
+        let s16 = int16 (uint16 simm16)
         match op with
         | 0x01 -> Instr.SEndpgm, 1
+        | 0x02 -> Instr.SBranch s16, 1
+        | 0x08 -> Instr.SCBranchExecz  s16, 1
+        | 0x09 -> Instr.SCBranchExecnz s16, 1
         | 0x0C ->
             let vmcnt    = simm16 &&& 0xF
             let expcnt   = (simm16 >>> 4) &&& 0x7
             let lgkmcnt  = (simm16 >>> 8) &&& 0xF
             Instr.SWaitcnt(vmcnt, expcnt, lgkmcnt), 1
         | _ -> failwithf "SOPP op 0x%x at +0x%x not implemented" op (i*4)
+    elif top9 = 0x17D then
+        // SOP1: enc[31:23]=0x17D, sdst[22:16], op[15:8], ssrc0[7:0]
+        let sdst   = bits w0 22 16
+        let op     = bits w0 15 8
+        let ssrc0  = bits w0 7 0
+        match op with
+        | 0x20 -> Instr.SAndSaveExecB64(sdst, ssrc0), 1
+        | 0x21 -> Instr.SOrSaveExecB64(sdst, ssrc0), 1
+        | 0x23 -> Instr.SAndn2SaveExecB64(sdst, ssrc0), 1
+        | _    -> failwithf "SOP1 op 0x%x at +0x%x not implemented" op (i*4)
+    elif int (w0 >>> 30) = 0x2 then
+        // SOP2: bits[31:30]=10, op[29:23], sdst[22:16], ssrc1[15:8], ssrc0[7:0]
+        let op    = bits w0 29 23
+        let sdst  = bits w0 22 16
+        let ssrc1 = bits w0 15 8
+        let ssrc0 = bits w0 7 0
+        match op with
+        | 0x0D -> Instr.SAndB64(sdst, ssrc0, ssrc1), 1
+        | 0x0F -> Instr.SOrB64 (sdst, ssrc0, ssrc1), 1
+        | 0x11 -> Instr.SXorB64(sdst, ssrc0, ssrc1), 1
+        | _    -> failwithf "SOP2 op 0x%x at +0x%x not implemented" op (i*4)
+    elif int (w0 >>> 25) = 0x3E then
+        // VOPC: enc[31:25]=0x3E, op[24:17], vsrc1[16:9], src0[8:0]
+        let op    = bits w0 24 17
+        let vsrc1 = bits w0 16 9
+        let src0f = bits w0 8 0
+        let src0  = decodeSrc9 src0f next
+        let consumed = if src0f = 255 then 2 else 1
+        match op with
+        | 0xC1 -> Instr.VCmpLtI32(src0, vsrc1), consumed
+        | 0xC2 -> Instr.VCmpEqI32(src0, vsrc1), consumed
+        | 0xC4 -> Instr.VCmpGtI32(src0, vsrc1), consumed
+        | _    -> failwithf "VOPC op 0x%x at +0x%x not implemented" op (i*4)
     elif top6 = 0x30 then
         // SMEM (gfx8): sbase[5:0], sdata[12:6], glc=16, imm=17, op[25:18]
         let sbase = bits w0 5 0
@@ -199,8 +270,12 @@ let decodeOne (words: uint32 []) (i: int) : Instr * int =
         // gfx8 VOP2 opcodes; see LLVM lib/Target/AMDGPU/VOP2Instructions.td
         // (v_lshlrev_b32 is 0x12 on gfx8/9, but renumbered on gfx10+; v_add_u32
         // is 0x19 on gfx8, renumbered on gfx9+).
+        | 0x01 -> Instr.VAddF32(vdst, src0, vsrc1), consumed
+        | 0x05 -> Instr.VMulF32(vdst, src0, vsrc1), consumed
+        | 0x0D -> Instr.VMaxI32(vdst, src0, vsrc1), consumed
         | 0x12 -> Instr.VLshlRevB32(vdst, src0, vsrc1), consumed
         | 0x19 -> Instr.VAddU32(vdst, src0, vsrc1), consumed
+        | 0x1A -> Instr.VSubU32(vdst, src0, vsrc1), consumed
         | 0x1C -> Instr.VAddcU32(vdst, src0, vsrc1), consumed
         | _    -> failwithf "VOP2 op 0x%x at +0x%x not implemented" op (i*4)
     else
@@ -238,6 +313,22 @@ let private srange (lo: int) (n: int) =
     if n = 1 then sprintf "s%d" lo
     else sprintf "s[%d:%d]" lo (lo + n - 1)
 
+/// Stringify a raw ssrc/ssrc1 SGPR field (8 bits) into its canonical form.
+/// Includes special aliases: 106..107 = vcc_lo/hi (pair = "vcc"), 126..127 = exec_lo/hi
+/// (pair = "exec"), 124 = m0. SGPRs 0..101 are "sN". This is used for the
+/// 64-bit SOP1/SOP2 saveexec mnemonics, so an even SGPR index prints as the
+/// pair "s[N:N+1]".
+let private sgprStr (f: int) : string =
+    match f with
+    | 106 -> "vcc"
+    | 107 -> "vcc_hi"
+    | 124 -> "m0"
+    | 126 -> "exec"
+    | 127 -> "exec_hi"
+    | n when n >= 0 && n <= 101 ->
+        if n % 2 = 0 then sprintf "s[%d:%d]" n (n+1) else sprintf "s%d" n
+    | n -> sprintf "s%d" n
+
 let printInstr (i: Instr) : string =
     match i with
     | Instr.SEndpgm ->
@@ -273,6 +364,22 @@ let printInstr (i: Instr) : string =
     | Instr.FlatLoadDword(d, a) -> sprintf "flat_load_dword v%d, v[%d:%d]" d a (a+1)
     | Instr.FlatStoreDword(a, x) -> sprintf "flat_store_dword v[%d:%d], v%d" a (a+1) x
     | Instr.VMulLoU32(d, s0, s1) -> sprintf "v_mul_lo_u32 v%d, %s, %s" d (opStr s0) (opStr s1)
+    | Instr.VAddF32(d, s0, v1)   -> sprintf "v_add_f32_e32 v%d, %s, v%d" d (opStr s0) v1
+    | Instr.VMulF32(d, s0, v1)   -> sprintf "v_mul_f32_e32 v%d, %s, v%d" d (opStr s0) v1
+    | Instr.VSubU32(d, s0, v1)   -> sprintf "v_sub_u32_e32 v%d, vcc, %s, v%d" d (opStr s0) v1
+    | Instr.VMaxI32(d, s0, v1)   -> sprintf "v_max_i32_e32 v%d, %s, v%d" d (opStr s0) v1
+    | Instr.VCmpGtI32(s0, v1)    -> sprintf "v_cmp_gt_i32_e32 vcc, %s, v%d" (opStr s0) v1
+    | Instr.VCmpLtI32(s0, v1)    -> sprintf "v_cmp_lt_i32_e32 vcc, %s, v%d" (opStr s0) v1
+    | Instr.VCmpEqI32(s0, v1)    -> sprintf "v_cmp_eq_i32_e32 vcc, %s, v%d" (opStr s0) v1
+    | Instr.SAndSaveExecB64(d, s0)     -> sprintf "s_and_saveexec_b64 s[%d:%d], %s" d (d+1) (sgprStr s0)
+    | Instr.SOrSaveExecB64(d, s0)      -> sprintf "s_or_saveexec_b64 s[%d:%d], %s"  d (d+1) (sgprStr s0)
+    | Instr.SAndn2SaveExecB64(d, s0)   -> sprintf "s_andn2_saveexec_b64 s[%d:%d], %s" d (d+1) (sgprStr s0)
+    | Instr.SXorB64(d, s0, s1)         -> sprintf "s_xor_b64 s[%d:%d], %s, %s" d (d+1) (sgprStr s0) (sgprStr s1)
+    | Instr.SOrB64 (d, s0, s1)         -> sprintf "s_or_b64 s[%d:%d], %s, %s"  d (d+1) (sgprStr s0) (sgprStr s1)
+    | Instr.SAndB64(d, s0, s1)         -> sprintf "s_and_b64 s[%d:%d], %s, %s" d (d+1) (sgprStr s0) (sgprStr s1)
+    | Instr.SBranch s            -> sprintf "s_branch %d" (int s)
+    | Instr.SCBranchExecz  s     -> sprintf "s_cbranch_execz %d"  (int (uint16 s))
+    | Instr.SCBranchExecnz s     -> sprintf "s_cbranch_execnz %d" (int (uint16 s))
 
 let disassemble (p: Program) : string =
     let sb = System.Text.StringBuilder()
@@ -339,6 +446,29 @@ let encodeInstr (instr: Instr) : uint32 list =
                  ||| (uint32 (data &&& 0xFF) <<< 8)
                  ||| uint32 (addr &&& 0xFF)
         [w0; w1]
+    let mkVopc (op: uint32) (s0: Operand) (vsrc1: int) =
+        let sf, lit = encodeOperand s0
+        // VOPC: enc[31:25]=0x3E (0b0111110), op[24:17], vsrc1[16:9], src0[8:0].
+        let w = (0x3Eu <<< 25)
+                ||| (op <<< 17)
+                ||| (uint32 (vsrc1 &&& 0xFF) <<< 9)
+                ||| uint32 sf
+        match lit with Some l -> [w; l] | None -> [w]
+    let mkSop1 (op: uint32) (sdst: int) (ssrc0: int) =
+        // SOP1: enc[31:23]=0x17D, sdst[22:16], op[15:8], ssrc0[7:0]
+        let w = (0x17Du <<< 23)
+                ||| (uint32 (sdst &&& 0x7F) <<< 16)
+                ||| (op <<< 8)
+                ||| uint32 (ssrc0 &&& 0xFF)
+        [w]
+    let mkSop2 (op: uint32) (sdst: int) (ssrc0: int) (ssrc1: int) =
+        // SOP2: enc[31:30]=10, op[29:23], sdst[22:16], ssrc1[15:8], ssrc0[7:0]
+        let w = (0x2u <<< 30)
+                ||| (op <<< 23)
+                ||| (uint32 (sdst &&& 0x7F) <<< 16)
+                ||| (uint32 (ssrc1 &&& 0xFF) <<< 8)
+                ||| uint32 (ssrc0 &&& 0xFF)
+        [w]
     let mkVop3_2src (op: uint32) (vdst: int) (s0: Operand) (s1: Operand) =
         let sf0, lit0 = encodeOperand s0
         let sf1, lit1 = encodeOperand s1
@@ -367,6 +497,22 @@ let encodeInstr (instr: Instr) : uint32 list =
     | Instr.FlatLoadDword(d, a)          -> mkFlat 0x14u d a 0
     | Instr.FlatStoreDword(a, data)      -> mkFlat 0x1Cu 0 a data
     | Instr.VMulLoU32(d, s0, s1)         -> mkVop3_2src 0x285u d s0 s1
+    | Instr.VAddF32(d, s0, v1)           -> mkVop2 0x01u d v1 s0
+    | Instr.VMulF32(d, s0, v1)           -> mkVop2 0x05u d v1 s0
+    | Instr.VMaxI32(d, s0, v1)           -> mkVop2 0x0Du d v1 s0
+    | Instr.VSubU32(d, s0, v1)           -> mkVop2 0x1Au d v1 s0
+    | Instr.VCmpLtI32(s0, v1)            -> mkVopc 0xC1u s0 v1
+    | Instr.VCmpEqI32(s0, v1)            -> mkVopc 0xC2u s0 v1
+    | Instr.VCmpGtI32(s0, v1)            -> mkVopc 0xC4u s0 v1
+    | Instr.SAndSaveExecB64(d, s0)       -> mkSop1 0x20u d s0
+    | Instr.SOrSaveExecB64(d, s0)        -> mkSop1 0x21u d s0
+    | Instr.SAndn2SaveExecB64(d, s0)     -> mkSop1 0x23u d s0
+    | Instr.SAndB64(d, s0, s1)           -> mkSop2 0x0Du d s0 s1
+    | Instr.SOrB64 (d, s0, s1)           -> mkSop2 0x0Fu d s0 s1
+    | Instr.SXorB64(d, s0, s1)           -> mkSop2 0x11u d s0 s1
+    | Instr.SBranch s                    -> mkSopp 0x02u (uint32 (uint16 s))
+    | Instr.SCBranchExecz  s             -> mkSopp 0x08u (uint32 (uint16 s))
+    | Instr.SCBranchExecnz s             -> mkSopp 0x09u (uint32 (uint16 s))
 
 /// Encode a whole sequence of instructions into a contiguous word array.
 let encode (instrs: Instr seq) : uint32 [] =

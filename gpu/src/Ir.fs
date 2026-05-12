@@ -372,6 +372,24 @@ module Interp =
         | BinOp.Max -> VI32 (max a b)
         | _         -> failwithf "binOpI32: %A unsupported" op
 
+    let private binOpF32 op (a: float32) (b: float32) : Value =
+        match op with
+        | BinOp.Add -> VF32 (a + b)
+        | BinOp.Sub -> VF32 (a - b)
+        | BinOp.Mul -> VF32 (a * b)
+        | BinOp.Div -> VF32 (a / b)
+        | BinOp.Eq  -> VBool (a = b)
+        | BinOp.Ne  -> VBool (a <> b)
+        | BinOp.Lt  -> VBool (a < b)
+        | BinOp.Le  -> VBool (a <= b)
+        | BinOp.Gt  -> VBool (a > b)
+        | BinOp.Ge  -> VBool (a >= b)
+        | BinOp.Min -> VF32 (min a b)
+        | BinOp.Max -> VF32 (max a b)
+        | _         -> failwithf "binOpF32: %A unsupported" op
+
+    let private asF32 = function VF32 v -> v | VI32 v -> float32 v | v -> failwithf "expected f32, got %A" v
+
     let private binOpU32 op (a: uint32) (b: uint32) : Value =
         match op with
         | BinOp.Add -> VU32 (a + b)
@@ -397,6 +415,7 @@ module Interp =
         match ty with
         | Scalar I32 -> binOpI32 op (asI32 a) (asI32 b)
         | Scalar U32 -> binOpU32 op (asU32 a) (asU32 b)
+        | Scalar F32 -> binOpF32 op (asF32 a) (asF32 b)
         | _ -> failwithf "bin: ty %A unsupported" ty
 
     let private builtinVal (env: Env) (b: Builtin) : Value =

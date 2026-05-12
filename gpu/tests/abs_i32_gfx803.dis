@@ -1,0 +1,21 @@
+
+tests/abs_i32_gfx803.o:	file format elf64-amdgpu
+
+Disassembly of section .text:
+
+0000000000000000 <abs_i32>:
+	s_load_dwordx4 s[0:3], s[8:9], 0x0                         // 000000000000: C00A0004 00000000
+	v_lshlrev_b32_e32 v2, 2, v0                                // 000000000008: 24040082
+	s_waitcnt lgkmcnt(0)                                       // 00000000000C: BF8C007F
+	v_mov_b32_e32 v1, s1                                       // 000000000010: 7E020201
+	v_add_u32_e32 v0, vcc, s0, v2                              // 000000000014: 32000400
+	v_addc_u32_e32 v1, vcc, 0, v1, vcc                         // 000000000018: 38020280
+	flat_load_dword v3, v[0:1]                                 // 00000000001C: DC500000 03000000
+	v_mov_b32_e32 v1, s3                                       // 000000000024: 7E020203
+	v_add_u32_e32 v0, vcc, s2, v2                              // 000000000028: 32000402
+	v_addc_u32_e32 v1, vcc, 0, v1, vcc                         // 00000000002C: 38020280
+	s_waitcnt vmcnt(0)                                         // 000000000030: BF8C0F70
+	v_sub_u32_e32 v2, vcc, 0, v3                               // 000000000034: 34040680
+	v_max_i32_e32 v2, v3, v2                                   // 000000000038: 1A040503
+	flat_store_dword v[0:1], v2                                // 00000000003C: DC700000 00000200
+	s_endpgm                                                   // 000000000044: BF810000

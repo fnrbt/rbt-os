@@ -20,6 +20,8 @@ open Gpu.AmdGcn3
 type PointwiseOp =
     | Add        // v_add_u32, VOP2
     | MulLo      // v_mul_lo_u32, VOP3a
+    | AddF32     // v_add_f32, VOP2
+    | MulF32     // v_mul_f32, VOP2
 
 /// Spec for `c[i] = op(a[i], b[i])` over 32-bit integer elements.
 type PointwiseKernel = {
@@ -42,8 +44,10 @@ type PointwiseKernel = {
 let emitPointwise (k: PointwiseKernel) : Instr list =
     let opInstr =
         match k.Op with
-        | PointwiseOp.Add   -> Instr.VAddU32(2, OpVgpr 5, 2)
-        | PointwiseOp.MulLo -> Instr.VMulLoU32(2, OpVgpr 5, OpVgpr 2)
+        | PointwiseOp.Add    -> Instr.VAddU32(2, OpVgpr 5, 2)
+        | PointwiseOp.MulLo  -> Instr.VMulLoU32(2, OpVgpr 5, OpVgpr 2)
+        | PointwiseOp.AddF32 -> Instr.VAddF32(2, OpVgpr 5, 2)
+        | PointwiseOp.MulF32 -> Instr.VMulF32(2, OpVgpr 5, 2)
     [
         // 1. Load pointers from kernargs.
         Instr.SLoadDword(4, 0, 4, 0x00, false)              // s[0:3] = [a, b]
@@ -109,17 +113,30 @@ let lowerKernel (k: Kernel) : Result<AmdGcn3.Instr list, string> =
         Error (sprintf "lowerKernel: expected bindings [0;1;2], got %A" bindings)
     else
 
-    let allI32 =
-        buffers |> List.forall (fun b -> b.ElementTy = Scalar I32)
-    if not allI32 then
-        Error "lowerKernel: all buffers must be i32"
+    let elemTy =
+        match buffers with
+        | first :: _ -> first.ElementTy
+        | []         -> Scalar I32
+    let allSame = buffers |> List.forall (fun b -> b.ElementTy = elemTy)
+    if not allSame then
+        Error "lowerKernel: all buffers must have the same element type"
     else
+    let scalarTy =
+        match elemTy with
+        | Scalar I32 -> Some I32
+        | Scalar F32 -> Some F32
+        | _          -> None
+    match scalarTy with
+    | None -> Error (sprintf "lowerKernel: unsupported elem ty %A" elemTy)
+    | Some sty ->
 
     // Walk the body and detect the pattern, extracting the BinOp.
     let body = k.Body.Instrs
     let pattern =
         // Expect: LoadBuiltin(workitem_id.x), Const 4 (i32), Mul, LoadBuffer 0,
-        //         LoadBuffer 1, Bin(op), StoreBuffer 2, Return
+        //         LoadBuffer 1, Bin(op), StoreBuffer 2, Return.
+        // The offset compute is always i32 regardless of element type; only
+        // the LoadBuffer/Bin/StoreBuffer triple's type follows `sty`.
         let opCell = ref None
         let bad msg = opCell := Some (Error msg)
         let ok op   = opCell := Some (Ok op)
@@ -127,20 +144,25 @@ let lowerKernel (k: Kernel) : Result<AmdGcn3.Instr list, string> =
             function Instr.LoadBuiltin(_, _, Builtin.WorkitemIdX) -> true | _ -> false
         let isConst4 =
             function Instr.Const(_, Scalar I32, CI32 4) -> true | _ -> false
-        let isMul =
+        let isOffsetMul =
             function Instr.Bin(_, Scalar I32, BinOp.Mul, _, _) -> true | _ -> false
+        let isLoadBuf (bi: int) =
+            function Instr.LoadBuffer(_, Scalar ty', b', _) when ty' = sty && b' = bi -> true | _ -> false
+        let isStoreBuf (bi: int) =
+            function Instr.StoreBuffer(b', _, _) when b' = bi -> true | _ -> false
         match body with
         | a :: b :: c :: l0 :: l1 :: op :: st :: r :: _ when
-                isWorkitemX a && isConst4 b && isMul c
-                && (match l0 with Instr.LoadBuffer(_, Scalar I32, 0, _) -> true | _ -> false)
-                && (match l1 with Instr.LoadBuffer(_, Scalar I32, 1, _) -> true | _ -> false)
-                && (match st with Instr.StoreBuffer(2, _, _) -> true | _ -> false)
-                && (match r  with Instr.Return -> true | _ -> false) ->
-            match op with
-            | Instr.Bin(_, Scalar I32, BinOp.Add,   _, _) -> ok PointwiseOp.Add
-            | Instr.Bin(_, Scalar I32, BinOp.Mul,   _, _) -> ok PointwiseOp.MulLo
-            | other -> bad (sprintf "unsupported reduction op: %A" other)
-        | _ -> bad "body does not match pointwise i32 pattern"
+                isWorkitemX a && isConst4 b && isOffsetMul c
+                && isLoadBuf 0 l0 && isLoadBuf 1 l1
+                && isStoreBuf 2 st
+                && (match r with Instr.Return -> true | _ -> false) ->
+            match op, sty with
+            | Instr.Bin(_, Scalar ty', BinOp.Add, _, _), I32 when ty' = sty -> ok PointwiseOp.Add
+            | Instr.Bin(_, Scalar ty', BinOp.Mul, _, _), I32 when ty' = sty -> ok PointwiseOp.MulLo
+            | Instr.Bin(_, Scalar ty', BinOp.Add, _, _), F32 when ty' = sty -> ok PointwiseOp.AddF32
+            | Instr.Bin(_, Scalar ty', BinOp.Mul, _, _), F32 when ty' = sty -> ok PointwiseOp.MulF32
+            | other, _ -> bad (sprintf "unsupported reduction op: %A" other)
+        | _ -> bad "body does not match pointwise pattern"
         match !opCell with
         | Some r -> r
         | None   -> Error "internal: pattern checker did not set result"
