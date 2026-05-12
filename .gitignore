@@ -1,2 +1,15 @@
 bin/
 obj/
+
+# Local test/probe artifacts (these live in /tmp anyway, but listed for clarity).
+/tmp/fsc-*
+# OS test images and ESP staging — generated, large.
+os/disk.img
+os/scsi_disk.img
+os/usb_disk.img
+os/boot.img
+os/esp/
+boot.img
+# Python cache.
+__pycache__/
+*.pyc
