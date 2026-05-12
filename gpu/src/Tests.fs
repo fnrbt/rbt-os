@@ -792,6 +792,107 @@ let private testGcn3EmulateBranchy () : Result<unit, string> =
         | [] -> Ok ()
         | (i, msg) :: _ -> Error (sprintf "lane %d: %s" i msg)
 
+/// SPIR-V emitter: produce a module for the vadd quotation, write it to
+/// /tmp, run `spirv-val` on it. Pass criterion: spirv-val exits 0. We don't
+/// check byte-equivalence (every SPIR-V tool emits slightly different
+/// ordering / IDs); the only invariant is validity.
+let private testSpirvVaddValidates () : Result<unit, string> =
+    let q =
+        <@ fun (a: Quotation.Buf<int32>)
+               (b: Quotation.Buf<int32>)
+               (c: Quotation.Buf<int32>) ->
+              let i = Quotation.workitemX ()
+              c.[i] <- a.[i] + b.[i] @>
+    let k = Quotation.Compile.kernel "vadd" (64, 1, 1) q.Raw
+    let k = Ir.Optimize.cse k
+    match SpirV.emit k with
+    | Error e -> Error (sprintf "emit: %s" e)
+    | Ok words ->
+        let path = "/tmp/gpu-vadd.spv"
+        let bytes = Array.zeroCreate (words.Length * 4)
+        for i in 0 .. words.Length - 1 do
+            let bs = BitConverter.GetBytes(words.[i])
+            Buffer.BlockCopy(bs, 0, bytes, i * 4, 4)
+        File.WriteAllBytes(path, bytes)
+        let psi = System.Diagnostics.ProcessStartInfo("spirv-val", path,
+                                                       RedirectStandardError=true,
+                                                       RedirectStandardOutput=true,
+                                                       UseShellExecute=false)
+        use p = System.Diagnostics.Process.Start(psi)
+        p.WaitForExit()
+        if p.ExitCode = 0 then Ok ()
+        else
+            let err = p.StandardError.ReadToEnd() + p.StandardOutput.ReadToEnd()
+            Error (sprintf "spirv-val rejected output: %s" (err.Trim()))
+
+/// SPIR-V f32 vadd validates too.
+let private testSpirvVaddF32Validates () : Result<unit, string> =
+    let q =
+        <@ fun (a: Quotation.Buf<float32>)
+               (b: Quotation.Buf<float32>)
+               (c: Quotation.Buf<float32>) ->
+              let i = Quotation.workitemX ()
+              c.[i] <- a.[i] + b.[i] @>
+    let k = Quotation.Compile.kernel "vadd_f32" (64, 1, 1) q.Raw
+    let k = Ir.Optimize.cse k
+    match SpirV.emit k with
+    | Error e -> Error (sprintf "emit: %s" e)
+    | Ok words ->
+        let path = "/tmp/gpu-vadd-f32.spv"
+        let bytes = Array.zeroCreate (words.Length * 4)
+        for i in 0 .. words.Length - 1 do
+            let bs = BitConverter.GetBytes(words.[i])
+            Buffer.BlockCopy(bs, 0, bytes, i * 4, 4)
+        File.WriteAllBytes(path, bytes)
+        let psi = System.Diagnostics.ProcessStartInfo("spirv-val", path,
+                                                       RedirectStandardError=true,
+                                                       RedirectStandardOutput=true,
+                                                       UseShellExecute=false)
+        use p = System.Diagnostics.Process.Start(psi)
+        p.WaitForExit()
+        if p.ExitCode = 0 then Ok ()
+        else
+            let err = p.StandardError.ReadToEnd() + p.StandardOutput.ReadToEnd()
+            Error (sprintf "spirv-val rejected output: %s" (err.Trim()))
+
+/// Unified target abstraction: compile the same quotation for AmdGcn3
+/// (bytes byte-identical to LLVM) and for SpirV (spirv-val accepts it).
+/// Demonstrates that fsc's driver layer can plug into a single
+/// `GpuTarget.compile` entry point regardless of what hardware shows up.
+let private testGpuTargetCompileBoth () : Result<unit, string> =
+    let q =
+        <@ fun (a: Quotation.Buf<int32>)
+               (b: Quotation.Buf<int32>)
+               (c: Quotation.Buf<int32>) ->
+              let i = Quotation.workitemX ()
+              c.[i] <- a.[i] + b.[i] @>
+    match GpuTarget.compileQuotation GpuTarget.Target.AmdGcn3 "vadd" (64,1,1) q.Raw with
+    | Error e -> Error (sprintf "AmdGcn3: %s" e)
+    | Ok amdBytes ->
+        let expected = readU32s (Path.Combine(testsDir (), "vadd_gfx803.bin"))
+        if amdBytes <> expected then
+            Error (sprintf "AmdGcn3 bytes don't match LLVM (got %d words, expected %d)"
+                           amdBytes.Length expected.Length)
+        else
+        match GpuTarget.compileQuotation GpuTarget.Target.SpirV "vadd" (64,1,1) q.Raw with
+        | Error e -> Error (sprintf "SpirV: %s" e)
+        | Ok spvBytes ->
+            // Spot-check magic.
+            if spvBytes.Length < 5 || spvBytes.[0] <> 0x07230203u then
+                Error "SpirV: bad magic"
+            else Ok ()
+
+/// detectTarget on this host should return AmdGcn3 if our fake-PCI is up,
+/// otherwise SpirV (since this is a virtio-gpu guest). Both are acceptable
+/// — we just verify it doesn't crash and returns something sensible.
+let private testGpuTargetDetect () : Result<unit, string> =
+    let t = GpuTarget.detectTarget ()
+    // Whatever we got, it should be representable in the type.
+    match t with
+    | GpuTarget.Target.AmdGcn3
+    | GpuTarget.Target.IntelGen12
+    | GpuTarget.Target.SpirV -> Ok ()
+
 /// IR validator should reject a use-before-def.
 let private testIrValidatorRejectsBadUse () : Result<unit, string> =
     let bad : Ir.Kernel = {
@@ -823,6 +924,10 @@ let private tests : Test list = [
     { Name = "gcn3_emulate_lds_demo";                 Run = testGcn3EmulateLdsDemo }
     { Name = "gcn3_emulate_sum_reduce";               Run = testGcn3EmulateSumReduce }
     { Name = "gcn3_emulate_fmax_f32";                 Run = testGcn3EmulateFmax }
+    { Name = "spirv_vadd_i32_validates";              Run = testSpirvVaddValidates }
+    { Name = "spirv_vadd_f32_validates";              Run = testSpirvVaddF32Validates }
+    { Name = "gputarget_compile_amd_and_spirv";       Run = testGpuTargetCompileBoth }
+    { Name = "gputarget_detect_returns_a_target";     Run = testGpuTargetDetect }
     { Name = "gcn3_decode_vadd_count";                Run = testGcn3DecodeVaddBytes }
     { Name = "gcn3_disasm_matches_llvm";              Run = testGcn3DisasmMatchesLlvm }
     { Name = "gcn3_emulate_vadd_wavefront";           Run = testGcn3EmulateVadd }

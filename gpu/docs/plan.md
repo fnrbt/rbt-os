@@ -88,6 +88,8 @@ submitting batch buffers with shader pointers, the same emitter can feed them.
 | IR If / quotation if-else  | green    | M2 done; abs-via-quotation interprets    |
 | LDS + s_barrier            | green    | M4 done; sum_reduce kernel runs E2E      |
 | Uniform loops + SCC branch | green    | s_add_i32 + s_cmpk_lg_i32 + s_cbranch_scc1 |
+| SPIR-V backend             | green    | M8 done; vadd quotation passes spirv-val |
+| Unified GpuTarget.compile  | green    | AmdGcn3 / IntelGen12 / SpirV + detect    |
 | F# quotation frontend      | seed     | Buf<T>, workitemX, +/-/*, .[i] get/set   |
 | IR pretty-printer          | green    | Ir.Print.kernel                          |
 | IR validator               | green    | use-before-def + binding checks          |

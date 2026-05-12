@@ -94,6 +94,33 @@ own driver; we follow a similar shape but for compute, not display.
 modesetting enabled` (or its compute equivalent) and a guest program using
 libdrm_amdgpu's compute submission gets a correct answer back.
 
+## M8 — Unified target abstraction + SPIR-V backend
+
+**Why:** the same F# quotation should run on whatever GPU shows up under
+QEMU or on bare metal. virtio-gpu (the only paravirtualised GPU that
+executes real shaders) speaks SPIR-V through virgl; AMD Polaris and
+Intel Xe-LP speak their own ISAs. With a `GpuTarget.compile` entry point
+plus a SPIR-V backend, fsc's driver layer can plug into a single F#
+interface and dispatch to whichever backend matches the visible PCI
+device.
+
+**Deliverables:** *done.*
+
+- `src/SpirV.fs`: emit valid Vulkan 1.0 SPIR-V for the pointwise
+  pattern; validated via `spirv-val`. ~340 LOC.
+- `src/GpuTarget.fs`: `Target.AmdGcn3 | IntelGen12 | SpirV`,
+  `compile`/`compileQuotation`, `detectTarget` that reads
+  `/sys/bus/pci/devices/*/vendor` to pick a default.
+- Tests: same vadd quotation compiles to byte-identical-to-LLVM
+  Polaris bytes *and* to spirv-val-accepted SPIR-V.
+
+**Open:**
+
+- SPIR-V coverage of the if/else and reduce kernels we already handle on
+  the AMD side.
+- An actual virgl submission path in fsc (Vulkan compute pipeline,
+  descriptor set, dispatch). Probably lives in fsc proper.
+
 ## M6 — Intel Gen12 / Xe-LP
 
 **Why later:** less leverage than the AMD work because we have no clean
@@ -116,6 +143,16 @@ correct result.
 - More test fixtures (matmul, prefix scan, transpose).
 - Quotation frontend error messages with source line info.
 - `gpu disasm` works for both amdgcn3 and gen12.
+- **VOP3 form of VOP2 ops + output modifiers.** LLVM's clamp lowering
+  (`y = max(x, x)` with the clamp bit set) generates VOP3 op 0x10B
+  = `VOP3_BASE + VOP2_op`. We currently decode only VOP3a `v_mul_lo_u32`
+  (op 0x285); the VOP2-as-VOP3 family (0x100..0x13F) and the clamp/omod
+  modifiers need decoder/encoder/emulator support before a clamp-style
+  kernel can round-trip.
+- **IR If lowering to GCN3.** The pattern matcher in AmdBackend only
+  handles pointwise; for an if/else quotation we currently can validate
+  + interpret the IR but not lower to bytes. A real codegen with
+  register allocation is the right tool here.
 
 ## Order of execution this session
 

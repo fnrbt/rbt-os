@@ -19,6 +19,8 @@
     <Compile Include="AmdEmu.fs" />
     <Compile Include="IntelEmu.fs" />
     <Compile Include="AmdBackend.fs" />
+    <Compile Include="SpirV.fs" />
+    <Compile Include="GpuTarget.fs" />
     <Compile Include="Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
