@@ -2742,6 +2742,22 @@ class VfioUserFakeGpu:
         )
         with open(base + ".bin", "wb") as fh:
             fh.write(shader_bytes)
+        # If USER_DATA[0:1] looks like a GPU VA in the user VM aperture
+        # (anything below the GART aperture and not in the BAR-mapped VRAM
+        # region), dump the page at that VA — an ISA emulator that wants to
+        # execute the shader's s_load_* needs to know what the kernarg buffer
+        # contains.
+        karg_lo = st["user_data"][0]
+        karg_hi = st["user_data"][1]
+        karg_va = (karg_hi << 32) | karg_lo
+        karg_dump_path = None
+        karg_bytes = None
+        if karg_va and karg_va < AMDGPU_GART_START:
+            karg_bytes = self._amdgpu_gpu_read(karg_va, 4096)
+            if karg_bytes is not None:
+                karg_dump_path = base + ".kernarg.bin"
+                with open(karg_dump_path, "wb") as fh:
+                    fh.write(karg_bytes)
         meta = {
             "ring": label,
             "vmid": self.amdgpu_current_vmid,
@@ -2756,6 +2772,11 @@ class VfioUserFakeGpu:
             "compute_pgm_rsrc1": st["rsrc1"],
             "compute_pgm_rsrc2": st["rsrc2"],
             "user_data": st["user_data"],
+            "kernarg_va": karg_va if karg_dump_path else None,
+            "kernarg_size": len(karg_bytes) if karg_bytes else 0,
+            "kernarg_bin": (
+                os_mod.path.basename(karg_dump_path) if karg_dump_path else None
+            ),
             "dispatch_initiator": initiator,
             "isa": "amdgcn-gfx803",
             "format": 1,
