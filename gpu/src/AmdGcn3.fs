@@ -99,6 +99,18 @@ type Instr =
     | DsWriteB32 of addr:int * data:int * offset:int
     /// DS ds_read_b32 (op=0x36). vdst = LDS[addr+offset], per lane.
     | DsReadB32 of vdst:int * addr:int * offset:int
+    /// VOPC v_cmp_eq_u32 e32 (op=0xCA). VCC.lane = (src0 == vsrc1) per lane.
+    | VCmpEqU32 of src0:Operand * vsrc1:int
+    /// SOP2 s_add_i32 (op=0x02). sdst = ssrc0 + ssrc1; SCC = carry-out.
+    | SAddI32 of sdst:int * ssrc0:Operand * ssrc1:Operand
+    /// SOPK s_cmpk_lg_i32 (op=0x03). SCC = (sdst != sext(simm16)).
+    | SCmpkLgI32 of sdst:int * simm16:int16
+    /// SOPK s_movk_i32 (op=0x00). sdst = sext(simm16).
+    | SMovkI32 of sdst:int * simm16:int16
+    /// SOPP s_cbranch_scc0 (op=0x04). if SCC==0 branch.
+    | SCBranchScc0 of simm16:int16
+    /// SOPP s_cbranch_scc1 (op=0x05). if SCC==1 branch.
+    | SCBranchScc1 of simm16:int16
 
 /// Decoded instruction stream: parallel arrays so we can map back to byte
 /// offsets when comparing against the disassembler.
@@ -171,6 +183,8 @@ let decodeOne (words: uint32 []) (i: int) : Instr * int =
         match op with
         | 0x01 -> Instr.SEndpgm, 1
         | 0x02 -> Instr.SBranch s16, 1
+        | 0x04 -> Instr.SCBranchScc0 s16, 1
+        | 0x05 -> Instr.SCBranchScc1 s16, 1
         | 0x08 -> Instr.SCBranchExecz  s16, 1
         | 0x09 -> Instr.SCBranchExecnz s16, 1
         | 0x0A -> Instr.SBarrier, 1
@@ -180,6 +194,18 @@ let decodeOne (words: uint32 []) (i: int) : Instr * int =
             let lgkmcnt  = (simm16 >>> 8) &&& 0xF
             Instr.SWaitcnt(vmcnt, expcnt, lgkmcnt), 1
         | _ -> failwithf "SOPP op 0x%x at +0x%x not implemented" op (i*4)
+    elif int (w0 >>> 28) = 0xB && top9 <> 0x17D && top9 <> 0x17E && top9 <> 0x17F then
+        // SOPK: bits 31..28 = 1011, op[27:23], sdst[22:16], simm16[15:0].
+        // Make sure we don't shadow SOP1 (0x17D), SOPC (0x17E), or SOPP
+        // (0x17F) — those have bits 31..23 = 101111_1{01,10,11}, all of
+        // which fall under the bits 31..28 = 1011 prefix.
+        let op    = bits w0 27 23
+        let sdst  = bits w0 22 16
+        let s16   = int16 (uint16 (bits w0 15 0))
+        match op with
+        | 0x00 -> Instr.SMovkI32(sdst, s16), 1
+        | 0x03 -> Instr.SCmpkLgI32(sdst, s16), 1
+        | _    -> failwithf "SOPK op 0x%x at +0x%x not implemented" op (i*4)
     elif top9 = 0x17D then
         // SOP1: enc[31:23]=0x17D, sdst[22:16], op[15:8], ssrc0[7:0]
         let sdst   = bits w0 22 16
@@ -206,7 +232,17 @@ let decodeOne (words: uint32 []) (i: int) : Instr * int =
         let sdst  = bits w0 22 16
         let ssrc1 = bits w0 15 8
         let ssrc0 = bits w0 7 0
+        // SOP2 sources can also be inline constants / literals. Reuse the
+        // 9-bit decoder; the 8-bit field can't address VGPRs but everything
+        // else is the same.
+        let lit () =
+            // SOP2 with two literal sources is illegal; consume one if needed.
+            if ssrc0 = 255 then next () else next ()
+        let s0op = decodeSrc9 ssrc0 lit
+        let s1op = decodeSrc9 ssrc1 lit
+        let consumed = if ssrc0 = 255 || ssrc1 = 255 then 2 else 1
         match op with
+        | 0x02 -> Instr.SAddI32(sdst, s0op, s1op), consumed
         | 0x0D -> Instr.SAndB64(sdst, ssrc0, ssrc1), 1
         | 0x0F -> Instr.SOrB64 (sdst, ssrc0, ssrc1), 1
         | 0x11 -> Instr.SXorB64(sdst, ssrc0, ssrc1), 1
@@ -222,6 +258,7 @@ let decodeOne (words: uint32 []) (i: int) : Instr * int =
         | 0xC1 -> Instr.VCmpLtI32(src0, vsrc1), consumed
         | 0xC2 -> Instr.VCmpEqI32(src0, vsrc1), consumed
         | 0xC4 -> Instr.VCmpGtI32(src0, vsrc1), consumed
+        | 0xCA -> Instr.VCmpEqU32(src0, vsrc1), consumed
         | _    -> failwithf "VOPC op 0x%x at +0x%x not implemented" op (i*4)
     elif top6 = 0x30 then
         // SMEM (gfx8): sbase[5:0], sdata[12:6], glc=16, imm=17, op[25:18]
@@ -434,6 +471,12 @@ let printInstr (i: Instr) : string =
     | Instr.DsReadB32(vd, a, off) ->
         let suf = if off = 0 then "" else sprintf " offset:%d" off
         sprintf "ds_read_b32 v%d, v%d%s" vd a suf
+    | Instr.VCmpEqU32(s0, v1)     -> sprintf "v_cmp_eq_u32_e32 vcc, %s, v%d" (opStr s0) v1
+    | Instr.SAddI32(d, s0, s1)    -> sprintf "s_add_i32 %s, %s, %s" (sgpr32Str d) (opStr s0) (opStr s1)
+    | Instr.SMovkI32(d, s)        -> sprintf "s_movk_i32 %s, 0x%x" (sgpr32Str d) (int s &&& 0xFFFF)
+    | Instr.SCmpkLgI32(d, s)      -> sprintf "s_cmpk_lg_i32 %s, 0x%x" (sgpr32Str d) (int s &&& 0xFFFF)
+    | Instr.SCBranchScc0 s        -> sprintf "s_cbranch_scc0 %d" (int (uint16 s))
+    | Instr.SCBranchScc1 s        -> sprintf "s_cbranch_scc1 %d" (int (uint16 s))
 
 let disassemble (p: Program) : string =
     let sb = System.Text.StringBuilder()
@@ -594,6 +637,37 @@ let encodeInstr (instr: Instr) : uint32 list =
                  ||| (uint32 (off &&& 0xFFFF))
         let w1 = (uint32 (vdst &&& 0xFF) <<< 24) ||| uint32 (addr &&& 0xFF)
         [w0; w1]
+    | Instr.VCmpEqU32(s0, v1)            -> mkVopc 0xCAu s0 v1
+    | Instr.SAddI32(d, s0, s1) ->
+        let sf0, lit0 = encodeOperand s0
+        let sf1, lit1 = encodeOperand s1
+        if sf0 > 255 || sf1 > 255 then failwith "SOP2 src out of range"
+        // SOP2: bits[31:30]=10, op[29:23], sdst[22:16], ssrc1[15:8], ssrc0[7:0]
+        let w = (0x2u <<< 30)
+                ||| (0x02u <<< 23)
+                ||| (uint32 (d &&& 0x7F) <<< 16)
+                ||| (uint32 (sf1 &&& 0xFF) <<< 8)
+                ||| uint32 (sf0 &&& 0xFF)
+        match lit0, lit1 with
+        | None, None       -> [w]
+        | Some l, None
+        | None,   Some l   -> [w; l]
+        | Some _, Some _   -> failwith "SOP2 with two literals not allowed"
+    | Instr.SMovkI32(d, s) ->
+        // SOPK: bits[31:28]=1011, op[27:23], sdst[22:16], simm16[15:0]
+        let w = (0xBu <<< 28)
+                ||| (0x00u <<< 23)
+                ||| (uint32 (d &&& 0x7F) <<< 16)
+                ||| (uint32 (uint16 s) &&& 0xFFFFu)
+        [w]
+    | Instr.SCmpkLgI32(d, s) ->
+        let w = (0xBu <<< 28)
+                ||| (0x03u <<< 23)
+                ||| (uint32 (d &&& 0x7F) <<< 16)
+                ||| (uint32 (uint16 s) &&& 0xFFFFu)
+        [w]
+    | Instr.SCBranchScc0 s               -> mkSopp 0x04u (uint32 (uint16 s))
+    | Instr.SCBranchScc1 s               -> mkSopp 0x05u (uint32 (uint16 s))
 
 /// Encode a whole sequence of instructions into a contiguous word array.
 let encode (instrs: Instr seq) : uint32 [] =

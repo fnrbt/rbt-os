@@ -318,6 +318,48 @@ let private step (w: Wave) (mem: Memory) (p: Program) : bool =
         else w.Sgpr.[d] <- v
         w.Pc <- w.Pc + 1; true
 
+    | Instr.VCmpEqU32(s0, v1) ->
+        let mutable newVcc = 0uL
+        for lane in 0 .. waveSize - 1 do
+            if (w.Exec >>> lane) &&& 1uL = 1uL then
+                let a = readOperand w lane s0
+                let b = w.Vgpr.[lane, v1]
+                if a = b then newVcc <- newVcc ||| (1uL <<< lane)
+        w.Vcc <- newVcc
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.SAddI32(d, s0, s1) ->
+        let a = int32 (readOperand w 0 s0)
+        let b = int32 (readOperand w 0 s1)
+        let sum = int64 a + int64 b
+        w.Sgpr.[d] <- uint32 (int32 (sum &&& 0xFFFFFFFFL))
+        // SCC = unsigned overflow indicator (treating as u32). For s_add_i32
+        // hardware sets SCC = (carry out of bit 31). Approximate as overflow.
+        w.Scc <- sum < int64 System.Int32.MinValue || sum > int64 System.Int32.MaxValue
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.SMovkI32(d, s) ->
+        w.Sgpr.[d] <- uint32 (int32 s)   // sign-extend simm16 to i32
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.SCmpkLgI32(d, s) ->
+        let sv = int32 (w.Sgpr.[d])
+        let im = int32 s                 // sign-extended
+        w.Scc <- sv <> im
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.SCBranchScc0 s ->
+        if not w.Scc
+        then w.Pc <- branchTarget p w.Pc s
+        else w.Pc <- w.Pc + 1
+        true
+
+    | Instr.SCBranchScc1 s ->
+        if w.Scc
+        then w.Pc <- branchTarget p w.Pc s
+        else w.Pc <- w.Pc + 1
+        true
+
     | Instr.SBarrier ->
         // Single-wave model: nothing to synchronise.
         w.Pc <- w.Pc + 1; true

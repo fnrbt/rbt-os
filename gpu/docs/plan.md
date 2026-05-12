@@ -86,7 +86,8 @@ submitting batch buffers with shader pointers, the same emitter can feed them.
 | f32 arithmetic             | green    | M3 done; f32 vadd quotation → LLVM bytes |
 | Branches / EXEC mask       | green    | M2 emulator done; LLVM branchy executes  |
 | IR If / quotation if-else  | green    | M2 done; abs-via-quotation interprets    |
-| LDS + s_barrier            | partial  | M4 base done; ds_write/read/s_barrier ok |
+| LDS + s_barrier            | green    | M4 done; sum_reduce kernel runs E2E      |
+| Uniform loops + SCC branch | green    | s_add_i32 + s_cmpk_lg_i32 + s_cbranch_scc1 |
 | F# quotation frontend      | seed     | Buf<T>, workitemX, +/-/*, .[i] get/set   |
 | IR pretty-printer          | green    | Ir.Print.kernel                          |
 | IR validator               | green    | use-before-def + binding checks          |

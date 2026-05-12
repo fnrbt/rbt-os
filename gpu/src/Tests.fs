@@ -615,6 +615,42 @@ let private testGcn3EmulateLdsDemo () : Result<unit, string> =
         | [] -> Ok ()
         | (i, e, g) :: _ -> Error (sprintf "lane %d: expected %u got %u" i e g)
 
+/// Sum-reduce: lane 0 sums all elements of a[] (via LDS) into c[0].
+/// Exercises a uniform loop running on a single lane with SCC-based
+/// cbranch — the strongest test yet of the emulator's control flow.
+let private testGcn3EmulateSumReduce () : Result<unit, string> =
+    let path = Path.Combine(testsDir (), "sum_reduce_gfx803.bin")
+    let words = readU32s path
+    let prog  = AmdGcn3.decode words
+    let nLanes = 64
+    let aAddr  = 0x1000uL
+    let cAddr  = 0x3000uL
+    let kAddr  = 0x4000uL
+    let mem = { AmdEmu.Bytes = Array.zeroCreate 0x10000; AmdEmu.Base = 0uL }
+    let put32 (addr: uint64) (v: uint32) =
+        let bs = BitConverter.GetBytes(v)
+        Buffer.BlockCopy(bs, 0, mem.Bytes, int addr, 4)
+    let put64 (addr: uint64) (v: uint64) =
+        let bs = BitConverter.GetBytes(v)
+        Buffer.BlockCopy(bs, 0, mem.Bytes, int addr, 8)
+    let a = Array.init nLanes (fun i -> uint32 (i + 1))   // 1..64
+    let expected = a |> Array.sum                          // 64*65/2 = 2080
+    for i in 0 .. nLanes - 1 do
+        put32 (aAddr + uint64 (i * 4)) a.[i]
+    put64 (kAddr +  0uL) aAddr
+    put64 (kAddr +  8uL) cAddr
+    let w = AmdEmu.initWave ()
+    w.Sgpr.[8] <- uint32 (kAddr &&& 0xFFFFFFFFuL)
+    w.Sgpr.[9] <- uint32 (kAddr >>> 32)
+    for lane in 0 .. nLanes - 1 do
+        w.Vgpr.[lane, 0] <- uint32 lane
+    match AmdEmu.run w mem prog 10_000 with
+    | Error e -> Error (sprintf "run failed: %s" e)
+    | Ok _ ->
+        let got = BitConverter.ToUInt32(mem.Bytes, int cAddr)
+        if got = expected then Ok ()
+        else Error (sprintf "expected sum=%u got=%u" expected got)
+
 /// F# quotation with if/then/else compiles to IR.If and the interpreter
 /// produces correct per-lane results. This is the "M2 frontend" deliverable:
 /// the user can express control flow.
@@ -745,6 +781,7 @@ let private tests : Test list = [
     { Name = "gcn3_emulate_branchy_divergent_wave";   Run = testGcn3EmulateBranchy }
     { Name = "quotation_abs_if_else_interpreted";     Run = testQuotationAbsInterpreted }
     { Name = "gcn3_emulate_lds_demo";                 Run = testGcn3EmulateLdsDemo }
+    { Name = "gcn3_emulate_sum_reduce";               Run = testGcn3EmulateSumReduce }
     { Name = "gcn3_decode_vadd_count";                Run = testGcn3DecodeVaddBytes }
     { Name = "gcn3_disasm_matches_llvm";              Run = testGcn3DisasmMatchesLlvm }
     { Name = "gcn3_emulate_vadd_wavefront";           Run = testGcn3EmulateVadd }
