@@ -137,10 +137,32 @@ module Compile =
                     | "op_BitwiseAnd"   -> Some BinOp.And
                     | "op_BitwiseOr"    -> Some BinOp.Or
                     | "op_ExclusiveOr"  -> Some BinOp.Xor
+                    | "op_GreaterThan"  -> Some BinOp.Gt
+                    | "op_LessThan"     -> Some BinOp.Lt
+                    | "op_GreaterThanOrEqual" -> Some BinOp.Ge
+                    | "op_LessThanOrEqual"    -> Some BinOp.Le
+                    | "op_Equality"     -> Some BinOp.Eq
+                    | "op_Inequality"   -> Some BinOp.Ne
                     | _ -> None
                 match opt with
                 | Some op -> compileBin op a b
                 | None    -> failwithf "compileExpr: unsupported call %s" mi.Name
+            | Call(None, mi, [a]) when mi.Name = "op_UnaryNegation" ->
+                // Lower -x as (0 - x) — keeps the IR free of a separate
+                // unary-negation op for now.
+                let av  = compileExpr a
+                let sty = scalarOf a.Type
+                let zid = bld.Fresh()
+                let zc  =
+                    match sty with
+                    | I32 -> CI32 0
+                    | U32 -> CU32 0u
+                    | F32 -> CF32 0.0f
+                    | _   -> failwith "neg: unsupported scalar"
+                bld.Emit(Instr.Const(zid, Scalar sty, zc))
+                let id = bld.Fresh()
+                bld.Emit(Instr.Bin(id, Scalar sty, BinOp.Sub, zid, av))
+                id
             | PropertyGet(Some target, pi, [idx]) when pi.Name = "Item" ->
                 compileBufLoad target idx
             | _ ->
@@ -182,6 +204,22 @@ module Compile =
                 compileStmt body
             | Sequential(a, b) ->
                 compileStmt a; compileStmt b
+            | IfThenElse(cond, thenE, elseE) ->
+                // Statement-level if: each branch is a statement (no value).
+                let condId = compileExpr cond
+                // Compile the two branches into their own sub-builders so
+                // their Instr lists nest cleanly inside an IR.If. They
+                // share the outer SSA id counter via the same bld.
+                let buildBlock (body: Expr) : Block =
+                    let outerInstrs = bld.Take()    // park the current body
+                    compileStmt body
+                    let inner = bld.Take()
+                    // restore parked instrs by re-emitting them
+                    for ins in outerInstrs.Instrs do bld.Emit ins
+                    inner
+                let thenBlock = buildBlock thenE
+                let elseBlock = buildBlock elseE
+                bld.Emit(Instr.If(condId, thenBlock, elseBlock))
             | PropertySet(Some target, pi, [idxExpr], value) when pi.Name = "Item" ->
                 match target with
                 | Var bv when bufBinding.ContainsKey bv ->
@@ -196,6 +234,10 @@ module Compile =
                     let valId   = compileExpr value
                     bld.Emit(Instr.StoreBuffer(binding, offId, valId))
                 | _ -> failwithf "buffer set on non-Buf target: %A" target
+            | Value(_, t) when t = typeof<unit> ->
+                // F# emits Value(null, unit) as a trailing nop in some
+                // quotation positions; treat as no-op.
+                ()
             | _ -> failwithf "compileStmt: unsupported %A" e
 
         compileStmt body

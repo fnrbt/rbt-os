@@ -13,6 +13,10 @@ open Gpu.AmdGcn3
 /// alias EXEC_LO/HI, so the emulator can either treat them as live SGPRs
 /// or read from the dedicated EXEC/VCC fields. We do the latter and write
 /// through to the SGPR slots so reads in either form agree.
+///
+/// LDS is per-workgroup in real hardware; in this single-wave emulator
+/// model we treat it as wave-local (one workgroup = one wave). 64 KB is
+/// the GFX8 LDS size, but we allocate lazily.
 type Wave = {
     mutable Sgpr  : uint32 []   // 128 slots, indexed by raw SGPR number
     mutable Vgpr  : uint32 [,]  // [lane=64, vgpr=256]
@@ -20,6 +24,7 @@ type Wave = {
     mutable Vcc   : uint64
     mutable Scc   : bool
     mutable Pc    : int         // index into Program.Instrs
+    mutable Lds   : byte []     // workgroup-local data share
 }
 
 /// Map a byte offset in the original .text back to an instruction index.
@@ -49,7 +54,8 @@ let initWave () : Wave =
       Exec = 0xFFFFFFFFFFFFFFFFuL
       Vcc  = 0uL
       Scc  = false
-      Pc   = 0 }
+      Pc   = 0
+      Lds  = Array.zeroCreate (64 * 1024) }
 
 /// Read a 9-bit Operand into a per-lane value. Scalar sources return the
 /// same value on every lane.
@@ -304,6 +310,37 @@ let private step (w: Wave) (mem: Memory) (p: Program) : bool =
 
     | Instr.SBranch simm16 ->
         w.Pc <- branchTarget p w.Pc simm16; true
+
+    | Instr.SMovB32(d, s) ->
+        // Scalar copy. Lanes don't matter — the value is uniform.
+        let v = readOperand w 0 s
+        if d = 124 then ()                  // m0 — accepted but not used in emu
+        else w.Sgpr.[d] <- v
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.SBarrier ->
+        // Single-wave model: nothing to synchronise.
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.DsWriteB32(addrV, dataV, off) ->
+        for lane in 0 .. waveSize - 1 do
+            if (w.Exec >>> lane) &&& 1uL = 1uL then
+                let addr = int w.Vgpr.[lane, addrV] + off
+                if addr < 0 || addr + 4 > w.Lds.Length then
+                    failwithf "ds_write_b32 OOB: addr=%d lds_size=%d" addr w.Lds.Length
+                let v = w.Vgpr.[lane, dataV]
+                let bs = System.BitConverter.GetBytes(v)
+                System.Buffer.BlockCopy(bs, 0, w.Lds, addr, 4)
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.DsReadB32(vdst, addrV, off) ->
+        for lane in 0 .. waveSize - 1 do
+            if (w.Exec >>> lane) &&& 1uL = 1uL then
+                let addr = int w.Vgpr.[lane, addrV] + off
+                if addr < 0 || addr + 4 > w.Lds.Length then
+                    failwithf "ds_read_b32 OOB: addr=%d lds_size=%d" addr w.Lds.Length
+                w.Vgpr.[lane, vdst] <- System.BitConverter.ToUInt32(w.Lds, addr)
+        w.Pc <- w.Pc + 1; true
 
     | Instr.SCBranchExecz simm16 ->
         if w.Exec = 0uL

@@ -574,6 +574,86 @@ let private testIrVaddF32LoweredExecutes () : Result<unit, string> =
             | [] -> Ok ()
             | (i, e, g) :: _ -> Error (sprintf "lane %d: expected %g got %g" i e g)
 
+/// LDS demo: every lane stores a[tid] into LDS[tid*4], barriers, reads
+/// it back, doubles, writes c[tid]. Exercises ds_write_b32 / s_barrier /
+/// ds_read_b32 / s_mov_b32 (for m0=-1) end-to-end through the emulator.
+let private testGcn3EmulateLdsDemo () : Result<unit, string> =
+    let path = Path.Combine(testsDir (), "lds_demo_gfx803.bin")
+    let words = readU32s path
+    let prog  = AmdGcn3.decode words
+    let nLanes = 64
+    let aAddr     = 0x1000uL
+    let cAddr     = 0x3000uL
+    let kAddr     = 0x4000uL
+    let mem = { AmdEmu.Bytes = Array.zeroCreate 0x10000; AmdEmu.Base = 0uL }
+    let put32 (addr: uint64) (v: uint32) =
+        let bs = BitConverter.GetBytes(v)
+        Buffer.BlockCopy(bs, 0, mem.Bytes, int addr, 4)
+    let put64 (addr: uint64) (v: uint64) =
+        let bs = BitConverter.GetBytes(v)
+        Buffer.BlockCopy(bs, 0, mem.Bytes, int addr, 8)
+    let a = Array.init nLanes (fun i -> uint32 (i * 7 + 3))
+    for i in 0 .. nLanes - 1 do
+        put32 (aAddr + uint64 (i * 4)) a.[i]
+    put64 (kAddr +  0uL) aAddr
+    put64 (kAddr +  8uL) cAddr
+    let w = AmdEmu.initWave ()
+    w.Sgpr.[8] <- uint32 (kAddr &&& 0xFFFFFFFFuL)
+    w.Sgpr.[9] <- uint32 (kAddr >>> 32)
+    for lane in 0 .. nLanes - 1 do
+        w.Vgpr.[lane, 0] <- uint32 lane
+    match AmdEmu.run w mem prog 5000 with
+    | Error e -> Error (sprintf "run failed: %s" e)
+    | Ok _ ->
+        let mismatches =
+            [ for i in 0 .. nLanes - 1 ->
+                let got = BitConverter.ToUInt32(mem.Bytes, int (cAddr + uint64 (i * 4)))
+                let exp = a.[i] * 2u
+                i, exp, got ]
+            |> List.filter (fun (_, e, g) -> e <> g)
+        match mismatches with
+        | [] -> Ok ()
+        | (i, e, g) :: _ -> Error (sprintf "lane %d: expected %u got %u" i e g)
+
+/// F# quotation with if/then/else compiles to IR.If and the interpreter
+/// produces correct per-lane results. This is the "M2 frontend" deliverable:
+/// the user can express control flow.
+let private testQuotationAbsInterpreted () : Result<unit, string> =
+    let q =
+        <@ fun (a: Quotation.Buf<int32>)
+               (c: Quotation.Buf<int32>) ->
+              let i = Quotation.workitemX ()
+              let x = a.[i]
+              if x > 0 then
+                  c.[i] <- x * 2
+              else
+                  c.[i] <- -x @>
+    let k = Quotation.Compile.kernel "abs_like" (64, 1, 1) q.Raw
+    match Ir.Validate.kernel k with
+    | Error e -> Error (sprintf "validate: %s" e)
+    | Ok () ->
+        let n = 64
+        let bufs = System.Collections.Generic.Dictionary<int, byte []>()
+        let mk i (fill: int -> int32) =
+            let buf : byte [] = Array.zeroCreate (n * 4)
+            for j in 0 .. n - 1 do
+                let bs = BitConverter.GetBytes(fill j)
+                Buffer.BlockCopy(bs, 0, buf, j * 4, 4)
+            bufs.[i] <- buf
+        mk 0 (fun j -> int32 (j - 32))    // -32..-1, 0, 1..31
+        mk 1 (fun _ -> 0)
+        Ir.Interp.runCompute k bufs |> ignore
+        let mismatches =
+            [ for j in 0 .. n - 1 ->
+                let got = BitConverter.ToInt32(bufs.[1], j * 4)
+                let xv  = int32 (j - 32)
+                let exp = if xv > 0 then xv * 2 else -xv
+                j, exp, got ]
+            |> List.filter (fun (_, e, g) -> e <> g)
+        match mismatches with
+        | [] -> Ok ()
+        | (j, e, g) :: _ -> Error (sprintf "lane %d: expected %d got %d" j e g)
+
 /// Branchy kernel: a divergent if/else with separate stores in each branch.
 /// Exercises VOPC compares, SOP1/SOP2 EXEC manipulation, and SOPP cbranches
 /// end-to-end. Lanes with `a[i] > 0` go through the "yes" path
@@ -663,6 +743,8 @@ let private tests : Test list = [
     { Name = "ir_vadd_f32_lowered_executes";          Run = testIrVaddF32LoweredExecutes }
     { Name = "quotation_vadd_f32_lowers_to_llvm_bytes"; Run = testQuotationVaddF32 }
     { Name = "gcn3_emulate_branchy_divergent_wave";   Run = testGcn3EmulateBranchy }
+    { Name = "quotation_abs_if_else_interpreted";     Run = testQuotationAbsInterpreted }
+    { Name = "gcn3_emulate_lds_demo";                 Run = testGcn3EmulateLdsDemo }
     { Name = "gcn3_decode_vadd_count";                Run = testGcn3DecodeVaddBytes }
     { Name = "gcn3_disasm_matches_llvm";              Run = testGcn3DisasmMatchesLlvm }
     { Name = "gcn3_emulate_vadd_wavefront";           Run = testGcn3EmulateVadd }

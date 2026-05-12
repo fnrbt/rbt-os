@@ -461,6 +461,19 @@ module Interp =
             | Instr.StoreBuffer(b, off, value) ->
                 let ob = asI32 env.Values.[off]
                 writeScalar env.Buffers.[b] (int ob) env.Values.[value]
+            | Instr.Select(v, _, c, x, y) ->
+                env.Values.[v] <-
+                    if asBool env.Values.[c]
+                    then env.Values.[x]
+                    else env.Values.[y]
+            | Instr.If(cond, thenBlock, elseBlock) ->
+                // Per-invocation interpreter: each F# call models one
+                // workitem, so `cond` is a scalar bool and we either run
+                // the then-block or the else-block. (Wave-level divergence
+                // is the backend's problem; the IR semantics is per-lane.)
+                if asBool env.Values.[cond]
+                then runBlock env thenBlock
+                else runBlock env elseBlock
             | Instr.Return                     -> ()
             | _ -> failwithf "interp: %A not yet supported" i
 

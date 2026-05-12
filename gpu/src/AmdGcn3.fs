@@ -88,6 +88,17 @@ type Instr =
     | SCBranchExecnz of simm16:int16
     /// SOPP s_branch (op=0x02). Unconditional relative branch.
     | SBranch of simm16:int16
+    /// SOP1 s_mov_b32 (op=0x00). sdst = ssrc0. Often emitted to set
+    /// m0 = -1 before LDS ops on gfx8 (which uses m0 for LDS size).
+    | SMovB32 of sdst:int * ssrc0:Operand
+    /// SOPP s_barrier (op=0x0A). Wavefront barrier within a workgroup.
+    | SBarrier
+    /// DS ds_write_b32 (op=0x0D). LDS[addr+offset] = data. addr is a VGPR
+    /// holding a per-lane byte offset within LDS; data is a VGPR holding
+    /// the per-lane value to write.
+    | DsWriteB32 of addr:int * data:int * offset:int
+    /// DS ds_read_b32 (op=0x36). vdst = LDS[addr+offset], per lane.
+    | DsReadB32 of vdst:int * addr:int * offset:int
 
 /// Decoded instruction stream: parallel arrays so we can map back to byte
 /// offsets when comparing against the disassembler.
@@ -162,6 +173,7 @@ let decodeOne (words: uint32 []) (i: int) : Instr * int =
         | 0x02 -> Instr.SBranch s16, 1
         | 0x08 -> Instr.SCBranchExecz  s16, 1
         | 0x09 -> Instr.SCBranchExecnz s16, 1
+        | 0x0A -> Instr.SBarrier, 1
         | 0x0C ->
             let vmcnt    = simm16 &&& 0xF
             let expcnt   = (simm16 >>> 4) &&& 0x7
@@ -174,6 +186,16 @@ let decodeOne (words: uint32 []) (i: int) : Instr * int =
         let op     = bits w0 15 8
         let ssrc0  = bits w0 7 0
         match op with
+        | 0x00 ->
+            // s_mov_b32 — ssrc0 is the 8-bit src field, same mapping as the
+            // 9-bit VOP field minus the VGPR range. Reuse decodeSrc9, which
+            // gracefully handles 0..207 + 240..247 + 255 (literal).
+            let lit () =
+                let v = next ()
+                v
+            let src = decodeSrc9 ssrc0 lit
+            let consumed = if ssrc0 = 255 then 2 else 1
+            Instr.SMovB32(sdst, src), consumed
         | 0x20 -> Instr.SAndSaveExecB64(sdst, ssrc0), 1
         | 0x21 -> Instr.SOrSaveExecB64(sdst, ssrc0), 1
         | 0x23 -> Instr.SAndn2SaveExecB64(sdst, ssrc0), 1
@@ -237,6 +259,23 @@ let decodeOne (words: uint32 []) (i: int) : Instr * int =
         match op with
         | 0x285 -> Instr.VMulLoU32(vdst, s0, s1), 2
         | _     -> failwithf "VOP3 op 0x%x at +0x%x not implemented" op (i*4)
+    elif top6 = 0x36 then
+        // DS encoding (gfx8): bits 31..26 = 110110 (0x36); bit 25 = gds;
+        // bits 24..17 = op (8 bits); bits 15..0 = offset0/1 (use 16-bit
+        // offset for plain ds_write_b32 / ds_read_b32 — not split).
+        // Word 1: addr[7:0], data0[15:8], data1[23:16], vdst[31:24].
+        let _gds = bits w0 25 25 <> 0
+        let op    = bits w0 24 17
+        let offset = bits w0 15 0
+        let w1    = next ()
+        let addr  = int (w1 &&& 0xFFu)
+        let data0 = int ((w1 >>> 8) &&& 0xFFu)
+        let _data1 = int ((w1 >>> 16) &&& 0xFFu)
+        let vdst  = int ((w1 >>> 24) &&& 0xFFu)
+        match op with
+        | 0x0D -> Instr.DsWriteB32(addr, data0, offset), 2
+        | 0x36 -> Instr.DsReadB32(vdst, addr, offset), 2
+        | _    -> failwithf "DS op 0x%x at +0x%x not implemented" op (i*4)
     elif top6 = 0x37 then
         // FLAT (gfx8). Word 0: op[24:18], glc=16, slc=17. Word 1: addr[7:0], data[15:8], vdst[31:24].
         let op    = bits w0 24 18
@@ -313,11 +352,8 @@ let private srange (lo: int) (n: int) =
     if n = 1 then sprintf "s%d" lo
     else sprintf "s[%d:%d]" lo (lo + n - 1)
 
-/// Stringify a raw ssrc/ssrc1 SGPR field (8 bits) into its canonical form.
-/// Includes special aliases: 106..107 = vcc_lo/hi (pair = "vcc"), 126..127 = exec_lo/hi
-/// (pair = "exec"), 124 = m0. SGPRs 0..101 are "sN". This is used for the
-/// 64-bit SOP1/SOP2 saveexec mnemonics, so an even SGPR index prints as the
-/// pair "s[N:N+1]".
+/// Stringify a 64-bit SGPR-pair / EXEC / VCC field (the form used by
+/// SOP1/SOP2 .._b64 operands).
 let private sgprStr (f: int) : string =
     match f with
     | 106 -> "vcc"
@@ -328,6 +364,16 @@ let private sgprStr (f: int) : string =
     | n when n >= 0 && n <= 101 ->
         if n % 2 = 0 then sprintf "s[%d:%d]" n (n+1) else sprintf "s%d" n
     | n -> sprintf "s%d" n
+
+/// Stringify a single 32-bit SGPR destination.
+let private sgpr32Str (f: int) : string =
+    match f with
+    | 106 -> "vcc_lo"
+    | 107 -> "vcc_hi"
+    | 124 -> "m0"
+    | 126 -> "exec_lo"
+    | 127 -> "exec_hi"
+    | n   -> sprintf "s%d" n
 
 let printInstr (i: Instr) : string =
     match i with
@@ -380,6 +426,14 @@ let printInstr (i: Instr) : string =
     | Instr.SBranch s            -> sprintf "s_branch %d" (int s)
     | Instr.SCBranchExecz  s     -> sprintf "s_cbranch_execz %d"  (int (uint16 s))
     | Instr.SCBranchExecnz s     -> sprintf "s_cbranch_execnz %d" (int (uint16 s))
+    | Instr.SMovB32(d, s)        -> sprintf "s_mov_b32 %s, %s" (sgpr32Str d) (opStr s)
+    | Instr.SBarrier             -> "s_barrier"
+    | Instr.DsWriteB32(a, d, off) ->
+        let suf = if off = 0 then "" else sprintf " offset:%d" off
+        sprintf "ds_write_b32 v%d, v%d%s" a d suf
+    | Instr.DsReadB32(vd, a, off) ->
+        let suf = if off = 0 then "" else sprintf " offset:%d" off
+        sprintf "ds_read_b32 v%d, v%d%s" vd a suf
 
 let disassemble (p: Program) : string =
     let sb = System.Text.StringBuilder()
@@ -513,6 +567,33 @@ let encodeInstr (instr: Instr) : uint32 list =
     | Instr.SBranch s                    -> mkSopp 0x02u (uint32 (uint16 s))
     | Instr.SCBranchExecz  s             -> mkSopp 0x08u (uint32 (uint16 s))
     | Instr.SCBranchExecnz s             -> mkSopp 0x09u (uint32 (uint16 s))
+    | Instr.SBarrier                     -> mkSopp 0x0Au 0u
+    | Instr.SMovB32(d, s) ->
+        let sf, lit = encodeOperand s
+        // SOP1: enc[31:23]=0x17D, sdst[22:16], op[15:8], ssrc0[7:0]. The
+        // ssrc0 field is 8 bits, so we can encode only the 8-bit-friendly
+        // operands. (The 9-bit OpVgpr range isn't legal here anyway.)
+        if sf > 255 then
+            failwithf "SMovB32: source field 0x%x exceeds 8 bits" sf
+        let w = (0x17Du <<< 23)
+                ||| (uint32 (d &&& 0x7F) <<< 16)
+                ||| (0x00u <<< 8)            // op = 0
+                ||| uint32 (sf &&& 0xFF)
+        match lit with Some l -> [w; l] | None -> [w]
+    | Instr.DsWriteB32(addr, data, off) ->
+        // DS: enc[31:26]=0x36, op[24:17], gds[25]=0, offset[15:0].
+        // Word1: vdst[31:24]=0, data1[23:16]=0, data0[15:8]=data, addr[7:0].
+        let w0 = (0x36u <<< 26)
+                 ||| (0x0Du <<< 17)
+                 ||| (uint32 (off &&& 0xFFFF))
+        let w1 = (uint32 (data &&& 0xFF) <<< 8) ||| uint32 (addr &&& 0xFF)
+        [w0; w1]
+    | Instr.DsReadB32(vdst, addr, off) ->
+        let w0 = (0x36u <<< 26)
+                 ||| (0x36u <<< 17)
+                 ||| (uint32 (off &&& 0xFFFF))
+        let w1 = (uint32 (vdst &&& 0xFF) <<< 24) ||| uint32 (addr &&& 0xFF)
+        [w0; w1]
 
 /// Encode a whole sequence of instructions into a contiguous word array.
 let encode (instrs: Instr seq) : uint32 [] =
