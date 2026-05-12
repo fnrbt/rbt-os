@@ -914,6 +914,178 @@ out:
     munmap(ka_cpu, 4096);
 }
 
+/* Two DISPATCH_DIRECT packets in a single IB, with different grids and
+ * different USER_DATA between them. Verifies the backend's dispatch-state
+ * snapshot is correct per-dispatch and that the PM4 parser handles multiple
+ * dispatches without state bleed. Each dispatch produces its own dispatch
+ * dump if dump-dir is enabled. */
+static void probe_compute_dispatch_multi(int fd, uint32_t ctx_id)
+{
+    printf("[amdgpu] --- compute dispatch (two in one IB) ---\n");
+    /* Above the SDMA stress test's BOs (which span up to 0x500000+1MB). */
+    const uint64_t va_shader_a = 0x800000;
+    const uint64_t va_shader_b = 0x820000;
+    const uint64_t va_ib       = 0x840000;
+    const uint64_t va_karg_a   = 0x860000;
+    const uint64_t va_karg_b   = 0x880000;
+
+    uint32_t sa = 0, sb = 0, ib_h = 0, ka_h = 0, kb_h = 0;
+    uint64_t sa_off, sb_off, ib_off, ka_off, kb_off;
+    if (alloc_mapped_bo(fd, va_shader_a, &sa,   &sa_off, "msh_a") < 0) return;
+    if (alloc_mapped_bo(fd, va_shader_b, &sb,   &sb_off, "msh_b") < 0) return;
+    if (alloc_mapped_bo(fd, va_ib,       &ib_h, &ib_off, "mib")   < 0) return;
+    if (alloc_mapped_bo(fd, va_karg_a,   &ka_h, &ka_off, "mka_a") < 0) return;
+    if (alloc_mapped_bo(fd, va_karg_b,   &kb_h, &kb_off, "mka_b") < 0) return;
+
+    void *sa_cpu = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, sa_off);
+    void *sb_cpu = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, sb_off);
+    void *ib_cpu = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, ib_off);
+    void *ka_cpu = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, ka_off);
+    void *kb_cpu = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, kb_off);
+    if (sa_cpu == MAP_FAILED || sb_cpu == MAP_FAILED || ib_cpu == MAP_FAILED
+        || ka_cpu == MAP_FAILED || kb_cpu == MAP_FAILED) {
+        fprintf(stderr, "[amdgpu] multi-dispatch mmap failed errno=%d\n", errno);
+        g_fail++;
+        return;
+    }
+    g_pass++;
+
+    /* Two different shader bodies — distinguishable by their first dword. */
+    uint32_t *shA = (uint32_t *)sa_cpu;
+    shA[0] = 0xC2002400u; /* s_load_dwordx2 s[0:1], s[0:1], 0 */
+    shA[1] = 0xBF8C007Fu; /* s_waitcnt */
+    shA[2] = 0xBF810000u; /* s_endpgm */
+    for (int i = 3; i < 1024; i++) shA[i] = 0xBF800000u;
+    uint32_t *shB = (uint32_t *)sb_cpu;
+    shB[0] = 0xBF800001u; /* s_nop 1  -- distinguishable */
+    shB[1] = 0xBF810000u; /* s_endpgm */
+    for (int i = 2; i < 1024; i++) shB[i] = 0xBF800000u;
+    /* Different magic bytes in each kernarg so dumps are distinguishable. */
+    uint32_t *ka = (uint32_t *)ka_cpu;
+    ka[0] = 0xAA11BB22u;
+    ka[1] = 0xCC33DD44u;
+    memset(ka + 2, 0, 4088);
+    uint32_t *kb = (uint32_t *)kb_cpu;
+    kb[0] = 0x11111111u;
+    kb[1] = 0x22222222u;
+    memset(kb + 2, 0, 4088);
+    msync(sa_cpu, 4096, MS_SYNC);
+    msync(sb_cpu, 4096, MS_SYNC);
+    msync(ka_cpu, 4096, MS_SYNC);
+    msync(kb_cpu, 4096, MS_SYNC);
+
+    uint32_t *ib = (uint32_t *)ib_cpu;
+    int i = 0;
+
+    /* --- Dispatch A: 2x1x1 grid, shader A, kernarg A --- */
+    /* PGM_LO/HI for shader A */
+    ib[i++] = PACKET3_HEADER(PACKET3_SET_SH_REG, 2);
+    ib[i++] = mmCOMPUTE_PGM_LO;
+    ib[i++] = (uint32_t)(va_shader_a >> 8);
+    ib[i++] = (uint32_t)(va_shader_a >> 40);
+    /* RSRC1/2 */
+    ib[i++] = PACKET3_HEADER(PACKET3_SET_SH_REG, 2);
+    ib[i++] = mmCOMPUTE_PGM_RSRC1;
+    ib[i++] = 0x000000C0u;
+    ib[i++] = 0x00000092u;
+    /* USER_DATA[0:1] = kernarg A VA */
+    ib[i++] = PACKET3_HEADER(PACKET3_SET_SH_REG, 2);
+    ib[i++] = mmCOMPUTE_USER_DATA_0;
+    ib[i++] = (uint32_t)(va_karg_a & 0xFFFFFFFFu);
+    ib[i++] = (uint32_t)(va_karg_a >> 32);
+    /* NUM_THREAD_X/Y/Z */
+    ib[i++] = PACKET3_HEADER(PACKET3_SET_SH_REG, 3);
+    ib[i++] = mmCOMPUTE_NUM_THREAD_X;
+    ib[i++] = 4; ib[i++] = 1; ib[i++] = 1;
+    /* DISPATCH_DIRECT 2x1x1 */
+    ib[i++] = PACKET3_HEADER(PACKET3_DISPATCH_DIRECT, 3);
+    ib[i++] = 2; ib[i++] = 1; ib[i++] = 1;
+    ib[i++] = 0x00000001u;
+
+    /* --- Dispatch B: 1x2x1 grid, shader B, kernarg B --- */
+    ib[i++] = PACKET3_HEADER(PACKET3_SET_SH_REG, 2);
+    ib[i++] = mmCOMPUTE_PGM_LO;
+    ib[i++] = (uint32_t)(va_shader_b >> 8);
+    ib[i++] = (uint32_t)(va_shader_b >> 40);
+    /* USER_DATA[0:1] = kernarg B VA */
+    ib[i++] = PACKET3_HEADER(PACKET3_SET_SH_REG, 2);
+    ib[i++] = mmCOMPUTE_USER_DATA_0;
+    ib[i++] = (uint32_t)(va_karg_b & 0xFFFFFFFFu);
+    ib[i++] = (uint32_t)(va_karg_b >> 32);
+    /* NUM_THREAD_X/Y/Z — different threadgroup */
+    ib[i++] = PACKET3_HEADER(PACKET3_SET_SH_REG, 3);
+    ib[i++] = mmCOMPUTE_NUM_THREAD_X;
+    ib[i++] = 8; ib[i++] = 1; ib[i++] = 1;
+    /* DISPATCH_DIRECT 1x2x1 */
+    ib[i++] = PACKET3_HEADER(PACKET3_DISPATCH_DIRECT, 3);
+    ib[i++] = 1; ib[i++] = 2; ib[i++] = 1;
+    ib[i++] = 0x00000001u;
+
+    __u32 ib_dws = (__u32)i;
+    msync(ib_cpu, 4096, MS_SYNC);
+    printf("[amdgpu] multi-dispatch IB built dws=%u (two dispatches)\n", ib_dws);
+
+    struct drm_amdgpu_bo_list_entry entries[5] = {0};
+    entries[0].bo_handle = ib_h;
+    entries[1].bo_handle = sa;
+    entries[2].bo_handle = sb;
+    entries[3].bo_handle = ka_h;
+    entries[4].bo_handle = kb_h;
+    union drm_amdgpu_bo_list bl;
+    memset(&bl, 0, sizeof(bl));
+    bl.in.operation = AMDGPU_BO_LIST_OP_CREATE;
+    bl.in.bo_number = 5;
+    bl.in.bo_info_size = sizeof(entries[0]);
+    bl.in.bo_info_ptr = (uintptr_t)entries;
+    if (try_ioctl(fd, DRM_IOCTL_AMDGPU_BO_LIST, &bl, "MULTI_DISPATCH_BO_LIST") < 0)
+        goto out;
+
+    struct drm_amdgpu_cs_chunk_ib ib_chunk;
+    memset(&ib_chunk, 0, sizeof(ib_chunk));
+    ib_chunk.va_start = va_ib;
+    ib_chunk.ib_bytes = ib_dws * 4;
+    ib_chunk.ip_type = AMDGPU_HW_IP_COMPUTE;
+    struct drm_amdgpu_cs_chunk chunk;
+    memset(&chunk, 0, sizeof(chunk));
+    chunk.chunk_id = AMDGPU_CHUNK_ID_IB;
+    chunk.length_dw = sizeof(ib_chunk) / 4;
+    chunk.chunk_data = (uintptr_t)&ib_chunk;
+    uint64_t chunk_ptrs[1] = { (uintptr_t)&chunk };
+
+    union drm_amdgpu_cs cs;
+    memset(&cs, 0, sizeof(cs));
+    cs.in.ctx_id = ctx_id;
+    cs.in.bo_list_handle = bl.out.list_handle;
+    cs.in.num_chunks = 1;
+    cs.in.chunks = (uintptr_t)chunk_ptrs;
+    if (try_ioctl(fd, DRM_IOCTL_AMDGPU_CS, &cs, "MULTI_DISPATCH_CS_SUBMIT") < 0)
+        goto out;
+    printf("[amdgpu] MULTI_DISPATCH_CS_SUBMIT rc=0 fence=0x%llx\n",
+           (unsigned long long)cs.out.handle);
+
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t deadline = (uint64_t)ts.tv_sec * 1000000000ull
+                       + (uint64_t)ts.tv_nsec + 5000000000ull;
+    union drm_amdgpu_wait_cs wcs;
+    memset(&wcs, 0, sizeof(wcs));
+    wcs.in.handle = cs.out.handle;
+    wcs.in.timeout = deadline;
+    wcs.in.ip_type = AMDGPU_HW_IP_COMPUTE;
+    wcs.in.ctx_id = ctx_id;
+    if (try_ioctl(fd, DRM_IOCTL_AMDGPU_WAIT_CS, &wcs, "MULTI_DISPATCH_CS_WAIT") < 0)
+        goto out;
+    printf("[amdgpu] MULTI_DISPATCH_CS_WAIT rc=0 status=%llu\n",
+           (unsigned long long)wcs.out.status);
+
+out:
+    munmap(sa_cpu, 4096);
+    munmap(sb_cpu, 4096);
+    munmap(ib_cpu, 4096);
+    munmap(ka_cpu, 4096);
+    munmap(kb_cpu, 4096);
+}
+
 /* Allocate a 4K GTT BO mapped at the given GPU VA, return CPU mmap pointer +
  * handle (caller owns and must unmap/close). */
 static int alloc_mapped_bo(int fd, uint64_t va, uint32_t *out_handle,
@@ -1316,6 +1488,7 @@ static void probe_render_node(const char *path)
         probe_sdma_stress_copy(fd, ctx_id);
         probe_compute_dispatch(fd, ctx_id);
         probe_compute_dispatch_kernarg(fd, ctx_id);
+        probe_compute_dispatch_multi(fd, ctx_id);
         memset(&ctx, 0, sizeof(ctx));
         ctx.in.op = AMDGPU_CTX_OP_FREE_CTX;
         ctx.in.ctx_id = ctx_id;
