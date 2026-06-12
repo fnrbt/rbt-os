@@ -260,6 +260,12 @@ let mutable stringVirtualBase : int64 = 0L
 let mutable private stringVirtualNext = 0L
 let stringVirtualMap = System.Collections.Generic.Dictionary<int64, nativeint>()
 
+/// Win32 FFI configuration (set by Main between compile passes).
+/// win32IatSlotVA maps an import id → the absolute VA of its IAT slot;
+/// win32ScratchVA is the VA of the static struct-scratch buffer in the image.
+let mutable win32IatSlotVA : int -> int64 = fun _ -> 0x40000000L
+let mutable win32ScratchVA : int64 = 0x40000000L
+
 /// Enable (base <> 0) or disable (base = 0) virtual string addressing.
 let resetStringVirtual (baseAddr: int64) =
     stringVirtualBase <- baseAddr
@@ -1792,6 +1798,38 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                 | "cpu_stgi" ->
                     freeAtoms ctx args
                     SA.seqList [SA.Instr(stgi()); SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)]
+                | s when s.StartsWith("win32_call") ->
+                    // win32_callN(idx, a0..a(N-1)): stdcall an imported function.
+                    // First arg is the literal import id; the rest are pushed
+                    // right-to-left. The callee (stdcall) cleans its own args.
+                    let idx =
+                        match args with
+                        | Low.Lit(LIR.LInt n) :: _ -> int n
+                        | _ -> failwith "win32_call: import id must be a literal"
+                    let callArgs = List.tail args
+                    let spill = spillCallerSaveRegs ctx
+                    let pushes =
+                        callArgs |> List.rev |> List.map (fun a ->
+                            SA.seqList [loadAtom ctx a; SA.Instr(X64.push Reg.RAX)]) |> SA.seqList
+                    freeAtoms ctx args
+                    let slotVA = win32IatSlotVA idx
+                    let callAbs = Array.append [| 0xFFuy; 0x15uy |] (System.BitConverter.GetBytes(int32 slotVA))
+                    SA.seqList [
+                        spill; pushes
+                        SA.Instr(movMemDisp32Reg arch.RegCtx Ctx.CtxOff.AllocPtr arch.RegAlloc)
+                        SA.Instr(callAbs)
+                        SA.Instr(movRegMemDisp32 arch.RegAlloc arch.RegCtx Ctx.CtxOff.AllocPtr)
+                    ]
+                | "win32_iat_ptr" ->
+                    // Read the loader-resolved function pointer from an IAT slot.
+                    let idx = match args.[0] with Low.Lit(LIR.LInt n) -> int n | _ -> failwith "win32_iat_ptr: literal id"
+                    freeAtoms ctx args
+                    let slotVA = win32IatSlotVA idx
+                    SA.Instr(Array.append [| 0xA1uy |] (System.BitConverter.GetBytes(int32 slotVA)))  // mov eax, [slotVA]
+                | "win32_scratch" ->
+                    // Address of the static struct-scratch buffer.
+                    freeAtoms ctx args
+                    SA.Instr(X64.movImm64 Reg.RAX (uint64 (uint32 win32ScratchVA)))
                 | _ ->
                     freeAtoms ctx args
                     failwithf "Unknown compiler intrinsic '%s'" builtinName

@@ -607,16 +607,39 @@ module Win32 =
     let imageBase = 0x00400000L
     let textRVA = 0x1000
 
-    /// The four kernel32 imports, in IAT slot order.
-    let imports = [| "ExitProcess"; "VirtualAlloc"; "GetStdHandle"; "WriteFile" |]
+    /// Imported functions grouped by DLL. The flat index of a function (its
+    /// position when all groups are concatenated) is its stable "import id",
+    /// shared with the userPrelude W32_* constants in Main.fs — keep in sync.
+    let importGroups = [
+        "kernel32.dll", [| "ExitProcess"; "VirtualAlloc"; "GetStdHandle"; "WriteFile"; "Sleep"; "GetModuleHandleA" |]
+        "user32.dll",   [| "MessageBoxA"; "RegisterClassA"; "CreateWindowExA"; "DefWindowProcA"; "ShowWindow"; "UpdateWindow"; "GetDC"; "ReleaseDC"; "PeekMessageA"; "TranslateMessage"; "DispatchMessageA"; "FillRect"; "InvalidateRect"; "GetMessageA"; "PostQuitMessage" |]
+        "gdi32.dll",    [| "CreateSolidBrush"; "Rectangle"; "TextOutA"; "SetTextColor"; "SetBkColor"; "SetBkMode"; "SelectObject"; "DeleteObject" |]
+    ]
+    let imports = importGroups |> List.collect (fun (_, fns) -> List.ofArray fns) |> List.toArray
+    let numImports = imports.Length
+    let numDlls = importGroups.Length
+
     let idxExitProcess = 0
     let idxVirtualAlloc = 1
     let idxGetStdHandle = 2
     let idxWriteFile = 3
 
+    /// Thunk index of each flat import, accounting for the null terminator that
+    /// ends each DLL's ILT/IAT run, plus the total thunk-slot count.
+    let thunkIndex, totalThunks =
+        let arr = Array.zeroCreate numImports
+        let mutable g = 0
+        let mutable t = 0
+        for (_, fns) in importGroups do
+            for _ in fns do arr.[g] <- t; g <- g + 1; t <- t + 1
+            t <- t + 1   // null terminator after this DLL
+        arr, t
+
     let heapSize = 0x00400000L   // 4 MB per semispace
     /// Builtin-table index that holds the rt_putc helper (matches Compiler.fs).
     let putcBuiltinId = 12
+    /// Static scratch region (bytes) for building Win32 structs (WNDCLASS, MSG, RECT).
+    let scratchSize = 1024
 
     let private align n v = ((v + n - 1) / n) * n
 
@@ -699,8 +722,53 @@ module Win32 =
     let gcAbortSize = (genGcAbort 0L).Length
     let helpersSize = putcSize + gcAbortSize
 
-    /// VA where the compiled code (main) begins.
-    let codeVA = imageBase + int64 textRVA + int64 (stubSize + helpersSize)
+    /// Resolved byte offsets (within .text) and derived VAs for one program.
+    type Layout = {
+        StubOff: int; PutcOff: int; GcAbortOff: int; CodeOff: int
+        StrBlobOff: int; FuncTableOff: int; BuiltinTableOff: int
+        CtxOff: int; HStdOutOff: int; ScratchOff: int
+        ImportDirOff: int; IltOff: int; IatOff: int
+        NameOffsets: int[]; DllNameOffsets: int[]; TextSize: int
+    }
+
+    let private nameEntrySize (s: string) = align 2 (2 + s.Length + 1)
+
+    /// Compute the full section layout. Depends only on sizes the compiler knows
+    /// after a first pass, so Main and buildWin32PE derive identical layouts.
+    let computeLayout (codeLen: int) (blobLen: int) (numFuncs: int) (numBuiltins: int) : Layout =
+        let stubOff = 0
+        let putcOff = stubOff + stubSize
+        let gcAbortOff = putcOff + putcSize
+        let codeOff = gcAbortOff + gcAbortSize
+        let strBlobOff = align 8 (codeOff + codeLen)
+        let funcTableOff = align 8 (strBlobOff + blobLen)
+        let builtinTableOff = funcTableOff + numFuncs * 8
+        let ctxOff = align 8 (builtinTableOff + numBuiltins * 8)
+        let hStdOutOff = ctxOff + Ctx.CtxOff.ContextSize
+        let scratchOff = align 16 (hStdOutOff + 8)
+        let importDirOff = align 4 (scratchOff + scratchSize)
+        let iltOff = importDirOff + 20 * (numDlls + 1)
+        let iatOff = iltOff + totalThunks * 4
+        let namesOff = iatOff + totalThunks * 4
+        let nameOffsets =
+            let mutable o = namesOff
+            imports |> Array.map (fun s -> let r = o in o <- o + nameEntrySize s; r)
+        let dllNamesStart = namesOff + (imports |> Array.sumBy nameEntrySize)
+        let dllNameOffsets =
+            let mutable o = dllNamesStart
+            importGroups |> List.map (fun (dll, _) -> let r = o in o <- o + dll.Length + 1; r)
+            |> List.toArray
+        let textSize = dllNamesStart + (importGroups |> List.sumBy (fun (dll, _) -> dll.Length + 1))
+        { StubOff = stubOff; PutcOff = putcOff; GcAbortOff = gcAbortOff; CodeOff = codeOff
+          StrBlobOff = strBlobOff; FuncTableOff = funcTableOff; BuiltinTableOff = builtinTableOff
+          CtxOff = ctxOff; HStdOutOff = hStdOutOff; ScratchOff = scratchOff
+          ImportDirOff = importDirOff; IltOff = iltOff; IatOff = iatOff
+          NameOffsets = nameOffsets; DllNameOffsets = dllNameOffsets; TextSize = textSize }
+
+    let vaOfOff (off: int) = imageBase + int64 textRVA + int64 off
+    /// Absolute VA of import g's IAT slot (where the loader writes its address).
+    let iatSlotVA (lay: Layout) (g: int) = vaOfOff (lay.IatOff + thunkIndex.[g] * 4)
+    let scratchVA (lay: Layout) = vaOfOff lay.ScratchOff
 
     /// VA of the string blob given the compiled code length (8-aligned).
     let strBlobVA (codeLen: int) : int64 =
@@ -716,78 +784,62 @@ let buildWin32PE (code: byte[]) (stringBlob: byte[]) (funcTable: (string * int) 
     let align n v = ((v + n - 1) / n) * n
     let ib = Win32.imageBase
     let textRVA = Win32.textRVA
-
-    // --- Section layout (offsets within .text) ---
-    let stubOff = 0
-    let putcOff = stubOff + Win32.stubSize
-    let gcAbortOff = putcOff + Win32.putcSize
-    let codeOff = gcAbortOff + Win32.gcAbortSize
-    let strBlobOff = align 8 (codeOff + code.Length)
-    let funcTableOff = align 8 (strBlobOff + stringBlob.Length)
-    let builtinTableOff = funcTableOff + funcTable.Length * 8
-    let ctxOff = align 8 (builtinTableOff + numBuiltins * 8)
-    let hStdOutOff = ctxOff + Ctx.CtxOff.ContextSize
-    let importDirOff = align 4 (hStdOutOff + 8)
-    // one descriptor + null terminator
-    let iltOff = importDirOff + 20 * 2
-    let iatOff = iltOff + (Win32.imports.Length + 1) * 4
-    let namesOff = iatOff + (Win32.imports.Length + 1) * 4
-    // hint/name entries (2-byte hint + name + nul, word-aligned)
-    let nameEntry (s: string) = align 2 (2 + s.Length + 1)
-    let nameOffsets =
-        let mutable o = namesOff
-        Win32.imports |> Array.map (fun s -> let r = o in o <- o + nameEntry s; r)
-    let dllNameOff = namesOff + (Win32.imports |> Array.sumBy nameEntry)
-    let dllName = "kernel32.dll"
-    let textSize = dllNameOff + dllName.Length + 1
+    let lay = Win32.computeLayout code.Length stringBlob.Length funcTable.Length numBuiltins
+    let textSize = lay.TextSize
 
     let rvaOf off = textRVA + off
     let vaOf off = ib + int64 (textRVA + off)
 
     // --- Resolve VAs used by stub/helpers ---
-    let ctxVA = vaOf ctxOff
-    let hStdOutVA = vaOf hStdOutOff
-    let mainVA = vaOf codeOff
-    let iatSlotVA i = vaOf (iatOff + i * 4)
-    let stubStartVA = vaOf stubOff
+    let ctxVA = vaOf lay.CtxOff
+    let hStdOutVA = vaOf lay.HStdOutOff
+    let mainVA = vaOf lay.CodeOff
+    let iatSlotVA i = Win32.iatSlotVA lay i
+    let stubStartVA = vaOf lay.StubOff
 
     // --- Build the section image ---
     let text = Array.zeroCreate<byte> textSize
     let put (off: int) (bytes: byte[]) = Array.blit bytes 0 text off bytes.Length
 
-    put stubOff (Win32.genStub mainVA ctxVA hStdOutVA iatSlotVA stubStartVA)
-    put putcOff (Win32.genPutc hStdOutVA (iatSlotVA Win32.idxWriteFile))
-    put gcAbortOff (Win32.genGcAbort (iatSlotVA Win32.idxExitProcess))
-    put codeOff code
-    put strBlobOff stringBlob
+    put lay.StubOff (Win32.genStub mainVA ctxVA hStdOutVA iatSlotVA stubStartVA)
+    put lay.PutcOff (Win32.genPutc hStdOutVA (iatSlotVA Win32.idxWriteFile))
+    put lay.GcAbortOff (Win32.genGcAbort (iatSlotVA Win32.idxExitProcess))
+    put lay.CodeOff code
+    put lay.StrBlobOff stringBlob
 
     // Func table: each slot = VA of (codeVA + offset). 8-byte slots, low dword used.
     funcTable |> List.iteri (fun i (_, offset) ->
-        writeU32 text (funcTableOff + i * 8) (uint32 (vaOf (codeOff + offset))))
+        writeU32 text (lay.FuncTableOff + i * 8) (uint32 (vaOf (lay.CodeOff + offset))))
     // Builtin table: rt_putc at the win32_putc slot
     if numBuiltins > Win32.putcBuiltinId then
-        writeU32 text (builtinTableOff + Win32.putcBuiltinId * 8) (uint32 (vaOf putcOff))
+        writeU32 text (lay.BuiltinTableOff + Win32.putcBuiltinId * 8) (uint32 (vaOf lay.PutcOff))
 
     // Context static fields (heap fields filled at runtime by the stub).
-    writeU32 text (ctxOff + Ctx.CtxOff.GcTrampoline) (uint32 (vaOf gcAbortOff))
-    writeU32 text (ctxOff + Ctx.CtxOff.FuncTableBase) (uint32 (vaOf funcTableOff))
-    writeU32 text (ctxOff + Ctx.CtxOff.FuncTableCount) (uint32 funcTable.Length)
-    writeU32 text (ctxOff + Ctx.CtxOff.BuiltinTableBase) (uint32 (vaOf builtinTableOff))
-    writeU32 text (ctxOff + Ctx.CtxOff.BuiltinTableCount) (uint32 numBuiltins)
-    writeU32 text (ctxOff + Ctx.CtxOff.CodeBaseAddr) (uint32 mainVA)
+    writeU32 text (lay.CtxOff + Ctx.CtxOff.GcTrampoline) (uint32 (vaOf lay.GcAbortOff))
+    writeU32 text (lay.CtxOff + Ctx.CtxOff.FuncTableBase) (uint32 (vaOf lay.FuncTableOff))
+    writeU32 text (lay.CtxOff + Ctx.CtxOff.FuncTableCount) (uint32 funcTable.Length)
+    writeU32 text (lay.CtxOff + Ctx.CtxOff.BuiltinTableBase) (uint32 (vaOf lay.BuiltinTableOff))
+    writeU32 text (lay.CtxOff + Ctx.CtxOff.BuiltinTableCount) (uint32 numBuiltins)
+    writeU32 text (lay.CtxOff + Ctx.CtxOff.CodeBaseAddr) (uint32 mainVA)
 
-    // Import descriptor (kernel32)
-    writeU32 text importDirOff (uint32 (rvaOf iltOff))        // OriginalFirstThunk
-    writeU32 text (importDirOff + 12) (uint32 (rvaOf dllNameOff))  // Name
-    writeU32 text (importDirOff + 16) (uint32 (rvaOf iatOff))      // FirstThunk
-    // ILT + IAT: each thunk points at its hint/name entry
-    Win32.imports |> Array.iteri (fun i _ ->
-        writeU32 text (iltOff + i * 4) (uint32 (rvaOf nameOffsets.[i]))
-        writeU32 text (iatOff + i * 4) (uint32 (rvaOf nameOffsets.[i])))
+    // Import descriptors — one per DLL, plus a null terminator descriptor.
+    Win32.importGroups |> List.iteri (fun d (_, fns) ->
+        // global index of this DLL's first function = thunk run start
+        let firstG = Win32.imports |> Array.findIndex ((=) fns.[0])
+        let runStart = Win32.thunkIndex.[firstG]
+        let descOff = lay.ImportDirOff + d * 20
+        writeU32 text descOff (uint32 (rvaOf (lay.IltOff + runStart * 4)))        // OriginalFirstThunk
+        writeU32 text (descOff + 12) (uint32 (rvaOf lay.DllNameOffsets.[d]))      // Name
+        writeU32 text (descOff + 16) (uint32 (rvaOf (lay.IatOff + runStart * 4))) // FirstThunk
+        writeStr text lay.DllNameOffsets.[d] (fst Win32.importGroups.[d]) (fst Win32.importGroups.[d]).Length)
+    // ILT + IAT thunks (per-import hint/name RVA); null terminators stay zero.
+    Win32.imports |> Array.iteri (fun g _ ->
+        let t = Win32.thunkIndex.[g]
+        writeU32 text (lay.IltOff + t * 4) (uint32 (rvaOf lay.NameOffsets.[g]))
+        writeU32 text (lay.IatOff + t * 4) (uint32 (rvaOf lay.NameOffsets.[g])))
     // Hint/name entries
-    Win32.imports |> Array.iteri (fun i s ->
-        writeStr text (nameOffsets.[i] + 2) s s.Length)
-    writeStr text dllNameOff dllName dllName.Length
+    Win32.imports |> Array.iteri (fun g s ->
+        writeStr text (lay.NameOffsets.[g] + 2) s s.Length)
 
     // --- PE headers ---
     let fileAlignment = 0x200
@@ -826,11 +878,9 @@ let buildWin32PE (code: byte[]) (stringBlob: byte[]) (funcTable: (string * int) 
     writeU16 pe p 0x010Bus                              // Magic: PE32
     pe.[p+2] <- 14uy
     writeU32 pe (p+4) (uint32 textSize)                 // SizeOfCode
-    writeU32 pe (p+16) (uint32 (rvaOf codeOff))         // AddressOfEntryPoint = stub? -> entry = stub
+    writeU32 pe (p+16) (uint32 (rvaOf lay.StubOff))     // AddressOfEntryPoint = stub
     writeU32 pe (p+20) (uint32 textRVA)                 // BaseOfCode
     writeU32 pe (p+24) (uint32 textRVA)                 // BaseOfData
-    // Entry point must be the stub (RVA of stubOff)
-    writeU32 pe (p+16) (uint32 (rvaOf stubOff))
     p <- p + optHeaderStdSize
 
     // Optional header — windows-specific (PE32, 32-bit fields)
@@ -851,10 +901,10 @@ let buildWin32PE (code: byte[]) (stringBlob: byte[]) (funcTable: (string * int) 
 
     // Data directories: [1] Import, [12] IAT
     let dd = p
-    writeU32 pe (dd + 1*8) (uint32 (rvaOf importDirOff))
-    writeU32 pe (dd + 1*8 + 4) 40u
-    writeU32 pe (dd + 12*8) (uint32 (rvaOf iatOff))
-    writeU32 pe (dd + 12*8 + 4) (uint32 ((Win32.imports.Length + 1) * 4))
+    writeU32 pe (dd + 1*8) (uint32 (rvaOf lay.ImportDirOff))
+    writeU32 pe (dd + 1*8 + 4) (uint32 ((Win32.numDlls + 1) * 20))
+    writeU32 pe (dd + 12*8) (uint32 (rvaOf lay.IatOff))
+    writeU32 pe (dd + 12*8 + 4) (uint32 (Win32.totalThunks * 4))
     p <- p + dataDirSize
 
     // Section header: .text (RWX so the runtime can fill tables/context/heap ptrs)

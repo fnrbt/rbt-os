@@ -690,6 +690,93 @@ let cleanerCap () : int = 0
 let objAddr (_x: 'a) : int = 0
 [<CompilerIntrinsic("win32_putc")>]
 let win32Putc (charCode: int) : unit = ()
+[<CompilerIntrinsic("win32_call0")>]
+let win32Call0 (importId: int) : int = 0
+[<CompilerIntrinsic("win32_call1")>]
+let win32Call1 (importId: int) (a0: int) : int = 0
+[<CompilerIntrinsic("win32_call2")>]
+let win32Call2 (importId: int) (a0: int) (a1: int) : int = 0
+[<CompilerIntrinsic("win32_call3")>]
+let win32Call3 (importId: int) (a0: int) (a1: int) (a2: int) : int = 0
+[<CompilerIntrinsic("win32_call4")>]
+let win32Call4 (importId: int) (a0: int) (a1: int) (a2: int) (a3: int) : int = 0
+[<CompilerIntrinsic("win32_call5")>]
+let win32Call5 (importId: int) (a0: int) (a1: int) (a2: int) (a3: int) (a4: int) : int = 0
+[<CompilerIntrinsic("win32_call6")>]
+let win32Call6 (importId: int) (a0: int) (a1: int) (a2: int) (a3: int) (a4: int) (a5: int) : int = 0
+[<CompilerIntrinsic("win32_call7")>]
+let win32Call7 (importId: int) (a0: int) (a1: int) (a2: int) (a3: int) (a4: int) (a5: int) (a6: int) : int = 0
+[<CompilerIntrinsic("win32_call12")>]
+let win32Call12 (importId: int) (a0: int) (a1: int) (a2: int) (a3: int) (a4: int) (a5: int) (a6: int) (a7: int) (a8: int) (a9: int) (a10: int) (a11: int) : int = 0
+[<CompilerIntrinsic("win32_iat_ptr")>]
+let win32IatPtr (importId: int) : int = 0
+[<CompilerIntrinsic("win32_scratch")>]
+let win32Scratch () : int = 0
+// Win32 import ids (must match BootImage.Win32.importGroups order).
+// [<Literal>] so they lower to constants — win32_call requires a literal id.
+[<Literal>]
+let W32_ExitProcess = 0
+[<Literal>]
+let W32_VirtualAlloc = 1
+[<Literal>]
+let W32_GetStdHandle = 2
+[<Literal>]
+let W32_WriteFile = 3
+[<Literal>]
+let W32_Sleep = 4
+[<Literal>]
+let W32_GetModuleHandleA = 5
+[<Literal>]
+let W32_MessageBoxA = 6
+[<Literal>]
+let W32_RegisterClassA = 7
+[<Literal>]
+let W32_CreateWindowExA = 8
+[<Literal>]
+let W32_DefWindowProcA = 9
+[<Literal>]
+let W32_ShowWindow = 10
+[<Literal>]
+let W32_UpdateWindow = 11
+[<Literal>]
+let W32_GetDC = 12
+[<Literal>]
+let W32_ReleaseDC = 13
+[<Literal>]
+let W32_PeekMessageA = 14
+[<Literal>]
+let W32_TranslateMessage = 15
+[<Literal>]
+let W32_DispatchMessageA = 16
+[<Literal>]
+let W32_FillRect = 17
+[<Literal>]
+let W32_InvalidateRect = 18
+[<Literal>]
+let W32_GetMessageA = 19
+[<Literal>]
+let W32_PostQuitMessage = 20
+[<Literal>]
+let W32_CreateSolidBrush = 21
+[<Literal>]
+let W32_Rectangle = 22
+[<Literal>]
+let W32_TextOutA = 23
+[<Literal>]
+let W32_SetTextColor = 24
+[<Literal>]
+let W32_SetBkColor = 25
+[<Literal>]
+let W32_SetBkMode = 26
+[<Literal>]
+let W32_SelectObject = 27
+[<Literal>]
+let W32_DeleteObject = 28
+/// Pointer to a string's UTF-8 bytes (NUL-terminated by header padding).
+let strData (s: string) : int = objAddr s + 16
+let win32MessageBox (text: string) (caption: string) (flags: int) : int =
+    win32Call4 W32_MessageBoxA 0 (strData text) (strData caption) flags
+let win32Sleep (ms: int) : int = win32Call1 W32_Sleep ms
 [<CompilerIntrinsic("ptr_read64")>]
 let ptrRead64 (addr: int) : int = 0
 [<CompilerIntrinsic("ptr_write64")>]
@@ -1291,13 +1378,23 @@ let private emitWin32 (argv: string[]) =
             if isMultiFile then lowerMultiFile gen results
             else lowerThroughPipeline gen results.AssemblyContents.ImplementationFiles.Head
 
-        // Pass 1: compile with a placeholder string base to learn the code length.
+        let numBuiltins = Fsc.BootImage.Win32.putcBuiltinId + 1
+
+        // Pass 1: compile with placeholder bases to learn code/string sizes.
         Fsc.CodeGen.resetStringVirtual 0x40000000L
         let pass1 = Fsc.Compiler.compileModule Fsc.Asm.X64Backend.x64Backend runtimeFuncs linear
-        let strBlobVA = Fsc.BootImage.Win32.strBlobVA pass1.Code.Length
+        let blobLen1 =
+            Fsc.CodeGen.stringVirtualMap
+            |> Seq.sumBy (fun kvp ->
+                Fsc.ObjectLayout.objectSize (System.Runtime.InteropServices.Marshal.ReadInt64(kvp.Value)))
 
-        // Pass 2: recompile with the real in-image string VAs (same code length).
-        Fsc.CodeGen.resetStringVirtual strBlobVA
+        // Resolve the full image layout, then point codegen at the real VAs.
+        let layout = Fsc.BootImage.Win32.computeLayout pass1.Code.Length blobLen1 pass1.FuncTable.Length numBuiltins
+        Fsc.CodeGen.win32IatSlotVA <- Fsc.BootImage.Win32.iatSlotVA layout
+        Fsc.CodeGen.win32ScratchVA <- Fsc.BootImage.Win32.scratchVA layout
+        Fsc.CodeGen.resetStringVirtual (Fsc.BootImage.Win32.strBlobVA pass1.Code.Length)
+
+        // Pass 2: recompile with real string/IAT/scratch VAs (identical sizes).
         let compiled = Fsc.Compiler.compileModule Fsc.Asm.X64Backend.x64Backend runtimeFuncs linear
         eprintfn "Compiled %d bytes of x86 code (%d functions)" compiled.Code.Length compiled.FuncTable.Length
 
@@ -1316,7 +1413,6 @@ let private emitWin32 (argv: string[]) =
                 |> Seq.toArray
             Array.concat entries
 
-        let numBuiltins = Fsc.BootImage.Win32.putcBuiltinId + 1
         let pe = Fsc.BootImage.buildWin32PE compiled.Code blob compiled.FuncTable numBuiltins
         File.WriteAllBytes(outPath, pe)
         eprintfn "Wrote %d byte Win32 PE32 to %s (strings=%d bytes)" pe.Length outPath blob.Length
