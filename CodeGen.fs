@@ -282,7 +282,10 @@ let private allocString (ctx: AllocCtx) (s: string) : nativeint =
     | false, _ ->
         let bytes = System.Text.Encoding.UTF8.GetBytes(s)
         let byteLen = bytes.Length
-        let paddedLen = (byteLen + 7) &&& ~~~7
+        // round the byte region up to a multiple of 8 that is STRICTLY larger
+        // than byteLen, so there is always at least one trailing NUL — strData
+        // hands the bytes straight to C string APIs (SetWindowTextA, etc.).
+        let paddedLen = (byteLen + 8) &&& ~~~7
         let totalSize = 8 + 8 + paddedLen   // header + length + bytes
         let ptr = System.Runtime.InteropServices.Marshal.AllocHGlobal(totalSize)
         // Write header: kind=4 (string), slotCount=byteLen

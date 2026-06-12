@@ -46,7 +46,7 @@ let objectSize (header: int64) : int =
     if kind = ObjKind.String then
         // header(8) + length(8) + align8(byte count)
         // For strings, slotCount = byte length
-        max 16 (8 + 8 + ((slotCount + 7) &&& ~~~7))
+        max 16 (8 + 8 + ((slotCount + 8) &&& ~~~7))   // +8: always leave a NUL terminator
     else
         // header(8) + slotCount * 8, minimum 16 for forwarding pointer
         max 16 (8 + slotCount * 8)

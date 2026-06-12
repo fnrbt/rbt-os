@@ -299,7 +299,7 @@ let objectSize header =
     let kind = headerKind header
     let slots = headerSlotCount header
     if kind = 4 then
-        let raw = 16 + ((slots + 7) &&& ~~~7)
+        let raw = 16 + ((slots + 8) &&& ~~~7)   // +8: always leave a NUL terminator
         if raw < 16 then 16 else raw
     else
         let raw = 8 + slots * 8
