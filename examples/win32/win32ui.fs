@@ -58,6 +58,7 @@ type App = {
     // modal dialog closing doesn't tear down the message loop.
     mutable rootHwnd: int
     mutable modalDone: int               // a modal loop runs until this is set
+    mutable onMarshal: int -> unit       // WM_APP: a worker thread's value lands here
 }
 
 let app : App =
@@ -65,7 +66,7 @@ let app : App =
       cmds = CmdNil; hscrolls = HscNil
       onPaint = (fun _ -> ()); hasPaint = false; onTimer = (fun () -> ())
       selfWrite = 0; onSize = (fun _ _ -> ()); haccel = 0; notifies = NfyNil
-      rootHwnd = 0; modalDone = 0 }
+      rootHwnd = 0; modalDone = 0; onMarshal = (fun _ -> ()) }
 
 let rec private runCmd (id: int) (notif: int) (ctrl: int) (lst: CmdList) : unit =
     match lst with
@@ -194,6 +195,10 @@ let private installWndProc () : unit =
         elif msg = WM_SIZE then
             app.onSize (lparam &&& 0xFFFF) ((lparam >>> 16) &&& 0xFFFF)
             0
+        elif msg = WM_APP then
+            // a worker thread posted a value (lparam); deliver it on the UI thread
+            app.onMarshal lparam
+            0
         else
             win32Call4 W32_DefWindowProcA hwnd msg wparam lparam
     ptrWrite32 (win32Scratch () + 296) (objAddr wp)
@@ -274,6 +279,35 @@ let showModal (dlg: int) (owner: int) : int =
 /// End the modal loop from a button handler (1 = OK/accept, 2 = Cancel).
 let closeDialog (result: int) : unit =
     app.modalDone <- result
+
+// ---- background work on an OS thread ----
+// The worker runs on a real thread (CreateThread) and so KEEPS THE UI
+// RESPONSIVE during long computation. Two hard rules for the worker:
+//   1. it must NOT allocate (the bump allocator is shared, unsynchronised) —
+//      do arithmetic and ptr ops on pre-allocated buffers only;
+//   2. it must NOT touch controls or signals directly — it marshals results to
+//      the UI thread with postValue, and the UI thread runs the reactive update.
+
+/// Start `worker` on a new OS thread. The thread-entry thunk re-establishes the
+/// context register before calling it. Returns the thread handle.
+let startThread (worker: unit -> unit) : int =
+    win32Call6 W32_CreateThread 0 0 (win32ThreadThunk ()) (objAddr worker) 0 0
+
+/// From a worker thread: hand a value to the UI thread. It arrives at the
+/// onMarshal handler inside the message loop (PostMessage is thread-safe and
+/// allocation-free on our side).
+let postValue (v: int) : unit =
+    let _ = win32Call4 W32_PostMessageA app.rootHwnd WM_APP 0 v
+    ()
+
+/// Register where postValue's values land (runs on the UI thread).
+let onMarshal (f: int -> unit) : unit =
+    app.onMarshal <- f
+
+/// Sleep the current thread (handy to pace a worker).
+let threadSleep (ms: int) : unit =
+    let _ = win32Call1 W32_Sleep ms
+    ()
 
 let private mkId () : int =
     let id = app.nextId

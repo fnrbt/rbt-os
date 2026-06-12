@@ -47,6 +47,8 @@ let importGroups = [
     "comdlg32.dll", [| "GetOpenFileNameA"; "GetSaveFileNameA" |]
     "kernel32.dll", [| "CreateFileA"; "ReadFile"; "CloseHandle"; "GetPrivateProfileStringA"; "WritePrivateProfileStringA" |]
     "gdi32.dll",    [| "CreateFontA"; "GetTextExtentPoint32A" |]
+    "kernel32.dll", [| "CreateThread" |]
+    "user32.dll",   [| "PostMessageA" |]
 ]
 let imports = importGroups |> List.collect (fun (_, fns) -> List.ofArray fns) |> List.toArray
 let numImports = imports.Length
@@ -149,6 +151,36 @@ let genWndProcThunk (ctxVA: int64) (wndProcSlotVA: int64) : byte[] =
     w [| 0xC2uy; 0x10uy; 0x00uy |]   // ret 16
     ms.ToArray()
 
+/// Thread-entry bridge. CreateThread calls this stdcall:
+///   DWORD WINAPI ThreadProc(LPVOID param)   (callee cleans, ret 4)
+/// param is a *closure* pointer. A new thread starts with undefined ESI/EDI,
+/// so the thunk re-establishes ESI=context (and EDI=alloc pointer from the
+/// context) before invoking the worker closure env-first with no args. The
+/// worker must NOT allocate (the bump pointer is shared and unsynchronised);
+/// it marshals results to the UI thread via PostMessage.
+let genThreadThunk (ctxVA: int64) : byte[] =
+    use ms = new MemoryStream()
+    let w (b: byte[]) = ms.Write(b, 0, b.Length)
+    w (X64.push Reg.RBP)
+    w (X64.movRegReg Reg.RBP Reg.RSP)
+    w (X64.push Reg.RBX)
+    w (X64.push Reg.RSI)
+    w (X64.push Reg.RDI)
+    w (X64.movImm64 Reg.RSI (uint64 (uint32 ctxVA)))   // mov esi, ctxVA
+    w (movRegMemDisp32 Reg.RDI Reg.RSI Ctx.CtxOff.AllocPtr)   // edi = [ctx+AllocPtr]
+    w [| 0x8Buy; 0x45uy; 0x08uy |]                     // mov eax, [ebp+8] = param (closure)
+    w (X64.push Reg.RAX)                               // env (closure) — first param
+    w (movRegMemDisp32 Reg.RAX Reg.RAX 8)              // eax = funcPtr = [closure+8]
+    w (callReg Reg.RAX)
+    w (X64.addImm32 Reg.RSP 4)
+    w (X64.movImm64 Reg.RAX 0UL)                       // return 0
+    w (X64.pop Reg.RDI)
+    w (X64.pop Reg.RSI)
+    w (X64.pop Reg.RBX)
+    w (X64.pop Reg.RBP)
+    w [| 0xC2uy; 0x04uy; 0x00uy |]   // ret 4
+    ms.ToArray()
+
 /// Entry stub: allocate heap, init context heap fields, get stdout handle,
 /// call main(ctxVA), ExitProcess(result).
 let genStub (mainVA: int64) (ctxVA: int64) (hStdOutVA: int64)
@@ -193,11 +225,12 @@ let stubSize = (genStub 0L 0L 0L (fun _ -> 0L) 0L).Length
 let putcSize = (genPutc 0L 0L).Length
 let gcAbortSize = (genGcAbort 0L).Length
 let thunkSize = (genWndProcThunk 0L 0L).Length
-let helpersSize = putcSize + gcAbortSize + thunkSize
+let threadThunkSize = (genThreadThunk 0L).Length
+let helpersSize = putcSize + gcAbortSize + thunkSize + threadThunkSize
 
 /// Resolved byte offsets (within .text) and derived VAs for one program.
 type Layout = {
-    StubOff: int; PutcOff: int; GcAbortOff: int; ThunkOff: int; CodeOff: int
+    StubOff: int; PutcOff: int; GcAbortOff: int; ThunkOff: int; ThreadThunkOff: int; CodeOff: int
     StrBlobOff: int; FuncTableOff: int; BuiltinTableOff: int
     CtxOff: int; HStdOutOff: int; ScratchOff: int; IatPtrTableOff: int
     ImportDirOff: int; IltOff: int; IatOff: int
@@ -213,7 +246,8 @@ let computeLayout (codeLen: int) (blobLen: int) (numFuncs: int) (numBuiltins: in
     let putcOff = stubOff + stubSize
     let gcAbortOff = putcOff + putcSize
     let thunkOff = gcAbortOff + gcAbortSize
-    let codeOff = thunkOff + thunkSize
+    let threadThunkOff = thunkOff + thunkSize
+    let codeOff = threadThunkOff + threadThunkSize
     let strBlobOff = align 8 (codeOff + codeLen)
     let funcTableOff = align 8 (strBlobOff + blobLen)
     let builtinTableOff = funcTableOff + numFuncs * 8
@@ -235,7 +269,7 @@ let computeLayout (codeLen: int) (blobLen: int) (numFuncs: int) (numBuiltins: in
         importGroups |> List.map (fun (dll, _) -> let r = o in o <- o + dll.Length + 1; r)
         |> List.toArray
     let textSize = dllNamesStart + (importGroups |> List.sumBy (fun (dll, _) -> dll.Length + 1))
-    { StubOff = stubOff; PutcOff = putcOff; GcAbortOff = gcAbortOff; ThunkOff = thunkOff; CodeOff = codeOff
+    { StubOff = stubOff; PutcOff = putcOff; GcAbortOff = gcAbortOff; ThunkOff = thunkOff; ThreadThunkOff = threadThunkOff; CodeOff = codeOff
       StrBlobOff = strBlobOff; FuncTableOff = funcTableOff; BuiltinTableOff = builtinTableOff
       CtxOff = ctxOff; HStdOutOff = hStdOutOff; ScratchOff = scratchOff; IatPtrTableOff = iatPtrTableOff
       ImportDirOff = importDirOff; IltOff = iltOff; IatOff = iatOff
@@ -246,6 +280,7 @@ let vaOfOff (off: int) = imageBase + int64 textRVA + int64 off
 let iatSlotVA (lay: Layout) (g: int) = vaOfOff (lay.IatOff + thunkIndex.[g] * 4)
 let scratchVA (lay: Layout) = vaOfOff lay.ScratchOff
 let wndProcThunkVA (lay: Layout) = vaOfOff lay.ThunkOff
+let threadThunkVA (lay: Layout) = vaOfOff lay.ThreadThunkOff
 /// VA of the contiguous table mapping import id -> its IAT slot VA.
 let iatPtrTableVA (lay: Layout) = vaOfOff lay.IatPtrTableOff
 
@@ -324,6 +359,7 @@ let buildWin32PE (code: byte[]) (stringBlob: byte[]) (funcTable: (string * int) 
     // the fixed scratch slot before creating its window.
     let wndProcSlotVA = vaOf (lay.ScratchOff + wndProcSlot)
     put lay.ThunkOff (genWndProcThunk ctxVA wndProcSlotVA)
+    put lay.ThreadThunkOff (genThreadThunk ctxVA)
     put lay.CodeOff code
     put lay.StrBlobOff stringBlob
 

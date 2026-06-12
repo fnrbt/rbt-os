@@ -267,6 +267,7 @@ let mutable win32IatSlotVA : int -> int64 = fun _ -> 0x40000000L
 let mutable win32ScratchVA : int64 = 0x40000000L
 /// VA of the stdcall→internal WndProc bridge baked into the image.
 let mutable win32WndProcThunkVA : int64 = 0x40000000L
+let mutable win32ThreadThunkVA : int64 = 0x40000000L
 /// VA of the contiguous id→IAT-slot table (win32_call with a runtime import id).
 let mutable win32IatTableVA : int64 = 0x40000000L
 
@@ -1877,6 +1878,10 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                     // Address of the WndProc bridge (use as WNDCLASS.lpfnWndProc).
                     freeAtoms ctx args
                     SA.Instr(X64.movImm64 Reg.RAX (uint64 (uint32 win32WndProcThunkVA)))
+                | "win32_thread_thunk" ->
+                    // Address of the thread-entry bridge (use as CreateThread start).
+                    freeAtoms ctx args
+                    SA.Instr(X64.movImm64 Reg.RAX (uint64 (uint32 win32ThreadThunkVA)))
                 | _ ->
                     freeAtoms ctx args
                     failwithf "Unknown compiler intrinsic '%s'" builtinName

@@ -718,6 +718,8 @@ let win32IatPtr (importId: int) : int = 0
 let win32Scratch () : int = 0
 [<CompilerIntrinsic("win32_wndproc_thunk")>]
 let win32WndProcThunk () : int = 0
+[<CompilerIntrinsic("win32_thread_thunk")>]
+let win32ThreadThunk () : int = 0
 // Win32 import ids (must match Win32PE.importGroups order).
 // [<Literal>] so they lower to constants — win32_call requires a literal id.
 [<Literal>]
@@ -854,6 +856,10 @@ let W32_WritePrivateProfileStringA = 64
 let W32_CreateFontA = 65
 [<Literal>]
 let W32_GetTextExtentPoint32A = 66
+[<Literal>]
+let W32_CreateThread = 67
+[<Literal>]
+let W32_PostMessageA = 68
 // more window messages
 [<Literal>]
 let WM_COMMAND = 273
@@ -876,6 +882,8 @@ let WM_HSCROLL = 276
 let WM_SIZE = 5
 [<Literal>]
 let WM_NOTIFY = 78
+[<Literal>]
+let WM_APP = 32768
 [<Literal>]
 let WM_LBUTTONDOWN = 513
 [<Literal>]
@@ -1503,6 +1511,7 @@ let private emitWin32 (argv: string[]) =
         Fsc.CodeGen.win32IatSlotVA <- Fsc.Win32PE.iatSlotVA layout
         Fsc.CodeGen.win32ScratchVA <- Fsc.Win32PE.scratchVA layout
         Fsc.CodeGen.win32WndProcThunkVA <- Fsc.Win32PE.wndProcThunkVA layout
+        Fsc.CodeGen.win32ThreadThunkVA <- Fsc.Win32PE.threadThunkVA layout
         Fsc.CodeGen.win32IatTableVA <- Fsc.Win32PE.iatPtrTableVA layout
         Fsc.CodeGen.resetStringVirtual (Fsc.Win32PE.strBlobVA pass1.Code.Length)
 
