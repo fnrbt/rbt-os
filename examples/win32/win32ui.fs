@@ -24,6 +24,15 @@ type HscList =
     | HscNil
     | HscCons of int * (int -> unit) * HscList
 
+// (source hwnd, notification code, callback) — WM_NOTIFY handlers. The
+// modern comctl32 controls (ListView, TreeView, tabs) notify through
+// WM_NOTIFY with an NMHDR* in lParam: {hwndFrom @0, idFrom @4, code @8}.
+// Codes are NEGATIVE (LVN_* from -100 down). The callback receives the
+// NMHDR pointer and returns the message result (some notifications read it).
+type NfyList =
+    | NfyNil
+    | NfyCons of int * int * (int -> int) * NfyList
+
 // Single application/window. Fields are mutated in place (a shared heap record),
 // so the WndProc closure — which captures `app` — sees later registrations.
 type App = {
@@ -43,13 +52,14 @@ type App = {
     mutable selfWrite: int
     mutable onSize: int -> int -> unit   // WM_SIZE handler (client w, h)
     mutable haccel: int                  // accelerator table (0 = none)
+    mutable notifies: NfyList            // WM_NOTIFY handlers
 }
 
 let app : App =
     { hwnd = 0; inst = 0; font = 0; nextId = 100
       cmds = CmdNil; hscrolls = HscNil
       onPaint = (fun _ -> ()); hasPaint = false; onTimer = (fun () -> ())
-      selfWrite = 0; onSize = (fun _ _ -> ()); haccel = 0 }
+      selfWrite = 0; onSize = (fun _ _ -> ()); haccel = 0; notifies = NfyNil }
 
 let rec private runCmd (id: int) (notif: int) (ctrl: int) (lst: CmdList) : unit =
     match lst with
@@ -62,6 +72,12 @@ let rec private runHsc (ctrl: int) (lst: HscList) : unit =
     | HscNil -> ()
     | HscCons (h, cb, rest) ->
         if h = ctrl then cb ctrl else runHsc ctrl rest
+
+let rec private runNfy (src: int) (code: int) (nm: int) (lst: NfyList) : int =
+    match lst with
+    | NfyNil -> 0
+    | NfyCons (h, c, cb, rest) ->
+        if h = src && c = code then cb nm else runNfy src code nm rest
 
 // ---- integer <-> text (no runtime string library on this target) ----
 /// Write the decimal digits of n into buf at pos; returns the next position.
@@ -161,6 +177,8 @@ let private installWndProc () : unit =
         elif msg = WM_HSCROLL then
             runHsc lparam app.hscrolls
             0
+        elif msg = WM_NOTIFY then
+            runNfy (ptrRead32 lparam) (ptrRead32 (lparam + 8)) lparam app.notifies
         elif msg = WM_SIZE then
             app.onSize (lparam &&& 0xFFFF) ((lparam >>> 16) &&& 0xFFFF)
             0
@@ -390,6 +408,69 @@ let trackPos (tb: int) : int = sendMsg tb 0x400 0 0        // TBM_GETPOS
 let setTrack (tb: int) (pos: int) : unit =
     let _ = sendMsg tb 0x405 1 pos                         // TBM_SETPOS redraw=TRUE
     ()
+
+/// Register a WM_NOTIFY handler for (source control, notification code).
+/// Codes are negative (LVN_ITEMCHANGED = -101, LVN_GETDISPINFOA = -150,
+/// TCN_SELCHANGE = -551, TVN_SELCHANGEDA = -402). The handler receives the
+/// NMHDR pointer (read notification-specific fields past offset 12).
+let onNotify (ctrl: int) (code: int) (handler: int -> int) : unit =
+    app.notifies <- NfyCons (ctrl, code, handler, app.notifies)
+
+// ---- ListView (SysListView32), report view ----
+
+/// Report-style list view (grid). Single-select, full-row select.
+let addListView (x: int) (y: int) (w: int) (h: int) : int =
+    // LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP | WS_BORDER
+    let lv = mkControl "SysListView32" "" 0 0x81000D x y w h (mkId ())
+    let _ = sendMsg lv 0x1036 0x20 0x20    // LVM_SETEXTENDEDLISTVIEWSTYLE: LVS_EX_FULLROWSELECT
+    lv
+
+/// VIRTUAL report list view (LVS_OWNERDATA): the control never stores items;
+/// it pulls row text on demand via LVN_GETDISPINFOA. Use lvSetCount to set
+/// the row count and lvRedraw after data changes.
+let addListViewV (x: int) (y: int) (w: int) (h: int) : int =
+    let lv = mkControl "SysListView32" "" 0 0x81100D x y w h (mkId ())   // +LVS_OWNERDATA
+    let _ = sendMsg lv 0x1036 0x20 0x20
+    lv
+
+/// Append a column: index, pixel width, title.
+let lvAddCol (lv: int) (idx: int) (w: int) (title: string) : unit =
+    let p = win32Scratch () + 700        // transient LVCOLUMNA (creation-time only)
+    ptrWrite32 p 0xF                     // LVCF_FMT|WIDTH|TEXT|SUBITEM
+    ptrWrite32 (p + 4) 0                 // LVCFMT_LEFT
+    ptrWrite32 (p + 8) w
+    ptrWrite32 (p + 12) (strData title)
+    ptrWrite32 (p + 16) 0
+    ptrWrite32 (p + 20) idx
+    let _ = sendMsg lv 0x101B idx p      // LVM_INSERTCOLUMNA
+    ()
+
+let lvSetCount (lv: int) (n: int) : unit =
+    let _ = sendMsg lv 0x102F n 0        // LVM_SETITEMCOUNT
+    ()
+
+/// Repaint rows first..last after their backing data changed (virtual mode).
+let lvRedraw (lv: int) (first: int) (last: int) : unit =
+    let _ = sendMsg lv 0x1015 first last // LVM_REDRAWITEMS
+    ()
+
+/// Index of the selected row (-1 = none).
+let lvSelected (lv: int) : int =
+    sendMsg lv 0x100C (0 - 1) 2          // LVM_GETNEXTITEM from -1, LVNI_SELECTED
+
+// NMLVDISPINFOA layout (32-bit): NMHDR(12) + LVITEMA
+//   mask @12, iItem @16, iSubItem @20, state @24, stateMask @28,
+//   pszText @32, cchTextMax @36
+let lvDispItem (nm: int) : int = ptrRead32 (nm + 16)
+let lvDispSub (nm: int) : int = ptrRead32 (nm + 20)
+let lvDispWantsText (nm: int) : bool = (ptrRead32 (nm + 12) &&& 1) <> 0   // LVIF_TEXT
+/// Answer LVN_GETDISPINFOA by pointing pszText at your own NUL-terminated buffer.
+let lvDispSetText (nm: int) (buf: int) : unit = ptrWrite32 (nm + 32) buf
+
+// NMLISTVIEW (LVN_ITEMCHANGED): iItem @12, uNewState @24, uOldState @28
+let lvChangedItem (nm: int) : int = ptrRead32 (nm + 12)
+let lvChangedSelected (nm: int) : bool =
+    (ptrRead32 (nm + 24) &&& 2) <> 0 && (ptrRead32 (nm + 28) &&& 2) = 0
 
 /// Register a custom-paint callback for the window's client area (double-buffered).
 let onPaintArea (f: int -> unit) : unit =

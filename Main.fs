@@ -857,6 +857,8 @@ let WM_HSCROLL = 276
 [<Literal>]
 let WM_SIZE = 5
 [<Literal>]
+let WM_NOTIFY = 78
+[<Literal>]
 let WM_LBUTTONDOWN = 513
 [<Literal>]
 let WM_KEYDOWN = 256
