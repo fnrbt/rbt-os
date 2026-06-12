@@ -89,11 +89,13 @@ createEffect (<span class="k">fun</span> () -> setInt lbl (get count))</pre>
     updates only the opposite field, guarded against the <code>EN_CHANGE</code> our own write produces.
     Here 100&nbsp;°C was entered and 212&nbsp;°F appeared.</p>
     <div class="shotwrap"><img src="shots/temp.png" alt="100 Celsius equals 212 Fahrenheit"></div>
-    <pre>addEdit <span class="s">""</span> 24 28 64 24 (<span class="k">fun</span> self ->
+    <pre><span class="c">// each EDIT handle lives in a record field, assigned straight from addEdit;</span>
+<span class="c">// the callback captures the record and writes only the sibling field</span>
+fld.c <- addEdit <span class="s">""</span> 24 28 64 24 (<span class="k">fun</span> self ->
     <span class="k">if</span> busy.value = 0 <span class="k">then</span>
         <span class="k">let</span> c = getInt self
         busy.value <- 1
-        setInt (ptrRead32 fSlot) (c * 9 / 5 + 32)   <span class="c">// update only F</span>
+        setInt fld.f (c * 9 / 5 + 32)   <span class="c">// update only F</span>
         busy.value <- 0)</pre>
     <div class="props">
       <span class="prop">EDIT input · EN_CHANGE</span>

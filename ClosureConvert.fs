@@ -508,6 +508,28 @@ let rec private convertExpr (state: ConvertState) (bound: Set<string>) (expr: L.
                 | L.AllocBox e2 -> L.AllocBox(addExtraArgs e2)
                 | L.StoreBox(e2, v) -> L.StoreBox(addExtraArgs e2, addExtraArgs v)
                 | L.LetType(name, layout, b) -> L.LetType(name, layout, addExtraArgs b)
+                // Remaining sub-expression-bearing nodes. Without these, an
+                // env-needing Call/Apply nested inside (e.g.) a FieldSet value
+                // — `record.field <- f x` — would fall through to `| _ -> e`
+                // and never get the env argument prepended, so f runs with a
+                // garbage env and faults on its first captured-var access.
+                | L.FieldSet(e2, i, v) -> L.FieldSet(addExtraArgs e2, i, addExtraArgs v)
+                | L.AddressSet(e2, v) -> L.AddressSet(addExtraArgs e2, addExtraArgs v)
+                | L.Tag e2 -> L.Tag(addExtraArgs e2)
+                | L.TagTest(e2, t) -> L.TagTest(addExtraArgs e2, t)
+                | L.Throw e2 -> L.Throw(addExtraArgs e2)
+                | L.AddressOf e2 -> L.AddressOf(addExtraArgs e2)
+                | L.TypeTest(e2, t) -> L.TypeTest(addExtraArgs e2, t)
+                | L.Upcast(e2, t) -> L.Upcast(addExtraArgs e2, t)
+                | L.Downcast(e2, t) -> L.Downcast(addExtraArgs e2, t)
+                | L.NewArray(t, args) -> L.NewArray(t, args |> List.map addExtraArgs)
+                | L.NewObj(t, args) -> L.NewObj(t, args |> List.map addExtraArgs)
+                | L.ILFieldGet(e2, tn, fn) -> L.ILFieldGet(e2 |> Option.map addExtraArgs, tn, fn)
+                | L.ILFieldSet(e2, tn, fn, v) ->
+                    L.ILFieldSet(e2 |> Option.map addExtraArgs, tn, fn, addExtraArgs v)
+                | L.ObjectExpr(ty, baseCall, overrides) ->
+                    L.ObjectExpr(ty, addExtraArgs baseCall,
+                                 overrides |> List.map (fun (mn, ps, b) -> (mn, ps, addExtraArgs b)))
                 | _ -> e
 
             // Grow `needs` to a fixpoint: a function needs the env if rewriting its
