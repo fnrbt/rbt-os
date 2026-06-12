@@ -836,6 +836,20 @@ let W32_IsDialogMessageA = 55
 let W32_CreateAcceleratorTableA = 56
 [<Literal>]
 let W32_TranslateAcceleratorA = 57
+[<Literal>]
+let W32_GetOpenFileNameA = 58
+[<Literal>]
+let W32_GetSaveFileNameA = 59
+[<Literal>]
+let W32_CreateFileA = 60
+[<Literal>]
+let W32_ReadFile = 61
+[<Literal>]
+let W32_CloseHandle = 62
+[<Literal>]
+let W32_GetPrivateProfileStringA = 63
+[<Literal>]
+let W32_WritePrivateProfileStringA = 64
 // more window messages
 [<Literal>]
 let WM_COMMAND = 273

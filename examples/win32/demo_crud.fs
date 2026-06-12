@@ -106,12 +106,40 @@ let dataVer = createSignal 0
 let count = createSignal 0
 let bump () = set dataVer (get dataVer + 1)
 
+// ---- document persistence: the 4 KB slot region IS the file format ----
+let lastPath = arena + 12500          // remembered document path (260 bytes)
+let iniName = ".\\crud.ini"
+
+let rememberPath (p: int) : unit =
+    copyZ p lastPath 260
+    iniWritePtr iniName "crud" "LastFile" lastPath
+
+let saveDoc (p: int) : unit =
+    if fileWrite p arena 4096 then rememberPath p
+
+let loadDoc (p: int) : unit =
+    if fileRead p arena 4096 > 0 then
+        rememberPath p
+        bump ()
+
 // ---- the form ----
 let frm = newForm "Contacts - fsc forms (7GUIs CRUD)" 440 420
 
 let _ =
     menuBar frm
     let mFile = menu frm "&File"
+    menuItemA mFile "&Open...\tCtrl+O" 79 (fun () ->
+        let p = openFileDlg frm "Contacts (*.dat)" "*.dat" "dat"
+        if p <> 0 then loadDoc p)
+    menuItemA mFile "&Save\tCtrl+S" 83 (fun () ->
+        if ptrRead8 lastPath <> 0 then saveDoc lastPath
+        else
+            let p = saveFileDlg frm "Contacts (*.dat)" "*.dat" "dat"
+            if p <> 0 then saveDoc p)
+    menuItem mFile "Save &As..." (fun () ->
+        let p = saveFileDlg frm "Contacts (*.dat)" "*.dat" "dat"
+        if p <> 0 then saveDoc p)
+    menuSep mFile
     menuItem mFile "E&xit" (fun () -> quitApp ())
     let mHelp = menu frm "&Help"
     menuItem mHelp "&About..." (fun () ->
@@ -193,6 +221,12 @@ let _ = createEffect (fun () ->
     ptrWrite8 (statusBuf + p + 7) 115
     ptrWrite8 (statusBuf + p + 8) 0
     setStatusPtr frm statusBuf)
+
+// reopen the last document (remembered in crud.ini), like a real app
+let _ =
+    let n = iniRead iniName "crud" "LastFile" lastPath 260
+    if n > 0 then
+        if fileRead lastPath arena 4096 > 0 then bump ()
 
 let _ = fitForm frm
 runForm ()

@@ -245,6 +245,95 @@ let fitForm (f: Form) : unit =
     let wantClient = f.cy - gapRelated + formMargin + sbH
     moveCtrl f.hwnd ox oy outerW (outerH - clientH + wantClient)
 
+// ---- common dialogs (VB6: CommonDialog) ----
+
+/// Copy a literal's bytes to dst (no NUL); returns the address past them.
+let private copyAt (dst: int) (s: string) : int =
+    let n = String.length s
+    let mutable i = 0
+    while i < n do
+        ptrWrite8 (dst + i) (int s.[i])
+        i <- i + 1
+    dst + n
+
+/// GetOpenFileNameA / GetSaveFileNameA. Returns a pointer to the chosen
+/// NUL-terminated path, or 0 if the user cancelled. The path buffer is
+/// reused across calls — copy it out if you keep it.
+let private fileDlg (f: Form) (save: bool) (filterDesc: string) (filterPat: string) (defExt: string) : int =
+    let ofn = formsArena + 512
+    let path = formsArena + 640      // 260 bytes
+    let filt = formsArena + 928
+    // filter: "desc\0pattern\0\0"
+    let e1 = copyAt filt filterDesc
+    ptrWrite8 e1 0
+    let e2 = copyAt (e1 + 1) filterPat
+    ptrWrite8 e2 0
+    ptrWrite8 (e2 + 1) 0
+    ptrWrite8 path 0                 // no initial filename
+    let mutable z = 0
+    while z < 88 do
+        ptrWrite8 (ofn + z) 0
+        z <- z + 1
+    ptrWrite32 ofn 88                // lStructSize: full OPENFILENAMEA. The
+                                     // legacy 76 sends wine down an old dialog
+                                     // template path that page-faults.
+    ptrWrite32 (ofn + 4) f.hwnd
+    ptrWrite32 (ofn + 12) filt       // lpstrFilter
+    ptrWrite32 (ofn + 24) path       // lpstrFile
+    ptrWrite32 (ofn + 28) 260        // nMaxFile
+    // OFN_EXPLORER (0x80000) forces the modern shell dialog; + OVERWRITEPROMPT
+    // (save) or FILEMUSTEXIST (open).
+    ptrWrite32 (ofn + 48) (if save then 0x80002 else 0x81000)
+    ptrWrite32 (ofn + 56) (strData defExt)
+    let ok =
+        if save then win32Call1 W32_GetSaveFileNameA ofn
+        else win32Call1 W32_GetOpenFileNameA ofn
+    if ok <> 0 then path else 0
+
+let openFileDlg (f: Form) (filterDesc: string) (filterPat: string) (defExt: string) : int =
+    fileDlg f false filterDesc filterPat defExt
+
+let saveFileDlg (f: Form) (filterDesc: string) (filterPat: string) (defExt: string) : int =
+    fileDlg f true filterDesc filterPat defExt
+
+// ---- whole-buffer file I/O ----
+
+/// Write n bytes from buf to the file at path (raw ptr); true on success.
+let fileWrite (path: int) (buf: int) (n: int) : bool =
+    // GENERIC_WRITE, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL
+    let h = win32Call7 W32_CreateFileA path 0x40000000 0 0 2 0x80 0
+    if h = -1 then false
+    else
+        let outp = formsArena + 1216
+        let ok = win32Call5 W32_WriteFile h buf n outp 0
+        let _ = win32Call1 W32_CloseHandle h
+        ok <> 0
+
+/// Read up to maxn bytes into buf; returns bytes read, -1 if no such file.
+let fileRead (path: int) (buf: int) (maxn: int) : int =
+    // GENERIC_READ, OPEN_EXISTING
+    let h = win32Call7 W32_CreateFileA path 0x80000000 1 0 3 0x80 0
+    if h = -1 then -1
+    else
+        let outp = formsArena + 1216
+        let _ = win32Call5 W32_ReadFile h buf maxn outp 0
+        let _ = win32Call1 W32_CloseHandle h
+        let n = ptrRead32 outp
+        n
+
+// ---- INI settings (VB6 era's registry) ----
+// NOTE: a bare filename goes to the WINDOWS directory; keep a path prefix
+// (".\\name.ini" is relative to the working directory).
+
+/// Read [section] key into out (NUL-terminated); returns the value length.
+let iniRead (file: string) (section: string) (key: string) (out: int) (maxn: int) : int =
+    win32Call6 W32_GetPrivateProfileStringA (strData section) (strData key) (strData "") out maxn (strData file)
+
+/// Write [section] key = value (value is a raw NUL-terminated ptr).
+let iniWritePtr (file: string) (section: string) (key: string) (value: int) : unit =
+    let _ = win32Call4 W32_WritePrivateProfileStringA (strData section) (strData key) value (strData file)
+    ()
+
 let msgBox (f: Form) (title: string) (text: string) : unit =
     let _ = win32Call4 W32_MessageBoxA f.hwnd (strData text) (strData title) 0
     ()
