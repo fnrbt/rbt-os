@@ -309,6 +309,21 @@ let threadSleep (ms: int) : unit =
     let _ = win32Call1 W32_Sleep ms
     ()
 
+// ---- heap watermark ----
+// This target has NO garbage collector on x86: allocation is a bump pointer
+// that only moves forward, and exhausting the 4 MB young space aborts the
+// process. These let a long-running program watch how close it is, so the
+// ceiling is a measured number rather than a surprise.
+
+/// Bytes allocated from the bump heap so far (monotonic — never freed).
+let heapUsed () : int = win32HeapUsed ()
+
+/// Total bump-heap capacity before exhaustion (the young semispace).
+let heapTotal () : int = 4194304        // Win32PE.heapSize = 4 MB
+
+/// Percent of the heap consumed (0..100).
+let heapPercent () : int = heapUsed () * 100 / heapTotal ()
+
 let private mkId () : int =
     let id = app.nextId
     app.nextId <- id + 1

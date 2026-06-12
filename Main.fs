@@ -720,6 +720,9 @@ let win32Scratch () : int = 0
 let win32WndProcThunk () : int = 0
 [<CompilerIntrinsic("win32_thread_thunk")>]
 let win32ThreadThunk () : int = 0
+/// Bytes allocated from the bump heap so far (no GC on x86: only grows).
+[<CompilerIntrinsic("win32_heap_used")>]
+let win32HeapUsed () : int = 0
 // Win32 import ids (must match Win32PE.importGroups order).
 // [<Literal>] so they lower to constants — win32_call requires a literal id.
 [<Literal>]

@@ -1882,6 +1882,16 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                     // Address of the thread-entry bridge (use as CreateThread start).
                     freeAtoms ctx args
                     SA.Instr(X64.movImm64 Reg.RAX (uint64 (uint32 win32ThreadThunkVA)))
+                | "win32_heap_used" ->
+                    // Bytes allocated so far = live bump pointer - heap base.
+                    // No GC on this target, so this only grows; it quantifies how
+                    // close a long-running program is to heap exhaustion.
+                    freeAtoms ctx args
+                    SA.seqList [
+                        SA.Instr(X64.movRegReg Reg.RAX arch.RegAlloc)
+                        SA.Instr(movRegMemDisp32 Reg.RCX arch.RegCtx Ctx.CtxOff.YoungFromBase)
+                        SA.Instr(subRegReg Reg.RAX Reg.RCX)
+                    ]
                 | _ ->
                     freeAtoms ctx args
                     failwithf "Unknown compiler intrinsic '%s'" builtinName
