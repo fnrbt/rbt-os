@@ -164,6 +164,26 @@ let private findCapturedMutables (expr: L.Expr) : Set<string> =
         | L.If(c, t, e2) -> walk mutEnv c; walk mutEnv t; walk mutEnv e2
         | L.Block b | L.Loop b -> walk mutEnv b
         | L.LetType(_, _, b) -> walk mutEnv b
+        // Recurse through every other node that can hold sub-expressions — a
+        // closure may be nested inside a record literal (Alloc), a call argument,
+        // etc., and we must still find the mutables it captures.
+        | L.Op(_, args) | L.Builtin(_, args) | L.NewArray(_, args) | L.NewObj(_, args)
+        | L.Alloc(_, _, args) -> args |> List.iter (walk mutEnv)
+        | L.Call(target, _, _, _, args) ->
+            target |> Option.iter (walk mutEnv); args |> List.iter (walk mutEnv)
+        | L.Apply(f, arg) -> walk mutEnv f; walk mutEnv arg
+        | L.Set(_, v) -> walk mutEnv v
+        | L.Return vs | L.Break(_, vs) -> vs |> List.iter (walk mutEnv)
+        | L.Field(e2, _) | L.Tag e2 | L.TagTest(e2, _) | L.Throw e2 | L.AddressOf e2
+        | L.TypeTest(e2, _) | L.Upcast(e2, _) | L.Downcast(e2, _) | L.NewDelegate(_, e2)
+        | L.LoadBox e2 | L.AllocBox e2 -> walk mutEnv e2
+        | L.FieldSet(e2, _, v) | L.ArrayGet(e2, v) | L.AddressSet(e2, v) | L.StoreBox(e2, v) ->
+            walk mutEnv e2; walk mutEnv v
+        | L.ArraySet(a, i, v) -> walk mutEnv a; walk mutEnv i; walk mutEnv v
+        | L.MakeClosure(_, env) -> env |> List.iter (walk mutEnv)
+        | L.ClosureCall(cl, args) -> walk mutEnv cl; args |> List.iter (walk mutEnv)
+        | L.ILFieldGet(e2, _, _) -> e2 |> Option.iter (walk mutEnv)
+        | L.ILFieldSet(e2, _, _, v) -> e2 |> Option.iter (walk mutEnv); walk mutEnv v
         | _ -> ()
     walk Set.empty expr
     Set.ofSeq result
