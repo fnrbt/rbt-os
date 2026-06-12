@@ -418,10 +418,24 @@ let rec private convertExpr (state: ConvertState) (bound: Set<string>) (expr: L.
             // Lambda-lift with shared env: pack all captured variables into a single
             // tuple, pass ONE extra param instead of N. This avoids O(N*M) parameter
             // cascade when many LetRec groups each capture from outer scope.
+            //
+            // But only the functions that actually need the env get it. A function
+            // needs the env iff it references a captured variable directly, OR it
+            // references a sibling function that needs the env (so it can forward
+            // it). Functions that need neither keep their original signature — this
+            // matters for code called "cold" through a raw pointer (e.g. a WndProc
+            // invoked by the OS), where no env argument can be supplied.
             let envName = freshName state "lenv"
+            // A function initially needs the env iff it references a captured var.
+            // `needs` grows in the fixpoint below as call-site rewriting reveals
+            // transitive forwarding. addExtraArgs reads this mutable set.
+            let directNeed (b: L.Expr) =
+                not (Set.isEmpty (Set.intersect (freeVars b) capturedSet))
+            let mutable needs =
+                bindings |> List.choose (fun (n, _, _, b) -> if directNeed b then Some n else None) |> Set.ofList
 
-            // Helper: rewrite Apply chains and Call nodes targeting LetRec functions
-            // to include the env as a single extra argument.
+            // Helper: rewrite Apply chains and Call nodes targeting env-needing
+            // LetRec functions to include the env as a single extra argument.
             let extraVarExprs = [L.Var(envName, TUnknown)]
             let rec addExtraArgs (e: L.Expr) : L.Expr =
                 match e with
@@ -433,7 +447,7 @@ let rec private convertExpr (state: ConvertState) (bound: Set<string>) (expr: L.
                         | _ -> (expr, acc)
                     let (target, allArgs) = collectApply e []
                     match target with
-                    | L.Var(name, _) when Set.contains name funcNames ->
+                    | L.Var(name, _) when Set.contains name needs ->
                         let allArgs' = allArgs |> List.map addExtraArgs
                         (extraVarExprs @ allArgs') |> List.fold (fun f a -> L.Apply(f, a)) target
                     | _ ->
@@ -441,7 +455,7 @@ let rec private convertExpr (state: ConvertState) (bound: Set<string>) (expr: L.
                         let allArgs' = allArgs |> List.map addExtraArgs
                         allArgs' |> List.fold (fun f a -> L.Apply(f, a)) target'
                 // Rewrite direct Call nodes (from previous closure-conversion passes)
-                | L.Call(None, name, tyArgs, retTy, args) when Set.contains name funcNames ->
+                | L.Call(None, name, tyArgs, retTy, args) when Set.contains name needs ->
                     L.Call(None, name, tyArgs, retTy, extraVarExprs @ (args |> List.map addExtraArgs))
                 | L.Let(n, ty, v, b) -> L.Let(n, ty, addExtraArgs v, addExtraArgs b)
                 | L.Seq(a, b) -> L.Seq(addExtraArgs a, addExtraArgs b)
@@ -476,6 +490,19 @@ let rec private convertExpr (state: ConvertState) (bound: Set<string>) (expr: L.
                 | L.LetType(name, layout, b) -> L.LetType(name, layout, addExtraArgs b)
                 | _ -> e
 
+            // Grow `needs` to a fixpoint: a function needs the env if rewriting its
+            // body (passing the env to already-needing callees) introduces an
+            // envName reference — i.e. it must forward the env. addExtraArgs handles
+            // both Call and Apply targets, so this catches direct calls that
+            // freeVars alone would miss.
+            let mutable changed = true
+            while changed do
+                changed <- false
+                for (n, _, _, b) in bindings do
+                    if not (Set.contains n needs) && Set.contains envName (freeVars (addExtraArgs b)) then
+                        needs <- Set.add n needs
+                        changed <- true
+
             // Build Field extractions only for vars actually used by a specific body
             let capturedWithIndex = captured |> List.mapi (fun i v -> (i, v))
             let prependExtracts (usedVars: Set<string>) (b: L.Expr) : L.Expr =
@@ -484,17 +511,21 @@ let rec private convertExpr (state: ConvertState) (bound: Set<string>) (expr: L.
                     L.Let(v, TUnknown, L.Field(L.Var(envName, TUnknown), i), acc))
                     needed b
 
-            // Rewrite bindings: add env param, extract only needed captured vars, rewrite call sites, then convert
+            // Rewrite bindings. Env-needing functions get the env param + captured
+            // var extractions; the rest keep their original signature.
             let envParam = [(envName, TUnknown)]
             let bindings' = bindings |> List.map (fun (n, ps, retTy, b) ->
-                let newParams = envParam @ ps
-                let paramBound = newParams |> List.map fst |> Set.ofList
                 let rewritten = addExtraArgs b
-                // Only extract captured vars that are free in this function's rewritten body
-                let bodyFree = freeVars rewritten
-                let bodyWithExtracts = prependExtracts bodyFree rewritten
-                let convertedBody = convertExpr state (Set.union bound' paramBound) bodyWithExtracts
-                (n, newParams, retTy, convertedBody))
+                if Set.contains n needs then
+                    let newParams = envParam @ ps
+                    let paramBound = newParams |> List.map fst |> Set.ofList
+                    // Only extract captured vars that are free in this function's rewritten body
+                    let bodyFree = freeVars rewritten
+                    let bodyWithExtracts = prependExtracts bodyFree rewritten
+                    (n, newParams, retTy, convertExpr state (Set.union bound' paramBound) bodyWithExtracts)
+                else
+                    let paramBound = ps |> List.map fst |> Set.ofList
+                    (n, ps, retTy, convertExpr state (Set.union bound' paramBound) rewritten))
 
             // Rewrite the body: create env tuple, rewrite call sites, then convert
             let rewrittenBody = addExtraArgs body
