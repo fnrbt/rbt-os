@@ -366,6 +366,36 @@ let msgBox (f: Form) (title: string) (text: string) : unit =
     let _ = win32Call4 W32_MessageBoxA f.hwnd (strData text) (strData title) 0
     ()
 
+// ---- modal dialogs (VB6: a second Form shown with vbModal) ----
+
+/// Prompt for a line of text in a modal dialog. Returns a pointer to the
+/// entered NUL-terminated string (in the forms arena) on OK, or 0 on Cancel.
+/// `initial` pre-fills the edit.
+let inputBox (f: Form) (title: string) (prompt: string) (initial: string) : int =
+    let owner = f.hwnd
+    let dlg = beginDialog title 320 150
+    let _ = addLabel prompt formMargin formMargin (320 - 2*formMargin - 16) lblH
+    let ed = addEdit initial formMargin (formMargin + lblH + gapRelated)
+                     (320 - 2*formMargin - 16) editH (fun _ -> ())
+    // buttons right-aligned along the bottom
+    let by = 150 - 40 - btnH
+    let _ = addButton "OK" (320 - 16 - 2*btnW - gapRelated) by btnW btnH (fun _ ->
+        let _ = win32Call3 W32_GetWindowTextA ed (formsArena + 1280) 200
+        closeDialog 1)
+    let _ = addButton "Cancel" (320 - 16 - btnW) by btnW btnH (fun _ -> closeDialog 2)
+    let r = showModal dlg owner
+    if r = 1 then formsArena + 1280 else 0
+
+/// A modal Yes/No question. Returns true for Yes.
+let confirmBox (f: Form) (title: string) (question: string) : bool =
+    let owner = f.hwnd
+    let dlg = beginDialog title 320 140
+    let _ = addLabel question formMargin formMargin (320 - 2*formMargin - 16) (lblH * 3)
+    let by = 140 - 40 - btnH
+    let _ = addButton "&Yes" (320 - 16 - 2*btnW - gapRelated) by btnW btnH (fun _ -> closeDialog 1)
+    let _ = addButton "&No" (320 - 16 - btnW) by btnW btnH (fun _ -> closeDialog 2)
+    showModal dlg owner = 1
+
 let quitApp () : unit =
     let _ = win32Call1 W32_PostQuitMessage 0
     ()

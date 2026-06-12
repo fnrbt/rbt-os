@@ -53,13 +53,19 @@ type App = {
     mutable onSize: int -> int -> unit   // WM_SIZE handler (client w, h)
     mutable haccel: int                  // accelerator table (0 = none)
     mutable notifies: NfyList            // WM_NOTIFY handlers
+    // `hwnd` is the CURRENT control parent (retargeted while a dialog is built).
+    // `rootHwnd` is the main window: only ITS destruction quits the app, so a
+    // modal dialog closing doesn't tear down the message loop.
+    mutable rootHwnd: int
+    mutable modalDone: int               // a modal loop runs until this is set
 }
 
 let app : App =
     { hwnd = 0; inst = 0; font = 0; nextId = 100
       cmds = CmdNil; hscrolls = HscNil
       onPaint = (fun _ -> ()); hasPaint = false; onTimer = (fun () -> ())
-      selfWrite = 0; onSize = (fun _ _ -> ()); haccel = 0; notifies = NfyNil }
+      selfWrite = 0; onSize = (fun _ _ -> ()); haccel = 0; notifies = NfyNil
+      rootHwnd = 0; modalDone = 0 }
 
 let rec private runCmd (id: int) (notif: int) (ctrl: int) (lst: CmdList) : unit =
     match lst with
@@ -142,7 +148,13 @@ let getInt (ctrl: int) : int =
 let private installWndProc () : unit =
     let wp = fun (hwnd: int) (msg: int) (wparam: int) (lparam: int) ->
         if msg = WM_DESTROY then
-            let _ = win32Call1 W32_PostQuitMessage 0
+            // only the main window quits the app; a closing dialog must not
+            if hwnd = app.rootHwnd then
+                let _ = win32Call1 W32_PostQuitMessage 0
+                ()
+            0
+        elif msg = 16 && hwnd <> app.rootHwnd then   // WM_CLOSE on a dialog
+            app.modalDone <- 2   // treat the X as Cancel; showModal destroys it
             0
         elif msg = WM_COMMAND then
             let notif = (wparam >>> 16) &&& 0xFFFF
@@ -211,9 +223,57 @@ let createUIWindow (title: string) (width: int) (height: int) (bg: int) : int =
     // WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN
     let hwnd = win32Call12 W32_CreateWindowExA 0 (strData "fscui") (strData title) 0x12CF0000 180 120 width height 0 0 hInst 0
     app.hwnd <- hwnd
+    if app.rootHwnd = 0 then app.rootHwnd <- hwnd
     let _ = win32Call2 W32_ShowWindow hwnd 5
     let _ = win32Call1 W32_UpdateWindow hwnd
     hwnd
+
+/// Create a modal dialog window (owned popup, reusing the main class) and
+/// retarget control creation into it. Returns the dialog hwnd. Call build to
+/// add controls, then showModal to run it. The owner is disabled while modal.
+let beginDialog (title: string) (width: int) (height: int) : int =
+    let owner = app.hwnd
+    // WS_POPUP|WS_CAPTION|WS_SYSMENU|WS_VISIBLE|DS_MODALFRAME-ish, centered on owner
+    let rc = win32Scratch () + 940
+    let _ = win32Call2 W32_GetWindowRect owner rc
+    let ox = ptrRead32 rc
+    let oy = ptrRead32 (rc + 4)
+    let ow = ptrRead32 (rc + 8) - ox
+    let oh = ptrRead32 (rc + 12) - oy
+    let dx = ox + (ow - width) / 2
+    let dy = oy + (oh - height) / 2
+    // WS_POPUPWINDOW(0x80880000)|WS_CAPTION(0xC00000)|WS_VISIBLE(0x10000000)
+    let dlg = win32Call12 W32_CreateWindowExA 0x101 (strData "fscui") (strData title) 0x90C80000 dx dy width height owner 0 app.inst 0
+    app.hwnd <- dlg        // controls now parent to the dialog
+    dlg
+
+/// Run the dialog modally: disable the owner, pump messages until a button
+/// handler sets app.modalDone (1 = OK, 2 = Cancel), then re-enable + destroy.
+/// Returns the result code (1 OK, 2 Cancel). owner is restored as the parent.
+let showModal (dlg: int) (owner: int) : int =
+    app.modalDone <- 0
+    let _ = win32Call2 W32_EnableWindow owner 0
+    let m = win32Scratch () + 64
+    let mutable go = true
+    while go do
+        let got = win32Call4 W32_GetMessageA m 0 0 0
+        if got = 0 then
+            // WM_QUIT during a modal: repost it and bail out
+            go <- false
+        else
+            if win32Call2 W32_IsDialogMessageA dlg m = 0 then
+                let _ = win32Call1 W32_TranslateMessage m
+                let _ = win32Call1 W32_DispatchMessageA m
+                ()
+            if app.modalDone <> 0 then go <- false
+    let _ = win32Call2 W32_EnableWindow owner 1
+    let _ = win32Call1 W32_DestroyWindow dlg
+    app.hwnd <- owner
+    app.modalDone
+
+/// End the modal loop from a button handler (1 = OK/accept, 2 = Cancel).
+let closeDialog (result: int) : unit =
+    app.modalDone <- result
 
 let private mkId () : int =
     let id = app.nextId
