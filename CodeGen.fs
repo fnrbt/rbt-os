@@ -662,9 +662,22 @@ let private genBumpAlloc (ctx: AllocCtx) (totalSize: int) (headerImm: int64) (wr
             SA.Instr(X64.movRegReg Reg.RCX arch.RegAlloc)
             // Advance R12
             SA.Instr(X64.movRegReg arch.RegAlloc Reg.RAX)
-            // Write header to [RCX]
-            SA.Instr(X64.movImm64 Reg.RAX (uint64 headerImm))
-            SA.Instr(movMemReg Reg.RCX Reg.RAX)
+            // Write the full 8-byte header to [RCX]. On x86 a single store is
+            // only 32-bit, which would drop typeId (bit 40) and leave 4 header
+            // bytes unwritten — the GC needs the whole thing, so write two
+            // 32-bit halves.
+            (if arch.Is64 then
+                SA.seqList [
+                    SA.Instr(X64.movImm64 Reg.RAX (uint64 headerImm))
+                    SA.Instr(movMemReg Reg.RCX Reg.RAX)
+                ]
+             else
+                SA.seqList [
+                    SA.Instr(X64.movImm64 Reg.RAX (uint64 (uint32 headerImm)))            // low 32
+                    SA.Instr(movMemReg Reg.RCX Reg.RAX)
+                    SA.Instr(X64.movImm64 Reg.RAX (uint64 (uint32 (headerImm >>> 32))))   // high 32
+                    SA.Instr(movMemDisp32Reg Reg.RCX 4 Reg.RAX)
+                ])
             // Write slots
             writeSlots()
         ])

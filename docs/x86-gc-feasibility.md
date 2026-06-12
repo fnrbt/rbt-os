@@ -24,14 +24,50 @@ as for x64. And critically: `Compiler.compileModule` already **computes the
 GC tables (TypeDescs, StackMaps, FuncGcInfo) for the x86 build** — they're
 arch-independent. The `--emit-win32` path simply discards them today.
 
-## The "8-byte slot" decision removes the one real arch hazard
+## Update: x86 heap slots are now 4 bytes (commit 7db0e91)
 
-The collector reads 64-bit slots (`ptrRead64`, `si * 8`). The obvious worry
-is that x86 pointers are 32 bits. But this codebase already keeps **8-byte
-slots on x86** — both object fields *and* stack locals (`ctx.StackOffset <-
-ctx.StackOffset - 8`, unconditional on arch). A 32-bit pointer lives in the
-low dword with the high dword zeroed, so `ptrRead64` on a slot returns the
-pointer unchanged. No slot-width rework is needed.
+Heap objects no longer waste half their space on x86 — `arch.SlotBytes` is 4
+on x86, 8 on x64, and record/closure/array/box layouts scale by it. The
+header stays 8 bytes; strings keep their fixed layout. This is the "get rid
+of 8-byte align" half, done and verified (demos pass, ~35% less heap/Node).
+
+## The GC's real x86 blockers (deeper than first thought)
+
+After actually trying it, the hard part is **not** the collector or root
+maps — it's that x86 is a 32-bit-value machine and the header is 64-bit:
+
+1. **`ptr_read64`/`ptr_write64` are 32-bit on x86.** `movRegMem`/`movMemReg`
+   drop REX.W when `arch64=false`, so they move 4 bytes. The collector reads
+   the header with `ptrRead64` and decodes `gcBits = h >>> 32` and
+   `typeId = h >>> 40` — both in the **high dword**, which a 32-bit read
+   never sees. Worse, an x86 F# *value* is 32 bits, so even a correct 8-byte
+   read couldn't hold bit 40 in a register. The value-based header decode
+   simply cannot work on x86.
+   **Fix:** decode the header by **address**, not value — `hdrKind ptr =
+   ptrRead8 ptr`, `hdrSlotCount ptr = ptrRead16 (ptr+2)`, `hdrGcBits ptr =
+   ptrRead8 (ptr+4)`, `hdrTypeId ptr = ptrRead16 (ptr+5)`, set-forwarded =
+   `ptrWrite8 (ptr+4) 1`. These use byte/word ops that work on both arches
+   and sidestep 64-bit values entirely. The alloc-time header write is now
+   done as two 32-bit halves on x86 (commit below) so all 8 bytes are laid
+   down for these reads.
+
+2. **Slot access must be pointer-width.** With 4-byte heap slots, the
+   collector's `ptrRead64 slotAddr` / `si * 8` must become a pointer-width
+   read and an `arch.SlotBytes` stride. Needs a `readSlot`/`writeSlot`
+   intrinsic (4 bytes on x86, 8 on x64) and the `SLOT` constant in the
+   runtime source.
+
+3. **Stack roots.** Stack locals are still 8-byte slots, but pointers spill
+   with a 32-bit `mov`, so the high dword is stack garbage. `readSlot`
+   (reading the low 4 bytes) fixes this for stack roots too; alternatively
+   zero the frame in the x86 prologue.
+
+So the order is: address-based header reads → pointer-width slot access →
+the table/trampoline image wiring (item 4 below) → soak test. Each is
+mechanical, but it's a focused multi-hour effort with real silent-corruption
+risk if an offset is wrong — properly its own task, not a tail-end add-on.
+The earlier "feasible, mostly there" was right in spirit; the work is just
+concentrated in the header/value-width mismatch, not where I first guessed.
 
 ## What actually keeps x86 from having GC today
 
