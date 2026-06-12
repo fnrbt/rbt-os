@@ -160,6 +160,8 @@ let ctxWrite64 (offset: int) (value: int) : unit = ()
 let reloadAllocPtr () : unit = ()
 [<CompilerIntrinsic("call_closure0")>]
 let callClosure0 (closurePtr: int) : int = 0
+[<CompilerIntrinsic("call_closure1")>]
+let callClosure1 (closurePtr: int) (arg: int) : int = 0
 [<CompilerIntrinsic("cpu_rdtsc")>]
 let cpuRdtsc () : int = 0
 [<CompilerIntrinsic("cpu_read_rsp")>]
@@ -712,6 +714,8 @@ let win32Call12 (importId: int) (a0: int) (a1: int) (a2: int) (a3: int) (a4: int
 let win32IatPtr (importId: int) : int = 0
 [<CompilerIntrinsic("win32_scratch")>]
 let win32Scratch () : int = 0
+[<CompilerIntrinsic("win32_wndproc_thunk")>]
+let win32WndProcThunk () : int = 0
 // Win32 import ids (must match BootImage.Win32.importGroups order).
 // [<Literal>] so they lower to constants — win32_call requires a literal id.
 [<Literal>]
@@ -763,23 +767,44 @@ let W32_LoadCursorA = 22
 [<Literal>]
 let W32_GetAsyncKeyState = 23
 [<Literal>]
-let W32_CreateSolidBrush = 24
+let W32_BeginPaint = 24
 [<Literal>]
-let W32_Rectangle = 25
+let W32_EndPaint = 25
 [<Literal>]
-let W32_TextOutA = 26
+let W32_SetTimer = 26
 [<Literal>]
-let W32_SetTextColor = 27
+let W32_KillTimer = 27
 [<Literal>]
-let W32_SetBkColor = 28
+let W32_GetClientRect = 28
 [<Literal>]
-let W32_SetBkMode = 29
+let W32_CreateSolidBrush = 29
 [<Literal>]
-let W32_SelectObject = 30
+let W32_Rectangle = 30
 [<Literal>]
-let W32_DeleteObject = 31
+let W32_TextOutA = 31
 [<Literal>]
-let W32_GetStockObject = 32
+let W32_SetTextColor = 32
+[<Literal>]
+let W32_SetBkColor = 33
+[<Literal>]
+let W32_SetBkMode = 34
+[<Literal>]
+let W32_SelectObject = 35
+[<Literal>]
+let W32_DeleteObject = 36
+[<Literal>]
+let W32_GetStockObject = 37
+// Window message ids
+[<Literal>]
+let WM_DESTROY = 2
+[<Literal>]
+let WM_PAINT = 15
+[<Literal>]
+let WM_TIMER = 275
+[<Literal>]
+let WM_LBUTTONDOWN = 513
+[<Literal>]
+let WM_KEYDOWN = 256
 /// Pointer to a string's UTF-8 bytes (NUL-terminated by header padding).
 let strData (s: string) : int = objAddr s + 16
 let win32MessageBox (text: string) (caption: string) (flags: int) : int =
@@ -855,6 +880,8 @@ let ctxWrite64 (offset: int) (value: int) : unit = ()
 let reloadAllocPtr () : unit = ()
 [<CompilerIntrinsic("call_closure0")>]
 let callClosure0 (closurePtr: int) : int = 0
+[<CompilerIntrinsic("call_closure1")>]
+let callClosure1 (closurePtr: int) (arg: int) : int = 0
 [<CompilerIntrinsic("cpu_read_cs")>]
 let cpuReadCS () : int = 0
 [<CompilerIntrinsic("cpu_xchg64")>]
@@ -1400,6 +1427,7 @@ let private emitWin32 (argv: string[]) =
         let layout = Fsc.BootImage.Win32.computeLayout pass1.Code.Length blobLen1 pass1.FuncTable.Length numBuiltins
         Fsc.CodeGen.win32IatSlotVA <- Fsc.BootImage.Win32.iatSlotVA layout
         Fsc.CodeGen.win32ScratchVA <- Fsc.BootImage.Win32.scratchVA layout
+        Fsc.CodeGen.win32WndProcThunkVA <- Fsc.BootImage.Win32.wndProcThunkVA layout
         Fsc.CodeGen.resetStringVirtual (Fsc.BootImage.Win32.strBlobVA pass1.Code.Length)
 
         // Pass 2: recompile with real string/IAT/scratch VAs (identical sizes).

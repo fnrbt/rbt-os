@@ -265,6 +265,8 @@ let stringVirtualMap = System.Collections.Generic.Dictionary<int64, nativeint>()
 /// win32ScratchVA is the VA of the static struct-scratch buffer in the image.
 let mutable win32IatSlotVA : int -> int64 = fun _ -> 0x40000000L
 let mutable win32ScratchVA : int64 = 0x40000000L
+/// VA of the stdcall→internal WndProc bridge baked into the image.
+let mutable win32WndProcThunkVA : int64 = 0x40000000L
 
 /// Enable (base <> 0) or disable (base = 0) virtual string addressing.
 let resetStringVirtual (baseAddr: int64) =
@@ -1593,6 +1595,40 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                         SA.Instr(movRegMemDisp32 arch.RegAlloc arch.RegCtx Ctx.CtxOff.AllocPtr) // reload alloc ptr
                         SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)               // return unit (0)
                     ]
+                | "call_closure1" ->
+                    // call_closure1(closurePtr, arg): invoke a 1-arg closure
+                    // given its raw pointer. Used to call render/tick callbacks
+                    // from the cold WndProc path (which can't carry box params).
+                    let spillCode = spillCallerSaveRegs ctx
+                    let code =
+                        if arch.Is64 then
+                            let loadClo = loadAtomTo ctx args.[0] Reg.RDI
+                            let loadArg = loadAtomTo ctx args.[1] Reg.RSI
+                            freeAtoms ctx args
+                            SA.seqList [
+                                spillCode; loadClo; loadArg
+                                SA.Instr(movRegMemDisp32 Reg.R11 Reg.RDI 8)
+                                SA.Instr(movMemDisp32Reg arch.RegCtx Ctx.CtxOff.AllocPtr arch.RegAlloc)
+                                SA.Instr(callReg Reg.R11)
+                                SA.Instr(movRegMemDisp32 arch.RegAlloc arch.RegCtx Ctx.CtxOff.AllocPtr)
+                            ]
+                        else
+                            let loadArg = loadAtom ctx args.[1]
+                            let loadClo = loadAtom ctx args.[0]
+                            freeAtoms ctx args
+                            SA.seqList [
+                                spillCode
+                                loadArg
+                                SA.Instr(X64.push Reg.RAX)                    // arg (2nd param)
+                                loadClo
+                                SA.Instr(X64.push Reg.RAX)                    // closure = env (1st param)
+                                SA.Instr(movRegMemDisp32 Reg.RAX Reg.RAX 8)   // EAX = funcPtr
+                                SA.Instr(movMemDisp32Reg arch.RegCtx Ctx.CtxOff.AllocPtr arch.RegAlloc)
+                                SA.Instr(callReg Reg.RAX)
+                                SA.Instr(X64.addImm32 Reg.RSP 8)
+                                SA.Instr(movRegMemDisp32 arch.RegAlloc arch.RegCtx Ctx.CtxOff.AllocPtr)
+                            ]
+                    code
                 | "float_to_int" ->
                     // CVTTSD2SI: truncate double to int64
                     let loadVal = loadAtom ctx args.[0]
@@ -1830,6 +1866,10 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                     // Address of the static struct-scratch buffer.
                     freeAtoms ctx args
                     SA.Instr(X64.movImm64 Reg.RAX (uint64 (uint32 win32ScratchVA)))
+                | "win32_wndproc_thunk" ->
+                    // Address of the WndProc bridge (use as WNDCLASS.lpfnWndProc).
+                    freeAtoms ctx args
+                    SA.Instr(X64.movImm64 Reg.RAX (uint64 (uint32 win32WndProcThunkVA)))
                 | _ ->
                     freeAtoms ctx args
                     failwithf "Unknown compiler intrinsic '%s'" builtinName

@@ -612,7 +612,7 @@ module Win32 =
     /// shared with the userPrelude W32_* constants in Main.fs — keep in sync.
     let importGroups = [
         "kernel32.dll", [| "ExitProcess"; "VirtualAlloc"; "GetStdHandle"; "WriteFile"; "Sleep"; "GetModuleHandleA" |]
-        "user32.dll",   [| "MessageBoxA"; "RegisterClassA"; "CreateWindowExA"; "DefWindowProcA"; "ShowWindow"; "UpdateWindow"; "GetDC"; "ReleaseDC"; "PeekMessageA"; "TranslateMessage"; "DispatchMessageA"; "FillRect"; "InvalidateRect"; "GetMessageA"; "PostQuitMessage"; "IsWindow"; "LoadCursorA"; "GetAsyncKeyState" |]
+        "user32.dll",   [| "MessageBoxA"; "RegisterClassA"; "CreateWindowExA"; "DefWindowProcA"; "ShowWindow"; "UpdateWindow"; "GetDC"; "ReleaseDC"; "PeekMessageA"; "TranslateMessage"; "DispatchMessageA"; "FillRect"; "InvalidateRect"; "GetMessageA"; "PostQuitMessage"; "IsWindow"; "LoadCursorA"; "GetAsyncKeyState"; "BeginPaint"; "EndPaint"; "SetTimer"; "KillTimer"; "GetClientRect" |]
         "gdi32.dll",    [| "CreateSolidBrush"; "Rectangle"; "TextOutA"; "SetTextColor"; "SetBkColor"; "SetBkMode"; "SelectObject"; "DeleteObject"; "GetStockObject" |]
     ]
     let imports = importGroups |> List.collect (fun (_, fns) -> List.ofArray fns) |> List.toArray
@@ -677,6 +677,45 @@ module Win32 =
     let genGcAbort (exitProcessSlotVA: int64) : byte[] =
         Array.concat [ pushImm8 0xFF; callAbs exitProcessSlotVA; [| 0xC3uy |] ]
 
+    /// Scratch offset holding the WndProc closure pointer (set by the program
+    /// before CreateWindowExA).
+    let wndProcSlot = 296
+
+    /// WndProc bridge. Windows calls this stdcall:
+    ///   LRESULT WndProc(HWND, UINT msg, WPARAM, LPARAM)   (callee cleans, ret 16)
+    /// It loads a *closure* pointer from a fixed scratch slot and invokes it in
+    /// our closure ABI: (env, hwnd, msg, wparam, lparam) with env first. A
+    /// closure is used (not a top-level function) because closures have a stable
+    /// env-first parameter shape, whereas a top-level function's hidden captured
+    /// params are unpredictable. ESI=context; EBX/ESI/EDI/EBP are preserved for
+    /// the Windows caller.
+    let genWndProcThunk (ctxVA: int64) (wndProcSlotVA: int64) : byte[] =
+        use ms = new MemoryStream()
+        let w (b: byte[]) = ms.Write(b, 0, b.Length)
+        let pushMem (disp: byte) = w [| 0xFFuy; 0x75uy; disp |]   // push dword [ebp+disp]
+        w (X64.push Reg.RBP)
+        w (X64.movRegReg Reg.RBP Reg.RSP)
+        w (X64.push Reg.RBX)
+        w (X64.push Reg.RSI)
+        w (X64.push Reg.RDI)
+        w (X64.movImm64 Reg.RSI (uint64 (uint32 ctxVA)))   // mov esi, ctxVA
+        w (movabsLoadRax wndProcSlotVA)                    // mov eax, [slot] = closure
+        // push closure-call args: lparam, wparam, msg, hwnd, env(closure)
+        pushMem 0x14uy   // lparam
+        pushMem 0x10uy   // wparam
+        pushMem 0x0Cuy   // msg
+        pushMem 0x08uy   // hwnd
+        w (X64.push Reg.RAX)                               // env (closure) — first param
+        w (movRegMemDisp32 Reg.RAX Reg.RAX 8)              // EAX = funcPtr (= [closure+8])
+        w (callReg Reg.RAX)
+        w (X64.addImm32 Reg.RSP 20)
+        w (X64.pop Reg.RDI)
+        w (X64.pop Reg.RSI)
+        w (X64.pop Reg.RBX)
+        w (X64.pop Reg.RBP)
+        w [| 0xC2uy; 0x10uy; 0x00uy |]   // ret 16
+        ms.ToArray()
+
     /// Entry stub: allocate heap, init context heap fields, get stdout handle,
     /// call main(ctxVA), ExitProcess(result).
     let genStub (mainVA: int64) (ctxVA: int64) (hStdOutVA: int64)
@@ -720,11 +759,12 @@ module Win32 =
     let stubSize = (genStub 0L 0L 0L (fun _ -> 0L) 0L).Length
     let putcSize = (genPutc 0L 0L).Length
     let gcAbortSize = (genGcAbort 0L).Length
-    let helpersSize = putcSize + gcAbortSize
+    let thunkSize = (genWndProcThunk 0L 0L).Length
+    let helpersSize = putcSize + gcAbortSize + thunkSize
 
     /// Resolved byte offsets (within .text) and derived VAs for one program.
     type Layout = {
-        StubOff: int; PutcOff: int; GcAbortOff: int; CodeOff: int
+        StubOff: int; PutcOff: int; GcAbortOff: int; ThunkOff: int; CodeOff: int
         StrBlobOff: int; FuncTableOff: int; BuiltinTableOff: int
         CtxOff: int; HStdOutOff: int; ScratchOff: int
         ImportDirOff: int; IltOff: int; IatOff: int
@@ -739,7 +779,8 @@ module Win32 =
         let stubOff = 0
         let putcOff = stubOff + stubSize
         let gcAbortOff = putcOff + putcSize
-        let codeOff = gcAbortOff + gcAbortSize
+        let thunkOff = gcAbortOff + gcAbortSize
+        let codeOff = thunkOff + thunkSize
         let strBlobOff = align 8 (codeOff + codeLen)
         let funcTableOff = align 8 (strBlobOff + blobLen)
         let builtinTableOff = funcTableOff + numFuncs * 8
@@ -759,7 +800,7 @@ module Win32 =
             importGroups |> List.map (fun (dll, _) -> let r = o in o <- o + dll.Length + 1; r)
             |> List.toArray
         let textSize = dllNamesStart + (importGroups |> List.sumBy (fun (dll, _) -> dll.Length + 1))
-        { StubOff = stubOff; PutcOff = putcOff; GcAbortOff = gcAbortOff; CodeOff = codeOff
+        { StubOff = stubOff; PutcOff = putcOff; GcAbortOff = gcAbortOff; ThunkOff = thunkOff; CodeOff = codeOff
           StrBlobOff = strBlobOff; FuncTableOff = funcTableOff; BuiltinTableOff = builtinTableOff
           CtxOff = ctxOff; HStdOutOff = hStdOutOff; ScratchOff = scratchOff
           ImportDirOff = importDirOff; IltOff = iltOff; IatOff = iatOff
@@ -769,6 +810,7 @@ module Win32 =
     /// Absolute VA of import g's IAT slot (where the loader writes its address).
     let iatSlotVA (lay: Layout) (g: int) = vaOfOff (lay.IatOff + thunkIndex.[g] * 4)
     let scratchVA (lay: Layout) = vaOfOff lay.ScratchOff
+    let wndProcThunkVA (lay: Layout) = vaOfOff lay.ThunkOff
 
     /// VA of the string blob given the compiled code length (8-aligned).
     let strBlobVA (codeLen: int) : int64 =
@@ -804,6 +846,10 @@ let buildWin32PE (code: byte[]) (stringBlob: byte[]) (funcTable: (string * int) 
     put lay.StubOff (Win32.genStub mainVA ctxVA hStdOutVA iatSlotVA stubStartVA)
     put lay.PutcOff (Win32.genPutc hStdOutVA (iatSlotVA Win32.idxWriteFile))
     put lay.GcAbortOff (Win32.genGcAbort (iatSlotVA Win32.idxExitProcess))
+    // WndProc bridge → calls the closure whose pointer the program stores in
+    // the fixed scratch slot before creating its window.
+    let wndProcSlotVA = vaOf (lay.ScratchOff + Win32.wndProcSlot)
+    put lay.ThunkOff (Win32.genWndProcThunk ctxVA wndProcSlotVA)
     put lay.CodeOff code
     put lay.StrBlobOff stringBlob
 
