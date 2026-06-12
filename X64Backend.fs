@@ -48,4 +48,20 @@ let x64Backend =
 
         member _.JccRel32Size = 6   // 0F 8x + 4 byte offset
         member _.JmpRel32Size = 5   // E9 + 4 byte offset
+
+        member _.EncodeJccRel8(cond: Cond) (offset: int8) =
+            let cc =
+                match cond with
+                | CZero _ | CEqual _ -> 0x74uy       // JE/JZ
+                | CNotZero _ | CNotEqual _ -> 0x75uy  // JNE/JNZ
+                | CLess _ -> 0x7Cuy                   // JL
+                | CGreater _ -> 0x7Fuy                // JG
+                | CBelow _ -> 0x72uy                  // JB
+            [| cc; byte offset |]
+
+        member _.EncodeJmpRel8(offset: int8) =
+            [| 0xEBuy; byte offset |]
+
+        member _.JccRel8Size = 2
+        member _.JmpRel8Size = 2
     }

@@ -15,9 +15,21 @@ module Reg =
     let inline low3 (r: Reg) = (int r) &&& 0x7
     let inline rexBit (r: Reg) = if int r >= 8 then 1 else 0
 
+/// Target architecture: true = x86-64, false = x86 (32-bit protected mode).
+/// On x86 the same opcodes without a REX prefix are the 32-bit forms, so
+/// encoders consult this flag instead of having a parallel codec.
+let mutable arch64 = true
+
 /// REX prefix builder
 let inline rex w r x b =
     byte (0x40 ||| (w <<< 3) ||| (r <<< 2) ||| (x <<< 1) ||| b)
+
+/// REX.W prefix as bytes: [| 0x48|bits |] on x64, empty on x86 where the
+/// unprefixed opcode is already the full-width (32-bit) form.
+let rexW r x b : byte[] =
+    if arch64 then [| rex 1 r x b |]
+    elif (r ||| x ||| b) <> 0 then failwith "x86: R8-R15 not available"
+    else [||]
 
 /// ModR/M byte builder
 let inline modrm md reg rm =
@@ -25,28 +37,29 @@ let inline modrm md reg rm =
 
 /// x64 instruction encodings
 module X64 =
-    /// MOV r64, imm64 (movabs)
+    /// MOV r64, imm64 (movabs). On x86: MOV r32, imm32 (immediate truncated).
     let movImm64 (dst: Reg) (imm: uint64) =
-        let arr = Array.zeroCreate 10
-        arr.[0] <- rex 1 0 0 (Reg.rexBit dst)
-        arr.[1] <- byte (0xB8 + Reg.low3 dst)
-        arr.[2] <- byte imm
-        arr.[3] <- byte (imm >>> 8)
-        arr.[4] <- byte (imm >>> 16)
-        arr.[5] <- byte (imm >>> 24)
-        arr.[6] <- byte (imm >>> 32)
-        arr.[7] <- byte (imm >>> 40)
-        arr.[8] <- byte (imm >>> 48)
-        arr.[9] <- byte (imm >>> 56)
-        arr
+        if arch64 then
+            let arr = Array.zeroCreate 10
+            arr.[0] <- rex 1 0 0 (Reg.rexBit dst)
+            arr.[1] <- byte (0xB8 + Reg.low3 dst)
+            arr.[2] <- byte imm
+            arr.[3] <- byte (imm >>> 8)
+            arr.[4] <- byte (imm >>> 16)
+            arr.[5] <- byte (imm >>> 24)
+            arr.[6] <- byte (imm >>> 32)
+            arr.[7] <- byte (imm >>> 40)
+            arr.[8] <- byte (imm >>> 48)
+            arr.[9] <- byte (imm >>> 56)
+            arr
+        else
+            [| byte (0xB8 + Reg.low3 dst)
+               byte imm; byte (imm >>> 8); byte (imm >>> 16); byte (imm >>> 24) |]
 
     /// MOV r64, r64
     let movRegReg (dst: Reg) (src: Reg) =
-        let arr = Array.zeroCreate 3
-        arr.[0] <- rex 1 (Reg.rexBit src) 0 (Reg.rexBit dst)
-        arr.[1] <- 0x89uy
-        arr.[2] <- modrm 0b11 (Reg.low3 src) (Reg.low3 dst)
-        arr
+        Array.append (rexW (Reg.rexBit src) 0 (Reg.rexBit dst))
+                     [| 0x89uy; modrm 0b11 (Reg.low3 src) (Reg.low3 dst) |]
 
     /// MOV r32, imm32 (zero-extends to r64)
     let movImm32 (dst: Reg) (imm: uint32) =
@@ -59,7 +72,7 @@ module X64 =
     /// ADD r64, r64
     let addRegReg (dst: Reg) (src: Reg) =
         bytes (fun b ->
-            b.WriteByte(rex 1 (Reg.rexBit src) 0 (Reg.rexBit dst))
+            b.WriteBytes(rexW (Reg.rexBit src) 0 (Reg.rexBit dst))
             b.WriteByte(0x01uy)
             b.WriteByte(modrm 0b11 (Reg.low3 src) (Reg.low3 dst)))
 
@@ -84,7 +97,7 @@ module X64 =
     /// SUB r64, imm32
     let subImm32 (dst: Reg) (imm: int32) =
         bytes (fun b ->
-            b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
+            b.WriteBytes(rexW 0 0 (Reg.rexBit dst))
             b.WriteByte(0x81uy)
             b.WriteByte(modrm 0b11 5 (Reg.low3 dst))
             b.WriteInt32LE(imm))
@@ -92,7 +105,7 @@ module X64 =
     /// ADD r64, imm32
     let addImm32 (dst: Reg) (imm: int32) =
         bytes (fun b ->
-            b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
+            b.WriteBytes(rexW 0 0 (Reg.rexBit dst))
             b.WriteByte(0x81uy)
             b.WriteByte(modrm 0b11 0 (Reg.low3 dst))
             b.WriteInt32LE(imm))
@@ -100,7 +113,7 @@ module X64 =
     /// XOR r64, r64 (useful for zeroing)
     let xorRegReg (dst: Reg) (src: Reg) =
         bytes (fun b ->
-            b.WriteByte(rex 1 (Reg.rexBit src) 0 (Reg.rexBit dst))
+            b.WriteBytes(rexW (Reg.rexBit src) 0 (Reg.rexBit dst))
             b.WriteByte(0x31uy)
             b.WriteByte(modrm 0b11 (Reg.low3 src) (Reg.low3 dst)))
 
@@ -148,14 +161,14 @@ module X64 =
     /// CMP r64, r64
     let cmpRegReg (a: Reg) (b: Reg) =
         bytes (fun bb ->
-            bb.WriteByte(rex 1 (Reg.rexBit b) 0 (Reg.rexBit a))
+            bb.WriteBytes(rexW (Reg.rexBit b) 0 (Reg.rexBit a))
             bb.WriteByte(0x39uy)
             bb.WriteByte(modrm 0b11 (Reg.low3 b) (Reg.low3 a)))
 
     /// TEST r64, r64
     let testRegReg (a: Reg) (b: Reg) =
         bytes (fun bb ->
-            bb.WriteByte(rex 1 (Reg.rexBit b) 0 (Reg.rexBit a))
+            bb.WriteBytes(rexW (Reg.rexBit b) 0 (Reg.rexBit a))
             bb.WriteByte(0x85uy)
             bb.WriteByte(modrm 0b11 (Reg.low3 b) (Reg.low3 a)))
 
@@ -183,7 +196,7 @@ module X64 =
     /// IMUL r64, r64
     let imulRegReg (dst: Reg) (src: Reg) =
         bytes (fun b ->
-            b.WriteByte(rex 1 (Reg.rexBit dst) 0 (Reg.rexBit src))
+            b.WriteBytes(rexW (Reg.rexBit dst) 0 (Reg.rexBit src))
             b.WriteByte(0x0Fuy)
             b.WriteByte(0xAFuy)
             b.WriteByte(modrm 0b11 (Reg.low3 dst) (Reg.low3 src)))
@@ -197,7 +210,7 @@ module X64 =
     /// SHR r64, imm8 (shift right by immediate)
     let shrImm (dst: Reg) (imm: int) =
         bytes (fun b ->
-            b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
+            b.WriteBytes(rexW 0 0 (Reg.rexBit dst))
             b.WriteByte(0xC1uy)
             b.WriteByte(modrm 0b11 5 (Reg.low3 dst))
             b.WriteByte(byte imm))
@@ -205,7 +218,7 @@ module X64 =
     /// SHL r64, imm8 (shift left by immediate)
     let shlImm (dst: Reg) (imm: int) =
         bytes (fun b ->
-            b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
+            b.WriteBytes(rexW 0 0 (Reg.rexBit dst))
             b.WriteByte(0xC1uy)
             b.WriteByte(modrm 0b11 4 (Reg.low3 dst))
             b.WriteByte(byte imm))
@@ -213,7 +226,7 @@ module X64 =
     /// OR r64, imm32
     let orImm32 (dst: Reg) (imm: int32) =
         bytes (fun b ->
-            b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
+            b.WriteBytes(rexW 0 0 (Reg.rexBit dst))
             b.WriteByte(0x81uy)
             b.WriteByte(modrm 0b11 1 (Reg.low3 dst))
             b.WriteInt32LE(imm))
@@ -221,7 +234,7 @@ module X64 =
     /// CMP r64, imm32
     let cmpImm32 (dst: Reg) (imm: int32) =
         bytes (fun b ->
-            b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
+            b.WriteBytes(rexW 0 0 (Reg.rexBit dst))
             b.WriteByte(0x81uy)
             b.WriteByte(modrm 0b11 7 (Reg.low3 dst))
             b.WriteInt32LE(imm))
@@ -229,7 +242,7 @@ module X64 =
     /// CMOVE r64, r64 (conditional move if equal/zero)
     let cmove (dst: Reg) (src: Reg) =
         bytes (fun b ->
-            b.WriteByte(rex 1 (Reg.rexBit dst) 0 (Reg.rexBit src))
+            b.WriteBytes(rexW (Reg.rexBit dst) 0 (Reg.rexBit src))
             b.WriteByte(0x0Fuy)
             b.WriteByte(0x44uy)
             b.WriteByte(modrm 0b11 (Reg.low3 dst) (Reg.low3 src)))
@@ -237,7 +250,7 @@ module X64 =
     /// CMOVNE r64, r64 (conditional move if not equal/not zero)
     let cmovne (dst: Reg) (src: Reg) =
         bytes (fun b ->
-            b.WriteByte(rex 1 (Reg.rexBit dst) 0 (Reg.rexBit src))
+            b.WriteBytes(rexW (Reg.rexBit dst) 0 (Reg.rexBit src))
             b.WriteByte(0x0Fuy)
             b.WriteByte(0x45uy)
             b.WriteByte(modrm 0b11 (Reg.low3 dst) (Reg.low3 src)))
@@ -245,7 +258,7 @@ module X64 =
     /// CMOVL r64, r64 (conditional move if less, signed)
     let cmovl (dst: Reg) (src: Reg) =
         bytes (fun b ->
-            b.WriteByte(rex 1 (Reg.rexBit dst) 0 (Reg.rexBit src))
+            b.WriteBytes(rexW (Reg.rexBit dst) 0 (Reg.rexBit src))
             b.WriteByte(0x0Fuy)
             b.WriteByte(0x4Cuy)
             b.WriteByte(modrm 0b11 (Reg.low3 dst) (Reg.low3 src)))
@@ -253,7 +266,7 @@ module X64 =
     /// CMOVGE r64, r64 (conditional move if greater or equal, signed)
     let cmovge (dst: Reg) (src: Reg) =
         bytes (fun b ->
-            b.WriteByte(rex 1 (Reg.rexBit dst) 0 (Reg.rexBit src))
+            b.WriteBytes(rexW (Reg.rexBit dst) 0 (Reg.rexBit src))
             b.WriteByte(0x0Fuy)
             b.WriteByte(0x4Duy)
             b.WriteByte(modrm 0b11 (Reg.low3 dst) (Reg.low3 src)))

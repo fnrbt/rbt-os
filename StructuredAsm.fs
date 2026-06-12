@@ -37,6 +37,46 @@ let rec seqList (stmts: S list) : S =
             | rest' -> Seq(s, rest')
 
 // ============================================================================
+// Combinators - high-level control flow
+// ============================================================================
+
+let private labelCounter = ref 0
+let private genLabel prefix =
+    labelCounter.Value <- labelCounter.Value + 1
+    sprintf "__%s_%d" prefix labelCounter.Value
+
+/// If-then-else
+let If (cond: Cond) (thn: S) (els: S) : S =
+    let tL = genLabel "then"
+    let fL = genLabel "else"
+    let dL = genLabel "done"
+    Seq(Br(cond, tL, fL),
+        LabelBlock [(tL, seqList [thn; Goto dL]); (fL, seqList [els; Goto dL]); (dL, Nil)])
+
+/// If-then (no else)
+let When (cond: Cond) (body: S) : S =
+    let tL = genLabel "when"
+    let dL = genLabel "wend"
+    Seq(Br(cond, tL, dL), LabelBlock [(tL, seqList [body; Goto dL]); (dL, Nil)])
+
+/// While loop (test at top)
+let While (cond: Cond) (body: S) : S =
+    let lL = genLabel "loop"
+    let bL = genLabel "body"
+    let eL = genLabel "exit"
+    LabelBlock [(lL, Br(cond, bL, eL)); (bL, seqList [body; Goto lL]); (eL, Nil)]
+
+/// Do-while loop (test at bottom)
+let DoWhile (body: S) (cond: Cond) : S =
+    let tL = genLabel "do"
+    let eL = genLabel "dend"
+    LabelBlock [(tL, seqList [body; Br(cond, tL, eL)]); (eL, Nil)]
+
+/// Unroll: call f(0), f(1), ..., f(n-1) sequentially
+let Unroll (n: int) (f: int -> S) : S =
+    List.init n f |> seqList
+
+// ============================================================================
 // CFG IR - Control flow graph
 // ============================================================================
 
@@ -380,19 +420,109 @@ let private blockPlacement (func: CFunc) : BlockOrder =
 
     { Order = orderArr; FallsThrough = fallsThrough }
 
-/// P3: Jump relaxation (rel8 vs rel32)
+/// P3: Jump relaxation (rel8 vs rel32) — iterative fixpoint
 type private JumpSize = Short | Near
 
-let private jumpRelaxation (func: CFunc) (ordering: BlockOrder) : Map<int, JumpSize> =
-    let jumpSizes = Dictionary<int, JumpSize>()
+let private jumpRelaxation (backend: IBackend) (func: CFunc) (ordering: BlockOrder) : Dictionary<int, JumpSize> * Dictionary<int, JumpSize> =
+    let primary = Dictionary<int, JumpSize>()    // CJmp or CJcc-conditional
+    let secondary = Dictionary<int, JumpSize>()  // CJcc false-branch Jmp
+
+    // Initialize all as Short
     for i = 0 to ordering.Order.Length - 1 do
-        let blockIdx = ordering.Order.[i]
-        match func.Blocks.[blockIdx].Term with
-        | Some (CJmp _) -> jumpSizes.[blockIdx] <- Near
-        | Some (CJcc _) -> jumpSizes.[blockIdx] <- Near
+        let idx = ordering.Order.[i]
+        match func.Blocks.[idx].Term with
+        | Some (CJmp _) ->
+            if not ordering.FallsThrough.[i] then
+                primary.[idx] <- Short
+        | Some (CJcc _) ->
+            primary.[idx] <- Short
+            if not ordering.FallsThrough.[i] then
+                secondary.[idx] <- Short
         | _ -> ()
 
-    jumpSizes |> Seq.map (fun kvp -> kvp.Key, kvp.Value) |> Map.ofSeq
+    // Compute per-block instruction sizes (excluding terminator)
+    let instrSize = Array.create func.Blocks.Length 0
+    for i = 0 to ordering.Order.Length - 1 do
+        let idx = ordering.Order.[i]
+        let mutable sz = 0
+        for instr in func.Blocks.[idx].Insns do
+            sz <- sz + match instr with
+                       | CRaw bytes -> bytes.Length
+                       | CCallSym _ -> 1
+                       | CCallLabel _ -> 5
+                       | CCallAddr _ -> if arch64 then 12 else 7    // mov+call imm64 vs imm32
+                       | CLeaLabel _ -> if arch64 then 7 else 6     // REX dropped on x86
+        instrSize.[idx] <- sz
+
+    let mutable changed = true
+    let mutable iters = 0
+    while changed && iters < 100 do
+        changed <- false
+        iters <- iters + 1
+
+        // Compute block offsets with current sizes
+        let offsets = Array.create func.Blocks.Length 0
+        let mutable pos = 0
+        for i = 0 to ordering.Order.Length - 1 do
+            let idx = ordering.Order.[i]
+            offsets.[idx] <- pos
+            pos <- pos + instrSize.[idx]
+            match func.Blocks.[idx].Term with
+            | Some CRet -> pos <- pos + 1
+            | Some (CJmp _) ->
+                match primary.TryGetValue(idx) with
+                | true, Short -> pos <- pos + backend.JmpRel8Size
+                | true, Near -> pos <- pos + backend.JmpRel32Size
+                | _ -> ()
+            | Some (CJcc(cond, _, _)) ->
+                pos <- pos + (backend.EncodeCondTest cond).Length
+                match primary.TryGetValue(idx) with
+                | true, Short -> pos <- pos + backend.JccRel8Size
+                | true, Near -> pos <- pos + backend.JccRel32Size
+                | _ -> ()
+                match secondary.TryGetValue(idx) with
+                | true, Short -> pos <- pos + backend.JmpRel8Size
+                | true, Near -> pos <- pos + backend.JmpRel32Size
+                | _ -> ()
+            | None -> ()
+
+        // Check displacements, upgrade Short→Near if needed
+        for i = 0 to ordering.Order.Length - 1 do
+            let idx = ordering.Order.[i]
+            match func.Blocks.[idx].Term with
+            | Some (CJmp tgt) ->
+                match primary.TryGetValue(idx) with
+                | true, Short ->
+                    let jumpEnd = offsets.[idx] + instrSize.[idx] + backend.JmpRel8Size
+                    let disp = offsets.[tgt] - jumpEnd
+                    if disp < -128 || disp > 127 then
+                        primary.[idx] <- Near
+                        changed <- true
+                | _ -> ()
+            | Some (CJcc(cond, t, f)) ->
+                let condLen = (backend.EncodeCondTest cond).Length
+                match primary.TryGetValue(idx) with
+                | true, Short ->
+                    let jccEnd = offsets.[idx] + instrSize.[idx] + condLen + backend.JccRel8Size
+                    let disp = offsets.[t] - jccEnd
+                    if disp < -128 || disp > 127 then
+                        primary.[idx] <- Near
+                        changed <- true
+                | _ -> ()
+                match secondary.TryGetValue(idx) with
+                | true, Short ->
+                    let primSz = match primary.TryGetValue(idx) with
+                                 | true, Short -> backend.JccRel8Size
+                                 | _ -> backend.JccRel32Size
+                    let jmpEnd = offsets.[idx] + instrSize.[idx] + condLen + primSz + backend.JmpRel8Size
+                    let disp = offsets.[f] - jmpEnd
+                    if disp < -128 || disp > 127 then
+                        secondary.[idx] <- Near
+                        changed <- true
+                | _ -> ()
+            | _ -> ()
+
+    (primary, secondary)
 
 // ============================================================================
 // Emitter - CFG → bytes using backend encoder
@@ -420,16 +550,21 @@ type AddrPatch = {
     Target: int64
 }
 
-let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch list * Map<string, int> =
+/// Full emit: also returns positions (within this function's code) of LEA
+/// disp32 fields that were patched function-relative but must be converted to
+/// ABSOLUTE virtual addresses by the image builder (x86 only — no RIP-relative
+/// addressing). The builder adds (VA of the byte after the field) to each.
+let emitFull (backend: IBackend) (func: CFunc) : byte[] * AddrPatch list * Map<string, int> * int list =
     runBranchFolding func
     let ordering = blockPlacement func
-    let jumpSizes = jumpRelaxation func ordering
+    let (primarySizes, secondarySizes) = jumpRelaxation backend func ordering
 
     let code = ResizeArray<byte>()
     let blockOffsets = Array.create func.Blocks.Length -1
     let jumpPatches = ResizeArray<JumpPatch>()
     let callPatches = ResizeArray<CallPatch>()
     let addrPatches = ResizeArray<AddrCallPatch>()
+    let leaAbsPositions = ResizeArray<int>()
 
     for i = 0 to ordering.Order.Length - 1 do
         let idx = ordering.Order.[i]
@@ -447,35 +582,30 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
                 callPatches.Add({ Pos = patchPos; TargetBlock = blockIdx })
                 code.AddRange([| 0uy; 0uy; 0uy; 0uy |])
             | CCallAddr addr ->
-                code.Add(0x48uy)
-                code.Add(0xB8uy)
-                let addrBytes = System.BitConverter.GetBytes(addr)
-                code.AddRange(addrBytes)
+                if arch64 then
+                    code.Add(0x48uy)
+                    code.Add(0xB8uy)
+                    let addrBytes = System.BitConverter.GetBytes(addr)
+                    code.AddRange(addrBytes)
+                else
+                    code.Add(0xB8uy)
+                    code.AddRange(System.BitConverter.GetBytes(int32 addr))
                 code.Add(0xFFuy)
                 code.Add(0xD0uy)
             | CLeaLabel(reg, blockIdx) ->
-                let (rexByte, regBits) =
-                    match reg with
-                    | Reg.RAX -> (0x48uy, 0uy)
-                    | Reg.RCX -> (0x48uy, 1uy)
-                    | Reg.RDX -> (0x48uy, 2uy)
-                    | Reg.RBX -> (0x48uy, 3uy)
-                    | Reg.RSP -> (0x48uy, 4uy)
-                    | Reg.RBP -> (0x48uy, 5uy)
-                    | Reg.RSI -> (0x48uy, 6uy)
-                    | Reg.RDI -> (0x48uy, 7uy)
-                    | Reg.R8 -> (0x4Cuy, 0uy)
-                    | Reg.R9 -> (0x4Cuy, 1uy)
-                    | Reg.R10 -> (0x4Cuy, 2uy)
-                    | Reg.R11 -> (0x4Cuy, 3uy)
-                    | Reg.R12 -> (0x4Cuy, 4uy)
-                    | Reg.R13 -> (0x4Cuy, 5uy)
-                    | Reg.R14 -> (0x4Cuy, 6uy)
-                    | Reg.R15 -> (0x4Cuy, 7uy)
+                let regBits = byte ((int reg) &&& 0x7)
                 let modRM = (regBits <<< 3) ||| 0b101uy
-                code.Add(rexByte)
-                code.Add(0x8Duy)
-                code.Add(modRM)
+                if arch64 then
+                    code.Add(if int reg >= 8 then 0x4Cuy else 0x48uy)
+                    code.Add(0x8Duy)
+                    code.Add(modRM)
+                else
+                    // x86: LEA r32, [disp32] — absolute address. Patched
+                    // function-relative here; image builder converts to VA.
+                    if int reg >= 8 then failwith "x86: R8-R15 not available"
+                    code.Add(0x8Duy)
+                    code.Add(modRM)
+                    leaAbsPositions.Add(code.Count)
                 let patchPos = code.Count
                 callPatches.Add({ Pos = patchPos; TargetBlock = blockIdx })
                 code.AddRange([| 0uy; 0uy; 0uy; 0uy |])
@@ -491,23 +621,41 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
             if ordering.FallsThrough.[i] && Some tgt = nextBlock then
                 ()
             else
-                let patchPos = code.Count + 1
-                jumpPatches.Add({ Pos = patchPos; Target = tgt; IsRel32 = true })
-                code.AddRange(backend.EncodeJmpRel32 0)
+                match primarySizes.TryGetValue(idx) with
+                | true, Short ->
+                    let patchPos = code.Count + 1
+                    jumpPatches.Add({ Pos = patchPos; Target = tgt; IsRel32 = false })
+                    code.AddRange(backend.EncodeJmpRel8 0y)
+                | _ ->
+                    let patchPos = code.Count + 1
+                    jumpPatches.Add({ Pos = patchPos; Target = tgt; IsRel32 = true })
+                    code.AddRange(backend.EncodeJmpRel32 0)
 
         | Some (CJcc(cond, t, f)) ->
             let useFallThrough = ordering.FallsThrough.[i] && Some f = nextBlock
 
             code.AddRange(backend.EncodeCondTest cond)
 
-            let condPatchPos = code.Count + 2
-            jumpPatches.Add({ Pos = condPatchPos; Target = t; IsRel32 = true })
-            code.AddRange(backend.EncodeJccRel32 cond 0)
+            match primarySizes.TryGetValue(idx) with
+            | true, Short ->
+                let patchPos = code.Count + 1
+                jumpPatches.Add({ Pos = patchPos; Target = t; IsRel32 = false })
+                code.AddRange(backend.EncodeJccRel8 cond 0y)
+            | _ ->
+                let patchPos = code.Count + 2
+                jumpPatches.Add({ Pos = patchPos; Target = t; IsRel32 = true })
+                code.AddRange(backend.EncodeJccRel32 cond 0)
 
             if not useFallThrough then
-                let uncondPatchPos = code.Count + 1
-                jumpPatches.Add({ Pos = uncondPatchPos; Target = f; IsRel32 = true })
-                code.AddRange(backend.EncodeJmpRel32 0)
+                match secondarySizes.TryGetValue(idx) with
+                | true, Short ->
+                    let patchPos = code.Count + 1
+                    jumpPatches.Add({ Pos = patchPos; Target = f; IsRel32 = false })
+                    code.AddRange(backend.EncodeJmpRel8 0y)
+                | _ ->
+                    let patchPos = code.Count + 1
+                    jumpPatches.Add({ Pos = patchPos; Target = f; IsRel32 = true })
+                    code.AddRange(backend.EncodeJmpRel32 0)
 
         | None ->
             failwithf "Reachable block %d has no terminator" idx
@@ -542,7 +690,11 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
     let labelOffsets =
         func.LabelMap
         |> Map.map (fun _ blockIdx -> blockOffsets.[blockIdx])
-    (code.ToArray(), resultPatches, labelOffsets)
+    (code.ToArray(), resultPatches, labelOffsets, List.ofSeq leaAbsPositions)
+
+let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch list * Map<string, int> =
+    let (code, patches, labels, _) = emitFull backend func
+    (code, patches, labels)
 
 let emit (backend: IBackend) (func: CFunc) : byte[] =
     let (code, _, _) = emitWithAddrPatches backend func
@@ -563,3 +715,11 @@ let compileWithPatches (backend: IBackend) (funcName: string) (body: S) : byte[]
 let compile (backend: IBackend) (funcName: string) (body: S) : byte[] =
     let cfg = lowerToCfg funcName Map.empty body
     emit backend cfg
+
+/// Compile a single function, also returning LEA-absolute patch positions
+/// (offsets into the returned code where a disp32 must be converted to an
+/// absolute VA by the image builder — x86 only, empty on x64).
+let compileFullInfo (backend: IBackend) (funcName: string) (body: S) : byte[] * int list =
+    let cfg = lowerToCfg funcName Map.empty body
+    let (code, _, _, leaAbs) = emitFull backend cfg
+    (code, leaAbs)

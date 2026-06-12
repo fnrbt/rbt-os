@@ -50,6 +50,14 @@ type private LowerState() =
     member _.SetVar(name: string, r: Low.VReg) =
         vars.[name] <- r
 
+    member _.SnapshotVars() =
+        System.Collections.Generic.Dictionary<string, Low.VReg>(vars)
+
+    member _.RestoreVars(snapshot: System.Collections.Generic.Dictionary<string, Low.VReg>) =
+        vars.Clear()
+        for kvp in snapshot do
+            vars.[kvp.Key] <- kvp.Value
+
     member _.PushLoop(k, parms, vregs) = loopContStack <- (k, parms, vregs) :: loopContStack
     member _.PopLoop() = loopContStack <- loopContStack.Tail
     member _.FindLoop(name) = loopContStack |> List.tryFind (fun (k, _, _) -> k = name)
@@ -336,9 +344,11 @@ let rec private lowerWithCont (st: LowerState) (go: L.LExpr -> Low.Expr) (contNa
             current <- body
 
         | L.LIf(cond, thn, els) ->
-            result <- Some(Low.Case(atomOf st cond,
-                    lowerWithCont st go contName contParams contBody thn,
-                    lowerWithCont st go contName contParams contBody els))
+            let branchVars = st.SnapshotVars()
+            let lowThen = lowerWithCont st go contName contParams contBody thn
+            st.RestoreVars(branchVars)
+            let lowElse = lowerWithCont st go contName contParams contBody els
+            result <- Some(Low.Case(atomOf st cond, lowThen, lowElse))
 
         | L.LLetCont(k, kParams, kCbody, kBody) ->
             if trailingAppContTo k kBody && hasLoopBack k kCbody then
@@ -459,7 +469,11 @@ let rec private lower (st: LowerState) (root: L.LExpr) : Low.Expr =
             current <- body
 
         | L.LIf(cond, thn, els) ->
-            result <- Some(Low.Case(atomOf st cond, lower st thn, lower st els))
+            let branchVars = st.SnapshotVars()
+            let lowThen = lower st thn
+            st.RestoreVars(branchVars)
+            let lowElse = lower st els
+            result <- Some(Low.Case(atomOf st cond, lowThen, lowElse))
 
         | L.LHalt v ->
             result <- Some(Low.Return(atomOf st v))

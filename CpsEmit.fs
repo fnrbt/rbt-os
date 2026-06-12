@@ -358,8 +358,7 @@ let rec emitFromSTX (term: S.Term) : C.Expr =
                 C.LetTry(bodyCps, catchVar, catchContName,
                     C.Halt(C.VLit LIR.LUnit))))
     | S.TTry(body, None, Some _finallyBody) ->
-        // try/finally without catch: just run body for now (finally semantics TODO)
-        emitFromSTX body
+        failwith "try/finally is not supported by the CPS emitter yet"
     | S.TTry(body, None, None) ->
         emitFromSTX body
     | _ ->

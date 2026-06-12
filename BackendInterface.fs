@@ -36,3 +36,15 @@ type IBackend =
 
     /// Size of Jmp rel32 instruction (for patching)
     abstract member JmpRel32Size : int
+
+    /// Encode conditional jump with rel8 offset
+    abstract member EncodeJccRel8 : Cond -> int8 -> byte[]
+
+    /// Encode unconditional jump with rel8 offset
+    abstract member EncodeJmpRel8 : int8 -> byte[]
+
+    /// Size of Jcc rel8 instruction
+    abstract member JccRel8Size : int
+
+    /// Size of Jmp rel8 instruction
+    abstract member JmpRel8Size : int

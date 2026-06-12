@@ -137,6 +137,7 @@ let compileModule (backend: BI.IBackend) (runtimeFuncs: FuncInfo list) (linear: 
     builtinIds.["int_to_str"] <- 9
     builtinIds.["string_contains"] <- 10
     builtinIds.["string_substr"] <- 11
+    builtinIds.["win32_putc"] <- 12   // Win32 PE: slot filled with rt_putc helper
     let typeDescs = ObjectLayout.TypeDescTable()
     let sharedStringPool = System.Collections.Generic.Dictionary<string, nativeint>()
 

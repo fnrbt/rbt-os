@@ -118,8 +118,16 @@ let ptrRead16 (addr: int) : int = 0
 let ptrWrite16 (addr: int) (value: int) : unit = ()
 [<CompilerIntrinsic("ptr_read32")>]
 let ptrRead32 (addr: int) : int = 0
+[<CompilerIntrinsic("ptr_read32_off")>]
+let ptrRead32Off (baseAddr: int) (offset: int) : int = 0
+[<CompilerIntrinsic("ptr_read32_idx")>]
+let ptrRead32Idx (baseAddr: int) (offset: int) (index: int) (scale: int) : int = 0
 [<CompilerIntrinsic("ptr_write32")>]
 let ptrWrite32 (addr: int) (value: int) : unit = ()
+[<CompilerIntrinsic("ptr_write32_off")>]
+let ptrWrite32Off (baseAddr: int) (offset: int) (value: int) : unit = ()
+[<CompilerIntrinsic("ptr_write32_idx")>]
+let ptrWrite32Idx (baseAddr: int) (offset: int) (index: int) (scale: int) (value: int) : unit = ()
 [<CompilerIntrinsic("port_in8")>]
 let portIn8 (port: int) : int = 0
 [<CompilerIntrinsic("port_out8")>]
@@ -154,8 +162,16 @@ let reloadAllocPtr () : unit = ()
 let callClosure0 (closurePtr: int) : int = 0
 [<CompilerIntrinsic("cpu_rdtsc")>]
 let cpuRdtsc () : int = 0
+[<CompilerIntrinsic("cpu_read_rsp")>]
+let cpuReadRsp () : int = 0
 [<CompilerIntrinsic("cpu_lidt")>]
 let cpuLidt (addr: int) : unit = ()
+[<CompilerIntrinsic("cpu_lgdt")>]
+let cpuLgdt (addr: int) : unit = ()
+[<CompilerIntrinsic("cpu_ltr")>]
+let cpuLtr (selector: int) : unit = ()
+[<CompilerIntrinsic("cpu_swapgs")>]
+let cpuSwapgs () : unit = ()
 [<CompilerIntrinsic("process_switch")>]
 let processSwitch (saveArea: int) (loadArea: int) (newCtx: int) : unit = ()
 [<CompilerIntrinsic("ctx_self_addr")>]
@@ -166,6 +182,8 @@ let cpuReadCS () : int = 0
 let cpuXchg64 (addr: int) (value: int) : int = 0
 [<CompilerIntrinsic("cpu_read_cr3")>]
 let cpuReadCr3 () : int = 0
+[<CompilerIntrinsic("cpu_write_cr3")>]
+let cpuWriteCr3 (v: int) : unit = ()
 [<CompilerIntrinsic("cpu_read_cr0")>]
 let cpuReadCr0 () : int = 0
 [<CompilerIntrinsic("cpu_write_cr0")>]
@@ -670,6 +688,8 @@ let cleanerCount () : int = 0
 let cleanerCap () : int = 0
 [<CompilerIntrinsic("obj_addr")>]
 let objAddr (_x: 'a) : int = 0
+[<CompilerIntrinsic("win32_putc")>]
+let win32Putc (charCode: int) : unit = ()
 [<CompilerIntrinsic("ptr_read64")>]
 let ptrRead64 (addr: int) : int = 0
 [<CompilerIntrinsic("ptr_write64")>]
@@ -684,8 +704,16 @@ let ptrRead16 (addr: int) : int = 0
 let ptrWrite16 (addr: int) (value: int) : unit = ()
 [<CompilerIntrinsic("ptr_read32")>]
 let ptrRead32 (addr: int) : int = 0
+[<CompilerIntrinsic("ptr_read32_off")>]
+let ptrRead32Off (baseAddr: int) (offset: int) : int = 0
+[<CompilerIntrinsic("ptr_read32_idx")>]
+let ptrRead32Idx (baseAddr: int) (offset: int) (index: int) (scale: int) : int = 0
 [<CompilerIntrinsic("ptr_write32")>]
 let ptrWrite32 (addr: int) (value: int) : unit = ()
+[<CompilerIntrinsic("ptr_write32_off")>]
+let ptrWrite32Off (baseAddr: int) (offset: int) (value: int) : unit = ()
+[<CompilerIntrinsic("ptr_write32_idx")>]
+let ptrWrite32Idx (baseAddr: int) (offset: int) (index: int) (scale: int) (value: int) : unit = ()
 [<CompilerIntrinsic("port_in8")>]
 let portIn8 (port: int) : int = 0
 [<CompilerIntrinsic("port_out8")>]
@@ -710,8 +738,16 @@ let cpuPause () : unit = ()
 let cpuMfence () : unit = ()
 [<CompilerIntrinsic("cpu_rdtsc")>]
 let cpuRdtsc () : int = 0
+[<CompilerIntrinsic("cpu_read_rsp")>]
+let cpuReadRsp () : int = 0
 [<CompilerIntrinsic("cpu_lidt")>]
 let cpuLidt (addr: int) : unit = ()
+[<CompilerIntrinsic("cpu_lgdt")>]
+let cpuLgdt (addr: int) : unit = ()
+[<CompilerIntrinsic("cpu_ltr")>]
+let cpuLtr (selector: int) : unit = ()
+[<CompilerIntrinsic("cpu_swapgs")>]
+let cpuSwapgs () : unit = ()
 [<CompilerIntrinsic("process_switch")>]
 let processSwitch (saveArea: int) (loadArea: int) (newCtx: int) : unit = ()
 [<CompilerIntrinsic("ctx_self_addr")>]
@@ -730,6 +766,8 @@ let cpuReadCS () : int = 0
 let cpuXchg64 (addr: int) (value: int) : int = 0
 [<CompilerIntrinsic("cpu_read_cr3")>]
 let cpuReadCr3 () : int = 0
+[<CompilerIntrinsic("cpu_write_cr3")>]
+let cpuWriteCr3 (v: int) : unit = ()
 [<CompilerIntrinsic("cpu_read_cr0")>]
 let cpuReadCr0 () : int = 0
 [<CompilerIntrinsic("cpu_write_cr0")>]
@@ -1183,8 +1221,111 @@ let private emitPE (argv: string[]) =
 
         0
 
+let private emitWin32 (argv: string[]) =
+    // --emit-win32 <output.exe> <input1.fs> [input2.fs ...]
+    if argv.Length < 3 then
+        eprintfn "Usage: fsc --emit-win32 <output.exe> <input1.fs> [input2.fs ...]"
+        1
+    else
+    let outPath = argv.[1]
+    let sourceFiles = argv.[2..] |> Array.toList |> List.map Path.GetFullPath
+    let isMultiFile = sourceFiles.Length > 1 || sourceFiles |> List.forall (fun f -> f.EndsWith(".fs"))
+
+    let missing = sourceFiles |> List.filter (fun f -> not (File.Exists f))
+    if missing.Length > 0 then
+        for f in missing do eprintfn "Error: File not found: %s" f
+        1
+    else
+
+    let checker = FSharpChecker.Create(keepAssemblyContents=true)
+
+    let resultsOpt =
+        if isMultiFile then
+            checkProject checker sourceFiles
+        else
+            let filePath = sourceFiles.Head
+            let source = userPrelude + readSource filePath
+            let tmpUserPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(filePath))
+            File.WriteAllText(tmpUserPath, source)
+            let projOptions, _ =
+                checker.GetProjectOptionsFromScript(
+                    tmpUserPath, SourceText.ofString source,
+                    assumeDotNetFramework=false, useSdkRefs=true)
+                |> Async.RunSynchronously
+            let projOptions =
+                match findFSharpCore() with
+                | Some fscorePath ->
+                    let hasRef = projOptions.OtherOptions |> Array.exists (fun o -> o.Contains("FSharp.Core.dll"))
+                    if hasRef then projOptions
+                    else { projOptions with OtherOptions = Array.append projOptions.OtherOptions [| "-r:" + fscorePath |] }
+                | None -> projOptions
+            let results = checker.ParseAndCheckProject(projOptions) |> Async.RunSynchronously
+            let hasErrors = results.Diagnostics |> Array.exists (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
+            if hasErrors then
+                for d in results.Diagnostics do
+                    if d.Severity = FSharpDiagnosticSeverity.Error then eprintfn "%s" (d.ToString())
+                eprintfn "Compilation failed."
+                try File.Delete(tmpUserPath) with _ -> ()
+                None
+            else
+                try File.Delete(tmpUserPath) with _ -> ()
+                Some results
+
+    match resultsOpt with
+    | None -> 1
+    | Some results ->
+
+    // Switch the whole toolchain to 32-bit x86 codegen.
+    Fsc.Asm.Encoding.arch64 <- false
+    Fsc.CodeGen.arch <- Fsc.CodeGen.x86Cfg
+
+    let gen = NameGen()
+    // The bare-metal runtime (GC, cleaners, process switching) is x64-only and
+    // not needed for user-mode Win32. Compile the user program standalone.
+    let runtimeFuncs : Fsc.Compiler.FuncInfo list = []
+
+    if results.AssemblyContents.ImplementationFiles.IsEmpty then
+        eprintfn "No implementation files found."; 1
+    else
+        let linear =
+            if isMultiFile then lowerMultiFile gen results
+            else lowerThroughPipeline gen results.AssemblyContents.ImplementationFiles.Head
+
+        // Pass 1: compile with a placeholder string base to learn the code length.
+        Fsc.CodeGen.resetStringVirtual 0x40000000L
+        let pass1 = Fsc.Compiler.compileModule Fsc.Asm.X64Backend.x64Backend runtimeFuncs linear
+        let strBlobVA = Fsc.BootImage.Win32.strBlobVA pass1.Code.Length
+
+        // Pass 2: recompile with the real in-image string VAs (same code length).
+        Fsc.CodeGen.resetStringVirtual strBlobVA
+        let compiled = Fsc.Compiler.compileModule Fsc.Asm.X64Backend.x64Backend runtimeFuncs linear
+        eprintfn "Compiled %d bytes of x86 code (%d functions)" compiled.Code.Length compiled.FuncTable.Length
+
+        // Extract the string blob in VA order.
+        let blob =
+            let entries =
+                Fsc.CodeGen.stringVirtualMap
+                |> Seq.sortBy (fun kvp -> kvp.Key)
+                |> Seq.map (fun kvp ->
+                    let host = kvp.Value
+                    let header = System.Runtime.InteropServices.Marshal.ReadInt64(host)
+                    let size = Fsc.ObjectLayout.objectSize header
+                    let bytes : byte[] = Array.zeroCreate size
+                    System.Runtime.InteropServices.Marshal.Copy(host, bytes, 0, size)
+                    bytes)
+                |> Seq.toArray
+            Array.concat entries
+
+        let numBuiltins = Fsc.BootImage.Win32.putcBuiltinId + 1
+        let pe = Fsc.BootImage.buildWin32PE compiled.Code blob compiled.FuncTable numBuiltins
+        File.WriteAllBytes(outPath, pe)
+        eprintfn "Wrote %d byte Win32 PE32 to %s (strings=%d bytes)" pe.Length outPath blob.Length
+        0
+
 let mainImpl (argv: string[]) =
-    if argv.Length >= 1 && argv.[0] = "--emit-pe" then
+    if argv.Length >= 1 && argv.[0] = "--emit-win32" then
+        emitWin32 argv
+    elif argv.Length >= 1 && argv.[0] = "--emit-pe" then
         emitPE argv
     elif argv.Length >= 1 && argv.[0] = "--emit-uefi" then
         emitUefi argv

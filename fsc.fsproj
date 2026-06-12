@@ -30,6 +30,7 @@
     <Compile Include="X64Codec.fs" />
     <Compile Include="StructuredAsm.fs" />
     <Compile Include="X64Backend.fs" />
+    <Compile Include="Crypto.fs" />
     <Compile Include="ObjectLayout.fs" />
     <Compile Include="RtContext.fs" />
     <Compile Include="RtHeap.fs" />

@@ -6,6 +6,7 @@ open System
 open System.IO
 open Fsc.Asm.Encoding
 open Fsc.Asm.X64Codec
+module Ctx = Fsc.RtContext
 
 // ============================================================================
 // Binary writing helpers
@@ -56,6 +57,8 @@ let generateUefiStub (funcTable: (string * int) list) : byte[] =
     // Save MS ABI callee-saved registers
     w (X64.push Reg.RDI)
     w (X64.push Reg.RSI)
+    w (X64.push Reg.RBX)
+    w (X64.push Reg.R12)
     w (X64.push Reg.R13)
     w (X64.push Reg.R15)
 
@@ -95,11 +98,27 @@ let generateUefiStub (funcTable: (string * int) list) : byte[] =
         w (X64.movImm32 Reg.RAX (uint32 numFuncs))
         w (movMemDisp32Reg Reg.RSP (int32 ctxFuncCountOff) Reg.RAX)
 
-    // --- Query UEFI GOP and store at physical 0x1000 ---
-    // RDX = SystemTable (still intact after rep stosq which only clobbers RDI/RCX/RAX)
-
     // Save SystemTable into R13
     w (X64.movRegReg Reg.R13 Reg.RDX)
+    // Save ImageHandle for ExitBootServices.
+    w (X64.movRegReg Reg.R12 Reg.RCX)
+
+    // Context pointer in R15 for boot handoff setup.
+    w (leaRegMemDisp32 Reg.R15 Reg.RSP stackCtxOffset)
+
+    // Helper: write RAX to context[offset].
+    let writeCtxRax (offset: int) =
+        if offset < 128 then
+            w (movMemDisp8Reg Reg.R15 (int8 offset) Reg.RAX)
+        else
+            w (movMemDisp32Reg Reg.R15 (int32 offset) Reg.RAX)
+
+    // Helper: write a 64-bit immediate to context[offset].
+    let writeCtx64 (offset: int) (value: int64) =
+        w (X64.movImm64 Reg.RAX (uint64 value))
+        writeCtxRax offset
+
+    // --- Query UEFI GOP and store at physical 0x1000 ---
 
     // Build GOP GUID on stack (16 bytes)
     // GUID: 9042a9de-23dc-4a38-96fb-7aded080516a
@@ -182,41 +201,106 @@ let generateUefiStub (funcTable: (string * int) list) : byte[] =
     // Clean up GOP stack: GUID(16) + shadow+result(40) = 56
     w (X64.addImm32 Reg.RSP 56)
 
-    // --- Set up heap at fixed physical address ---
-    let heapBase = 0x200000L       // 2MB
+    // --- Allocate GC heap through UEFI BootServices.AllocatePages ---
     let heapSize = 0x400000L       // 4MB per semispace
-    let youngFromBase = heapBase
-    let youngToBase = heapBase + heapSize
-    let allocPtr = youngFromBase
-    let allocEnd = youngFromBase + heapSize
+    let heapPages = int ((heapSize * 2L + 4095L) / 4096L)
 
-    w (leaRegMemDisp32 Reg.RCX Reg.RSP stackCtxOffset)
+    // AllocateAnyPages(0), EfiLoaderData(2), heapPages, &result
+    w (X64.subImm32 Reg.RSP 40)
+    w (X64.xorRegReg Reg.RAX Reg.RAX)
+    w (movMemDisp32Reg Reg.RSP 32 Reg.RAX)
+    w (X64.xorRegReg Reg.RCX Reg.RCX)
+    w (X64.movImm32 Reg.RDX 2u)
+    w (X64.movImm32 Reg.R8 (uint32 heapPages))
+    w (leaRegMemDisp8 Reg.R9 Reg.RSP 32y)
+    w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y)
+    w (callMemDisp32 Reg.RAX 0x28)
+    w (movRegMemDisp32 Reg.RAX Reg.RSP 32)
+    w (X64.addImm32 Reg.RSP 40)
 
-    // Helper: write a 64-bit immediate to context[offset]
-    let writeCtx64 (offset: int) (value: int64) =
-        w (X64.movImm64 Reg.RAX (uint64 value))
-        if offset < 128 then
-            w (movMemDisp8Reg Reg.RCX (int8 offset) Reg.RAX)
-        else
-            w (movMemDisp32Reg Reg.RCX (int32 offset) Reg.RAX)
+    // RAX = heap base. Store context allocation fields from the allocated range.
+    writeCtxRax 0       // AllocPtr
+    w (X64.movRegReg Reg.RCX Reg.RAX)
+    w (X64.addImm32 Reg.RCX (int32 heapSize))
+    w (X64.movRegReg Reg.RAX Reg.RCX)
+    writeCtxRax 8       // AllocEnd
+    w (movRegMemDisp8 Reg.RAX Reg.R15 0y)
+    writeCtxRax 16      // YoungFromBase
+    w (movRegMemDisp8 Reg.RAX Reg.R15 0y)
+    w (X64.addImm32 Reg.RAX (int32 heapSize))
+    writeCtxRax 24      // YoungToBase
+    writeCtx64 32 heapSize
 
-    writeCtx64 0 allocPtr       // AllocPtr
-    writeCtx64 8 allocEnd       // AllocEnd
-    writeCtx64 16 youngFromBase // YoungFromBase
-    writeCtx64 24 youngToBase   // YoungToBase
-    writeCtx64 32 heapSize      // YoungSize
+    // --- Allocate a memory-map buffer and hand UEFI descriptors to the kernel ---
+    let mmapPages = 32
+    let mmapBytes = mmapPages * 4096
+
+    // AllocateAnyPages(0), EfiLoaderData(2), mmapPages, &result
+    w (X64.subImm32 Reg.RSP 40)
+    w (X64.xorRegReg Reg.RAX Reg.RAX)
+    w (movMemDisp32Reg Reg.RSP 32 Reg.RAX)
+    w (X64.xorRegReg Reg.RCX Reg.RCX)
+    w (X64.movImm32 Reg.RDX 2u)
+    w (X64.movImm32 Reg.R8 (uint32 mmapPages))
+    w (leaRegMemDisp8 Reg.R9 Reg.RSP 32y)
+    w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y)
+    w (callMemDisp32 Reg.RAX 0x28)
+    w (movRegMemDisp32 Reg.RBX Reg.RSP 32)  // RBX = memory-map buffer
+    w (X64.addImm32 Reg.RSP 40)
+
+    // GetMemoryMap(&size, map, &key, &descSize, &descVersion)
+    // Stack: shadow[0..31], arg5[32], size[40], key[48], descSize[56], descVersion[64]
+    w (X64.subImm32 Reg.RSP 80)
+    w (X64.movImm64 Reg.RAX (uint64 mmapBytes))
+    w (movMemDisp32Reg Reg.RSP 40 Reg.RAX)
+    w (X64.xorRegReg Reg.RAX Reg.RAX)
+    w (movMemDisp32Reg Reg.RSP 48 Reg.RAX)
+    w (movMemDisp32Reg Reg.RSP 56 Reg.RAX)
+    w (movMemDisp32Reg Reg.RSP 64 Reg.RAX)
+    w (leaRegMemDisp8 Reg.RCX Reg.RSP 40y)
+    w (X64.movRegReg Reg.RDX Reg.RBX)
+    w (leaRegMemDisp8 Reg.R8 Reg.RSP 48y)
+    w (leaRegMemDisp8 Reg.R9 Reg.RSP 56y)
+    w (leaRegMemDisp8 Reg.RAX Reg.RSP 64y)
+    w (movMemDisp32Reg Reg.RSP 32 Reg.RAX) // 5th arg above shadow space
+    w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y)
+    w (callMemDisp32 Reg.RAX 0x38)
+
+    // Context offsets 40/48/56 are unused by the bare-metal OS and carry:
+    // MemoryMapBase, MemoryMapCount, MemoryMapDescriptorSize.
+    w (X64.movRegReg Reg.RAX Reg.RBX)
+    writeCtxRax 40
+    w (movRegMemDisp8 Reg.RAX Reg.RSP 40y) // size in bytes
+    w (movRegMemDisp8 Reg.RCX Reg.RSP 56y) // descriptor size
+    w (X64.xorRegReg Reg.RDX Reg.RDX)
+    w (idivReg Reg.RCX)
+    writeCtxRax 48
+    w (movRegMemDisp8 Reg.RAX Reg.RSP 56y)
+    writeCtxRax 56
+
+    // ExitBootServices(ImageHandle, MapKey). No BootServices calls after this.
+    w (X64.movRegReg Reg.RCX Reg.R12)
+    w (movRegMemDisp8 Reg.RDX Reg.RSP 48y)
+    w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y)
+    w (callMemDisp32 Reg.RAX 0xE8)
+    w (X64.addImm32 Reg.RSP 80)
 
     // Set RDI = context pointer for fsc code
-    w (leaRegMemDisp32 Reg.RDI Reg.RSP 0x20)
+    w (X64.movRegReg Reg.RDI Reg.R15)
 
     // call fsc entry point (rel32, patched later)
+    // Keep the compiled SysV callee entry stack at 8 mod 16.
+    w (X64.subImm32 Reg.RSP 8)
     let callPos = int ms.Position
     w (X64.callRel32 0)
+    w (X64.addImm32 Reg.RSP 8)
 
     // Epilogue: restore stack and callee-saved registers
     w (X64.addImm32 Reg.RSP (int32 totalStack))
     w (X64.pop Reg.R15)
     w (X64.pop Reg.R13)
+    w (X64.pop Reg.R12)
+    w (X64.pop Reg.RBX)
     w (X64.pop Reg.RSI)
     w (X64.pop Reg.RDI)
     w (X64.xorRegReg Reg.RAX Reg.RAX)  // return EFI_SUCCESS = 0
@@ -504,6 +588,285 @@ let buildFAT32Image (efiApp: byte[]) : byte[] =
             writeFATEntry cluster 0x0FFFFFFFu
 
     img
+
+// ============================================================================
+// Win32 PE32 builder — produces a user-mode Windows .exe (x86, 32-bit)
+// ============================================================================
+//
+// Layout of the single RWX .text section (mapped at RVA 0x1000):
+//   [stub] [rt_putc] [rt_gc_abort] [compiled code] [string blob]
+//   [func table] [builtin table] [context(224)] [hStdOut(4)]
+//   [import descriptors] [ILT] [IAT] [hint/name table] [dll name]
+//
+// ImageBase is fixed (0x400000) and no base relocations are emitted, so every
+// in-image address is known at build time. The compiler assigns string
+// literals "virtual" addresses inside the blob (CodeGen.stringVirtualBase), so
+// the MOV imm32 it emits is already the correct VA — no code patching needed.
+
+module Win32 =
+    let imageBase = 0x00400000L
+    let textRVA = 0x1000
+
+    /// The four kernel32 imports, in IAT slot order.
+    let imports = [| "ExitProcess"; "VirtualAlloc"; "GetStdHandle"; "WriteFile" |]
+    let idxExitProcess = 0
+    let idxVirtualAlloc = 1
+    let idxGetStdHandle = 2
+    let idxWriteFile = 3
+
+    let heapSize = 0x00400000L   // 4 MB per semispace
+    /// Builtin-table index that holds the rt_putc helper (matches Compiler.fs).
+    let putcBuiltinId = 12
+
+    let private align n v = ((v + n - 1) / n) * n
+
+    // --- small x86 instruction helpers (arch64 must be false) ---
+    let private pushImm32 (v: int64) = Array.append [| 0x68uy |] (BitConverter.GetBytes(int32 v))
+    let private pushImm8 (v: int) = [| 0x6Auy; byte v |]
+    let private callAbs (slotVA: int64) =       // call dword [slotVA]
+        Array.append [| 0xFFuy; 0x15uy |] (BitConverter.GetBytes(int32 slotVA))
+    let private storeAbsReg (reg: Reg) (va: int64) =   // mov [va], reg
+        Array.append [| 0x89uy; modrm 0b00 (Reg.low3 reg) 0b101 |] (BitConverter.GetBytes(int32 va))
+
+    /// rt_putc(charCode): WriteFile(hStdOut, &charByte, 1, &written, NULL)
+    let genPutc (hStdOutVA: int64) (writeFileSlotVA: int64) : byte[] =
+        use ms = new MemoryStream()
+        let w (b: byte[]) = ms.Write(b, 0, b.Length)
+        w (X64.push Reg.RBP)
+        w (X64.movRegReg Reg.RBP Reg.RSP)
+        w (X64.subImm32 Reg.RSP 4)
+        w (pushImm8 0)                              // lpOverlapped
+        w (leaRegMemDisp8 Reg.RAX Reg.RBP -4y)      // &written
+        w (X64.push Reg.RAX)
+        w (pushImm8 1)                              // nNumberOfBytesToWrite
+        w (leaRegMemDisp8 Reg.RAX Reg.RBP 8y)       // &char (low byte of pushed arg)
+        w (X64.push Reg.RAX)
+        w (movabsLoadRax hStdOutVA)                 // EAX = hStdOut
+        w (X64.push Reg.RAX)
+        w (callAbs writeFileSlotVA)
+        w (X64.xorRegReg Reg.RAX Reg.RAX)           // return unit (0)
+        w (X64.movRegReg Reg.RSP Reg.RBP)
+        w (X64.pop Reg.RBP)
+        w (X64.ret ())
+        ms.ToArray()
+
+    /// rt_gc_abort: ExitProcess(0xFFFFFFFF) — heap exhausted, no GC on x86
+    let genGcAbort (exitProcessSlotVA: int64) : byte[] =
+        Array.concat [ pushImm8 0xFF; callAbs exitProcessSlotVA; [| 0xC3uy |] ]
+
+    /// Entry stub: allocate heap, init context heap fields, get stdout handle,
+    /// call main(ctxVA), ExitProcess(result).
+    let genStub (mainVA: int64) (ctxVA: int64) (hStdOutVA: int64)
+                (slot: int -> int64) (stubStartVA: int64) : byte[] =
+        use ms = new MemoryStream()
+        let w (b: byte[]) = ms.Write(b, 0, b.Length)
+        // VirtualAlloc(NULL, 2*heapSize, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE)
+        w (pushImm8 4)                              // PAGE_READWRITE
+        w (pushImm32 0x3000L)                       // MEM_COMMIT|MEM_RESERVE
+        w (pushImm32 (heapSize * 2L))
+        w (pushImm8 0)                              // lpAddress = NULL
+        w (callAbs (slot idxVirtualAlloc))          // EAX = heap base
+        w (storeAbsReg Reg.RAX (ctxVA + int64 Ctx.CtxOff.AllocPtr))
+        w (storeAbsReg Reg.RAX (ctxVA + int64 Ctx.CtxOff.YoungFromBase))
+        w (X64.movRegReg Reg.RCX Reg.RAX)
+        w (X64.addImm32 Reg.RCX (int32 heapSize))
+        w (storeAbsReg Reg.RCX (ctxVA + int64 Ctx.CtxOff.AllocEnd))
+        w (storeAbsReg Reg.RCX (ctxVA + int64 Ctx.CtxOff.YoungToBase))
+        // GetStdHandle(STD_OUTPUT_HANDLE = -11)
+        w (pushImm8 0xF5)                           // -11 sign-extended
+        w (callAbs (slot idxGetStdHandle))
+        w (storeAbsReg Reg.RAX hStdOutVA)
+        // call main(ctxVA)
+        w (pushImm32 ctxVA)
+        let callPos = int ms.Position
+        w (X64.callRel32 0)                         // patched below
+        w (X64.addImm32 Reg.RSP 4)
+        // ExitProcess(eax)
+        w (X64.push Reg.RAX)
+        w (callAbs (slot idxExitProcess))
+        w (X64.ret ())
+        let bytes = ms.ToArray()
+        // Patch call main rel32: target = mainVA, from (stubStartVA + callPos + 5)
+        let rel = mainVA - (stubStartVA + int64 callPos + 5L)
+        let rb = BitConverter.GetBytes(int32 rel)
+        Array.blit rb 0 bytes (callPos + 1) 4
+        bytes
+
+    // Sizes are constant regardless of the (4-byte) addresses baked in, so we
+    // can compute them up front with placeholder VAs.
+    let stubSize = (genStub 0L 0L 0L (fun _ -> 0L) 0L).Length
+    let putcSize = (genPutc 0L 0L).Length
+    let gcAbortSize = (genGcAbort 0L).Length
+    let helpersSize = putcSize + gcAbortSize
+
+    /// VA where the compiled code (main) begins.
+    let codeVA = imageBase + int64 textRVA + int64 (stubSize + helpersSize)
+
+    /// VA of the string blob given the compiled code length (8-aligned).
+    let strBlobVA (codeLen: int) : int64 =
+        imageBase + int64 textRVA + int64 (align 8 (stubSize + helpersSize + codeLen))
+
+/// Build an x86 Win32 PE32 executable.
+///   code:        compiled x86 machine code (main first), strings already
+///                addressed at (Win32.strBlobVA code.Length).
+///   stringBlob:  the string objects concatenated in VA order.
+///   funcTable:   (name, offset-in-code) pairs.
+///   numBuiltins: size of the builtin table (slot 0 = rt_putc).
+let buildWin32PE (code: byte[]) (stringBlob: byte[]) (funcTable: (string * int) list) (numBuiltins: int) : byte[] =
+    let align n v = ((v + n - 1) / n) * n
+    let ib = Win32.imageBase
+    let textRVA = Win32.textRVA
+
+    // --- Section layout (offsets within .text) ---
+    let stubOff = 0
+    let putcOff = stubOff + Win32.stubSize
+    let gcAbortOff = putcOff + Win32.putcSize
+    let codeOff = gcAbortOff + Win32.gcAbortSize
+    let strBlobOff = align 8 (codeOff + code.Length)
+    let funcTableOff = align 8 (strBlobOff + stringBlob.Length)
+    let builtinTableOff = funcTableOff + funcTable.Length * 8
+    let ctxOff = align 8 (builtinTableOff + numBuiltins * 8)
+    let hStdOutOff = ctxOff + Ctx.CtxOff.ContextSize
+    let importDirOff = align 4 (hStdOutOff + 8)
+    // one descriptor + null terminator
+    let iltOff = importDirOff + 20 * 2
+    let iatOff = iltOff + (Win32.imports.Length + 1) * 4
+    let namesOff = iatOff + (Win32.imports.Length + 1) * 4
+    // hint/name entries (2-byte hint + name + nul, word-aligned)
+    let nameEntry (s: string) = align 2 (2 + s.Length + 1)
+    let nameOffsets =
+        let mutable o = namesOff
+        Win32.imports |> Array.map (fun s -> let r = o in o <- o + nameEntry s; r)
+    let dllNameOff = namesOff + (Win32.imports |> Array.sumBy nameEntry)
+    let dllName = "kernel32.dll"
+    let textSize = dllNameOff + dllName.Length + 1
+
+    let rvaOf off = textRVA + off
+    let vaOf off = ib + int64 (textRVA + off)
+
+    // --- Resolve VAs used by stub/helpers ---
+    let ctxVA = vaOf ctxOff
+    let hStdOutVA = vaOf hStdOutOff
+    let mainVA = vaOf codeOff
+    let iatSlotVA i = vaOf (iatOff + i * 4)
+    let stubStartVA = vaOf stubOff
+
+    // --- Build the section image ---
+    let text = Array.zeroCreate<byte> textSize
+    let put (off: int) (bytes: byte[]) = Array.blit bytes 0 text off bytes.Length
+
+    put stubOff (Win32.genStub mainVA ctxVA hStdOutVA iatSlotVA stubStartVA)
+    put putcOff (Win32.genPutc hStdOutVA (iatSlotVA Win32.idxWriteFile))
+    put gcAbortOff (Win32.genGcAbort (iatSlotVA Win32.idxExitProcess))
+    put codeOff code
+    put strBlobOff stringBlob
+
+    // Func table: each slot = VA of (codeVA + offset). 8-byte slots, low dword used.
+    funcTable |> List.iteri (fun i (_, offset) ->
+        writeU32 text (funcTableOff + i * 8) (uint32 (vaOf (codeOff + offset))))
+    // Builtin table: rt_putc at the win32_putc slot
+    if numBuiltins > Win32.putcBuiltinId then
+        writeU32 text (builtinTableOff + Win32.putcBuiltinId * 8) (uint32 (vaOf putcOff))
+
+    // Context static fields (heap fields filled at runtime by the stub).
+    writeU32 text (ctxOff + Ctx.CtxOff.GcTrampoline) (uint32 (vaOf gcAbortOff))
+    writeU32 text (ctxOff + Ctx.CtxOff.FuncTableBase) (uint32 (vaOf funcTableOff))
+    writeU32 text (ctxOff + Ctx.CtxOff.FuncTableCount) (uint32 funcTable.Length)
+    writeU32 text (ctxOff + Ctx.CtxOff.BuiltinTableBase) (uint32 (vaOf builtinTableOff))
+    writeU32 text (ctxOff + Ctx.CtxOff.BuiltinTableCount) (uint32 numBuiltins)
+    writeU32 text (ctxOff + Ctx.CtxOff.CodeBaseAddr) (uint32 mainVA)
+
+    // Import descriptor (kernel32)
+    writeU32 text importDirOff (uint32 (rvaOf iltOff))        // OriginalFirstThunk
+    writeU32 text (importDirOff + 12) (uint32 (rvaOf dllNameOff))  // Name
+    writeU32 text (importDirOff + 16) (uint32 (rvaOf iatOff))      // FirstThunk
+    // ILT + IAT: each thunk points at its hint/name entry
+    Win32.imports |> Array.iteri (fun i _ ->
+        writeU32 text (iltOff + i * 4) (uint32 (rvaOf nameOffsets.[i]))
+        writeU32 text (iatOff + i * 4) (uint32 (rvaOf nameOffsets.[i])))
+    // Hint/name entries
+    Win32.imports |> Array.iteri (fun i s ->
+        writeStr text (nameOffsets.[i] + 2) s s.Length)
+    writeStr text dllNameOff dllName dllName.Length
+
+    // --- PE headers ---
+    let fileAlignment = 0x200
+    let sectionAlignment = 0x1000
+    let dosHeaderSize = 64
+    let dosStubSize = 64
+    let peSignatureSize = 4
+    let coffHeaderSize = 20
+    let optHeaderStdSize = 28          // PE32 standard fields (includes BaseOfData)
+    let optHeaderWinSize = 68          // PE32 windows-specific (32-bit fields)
+    let dataDirSize = 8 * 16
+    let sectionHeaderSize = 40
+    let optionalHeaderSize = optHeaderStdSize + optHeaderWinSize + dataDirSize  // 224
+    let totalHeaderSize = dosHeaderSize + dosStubSize + peSignatureSize + coffHeaderSize + optionalHeaderSize + sectionHeaderSize
+    let alignedHeaderSize = align fileAlignment totalHeaderSize
+    let textRawSize = align fileAlignment textSize
+    let textVirtualSize = align sectionAlignment textSize
+    let imageSize = align sectionAlignment (alignedHeaderSize + textVirtualSize)
+
+    let pe = Array.zeroCreate (alignedHeaderSize + textRawSize)
+    let mutable p = 0
+    let peOffset = dosHeaderSize + dosStubSize
+    writeU16 pe 0 0x5A4Dus
+    writeU32 pe 60 (uint32 peOffset)
+    p <- peOffset
+    pe.[p] <- 0x50uy; pe.[p+1] <- 0x45uy; p <- p + 4   // "PE\0\0"
+
+    // COFF header
+    writeU16 pe p 0x014Cus                              // Machine: i386
+    writeU16 pe (p+2) 1us                               // NumberOfSections
+    writeU16 pe (p+16) (uint16 optionalHeaderSize)
+    writeU16 pe (p+18) 0x0102us                         // EXECUTABLE_IMAGE | 32BIT_MACHINE
+    p <- p + coffHeaderSize
+
+    // Optional header — standard (PE32)
+    writeU16 pe p 0x010Bus                              // Magic: PE32
+    pe.[p+2] <- 14uy
+    writeU32 pe (p+4) (uint32 textSize)                 // SizeOfCode
+    writeU32 pe (p+16) (uint32 (rvaOf codeOff))         // AddressOfEntryPoint = stub? -> entry = stub
+    writeU32 pe (p+20) (uint32 textRVA)                 // BaseOfCode
+    writeU32 pe (p+24) (uint32 textRVA)                 // BaseOfData
+    // Entry point must be the stub (RVA of stubOff)
+    writeU32 pe (p+16) (uint32 (rvaOf stubOff))
+    p <- p + optHeaderStdSize
+
+    // Optional header — windows-specific (PE32, 32-bit fields)
+    writeU32 pe p (uint32 ib)                           // +0  ImageBase
+    writeU32 pe (p+4) (uint32 sectionAlignment)         // +4  SectionAlignment
+    writeU32 pe (p+8) (uint32 fileAlignment)            // +8  FileAlignment
+    writeU16 pe (p+12) 4us                              // +12 MajorOSVersion
+    writeU16 pe (p+20) 4us                              // +20 MajorSubsystemVersion
+    writeU32 pe (p+28) (uint32 imageSize)               // +28 SizeOfImage
+    writeU32 pe (p+32) (uint32 alignedHeaderSize)       // +32 SizeOfHeaders
+    writeU16 pe (p+40) 3us                              // +40 Subsystem: WINDOWS_CUI
+    writeU32 pe (p+44) 0x100000u                        // +44 SizeOfStackReserve
+    writeU32 pe (p+48) 0x1000u                          // +48 SizeOfStackCommit
+    writeU32 pe (p+52) 0x100000u                        // +52 SizeOfHeapReserve
+    writeU32 pe (p+56) 0x1000u                          // +56 SizeOfHeapCommit
+    writeU32 pe (p+64) 16u                              // +64 NumberOfRvaAndSizes
+    p <- p + optHeaderWinSize
+
+    // Data directories: [1] Import, [12] IAT
+    let dd = p
+    writeU32 pe (dd + 1*8) (uint32 (rvaOf importDirOff))
+    writeU32 pe (dd + 1*8 + 4) 40u
+    writeU32 pe (dd + 12*8) (uint32 (rvaOf iatOff))
+    writeU32 pe (dd + 12*8 + 4) (uint32 ((Win32.imports.Length + 1) * 4))
+    p <- p + dataDirSize
+
+    // Section header: .text (RWX so the runtime can fill tables/context/heap ptrs)
+    writeStr pe p ".text" 8
+    writeU32 pe (p+8) (uint32 textVirtualSize)
+    writeU32 pe (p+12) (uint32 textRVA)
+    writeU32 pe (p+16) (uint32 textRawSize)
+    writeU32 pe (p+20) (uint32 alignedHeaderSize)
+    writeU32 pe (p+36) 0xE0000020u                      // CODE|EXECUTE|READ|WRITE
+
+    Array.blit text 0 pe alignedHeaderSize text.Length
+    pe
 
 // ============================================================================
 // Top-level: compile fsc code → bootable UEFI disk image
