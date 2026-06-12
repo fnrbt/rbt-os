@@ -718,7 +718,7 @@ let win32IatPtr (importId: int) : int = 0
 let win32Scratch () : int = 0
 [<CompilerIntrinsic("win32_wndproc_thunk")>]
 let win32WndProcThunk () : int = 0
-// Win32 import ids (must match BootImage.Win32.importGroups order).
+// Win32 import ids (must match Win32PE.importGroups order).
 // [<Literal>] so they lower to constants — win32_call requires a literal id.
 [<Literal>]
 let W32_ExitProcess = 0
@@ -1462,7 +1462,7 @@ let private emitWin32 (argv: string[]) =
             if isMultiFile then lowerMultiFile gen results
             else lowerThroughPipeline gen results.AssemblyContents.ImplementationFiles.Head
 
-        let numBuiltins = Fsc.BootImage.Win32.putcBuiltinId + 1
+        let numBuiltins = Fsc.Win32PE.putcBuiltinId + 1
 
         // Pass 1: compile with placeholder bases to learn code/string sizes.
         Fsc.CodeGen.resetStringVirtual 0x40000000L
@@ -1473,12 +1473,12 @@ let private emitWin32 (argv: string[]) =
                 Fsc.ObjectLayout.objectSize (System.Runtime.InteropServices.Marshal.ReadInt64(kvp.Value)))
 
         // Resolve the full image layout, then point codegen at the real VAs.
-        let layout = Fsc.BootImage.Win32.computeLayout pass1.Code.Length blobLen1 pass1.FuncTable.Length numBuiltins
-        Fsc.CodeGen.win32IatSlotVA <- Fsc.BootImage.Win32.iatSlotVA layout
-        Fsc.CodeGen.win32ScratchVA <- Fsc.BootImage.Win32.scratchVA layout
-        Fsc.CodeGen.win32WndProcThunkVA <- Fsc.BootImage.Win32.wndProcThunkVA layout
-        Fsc.CodeGen.win32IatTableVA <- Fsc.BootImage.Win32.iatPtrTableVA layout
-        Fsc.CodeGen.resetStringVirtual (Fsc.BootImage.Win32.strBlobVA pass1.Code.Length)
+        let layout = Fsc.Win32PE.computeLayout pass1.Code.Length blobLen1 pass1.FuncTable.Length numBuiltins
+        Fsc.CodeGen.win32IatSlotVA <- Fsc.Win32PE.iatSlotVA layout
+        Fsc.CodeGen.win32ScratchVA <- Fsc.Win32PE.scratchVA layout
+        Fsc.CodeGen.win32WndProcThunkVA <- Fsc.Win32PE.wndProcThunkVA layout
+        Fsc.CodeGen.win32IatTableVA <- Fsc.Win32PE.iatPtrTableVA layout
+        Fsc.CodeGen.resetStringVirtual (Fsc.Win32PE.strBlobVA pass1.Code.Length)
 
         // Pass 2: recompile with real string/IAT/scratch VAs (identical sizes).
         let compiled = Fsc.Compiler.compileModule Fsc.Asm.X64Backend.x64Backend runtimeFuncs linear
@@ -1499,7 +1499,7 @@ let private emitWin32 (argv: string[]) =
                 |> Seq.toArray
             Array.concat entries
 
-        let pe = Fsc.BootImage.buildWin32PE compiled.Code blob compiled.FuncTable numBuiltins
+        let pe = Fsc.Win32PE.buildWin32PE compiled.Code blob compiled.FuncTable numBuiltins
         File.WriteAllBytes(outPath, pe)
         eprintfn "Wrote %d byte Win32 PE32 to %s (strings=%d bytes)" pe.Length outPath blob.Length
         0

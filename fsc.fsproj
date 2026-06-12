@@ -39,6 +39,7 @@
     <Compile Include="Compiler.fs" />
     <Compile Include="Runner.fs" />
     <Compile Include="BootImage.fs" />
+    <Compile Include="Win32PE.fs" />
     <Compile Include="Main.fs" />
   </ItemGroup>
 
