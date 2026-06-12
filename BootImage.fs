@@ -614,6 +614,10 @@ module Win32 =
         "kernel32.dll", [| "ExitProcess"; "VirtualAlloc"; "GetStdHandle"; "WriteFile"; "Sleep"; "GetModuleHandleA" |]
         "user32.dll",   [| "MessageBoxA"; "RegisterClassA"; "CreateWindowExA"; "DefWindowProcA"; "ShowWindow"; "UpdateWindow"; "GetDC"; "ReleaseDC"; "PeekMessageA"; "TranslateMessage"; "DispatchMessageA"; "FillRect"; "InvalidateRect"; "GetMessageA"; "PostQuitMessage"; "IsWindow"; "LoadCursorA"; "GetAsyncKeyState"; "BeginPaint"; "EndPaint"; "SetTimer"; "KillTimer"; "GetClientRect"; "SetWindowTextA"; "GetWindowTextA"; "SendMessageA"; "EnableWindow"; "MoveWindow" |]
         "gdi32.dll",    [| "CreateSolidBrush"; "Rectangle"; "TextOutA"; "SetTextColor"; "SetBkColor"; "SetBkMode"; "SelectObject"; "DeleteObject"; "GetStockObject"; "CreateCompatibleDC"; "CreateCompatibleBitmap"; "BitBlt"; "DeleteDC" |]
+        // comctl32 v5: InitCommonControls registers the classic Win95 control
+        // classes (progress bar, trackbar, ...). Appended last so existing
+        // flat import ids stay stable.
+        "comctl32.dll", [| "InitCommonControls" |]
     ]
     let imports = importGroups |> List.collect (fun (_, fns) -> List.ofArray fns) |> List.toArray
     let numImports = imports.Length

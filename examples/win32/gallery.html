@@ -123,13 +123,52 @@ onTick 100 (<span class="k">fun</span> () ->
       <span class="prop">no flashing</span>
     </div>
   </div>
+  <div class="card">
+    <div class="head"><h3>Widget gallery <span class="tag">Control Spy layout</span></h3></div>
+    <p>A clone of <a href="https://learn.microsoft.com/en-us/windows/win32/controls/control-spy">Microsoft
+    Control Spy</a>'s layout — a list box sidebar selects which control demo is hosted in the main
+    pane — with the widget roster of the
+    <a href="https://doc.qt.io/qt-6/gallery.html">Qt Widget Gallery</a>: push buttons, check boxes,
+    radio buttons, an edit field, a list box, a combo box, and a trackbar driving a progress bar
+    (comctl32). Every control exists from startup; switching sections only toggles visibility.
+    Notifications (<code>BN_CLICKED</code>, <code>EN_CHANGE</code>, <code>LBN_SELCHANGE</code>,
+    <code>CBN_SELCHANGE</code>, <code>WM_HSCROLL</code>) feed signals, and each effect updates
+    exactly one dependent control — the check boxes flow through a <b>memo</b>, and the slider's
+    position <b>fans out</b> to the progress bar and the value label.</p>
+    <div class="shotwrap"><img src="shots/widgets_buttons.png" alt="Buttons section: Clicks 3"></div>
+    <div class="shotwrap" style="display:grid;grid-template-columns:1fr 1fr;gap:18px">
+      <img src="shots/widgets_checks.png" alt="Check boxes: memo counts 3 checked">
+      <img src="shots/widgets_radios.png" alt="Radio buttons: Medium picked">
+      <img src="shots/widgets_edit.png" alt="Edit: Hello world mirrored, length 11">
+      <img src="shots/widgets_list.png" alt="List box: Cherry selected">
+      <img src="shots/widgets_combo.png" alt="Combo box: Autumn selected">
+      <img src="shots/widgets_slider.png" alt="Slider at 65 driving progress bar">
+    </div>
+    <pre><span class="c">// the sidebar is itself a LISTBOX; its selection signal swaps the hosted demo</span>
+<span class="k">let</span> sidebar = addListbox 10 10 150 390 (<span class="k">fun</span> self -> set section (lbSel self))
+createEffect (<span class="k">fun</span> () -> applyHeader (get section); showSec (get section) secCtrls)
+
+<span class="c">// slider: one WM_HSCROLL signal fans out to two effects</span>
+<span class="k">let</span> tb = addTrackbar 180 120 260 30 (<span class="k">fun</span> self -> set v (trackPos self))
+createEffect (<span class="k">fun</span> () -> setProgress pb (get v))
+createEffect (<span class="k">fun</span> () -> setInt vl (get v))</pre>
+    <div class="props">
+      <span class="prop">7 control classes</span>
+      <span class="prop">comctl32 trackbar + progress</span>
+      <span class="prop">memo + fan-out</span>
+      <span class="prop">visibility switching, no rebuilds</span>
+    </div>
+  </div>
 </main>
 
 <footer>
   Compiled with <code>fsc --emit-win32</code> and run under wine. Sources in
   <code>examples/win32/</code>: <code>reactive.fs</code> (core), <code>win32ui.fs</code> (widgets),
-  and <code>demo_counter.fs</code> / <code>demo_temp.fs</code> / <code>demo_timer.fs</code>.
-  Benchmark tasks © <a href="https://eugenkiss.github.io/7guis/">7GUIs</a> (Eugen Kiss).
+  and <code>demo_counter.fs</code> / <code>demo_temp.fs</code> / <code>demo_timer.fs</code> /
+  <code>demo_widgets.fs</code>.
+  Benchmark tasks © <a href="https://eugenkiss.github.io/7guis/">7GUIs</a> (Eugen Kiss); gallery
+  layout after <a href="https://learn.microsoft.com/en-us/windows/win32/controls/control-spy">Control
+  Spy</a> (Microsoft).
 </footer>
 </body>
 </html>

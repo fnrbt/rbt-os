@@ -814,6 +814,8 @@ let W32_CreateCompatibleBitmap = 44
 let W32_BitBlt = 45
 [<Literal>]
 let W32_DeleteDC = 46
+[<Literal>]
+let W32_InitCommonControls = 47
 // more window messages
 [<Literal>]
 let WM_COMMAND = 273
@@ -830,6 +832,8 @@ let WM_DESTROY = 2
 let WM_PAINT = 15
 [<Literal>]
 let WM_TIMER = 275
+[<Literal>]
+let WM_HSCROLL = 276
 [<Literal>]
 let WM_LBUTTONDOWN = 513
 [<Literal>]

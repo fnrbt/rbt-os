@@ -18,6 +18,12 @@ type CmdList =
     | CmdNil
     | CmdCons of int * int * (int -> unit) * CmdList
 
+// (control hwnd, callback) — WM_HSCROLL handlers (trackbars report position
+// changes through WM_HSCROLL with the control hwnd in lParam, not WM_COMMAND).
+type HscList =
+    | HscNil
+    | HscCons of int * (int -> unit) * HscList
+
 // Single application/window. Fields are mutated in place (a shared heap record),
 // so the WndProc closure — which captures `app` — sees later registrations.
 type App = {
@@ -26,6 +32,7 @@ type App = {
     mutable font: int
     mutable nextId: int
     mutable cmds: CmdList
+    mutable hscrolls: HscList
     mutable onPaint: int -> unit    // draw the custom area into the given hdc
     mutable hasPaint: bool
     mutable onTimer: unit -> unit   // WM_TIMER handler
@@ -33,13 +40,20 @@ type App = {
 
 let app : App =
     { hwnd = 0; inst = 0; font = 0; nextId = 100
-      cmds = CmdNil; onPaint = (fun _ -> ()); hasPaint = false; onTimer = (fun () -> ()) }
+      cmds = CmdNil; hscrolls = HscNil
+      onPaint = (fun _ -> ()); hasPaint = false; onTimer = (fun () -> ()) }
 
 let rec private runCmd (id: int) (notif: int) (ctrl: int) (lst: CmdList) : unit =
     match lst with
     | CmdNil -> ()
     | CmdCons (cid, cn, cb, rest) ->
         if cid = id && cn = notif then cb ctrl else runCmd id notif ctrl rest
+
+let rec private runHsc (ctrl: int) (lst: HscList) : unit =
+    match lst with
+    | HscNil -> ()
+    | HscCons (h, cb, rest) ->
+        if h = ctrl then cb ctrl else runHsc ctrl rest
 
 // ---- integer <-> text (no runtime string library on this target) ----
 /// Write the decimal digits of n into buf at pos; returns the next position.
@@ -125,6 +139,9 @@ let private installWndProc () : unit =
         elif msg = WM_TIMER then
             app.onTimer ()
             0
+        elif msg = WM_HSCROLL then
+            runHsc lparam app.hscrolls
+            0
         else
             win32Call4 W32_DefWindowProcA hwnd msg wparam lparam
     ptrWrite32 (win32Scratch () + 296) (objAddr wp)
@@ -132,6 +149,8 @@ let private installWndProc () : unit =
 /// Create the main window. bg is a COLORREF for the client background.
 let createUIWindow (title: string) (width: int) (height: int) (bg: int) : int =
     installWndProc ()
+    // register the classic comctl32 classes (progress bar, trackbar, ...)
+    let _ = win32Call0 W32_InitCommonControls
     let sc = win32Scratch ()
     let hInst = win32Call1 W32_GetModuleHandleA 0
     app.inst <- hInst
@@ -191,6 +210,134 @@ let addEdit (text: string) (x: int) (y: int) (w: int) (h: int) (onChange: int ->
     let ctrl = mkControl "EDIT" text 0x200 0x800080 x y w h id
     app.cmds <- CmdCons (id, 0x300, onChange, app.cmds)  // EN_CHANGE = 0x300
     ctrl
+
+// ---- common-control widgets (Control Spy's roster) ----
+let sendMsg (ctrl: int) (msg: int) (wparam: int) (lparam: int) : int =
+    win32Call4 W32_SendMessageA ctrl msg wparam lparam
+
+/// Set a control's text from a raw NUL-terminated buffer (not an F# string).
+let setTextPtr (ctrl: int) (buf: int) : unit =
+    let _ = win32Call2 W32_SetWindowTextA ctrl buf
+    ()
+
+let showCtrl (ctrl: int) : unit =
+    let _ = win32Call2 W32_ShowWindow ctrl 5
+    ()
+
+let hideCtrl (ctrl: int) : unit =
+    let _ = win32Call2 W32_ShowWindow ctrl 0
+    ()
+
+/// Force a control to fully repaint (erase + paint). Needed after revealing
+/// controls that overlap (e.g. a group box whose interior siblings changed):
+/// WS_CLIPCHILDREN clips children out of the parent's background erase, so a
+/// group box interior keeps stale pixels until the group box itself repaints.
+let invalidateCtrl (ctrl: int) : unit =
+    let _ = win32Call3 W32_InvalidateRect ctrl 0 1
+    ()
+
+/// Repaint the whole main window background (children excluded by clipping).
+let damageAll () : unit =
+    let _ = win32Call3 W32_InvalidateRect app.hwnd 0 1
+    ()
+
+/// Synchronously paint any pending damage on the main window now.
+let paintNow () : unit =
+    let _ = win32Call1 W32_UpdateWindow app.hwnd
+    ()
+
+/// An auto check box. onToggle receives the control hwnd on each click;
+/// read the new state with isChecked.
+let addCheckbox (text: string) (x: int) (y: int) (w: int) (h: int) (onToggle: int -> unit) : int =
+    let id = mkId ()
+    let ctrl = mkControl "BUTTON" text 0 0x3 x y w h id   // BS_AUTOCHECKBOX
+    app.cmds <- CmdCons (id, 0, onToggle, app.cmds)        // BN_CLICKED
+    ctrl
+
+/// 1 if the check box / radio button is checked.
+let isChecked (ctrl: int) : int =
+    sendMsg ctrl 0xF0 0 0                                  // BM_GETCHECK
+
+let setChecked (ctrl: int) (v: int) : unit =
+    let _ = sendMsg ctrl 0xF1 v 0                          // BM_SETCHECK
+    ()
+
+/// An auto radio button (exclusive within its group). Pass first=true on the
+/// group's first button (WS_GROUP starts a new group).
+let addRadio (text: string) (x: int) (y: int) (w: int) (h: int) (first: bool) (onSel: int -> unit) : int =
+    let id = mkId ()
+    let grp = if first then 0x20000 else 0                 // WS_GROUP
+    let ctrl = mkControl "BUTTON" text 0 (0x9 ||| grp) x y w h id   // BS_AUTORADIOBUTTON
+    app.cmds <- CmdCons (id, 0, onSel, app.cmds)
+    ctrl
+
+/// A group box frame with a title (visual only).
+let addGroupBox (text: string) (x: int) (y: int) (w: int) (h: int) : int =
+    mkControl "BUTTON" text 0 0x7 x y w h (mkId ())        // BS_GROUPBOX
+
+/// A list box. onSel fires on LBN_SELCHANGE with the list box hwnd.
+let addListbox (x: int) (y: int) (w: int) (h: int) (onSel: int -> unit) : int =
+    let id = mkId ()
+    // LBS_NOTIFY | WS_BORDER | WS_VSCROLL
+    let ctrl = mkControl "LISTBOX" "" 0x200 0xA00001 x y w h id
+    app.cmds <- CmdCons (id, 1, onSel, app.cmds)           // LBN_SELCHANGE
+    ctrl
+
+let lbAdd (lb: int) (s: string) : unit =
+    let _ = sendMsg lb 0x180 0 (strData s)                 // LB_ADDSTRING
+    ()
+
+let lbSel (lb: int) : int = sendMsg lb 0x188 0 0           // LB_GETCURSEL
+let lbSetSel (lb: int) (i: int) : unit =
+    let _ = sendMsg lb 0x186 i 0                           // LB_SETCURSEL
+    ()
+/// Copy item i's text into buf (NUL-terminated).
+let lbText (lb: int) (i: int) (buf: int) : unit =
+    let _ = sendMsg lb 0x189 i buf                         // LB_GETTEXT
+    ()
+
+/// A drop-down list combo box (no edit field). onSel fires on CBN_SELCHANGE.
+/// h includes the dropped-down list, so pass something like 200.
+let addCombo (x: int) (y: int) (w: int) (h: int) (onSel: int -> unit) : int =
+    let id = mkId ()
+    let ctrl = mkControl "COMBOBOX" "" 0 0x200003 x y w h id   // CBS_DROPDOWNLIST | WS_VSCROLL
+    app.cmds <- CmdCons (id, 1, onSel, app.cmds)           // CBN_SELCHANGE
+    ctrl
+
+let cbAdd (cb: int) (s: string) : unit =
+    let _ = sendMsg cb 0x143 0 (strData s)                 // CB_ADDSTRING
+    ()
+
+let cbSel (cb: int) : int = sendMsg cb 0x147 0 0           // CB_GETCURSEL
+let cbSetSel (cb: int) (i: int) : unit =
+    let _ = sendMsg cb 0x14E i 0                           // CB_SETCURSEL
+    ()
+let cbText (cb: int) (i: int) (buf: int) : unit =
+    let _ = sendMsg cb 0x148 i buf                         // CB_GETLBTEXT
+    ()
+
+/// A progress bar with range 0..100.
+let addProgress (x: int) (y: int) (w: int) (h: int) : int =
+    let ctrl = mkControl "msctls_progress32" "" 0 0 x y w h (mkId ())
+    let _ = sendMsg ctrl 0x401 0 (100 <<< 16)              // PBM_SETRANGE 0..100
+    ctrl
+
+let setProgress (pb: int) (pos: int) : unit =
+    let _ = sendMsg pb 0x402 pos 0                         // PBM_SETPOS
+    ()
+
+/// A horizontal trackbar (slider) with range 0..100. onChange receives the
+/// trackbar hwnd on WM_HSCROLL; read the position with trackPos.
+let addTrackbar (x: int) (y: int) (w: int) (h: int) (onChange: int -> unit) : int =
+    let ctrl = mkControl "msctls_trackbar32" "" 0 0x1 x y w h (mkId ())   // TBS_AUTOTICKS
+    let _ = sendMsg ctrl 0x406 1 (100 <<< 16)              // TBM_SETRANGE 0..100
+    app.hscrolls <- HscCons (ctrl, onChange, app.hscrolls)
+    ctrl
+
+let trackPos (tb: int) : int = sendMsg tb 0x400 0 0        // TBM_GETPOS
+let setTrack (tb: int) (pos: int) : unit =
+    let _ = sendMsg tb 0x405 1 pos                         // TBM_SETPOS redraw=TRUE
+    ()
 
 /// Register a custom-paint callback for the window's client area (double-buffered).
 let onPaintArea (f: int -> unit) : unit =
