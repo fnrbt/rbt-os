@@ -708,6 +708,8 @@ let win32Call5 (importId: int) (a0: int) (a1: int) (a2: int) (a3: int) (a4: int)
 let win32Call6 (importId: int) (a0: int) (a1: int) (a2: int) (a3: int) (a4: int) (a5: int) : int = 0
 [<CompilerIntrinsic("win32_call7")>]
 let win32Call7 (importId: int) (a0: int) (a1: int) (a2: int) (a3: int) (a4: int) (a5: int) (a6: int) : int = 0
+[<CompilerIntrinsic("win32_call9")>]
+let win32Call9 (importId: int) (a0: int) (a1: int) (a2: int) (a3: int) (a4: int) (a5: int) (a6: int) (a7: int) (a8: int) : int = 0
 [<CompilerIntrinsic("win32_call12")>]
 let win32Call12 (importId: int) (a0: int) (a1: int) (a2: int) (a3: int) (a4: int) (a5: int) (a6: int) (a7: int) (a8: int) (a9: int) (a10: int) (a11: int) : int = 0
 [<CompilerIntrinsic("win32_iat_ptr")>]
@@ -777,23 +779,50 @@ let W32_KillTimer = 27
 [<Literal>]
 let W32_GetClientRect = 28
 [<Literal>]
-let W32_CreateSolidBrush = 29
+let W32_SetWindowTextA = 29
 [<Literal>]
-let W32_Rectangle = 30
+let W32_GetWindowTextA = 30
 [<Literal>]
-let W32_TextOutA = 31
+let W32_SendMessageA = 31
 [<Literal>]
-let W32_SetTextColor = 32
+let W32_EnableWindow = 32
 [<Literal>]
-let W32_SetBkColor = 33
+let W32_MoveWindow = 33
 [<Literal>]
-let W32_SetBkMode = 34
+let W32_CreateSolidBrush = 34
 [<Literal>]
-let W32_SelectObject = 35
+let W32_Rectangle = 35
 [<Literal>]
-let W32_DeleteObject = 36
+let W32_TextOutA = 36
 [<Literal>]
-let W32_GetStockObject = 37
+let W32_SetTextColor = 37
+[<Literal>]
+let W32_SetBkColor = 38
+[<Literal>]
+let W32_SetBkMode = 39
+[<Literal>]
+let W32_SelectObject = 40
+[<Literal>]
+let W32_DeleteObject = 41
+[<Literal>]
+let W32_GetStockObject = 42
+[<Literal>]
+let W32_CreateCompatibleDC = 43
+[<Literal>]
+let W32_CreateCompatibleBitmap = 44
+[<Literal>]
+let W32_BitBlt = 45
+[<Literal>]
+let W32_DeleteDC = 46
+// more window messages
+[<Literal>]
+let WM_COMMAND = 273
+[<Literal>]
+let WM_CTLCOLORSTATIC = 312
+[<Literal>]
+let WM_CTLCOLOREDIT = 307
+[<Literal>]
+let WM_CTLCOLORBTN = 309
 // Window message ids
 [<Literal>]
 let WM_DESTROY = 2
@@ -1428,6 +1457,7 @@ let private emitWin32 (argv: string[]) =
         Fsc.CodeGen.win32IatSlotVA <- Fsc.BootImage.Win32.iatSlotVA layout
         Fsc.CodeGen.win32ScratchVA <- Fsc.BootImage.Win32.scratchVA layout
         Fsc.CodeGen.win32WndProcThunkVA <- Fsc.BootImage.Win32.wndProcThunkVA layout
+        Fsc.CodeGen.win32IatTableVA <- Fsc.BootImage.Win32.iatPtrTableVA layout
         Fsc.CodeGen.resetStringVirtual (Fsc.BootImage.Win32.strBlobVA pass1.Code.Length)
 
         // Pass 2: recompile with real string/IAT/scratch VAs (identical sizes).

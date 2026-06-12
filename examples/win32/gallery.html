@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>fsc → Win32: a fine-grained reactive UI gallery</title>
+<style>
+  :root { --ink:#1d2430; --mut:#5a6675; --line:#e3e7 ; --accent:#3b82f6; --bg:#f6f7f9; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.6 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
+         color:#1d2430; background:#f6f7f9; }
+  header { max-width:880px; margin:0 auto; padding:48px 24px 8px; }
+  h1 { font-size:30px; margin:0 0 6px; letter-spacing:-.01em; }
+  .sub { color:#5a6675; font-size:16px; margin:0 0 18px; }
+  main { max-width:880px; margin:0 auto; padding:8px 24px 64px; }
+  .lead { background:#fff; border:1px solid #e3e7ee; border-radius:12px; padding:20px 22px; margin:18px 0 34px; }
+  .lead h2 { font-size:16px; margin:0 0 10px; }
+  .lead ul { margin:8px 0 0; padding-left:20px; }
+  .lead li { margin:4px 0; color:#39424f; }
+  .lead code, code.inline { background:#eef1f5; border-radius:4px; padding:1px 5px; font-size:13px;
+                            font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  .card { background:#fff; border:1px solid #e3e7ee; border-radius:12px; overflow:hidden;
+          margin:0 0 28px; box-shadow:0 1px 2px rgba(20,30,50,.04); }
+  .card .head { padding:18px 22px 0; }
+  .card h3 { font-size:19px; margin:0; }
+  .card .tag { display:inline-block; font-size:12px; color:#3b82f6; background:#eaf1fe;
+               border-radius:999px; padding:2px 10px; margin-left:8px; vertical-align:middle; }
+  .card p { color:#39424f; margin:10px 22px 14px; }
+  .shotwrap { background:#eceff3; border-top:1px solid #e3e7ee; border-bottom:1px solid #e3e7ee;
+              padding:24px; text-align:center; }
+  .shotwrap img { max-width:100%; border:1px solid #cfd6e0; border-radius:6px; background:#fff;
+                  box-shadow:0 4px 14px rgba(20,30,50,.10); }
+  pre { margin:0; padding:18px 22px; background:#0f1622; color:#d7e0ee; overflow:auto;
+        font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  pre .k { color:#8fb4ff; } pre .c { color:#6b7a90; font-style:italic; } pre .s { color:#9be0a8; }
+  .props { margin:14px 22px 20px; display:flex; flex-wrap:wrap; gap:8px; }
+  .prop { font-size:12px; color:#3a4654; background:#eef1f5; border:1px solid #e1e6ec;
+          border-radius:6px; padding:4px 9px; }
+  footer { max-width:880px; margin:0 auto; padding:0 24px 60px; color:#7a8696; font-size:13px; }
+  a { color:#2563eb; text-decoration:none; } a:hover { text-decoration:underline; }
+</style>
+</head>
+<body>
+<header>
+  <h1>A fine-grained reactive UI, compiled F# → 32-bit Win32</h1>
+  <p class="sub">Native windows and controls driven by SolidJS-style signals — built with the
+  <code>fsc</code> compiler (F# subset → x86 machine code → PE32), no .NET, no runtime.</p>
+</header>
+
+<main>
+  <div class="lead">
+    <h2>How the reactivity works</h2>
+    <p>A tiny reactive core (<code>reactive.fs</code>, ~130 lines) models
+    <code>createSignal</code> / <code>createMemo</code> / <code>createEffect</code> after SolidJS:</p>
+    <ul>
+      <li><b>Dependency tracking</b> — reading a signal inside a computation subscribes it; each
+          re-run <b>reconciles</b> its dependencies, so it stays subscribed only to what it currently reads.</li>
+      <li><b>Lazy memos</b> — a memo recomputes only when read while stale, so a diamond
+          (<code>a→b</code>, <code>a→c</code>, <code>b&amp;c→effect</code>) runs the effect <b>once</b> per change.</li>
+      <li><b>Change coalescing</b> — <code class="inline">batch</code> groups writes so dependent effects flush once;
+          synchronous propagation never double-runs a node.</li>
+      <li><b>Fine-grained output</b> — an effect updates exactly one control via
+          <code>SetWindowText</code> (the OS repaints just that control), or damages one rectangle
+          via <code>InvalidateRect</code> and repaints it through an offscreen buffer — no full-window
+          redraw, no flashing.</li>
+    </ul>
+    <p style="margin:12px 0 0">The demos recreate tasks from
+    <a href="https://eugenkiss.github.io/7guis/tasks/">7GUIs</a>, a well-known GUI-framework benchmark.</p>
+  </div>
+
+  <div class="card">
+    <div class="head"><h3>Counter <span class="tag">7GUIs · Task 1</span></h3></div>
+    <p>A label bound to a <code>count</code> signal; the button increments it. The label has its own
+    effect, so a click repaints only that one static control.</p>
+    <div class="shotwrap"><img src="shots/counter.png" alt="Counter at 42"></div>
+    <pre><span class="k">let</span> count = createSignal 0
+addButton <span class="s">"Count"</span> 140 30 100 30 (<span class="k">fun</span> _ -> set count (get count + 1))
+<span class="c">// fine-grained binding: when count changes, just this label repaints</span>
+createEffect (<span class="k">fun</span> () -> setInt lbl (get count))</pre>
+    <div class="props">
+      <span class="prop">real BUTTON / STATIC controls</span>
+      <span class="prop">WM_COMMAND → signal</span>
+      <span class="prop">per-control update</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="head"><h3>Temperature Converter <span class="tag">7GUIs · Task 2</span></h3></div>
+    <p>Typing in either EDIT field converts into the other (C = (F−32)·5⁄9, F = C·9⁄5+32). Each handler
+    updates only the opposite field, guarded against the <code>EN_CHANGE</code> our own write produces.
+    Here 100&nbsp;°C was entered and 212&nbsp;°F appeared.</p>
+    <div class="shotwrap"><img src="shots/temp.png" alt="100 Celsius equals 212 Fahrenheit"></div>
+    <pre>addEdit <span class="s">""</span> 24 28 64 24 (<span class="k">fun</span> self ->
+    <span class="k">if</span> busy.value = 0 <span class="k">then</span>
+        <span class="k">let</span> c = getInt self
+        busy.value <- 1
+        setInt (ptrRead32 fSlot) (c * 9 / 5 + 32)   <span class="c">// update only F</span>
+        busy.value <- 0)</pre>
+    <div class="props">
+      <span class="prop">EDIT input · EN_CHANGE</span>
+      <span class="prop">bidirectional</span>
+      <span class="prop">re-entrancy guard</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="head"><h3>Timer <span class="tag">7GUIs · Task 4</span></h3></div>
+    <p>A 100&nbsp;ms <code>WM_TIMER</code> bumps an <code>elapsed</code> signal; effects fan out to a
+    custom-drawn gauge and a live readout. The gauge damages <em>only its own rectangle</em> and repaints
+    through an offscreen buffer, so it animates smoothly with no flicker and without disturbing the
+    controls. +/− change the duration (the timer resumes if it grows past the elapsed time); Reset zeroes it.</p>
+    <div class="shotwrap"><img src="shots/timer.png" alt="Timer gauge at 2.0 of 5.0 seconds"></div>
+    <pre><span class="k">let</span> elapsed = createSignal 0      <span class="c">// tenths of a second</span>
+<span class="c">// when elapsed/duration change, damage ONLY the gauge rectangle</span>
+createEffect (<span class="k">fun</span> () -> get elapsed; get duration; damage 22 18 304 32)
+onTick 100 (<span class="k">fun</span> () ->
+    <span class="k">if</span> get elapsed < get duration <span class="k">then</span> set elapsed (get elapsed + 1))</pre>
+    <div class="props">
+      <span class="prop">continuous updates (10 Hz)</span>
+      <span class="prop">custom-drawn + double-buffered</span>
+      <span class="prop">precise InvalidateRect</span>
+      <span class="prop">no flashing</span>
+    </div>
+  </div>
+</main>
+
+<footer>
+  Compiled with <code>fsc --emit-win32</code> and run under wine. Sources in
+  <code>examples/win32/</code>: <code>reactive.fs</code> (core), <code>win32ui.fs</code> (widgets),
+  and <code>demo_counter.fs</code> / <code>demo_temp.fs</code> / <code>demo_timer.fs</code>.
+  Benchmark tasks © <a href="https://eugenkiss.github.io/7guis/">7GUIs</a> (Eugen Kiss).
+</footer>
+</body>
+</html>

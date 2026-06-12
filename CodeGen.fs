@@ -267,6 +267,8 @@ let mutable win32IatSlotVA : int -> int64 = fun _ -> 0x40000000L
 let mutable win32ScratchVA : int64 = 0x40000000L
 /// VA of the stdcall→internal WndProc bridge baked into the image.
 let mutable win32WndProcThunkVA : int64 = 0x40000000L
+/// VA of the contiguous id→IAT-slot table (win32_call with a runtime import id).
+let mutable win32IatTableVA : int64 = 0x40000000L
 
 /// Enable (base <> 0) or disable (base = 0) virtual string addressing.
 let resetStringVirtual (baseAddr: int64) =
@@ -1835,25 +1837,27 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                     freeAtoms ctx args
                     SA.seqList [SA.Instr(stgi()); SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)]
                 | s when s.StartsWith("win32_call") ->
-                    // win32_callN(idx, a0..a(N-1)): stdcall an imported function.
-                    // First arg is the literal import id; the rest are pushed
-                    // right-to-left. The callee (stdcall) cleans its own args.
-                    let idx =
-                        match args with
-                        | Low.Lit(LIR.LInt n) :: _ -> int n
-                        | _ -> failwith "win32_call: import id must be a literal"
+                    // win32_callN(id, a0..a(N-1)): stdcall an imported function.
+                    // The id is the FIRST arg; the rest are pushed right-to-left.
+                    // The callee (stdcall) cleans its own args. The id may be a
+                    // literal or a register, so dispatch through the contiguous
+                    // id->IAT-slot table:  EAX = [table + id*4];  call [EAX].
+                    let idAtom = List.head args
                     let callArgs = List.tail args
                     let spill = spillCallerSaveRegs ctx
                     let pushes =
                         callArgs |> List.rev |> List.map (fun a ->
                             SA.seqList [loadAtom ctx a; SA.Instr(X64.push Reg.RAX)]) |> SA.seqList
+                    let loadId = loadAtomTo ctx idAtom Reg.RAX
                     freeAtoms ctx args
-                    let slotVA = win32IatSlotVA idx
-                    let callAbs = Array.append [| 0xFFuy; 0x15uy |] (System.BitConverter.GetBytes(int32 slotVA))
+                    // mov eax, [tableVA + eax*4]   (8B 04 85 disp32)
+                    let tableLoad =
+                        Array.append [| 0x8Buy; 0x04uy; 0x85uy |] (System.BitConverter.GetBytes(int32 win32IatTableVA))
                     SA.seqList [
-                        spill; pushes
+                        spill; pushes; loadId
                         SA.Instr(movMemDisp32Reg arch.RegCtx Ctx.CtxOff.AllocPtr arch.RegAlloc)
-                        SA.Instr(callAbs)
+                        SA.Instr(tableLoad)
+                        SA.Instr([| 0xFFuy; 0x10uy |])   // call dword [eax]
                         SA.Instr(movRegMemDisp32 arch.RegAlloc arch.RegCtx Ctx.CtxOff.AllocPtr)
                     ]
                 | "win32_iat_ptr" ->

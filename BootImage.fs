@@ -612,8 +612,8 @@ module Win32 =
     /// shared with the userPrelude W32_* constants in Main.fs — keep in sync.
     let importGroups = [
         "kernel32.dll", [| "ExitProcess"; "VirtualAlloc"; "GetStdHandle"; "WriteFile"; "Sleep"; "GetModuleHandleA" |]
-        "user32.dll",   [| "MessageBoxA"; "RegisterClassA"; "CreateWindowExA"; "DefWindowProcA"; "ShowWindow"; "UpdateWindow"; "GetDC"; "ReleaseDC"; "PeekMessageA"; "TranslateMessage"; "DispatchMessageA"; "FillRect"; "InvalidateRect"; "GetMessageA"; "PostQuitMessage"; "IsWindow"; "LoadCursorA"; "GetAsyncKeyState"; "BeginPaint"; "EndPaint"; "SetTimer"; "KillTimer"; "GetClientRect" |]
-        "gdi32.dll",    [| "CreateSolidBrush"; "Rectangle"; "TextOutA"; "SetTextColor"; "SetBkColor"; "SetBkMode"; "SelectObject"; "DeleteObject"; "GetStockObject" |]
+        "user32.dll",   [| "MessageBoxA"; "RegisterClassA"; "CreateWindowExA"; "DefWindowProcA"; "ShowWindow"; "UpdateWindow"; "GetDC"; "ReleaseDC"; "PeekMessageA"; "TranslateMessage"; "DispatchMessageA"; "FillRect"; "InvalidateRect"; "GetMessageA"; "PostQuitMessage"; "IsWindow"; "LoadCursorA"; "GetAsyncKeyState"; "BeginPaint"; "EndPaint"; "SetTimer"; "KillTimer"; "GetClientRect"; "SetWindowTextA"; "GetWindowTextA"; "SendMessageA"; "EnableWindow"; "MoveWindow" |]
+        "gdi32.dll",    [| "CreateSolidBrush"; "Rectangle"; "TextOutA"; "SetTextColor"; "SetBkColor"; "SetBkMode"; "SelectObject"; "DeleteObject"; "GetStockObject"; "CreateCompatibleDC"; "CreateCompatibleBitmap"; "BitBlt"; "DeleteDC" |]
     ]
     let imports = importGroups |> List.collect (fun (_, fns) -> List.ofArray fns) |> List.toArray
     let numImports = imports.Length
@@ -766,7 +766,7 @@ module Win32 =
     type Layout = {
         StubOff: int; PutcOff: int; GcAbortOff: int; ThunkOff: int; CodeOff: int
         StrBlobOff: int; FuncTableOff: int; BuiltinTableOff: int
-        CtxOff: int; HStdOutOff: int; ScratchOff: int
+        CtxOff: int; HStdOutOff: int; ScratchOff: int; IatPtrTableOff: int
         ImportDirOff: int; IltOff: int; IatOff: int
         NameOffsets: int[]; DllNameOffsets: int[]; TextSize: int
     }
@@ -787,7 +787,9 @@ module Win32 =
         let ctxOff = align 8 (builtinTableOff + numBuiltins * 8)
         let hStdOutOff = ctxOff + Ctx.CtxOff.ContextSize
         let scratchOff = align 16 (hStdOutOff + 8)
-        let importDirOff = align 4 (scratchOff + scratchSize)
+        // contiguous id -> IAT-slot-VA table, so win32_call works with a runtime id
+        let iatPtrTableOff = scratchOff + scratchSize
+        let importDirOff = align 4 (iatPtrTableOff + numImports * 4)
         let iltOff = importDirOff + 20 * (numDlls + 1)
         let iatOff = iltOff + totalThunks * 4
         let namesOff = iatOff + totalThunks * 4
@@ -802,7 +804,7 @@ module Win32 =
         let textSize = dllNamesStart + (importGroups |> List.sumBy (fun (dll, _) -> dll.Length + 1))
         { StubOff = stubOff; PutcOff = putcOff; GcAbortOff = gcAbortOff; ThunkOff = thunkOff; CodeOff = codeOff
           StrBlobOff = strBlobOff; FuncTableOff = funcTableOff; BuiltinTableOff = builtinTableOff
-          CtxOff = ctxOff; HStdOutOff = hStdOutOff; ScratchOff = scratchOff
+          CtxOff = ctxOff; HStdOutOff = hStdOutOff; ScratchOff = scratchOff; IatPtrTableOff = iatPtrTableOff
           ImportDirOff = importDirOff; IltOff = iltOff; IatOff = iatOff
           NameOffsets = nameOffsets; DllNameOffsets = dllNameOffsets; TextSize = textSize }
 
@@ -811,6 +813,8 @@ module Win32 =
     let iatSlotVA (lay: Layout) (g: int) = vaOfOff (lay.IatOff + thunkIndex.[g] * 4)
     let scratchVA (lay: Layout) = vaOfOff lay.ScratchOff
     let wndProcThunkVA (lay: Layout) = vaOfOff lay.ThunkOff
+    /// VA of the contiguous table mapping import id -> its IAT slot VA.
+    let iatPtrTableVA (lay: Layout) = vaOfOff lay.IatPtrTableOff
 
     /// VA of the string blob given the compiled code length (8-aligned).
     let strBlobVA (codeLen: int) : int64 =
@@ -886,6 +890,10 @@ let buildWin32PE (code: byte[]) (stringBlob: byte[]) (funcTable: (string * int) 
     // Hint/name entries
     Win32.imports |> Array.iteri (fun g s ->
         writeStr text (lay.NameOffsets.[g] + 2) s s.Length)
+
+    // Contiguous id -> IAT-slot-VA table (lets win32_call dispatch with a runtime id)
+    Win32.imports |> Array.iteri (fun g _ ->
+        writeU32 text (lay.IatPtrTableOff + g * 4) (uint32 (Win32.iatSlotVA lay g)))
 
     // --- PE headers ---
     let fileAlignment = 0x200

@@ -1,143 +1,144 @@
-/// A tiny fine-grained reactive layer (SolidJS-style signals) wired to the
-/// Win32 damage/repaint model: writing a signal marks the window dirty
-/// (InvalidateRect), Windows coalesces the damage and sends WM_PAINT, and the
-/// registered render reads the signals back. Windows' WM_PAINT batching is the
-/// scheduler; the signal graph is the dependency tracker.
+/// A fine-grained reactive core modelled on SolidJS (signals, memos, effects).
 ///
-/// Compile after win32.fs:
-///   --emit-win32 out.exe examples/win32/win32.fs examples/win32/reactive.fs prog.fs
+/// Faithful properties:
+///  - dependency tracking: reading a signal inside a computation subscribes it
+///  - dependency reconciliation: a computation drops its old sources each run
+///    (cleanNode), so it only stays subscribed to what it currently reads
+///  - lazy memos: a memo recomputes only when read while stale (pull), so a
+///    diamond (A -> B, A -> C, B&C -> effect) runs the effect ONCE per change
+///  - eager batched effects: a write queues affected effects and flushes them
+///    after the propagation; batch() coalesces many writes into one flush
 [<AutoOpen>]
 module Reactive
 
-// ----------------------------------------------------------------------------
-// Fine-grained reactive core
-// ----------------------------------------------------------------------------
+// state: 0 = clean, 1 = stale
+// `compute` holds a memo's recompute fn; `effect` holds an effect's side-effect
+// fn. They are stored UNWRAPPED (the user closure directly) — wrapping a closure
+// that captures a module-level mutable in another closure loses the box, so the
+// effect must be the user's own closure, not an adapter around it.
+type Node = {
+    mutable value: int
+    mutable compute: unit -> int
+    mutable effect: unit -> unit
+    mutable observers: NodeList   // computations that depend on this node
+    mutable sources: NodeList     // nodes this computation depends on
+    mutable state: int
+    mutable isMemo: bool
+    mutable isEffect: bool
+}
+and NodeList = NNil | NCons of Node * NodeList
 
-// A subscriber list is a linked list of effects (unit -> unit closures).
-type EffList =
-    | ENil
-    | ECons of (unit -> unit) * EffList
+// ---- identity-based node lists (records would compare structurally and loop
+//      on the cyclic graph, so compare heap addresses via objAddr) ----
+let nodeEq (a: Node) (b: Node) : bool = objAddr a = objAddr b
 
-type Sig = { mutable v: int; mutable subs: EffList }
-
-// The effect currently executing (so reads can subscribe it). obsActive guards
-// reads that happen outside any effect (e.g. inside a render).
-let mutable obsActive = false
-let mutable obsClosure : (unit -> unit) = fun () -> ()
-
-// The window to damage on change.
-let mutable appHwnd = 0
-
-// The render/tick callbacks are invoked from the *cold* WndProc path (Windows
-// calls the thunk, which can't carry the hidden box params that module-level
-// mutables would need). So we stash their closure pointers in fixed scratch
-// slots and call them through call_closure1, keeping wndDispatch free of any
-// module-mutable references (so it compiles to exactly its 4 declared params).
-// The render/tick closure pointers live at win32Scratch()+300 / +304. These
-// MUST be written as raw integer literals at every use site (not named
-// bindings): wndDispatch is called "cold" by the thunk with exactly 4 args, so
-// it must reference no top-level binding — this compiler would otherwise pass
-// such a binding as a hidden leading parameter and shift hwnd/msg/wparam/lparam.
-
-let rec runAll (lst: EffList) : unit =
+let rec listHas (n: Node) (lst: NodeList) : bool =
     match lst with
-    | ENil -> ()
-    | ECons (f, rest) ->
-        f ()
-        runAll rest
+    | NNil -> false
+    | NCons (h, t) -> if nodeEq h n then true else listHas n t
 
-let createSignal (init: int) : Sig = { v = init; subs = ENil }
+let rec listDrop (n: Node) (lst: NodeList) : NodeList =
+    match lst with
+    | NNil -> NNil
+    | NCons (h, t) -> if nodeEq h n then listDrop n t else NCons (h, listDrop n t)
 
-/// Read a signal. Inside an effect this subscribes the effect to the signal.
-let get (s: Sig) : int =
-    if obsActive then s.subs <- ECons (obsClosure, s.subs)
-    s.v
+let rec listEach (f: Node -> unit) (lst: NodeList) : unit =
+    match lst with
+    | NNil -> ()
+    | NCons (h, t) -> f h; listEach f t
 
-/// Write a signal: re-run subscribers, then damage the window so WM_PAINT
-/// repaints with the new value.
-let set (s: Sig) (nv: int) : unit =
-    if nv <> s.v then
-        s.v <- nv
-        runAll s.subs
-        if appHwnd <> 0 then
-            let _ = win32Call3 W32_InvalidateRect appHwnd 0 1
-            ()
+// ---- globals ----
+let mkNode (v: int) : Node =
+    { value = v; compute = (fun () -> 0); effect = (fun () -> ()); observers = NNil; sources = NNil
+      state = 0; isMemo = false; isEffect = false }
 
-/// Run an effect now and re-run it whenever a signal it read changes.
-let createEffect (fn: unit -> unit) : unit =
-    let pa = obsActive
-    let pc = obsClosure
-    obsActive <- true
-    obsClosure <- fn
-    fn ()
-    obsActive <- pa
-    obsClosure <- pc
+let mutable curListener = mkNode 0   // the running computation (when tracking)
+let mutable tracking = false
+let mutable inBatch = false
+let mutable pending : NodeList = NNil   // effects queued for the next flush
 
-/// A derived signal that recomputes only when its dependencies change.
-let createMemo (fn: unit -> int) : Sig =
-    let s = createSignal 0
-    createEffect (fun () -> set s (fn ()))
-    s
+let subscribe (source: Node) (obs: Node) : unit =
+    if not (listHas obs source.observers) then source.observers <- NCons (obs, source.observers)
+    if not (listHas source obs.sources) then obs.sources <- NCons (source, obs.sources)
 
-// ----------------------------------------------------------------------------
-// Damage-driven window — WM_PAINT runs the render, signals trigger the damage
-// ----------------------------------------------------------------------------
+// read / update / mark are mutually recursive
+let rec read (n: Node) : int =
+    if n.isMemo && n.state = 1 then updateNode n
+    if tracking then subscribe n curListener
+    n.value
 
-/// Create a reactive window and run it until closed.
-///   render hdc : paint the current state (reads signals)
-///   tick _     : called every `intervalMs` ms (a WM_TIMER source); update state
-///
-/// Windows dispatches messages into a *closure* `wp` (built here, capturing
-/// render and tick) through the baked thunk. A closure is used rather than a
-/// top-level function because its (env, hwnd, msg, wparam, lparam) parameter
-/// shape is stable, whereas this compiler gives top-level functions
-/// unpredictable hidden capture parameters that the cold call can't supply.
-let runReactiveApp (title: string) (width: int) (height: int) (bg: int)
-                   (intervalMs: int) (render: int -> unit) (tick: int -> unit) : unit =
-    let wp = fun (hwnd: int) (msg: int) (wparam: int) (lparam: int) ->
-        if msg = WM_DESTROY then
-            let _ = win32Call1 W32_PostQuitMessage 0
-            0
-        elif msg = WM_PAINT then
-            let ps = win32Scratch () + 200
-            let hdc = win32Call2 W32_BeginPaint hwnd ps
-            render hdc
-            let _ = win32Call2 W32_EndPaint hwnd ps
-            0
-        elif msg = WM_TIMER then
-            tick 0
-            0
-        else
-            win32Call4 W32_DefWindowProcA hwnd msg wparam lparam
-    let sc = win32Scratch ()
-    // Publish the WndProc closure where the thunk reads it (before any window).
-    ptrWrite32 (sc + 296) (objAddr wp)
-    let hInst = win32Call1 W32_GetModuleHandleA 0
-    let cursor = win32Call2 W32_LoadCursorA 0 32512
-    let bgBrush = win32Call1 W32_CreateSolidBrush bg
-    ptrWrite32 (sc + 0) 0
-    ptrWrite32 (sc + 4) (win32WndProcThunk ())
-    ptrWrite32 (sc + 8) 0
-    ptrWrite32 (sc + 12) 0
-    ptrWrite32 (sc + 16) hInst
-    ptrWrite32 (sc + 20) 0
-    ptrWrite32 (sc + 24) cursor
-    ptrWrite32 (sc + 28) bgBrush
-    ptrWrite32 (sc + 32) 0
-    ptrWrite32 (sc + 36) (strData "fscrx")
-    let _ = win32Call1 W32_RegisterClassA sc
-    let hwnd = win32Call12 W32_CreateWindowExA 0 (strData "fscrx") (strData title) 0x10CF0000 160 120 width height 0 0 hInst 0
-    appHwnd <- hwnd
-    let _ = win32Call2 W32_ShowWindow hwnd 5
-    let _ = win32Call1 W32_UpdateWindow hwnd
-    let _ = win32Call4 W32_SetTimer hwnd 1 intervalMs 0
-    // Blocking message loop; returns when the window is closed (WM_QUIT).
-    let m = sc + 64
-    let mutable running = true
-    while running do
-        let got = win32Call4 W32_GetMessageA m 0 0 0
-        if got = 0 then running <- false
-        else
-            let _ = win32Call1 W32_TranslateMessage m
-            let _ = win32Call1 W32_DispatchMessageA m
-            ()
+and cleanNode (n: Node) : unit =
+    // drop this computation from every source's observer list, then forget them
+    listEach (fun s -> s.observers <- listDrop n s.observers) n.sources
+    n.sources <- NNil
+
+and updateNode (n: Node) : unit =
+    cleanNode n
+    n.state <- 0
+    let prevL = curListener
+    let prevT = tracking
+    curListener <- n
+    tracking <- true
+    if n.isEffect then
+        n.effect ()
+        curListener <- prevL
+        tracking <- prevT
+    else
+        let v = n.compute ()
+        curListener <- prevL
+        tracking <- prevT
+        if v <> n.value then
+            n.value <- v
+            markStale n   // memo value changed: propagate to its observers
+
+and markStale (n: Node) : unit =
+    listEach (fun o ->
+        if o.state = 0 then
+            o.state <- 1
+            if o.isEffect then pending <- NCons (o, pending)
+            if o.isMemo then markStale o)   // memos are lazy; just mark them dirty
+        n.observers
+
+let flushEffects () : unit =
+    // run queued effects, one at a time; running one may queue more (cascades)
+    let mutable go = true
+    while go do
+        match pending with
+        | NNil -> go <- false
+        | NCons (e, rest) ->
+            pending <- rest
+            if e.state = 1 then updateNode e
+
+// ---- public API ----
+let createSignal (v: int) : Node = mkNode v
+
+let get (n: Node) : int = read n
+
+let set (n: Node) (v: int) : unit =
+    if v <> n.value then
+        n.value <- v
+        markStale n
+        if not inBatch then flushEffects ()
+
+let createMemo (f: unit -> int) : Node =
+    let n = mkNode 0
+    n.compute <- f
+    n.isMemo <- true
+    n.state <- 1   // lazy: computed on first read
+    n
+
+let createEffect (f: unit -> unit) : Node =
+    let n = mkNode 0
+    n.effect <- f
+    n.isEffect <- true
+    updateNode n   // run now to capture dependencies
+    n
+
+/// Group writes so dependent effects run once after all of them (coalescing).
+let batch (f: unit -> unit) : unit =
+    let was = inBatch
+    inBatch <- true
+    f ()
+    if not was then
+        inBatch <- false
+        flushEffects ()
