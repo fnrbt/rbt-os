@@ -850,6 +850,10 @@ let W32_CloseHandle = 62
 let W32_GetPrivateProfileStringA = 63
 [<Literal>]
 let W32_WritePrivateProfileStringA = 64
+[<Literal>]
+let W32_CreateFontA = 65
+[<Literal>]
+let W32_GetTextExtentPoint32A = 66
 // more window messages
 [<Literal>]
 let WM_COMMAND = 273

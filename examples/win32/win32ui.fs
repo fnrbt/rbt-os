@@ -251,6 +251,16 @@ let addEdit (text: string) (x: int) (y: int) (w: int) (h: int) (onChange: int ->
     app.cmds <- CmdCons (id, 0x300, onChange, app.cmds)  // EN_CHANGE = 0x300
     ctrl
 
+/// A multi-line edit box (notes/log pane). ES_MULTILINE | ES_AUTOVSCROLL |
+/// ES_WANTRETURN (so Enter inserts a newline rather than pressing the default
+/// button under IsDialogMessage) | WS_VSCROLL | WS_TABSTOP; WS_EX_CLIENTEDGE.
+let addEditML (text: string) (x: int) (y: int) (w: int) (h: int) (onChange: int -> unit) : int =
+    let id = mkId ()
+    // WS_BORDER|WS_VSCROLL|WS_TABSTOP|ES_WANTRETURN|ES_AUTOVSCROLL|ES_MULTILINE
+    let ctrl = mkControl "EDIT" text 0x200 0xA11044 x y w h id
+    app.cmds <- CmdCons (id, 0x300, onChange, app.cmds)
+    ctrl
+
 // ---- common-control widgets (Control Spy's roster) ----
 let sendMsg (ctrl: int) (msg: int) (wparam: int) (lparam: int) : int =
     win32Call4 W32_SendMessageA ctrl msg wparam lparam
@@ -492,6 +502,28 @@ let damage (x: int) (y: int) (w: int) (h: int) : unit =
     ptrWrite32 (r + 12) (y + h)
     let _ = win32Call3 W32_InvalidateRect app.hwnd r 0    // bErase = FALSE
     ()
+
+// ---- fonts ----
+/// Create a font. height is in pixels (negative = cell height, the usual
+/// convention); weight 400 = normal, 700 = bold; face is the family name.
+let makeFont (height: int) (weight: int) (italic: int) (face: string) : int =
+    win32Call12 W32_CreateFontA (0 - height) 0 0 0 weight italic 0 0 1 0 0 (strData face)
+
+/// Apply a font to a control (WM_SETFONT, redraw).
+let setFont (ctrl: int) (font: int) : unit =
+    let _ = sendMsg ctrl 0x30 font 1
+    ()
+
+/// Width in pixels of `s` rendered in the app's default GUI font. Uses a
+/// scratch SIZE struct and a screen DC selected with the font.
+let textWidth (s: string) : int =
+    let dc = win32Call2 W32_GetDC app.hwnd 0
+    let old = win32Call2 W32_SelectObject dc app.font
+    let sz = win32Scratch () + 660
+    let _ = win32Call4 W32_GetTextExtentPoint32A dc (strData s) (String.length s) sz
+    let _ = win32Call2 W32_SelectObject dc old
+    let _ = win32Call2 W32_ReleaseDC app.hwnd dc
+    ptrRead32 sz
 
 // ---- GDI drawing helpers for custom-paint areas ----
 let rgb (r: int) (g: int) (b: int) : int = r ||| (g <<< 8) ||| (b <<< 16)

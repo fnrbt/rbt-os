@@ -46,6 +46,7 @@ let importGroups = [
     "user32.dll",   [| "IsDialogMessageA"; "CreateAcceleratorTableA"; "TranslateAcceleratorA" |]
     "comdlg32.dll", [| "GetOpenFileNameA"; "GetSaveFileNameA" |]
     "kernel32.dll", [| "CreateFileA"; "ReadFile"; "CloseHandle"; "GetPrivateProfileStringA"; "WritePrivateProfileStringA" |]
+    "gdi32.dll",    [| "CreateFontA"; "GetTextExtentPoint32A" |]
 ]
 let imports = importGroups |> List.collect (fun (_, fns) -> List.ofArray fns) |> List.toArray
 let numImports = imports.Length

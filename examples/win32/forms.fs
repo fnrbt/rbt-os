@@ -44,11 +44,18 @@ let private arenaInit () : unit =
 let mutable private accelCount = 0
 let private accelBase () : int = formsArena    // up to 64 entries * 6 = 384 B
 
+// A bold heading font (16 px, weight 700), created once per process.
+let mutable headingFontH = 0
+let mutable monoFontH = 0
+
 /// Create the form window (VB6: a Form). Width is the outer width; height is
 /// a working height — call fitForm at the end to shrink-wrap the content.
 let newForm (title: string) (width: int) (height: int) : Form =
     arenaInit ()
     let h = createUIWindow title width height (rgb 240 240 240)
+    if headingFontH = 0 then
+        headingFontH <- makeFont 16 700 0 "Segoe UI"
+        monoFontH <- makeFont 13 400 0 "Consolas"
     let rc = win32Scratch () + 920
     let _ = win32Call2 W32_GetClientRect h rc
     let cw = ptrRead32 (rc + 8)
@@ -103,11 +110,32 @@ let listBox (f: Form) (rows: int) (onSel: int -> unit) : int =
     c
 
 /// Command button at the cursor, flowing left to right (VB6: CommandButton).
-/// Follow a run of buttons with endRow.
+/// Width follows the UX rule "75 px minimum, grow to fit the caption" — the
+/// caption is measured and padded, so "&Create" and "Save && Close" both look
+/// right without a manual width. Follow a run of buttons with endRow.
 let button (f: Form) (caption: string) (onClick: int -> unit) : int =
-    let b = addButton caption f.cx f.cy btnW btnH onClick
-    f.cx <- f.cx + btnW + gapRelated
+    // strip a single & (mnemonic marker) before measuring
+    let textW = textWidth caption
+    let w =
+        let want = textW + 22       // ~11 px padding each side
+        if want < btnW then btnW else want
+    let b = addButton caption f.cx f.cy w btnH onClick
+    f.cx <- f.cx + w + gapRelated
     b
+
+/// A bold section heading (VB6: a Label with a bigger/bold font), full width.
+let heading (f: Form) (text: string) : int =
+    let c = addLabel text f.cx f.cy f.bodyW (lblH + 4)
+    setFont c headingFontH
+    f.cy <- f.cy + lblH + 4 + gapRelated
+    c
+
+/// A multi-line text area, `rows` lines tall (VB6: a multi-line TextBox).
+let textArea (f: Form) (rows: int) (onChange: int -> unit) : int =
+    let hh = rows * (lblH + 3) + 6
+    let c = addEditML "" f.cx f.cy f.bodyW hh onChange
+    f.cy <- f.cy + hh + gapRelated
+    c
 
 /// End a flowed row (e.g. of buttons): cursor returns to the left margin on
 /// the next row.
