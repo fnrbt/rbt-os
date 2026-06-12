@@ -134,6 +134,20 @@ let createEffect (f: unit -> unit) : Node =
     updateNode n   // run now to capture dependencies
     n
 
+/// Permanently retire a computation: unsubscribe it from every source and make
+/// it inert. Safe to call on a node already queued in `pending` — its state
+/// returns to 0, so the flush skips it. This is the disposal half of Solid's
+/// owner tree; the Win32 binding calls it when the HWND a computation serves
+/// is destroyed. Disposing a memo that others still observe is a user error
+/// (they would read its last value forever).
+let dispose (n: Node) : unit =
+    cleanNode n                      // drop n from every source's observer list
+    n.state <- 0
+    n.isEffect <- false
+    n.isMemo <- false
+    n.effect <- (fun () -> ())
+    n.compute <- (fun () -> 0)
+
 /// Group writes so dependent effects run once after all of them (coalescing).
 let batch (f: unit -> unit) : unit =
     let was = inBatch

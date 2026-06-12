@@ -5,7 +5,11 @@ This documents what we learned building a SolidJS-style reactive core
 (`examples/win32/win32ui.fs`), validated against the 7GUIs tasks
 (`demo_counter.fs`, `demo_temp.fs`, `demo_timer.fs`) and a Control Spy-style
 widget gallery (`demo_widgets.fs`). Everything below was hit in practice; none
-of it is speculative.
+of it is speculative. Part I is the analysis; **Part II is an experiment log**
+— each mismatch identified in Part I was subsequently reproduced, solved or
+bridged, and verified under wine with a dedicated experiment
+(`examples/win32/exp_*.fs`). Where Part I says "must be built", Part II
+builds it and records what happened.
 
 The one-sentence conclusion: **Win32 is a better host for fine-grained
 reactivity than its reputation suggests — its retained controls and its
@@ -190,6 +194,18 @@ write through a wrapper that sets a per-control "self-write" flag the
 notification handler checks. Solid never needs this because its host has the
 no-echo property uniformly. This is the single most practical mismatch.
 
+**RESOLVED at the binding layer** (experiments 1a–1c, Part II). `win32ui`
+now keeps a `selfWrite` counter raised by every programmatic text write
+(`setText`/`setInt`/`setTextPtr`); the `WM_COMMAND` dispatcher drops
+`EN_CHANGE` while it is non-zero. The bracket is airtight because the echo is
+delivered *synchronously nested inside* `SetWindowText` (verified by probe —
+no message pumping can interleave a genuine keystroke). Why not `batch`? A
+batch changes when effect *computations* flush; the echo is a *source event*
+that has already re-entered before the write returns, indistinguishable from
+user input downstream. Only provenance at the write site can mark it. The
+demo converter now ships with no user-code guard, and the lossy round-trip
+case (37 °C → 98 °F → would-be 36 °C) leaves the user's "37" intact.
+
 ### 4.2 Paint granularity: per-window render, per-rect damage
 
 `InvalidateRect` lets the push side be as fine as you like, but the pull
@@ -269,6 +285,18 @@ leaks subscriptions whose effects then write to dead HWNDs (harmless no-ops
 at best, recycled-handle bugs at worst). This is the largest missing piece
 between "demo" and "framework".
 
+**PARTIALLY RESOLVED** (experiment 2). The core now has `dispose(node)` —
+full source unsubscription plus neutralization, safe against the pending
+queue — and the binding has `destroyCtrl`. The experiment runs two effects on
+one signal, destroys both their labels but disposes only one effect: the
+disposed effect stops permanently; the undisposed one keeps firing against
+the dead HWND on every subsequent write (the leak, made visible). What
+remains open is the *automatic* half: hooking child-window destruction
+(`WM_NCDESTROY` arrives at the child's own wndproc, which standard controls
+own, so it needs either subclassing or an ownership registry keyed by HWND
+checked from `destroyCtrl`). Manual pairing is fully workable; automatic
+disposal is bookkeeping, not a platform obstacle.
+
 ### 5.2 Lists live *inside* controls and need imperative reconciliation
 
 Solid's `<For>` keyed-reconciles child nodes against an array. Win32's list
@@ -277,11 +305,24 @@ via messages (`LB_ADDSTRING`, `LB_DELETESTRING`, `LB_INSERTSTRING`). The
 items are not HWNDs; there is nothing for per-item effects to bind to. A
 reactive list therefore needs a reconciler effect: diff the new array
 against a shadow copy and emit minimal insert/delete messages — preserving
-selection and scroll, which wholesale repopulation destroys. We did not
-build this (gallery lists are static); it is the second-largest missing
-piece. (For big data, LVS_OWNERDATA virtual lists invert control — the
-control pulls item text on demand — which again fits the damage/pull model
-nicely: data change → `ListView_RedrawItems`.)
+selection and scroll, which wholesale repopulation destroys. (For big data,
+LVS_OWNERDATA virtual lists invert control — the control pulls item text on
+demand — which again fits the damage/pull model nicely: data change →
+`ListView_RedrawItems`.)
+
+**RESOLVED** (experiment 3). A keyed reconciler now exists: trim the common
+prefix and suffix of the old/new key lists, delete the stale middle, insert
+the new middle, and restore the selection **by key** — because
+`LB_GETCURSEL` is an *index*, not an identity, so even a perfect minimal
+edit silently moves the selection onto a different item when anything is
+inserted above it. Measured: each single mutation (head-insert, remove,
+append) cost exactly 1 listbox message vs ~11 for repopulation, and the
+selection followed its item through three index-shifting mutations. One
+implementation note worth recording: the signals in this core carry ints
+only, so list *state* lives in module variables and a **version signal**
+triggers the reconcile effect — the signal graph carries change
+notification, not the data. This is a general pattern for structured state
+over a scalar-signal core.
 
 ### 5.3 No layout engine
 
@@ -294,6 +335,14 @@ at creation (what the demos do); measure on change
 text; or a real constraint pass driven by a signal at the window level
 (`WM_SIZE` → size signal → layout effect using `DeferWindowPos` to batch the
 moves). The platform is indifferent — layout is simply yours to own.
+
+**BRIDGED for the window-resize case** (experiment 4). `WM_SIZE` → two
+signals (`w`, `h`) written inside `batch` → one layout effect that
+`MoveWindow`s a sidebar, content, and a bottom-pinned status per resize. The
+batch matters: width and height are two writes, and without it the layout
+would run twice per `WM_SIZE`. Verified one layout run per resize at three
+window sizes. Content-driven sizing (measure text, grow the control) remains
+unbuilt but is the same shape: the measuring effect is just another effect.
 
 ### 5.4 Identity in the dependency graph (implementation note)
 
@@ -345,12 +394,13 @@ Distilled rules from the working demos:
 | Synchronous propagation | single-threaded message loop | exact |
 | Memo (stale-mark + lazy pull + coalesce) | `InvalidateRect` + coalesced `WM_PAINT` | exact, structurally |
 | Render batching | update-region accumulation | free from the OS |
-| No-echo programmatic writes | only some setters; EDIT echoes `EN_CHANGE` | **mismatch — guard needed** |
-| Per-node render effects | per-window `WM_PAINT` | partial — child-HWND-per-element or accept region granularity |
+| No-echo programmatic writes | only some setters; EDIT echoes `EN_CHANGE` | **solved**: `selfWrite` provenance guard (exp 1) |
+| Per-node render effects | per-window `WM_PAINT` | partial — child-HWND-per-element or accept region granularity (coalescing verified, exp 6) |
 | `<Show>` / mount-unmount | `ShowWindow` + hide/erase/show sequence | workaround |
-| Owner tree / disposal | window tree + `WM_NCDESTROY` (not bridged here) | **missing — must be built** |
-| `<For>` keyed reconciliation | item messages on LISTBOX/ListView | **missing — must be built** |
-| Automatic layout | none (`MoveWindow`/`DeferWindowPos`) | absent by design |
+| Owner tree / disposal | `dispose()` + `destroyCtrl`, paired manually | **bridged** (exp 2); auto-dispose on `WM_NCDESTROY` still open |
+| `<For>` keyed reconciliation | prefix/suffix-trim reconciler + selection-by-key | **built** (exp 3); minimal edits measured |
+| Automatic layout | `WM_SIZE` signal → batched layout effect | **bridged** for resize (exp 4); content-driven sizing open |
+| Format-as-you-type (self-rewrite) | guard + `EM_GETSEL`/`EM_SETSEL` caret restore | **built** (exp 5); depends on the echo guard |
 
 The headline is the top half of that table. The reactive core itself —
 signals, memos, dependency reconciliation, batching — required **zero**
@@ -360,3 +410,173 @@ most of Win32's "legacy" machinery (damage regions, paint coalescing,
 notification routing, pull-based coloring) turns out to be the same
 push-pull architecture, already built into the OS, waiting to be driven by
 a dependency graph instead of by hand.
+
+---
+
+# Part II — Experiment log
+
+Every experiment below ran as a compiled PE32 under wine on a headless X
+display, driven by synthetic input, with results captured as console traces
+(the exes are console-subsystem, so each experiment logs a one-character
+alphabet to stdout) and screenshots. Sources: `examples/win32/exp_*.fs`.
+Framework changes they exercised: `dispose` in reactive.fs; `selfWrite`
+guard, `WM_SIZE` routing, `destroyCtrl`, `moveCtrl`, `editCaret`/
+`editSetCaret` in win32ui.fs; `DestroyWindow`/`GetFocus` imports.
+
+## Experiment 1 — the EN_CHANGE echo
+
+**1a. Negative control** (`exp_echo.fs` against the unguarded framework). A
+bidirectional C↔F converter with no protection anywhere: each EDIT's
+handler writes the opposite EDIT. Typing a single `3` into Celsius
+destroyed itself in one synchronous cascade — 3→F=37, echo→C=2, →F=35,
+→C=1, →F=33, →C=0, →F=32 — settling at the integer-truncation fixed point
+**C=0, F=32** before the keystroke's message handling even returned. Two
+incidental findings: (i) the cascade *terminates* only because wine's EDIT
+does not re-echo when `WM_SETTEXT` sets byte-identical text — on a host
+without that mercy the same code recurses until stack exhaustion; (ii) the
+user-visible failure is total: the field you are typing into is overwritten
+mid-keystroke.
+
+**1b. Synchrony probe** (`exp_guardprobe.fs`). A button handler logs `B`,
+`[`, then `setInt edit 42`, then `]`, `.`; the edit's EN_CHANGE handler logs
+`E`. Three possible traces distinguish the mechanism: `B[E].` = echo
+delivered synchronously and the guard failed; `B[].E` = echo *posted*
+(asynchronous — a bracket guard would be useless); `B[].` = synchronous and
+intercepted. **Observed: `B[].`** — EN_CHANGE arrives via `SendMessage`
+nested inside `SetWindowText`, and the counter bracket catches it with
+certainty. This is the load-bearing fact for the whole design: provenance
+can be a single global counter precisely because nothing can interleave.
+
+**1c. Guarded run** (same `exp_echo.fs`, rebuilt with the guard). Typing
+`3`: C=3, F=37 — one conversion, no cascade. Typing the lossy case `37`:
+C=37, F=98, and C *remains* 37 even though 98 °F parses back to 36 °C —
+the echo that would have delivered the corrupting 36 was dropped at the
+dispatcher. The shipped `demo_temp.fs` now contains no guard code at all.
+
+**Conclusion.** The echo problem is fully solved by write provenance at the
+binding layer (~6 lines); `batch` cannot solve it (wrong layer — see §4.1);
+equality short-circuits cannot solve it (lossy round-trips produce genuinely
+different values). One stale-window lesson for experimenters: negative-
+control and fixed exes with the same window title will cross-contaminate
+`xdotool search` — kill everything between runs.
+
+## Experiment 2 — disposal and the dead-HWND leak
+
+`exp_dispose.fs`: one signal, two labels, two effects (log `A` and `L` per
+run). "Destroy" disposes effect A then destroys both labels — effect L is
+deliberately leaked. Trace:
+
+```
+AL          initial runs (createEffect runs eagerly)
+T AL ×3     each tick runs both
+D           dispose(effA); DestroyWindow both labels
+T L ×2      A never runs again; L still runs, writing to a dead HWND
+```
+
+`dispose` (cleanNode + neutralize + state reset so a queued pending entry is
+skipped) works exactly as intended, and the leak it prevents is real and
+visible: the undisposed effect keeps executing forever on every write to a
+signal it reads. `SetWindowText` to the destroyed HWND fails silently — the
+leak costs CPU and correctness-by-luck, not a crash, which is precisely why
+it would go unnoticed in a bigger app. Confirms §5.1: manual
+dispose/destroy pairing is workable; the missing piece is only the
+*automatic* hook (subclassing or an HWND-keyed ownership registry).
+
+## Experiment 3 — keyed LISTBOX reconciliation
+
+`exp_list.fs`: list state as a linked list of int keys + a version signal
+(scalar-signal core → data outside, notification through the graph). The
+reconcile effect trims common prefix and suffix, deletes/inserts only the
+middle, and restores selection **by key**, logging `R ops=<edits>
+sel=<index>`. Scenario: select "Cherry" (index 2), then head-insert,
+remove-second, append. Trace:
+
+```
+R ops=5 sel=-     initial populate (5 inserts)
+R ops=1 sel=3     insert Apricot@0 — one edit; Cherry now index 3, still selected
+R ops=1 sel=2     remove 2nd — one edit; Cherry index 2, still selected
+R ops=1 sel=2     append Fig — one edit; selection untouched
+```
+
+Each mutation cost exactly one listbox message (repopulation would cost
+~11), and the *item* stayed selected across index shifts — which it would
+not have even with minimal edits, because `LB_GETCURSEL` is positional; the
+reconciler must capture the selected key before editing and re-find it
+after. Confirms §5.2 and fills it: `<For>` over a Win32 list control is an
+imperative diff, and it is about 60 lines.
+
+## Experiment 4 — reactive layout from WM_SIZE
+
+`exp_layout.fs`: `WM_SIZE` → `batch(set w; set h)` → one effect that
+`MoveWindow`s a sidebar (full height), a content edit (full width), and a
+bottom-pinned status label that displays the live dimensions. Log: `Y<w>x<h>`
+per layout run. Observed across three programmatic resizes: **exactly one
+layout run per WM_SIZE** (`Y492x266`, `Y700x420`, `Y380x240`) — the batch
+collapsed the two signal writes; without it every resize would lay out
+twice. Screenshots confirm correct reflow at both extremes.
+
+Environment finding worth recording: under wine on a bare Xvfb (no window
+manager), resizing the X window does **not** reach the app as `WM_SIZE` —
+wine only translates the resize once a WM (here marco) mediates it. GUI
+test rigs need a WM running or resize paths silently test nothing.
+
+## Experiment 5 — format-as-you-type with caret preservation
+
+`exp_caret.fs`: the EDIT's own EN_CHANGE handler rewrites the *same*
+control — digits regrouped with thousands separators — restoring the caret
+at its previous distance-from-end via `EM_GETSEL`/`EM_SETSEL` around the
+guarded write. This is the "self-rewrite" case flagged in §4.1 as the hard
+cousin of the echo problem, and it *depends* on the guard: without it the
+rewrite re-enters the formatter.
+
+Verification is logical rather than visual: `SetWindowText` resets the
+caret to 0, so if restoration failed, subsequent keystrokes would land at
+the start and scramble the number. Typing `1234567` produced `1,234,567`
+(order preserved through six rewrites), then Home + `98` produced
+`981,234,567` — insertion at the *preserved* front position followed by
+regrouping. A lost caret would have produced `123,456,798`. Both checks
+passed. Distance-from-end is the right invariant for this formatter because
+separators are inserted to the caret's left; a general rich formatter would
+map positions through the edit script instead.
+
+## Experiment 6 — OS paint coalescing
+
+`exp_paint.fs`: the paint callback increments and logs `P<n>`; one button
+issues 2 `InvalidateRect`s per click, another issues 10. Observed: `P1`
+(initial show), then exactly **+1 per click** for all five clicks — 26
+invalidations total produced 5 paints. Direct confirmation of §2/§3.4: the
+update region accumulates and `WM_PAINT` is generated once at queue idle,
+so effects can damage with abandon; the OS is the render batcher.
+
+## Experiment 7 — framework batch vs naked writes
+
+`exp_batch.fs`: one effect reads two signals (`a + b` into a label, logging
+`E<n>`). Clicking "2 sets" (unbatched) vs "batched":
+
+```
+u → E2 E3     unbatched: two writes, two effect runs
+u → E4 E5
+b → E6        batched: two writes, ONE effect run
+b → E7
+```
+
+Together with experiment 6 this empirically separates the two batching
+layers the analysis distinguishes: `batch` deduplicates *computations*
+(here: a redundant `SetWindowText` and effect body), the OS deduplicates
+*pixels*. Neither subsumes the other, and neither has anything to do with
+the echo problem (experiment 1), which is a provenance question.
+
+## What the experiments changed in the verdict
+
+Part I ended with four genuine gaps. After building against them: the echo
+gap **closes completely** with six lines of provenance bookkeeping; disposal
+and lists turn out to be **small library code** (a `dispose` primitive and a
+~60-line reconciler), not platform fights; layout is **routine effect
+plumbing** for the resize case. The only items still standing are
+quality-of-life automation (auto-dispose on `WM_NCDESTROY`, content-driven
+measurement) — bookkeeping, not impedance. The revised conclusion is
+stronger than Part I's: nothing in Win32's model *resists* fine-grained
+reactivity; the platform's event routing, damage accumulation, and message
+loop do most of the framework's job, and the entire adaptation layer this
+project needed — guard, dispose, reconciler, layout effect — totals well
+under two hundred lines.

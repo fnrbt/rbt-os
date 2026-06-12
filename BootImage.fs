@@ -618,6 +618,10 @@ module Win32 =
         // classes (progress bar, trackbar, ...). Appended last so existing
         // flat import ids stay stable.
         "comctl32.dll", [| "InitCommonControls" |]
+        // Late additions go in NEW groups at the end (flat ids must not shift).
+        // A repeated DLL name is fine: each group gets its own import
+        // descriptor with its own ILT/IAT run, which loaders accept.
+        "user32.dll",   [| "DestroyWindow"; "GetFocus" |]
     ]
     let imports = importGroups |> List.collect (fun (_, fns) -> List.ofArray fns) |> List.toArray
     let numImports = imports.Length

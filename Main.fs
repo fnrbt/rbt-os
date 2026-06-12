@@ -816,6 +816,10 @@ let W32_BitBlt = 45
 let W32_DeleteDC = 46
 [<Literal>]
 let W32_InitCommonControls = 47
+[<Literal>]
+let W32_DestroyWindow = 48
+[<Literal>]
+let W32_GetFocus = 49
 // more window messages
 [<Literal>]
 let WM_COMMAND = 273
@@ -834,6 +838,8 @@ let WM_PAINT = 15
 let WM_TIMER = 275
 [<Literal>]
 let WM_HSCROLL = 276
+[<Literal>]
+let WM_SIZE = 5
 [<Literal>]
 let WM_LBUTTONDOWN = 513
 [<Literal>]

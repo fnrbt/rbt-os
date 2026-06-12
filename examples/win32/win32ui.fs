@@ -36,12 +36,19 @@ type App = {
     mutable onPaint: int -> unit    // draw the custom area into the given hdc
     mutable hasPaint: bool
     mutable onTimer: unit -> unit   // WM_TIMER handler
+    // write-provenance counter: >0 while WE are writing a control's text, so
+    // the WM_COMMAND dispatch can drop the EN_CHANGE echo that SetWindowText
+    // on an EDIT sends synchronously (Qt's blockSignals, in one integer).
+    // A counter (not a bool) so guarded writes nest.
+    mutable selfWrite: int
+    mutable onSize: int -> int -> unit   // WM_SIZE handler (client w, h)
 }
 
 let app : App =
     { hwnd = 0; inst = 0; font = 0; nextId = 100
       cmds = CmdNil; hscrolls = HscNil
-      onPaint = (fun _ -> ()); hasPaint = false; onTimer = (fun () -> ()) }
+      onPaint = (fun _ -> ()); hasPaint = false; onTimer = (fun () -> ())
+      selfWrite = 0; onSize = (fun _ _ -> ()) }
 
 let rec private runCmd (id: int) (notif: int) (ctrl: int) (lst: CmdList) : unit =
     match lst with
@@ -77,13 +84,21 @@ let formatInt (n: int) : int =
     ptrWrite8 (buf + endp) 0
     buf
 
+// All programmatic text writes are guarded: SetWindowText on an EDIT sends
+// EN_CHANGE *synchronously, nested inside this call* (SendMessage, same
+// thread, no message pumping in between), so bracketing the call with the
+// counter is airtight — every EN_CHANGE arriving while it is raised was
+// caused by this write, and the dispatcher drops it. User keystrokes can
+// never arrive inside the bracket.
 let setText (ctrl: int) (s: string) : unit =
+    app.selfWrite <- app.selfWrite + 1
     let _ = win32Call2 W32_SetWindowTextA ctrl (strData s)
-    ()
+    app.selfWrite <- app.selfWrite - 1
 
 let setInt (ctrl: int) (n: int) : unit =
+    app.selfWrite <- app.selfWrite + 1
     let _ = win32Call2 W32_SetWindowTextA ctrl (formatInt n)
-    ()
+    app.selfWrite <- app.selfWrite - 1
 
 /// Read a control's text and parse a leading (optionally signed) integer.
 let getInt (ctrl: int) : int =
@@ -113,7 +128,10 @@ let private installWndProc () : unit =
             let _ = win32Call1 W32_PostQuitMessage 0
             0
         elif msg = WM_COMMAND then
-            runCmd (wparam &&& 0xFFFF) ((wparam >>> 16) &&& 0xFFFF) lparam app.cmds
+            let notif = (wparam >>> 16) &&& 0xFFFF
+            // drop EN_CHANGE echoes from our own guarded writes (see setText)
+            if notif = 768 && app.selfWrite > 0 then ()
+            else runCmd (wparam &&& 0xFFFF) notif lparam app.cmds
             0
         elif msg = WM_PAINT then
             let ps = win32Scratch () + 200
@@ -141,6 +159,9 @@ let private installWndProc () : unit =
             0
         elif msg = WM_HSCROLL then
             runHsc lparam app.hscrolls
+            0
+        elif msg = WM_SIZE then
+            app.onSize (lparam &&& 0xFFFF) ((lparam >>> 16) &&& 0xFFFF)
             0
         else
             win32Call4 W32_DefWindowProcA hwnd msg wparam lparam
@@ -217,7 +238,37 @@ let sendMsg (ctrl: int) (msg: int) (wparam: int) (lparam: int) : int =
 
 /// Set a control's text from a raw NUL-terminated buffer (not an F# string).
 let setTextPtr (ctrl: int) (buf: int) : unit =
+    app.selfWrite <- app.selfWrite + 1
     let _ = win32Call2 W32_SetWindowTextA ctrl buf
+    app.selfWrite <- app.selfWrite - 1
+
+/// Register a WM_SIZE handler; receives the new client width and height.
+let onResize (f: int -> int -> unit) : unit =
+    app.onSize <- f
+
+/// Move/resize a control (repaint = true).
+let moveCtrl (ctrl: int) (x: int) (y: int) (w: int) (h: int) : unit =
+    let _ = win32Call6 W32_MoveWindow ctrl x y w h 1
+    ()
+
+/// Destroy a control window. Dispose any computations serving it FIRST
+/// (reactive `dispose`), or they will keep running against a dead hwnd.
+let destroyCtrl (ctrl: int) : unit =
+    let _ = win32Call1 W32_DestroyWindow ctrl
+    ()
+
+/// The control with keyboard focus (0 if none / other thread).
+let focusedCtrl () : int = win32Call0 W32_GetFocus
+
+/// Caret / selection position in an EDIT: returns the selection END (the
+/// caret when nothing is selected). EM_GETSEL packs start in the low word,
+/// end in the high word of the result.
+let editCaret (ed: int) : int =
+    let r = win32Call4 W32_SendMessageA ed 0xB0 0 0      // EM_GETSEL
+    (r >>> 16) &&& 0xFFFF
+
+let editSetCaret (ed: int) (pos: int) : unit =
+    let _ = win32Call4 W32_SendMessageA ed 0xB1 pos pos   // EM_SETSEL
     ()
 
 let showCtrl (ctrl: int) : unit =
