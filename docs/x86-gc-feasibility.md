@@ -1,84 +1,71 @@
-# x86 GC: feasibility investigation + the heap watermark
+# x86 GC: feasibility (corrected after reading the actual collector)
 
-The Win32 (x86) target compiles with `runtimeFuncs = []` — there is **no
-garbage collector**. Allocation is a bump pointer (`EDI`) that only moves
-forward; when it reaches the end of the 4 MB young semispace, `rt_gc_abort`
-calls `ExitProcess`. For short-lived or bounded programs this is invisible;
-for a long-running app that allocates per event it is a hard ceiling. This
-documents what a real GC port entails (so the cost is known) and what was
-shipped instead (so the ceiling is measurable, not a surprise).
+An earlier version of this doc claimed an x86 GC port was a multi-day effort
+"dominated by x86 stack-root scanning." **That was wrong** — written from
+assumption, not from the code. After reading the collector, the truth is the
+opposite: the GC is largely arch-neutral and already half-wired for x86. This
+records what's actually there and what the (narrow) remaining work is.
 
-## What's there today
+## The collector is arch-neutral, and root-finding is already precise
 
-- `EDI` = live bump pointer, `ESI` = context. Allocation is `mov tmp, EDI;
-  add EDI, size; cmp EDI, [ESI+AllocEnd]; ja slow`. (CodeGen.fs around the
-  `AllocPtr`/`AllocEnd`/`GcTrampoline` references.)
-- The slow path on x64 calls a GC trampoline (`gcCopyObject`, a host/runtime
-  function) that does a copying collection. On **x86 that trampoline is not
-  wired** — the slow path is `rt_gc_abort` (Win32PE.genGcAbort), i.e. exit.
-- Object headers are arch-independent: `kind` (0=product…4=string…), `tag`,
-  `slotCount`, `typeId` packed in 8 bytes (ObjectLayout.fs). The type
-  descriptor table gives per-type pointer bitmaps. A collector needs exactly
-  this, and it already exists.
+The runtime GC (Main.fs `runtimeSource`) is a **Cheney copying collector**
+written in the compiled F# subset:
 
-## What a real x86 semispace GC needs
+- `gcCopyObject` / `gcScanObject` — copy + forward, driven by the per-type
+  pointer bitmap in the type-descriptor table. Pure `ptrRead/ptrWrite` code.
+- **Roots are found precisely, not conservatively.** Every function carries a
+  GC stack map (`FuncGcInfo`: code offset/size + the RBP-relative offsets of
+  the slots that hold pointers). The collector walks the call stack by return
+  address (`gcFindFuncInfo`) and forwards exactly those slots
+  (`gcForwardCallerSlots`). There is no "scan the whole stack and guess."
 
-A copying (Cheney) collector is the right fit (it matches the existing
-two-semispace context fields `YoungFromBase`/`YoungToBase`). The arch-neutral
-parts are **done** (object model, type bitmaps, the x64 collector as a
-reference). The x86-specific work is:
+All of this is plain F# that compiles through the **same pipeline** for x86
+as for x64. And critically: `Compiler.compileModule` already **computes the
+GC tables (TypeDescs, StackMaps, FuncGcInfo) for the x86 build** — they're
+arch-independent. The `--emit-win32` path simply discards them today.
 
-1. **A gc_collect runtime function for x86.** The algorithm — flip semispaces,
-   scan roots into to-space, Cheney-scan the grey set copying reachable
-   objects and forwarding pointers, swap — is identical to x64. Porting is
-   mechanical *except* for register allocation: x86 has only `EBX`
-   allocatable (`ESI`/`EDI` are context/alloc, `EAX`/`ECX`/`EDX` are
-   scratch/args), so the collector's working pointers must be juggled through
-   `EBX` + stack slots rather than the roomy x64 file. Tedious, not deep.
+## The "8-byte slot" decision removes the one real arch hazard
 
-2. **Stack root scanning — the actual hard part.** The collector must find
-   every live pointer in the suspended mutator's frames. Two routes:
-   - *Precise* (what x64 does): the codegen already emits "GC push offsets
-     with sentinels patched after frame size is known" (see the CodeGen Frame
-     Size notes) — a per-call-site stack map of which slots hold pointers.
-     Porting that bookkeeping to the x86 frame layout (4-byte slots, EBP
-     frames, the different prologue/epilogue and arg-on-stack convention) is
-     the bulk of the effort and the easiest place to get subtle, rare-crash
-     bugs.
-   - *Conservative* (Boehm-style): scan the whole stack range and treat any
-     word that looks like a heap pointer as a root (never move such objects —
-     a mark/compact or non-moving design). Far simpler to get correct, but
-     gives up the copying collector's compaction and can pin garbage. A
-     reasonable first cut.
+The collector reads 64-bit slots (`ptrRead64`, `si * 8`). The obvious worry
+is that x86 pointers are 32 bits. But this codebase already keeps **8-byte
+slots on x86** — both object fields *and* stack locals (`ctx.StackOffset <-
+ctx.StackOffset - 8`, unconditional on arch). A 32-bit pointer lives in the
+low dword with the high dword zeroed, so `ptrRead64` on a slot returns the
+pointer unchanged. No slot-width rework is needed.
 
-3. **Threading interaction.** With the new `CreateThread` support, a worker
-   shares the bump pointer (allocation is already documented as
-   single-threaded-only). A collecting heap would need either a stop-the-world
-   that suspends worker threads and scans their stacks too, or per-thread
-   nurseries. This pushes the precise-stack-map work onto every thread.
+## What actually keeps x86 from having GC today
 
-**Assessment:** feasible, and most of the pieces exist — but it is a
-multi-day task dominated by (2), stack-root scanning on x86, where
-correctness bugs are rare and painful. It should be its own focused effort
-with its own test regime (allocation-storm soak tests), not a rider on UI
-work.
+Four narrow, concrete things — none of them the collector or root scanning:
 
-## What shipped instead: the heap watermark
+1. **`runtimeFuncs = []`** in `emitWin32` (Main.fs). The x64 paths pass
+   `compileRuntime ...`, which compiles the collector. Flipping this compiles
+   the same GC for x86.
+2. **`call_closure0` hardcoded x64 registers** — it used `RDI` (which *is*
+   the allocation pointer on x86) and `R11` (doesn't exist on x86), so it
+   "would crash x86 codegen." `call_closure1` right beside it already had the
+   `if arch.Is64 … else …` split. **Fixed in this commit** by giving
+   `call_closure0` the same x86 cdecl branch. (Cleaner callbacks ride this.)
+3. **The slow-path trampoline doesn't pass args on x86.** At the alloc
+   safepoint the x64 path loads `RDI=safepointId, RSI=RBP` before
+   `call [ctx+GcTrampoline]`; the x86 branch is `else SA.Nil` (passes
+   nothing). It needs to push `safepointId` and `EBP` on the cdecl stack.
+   ~3 instructions.
+4. **The win32 image/context doesn't carry the GC tables.** `buildWin32PE`
+   must emit the type-descriptor table, stack-map table, and func-GC-info
+   array into the image and fill the context fields (`ctxTypeDescTable=80`,
+   `ctxStackMapTable=96/104`, `ctxFuncGcInfoBase=176/184`,
+   `ctxCodeBaseAddr=192`), and store the compiled `gc_collect` VA in the
+   `GcTrampoline` slot instead of `rt_gc_abort`. This is the bulk of the work
+   — the same table-emission the bare-metal path already does, mirrored into
+   the single-section win32 layout.
 
-Rather than leave exhaustion as a silent `ExitProcess`, the target now
-exposes the bump pointer so a program can self-monitor:
+## Honest scope
 
-- `win32_heap_used` intrinsic → `EDI - [ESI+YoungFromBase]` (bytes allocated;
-  CodeGen.fs). Surfaced as `heapUsed()`, `heapTotal()` (4 MB), `heapPercent()`
-  in win32ui.
-- Measured: 256 bytes at process start, +13.6 KB after 100 `createSignal`
-  Nodes (~136 B/Node). So the 4 MB young space holds on the order of 30K live
-  Nodes — ample for a forms app with hundreds of controls and a bounded
-  signal graph, but a program that allocates **per event** (the list
-  reconciler's cons cells, a closure built per timer tick) will march through
-  it and must either pre-allocate into arena buffers (the pattern the CRUD
-  demo already uses for its records) or wait for the GC above.
-
-The instrument turns "the app mysteriously vanished after an hour" into a
-number you can watch climb, and tells you whether a GC is even on your
-critical path before paying for one.
+Items 1–3 are small (one is done here). Item 4 is real but bounded — emit
+three tables and set five context fields, mirroring existing bare-metal code,
+then debug one allocation-storm soak test that exceeds 4 MB and must collect
+instead of aborting. That's on the order of a focused day, and the risky part
+people usually fear (precise stack maps for a new arch) **does not exist
+here** — the maps are arch-neutral and already generated. The heap watermark
+(`heapUsed`/`heapPercent`) remains useful regardless, but it's a stopgap, not
+a substitute, and the GC is far more portable than first claimed.

@@ -1587,20 +1587,35 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                     // Reload R12 from context[AllocPtr] — used by native GC after updating AllocPtr
                     SA.seqList [SA.Instr(movRegMemDisp32 arch.RegAlloc arch.RegCtx Ctx.CtxOff.AllocPtr); SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)]
                 | "call_closure0" ->
-                    // Invoke a unit -> unit closure from a raw pointer
+                    // Invoke a unit -> unit closure from a raw pointer.
                     let spillCode = spillCallerSaveRegs ctx
                     let loadClosure = loadAtom ctx args.[0]
                     freeAtoms ctx args
-                    SA.seqList [
-                        spillCode
-                        loadClosure
-                        SA.Instr(X64.movRegReg Reg.RDI Reg.RAX)               // RDI = closure (first arg)
-                        SA.Instr(movRegMemDisp32 Reg.R11 Reg.RDI 8)           // R11 = funcPtr from closure[1]
-                        SA.Instr(movMemDisp32Reg arch.RegCtx Ctx.CtxOff.AllocPtr arch.RegAlloc) // sync alloc ptr
-                        SA.Instr(callReg Reg.R11)
-                        SA.Instr(movRegMemDisp32 arch.RegAlloc arch.RegCtx Ctx.CtxOff.AllocPtr) // reload alloc ptr
-                        SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)               // return unit (0)
-                    ]
+                    if arch.Is64 then
+                        SA.seqList [
+                            spillCode
+                            loadClosure
+                            SA.Instr(X64.movRegReg Reg.RDI Reg.RAX)               // RDI = closure (first arg)
+                            SA.Instr(movRegMemDisp32 Reg.R11 Reg.RDI 8)           // R11 = funcPtr from closure[1]
+                            SA.Instr(movMemDisp32Reg arch.RegCtx Ctx.CtxOff.AllocPtr arch.RegAlloc) // sync alloc ptr
+                            SA.Instr(callReg Reg.R11)
+                            SA.Instr(movRegMemDisp32 arch.RegAlloc arch.RegCtx Ctx.CtxOff.AllocPtr) // reload alloc ptr
+                            SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)               // return unit (0)
+                        ]
+                    else
+                        // x86 cdecl: env on the stack, funcPtr via EAX (RDI=alloc
+                        // ptr and R11 don't exist here — the old code crashed).
+                        SA.seqList [
+                            spillCode
+                            loadClosure
+                            SA.Instr(X64.push Reg.RAX)                            // closure = env (1st param)
+                            SA.Instr(movRegMemDisp32 Reg.RAX Reg.RAX 8)           // EAX = funcPtr
+                            SA.Instr(movMemDisp32Reg arch.RegCtx Ctx.CtxOff.AllocPtr arch.RegAlloc)
+                            SA.Instr(callReg Reg.RAX)
+                            SA.Instr(X64.addImm32 Reg.RSP 4)
+                            SA.Instr(movRegMemDisp32 arch.RegAlloc arch.RegCtx Ctx.CtxOff.AllocPtr)
+                            SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)               // return unit (0)
+                        ]
                 | "call_closure1" ->
                     // call_closure1(closurePtr, arg): invoke a 1-arg closure
                     // given its raw pointer. Used to call render/tick callbacks
