@@ -1,0 +1,34 @@
+/// Console demo: FizzBuzz + a small multiplication table, printed to stdout.
+///   dotnet run -- --emit-win32 fizz.exe examples/win32/win32.fs examples/win32/demo_console.fs
+[<AutoOpen>]
+module DemoConsole
+
+let fizzbuzz (n: int) : unit =
+    let mutable i = 1
+    while i <= n do
+        if i % 15 = 0 then putStr "FizzBuzz"
+        elif i % 3 = 0 then putStr "Fizz"
+        elif i % 5 = 0 then putStr "Buzz"
+        else putInt i
+        putc 10
+        i <- i + 1
+
+let table (n: int) : unit =
+    let mutable r = 1
+    while r <= n do
+        let mutable c = 1
+        while c <= n do
+            let v = r * c
+            if v < 10 then putc 32
+            if v < 100 then putc 32
+            putInt v
+            putc 32
+            c <- c + 1
+        putc 10
+        r <- r + 1
+
+putLine "FizzBuzz 1..20:"
+fizzbuzz 20
+putc 10
+putLine "Multiplication table 1..9:"
+table 9

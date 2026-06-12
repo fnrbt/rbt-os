@@ -757,21 +757,29 @@ let W32_GetMessageA = 19
 [<Literal>]
 let W32_PostQuitMessage = 20
 [<Literal>]
-let W32_CreateSolidBrush = 21
+let W32_IsWindow = 21
 [<Literal>]
-let W32_Rectangle = 22
+let W32_LoadCursorA = 22
 [<Literal>]
-let W32_TextOutA = 23
+let W32_GetAsyncKeyState = 23
 [<Literal>]
-let W32_SetTextColor = 24
+let W32_CreateSolidBrush = 24
 [<Literal>]
-let W32_SetBkColor = 25
+let W32_Rectangle = 25
 [<Literal>]
-let W32_SetBkMode = 26
+let W32_TextOutA = 26
 [<Literal>]
-let W32_SelectObject = 27
+let W32_SetTextColor = 27
 [<Literal>]
-let W32_DeleteObject = 28
+let W32_SetBkColor = 28
+[<Literal>]
+let W32_SetBkMode = 29
+[<Literal>]
+let W32_SelectObject = 30
+[<Literal>]
+let W32_DeleteObject = 31
+[<Literal>]
+let W32_GetStockObject = 32
 /// Pointer to a string's UTF-8 bytes (NUL-terminated by header padding).
 let strData (s: string) : int = objAddr s + 16
 let win32MessageBox (text: string) (caption: string) (flags: int) : int =
