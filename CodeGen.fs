@@ -136,6 +136,11 @@ type ArchCfg = {
     ClosureArgRegs: Reg[]
     /// Bytes pushed by a PUSH reg (8 / 4)
     PushSize: int
+    /// Bytes per heap-object slot / per pointer (8 on x64, 4 on x86). The
+    /// object header stays 8 bytes on both; strings keep their fixed
+    /// header(8)+length(8)+bytes(@16) layout (scanned by byte length, not
+    /// slots). Records, closures, arrays, and boxes scale by this.
+    SlotBytes: int
     /// Callee's first stack param offset from RBP (ret addr + saved RBP)
     ParamBase: int
     /// Registers saved around the GC slow-path call
@@ -162,6 +167,7 @@ let x64Cfg = {
     ArgRegs = [| Reg.RDI; Reg.RSI; Reg.RDX; Reg.RCX; Reg.R8; Reg.R9 |]
     ClosureArgRegs = [| Reg.RSI; Reg.RDX; Reg.RCX; Reg.R8; Reg.R9 |]
     PushSize = 8
+    SlotBytes = 8
     ParamBase = 16
     GcSaveRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RSI; Reg.RDI; Reg.RBX]
     GcAlignPad = 8
@@ -177,6 +183,7 @@ let x86Cfg = {
     ArgRegs = [||]          // all args on the stack
     ClosureArgRegs = [||]   // closure pushed as first stack arg
     PushSize = 4
+    SlotBytes = 4
     ParamBase = 8
     GcSaveRegs = [Reg.RBX]
     GcAlignPad = 0
@@ -731,7 +738,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
 
       | Low.LetAlloc(vr, _typeName, tag, fields, body) ->
         let numFields = List.length fields
-        let totalSize = max 16 (8 + numFields * 8)  // min 16 for GC forwarding pointer
+        let totalSize = max (8 + arch.SlotBytes) (8 + numFields * arch.SlotBytes)  // min 16 for GC forwarding pointer
         let kind = if tag > 0 then ObjKind.Union else ObjKind.Product
         // Register type descriptor (conservative: all slots are pointers)
         let pointerSlots = Array.create numFields true
@@ -743,7 +750,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
             fields |> List.mapi (fun i atom ->
                 SA.seqList [
                     loadAtomTo ctx atom Reg.RAX
-                    SA.Instr(movMemDisp32Reg Reg.RCX (8 + i * 8) Reg.RAX)
+                    SA.Instr(movMemDisp32Reg Reg.RCX (8 + i * arch.SlotBytes) Reg.RAX)
                 ]) |> SA.seqList
 
         let allocCode = genBumpAlloc ctx totalSize headerImm fieldWrites
@@ -760,7 +767,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
 
       | Low.LetNewObj(vr, _ty, args, body) ->
         let numFields = List.length args
-        let totalSize = max 16 (8 + numFields * 8)  // min 16 for GC forwarding pointer
+        let totalSize = max (8 + arch.SlotBytes) (8 + numFields * arch.SlotBytes)  // min 16 for GC forwarding pointer
         let pointerSlots = Array.create numFields true
         let typeId = ctx.TypeDescs.Register(pointerSlots)
         let headerImm = encodeHeader ObjKind.Product 0 numFields typeId
@@ -769,7 +776,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
             args |> List.mapi (fun i atom ->
                 SA.seqList [
                     loadAtomTo ctx atom Reg.RAX
-                    SA.Instr(movMemDisp32Reg Reg.RCX (8 + i * 8) Reg.RAX)
+                    SA.Instr(movMemDisp32Reg Reg.RCX (8 + i * arch.SlotBytes) Reg.RAX)
                 ]) |> SA.seqList
 
         let allocCode = genBumpAlloc ctx totalSize headerImm fieldWrites
@@ -787,7 +794,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
       | Low.LetNewArray(vr, elemTy, elems, body) ->
         let numElems = List.length elems
         let slotCount = 1 + numElems  // slot 0 = length, rest = elements
-        let totalSize = 8 + slotCount * 8
+        let totalSize = 8 + slotCount * arch.SlotBytes
         // slot 0 = length (not pointer), rest = pointer if elemTy is pointer
         let elemIsPtr = isPointerTy elemTy
         let pointerSlots = Array.init slotCount (fun i -> i > 0 && elemIsPtr)
@@ -803,7 +810,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                 elems |> List.mapi (fun i atom ->
                     SA.seqList [
                         loadAtomTo ctx atom Reg.RAX
-                        SA.Instr(movMemDisp32Reg Reg.RCX (16 + i * 8) Reg.RAX)
+                        SA.Instr(movMemDisp32Reg Reg.RCX (8 + (1 + i) * arch.SlotBytes) Reg.RAX)
                     ]) |> SA.seqList
             SA.seqList [lenWrite; elemWrites]
 
@@ -822,7 +829,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
       | Low.LetMakeClosure(vr, funcName, env, body) ->
         let numEnv = List.length env
         let slotCount = 1 + numEnv  // slot 0 = funcPtr, rest = env
-        let totalSize = 8 + slotCount * 8
+        let totalSize = 8 + slotCount * arch.SlotBytes
         // slot 0 = funcPtr (not pointer), rest = env values (pointer, conservative)
         let pointerSlots = Array.init slotCount (fun i -> i > 0)
         let typeId = ctx.TypeDescs.Register(pointerSlots)
@@ -850,7 +857,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                 env |> List.mapi (fun i atom ->
                     SA.seqList [
                         loadAtomTo ctx atom Reg.RAX
-                        SA.Instr(movMemDisp32Reg Reg.RCX (16 + i * 8) Reg.RAX)
+                        SA.Instr(movMemDisp32Reg Reg.RCX (8 + (1 + i) * arch.SlotBytes) Reg.RAX)
                     ]) |> SA.seqList
             SA.seqList [funcPtrWrite; envWrites]
 
@@ -874,7 +881,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
         // Load object base into RAX, then load field [RAX + 8 + idx*8]
         let load = loadAtom ctx obj
         freeAtom ctx obj
-        let offset = 8 + idx * 8
+        let offset = 8 + idx * arch.SlotBytes
         let fieldLoad = SA.Instr(movRegMemDisp32 Reg.RAX Reg.RAX offset)
         let loc = allocate ctx vr
         // Field could be pointer or not — conservative: mark as pointer
@@ -1036,7 +1043,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                     match ctx.EnvVreg with
                     | Some envVr ->
                         let loadEnv = loadAtomTo ctx (Low.Vreg envVr) Reg.RAX
-                        let offset = 16 + idx * 8
+                        let offset = 8 + (1 + idx) * arch.SlotBytes
                         SA.seqList [loadEnv; SA.Instr(movRegMemDisp32 Reg.RAX Reg.RAX offset)]
                     | None ->
                         SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)
@@ -1086,7 +1093,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                         loadObj
                         SA.Instr(X64.movRegReg Reg.RCX Reg.RAX) // RCX = obj
                         SA.Instr(X64.pop Reg.RDX)               // RDX = val
-                        SA.Instr(movMemDisp32Reg Reg.RCX (8 + idx * 8) Reg.RDX)
+                        SA.Instr(movMemDisp32Reg Reg.RCX (8 + idx * arch.SlotBytes) Reg.RDX)
                         SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)
                     ]
                 | "array_create" ->
@@ -1102,7 +1109,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                         // Static size path (size known at compile time)
                         let numElems = int n
                         let slotCount = 1 + numElems
-                        let totalSize = 8 + slotCount * 8
+                        let totalSize = 8 + slotCount * arch.SlotBytes
                         let pointerSlots = Array.create slotCount false
                         let typeId = ctx.TypeDescs.Register(pointerSlots)
                         let headerImm = encodeHeader ObjKind.Array 0 slotCount typeId
@@ -1255,9 +1262,9 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                         loadIdx
                         SA.Instr(X64.movRegReg Reg.RCX Reg.RAX) // RCX = idx
                         SA.Instr(X64.pop Reg.RAX)   // RAX = arr
-                        SA.Instr(X64.shlImm Reg.RCX 3)
+                        SA.Instr(X64.shlImm Reg.RCX (if arch.Is64 then 3 else 2))   // idx * SlotBytes
                         SA.Instr(X64.addRegReg Reg.RCX Reg.RAX)
-                        SA.Instr(movRegMemDisp32 Reg.RAX Reg.RCX 16)
+                        SA.Instr(movRegMemDisp32 Reg.RAX Reg.RCX (8 + arch.SlotBytes))  // header+length
                     ]
                 | "array_set" ->
                     // array_set(arr, idx, val): [arr + 16 + idx*8] = val
@@ -1274,9 +1281,9 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                         SA.Instr(X64.movRegReg Reg.RCX Reg.RAX) // RCX = idx
                         SA.Instr(X64.pop Reg.RAX)   // RAX = arr
                         SA.Instr(X64.pop Reg.RDX)   // RDX = val
-                        SA.Instr(X64.shlImm Reg.RCX 3)
+                        SA.Instr(X64.shlImm Reg.RCX (if arch.Is64 then 3 else 2))   // idx * SlotBytes
                         SA.Instr(X64.addRegReg Reg.RCX Reg.RAX)
-                        SA.Instr(movMemDisp32Reg Reg.RCX 16 Reg.RDX)
+                        SA.Instr(movMemDisp32Reg Reg.RCX (8 + arch.SlotBytes) Reg.RDX)  // header+length
                         SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)
                     ]
                 | "array_length" ->
