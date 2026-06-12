@@ -253,6 +253,43 @@ let iatPtrTableVA (lay: Layout) = vaOfOff lay.IatPtrTableOff
 let strBlobVA (codeLen: int) : int64 =
     imageBase + int64 textRVA + int64 (align 8 (stubSize + helpersSize + codeLen))
 
+/// The application manifest: requests comctl32 v6, so the loader maps the
+/// themed (visual-styles) common controls instead of the Win95 classic ones,
+/// and declares the app DPI-aware.
+let private manifestXml =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n" +
+    "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\r\n" +
+    "  <dependency><dependentAssembly><assemblyIdentity type=\"win32\" " +
+    "name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" " +
+    "processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/>" +
+    "</dependentAssembly></dependency>\r\n" +
+    "</assembly>\r\n"
+
+/// Build a .rsrc section blob holding a single RT_MANIFEST resource. The
+/// resource directory's subdirectory pointers are offsets from the blob start
+/// (high bit set); the leaf data entry's OffsetToData is an absolute RVA, so
+/// the blob's load RVA must be passed in.
+let private buildRsrc (rsrcRVA: int) : byte[] =
+    let man = System.Text.Encoding.UTF8.GetBytes(manifestXml)
+    let dataAt = 0x58                       // manifest bytes start here in the blob
+    let total = ((dataAt + man.Length + 3) / 4) * 4
+    let b = Array.zeroCreate<byte> total
+    let dir (off: int) (nId: int) =         // IMAGE_RESOURCE_DIRECTORY, nId id-entries
+        writeU16 b (off + 14) (uint16 nId)
+    let entId (off: int) (id: int) (child: int) =   // _DIRECTORY_ENTRY
+        writeU32 b off (uint32 id)
+        writeU32 b (off + 4) (uint32 child)
+    dir 0x00 1                              // root: 1 id entry
+    entId 0x10 24 (0x80000000 ||| 0x18)     // type RT_MANIFEST -> subdir @0x18
+    dir 0x18 1                              // type dir
+    entId 0x28 1 (0x80000000 ||| 0x30)      // resource id 1 -> subdir @0x30
+    dir 0x30 1                              // name dir
+    entId 0x40 1033 0x48                    // lang 1033 -> data entry @0x48 (leaf)
+    writeU32 b 0x48 (uint32 (rsrcRVA + dataAt))   // OffsetToData = absolute RVA
+    writeU32 b (0x48 + 4) (uint32 man.Length)     // Size
+    Array.blit man 0 b dataAt man.Length
+    b
+
 /// Build an x86 Win32 PE32 executable.
 ///   code:        compiled x86 machine code (main first), strings already
 ///                addressed at (strBlobVA code.Length).
@@ -340,13 +377,19 @@ let buildWin32PE (code: byte[]) (stringBlob: byte[]) (funcTable: (string * int) 
     let dataDirSize = 8 * 16
     let sectionHeaderSize = 40
     let optionalHeaderSize = optHeaderStdSize + optHeaderWinSize + dataDirSize  // 224
-    let totalHeaderSize = dosHeaderSize + dosStubSize + peSignatureSize + coffHeaderSize + optionalHeaderSize + sectionHeaderSize
+    let totalHeaderSize = dosHeaderSize + dosStubSize + peSignatureSize + coffHeaderSize + optionalHeaderSize + 2 * sectionHeaderSize
     let alignedHeaderSize = align fileAlignment totalHeaderSize
     let textRawSize = align fileAlignment textSize
     let textVirtualSize = align sectionAlignment textSize
-    let imageSize = align sectionAlignment (alignedHeaderSize + textVirtualSize)
+    // .rsrc holds the application manifest (themed common controls).
+    let rsrcRVA = textRVA + textVirtualSize
+    let rsrc = buildRsrc rsrcRVA
+    let rsrcRawSize = align fileAlignment rsrc.Length
+    let rsrcVirtualSize = align sectionAlignment rsrc.Length
+    let rsrcFileOff = alignedHeaderSize + textRawSize
+    let imageSize = align sectionAlignment (alignedHeaderSize + textVirtualSize + rsrcVirtualSize)
 
-    let pe = Array.zeroCreate (alignedHeaderSize + textRawSize)
+    let pe = Array.zeroCreate (alignedHeaderSize + textRawSize + rsrcRawSize)
     let mutable p = 0
     let peOffset = dosHeaderSize + dosStubSize
     writeU16 pe 0 0x5A4Dus
@@ -356,7 +399,7 @@ let buildWin32PE (code: byte[]) (stringBlob: byte[]) (funcTable: (string * int) 
 
     // COFF header
     writeU16 pe p 0x014Cus                              // Machine: i386
-    writeU16 pe (p+2) 1us                               // NumberOfSections
+    writeU16 pe (p+2) 2us                               // NumberOfSections (.text, .rsrc)
     writeU16 pe (p+16) (uint16 optionalHeaderSize)
     writeU16 pe (p+18) 0x0102us                         // EXECUTABLE_IMAGE | 32BIT_MACHINE
     p <- p + coffHeaderSize
@@ -386,10 +429,12 @@ let buildWin32PE (code: byte[]) (stringBlob: byte[]) (funcTable: (string * int) 
     writeU32 pe (p+64) 16u                              // +64 NumberOfRvaAndSizes
     p <- p + optHeaderWinSize
 
-    // Data directories: [1] Import, [12] IAT
+    // Data directories: [1] Import, [2] Resource, [12] IAT
     let dd = p
     writeU32 pe (dd + 1*8) (uint32 (rvaOf lay.ImportDirOff))
     writeU32 pe (dd + 1*8 + 4) (uint32 ((numDlls + 1) * 20))
+    writeU32 pe (dd + 2*8) (uint32 rsrcRVA)
+    writeU32 pe (dd + 2*8 + 4) (uint32 rsrc.Length)
     writeU32 pe (dd + 12*8) (uint32 (rvaOf lay.IatOff))
     writeU32 pe (dd + 12*8 + 4) (uint32 (totalThunks * 4))
     p <- p + dataDirSize
@@ -401,7 +446,17 @@ let buildWin32PE (code: byte[]) (stringBlob: byte[]) (funcTable: (string * int) 
     writeU32 pe (p+16) (uint32 textRawSize)
     writeU32 pe (p+20) (uint32 alignedHeaderSize)
     writeU32 pe (p+36) 0xE0000020u                      // CODE|EXECUTE|READ|WRITE
+    p <- p + sectionHeaderSize
+
+    // Section header: .rsrc (initialized data, read-only)
+    writeStr pe p ".rsrc" 8
+    writeU32 pe (p+8) (uint32 rsrcVirtualSize)
+    writeU32 pe (p+12) (uint32 rsrcRVA)
+    writeU32 pe (p+16) (uint32 rsrcRawSize)
+    writeU32 pe (p+20) (uint32 rsrcFileOff)
+    writeU32 pe (p+36) 0x40000040u                      // INITIALIZED_DATA|READ
 
     Array.blit text 0 pe alignedHeaderSize text.Length
+    Array.blit rsrc 0 pe rsrcFileOff rsrc.Length
     pe
 
