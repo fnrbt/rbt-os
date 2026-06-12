@@ -503,6 +503,64 @@ let damage (x: int) (y: int) (w: int) (h: int) : unit =
     let _ = win32Call3 W32_InvalidateRect app.hwnd r 0    // bErase = FALSE
     ()
 
+// ---- tab control (SysTabControl32) ----
+/// A tab strip. Add tabs with tabInsert; selection notifies via TCN_SELCHANGE
+/// (-551) through onNotify — read the active tab with tabSel.
+let addTabs (x: int) (y: int) (w: int) (h: int) : int =
+    let tc = mkControl "SysTabControl32" "" 0 0x10000 x y w h (mkId ())   // WS_TABSTOP
+    let _ = sendMsg tc 0x30 app.font 1   // WM_SETFONT
+    tc
+
+let tabInsert (tc: int) (idx: int) (text: string) : unit =
+    let p = win32Scratch () + 700        // TCITEMA: mask@0, ..., pszText@12
+    ptrWrite32 p 1                       // TCIF_TEXT
+    ptrWrite32 (p + 4) 0
+    ptrWrite32 (p + 8) 0
+    ptrWrite32 (p + 12) (strData text)
+    let _ = sendMsg tc 0x1307 idx p      // TCM_INSERTITEMA (FIRST+7; 0x133E is the W variant)
+    ()
+
+let tabSel (tc: int) : int = sendMsg tc 0x130B 0 0        // TCM_GETCURSEL
+
+// ---- tree view (SysTreeView32) ----
+let addTree (x: int) (y: int) (w: int) (h: int) : int =
+    // TVS_HASLINES|TVS_HASBUTTONS|TVS_LINESATROOT (7) | WS_BORDER | WS_TABSTOP
+    let tv = mkControl "SysTreeView32" "" 0x200 0x810007 x y w h (mkId ())
+    let _ = sendMsg tv 0x30 app.font 1   // WM_SETFONT
+    tv
+
+/// Insert a node under `parent` (0 = root); returns the new node handle.
+/// TVINSERTSTRUCT: hParent@0, hInsertAfter@4, then TVITEM: mask@8, hItem@12,
+/// state@16, stateMask@20, pszText@24...
+let treeInsert (tv: int) (parent: int) (text: string) : int =
+    let p = win32Scratch () + 720
+    ptrWrite32 p parent
+    ptrWrite32 (p + 4) 0xFFFF             // TVI_LAST
+    ptrWrite32 (p + 8) 1                   // TVIF_TEXT
+    ptrWrite32 (p + 12) 0
+    ptrWrite32 (p + 16) 0
+    ptrWrite32 (p + 20) 0
+    ptrWrite32 (p + 24) (strData text)
+    sendMsg tv 0x1100 0 p                  // TVM_INSERTITEMA (FIRST+0; 0x1132 is the W variant)
+let treeExpand (tv: int) (node: int) : unit =
+    let _ = sendMsg tv 0x1102 2 node       // TVM_EXPAND, TVE_EXPAND
+    ()
+// NMTREEVIEW (TVN_SELCHANGED = -402): NMHDR(12) + action@12 + TVITEM old(@16..)
+// + TVITEM new; new.hItem is at offset 16 + 4 + 36 = 56? Use TVM_GETNEXTITEM.
+let treeSelected (tv: int) : int = sendMsg tv 0x110A 9 0   // TVM_GETNEXTITEM, TVGN_CARET
+/// Read a node's text into buf via TVM_GETITEMA.
+let treeText (tv: int) (node: int) (buf: int) : unit =
+    let p = win32Scratch () + 760
+    let mutable z = 0
+    while z < 40 do ptrWrite32 (p + z) 0; z <- z + 4   // zero TVITEM (wine reads all fields)
+    ptrWrite8 buf 0
+    ptrWrite32 p 1                         // mask = TVIF_TEXT
+    ptrWrite32 (p + 4) node                // hItem
+    ptrWrite32 (p + 16) buf                // pszText
+    ptrWrite32 (p + 20) 128                // cchTextMax
+    let _ = sendMsg tv 0x1104 0 p          // TVM_GETITEMA (FIRST+4)
+    ()
+
 // ---- fonts ----
 /// Create a font. height is in pixels (negative = cell height, the usual
 /// convention); weight 400 = normal, 700 = bold; face is the family name.
