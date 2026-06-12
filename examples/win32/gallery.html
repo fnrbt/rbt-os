@@ -159,6 +159,37 @@ createEffect (<span class="k">fun</span> () -> setInt vl (get v))</pre>
       <span class="prop">visibility switching, no rebuilds</span>
     </div>
   </div>
+  <div class="card">
+    <div class="head"><h3>Contacts <span class="tag">forms layer · 7GUIs Task 5</span></h3></div>
+    <p>A complete small application — the 7GUIs CRUD — written like a VB6 form against the new
+    <code>forms.fs</code> layer: controls land on an advancing layout cursor with the
+    <b>Windows UX Guide dialog metrics</b> baked in (11&nbsp;px margins, 7&nbsp;px related /
+    11&nbsp;px group spacing, 75×23 buttons, 23&nbsp;px text boxes, baseline-aligned labels), so
+    the form looks native with zero pixel math. It has a real <b>menu bar</b> (File&nbsp;→&nbsp;Exit,
+    Help&nbsp;→&nbsp;About), a <b>status bar</b> whose entry count updates through a signal, live
+    prefix filtering, and full create/update/delete over <em>runtime</em> data — user-typed strings
+    in a <code>VirtualAlloc</code> arena. <code>fitForm</code> shrink-wraps the window around the
+    content.</p>
+    <div class="shotwrap"><img src="shots/crud_main.png" alt="Contacts form with menu, list, fields, buttons, status bar"></div>
+    <div class="shotwrap" style="display:grid;grid-template-columns:1fr 1fr;gap:18px">
+      <img src="shots/crud_select.png" alt="Selecting a row fills the fields">
+      <img src="shots/crud_filter.png" alt="Live prefix filter: Ti shows only Tisch">
+    </div>
+    <pre><span class="k">let</span> frm = newForm <span class="s">"Contacts"</span> 440 420          <span class="c">// VB6: a Form</span>
+<span class="k">let</span> filterEd = textBoxOn frm <span class="s">"Filter prefix:"</span> (<span class="k">fun</span> self ->
+    readEdit self filterBuf 30
+    bump ())                                  <span class="c">// data version signal</span>
+<span class="k">let</span> nameEd = textBox frm <span class="s">"Name:"</span>             <span class="c">// label + edit, spec spacing</span>
+<span class="k">let</span> _ = button frm <span class="s">"&amp;Create"</span> (<span class="k">fun</span> _ -> ...)  <span class="c">// 75x23, flows right</span>
+createEffect (<span class="k">fun</span> () -> <span class="k">let</span> _ = get dataVer <span class="k">in</span> set count (refreshList lst))
+fitForm frm                                   <span class="c">// shrink-wrap the window</span></pre>
+    <div class="props">
+      <span class="prop">VB6-style forms API</span>
+      <span class="prop">Windows dialog metrics</span>
+      <span class="prop">menu + status bar</span>
+      <span class="prop">runtime data (VirtualAlloc arena)</span>
+    </div>
+  </div>
 </main>
 
 <footer>

@@ -1,0 +1,218 @@
+/// A VB6-flavored forms layer over win32ui: named controls created in source
+/// order, creation-time event handlers, and the official Windows layout
+/// metrics baked in — controls land on an advancing layout cursor with
+/// correct sizes and spacing, so a form looks like a native Windows dialog
+/// without any pixel math. (The numbers are the Windows UX Guide dialog
+/// metrics at 96 dpi: 7/11 px spacing, 75x23 buttons, 23 px text boxes.)
+///
+/// Compile order: reactive.fs  win32ui.fs  forms.fs  <program>.fs
+[<AutoOpen>]
+module Forms
+
+// ---- Windows UX layout metrics (96 dpi, derived from dialog units) ----
+let formMargin = 11      // dialog edge margin            (7 DLU)
+let gapRelated = 7       // between related controls      (4 DLU)
+let gapUnrelated = 11    // between groups of controls    (7 DLU)
+let btnW = 75            // command button                (50x14 DLU)
+let btnH = 23
+let editH = 23           // text box height               (14 DLU)
+let lblH = 13            // static label height           (8 DLU)
+let chkH = 17            // check box / radio row height
+let lblGap = 5           // label-to-field gap            (3 DLU)
+let rowH = 13            // list box item row height (DEFAULT_GUI_FONT)
+
+type Form = {
+    hwnd: int
+    mutable cx: int          // layout cursor
+    mutable cy: int
+    mutable labelW: int      // label column width for field rows
+    mutable bodyW: int       // current usable width
+    mutable fullW: int       // full usable width (client - 2 margins)
+    mutable sbar: int        // status bar hwnd (0 = none)
+    mutable menuH: int       // menu bar handle (0 = none)
+    mutable userSize: int -> int -> unit
+}
+
+/// Create the form window (VB6: a Form). Width is the outer width; height is
+/// a working height — call fitForm at the end to shrink-wrap the content.
+let newForm (title: string) (width: int) (height: int) : Form =
+    let h = createUIWindow title width height (rgb 240 240 240)
+    let rc = win32Scratch () + 920
+    let _ = win32Call2 W32_GetClientRect h rc
+    let cw = ptrRead32 (rc + 8)
+    { hwnd = h; cx = formMargin; cy = formMargin
+      labelW = 60; bodyW = cw - 2 * formMargin; fullW = cw - 2 * formMargin
+      sbar = 0; menuH = 0; userSize = (fun _ _ -> ()) }
+
+// ---- vertical-stack controls ----
+
+/// Full-width static text (VB6: Label).
+let label (f: Form) (text: string) : int =
+    let c = addLabel text f.cx f.cy f.bodyW lblH
+    f.cy <- f.cy + lblH + gapRelated
+    c
+
+/// Caption + text box on one row (VB6: Label + TextBox), no change handler.
+let textBox (f: Form) (caption: string) : int =
+    let _ = addLabel caption f.cx (f.cy + 4) f.labelW lblH
+    let e = addEdit "" (f.cx + f.labelW + lblGap) f.cy
+                    (f.bodyW - f.labelW - lblGap) editH (fun _ -> ())
+    f.cy <- f.cy + editH + gapRelated
+    e
+
+/// Caption + text box with a Change handler (receives the edit hwnd).
+let textBoxOn (f: Form) (caption: string) (onChange: int -> unit) : int =
+    let _ = addLabel caption f.cx (f.cy + 4) f.labelW lblH
+    let e = addEdit "" (f.cx + f.labelW + lblGap) f.cy
+                    (f.bodyW - f.labelW - lblGap) editH onChange
+    f.cy <- f.cy + editH + gapRelated
+    e
+
+/// Check box (VB6: CheckBox). Handler receives the control hwnd; read state
+/// with isChecked.
+let checkBox (f: Form) (caption: string) (onClick: int -> unit) : int =
+    let c = addCheckbox caption f.cx f.cy f.bodyW chkH onClick
+    f.cy <- f.cy + chkH + gapRelated
+    c
+
+/// Caption + drop-down list (VB6: ComboBox, style 2). Fill with cbAdd.
+let comboBox (f: Form) (caption: string) (onSel: int -> unit) : int =
+    let _ = addLabel caption f.cx (f.cy + 4) f.labelW lblH
+    let c = addCombo (f.cx + f.labelW + lblGap) f.cy
+                     (f.bodyW - f.labelW - lblGap) 200 onSel
+    f.cy <- f.cy + editH + gapRelated
+    c
+
+/// List box, `rows` item rows tall (VB6: ListBox). Fill with lbAdd.
+let listBox (f: Form) (rows: int) (onSel: int -> unit) : int =
+    let hh = rows * rowH + 4
+    let c = addListbox f.cx f.cy f.bodyW hh onSel
+    f.cy <- f.cy + hh + gapRelated
+    c
+
+/// Command button at the cursor, flowing left to right (VB6: CommandButton).
+/// Follow a run of buttons with endRow.
+let button (f: Form) (caption: string) (onClick: int -> unit) : int =
+    let b = addButton caption f.cx f.cy btnW btnH onClick
+    f.cx <- f.cx + btnW + gapRelated
+    b
+
+/// End a flowed row (e.g. of buttons): cursor returns to the left margin on
+/// the next row.
+let endRow (f: Form) : unit =
+    f.cx <- formMargin
+    f.cy <- f.cy + btnH + gapRelated
+
+/// Extra vertical space between unrelated groups.
+let spacer (f: Form) : unit =
+    f.cy <- f.cy + (gapUnrelated - gapRelated)
+
+// ---- two-column sections (e.g. a list on the left, fields on the right) ----
+
+/// Remember where a column section starts.
+let colStart (f: Form) : int = f.cy
+
+/// Lay out the left column, `w` wide, starting at `top`.
+let colLeft (f: Form) (w: int) (top: int) : unit =
+    f.cx <- formMargin
+    f.cy <- top
+    f.bodyW <- w
+
+/// Lay out the right column (everything right of a `leftW`-wide left column).
+let colRight (f: Form) (leftW: int) (top: int) : unit =
+    f.cx <- formMargin + leftW + gapUnrelated
+    f.cy <- top
+    f.bodyW <- f.fullW - leftW - gapUnrelated
+
+/// Close the column section; `bottom` is the lower of the two column ends.
+let colEnd (f: Form) (bottom: int) : unit =
+    f.cx <- formMargin
+    f.cy <- bottom
+    f.bodyW <- f.fullW
+
+// ---- menu bar (VB6: Menu Editor) ----
+
+let private formMkId () : int =
+    let id = app.nextId
+    app.nextId <- id + 1
+    id
+
+/// Start the menu bar.
+let menuBar (f: Form) : unit =
+    f.menuH <- win32Call0 W32_CreateMenu
+
+/// Add a top-level menu (e.g. "&File"); returns the popup handle.
+let menu (f: Form) (caption: string) : int =
+    let p = win32Call0 W32_CreatePopupMenu
+    let _ = win32Call4 W32_AppendMenuA f.menuH 0x10 p (strData caption)   // MF_POPUP
+    p
+
+/// Add a click-able item to a popup. Menu WM_COMMANDs carry notification
+/// code 0 and lParam 0, so they ride the existing (id, 0) dispatch.
+let menuItem (popup: int) (caption: string) (onClick: unit -> unit) : unit =
+    let id = formMkId ()
+    let _ = win32Call4 W32_AppendMenuA popup 0 id (strData caption)       // MF_STRING
+    app.cmds <- CmdCons (id, 0, (fun _ -> onClick ()), app.cmds)
+
+let menuSep (popup: int) : unit =
+    let _ = win32Call4 W32_AppendMenuA popup 0x800 0 0                    // MF_SEPARATOR
+    ()
+
+/// Attach the finished menu bar to the form.
+let menuDone (f: Form) : unit =
+    let _ = win32Call2 W32_SetMenu f.hwnd f.menuH
+    ()
+
+// ---- status bar (VB6: StatusBar) ----
+
+/// Bottom status bar with a size grip. It positions itself; the form
+/// forwards WM_SIZE so it stays glued to the bottom edge on resize.
+let statusBar (f: Form) (initial: string) : int =
+    // WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP
+    let sb = win32Call12 W32_CreateWindowExA 0 (strData "msctls_statusbar32")
+                 (strData initial) 0x50000100 0 0 0 0 f.hwnd (formMkId ()) (app.inst) 0
+    let _ = sendMsg sb 0x30 (app.font) 1     // WM_SETFONT
+    f.sbar <- sb
+    onResize (fun w h ->
+        let _ = sendMsg sb 5 0 0             // forward WM_SIZE: it re-docks
+        f.userSize w h)
+    sb
+
+/// Resize handler for the form body (composes with the status bar's docking).
+let onFormResize (f: Form) (handler: int -> int -> unit) : unit =
+    f.userSize <- handler
+
+let setStatus (f: Form) (text: string) : unit =
+    if f.sbar <> 0 then setText f.sbar text
+
+let setStatusPtr (f: Form) (buf: int) : unit =
+    if f.sbar <> 0 then setTextPtr f.sbar buf
+
+// ---- form finishing ----
+
+/// Shrink-wrap the window height around the content laid out so far
+/// (plus the status bar, if any).
+let fitForm (f: Form) : unit =
+    let rc = win32Scratch () + 920
+    let _ = win32Call2 W32_GetClientRect f.hwnd rc
+    let clientH = ptrRead32 (rc + 12)
+    let wr = win32Scratch () + 940
+    let _ = win32Call2 W32_GetWindowRect f.hwnd wr
+    let ox = ptrRead32 (wr + 0)
+    let oy = ptrRead32 (wr + 4)
+    let outerW = ptrRead32 (wr + 8) - ox
+    let outerH = ptrRead32 (wr + 12) - oy
+    let sbH = if f.sbar <> 0 then 22 else 0
+    let wantClient = f.cy - gapRelated + formMargin + sbH
+    moveCtrl f.hwnd ox oy outerW (outerH - clientH + wantClient)
+
+let msgBox (f: Form) (title: string) (text: string) : unit =
+    let _ = win32Call4 W32_MessageBoxA f.hwnd (strData text) (strData title) 0
+    ()
+
+let quitApp () : unit =
+    let _ = win32Call1 W32_PostQuitMessage 0
+    ()
+
+/// Run the message loop (VB6: the implicit one).
+let runForm () : unit = runUI ()

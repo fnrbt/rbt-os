@@ -820,6 +820,16 @@ let W32_InitCommonControls = 47
 let W32_DestroyWindow = 48
 [<Literal>]
 let W32_GetFocus = 49
+[<Literal>]
+let W32_CreateMenu = 50
+[<Literal>]
+let W32_CreatePopupMenu = 51
+[<Literal>]
+let W32_AppendMenuA = 52
+[<Literal>]
+let W32_SetMenu = 53
+[<Literal>]
+let W32_GetWindowRect = 54
 // more window messages
 [<Literal>]
 let WM_COMMAND = 273

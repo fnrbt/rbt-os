@@ -622,6 +622,7 @@ module Win32 =
         // A repeated DLL name is fine: each group gets its own import
         // descriptor with its own ILT/IAT run, which loaders accept.
         "user32.dll",   [| "DestroyWindow"; "GetFocus" |]
+        "user32.dll",   [| "CreateMenu"; "CreatePopupMenu"; "AppendMenuA"; "SetMenu"; "GetWindowRect" |]
     ]
     let imports = importGroups |> List.collect (fun (_, fns) -> List.ofArray fns) |> List.toArray
     let numImports = imports.Length
