@@ -33,9 +33,21 @@ type Form = {
     mutable userSize: int -> int -> unit
 }
 
+// Private arena for structs that outlive the 1KB shared scratch buffer:
+// the ACCEL table, common-dialog structs, etc.
+let mutable private formsArena = 0
+let private arenaInit () : unit =
+    if formsArena = 0 then
+        formsArena <- win32Call4 W32_VirtualAlloc 0 16384 0x3000 4
+// ACCEL entries (fVirt:byte, pad, key:u16, cmd:u16, pad = 8 bytes laid out as
+// WORD-aligned {BYTE,WORD,WORD} = 6 bytes; we write the packed 6-byte form)
+let mutable private accelCount = 0
+let private accelBase () : int = formsArena    // up to 64 entries * 6 = 384 B
+
 /// Create the form window (VB6: a Form). Width is the outer width; height is
 /// a working height — call fitForm at the end to shrink-wrap the content.
 let newForm (title: string) (width: int) (height: int) : Form =
+    arenaInit ()
     let h = createUIWindow title width height (rgb 240 240 240)
     let rc = win32Scratch () + 920
     let _ = win32Call2 W32_GetClientRect h rc
@@ -158,6 +170,33 @@ let menuSep (popup: int) : unit =
     let _ = win32Call4 W32_AppendMenuA popup 0x800 0 0                    // MF_SEPARATOR
     ()
 
+/// Register a Ctrl+<letter> accelerator (vk = uppercase ASCII, e.g. 83 'S')
+/// firing the given command id. The table is built when the form runs.
+let private addAccel (vk: int) (cmd: int) : unit =
+    let p = accelBase () + accelCount * 6
+    ptrWrite8 p 0x09                  // FVIRTKEY | FCONTROL
+    ptrWrite8 (p + 1) 0
+    ptrWrite16 (p + 2) vk
+    ptrWrite16 (p + 4) cmd
+    accelCount <- accelCount + 1
+
+/// A menu item with a Ctrl+key accelerator. Put the shortcut in the caption
+/// after a tab, the VB6/Windows way: menuItemA mFile "&Save\tCtrl+S" 83 h.
+/// Accelerator WM_COMMANDs arrive with notification code 1, menu clicks with
+/// 0 — both are registered, one handler.
+let menuItemA (popup: int) (caption: string) (vk: int) (onClick: unit -> unit) : unit =
+    let id = formMkId ()
+    let _ = win32Call4 W32_AppendMenuA popup 0 id (strData caption)
+    app.cmds <- CmdCons (id, 0, (fun _ -> onClick ()), app.cmds)
+    app.cmds <- CmdCons (id, 1, (fun _ -> onClick ()), app.cmds)
+    addAccel vk id
+
+/// A bare Ctrl+key accelerator with no menu item.
+let accelCtrl (vk: int) (onFire: unit -> unit) : unit =
+    let id = formMkId ()
+    app.cmds <- CmdCons (id, 1, (fun _ -> onFire ()), app.cmds)
+    addAccel vk id
+
 /// Attach the finished menu bar to the form.
 let menuDone (f: Form) : unit =
     let _ = win32Call2 W32_SetMenu f.hwnd f.menuH
@@ -214,5 +253,9 @@ let quitApp () : unit =
     let _ = win32Call1 W32_PostQuitMessage 0
     ()
 
-/// Run the message loop (VB6: the implicit one).
-let runForm () : unit = runUI ()
+/// Run the message loop (VB6: the implicit one). Builds the accelerator
+/// table from any menuItemA/accelCtrl registrations first.
+let runForm () : unit =
+    if accelCount > 0 then
+        app.haccel <- win32Call2 W32_CreateAcceleratorTableA (accelBase ()) accelCount
+    runUI ()

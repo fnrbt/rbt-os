@@ -830,6 +830,12 @@ let W32_AppendMenuA = 52
 let W32_SetMenu = 53
 [<Literal>]
 let W32_GetWindowRect = 54
+[<Literal>]
+let W32_IsDialogMessageA = 55
+[<Literal>]
+let W32_CreateAcceleratorTableA = 56
+[<Literal>]
+let W32_TranslateAcceleratorA = 57
 // more window messages
 [<Literal>]
 let WM_COMMAND = 273

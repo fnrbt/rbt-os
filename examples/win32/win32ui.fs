@@ -42,13 +42,14 @@ type App = {
     // A counter (not a bool) so guarded writes nest.
     mutable selfWrite: int
     mutable onSize: int -> int -> unit   // WM_SIZE handler (client w, h)
+    mutable haccel: int                  // accelerator table (0 = none)
 }
 
 let app : App =
     { hwnd = 0; inst = 0; font = 0; nextId = 100
       cmds = CmdNil; hscrolls = HscNil
       onPaint = (fun _ -> ()); hasPaint = false; onTimer = (fun () -> ())
-      selfWrite = 0; onSize = (fun _ _ -> ()) }
+      selfWrite = 0; onSize = (fun _ _ -> ()); haccel = 0 }
 
 let rec private runCmd (id: int) (notif: int) (ctrl: int) (lst: CmdList) : unit =
     match lst with
@@ -219,7 +220,7 @@ let addLabelR (text: string) (x: int) (y: int) (w: int) (h: int) : int =
 /// BN_CLICKED.
 let addButton (text: string) (x: int) (y: int) (w: int) (h: int) (onClick: int -> unit) : int =
     let id = mkId ()
-    let ctrl = mkControl "BUTTON" text 0 0 x y w h id   // BS_PUSHBUTTON = 0
+    let ctrl = mkControl "BUTTON" text 0 0x10000 x y w h id   // BS_PUSHBUTTON | WS_TABSTOP
     app.cmds <- CmdCons (id, 0, onClick, app.cmds)       // BN_CLICKED = 0
     ctrl
 
@@ -228,7 +229,7 @@ let addButton (text: string) (x: int) (y: int) (w: int) (h: int) (onClick: int -
 let addEdit (text: string) (x: int) (y: int) (w: int) (h: int) (onChange: int -> unit) : int =
     let id = mkId ()
     // WS_BORDER (0x800000) | ES_AUTOHSCROLL (0x80); WS_EX_CLIENTEDGE (0x200)
-    let ctrl = mkControl "EDIT" text 0x200 0x800080 x y w h id
+    let ctrl = mkControl "EDIT" text 0x200 0x810080 x y w h id   // +WS_TABSTOP
     app.cmds <- CmdCons (id, 0x300, onChange, app.cmds)  // EN_CHANGE = 0x300
     ctrl
 
@@ -301,7 +302,7 @@ let paintNow () : unit =
 /// read the new state with isChecked.
 let addCheckbox (text: string) (x: int) (y: int) (w: int) (h: int) (onToggle: int -> unit) : int =
     let id = mkId ()
-    let ctrl = mkControl "BUTTON" text 0 0x3 x y w h id   // BS_AUTOCHECKBOX
+    let ctrl = mkControl "BUTTON" text 0 0x10003 x y w h id   // BS_AUTOCHECKBOX | WS_TABSTOP
     app.cmds <- CmdCons (id, 0, onToggle, app.cmds)        // BN_CLICKED
     ctrl
 
@@ -317,7 +318,7 @@ let setChecked (ctrl: int) (v: int) : unit =
 /// group's first button (WS_GROUP starts a new group).
 let addRadio (text: string) (x: int) (y: int) (w: int) (h: int) (first: bool) (onSel: int -> unit) : int =
     let id = mkId ()
-    let grp = if first then 0x20000 else 0                 // WS_GROUP
+    let grp = if first then 0x30000 else 0                 // WS_GROUP | WS_TABSTOP on the first
     let ctrl = mkControl "BUTTON" text 0 (0x9 ||| grp) x y w h id   // BS_AUTORADIOBUTTON
     app.cmds <- CmdCons (id, 0, onSel, app.cmds)
     ctrl
@@ -330,7 +331,7 @@ let addGroupBox (text: string) (x: int) (y: int) (w: int) (h: int) : int =
 let addListbox (x: int) (y: int) (w: int) (h: int) (onSel: int -> unit) : int =
     let id = mkId ()
     // LBS_NOTIFY | WS_BORDER | WS_VSCROLL
-    let ctrl = mkControl "LISTBOX" "" 0x200 0xA00001 x y w h id
+    let ctrl = mkControl "LISTBOX" "" 0x200 0xA10001 x y w h id   // +WS_TABSTOP
     app.cmds <- CmdCons (id, 1, onSel, app.cmds)           // LBN_SELCHANGE
     ctrl
 
@@ -351,7 +352,7 @@ let lbText (lb: int) (i: int) (buf: int) : unit =
 /// h includes the dropped-down list, so pass something like 200.
 let addCombo (x: int) (y: int) (w: int) (h: int) (onSel: int -> unit) : int =
     let id = mkId ()
-    let ctrl = mkControl "COMBOBOX" "" 0 0x200003 x y w h id   // CBS_DROPDOWNLIST | WS_VSCROLL
+    let ctrl = mkControl "COMBOBOX" "" 0 0x210003 x y w h id   // CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     app.cmds <- CmdCons (id, 1, onSel, app.cmds)           // CBN_SELCHANGE
     ctrl
 
@@ -380,7 +381,7 @@ let setProgress (pb: int) (pos: int) : unit =
 /// A horizontal trackbar (slider) with range 0..100. onChange receives the
 /// trackbar hwnd on WM_HSCROLL; read the position with trackPos.
 let addTrackbar (x: int) (y: int) (w: int) (h: int) (onChange: int -> unit) : int =
-    let ctrl = mkControl "msctls_trackbar32" "" 0 0x1 x y w h (mkId ())   // TBS_AUTOTICKS
+    let ctrl = mkControl "msctls_trackbar32" "" 0 0x10001 x y w h (mkId ())   // TBS_AUTOTICKS | WS_TABSTOP
     let _ = sendMsg ctrl 0x406 1 (100 <<< 16)              // TBM_SETRANGE 0..100
     app.hscrolls <- HscCons (ctrl, onChange, app.hscrolls)
     ctrl
@@ -444,6 +445,11 @@ let drawInt (hdc: int) (x: int) (y: int) (color: int) (n: int) : unit =
     ()
 
 /// Standard blocking message loop; returns when the window is closed.
+/// Accelerators (if a table is set) fire first; then IsDialogMessage gives
+/// the window standard dialog keyboard behavior — Tab/Shift+Tab move focus
+/// between WS_TABSTOP controls in creation order, arrows walk radio groups,
+/// Alt+mnemonic jumps to &-labelled controls, Enter presses the default
+/// button. Controls keep the keys they want via WM_GETDLGCODE.
 let runUI () : unit =
     let m = win32Scratch () + 64
     let mutable running = true
@@ -451,6 +457,12 @@ let runUI () : unit =
         let got = win32Call4 W32_GetMessageA m 0 0 0
         if got = 0 then running <- false
         else
-            let _ = win32Call1 W32_TranslateMessage m
-            let _ = win32Call1 W32_DispatchMessageA m
-            ()
+            let acc =
+                if app.haccel <> 0 then
+                    win32Call3 W32_TranslateAcceleratorA app.hwnd app.haccel m
+                else 0
+            if acc = 0 then
+                if win32Call2 W32_IsDialogMessageA app.hwnd m = 0 then
+                    let _ = win32Call1 W32_TranslateMessage m
+                    let _ = win32Call1 W32_DispatchMessageA m
+                    ()
