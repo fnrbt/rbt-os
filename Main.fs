@@ -128,6 +128,10 @@ let ptrWrite32 (addr: int) (value: int) : unit = ()
 let ptrWrite32Off (baseAddr: int) (offset: int) (value: int) : unit = ()
 [<CompilerIntrinsic("ptr_write32_idx")>]
 let ptrWrite32Idx (baseAddr: int) (offset: int) (index: int) (scale: int) (value: int) : unit = ()
+/// Bytes per heap-object slot on the target arch (8 on x64, 4 on x86). Lets the
+/// shared copying collector stride objects correctly for either word size.
+[<CompilerIntrinsic("gc_slot_bytes")>]
+let gcSlotBytes () : int = 8
 [<CompilerIntrinsic("port_in8")>]
 let portIn8 (port: int) : int = 0
 [<CompilerIntrinsic("port_out8")>]
@@ -295,6 +299,19 @@ let headerSlotCount h = (h >>> 16) &&& 0xFFFF
 let headerGcBits h = (h >>> 32) &&& 0xFF
 let headerTypeId h = (h >>> 40) &&& 0xFFFF
 
+// Address-based header field reads. The header is 8 bytes regardless of arch,
+// but on x86 a value is only 32 bits, so the high-dword fields (gcBits @ bit
+// 32, typeId @ bit 40) can't be reached by loading the header into a value and
+// shifting. Reading the bytes directly works on both arches.
+//   byte 0    = kind          byte 1    = tag
+//   bytes 2-3 = slotCount     byte 4    = gcBits
+//   bytes 5-6 = typeId        byte 7    = reserved
+let hdrKind a = ptrRead8 a
+let hdrSlotCount a = ptrRead16 (a + 2)
+let hdrGcBits a = ptrRead8 (a + 4)
+let hdrTypeId a = ptrRead16 (a + 5)
+let hdrSetForwarded a = ptrWrite8 (a + 4) 1   // gcBits := 1
+
 let objectSize header =
     let kind = headerKind header
     let slots = headerSlotCount header
@@ -304,6 +321,20 @@ let objectSize header =
     else
         let raw = 8 + slots * 8
         if raw < 16 then 16 else raw
+
+/// Object size read directly from the header bytes, with the arch's slot width.
+/// (objectSize above is value-based — fine on x64, broken on x86.)
+let objectSizeAt a =
+    let kind = hdrKind a
+    let slots = hdrSlotCount a
+    if kind = 4 then
+        let raw = 16 + ((slots + 8) &&& ~~~7)
+        if raw < 16 then 16 else raw
+    else
+        let w = gcSlotBytes ()
+        let raw = 8 + slots * w
+        let minSize = 8 + w
+        if raw < minSize then minSize else raw
 
 // ============================================================================
 // GC helpers — top-level to avoid closure allocation
@@ -317,14 +348,14 @@ let gcCopyObject (ptr: int) (fromBase: int) (fromEnd: int) (toBase: int) (toSize
     elif ptr < fromBase then ptr
     elif ptr >= fromEnd then ptr
     else
-        let header = ptrRead64 ptr
-        if headerGcBits header = 1 then
-            ptrRead64 (ptr + 8)
+        // header read by address (works on x86 where a value is only 32 bits)
+        if hdrGcBits ptr = 1 then
+            ptrRead64 (ptr + 8)               // already forwarded: slot 0 = new addr
         else
-            let kind = headerKind header
+            let kind = hdrKind ptr
             if kind > 5 then ptr
             else
-            let size = objectSize header
+            let size = objectSizeAt ptr
             if size <= 0 then ptr
             elif size > 65536 then ptr
             else
@@ -336,9 +367,8 @@ let gcCopyObject (ptr: int) (fromBase: int) (fromEnd: int) (toBase: int) (toSize
                     ptrWrite8 (fp + i) (ptrRead8 (ptr + i))
                     i <- i + 1
                 ctxWrite64 ctxGcFreePtr (fp + size)
-                let fwdHeader = header ||| (1 <<< 32)
-                ptrWrite64 ptr fwdHeader
-                ptrWrite64 (ptr + 8) fp
+                hdrSetForwarded ptr               // mark gcBits=1 in byte 4
+                ptrWrite64 (ptr + 8) fp           // slot 0 = forwarding pointer
                 fp
 
 /// Forward pointer slots from a stack map entry.
@@ -402,10 +432,9 @@ let gcForwardCallerSlots (frameRbp: int) (infoPtr: int) (fromBase: int) (fromEnd
 
 /// Scan a single to-space object's slots, forwarding any from-space pointers.
 let gcScanObject (scanPtr: int) (fromBase: int) (fromEnd: int) (toBase: int) (toSize: int) : int =
-    let header = ptrRead64 scanPtr
-    let kind = headerKind header
-    let slotCount = headerSlotCount header
-    let typeId = headerTypeId header
+    let kind = hdrKind scanPtr
+    let slotCount = hdrSlotCount scanPtr
+    let typeId = hdrTypeId scanPtr
 
     let typeDescBase = ctxRead64 ctxTypeDescTable
     let bitmask =
@@ -430,8 +459,8 @@ let gcScanObject (scanPtr: int) (fromBase: int) (fromEnd: int) (toBase: int) (to
             if bitmask = 0 then true
             else (bitmask >>> si) &&& 1 <> 0
         if shouldScan then
-            let slotAddr = scanPtr + 8 + si * 8
-            let slotVal = ptrRead64 slotAddr
+            let slotAddr = scanPtr + 8 + si * gcSlotBytes ()
+            let slotVal = ptrRead64 slotAddr       // pointer-width (32-bit on x86)
             if slotVal <> 0 then
                 if slotVal >= fromBase then
                     if slotVal < fromEnd then
@@ -440,7 +469,7 @@ let gcScanObject (scanPtr: int) (fromBase: int) (fromEnd: int) (toBase: int) (to
                             ptrWrite64 slotAddr newVal
         si <- si + 1
 
-    objectSize header
+    objectSizeAt scanPtr
 
 // ============================================================================
 // Cheney copying collector (native) — no closures, no heap allocation
@@ -470,8 +499,7 @@ let gcDetectDeadCleaners (fromBase: int) (fromEnd: int) : int =
         let obj = ptrRead64 objAddr
         if obj >= fromBase then
             if obj < fromEnd then
-                let header = ptrRead64 obj
-                if headerGcBits header = 1 then
+                if hdrGcBits obj = 1 then
                     ptrWrite64 objAddr (ptrRead64 (obj + 8))
                 else
                     ptrWrite64 objAddr 0
@@ -920,6 +948,10 @@ let ptrWrite32 (addr: int) (value: int) : unit = ()
 let ptrWrite32Off (baseAddr: int) (offset: int) (value: int) : unit = ()
 [<CompilerIntrinsic("ptr_write32_idx")>]
 let ptrWrite32Idx (baseAddr: int) (offset: int) (index: int) (scale: int) (value: int) : unit = ()
+/// Bytes per heap-object slot on the target arch (8 on x64, 4 on x86). Lets the
+/// shared copying collector stride objects correctly for either word size.
+[<CompilerIntrinsic("gc_slot_bytes")>]
+let gcSlotBytes () : int = 8
 [<CompilerIntrinsic("port_in8")>]
 let portIn8 (port: int) : int = 0
 [<CompilerIntrinsic("port_out8")>]

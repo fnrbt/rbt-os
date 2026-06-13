@@ -1917,6 +1917,11 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                     // Address of the thread-entry bridge (use as CreateThread start).
                     freeAtoms ctx args
                     SA.Instr(X64.movImm64 Reg.RAX (uint64 (uint32 win32ThreadThunkVA)))
+                | "gc_slot_bytes" ->
+                    // Bytes per heap-object slot on THIS arch (8 on x64, 4 on x86).
+                    // Lets the shared GC runtime stride objects correctly per target.
+                    freeAtoms ctx args
+                    SA.Instr(X64.movImm64 Reg.RAX (uint64 arch.SlotBytes))
                 | "win32_heap_used" ->
                     // Bytes allocated so far = live bump pointer - heap base.
                     // No GC on this target, so this only grows; it quantifies how
