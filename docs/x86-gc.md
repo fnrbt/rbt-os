@@ -1,3 +1,16 @@
+# x86 GC: DONE (commit 9f5750a)
+
+**Status: the x86 Win32 target now garbage-collects.** What this doc scoped
+as "feasible" is implemented and verified — a program that allocates 32 MB of
+garbage against a 4 MB young space collects ~8 times and keeps its live roots
+intact (`exp_gc.fs` prints `111 444` deterministically). The rest of this file
+is the investigation that got there, kept for the record. The actual changes,
+in order: 4-byte heap slots (`7db0e91`), `call_closure0` x86 (`bbd31f3`),
+8-byte header writes (`57e6c25`), header-decode-by-address + `gc_slot_bytes`
+(`f4942df`), and the image/trampoline wiring (`9f5750a`).
+
+---
+
 # x86 GC: feasibility (corrected after reading the actual collector)
 
 An earlier version of this doc claimed an x86 GC port was a multi-day effort
