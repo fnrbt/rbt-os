@@ -637,17 +637,23 @@ let private genBumpAlloc (ctx: AllocCtx) (totalSize: int) (headerImm: int64) (wr
             SA.seqList [ for r in arch.GcSaveRegs -> SA.Instr(X64.push r) ]
             // Sync alloc ptr → context
             SA.Instr(movMemDisp32Reg arch.RegCtx Ctx.CtxOff.AllocPtr arch.RegAlloc)
-            // Call GC trampoline(stackMapId, RBP) — args in RDI/RSI on x64;
-            // on x86 those are the ctx/alloc registers, and the trampoline
-            // takes no args (no GC on x86 yet — trampoline aborts)
+            // Call GC trampoline(stackMapId, RBP). x64: System V regs RDI/RSI.
+            // x86: cdecl, args pushed right-to-left (RBP then stackMapId).
             (if arch.Is64 then
                 SA.seqList [
                     SA.Instr(X64.movImm64 Reg.RDI (uint64 safepointId))
                     SA.Instr(X64.movRegReg Reg.RSI Reg.RBP)
                 ]
-             else SA.Nil)
+             else
+                SA.seqList [
+                    SA.Instr(X64.push Reg.RBP)                              // rbpVal (2nd arg)
+                    SA.Instr(X64.movImm64 Reg.RAX (uint64 safepointId))     // stackMapId (1st arg)
+                    SA.Instr(X64.push Reg.RAX)
+                ])
             SA.Instr(movRegMemDisp32 Reg.RAX arch.RegCtx Ctx.CtxOff.GcTrampoline)
             SA.Instr(X64.callReg Reg.RAX)
+            // x86 cdecl: caller cleans the two pushed args
+            (if arch.Is64 then SA.Nil else SA.Instr(X64.addImm32 Reg.RSP 8))
             // Reload alloc ptr from context
             SA.Instr(movRegMemDisp32 arch.RegAlloc arch.RegCtx Ctx.CtxOff.AllocPtr)
             // Restore allocatable registers

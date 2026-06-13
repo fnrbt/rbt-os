@@ -325,18 +325,38 @@ let private buildRsrc (rsrcRVA: int) : byte[] =
     Array.blit man 0 b dataAt man.Length
     b
 
+/// GC tables baked into the image so the collector can run. Bytes are the
+/// flat 8-byte-int format the JIT path uses (see Runner.fs). CheneyOffset is
+/// the code offset of $rt_cheneyCollect, or -1 to keep aborting on heap-full.
+type GcImage = {
+    TypeDescBytes: byte[]
+    StackMapBytes: byte[]
+    StackMapCount: int
+    FuncGcInfoBytes: byte[]
+    FuncGcInfoCount: int
+    CheneyOffset: int
+}
+let noGc = { TypeDescBytes = [||]; StackMapBytes = [||]; StackMapCount = 0
+             FuncGcInfoBytes = [||]; FuncGcInfoCount = 0; CheneyOffset = -1 }
+
 /// Build an x86 Win32 PE32 executable.
 ///   code:        compiled x86 machine code (main first), strings already
 ///                addressed at (strBlobVA code.Length).
 ///   stringBlob:  the string objects concatenated in VA order.
 ///   funcTable:   (name, offset-in-code) pairs.
 ///   numBuiltins: size of the builtin table (slot 0 = rt_putc).
-let buildWin32PE (code: byte[]) (stringBlob: byte[]) (funcTable: (string * int) list) (numBuiltins: int) : byte[] =
+let buildWin32PE (code: byte[]) (stringBlob: byte[]) (funcTable: (string * int) list) (numBuiltins: int) (gc: GcImage) : byte[] =
     let align n v = ((v + n - 1) / n) * n
     let ib = imageBase
     let textRVA = textRVA
     let lay = computeLayout code.Length stringBlob.Length funcTable.Length numBuiltins
-    let textSize = lay.TextSize
+    // GC tables live at the end of .text (after the import layout). Their
+    // positions don't affect any other offset, so they're placed here rather
+    // than threaded through computeLayout.
+    let typeDescOff = align 8 lay.TextSize
+    let stackMapOff = align 8 (typeDescOff + gc.TypeDescBytes.Length)
+    let funcGcInfoOff = align 8 (stackMapOff + gc.StackMapBytes.Length)
+    let textSize = funcGcInfoOff + gc.FuncGcInfoBytes.Length
 
     let rvaOf off = textRVA + off
     let vaOf off = ib + int64 (textRVA + off)
@@ -377,6 +397,21 @@ let buildWin32PE (code: byte[]) (stringBlob: byte[]) (funcTable: (string * int) 
     writeU32 text (lay.CtxOff + Ctx.CtxOff.BuiltinTableBase) (uint32 (vaOf lay.BuiltinTableOff))
     writeU32 text (lay.CtxOff + Ctx.CtxOff.BuiltinTableCount) (uint32 numBuiltins)
     writeU32 text (lay.CtxOff + Ctx.CtxOff.CodeBaseAddr) (uint32 mainVA)
+
+    // GC tables + context wiring (only when a collector was compiled in).
+    if gc.CheneyOffset >= 0 then
+        Array.blit gc.TypeDescBytes 0 text typeDescOff gc.TypeDescBytes.Length
+        Array.blit gc.StackMapBytes 0 text stackMapOff gc.StackMapBytes.Length
+        Array.blit gc.FuncGcInfoBytes 0 text funcGcInfoOff gc.FuncGcInfoBytes.Length
+        if gc.TypeDescBytes.Length > 0 then
+            writeU32 text (lay.CtxOff + Ctx.CtxOff.TypeDescTable) (uint32 (vaOf typeDescOff))
+        writeU32 text (lay.CtxOff + Ctx.CtxOff.StackMapTable) (uint32 (vaOf stackMapOff))
+        writeU32 text (lay.CtxOff + Ctx.CtxOff.StackMapCount) (uint32 gc.StackMapCount)
+        writeU32 text (lay.CtxOff + Ctx.CtxOff.FuncGcInfoBase) (uint32 (vaOf funcGcInfoOff))
+        writeU32 text (lay.CtxOff + Ctx.CtxOff.FuncGcInfoCount) (uint32 gc.FuncGcInfoCount)
+        writeU32 text (lay.CtxOff + Ctx.CtxOff.YoungSize) (uint32 (int heapSize))
+        // override the abort trampoline with the real collector
+        writeU32 text (lay.CtxOff + Ctx.CtxOff.GcTrampoline) (uint32 (vaOf (lay.CodeOff + gc.CheneyOffset)))
 
     // Import descriptors — one per DLL, plus a null terminator descriptor.
     importGroups |> List.iteri (fun d (_, fns) ->

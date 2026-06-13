@@ -1520,9 +1520,11 @@ let private emitWin32 (argv: string[]) =
     Fsc.CodeGen.arch <- Fsc.CodeGen.x86Cfg
 
     let gen = NameGen()
-    // The bare-metal runtime (GC, cleaners, process switching) is x64-only and
-    // not needed for user-mode Win32. Compile the user program standalone.
-    let runtimeFuncs : Fsc.Compiler.FuncInfo list = []
+    // Compile the GC/cleaner runtime for x86 too (cheneyCollect, gcCopyObject,
+    // ...). It's wired into the image's context so the bump allocator can
+    // collect instead of aborting on heap exhaustion.
+    let runtimeFuncs = compileRuntime checker gen
+    eprintfn "Runtime: %d functions compiled (x86)" runtimeFuncs.Length
 
     if results.AssemblyContents.ImplementationFiles.IsEmpty then
         eprintfn "No implementation files found."; 1
@@ -1569,7 +1571,40 @@ let private emitWin32 (argv: string[]) =
                 |> Seq.toArray
             Array.concat entries
 
-        let pe = Fsc.Win32PE.buildWin32PE compiled.Code blob compiled.FuncTable numBuiltins
+        // Serialize the GC tables (flat 8-byte-int format, matching the JIT
+        // path in Runner.fs) and locate the collector entry.
+        let i64 (acc: System.Collections.Generic.List<byte>) (v: int) =
+            acc.AddRange(System.BitConverter.GetBytes(int64 v))
+        let typeDescBytes =
+            let acc = System.Collections.Generic.List<byte>()
+            for i in 0 .. compiled.TypeDescs.Count - 1 do
+                acc.AddRange(System.BitConverter.GetBytes(compiled.TypeDescs.GetBitmask(i)))
+            acc.ToArray()
+        let stackMapBytes =
+            let acc = System.Collections.Generic.List<byte>()
+            for sm in compiled.StackMaps do
+                i64 acc sm.FrameSlots.Length
+                for s in sm.FrameSlots do i64 acc s
+            acc.ToArray()
+        let funcGcInfoBytes =
+            let acc = System.Collections.Generic.List<byte>()
+            for fi in compiled.FuncGcInfo do
+                i64 acc fi.CodeOffset; i64 acc fi.CodeSize; i64 acc fi.PointerSlots.Length
+                for s in fi.PointerSlots do i64 acc s
+            acc.ToArray()
+        let cheneyOff =
+            compiled.FuncTable
+            |> List.tryPick (fun (n, o) -> if n = "$rt_cheneyCollect" then Some o else None)
+            |> Option.defaultValue -1
+        let gcImage : Fsc.Win32PE.GcImage =
+            { TypeDescBytes = typeDescBytes
+              StackMapBytes = stackMapBytes; StackMapCount = compiled.StackMaps.Length
+              FuncGcInfoBytes = funcGcInfoBytes; FuncGcInfoCount = compiled.FuncGcInfo.Length
+              CheneyOffset = cheneyOff }
+        eprintfn "GC: cheney@%d, %d typedescs, %d stackmaps, %d funcgcinfo"
+                 cheneyOff compiled.TypeDescs.Count compiled.StackMaps.Length compiled.FuncGcInfo.Length
+
+        let pe = Fsc.Win32PE.buildWin32PE compiled.Code blob compiled.FuncTable numBuiltins gcImage
         File.WriteAllBytes(outPath, pe)
         eprintfn "Wrote %d byte Win32 PE32 to %s (strings=%d bytes)" pe.Length outPath blob.Length
         0
