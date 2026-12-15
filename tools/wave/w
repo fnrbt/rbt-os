@@ -1,0 +1,2311 @@
+#!/usr/bin/env -S python3 -I
+"""w: wave integrator.  Tracks submit change sets; a wave composes them onto
+the shared tree, builds once (tools/build/b), runs one combined gate, finds
+culprits, and lands the passing sets atomically.  See tools/wave/README.md.
+
+    w checkout <overlay> [PATH...]          start an overlay at the current baseline
+-> [--prefix REL] [--patch F] [--desc D] [--test CMD]...|-> [--prefix REL] [--patch F] [--desc D] [--test CMD]...
+             [--after TRACK[,TRACK]] [--urgent] [--force]           (re)submit the track's set
+    w withdraw <track>                       drop the track's pending set
+    w run [--tier quick|full] [--no-land]    run a wave now (one at a time)
+    w daemon [--tier T] [--start HH:MM] [--min-gap SEC]   scheduled waves (+ preflight on queue changes)
+    w preflight                              compose-only dry run: which sets would conflict, with whom
+    w selftest <track> [<overlay|-> opts]    run a set's claimed tests in the gate's scrubbed env (before submitting)
+    w guard [--nowait] -- CMD                run CMD editing the shared tree: waits for / refuses during a wave
+    w provenance [DIR] [--out F]             which tree DIR is: candidate (baseline + sets) or tree id + diff vs baseline
+    w status                                 baseline, queue, current/last wave
+    w rebase <overlay>                       3-way update of an overlay to the current baseline
+    w diff <track>                           show the track's pending diff
+"""
+import concurrent.futures
+import difflib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(os.path.realpath(__file__)).parent
+ROOT = Path(os.environ.get("W_ROOT") or HERE.parent.parent).resolve()       # the shared tree
+STATE = Path(os.environ.get("W_STATE") or ROOT / ".cache" / "wave")
+BTOOL = HERE.parent / "build" / "b"
+NPROC = os.cpu_count() or 4
+
+# ------------------------------------------------------------------ scope
+SCOPE_TOP_DIRS = ("os", "harness", "scripts", "tools", "compiler", "gpu")   # plus fake*/ (tools/wave itself excluded)
+WALK_PATHS = {"tools/build"}                                   # a scope dir whose name is in LINK_DIRS
+SKIP_DIRS = {"bin", "obj", "out", "__pycache__", ".vs", "node_modules"}   # build output: absent in candidates
+LINK_DIRS = {"runs", "dl", "build", "prefix", "prefixes"}                 # data/artifacts: symlink to the shared tree
+LINK_PATHS = {"tools/wave", "fakegpu/qemu/src", "fakegpu/native/src", "fakegpu/native/meson", "fakegpu/native/deps"}
+SKIP_EXT = (".img", ".EFI", ".efi", ".so", ".dll", ".o", ".a", ".pdb", ".dbg", ".blink")
+MAX_FILE = 8 << 20
+
+
+def scope_top(name):
+    return name in SCOPE_TOP_DIRS or name.startswith("fake")
+
+
+def root_file_tracked(name):
+    return name.endswith(".fs") or name == "fsc.fsproj" or (name.startswith("test_") and name.endswith(".fsx"))
+
+
+def file_tracked(rel, path):
+    p = Path(rel)
+    if len(p.parts) == 1:
+        return root_file_tracked(p.name)
+    if not scope_top(p.parts[0]) or p.name.endswith(SKIP_EXT) or p.name.startswith(".wave-tmp"):
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return not os.path.islink(path) and st.st_size <= MAX_FILE
+
+
+def dir_kind(rel):
+    """'skip' | 'link' | 'walk' for a directory inside the scope."""
+    p = Path(rel)
+    if p.name in SKIP_DIRS:
+        return "skip"
+    if rel in WALK_PATHS:
+        return "walk"
+    if p.name in LINK_DIRS or rel in LINK_PATHS:
+        return "link"
+    return "walk"
+
+
+def in_scope(rel):
+    p = Path(rel)
+    if len(p.parts) == 1:
+        return root_file_tracked(p.name)
+    return scope_top(p.parts[0]) and all(dir_kind(str(Path(*p.parts[:i + 1]))) == "walk"
+                                         for i in range(len(p.parts) - 1))
+
+
+def scope_files(root):
+    out = {}
+    for c in root.iterdir():
+        if c.is_file() and not c.is_symlink() and root_file_tracked(c.name):
+            out[c.name] = c
+    for top in sorted(root.iterdir()):
+        if not top.is_dir() or top.is_symlink() or not scope_top(top.name):
+            continue
+        for dp, dns, fns in os.walk(top):
+            rd = Path(dp).relative_to(root)
+            dns[:] = sorted(d for d in dns if dir_kind(str(rd / d)) == "walk" and not os.path.islink(os.path.join(dp, d)))
+            for f in fns:
+                rel = str(rd / f)
+                if file_tracked(rel, os.path.join(dp, f)):
+                    out[rel] = Path(dp) / f
+    return out
+
+
+# ------------------------------------------------------------------ blobs / baselines
+_memo, _mlock = None, threading.Lock()
+
+
+def sha_file(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha_memo(p):
+    global _memo
+    st = os.stat(p)
+    k = f"{p}|{st.st_size}|{st.st_mtime_ns}|{st.st_ino}"
+    with _mlock:
+        if _memo is None:
+            try:
+                _memo = json.loads((STATE / "memo.json").read_text())
+            except Exception:
+                _memo = {}
+        v = _memo.get(k)
+    if v is None:
+        v = sha_file(p)
+        with _mlock:
+            _memo[k] = v
+    return v
+
+
+def save_memo():
+    with _mlock:
+        data = json.dumps(_memo or {})
+    tmp = STATE / f".memo.{os.getpid()}.{threading.get_ident()}"
+    try:
+        tmp.write_text(data)
+        os.replace(tmp, STATE / "memo.json")
+    except OSError:
+        tmp.unlink(missing_ok=True)
+
+
+def blob(sha, exe):
+    return STATE / "blobs" / sha[:2] / (sha + (".x" if exe else ""))
+
+
+def put_blob(path, sha, exe):
+    b = blob(sha, exe)
+    if not b.exists():
+        b.parent.mkdir(parents=True, exist_ok=True)
+        tmp = b.with_name(b.name + f".{os.getpid()}.{threading.get_ident()}")
+        shutil.copyfile(path, tmp)
+        os.chmod(tmp, 0o555 if exe else 0o444)
+        os.replace(tmp, b)
+    return b
+
+
+def read_blob(sha):
+    for exe in (False, True):
+        if blob(sha, exe).exists():
+            return blob(sha, exe).read_bytes()
+    raise FileNotFoundError(sha)
+
+
+def manifest_id(man):
+    return hashlib.sha256(json.dumps(sorted(man.items())).encode()).hexdigest()[:16]
+
+
+def snapshot(root=None):
+    """Manifest {rel: [sha, exe]} of the tracked files; content into blobs."""
+    root = root or ROOT
+    man = {}
+    for rel, p in scope_files(root).items():
+        exe = os.access(p, os.X_OK)
+        s = sha_memo(p)
+        put_blob(p, s, exe)
+        man[rel] = [s, exe]
+    save_memo()
+    bid = manifest_id(man)
+    bp = STATE / "baselines" / f"{bid}.json"
+    if not bp.exists():
+        bp.parent.mkdir(parents=True, exist_ok=True)
+        tmp = bp.with_suffix(f".{os.getpid()}")
+        tmp.write_text(json.dumps(man))
+        os.replace(tmp, bp)
+    return bid, man
+
+
+def load_baseline(bid):
+    return json.loads((STATE / "baselines" / f"{bid}.json").read_text())
+
+
+# ------------------------------------------------------------------ compiler/ flip (track Z): path remap
+def compiler_flipped():
+    return (ROOT / "compiler" / "fsc.fsproj").is_file() and not (ROOT / "fsc.fsproj").exists()
+
+
+def map_compiler(rel):
+    """Old top-level compiler path -> its place under compiler/ (others unchanged)."""
+    if "/" in rel:
+        return rel
+    if rel == "fsc.fsproj" or rel.endswith(".fs"):
+        return f"compiler/{rel}"
+    if rel.startswith("test_") and rel.endswith(".fsx"):
+        return f"compiler/tests/{rel}"
+    if rel == "fuzz_join.py":
+        return "compiler/tools/fuzz_join.py"
+    if rel == "REVIEW_NOTES.md":
+        return "docs/review-notes.md"
+    return rel
+
+
+def remap_baseline(bid):
+    """Id of bid's manifest with compiler paths mapped (itself if nothing maps)."""
+    man = load_baseline(bid)
+    new = {map_compiler(r): v for r, v in man.items()}
+    if new == man:
+        return bid
+    nid = manifest_id(new)
+    bp = STATE / "baselines" / f"{nid}.json"
+    if not bp.exists():
+        tmp = bp.with_suffix(f".{os.getpid()}")
+        tmp.write_text(json.dumps(new))
+        os.replace(tmp, bp)
+        with open(STATE / "baselines.log", "a") as f:
+            f.write(f"{time.strftime('%F %T')} {nid} remap of {bid} (compiler/ flip)\n")
+    return nid
+
+
+def cmd_remap(args):
+    """w remap --compiler [--dry-run]: at the compiler/ flip, rewrite every pending
+    set's paths (top-level *.fs, fsc.fsproj -> compiler/, test_*.fsx ->
+    compiler/tests/, fuzz_join.py -> compiler/tools/) and point it at a remapped
+    copy of its base manifest.  Content references inside files are NOT rewritten."""
+    if "--compiler" not in args:
+        sys.exit("usage: w remap --compiler [--dry-run]")
+    dry = "--dry-run" in args
+    for p in sorted((STATE / "pending").iterdir()):
+        if not p.is_symlink():
+            continue
+        d = Path(os.readlink(p))
+        mf = d / "meta.json"
+        m = json.loads(mf.read_text())
+        ch = [[map_compiler(r), b, n, x] for r, b, n, x in m["changes"]]
+        nb = m["base"] if dry else remap_baseline(m["base"])
+        moved = [f"{r}->{c[0]}" for (r, *_), c in zip(m["changes"], ch) if r != c[0]]
+        if not moved and nb == m["base"]:
+            continue
+        print(f"{m['track']}/{m['id']}: {len(moved)} path(s) {' '.join(moved[:6])}; base {m['base']} -> {nb}")
+        if dry:
+            continue
+        m["changes"], m["base"] = ch, nb
+        m.setdefault("remapped", []).append(time.strftime("%F %T") + " compiler/ flip")
+        for f in (mf, d / "changes.diff"):
+            os.chmod(f, 0o644)
+        mf.write_text(json.dumps(m, indent=1))
+        (d / "changes.diff").write_text("".join(unified(r, a, b) for r, a, b, x in ch))
+        for f in (mf, d / "changes.diff"):
+            os.chmod(f, 0o444)
+
+
+def current_baseline():
+    p = STATE / "baseline"
+    if p.exists():
+        bid = p.read_text().split()[0]
+        if (STATE / "baselines" / f"{bid}.json").exists():
+            return bid
+    bid, _ = snapshot()
+    set_baseline(bid, "initial snapshot of the shared tree")
+    return bid
+
+
+def set_baseline(bid, why):
+    tmp = STATE / f".baseline.{os.getpid()}"
+    tmp.write_text(f"{bid} {time.strftime('%F %T')} {why}\n")
+    os.replace(tmp, STATE / "baseline")
+    with open(STATE / "baselines.log", "a") as f:
+        f.write(f"{time.strftime('%F %T')} {bid} {why}\n")
+
+
+def log(msg):
+    print(f"[w {time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+# ------------------------------------------------------------------ overlays / submissions
+def overlay_files(ov):
+    out = {}
+    for dp, dns, fns in os.walk(ov):
+        rd = Path(dp).relative_to(ov)
+        dns[:] = [d for d in dns if not (str(rd) == "." and d == ".wave") and d not in SKIP_DIRS]
+        for f in fns:
+            rel = str(rd / f) if str(rd) != "." else f
+            out[rel] = Path(dp) / f
+    return out
+
+
+def cmd_checkout(args):
+    if not args:
+        sys.exit("usage: w checkout <overlay> [PATH...]")
+    ov = Path(args[0]).resolve()
+    bid = current_baseline()
+    man = load_baseline(bid)
+    want = args[1:]
+    n = 0
+    for rel, (s, exe) in man.items():
+        if want and not any(rel == w or rel.startswith(w.rstrip("/") + "/") for w in want):
+            continue
+        dst = ov / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(blob(s, exe), dst)
+        os.chmod(dst, 0o755 if exe else 0o644)
+        n += 1
+    (ov / ".wave").mkdir(parents=True, exist_ok=True)
+    (ov / ".wave/base").write_text(bid + "\n")
+    print(f"{ov}: {n} files at baseline {bid}")
+
+
+def overlay_changes(ov, base_man):
+    """[(rel, base_sha|None, new_sha|None, exe)] for the overlay vs its base."""
+    changes, skipped = [], []
+    flip = compiler_flipped()
+    for rel0, p in sorted(overlay_files(ov).items()):
+        rel = map_compiler(rel0) if flip else rel0      # old-layout overlays keep working after the flip
+        if rel != rel0:
+            log(f"overlay {rel0} -> {rel} (compiler/ layout)")
+        if not in_scope(rel) or not file_tracked(rel, p):
+            skipped.append(rel0)
+            continue
+        s, exe = sha_file(p), os.access(p, os.X_OK)
+        b = base_man.get(rel)
+        if b and b[0] == s and b[1] == exe:
+            continue
+        put_blob(p, s, exe)
+        changes.append((rel, b[0] if b else None, s, exe))
+    dl = ov / ".wave/delete"
+    if dl.exists():
+        for rel in dl.read_text().split():
+            if rel in base_man:
+                changes.append((rel, base_man[rel][0], None, False))
+    return changes, skipped
+
+
+def unified(rel, a_sha, b_sha):
+    try:
+        a = read_blob(a_sha).decode() if a_sha else ""
+        b = read_blob(b_sha).decode() if b_sha else ""
+    except UnicodeDecodeError:
+        return f"Binary file {rel} changed\n"
+    return "".join(difflib.unified_diff(a.splitlines(True), b.splitlines(True),
+                                        f"a/{rel}", f"b/{rel}" if b_sha else "/dev/null"))
+
+
+def patch_paths(pf):
+    out = []
+    for line in Path(pf).read_text(errors="replace").splitlines():
+        m = re.match(r"\+\+\+ (?:b/)?(\S+)", line)
+        if m and m.group(1) != "/dev/null":
+            out.append(m.group(1))
+    return out
+
+
+def xfail_approved(track, reason):
+    """STATE/xfail-approvals.txt (edited only by the coordinator / R): lines
+    'TRACK<TAB>OWNER: reason'; a submit's reason must match one of its track's."""
+    f = STATE / "xfail-approvals.txt"
+    try:
+        lines = f.read_text().splitlines()
+    except OSError:
+        return False
+    for l in lines:
+        t, _, r = l.partition("\t")
+        if t.strip() == track and r.strip() and r.strip() == reason.strip():
+            return True
+    return False
+
+
+def dep_chain(track, after):
+    """Pending sets `track` depends on (transitively, via --after), in compose order."""
+    if not after:
+        return []
+    ps = [m for m in pending() if m["track"] != track]
+    me = {"track": track, "id": "-", "after": after}
+    missing = [t for t in after if t not in {m["track"] for m in ps}]
+    if missing:
+        print(f"(--after {','.join(missing)}: no pending set; assumed landed)")
+    return order_by_deps(deps_of(me, ps + [me]))
+
+
+def stage_overlay(ov, prefix, patches, sid, src_man=None):
+    """Normalise the submission into one repo-rooted overlay dir: the overlay
+    (placed under --prefix), then each --patch applied on top of it, or on
+    top of the shared tree's current file where the overlay has none."""
+    st = STATE / "staging" / sid
+    if st.exists():
+        shutil.rmtree(st)
+    st.mkdir(parents=True)
+    if ov:
+        dst = st / prefix if prefix else st
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(ov, dst, symlinks=False, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns(*SKIP_DIRS, *LINK_DIRS, ".git"))
+    for q in st.rglob("*"):
+        if q.is_file():
+            os.chmod(q, q.stat().st_mode | 0o200)
+    for pf in patches:
+        if not Path(pf).is_file():
+            shutil.rmtree(st, ignore_errors=True)
+            sys.exit(f"submit: no such patch file {pf}")
+        for rel in patch_paths(pf):
+            t = st / rel
+            if not t.exists() and src_man is not None and rel in src_man:   # baseline + --after sets
+                t.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(blob(*src_man[rel]), t)
+                os.chmod(t, 0o755 if src_man[rel][1] else 0o644)
+            elif not t.exists() and (ROOT / rel).is_file():
+                t.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / rel, t)
+                os.chmod(t, os.stat(t).st_mode | 0o200)
+        r = subprocess.run(["patch", "-p1", "-s", "-N", "--no-backup-if-mismatch", "-r", "-",
+                            "-d", str(st), "-i", str(Path(pf).resolve())],
+                           capture_output=True, text=True)
+        if r.returncode:
+            shutil.rmtree(st, ignore_errors=True)
+            sys.exit(f"submit: {pf} does not apply to the shared tree (+ overlay):\n{r.stdout}{r.stderr}")
+    return st
+
+
+def cmd_submit(args, enqueue=True):
+    if len(args) < 2:
+        sys.exit("usage: w submit <track> <overlay-dir|-> [--prefix REL] [--patch F]... "
+                 "[--desc D] [--test CMD]... [--after TRACK[,TRACK]] [--urgent] [--force]")
+    track = args[0]
+    ov = None if args[1] == "-" else Path(args[1]).resolve()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", track):
+        sys.exit("track: letters, digits, _ . - only")
+    desc, tests, patches, prefix, force, urgent, after, it = "", [], [], "", False, False, [], iter(args[2:])
+    xfail, xreason = [], ""
+    for a in it:
+        if a == "--desc":
+            desc = next(it)
+        elif a == "--test":
+            tests.append(next(it))
+        elif a == "--xfail-test":     # expected to fail for now: runs, reported, never blocks
+            tests.append(next(it))
+            xfail.append(len(tests) - 1)
+        elif a == "--xfail-reason":
+            xreason = next(it)
+        elif a == "--patch":
+            patches.append(next(it))
+        elif a == "--prefix":
+            prefix = next(it).strip("/")
+        elif a == "--force":
+            force = True
+        elif a == "--urgent":
+            urgent = True
+        elif a == "--after":
+            after += [t for t in re.split(r"[ ,]+", next(it)) if t]
+        else:
+            sys.exit(f"submit: unknown arg {a}")
+    if ov is not None and not ov.is_dir():
+        sys.exit(f"submit: {ov} is not a directory")
+    if xfail:
+        if not re.match(r"^\S+:\s*\S", xreason):
+            sys.exit('submit: --xfail-test needs --xfail-reason "OWNER: why" (e.g. "K: nondeterministic EFI")')
+        if not xfail_approved(track, xreason):
+            sys.exit(f"submit: expected-fail claims need the coordinator's approval: ask for an entry "
+                     f"'{track}<TAB>{xreason}' in {STATE / 'xfail-approvals.txt'}")
+    if not after:   # a resubmit keeps the pending set's --after unless given again
+        try:
+            after = json.loads((STATE / "pending" / track / "meta.json").read_text()).get("after") or []
+        except (OSError, ValueError):
+            after = []
+        if after:
+            print(f"(keeping --after {','.join(after)} from the pending set)")
+    dep_sets = dep_chain(track, after)
+    bf = ov / ".wave/base" if ov else None
+    if bf and not prefix and not patches and not dep_sets and bf.exists() \
+            and (STATE / "baselines" / f"{bf.read_text().split()[0]}.json").exists():
+        bid = bf.read_text().split()[0]
+        why = "overlay's .wave/base"
+        src = ov
+    else:
+        bid, S = snapshot()
+        why = "shared tree now (overlay has no .wave/base)"
+        dep_man = None
+        if dep_sets:
+            dep_man, _, drej = compose(S, dep_sets, STATE / "tmp-submit")
+            shutil.rmtree(STATE / "tmp-submit", ignore_errors=True)
+            if drej:
+                sys.exit("submit: the --after chain does not compose on the shared tree: "
+                         + "; ".join(f"{x['track']}: {' '.join(r for r, _, _ in c)}" for x, c in drej))
+            why += f" + pending {' -> '.join(x['track'] + '/' + x['id'] for x in dep_sets)}"
+        src = stage_overlay(ov, prefix, patches, f"{track}.{os.getpid()}", dep_man) if (prefix or patches) else ov
+        if src is None:
+            sys.exit("submit: nothing to submit (overlay '-' and no --patch)")
+        # Stale full copies are caught by content, not mtime: the deletion guard below
+        # refuses any overlay that lacks lines another track landed (hint: w rebase).
+    ov = src
+    if compiler_flipped():
+        bid = remap_baseline(bid)       # an old-layout .wave/base: compare against its compiler/ view
+    base_man = load_baseline(bid)
+    if dep_sets and dep_man is not None:
+        base_man = dep_man            # changes are recorded against baseline + the --after chain
+    changes, skipped = overlay_changes(ov, base_man)
+    if not changes:
+        if (STATE / "staging") in ov.parents:
+            shutil.rmtree(ov, ignore_errors=True)
+        sys.exit(f"{args[1]}: no changes against baseline {bid}")
+    # deletion guard at the door: a stale full copy (files.txt, kernel.fs, ...) silently drops
+    # other tracks' landed lines; refuse unless the description acknowledges it
+    probe = dict(track=track, desc=desc)
+    dels = {rel: fd for rel, b, n, x in changes if b and n for fd in [foreign_deletions(probe, rel, b, n)] if fd}
+    if probe.get("_warn"):
+        print(f"WARN: this set drops {len(probe['_warn'])} pre-wave line(s) (fine if you meant it):\n  "
+              + "\n  ".join(probe["_warn"][:12]), file=sys.stderr)
+    if dels:
+        if (STATE / "staging") in ov.parents:
+            shutil.rmtree(ov, ignore_errors=True)
+        sys.exit("submit: REFUSED: this set deletes lines that other tracks landed:\n"
+                 + "".join(f"  {rel}: {f} ({len(xs)}): {' | '.join(xs[:4])[:200]}\n"
+                           for rel, fd in dels.items() for f, xs in fd.items())
+                 + "Most likely the overlay holds a full copy of a shared file taken from an older tree.\n"
+                   "Fix: `w rebase OVERLAY` (3-way merges the newer baseline in), or put only your own\n"
+                   "hunks in (--patch with a diff).  If the removal is intended, say so in --desc:\n"
+                   "  'REMOVES <track>:<what and why>' (e.g. REMOVES V:old storage init, replaced by ...)")
+    sid = time.strftime("%m%d-%H%M%S") + f"-{os.getpid()}"
+    d = STATE / "subs" / track / sid
+    d.mkdir(parents=True)
+    meta = dict(track=track, id=sid, desc=desc, tests=tests, base=bid, overlay=args[1] if args[1] == "-" else str(Path(args[1]).resolve()),
+                submitted=time.strftime("%F %T"), submitted_ns=time.time_ns(), changes=changes,
+                urgent=urgent, after=after, xfail=xfail, xfail_reason=xreason)
+    (d / "meta.json").write_text(json.dumps(meta, indent=1))
+    (d / "changes.diff").write_text("".join(unified(r, a, b) for r, a, b, x in changes))
+    for p in d.rglob("*"):
+        os.chmod(p, 0o444)
+    if not enqueue:
+        if (STATE / "staging") in ov.parents:
+            shutil.rmtree(ov, ignore_errors=True)
+        return meta
+    pend = STATE / "pending"
+    pend.mkdir(exist_ok=True)
+    tmp = pend / f".{track}.{os.getpid()}"
+    tmp.symlink_to(d)
+    os.replace(tmp, pend / track)   # a resubmit replaces the pending set
+    if (STATE / "staging") in ov.parents:
+        shutil.rmtree(ov, ignore_errors=True)
+    print(f"submitted {track}/{sid}: {len(changes)} file(s) against baseline {bid} ({why}): "
+          + " ".join(r for r, *_ in changes[:30]) + (" ..." if len(changes) > 30 else "")
+          + (f"; ignored out-of-scope: {' '.join(skipped[:8])}" if skipped else "")
+          + (f"; tests: {tests}" if tests else ""))
+
+
+def pending():
+    out = []
+    pd = STATE / "pending"
+    for p in sorted(pd.iterdir()) if pd.is_dir() else []:
+        if p.name.startswith(".") or not p.is_symlink():
+            continue
+        try:
+            m = json.loads((p / "meta.json").read_text())
+            m["_dir"] = str(Path(os.readlink(p)))
+            out.append(m)
+        except Exception:
+            pass
+    return sorted(out, key=lambda m: m.get("submitted_ns") or 0)   # submission order: later sets lose conflicts
+
+
+def cmd_withdraw(args):
+    """w withdraw TRACK: dequeue the pending set; a wave already running with it
+    rejects it at landing ("withdrawn by owner") instead of landing it."""
+    p = STATE / "pending" / args[0]
+    if not p.is_symlink():
+        sys.exit(f"withdraw: no pending set for {args[0]}")
+    sid = Path(os.readlink(p)).name
+    with open(STATE / "withdrawn.txt", "a") as f:
+        f.write(f"{args[0]}/{sid}\t{time.strftime('%F %T')}\n")
+    p.unlink()
+    print(f"withdrew {args[0]}/{sid}" + (" (the running wave rejects it at landing)"
+                                         if (STATE / "current-wave").exists() else ""))
+
+
+def withdrawn_ids():
+    try:
+        return {l.split("\t")[0].strip() for l in (STATE / "withdrawn.txt").read_text().splitlines() if l.strip()}
+    except OSError:
+        return set()
+
+
+def cmd_diff(args):
+    print((STATE / "pending" / args[0] / "changes.diff").read_text(), end="")
+
+
+# ------------------------------------------------------------------ compose (3-way)
+def merge_adjacent(base, a, b, union_inserts=False):
+    """Line 3-way merge that accepts edits which only touch (are adjacent to)
+    each other, when the result does not depend on the order they are applied
+    in: an insertion at the boundary of the other side's hunk, or identical
+    edits.  Returns merged bytes or None (a real overlap).
+    union_inserts (line-list files like os/files.txt): two different pure
+    insertions at the same point take both, a's (earlier in the queue) first;
+    lines both inserted appear once.  The build validates the order."""
+    import difflib
+    B, A, N = base.splitlines(True), a.splitlines(True), b.splitlines(True)
+
+    def edits(x):
+        return [(i1, i2, tuple(x[j1:j2])) for t, i1, i2, j1, j2 in
+                difflib.SequenceMatcher(None, B, x, autojunk=False).get_opcodes() if t != "equal"]
+    ea, eb = edits(A), edits(N)
+    if union_inserts:
+        for k, e in enumerate(ea):
+            for f in list(eb):
+                if e[0] == e[1] == f[0] == f[1] and e[2] != f[2]:
+                    ea[k] = e = (e[0], e[1], e[2] + tuple(l for l in f[2] if l not in e[2]))
+                    eb.remove(f)
+    allx = sorted(set(ea) | set(eb), key=lambda e: (e[0], e[1] != e[0], e[1]))
+    for e in ea:
+        for f in eb:
+            if e == f:
+                continue
+            if e[0] < e[1] and f[0] < f[1] and max(e[0], f[0]) < min(e[1], f[1]):
+                return None                                   # both change the same base lines
+            for ins, rng in ((e, f), (f, e)):
+                if ins[0] == ins[1] and rng[0] < ins[0] < rng[1]:
+                    return None                               # insertion inside the other's hunk
+            if e[0] == e[1] == f[0] == f[1] and e[2] != f[2]:
+                return None                                   # two different insertions at one point
+    out, pos = [], 0
+    for i1, i2, lines in allx:
+        if i1 < pos:
+            return None
+        out += B[pos:i1] + list(lines)
+        pos = i2
+    out += B[pos:]
+    return "".join(out).encode()
+
+
+def merge3(rel, cur, base, new, tmpd):
+    """git merge-file on blobs -> (new_sha|None on conflict, merged bytes)."""
+    tmpd.mkdir(parents=True, exist_ok=True)
+    fs = []
+    for tag, s in (("cur", cur), ("base", base), ("new", new)):
+        f = tmpd / f"{tag}.{threading.get_ident()}"
+        f.write_bytes(read_blob(s) if s else b"")
+        fs.append(f)
+    r = subprocess.run(["git", "merge-file", "-p", "-L", "candidate", "-L", "base", "-L", "set", *map(str, fs)],
+                       capture_output=True)
+    if r.returncode != 0:      # retry: histogram diff, then the order-independent adjacent-edit merge
+        r2 = subprocess.run(["git", "merge-file", "-p", "--diff-algorithm=histogram",
+                             "-L", "candidate", "-L", "base", "-L", "set", *map(str, fs)], capture_output=True)
+        if r2.returncode == 0:
+            r = r2
+        else:
+            try:
+                txt = [f.read_bytes().decode() for f in (fs[1], fs[0], fs[2])]
+                m = merge_adjacent(*txt, union_inserts=Path(rel).name == "files.txt")
+            except UnicodeDecodeError:
+                m = None
+            if m is not None:
+                r = subprocess.CompletedProcess(r.args, 0, m, b"")
+    for f in fs:
+        f.unlink(missing_ok=True)
+    if r.returncode != 0:
+        return None, r.stdout
+    s = hashlib.sha256(r.stdout).hexdigest()
+    b = blob(s, False)
+    if not b.exists():
+        tmp = tmpd / f"m.{threading.get_ident()}"
+        tmp.write_bytes(r.stdout)
+        put_blob(tmp, s, False)
+        tmp.unlink()
+    return s, r.stdout
+
+
+# ------------------------------------------------------------------ line ownership (deletion guard)
+LANDED_CLAIMS = STATE / "landed-claims.json"   # {track: {id, wave, tests}}: every landed set's claims keep gating
+
+
+def register_landed_claims(wave_id, sets):
+    try:
+        reg = json.loads(LANDED_CLAIMS.read_text())
+    except Exception:
+        reg = {}
+    for s in sets:
+        xs = set(s.get("xfail") or [])
+        reg[s["track"]] = dict(id=s["id"], wave=wave_id, tests=[t for k, t in enumerate(s["tests"]) if k not in xs])
+    tmp = LANDED_CLAIMS.with_suffix(f".{os.getpid()}")
+    tmp.write_text(json.dumps(reg, indent=1))
+    os.replace(tmp, LANDED_CLAIMS)
+
+
+def keep_claims(exclude_tracks=()):
+    """{"keep:TRACK:n": cmd} for the claims of landed sets (latest set per
+    track), minus tracks that are in this wave (their new claims run instead),
+    duplicates, and commands that need files outside the repo (scratchpads)."""
+    try:
+        reg = json.loads(LANDED_CLAIMS.read_text())
+    except Exception:
+        return {}
+    out, seen = {}, set()
+    for t in sorted(reg):
+        if t in exclude_tracks:
+            continue
+        for n, c in enumerate(reg[t]["tests"]):
+            outside = [p_ for p_ in re.findall(r"(/home/\S+|/tmp/\S+)", c) if not p_.startswith(str(ROOT) + "/")]
+            key = re.sub(r"\s+", " ", c.strip())
+            if outside or key in seen:
+                continue
+            seen.add(key)
+            out[f"keep:{t}:{n}"] = c
+    return out
+
+
+def track_family(t):
+    """V, V2, V3 -> V; J3b -> J3; G1b -> G1 (G1..G6 and J, J2, J3 are different agents)."""
+    t = re.sub(r"-.*$", "", t)
+    t = re.sub(r"[a-z]+$", "", t)
+    return t if t.startswith(("G", "J")) else re.sub(r"\d+$", "", t)
+
+
+def _blob_lines(sha):
+    if not sha:
+        return []
+    try:
+        return read_blob(sha).decode().splitlines()
+    except Exception:
+        return None
+
+
+def _trivial_line(x):
+    t = x.strip()
+    return len(t) < 3 or t in ("}", "{", "end", "else", "(", ")", "//", "#", "--", "fi", "done", "then", "do")
+
+
+def deleted_lines(B, N):
+    """Lines of B that N really drops: not moved elsewhere in N, not a light
+    edit of a line in the replacing block, not trivial."""
+    import difflib
+    nset = {x.strip() for x in N}
+    out = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, B, N, autojunk=False).get_opcodes():
+        if op not in ("delete", "replace"):
+            continue
+        for x in B[i1:i2]:
+            if _trivial_line(x) or x.strip() in nset:
+                continue
+            if op == "replace" and any(difflib.SequenceMatcher(None, x, y).ratio() > 0.6 for y in N[j1:j2]):
+                continue
+            out.append(x)
+    return out
+
+
+def landed_history():
+    out = []
+    for r in sorted((STATE / "waves").glob("*/report.txt"), key=lambda p: p.parent.name):
+        for t, i in re.findall(r"^LANDED\s+(\S+?)/(\S+)", r.read_text(errors="replace"), re.M):
+            out.append((r.parent.name, t, i))
+    return out
+
+
+_OWNERS = {}
+
+
+def line_owners():
+    """{rel: {stripped line: {track families that added it}}} from every landed set."""
+    import difflib
+    hist = landed_history()
+    if _OWNERS.get("n") == len(hist):
+        return _OWNERS["map"]
+    own = {}
+    for _, t, i in hist:
+        try:
+            m = json.loads((STATE / "subs" / t / i / "meta.json").read_text())
+        except Exception:
+            continue
+        for rel, b, n, exe in m["changes"]:
+            B, N = _blob_lines(b), _blob_lines(n)
+            if B is None or N is None:
+                continue
+            for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, B, N, autojunk=False).get_opcodes():
+                if op in ("insert", "replace"):
+                    for x in N[j1:j2]:
+                        if not _trivial_line(x):
+                            own.setdefault(rel, {}).setdefault(x.strip(), set()).add(track_family(t))
+    # pre-wave lines: everything in the first wave's baseline that no landed set added is owned by "base"
+    try:
+        first = sorted((STATE / "waves").glob("*/report.txt"), key=lambda p: p.parent.name)[0]
+        b0 = re.search(r"baseline (\S+) ->", first.read_text()).group(1)
+        for rel, (sha, _) in load_baseline(b0).items():
+            L = _blob_lines(sha)
+            if not L:
+                continue
+            d = own.setdefault(rel, {})
+            for x in L:
+                if not _trivial_line(x):
+                    d.setdefault(x.strip(), {"base"})
+    except Exception:
+        pass
+    _OWNERS.update(n=len(hist), map=own)
+    return own
+
+
+def registry_line(rel, line):
+    """Lines whose silent removal drops a whole component: compile lists, project
+    references, gate items, kernel init calls."""
+    t = line.strip()
+    if rel.endswith("files.txt"):
+        return True
+    if rel.endswith((".fsproj", ".csproj", ".props")):
+        return bool(re.search(r"<(Compile|ProjectReference|Content|None)\s", t))
+    if rel.endswith("check_all.sh"):
+        return bool(re.match(r"^(item|run_item|add_item|ITEMS\+?=|\[?[\w-]+\]?=|\w+\s+[\w-]+\s)", t)) and "w_" in t
+    if rel.startswith("os/") and rel.endswith("kernel.fs"):
+        return bool(re.search(r"\w+Init\s*\(|let _ = \w+", t))
+    return False
+
+
+def foreign_deletions(sub, rel, bsha, nsha):
+    """{owner family: [lines]} that this set deletes from rel although another
+    track added them in a landed set, minus owners it acknowledges
+    ("REMOVES <owner>:..." in its description)."""
+    B, N = _blob_lines(bsha), _blob_lines(nsha)
+    if not B or N is None:
+        return {}
+    own = line_owners().get(rel)
+    if not own:
+        return {}
+    me = track_family(sub["track"])
+    by = {}
+    for x in deleted_lines(B, N):
+        o = own.get(x.strip())
+        if o and me not in o:
+            if o == {"base"} and not registry_line(rel, x):
+                sub.setdefault("_warn", []).append(f"{rel}: drops pre-wave line: {x.strip()[:120]}")
+                continue            # pre-wave code: refused only in registry files, a WARN elsewhere
+            for f in sorted(o):
+                by.setdefault(f, []).append(x.strip())
+    desc = sub.get("desc") or ""
+    return {f: xs for f, xs in by.items() if not re.search(rf"REMOVES\s+{re.escape(f)}\d*[a-z]*\s*:", desc)}
+
+
+def apply_set(man, sub, tmpd):
+    """Apply one set onto a copy of man; (new_man, conflicts[(rel, why, text)])."""
+    out, conflicts = dict(man), []
+    base_man = load_baseline(sub["base"])
+    for rel, bsha, nsha, exe in sub["changes"]:
+        if bsha and nsha:
+            fd = foreign_deletions(sub, rel, bsha, nsha)
+            if fd:
+                conflicts.append((rel, "; ".join(
+                    f"deletes {f}'s lines ({len(xs)}: {' | '.join(xs[:3])[:160]}); if intended put "
+                    f"'REMOVES {f}:<what>' in the set description" for f, xs in fd.items()), b""))
+                continue
+        cur = out.get(rel)
+        csha = cur[0] if cur else None
+        if csha == nsha:
+            continue
+        if csha == bsha:                       # untouched since the set's base
+            if nsha is None:
+                out.pop(rel, None)
+            else:
+                out[rel] = [nsha, exe]
+                put_exe_variant(nsha, exe)
+            continue
+        if nsha is None:
+            conflicts.append((rel, "deleted by the set, changed in the candidate", b""))
+            continue
+        if csha is None:
+            why = "added by the set and in the candidate" if bsha is None else "deleted in the candidate"
+            conflicts.append((rel, why, b""))
+            continue
+        merged, text = merge3(rel, csha, bsha or base_man.get(rel, [None])[0], nsha, tmpd)
+        if merged is None:
+            conflicts.append((rel, "3-way merge conflict", text))
+        else:
+            out[rel] = [merged, exe or cur[1]]
+            put_exe_variant(merged, exe or cur[1])
+    return (man if conflicts else out), conflicts
+
+
+def put_exe_variant(sha, exe):
+    if not blob(sha, exe).exists():
+        put_blob(blob(sha, not exe), sha, exe)
+
+
+def compose(base_man, subs, tmpd):
+    man, ok, rejected = dict(base_man), [], []
+    for s in subs:
+        new, conf = apply_set(man, s, tmpd)
+        if conf:
+            rejected.append((s, conf))
+        else:
+            man = new
+            ok.append(s)
+    return man, ok, rejected
+
+
+# ------------------------------------------------------------------ candidate trees
+def materialize(man, dest):
+    """A full repo-shaped tree: tracked files copied from blobs (writable),
+    data/artifact dirs symlinked to the shared tree, build-output dirs absent."""
+    dest.mkdir(parents=True)
+    for c in ROOT.iterdir():
+        scoped_dir = c.is_dir() and not c.is_symlink() and scope_top(c.name)
+        tracked_file = c.is_file() and not c.is_symlink() and root_file_tracked(c.name)
+        if not scoped_dir and not tracked_file:
+            (dest / c.name).symlink_to(c)        # .cache (shared b store), bin, tools, docs, ...
+    for top in ROOT.iterdir():
+        if not top.is_dir() or top.is_symlink() or not scope_top(top.name):
+            continue
+        for dp, dns, fns in os.walk(top):
+            rd = Path(dp).relative_to(ROOT)
+            (dest / rd).mkdir(parents=True, exist_ok=True)
+            keep = []
+            for d in dns:
+                k = dir_kind(str(rd / d))
+                if os.path.islink(os.path.join(dp, d)) or k == "link":
+                    (dest / rd / d).symlink_to(Path(dp) / d)
+                elif k == "walk":
+                    keep.append(d)
+            dns[:] = keep
+            for f in fns:
+                rel = str(rd / f)
+                if not file_tracked(rel, os.path.join(dp, f)) and not (dest / rel).exists():
+                    (dest / rel).symlink_to(Path(dp) / f)    # untracked data stays visible
+    for rel, (s, exe) in man.items():
+        p = dest / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if p.is_symlink() or p.exists():
+            p.unlink()
+        # writable copies, like a real checkout: tests may copy-and-edit sources
+        # (a read-only hardlink to the blob broke e.g. M's smp_yield_stress)
+        shutil.copyfile(blob(s, exe), p)
+        os.chmod(p, 0o755 if exe else 0o644)
+    link_siblings(dest)
+
+
+def link_siblings(dest):
+    """Project references outside the repo (e.g. ../../../gpu/src/... from
+    fakegpu/Core -> /home/.../gpu): give the candidate the same neighbours by
+    symlinking <dest>/../X -> <ROOT>/../X for every such top-level sibling X
+    (b hashes their contents into keys, so this stays honest)."""
+    for proj in list(dest.glob("**/*.fsproj")) + list(dest.glob("**/*.csproj")):
+        if ".cache" in proj.parts[len(dest.parts):]:
+            continue
+        try:
+            refs = re.findall(r'Include="([^"]+\.(?:fs|cs)proj)"', proj.read_text(errors="replace"))
+        except OSError:
+            continue
+        for r in refs:
+            tgt = Path(os.path.normpath(proj.parent / r.replace("\\", "/")))
+            try:
+                tgt.relative_to(dest)
+                continue
+            except ValueError:
+                pass
+            try:
+                sib = tgt.relative_to(dest.parent).parts[0]
+            except (ValueError, IndexError):
+                continue
+            real = ROOT.parent / sib
+            link = dest.parent / sib
+            if real.exists() and not link.exists() and not link.is_symlink():
+                link.symlink_to(real)
+
+
+def touched(subs, prefixes):
+    return any(rel.startswith(prefixes) for s in subs for rel, *_ in s["changes"])
+
+
+# ------------------------------------------------------------------ gate
+KEEP_ENV = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "SHELL", "DOTNET_ROOT", "NUGET_PACKAGES")
+DROP_B = ("B_PINNED", "B_PINS", "B_SALT", "B_ROOT", "B_VM_HELD", "B_BUILD_HELD", "B_TRACK", "B_PIN_DIR", "B_PIN_ID")
+
+
+def scrubbed_env(vd):
+    """Gate/selftest environment: env -i plus a fixed whitelist (PATH, HOME, ...,
+    B_* service settings), so a test that leans on a track's shell state fails here."""
+    env = {k: os.environ[k] for k in KEEP_ENV if k in os.environ}
+    env.update({k: v for k, v in os.environ.items()
+                if k.startswith("B_") and k not in DROP_B and not k.startswith("B_PIN_")})
+    t = vd / "tmp"
+    t.mkdir(parents=True, exist_ok=True)
+    env["TMPDIR"] = str(t)
+    return env
+
+
+class Wave:
+    def __init__(self, wid, tier, jobs):
+        self.id, self.tier, self.jobs = wid, tier, jobs
+        self.dir = STATE / "waves" / wid
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.t0 = time.time()
+        self.events = []
+        self.xfails = {}
+
+    def note(self, msg):
+        self.events.append(f"{time.strftime('%H:%M:%S')} +{time.time() - self.t0:5.0f}s  {msg}")
+        (self.dir / "progress.txt").write_text("\n".join(self.events) + "\n")
+        log(msg)
+
+    def variant(self, name, man, subs, items=None, jobs=None):
+        """Materialize, build, run the gate (or only `items`) -> {item: (ok, log)}."""
+        vd = self.dir / name
+        tree = vd / "tree"
+        if tree.exists():
+            shutil.rmtree(tree)
+        vd.mkdir(parents=True, exist_ok=True)
+        materialize(man, tree)
+        (tree / ".wave").mkdir(exist_ok=True)
+        (tree / ".wave/tree.json").write_text(json.dumps(dict(
+            kind="wave-candidate", wave=self.id, variant=name, baseline=getattr(self, "base_id", None),
+            sets=[x["id"] for x in subs], manifest=manifest_id(man), root=str(tree)), indent=1) + "\n")
+        env = scrubbed_env(vd)
+        qemu = "source"     # always the candidate's own QEMU (cached by key); "published" went stale after Q landed
+        env.update(B_VM_PRIO="1", B_STRICT="1",   # gate VMs first in the slot queue; failed source builds are fatal
+                   B_ROOT=str(tree), B_SO="source", B_NATIVE="source", B_QEMU=qemu, USE_BUILD_SERVICE="1",
+                   JOBS=str(jobs or self.jobs))
+        for k in ("FSC", "MODEL_SO", "QEMU_BIN", "BUILD_FSC", "ONLY", "B_PINS", "B_SALT"):
+            env.pop(k, None)
+        results = {}
+        # build every component once against this tree (b caches by content)
+        natives = [f"native:{p.parent.relative_to(tree)}" for p in sorted(tree.glob("fake*/Native*/*.fsproj"))
+                   if "<PublishAot>true" in p.read_text() and "<NativeLib>Shared" in p.read_text()
+                   and not str(p).startswith(str(tree / "fakegpu/"))]
+        comps = ["fsc", "so", "coretests", "regscheck", "efi", *natives] + (["qemu"] if qemu == "source" else []) \
+            + (["igt"] if (tree / "fakegpu/igt/build.sh").exists() else [])
+        with open(vd / "build.log", "w") as bl:
+            bt = tree / "tools/build/b" if (tree / "tools/build/b").is_file() else BTOOL   # the candidate's own b
+            rb = subprocess.run([str(bt), "build", *comps], cwd=tree, env=env, stdout=bl, stderr=subprocess.STDOUT)
+        built, bfailed = build_results(vd / "build.log")
+        if rb.returncode != 0 or bfailed:
+            msg = (f"BUILD FAILED: {', '.join(f'{c} ({k})' for c, k in sorted(bfailed.items())) or '(see log)'}"
+                   f" -- see {vd}/build.log; every claim/item that pins a failed or different build FAILS")
+            (vd / "build-failed.txt").write_text(msg + "\n" + "".join(
+                f"{c} {k}\n" for c, k in sorted(bfailed.items())))
+            self.note(f"{name}: {msg}")
+        check_items = [i for i in (items or []) if not i.startswith(("claim:", "keep:"))]
+        claim_items = [i for i in (items or []) if i.startswith(("claim:", "keep:"))]
+        keep = keep_claims({s["track"] for s in subs})       # landed sets' claims are permanent gate items
+        if items is None:
+            claim_items = [f"claim:{s['track']}:{n}" for s in subs for n in range(len(s["tests"]))] + list(keep)
+        claims = {f"claim:{s['track']}:{n}": t for s in subs for n, t in enumerate(s["tests"])}
+        claims.update(keep)
+        xfails = {f"claim:{s['track']}:{n}": s.get("xfail_reason") or "?" for s in subs for n in (s.get("xfail") or [])}
+
+        def run_check():
+            if items is not None and not check_items:
+                return
+            e = dict(env)
+            if check_items:
+                e["ONLY"] = "^(" + "|".join(map(re.escape, check_items)) + ")$"
+            with open(vd / "check_all.out", "w") as co:
+                r = subprocess.run([str(tree / "fakegpu/harness/check_all.sh"), self.tier], cwd=tree, env=e,
+                                   stdout=co, stderr=subprocess.STDOUT)
+            out = (vd / "check_all.out").read_text(errors="replace")
+            if r.returncode == 98:
+                raise RuntimeError("disk guard refused the gate (b run exit 98)")
+            m = re.search(r"logs=(\S+)", out)
+            cdir = Path(m.group(1)) if m else None
+            (vd / "check_dir.txt").write_text(f"{cdir}\n")
+            got = False
+            if cdir and (cdir / "summary.txt").exists():
+                for line in (cdir / "summary.txt").read_text().splitlines()[1:]:
+                    if not line.strip():
+                        break                       # end of the item table (tier=/CHECK: follow)
+                    f = line.split()
+                    if len(f) >= 2 and f[1] in ("PASS", "FAIL"):
+                        results[f[0]] = (f[1] == "PASS", str(cdir / f"{f[0]}.log"))
+                        got = True
+            if not got:
+                results["check_all"] = (False, str(vd / "check_all.out"))
+            if name != "all" and cdir and cdir.is_dir():
+                # attribution reruns: keep logs/verdicts, drop bulk (images, dumps,
+                # record/replay traces) at once; the full gate's failures keep everything
+                for it in cdir.iterdir():
+                    if it.is_dir():
+                        subprocess.run([str(BTOOL), "slim", str(it), "--pass"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for it in check_items:
+                results.setdefault(it, (False, str(vd / "check_all.out")))
+            for it, (ok_, lg) in list(results.items()):
+                bad = ok_ and pin_integrity(Path(lg), built, bfailed)
+                if bad:
+                    self.note(f"{name}: {it}: FAIL ({bad})")
+                    try:
+                        with open(lg, "a") as f:
+                            f.write(f"\n[wave] FAIL: {bad}\n")
+                    except OSError:
+                        pass
+                    results[it] = (False, lg)
+
+        def run_claim(name):
+            lf = vd / (name.replace(":", "_") + ".log")
+            with open(lf, "w") as f:
+                try:
+                    bt = tree / "tools/build/b" if (tree / "tools/build/b").is_file() else BTOOL
+                    cenv = dict(env)
+                    if os.environ.get("W_REMOTE"):          # claims may run on the remote VM pool (b B_REMOTE)
+                        cenv["B_REMOTE"] = os.environ["W_REMOTE"]
+                    r = subprocess.run([str(bt), "run", "bash", "-c", claims[name]], cwd=tree, env=cenv,
+                                       stdout=f, stderr=subprocess.STDOUT, timeout=3600)
+                    rc = r.returncode
+                except subprocess.TimeoutExpired:
+                    rc = 124
+            bad = pin_integrity(lf, built, bfailed)
+            if bad:             # never a pass on a cached/published/other-tree artifact (even for an xfail)
+                with open(lf, "a") as f:
+                    f.write(f"\n[wave] FAIL: {bad}\n")
+                self.note(f"{name}: FAIL ({bad})")
+                results[name] = (False, str(lf))
+                return
+            if name in xfails:          # expected failure: recorded, never blocks
+                with open(lf, "a") as f:
+                    f.write(f"\n[wave] XFAIL claim (expected to fail for now): rc={rc}"
+                            f"{' (unexpectedly passed)' if rc == 0 else ''}\n")
+                st = "XPASS (passes now: drop the xfail mark)" if rc == 0 else f"XFAIL rc={rc}"
+                self.note(f"{name}: {st}; reason: {xfails[name]} (not blocking)")
+                self.xfails[name] = (st, xfails[name], str(lf))
+                rc = 0
+            results[name] = (rc == 0, str(lf))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1 + max(1, min(12, len(claim_items)))) as ex:
+            futs = [ex.submit(run_check)] + [ex.submit(run_claim, c) for c in claim_items if c in claims]
+            for f in futs:
+                f.result()
+        return results
+
+
+_PIN_LINE = re.compile(r"pinned run \S+ \([0-9.]+s setup\): ([^\[\n]*)")
+_PIN_KV = re.compile(r"(\S+?)=([0-9a-f]{12,})\b")
+
+
+def build_results(log):
+    """`b build` log -> ({comp: key} built, {comp: key} failed)."""
+    built, failed = {}, {}
+    try:
+        txt = Path(log).read_text(errors="replace")
+    except OSError:
+        return built, failed
+    for m in re.finditer(r"^(\S+) ([0-9a-f]{12,}) /", txt, re.M):
+        built[m.group(1)] = m.group(2)
+    for m in re.finditer(r"\] (\S+) ([0-9a-f]{12,})(?::? FAILED|: failed|: build failed|: error)", txt):
+        failed[m.group(1)] = m.group(2)
+    for m in re.finditer(r"^(?:b build: )?(\S+) ([0-9a-f]{12,}): (?:FAILED|failed)", txt, re.M):
+        failed.setdefault(m.group(1), m.group(2))
+    for c in failed:
+        built.pop(c, None)
+    return built, failed
+
+
+def pin_integrity(log, built, failed):
+    """Reason string if a run log shows it used a build other than this tree's
+    (fallback to a cached/published artifact, a failed build, a key mismatch)."""
+    try:
+        txt = Path(log).read_text(errors="replace")
+    except OSError:
+        return None
+    m = re.search(r"b run: (\S+) source build failed \(B_STRICT\)", txt)
+    if m:
+        return f"build failed: {m.group(1)}"
+    m = re.search(r"pin (\S+): source unavailable", txt) or re.search(r"FALLBACK: pin (\S+):", txt)
+    if m:
+        c = m.group(1)
+        return f"build failed: {c}" if c in failed else f"fallback pin: {c} not built from this tree"
+    for pm in _PIN_LINE.finditer(txt):
+        for c, k in _PIN_KV.findall(pm.group(1)):
+            if c in failed:
+                return f"build failed: {c}"
+            if c in built and not (built[c].startswith(k) or k.startswith(built[c])):
+                return f"pin mismatch: {c}={k} but this tree builds {built[c]}"
+    return None
+
+
+def deps_of(s, sets):
+    """Pending sets s depends on (--after), transitively, among `sets`."""
+    by = {x["track"]: x for x in sets}
+    out, todo = [], list(s.get("after") or [])
+    while todo:
+        t = todo.pop()
+        d = by.get(t)
+        if d is not None and d is not s and d not in out:
+            out.append(d)
+            todo += d.get("after") or []
+    return out
+
+
+def dependents_of(s, sets):
+    return [x for x in sets if x is not s and s in deps_of(x, sets)]
+
+
+def order_by_deps(sets):
+    """Submission order, but a set always after the sets it depends on."""
+    by = {x["track"]: x for x in sets}
+    out = []
+
+    def add(x, stack=()):
+        if x in out or x in stack:
+            return
+        for t in x.get("after") or []:
+            if t in by:
+                add(by[t], stack + (x,))
+        out.append(x)
+    for x in sets:
+        add(x)
+    return out
+
+
+def defer_unmet(W, rep, sets, gone, why):
+    """Sets in `sets` that depend on a set in `gone` are deferred (stay queued)."""
+    keep = []
+    for x in sets:
+        bad = [d["track"] for d in deps_of(x, sets + gone) if d in gone]
+        if bad:
+            rep["deferred"].append((x, f"{why}: depends on {', '.join(bad)}"))
+            W.note(f"deferred: {x['track']} (--after {', '.join(bad)}, which {why})")
+        else:
+            keep.append(x)
+    return keep
+
+
+def run_wave(tier="full", land=True):
+    STATE.mkdir(parents=True, exist_ok=True)
+    lf = open(STATE / "wave.lock", "a+")
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("a wave is already running (w status)")
+    global _edit_lock
+    _edit_lock = take_edit_lock()
+    subs = pending()
+    if not subs:
+        print("no pending sets")
+        return 0
+    for c in (["gc"], ["prune", "--trim"]):   # retention before every wave: b gc + 2 h bulk trim of fake*/runs
+        subprocess.run([str(BTOOL), *c], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    wid = time.strftime("%m%d-%H%M%S")
+    W = Wave(wid, tier, max(2, NPROC // 2))
+    (STATE / "current-wave").write_text(wid + "\n")
+    tmpd = W.dir / "tmp"
+    rep = {"landed": [], "rejected": [], "conflicts": [], "failing": [], "preexisting": [], "requeued": [],
+           "deferred": []}
+    try:
+        # a. snapshot + compose
+        S_id, S = snapshot()
+        W.base_id = S_id
+        W.note(f"wave {wid}: baseline {S_id}, {len(subs)} set(s): "
+               + ", ".join(f"{s['track']}/{s['id']}" for s in subs))
+        subs = order_by_deps(subs)
+        cand, ok, rej = compose(S, subs, tmpd)
+        for s, conf in rej:
+            cd = W.dir / "conflicts" / s["track"]
+            cd.mkdir(parents=True, exist_ok=True)
+            lines = []
+            for rel, why, text in conf:
+                lines.append(f"{rel}: {why}")
+                if text:
+                    (cd / rel.replace("/", "__")).write_bytes(text)
+            (cd / "report.txt").write_text("\n".join(lines) + "\n")
+            rep["conflicts"].append((s, lines, str(cd)))
+            W.note(f"conflict: {s['track']} rejected ({'; '.join(lines)[:200]})")
+        if rej:   # a set whose dependency conflicted waits for the next wave
+            ok2 = defer_unmet(W, rep, ok, [x for x, _ in rej], "conflicted")
+            if len(ok2) != len(ok):
+                ok = ok2
+                cand = compose(S, ok, tmpd)[0]
+        if not ok:
+            return finish(W, rep, S_id, None, subs)
+        for s in ok:
+            if s.get("_warn"):
+                W.note(f"WARN {s['track']}: drops {len(s['_warn'])} pre-wave line(s), e.g. {s['_warn'][0][:150]}")
+        # b+c. builds + one combined gate
+        W.note(f"gate ({tier}) on candidate = baseline + {', '.join(s['track'] for s in ok)}")
+        res = W.variant("all", cand, ok)
+        fails = sorted(k for k, (p, _) in res.items() if not p)
+        W.note(f"gate: {len(res) - len(fails)}/{len(res)} pass" + (f"; failing: {' '.join(fails)}" if fails else ""))
+        for it, why in owned_fails().items():
+            if it in res and res[it][0]:
+                W.note(f"registered known failure {it} [{why}] now PASSES (auto-unregistered if this candidate lands whole)")
+        land_sets, culprits = list(ok), []
+        if fails:
+            land_sets, culprits, pre = attribute(W, S, ok, fails, res, tmpd)
+            rep["preexisting"] = pre
+            rep["failing"] = [(f, res[f][1]) for f in fails]
+        # dependent sets: a culprit whose dependency is also a culprit is
+        # deferred, not rejected; a passing set whose dependency is not landing waits too
+        bad = [c for c, _ in culprits]
+        for s, why in culprits:
+            if any(d in bad for d in deps_of(s, ok)):
+                rep["deferred"].append((s, f"depends on rejected {', '.join(d['track'] for d in deps_of(s, ok) if d in bad)} ({why})"))
+            else:
+                rep["rejected"].append((s, why))
+        land_sets = defer_unmet(W, rep, land_sets, bad, "did not land")
+        wd = [s for s in land_sets if f"{s['track']}/{s['id']}" in withdrawn_ids()]
+        if wd:      # withdrawn while the wave ran: never land it (sets depending on it wait)
+            for s in wd:
+                rep["rejected"].append((s, "withdrawn by owner during the wave"))
+                W.note(f"{s['track']}/{s['id']}: withdrawn by owner during the wave; not landing it")
+            land_sets = defer_unmet(W, rep, [s for s in land_sets if s not in wd], wd, "withdrawn")
+            if land_sets:     # the gate tested them together with the withdrawn set: re-verify without it
+                W.note("re-gating the remaining sets without the withdrawn set(s)")
+                r = W.variant("verify-withdrawn", compose(S, land_sets, tmpd)[0], land_sets)   # full gate + claims
+                vf = sorted(k for k, (p_, _) in r.items() if not p_ and k not in (rep.get("preexisting") or []))
+                if vf:
+                    W.note(f"without the withdrawn set(s) the gate fails ({' '.join(vf)}); landing nothing")
+                    rep["requeued"] += land_sets
+                    land_sets = []
+        new_id = None
+        if land_sets and land:
+            new_id = land_into_tree(W, S_id, S, land_sets, tmpd, rep, remerge=True)
+            # the gate ran on exactly the new baseline when everything in it landed unchanged:
+            # its failing items are known failures of the new baseline
+            if new_id and [x["id"] for x in land_sets] == [x["id"] for x in ok] and manifest_id(cand) == new_id:
+                if fails:
+                    kf = {f: fail_signature(res[f][1]) for f in fails if not f.startswith("claim:")}
+                    record_known_fails(new_id, kf)
+                    unowned = sorted(set(kf) - set(owned_fails()))
+                    if unowned:
+                        W.note(f"UNOWNED known failure(s) on the new baseline: {' '.join(unowned)} "
+                               "(coordinator: assign an owner in .cache/wave/known-owner.txt)")
+                # the landed tree is exactly what passed: known/registered failures that pass now are gone
+                passed = sorted(k for k, (p_, _) in res.items() if p_ and not k.startswith("claim:"))
+                drop_known(W, passed)
+        elif land_sets:
+            W.note(f"--no-land: would land {', '.join(s['track'] for s in land_sets)}")
+            rep["would_land"] = land_sets
+        return finish(W, rep, S_id, new_id, subs)
+    finally:
+        (STATE / "current-wave").unlink(missing_ok=True)
+        shutil.rmtree(tmpd, ignore_errors=True)
+        for t in W.dir.glob("*/tree"):    # links only; logs stay in the variant dirs and fake*/runs
+            shutil.rmtree(t, ignore_errors=True)
+
+
+KNOWN_FAIL = STATE / "known-fail.json"     # {baseline id: {item: failure signature}}
+OWNED_FAIL = STATE / "known-owner.txt"     # coordinator-registered: ITEM<TAB>OWNER: reason (never blocks)
+
+
+def owned_fails():
+    out = {}
+    try:
+        for l in OWNED_FAIL.read_text().splitlines():
+            it, _, why = l.partition("\t")
+            if it.strip() and not it.startswith("#"):
+                out[it.strip()] = why.strip() or "?"
+    except OSError:
+        pass
+    return out
+
+
+def fail_signature(log):
+    """What failed, independent of timings/paths/ids: the FAIL/MISSING/NOTRUN/
+    TIMEOUT/ERROR lines of the item's log (+ its .note), normalized, hashed."""
+    lines = set()
+    d = Path(log).with_suffix("")        # the item's run dir: per-test results (IGT results.txt, ...)
+    extra = sorted(d.glob("**/results.txt"))[:20] if d.is_dir() else []
+    for f in (Path(log), Path(log).with_suffix(".note"), *extra):
+        try:
+            txt = f.read_text(errors="replace")
+        except OSError:
+            continue
+        for l in txt.splitlines():
+            if re.search(r"\b(FAIL|FAILED|MISSING|NOTRUN|TIMEOUT|ERROR|CRASH)\b", l):
+                l = re.sub(r"/\S+", "<p>", l)
+                l = re.sub(r"0x[0-9a-fA-F]+|\d+(\.\d+)?", "#", l)
+                lines.add(" ".join(l.split()))
+    return hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()[:16]
+
+
+def known_fails(S_id, S):
+    """Known failing items for this baseline: recorded under its id, or under
+    a recorded baseline that differs from it only by added files."""
+    try:
+        kf = json.loads(KNOWN_FAIL.read_text())
+    except Exception:
+        return {}
+    if S_id in kf:
+        return kf[S_id]
+    for bid, items in reversed(list(kf.items())):
+        try:
+            B = load_baseline(bid)
+        except Exception:
+            continue
+        if all(S.get(r) == v for r, v in B.items()):      # S = B + new files only
+            return items
+    return {}
+
+
+def drop_known(W, passed):
+    """Items that passed on the landed tree stop being known failures: dropped
+    from every known-fail.json entry, and registered ones auto-unregistered
+    (commented out in known-owner.txt with the wave id)."""
+    passed = set(passed)
+    try:
+        kf = json.loads(KNOWN_FAIL.read_text())
+        hit = sorted({i for v in kf.values() for i in v if i in passed})
+        if hit:
+            kf = {b: {i: s for i, s in v.items() if i not in passed} for b, v in kf.items()}
+            tmp = KNOWN_FAIL.with_suffix(f".{os.getpid()}")
+            tmp.write_text(json.dumps(kf, indent=1))
+            os.replace(tmp, KNOWN_FAIL)
+            W.note(f"known failure(s) pass now, dropped from the cache: {' '.join(hit)}")
+    except Exception:
+        pass
+    try:
+        lines = OWNED_FAIL.read_text().splitlines()
+    except OSError:
+        return
+    out, gone = [], []
+    for l in lines:
+        it = l.partition("\t")[0].strip()
+        if it and not it.startswith("#") and it in passed:
+            out.append(f"# auto-unregistered {time.strftime('%F %T')} (passed in wave {W.id}): {l}")
+            gone.append(f"{it} [{l.partition(chr(9))[2].strip()}]")
+        else:
+            out.append(l)
+    if gone:
+        tmp = OWNED_FAIL.with_suffix(f".{os.getpid()}")
+        tmp.write_text("\n".join(out) + "\n")
+        os.replace(tmp, OWNED_FAIL)
+        W.note(f"registered known failure(s) PASS on the landed tree, auto-unregistered: {'; '.join(gone)}")
+
+
+def record_known_fails(bid, items):
+    try:
+        kf = json.loads(KNOWN_FAIL.read_text())
+    except Exception:
+        kf = {}
+    kf.setdefault(bid, {}).update(items)
+    kf = dict(list(kf.items())[-30:])
+    tmp = KNOWN_FAIL.with_suffix(f".{os.getpid()}")
+    tmp.write_text(json.dumps(kf, indent=1))
+    os.replace(tmp, KNOWN_FAIL)
+
+
+def attribute(W, S, ok, fails, res, tmpd):
+    """Gate items already known to fail on this baseline with the same failure
+    signature are pre-existing without any rerun.  For the rest: only claimed
+    tests failing: rerun them once on the full candidate (flake check); a claim
+    failing twice convicts its own set.  Otherwise round 1 in parallel:
+    baseline, and all-minus-each-set."""
+    S_id = manifest_id(S)
+    owned = owned_fails()
+    own = sorted(f for f in fails if f in owned)
+    if own:
+        W.note("registered known failure(s), never blocking: " + "; ".join(f"{f} [{owned[f]}]" for f in own))
+        fails = [f for f in fails if f not in own]
+        if not fails:
+            return list(ok), [], own
+        land, culprits, pre = attribute(W, S, ok, fails, res, tmpd)
+        return land, culprits, sorted(set(pre) | set(own))
+    known = known_fails(S_id, S)
+    pre_known = sorted(f for f in fails if not f.startswith("claim:") and f in known
+                       and known[f] == fail_signature(res[f][1]))
+    if pre_known:
+        W.note(f"known on this baseline with the same failure signature (pre-existing, no rerun): {' '.join(pre_known)}")
+        changed = [f for f in fails if not f.startswith("claim:") and f in known and f not in pre_known]
+        if changed:
+            W.note(f"known failing but the failure changed (full attribution): {' '.join(changed)}")
+        fails = [f for f in fails if f not in pre_known]
+        if not fails:
+            return list(ok), [], pre_known
+        land, culprits, pre = attribute_core(W, S, S_id, ok, fails, res, tmpd)
+        return land, culprits, sorted(set(pre) | set(pre_known))
+    return attribute_core(W, S, S_id, ok, fails, res, tmpd)
+
+
+def attribute_core(W, S, S_id, ok, fails, res, tmpd):
+    if all(f.startswith("claim:") for f in fails):
+        W.note(f"only claimed tests fail; rerunning them once on the full candidate: {' '.join(fails)}")
+        man = compose(S, ok, tmpd)[0]
+        r2 = W.variant("rerun", man, ok, fails)
+        flaky = [f for f in fails if r2.get(f, (False,))[0]]
+        if flaky:
+            W.note(f"passed on rerun (flaky, not blocking): {' '.join(flaky)}")
+        culprits = []
+        for s in ok:
+            own = [f for f in fails if f.startswith(f"claim:{s['track']}:") and f not in flaky]
+            if own:
+                culprits.append((s, f"its own claimed test(s) fail twice: {' '.join(own)}"))
+        land = [s for s in ok if s not in [c for c, _ in culprits]]
+        W.note(f"culprit(s): {', '.join(s['track'] for s, _ in culprits) or 'none'}; landing {', '.join(s['track'] for s in land) or 'nothing'}")
+        return land, culprits, []
+    W.note(f"attribution: rerunning {len(fails)} failing item(s) on baseline and {len(ok)} leave-one-out candidate(s)")
+    variants = {"baseline": (S, [])}
+    if len(ok) > 1:
+        for s in ok:
+            rest = [x for x in ok if x is not s and x not in dependents_of(s, ok)]
+            variants[f"minus-{s['track']}"] = (compose(S, rest, tmpd)[0], rest)
+    else:
+        variants[f"minus-{ok[0]['track']}"] = (S, [])
+    jobs = max(2, (NPROC // 2) // max(1, len(variants)))
+    out = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(variants)) as ex:
+        futs = {}
+        for name, (man, subs) in variants.items():
+            if name.startswith("minus-") and len(ok) == 1:
+                continue
+            its = [f for f in fails if not f.startswith("claim:")]
+            if name != "baseline":   # a set's claimed tests run only where the set is present
+                its += [f for f in fails if f.startswith("claim:") and f.split(":")[1] in {x["track"] for x in subs}]
+            futs[name] = ex.submit(W.variant, name, man, subs, its, jobs)
+        for name, f in futs.items():
+            out[name] = f.result()
+    base = out.get("baseline", {})
+    pre = sorted(f for f in fails if not f.startswith("claim:") and base.get(f, (True,))[0] is False)
+    if pre:     # remember what fails on this baseline (signature of the baseline run)
+        record_known_fails(S_id, {f: fail_signature(base[f][1]) for f in pre})
+    real = [f for f in fails if f not in pre]
+    if pre:
+        W.note(f"pre-existing (fail on the baseline too, not blocking): {' '.join(pre)}")
+    if not real:
+        return list(ok), [], pre
+    # A leave-one-out variant in which everything passes (all claims of the
+    # remaining sets + the failing items; a build break makes that the whole
+    # gate) explains every failure by the one set it leaves out.  Several such
+    # sets (e.g. a semantic conflict between two sets) = ambiguous: reject one,
+    # preferring a set withdrawn by its owner, then the later-submitted set.
+    if len(ok) > 1:
+        tolerated = set(pre) | set(known_fails(S_id, S)) | set(owned_fails()) \
+            | {f for f, (p_, _) in base.items() if not p_ and not f.startswith("claim:") and f != "check_all"}
+        expl = []
+        for s in ok:
+            r = out.get(f"minus-{s['track']}", {})
+            if r and "check_all" not in r and all(p_ or f in tolerated for f, (p_, _) in r.items()) \
+                    and all(f in r for f in real if not f.startswith("claim:") and f != "check_all"):
+                expl.append(s)
+        if expl:
+            wd = withdrawn_ids()
+            expl.sort(key=lambda x: (f"{x['track']}/{x['id']}" not in wd, -(x.get("submitted_ns") or 0)))
+            pick = expl[0]
+            pick_key = f"{pick['track']}/{pick['id']}"
+            why = (f"without it the gate passes ({' '.join(real)[:300]})"
+                   + (f"; AMBIGUOUS: removing any one of {', '.join(x['track'] for x in expl)} also fixes it -- "
+                      f"rejected {pick['track']} ({'withdrawn by owner' if pick_key in wd else 'submitted last'}); "
+                      f"the others' owners should check the interaction" if len(expl) > 1 else ""))
+            if len(expl) > 1:
+                W.note(f"AMBIGUOUS attribution: leaving out any one of {', '.join(x['track'] for x in expl)} "
+                       f"fixes the gate; rejecting {pick['track']} only (withdrawn first, then latest submitted)")
+            land = [x for x in ok if x is not pick]      # its dependents are deferred by the caller
+            W.note(f"culprit(s): {pick['track']}; landing {', '.join(x['track'] for x in land) or 'nothing'}")
+            return land, [(pick, why)], pre
+    culprits = []
+    for s in ok:
+        own_claims = [f for f in real if f.startswith(f"claim:{s['track']}:")
+                      and "[wave] FAIL: " not in Path(res[f][1]).read_text(errors="replace")[-4000:]]
+        others = [f for f in real if f not in own_claims]
+        if own_claims:
+            culprits.append((s, f"its own claimed test(s) fail: {' '.join(own_claims)}"))
+            continue
+        if len(ok) == 1:
+            culprits.append((s, f"gate fails with it: {' '.join(others)}"))
+            continue
+        r = out.get(f"minus-{s['track']}", {})
+        if others and all(r.get(f, (False,))[0] for f in others):
+            culprits.append((s, f"without it these pass: {' '.join(others)}"))
+    if not culprits and len(ok) > 1:
+        # several culprits can each keep an item failing (leave-one-out sees
+        # nothing): test every set alone on the baseline
+        W.note("leave-one-out inconclusive (several culprits?); testing each set alone on the baseline")
+        its = [f for f in real if not f.startswith("claim:")]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(ok)) as ex:
+            futs = {s["id"]: ex.submit(W.variant, f"solo-{s['track']}",
+                                       compose(S, order_by_deps(deps_of(s, ok) + [s]), tmpd)[0],
+                                       deps_of(s, ok) + [s],
+                                       its + [f for f in real if f.startswith(f"claim:{s['track']}:")],
+                                       max(2, (NPROC // 2) // len(ok)))
+                    for s in ok}
+            solo = {k: f.result() for k, f in futs.items()}
+        for s in ok:
+            bad = sorted(f for f, (p_, _) in solo[s["id"]].items() if not p_)
+            if bad:
+                culprits.append((s, f"fails alone on the baseline: {' '.join(bad)}"))
+    land = [s for s in ok if s not in [c for c, _ in culprits]]
+    if not culprits:
+        W.note("no set explains the failures; rejecting all sets in this wave")
+        return [], [(s, f"unattributable failures: {' '.join(real)}") for s in ok], pre
+    if land and (len(culprits) > 1 or any(f.startswith("claim:") for f in real)):
+        man = compose(S, land, tmpd)[0]
+        its = [f for f in real if not f.startswith("claim:")]
+        if its:
+            r = W.variant("verify", man, land, its)
+            bad = [f for f in its if not r.get(f, (False,))[0]]
+            if bad:
+                W.note(f"verify of the remaining sets failed ({' '.join(bad)}); rejecting all")
+                return [], [(s, f"failures not resolved by removing culprits: {' '.join(bad)}") for s in ok], pre
+    W.note(f"culprit(s): {', '.join(s['track'] for s, _ in culprits)}; landing {', '.join(s['track'] for s in land) or 'nothing'}")
+    return land, culprits, pre
+
+
+def land_into_tree(W, S_id, S, land_sets, tmpd, rep, remerge=False):
+    """All-or-nothing landing of land_sets (composed onto S) into the shared tree.
+    remerge (w reland): files that moved since the snapshot get a 3-way merge of
+    the shared edit and the tested result instead of aborting."""
+    target = compose(S, land_sets, tmpd)[0]
+    changed = sorted(set(target) ^ set(S) | {r for r in target if r in S and target[r] != S[r]})
+    if remerge:
+        for rel in changed:
+            p = ROOT / rel
+            now = sha_file(p) if p.is_file() else None
+            base = S[rel][0] if rel in S else None
+            if now == base or rel not in target:
+                continue
+            exe = os.access(p, os.X_OK) if now else target[rel][1]
+            if now:
+                put_blob(p, now, exe)
+            m, _ = merge3(rel, now, base, target[rel][0], tmpd)
+            if m is None:
+                W.note(f"reland: {rel} conflicts with the shared tree's newer edit; not landing")
+                rep["requeued"] = land_sets
+                rep["moved"] = [rel]
+                return None
+            W.note(f"reland: {rel} moved since the snapshot; 3-way merged the shared edit in")
+            target[rel] = (m, exe)
+            S = dict(S)
+            if now:
+                S[rel] = (now, exe)
+            else:
+                S.pop(rel, None)
+    # verify nothing we touch moved since the snapshot
+    moved = []
+    for rel in changed:
+        p = ROOT / rel
+        now = sha_file(p) if p.is_file() else None
+        if now != (S[rel][0] if rel in S else None):
+            moved.append(rel)
+    if moved:
+        W.note(f"ABORT landing: {len(moved)} file(s) changed in the shared tree during the wave "
+               f"({' '.join(moved[:6])}); sets stay queued")
+        rep["requeued"] = land_sets
+        rep["moved"] = moved
+        return None
+    staged, done = [], []
+    try:
+        for rel in changed:
+            p = ROOT / rel
+            if rel in target:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                tmp = p.with_name(f".wave-tmp-{p.name}.{os.getpid()}")
+                shutil.copyfile(blob(*target[rel]), tmp)
+                os.chmod(tmp, 0o755 if target[rel][1] else 0o644)
+                staged.append((tmp, p))
+            else:
+                staged.append((None, p))
+        for tmp, p in staged:        # the atomic part: one rename/unlink per file
+            if tmp:
+                os.replace(tmp, p)
+            else:
+                p.unlink(missing_ok=True)
+            done.append(p)
+    except Exception as e:
+        for p in done:               # roll back to the snapshot
+            rel = str(p.relative_to(ROOT))
+            if rel in S:
+                tmp = p.with_name(f".wave-rb-{p.name}")
+                shutil.copyfile(blob(*S[rel]), tmp)
+                os.chmod(tmp, 0o755 if S[rel][1] else 0o644)
+                os.replace(tmp, p)
+            else:
+                p.unlink(missing_ok=True)
+        for tmp, _ in staged:
+            if tmp:
+                Path(tmp).unlink(missing_ok=True)
+        W.note(f"ABORT landing ({e}); rolled back; sets stay queued")
+        rep["requeued"] = land_sets
+        return None
+    new_id, _ = snapshot()
+    set_baseline(new_id, f"wave {W.id}: landed {', '.join(s['track'] + '/' + s['id'] for s in land_sets)}")
+    rep["landed"] = land_sets
+    rep["landed_files"] = changed
+    W.note(f"LANDED {len(changed)} file(s) from {', '.join(s['track'] for s in land_sets)}; new baseline {new_id}")
+    return new_id
+
+
+COMMIT_FLAG = STATE / "commit-waves"          # present: every landed wave is committed (user-approved 2026-12-15)
+COMMIT_PENDING = STATE / "commit-pending.json"
+CO_AUTHOR = "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+
+
+def publish_models(W, landed):
+    """A landed wave that touches the GPU model (fakegpu/, gpu/) republishes the
+    published .so (and the QEMU prefix when fakegpu/qemu/ changed) from the new
+    baseline, so nothing outside pinned runs tests a stale model."""
+    paths = {r for s in landed for r, *_ in s["changes"]}
+    comps = []
+    if any(r.startswith(("fakegpu/", "gpu/")) and not r.startswith("fakegpu/qemu/") for r in paths):
+        comps.append("so")
+    if any(r.startswith("fakegpu/qemu/") for r in paths):
+        comps.append("qemu")
+    env = dict(os.environ, B_ROOT=str(ROOT))
+    for c in comps:
+        r = subprocess.run([str(BTOOL), "publish", c], cwd=ROOT, env=env, capture_output=True, text=True, timeout=3600)
+        msg = (r.stderr.strip().splitlines() or ["?"])[-1]
+        W.note(f"republished {c}: {msg}" if r.returncode == 0 else f"republish {c} FAILED (rc {r.returncode}): {msg}")
+
+
+def commit_wave(W, landed):
+    """git commit of exactly the paths this wave landed (plus any left over from a
+    skipped commit) on master; never push/amend/rewrite.  Skips (and keeps the
+    paths for next time) if git is busy or HEAD is not master."""
+    if not COMMIT_FLAG.exists():
+        return
+    try:
+        prev = json.loads(COMMIT_PENDING.read_text())
+    except Exception:
+        prev = {"paths": [], "sets": [], "waves": []}
+    paths = sorted(set(prev["paths"]) | {r for s in landed for r, *_ in s["changes"]})
+    sets = prev["sets"] + [f"{s['track']}/{s['id']}: {(s.get('desc') or '').splitlines()[0][:150] if s.get('desc') else ''}"
+                           for s in landed]
+    waves = prev["waves"] + [W.id]
+    pol = ROOT / "tools/wave/policy"
+    try:
+        pol.mkdir(parents=True, exist_ok=True)
+        for f in ("known-owner.txt", "xfail-approvals.txt"):
+            if (STATE / f).exists():
+                shutil.copyfile(STATE / f, pol / f)
+                paths.append(f"tools/wave/policy/{f}")
+    except OSError:
+        pass
+
+    def keep(why):
+        tmp = COMMIT_PENDING.with_suffix(f".{os.getpid()}")
+        tmp.write_text(json.dumps(dict(paths=paths, sets=sets, waves=waves), indent=1))
+        os.replace(tmp, COMMIT_PENDING)
+        W.note(f"wave commit SKIPPED ({why}); {len(paths)} path(s) kept for the next wave's commit")
+
+    git = ["git", "-C", str(ROOT)]
+    if (ROOT / ".git/index.lock").exists():
+        return keep("git index busy")
+    br = subprocess.run(git + ["symbolic-ref", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+    if br != "master":
+        return keep(f"HEAD is {br or 'detached'}, not master")
+    msg = (f"wave {' + '.join(waves)}\n\n" + "\n".join(sets) + f"\n\n{CO_AUTHOR}\n")
+    r = subprocess.run(git + ["add", "-A", "--", *paths], capture_output=True, text=True)
+    if r.returncode != 0:
+        return keep(f"git add failed: {r.stderr.strip()[:200]}")
+    staged = subprocess.run(git + ["diff", "--cached", "--name-only", "--", *paths], capture_output=True, text=True).stdout.split()
+    if not staged:
+        COMMIT_PENDING.unlink(missing_ok=True)
+        W.note("wave commit: nothing to commit (landed files already committed)")
+        return
+    r = subprocess.run(git + ["commit", "-q", "-m", msg, "--", *staged], capture_output=True, text=True)
+    if r.returncode != 0:
+        return keep(f"git commit failed: {r.stderr.strip()[:200]}")
+    COMMIT_PENDING.unlink(missing_ok=True)
+    h = subprocess.run(git + ["rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+    W.note(f"committed wave {' + '.join(waves)} as {h} ({len(staged)} file(s))")
+
+
+def finish(W, rep, S_id, new_id, subs):
+    if new_id and rep["landed"]:
+        try:
+            register_landed_claims(W.id, rep["landed"])
+        except Exception as e:
+            W.note(f"could not register landed claims: {e}")
+        try:
+            publish_models(W, rep["landed"])
+        except Exception as e:
+            W.note(f"model republish failed: {e}")
+        try:
+            commit_wave(W, rep["landed"])
+        except Exception as e:
+            W.note(f"wave commit failed: {e}")
+    # dequeue: landed and rejected sets leave the queue unless resubmitted meanwhile
+    done = [s for s in rep["landed"]] + [s for s, _ in rep["rejected"]] + [s for s, *_ in rep["conflicts"]]
+    for s in done:
+        p = STATE / "pending" / s["track"]
+        if p.is_symlink() and Path(os.readlink(p)).name == s["id"]:
+            p.unlink()
+    secs = time.time() - W.t0
+    L = [f"wave {W.id}   {time.strftime('%F %T')}   {secs / 60:.1f} min   baseline {S_id} -> {new_id or S_id}",
+         f"tier {W.tier}; candidate trees and logs: {W.dir}", ""]
+    L.append("sets:")
+    for s in subs:
+        L.append(f"  {s['track']:14} {s['id']}  {len(s['changes'])} file(s)  base {s['base']}  "
+                 f"tests {len(s['tests'])}  {'URGENT ' if s.get('urgent') else ''}{('after ' + ','.join(s['after']) + ' ') if s.get('after') else ''}{s['desc']}")
+    L.append("")
+    for s in rep["landed"]:
+        L.append(f"LANDED    {s['track']}/{s['id']}")
+    for s in rep.get("would_land", []):
+        L.append(f"WOULD LAND (--no-land)  {s['track']}/{s['id']}")
+    for s in rep["requeued"]:
+        L.append(f"REQUEUED  {s['track']}/{s['id']}  (shared tree moved under the wave: {' '.join(rep.get('moved', [])[:6])})")
+    for s, why in rep.get("deferred", []):
+        L.append(f"DEFERRED  {s['track']}/{s['id']}  stays queued for the next wave: {why}")
+    for s, why in rep["rejected"]:
+        L.append(f"REJECTED  {s['track']}/{s['id']}  culprit: {why}")
+    for s, lines, cd in rep["conflicts"]:
+        L.append(f"REJECTED  {s['track']}/{s['id']}  conflict (applied after earlier sets): {'; '.join(lines)}  [{cd}]")
+    if rep["failing"]:
+        L += ["", "failing gate items (full candidate):"]
+        L += [f"  {f:34} {lg}" for f, lg in rep["failing"]]
+    if getattr(W, "xfails", None):
+        L += ["", "expected-fail claims (approved; never block):"]
+        L += [f"  {k:20} {st:40} reason: {r}  [{lg}]" for k, (st, r, lg) in sorted(W.xfails.items())]
+    if rep["preexisting"]:
+        L += ["", "pre-existing failures (also fail on the baseline; did not block): " + " ".join(rep["preexisting"])]
+    L += ["", "timeline:"] + ["  " + e for e in W.events]
+    if new_id:
+        L += ["", f"NEW BASELINE {new_id}: every track runs `tools/wave/w rebase <overlay>`"]
+    (W.dir / "report.txt").write_text("\n".join(L) + "\n")
+    inbox = STATE / "inbox"
+    inbox.mkdir(exist_ok=True)
+    for s in subs:
+        st = ("landed" if s in rep["landed"] else "rejected" if s in [x for x, _ in rep["rejected"]]
+              or s in [x for x, *_ in rep["conflicts"]] else "requeued" if s in rep["requeued"]
+              else "deferred" if s in [x for x, _ in rep.get("deferred", [])] else "queued")
+        with open(inbox / f"{s['track']}.log", "a") as f:
+            f.write(f"{time.strftime('%F %T')} wave {W.id}: {s['id']} {st}; baseline {new_id or S_id}; "
+                    f"report {W.dir}/report.txt\n")
+    (STATE / "last-wave").write_text(W.id + "\n")
+    print("\n".join(L))
+    return 0 if (rep["landed"] or not rep["failing"]) and not rep["requeued"] else 1
+
+
+# ------------------------------------------------------------------ rebase / status / daemon
+def overlay_base(ov, explicit=None):
+    """(baseline id, how): --base, else .wave/base, else the base of the last
+    set submitted from this overlay; None if none of them."""
+    if explicit:
+        return explicit, "--base"
+    bf = ov / ".wave/base"
+    if bf.is_file():
+        return bf.read_text().split()[0], ".wave/base"
+    best = None
+    for m in (STATE / "subs").glob("*/*/meta.json"):
+        try:
+            j = json.loads(m.read_text())
+        except Exception:
+            continue
+        if j.get("overlay") == str(ov) and (best is None or j.get("submitted_ns", 0) > best.get("submitted_ns", 0)):
+            best = j
+    if best:
+        return best["base"], f"base of the last set submitted from it ({best['track']}/{best['id']})"
+    return None, None
+
+
+def cmd_rebase(args):
+    """w rebase OVERLAY [--base BASELINE_ID]: 3-way merge the current baseline
+    into the overlay's files (base: --base, .wave/base, or the last set
+    submitted from this overlay); writes .wave/base."""
+    explicit = args[args.index("--base") + 1] if "--base" in args else None
+    args = [a for i, a in enumerate(args) if a != "--base" and (i == 0 or args[i - 1] != "--base")]
+    if not args:
+        sys.exit("usage: w rebase OVERLAY [--base BASELINE_ID]")
+    ov = Path(args[0]).resolve()
+    old, how = overlay_base(ov, explicit)
+    if old is None:
+        cands = []
+        files = {rel: sha_file(p) for rel, p in overlay_files(ov).items() if in_scope(rel)}
+        for bj in (STATE / "baselines").glob("*.json"):
+            try:
+                B = load_baseline(bj.stem)
+            except Exception:
+                continue
+            cands.append((sum(1 for r, s_ in files.items() if (B.get(r) or [None])[0] == s_), bj.stat().st_mtime, bj.stem))
+        cands.sort(reverse=True)
+        sys.exit(f"rebase: {ov} has no .wave/base and no set was submitted from it; say which baseline its "
+                 "files were copied from: w rebase OVERLAY --base ID\n  best matches (files identical, id): "
+                 + ", ".join(f"{n} {i}" for n, _, i in cands[:3]))
+    if not (STATE / "baselines" / f"{old}.json").exists():
+        sys.exit(f"rebase: unknown baseline {old} ({how})")
+    print(f"{ov}: old base {old} from {how}")
+    (ov / ".wave").mkdir(exist_ok=True)
+    if compiler_flipped():          # an old-layout overlay: move its compiler files, compare to the remapped base
+        for rel0, p0 in sorted(overlay_files(ov).items()):
+            rel = map_compiler(rel0)
+            if rel != rel0:
+                (ov / rel).parent.mkdir(parents=True, exist_ok=True)
+                os.replace(p0, ov / rel)
+                print(f"  moved {rel0} -> {rel}")
+        old = remap_baseline(old)
+    new = current_baseline()
+    if old == new:
+        print(f"{ov}: already at baseline {new}")
+        return 0
+    O, N = load_baseline(old), load_baseline(new)
+    conflicts, updated, tmpd = [], 0, STATE / "tmp"
+    for rel, p in sorted(overlay_files(ov).items()):
+        if not in_scope(rel):
+            continue
+        mine, o, n = sha_file(p), O.get(rel, [None])[0], N.get(rel, [None])[0]
+        if mine == n or o == n:
+            continue                      # nothing new upstream, or already equal
+        if mine == o:                     # untouched copy: take the new baseline's version
+            if n is None:
+                p.unlink()
+            else:
+                shutil.copyfile(blob(*N[rel]), p)
+            updated += 1
+            continue
+        put_blob(p, mine, os.access(p, os.X_OK))
+        if n is None:
+            conflicts.append(f"{rel}: deleted upstream, changed in the overlay")
+            continue
+        merged, text = merge3(rel, n, o, mine, tmpd)
+        p.write_bytes(text)
+        updated += 1
+        if merged is None:
+            conflicts.append(f"{rel}: conflict markers written")
+    (ov / ".wave/base").write_text(new + "\n")
+    print(f"{ov}: rebased {old} -> {new}; {updated} file(s) updated" + "".join(f"\n  CONFLICT {c}" for c in conflicts))
+    return 1 if conflicts else 0
+
+
+def cmd_status(args):
+    print(f"shared tree {ROOT}\nbaseline    {(STATE / 'baseline').read_text().strip() if (STATE / 'baseline').exists() else '-'}")
+    cw = STATE / "current-wave"
+    if cw.exists():
+        wid = cw.read_text().strip()
+        pf = STATE / "waves" / wid / "progress.txt"
+        print(f"RUNNING wave {wid}:\n  " + "\n  ".join((pf.read_text() if pf.exists() else "").splitlines()[-6:]))
+    subs = pending()
+    print(f"queue ({len(subs)}):")
+    for s in subs:
+        print(f"  {s['track']:14} {s['id']}  {len(s['changes'])} file(s)  base {s['base']}  tests {len(s['tests'])}  {s['desc']}")
+    pf = STATE / "preflight.txt"
+    if pf.exists():
+        print(pf.read_text().rstrip())
+    lw = STATE / "last-wave"
+    if lw.exists():
+        r = STATE / "waves" / lw.read_text().strip() / "report.txt"
+        print(f"last wave: {r}")
+        if r.exists():
+            print("  " + "\n  ".join(l for l in r.read_text().splitlines() if l.startswith(("wave ", "LANDED", "REJECTED", "REQUEUED", "WOULD"))))
+
+
+_edit_lock = None
+
+
+def take_edit_lock(wait=600):
+    """Exclusive STATE/edit.lock for a wave's lifetime (released at process exit).
+    Guarded edits (w guard) hold it shared: a wave waits up to `wait` s for them
+    to finish, and a guarded edit waits for the wave."""
+    f = open(STATE / "edit.lock", "a+")
+    t0 = time.time()
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except BlockingIOError:
+            if time.time() - t0 > wait:
+                log("edit.lock: guarded edits still running after 600 s; starting anyway")
+                return f
+            time.sleep(2)
+
+
+def cmd_guard(args):
+    """w guard [--nowait] [--path P]... -- CMD   run CMD that edits the shared tree.
+    If any --path (default: every path-like CMD argument) is in wave scope, CMD
+    runs under the shared edit lock: it waits for a running wave to finish (or
+    with --nowait refuses, exit 3), and no wave starts while CMD runs.
+    Everyone editing in-scope files of the shared tree directly (R included) uses it."""
+    nowait, paths = False, []
+    while args and args[0] != "--":
+        a = args.pop(0)
+        if a == "--nowait":
+            nowait = True
+        elif a == "--path":
+            paths.append(args.pop(0))
+        else:
+            sys.exit(f"guard: unknown option {a}")
+    cmd = args[1:]
+    if not cmd:
+        sys.exit("usage: w guard [--nowait] [--path P]... -- CMD...")
+    cands = paths or [a for a in cmd[1:] if "/" in a or Path(a).exists()]
+    hit = []
+    for a in cands:
+        try:
+            rel = Path(os.path.abspath(a)).relative_to(ROOT)
+        except ValueError:
+            continue
+        if rel.parts and scope_top(rel.parts[0]) and not str(rel).startswith("tools/wave"):
+            hit.append(str(rel))
+    if not hit:
+        return subprocess.run(cmd).returncode
+    f = open(STATE / "edit.lock", "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        cw = STATE / "current-wave"
+        wid = cw.read_text().strip() if cw.exists() else "?"
+        if nowait:
+            print(f"guard: wave {wid} is running; refusing in-scope edit of {' '.join(hit)} "
+                  f"(stage it as a set, or rerun without --nowait to wait)", file=sys.stderr)
+            return 3
+        print(f"guard: wave {wid} is running; waiting to edit {' '.join(hit)}", file=sys.stderr)
+        fcntl.flock(f, fcntl.LOCK_SH)
+    return subprocess.run(cmd).returncode
+
+
+SHVAR = re.compile(r"^\s*(?:export\s+|readonly\s+|declare\s+-\w+\s+)?([A-Z][A-Z0-9_]{2,})=", re.M)
+
+
+def removed_consumers(S, cand, sets_files):
+    """Things a set removes that other files of the candidate still consume:
+    deleted/moved paths still named elsewhere, and shell variables/arrays a set
+    stops defining in a file that another file both names and uses the
+    variable of (e.g. scraping OS_FILES=( out of a script).  -> [(track, what, consumer, consumer_owner)]"""
+    def text(man, rel):
+        try:
+            b = read_blob(man[rel][0])
+        except (KeyError, FileNotFoundError):
+            return None
+        return None if b"\0" in b[:4096] else b.decode("utf-8", "replace")
+    owner = {}
+    for tr, fs in sets_files:
+        for f in fs:
+            owner.setdefault(f, tr)
+    texts = {r: text(cand, r) for r in cand if not r.endswith((".png", ".bin", ".so", ".dll", ".img", ".zst", ".gz"))}
+    texts = {r: t for r, t in texts.items() if t is not None and len(t) < 2_000_000
+             and not r.endswith((".md", ".rst"))}     # docs are not consumers (lists like os/files.txt are)
+    out = []
+    for tr, fs in sets_files:
+        # the set's replacements (files it adds, e.g. os/files.txt, scripts/os_files.sh): a consumer that
+        # also names one of them has a guarded fallback -> INFO, not a warning
+        added = [r for r in fs if r not in S and r in cand]
+        def sev(t):
+            return "INFO" if any(a in t or (len(Path(a).name) > 6 and Path(a).name in t) for a in added) else "CONSUMER"
+        for rel in fs:
+            consumers_skip = set(fs)
+            if rel in S and rel not in cand:                     # deleted / moved away
+                pats = [rel]
+                for c, t in texts.items():
+                    if c not in consumers_skip and rel in t:
+                        out.append((tr, f"removes {rel}", c, owner.get(c, "shared tree"), sev(t)))
+                continue
+            if rel not in S or rel not in cand:
+                continue
+            old, new = text(S, rel), texts.get(rel)
+            if old is None or new is None:
+                continue
+            gone = set(SHVAR.findall(old)) - set(SHVAR.findall(new))
+            if not gone:
+                continue
+            base = Path(rel).name
+            for c, t in texts.items():
+                if c in consumers_skip or base not in t:
+                    continue
+                for v in sorted(gone):
+                    if re.search(rf"\b{v}\b", t) and not re.search(rf"^\s*(?:export\s+|local\s+)?{v}=", t, re.M):
+                        out.append((tr, f"stops defining {v} in {rel}", c, owner.get(c, "shared tree"), sev(t)))
+    return out
+
+
+def preflight(quiet=False):
+    """Compose-only dry run of the queue on the current shared tree: which sets
+    would conflict, and with which other set.  Writes STATE/preflight.txt and
+    tells conflicting tracks through inbox/<track>.log (once per set id)."""
+    subs = order_by_deps(pending())
+    if not subs:
+        return []
+    S_id, S = snapshot()
+    tmpd = STATE / "tmp-preflight"
+    try:
+        cand, ok, rej = compose(S, subs, tmpd)
+        L = [f"preflight {time.strftime('%F %T')} on shared tree {S_id}: {len(ok)} of {len(subs)} set(s) compose cleanly"]
+        out = []
+        try:
+            sf = [(o["track"], sorted(r for r in set(S) | set(compose(S, [o], tmpd)[0])
+                                      if S.get(r) != compose(S, [o], tmpd)[0].get(r))) for o in ok]
+            for tr, what, c, ow, sv in removed_consumers(S, cand, sf):
+                if sv == "INFO":
+                    L.append(f"  INFO {tr} {what}; {c} ({ow}) still names it but also uses the replacement (guarded fallback)")
+                    continue
+                L.append(f"  CONSUMER {tr} {what}, still used by {c} ({ow})")
+                for t in {tr, ow} - {"shared tree"}:
+                    seen = STATE / "inbox" / f".consumer-{t}-{abs(hash((tr, what, c))) % 10**10}"
+                    if not seen.exists():
+                        (STATE / "inbox").mkdir(exist_ok=True)
+                        with open(STATE / "inbox" / f"{t}.log", "a") as f:
+                            f.write(f"{time.strftime('%F %T')} PREFLIGHT CONSUMER: set {tr} {what}, but {c} "
+                                    f"({ow}) still uses it; coordinate (fix the consumer in the removing set, "
+                                    f"or --after it)\n")
+                        seen.touch()
+        except Exception as e:      # advisory only
+            L.append(f"  (consumer check failed: {e})")
+        for s, conf in rej:
+            files = [r for r, _, _ in conf]
+            alone = not compose(S, [s], tmpd)[2]
+            partners = []
+            if alone:
+                for o in ok:
+                    if compose(S, [o, s], tmpd)[2]:
+                        partners.append(o["track"])
+            why = (f"conflicts with {', '.join(partners) or 'the combination of earlier sets'}" if alone
+                   else "does not apply to the current shared tree (rebase: tools/wave/w rebase <overlay>)")
+            L.append(f"  CONFLICT {s['track']}/{s['id']}: {why}: {' '.join(files)}")
+            out.append((s, why, files))
+            seen = STATE / "inbox" / f".preflight-{s['track']}-{s['id']}"
+            if not seen.exists():
+                (STATE / "inbox").mkdir(exist_ok=True)
+                with open(STATE / "inbox" / f"{s['track']}.log", "a") as f:
+                    f.write(f"{time.strftime('%F %T')} PREFLIGHT: {s['id']} will be rejected as a conflict in the next "
+                            f"wave unless fixed: {why}: {' '.join(files)}\n")
+                seen.touch()
+        (STATE / "preflight.txt").write_text("\n".join(L) + "\n")
+        if not quiet:
+            print("\n".join(L))
+        return out
+    finally:
+        shutil.rmtree(tmpd, ignore_errors=True)
+
+
+def provenance(root):
+    """Which tree a test ran on: a wave/selftest candidate (.wave/tree.json:
+    baseline + applied sets) or a plain tree (shared tree / overlay copy): its
+    content id, the recorded baseline it equals or the files that differ."""
+    root = Path(root).resolve()
+    tj = root / ".wave/tree.json"
+    out = {"root": str(root), "time": time.strftime("%F %T")}
+    if tj.is_file():
+        out.update(json.loads(tj.read_text()))
+        return out
+    try:
+        base = (STATE / "baseline").read_text().split()[0]
+        bman = load_baseline(base)
+    except (OSError, ValueError, IndexError):
+        base, bman = None, {}
+    man = {}
+    for rel, pth in scope_files(root).items():
+        man[rel] = [sha_memo(pth), os.access(pth, os.X_OK)]
+    mid = manifest_id(man)
+    diff = sorted(r for r in set(man) | set(bman) if (man.get(r) or [None])[0] != (bman.get(r) or [None])[0])
+    known = (STATE / "baselines" / f"{mid}.json").exists()
+    out.update(kind="tree", manifest=mid, baseline=base,
+               state="== baseline" if mid == base else (f"recorded tree {mid}" if known else
+                                                       f"differs from baseline in {len(diff)} file(s)"),
+               differs=[f"{r} {(man.get(r) or ['(deleted)'])[0][:12]}" for r in diff[:200]])
+    if root == ROOT:
+        out["pending_not_applied"] = sorted(p.name for p in (STATE / "pending").iterdir()) \
+            if (STATE / "pending").is_dir() else []
+    return out
+
+
+def cmd_provenance(args):
+    """w provenance [DIR] [--out FILE]   record which tree DIR is (default: shared tree)"""
+    root, outf, it = ROOT, None, iter(args)
+    for a in it:
+        if a == "--out":
+            outf = next(it)
+        else:
+            root = Path(a)
+    o = provenance(root)
+    L = [f"# provenance of {o['root']} at {o['time']}", f"kind       {o['kind']}",
+         f"manifest   {o.get('manifest')}", f"baseline   {o.get('baseline')}"]
+    if o["kind"] != "tree":
+        L += [f"wave       {o.get('wave')} variant {o.get('variant')}", f"sets       {' '.join(o.get('sets') or []) or '(none)'}"]
+    else:
+        L += [f"state      {o['state']}"] + [f"differs    {d}" for d in o.get("differs", [])]
+        if "pending_not_applied" in o:
+            L.append(f"pending    {' '.join(o['pending_not_applied']) or '(none)'}  (queued, NOT in this tree)")
+    txt = "\n".join(L) + "\n"
+    if outf:
+        Path(outf).write_text(txt)
+        Path(outf).with_suffix(".json").write_text(json.dumps(o, indent=1) + "\n")
+    else:
+        sys.stdout.write(txt)
+    return 0
+
+
+def cmd_selftest(args):
+    """w selftest <track>                      claimed tests of the track's pending set
+    w selftest <track> <overlay|-> [submit options]   the same for a set before submitting
+    Runs on baseline+set (the current shared tree) in the gate's scrubbed env."""
+    if "--remote" in args:        # run the claims on the remote VM pool (b: B_REMOTE=HOST|auto)
+        i = args.index("--remote")
+        os.environ["W_REMOTE"] = args[i + 1]
+        args = args[:i] + args[i + 2:]
+    if not args:
+        sys.exit("usage: w selftest <track> [<overlay|-> [--prefix REL] [--patch F] --test CMD ...] [--remote HOST]")
+    if len(args) == 1:
+        p = STATE / "pending" / args[0]
+        if not p.is_symlink():
+            sys.exit(f"selftest: no pending set for {args[0]}")
+        meta = json.loads((p / "meta.json").read_text())
+    else:
+        meta = cmd_submit(args, enqueue=False)
+    if not meta.get("tests"):
+        sys.exit("selftest: the set claims no tests (--test CMD)")
+    S_id, S = snapshot()
+    W = Wave(f"selftest-{meta['track']}-{time.strftime('%m%d-%H%M%S')}", "quick", 3)
+    W.base_id = S_id
+    man, ok, rej = compose(S, dep_chain(meta["track"], meta.get("after")) + [meta], W.dir / "tmp")
+    if rej:
+        sys.exit(f"selftest: does not compose on the current shared tree: "
+                 + "; ".join(f"{x['track']}: {' '.join(r for r, _, _ in c)}" for x, c in rej))
+    try:
+        res = W.variant("selftest", man, [meta], [f"claim:{meta['track']}:{n}" for n in range(len(meta["tests"]))])
+    finally:
+        shutil.rmtree(W.dir / "selftest" / "tree", ignore_errors=True)
+        shutil.rmtree(W.dir / "tmp", ignore_errors=True)
+    bad = 0
+    bf = W.dir / "selftest" / "build-failed.txt"
+    if bf.exists():
+        bar = "!" * 78
+        print(f"{bar}\n!! {bf.read_text().splitlines()[0]}\n{bar}")
+        bad += 1
+    for k, (ok_, lg) in sorted(res.items()):
+        print(f"{'PASS' if ok_ else 'FAIL'}  {k}  {meta['tests'][int(k.split(':')[2])][:100]}  log {lg}")
+        bad += not ok_
+    return 1 if bad else 0
+
+
+def cmd_reland(args):
+    """w reland <wave-id>: land a wave's REQUEUED (gate-passed, landing aborted
+    because the shared tree moved) sets now, 3-way merging moved files."""
+    wid = args[0]
+    rpt = (STATE / "waves" / wid / "report.txt").read_text()
+    S_id = re.search(r"baseline (\S+) ->", rpt).group(1)
+    ids = re.findall(r"^REQUEUED\s+(\S+)/(\S+)", rpt, re.M)
+    pend = {(m["track"], m["id"]): m for m in pending()}
+    sets = [pend[k] for k in ids if k in pend]
+    gone = [f"{t}/{i}" for t, i in ids if (t, i) not in pend]
+    if gone:
+        print(f"not pending any more (resubmitted or withdrawn), skipped: {' '.join(gone)}")
+    if not sets:
+        sys.exit("nothing to reland")
+    lf = open(STATE / "wave.lock", "a+")
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    global _edit_lock
+    _edit_lock = take_edit_lock()
+    W = Wave(f"{wid}-reland", "reland", 1)
+    S = load_baseline(S_id)
+    rep = {"landed": [], "rejected": [], "conflicts": [], "failing": [], "preexisting": [], "requeued": [],
+           "deferred": []}
+    W.note(f"reland of wave {wid}: {', '.join(s['track'] for s in sets)} onto the current shared tree (gate baseline {S_id})")
+    new_id = land_into_tree(W, S_id, S, sets, W.dir / "tmp", rep, remerge=True)
+    return finish(W, rep, S_id, new_id, sets)
+
+
+def cmd_hold(args):
+    """w hold [REASON]: the daemon starts no new wave (a running one finishes)."""
+    (STATE / "hold").write_text(f"{time.strftime('%F %T')} {' '.join(args) or 'held'}\n")
+    cw = STATE / "current-wave"
+    print(f"held: no new wave will start" + (f"; wave {cw.read_text().strip()} is still running" if cw.exists() else "; no wave running"))
+
+
+def cmd_resume(args):
+    (STATE / "hold").unlink(missing_ok=True)
+    print("resumed: the daemon starts waves again")
+
+
+def cmd_preflight(args):
+    preflight()
+
+
+def cmd_daemon(args):
+    """w daemon [--tier full] [--start HH:MM] [--min-gap SEC] [--interval SEC]:
+    run a wave whenever the queue is non-empty, not before --start, and at most
+    one per --min-gap (default 3600 s) unless a pending set is --urgent."""
+    def opt(k, d):
+        return args[args.index(k) + 1] if k in args else d
+    iv, tier, gap = int(opt("--interval", 60)), opt("--tier", "full"), int(opt("--min-gap", 3600))
+    start = opt("--start", None)
+    t_start = 0.0
+    if start:
+        hh, mm = map(int, start.split(":"))
+        lt = time.localtime()
+        t_start = time.mktime(lt[:3] + (hh, mm, 0) + lt[6:])
+    last = 0.0
+    seen_q = None
+    while True:
+        p = pending()
+        q = tuple(sorted((m["track"], m["id"]) for m in p))
+        if q and q != seen_q and not (STATE / "current-wave").exists():
+            seen_q = q
+            try:
+                preflight(quiet=True)       # early conflict warnings on every queue change
+            except Exception as e:
+                print(f"preflight failed: {e}", flush=True)
+        now = time.time()
+        due = p and now >= t_start and (now - last >= gap or any(m.get("urgent") for m in p))
+        if (STATE / "hold").exists():      # `w hold [REASON]` / `w resume`: no new wave starts
+            due = False
+        if due and not (STATE / "current-wave").exists():
+            last = now
+            subprocess.run([sys.executable, "-I", os.path.realpath(__file__), "run", "--tier", tier])
+            lw = STATE / "last-wave"
+            with open(STATE / "daemon.log", "a") as f:
+                f.write(f"{time.strftime('%F %T')} wave done ({time.time() - now:.0f}s): "
+                        f"{lw.read_text().strip() if lw.exists() else '?'}\n")
+            continue
+        time.sleep(iv)
+
+
+def main():
+    STATE.mkdir(parents=True, exist_ok=True)
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd, args = sys.argv[1], sys.argv[2:]
+    if cmd == "run":
+        tier = args[args.index("--tier") + 1] if "--tier" in args else "full"
+        return run_wave(tier, land="--no-land" not in args)
+    fn = dict(checkout=cmd_checkout, submit=cmd_submit, withdraw=cmd_withdraw, diff=cmd_diff, rebase=cmd_rebase,
+              status=cmd_status, daemon=cmd_daemon, preflight=cmd_preflight, hold=cmd_hold, resume=cmd_resume, remap=cmd_remap,
+              selftest=cmd_selftest, provenance=cmd_provenance, guard=cmd_guard, reland=cmd_reland).get(cmd)
+    if not fn:
+        sys.exit(f"unknown command {cmd}\n{__doc__}")
+    return fn(args) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

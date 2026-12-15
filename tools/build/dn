@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# dn: dotnet through a host-wide build slot (tools/build/b slot).
+#   tools/build/dn build X.fsproj ...   ==  b slot -- dotnet build X.fsproj ...
+# Waits for one of the shared build slots (see `b status`); nested use inside
+# a b build / b slot runs dotnet directly.  Without b: plain dotnet.
+B="$(dirname "$(realpath "${BASH_SOURCE[0]}")")/b"
+if [[ -x "$B" ]]; then exec "$B" slot --tag "dotnet $*" -- dotnet "$@"; fi
+exec dotnet "$@"

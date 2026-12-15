@@ -1,0 +1,2811 @@
+#!/usr/bin/env -S python3 -I
+"""b: content-addressed, single-flight build service for fsc + fakegpu.
+
+    tools/build/b path  COMP [--files F...]   build if needed, print the artifact path
+    tools/build/b build COMP...               build, print "comp key path" per comp
+    tools/build/b key   COMP                  print the input key (no build)
+    tools/build/b warm  [COMP...]             build in the background (default: all)
+    tools/build/b run   CMD [ARGS...]         pinned run (see README); B_REMOTE=mdai|auto runs it on the remote pool
+    tools/build/b remote status|clean [HOST]  remote VM pool: what is there now / remove everything of ours
+    tools/build/b publish so|qemu             build from source, swap the legacy path atomically
+    tools/build/b status [--vm]               VM slot holders/queue, what is built / building
+    tools/build/b slot [--tag T] -- CMD...    run any build command holding a host-wide build slot
+                                              (= b exec --build -- CMD; tools/build/dn = dotnet via a slot)
+    tools/build/b vm hold [--pid P] [--weight N] [--max S] [--tag T]   wait for VM slot(s), hold until P exits
+    tools/build/b vm release [--pid P]        drop P's held slots early
+    tools/build/b vm [--weight N] -- CMD...   wait for VM slot(s), exec CMD holding them
+    tools/build/b gc [--keep N] [--dry-run] [--runs-older-than DAYS] [--drop-work] [--prune]
+    tools/build/b slim DIR [--pass|--fail|--auto] [--dry-run]   run-dir retention
+    tools/build/b prune [--older-than HOURS] [--trim] [--dry-run]   slim old PASS runs in fake*/runs;
+                                              --trim: also drop bulk (images, dumps, traces, non-golden PNGs) of ANY old run
+
+Components: fsc so qemu efi coretests regscheck, and native:<dir> for any
+NativeAOT shared-library project (e.g. native:fakenic/Native).  See tools/build/README.md.
+"""
+import concurrent.futures
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(os.path.realpath(__file__)).parent
+ROOT = Path(os.environ.get("B_ROOT") or HERE.parent.parent).resolve()
+STORE = Path(os.environ.get("B_STORE") or ROOT / ".cache" / "b").resolve()   # real path: B_ROOT trees are temporary
+NPROC = os.cpu_count() or 4
+# 18 cores / 31 GiB here: 3 concurrent builds (a NativeAOT link or a QEMU
+# -j9 is ~3-5 GiB), leaving most cores to the agents' TCG QEMU runs.
+SLOTS = int(os.environ.get("B_SLOTS") or max(1, min(3, NPROC // 6)))
+JOBS = int(os.environ.get("B_JOBS") or max(1, NPROC // 2))
+KEEP = int(os.environ.get("B_KEEP") or 3)
+REF_AGE = 24 * 3600            # a pin keeps its builds alive this long
+RC_SETUP = 97                  # `b run` could not set up (callers fall back)
+RC_DISK = 98                   # `b run` refused: disk too full (callers must not fall back)
+
+LEGACY = {
+    "fsc": ROOT / "bin/Debug/net10.0",
+    "so": ROOT / "fakegpu/Native/bin/Release/net10.0/linux-x64/publish/libfakegpu_model.so",
+    "qemu": ROOT / "fakegpu/qemu/prefix",
+}
+OVERLAY = {  # shadow-root path -> what the pin puts there (dir or file)
+    "fsc": "bin/Debug/net10.0",
+    "so": "fakegpu/Native/bin/Release/net10.0/linux-x64/publish",
+    "qemu": "fakegpu/qemu/prefix",
+}
+
+
+def log(msg):
+    print(f"[b {time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+class BuildError(Exception):
+    pass
+
+
+# ------------------------------------------------------------------ hashing
+def sha_file(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+_memo = None
+_memo_lock = threading.Lock()
+
+
+def sha_file_memo(p):
+    """sha256 with a (path, size, mtime, inode) memo: big trees rehash fast."""
+    global _memo
+    with _memo_lock:
+        if _memo is None:
+            try:
+                _memo = json.loads((STORE / "memo.json").read_text())
+            except Exception:
+                _memo = {}
+        st = os.stat(p)
+        k = f"{p}|{st.st_size}|{st.st_mtime_ns}|{st.st_ino}"
+        v = _memo.get(k)
+    if v is None:
+        v = sha_file(p)
+        with _memo_lock:
+            _memo[k] = v
+    return v
+
+
+def save_memo():
+    with _memo_lock:
+        if not _memo:
+            return
+        data = json.dumps(_memo)
+    tmp = STORE / f".memo.{os.getpid()}.{threading.get_ident()}"
+    try:  # only a cache: never fail a build over it
+        tmp.write_text(data)
+        os.replace(tmp, STORE / "memo.json")
+    except OSError:
+        tmp.unlink(missing_ok=True)
+
+
+def key_of(comp, base, rels, extra):
+    h = hashlib.sha256(f"b2|{comp}|{extra}\n".encode())
+    manifest = {}
+    for rel in sorted(rels):
+        s = sha_file(base / rel)
+        manifest[rel] = s
+        h.update(f"{rel}\0{s}\n".encode())
+    return h.hexdigest()[:20], manifest
+
+
+def walk(rel_dir, skip=(), exts=None):
+    """Files under ROOT/rel_dir (relative to ROOT), skipping build dirs."""
+    out = []
+    base = ROOT / rel_dir
+    for dp, dns, fns in os.walk(base):
+        rd = Path(dp).relative_to(ROOT)
+        dns[:] = [d for d in dns if d not in ("bin", "obj", "out", "__pycache__", ".vs")
+                  and str(rd / d) not in skip]
+        for fn in fns:
+            if exts and not fn.endswith(exts):
+                continue
+            out.append(str(rd / fn))
+    return out
+
+
+_tool_cache = {}
+
+
+def tool_version(cmd):
+    if cmd not in _tool_cache:
+        try:
+            _tool_cache[cmd] = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                                              timeout=60).stdout.strip().splitlines()[0]
+        except Exception:
+            _tool_cache[cmd] = "?"
+    return _tool_cache[cmd]
+
+
+def dotnet_tc():
+    return f"dotnet={tool_version('dotnet --version')} arch={os.uname().machine}"
+
+
+# ------------------------------------------------------------------ components
+def fsc_inputs(ctx):
+    proj = (ROOT / "fsc.fsproj").read_text()
+    return ["fsc.fsproj"] + re.findall(r'<Compile Include="([^"]+)"', proj)
+
+
+def os_files_from(path):
+    """OS source list in compile order. os/files.txt (the single source of
+    truth): one path per line, '#' comments. A script with a literal
+    OS_FILES=( ... ) array (the pre-files.txt layout) is still accepted."""
+    path = Path(path)
+    text = path.read_text()
+    if path.suffix == ".txt":
+        files = [w for line in text.splitlines() for w in line.split("#", 1)[0].split()]
+        if not files:
+            raise BuildError(f"empty OS file list {path}")
+        return files
+    m = re.search(r"^OS_FILES=\((.*?)^\)", text, re.S | re.M)
+    if not m:
+        raise BuildError(f"no OS_FILES=( ... ) in {path}")
+    return m.group(1).split()
+
+
+def os_list_path(root):
+    """os/files.txt when the tree has it, else the legacy script array."""
+    p = Path(root) / "os/files.txt"
+    return p if p.exists() else Path(root) / "scripts/run_fake_gpu_vfio_user.sh"
+
+
+def efi_files(ctx):
+    # The efi key (efi_extra) carries this list in order; key_of hashes every listed file.
+    return ctx.get("files") or os_files_from(ctx.get("files_from") or os_list_path(ROOT))
+
+
+def efi_extra(ctx):
+    fsc = ctx["fsc"]  # (key, path)
+    env = " ".join(f"{k}={v}" for k, v in sorted(os.environ.items()) if k.startswith("FSC_"))
+    return f"fsc={fsc[0]} files={' '.join(efi_files(ctx))} env[{env}] recipe={EFI_FIXED}"
+
+
+def qemu_inputs(ctx):
+    q = "fakegpu/qemu"
+    ins = [f"{q}/qemu-version.sh", f"{q}/build.sh"]
+    for sub in ("patches", "device", "abi", "stub"):
+        ins += walk(f"{q}/{sub}")
+    if (ROOT / "fakegpu/Native/fakegpu_model.h").exists():
+        ins.append("fakegpu/Native/fakegpu_model.h")
+    return ins
+
+
+def qemu_base_extra():
+    return f"gcc={tool_version('gcc --version')} recipe=build.sh"
+
+
+# ---- generic NativeAOT projects: component "native:<dir>", e.g. native:fakenic/Native
+NATIVE_EXTS = (".fs", ".fsi", ".fsproj", ".h", ".c", ".props", ".targets")
+
+
+def is_native(comp):
+    return comp.startswith("native:")
+
+
+def cname(comp):
+    """Directory/lock-safe component name (idempotent)."""
+    return comp.replace("native:", "native-").replace("/", "-")
+
+
+def native_rel(comp):
+    return comp.split(":", 1)[1].strip("/")
+
+
+def native_proj(rel):
+    ps = sorted((ROOT / rel).glob("*.fsproj"))
+    if not ps:
+        raise BuildError(f"no .fsproj in {rel}")
+    return ps[0]
+
+
+def fsproj_refs(proj):
+    text = proj.read_text()
+    props = dict(re.findall(r"<(\w+)(?:\s[^>]*)?>([^<]+)</\1>", text))
+    out = []
+    for inc in re.findall(r'<ProjectReference\s+Include="([^"]+)"', text):
+        inc = re.sub(r"\$\((\w+)\)", lambda m: props.get(m.group(1), ""), inc)
+        if inc:
+            out.append(Path(os.path.normpath(proj.parent / inc)))
+    return out
+
+
+def rel_of(path):
+    """Path relative to ROOT; may start with ../ for a sibling of the repo."""
+    r = os.path.relpath(os.path.normpath(path), ROOT)
+    if r.startswith("../../"):
+        raise BuildError(f"{path}: more than one level outside the repo; not supported")
+    return r
+
+
+def proj_closure(proj):
+    """Inputs of an F# project: its dir (minus build output and sub-projects),
+    every explicit Include item, and the same for each ProjectReference,
+    followed transitively, also outside the repo (e.g. ../gpu/src/Intel)."""
+    files, seen, stack = set(), set(), [Path(os.path.normpath(proj))]
+    while stack:
+        p = stack.pop()
+        d = p.parent
+        if d in seen:
+            continue
+        if not p.exists():
+            raise BuildError(f"project reference {p} does not exist")
+        seen.add(d)
+        for dp, dns, fns in os.walk(d):
+            dpp = Path(dp)
+            if dpp != d and any(f.endswith(".fsproj") for f in fns):
+                dns[:] = []          # a sub-project (Tests/, Replay/): not part of this one
+                continue
+            dns[:] = [x for x in dns if x not in ("bin", "obj", "out", "__pycache__", ".vs", "test")]
+            files.update(rel_of(dpp / f) for f in fns if f.endswith(NATIVE_EXTS))
+        text = p.read_text()
+        for inc in re.findall(r'<(?:Compile|None|Content|EmbeddedResource)\s+(?:Include|Update)="([^"]+)"', text):
+            f = Path(os.path.normpath(d / inc))
+            if "*" not in inc and f.is_file():
+                files.add(rel_of(f))
+        if re.search(r'Include="/', text):
+            log(f"warning: {p.name} has an absolute path; use a relative one so the snapshot build is isolated")
+        stack += fsproj_refs(p)
+    return sorted(files)
+
+
+def native_inputs(comp):
+    return proj_closure(native_proj(native_rel(comp)))
+
+
+def native_asm(comp):
+    proj = native_proj(native_rel(comp))
+    m = re.search(r"<AssemblyName>([^<]+)</AssemblyName>", proj.read_text())
+    return m.group(1) if m else proj.stem
+
+
+def native_legacy_candidates(comp):
+    rel, so = native_rel(comp), native_asm(comp) + ".so"
+    return [f"{rel}/bin/Release/net10.0/linux-x64/publish/{so}", f"{rel}/out/{so}"]
+
+
+def native_discover():
+    """NativeAOT shared-library projects other than the GPU model ("so")."""
+    out = []
+    for proj in sorted(ROOT.glob("fake*/Native*/*.fsproj")):   # Native, NativeEc, ...
+        t = proj.read_text()
+        if "<PublishAot>true" in t and "<NativeLib>Shared" in t and proj.parent != ROOT / "fakegpu/Native":
+            out.append("native:" + str(proj.parent.relative_to(ROOT)))
+    return out
+
+
+def recipe_native(ctx, stage, logf):
+    comp = ctx["comp"]
+    proj = native_proj(native_rel(comp))
+    run_logged(["dotnet", "publish", stage / "src" / proj.relative_to(ROOT), "-c", "Release", "-r", "linux-x64",
+                "-o", stage / "pub", "-nologo", "-v", "q", "-nodeReuse:false"], logf, env=build_env(stage))
+    so = native_asm(comp) + ".so"
+    for n in (so, so + ".dbg"):
+        if (stage / "pub" / n).exists():
+            shutil.move(stage / "pub" / n, stage / n)
+    rmtree_force(stage / "pub")
+    if not (stage / so).exists():
+        raise BuildError(f"dotnet publish produced no {so}")
+
+
+def spec(comp):
+    if is_native(comp):
+        return dict(inputs=lambda c: native_inputs(comp), extra=lambda c: dotnet_tc() + " cfg=Release rid=linux-x64",
+                    art=native_asm(comp) + ".so", recipe=recipe_native)
+    s = dict(COMPONENTS[comp])
+    s["recipe"] = RECIPES[comp]
+    return s
+
+
+def legacy_path(comp):
+    """The in-tree published artifact (newest candidate), or None."""
+    if is_native(comp):
+        c = [ROOT / r for r in native_legacy_candidates(comp) if (ROOT / r).exists()]
+        return max(c, key=lambda p: p.stat().st_mtime) if c else ROOT / native_legacy_candidates(comp)[0]
+    return LEGACY.get(comp)
+
+
+def igt_inputs(ctx):
+    if not (ROOT / "fakegpu/igt/build.sh").exists():
+        raise BuildError("no fakegpu/igt/build.sh")
+    return [f for f in walk("fakegpu/igt", skip=("fakegpu/igt/work",))]
+
+
+def recipe_igt(ctx, stage, logf):
+    """G1's fakegpu/igt/build.sh WORK OUT: pins IGT + .debs itself, private
+    sysroot in WORK (persistent, locked), initrd overlay into OUT."""
+    W = STORE / "work/igt"
+    W.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(W).free < 3 << 30:
+        raise BuildError("igt: under 3 GiB free on the disk; not building")
+    wfd = lock(STORE / "locks/work-igt.lock", "igt work tree")
+    try:
+        env = build_env(stage)
+        env["JOBS"] = str(JOBS)
+        run_logged(["bash", stage / "src/fakegpu/igt/build.sh", W, stage / "out"], logf,
+                   cwd=stage / "src", env=env)
+    finally:
+        unlock(wfd)
+    if not (stage / "out/MANIFEST.txt").exists():
+        raise BuildError("igt: build.sh produced no out/MANIFEST.txt")
+
+
+COMPONENTS = {
+    # name: inputs(ctx) -> [rel], extra(ctx) -> str, artifact (relative to build dir)
+    "fsc": dict(inputs=fsc_inputs, extra=lambda c: dotnet_tc() + " cfg=Release", art="out/fsc"),
+    "so": dict(inputs=lambda c: proj_closure(ROOT / "fakegpu/Native/FakeGpu.Native.fsproj"),
+               extra=lambda c: dotnet_tc() + " cfg=Release rid=linux-x64", art="libfakegpu_model.so"),
+    "coretests": dict(inputs=lambda c: proj_closure(ROOT / "fakegpu/Core/Tests/FakeGpu.Core.Tests.fsproj"),
+                      extra=lambda c: dotnet_tc() + " cfg=Release", art="out/FakeGpu.Core.Tests.dll"),
+    "regscheck": dict(inputs=lambda c: proj_closure(ROOT / "fakegpu/regs/RegsCheck/RegsCheck.fsproj"),
+                      extra=lambda c: dotnet_tc() + " cfg=Release", art="out/RegsCheck.dll"),
+    "qemu": dict(inputs=qemu_inputs, extra=lambda c: qemu_base_extra(),
+                 art="prefix/bin/qemu-system-x86_64"),
+    "efi": dict(inputs=efi_files, extra=efi_extra, art="BOOTX64.EFI"),
+    "igt": dict(inputs=igt_inputs, extra=lambda c: f"gcc={tool_version('gcc --version')} "
+                f"arch={tool_version('dpkg --print-architecture')}", art="out/MANIFEST.txt"),
+}
+ALL = ["fsc", "so", "coretests", "regscheck", "qemu", "efi"]   # + igt, native:<dir> (on demand)
+
+
+# ------------------------------------------------------------------ locking
+def lock(path, what):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        try:
+            holder = os.pread(fd, 200, 0).decode(errors="replace").strip()
+        except OSError:
+            holder = "?"
+        log(f"waiting: {what} is being built by {holder or 'another process'}")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, f"pid {os.getpid()} since {time.strftime('%H:%M:%S')}\n".encode(), 0)
+    return fd
+
+
+def unlock(fd):
+    try:
+        os.ftruncate(fd, 0)
+    except OSError:
+        pass
+    os.close(fd)
+
+
+LOAD_HIGH = float(os.environ.get("B_LOAD_HIGH") or 1.5)   # x nproc
+YIELD_MAX = int(os.environ.get("B_YIELD_MAX") or 900)
+
+
+def yield_to_vms(what):
+    """Under high load, a build waits (up to YIELD_MAX s) while VM runs are queued."""
+    t0 = time.time()
+    said = False
+    while time.time() - t0 < YIELD_MAX:
+        if os.getloadavg()[0] < LOAD_HIGH * NPROC or not vm_waiting():
+            return
+        if not said:
+            log(f"{what}: load {os.getloadavg()[0]:.0f} and VM runs queued: build yields")
+            said = True
+        time.sleep(5)
+
+
+BUILD_SLOT_DIR = Path(os.environ.get("B_BUILD_SLOT_DIR") or os.path.expanduser("~/.cache/fsc-b/buildslots"))
+
+
+def cmd_slot(args):
+    """b slot [--tag T] -- CMD...  (alias: b exec --build -- CMD...): run any build
+    command (dotnet build/test/run, fsc, make) holding one of the SLOTS host-wide
+    build slots.  Nested use (inside a b build or another b slot) is a no-op."""
+    tag = None
+    if args and args[0] == "--build":
+        args = args[1:]
+    if args[:1] == ["--tag"] and len(args) > 1:
+        tag, args = args[1], args[2:]
+    if args[:1] == ["--"]:
+        args = args[1:]
+    if not args:
+        sys.exit("usage: b slot [--tag T] -- CMD...")
+    if not os.environ.get("B_BUILD_HELD") and os.environ.get("B_SLOTS") != "0":
+        fd = acquire_slot(tag or " ".join(args)[:120])
+        os.set_inheritable(fd, True)
+        os.environ["B_BUILD_HELD"] = "1"
+    try:
+        os.execvp(args[0], args)
+    except OSError as e:
+        sys.exit(f"b slot: {args[0]}: {e}")
+
+
+def acquire_slot(what):
+    """Global job limit: SLOTS lock files; hold one while building."""
+    d = BUILD_SLOT_DIR          # host-wide: shared by every store/tree and by `b slot`
+    d.mkdir(parents=True, exist_ok=True)
+    said = False
+    prio = os.environ.get("B_VM_PRIO", "0") not in ("", "0")
+    while True:
+        for i in range(SLOTS):
+            fd = os.open(d / f"slot.{i}", os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.ftruncate(fd, 0)
+                os.pwrite(fd, f"{what} pid {os.getpid()} since {time.strftime('%H:%M:%S')}\n".encode(), 0)
+                if not prio:
+                    yield_to_vms(what)
+                return fd
+            except BlockingIOError:
+                os.close(fd)
+        if not said:
+            log(f"{what}: all {SLOTS} build slots busy, queued")
+            said = True
+        time.sleep(0.3 if prio else 1)
+
+
+# ------------------------------------------------------------------ VM run slots
+# Host-wide (not per store/root: wave candidate trees and B_STORE overrides
+# share them).  CAPACITY slot lock files; a run of weight W holds W of them
+# (one per vCPU: TCG runs one thread per vCPU).  Waiters serialise on
+# queue.lock, so a big run is not starved by a stream of small ones.
+VMDIR = Path(os.environ.get("B_VM_DIR") or os.path.expanduser("~/.cache/fsc-b/vmslots"))
+VM_DEFAULT = 8
+
+
+VM_MIN = int(os.environ.get("B_VM_MIN") or 8)
+VM_MAX = int(os.environ.get("B_VM_MAX") or 16)
+VM_TARGET = float(os.environ.get("B_VM_TARGET_LOAD") or NPROC)   # 1-min load the admission aims at
+VM_STEP = 15                    # s between admissions above VM_MIN (load average lags)
+
+
+def vm_capacity():
+    """B_VM_SLOTS env, else VMDIR/capacity (live-tunable: a number, or `auto`).
+    Default auto: always admit up to VM_MIN slots; above that up to VM_MAX
+    while the 1-min load is under VM_TARGET (one admission per VM_STEP s).
+    Returns (hard cap, auto?).  0 = limiter off."""
+    v = os.environ.get("B_VM_SLOTS")
+    if not v:
+        try:
+            v = (VMDIR / "capacity").read_text().strip()
+        except OSError:
+            v = ""
+    if not v or v == "auto":
+        return VM_MAX, True
+    try:
+        return max(0, int(v)), False
+    except ValueError:
+        return VM_MAX, True
+
+
+def proc_start(pid):
+    try:
+        s = Path(f"/proc/{pid}/stat").read_text()
+        return s[s.rindex(")") + 2:].split()[19]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def proc_ppid(pid):
+    try:
+        s = Path(f"/proc/{pid}/stat").read_text()
+        return int(s[s.rindex(")") + 2:].split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def vm_records(kind):
+    """Live holder/waiter records: list of dicts (stale ones are removed)."""
+    out = []
+    d = VMDIR / kind
+    for f in sorted(d.glob("*.json")) if d.is_dir() else []:
+        try:
+            j = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if proc_start(j["owner"]) != j.get("owner_start"):
+            f.unlink(missing_ok=True)
+            continue
+        out.append(j)
+    return out
+
+
+def vm_covered(pid):
+    """True if pid or one of its ancestors already holds VM slots (no double count)."""
+    held = {h["pid"] for h in vm_records("holders")}
+    if not held:
+        return False
+    p, n = pid, 0
+    while p > 1 and n < 64:
+        if p in held:
+            return True
+        p, n = proc_ppid(p), n + 1
+    return False
+
+
+def vm_smp(argv):
+    for i, a in enumerate(argv):
+        if a == "-smp" and i + 1 < len(argv):
+            m = re.match(r"(?:cpus=)?(\d+)", argv[i + 1])
+            if m:
+                return int(m.group(1))
+    return 1
+
+
+def vm_record(kind, rec):
+    d = VMDIR / kind
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / f"{rec['owner']}.json"
+    t = f.with_name(f.name + ".tmp")
+    t.write_text(json.dumps(rec))
+    os.replace(t, f)
+    return f
+
+
+def vm_used():
+    return sum(h["weight"] for h in vm_records("holders"))
+
+
+VM_MEM_BUDGET = int(os.environ.get("B_VM_MEM_BUDGET") or 20480)    # MiB: sum of held VMs' guest RAM
+VM_MEM_FLOOR = int(os.environ.get("B_VM_MEM_FLOOR") or 4096)      # MiB of MemAvailable left after admission
+
+
+def vm_mem_of(cmd):
+    """Guest RAM in MiB: B_VM_MEM, else -m from the command line, else 1024."""
+    v = os.environ.get("B_VM_MEM")
+    if not v:
+        for i, a in enumerate(cmd or []):
+            if a == "-m" and i + 1 < len(cmd):
+                v = a and cmd[i + 1]
+                break
+    m = re.match(r"(?:size=)?(\d+)\s*([MmGg]?)", str(v or ""))
+    if not m:
+        return 1024
+    return int(m.group(1)) * (1024 if m.group(2) in "Gg" and m.group(2) else 1)
+
+
+def mem_available():
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return 1 << 30
+
+
+VM_TRACK_CAP = int(os.environ.get("B_VM_TRACK_CAP") or 0)       # 0 = policy: 1 while a wave gate runs, else 2
+VM_TRACK_CAP_IDLE, VM_TRACK_CAP_GATE = 2, 1
+
+
+def gate_active():
+    """A wave gate is running: the wave's marker, or any gate (B_VM_PRIO) VM held or queued."""
+    if (HERE.parent.parent / ".cache/wave/current-wave").exists():
+        return True
+    return any(r.get("prio") for r in vm_records("holders") + vm_records("waiters"))
+
+
+def track_cap(gate=None):
+    if VM_TRACK_CAP > 0:
+        return VM_TRACK_CAP
+    return VM_TRACK_CAP_GATE if (gate_active() if gate is None else gate) else VM_TRACK_CAP_IDLE
+
+
+def nonprio_limit(cap, auto):
+    """While a gate runs, non-gate VMs may hold at most half the slots."""
+    return max(1, (VM_MIN if auto else cap) // 2)
+
+
+def vm_track(pid, tag):
+    """Which track a VM request belongs to: B_TRACK, else a scratchpad
+    .../trackX/ path in the tag or the caller's cwd, else the caller's cwd
+    (not the shared repo root, which every track uses)."""
+    t = os.environ.get("B_TRACK")
+    if t:
+        return t
+    cwds = []
+    for p_ in (pid, os.getppid(), os.getpid()):
+        try:
+            cwds.append(os.readlink(f"/proc/{p_}/cwd"))
+        except OSError:
+            pass
+    for txt in [tag] + cwds:
+        m = re.search(r"/scratchpad/track([A-Za-z0-9]+)(?:/|$)", txt or "") \
+            or re.search(r"/runs/track([A-Z][A-Za-z0-9]*)[-_/]", txt or "")
+        if m:
+            return m.group(1)
+    home = str(HERE.parent.parent.resolve())
+    for c in cwds:
+        if c and c != home and not c.startswith(str(STORE)) and "/.cache/b/pins/" not in c:
+            return "cwd:" + c
+    return None
+
+
+def vm_track_gate(track, prio, rec):
+    """Per-track cap (VM_TRACK_CAP held-or-waiting VMs; gate VMs exempt).  An
+    over-cap request waits here without a queue spot; returns with the track
+    lock released and our waiter record written."""
+    said = None
+    while True:
+        lf = os.open(VMDIR / f"track-{re.sub(r'[^A-Za-z0-9_.-]', '_', track)[-80:]}.lock",
+                     os.O_RDWR | os.O_CREAT, 0o644)
+        gate = gate_active()
+        tc = track_cap(gate)
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            n = sum(1 for r in vm_records("holders") + vm_records("waiters")
+                    if r.get("track") == track and not r.get("prio"))
+            if n < tc:
+                return vm_record("waiters", rec)
+        finally:
+            os.close(lf)
+        if said != tc:
+            why = "a wave gate is running (cap 1 per track until it ends)" if gate and VM_TRACK_CAP <= 0 \
+                else f"per-track cap {tc}"
+            log(f"vm slot: HELD BACK: track {track} already has {n} VM(s) held or queued; {why}; waiting locally")
+            said = tc
+        time.sleep(1)
+
+
+def vm_acquire(weight, pid, tag, mem=1024):
+    """Block until `weight` slots are held; return the slot fds (inheritable).
+    Waiters form a priority queue (B_VM_PRIO, higher first, e.g. wave gates;
+    then FIFO); only the head of the queue takes slots, so nothing is left idle.
+    The time spent here is logged; callers start their timers afterwards."""
+    cap, auto = vm_capacity()
+    weight = max(1, min(weight, cap))
+    VMDIR.mkdir(parents=True, exist_ok=True)
+    me = os.getpid()
+    try:
+        prio = int(os.environ.get("B_VM_PRIO") or 0)
+    except ValueError:
+        prio = 0
+    track = vm_track(pid, tag)
+    rec = {"owner": me, "owner_start": proc_start(me), "pid": pid, "weight": weight,
+           "tag": tag[:200], "since": time.time(), "prio": prio, "track": track, "mem": mem}
+    if track and not prio:
+        wf = vm_track_gate(track, prio, rec)
+        rec["since"] = time.time()
+        wf = vm_record("waiters", rec)
+    else:
+        wf = vm_record("waiters", rec)
+    t0 = time.time()
+    fds = []
+    said = False
+    stamp = VMDIR / "last-admit"
+    try:
+        while True:
+            cap, auto = vm_capacity()
+            ws = vm_records("waiters")
+            head = min(ws, key=lambda w: (-w.get("prio", 0), w["since"], w["owner"])) if ws else rec
+            if head["owner"] == me:
+                used = vm_used()
+                hs = vm_records("holders")
+                held_mem = sum(h.get("mem", 1024) for h in hs if h["owner"] != me)
+                mem_ok = not hs or (held_mem + mem <= VM_MEM_BUDGET and mem_available() - mem >= VM_MEM_FLOOR)
+                ok = used + weight <= VM_MIN
+                if not ok and auto and used + weight <= cap:
+                    try:
+                        last = stamp.stat().st_mtime
+                    except OSError:
+                        last = 0
+                    ok = os.getloadavg()[0] < VM_TARGET and time.time() - last >= VM_STEP
+                elif not ok and not auto:
+                    ok = used + weight <= cap
+                if ok and not prio and gate_active():
+                    lim = nonprio_limit(cap, auto)
+                    np_used = sum(h.get("weight", 1) for h in hs if not h.get("prio") and h["owner"] != me)
+                    if np_used + weight > lim:
+                        ok = False
+                        if said != "gate":
+                            log(f"vm slot: HELD BACK: a wave gate is running; non-gate VMs are limited to {lim} "
+                                f"slot(s) ({np_used} in use), the rest is reserved for the gate")
+                            said = "gate"
+                if ok and not mem_ok:
+                    ok = False
+                    if not said:
+                        log(f"vm slot: memory: held {held_mem} MiB + {mem} > {VM_MEM_BUDGET} or MemAvailable "
+                            f"{mem_available()} MiB - {mem} < {VM_MEM_FLOOR}; waiting")
+                        said = True
+                if ok:
+                    for i in range(max(cap, VM_MIN, VM_MAX)):
+                        if len(fds) == weight:
+                            break
+                        fd = os.open(VMDIR / f"slot.{i}", os.O_RDWR | os.O_CREAT, 0o644)
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            fds.append(fd)
+                        except BlockingIOError:
+                            os.close(fd)
+                    if len(fds) == weight:
+                        if used + weight > VM_MIN:
+                            stamp.touch()
+                        vm_record("holders", rec)    # before the waiter record goes: no cap gap
+                        break
+            if not said and time.time() - t0 > 2:
+                log(f"vm slot: waiting for {weight} VM slot(s) ({tag[:60]})")
+                said = True
+            time.sleep(0.5)
+    finally:
+        wf.unlink(missing_ok=True)
+    waited = time.time() - t0
+    if waited > 2:
+        log(f"vm slot: got {weight} after {waited:.0f}s")
+    for fd in fds:
+        os.set_inheritable(fd, True)
+    return fds, rec, waited
+
+
+KVM_CAP = int(os.environ.get("B_VM_KVM_CAP") or 3)   # local KVM VMs at once (nested in devt: vCPUs contend)
+
+
+def kvm_acquire(tag):
+    """One local KVM slot (VMDIR/kvm.N); waits.  Returns the (inheritable) fd."""
+    said = False
+    while True:
+        for i in range(KVM_CAP):
+            fd = os.open(VMDIR / f"kvm.{i}", os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.set_inheritable(fd, True)
+                return fd
+            except BlockingIOError:
+                os.close(fd)
+        if not said:
+            log(f"vm slot: HELD BACK: all {KVM_CAP} local KVM slots busy; waiting ({tag[:60]})")
+            said = True
+        time.sleep(1)
+
+
+VM_GRACE = int(os.environ.get("B_VM_GRACE") or 60)
+VM_HARD_MAX = int(os.environ.get("B_VM_HARD_MAX") or 7200)   # backstop when no --max
+
+
+def proc_children():
+    kids = {}
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            kids.setdefault(proc_ppid(int(d)), []).append(int(d))
+    return kids
+
+
+def reap_vms(pid):
+    """SIGKILL every qemu-system process under pid (timeout + grace passed)."""
+    kids, todo, n = proc_children(), [pid], 0
+    while todo:
+        p = todo.pop()
+        for c in kids.get(p, []):
+            todo.append(c)
+            try:
+                exe = os.path.basename(os.readlink(f"/proc/{c}/exe"))
+            except OSError:
+                continue
+            if exe.startswith("qemu-system"):
+                try:
+                    os.kill(c, signal.SIGKILL)
+                    n += 1
+                except OSError:
+                    pass
+    return n
+
+
+def vm_waiting():
+    return bool(vm_records("waiters"))
+
+
+def cmd_vm(args):
+    """b vm hold [--pid P] [--weight N] [--tag T]: block until slots are free, then
+    leave a holder that keeps them until process P (default: the caller) exits
+    or `b vm release --pid P`.
+    b vm [--weight N] [--tag T] -- CMD...: acquire, then exec CMD holding them
+    (weight defaults to CMD's -smp).
+    --max S: the run's own timeout; qemu-system processes still alive under it
+    after S + 60 s are SIGKILLed (default backstop B_VM_HARD_MAX = 2 h)."""
+    sub = args[0] if args and args[0] in ("hold", "release") else "exec"
+    if sub != "exec":
+        args = args[1:]
+    opt = {"--pid": None, "--weight": None, "--tag": None, "--max": None, "--mem": None}
+    want_print = "--print" in args
+    want_kvm = "--kvm" in args or os.environ.get("B_KVM", "0") not in ("", "0")
+    args = [a for a in args if a not in ("--print", "--kvm")]
+    cmd = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            cmd = args[i + 1:]
+            break
+        if a in opt and i + 1 < len(args):
+            opt[a] = args[i + 1]
+            i += 2
+            continue
+        if sub == "exec":
+            cmd = args[i:]
+            break
+        sys.exit(f"b vm: bad argument {a}")
+    pid = int(opt["--pid"] or os.getppid())
+    if sub == "release":
+        n = 0
+        for h in vm_records("holders"):
+            if h["pid"] == pid and h.get("daemon"):
+                try:
+                    os.kill(h["owner"], signal.SIGTERM)
+                    n += 1
+                except OSError:
+                    pass
+        return 0
+    if sub == "exec" and not cmd:
+        sys.exit("usage: b vm [--weight N] [--tag T] -- CMD...")
+    weight = int(opt["--weight"]) if opt["--weight"] else (vm_smp(cmd) if cmd else 1)
+    tag = opt["--tag"] or (" ".join(cmd)[:200] if cmd else f"pid {pid}")
+    off = vm_capacity()[0] == 0 or os.environ.get("B_VM_HELD") \
+        or vm_covered(pid if sub == "hold" else os.getpid())
+    if off:
+        if sub == "exec":
+            os.environ.setdefault("B_VM_STARTED", f"{time.time():.0f}")
+            os.execvp(cmd[0], cmd)
+        if want_print:
+            print(f"export B_VM_STARTED={time.time():.0f} B_VM_WAITED=0")
+        return 0
+    try:
+        mem = vm_mem_of(["-m", opt["--mem"]] if opt["--mem"] else cmd)
+        fds, rec, waited = vm_acquire(weight, pid, tag, mem)
+        if want_kvm or any(a in ("-enable-kvm", "--enable-kvm") or "accel=kvm" in a for a in cmd):
+            fds.append(kvm_acquire(tag))       # + one of the few KVM slots (nested KVM shares devt's CPUs)
+            rec["kvm"] = True
+            vm_record("holders", rec)
+            if sub == "exec" and not os.access("/dev/kvm", os.W_OK) and shutil.which("sg"):
+                import shlex                    # kvm group membership newer than this session: via sg
+                cmd = ["sg", "kvm", "-c", shlex.join(cmd)]
+    except OSError as e:          # never block a run on our own failure
+        log(f"vm slot: unavailable ({e}); running without a slot")
+        if sub == "exec":
+            os.execvp(cmd[0], cmd)
+        return 0
+    mm = re.match(r"\d+", opt["--max"] or "")
+    hard = int(mm.group(0)) + VM_GRACE if mm else VM_HARD_MAX
+    if sub == "exec":
+        me, me_start = os.getpid(), proc_start(os.getpid())
+        if os.fork() == 0:            # watchdog: reap stuck VMs, never holds slots
+            for fd in fds:
+                os.close(fd)
+            os.setsid()
+            t_end = time.time() + hard
+            while proc_start(me) == me_start and time.time() < t_end:
+                time.sleep(5)
+            if proc_start(me) == me_start:
+                n = reap_vms(me)
+                try:
+                    if os.path.basename(os.readlink(f"/proc/{me}/exe")).startswith("qemu-system"):
+                        os.kill(me, signal.SIGKILL)
+                except OSError:
+                    pass
+            os._exit(0)
+        rec.update(owner=os.getpid(), owner_start=proc_start(os.getpid()), pid=os.getpid())
+        vm_record("holders", rec)        # removed lazily once this pid is gone
+        os.environ["B_VM_HELD"] = str(weight)
+        os.environ["B_VM_WAITED"] = f"{waited:.0f}"
+        os.environ["B_VM_STARTED"] = f"{time.time():.0f}"     # epoch the slot was granted: time from here
+        try:
+            os.execvp(cmd[0], cmd)
+        except OSError as e:
+            sys.exit(f"b vm: {cmd[0]}: {e}")
+    # hold: fork a holder that outlives us and watches `pid`
+    target_start = proc_start(pid)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if os.fork() > 0:
+        (VMDIR / "holders" / f"{rec['owner']}.json").unlink(missing_ok=True)   # the child re-records itself
+        if want_print:                # eval "$(b vm hold --print ...)" -> B_VM_STARTED/B_VM_WAITED in the caller
+            print(f"export B_VM_STARTED={time.time():.0f} B_VM_WAITED={waited:.0f}")
+        return 0                      # caller continues; the child keeps the locks
+    os.setsid()
+    nul = os.open(os.devnull, os.O_RDWR)
+    for f in (0, 1, 2):
+        os.dup2(nul, f)
+    keep = set(fds) | {0, 1, 2}
+    for f in os.listdir("/proc/self/fd"):    # don't keep the caller's pipes open
+        try:
+            if int(f) not in keep:
+                os.close(int(f))
+        except OSError:
+            pass
+    rec.update(owner=os.getpid(), owner_start=proc_start(os.getpid()), daemon=True)
+    hf = vm_record("holders", rec)
+    signal.signal(signal.SIGTERM, lambda *a: (hf.unlink(missing_ok=True), os._exit(0)))
+    t_end = time.time() + hard
+    while target_start and proc_start(pid) == target_start:
+        if time.time() > t_end:
+            if reap_vms(pid):
+                rec["tag"] = "REAPED " + rec["tag"]
+                vm_record("holders", rec)
+            t_end = time.time() + VM_GRACE
+        time.sleep(1)
+    hf.unlink(missing_ok=True)
+    os._exit(0)
+
+
+def vm_status():
+    cap, auto = vm_capacity()
+    hs = vm_records("holders")
+    ws = vm_records("waiters")
+    used = sum(h["weight"] for h in hs)
+    hm = sum(h.get("mem", 1024) for h in hs)
+    la = os.getloadavg()
+    capd = f"auto {VM_MIN}..{cap}, more above {VM_MIN} only while load1 < {VM_TARGET:.0f}" if auto else f"{cap} fixed"
+    print(f"vm slots: {used} held ({hm} MiB guest RAM of {VM_MEM_BUDGET}; MemAvailable {mem_available()} MiB), "
+          f"{len(ws)} waiting; capacity {capd}  (load {la[0]:.0f} {la[1]:.0f} {la[2]:.0f} "
+          f"on {NPROC} cpus; set {VMDIR}/capacity to N or auto)")
+    nk = sum(1 for h in hs if h.get("kvm"))
+    print(f"local KVM: {nk}/{KVM_CAP} slots in use (b vm --kvm, B_KVM=1, or -enable-kvm in the command)"
+          + ("" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "; /dev/kvm NOT usable by this user"))
+    g = gate_active()
+    print(f"policy: {'WAVE GATE RUNNING: ' if g else ''}per-track cap {track_cap(g)} held+queued (gate VMs exempt)"
+          + (f"; non-gate VMs limited to {nonprio_limit(cap, auto)} slot(s), the rest reserved for the gate" if g else ""))
+    now = time.time()
+    for h in hs:
+        print(f"  holds  w={h['weight']} {h.get('mem', 1024):5}M {str(h.get('track') or '-')[:12]:12} {now - h['since']:6.0f}s pid {h['pid']}: {'[KVM] ' if h.get('kvm') else ''}{h['tag'][:110]}")
+    for w in sorted(ws, key=lambda w: (-w.get("prio", 0), w["since"])):
+        print(f"  waits{'*' if w.get('prio') else ' '} w={w['weight']} {w.get('mem', 1024):5}M {str(w.get('track') or '-')[:12]:12} {now - w['since']:6.0f}s pid {w['pid']}: {w['tag'][:110]}")
+
+
+# ------------------------------------------------------------------ store
+def bdir(comp, key=None):
+    d = STORE / "builds" / cname(comp)
+    return d / key if key else d
+
+
+def touch_used(comp, key):
+    u = STORE / "used" / cname(comp) / key
+    u.parent.mkdir(parents=True, exist_ok=True)
+    u.touch()
+
+
+def set_current(comp, key):
+    d = bdir(comp)
+    tmp = d / f".current.{os.getpid()}"
+    try:
+        tmp.unlink()
+    except FileNotFoundError:
+        pass
+    tmp.symlink_to(key)
+    os.replace(tmp, d / "current")
+
+
+def make_readonly(d):
+    for dp, dns, fns in os.walk(d):
+        for n in fns:
+            p = os.path.join(dp, n)
+            if not os.path.islink(p):
+                os.chmod(p, os.stat(p).st_mode & ~0o222)
+    # directories stay writable by us only for gc; files are immutable
+
+
+def rmtree_force(d):
+    if not os.path.lexists(d):
+        return
+    if os.path.islink(d) or not os.path.isdir(d):
+        os.unlink(d)
+        return
+    for dp, dns, fns in os.walk(d):
+        for n in dns:
+            p = os.path.join(dp, n)
+            if not os.path.islink(p):
+                os.chmod(p, 0o755)
+    os.chmod(d, 0o755)
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def meta_of(comp, key):
+    try:
+        return json.loads((bdir(comp, key) / "META.json").read_text())
+    except Exception:
+        return {}
+
+
+def dedupe(stage_root, comp):
+    """Hardlink files identical to ones in recent builds of comp (immutable,
+    so sharing inodes is safe); saves ~300 MB per QEMU build."""
+    index = {}
+    for k in sorted_builds(comp)[:2]:
+        m = meta_of(comp, k).get("files") or {}
+        for rel, s in m.items():
+            index.setdefault(s, str(bdir(comp, k) / rel))
+    saved = 0
+    files = {}
+    for dp, dns, fns in os.walk(stage_root):
+        for n in fns:
+            p = os.path.join(dp, n)
+            if os.path.islink(p):
+                continue
+            rel = os.path.relpath(p, stage_root)
+            s = sha_file(p)
+            files[rel] = s
+            src = index.get(s)
+            if src and os.path.exists(src) and os.path.getsize(src) > 4096:
+                try:
+                    tmp = p + ".lnk"
+                    os.link(src, tmp)
+                    os.replace(tmp, p)
+                    saved += os.path.getsize(p)
+                except OSError:
+                    pass
+    return files, saved
+
+
+def sorted_builds(comp):
+    d = bdir(comp)
+    if not d.is_dir():
+        return []
+    ks = [p.name for p in d.iterdir() if not p.name.startswith(".") and p.name != "current" and p.is_dir()]
+
+    def used(k):
+        u = STORE / "used" / cname(comp) / k
+        return u.stat().st_mtime if u.exists() else (bdir(comp, k)).stat().st_mtime
+    return sorted(ks, key=used, reverse=True)
+
+
+# ------------------------------------------------------------------ recipes
+def run_logged(cmd, logf, cwd=None, env=None):
+    with open(logf, "a") as lf:
+        lf.write(f"$ {' '.join(map(str, cmd))}\n")
+        lf.flush()
+        r = subprocess.run(list(map(str, cmd)), cwd=cwd, env=env, stdout=lf, stderr=subprocess.STDOUT)
+    if r.returncode != 0:
+        tail = Path(logf).read_text(errors="replace").splitlines()[-25:]
+        raise BuildError(f"{cmd[0]} failed (rc {r.returncode}):\n  " + "\n  ".join(tail))
+
+
+def build_env(stage):
+    e = dict(os.environ)
+    e.update(B_BUILD_HELD="1", TMPDIR=str(stage / "tmp"), DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_NOLOGO="1",
+             MSBUILDDISABLENODEREUSE="1", DOTNET_SKIP_FIRST_TIME_EXPERIENCE="1")
+    e.pop("DISPLAY", None)
+    e.pop("WAYLAND_DISPLAY", None)
+    (stage / "tmp").mkdir(exist_ok=True)
+    return e
+
+
+def dotnet(stage, verb, proj, logf, extra=()):
+    run_logged(["dotnet", verb, stage / "src" / proj, "-c", "Release", "-o", stage / "out", "-nologo",
+                "-v", "q", "-nodeReuse:false", f"-maxcpucount:{max(2, JOBS // 2)}", *extra],
+               logf, env=build_env(stage))
+
+
+def recipe_fsc(ctx, stage, logf):
+    dotnet(stage, "build", "fsc.fsproj", logf)
+
+
+def recipe_so(ctx, stage, logf):
+    run_logged(["dotnet", "publish", stage / "src/fakegpu/Native/FakeGpu.Native.fsproj", "-c", "Release",
+                "-r", "linux-x64", "-o", stage / "pub", "-nologo", "-v", "q", "-nodeReuse:false"],
+               logf, env=build_env(stage))
+    for n in ("libfakegpu_model.so", "libfakegpu_model.so.dbg"):
+        if (stage / "pub" / n).exists():
+            shutil.move(stage / "pub" / n, stage / n)
+    rmtree_force(stage / "pub")
+
+
+def recipe_coretests(ctx, stage, logf):
+    dotnet(stage, "build", "fakegpu/Core/Tests/FakeGpu.Core.Tests.fsproj", logf)
+
+
+def recipe_regscheck(ctx, stage, logf):
+    dotnet(stage, "build", "fakegpu/regs/RegsCheck/RegsCheck.fsproj", logf)
+
+
+EFI_FIXED = "fixedcwd1"     # recipe version in the key: compile at one fixed path
+
+
+def recipe_efi(ctx, stage, logf):
+    """fsc output may depend on cwd/TMPDIR/output path (K's path bug): always
+    compile in the same place (STORE/work/efi, serialised) so equal inputs give
+    equal bytes, whatever the staging dir is called."""
+    fsc = ctx["fsc"][1]
+    F = STORE / "work/efi"
+    lfd = lock(STORE / "locks/work-efi.lock", "efi fixed work dir")
+    try:
+        rmtree_force(F)
+        shutil.copytree(stage / "src", F / "src", symlinks=True)
+        (F / "tmp").mkdir()
+        (F / "out").mkdir()
+        env = build_env(stage)
+        env["TMPDIR"] = str(F / "tmp")
+        run_logged([fsc, "--emit-pe", F / "out/BOOTX64.EFI", *efi_files(ctx)], logf, cwd=F / "src", env=env)
+        if not (F / "out/BOOTX64.EFI").exists():
+            raise BuildError("fsc exited 0 but wrote no EFI")
+        shutil.copy(F / "out/BOOTX64.EFI", stage / "BOOTX64.EFI")
+    finally:
+        unlock(lfd)
+    shutil.copy(logf, stage / "fsc-build.log")
+
+
+def recipe_qemu(ctx, stage, logf):
+    """Run a snapshot of the owner's fakegpu/qemu/build.sh in a private work
+    tree (STORE/work/qemu/fakegpu/qemu), never fakegpu/qemu/{src,build,prefix}.
+    build.sh is an input, so the recipe can't drift from it."""
+    S = stage / "src/fakegpu/qemu"
+    W = STORE / "work/qemu"
+    Q = W / "fakegpu/qemu"
+    Q.mkdir(parents=True, exist_ok=True)
+    wfd = lock(STORE / "locks/work-qemu.lock", "qemu work tree")
+    try:
+        need = 1 if (Q / "build/build.ninja").exists() else 3
+        free = shutil.disk_usage(W).free >> 30
+        if free < need:
+            raise BuildError(f"qemu: only {free} GiB free on the disk (need {need}); not building")
+        h = hashlib.sha256(qemu_base_extra().encode())
+        for f in [S / "qemu-version.sh", S / "build.sh"] + sorted((S / "patches").iterdir()):
+            h.update(f.name.encode() + f.read_bytes())
+        base = h.hexdigest()[:20]
+        keep = (W / ".base").exists() and (W / ".base").read_text().strip() == base \
+            and (Q / "build/build.ninja").exists()
+        if not keep:
+            (W / ".base").unlink(missing_ok=True)
+        # refresh the small inputs (everything but src/ build/ prefix* dl/)
+        for sub in ("patches", "device", "abi", "stub"):
+            rmtree_force(Q / sub)
+            if (S / sub).exists():
+                shutil.copytree(S / sub, Q / sub)
+        for f in ("build.sh", "qemu-version.sh"):
+            shutil.copy2(S / f, Q / f)
+        nat = W / "fakegpu/Native"
+        nat.mkdir(parents=True, exist_ok=True)
+        if (stage / "src/fakegpu/Native/fakegpu_model.h").exists():
+            shutil.copy2(stage / "src/fakegpu/Native/fakegpu_model.h", nat / "fakegpu_model.h")
+        else:
+            (nat / "fakegpu_model.h").unlink(missing_ok=True)
+        if not (Q / "dl").exists():
+            (Q / "dl").symlink_to(ROOT / "fakegpu/qemu/dl")
+        env = build_env(stage)
+        env.update(JOBS=str(JOBS), KEEP_SRC="1" if keep else "0", TMPDIR_TRACKQ=str(stage / "tmp"))
+        env.pop("FAKEGPU_ABI_H", None)
+        log(f"qemu: build.sh {'incremental (KEEP_SRC=1)' if keep else 'from scratch'}, -j{JOBS}")
+        run_logged(["bash", Q / "build.sh"], logf, cwd=Q, env=env)
+        (W / ".base").write_text(base + "\n")
+        built = Path(os.path.realpath(Q / "prefix"))
+        if not (built / "bin/qemu-system-x86_64").exists():
+            raise BuildError(f"build.sh finished but {built} has no qemu-system-x86_64")
+        os.rename(built, stage / "prefix")
+        # roms/ (720 MB of firmware sources) is never read after extraction
+        for r in (Q / "src/roms").iterdir() if (Q / "src/roms").is_dir() else []:
+            if r.is_dir():
+                rmtree_force(r)
+        if shutil.disk_usage(W).free < 4 << 30:
+            log("qemu: under 4 GiB free on the disk; dropping the work tree (next build is from scratch)")
+            rmtree_force(W)
+    finally:
+        unlock(wfd)
+    out = subprocess.run([stage / "prefix/bin/qemu-system-x86_64", "-device", "help"],
+                         capture_output=True, text=True).stdout
+    if '"fsc-intel-gpu"' not in out:
+        raise BuildError("fsc-intel-gpu missing from -device help")
+
+
+RECIPES = dict(igt=recipe_igt, fsc=recipe_fsc, so=recipe_so, coretests=recipe_coretests, regscheck=recipe_regscheck,
+               qemu=recipe_qemu, efi=recipe_efi)
+
+
+# ------------------------------------------------------------------ build
+def isolate_snapshot(src, rels):
+    """Absolute ProjectReference/Include paths that point at snapshotted files
+    (e.g. /home/dave/Dev/gpu/...) are rewritten relative, so the build reads
+    the snapshot and writes obj/ there, never into the live sibling tree."""
+    snap = {os.path.normpath(ROOT / r) for r in rels}
+    for rel in rels:
+        if not rel.endswith(".fsproj"):
+            continue
+        p = src / rel
+        orig_dir = os.path.normpath((ROOT / rel).parent)
+        text = p.read_text()
+
+        def fix(m):
+            a = os.path.normpath(m.group(2))
+            if a in snap or any(x.startswith(a + os.sep) for x in snap):
+                return f'{m.group(1)}"{os.path.relpath(a, orig_dir)}"'
+            return m.group(0)
+        new = re.sub(r'(Include=|Update=)"(/[^"]+)"', fix, text)
+        if new != text:
+            os.chmod(p, 0o644)
+            p.write_text(new)
+
+
+def resolve_deps(comp, ctx):
+    if comp == "efi" and "fsc" not in ctx:
+        k, p = ensure("fsc", {})
+        ctx["fsc"] = (k, p)
+
+
+def compute_key(comp, ctx, base=ROOT):
+    c = spec(comp)
+    rels = c["inputs"](ctx)
+    salt = os.environ.get("B_SALT", "")
+    return key_of(comp, base, rels, c["extra"](ctx) + (f" salt={salt}" if salt else "")) + (rels,)
+
+
+def ensure(comp, ctx):
+    """Return (key, artifact path), building if needed.  Single-flight per key."""
+    resolve_deps(comp, ctx)
+    ctx.setdefault("comp", comp)
+    key, _, rels = compute_key(comp, ctx)
+    art = spec(comp)["art"]
+    final = bdir(comp, key)
+    if final.is_dir():
+        touch_used(comp, key)
+        return key, str(final / art)
+    t_wait = time.time()
+    fd = lock(STORE / "locks" / f"{cname(comp)}-{key}.lock", f"{comp} {key}")
+    try:
+        if final.is_dir():
+            touch_used(comp, key)
+            return key, str(final / art)
+        failed = bdir(comp) / ".failed" / f"{key}.log"
+        # Same inputs, same failure: don't redo a build that failed for a
+        # waiter (or anyone in the last B_FAIL_TTL s, default 600).
+        if failed.exists() and os.environ.get("B_RETRY_FAILED") != "1" and (
+                failed.stat().st_mtime >= t_wait - 1
+                or time.time() - failed.stat().st_mtime < int(os.environ.get("B_FAIL_TTL", "600"))):
+            tail = failed.read_text(errors="replace").splitlines()[-3:]
+            raise BuildError(f"{comp} {key}: failed recently (B_RETRY_FAILED=1 retries):\n  "
+                             + "\n  ".join(tail) + f"\n  full log: {failed}")
+        stage = bdir(comp) / f".staging-{key}-{os.getpid()}"
+        rmtree_force(stage)
+        (stage / "src").mkdir(parents=True)
+        for rel in rels:  # snapshot the inputs, then key the snapshot
+            (stage / "src" / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, stage / "src" / rel)
+        key2, manifest, _ = compute_key(comp, ctx, base=stage / "src")
+        if key2 != key:
+            log(f"{comp}: inputs changed while snapshotting ({key} -> {key2}); retrying")
+            rmtree_force(stage)
+            unlock(fd)
+            fd = None
+            return ensure(comp, ctx)
+        isolate_snapshot(stage / "src", rels)
+        slot = acquire_slot(f"{comp} {key}")
+        logf = stage / "build.log"
+        t0 = time.time()
+        log(f"{comp} {key}: building ({len(rels)} inputs, log {logf})")
+        try:
+            spec(comp)["recipe"](ctx, stage, logf)
+        except (BuildError, OSError) as e:
+            failed.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(logf, failed) if logf.exists() else failed.write_text(str(e))
+            rmtree_force(stage)
+            raise BuildError(f"{comp} {key} FAILED: {e}\n  full log: {failed}") from None
+        finally:
+            os.close(slot)
+        secs = time.time() - t0
+        rmtree_force(stage / "src")
+        rmtree_force(stage / "tmp")
+        shutil.move(logf, stage / "build.log.txt")
+        files, saved = dedupe(stage, comp)
+        meta = dict(component=comp, key=key, built=time.strftime("%F %T"), seconds=round(secs, 1),
+                    builder_pid=os.getpid(), extra=spec(comp)["extra"](ctx), inputs=manifest,
+                    artifact=art, artifact_sha256=sha_file(stage / art), files=files)
+        if comp == "efi":
+            meta["fsc"] = list(ctx["fsc"])
+        (stage / "META.json").write_text(json.dumps(meta, indent=1))
+        make_readonly(stage)
+        os.rename(stage, final)  # atomic publish
+        set_current(comp, key)
+        touch_used(comp, key)
+        log(f"{comp} {key}: built in {secs:.0f}s" + (f" (hardlinked {saved >> 20} MiB)" if saved else ""))
+        return key, str(final / art)
+    finally:
+        if fd is not None:
+            unlock(fd)
+
+
+# ------------------------------------------------------------------ import (pin published artifacts)
+def build_running(pattern):
+    r = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True)
+    return [p for p in r.stdout.split() if int(p) != os.getpid()]
+
+
+def import_published(comp):
+    """Snapshot the legacy in-tree artifact into the store (key = content hash)."""
+    src = legacy_path(comp)
+    if src is None:
+        raise BuildError(f"{comp} has no published artifact")
+    # build.sh swaps prefix -> prefixes/<stamp> atomically; an old-style real
+    # directory may be half-installed while it runs.
+    if comp == "qemu" and not src.is_symlink() and build_running("fakegpu/qemu/build.sh"):
+        raise BuildError("fakegpu/qemu/build.sh is running; prefix may be partial")
+    if not src.exists():
+        raise BuildError(f"{src} missing")
+    for attempt in range(3):
+        src = Path(os.path.realpath(legacy_path(comp)))  # one tree, even if swapped meanwhile
+        if src.is_dir():
+            rels = sorted(str(Path(dp, n).relative_to(src)) for dp, dns, fns in os.walk(src) for n in fns)
+        else:
+            rels = [src.name]
+            src = src.parent
+        h = hashlib.sha256(f"pub|{comp}\n".encode())
+        files = {}
+        for rel in rels:
+            files[rel] = sha_file_memo(src / rel)
+            h.update(f"{rel}\0{files[rel]}\n".encode())
+        if comp == "so" or is_native(comp):
+            if (src / (rels[0] + ".dbg")).exists():
+                rels.append(rels[0] + ".dbg")
+        key = "p" + h.hexdigest()[:19]
+        save_memo()
+        top = {"fsc": "out", "qemu": "prefix"}.get(comp, "")
+        art = {"fsc": "out/fsc", "qemu": "prefix/bin/qemu-system-x86_64"}.get(comp, rels[0])
+        final = bdir(comp, key)
+        if final.is_dir():
+            touch_used(comp, key)
+            return key, str(final / art)
+        fd = lock(STORE / "locks" / f"{cname(comp)}-{key}.lock", f"import {comp} {key}")
+        try:
+            if final.is_dir():
+                touch_used(comp, key)
+                return key, str(final / art)
+            stage = bdir(comp) / f".staging-{key}-{os.getpid()}"
+            rmtree_force(stage)
+            dst = stage / top if top else stage
+            dst.mkdir(parents=True)
+            for rel in rels:
+                (dst / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src / rel, dst / rel, follow_symlinks=True)
+            ok = all(sha_file(dst / rel) == files[rel] for rel in files)
+            if not ok:
+                rmtree_force(stage)
+                log(f"import {comp}: source changed while copying, retry")
+                time.sleep(2)
+                continue
+            if comp == "qemu":
+                filesq = {f"prefix/{r}": s for r, s in files.items()}
+                dedupe(stage, comp)
+                files = filesq
+            meta = dict(component=comp, key=key, imported_from=str(src), built=time.strftime("%F %T"),
+                        artifact=art, artifact_sha256=sha_file(stage / art), files=files)
+            (stage / "META.json").write_text(json.dumps(meta, indent=1))
+            make_readonly(stage)
+            os.rename(stage, final)
+            touch_used(comp, key)
+            shown = src / rels[0] if not top else src
+            log(f"{comp}: pinned published {shown.relative_to(ROOT) if shown.is_relative_to(ROOT) else shown} as {key}")
+            return key, str(final / art)
+        finally:
+            unlock(fd)
+    raise BuildError(f"import {comp}: source kept changing")
+
+
+def latest(comp):
+    for k in sorted_builds(comp):
+        art = meta_of(comp, k).get("artifact")
+        if art and (bdir(comp, k) / art).exists():
+            return k, str(bdir(comp, k) / art)
+    raise BuildError(f"no {comp} build in the store")
+
+
+# ------------------------------------------------------------------ publish to legacy paths
+def renameat2_exchange(a, b):
+    libc = ctypes.CDLL(None, use_errno=True)
+    AT_FDCWD, RENAME_EXCHANGE = -100, 2
+    if libc.renameat2(AT_FDCWD, str(a).encode(), AT_FDCWD, str(b).encode(), RENAME_EXCHANGE) != 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e), str(b))
+
+
+def cmd_publish(args):
+    comp = args[0] if args else ""
+    if comp not in ("so", "qemu"):
+        sys.exit("usage: b publish so|qemu   (fsc: K owns bin/Debug; pinned runs make that safe)")
+    key, art = ensure(comp, {})
+    legacy = LEGACY[comp]
+    if comp == "so":
+        for n in ("libfakegpu_model.so", "libfakegpu_model.so.dbg"):
+            s = bdir(comp, key) / n
+            if s.exists():
+                legacy.parent.mkdir(parents=True, exist_ok=True)
+                tmp = legacy.parent / f".{n}.b{os.getpid()}"
+                shutil.copy2(s, tmp)
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, legacy.parent / n)  # running QEMUs keep the old inode
+    else:
+        target = bdir(comp, key) / "prefix"
+        tmp = legacy.parent / f".prefix.b{os.getpid()}"
+        tmp.symlink_to(target)
+        if legacy.is_symlink() or not legacy.exists():
+            os.replace(tmp, legacy)
+        else:  # first time: swap the real dir out atomically, park it in trash
+            renameat2_exchange(tmp, legacy)
+            trash = STORE / "trash" / f"qemu-prefix-{time.strftime('%m%d-%H%M%S')}"
+            trash.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(tmp, trash)
+            log(f"old {legacy.relative_to(ROOT)} parked in {trash} (gc after a day)")
+    log(f"published {comp} {key} -> {legacy.relative_to(ROOT)}")
+    print(legacy)
+
+
+# ------------------------------------------------------------------ pinned runs
+def materialize(shadow, rel):
+    """Make shadow/rel a real dir whose children symlink to ROOT/rel's."""
+    cur_s, cur_r = shadow, ROOT
+    for part in Path(rel).parts:
+        s, r = cur_s / part, cur_r / part
+        if s.is_symlink():
+            s.unlink()
+        if not s.exists():
+            s.mkdir()
+            if r.is_dir():
+                for c in r.iterdir():
+                    (s / c.name).symlink_to(c)
+        cur_s, cur_r = s, r
+    return cur_s
+
+
+SNAP_SKIP_DIRS = {"reference", "runs", "__pycache__", "bin", "obj", "out", ".git"}
+SNAP_MAX = 2 << 20   # bigger files stay symlinked (data, not code)
+
+
+def snapshot_roots():
+    roots = ["scripts", "harness"] + sorted(str(p.relative_to(ROOT)) for pat in ("*/harness", "*/multi")
+                                            for p in ROOT.glob(pat) if p.is_dir())
+    roots += os.environ.get("B_SNAPSHOT", "").split()
+    return [r for r in dict.fromkeys(roots) if (ROOT / r).is_dir()]
+
+
+def snapshot_tree(shadow, rel, copied):
+    """Copy every small file under ROOT/rel into the shadow, recursively
+    (data dirs like reference/ stay symlinks to the live tree)."""
+    d = materialize(shadow, rel)
+    for c in sorted((ROOT / rel).iterdir()):
+        if c.is_symlink():
+            continue
+        if c.is_dir():
+            if c.name not in SNAP_SKIP_DIRS:
+                snapshot_tree(shadow, f"{rel}/{c.name}", copied)
+        elif c.is_file() and c.stat().st_size <= SNAP_MAX:
+            (d / c.name).unlink()
+            shutil.copy2(c, d / c.name)
+            copied.append(f"{rel}/{c.name}")
+
+
+def overlay(shadow, rel, target):
+    p = Path(rel)
+    parent = materialize(shadow, p.parent) if str(p.parent) != "." else shadow
+    dst = parent / p.name
+    if dst.is_symlink() or dst.is_file():
+        dst.unlink()
+    elif dst.is_dir():
+        shutil.rmtree(dst)
+    dst.symlink_to(target)
+
+
+IGT_WORD = re.compile(r"(?<![\w-])igt(?![\w-])")
+
+
+def igt_used(argv, shadow):
+    """The run uses the igt device: named in the args or DEVICES, or the
+    (snapshotted) command script lists it (check_all's MULTI_* sets)."""
+    if not (ROOT / "fakegpu/igt/build.sh").exists():
+        return False
+    if IGT_WORD.search(" ".join(argv[1:]) + " " + os.environ.get("DEVICES", "")):
+        return True
+    try:
+        rel = Path(os.path.abspath(argv[0])).relative_to(ROOT)
+        text = (shadow / rel).read_text(errors="replace")
+    except (ValueError, OSError):
+        return False
+    return bool(re.search(r"MULTI\w*=.*" + IGT_WORD.pattern, text) or IGT_WORD.search(" ".join(
+        l for l in text.splitlines() if "multi" in l and not l.lstrip().startswith("#"))))
+
+
+FALLBACKS = []   # pin fallbacks of this b run (recorded in pins.txt / FALLBACK.txt)
+
+
+def pin_one(comp, mode, ctx):
+    """(key, path, mode actually used) for a pinned run; never raises."""
+    order = {"source": ["source", "published", "latest"], "published": ["published", "latest", "source"]}[mode]
+    errs = []
+    for m in order:
+        try:
+            if m == "source":
+                k, p = ensure(comp, ctx)
+            elif m == "published":
+                k, p = import_published(comp)
+            else:
+                k, p = latest(comp)
+            if m != mode:
+                msg = f"pin {comp}: {mode} unavailable ({'; '.join(errs)}); using {m} {k}"
+                bar = "!" * 78
+                print(f"{bar}\n!! FALLBACK: {msg}\n!! this run does NOT test {comp} built from this tree's sources\n{bar}",
+                      file=sys.stderr, flush=True)
+                FALLBACKS.append(msg)
+            return k, p, m
+        except BuildError as e:
+            errs.append(str(e).splitlines()[0])
+            if m == "source" and mode == "source" and os.environ.get("B_STRICT", "0") not in ("", "0"):
+                # gates (B_STRICT=1): a failing source build is fatal, never a silent older binary
+                raise SystemExit(f"b run: {comp} source build failed (B_STRICT): {errs[-1]}")
+            if (comp not in LEGACY and not is_native(comp)) or (comp == "fsc" and m == "source"):
+                # Source-only artifacts: never substitute an older build; leave
+                # it unpinned so the harness builds it and reports the error.
+                log(f"pin {comp}: {e}")
+                return None
+    log(f"pin {comp}: not pinned ({'; '.join(errs)})")
+    return None
+
+
+def cmd_run(argv):
+    if not argv:
+        sys.exit("usage: b run CMD [ARGS...]")
+    t0 = time.time()
+    disk_guard()
+    try:
+        (STORE / "pins").mkdir(parents=True, exist_ok=True)
+        rid = time.strftime("%m%d-%H%M%S") + f"-{os.getpid()}"
+        for _ in range(100):       # unique even for same-second runs of one pid (exec chains) or pid reuse
+            P = STORE / "pins" / rid
+            try:
+                P.mkdir()
+                break
+            except FileExistsError:
+                rid = time.strftime("%m%d-%H%M%S") + f"-{os.getpid()}-{os.urandom(3).hex()}"
+        shadow = P / "root"
+        shadow.mkdir()
+        for c in ROOT.iterdir():
+            (shadow / c.name).symlink_to(c)
+        copied = []
+        for rel in snapshot_roots():
+            snapshot_tree(shadow, rel, copied)
+        is_check = Path(argv[0]).name == "check_all.sh"
+        want = os.environ.get("B_PINS") or ("fsc so qemu efi coretests regscheck" if is_check else "fsc so qemu efi")
+        want = want.split()
+        # Device models are pinned whenever they exist (a content-hash import
+        # is cheap), even with an explicit B_PINS, so combined VMs (multi.sh)
+        # can't pick up a live .so.  B_PINS="... nonative" opts out.
+        if "nonative" not in want:
+            want += [c for c in native_discover() if c not in want]
+        want = [w for w in want if w != "nonative"]
+        if "igt" not in want and igt_used(argv, shadow):
+            want.append("igt")
+        # The caller's explicit choices win and are left unpinned.  (check_all
+        # reads FSC only with BUILD_FSC=0.)
+        if os.environ.get("FSC") and (not is_check or os.environ.get("BUILD_FSC") == "0"):
+            want = [w for w in want if w not in ("fsc", "efi")]
+        # check_all BUILD_FSC=0 means "the prebuilt bin/Debug compiler": pin that.
+        fsc_mode = os.environ.get("B_FSC") or (
+            "published" if is_check and os.environ.get("BUILD_FSC") == "0" else "source")
+        # A tree other than the one b lives in (a track's own checkout): pin
+        # builds of *its* sources, not whatever binaries happen to sit in it.
+        dflt = "published" if ROOT == HERE.parent.parent.resolve() else "source"
+        modes = dict(igt="source", fsc=fsc_mode, so=os.environ.get("B_SO", dflt),
+                     qemu=os.environ.get("B_QEMU", dflt),
+                     coretests="source", regscheck="source", efi="source")
+        for c in want:
+            if is_native(c):
+                modes[c] = os.environ.get("B_NATIVE", dflt)
+        if os.environ.get("MODEL_SO"):
+            want = [w for w in want if w != "so"]
+        if os.environ.get("QEMU_BIN"):
+            want = [w for w in want if w != "qemu"]
+        pins = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            futs = {c: ex.submit(pin_one, c, modes[c], {}) for c in want if c != "efi"}
+            for c, f in futs.items():
+                if f.result():
+                    pins[c] = f.result()
+        if "efi" in want and "fsc" in pins:
+            r = pin_one("efi", "source", {"fsc": pins["fsc"][:2],
+                                          "files_from": os_list_path(shadow)})
+            if r:
+                pins["efi"] = r
+        env = dict(os.environ)
+        env.update(B_PINNED="1", B_PIN_DIR=str(P), B_PIN_ID=rid)
+        if "fsc" in pins:
+            overlay(shadow, OVERLAY["fsc"], Path(pins["fsc"][1]).parent)
+            env["B_PIN_FSC"] = pins["fsc"][1]
+        if "so" in pins:
+            overlay(shadow, OVERLAY["so"] + "/libfakegpu_model.so", pins["so"][1])
+        if "qemu" in pins:
+            overlay(shadow, OVERLAY["qemu"], Path(pins["qemu"][1]).parent.parent)
+        if "igt" in pins:
+            overlay(shadow, "fakegpu/igt/out", Path(pins["igt"][1]).parent)
+            env["B_PIN_IGT"] = str(Path(pins["igt"][1]).parent)
+        for c in pins:
+            if is_native(c):  # every place a consumer may look for it
+                for rel in native_legacy_candidates(c):
+                    overlay(shadow, rel, pins[c][1])
+        if "efi" in pins:
+            env["B_PIN_EFI"] = pins["efi"][1]
+            env["B_PIN_EFI_FSC"] = pins["fsc"][1]
+        for c, var in (("coretests", "B_PIN_CORETESTS"), ("regscheck", "B_PIN_REGSCHECK")):
+            if c in pins:
+                env[var] = pins[c][1]
+        lines = [f"# pinned run {rid} at {time.strftime('%F %T')} pid {os.getpid()}",
+                 f"# shadow root {shadow} (scripts snapshotted; pins overlaid at the legacy paths)",
+                 f"# cmd {' '.join(argv)}"]
+        for c, (k, p, m) in pins.items():
+            lines.append(f"{c:10} {k:20} {m:9} sha256={sha_file(p)[:16]} {p}")
+        for c, (k, p, m) in pins.items():
+            inputs, note = meta_of(c, k).get("inputs"), "all in its key"
+            if not inputs and (c == "so" or is_native(c)):   # published binary: record today's sources
+                try:
+                    sk, inputs, _ = compute_key(c, {})
+                    note = f"published binary; current sources = key {sk}"
+                except BuildError:
+                    inputs = {}
+            ext = {r: h for r, h in (inputs or {}).items() if r.startswith("../")}
+            if ext:
+                lines.append(f"# {c} inputs outside the repo ({len(ext)} files, {note}):")
+                lines += [f"input      {c} {h[:16]} {r}" for r, h in sorted(ext.items())]
+        for c in want:
+            if c not in pins:
+                lines.append(f"{c:10} {'-':20} unpinned (live tree / harness builds it)")
+        for rel in copied:
+            lines.append(f"script     {sha_file(shadow / rel)[:16]} {rel}")
+        lines += [f"# FALLBACK {f}" for f in FALLBACKS]
+        (P / "pins.txt").write_text("\n".join(lines) + "\n")
+        if FALLBACKS and os.environ.get("WORKDIR"):
+            try:
+                Path(os.environ["WORKDIR"]).mkdir(parents=True, exist_ok=True)
+                (Path(os.environ["WORKDIR"]) / "FALLBACK.txt").write_text("\n".join(FALLBACKS) + "\n")
+            except OSError:
+                pass
+        wtool = ROOT / "tools/wave/w"          # which tree (baseline + sets / tree id + diff) -> provenance.txt
+        if wtool.is_file():
+            subprocess.run([sys.executable, "-I", str(wtool), "provenance", str(ROOT), "--out", str(P / "provenance.txt")],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if (P / "provenance.txt").is_file():
+                env["B_PROVENANCE"] = str(P / "provenance.txt")
+        (P / "pins.json").write_text(json.dumps(dict(id=rid, pid=os.getpid(), started=time.time(),
+                                                     cmd=argv, pins={c: list(v) for c, v in pins.items()})))
+        if os.environ.get("WORKDIR"):
+            try:
+                Path(os.environ["WORKDIR"]).mkdir(parents=True, exist_ok=True)
+                shutil.copy(P / "pins.txt", Path(os.environ["WORKDIR"]) / "pins.txt")
+                if (P / "provenance.txt").is_file():
+                    shutil.copy(P / "provenance.txt", Path(os.environ["WORKDIR"]) / "provenance.txt")
+            except OSError:
+                pass
+        log(f"pinned run {rid} ({time.time() - t0:.1f}s setup): "
+            + " ".join(f"{c}={k}" for c, (k, p, m) in pins.items()) + f"  [{P}/pins.txt]")
+        # map the command and cwd into the shadow root
+        cmd = list(argv)
+        a0 = Path(cmd[0])
+        a0abs = (Path.cwd() / a0) if not a0.is_absolute() else a0
+        if ("/" in cmd[0]) and a0abs.exists():
+            try:
+                cmd[0] = str(shadow / Path(os.path.abspath(a0abs)).relative_to(ROOT))
+            except ValueError:
+                pass
+        cwd = Path(os.path.abspath(Path.cwd()))
+        try:
+            cwd = shadow / cwd.relative_to(ROOT)
+        except ValueError:
+            pass
+        os.chdir(cwd)
+        env["PWD"] = str(cwd)
+    except Exception as e:  # setup failed: tell the caller to fall back
+        log(f"run setup failed: {type(e).__name__}: {e}")
+        sys.exit(RC_SETUP)
+    try:  # opportunistic gc, at most hourly, detached
+        stamp = STORE / ".last-gc"
+        if not stamp.exists() or time.time() - stamp.stat().st_mtime > 3600:
+            stamp.touch()
+            (STORE / "logs").mkdir(exist_ok=True)
+            with open(STORE / "logs/gc.log", "a") as gl:
+                subprocess.Popen([sys.executable, "-I", os.path.realpath(__file__), "gc", "--prune"], stdout=gl,
+                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
+                                 cwd=ROOT)
+    except OSError:
+        pass
+    sys.stdout.flush()
+    host = remote_choice(argv)
+    if host and remote_needs_rtcwake(argv, shadow):
+        try:
+            gt_ok = "GUEST_TOOLS" in (shadow / "harness/multi/multi.sh").read_text()
+        except OSError:
+            gt_ok = False
+        if not gt_ok:      # rtcwake would come from the remote host's userland
+            log(f"remote {host}: suspend/rtcwake test: running locally (this tree's multi.sh does not take "
+                f"GUEST_TOOLS yet, so the guest's rtcwake would be the remote host's)")
+            host = None
+    if host:
+        with open(P / "pins.txt", "a") as f:
+            f.write(f"# host {host} (remote pool; QEMU/models/guest kernel/modules/firmware/OVMF shipped from here)\n")
+        for pv in (P / "provenance.txt", Path(env.get("WORKDIR") or "/nonexistent") / "provenance.txt"):
+            if pv.is_file():
+                with open(pv, "a") as f:
+                    f.write(f"host       {host} (remote; inputs shipped from {os.uname().nodename})\n")
+        try:
+            sys.exit(remote_run(host, P, shadow, pins, env, cmd, cwd))
+        except BuildError as e:
+            log(f"remote {host}: {e}")
+            if os.environ.get("B_REMOTE") != "auto":
+                sys.exit(1)
+            log("B_REMOTE=auto: running locally instead")
+    if env.get("B_PROVENANCE") and Path(env["B_PROVENANCE"]).is_file():
+        with open(env["B_PROVENANCE"], "a") as f:
+            f.write(f"host       {os.uname().nodename} (local)\n")
+    os.execvpe(cmd[0], cmd, env)
+
+
+# ------------------------------------------------------------------ remote VM pool (B_REMOTE=mdai|auto)
+# A whole pinned run executes on a borrowed host: pinned inputs + the run's
+# tree go to ~/fsc-offload/runs/<id> by rsync, the command runs there, logs and
+# verdict inputs (everything under */runs/ and WORKDIR, < 24 MiB a file) come
+# back, the remote run dir is deleted (also on failure, kill or ssh loss) and
+# every process of the job is killed.  Nothing persists there: the cache
+# (QEMU bundle, pins, guest kernel/modules/firmware/OVMF) is removed with all of
+# ~/fsc-offload after REMOTE_IDLE s without remote jobs (a local detached timer;
+# no daemon or cron on the remote host).  QEMU is our locally built binary,
+# shipped with its own glibc/library closure and loader (the host's glibc is
+# older), so the emulator, models, guest kernel, modules, firmware, busybox and
+# OVMF are bit-identical to a local run; the host is recorded in provenance.
+REMOTE_HOSTS = {"mdai": dict(slots=16, mem=64 << 10, disk=40 << 30, load_max=40.0)}
+RBASE = "fsc-offload"
+REMOTE_IDLE = int(os.environ.get("B_REMOTE_IDLE") or 1800)
+REMOTE_MAXFILE = "24M"
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
+       "-o", "ServerAliveCountMax=4"]
+
+
+def rdir(host):
+    d = VMDIR / f"remote-{host}"
+    (d / "holders").mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def rssh(host, script, check=True, input=None, timeout=120):
+    r = subprocess.run(SSH + [host, "bash -s"], input=(script if input is None else input),
+                       capture_output=True, text=True, timeout=timeout)
+    if check and r.returncode != 0:
+        raise BuildError(f"remote {host}: rc {r.returncode}: {(r.stderr or r.stdout).strip()[:300]}")
+    return r
+
+
+def rhome(host):
+    f = rdir(host) / "home"
+    if f.exists():
+        return f.read_text().strip()
+    h = rssh(host, 'echo "$HOME"').stdout.strip()
+    f.write_text(h + "\n")
+    return h
+
+
+def rsync(args, timeout=1800):
+    r = subprocess.run(["rsync", "-e", " ".join(SSH), *args], capture_output=True, text=True, timeout=timeout)
+    if r.returncode not in (0, 24):       # 24: some source files vanished (live run dirs)
+        raise BuildError(f"rsync {' '.join(args[-2:])}: rc {r.returncode}: {r.stderr.strip()[:300]}")
+    return r
+
+
+def remote_probe(host, max_age=20):
+    """(load1, bytes used under ~/fsc-offload), cached briefly."""
+    f = rdir(host) / "probe.json"
+    try:
+        d = json.loads(f.read_text())
+        if time.time() - d["t"] < max_age:
+            return d["load"], d["used"]
+    except Exception:
+        pass
+    r = rssh(host, f'read l _ < /proc/loadavg; u=$(du -sb ~/{RBASE} 2>/dev/null | cut -f1); echo "$l ${{u:-0}}"',
+             timeout=60)
+    load, used = r.stdout.split()[:2]
+    d = dict(t=time.time(), load=float(load), used=int(used))
+    f.write_text(json.dumps(d))
+    return d["load"], d["used"]
+
+
+def remote_holders(host):
+    out = []
+    for p in (rdir(host) / "holders").glob("*.json"):
+        try:
+            h = json.loads(p.read_text())
+            if proc_start(h["owner"]) == h.get("owner_start"):
+                out.append(h)
+                continue
+        except Exception:
+            pass
+        p.unlink(missing_ok=True)
+    return out
+
+
+def remote_acquire(host, mem, tag, wait=True):
+    """A slot in the host's pool (cap slots / guest RAM; backs off while its
+    load is above load_max or our disk use is at the cap).  Returns the record
+    file, or None (wait=False and nothing free)."""
+    cfg, d = REMOTE_HOSTS[host], rdir(host)
+    me = os.getpid()
+    said = None
+    while True:
+        why = None
+        with open(d / "pool.lock", "a+") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            hs = remote_holders(host)
+            used_mem = sum(h["mem"] for h in hs)
+            if len(hs) >= cfg["slots"]:
+                why = f"all {cfg['slots']} remote slots busy"
+            elif used_mem + mem > cfg["mem"]:
+                why = f"remote guest RAM {used_mem}+{mem} MiB > {cfg['mem']}"
+            else:
+                try:
+                    load, du = remote_probe(host)
+                except Exception as e:
+                    load, du, why = 0, 0, f"host unreachable ({e})"
+                if not why and load > cfg["load_max"]:
+                    why = f"host load {load:.0f} > {cfg['load_max']:.0f}: backing off"
+                elif not why and du > cfg["disk"]:
+                    why = f"our disk use there {du >> 30} GiB > {cfg['disk'] >> 30}"
+            if not why:
+                rec = dict(owner=me, owner_start=proc_start(me), mem=mem, tag=tag[:200], since=time.time())
+                p = d / "holders" / f"{me}.json"
+                p.write_text(json.dumps(rec))
+                (d / "last-used").touch()
+                return p
+        if not wait:
+            return None
+        if said != why:
+            log(f"remote {host}: waiting: {why}")
+            said = why
+        time.sleep(5)
+
+
+def lib_closure(paths):
+    """Shared-library closure (ldd) of local binaries: {soname: real path}."""
+    libs = {}
+    for p in paths:
+        r = subprocess.run(["ldd", str(p)], capture_output=True, text=True)
+        for line in r.stdout.splitlines():
+            m = re.match(r"\s*(\S+)\s+=>\s+(/\S+)", line)
+            if m:
+                libs[m.group(1)] = os.path.realpath(m.group(2))
+    return libs
+
+
+QEMU_WRAPPER = r'''#!/bin/sh
+# fsc QEMU with its own glibc + libraries (built on the fsc host; shipped by b)
+d=$(cd "$(dirname "$0")/.." && pwd)
+exec "$d/lib/ld-linux-x86-64.so.2" --library-path "$d/lib" --argv0 "$0" "$d/bin/qemu-system-x86_64.real" -L "$d/share/qemu" "$@"
+'''
+
+
+def remote_qemu_bundle(key, qbin, extra_so):
+    """Local staging of the relocatable QEMU bundle (bin/ wrapper + .real,
+    lib/ = loader + closure of QEMU and of the models it dlopens, share/qemu)."""
+    b = STORE / "remote" / f"qemu-{key}"
+    prefix = Path(qbin).parent.parent
+    (b / "bin").mkdir(parents=True, exist_ok=True)
+    (b / "lib").mkdir(exist_ok=True)
+    real = b / "bin/qemu-system-x86_64.real"
+    if not real.exists():
+        shutil.copy2(qbin, real)
+        w = b / "bin/qemu-system-x86_64"
+        w.write_text(QEMU_WRAPPER)
+        w.chmod(0o755)
+        sh = prefix / "share/qemu"
+        if sh.is_dir():
+            shutil.copytree(sh, b / "share/qemu", symlinks=False,
+                            ignore=shutil.ignore_patterns("edk2-*"), dirs_exist_ok=True)
+        shutil.copy2(os.path.realpath("/lib64/ld-linux-x86-64.so.2"), b / "lib/ld-linux-x86-64.so.2")
+    for so, real_p in lib_closure([qbin, *extra_so]).items():
+        if not (b / "lib" / so).exists():
+            shutil.copy2(real_p, b / "lib" / so)
+    return b
+
+
+def remote_host_files(kver, ovmf):
+    """Guest-side host files a run reads by absolute path: kernel, modules,
+    firmware, busybox, OVMF images.  Staged locally (links), keyed by kver."""
+    s = STORE / "remote" / f"host-{kver}-v2"
+    if not (s / ".complete").exists():
+        (s / "kernel").mkdir(parents=True, exist_ok=True)
+        (s / "modprobe.d").mkdir(exist_ok=True)
+        for d in ("/lib/modprobe.d", "/etc/modprobe.d"):         # merged; /etc overrides like modprobe does
+            for f in sorted(Path(d).glob("*.conf")) if Path(d).is_dir() else []:
+                if f.is_file():
+                    shutil.copy2(f, s / "modprobe.d" / f.name)
+        k = next((p for p in [ROOT / "fakegpu/runs/.kernel" / f"vmlinuz-{kver}", Path(f"/boot/vmlinuz-{kver}")]
+                  if p.is_file() and os.access(p, os.R_OK)), None)
+        if not k:
+            raise BuildError(f"remote: no readable guest kernel vmlinuz-{kver}")
+        shutil.copy2(k, s / "kernel" / f"vmlinuz-{kver}")
+        shutil.copy2("/usr/bin/busybox", s / "busybox")
+        # GUEST_TOOLS: extra host binaries multi.sh puts in every initrd (G1c: util-linux
+        # rtcwake), with their library closure at the paths the guest loader expects
+        gt = s / "guest-tools"
+        for t in (os.environ.get("B_GUEST_TOOLS") or "/usr/sbin/rtcwake").split():
+            if not os.access(t, os.X_OK):
+                continue
+            (gt / "bin").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(t, gt / "bin" / Path(t).name)
+            r = subprocess.run(["ldd", t], capture_output=True, text=True)
+            for lib in re.findall(r"(/\S+)", r.stdout):
+                if Path(lib).exists():
+                    (gt / lib.lstrip("/")).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(os.path.realpath(lib), gt / lib.lstrip("/"))
+        (s / ".complete").write_text(kver + "\n")
+    (s / "ovmf").mkdir(exist_ok=True)
+    for name, src in ovmf.items():
+        if Path(src).is_file() and not (s / "ovmf" / name).exists():
+            shutil.copy2(src, s / "ovmf" / name)
+    return s
+
+
+def remote_cache_has(host, rb):
+    r = rssh(host, f'cd ~/{RBASE}/cache 2>/dev/null && find . -maxdepth 3 -name .complete -printf "%h\\n"', check=False)
+    return set(l[2:] for l in r.stdout.split())
+
+
+def remote_ship(host, rb, have, rel, src, extra_args=(), contents=True):
+    """rsync src (dir contents) to <rb>/cache/<rel>/ once (.complete marker)."""
+    if rel in have:
+        return
+    dst = f"{host}:{rb}/cache/{rel}/"
+    rssh(host, f"mkdir -p {rb}/cache/{rel}")
+    rsync(["-a", *extra_args, f"{src}/" if contents else str(src), dst])
+    rssh(host, f"touch {rb}/cache/{rel}/.complete")
+    have.add(rel)
+
+
+# PATH shims on the remote host: modprobe/modinfo resolve against the shipped
+# module tree (harnesses that do not know MODROOT still get our modules).
+REMOTE_SHIMS = {
+    "modprobe": '#!/bin/bash\ncase " $* " in *" -d "*|*" --dirname"*) exec /usr/sbin/modprobe "$@" ;; esac\n'
+                'exec /usr/sbin/modprobe -d "$MODROOT" -C "$MODROOT/modprobe.d" "$@"\n',
+    "modinfo": '#!/bin/bash\ncase " $* " in *" -b "*|*" --basedir"*) exec /usr/sbin/modinfo "$@" ;; esac\n'
+               'exec /usr/sbin/modinfo -b "$MODROOT" "$@"\n',
+}
+# auto mode only sends commands whose harness reads every guest-side host file
+# through MODROOT/BUSYBOX (others would mix in the remote host's busybox/firmware)
+REMOTE_AUTO_OK = re.compile(os.environ.get("B_REMOTE_AUTO_OK") or r"harness/multi/multi\.sh")
+def remote_needs_rtcwake(argv, shadow):
+    """The command (or an IGT list / device guest script it names) suspends the guest."""
+    txt = " ".join(argv)
+    if REMOTE_SUSPEND.search(txt):
+        return True
+    files = []
+    for m in re.finditer(r"igt:([^\s,\"']+)", txt):
+        for x in m.group(1).split("+"):
+            files += [shadow / x, shadow / "fakegpu/multi/igt/lists" / f"{x}.txt"]
+    for d in set(re.findall(r"(?:^|[\s\"'])([a-z][a-z0-9_-]*)(?::|(?=[\s\"']|$))", txt)):
+        files += [shadow / "harness/multi/devices" / d / "guest.sh"] + list(shadow.glob(f"*/multi/{d}/guest.sh"))
+    for f in files:
+        try:
+            if f.is_file() and re.search(r"rtcwake|suspend", f.read_text(errors="replace")):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+REMOTE_SUSPEND = re.compile(r"suspend|rtcwake|s2idle|hibernat|\bresume\b", re.I)
+REMOTE_AUTO_NO = re.compile(r"\bsudo\b|\bdotnet\b|DISPLAY=")
+
+
+REMOTE_JOB = r'''#!/bin/bash
+# one remote b job: run, report rc, wait for "clean" (or ssh loss), then kill
+# every process of the job and delete the run dir.
+RUN=$1
+cleanup() {
+    trap - EXIT HUP TERM INT
+    [[ -n "${JP:-}" ]] && { kill -TERM -- -"$JP" 2>/dev/null; sleep 2; kill -KILL -- -"$JP" 2>/dev/null; }
+    rm -rf -- "$RUN"
+    # last: this script's own command line names $RUN, so pkill may end it here
+    pkill -KILL -f -- "[${RUN:0:1}]${RUN:1}/" 2>/dev/null
+}
+trap cleanup EXIT HUP TERM INT
+exec 3<&0     # background jobs get /dev/null as stdin unless told otherwise
+( while IFS= read -r l; do [[ "$l" == clean ]] && break; done; kill -TERM $$ ) <&3 &
+WP=$!
+setsid bash -c '
+    while IFS= read -r -d "" kv; do export "$kv"; done < "$0/env0"
+    mapfile -d "" -t argv < "$0/argv0"
+    cd "$(cat "$0/cwd")" || exit 97
+    exec timeout -k 60 "$(cat "$0/max")" "${argv[@]}"' "$RUN" </dev/null &
+JP=$!
+wait $JP; rc=$?
+kill "$WP" 2>/dev/null; wait "$WP" 2>/dev/null
+echo $rc > "$RUN/rc"
+echo "[b remote] job done rc=$rc" >&2
+while IFS= read -r l <&3; do [[ "$l" == clean ]] && break; done   # copy-back done (or ssh lost: EOF)
+exit 0
+'''
+
+
+def remote_run(host, P, shadow, pins, env, cmd, cwd):
+    """Run cmd (already mapped into the shadow root) on host; returns rc."""
+    t0 = time.time()
+    cfg = REMOTE_HOSTS[host]
+    mem = int(os.environ.get("B_REMOTE_MEM") or os.environ.get("B_VM_MEM") or 4096)
+    rid = P.name
+    hold = remote_acquire(host, mem, " ".join(cmd)[:200])
+    home = rhome(host)
+    rb = f"{home}/{RBASE}"
+    run = f"{rb}/runs/{rid}"
+    rr = f"{run}/root"
+    try:
+        rssh(host, f"mkdir -p {rb}/cache {run}/root {run}/ext {run}/pin {run}/tmp && chmod 700 {rb}")
+        have = remote_cache_has(host, rb)
+        mapping = {}
+        # pinned artifacts -> cache/pins/<comp>/<key> (qemu: relocatable bundle)
+        so_files = [p for c, (k, p, m) in pins.items() if str(p).endswith(".so")]
+        for c, (k, p, m) in pins.items():
+            if c == "qemu":
+                b = remote_qemu_bundle(k, p, so_files)
+                rel = f"qemu/{k}"
+                have.discard(rel)                 # bundle libs may have grown: rsync is incremental
+                remote_ship(host, rb, have, rel, b)
+                mapping[str(Path(p).parent.parent)] = f"{rb}/cache/{rel}"
+            else:
+                src = Path(p).parent
+                rel = f"pins/{re.sub(r'[^A-Za-z0-9_.-]', '_', c)}/{k}"
+                remote_ship(host, rb, have, rel, src, ["-L"])
+                mapping[str(src)] = f"{rb}/cache/{rel}"
+        # guest-side host files
+        kver = env.get("KVER") or "7.0.0-48-generic"
+        ovmf = {"OVMF.fd": env.get("OVMF_FD") or "/usr/share/ovmf/OVMF.fd",
+                "OVMF_CODE_4M.fd": env.get("OVMF_CODE") or "/usr/share/OVMF/OVMF_CODE_4M.fd"}
+        hs = remote_host_files(kver, ovmf)
+        hrel = f"host/{kver}-v2"     # v2: + guest-tools
+        if hrel not in have:
+            rssh(host, f"mkdir -p {rb}/cache/{hrel}/modroot/lib/modules {rb}/cache/{hrel}/modroot/lib/firmware")
+            rsync(["-a", f"/lib/modules/{kver}", f"{host}:{rb}/cache/{hrel}/modroot/lib/modules/"])
+            rsync(["-a", "/lib/firmware/", f"{host}:{rb}/cache/{hrel}/modroot/lib/firmware/"])
+            rsync(["-a", "--exclude", "modprobe.d", f"{hs}/", f"{host}:{rb}/cache/{hrel}/"])
+            rsync(["-a", f"{hs}/modprobe.d/", f"{host}:{rb}/cache/{hrel}/modroot/modprobe.d/"])
+            rssh(host, f"touch {rb}/cache/{hrel}/.complete")
+        else:
+            rsync(["-a", f"{hs}/ovmf/", f"{host}:{rb}/cache/{hrel}/ovmf/"])
+        hc = f"{rb}/cache/{hrel}"
+        # the run tree: the shadow root, dereferenced, minus bulk / build outputs / pins
+        overl, skip = [], []
+        for dp, dns, fns in os.walk(shadow):
+            for n in dns + fns:
+                pp = Path(dp) / n
+                if pp.is_symlink():
+                    t = os.path.realpath(pp)
+                    if t.startswith(str(STORE) + "/") or t.startswith(str(ROOT / ".cache") + "/"):
+                        rel = str(pp.relative_to(shadow))
+                        overl.append((rel, t))
+                        skip.append("/" + rel)
+        exf = P / "remote-exclude.txt"
+        exf.write_text("\n".join(["/.cache", "/.git", "/bin", "/obj", "runs/", "/fakegpu/qemu", "/fakegpu/igt",
+                                  "bin/Debug/", "bin/Release/", "obj/", "*.img", "*.qcow2", "/.wave/tmp"] + skip) + "\n")
+        rsync(["-a", "-L", "--max-size", REMOTE_MAXFILE, "--exclude-from", str(exf), f"{shadow}/", f"{host}:{rr}/"])
+        rsync(["-a", f"{P}/", f"{host}:{run}/pin/", "--exclude", "root", "--exclude", "remote-*"])
+        # path mapping: longest local prefix first
+        ext = {}
+        wd = env.get("WORKDIR")
+        if wd:
+            wda = os.path.abspath(wd)
+            if not (wda + "/").startswith((str(ROOT) + "/", str(shadow) + "/")):
+                ext[wda] = f"{run}/ext/w0"
+        # B_REMOTE_SHIP: extra files/dirs the job reads (own kernels, initramfs, disk
+        # images; any size): in-tree paths go to the same place in the remote tree,
+        # others to <run>/ext/sN/<name>; paths in env/args are rewritten either way
+        for i, x in enumerate((os.environ.get("B_REMOTE_SHIP") or "").split()):
+            xa = os.path.abspath(x)
+            if not os.path.exists(xa):
+                raise BuildError(f"B_REMOTE_SHIP: {x} does not exist")
+            try:
+                rel = str(Path(xa).relative_to(ROOT))
+                dst = f"{rr}/{rel}"
+            except ValueError:
+                dst = f"{run}/ext/s{i}/{Path(xa).name}"
+                mapping.setdefault(xa, dst)
+            rssh(host, f"mkdir -p '{os.path.dirname(dst)}'")
+            rsync(["-a", "-L", xa + ("/" if os.path.isdir(xa) else ""), f"{host}:{dst}" + ("/" if os.path.isdir(xa) else "")])
+        mapping.update(ext)
+        mapping.update({str(P): f"{run}/pin", str(shadow): rr, str(ROOT): rr, str(STORE): f"{run}/store"})
+        for od in (os.environ.get("B_PIN_DIR"),):        # an enclosing pinned run's shadow is the same tree
+            if od and Path(od, "root").is_dir() and str(Path(od)) != str(P):
+                mapping[str(Path(od, "root"))] = rr
+        order = sorted(mapping, key=len, reverse=True)
+
+        def mp(s):
+            for a in order:
+                if s == a or s.startswith(a + "/"):
+                    return mapping[a] + s[len(a):]
+            return s
+
+        def mp_text(v):
+            for a in order:
+                v = re.sub(re.escape(a) + r"(?=/|\b|$)", mapping[a], v)
+            return v
+        lines = []
+        for rel, t in overl:
+            tgt = mp(t)
+            if tgt == t:      # a STORE file outside the shipped pins: skip (the harness falls back or fails loudly)
+                continue
+            lines.append(f'mkdir -p "$(dirname {rr}/{rel})"; rm -rf {rr}/{rel}; ln -s {tgt} {rr}/{rel}')
+        # dirs a run expects to exist; the guest kernel where multi/probe look for it
+        runs_dirs = sorted({str(p.relative_to(ROOT)) for p in ROOT.glob("*/runs")} |
+                           {str(p.relative_to(ROOT)) for p in ROOT.glob("*/*/runs")})
+        for rdn in runs_dirs:
+            lines.append(f"mkdir -p {rr}/{rdn}")
+        lines.append(f"mkdir -p {rr}/fakegpu/runs/.kernel && ln -sf {hc}/kernel/vmlinuz-{kver} "
+                     f"{rr}/fakegpu/runs/.kernel/vmlinuz-{kver}")
+        rssh(host, "\n".join(lines) + "\n")
+        # environment
+        drop = {"PATH", "HOME", "TMPDIR", "DISPLAY", "WAYLAND_DISPLAY", "SHELL", "OLDPWD", "PWD", "LS_COLORS",
+                "B_VM_DIR", "B_BUILD_SLOT_DIR", "B_REMOTE", "MAIL", "SSH_AUTH_SOCK", "SSH_CONNECTION",
+                "SSH_CLIENT", "SSH_TTY", "DBUS_SESSION_BUS_ADDRESS", "XAUTHORITY", "B_STORE"}
+        renv = {k: mp_text(v) for k, v in env.items()
+                if k not in drop and not k.startswith(("XDG_", "DBUS", "GNOME", "GTK", "QT_", "SESSION",
+                                                       "WINDOWID", "KONSOLE", "VTE", "TERM_PROGRAM"))}
+        renv.update(HOME=home, TMPDIR=f"{run}/tmp", PATH=f"{run}/shim:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                    B_VM_HELD="remote", B_BUILD_HELD="1", B_HOST=host, B_REMOTE_RUN=run, KVER=kver,
+                    MODROOT=f"{hc}/modroot", BUSYBOX=f"{hc}/busybox", GUEST_TOOLS=f"{hc}/guest-tools",
+                    OVMF_FD=f"{hc}/ovmf/OVMF.fd", OVMF_CODE=f"{hc}/ovmf/OVMF_CODE_4M.fd",
+                    B_VM_DIR=f"{run}/vm", B_BUILD_SLOT_DIR=f"{run}/bslots", PWD=mp(str(cwd)))
+        if "B_ROOT" in env:
+            renv["B_ROOT"] = rr
+        mx = int(os.environ.get("B_REMOTE_MAX") or VM_HARD_MAX)
+        jd = P / "remote-job"
+        jd.mkdir(exist_ok=True)
+        (jd / "env0").write_bytes(b"".join(f"{k}={v}".encode() + b"\0" for k, v in renv.items()))
+        (jd / "argv0").write_bytes(b"".join(mp_text(a).encode() + b"\0" for a in cmd))
+        (jd / "cwd").write_text(mp(str(cwd)) + "\n")
+        (jd / "max").write_text(f"{mx}\n")
+        (jd / "job.sh").write_text(REMOTE_JOB)
+        (jd / "shim").mkdir(exist_ok=True)
+        for n, t in REMOTE_SHIMS.items():
+            (jd / "shim" / n).write_text(t)
+            (jd / "shim" / n).chmod(0o755)
+        rsync(["-a", f"{jd}/", f"{host}:{run}/"])
+        if wd and os.path.abspath(wd) in ext:
+            Path(wd).mkdir(parents=True, exist_ok=True)
+        log(f"remote {host}: run {rid} set up in {time.time() - t0:.0f}s; running {' '.join(cmd)[:100]}")
+        # run: stdin stays open (closing it = ssh lost -> the job kills itself + deletes its dir)
+        job = subprocess.Popen(SSH + [host, f"bash {run}/job.sh {run}"], stdin=subprocess.PIPE, text=True)
+        try:
+            while True:
+                r = subprocess.run(SSH + [host, f"cat {run}/rc 2>/dev/null"], capture_output=True, text=True,
+                                   timeout=60)
+                if r.stdout.strip():
+                    rc = int(r.stdout.strip())
+                    break
+                if job.poll() is not None:
+                    raise BuildError(f"remote {host}: job session ended without a result (rc {job.returncode})")
+                time.sleep(3)
+            # copy back: everything under */runs/ (and the external WORKDIR), small files only
+            flt = ["--max-size", REMOTE_MAXFILE, "--exclude", ".kernel/", "--exclude", "*.img",
+                   "--exclude", "*.qcow2", "--exclude", "*.cpio*", "--exclude", "initrd/",
+                   "--exclude", "esp/", "--exclude", "vmlinuz*", "--exclude", "*.so", "--exclude", "*.EFI",
+                   "--exclude", "*.efi", "--exclude", "*.zst"]
+            for rdn in runs_dirs:                    # into the real dir (candidate trees link runs/ to the shared one)
+                dst = os.path.realpath(ROOT / rdn)
+                if os.path.isdir(dst):
+                    rsync(["-a", *flt, f"{host}:{rr}/{rdn}/", f"{dst}/"])
+            for a, b in ext.items():
+                rsync(["-a", *flt, f"{host}:{b}/", f"{a}/"])
+        finally:
+            try:
+                job.stdin.write("clean\n")
+                job.stdin.close()
+            except Exception:
+                pass
+            try:
+                job.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                job.kill()
+            rssh(host, f"rm -rf {run}; pkill -KILL -u \"$USER\" -f -- '[{run[0]}]{run[1:]}/' ; true", check=False)
+        log(f"remote {host}: run {rid} rc={rc} ({time.time() - t0:.0f}s incl. transfer); remote run dir deleted")
+        return rc
+    finally:
+        hold.unlink(missing_ok=True)
+        (rdir(host) / "last-used").touch()
+        remote_idle_timer(host)
+
+
+def remote_idle_timer(host):
+    """Detached local timer: removes all of ~/fsc-offload once the pool has
+    been idle REMOTE_IDLE s.  One per host (lock); exits after cleaning."""
+    subprocess.Popen([sys.executable, "-I", os.path.realpath(__file__), "remote", "idle-clean", host],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=open(rdir(host) / "idle.log", "a"), start_new_session=True, cwd="/")
+
+
+def remote_clean(host, force=False):
+    if remote_holders(host) and not force:
+        sys.exit(f"remote {host}: {len(remote_holders(host))} job(s) running; use --force to kill them")
+    # only b's own layout (runs/, cache/); anything else under ~/fsc-offload belongs to
+    # someone using the host by hand and is reported, never touched
+    r = rssh(host, f'''pkill -KILL -u "$USER" -f '[/]{RBASE}/(runs|cache)/' 2>/dev/null; sleep 1
+rm -rf ~/{RBASE}/runs ~/{RBASE}/cache
+rmdir ~/{RBASE} 2>/dev/null
+if [ -e ~/{RBASE}/runs ] || [ -e ~/{RBASE}/cache ]; then echo "LEFT: b's runs/cache still exist"; fi
+if [ -e ~/{RBASE} ]; then echo "OTHER: ~/{RBASE} kept: not b's: $(ls -A ~/{RBASE} | tr '\\n' ' ')"; fi
+p=$(pgrep -u "$USER" -af '[/]{RBASE}/(runs|cache)/'); [ -n "$p" ] && echo "LEFT: processes: $p"
+true''', check=False)
+    left = [l for l in r.stdout.splitlines() if l.startswith("LEFT")]
+    for l in r.stdout.splitlines():
+        if l.startswith("OTHER"):
+            log(f"remote {host}: {l}")
+    for f in ("probe.json",):
+        (rdir(host) / f).unlink(missing_ok=True)
+    if left:
+        log(f"remote {host}: clean incomplete: {'; '.join(left)}")
+        return 1
+    log(f"remote {host}: clean: ~/{RBASE} removed, no processes of ours left")
+    return 0
+
+
+def cmd_remote(args):
+    """b remote status [HOST] | clean [HOST] [--force] | idle-clean HOST"""
+    sub = args[0] if args else "status"
+    hosts = [a for a in args[1:] if not a.startswith("--")] or list(REMOTE_HOSTS)
+    if sub == "clean":
+        return max(remote_clean(h, "--force" in args) for h in hosts)
+    if sub == "idle-clean":
+        h = hosts[0]
+        lf = open(rdir(h) / "idle.lock", "a+")
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0                           # a timer is already running
+        while True:
+            time.sleep(60)
+            try:
+                last = (rdir(h) / "last-used").stat().st_mtime
+            except OSError:
+                last = 0
+            if not remote_holders(h) and time.time() - last >= REMOTE_IDLE:
+                log(f"remote {h}: idle {REMOTE_IDLE}s: cleaning")
+                return remote_clean(h)
+    if sub == "status":
+        for h in hosts:
+            hs = remote_holders(h)
+            print(f"remote {h}: {len(hs)} job(s) from here: " + "; ".join(f"pid {x['owner']} {x['mem']}M "
+                  f"{time.time() - x['since']:.0f}s {x['tag'][:60]}" for x in hs))
+            r = rssh(h, f'''read l1 l5 l15 _ < /proc/loadavg; echo "load $l1 $l5 $l15; MemAvailable $(awk '/MemAvailable/ {{print int($2/1024)}}' /proc/meminfo) MiB; disk free $(df -h --output=avail ~ | tail -1)"
+if [ -e ~/{RBASE} ]; then echo "~/{RBASE}: $(du -sh ~/{RBASE} | cut -f1)"; ls -1 ~/{RBASE}/runs 2>/dev/null | sed 's/^/  run /'; (cd ~/{RBASE}/cache 2>/dev/null && find . -maxdepth 3 -name .complete -printf '  cache %h\\n'); else echo "~/{RBASE}: absent (nothing of ours there)"; fi
+p=$(pgrep -u "$USER" -af '[/]{RBASE}/'); if [ -n "$p" ]; then echo "processes:"; echo "$p" | cut -c1-150 | sed 's/^/  /'; else echo "processes: none of ours"; fi''',
+                     check=False, timeout=60)
+            print("  " + (r.stdout.strip() or r.stderr.strip()).replace("\n", "\n  "))
+        return 0
+    sys.exit("usage: b remote status [HOST] | clean [HOST] [--force]")
+
+
+def remote_status_lines():
+    out = []
+    for h, cfg in REMOTE_HOSTS.items():
+        d = VMDIR / f"remote-{h}"
+        if not d.exists():
+            out.append(f"remote {h}: unused (B_REMOTE={h} or auto)")
+            continue
+        hs = remote_holders(h)
+        try:
+            pr = json.loads((d / "probe.json").read_text())
+            ld = f"load {pr['load']:.0f} ({time.time() - pr['t']:.0f}s ago), our disk {pr['used'] >> 20} MiB"
+        except Exception:
+            ld = "not probed"
+        try:
+            idle = f"idle {time.time() - (d / 'last-used').stat().st_mtime:.0f}s (cleaned after {REMOTE_IDLE}s)"
+        except OSError:
+            idle = ""
+        out.append(f"remote {h}: {len(hs)}/{cfg['slots']} jobs, {sum(x['mem'] for x in hs)}/{cfg['mem']} MiB; "
+                   f"{ld}; {idle if not hs else 'active'}")
+        for x in hs:
+            out.append(f"  remote {h}  {x['mem']:5}M {time.time() - x['since']:6.0f}s pid {x['owner']}: {x['tag'][:100]}")
+    return out
+
+
+def remote_choice(argv=()):
+    """B_REMOTE: a host name (always), 'auto' (a free remote slot when the
+    local VM queue is backed up), empty/0 = local."""
+    v = os.environ.get("B_REMOTE", "").strip()
+    if not v or v in ("0", "local", "no"):
+        return None
+    if v in REMOTE_HOSTS:
+        return v
+    if v == "auto":
+        txt = " ".join(argv)
+        if not REMOTE_AUTO_OK.search(txt) or REMOTE_AUTO_NO.search(txt):
+            return None
+        ws = vm_records("waiters")
+        if len(ws) >= int(os.environ.get("B_REMOTE_AUTO_WAITERS") or 3):
+            for h in REMOTE_HOSTS:
+                p = remote_acquire(h, int(os.environ.get("B_REMOTE_MEM") or 4096), "probe", wait=False)
+                if p:
+                    p.unlink(missing_ok=True)
+                    return h
+        return None
+    log(f"B_REMOTE={v}: unknown host (known: {', '.join(REMOTE_HOSTS)}); running locally")
+    return None
+
+
+# ------------------------------------------------------------------ retention (slim / prune)
+RUN_BASES = "fake*/runs"
+SLIM_MIN = 512 << 10
+SLIM_DEL_DIRS = {"frames", "linux-frames", "initrd", "esp"}
+SLIM_DEL_EXT = (".cpio.gz", ".img")
+_art_index = None
+
+
+def artifact_index():
+    """sha256 -> immutable path, for everything a run may have copied."""
+    global _art_index
+    if _art_index is None:
+        idx = {}
+        bd = STORE / "builds"
+        for meta in bd.glob("*/*/META.json") if bd.is_dir() else []:
+            if meta.parent.name == "current":   # moves; link the immutable key dir
+                continue
+            try:
+                m = json.loads(meta.read_text())
+                if m.get("artifact_sha256"):
+                    idx.setdefault(m["artifact_sha256"], str(meta.parent / m["artifact"]))
+            except Exception:
+                pass
+        for k in ROOT.glob(RUN_BASES + "/.kernel/*"):
+            if k.is_file():
+                idx.setdefault(sha_file_memo(k), str(k))
+        save_memo()
+        _art_index = idx
+    return _art_index
+
+
+def run_verdict(d):
+    """True PASS / False FAIL / None unknown, from the harness's own records."""
+    sm = d / "summary.txt"
+    if sm.exists():
+        t = sm.read_text(errors="replace")
+        return True if "CHECK: PASS" in t else False if "CHECK: FAIL" in t else None
+    rt = d / "result.txt"
+    if rt.exists():
+        t = rt.read_text(errors="replace")
+        if re.search(r"^fail=", t, re.M):
+            return False
+        rcs = re.findall(r"(?<![\w])rc=(\d+)", t)
+        return all(r == "0" for r in rcs) if rcs or "png=" in t else None
+    return None
+
+
+def slim(d, passed, dry=False):
+    """Retention for one run dir.  FAIL (or KEEP_ARTIFACTS=1): keep all.
+    PASS: drop regenerable bulk, link store copies by hash.  Returns bytes freed."""
+    d = Path(d)
+    if not d.is_dir() or d.is_symlink():
+        return 0
+    if os.environ.get("KEEP_ARTIFACTS") == "1":
+        if not dry:
+            (d / ".keep").write_text("KEEP_ARTIFACTS=1\n")
+        return 0
+    if not passed or (d / ".keep").exists():
+        return 0
+    golden = None
+    rt = d / "result.txt"
+    if rt.exists():
+        m = re.search(r"^golden=(.+)$", rt.read_text(errors="replace"), re.M)
+        golden = Path(m.group(1)) if m else None
+    acts, freed = [], 0
+
+    def drop(p, why):
+        nonlocal freed
+        try:
+            sz = sum(f.stat().st_size for f in p.rglob("*") if f.is_file() and not f.is_symlink()) \
+                if p.is_dir() else p.stat().st_size
+        except OSError:
+            sz = 0
+        freed += sz
+        acts.append(f"removed {sz:>11} {p.relative_to(d)}  ({why})")
+        if not dry:
+            rmtree_force(p) if p.is_dir() else p.unlink(missing_ok=True)
+
+    def link(p, target, sha, why):
+        nonlocal freed
+        sz = p.stat().st_size
+        freed += sz
+        acts.append(f"linked  {sz:>11} {p.relative_to(d)} -> {target}  sha256={sha[:16]} ({why})")
+        if not dry:
+            tmp = p.with_name(p.name + ".blink")
+            tmp.unlink(missing_ok=True)
+            tmp.symlink_to(target)
+            os.replace(tmp, p)
+
+    for dp, dns, fns in os.walk(d):
+        dpp = Path(dp)
+        for n in list(dns):
+            sub = dpp / n
+            if sub.is_symlink():
+                continue
+            if n in SLIM_DEL_DIRS or n.endswith("-esp"):
+                dns.remove(n)
+                drop(sub, "regenerable on PASS")
+            elif n.startswith("rr-") and ((sub / "manifest.json").exists() or any(sub.glob("replay.bin*"))):
+                dns.remove(n)
+                drop(sub, "record/replay recording of a PASS run")
+        for n in fns:
+            f = dpp / n
+            if f.is_symlink() or not f.is_file():
+                continue
+            if n.endswith(SLIM_DEL_EXT) or (n.endswith(".bin") and f.stat().st_size >= 64 << 10):
+                drop(f, "dump/scratch image on PASS")
+                continue
+            if golden and dpp == d and re.fullmatch(r"scanout(_pipe[A-D])?\.png", n):
+                g = golden if n == "scanout.png" else golden.with_name(golden.stem + n[7:])
+                if g.exists():   # resolve: g may sit in a pin's shadow root
+                    link(f, os.path.realpath(g), "", "matched its golden (PASS)")
+                    continue
+            if f.stat().st_size >= SLIM_MIN:
+                sha = sha_file(f)
+                tgt = artifact_index().get(sha)
+                if tgt and os.path.realpath(tgt) != os.path.realpath(f):
+                    link(f, tgt, sha, "pinned in the store")
+    if acts and dry:
+        print("\n".join(f"{d}: {a}" for a in acts), file=sys.stderr)
+    if acts and not dry:
+        with open(d / "RETENTION.txt", "a") as rf:
+            rf.write(f"# {time.strftime('%F %T')} b slim (PASS): freed {freed} bytes; KEEP_ARTIFACTS=1 keeps all\n")
+            rf.write("\n".join(acts) + "\n")
+    return freed
+
+
+def busy_paths():
+    out = []
+    for pd in Path("/proc").iterdir():
+        if not pd.name.isdigit():
+            continue
+        try:
+            out.append(os.readlink(pd / "cwd"))
+            out.append((pd / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace"))
+        except OSError:
+            pass
+    return "\n".join(out)
+
+
+def prune(older_h=2.0, dry=False):
+    """slim() every PASS run (or PASS check item) older than older_h hours in fake*/runs."""
+    now, freed, busy = time.time(), 0, busy_paths()
+    for base in sorted(ROOT.glob(RUN_BASES)):
+        for d in sorted(base.iterdir()):
+            if d.name.startswith(".") or not d.is_dir() or d.is_symlink() or (d / ".keep").exists():
+                continue
+            try:
+                age = now - max([d.stat().st_mtime] + [f.stat().st_mtime for f in d.iterdir() if f.is_file()])
+            except OSError:
+                continue
+            if age < older_h * 3600 or str(d) in busy:
+                continue
+            v = run_verdict(d)
+            if v:
+                freed += slim(d, True, dry)
+            elif (d / "summary.txt").exists():   # failed check: slim its passing items
+                for st in d.glob("*.status"):
+                    try:
+                        if st.read_text().split()[0] == "0":
+                            freed += slim(d / st.name[:-7], True, dry)
+                    except (OSError, IndexError):
+                        pass
+    log(f"prune: {'would free' if dry else 'freed'} {freed >> 20} MiB (PASS runs older than {older_h} h)")
+    return freed
+
+
+TRIM_EXT = (".img", ".qcow2", ".raw", ".cpio", ".zst", ".EFI", ".efi", ".so", ".ko", ".xz")
+TRIM_DIRS = {"frames", "linux-frames", "initrd", "esp"}
+
+
+def trim(older_h=2.0, dry=False):
+    """Any verdict: in fake*/runs, delete bulk files not modified for older_h hours:
+    disk images, initrds/.gz, raw dumps (.bin >= 64 KiB), record/replay traces,
+    kernel/module/EFI/.so copies, frame dirs, and PNGs that are not goldens.
+    Logs, verdicts and text stay.  Skips .kernel/, .keep runs and busy runs."""
+    now, freed, n, busy = time.time(), 0, 0, busy_paths()
+    for base in sorted(ROOT.glob(RUN_BASES)):
+        for d in sorted(base.iterdir()):
+            if d.name.startswith(".") or not d.is_dir() or d.is_symlink() or (d / ".keep").exists() \
+                    or str(d) in busy:
+                continue
+            for dp, dns, fns in os.walk(d):
+                for f in fns:
+                    p_ = os.path.join(dp, f)
+                    try:
+                        st = os.lstat(p_)
+                    except OSError:
+                        continue
+                    if not os.path.isfile(p_) or os.path.islink(p_) or now - st.st_mtime < older_h * 3600:
+                        continue
+                    low = f.lower()
+                    inframes = any(part in TRIM_DIRS for part in Path(dp).relative_to(d).parts)
+                    bulk = (inframes or f.endswith(TRIM_EXT) or low.endswith(".gz")
+                            or (low.endswith(".bin") and st.st_size >= 64 << 10)
+                            or f == "replay.bin" or f.startswith("vmlinuz") or ".ko" in f
+                            or (low.endswith(".png") and "golden" not in p_.lower() and "expected" not in low))
+                    if bulk and st.st_size >= 4096:
+                        freed += st.st_size
+                        n += 1
+                        if dry:
+                            print(f"would drop {p_} ({st.st_size >> 10} KiB)")
+                        else:
+                            try:
+                                os.unlink(p_)
+                            except OSError:
+                                pass
+    log(f"trim: {'would free' if dry else 'freed'} {freed >> 20} MiB in {n} bulk file(s) older than {older_h} h (any verdict)")
+    return freed
+
+
+def disk_guard():
+    need = float(os.environ.get("B_MIN_FREE_GB", "8"))
+    free = shutil.disk_usage(ROOT).free / 2**30
+    if free >= need:
+        return
+    log(f"disk: {free:.1f} GiB free < {need:g}; running gc + prune of PASS-run bulk older than 2 h")
+    cmd_gc([])
+    prune(2.0)
+    trim(2.0)
+    free = shutil.disk_usage(ROOT).free / 2**30
+    if free < need:
+        log(f"REFUSING TO START: only {free:.1f} GiB free on {ROOT} (need {need:g}; B_MIN_FREE_GB).\n"
+            "  gc and the automatic prune were not enough.  Free space by hand, e.g.\n"
+            "    tools/build/b prune --older-than 0     (slim every finished PASS run now)\n"
+            "    tools/build/b gc --runs-older-than 1   (delete run dirs older than a day)\n"
+            "    du -sh fake*/runs/* | sort -h | tail   (find the big ones)")
+        sys.exit(RC_DISK)
+
+
+# ------------------------------------------------------------------ gc / status / warm
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def cmd_gc(args):
+    keep, dry, runs_days, drop_work, prune_runs = KEEP, False, None, False, False
+    it = iter(args)
+    for a in it:
+        if a == "--keep":
+            keep = int(next(it))
+        elif a == "--dry-run":
+            dry = True
+        elif a == "--drop-work":
+            drop_work = True
+        elif a == "--prune":
+            prune_runs = True
+        elif a == "--runs-older-than":
+            runs_days = float(next(it))
+        else:
+            sys.exit(f"gc: unknown arg {a}")
+    now = time.time()
+    referenced, freed = set(), 0
+
+    def rm(p, why):
+        nonlocal freed
+        sz = int(subprocess.run(["du", "-sb", str(p)], capture_output=True, text=True).stdout.split()[0] or 0) \
+            if os.path.exists(p) else 0
+        freed += sz
+        log(f"{'would remove' if dry else 'remove'} {p} ({sz >> 20} MiB, {why})")
+        if not dry:
+            rmtree_force(p)
+
+    for pj in (STORE / "pins").glob("*/pins.json") if (STORE / "pins").is_dir() else []:
+        try:
+            j = json.loads(pj.read_text())
+        except Exception:
+            continue
+        live = pid_alive(j.get("pid", 0)) or now - j.get("started", 0) < REF_AGE
+        if live:
+            for c, v in j.get("pins", {}).items():
+                referenced.add((cname(c), v[0]))
+        elif now - pj.stat().st_mtime > REF_AGE:
+            rm(pj.parent, "old pin")
+    comps = sorted(p.name for p in (STORE / "builds").iterdir()) if (STORE / "builds").is_dir() else []
+    for comp in comps:
+        d = bdir(comp)
+        if not d.is_dir():
+            continue
+        cur = os.readlink(d / "current") if (d / "current").is_symlink() else None
+        ks = sorted_builds(comp)
+        n = keep * 2 if comp == "efi" else keep
+        for i, k in enumerate(ks):
+            if i < n or k == cur or (comp, k) in referenced:
+                continue
+            rm(d / k, f"{comp}: not in last {n}, not current, not pinned in the last day")
+            (STORE / "used" / comp / k).unlink(missing_ok=True)
+        for s in d.glob(".staging-*"):
+            pid = int(s.name.rsplit("-", 1)[1])
+            if not pid_alive(pid):
+                rm(s, "abandoned staging")
+        for f in (d / ".failed").glob("*.log") if (d / ".failed").is_dir() else []:
+            if now - f.stat().st_mtime > REF_AGE:
+                rm(f, "old failure log")
+    if drop_work and (STORE / "work").exists():
+        wfd = lock(STORE / "locks/work-qemu.lock", "qemu work tree")
+        try:
+            rm(STORE / "work", "--drop-work (QEMU incremental tree)")
+        finally:
+            unlock(wfd)
+    for t in (STORE / "trash").iterdir() if (STORE / "trash").is_dir() else []:
+        if now - t.stat().st_mtime > REF_AGE:
+            rm(t, "trash older than a day")
+    if runs_days is not None:
+        runs = ROOT / "fakegpu/runs"
+        busy = subprocess.run(["bash", "-c", "ls -l /proc/[0-9]*/cwd 2>/dev/null"], capture_output=True,
+                              text=True).stdout
+        for r in runs.iterdir():
+            if r.name.startswith(".") or not r.is_dir():
+                continue
+            if now - r.stat().st_mtime > runs_days * 86400 and str(r) not in busy:
+                rm(r, f"run dir older than {runs_days} days")
+    log(f"gc: {'would free' if dry else 'freed'} {freed >> 20} MiB")
+    if prune_runs:
+        prune(2.0, dry)
+
+
+def cmd_status(args):
+    vm_status()
+    for l in remote_status_lines():
+        print(l)
+    if "--vm" in args:
+        return
+    print(f"store {STORE}  slots={SLOTS} jobs={JOBS} keep={KEEP}")
+    extra = sorted(p.name for p in (STORE / "builds").iterdir() if p.name not in ALL) \
+        if (STORE / "builds").is_dir() else []
+    for comp in ALL + extra:
+        ks = sorted_builds(comp)
+        cur = os.readlink(bdir(comp) / "current") if (bdir(comp) / "current").is_symlink() else "-"
+        print(f"{comp:10} current={cur:21} builds={len(ks)}  " + " ".join(ks[:4]))
+    ld = STORE / "locks"
+    for f in sorted([*(ld.iterdir() if ld.is_dir() else []), *(BUILD_SLOT_DIR.iterdir() if BUILD_SLOT_DIR.is_dir() else [])]):
+        fd = os.open(f, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"busy: {f.name}: {os.pread(fd, 200, 0).decode(errors='replace').strip()}")
+        finally:
+            os.close(fd)
+    pd = STORE / "pins"
+    if pd.is_dir():
+        for pj in sorted(pd.glob("*/pins.json")):
+            j = json.loads(pj.read_text())
+            if pid_alive(j["pid"]):
+                print(f"running pinned: {j['id']} {' '.join(j['cmd'])}")
+
+
+def cmd_warm(args):
+    comps = args or (["fsc", "efi", "coretests", "regscheck"]
+                     + [c for c, v in (("so", "B_SO"), ("qemu", "B_QEMU")) if os.environ.get(v) == "source"])
+    (STORE / "logs").mkdir(parents=True, exist_ok=True)
+    lf = STORE / "logs" / f"warm-{time.strftime('%m%d-%H%M%S')}-{os.getpid()}.log"
+    with open(lf, "w") as f:
+        subprocess.Popen([sys.executable, "-I", os.path.realpath(__file__), "build", *comps],
+                         stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                         start_new_session=True, cwd=ROOT)
+    print(f"warming {' '.join(comps)} in the background; log {lf}")
+
+
+def parse_ctx(args):
+    ctx, comps, it = {}, [], iter(args)
+    for a in it:
+        if a == "--files":
+            ctx["files"] = list(it)
+        elif a == "--files-from":
+            ctx["files_from"] = next(it)
+        else:
+            comps.append(a)
+    for c in comps:
+        if c not in COMPONENTS and not is_native(c):
+            sys.exit(f"unknown component {c}; known: {' '.join(ALL)}")
+    return comps, ctx
+
+
+def cmd_build(args):
+    comps, ctx = parse_ctx(args)
+    comps = comps or ALL
+    rc = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(comps)) as ex:
+        futs = {c: ex.submit(ensure, c, dict(ctx)) for c in comps}
+        for c, f in futs.items():
+            try:
+                k, p = f.result()
+                print(f"{c} {k} {p}", flush=True)
+            except BuildError as e:
+                log(str(e))
+                rc = 1
+    return rc
+
+
+def main():
+    os.umask(0o022)
+    STORE.mkdir(parents=True, exist_ok=True)
+    gi = STORE.parent / ".gitignore"
+    if STORE.parent != ROOT and not gi.exists():
+        gi.write_text("*\n")
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd, args = sys.argv[1], sys.argv[2:]
+    try:
+        if cmd == "path":
+            comps, ctx = parse_ctx(args)
+            if len(comps) != 1:
+                sys.exit("usage: b path COMP [--files F...]")
+            print(ensure(comps[0], ctx)[1])
+        elif cmd == "key":
+            comps, ctx = parse_ctx(args)
+            resolve_deps(comps[0], ctx)
+            print(compute_key(comps[0], ctx)[0])
+        elif cmd == "build":
+            return cmd_build(args)
+        elif cmd == "run":
+            cmd_run(args)
+        elif cmd == "warm":
+            cmd_warm(args)
+        elif cmd == "publish":
+            cmd_publish(args)
+        elif cmd == "gc":
+            cmd_gc(args)
+        elif cmd == "slim":
+            if not args:
+                sys.exit("usage: b slim DIR... [--pass|--fail|--auto] [--dry-run]")
+            mode = "--auto"
+            for m in ("--pass", "--fail", "--auto"):
+                if m in args:
+                    mode = m
+            dry = "--dry-run" in args
+            for d in [a for a in args if not a.startswith("--")]:
+                v = {"--pass": True, "--fail": False}.get(mode, None)
+                if v is None:
+                    v = run_verdict(Path(d))
+                n = slim(d, bool(v), dry)
+                log(f"slim {d}: {'PASS' if v else 'FAIL/unknown: kept all'}; {'would free' if dry else 'freed'} {n >> 20} MiB")
+        elif cmd == "prune":
+            h = float(args[args.index("--older-than") + 1]) if "--older-than" in args else 2.0
+            prune(h, "--dry-run" in args)
+            if "--trim" in args:
+                trim(h, "--dry-run" in args)
+        elif cmd == "slot" or (cmd == "exec" and args[:1] == ["--build"]):
+            return cmd_slot(args)
+        elif cmd == "vm":
+            return cmd_vm(args)
+        elif cmd == "remote":
+            return cmd_remote(args)
+        elif cmd == "status":
+            cmd_status(args)
+        else:
+            sys.exit(f"unknown command {cmd}\n{__doc__}")
+    except BuildError as e:
+        log(str(e))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    sys.exit(main())
