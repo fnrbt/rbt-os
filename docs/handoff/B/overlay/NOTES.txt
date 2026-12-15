@@ -1,0 +1,15 @@
+Track B: unsubmitted TGL-UP3 (8086:9A49) platform set. Repo-relative paths. .wave/base = bb5b678924e39d87
+(this was rebased there with `w rebase --base d4a6c70faeebf9d6`, and the 3 files that needed it merged cleanly).
+
+Display.fs also carries B4's dead-pcode cleanup (B4/1215-022908-1604448, pending). Submit this with --after B4.
+
+State:
+- Core tests 764/0 on the pre-rebase tree (d4a6c70 + B4 + this). That includes the new testTgl.
+  Not yet re-run after the rebase onto bb5b678: the ct.sh attempt failed only because the scratch tree lacked
+  the ../gpu symlink (the Core fsproj references gpu/src/Intel). Re-run before submitting.
+- Linux: TGL probe (eDP only), accept_linux --platform tgl: VERDICT PASS (strict), HWLINT 0.
+  That run used the Native default revision 0x0C ("Unknown revision 0x0c", display stepping "**"). The Host.fs
+  change here fixes it (TGL -> 0x01) but has not been Linux-run yet.
+- NOT YET RUN: the eDP run (BACKLIGHT_TEST=1) and the Type-C DP-alt run
+  (--ext-sink dp:2560x1440 --ext-port tc5). Both were queued, then killed at wind-down.
+- Host.fs is B's now (coordinator). G6 also edits Host.fs (LmemSize); say so in the set description.

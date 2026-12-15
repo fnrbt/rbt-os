@@ -1,0 +1,39 @@
+Track P overlay (unlanded). Repo-relative paths. Base: shared baseline bb5b678924e39d87.
+
+STATE: compiles, but the full claim set has NOT been re-run on these exact files. The retests
+were killed at wind-down before any VM booted.
+
+Two groups:
+
+A) "list set": turns the ACPI service on at boot. Rejected once (P/1215-010625-745891) only
+   because of the hook's anchored grep (see B).
+   - os/files.txt: os/acpi_{plat_os,obj,field,aml,res,init,dump,svc}.fs right after
+     os/acpi_client.fs.
+   - os/kernel.fs: "acpiStart ()" before "// --- PS/2 keyboard (i8042 ...".
+   - os/xhci.fs: conExec reboot/poweroff call acpiSvcReboot/acpiSvcPoweroff.
+   - harness/multi/devices/acpi/guest.sh: Linux waits up to 120 s for the power button.
+   The same change as a -p1 patch against bb5b6789 is ../list-set.patch. Prefer the patch:
+   os/files.txt, kernel.fs and xhci.fs are whole-file copies, and other sets (e.g. I's netdev
+   set, which deletes the os/igc_test.fs line) also edit files.txt.
+   Tested: an equivalent list on baseline f1eceae3 passed w selftest (difftest 8/8; OS vs
+   Linux q35 40/40 and pc 59/59; quiesce+poweroff q35+pc). It was rejected on bb5b6789 only by
+   the hook bug fixed in B.
+
+B) Fixes after that rejection and after T's battery report:
+   - harness/multi/devices/acpi/host.sh: OS markers are matched anywhere in a line (another
+     proc printed "." without a newline, so the line became ".[acpi] event: ..."). For @GPE and
+     @AC/@BAT, the last line per GPE/device is the state.
+   - harness/acpi/os_test.sh: ACPI_DEVS knob (default "acpi nvme"); unanchored S5/PWR matches;
+     prints every device verdict.
+   - os/acpi_svc.fs: after EC_UP (_REG done) the main loop re-prints @AC/@BAT (before the EC's
+     GPE_REGISTER/test rig); GPE_REGISTER prints the GPE's @GPE line (logGpe).
+   Verified offline only: the new extraction on the rejected gate's serial log finds the event,
+   GPEs 01 02 and 40 devices.
+
+To land: overlay = os/acpi_svc.fs + harness/acpi/os_test.sh +
+harness/multi/devices/acpi/host.sh, plus --patch list-set.patch (it carries guest.sh). Claims:
+  harness/acpi/difftest.sh
+  harness/acpi/os_test.sh q35 pc
+  ACPI_POWEROFF_TEST=1 harness/acpi/os_test.sh q35 pc
+  ACPI_DEVS="acpi ec" harness/acpi/os_test.sh q35 pc   (battery/AC vs Linux; needs T's ec,
+                                                       landed in d4a6c70f)

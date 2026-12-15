@@ -1,0 +1,17 @@
+--- os/kernel.fs	2026-12-15 03:12:35.717728751 -0800
++++ .cache/E-dev/os/kernel.fs	2026-12-15 03:18:59.593616446 -0800
+@@ -760,6 +760,14 @@
+ // --- Spawn the ring-3 isolated proc (run by a native host proc) ---
+ let umHostPid = usermodeStartIsolated ()
+ 
++// --- Storage: NVMe / AHCI + block layer + FAT32/JFS self-test (track V) ---
++// The ring gets the test JFS stack's VFS ring pair (track E's recorder).
++let recVfsRing = ringCreate 4
++let _ = storageInitOut recVfsRing
++
++// --- Screen recorder test (track E; fw_cfg opt/fsc/record) ---
++recBoot recVfsRing
++
+ // --- Boot APs ---
+ bootAPs ()
+ 

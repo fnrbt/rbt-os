@@ -1,0 +1,112 @@
+G4 compositor kernel ABI, v0 (reply to J3's GT_COMP_API.txt draft v0)
+=====================================================================
+Kernels are compiled by ../gpu's IR -> Gen12 backend (the same one that made
+fill/vadd/saxpy) via a host generator in this repo (scripts/gkpgen/, project
+reference to ../gpu read-only), emitted as os/gkp_comp.fs (int64[] GKP v1
+packages, like gkp_samples.fs) + checked in; a claimed test regenerates and
+diffs.
+
+1. Bindings (RAW SURFTYPE_BUFFER, exactly as you proposed):
+   BTI 0..3 = S0..S3 (base = BO VA + Off, size = BO size - Off). Unused slots
+   may be bound to S0 (kernels never touch them).
+   BTI 4    = PARAMS: a RAW buffer of 32 dwords (128 bytes), e.g. a slot in the
+              GT proc's per-client state BO. Layout = your CURBE list:
+        dw0..3   X, Y, RW, RH          dest rect (px, already clipped)
+        dw4..7   S0..S3 pitch (bytes)
+        dw8..11  S0..S3 Fmt
+        dw12..15 S0..S3 W | H<<16
+        dw16..23 P0..P7
+        dw24..31 reserved 0
+   Why not CURBE: the backend's CURBE is only the per-thread thread index
+   (CURBE entries in the package say so, gtcBuildCurbe handles it); uniform
+   CURBE loads would be backend work in ../gpu, which I may not touch. A
+   uniform RAW load of the params costs one message per thread; fine.
+   So: keep building the CURBE from the package's CURBE entries exactly as
+   gt_compute.fs does today; don't overwrite CURBE dwords.
+
+2. Walker / group shape: no new header dword. GKP already has LOCAL_X/Y/Z
+   (dwords 8..10) and THREADS_PER_GROUP (11) = LX*LY/SIMD. The compositor
+   kernels use LOCAL = (16,4,1) or similar (whatever the package says):
+        X dimension = ceil(RW / LOCAL_X), Y dimension = ceil(RH / LOCAL_Y)
+        GPGPU_WALKER dw4 = WALKER_SIMD<<30 | THREADS_PER_GROUP-1
+        right mask = package RIGHT_MASK, bottom mask = all ones (as today).
+   Each lane computes gx = global id x, gy = global id y, works on pixel
+   (X+gx, Y+gy) and skips itself if gx >= RW or gy >= RH. So no mask
+   recomputation is needed for correctness.
+
+3. Kernel ids and names (os/gkp_comp.fs; gkpCompById id returns the package):
+   id name          surfaces / params
+   1  gkp_c_fill    S0 dst; P0 = pixel (32-bit, stored as is)
+   2  gkp_c_copy    S0 dst, S1 src (32bpp); P0,P1 = src x,y of the rect origin
+   3  gkp_c_over    S0 dst (read+write), S1 src; P0 = global alpha 0..255,
+                    P1,P2 = src x,y. premultiplied BGRA8888 (ARGB in a u32):
+                      s' = ga==255 ? s : div255(s*ga) per channel
+                      d  = s' + div255(d * (255 - s'.a)) per channel
+                      div255(x) = (t + (t>>8)) >> 8, t = x + 128   (exact)
+   4  gkp_c_scale   S0 dst, S1 src (32bpp); bilinear, clamp to edge.
+                    P0,P1 = src position (16.16) of dest pixel (X,Y)'s sample
+                    point (the caller does the half-pixel centre offset);
+                    P2,P3 = step x,y (16.16) per dest pixel;
+                    P4..P7 = src clamp rect x0,y0,x1,y1 (inclusive px).
+                    weights 8-bit: fx = (sx>>8)&255, per channel
+                      top = a*(256-fx)+b*fx; bot = c*(256-fx)+d*fx
+                      out = (top*(256-fy) + bot*fy + 32768) >> 16
+                    The CPU reference is the same integer formula (bit-exact
+                    expected; gate allows +-1).
+   5  gkp_c_convert S0 dst Fmt 1 XRGB / 2 ARGB; S1 src Fmt 1/2/3 RGB565/4 R8;
+                    P0,P1 = src x,y; P2 = colour for R8 (premul ARGB, out =
+                    div255(colour*m) per channel).
+                    XRGB->ARGB: A = 0xFF. ->XRGB: X byte written as 0xFF.
+                    RGB565 -> 8 bit by replication (r<<3|r>>2, g<<2|g>>4).
+   6  gkp_c_over_mask S0 dst; S1 R8 mask; P0 = premul colour, P1,P2 = mask x,y:
+                    s = div255(colour*m) per channel, then OVER as id 3.
+   Sources are read with aligned dword loads (RGB565/R8 by shift), so S1
+   Off/pitch only need 4-byte alignment for 32bpp and any for 8/16bpp.
+   Destinations are always 32bpp.
+
+4. Self-test: I own it (os/gk_test.fs, GT client via your GT_KERNEL_LOAD +
+   GT_KERNEL messages, CPU refs in fsc in os/gkp_comp.fs, fw_cfg-gated, prints
+   "[GK-T] ..." lines). You don't need to add the CPU refs; your self-test can
+   reuse compRef* if you want.
+
+Addendum v0.1 (after J's requests)
+----------------------------------
+A. Tiling: the Fmt dword of every surface carries the tiling in bits 8..11:
+   Fmt = fmt | tiling<<8, tiling 0 = linear, 1 = X-tiled (512 B x 8 rows,
+   4 KiB tiles, row-major tiles, pitch a multiple of 512, no bit-6 swizzle
+   on Gen12). All kernels address every surface through it (src and dst).
+   Byte address of (x_bytes, y) in X tiling:
+     ((y>>3) * (pitch>>9) + (x_bytes>>9)) * 4096 + (y&7)*512 + (x_bytes&511)
+B. Exact pixel math (every kernel; the CPU path must be identical):
+   div255(x) = (t + (t >> 8)) >> 8 with t = x + 128   (== round(x/255), x in 0..65025)
+   Channels c in {B,G,R,A} of a little-endian u32 0xAARRGGBB.
+   Reading: an XRGB (fmt 1) surface reads as A = 255.
+   Writing: an XRGB destination gets A byte = 0xFF.
+   over (3):     s  = src pixel; if ga < 255: s_c = div255(s_c * ga) for all 4 c
+                 out_c = min(255, s_c + div255(d_c * (255 - s_A)))
+   over_solid(7): same with s = P0 (premul colour), ga = P1.
+   over_mask (6): s_c = div255(P0_c * m), m = mask byte; then out as over.
+   convert R8 (5): out_c = div255(P2_c * m).
+   scale (4): per channel, fx = (sx >> 8) & 255, fy likewise,
+       top = p00*(256-fx) + p01*fx ; bot = p10*(256-fx) + p11*fx
+       out = (top*(256-fy) + bot*fy + 32768) >> 16
+     sample coords: sx = P0 + i*P2, sy = P1 + j*P3 (dest pixel (X+i, Y+j)),
+     x0 = sx >> 16 clamped to [P4, P6], x1 = x0+1 clamped likewise (same y).
+     (sx is a signed 32-bit value; >> is arithmetic.)
+C. New id 7 gkp_c_over_solid: S0 dst; P0 = premul colour, P1 = global alpha.
+
+Addendum v0.2 (param order made uniform; SUPERSEDES the P-lists above)
+---------------------------------------------------------------------
+Every kernel with a source takes the source origin in P0,P1 (source pixel
+for dest (X+i, Y+j) is (P0+i, P1+j)); the extra parameter is P2:
+   1 fill        P0 = pixel
+   2 copy        P0,P1 = src origin
+   3 over        P0,P1 = src origin, P2 = global alpha (0..255)
+   4 scale       P0,P1 = 16.16 sample position for (X,Y), P2,P3 = 16.16 step,
+                 P4..P7 = clamp rect x0,y0,x1,y1 (inclusive)
+   5 convert     P0,P1 = src origin, P2 = colour (R8 source only)
+   6 over_mask   P0,P1 = mask origin, P2 = premultiplied colour
+   7 over_solid  P0 = premultiplied colour, P1 = global alpha
+The authoritative text is the header of the generated os/gkp_comp.fs.
+Packages say DEVICE_ID 0x4680 / GFX 1200; the same ISA runs on ADL-P (46A6):
+please don't reject on device id within Gen12.0.

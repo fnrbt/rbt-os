@@ -1,0 +1,9 @@
+fakebt/ (new top-level dir; nothing of it is in the repo or in any wave set).
+State: UNBUILT, UNTESTED. Written against the tree as of 2026-12-15 ~03:30 (baseline = git HEAD 89dcf4b + landed waves).
+No .fsproj yet. Intended compile order: Clock.fs Bytes.fs Crypto.fs Hci.fs Air.fs Identity.fs Controller.fs
+  (+ Profiles/Ax211Bt.gen.fs, then the not-yet-written files listed in handoff/BT.md).
+Controller.fs is incomplete and will NOT compile as is: it references members still to be written
+  (Conn.PendingName, Conn.LocalRand, LeDispatch, OnLlPdu, OnIncomingLeConn, StopScan, ResumeAdvAfterConn).
+refs/ax211_bt_lsusb.txt: verbatim USB descriptors of 8087:0033 (Intel AX211 BT), from linux-hardware.org probes
+  a3dd4fadf3 and cb9ac11e18 (identical). Contains no MAC/serial (iSerial 0).
+harness/lsusb2fs.py regenerates Core/Profiles/Ax211Bt.gen.fs from it (byte-exact; checks bLength/wTotalLength).

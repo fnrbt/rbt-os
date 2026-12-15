@@ -1,0 +1,29 @@
+Track K unlanded work. Paths are repo-relative (compiler/ layout, after Z's move, commit 55b199b).
+
+overlay/          K3 + K4 combined. Use this for the next submit.
+                  It is NOT a wave set yet: K3 and K4 were never submitted.
+                  Baseline: shared tree at c4a08e3. compiler/Lower.fs, CodeGen.fs and ObjectLayout.fs
+                  are unchanged since my base. Main.fs = current compiler/Main.fs + the typeIdOf hunk.
+                  Diff vs the shared tree: K3+K4.patch
+stage-K3/         The K3 part only (Lower.fs and CodeGen.fs with the K3 changes, its tests, harness/fsc/duptype.sh).
+                  Use it to land K3 first and then K4 --after K3.
+stage-followups/  Coordinator-approved follow-ups (a), (b), (c), on top of K3+K4.
+                  UNTESTED: the build was killed at wind-down. Diff vs overlay/: followups-on-K4.patch
+globals-design.md Copy of the pending set Kdoc (docs/globals-design.md).
+types-a-rename-prototype.patch   Types (a) prototype: duplicate type names become Name@Module.
+                  Old root layout, pre-C base, shelved. test_dup_type_names.fsx is its test (passed on that build).
+
+Test status:
+ K3 (build34 = old base + K3; build37 = build34 + the property-getter fix):
+   suite34 (69 tests): identical to suite26 except test_partial_app_mutable rc=139.
+     That was a regression from K3's "application of a non-function to unit" rule.
+     Fixed in build37 (the rule now matches property getters only).
+     build38 has the same fix and prints test_partial_app_mutable "Result: 0".
+   fuzz on build31 (pre-fix K3): 9/9 EXIT 0.
+   os34 vs osbase: 189 of 2123 functions changed size. The large ones are svmRunLoop
+     (-9283 B: the old body had dozens of redundant spill stores) and vmmioProcessQueue
+     (-8795 B), plus hvTestHlt and vmxInitIntel. The rest are small (±1-90 B) deltas.
+     The OS was not booted with K3.
+   The full suite on build37 was NOT completed: killed at wind-down.
+ K4 (build39 = K3 + K4 + the ICmpU fix): harness/fsc/xheap.sh: all 4 ok;
+   test_type_id_of Result 0, both normal and FSC_GC_TORTURE=1. No OS build / suite yet.

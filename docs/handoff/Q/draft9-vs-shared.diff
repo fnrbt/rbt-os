@@ -1,0 +1,896 @@
+--- a/fakegpu/qemu/abi/fsc_pci_model.h
++++ b/fakegpu/qemu/abi/fsc_pci_model.h
+@@ -18,6 +18,8 @@
+  * fakegpu_aperture_watch export (fakegpu_model.h: fence registers whose
+  * writes invalidate the aperture fast path, track G3).  USB device models
+  * have their own sibling header, fsc_usb_model.h (fsc-usb-model, track W).
++ * Draft 9 adds local memory (fakegpu_lmem_*, LMEM BAR, Resizable BAR;
++ * track G6) and fsc_host_ext v9 = 80 bytes (lmem_discard).
+  * Record/replay (rules below) adds no ABI.  This is a strict superset of
+  * fakegpu_model.h: a model .so exports the base fakegpu_* entry points
+  * from that header (create/destroy/ids/BARs/config/BAR access/reset/start/
+@@ -50,7 +52,7 @@
+ #include <stdint.h>
+ #include "fakegpu_model.h"
+ 
+-#define FSC_PCI_MODEL_ABI_DRAFT 8
++#define FSC_PCI_MODEL_ABI_DRAFT 9
+ 
+ /* ======================================================= identity (opt.) */
+ 
+@@ -179,6 +181,9 @@
+      * 6 power-down), or N used by another fsc device.  No-op when the line
+      * is not configured.  The host deasserts it on device reset. */
+     void    (*gpe_set_level)(void *opaque, int line, int level);
++    /* v9 (80 bytes): zero LMEM [off, off+len) by dropping host pages
++     * (both 64 KiB aligned); a no-op when the model has no LMEM. */
++    void    (*lmem_discard)(void *opaque, uint64_t off, uint64_t len);
+ } fsc_host_ext;
+ 
+ /* Called once, right after fakegpu_create and before any other call, when
+@@ -349,6 +354,64 @@
+ int      fakegpu_audio_pin(void *m, int trans, uint32_t *flags,
+                            uint8_t *eld, int eld_max);
+ 
++/* ======================================================= local memory (opt.)
++ *
++ * Draft 9 (track G6, DG2): device-local memory (LMEM) of a discrete GPU.
++ *
++ * The HOST owns the backing: one RAM region of lmem_size bytes, allocated
++ * RAM_NORESERVE (only touched pages cost host RAM) and migrated as RAM.
++ * fakegpu_lmem_info is called at realize (after the BAR exports); then
++ * fakegpu_lmem_attach once, before the first reset/start.  The model may
++ * read/write [ptr, ptr+lmem_size) only from inside its own entry points or
++ * timer/bh callbacks (BQL held, the same rule as DMA), which keeps it
++ * deterministic under record/replay.  The pointer stays valid until
++ * fakegpu_destroy.
++ *
++ * To zero LMEM (driver FLR, PCI FLR), call fakegpu_host_ext.lmem_discard
++ * (fsc_host_ext v9: ext->size >= 80) instead of memset: it drops the host pages, which then
++ * read 0, so a wipe does not commit the whole LMEM in host RAM.
++ *
++ * LMEM BAR: `bar` is a 64-bit prefetchable memory BAR owned by the host
++ * (fakegpu_bar_size for it is ignored; bar_read/_write are never called
++ * for it).  It maps LMEM[0, min(bar_size, lmem_size)) as plain RAM (guest
++ * CPU accesses never reach the model); any part of the BAR past LMEM reads
++ * all-ones and drops writes.  A 64-bit BAR takes two BAR register slots
++ * (bar, bar+1): no model BAR may use either, nor be a 64-bit BAR at bar-1
++ * (its upper half is slot bar); realize fails on such an overlap (as on any
++ * overlap between model BARs).  DG2 puts LMEM at BAR2 (BAR0 = MMIO).
++ *
++ * Resizable BAR (rebar_sizes != 0, needs a PCIe function, express=on/auto):
++ * the model's config image holds the REBAR extended-capability HEADER (ID
++ * 0x0015, version 1, next pointer: the model's chain) at rebar_off.  The
++ * host overlays the two registers after it: CAP (+4) = rebar_sizes bits
++ * (bit n of rebar_sizes = 2^(n+20) bytes, i.e. CAP bits 4.. ) and CTRL (+8):
++ * BAR index = bar, NBAR = 1, BAR size field (bits 13:8) = current size.
++ * Writing a supported size to CTRL resizes the BAR, as on hardware: the
++ * BAR's address is cleared to 0 and its sizing mask changes, so the guest
++ * must reassign it (Linux pci_resize_resource does, with decode off).  An
++ * unsupported size is ignored.  Afterwards fakegpu_lmem_bar_resized (if
++ * exported) is called.  rebar_sizes == 0: no capability, fixed BAR.
++ *
++ * No fakegpu_lmem_info export (or it returns 0): nothing changes.
++ */
++typedef struct fakegpu_lmem_desc {
++    uint32_t size;          /* in: sizeof(fakegpu_lmem_desc) as the host knows it */
++    uint32_t bar;           /* LMEM BAR index (DG2: 2); 64-bit prefetchable */
++    uint64_t lmem_size;     /* bytes of local memory, multiple of 64 KiB */
++    uint64_t bar_size;      /* BAR size at reset: power of two >= 1 MiB */
++    uint64_t rebar_sizes;   /* supported sizes, bit n = 2^(n+20) B; 0 = no REBAR */
++    uint16_t rebar_off;     /* REBAR ext-cap offset (>= 0x100, dword aligned) */
++    uint16_t pad[3];
++} fakegpu_lmem_desc;
++
++/* Fill *out (the host zeroes it and sets out->size); return 1 if the model
++ * has local memory. */
++int      fakegpu_lmem_info(void *m, fakegpu_lmem_desc *out);
++/* The backing; called once before the first reset/start. */
++void     fakegpu_lmem_attach(void *m, void *host_ptr, uint64_t lmem_size);
++/* Optional: the guest resized the LMEM BAR (informational). */
++void     fakegpu_lmem_bar_resized(void *m, uint32_t bar, uint64_t new_size);
++
+ /* ======================================================= platform device
+  *
+  * `-device fsc-platform-model,model=X.so[,id=..,args=..,log=..,aux-gsi=..,
+--- a/fakegpu/qemu/device/fsc_intel_gpu.c
++++ b/fakegpu/qemu/device/fsc_intel_gpu.c
+@@ -39,6 +39,7 @@
+ #include "hw/core/irq.h"
+ #include "hw/isa/isa.h"
+ #include "system/replay.h"
++#include "system/ramblock.h"
+ #include "chardev/char-fe.h"
+ #include "hw/acpi/acpi.h"
+ #include "hw/acpi/piix4.h"
+@@ -124,6 +125,9 @@
+     typeof(fakegpu_aux_mmio_info)  *aux_mmio_info;
+     typeof(fakegpu_aux_mmio_read)  *aux_mmio_read;
+     typeof(fakegpu_aux_mmio_write) *aux_mmio_write;
++    typeof(fakegpu_lmem_info)     *lmem_info;      /* optional (draft 9) */
++    typeof(fakegpu_lmem_attach)   *lmem_attach;
++    typeof(fakegpu_lmem_bar_resized) *lmem_bar_resized;  /* optional */
+ } FscModelApi;
+ 
+ typedef struct FscBar {
+@@ -203,6 +207,18 @@
+     const char **argv;
+ 
+     FscBar bars[PCI_NUM_REGIONS - 1];
++
++    /* local memory (dGPU LMEM, draft 9; see fsc_lmem_*) */
++    bool lmem_on;
++    fakegpu_lmem_desc lmem;
++    MemoryRegion lmem_ram;          /* the backing (RAM_NORESERVE) */
++    uint8_t *lmem_ptr;
++    MemoryRegion lmem_bar;          /* container registered as BAR lmem.bar */
++    MemoryRegion lmem_alias;        /* LMEM[0, min(bar, lmem)) */
++    MemoryRegion lmem_pad;          /* BAR past LMEM: all-ones, writes dropped */
++    uint64_t lmem_bar_size;         /* current BAR size */
++    bool lmem_pad_on;
++
+     QEMUTimer *timer;
+     Notifier exit_notifier;
+     bool exit_notifier_added;
+@@ -1112,6 +1128,231 @@
+     return true;
+ }
+ 
++/* ------------------------------------------------- local memory (draft 9)
++ *
++ * The LMEM backing is one RAM region owned by the device (RAM_NORESERVE:
++ * host pages are committed on first touch).  The LMEM BAR is a container:
++ * an alias of LMEM[0, min(bar, lmem)) plus, when the BAR is larger than
++ * LMEM, an all-ones pad.  Resizable BAR: the model's config image holds the
++ * REBAR header; the host owns CAP (+4) and CTRL (+8) (fsc_qemu_owned).
++ */
++static void fsc_host_lmem_discard(void *opaque, uint64_t off, uint64_t len)
++{
++    FscModel *s = opaque;
++
++    if (!s->lmem_on || off >= s->lmem.lmem_size || !len) {
++        return;
++    }
++    len = MIN(len, s->lmem.lmem_size - off);
++    if (ram_block_discard_range(s->lmem_ram.ram_block, off, len) < 0) {
++        memset(s->lmem_ptr + off, 0, len);     /* e.g. discard disabled */
++    }
++}
++
++static uint64_t fsc_lmem_pad_read(void *opaque, hwaddr addr, unsigned size)
++{
++    return ~0ull;
++}
++
++static void fsc_lmem_pad_write(void *opaque, hwaddr addr, uint64_t v,
++                               unsigned size)
++{
++}
++
++static const MemoryRegionOps fsc_lmem_pad_ops = {
++    .read = fsc_lmem_pad_read,
++    .write = fsc_lmem_pad_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
++    .impl = { .min_access_size = 1, .max_access_size = 8 },
++};
++
++/* (re)build the container contents for s->lmem_bar_size */
++static void fsc_lmem_bar_layout(FscModel *s)
++{
++    uint64_t bar = s->lmem_bar_size;
++    uint64_t win = MIN(bar, s->lmem.lmem_size);
++
++    memory_region_transaction_begin();
++    if (memory_region_is_mapped(&s->lmem_alias)) {
++        memory_region_del_subregion(&s->lmem_bar, &s->lmem_alias);
++        object_unparent(OBJECT(&s->lmem_alias));
++    }
++    if (s->lmem_pad_on) {
++        memory_region_del_subregion(&s->lmem_bar, &s->lmem_pad);
++        object_unparent(OBJECT(&s->lmem_pad));
++        s->lmem_pad_on = false;
++    }
++    memory_region_set_size(&s->lmem_bar, bar);
++    memory_region_init_alias(&s->lmem_alias, OBJECT(s->dev), "fsc-lmem-window",
++                             &s->lmem_ram, 0, win);
++    memory_region_add_subregion(&s->lmem_bar, 0, &s->lmem_alias);
++    if (bar > win) {
++        memory_region_init_io(&s->lmem_pad, OBJECT(s->dev), &fsc_lmem_pad_ops,
++                              s, "fsc-lmem-pad", bar - win);
++        memory_region_add_subregion(&s->lmem_bar, win, &s->lmem_pad);
++        s->lmem_pad_on = true;
++    }
++    memory_region_transaction_commit();
++}
++
++static int fsc_rebar_index(uint64_t size)   /* size = 2^(n+20) -> n */
++{
++    return ctz64(size) - 20;
++}
++
++/* Query the model and allocate the backing (before the BAR loop). */
++static bool fsc_lmem_init(FscModel *s, Error **errp)
++{
++    fakegpu_lmem_desc *d = &s->lmem;
++    PCIDevice *pdev = s->pdev;
++
++    memset(d, 0, sizeof *d);
++    d->size = sizeof *d;
++    if (!s->api.lmem_info || s->api.lmem_info(s->m, d) != 1) {
++        return true;
++    }
++    if (!s->api.lmem_attach) {
++        FSC_ERR(errp, s, "fakegpu_lmem_info without fakegpu_lmem_attach");
++        return false;
++    }
++    if (d->bar >= PCI_ROM_SLOT - 1 || !d->lmem_size ||
++        (d->lmem_size & 0xffff) || d->bar_size < (1ull << 20) ||
++        (d->bar_size & (d->bar_size - 1)) || fsc_rebar_index(d->bar_size) > 43) {
++        FSC_ERR(errp, s, "fakegpu_lmem_info: bad bar %u / lmem 0x%" PRIx64
++                   " / bar_size 0x%" PRIx64, d->bar, d->lmem_size, d->bar_size);
++        return false;
++    }
++    if (d->rebar_sizes) {
++        if (!pci_is_express(pdev)) {
++            FSC_ERR(errp, s, "Resizable BAR needs a PCIe function (express=on, "
++                       "or a PCIe bus)");
++            return false;
++        }
++        if (d->rebar_off < PCI_CONFIG_SPACE_SIZE || (d->rebar_off & 3) ||
++            d->rebar_off + 12 > PCIE_CONFIG_SPACE_SIZE ||
++            !(d->rebar_sizes & (1ull << fsc_rebar_index(d->bar_size))) ||
++            (d->rebar_sizes >> 44)) {
++            FSC_ERR(errp, s, "fakegpu_lmem_info: bad REBAR off 0x%x / sizes "
++                       "0x%" PRIx64 " (reset size must be one of them)",
++                       d->rebar_off, d->rebar_sizes);
++            return false;
++        }
++    }
++    memory_region_init_ram_flags_nomigrate(&s->lmem_ram, OBJECT(s->dev),
++                                           "fsc-lmem", d->lmem_size,
++                                           RAM_NORESERVE, errp);
++    if (*errp) {
++        return false;
++    }
++    vmstate_register_ram(&s->lmem_ram, s->dev);
++    s->lmem_ptr = memory_region_get_ram_ptr(&s->lmem_ram);
++    s->lmem_on = true;
++    s->api.lmem_attach(s->m, s->lmem_ptr, d->lmem_size);
++    FSC_INFO(s, "local memory: %" PRIu64 " MiB (sparse), BAR%u %" PRIu64
++                " MiB%s", d->lmem_size >> 20, d->bar, d->bar_size >> 20,
++             d->rebar_sizes ? ", resizable" : "");
++    return true;
++}
++
++/* Register the LMEM BAR and the REBAR registers (after the BAR loop). */
++static void fsc_lmem_register(FscModel *s)
++{
++    PCIDevice *pdev = s->pdev;
++    fakegpu_lmem_desc *d = &s->lmem;
++
++    s->lmem_bar_size = d->bar_size;
++    memory_region_init(&s->lmem_bar, OBJECT(s->dev), "fsc-lmem-bar",
++                       d->bar_size);
++    fsc_lmem_bar_layout(s);
++    pci_register_bar(pdev, d->bar, PCI_BASE_ADDRESS_SPACE_MEMORY |
++                     PCI_BASE_ADDRESS_MEM_TYPE_64 | PCI_BASE_ADDRESS_MEM_PREFETCH,
++                     &s->lmem_bar);
++    if (d->rebar_sizes) {
++        uint32_t off = d->rebar_off;
++        uint32_t cap = (uint32_t)(d->rebar_sizes << 4);
++        uint32_t ctrl = d->bar | (1 << PCI_REBAR_CTRL_NBAR_SHIFT) |
++                        (fsc_rebar_index(d->bar_size) << PCI_REBAR_CTRL_BAR_SHIFT);
++
++        pci_set_long(pdev->config + off + PCI_REBAR_CAP, cap);
++        pci_set_long(pdev->config + off + PCI_REBAR_CTRL, ctrl);
++        pci_set_long(pdev->wmask + off + PCI_REBAR_CAP, 0);
++        pci_set_long(pdev->wmask + off + PCI_REBAR_CTRL, PCI_REBAR_CTRL_BAR_SIZE);
++        if (d->rebar_sizes >> 28) {     /* sizes > 128 TiB: CTRL bits 31:16 */
++            pci_set_word(pdev->config + off + PCI_REBAR_CTRL + 2,
++                         (uint16_t)(d->rebar_sizes >> 28));
++        }
++    }
++}
++
++static bool fsc_rebar_owned(FscModel *s, uint32_t off)
++{
++    return s->lmem_on && s->lmem.rebar_sizes &&
++           off >= s->lmem.rebar_off + PCI_REBAR_CAP &&
++           off < s->lmem.rebar_off + PCI_REBAR_CTRL + 4;
++}
++
++static void fsc_lmem_set_bar_size(FscModel *s, uint64_t size)
++{
++    PCIDevice *pdev = s->pdev;
++    uint32_t bar_off = PCI_BASE_ADDRESS_0 + 4 * s->lmem.bar;
++    PCIIORegion *r = &pdev->io_regions[s->lmem.bar];
++
++    /* clear the address: pci_default_write_config unmaps the old window */
++    pci_default_write_config(pdev, bar_off, r->type, 4);
++    pci_default_write_config(pdev, bar_off + 4, 0, 4);
++    r->size = size;
++    pci_set_quad(pdev->wmask + bar_off, ~(size - 1));
++    s->lmem_bar_size = size;
++    fsc_lmem_bar_layout(s);
++}
++
++/* device reset: REBAR CTRL and the BAR go back to the reset size */
++static void fsc_lmem_reset(FscModel *s)
++{
++    uint32_t off = s->lmem.rebar_off + PCI_REBAR_CTRL;
++
++    if (!s->lmem_on || !s->lmem.rebar_sizes) {
++        return;
++    }
++    pci_set_long(s->pdev->config + off,
++                 (pci_get_long(s->pdev->config + off) & ~PCI_REBAR_CTRL_BAR_SIZE) |
++                 (fsc_rebar_index(s->lmem.bar_size) << PCI_REBAR_CTRL_BAR_SHIFT));
++    if (s->lmem_bar_size != s->lmem.bar_size) {
++        fsc_lmem_set_bar_size(s, s->lmem.bar_size);
++    }
++}
++
++/*
++ * CTRL written (pci_default_write_config already stored the size field):
++ * resize like hardware -- the BAR loses its address (the guest reassigns
++ * it, Linux's pci_resize_resource does with decode off) and its sizing mask
++ * follows the new size.  Unsupported sizes are ignored.
++ */
++static void fsc_rebar_ctrl_written(FscModel *s, uint32_t old_ctrl)
++{
++    PCIDevice *pdev = s->pdev;
++    uint32_t off = s->lmem.rebar_off + PCI_REBAR_CTRL;
++    uint32_t ctrl = pci_get_long(pdev->config + off);
++    int n = (ctrl & PCI_REBAR_CTRL_BAR_SIZE) >> PCI_REBAR_CTRL_BAR_SHIFT;
++    uint64_t size = 1ull << (n + 20);
++
++    if (!(s->lmem.rebar_sizes & (1ull << n))) {
++        pci_set_long(pdev->config + off, old_ctrl);
++        FSC_WARN(s, "REBAR: unsupported BAR%u size 0x%" PRIx64 " ignored",
++                 s->lmem.bar, size);
++        return;
++    }
++    if (size != s->lmem_bar_size) {
++        fsc_lmem_set_bar_size(s, size);
++        FSC_INFO(s, "REBAR: BAR%u resized to %" PRIu64 " MiB (address cleared)",
++                 s->lmem.bar, size >> 20);
++        if (s->m && s->api.lmem_bar_resized) {
++            s->api.lmem_bar_resized(s->m, s->lmem.bar, size);
++        }
++    }
++}
++
+ static void fsc_host_gpe_set_level(void *opaque, int line, int level)
+ {
+     FscModel *s = opaque;
+@@ -1460,7 +1701,7 @@
+ {
+     PCIDevice *pdev = s->pdev;
+ 
+-    return off < PCI_CONFIG_HEADER_SIZE ||
++    return off < PCI_CONFIG_HEADER_SIZE || fsc_rebar_owned(s, off) ||
+            (msi_present(pdev) && off >= pdev->msi_cap &&
+             off < pdev->msi_cap + s->msi_len) ||
+            (msix_present(pdev) && off >= pdev->msix_cap &&
+@@ -1497,8 +1738,15 @@
+ {
+     FscModel *s = fsc_core(OBJECT(pdev));
+     int pos = 0;
++    bool rebar = s->lmem_on && s->lmem.rebar_sizes &&
++                 ranges_overlap(addr, len, s->lmem.rebar_off + PCI_REBAR_CTRL, 4);
++    uint32_t old_ctrl = rebar ? pci_get_long(pdev->config + s->lmem.rebar_off +
++                                             PCI_REBAR_CTRL) : 0;
+ 
+     pci_default_write_config(pdev, addr, val, len);
++    if (rebar) {
++        fsc_rebar_ctrl_written(s, old_ctrl);
++    }
+     if (!s->m) {
+         return;
+     }
+@@ -1674,6 +1922,9 @@
+     *(void **)&s->api.aux_mmio_write = dlsym(s->dl, "fakegpu_aux_mmio_write");
+     *(void **)&s->api.attach_host_ext = dlsym(s->dl,
+                                               "fakegpu_attach_host_ext");
++    *(void **)&s->api.lmem_info = dlsym(s->dl, "fakegpu_lmem_info");
++    *(void **)&s->api.lmem_attach = dlsym(s->dl, "fakegpu_lmem_attach");
++    *(void **)&s->api.lmem_bar_resized = dlsym(s->dl, "fakegpu_lmem_bar_resized");
+ 
+     if (s->api.abi_version() != FAKEGPU_ABI_VERSION) {
+         FSC_ERR(errp, s, "%s has ABI version %u, expected %u",
+@@ -1975,6 +2226,7 @@
+         s->host_ext.instance_id = s->instance_id;
+         s->host_ext.aux_irq_set_level = fsc_host_aux_irq_set_level;
+         s->host_ext.gpe_set_level = fsc_host_gpe_set_level;
++        s->host_ext.lmem_discard = fsc_host_lmem_discard;
+         s->api.attach_host_ext(s->m, &s->host_ext);
+     }
+     if (!fsc_ctl_replay_init(s, errp) ||
+@@ -2050,6 +2302,17 @@
+                     s->ap.ap_bar < PCI_ROM_SLOT && s->ap.pte_bar < PCI_ROM_SLOT &&
+                     s->ap.flush_bar < PCI_ROM_SLOT;
+ 
++    if (!fsc_lmem_init(s, errp)) {
++        goto fail;
++    }
++
++    /*
++     * BAR register slots in use (a 64-bit BAR takes its own and the next
++     * one): two BARs sharing a slot would alias each other's address
++     * register, so the guest could never size or place one of them.
++     */
++    unsigned slots = s->lmem_on ? 3u << s->lmem.bar : 0;
++
+     nbars = s->api.bar_count(s->m);
+     for (int i = 0; i < nbars; i++) {
+         fakegpu_bar bi = { 0 };
+@@ -2068,11 +2331,20 @@
+                        "size 0x%" PRIx64, i, bi.index, bi.size);
+             goto fail;
+         }
+-        b = &s->bars[bi.index];
+-        if (b->s) {
+-            FSC_ERR(errp, s, "BAR %u declared twice", bi.index);
++        if (s->lmem_on && bi.index == s->lmem.bar) {
++            continue;       /* the host owns the LMEM BAR (ABI: ignored) */
++        }
++        unsigned need = (bi.is64 ? 3u : 1u) << bi.index;
++        if (slots & need) {
++            FSC_ERR(errp, s, "model BAR %u%s overlaps %s (BAR register "
++                       "slots %#x in use; a 64-bit BAR takes two)", bi.index,
++                       bi.is64 ? " (64-bit)" : "",
++                       s->lmem_on && (need & (3u << s->lmem.bar)) ?
++                       "the LMEM BAR" : "another BAR", slots);
+             goto fail;
+         }
++        slots |= need;
++        b = &s->bars[bi.index];
+         b->s = s;
+         b->index = bi.index;
+         name = g_strdup_printf("fsc-pci-model.bar%u", bi.index);
+@@ -2108,6 +2380,14 @@
+             pci_register_bar(pdev, bi.index, type, &b->mr);
+         }
+     }
++    if (s->lmem_on) {
++        if (s->ap_enabled && (s->ap.ap_bar == s->lmem.bar ||
++                              s->ap.pte_bar == s->lmem.bar)) {
++            FSC_WARN(s, "aperture BAR is the LMEM BAR; fast path off");
++            s->ap_enabled = false;
++        }
++        fsc_lmem_register(s);
++    }
+     if (s->ap_enabled) {
+         if (!s->bars[s->ap.ap_bar].s || !s->bars[s->ap.pte_bar].s) {
+             FSC_WARN(s, "aperture BARs %u/%u not declared; "
+@@ -2173,6 +2453,9 @@
+         s->gpe_level = false;
+         acpi_gpe_set_input(s->gpe_ar, *s->gpe_sci, s->aux_gpe, false);
+     }
++    if (s->pdev) {
++        fsc_lmem_reset(s);
++    }
+     if (s->m) {
+         s->api.reset(s->m);
+         fsc_ap_rebuild(s);
+--- a/fakegpu/qemu/stub/stub_msix_model.c
++++ b/fakegpu/qemu/stub/stub_msix_model.c
+@@ -34,15 +34,25 @@
+  *   0x4c R   1 = has a netdev backend; 0x50 R link-change count;
+  *   0x54 R   frames refused (returned 0)
+  *   0x58 R   number of aux MMIO windows (--aux-mmio N)
++ *   LMEM (--lmem MiB, draft 9): the host's LMEM BAR is BAR2 (64-bit, so
++ *   BAR2+BAR3), as on DG2; the MSI-X BAR then moves from BAR3 to BAR4:
++ *   0x60 W   select LMEM offset (low 32 bits; 0x64 high 32 bits)
++ *   0x68 RW  LMEM dword at the selected offset, through the model's pointer
++ *   0x6c W   discard 64 KiB at the selected offset (fsc_host_ext.lmem_discard)
++ *   0x70 R   LMEM size in MiB (0 = none); 0x74 R last resized BAR size in MiB
++ *            (fakegpu_lmem_bar_resized), 0x78 R resize count, 0x7c R LMEM BAR
+  * Aux MMIO windows (--aux-mmio N, N <= 4): window i at 0xfed50000 + i *
+  *   0x10000, 64 KiB, plain RAM except offset 0 = magic 0x47504930 + i
+  *   (read-only); counts accesses in its log line at stop.
+  *   other    plain RAM
+- * BAR3 (16 KiB, 64-bit memory): the MSI-X table and PBA are overlaid by the
++ * BAR3 (BAR4 with --lmem) (16 KiB, 64-bit memory): the MSI-X table and PBA are overlaid by the
+  *   host; the rest of the BAR reads as zero.
+  *
+  * Args: --vid N --did N --class N --rev N --msix-vectors N --aux-gsi N
+  *       --aux-mmio N
++ *       --lmem MiB [--lmem-bar MiB (reset size, default 256)]
++ *       [--rebar-sizes MASK (bit n = 2^(n+20) B; default: 256M..8G = 0x3f00,
++ *        0 = no Resizable BAR)]  -- REBAR ext cap at 0x420 after DSN
+  *       --verbose
+  *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+@@ -57,6 +67,8 @@
+ #define EXPORT __attribute__((visibility("default")))
+ #define BAR0_SIZE 0x10000u
+ #define BAR3_SIZE 0x4000u
++#define STUB_REGS_END 0x80u  /* BAR0 registers 0x00..0x7c; plain RAM above */
++#define STUB_LMEM_BAR 2u    /* 64-bit: BAR2+BAR3, as DG2's LMEM BAR */
+ #define CFG_SIZE  0x1000u
+ 
+ typedef struct stub {
+@@ -81,8 +93,15 @@
+     int aux_mmio;
+     uint8_t aux_ram[4][0x10000];
+     uint32_t aux_accesses;
++    /* LMEM */
++    uint64_t lmem_mib, lmem_bar_mib, rebar_sizes, lmem_sel, lmem_size;
++    uint8_t *lmem;
++    uint32_t resized_mib, resizes;
+ } stub;
+ 
++/* the MSI-X table/PBA BAR (64-bit): BAR3, or BAR4 when BAR2+3 hold LMEM */
++static unsigned msix_bar(const struct stub *s) { return s->lmem_mib ? 4 : 3; }
++
+ static uint32_t g_instances;    /* per copy of the library */
+ 
+ static stub *g_log_stub;    /* for logf_ before ext is known: stderr */
+@@ -138,6 +157,11 @@
+     put32(s, 0x100, 0x00010003);
+     put32(s, 0x104, 0x56781234);
+     put32(s, 0x108, 0xfeedc0de);
++    if (s->lmem_mib && s->rebar_sizes) {
++        /* DSN -> 0x420 Resizable BAR v1 (CAP/CTRL served by the host) */
++        put32(s, 0x100, 0x42010003);
++        put32(s, 0x420, 0x00010015);
++    }
+ }
+ 
+ EXPORT uint32_t fakegpu_abi_version(void) { return FAKEGPU_ABI_VERSION; }
+@@ -157,6 +181,8 @@
+     s->class_code = 0xff0000;
+     s->rev = 2;
+     s->msix_vectors = 8;
++    s->lmem_bar_mib = 256;
++    s->rebar_sizes = 0x3f00;
+     for (int i = 0; i < argc; i++) {
+         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
+         if (!strcmp(a, "--verbose")) { s->verbose = 1; continue; }
+@@ -168,6 +194,9 @@
+         else if (!strcmp(a, "--msix-vectors")) s->msix_vectors = num(v);
+         else if (!strcmp(a, "--aux-gsi")) s->aux_gsi = num(v);
+         else if (!strcmp(a, "--aux-mmio")) s->aux_mmio = num(v) > 4 ? 4 : (int)num(v);
++        else if (!strcmp(a, "--lmem")) s->lmem_mib = strtoull(v, NULL, 0);
++        else if (!strcmp(a, "--lmem-bar")) s->lmem_bar_mib = strtoull(v, NULL, 0);
++        else if (!strcmp(a, "--rebar-sizes")) s->rebar_sizes = strtoull(v, NULL, 0);
+         else { logf_("unknown arg %s", a); free(s); return NULL; }
+         i++;
+     }
+@@ -218,22 +247,55 @@
+     c->msi_maskable = 1;
+     c->msix_off = 0x70;
+     c->msix_vectors = s->msix_vectors;
+-    c->msix_table_bar = 3;
++    c->msix_table_bar = msix_bar(s);
+     c->msix_table_off = 0;
+-    c->msix_pba_bar = 3;
++    c->msix_pba_bar = msix_bar(s);
+     c->msix_pba_off = 0x2000;
+     c->model_cap_head = 0x40;
+     c->intx_pin = 1;
+     return 1;
+ }
+ 
++EXPORT int fakegpu_lmem_info(void *m, fakegpu_lmem_desc *out)
++{
++    stub *s = m;
++
++    if (!s->lmem_mib) {
++        return 0;
++    }
++    out->bar = STUB_LMEM_BAR;
++    out->lmem_size = s->lmem_mib << 20;
++    out->bar_size = s->lmem_bar_mib << 20;
++    out->rebar_sizes = s->rebar_sizes;
++    out->rebar_off = 0x420;
++    return 1;
++}
++
++EXPORT void fakegpu_lmem_attach(void *m, void *host_ptr, uint64_t size)
++{
++    stub *s = m;
++
++    s->lmem = host_ptr;
++    s->lmem_size = size;
++    slog(s, "lmem attached: %llu MiB", (unsigned long long)(size >> 20));
++}
++
++EXPORT void fakegpu_lmem_bar_resized(void *m, uint32_t bar, uint64_t size)
++{
++    stub *s = m;
++
++    s->resized_mib = (uint32_t)(size >> 20);
++    s->resizes++;
++    slog(s, "BAR%u resized to %llu MiB", bar, (unsigned long long)(size >> 20));
++}
++
+ EXPORT int fakegpu_bar_count(void *m) { (void)m; return 2; }
+ 
+ EXPORT void fakegpu_bar_info(void *m, int i, fakegpu_bar *out)
+ {
+     (void)m;
+     memset(out, 0, sizeof(*out));
+-    out->index = i == 0 ? 0 : 3;
++    out->index = i == 0 ? 0 : msix_bar((stub *)m);
+     out->is64 = 1;
+     out->size = i == 0 ? BAR0_SIZE : BAR3_SIZE;
+ }
+@@ -298,6 +360,16 @@
+     case 0x50: return s->link_changes;
+     case 0x54: return s->refused;
+     case 0x58: return (uint32_t)s->aux_mmio;
++    case 0x68:
++        v = 0xffffffffu;
++        if (s->lmem && s->lmem_sel + 4 <= s->lmem_size) {
++            memcpy(&v, s->lmem + s->lmem_sel, 4);
++        }
++        return v;
++    case 0x70: return (uint32_t)(s->lmem ? s->lmem_size >> 20 : 0);
++    case 0x74: return s->resized_mib;
++    case 0x78: return s->resizes;
++    case 0x7c: return STUB_LMEM_BAR;
+     case 0x1c:
+         v = s->status;
+         s->status &= ~2u;
+@@ -343,6 +415,22 @@
+             s->net->rx_ready(s->net->opaque);   /* must not re-enter */
+         }
+         break;
++    case 0x60:
++        s->lmem_sel = (s->lmem_sel & ~0xffffffffull) | v;
++        break;
++    case 0x64:
++        s->lmem_sel = (s->lmem_sel & 0xffffffffull) | (uint64_t)v << 32;
++        break;
++    case 0x68:
++        if (s->lmem && s->lmem_sel + 4 <= s->lmem_size) {
++            memcpy(s->lmem + s->lmem_sel, &v, 4);
++        }
++        break;
++    case 0x6c:
++        if (s->ext && s->ext->size >= 80 && s->ext->lmem_discard) {
++            s->ext->lmem_discard(s->ext->opaque, s->lmem_sel & ~0xffffull, 0x10000);
++        }
++        break;
+     case 0x40:
+         if (s->ext && s->ext->size >= 64 && s->ext->aux_irq_set_level) {
+             s->ext->aux_irq_set_level(s->ext->opaque, 0, v != 0);
+@@ -361,7 +449,7 @@
+     if (bar != 0 || off + len > BAR0_SIZE) {
+         return;
+     }
+-    if (off < 0x60) {
++    if (off < STUB_REGS_END) {
+         uint32_t v = reg_read(s, off & ~3u);
+         memcpy(buf, (uint8_t *)&v + (off & 3), len > 4 - (off & 3) ? 4 - (off & 3) : len);
+     } else {
+@@ -377,7 +465,7 @@
+         return;
+     }
+     s->in_call++;
+-    if (off < 0x60) {
++    if (off < STUB_REGS_END) {
+         uint32_t v = 0;
+         memcpy(&v, buf, len > 4 ? 4 : len);
+         reg_write(s, off & ~3u, v);
+--- a/fakegpu/qemu/test/fsc_msix_smoke.c
++++ b/fakegpu/qemu/test/fsc_msix_smoke.c
+@@ -292,6 +292,73 @@
+ 	pci_free_irq_vectors(pdev);
+ }
+ 
++static ulong lmem_bar_mib;	/* expected BAR2 size (MiB); 0 = no check */
++module_param(lmem_bar_mib, ulong, 0444);
++
++static u32 lmem_model_rd(void __iomem *r, u64 off)
++{
++	iowrite32((u32)off, r + 0x60);
++	iowrite32((u32)(off >> 32), r + 0x64);
++	return ioread32(r + 0x68);
++}
++
++static void lmem_model_wr(void __iomem *r, u64 off, u32 v)
++{
++	iowrite32((u32)off, r + 0x60);
++	iowrite32((u32)(off >> 32), r + 0x64);
++	iowrite32(v, r + 0x68);
++}
++
++/* LMEM (draft 9): the LMEM BAR (reg 0x7c) is plain RAM shared with the model's pointer */
++static void test_lmem(struct pci_dev *pdev, void __iomem *r)
++{
++	u64 lmem = (u64)ioread32(r + 0x70) << 20;
++	int bi = ioread32(r + 0x7c);
++	u64 bar = pci_resource_len(pdev, bi);
++	u64 win = min(lmem, bar), offs[3] = { 0, win / 2 + 0x1234, win - 4 };
++	void __iomem *b;
++	int i;
++
++	if (!lmem)
++		return;
++	pr_info("fsc_msix_smoke: lmem %llu MiB, BAR%d %llu MiB at %pR, rebar cap at %#x, resizes seen by the model %u (last %u MiB)\n",
++		lmem >> 20, bi, bar >> 20, &pdev->resource[bi],
++		pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_REBAR),
++		ioread32(r + 0x78), ioread32(r + 0x74));
++	if (lmem_bar_mib)
++		CHECK(bar == (u64)lmem_bar_mib << 20, "LMEM BAR is %llu MiB, want %lu\n",
++		      bar >> 20, lmem_bar_mib);
++	CHECK(pdev->resource[bi].flags & IORESOURCE_PREFETCH, "BAR2 not prefetchable\n");
++	for (i = 0; i < 3; i++) {
++		u64 o = offs[i] & ~3ull;
++
++		b = ioremap(pci_resource_start(pdev, bi) + o, 4);
++		if (!b) {
++			CHECK(0, "ioremap BAR2+%#llx\n", o);
++			continue;
++		}
++		iowrite32(0xa5000000 | i, b);
++		CHECK(lmem_model_rd(r, o) == (0xa5000000 | i), "BAR2+%#llx: model sees %#x\n",
++		      o, lmem_model_rd(r, o));
++		lmem_model_wr(r, o, 0x5a000000 | i);
++		CHECK(ioread32(b) == (0x5a000000 | i), "BAR2+%#llx: CPU sees %#x after model write\n",
++		      o, ioread32(b));
++		iowrite32((u32)o & ~0xffffu, r + 0x60);	/* discard its 64 KiB page */
++		iowrite32((u32)(o >> 32), r + 0x64);
++		iowrite32(1, r + 0x6c);
++		CHECK(ioread32(b) == 0, "BAR2+%#llx: %#x after discard\n", o, ioread32(b));
++		iounmap(b);
++	}
++	if (bar > lmem) {	/* past LMEM: all-ones, writes dropped */
++		b = ioremap(pci_resource_start(pdev, bi) + lmem, 4);
++		if (b) {
++			iowrite32(0, b);
++			CHECK(ioread32(b) == 0xffffffff, "BAR2 past LMEM reads %#x\n", ioread32(b));
++			iounmap(b);
++		}
++	}
++}
++
+ static int fsc_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ {
+ 	struct ctx *c;
+@@ -308,7 +375,14 @@
+ 		return err;
+ 	pci_set_master(pdev);
+ 	c->r = pcim_iomap(pdev, 0, 0);
+-	c->t = pcim_iomap(pdev, 3, 0);
++	/* MSI-X table/PBA BAR from the capability (BIR): BAR3, or BAR4 when
++	 * the stub's LMEM BAR takes BAR2+3 */
++	if (pdev->msix_cap) {
++		u32 tbl = 0;
++
++		pci_read_config_dword(pdev, pdev->msix_cap + PCI_MSIX_TABLE, &tbl);
++		c->t = pcim_iomap(pdev, tbl & PCI_MSIX_TABLE_BIR, 0);
++	}
+ 	if (!c->r || !c->t)
+ 		return -ENOMEM;
+ 	CHECK(ioread32(c->r) == 0x5853494d, "magic %#x\n", ioread32(c->r));
+@@ -338,6 +412,7 @@
+ 	test_nic(c);
+ 	test_aux(c);
+ 	test_aux_mmio(pdev, c->r);
++	test_lmem(pdev, c->r);
+ 	pr_info("fsc_msix_smoke: %s RESULT %s (%d failure(s))\n", pci_name(pdev),
+ 		fails ? "FAIL" : "PASS", fails);
+ 	return 0;
+--- a/fakegpu/qemu/smoke.sh
++++ b/fakegpu/qemu/smoke.sh
+@@ -26,6 +26,12 @@
+ #                GPE line aux-gpe=$GPE (default 7) handled by a per-run SSDT
+ #                \_GPE._Lxx (-acpitable), fsc_platform_smoke module
+ #   DEVOPTS=...  extra fsc-pci-model properties in MSIX mode (e.g. addr=05.0)
++#   DGPU=1       MSIX mode + local memory (ABI draft 9): stub with --lmem
++#                LMEM_MIB (512) behind a pcie-root-port on q35 (RP=0: on the
++#                root bus); before the module loads, the guest resizes BAR2
++#                through sysfs resourceN_resize to REBAR_TO (10 = 1 GiB; 13 =
++#                8 GiB), then fsc_msix_smoke checks BAR2 <-> model pointer,
++#                discard and the all-ones tail
+ #   FW=ovmf      boot through OVMF (edk2 from the prefix) instead of SeaBIOS
+ #   MACHINE=q35  machine type (default pc); on q35 the device is PCIe
+ #                (express=auto), so 0x100+ extended config is reachable
+@@ -44,6 +50,21 @@
+ NAME="${NAME:-smoke-$END$SUFFIX}"
+ QP="${QPREFIX:-$Q/prefix}"   # QPREFIX: e.g. a b-built prefix (tools/build/b path qemu)
+ MSIX="${MSIX:-0}"
++DGPU="${DGPU:-0}"
++RPARGS=()
++if [[ "$DGPU" = "1" ]]; then
++    MSIX=1; MACHINE="${MACHINE:-q35}"
++    REBAR_TO="${REBAR_TO:-10}"
++    MODPARAMS="lmem_bar_mib=$((1 << (REBAR_TO)))"
++    if [[ "${RP:-1}" = "1" ]]; then
++        DEVOPTS="bus=rp0${DEVOPTS:+,$DEVOPTS}"
++        RPARGS=(-device pcie-root-port,id=rp0,chassis=1,slot=1,pref64-reserve=16G
++                -global q35-pcihost.pci-hole64-size=64G)
++    fi
++    # sysfs resize needs the device without a driver: before insmod
++    LB=${LMEM_BAR:-2}; LL=$((LB + 1))     # the stub's LMEM BAR (64-bit: BAR2+3, as DG2)
++    GUEST_PRE='for d in $(grep -l 0x00fc /sys/bus/pci/devices/*/device); do D=$(dirname $d); echo "[rebar] $(basename $D) sizes=$(cat $D/resource'$LB'_resize) before: $(sed -n '$LL'p $D/resource)"; if echo '"$REBAR_TO"' >$D/resource'$LB'_resize; then echo "[rebar] resize ok"; else echo "[rebar] resize FAILED"; fi; echo "[rebar] after: $(sed -n '$LL'p $D/resource)"; done'
++fi
+ MULTI="${MULTI:-0}"
+ MACHINE="${MACHINE:-pc}"
+ GPU_ARGS="--bar0-size 0x1000000 --bar2-size 0x10000000 --period-ns 10000000"
+@@ -66,8 +87,9 @@
+ elif [[ "$MSIX" = "1" ]]; then
+     TMODS=fsc_msix_smoke; DEVID=0x00fc; NMSIX=1
+     MODEL="${MODEL:-$MSIX_SO}"
+-    DEVARGS=(-netdev user,id=n0
+-             -device "fsc-pci-model,model=$MODEL,netdev=n0,aux-gsi=$GSI_A${DEVOPTS:+,$DEVOPTS},args=${ARGS:---aux-gsi $GSI_A --aux-mmio 4}")
++    LMARGS=""; [[ "$DGPU" = "1" ]] && LMARGS=" --lmem ${LMEM_MIB:-512}"
++    DEVARGS=("${RPARGS[@]}" -netdev user,id=n0
++             -device "fsc-pci-model,model=$MODEL,netdev=n0,aux-gsi=$GSI_A${DEVOPTS:+,$DEVOPTS},args=${ARGS:---aux-gsi $GSI_A --aux-mmio 4$LMARGS}")
+ else
+     TMODS=fsc_smoke; DEVID=0x4680; NMSIX=0
+     MODEL="${MODEL:-$QP/lib/fakegpu/stub_model.so}"
+@@ -138,6 +160,7 @@
+ echo "[smoke] devmem readback \$(devmem \$((B0 + 0x4000)) 32) magic=\$(devmem \$B0 32)"
+ fi
+ /bin/lspci.real -nn | sed 's/^/[lspci-all] /'
++${GUEST_PRE:-true}
+ for t in $TMODS; do [ "$NOMOD" = "1" ] || insmod /mods/\$t.ko ${MODPARAMS:-}; done
+ for t in $TMODS; do dmesg | grep -E "\$t" | sed 's/^/[dmesg] /'; grep \$t /proc/interrupts | sed 's/^/[interrupts] /'; done
+ dmesg | grep -iE "ACPI.*(SSDT|GPE|error|warn)|_GPE" | sed 's/^/[acpi] /'
+@@ -193,7 +216,7 @@
+ set +e; wait $QPID; rc=$?; set -e
+ end=$(date +%s.%N)
+ echo "qemu rc=$rc accel=$ACCEL end=$END memfd=$MEMFD elapsed=$(awk -v a=$start -v b=$end 'BEGIN{printf "%.1f", b-a}')s log=$LOG" | tee "$W/result.txt"
+-grep -E '^\[(smoke|dmesg|interrupts|lspci|lspci-all|acpi|e820|iomem)\]|stub-model|stub-msix|stub-plat|fsc-intel-gpu|fsc-pci-model' "$LOG" | grep -v "^\[stub-model\] ctrl write" >"$W/summary.txt" || true
++grep -E '^\[(smoke|dmesg|interrupts|lspci|lspci-all|acpi|e820|iomem|rebar)\]|stub-model|stub-msix|stub-plat|fsc-intel-gpu|fsc-pci-model' "$LOG" | grep -v "^\[stub-model\] ctrl write" >"$W/summary.txt" || true
+ if [[ "$NOMOD" = "1" ]]; then grep -q '^\[smoke\] done' "$LOG"; exit; fi
+ cat "$W"/model-*.log >>"$W/summary.txt" 2>/dev/null || true
+ ok=1
+@@ -202,6 +225,9 @@
+     ns=$(cat "$LOG" "$W"/model-*.log 2>/dev/null | grep -c '\[stub-msix\] stop: .*PASS' || true)
+     [[ "$np" = "$NMSIX" && "$ns" = "$NMSIX" ]] || ok=0
+     ! grep -q 'fsc_msix_smoke: .*FAIL' "$LOG" || ok=0
++    if [[ "$DGPU" = "1" ]]; then
++        grep -q '^\[rebar\] resize ok' "$LOG" && grep -q 'fsc_msix_smoke: lmem ' "$LOG" || ok=0
++    fi
+ fi
+ if [[ "$TMODS" = fsc_platform_smoke ]]; then
+     grep -q 'fsc_platform_smoke: RESULT PASS' "$LOG" && grep -q '\[stub-plat\] stop: .*PASS' "$W"/model-ec0.log || ok=0
+--- a/fakegpu/qemu/test/gate_smokes.sh
++++ b/fakegpu/qemu/test/gate_smokes.sh
+@@ -6,6 +6,12 @@
+ #                                 replay it; fails unless guest output and model logs are IDENTICAL
+ #   test/gate_smokes.sh s2idle    suspend-to-idle with an RTC wake alarm (pc, q35, q35+OVMF,
+ #                                 q35 -icount sleep=off): the guest must resume (RTC_STS/SCI in S0)
++#   test/gate_smokes.sh hda       PCH HD Audio: intel-hda-adl (00:1f.3) + hda-realtek-alc codec 0:
++#                                 STATESTS after CRST#, VENDOR_ID 0x10ec0256 via the immediate
++#                                 command interface, STATESTS kept across link reset (cAVS)
++#   test/gate_smokes.sh dgpu      draft 9 LMEM + Resizable BAR (stub, LMEM on BAR2 as DG2): SeaBIOS
++#                                 root bus 1G, SeaBIOS root port 8G, OVMF root port 1G; sysfs resize,
++#                                 CPU<->model LMEM through the BAR, discard, all-ones tail
+ set -u
+ ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
+ Q=$ROOT/fakegpu/qemu
+@@ -26,6 +32,7 @@
+     LAST=$ROOT/fakegpu/runs/Q-$n
+ }
+ S2I='echo s2idle >/sys/power/mem_sleep; echo +3 >/sys/class/rtc/rtc0/wakealarm; echo mem >/sys/power/state; echo "[s2idle] back rc=$?"; dmesg | grep -iE "suspend-to-idle|resume from|PM: suspend exit" | sed "s/^/[s2idle] /"'
++HDA='d=/sys/bus/pci/devices/0000:00:1f.3; echo "[hda] id $(cat $d/vendor):$(cat $d/device)"; echo 1 >$d/enable; b=$(( $(cut -d" " -f1 $d/resource | head -1) )); r() { devmem $((b+$1)) $2; }; w() { devmem $((b+$1)) $2 $3; }; w 8 32 1; sleep 1; echo "[hda] statests $(r 14 16)"; w 0x68 16 2; w 0x60 32 0x000f0000; w 0x68 16 1; sleep 1; echo "[hda] vendor $(r 0x64 32) icis $(r 0x68 16)"; w 0xc 16 1; w 8 32 0; sleep 1; echo "[hda] reset statests $(r 14 16) wakeen $(r 0xc 16)"'
+ if [ "${1:-}" = s2idle ]; then
+     for v in "pc|MACHINE=pc" "q35|MACHINE=q35" "q35-ovmf|MACHINE=q35;FW=ovmf" "q35-icount|MACHINE=q35;QEMU_EXTRA=-icount shift=1,sleep=off"; do
+         n=${v%%|*}; IFS=';' read -ra kv <<<"${v#*|}"
+@@ -33,6 +40,18 @@
+         grep -aq '^\[s2idle\] back rc=0' "$LAST/qemu.log" && grep -aq 'resume from suspend-to-idle\|PM: suspend exit' "$LAST/qemu.log" \
+             || { echo "s2i-$n: guest did not resume from s2idle"; fail=1; }
+     done
++elif [ "${1:-}" = hda ]; then
++    smoke hda MACHINE=q35 "QEMU_EXTRA=-machine smbus-function=4 -device intel-hda-adl,id=hda0,addr=1f.3 -device hda-realtek-alc,bus=hda0.0,cad=0" "GUEST_CMD=$HDA"
++    grep -a '^\[hda\]' "$LAST/qemu.log"
++    grep -aq '^\[hda\] statests 0x0*1$' "$LAST/qemu.log" && grep -aiq '^\[hda\] vendor 0x10ec0256' "$LAST/qemu.log" \
++        && grep -aq '^\[hda\] reset statests 0x0*1 wakeen 0x0*1$' "$LAST/qemu.log" \
++        || { echo "hda: controller/codec checks failed"; fail=1; }
++elif [ "${1:-}" = dgpu ]; then
++    for v in "sb-root|RP=0" "sb-rp8g|REBAR_TO=13" "ov-rp1g|FW=ovmf"; do
++        n=${v%%|*}; IFS=';' read -ra kv <<<"${v#*|}"
++        smoke dgpu-$n DGPU=1 "${kv[@]}"
++        grep -a 'fsc_msix_smoke: lmem\|\[rebar\] resize' "$LAST/qemu.log" | tr -d '\r' | cut -c1-160
++    done
+ elif [ "${1:-}" = rr ]; then
+     for m in pc q35; do
+         smoke rr-$m FSC_RR=record MACHINE=$m "QEMU_EXTRA=-icount shift=1,sleep=off"

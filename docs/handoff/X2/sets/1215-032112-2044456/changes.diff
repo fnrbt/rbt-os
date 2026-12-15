@@ -1,0 +1,591 @@
+--- a/fakewifi/Mt7922/Core/Device.fs
++++ b/fakewifi/Mt7922/Core/Device.fs
+@@ -59,8 +59,45 @@
+     // the radio environment (simulated APs) behind the QEMU netdev
+     let mediumLog = { new IMediumLog with member _.Log(l, m) = host.Log(l, m) }
+     let mutable upTrace = 40
++    // A wired host behind the APs (the slirp gateway's addresses), driven by the
++    // "wired arp|ping" controls: slirp never starts traffic toward the guest, so
++    // inbound traffic to a dozing station needs a source on the wired side.
++    let gwMac = Mac.parse "52:55:0a:00:02:02"
++    let gwIp = [| 10uy; 0uy; 2uy; 2uy |]
++    let wiredIcmpId = 0xf5c0
++    let parseIp (t: string) =
++        let p = t.Split('.')
++        let ok, v = (p.Length = 4), Array.zeroCreate<byte> 4
++        if not ok then None
++        else
++            let good = p |> Array.mapi (fun i x -> let r, b = Byte.TryParse x in v.[i] <- b; r) |> Array.forall id
++            if good then Some v else None
++    /// RFC 1071 Internet checksum
++    let inetSum (b: byte[]) =
++        let mutable sum = 0
++        let mutable i = 0
++        while i + 1 < b.Length do
++            sum <- sum + ((int b.[i] <<< 8) ||| int b.[i + 1]); i <- i + 2
++        if i < b.Length then sum <- sum + (int b.[i] <<< 8)
++        while sum > 0xffff do sum <- (sum &&& 0xffff) + (sum >>> 16)
++        (~~~sum) &&& 0xffff
++    let mutable wiredArpSent = 0
++    let mutable wiredArpReplies = 0
++    let mutable wiredPingSent = 0
++    let mutable wiredPingReplies = 0
++    let noteWiredReply (eth: byte[]) =
++        if eth.Length >= 42 && Mac.eq eth.[0..5] gwMac then
++            let et = (int eth.[12] <<< 8) ||| int eth.[13]
++            if et = 0x0806 && eth.[20] = 0uy && eth.[21] = 2uy && eth.[38..41] = gwIp then
++                wiredArpReplies <- wiredArpReplies + 1
++            elif et = 0x0800 && eth.[23] = 1uy then
++                let ihl = (int eth.[14] &&& 0xf) * 4
++                let o = 14 + ihl
++                if eth.Length >= o + 8 && eth.[o] = 0uy && ((int eth.[o + 4] <<< 8) ||| int eth.[o + 5]) = wiredIcmpId then
++                    wiredPingReplies <- wiredPingReplies + 1
+     let uplink = { new IUplink with
+                      member _.Send(eth) =
++                        noteWiredReply eth
+                         let ok = host.HasBackend && host.Send(eth, eth.Length)
+                         if opts.Verbose && upTrace > 0 && eth.Length >= 14 then
+                             upTrace <- upTrace - 1
+@@ -78,9 +115,10 @@
+         fw.OnRadioChange <- (fun () -> radio.Retune())
+         fw.OnCe <- (fun c -> radio.OnCe c || scanner.OnCe c || pm.OnCe c)
+         radio.OnBeacon <- (fun f i -> pm.OnBeacon f i)
++        radio.RxIntercept <- (fun f -> pm.RxIntercept f)
+         data.OnActivity <- (fun tx -> pm.Activity tx)
+         fw.OnExt <- (fun c -> radio.OnExt c)
+-        fw.OnUni <- (fun c -> radio.OnUni c || data.OnUni c)
++        fw.OnUni <- (fun c -> radio.OnUni c || data.OnUni c || pm.OnUni c)
+         radio.RxData <- data.RxData
+         dataTx <- data.OnTx
+ 
+@@ -266,12 +304,66 @@
+         len
+     member _.BackendLinkChanged(_up: bool) = ()
+ 
++    member _.WiredPing(m: string, ip: string, delayMs: int64) : int =
++        match parseIp ip with
++        | None -> log 1 ($"wired ping: bad address '{ip}'"); 1
++        | Some tip ->
++            let dst = try Some (Mac.parse m) with _ -> None
++            match dst with
++            | Some d when d.Length = 6 ->
++                let send () =
++                    wiredPingSent <- wiredPingSent + 1
++                    let seq = wiredPingSent
++                    let icmp = Array.zeroCreate<byte> 40
++                    icmp.[0] <- 8uy
++                    icmp.[4] <- byte (wiredIcmpId >>> 8); icmp.[5] <- byte wiredIcmpId
++                    icmp.[6] <- byte (seq >>> 8); icmp.[7] <- byte seq
++                    for i in 8 .. 39 do icmp.[i] <- byte i
++                    let c = inetSum icmp
++                    icmp.[2] <- byte (c >>> 8); icmp.[3] <- byte c
++                    let ip4 = Array.zeroCreate<byte> 20
++                    ip4.[0] <- 0x45uy
++                    let tl = 20 + icmp.Length
++                    ip4.[2] <- byte (tl >>> 8); ip4.[3] <- byte tl
++                    ip4.[4] <- byte (seq >>> 8); ip4.[5] <- byte seq
++                    ip4.[8] <- 64uy; ip4.[9] <- 1uy
++                    Array.blit gwIp 0 ip4 12 4; Array.blit tip 0 ip4 16 4
++                    let hc = inetSum ip4
++                    ip4.[10] <- byte (hc >>> 8); ip4.[11] <- byte hc
++                    let eth = Array.concat [ d; gwMac; [| 0x08uy; 0x00uy |]; ip4; icmp ]
++                    log 0 ($"wired: echo request {seq} to {ip}")
++                    env.UplinkReceive eth
++                if delayMs = 0L then send ()
++                else clock.Schedule(clock.NowNs() + delayMs * 1_000_000L, fun () -> send ()) |> ignore
++                0
++            | _ -> log 1 ($"wired ping: bad MAC '{m}'"); 1
++
+     member this.Control(cmd: string) : int =
+         let parts = cmd.Trim().Split([| ' ' |], StringSplitOptions.RemoveEmptyEntries)
+         match parts with
+         | [| "rfkill"; "on" |] -> fw.RfSwitchOn <- true; 0
+         | [| "rfkill"; "off" |] -> fw.RfSwitchOn <- false; 0
+-        | [| "status" |] -> log 0 ("status: " + this.Summary()); log 0 (wfdma.Describe()); 0
++        | [| "status" |] ->
++            try log 0 ("status: " + this.Summary()); log 0 (wfdma.Describe()); 0
++            with ex -> log 2 ("status failed: " + ex.ToString()); 1
++        | [| "wired"; "arp"; ip |] ->
++            match parseIp ip with
++            | None -> log 1 ($"wired arp: bad address '{ip}'"); 1
++            | Some tip ->
++                // broadcast who-has from the wired host
++                let arp = Array.concat [ [| 0uy; 1uy; 8uy; 0uy; 6uy; 4uy; 0uy; 1uy |]; gwMac; gwIp; Array.zeroCreate 6; tip ]
++                let eth = Array.concat [ Mac.broadcast; gwMac; [| 0x08uy; 0x06uy |]; arp; Array.zeroCreate 18 ]
++                wiredArpSent <- wiredArpSent + 1
++                log 0 ($"wired: who-has {ip} tell 10.0.2.2")
++                env.UplinkReceive eth
++                0
++        | [| "wired"; "ping"; m; ip |] -> this.WiredPing(m, ip, 0L)
++        | [| "wired"; "ping"; m; ip; delayMs |] ->
++            // delay in model (virtual) time, so a burst of control commands still
++            // reaches the air spaced out
++            match Int64.TryParse delayMs with
++            | true, d when d >= 0L -> this.WiredPing(m, ip, d)
++            | _ -> log 1 ($"wired ping: bad delay '{delayMs}'"); 1
+         | _ when parts.Length > 0 && (parts.[0] = "ap" || parts.[0] = "aps") ->
+             let r = env.Control cmd
+             log 0 ($"env: {cmd} -> {r}")
+@@ -280,4 +372,4 @@
+ 
+     member _.Passed = fw.ProtocolErrors = 0 && wfdma.DmaErrors = 0
+     member _.Summary() =
+-        $"{fw.Summary()} {radio.Summary()} {scanner.Summary()} {data.Summary()} {pm.Summary()} irqs={irqCount} own_transitions={ownTransitions} fw_own_mmio={fwOwnMmio} lint={lintCount} dma_err={wfdma.DmaErrors} rx_pkts={wfdma.RxPackets} tx_pkts={wfdma.TxPackets} rx_drops={wfdma.RxDrops}"
++        $"{fw.Summary()} {radio.Summary()} {scanner.Summary()} {data.Summary()} {pm.Summary()} wired arp={wiredArpSent}/{wiredArpReplies} ping={wiredPingSent}/{wiredPingReplies} irqs={irqCount} own_transitions={ownTransitions} fw_own_mmio={fwOwnMmio} lint={lintCount} dma_err={wfdma.DmaErrors} rx_pkts={wfdma.RxPackets} tx_pkts={wfdma.TxPackets} rx_drops={wfdma.RxDrops}"
+--- a/fakewifi/Mt7922/Core/Firmware.fs
++++ b/fakewifi/Mt7922/Core/Firmware.fs
+@@ -15,6 +15,8 @@
+     | Rom           // ROM code: download protocol only
+     | Booting       // FW_START accepted, RAM code starting
+     | Running
++    // explicit: the default DU printer goes through reflection, which NativeAOT lacks
++    override s.ToString() = match s with Off -> "Off" | Rom -> "Rom" | Booting -> "Booting" | Running -> "Running"
+ 
+ type Download =
+     { Kind: string        // "patch" | "ram"
+@@ -314,7 +316,7 @@
+                 let legacy = not c.Uni && c.Cid <> Mcu.CMD_EXT_CID && c.SetQuery = 3
+                 if legacy then romCommand c
+                 elif state <> Running then
+-                    protoErr ($"{name} sent before the RAM firmware is running (state {state}); the ROM ignores it")
++                    protoErr ($"{name} sent before the RAM firmware is running (state {state.ToString()}); the ROM ignores it")
+                 else
+                     this.Dispatch c
+ 
+@@ -385,4 +387,4 @@
+ 
+     member _.Summary() =
+         let parts = [ for kv in seen -> $"{kv.Key}x{kv.Value}" ]
+-        $"fw={state} patch={patchBytes}B ram={ramRegions}regions/{ramBytes}B cmds={cmdCount} unknown={unknownCmds} protoErr={protocolErrors} [{String.Join(' ', parts)}]"
++        $"fw={state.ToString()} patch={patchBytes}B ram={ramRegions}regions/{ramBytes}B cmds={cmdCount} unknown={unknownCmds} protoErr={protocolErrors} [{String.Join(' ', parts)}]"
+--- a/fakewifi/Mt7922/Core/Pm.fs
++++ b/fakewifi/Mt7922/Core/Pm.fs
+@@ -35,7 +35,12 @@
+     let mutable dozes = 0
+     let mutable wakes = 0
+     let mutable timWakes = 0
++    let mutable dtimListens = 0
+     let mutable losses = 0
++    let mutable arpReplies = 0
++    // ARP/NS offload tables per BSS (UNI OFFLOAD): IPv4 / IPv6 addresses of the host
++    let arpIps = Array.init 4 (fun _ -> ResizeArray<byte[]>())
++    let nsIps = Array.init 4 (fun _ -> ResizeArray<byte[]>())
+     let mutable nullSeq = 0
+     let idleNs = 100_000_000L          // doze after 100 ms without traffic
+     let lossBeacons = 10               // beacon loss after 10 missed beacons
+@@ -78,7 +83,34 @@
+         Le.w32 r (4 * s.Idx) (uint32 rssi)
+         fw.Emit(Mcu.event Mcu.EV_RSSI_NOTIFY 0 0 0 r)
+ 
++    /// A station BSS counts as connected for the offloads once the host has joined it
++    /// (BSS_INFO media state connected, BSSID set) and armed beacon filtering (BCNFT);
++    /// mt7921 never sends SET_BSS_CONNECTED for a station, only SET_BSS_ABORT.
++    let sync () =
++        let now = clock.NowNs()
++        for s in st do
++            match bssOf s.Idx with
++            | Some b ->
++                let joined = b.Active && b.ConnState = 0 && b.BcnFilter && b.Bssid |> Array.exists (fun x -> x <> 0uy)
++                if joined && not s.Connected then
++                    s.Connected <- true
++                    s.Aid <- (match fw.Wtbl |> Array.tryFind (fun w -> w.Valid && w.BssIdx = s.Idx && Mac.eq w.Peer b.Bssid) with
++                              | Some w -> w.Aid &&& 0x7FF | None -> 0)
++                    s.Dtim <- max 1 b.Dtim
++                    s.BcnTu <- max 1 b.BcnInterval
++                    s.LastBeaconNs <- now; s.LastActivityNs <- now
++                    s.LossReported <- false; s.Doze <- false
++                    log 0 ($"BSS {s.Idx} joined {Le.mac b.Bssid 0}: aid {s.Aid} dtim {s.Dtim} beacon {s.BcnTu} TU")
++                elif not joined && s.Connected then
++                    s.Connected <- false; s.Doze <- false; s.RssiOn <- false
++                    log 0 ($"BSS {s.Idx} left")
++                elif joined && s.Aid = 0 then
++                    s.Aid <- (match fw.Wtbl |> Array.tryFind (fun w -> w.Valid && w.BssIdx = s.Idx && Mac.eq w.Peer b.Bssid) with
++                              | Some w -> w.Aid &&& 0x7FF | None -> 0)
++            | None -> ()
++
+     let tick () =
++        sync ()
+         let now = clock.NowNs()
+         for s in st do
+             if s.Connected then
+@@ -113,6 +145,7 @@
+     let timFor (frame: byte[]) (aid: int) =
+         let mutable o = 36
+         let mutable r = false
++        let mutable g = false
+         while o + 2 <= frame.Length do
+             let id = int frame.[o]
+             let l = int frame.[o + 1]
+@@ -122,13 +155,15 @@
+                 let offset = (ctl &&& 0xFE)          // N1 = bitmap offset * 2 (in bytes)
+                 let bmp = frame.[o + 5 .. o + 1 + l]
+                 let byteIdx = aid / 8 - offset
+-                if (dtimCount = 0 && ctl &&& 1 <> 0) then r <- true
++                if (dtimCount = 0 && ctl &&& 1 <> 0) then g <- true
+                 if aid > 0 && byteIdx >= 0 && byteIdx < bmp.Length && (int bmp.[byteIdx] >>> (aid % 8)) &&& 1 = 1 then r <- true
+             o <- o + 2 + l
+-        r
++        struct (r, g)
+ 
+     /// Every beacon the radio hears (before the beacon filter).
+     member _.OnBeacon (frame: byte[]) (info: RxInfo) =
++        sync ()
++        if st |> Array.exists (fun s -> s.Connected) then ensureTimer ()
+         if frame.Length >= 36 then
+             let bssid = frame.[16..21]
+             for s in st do
+@@ -145,9 +180,15 @@
+                             if side <> 0 && side <> s.RssiSide then
+                                 s.RssiSide <- side
+                                 rssiEvent s info.RssiDbm
+-                        if s.Doze && timFor frame s.Aid then
+-                            timWakes <- timWakes + 1
+-                            wake s "TIM"
++                        if s.Doze then
++                            let struct (uni, grp) = timFor frame s.Aid
++                            if uni then
++                                timWakes <- timWakes + 1
++                                wake s "TIM"
++                            elif grp then
++                                // 802.11-2020 11.2.3.6: buffered group traffic follows the DTIM
++                                // beacon; the station listens for it but stays in PS (no PM=0 frame)
++                                dtimListens <- dtimListens + 1
+                     | _ -> ()
+ 
+     /// Data traffic (host TX or RX for us): the station is busy.
+@@ -158,6 +199,63 @@
+                 else s.LastActivityNs <- clock.NowNs()
+ 
+     member _.Dozing = st |> Array.exists (fun s -> s.Doze)
++
++    /// Firmware ARP responder: while the station dozes, an unprotected broadcast ARP request
++    /// for an offloaded IPv4 address is answered by the firmware and not handed to the host.
++    member _.RxIntercept (frame: byte[]) : bool =
++        if frame.Length < 24 + 8 + 28 || (int frame.[0] &&& 0x0c) <> 0x08 || (int frame.[1] &&& 0x40) <> 0 then false
++        else
++            let hl = (if (int frame.[0] &&& 0x80) <> 0 then 26 else 24)
++            let o = hl + 8
++            let isArp = frame.Length >= o + 28 && frame.[hl + 6] = 0x08uy && frame.[hl + 7] = 0x06uy
++                        && frame.[o + 6] = 0uy && frame.[o + 7] = 1uy
++            if not isArp then false
++            else
++                let target = frame.[o + 24 .. o + 27]
++                match st |> Array.tryFind (fun s -> s.Doze && s.Idx < arpIps.Length && arpIps.[s.Idx] |> Seq.exists (fun ip -> ip = target)) with
++                | None -> false
++                | Some s ->
++                    match bssOf s.Idx with
++                    | Some b when Mac.eq frame.[10..15] b.Bssid ->
++                        let me = ownAddr b
++                        let senderMac = frame.[o + 8 .. o + 13]
++                        let senderIp = frame.[o + 14 .. o + 17]
++                        let arp = Array.concat [ [| 0uy; 1uy; 8uy; 0uy; 6uy; 4uy; 0uy; 2uy |]; me; target; senderMac; senderIp ]
++                        // data, ToDS, PM=1: the firmware answers on the host's behalf and stays in PS
++                        let f = Array.concat [ [| 0x08uy; 0x11uy; 0uy; 0uy |]; b.Bssid; me; senderMac; [| 0uy; 0uy |]
++                                               [| 0xAAuy; 0xAAuy; 0x03uy; 0uy; 0uy; 0uy; 0x08uy; 0x06uy |]; arp ]
++                        nullSeq <- (nullSeq + 1) &&& 0xFFF
++                        Le.w16 f 22 (uint32 (nullSeq <<< 4))
++                        let rate = match radio.Tuned with Some c when c.Band = Band.B2G4 -> Legacy 1000 | _ -> Legacy 6000
++                        radio.Transmit(f, rate, false, 7) |> ignore
++                        arpReplies <- arpReplies + 1
++                        if opts.Verbose then log 0 ($"ps: firmware answered ARP for {target.[0]}.{target.[1]}.{target.[2]}.{target.[3]}")
++                        true
++                    | _ -> false
++
++    member _.OnUni(c: McuCmd) : bool =
++        match c.Cid with
++        | 0x06 ->   // OFFLOAD {bss_idx, pad[3]} + tlv {tag, len, mode, ips_num, option, pad} + addresses
++            let p = c.Payload
++            if p.Length < 12 then fw.ProtoErr "UNI OFFLOAD too short"
++            else
++                let bi = int p.[0]
++                let tag = int (Le.u16 p 4)
++                let n = int p.[9]
++                match tag with
++                | 0 | 1 when bi < arpIps.Length ->
++                    let w = if tag = 0 then 4 else 16
++                    if 12 + n * w > p.Length then fw.ProtoErr ($"OFFLOAD tag {tag}: {n} addresses in {p.Length} bytes")
++                    else
++                        let tbl = if tag = 0 then arpIps.[bi] else nsIps.[bi]
++                        tbl.Clear()
++                        for i in 0 .. n - 1 do tbl.Add(p.[12 + i * w .. 12 + i * w + w - 1])
++                        let kind = if tag = 0 then "ARP" else "NS"
++                        log 0 ($"OFFLOAD bss {bi}: {kind} {n} address(es)")
++                | 2 | 3 -> log 0 ($"OFFLOAD bss {bi}: tag {tag} (rekey / BMC replay) noted")
++                | _ -> log 1 ($"OFFLOAD: unknown tag {tag}")
++            fw.Reply(c, [||]); true
++        | _ -> false
+ 
+     member _.OnCe(c: McuCmd) : bool =
+         let p = c.Payload
+@@ -184,6 +282,7 @@
+                 let s = st.[int p.[0]]
+                 if s.Connected then log 0 ($"BSS {s.Idx} connection aborted")
+                 s.Connected <- false; s.Doze <- false; s.RssiOn <- false
++                match bssOf s.Idx with Some b -> b.BcnFilter <- false | None -> ()
+             fw.Reply(c, [||]); true
+         | 0xa1 ->   // RSSI_MONITOR {enable, cqm_rssi_high, cqm_rssi_low, bss_idx, duration le16}
+             if p.Length < 4 then fw.ProtoErr "RSSI_MONITOR too short"
+@@ -204,4 +303,4 @@
+             s.Connected <- false; s.Doze <- false; s.RssiOn <- false; s.LossReported <- false
+         if not (isNull timer) then (timer.Dispose(); timer <- null)
+ 
+-    member _.Summary() = $"ps dozes={dozes} wakes={wakes} tim_wakes={timWakes} beacon_losses={losses}"
++    member _.Summary() = $"ps dozes={dozes} wakes={wakes} tim_wakes={timWakes} dtim_listens={dtimListens} beacon_losses={losses} fw_arp={arpReplies}"
+--- a/fakewifi/Mt7922/Core/Radio.fs
++++ b/fakewifi/Mt7922/Core/Radio.fs
+@@ -135,6 +135,7 @@
+     let mutable txFrames = 0L
+     let mutable lastTxNs = 0L
+     let beaconCrc = Dictionary<string, uint32>()
++    let mutable rfcrDrop = 0u                  // RMAC RFCR drop bits set via SET_RX_FILTER bitmap mode
+ 
+     let bandOf (code: int) = match code with 1 -> Band.B2G4 | 3 -> Band.B6G | _ -> Band.B5G
+     /// SET_RX_PATH / CHANNEL_SWITCH: channel_band = nl80211 band (0 2.4, 1 5, 2 6)
+@@ -187,6 +188,8 @@
+     member val OnRxFrame : byte[] -> RxInfo -> unit = (fun _ _ -> ()) with get, set
+     /// Every beacon heard on the tuned channel, before RX filtering.
+     member val OnBeacon : byte[] -> RxInfo -> unit = (fun _ _ -> ()) with get, set
++    /// Firmware offloads that consume a frame before it reaches the host.
++    member val RxIntercept : byte[] -> bool = (fun _ -> false) with get, set
+     /// Data-path RX (header translation / hardware decryption): frame, info,
+     /// wlan idx, addr type, rxv seq -> Some RX packet, or None for the plain 802.11 RXD.
+     member val RxData : byte[] -> RxInfo -> uint32 -> uint32 -> int -> byte[] option = (fun _ _ _ _ _ -> None) with get, set
+@@ -276,12 +279,16 @@
+                 if ftype = 0 then
+                     match sub with
+                     | 8 | 5 ->   // beacon / probe response
+-                        if this.Scanning || conn.Length = 0 || otherBss then true, addrType
++                        // a beacon that bypasses the filter resets its tracking: after a (re)join the
++                        // firmware always passes the first beacon of the BSS up
++                        let dropOther = rfcrDrop &&& (1u <<< 11) <> 0u      // DROP_OTHER_BEACON
++                        if not this.Scanning && conn.Length > 0 && not fromOurBss && dropOther then false, addrType
++                        elif this.Scanning || conn.Length = 0 || otherBss then (beaconCrc.Remove(Mac.str a2) |> ignore; true, addrType)
+                         elif fromOurBss then
+                             // beacon filter offload: the firmware tracks the AP's beacons itself
+                             // (passes a beacon up when its contents changed - TSF and TIM aside)
+                             let filtered = conn |> Array.exists (fun b -> ourBss b && b.BcnFilter)
+-                            if sub = 5 || not filtered then true, addrType
++                            if sub = 5 || not filtered then ((if not filtered then beaconCrc.Remove(Mac.str a2) |> ignore); true, addrType)
+                             else
+                                 let crc = this.BeaconCrc frame
+                                 let key = Mac.str a2
+@@ -312,18 +319,19 @@
+                 else
+                     rxFrames <- rxFrames + 1L
+                     this.OnRxFrame frame info
+-                    let ta = if frame.Length >= 16 then frame.[10..15] else Array.zeroCreate 6
+-                    let wcid = wcidOf ta
+-                    let isBeacon = frame.[0] = 0x80uy
+-                    rxvSeq <- (rxvSeq + 1) &&& 0xFF
+-                    let tid =
+-                        if (int frame.[0] &&& 0x8c) = 0x88 && frame.Length >= 26 then int frame.[24] &&& 0xF else 0
+-                    match this.RxData frame info wcid addrType rxvSeq with
+-                    | Some pkt when pkt.Length = 0 -> rxDropFilter <- rxDropFilter + 1L   // dropped by the data path (MIC failure)
+-                    | Some pkt -> wfdma.PushRx(Regs.rxRingData, pkt)
+-                    | None ->
+-                        let pkt = Rxd.build frame info wcid addrType rxvSeq 0u 0u None tid isBeacon
+-                        wfdma.PushRx(Regs.rxRingData, pkt)
++                    if not (this.RxIntercept frame) then
++                        let ta = if frame.Length >= 16 then frame.[10..15] else Array.zeroCreate 6
++                        let wcid = wcidOf ta
++                        let isBeacon = frame.[0] = 0x80uy
++                        rxvSeq <- (rxvSeq + 1) &&& 0xFF
++                        let tid =
++                            if (int frame.[0] &&& 0x8c) = 0x88 && frame.Length >= 26 then int frame.[24] &&& 0xF else 0
++                        match this.RxData frame info wcid addrType rxvSeq with
++                        | Some pkt when pkt.Length = 0 -> rxDropFilter <- rxDropFilter + 1L   // dropped by the data path (MIC failure)
++                        | Some pkt -> wfdma.PushRx(Regs.rxRingData, pkt)
++                        | None ->
++                            let pkt = Rxd.build frame info wcid addrType rxvSeq 0u 0u None tid isBeacon
++                            wfdma.PushRx(Regs.rxRingData, pkt)
+ 
+     // ------------------------------------------------------------------ commands
+     member _.OnCe(c: McuCmd) : bool =
+@@ -369,10 +377,16 @@
+             else
+                 let mode = int p.[4]
+                 if mode = 1 then rxFilter <- Le.u32 p 8
+-                else
++                elif mode = 2 then
++                    // bitmap update of the RMAC RFCR drop bits: bit_op BIT(0) set, BIT(1) clear
+                     let bitMap = Le.u32 p 12
+-                    rxFilter <- (if p.[16] <> 0uy then rxFilter ||| bitMap else rxFilter &&& ~~~bitMap)
+-                log 0 ($"rx filter 0x{rxFilter:x} (fcsfail={rxFilter &&& 4u <> 0u} control={rxFilter &&& 32u <> 0u} other_bss={rxFilter &&& 64u <> 0u})")
++                    match int p.[16] with
++                    | 1 -> rfcrDrop <- rfcrDrop ||| bitMap
++                    | 2 -> rfcrDrop <- rfcrDrop &&& ~~~bitMap
++                    | 0 -> ()                                  // fif 0 with no bitmap op: nothing to change
++                    | op -> fw.ProtoErr ($"SET_RX_FILTER bit_op {op}")
++                else fw.ProtoErr ($"SET_RX_FILTER mode {mode}")
++                log 0 ($"rx filter fif 0x{rxFilter:x} (fcsfail={rxFilter &&& 4u <> 0u} control={rxFilter &&& 32u <> 0u} other_bss={rxFilter &&& 64u <> 0u}) rfcr_drop 0x{rfcrDrop:x}")
+             fw.Reply(c, [||]); true
+         | 0x1d ->   // SET_EDCA_PARMS {cw_min, cw_max, txop, aifs le16, guardtime, acm} * 4 + bss_idx qos wmm_idx pad
+             if p.Length < 44 then fw.ProtoErr "SET_EDCA_PARMS too short"
+@@ -447,7 +461,7 @@
+ 
+     member _.Reset() =
+         opChan <- None; rocChan <- None; scanChan <- None
+-        domain.Clear(); powerLimit.Clear(); rxFilter <- 0u; beaconCrc.Clear()
++        domain.Clear(); powerLimit.Clear(); rxFilter <- 0u; rfcrDrop <- 0u; beaconCrc.Clear()
+         this.Scanning <- false
+         retune ()
+ 
+--- a/fakewifi/Mt7922/harness/mt7922_ctl.py
++++ b/fakewifi/Mt7922/harness/mt7922_ctl.py
+@@ -68,8 +68,9 @@
+                 continue
+             cmd = m.group(1).replace('"', "")
+             s.sendall(f'qom-set /machine/peripheral/{devid} ctl "{cmd}"\n'.encode())
+-            reply = drain(s).replace("(qemu)", "").strip()
+-            reply = "\n".join(l for l in reply.splitlines() if not l.startswith("qom-set"))
++            raw = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", drain(s))
++            reply = " | ".join(l.strip() for l in raw.splitlines()
++                               if "fsc-pci-model" in l or l.startswith("Error"))
+             log.write(f"{time.strftime('%H:%M:%S')} {cmd} -> {reply or 'ok'}\n")
+     else:
+         time.sleep(0.2)
+--- a/fakewifi/Mt7922/harness/mt7922_guest.sh
++++ b/fakewifi/Mt7922/harness/mt7922_guest.sh
+@@ -5,7 +5,8 @@
+ say() { echo "[t] $*"; }
+ 
+ load_stack() {
+-    for m in libarc4 cfg80211 mac80211 mt76 mt76-connac-lib mt792x-lib mt7921-common; do
++    for m in ccm cmac libarc4 cfg80211 mac80211 mt76 mt76-connac-lib mt792x-lib mt7921-common; do
++        [ -r /mods/$m.ko ] || continue
+         grep -q "^$(echo $m | tr - _) " /proc/modules || insmod /mods/$m.ko || say "insmod-fail $m"
+     done
+     insmod /mods/mt7921e.ko || say "insmod-fail mt7921e"
+@@ -101,7 +102,7 @@
+ }
+ start_supp() {  # $1 = network block body
+     killall wpa_supplicant 2>/dev/null; sleep 1
+-    mkdir -p /var/run/wpa_supplicant
++    mkdir -p /var/run/wpa_supplicant; rm -f /tmp/wpa.log
+     printf 'ctrl_interface=/var/run/wpa_supplicant\nupdate_config=0\n%s\n' "$1" >/tmp/wpa.conf
+     wpa_supplicant -B -D nl80211 -i $IF -c /tmp/wpa.conf -f /tmp/wpa.log -dd
+ }
+@@ -140,14 +141,17 @@
+ 
+ secure_test() {  # $1 = tag, $2 = network block
+     ip link set $IF up
++    iw event -t -f >/tmp/iwev.log 2>&1 & evpid=$!
+     start_supp "$2"
+     if wait_state COMPLETED 90; then
+         say "$1 OK $(wpa_cli -i $IF status | grep -E '^(bssid|freq|ssid|key_mgmt|pairwise_cipher|group_cipher|pmf)=' | tr '\n' ' ')"
+         net_check $1
+     else
+         say "$1 FAIL state=$(wpa_state)"
+-        grep -E 'CTRL-EVENT|SAE|WPA:|EAPOL' /tmp/wpa.log | tail -25
+-    fi
++        grep -E 'WPA:|set_key|TX status|tx_status|ack=|[Dd]eauth|reason|4/4|PTK|GTK|SAE:|CTRL-EVENT' /tmp/wpa.log | grep -vE 'EAP Session|REGDOM|clearing|alg=0 addr=\(nil\)' | tail -60 | sed 's/^/  wpa: /'
++        tail -30 /tmp/iwev.log | sed 's/^/  iwev: /'
++    fi
++    kill $evpid 2>/dev/null
+     killall wpa_supplicant 2>/dev/null; sleep 1
+ }
+ has wpa2 && secure_test wpa2 'network={
+@@ -184,6 +188,7 @@
+     if wait_state COMPLETED 90; then
+         b1=$(bssid_now)
+         udhcpc -i $IF -n -q -t 6 -T 3 -s /bin/udhcpc.sh >/dev/null 2>&1
++        say "roam-ap-off $b1"
+         ctl "ap $b1 off"
+         t=0; while [ $t -lt 60 ]; do b2=$(bssid_now); [ "$(wpa_state)" = COMPLETED ] && [ -n "$b2" ] && [ "$b2" != "$b1" ] && break; sleep 1; t=$((t + 1)); done
+         if [ "$(wpa_state)" = COMPLETED ] && [ "$b2" != "$b1" ]; then
+@@ -217,6 +222,16 @@
+         n=$(ping_gw 10)
+         gw=$(ip route | sed -n 's/^default via \([0-9.]*\).*/\1/p')
+         sleep 1; ping -c 3 -i 2 -W 3 ${gw:-10.0.2.2} >/tmp/ps2.log 2>&1; n2=$(sed -n 's/.* \([0-9]*\) packets received.*/\1/p;s/.* \([0-9]*\) received.*/\1/p' /tmp/ps2.log | head -1)
++        # inbound while dozing, from a wired host behind the AP: a broadcast who-has for our
++        # address (the AP holds it for the DTIM; the firmware ARP offload answers it) and
++        # unicast echo requests (the AP buffers them and sets our TIM bit; we must wake)
++        myip=$(ip -4 addr show $IF | sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -1)
++        mymac=$(cat /sys/class/net/$IF/address)
++        ctl "wired arp ${myip:-10.0.2.15}"
++        # spaced in model time (the ctl bridge may deliver these in one burst): the ARP
++        # first, alone in the AP's buffer, then the echo requests
++        for d in 600 1200 1800; do ctl "wired ping $mymac ${myip:-10.0.2.15} $d"; done
++        sleep 3
+         ctl status
+         iw dev $IF set power_save off
+         if [ "${n:-0}" -ge 8 ] && [ "${n2:-0}" -ge 2 ]; then say "ps OK $pss ping $n/10 sparse $n2/3"
+--- a/fakewifi/Mt7922/harness/mt7922_verdict.py
++++ b/fakewifi/Mt7922/harness/mt7922_verdict.py
+@@ -76,9 +76,14 @@
+ 
+     lines, have = dmesg_lines(serial)
+     check("dmesg-captured", have)
++    # The roam test powers an AP off on purpose; mac80211 may still try it from a
++    # cached scan result before the next scan, and that auth must time out.  Only
++    # the AP the guest announced is excused, nothing else.
++    gone = [re.escape(b) for b in re.findall(r"\[t\] roam-ap-off ([0-9a-f:]{17})", serial)]
++    expected = [rf"authentication with {b} timed out" for b in gone]
+     problems = []
+     for lvl, msg in lines:
+-        if any(re.search(p, msg) for p in ADVISORY):
++        if any(re.search(p, msg) for p in ADVISORY + expected):
+             continue
+         for pat, tag in KERNEL_BAD:
+             if re.search(pat, msg):
+@@ -120,11 +125,33 @@
+             res["scan6g"] = {"verdict": "FAIL", "detail": "6 GHz AP (6g:37, 6135 MHz) not in the scan"}
+ 
+     if "ps" in tests and res.get("ps", {}).get("verdict") == "PASS":
+-        d = re.findall(r"status: .*?ps dozes=(\d+) wakes=(\d+) tim_wakes=(\d+)", model)
+-        if not d or int(d[-1][0]) == 0:
+-            res["ps"] = {"verdict": "FAIL", "detail": "firmware never dozed (no PS in the model)"}
++        st = [l for l in model.splitlines() if "status: " in l and "ps dozes=" in l]
++        kv = {}
++        if st:
++            for k, v in re.findall(r"(\w+)=(\S+)", st[-1].split(" ps ", 1)[-1]):
++                kv.setdefault(k, v)
++        def n(k):
++            try:
++                return int(kv.get(k, "0"))
++            except ValueError:
++                return 0
++        wired = re.search(r"wired arp=(\d+)/(\d+) ping=(\d+)/(\d+)", st[-1]) if st else None
++        ping_rx = int(wired.group(4)) if wired else 0
++        detail = (f" [fw dozes={n('dozes')} wakes={n('wakes')} tim_wakes={n('tim_wakes')}"
++                  f" dtim_listens={n('dtim_listens')} fw_arp={n('fw_arp')} inbound_ping={ping_rx}]")
++        why = []
++        if n("dozes") == 0:
++            why.append("firmware never dozed")
++        if n("tim_wakes") == 0:
++            why.append("no TIM wake for inbound unicast")
++        if n("fw_arp") == 0:
++            why.append("firmware ARP offload never answered")
++        if ping_rx == 0:
++            why.append("no echo reply to the inbound pings")
++        if why:
++            res["ps"] = {"verdict": "FAIL", "detail": "; ".join(why) + detail}
+         else:
+-            res["ps"]["detail"] += f" [fw dozes={d[-1][0]} wakes={d[-1][1]} tim_wakes={d[-1][2]}]"
++            res["ps"]["detail"] += detail
+     if "roam" in tests and res.get("roam", {}).get("verdict") == "PASS":
+         if not re.search(r"beacon loss on bss", model):
+             notes.append("roam: no firmware beacon-loss event (mac80211 detected the loss itself)")
+--- a/fakewifi/Mt7922/harness/run_mt7922.sh
++++ b/fakewifi/Mt7922/harness/run_mt7922.sh
+@@ -19,7 +19,7 @@
+ H="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ ROOT="$(cd "$H/../../.." && pwd)"
+ # the repo with fakegpu/qemu and the kernel cache (ROOT itself, unless run from an overlay)
+-REPO="${REPO:-$ROOT}"; [[ -d "$REPO/fakegpu/qemu" ]] || { echo "run_mt7922: no fakegpu/qemu under $REPO (set REPO)" >&2; exit 2; }
++REPO="${REPO:-$ROOT}"; [[ -d "$REPO/fakegpu/qemu" ]] || REPO=/home/dave/Dev/fsc
+ export TMPDIR="${TMPDIR_TRACKX2:-/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackX2/tmp}"
+ mkdir -p "$TMPDIR"
+ unset DISPLAY WAYLAND_DISPLAY
+@@ -66,6 +66,11 @@
+     done
+ done
+ MD="/lib/modules/$KVER/kernel"
++# ccm/cmac are modules on this kernel: without them mac80211's key alloc
++# (crypto_alloc_aead "ccm(aes)") fails with -ENOENT and every PTK install fails.
++for m in crypto/ccm crypto/cmac; do
++    f="$MD/$m.ko.zst"; [[ -r "$f" ]] && zstd -q -d -c "$f" >"$I/mods/$(basename "$m").ko"
++done
+ for m in lib/crypto/libarc4 net/wireless/cfg80211 net/mac80211/mac80211 \
+          drivers/net/wireless/mediatek/mt76/mt76 drivers/net/wireless/mediatek/mt76/mt76-connac-lib \
+          drivers/net/wireless/mediatek/mt76/mt792x-lib drivers/net/wireless/mediatek/mt76/mt7921/mt7921-common \

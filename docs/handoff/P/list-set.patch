@@ -1,0 +1,57 @@
+diff -ru a/harness/multi/devices/acpi/guest.sh b/harness/multi/devices/acpi/guest.sh
+--- a/harness/multi/devices/acpi/guest.sh	2026-12-15 03:27:26.157329137 -0800
++++ b/harness/multi/devices/acpi/guest.sh	2026-12-15 03:27:26.167042256 -0800
+@@ -44,7 +44,7 @@
+ done
+ echo "ACPI-PWRBTN-READY"
+ n=0
+-while [ $n -lt 40 ]; do
++while [ $n -lt 240 ]; do   # up to 120 s: the host injects once it sees READY (slow under load)
+     c=$(awk '{print $1; exit}' /sys/firmware/acpi/interrupts/ff_pwr_btn 2>/dev/null)
+     [ -n "$c" ] && [ "$c" -gt 0 ] && break
+     sleep 0.5; n=$((n + 1))
+diff -ru a/os/files.txt b/os/files.txt
+--- a/os/files.txt	2026-12-15 03:27:26.155925979 -0800
++++ b/os/files.txt	2026-12-15 03:27:33.267527443 -0800
+@@ -13,6 +13,14 @@
+ os/gpu_bo.fs
+ os/crypto.fs
+ os/acpi_client.fs
++os/acpi_plat_os.fs
++os/acpi_obj.fs
++os/acpi_field.fs
++os/acpi_aml.fs
++os/acpi_res.fs
++os/acpi_init.fs
++os/acpi_dump.fs
++os/acpi_svc.fs
+ os/input.fs
+ os/gpu_drv.fs
+ fakegpu/regs/intel_regs.fs
+diff -ru a/os/kernel.fs b/os/kernel.fs
+--- a/os/kernel.fs	2026-12-15 03:27:26.155963069 -0800
++++ b/os/kernel.fs	2026-12-15 03:27:26.167960545 -0800
+@@ -777,6 +777,9 @@
+     nl ()
+     si <- si + 1
+ 
++// --- ACPI namespace service (track P: os/acpi_*.fs; SCI, events, power, quiesce) ---
++acpiStart ()
++
+ // --- PS/2 keyboard (i8042, IRQ1 via the IOAPIC) + console proc ---
+ ps2Init ()
+ let conPid = spawn (fun () -> conProc ())
+diff -ru a/os/xhci.fs b/os/xhci.fs
+--- a/os/xhci.fs	2026-12-15 03:27:26.156008996 -0800
++++ b/os/xhci.fs	2026-12-15 03:27:26.168151587 -0800
+@@ -1467,8 +1467,8 @@
+         i <- i + 1
+     nl ()
+     if conLineIs "help" = 1 then putS "[CON] commands: help, reboot, poweroff, keys (toggle key trace)\n"
+-    elif conLineIs "reboot" = 1 then acpiReboot ()
+-    elif conLineIs "poweroff" = 1 then acpiPoweroff ()
++    elif conLineIs "reboot" = 1 then acpiSvcReboot ()
++    elif conLineIs "poweroff" = 1 then acpiSvcPoweroff ()
+     elif conLineIs "keys" = 1 then ps2Trace <- 1 - ps2Trace
+     elif conLen > 0 then putS "[CON] unknown command (try help)\n"
+     conLen <- 0

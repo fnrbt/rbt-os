@@ -1,0 +1,90 @@
+--- os/storage.fs	2026-12-15 00:41:41.583919871 -0800
++++ .cache/E-dev/os/storage.fs	2026-12-15 03:18:59.594423746 -0800
+@@ -796,7 +796,15 @@
+     putSel (errs = 0) " bytes OK\n" " bytes FAIL\n"
+     errs
+ 
+-let storageStartJfs (pi: int) =
++// Hand the VFS ring pair to the launcher's ring `out` (track E's recorder):
++// vReq then vResp once the self-test passed, else 0 0; nothing when out = 0.
++let storageVfsOut (out: int) (vReq: int) (vResp: int) =
++    if out <> 0 then
++        let _ = ringTryWriteWake out vReq
++        let _ = ringTryWriteWake out vResp
++        ()
++
++let storageStartJfs (pi: int) (out: int) =
+     let h = bdevOpen pi
+     let cmdR = ringCreate 16
+     let respR = ringCreate 16
+@@ -822,8 +830,13 @@
+     putc 32
+     putd p3
+     nl ()
+-    if p1 < 0 || p2 < 0 || p3 < 0 then 1
+-    else storageVfsTest vReq vResp 40
++    if p1 < 0 || p2 < 0 || p3 < 0 then
++        storageVfsOut out 0 0
++        1
++    else
++        let e = storageVfsTest vReq vResp 40
++        if e = 0 then storageVfsOut out vReq vResp else storageVfsOut out 0 0
++        e
+ 
+ // ---------------------------------------------------------------------------
+ // Manager process
+@@ -847,7 +860,7 @@
+     let r = partFind PART_RAW_FAT 0
+     if r >= 0 && partWritable r = 1 then r else -1
+ 
+-let storageRunTests () =
++let storageRunTests (out: int) =
+     let fatPi0 = partFind PART_TEST_FAT 0
+     let fatPi = if fatPi0 >= 0 then fatPi0 else storRawFatPi ()
+     let rawPi = partFind PART_TEST_RAW 0
+@@ -872,7 +885,8 @@
+             let r = sync (Recv storDoneRing) 0
+             errs <- errs + r - 1
+             got <- got + 1
+-    if jfsPi >= 0 then errs <- errs + storageStartJfs jfsPi
++    if jfsPi >= 0 then errs <- errs + storageStartJfs jfsPi out
++    else storageVfsOut out 0 0
+     if fatPi >= 0 || rawPi >= 0 || jfsPi >= 0 then
+         putS "[STOR] self-test "
+         putSel (errs = 0) "PASS\n" "FAIL\n"
+@@ -900,14 +914,16 @@
+         e <- e + 1
+         pi <- partFind PART_ESP e
+ 
+-let storageMain () =
++let storageMain (out: int) =
+     storageScanAll ()
+     storageEspAll ()
+-    storageRunTests ()
++    storageRunTests out
+     putS "[STOR] DONE\n"
+ 
+ // Kernel entry: probe, start drivers, start the manager. 1 if any disk.
+-let storageInit () =
++// out: 0, or a ring that gets the VFS ring pair of the test JFS stack
++// (storageVfsOut; track E's recorder).
++let storageInitOut (out: int) =
+     let nn = nvmeProbeAll ()
+     let na = ahciProbeAll ()
+     putS "[STOR] nvme="
+@@ -921,9 +937,13 @@
+         let _ = nvmeStartDrivers ()
+         let _ = ahciStartDrivers ()
+         let pid = spawn (fun () ->
+-            storageMain ())
++            storageMain out)
+         putS "[STOR] manager pid="
+         putd pid
+         nl ()
+         1
+-    else 0
++    else
++        storageVfsOut out 0 0
++        0
++
++let storageInit () = storageInitOut 0

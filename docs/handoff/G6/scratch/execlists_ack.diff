@@ -1,0 +1,11 @@
+--- /home/dave/Dev/fsc/fakegpu/Core/Execlists.fs	2026-12-15 03:12:35.713254933 -0800
++++ ov/fakegpu/Core/Execlists.fs	2026-12-15 03:18:59.794226716 -0800
+@@ -25,7 +25,7 @@
+ 
+ type GtState(g: Gpu) =
+     member val Mem = GtMem(g)
+-    member val Engs = enginesOf g |> Array.mapi (fun i d -> Eng(d, i))
++    member val Engs = enginesOf g |> Array.mapi (fun i d -> Eng(d, i, XeHp = g.Desc.IsDgfx))
+ 
+ let private states = ConditionalWeakTable<Gpu, GtState>()
+ let state (g: Gpu) = states.GetValue(g, fun g -> GtState g)

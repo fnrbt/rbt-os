@@ -1,0 +1,2186 @@
+--- a/fakenic/multi/nic2/host.sh
++++ b/fakenic/multi/nic2/host.sh
+@@ -46,6 +46,9 @@
+ dev_os_qemu_args() {
+     dev_qemu_args
+     printf '%s\n' -fw_cfg "name=opt/fsc/nd_port_rtl8125,string=$(cat "$DEV_DIR/port")"
++    # NIC2_FAULT=1: the driver drops one IMR re-enable; its lost-interrupt
++    # watchdog must catch it (the OS check then expects lost=1 + TEST FAIL)
++    [[ "${NIC2_FAULT:-0}" = 1 ]] && printf '%s\n' -fw_cfg "name=opt/fsc/rtl_fault,string=1"
+ }
+ dev_os_done() { echo '\[ND\] (ALL PASS|FAIL)'; }
+ dev_os_env() { printf '%s\n' ICOUNT=off POST_READY_MAX=90; }
+@@ -80,6 +83,18 @@
+     grep -q 'rtl8125\]' "$DEV_DIR/os-rtl8125.log" || { echo "no fsc OS rtl8125 netdev output"; return 77; }
+     cat "$DEV_DIR/os-rtl8125.log"
+     local L="$DEV_DIR/os-rtl8125.log" fail=0
++    if [[ "${NIC2_FAULT:-0}" = 1 ]]; then
++        # fault self-test: detection must fire exactly once and fail the test,
++        # and the watchdog's service must keep the transfer going
++        grep -q 'fault: IMR re-enable dropped' "$L" || { echo "FAIL: fault not injected"; fail=1; }
++        grep -qE '\[RTL8125\.[0-9]\] warn: lost interrupt' "$L" || { echo "FAIL: watchdog did not report the lost interrupt"; fail=1; }
++        grep -qE '\[ND[0-9]+:rtl8125\] driver rx=.* lost=1$' "$L" || { echo "FAIL: stats do not show lost=1"; fail=1; }
++        grep -qE '\[ND[0-9]+:rtl8125\] TEST FAIL' "$L" || { echo "FAIL: test did not fail on the lost interrupt"; fail=1; }
++        grep -qE '\[ND[0-9]+:rtl8125\] ping summary [34]/4' "$L" || { echo "FAIL: ping did not recover"; fail=1; }
++        (( fail == 0 )) || { echo "OS rtl8125 fault self-test: FAIL"; return 1; }
++        echo "OS rtl8125 fault self-test: dropped unmask caught (lost=1, TEST FAIL), traffic recovered"
++        return 0
++    fi
+     grep -qE '\[ND[0-9]+:rtl8125\] link up mbps=2500' "$L" || { echo "FAIL: no 2500 link"; fail=1; }
+     grep -qE "\[ND[0-9]+:rtl8125\] dhcp lease $NIC2_NET\." "$L" || { echo "FAIL: no DHCP lease on $NIC2_NET"; fail=1; }
+     grep -qE '\[ND[0-9]+:rtl8125\] ping summary [34]/4' "$L" || { echo "FAIL: ping"; fail=1; }
+--- a/os/files.txt
++++ b/os/files.txt
+@@ -13,6 +13,8 @@
+ os/gpu_bo.fs
+ os/acpi_client.fs
+ os/input.fs
++# NIC <-> stack interface, ring messages only (track N2)
++os/netdev.fs
+ os/gpu_drv.fs
+ fakegpu/regs/intel_regs.fs
+ os/font.fs
+@@ -39,6 +41,10 @@
+ os/net.fs
+ os/udp.fs
+ os/tcp.fs
++# RTL8125B 2.5GbE driver + generic netdev test client (track N2)
++fakenic/regs/rtl8125_regs.fs
++os/rtl8125.fs
++os/ndtest.fs
+ fakenic/regs/igc_regs.fs
+ os/igc.fs
+ os/igc_test.fs
+--- a/os/kernel.fs
++++ b/os/kernel.fs
+@@ -751,6 +751,11 @@
+     putS "[NET] pid="
+     putd netPid
+     nl ()
++
++// --- netdev (track N2): NIC registration ring, RTL8125 driver proc, generic test client ---
++ndInit ()
++rtlBoot ()
++ndTestBoot ()
+ 
+ // --- Intel I225/I226 NIC (os/igc.fs): probe, init, driver + test procs ---
+ igcBoot ()
+--- a/os/ndtest.fs
++++ b/os/ndtest.fs
+@@ -0,0 +1,782 @@
++[<AutoOpen>]
++module NdTest
++
++// ============================================================================
++// netdev test client: runs the same bring-up sequence on every registered
++// NIC (igc, rtl8125, ...) through the netdev API only.  Per device:
++//   wait link -> DHCP lease (QEMU user-net) -> ARP gateway -> ICMP ping ->
++//   TCP bulk to the host peer (fakenic/harness/bulk_peer.py, port from
++//   fw_cfg opt/fsc/nd_port): 16-hex-digit length + deterministic bytes out,
++//   the same bytes XOR 0x5A back, every byte checked.  Optional soak
++//   (opt/fsc/nd_soak seconds).  Then the per-device config goes into the
++//   netdev IP table (ndSetAddr) and ndRoute is checked across devices.
++// Ported from track I's igc_test.fs.  Prints "[ND<n>:<kind>] ..." lines.
++// ============================================================================
++
++let mutable ntNd = 0
++let ntMask32 = (1 <<< 32) - 1
++
++let ndKindName (k: int) =
++    if k = ndKindVirtio then putS "virtio"
++    elif k = ndKindIgc then putS "igc"
++    elif k = ndKindRtl8125 then putS "rtl8125"
++    elif k = ndKindVmNet then putS "vmnet"
++    else putS "nic"
++
++// "[ND<n>:<kind>] ": nd follows registration order, so hooks match the kind
++let ntTag () =
++    putS "[ND"
++    putd ntNd
++    putc 58
++    ndKindName ndKind.[ntNd]
++    putS "] "
++
++let mutable ntIp0 = 0
++let mutable ntIp1 = 0
++let mutable ntIp2 = 0
++let mutable ntIp3 = 0
++let mutable ntGw0 = 10
++let mutable ntGw1 = 0
++let mutable ntGw2 = 2
++let mutable ntGw3 = 2
++let ntGwMac : int[] = Array.zeroCreate 6
++let mutable ntGwMacKnown = 0
++let mutable ntXid = 0x81250001
++let mutable ntDhcpState = 0          // 0 none, 1 offered, 2 acked
++let mutable ntOffer = 0              // packed offered IP
++let mutable ntServer = 0             // packed server id
++let mutable ntPingReplies = 0
++let mutable ntTxDrops = 0
++
++let ntMs (ms: int) = if tscPerUs > 0 then ms * 1000 * tscPerUs else ms * 1000000
++
++let ntPutIp (a: int) (b: int) (c: int) (d: int) =
++    putd a; putc 46; putd b; putc 46; putd c; putc 46; putd d
++
++let rd16 (a: int) = (ptrRead8 a <<< 8) ||| ptrRead8 (a + 1)
++
++// ---------------------------------------------------------------- frames out
++
++let ntSend (buf: int) (len: int) (flags: int) =
++    ndSetLen buf len
++    ndSetFlags buf flags
++    if ndSend ntNd buf = 0 then ntTxDrops <- ntTxDrops + 1
++
++
++let ntEth (f: int) (dstMac: int) (ethType: int) =
++    // dstMac: 0 = broadcast, 1 = gateway
++    let mutable i = 0
++    while i < 6 do
++        ptrWrite8 (f + i) (if dstMac = 0 then 0xFF else ntGwMac.[i])
++        ptrWrite8 (f + 6 + i) (ndMac ntNd i)
++        i <- i + 1
++    writeBE16 (f + 12) ethType
++
++// IPv4 header at f+14; checksum left to the NIC (flag bit 0)
++let ntIpHdr (f: int) (proto: int) (l4len: int) (d0: int) (d1: int) (d2: int) (d3: int) =
++    let ip = f + 14
++    ptrWrite8 ip 0x45
++    ptrWrite8 (ip + 1) 0
++    writeBE16 (ip + 2) (20 + l4len)
++    writeBE16 (ip + 4) 0
++    writeBE16 (ip + 6) 0x4000
++    ptrWrite8 (ip + 8) 64
++    ptrWrite8 (ip + 9) proto
++    writeBE16 (ip + 10) 0
++    ptrWrite8 (ip + 12) ntIp0; ptrWrite8 (ip + 13) ntIp1
++    ptrWrite8 (ip + 14) ntIp2; ptrWrite8 (ip + 15) ntIp3
++    ptrWrite8 (ip + 16) d0; ptrWrite8 (ip + 17) d1
++    ptrWrite8 (ip + 18) d2; ptrWrite8 (ip + 19) d3
++
++// Pseudo-header sum (with length), folded, not inverted: the NIC finishes it
++let ntPseudo (proto: int) (l4len: int) (d0: int) (d1: int) (d2: int) (d3: int) =
++    let mutable s = ((ntIp0 <<< 8) ||| ntIp1) + ((ntIp2 <<< 8) ||| ntIp3)
++    s <- s + ((d0 <<< 8) ||| d1) + ((d2 <<< 8) ||| d3) + proto + l4len
++    s <- (s &&& 0xFFFF) + (s >>> 16)
++    s <- (s &&& 0xFFFF) + (s >>> 16)
++    s
++
++// ---------------------------------------------------------------- ARP
++
++let ntArp (op: int) (dstMac: int) (tMacAddr: int) (t0: int) (t1: int) (t2: int) (t3: int) =
++    let buf = ndBufAlloc ()
++    if buf <> 0 then
++        let f = ndFrame buf
++        memzero f 64
++        if dstMac = 2 then
++            let mutable i = 0
++            while i < 6 do
++                ptrWrite8 (f + i) (ptrRead8 (tMacAddr + i))
++                ptrWrite8 (f + 6 + i) (ndMac ntNd i)
++                i <- i + 1
++            writeBE16 (f + 12) 0x0806
++        else ntEth f 0 0x0806
++        let a = f + 14
++        writeBE16 a 1
++        writeBE16 (a + 2) 0x0800
++        ptrWrite8 (a + 4) 6
++        ptrWrite8 (a + 5) 4
++        writeBE16 (a + 6) op
++        let mutable j = 0
++        while j < 6 do
++            ptrWrite8 (a + 8 + j) (ndMac ntNd j)
++            ptrWrite8 (a + 18 + j) (if dstMac = 2 then ptrRead8 (tMacAddr + j) else 0)
++            j <- j + 1
++        ptrWrite8 (a + 14) ntIp0; ptrWrite8 (a + 15) ntIp1
++        ptrWrite8 (a + 16) ntIp2; ptrWrite8 (a + 17) ntIp3
++        ptrWrite8 (a + 24) t0; ptrWrite8 (a + 25) t1
++        ptrWrite8 (a + 26) t2; ptrWrite8 (a + 27) t3
++        ntSend buf 60 0
++
++let ntOnArp (f: int) =
++    let a = f + 14
++    let op = rd16 (a + 6)
++    let s0 = ptrRead8 (a + 14)
++    let s1 = ptrRead8 (a + 15)
++    let s2 = ptrRead8 (a + 16)
++    let s3 = ptrRead8 (a + 17)
++    if op = 2 && s0 = ntGw0 && s1 = ntGw1 && s2 = ntGw2 && s3 = ntGw3 then
++        let mutable i = 0
++        while i < 6 do
++            ntGwMac.[i] <- ptrRead8 (a + 8 + i)
++            i <- i + 1
++        ntGwMacKnown <- 1
++    let isMe = ptrRead8 (a + 24) = ntIp0 && ptrRead8 (a + 25) = ntIp1 && ptrRead8 (a + 26) = ntIp2 && ptrRead8 (a + 27) = ntIp3
++    if op = 1 && isMe && ntDhcpState = 2 then ntArp 2 2 (a + 8) s0 s1 s2 s3
++
++// ---------------------------------------------------------------- DHCP
++
++let ntDhcpSend (msgType: int) =
++    let buf = ndBufAlloc ()
++    if buf <> 0 then
++        let f = ndFrame buf
++        let udpLen = 8 + 300
++        memzero f (14 + 20 + udpLen)
++        ntEth f 0 0x0800
++        ntIpHdr f 17 udpLen 255 255 255 255
++        let u = f + 34
++        writeBE16 u 68
++        writeBE16 (u + 2) 67
++        writeBE16 (u + 4) udpLen
++        let d = u + 8
++        ptrWrite8 d 1; ptrWrite8 (d + 1) 1; ptrWrite8 (d + 2) 6
++        writeBE32 (d + 4) ntXid
++        ptrWrite8 (d + 10) 0x80
++        let mutable i = 0
++        while i < 6 do
++            ptrWrite8 (d + 28 + i) (ndMac ntNd i)
++            i <- i + 1
++        writeBE32 (d + 236) 0x63825363
++        let o = d + 240
++        ptrWrite8 o 53; ptrWrite8 (o + 1) 1; ptrWrite8 (o + 2) msgType
++        ptrWrite8 (o + 3) 55; ptrWrite8 (o + 4) 3
++        ptrWrite8 (o + 5) 1; ptrWrite8 (o + 6) 3; ptrWrite8 (o + 7) 6
++        if msgType = 3 then
++            ptrWrite8 (o + 8) 50; ptrWrite8 (o + 9) 4; writeBE32 (o + 10) ntOffer
++            ptrWrite8 (o + 14) 54; ptrWrite8 (o + 15) 4; writeBE32 (o + 16) ntServer
++            ptrWrite8 (o + 20) 255
++        else ptrWrite8 (o + 8) 255
++        // source address 0.0.0.0 until the lease; IP + UDP checksums by the NIC
++        writeBE16 (u + 6) (ntPseudo 17 udpLen 255 255 255 255)
++        ntSend buf (14 + 20 + udpLen) 3
++
++let ntOnDhcp (f: int) =
++    let u = f + 14 + (ptrRead8 (f + 14) &&& 0x0F) * 4
++    let d = u + 8
++    let n = rd16 (u + 4) - 8
++    if ptrRead8 d = 2 && readBE32 (d + 4) = ntXid then
++        let mutable t = 0
++        let mutable oi = 240
++        while oi < n && ptrRead8 (d + oi) <> 255 do
++            let opt = ptrRead8 (d + oi)
++            if opt = 0 then oi <- oi + 1
++            else
++                if opt = 53 then t <- ptrRead8 (d + oi + 2)
++                if opt = 54 then ntServer <- readBE32 (d + oi + 2)
++                if opt = 3 then
++                    ntGw0 <- ptrRead8 (d + oi + 2); ntGw1 <- ptrRead8 (d + oi + 3)
++                    ntGw2 <- ptrRead8 (d + oi + 4); ntGw3 <- ptrRead8 (d + oi + 5)
++                oi <- oi + 2 + ptrRead8 (d + oi + 1)
++        if t = 2 && ntDhcpState = 0 then
++            ntOffer <- readBE32 (d + 16)
++            ntDhcpState <- 1
++        if t = 5 && ntDhcpState = 1 then
++            let y = readBE32 (d + 16)
++            ntIp0 <- (y >>> 24) &&& 0xFF; ntIp1 <- (y >>> 16) &&& 0xFF
++            ntIp2 <- (y >>> 8) &&& 0xFF; ntIp3 <- y &&& 0xFF
++            ntDhcpState <- 2
++
++// ---------------------------------------------------------------- ICMP
++
++let ntPing (seq: int) =
++    let buf = ndBufAlloc ()
++    if buf <> 0 then
++        let f = ndFrame buf
++        let l4 = 8 + 32
++        ntEth f 1 0x0800
++        ntIpHdr f 1 l4 ntGw0 ntGw1 ntGw2 ntGw3
++        let c = f + 34
++        ptrWrite8 c 8; ptrWrite8 (c + 1) 0
++        writeBE16 (c + 2) 0
++        writeBE16 (c + 4) 0x8125
++        writeBE16 (c + 6) seq
++        let mutable i = 0
++        while i < 32 do
++            ptrWrite8 (c + 8 + i) (0x40 + i)
++            i <- i + 1
++        writeBE16 (c + 2) (ipChecksum c l4)
++        ntSend buf (14 + 20 + l4) 1
++
++let ntOnIcmp (f: int) =
++    let c = f + 14 + (ptrRead8 (f + 14) &&& 0x0F) * 4
++    if ptrRead8 c = 0 && rd16 (c + 4) = 0x8125 then ntPingReplies <- ntPingReplies + 1
++
++// ---------------------------------------------------------------- TCP bulk
++
++let mutable ntBulk = 256 * 1024  // data bytes per connection
++let ntMss = 1460
++let mutable ntLocalPort = 40226
++let mutable ntPeerPort = 0
++let mutable ntTcpState = 0       // 0 closed, 1 syn-sent, 2 established, 3 peer FIN seen
++let mutable ntIss = 0x81250000
++let mutable ntSndUna = 0         // stream offsets (0 = first byte after SYN)
++let mutable ntSndNxt = 0
++let mutable ntPeerWin = 0
++let mutable ntIrs = 0
++let mutable ntRcvd = 0           // response bytes received in order
++let mutable ntRcvErr = 0
++let mutable ntAckDue = 0
++let mutable ntDupData = 0
++
++let mutable ntStreamLen = 16 + ntBulk
++
++// Deterministic payload; fakenic/multi/nic/host.sh recomputes it in Python
++let ntDataByte (i: int) = (((i * 0x7E3779B1) >>> 16) ^^^ (i >>> 8)) &&& 0xFF
++
++let ntHexDigit (v: int) = if v < 10 then 48 + v else 87 + v
++
++let ntStreamByte (k: int) =
++    if k < 16 then ntHexDigit ((ntBulk >>> ((15 - k) * 4)) &&& 0xF)
++    else ntDataByte (k - 16)
++
++let ntTcpSeg (flags: int) (off: int) (len: int) =
++    let buf = ndBufAlloc ()
++    if buf <> 0 then
++        let f = ndFrame buf
++        let l4 = 20 + len
++        ntEth f 1 0x0800
++        ntIpHdr f 6 l4 ntGw0 ntGw1 ntGw2 ntGw3
++        let t = f + 34
++        writeBE16 t ntLocalPort
++        writeBE16 (t + 2) ntPeerPort
++        let seqOff = if flags &&& 2 <> 0 then 0 else 1 + off
++        writeBE32 (t + 4) ((ntIss + seqOff) &&& ntMask32)
++        writeBE32 (t + 8) (if ntTcpState >= 2 then (ntIrs + 1 + ntRcvd + (if ntTcpState = 3 then 1 else 0)) &&& ntMask32 else 0)
++        ptrWrite8 (t + 12) 0x50
++        ptrWrite8 (t + 13) flags
++        writeBE16 (t + 14) 65535
++        writeBE16 (t + 18) 0
++        let mutable i = 0
++        while i < len do
++            ptrWrite8 (t + 20 + i) (ntStreamByte (off + i))
++            i <- i + 1
++        writeBE16 (t + 16) (ntPseudo 6 l4 ntGw0 ntGw1 ntGw2 ntGw3)
++        ntSend buf (14 + 20 + l4) 3
++
++let ntTcpAckNow () =
++    ntTcpSeg 0x10 ntSndNxt 0
++    ntAckDue <- 0
++
++let ntOnTcpData (t: int) (hl: int) (dlen: int) (seq: int) =
++    let expect = (ntIrs + 1 + ntRcvd) &&& ntMask32
++    if dlen > 0 then
++        if seq = expect then
++            let mutable i = 0
++            while i < dlen do
++                if ptrRead8 (t + hl + i) <> (ntDataByte (ntRcvd + i) ^^^ 0x5A) then ntRcvErr <- ntRcvErr + 1
++                i <- i + 1
++            ntRcvd <- ntRcvd + dlen
++            ntAckDue <- ntAckDue + 1
++            if ntAckDue >= 2 then ntTcpAckNow ()
++        else
++            ntDupData <- ntDupData + 1
++            ntTcpAckNow ()
++
++let ntOnTcp (f: int) =
++    let t = f + 14 + (ptrRead8 (f + 14) &&& 0x0F) * 4
++    let ipLen = rd16 (f + 16)
++    let ihl = (ptrRead8 (f + 14) &&& 0x0F) * 4
++    if rd16 t = ntPeerPort && rd16 (t + 2) = ntLocalPort then
++        let seq = readBE32 (t + 4)
++        let ack = readBE32 (t + 8)
++        let fl = ptrRead8 (t + 13)
++        let hl = (ptrRead8 (t + 12) >>> 4) * 4
++        let dlen = ipLen - ihl - hl
++        ntPeerWin <- rd16 (t + 14)
++        if fl &&& 4 <> 0 then
++            ntTag (); putS "tcp RST from peer\n"
++            ntTcpState <- 9
++        elif ntTcpState = 1 && (fl &&& 0x12) = 0x12 then
++            ntIrs <- seq
++            ntTcpState <- 2
++            ntTcpAckNow ()
++        elif ntTcpState >= 2 then
++            if fl &&& 0x10 <> 0 then
++                let a = (ack - ntIss - 1 + (1 <<< 32)) &&& ntMask32
++                if a > ntSndUna && a <= ntStreamLen + 1 then ntSndUna <- a
++            ntOnTcpData t hl dlen seq
++            if fl &&& 1 <> 0 && seq + dlen = ((ntIrs + 1 + ntRcvd) &&& ntMask32) && ntTcpState = 2 then
++                ntTcpState <- 3
++                ntTcpAckNow ()
++
++// ---------------------------------------------------------------- RX dispatch
++
++let ntIsMe (f: int) =
++    if ntDhcpState < 2 then 1
++    elif ptrRead8 (f + 30) = ntIp0 && ptrRead8 (f + 31) = ntIp1 && ptrRead8 (f + 32) = ntIp2 && ptrRead8 (f + 33) = ntIp3 then 1
++    else 0
++
++let ntOnIp (f: int) (flags: int) =
++    if flags &&& 12 <> 0 then ntTag (); putS "warn: rx checksum error flagged\n"
++    else
++        let proto = ptrRead8 (f + 23)
++        if ntIsMe f = 1 then
++            if proto = 17 && rd16 (f + 34 + 2) = 68 then ntOnDhcp f
++            if proto = 1 then ntOnIcmp f
++            if proto = 6 then ntOnTcp f
++
++let ntOnOwnFrame (buf: int) =
++    let f = ndFrame buf
++    let et = rd16 (f + 12)
++    if et = 0x0806 then ntOnArp f
++    if et = 0x0800 then ntOnIp f (ndFlags buf)
++    bufRelease buf
++
++// Handle everything received within ms milliseconds (returns early if none)
++// frames for other devices (not under test right now) are dropped
++let ntOnFrame (buf: int) =
++    if ndDevOf buf <> ntNd then bufRelease buf
++    else ntOnOwnFrame buf
++
++// The stack's wait: registrations, link/stats events and frames of every
++// device (ndStackEvent).  Built per call: an event kept in a module global
++// would point into this proc's GC heap from outside it.
++let ntPump (ms: int) =
++    let r = sync (ndStackEvent ()) (ntMs ms)
++    if r > 0 then ntOnFrame r
++    let mutable more = 1
++    while more = 1 do
++        let b = ndStackPoll ()
++        if b > 0 then ntOnFrame b else more <- 0
++
++let ntRunFor (ms: int) =
++    let deadline = cpuRdtsc () + ntMs ms
++    while cpuRdtsc () < deadline do
++        ntPump 5
++
++// ---------------------------------------------------------------- steps
++
++let ntWaitLink () =
++    let mutable i = 0
++    while ndLinkUp.[ntNd] = 0 && i < 100 do
++        ntRunFor 100
++        i <- i + 1
++    ndLinkUp.[ntNd]
++
++let ntDhcp () =
++    ntTag (); putS "dhcp discover\n"
++    let mutable tries = 0
++    while ntDhcpState < 2 && tries < 5 do
++        if ntDhcpState = 0 then ntDhcpSend 1
++        let mutable w = 0
++        while ntDhcpState = 0 && w < 20 do
++            ntPump 50
++            w <- w + 1
++        if ntDhcpState = 1 then
++            ntDhcpSend 3
++            let mutable w2 = 0
++            while ntDhcpState = 1 && w2 < 20 do
++                ntPump 50
++                w2 <- w2 + 1
++        tries <- tries + 1
++    if ntDhcpState = 2 then
++        ntTag (); putS "dhcp lease "
++        ntPutIp ntIp0 ntIp1 ntIp2 ntIp3
++        putS " router "
++        ntPutIp ntGw0 ntGw1 ntGw2 ntGw3
++        nl ()
++        1
++    else
++        ntTag (); putS "FAIL dhcp: no lease\n"
++        0
++
++let ntResolveGw () =
++    let mutable tries = 0
++    while ntGwMacKnown = 0 && tries < 10 do
++        ntArp 1 0 0 ntGw0 ntGw1 ntGw2 ntGw3
++        let mutable w = 0
++        while ntGwMacKnown = 0 && w < 10 do
++            ntPump 20
++            w <- w + 1
++        tries <- tries + 1
++    ntGwMacKnown
++
++let ntPingTest () =
++    let mutable sent = 0
++    while sent < 4 do
++        let before = ntPingReplies
++        let t0 = cpuRdtsc ()
++        ntPing sent
++        let mutable w = 0
++        while ntPingReplies = before && w < 50 do
++            ntPump 20
++            w <- w + 1
++        if ntPingReplies > before then
++            ntTag (); putS "ping "
++            ntPutIp ntGw0 ntGw1 ntGw2 ntGw3
++            putS " seq="
++            putd sent
++            putS " ok us="
++            putd (if tscPerUs > 0 then (cpuRdtsc () - t0) / tscPerUs else 0)
++            nl ()
++        sent <- sent + 1
++    ntTag (); putS "ping summary "
++    putd ntPingReplies
++    putS "/4\n"
++    ntPingReplies
++
++// Decimal number from a fw_cfg file (0 = absent)
++let ntReadCfgNum (name: string) =
++    let key = fwcfgFind name
++    if key = 0 then 0
++    else
++        fwcfgSel key
++        let mutable p = 0
++        let mutable i = 0
++        let mutable go = 1
++        while go = 1 && i < 9 do
++            let c = fwcfgByte ()
++            if c >= 48 && c <= 57 then p <- p * 10 + (c - 48) else go <- 0
++            i <- i + 1
++        p
++
++// Bulk peer port: per device kind (several NIC hooks in one boot), else common
++let ntReadPort () =
++    let k = ndKind.[ntNd]
++    let mutable p = 0
++    if k = ndKindRtl8125 then p <- ntReadCfgNum "opt/fsc/nd_port_rtl8125"
++    if k = ndKindIgc then p <- ntReadCfgNum "opt/fsc/nd_port_igc"
++    if k = ndKindVirtio then p <- ntReadCfgNum "opt/fsc/nd_port_virtio"
++    if p = 0 then p <- ntReadCfgNum "opt/fsc/nd_port"
++    p
++
++// Send whatever the window allows (go-back-N on timeout)
++let ntTcpSendSome () =
++    let win = if ntPeerWin < ntMss then ntMss else ntPeerWin
++    let limit = if win > 16 * ntMss then 16 * ntMss else win
++    let mutable go = 1
++    while go = 1 && ntSndNxt < ntStreamLen && ntSndNxt - ntSndUna < limit do
++        let n0 = ntStreamLen - ntSndNxt
++        let n = if n0 > ntMss then ntMss else n0
++        ntTcpSeg 0x18 ntSndNxt n
++        ntSndNxt <- ntSndNxt + n
++
++// Fresh connection state: new local port and ISS each time
++let ntTcpReset (bulk: int) =
++    ntBulk <- bulk
++    ntStreamLen <- 16 + bulk
++    ntLocalPort <- ntLocalPort + 1
++    ntIss <- (ntIss + 0x01000000) &&& ntMask32
++    ntTcpState <- 0
++    ntSndUna <- 0
++    ntSndNxt <- 0
++    ntPeerWin <- 0
++    ntIrs <- 0
++    ntRcvd <- 0
++    ntRcvErr <- 0
++    ntAckDue <- 0
++    ntDupData <- 0
++
++let ntTcpTest () =
++    ntPeerPort <- ntReadPort ()
++    if ntPeerPort = 0 then
++        ntTag (); putS "tcp skipped: no opt/fsc/nd_port\n"
++        1
++    else
++    ntTag (); putS "tcp connect "
++    ntPutIp ntGw0 ntGw1 ntGw2 ntGw3
++    putc 58
++    putd ntPeerPort
++    nl ()
++    let t0 = cpuRdtsc ()
++    ntTcpState <- 1
++    let mutable tries = 0
++    while ntTcpState = 1 && tries < 10 do
++        ntTcpSeg 0x02 0 0
++        let mutable w = 0
++        while ntTcpState = 1 && w < 25 do
++            ntPump 20
++            w <- w + 1
++        tries <- tries + 1
++    if ntTcpState <> 2 then
++        ntTag (); putS "FAIL tcp: no SYN-ACK\n"
++        0
++    else
++    // send the stream, collect the echo; stall timer for go-back-N
++    let mutable lastProgress = cpuRdtsc ()
++    let mutable lastUna = 0
++    let mutable lastRcvd = 0
++    let mutable stalls = 0
++    let limitTsc = cpuRdtsc () + ntMs 60000
++    while (ntSndUna < ntStreamLen || ntRcvd < ntBulk) && ntTcpState = 2 && cpuRdtsc () < limitTsc do
++        ntTcpSendSome ()
++        ntPump 10
++        if ntAckDue > 0 then ntTcpAckNow ()
++        if ntSndUna <> lastUna || ntRcvd <> lastRcvd then
++            lastUna <- ntSndUna
++            lastRcvd <- ntRcvd
++            lastProgress <- cpuRdtsc ()
++        elif cpuRdtsc () - lastProgress > ntMs 300 then
++            ntSndNxt <- ntSndUna
++            stalls <- stalls + 1
++            lastProgress <- cpuRdtsc ()
++            ntTcpAckNow ()
++    // close: wait for the peer's FIN, then send ours
++    let mutable w = 0
++    while ntTcpState = 2 && w < 50 do
++        ntPump 20
++        w <- w + 1
++    ntTcpSeg 0x11 ntStreamLen 0
++    ntRunFor 50
++    let us = if tscPerUs > 0 then (cpuRdtsc () - t0) / tscPerUs else 0
++    ntTag (); putS "tcp bulk sent="
++    // data bytes acked (excludes the 16-byte length header and the FIN)
++    putd (if ntSndUna - 16 > ntBulk then ntBulk else ntSndUna - 16)
++    putS " recv="
++    putd ntRcvd
++    putS " errors="
++    putd ntRcvErr
++    putS " retrans="
++    putd stalls
++    putS " ooo="
++    putd ntDupData
++    putS " us="
++    putd us
++    nl ()
++    if ntSndUna >= ntStreamLen && ntRcvd = ntBulk && ntRcvErr = 0 then 1 else 0
++
++// Soak (fw_cfg opt/fsc/nd_soak = seconds): back-to-back 1 MiB TCP
++// connections, both directions, for that long. Survives link flaps (the
++// host toggles the link): each connection waits for link first, stalls
++// are retransmitted go-back-N. Every connection must complete intact.
++let mutable ntSoakConns = 0
++let mutable ntSoakFails = 0
++let mutable ntSoakBytes = 0
++
++let ntSoakOne () =
++    let mutable w = 0
++    while ndLinkUp.[ntNd] = 0 && w < 300 do
++        ntRunFor 100
++        w <- w + 1
++    ntTcpReset (1024 * 1024)
++    let r = ntTcpTest ()
++    ntSoakConns <- ntSoakConns + 1
++    if r = 1 then ntSoakBytes <- ntSoakBytes + ntBulk
++    else
++        ntSoakFails <- ntSoakFails + 1
++        ntTcpSeg 0x14 ntSndNxt 0     // RST: free the peer for the next connection
++        ntRunFor 20
++
++let ntSoak (secs: int) =
++    ntTag (); putS "soak start secs="
++    putd secs
++    nl ()
++    let t0 = cpuRdtsc ()
++    let endTsc = t0 + ntMs (secs * 1000)
++    while cpuRdtsc () < endTsc && ntSoakFails < 3 do
++        ntSoakOne ()
++    let el = if tscPerUs > 0 then (cpuRdtsc () - t0) / (tscPerUs * 1000000) else 0
++    ntTag (); putS "soak done secs="
++    putd el
++    putS " conns="
++    putd ntSoakConns
++    putS " fails="
++    putd ntSoakFails
++    putS " bytes="
++    putd ntSoakBytes
++    putS " linkdowns="
++    putd ndLinkFlaps.[ntNd]
++    nl ()
++    if ntSoakFails = 0 && ntSoakConns > 0 then 1 else 0
++
++let ntPack (a: int) (b: int) (c: int) (d: int) = (a <<< 24) ||| (b <<< 16) ||| (c <<< 8) ||| d
++
++// Fresh per-device state (a test pass per NIC)
++let ntResetDev (nd: int) =
++    ntNd <- nd
++    ntIp0 <- 0; ntIp1 <- 0; ntIp2 <- 0; ntIp3 <- 0
++    ntGw0 <- 10; ntGw1 <- 0; ntGw2 <- 2; ntGw3 <- 2
++    ntGwMacKnown <- 0
++    ntDhcpState <- 0
++    ntPingReplies <- 0
++    ntXid <- 0x52500001 + nd * 256
++    ntLocalPort <- 40000 + nd * 1000
++    ntTcpReset (256 * 1024)
++
++let ntStats () =
++    let g = ndStatsGen.[ntNd]
++    ndControl ntNd ndCtlStats 0 |> ignore
++    let mutable w = 0
++    while ndStatsGen.[ntNd] = g && w < 20 do
++        ntPump 10
++        w <- w + 1
++    ntTag ()
++    putS "driver rx="
++    putd ndRxFrames.[ntNd]
++    putS " tx="
++    putd ndTxFrames.[ntNd]
++    putS " rxdrop="
++    putd ndRxDrops.[ntNd]
++    putS " irqs="
++    putd ndIrqs.[ntNd]
++    putS " lost="
++    putd ndLost.[ntNd]
++    nl ()
++    ntTag ()
++    putS "stats link_flaps="
++    putd ndLinkFlaps.[ntNd]
++    putS " nd_txdrop="
++    putd ndTxDrops.[ntNd]
++    putS " nd_rxdrop="
++    putd ndRxDrops.[ntNd]
++    putS " test_txdrop="
++    putd ntTxDrops
++    nl ()
++
++let ntPutMac () =
++    let mutable i = 0
++    while i < 6 do
++        putx8 ntGwMac.[i]
++        if i < 5 then putc 58
++        i <- i + 1
++
++// A VMM's virtio-net link (kind vmnet): our end is static 10.0.(100+n).1/24,
++// n = the vmnet link's order, no gateway, no DHCP.  The guest (10.0.(100+n).2)
++// runs its own checks, so here it only gets its address.
++let mutable ntVmLinks = 0
++let ntVmLink (nd: int) =
++    let n = ntVmLinks
++    ntVmLinks <- ntVmLinks + 1
++    let ip = (10 <<< 24) ||| ((100 + n) <<< 8) ||| 1
++    ndSetAddr nd ip 24 0 1
++    ntTag ()
++    putS "vm link: static 10.0."
++    putd (100 + n)
++    putS ".1/24\n"
++    1
++
++let ntTestNic (nd: int) =
++    ntResetDev nd
++    let mutable ok = 1
++    ntTag ()
++    putS "test start kind="
++    putd ndKind.[nd]
++    nl ()
++    if ntWaitLink () = 0 then
++        ntTag ()
++        putS "FAIL no link\n"
++        ok <- 0
++    else
++        ntTag ()
++        putS "link up mbps="
++        putd ndLinkMbps.[nd]
++        nl ()
++    if ok = 1 then ok <- ntDhcp ()
++    if ok = 1 then
++        ndSetAddr nd (ntPack ntIp0 ntIp1 ntIp2 ntIp3) 24 (ntPack ntGw0 ntGw1 ntGw2 ntGw3) 2
++        if ntResolveGw () = 0 then
++            ntTag ()
++            putS "FAIL arp: gateway did not answer\n"
++            ok <- 0
++        else
++            ntTag ()
++            putS "arp gateway "
++            ntPutMac ()
++            nl ()
++    if ok = 1 then
++        if ntPingTest () < 3 then ok <- 0
++    if ok = 1 then ok <- ntTcpTest ()
++    let soak = ntReadCfgNum "opt/fsc/nd_soak"
++    if ok = 1 && soak > 0 then ok <- ntSoak soak
++    ntStats ()
++    // a lost interrupt is a driver/device bug even if the watchdog recovered
++    if ndLost.[ntNd] > 0 then
++        ntTag ()
++        putS "FAIL lost interrupts="
++        putd ndLost.[ntNd]
++        nl ()
++        ok <- 0
++    ntTag ()
++    if ok = 1 then putS "TEST PASS\n" else putS "TEST FAIL\n"
++    ok
++
++let ntTestDev (nd: int) =
++    if ndKind.[nd] = ndKindVmNet then ntVmLink nd else ntTestNic nd
++
++// Routing across devices: each device's own subnet routes to it, anything
++// else to the default route's device.
++let ntRouteCheck () =
++    let mutable ok = 1
++    let mutable nd = 0
++    while nd < ndCount do
++        if ndConfigured.[nd] <> 0 then
++            let r = ndRoute (ndIp.[nd] ||| 1)
++            if r < 0 || (r >>> 32) <> nd then ok <- 0
++        nd <- nd + 1
++    putS "[ND] route check devices="
++    putd ndCount
++    putS " default="
++    putd ndDefault
++    if ok = 1 then putS " ok\n" else putS " FAIL\n"
++    ok
++
++// Devices register asynchronously: wait until at least one has, and no new
++// one arrived for a second (at most 10 s).
++let ntAwaitDevices () =
++    let mutable quiet = 0
++    let mutable waited = 0
++    let mutable last = 0
++    while waited < 100 && (ndCount = 0 || quiet < 10) do
++        ntPump 100
++        if ndCount <> last then
++            last <- ndCount
++            quiet <- 0
++        else quiet <- quiet + 1
++        waited <- waited + 1
++    ndCount
++
++let ndTestRun () =
++    let mutable pass = 0
++    let mutable nd = 0
++    while nd < ndCount do
++        pass <- pass + ntTestDev nd
++        nd <- nd + 1
++    let r = ntRouteCheck ()
++    putS "[ND] summary devices="
++    putd ndCount
++    putS " pass="
++    putd pass
++    nl ()
++    if pass = ndCount && ndCount > 0 && r = 1 then putS "[ND] ALL PASS\n" else putS "[ND] FAIL\n"
++
++let ndTestProc () =
++    ntAwaitDevices () |> ignore
++    if ndCount = 0 then putS "[ND] no network devices registered: idle\n"
++    else ndTestRun ()
++
++// kernel.fs hook (after every NIC driver's boot hook): one test client
++let ndTestBoot () =
++    let p = spawn (fun () -> ndTestProc ())
++    putS "[ND] test client pid="
++    putd p
++    nl ()
+--- a/os/netdev.fs
++++ b/os/netdev.fs
+@@ -0,0 +1,528 @@
++[<AutoOpen>]
++module Netdev
++
++// ============================================================================
++// netdev: the contract between NIC driver procs (igc, rtl8125, virtio-net)
++// and the network stack proc (net.fs / udp.fs / tcp.fs).  v3 (track N2,
++// agreed with I and L).
++//
++// Architecture rule: procs interact ONLY through rings + buf handles.  So:
++//   * A driver proc owns its hardware and its own rings; it never touches
++//     stack state.  The stack proc owns every table below the "stack side"
++//     line; nobody else reads or writes them.
++//   * The only boot-time shared object is the registration ring ndRegRing
++//     (+ its producer lock), created by ndInit before any proc is spawned
++//     and never changed afterwards.
++//   * A driver announces each device with a NETDEV_REGISTER message on
++//     ndRegRing, carrying its four rings: TX (stack -> driver frames), RX
++//     (driver -> stack frames), CTL (stack -> driver control words) and EVT
++//     (driver -> stack LINK / STATS messages).
++//   * Message payloads are [<Struct>] records of scalars and ring/buf
++//     handles at ndFrame (structAt), ready for K's [<Message(kind)>] types.
++//   * The stack assigns the device index nd in registration order; drivers
++//     never need it.
++//
++// Designed against three dissimilar devices:
++//   igc       advanced descriptors, context descriptor for offload, RX tail
++//             doorbell, MSI-X queue/other vectors, 4 queues + RSS (internal)
++//   rtl8125   ownership-bit rings (no RX doorbell), offload bits in the data
++//             descriptor (TCPHO), RX FCS appended, single vector
++//   virtio    virtqueues, 12-byte virtio-net header in front of the frame
++//
++// Buf layout (every netdev buf; one frame or one message per buf):
++//   +0   flags   TX: ndfTx*   RX: ndfRx*   ndfMsg = message (not a frame)
++//   +4   aux     TX: TSO MSS (bits 0-15) | VLAN TCI (bits 16-31)
++//                RX: VLAN TCI (bits 16-31) when ndfRxVlan
++//                message: message kind (ndMsg*)
++//   +8   nd      device index, stamped by the stack (RX on receipt, TX on send)
++//   +12  l3off | l4off << 8 (TX with offload; 0 = driver parses)
++//   +16  RSS/flow hash when ndfRxHash
++//   +20  driver header area (virtio-net: 12 bytes, right before the frame)
++//   +32  frame (Ethernet header first) or message payload; bufLen = its length
++//
++// Ownership: a handle on a ring moves its reference to the reader.  The
++// driver releases TX bufs when the hardware is done (or drops them while the
++// link is down); the stack releases RX bufs.  A stack that keeps a TX buf
++// (TCP retransmit) bufRetain's first.
++//
++// Checksum convention (TX, ndfTxL4Csum): the stack leaves the TCP/UDP
++// pseudo-header sum (incl. L4 length; for TSO without it) in the L4 checksum
++// field, as Linux does for CHECKSUM_PARTIAL.  The stack only sets offload
++// flags the device's caps announce; ndSwCsum is the software fallback.
++// RX frames come without FCS; a VLAN tag is inline or stripped (ndfRxVlan).
++//
++// Waiting: the stack waits on ndStackEvent () (registration ring + every RX
++// ring, each wrapped so the result says which device); it rebuilds the event
++// when ndEventGen changes (a device registered).  Drivers keep their own
++// wait strategy (MSI-X / MSI / INTx-IOAPIC / polling).
++// ============================================================================
++
++let ndMax = 4
++
++// ---- buf layout -------------------------------------------------------------
++let ndOffFlags = 0
++let ndOffAux = 4
++let ndOffDev = 8
++let ndOffHdrs = 12
++let ndOffHash = 16
++let ndOffDrv = 20
++let ndHeadroom = 32
++let ndBufBytes = 2048 + ndHeadroom      // one standard frame (1518 + VLAN) per buf
++
++// TX flags
++let ndfTxIpCsum = 1          // insert IPv4 header checksum
++let ndfTxL4Csum = 2          // insert TCP/UDP checksum (pseudo-header sum in field)
++let ndfTxTso = 4             // TCP segmentation, MSS in aux bits 0-15
++let ndfTxVlan = 8            // insert 802.1Q tag, TCI in aux bits 16-31
++// RX flags
++let ndfRxIpOk = 1            // IPv4 header checksum verified good
++let ndfRxL4Ok = 2            // TCP/UDP checksum verified good
++let ndfRxIpBad = 4
++let ndfRxL4Bad = 8
++let ndfRxVlan = 16           // tag stripped, TCI in aux bits 16-31
++let ndfRxHash = 32           // +16 holds the RSS/flow hash
++// either direction
++let ndfMsg = 0x100           // status message, payload at +32, kind in aux
++
++// offload capabilities
++let ndCapTxIpCsum = 1
++let ndCapTxL4Csum = 2        // IPv4 TCP/UDP
++let ndCapTxL4Csum6 = 4       // IPv6 TCP/UDP
++let ndCapTso4 = 8
++let ndCapTso6 = 16
++let ndCapRxCsum = 32
++let ndCapVlanTx = 64
++let ndCapVlanRx = 128
++let ndCapMulticastHash = 256
++
++// device kinds
++let ndKindVirtio = 1
++let ndKindIgc = 2
++let ndKindRtl8125 = 3
++let ndKindVmNet = 4          // a VMM's virtio-net backend (track H): static address, no DHCP
++
++// message kinds (aux of a ndfMsg buf) and payload offsets (from ndFrame)
++let ndMsgRegister = 1        // on ndRegRing
++let ndMsgLink = 2            // on the device's EVT ring
++let ndMsgStats = 3           // on the device's EVT ring
++// Message payloads (at ndFrame of a ndfMsg buf)
++[<Struct>]
++type NdRegisterMsg = {
++    mutable kind: int            // ndKind*
++    mutable caps: int            // ndCap*
++    mutable mtu: int
++    mutable bdf: int             // bus << 8 | dev << 3 | fn
++    mutable macLo: int           // MAC bytes 0..3 (byte 0 lowest)
++    mutable macHi: int           // MAC bytes 4..5
++    mutable txRing: int64        // ring handles (addresses)
++    mutable rxRing: int64
++    mutable ctlRing: int64
++    mutable evtRing: int64
++}
++let ndRegisterBytes = 56
++
++[<Struct>]
++type NdLinkMsg = {
++    mutable up: int
++    mutable mbps: int
++}
++let ndLinkBytes = 8
++
++[<Struct>]
++type NdStatsMsg = {
++    mutable rxFrames: int
++    mutable txFrames: int
++    mutable rxDrops: int
++    mutable txDrops: int
++    mutable irqs: int
++    mutable lost: int      // interrupts the driver's watchdog found missing
++}
++let ndStatsBytes = 24
++
++// control words (stack -> driver, on the CTL ring): (op <<< 24) ||| arg
++let ndCtlMcAdd = 1           // arg = 12-bit multicast hash (top bits of the CRC)
++let ndCtlPromisc = 2         // arg = 0 off / 1 on
++let ndCtlMtu = 3             // arg = MTU
++let ndCtlStats = 4           // ask for a STATS message
++
++// ---- buf helpers (pure: they touch only the buf) -----------------------------
++let ndBufAlloc () =
++    let h = bufAlloc ndBufBytes
++    if h > 0 then
++        bufWr32 h ndOffFlags 0
++        bufWr32 h ndOffAux 0
++        bufWr32 h ndOffHdrs 0
++        bufSetLen h 0
++    h
++let ndFrame (h: int) = bufAddr h + ndHeadroom
++let ndLen (h: int) = bufLen h
++let ndSetLen (h: int) (n: int) = bufSetLen h n
++let ndFlags (h: int) = bufRd32 h ndOffFlags
++let ndSetFlags (h: int) (f: int) = bufWr32 h ndOffFlags f
++let ndAux (h: int) = bufRd32 h ndOffAux
++let ndSetAux (h: int) (v: int) = bufWr32 h ndOffAux v
++let ndDevOf (h: int) = bufRd32 h ndOffDev
++let ndSetDev (h: int) (nd: int) = bufWr32 h ndOffDev nd
++let ndL3Off (h: int) = bufRd32 h ndOffHdrs &&& 0xFF
++let ndL4Off (h: int) = (bufRd32 h ndOffHdrs >>> 8) &&& 0xFF
++let ndSetHdrs (h: int) (l3: int) (l4: int) = bufWr32 h ndOffHdrs (l3 ||| (l4 <<< 8))
++let ndIsMsg (h: int) = if ndFlags h &&& ndfMsg <> 0 then 1 else 0
++
++// Free slots on a ring (reads ring memory only).
++let ndRingSpace (rb: int) =
++    let head = ptrRead32 rb
++    let tail = ptrRead32Off rb 4
++    let cap = ptrRead32Off rb 8
++    (tail - head - 1 + cap) &&& (cap - 1)
++
++// ---- boot: the registration ring ---------------------------------------------
++// Written once by ndInit (kernel init, before any proc is spawned).
++let mutable ndRegRing = 0
++let mutable ndRegLock = 0
++
++let ndInit () =
++    if ndRegRing = 0 then
++        ndRegRing <- ringCreate 16
++        ndRegLock <- pageAllocContiguous 1
++        if ndRegLock <> 0 then ptrWrite64 ndRegLock 0
++
++// ============================================================================
++// Driver side.  Called only from a driver proc; touches only that driver's
++// rings, the bufs it sends, and ndRegRing (multi-producer: under ndRegLock).
++// ============================================================================
++let ndMsgAlloc (kind: int) (bytes: int) =
++    let h = ndBufAlloc ()
++    if h > 0 then
++        ndSetFlags h ndfMsg
++        ndSetAux h kind
++        memzero (ndFrame h) bytes
++        ndSetLen h bytes
++    h
++
++// Announce a device (NETDEV_REGISTER).  1 = sent.
++let ndDrvRegister (kind: int) (caps: int) (mtu: int) (bdf: int) (macLo: int) (macHi: int)
++                  (txRing: int) (rxRing: int) (ctlRing: int) (evtRing: int) =
++    let h = ndMsgAlloc ndMsgRegister ndRegisterBytes
++    if h <= 0 then 0
++    else
++        let mutable m = structAt<NdRegisterMsg> (ndFrame h)
++        m.kind <- kind
++        m.caps <- caps
++        m.mtu <- mtu
++        m.bdf <- bdf
++        m.macLo <- macLo
++        m.macHi <- macHi
++        m.txRing <- int64 txRing
++        m.rxRing <- int64 rxRing
++        m.ctlRing <- int64 ctlRing
++        m.evtRing <- int64 evtRing
++        spinLock ndRegLock
++        let ok = ringTryWriteWake ndRegRing h
++        spinUnlock ndRegLock
++        if ok = 0 then bufRelease h
++        ok
++
++// Link state change: a LINK message on the device's EVT ring.  1 = sent.
++let ndDrvLink (evtRing: int) (up: int) (mbps: int) =
++    let h = ndMsgAlloc ndMsgLink ndLinkBytes
++    if h <= 0 then 0
++    else
++        let mutable m = structAt<NdLinkMsg> (ndFrame h)
++        m.up <- up
++        m.mbps <- mbps
++        let ok = ringTryWriteWake evtRing h
++        if ok = 0 then bufRelease h
++        ok
++
++let ndDrvStats (evtRing: int) (rxFrames: int) (txFrames: int) (rxDrops: int) (txDrops: int) (irqs: int) (lost: int) =
++    let h = ndMsgAlloc ndMsgStats ndStatsBytes
++    if h <= 0 then 0
++    else
++        let mutable m = structAt<NdStatsMsg> (ndFrame h)
++        m.rxFrames <- rxFrames
++        m.txFrames <- txFrames
++        m.rxDrops <- rxDrops
++        m.txDrops <- txDrops
++        m.irqs <- irqs
++        m.lost <- lost
++        let ok = ringTryWriteWake evtRing h
++        if ok = 0 then bufRelease h
++        ok
++
++// A received frame (flags/aux already set).  1 = queued; 0 = ring full, the
++// frame was released (the driver counts the drop).
++let ndDrvDeliver (rxRing: int) (h: int) =
++    if ringTryWriteWake rxRing h = 1 then 1
++    else
++        bufRelease h
++        0
++
++// ---- software fallbacks (pure) ------------------------------------------------
++let ndSum16 (p: int) (n: int) =
++    let mutable s = 0
++    let mutable i = 0
++    while i + 1 < n do
++        s <- s + ((ptrRead8 (p + i) <<< 8) ||| ptrRead8 (p + i + 1))
++        i <- i + 2
++    if i < n then s <- s + (ptrRead8 (p + i) <<< 8)
++    s
++let ndFold (s0: int) =
++    let mutable s = s0
++    while s > 0xFFFF do s <- (s &&& 0xFFFF) + (s >>> 16)
++    s
++
++// Complete ndfTxIpCsum / ndfTxL4Csum in software (IPv4).  Clears the flags.
++let ndSwCsum (h: int) =
++    let f = ndFlags h
++    let fr = ndFrame h
++    let n = ndLen h
++    if f &&& (ndfTxIpCsum ||| ndfTxL4Csum) <> 0 && n >= 34 then
++        let l3 = 14
++        let ihl = (ptrRead8 (fr + l3) &&& 15) * 4
++        if f &&& ndfTxIpCsum <> 0 then
++            ptrWrite16 (fr + l3 + 10) 0
++            let c = (~~~(ndFold (ndSum16 (fr + l3) ihl))) &&& 0xFFFF
++            ptrWrite8 (fr + l3 + 10) (c >>> 8)
++            ptrWrite8 (fr + l3 + 11) (c &&& 0xFF)
++        if f &&& ndfTxL4Csum <> 0 then
++            let proto = ptrRead8 (fr + l3 + 9)
++            let l4 = l3 + ihl
++            let ck = if proto = 6 then l4 + 16 else l4 + 6
++            // the field holds the pseudo-header sum: sum over the segment
++            let c0 = (~~~(ndFold (ndSum16 (fr + l4) (n - l4)))) &&& 0xFFFF
++            let c = if proto = 17 && c0 = 0 then 0xFFFF else c0
++            ptrWrite8 (fr + ck) (c >>> 8)
++            ptrWrite8 (fr + ck + 1) (c &&& 0xFF)
++        ndSetFlags h (f &&& ~~~(ndfTxIpCsum ||| ndfTxL4Csum))
++
++// ============================================================================
++// Stack side.  Everything below is owned by the ONE stack proc (today the
++// netdev test client; net.fs once it is ported).  No other proc reads or
++// writes these tables.
++// ============================================================================
++let mutable ndCount = 0
++let mutable ndEventGen = 0                         // bumps on every registration
++let ndKind : int[] = Array.zeroCreate ndMax
++let ndTx : int[] = Array.zeroCreate ndMax           // driver's rings (from REGISTER)
++let ndRx : int[] = Array.zeroCreate ndMax
++let ndCtl : int[] = Array.zeroCreate ndMax
++let ndEvt : int[] = Array.zeroCreate ndMax
++let ndCaps : int[] = Array.zeroCreate ndMax
++let ndMtu : int[] = Array.zeroCreate ndMax
++let ndBdf : int[] = Array.zeroCreate ndMax
++let ndMacs : int[] = Array.zeroCreate (ndMax * 6)
++let ndLinkUp : int[] = Array.zeroCreate ndMax
++let ndLinkMbps : int[] = Array.zeroCreate ndMax
++let ndLinkFlaps : int[] = Array.zeroCreate ndMax
++let ndTxDrops : int[] = Array.zeroCreate ndMax      // stack-side drops (ring full / link down)
++let ndRxDrops : int[] = Array.zeroCreate ndMax      // from the driver's STATS
++let ndRxFrames : int[] = Array.zeroCreate ndMax
++let ndTxFrames : int[] = Array.zeroCreate ndMax
++let ndIrqs : int[] = Array.zeroCreate ndMax
++let ndStatsGen : int[] = Array.zeroCreate ndMax
++let ndLost : int[] = Array.zeroCreate ndMax
++
++let ndMac (nd: int) (i: int) = ndMacs.[nd * 6 + i]
++
++let ndPutMac (nd: int) =
++    let mutable i = 0
++    while i < 6 do
++        putx8 (ndMac nd i)
++        if i < 5 then putc 58
++        i <- i + 1
++
++// REGISTER -> a new nd
++let ndStackOnRegister (h: int) =
++    if ndFlags h &&& ndfMsg <> 0 && ndAux h = ndMsgRegister && ndCount < ndMax then
++        let nd = ndCount
++        let m = structAt<NdRegisterMsg> (ndFrame h)
++        ndKind.[nd] <- m.kind
++        ndCaps.[nd] <- m.caps
++        ndMtu.[nd] <- m.mtu
++        ndBdf.[nd] <- m.bdf
++        let lo = m.macLo
++        let hi = m.macHi
++        let mutable i = 0
++        while i < 4 do
++            ndMacs.[nd * 6 + i] <- (lo >>> (8 * i)) &&& 0xFF
++            i <- i + 1
++        ndMacs.[nd * 6 + 4] <- hi &&& 0xFF
++        ndMacs.[nd * 6 + 5] <- (hi >>> 8) &&& 0xFF
++        ndTx.[nd] <- int m.txRing
++        ndRx.[nd] <- int m.rxRing
++        ndCtl.[nd] <- int m.ctlRing
++        ndEvt.[nd] <- int m.evtRing
++        ndCount <- nd + 1
++        ndEventGen <- ndEventGen + 1
++        putS "[ND] register nd"
++        putd nd
++        putS " kind="
++        putd ndKind.[nd]
++        putS " mac "
++        ndPutMac nd
++        nl ()
++    bufRelease h
++
++let ndStackOnLink (nd: int) (h: int) =
++    let m = structAt<NdLinkMsg> (ndFrame h)
++    let up = m.up
++    if up = 0 && ndLinkUp.[nd] = 1 then ndLinkFlaps.[nd] <- ndLinkFlaps.[nd] + 1
++    ndLinkUp.[nd] <- up
++    ndLinkMbps.[nd] <- m.mbps
++
++let ndStackOnStats (nd: int) (h: int) =
++    let m = structAt<NdStatsMsg> (ndFrame h)
++    ndRxFrames.[nd] <- m.rxFrames
++    ndTxFrames.[nd] <- m.txFrames
++    ndRxDrops.[nd] <- m.rxDrops
++    ndIrqs.[nd] <- m.irqs
++    ndLost.[nd] <- m.lost
++    ndStatsGen.[nd] <- ndStatsGen.[nd] + 1
++
++// One message from device nd's EVT ring.  Always 0 (handled).
++let ndStackEvt (nd: int) (h: int) =
++    if h > 0 then
++        if ndFlags h &&& ndfMsg <> 0 then
++            if ndAux h = ndMsgLink then ndStackOnLink nd h
++            if ndAux h = ndMsgStats then ndStackOnStats nd h
++        bufRelease h
++    0
++
++// One frame from device nd's RX ring: nd stamped, returned.
++let ndStackRx (nd: int) (h: int) =
++    if h <= 0 then 0
++    else
++        ndSetDev h nd
++        h
++
++// Non-blocking: registrations first, then one frame from any device.
++// Returns a frame handle or 0.
++let mutable ndRxNext = 0
++
++// Drain device nd's EVT ring, then take one frame from its RX ring
++let ndStackRxOne (nd: int) =
++    let mutable go = 1
++    while go = 1 do
++        let e = ringTryRead ndEvt.[nd]
++        if e > 0 then ndStackEvt nd e |> ignore else go <- 0
++    let h = ringTryRead ndRx.[nd]
++    if h > 0 then ndStackRx nd h else 0
++
++let ndStackPoll () =
++    let mutable go = 1
++    while go = 1 do
++        let h = ringTryRead ndRegRing
++        if h > 0 then ndStackOnRegister h else go <- 0
++    let mutable r = 0
++    let mutable k = 0
++    while r = 0 && k < ndCount do
++        let nd = (ndRxNext + k) % ndCount
++        r <- ndStackRxOne nd
++        k <- k + 1
++    if ndCount > 0 then ndRxNext <- (ndRxNext + 1) % ndCount
++    r
++
++// The stack's blocking wait: registration ring + every EVT and RX ring.
++// Wrapped so the result is a frame handle (nd stamped), 0 (registration /
++// event handled) or NOT_READY on timeout.  Rebuild when ndEventGen changes.
++let ndStackEvent () =
++    let mutable e = Wrap(Recv ndRegRing, fun h -> ndStackOnRegister h; 0)
++    let mutable nd = 0
++    while nd < ndCount do
++        let k = nd
++        e <- Choose(Wrap(Recv ndEvt.[k], fun h -> ndStackEvt k h), Choose(Wrap(Recv ndRx.[k], fun h -> ndStackRx k h), e))
++        nd <- nd + 1
++    e
++
++// Queue a frame for transmission on nd.  1 = queued; 0 = dropped (released).
++let ndSend (nd: int) (h: int) =
++    ndSetDev h nd
++    if ndLinkUp.[nd] = 0 then
++        ndTxDrops.[nd] <- ndTxDrops.[nd] + 1
++        bufRelease h
++        0
++    elif ringTryWriteWake ndTx.[nd] h = 0 then
++        ndTxDrops.[nd] <- ndTxDrops.[nd] + 1
++        bufRelease h
++        0
++    else 1
++
++// Back-pressure: free slots on nd's TX ring.
++let ndTxSpace (nd: int) = ndRingSpace ndTx.[nd]
++
++// Filter / MTU / stats request to the driver.
++let ndControl (nd: int) (op: int) (arg: int) =
++    ringTryWriteWake ndCtl.[nd] ((op <<< 24) ||| (arg &&& 0xFFFFFF))
++
++// ---- per-device IPv4 configuration and routing (replaces net.fs's
++// myIp*/gwIp*/gwMac* globals).  a.b.c.d packed as (a<<<24)|(b<<<16)|(c<<<8)|d.
++let ndIp : int[] = Array.zeroCreate ndMax
++let ndPrefix : int[] = Array.zeroCreate ndMax     // prefix length, 0 = unconfigured
++let ndGw : int[] = Array.zeroCreate ndMax         // 0 = no gateway on this device
++let ndDns : int[] = Array.zeroCreate ndMax
++let ndConfigured : int[] = Array.zeroCreate ndMax // 1 static, 2 DHCP
++let mutable ndDefault = -1                        // device holding the default route
++
++let ndMaskOf (prefix: int) =
++    if prefix = 0 then 0 else (((1 <<< 32) - 1) <<< (32 - prefix)) &&& ((1 <<< 32) - 1)
++
++let ndSetAddr (nd: int) (ip: int) (prefix: int) (gw: int) (how: int) =
++    ndIp.[nd] <- ip
++    ndPrefix.[nd] <- prefix
++    ndGw.[nd] <- gw
++    ndConfigured.[nd] <- how
++    if gw <> 0 && (ndDefault < 0 || ndLinkUp.[ndDefault] = 0) then ndDefault <- nd
++
++// On-link device first (longest prefix), else the default route.
++// Result: (nd <<< 32) ||| nextHopIp, or -1 when unreachable.
++let ndRoute (dst: int) =
++    let mutable best = -1
++    let mutable bestLen = -1
++    let mutable nd = 0
++    while nd < ndCount do
++        let p = ndPrefix.[nd]
++        if ndConfigured.[nd] <> 0 && ndLinkUp.[nd] = 1 && p > bestLen then
++            let m = ndMaskOf p
++            if (dst &&& m) = (ndIp.[nd] &&& m) then
++                best <- nd
++                bestLen <- p
++        nd <- nd + 1
++    if best >= 0 then (best <<< 32) ||| dst
++    elif ndDefault >= 0 && ndLinkUp.[ndDefault] = 1 then (ndDefault <<< 32) ||| ndGw.[ndDefault]
++    else -1
++
++// Is ip one of ours?  -> nd or -1.
++let ndOwner (ip: int) =
++    let mutable r = -1
++    let mutable nd = 0
++    while nd < ndCount do
++        if r < 0 && ndConfigured.[nd] <> 0 && ndIp.[nd] = ip then r <- nd
++        nd <- nd + 1
++    r
++
++// ARP cache, entries tagged with the device.
++let ndArpMax = 32
++let ndArpIp : int[] = Array.zeroCreate ndArpMax
++let ndArpMacHi : int[] = Array.zeroCreate ndArpMax   // bytes 0-1
++let ndArpMacLo : int[] = Array.zeroCreate ndArpMax   // bytes 2-5
++let ndArpDev : int[] = Array.zeroCreate ndArpMax
++let mutable ndArpNext = 0
++
++let ndArpFind (nd: int) (ip: int) =
++    let mutable r = -1
++    let mutable i = 0
++    while i < ndArpMax do
++        if r < 0 && ndArpIp.[i] = ip && ip <> 0 && ndArpDev.[i] = nd then r <- i
++        i <- i + 1
++    r
++
++let ndArpLearn (nd: int) (ip: int) (hi: int) (lo: int) =
++    let i0 = ndArpFind nd ip
++    let mutable i = i0
++    if i < 0 then
++        i <- ndArpNext
++        ndArpNext <- (ndArpNext + 1) % ndArpMax
++    ndArpIp.[i] <- ip
++    ndArpMacHi.[i] <- hi
++    ndArpMacLo.[i] <- lo
++    ndArpDev.[i] <- nd
+--- a/os/rtl8125.fs
++++ b/os/rtl8125.fs
+@@ -0,0 +1,800 @@
++[<AutoOpen>]
++module Rtl8125
++
++// ============================================================================
++// Realtek RTL8125B 2.5GbE driver (10EC:8125, XID 0x641), on the netdev API.
++//
++// Register names: fakenic/regs/rtl8125_regs.fs (shared with the emulated
++// RTL8125B).  Init order follows Linux r8169 (rtl_hw_init_8125, rtl_hw_reset,
++// rtl_hw_start_8125, rtl8125b PHY bring-up); the PHY firmware patch is not
++// loaded (r8169 runs without it too; the chip falls back to its ROM code).
++//
++// Unlike igc there is no RX tail register: the driver hands a descriptor
++// back by setting its Own bit, and the chip re-reads it on its own.  TX has a
++// doorbell (TxPoll bit 0).  Offloads live in the data descriptor itself
++// (opts2 checksum bits + TCPHO), so there is no context descriptor.
++//
++// Process model: ONE native proc (rtlProc) probes, initialises and serves
++// every RTL8125B; all the state below is its own (kernel init only spawns
++// it).  It talks to the stack only through netdev rings: NETDEV_REGISTER on
++// ndRegRing, frames on each device's RX ring, LINK/STATS messages on its EVT
++// ring, frames from the TX ring, control words from the CTL ring.  Frames are netdev bufs
++// (out-of-heap); a descriptor owning a buf holds a reference.
++// ============================================================================
++
++let rtlMaxDevs = 2
++let rtlRingSize = 256                 // descriptors per ring (one 4 KiB page)
++let rtlRxBufSize = 2048               // bytes of a netdev buf the chip may fill
++let rtlVecBase = 0x5C                 // vector per device: 0x5C, 0x5D
++
++// Per-device state (index = driver slot); owned by rtlProc
++let mutable rtlCount = 0
++let rtlTxRing : int[] = Array.zeroCreate rtlMaxDevs   // netdev rings (driver-created)
++let rtlRxRing : int[] = Array.zeroCreate rtlMaxDevs
++let rtlCtlRing : int[] = Array.zeroCreate rtlMaxDevs
++let rtlEvtRing : int[] = Array.zeroCreate rtlMaxDevs
++let rtlMac : int[] = Array.zeroCreate (rtlMaxDevs * 6)
++let rtlLink : int[] = Array.zeroCreate rtlMaxDevs
++let rtlMbps : int[] = Array.zeroCreate rtlMaxDevs
++let rtlTxDrops : int[] = Array.zeroCreate rtlMaxDevs
++let rtlBus : int[] = Array.zeroCreate rtlMaxDevs
++let rtlDevN : int[] = Array.zeroCreate rtlMaxDevs
++let rtlFn : int[] = Array.zeroCreate rtlMaxDevs
++let rtlBar : int[] = Array.zeroCreate rtlMaxDevs
++let rtlIrqMode : int[] = Array.zeroCreate rtlMaxDevs   // 2 MSI-X, 1 MSI, 3 INTx, 0 poll
++let rtlFlag : int[] = Array.zeroCreate rtlMaxDevs      // WaitFlag word
++let rtlStub : int[] = Array.zeroCreate rtlMaxDevs
++let rtlTxDesc : int[] = Array.zeroCreate rtlMaxDevs
++let rtlRxDesc : int[] = Array.zeroCreate rtlMaxDevs
++let rtlTxMap : int[] = Array.zeroCreate rtlMaxDevs     // buf handle per TX descriptor (8 bytes each)
++let rtlRxMap : int[] = Array.zeroCreate rtlMaxDevs
++let rtlTxHead : int[] = Array.zeroCreate rtlMaxDevs    // next descriptor to fill
++let rtlTxClean : int[] = Array.zeroCreate rtlMaxDevs   // next descriptor to reclaim
++let rtlRxNext : int[] = Array.zeroCreate rtlMaxDevs
++let rtlTxPending : int[] = Array.zeroCreate rtlMaxDevs
++let rtlRxCount : int[] = Array.zeroCreate rtlMaxDevs
++let rtlTxCount : int[] = Array.zeroCreate rtlMaxDevs
++let rtlRxDrops : int[] = Array.zeroCreate rtlMaxDevs
++let rtlIrqs : int[] = Array.zeroCreate rtlMaxDevs
++// lost-interrupt watchdog: work seen pending at a tick, irq count then, lost
++let rtlIrqPend : int[] = Array.zeroCreate rtlMaxDevs
++let rtlWdPend : int[] = Array.zeroCreate rtlMaxDevs
++let rtlWdIrq : int[] = Array.zeroCreate rtlMaxDevs
++let rtlLost : int[] = Array.zeroCreate rtlMaxDevs
++let mutable rtlFaultArm = 0     // fw_cfg opt/fsc/rtl_fault=1: drop one IMR re-enable
++
++let rtlMask32 = (1 <<< 32) - 1
++let rtlOwn = 1 <<< descOwnBit
++let rtlFlagBit = 1 <<< ocpFlagBit
++
++let rtlR8 (d: int) (o: int) = ptrRead8 (rtlBar.[d] + o)
++let rtlR16 (d: int) (o: int) = ptrRead16 (rtlBar.[d] + o)
++let rtlR32 (d: int) (o: int) = ptrRead32 (rtlBar.[d] + o) &&& rtlMask32
++let rtlW8 (d: int) (o: int) (v: int) = ptrWrite8 (rtlBar.[d] + o) v
++let rtlW16 (d: int) (o: int) (v: int) = ptrWrite16 (rtlBar.[d] + o) v
++let rtlW32 (d: int) (o: int) (v: int) = ptrWrite32 (rtlBar.[d] + o) (v &&& rtlMask32)
++
++let rtlTag (d: int) =
++    putS "[RTL8125."
++    putd d
++    putS "] "
++
++// ============================================================================
++// PCI discovery: every 10EC:8125 on every bus (up to rtlMaxDevs)
++// ============================================================================
++let mutable rtlFoundCount = 0
++let rtlFoundBdf : int[] = Array.zeroCreate rtlMaxDevs
++
++let rtlProbeFn (bus: int) (dev: int) (func: int) =
++    let id = pciRead32 bus dev func 0
++    if (id &&& 0xFFFF) = rtlPciVendor && ((id >>> 16) &&& 0xFFFF) = rtlDev8125 && rtlFoundCount < rtlMaxDevs then
++        rtlFoundBdf.[rtlFoundCount] <- (bus <<< 8) ||| (dev <<< 3) ||| func
++        rtlFoundCount <- rtlFoundCount + 1
++
++let rtlScanDev (bus: int) (dev: int) =
++    let id = pciRead32 bus dev 0 0
++    if (id &&& 0xFFFF) <> 0xFFFF then
++        rtlProbeFn bus dev 0
++        if pciRead8 bus dev 0 0x0E &&& 0x80 <> 0 then
++            let mutable f = 1
++            while f < 8 do
++                rtlProbeFn bus dev f
++                f <- f + 1
++
++let rtlFind () =
++    let lastBus = if pciEcamBase <> 0 && pciEcamBusEnd > 0 then pciEcamBusEnd else 255
++    let mutable bus = 0
++    while bus <= lastBus do
++        let mutable dev = 0
++        while dev < 32 do
++            rtlScanDev bus dev
++            dev <- dev + 1
++        bus <- bus + 1
++    rtlFoundCount
++
++let rtlBarBase (d: int) (idx: int) =
++    let off = 0x10 + idx * 4
++    let lo = pciRead32 rtlBus.[d] rtlDevN.[d] rtlFn.[d] off &&& rtlMask32
++    if (lo &&& 6) = 4 then
++        let hi = pciRead32 rtlBus.[d] rtlDevN.[d] rtlFn.[d] (off + 4) &&& rtlMask32
++        (hi <<< 32) ||| (lo &&& ~~~0xF)
++    else lo &&& ~~~0xF
++
++let rtlMapRange (start: int) (bytes: int) =
++    let mutable a = start
++    while a < start + bytes do
++        pageMapIdentity4k a |> ignore
++        a <- a + 4096
++
++// ============================================================================
++// Indirect windows: MAC OCP (immediate) and PHY OCP (flag-polled)
++// ============================================================================
++let rtlMacOcpW (d: int) (reg: int) (v: int) =
++    rtlW32 d rtlOcpDr (rtlFlagBit ||| (reg <<< ocpRegShift) ||| (v &&& 0xFFFF))
++
++let rtlMacOcpR (d: int) (reg: int) =
++    rtlW32 d rtlOcpDr (reg <<< ocpRegShift)
++    rtlR32 d rtlOcpDr &&& 0xFFFF
++
++let rtlMacOcpMod (d: int) (reg: int) (clr: int) (set: int) =
++    rtlMacOcpW d reg ((rtlMacOcpR d reg &&& ~~~clr) ||| set)
++
++// Wait until GPHY_OCP bit 31 equals `want` (write: 0 = done; read: 1 = data valid)
++let rtlPhyWait (d: int) (want: int) =
++    let mutable n = 0
++    let mutable ok = 0
++    while ok = 0 && n < 100 do
++        delayUs 10
++        if ((rtlR32 d rtlGphyOcp >>> ocpFlagBit) &&& 1) = want then ok <- 1
++        n <- n + 1
++    ok
++
++let rtlPhyW (d: int) (reg: int) (v: int) =
++    rtlW32 d rtlGphyOcp (rtlFlagBit ||| (reg <<< ocpRegShift) ||| (v &&& 0xFFFF))
++    rtlPhyWait d 0 |> ignore
++
++let rtlPhyR (d: int) (reg: int) =
++    rtlW32 d rtlGphyOcp (reg <<< ocpRegShift)
++    if rtlPhyWait d 1 = 1 then rtlR32 d rtlGphyOcp &&& 0xFFFF else 0xFFFF
++
++let rtlPhyMod (d: int) (reg: int) (clr: int) (set: int) =
++    rtlPhyW d reg ((rtlPhyR d reg &&& ~~~clr) ||| set)
++
++// Poll `cond` style helpers (bounded; 0 = timed out)
++let rtlWaitIntrMitigateIdle (d: int) =
++    let mutable n = 0
++    while (rtlR16 d rtlIntrMitigate &&& 0x0103) <> 0x0103 && n < 1000 do
++        delayUs 10
++        n <- n + 1
++    if n < 1000 then 1 else 0
++
++let rtlWaitLinkListReady (d: int) =
++    let mutable n = 0
++    while (rtlR8 d rtlMcu &&& mcuLinkListRdy) = 0 && n < 420 do
++        delayUs 100
++        n <- n + 1
++    if n < 420 then 1 else 0
++
++// ============================================================================
++// Chip bring-up (rtl_hw_init_8125 + rtl_hw_reset)
++// ============================================================================
++let rtlHwInit (d: int) =
++    rtlW32 d rtlMisc (rtlR32 d rtlMisc ||| miscRxdvGatedEn)
++    rtlW8 d rtlChipCmd chipCmdStopReq
++    delayUs 1000
++    if rtlWaitIntrMitigateIdle d = 0 then
++        rtlTag d
++        putS "warn: TX/RX FIFOs not empty\n"
++    rtlW8 d rtlMcu (rtlR8 d rtlMcu &&& ~~~mcuNowIsOob)
++    rtlMacOcpMod d 0xE8DE 0x4000 0
++    rtlWaitLinkListReady d |> ignore
++    rtlMacOcpW d 0xC0AA 0x07D0
++    rtlMacOcpW d 0xC0A6 0x0150
++    rtlMacOcpW d 0xC01E 0x5555
++    rtlWaitLinkListReady d |> ignore
++
++let rtlReset (d: int) =
++    rtlW8 d rtlChipCmd chipCmdReset
++    let mutable n = 0
++    while (rtlR8 d rtlChipCmd &&& chipCmdReset) <> 0 && n < 1000 do
++        delayUs 100
++        n <- n + 1
++    if n >= 1000 then
++        rtlTag d
++        putS "warn: chip reset did not complete\n"
++
++// MAC address: the eFuse copy at MAC0_BKP (r8125), programmed into IDR
++let rtlMacB (d: int) (i: int) = rtlMac.[d * 6 + i]
++let rtlMacLo (d: int) = rtlMacB d 0 ||| (rtlMacB d 1 <<< 8) ||| (rtlMacB d 2 <<< 16) ||| (rtlMacB d 3 <<< 24)
++let rtlMacHi (d: int) = rtlMacB d 4 ||| (rtlMacB d 5 <<< 8)
++
++let rtlReadMac (d: int) =
++    let mutable i = 0
++    while i < 6 do
++        rtlMac.[d * 6 + i] <- rtlR8 d (rtlMac0Bkp + i)
++        i <- i + 1
++    rtlW8 d rtlCfg9346 cfg9346Unlock
++    rtlW32 d rtlMac4 (rtlMacHi d)
++    rtlW32 d rtlMac0 (rtlMacLo d)
++    rtlW8 d rtlCfg9346 0
++
++let rtlPutMac (d: int) =
++    let mutable i = 0
++    while i < 6 do
++        putx8 (rtlMacB d i)
++        if i < 5 then putc 58
++        i <- i + 1
++
++// ============================================================================
++// PHY (internal RTL8221B core): advertise 10..2500 FD + pause, restart AN
++// ============================================================================
++let rtlPhySetup (d: int) =
++    // power up, wait out a pending soft reset
++    rtlPhyMod d phyOcpBmcr miiBmcrPowerDown 0
++    rtlPhyW d phyOcpBmcr (1 <<< miiBmcrResetBit)
++    let mutable n = 0
++    while (rtlPhyR d phyOcpBmcr &&& (1 <<< miiBmcrResetBit)) <> 0 && n < 100 do
++        delayUs 1000
++        n <- n + 1
++    rtlPhyW d phyOcpAnar (0x01 ||| miiAnar10Hd ||| miiAnar10Fd ||| miiAnar100Hd ||| miiAnar100Fd ||| miiAnarPause ||| miiAnarAsym)
++    rtlPhyMod d phyOcpGbcr miiGbcr1000Hd miiGbcr1000Fd
++    rtlPhyMod d phyOcp10gbtCtrl 0 an10gbtAdv2500
++    rtlPhyW d phyOcpBmcr (miiBmcrAnEnable ||| miiBmcrAnRestart)
++
++let rtlSpeedOf (st: int) =
++    if st &&& phySts2500 <> 0 then 2500
++    elif st &&& phySts1000 <> 0 then 1000
++    elif st &&& phySts100 <> 0 then 100
++    else 10
++
++let rtlCheckLink (d: int) =
++    let st = rtlR16 d rtlPhyStatus
++    let up = if st &&& phyStsLink <> 0 then 1 else 0
++    let mbps = if up = 1 then rtlSpeedOf st else 0
++    if up <> rtlLink.[d] || mbps <> rtlMbps.[d] then
++        rtlTag d
++        if up = 1 then
++            putS "link up "
++            putd (rtlSpeedOf st)
++            if st &&& phyStsFullDup <> 0 then putS " Mbps full\n" else putS " Mbps half\n"
++        else putS "link down\n"
++        rtlLink.[d] <- up
++        rtlMbps.[d] <- mbps
++        ndDrvLink rtlEvtRing.[d] up mbps |> ignore
++
++// ============================================================================
++// Rings
++// ============================================================================
++// RX descriptor i owns buf `h`: opts1 = Own | (EOR on last) | buffer size
++let rtlRxArm (d: int) (i: int) =
++    let h = ndBufAlloc ()
++    let desc = rtlRxDesc.[d] + i * descSize
++    ptrWrite64 (rtlRxMap.[d] + i * 8) h
++    if h > 0 then
++        ptrWrite64 (desc + 8) (ndFrame h)
++        ptrWrite32 (desc + 4) 0
++        let eor = if i = rtlRingSize - 1 then descEor else 0
++        cpuMfence ()
++        ptrWrite32 desc (rtlOwn ||| eor ||| rtlRxBufSize)
++        1
++    else
++        // no buffer: leave the descriptor with the driver; refilled later
++        ptrWrite32 desc (if i = rtlRingSize - 1 then descEor else 0)
++        0
++
++let rtlSetupRings (d: int) =
++    rtlTxDesc.[d] <- pageAllocContiguous 1
++    rtlRxDesc.[d] <- pageAllocContiguous 1
++    rtlTxMap.[d] <- pageAllocContiguous 1
++    rtlRxMap.[d] <- pageAllocContiguous 1
++    memzero rtlTxDesc.[d] 4096
++    memzero rtlRxDesc.[d] 4096
++    memzero rtlTxMap.[d] 4096
++    memzero rtlRxMap.[d] 4096
++    // TX: all driver-owned; the last one carries EOR
++    ptrWrite32 (rtlTxDesc.[d] + (rtlRingSize - 1) * descSize) descEor
++    let mutable i = 0
++    while i < rtlRingSize do
++        rtlRxArm d i |> ignore
++        i <- i + 1
++    rtlTxHead.[d] <- 0
++    rtlTxClean.[d] <- 0
++    rtlRxNext.[d] <- 0
++
++// ============================================================================
++// rtl_hw_start_8125 (the parts a driver needs on real silicon + the model)
++// ============================================================================
++let rtlHwStart (d: int) =
++    rtlW8 d rtlCfg9346 cfg9346Unlock
++    rtlW16 d rtlIntrMitigate 0
++    rtlW32 d rtlTxDescStartHigh (rtlTxDesc.[d] >>> 32)
++    rtlW32 d rtlTxDescStartLow (rtlTxDesc.[d] &&& rtlMask32)
++    rtlW32 d rtlRxDescAddrHigh (rtlRxDesc.[d] >>> 32)
++    rtlW32 d rtlRxDescAddrLow (rtlRxDesc.[d] &&& rtlMask32)
++    rtlW16 d rtlRxMaxSize (rtlRxBufSize + 1)
++    // ext tally counters, RX/TX descriptor format v1 (one RX queue, no RSS)
++    rtlMacOcpMod d 0xEA84 0 3
++    rtlW32 d rtlRssCtrl 0
++    rtlW16 d rtlQNumCtrl 0
++    // C+ mode: RX checksum + VLAN strip
++    rtlW16 d rtlCPlusCmd (cpNormalMode ||| cpRxChkSum ||| cpRxVlan)
++    rtlW32 d rtlTxConfig ((3 <<< txCfgIfgShift) ||| (7 <<< txCfgDmaShift) ||| txCfgAutoFifo)
++    // multicast: accept all (no filter management yet)
++    rtlW32 d rtlMar0 rtlMask32
++    rtlW32 d (rtlMar0 + 4) rtlMask32
++    rtlW32 d rtlRxConfig (rxFetchDflt8125 ||| rxDmaBurst ||| rxVlanInner8125 ||| rxVlanOuter8125
++                          ||| rxAcceptMyPhys ||| rxAcceptMulticast ||| rxAcceptBroadcast)
++    rtlW32 d rtlMisc (rtlR32 d rtlMisc &&& ~~~miscRxdvGatedEn)
++    rtlW8 d rtlChipCmd (chipCmdTxEnb ||| chipCmdRxEnb)
++    rtlW8 d rtlCfg9346 0
++    rtlR8 d rtlChipCmd |> ignore
++
++let rtlIrqBits = intRxOk ||| intRxErr ||| intTxOk ||| intTxErr ||| intLinkChg ||| intRxDescUnavail ||| intSysErr
++
++let rtlEnableIrqs (d: int) =
++    rtlW32 d rtlIntrStatus rtlMask32
++    if rtlIrqMode.[d] <> 0 then rtlW32 d rtlIntrMask rtlIrqBits
++
++// ============================================================================
++// TX
++// ============================================================================
++let rtlTxFree (d: int) = (rtlTxClean.[d] - rtlTxHead.[d] - 1 + rtlRingSize) % rtlRingSize
++
++let rtlTxReclaim (d: int) =
++    let mutable go = 1
++    while go = 1 && rtlTxClean.[d] <> rtlTxHead.[d] do
++        let i = rtlTxClean.[d]
++        let desc = rtlTxDesc.[d] + i * descSize
++        if ptrRead32 desc &&& rtlOwn <> 0 then go <- 0
++        else
++            let h = ptrRead64 (rtlTxMap.[d] + i * 8)
++            if h <> 0 then
++                bufRelease h
++                ptrWrite64 (rtlTxMap.[d] + i * 8) 0
++            rtlTxClean.[d] <- (i + 1) % rtlRingSize
++
++// opts2 for the netdev TX flags: checksum v2 bits with the transport offset
++let rtlTxOpts2 (h: int) =
++    let f = ndFlags h
++    let mutable o2 = 0
++    if f &&& (ndfTxIpCsum ||| ndfTxL4Csum) <> 0 then
++        let fr = ndFrame h
++        let l3 = 14
++        let ihl = (ptrRead8 (fr + l3) &&& 15) * 4
++        let proto = ptrRead8 (fr + l3 + 9)
++        o2 <- txIpv4Cs
++        if f &&& ndfTxL4Csum <> 0 then
++            if proto = 6 then o2 <- o2 ||| txTcpCs
++            if proto = 17 then o2 <- o2 ||| (1 <<< txUdpCsBit)
++            o2 <- o2 ||| ((l3 + ihl) <<< txTcphoShift)
++    if f &&& ndfTxVlan <> 0 then
++        let tci = (ndAux h >>> 16) &&& 0xFFFF
++        o2 <- o2 ||| txVlanTag ||| ((tci >>> 8) &&& 0xFF) ||| ((tci &&& 0xFF) <<< 8)
++    o2
++
++// One frame, one descriptor.  0 = ring full (caller keeps the buf).
++let rtlTxOne (d: int) (h: int) =
++    if rtlTxFree d < 1 then 0
++    else
++        let i = rtlTxHead.[d]
++        let desc = rtlTxDesc.[d] + i * descSize
++        let len = ndLen h
++        ptrWrite64 (rtlTxMap.[d] + i * 8) h
++        ptrWrite64 (desc + 8) (ndFrame h)
++        ptrWrite32 (desc + 4) (rtlTxOpts2 h)
++        let eor = if i = rtlRingSize - 1 then descEor else 0
++        cpuMfence ()
++        ptrWrite32 desc (rtlOwn ||| eor ||| descFirstFrag ||| descLastFrag ||| len)
++        rtlTxHead.[d] <- (i + 1) % rtlRingSize
++        rtlTxCount.[d] <- rtlTxCount.[d] + 1
++        1
++
++let rtlTxSendOrDrop (d: int) (h: int) =
++    if rtlLink.[d] = 1 then
++        if rtlTxOne d h = 0 then
++            rtlTxPending.[d] <- h
++            0
++        else 1
++    else
++        rtlTxDrops.[d] <- rtlTxDrops.[d] + 1
++        bufRelease h
++        0
++
++let rtlTxPump (d: int) =
++    rtlTxReclaim d
++    let ring = rtlTxRing.[d]
++    let mutable n = 0
++    let mutable go = 1
++    if rtlTxPending.[d] <> 0 then
++        let h = rtlTxPending.[d]
++        rtlTxPending.[d] <- 0
++        n <- n + rtlTxSendOrDrop d h
++        if rtlTxPending.[d] <> 0 then go <- 0
++    while go = 1 do
++        let h = ringTryRead ring
++        if h <= 0 then go <- 0
++        else
++            n <- n + rtlTxSendOrDrop d h
++            if rtlTxPending.[d] <> 0 then go <- 0
++    if n > 0 then rtlW16 d rtlTxPoll 1
++
++// ============================================================================
++// RX
++// ============================================================================
++// opts1 status -> netdev RX flags (PID: TCP = PID0, UDP = PID1, IP = both)
++let rtlRxFlags (o1: int) (o2: int) =
++    let mutable f = 0
++    let pid = o1 &&& (rxPid0 ||| rxPid1)
++    if o2 &&& rxV4f <> 0 then
++        f <- f ||| (if o1 &&& rxIpFail <> 0 then ndfRxIpBad else ndfRxIpOk)
++    if pid = rxPid0 then f <- f ||| (if o1 &&& rxTcpFail <> 0 then ndfRxL4Bad else ndfRxL4Ok)
++    if pid = rxPid1 then f <- f ||| (if o1 &&& rxUdpFail <> 0 then ndfRxL4Bad else ndfRxL4Ok)
++    if o2 &&& rxVlanTagAvail <> 0 then f <- f ||| ndfRxVlan
++    f
++
++let rtlRxOne (d: int) (i: int) (o1: int) =
++    let desc = rtlRxDesc.[d] + i * descSize
++    let o2 = ptrRead32 (desc + 4) &&& rtlMask32
++    let h = ptrRead64 (rtlRxMap.[d] + i * 8)
++    let whole = (o1 &&& (descFirstFrag ||| descLastFrag)) = (descFirstFrag ||| descLastFrag)
++    let len = (o1 &&& rxLenMask) - 4
++    if whole && (o1 &&& rxRes) = 0 && h <> 0 && len >= 14 then
++        ndSetLen h len
++        ndSetFlags h (rtlRxFlags o1 o2)
++        let tci = o2 &&& 0xFFFF
++        ndSetAux h ((((tci &&& 0xFF) <<< 8) ||| ((tci >>> 8) &&& 0xFF)) <<< 16)
++        rtlRxCount.[d] <- rtlRxCount.[d] + 1
++        if ndDrvDeliver rtlRxRing.[d] h = 0 then rtlRxDrops.[d] <- rtlRxDrops.[d] + 1
++    else
++        rtlRxDrops.[d] <- rtlRxDrops.[d] + 1
++        if h <> 0 then bufRelease h
++    rtlRxArm d i |> ignore
++
++let rtlRxPoll (d: int) =
++    let mutable n = 0
++    let mutable go = 1
++    while go = 1 do
++        let i = rtlRxNext.[d]
++        let o1 = ptrRead32 (rtlRxDesc.[d] + i * descSize) &&& rtlMask32
++        let h = ptrRead64 (rtlRxMap.[d] + i * 8)
++        if h = 0 then
++            // an earlier refill failed: retry it; stop if still no memory
++            if rtlRxArm d i = 0 then go <- 0
++        elif o1 &&& rtlOwn <> 0 then go <- 0
++        else
++            rtlRxOne d i o1
++            rtlRxNext.[d] <- (i + 1) % rtlRingSize
++            n <- n + 1
++            if n >= rtlRingSize then go <- 0
++    n
++
++// ============================================================================
++// Interrupts: the ISR stub sets the flag word and wakes rtlProc.
++// (Same stub shape as igc; moves to the shared isrEmitWakeStub with L's set.)
++// ============================================================================
++let rtlWriteStub (stub: int) (flagAddr: int) =
++    let eoiAddr = (0xFEE <<< 20) + 0xB0
++    let code = [| 0x50; 0x51; 0x52;
++                  0xB9; flagAddr &&& 0xFF; (flagAddr >>> 8) &&& 0xFF; (flagAddr >>> 16) &&& 0xFF; (flagAddr >>> 24) &&& 0xFF;
++                  0xC7; 0x01; 0x01; 0x00; 0x00; 0x00;
++                  0x8B; 0x41; 0x04;
++                  0x85; 0xC0;
++                  0x74; 0x11;
++                  0x48; 0x89; 0xC2;
++                  0xB8; 0x03; 0x00; 0x00; 0x00;
++                  0xB9; 0x01; 0x00; 0x00; 0x00;
++                  0xF0; 0x0F; 0xB1; 0x0A;
++                  0xB9; eoiAddr &&& 0xFF; (eoiAddr >>> 8) &&& 0xFF; (eoiAddr >>> 16) &&& 0xFF; (eoiAddr >>> 24) &&& 0xFF;
++                  0x31; 0xC0;
++                  0x89; 0x01;
++                  0x5A; 0x59; 0x58;
++                  0x48; 0xCF |]
++    let mutable i = 0
++    while i < Array.length code do
++        ptrWrite8 (stub + i) code.[i]
++        i <- i + 1
++
++// INTx is a level: mask the chip (IntrMask = 0) first, the driver re-enables
++// after acknowledging IntrStatus.  movabs rax, bar+0x38 ; mov dword [rax], 0
++let rtlWriteIntxStub (d: int) (stub: int) (flagAddr: int) =
++    let a = rtlBar.[d] + rtlIntrMask
++    let pre = [| 0x50; 0x48; 0xB8;
++                 a &&& 0xFF; (a >>> 8) &&& 0xFF; (a >>> 16) &&& 0xFF; (a >>> 24) &&& 0xFF;
++                 (a >>> 32) &&& 0xFF; (a >>> 40) &&& 0xFF; (a >>> 48) &&& 0xFF; (a >>> 56) &&& 0xFF;
++                 0xC7; 0x00; 0x00; 0x00; 0x00; 0x00;
++                 0x58 |]
++    let mutable i = 0
++    while i < Array.length pre do
++        ptrWrite8 (stub + i) pre.[i]
++        i <- i + 1
++    rtlWriteStub (stub + 18) flagAddr
++
++let rtlSetupMsix (d: int) (cap: int) (vec: int) =
++    let b = rtlBus.[d]
++    let dv = rtlDevN.[d]
++    let fn = rtlFn.[d]
++    let bir = pciRead32 b dv fn (cap + 4) &&& 7
++    let tableBase = rtlBarBase d bir + (pciRead32 b dv fn (cap + 4) &&& ~~~7)
++    rtlMapRange (tableBase &&& ~~~0xFFF) 4096
++    msixEnable b dv fn cap
++    msixSetEntry tableBase 0 vec
++    msixUnmask b dv fn cap
++    rtlIrqMode.[d] <- 2
++
++let rtlSetupMsi (d: int) (cap: int) (vec: int) =
++    let b = rtlBus.[d]
++    let dv = rtlDevN.[d]
++    let fn = rtlFn.[d]
++    let ctl = pciRead16 b dv fn (cap + 2)
++    pciWrite32 b dv fn (cap + 4) (0xFEE <<< 20)
++    if ctl &&& 0x80 <> 0 then
++        pciWrite32 b dv fn (cap + 8) 0
++        pciWrite16 b dv fn (cap + 12) vec
++    else pciWrite16 b dv fn (cap + 8) vec
++    pciWrite16 b dv fn (cap + 2) ((ctl &&& ~~~0x70) ||| 1)
++    pciWrite16 b dv fn 0x04 (pciRead16 b dv fn 0x04 ||| 0x400)
++    rtlIrqMode.[d] <- 1
++
++// fw_cfg opt/fsc/rtl_irq: highest interrupt mode (0 INTx/poll, 1 MSI, 2 MSI-X)
++let rtlIrqLimit () =
++    let key = fwcfgFind "opt/fsc/rtl_irq"
++    if key = 0 then 2
++    else
++        fwcfgSel key
++        let c = fwcfgByte ()
++        if c >= 48 && c <= 50 then c - 48 else 2
++
++let rtlSetupIrq (d: int) =
++    let vec = rtlVecBase + d
++    let page = pageAllocContiguous 1
++    rtlFlag.[d] <- page
++    rtlStub.[d] <- page + 2048
++    if page = 0 then rtlIrqMode.[d] <- 0
++    else
++        memzero page 4096
++        rtlWriteStub rtlStub.[d] page
++        idtSetEntry vec rtlStub.[d]
++        let lim = rtlIrqLimit ()
++        let msix = pciFindCap rtlBus.[d] rtlDevN.[d] rtlFn.[d] 0x11
++        let msi = pciFindCap rtlBus.[d] rtlDevN.[d] rtlFn.[d] 0x05
++        if msix <> 0 && lim >= 2 then rtlSetupMsix d msix vec
++        elif msi <> 0 && lim >= 1 then rtlSetupMsi d msi vec
++        else rtlIrqMode.[d] <- 0
++
++// No MSI: INTx through the IOAPIC (ACPI _PRT route); runs in the proc.
++let rtlSetupIntx (d: int) =
++    let b = rtlBus.[d]
++    let dv = rtlDevN.[d]
++    let fn = rtlFn.[d]
++    let pin = pciRead8 b dv fn 0x3D
++    let r = if pin >= 1 && pin <= 4 then pciIrqRoute b dv pin else -1
++    let vec = rtlVecBase + d
++    if r < 0 then
++        rtlTag d
++        putS "irq intx: no route, polling\n"
++    else
++        let gsi = r &&& 0xFFFFFF
++        rtlWriteIntxStub d (rtlStub.[d] + 256) rtlFlag.[d]
++        idtSetEntry vec (rtlStub.[d] + 256)
++        if ioapicRouteGsi gsi vec bspLapicId ((r >>> 24) &&& 1) ((r >>> 25) &&& 1) = 1 then
++            pciWrite16 b dv fn 0x04 (pciRead16 b dv fn 0x04 &&& ~~~0x400)
++            rtlIrqMode.[d] <- 3
++            rtlEnableIrqs d
++            rtlTag d
++            putS "irq intx gsi="
++            putd gsi
++            nl ()
++        else
++            rtlTag d
++            putS "irq intx: gsi not on the IOAPIC, polling\n"
++
++let rtlPutIrqMode (d: int) =
++    let m = rtlIrqMode.[d]
++    if m = 2 then putS "msix"
++    elif m = 1 then putS "msi"
++    elif m = 3 then putS "intx"
++    else putS "poll"
++
++// ============================================================================
++// Bring-up of driver slot d (BDF from the scan)
++// ============================================================================
++let rtlInitOne (d: int) (bdf: int) =
++    rtlBus.[d] <- (bdf >>> 8) &&& 0xFF
++    rtlDevN.[d] <- (bdf >>> 3) &&& 31
++    rtlFn.[d] <- bdf &&& 7
++    rtlBar.[d] <- rtlBarBase d rtlBarMmio
++    pciEnableMemoryBusMaster rtlBus.[d] rtlDevN.[d] rtlFn.[d]
++    rtlMapRange rtlBar.[d] rtlMmioSize
++    let xid = (rtlR32 d rtlTxConfig >>> 20) &&& 0xFCF
++    rtlTag d
++    putS "probe "
++    putx8 rtlBus.[d]; putc 58; putx8 rtlDevN.[d]; putc 46; putd rtlFn.[d]
++    putS " XID "
++    putx16 xid
++    putS " bar2="
++    putx32 rtlBar.[d]
++    nl ()
++    if xid <> rtlXid8125B then
++        rtlTag d
++        putS "unsupported chip, skipped\n"
++        0
++    else
++        rtlTxRing.[d] <- ringCreate 256
++        rtlRxRing.[d] <- ringCreate 256
++        rtlCtlRing.[d] <- ringCreate 16
++        rtlEvtRing.[d] <- ringCreate 16
++        if rtlTxRing.[d] = 0 || rtlRxRing.[d] = 0 || rtlCtlRing.[d] = 0 || rtlEvtRing.[d] = 0 then 0
++        else
++            rtlHwInit d
++            rtlReset d
++            rtlReadMac d
++            rtlTag d
++            putS "MAC "
++            rtlPutMac d
++            nl ()
++            rtlPhySetup d
++            rtlSetupIrq d
++            rtlSetupRings d
++            rtlHwStart d
++            rtlEnableIrqs d
++            rtlTag d
++            putS "irq "
++            rtlPutIrqMode d
++            putS " rings "
++            putd rtlRingSize
++            nl ()
++            let caps = ndCapTxIpCsum ||| ndCapTxL4Csum ||| ndCapRxCsum ||| ndCapVlanTx ||| ndCapVlanRx
++            ndDrvRegister ndKindRtl8125 caps 1500 bdf (rtlMacLo d) (rtlMacHi d) rtlTxRing.[d] rtlRxRing.[d] rtlCtlRing.[d] rtlEvtRing.[d]
++
++// Every RTL8125B found (runs in rtlProc).  Returns the count.
++let rtlInit () =
++    rtlFind () |> ignore
++    let mutable i = 0
++    while i < rtlFoundCount do
++        if rtlInitOne rtlCount rtlFoundBdf.[i] = 1 then rtlCount <- rtlCount + 1
++        i <- i + 1
++    rtlCount
++
++// ============================================================================
++// The driver process: one for all RTL8125B devices
++// ============================================================================
++let rtlSendStats (d: int) =
++    ndDrvStats rtlEvtRing.[d] rtlRxCount.[d] rtlTxCount.[d] rtlRxDrops.[d] rtlTxDrops.[d] rtlIrqs.[d] rtlLost.[d] |> ignore
++
++let rtlControl (d: int) (c: int) =
++    let op = (c >>> 24) &&& 0xFF
++    if op = ndCtlPromisc then
++        let rc = rtlR32 d rtlRxConfig
++        if c &&& 1 <> 0 then rtlW32 d rtlRxConfig (rc ||| rxAcceptAllPhys)
++        else rtlW32 d rtlRxConfig (rc &&& ~~~rxAcceptAllPhys)
++    if op = ndCtlStats then rtlSendStats d
++    // ndCtlMcAdd: the hash filter is all-ones already; ndCtlMtu: 1500 only
++
++// MSI/MSI-X fire on a rising edge of (IntrStatus & IntrMask): an event that
++// lands between our read and the W1C ack would stay pending with no new
++// message.  Like r8169 (rtl_irq_disable ... rtl_irq_enable), mask on entry and
++// unmask at the end, so anything still pending re-fires.
++let rtlService (d: int) =
++    if rtlIrqMode.[d] = 1 || rtlIrqMode.[d] = 2 then rtlW32 d rtlIntrMask 0
++    let st = rtlR32 d rtlIntrStatus
++    if st <> 0 then rtlW32 d rtlIntrStatus st
++    if st &&& intLinkChg <> 0 then rtlCheckLink d
++    if rtlIrqMode.[d] = 0 then rtlCheckLink d
++    if st &&& intSysErr <> 0 then
++        rtlTag d
++        putS "warn: SYSErr\n"
++    let c = ringTryRead rtlCtlRing.[d]
++    if c > 0 then rtlControl d c
++    rtlRxPoll d |> ignore
++    rtlTxPump d
++    if rtlIrqMode.[d] <> 0 then
++        // fault injection: once traffic flows, "forget" one unmask
++        if rtlFaultArm = 1 && rtlRxCount.[d] >= 16 then
++            rtlFaultArm <- 0
++            rtlTag d
++            putS "fault: IMR re-enable dropped\n"
++        else rtlW32 d rtlIntrMask rtlIrqBits
++
++// Completed work the driver has not looked at: an RX descriptor handed back
++// (OWN clear) or a sent TX descriptor not yet reclaimed.
++let rtlWorkPending (d: int) =
++    let i = rtlRxNext.[d]
++    let rxo = ptrRead32 (rtlRxDesc.[d] + i * descSize)
++    let rx = if ptrRead64 (rtlRxMap.[d] + i * 8) <> 0 && rxo &&& rtlOwn = 0 then 1 else 0
++    let c = rtlTxClean.[d]
++    let tx = if c <> rtlTxHead.[d] && (ptrRead32 (rtlTxDesc.[d] + c * descSize) &&& rtlOwn) = 0 then 1 else 0
++    if rx = 1 || tx = 1 then 1 else 0
++
++// 100 ms tick: work that was already pending at the previous tick, with no
++// interrupt since, means an interrupt was lost.  Count it, say so, serve it.
++let rtlWatchdog (d: int) =
++    let p = rtlWorkPending d
++    if p = 1 && rtlWdPend.[d] = 1 && rtlIrqs.[d] = rtlWdIrq.[d] then
++        rtlLost.[d] <- rtlLost.[d] + 1
++        rtlTag d
++        putS "warn: lost interrupt (work pending 100 ms, no irq) lost="
++        putd rtlLost.[d]
++        nl ()
++        rtlService d
++    rtlWdPend.[d] <- rtlWorkPending d
++    rtlWdIrq.[d] <- rtlIrqs.[d]
++
++// A TX buf taken by the event: queue it (the pump sends it)
++let rtlTxAccept (d: int) (h: int) =
++    if rtlTxPending.[d] = 0 then rtlTxPending.[d] <- h
++    else
++        rtlTxDrops.[d] <- rtlTxDrops.[d] + 1
++        bufRelease h
++    1
++
++let rtlDevEvent (d: int) =
++    Choose(Wrap(WaitFlag rtlFlag.[d], fun _ -> rtlIrqs.[d] <- rtlIrqs.[d] + 1; rtlIrqPend.[d] <- 1; 2),
++           Choose(Wrap(Recv rtlTxRing.[d], fun h -> rtlTxAccept d h),
++                  Wrap(Recv rtlCtlRing.[d], fun c -> rtlControl d c; 1)))
++
++// All devices' interrupts, TX rings and control rings
++let rtlEvent () =
++    let mutable e = rtlDevEvent 0
++    let mutable d = 1
++    while d < rtlCount do
++        e <- Choose(rtlDevEvent d, e)
++        d <- d + 1
++    e
++
++let rtlAnyPolled () =
++    let mutable r = 0
++    let mutable d = 0
++    while d < rtlCount do
++        if rtlIrqMode.[d] = 0 then r <- 1
++        d <- d + 1
++    r
++
++let rtlProc () =
++    let n = rtlInit ()
++    let fk = fwcfgFind "opt/fsc/rtl_fault"
++    if fk <> 0 then
++        fwcfgSel fk
++        if fwcfgByte () = 49 then
++            rtlFaultArm <- 1
++            putS "[RTL8125] fault injection armed: one IMR re-enable will be dropped\n"
++    let mutable d = 0
++    while d < n do
++        if rtlIrqMode.[d] = 0 && rtlStub.[d] <> 0 then rtlSetupIntx d
++        rtlCheckLink d
++        d <- d + 1
++    if n > 0 then
++        putS "[RTL8125] driver running devices="
++        putd n
++        nl ()
++        let evt = rtlEvent ()
++        let us = if tscPerUs > 0 then tscPerUs else 1000
++        // a polled device is served every 2 ms; interrupt devices get the
++        // 100 ms lost-interrupt watchdog tick
++        let polled = rtlAnyPolled ()
++        let period = if polled = 1 then 2000 * us else 100000 * us
++        let mutable nextTick = cpuRdtsc () + period
++        let mutable running = 1
++        while running = 1 do
++            let left = nextTick - cpuRdtsc ()
++            let r = if left > 0 then sync evt left else NOT_READY
++            let tick = if cpuRdtsc () >= nextTick then 1 else 0
++            if tick = 1 then nextTick <- cpuRdtsc () + period
++            let mutable k = 0
++            while k < n do
++                if rtlIrqMode.[k] = 0 then
++                    if tick = 1 || r <> NOT_READY then rtlService k
++                elif rtlIrqPend.[k] = 1 then
++                    rtlIrqPend.[k] <- 0
++                    rtlService k
++                else
++                    // TX/control wake: only push TX; RX is the interrupt's job
++                    if r <> NOT_READY then rtlTxPump k
++                    if tick = 1 then rtlWatchdog k
++                k <- k + 1
++
++// kernel.fs hook: start the RTL8125 driver proc (it probes on its own)
++let rtlBoot () =
++    let p = spawnWith 0 0 50 (fun () -> rtlProc ())
++    putS "[RTL8125] driver pid="
++    putd p
++    nl ()

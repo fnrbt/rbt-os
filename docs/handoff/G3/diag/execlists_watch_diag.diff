@@ -1,0 +1,42 @@
+--- /home/dave/Dev/fsc/fakegpu/Core/Execlists.fs	2026-12-15 03:12:35.713254933 -0800
++++ fakegpu/Core/Execlists.fs	2026-12-15 03:11:27.458954720 -0800
+@@ -281,12 +281,25 @@
+     | true, st -> st.Engs |> Array.fold (fun m e -> min m e.NextDue) Int64.MaxValue
+     | _ -> Int64.MaxValue
+ 
++// DIAG (G3 waitboost hang): engine snapshot every 5 s of model time.
++let private watchAt = System.Runtime.CompilerServices.ConditionalWeakTable<Gpu, int64 ref>()
++
++let private watch (g: Gpu) (st: GtState) =
++    let t = watchAt.GetValue(g, fun _ -> ref 0L)
++    if g.CurNs >= t.Value + 5_000_000_000L then
++        t.Value <- g.CurNs
++        for e in st.Engs do
++            if e.Active || e.Cmds > 0L then
++                let top = if e.Frames.Count > 0 then e.Frames.Peek().Va else 0UL
++                g.Log($"[vfio-fakegpu] watch {g.CurNs / 1000000L}ms eng{e.Idx}: active={e.Active} lrca=0x{e.Lrca:x} head=0x{e.Head:x} tail=0x{e.Tail:x} frames={e.Frames.Count} top=0x{top:x} wait={e.Waiting} hung={e.Hung} cmds={e.Cmds} submits={e.Submits} saved={e.Saved.Count} pend=0x{g.GtPending.[e.Idx]:x} due={(if e.NextDue = System.Int64.MaxValue then -1L else (e.NextDue - g.CurNs) / 1000L)}us mstr=0x{g.U32 0x190010:x} dw0=0x{g.U32 0x190018:x} line={g.IrqLine} irqs={g.IrqCount}")
++
+ let poll (g: Gpu) =
+     match states.TryGetValue g with
+     | true, st ->
+         st.Mem.BeginSlice()
+         for e in st.Engs do
+             if e.NextDue <= g.CurNs then service g st e g.CurNs
++        watch g st
+     | _ -> ()
+ 
+ // ---------------------------------------------------- MMIO interface ----
+@@ -315,12 +328,7 @@
+             e.Frames.Clear()
+             e.WaQueue.Clear()
+             e.Waiting <- false
+-            // e.Saved stands in for the batch state (BB_ADDR / BB_STATE) held in
+-            // each context's own image: an engine reset does not touch other
+-            // contexts' images, so a preempted (innocent) context resubmitted
+-            // after the reset resumes inside its batch.  A context i915 rewinds
+-            // (the guilty one) comes back with a different RING_HEAD and drops
+-            // its entry in restore.
++            e.Saved.Clear()
+             e.Ports <- [| 0UL; 0UL |]
+             e.PortIdx <- 0
+             e.SetPred <- 0u

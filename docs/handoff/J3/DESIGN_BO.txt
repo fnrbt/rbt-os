@@ -1,0 +1,200 @@
+J3 design note: GPU buffer objects, mappings, fences (our GEM/dma-buf)
+=======================================================================
+Procs: gtProc (GT owner, small heap, spawnWith 0 0 50) owns the engines, GGTT GT
+window, all PPGTTs and the fence timelines. Clients talk to it over a request
+ring + per-client reply ring (ints only: ops, buf handles, fence ids).
+
+1. BO = M's buf handle. No new allocator. GPU metadata lives in a side table
+   owned by gtProc, OUT of the GC heap (bufAlloc'd page array indexed by buf
+   idx = h &&& 0xFFFF, generation-checked against h):
+     tiling (linear/X/Y/Tile4), stride, format, cache mode, flags
+     (scanout, cpuWritten), ggtt va (0 = none), ppgtt map count,
+     last-write fence, last-read fence.
+   Proposal to M: 2 x 64-bit "meta" words per buf entry (bufMetaGet/Set h k),
+   readable by any proc, so the display/compositor can read tiling/stride of a
+   handle without asking gtProc. Until then gtProc answers GT_BO_INFO.
+
+2. Mapping. GGTT: a GT window [gtGgttBase, +256 MiB) above J's display range
+   (rings, HWSP, LRC images, breadcrumb page, scanout-needed bos only), first-fit
+   free list at 4 KiB, PTE = phys|PAT bits|present, GFX_FLSH_CNTL after updates.
+   PPGTT: one 4-level 48-bit space per client context (PML4 in the LRC image),
+   VA allocator per client (bump + free list from 1 GiB, 64 KiB aligned; 4K PTEs
+   now, 64K/2M pages later). Map on GT_BO_MAP(h) -> va (gtProc bufRetains: a
+   mapping holds a reference). Unmap on GT_BO_UNMAP / client exit: PTE clear ->
+   GEN12 TLB_INV_CR on the engines -> then bufRelease. Never release before the
+   invalidation completes.
+
+3. Lifetime. A job = (ctx, batch buf, list of bo handles). At submit gtProc
+   bufRetains every bo and the batch; the handles sit in the job slot until the
+   job's fence signals (retire), then bufRelease. Client death: wait for its
+   jobs (or engine reset on hang), unmap, release. No buf freed under the GPU.
+
+4. Sync. Fence = (timeline, seqno) packed in one int: (tl <<< 32) ||| seqno.
+   Each context has a timeline; its breadcrumb dword sits in a GGTT page that is
+   also readable by every proc (identity map). Jobs end with PIPE_CONTROL /
+   MI_FLUSH_DW post-sync write of seqno + MI_USER_INTERRUPT. The GT ISR does the
+   gen11 GT_INTR_DW/IIR_SELECTOR/INTR_IDENTITY handshake, sets a WaitFlag and
+   wakes gtProc, which processes CSBs, retires jobs, releases bufs and posts
+   completions.
+   - fenceSignaled f : lockless check from any proc (breadcrumb >= seqno, wrap-safe).
+   - waiting from sync: GT_FENCE_WAIT f -> gtProc answers on the client's reply
+     ring when f signals, so `sync (Recv replyRing)` (and Choose with other
+     events) works in any proc with no new Event case.
+   - implicit fences: gtProc records last-write fence per bo; GT_BO_BUSY h ->
+     fence (0 = idle). Explicit: submit returns the fence.
+   - compositor (J): GPU_SURF_PRESENT gets an optional fence argument; the GPU
+     proc composes that surface only after fenceSignaled (non-blocking check
+     each pass, it keeps showing the previous buf until then).
+   - display release (flip-done fences, J): when the GPU proc stops using a
+     presented buf (replaced + flip done) it sends the handle back on the
+     client's ring (BUF_RELEASED h) instead of only bufRelease, so the client
+     knows it may draw into it again.
+
+5. Sharing = passing the handle (dma-buf equivalent, zero copy): one buf can be
+   a client's render target (PPGTT), a compositor input (CPU or blitter source)
+   and a scanout plane (GGTT) at once; each user holds its own reference.
+
+6. Coherency (ADL = integrated, shared LLC; i915 rules):
+   - Default bos: PAT WB (index 0), MOCS = PTE/L3 WB: GPU snoops the LLC, CPU
+     (identity map, WB) and GT are coherent: no clflush for CPU<->GT.
+   - Scanout: the display engine is NOT LLC-coherent. Bos marked scanout use PAT
+     UC (i915 I915_CACHE_NONE for display), and any CPU writes are clflushed
+     before a flip (J's gpuIntelFlushRange); GT writes to a scanout bo go
+     through UC MOCS and the job ends with a render/tile cache flush
+     (PIPE_CONTROL RT flush / MI_FLUSH_DW) before its fence signals.
+   - CPU readback of GT results: after fence signal, coherent (WB snooped), no flush.
+   - PAT table programmed like i915 gen12 (GEN12_PAT_INDEX 0..7: WB, WC, WT, UC, WB...).
+Order of work: execlists + GGTT bos (blitter fill/copy) -> PPGTT per client
++ fences/ISR -> compositor blitter path (J) -> compute (G4 packages) -> GuC (ADL-P).
+Additions (main, approved):
+ (1) engine reset / ctx ban: all fences of the guilty job + queued behind on that ctx signal with error; bufs released. Test with hanging batch.
+ (2) isolation: client PPGTT maps only its bos; negative test: batch touching unmapped addr -> model page fault -> only that job fails.
+ (3) timelines survive GT reset (seqno monotonic).
+
+7. Discrete-ready shape (main, 2026-12-14). REVISES 1/5: the BO is its own handle.
+   gpuBo table (gpu_bo.fs, device-agnostic, out of heap, shared read-only by
+   every native proc, written under a spinlock):
+     handle = (gen<<16)|idx (like bufs);  entry: dev id, refcount, size,
+     placement (SYS | VRAM | ANY) + CPU_ACCESS flag, backing kind + value
+     (SYS: a buf handle; VRAM: a device-local offset the device proc manages),
+     tiling/stride/format, cache mode, last-read/last-write fence.
+   API (clients never see buf pages directly):
+     boCreate dev size placement flags -> bo     (iGPU: always a sys buf)
+     boImport bufH -> bo   (wrap a buf the caller owns: compositor surfaces)
+     boRetain / boRelease   (backing freed at 0; jobs + mappings hold refs)
+     boCpuMap bo -> cpu addr, boCpuUnmap bo  (iGPU: bufAddr, no-op unmap;
+        dGPU: BAR window or a staging buf copied by the copy engine)
+     boDmaAddr bo page -> device address of SYS backing via dmaMap (identity
+        today; IOMMU / bus offset later). Drivers never use raw phys.
+     boSetMeta / boMeta (tiling, stride, format)
+     boBusy bo -> fence (implicit sync)
+   Per-device ops record (closures pinned in the device proc / ints in a
+   table): coherency rules (iGPU: LLC snooped, flush only for scanout;
+   dGPU PCIe: non-snooped, flush/WC rules per placement), migrate (copy engine
+   blit sys<->vram), evict hook (VRAM full: evict idle BOs whose fences have
+   signalled, to SYS, fence-aware).
+   Fences: global timeline ids (fence table independent of the device: a
+   timeline has an owner dev and a breadcrumb address), so a dGPU render
+   fence can gate an iGPU scanout (PRIME by handle passing).
+   iGPU implementation stays simple: SYS only, migrate/evict = no-ops.
+
+8. Two dissimilar devices from the start (main, 2026-12-14): the iGPU (ADL Gen12
+   GT) and a discrete Intel DG2 (track G6), with virtio-gpu as a third consumer.
+   Implemented in os/gpu_bo.fs; no device-specific code above it.
+   - Device table: gpuDevRegister kind flags. Kinds: IGPU_INTEL, DGPU_INTEL,
+     VIRTIO, TEST_LMEM. Flags: SYS_COHERENT (the CPU cache is snooped: LLC
+     iGPU, PCIe-snooped DG2 SYS), LMEM, LM_ADDR (LMEM device addresses carry
+     gpuAddrLm, so the PTE writer sets Gen12 PPGTT bit 11 = LM).
+   - LMEM region: gpuDevSetLmem dev dpa size barPhys barSize barVa.
+     - Allocation uses a 64 KiB-chunk bitmap (DG2 needs 64K LMEM pages).
+     - CPU_ACCESS BOs come from the CPU-visible window (small BAR); the rest
+       are allocated above it first.
+     - DG2: dpa 0, size from the GT (G6 model), BAR2 = the LMEM BAR mapped WC.
+   - Placement: boCreate dev bytes place.
+     - VRAM: LMEM only.
+     - ANY: try VRAM, then evict, then fall back to SYS.
+     - SYS.
+     - On a device without LMEM, VRAM == SYS.
+     - VRAM BOs are cleared before use: through the BAR when CPU visible,
+       else by the device's engine (gpuDevClear). The clear fence becomes
+       the BO's write fence.
+   - CPU access: boCpuMap.
+     - SYS: identity-mapped buf.
+     - VRAM: the BAR window address when the BO lies in the visible part.
+     - Otherwise 0: the caller migrates to SYS (staging) first.
+   - Device addresses: boDmaAddr.
+     - SYS: gpuDmaMap dev phys (identity today; per device so an IOMMU
+       domain fits).
+     - VRAM: dpa + off | gpuAddrLm.
+   - Migration: boMigrate bo SYS|VRAM moves only idle BOs.
+     - Idle means unpinned, CPU-unmapped, and read/write fences signalled.
+       Otherwise it returns 0 and the caller retries.
+     - It allocates the destination and runs gpuDevCopy (the device's copy
+       engine: the GT blitter today, DG2's copy engine via its backend).
+     - The new backing is live at once, and the copy fence becomes the write
+       fence. The old backing is freed when the fence signals (gpuBoReap,
+       run from the engine owner's service loop).
+   - Eviction (boEvictHook, default boEvict): when LMEM is full, idle VRAM BOs
+     whose placement allows SYS are migrated to SYS. It waits for the copies
+     (bounded at 50 ms) by polling the device (gpuDevPoll).
+     - GPU bindings pin: GT map = boPin, unmap = boUnpin. Pinned BOs never
+       move. (i915 would unbind idle VMAs first; we do not, yet.)
+   - Coherency: boCpuFlush bo after CPU writes.
+     - VRAM: sfence (WC).
+     - SYS on a non-coherent device, or a UC/WC cache mode: clflush the range
+       plus mfence.
+     - SYS WB on a snooping device: nothing.
+   - virtio-gpu: kind VIRTIO, SYS only.
+     - boOExt holds the host resource id.
+     - Its fences are a timeline whose breadcrumb is a kernel dword written
+       when the ctrl-queue fence completes. Same gpuFenceSignaled/sync path.
+   - Tested now on the iGPU with a TEST_LMEM carve-out (2 MiB system memory,
+     1 MiB "BAR"), copies done by the ADL blitter:
+     - placement and the BAR window;
+     - clear via BAR vs via the engine;
+     - SYS<->VRAM migration with data checks;
+     - a pinned BO refuses to move;
+     - eviction keeps data, and all chunks come back.
+   - DG2 itself, once G6's model probes in Linux:
+     - register dev (DGPU_INTEL, SYS_COHERENT|LM_ADDR);
+     - set LMEM from BAR2 + the GT's LMEM size;
+     - a DG2 engine backend sets gpuDevCopy/gpuDevClear (Xe-HPG copy engine,
+       XY_FAST_COPY / MEM_COPY);
+     - Xe-HPG PAT/MOCS, and 64K PTEs for LMEM.
+     - Gaps: implicit sync (a job waiting on its BOs' write fences from other
+       contexts) is not yet enforced at submit; the eviction-unbind policy.
+
+9. Message passing only (user rule, 2026-12-14). No callbacks cross a
+   process boundary.
+   - The device hooks (gpuDevCopy, gpuDevClear, gpuDevPoll, boEvictHook)
+     are closures of the engine owner proc (gtProc). They run only there:
+     gpuDevIsOwner guards boCreate(VRAM), boMigrate and eviction.
+   - Clients use ring messages and get replies or fences back:
+     - GT_BO_NEW / GT_BO_MIGRATE / GT_BO_MAP / GT_BO_UNMAP;
+     - GT_EXEC / GT_FILL / GT_COPY / GT_FILL_PHYS;
+     - GT_WAIT (the reply comes when the fence signals).
+   - Clients may read the shared BO/fence tables (data, under boLock), and
+     may create and release SYS BOs (pure allocator state, no hooks).
+   - J's compositor (gpuProc) uses the blitter by sending GT_FILL_PHYS /
+     GT_COPY to gtProc's ring and waiting on the fence (GT_WAIT, or
+     gpuFenceSignaled polling between frames). It never calls gt_* code.
+   - The GT ISR (via J's intelIsrEmitExtra hook) only acks the GT IIRs, sets
+     gtProc's WaitFlag and wakes it (lock cmpxchg SLEEPING->READY). It runs
+     no proc code.
+   - gpuKick, if used, is a ring write or wake, not a call into another
+     proc.
+
+10. DG2 facts from G6, folded in (2026-12-14):
+   - LMEM region = [0, FLAT_CCS_BASE) only. Flat-CCS, GSM and DSM are not
+     allocatable.
+   - The BAR window is 256 MiB small-BAR by default; REBAR is possible.
+   - The GGTT LM bit is bit 1 (the PPGTT leaf LM bit is 11). The GGTT writer
+     maps gpuAddrLm to bit 1.
+   - Paging structures live in LMEM on DG2; PDE bit 6 selects 64K PTs.
+   - An FLR wipes LMEM. Before a device FLR, the owner proc evicts what it
+     can to SYS. Any VRAM BO left is marked lost (its write fence errors)
+     and must not be read as valid.
+   - DG2 has no LLC. SYS BOs must be snooped (PAT/MOCS) or clflushed:
+     gpuDevCoherent covers this (DGPU registers without SYS_COHERENT
+     unless snooped PTEs are used).
+   - GuC is mandatory on DG2: the DG2 backend is GuC-only.

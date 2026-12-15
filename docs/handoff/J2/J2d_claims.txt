@@ -1,0 +1,6 @@
+NAME=s-dp1080 EXTRA_MODEL_ARGS="--ext-sink dp:1920x1080" bash fakegpu/harness/accept_modeset.sh
+NAME=p-b-hdmi4k EXTRA_MODEL_ARGS="--platform adl-p --ext-sink hdmi:3840x2160 --ext-port ddi-b" bash fakegpu/harness/accept_modeset.sh
+NAME=p-tc4-4k EXTRA_MODEL_ARGS="--platform adl-p --ext-sink dp:3840x2160 --ext-port tc4 --tc-mode dp-alt" bash fakegpu/harness/accept_modeset.sh
+NAME=hp-s EXTRA_MODEL_ARGS="--ext-sink dp:1920x1080" CTL_SCRIPT=fakegpu/harness/reference/j2/hp2.ctl DONE_RE_CTL="plugged: pipe B lit \(#5\)|KERNEL PANIC" TIMEOUT=150 bash fakegpu/harness/accept_modeset.sh
+NAME=seed-p-tc1-hp SEED_STATE=fakegpu/harness/reference/seed_laptop_edp1920x1080_tc1dp2560x1440.json EXTRA_MODEL_ARGS="--platform adl-p" CTL_SCRIPT=fakegpu/harness/reference/j2/hp-tc.ctl DONE_RE_CTL="retrained \(#3\)|FAILED|KERNEL PANIC" TIMEOUT=150 bash fakegpu/harness/accept_modeset.sh
+NAME=seed-p-lap SEED_STATE=fakegpu/harness/reference/seed_laptop_edp1920x1080_tc1dp2560x1440.json EXTRA_MODEL_ARGS="--platform adl-p" TIMEOUT=150 bash fakegpu/harness/accept_modeset.sh

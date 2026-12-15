@@ -1,0 +1,23 @@
+recorder: rc=0 frames=17 idr=1 bytes=97703 dropped=901 backend=sw
+stream: {'codec_name': 'h264', 'profile': 'Constrained Baseline', 'width': 320, 'height': 240, 'pix_fmt': 'yuv420p', 'color_range': 'tv', 'color_space': 'bt709', 'color_primaries': 'bt709', 'color_transfer': 'bt709'}
+decoded 17 frames; recorder reported 17 F lines, DONE frames=17
+frame 0: seq 0 IDR  14775 B  PSNR Y  44.47 UV   6.25
+frame 1: seq 1 P     3373 B  PSNR Y  43.46 UV   6.25
+frame 2: seq 2 P     3245 B  PSNR Y  43.50 UV   6.25
+frame 3: seq 3 P     3114 B  PSNR Y  43.39 UV   6.25
+frame 4: seq 4 P     3265 B  PSNR Y  43.42 UV   6.25
+frame 5: seq 128 P     8672 B  PSNR Y  43.46 UV   6.89
+frame 6: seq 195 P     4388 B  PSNR Y  44.06 UV   6.68
+frame 7: seq 259 P    11887 B  PSNR Y  41.49 UV   7.21
+frame 8: seq 326 P     7081 B  PSNR Y  43.23 UV   7.45
+frame 9: seq 441 P     5325 B  PSNR Y  43.33 UV   7.37
+frame 10: seq 442 P     3244 B  PSNR Y  43.73 UV   7.36
+frame 11: seq 443 P     3225 B  PSNR Y  43.85 UV   7.36
+frame 12: seq 444 P     3106 B  PSNR Y  44.00 UV   7.35
+frame 13: seq 667 P     5873 B  PSNR Y  43.10 UV   7.39
+frame 14: seq 732 P     5287 B  PSNR Y  43.68 UV   7.48
+frame 15: seq 786 P     6598 B  PSNR Y  43.80 UV   7.54
+frame 16: seq 841 P     5245 B  PSNR Y  43.63 UV   7.50
+FAIL: only 17 frames, want >= 20
+FAIL: worst PSNR 6.25 < 32.0
+FAIL: 17 frames, 97703 bytes, worst PSNR 6.25 dB, backend sw

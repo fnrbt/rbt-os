@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Host-side generator for os/gkp_comp.fs (track G4): compositor GPU
+       kernels compiled by ../gpu's IR -> Gen12 backend, checked on its EU
+       emulator against CPU references, emitted as GKP v1 packages.
+       Build only through scripts/gkpgen/regen.sh (outputs under .cache/,
+       ../gpu stays untouched). -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <WarningLevel>3</WarningLevel>
+    <GpuRoot Condition="'$(GpuRoot)' == ''">$(MSBuildThisFileDirectory)../../gpu</GpuRoot>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Kernels.fs" />
+    <Compile Include="Ref.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(GpuRoot)/src/Gpu.fsproj" />
+  </ItemGroup>
+</Project>

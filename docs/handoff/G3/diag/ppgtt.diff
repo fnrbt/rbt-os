@@ -1,0 +1,28 @@
+--- /home/dave/Dev/fsc/fakegpu/Core/Ppgtt.fs	2026-12-15 01:45:38.212929445 -0800
++++ fakegpu/Core/Ppgtt.fs	2026-12-15 01:56:56.544163006 -0800
+@@ -10,9 +10,13 @@
+ ///   entries, the hardware uses only every 16th PTE (index rounded down).
+ ///   A write through a PTE without RW is dropped (read-only objects).
+ ///
+-/// Physical pages are cached for the duration of one engine slice
+-/// (`BeginSlice`): CPU writes cannot interleave with a slice (the model runs
+-/// under its lock), and GPU writes go through the cache (write-through).
++/// Physical page contents are cached for one command at most (`BeginCommand`):
++/// vCPU stores to guest RAM do not take the model's lock, so they can land at
++/// any point of a slice, and real hardware sees them at its next memory read
++/// (a spinner's MI_BATCH_BUFFER_END, a buffer the CPU fills while the GPU
++/// runs).  GPU writes go through the cache (write-through).  Translations
++/// (the TLB) live for the slice: like hardware TLBs they follow PTE updates
++/// only after an invalidation.
+ module FakeGpu.Ppgtt
+ 
+ open System
+@@ -73,6 +77,8 @@
+         pages.Clear()
+         tlb.Clear()
+     member _.InvalidateTlb() = tlb.Clear()
++    /// Drop cached page contents (before each command: guest RAM may have changed).
++    member _.BeginCommand() = pages.Clear()
+ 
+     /// Translate a GPU virtual address.  Returns phys | 1 if read-only,
+     /// UInt64.MaxValue if not mapped.

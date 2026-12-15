@@ -1,0 +1,146 @@
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackK/work3/Lower.fs	2026-12-15 00:28:30.613147332 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackK/work4/Lower.fs	2026-12-15 00:33:49.766775896 -0800
+@@ -36,6 +36,17 @@
+ let rec stripAbbr (ty: FSharpType) : FSharpType =
+     if ty.IsAbbreviation then stripAbbr ty.AbbreviatedType else ty
+ 
++/// Type names defined by more than one entity in the compilation (filled by
++/// setTopLevelDecls). Multi-file builds share one flat scope and layouts
++/// are keyed by name, so these get "<Name>@<Full.Path>" (see typeKey).
++let private dupTypeNames = System.Collections.Generic.HashSet<string>()
++
++/// The name a type is known by in the IR (layouts, struct layouts, TNamed).
++let typeKey (e: FSharpEntity) : string =
++    if dupTypeNames.Contains e.DisplayName then
++        e.DisplayName + "@" + (match e.TryGetFullName() with Some n -> n | None -> e.DisplayName)
++    else e.DisplayName
++
+ let rec lowerType (t: FSharpType) : Ty =
+     let t = stripAbbr t
+     if t.IsFunctionType then
+@@ -66,7 +77,7 @@
+         | "Microsoft.FSharp.Core.Unit" -> TUnit
+         | "System.Char" -> TChar
+         | "System.Object" -> TObject
+-        | _ -> TNamed(td.DisplayName)
++        | _ -> TNamed(typeKey td)
+     elif t.IsGenericParameter then
+         TGeneric(t.GenericParameter.Name)
+     else
+@@ -104,7 +115,7 @@
+ 
+ let private getTypeName (t: FSharpType) =
+     let t = stripAbbr t
+-    if t.HasTypeDefinition then t.TypeDefinition.DisplayName
++    if t.HasTypeDefinition then typeKey t.TypeDefinition
+     else t.Format(FSharpDisplayContext.Empty)
+ 
+ let private getFullTypeName (t: FSharpType) =
+@@ -130,38 +141,28 @@
+     v.IsModuleValueOrMember && not v.IsMember
+     && (match v.DeclaringEntity with Some e -> e.IsFSharpModule | None -> false)
+ 
+-/// Types are still keyed by their bare name (record/union layouts, struct
+-/// layouts, union tags), and multi-file builds share one flat scope, so two
+-/// modules defining `type Cfg` would silently share one layout. Refuse that
+-/// at compile time, naming both definitions.
+-let private checkDuplicateTypeNames (decls: FSharpImplementationFileDeclaration list) =
+-    let seen = Dictionary<string, string * string>()
+-    let errors = ResizeArray<string>()
+-    let site (e: FSharpEntity) =
+-        try
+-            let r = e.DeclarationLocation
+-            sprintf "%s(%d)" r.FileName r.StartLine
+-        with _ -> "?"
++/// Record type names defined by more than one entity (types are keyed by
++/// name in the IR; the duplicates get "<Name>@<Full.Path>" via typeKey).
++let private collectDuplicateTypeNames (decls: FSharpImplementationFileDeclaration list) =
++    dupTypeNames.Clear()
++    let seen = Dictionary<string, string>()
+     let rec walk (ds: FSharpImplementationFileDeclaration list) =
+         for d in ds do
+             match d with
+             | FSharpImplementationFileDeclaration.Entity(e, sub) ->
+-                if not e.IsFSharpModule && not e.IsFSharpAbbreviation && not e.IsInterface then
++                if not e.IsFSharpModule then
+                     let key = e.DisplayName
+                     let full = (match e.TryGetFullName() with Some n -> n | None -> e.DisplayName)
+                     match seen.TryGetValue key with
+-                    | true, (otherFull, otherSite) when otherFull <> full ->
+-                        errors.Add(sprintf "%s: error DUPTYPE: type '%s' (%s) is also defined at %s (%s); fsc keys types by bare name across all files, so rename one"
+-                                       (site e) key full otherSite otherFull)
++                    | true, other when other <> full ->
++                        dupTypeNames.Add key |> ignore
++                        if System.Environment.GetEnvironmentVariable("FSC_NAMESTATS") = "1" then
++                            eprintfn "[names] type %s defined as: %s, %s" key other full
+                     | true, _ -> ()
+-                    | _ -> seen.[key] <- (full, site e)
++                    | _ -> seen.[key] <- full
+                 walk sub
+             | _ -> ()
+     walk decls
+-    if errors.Count > 0 then
+-        for m in errors do eprintfn "%s" m
+-        eprintfn "Compilation failed: %d duplicate type name(s)" errors.Count
+-        exit 1
+ 
+ /// Record which module-level names are defined in more than one module.
+ let setTopLevelDecls (decls: FSharpImplementationFileDeclaration list) =
+@@ -178,7 +179,7 @@
+                 owners.[n] <- Set.add owner cur
+             | _ -> ()
+     walk decls
+-    checkDuplicateTypeNames decls
++    collectDuplicateTypeNames decls
+     for kv in owners do
+         if kv.Value.Count > 1 then
+             dupTopNames.Add(kv.Key) |> ignore
+@@ -1950,7 +1951,7 @@
+                           IsMutable = false }) |> Seq.toList
+                 (uc.Name, fields)) |> Seq.toList
+         let extraDecls = userDecls |> List.collect (lowerDeclaration gen)
+-        TypeDecl(entity.DisplayName, UnionDef cases) :: extraDecls
++        TypeDecl(typeKey entity, UnionDef cases) :: extraDecls
+ 
+     elif entity.IsFSharpRecord && entity.IsValueType then
+         // Struct record: compute sequential layout with natural alignment + bitfield packing
+@@ -1982,9 +1983,9 @@
+                     let info = { Name = f.Name; Offset = aligned; Width = w; BitOffset = 0; BitWidth = 0 }
+                     (acc @ [info], aligned + w, 0)
+             ) ([], 0, 0) |> fun (fields, _, _) -> fields
+-        structLayouts.[entity.DisplayName] <- structFields |> List.map (fun f -> f.Name, f) |> Map.ofList
++        structLayouts.[typeKey entity] <- structFields |> List.map (fun f -> f.Name, f) |> Map.ofList
+         let extraDecls = userDecls |> List.collect (lowerDeclaration gen)
+-        TypeDecl(entity.DisplayName, StructDef structFields) :: extraDecls
++        TypeDecl(typeKey entity, StructDef structFields) :: extraDecls
+ 
+     elif entity.IsFSharpRecord then
+         let fields =
+@@ -1993,7 +1994,7 @@
+                   Ty = lowerType f.FieldType
+                   IsMutable = f.IsMutable }) |> Seq.toList
+         let extraDecls = userDecls |> List.collect (lowerDeclaration gen)
+-        TypeDecl(entity.DisplayName, RecordDef fields) :: extraDecls
++        TypeDecl(typeKey entity, RecordDef fields) :: extraDecls
+ 
+     elif entity.IsEnum then
+         let cases =
+@@ -2009,15 +2010,15 @@
+                     | _ -> 0L
+                 (f.Name, value))
+             |> Seq.toList
+-        [TypeDecl(entity.DisplayName, EnumDef cases)]
++        [TypeDecl(typeKey entity, EnumDef cases)]
+ 
+     elif entity.IsFSharpAbbreviation then
+         let target = lowerType entity.AbbreviatedType
+-        [TypeDecl(entity.DisplayName, AbbrevDef target)]
++        [TypeDecl(typeKey entity, AbbrevDef target)]
+ 
+     elif entity.IsClass || entity.IsValueType then
+         let members = subDecls |> List.collect (lowerMemberDecl gen)
+-        [TypeDecl(entity.DisplayName, ClassDef members)]
++        [TypeDecl(typeKey entity, ClassDef members)]
+ 
+     else
+         let decls = subDecls |> List.collect (lowerDeclaration gen)

@@ -1,0 +1,25 @@
+[REC] boot cap=10 enc=11 rec=12
+[CAPSTUB] up
+[ENC] service up (backends: sw)
+[REC] file ino=3
+[ENC] open 320x240 qp=26 backend=sw
+[REC] started rc=0
+[REC] F 0 pts=0 len=14775 type=1 mbs=300/0/0
+[REC] F 1 pts=100000 len=3373 type=2 mbs=1/193/106
+[REC] F 2 pts=200000 len=3245 type=2 mbs=0/176/124
+[REC] F 3 pts=300000 len=3114 type=2 mbs=0/82/218
+[REC] F 4 pts=400000 len=3265 type=2 mbs=0/88/212
+[REC] F 5 pts=12800000 len=8672 type=2 mbs=102/75/123
+[REC] F 6 pts=19500000 len=4388 type=2 mbs=36/125/139
+[REC] F 7 pts=25900000 len=11887 type=2 mbs=83/118/99
+[REC] F 8 pts=32600000 len=7081 type=2 mbs=114/117/69
+[REC] F 9 pts=44100000 len=5325 type=2 mbs=50/147/103
+.[REC] F 10 pts=44200000 len=3244 type=2 mbs=0/152/148
+[REC] F 11 pts=44300000 len=3225 type=2 mbs=3/106/191
+[REC] F 12 pts=44400000 len=3106 type=2 mbs=0/76/224
+[REC] F 13 pts=66700000 len=5873 type=2 mbs=14/55/231
+[REC] F 14 pts=73200000 len=5287 type=2 mbs=29/61/210
+[REC] F 15 pts=78600000 len=6598 type=2 mbs=65/69/166
+[REC] F 16 pts=84100000 len=5245 type=2 mbs=43/85/172
+[ENC] close frames=17 bytes=97703
+[REC] DONE rc=0 frames=17 idr=1 bytes=97703 dropped=901 backend=sw mp4=98490 file=screen.h264

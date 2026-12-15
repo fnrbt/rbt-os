@@ -1,0 +1,8 @@
+Drafts only, NOT built and NOT tested: the host generator sources with ids 9-12 added on top of the overlay's id 8.
+- 9 nv12_half: 2:1 box downscale NV12->NV12, for E's half-resolution recording.
+- 10 rrect_mask: R8 rounded-rect coverage, 16x16 exact samples, for J's decorations.
+- 11 blur_h_r8 and 12 blur_v_r8: separable R8 blur, squared-tent weights, edge clamp; table in S2; for J's shadow.
+The ABI for each is in the header lines in Program.fs. Missing:
+- getting it to compile and pass the emulator (Load4 on BTI 2 for weights, SIMD8 fallback if it spills);
+- the fsc CPU references in os/gk_ref.fs (gkrNv12Half, gkrRrect, gkrBlurTable, gkrBlur) and self-test cases in os/gk_test.fs.
+J agreed to the ABI. E only wants nv12_half (low priority).

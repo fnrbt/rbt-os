@@ -1,0 +1,9 @@
+# quick deqp smoke set: clears, basic draw, depth/stencil, textures, blending
+dEQP-GLES2.info.*
+dEQP-GLES2.functional.prerequisite.*
+dEQP-GLES2.functional.color_clear.*
+dEQP-GLES2.functional.depth_stencil_clear.*
+dEQP-GLES2.functional.fragment_ops.depth.*
+dEQP-GLES2.functional.fragment_ops.stencil.*
+dEQP-GLES2.functional.texture.format.*
+dEQP-GLES2.functional.shaders.operator.angle_and_trigonometry.*

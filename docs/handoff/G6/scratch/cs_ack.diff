@@ -1,0 +1,35 @@
+--- /home/dave/Dev/fsc/fakegpu/Core/Cs.fs	2026-12-15 03:12:35.713154833 -0800
++++ ov/fakegpu/Core/Cs.fs	2026-12-15 03:18:59.791296951 -0800
+@@ -153,6 +153,9 @@
+ type Eng(def: EngineDef, idx: int) =
+     member _.Def = def
+     member _.Idx = idx
++    /// Command set of the engine's GT: Gen12 (gen120.xml) or, on Xe-HP
++    /// (DG2, graphics 12.55), gen125.xml (CmdTableXeHp).
++    member val XeHp = false with get, set
+     // --- execlists ---
+     /// Current element list (ELSP port descriptors) and the running port.
+     member val Ports : uint64[] = [| 0UL; 0UL |] with get, set
+@@ -361,7 +364,7 @@
+     | 3u ->
+         let mutable r = struct (0, null)
+         let mutable i = 0
+-        let t = CmdTable.cmd3d
++        let t = if e.XeHp then CmdTableXeHp.cmd3d else CmdTable.cmd3d
+         while i < t.Length do
+             let struct (mask, value, lmask, bias, engs, name) = t.[i]
+             if dw0 &&& mask = value && engs &&& e.Def.CmdFlag <> 0 then
+@@ -745,7 +748,12 @@
+                     | _ -> invalid dw0 "MI opcode"; Halt
+                 elif typ = 2u then
+                     let cmd = Array.sub c 0 len
+-                    match Blt.exec mem e.Space (g.U32 BCS_SWCTRL) cmd with
++                    let r =
++                        // XY_CTRL_SURF_COPY_BLT: Xe-HP flat CCS (DG2) only.
++                        if g.Desc.IsDgfx && (dw0 >>> 22) &&& 0x7Fu = 0x48u then
++                            Blt.ctrlSurfCopy mem e.Space ((uint64 (g.U32 0x4910) >>> 8) * 0x10000UL) cmd
++                        else Blt.exec mem e.Space (g.U32 BCS_SWCTRL) cmd
++                    match r with
+                     | Blt.Done ns -> e.Time <- e.Time + ns; Next
+                     | Blt.Unsupported what -> unsupported dw0 what; Halt
+                 else

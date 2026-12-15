@@ -1,0 +1,90 @@
+TRACK G6: DG2 (Arc A380, 8086:56A5, DG2-G11) as the second GPU. PHASE 1 SCOPE (2026-12-14)
+Source: upstream v7.0 i915, shallow sparse clone at trackG6/dl/linux. It is byte-identical to trackG1/ksrc and trackG3/ksrc. It also has drivers/gpu/drm/xe and drivers/misc/mei.
+Host: /lib/firmware/i915 has dg2_guc_70.bin, dg2_huc_gsc.bin and dg2_dmc_ver2_08.bin. Kernel config: mei-gsc and mei-pxp are =m. xe=m, but DG2 needs xe.force_probe.
+
+== 1. PCI identity and BARs ==
+- 8086:56A5, class 030000, rev 0x05 (G11 C0; G11 steppings are 0=B0, 4/5=C0). i915 dg2_info: graphics/media IP 12.55, is_dgfx, has_llc=0 (DGFX overrides XE_HP), has_snoop, has_64k_pages, flat_ccs, guc_deprivilege, heci_gscfi, heci_pxp, dma_mask 46.
+- The function is PCIe: PCIe cap, PM, MSI, and the REBAR ext cap on BAR2. Real cards sit behind an on-card switch (upstream 4fa1 / downstream 4fa4); the HDMI/DP audio function is separate. In QEMU: q35 + pcie-root-port (an optional ioh3420/x3130 switch pair for realism) + OVMF. Large 64-bit windows are mandatory.
+- BAR0: 64-bit, 16 MiB. i915 maps 4 MiB of MMIO (IS_DGFX), not 2 MiB. The GTT window [8M,16M) is backed by GSM in LMEM (GSMBASE). BAR2 (GEN12_LMEM_BAR): 64-bit prefetchable LMEM window. Small BAR = 256 MiB; REBAR supports 256M..8G.
+- No GMADR aperture: the GGTT is not CPU-mappable through a BAR, so GTT mmaps are off. Mapping goes through BAR2 only.
+- i915_resize_lmem_bar: if the current size is not roundup_pow2(lmem_size), i915 calls pci_resize_resource(BAR2) and logs "BAR2 resized to" or "Failed to resize" (info). If BAR2 < lmem it logs "Using a reduced BAR size" (info), and stolen-lmem gets io_size 0. Both paths are real and should be tested: rebar=on (large BAR) and rebar=off (small BAR, CPU-invisible LMEM, I915_BO_ALLOC_GPU_ONLY paths).
+- QEMU device work: BAR2 must be a RAM-backed MemoryRegion (sparse, MAP_NORESERVE/memfd) whose host pointer is shared with the model. This needs a new ABI entry in fsc_pci_model.h. REBAR also needs a BAR re-size on the REBAR_CTRL write (re-register the BAR, wmask). QEMU core has no generic support for this, so it is the main C risk (~250 lines of C + ABI).
+- DMA: the device already uses pci_dma_* for sysmem, so `-device intel-iommu` (IOMMU/DMA addressing) works without changes. The aperture fast path is not used on DG2.
+
+== 2. LMEM init and layout ==
+- uncore: GU_CNTL(0x101010).LMEM_INIT must be set by "firmware" (otherwise "LMEM not initialized by firmware", -ENODEV). Driver-FLR on unload (GU_CNTL.DRIVERFLR, GU_DEBUG.DRIVERFLR_STATUS) is only armed by the MTL GSC fw path, so it is not needed on DG2. A real FLR wipes LMEM.
+- pcode: intel_pcode_init (dgfx) waits for GEN6_PCODE_MAILBOX.READY == 0, then DG1_UNCORE_GET_INIT_STATUS -> COMPLETE within 10 s (otherwise a notice, then a 180 s wait).
+- region probe (intel_region_lmem.c, HAS_FLAT_CCS):
+  - lmem_total = (MCR XEHP_TILE0_ADDR_RANGE[15:0] >> 8) GiB
+  - usable = (MCR XEHP_FLAT_CCS_BASE_ADDR >> 8) * 64K. It must be < total; if it equals total, drm_err.
+  - region LMEM_0 = [0, usable), min page 64K
+- Layout, bottom to top (xe_vram.c documents it the same way): usable | flat CCS (~total/256) | DSM @DSMBASE | GSM 8M @GSMBASE | WOPCM (STOLEN_RESERVED).
+- stolen-local = [DSMBASE, total) aligned to 1M. init_reserved_stolen carves the reserved top out via GEN6_STOLEN_RESERVED.
+- GGTT PTEs carry GEN12_GGTT_PTE_LM (bit 1); PPGTT PTEs carry GEN12_PPGTT_PTE_LM (bit 11). The model must resolve every PTE to sysmem (DMA) or LMEM (local). Page tables themselves live in LMEM (alloc_pt_lmem).
+- Real A380 has 6 GiB (A310: 4). Proposal: --lmem-gb N (default 6) with sparse backing, so host RAM equals touched pages. gem_lmem_swapping touches the whole of LMEM, so IGT runs should use the A310 4G SKU or account B_VM_MEM. The exact DSMBASE/GSMBASE/CCS offsets need a real-HW reference; none is in hand, so they will be derived from i915 and xe constraints. Two oracles: i915, and xe with force_probe=56a5.
+
+== 3. Uncore / PCODE / MCR / misc ==
+- Forcewake: __dg2_fw_ranges + dg2_shadowed_regs (RENDER, GT, VDBOX0/2, VEBOX0/1 domains, ack registers). The XeHP rule keeps even VDBOX domains alive.
+- MCR: xehp steering (GEN8_MCR_SELECTOR semantics, multicast write / unicast read). Fuses: GT_GEOMETRY_DSS_ENABLE, GT_COMPUTE_DSS_ENABLE, EU enable, MIRROR_FUSE3 (mslice/L3 bank), for an 8-Xe-core G11 config. Workaround readback must hold on MCR registers; there are 25 DG2 WAs in intel_workarounds.c.
+- PCODE mailbox commands DG2 uses: the init status above, cdclk change + pipe-count notify (dg2_power_well_count), hwmon power-limit/energy registers (i915_hwmon, dgfx only), RC6/RPS through GuC SLPC.
+- Runtime PM: i915 disables D3cold on the root port. D3hot keeps LMEM.
+
+== 4. GT: CCS engines and flat CCS ==
+- Engines: RCS0 BCS0 VCS0 VCS2 VECS0 VECS1 CCS0-3. CCS engines are fused out by compute-DSS quadrant. i915 exposes only the first CCS and programs XEHP_CCS_MODE (fixed cslice load balancing) plus RCU_MODE FIXED_SLICE_CCS_MODE. New interrupt banks are needed for CCS, VECS1 and GSC.
+- PPGTT: 64K pages with compact page tables (PS64 PDE bit, 12.55 paths in gen8_ppgtt.c) and 2M pages. MOCS: dg2 table. PAT: TGL.
+- Migrate (intel_migrate.c, 14 12.55 branches): BCS0 with a window-mapped PPGTT whose PTEs are written with MI_STORE_DATA_IMM. Commands: XY_FAST_COPY_BLT and XY_FAST_COLOR_BLT (clear). Flat CCS adds XY_CTRL_SURF_COPY_BLT (CCS<->mem) and MI_FLUSH_DW with CCS flush. The IGT gem_ccs test adds XY_BLOCK_COPY_BLT with compression.
+- Flat-CCS model: 1 byte of CCS per 256 bytes of LMEM, stored at FLAT_CCS_BASE. Risk: IGT gem_ccs checks that compressed surfaces really produce CCS data, and the compression encoding is not public. The plan is honest "uncompressed" CCS state first, then a decision on what is defensible.
+
+== 5. GuC / HuC / GSC / DMC ==
+- GuC is mandatory: the default enable_guc is LOAD_HUC|SUBMISSION. If GuC fails, "GuC is uninitialized" and the GT is wedged. G3's HLE (Guc.fs: DMA load, CT, submission, SLPC) carries over. DG2 deltas: dg2_guc_70 binary (CSS checks), ADS with the DG2 engine set (CCS, VECS1), deprivilege (some regs are owned by GuC), and DG2 GuC-version-gated WAs.
+- HuC on DG2 is loaded and authenticated BY THE GSC (huc_gsc). The flow: i915 creates the auxiliary mei devices HECI1 @BAR0+0x373000 (PXP, 4M GSC LMEM area) and HECI2 @0x374000. mei-gsc binds, mei-pxp binds, and HuC auth is sent over PXP. i915 then polls the HuC status. Without the mei modules: huc_notice "timed out waiting for MEI GSC" after 10 s. To be faithful the model needs a HECI/MEI HLE: H_CSR/ME_CSR, circular buffers, HBM version, client enumeration and properties (PXP UUID), connect, the PXP43 HuC-auth reply, FWSTS registers, and the GSC irq through the GT OTHER class. The initrd needs mei, mei-gsc and mei_pxp.
+- No GSC firmware load by i915 on DG2: GSC fw comes from SPI. intel_gsc_fw.c is MTL only.
+- DMC: dg2_dmc_ver2_08 (main DMC; same mechanism as adlp_dmc).
+
+== 6. Display (display 13 "xe_hpd", same IP version as ADL-P) ==
+- Ports A, B, C, D_XELPD and TC1. All use Synopsys SNPS PHYs (intel_snps_phy.c, 2k lines): MPLLB state readback, PHY_MISC acks. There are no shared DPLLs and no combo/Dekel PHY, and TC1 is not Type-C mode.
+- PCH_DG2: south HPD (SDE/SHOTPLUG_CTL_DDI, SDE_TC_HOTPLUG_DG2), GMBUS pins dg2. Power wells: xehpd map.
+- cdclk: dg2 table + CDCLK_SQUASH_CTL + pcode pipe-count notifications. Bandwidth: constant 38 GB/s on G11, with no QGV/pcode query. DRAM detect is skipped.
+- VBT: no OpRegion. It is read from SPI flash through MMIO (PRIMARY_SPI_ADDRESS/TRIGGER, SPI_STATIC_REGIONS, OROM_OFFSET): an OPROM image with PCIR + VBT. Vbt.fs builds the VBT.
+- Framebuffers live in LMEM (64K GTT alignment). DG2 has no Y-tiling: scanout needs Tile4 (+X, linear). The CCS modifiers (4_TILED_DG2_RC/MC_CCS) need flat-CCS decompression on scan, which is deferred.
+
+== 7. IGT on DG2 ==
+Relocations are disallowed on 12.50+ (softpin/allocator only). There is no GTT mmap: mmap_offset FIXED only for LMEM objects. set_caching etc. differ.
+Region tests: i915_query (query-regions-*), gem_create (create-ext-placement-*, create-ext-cpu-access-* = small BAR), gem_lmem_swapping, gem_lmem_evict, gem_mmap_offset, gem_ccs, kms_* on LMEM fbs. All are already built in fakegpu/igt/out.
+
+== Sizes (rough) ==
+| piece | estimate |
+|---|---|
+| platform descriptor, options, PCI config, REBAR | 300 F# |
+| QEMU LMEM RAM BAR + rebar + ABI | 250 C |
+| q35 root-port harness variant | 200 sh |
+| LMEM / stolen / GGTT-in-LMEM, PTE LM resolution in Mem/Ggtt/Ppgtt | 500 |
+| uncore / fw / pcode / MCR / fuses / hwmon | 400 |
+| GT engines, CCS mode, irqs, 64K PT, MOCS, migrate blits + flat CCS | 800 (with G3) |
+| GuC DG2 deltas + GSC MEI HLE + HuC via GSC | 700 |
+| display: SNPS PHY, PCH_DG2, xehpd wells, cdclk squash, SPI VBT, Tile4, LMEM scanout | 900 |
+| total | ~3.5-4k F# + ~250 C + ~300 sh |
+
+== Sharing with the ADL model ==
+- Options.Platform gains "dg2". A PlatformDesc record (isDgfx, ids, IP versions, engine mask, fuses, mmio size, lmem layout) is computed once. Existing ADL code reads only fields whose ADL values equal today's constants.
+- DG2-only behaviour goes in new files: Platform.fs, Lmem.fs, Dg2Uncore.fs, Mcr.fs, Gsc.fs (MEI), SnpsPhy.fs, SpiRom.fs, FlatCcs.fs. They are reached through additive hooks: an MMIO range-handler registration, and a memory-target resolver in Mem (Sys|Local).
+- Edits to shared files stay small and gated by `if desc.IsDgfx`. The ADL paths are unchanged by construction, and check_all keeps guarding them. DG2 gate items (linux-dg2-q35, ...) are added as claimed tests.
+
+== Checkpoints ==
+(a) i915 probes on q35 behind a root port: uncore/pcode/LMEM_INIT, LMEM_0 + stolen-local regions, GGTT in LMEM, GuC loaded + submission, display disabled (i915.disable_display=1 first). Both BAR modes (rebar, small). xe.force_probe probe as the second oracle. Strict dmesg verdict.
+(b) Display modeset: SNPS PHY, cdclk, SPI VBT, LMEM fb scanout matches the golden image (Tile4/linear).
+(c) GEM on LMEM: create/placement, blitter migrate smem<->lmem, eviction, 64K PT, flat-CCS clear. IGT gem_exec_basic + gem_create + i915_query.
+(d) GuC/HuC/GSC: mei-gsc/mei-pxp bind, HuC authenticated via GSC, no huc notices. GuC SLPC/RC6 on DG2.
+(e) IGT gem_lmem_swapping / gem_lmem_evict / gem_create regions / gem_mmap_offset, small BAR included. gem_ccs as a stretch (encoding risk).
+
+== Coordination needs ==
+B: platform descriptor + MMIO range-handler hook; Mem target resolver; ABI for a RAM-backed BAR + resize; 4 MiB MMIO; q35 root-port launcher variant.
+G3: Ggtt/Ppgtt LM bit + 64K compact PT; engine set from the descriptor (CCS, VECS1); migrate blits; GuC ADS for the DG2 engine set; GuC binary version table.
+G1/G2: display variant hooks (PHY family, PCH type, power-well map, cdclk table), pcode mailbox sharing.
+
+== B's reply (agreed) ==
+- PlatformDesc: derive g.Adlp from it. Add explicit fields DisplayVer, HasTypeC, HasPch, CombosPhys. Do not reuse Adlp for DG2.
+- Mmio: a registration list of (owns, read, write), consulted before the existing chain only when isDgfx. The ADL order stays byte-identical. Keep the edit small (G3 reordered Gt/Display).
+- Mem.resolve g pte -> Sys phys | Local lmemOff, plus Mem.readTarget. Ggtt, Dpt (B, wave 1) and Ppgtt (G3) call it. Today ggttWrite drops LM PTEs.
+- Owners: QEMU device = Q; C ABI (Native/Exports.fs, fakegpu_model.h) = N (and G1); q35 root-port launcher = R (b service) or harness/multi.
+- In-flight shared files: State.fs, Options.fs, Mmio.fs, IntelModel.fs, Ggtt.fs, Lint.fs. Base the overlay on the wave-1 baseline (w checkout / w rebase).

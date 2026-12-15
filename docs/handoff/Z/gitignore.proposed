@@ -1,0 +1,60 @@
+# ---- .NET build output (any depth) --------------------------------------
+bin/
+obj/
+*.swp
+*.swo
+
+# ---- Python ---------------------------------------------------------------
+__pycache__/
+*.pyc
+
+# ---- Caches, build store, wave state (track R's b/w) -----------------------
+/.cache/
+
+# ---- Run directories / logs (harness output) -------------------------------
+runs/
+*.log
+!fakegpu/harness/reference/*.log
+
+# ---- Disk images, VM state, firmware stores -------------------------------
+*.img
+*.qcow2
+*.raw
+*.vhd
+*.iso
+os/esp/EFI/
+os/esp/NvVars
+NvVars
+
+# ---- fakegpu generated trees ----------------------------------------------
+# QEMU: pristine release tarball, extracted+patched source, build, installs
+fakegpu/qemu/dl/
+fakegpu/qemu/src/
+fakegpu/qemu/build/
+fakegpu/qemu/prefixes/
+fakegpu/qemu/prefix
+fakegpu/qemu/.prefix-new-*
+# libvfio-user build products (fakegpu/native/build.sh)
+fakegpu/native/src/
+fakegpu/native/meson/
+fakegpu/native/deps/
+fakegpu/native/build/
+fakegpu/native/prefix/
+# IGT build (fakegpu/igt/build.sh WORK OUT): binaries + shared-lib closure
+fakegpu/igt/out/
+fakegpu/igt/work/
+# NativeAOT outputs
+**/Native*/out/
+**/Native*/publish/
+fakegpu/Native/test/host_test
+fakegpu/Native/test/*.o
+
+# ---- other generated ------------------------------------------------------
+fakehid/dl/
+fakehid/tools/
+fakehid/osdev/gen/
+user/hello.elf
+
+# ---- large reference captures, kept out of git pending a decision ----------
+fakegpu/harness/reference/linux_i915.jsonl
+fakegpu/harness/reference/dma/*.bin

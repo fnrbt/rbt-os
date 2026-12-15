@@ -1,0 +1,16 @@
+G6 DG2 overlay. This directory holds only the files that differ from the shared tree. Paths are repo-relative.
+
+Baseline: bb5b678924e39d87, plus Z's Tests.fs testStolenSeed path fix (89dcf4b), which I ported in.
+New files: fakegpu/Core/Dg2.fs, fakegpu/Core/Dg2Display.fs, fakegpu/Core/CmdTableXeHp.fs.
+
+Builds: yes. b coretests and b so both built on bb5b678.
+
+Tested:
+- Core tests: 771/0, before the last edit.
+- Linux strict probe: PASS for --dg2-sku g12 with --ext-sink hdmi:1920x1080 (run a15, HWLINT 0), before the last edit.
+
+Last edit, built but not run (the core tests were killed at wind-down):
+- Dg2Display.pipeClocked now re-bases T0 when the clock comes on.
+- Tests.fs has a new test for it, "dg2: no vblank burst at clock-on".
+
+See ../../G6.md.

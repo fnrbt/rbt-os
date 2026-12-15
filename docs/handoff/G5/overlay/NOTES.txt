@@ -1,0 +1,20 @@
+G5 overlay: Gen12 render follow-up set (not submitted).
+Paths are repo-relative. Apply on top of the shared tree that contains wave 1215-014613
+(G3/1215-011004 + G5/1215-011537 landed). Equivalent unified diff: ../render_set.patch
+(diff -ruN against shared c4a08e3 copies of Render.fs / RenderSampler.fs / FakeGpu.Core.fsproj; the rest are new files).
+
+State:
+- Core changes (RenderCcs.fs new, Render.fs, RenderSampler.fs, fsproj) COMPILED with coretests
+  (b path coretests, key 8379d4e2..., on the pre-c4a08e3 baseline). The lint hook-up
+  (gt_unimplemented_state in Render.fs) was added after that build and has NOT been compiled.
+  The rebuild on the new baseline was queued and then killed at wind-down.
+- NOT VM-tested: the CCS model, the gap lint, RT-LOD fix. RT-LOD fix + BT-pool fix were tested
+  earlier in the debug tree: Mesa iris 17/17 scenes PASS (runs multi-1215-011924-939640 16/17 +
+  multi-1215-015601-990816 tex-mip/linear/clear PASS after the fix), strict verdict PASS, HWLINT 0.
+  With CCS now modelled the iris scenes MUST be re-run (iris uses CCS_E on nearly every RT).
+- multi/mesa hook: tested (above). multi/deqp hook: runs, but every case fails with
+  "surfaceless couldn't find any config" (see ../../G5.md open bugs). guest.sh now dumps an
+  EGL_LOG_LEVEL=debug probe when the renderer is not Intel - untested.
+- harness/linux_verdict_allow_hang_test.sh: in-repo version of G5's verdict claim (the landed
+  claim used a scratchpad script, so it cannot be kept as keep:G5:n). Passes against the
+  landed linux_verdict.py when run by hand earlier.

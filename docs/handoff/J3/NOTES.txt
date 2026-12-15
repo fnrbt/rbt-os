@@ -1,0 +1,25 @@
+J3 NOTES (persist across context loss)
+- tree: trackJ3/tree = shadow of repo + pending sets G3 J K L M V (tools/mktree.py TREE TRACKS...), overlay = trackJ3/overlay copied on top
+- model GT: G3 tree trackG3/tree/fakegpu/Core (Cs/Execlists/Gt/Guc/Blt/Ppgtt/Compute). G3 answers saved in G3ANSWERS.txt
+- kernel src: trackG1/ksrc/linux/drivers/gpu/drm/i915 ; G3 kernels .bin: trackG3/kernels
+- J's display ISR: gpu_intel.fs intelEmitIsrBody/Tail, vector 53, intelIrqStub page; WaitFlag pattern in net.fs msixIsrSetup
+- i915 gt src: trackG3/ksrc (flat), guc: trackG3/ksrc_guc
+- G3 fault regs (G3 tree, wave2): 0xCEC4 valid b0, type 2:1, engine id 16:12 (class<<3|inst, bcs0=24); DATA0 0xCEB8 = VA 43:12; DATA1 0xCEBC VA47:44 b3:0, b4 GGTT. clear: rmw bit0 cleared. no irq. bad BB_START -> NOOPs -> treat as hang
+- J hooks coming (J next set): gpuDoSync, intelDrawGgtt, intelGgttTopReserve(256M top mine), intelIsrEmitExtra/intelRebuildIsr (rax/rcx/rdx saved, rcx=BAR0), gpuKick(); PRESENT sid buf stride fence(off16); rebind gpuDoFillRect/gpuDoBlit
+- M: bufMetaGet/Set wave2 (not needed: own BO table). max buf 2MiB.
+- Files: overlay/os/gpu_bo.fs gt_intel.fs (+gt_client/gt_test). DESIGN_BO.txt sent to main.
+- G4 GKP v1: spec /home/dave/Dev/gpu/docs/gkp.md; outputs /home/dave/Dev/gpu/tests/intel/gkp/ (GkpSamples.fs int64[] dwords, gkp_format.fs). patch IDD dw0 KSP, dw4 BT ptr. samples fill/vadd/saxpy i32 SIMD16 64x1x1 4thr/group 4 groups 256 elems
+- J's hooks set: mutable gpuFenceSignaled (bind to fun f -> gpuFenceDone f in gtStart once J lands), intelIsrEmitExtra (build-time emitter, rcx=BAR0, rax/rcx/rdx saved) + intelRebuildIsr() 1/0, gpuWakeFlagAddr(), gpuProcPid, intelGgttTopReserve/intelGgttLimit(), intelDrawGgtt(). submit --after J.
+- G6 (a62a7eddb21bd2661) DG2 facts:
+  - LMEM layout [0,ccs) usable | flat-CCS (total/256) | GSM 8M GGTT | DSM 24M (top 4M reserved).
+  - Size: MCR 0x4900 bits 15:8 = GiB. Usable end: 0x4910 (v>>8)*64K. DSMBASE 0x1080C0, GSMBASE 0x108100.
+  - GU_CNTL 0x101010 bit7 = LMEM_INIT; pcode mbox 0x138124 must be idle and cmd 0x7E must return 1.
+  - BAR2 small 256M; REBAR ext cap 0x420.
+  - GGTT PTE LM = bit 1 (via BAR0+8M). PPGTT leaf LM = bit 11; PDE bit 6 = 64K PT (32 entries); paging structures live in LMEM.
+  - No LLC. An FLR (GU_CNTL bit31) wipes LMEM. GuC is mandatory (fw/log/CT in LMEM via GGTT LM PTEs).
+- J B set: intelIsrExtraAddr/Len (bytes in pageAlloc page, set before gpuStart; GPU proc bind builds stub). Don't bind gpuFenceSignaled. Switch ISR to bytes once B lands.
+- GuC backend (started 12-15): fw linux-firmware tag 20250109 in trackJ3/dl-fw-032537 (adlp_guc_70 adcc8910.., tgl_huc dbb1316b.., dg2_guc_70 0cb73995..). V (aee3a66f63503daa4) builds fwsvc {name}->granted buf from ESP:/firmware/<path>; interim fw_cfg path local only, never submit. multi.sh dev_os_esp hook + tools/fw/fetch.sh OK in my set.
+- G3 (a7f563958bfd3fdc9) GuC model answers: ADS addr only (contents unchecked); CONTEXT_RESET 0x1008 on CS error/preempt timeout (authoritative: ban, disable, dereg); plain PPGTT faults don't hang -> keep RING_FAULT_REG; G2H irq GT_INTR_DW0 b25 via 0x190038/0x1900E8 hi16, identity OTHER(4) inst0 bit15; HuC optional (DMA then 0x4000); unknown actions -> HWLINT.
+- GuC GGTT objects must be in [WOPCM top, 0xFEE00000).
+- E (a9e35225baa8b2237), M (ab4c5816c59103eda), K (a15db7bd048501e49), G6 (a62a7eddb21bd2661), J (aafb588f0f6a59392), J2 (af41bfe28d0b91a98), G4 (a89e7d02dfb5c4940)
+- Queue: ISR switch (after B) -> J3d (after M3) -> DG2 D1 ; GuC now (not blocked).

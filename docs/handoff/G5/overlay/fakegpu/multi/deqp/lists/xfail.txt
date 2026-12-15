@@ -1,0 +1,5 @@
+# deqp cases expected to fail on the fakegpu model, one glob per line, each
+# with the reason.  Real ADL + iris passes every dEQP-GLES2/GLES3 mustpass case
+# (Mesa CI src/intel/ci has no iris-adl-fails.txt; iris-adl-skips/flakes list
+# only GLES31/KHR cases), so every entry here is a model gap from
+# fakegpu/RENDER_GAPS.md, never an "iris bug".

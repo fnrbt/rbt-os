@@ -1,0 +1,295 @@
+--- a/os/ahci.fs
++++ b/os/ahci.fs
+@@ -28,6 +28,11 @@
+ let AH_FUNC = 56
+ let AH_RING = 64
+ let AH_IDX = 72
++let AH_LOST = 80       // lost interrupts detected by the watchdog
++let AH_WDPEND = 88     // watchdog: completion visible at the previous tick
++let AH_WDIRQ = 96      // watchdog: irq count at that tick
++let AH_FAULT = 104     // test knob: drop one interrupt (fw_cfg opt/fsc/stor_fault)
++let AH_IRQS = 112      // interrupt wakes seen
+ let AH_PORTS = 256
+ 
+ // Port state page (i64)
+@@ -464,27 +469,104 @@
+         if m <= 0 then go <- 0
+         else ahciAccept h m
+ 
++// Start queued commands on idle ports without retiring any (new-request
++// wakes in interrupt mode). Returns number of busy ports.
++let ahciStartPass (h: int) =
++    let mutable busy = 0
++    let mutable p = 0
++    while p < 32 do
++        let ps = ahGet h (AH_PORTS + p * 8)
++        if ps <> 0 then
++            ahciStartNext ps
++            if ahGet ps AP_INFL <> 0 then busy <- busy + 1
++        p <- p + 1
++    busy
++
++// Some port's in-flight command has finished (or failed) but is not retired
++let ahciWorkVisible (h: int) =
++    let mutable v = 0
++    let mutable p = 0
++    while p < 32 do
++        let ps = ahGet h (AH_PORTS + p * 8)
++        if ps <> 0 && ahGet ps AP_INFL <> 0 && ahciPoll ps <> -2 then v <- 1
++        p <- p + 1
++    v
++
++// Lost-interrupt watchdog tick (see nvmeWdTick). 1 = caller must retire.
++let ahciWdTick (h: int) (vec: int) =
++    let irq = bdevIrqCount vec
++    if ahciWorkVisible h = 0 then
++        ahSet h AH_WDPEND 0
++        0
++    elif ahGet h AH_WDPEND = 1 && ahGet h AH_WDIRQ = irq then
++        ahSet h AH_WDPEND 0
++        ahSet h AH_LOST (ahGet h AH_LOST + 1)
++        ahciLog h "warn: lost interrupt, completions found by watchdog lost="
++        putd (ahGet h AH_LOST)
++        nl ()
++        1
++    else
++        ahSet h AH_WDPEND 1
++        ahSet h AH_WDIRQ irq
++        0
++
++// Interrupt wake: 1 = retire. The fault knob ignores the 20th one.
++let ahciIrqWake (h: int) =
++    ahSet h AH_IRQS (ahGet h AH_IRQS + 1)
++    ahSet h AH_WDPEND 0
++    if ahGet h AH_FAULT = 1 && ahGet h AH_IRQS = 20 then
++        ahSet h AH_FAULT 2
++        ahciLog h "fault knob: dropping one interrupt\n"
++        0
++    else 1
++
++// Retire + start. Single-message MSI: a port completing while another
++// port's PxIS/IS bit is still set may not raise a new message; the acks
++// happen inside the pass, so a second pass re-reads PxCI/PxIS after them.
++let ahciRetire (h: int) =
++    let _ = ahciPass h
++    ahciPass h
++
+ let ahciServe (h: int) =
+     let ring = ahGet h AH_RING
+     let vec = ahGet h AH_VEC
+     let flag = if vec <> 0 then bdevIrqFlag vec else pageAlloc ()
+-    let pollUs = if vec <> 0 then 10000 else 50
++    ahSet h AH_FAULT (if vec <> 0 && fwcfgFind "opt/fsc/stor_fault" <> 0 then 1 else 0)
++    // Interrupt mode: only the interrupt path retires (new requests just
++    // start), and a 100 ms deadline runs the lost-interrupt watchdog.
++    // Polling mode: retire every 50 us.
++    let pollUs = if vec <> 0 then 100000 else 50
++    let tick = pollUs * bdevTscPerUs ()
++    let mutable nextTick = cpuRdtsc () + tick
++    let mutable wake = 1
+     ahciLog h "driver running, irq vector="
+     putd vec
+     nl ()
+     while 1 = 1 do
+         ahciDrain h
+-        // Single-message MSI: a port completing while another port's PxIS/IS
+-        // bit is still set may not raise a new message. Acks happen inside the
+-        // pass, so a second pass re-reads PxCI/PxIS on every port after them.
+-        let _ = ahciPass h
+-        let busy = ahciPass h
++        let busy = if vec = 0 || wake = 1 then ahciRetire h else ahciStartPass h
++        wake <- 0
+         if busy > 0 then
+-            let r = bdevSyncFor (Choose(Wrap(Recv ring, fun x -> x), Wrap(WaitFlag flag, fun _ -> 0))) (pollUs * bdevTscPerUs ())
++            let left = nextTick - cpuRdtsc ()
++            let tmo = if left < 1 then 1 else left
++            let r = bdevSyncFor (Choose(Wrap(Recv ring, fun x -> x), Wrap(WaitFlag flag, fun _ -> 0))) tmo
+             if r > 0 then ahciAccept h r
++            elif r = 0 then wake <- ahciIrqWake h
++            if cpuRdtsc () >= nextTick then
++                nextTick <- cpuRdtsc () + tick
++                if vec <> 0 && wake = 0 then wake <- ahciWdTick h vec
+         else
+             let r = sync (Recv ring) 0
+             if r > 0 then ahciAccept h r
++
++// Lost interrupts detected over all HBAs
++let ahciLostTotal () =
++    let mutable n = 0
++    let mutable i = 0
++    while i < ahciCount do
++        n <- n + ahGet ahciHbas.[i] AH_LOST
++        i <- i + 1
++    n
+ 
+ let ahciStartDrivers () =
+     let mutable i = 0
+--- a/os/bdev.fs
++++ b/os/bdev.fs
+@@ -244,8 +244,13 @@
+         ptrWrite64 (p + REQ_BUF) 0
+         bufRelease buf
+     ptrWrite64 (p + REQ_STATUS) status
+-    let _ = ringTryWriteWake (ptrRead64 (p + REQ_REPLY)) m
+-    ()
++    // The client may have exited with the request in flight: its reply ring
++    // can be freed or reused, so only reply to a live owner, else free it.
++    let reply = ptrRead64 (p + REQ_REPLY)
++    if ringOwnerAlive reply = 1 then
++        let _ = ringTryWriteWake reply m
++        ()
++    else msgRelease m
+ 
+ // ----------------------------------------------------------------------------
+ // Partition table: GPT, MBR, raw
+--- a/os/nvme.fs
++++ b/os/nvme.fs
+@@ -50,6 +50,11 @@
+ let NC_POLLS = 232
+ let NC_TIMEOUTS = 240
+ let NC_NSCOUNT = 248
++let NC_LOST = 256      // lost interrupts detected by the watchdog
++let NC_WDPEND = 264    // watchdog: completion visible at the previous tick
++let NC_WDIRQ = 272     // watchdog: irq count at that tick
++let NC_FAULT = 280     // test knob: drop one interrupt (fw_cfg opt/fsc/stor_fault)
++let NC_IRQS = 288      // interrupt wakes seen
+ 
+ let ncGet (c: int) (off: int) = ptrRead64 (c + off)
+ let ncSet (c: int) (off: int) (v: int) = ptrWrite64 (c + off) v
+@@ -570,35 +575,98 @@
+         if m <= 0 then go <- 0
+         else nvmeAccept c m
+ 
++// Reap until the CQ is empty. Edge-triggered MSI-X: an entry posted while
++// we reap (before the CQ head doorbell write) raises no new message, so the
++// phase bit is re-checked after every doorbell write.
++let nvmeReapAll (c: int) =
++    let mutable more = nvmeReap c
++    while more > 0 do
++        more <- nvmeReap c
++
++// A completion is visible at the CQ head (phase bit matches)
++let nvmeCqVisible (c: int) =
++    let cqe = ncGet c NC_IOCQ + ncGet c NC_IOCQH * 16
++    if ((ptrRead32 (cqe + 12) >>> 16) &&& 1) = ncGet c NC_IOCQP then 1 else 0
++
++// Lost-interrupt watchdog tick (interrupt mode only; runs on the sync
++// timeout). A completion visible on two ticks in a row with no interrupt
++// in between was lost: count it, warn, and have the caller reap it.
++// Returns 1 when the caller must reap.
++let nvmeWdTick (c: int) (vec: int) =
++    let irq = bdevIrqCount vec
++    if nvmeCqVisible c = 0 then
++        ncSet c NC_WDPEND 0
++        0
++    elif ncGet c NC_WDPEND = 1 && ncGet c NC_WDIRQ = irq then
++        ncSet c NC_WDPEND 0
++        ncSet c NC_LOST (ncGet c NC_LOST + 1)
++        nvmeLog c "warn: lost interrupt, completions found by watchdog lost="
++        putd (ncGet c NC_LOST)
++        nl ()
++        1
++    else
++        ncSet c NC_WDPEND 1
++        ncSet c NC_WDIRQ irq
++        0
++
++// Interrupt wake: 1 = reap. The fault knob ignores the 20th one, as if
++// the MSI-X message had been lost (the watchdog must catch it).
++let nvmeIrqWake (c: int) =
++    ncSet c NC_IRQS (ncGet c NC_IRQS + 1)
++    ncSet c NC_WDPEND 0
++    if ncGet c NC_FAULT = 1 && ncGet c NC_IRQS = 20 then
++        ncSet c NC_FAULT 2
++        nvmeLog c "fault knob: dropping one interrupt\n"
++        0
++    else 1
++
+ let nvmeServe (c: int) =
+     let ring = ncGet c NC_RING
+     let vec = ncGet c NC_VEC
+     let flag = if vec <> 0 then bdevIrqFlag vec else pageAlloc ()
+-    // With MSI-X, wake on interrupt (poll every 10 ms as safety net);
+-    // without, poll every 50 us while commands are in flight.
+-    let pollUs = if vec <> 0 then 10000 else 50
++    ncSet c NC_FAULT (if vec <> 0 && fwcfgFind "opt/fsc/stor_fault" <> 0 then 1 else 0)
++    // With MSI-X only the interrupt path reaps (new requests just submit, so
++    // a lost interrupt can't hide behind other traffic); the 100 ms sync
++    // timeout is the lost-interrupt watchdog. Without, poll every 50 us.
++    let pollUs = if vec <> 0 then 100000 else 50
+     nvmeLog c "driver running, irq vector="
+     putd vec
+     nl ()
++    let tick = pollUs * bdevTscPerUs ()
++    let mutable nextTick = cpuRdtsc () + tick
++    let mutable wake = 1
+     while 1 = 1 do
+         nvmeDrain c
+-        // Edge-triggered MSI-X: an entry posted while we reap (before the CQ
+-        // head doorbell write) may not raise a new message, so re-check the
+-        // phase bit after every doorbell write until the CQ is empty.
+-        let mutable more = nvmeReap c
+-        while more > 0 do
+-            more <- nvmeReap c
++        if vec = 0 || wake = 1 then nvmeReapAll c
++        wake <- 0
+         if ncGet c NC_INFL > 0 then
+             nvmeCheckTimeouts c
+             let full = if ncGet c NC_INFL >= ncGet c NC_QD - 1 then 1 else 0
++            // the watchdog runs on a fixed deadline, so steady request
++            // traffic can't keep postponing it
++            let left = nextTick - cpuRdtsc ()
++            let tmo = if left < 1 then 1 else left
+             let r =
+-                if full = 1 then bdevSyncFor (Wrap(WaitFlag flag, fun _ -> 0)) (pollUs * bdevTscPerUs ())
+-                else bdevSyncFor (Choose(Wrap(Recv ring, fun x -> x), Wrap(WaitFlag flag, fun _ -> 0))) (pollUs * bdevTscPerUs ())
++                if full = 1 then bdevSyncFor (Wrap(WaitFlag flag, fun _ -> 0)) tmo
++                else bdevSyncFor (Choose(Wrap(Recv ring, fun x -> x), Wrap(WaitFlag flag, fun _ -> 0))) tmo
+             ncSet c NC_POLLS (ncGet c NC_POLLS + 1)
+             if r > 0 then nvmeAccept c r
++            elif r = 0 then wake <- nvmeIrqWake c
++            if cpuRdtsc () >= nextTick then
++                nextTick <- cpuRdtsc () + tick
++                if vec <> 0 && wake = 0 then wake <- nvmeWdTick c vec
+         else
+             let r = sync (Recv ring) 0
+             if r > 0 then nvmeAccept c r
++
++// Lost interrupts detected over all controllers
++let nvmeLostTotal () =
++    let mutable n = 0
++    let mutable i = 0
++    while i < nvmeCount do
++        n <- n + ncGet nvmeCtrls.[i] NC_LOST
++        i <- i + 1
++    n
+ 
+ // Spawn one driver process per controller. Returns spawned count.
+ let nvmeStartDrivers () =
+--- a/os/storage.fs
++++ b/os/storage.fs
+@@ -904,6 +904,9 @@
+     storageScanAll ()
+     storageEspAll ()
+     storageRunTests ()
++    putS "[STOR] lost-interrupts="
++    putd (nvmeLostTotal () + ahciLostTotal ())
++    nl ()
+     putS "[STOR] DONE\n"
+ 
+ // Kernel entry: probe, start drivers, start the manager. 1 if any disk.
+--- a/scripts/storage/verify.py
++++ b/scripts/storage/verify.py
+@@ -70,5 +70,12 @@
+ # 6. OS verdict
+ if '[STOR] self-test' in log:
+     ok('[STOR] self-test PASS' in log, 'OS self-test verdict PASS')
++import re as _re
++_m = _re.search(r'\[STOR\] lost-interrupts=(\d+)', log)
++if _m:
++    # edge-triggered MSI/MSI-X: a completion found only by the driver's
++    # watchdog means an interrupt was lost, even though the I/O recovered
++    ok(int(_m.group(1)) == 0, f'no lost interrupts (lost={_m.group(1)})')
++ok('lost interrupt' not in log, 'no driver lost-interrupt warning')
+ print('RESULT', 'PASS' if not fails else f'FAIL ({len(fails)})')
+ sys.exit(1 if fails else 0)

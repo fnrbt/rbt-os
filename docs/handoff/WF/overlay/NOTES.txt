@@ -1,0 +1,9 @@
+WF overlay (track WF, OS Wi-Fi). State: DESIGN + FIRST CODE ONLY. Not compiled, not tested.
+- os/wifi.fs : chip-agnostic Wi-Fi class contract: message kinds 0x0E01.. (K registered range 0x0E00-0x0EFF),
+  [<Struct>] message bodies (hand-written 8-byte header, hash 0), boot rings (wifiInit), driver-side
+  helpers (wfDrvRegister/Done/Event), byte/MAC/IE helpers.  Not yet in os/files.txt.
+- os/wf_fw.fs : stopgap firmware loader from ESP \FW\<8.3 name> via storage.fs (fcOpen/fatMount/fatWalk/
+  fatReadStream).  To be REPLACED by V's os/fwsvc.fs (fwClientOpen/fwLoad, ESP:/firmware/<linux path>).
+Baseline: shared tree bb5b678924e39d87 + pending M2,N2,V3,V4,L os diffs + N2 set5 files (netsvc). That
+composed base did NOT compile (netdev.fs set5 vs set2/L mismatch: ndGw/ndArp*/ndDefault undefined,
+mprocHook removed by M2 but still called in kernel.fs) -> rebuild base from whatever has landed.

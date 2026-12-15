@@ -1,0 +1,223 @@
+--- a/fakegpu/harness/accept_modeset.sh
++++ b/fakegpu/harness/accept_modeset.sh
+@@ -18,6 +18,21 @@
+ export BACKEND_MODE="${BACKEND_MODE:-inqemu}"
+ export STOLEN_MB="${STOLEN_MB:-128}"
+ export EXTRA_MODEL_ARGS="${EXTRA_MODEL_ARGS:-}"
++# A seed carries the sinks it was captured with ("sinks": edid_mode,
++# ext_sink, ext_port, tc_mode): the same monitors must be attached, or the
++# restored registers describe a mode the model's sinks never offered.
++# Flags already in EXTRA_MODEL_ARGS win.
++if [[ -n "${SEED_STATE:-}" ]]; then
++    EXTRA_MODEL_ARGS="$EXTRA_MODEL_ARGS $(python3 -I -c '
++import json, sys
++s = json.load(open(sys.argv[1])).get("sinks") or {}
++have = sys.argv[2].split()
++a = []
++for key, flag in (("edid_mode", "--edid-mode"), ("ext_sink", "--ext-sink"), ("ext_port", "--ext-port"), ("tc_mode", "--tc-mode")):
++    if s.get(key) and flag not in have: a += [flag, s[key]]
++print(" ".join(a))' "$SEED_STATE" "$EXTRA_MODEL_ARGS")"
++    export EXTRA_MODEL_ARGS
++fi
+ export TIMEOUT="${TIMEOUT:-60}"
+ export DONE_RE="${DONE_RE-\[fsc\] Ready\.|KERNEL PANIC|\*\*\* system halted}"
+ [[ -n "${CTL_SCRIPT:-}" ]] && export DONE_RE="${DONE_RE_CTL:-\[HPD\] script done|KERNEL PANIC|\*\*\* system halted}"
+@@ -97,6 +112,17 @@
+ for pat in "${extra[@]}"; do
+     [[ -z "$pat" ]] || grep -aqE -- "$pat" "$QLOG" 2>/dev/null || fails+=("os-log: missing /$pat/")
+ done
++# A ctl script must run to the end: every step's marker reached, and the final
++# DONE_RE_CTL marker (minus its failure alternatives) seen.
++if [[ -n "${CTL_SCRIPT:-}" ]]; then
++    nsteps=$(grep -vc '^[[:space:]]*\(#\|$\)' "$CTL_SCRIPT")
++    nfired=$(grep -c '^ctl step ' "$WORKDIR/ctl-steps.txt" 2>/dev/null)
++    [[ "${nfired:-0}" -ge "$nsteps" ]] || fails+=("ctl: ${nfired:-0} of $nsteps step(s) fired")
++    if [[ -n "${DONE_RE_CTL:-}" ]]; then
++        ok_re=$(printf '%s' "$DONE_RE_CTL" | tr '|' '\n' | grep -v 'FAILED\|KERNEL PANIC\|system halted' | paste -sd'|')
++        [[ -z "$ok_re" ]] || grep -aqE -- "$ok_re" "$QLOG" 2>/dev/null || fails+=("ctl: final marker /$ok_re/ not reached")
++    fi
++fi
+ for bad in 'FAILED' 'TIMEOUT' 'KERNEL PANIC' 'no usable mode'; do
+     grep -a '\[MODESET\]\|\[HPD\]\|\[GPU-INTEL\] flip' "$QLOG" 2>/dev/null | grep -aq "$bad" && fails+=("os-log: '$bad' in modeset/flip lines")
+ done
+--- a/os/intel_disp.fs
++++ b/os/intel_disp.fs
+@@ -101,10 +101,10 @@
+ let mdWaitFusePg (pg: int) = mdWait regFuse (mdBit (27 - pg)) (mdBit (27 - pg)) 1000
+ 
+ // Well idx of a pipe's well (pipe A has none on display 12: it is in PW_1).
+-let mdPipeWell (pipe: int) = (mdI ()).PipeWellBase + pipe
++let mdPipeWell (pipe: int) = mdPipeWellBase () + pipe
+ 
+ let mdPipeWellOn (pipe: int) =
+-    if (mdI ()).PipeAInPg1 = 1 && pipe = 0 then 1
++    if mdPipeAInPg1 () = 1 && pipe = 0 then 1
+     else
+     let idx = mdPipeWell pipe
+     let ok = mdWellOn regPwrCtl idx
+@@ -406,9 +406,9 @@
+ let mdPipeWellsOn () =
+     let mutable ok = mdWellAndFuse 1
+     let i = mdI ()
+-    let lo = i.PipeWellBase + i.PipeAInPg1
++    let lo = mdPipeWellBase () + mdPipeAInPg1 ()
+     let mutable idx = lo
+-    while idx < lo + (i.Pipes - i.PipeAInPg1) do
++    while idx < lo + (i.Pipes - mdPipeAInPg1 ()) do
+         let r = mdWellAndFuse idx
+         ok <- ok &&& r
+         idx <- idx + 1
+--- a/os/intel_dp.fs
++++ b/os/intel_dp.fs
+@@ -22,7 +22,7 @@
+ let moTc (s: int) = (mdPt s).Tc
+ // SDE (PCH) hotplug bit.  (Type-C DP-alt / TBT: north DE HPD, intel_hpd.)
+ let moHpdBit (s: int) = (mdPt s).SdeBit
+-let moPin (s: int) = (mdPt s).Pin
++let moPin (s: int) = (mdPt s).GmbusPin
+ 
+ // Per-slot state.
+ let moKind : int[] = Array.zeroCreate 6        // 0 none, 1 DP, 2 HDMI, 3 DVI, 4 eDP
+--- a/os/intel_hpd.fs
++++ b/os/intel_hpd.fs
+@@ -138,8 +138,8 @@
+     while s < moSlots () do
+         mdHpdMask <- mdHpdMask ||| (1 <<< (moHpdBit s))
+         let pt = mdPt s
+-        if pt.PulseCtl = 0 then ddi <- ddi ||| (8 <<< pt.PulseShift)
+-        else tc <- tc ||| (8 <<< pt.PulseShift)
++        if pt.HpdCtl = 0 then ddi <- ddi ||| (8 <<< pt.HpdShift)
++        else tc <- tc ||| (8 <<< pt.HpdShift)
+         if moIsTc s = 1 then
+             mdDeHpdMask <- mdDeHpdMask ||| (1 <<< (16 + moTc s)) ||| (1 <<< moTc s)
+         s <- s + 1
+@@ -155,8 +155,8 @@
+     mdHpdOn <- 1
+ 
+ // Sticky pulse status of slot s from SHOTPLUG_CTL: 2 = long, 1 = short.
+-let mdPulseReg (s: int) = if (mdPt s).PulseCtl = 0 then regHotplugDdi else regHotplugTc
+-let mdPulseShift (s: int) = (mdPt s).PulseShift
++let mdPulseReg (s: int) = if (mdPt s).HpdCtl = 0 then regHotplugDdi else regHotplugTc
++let mdPulseShift (s: int) = (mdPt s).HpdShift
+ 
+ // ----------------------------------------------------------------------------
+ // Cold start.
+@@ -167,7 +167,7 @@
+     let ctl = intelRd regPwrCtl
+     let pw1 = ctl &&& 1
+     if pw1 = 0 then 0
+-    elif (mdI ()).PipeAInPg1 = 1 && p = 0 then 1
++    elif mdPipeAInPg1 () = 1 && p = 0 then 1
+     else (ctl >>> (2 * (mdPipeWell p))) &&& 1
+ 
+ let mdFirmwareLit () =
+--- a/os/intel_info.fs
++++ b/os/intel_info.fs
+@@ -20,6 +20,10 @@
+ let phyC20 = 5          // MTL+ C20                         (no module yet)
+ let phyTypeMax = 6
+ 
++// Power-well layouts (names as fakegpu Platform.PowerWellMap).
++let pwTgl = 1       // tgl_power_wells_main: PW_1 (pipe A), PW_2, PW_3..PW_5 = pipes B..D
++let pwXelpd = 2     // xelpd_power_wells_main: PW_1, PW_2, PW_A..PW_D (idx 5..8) = pipes A..D
++
+ // Feature / workaround bits (mdHas).
+ let featCdclkCrawl = 1 <<< 0         // CDCLK PLL ratio change by crawling (ADL-P)
+ let featDdbFixedSlices = 1 <<< 1     // per-pipe DBUF slice map + MBUS DDB offset (ADL-P)
+@@ -40,19 +44,19 @@
+       PhyType: int
+       Tc: int           // Type-C port index (TCn = Tc + 1), else -1
+       SdeBit: int       // SDE (PCH) ISR / IMR bit
+-      PulseCtl: int     // pulse status in 0 = SHOTPLUG_CTL_DDI, 1 = SHOTPLUG_CTL_TC
+-      PulseShift: int   // nibble shift in that register
+-      Pin: int          // GMBUS pin pair
++      HpdCtl: int     // pulse status in 0 = SHOTPLUG_CTL_DDI, 1 = SHOTPLUG_CTL_TC
++      HpdShift: int   // nibble shift in that register
++      GmbusPin: int     // GMBUS pin pair
+       Label: int        // printed "(TCn)" when > 0
+       TransClk: int }   // TRANS_CLK_SEL value (bits 31:28 field, unshifted)
+ 
+ type DispInfo =
+     { Name: string
+-      Ver: int                  // display version
++      DisplayVer: int           // display version
+       Pipes: int
+       Ports: PortInfo[]
+-      PipeWellBase: int         // power well idx of pipe p = base + p
+-      PipeAInPg1: int           // 1: pipe A lives in PW_1 (no own well)
++      PowerWells: int           // pwTgl / pwXelpd (intel_display_power_map.c)
++      HasTypeC: int             // 1: Type-C ports (FIA / TCSS / PHY ownership)
+       ComboPhys: int
+       PhyMiscMask: int          // combo PHYs with PHY_MISC
+       PhyMasterMask: int        // combo PHYs that are compensation masters
+--- a/os/intel_platforms.fs
++++ b/os/intel_platforms.fs
+@@ -43,27 +43,27 @@
+        0x6; 0x7F; 0x37; 0; 0x08;  0x6; 0x7F; 0x3F; 0; 0x00;  0x6; 0x7F; 0x35; 0; 0x0A |]
+ 
+ // A combo-PHY output slot.
+-let mdComboPort (port: int) (phy: int) (sdeBit: int) (pulseCtl: int) (pulseShift: int) (pin: int) (label: int) (transClk: int) =
++let mdComboPort (port: int) (phy: int) (sdeBit: int) (hpdCtl: int) (hpdShift: int) (pin: int) (label: int) (transClk: int) =
+     { Port = port; Phy = phy; PhyType = phyCombo; Tc = -1; SdeBit = sdeBit
+-      PulseCtl = pulseCtl; PulseShift = pulseShift; Pin = pin; Label = label; TransClk = transClk }
++      HpdCtl = hpdCtl; HpdShift = hpdShift; GmbusPin = pin; Label = label; TransClk = transClk }
+ 
+ // A Dekel Type-C output slot (TCn, n = tc + 1): pulse status in
+ // SHOTPLUG_CTL_TC nibble tc, TRANS_CLK_SEL by PHY (TCn = PHY F + n - 1).
+ let mdDklPort (port: int) (tc: int) (sdeBit: int) (pin: int) =
+     { Port = port; Phy = -1; PhyType = phyDkl; Tc = tc; SdeBit = sdeBit
+-      PulseCtl = 1; PulseShift = 4 * tc; Pin = pin; Label = tc + 1; TransClk = port + 3 }
++      HpdCtl = 1; HpdShift = 4 * tc; GmbusPin = pin; Label = tc + 1; TransClk = port + 3 }
+ 
+ // Alder Lake-S (display 12): DDI A (eDP) + DDI TC1..TC4 (= D..G) on combo
+ // PHYs A..E; pipe A in PW_1; 2 DBUF slices; DPLL0..3.
+ let mdAdlsInfo =
+-    { Name = "ADL-S"; Ver = 12; Pipes = 4
++    { Name = "ADL-S"; DisplayVer = 12; Pipes = 4
+       Ports =
+         [| mdComboPort 0 0 16 0 0 1 0 1
+            mdComboPort 3 1 24 1 0 9 1 4
+            mdComboPort 4 2 25 1 4 10 2 5
+            mdComboPort 5 3 26 1 8 11 3 6
+            mdComboPort 6 4 27 1 12 12 4 7 |]
+-      PipeWellBase = 1; PipeAInPg1 = 1
++      PowerWells = pwTgl; HasTypeC = 0
+       ComboPhys = 5; PhyMiscMask = 0x1; PhyMasterMask = 0x9
+       DbufSlices = 2; DbufTracker = 8 <<< 19
+       Cdclk19 = mdIclCdclk19; Cdclk24 = mdIclCdclk24; Cdclk38 = mdIclCdclk38
+@@ -75,7 +75,7 @@
+ // Alder Lake-P (display 13): DDI A (eDP), B on combo PHYs A, B; TC1..TC4
+ // (= D..G) on Dekel PHYs; per-pipe wells; 4 DBUF slices; DPLL0/1 + TC PLLs.
+ let mdAdlpInfo =
+-    { Name = "ADL-P"; Ver = 13; Pipes = 4
++    { Name = "ADL-P"; DisplayVer = 13; Pipes = 4
+       Ports =
+         [| mdComboPort 0 0 16 0 0 1 0 1
+            mdComboPort 1 1 17 0 4 2 0 2
+@@ -83,7 +83,7 @@
+            mdDklPort 4 1 25 10
+            mdDklPort 5 2 26 11
+            mdDklPort 6 3 27 12 |]
+-      PipeWellBase = 5; PipeAInPg1 = 0
++      PowerWells = pwXelpd; HasTypeC = 1
+       ComboPhys = 2; PhyMiscMask = 0x3; PhyMasterMask = 0x1
+       DbufSlices = 4; DbufTracker = 0
+       Cdclk19 = mdAdlpCdclk19; Cdclk24 = mdAdlpCdclk24; Cdclk38 = mdAdlpCdclk38
+@@ -101,6 +101,10 @@
+ let mdPt (s: int) = (mdI ()).Ports.[s]
+ let mdPhyType (s: int) = (mdPt s).PhyType
+ 
++// Power-well layout queries.
++let mdPipeAInPg1 () = if (mdI ()).PowerWells = pwTgl then 1 else 0
++let mdPipeWellBase () = if (mdI ()).PowerWells = pwTgl then 1 else 5
++
+ // PCI id -> platform index.  (intelIsDisplay13Id: the ADL-P / RPL-P ids.)
+ let mdPlatformOf (did: int) = if intelIsDisplay13Id did = 1 then 1 else 0
+ 
+@@ -109,5 +113,5 @@
+     putS "[MODESET] display: "
+     putS (mdI ()).Name
+     putS " (display "
+-    putd (mdI ()).Ver
++    putd (mdI ()).DisplayVer
+     putS ")\n"

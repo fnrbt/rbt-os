@@ -1,0 +1,28 @@
+--- a/fakegpu/Core/Display.fs
++++ b/fakegpu/Core/Display.fs
+@@ -57,23 +57,10 @@
+     let v = if v &&& I915_DBUF_CTL_REQUEST <> 0u then v ||| I915_DBUF_CTL_STATE else v &&& ~~~I915_DBUF_CTL_STATE
+     g.Put(reg, v)
+ 
+-let private pcuDispatch (g: Gpu) (mbox: uint32) =
+-    let command = mbox &&& 0xFFu
+-    let param1 = (mbox >>> 8) &&& 0xFFu
+-    if command = 0x0Du then
+-        if param1 = 0x00u then g.Put(I915_PCU_DATA, (1u <<< 8) ||| (2u <<< 4) ||| 0u)
+-        elif param1 = 0x01u then
+-            g.Put(I915_PCU_DATA, 0x14140060u)
+-            g.Put(I915_PCU_DATA1, 0x0000280Au)
+-        elif param1 = 0x02u then g.Put(I915_PCU_DATA, 0u)
+-    elif command = 0x0Eu then
+-        let cur = g.U32 I915_PCU_DATA
+-        g.Put(I915_PCU_DATA, cur &&& ~~~0xFu)
+-
+ let private pcu (g: Gpu) (v: uint32) =
+     if v &&& I915_PCU_READY <> 0u then
+-        g.Put(I915_PCU_MAILBOX, v)
+-        pcuDispatch g v
++        // The memory/SAGV commands (0x0D/0x0E/0x23) are answered before this
++        // by PowerMgmt.write; any other command just completes.
+         g.Put(I915_PCU_MAILBOX, v &&& ~~~(I915_PCU_READY ||| I915_PCU_ERROR_MASK))
+     else g.Put(I915_PCU_MAILBOX, v)
+ 

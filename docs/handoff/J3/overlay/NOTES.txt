@@ -1,0 +1,38 @@
+J3 unsubmitted work: GuC submission backend (ADL-P first), state at wind-down 2026-12-15.
+
+Base: shared baseline bb5b678924e39d87 + pending set J3c/1215-022604-1568734 applied (J3c not landed).
+The os/gt_intel.fs, gt_proc.fs, gt_main.fs, gt_test.fs and fakegpu/multi/gt/host.sh here are FULL files = J3c's version + GuC hunks.
+When rebasing: re-derive from whatever J3c becomes, and carry only the GuC hunks (diff against J3c's files).
+
+STATE: written, NOT BUILT, NOT TESTED (the first EFI build was queued for a slot and killed at wind-down).
+
+Files:
+- os/gt_guc.fs (NEW): full GuC v70 backend. WOPCM (intel_wopcm.c layout, write-once), GuC domain reset,
+  HuC DMA, boot params, RSA via UOS_RSA_SCRATCH, GuC DMA to 0x2000 with UOS_MOVE, wait for GUC_STATUS READY,
+  CTB via MMIO SELF_CFG + CONTROL_CTB, HuC auth, REGISTER/POLICIES/MODE_SET/SCHED/DEREGISTER, G2H handling
+  (MODE_DONE, DEREGISTER_DONE, CONTEXT_RESET -> ban), per-context hangcheck, fault attribution via EXECLIST_STATUS_HI.
+  Entry: gtGucBringUp gucName hucName, called in the GT proc after gtInit (gt_main.fs). Falls back to execlists on any failure.
+- os/gt_fw.fs: INTERIM firmware source over QEMU fw_cfg (opt/fsc/fw/<file>). LOCAL TESTING ONLY, never submit.
+- alt/gt_fw.fwsvc.fs: the version to SUBMIT instead. It uses V's fwsvc (fwClientOpen / fwLoad reply "i915/<name>" tmo).
+  When switching to it, change the names in gt_main.fs from "opt/fsc/fw/adlp_guc_70.bin" to "i915/adlp_guc_70.bin"
+  (and the HuC name likewise).
+- os/gt_intel.fs hunks:
+  - hooks gtGucKickH / gtGucSvcH / gtGucFaultH / gtGucBanH (bound inside the GT proc);
+  - gtEngKick dispatches to the GuC hook;
+  - gtCtxBan calls the ban hook;
+  - gtCheckFaults has a GuC branch;
+  - gtAnyBusy under GuC;
+  - gtService split into gtServiceEl / gtServiceGuc;
+  - gtInfoAdlP gets Guc = 1.
+- os/gt_proc.fs: gtCtxIdle uses gtGucCtxIdle under GuC (deregisters before the LRC is freed).
+- os/gt_main.fs: calls gtGucBringUp for gtInfo.Guc = 1.
+- os/gt_test.fs: gttWaitResets. Under GuC the engine reset comes after the ban, at the preemption timeout (100 ms policy).
+- os/files.txt (not included; add 2 lines): after os/gt_intel.fs add "os/gt_fw.fs" and "os/gt_guc.fs".
+- fakegpu/multi/gt/host.sh:
+  - for DEV_ARG adlp, stages the pinned firmware on a separate FAT32 vvfat disk (fat:32; ICH9 ide.4 on q35, an extra ahci controller on pc) as /firmware/i915/<name>;
+  - plus INTERIM fw_cfg copies (drop these with the fwsvc switch);
+  - ADL-P model-log markers are GuC ones: 'i915 guc firmware running: submission=True', 'i915 gt page fault', 'bcs0: engine reset'.
+  The marker strings need checking against a real run.
+- tools/fw/fetch.sh: linux-firmware tag 20250109, sha256-pinned, cache in $ROOT/.cache/fw/<tag>/ (gitignored).
+Not done: ADS contents (the model only reads its address; a zeroed 16 KiB ADS is used), SLPC (off), the GuC G2H interrupt (polled; SG intr disabled
+until the GT ISR acks GT_INTR_DW0 bit 25).

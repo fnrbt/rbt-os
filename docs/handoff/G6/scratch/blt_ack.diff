@@ -1,0 +1,65 @@
+--- /home/dave/Dev/fsc/fakegpu/Core/Blt.fs	2026-12-14 22:34:22.171486182 -0800
++++ ov/fakegpu/Core/Blt.fs	2026-12-15 03:02:00.489772617 -0800
+@@ -215,3 +215,62 @@
+                 if w <= 0 || h <= 0 then Done 100L
+                 else Done(fillRect mem sp dst (x1 + xo) (y1 + yo) w h color 0xF0 [| true |])
+     | _ -> Unsupported $"2D opcode 0x{op:x2} (dw0=0x{c.[0]:x8}, {c.Length} dwords)"
++
++/// XY_CTRL_SURF_COPY_BLT (Xe-HP flat CCS, DG2 only; i915 intel_migrate.c
++/// emit_copy_ccs, intel_gpu_commands.h): copy (dw0 17:8)+1 blocks of 256
++/// CCS bytes.  Each side is DIRECT (dw0 bit 21 src / 20 dst = 1: plain
++/// memory at the address) or INDIRECT (0: the CCS metadata of the LMEM main
++/// surface at the address, 1 CCS byte per 256 main bytes).  Addresses: dw1 +
++/// dw2[15:0] (source), dw3 + dw4[15:0] (destination).
++///
++/// Flat CCS lives in LMEM at XEHP_FLAT_CCS_BASE_ADDR (`ccsBase`, LMEM
++/// offset); the model places the CCS byte of LMEM offset p at
++/// ccsBase + p/256.  The real interleaving of that region is not public
++/// (declared gap): it is only reached through this command, so the
++/// mapping is self-consistent.  The model never compresses (main data stays
++/// uncompressed), so CCS bytes only change through this command.
++let ctrlSurfCopy (mem: GtMem) (sp: Space) (ccsBase: uint64) (c: uint32[]) : BltResult =
++    let dw i = if i < c.Length then c.[i] else 0u
++    let bytes = (int ((dw 0 >>> 8) &&& 0x3FFu) + 1) * 256
++    let srcDirect = dw 0 &&& (1u <<< 21) <> 0u
++    let dstDirect = dw 0 &&& (1u <<< 20) <> 0u
++    let src = addr (dw 1) (dw 2 &&& 0xFFFFu)
++    let dst = addr (dw 3) (dw 4 &&& 0xFFFFu)
++    // CCS address (tagged LMEM) of the n-th CCS byte of the main surface at va.
++    let ccsOf (va: uint64) (n: int) =
++        let mainVa = va + uint64 n * 256UL
++        let r = mem.Walk(sp, mainVa &&& ~~~0xFFFUL)
++        if r = UInt64.MaxValue || not (Mem.isLocal r) then None
++        else
++            let p = ((r &&& ~~~1UL) &&& ~~~Mem.LocalTag) + (mainVa &&& 0xFFFUL)
++            Some((ccsBase + p / 256UL) ||| Mem.LocalTag)
++    let buf = Array.zeroCreate<byte> bytes
++    let mutable ok = true
++    if srcDirect then ok <- mem.Read(sp, src, buf, 0, bytes)
++    else
++        // 16 CCS bytes per 4 KiB main page: contiguous within a page.
++        let mutable n = 0
++        while ok && n < bytes do
++            match ccsOf src n with
++            | Some a ->
++                let k = min (bytes - n) 16
++                let page = mem.PhysPage a
++                if isNull page then ok <- false
++                else Buffer.BlockCopy(page, int (a &&& 0xFFFUL), buf, n, k)
++                n <- n + k
++            | None -> ok <- false
++    let kind (d: bool) = if d then "direct" else "indirect"
++    if not ok then Unsupported("XY_CTRL_SURF_COPY_BLT source 0x" + src.ToString("x") + " (" + kind srcDirect + ") not in LMEM / unmapped")
++    else
++        if dstDirect then ok <- mem.Write(sp, dst, buf, 0, bytes)
++        else
++            let mutable n = 0
++            while ok && n < bytes do
++                match ccsOf dst n with
++                | Some a ->
++                    let k = min (bytes - n) 16
++                    mem.PhysWrite(a, buf, n, k)
++                    n <- n + k
++                | None -> ok <- false
++        if ok then Done(costOf (int64 bytes))
++        else Unsupported("XY_CTRL_SURF_COPY_BLT destination 0x" + dst.ToString("x") + " (" + kind dstDirect + ") not in LMEM / unmapped")

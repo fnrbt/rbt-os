@@ -1,0 +1,16 @@
+J (gpu_*.fs, gfx.fs, font.fs):
+- Surfaces = bufs: client does h = bufAlloc (w*h*4); draws via bufAddr h; sends [op][h][rect] on the GPU ring and the
+  GPU proc does bufRetain h on receive / bufRelease h when the flush is done (no pixel copy into msgs).
+- GC rule: no framebuffer/int[] pixel arrays in GC heaps (gcBigLimit counts survivors >4KiB per proc: see [HEAP] big=).
+- putcHook rendering runs inside whichever proc prints; move it into a render proc that tails logRingPos (base.fs).
+- Any closure kept in a module-level table must be pinned (gcPin1/gcPin0 + gcPinCall1/0, ipc.fs): globals are not GC roots.
+V (nvme.fs, ahci.fs):
+- Read path contract (see blk.fs blkReadInto): DMA straight into the caller's dst (buf slot), no msg+copy.
+  FS layer returns data as a buf handle ([status][n][h]) and the receiver owns that ref.
+- Use 64-bit addresses in control pages (blk.fs wrBuf was i32: broke above 4 GiB).
+L (kernel.fs, proc.fs, ap.fs, base.fs, xhci.fs):
+- proc.fs: maxProcs 64; spawnWith heapBytes stackPages budgetUs f; reaping (procReapDead) of DEAD slots;
+  processExit runs gcRunAllCleaners; sync/yield_ call gcIdleMaybe/gcSafePoint (pid<>0).
+- kernel.fs: (gcHeapInit/bufInit run lazily in the first spawn); mprocHook () after the shell prompt (bench only).
+- latency-critical procs: conPid = spawnWith 16384 0 50 (fun () -> conProc ()) (50 us budget, idle GC).
+- xhci.fs conExec: "heap" -> procHeapDump (); bufStatsPrint ().

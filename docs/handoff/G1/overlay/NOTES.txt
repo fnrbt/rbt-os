@@ -1,0 +1,30 @@
+G1 unsubmitted overlay ("ov6"). Full-file overlay, repo-relative paths.
+Baseline: bb5b678924e39d87 (wave 1215-014613). It is a SUPERSET of the pending
+set G1/1215-025800-1853539 (MST, submitted from base c8747ce/d4a6c70): land
+G1 first, then this; the shared MST/Hpd/Control/Edid/Tests hunks are identical.
+
+Contents beyond the pending G1 set:
+ 1. MST dock state in dump/seed (DeviceState.fs aux_ext.mst; Mst.writeState/seedState,
+    recursive over hubs).  Core tests testMstSeed: PASS (894/894 run at 03:18,
+    before items 3-4 were added).
+ 2. Nested MST branches (hub daisy-chained behind a dock port):
+    spec mst:A+[B+C]+- (Edid.mstPorts/mstHub); LCT>1 routing by RAD, replies
+    echo LCT/RAD, path ALLOCATE_PAYLOAD on every hop, per-hop PBN headroom,
+    hub GUIDs, CSN broadcast with the hub GUID, ctl mst-plug/mst-unplug with dotted
+    paths (2.1) and hubs ([A+B]), judge follows VCPI through hubs.
+    Core testMstNested PASS (same 894/894 run).
+    VM (Linux, strict): ADL-S kms:mst,sink=mst:2560x1440+[1920x1080+1920x1080],mstport=2,swap=back
+      PASS 7/7 modesets (hub pulled: 2 connectors gone, replug: back);
+    ADL-P tc1 same sink, mstport=2.2: PASS 6/6.
+    kms hook: new keys mstport= and swap=back.
+ 3. eDP DSC (--edp-knobs dsc=1: eDP rev 1.4, DSC caps, no FEC; judge on
+    TRANSCODER_EDP's pipe) + testDscEdp.  NOT BUILT/TESTED (build was killed by
+    the wind-down).  Known gap: eDP needs DSC max bits-per-pixel in DPCD
+    0x067/0x068 (drm_edp_dsc_sink_output_bpp) or i915 will not use DSC on eDP:
+    add e.g. 0x067=0xC0 (12 bpp) for eDP in Dsc.capByte.
+ 4. DSC over MST (dsc=1 on an mst sink: DP 1.4 DSC+FEC monitors behind the dock
+    over REMOTE_DPCD_READ, dock DSC passthrough 0x060=3; Mst judge checks
+    DSC_ENABLE on the monitor, PPS SDP, FEC on the dock link, FEC_READY, and
+    uses PPS_1 compressed bpp for slot need) + testMstDsc.  NOT BUILT/TESTED.
+ 5. sink_roundtrip.sh cases mst / mstn: dump PASS, seed FAIL (see G1.md open bugs:
+    test design, not yet resolved; don't gate on them).

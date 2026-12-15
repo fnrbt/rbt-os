@@ -1,0 +1,23 @@
+--- a/os/files.txt
++++ b/os/files.txt
+@@ -43,6 +43,8 @@
+ fakenic/regs/igc_regs.fs
+ os/igc.fs
+ os/igc_test.fs
++os/hda.fs
++os/hda_test.fs
+ os/acpi_scan.fs
+ os/lpss_i2c.fs
+ os/pch_gpio.fs
+--- a/os/kernel.fs
++++ b/os/kernel.fs
+@@ -757,6 +757,9 @@
+ // --- Intel I225/I226 NIC (os/igc.fs): probe, init, driver + test procs ---
+ igcBoot ()
+ 
++// --- Intel HD Audio (os/hda.fs): controller-owner proc + test client ---
++hdaBootAll ()
++
+ // --- Spawn the ring-3 isolated proc (run by a native host proc) ---
+ let umHostPid = usermodeStartIsolated ()
+ 

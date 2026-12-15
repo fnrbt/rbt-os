@@ -1,0 +1,53 @@
+--- a/harness/multi/devices/acpi/guest.sh
++++ b/harness/multi/devices/acpi/guest.sh
+@@ -44,7 +44,7 @@
+ done
+ echo "ACPI-PWRBTN-READY"
+ n=0
+-while [ $n -lt 40 ]; do
++while [ $n -lt 240 ]; do   # up to 120 s: the host injects once it sees READY (slow under load)
+     c=$(awk '{print $1; exit}' /sys/firmware/acpi/interrupts/ff_pwr_btn 2>/dev/null)
+     [ -n "$c" ] && [ "$c" -gt 0 ] && break
+     sleep 0.5; n=$((n + 1))
+--- a/os/files.txt
++++ b/os/files.txt
+@@ -10,6 +10,14 @@
+ os/ipc.fs
+ os/proc.fs
+ os/acpi_client.fs
++os/acpi_plat_os.fs
++os/acpi_obj.fs
++os/acpi_field.fs
++os/acpi_aml.fs
++os/acpi_res.fs
++os/acpi_init.fs
++os/acpi_dump.fs
++os/acpi_svc.fs
+ os/gpu_drv.fs
+ fakegpu/regs/intel_regs.fs
+ os/font.fs
+--- a/os/kernel.fs
++++ b/os/kernel.fs
+@@ -775,6 +775,9 @@
+     putd p
+     nl ()
+     si <- si + 1
++
++// --- ACPI namespace service (track P: os/acpi_*.fs; SCI, events, power, quiesce) ---
++acpiStart ()
+ 
+ // --- PS/2 keyboard (i8042, IRQ1 via the IOAPIC) + console proc ---
+ ps2Init ()
+--- a/os/xhci.fs
++++ b/os/xhci.fs
+@@ -1467,8 +1467,8 @@
+         i <- i + 1
+     nl ()
+     if conLineIs "help" = 1 then putS "[CON] commands: help, reboot, poweroff, keys (toggle key trace)\n"
+-    elif conLineIs "reboot" = 1 then acpiReboot ()
+-    elif conLineIs "poweroff" = 1 then acpiPoweroff ()
++    elif conLineIs "reboot" = 1 then acpiSvcReboot ()
++    elif conLineIs "poweroff" = 1 then acpiSvcPoweroff ()
+     elif conLineIs "keys" = 1 then ps2Trace <- 1 - ps2Trace
+     elif conLen > 0 then putS "[CON] unknown command (try help)\n"
+     conLen <- 0

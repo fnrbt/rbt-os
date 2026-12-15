@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Host-side TCP peer for the Wi-Fi bulk tests (reached from the guest as 10.0.2.2:PORT
+through QEMU user-net). First byte selects the test:
+  R  send RX_BYTES zero bytes to the guest, then close (guest counts them)
+  T  read TX_BYTES from the guest, reply with the count received, then close
+"""
+import socket, sys, threading
+
+port, log = int(sys.argv[1]), sys.argv[2]
+RX_BYTES, TX_BYTES = 4_000_000, 2_000_000
+
+def serve(c):
+    with c:
+        c.settimeout(150)
+        try:
+            op = c.recv(1)
+            if op == b"R":
+                buf = bytes(65536); left = RX_BYTES
+                while left:
+                    n = c.send(buf[:min(left, len(buf))]); left -= n
+                msg = f"R sent {RX_BYTES}"
+            elif op == b"T":
+                got = 0
+                while got < TX_BYTES:
+                    d = c.recv(65536)
+                    if not d: break
+                    got += len(d)
+                c.sendall(str(got).encode())
+                msg = f"T received {got}"
+            else:
+                msg = f"bad op {op!r}"
+        except OSError as e:
+            msg = f"error {e}"
+        with open(log, "a") as f: f.write(msg + "\n")
+
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port)); s.listen(4)
+while True:
+    c, _ = s.accept()
+    threading.Thread(target=serve, args=(c,), daemon=True).start()

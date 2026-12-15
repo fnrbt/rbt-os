@@ -1,0 +1,21 @@
+WIND-DOWN (user instruction, final): the user is moving this work to another harness and host. Everything must end up in git. Do this now, in order:
+
+1. STOP. Start nothing new. A build/test that will finish within ~10 minutes may finish; otherwise kill it. Kill your VMs, QEMUs, Xvfbs, watchers, monitors and background loops. On mdai: delete anything you created outside R's pool and restore any device you rebound (AX200 back to iwlwifi).
+
+2. CAPTURE UNLANDED WORK. Pending wave sets stay as they are: R exports every pending set to a git branch. Anything NOT in a pending set (local edits, overlays, half-done work): copy it, preserving repo-relative paths, to
+   /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/handoff/<TRACK>/overlay/
+   with a short NOTES.txt saying what state it's in (builds? tested? which baseline).
+
+3. WRITE /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/handoff/<TRACK>.md :
+   - what you own (files, subsystems);
+   - what landed (set ids);
+   - pending set ids with their --after chains and claims;
+   - unsubmitted work and where it is (step 2);
+   - open bugs, with evidence and what's been ruled out;
+   - exact next steps, in order;
+   - external inputs needed (firmware tags + sha256, Linux/IGT/Mesa versions, mdai usage, fetch scripts).
+   Also copy small essential specs/docs/scripts from your scratch dir into handoff/<TRACK>/ (text only, each < 1 MB). NO binaries, EFIs, disk images, firmware, .so, logs > 1 MB, and nothing containing SSIDs, MAC addresses of real hardware, email addresses or hostnames of real machines.
+
+4. Do NOT touch git yourself, and do not write into the repo. R/Z do the commits.
+
+5. Reply to main with exactly "HANDOFF <TRACK> done" plus one line of anything urgent, then stop.

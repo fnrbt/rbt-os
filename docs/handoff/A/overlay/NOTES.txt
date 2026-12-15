@@ -1,0 +1,21 @@
+Track A unsubmitted work (not in any pending set)
+
+fakegpu/qemu/device/tree/hw/audio/hda-intel-hdmi.c
+  State: edited, NOT COMPILED, NOT TESTED. The QEMU build was killed at wind-down.
+  Base: the shared-tree copy of 2026-12-15 (identical to the shared file when the
+  edit started). Diff: ../docs/hdmi-codec-pattern-check.diff.
+  What it adds:
+  - A per-converter pcmpat pattern check for the iDisp codec (16-bit stereo only),
+    the same as hda-realtek-alc.c.
+  - Route tracking. A frame counts as "sink" when all of these hold: the converter
+    has DIGEN set, a pin has OUT enabled and its conn_sel equals this converter,
+    and the pin's port has AUDIO_OUTPUT_ENABLE (codec PD) from the GPU model.
+    ELD valid is not required (i915 leaves the hardware ELD invalid).
+  - Whether an audio infoframe was transmitted (DIP packet 0, type 0x84, xmit set).
+  - A log line when the stream stops (or on a stream change, or a link reset in D3):
+    "hda-intel-hdmi: playback seq N cvt 0xNN tag T fmt F frames .. pattern ok .. bad ..
+     tail .. lead-zero .. sink .. pin 0xNN port P ch C infoframe I"
+  - Migration fields are added to vmstate. version_id was not bumped; consider
+    bumping it.
+  Purpose: frame-exact verification of OS HDMI/DP playback (coordinator task 1).
+  The codec goes in through Q (the QEMU tree owner), like Q3.

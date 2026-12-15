@@ -1,0 +1,206 @@
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackA/tmp/hda-intel-hdmi.c.orig	2026-12-15 03:33:55.361855695 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackA/q/src/hw/audio/hda-intel-hdmi.c	2026-12-15 03:34:02.343885441 -0800
+@@ -94,6 +94,15 @@
+     bool running;
+     int64_t start_ns;
+     uint64_t bytes_done;
++    /* playback pattern check (fakegpu/multi/audio/pcmpat.c) and routing */
++    uint32_t seq;
++    bool have_phase;
++    uint32_t phase;
++    uint64_t pat_frames, pat_ok, pat_bad, pat_tail, pat_skipped;
++    uint64_t to_sink;          /* frames sent while the route to a sink was live */
++    int32_t sink_pin;          /* last live route: pin index, -1 none */
++    int32_t sink_port;
++    uint8_t sink_ifr;          /* audio infoframe (DIP packet 0) transmitted */
+ } HDMICvt;
+ 
+ struct HDAIntelHDMIState {
+@@ -102,6 +111,7 @@
+     uint8_t afg_power;
+     uint32_t subsystem;
+     uint8_t vendor_param;
++    uint32_t stream_seq;
+     HDMICvt cvt[NUM_CVTS];
+     HDMIPin pin[NUM_PINS];
+ 
+@@ -217,6 +227,99 @@
+     return ch * cont;
+ }
+ 
++/*
++ * Where converter c's samples go: the pin (device entry) that selects it with
++ * its output enabled, on a port whose transcoder has audio output enabled by
++ * the display engine (AUD_PIN_ELD_CP_VLD AUDIO_OUTPUT_ENABLE, the codec's
++ * presence detect), with the converter's digital output on (DIGEN).
++ * ELD valid is not needed: i915 conveys the ELD through the audio component
++ * and leaves the hardware ELD invalid.  Returns the pin index or -1.
++ */
++static int hdmi_route(HDAIntelHDMIState *s, int c, int *port)
++{
++    int p, d;
++
++    *port = -1;
++    if (!(s->cvt[c].dig1 & 1)) {
++        return -1;
++    }
++    for (p = 0; p < NUM_PINS; p++) {
++        HDMIPin *pin = &s->pin[p];
++        if (!(pin->pinctl & 0x40)) {
++            continue;
++        }
++        for (d = 0; d < NUM_DEVS; d++) {
++            bool pd, eldv;
++            if (pin->dev[d].conn_sel != c) {
++                continue;
++            }
++            hdmi_pin_state(s, p, d, &pd, &eldv, NULL, 0);
++            if (pd) {
++                *port = p;
++                return p;
++            }
++        }
++    }
++    return -1;
++}
++
++static uint16_t pat_l(uint32_t n) { return (uint16_t)(n * 3u + 0x1234u); }
++static uint16_t pat_r(uint32_t n) { return pat_l(n) ^ 0x5a5a; }
++
++static void hdmi_play_check(HDAIntelHDMIState *s, int ci, const uint8_t *buf,
++                            uint32_t len)
++{
++    HDMICvt *c = &s->cvt[ci];
++    uint64_t frames = 0;
++    int port, p;
++
++    if ((c->format & 0x00ff) != 0x0011) {       /* 16-bit, 2 channels */
++        return;
++    }
++    for (uint32_t i = 0; i + 4 <= len; i += 4) {
++        uint16_t l = buf[i] | buf[i + 1] << 8, r = buf[i + 2] | buf[i + 3] << 8;
++        if (!c->have_phase) {
++            if (l == 0 && r == 0) {
++                c->pat_skipped++;
++                continue;
++            }
++            c->phase = (uint16_t)(l - 0x1234u) * 0xaaabu & 0xffff;
++            c->have_phase = true;
++        }
++        c->pat_frames++;
++        if (l == pat_l(c->phase) && r == pat_r(c->phase)) {
++            c->pat_ok++;
++            c->pat_bad += c->pat_tail;
++            c->pat_tail = 0;
++        } else {
++            c->pat_tail++;
++        }
++        c->phase++;
++        frames++;
++    }
++    p = hdmi_route(s, ci, &port);
++    if (p >= 0) {
++        HDMIDev *dev = &s->pin[p].dev[0];
++        c->to_sink += frames;
++        c->sink_pin = p;
++        c->sink_port = port;
++        c->sink_ifr = (dev->dip_xmit[0] & 0xc0) != 0 && dev->dip[0][0] == 0x84;
++    }
++}
++
++static void hdmi_stream_log(HDAIntelHDMIState *s, int ci)
++{
++    HDMICvt *c = &s->cvt[ci];
++
++    fprintf(stderr, "hda-intel-hdmi: playback seq %u cvt 0x%02x tag %u fmt 0x%04x "
++            "frames %" PRIu64 " pattern ok %" PRIu64 " bad %" PRIu64 " tail %" PRIu64
++            " lead-zero %" PRIu64 " sink %" PRIu64 " pin 0x%02x port %d ch %u"
++            " infoframe %u\n", c->seq, cvt_nids[ci], c->stream >> 4, c->format,
++            c->pat_frames, c->pat_ok, c->pat_bad, c->pat_tail, c->pat_skipped,
++            c->to_sink, c->sink_pin >= 0 ? pin_nids[c->sink_pin] : 0,
++            c->sink_port, c->chan_count + 1u, c->sink_ifr);
++}
++
+ static void hdmi_dma_arm(HDAIntelHDMIState *s)
+ {
+     int i;
+@@ -258,8 +361,10 @@
+             if (!hda_codec_xfer(&s->hda, c->stream >> 4, true, buf, n)) {
+                 /* controller stream gone: stop until it restarts */
+                 c->running = false;
++                hdmi_stream_log(s, i);
+                 break;
+             }
++            hdmi_play_check(s, i, buf, n);
+             c->bytes_done += n;
+             left -= n;
+         }
+@@ -274,8 +379,16 @@
+         c->running = true;
+         c->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+         c->bytes_done = 0;
+-    } else if (!running) {
++        c->seq = ++s->stream_seq;
++        c->have_phase = false;
++        c->phase = 0;
++        c->pat_frames = c->pat_ok = c->pat_bad = c->pat_tail = c->pat_skipped = 0;
++        c->to_sink = 0;
++        c->sink_pin = c->sink_port = -1;
++        c->sink_ifr = 0;
++    } else if (!running && c->running) {
+         c->running = false;
++        hdmi_stream_log(s, c - s->cvt);
+     }
+ }
+ 
+@@ -527,7 +640,10 @@
+         cv->stream = payload;
+         if ((old >> 4) != (payload >> 4)) {
+             /* moved to another stream: (re)start pacing on the next start */
+-            cv->running = false;
++            if (cv->running) {
++                cv->running = false;
++                hdmi_stream_log(s, c);
++            }
+             hdmi_dma_arm(s);
+         }
+         return 0;
+@@ -683,7 +799,10 @@
+     if (bus->link_reset && s->afg_power == 3) {
+         dbg(s, 1, "link reset in D3: context kept");
+         for (i = 0; i < NUM_CVTS; i++) {
+-            s->cvt[i].running = false;
++            if (s->cvt[i].running) {
++                s->cvt[i].running = false;
++                hdmi_stream_log(s, i);
++            }
+         }
+         if (s->dma_timer) {
+             timer_del(s->dma_timer);
+@@ -737,6 +856,18 @@
+         VMSTATE_BOOL(running, HDMICvt),
+         VMSTATE_INT64(start_ns, HDMICvt),
+         VMSTATE_UINT64(bytes_done, HDMICvt),
++        VMSTATE_UINT32(seq, HDMICvt),
++        VMSTATE_BOOL(have_phase, HDMICvt),
++        VMSTATE_UINT32(phase, HDMICvt),
++        VMSTATE_UINT64(pat_frames, HDMICvt),
++        VMSTATE_UINT64(pat_ok, HDMICvt),
++        VMSTATE_UINT64(pat_bad, HDMICvt),
++        VMSTATE_UINT64(pat_tail, HDMICvt),
++        VMSTATE_UINT64(pat_skipped, HDMICvt),
++        VMSTATE_UINT64(to_sink, HDMICvt),
++        VMSTATE_INT32(sink_pin, HDMICvt),
++        VMSTATE_INT32(sink_port, HDMICvt),
++        VMSTATE_UINT8(sink_ifr, HDMICvt),
+         VMSTATE_END_OF_LIST()
+     }
+ };
+@@ -748,6 +879,7 @@
+         VMSTATE_UINT8(afg_power, HDAIntelHDMIState),
+         VMSTATE_UINT32(subsystem, HDAIntelHDMIState),
+         VMSTATE_UINT8(vendor_param, HDAIntelHDMIState),
++        VMSTATE_UINT32(stream_seq, HDAIntelHDMIState),
+         VMSTATE_STRUCT_ARRAY(cvt, HDAIntelHDMIState, NUM_CVTS, 1,
+                              vmstate_hdmi_cvt, HDMICvt),
+         VMSTATE_STRUCT_ARRAY(pin, HDAIntelHDMIState, NUM_PINS, 1,

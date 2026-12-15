@@ -1,0 +1,9 @@
+G3 overlay, baseline bb5b678924e39d87. Files are baseline copies plus G3 hunks:
+- fakegpu/Core/Ppgtt.fs: GtMem.BeginCommand() (page-content cache per command, not per slice) + header comment
+- fakegpu/Core/Cs.fs: mem.BeginCommand() at the top of each command in Cs.run
+- fakegpu/Core/Guc.fs: one log line per WOPCM register write (write-once logic unchanged)
+- fakegpu/Core/Tests/Tests.fs: testWopcm (ADL-S, ADL-P, GOP-only laptop seed)
+State:
+- On the pre-bb5b678 tree these hunks built, passed 769/769 coretests and passed the waitboost/accept_linux runs.
+- NOT yet built on bb5b678.
+Claims and context: ../../G3.md. Diagnostics (not for landing): ../diag/.

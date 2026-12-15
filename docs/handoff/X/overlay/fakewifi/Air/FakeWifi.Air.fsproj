@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Shared Wi-Fi radio environment: the air medium, access points (open/WPA2/WPA3),
+       802.11 frame helpers and crypto.  Device-independent: used by every fake
+       Wi-Fi device model (fakewifi AX211, MT7922, ...). -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>FakeWifi.Air</AssemblyName>
+    <RootNamespace>FakeWifi.Air</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <WarnOn>3390</WarnOn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Clock.fs" />
+    <Compile Include="Medium.fs" />
+    <Compile Include="Crypto.fs" />
+    <Compile Include="Ieee80211.fs" />
+    <Compile Include="Eapol.fs" />
+    <Compile Include="Ap.fs" />
+    <Compile Include="Sae.fs" />
+    <Compile Include="Env.fs" />
+  </ItemGroup>
+</Project>

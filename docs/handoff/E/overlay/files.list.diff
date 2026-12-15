@@ -1,0 +1,65 @@
+--- os/files.txt	2026-12-15 03:12:35.717452236 -0800
++++ .cache/E-dev/files.list	2026-12-15 03:18:59.598003258 -0800
+@@ -1,60 +1 @@
+-# OS kernel source list, in compile order: the single source of truth.
+-# Read by scripts/os_files.sh (bash consumers) and tools/build/b (efi_files).
+-# One path per line, relative to the repo root; '#' starts a comment.
+-os/base.fs
+-os/pci.fs
+-os/ioapic.fs
+-os/page.fs
+-os/virtio.fs
+-os/scsi.fs
+-os/ipc.fs
+-os/proc.fs
+-# GPU BO + fence layer (track J3): device-agnostic, before every GPU driver
+-os/gpu_bo.fs
+-os/crypto.fs
+-os/acpi_client.fs
+-os/input.fs
+-os/gpu_drv.fs
+-fakegpu/regs/intel_regs.fs
+-os/font.fs
+-os/gfx.fs
+-os/gpu_virtio.fs
+-os/intel_vbt.fs
+-os/gpu_intel.fs
+-os/intel_disp.fs
+-os/intel_dpaux.fs
+-os/intel_tc.fs
+-os/intel_edid.fs
+-os/intel_pll.fs
+-os/intel_dp.fs
+-os/intel_modeset.fs
+-os/intel_hpd.fs
+-# Intel GT: GT owner proc, client lib, compute, self-test (track J3)
+-os/gt_intel.fs
+-os/gt_proc.fs
+-os/gt_client.fs
+-os/gkp_samples.fs
+-os/gt_compute.fs
+-os/gt_test.fs
+-os/gpu_amd.fs
+-os/net.fs
+-os/udp.fs
+-os/tcp.fs
+-fakenic/regs/igc_regs.fs
+-os/igc.fs
+-os/igc_test.fs
+-os/acpi_scan.fs
+-os/lpss_i2c.fs
+-os/pch_gpio.fs
+-os/i2c_hid.fs
+-os/ec.fs
+-os/xhci.fs
+-os/blk.fs
+-os/fat32.fs
+-os/jfs.fs
+-os/vfs.fs
+-os/vmx.fs
+-os/ap.fs
+-os/user_blobs.fs
+-os/usermode.fs
+-os/kernel.fs
++.cache/E-dev/os/base.fs .cache/E-dev/os/pci.fs .cache/E-dev/os/ioapic.fs .cache/E-dev/os/page.fs .cache/E-dev/os/virtio.fs .cache/E-dev/os/scsi.fs .cache/E-dev/os/ipc.fs .cache/E-dev/os/proc.fs .cache/E-dev/os/gpu_bo.fs .cache/E-dev/os/crypto.fs .cache/E-dev/os/acpi_client.fs .cache/E-dev/os/input.fs .cache/E-dev/os/gpu_drv.fs fakegpu/regs/intel_regs.fs .cache/E-dev/os/font.fs .cache/E-dev/os/gfx.fs .cache/E-dev/os/gpu_virtio.fs .cache/E-dev/os/intel_vbt.fs .cache/E-dev/os/gpu_intel.fs .cache/E-dev/os/intel_disp.fs .cache/E-dev/os/intel_dpaux.fs .cache/E-dev/os/intel_tc.fs .cache/E-dev/os/intel_edid.fs .cache/E-dev/os/intel_pll.fs .cache/E-dev/os/intel_dp.fs .cache/E-dev/os/intel_modeset.fs .cache/E-dev/os/intel_hpd.fs .cache/E-dev/os/gt_intel.fs .cache/E-dev/os/gt_proc.fs .cache/E-dev/os/gt_client.fs .cache/E-dev/os/gkp_samples.fs .cache/E-dev/os/gt_compute.fs .cache/E-dev/os/gt_test.fs .cache/E-dev/os/gpu_amd.fs .cache/E-dev/os/comp_proto.fs .cache/E-dev/os/net.fs .cache/E-dev/os/udp.fs .cache/E-dev/os/tcp.fs fakenic/regs/igc_regs.fs .cache/E-dev/os/igc.fs .cache/E-dev/os/igc_test.fs .cache/E-dev/os/acpi_scan.fs .cache/E-dev/os/lpss_i2c.fs .cache/E-dev/os/pch_gpio.fs .cache/E-dev/os/i2c_hid.fs .cache/E-dev/os/ec.fs .cache/E-dev/os/xhci.fs .cache/E-dev/os/bdev.fs .cache/E-dev/os/nvme.fs .cache/E-dev/os/ahci.fs .cache/E-dev/os/blk.fs .cache/E-dev/os/fat32.fs .cache/E-dev/os/jfs.fs .cache/E-dev/os/vfs.fs .cache/E-dev/os/storage.fs .cache/E-dev/os/enc_proto.fs .cache/E-dev/os/h264enc.fs .cache/E-dev/os/cap_stub.fs .cache/E-dev/os/enc_svc.fs .cache/E-dev/os/mp4mux.fs .cache/E-dev/os/recorder.fs .cache/E-dev/os/vmx.fs .cache/E-dev/os/ap.fs .cache/E-dev/os/user_blobs.fs .cache/E-dev/os/usermode.fs .cache/E-dev/os/kernel.fs
+\ No newline at end of file

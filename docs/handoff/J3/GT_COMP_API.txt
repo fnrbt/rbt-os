@@ -1,0 +1,174 @@
+GT compositor message API, v2 (implemented: overlay3/os/gt_comp.fs + gt_client.fs) (J3). Agree with G4 (kernels) and J (compositor).
+==================================================================================
+
+Conventions (K's globals design; doc pending): each message is a [<Struct>]
+with [<Message(kind)>]. Fields are fixed-width scalars only. Kind is unique
+per type, and the layout hash covers field types and order. No physical or
+CPU addresses ever cross procs; only handles, offsets and fences do.
+
+Transport: the client sends a msg on gtReqRing; the GT proc copies the struct
+out, releases the msg, and replies on the ring named in the header. Each
+client (gpuProc's compositor included) passes its own reply ring, so replies
+never mix.
+
+Message = K's 8-byte header (kind:16 | size:16 | layout hash:32), then the
+fields. Kinds (GT range 0x0300-0x03FF):
+  0x0301 GT_BO_ALLOC, 0x0302 GT_BO_GGTT, 0x0303 GT_BO_FREE,
+  0x0304 GT_KERNEL_LOAD, 0x0305 GT_BATCH, 0x0306 GT_OPEN_T (Val = cid),
+  0x0380 GtReply.
+Common fields (24 bytes), first in every request:
+  Cid:int  Tag:int  InFence:int  Pad:int  ReplyRing:int64
+    Cid      from GT_OPEN (one per client proc)
+    InFence  0, or a GT fence that must signal before the job runs
+             (cross-engine order). Same-engine jobs of a client keep order.
+
+Reply (every request):
+GtReply (kind 0x0380) = { Status:int; Fence:int; Tag:int; Val:int; Val2:int64 }
+  Status 0 ok, <0 error (-1 bad arg/bounds, -2 bad handle, -3 no space, -4 banned)
+  Fence  (timeline<<24 | seq), 0 = complete. Done test: gpuFenceDone f, a read
+         of shared fence memory. Blocking wait: GT_WAIT f.
+
+Input is hostile. The GT proc validates every handle (it must belong to the
+client's cid: handles are per-client capabilities, so cross-client use is
+transferred by message, never guessed). It also checks that
+off + pitch*(h-1) + w*4 <= BO size for every surface, and clips every rect to
+the surface. A bad op fails the whole request with -1, and nothing reaches the GPU.
+
+Surface = 7 ints inline: Bo, Off, Pitch(bytes), Fmt, W, H, Tiling
+  Fmt: 1 XRGB8888 (BGRA bytes, alpha ignored), 2 ARGB8888 premultiplied
+       (BGRA bytes); kernel sources also 3 RGB565, 4 R8.
+  Tiling: 0 linear, 1 X-tiled (dst of FILL/COPY on the tiled seeds;
+          kernels: linear only in v0).
+
+Memory
+------
+GT_BO_ALLOC (op 20): {hdr; Bytes:int; Flags:int; Align:int}
+  Flags: BO_SCANOUT(8) | cache (WC/UC); SCANOUT memory comes from the GT
+  proc (system memory today, stolen later; the caller doesn't choose).
+  Reply Val = bo handle (owned by the cid).
+GT_BO_GGTT (op 25): {hdr; Bo:int}. Reply Val2 = GGTT offset of a SCANOUT bo
+  (pinned in the GGTT for the BO's life). This is the device's GPU-virtual
+  offset that PLANE_SURF takes, not a CPU address. -1 for non-scanout BOs.
+(GT_FW_FB dropped: display registers belong to the GPU proc, J.)
+GT_BO_FREE {hdr; Bo}: unbinds the GGTT, unmaps, drops the handle.
+SYS BOs above 2 MiB are backed by 2 MiB chunks (GPU-contiguous only).
+(GT_FILL_PHYS retires once J moves to BOs.)
+
+Compositor work: GT_BATCH (op 27)
+---------------------------------
+[<Struct>] {hdr; N:int; pad:int} then N (1..16) fixed 256-byte op slots.
+Each slot is one of the structs below (first field = op kind). One fence
+covers the whole batch: it signals when every op is done. Ops run in order;
+the GT proc orders blitter and render ops inside the batch itself
+(PIPE_CONTROL / MI_FLUSH_DW + semaphore), so the client needs no InFence
+within a batch.
+
+[<Struct>] type GtOpFill =   // kind 1: XY_FAST_COLOR_BLT, bcs0
+  { mutable Kind:int; mutable Color:int
+    mutable Bo:int; mutable Off:int; mutable Pitch:int; mutable Fmt:int; mutable W:int; mutable H:int; mutable Tiling:int
+    mutable X:int; mutable Y:int; mutable RW:int; mutable RH:int }
+
+[<Struct>] type GtOpCopy =   // kind 2: XY_FAST_COPY_BLT, bcs0; same format both sides
+  { mutable Kind:int; mutable Pad:int
+    mutable SBo:int; mutable SOff:int; mutable SPitch:int; mutable SFmt:int; mutable SW:int; mutable SH:int; mutable STiling:int
+    mutable DBo:int; mutable DOff:int; mutable DPitch:int; mutable DFmt:int; mutable DW:int; mutable DH:int; mutable DTiling:int
+    mutable SX:int; mutable SY:int; mutable DX:int; mutable DY:int; mutable RW:int; mutable RH:int }
+
+Compute ops (rcs0, G4 kernel packages)
+--------------------------------------
+GT_KERNEL_LOAD (op 23): register a GKP v1 package for this client.
+[<Struct>] type GtReqKLoad = { mutable Op:int; mutable Cid:int; mutable Tag:int; mutable InFence:int
+                               mutable PkgBuf:int; mutable Bytes:int }
+  PkgBuf is a buf handle (M's bufs) holding the .gkp bytes. The GT proc checks
+  the FNV checksum and the header, copies the ISA into its own GPU memory and
+  drops its ref on PkgBuf. The reply's Val is a kernel id (per client; freed on
+  close).
+
+GtOpKernel (kind 3, in a GT_BATCH slot): dispatch over a dest rect, rcs0.
+[<Struct>] type GtOpKernel =
+  { mutable Kind:int; mutable Kid:int; mutable NSurf:int; mutable Pad:int   // NSurf 1..4; surface 0 = destination
+    S0..S3 each: Bo, Off, Pitch, Fmt, W, H, Tiling   (28 ints, flattened: S0Bo ... S3Tiling)
+    mutable X:int; mutable Y:int; mutable RW:int; mutable RH:int      // dest rect
+    mutable P0..P7:int }                                               // kernel params
+  Kernel ids: from GT_KERNEL_LOAD (op 23, header + PkgBuf:int + Bytes:int; reply Val = kid).
+
+Kernel ABI (for G4; the GT proc builds this, the kernel relies on it):
+  Binding table slot i = surface i as a RAW buffer: base = BO GPU VA + Off,
+    size = BO size - Off. Same RENDER_SURFACE_STATE as today's samples
+    (SURFTYPE_BUFFER, RAW, MOCS from the BO's cache mode).
+  CURBE: the package's CURBE template (gkp CURBE off/len), then the GT proc
+    overwrites these dwords (they must exist, at least 32 dwords total):
+      dw0..3   X, Y, RW, RH         dest rect
+      dw4..7   S0..S3 pitch (bytes)
+      dw8..11  S0..S3 Fmt
+      dw12..15 S0..S3 W | H<<16
+      dw16..23 P0..P7
+  Walker: SIMD width from the package (WALKER_SIMD). Thread groups are 2D:
+    X groups = ceil(RW / (simd * gx)), Y groups = ceil(RH / gy), where gx,gy
+    is the group shape in threads. Proposal: a new GKP header dword 30
+    GROUP_SHAPE = gx | gy<<8, defaulting to 1x1 if 0 (G4's call). Each lane
+    handles pixel (X + gidx*simd*gx + tx*simd + lane, Y + gidy*gy + ty) and
+    masks itself off outside the rect. The right-edge mask comes from
+    RIGHT_MASK as today; the GT proc recomputes it from RW.
+  Completion: the GT proc appends PIPE_CONTROL (CS stall, DC flush) and the
+    fence write itself; kernels do nothing special.
+
+Kernel set wanted from G4 (premultiplied ARGB8888 unless noted):
+  K_BLEND_OVER  dst = src + dst*(1-src.a); P0 = global alpha 0..255 (255 =
+                opaque); S0 = dst (read+write), S1 = src (same size as rect,
+                origin at P1,P2 in src)
+  K_SCALE       bilinear: S0 = dst rect, S1 = src; P0..P3 = src rect x,y,w,h
+                in 16.16 fixed point
+  K_CONVERT     S1 Fmt -> S0 Fmt (XRGB<->ARGB, RGB565->XRGB, R8 mask *
+                color P0); one kernel with a Fmt switch, or one per pair
+  (optional) K_BLEND_MASK  dst = color(P0)*mask(S1.a8) over dst, for glyphs
+  CPU references for each go in the J3 self-test, like vadd/saxpy today.
+
+Ordering and lifetime
+---------------------
+- Each client has one bcs and one rcs context; jobs on one engine run in
+  submission order. Mixing engines needs InFence (the GT proc holds the
+  job until that fence signals, then submits).
+- The GT proc refs every BO a job names until the job retires, so the client
+  may drop its handles straight after submitting.
+- Hang or fault: the job's fence signals with an error (gpuFenceError f = 1)
+  and the context is banned after repeats (i915 semantics). The compositor
+  falls back to the CPU path for that frame.
+- Scanout BOs: the GPU proc allocates its fbs with GT_BO_ALLOC SCANOUT,
+  programs PLANE_SURF from GT_BO_GGTT, and flips when gpuFenceDone f.
+- Boot order: no hard dependency. The GPU proc starts on its own CPU fbs (or
+  the adopted firmware fb) and switches to GT BOs once GT_OPEN answers. If
+  the GT proc is absent or fails, the GPU proc stays on the CPU path.
+
+Open questions
+--------------
+G4: the GROUP_SHAPE dword; kernel names and ids in GkpSamples; whether
+    SCALE wants a sampler (SAMPLER_STATE + 2D surface) instead of RAW loads.
+    v0 proposes RAW loads plus manual bilinear, to keep the sampler out.
+J:  formats your compositor needs; whether one message per op is OK or you
+    want a GT_BATCH (n ops, one fence) for many small damage rects; how many
+    in-flight jobs you expect per frame.
+
+v2 notes (implementation)
+-------------------------
+- Kernel ABI per G4_KERNEL_ABI.txt v0.2: BTI 0..3 = S0..S3 (RAW, whole BO from
+  Off), BTI 4 = PARAMS (32 dwords: rect, pitches, Fmt|tiling<<8, W|H<<16,
+  P0..P7); CURBE from the package; walker X = ceil(RW/LOCAL_X),
+  Y = ceil(RH/LOCAL_Y). Kernel rects must lie inside S0 (no clipping, since
+  the kernels' source offsets would shift).
+- Blits clip to the surfaces. X-tiled fill uses XY_COLOR_BLT (XY_FAST_COLOR
+  has no X tiling on gen12); copies use XY_FAST_COPY_BLT (linear or X on
+  either side).
+- Kernel state and batches live in a per-client 1 MiB scratch BO (4 slots,
+  each 16 x 16 KiB). A 5th batch in flight gets -3 (busy).
+- A batch runs as per-engine parts (consecutive ops on one engine form one
+  job). The GT proc submits the next part only after the previous part has
+  completed without error. The batch fence lives on a per-client software
+  timeline: it signals after the last part, and it signals WITH ERROR if any
+  part or the InFence failed (later parts are then dropped and never run).
+  A failure bans that timeline, so batches queued behind it fail as well;
+  the next batch starts on a fresh timeline unless the client's contexts
+  are banned. Up to 4 batches can be queued per client.
+- Client helpers (gt_client.fs): gtcOpenT, gtcAlloc, gtcGgtt, gtcFree,
+  gtcKLoad / gtcKLoadPkg, gtbNew, gtbFill, gtbCopy, gtbKernel, gtbKSurf,
+  gtbKParam, gtbSubmit.

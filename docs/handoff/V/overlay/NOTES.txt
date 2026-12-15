@@ -1,0 +1,30 @@
+Track V unsubmitted work (repo-relative paths). Full files, not diffs.
+
+Layering: shared baseline + pending M2 + V3 + V4 (all queued, see ../../V.md),
+then these files on top. Apply as a wave overlay chained --after V4 (and Kdoc
+for docs/globals-design.md).
+
+overlay/ = V5 + fwsvc combined:
+  V5 (PART_VM / FSCVM-* writable VM disks, partFindName, partScanDone flag,
+      storage VM-disk check, FSCVM-selftest partition in test images):
+      os/bdev.fs, os/storage.fs, scripts/storage/mkimg.sh, scripts/storage/verify.py
+      STATE: `w selftest V5 <ovl> --after V4` PASSED on baseline d4a6c70f
+      (selftest-V5-1215-031000). A local run meant to confirm the new
+      verify.py FSCVM checks actually fired was killed by the wind-down, so
+      those 2 checks are unconfirmed (the claim passed, so they did not fail).
+  fwsvc (firmware service, NEW, NOT BUILT, NOT RUN):
+      os/fwsvc.fs (new), os/files.txt (+os/fwsvc.fs after os/storage.fs),
+      os/kernel.fs (+`let _ = fwsvcInit ()` after `let _ = storageInit ()`),
+      docs/globals-design.md (Kdoc's file + row 0x0F00-0x0FFF V),
+      scripts/storage/mkimg.sh (ESP gets firmware/fsc-test/Known-Firmware_Long.Name.bin),
+      scripts/storage/verify.py (checks [FW] known file size/crc + self-test PASS),
+      scripts/storage/run_qemu.sh (STOP waits for "[STOR] DONE|[FW] self-test").
+  os/nvme.fs, os/ahci.fs here = V4 content (identical to the pending V4 set);
+  included only so the overlay builds standalone on baseline+M2+V3.
+
+v5-overlay/ = V5 alone (the 4 files above), selftest-PASSED.
+
+os/files.txt and os/kernel.fs in overlay/ are based on V3's versions
+(V3 restores the bdev/nvme/ahci/storage entries and the storageInit hook that
+J3b's stale overlay deleted). Re-derive them with `w rebase` if the baseline
+moved; do NOT copy them over a newer shared file.

@@ -1,0 +1,48 @@
+X2 unsubmitted overlay (MT7922 / mt7921e model), repo-relative paths.
+
+Baseline: shared tree + pending sets X/1215-020734-1427076 and X2/1215-032112-2044456
+(this overlay is ON TOP of X2/1215-032112; files here are the full new versions of the
+files that differ from that set / the shared tree).  Apply after both sets land.
+
+State: BUILDS clean (tools/build/dn publish of NativeMt7922, 2026-12-15 03:35).
+Tested: only partially; first run (c12: TESTS="probe up psc wowlan apdeauth") was
+in flight at wind-down (see X2.md for its result, if any).  NOT selftested, NOT submitted.
+
+What is in it (work items from main: 6 GHz/PSC scan, AP deauth/disassoc, WoWLAN):
+- Core/Scan.fs: 6 GHz firmware scan rules: probe requests only on PSC channels
+  (ch % 16 = 5) after a 20 TU probe delay; non-PSC 6 GHz channels passive; logs the
+  6 GHz channel list per scan ("(k PSC, n non-PSC)"); summary probes6g / passive6g.
+- Core/Firmware.fs: EXT RADIO_ON_OFF_CTRL ctrlid 1/2/3 = LED only (was wrongly radio
+  on/off; the driver sends OFF_LED at PCI suspend, where WoWLAN keeps the MAC on);
+  EXT MAC_INIT_CTRL {enable, band} now switches the MAC/radio; HIF suspend state:
+  unsolicited events are held while the host interface is suspended and delivered at
+  HIF resume (command responses still go out).
+- Core/Wow.fs (new, in fsproj after Pm.fs): UNI SUSPEND (MODE_SETTING, WOW_CTRL,
+  WOW_GPIO_PARAM, WOW_PATTERN) and UNI HIF_CTRL; while HIF-suspended frames are not
+  DMA'd; magic packet / pattern / disconnect / beacon-lost / any triggers; a match
+  asserts PME# via PciConfig.AssertPme (PMCSR.PME_Status if PME_En).
+- Core/Pm.fs: OFFLOAD ARP/ND modes (2 = list update, option 1 = runtime answering;
+  1 = suspend on; 0 = off) -- before, the suspend command (mode 1, 0 addresses) would have
+  wiped the table; GTK_REKEY tlv (data / on / off); HostAsleep (forces PS, ARP offload in
+  WoW); beacon-loss hook; fw_arp_wow counter.
+- Core/Data.fs: Plain(frame, wcid, addrType) (decrypted view for WoW matching);
+  rx_dec_mgmt counter (CCMP-protected robust mgmt frames decrypted, e.g. PMF deauth).
+- Core/Radio.fs: WowRx hook: frames received while fw.HifSuspended go to the WoW filter;
+  rx_wow counter.
+- Core/PciConfig.fs: PmeEnabled, AssertPme().
+- Core/Device.fs: wiring; controls "wired arp IP [delay]" (delay now via WiredArp),
+  "wired magic MAC", "wired wow-arm MAC IP" (echo-request handshake now; ARP/echo/magic at
+  +300/600/900 ms model time after the next HIF suspend).
+- harness/run_mt7922.sh: env composed per test (BASE_ENV + roam APs + fsc-6g-np on 6g:1
+  non-PSC for "psc"); bridge gets model.log.
+- harness/mt7922_ctl.py: "[ctl] pme-relay on" -> next "PME# asserted" in model.log is
+  relayed as HMP "sendkey shift" (i8042 wakeup; QEMU pc has no PME# -> GPE route; same
+  approach as fakenic/rtl8125 hostctl).
+- harness/mt7922_guest.sh: ctl() moved to the top; new tests psc, wowlan, apdeauth,
+  apdisassoc (ap_kick_test: open + WPA3/PMF; expects AP reason, not locally generated,
+  then reconnect).
+- harness/mt7922_verdict.py: psc (PSC-only list reached fw, full list too, 6 GHz probes,
+  passive non-PSC visits), wowlan (ordered model-log steps + PME relay + rx_held +
+  fw_arp_wow + wakeup_irq 1), apdeauth/apdisassoc (rx_dec_mgmt > 0).
+apdisassoc needs an Air control "ap <key> disassoc [reason]" from track X (requested,
+not yet available).

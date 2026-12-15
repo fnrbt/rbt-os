@@ -1,0 +1,32 @@
+N2 set 5 overlay (UNSUBMITTED). Repo-relative paths. Baseline the files were checked out at: d4a6c70faeebf9d6.
+These are FULL files, and they INCLUDE set 2's changes (os/netdev.fs, os/rtl8125.fs, os/ndtest.fs,
+os/kernel.fs, os/files.txt, fakenic/multi/nic2/host.sh). Set 2 = pending N2/1215-015455-1269106.
+Apply AFTER set 2 lands: 3-way merge against the then-current tree (w rebase or equivalent).
+Known merge points: os/net.fs (L's pending set edits the old virtio stub49 there; this overlay deletes
+that code, so keep ours); os/files.txt (I's pending set removes the os/igc_test.fs line; keep both changes).
+
+Contents:
+  os/net.fs, os/udp.fs, os/tcp.fs   REWRITTEN: the one netdev stack (helpers, ARP, ICMP, DHCP, TCP for apps)
+  os/netsvc.fs (new)                 netProc: the stack proc + app ring protocol (NetMsg, nm* ops) + netBoot
+  os/vnet.fs (new)                   virtio-net netdev driver proc (legacy I/O BAR, MSI-X, watchdog)
+  os/ndtest.fs                       now only an app (client) of the stack; same [ND<n>:kind] lines
+  os/netdev.fs                       + UNREGISTER/slot reuse, ndKindWifi=5, offload API fields (rxQueues,
+                                       ndCapRss, ndTsoBufBytes, ndCtlFeatures=6, stats tso/rxHashed/rxCsumOk/features)
+  os/kernel.fs                       old virtio-net + netProc blocks removed; N2 block: ndInit, netBoot, vnetBoot, rtlBoot, ndTestBoot
+  os/files.txt                       + os/netsvc.fs after tcp.fs, + os/vnet.fs after rtl8125.fs
+  fakenic/multi/vnet/{host,guest}.sh new multi hook, slot 00:06.0, user-net 10.0.4.0/24 (+ unregister self-test)
+  harness/multi/README.md            slot row 00:06.0
+  os/rtl8125.fs, fakenic/multi/nic2/host.sh   as in set 2
+
+TEST STATE:
+  * TESTED (EFI built from this overlay at an earlier state = stack + vnet, before the items below):
+      multi --mode os --machine q35 "nic2 vnet": both PASS (DHCP, ARP, ping 4/4, TCP 256KiB each way, retrans 0, lost 0, route check ok)
+      NIC2_FAULT=1 ... nic2: PASS (lost=1 caught, TEST FAIL, traffic recovered)
+      --mode os nvme (no NIC): quiet, no FAIL
+      set 4 state (vnet driver, old ndtest): --mode os vnet PASS, --mode linux vnet PASS
+  * NOT BUILT / NOT TESTED (added after that): netdev UNREGISTER + slot/subnet reuse + ndtest unregister
+    self-test (vnet hook greps "[ND] unregister test ... ok"); ndKindWifi; DHCP renew on link down->up;
+    offload API fields; TX csum by ndFeatures; software RX checksum verification (netRxCsumOk).
+    First step: build + rerun the three claims below; fix whatever the unregister self-test shows.
+Intended claims: multi --mode os --machine q35 nic2 vnet ; env NIC2_FAULT=1 multi --mode os --machine q35 nic2 ;
+                 multi --mode linux --machine q35 vnet .  Submit --after L (L's resubmission).

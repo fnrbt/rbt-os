@@ -1,0 +1,1243 @@
+== MFX_QM_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 1  Avc
+  DW1    0.. 1  Mpeg2
+  DW1    0.. 1  Jpeg
+== MFX_FQM_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 1  Avc
+  DW1    0.. 1  Mpeg2
+  DW1    0.. 1  Jpeg
+== MFX_PIPE_MODE_SELECT_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  Subopb
+  DW0   21..23  Subopa
+  DW0   24..26  Opcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 3  StandardSelect
+  DW1    4.. 4  CodecSelect
+  DW1    5.. 5  StitchMode
+  DW1    6.. 6  FrameStatisticsStreamoutEnable
+  DW1    7.. 7  ScaledSurfaceEnable
+  DW1    8.. 8  PreDeblockingOutputEnablePredeblockoutenable
+  DW1    9.. 9  PostDeblockingOutputEnablePostdeblockoutenable
+  DW1   10..10  StreamOutEnable
+  DW1   11..11  PicErrorStatusReportEnable
+  DW1   12..12  DeblockerStreamOutEnable
+  DW1   13..13  VdencMode
+  DW1   14..14  StandaloneVdencModeEnable
+  DW1   15..16  DecoderModeSelect
+  DW1   17..17  DecoderShortFormatMode
+  DW1   18..18  ExtendedStreamOutEnable
+  DW2    3.. 3  VdsIldbCalculation
+  DW2    5.. 5  ClockGateEnableForSignals
+  DW2    6.. 6  ClockGateEnableAtSliceLevel
+  DW2   10..10  MpcPref08X8DisableFlagDefault0
+  DW2   14..14  Vlf720IOddHeightInVc1Mode
+  DW2   27..27  VmbSvcTlbDummyFetchDisableForPerformance
+  DW2   28..28  VmbSvcMvReplicationFor8X8EnableErrorHandling
+== MFX_SURFACE_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  Subopb
+  DW0   21..23  Subopa
+  DW0   24..26  Opcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 3  SurfaceId
+  DW2    0.. 1  CrVCbUPixelOffsetVDirection
+  DW2    4..17  Width
+  DW2   18..31  Height
+  DW3    0.. 0  TileWalk
+  DW3    1.. 1  TiledSurface
+  DW3    2.. 2  HalfPitchForChroma
+  DW3    3..19  SurfacePitch
+  DW3   27..27  InterleaveChroma
+  DW3   28..31  SurfaceFormat
+  DW4    0..14  YOffsetForUCb
+  DW4   16..30  XOffsetForUCb
+  DW5    0..15  YOffsetForVCr
+  DW5   16..28  XOffsetForVCr
+== MFX_IND_OBJ_BASE_ADDR_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  Subopcodeb
+  DW0   21..23  SubOpcodea
+  DW0   24..26  CommonOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1   12..31  MfxIndirectBitstreamObjectBaseAddressDecoderAndStitchModes
+  DW2    0..15  MfxIndirectBitstreamObjectDestinationAddressDecoderAndStitchModes4732
+  DW3    0.. 6  MemoryObjectControlState
+  DW3    7.. 8  MfxIndirectBitstreamObjectbaseArbitrationPriorityControl
+  DW3   13..14  MfxIndirectBitstreamObjectTiledResourceMode
+  DW4   12..31  MfxIndirectBitstreamObjectAccessUpperBoundDecoderAndStitchModes
+  DW5    0..15  MfxIndirectBitstreamObjectUpperboundDecoderAndStitchModes4732
+  DW6   12..31  MfxIndirectMvObjectBaseAddress
+  DW7    0..15  MfxIndirectMvObjectBaseAddress4732
+  DW8    0.. 6  MemoryObjectControlState
+  DW8    7.. 8  MfxIndirectMvObjectArbitrationPriorityControl
+  DW8   13..14  MfxIndirectMvObjectDestinationTiledResourceMode
+  DW9   12..31  MfxIndirectMvObjectAccessUpperBound
+  DW10   0..15  MfxIndirectMvObjectUpperbound4732
+  DW11  12..31  MfdIndirectItCoeffObjectBaseAddressDecoderOnly
+  DW12   0..15  MfdIndirectItCoeffObjectBaseAddress4732
+  DW13   0.. 6  MemoryObjectControlState
+  DW13   7.. 8  MfdIndirectItCoeffObjectDesitnationArbitrationPriorityControl
+  DW13  13..14  MfdIndirectItCoeffTiledResourceMode
+  DW14  12..31  MfdIndirectItCoeffObjectAccessUpperBoundDecoderOnly
+  DW15   0..15  MfdIndirectItCoeffObjectUpperbound4732
+  DW16  12..31  MfdIndirectItDblkObjectBaseAddressDecoderOnly
+  DW17   0..15  MfdIndirectItDblkObjectBaseAddress4732
+  DW18   0.. 6  MemoryObjectControlState
+  DW18   7.. 8  MfdIndirectItDblkObjectArbitrationPriorityControl
+  DW18  13..14  MfdIndirectItDblkObjectDestinationTiledResourceMode
+  DW19  12..31  MfdIndirectItDblkObjectAccessUpperBoundDecoderOnly
+  DW20   0..15  MfdIndirectItDblkObjectUpperbound4732
+  DW21  12..31  MfcIndirectPakBseObjectBaseAddressEncoderOnly
+  DW22   0..15  MfcIndirectPakBseObjectBaseAddress4732
+  DW23   0.. 6  MemoryObjectControlState
+  DW23   7.. 8  MfcIndirectPakBseObjectDesitnationArbitrationPriorityControl
+  DW23  13..14  MfcIndirectPakBseObjectDestinationTiledResourceMode
+  DW24  12..31  MfcIndirectPakBseObjectAccessUpperBoundEecoderOnly
+  DW25   0..15  MfcIndirectPakBseObjectUpperbound4732
+== MFX_BSP_BUF_BASE_ADDR_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    6..31  BsdMpcRowStoreScratchBufferBaseAddressReadWrite
+  DW2    0..15  BsdMpcRowStoreScratchBufferBaseAddressReadWrite4732
+  DW3    0.. 6  MemoryObjectControlState
+  DW3    7.. 8  BsdMpcRowStoreScratchBufferArbitrationPriorityControl
+  DW3   12..12  BsdMpcRowStoreScratchBufferCacheSelect
+  DW3   13..14  BsdMpcRowStoreScratchBufferTiledResourceMode
+  DW4    6..31  MprRowStoreScratchBufferBaseAddressReadWriteDecoderOnly
+  DW5    0..15  MprRowStoreScratchBufferBaseAddressReadWrite4732
+  DW6    0.. 6  MemoryObjectControlState
+  DW6    7.. 8  MprRowStoreScratchBufferArbitrationPriorityControl
+  DW6   12..12  MprRowStoreScratchBufferCacheSelect
+  DW6   13..14  MprRowStoreScratchBufferTiledResourceMode
+  DW7    6..31  BitplaneReadBufferBaseAddress
+  DW8    0..15  BitplaneReadBufferBaseAddressReadWrite4732
+  DW9    0.. 6  MemoryObjectControlState
+  DW9    7.. 8  BitplaneReadBufferArbitrationPriorityControl
+  DW9   13..14  BitplaneReadBufferTiledResourceMode
+== MFD_AVC_PICID_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 0  PictureidRemappingDisable
+== MFX_AVC_IMG_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0..15  FrameSize
+  DW2    0.. 7  FrameWidth
+  DW2   16..23  FrameHeight
+  DW3    8.. 9  ImgstructImageStructureImgStructure10
+  DW3   10..11  WeightedBipredIdc
+  DW3   12..12  WeightedPredFlag
+  DW3   13..13  RhodomainRateControlEnable
+  DW3   16..20  FirstChromaQpOffset
+  DW3   24..28  SecondChromaQpOffset
+  DW4    0.. 0  Fieldpicflag
+  DW4    1.. 1  Mbaffflameflag
+  DW4    2.. 2  Framembonlyflag
+  DW4    3.. 3  Transform8X8Flag
+  DW4    4.. 4  Direct8X8Infflag
+  DW4    5.. 5  Constrainedipredflag
+  DW4    6.. 6  Imgdisposableflag
+  DW4    7.. 7  Entropycodingflag
+  DW4    8.. 8  Mbmvformatflag
+  DW4   10..11  Chromaformatidc
+  DW4   12..12  Mvunpackedflag
+  DW4   14..14  Loadslicepointerflag
+  DW4   15..15  Mbstatenabled
+  DW4   16..31  Minframewsize
+  DW5    0.. 0  IntrambmaxbitflagIntrambmaxsizereportmask
+  DW5    1.. 1  IntermbmaxbitflagIntermbmaxsizereportmask
+  DW5    2.. 2  FrameszoverflagFramebitratemaxreportmask
+  DW5    3.. 3  FrameszunderflagFramebitrateminreportmask
+  DW5    7.. 7  IntraIntermbipcmflagForceipcmcontrolmask
+  DW5    9.. 9  MbratectrlflagMbLevelRateControlEnablingFlag
+  DW5   10..11  Minframewsizeunits
+  DW5   16..16  Nonfirstpassflag
+  DW5   27..27  TrellisQuantizationChromaDisableTqchromadisable
+  DW5   28..30  TrellisQuantizationRoundingTqr
+  DW5   31..31  TrellisQuantizationEnabledTqenb
+  DW6    0..11  Intrambmaxsz
+  DW6   16..27  Intermbmaxsz
+  DW7    0.. 0  VslTopMbTrans8X8Flag
+  DW7   16..16  BspEncoderEcoEnable
+  DW8    0.. 7  Slicedeltaqppmax0
+  DW8    8..15  Slicedeltaqpmax1
+  DW8   16..23  Slicedeltaqpmax2
+  DW8   24..31  Slicedeltaqpmax3
+  DW9    0.. 7  Slicedeltaqpmin0
+  DW9    8..15  Slicedeltaqpmin1
+  DW9   16..23  Slicedeltaqpmin2
+  DW9   24..31  Slicedeltaqpmin3
+  DW10   0..13  Framebitratemin
+  DW10  14..14  Framebitrateminunitmode
+  DW10  15..15  Framebitrateminunit
+  DW10  16..29  Framebitratemax
+  DW10  30..30  Framebitratemaxunitmode
+  DW10  31..31  Framebitratemaxunit
+  DW11   0..14  Framebitratemindelta
+  DW11  16..30  Framebitratemaxdelta
+  DW11  31..31  SliceStatsStreamoutEnable
+  DW13   0.. 7  InitialQpValue
+  DW13   8..13  NumberOfActiveReferencePicturesFromL0
+  DW13  16..21  NumberOfActiveReferencePicturesFromL1
+  DW13  24..28  NumberOfReferenceFrames
+  DW13  29..29  CurrentPictureHasPerformedMmco5
+  DW14   0.. 0  PicOrderPresentFlag
+  DW14   1.. 1  DeltaPicOrderAlwaysZeroFlag
+  DW14   2.. 3  PicOrderCntType
+  DW14   8..10  SliceGroupMapType
+  DW14  11..11  RedundantPicCntPresentFlag
+  DW14  12..14  NumSliceGroupsMinus1
+  DW14  15..15  DeblockingFilterControlPresentFlag
+  DW14  16..23  Log2MaxFrameNumMinus4
+  DW14  24..31  Log2MaxPicOrderCntLsbMinus4
+  DW15   0..15  SliceGroupChangeRate
+  DW15  16..31  CurrPicFrameNum
+  DW16   0.. 9  CurrentFrameViewId
+  DW16  12..15  MaxViewIdxl0
+  DW16  18..21  MaxViewIdxl1
+  DW16  31..31  InterViewOrderDisable
+  DW17   0.. 2  FractionalQpInput
+  DW17   3.. 5  FractionalQpOffset
+  DW17   8.. 8  ExtendedRhodomainStatisticsEnable
+  DW17  16..21  RhodomainAveragemacroblockqp
+== MFX_AVC_REF_IDX_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  Subopcodeb
+  DW0   21..23  Subopcodea
+  DW0   24..26  CommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 0  RefpiclistSelect
+== MFX_AVC_WEIGHTOFFSET_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 0  WeightAndOffsetSelect
+== MFX_AVC_SLICE_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  CommandSubopcodeb
+  DW0   21..23  Subopcodea
+  DW0   24..26  CommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 3  SliceType
+  DW2    0.. 2  Log2WeightDenomLuma
+  DW2    8..10  Log2WeightDenomChroma
+  DW2   16..21  NumberOfReferencePicturesInInterPredictionList0
+  DW2   24..29  NumberOfReferencePicturesInInterPredictionList1
+  DW3    0.. 3  SliceAlphaC0OffsetDiv2
+  DW3    8..11  SliceBetaOffsetDiv2
+  DW3   16..21  SliceQuantizationParameter
+  DW3   24..25  CabacInitIdc10
+  DW3   27..28  DisableDeblockingFilterIndicator
+  DW3   29..29  DirectPredictionType
+  DW3   30..31  WeightedPredictionIndicator
+  DW4    0..14  SliceStartMbNum
+  DW4   16..23  SliceHorizontalPosition
+  DW4   24..31  SliceVerticalPosition
+  DW5    0.. 8  NextSliceHorizontalPosition
+  DW5   16..24  NextSliceVerticalPosition
+  DW6    0.. 1  StreamId10
+  DW6    4.. 7  SliceId30
+  DW6   12..12  Cabaczerowordinsertionenable
+  DW6   13..13  Emulationbytesliceinsertenable
+  DW6   15..15  TailInsertionPresentInBitstream
+  DW6   16..16  SlicedataInsertionPresentInBitstream
+  DW6   17..17  HeaderInsertionPresentInBitstream
+  DW6   19..19  IsLastSlice
+  DW6   20..20  MbTypeSkipConversionDisable
+  DW6   21..21  MbTypeDirectConversionDisable
+  DW6   22..22  RcPanicType
+  DW6   23..23  RcPanicEnable
+  DW6   24..27  RcStableTolerance
+  DW6   28..29  RcTriggleMode
+  DW6   30..30  Resetratecontrolcounter
+  DW6   31..31  RateControlCounterEnable
+  DW7    0..28  IndirectPakBseDataStartAddressWrite
+  DW8    0.. 3  GrowParamGrowInit
+  DW8    4.. 7  GrowParamGrowResistance
+  DW8    8..11  ShrinkParamShrinkInit
+  DW8   12..15  ShrinkParamShrinkResistance
+  DW8   16..23  MagnitudeOfQpMaxPositiveModifier
+  DW8   24..31  MagnitudeOfQpMaxNegativeModifier
+  DW9    0.. 3  Correct1
+  DW9    4.. 7  Correct2
+  DW9    8..11  Correct3
+  DW9   12..15  Correct4
+  DW9   16..19  Correct5
+  DW9   20..23  Correct6
+  DW9   24..26  Roundintra
+  DW9   27..27  Roundintraenable
+  DW9   28..30  Roundinter
+  DW9   31..31  Roundinterenable
+  DW10   0.. 3  Cv0ClampValue0
+  DW10   4.. 7  Cv1
+  DW10   8..11  Cv2
+  DW10  12..15  Cv3
+  DW10  16..19  Cv4
+  DW10  20..23  Cv5
+  DW10  24..27  Cv6
+  DW10  28..31  ClampvaluesCv7
+== MFD_AVC_DPB_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0..15  NonExistingframeFlag161Bit
+  DW1   16..31  LongtermframeFlag161Bit
+== MFD_AVC_SLICEADDR_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW2    0..28  IndirectBsdDataStartAddress
+  DW3    0.. 7  DriverProvidedNalTypeValue
+  DW3    8.. 8  AvcNalTypeFirstByteOverrideBit
+== MFD_AVC_BSD_OBJECT_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW2    0..28  IndirectBsdDataStartAddress
+  DW3    0.. 0  MbErrorConcealmentPSliceWeightPredictionDisableFlag
+  DW3    1.. 1  MbErrorConcealmentPSliceMotionVectorsOverrideDisableFlag
+  DW3    3.. 3  MbErrorConcealmentBSpatialWeightPredictionDisableFlag
+  DW3    4.. 4  MbErrorConcealmentBSpatialMotionVectorsOverrideDisableFlag
+  DW3    6.. 7  MbErrorConcealmentBSpatialPredictionMode
+  DW3    8.. 8  MbHeaderErrorHandling
+  DW3   10..10  EntropyErrorHandling
+  DW3   12..12  MprErrorMvOutOfRangeHandling
+  DW3   14..14  BsdPrematureCompleteErrorHandling
+  DW3   16..21  ConcealmentPictureId
+  DW3   24..24  MbErrorConcealmentBTemporalWeightPredictionDisableFlag
+  DW3   25..25  MbErrorConcealmentBTemporalMotionVectorsOverrideEnableFlag
+  DW3   27..28  MbErrorConcealmentBTemporalPredictionMode
+  DW3   29..29  IntraPredmode4X48X8LumaErrorControlBit
+  DW3   30..30  InitCurrentMbNumber
+  DW3   31..31  ConcealmentMethod
+  DW4    0.. 2  FirstMacroblockMbBitOffset
+  DW4    3.. 3  LastsliceFlag
+  DW4    4.. 4  EmulationPreventionBytePresent
+  DW4    7.. 7  FixPrevMbSkipped
+  DW4   16..31  FirstMbByteOffsetOfSliceDataOrSliceHeader
+  DW5    0.. 0  IntraPredictionErrorControlBitAppliedToIntra16X16Intra8X8Intra4X4LumaAndChroma
+  DW5    1.. 1  Intra8X84X4PredictionErrorConcealmentControlBit
+  DW5    4.. 6  BSliceTemporalInterConcealmentMode
+  DW5    8..10  BSliceSpatialInterConcealmentMode
+  DW5   12..13  BSliceInterDirectTypeConcealmentMode
+  DW5   15..15  BSliceConcealmentMode
+  DW5   16..18  PSliceInterConcealmentMode
+  DW5   23..23  PSliceConcealmentMode
+  DW5   24..29  ConcealmentReferencePictureFieldBit
+  DW5   31..31  ISliceConcealmentMode
+  DW6    0.. 7  DriverProvidedNalTypeValue
+  DW6    8.. 8  AvcNalTypeFirstByteOverrideBit
+== MFX_PAK_INSERT_OBJECT_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 0  BitstreamstartresetResetbitstreamstartingpos
+  DW1    1.. 1  EndofsliceflagLastdstdatainsertcommandflag
+  DW1    2.. 2  LastheaderflagLastsrcheaderdatainsertcommandflag
+  DW1    3.. 3  EmulationflagEmulationbytebitsinsertenable
+  DW1    4.. 7  SkipemulbytecntSkipEmulationByteCount
+  DW1    8..13  DatabitsinlastdwSrcdataendingbitinclusion50
+  DW1   14..14  SliceHeaderIndicator
+  DW1   15..15  Headerlengthexcludefrmsize
+  DW1   16..17  DatabyteoffsetSrcdatastartingbyteoffset10
+== MFX_MPEG2_PIC_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    6.. 6  ScanOrder
+  DW1    7.. 7  IntraVlcFormat
+  DW1    8.. 8  QuantizerScaleType
+  DW1    9.. 9  ConcealmentMotionVectorFlag
+  DW1   10..10  FramePredictionFrameDct
+  DW1   11..11  TffTopFieldFirst
+  DW1   12..13  PictureStructure
+  DW1   14..15  IntraDcPrecision
+  DW1   16..19  FCode00
+  DW1   20..23  FCode01
+  DW1   24..27  FCode10
+  DW1   28..31  FCode11
+  DW2    0.. 0  DisableMismatch
+  DW2    1.. 1  Mismatchcontroldisabled
+  DW2    9..10  PictureCodingType
+  DW2   14..14  LoadslicepointerflagLoadbitstreampointerperslice
+  DW2   24..24  PBSlicePredictedMotionVectorOverrideFinalMvValueOverride
+  DW2   25..26  PBSlicePredictedBidirMotionTypeOverrideBiDirectionMvTypeOverride
+  DW2   28..29  PBSliceConcealmentMode
+  DW2   31..31  ISliceConcealmentMode
+  DW3    0.. 7  Framewidthinmbsminus170PictureWidthInMacroblocks
+  DW3   16..23  Frameheightinmbsminus170PictureHeightInMacroblocks
+  DW3   31..31  SliceConcealmentDisableBit
+  DW4    1.. 2  Roundintradc
+  DW4    4.. 6  Roundinterdc
+  DW4    8..10  Roundintraac
+  DW4   12..14  Roundinterac
+  DW4   15..15  Mbstatenabled
+  DW4   16..31  Minframewsize
+  DW5    0.. 0  Intrambmaxsizereportmask
+  DW5    1.. 1  Intermbmaxsizereportmask
+  DW5    2.. 2  Framebitratemaxreportmask
+  DW5    3.. 3  Framebitrateminreportmask
+  DW5    9.. 9  Mbratecontrolmask
+  DW5   10..11  Minframewsizeunits
+  DW5   12..12  Intermbforcecbpzerocontrolmask
+  DW5   16..16  Framesizecontrolmask
+  DW6    0..11  Intrambmaxsize
+  DW6   16..27  Intermbmaxsize
+  DW7    0.. 0  VslTopMbTrans8X8Flag
+  DW8    0.. 7  Slicedeltaqpmax0
+  DW8    8..15  Slicedeltaqpmax1
+  DW8   16..23  Slicedeltaqpmax2
+  DW8   24..31  Slicedeltaqpmax3
+  DW9    0.. 7  Slicedeltaqpmin0
+  DW9    8..15  Slicedeltaqpmin1
+  DW9   16..23  Slicedeltaqpmin2
+  DW9   24..31  Slicedeltaqpmin3
+  DW10   0..13  Framebitratemin
+  DW10  14..14  Framebitrateminunitmode
+  DW10  15..15  Framebitrateminunit
+  DW10  16..29  Framebitratemax
+  DW10  30..30  Framebitratemaxunitmode
+  DW10  31..31  Framebitratemaxunit
+  DW11   0..14  Framebitratemindelta
+  DW11  16..30  Framebitratemaxdelta
+== MFD_MPEG2_BSD_OBJECT_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW2    0..28  IndirectDataStartAddress
+  DW3    0.. 2  FirstMacroblockBitOffset
+  DW3    3.. 3  IsLastMb
+  DW3    5.. 5  LastPicSlice
+  DW3    6.. 6  SliceConcealmentTypeBit
+  DW3    7.. 7  SliceConcealmentOverrideBit
+  DW3    8..15  MacroblockCount
+  DW3   16..23  SliceVerticalPosition
+  DW3   24..31  SliceHorizontalPosition
+  DW4    0.. 7  NextSliceHorizontalPosition
+  DW4    8..16  NextSliceVerticalPosition
+  DW4   24..28  QuantizerScaleCode
+== MFD_IT_OBJECT_MPEG2_INLINE_DATA_CMD
+  DW0    3.. 3  Lastmbinrow
+  DW0    6..11  CodedBlockPattern
+  DW0   16..16  MacroblockIntraType
+  DW0   17..17  MacroblockMotionForward
+  DW0   18..18  MacroblockMotionBackward
+  DW0   21..21  DctType
+  DW0   24..25  MotionType
+  DW0   28..31  MotionVerticalFieldSelect
+  DW1    0.. 7  Horzorigin
+  DW1    8..15  Vertorigin
+  DW2    0..15  MotionVectorsField0ForwardHorizontalComponent
+  DW2   16..31  MotionVectorsField0ForwardVerticalComponent
+  DW3    0..15  MotionVectorsField0BackwardHorizontalComponent
+  DW3   16..31  MotionVectorsField0BackwardVerticalComponent
+  DW4    0..15  MotionVectorsField1ForwardHorizontalComponent
+  DW4   16..31  MotionVectorsField1ForwardVerticalComponent
+  DW5    0..15  MotionVectorsField1BackwardHorizontalComponent
+  DW5   16..31  MotionVectorsField1BackwardVerticalComponent
+== MFD_IT_OBJECT_VC1_INLINE_DATA_CMD
+  DW0    3.. 3  Lastmbinrow
+  DW0    4.. 4  LastRowFlag
+  DW0    5.. 5  ChromaIntraFlag
+  DW0    6..11  CodedBlockPattern
+  DW0   12..15  LumaIntra8X8Flag
+  DW0   16..16  MacroblockIntraType
+  DW0   17..17  MacroblockMotionForward
+  DW0   18..18  MacroblockMotionBackward
+  DW0   19..19  Motion4Mv
+  DW0   20..20  Overlaptransform
+  DW0   21..21  DctType
+  DW0   22..22  Mvswitch
+  DW0   24..25  MotionType
+  DW0   26..26  Mvfieldselectchroma
+  DW0   28..31  MotionVerticalFieldSelect
+  DW1    0.. 7  Horzorigin
+  DW1    8..15  Vertorigin
+  DW1   16..23  Osedgemaskluma
+  DW1   24..25  Osedgemaskchroma
+  DW2    0..15  MotionVectorsField0ForwardHorizontalComponent
+  DW2   16..31  MotionVectorsField0ForwardVerticalComponent
+  DW7    0.. 7  SubblockCodeForY0
+  DW7    8..15  SubblockCodeForY1
+  DW7   16..23  SubblockCodeForY2
+  DW7   24..31  SubblockCodeForY3
+  DW8    0.. 7  SubblockCodeForCb
+  DW8    8..15  SubblockCodeForCr
+  DW9    0.. 7  IldbControlDataForBlockY0
+  DW9    8..15  IldbControlDataForBlockY1
+  DW9   16..23  IldbControlDataForBlockY2
+  DW9   24..31  IldbControlDataForBlockY3
+  DW10   0.. 7  IldbControlDataForCbBlock
+  DW10   8..15  IldbControlDataForCrBlock
+== MFD_IT_OBJECT_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 9  IndirectItMvDataLength
+  DW2    0..28  IndirectItMvDataStartAddressOffset
+  DW3    0..11  IndirectItCoeffDataLength
+  DW4    0..28  IndirectItCoeffDataStartAddressOffset
+  DW5    0.. 5  IndirectItDblkControlDataLength
+  DW6    0..28  IndirectItDblkControlDataStartAddressOffset
+== MFC_MPEG2_SLICEGROUP_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 1  Streamid10EncoderOnly
+  DW1    4.. 7  Sliceid30EncoderOnly
+  DW1   12..12  Intrasliceflag
+  DW1   13..13  Intraslice
+  DW1   14..14  Firstslicehdrdisabled
+  DW1   15..15  TailpresentflagTailInsertionPresentInBitstreamEncoderOnly
+  DW1   16..16  SlicedataPresentflagSlicedataInsertionPresentInBitstreamEncoderOnly
+  DW1   17..17  HeaderpresentflagHeaderInsertionPresentInBitstreamEncoderOnly
+  DW1   18..18  BitstreamoutputflagCompressedBitstreamOutputDisableFlagEncoderOnly
+  DW1   19..19  Islastslicegrp
+  DW1   20..20  SkipconvdisabledMbTypeSkipConversionDisableEncoderOnly
+  DW1   22..22  RatectrlpanictypeRcPanicTypeEncoderOnly
+  DW1   23..23  RatectrlpanicflagRcPanicEnableEncoderOnly
+  DW1   24..27  MbratectrlparamRcStableToleranceEncoderOnly
+  DW1   28..29  MbratectrlmodeRcTriggleModeEncoderOnly
+  DW1   30..30  MbratectrlresetResetratecontrolcounterEncoderOnly
+  DW1   31..31  MbratectrlflagRatecontrolcounterenableEncoderOnly
+  DW2    0.. 7  FirstmbxcntAlsoCurrstarthorzpos
+  DW2    8..15  FirstmbycntAlsoCurrstartvertpos
+  DW2   16..23  NextsgmbxcntAlsoNextstarthorzpos
+  DW2   24..31  NextsgmbycntAlsoNextstartvertpos
+  DW3    0.. 5  Slicegroupqp
+  DW3    8.. 8  Slicegroupskip
+  DW4    0..28  BitstreamoffsetIndirectPakBseDataStartAddressWrite
+  DW5    0.. 3  GrowparamGrowInitEncoderOnly
+  DW5    4.. 7  GrowparamGrowResistanceEncoderOnly
+  DW5    8..11  ShrinkaramShrinkInitEncoderOnly
+  DW5   12..15  ShrinkparamShrinkResistanceEncoderOnly
+  DW5   16..23  MaxqpposmodifierMagnitudeOfQpMaxPositiveModifierEncoderOnly
+  DW5   24..31  MaxqpnegmodifierMagnitudeOfQpMaxNegativeModifierEncoderOnly
+  DW6    0.. 3  CorrectpointsCorrect1EncoderOnly
+  DW6    4.. 7  CorrectpointsCorrect2EncoderOnly
+  DW6    8..11  CorrectpointsCorrect3EncoderOnly
+  DW6   12..15  CorrectpointsCorrect4EncoderOnly
+  DW6   16..19  CorrectpointsCorrect5EncoderOnly
+  DW6   20..23  CorrectpointsCorrect6EncoderOnly
+  DW7    0.. 3  Cv0ClampValue0EncoderOnly
+  DW7    4.. 7  Cv1ClampValue1EncoderOnly
+  DW7    8..11  Cv2ClampValue2EncoderOnly
+  DW7   12..15  Cv3ClampValue3EncoderOnly
+  DW7   16..19  Cv4ClampValue4EncoderOnly
+  DW7   20..23  Cv5ClampValue5EncoderOnly
+  DW7   24..27  Cv6ClampValue6EncoderOnly
+  DW7   28..31  Cv7ClampValue7EncoderOnly
+== MFX_VC1_PRED_PIPE_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    4.. 7  ReferenceFrameBoundaryReplicationMode
+  DW1    8.. 9  VinIntensitycompSingleBwden
+  DW1   10..11  VinIntensitycompSingleFwden
+  DW1   12..13  VinIntensitycompDoubleBwden
+  DW1   14..15  VinIntensitycompDoubleFwden
+  DW2    0.. 5  Lumscale1SingleFwd
+  DW2    8..13  Lumscale2SingleFwd
+  DW2   16..21  Lumshift1SingleFwd
+  DW2   24..29  Lumshift2SingleFwd
+  DW3    0.. 5  Lumscale1DoubleFwd
+  DW3    8..13  Lumscale2DoubleFwd
+  DW3   16..21  Lumshift1DoubleFwd
+  DW3   24..29  Lumshift2DoubleFwd
+  DW4    0.. 5  Lumscale1SingleBwd
+  DW4    8..13  Lumscale2SingleBwd
+  DW4   16..21  Lumshift1SingleBwd
+  DW4   24..29  Lumshift2SingleBwd
+  DW5    0.. 5  Lumscale1DoubleBwd
+  DW5    8..13  Lumscale2DoubleBwd
+  DW5   16..21  Lumshift1DoubleBwd
+  DW5   24..29  Lumshift2DoubleBwd
+== MFD_VC1_LONG_PIC_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 7  Picturewidthinmbsminus1PictureWidthMinus1InMacroblocks
+  DW1   16..23  Pictureheightinmbsminus1PictureHeightMinus1InMacroblocks
+  DW2    0.. 0  Vc1Profile
+  DW2    3.. 3  Secondfield
+  DW2    4.. 4  OverlapSmoothingEnableFlag
+  DW2    5.. 5  LoopfilterEnableFlag
+  DW2    6.. 6  RangereductionEnable
+  DW2    7.. 7  Rangereductionscale
+  DW2    8..11  MotionVectorMode
+  DW2   12..12  Syncmarker
+  DW2   13..13  InterpolationRounderContro
+  DW2   14..14  Implicitquantizer
+  DW2   15..15  Dmvsurfacevalid
+  DW2   24..31  BitplaneBufferPitchMinus1
+  DW3    0.. 7  Bscalefactor
+  DW3    8..12  PquantPictureQuantizationValue
+  DW3   16..20  AltpquantAlternativePictureQuantizationValue
+  DW3   24..25  FcmFrameCodingMode
+  DW3   26..28  PictypePictureType
+  DW3   29..30  Condover
+  DW4    0.. 0  Pquantuniform
+  DW4    1.. 1  Halfqp
+  DW4    2.. 3  AltpquantconfigAlternativePictureQuantizationConfiguration
+  DW4    4.. 7  AltpquantedgemaskAlternativePictureQuantizationEdgeMask
+  DW4    8.. 9  ExtendedmvrangeExtendedMotionVectorRangeFlag
+  DW4   10..11  ExtendeddmvrangeExtendedDifferentialMotionVectorRangeFlag
+  DW4   16..19  FwdrefdistReferenceDistance
+  DW4   20..23  BwdrefdistReferenceDistance
+  DW4   24..24  NumrefNumberOfReferences
+  DW4   25..25  ReffieldpicpolarityReferenceFieldPicturePolarity
+  DW4   26..26  FastuvmcflagFastUvMotionCompensationFlag
+  DW4   27..27  FourmvswitchFourMotionVectorSwitch
+  DW4   28..29  UnifiedmvmodeUnifiedMotionVectorMode
+  DW5    0.. 2  CbptabCodedBlockPatternTable
+  DW5    3.. 3  TransdctabIntraTransformDcTable
+  DW5    4.. 5  TransacuvPictureLevelTransformChromaAcCodingSetIndexTransactable
+  DW5    6.. 7  TransacyPictureLevelTransformLumaAcCodingSetIndexTransactable2
+  DW5    8..10  MbmodetabMacroblockModeTable
+  DW5   11..11  TranstypembflagMacroblockTransformTypeFlag
+  DW5   12..13  TranstypePictureLevelTransformType
+  DW5   16..17  Twomvbptab2MvBlockPatternTable
+  DW5   18..19  Fourmvbptab4MvBlockPatternTable
+  DW5   20..22  MvtabMotionVectorTable
+  DW5   24..24  Fieldtxraw
+  DW5   25..25  Acpredraw
+  DW5   26..26  Overflagsraw
+  DW5   27..27  Directmbraw
+  DW5   28..28  Skipmbraw
+  DW5   29..29  Mvtypembraw
+  DW5   30..30  Forwardmbraw
+  DW5   31..31  BitplanepresentflagBitplaneBufferPresentFlag
+== MFD_VC1_SHORT_PIC_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 7  PictureWidth
+  DW1   16..23  PictureHeight
+  DW2    0.. 1  PictureStructure
+  DW2    3.. 3  Secondfield
+  DW2    4.. 4  IntraPictureFlag
+  DW2    5.. 5  BackwardPredictionPresentFlag
+  DW2   11..11  Vc1Profile
+  DW2   15..15  Dmvsurfacevalid
+  DW2   16..19  MotionVectorMode
+  DW2   23..23  InterpolationRounderControl
+  DW2   24..31  BitplaneBufferPitchMinus1
+  DW3    0.. 0  VstransformFlag
+  DW3    1.. 2  Dquant
+  DW3    3.. 3  ExtendedMvPresentFlag
+  DW3    4.. 4  FastuvmcflagFastUvMotionCompensationFlag
+  DW3    5.. 5  LoopfilterEnableFlag
+  DW3    6.. 6  RefdistFlag
+  DW3    7.. 7  PanscanPresentFlag
+  DW3    8..10  Maxbframes
+  DW3   11..11  RangeredPresentFlagForSimpleMainProfileOnly
+  DW3   12..12  SyncmarkerPresentFlagForSimpleMainProfileOnly
+  DW3   13..13  MultiresPresentFlagForSimpleMainProfileOnly
+  DW3   14..15  Quantizer
+  DW3   16..20  PPicRefDistance
+  DW3   22..23  ProgressivePicType
+  DW3   28..28  RangeReductionEnable
+  DW3   29..29  RangeReductionScale
+  DW3   30..30  OverlapSmoothingEnableFlag
+  DW4    0.. 0  ExtendedDmvPresentFlag
+  DW4    1.. 1  Psf
+  DW4    2.. 2  RefpicFlag
+  DW4    3.. 3  Finterflag
+  DW4    4.. 4  Tfcntrflag
+  DW4    5.. 5  Interlace
+  DW4    6.. 6  Pulldown
+  DW4    7.. 7  PostprocFlag
+  DW4    8.. 8  _4MvAllowedFlag
+  DW4   24..28  BfractionEnumeration
+== MFX_VC1_DIRECTMODE_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    6..31  DirectMvWriteBufferBaseAddressForTheCurrentPicture
+  DW2    0..15  DirectMvWriteBufferBaseAddressForTheCurrentPicture4732
+  DW3    0.. 6  MemoryObjectControlState
+  DW3    7.. 8  DirectMvWriteBufferBaseAddressForTheCurrentPictureArbitrationPriorityControl
+  DW3    9.. 9  DirectMvWriteBufferMemoryCompressionEnable
+  DW3   10..10  DirectMvWriteBufferMemoryCompressionMode
+  DW3   13..14  DirectMvWriteBufferTiledResourceMode
+  DW4    6..31  DirectMvReadBufferBaseAddressForTheReferencePicture
+  DW5    0..15  DirectMvReadBufferBaseAddressForTheCurrentPicture4732
+  DW6    0.. 6  MemoryObjectControlState
+  DW6    7.. 8  DirectMvReadBufferBaseAddressForTheCurrentPictureArbitrationPriorityControl
+  DW6    9.. 9  DirectMvReadBufferMemoryCompressionEnable
+  DW6   10..10  DirectMvReadBufferMemoryCompressionMode
+  DW6   13..14  DirectMvReadBufferTiledResourceMode
+== MFD_VC1_BSD_OBJECT_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0..23  IndirectBsdDataLength
+  DW2    0..28  IndirectDataStartAddress
+  DW3    0.. 8  NextSliceVerticalPosition
+  DW3   16..23  SliceStartVerticalPosition
+  DW4    0.. 2  FirstmbbitoffsetFirstMacroblockBitOffset
+  DW4    4.. 4  EmulationPreventionBytePresent
+  DW4   16..31  FirstMbByteOffsetOfSliceDataOrSliceHeader
+== MFX_JPEG_PIC_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 2  OutputMcuStructure
+  DW1    8..11  InputSurfaceFormatYuv
+  DW1   21..25  PixelsInVerticalLastMcu
+  DW1   26..30  PixelsInHorizontalLastMcu
+  DW1    0.. 2  InputFormatYuv
+  DW1    4.. 5  Rotation
+  DW1    8..11  OutputFormatYuv
+  DW1   16..16  AverageDownSampling
+  DW1   17..17  VerticalDownSamplingEnable
+  DW1   18..18  HorizontalDownSamplingEnable
+  DW1   20..20  VerticalUpSamplingEnable
+  DW2    0..12  FrameWidthInBlocksMinus1
+  DW2   16..28  FrameHeightInBlocksMinus1
+  DW2   29..29  OutputPixelNormalize
+  DW2    0..12  FrameWidthInBlksMinus1
+  DW2   13..15  Roundingquant
+  DW2   16..28  FrameHeightInBlksMinus1
+== MFC_JPEG_HUFF_TABLE_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 0  HuffTableId
+== MFD_JPEG_BSD_OBJECT_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW2    0..28  IndirectDataStartAddress
+  DW3    0..12  ScanVerticalPosition
+  DW3   16..28  ScanHorizontalPosition
+  DW4    0..25  McuCount
+  DW4   27..29  ScanComponents
+  DW4   30..30  Interleaved
+  DW5    0..15  Restartinterval16Bit
+== MFC_JPEG_SCAN_OBJECT_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0..25  McuCount
+  DW2    0..15  RestartInterval
+  DW2   16..16  IsLastScan
+  DW2   17..17  HeadPresentFlag
+  DW2   18..20  HuffmanDcTable
+  DW2   22..24  HuffmanAcTable
+== MFX_VP8_Encoder_CFG_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubOpcodeB
+  DW0   21..23  SubOpcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 0  PerformanceCounterEnable
+  DW1    1.. 1  FinalBitstreamOutputDisable
+  DW1    2.. 2  TokenStatisticsOutputEnable
+  DW1    3.. 3  BitstreamStatisticsOutputEnable
+  DW1    4.. 4  UpdateSegmentFeatureDataFlag
+  DW1    5.. 5  SkipFinalBitstreamWhenOverUnderFlow
+  DW1    6.. 6  RateControlInitialPass
+  DW1    7.. 7  PerSegmentDeltaQindexLoopfilterDisable
+  DW1    8.. 8  FinerBrcEnable
+  DW1    9.. 9  CompressedBitstreamOutputDisable
+  DW1   10..10  VbspunitpowerclockGatingDisable
+  DW2    0.. 0  MaxFrameBitCountRateControlEnableMask
+  DW2    1.. 1  MinFrameBitCountRateControlEnableMask
+  DW2    2.. 2  MaxInterMbBitCountCheckEnableMask
+  DW2    3.. 3  MaxIntraMbBitCountCheckEnableMask
+  DW2    4.. 4  IntermediateBitBufferOverrunEnableMask
+  DW2    5.. 5  FinalBistreamBufferOverrunEnableMask
+  DW2    6.. 6  QindexClampHighMaskForUnderflow
+  DW2    7.. 7  QindexClampHighMaskForOverflow
+  DW3    0..11  MaxInterMbBitCount
+  DW3   16..27  MaxIntraMbBitCountLimit
+  DW4    0..13  FrameBitRateMax
+  DW4   14..14  FrameBitRateMaxUnit
+  DW4   15..15  FrameBitrateMaxUnitMode
+  DW4   16..29  FrameBitRateMin
+  DW4   30..30  FrameBitRateMinUnit
+  DW4   31..31  FrameBitrateMinUnitMode
+  DW5    0.. 7  FrameDeltaQindexMax0
+  DW5    8..15  FrameDeltaQindexMax1
+  DW5   16..23  FrameDeltaqIndexMax2
+  DW5   24..31  FrameDeltaQindexMax3
+  DW6    0.. 7  FrameDeltaQindexMin0
+  DW6    8..15  FrameDeltaQindexMin1
+  DW6   16..23  FrameDeltaQindexMin2
+  DW6   24..31  FrameDeltaQindexMin3
+  DW13   0.. 7  FrameDeltaLoopFilterMax0
+  DW13   8..15  FramEdeltaLoopFilterMax1
+  DW13  16..23  FrameDeltaLoopFilterMax2
+  DW13  24..31  FrameDeltaLoopFilterMax3
+  DW14   0.. 7  FrameDeltaLoopFilterMin0
+  DW14   8..15  FrameDeltaLoopFilterMin1
+  DW14  16..23  FrameDeltaLoopFilterMin2
+  DW14  24..31  FrameDeltaLoopFilterMin3
+  DW21   0..14  FrameBitRateMaxDelta
+  DW21  16..30  Framebitratemindelta
+  DW22   0..15  MinFrameWsize
+  DW22  16..17  MinFrameWsizeUnit
+  DW22  20..22  BitstreamFormatVersion
+  DW22  23..23  ShowFrame
+  DW23   0..15  HorizontalSizeCode
+  DW23  16..31  VerticalSizeCode
+  DW29   0.. 3  Cv0ClampValue0
+  DW29   4.. 7  Cv1
+  DW29   8..11  Cv2
+  DW29  12..15  Cv3
+  DW29  16..19  Cv4
+  DW29  20..23  Cv5
+  DW29  24..27  Cv6
+  DW29  28..31  ClampvaluesCv7
+== MFX_VP8_BSP_BUF_BASE_ADDR_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubOpcodeB
+  DW0   21..23  SubOpcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    6..31  FrameHeaderBaseAddr
+  DW2    0..15  FrameHeaderBaseAddrUpperRange
+  DW3    0.. 1  FrameHeaderBaseAddrAgeForQuadlruAge
+  DW3    3.. 4  FrameHeaderBaseAddrTargetCacheTc
+  DW3    5.. 6  ForFrameheaderbaseaddrLlcEllcCacheabilityControlLellccc
+  DW3    7.. 8  FrameHeaderBaseAddrArbitrationPriorityControl
+  DW4    6..31  IntermediateBufferBaseAddr
+  DW5    0..15  IntermediateBufferBaseAddrUpperRange
+  DW6    0.. 1  IntermediateBufferBaseAddrAgeForQuadlruAge
+  DW6    3.. 4  IntermediateBufferBaseAddrTargetCacheTc
+  DW6    5.. 6  IntermediateBufferBaseAddrLlcEllcCacheabilityControlLellccc
+  DW6    7.. 8  IntermediateBufferBaseAddrArbitrationPriorityControl
+  DW16   6..31  FinalFrameBaseAddr
+  DW17   0..15  FinalFrameBaseAddrUpperRange
+  DW18   0.. 1  FinalFrameBaseAddrAgeForQuadlruAge
+  DW18   3.. 4  FinalFrameBaseAddrTargetCacheTc
+  DW18   5.. 6  FinalFrameBaseAddrLlcEllcCacheabilityControlLellccc
+  DW18   7.. 8  FinalFrameBaseAddrArbitrationPriorityControl
+  DW19   0.. 5  Finalframebyteoffset
+  DW20   0.. 1  StreamoutBaseAddrCacheabilityControl
+  DW20   2.. 2  StreamoutBaseAddrGraphicsDataTypeGfdt
+  DW20   4.. 5  StreamoutBaseAddrArbitrationPriorityControl
+  DW20   6..31  StreamoutBaseAddr
+  DW21   0..15  StreamoutBaseAddrUpperRange
+  DW22   0.. 1  StreamoutBaseAddrAgeForQuadlruAge
+  DW22   3.. 4  StreamoutBaseAddrTargetCacheTc
+  DW22   5.. 6  StreamoutBaseAddrLlcEllcCacheabilityControlLellccc
+  DW22   7.. 8  StreamoutBaseAddrArbitrationPriorityControl
+  DW23   0.. 1  CoeffProbsStreaminSurfaceCacheabilityControl
+  DW23   2.. 2  CoeffProbsStreaminSurfaceGraphicsDataTypeGfdt
+  DW23   4.. 5  CoeffProbsStreaminSurfaceArbitrationPriorityControl
+  DW23   6..31  CoeffProbsStreaminSurface
+  DW24   0..15  CoeffProbsStreaminSurfaceUpperRange
+  DW25   0.. 1  CoeffProbsStreaminSurfaceAgeForQuadlruAge
+  DW25   3.. 4  CoeffProbsStreaminSurfaceTargetCacheTc
+  DW25   5.. 6  CoeffProbsStreaminSurfaceLlcEllcCacheabilityControlLellccc
+  DW25   7.. 8  CoeffProbsStreaminSurfaceArbitrationPriorityControl
+  DW26   0.. 1  TokenStatisticsSurfaceCacheabilityControl
+  DW26   2.. 2  TokenStatisticsSurfaceGraphicsDataTypeGfdt
+  DW26   4.. 5  FrameHeaderBaseAddrArbitrationPriorityControl
+  DW26   6..31  TokenStatisticsSurface
+  DW27   0..15  TokenStatisticsSurface
+  DW28   0.. 1  TokenStatisticsSurfaceAgeForQuadlruAge
+  DW28   2.. 2  TokenStatisticsSurface
+  DW28   3.. 4  TokenStatisticsSurfaceTargetCacheTc
+  DW28   5.. 6  MemoryTypeLlcEllcCacheabilityControlLellcccForCoeffprobsStreaminSurface
+  DW28   7.. 8  TokenStatisticsSurfaceArbitrationPriorityControl
+  DW31   0.. 1  MpcRowstoreSurfaceAgeForQuadlruAge
+  DW31   2.. 2  MpcRowstoreSurface
+  DW31   3.. 4  MpcRowstoreTargetCache
+  DW31   5.. 6  MpcRowstoreMemoryTypeLlcEllcCacheabilityControl
+  DW31   7.. 8  MpcRowstoreArbitrationPriorityControl
+== MFD_VP8_BSD_OBJECT_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  Subopcodeb
+  DW0   21..23  Subopcodea
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 2  Partition0FirstmbbitoffsetFromFrameHeader
+  DW1    4.. 5  CodedNumOfCoeffTokenPartitions
+  DW1    8..15  Partition0CpbacEntropyRange
+  DW1   16..20  Partition0CpbacEntropyCount
+  DW2   24..31  Partition0CpbacEntropyValue
+  DW3    0..23  IndirectPartition0DataLength
+  DW5    0..23  IndirectPartition1DataLength
+  DW7    0..23  IndirectPartition2DataLength
+  DW9    0..23  IndirectPartition3DataLength
+  DW11   0..23  IndirectPartition4DataLength
+  DW13   0..23  IndirectPartition5DataLength
+  DW15   0..23  IndirectPartition6DataLength
+  DW17   0..23  IndirectPartition7DataLength
+  DW19   0..23  IndirectPartition8DataLength
+  DW21   8.. 8  MbHeaderErrorHandling
+  DW21  10..10  EntropyErrorHandling
+  DW21  12..12  MprErrorMvOutOfRangeHandling
+  DW21  14..14  BsdprematurecompleteErrorHandling
+  DW21  16..17  ConcealPicIdConcealmentPictureId
+  DW21  31..31  ConcealmentMethod
+== MFX_VP8_PIC_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubOpcodeB
+  DW0   21..23  SubOpcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 7  FrameWidthMinus1
+  DW1   16..23  FrameHeightMinus1
+  DW2    0.. 0  McFilterSelect
+  DW2    1.. 1  ChromaFullPixelMcFilterMode
+  DW2    4.. 4  Dblkfiltertype
+  DW2    5.. 5  Skeyframeflag
+  DW2    6.. 6  SegmentationIdStreamoutEnable
+  DW2    7.. 7  SegmentationIdStreaminEnable
+  DW2    8.. 8  SegmentEnableFlag
+  DW2    9.. 9  UpdateMbsegmentMapFlag
+  DW2   10..10  MbNocoeffSkipflag
+  DW2   11..11  ModeReferenceLoopFilterDeltaEnabled
+  DW2   12..12  GoldenRefPictureMvSignbiasFlag
+  DW2   13..13  AlternateRefPicMvSignbiasFlag
+  DW2   16..18  DeblockSharpnessLevel
+  DW2   24..25  Log2NumOfPartition
+  DW3    0.. 5  DblkfilterlevelForSegment0
+  DW3    8..13  DblkfilterlevelForSegment1
+  DW3   16..21  DblkfilterlevelForSegment2
+  DW3   24..29  DblkfilterlevelForSegment3
+  DW4    0.. 8  QuantizerValue0Blocktype0Y1Dc
+  DW4   16..24  QuantizerValue0Blocktype1Y1Ac
+  DW4    0.. 6  Seg0Qindex
+  DW4    8..14  Seg1Qindex
+  DW4   16..22  Seg2Qindex
+  DW4   24..30  Seg3Qindex
+  DW5    0.. 8  QuantizerValue0Blocktype2Uvdc
+  DW5   16..24  QuantizerValue0Blocktype3Uvac
+  DW5    0.. 3  Y2DcQindexDelta
+  DW5    4.. 4  Y2AcQindexDeltaSign
+  DW5    8..11  Y2AcQindexDelta
+  DW5   12..12  Y2AcQindexSign
+  DW5   16..19  UvdcQindexDelta
+  DW5   20..20  UvdcQindexDeltaSign
+  DW5   24..27  UvacQindexdelta
+  DW5   28..28  UvacQindexDeltaSign
+  DW6    0.. 8  QuantizerValue0Blocktype4Y2Dc
+  DW6   16..24  QuantizerValue0Blocktype5Y2Ac
+  DW6    0.. 3  Y1DcQindexDelta
+  DW6    4.. 4  Y1DcQindexDeltaSign
+  DW7    0.. 8  QuantizerValue1Blocktype0Y1Dc
+  DW7   16..24  QuantizerValue1Blocktype1Y1Ac
+  DW7    0.. 6  ClampQindexLow
+  DW7    8..14  ClampQindexHigh
+  DW8    0.. 8  QuantizerValue1Blocktype2Uvdc
+  DW8   16..24  QuantizerValue1Blocktype3Uvac
+  DW9    0.. 8  QuantizerValue1Blocktype4Y2Dc
+  DW9   16..24  QuantizerValue1Blocktype5Y2Ac
+  DW10   0.. 8  QuantizerValue2Blocktype0Y1Dc
+  DW10  16..24  QuantizerValue2Blocktype1Y1Ac
+  DW11   0.. 8  QuantizerValue2Blocktype2Uvdc
+  DW11  16..24  QuantizerValue2Blocktype3Uvac
+  DW12   0.. 8  QuantizerValue2Blocktype4Y2Dc
+  DW12  16..24  QuantizerValue2Blocktype5Y2Ac
+  DW13   0.. 8  QuantizerValue3Blocktype0Y1Dc
+  DW13  16..24  QuantizerValue3Blocktype1Y1Ac
+  DW14   0.. 8  QuantizerValue3Blocktype2Uvdc
+  DW14  16..24  QuantizerValue3Blocktype3Uvac
+  DW15   0.. 8  QuantizerValue3Blocktype4Y2Dc
+  DW15  16..24  QuantizerValue3Blocktype5Y2Ac
+  DW16   6..31  CoeffprobabilityStreaminBaseAddress
+  DW17   0..15  CoeffprobabilityStreaminAddress
+  DW18   7.. 8  CoeffprobabilityStreaminArbitrationPriorityControl
+  DW18   9.. 9  CoeffprobabilityStreaminMemoryCompressionEnable
+  DW18  10..10  CoeffprobabilityStreaminMemoryCompressionMode
+  DW18  13..14  CoeffprobabilityStreaminTiledResourceMode
+  DW19   0.. 7  Mbsegmentidtreeprobs0
+  DW19   8..15  Mbsegmentidtreeprobs1
+  DW19  16..23  Mbsegmentidtreeprobs2
+  DW20   0.. 7  Interpredfromgrefrefprob
+  DW20   8..15  Interpredfromlastrefprob
+  DW20  16..23  Intrambprob
+  DW20  24..31  Mbnocoeffskipfalseprob
+  DW21   0.. 7  Ymodeprob0
+  DW21   8..15  Ymodeprob1
+  DW21  16..23  Ymodeprob2
+  DW21  24..31  Ymodeprob3
+  DW22   0.. 7  Uvmodeprob0
+  DW22   8..15  Uvmodeprob1
+  DW22  16..23  Uvmodeprob2
+  DW23   0.. 7  Mvupdateprobs00
+  DW23   8..15  Mvupdateprobs01
+  DW23  16..23  Mvupdateprobs02
+  DW23  24..31  Mvupdateprobs03
+  DW24   0.. 7  Mvupdateprobs04
+  DW24   8..15  Mvupdateprobs05
+  DW24  16..23  Mvupdateprobs06
+  DW24  24..31  Mvupdateprobs07
+  DW25   0.. 7  Mvupdateprobs08
+  DW25   8..15  Mvupdateprobs09
+  DW25  16..23  Mvupdateprobs010
+  DW25  24..31  Mvupdateprobs011
+  DW26   0.. 7  Mvupdateprobs012
+  DW26   8..15  Mvupdateprobs013
+  DW26  16..23  Mvupdateprobs014
+  DW26  24..31  Mvupdateprobs015
+  DW27   0.. 7  Mvupdateprobs016
+  DW27   8..15  Mvupdateprobs017
+  DW27  16..23  Mvupdateprobs018
+  DW28   0.. 7  Mvupdateprobs10
+  DW28   8..15  Mvupdateprobs11
+  DW28  16..23  Mvupdateprobs12
+  DW28  24..31  Mvupdateprobs13
+  DW29   0.. 7  Mvupdateprobs14
+  DW29   8..15  Mvupdateprobs15
+  DW29  16..23  Mvupdateprobs16
+  DW29  24..31  Mvupdateprobs17
+  DW30   0.. 7  Mvupdateprobs18
+  DW30   8..15  Mvupdateprobs19
+  DW30  16..23  Mvupdateprobs110
+  DW30  24..31  Mvupdateprobs111
+  DW31   0.. 7  Mvupdateprobs112
+  DW31   8..15  Mvupdateprobs113
+  DW31  16..23  Mvupdateprobs114
+  DW31  24..31  Mvupdateprobs115
+  DW32   0.. 7  Mvupdateprobs116
+  DW32   8..15  Mvupdateprobs117
+  DW32  16..23  Mvupdateprobs118
+  DW33   0.. 6  Reflfdelta0ForIntraFrame
+  DW33   8..14  Reflfdelta1ForLastFrame
+  DW33  16..22  Reflfdelta2ForGoldenFrame
+  DW33  24..30  Reflfdelta3ForAltrefFrame
+  DW34   0.. 6  Modelfdelta0ForBPredMode
+  DW34   8..14  Modelfdelta1ForZeromvMode
+  DW34  16..22  Modelfdelta2ForNearestNearAndNewMode
+  DW34  24..30  Modelfdelta3ForSplitmvMode
+  DW36   0..15  SegmentationIdStreamBaseAddress4732
+  DW37   1.. 6  CoeffprobabilityStreaminAddressIndexToMemoryObjectControlStateMocsTables
+  DW37   7.. 8  SegmentationIdStreamArbitrationPriorityControl
+  DW37   9.. 9  SegmentationIdStreamMemoryCompressionEnable
+  DW37  10..10  SegmentationIdStreamMemoryCompressionMode
+  DW37  13..14  SegmentationIdStreamTiledResourceMode
+== MFX_JPEG_HUFF_TABLE_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 0  Hufftableid1Bit
+  DW52   0..15  AcHuffval28BitArray
+== GRAPHICSADDRESS63_6_CMD
+== MFX_PIPE_BUF_ADDR_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  SubopcodeB
+  DW0   21..23  SubopcodeA
+  DW0   24..26  CommonOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    6..31  PreDeblockingDestinationAddress
+  DW2    0..15  PreDeblockingDestinationAddressHigh
+  DW3    0.. 6  MemoryObjectControlState
+  DW3    7.. 8  PreDeblockingArbitrationPriorityControl
+  DW3    9.. 9  PreDeblockingMemoryCompressionEnable
+  DW3   10..10  PreDeblockingMemoryCompressionType
+  DW3   13..14  PreDeblockingTiledResourceMode
+  DW4    6..31  PostDeblockingDestinationAddress
+  DW5    0..15  PostDeblockingDestinationAddressHigh
+  DW6    0.. 6  MemoryObjectControlState
+  DW6    7.. 8  PostDeblockingArbitrationPriorityControl
+  DW6    9.. 9  PostDeblockingMemoryCompressionEnable
+  DW6   10..10  PostDeblockingMemoryCompressionType
+  DW6   13..14  PostDeblockingTiledResourceMode
+  DW7    6..31  OriginalUncompressedPictureSourceAddress
+  DW8    0..15  OriginalUncompressedPictureSourceAddressHigh
+  DW9    0.. 6  MemoryObjectControlState
+  DW9    7.. 8  OriginalUncompressedPictureSourceArbitrationPriorityControl
+  DW9    9.. 9  OriginalUncompressedPictureMemoryCompressionEnable
+  DW9   10..10  OriginalUncompressedPictureMemoryCompressionType
+  DW9   13..14  OriginalUncompressedPictureTiledResourceMode
+  DW10   6..31  StreamoutDataDestinationBaseAddress
+  DW11   0..15  StreamoutDataDestinationBaseAddressHigh
+  DW12   0.. 6  MemoryObjectControlState
+  DW12   7.. 8  StreamoutDataDestinationArbitrationPriorityControl
+  DW12   9.. 9  StreamoutDataDestinationMemoryCompressionEnable
+  DW12  13..14  StreamoutDataDestinationTiledResourceMode
+  DW13   6..31  IntraRowStoreScratchBufferBaseAddress
+  DW14   0..15  IntraRowStoreScratchBufferBaseAddressHigh
+  DW15   0.. 6  MemoryObjectControlState
+  DW15   7.. 8  IntraRowStoreScratchBufferArbitrationPriorityControl
+  DW15   9.. 9  IntraRowStoreScratchBufferMemoryCompressionEnable
+  DW15  12..12  IntraRowStoreScratchBufferCacheSelect
+  DW15  13..14  IntraRowStoreScratchBufferTiledResourceMode
+  DW16   6..31  DeblockingFilterRowStoreScratchBaseAddress
+  DW17   0..15  DeblockingFilterRowStoreScratchBaseAddressHigh
+  DW18   0.. 6  MemoryObjectControlState
+  DW18   7.. 8  DeblockingFilterRowStoreScratchArbitrationPriorityControl
+  DW18   9.. 9  DeblockingFilterRowStoreScratchMemoryCompressionEnable
+  DW18  12..12  DeblockingFilterRowStoreScratchBufferCacheSelect
+  DW18  13..14  DeblockingFilterRowStoreTiledResourceMode
+  DW51   0.. 6  MemoryObjectControlState
+  DW51   7.. 8  ReferencePictureArbitrationPriorityControl
+  DW51  13..14  ReferencePictureTiledResourceMode
+  DW52   6..31  MacroblockBufferBaseAddressOrDecodedPictureErrorStatusBufferBaseAddress
+  DW53   0..15  MacroblockBufferBaseAddressOrDecodedPictureErrorStatusBufferBaseAddressHigh
+  DW54   0.. 6  MemoryObjectControlState
+  DW54   7.. 8  MacroblockStatusBufferArbitrationPriorityControl
+  DW54   9.. 9  MacroblockStatusBufferMemoryCompressionEnable
+  DW54  13..14  MacroblockStatusBufferTiledResourceMode
+  DW55   6..31  MacroblockIldbStreamoutBufferBaseAddress
+  DW56   0..15  MacroblockIldbStreamoutBufferBaseAddressHigh
+  DW57   0.. 6  MemoryObjectControlState
+  DW57   7.. 8  MacroblockIldbStreamoutBufferArbitrationPriorityControl
+  DW57   9.. 9  MacroblockIldbStreamoutBufferMemoryCompressionEnable
+  DW57  13..14  MacroblockIldbStreamoutTiledResourceMode
+  DW58   6..31  SecondMacroblockIldbStreamoutBufferBaseAddress
+  DW59   0..15  SecondMacroblockIldbStreamoutBufferBaseAddressHigh
+  DW60   0.. 6  MemoryObjectControlState
+  DW60   7.. 8  SecondMacroblockIldbStreamoutBufferArbitrationPriorityControl
+  DW60   9.. 9  SecondMacroblockIldbStreamoutBufferMemoryCompressionEnable
+  DW60  13..14  SecondMacroblockIldbStreamoutBufferTiledResourceMode
+  DW61   0.. 0  ReferencePicture0MemoryCompressionEnable
+  DW61   1.. 1  ReferencePicture0MemoryCompressionType
+  DW61   2.. 2  ReferencePicture1MemoryCompressionEnable
+  DW61   3.. 3  ReferencePicture1MemoryCompressionType
+  DW61   4.. 4  ReferencePicture2MemoryCompressionEnable
+  DW61   5.. 5  ReferencePicture2MemoryCompressionType
+  DW61   6.. 6  ReferencePicture3MemoryCompressionEnable
+  DW61   7.. 7  ReferencePicture3MemoryCompressionType
+  DW61   8.. 8  ReferencePicture4MemoryCompressionEnable
+  DW61   9.. 9  ReferencePicture4MemoryCompressionType
+  DW61  10..10  ReferencePicture5MemoryCompressionEnable
+  DW61  11..11  ReferencePicture5MemoryCompressionType
+  DW61  12..12  ReferencePicture6MemoryCompressionEnable
+  DW61  13..13  ReferencePicture6MemoryCompressionType
+  DW61  14..14  ReferencePicture7MemoryCompressionEnable
+  DW61  15..15  ReferencePicture7MemoryCompressionType
+  DW61  16..16  ReferencePicture8MemoryCompressionEnable
+  DW61  17..17  ReferencePicture8MemoryCompressionType
+  DW61  18..18  ReferencePicture9MemoryCompressionEnable
+  DW61  19..19  ReferencePicture9MemoryCompressionType
+  DW61  20..20  ReferencePicture10MemoryCompressionEnable
+  DW61  21..21  ReferencePicture10MemoryCompressionType
+  DW61  22..22  ReferencePicture11MemoryCompressionEnable
+  DW61  23..23  ReferencePicture11MemoryCompressionType
+  DW61  24..24  ReferencePicture12MemoryCompressionEnable
+  DW61  25..25  ReferencePicture12MemoryCompressionType
+  DW61  26..26  ReferencePicture13MemoryCompressionEnable
+  DW61  27..27  ReferencePicture13MemoryCompressionType
+  DW61  28..28  ReferencePicture14MemoryCompressionEnable
+  DW61  29..29  ReferencePicture14MemoryCompressionType
+  DW61  30..30  ReferencePicture15MemoryCompressionEnable
+  DW61  31..31  ReferencePicture15MemoryCompressionType
+  DW62   6..31  ScaledReferenceSurfaceBaseAddress
+  DW63   0..15  ScaledReferenceSurfaceBaseAddressHigh
+  DW64   1.. 6  ScaledReferenceSurfaceIndexToMemoryObjectControlStateMocsTables
+  DW64   7.. 8  ScaleReferenceSurfaceArbitrationPriorityControl
+  DW64   9.. 9  ScaledReferenceSurfaceMemoryCompressionEnable
+  DW64  10..10  ScaledReferenceSurfaceMemoryCompressionType
+  DW64  13..14  ScaledReferenceSurfaceTiledResourceMode
+  DW65   6..31  SlicesizeStreamoutDataDestinationBaseAddress
+  DW66   0..15  SlicesizeStreamoutDataDestinationBaseAddressHigh
+  DW67   1.. 6  SlicesizeStreamoutDataDestinationIndexToMemoryObjectControlStateMocsTables
+  DW67   7.. 8  SlicesizeStreamoutDataDestinationArbitrationPriorityControl
+  DW67   9.. 9  SlicesizeStreamoutDataDestinationMemoryCompressionEnable
+  DW67  13..14  SlicesizeStreamoutDataDestinationTiledResourceMode
+== MFX_AVC_DIRECTMODE_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  Subopcodeb
+  DW0   21..23  Subopcodea
+  DW0   24..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW33   0.. 6  MemoryObjectControlState
+  DW33   7.. 8  DirectMvBufferBaseAddressForReferenceFrameArbitrationPriorityControl
+  DW33   9.. 9  DirectMvBufferBaseAddressForReferenceFrameMemoryCompressionEnable
+  DW33  10..10  DirectMvBufferBaseAddressForReferenceFrameMemoryCompressionMode
+  DW33  13..14  DirectMvBufferBaseAddressForReferenceFrameTiledResourceMode
+  DW36   0.. 6  MemoryObjectControlState
+  DW36   7.. 8  DirectMvBufferBaseAddressForWriteArbitrationPriorityControl
+  DW36   9.. 9  DirectMvBufferBaseAddressForWriteMemoryCompressionEnable
+  DW36  10..10  DirectMvBufferBaseAddressForWriteMemoryCompressionMode
+  DW36  13..14  DirectMvBufferBaseAddressForWriteTiledResourceMode

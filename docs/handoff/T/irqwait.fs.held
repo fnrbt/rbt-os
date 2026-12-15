@@ -1,0 +1,65 @@
+[<AutoOpen>]
+module IrqWait
+
+// ============================================================================
+// Shared by the fakehid-track drivers (touchpad, EC): a mask-in-ISR IOAPIC
+// stub (level lines are masked in the ISR and unmasked by the driver after
+// it drained the device), timed waits on flag words via sync (WaitFlag), and
+// the producer-side wake for proc-to-proc flags.
+// ============================================================================
+
+let le32 (v: int) (k: int) = (v >>> (8 * k)) &&& 0xFF
+
+// push rax; push rcx; [flag] = 1; IOAPIC[sel] |= MASK; [EOI] = 0; pop; iretq
+let irqBuildIsr (pg: int) (flag: int) (sel: int) =
+    let eoi = (0xFEE <<< 20) + 0xB0
+    let io = ioapicBase
+    // flag word = 1, then wake a sync (WaitFlag flag) waiter: [flag+4] holds
+    // its procState address; SLEEPING -> READY with lock cmpxchg (never a
+    // plain store: the proc may not have gone to sleep yet).
+    let code = [| 0x50; 0x51; 0x52
+                  0xB9; le32 flag 0; le32 flag 1; le32 flag 2; le32 flag 3
+                  0xC7; 0x01; 0x01; 0x00; 0x00; 0x00
+                  0x8B; 0x51; 0x04                         // mov edx, [rcx+4]
+                  0x85; 0xD2                               // test edx, edx
+                  0x74; 0x0E                               // jz +14
+                  0xB8; 0x03; 0x00; 0x00; 0x00             // mov eax, PROC_SLEEPING
+                  0xB9; 0x01; 0x00; 0x00; 0x00             // mov ecx, PROC_READY
+                  0xF0; 0x0F; 0xB1; 0x0A                   // lock cmpxchg [rdx], ecx
+                  0xB9; le32 io 0; le32 io 1; le32 io 2; le32 io 3
+                  0xC7; 0x01; le32 sel 0; le32 sel 1; le32 sel 2; le32 sel 3
+                  0x8B; 0x41; 0x10
+                  0x0D; 0x00; 0x00; 0x01; 0x00
+                  0x89; 0x41; 0x10
+                  0xB9; le32 eoi 0; le32 eoi 1; le32 eoi 2; le32 eoi 3
+                  0x31; 0xC0
+                  0x89; 0x01
+                  0x5A; 0x59; 0x58; 0x48; 0xCF |]
+    let mutable i = 0
+    while i < Array.length code do
+        ptrWrite8 (pg + i) code.[i]
+        i <- i + 1
+
+let ms (n: int) = n * 1000 * (if tscPerUs > 0 then tscPerUs else 1000)
+
+// Timed wait on an ISR/producer flag word: sync (WaitFlag flag) with a
+// timeout (sync returns NOT_READY at the deadline since L's proc.fs fix).
+// The ISR stubs and flagSignal wake the sleeper.  flag = 0: just sleep.
+// 1 = flag was set (cleared now), 0 = timed out.
+let waitFlagFor (flag: int) (timeoutMs: int) =
+    if flag = 0 then
+        let _ = sync Never (ms timeoutMs)
+        0
+    else
+        let r = sync (WaitFlag flag) (ms timeoutMs)
+        if r = NOT_READY then 0 else 1
+
+// Producer side for a proc-to-proc flag: set it, then wake the waiter
+// (SLEEPING -> READY under schedLock, as ringTryWriteWake does).
+let flagSignal (flag: int) =
+    ptrWrite32 flag 1
+    spinLock schedLock
+    let st = ptrRead32 (flag + 4)
+    if st <> 0 && ptrRead64 st = PROC_SLEEPING then ptrWrite64 st PROC_READY
+    spinUnlock schedLock
+

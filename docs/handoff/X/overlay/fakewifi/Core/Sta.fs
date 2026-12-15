@@ -1,0 +1,507 @@
+/// The connected-station side of the firmware: PHY/link contexts, stations,
+/// keys, session protection, TX queues and the TX path (LMAC encryption,
+/// transmission, TX status), and RX of frames addressed to our MAC contexts
+/// (hardware decryption, RX descriptors with station / security status).
+namespace FakeWifi
+
+open System
+open System.Collections.Generic
+open FakeWifi.Air
+
+type FwSta =
+    { Id: int
+      mutable LinkId: int
+      mutable Addr: byte[]
+      mutable Type: int
+      mutable Mfp: bool
+      mutable Aid: int
+      mutable TxDisabled: bool }
+
+type FwKey =
+    { StaMask: uint32
+      KeyId: int
+      Flags: uint32
+      Key: byte[]
+      /// TX packet number: with the new TX API (gen2) the driver leaves no IV space
+      /// (iwl_mvm_mac_set_key) and the firmware builds the CCMP/GCMP header from
+      /// this counter, seeded by SEC_KEY_CMD add.tx_seq
+      mutable TxPn: uint64 }
+
+/// TX checksum offload as the firmware performs it (RFC 1071 one's complement).
+module Csum =
+    let private sum (b: byte[]) (off: int) (len: int) (init: uint32) =
+        let mutable acc = init
+        let mutable i = 0
+        while i + 1 < len do
+            acc <- acc + ((uint32 b.[off + i] <<< 8) ||| uint32 b.[off + i + 1]); i <- i + 2
+        if i < len then acc <- acc + (uint32 b.[off + i] <<< 8)
+        acc
+    let private fold (acc: uint32) =
+        let mutable a = acc
+        while a > 0xFFFFu do a <- (a &&& 0xFFFFu) + (a >>> 16)
+        uint16 (~~~a &&& 0xFFFFu)
+    let private put (b: byte[]) (o: int) (v: uint16) = b.[o] <- byte (v >>> 8); b.[o + 1] <- byte v
+    /// payload starts at the LLC/SNAP header; ipOff = byte offset of the IP header
+    let offload (p: byte[]) (ipOff: int) (l3: bool) (l4: bool) =
+        if p.Length >= ipOff + 20 then
+            let ver = int p.[ipOff] >>> 4
+            if ver = 4 then
+                let ihl = 4 * (int p.[ipOff] &&& 0xF)
+                let total = (int p.[ipOff + 2] <<< 8) ||| int p.[ipOff + 3]
+                if l3 then
+                    put p (ipOff + 10) 0us
+                    put p (ipOff + 10) (fold (sum p ipOff ihl 0u))
+                if l4 then
+                    let proto = int p.[ipOff + 9]
+                    let l4off = ipOff + ihl
+                    let l4len = min (total - ihl) (p.Length - l4off)
+                    let csOff = if proto = 6 then 16 elif proto = 17 then 6 else -1
+                    if csOff >= 0 && l4len >= csOff + 2 then
+                        put p (l4off + csOff) 0us
+                        let ph = sum p (ipOff + 12) 8 (uint32 proto + uint32 l4len)
+                        let c = fold (sum p l4off l4len ph)
+                        put p (l4off + csOff) (if proto = 17 && c = 0us then 0xFFFFus else c)
+            elif ver = 6 && l4 && p.Length >= ipOff + 40 then
+                let proto = int p.[ipOff + 6]
+                let l4off = ipOff + 40
+                let l4len = min ((int p.[ipOff + 4] <<< 8) ||| int p.[ipOff + 5]) (p.Length - l4off)
+                let csOff = if proto = 6 then 16 elif proto = 17 then 6 else -1
+                if csOff >= 0 && l4len >= csOff + 2 then
+                    put p (l4off + csOff) 0us
+                    let ph = sum p (ipOff + 8) 32 (uint32 proto + uint32 l4len)
+                    let c = fold (sum p l4off l4len ph)
+                    put p (l4off + csOff) (if proto = 17 && c = 0us then 0xFFFFus else c)
+
+module Sta =
+    let ok = Mvm.ok
+
+    let register (fw: Firmware) (radio: Radio) =
+        let trans = fw.Trans
+        let clock = trans.Clock
+        let expect (c: HostCmd) (n: int) =
+            if c.Data.Length <> n then fw.Error($"{c.Name}: payload {c.Data.Length} bytes, firmware expects {n}")
+        let phys = Dictionary<int, Channel>()
+        let links = Dictionary<int, int * int * bool>()          // link -> mac, phy, active
+        let stas = Dictionary<int, FwSta>()
+        // ---------------------------------------------------- beacon-loss monitor
+        // per AP station: last beacon / last frame of any kind, beacon interval
+        let bcnSeen = Dictionary<int, int64 * int64 * int64>()   // sta -> lastBcn, lastRx, biNs
+        let mutable monitor : IDisposable = null
+        let mbNotif =
+            // the personality follows the image: MAC_CONF 0xF6 (v5) if listed, else
+            // LEGACY 0xa2 (v4); anything else fails loudly when it is first needed
+            let v5 = fw.Ucode.NotifVer(Grp.MAC_CONF, 0xF6, 0)
+            let v4 = fw.Ucode.NotifVer(Grp.LEGACY, 0xa2, 0)
+            if v5 >= 5 then Some(Grp.MAC_CONF, 0xF6, 5) elif v4 >= 4 then Some(Grp.LEGACY, 0xa2, 4) else None
+        let rec tick () =
+            monitor <- null
+            let now = clock.NowNs()
+            let aps = stas.Values |> Seq.filter (fun st -> st.Type = 0 && not (isNull st.Addr)) |> List.ofSeq
+            for st in aps do
+                match bcnSeen.TryGetValue st.Id with
+                | true, (lastB, lastR, bi) ->
+                    let missed = int ((now - lastB) / bi)
+                    let sinceRx = int ((now - lastR) / bi)
+                    // DERIVED: firmware reports from the 4th consecutive missed beacon
+                    // on, once per beacon interval (driver acts at > 8 / >= 19)
+                    if missed >= 4 then
+                        match mbNotif with
+                        | Some(g, c, 5) ->
+                            fw.Notify(g, c, LeWriter().U32(uint32 st.LinkId).U32(uint32 sinceRx).U32(uint32 missed).U32(0xFFu).U32(0u).ToArray())
+                        | Some(g, c, _) ->
+                            let expected = missed
+                            fw.Notify(g, c, LeWriter().U32(uint32 st.LinkId).U32(uint32 sinceRx).U32(uint32 missed).U32(uint32 expected).U32(0u).ToArray())
+                        | None -> fw.Error("beacon loss: the image lists no missed-beacons notification")
+                | _ -> bcnSeen.[st.Id] <- (now, now, 102_400_000L)
+            if not aps.IsEmpty then
+                let bi = aps |> List.map (fun st -> match bcnSeen.TryGetValue st.Id with | true, (_, _, b) -> b | _ -> 102_400_000L) |> List.min
+                monitor <- clock.Schedule(now + bi, tick)
+        let ensureMonitor () = if isNull monitor then tick ()
+        // firmware RAM state (stations, links, keys, queues) does not survive a stop
+        fw.StopHooks.Add(fun () ->
+            if not (isNull monitor) then monitor.Dispose(); monitor <- null
+            bcnSeen.Clear(); stas.Clear())
+        let keys = List<FwKey>()
+        let mutable nextQueue = 1
+        let txQueueStaMask = Dictionary<int, uint32 * int>()      // queue -> sta mask, tid
+        fw.StopHooks.Add(fun () -> links.Clear(); keys.Clear(); txQueueStaMask.Clear())
+        let rxPn = Dictionary<struct (int * int), uint64>()
+        let mutable txFrames = 0L
+        let mutable txAcked = 0L
+
+        let updateHome () =
+            // the receiver sits on the channel of an active link's PHY context
+            let ch =
+                links.Values |> Seq.tryPick (fun (_, phy, active) ->
+                    if active then (match phys.TryGetValue phy with | true, c -> Some c | _ -> None) else None)
+            let ch = match ch with Some c -> Some c | None -> (if phys.Count > 0 then Some (Seq.head phys.Values) else None)
+            radio.Home <- ch
+
+        // PHY_CONTEXT_CMD v4: id_and_color, action, channel info {channel u32, band, width, ctrl_pos, rsvd} (ULTRA_HB), lmac_id, ...
+        fw.On(Grp.LONG, 0x08, fun c ->
+            if c.Data.Length <> 32 then fw.Error($"{c.Name}: payload {c.Data.Length}, expects 32 (v4, 32-bit channel)")
+            let id = int (Le.u32 c.Data 0 &&& 0xFFu)
+            match Le.u32 c.Data 4 with
+            | 1u | 2u ->
+                let chn = int (Le.u32 c.Data 8)
+                let band = match int c.Data.[12] with 1 -> Band.B2G4 | 0 -> Band.B5G | _ -> Band.B6G
+                let width = match int c.Data.[13] with 1 -> 40 | 2 -> 80 | 3 -> 160 | _ -> 20
+                phys.[id] <- { Channel.make band chn with Width = width }
+                updateHome ()
+            | 3u -> phys.Remove id |> ignore; updateHome ()
+            | a -> fw.Error($"PHY_CONTEXT: action {a}")
+            ok)
+
+        // LINK_CONFIG_CMD v2: action, link_id, mac_id, phy_id, local addr, modify_mask, active, ...
+        fw.On(Grp.MAC_CONF, 0x09, fun c ->
+            expect c 208
+            let action = Le.u32 c.Data 0
+            let link = int (Le.u32 c.Data 4)
+            match action with
+            | 1u | 2u ->
+                let mac = int (Le.u32 c.Data 8)
+                let phy = int (Le.u32 c.Data 12)
+                let active = Le.u32 c.Data 28 <> 0u
+                let prev = match links.TryGetValue link with | true, l -> Some l | _ -> None
+                let modify = Le.u32 c.Data 24
+                // modify_mask bit 0 = ACTIVE; on ADD everything is valid
+                let act = if action = 1u || modify &&& 1u <> 0u then active else (match prev with Some (_, _, a) -> a | None -> false)
+                let phy' = if phy = 0xFF || (action = 2u && phy > 3) then (match prev with Some (_, p, _) -> p | None -> phy) else phy
+                links.[link] <- (mac, phy', act)
+                updateHome ()
+            | 3u -> links.Remove link |> ignore; updateHome ()
+            | a -> fw.Error($"LINK_CONFIG: action {a}")
+            ok)
+
+        // STA_CONFIG_CMD (v1 layout: sta_id, link_id, peer_mld_address, peer_link_address,
+        // station_type, assoc_id, beamform_flags, mfp, ...)
+        fw.On(Grp.MAC_CONF, 0x0a, fun c ->
+            if c.Data.Length < 40 then fw.Error($"{c.Name}: short payload {c.Data.Length}")
+            else
+                let id = int (Le.u32 c.Data 0)
+                let s =
+                    match stas.TryGetValue id with
+                    | true, s -> s
+                    | _ -> let s = { Id = id; LinkId = 0; Addr = null; Type = 0; Mfp = false; Aid = 0; TxDisabled = false } in stas.[id] <- s; s
+                s.LinkId <- int (Le.u32 c.Data 4)
+                s.Addr <- c.Data.[16..21]
+                s.Type <- int (Le.u32 c.Data 24)
+                s.Aid <- int (Le.u32 c.Data 28)
+                s.Mfp <- Le.u32 c.Data 36 <> 0u
+                // the peer (AP) is our BSS: frames from it are ours
+                if s.Type = 0 then
+                    bcnSeen.[s.Id] <- (clock.NowNs(), clock.NowNs(), 102_400_000L)
+                    ensureMonitor ()
+                    match links.TryGetValue s.LinkId with
+                    | true, (mac, _, _) ->
+                        match radio.Vifs.TryGetValue mac with
+                        | true, v -> v.Bssid <- s.Addr
+                        | _ -> ()
+                    | _ -> ()
+            ok)
+        // AUX_STA_CMD: sta_id, lmac_id, mac_addr
+        fw.On(Grp.MAC_CONF, 0x0b, fun c ->
+            expect c 16
+            let id = int (Le.u32 c.Data 0)
+            stas.[id] <- { Id = id; LinkId = -1; Addr = c.Data.[8..13]; Type = 3; Mfp = false; Aid = 0; TxDisabled = false }
+            ok)
+        // STA_REMOVE_CMD: sta_id
+        fw.On(Grp.MAC_CONF, 0x0c, fun c ->
+            expect c 4
+            let id = int (Le.u32 c.Data 0)
+            if not (stas.Remove id) then fw.Error($"STA_REMOVE: unknown station {id}")
+            bcnSeen.Remove id |> ignore
+            keys.RemoveAll(fun k -> k.StaMask = (1u <<< id)) |> ignore
+            ok)
+        // STA_DISABLE_TX_CMD: sta_id, disable
+        fw.On(Grp.MAC_CONF, 0x0d, fun c ->
+            expect c 8
+            match stas.TryGetValue(int (Le.u32 c.Data 0)) with
+            | true, s -> s.TxDisabled <- Le.u32 c.Data 4 <> 0u
+            | _ -> ()
+            ok)
+
+        // SESSION_PROTECTION_CMD v2: id_and_color (link), action, conf_id, duration_tu, repetition_count, interval
+        let sessions = Dictionary<uint32, IDisposable * IDisposable>()
+        fw.StopHooks.Add(fun () -> (for KeyValue(_, (a, b)) in sessions do a.Dispose(); b.Dispose()); sessions.Clear())
+        fw.On(Grp.MAC_CONF, 0x05, fun c ->
+            expect c 24
+            let id = Le.u32 c.Data 0
+            let action = Le.u32 c.Data 4
+            let conf = Le.u32 c.Data 8
+            let dur = int64 (Le.u32 c.Data 12) * 1024_000L
+            let notif (start: uint32) =
+                let w = LeWriter()
+                w.U32(id).U32(1u).U32(start).U32(conf) |> ignore
+                fw.Notify(Grp.MAC_CONF, 0xfb, w.ToArray())
+            // one session per MAC/link id; ADD (1) replaces it, REMOVE (3) cancels it
+            // without an end notification (the driver already dropped its state)
+            match sessions.TryGetValue id with
+            | true, (t1: IDisposable, t2: IDisposable) -> t1.Dispose(); t2.Dispose(); sessions.Remove id |> ignore
+            | _ -> ()
+            if action = 1u then
+                let t1 = clock.Schedule(clock.NowNs() + 1_000_000L, fun () -> notif 1u)
+                let t2 = clock.Schedule(clock.NowNs() + 1_000_000L + dur, fun () -> sessions.Remove id |> ignore; notif 0u)
+                sessions.[id] <- (t1, t2)
+            elif action <> 3u then fw.Error($"SESSION_PROTECTION: action {action}")
+            ok)
+
+        // SEC_KEY_CMD v1: action (ADD 1, REMOVE 3, MODIFY 2) + operation union
+        fw.On(Grp.DATA_PATH, 0x18, fun c ->
+            let action = Le.u32 c.Data 0
+            match action with
+            | 1u ->
+                expect c 80
+                let flags = Le.u32 c.Data 12
+                let keyLen = if flags &&& 0x10u <> 0u then 32 else 16
+                keys.RemoveAll(fun k -> k.KeyId = int (Le.u32 c.Data 8) && k.StaMask = Le.u32 c.Data 4) |> ignore
+                keys.Add { StaMask = Le.u32 c.Data 4; KeyId = int (Le.u32 c.Data 8); Flags = flags; Key = c.Data.[16 .. 15 + keyLen]; TxPn = Le.u64 c.Data 72 }
+                if trans.Opts.Verbose then fw.Log 0 ($"key add sta_mask 0x{Le.u32 c.Data 4:x} id {Le.u32 c.Data 8} flags 0x{flags:x}")
+            | 3u ->
+                let mask = Le.u32 c.Data 4
+                let kid = int (Le.u32 c.Data 8)
+                keys.RemoveAll(fun k -> k.KeyId = kid && k.StaMask &&& mask <> 0u) |> ignore
+            | 2u ->
+                let o, n, kid = Le.u32 c.Data 4, Le.u32 c.Data 8, int (Le.u32 c.Data 12)
+                for i in 0 .. keys.Count - 1 do
+                    if keys.[i].KeyId = kid && keys.[i].StaMask = o then keys.[i] <- { keys.[i] with StaMask = n }
+            | a -> fw.Error($"SEC_KEY: action {a}")
+            ok)
+
+        // SCD_QUEUE_CONFIG_CMD v3: operation ADD/REMOVE/MODIFY
+        fw.On(Grp.DATA_PATH, 0x17, fun c ->
+            match Le.u32 c.Data 0 with
+            | 0u ->
+                expect c 36
+                let mask = Le.u32 c.Data 4
+                let tid = int c.Data.[8]
+                let cb = int (Le.u32 c.Data 16)
+                let bc = Le.u64 c.Data 20
+                let tfd = Le.u64 c.Data 28
+                let size = 1 <<< (cb + 3)
+                // the firmware picks a free queue number
+                let mutable q = 1
+                while trans.TxQueues.ContainsKey q do q <- q + 1
+                let tq = TxQueue(q, tfd, bc, size)
+                tq.StaMask <- int mask; tq.Tid <- tid
+                trans.AddTxQueue tq
+                txQueueStaMask.[q] <- (mask, tid)
+                if trans.Opts.Verbose then fw.Log 0 ($"txq {q} sta_mask 0x{mask:x} tid {tid} size {size}")
+                Resp(LeWriter().U16(q).U16(0).U16(0).U16(0).ToArray())
+            | 1u ->
+                expect c 36          // the command is the full union for every operation
+                let mask, tid = Le.u32 c.Data 4, int (Le.u32 c.Data 8)
+                let q = txQueueStaMask |> Seq.tryFind (fun kv -> fst kv.Value = mask && snd kv.Value = tid)
+                match q with
+                | Some kv -> trans.RemoveTxQueue kv.Key; txQueueStaMask.Remove kv.Key |> ignore
+                | None -> fw.Error($"SCD_QUEUE_CONFIG remove: no queue for sta_mask 0x{mask:x} tid {tid}")
+                ok
+            | 2u ->
+                expect c 36
+                let o, tid, n = Le.u32 c.Data 4, int (Le.u32 c.Data 8), Le.u32 c.Data 12
+                for kv in List.ofSeq txQueueStaMask do
+                    if fst kv.Value = o && snd kv.Value = tid then txQueueStaMask.[kv.Key] <- (n, tid)
+                ok
+            | op -> fw.Error($"SCD_QUEUE_CONFIG: operation {op}"); ok)
+
+        // TLC_MNG_CONFIG_CMD v4: rate scaling for a station -> the firmware reports its rate
+        fw.On(Grp.DATA_PATH, 0x0f, fun c -> ok)
+        // MAC_PM_POWER_TABLE, REPLY_SF_CFG_CMD, TIME_EVENT-less power management
+        fw.On(Grp.LONG, 0xa9, fun _ -> ok)
+        fw.On(Grp.LONG, 0xd1, fun _ -> ok)
+
+        // TXPATH_FLUSH v2: sta_id, tid_mask -> iwl_tx_path_flush_cmd_rsp (frames are
+        // transmitted at doorbell time, so the queues are already drained)
+        fw.On(Grp.LONG, 0x1e, fun c ->
+            expect c 8
+            let sta = int (Le.u32 c.Data 0)
+            let tids = int (Le.u16 c.Data 4)
+            let qs =
+                [ for kv in txQueueStaMask do
+                    let m, tid = kv.Value
+                    if m &&& (1u <<< sta) <> 0u && tids &&& (1 <<< tid) <> 0 then
+                        match trans.TxQueues.TryGetValue kv.Key with
+                        | true, q -> yield tid, q
+                        | _ -> () ] |> List.truncate 16
+            let w = LeWriter()
+            w.U16(sta).U16(qs.Length) |> ignore
+            for (tid, q) in qs do w.U16(tid).U16(q.Id).U16(q.Read).U16(q.Read) |> ignore
+            w.Zero(8 * (16 - qs.Length)) |> ignore
+            Resp(w.ToArray()))
+
+        // TRIGGER_RX_QUEUES_NOTIF_CMD: echo the payload as RX_QUEUES_NOTIFICATION on every queue of rxq_mask
+        fw.On(Grp.DATA_PATH, 0x02, fun c ->
+            if c.Data.Length < 12 then fw.Error($"{c.Name}: short payload {c.Data.Length}"); ok
+            else
+            let mask = Le.u32 c.Data 4
+            let count = int (Le.u32 c.Data 8)
+            if 12 + count <> c.Data.Length then fw.Error($"{c.Name}: count {count} but payload {c.Data.Length - 12}")
+            let notif = Array.append c.Data.[8..11] c.Data.[12 .. 11 + count]
+            for q in 0 .. 15 do
+                if mask &&& (1u <<< q) <> 0u then
+                    if q = 0 || (trans.RxQueue q).Enabled then fw.Notify(Grp.DATA_PATH, 0xff, notif, q)
+                    else fw.Error($"{c.Name}: rxq_mask 0x{mask:x} names unconfigured queue {q}")
+            ok)
+
+        // RLC_CONFIG_CMD v2: per-PHY chain configuration
+        fw.On(Grp.DATA_PATH, 0x08, fun c -> expect c 32; ok)
+
+        // SYSTEM_STATISTICS_CMD v1: on-demand OPER + OPER_PART1 notifications, then END
+        let mutable beacons = 0u
+        let mutable beaconEnergy = 0u
+        fw.On(Grp.SYSTEM, 0x0f, fun c ->
+            expect c 12
+            let ts = uint32 (clock.NowNs() / 1000L)
+            let mask = Le.u32 c.Data 8
+            let oper = LeWriter()
+            oper.U32(ts) |> ignore
+            for l in 0 .. 3 do
+                let active = match links.TryGetValue l with | true, (_, _, a) -> a | _ -> false
+                if active then oper.U32(beaconEnergy).U32(0u).U32(beacons).U32(beaconEnergy).U32(beaconEnergy).U32(beaconEnergy + 2u).U32(0u) |> ignore
+                else oper.Zero(28) |> ignore
+            oper.Zero(3 * 88) |> ignore
+            for s in 0 .. 15 do
+                oper.U32(match stas.TryGetValue s with | true, st when st.Type = 0 -> beaconEnergy | _ -> 0u) |> ignore
+            let part1 = LeWriter()
+            part1.U32(ts).Zero(4 * 32 + 12) |> ignore
+            clock.Schedule(clock.NowNs() + 200_000L, fun () ->
+                if mask &&& 1u <> 0u then fw.Notify(Grp.STATISTICS, 0x00, oper.ToArray())
+                if mask &&& 2u <> 0u then fw.Notify(Grp.STATISTICS, 0x01, part1.ToArray())
+                fw.Notify(Grp.SYSTEM, 0xfd, LeWriter().U32(ts).ToArray())) |> ignore
+            ok)
+
+        let keyFor (staId: int) (keyId: int) (group: bool) =
+            keys |> Seq.tryFind (fun k ->
+                k.KeyId = keyId && (k.StaMask &&& (1u <<< staId) <> 0u || (group && k.Flags &&& 0x40u <> 0u)))
+
+        // ---------------------------------------------------------- TX path
+        trans.OnTx <- fun q ptr data tbs ->
+            if data.Length < 32 + 10 then fw.Error($"TX q{q.Id}: TFD too short ({data.Length})")
+            else
+            let seq = int (Le.u16 data 2)
+            let len = int (Le.u16 data 4)
+            let hdrStart = 32
+            let hl = Hdr.length data.[hdrStart ..]
+            let payStart = if tbs.Length >= 2 then tbs.[0] + tbs.[1] else hdrStart + hl
+            let hdr = data.[hdrStart .. hdrStart + hl - 1]
+            let payload = if payStart < data.Length then data.[payStart ..] else [||]
+            // checksum offload (TX_CMD v10/11 offload_assist, le32 at +4 after the
+            // command header, AX210+): L4_EN bit 6, L3_EN bit 7,
+            // IP header offset in words in bits 0-5 (from the LLC/SNAP), AMSDU bit 14
+            let offload = int (Le.u32 data 8)
+            if offload &&& 0xC0 <> 0 then
+                if offload &&& (1 <<< 14) <> 0 then fw.Error($"TX q{q.Id}: checksum offload on an A-MSDU is not modelled")
+                else Csum.offload payload (2 * (offload &&& 0x3F)) (offload &&& 0x80 <> 0) (offload &&& 0x40 <> 0)
+            if hl + payload.Length <> len then
+                fw.Warn($"TX q{q.Id}: tx_cmd len {len} but header {hl} + payload {payload.Length}")
+            let staId =
+                let m = match txQueueStaMask.TryGetValue q.Id with | true, (m, _) -> m | _ -> uint32 q.StaMask
+                if m = 0u then -1 else Numerics.BitOperations.TrailingZeroCount m
+            let frame =
+                if hdr.[1] &&& Fc.PROTECTED <> 0uy then
+                    // the TX cmd names no key: the firmware uses the station's
+                    // pairwise key (or the group key for group frames)
+                    let group = Mac.isGroup hdr.[4..9]
+                    let cand =
+                        keys |> Seq.filter (fun k -> (k.StaMask &&& (if staId >= 0 then 1u <<< staId else 0u)) <> 0u
+                                                     && ((k.Flags &&& 0x40u <> 0u) = group)
+                                                     && (k.Flags &&& 7u = 2u || k.Flags &&& 7u = 5u) && k.Flags &&& 0x08u = 0u)
+                             |> Seq.tryLast
+                    let kid = match cand with Some k -> k.KeyId | None -> 0
+                    match cand with
+                    | Some k ->
+                        k.TxPn <- k.TxPn + 1UL
+                        let pn = k.TxPn
+                        let cipher = k.Flags &&& 7u
+                        let body = payload
+                        let enc = if cipher = 5u then Gcmp.encrypt hdr body k.Key pn kid else Ccmp.encrypt hdr body k.Key pn kid
+                        Some (Array.append hdr enc)
+                    | None ->
+                        fw.Error($"TX q{q.Id}: protected frame but no key (sta {staId} keyidx {kid})")
+                        None
+                else Some (Array.append hdr payload)
+            txFrames <- txFrames + 1L
+            let group = Mac.isGroup hdr.[4..9]
+            let fc0 = hdr.[0]
+            let isMgmt = (int fc0 >>> 2) &&& 3 = 0
+            let band = match radio.Home with Some c -> c.Band | None -> Band.B2G4
+            let rate = if isMgmt || group then (if band = Band.B2G4 then Legacy 1000 else Legacy 6000) else Ht(7, 20, false)
+            let res =
+                match frame with
+                | Some f -> radio.Transmit(f, rate, group)
+                | None -> { Acked = false; Attempts = 1; DoneNs = clock.NowNs(); AckRssiDbm = -127 }
+            if res.Acked || group then txAcked <- txAcked + 1L
+            let status = if frame.IsNone then 0x83 elif res.Acked || group then 0x01 else 0x83
+            let tid = if Hdr.isQosData hdr then Hdr.tid hdr else (if q.Tid < 16 then q.Tid else 0)
+            let w = LeWriter()
+            w.U8(1).U8(0).U8(0).U8(max 0 (res.Attempts - 1))
+             .U32(RxDesc.rateNFlags rate).U16(int ((res.DoneNs - clock.NowNs()) / 1000L))
+             .U8(0).Zero(9).U16(0).U8(0).U8(0)
+             .U32(0u)
+             .U16(int (Le.u16 hdr 22)).U16(len)
+             .U8(0).U8(((max 0 staId) <<< 4) ||| (tid &&& 0xF))
+             .U16(int (Le.u16 hdr 0)).U16(q.Id).U16(0)
+             .U16(status).U16(int (Le.u16 hdr 22))
+             .U32(uint32 ((ptr + 1) &&& 0xFFFF)) |> ignore
+            let payloadResp = w.ToArray()
+            clock.Schedule(max (clock.NowNs() + 20_000L) res.DoneNs, fun () ->
+                trans.PostRx(0, Grp.LEGACY, 0x1c, seq, payloadResp)) |> ignore
+
+        // ---------------------------------------------------------- RX path
+        radio.OnFrame <- fun (frame, info, macId) ->
+            let f = Frame(frame)
+            if f.IsMgmt && f.TypeSub = Fc.BEACON then
+                beacons <- beacons + 1u
+                beaconEnergy <- uint32 (max 0 (-info.RssiDbm))
+            let sta = stas.Values |> Seq.tryFind (fun s -> s.Type = 0 && not (isNull s.Addr) && frame.Length >= 16 && Mac.eq s.Addr f.A2)
+            let mutable status = RxDesc.CRC_OK ||| RxDesc.OVERRUN_OK
+            match sta with
+            | Some s ->
+                status <- status ||| RxDesc.SRC_STA_FOUND ||| (uint32 s.Id <<< 24)
+                let now = clock.NowNs()
+                match bcnSeen.TryGetValue s.Id with
+                | true, (lb, _, bi) ->
+                    if f.IsMgmt && f.TypeSub = Fc.BEACON && frame.Length >= 34 then
+                        let tu = int64 (Le.u16 frame 32)
+                        bcnSeen.[s.Id] <- (now, now, (if tu > 0L then tu * 1_024_000L else bi))
+                    else bcnSeen.[s.Id] <- (lb, now, bi)
+                | _ -> ()
+            | None -> ()
+            let hl = f.HdrLen
+            let out =
+                if f.Protected && frame.Length >= hl + 16 then
+                    let body = frame.[hl..]
+                    let kid = Pn.keyIdx body 0
+                    let group = Mac.isGroup f.A1
+                    let staId = match sta with Some s -> s.Id | None -> -1
+                    match keyFor staId kid group with
+                    | Some k ->
+                        let gcm = k.Flags &&& 7u = 5u
+                        let ok, _, pt = if gcm then Gcmp.decrypt frame.[0 .. hl - 1] body k.Key else Ccmp.decrypt frame.[0 .. hl - 1] body k.Key
+                        let sec = if gcm then RxDesc.SEC_GCM else RxDesc.SEC_CCM
+                        if ok then
+                            status <- status ||| sec ||| RxDesc.DECRYPTED ||| RxDesc.MIC_OK ||| RxDesc.ICV_OK ||| RxDesc.KEY_VALID
+                            if f.IsMgmt then status <- status ||| RxDesc.ROBUST_MNG
+                            // header + CCMP header + plaintext (MIC stripped)
+                            Some (Array.concat [ frame.[0 .. hl - 1]; body.[0..7]; pt ])
+                        else
+                            status <- status ||| sec
+                            Some frame
+                    | None ->
+                        // no key (yet): undecrypted, security unknown
+                        status <- status ||| (7u <<< 8)
+                        if group then None else Some frame
+                else Some frame
+            match out with
+            | Some fr ->
+                // data on the RSS queues (indirection table), the rest on the default queue
+                let q =
+                    if f.IsData && fr.Length > hl + 8 then
+                        let h = (int fr.[fr.Length - 1] + int fr.[fr.Length / 2] * 31 + int f.Seq) &&& 127
+                        let qq = int fw.Rss.[h]
+                        if qq > 0 && qq < 16 && (trans.RxQueue qq).Enabled then qq else 0
+                    else 0
+                let gp2 = uint32 (clock.NowNs() / 1000L)
+                let pkt = RxDesc.build fr info macId status RxDesc.INVALID_BAID gp2 (uint64 (clock.NowNs() / 1000L))
+                fw.Notify(Grp.LEGACY, 0xc1, pkt, q)
+            | None -> ()

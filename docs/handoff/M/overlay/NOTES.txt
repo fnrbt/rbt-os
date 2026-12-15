@@ -1,0 +1,21 @@
+Track M overlay: M3, NOT submitted. Buf capabilities + large bufs + bufcap gate item.
+
+Files (full copies, repo-relative):
+  os/ipc.fs, os/proc.fs, os/mbench.fs        M3 on top of M2 (these copies already CONTAIN M2's changes)
+  scripts/mbench_check.sh                     M2's checker + phase 10 (caps) + phase 11 (big bufs) + no-STRICT check
+  scripts/bufcap_audit.sh                     new: scans OS logs under a dir for [BUFCAP] lines; rc 1 on STRICT
+  fakegpu/harness/check_all.sh                + item `bufcap-audit` after the final wait_all (copied from the
+                                              post-compiler-move tree, i.e. baseline bb5b678 + git 89dcf4b paths)
+
+Baseline: os files = baseline bb5b678924e39d87 + pending M2/1215-015142-1221337 (w rebase reported 0 changes needed).
+Submit as: w submit M3 <overlay> --after M2 --test 'bash scripts/mbench_check.sh'
+(the overlay has full M2+M3 copies; submit diffs against shared+M2, same as U4 did).
+
+State:
+  - Typecheck: first build found one error (ringRecvBuf used `sync` before its definition) -> FIXED (moved after `sync`).
+    The rebuild after that never got a build slot (wind-down). So: NOT yet known to compile cleanly, NOT run.
+  - Unit-tested: scripts/bufcap_audit.sh on synthetic logs (rc 0 with implicit only, rc 1 with a STRICT line).
+  - Test command: MBC_ROOT=<repo> MBC_OS=<dir with repo os/*.fs + os/files.txt overlaid with these>
+      MBC_DIR=<scratch> bash scripts/mbench_check.sh   -> expect "MBC PASS ... | caps OK | big bufs OK"
+  - Also re-run U4's scripts/blkfs_check.sh and V's scripts/storage/test_storage.sh on top (bufAddr semantics
+    unchanged for contiguous bufs, so no regressions expected).

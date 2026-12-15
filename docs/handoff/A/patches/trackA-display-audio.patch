@@ -1,0 +1,1740 @@
+--- a/hw/audio/intel-hda.c
++++ b/hw/audio/intel-hda.c
+@@ -34,6 +34,10 @@
+ #include "qapi/error.h"
+ #include "qom/object.h"
+ 
++#define INTEL_HDA_MAX_STREAMS 16
++#define INTEL_HDA_EXT_BASE    0x500
++#define INTEL_HDA_EXT_SIZE    (0x2000 - INTEL_HDA_EXT_BASE)
++
+ /* --------------------------------------------------------------------- */
+ /* hda bus                                                               */
+ 
+@@ -114,6 +118,19 @@
+ /* --------------------------------------------------------------------- */
+ /* intel hda emulation                                                   */
+ 
++/*
++ * cAVS DMA FIFO.  FIFOS reads 0 until the stream format is written, then the
++ * FIFO size the controller allocated (Linux snd_hdac_stream_setup() polls
++ * for it: "Once SDxFMT is set, the controller programs SDxFIFOS to non-zero
++ * value").  The ADL allocation formula is not public; the sizes below are
++ * the defaults Intel documents for its D27:F0 HDA controllers (output 0xBF,
++ * input 0x77 bytes).  Input DMA writes memory in 64-byte bursts.
++ */
++#define INTEL_HDA_FIFO_MAX       256
++#define INTEL_HDA_FIFOS_OUT      0xbf
++#define INTEL_HDA_FIFOS_IN       0x77
++#define INTEL_HDA_IN_BURST       64
++
+ typedef struct IntelHDAStream IntelHDAStream;
+ typedef struct IntelHDAState IntelHDAState;
+ typedef struct IntelHDAReg IntelHDAReg;
+@@ -134,10 +151,18 @@
+     uint32_t bdlp_lbase;
+     uint32_t bdlp_ubase;
+ 
++    uint32_t fifos;                 /* FIFOS register */
++
+     /* state */
+     bpl      *bpl;
+     uint32_t bentries;
+     uint32_t bsize, be, bp;
++
++    /* cAVS (intel-hda-adl) DMA FIFO: the DMA side (be/bp, dpos) runs ahead
++     * of the link (lpib) on output and behind it on input */
++    uint32_t dpos;                  /* DMA position in the cyclic buffer */
++    uint32_t fifo_fill;
++    uint8_t  fifo[INTEL_HDA_FIFO_MAX];
+ };
+ 
+ struct IntelHDAState {
+@@ -176,8 +201,11 @@
+     uint32_t irr;
+     uint32_t ics;
+ 
+-    /* streams */
+-    IntelHDAStream st[8];
++    /* streams: iss input streams first, then oss output streams */
++    IntelHDAStream st[INTEL_HDA_MAX_STREAMS];
++    uint32_t iss, oss;
++    uint32_t gcap;
++    uint32_t llch;
+ 
+     /* state */
+     MemoryRegion container;
+@@ -197,9 +225,19 @@
+     uint32_t debug;
+     OnOffAuto msi;
+     bool old_msi_addr;
++    /* identity overrides (0 = keep the class default) */
++    uint32_t prop_vendor_id, prop_device_id, prop_revision, prop_class;
++    uint32_t prop_ssvid, prop_ssid;
++
++    /* Intel cAVS-era (SKL+) PCH controller: ADL-S / ADL-P */
++    bool cavs;
++    char *pch;
++    MemoryRegion dsp_bar;            /* BAR4: audio DSP, not modelled */
++    uint8_t ext[INTEL_HDA_EXT_SIZE]; /* 0x500.. capability structures, VS regs */
+ };
+ 
+ #define TYPE_INTEL_HDA_GENERIC "intel-hda-generic"
++#define TYPE_INTEL_HDA_ADL "intel-hda-adl"
+ 
+ DECLARE_INSTANCE_CHECKER(IntelHDAState, INTEL_HDA,
+                          TYPE_INTEL_HDA_GENERIC)
+@@ -241,7 +279,7 @@
+     }
+ 
+     /* update stream status */
+-    for (i = 0; i < 8; i++) {
++    for (i = 0; i < d->iss + d->oss; i++) {
+         /* buffer completion interrupt */
+         if (d->st[i].ctl & (1 << 26)) {
+             sts |= (1 << i);
+@@ -393,6 +431,130 @@
+     }
+ }
+ 
++/* Move n bytes between memory and buf at the DMA side (be/bp/dpos);
++ * returns true when a BDL entry with IOC completed. */
++static bool intel_hda_dma_walk(IntelHDAState *d, IntelHDAStream *st,
++                               bool output, uint8_t *buf, uint32_t n)
++{
++    const MemTxAttrs attrs = { .memory = true };
++    bool ioc = false;
++    uint32_t guard = st->bentries + 1;
++
++    while (n > 0 && guard-- > 0) {
++        uint32_t copy = MIN(n, st->bpl[st->be].len - st->bp);
++        copy = MIN(copy, st->bsize - st->dpos);
++        if (copy) {
++            pci_dma_rw(&d->pci, st->bpl[st->be].addr + st->bp, buf, copy,
++                       output ? DMA_DIRECTION_TO_DEVICE
++                              : DMA_DIRECTION_FROM_DEVICE, attrs);
++            st->bp += copy;
++            st->dpos += copy;
++            buf += copy;
++            n -= copy;
++            guard = st->bentries + 1;
++        }
++        if (st->bp >= st->bpl[st->be].len) {
++            if (st->bpl[st->be].flags & 0x01) {
++                ioc = true;
++            }
++            st->bp = 0;
++            if (++st->be == st->bentries) {
++                st->be = 0;
++            }
++        }
++        if (st->dpos >= st->bsize) {
++            st->dpos = 0;
++        }
++    }
++    return ioc;
++}
++
++static uint32_t intel_hda_fifo_depth(IntelHDAStream *st)
++{
++    return MIN(MIN(st->fifos ? st->fifos : INTEL_HDA_FIFOS_OUT,
++                   INTEL_HDA_FIFO_MAX), st->bsize);
++}
++
++/* output: top the FIFO up from memory */
++static void intel_hda_fifo_fill(IntelHDAState *d, IntelHDAStream *st)
++{
++    uint32_t want = intel_hda_fifo_depth(st);
++
++    if (st->bpl == NULL || st->fifo_fill >= want) {
++        return;
++    }
++    if (intel_hda_dma_walk(d, st, true, st->fifo + st->fifo_fill,
++                           want - st->fifo_fill)) {
++        st->ctl |= (1 << 26);        /* buffer completion (DMA side) */
++    }
++    st->fifo_fill = want;
++}
++
++static void intel_hda_update_posbuf(IntelHDAState *d, IntelHDAStream *st)
++{
++    const MemTxAttrs attrs = { .memory = true };
++
++    if (d->dp_lbase & 0x01) {
++        hwaddr addr = intel_hda_addr(d->dp_lbase & ~0x01, d->dp_ubase);
++        stl_le_pci_dma(&d->pci, addr + 8 * (st - d->st), st->dpos, attrs);
++    }
++}
++
++/*
++ * cAVS stream transfer through the DMA FIFO.  LPIB counts bytes on the link;
++ * the DMA position buffer and IOC follow the DMA engine: on output it has
++ * fetched up to a FIFO ahead, on input it lags by what still sits in the
++ * FIFO (written to memory in bursts).  Linux SKL+ uses the position buffer
++ * as the position and posbuf vs LPIB as the delay (AZX_DCAPS_COUNT_LPIB_DELAY).
++ */
++static bool intel_hda_xfer_fifo(IntelHDAState *d, IntelHDAStream *st,
++                                bool output, uint8_t *buf, uint32_t len)
++{
++    uint32_t old_ctl = st->ctl;
++
++    while (len > 0) {
++        uint32_t n;
++        if (output) {
++            intel_hda_fifo_fill(d, st);
++            n = MIN(len, st->fifo_fill);
++            if (n == 0) {
++                break;
++            }
++            memcpy(buf, st->fifo, n);
++            memmove(st->fifo, st->fifo + n, st->fifo_fill - n);
++            st->fifo_fill -= n;
++        } else {
++            n = MIN(len, INTEL_HDA_FIFO_MAX - st->fifo_fill);
++            memcpy(st->fifo + st->fifo_fill, buf, n);
++            st->fifo_fill += n;
++            /* drain whole bursts to memory */
++            while (st->fifo_fill >= INTEL_HDA_IN_BURST) {
++                if (intel_hda_dma_walk(d, st, false, st->fifo,
++                                       INTEL_HDA_IN_BURST)) {
++                    st->ctl |= (1 << 26);
++                }
++                memmove(st->fifo, st->fifo + INTEL_HDA_IN_BURST,
++                        st->fifo_fill - INTEL_HDA_IN_BURST);
++                st->fifo_fill -= INTEL_HDA_IN_BURST;
++            }
++        }
++        st->lpib += n;
++        if (st->lpib >= st->bsize) {
++            st->lpib -= st->bsize;
++        }
++        buf += n;
++        len -= n;
++    }
++    if (output) {
++        intel_hda_fifo_fill(d, st);
++    }
++    intel_hda_update_posbuf(d, st);
++    if ((st->ctl ^ old_ctl) & (1 << 26)) {
++        intel_hda_update_irq(d);
++    }
++    return true;
++}
++
+ static bool intel_hda_xfer(HDACodecDevice *dev, uint32_t stnr, bool output,
+                            uint8_t *buf, uint32_t len)
+ {
+@@ -404,19 +566,26 @@
+     IntelHDAStream *st;
+     bool irq = false;
+ 
+-    st = output ? d->st + 4 : d->st;
+-    for (s = 0; s < 4; s++) {
+-        if (stnr == ((st[s].ctl >> 20) & 0x0f)) {
+-            st = st + s;
+-            break;
++    {
++        uint32_t n = output ? d->oss : d->iss;
++        st = output ? d->st + d->iss : d->st;
++        for (s = 0; s < n; s++) {
++            /* only a running stream with this tag takes part */
++            if (stnr == ((st[s].ctl >> 20) & 0x0f) && (st[s].ctl & 0x02)) {
++                st = st + s;
++                break;
++            }
++        }
++        if (s == n) {
++            return false;
+         }
+-    }
+-    if (s == 4) {
+-        return false;
+     }
+     if (st->bpl == NULL) {
+         return false;
+     }
++    if (d->cavs) {
++        return intel_hda_xfer_fifo(d, st, output, buf, len);
++    }
+ 
+     left = len;
+     s = st->bentries;
+@@ -490,6 +659,8 @@
+     st->lpib  = 0;
+     st->be    = 0;
+     st->bp    = 0;
++    st->dpos  = 0;
++    st->fifo_fill = 0;
+ }
+ 
+ static void intel_hda_notify_codecs(IntelHDAState *d, uint32_t stream, bool running, bool output)
+@@ -514,7 +685,9 @@
+ static void intel_hda_set_g_ctl(IntelHDAState *d, const IntelHDAReg *reg, uint32_t old)
+ {
+     if ((d->g_ctl & ICH6_GCTL_RESET) == 0) {
++        d->codecs.link_reset = true;
+         device_cold_reset(DEVICE(d));
++        d->codecs.link_reset = false;
+     }
+ }
+ 
+@@ -576,9 +749,17 @@
+     }
+ }
+ 
++static void intel_hda_set_st_fmt(IntelHDAState *d, const IntelHDAReg *reg, uint32_t old)
++{
++    if (d->cavs) {
++        d->st[reg->stream].fifos = reg->stream >= d->iss ? INTEL_HDA_FIFOS_OUT
++                                                          : INTEL_HDA_FIFOS_IN;
++    }
++}
++
+ static void intel_hda_set_st_ctl(IntelHDAState *d, const IntelHDAReg *reg, uint32_t old)
+ {
+-    bool output = reg->stream >= 4;
++    bool output = reg->stream >= d->iss;
+     IntelHDAStream *st = d->st + reg->stream;
+ 
+     if (st->ctl & 0x01) {
+@@ -594,6 +775,11 @@
+             dprint(d, 1, "st #%d: start %d (ring buf %d bytes)\n",
+                    reg->stream, stnr, st->cbl);
+             intel_hda_parse_bdl(d, st);
++            if (d->cavs && output) {
++                /* the DMA engine fills its FIFO as soon as RUN is set */
++                intel_hda_fifo_fill(d, st);
++                intel_hda_update_posbuf(d, st);
++            }
+             intel_hda_notify_codecs(d, stnr, true, output);
+         } else {
+             /* stop */
+@@ -614,6 +800,12 @@
+         .name     = "GCAP",
+         .size     = 2,
+         .reset    = 0x4401,
++        .offset   = offsetof(IntelHDAState, gcap),
++    },
++    [ 0x14 ] = {
++        .name     = "LLCH",
++        .size     = 2,
++        .offset   = offsetof(IntelHDAState, llch),
+     },
+     [ ICH6_REG_VMIN ] = {
+         .name     = "VMIN",
+@@ -860,6 +1052,7 @@
+         .name     = _t stringify(_i) " FIFOS",                        \
+         .size     = 2,                                                \
+         .reset    = HDA_BUFFER_SIZE,                                  \
++        .offset   = offsetof(IntelHDAState, st[_i].fifos),            \
+     },                                                                \
+     [ ST_REG(_i, ICH6_REG_SD_FORMAT) ] = {                            \
+         .stream   = _i,                                               \
+@@ -867,6 +1060,7 @@
+         .size     = 2,                                                \
+         .wmask    = 0x7f7f,                                           \
+         .offset   = offsetof(IntelHDAState, st[_i].fmt),              \
++        .whandler = intel_hda_set_st_fmt,                             \
+     },                                                                \
+     [ ST_REG(_i, ICH6_REG_SD_BDLPL) ] = {                             \
+         .stream   = _i,                                               \
+@@ -893,6 +1087,16 @@
+     HDA_STREAM("OUT", 6)
+     HDA_STREAM("OUT", 7)
+ 
++    /* streams 8..15 exist only when GCAP says so (cAVS: 7 in + 9 out) */
++    HDA_STREAM("SD", 8)
++    HDA_STREAM("SD", 9)
++    HDA_STREAM("SD", 10)
++    HDA_STREAM("SD", 11)
++    HDA_STREAM("SD", 12)
++    HDA_STREAM("SD", 13)
++    HDA_STREAM("SD", 14)
++    HDA_STREAM("SD", 15)
++
+ };
+ 
+ static const IntelHDAReg *intel_hda_reg_find(IntelHDAState *d, hwaddr addr)
+@@ -906,6 +1110,12 @@
+     if (reg->name == NULL) {
+         goto noreg;
+     }
++    if (addr >= 0x80 && reg->stream >= d->iss + d->oss) {
++        goto noreg;
++    }
++    if (addr == 0x14 && !d->cavs) {
++        goto noreg;
++    }
+     return reg;
+ 
+ noreg:
+@@ -1042,21 +1252,144 @@
+ }
+ 
+ /* --------------------------------------------------------------------- */
++/*
++ * Intel cAVS-era PCH HD Audio (SKL .. ADL): GCAP 0x9701 (9 out, 7 in, 1 SDO,
++ * 64-bit), and the linked capability list that snd_hda_intel walks from
++ * LLCH (snd_hdac_bus_parse_capabilities):
++ *   LLCH -> 0xc00 ML (multi-link) -> 0x800 PP (processing pipe)
++ *        -> 0x500 GTS (global time sync) -> 0x700 SPB (software position) -> end
++ * The ML link-0 LCTL is live: SPA requests link power and CPA follows it,
++ * SCF selects the link clock (intel_init_lctl moves it off 6 MHz).
++ * Everything else in 0x500..0x1fff (PP/GTS/SPB bodies, the vendor-specific
++ * EM registers at 0x1000) is plain read/write storage: snd_hda_intel only
++ * stores values there, and the DSP side that would act on them is BAR4,
++ * which is not modelled.
++ */
++#define HDA_CAP_HDR(id, next)  (((uint32_t)(id) << 16) | (next))
++#define HDA_X_GTS   0x500
++#define HDA_X_SPB   0x700
++#define HDA_X_PP    0x800
++#define HDA_X_ML    0xc00
++#define HDA_X_LCAP  (HDA_X_ML + 0x40)
++#define HDA_X_LCTL  (HDA_X_ML + 0x44)
++#define HDA_X_LSDIID (HDA_X_ML + 0x4c)
++#define HDA_LCTL_SPA (1u << 16)
++#define HDA_LCTL_CPA (1u << 23)
++#define HDA_LCTL_SCF 0xfu
++
++static uint32_t hda_x_get(IntelHDAState *d, uint32_t off)
++{
++    return ldl_le_p(d->ext + off - INTEL_HDA_EXT_BASE);
++}
++
++static void hda_x_set(IntelHDAState *d, uint32_t off, uint32_t v)
++{
++    stl_le_p(d->ext + off - INTEL_HDA_EXT_BASE, v);
++}
++
++static bool hda_x_readonly(uint32_t dw)
++{
++    switch (dw) {
++    case HDA_X_GTS: case HDA_X_SPB: case HDA_X_PP:
++    case HDA_X_PP + 0x08:                     /* PPSTS */
++    case HDA_X_ML: case HDA_X_ML + 0x04:      /* MLCH, MLCD */
++    case HDA_X_LCAP: case HDA_X_LSDIID:
++        return true;
++    }
++    return false;
++}
++
++static void intel_hda_model_reset(IntelHDAState *d)
++{
++    BusChild *kid;
++    uint32_t sdi = 0;
++
++    if (!d->cavs) {
++        d->gcap = 0x4401;
++        d->llch = 0;
++        return;
++    }
++    d->gcap = (d->oss << 12) | (d->iss << 8) | 1 /* 64OK, one SDO */;
++    d->llch = HDA_X_ML;
++    memset(d->ext, 0, sizeof(d->ext));
++    hda_x_set(d, HDA_X_ML, HDA_CAP_HDR(2, HDA_X_PP));
++    hda_x_set(d, HDA_X_ML + 0x04, 1);                     /* one link */
++    hda_x_set(d, HDA_X_PP, HDA_CAP_HDR(3, HDA_X_GTS));
++    hda_x_set(d, HDA_X_GTS, HDA_CAP_HDR(1, HDA_X_SPB));
++    hda_x_set(d, HDA_X_SPB, HDA_CAP_HDR(4, 0));
++    /* link 0: 6/12/24/48 MHz supported; powered (SPA=CPA=1), 6 MHz after reset */
++    hda_x_set(d, HDA_X_LCAP, 0x0f);
++    hda_x_set(d, HDA_X_LCTL, HDA_LCTL_SPA | HDA_LCTL_CPA);
++    QTAILQ_FOREACH(kid, &d->codecs.qbus.children, sibling) {
++        sdi |= 1u << HDA_CODEC_DEVICE(kid->child)->cad;
++    }
++    hda_x_set(d, HDA_X_LSDIID, sdi);
++    /* FIFOS reads 0 until the stream format is programmed */
++    for (int i = 0; i < INTEL_HDA_MAX_STREAMS; i++) {
++        d->st[i].fifos = 0;
++        d->st[i].fifo_fill = 0;
++        d->st[i].dpos = 0;
++    }
++}
++
++static uint64_t intel_hda_ext_read(IntelHDAState *d, hwaddr addr, unsigned size)
++{
++    if (addr + size > INTEL_HDA_EXT_BASE + INTEL_HDA_EXT_SIZE) {
++        return 0;
++    }
++    return ldn_le_p(d->ext + addr - INTEL_HDA_EXT_BASE, size);
++}
++
++static void intel_hda_ext_write(IntelHDAState *d, hwaddr addr, uint64_t val,
++                                unsigned size)
++{
++    uint32_t dw = addr & ~3u, sh = (addr & 3) * 8, old, v;
++    uint32_t mask = (size == 4 ? 0xffffffffu : ((1u << (size * 8)) - 1)) << sh;
++
++    if (addr + size > INTEL_HDA_EXT_BASE + INTEL_HDA_EXT_SIZE || (addr & 3) + size > 4) {
++        return;
++    }
++    if (hda_x_readonly(dw)) {
++        qemu_log_mask(LOG_GUEST_ERROR, "intel-hda: write to r/o 0x%x\n", dw);
++        return;
++    }
++    old = hda_x_get(d, dw);
++    v = (old & ~mask) | (((uint32_t)val << sh) & mask);
++    if (dw == HDA_X_LCTL) {
++        /* the link powers up/down at once: CPA tracks SPA */
++        v &= HDA_LCTL_SPA | HDA_LCTL_SCF;
++        if (v & HDA_LCTL_SPA) {
++            v |= HDA_LCTL_CPA;
++        }
++    }
++    hda_x_set(d, dw, v);
++}
++
++/* --------------------------------------------------------------------- */
+ 
+ static void intel_hda_mmio_write(void *opaque, hwaddr addr, uint64_t val,
+                                  unsigned size)
+ {
+     IntelHDAState *d = opaque;
+-    const IntelHDAReg *reg = intel_hda_reg_find(d, addr);
++    const IntelHDAReg *reg;
+ 
++    if (d->cavs && addr >= INTEL_HDA_EXT_BASE) {
++        intel_hda_ext_write(d, addr, val, size);
++        return;
++    }
++    reg = intel_hda_reg_find(d, addr);
+     intel_hda_reg_write(d, reg, val, MAKE_64BIT_MASK(0, size * 8));
+ }
+ 
+ static uint64_t intel_hda_mmio_read(void *opaque, hwaddr addr, unsigned size)
+ {
+     IntelHDAState *d = opaque;
+-    const IntelHDAReg *reg = intel_hda_reg_find(d, addr);
++    const IntelHDAReg *reg;
+ 
++    if (d->cavs && addr >= INTEL_HDA_EXT_BASE) {
++        return intel_hda_ext_read(d, addr, size);
++    }
++    reg = intel_hda_reg_find(d, addr);
+     return intel_hda_reg_read(d, reg, MAKE_64BIT_MASK(0, size * 8));
+ }
+ 
+@@ -1079,6 +1412,7 @@
+     HDACodecDevice *cdev;
+ 
+     intel_hda_regs_reset(d);
++    intel_hda_model_reset(d);
+     d->wall_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+ 
+     QTAILQ_FOREACH(kid, &d->codecs.qbus.children, sibling) {
+@@ -1089,6 +1423,26 @@
+     intel_hda_update_irq(d);
+ }
+ 
++/* BAR4: the audio DSP (only used by SOF/AVS drivers): not modelled, reads 0 */
++static uint64_t intel_hda_dsp_read(void *opaque, hwaddr addr, unsigned size)
++{
++    qemu_log_mask(LOG_UNIMP, "intel-hda: DSP BAR read 0x%" HWADDR_PRIx "\n", addr);
++    return 0;
++}
++
++static void intel_hda_dsp_write(void *opaque, hwaddr addr, uint64_t val,
++                                unsigned size)
++{
++    qemu_log_mask(LOG_UNIMP, "intel-hda: DSP BAR write 0x%" HWADDR_PRIx "\n", addr);
++}
++
++static const MemoryRegionOps intel_hda_dsp_ops = {
++    .read = intel_hda_dsp_read,
++    .write = intel_hda_dsp_write,
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
+ static void intel_hda_realize(PCIDevice *pci, Error **errp)
+ {
+     IntelHDAState *d = INTEL_HDA(pci);
+@@ -1098,11 +1452,50 @@
+ 
+     d->name = object_get_typename(OBJECT(d));
+ 
++    if (d->cavs) {
++        d->iss = 7;
++        d->oss = 9;
++    } else {
++        d->iss = 4;
++        d->oss = 4;
++    }
++    if (d->prop_vendor_id) {
++        pci_config_set_vendor_id(conf, d->prop_vendor_id);
++    }
++    if (d->prop_device_id) {
++        pci_config_set_device_id(conf, d->prop_device_id);
++    }
++    if (d->prop_revision) {
++        pci_config_set_revision(conf, d->prop_revision);
++    }
++    if (d->prop_class) {
++        pci_config_set_prog_interface(conf, d->prop_class & 0xff);
++        pci_config_set_class(conf, d->prop_class >> 8);
++    }
++    if (d->prop_ssvid) {
++        pci_set_word(conf + PCI_SUBSYSTEM_VENDOR_ID, d->prop_ssvid);
++    }
++    if (d->prop_ssid) {
++        pci_set_word(conf + PCI_SUBSYSTEM_ID, d->prop_ssid);
++    }
++
+     pci_config_set_interrupt_pin(conf, 1);
+ 
+     /* HDCTL off 0x40 bit 0 selects signaling mode (1-HDA, 0 - Ac97) 18.1.19 */
+     conf[0x40] = 0x01;
+ 
++    if (d->cavs) {
++        /*
++         * PCH config registers that snd_hda_intel's Intel path writes:
++         * TCSEL 0x44 bits 2:0 (azx_init_pci), CGCTL 0x48 MISCBDCGE bit 6
++         * (hda_intel_init_chip on SKL+), DEVC 0x78 NSNPEN bit 11 (SCH snoop).
++         */
++        d->pci.wmask[0x44] = 0x07;
++        pci_set_long(d->pci.wmask + 0x48, 0x00000040);
++        conf[0x48] = 0x40;
++        pci_set_word(d->pci.wmask + 0x78, 0x0800);
++    }
++
+     if (d->msi != ON_OFF_AUTO_OFF) {
+         ret = msi_init(&d->pci, d->old_msi_addr ? 0x50 : 0x60,
+                        1, true, false, &err);
+@@ -1121,6 +1514,19 @@
+         error_free(err);
+     }
+ 
++    if (d->cavs) {
++        /* capability list 0x50 PM -> 0x60 MSI (pci_add_capability prepends) */
++        if (pci_pm_init(&d->pci, 0x50, errp) < 0) {
++            return;
++        }
++        /* PM v1.2: AuxCurrent 55 mA, PME from D3hot/D3cold; NoSoftRst */
++        pci_set_word(conf + 0x50 + PCI_PM_PMC, 0xc043);
++        pci_set_word(conf + 0x50 + PCI_PM_CTRL, PCI_PM_CTRL_NO_SOFT_RESET);
++        pci_set_word(d->pci.wmask + 0x50 + PCI_PM_CTRL,
++                     PCI_PM_CTRL_STATE_MASK | PCI_PM_CTRL_PME_ENABLE);
++        pci_set_word(d->pci.w1cmask + 0x50 + PCI_PM_CTRL, PCI_PM_CTRL_PME_STATUS);
++    }
++
+     memory_region_init(&d->container, OBJECT(d),
+                        "intel-hda-container", 0x4000);
+     memory_region_init_io(&d->mmio, OBJECT(d), &intel_hda_mmio_ops, d,
+@@ -1129,7 +1535,15 @@
+     memory_region_init_alias(&d->alias, OBJECT(d), "intel-hda-alias",
+                              &d->mmio, 0, 0x2000);
+     memory_region_add_subregion(&d->container, 0x2000, &d->alias);
+-    pci_register_bar(&d->pci, 0, 0, &d->container);
++    if (d->cavs) {
++        /* BAR0 16K and BAR4 1M (audio DSP), both 64-bit non-prefetchable */
++        pci_register_bar(&d->pci, 0, PCI_BASE_ADDRESS_MEM_TYPE_64, &d->container);
++        memory_region_init_io(&d->dsp_bar, OBJECT(d), &intel_hda_dsp_ops, d,
++                              "intel-hda-dsp", 0x100000);
++        pci_register_bar(&d->pci, 4, PCI_BASE_ADDRESS_MEM_TYPE_64, &d->dsp_bar);
++    } else {
++        pci_register_bar(&d->pci, 0, 0, &d->container);
++    }
+ 
+     hda_codec_bus_init(DEVICE(pci), &d->codecs, sizeof(d->codecs),
+                        intel_hda_response, intel_hda_xfer);
+@@ -1172,10 +1586,46 @@
+     }
+ };
+ 
++static bool intel_hda_cavs_needed(void *opaque)
++{
++    IntelHDAState *d = opaque;
++    return d->cavs;
++}
++
++static const VMStateDescription vmstate_intel_hda_stream_fifo = {
++    .name = "intel-hda-stream-fifo",
++    .version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(fifos, IntelHDAStream),
++        VMSTATE_UINT32(dpos, IntelHDAStream),
++        VMSTATE_UINT32(fifo_fill, IntelHDAStream),
++        VMSTATE_UINT8_ARRAY(fifo, IntelHDAStream, INTEL_HDA_FIFO_MAX),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const VMStateDescription vmstate_intel_hda_cavs = {
++    .name = "intel-hda/cavs",
++    .version_id = 1,
++    .needed = intel_hda_cavs_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_STRUCT_SUB_ARRAY(st, IntelHDAState, 8, 8, 0,
++                                 vmstate_intel_hda_stream, IntelHDAStream),
++        VMSTATE_UINT8_ARRAY(ext, IntelHDAState, INTEL_HDA_EXT_SIZE),
++        VMSTATE_STRUCT_ARRAY(st, IntelHDAState, INTEL_HDA_MAX_STREAMS, 0,
++                             vmstate_intel_hda_stream_fifo, IntelHDAStream),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static const VMStateDescription vmstate_intel_hda = {
+     .name = "intel-hda",
+     .version_id = 1,
+     .post_load = intel_hda_post_load,
++    .subsections = (const VMStateDescription * const []) {
++        &vmstate_intel_hda_cavs,
++        NULL
++    },
+     .fields = (const VMStateField[]) {
+         VMSTATE_PCI_DEVICE(pci, IntelHDAState),
+ 
+@@ -1205,7 +1655,7 @@
+         VMSTATE_UINT32(icw, IntelHDAState),
+         VMSTATE_UINT32(irr, IntelHDAState),
+         VMSTATE_UINT32(ics, IntelHDAState),
+-        VMSTATE_STRUCT_ARRAY(st, IntelHDAState, 8, 0,
++        VMSTATE_STRUCT_SUB_ARRAY(st, IntelHDAState, 0, 8, 0,
+                              vmstate_intel_hda_stream,
+                              IntelHDAStream),
+ 
+@@ -1221,6 +1671,18 @@
+     DEFINE_PROP_UINT32("debug", IntelHDAState, debug, 0),
+     DEFINE_PROP_ON_OFF_AUTO("msi", IntelHDAState, msi, ON_OFF_AUTO_AUTO),
+     DEFINE_PROP_BOOL("old_msi_addr", IntelHDAState, old_msi_addr, false),
++    /* identity overrides; 0 keeps the type's default */
++    DEFINE_PROP_UINT32("vendor-id", IntelHDAState, prop_vendor_id, 0),
++    DEFINE_PROP_UINT32("device-id", IntelHDAState, prop_device_id, 0),
++    DEFINE_PROP_UINT32("revision", IntelHDAState, prop_revision, 0),
++    DEFINE_PROP_UINT32("class-code", IntelHDAState, prop_class, 0),
++    DEFINE_PROP_UINT32("subsystem-vendor-id", IntelHDAState, prop_ssvid, 0),
++    DEFINE_PROP_UINT32("subsystem-id", IntelHDAState, prop_ssid, 0),
++};
++
++static const Property intel_hda_adl_properties[] = {
++    /* "s" = ADL-S PCH (8086:7ad0 rev 0x11), "p" = ADL-P PCH (8086:51c8 rev 0x01) */
++    DEFINE_PROP_STRING("pch", IntelHDAState, pch),
+ };
+ 
+ static void intel_hda_class_init(ObjectClass *klass, const void *data)
+@@ -1283,6 +1745,50 @@
+     .class_init    = intel_hda_class_init_ich9,
+ };
+ 
++/*
++ * Alder Lake PCH HD Audio controller (00:1f.3).  Identity as on real boards
++ * with the DSP left to the OS (class 0x040380, "HDA or DSP"): snd_hda_intel
++ * takes it (no DMIC/SoundWire in ACPI) and treats it as AZX_DRIVER_SKL with
++ * AZX_DCAPS_I915_COMPONENT, i.e. it binds to i915 for display audio.
++ */
++static void intel_hda_adl_realize(PCIDevice *pci, Error **errp)
++{
++    IntelHDAState *d = INTEL_HDA(pci);
++    uint8_t *conf = pci->config;
++    bool p = d->pch && (!strcmp(d->pch, "p") || !strcmp(d->pch, "adl-p"));
++
++    if (d->pch && !p && strcmp(d->pch, "s") && strcmp(d->pch, "adl-s")) {
++        error_setg(errp, "intel-hda-adl: pch must be s or p");
++        return;
++    }
++    d->cavs = true;
++    pci_config_set_device_id(conf, p ? 0x51c8 : 0x7ad0);
++    pci_config_set_revision(conf, p ? 0x01 : 0x11);
++    pci_config_set_prog_interface(conf, 0x80);
++    pci_set_word(conf + PCI_SUBSYSTEM_VENDOR_ID, PCI_VENDOR_ID_INTEL);
++    pci_set_word(conf + PCI_SUBSYSTEM_ID, p ? 0x51c8 : 0x7ad0);
++    intel_hda_realize(pci, errp);
++}
++
++static void intel_hda_class_init_adl(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    k->realize = intel_hda_adl_realize;
++    k->device_id = 0x7ad0;
++    k->revision = 0x11;
++    set_bit(DEVICE_CATEGORY_SOUND, dc->categories);
++    dc->desc = "Intel Alder Lake PCH HD Audio Controller";
++    device_class_set_props(dc, intel_hda_adl_properties);
++}
++
++static const TypeInfo intel_hda_info_adl = {
++    .name          = TYPE_INTEL_HDA_ADL,
++    .parent        = TYPE_INTEL_HDA_GENERIC,
++    .class_init    = intel_hda_class_init_adl,
++};
++
+ static void hda_codec_device_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *k = DEVICE_CLASS(klass);
+@@ -1328,6 +1834,7 @@
+     type_register_static(&intel_hda_info);
+     type_register_static(&intel_hda_info_ich6);
+     type_register_static(&intel_hda_info_ich9);
++    type_register_static(&intel_hda_info_adl);
+     type_register_static(&hda_codec_device_type_info);
+     audio_register_model_with_cb("hda", "Intel HD Audio", intel_hda_and_codec_init);
+ }
+--- a/hw/audio/intel-hda.h
++++ b/hw/audio/intel-hda.h
+@@ -26,6 +26,9 @@
+     uint32_t next_cad;
+     hda_codec_response_func response;
+     hda_codec_xfer_func xfer;
++    /* true while a codec reset comes from a link reset (GCTL.CRST cleared),
++     * not a power-on / system reset: codecs may keep context (HDA EPSS) */
++    bool link_reset;
+ };
+ 
+ struct HDACodecDeviceClass {
+--- a/hw/audio/meson.build
++++ b/hw/audio/meson.build
+@@ -15,3 +15,4 @@
+ system_ss.add(when: 'CONFIG_WM8750', if_true: files('wm8750.c'))
+ system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO'], if_true: files('virtio-snd.c'))
+ system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO', 'CONFIG_VIRTIO_PCI'], if_true: files('virtio-snd-pci.c'))
++system_ss.add(when: ['CONFIG_HDA', 'CONFIG_FSC_INTEL_GPU'], if_true: files('hda-intel-hdmi.c'))
+--- a/hw/audio/hda-intel-hdmi.c
++++ b/hw/audio/hda-intel-hdmi.c
+@@ -0,0 +1,800 @@
++/*
++ * Intel display audio codec (iDisp HDMI/DP codec) on the HDA link,
++ * as found on Alder Lake:  vendor 0x80862815 "Alderlake HDMI" (ADL-S) or
++ * 0x8086281c "Alderlake-P HDMI" (ADL-P), codec address 2.
++ *
++ * Topology (as read back from real ADL-S/ADL-P parts, alsa-info codec dumps):
++ *   0x00 root, 0x01 AFG (subsystem 0x80860101, rev 0x100000)
++ *   0x02 vendor widget, not in the AFG node range (start 0x03, 13 nodes);
++ *        verbs 0xf81/0x781: bit0 enable 2nd+ pins/converters, bit1 DP1.2
++ *   0x03 0x05 0x07 0x09  audio output converters, wcaps 0x6611 (8ch digital)
++ *   0x04 0x06 0x08 0x0a 0x0b 0x0c 0x0d 0x0e 0x0f  pin complexes,
++ *        wcaps 0x40778d, pincap 0x0b000094 (ADL-P 0x09000094),
++ *        config default 0x18560010.  The pin index in this list is the i915
++ *        DDI port (Linux intelhdmi.c probe_i915_tgl_hdmi port map).
++ *   Pin connection lists read back as empty (CONNLIST_LEN 0) and DEVLIST_LEN
++ *   is 0 for a single-stream sink; Linux uses its HSW+ fixups for both
++ *   (intel_hsw_fixup: the converters are the mux inputs in NID order).
++ *
++ * The pins reflect what the display engine programmed, read from the GPU
++ * model (gpu=ID of an fsc-intel-gpu, export fakegpu_audio_pin):
++ * presence/ELD-valid (AUD_PIN_ELD_CP_VLD) for pin sense, device list and
++ * unsolicited responses, and the hardware ELD buffer for the 0xf2f verb.
++ *
++ * Streams: a converter bound to a stream tag consumes the controller's DMA
++ * at the rate of its format on the QEMU virtual clock (no audio backend:
++ * the samples are dropped), so the DMA position advances as on hardware and
++ * the whole thing is deterministic under icount/record-replay.
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License version 2 or later.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/timer.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/core/qdev-properties.h"
++#include "intel-hda.h"
++#include "intel-hda-defs.h"
++#include "migration/vmstate.h"
++#include "hw/display/fsc_audio.h"
++#include "qom/object.h"
++
++#define TYPE_HDA_INTEL_HDMI "hda-intel-hdmi"
++OBJECT_DECLARE_SIMPLE_TYPE(HDAIntelHDMIState, HDA_INTEL_HDMI)
++
++#define NUM_CVTS      4
++#define NUM_PINS      9
++#define NUM_DEVS      4         /* device entries per pin (DP-MST) */
++#define NUM_TRANS     4         /* transcoders A..D in the display engine */
++#define DIP_PACKETS   8
++#define DIP_BYTES     32
++#define ELD_BUF_SIZE  84        /* hardware ELD buffer, bytes */
++#define VENDOR_NID    0x02
++
++static const uint8_t cvt_nids[NUM_CVTS] = { 0x03, 0x05, 0x07, 0x09 };
++static const uint8_t pin_nids[NUM_PINS] = {
++    0x04, 0x06, 0x08, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f
++};
++
++/* HDA power state field */
++#define PS_SETTING(v) ((v) & 0xf)
++#define PWRST_CLK_STOP_OK (1u << 9)
++
++typedef struct HDMIDev {
++    uint8_t conn_sel;
++    uint8_t dip_index;                  /* packet << 5 | byte */
++    uint8_t dip_xmit[DIP_PACKETS];
++    uint8_t dip[DIP_PACKETS][DIP_BYTES];
++    uint8_t cp_ctrl;
++    uint8_t slot[8];                    /* ASP slot -> converter channel */
++} HDMIDev;
++
++typedef struct HDMIPin {
++    uint32_t config;
++    uint8_t pinctl;
++    uint8_t unsol;                      /* bit7 enable, 5:0 tag */
++    uint8_t power;
++    uint8_t amp_mute[2];                /* L, R: bit7 mute, 6:0 gain */
++    uint8_t dev_sel;
++    HDMIDev dev[NUM_DEVS];
++    /* last state reported by unsolicited response */
++    uint8_t last_sense;
++} HDMIPin;
++
++typedef struct HDMICvt {
++    uint16_t format;
++    uint8_t stream;                     /* tag 7:4, channel 3:0 */
++    uint8_t power;
++    uint8_t dig1, dig2, dig3;
++    uint8_t chan_count;                 /* channels - 1 */
++    /* DMA pacing */
++    bool running;
++    int64_t start_ns;
++    uint64_t bytes_done;
++} HDMICvt;
++
++struct HDAIntelHDMIState {
++    HDACodecDevice hda;
++
++    uint8_t afg_power;
++    uint32_t subsystem;
++    uint8_t vendor_param;
++    HDMICvt cvt[NUM_CVTS];
++    HDMIPin pin[NUM_PINS];
++
++    QEMUTimer *dma_timer;
++    QEMUTimer *poll_timer;
++    Object *gpu_obj;
++    bool gpu_resolved;
++
++    /* properties */
++    char *gpu;
++    char *variant;
++    uint32_t vendor_id;
++    uint32_t subsystem_prop;
++    uint32_t pincap;
++    uint32_t poll_ms;
++    uint32_t dma_us;
++    uint32_t debug;
++};
++
++#define dbg(s, lvl, fmt, ...) do { \
++        if ((s)->debug >= (lvl)) { \
++            fprintf(stderr, "hda-intel-hdmi: " fmt "\n", ## __VA_ARGS__); \
++        } \
++    } while (0)
++
++/* ------------------------------------------------------------------ */
++/* display side                                                        */
++
++static Object *hdmi_gpu(HDAIntelHDMIState *s)
++{
++    if (!s->gpu_resolved) {
++        s->gpu_resolved = true;
++        if (s->gpu) {
++            Object *per = object_resolve_path_component(qdev_get_machine(),
++                                                        "peripheral");
++            s->gpu_obj = per ? object_resolve_path_component(per, s->gpu) : NULL;
++        } else {
++            /* the iDisp link is wired to the integrated GPU: take the only one */
++            bool ambiguous = false;
++            s->gpu_obj = object_resolve_path_type("", "fsc-intel-gpu", &ambiguous);
++            if (ambiguous) {
++                s->gpu_obj = NULL;
++            }
++        }
++    }
++    return s->gpu_obj;
++}
++
++/*
++ * State of pin index p (= DDI port p), device entry d.  For a single-stream
++ * sink only device entry 0 carries the state of the transcoder driving the
++ * port; entry d of an MST port is transcoder/pipe d.
++ * Returns the ELD byte count (0 = none) and fills *pd and *eldv.
++ */
++static int hdmi_pin_state(HDAIntelHDMIState *s, int p, int d,
++                          bool *pd, bool *eldv, uint8_t *eld, int eld_max)
++{
++    Object *gpu = hdmi_gpu(s);
++    uint8_t tmp[256];
++    int t;
++
++    *pd = *eldv = false;
++    if (!gpu) {
++        return 0;
++    }
++    for (t = 0; t < NUM_TRANS; t++) {
++        uint32_t f = 0;
++        int n = fsc_model_audio_pin(gpu, t, &f, eld ? eld : tmp,
++                                    eld ? eld_max : sizeof(tmp));
++        if (n < -1) {
++            return 0;           /* no model / no export: nothing connected */
++        }
++        if (n < 0 || FSC_AUDIO_PORT(f) != p) {
++            continue;
++        }
++        if (d != 0 && d != t) {
++            continue;
++        }
++        *pd = f & FSC_AUDIO_PD;
++        *eldv = f & FSC_AUDIO_ELDV;
++        if (!*eldv) {
++            return 0;
++        }
++        n = MIN(n, FSC_AUDIO_ELD_DW(f) * 4);
++        return MIN(n, ELD_BUF_SIZE);
++    }
++    return 0;
++}
++
++static uint8_t hdmi_sense_bits(HDAIntelHDMIState *s, int p, int d)
++{
++    bool pd, eldv;
++    hdmi_pin_state(s, p, d, &pd, &eldv, NULL, 0);
++    return (pd ? 1 : 0) | (eldv ? 2 : 0);
++}
++
++/* ------------------------------------------------------------------ */
++/* stream pacing                                                       */
++
++static uint32_t fmt_rate(uint16_t fmt)
++{
++    uint32_t base = (fmt & (1 << 14)) ? 44100 : 48000;
++    uint32_t mult = ((fmt >> 11) & 7) + 1;
++    uint32_t div = ((fmt >> 8) & 7) + 1;
++    return base * mult / div;
++}
++
++static uint32_t fmt_frame_bytes(uint16_t fmt)
++{
++    uint32_t ch = (fmt & 0xf) + 1;
++    uint32_t bits = (fmt >> 4) & 7;
++    uint32_t cont = bits == 0 ? 1 : bits == 1 ? 2 : 4;   /* 8 | 16 | 20/24/32 */
++    return ch * cont;
++}
++
++static void hdmi_dma_arm(HDAIntelHDMIState *s)
++{
++    int i;
++    for (i = 0; i < NUM_CVTS; i++) {
++        if (s->cvt[i].running) {
++            timer_mod(s->dma_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                      (int64_t)s->dma_us * 1000);
++            return;
++        }
++    }
++    timer_del(s->dma_timer);
++}
++
++static void hdmi_dma_tick(void *opaque)
++{
++    HDAIntelHDMIState *s = opaque;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    uint8_t buf[4096];
++    int i;
++
++    for (i = 0; i < NUM_CVTS; i++) {
++        HDMICvt *c = &s->cvt[i];
++        uint64_t due, left;
++        uint32_t fb;
++
++        if (!c->running) {
++            continue;
++        }
++        fb = fmt_frame_bytes(c->format);
++        /* whole frames due since the stream started */
++        due = (uint64_t)muldiv64(now - c->start_ns, fmt_rate(c->format),
++                                 NANOSECONDS_PER_SECOND) * fb;
++        if (due <= c->bytes_done) {
++            continue;
++        }
++        left = due - c->bytes_done;
++        while (left > 0) {
++            uint32_t n = MIN(left, sizeof(buf) - sizeof(buf) % fb);
++            if (!hda_codec_xfer(&s->hda, c->stream >> 4, true, buf, n)) {
++                /* controller stream gone: stop until it restarts */
++                c->running = false;
++                break;
++            }
++            c->bytes_done += n;
++            left -= n;
++        }
++    }
++    hdmi_dma_arm(s);
++}
++
++static void hdmi_cvt_update(HDAIntelHDMIState *s, HDMICvt *c, uint32_t stnr,
++                            bool running)
++{
++    if (running && !c->running) {
++        c->running = true;
++        c->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        c->bytes_done = 0;
++    } else if (!running) {
++        c->running = false;
++    }
++}
++
++static void hdmi_stream(HDACodecDevice *hda, uint32_t stnr, bool running,
++                        bool output)
++{
++    HDAIntelHDMIState *s = HDA_INTEL_HDMI(hda);
++    int i;
++
++    if (!output) {
++        return;
++    }
++    for (i = 0; i < NUM_CVTS; i++) {
++        HDMICvt *c = &s->cvt[i];
++        if (stnr != 0 && (c->stream >> 4) == stnr) {
++            dbg(s, 1, "cvt 0x%02x stream %u %s fmt 0x%04x", cvt_nids[i], stnr,
++                running ? "start" : "stop", c->format);
++            hdmi_cvt_update(s, c, stnr, running);
++        }
++    }
++    hdmi_dma_arm(s);
++}
++
++/* ------------------------------------------------------------------ */
++/* unsolicited responses                                               */
++
++static void hdmi_poll_arm(HDAIntelHDMIState *s)
++{
++    int i;
++    for (i = 0; i < NUM_PINS; i++) {
++        if (s->pin[i].unsol & 0x80) {
++            timer_mod(s->poll_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                      (int64_t)s->poll_ms * SCALE_MS);
++            return;
++        }
++    }
++    timer_del(s->poll_timer);
++}
++
++static void hdmi_poll_tick(void *opaque)
++{
++    HDAIntelHDMIState *s = opaque;
++    int i;
++
++    for (i = 0; i < NUM_PINS; i++) {
++        HDMIPin *pin = &s->pin[i];
++        uint8_t now;
++
++        if (!(pin->unsol & 0x80)) {
++            continue;
++        }
++        now = hdmi_sense_bits(s, i, 0);
++        if (now != pin->last_sense) {
++            /* tag 31:26, subtag 0 (intrinsic), device entry 0, ELDV, PD */
++            uint32_t res = ((uint32_t)(pin->unsol & 0x3f) << 26) | now;
++            dbg(s, 1, "unsol pin 0x%02x 0x%08x", pin_nids[i], res);
++            pin->last_sense = now;
++            hda_codec_response(&s->hda, false, res);
++        }
++    }
++    hdmi_poll_arm(s);
++}
++
++/* ------------------------------------------------------------------ */
++/* verbs                                                               */
++
++static int find_idx(const uint8_t *tab, int n, uint32_t nid)
++{
++    int i;
++    for (i = 0; i < n; i++) {
++        if (tab[i] == nid) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++static uint32_t widget_power(HDAIntelHDMIState *s, uint8_t setting)
++{
++    uint8_t actual = MAX(setting, s->afg_power);
++    return (actual << 4) | setting;
++}
++
++static uint32_t hdmi_param(HDAIntelHDMIState *s, uint32_t nid, uint32_t par)
++{
++    int c = find_idx(cvt_nids, NUM_CVTS, nid);
++    int p = find_idx(pin_nids, NUM_PINS, nid);
++
++    if (nid == 0) {
++        switch (par) {
++        case 0x00: return s->vendor_id;
++        case 0x02: return 0x00100000;
++        case 0x04: return (1 << 16) | 1;
++        }
++        return 0;
++    }
++    if (nid == 1) {
++        switch (par) {
++        case 0x04: return (0x03 << 16) | 13;
++        case 0x05: return 0x00000001;              /* AFG, no unsol */
++        case 0x08: return 0;                       /* AFG caps */
++        case 0x0f: return 0xc0000009;              /* D0 D3 CLKSTOP EPSS */
++        }
++        return 0;
++    }
++    if (c >= 0) {
++        switch (par) {
++        case 0x09: return 0x00006611;
++        case 0x0a: return 0x001a07f0;              /* 16/24/32 bit, 32k-192k */
++        case 0x0b: return 0x00000005;              /* PCM, AC3 */
++        case 0x0f: return 0x80000009;              /* D0 D3 EPSS */
++        }
++        return 0;
++    }
++    if (p >= 0) {
++        switch (par) {
++        case 0x09: return 0x0040778d;
++        case 0x0c: return s->pincap;
++        case 0x0e: return 0;                       /* connection list hidden */
++        case 0x0f: return 0x80000009;
++        case 0x12: return 0x80000000;              /* out amp: mute only */
++        case 0x15: return 0;                       /* DEVLIST_LEN: SST */
++        }
++        return 0;
++    }
++    return 0;
++}
++
++static void hdmi_reset_state(HDAIntelHDMIState *s)
++{
++    int i, d, k;
++
++    s->afg_power = 0;
++    s->subsystem = s->subsystem_prop;
++    s->vendor_param = 0;
++    for (i = 0; i < NUM_CVTS; i++) {
++        HDMICvt *c = &s->cvt[i];
++        memset(c, 0, sizeof(*c));
++        c->chan_count = 1;
++    }
++    for (i = 0; i < NUM_PINS; i++) {
++        HDMIPin *pin = &s->pin[i];
++        memset(pin, 0, sizeof(*pin));
++        pin->config = 0x18560010;
++        pin->amp_mute[0] = pin->amp_mute[1] = 0x80;
++        for (d = 0; d < NUM_DEVS; d++) {
++            for (k = 0; k < 8; k++) {
++                pin->dev[d].slot[k] = (k << 4) | k;
++            }
++        }
++    }
++    if (s->dma_timer) {
++        timer_del(s->dma_timer);
++    }
++    if (s->poll_timer) {
++        timer_del(s->poll_timer);
++    }
++}
++
++static uint32_t hdmi_pin_verb(HDAIntelHDMIState *s, int p, uint32_t verb,
++                              uint32_t payload)
++{
++    HDMIPin *pin = &s->pin[p];
++    HDMIDev *dev = &pin->dev[pin->dev_sel];
++    uint32_t pkt, byte;
++
++    switch (verb) {
++    case 0xf01: return dev->conn_sel;
++    case 0x701:
++        if (payload < NUM_CVTS) {
++            dev->conn_sel = payload;
++        }
++        return 0;
++    case 0xf02: return 0;
++    case 0xf07: return pin->pinctl;
++    case 0x707: pin->pinctl = payload; return 0;
++    case 0xf08: return pin->unsol;
++    case 0x708:
++        pin->unsol = payload & 0xbf;
++        pin->last_sense = hdmi_sense_bits(s, p, 0);
++        hdmi_poll_arm(s);
++        return 0;
++    case 0xf09: {
++        uint8_t b = hdmi_sense_bits(s, p, pin->dev_sel);
++        return ((b & 1) ? 0x80000000u : 0) | ((b & 2) ? 0x40000000u : 0);
++    }
++    case 0x709: return 0;
++    case 0xf1c: return pin->config;
++    case 0x71c: case 0x71d: case 0x71e: case 0x71f: {
++        int sh = (verb - 0x71c) * 8;
++        pin->config = (pin->config & ~(0xffu << sh)) | (payload << sh);
++        return 0;
++    }
++    case 0xf2e:
++        if (payload & 0x08) {
++            return ELD_BUF_SIZE;
++        }
++        return (payload & 7) == 0 ? DIP_BYTES - 1 : 0;
++    case 0xf2f: {
++        uint8_t eld[ELD_BUF_SIZE];
++        bool pd, eldv;
++        int n = hdmi_pin_state(s, p, pin->dev_sel, &pd, &eldv, eld, sizeof(eld));
++        if (!eldv || payload >= ELD_BUF_SIZE) {
++            return 0;
++        }
++        return 0x80000000u | (payload < n ? eld[payload] : 0);
++    }
++    case 0xf30: return dev->dip_index;
++    case 0x730: dev->dip_index = payload; return 0;
++    case 0xf31: case 0x731:
++        pkt = (dev->dip_index >> 5) & 7;
++        byte = dev->dip_index & 0x1f;
++        if (verb == 0x731) {
++            dev->dip[pkt][byte] = payload;
++        }
++        dev->dip_index = (pkt << 5) | ((byte + 1) & 0x1f);
++        return verb == 0x731 ? 0 : dev->dip[pkt][byte];
++    case 0xf32: return dev->dip_xmit[(dev->dip_index >> 5) & 7];
++    case 0x732: dev->dip_xmit[(dev->dip_index >> 5) & 7] = payload & 0xc0; return 0;
++    case 0xf33: return dev->cp_ctrl;
++    case 0x733: dev->cp_ctrl = payload; return 0;
++    case 0xf34: return (dev->slot[payload & 7] & 0xf0) | (payload & 7);
++    case 0x734: dev->slot[payload & 7] = payload & 0xf0; return 0;
++    case 0xf35: return pin->dev_sel;
++    case 0x735:
++        if (payload < NUM_DEVS) {
++            pin->dev_sel = payload;
++        }
++        return 0;
++    case 0xf36: {
++        /* 4 bits per entry: IA 2, ELDV 1, PD 0 */
++        return hdmi_sense_bits(s, p, 0);
++    }
++    case 0xf05: return widget_power(s, pin->power);
++    case 0x705: pin->power = PS_SETTING(payload); return 0;
++    }
++    return 0;
++}
++
++static uint32_t hdmi_cvt_verb(HDAIntelHDMIState *s, int c, uint32_t verb,
++                              uint32_t payload)
++{
++    HDMICvt *cv = &s->cvt[c];
++
++    switch (verb) {
++    case 0xf06: return cv->stream;
++    case 0x706: {
++        uint8_t old = cv->stream;
++        cv->stream = payload;
++        if ((old >> 4) != (payload >> 4)) {
++            /* moved to another stream: (re)start pacing on the next start */
++            cv->running = false;
++            hdmi_dma_arm(s);
++        }
++        return 0;
++    }
++    case 0xf0d: return cv->dig1 | (cv->dig2 << 8) | (cv->dig3 << 16);
++    case 0x70d: cv->dig1 = payload; return 0;
++    case 0x70e: cv->dig2 = payload & 0x7f; return 0;
++    case 0x73e: cv->dig3 = payload & 0x8f; return 0;
++    case 0xf2d: return cv->chan_count;
++    case 0x72d: cv->chan_count = payload & 7; return 0;
++    case 0xf05: return widget_power(s, cv->power);
++    case 0x705: cv->power = PS_SETTING(payload); return 0;
++    }
++    return 0;
++}
++
++static void hdmi_command(HDACodecDevice *hda, uint32_t nid, uint32_t data)
++{
++    HDAIntelHDMIState *s = HDA_INTEL_HDMI(hda);
++    uint32_t verb, payload, resp = 0;
++    int c, p;
++
++    if ((data & 0xf0000) == 0x20000 || (data & 0xf0000) == 0xa0000 ||
++        (data & 0xf0000) == 0x30000 || (data & 0xf0000) == 0xb0000) {
++        /* 4-bit verbs with a 16-bit payload: stream format, amp */
++        verb = data >> 16;
++        payload = data & 0xffff;
++    } else {
++        verb = data >> 8;
++        payload = data & 0xff;
++    }
++
++    c = find_idx(cvt_nids, NUM_CVTS, nid);
++    p = find_idx(pin_nids, NUM_PINS, nid);
++
++    if (verb == 0xf00) {
++        resp = hdmi_param(s, nid, payload);
++    } else if (nid == 1) {
++        switch (verb) {
++        case 0xf05:
++            resp = (s->afg_power << 4) | s->afg_power | PWRST_CLK_STOP_OK;
++            break;
++        case 0x705: s->afg_power = PS_SETTING(payload); break;
++        case 0xf20: resp = s->subsystem; break;
++        case 0x720: case 0x721: case 0x722: case 0x723: {
++            int sh = (verb - 0x720) * 8;
++            s->subsystem = (s->subsystem & ~(0xffu << sh)) | (payload << sh);
++            break;
++        }
++        case 0x7ff:                           /* function reset */
++            hdmi_reset_state(s);
++            break;
++        }
++    } else if (nid == VENDOR_NID) {
++        if (verb == 0xf81) {
++            resp = s->vendor_param;
++        } else if (verb == 0x781) {
++            s->vendor_param = payload & 0x03;
++        }
++    } else if (c >= 0) {
++        if (verb == 0xa) {
++            resp = s->cvt[c].format;
++        } else if (verb == 0x2) {
++            s->cvt[c].format = payload;
++        } else {
++            resp = hdmi_cvt_verb(s, c, verb, payload);
++        }
++    } else if (p >= 0) {
++        HDMIPin *pin = &s->pin[p];
++        if (verb == 0xb) {
++            /* bit15 output, bit13 left */
++            resp = (payload & 0x8000) ? pin->amp_mute[(payload & 0x2000) ? 0 : 1] : 0;
++        } else if (verb == 0x3) {
++            if (payload & 0x8000) {
++                if (payload & 0x2000) {
++                    pin->amp_mute[0] = payload & 0xff;
++                }
++                if (payload & 0x1000) {
++                    pin->amp_mute[1] = payload & 0xff;
++                }
++            }
++        } else {
++            resp = hdmi_pin_verb(s, p, verb, payload);
++        }
++    } else {
++        qemu_log_mask(LOG_GUEST_ERROR, "hda-intel-hdmi: verb 0x%x to nid 0x%x\n",
++                      verb, nid);
++    }
++    dbg(s, 2, "nid 0x%02x verb 0x%03x payload 0x%04x -> 0x%08x", nid, verb,
++        payload, resp);
++    hda_codec_response(hda, true, resp);
++}
++
++/* ------------------------------------------------------------------ */
++
++static void hdmi_init(HDACodecDevice *hda, Error **errp)
++{
++    HDAIntelHDMIState *s = HDA_INTEL_HDMI(hda);
++
++    if (!s->variant || !strcmp(s->variant, "adl-s")) {
++        if (!s->vendor_id) {
++            s->vendor_id = 0x80862815;
++        }
++        if (!s->pincap) {
++            s->pincap = 0x0b000094;
++        }
++    } else if (!strcmp(s->variant, "adl-p")) {
++        if (!s->vendor_id) {
++            s->vendor_id = 0x8086281c;
++        }
++        if (!s->pincap) {
++            s->pincap = 0x09000094;
++        }
++    } else {
++        error_setg(errp, "hda-intel-hdmi: variant must be adl-s or adl-p");
++        return;
++    }
++    if (!s->poll_ms) {
++        s->poll_ms = 10;
++    }
++    if (!s->dma_us) {
++        s->dma_us = 1000;
++    }
++    s->dma_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, hdmi_dma_tick, s);
++    s->poll_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, hdmi_poll_tick, s);
++    hdmi_reset_state(s);
++}
++
++static void hdmi_exit(HDACodecDevice *hda)
++{
++    HDAIntelHDMIState *s = HDA_INTEL_HDMI(hda);
++
++    timer_free(s->dma_timer);
++    timer_free(s->poll_timer);
++    s->dma_timer = s->poll_timer = NULL;
++}
++
++static void hdmi_reset(DeviceState *dev)
++{
++    HDAIntelHDMIState *s = HDA_INTEL_HDMI(dev);
++    HDACodecBus *bus = HDA_BUS(qdev_get_parent_bus(dev));
++    int i;
++
++    /*
++     * A link reset with the function group in D3 keeps the codec context
++     * (the AFG reports EPSS): converter stream ID and format, pin and DIP
++     * state survive.  Linux relies on this for the ADL-P keep-alive silent
++     * stream (intelhdmi.c: no_stream_clean_at_suspend: "stream-id should
++     * remain programmed when codec goes to runtime suspend").  The
++     * controller's DMA engines are reset, so nothing is running any more.
++     * A power-on / system reset, or a link reset in D0, is a full reset.
++     */
++    if (bus->link_reset && s->afg_power == 3) {
++        dbg(s, 1, "link reset in D3: context kept");
++        for (i = 0; i < NUM_CVTS; i++) {
++            s->cvt[i].running = false;
++        }
++        if (s->dma_timer) {
++            timer_del(s->dma_timer);
++        }
++        return;
++    }
++    hdmi_reset_state(s);
++}
++
++static const VMStateDescription vmstate_hdmi_dev = {
++    .name = "hda-intel-hdmi-dev",
++    .version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT8(conn_sel, HDMIDev),
++        VMSTATE_UINT8(dip_index, HDMIDev),
++        VMSTATE_UINT8_ARRAY(dip_xmit, HDMIDev, DIP_PACKETS),
++        VMSTATE_UINT8_2DARRAY(dip, HDMIDev, DIP_PACKETS, DIP_BYTES),
++        VMSTATE_UINT8(cp_ctrl, HDMIDev),
++        VMSTATE_UINT8_ARRAY(slot, HDMIDev, 8),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const VMStateDescription vmstate_hdmi_pin = {
++    .name = "hda-intel-hdmi-pin",
++    .version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(config, HDMIPin),
++        VMSTATE_UINT8(pinctl, HDMIPin),
++        VMSTATE_UINT8(unsol, HDMIPin),
++        VMSTATE_UINT8(power, HDMIPin),
++        VMSTATE_UINT8_ARRAY(amp_mute, HDMIPin, 2),
++        VMSTATE_UINT8(dev_sel, HDMIPin),
++        VMSTATE_STRUCT_ARRAY(dev, HDMIPin, NUM_DEVS, 1, vmstate_hdmi_dev, HDMIDev),
++        VMSTATE_UINT8(last_sense, HDMIPin),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const VMStateDescription vmstate_hdmi_cvt = {
++    .name = "hda-intel-hdmi-cvt",
++    .version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT16(format, HDMICvt),
++        VMSTATE_UINT8(stream, HDMICvt),
++        VMSTATE_UINT8(power, HDMICvt),
++        VMSTATE_UINT8(dig1, HDMICvt),
++        VMSTATE_UINT8(dig2, HDMICvt),
++        VMSTATE_UINT8(dig3, HDMICvt),
++        VMSTATE_UINT8(chan_count, HDMICvt),
++        VMSTATE_BOOL(running, HDMICvt),
++        VMSTATE_INT64(start_ns, HDMICvt),
++        VMSTATE_UINT64(bytes_done, HDMICvt),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const VMStateDescription vmstate_hdmi = {
++    .name = "hda-intel-hdmi",
++    .version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT8(afg_power, HDAIntelHDMIState),
++        VMSTATE_UINT32(subsystem, HDAIntelHDMIState),
++        VMSTATE_UINT8(vendor_param, HDAIntelHDMIState),
++        VMSTATE_STRUCT_ARRAY(cvt, HDAIntelHDMIState, NUM_CVTS, 1,
++                             vmstate_hdmi_cvt, HDMICvt),
++        VMSTATE_STRUCT_ARRAY(pin, HDAIntelHDMIState, NUM_PINS, 1,
++                             vmstate_hdmi_pin, HDMIPin),
++        VMSTATE_TIMER_PTR(dma_timer, HDAIntelHDMIState),
++        VMSTATE_TIMER_PTR(poll_timer, HDAIntelHDMIState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property hdmi_properties[] = {
++    DEFINE_PROP_STRING("gpu", HDAIntelHDMIState, gpu),
++    DEFINE_PROP_STRING("variant", HDAIntelHDMIState, variant),
++    DEFINE_PROP_UINT32("vendor-id", HDAIntelHDMIState, vendor_id, 0),
++    DEFINE_PROP_UINT32("subsystem-id", HDAIntelHDMIState, subsystem_prop, 0x80860101),
++    DEFINE_PROP_UINT32("pincap", HDAIntelHDMIState, pincap, 0),
++    DEFINE_PROP_UINT32("poll-ms", HDAIntelHDMIState, poll_ms, 10),
++    DEFINE_PROP_UINT32("dma-us", HDAIntelHDMIState, dma_us, 1000),
++    DEFINE_PROP_UINT32("debug", HDAIntelHDMIState, debug, 0),
++};
++
++static void hdmi_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    HDACodecDeviceClass *k = HDA_CODEC_DEVICE_CLASS(klass);
++
++    k->init = hdmi_init;
++    k->exit = hdmi_exit;
++    k->command = hdmi_command;
++    k->stream = hdmi_stream;
++    set_bit(DEVICE_CATEGORY_SOUND, dc->categories);
++    dc->desc = "Intel display audio (HDMI/DP) codec, Alder Lake";
++    dc->vmsd = &vmstate_hdmi;
++    device_class_set_legacy_reset(dc, hdmi_reset);
++    device_class_set_props(dc, hdmi_properties);
++}
++
++static const TypeInfo hdmi_info = {
++    .name          = TYPE_HDA_INTEL_HDMI,
++    .parent        = TYPE_HDA_CODEC_DEVICE,
++    .instance_size = sizeof(HDAIntelHDMIState),
++    .class_init    = hdmi_class_init,
++};
++
++static void hdmi_register_types(void)
++{
++    type_register_static(&hdmi_info);
++}
++
++type_init(hdmi_register_types)
+--- a/include/hw/display/fsc_audio.h
++++ b/include/hw/display/fsc_audio.h
+@@ -0,0 +1,30 @@
++/*
++ * fsc display-audio link: lets an HDA codec model (hda-intel-hdmi) read the
++ * per-transcoder audio state that the GPU model's display engine holds
++ * (AUD_PIN_ELD_CP_VLD, the hardware ELD buffer, transcoder -> DDI routing).
++ *
++ * The GPU model provides it through the optional export (fsc_pci_model.h)
++ *   int fakegpu_audio_pin(void *m, int trans, uint32_t *flags,
++ *                         uint8_t *eld, int eld_max);
++ */
++#ifndef HW_DISPLAY_FSC_AUDIO_H
++#define HW_DISPLAY_FSC_AUDIO_H
++
++#include "qom/object.h"
++
++#define FSC_AUDIO_PD          (1u << 0)   /* presence detect */
++#define FSC_AUDIO_ELDV        (1u << 1)   /* ELD valid */
++#define FSC_AUDIO_OUT_EN      (1u << 2)   /* audio output enabled */
++#define FSC_AUDIO_ELD_DW(f)   (((f) >> 8) & 0xff)
++#define FSC_AUDIO_PORT(f)     (((f) >> 16) & 0xff)  /* i915 enum port, 0xff = none */
++
++/*
++ * Query transcoder @trans (0..3 = A..D) of the fsc-pci-model/fsc-intel-gpu
++ * instance @obj.  Returns the model's answer (ELD byte count, 0 = no valid
++ * ELD, -1 = trans out of range), or -2 when @obj is not a started fsc model
++ * with the fakegpu_audio_pin export.  Call with the BQL held.
++ */
++int fsc_model_audio_pin(Object *obj, int trans, uint32_t *flags,
++                        uint8_t *eld, int eld_max);
++
++#endif
+--- a/hw/i386/pc.c
++++ b/hw/i386/pc.c
+@@ -1628,6 +1628,14 @@
+     /* acpi build is enabled by default if machine supports it */
+     pcms->acpi_build_enabled = pcmc->has_acpi_build;
+     pcms->smbus_enabled = true;
++    /*
++     * q35: function of the ICH9 SMBus controller in slot 31 (default 3, as
++     * on ICH9).  Intel PCHs since Sunrise Point put SMBus at 1f.4 and HD
++     * Audio at 1f.3; smbus-function=4 frees 1f.3 for intel-hda-adl.
++     */
++    pcms->smbus_fn = 3;
++    object_property_add_uint8_ptr(obj, "smbus-function", &pcms->smbus_fn,
++                                  OBJ_PROP_FLAG_READWRITE);
+     pcms->sata_enabled = true;
+     pcms->i8042_enabled = true;
+     pcms->max_fw_size = 8 * MiB;
+--- a/hw/i386/pc_q35.c
++++ b/hw/i386/pc_q35.c
+@@ -313,7 +313,7 @@
+         /* TODO: Populate SPD eeprom data.  */
+         smb = pci_create_simple_multifunction(pcms->pcibus,
+                                               PCI_DEVFN(ICH9_SMB_DEV,
+-                                                        ICH9_SMB_FUNC),
++                                                        pcms->smbus_fn & 7),
+                                               TYPE_ICH9_SMB_DEVICE);
+         pcms->smbus = I2C_BUS(qdev_get_child_bus(DEVICE(smb), "i2c"));
+ 
+--- a/include/hw/i386/pc.h
++++ b/include/hw/i386/pc.h
+@@ -47,6 +47,7 @@
+     bool acpi_build_enabled;
+     bool wdat_enabled;
+     bool smbus_enabled;
++    uint8_t smbus_fn;       /* q35: ICH9 SMBus function in slot 31 */
+     bool sata_enabled;
+     bool hpet_enabled;
+     bool i8042_enabled;
+--- a/hw/display/fsc_intel_gpu.c
++++ b/hw/display/fsc_intel_gpu.c
+@@ -55,6 +55,7 @@
+ #include <dlfcn.h>
+ 
+ #include "fsc_pci_model.h"     /* includes fakegpu_model.h */
++#include "hw/display/fsc_audio.h"
+ 
+ #define TYPE_FSC_PCI_MODEL "fsc-pci-model"
+ #define TYPE_FSC_INTEL_GPU "fsc-intel-gpu"   /* same device, GPU defaults */
+@@ -109,6 +110,7 @@
+     typeof(fakegpu_net_receive)   *net_receive;    /* optional: NIC */
+     typeof(fakegpu_net_link_changed) *net_link_changed; /* optional */
+     typeof(fakegpu_control)       *control;        /* optional */
++    typeof(fakegpu_audio_pin)     *audio_pin;      /* optional */
+     typeof(fakegpu_aux_io_count)  *aux_io_count;   /* optional */
+     typeof(fakegpu_aux_io_info)   *aux_io_info;
+     typeof(fakegpu_aux_io_read)   *aux_io_read;
+@@ -1646,6 +1648,7 @@
+     *(void **)&s->api.net_link_changed = dlsym(s->dl,
+                                                "fakegpu_net_link_changed");
+     *(void **)&s->api.control = dlsym(s->dl, "fakegpu_control");
++    *(void **)&s->api.audio_pin = dlsym(s->dl, "fakegpu_audio_pin");
+     *(void **)&s->api.aux_io_count = dlsym(s->dl, "fakegpu_aux_io_count");
+     *(void **)&s->api.aux_io_info = dlsym(s->dl, "fakegpu_aux_io_info");
+     *(void **)&s->api.aux_io_read = dlsym(s->dl, "fakegpu_aux_io_read");
+@@ -2396,6 +2399,18 @@
+     set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
+ }
+ 
++/* display-audio link for the hda-intel-hdmi codec (hw/display/fsc_audio.h) */
++int fsc_model_audio_pin(Object *obj, int trans, uint32_t *flags,
++                        uint8_t *eld, int eld_max)
++{
++    FscModel *s = obj ? fsc_core(obj) : NULL;
++
++    if (!s || !s->m || !s->started || !s->api.audio_pin) {
++        return -2;
++    }
++    return s->api.audio_pin(s->m, trans, flags, eld, eld_max);
++}
++
+ static const TypeInfo fsc_pci_model_types[] = {
+     {
+         .name          = TYPE_FSC_PCI_MODEL,
+--- a/hw/display/fsc_pci_model.h
++++ b/hw/display/fsc_pci_model.h
+@@ -311,6 +311,25 @@
+ void     fakegpu_aux_io_read(void *m, int i, uint16_t off, void *buf, uint32_t len);
+ void     fakegpu_aux_io_write(void *m, int i, uint16_t off, const void *buf, uint32_t len);
+ 
++/* ======================================================= display audio (opt.)
++ *
++ * For a GPU model whose display engine drives HDMI/DP audio (track A / G1).
++ * The hda-intel-hdmi codec (gpu=<id>) reads the state the display side holds
++ * for transcoder `trans` (0..3 = A..D):
++ *   flags bit0  presence detect   (AUD_PIN_ELD_CP_VLD)
++ *         bit1  ELD valid         (AUD_PIN_ELD_CP_VLD)
++ *         bit2  audio output enabled (AUD_PIN_ELD_CP_VLD)
++ *         15:8  ELD length in dwords as programmed
++ *         23:16 DDI port (i915 enum port) the transcoder drives, 0xff = none
++ *   eld   the bytes in the hardware ELD buffer (AUD_HDMIW_HDMIEDID), up to
++ *         eld_max
++ * Returns the ELD byte count, 0 when not valid, -1 when trans is out of
++ * range.  Called with the BQL held, outside any other model call; the codec
++ * polls it on a virtual-clock timer (replay-safe), there is no callback.
++ */
++int      fakegpu_audio_pin(void *m, int trans, uint32_t *flags,
++                           uint8_t *eld, int eld_max);
++
+ /* ======================================================= platform device
+  *
+  * `-device fsc-platform-model,model=X.so[,id=..,args=..,log=..,aux-gsi=..,

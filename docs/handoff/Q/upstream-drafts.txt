@@ -1,0 +1,62 @@
+Three QEMU upstream bug drafts (track Q). NOT POSTED: posting anything upstream
+needs the user's approval. Found against QEMU 11.1.4. Each fix is in our tree as a
+device/tree override (fakegpu/qemu/device/tree/...), and patches/0001 carries it.
+A read-only search (2026-12-14) found no existing upstream report or fix for any
+of the three. Closest match for #3: RHBZ 1223541.
+
+----------------------------------------------------------------------------
+1. record/replay: with -icount sleep=off, queued replay events never run
+----------------------------------------------------------------------------
+Component: accel/tcg/icount-common.c, replay
+Summary: under -icount shift=N,sleep=off,rr=record|replay, replay_async_events()
+is never called. Its only caller is icount_account_warp_timer(), which returns
+early when !icount_sleep. So BHs scheduled with replay_bh_schedule_event()
+(and other queued replay events) stay queued forever.
+Repro: qemu-system-x86_64 -machine pc -icount shift=1,sleep=off,rr=record,rrfile=x.bin
+  -kernel ... (SeaBIOS, empty IDE CD-ROM). SeaBIOS hangs probing the CD-ROM,
+  because the PIIX IDE software-reset BH never runs. q35 boots by luck.
+Fix (ours, device/tree/accel/tcg/icount-common.c):
+    if (!icount_sleep) {
+        if (replay_mode != REPLAY_MODE_NONE && runstate_is_running()) {
+            replay_async_events();
+        }
+        return;
+    }
+Verified: pc and q35 with sleep=off record, then replay IDENTICAL (guest serial
+plus device-model logs). Our test: fakegpu/qemu/test/gate_smokes.sh rr.
+
+----------------------------------------------------------------------------
+2. xhci: Stop Endpoint skips the stopped TD on restart
+----------------------------------------------------------------------------
+Component: hw/usb/hcd-xhci.c (xhci_ep_nuke_one_xfer path)
+Summary: xHCI 4.6.9 says that after Stop Endpoint the TR Dequeue Pointer points at
+the TRB the endpoint stopped on, and a later doorbell resumes there. QEMU has
+already advanced ring.dequeue past an in-flight (async/retry) transfer when it
+nukes it with CC_STOPPED. So on restart the TD is skipped, and Linux logs
+"Event dma ... not part of TD" (seen with isochronous UVC streaming).
+Fix (ours, from track W): when report == CC_STOPPED, the endpoint has no streams,
+and the xfer was running (async or retry), set epctx->ring.dequeue/ccs back to
+xfer->trbs[0].
+Verified: with our USB model, a UVC stream with repeated stop/start runs without
+"not part of TD" errors.
+
+----------------------------------------------------------------------------
+3. ACPI PM: an RTC alarm in S0 doesn't set PM1_STS.RTC_STS, so s2idle+rtcwake never wakes
+----------------------------------------------------------------------------
+Component: hw/rtc/mc146818rtc.c, hw/acpi/core.c (ICH9 LPC and PIIX4 PM)
+Summary: on real ICH/PIIX hardware, the RTC alarm (AIE) sets PM1_STS.RTC_STS in
+any state, and raises an SCI if PM1_EN.RTC_EN is set. Linux rtc-cmos on ACPI
+systems uses only that fixed event as its wake source. QEMU sets RTC_STS only on
+the S3 wakeup path (qemu_system_wakeup_request -> acpi_notify_wakeup). So
+`echo s2idle > /sys/power/mem_sleep; rtcwake -m mem -s 3` never resumes, on both
+pc and q35.
+Fix (ours): new acpi_rtc_alarm() in hw/acpi/core.c. It walks every registered
+PM block (registered from acpi_pm1_cnt_init), sets RT_CLOCK_STATUS and calls
+update_sci, and does nothing while RUN_STATE_SUSPENDED (S3 keeps the old path).
+mc146818rtc.c calls it when AF rises with AIE set. acpi-stub.c gets a no-op for
+non-ACPI builds.
+Verified: s2idle with rtcwake +3 s resumes on pc, q35, q35+OVMF, and q35 with
+-icount sleep=off. Unfixed QEMU hangs until the timeout (negative control).
+Our test: fakegpu/qemu/test/gate_smokes.sh s2idle.
+Note: with -icount sleep=off, the default -rtc clock=host alarm fires after
+3 *wall* seconds (about 55 guest seconds). Use -rtc clock=vm for guest-time alarms.

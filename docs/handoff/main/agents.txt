@@ -1,0 +1,32 @@
+Track agent ids (use with SendMessage `to:`). Coordinator = "main".
+A   display/HDA audio            a4bd0a61d10d2a729
+B   Intel model core, DPT, TC    aa10740c32043f9bc
+C   crypto                       acf97876915d031aa
+G1  display link/hotplug/IGT     a84316104929e63a1
+G2  DMC/DC/PSR/power             a85fa695d9d70a8a0
+G3  GT/GuC/blitter/compute       a7f563958bfd3fdc9
+G4  Gen12 EU ISA (../gpu)        a89e7d02dfb5c4940
+G5  3D render pipeline           a6b97df7672da9fb3
+G6  DG2 discrete GPU             a62a7eddb21bd2661
+I   I226 NIC                     a6c0c3e5402052e6c
+J   OS display/compositor        aafb588f0f6a59392
+J2  OS modeset/hotplug           af41bfe28d0b91a98
+J3  OS GT/compute/BO driver      ae088c6b78a9d4d0d
+K   fsc compiler                 a15db7bd048501e49
+L   OS core/scheduler            af8e56be9d7fdb5b4
+M   GC/process model/bufs        ab4c5816c59103eda
+N2  Realtek RTL8125 NIC          adf8f5a6ee25d13ab
+P   ACPI/AML                     aa94a4ed90cc0b35d
+Q   QEMU + device ABI            aeadc555a7b6288ca
+R   build/wave service           aabdb43910359d702
+T   touchpad + EC                a8132ec19a5ee6ee2
+V   NVMe/AHCI storage            aee3a66f63503daa4
+W   USB UVC webcam               a0dd80f6b1184d19c
+X   Intel AX211 Wi-Fi            a4ff613496bd4a77f
+X2  MediaTek MT7922 Wi-Fi        ad0a8fb7871fe5960
+H a46f722430e32f37f  (hypervisor / Linux guests)
+Z a095e175d10131411 (repo consolidation: ../gpu + ../fsc-amd import, .gitignore, commit series, layout)
+G7 af2046fec8dc89a88 (H.264 VDEnc encode in fakegpu model)
+E a9e35225baa8b2237 (OS screen recording: capture, NV12, VDEnc+SW encoders, recorder)
+WF a95c861b3c0a6677e (OS Wi-Fi drivers: AX211 + MT7922, 802.11 layer, supplicant)
+BT ac282065ccbe66c88 (Bluetooth: Intel + MediaTek USB BT models, Linux btusb verdict, OS driver + host stack)

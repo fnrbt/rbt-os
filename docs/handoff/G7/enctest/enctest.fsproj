@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Optimize>true</Optimize>
+    <WarningLevel>3</WarningLevel>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../ov/fakegpu/Core/Media/AvcTables.fs" />
+    <Compile Include="../ov/fakegpu/Core/Media/AvcBits.fs" />
+    <Compile Include="../ov/fakegpu/Core/Media/AvcEnc.fs" />
+    <Compile Include="Test.fs" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,68 @@
+--- /home/dave/Dev/fsc/fakegpu/Core/Ppgtt.fs	2026-12-15 01:45:38.212929445 -0800
++++ Core/Ppgtt.fs	2026-12-15 01:48:34.986970124 -0800
+@@ -35,11 +35,6 @@
+     // (space key, va page) -> phys page | read-only flag in bit 0
+     let tlb = Dictionary<struct (uint64 * uint64), uint64>()
+     let mutable faults = 0L
+-    // PD entry "page table holds 64K entries": GEN8_PDE_IPS_64K (bit 11)
+-    // before Xe-HP; GEN12_PDE_64K (bit 6) from 12.50 (bit 11 is then the
+-    // PTE LM bit).  Leaf entries resolve LM via Mem.ppgttAddr (dGPU only);
+-    // i915 writes no LM bit in PDEs, so table addresses stay as they are.
+-    let ps64K = if g.Desc.GraphicsVer >= 1250 then 0x40UL else 0x800UL
+ 
+     /// Guest-physical page (cached for the slice), or null if not readable.
+     member _.PhysPage(pa: uint64) : byte[] =
+@@ -74,6 +69,36 @@
+         tlb.Clear()
+     member _.InvalidateTlb() = tlb.Clear()
+ 
++    /// XeHP (DG2) PPGTT walk.  Every paging structure lives in device-local
++    /// memory (i915 alloc_pt_lmem; the PML4 root and PDEs carry no LM bit),
++    /// so table addresses are LMEM offsets.  Leaf entries (PTE, 2M PDE, 1G
++    /// PDPE) select LMEM with GEN12_PPGTT_PTE_LM (bit 11), else system memory.
++    /// GEN12_PDE_64K (PDE bit 6): compact page table, 32 entries of 64 KiB;
++    /// GEN12_PTE_PS64 (PTE bit 8) is a TLB hint over 16 filled 4K entries.
++    member this.WalkXeHp(root: uint64, va: uint64) : uint64 =
++        let idx (shift: int) = (va >>> shift) &&& 0x1FFUL
++        let tbl (e: uint64) = (e &&& ADDR) ||| Mem.LocalTag
++        let leaf (e: uint64) (mask: uint64) (off: uint64) =
++            (Mem.ppgttAddr g e mask + off) ||| (if e &&& 2UL = 0UL then 1UL else 0UL)
++        let pml4e = this.PhysRead64(tbl root + 8UL * idx 39)
++        if pml4e &&& 1UL = 0UL then UInt64.MaxValue
++        else
++        let pdpe = this.PhysRead64(tbl pml4e + 8UL * idx 30)
++        if pdpe &&& 1UL = 0UL then UInt64.MaxValue
++        elif pdpe &&& 0x80UL <> 0UL then leaf pdpe (ADDR &&& ~~~0x3FFF_FFFFUL) (va &&& 0x3FFF_F000UL)
++        else
++        let pde = this.PhysRead64(tbl pdpe + 8UL * idx 21)
++        if pde &&& 1UL = 0UL then UInt64.MaxValue
++        elif pde &&& 0x80UL <> 0UL then leaf pde (ADDR &&& ~~~0x1F_FFFFUL) (va &&& 0x1F_F000UL)
++        elif pde &&& 0x40UL <> 0UL then
++            let pte = this.PhysRead64(tbl pde + 8UL * (idx 12 >>> 4))
++            if pte &&& 1UL = 0UL then UInt64.MaxValue
++            else leaf pte (ADDR &&& ~~~0xFFFFUL) (va &&& 0xF000UL)
++        else
++            let pte = this.PhysRead64(tbl pde + 8UL * idx 12)
++            if pte &&& 1UL = 0UL then UInt64.MaxValue
++            else leaf pte ADDR 0UL
++
+     /// Translate a GPU virtual address.  Returns phys | 1 if read-only,
+     /// UInt64.MaxValue if not mapped.
+     member this.Walk(space: Space, va: uint64) : uint64 =
+@@ -90,6 +115,7 @@
+                         match g.Ggtt.TryGetValue(int64 (vpage >>> 12)) with
+                         | true, phys -> phys
+                         | _ -> UInt64.MaxValue
++                | Ppgtt root when g.Desc.IsDgfx -> this.WalkXeHp(root, va)
+                 | Ppgtt root ->
+                     let idx (shift: int) = (va >>> shift) &&& 0x1FFUL
+                     let pml4e = this.PhysRead64((root &&& ADDR) + 8UL * idx 39)
+@@ -106,7 +132,7 @@
+                     elif pde &&& 0x80UL <> 0UL then
+                         (Mem.ppgttAddr g pde (ADDR &&& ~~~0x1F_FFFFUL) + (va &&& 0x1F_F000UL))
+                         ||| (if pde &&& 2UL = 0UL then 1UL else 0UL)
+-                    elif pde &&& ps64K <> 0UL then
++                    elif pde &&& 0x800UL <> 0UL then
+                         // 64K page table: every 16th entry, 64K-aligned target.
+                         let pte = this.PhysRead64((pde &&& ADDR) + 8UL * (idx 12 &&& ~~~0xFUL))
+                         if pte &&& 1UL = 0UL then UInt64.MaxValue

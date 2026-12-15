@@ -1,0 +1,32 @@
+Track Q overlay: draft 9 (G6: LMEM + Resizable BAR). Not submitted.
+
+Base: shared tree at baseline bb5b678 (wave 1215-014613, which has rr + RTC landed),
+plus pending set Q3/1215-032001-2021150 (A's ALC256/HDA wake). The overlay files
+already contain Q3's changes (device/tree/hw/audio/*, gate_smokes.sh 'hda' mode),
+so apply it on top of Q3, or on bb5b678 together with Q3.
+patches/0001 was regenerated from this tree (mkpatch.sh) and contains all of it.
+
+Contents (draft 9 proper): abi/fsc_pci_model.h (ABI draft 9: fakegpu_lmem_*,
+fsc_host_ext v9 lmem_discard), device/fsc_intel_gpu.c (LMEM RAM BAR, REBAR
+CAP/CTRL, resize, discard, BAR register-slot collision check), stub/stub_msix_model.c
+(--lmem: LMEM on BAR2 like DG2, MSI-X moves to BAR4, register window up to 0x80),
+test/fsc_msix_smoke.c (test_lmem; MSI-X BAR taken from the capability BIR),
+smoke.sh (DGPU=1 mode, LMEM_BAR default 2), test/gate_smokes.sh ('dgpu' mode).
+draft9-vs-shared.diff (one level up) is the same change as one unified diff
+against the shared tree.
+
+State:
+- Builds: yes (b qemu 51efd277..., last full build before the final edit).
+- Tested with that build: DGPU smokes PASS on 4 variants: SeaBIOS root bus 1G,
+  SeaBIOS root port 1G and 8G, OVMF root port 1G. Linux sizes BAR2, sysfs resize
+  works, CPU<->model LMEM through the BAR, discard, all-ones tail, RESULT PASS.
+- Last edit, built but NOT run: in the BAR loop, a model BAR at exactly the LMEM
+  index is skipped again (as the ABI text says) instead of being an error. Other
+  slot overlaps are errors. The ABI text now documents the rule. The final gate run
+  (dgpu + default) was killed by wind-down; the default-mode build had failed only
+  because another build was busy with the shared b work dir.
+- Not done: run `gate_smokes.sh dgpu` and the default mode on this exact tree; run
+  the multi harness's Linux device set with this QEMU, to check that no existing
+  model (GPU/NIC/NVMe) trips the new BAR-slot check; then submit as Q4 --after Q3
+  with claims 'bash fakegpu/qemu/test/gate_smokes.sh dgpu' and
+  'bash fakegpu/qemu/test/gate_smokes.sh'.

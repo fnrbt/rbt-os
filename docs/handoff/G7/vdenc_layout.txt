@@ -1,0 +1,531 @@
+== VDENC_64B_Aligned_Lower_Address_CMD
+  DW0    6..31  Address
+== VDENC_64B_Aligned_Upper_Address_CMD
+  DW0    0..15  AddressUpperDword
+== VDENC_Surface_Control_Bits_CMD
+  DW0    0.. 6  MemoryObjectControlState
+  DW0    7.. 8  ArbitrationPriorityControl
+  DW0    9.. 9  MemoryCompressionEnable
+  DW0   10..10  CompressionType
+  DW0   12..12  CacheSelect
+  DW0   13..14  TiledResourceMode
+== VDENC_Sub_Mb_Pred_Mode_CMD
+== VDENC_Block_8x8_4_CMD
+== VDENC_Delta_MV_XY_CMD
+  DW0    0..15  X0
+  DW0   16..31  Y0
+  DW1    0..15  X1
+  DW1   16..31  Y1
+  DW2    0..15  X2
+  DW2   16..31  Y2
+  DW3    0..15  X3
+  DW3   16..31  Y3
+== VDENC_Colocated_MV_Picture_CMD
+== VDENC_Down_Scaled_Reference_Picture_CMD
+== VDENC_FRAME_BASED_STATISTICS_STREAMOUT_CMD
+  DW1    0..15  IntraIso16X16MbCount
+  DW1   16..31  IntraMbCount
+  DW2    0..15  IntraIso4X4MbCount
+  DW2   16..31  IntraIso8X8MbCount
+  DW3    0..15  SegmentMapCount0
+  DW3   16..31  SegmentMapCount1
+  DW4    0..15  SegmentMapCount2
+  DW4   16..31  SegmentMapCount3
+  DW19   0..15  SumTopHalfPopulationOccurrences
+  DW19  16..31  SumBottomHalfPopulationOccurrences
+== VDENC_Mode_StreamOut_Data_CMD
+  DW0    0.. 7  MbX
+  DW0    8..15  MbY
+  DW0   16..31  MinimalDistortion
+  DW1    0..15  Skiprawdistortion
+  DW1   16..31  Interrawdistortion
+  DW2    0..15  Bestintrarawdistortion
+  DW2   16..17  IntermbmodeChromaPredictionMode
+  DW2   18..19  Intrambmode
+  DW2   20..20  Intrambflag
+  DW2   21..21  Lastmbflag
+  DW2   22..22  CoefficientClampOccurred
+  DW2   23..23  ConformanceViolation
+  DW2   24..31  Submbpredmode
+  DW3    0..15  Lumaintramode0
+  DW3   16..31  Lumaintramode1
+  DW4    0..15  Lumaintramode2
+  DW4   16..31  Lumaintramode3
+  DW13   0..15  FwdRefids
+  DW13  16..31  BwdRefids
+  DW14   0.. 5  QpY
+  DW14   6..18  MbBitCount
+  DW14  19..31  MbHeaderCount
+  DW15   0.. 4  MbType
+  DW15   5..30  BlockCbp
+  DW15  31..31  Skipmbflag
+== VDENC_Original_Uncompressed_Picture_CMD
+== VDENC_Reference_Picture_CMD
+== VDENC_Row_Store_Scratch_Buffer_Picture_CMD
+== VDENC_Statistics_Streamout_CMD
+== VDENC_Streamin_Data_Picture_CMD
+== VDENC_STREAMIN_STATE_CMD
+  DW0    0.. 7  RegionOfInterestRoiSelection
+  DW0    8.. 8  Forceintra
+  DW0    9.. 9  Forceskip
+  DW1    0.. 7  Qpprimey
+  DW1    8..15  Targetsizeinword
+  DW1   16..23  Maxsizeinword
+  DW2    0..15  FwdPredictorX
+  DW2   16..31  FwdPredictorY
+  DW3    0..15  BwdPredictorX
+  DW3   16..31  BwdPredictorY
+  DW4    0.. 3  FwdRefid0
+  DW4    4.. 7  BwdRefid0
+== VDENC_HEVC_VP9_FRAME_BASED_STATISTICS_STREAMOUT_CMD
+  DW1    0..19  IntraCuCountNormalized
+  DW2    0..19  NonSkipInterCuCountNormalized
+  DW3    0..19  SegmentMapCount0
+  DW4    0..19  SegmentMapCount1
+  DW5    0..19  SegmentMapCount2
+  DW6    0..19  SegmentMapCount3
+  DW7    0..15  MvXGlobalMeSample025X25X
+  DW7   16..31  MvYGlobalMeSample025X25X
+  DW8    0..15  MvXGlobalMeSample125X25X
+  DW8   16..31  MvYGlobalMeSample125X25X
+  DW9    0..15  MvXGlobalMeSample225X25X
+  DW9   16..31  MvYGlobalMeSample225X25X
+  DW10   0..15  MvXGlobalMeSample325X25X
+  DW10  16..31  MvYGlobalMeSample325X25X
+  DW11   0..15  MvXGlobalMeSample425X25X
+  DW11  16..31  MvYGlobalMeSample425X25X
+  DW12   0..15  MvXGlobalMeSample525X25X
+  DW12  16..31  MvYGlobalMeSample525X25X
+  DW13   0..15  MvXGlobalMeSample625X25X
+  DW13  16..31  MvYGlobalMeSample625X25X
+  DW14   0..15  MvXGlobalMeSample725X25X
+  DW14  16..31  MvYGlobalMeSample725X25X
+  DW15   0..15  MvXGlobalMeSample825X25X
+  DW15  16..31  MvYGlobalMeSample825X25X
+  DW16   0.. 1  RefidForGlobalmeSample0
+  DW16   2..17  RefidForGlobalmeSample18
+  DW17   0..19  PaletteCuCountNormalized
+  DW18   0..19  IbcCuCountNormalized
+  DW19   0..15  NumberOfSecondaryColorsChannel1
+  DW19  16..31  NumberOfPrimaryColorsChannel0
+  DW20   0..15  NumberOfSecondaryColorsChannel2
+  DW22   0..15  PositionOfTimerExpiration
+  DW22  16..16  TimerExpireStatus
+  DW23   0..15  LocationOfPanic
+  DW23  16..16  PanicDetected
+  DW31   0..15  SumTopHalfPopulationOccurrences
+  DW31  16..31  SumBottomHalfPopulationOccurrences
+== VDENC_HEVC_VP9_STREAMIN_STATE_CMD
+  DW0    0.. 7  Roi32X32016X1603
+  DW0    8.. 9  Maxtusize
+  DW0   10..11  Maxcusize
+  DW0   12..15  Numimepredictors
+  DW0   24..31  PuType32X32016X1603
+  DW1    0..15  ForceMvX32X32016X160
+  DW1   16..31  ForceMvY32X32016X160
+  DW2    0..15  ForceMvX32X32016X161
+  DW2   16..31  ForceMvY32X32016X161
+  DW3    0..15  ForceMvX32X32016X162
+  DW3   16..31  ForceMvY32X32016X162
+  DW4    0..15  ForceMvX32X32016X163
+  DW4   16..31  ForceMvY32X32016X163
+  DW6    0.. 3  ForceMvRefidx32X32016X160
+  DW6    4..15  ForceMvRefidx32X32016X1613
+  DW6   16..19  Nummergecandidatecu8X8
+  DW6   20..23  Nummergecandidatecu16X16
+  DW6   24..27  Nummergecandidatecu32X32
+  DW6   28..31  Nummergecandidatecu64X64
+  DW7    0..15  Segid32X32016X1603Vp9Only
+  DW7   16..19  QpEn32X32016X1603
+  DW7   20..20  SegidEnable
+  DW7   23..23  ForceRefidEnable32X320
+  DW7   24..31  ImePredictorRefidSelect0332X320
+  DW8    0..15  ImePredictor0X32X320
+  DW8   16..31  ImePredictor0Y32X320
+  DW9    0..15  ImePredictor0X32X321
+  DW9   16..31  ImePredictor0Y32X321
+  DW10   0..15  ImePredictor0X32X322
+  DW10  16..31  ImePredictor0Y32X322
+  DW11   0..15  ImePredictor0X32X323
+  DW11  16..31  ImePredictor0Y32X323
+  DW12   0.. 3  ImePredictor0Refidx32X320
+  DW12   4..15  ImePredictor13Refidx32X3213
+  DW13   0..15  Panicmodelcuthreshold
+  DW14   0.. 7  ForceQpValue16X160
+  DW14   8..15  ForceQpValue16X161
+  DW14  16..23  ForceQpValue16X162
+  DW14  24..31  ForceQpValue16X163
+== VDENC_Surface_State_Fields_CMD
+  DW0    0.. 1  CrVCbUPixelOffsetVDirection
+  DW0    2.. 2  SurfaceFormatByteSwizzle
+  DW0    3.. 3  ColorSpaceSelection
+  DW0    4..17  Width
+  DW0   18..31  Height
+  DW1    0.. 0  TileWalk
+  DW1    1.. 1  TiledSurface
+  DW1    2.. 2  HalfPitchForChroma
+  DW1    3..19  SurfacePitch
+  DW1   20..22  ChromaDownsampleFilterControl
+  DW1   27..31  SurfaceFormat
+  DW2    0..14  YOffsetForUCb
+  DW2   16..30  XOffsetForUCb
+  DW3    0..15  YOffsetForVCr
+  DW3   16..28  XOffsetForVCr
+== VD_PIPELINE_FLUSH_CMD
+  DW0    0..11  DwordCountN
+  DW0   16..20  Subopcodeb
+  DW0   21..22  Subopcodea
+  DW0   23..26  MediaCommandOpcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 0  HevcPipelineDone
+  DW1    1.. 1  VdencPipelineDone
+  DW1    2.. 2  MflPipelineDone
+  DW1    3.. 3  MfxPipelineDone
+  DW1    4.. 4  VdCommandMessageParserDone
+  DW1    5.. 5  AvpPipelineDone
+  DW1   16..16  HevcPipelineCommandFlush
+  DW1   17..17  VdencPipelineCommandFlush
+  DW1   18..18  MflPipelineCommandFlush
+  DW1   19..19  MfxPipelineCommandFlush
+  DW1   20..20  AvpPipelineCommandFlush
+== VDENC_WEIGHTSOFFSETS_STATE_CMD
+  DW0    0..11  DwLength
+  DW0   16..20  Subopb
+  DW0   21..22  Subopa
+  DW0   23..26  Opcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 7  WeightsForwardReference0
+  DW1    8..15  OffsetForwardReference0
+  DW1   16..23  WeightsForwardReference1
+  DW1   24..31  OffsetForwardReference1
+  DW2    0.. 7  WeightsForwardReference2
+  DW2    8..15  OffsetForwardReference2
+  DW2   16..23  HevcVp9WeightsBackwardReference0
+  DW2   24..31  HevcVp9OffsetBackwardReference0
+== VDENC_CONST_QPT_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  Subopb
+  DW0   21..22  Subopa
+  DW0   23..26  Opcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW11   0.. 7  QpLambdaArrayIndex40
+  DW11   8..15  QpLambdaArrayIndex41
+  DW25   0..15  SkipThresholdArrayIndex26
+  DW39   0..15  SicForwardTransformCoeffThresholdMatrix0ArrayIndex26
+  DW46   0.. 7  SicForwardTransformCoeffThresholdMatrix135ArrayIndex24
+  DW46   8..15  SicForwardTransformCoeffThresholdMatrix135ArrayIndex25
+  DW46  16..23  SicForwardTransformCoeffThresholdMatrix135ArrayIndex26
+  DW53   0.. 7  SicForwardTransformCoeffThresholdMatrix2ArrayIndex24
+  DW53   8..15  SicForwardTransformCoeffThresholdMatrix2ArrayIndex25
+  DW53  16..23  SicForwardTransformCoeffThresholdMatrix2ArrayIndex26
+  DW60   0.. 7  SicForwardTransformCoeffThresholdMatrix46ArrayIndex24
+  DW60   8..15  SicForwardTransformCoeffThresholdMatrix46ArrayIndex25
+  DW60  16..23  SicForwardTransformCoeffThresholdMatrix46ArrayIndex26
+== VDENC_DS_REF_SURFACE_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  Subopb
+  DW0   21..22  Subopa
+  DW0   23..26  Opcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+== VDENC_IMG_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  Subopb
+  DW0   21..22  Subopa
+  DW0   23..26  Opcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    2.. 2  BidirectionalMixDisable
+  DW1    3.. 3  VdencPerfmode
+  DW1    4.. 4  TimeBudgetOverflowCheck
+  DW1    5.. 5  VdencUltraMode
+  DW1    6.. 6  VdencExtendedPakObjCmdEnable
+  DW1    7.. 7  Transform8X8Flag
+  DW1    8.. 9  VdencL1CachePriority
+  DW1   16..31  LambdaValueForTrellis
+  DW2   16..21  BidirectionalWeight
+  DW2   28..28  UnidirectionalMixDisable
+  DW3   16..31  PictureWidth
+  DW4   12..13  SubPelMode
+  DW4   17..17  ForwardTransformSkipCheckEnable
+  DW4   18..18  BmeDisableForFbrMessage
+  DW4   19..19  BlockBasedSkipEnabled
+  DW4   20..21  InterSadMeasureAdjustment
+  DW4   22..23  IntraSadMeasureAdjustment
+  DW4   24..30  SubMacroblockSubPartitionMask
+  DW4   31..31  BlockBasedSkipType
+  DW5    0..15  PictureHeightMinusOne
+  DW5   16..16  CrePrefetchEnable
+  DW5   17..17  HmeRef1Disable
+  DW5   18..21  MbSliceThresholdValue
+  DW5   26..26  ConstrainedIntraPredictionFlag
+  DW5   29..30  PictureType
+  DW6    0..15  SliceMacroblockHeightMinusOne
+  DW7    0.. 7  Hme0XOffset
+  DW7    8..15  Hme0YOffset
+  DW7   16..23  Hme1XOffset
+  DW7   24..31  Hme1YOffset
+  DW8    0.. 4  LumaIntraPartitionMask
+  DW8    5.. 5  NonSkipZeroMvCostAdded
+  DW8    6.. 6  NonSkipMbModeCostAdded
+  DW8   16..17  MvCostScalingFactor
+  DW8   18..18  BilinearFilterEnable
+  DW8   22..22  RefidCostModeSelect
+  DW9    0.. 7  Mode0Cost
+  DW9    8..15  Mode1Cost
+  DW9   16..23  Mode2Cost
+  DW9   24..31  Mode3Cost
+  DW10   0.. 7  Mode4Cost
+  DW10   8..15  Mode5Cost
+  DW10  16..23  Mode6Cost
+  DW10  24..31  Mode7Cost
+  DW11   0.. 7  Mode8Cost
+  DW11   8..15  Mode9Cost
+  DW11  16..23  RefIdCost
+  DW11  24..31  ChromaIntraModeCost
+  DW12   0.. 7  MvCost0
+  DW12   8..15  MvCost1
+  DW12  16..23  MvCost2
+  DW12  24..31  MvCost3
+  DW13   0.. 7  MvCost4
+  DW13   8..15  MvCost5
+  DW13  16..23  MvCost6
+  DW13  24..31  MvCost7
+  DW14   0.. 7  QpPrimeY
+  DW14  24..31  TargetSizeInWord
+  DW17   0.. 8  AvcIntra4X4ModeMask
+  DW17  16..24  AvcIntra8X8ModeMask
+  DW18   0.. 3  AvcIntra16X16ModeMask
+  DW18   4.. 7  AvcIntraChromaModeMask
+  DW18   8.. 9  IntraComputeTypeIntracomputetype
+  DW20   0.. 7  PenaltyForIntra16X16NondcPrediction
+  DW20   8..15  PenaltyForIntra8X8NondcPrediction
+  DW20  16..23  PenaltyForIntra4X4NondcPrediction
+  DW21   0.. 7  IntraRefreshMBPos
+  DW21   8..15  IntraRefreshMBSizeMinusOne
+  DW21  16..16  IntraRefreshEnableRollingIEnable
+  DW21  17..17  IntraRefreshMode
+  DW21  24..31  QpAdjustmentForRollingI
+  DW22   0..15  Panicmodembthreshold
+  DW22  16..23  Smallmbsizeinword
+  DW22  24..31  Largembsizeinword
+  DW23   0.. 7  L0NumberOfReferencesMinusOne
+  DW23  16..23  L1NumberOfReferencesMinusOne
+  DW24   0..15  MacroblockBudget
+  DW24  16..31  InitialTime
+  DW26   8..15  HmeRefWindowsCombiningThreshold
+  DW27   0..15  MaxHmvR
+  DW27  16..31  MaxVmvR
+  DW28   0.. 7  HmeMvCost0
+  DW28   8..15  HmeMvCost1
+  DW28  16..23  HmeMvCost2
+  DW28  24..31  HmeMvCost3
+  DW29   0.. 7  HmeMvCost4
+  DW29   8..15  HmeMvCost5
+  DW29  16..23  HmeMvCost6
+  DW29  24..31  HmeMvCost7
+  DW30   0.. 3  RoiQpAdjustmentForZone0
+  DW30   4.. 7  RoiQpAdjustmentForZone1
+  DW30   8..11  RoiQpAdjustmentForZone2
+  DW30  12..15  RoiQpAdjustmentForZone3
+  DW30  16..19  QpAdjustmentForShapeBestIntra4X4Winner
+  DW30  20..23  QpAdjustmentForShapeBestIntra8X8Winner
+  DW30  24..27  QpAdjustmentForShapeBestIntra16X16Winner
+  DW31   0.. 3  BestdistortionQpAdjustmentForZone0
+  DW31   4.. 7  BestdistortionQpAdjustmentForZone1
+  DW31   8..11  BestdistortionQpAdjustmentForZone2
+  DW31  12..15  BestdistortionQpAdjustmentForZone3
+  DW31  16..31  SadHaarThreshold0
+  DW32   0..15  SadHaarThreshold1
+  DW32  16..31  SadHaarThreshold2
+  DW33   0.. 7  MaxQp
+  DW33   8..15  MinQp
+  DW33  24..27  Maxdeltaqp
+  DW34   0.. 0  RoiEnable
+  DW34   1.. 1  FwdPredictor0MvEnable
+  DW34   2.. 2  BwdPredictor1MvEnable
+  DW34   3.. 3  MbLevelQpEnable
+  DW34   4.. 4  TargetsizeinwordsmbMaxsizeinwordsmbEnable
+  DW34   5.. 7  Reserverd
+  DW34   8.. 8  PpmvDisable
+  DW34   9.. 9  CoefficientClampEnable
+  DW34  10..10  LongtermReferenceFrameBwdRef0Indicator
+  DW34  11..11  LongtermReferenceFrameFwdRef2Indicator
+  DW34  12..12  LongtermReferenceFrameFwdRef1Indicator
+  DW34  13..13  LongtermReferenceFrameFwdRef0Indicator
+  DW34  16..31  MidpointSadHaar
+== VDENC_PIPE_BUF_ADDR_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  Subopb
+  DW0   21..22  Subopa
+  DW0   23..26  Opcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+== VDENC_PIPE_MODE_SELECT_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  Subopb
+  DW0   21..22  Subopa
+  DW0   23..26  Opcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 3  StandardSelect
+  DW1    4.. 4  ScalabilityMode
+  DW1    5.. 5  FrameStatisticsStreamOutEnable
+  DW1    6.. 6  VdencPakObjCmdStreamOutEnable
+  DW1    7.. 7  TlbPrefetchEnable
+  DW1    8.. 8  PakThresholdCheckEnable
+  DW1    9.. 9  VdencStreamInEnable
+  DW1   10..10  Downscaled8XWriteDisable
+  DW1   11..11  Downscaled4XWriteDisable
+  DW1   12..14  BitDepth
+  DW1   15..16  PakChromaSubSamplingType
+  DW1   17..17  OutputRangeControlAfterColorSpaceConversion
+  DW1   18..18  IsRandomAccess
+  DW1   20..20  RgbEncodingEnable
+  DW1   21..22  PrimaryChannelSelectionForRgbEncoding
+  DW1   23..24  FirstSecondaryChannelSelectionForRgbEncoding
+  DW1   25..25  TileReplayEnable
+  DW1   26..27  StreamingBufferConfig
+  DW1   31..31  DisableSpeedModeFetchOptimization
+  DW2    0.. 0  HmeRegionPreFetchenable
+  DW2    1.. 2  Topprefetchenablemode
+  DW2    3.. 3  LeftpreFetchatwraparound
+  DW2    4.. 7  Verticalshift32Minus1
+  DW2    8..11  Hzshift32Minus1
+  DW2   16..19  NumVerticalReqMinus1
+  DW2   20..23  Numhzreqminus1
+  DW2   24..27  PreFetchOffsetForReferenceIn16PixelIncrement
+  DW3    0.. 0  SourceLumaPackedDataTlbPreFetchenable
+  DW3    1.. 1  SourceChromaTlbPreFetchenable
+  DW3    4.. 7  Verticalshift32Minus1Src
+  DW3    8..11  Hzshift32Minus1Src
+  DW3   16..19  Numverticalreqminus1Src
+  DW3   20..23  Numhzreqminus1Src
+  DW3   24..27  PreFetchoffsetforsource
+  DW4    0.. 3  Debugtilepassnum
+  DW4    4..11  Debugtilenum
+  DW5    0.. 3  FrameNumber
+  DW5   10..10  HeadPointerUpdateAuto
+  DW5   11..12  CaptureMode
+  DW5   13..15  ParallelCaptureAndEncodeSessionId
+  DW5   24..31  TailPointerReadFrequency
+== VDENC_REF_SURFACE_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  Subopb
+  DW0   21..22  Subopa
+  DW0   23..26  Opcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 2  SurfaceId
+== VDENC_SRC_SURFACE_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  Subopb
+  DW0   21..22  Subopa
+  DW0   23..26  Opcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+== VDENC_WALKER_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  Subopb
+  DW0   21..22  Subopa
+  DW0   23..26  Opcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0.. 8  MbLcuStartYPosition
+  DW1   16..24  MbLcuStartXPosition
+  DW1   28..28  FirstSuperSlice
+  DW2    0.. 9  NextsliceMbStartYPosition
+  DW2   16..25  NextsliceMbLcuStartXPosition
+  DW3    0.. 2  Log2WeightDenomLuma
+  DW3    4.. 6  HevcLog2WeightDemonLuma
+  DW3    9..10  NumParEngine
+  DW3   16..16  TileRowStoreSelect
+  DW3   24..31  TileNumber
+  DW4    0..15  TileStartCtbY
+  DW4   16..31  TileStartCtbX
+  DW5    0..15  TileWidth
+  DW5   16..31  TileHeight
+  DW6    0.. 0  StreaminOffsetEnable
+  DW6    6..31  TileStreaminOffset
+  DW7    0.. 0  RowStoreOffsetEnable
+  DW7    6..31  TileRowstoreOffset
+  DW8    0.. 0  TileStreamoutOffsetEnable
+  DW8    6..31  TileStreamoutOffset
+  DW9    0.. 0  LcuStreamOutOffsetEnable
+  DW9    6..31  TileLcuStreamOutOffset
+  DW12  26..26  PaletteModeEnable
+  DW12  27..28  IbcControl
+  DW16  24..28  AdaptiveChannelThreshold
+== VDENC_CONTROL_STATE_CMD
+  DW0    0..11  DwordLength
+  DW0   16..22  MediaInstructionCommand
+  DW0   23..26  MediaInstructionOpcode
+  DW0   27..28  PipelineType
+  DW0   29..31  CommandType
+  DW1    1.. 1  VdencInitialization
+== VDENC_CMD1_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  Subopb
+  DW0   21..22  Subopa
+  DW0   23..26  Opcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+== VDENC_CMD2_CMD
+  DW0    0..11  DwordLength
+  DW0   16..20  Subopb
+  DW0   21..22  Subopa
+  DW0   23..26  Opcode
+  DW0   27..28  Pipeline
+  DW0   29..31  CommandType
+  DW1    0..15  FrameWidthInPixelsMinusOne
+  DW1   16..31  FrameHeightInPixelsMinusOne
+  DW2   20..21  PictureType
+  DW2   22..22  TemporalMvpEnableFlag
+  DW2   24..26  LongTermReferenceFlagsL0
+  DW2   27..27  LongTermReferenceFlagsL1
+  DW2   30..30  TransformSkip
+  DW3    0.. 7  PocNumberForRefid0InL0
+  DW3    8..15  PocNumberForRefid0InL1
+  DW3   16..23  PocNumberForRefid1InL0
+  DW3   24..31  PocNumberForRefid1InL1
+  DW4    0.. 7  PocNumberForRefid2InL0
+  DW4    8..15  PocNumberForRefid2InL1
+  DW5    8.. 8  StreaminRoiEnable
+  DW5   10..11  SubPelMode
+  DW5   24..27  NumRefIdxL0Minus1
+  DW5   28..31  NumRefIdxL1Minus1
+  DW7    4.. 4  SegmentationEnable
+  DW7    5.. 5  SegmentationMapTemporalPredictionEnable
+  DW7    7.. 7  TilingEnable
+  DW7    9.. 9  VdencStreamInEnable
+  DW7   16..16  PakOnlyMultiPassEnable
+  DW13   4.. 7  RoiQpAdjustmentForZone1Stage3
+  DW13   8..11  RoiQpAdjustmentForZone2Stage3
+  DW13  12..15  RoiQpAdjustmentForZone3Stage3
+  DW16   0.. 7  MinQp
+  DW16   8..15  MaxQp
+  DW17  20..20  TemporalMVEnableForIntegerSearch
+  DW21   0.. 8  IntraRefreshPos
+  DW21  16..23  IntraRefreshMBSizeMinusOne
+  DW21  24..24  IntraRefreshMode
+  DW21  28..31  QpAdjustmentForRollingI
+  DW24   0.. 7  QpForSeg0
+  DW24   8..15  QpForSeg1
+  DW24  16..23  QpForSeg2
+  DW24  24..31  QpForSeg3
+  DW25   0.. 7  QpForSeg4
+  DW25   8..15  QpForSeg5
+  DW25  16..23  QpForSeg6
+  DW25  24..31  QpForSeg7
+  DW26   0..15  RdQpLambda
+  DW26  16..24  SadQpLambda
+  DW26  25..25  Vp9DynamicSliceEnable
+  DW27   0.. 7  QpPrimeYDc
+  DW27   8..15  QpPrimeYAc
+  DW36   0.. 8  IntraRefreshBoundaryRef0
+  DW36  10..18  IntraRefreshBoundaryRef1
+  DW36  20..28  IntraRefreshBoundaryRef2
+  DW37  27..27  TileReplayEnable

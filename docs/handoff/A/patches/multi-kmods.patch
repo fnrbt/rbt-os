@@ -1,0 +1,63 @@
+--- a/harness/multi/multi.sh
++++ b/harness/multi/multi.sh
+@@ -46,18 +46,41 @@
+     echo "multi: build service setup failed; running unpinned" >&2
+ fi
+ 
++# Module files for modprobe name $1, dependencies first.  An "install" rule
++# in modprobe.d (e.g. alsa-base.conf for snd and snd-pcm) replaces the insmod
++# line in --show-depends: take the module that rule installs.
++kmod_files() {
++    local kind mp rest
++    while read -r kind mp rest; do
++        if [[ "$kind" = install ]]; then
++            mp=$(sed -n 's/.*--ignore-install \([^ ]*\).*/\1/p' <<<"$rest")
++            [[ -n "$mp" ]] && mp=$(modinfo -k "$KVER" -n "$mp" 2>/dev/null)
++            [[ -r "$mp" ]] && echo "$mp"
++        elif [[ "$kind" = insmod ]]; then
++            echo "$mp"
++        fi
++    done < <(modprobe --show-depends -S "$KVER" "$1" 2>/dev/null)
++}
++
+ MODE="${MODE:-linux}"
++LIST_KMODS=0
+ MACHINE="${MACHINE:-q35}"
+ DEVS=()
+ while (( $# )); do
+     case "$1" in
+         --mode) MODE=$2; shift 2 ;;
+         --machine) MACHINE=$2; shift 2 ;;
++        --list-kmods) LIST_KMODS=1; shift ;;   # print the module files for DEV... (modprobe names) and exit
+         -h|--help) sed -n '2,32p' "${BASH_SOURCE[0]}"; exit 0 ;;
+         -*) echo "multi: unknown option $1" >&2; exit 2 ;;
+         *) DEVS+=("$1"); shift ;;
+     esac
+ done
++if (( LIST_KMODS )); then
++    [[ -n "${KVER:-}" ]] || { KVER=7.0.0-48-generic; [[ -e /boot/vmlinuz-6.17.0-22-generic ]] && KVER=6.17.0-22-generic; }
++    for f in "${DEVS[@]}"; do kmod_files "$f"; done
++    exit 0
++fi
+ [[ ${#DEVS[@]} -eq 0 && -n "${DEVICES:-}" ]] && read -r -a DEVS <<<"$DEVICES"
+ case "$MODE" in linux|os|both) ;; *) echo "multi: --mode linux|os|both" >&2; exit 2 ;; esac
+ case "$MACHINE" in q35|pc) ;; *) echo "multi: --machine q35|pc" >&2; exit 2 ;; esac
+@@ -269,8 +292,7 @@
+     local ins=() mp base
+     for f in "${kmods[@]}"; do
+         [[ -n "$f" ]] || continue
+-        while read -r kind mp _; do
+-            [[ "$kind" = insmod ]] || continue
++        while read -r mp; do
+             base=$(basename "$mp"); [[ -n "${seen[$base]:-}" ]] && continue
+             seen[$base]=1; cp "$mp" "$W/mods/$base"; ins+=("$base")
+             while IFS= read -r fw; do
+@@ -279,7 +301,7 @@
+                 if [[ -r "/lib/firmware/$fw" ]]; then cp -L "/lib/firmware/$fw" "$W/lib/firmware/$fw"
+                 elif [[ -r "/lib/firmware/$fw.zst" ]]; then zstd -dqf -c "/lib/firmware/$fw.zst" >"$W/lib/firmware/$fw" 2>/dev/null; fi
+             done < <(modinfo -F firmware "$mp" 2>/dev/null)
+-        done < <(modprobe --show-depends -S "$KVER" "$f" 2>/dev/null)
++        done < <(kmod_files "$f")
+     done
+     {
+         echo '#!/bin/sh'

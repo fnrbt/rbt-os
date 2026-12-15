@@ -1,0 +1,84 @@
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/handoff/K/overlay/compiler/Lower.fs	2026-12-15 03:36:01.274854934 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/handoff/K/stage-followups/compiler/Lower.fs	2026-12-15 03:36:01.291641119 -0800
+@@ -305,6 +305,15 @@
+         | _ -> W32
+     else W32
+ 
++/// uint16/uint32/uint64 (byte is unsigned too): compares and >>> are unsigned
++let private isUnsignedIntType (ty: FSharpType) =
++    let ty = stripAbbr ty
++    ty.HasTypeDefinition &&
++    (match safeFullName ty.TypeDefinition with
++     | "System.Byte" | "System.UInt16" | "System.UInt32" | "System.UInt64"
++     | "byte" | "uint16" | "uint32" | "uint64" -> true
++     | _ -> false)
++
+ let private tryLowerOperator (gen: NameGen) (v: FSharpMemberOrFunctionOrValue) (args: Expr list) : Expr option =
+     let name = v.CompiledName
+     let retType = v.ReturnParameter.Type
+@@ -399,6 +408,10 @@
+     | ("ToInt" | "ToInt32"), [a] ->
+         if argIsFloat() then Some(Builtin("float_to_int", [a]))
+         else Some a  // int-to-int is identity (or truncation, but close enough)
++    | ("ToByte" | "ToUInt16" | "ToUInt32"), [a] when not (argIsFloat()) ->
++        // unsigned narrowing keeps the low bits, zero-extended (uint32 -1 = 0xFFFFFFFF)
++        let mask = match name with "ToByte" -> 0xFFL | "ToUInt16" -> 0xFFFFL | _ -> 0xFFFFFFFFL
++        Some(Op(IAnd W64, [a; Lit(LInt mask)]))
+     | ("ToInt16" | "ToUInt16" | "ToInt64" | "ToUInt32" | "ToUInt64" | "ToByte" | "ToSByte"), [a] ->
+         if argIsFloat() then Some(Builtin("float_to_int", [a]))
+         else Some a
+@@ -901,6 +914,8 @@
+         | _ -> None
+     | Some ty when isIntType ty ->
+         let w = widthOf ty
++        let cmp op = if isUnsignedIntType ty then ICmpU(w, op) else ICmp(w, op)
++        let shr = if isUnsignedIntType ty then IShrU w else IShr w
+         match name, loweredArgs with
+         | "op_Addition", [a; b] -> Some(Op(IAdd w, [a; b]))
+         | "op_Subtraction", [a; b] -> Some(Op(ISub w, [a; b]))
+@@ -912,17 +927,17 @@
+         | "op_BitwiseOr", [a; b] -> Some(Op(IOr w, [a; b]))
+         | "op_ExclusiveOr", [a; b] -> Some(Op(IXor w, [a; b]))
+         | "op_LeftShift", [a; b] -> Some(Op(IShl w, [a; b]))
+-        | "op_RightShift", [a; b] -> Some(Op(IShr w, [a; b]))
++        | "op_RightShift", [a; b] -> Some(Op(shr, [a; b]))
+         | "op_LogicalNot", [a] -> Some(Op(INot w, [a]))
+-        | "op_Equality", [a; b] -> Some(Op(ICmp(w, Eq), [a; b]))
+-        | "op_Inequality", [a; b] -> Some(Op(ICmp(w, Ne), [a; b]))
+-        | "op_LessThan", [a; b] -> Some(Op(ICmp(w, Lt), [a; b]))
+-        | "op_LessThanOrEqual", [a; b] -> Some(Op(ICmp(w, Le), [a; b]))
+-        | "op_GreaterThan", [a; b] -> Some(Op(ICmp(w, Gt), [a; b]))
+-        | "op_GreaterThanOrEqual", [a; b] -> Some(Op(ICmp(w, Ge), [a; b]))
++        | "op_Equality", [a; b] -> Some(Op(cmp Eq, [a; b]))
++        | "op_Inequality", [a; b] -> Some(Op(cmp Ne, [a; b]))
++        | "op_LessThan", [a; b] -> Some(Op(cmp Lt, [a; b]))
++        | "op_LessThanOrEqual", [a; b] -> Some(Op(cmp Le, [a; b]))
++        | "op_GreaterThan", [a; b] -> Some(Op(cmp Gt, [a; b]))
++        | "op_GreaterThanOrEqual", [a; b] -> Some(Op(cmp Ge, [a; b]))
+         | "Abs", [a] -> Some(If(Op(ICmp(w, Lt), [a; Lit(LInt 0L)]), Op(INeg w, [a]), a))
+-        | "Min", [a; b] -> Some(If(Op(ICmp(w, Lt), [a; b]), a, b))
+-        | "Max", [a; b] -> Some(If(Op(ICmp(w, Gt), [a; b]), a, b))
++        | "Min", [a; b] -> Some(If(Op(cmp Lt, [a; b]), a, b))
++        | "Max", [a; b] -> Some(If(Op(cmp Gt, [a; b]), a, b))
+         // Int-to-float conversions
+         | ("ToDouble" | "ToFloat" | "ToSingle" | "ToFloat32"), [a] ->
+             Some(Builtin("int_to_float", [a]))
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/handoff/K/overlay/compiler/CodeGen.fs	2026-12-15 03:36:01.276879503 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/handoff/K/stage-followups/compiler/CodeGen.fs	2026-12-15 03:36:01.291728655 -0800
+@@ -806,7 +806,7 @@
+             SA.Instr(setInstr Reg.RAX)
+             SA.Instr(movzxRegByte Reg.RAX Reg.RAX)
+         ]
+-    | _ -> SA.Instr(X64.int3())
++    | _ -> failwithf "CodeGen: no emitter for %A with %d operand(s)" op args.Length
+ 
+ // ============================================================================
+ // Bump allocation helper
+@@ -1285,6 +1285,7 @@
+                         SA.Instr(callReg Reg.RAX)
+                     ]
+             | _ ->
++                eprintfn "warning: %s calls unknown function '%s': compiled as a trap (int3)" ctx.FuncName funcName
+                 SA.seqList [SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX); SA.Instr(X64.int3())]
+         // Reload R12 after call
+         let reloadR12 = SA.Instr(movRegMemDisp32 arch.RegAlloc arch.RegCtx Ctx.CtxOff.AllocPtr)

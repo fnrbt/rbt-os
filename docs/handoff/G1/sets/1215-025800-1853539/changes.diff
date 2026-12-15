@@ -1,0 +1,931 @@
+--- a/fakegpu/Core/Aux.fs
++++ b/fakegpu/Core/Aux.fs
+@@ -15,7 +15,10 @@
+     (a >= 0x100 && a <= 0x1FF) || a = DP_SET_POWER || (a >= 0x700 && a <= 0x7FF && a <> DP_EDP_DPCD_REV)
+ 
+ let private dpcdByte (g: Gpu) (k: DpSink) (a: int) =
+-    match (match Dsc.capByte k a with Some v -> Some v | None -> Link.capByte k a) with
++    if Mst.isSideband a then Mst.sidebandRead k a else
++    match (match Mst.dpcdRead k a with
++           | Some v -> Some v
++           | None -> match Dsc.capByte k a with Some v -> Some v | None -> Link.capByte k a) with
+     | Some v -> v
+     | None ->
+     match a with
+@@ -40,6 +43,8 @@
+     | _ -> 0uy
+ 
+ let private dpcdWrite (g: Gpu) (k: DpSink) (address: int) (payload: byte[]) =
++  if Mst.isSideband address then Mst.sidebandWrite g k address payload
++  else
+     for i in 0 .. payload.Length - 1 do
+         let a = address + i
+         if a = 0x201 || a = 0x2003 then k.Link.DevIrq <- k.Link.DevIrq &&& ~~~payload.[i]    // W1C
+@@ -49,6 +54,10 @@
+         elif a < k.Dpcd.Length && writable a then
+             k.Dpcd.[a] <- payload.[i]
+             Link.onDpcdWrite g k a payload.[i]
++    if not k.IsEdp then
++        Mst.dpcdWrite g k address payload
++        if address <= 0x2003 && address + payload.Length > 0x2003 || address <= 0x201 && address + payload.Length > 0x201 then
++            Mst.onIrqAck g k
+ 
+ let private i2cWrite (k: DpSink) (address: int) (payload: byte[]) =
+     if address = 0x30 && payload.Length > 0 then k.EdidSegment <- int payload.[0]
+--- a/fakegpu/Core/Control.fs
++++ b/fakegpu/Core/Control.fs
+@@ -13,6 +13,8 @@
+ ///   link-loss                    sink drops lock, LINK_STATUS_UPDATED, IRQ_HPD
+ ///   knobs k=v ...                sink/cable knobs (see LinkTypes.fs)
+ ///   status                       log the sink state
++///   mst-unplug N                 MST dock: monitor out of downstream port N (CSN up request)
++///   mst-plug N [MODE]            MST dock: monitor into port N (MODE, else the last one there)
+ ///   # NOTE                       a marker: only acknowledged (harnesses use
+ ///                                it to tag the model log with guest steps)
+ /// A trailing "sink=edp" targets the eDP panel (knobs/status/link-loss only).
+@@ -115,6 +117,23 @@
+             if data.Length < 128 || data.Length % 128 <> 0 then failwith "EDID must be a multiple of 128 bytes"
+             k.Spec <- { k.Spec with Edid = data; Name = "file:" + Path.GetFileName path }
+             okr $"edid from {path} ({data.Length} bytes, no pulse)"
++        | [ "mst-unplug"; n ], Some k when Mst.isMst k ->
++            Mst.setPort g k (int n) None |> ignore
++            okr $"port {n} unplugged"
++        | "mst-plug" :: n :: rest, Some k when Mst.isMst k ->
++            let b = Mst.branchOf k
++            let spec =
++                match rest with
++                | [ m ] -> Edid.external ("dp:" + m)
++                | [] ->
++                    match b.Ports |> Array.tryFind (fun p -> p.Num = int n) with
++                    | Some p when p.Last.IsSome -> p.Last.Value
++                    | Some _ -> failwith ("port " + n + " never had a monitor: give a MODE")
++                    | None -> failwith ("no port " + n)
++                | _ -> failwith "usage: mst-plug N [MODE]"
++            Mst.setPort g k (int n) (Some spec) |> ignore
++            okr $"port {n} plugged {spec.Name}"
++        | ("mst-plug" | "mst-unplug") :: _, Some _ -> errr "no MST dock on the port (--ext-sink mst:...)"
+         | "irq-hpd" :: rest, Some k ->
+             if k.Spec.Kind = "hdmi" then failwith "IRQ_HPD is a DisplayPort signal"
+             for r in rest do
+--- a/fakegpu/Core/Edid.fs
++++ b/fakegpu/Core/Edid.fs
+@@ -244,12 +244,24 @@
+     Array.append b c
+ 
+ /// External sink for --ext-sink KIND:MODE, KIND = dp (default) or hdmi.
+-let external (spec: string) : SinkSpec =
++let rec external (spec: string) : SinkSpec =
+     let kind, mode =
+         match spec.IndexOf ':' with
+         | -1 -> "dp", spec
+         | i -> spec.Substring(0, i).ToLowerInvariant(), spec.Substring(i + 1)
+-    if kind <> "dp" && kind <> "hdmi" then failwith ("--ext-sink " + spec + ": kind must be dp or hdmi")
++    if kind = "mst" then
++        // An MST dock: MODE+MODE+... per downstream port ("-" = nothing
++        // plugged in); the receiver itself is a DP 1.2 HBR2 x4 branch.
++        let ports = mode.Split('+') |> Array.map (fun m -> m.Trim())
++        if ports.Length = 0 || ports.Length > 15 then failwith ("--ext-sink " + spec + ": 1..15 ports")
++        let first =
++            match ports |> Array.tryFind (fun m -> m <> "-" && m <> "") with
++            | Some m -> external ("dp:" + m)
++            | None -> external "dp:1920x1080"
++        for m in ports do if m <> "-" && m <> "" then external ("dp:" + m) |> ignore     // validate
++        { first with Name = String.Join("+", ports); Kind = "mst"; MaxLinkRate = 0x14uy; MaxLanes = 4 }
++    else
++    if kind <> "dp" && kind <> "hdmi" then failwith ("--ext-sink " + spec + ": kind must be dp, hdmi or mst")
+     let key = parseName mode
+     match monitorPresets |> List.tryFind (fun (n, _) -> n = key) with
+     | _ when key = "3840x2160" ->
+--- a/fakegpu/Core/FakeGpu.Core.fsproj
++++ b/fakegpu/Core/FakeGpu.Core.fsproj
+@@ -51,6 +51,7 @@
+     <Compile Include="Hdcp.fs" />
+     <Compile Include="Audio.fs" />
+     <Compile Include="Dsc.fs" />
++    <Compile Include="Mst.fs" />
+     <Compile Include="Aux.fs" />
+     <Compile Include="Hdmi.fs" />
+     <Compile Include="Crc.fs" />
+--- a/fakegpu/Core/Hpd.fs
++++ b/fakegpu/Core/Hpd.fs
+@@ -110,11 +110,17 @@
+         later g 2_000_000L (fun () -> latch g pin true)
+     | None -> k.Connected <- true
+ 
+-/// DP IRQ_HPD: a 1 ms low pulse on a connected sink.
++/// DP IRQ_HPD.  On a real HPD wire (native DDI, legacy Type-C) it is a
++/// 0.5-1 ms low pulse, so live status reads low meanwhile (i915 polls up to
++/// 4 ms to ride it out).  A DP-alt / TBT Type-C port has no HPD wire: the
++/// USB-PD DP Status/Attention VDM carries HPD_State and IRQ_HPD as separate
++/// fields and the IOM raises the short-pulse interrupt with the live state
++/// left high (i915 intel_tc_port_handles_hpd_glitches: single live read).
+ let irqHpd (g: Gpu) (k: DpSink) =
+     match extPin g with
+     | Some pin when k.Connected ->
+-        setLive g pin false
++        let viaIom = g.ExtTc > 0 && g.Opts.TcMode <> "legacy"
++        if not viaIom then setLive g pin false
+         later g 1_000_000L (fun () ->
+             if k.Connected then
+                 setLive g pin true
+--- a/fakegpu/Core/IntelModel.fs
++++ b/fakegpu/Core/IntelModel.fs
+@@ -180,8 +180,8 @@
+                 let due = g.CurNs + max 1L (int64 (g.Pipes.[p].FrameNs / 4.0))
+                 g.Deferred.Add((due, fun () -> FrameDump.dump g p pl false))
+         g.ReadReg <- Mmio.regRead g
+-        g.OnVblank <- fun p -> Hdmi.onVblank g p; Dsc.onVblank g p; Crc.onVblank g p
+-        Hpd.onUnplug <- Hdcp.resetSink
++        g.OnVblank <- fun p -> Hdmi.onVblank g p; Dsc.onVblank g p; Mst.onVblank g p; Crc.onVblank g p
++        Hpd.onUnplug <- fun k -> Hdcp.resetSink k; Mst.reset k
+         g.VblankWanted <- Crc.wanted g
+         initConfig ()
+         // Sink / cable knobs and the initial cable state (Link.fs, Hpd.fs).
+--- a/fakegpu/Core/Link.fs
++++ b/fakegpu/Core/Link.fs
+@@ -41,8 +41,13 @@
+     | 0u -> 1 | 1u -> 2 | 3u -> 4 | 4u -> 3 | _ -> 0
+ 
+ /// The transcoder driving `port` (TRANS_DDI_FUNC_CTL port select, TGL: port+1).
++/// MST: several transcoders select the port; the primary one (whose DP_TP_CTL
++/// is enabled) runs the link.
+ let transcoderOf (g: Gpu) (port: int) =
+-    [ 0..3 ] |> List.tryFind (fun t -> (g.U32(I915_TRANS_DDI_FUNC_CTL t) >>> 27) &&& 0xFu = uint32 (port + 1))
++    let on = [ 0..3 ] |> List.filter (fun t -> (g.U32(I915_TRANS_DDI_FUNC_CTL t) >>> 27) &&& 0xFu = uint32 (port + 1))
++    match on |> List.tryFind (fun t -> g.U32(0x60540 + 0x1000 * t) &&& (1u <<< 31) <> 0u) with
++    | Some t -> Some t
++    | None -> List.tryHead on
+ 
+ /// DP_TP_CTL (TGL+: per transcoder).
+ let dpTpCtl (t: int) = 0x60540 + 0x1000 * t
+--- a/fakegpu/Core/Mmio.fs
++++ b/fakegpu/Core/Mmio.fs
+@@ -30,6 +30,8 @@
+     elif opts.I915AckForcewake && transconf.ContainsKey reg then Engine.transconfWrite g reg transconf.[reg] v
+     elif opts.I915AckForcewake && PowerMgmt.write g reg old v then ()
+     elif opts.I915AckForcewake && Gt.write g reg v then ()
++    elif opts.I915AckForcewake && Mst.isFuncCtl reg then Mst.funcCtlWrite g reg old v
++    elif opts.I915AckForcewake && Mst.isDpTpStatus reg then Mst.dpTpStatusWrite g reg v
+     elif opts.I915AckForcewake && Display.write g reg v then ()
+     elif opts.I915ScanoutSniff && Planes.isPlaneReg reg then Planes.write g reg v
+     elif opts.I915ScanoutSniff && (Engine.dsbOf reg).IsSome then Engine.dsbWrite g reg old v
+--- a/fakegpu/Core/Mst.fs
++++ b/fakegpu/Core/Mst.fs
+@@ -0,0 +1,578 @@
++/// DisplayPort 1.2 Multi-Stream Transport: an MST branch device (a USB-C /
++/// Thunderbolt dock or an MST hub) on the external DP port, with up to 15
++/// downstream DP ports, each with an SST monitor or nothing plugged in.
++///
++///   --ext-sink mst:2560x1440+1920x1080+-     three ports, the third empty
++///
++/// Branch (DPCD of the upstream port): MSTM_CAP, a downstream-port block
++/// with HPD, SINK_COUNT = monitors connected, GUID, and the sideband message
++/// channel (DP 1.2 section 2.11): DOWN_REQ 0x1000 (source writes request
++/// chunks), DOWN_REP 0x1400 (replies, DEVICE_SERVICE_IRQ_VECTOR_ESI0
++/// DOWN_REP_MSG_RDY + IRQ_HPD), UP_REQ 0x1600 (CONNECTION_STATUS_NOTIFY on a
++/// downstream plug/unplug, UP_REQ_MSG_RDY), UP_REP 0x1200.  Chunks carry the
++/// 4-bit header CRC and 8-bit body CRC drm checks; replies longer than one
++/// 48-byte chunk go out one chunk per DOWN_REP_MSG_RDY.  Requests handled:
++/// LINK_ADDRESS, ENUM_PATH_RESOURCES, ALLOCATE_PAYLOAD, QUERY_PAYLOAD,
++/// CLEAR_PAYLOAD_ID_TABLE, REMOTE_DPCD_READ/WRITE, REMOTE_I2C_READ/WRITE
++/// (EDID of the monitor on that port), POWER_UP/DOWN_PHY; others are NAKed.
++///
++/// Payload: the VC payload ID table (DPCD 0x1C0-0x1C2 -> 0x2C0 status,
++/// 0x2C1.. slots), ACT_HANDLED once the source sends ACT.  Source side
++/// (TGL+): TRANS_DDI_FUNC_CTL DP_MST mode, MST_TRANSPORT_SELECT (the primary
++/// transcoder whose DP_TP_CTL runs the link), VC_PAYLOAD_ALLOC toggles send
++/// ACT -> DP_TP_STATUS ACT_SENT (W1C); the stream's time slots are the
++/// TU size in TRANS_DATA_M1.
++///
++/// Each frame the branch judges every stream: the source's slots must match
++/// a VC payload allocated to a connected port, the bandwidth must fit, and
++/// the mode must be one the monitor on that port offers.  Held for three
++/// frames, a problem is HWLINT dp_mst_stream (that monitor shows nothing).
++module FakeGpu.Mst
++
++open System
++open System.Collections.Generic
++open System.Runtime.CompilerServices
++open FakeGpu.Regs
++
++let DOWN_REQ = 0x1000
++let UP_REP = 0x1200
++let DOWN_REP = 0x1400
++let UP_REQ = 0x1600
++let private DOWN_REP_MSG_RDY = 0x10uy
++let private UP_REQ_MSG_RDY = 0x20uy
++let private ACT_SENT = 1u <<< 24
++let private VC_PAYLOAD_ALLOC = 1u <<< 8
++let private CHUNK = 48
++
++// ------------------------------------------------------------ CRCs ----
++
++/// drm_dp_msg_header_crc4 (polynomial x^4 + x + 1).
++let crc4 (data: byte[]) (nibbles: int) =
++    let mutable rem = 0
++    for bit in 0 .. nibbles * 4 - 1 do
++        rem <- (rem <<< 1) ||| ((int data.[bit / 8] >>> (7 - bit % 8)) &&& 1)
++        if rem &&& 0x10 <> 0 then rem <- rem ^^^ 0x13
++    for _ in 1 .. 4 do
++        rem <- rem <<< 1
++        if rem &&& 0x10 <> 0 then rem <- rem ^^^ 0x13
++    byte (rem &&& 0xF)
++
++/// drm_dp_msg_data_crc4 (an 8-bit CRC, polynomial 0xD5).
++let crc8 (data: byte[]) (off: int) (n: int) =
++    let mutable rem = 0
++    for bit in 0 .. n * 8 - 1 do
++        rem <- (rem <<< 1) ||| ((int data.[off + bit / 8] >>> (7 - bit % 8)) &&& 1)
++        if rem &&& 0x100 <> 0 then rem <- rem ^^^ 0xD5
++    for _ in 1 .. 8 do
++        rem <- rem <<< 1
++        if rem &&& 0x100 <> 0 then rem <- rem ^^^ 0xD5
++    byte (rem &&& 0xFF)
++
++/// One sideband chunk: header (LCT 1, no RAD) + body + body CRC.
++let chunk (broadcast: bool) (pathMsg: bool) (somt: bool) (eomt: bool) (seqno: int) (body: byte[]) =
++    let h = [| 0x10uy                                                          // LCT 1, LCR 0
++               (if broadcast then 0x80uy else 0uy) ||| (if pathMsg then 0x40uy else 0uy) ||| byte ((body.Length + 1) &&& 0x3F)
++               (if somt then 0x80uy else 0uy) ||| (if eomt then 0x40uy else 0uy) ||| byte ((seqno &&& 1) <<< 4) |]
++    h.[2] <- h.[2] ||| crc4 h 5
++    Array.concat [ h; body; [| crc8 body 0 body.Length |] ]
++
++/// A whole message as chunks of at most 48 bytes (3 header + 44 body + CRC).
++let chunks (broadcast: bool) (pathMsg: bool) (seqno: int) (msg: byte[]) =
++    let space = CHUNK - 3 - 1
++    let n = max 1 ((msg.Length + space - 1) / space)
++    [ for i in 0 .. n - 1 ->
++        let part = msg.[i * space .. min msg.Length ((i + 1) * space) - 1]
++        chunk broadcast pathMsg (i = 0) (i = n - 1) seqno part ]
++
++// ------------------------------------------------------------ state ----
++
++/// A downstream port of the branch: an SST monitor or nothing.
++type Port(num: int, spec: Edid.SinkSpec option) =
++    member _.Num = num
++    member val Spec = spec with get, set
++    /// The monitor last seen on the port (mst-plug without a mode puts it back).
++    member val Last = spec with get, set
++    member this.Connected = this.Spec.IsSome
++    member val Dpcd : byte[] = Array.zeroCreate 0x800
++    member val Segment = 0 with get, set
++    member val Offset = 0 with get, set
++    member val PhyUp = true with get, set
++
++type Branch(name: string, ports: Port[]) =
++    member _.Name = name
++    member _.Ports = ports
++    member val ReqBuf : byte[] = Array.zeroCreate 512
++    member val ReqLen = 0 with get, set
++    member val ReqMsg = ResizeArray<byte>()
++    member val RepQueue = Queue<byte[]>()
++    member val RepCur : byte[] = [||] with get, set
++    member val UpQueue = Queue<byte[]>()
++    member val UpCur : byte[] = [||] with get, set
++    member val UpSeq = 0 with get, set
++    /// ALLOCATE_PAYLOAD: VCPI -> (port, PBN).
++    member val Allocs = Dictionary<int, int * int>()
++    /// VC payload ID table: time slot (1..63) -> VCPI.
++    member val Slots : byte[] = Array.zeroCreate 64
++    member val TableStatus = 0uy with get, set
++    /// Transcoders streaming (VC_PAYLOAD_ALLOC set), in the order they started.
++    member val Streams = ResizeArray<int>()
++    member val Bad = Dictionary<int, int>()
++    member val LastState = Dictionary<int, string>()
++
++let Guid = [| 0x46uy; 0x53uy; 0x43uy; 0x2Duy; 0x4Duy; 0x53uy; 0x54uy; 0x2Duy
++              0x48uy; 0x55uy; 0x42uy; 0x00uy; 0x12uy; 0x34uy; 0x56uy; 0x78uy |]
++
++let isMst (k: DpSink) = k.Spec.Kind = "mst"
++
++let private branches = ConditionalWeakTable<DpSink, Branch>()
++
++let private build (k: DpSink) =
++    let ports =
++        k.Spec.Name.Split('+')
++        |> Array.mapi (fun i m ->
++            let m = m.Trim()
++            Port(i + 1, (if m = "-" || m = "" then None else Some(Edid.external ("dp:" + m)))))
++    Branch(k.Spec.Name, ports)
++
++/// The branch behind an MST sink (rebuilt when the dock is swapped).
++let branchOf (k: DpSink) =
++    match branches.TryGetValue k with
++    | true, b when b.Name = k.Spec.Name -> b
++    | _ ->
++        let b = build k
++        branches.AddOrUpdate(k, b)
++        b
++
++let private log (g: Gpu) (msg: string) = g.Log("[vfio-fakegpu] i915 mst: " + msg)
++
++let connectedCount (b: Branch) = b.Ports |> Array.filter (fun p -> p.Connected) |> Array.length
++
++/// Link bandwidth in PBN (54/64 MBps units) of the upstream link: trained
++/// rate/lanes, else the receiver's maximum (8b/10b: rate * lanes * 32).
++let private linkPbn (k: DpSink) =
++    let rate = if k.Dpcd.[0x100] <> 0uy then int k.Dpcd.[0x100] else int (Link.maxRate k)
++    let lanes = match int (k.Dpcd.[0x101] &&& 0x1Fuy) with 0 -> Link.maxLanes k | n -> n
++    rate * lanes * 32
++
++let private allocated (b: Branch) (exceptVcpi: int) =
++    b.Allocs |> Seq.sumBy (fun kv -> if kv.Key = exceptVcpi then 0 else snd kv.Value)
++
++// ------------------------------------------------ downstream monitors ----
++
++/// DPCD of the SST monitor on a port (DP 1.2, HBR2 x4).
++let private portDpcd (p: Port) (a: int) =
++    match a with
++    | 0x000 -> 0x12uy
++    | 0x001 -> 0x14uy
++    | 0x002 -> 0x84uy
++    | 0x003 -> 0x01uy
++    | 0x200 -> 0x01uy
++    | 0x600 -> if p.Dpcd.[0x600] = 0uy then 1uy else p.Dpcd.[0x600]
++    | a when a < p.Dpcd.Length && ((a >= 0x100 && a <= 0x1FF) || a = 0x600) -> p.Dpcd.[a]
++    | _ -> 0uy
++
++let private i2cWrite (p: Port) (dev: int) (bytes: byte[]) =
++    if dev = 0x30 && bytes.Length > 0 then p.Segment <- int bytes.[0]
++    elif dev = 0x50 && bytes.Length > 0 then p.Offset <- int bytes.[bytes.Length - 1]
++
++let private i2cRead (p: Port) (dev: int) (n: int) =
++    match p.Spec with
++    | Some s when dev = 0x50 ->
++        let e = s.Edid
++        let start = p.Segment * 256 + p.Offset
++        let data = Array.init n (fun i -> e.[(start + i) % e.Length])
++        p.Offset <- (p.Offset + n) &&& 0xFF
++        Some data
++    | _ -> None
++
++// ------------------------------------------------------------ requests ----
++
++let private nak (reqType: int) (reason: byte) =
++    Array.concat [ [| 0x80uy ||| byte reqType |]; Guid; [| reason; 0uy |] ]
++
++let private NAK_BAD_PARAM = 4uy
++let private NAK_ALLOCATE_FAIL = 10uy
++let private NAK_I2C_NAK = 9uy
++
++let private portOf (b: Branch) (n: int) = b.Ports |> Array.tryFind (fun p -> p.Num = n)
++
++let private linkAddress (b: Branch) =
++    let out = ResizeArray<byte>()
++    out.Add 0x01uy
++    out.AddRange Guid
++    out.Add(byte (b.Ports.Length + 1))
++    // input port 0: upstream, a source; message capable, DP plug status
++    out.Add(0x80uy ||| (1uy <<< 4))
++    out.Add 0xC0uy
++    for p in b.Ports do
++        let peer = if p.Connected then 3uy else 0uy                    // SST sink / none
++        out.Add((peer <<< 4) ||| byte (p.Num &&& 0xF))
++        out.Add(if p.Connected then 0x40uy else 0uy)                    // ddps
++        out.Add(if p.Connected then 0x12uy else 0uy)                    // dpcd revision
++        out.AddRange(Array.zeroCreate<byte> 16)                         // peer GUID (SST sink: none)
++        out.Add(if p.Connected then 0x11uy else 0uy)                    // 1 SDP stream, 1 sink
++    out.ToArray()
++
++let private handle (g: Gpu) (k: DpSink) (b: Branch) (lct: int) (msg: byte[]) : byte[] =
++    let t = int msg.[0] &&& 0x7F
++    let arg i = if i < msg.Length then int msg.[i] else 0
++    let port () = portOf b (arg 1 >>> 4)
++    if lct <> 1 then nak t NAK_BAD_PARAM
++    else
++    match t with
++    | 0x01 -> linkAddress b
++    | 0x10 ->                                                           // ENUM_PATH_RESOURCES
++        match port () with
++        | Some p ->
++            let full = if p.Connected then min (linkPbn k) (0x14 * 4 * 32) else 0
++            let avail = max 0 (full - allocated b -1)
++            [| 0x10uy; byte (p.Num <<< 4); byte (full >>> 8); byte full; byte (avail >>> 8); byte avail |]
++        | None -> nak t NAK_BAD_PARAM
++    | 0x11 ->                                                           // ALLOCATE_PAYLOAD
++        let vcpi = arg 2 &&& 0x7F
++        let pbn = (arg 3 <<< 8) ||| arg 4
++        match port () with
++        | Some p when pbn = 0 ->
++            b.Allocs.Remove vcpi |> ignore
++            [| 0x11uy; byte (p.Num <<< 4); byte vcpi; 0uy; 0uy |]
++        | Some p when p.Connected && vcpi >= 1 && pbn <= linkPbn k - allocated b vcpi ->
++            b.Allocs.[vcpi] <- (p.Num, pbn)
++            [| 0x11uy; byte (p.Num <<< 4); byte vcpi; byte (pbn >>> 8); byte pbn |]
++        | Some p when p.Connected ->
++            log g $"ALLOCATE_PAYLOAD port {p.Num} vcpi {vcpi} pbn {pbn} refused: link has {linkPbn k - allocated b vcpi} PBN left"
++            nak t NAK_ALLOCATE_FAIL
++        | _ -> nak t NAK_BAD_PARAM
++    | 0x12 ->                                                           // QUERY_PAYLOAD
++        let vcpi = arg 2 &&& 0x7F
++        match port (), b.Allocs.TryGetValue vcpi with
++        | Some p, (true, (_, pbn)) -> [| 0x12uy; byte (p.Num <<< 4); byte (pbn >>> 8); byte pbn |]
++        | Some p, _ -> [| 0x12uy; byte (p.Num <<< 4); 0uy; 0uy |]
++        | _ -> nak t NAK_BAD_PARAM
++    | 0x14 ->                                                           // CLEAR_PAYLOAD_ID_TABLE
++        b.Allocs.Clear()
++        [| 0x14uy |]
++    | 0x20 ->                                                           // REMOTE_DPCD_READ
++        match port () with
++        | Some p when p.Connected ->
++            let a = ((arg 1 &&& 0xF) <<< 16) ||| (arg 2 <<< 8) ||| arg 3
++            let n = arg 4
++            Array.append [| 0x20uy; byte p.Num; byte n |] (Array.init n (fun i -> portDpcd p (a + i)))
++        | _ -> nak t NAK_BAD_PARAM
++    | 0x21 ->                                                           // REMOTE_DPCD_WRITE
++        match port () with
++        | Some p when p.Connected ->
++            let a = ((arg 1 &&& 0xF) <<< 16) ||| (arg 2 <<< 8) ||| arg 3
++            let n = arg 4
++            for i in 0 .. n - 1 do
++                let x = a + i
++                if x < p.Dpcd.Length && 5 + i < msg.Length then p.Dpcd.[x] <- msg.[5 + i]
++            [| 0x21uy; byte p.Num |]
++        | _ -> nak t NAK_BAD_PARAM
++    | 0x22 ->                                                           // REMOTE_I2C_READ
++        match port () with
++        | Some p when p.Connected ->
++            let ntx = arg 1 &&& 3
++            let mutable i = 2
++            for _ in 1 .. ntx do
++                let dev = arg i &&& 0x7F
++                let n = arg (i + 1)
++                let bytes = if i + 2 + n <= msg.Length then msg.[i + 2 .. i + 1 + n] else [||]
++                i2cWrite p dev bytes
++                i <- i + 2 + n + 1
++            let dev = arg i &&& 0x7F
++            let n = arg (i + 1)
++            match i2cRead p dev n with
++            | Some data -> Array.append [| 0x22uy; byte p.Num; byte n |] data
++            | None -> nak t NAK_I2C_NAK
++        | _ -> nak t NAK_BAD_PARAM
++    | 0x23 ->                                                           // REMOTE_I2C_WRITE
++        match port () with
++        | Some p when p.Connected ->
++            let dev = arg 2 &&& 0x7F
++            let n = arg 3
++            if dev = 0x30 || dev = 0x50 then
++                i2cWrite p dev (if 4 + n <= msg.Length then msg.[4 .. 3 + n] else [||])
++                [| 0x23uy; byte p.Num |]
++            else nak t NAK_I2C_NAK
++        | _ -> nak t NAK_BAD_PARAM
++    | 0x24 | 0x25 ->                                                    // POWER_UP_PHY / POWER_DOWN_PHY
++        match port () with
++        | Some p ->
++            p.PhyUp <- (t = 0x24)
++            [| byte t; byte (p.Num <<< 4) |]
++        | None -> nak t NAK_BAD_PARAM
++    | _ -> nak t NAK_BAD_PARAM
++
++/// Put the next queued reply chunk in DOWN_REP, if the last one was taken.
++let private presentReply (g: Gpu) (k: DpSink) (b: Branch) =
++    if k.Link.DevIrq &&& DOWN_REP_MSG_RDY = 0uy && b.RepQueue.Count > 0 then
++        b.RepCur <- b.RepQueue.Dequeue()
++        k.Link.DevIrq <- k.Link.DevIrq ||| DOWN_REP_MSG_RDY
++        Hpd.irqHpd g k
++
++let private presentUp (g: Gpu) (k: DpSink) (b: Branch) =
++    if k.Link.DevIrq &&& UP_REQ_MSG_RDY = 0uy && b.UpQueue.Count > 0 then
++        b.UpCur <- b.UpQueue.Dequeue()
++        k.Link.DevIrq <- k.Link.DevIrq ||| UP_REQ_MSG_RDY
++        Hpd.irqHpd g k
++
++/// The source wrote DEVICE_SERVICE_IRQ_VECTOR(_ESI0) (W1C already applied).
++let onIrqAck (g: Gpu) (k: DpSink) =
++    if isMst k then
++        let b = branchOf k
++        presentReply g k b
++        presentUp g k b
++
++let private reqName t =
++    match t with
++    | 0x01 -> "LINK_ADDRESS" | 0x10 -> "ENUM_PATH_RESOURCES" | 0x11 -> "ALLOCATE_PAYLOAD"
++    | 0x12 -> "QUERY_PAYLOAD" | 0x14 -> "CLEAR_PAYLOAD_ID_TABLE" | 0x20 -> "REMOTE_DPCD_READ"
++    | 0x21 -> "REMOTE_DPCD_WRITE" | 0x22 -> "REMOTE_I2C_READ" | 0x23 -> "REMOTE_I2C_WRITE"
++    | 0x24 -> "POWER_UP_PHY" | 0x25 -> "POWER_DOWN_PHY" | 0x38 -> "QUERY_STREAM_ENC_STATUS"
++    | t -> "0x" + t.ToString("x2")
++
++/// A complete chunk sits in ReqBuf[0 .. len-1]: check, collect, answer.
++let private takeChunk (g: Gpu) (k: DpSink) (b: Branch) =
++    let buf = b.ReqBuf
++    if b.ReqLen >= 3 && buf.[0] <> 0uy then
++        let lct = int buf.[0] >>> 4
++        let hl = 3 + lct / 2
++        if b.ReqLen >= hl then
++            let msgLen = int buf.[hl - 2] &&& 0x3F
++            if b.ReqLen >= hl + msgLen then
++                b.ReqLen <- 0
++                if crc4 buf (hl * 2 - 1) <> (buf.[hl - 1] &&& 0xFuy) then
++                    log g "sideband request header CRC mismatch: ignored"
++                elif msgLen < 1 || crc8 buf hl (msgLen - 1) <> buf.[hl + msgLen - 1] then
++                    log g "sideband request body CRC mismatch: ignored"
++                else
++                    let somt = buf.[hl - 1] &&& 0x80uy <> 0uy
++                    let eomt = buf.[hl - 1] &&& 0x40uy <> 0uy
++                    let seqno = (int buf.[hl - 1] >>> 4) &&& 1
++                    let pathMsg = buf.[hl - 2] &&& 0x40uy <> 0uy
++                    if somt then b.ReqMsg.Clear()
++                    b.ReqMsg.AddRange(buf.[hl .. hl + msgLen - 2])
++                    if eomt && b.ReqMsg.Count > 0 then
++                        let msg = b.ReqMsg.ToArray()
++                        b.ReqMsg.Clear()
++                        let rep = handle g k b lct msg
++                        let t = int msg.[0] &&& 0x7F
++                        let hex = msg |> Array.map (fun x -> x.ToString("x2")) |> String.concat " "
++                        if rep.[0] &&& 0x80uy <> 0uy then log g $"{reqName t} -> NAK reason {rep.[17]} (request {hex})"
++                        elif g.Opts.HwLint then
++                            log g $"{reqName t} seq {seqno} -> ack {rep.Length} bytes (queued {b.RepQueue.Count} chunks, rdy={k.Link.DevIrq &&& DOWN_REP_MSG_RDY <> 0uy})"
++                        for c in chunks false pathMsg seqno rep do b.RepQueue.Enqueue c
++                        presentReply g k b
++
++let isSideband (a: int) = a >= DOWN_REQ && a < 0x1800
++
++/// Source writes into the sideband area (DOWN_REQ chunks, UP_REP replies).
++let sidebandWrite (g: Gpu) (k: DpSink) (address: int) (payload: byte[]) =
++    if isMst k then
++        let b = branchOf k
++        if address >= DOWN_REQ && address < UP_REP then
++            let off = address - DOWN_REQ
++            if off = 0 then b.ReqLen <- 0
++            for i in 0 .. payload.Length - 1 do
++                if off + i < b.ReqBuf.Length then b.ReqBuf.[off + i] <- payload.[i]
++            b.ReqLen <- max b.ReqLen (off + payload.Length)
++            takeChunk g k b
++
++let sidebandRead (k: DpSink) (a: int) =
++    if not (isMst k) then 0uy
++    else
++        let b = branchOf k
++        let at (buf: byte[]) i = if i < buf.Length then buf.[i] else 0uy
++        if a >= DOWN_REP && a < UP_REQ then at b.RepCur (a - DOWN_REP)
++        elif a >= UP_REQ && a < 0x1800 then at b.UpCur (a - UP_REQ)
++        else 0uy
++
++// ------------------------------------------------------------ DPCD ----
++
++/// Branch DPCD bytes that differ from a plain SST receiver (None: not ours).
++let dpcdRead (k: DpSink) (a: int) : byte option =
++    if not (isMst k) then None
++    else
++        let b = branchOf k
++        match a with
++        | 0x005 -> Some 0x01uy                                        // DFP present, DP
++        | 0x007 -> Some(byte (min 15 b.Ports.Length))                  // DFP count
++        | a when a >= 0x080 && a < 0x080 + min 4 b.Ports.Length -> Some 0x08uy   // DP, HPD aware
++        | 0x021 -> Some 0x01uy                                        // MSTM_CAP: MST
++        | a when a >= 0x030 && a < 0x040 -> Some Guid.[a - 0x030]
++        | 0x200 | 0x2002 -> Some(byte (connectedCount b))              // SINK_COUNT (_ESI)
++        | 0x2C0 -> Some b.TableStatus
++        | a when a > 0x2C0 && a < 0x300 -> Some b.Slots.[a - 0x2C0]
++        | _ -> None
++
++/// DPCD writes the branch reacts to (after the DPCD shadow was updated).
++let dpcdWrite (g: Gpu) (k: DpSink) (address: int) (payload: byte[]) =
++    if isMst k then
++        let b = branchOf k
++        let last = address + payload.Length - 1
++        if g.Opts.HwLint && address <= 0x111 && last >= 0x111 then
++            log g $"MSTM_CTRL <- 0x{payload.[0x111 - address]:x2} (pending rep {b.RepQueue.Count} chunks, up {b.UpQueue.Count})"
++        if address <= 0x2C0 && last >= 0x2C0 then
++            let v = payload.[0x2C0 - address]
++            if v &&& 1uy <> 0uy then b.TableStatus <- 0uy             // UPDATED (+ ACT_HANDLED) W1C
++        if address <= 0x1C2 && last >= 0x1C2 then
++            let vcpi = int k.Dpcd.[0x1C0] &&& 0x3F
++            let start = int k.Dpcd.[0x1C1] &&& 0x3F
++            let count = int k.Dpcd.[0x1C2] &&& 0x3F
++            if vcpi = 0 && start = 0 && count = 0x3F then Array.fill b.Slots 0 64 0uy
++            else
++                for i in 1 .. 63 do if int b.Slots.[i] = vcpi then b.Slots.[i] <- 0uy
++                if count > 0 then
++                    for i in start .. min 63 (start + count - 1) do
++                        if b.Slots.[i] <> 0uy && g.Opts.HwLint then
++                            Lint.report g "dp_mst_payload_overlap" 0x1C0
++                                $"VC payload {vcpi} slots {start}+{count} overlap VCPI {b.Slots.[i]} at slot {i}"
++                        if i >= 1 then b.Slots.[i] <- byte vcpi
++            b.TableStatus <- 1uy                                       // PAYLOAD_TABLE_UPDATED
++
++/// Reset on cable out: the dock loses its MST state.
++let reset (k: DpSink) =
++    match branches.TryGetValue k with
++    | true, b ->
++        b.Allocs.Clear(); Array.fill b.Slots 0 64 0uy; b.TableStatus <- 0uy
++        b.RepQueue.Clear(); b.RepCur <- [||]; b.UpQueue.Clear(); b.UpCur <- [||]
++        b.ReqLen <- 0; b.ReqMsg.Clear(); b.Streams.Clear()
++        for p in b.Ports do p.PhyUp <- true; Array.fill p.Dpcd 0 p.Dpcd.Length 0uy
++    | _ -> ()
++
++// ------------------------------------------------ downstream hotplug ----
++
++/// CONNECTION_STATUS_NOTIFY up request for port p (broadcast).
++let private notify (g: Gpu) (k: DpSink) (b: Branch) (p: Port) =
++    if k.Dpcd.[0x111] &&& 0x03uy = 0x03uy then                         // MST_EN + UP_REQ_EN
++        let st = (if p.Connected then 0x20uy ||| 3uy else 0uy)
++        let body = Array.concat [ [| 0x02uy; byte (p.Num <<< 4) |]; Guid; [| st |] ]
++        for c in chunks true false b.UpSeq body do b.UpQueue.Enqueue c
++        b.UpSeq <- b.UpSeq ^^^ 1
++        presentUp g k b
++    else Hpd.irqHpd g k
++
++/// Control: monitor on downstream port n unplugged / plugged.
++let setPort (g: Gpu) (k: DpSink) (n: int) (spec: Edid.SinkSpec option) =
++    let b = branchOf k
++    match portOf b n with
++    | None -> failwith $"the dock has ports 1..{b.Ports.Length}"
++    | Some p ->
++        let wasOn = p.Connected
++        p.Spec <- spec
++        (match spec with Some s -> p.Last <- Some s | None -> ())
++        p.Segment <- 0; p.Offset <- 0
++        Array.fill p.Dpcd 0 p.Dpcd.Length 0uy
++        if wasOn <> p.Connected || spec.IsSome then
++            log g ($"port {n} " + (match spec with Some s -> "plugged " + s.Name | None -> "unplugged"))
++            if k.Connected then notify g k b p
++        p
++
++// ------------------------------------------------------------ source ----
++
++let isFuncCtl (reg: int) = reg >= 0x60400 && reg <= 0x63400 && (reg &&& 0xFFF) = 0x400
++let isDpTpStatus (reg: int) = reg >= 0x60544 && reg <= 0x63544 && (reg &&& 0xFFF) = 0x544
++
++/// DP_TP_STATUS: ACT_SENT is write-1-to-clear, the rest is status.
++let dpTpStatusWrite (g: Gpu) (reg: int) (v: uint32) =
++    g.Put(reg, g.U32 reg &&& ~~~(v &&& ACT_SENT))
++
++let private funcMst (v: uint32) = v &&& (1u <<< 31) <> 0u && (v >>> 24) &&& 7u = 3u
++
++/// TRANS_DDI_FUNC_CTL write: a VC_PAYLOAD_ALLOC change on an MST transcoder
++/// sends ACT on the primary transcoder's link.
++let funcCtlWrite (g: Gpu) (reg: int) (old: uint32) (v: uint32) =
++    g.Put(reg, v)
++    let t = (reg - 0x60400) / 0x1000
++    let mst = funcMst v || funcMst old
++    if mst && (old ^^^ v) &&& VC_PAYLOAD_ALLOC <> 0u then
++        let primary = int ((v >>> 10) &&& 3u)
++        let tp = g.U32(0x60540 + 0x1000 * primary)
++        let linkUp = tp &&& (1u <<< 31) <> 0u && tp &&& (1u <<< 27) <> 0u
++        match g.Ext with
++        | Some k when isMst k && (v >>> 27) &&& 0xFu = g.ExtDdiSelect ->
++            let b = branchOf k
++            if v &&& VC_PAYLOAD_ALLOC <> 0u then (if not (b.Streams.Contains t) then b.Streams.Add t)
++            else b.Streams.Remove t |> ignore
++            if linkUp then
++                let st = 0x60544 + 0x1000 * primary
++                g.Put(st, g.U32 st ||| ACT_SENT)
++                if k.Connected && k.Trained then b.TableStatus <- b.TableStatus ||| 2uy     // ACT_HANDLED
++        | _ -> ()
++
++// ------------------------------------------------------------ judge ----
++
++/// Per frame: every MST stream must land on a connected monitor that can
++/// show it (see the module comment).
++let onVblank (g: Gpu) (pipe: int) =
++    match g.Ext with
++    | Some k when isMst k && k.Connected ->
++        let b = branchOf k
++        let func = g.U32(I915_TRANS_DDI_FUNC_CTL pipe)
++        if funcMst func && (func >>> 27) &&& 0xFu = g.ExtDdiSelect && func &&& VC_PAYLOAD_ALLOC <> 0u
++           && b.Streams.Contains pipe then
++            let tu = int ((g.U32(0x60030 + 0x1000 * pipe) >>> 25) &&& 0x3Fu) + 1
++            // allocations in slot order <-> streams in start order
++            let allocs =
++                [ for vcpi in (b.Slots.[1..] |> Array.distinct |> Array.filter (fun v -> v <> 0uy)) ->
++                    let v = int vcpi
++                    v, Array.IndexOf(b.Slots, vcpi), (b.Slots |> Array.filter (fun s -> s = vcpi)).Length ]
++                |> List.sortBy (fun (_, start, _) -> start)
++            let idx = b.Streams.IndexOf pipe
++            let primary = int ((func >>> 10) &&& 3u)
++            let tp = g.U32(0x60540 + 0x1000 * primary)
++            let ht = int (g.U32(I915_TRANS_HTOTAL pipe) &&& 0xFFFFu) + 1
++            let vt = int (g.U32(I915_TRANS_VTOTAL pipe) &&& 0xFFFFu) + 1
++            let htot = int ((g.U32(I915_TRANS_HTOTAL pipe) >>> 16) &&& 0xFFFFu) + 1
++            let vtot = int ((g.U32(I915_TRANS_VTOTAL pipe) >>> 16) &&& 0xFFFFu) + 1
++            let bpp = 3 * (match (func >>> 20) &&& 7u with 1u -> 10 | 2u -> 6 | 3u -> 12 | _ -> 8)
++            let rate = int k.Dpcd.[0x100]
++            let lanes = int (k.Dpcd.[0x101] &&& 0x1Fuy)
++            let target =
++                match List.tryItem idx allocs with
++                | Some(vcpi, start, count) ->
++                    match b.Allocs.TryGetValue vcpi with
++                    | true, (port, pbn) -> Some(vcpi, start, count, portOf b port, pbn)
++                    | _ -> Some(vcpi, start, count, None, 0)
++                | None -> None
++            let problems =
++                [ if tp &&& (1u <<< 31) = 0u || tp &&& (1u <<< 27) = 0u then yield $"primary transcoder {primary} DP_TP_CTL not enabled in MST mode"
++                  if k.Dpcd.[0x111] &&& 1uy = 0uy then yield "branch not in MST mode (MSTM_CTRL)"
++                  if not k.Trained then yield "upstream link not trained"
++                  match target with
++                  | None -> yield $"no VC payload in the branch's table for stream {idx} ({tu} slots)"
++                  | Some(vcpi, start, count, port, pbn) ->
++                      if count <> tu then yield $"VCPI {vcpi} has {count} slots at {start}, the source sends {tu}"
++                      match port with
++                      | None -> yield $"VCPI {vcpi} not allocated to a port (ALLOCATE_PAYLOAD)"
++                      | Some p when not p.Connected -> ()      // monitor pulled while streaming: nothing to show, not a source error
++                      | Some p ->
++                          let s = p.Spec.Value
++                          // the EDID's modes, plus 640x480@60, which every DP sink must take (DP 1.2 5.2.1.2)
++                          let modes = s.Modes @ [ List.head Edid.dmtEstablished ]
++                          if not (modes |> List.exists (fun m -> m.HActive = ht && m.VActive = vt && m.HTotal = htot && m.VTotal = vtot)) then
++                              yield $"port {p.Num} monitor ({s.Name}) has no {ht}x{vt} mode with totals {htot}x{vtot}"
++                          if rate > 0 && lanes > 0 then
++                              match Timing.pixelClockKHz g pipe with
++                              | Some khz ->
++                                  let need = khz * float bpp / 8.0 / (float rate * 27000.0 * float lanes / 64.0)
++                                  if float tu + 0.001 < need then yield $"stream needs {need:F2} slots, has {tu}"
++                              | None -> ()
++                              let pbnDiv = rate * lanes / 2
++                              if pbn > count * pbnDiv then yield $"VCPI {vcpi} PBN {pbn} exceeds its {count} slots ({count * pbnDiv} PBN)" ]
++            let ok = problems.IsEmpty
++            let state =
++                match target with
++                | Some(vcpi, start, count, Some p, _) when ok -> $"port {p.Num}: picture {ht}x{vt} from pipe {pipe} (VCPI {vcpi}, slots {start}+{count})"
++                | _ -> $"pipe {pipe}: " + String.concat "; " problems
++            let n = if ok then 0 else (match b.Bad.TryGetValue pipe with | true, n -> n + 1 | _ -> 1)
++            b.Bad.[pipe] <- n
++            if n = 0 || n >= 3 then
++                match b.LastState.TryGetValue pipe with
++                | true, s when s = state -> ()
++                | _ ->
++                    b.LastState.[pipe] <- state
++                    log g (if ok then state else "no picture: " + state)
++                    if not ok then Lint.report g "dp_mst_stream" (I915_TRANS_DDI_FUNC_CTL pipe) ("MST stream shows no picture: " + state)
++        elif not (b.Streams.Contains pipe) then b.LastState.Remove pipe |> ignore
++    | _ -> ()
+--- a/fakegpu/Core/Tests/Tests.fs
++++ b/fakegpu/Core/Tests/Tests.fs
+@@ -1427,6 +1427,76 @@
+     for _ in 1 .. 2 do h.NextVblank() |> ignore
+     check "dsc picture" (h.Logs |> Seq.exists (fun l -> l.Contains "dp sink: picture dsc=True fec=True"))
+ 
++let testMst () =
++    let h = Harness(fun o -> { o with ExtSink = Some "mst:2560x1440+1920x1080+-"; HwLint = true })
++    let st = h.Model.State
++    let k = st.Ext.Value
++    let rd a n =
++        let r = Aux.responseFromG st k [| byte (0x90 ||| (a >>> 16)); byte (a >>> 8); byte a; byte (n - 1) |]
++        r.[1..]
++    let wr a (v: byte[]) =
++        Aux.responseFromG st k (Array.append [| byte (0x80 ||| (a >>> 16)); byte (a >>> 8); byte a; byte (v.Length - 1) |] v) |> ignore
++    checkEq "mstm cap" 1uy (rd 0x021 1).[0]
++    checkEq "sink count" 2uy (rd 0x200 1).[0]
++    checkEq "branch dfp" 1uy (rd 0x005 1).[0]
++    wr 0x111 [| 7uy |]
++    // one request: chunks written 16 bytes at a time from 0x1000; the reply
++    // read back chunk by chunk (DOWN_REP_MSG_RDY, ack, next chunk).
++    let send (body: byte[]) =
++        for c in Mst.chunks false false 0 body do
++            for o in 0 .. 16 .. c.Length - 1 do wr (0x1000 + o) c.[o .. min (c.Length - 1) (o + 15)]
++        let msg = ResizeArray<byte>()
++        let mutable fin = false
++        let mutable guard = 0
++        while not fin && guard < 20 do
++            guard <- guard + 1
++            check "down rep ready" ((rd 0x2003 1).[0] &&& 0x10uy <> 0uy)
++            let hdr = rd 0x1400 16
++            let len = int hdr.[1] &&& 0x3F
++            check "rep hdr crc" (Mst.crc4 hdr 5 = (hdr.[2] &&& 0xFuy))
++            let all = Array.concat [ yield hdr; for o in 16 .. 16 .. 3 + len - 1 -> rd (0x1400 + o) (min 16 (3 + len - o)) ]
++            check "rep body crc" (Mst.crc8 all 3 (len - 1) = all.[3 + len - 1])
++            msg.AddRange(all.[3 .. 3 + len - 2])
++            fin <- hdr.[2] &&& 0x40uy <> 0uy
++            wr 0x2003 [| 0x10uy |]
++        msg.ToArray()
++    let la = send [| 0x01uy |]
++    checkEq "link address ack" 0x01uy la.[0]
++    checkEq "link address ports" 4uy la.[17]
++    checkEq "port1 sst sink" 0x31uy la.[20]
++    checkEq "port3 empty" 0x03uy la.[20 + 20 + 20]
++    let ep = send [| 0x10uy; 0x10uy |]
++    checkEq "enum path full pbn" 2560 ((int ep.[2] <<< 8) ||| int ep.[3])
++    let edid = send [| 0x22uy; 0x11uy; 0x50uy; 1uy; 0uy; 0uy; 0x50uy; 128uy |]
++    checkEq "remote i2c len" 128uy edid.[2]
++    check "port1 edid" (edid.[3 .. 130] = (Edid.external "dp:2560x1440").Edid.[0 .. 127])
++    let nk = send [| 0x22uy; 0x31uy; 0x50uy; 1uy; 0uy; 0uy; 0x50uy; 128uy |]
++    check "empty port nak" (nk.[0] = 0xA2uy)
++    let ap = send [| 0x11uy; 0x10uy; 1uy; 0x03uy; 0xE8uy |]
++    checkEq "allocate ack pbn" 1000 ((int ap.[3] <<< 8) ||| int ap.[4])
++    wr 0x2C0 [| 1uy |]
++    wr 0x1C0 [| 1uy; 1uy; 26uy |]
++    checkEq "payload table updated" 1uy (rd 0x2C0 1).[0]
++    checkEq "slot 1 vcpi" 1uy (rd 0x2C1 1).[0]
++    checkEq "slot 27 free" 0uy (rd 0x2DB 1).[0]
++    // ACT: VC_PAYLOAD_ALLOC on an MST transcoder of the port, DP_TP_CTL MST
++    k.Trained <- true
++    h.W32(0x60540, (1u <<< 31) ||| (1u <<< 27) ||| (3u <<< 8))
++    h.W32(I915_TRANS_DDI_FUNC_CTL 0, (1u <<< 31) ||| (st.ExtDdiSelect <<< 27) ||| (3u <<< 24))
++    h.W32(0x60544, 1u <<< 24)
++    checkEq "act not sent yet" 0u (h.R32 0x60544 &&& (1u <<< 24))
++    h.W32(I915_TRANS_DDI_FUNC_CTL 0, (1u <<< 31) ||| (st.ExtDdiSelect <<< 27) ||| (3u <<< 24) ||| (1u <<< 8))
++    check "act sent" (h.R32 0x60544 &&& (1u <<< 24) <> 0u)
++    checkEq "act handled" 3uy (rd 0x2C0 1).[0]
++    // downstream unplug: CONNECTION_STATUS_NOTIFY up request
++    Mst.setPort st k 2 None |> ignore
++    check "up req ready" ((rd 0x2003 1).[0] &&& 0x20uy <> 0uy)
++    let up = Array.append (rd 0x1600 16) (rd 0x1610 8)
++    checkEq "csn type" 0x02uy up.[3]
++    checkEq "csn port" 0x20uy up.[4]
++    checkEq "csn unplugged" 0uy up.[21]
++    checkEq "sink count after unplug" 1uy (rd 0x200 1).[0]
++
+ let testCrc () =
+     let h = Harness()
+     let ram = h.Dma.Map(0x400000UL, 1024 * 768 * 4)
+@@ -1800,6 +1870,22 @@
+ 
+ /// Runtime hot-plug on ADL-P Type-C ports: north DE HPD live/latch, TCSS and
+ /// FIA status following the cable, and moving the cable between ports.
++/// IRQ_HPD on a real HPD wire (ADL-S DDI TC3, a native port): a ~1 ms low
++/// pulse, live reads low meanwhile, short pulse latched when it rises.
++let testIrqHpdWire () =
++    let h = Harness(fun _ -> { ModelOptions.parse (Array.append canonicalArgv [| "--ext-sink"; "dp:1920x1080" |]) with DisableTimers = true; HwLint = true })
++    let bit = 1u <<< 26
++    h.W32(0xC4034, 0x8u <<< 8)                          // SHOTPLUG_CTL_TC: TC3 detection on
++    h.W32(0xC4004, ~~~bit)                              // SDEIMR: unmask
++    h.W32(0xC400C, bit)                                 // SDEIER
++    checkEq "wire live" bit (h.R32 0xC4000 &&& bit)
++    let r = h.Model.Control "irq-hpd"
++    check ("wire irq-hpd ok: " + r) (r.StartsWith "ok")
++    checkEq "wire live low mid-pulse" 0u (h.R32 0xC4000 &&& bit)
++    h.AdvanceTo(h.Now + 2_000_000L)
++    checkEq "wire live back" bit (h.R32 0xC4000 &&& bit)
++    checkEq "wire short status" 0x100u (h.R32 0xC4034 &&& 0x300u)
++
+ let testTcHotplug () =
+     let mk (extra: string[]) =
+         let argv = Array.concat [ canonicalArgv; [| "--platform"; "adl-p" |]; extra ]
+@@ -1843,6 +1929,19 @@
+     checkEq "hp plug pin C" 3u (h.R32 0x163880 &&& 0xFu)
+     h.AdvanceTo(h.Now + 5_000_000L)
+     checkEq "hp plug iir" (1u <<< 16) (h.R32 0x44478 &&& (1u <<< 16))
++    // IRQ_HPD on DP-alt comes from the IOM (PD Attention VDM): live stays
++    // high throughout (i915 reads it once: intel_tc_port_handles_hpd_glitches)
++    h.W32(0x44478, 1u <<< 16)
++    h.W32(0x44038, h.R32 0x44038)
++    ok h "irq-hpd" |> ignore
++    checkEq "hp irq_hpd dp-alt live high" (1u <<< 16) (h.R32 0x44470 &&& (1u <<< 16))
++    h.AdvanceTo(h.Now + 500_000L)
++    checkEq "hp irq_hpd dp-alt live high mid-pulse" (1u <<< 16) (h.R32 0x44470 &&& (1u <<< 16))
++    h.AdvanceTo(h.Now + 2_000_000L)
++    checkEq "hp irq_hpd short status" 1u (h.R32 0x44038 &&& 3u)
++    checkEq "hp irq_hpd iir" (1u <<< 16) (h.R32 0x44478 &&& (1u <<< 16))
++    h.W32(0x44478, 1u <<< 16)
++    h.W32(0x44038, h.R32 0x44038)
+     // addressing: wrong port, move while plugged, bad args
+     err h "unplug port=tc2" |> ignore
+     err h "plug port=tc2" |> ignore
+@@ -2086,9 +2185,11 @@
+     testHdcp ()
+     testAudio ()
+     testDsc ()
++    testMst ()
+     testBars ()
+     testAdlp ()
+     testTc ()
++    testIrqHpdWire ()
+     testTcHotplug ()
+     testDpt ()
+     testEventsSnapshot ()
+--- a/fakegpu/multi/kms/guest.sh
++++ b/fakegpu/multi/kms/guest.sh
+@@ -56,6 +56,30 @@
+     esac
+     swap_to "$ORIG"
+     ;;
++mst)
++    # An MST dock (sink=mst:A+B+...): every monitor on it is its own DP
++    # connector.  Light each, then a monitor out of dock port 2 (CSN): its
++    # connector goes, the others keep their picture; another monitor into
++    # port 2 (SWAP's mode): a connector comes back with that mode.
++    conns() { kms_matrix list | sed -n 's/^\[km\] conn \(DP-[0-9]*\) status=connected.*/\1/p'; }
++    ALL=$(conns); N=$(echo "$ALL" | grep -c .)
++    echo "[km] mst connectors: $(echo $ALL)"
++    [ "$N" -ge 2 ] || echo "[km] STEP-FAIL only $N connected DP connector(s) behind the dock"
++    for c in $ALL; do kms_matrix set "$c" 0; done
++    step "dock port 2 unplug"; ctl mst-unplug 2
++    i=0; while [ $i -lt 30 ] && [ "$(conns | grep -c .)" -ge "$N" ]; do sleep 0.5; i=$((i + 1)); done
++    [ $i -lt 30 ] || echo "[km] STEP-FAIL connector count stayed $N after the port 2 unplug"
++    for c in $(conns); do kms_matrix set "$c" 0; done
++    want=${SWAP#*:}
++    step "dock port 2 plug $want"; ctl mst-plug 2 "$want"
++    i=0; while [ $i -lt 30 ]; do
++        NEW=$(kms_matrix list | sed -n "s/^\[km\] conn \(DP-[0-9]*\) status=connected modes=[0-9]*: ${want}@.*/\1/p" | head -n 1)
++        [ -n "$NEW" ] && break
++        sleep 0.5; i=$((i + 1))
++    done
++    if [ -n "$NEW" ]; then kms_matrix set "$NEW" 0; else echo "[km] STEP-FAIL no connector with ${want} after the port 2 plug"; fi
++    [ "$(conns | grep -c .)" -eq "$N" ] || echo "[km] STEP-FAIL $(conns | grep -c .) connectors after replug, want $N"
++    ;;
+ esac
+ # Finally the canonical probe (as the gpu hook): set the first connected
+ # connector, flip, hold the picture for the strict verdict's scanout sample.
+--- a/fakegpu/multi/kms/host.sh
++++ b/fakegpu/multi/kms/host.sh
+@@ -5,6 +5,9 @@
+ #               hotplug  unplug / plug / replug with another monitor /
+ #                        IRQ_HPD / link loss, re-probe + modeset after each
+ #               set:WxH[@R][+WxH...]  only these modes on the external connector
++#               mst      sink=mst:A+B[+...]: every monitor behind the dock lit,
++#                        then dock port 2 unplugged / replugged with SWAP's mode
++#                        (CONNECTION_STATUS_NOTIFY, connector removed / added)
+ #     keys      platform=adl-s|adl-p  sink=dp:1920x1080|hdmi:3840x2160|...
+ #               port=ddi-b|tc1..4  tcmode=dp-alt|legacy|tbt  knobs=k=v;k=v
+ #               edp=PRESET  seed=STEM  swap=KIND:MODE (hotplug: the monitor

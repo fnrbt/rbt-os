@@ -1,0 +1,34 @@
+Track X overlay snapshot (wind-down, 2026-12-15 ~03:40)
+
+What this is: the full source of track X's working overlay (repo-relative paths),
+i.e. fakewifi/ (Air, Core, Native, harness, DERIVED.md) and harness/hwtrace/.
+It is a SUPERSET of pending set X/1215-020734-1427076 (Air EAPOL/PMKSA/TIM fixes,
+RFH default-queue RBDs, FW TX PN, checksum offload, ALIVE timing, hwtrace kit).
+Baseline for that set: d4a6c70faeebf9d6 (rebased; X/1214-233513 landed in wave 1215-005724).
+
+Changes here NOT in any pending set (newer than X/1215-020734):
+  Air/Medium.fs   per-channel serial medium (busyUntil): fixes out-of-order
+                  delivery -> AP replayed PN + iwlwifi "iwl_pcie_reclaim ... out of range".
+                  X2 verified MT7922 still passes with it.
+  Air/Ap.fs       Disassoc/DisassocAll, DeauthUnprotected (X2 request).
+  Air/Env.fs      control: "ap <k> disassoc [r]" and "ap <k> deauth-unprot [r]".
+  Core/Sta.fs     missed-beacon notification (MAC_CONF 0xF6 v5 / LEGACY 0xa2 v4 per
+                  ucode table; from 4th missed beacon), firmware state cleared on fw
+                  stop (StopHooks), SESSION_PROTECTION REMOVE cancels without end notif.
+  Core/Fw.fs      StopHooks.
+  Core/Options.fs --env-file; --trace-cmds now really enables (was a bug: set false).
+  harness/run_iwl.sh  ENV_SPEC (+fsc-roam pair for roam), id=wifi0, HMP monitor socket,
+                  ctl bridge (uses X2's fakewifi/Mt7922/harness/mt7922_ctl.py), TCP host peer.
+  harness/iwl_guest.sh  tests roam reconnect ps rfkill reload disassoc unprot; TCP_S hold.
+  harness/iwl_verdict.py  allows Linux's RF_KILL warning lines.
+  harness/claim_cd.sh  new claim: probe up open wpa2 wpa3 (assoc/dhcp/ping/TCP 4MB rx/2MB tx).
+  fakewifi/harness/sink.sh is obsolete (deleted here; still in the shared tree).
+
+State:
+  Builds: yes (last successful build 03:2x included everything except the disassoc /
+          deauth-unprot additions in Ap.fs/Env.fs and the guest disassoc/unprot tests;
+          those compile-checked? NO - the final build was killed by the wind-down).
+  Tested (strict Linux iwlwifi verdict, pc/TCG, smp 2):
+    run d2: probe up open wpa2 wpa3            -> VERDICT PASS (TCP 4MB/2MB each)
+    run e3: probe up roam reconnect ps rfkill reload -> VERDICT PASS
+    disassoc / unprot tests: written, never run.

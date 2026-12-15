@@ -1,0 +1,547 @@
+--- compiler/Lower.fs	2026-12-15 00:41:41.557896623 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/handoff/K/overlay/compiler/Lower.fs	2026-12-15 03:36:01.274854934 -0800
+@@ -29,10 +29,16 @@
+     | Some n -> n
+     | None -> e.DisplayName
+ 
++/// See through type abbreviations: FCS keeps them in expression types (a
++/// `for i in a .. b` loop variable is typed with the `int` abbreviation, a
++/// user `type Foo = int64` stays Foo), so every FCS type test must strip them
++/// first or it misses the real type definition.
++let rec stripAbbr (ty: FSharpType) : FSharpType =
++    if ty.IsAbbreviation then stripAbbr ty.AbbreviatedType else ty
++
+ let rec lowerType (t: FSharpType) : Ty =
+-    if t.IsAbbreviation then
+-        lowerType t.AbbreviatedType
+-    elif t.IsFunctionType then
++    let t = stripAbbr t
++    if t.IsFunctionType then
+         let args = t.GenericArguments |> Seq.toList
+         match args with
+         | [a; r] -> TFun(lowerType a, lowerType r)
+@@ -73,6 +79,7 @@
+ let structLayouts = Dictionary<string, Map<string, StructFieldInfo>>()
+ 
+ let private fieldWidthFromFCS (ty: FSharpType) =
++    let ty = stripAbbr ty
+     if ty.HasTypeDefinition then
+         let fn = safeFullName ty.TypeDefinition
+         match fn with
+@@ -96,10 +103,12 @@
+ // ============================================================================
+ 
+ let private getTypeName (t: FSharpType) =
++    let t = stripAbbr t
+     if t.HasTypeDefinition then t.TypeDefinition.DisplayName
+     else t.Format(FSharpDisplayContext.Empty)
+ 
+ let private getFullTypeName (t: FSharpType) =
++    let t = stripAbbr t
+     if t.HasTypeDefinition then
+         match t.TypeDefinition.TryGetFullName() with
+         | Some n -> n
+@@ -121,21 +130,67 @@
+     v.IsModuleValueOrMember && not v.IsMember
+     && (match v.DeclaringEntity with Some e -> e.IsFSharpModule | None -> false)
+ 
++/// Types are still keyed by their bare name (record/union layouts, struct
++/// layouts, union tags), and multi-file builds share one flat scope, so two
++/// modules defining `type Cfg` would silently share one layout. Refuse that
++/// at compile time, naming both definitions.
++let private checkDuplicateTypeNames (decls: FSharpImplementationFileDeclaration list) =
++    let seen = Dictionary<string, string * string>()
++    let errors = ResizeArray<string>()
++    let site (e: FSharpEntity) =
++        try
++            let r = e.DeclarationLocation
++            sprintf "%s(%d)" r.FileName r.StartLine
++        with _ -> "?"
++    let rec walk (ds: FSharpImplementationFileDeclaration list) =
++        for d in ds do
++            match d with
++            | FSharpImplementationFileDeclaration.Entity(e, sub) ->
++                if not e.IsFSharpModule && not e.IsFSharpAbbreviation && not e.IsInterface then
++                    let key = e.DisplayName
++                    let full = (match e.TryGetFullName() with Some n -> n | None -> e.DisplayName)
++                    match seen.TryGetValue key with
++                    | true, (otherFull, otherSite) when otherFull <> full ->
++                        errors.Add(sprintf "%s: error DUPTYPE: type '%s' (%s) is also defined at %s (%s); fsc keys types by bare name across all files, so rename one"
++                                       (site e) key full otherSite otherFull)
++                    | true, _ -> ()
++                    | _ -> seen.[key] <- (full, site e)
++                walk sub
++            | _ -> ()
++    walk decls
++    if errors.Count > 0 then
++        for m in errors do eprintfn "%s" m
++        eprintfn "Compilation failed: %d duplicate type name(s)" errors.Count
++        exit 1
++
++/// FSC_XHEAP=1: every assignment of a reference value to a module-level
++/// `let mutable` is checked at run time. A collecting context (ctx[160]
++/// GcActive = 0) that stores a pointer into its own semispaces into a global
++/// leaves the global dangling after its next GC (the global is not a root of
++/// that heap). The check is inline; on a hit it calls the program's
++/// `xheapCheck (addr: int) (name: string)` if one is defined (the OS: print
++/// and panic), otherwise it executes UD2.
++let private xheapEnabled = System.Environment.GetEnvironmentVariable("FSC_XHEAP") = "1"
++let mutable private xheapUserCheck : FSharpMemberOrFunctionOrValue option = None
++
+ /// Record which module-level names are defined in more than one module.
+ let setTopLevelDecls (decls: FSharpImplementationFileDeclaration list) =
+     dupTopNames.Clear()
++    xheapUserCheck <- None
+     let owners = System.Collections.Generic.Dictionary<string, Set<string>>()
+     let rec walk (ds: FSharpImplementationFileDeclaration list) =
+         for d in ds do
+             match d with
+             | FSharpImplementationFileDeclaration.Entity(_, sub) -> walk sub
+             | FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(v, _, _) when isModuleLevel v ->
++                if v.CompiledName = "xheapCheck" then xheapUserCheck <- Some v
+                 let owner = match v.DeclaringEntity with Some e -> e.FullName | None -> ""
+                 let n = v.CompiledName
+                 let cur = match owners.TryGetValue n with | true, x -> x | _ -> Set.empty
+                 owners.[n] <- Set.add owner cur
+             | _ -> ()
+     walk decls
++    checkDuplicateTypeNames decls
+     for kv in owners do
+         if kv.Value.Count > 1 then
+             dupTopNames.Add(kv.Key) |> ignore
+@@ -204,7 +259,7 @@
+ 
+ let private unionCaseTag (uc: FSharpUnionCase) =
+     try
+-        let parentCases = uc.ReturnType.TypeDefinition.UnionCases
++        let parentCases = (stripAbbr uc.ReturnType).TypeDefinition.UnionCases
+         parentCases |> Seq.findIndex (fun c -> c.Name = uc.Name)
+     with :? System.Collections.Generic.KeyNotFoundException ->
+         // FSharp.Core types (Option, Result, List, etc.) — use well-known tags
+@@ -219,16 +274,19 @@
+ // ============================================================================
+ 
+ let private isFloatType (ty: FSharpType) =
++    let ty = stripAbbr ty
+     ty.HasTypeDefinition &&
+     (let fn = safeFullName ty.TypeDefinition
+      fn = "System.Double" || fn = "System.Single" || fn = "float" || fn = "float32")
+ 
+ let private isStringType (ty: FSharpType) =
++    let ty = stripAbbr ty
+     ty.HasTypeDefinition &&
+     (let fn = safeFullName ty.TypeDefinition
+      fn = "System.String" || fn = "string")
+ 
+ let private isIntType (ty: FSharpType) =
++    let ty = stripAbbr ty
+     ty.HasTypeDefinition &&
+     (let fn = safeFullName ty.TypeDefinition
+      fn = "System.Int32" || fn = "System.Int64" || fn = "System.Int16" || fn = "System.Byte" ||
+@@ -237,6 +295,7 @@
+      fn = "uint32" || fn = "uint64" || fn = "uint16" || fn = "sbyte")
+ 
+ let private widthOf (ty: FSharpType) =
++    let ty = stripAbbr ty
+     if ty.HasTypeDefinition then
+         match safeFullName ty.TypeDefinition with
+         | "System.Byte" | "System.SByte" | "byte" | "sbyte" -> W8
+@@ -436,6 +495,30 @@
+             | _ -> e
+         List.foldBack (fun (n, t, tmp) acc -> Let(tmp, t, Var(n, t), acc)) temps (rebuild lam)
+ 
++/// Heap-allocated reference types (strings, arrays, records, unions, closures,
++/// tuples); not value types, enums, struct records or type parameters.
++let private isHeapRefType (t: FSharpType) =
++    let t = stripAbbr t
++    if t.IsFunctionType then true
++    elif t.IsTupleType then not t.IsStructTupleType
++    elif t.HasTypeDefinition then
++        let td = t.TypeDefinition
++        td.IsArrayType || (not td.IsValueType && not td.IsEnum && not td.IsMeasure
++                           && safeFullName td <> "Microsoft.FSharp.Core.Unit")
++    else false
++
++/// Inline check: onHit runs if ctx[160] = 0 (a collecting context) and av
++/// (a variable) is inside the context's from- or to-space.
++let private xheapInlineCheck (gen: NameGen) (av: Expr) (onHit: Expr) : Expr =
++    let rd off = Builtin("ctx_read64", [Lit(LInt off)])
++    let inSpace baseOff =
++        // base <= av < base + size  <=>  (av - base) <u size (one compare;
++        // no nested if in a condition)
++        Op(ICmpU(W64, Lt), [Op(ISub W64, [av; rd (int64 baseOff)]); rd 32L])
++    If(Op(ICmp(W64, Eq), [rd 160L; Lit(LInt 0L)]),
++       If(inSpace 16, onHit, If(inSpace 24, onHit, Lit LUnit)),
++       Lit LUnit)
++
+ let rec lowerExpr (gen: NameGen) (expr: FSharpExpr) : Expr =
+     match expr with
+     | P.DebugPoint(_, inner) ->
+@@ -508,9 +591,32 @@
+             hoistPartialArgs gen lam
+         else lam
+ 
++    | P.ValueSet(v, value) when xheapEnabled && isModuleLevel v && isHeapRefType v.FullType ->
++        let ty = lowerType v.FullType
++        let tmp = gen.Fresh("xh")
++        let addr = Builtin("obj_addr", [Var(tmp, ty)])
++        let label = (match v.DeclaringEntity with Some e -> e.DisplayName + "." | None -> "") + v.DisplayName
++        let a = gen.Fresh("xa")
++        let onHit =
++            match xheapUserCheck with
++            | Some f -> Call(None, memberName f, [], TUnit, [Var(a, TInt W64); Lit(LString label)])
++            | None -> Builtin("cpu_ud2", [])
++        let check = Let(a, TInt W64, addr, xheapInlineCheck gen (Var(a, TInt W64)) onHit)
++        Let(tmp, ty, lowerExpr gen value, Seq(check, Set(memberName v, Var(tmp, ty))))
++
+     | P.ValueSet(v, value) ->
+         Set(memberName v, lowerExpr gen value)
+ 
++    // FCS wraps some property reads (e.g. option x.IsSome / x.Value) in an
++    // application to unit although the callee's type is not a function:
++    // applying a non-function is meaningless, so lower just the callee.
++    | P.Application((P.Call(_, m, _, _, _) as f), _tyArgs, args)
++        when m.IsPropertyGetterMethod
++             && not (stripAbbr f.Type).IsFunctionType
++             && not (stripAbbr f.Type).IsGenericParameter
++             && args |> List.forall (fun a -> lowerType a.Type = TUnit) ->
++        lowerExpr gen f
++
+     | P.Application(f, _tyArgs, args) ->
+         let fExpr = lowerExpr gen f
+         args |> List.fold (fun acc arg -> Apply(acc, lowerExpr gen arg)) fExpr
+@@ -558,6 +664,7 @@
+             Lit(LInt 0L)  // struct records created via structAt, not constructors
+         else
+         let fieldNames =
++            let ty = stripAbbr ty
+             if ty.HasTypeDefinition then
+                 ty.TypeDefinition.FSharpFields |> Seq.map (fun f -> f.Name) |> Seq.toList
+             else
+@@ -1356,6 +1463,16 @@
+     match intrinsicName with
+     | Some "struct_at" ->
+         match loweredArgs with [a] -> a | _ -> Builtin("struct_at", loweredArgs)
++    | Some "type_id_of" ->
++        // typeIdOf<'T> () for a (non-struct) record type: the typeId in the
++        // header of every 'T object, resolved by CodeGen
++        match tyArgs with
++        | [t] ->
++            let t = stripAbbr t
++            if t.HasTypeDefinition && t.TypeDefinition.IsFSharpRecord && not t.TypeDefinition.IsValueType then
++                Builtin(sprintf "type_id_of:%s/0/%d" (getTypeName t) t.TypeDefinition.FSharpFields.Count, [])
++            else failwithf "typeIdOf<%s>: only (non-struct) record types have a type id" (t.Format(FSharpDisplayContext.Empty))
++        | _ -> failwith "typeIdOf: expects one type argument"
+     | Some builtinName ->
+         Builtin(builtinName, loweredArgs)
+     | None ->
+@@ -1366,7 +1483,19 @@
+         |> Option.map (fun e -> let fn = safeFullName e in fn = "Microsoft.FSharp.Core.FSharpRef`1" || fn.Contains("FSharpRef"))
+         |> Option.defaultValue false
+ 
++    // Option / list instance members (x.IsSome, x.Value, l.Length, ...):
++    // without these they fell through to a virtual method call through the
++    // object's first slot and crashed.
++    let declFull = m.DeclaringEntity |> Option.map safeFullName |> Option.defaultValue ""
++    let isOptionType = declFull = "Microsoft.FSharp.Core.FSharpOption`1"
++    let isListType = declFull = "Microsoft.FSharp.Collections.FSharpList`1"
+     match name, objOpt with
++    | "get_IsSome", Some obj when isOptionType -> UnionTest(lowerExpr gen obj, 1)
++    | "get_IsNone", Some obj when isOptionType -> UnionTest(lowerExpr gen obj, 0)
++    | "get_Value", Some obj when isOptionType -> UnionField(lowerExpr gen obj, 1, 0)
++    | "get_IsSome", None when isOptionType && loweredArgs.Length = 1 -> UnionTest(loweredArgs.Head, 1)
++    | "get_IsNone", None when isOptionType && loweredArgs.Length = 1 -> UnionTest(loweredArgs.Head, 0)
++    | "get_Length", Some obj when isListType -> Call(None, "$rt_listLength", [], TUnknown, [lowerExpr gen obj])
+     | ("get_Value" | "get_contents"), Some obj when isRefType ->
+         RecordGet(lowerExpr gen obj, "contents")
+     | ("set_Value" | "set_contents"), Some obj when isRefType ->
+@@ -1393,7 +1522,7 @@
+         | [f; g], [rawF; _] ->
+             let v = gen.Fresh("v")
+             let vTy =
+-                let ft = rawF.Type
++                let ft = stripAbbr rawF.Type
+                 if ft.IsFunctionType then lowerType (ft.GenericArguments |> Seq.head)
+                 else TUnknown
+             Lambda(v, vTy, Apply(g, Apply(f, Var(v, vTy))))
+@@ -1403,7 +1532,7 @@
+         | [g; f], [_; rawF] ->
+             let v = gen.Fresh("v")
+             let vTy =
+-                let ft = rawF.Type
++                let ft = stripAbbr rawF.Type
+                 if ft.IsFunctionType then lowerType (ft.GenericArguments |> Seq.head)
+                 else TUnknown
+             Lambda(v, vTy, Apply(g, Apply(f, Var(v, vTy))))
+--- compiler/CodeGen.fs	2026-12-15 00:41:41.555239511 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/handoff/K/overlay/compiler/CodeGen.fs	2026-12-15 03:36:01.276879503 -0800
+@@ -719,6 +719,17 @@
+             SA.Instr(setInstr Reg.RAX)
+             SA.Instr(movzxRegByte Reg.RAX Reg.RAX)
+         ]
++    | ICmpU(_, cmpOp), [a; b] ->
++        // unsigned compare (was missing: fell through to the int3 below)
++        let setInstr = match cmpOp with
++                        | Eq -> sete | Ne -> setne | Lt -> setb
++                        | Le -> setbe | Gt -> seta | Ge -> setae
++        SA.seqList [
++            loadAtomTo ctx a Reg.RAX; loadAtomTo ctx b Reg.RCX
++            SA.Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
++            SA.Instr(setInstr Reg.RAX)
++            SA.Instr(movzxRegByte Reg.RAX Reg.RAX)
++        ]
+     | FAdd, [a; b] ->
+         SA.seqList [
+             loadAtomTo ctx a Reg.RAX; loadAtomTo ctx b Reg.RCX
+@@ -805,6 +816,15 @@
+ /// least one semispace (ctx YoungSize; 0 = unknown, no check). Emits UD2 followed by the "GCTOOBIG" marker bytes so a
+ /// panic handler can name it (check ptrRead16 RIP = 0x0B0F and the u64 at
+ /// RIP+2 = 0x4749424F4F544347). Clobbers RCX. Negative sizes trap too.
++/// VMX instruction status -> RAX: 0 = VMsucceed, 1 = VMfailInvalid (CF) or
++/// VMfailValid (ZF): setbe al; movzx eax, al. Must directly follow the VMX
++/// instruction (mov/pop in between leave the flags intact).
++/// TypeDescs key of a record / union case allocation (see typeIdOf)
++let private typeDescKey (typeName: string) (tag: int) (numFields: int) =
++    sprintf "%s/%d/%d" typeName tag numFields
++
++let private vmxStatusToRax : byte[] = [| 0x0Fuy; 0x96uy; 0xC0uy; 0x0Fuy; 0xB6uy; 0xC0uy |]
++
+ let private genTooLargeCheck (sizeReg: Reg) : SA.S =
+     let chk = freshLabel "szchk"
+     let big = freshLabel "toobig"
+@@ -837,6 +857,24 @@
+ [<Literal>]
+ let GcTortureBit = 0x40000000
+ 
++/// A torture pre-collection runs only while ctx[160] (GcActive) is 0. A
++/// context that must never collect (the OS kernel's PID 0, which keeps heap
++/// addresses in raw memory) sets GcActive = 1 permanently; the collector
++/// itself runs with it set, so torture never re-enters it either.
++/// Clobbers RAX (the GC call does too; no live value is held there).
++let private tortureGuard (call: SA.S) : SA.S =
++    let chk = freshLabel "tchk"
++    let doit = freshLabel "tgc"
++    let skip = freshLabel "tskip"
++    SA.LabelBlock [
++        (chk, SA.seqList [
++            SA.Instr(movRegMemDisp32 Reg.RAX arch.RegCtx Ctx.CtxOff.GcActive)
++            SA.Br(BI.CZero Reg.RAX, doit, skip)
++        ])
++        (doit, SA.seqList [ call; SA.Goto skip ])
++        (skip, SA.Nil)
++    ]
++
+ /// prePushed: words the caller pushed just before (popped by writeSlots);
+ /// each may hold a pointer and is reported as a root, and the saved-register
+ /// slots are shifted past them. genBumpAlloc = genBumpAllocPP with 0.
+@@ -897,7 +935,7 @@
+         (if gcPadFor prePushed > 0 then SA.Instr(X64.addImm32 Reg.RSP (gcPadFor prePushed)) else SA.Nil)
+     ]
+     // FSC_GC_TORTURE=1 (at compile time): collect before every allocation
+-    SA.seqList [ (if gcTorture then gcCall GcTortureBit else SA.Nil)
++    SA.seqList [ (if gcTorture then tortureGuard (gcCall GcTortureBit) else SA.Nil)
+                  SA.LabelBlock [
+         (allocLabel, SA.seqList [
+             // RAX = R12 + totalSize (new allocPtr)
+@@ -1033,13 +1071,14 @@
+     // Allocation: LetAlloc, LetNewObj, LetNewArray, LetMakeClosure
+     // ========================================================================
+ 
+-      | Low.LetAlloc(vr, _typeName, tag, fields, body) ->
++      | Low.LetAlloc(vr, typeName, tag, fields, body) ->
+         let numFields = List.length fields
+         let totalSize = max (8 + arch.SlotBytes) (8 + numFields * arch.SlotBytes)  // min 16 for GC forwarding pointer
+         let kind = if tag > 0 then ObjKind.Union else ObjKind.Product
+-        // Register type descriptor (conservative: all slots are pointers)
++        // Register type descriptor (conservative: all slots are pointers),
++        // one per type/case so the typeId identifies the type at run time
+         let pointerSlots = Array.create numFields true
+-        let typeId = ctx.TypeDescs.Register(pointerSlots)
++        let typeId = ctx.TypeDescs.RegisterNamed(typeDescKey typeName tag numFields, pointerSlots)
+         let headerImm = encodeHeader kind tag numFields typeId
+ 
+         // Generate field writes (captures current VReg locations)
+@@ -1317,6 +1356,21 @@
+         acc.Add(SA.seqList [spillCode; callBody; store])
+         current <- body
+ 
++      | Low.LetBuiltin(vr, builtinName, args, retTy, body) when builtinName.StartsWith "type_id_of:" ->
++        // typeIdOf<'T>: "type_id_of:<Type>/<tag>/<fieldCount>" -> the id
++        // every allocation of that record carries (compile-time constant)
++        let spec = builtinName.Substring("type_id_of:".Length)
++        let parts = spec.Split('/')
++        let n = int parts.[parts.Length - 1]
++        let tag = int parts.[parts.Length - 2]
++        let tn = System.String.Join("/", parts.[0 .. parts.Length - 3])
++        let id = ctx.TypeDescs.RegisterNamed(typeDescKey tn tag n, Array.create n true)
++        freeAtoms ctx args
++        let loc = allocate ctx vr
++        setPtr ctx vr false
++        acc.Add(SA.seqList [SA.Instr(X64.movImm64 Reg.RAX (uint64 id)); storeTo loc])
++        current <- body
++
+       | Low.LetBuiltin(vr, builtinName, args, retTy, body) ->
+         let cryptoId =
+             if builtinName.StartsWith("crypto_") then
+@@ -1575,7 +1629,7 @@
+                             // rather than collect-and-retry until OOM
+                             genTooLargeCheck Reg.RDX
+                             // FSC_GC_TORTURE: collect before every allocation
+-                            (if gcTorture then dynGcCall GcTortureBit else SA.Nil)
++                            (if gcTorture then tortureGuard (dynGcCall GcTortureBit) else SA.Nil)
+                             // Dynamic bump allocation (RDX = totalSize preserved across retry)
+                             SA.LabelBlock [
+                                 (allocLabel, SA.seqList [
+@@ -2153,10 +2207,7 @@
+                                 SA.Instr(X64.movRegReg Reg.RAX Reg.RSP);  // RAX = RSP
+                                 SA.Instr(vmxon());                         // VMXON [RAX]
+                                 SA.Instr(X64.pop Reg.RCX);                // restore stack
+-                                // CF=1 on failure; use SBB to capture: RAX = 0 - CF
+-                                SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX);
+-                                SA.Instr(sbbRegReg Reg.RAX Reg.RAX);
+-                                SA.Instr(andImm32 Reg.RAX 1)]             // RAX = CF (0=ok, 1=fail)
++                                SA.Instr(vmxStatusToRax)]             // 0 = ok, 1 = fail
+                 | "cpu_vmptrld" ->
+                     let loadAddr = loadAtom ctx args.[0]
+                     freeAtoms ctx args
+@@ -2165,9 +2216,7 @@
+                                 SA.Instr(X64.movRegReg Reg.RAX Reg.RSP);
+                                 SA.Instr(vmptrld());
+                                 SA.Instr(X64.pop Reg.RCX);
+-                                SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX);
+-                                SA.Instr(sbbRegReg Reg.RAX Reg.RAX);
+-                                SA.Instr(andImm32 Reg.RAX 1)]
++                                SA.Instr(vmxStatusToRax)]
+                 | "cpu_vmclear" ->
+                     let loadAddr = loadAtom ctx args.[0]
+                     freeAtoms ctx args
+@@ -2176,21 +2225,18 @@
+                                 SA.Instr(X64.movRegReg Reg.RAX Reg.RSP);
+                                 SA.Instr(vmclear());
+                                 SA.Instr(X64.pop Reg.RCX);
+-                                SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX);
+-                                SA.Instr(sbbRegReg Reg.RAX Reg.RAX);
+-                                SA.Instr(andImm32 Reg.RAX 1)]
++                                SA.Instr(vmxStatusToRax)]
+                 | "cpu_vmwrite" ->
+                     // VMWRITE: field in RCX, value in RAX → VMWRITE RCX, RAX
++                    // 0F 79 C1 = VMWRITE r64(reg=RAX: field), r/m64(rm=RCX: value)
+                     let loadField = loadAtom ctx args.[0]
+                     let loadVal = loadAtomTo ctx args.[1] Reg.RCX
+                     freeAtoms ctx args
+                     SA.seqList [loadVal; SA.Instr(X64.push Reg.RCX);      // save value
+-                                loadField; SA.Instr(X64.movRegReg Reg.RCX Reg.RAX);  // RCX = field
+-                                SA.Instr(X64.pop Reg.RAX);                // RAX = value
+-                                SA.Instr(vmwrite());                       // VMWRITE RCX, RAX
+-                                SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX);
+-                                SA.Instr(sbbRegReg Reg.RAX Reg.RAX);
+-                                SA.Instr(andImm32 Reg.RAX 1)]
++                                loadField;                                 // RAX = field
++                                SA.Instr(X64.pop Reg.RCX);                // RCX = value
++                                SA.Instr(vmwrite());                       // VMWRITE RAX(field) <- RCX
++                                SA.Instr(vmxStatusToRax)]
+                 | "cpu_vmread" ->
+                     // VMREAD: field in RCX → result in RAX via VMREAD RAX, RCX
+                     let loadField = loadAtom ctx args.[0]
+@@ -2217,18 +2263,20 @@
+                                 loadType;
+                                 SA.Instr(X64.pop Reg.RCX);                // RCX = desc addr
+                                 SA.Instr(invept());
+-                                SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX);
+-                                SA.Instr(sbbRegReg Reg.RAX Reg.RAX);
+-                                SA.Instr(andImm32 Reg.RAX 1)]
++                                SA.Instr(vmxStatusToRax)]
+                 // --- AMD SVM instructions ---
+                 | "cpu_vmrun" ->
+                     // Full VMRUN cycle with guest GPR save/restore
+                     // Save area pointer at phys 0xE00, layout: [0]=RAX,[8]=RCX,...[120]=R15
+                     // Before VMRUN: load guest GPRs from save area
+                     // Load guest RSI before VMRUN, save all GPRs after
++                    // The guest clobbers every caller-save register: spill
++                    // live values first (callee-saved ones are pushed below).
++                    let spillCode = spillCallerSaveRegs ctx
+                     let loadAddr = loadAtom ctx args.[0]
+                     freeAtoms ctx args
+                     SA.seqList [
++                        spillCode
+                         // Save host callee-saved regs
+                         SA.Instr(X64.push Reg.RBX)
+                         SA.Instr(X64.push Reg.RBP)
+@@ -2275,10 +2323,13 @@
+                 | "cpu_vmrun_regs" ->
+                     // As cpu_vmrun, but the guest GPR save area is an argument
+                     // (kept at [RSP] across VMRUN) instead of [0xE00].
++                    // The guest clobbers every caller-save register: spill.
++                    let spillCode = spillCallerSaveRegs ctx
+                     let loadSave = loadAtom ctx args.[1]
+                     let loadVmcb = loadAtom ctx args.[0]
+                     freeAtoms ctx args
+                     SA.seqList [
++                        spillCode
+                         SA.Instr(X64.push Reg.RBX)
+                         SA.Instr(X64.push Reg.RBP)
+                         SA.Instr(X64.push arch.RegAlloc)
+@@ -2289,8 +2340,22 @@
+                         SA.Instr(X64.push Reg.RAX)                       // [rsp] = save area
+                         loadVmcb                                         // RAX = VMCB (RBP-relative loads still valid)
+                         SA.Instr(movRegMemDisp8 Reg.RCX Reg.RSP 0y)
+-                        SA.Instr(movRegMemDisp8 Reg.RSI Reg.RCX 48y)     // guest RSI
+-                        SA.Instr(movRegMemDisp8 Reg.RDI Reg.RCX 56y)     // guest RDI
++                        // Load all guest GPRs (same layout as the save below;
++                        // guest RAX comes from the VMCB). RCX, the base, last.
++                        SA.Instr(movRegMemDisp8 Reg.RDX Reg.RCX 16y)
++                        SA.Instr(movRegMemDisp8 Reg.RBX Reg.RCX 24y)
++                        SA.Instr(movRegMemDisp8 Reg.RBP Reg.RCX 40y)
++                        SA.Instr(movRegMemDisp8 Reg.RSI Reg.RCX 48y)
++                        SA.Instr(movRegMemDisp8 Reg.RDI Reg.RCX 56y)
++                        SA.Instr(movRegMemDisp8 Reg.R8 Reg.RCX 64y)
++                        SA.Instr(movRegMemDisp8 Reg.R9 Reg.RCX 72y)
++                        SA.Instr(movRegMemDisp8 Reg.R10 Reg.RCX 80y)
++                        SA.Instr(movRegMemDisp8 Reg.R11 Reg.RCX 88y)
++                        SA.Instr(movRegMemDisp8 arch.RegAlloc Reg.RCX 96y)
++                        SA.Instr(movRegMemDisp8 Reg.R13 Reg.RCX 104y)
++                        SA.Instr(movRegMemDisp8 arch.RegCtx Reg.RCX 112y)
++                        SA.Instr(movRegMemDisp8 Reg.R15 Reg.RCX 120y)
++                        SA.Instr(movRegMemDisp8 Reg.RCX Reg.RCX 8y)
+                         SA.Instr(vmrun())
+                         SA.Instr(X64.push Reg.RAX)                       // save VMCB addr
+                         SA.Instr(movRegMemDisp8 Reg.RAX Reg.RSP 8y)      // RAX = save area
+--- compiler/ObjectLayout.fs	2026-12-14 22:34:22.171017454 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/handoff/K/overlay/compiler/ObjectLayout.fs	2026-12-15 03:36:01.277595213 -0800
+@@ -77,6 +77,7 @@
+ /// Maps typeId → pointer bitmask (bit N = 1 means slot N is a GC pointer)
+ type TypeDescTable() =
+     let entries = System.Collections.Generic.List<uint64>()
++    let named = System.Collections.Generic.Dictionary<string, int>()
+ 
+     /// Register a new type descriptor, returns typeId
+     member _.Register(pointerSlots: bool[]) : int =
+@@ -88,6 +89,16 @@
+         entries.Add(bitmask)
+         id
+ 
++    /// One descriptor per key (e.g. "Type/tag/fieldCount"), so every object
++    /// of a record type / union case carries the same typeId (typeIdOf<'T>).
++    member this.RegisterNamed(key: string, pointerSlots: bool[]) : int =
++        match named.TryGetValue key with
++        | true, id -> id
++        | _ ->
++            let id = this.Register(pointerSlots)
++            named.[key] <- id
++            id
++
+     member _.GetBitmask(typeId: int) : uint64 =
+         if typeId >= 0 && typeId < entries.Count then entries.[typeId]
+         else 0UL
+--- compiler/Main.fs	2026-12-15 03:12:35.712834515 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/handoff/K/overlay/compiler/Main.fs	2026-12-15 03:36:01.277779622 -0800
+@@ -1226,6 +1226,9 @@
+ let cpuStgi () : unit = ()
+ [<CompilerIntrinsic("struct_at")>]
+ let structAt<'T> (addr: int) : 'T = Unchecked.defaultof<'T>
++/// Type id carried in the header of every object of record type 'T
++[<CompilerIntrinsic("type_id_of")>]
++let typeIdOf<'T> () : int = 0
+ 
+ // Crypto intrinsics (Crypto*.fs). Pointer + length API over caller memory
+ // (bufs / stack); `feat` = cryptoCpuFeatures () mask (1 AES-NI, 2 PCLMULQDQ,

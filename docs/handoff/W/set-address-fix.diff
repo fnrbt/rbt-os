@@ -1,0 +1,26 @@
+--- a/device/fsc_intel_gpu.c  (fsc_usb_handle_control, as handed over at 22:07)
++++ b/device/fsc_intel_gpu.c
+@@ fsc_usb_handle_control
+     FscUsbModelState *u = FSC_USB_MODEL(dev);
+-    bool in = dev->setup_buf[0] & USB_DIR_IN;
++    bool in = request & (USB_DIR_IN << 8);
++    uint8_t setup[8];
+     int rc;
+ 
+     if (!u->core.m || !u->core.started) {
+         p->status = USB_RET_STALL;
+         return;
+     }
++    /*
++     * Rebuild the SETUP packet from the arguments, not dev->setup_buf: HCDs
++     * also call handle_control directly (xHCI's Address Device sends
++     * SET_ADDRESS that way), and then setup_buf holds the previous request.
++     */
++    setup[0] = request >> 8;
++    setup[1] = request & 0xff;
++    stw_le_p(&setup[2], value);
++    stw_le_p(&setup[4], index);
++    stw_le_p(&setup[6], length);
+     u->st_ctrl++;
+-    rc = u->uapi.control(u->core.m, dev->setup_buf, data, length);
++    rc = u->uapi.control(u->core.m, setup, data, length);

@@ -1,0 +1,21 @@
+Track T unsubmitted work: ELAN (native elan_i2c) second touchpad, model side.
+Baseline: shared tree at wave 1215-0057xx (d4a6c70f) plus later landings; these files apply on current master.
+
+Files (repo-relative):
+  fakehid/Core/ElanI2c.fs        NEW  ELAN I2C target (II2cTarget): 16-bit LE register protocol, reset ack 00 00,
+                                      30-byte device desc (0x0001), 158-byte report desc (0x0002), ID regs
+                                      (pattern 1, IC type 0x0D, product 0x0074 -> no QUICK_WAKEUP / ASUS quirks),
+                                      STAND reset/wake/sleep, SET mode, POWER (0x0307), 34-byte 0x5D reports
+                                      (5 fingers, slot = finger index, y flipped), irq pulsed per report (level+edge
+                                      hosts), pressure alternates per report so evdev never drops a frame,
+                                      gesture start: `start ptp` = on abs mode; `start host` = after a
+                                      sleep/power-off + resume (suspend/resume is the Linux trigger).
+  fakehid/Core/Model.fs          --pad ptp|elan, --elan-addr 0x15; attaches ElanTouchpad; Summary/Passed include it.
+  fakehid/Core/FakeHid.Core.fsproj  Compile ElanI2c.fs after Ptp.fs.
+  fakehid/Core/Tests/Tests.fs    ELAN section: probe byte, reset ack + irq, descriptors, ID regs, abs mode,
+                                      power off/on + reset (resume), all frames delivered, decode of finger 0, 2-finger frame.
+  fakehid/harness/gen_ssdt.py    --pad elan: _HID ELAN0634, no _CID/_DSM, addr 0x15, Edge on apic / Level on gpio.
+                                      PTP output verified byte-identical to the old generator; both elan variants compile with iasl.
+
+State: an earlier revision (before the per-report irq pulse, alternating pressure and the `start host`-after-resume trigger) BUILT and passed Core tests (ALL OK, ELAN section all ok). The final files here are not rebuilt yet.
+First thing to do: rebuild + rerun fakehid/Core/Tests (tools/build/dn run -c Release in a private copy).

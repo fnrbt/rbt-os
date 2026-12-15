@@ -1,0 +1,51 @@
+--- /home/dave/Dev/fsc/fakenic/Core/Igc.fs	2026-12-15 03:35:13.971538136 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackI/wave5/fakenic/Core/Igc.fs	2026-12-15 03:35:13.970175004 -0800
+@@ -96,6 +96,13 @@
+     let mutable inRx = false
+     let mutable framesSent = 0L
+     let mutable framesRecv = 0L
++    // offload accounting (Summary; the Linux/OS harnesses prove the paths ran)
++    let mutable tsoPkts = 0L          // TSE super-frames
++    let mutable tsoSegs = 0L          // frames cut from them
++    let mutable txCsumPkts = 0L       // frames with IXSM/TXSM insertion
++    let mutable rxCsumPkts = 0L       // frames with RXCSUM status (IPCS/TCPCS/UDPCS)
++    let mutable rxHashPkts = 0L       // frames delivered with an RSS hash type
++    let rxQueuePkts = Array.zeroCreate<int64> igcMaxQueues
+     let mutable framesLooped = 0L
+     let mutable framesDropped = 0L
+ 
+@@ -510,6 +517,11 @@
+                                 wr (regRdh q) (u h)
+                                 countRxGood f len
+                                 framesRecv <- framesRecv + 1L
++                                rxQueuePkts.[q] <- rxQueuePkts.[q] + 1L
++                                if status &&& (u rxdStatIpcs ||| u rxdStatTcpcs ||| u rxdStatUdpcs) <> 0u then
++                                    rxCsumPkts <- rxCsumPkts + 1L
++                                if rssType <> rssTypeNone && (rd regMrqc &&& u mrqcRssMask) = u mrqcEnableRss then
++                                    rxHashPkts <- rxHashPkts + 1L
+                                 queueCause false q
+                                 len0
+ 
+@@ -590,6 +602,8 @@
+                 let l4 = maclen + iplen
+                 let total = data.Length - hdr
+                 let nseg = max 1 ((total + mss - 1) / mss)
++                tsoPkts <- tsoPkts + 1L
++                tsoSegs <- tsoSegs + int64 nseg
+                 let seq0 = be32 data (l4 + 4)
+                 let ipid0 = if isV4 then be16 data (l3 + 4) else 0
+                 let flags0 = int data.[l4 + 13]
+@@ -620,6 +634,7 @@
+                     finish f
+         else
+             let f = Array.copy data
++            if ixsm || txsm then txCsumPkts <- txCsumPkts + 1L
+             if ixsm && maclen > 0 then ipv4HdrChecksum f maclen iplen
+             if txsm then
+                 if maclen = 0 && iplen = 0 then lint "tx-csum-ctx" "TXSM with an empty context"
+@@ -1211,4 +1226,4 @@
+     member _.Passed = lintCount = 0
+ 
+     member _.Summary() =
+-        $"""resets={resets} irqs={irqCount} tx={framesSent} rx={framesRecv} looped={framesLooped} dropped={framesDropped} linkups={phy.LinkUps} nvm_flash_updates={nvm.FlashUpdates} lint={lintCount}"""
++        $"""resets={resets} irqs={irqCount} tx={framesSent} rx={framesRecv} looped={framesLooped} dropped={framesDropped} linkups={phy.LinkUps} nvm_flash_updates={nvm.FlashUpdates} tso={tsoPkts}/{tsoSegs} txcsum={txCsumPkts} rxcsum={rxCsumPkts} rxhash={rxHashPkts} rxq={String.Join(",", rxQueuePkts)} lint={lintCount}"""

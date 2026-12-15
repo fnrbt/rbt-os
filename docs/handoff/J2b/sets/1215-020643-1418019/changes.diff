@@ -1,0 +1,788 @@
+--- a/fakegpu/harness/j2_content_check.py
++++ b/fakegpu/harness/j2_content_check.py
+@@ -0,0 +1,32 @@
++# j2_content_check.py GOLDEN_DIR NAME W H [band x,y,w,h]  (run before blessing a J2 golden)
++# Independent check of a candidate golden pair (not "whatever came out"):
++#  pipe A = the primary demo scene: pixel-equal to the pre-existing,
++#           reviewed s-dp1080_pipeA.png outside the kernel-console band;
++#  pipe B = exactly the mode's resolution W x H; its top-left box is the
++#           mirror of pipe A (pixel-equal, band included: same frame) and
++#           everything outside that box is black.
++import sys
++from PIL import Image, ImageChops
++gd, name, W, H = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
++band = tuple(int(v) for v in (sys.argv[5] if len(sys.argv) > 5 else "0,518,1024,250").split(","))
++ref = Image.open("/home/dave/Dev/fsc/fakegpu/harness/reference/j2/s-dp1080_pipeA.png").convert("RGB")
++a = Image.open(f"{gd}/{name}_pipeA.png").convert("RGB")
++b = Image.open(f"{gd}/{name}_pipeB.png").convert("RGB")
++fails = []
++if a.size != ref.size: fails.append(f"pipe A size {a.size} != {ref.size}")
++else:
++    m1, m2 = a.copy(), ref.copy()
++    x, y, w, h = band
++    for im in (m1, m2): im.paste((0, 0, 0), (x, y, x + w, y + h))
++    d = ImageChops.difference(m1, m2).getbbox()
++    if d: fails.append(f"pipe A differs from reviewed demo scene at {d}")
++if b.size != (W, H): fails.append(f"pipe B size {b.size} != {(W, H)}")
++else:
++    aw, ah = a.size
++    bw, bh = min(aw, W), min(ah, H)
++    d = ImageChops.difference(a.crop((0, 0, bw, bh)), b.crop((0, 0, bw, bh))).getbbox()
++    if d: fails.append(f"pipe B mirror box differs at {d}")
++    rest = b.copy(); rest.paste((0, 0, 0), (0, 0, bw, bh))
++    if rest.getbbox(): fails.append(f"pipe B not black outside the mirror box: {rest.getbbox()}")
++print(("CONTENT OK " if not fails else "CONTENT FAIL ") + name + " " + "; ".join(fails))
++sys.exit(1 if fails else 0)
+--- a/fakegpu/harness/reference/j2/PROVENANCE.txt
++++ b/fakegpu/harness/reference/j2/PROVENANCE.txt
+@@ -0,0 +1,15 @@
++J2 display goldens (accept_modeset.sh NAME -> <NAME>_pipe<P>.png)
++
++Pre-existing (landed with J2/1214-224250, reviewed since):
++  s-dp1080, s-hdmi1080
++
++Blessed fresh 2026-12-15 (no prior history), each only from a run that was
++Linux strict PASS + HWLINT 0 AND passed fakegpu/harness/j2_content_check.py
++(pipe A pixel-equal to the reviewed s-dp1080 demo scene outside the console
++band; pipe B exactly the mode's resolution, mirror of pipe A in its top-left
++box, black elsewhere):
++  s-dp1440 s-dp4k s-hdmi4k                         (ADL-S, port F / TC3)
++  p-b-dp1080 p-b-hdmi1080 p-b-hdmi4k               (ADL-P, DDI B)
++  p-tc1 p-tc2-x2 p-tc3-hdmi p-tc4-4k p-tc3-tbt     (ADL-P Type-C: DP-alt x4,
++                                                    DP-alt x2, legacy HDMI,
++                                                    DP-alt 4K, Thunderbolt)
+--- a/fakegpu/harness/reference/j2/hp-tbt.ctl
++++ b/fakegpu/harness/reference/j2/hp-tbt.ctl
+@@ -0,0 +1,4 @@
++hotplug service started	unplug port=tc1
++unplugged: outputs off \(#1\)	plug port=tc3 tc-mode=tbt
++plugged: pipe B lit \(#2\)	unplug port=tc3
++unplugged: outputs off \(#3\)	plug port=tc2 tc-mode=dp-alt:2
+Binary file fakegpu/harness/reference/j2/p-b-dp1080_pipeA.png changed
+Binary file fakegpu/harness/reference/j2/p-b-dp1080_pipeB.png changed
+Binary file fakegpu/harness/reference/j2/p-b-hdmi1080_pipeA.png changed
+Binary file fakegpu/harness/reference/j2/p-b-hdmi1080_pipeB.png changed
+Binary file fakegpu/harness/reference/j2/p-b-hdmi4k_pipeA.png changed
+Binary file fakegpu/harness/reference/j2/p-b-hdmi4k_pipeB.png changed
+Binary file fakegpu/harness/reference/j2/p-tc1_pipeA.png changed
+Binary file fakegpu/harness/reference/j2/p-tc1_pipeB.png changed
+Binary file fakegpu/harness/reference/j2/p-tc2-x2_pipeA.png changed
+Binary file fakegpu/harness/reference/j2/p-tc2-x2_pipeB.png changed
+Binary file fakegpu/harness/reference/j2/p-tc3-hdmi_pipeA.png changed
+Binary file fakegpu/harness/reference/j2/p-tc3-hdmi_pipeB.png changed
+Binary file fakegpu/harness/reference/j2/p-tc3-tbt_pipeA.png changed
+Binary file fakegpu/harness/reference/j2/p-tc3-tbt_pipeB.png changed
+Binary file fakegpu/harness/reference/j2/p-tc4-4k_pipeA.png changed
+Binary file fakegpu/harness/reference/j2/p-tc4-4k_pipeB.png changed
+Binary file fakegpu/harness/reference/j2/s-dp1440_pipeA.png changed
+Binary file fakegpu/harness/reference/j2/s-dp1440_pipeB.png changed
+Binary file fakegpu/harness/reference/j2/s-dp4k_pipeA.png changed
+Binary file fakegpu/harness/reference/j2/s-dp4k_pipeB.png changed
+Binary file fakegpu/harness/reference/j2/s-hdmi4k_pipeA.png changed
+Binary file fakegpu/harness/reference/j2/s-hdmi4k_pipeB.png changed
+--- a/os/files.txt
++++ b/os/files.txt
+@@ -21,6 +21,8 @@
+ os/gpu_virtio.fs
+ os/intel_vbt.fs
+ os/gpu_intel.fs
++os/intel_info.fs
++os/intel_platforms.fs
+ os/intel_disp.fs
+ os/intel_dpaux.fs
+ os/intel_tc.fs
+--- a/os/intel_disp.fs
++++ b/os/intel_disp.fs
+@@ -17,7 +17,6 @@
+ // Names: md* (modeset).  Uses intelRd/intelWr/intelBar0 from gpu_intel.fs.
+ // ============================================================================
+ 
+-let mutable mdAdlp = 0             // 1 = display 13 (ADL-P), 0 = display 12 (ADL-S)
+ let mutable mdRefKHz = 24000       // display reference clock (DSSM)
+ let mutable mdCdclk = 0            // current CDCLK (kHz), 0 = PLL off
+ let mutable mdCdclkVco = 0
+@@ -102,14 +101,14 @@
+ let mdWaitFusePg (pg: int) = mdWait regFuse (mdBit (27 - pg)) (mdBit (27 - pg)) 1000
+ 
+ // Well idx of a pipe's well (pipe A has none on display 12: it is in PW_1).
+-let mdPipeWell (pipe: int) = if mdAdlp = 1 then 5 + pipe else pipe + 1
++let mdPipeWell (pipe: int) = (mdI ()).PipeWellBase + pipe
+ 
+ let mdPipeWellOn (pipe: int) =
+-    if mdAdlp = 0 && pipe = 0 then 1
++    if (mdI ()).PipeAInPg1 = 1 && pipe = 0 then 1
+     else
+     let idx = mdPipeWell pipe
+     let ok = mdWellOn regPwrCtl idx
+-    let pg = if mdAdlp = 1 then idx + 1 else idx + 1
++    let pg = idx + 1
+     let f = mdWaitFusePg pg
+     ok &&& f
+ 
+@@ -119,9 +118,9 @@
+ // ----------------------------------------------------------------------------
+ let mdPhyBases : int[] = [| 0x162000; 0x6C000; 0x160000; 0x161000; 0x16B000 |]
+ let mdPhyBase (phy: int) = mdPhyBases.[phy]
+-let mdPhyCount () = if mdAdlp = 1 then 2 else 5
+-let mdPhyHasMisc (phy: int) = if mdAdlp = 1 then 1 elif phy = 0 then 1 else 0
+-let mdPhyMaster (phy: int) = if phy = 0 then 1 elif mdAdlp = 0 && phy = 3 then 1 else 0
++let mdPhyCount () = (mdI ()).ComboPhys
++let mdPhyHasMisc (phy: int) = ((mdI ()).PhyMiscMask >>> phy) &&& 1
++let mdPhyMaster (phy: int) = ((mdI ()).PhyMasterMask >>> phy) &&& 1
+ let regPhyMisc (phy: int) = 0x64C00 + phy * 4
+ 
+ // Register offsets inside a combo PHY block.
+@@ -196,18 +195,11 @@
+ let regCdclkPll = 0x46070
+ let regDssm = 0x51004
+ 
+-let mdIclCdclk19 : int[] = [| 172800; 18; 192000; 20; 307200; 32; 326400; 68; 556800; 58; 652800; 68 |]
+-let mdIclCdclk24 : int[] = [| 180000; 15; 192000; 16; 312000; 26; 324000; 54; 552000; 46; 648000; 54 |]
+-let mdIclCdclk38 : int[] = [| 172800; 9; 192000; 10; 307200; 16; 326400; 34; 556800; 29; 652800; 34 |]
+-let mdAdlpCdclk19 : int[] = [| 172800; 27; 192000; 20; 307200; 32; 556800; 58; 652800; 68 |]
+-let mdAdlpCdclk24 : int[] = [| 176000; 22; 192000; 16; 312000; 26; 552000; 46; 648000; 54 |]
+-let mdAdlpCdclk38 : int[] = [| 179200; 14; 192000; 10; 307200; 16; 556800; 29; 652800; 34 |]
++// (cdclk tables: device info, intel_platforms.fs)
+ 
+ let mdCdclkTable () =
+-    if mdAdlp = 1 then
+-        if mdRefKHz = 19200 then mdAdlpCdclk19 elif mdRefKHz = 38400 then mdAdlpCdclk38 else mdAdlpCdclk24
+-    else
+-        if mdRefKHz = 19200 then mdIclCdclk19 elif mdRefKHz = 38400 then mdIclCdclk38 else mdIclCdclk24
++    let i = mdI ()
++    if mdRefKHz = 19200 then i.Cdclk19 elif mdRefKHz = 38400 then i.Cdclk38 else i.Cdclk24
+ 
+ // Lowest table cdclk >= min (bxt_calc_cdclk); the max if none.
+ let mdCalcCdclk (minKHz: int) =
+@@ -289,7 +281,7 @@
+     if ready = 0 then putS "[MODESET] PCU did not acknowledge the CDCLK change\n"
+     let vco = ratio * mdRefKHz
+     if mdCdclkVco <> vco then
+-        if mdAdlp = 1 && mdCdclkVco > 0 then
++        if mdHas featCdclkCrawl = 1 && mdCdclkVco > 0 then
+             let _ = mdCdclkCrawl ratio
+             ()
+         else
+@@ -332,14 +324,14 @@
+ // DBUF slices + MBUS + BW buddy (icl_dbuf_enable / tgl_bw_buddy_init).
+ // ----------------------------------------------------------------------------
+ let regDbufCtl (s: int) = if s = 0 then 0x45008 elif s = 1 then 0x44FE8 elif s = 2 then 0x44300 else 0x44304
+-let mdDbufSlices () = if mdAdlp = 1 then 4 else 2
++let mdDbufSlices () = (mdI ()).DbufSlices
+ 
+ // DBUF_CTL: request bit 31, state bit 30, tracker state service 8 (22:19).
+ let mdDbufSet (mask: int) =
+     let mutable s = 0
+     while s < mdDbufSlices () do
+         let r = regDbufCtl s
+-        let tracker = if mdAdlp = 1 then 0 else (8 <<< 19)
++        let tracker = (mdI ()).DbufTracker
+         let cur = ((intelRd r) &&& ~~~((mdBit 31) ||| (0xF <<< 19))) ||| tracker
+         let v = if (mask >>> s) &&& 1 = 1 then cur ||| (mdBit 31) else cur
+         intelWr r v
+@@ -351,7 +343,7 @@
+         s <- s + 1
+ 
+ let mdMbusInit () =
+-    if mdAdlp = 0 then
++    if mdHas featMbusXelpd = 0 then
+         // MBUS_ABOX{0,1,2}_CTL: BT_CREDITS_POOL1 16, POOL2 16, B_CREDITS 1,
+         // BW_CREDITS 1 (icl_mbus_init).
+         intelWr 0x45038 0x00111010
+@@ -368,7 +360,7 @@
+     // GEN11_CHICKEN_DCPR_2: DCPR_MASK_MAXLATENCY_MEMUP_CLR | DCPR_MASK_LPMODE |
+     // DCPR_SEND_RESP_IMM | DCPR_CLEAR_MEMSTAT_DIS.
+     intelWr 0x46434 0x0F000000
+-    if mdAdlp = 1 then intelWr 0x4421C (-1)
++    if mdHas featErrFatalMask = 1 then intelWr 0x4421C (-1)
+ 
+ // ----------------------------------------------------------------------------
+ // Display interrupts: everything masked and acked, then the pipe and hotplug
+@@ -413,9 +405,10 @@
+ 
+ let mdPipeWellsOn () =
+     let mutable ok = mdWellAndFuse 1
+-    let lo = if mdAdlp = 1 then 5 else 2
++    let i = mdI ()
++    let lo = i.PipeWellBase + i.PipeAInPg1
+     let mutable idx = lo
+-    while idx < lo + (if mdAdlp = 1 then 4 else 3) do
++    while idx < lo + (i.Pipes - i.PipeAInPg1) do
+         let r = mdWellAndFuse idx
+         ok <- ok &&& r
+         idx <- idx + 1
+@@ -427,7 +420,7 @@
+     intelWr 0xC2020 (mdBit 15)         // SOUTH_DSPCLK_GATE_D: PCH_DPMGUNIT_CLK_GATE_DISABLE
+     mdRmw 0x46408 0 (mdBit 4)          // HSW_NDE_RSTWRN_OPT: PCH reset handshake
+     mdPhysInit ()
+-    if mdAdlp = 1 then mdRmw 0x46430 0 (mdBit 15)   // GEN8_CHICKEN_DCPR_1 (Wa_14011508470)
++    if mdHas featWa14011508470 = 1 then mdRmw 0x46430 0 (mdBit 15)   // GEN8_CHICKEN_DCPR_1 (Wa_14011508470)
+     let pw1 = mdWellOn regPwrCtl 0
+     let pg = mdWaitFusePg 1
+     if pw1 = 0 || pg = 0 then putS "[MODESET] PW_1 enable TIMEOUT\n"
+--- a/os/intel_dp.fs
++++ b/os/intel_dp.fs
+@@ -4,9 +4,8 @@
+ // ============================================================================
+ // Outputs and DisplayPort (track J2).
+ //
+-// Output slots: ADL-S = port A (eDP) + TC1..TC4 (DDI D..G on combo PHYs
+-// B..E); ADL-P = ports A (eDP) and B (combo PHYs A, B).  Type-C PHY ports
+-// of ADL-P are not driven yet.
++// Output slots: per platform in the device info (port, PHY type, HPD,
++// GMBUS pin); see intel_platforms.fs.
+ //
+ // DP: DPCD caps, link configuration choice (lowest rate, then fewest lanes,
+ // that carries the mode, as intel_dp_compute_link_config; eDP uses its max),
+@@ -14,19 +13,16 @@
+ // requests, channel equalisation with TPS2/3/4, fallback on failure).
+ // ============================================================================
+ 
+-let moSlots () = if mdAdlp = 1 then 6 else 5
+-let moPortS : int[] = [| 0; 3; 4; 5; 6 |]
+-let moPortP : int[] = [| 0; 1; 3; 4; 5; 6 |]
+-let moPort (s: int) = if mdAdlp = 1 then moPortP.[s] else moPortS.[s]
+-let moPhy (s: int) = s
+-// ADL-P Type-C slot (TC1..TC4 = slots 2..5): 1 if so.
+-let moIsTc (s: int) = if mdAdlp = 1 && s >= 2 then 1 else 0
+-let moTc (s: int) = s - 2
+-// SDE (PCH) hotplug bit: ADL-S DDI A 16, TC n 23+n; ADL-P DDI A 16, B 17,
+-// TC n (legacy) 23+n.  (ADL-P DP-alt / TBT: north DE HPD, see intel_hpd.)
+-let moHpdBit (s: int) = if s = 0 then 16 elif mdAdlp = 1 && s = 1 then 17 elif mdAdlp = 1 then 22 + s else 23 + s
+-// GMBUS pin: ADL-S A 1, TC n n+8; ADL-P A 1, B 2, TC n n+8.
+-let moPin (s: int) = if s = 0 then 1 elif mdAdlp = 1 && s = 1 then 2 elif mdAdlp = 1 then 7 + s else 8 + s
++// Output slots come from the device info (intel_info.fs / intel_platforms.fs).
++let moSlots () = (mdI ()).Ports.Length
++let moPort (s: int) = (mdPt s).Port
++let moPhy (s: int) = (mdPt s).Phy
++// Type-C port (TC subsystem: FIA, PHY ownership, TC-cold): 1 if so.
++let moIsTc (s: int) = if (mdPt s).Tc >= 0 then 1 else 0
++let moTc (s: int) = (mdPt s).Tc
++// SDE (PCH) hotplug bit.  (Type-C DP-alt / TBT: north DE HPD, intel_hpd.)
++let moHpdBit (s: int) = (mdPt s).SdeBit
++let moPin (s: int) = (mdPt s).Pin
+ 
+ // Per-slot state.
+ let moKind : int[] = Array.zeroCreate 6        // 0 none, 1 DP, 2 HDMI, 3 DVI, 4 eDP
+@@ -54,13 +50,10 @@
+ let mdPutSlot (s: int) =
+     putS "port "
+     putc (65 + moPort s)
+-    if s > 0 && mdAdlp = 0 then
++    let l = (mdPt s).Label
++    if l > 0 then
+         putS " (TC"
+-        putd s
+-        putc 41
+-    if moIsTc s = 1 then
+-        putS " (TC"
+-        putd (s - 1)
++        putd l
+         putc 41
+ 
+ // ----------------------------------------------------------------------------
+@@ -163,7 +156,7 @@
+     if mdPe = 3 then v2 ||| 0x20 else v2
+ 
+ let mdApplyLevels (s: int) =
+-    mdSetLevels (moPhy s) 0 (if moKind.[s] = 4 then 1 else 0) moRate.[s] moLanes.[s] (mdDpLevel mdVs mdPe)
++    mdSetLevels s 0 (if moKind.[s] = 4 then 1 else 0) moRate.[s] moLanes.[s] (mdDpLevel mdVs mdPe)
+ 
+ // TRAINING_PATTERN_SET plus TRAINING_LANEx_SET in one write.
+ let mdWritePattern (s: int) (pat: int) =
+--- a/os/intel_hpd.fs
++++ b/os/intel_hpd.fs
+@@ -137,17 +137,17 @@
+     let mutable s = 0
+     while s < moSlots () do
+         mdHpdMask <- mdHpdMask ||| (1 <<< (moHpdBit s))
++        let pt = mdPt s
++        if pt.PulseCtl = 0 then ddi <- ddi ||| (8 <<< pt.PulseShift)
++        else tc <- tc ||| (8 <<< pt.PulseShift)
+         if moIsTc s = 1 then
+-            tc <- tc ||| (8 <<< (4 * moTc s))
+             mdDeHpdMask <- mdDeHpdMask ||| (1 <<< (16 + moTc s)) ||| (1 <<< moTc s)
+-        elif s = 0 || mdAdlp = 1 then ddi <- ddi ||| (8 <<< (4 * moPort s))
+-        else tc <- tc ||| (8 <<< (4 * (s - 1)))
+         s <- s + 1
+     intelWr regHpdFilter 0xF8
+     intelWr regSdeImr ((intelRd regSdeImr) &&& ~~~mdHpdMask)
+     intelWr regHotplugDdi ddi
+     intelWr regHotplugTc tc
+-    if mdAdlp = 1 then
++    if mdHas featNorthTcHpd = 1 then
+         // Type-C DP-alt / TBT: north GEN11_TC/TBT_HOTPLUG_CTL + DE HPD IMR.
+         intelWr regTcHotplug (tc &&& 0x8888)
+         intelWr regTbtHotplug (tc &&& 0x8888)
+@@ -155,8 +155,8 @@
+     mdHpdOn <- 1
+ 
+ // Sticky pulse status of slot s from SHOTPLUG_CTL: 2 = long, 1 = short.
+-let mdPulseReg (s: int) = if moIsTc s = 1 then regHotplugTc elif s = 0 || mdAdlp = 1 then regHotplugDdi else regHotplugTc
+-let mdPulseShift (s: int) = if moIsTc s = 1 then 4 * moTc s elif s = 0 || mdAdlp = 1 then 4 * moPort s else 4 * (s - 1)
++let mdPulseReg (s: int) = if (mdPt s).PulseCtl = 0 then regHotplugDdi else regHotplugTc
++let mdPulseShift (s: int) = (mdPt s).PulseShift
+ 
+ // ----------------------------------------------------------------------------
+ // Cold start.
+@@ -167,7 +167,7 @@
+     let ctl = intelRd regPwrCtl
+     let pw1 = ctl &&& 1
+     if pw1 = 0 then 0
+-    elif mdAdlp = 0 && p = 0 then 1
++    elif (mdI ()).PipeAInPg1 = 1 && p = 0 then 1
+     else (ctl >>> (2 * (mdPipeWell p))) &&& 1
+ 
+ let mdFirmwareLit () =
+@@ -594,7 +594,7 @@
+         pciEnableMemoryBusMaster gpuPciBus gpuPciDev gpuPciFunc
+         let mapped = if intelBar0 = 0 then 0 else pageMapIdentityRange intelBar0 intelBar0Bytes
+         if mapped = 1 then
+-            mdAdlp <- intelIsDisplay13Id gpuPciDid
++            mdInfoInit gpuPciDid
+             if mdFirmwareLit () = 0 then mdColdStart () else mdAdoptFirmware ()
+     if intelBound = 0 && mdCoreUp = 1 then
+         gpuOutModeCountHook <- fun o -> mdOutModeCount o
+--- a/os/intel_info.fs
++++ b/os/intel_info.fs
+@@ -0,0 +1,80 @@
++[<AutoOpen>]
++module IntelInfo
++
++// ============================================================================
++// Display device info (track J2), the OS counterpart of i915's
++// intel_display_device_info: one static record per platform, selected at
++// bind from the PCI id.  Generic modeset code asks it capabilities (PHY type
++// of a port, DBUF slices, feature bits) and never "which platform is this".
++// Per-PHY code is reached by a dispatch on the port's PHY type.
++//
++// Adding a platform = a new info record in intel_platforms.fs, plus a PHY /
++// PLL module only when the platform brings a genuinely new PHY.
++// ============================================================================
++
++// PHY types (port -> PHY module).
++let phyCombo = 1        // ICL+ combo PHY (DDI A..E on TGL/ADL)
++let phyDkl = 2          // Dekel Type-C PHY (TGL, ADL-P TC1..)
++let phySnps = 3         // Synopsys PHY (DG2)               (no module yet)
++let phyC10 = 4          // MTL+ C10                         (no module yet)
++let phyC20 = 5          // MTL+ C20                         (no module yet)
++let phyTypeMax = 6
++
++// Feature / workaround bits (mdHas).
++let featCdclkCrawl = 1 <<< 0         // CDCLK PLL ratio change by crawling (ADL-P)
++let featDdbFixedSlices = 1 <<< 1     // per-pipe DBUF slice map + MBUS DDB offset (ADL-P)
++let featSagvWmZero = 1 <<< 2         // PLANE_WM_SAGV written 0
++let featPlaneCtlB28 = 1 <<< 3        // PLANE_CTL bit 28 set by i915 on display 13
++let featSetCtxLatency = 1 <<< 4      // TRANS_SET_CONTEXT_LATENCY exists (cleared)
++let featVblankStartZero = 1 <<< 5    // TRANS_VBLANK start field written 0
++let featPipeArbCtl = 1 <<< 6         // PIPE_ARB_CTL bit 13 at transcoder enable
++let featMbusXelpd = 1 <<< 7          // MBUS / BW_BUDDY init as display 13
++let featErrFatalMask = 1 <<< 8       // XELPD_DISPLAY_ERR_FATAL_MASK all ones
++let featWa14011508470 = 1 <<< 9      // GEN8_CHICKEN_DCPR_1 bit 15
++let featNorthTcHpd = 1 <<< 10        // Type-C DP-alt / TBT HPD in the north DE
++
++// One output slot (connector) of a platform.
++type PortInfo =
++    { Port: int         // DDI index (A = 0)
++      Phy: int          // combo PHY index (phyCombo ports), else -1
++      PhyType: int
++      Tc: int           // Type-C port index (TCn = Tc + 1), else -1
++      SdeBit: int       // SDE (PCH) ISR / IMR bit
++      PulseCtl: int     // pulse status in 0 = SHOTPLUG_CTL_DDI, 1 = SHOTPLUG_CTL_TC
++      PulseShift: int   // nibble shift in that register
++      Pin: int          // GMBUS pin pair
++      Label: int        // printed "(TCn)" when > 0
++      TransClk: int }   // TRANS_CLK_SEL value (bits 31:28 field, unshifted)
++
++type DispInfo =
++    { Name: string
++      Ver: int                  // display version
++      Pipes: int
++      Ports: PortInfo[]
++      PipeWellBase: int         // power well idx of pipe p = base + p
++      PipeAInPg1: int           // 1: pipe A lives in PW_1 (no own well)
++      ComboPhys: int
++      PhyMiscMask: int          // combo PHYs with PHY_MISC
++      PhyMasterMask: int        // combo PHYs that are compensation masters
++      DbufSlices: int
++      DbufTracker: int          // DBUF_CTL tracker state service field value
++      Cdclk19: int[]            // (cdclk, ratio) pairs per refclk
++      Cdclk24: int[]
++      Cdclk38: int[]
++      PllCount: int             // combo DPLLs
++      DpclkaHiPhy: int          // first combo PHY on DPCLKA_CFGCR1 (99 = none)
++      DpclkaMod: int            // select shift = (phy % mod) * 2
++      TransDpHbr: int[]         // combo buf-trans: DP up to HBR
++      TransDpHbr2: int[]        //                  DP above HBR
++      TransHdmi: int[]          //                  HDMI
++      PipeChicken: int          // PIPE_CHICKEN value
++      Feat: int }
++
++// The platform records are static data built at boot-time module init
++// (kernel heap, never moved), like i915's const intel_display_device_info:
++// a GC-heap record stored in a global would dangle after the owning proc's
++// next collection (the collector's only roots are the stack and the cleaner
++// table).  Bind only selects one (mdPlatIdx).  For the same reason PHY
++// dispatch is a match on the port's PHY type in one place per operation
++// (intel_pll.fs / intel_modeset.fs), not a closure table.
++let mutable mdPlatIdx = -1
+--- a/os/intel_modeset.fs
++++ b/os/intel_modeset.fs
+@@ -108,7 +108,7 @@
+        0x3000; 0x2001; 0x2010; 0x2011; 0x2100; 0x2201; 0x2210; 0x2211 |]
+ 
+ let mdPipeSlices (p: int) (mask: int) =
+-    if mdAdlp = 1 then (if p = 0 || p = 3 then 3 else 0xC)
++    if mdHas featDdbFixedSlices = 1 then (if p = 0 || p = 3 then 3 else 0xC)
+     else (mdTglSlices.[mask &&& 0xF] >>> (4 * p)) &&& 0xF
+ 
+ let mdLowBit (m: int) =
+@@ -132,7 +132,7 @@
+     let sl = mdPipeSlices p mask
+     let rs = (mdLowBit sl) * 1024
+     let re = ((mdHighBit sl) + 1) * 1024
+-    let mbus = if mdAdlp = 1 && (sl &&& 3) = 0 then 2048 else 0
++    let mbus = if mdHas featDdbFixedSlices = 1 && (sl &&& 3) = 0 then 2048 else 0
+     let mutable wt = 0
+     let mutable ws = 0
+     let mutable q = 0
+@@ -166,8 +166,9 @@
+         intelWr (regPlaneWm p 0 l) v
+         l <- l + 1
+     intelWr (regPlaneWmTrans p 0) ((1 <<< 31) ||| (b + 14))
+-    intelWr (regPlaneWmSagv p 0) (if mdAdlp = 1 then 0 else v)
+-    intelWr (regPlaneWmSagv p 0 + 4) (if mdAdlp = 1 then 0 else v)
++    let sv = if mdHas featSagvWmZero = 1 then 0 else v
++    intelWr (regPlaneWmSagv p 0) sv
++    intelWr (regPlaneWmSagv p 0 + 4) sv
+ 
+ let mdBufCfg (s: int) (e: int) = s ||| ((e - 1) <<< 16)
+ 
+@@ -241,7 +242,7 @@
+     intelWr (regPlaneColorCtl p 0) (1 <<< 13)          // plane gamma disable
+     mdPlaneWm p
+     mdWriteDdb p
+-    let ctl = (1 <<< 31) ||| (planeFmtXrgb8888 <<< 24) ||| (if mdAdlp = 1 then 1 <<< 28 else 0)
++    let ctl = (1 <<< 31) ||| (planeFmtXrgb8888 <<< 24) ||| (if mdHas featPlaneCtlB28 = 1 then 1 <<< 28 else 0)
+     intelWr (regPlaneCtl p 0) ctl
+     intelWr (regPlaneSurf p 0) mpGgtt.[p]
+     // let the flip latch (next vblank) before anyone rewrites PLANE_SURF
+@@ -268,13 +269,13 @@
+     let ht = mdModeAt s m mfHtot
+     let va = mdModeAt s m mfVact
+     let vt = mdModeAt s m mfVtot
+-    if mdAdlp = 1 then intelWr (regTr 0x6007C p) 0          // TRANS_SET_CONTEXT_LATENCY
++    if mdHas featSetCtxLatency = 1 then intelWr (regTr 0x6007C p) 0          // TRANS_SET_CONTEXT_LATENCY
+     intelWr (regTr 0x60028 p) 0                               // VSYNCSHIFT
+     intelWr (regTr 0x60000 p) (((ht - 1) <<< 16) ||| (ha - 1))
+     intelWr (regTr 0x60004 p) (((ht - 1) <<< 16) ||| (ha - 1))
+     intelWr (regTr 0x60008 p) (((mdModeAt s m mfHse - 1) <<< 16) ||| (mdModeAt s m mfHss - 1))
+     intelWr (regTr 0x6000C p) (((vt - 1) <<< 16) ||| (va - 1))
+-    intelWr (regTr 0x60010 p) (((vt - 1) <<< 16) ||| (if mdAdlp = 1 then 0 else va - 1))
++    intelWr (regTr 0x60010 p) (((vt - 1) <<< 16) ||| (if mdHas featVblankStartZero = 1 then 0 else va - 1))
+     intelWr (regTr 0x60014 p) (((mdModeAt s m mfVse - 1) <<< 16) ||| (mdModeAt s m mfVss - 1))
+     intelWr (regTr 0x6002C p) 0                               // TRANS_MULT
+ 
+@@ -302,7 +303,7 @@
+     if moLimited.[s] = 1 then mdCscLimited p else intelWr (regCsc p 0x28) 0
+     let lt = (mdModeAt s m mfHtot * 8000 + mpClk.[p] - 1) / mpClk.[p]
+     intelWr (regWmLinetime p) (gpuMin 0x1FF lt)
+-    intelWr (regPipeChicken p) (if mdAdlp = 1 then 0x40008080 else 0x8080)
++    intelWr (regPipeChicken p) (mdI ()).PipeChicken
+ 
+ let mdSyncBits (s: int) (m: int) =
+     let f = mdModeAt s m mfFlags
+@@ -320,7 +321,7 @@
+ let mdTransOn (s: int) (p: int) (m: int) =
+     intelWr (regTr 0x60404 p) 0                               // FUNC_CTL2
+     intelWr (regTr 0x60400 p) ((1 <<< 31) ||| (mdFuncCtl s m))
+-    if mdAdlp = 1 then intelWr (regPipeArbCtl p) (1 <<< 13)
++    if mdHas featPipeArbCtl = 1 then intelWr (regPipeArbCtl p) (1 <<< 13)
+     intelWr (regTransConf p) (1 <<< 31)
+     let _ = mdWait (regTransConf p) (1 <<< 30) (1 <<< 30) 100000
+     ()
+@@ -355,9 +356,10 @@
+ // ----------------------------------------------------------------------------
+ // Clocks for a slot: PLL, DPCLKA mux, DDI IO well, TRANS_CLK_SEL.
+ // ----------------------------------------------------------------------------
+-// TRANS_CLK_SEL: display 13 selects by PHY (Type-C TCn = PHY F+n-1).
+-let mdTransClkVal (s: int) = if moIsTc s = 1 then (moPort s + 3) <<< 28 else (moPort s + 1) <<< 28
+-
++// TRANS_CLK_SEL value of the slot's port (device info).
++let mdTransClkVal (s: int) = (mdPt s).TransClk <<< 28
++
++// --- Dekel (Type-C) PHY module ---
+ let mdClocksOnTc (s: int) (p: int) =
+     let tc = moTc s
+     let l = tcClocksOn tc (moIsDp s) moRate.[s] (if moIsDp s = 1 then moLanes.[s] else 4)
+@@ -367,8 +369,12 @@
+     intelWr (regTransClkSel p) (mdTransClkVal s)
+     l
+ 
+-let mdClocksOn (s: int) (p: int) =
+-    if moIsTc s = 1 then mdClocksOnTc s p else
++let mdClocksOffTc (s: int) = tcClocksOff (moTc s)
++let mdBufBitsTc (s: int) = tcBufBits (moTc s) (moIsDp s) moRate.[s]
++let mdPreBufWaTc (s: int) = tcSoftResetWa (moTc s)
++
++// --- Combo PHY module ---
++let mdClocksOnCombo (s: int) (p: int) =
+     let ok = if moIsDp s = 1 then mdCalcDpPll moRate.[s] else mdCalcWrpll moRate.[s]
+     let pll = if ok = 1 then mdPllAlloc s else -1
+     moPll.[s] <- pll
+@@ -380,13 +386,20 @@
+     intelWr (regTransClkSel p) (mdTransClkVal s)
+     locked
+ 
++let mdClocksOffCombo (s: int) =
++    mdDdiClockOff (moPhy s)
++    mdPllRelease s moPll.[s]
++
++// --- generic ---
++// PHY dispatch (one match per operation; new PHY = new case + module).
++let mdClocksOn (s: int) (p: int) = if mdPhyType s = phyDkl then mdClocksOnTc s p else mdClocksOnCombo s p
++let mdPhyBufBits (s: int) = if mdPhyType s = phyDkl then mdBufBitsTc s else 0
++let mdPhyPreBufWa (s: int) = if mdPhyType s = phyDkl then mdPreBufWaTc s
++
+ let mdClocksOff (s: int) (p: int) =
+     intelWr (regTransClkSel p) 0
+     let _ = mdWellOff regPwrDdi (moPort s)
+-    if moIsTc s = 1 then tcClocksOff (moTc s)
+-    else
+-        mdDdiClockOff (moPhy s)
+-        mdPllRelease s moPll.[s]
++    if mdPhyType s = phyDkl then mdClocksOffTc s else mdClocksOffCombo s
+     moPll.[s] <- -1
+ 
+ // CDCLK for all pipes: >= pixel rate / 2 (two pixels per clock), and
+@@ -410,7 +423,7 @@
+ let mdDdiBufOn (s: int) =
+     let port = moPort s
+     let v = if moIsDp s = 1 then (1 <<< 31) ||| ((moLanes.[s] - 1) <<< 1) else (1 <<< 31)
+-    let tcb = if moIsTc s = 1 then tcBufBits (moTc s) (moIsDp s) moRate.[s] else 0
++    let tcb = mdPhyBufBits s
+     intelWr (mdRegDdiBuf port) (v ||| tcb)
+     let _ = mdWait (mdRegDdiBuf port) (1 <<< 7) 0 600
+     ()
+@@ -424,9 +437,9 @@
+ let mdDpLinkUp (s: int) (p: int) (m: int) =
+     intelWr (regTr 0x60400 p) (mdFuncCtl s m)
+     mdApplyLevels s
+-    mdPowerUpLanes (moPhy s) moLanes.[s]
++    mdPowerUpLanes s moLanes.[s]
+     mdTpCtl p 0
+-    if moIsTc s = 1 then tcSoftResetWa (moTc s)
++    mdPhyPreBufWa s
+     mdDdiBufOn s
+     mdTrainOnce s
+ 
+@@ -526,8 +539,8 @@
+     mdInfoframes s p
+     mdPipeSetup s p m
+     mdTransOn s p m
+-    mdSetLevels (moPhy s) 1 0 moRate.[s] 4 mdHdmiDefaultLevel
+-    mdPowerUpLanes (moPhy s) 4
++    mdSetLevels s 1 0 moRate.[s] 4 mdHdmiDefaultLevel
++    mdPowerUpLanes s 4
+     if moScramble.[s] = 1 then
+         let r = mdScdcWrite (moPin s) 0x20 3
+         if r <> 1 then putS "[MODESET] SCDC write NAK\n"
+--- a/os/intel_platforms.fs
++++ b/os/intel_platforms.fs
+@@ -0,0 +1,113 @@
++[<AutoOpen>]
++module IntelPlatforms
++
++// ============================================================================
++// Platform device-info records (track J2): static data, like i915's const
++// intel_display_device_info tables (see intel_info.fs for why they are
++// boot-time data and bind only selects one).
++//
++// To add a platform: its tables + record below, a slot in mdPlatforms and
++// its PCI ids in mdPlatformOf; only a genuinely new PHY needs a PHY module
++// (and a case in the per-op PHY dispatch).  Generic code is not touched.
++// ============================================================================
++
++// --- data tables ---
++// CDCLK (cdclk, PLL ratio) per refclk: ICL/TGL/ADL-S and ADL-P.
++let mdIclCdclk19 : int[] = [| 172800; 18; 192000; 20; 307200; 32; 326400; 68; 556800; 58; 652800; 68 |]
++let mdIclCdclk24 : int[] = [| 180000; 15; 192000; 16; 312000; 26; 324000; 54; 552000; 46; 648000; 54 |]
++let mdIclCdclk38 : int[] = [| 172800; 9; 192000; 10; 307200; 16; 326400; 34; 556800; 29; 652800; 34 |]
++let mdAdlpCdclk19 : int[] = [| 172800; 27; 192000; 20; 307200; 32; 556800; 58; 652800; 68 |]
++let mdAdlpCdclk24 : int[] = [| 176000; 22; 192000; 16; 312000; 26; 552000; 46; 648000; 54 |]
++let mdAdlpCdclk38 : int[] = [| 179200; 14; 192000; 10; 307200; 16; 556800; 29; 652800; 34 |]
++
++// Combo PHY buf-trans: per level (vswing sel, dcomp/cursor, ...), as
++// intel_ddi_buf_trans.c icl entries.
++let mdTransTglDpHbr : int[] =
++    [| 0xA; 0x32; 0x3F; 0; 0x00;  0xA; 0x4F; 0x37; 0; 0x08;  0xC; 0x71; 0x2F; 0; 0x10;  0x6; 0x7D; 0x2B; 0; 0x14
++       0xA; 0x4C; 0x3F; 0; 0x00;  0xC; 0x73; 0x34; 0; 0x0B;  0x6; 0x7F; 0x2F; 0; 0x10;  0xC; 0x6C; 0x3C; 0; 0x03
++       0x6; 0x7F; 0x35; 0; 0x0A;  0x6; 0x7F; 0x3F; 0; 0x00 |]
++let mdTransAdlsDpHbr2 : int[] =
++    [| 0xA; 0x35; 0x3F; 0; 0x00;  0xA; 0x4F; 0x37; 0; 0x08;  0xC; 0x63; 0x31; 0; 0x0E;  0x6; 0x7F; 0x2C; 0; 0x13
++       0xA; 0x47; 0x3F; 0; 0x00;  0xC; 0x63; 0x37; 0; 0x08;  0x6; 0x73; 0x32; 0; 0x0D;  0xC; 0x58; 0x3F; 0; 0x00
++       0x6; 0x7F; 0x35; 0; 0x0A;  0x6; 0x7F; 0x3F; 0; 0x00 |]
++let mdTransAdlpDpHbr : int[] =
++    [| 0xA; 0x35; 0x3F; 0; 0x00;  0xA; 0x4F; 0x37; 0; 0x08;  0xC; 0x71; 0x31; 0; 0x0E;  0x6; 0x7F; 0x2C; 0; 0x13
++       0xA; 0x4C; 0x3F; 0; 0x00;  0xC; 0x73; 0x34; 0; 0x0B;  0x6; 0x7F; 0x2F; 0; 0x10;  0xC; 0x7C; 0x3C; 0; 0x03
++       0x6; 0x7F; 0x35; 0; 0x0A;  0x6; 0x7F; 0x3F; 0; 0x00 |]
++let mdTransAdlpDpHbr2 : int[] =
++    [| 0xA; 0x35; 0x3F; 0; 0x00;  0xA; 0x4F; 0x37; 0; 0x08;  0xC; 0x71; 0x30; 0; 0x0F;  0x6; 0x7F; 0x2B; 0; 0x14
++       0xA; 0x4C; 0x3F; 0; 0x00;  0xC; 0x73; 0x34; 0; 0x0B;  0x6; 0x7F; 0x30; 0; 0x0F;  0xC; 0x63; 0x3F; 0; 0x00
++       0x6; 0x7F; 0x38; 0; 0x07;  0x6; 0x7F; 0x3F; 0; 0x00 |]
++let mdTransHdmi : int[] =
++    [| 0xA; 0x60; 0x3F; 0; 0x00;  0xB; 0x73; 0x36; 0; 0x09;  0x6; 0x7F; 0x31; 0; 0x0E;  0xB; 0x73; 0x3F; 0; 0x00
++       0x6; 0x7F; 0x37; 0; 0x08;  0x6; 0x7F; 0x3F; 0; 0x00;  0x6; 0x7F; 0x35; 0; 0x0A |]
++
++// A combo-PHY output slot.
++let mdComboPort (port: int) (phy: int) (sdeBit: int) (pulseCtl: int) (pulseShift: int) (pin: int) (label: int) (transClk: int) =
++    { Port = port; Phy = phy; PhyType = phyCombo; Tc = -1; SdeBit = sdeBit
++      PulseCtl = pulseCtl; PulseShift = pulseShift; Pin = pin; Label = label; TransClk = transClk }
++
++// A Dekel Type-C output slot (TCn, n = tc + 1): pulse status in
++// SHOTPLUG_CTL_TC nibble tc, TRANS_CLK_SEL by PHY (TCn = PHY F + n - 1).
++let mdDklPort (port: int) (tc: int) (sdeBit: int) (pin: int) =
++    { Port = port; Phy = -1; PhyType = phyDkl; Tc = tc; SdeBit = sdeBit
++      PulseCtl = 1; PulseShift = 4 * tc; Pin = pin; Label = tc + 1; TransClk = port + 3 }
++
++// Alder Lake-S (display 12): DDI A (eDP) + DDI TC1..TC4 (= D..G) on combo
++// PHYs A..E; pipe A in PW_1; 2 DBUF slices; DPLL0..3.
++let mdAdlsInfo =
++    { Name = "ADL-S"; Ver = 12; Pipes = 4
++      Ports =
++        [| mdComboPort 0 0 16 0 0 1 0 1
++           mdComboPort 3 1 24 1 0 9 1 4
++           mdComboPort 4 2 25 1 4 10 2 5
++           mdComboPort 5 3 26 1 8 11 3 6
++           mdComboPort 6 4 27 1 12 12 4 7 |]
++      PipeWellBase = 1; PipeAInPg1 = 1
++      ComboPhys = 5; PhyMiscMask = 0x1; PhyMasterMask = 0x9
++      DbufSlices = 2; DbufTracker = 8 <<< 19
++      Cdclk19 = mdIclCdclk19; Cdclk24 = mdIclCdclk24; Cdclk38 = mdIclCdclk38
++      PllCount = 4; DpclkaHiPhy = 3; DpclkaMod = 3
++      TransDpHbr = mdTransTglDpHbr; TransDpHbr2 = mdTransAdlsDpHbr2; TransHdmi = mdTransHdmi
++      PipeChicken = 0x8080
++      Feat = 0 }
++
++// Alder Lake-P (display 13): DDI A (eDP), B on combo PHYs A, B; TC1..TC4
++// (= D..G) on Dekel PHYs; per-pipe wells; 4 DBUF slices; DPLL0/1 + TC PLLs.
++let mdAdlpInfo =
++    { Name = "ADL-P"; Ver = 13; Pipes = 4
++      Ports =
++        [| mdComboPort 0 0 16 0 0 1 0 1
++           mdComboPort 1 1 17 0 4 2 0 2
++           mdDklPort 3 0 24 9
++           mdDklPort 4 1 25 10
++           mdDklPort 5 2 26 11
++           mdDklPort 6 3 27 12 |]
++      PipeWellBase = 5; PipeAInPg1 = 0
++      ComboPhys = 2; PhyMiscMask = 0x3; PhyMasterMask = 0x1
++      DbufSlices = 4; DbufTracker = 0
++      Cdclk19 = mdAdlpCdclk19; Cdclk24 = mdAdlpCdclk24; Cdclk38 = mdAdlpCdclk38
++      PllCount = 2; DpclkaHiPhy = 99; DpclkaMod = 99
++      TransDpHbr = mdTransAdlpDpHbr; TransDpHbr2 = mdTransAdlpDpHbr2; TransHdmi = mdTransHdmi
++      PipeChicken = 0x40008080
++      Feat = featCdclkCrawl ||| featDdbFixedSlices ||| featSagvWmZero ||| featPlaneCtlB28
++             ||| featSetCtxLatency ||| featVblankStartZero ||| featPipeArbCtl ||| featMbusXelpd
++             ||| featErrFatalMask ||| featWa14011508470 ||| featNorthTcHpd }
++
++let mdPlatforms : DispInfo[] = [| mdAdlsInfo; mdAdlpInfo |]
++
++let mdI () = mdPlatforms.[mdPlatIdx]
++let mdHas (f: int) = if ((mdI ()).Feat &&& f) <> 0 then 1 else 0
++let mdPt (s: int) = (mdI ()).Ports.[s]
++let mdPhyType (s: int) = (mdPt s).PhyType
++
++// PCI id -> platform index.  (intelIsDisplay13Id: the ADL-P / RPL-P ids.)
++let mdPlatformOf (did: int) = if intelIsDisplay13Id did = 1 then 1 else 0
++
++let mdInfoInit (did: int) =
++    mdPlatIdx <- mdPlatformOf did
++    putS "[MODESET] display: "
++    putS (mdI ()).Name
++    putS " (display "
++    putd (mdI ()).Ver
++    putS ")\n"
+--- a/os/intel_pll.fs
++++ b/os/intel_pll.fs
+@@ -14,7 +14,7 @@
+ let mdPllEnRegs : int[] = [| 0x46010; 0x46014; 0x46018; 0x46030 |]
+ let mdPllCfg0Regs : int[] = [| 0x164284; 0x16428C; 0x164294; 0x1642C0 |]
+ let mdPllCfg1Regs : int[] = [| 0x164288; 0x164290; 0x164298; 0x1642C4 |]
+-let mdPllCount () = if mdAdlp = 1 then 2 else 4
++let mdPllCount () = (mdI ()).PllCount
+ 
+ let mdPllUsers : int[] = Array.zeroCreate 4     // bit mask of output slots
+ let mdPllCfg0 : int[] = Array.zeroCreate 4
+@@ -200,8 +200,8 @@
+ // select at phy * 2.  Clock-off bits (both): A 10, B 11, C 24, D 4, E 5.
+ // ----------------------------------------------------------------------------
+ let mdClkOffBits : int[] = [| 10; 11; 24; 4; 5 |]
+-let mdDpclkaReg (phy: int) = if mdAdlp = 0 && phy >= 3 then 0x1642BC else 0x164280
+-let mdDpclkaShift (phy: int) = if mdAdlp = 1 then phy * 2 else (phy % 3) * 2
++let mdDpclkaReg (phy: int) = if phy >= (mdI ()).DpclkaHiPhy then 0x1642BC else 0x164280
++let mdDpclkaShift (phy: int) = (phy % (mdI ()).DpclkaMod) * 2
+ 
+ let mdDdiClockOn (phy: int) (pll: int) =
+     let r = mdDpclkaReg phy
+@@ -217,33 +217,16 @@
+ // post cursor 2, post cursor 1 (intel_ddi_buf_trans icl entries).
+ // DP levels index (vswing, pre-emphasis): 0..3/0..3 -> 0,1,2,3,4,5,6,7,8,9
+ // ----------------------------------------------------------------------------
+-let mdTransTglDpHbr : int[] =
+-    [| 0xA; 0x32; 0x3F; 0; 0x00;  0xA; 0x4F; 0x37; 0; 0x08;  0xC; 0x71; 0x2F; 0; 0x10;  0x6; 0x7D; 0x2B; 0; 0x14
+-       0xA; 0x4C; 0x3F; 0; 0x00;  0xC; 0x73; 0x34; 0; 0x0B;  0x6; 0x7F; 0x2F; 0; 0x10;  0xC; 0x6C; 0x3C; 0; 0x03
+-       0x6; 0x7F; 0x35; 0; 0x0A;  0x6; 0x7F; 0x3F; 0; 0x00 |]
+-let mdTransAdlsDpHbr2 : int[] =
+-    [| 0xA; 0x35; 0x3F; 0; 0x00;  0xA; 0x4F; 0x37; 0; 0x08;  0xC; 0x63; 0x31; 0; 0x0E;  0x6; 0x7F; 0x2C; 0; 0x13
+-       0xA; 0x47; 0x3F; 0; 0x00;  0xC; 0x63; 0x37; 0; 0x08;  0x6; 0x73; 0x32; 0; 0x0D;  0xC; 0x58; 0x3F; 0; 0x00
+-       0x6; 0x7F; 0x35; 0; 0x0A;  0x6; 0x7F; 0x3F; 0; 0x00 |]
+-let mdTransAdlpDpHbr : int[] =
+-    [| 0xA; 0x35; 0x3F; 0; 0x00;  0xA; 0x4F; 0x37; 0; 0x08;  0xC; 0x71; 0x31; 0; 0x0E;  0x6; 0x7F; 0x2C; 0; 0x13
+-       0xA; 0x4C; 0x3F; 0; 0x00;  0xC; 0x73; 0x34; 0; 0x0B;  0x6; 0x7F; 0x2F; 0; 0x10;  0xC; 0x7C; 0x3C; 0; 0x03
+-       0x6; 0x7F; 0x35; 0; 0x0A;  0x6; 0x7F; 0x3F; 0; 0x00 |]
+-let mdTransAdlpDpHbr2 : int[] =
+-    [| 0xA; 0x35; 0x3F; 0; 0x00;  0xA; 0x4F; 0x37; 0; 0x08;  0xC; 0x71; 0x30; 0; 0x0F;  0x6; 0x7F; 0x2B; 0; 0x14
+-       0xA; 0x4C; 0x3F; 0; 0x00;  0xC; 0x73; 0x34; 0; 0x0B;  0x6; 0x7F; 0x30; 0; 0x0F;  0xC; 0x63; 0x3F; 0; 0x00
+-       0x6; 0x7F; 0x38; 0; 0x07;  0x6; 0x7F; 0x3F; 0; 0x00 |]
+-let mdTransHdmi : int[] =
+-    [| 0xA; 0x60; 0x3F; 0; 0x00;  0xB; 0x73; 0x36; 0; 0x09;  0x6; 0x7F; 0x31; 0; 0x0E;  0xB; 0x73; 0x3F; 0; 0x00
+-       0x6; 0x7F; 0x37; 0; 0x08;  0x6; 0x7F; 0x3F; 0; 0x00;  0x6; 0x7F; 0x35; 0; 0x0A |]
++// (combo buf-trans tables: device info, intel_platforms.fs)
+ let mdHdmiDefaultLevel = 6
+ 
+ // Table for an output: hdmi = 1 for TMDS; rate = port clock (kHz).  eDP
+ // without a low-vswing VBT uses the DP tables (adls/adlp_get_combo_buf_trans).
+ let mdTransTable (hdmi: int) (rate: int) =
+-    if hdmi = 1 then mdTransHdmi
+-    elif mdAdlp = 1 then (if rate > 270000 then mdTransAdlpDpHbr2 else mdTransAdlpDpHbr)
+-    else (if rate > 270000 then mdTransAdlsDpHbr2 else mdTransTglDpHbr)
++    let i = mdI ()
++    if hdmi = 1 then i.TransHdmi
++    elif rate > 270000 then i.TransDpHbr2
++    else i.TransDpHbr
+ 
+ // (vswing, pre-emphasis) -> table index (intel_ddi_dp_level).
+ let mdDpLevel (vs: int) (pe: int) =
+@@ -295,13 +278,16 @@
+     // 6. set TX training enable to latch.
+     intelWr (b + phyTxDwGrp 5) ((intelRd (mdPhyLane b 5 0)) ||| (1 <<< 31))
+ 
+-let mdSetLevels (phy: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) (level: int) =
+-    if mdAdlp = 1 && phy >= 2 then tcSetLevels (phy - 2) hdmi rate level
+-    else mdSetLevelsCombo phy hdmi edp rate lanes level
++// PHY dispatch: slot s.
++let mdSetLevels (s: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) (level: int) =
++    if mdPhyType s = phyDkl then tcSetLevels (mdPt s).Tc hdmi rate level
++    else mdSetLevelsCombo (mdPt s).Phy hdmi edp rate lanes level
+ 
+ // intel_ddi_power_up_lanes: CL_DW10 power down none (4 lanes).
+-let mdPowerUpLanes (phy: int) (lanes: int) =
+-    if mdAdlp = 1 && phy >= 2 then () else
++let mdPowerUpLanesCombo (phy: int) (lanes: int) =
+     let b = mdPhyBase phy
+     let pd = if lanes = 4 then 0 elif lanes = 2 then 0xC else 0xE
+     mdRmw (b + phyClDw10) (0xF <<< 4) (pd <<< 4)
++
++let mdPowerUpLanes (s: int) (lanes: int) =
++    if mdPhyType s = phyCombo then mdPowerUpLanesCombo (mdPt s).Phy lanes

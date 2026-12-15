@@ -1,0 +1,61 @@
+Compositor capture protocol: proposal v0 (track E -> J). Fits COMP_CLIENT_API v1 conventions
+(K3 header hand-mirrored, kinds in J's 0x04xx range, add to gen_comp_proto.py).
+============================================================================================
+
+Capability
+----------
+Capture is a privileged right. A connection gets it only from the trusted side, never from a
+self-reported field:
+  CompGrant (0x0413), sent ONLY on the GPU proc's kernel/control ring (tag 0; PID 0 / launcher
+  writes it), never accepted on gpuConnRing:
+    { Hdr; Pid:int; Caps:int; Req:int64; Resp:int64; Ev:int64 }
+  = a CompConnect made on the client's behalf, plus Caps (bit 0 = COMP_CAP_CAPTURE). The ring
+  triple is the capability (possession of the rings, which the launcher created and handed to the
+  recorder at spawn). Reply goes on Resp exactly like CompConnectReply. Connections made through
+  the public gpuConnRing always have Caps = 0.
+  Revocation: CompGrant with the same Req and Caps = 0 -> active captures end (Reason 2).
+
+Requests (client -> GPU proc, on the connection's Req ring; reply CompReply on Resp)
+----------------------------------------------------------------------------------
+CompCaptureStart 0x0409
+  { Hdr; Out:int; FpsCap:int; X:int; Y:int; W:int; H:int; Fmt:int; Depth:int }
+  Out: output index (0 = primary). X Y W H: region in output coords; 0 0 0 0 = whole output
+  (clipped to the output). FpsCap: max frames/s delivered (0 = every composed frame).
+  Fmt: COMP_FMT_XRGB8888 (1) or COMP_FMT_ARGB8888PM (2) today; COMP_FMT_NV12 (3) reserved
+  for a later GPU-side conversion. Depth: frames in flight, 2..4 (bufs in the capture pool).
+  Rc: capture id >= 0, or -1 bad args, -2 not granted (no COMP_CAP_CAPTURE), -3 busy
+  (one capture per connection), -4 frame larger than the largest buf.
+CompCaptureStop 0x040A
+  { Hdr; Cap:int; Pad:int }   Rc 1/0, followed by CompEvCaptureEnd.
+
+Events (GPU proc -> client, on Ev)
+-----------------------------------
+CompEvCaptureFrame 0x0448
+  { Hdr; Cap:int; Seq:int; Buf:int64; Tsc:int64; PtsUs:int64;
+    W:int; H:int; Stride:int; Fmt:int; Dx:int; Dy:int; Dw:int; Dh:int; Dropped:int; Flags:int }
+  Buf: one reference handed over, READ-ONLY by contract; it holds the WHOLE region (W x H at
+  Stride), not only the damage. The client releases it when done (bufRelease). The GPU proc
+  reuses a pool buf only when bufRefs = 1 (client gone from it), so the client never sees a buf
+  change under it. If no pool buf is free when a frame is due, the frame is skipped: Dropped =
+  frames skipped since the previous event, damage accumulates.
+  Tsc: TSC at composition end (same clock as the other events). PtsUs: microseconds since
+  CAPTURE_START (monotonic; the recorder uses it for timestamps).
+  Damage Dx Dy Dw Dh: rect (region coords) changed since the previous DELIVERED frame;
+  first frame and any full repaint = 0 0 W H.
+  Frames are only sent when something in the region changed (variable frame rate) or at most
+  FpsCap per second. Flags bit 0 = first frame of the capture.
+CompEvCaptureEnd 0x0449
+  { Hdr; Cap:int; Reason:int; Frames:int; Dropped:int }
+  Reason: 0 stopped, 1 output gone / mode change (region no longer valid), 2 revoked,
+  3 client disconnected. After End the GPU proc holds no capture bufs; it frees the pool as the
+  client releases its references.
+
+Notes
+-----
+- No addresses in messages except the ring triple in CompGrant (same convention as
+  CompConnect, trusted ring only).
+- Size: W*H*4 must fit one buf. Today bufs top out at 2 MiB (bufOrders 10); 1920x1080x4 needs
+  order 11 (8 MiB with bufOrders 12) - asking M. Until then -4 for big regions; the virtio test
+  uses a small region.
+- Until the GPU proc implements it, track E runs against a stub source (os/cap_stub.fs) that
+  speaks exactly these messages from a scripted scene.

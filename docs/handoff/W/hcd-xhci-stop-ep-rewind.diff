@@ -1,0 +1,22 @@
+--- a/hw/usb/hcd-xhci.c	2026-11-30 10:05:45.000000000 -0800
++++ b/hw/usb/hcd-xhci.c	2026-12-14 22:05:36.260679226 -0800
+@@ -1287,6 +1287,19 @@
+         if (xfer == NULL) {
+             break;
+         }
++        /*
++         * xHCI 4.6.9: a Stop Endpoint leaves the TR Dequeue Pointer on the
++         * TRB the endpoint stopped on, and a later doorbell resumes there.
++         * The transfer being nuked was fetched (dequeue already advanced
++         * past it) but did not complete, so rewind to its first TRB.
++         * Without this, a stopped-but-not-cancelled isoch TD is skipped on
++         * restart and Linux reports "Event dma ... not part of TD".
++         */
++        if (report == CC_STOPPED && !epctx->nr_pstreams && xfer->trbs &&
++            xfer->trb_count && (xfer->running_async || xfer->running_retry)) {
++            epctx->ring.dequeue = xfer->trbs[0].addr;
++            epctx->ring.ccs = xfer->trbs[0].ccs;
++        }
+         killed += xhci_ep_nuke_one_xfer(xfer, report);
+         if (killed) {
+             report = 0; /* Only report once */

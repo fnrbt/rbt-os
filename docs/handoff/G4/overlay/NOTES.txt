@@ -1,0 +1,8 @@
+G4 overlay: the NV12 follow-up (kernel id 8, bgra_nv12), to submit --after G4/1215-033110-2223184.
+This is a full-file overlay with repo-relative paths. It is a superset of the pending set G4/1215-033110 (ids 1-7) plus id 8.
+State:
+- Host generator (scripts/gkpgen): id 8 compiles SIMD16 without spills (1112 instructions, 18112 bytes). Bit-exact on the Gen12 emulator, 60 random cases (Y and UV planes compared).
+- os/gkp_comp.fs: regenerated with 8 kernels, gpu fingerprint 64fc5cb5964f1768ce135fa18c056abc88f4a6883f98e345d64f1e00a49c6691.
+- os/gk_ref.fs / os/gk_test.fs: id 8 CPU reference and self-test (12 cases/kernel; 96 expected passes). NOT yet compiled by fsc: the OS compile check was killed at wind-down. Not yet OS-run.
+- os/files.txt and os/kernel.fs: the same as the pending set; rebased onto baseline d4a6c70faeebf9d6 + J3c. Rebase again (w rebase) on the new host.
+Next: fsc compile; scripts/test_os_gk.sh adl-s and adl-p (GK_MIN_PASS=96); scripts/gkpgen/regen.sh; then submit as G4 --after G4/1215-033110.

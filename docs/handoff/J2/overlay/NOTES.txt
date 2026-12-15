@@ -1,0 +1,21 @@
+J2d (DG2 display in the OS) -- UNSUBMITTED overlay, full-file copies at repo-relative paths.
+
+Base: these files are the composed chain  baseline + J2 (set 2, 1215-015747) + J2b (1215-020643)
++ J2c (1215-030701)  plus the DG2 edits.  Files that exist in the shared tree (intel_hpd, intel_modeset,
+intel_pll, intel_disp, intel_dp, intel_tc) keep every chain-added line verbatim, so the wave tool's
+chain_rebase does not trigger its (buggy, duplicating) 3-way merge.  The only dropped chain lines are in
+intel_platforms.fs (new in J2b, no merge): mdPlatforms gains mdDg2Info, mdPlatformOf maps 0x56xx -> DG2.
+
+New file: os/intel_snps.fs.  files.txt.patch adds it after os/intel_disp.fs.
+
+Submit (after G6's DG2 display set lands, and after J2c):
+  w submit J2d <this overlay> --after J2c[,G6] --patch files.txt.patch \
+    --desc "... REMOVES J2b:mdPlatforms/mdPlatformOf extended with DG2 ..." --test ... (see ../J2d_claims.txt)
+  Add DG2 rows once G6 lands: --platform dg2 --ext-sink hdmi:1920x1080 (HDMI on DDI B, GMBUS pin 2).
+
+State:
+- Compiles: an earlier variant (same logic, before the keep-chain-lines restructure) built in the private
+  tree (b path efi, 40 inputs).  The restructured copy here has NOT been compiled yet.
+- ADL regression of the earlier variant (private tree, so NOT a valid verdict -- R's audit): s-dp1080,
+  p-b-hdmi4k, p-tc4-4k, laptop seed adopt all PASS hwlint 0.  Must be redone via w selftest.
+- DG2 itself: untested (needs G6's model).

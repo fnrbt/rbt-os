@@ -1,0 +1,1617 @@
+diff -ruN a/fakegpu/Core/FakeGpu.Core.fsproj b/fakegpu/Core/FakeGpu.Core.fsproj
+--- a/fakegpu/Core/FakeGpu.Core.fsproj	2026-12-15 03:35:42.738384081 -0800
++++ b/fakegpu/Core/FakeGpu.Core.fsproj	2026-12-15 03:35:42.746096875 -0800
+@@ -41,6 +41,7 @@
+     <Compile Include="Compute.fs" />
+     <Compile Include="RenderFormatTable.fs" />
+     <Compile Include="RenderSurf.fs" />
++    <Compile Include="RenderCcs.fs" />
+     <Compile Include="RenderSampler.fs" />
+     <Compile Include="Render.fs" />
+     <Compile Include="Cs.fs" />
+diff -ruN a/fakegpu/Core/Render.fs b/fakegpu/Core/Render.fs
+--- a/fakegpu/Core/Render.fs	2026-12-15 03:35:42.708740530 -0800
++++ b/fakegpu/Core/Render.fs	2026-12-15 03:35:42.741332844 -0800
+@@ -44,6 +44,10 @@
+     member val Draws = 0L with get, set
+     member val Prims = 0L with get, set
+     member val Pixels = 0L with get, set
++    /// Unmodelled state the current draw uses (gap name -> first detail).
++    member val DrawGaps = System.Collections.Generic.Dictionary<string, string>()
++    /// Draws that used each gap.
++    member val GapDraws = System.Collections.Generic.Dictionary<string, int64>()
+     member val PsThreads = 0L with get, set
+     member val VsThreads = 0L with get, set
+     member val LogCount = 0 with get, set
+@@ -127,7 +131,9 @@
+       Mem: GtMem
+       Space: Space
+       Log: string -> unit
+-      Tm: TexMem }
++      Tm: TexMem
++      /// AUX-TT / CCS of this engine's address space.
++      Ccs: RenderCcs.Ccs }
+ 
+ let private pkt (d: Draw) (name: string) (i: int) =
+     let p = d.St.Pkt name
+@@ -135,6 +141,10 @@
+ 
+ /// Binding table base for a stage (binding table pointer from
+ /// 3DSTATE_BINDING_TABLE_POINTERS_*).
++/// Note that the current draw uses state the model does not implement.
++let private gap (d: Draw) (name: string) (detail: string) =
++    if not (d.St.DrawGaps.ContainsKey name) then d.St.DrawGaps.[name] <- detail
++
+ /// Binding table offset from a 3DSTATE_BINDING_TABLE_POINTERS_* dword 1.
+ /// With the binding table pool enabled (Gfx11-12.0), bits 20:5 hold the
+ /// offset from the pool base shifted right by 3; without the pool, bits
+@@ -337,7 +347,7 @@
+     let sctx : RenderSampler.SamplerCtx =
+         { Mem = d.Mem; Space = d.Space; SurfaceStateBase = d.Cs.SurfaceStateBase; DynamicStateBase = d.Cs.DynamicStateBase
+           BindlessSurfaceStateBase = d.Cs.BindlessSurfaceStateBase; BindlessSamplerStateBase = d.Cs.BindlessSamplerStateBase
+-          BindingTable = bindingTableVa d btPtr; SamplerStatePointer = sampPtr }
++          BindingTable = bindingTableVa d btPtr; SamplerStatePointer = sampPtr; Note = (fun n -> gap d n ""); Ccs = d.Ccs }
+     es.SharedFunctions <-
+         { new IEuSharedFunctions with
+             member _.Send req =
+@@ -723,14 +733,22 @@
+             let alphaFunc = int (bits bs0 26 24)
+             let alphaRef = fbits (d.Mem.Read32(d.Space, ccVa + 4UL))
+             let a2one = bit bs0 29
+-            // fast clear: the PS output is replaced by the surface clear colour
++            // fast clear / resolve ops: 3DSTATE_PS dw6 Fast Clear Enable (8),
++            // Render Target Resolve Type (7:6).  Mesa: fast clear = enable;
++            // ambiguate = enable + FAST_CLEAR_0; partial / full resolve.
+             let ps = d.St.Pkt "3DSTATE_PS"
+-            let fastClear = not (isNull ps) && bit ps.[6] 8
+-            let resolve = not (isNull ps) && bits ps.[6] 7 6 <> 0u
+-            let clearColor =
+-                if fastClear && rt.ClearValueAddrEnable then
+-                    Array.init 4 (fun i -> d.Mem.Read32(d.Space, rt.ClearValueAddr + 4UL * uint64 i))
+-                else null
++            let fcEn = not (isNull ps) && bit ps.[6] 8
++            let rType = if isNull ps then 0 else int (bits ps.[6] 7 6)
++            // 0 draw, 1 fast clear, 2 ambiguate, 3 partial resolve, 4 full resolve
++            let op = if fcEn && rType = 2 then 2 elif fcEn then 1 elif rType = 1 then 3 elif rType = 3 then 4 else 0
++            let fastClear = op = 1
++            let resolve = op >= 2
++            let ccsOn = RenderCcs.usesCcs rt.AuxMode && d.Ccs.Enabled
++            let clearRaw =
++                if rt.ClearValueAddrEnable then Array.init 4 (fun i -> d.Mem.Read32(d.Space, rt.ClearValueAddr + 4UL * uint64 i))
++                else Array.zeroCreate 4
++            // without a CCS a fast clear can only write the colour itself
++            let clearColor = if fastClear && not ccsOn then clearRaw else null
+             let clampF (x: float32) =
+                 match clampRange with
+                 | 0 -> max 0.0f (min 1.0f x)
+@@ -743,12 +761,50 @@
+             let outv = Array.zeroCreate<uint32> 4
+             let cpp = f.Cpp
+             let ebuf = Array.zeroCreate<byte> 16
+-            if not resolve then
++            // a render target's "MIP Count / LOD" field is the LOD rendered to
++            let rtLod = rt.MipCount
++            if rt.AuxMode <> 0 && not (RenderCcs.usesCcs rt.AuxMode) then gap d ("rt_aux" + string rt.AuxMode) ""
++            if RenderCcs.usesCcs rt.AuxMode && not d.Ccs.Enabled then gap d "rt_ccs_without_aux_table" ""
++            if fastClear && not ccsOn then gap d "rt_fast_clear_without_ccs" ""
++            let rtW, rtH = max 1 (rt.Width >>> rtLod), max 1 (rt.Height >>> rtLod)
++            // the clear colour in the surface format (sRGB-encoded for sRGB formats)
++            let clearNative () = RenderCcs.clearBytes d.Mem d.Space rt
++            // a CLEAR block becomes real data: fill its 256 B with the clear colour
++            let materialize (va: uint64) =
++                let nb = clearNative ()
++                let blk = Array.zeroCreate<byte> 256
++                let mutable o = 0
++                while o + cpp <= 256 do
++                    Array.blit nb 0 blk o cpp
++                    o <- o + cpp
++                d.Mem.Write(d.Space, va &&& ~~~255UL, blk, 0, 256) |> ignore
++            if fastClear && ccsOn && rt.ClearValueAddrEnable && cpp <= 8 then
++                // the hardware stores the converted (surface format) clear value at +16
++                d.Mem.Write(d.Space, rt.ClearValueAddr + 16UL, clearNative (), 0, 8) |> ignore
++            if (fastClear && ccsOn) || resolve then
++                for i in 0 .. lanes - 1 do
++                    if bit mask i then
++                        let pl = laneBase + i
++                        let x, y = th.Px.[pl], th.Py.[pl]
++                        if ccsOn && x >= 0 && y >= 0 && x < rtW && y < rtH then
++                            let va = elementVa rt x y rt.MinArray rtLod
++                            let st0 = d.Ccs.State va
++                            match op with
++                            | 1 -> if st0 <> RenderCcs.Clear then d.Ccs.SetState(va, RenderCcs.Clear)
++                            | 2 -> if st0 <> RenderCcs.Uncompressed then d.Ccs.SetState(va, RenderCcs.Uncompressed)
++                            | 3 ->
++                                if st0 = RenderCcs.Clear then
++                                    materialize va
++                                    d.Ccs.SetState(va, RenderCcs.Uncompressed)
++                            | _ ->
++                                if st0 = RenderCcs.Clear then materialize va
++                                if st0 <> RenderCcs.Uncompressed then d.Ccs.SetState(va, RenderCcs.Uncompressed)
++            else
+                 for i in 0 .. lanes - 1 do
+                     if bit mask i then
+                         let pl = laneBase + i
+                         let x, y = th.Px.[pl], th.Py.[pl]
+-                        if x >= 0 && y >= 0 && x < rt.Width && y < rt.Height then
++                        if x >= 0 && y >= 0 && x < rtW && y < rtH then
+                             let raw = Array.init 4 (fun c -> if not (isNull clearColor) then clearColor.[c] else chan colReg c i)
+                             let mutable keep = true
+                             if alphaTest && not isInt then
+@@ -756,7 +812,9 @@
+                                 if not (compare alphaFunc a alphaRef) then keep <- false
+                             if keep then
+                                 let slice = rt.MinArray
+-                                let va = elementVa rt x y slice 0
++                                let va = elementVa rt x y slice rtLod
++                                let st0 = if ccsOn then d.Ccs.State va else RenderCcs.Uncompressed
++                                if st0 = RenderCcs.Clear then materialize va
+                                 let cur = d.Tm.ReadElem(va, cpp)
+                                 Array.blit cur 0 ebuf 0 cpp
+                                 if isInt || (not blendOn && not logicOn) then
+@@ -800,6 +858,7 @@
+                                         for c in 0 .. 2 do outv.[c] <- ubits (linearToSrgb (fbits outv.[c]))
+                                     encode f outv writeMask ebuf 0
+                                 d.Tm.WriteElem(va, ebuf, cpp)
++                                if ccsOn && st0 <> RenderCcs.Compressed then d.Ccs.SetState(va, RenderCcs.Compressed)
+     null
+ 
+ /// Rasterize and shade.  `setup` = the 3 vertices whose attributes define
+@@ -1048,7 +1107,7 @@
+         let sctx : RenderSampler.SamplerCtx =
+             { Mem = d.Mem; Space = d.Space; SurfaceStateBase = d.Cs.SurfaceStateBase; DynamicStateBase = d.Cs.DynamicStateBase
+               BindlessSurfaceStateBase = d.Cs.BindlessSurfaceStateBase; BindlessSamplerStateBase = d.Cs.BindlessSamplerStateBase
+-              BindingTable = r.BtVa; SamplerStatePointer = r.Es.SamplerStatePointer }
++              BindingTable = r.BtVa; SamplerStatePointer = r.Es.SamplerStatePointer; Note = (fun n -> gap d n ""); Ccs = d.Ccs }
+         r.Es.SharedFunctions <-
+             { new IEuSharedFunctions with
+                 member _.Send req =
+@@ -1275,6 +1334,17 @@
+     let linePv = int (bits sf3 28 27)
+     let fanPv = int (bits sf3 26 25)
+     let r = psSetup d
++    // state the model does not implement (counted per draw; see RENDER_GAPS.md)
++    let db0 = d.St.Pkt "3DSTATE_DEPTH_BUFFER"
++    if not (isNull db0) && db0.Length > 1 && bit db0.[1] 22 && bits db0.[1] 31 29 <> 7u then gap d "hiz" ""
++    let sm = d.St.Pkt "3DSTATE_SAMPLE_MASK"
++    if not (isNull sm) && sm.Length > 1 && sm.[1] &&& 1u = 0u then gap d "sample_mask" ($"0x{sm.[1]:x}")
++    let vcp = d.St.Pkt "3DSTATE_VF_COMPONENT_PACKING"
++    if not (isNull vcp) && vcp |> Array.skip 1 |> Array.exists (fun v -> v <> 0u) then gap d "vf_component_packing" ""
++    let wm1 = pkt d "3DSTATE_WM" 1
++    if bit wm1 4 then gap d "polygon_stipple" ""
++    if bit wm1 3 then gap d "line_stipple" ""
++    if bits (pkt d "3DSTATE_PRIMITIVE_REPLICATION" 1) 3 0 <> 0u then gap d "primitive_replication" ""
+     let mutable totalInstrs = 0L
+     let mutable prims = 0L
+     let mutable verts = 0L
+@@ -1418,6 +1488,22 @@
+                 if lines.Count > 0 || points.Count > 0 then unsupported "line / point rasterization"
+                 totalInstrs <- totalInstrs + rr.Instrs
+                 rr.Instrs <- 0L
++    for kv in d.St.DrawGaps do
++        let n = match d.St.GapDraws.TryGetValue kv.Key with | true, v -> v | _ -> 0L
++        if n = 0L then
++            d.Log ($"render gap {kv.Key} first used by draw {d.St.Draws} {kv.Value}")
++            // a state the model does not implement must not pass by luck:
++            // HiZ is the exception (depth is kept resolved in the main
++            // surface, which is all any reader of it observes)
++            if kv.Key <> "hiz" then
++                let key = kv.Key |> Seq.fold (fun h ch -> (h ^^^ int ch) * 16777619) (int 0x811C9DC5u)
++                Lint.report d.G "gt_unimplemented_state" (key &&& 0x7FFFFFFF)
++                    ($"3D: {kv.Key} {kv.Value} first used by draw {d.St.Draws} (not modelled; results would not match hardware)")
++        d.St.GapDraws.[kv.Key] <- n + 1L
++    d.St.DrawGaps.Clear()
++    if d.St.Draws % 500L = 0L && d.St.GapDraws.Count > 0 then
++        let parts = d.St.GapDraws |> Seq.map (fun kv -> kv.Key + "=" + string kv.Value)
++        d.Log ($"render gaps after {d.St.Draws} draws: " + String.Join(" ", parts))
+     // statistics (3DSTATE_VF_STATISTICS gates the IA counters)
+     let g = d.G
+     if bit (pkt d "3DSTATE_VF_STATISTICS" 0) 0 then
+@@ -1536,13 +1622,13 @@
+         Compute.Done 0L
+     | "3DSTATE_WM_HZ_OP" ->
+         st.Pkts.[name] <- cmd
+-        let d = { G = g; St = st; Cs = cs; Mem = mem; Space = space; Log = log; Tm = TexMem(mem, space) }
++        let d = { G = g; St = st; Cs = cs; Mem = mem; Space = space; Log = log; Tm = TexMem(mem, space); Ccs = RenderCcs.Ccs(mem, space, readReg) }
+         (try hzOp d cmd; Compute.Done 1000L
+          with RenderUnsupported m -> Compute.Unsupported m)
+     | "3DPRIMITIVE" | "3DPRIMITIVE_EXTENDED" ->
+         if bit c.[0] 8 && not pred then Compute.Done 0L
+         else
+-            let d = { G = g; St = st; Cs = cs; Mem = mem; Space = space; Log = log; Tm = TexMem(mem, space) }
++            let d = { G = g; St = st; Cs = cs; Mem = mem; Space = space; Log = log; Tm = TexMem(mem, space); Ccs = RenderCcs.Ccs(mem, space, readReg) }
+             // the guest may have rewritten shaders since the last draw
+             invalidateICache ()
+             st.Draws <- st.Draws + 1L
+diff -ruN a/fakegpu/Core/RenderCcs.fs b/fakegpu/Core/RenderCcs.fs
+--- a/fakegpu/Core/RenderCcs.fs	1969-12-31 16:00:00.000000000 -0800
++++ b/fakegpu/Core/RenderCcs.fs	2026-12-15 03:35:42.746046450 -0800
+@@ -0,0 +1,90 @@
++/// Gen12 (TGL/ADL) lossless render compression: the CCS reached through the
++/// AUX translation table (AUX-TT), as the 3D pipeline and the sampler use it.
++///
++/// AUX-TT (BSpec 44930; Mesa intel_aux_map.c): GFX_AUX_TABLE_BASE_ADDR
++/// (render engine 0x4200/0x4204) points to the L3 table.  A 48-bit main
++/// surface VA is split 47:36 (L3 index) / 35:24 (L2) / 23:16 (L1) / 15:0.
++/// L3 entry: bit 0 valid, bits 47:15 the L2 table; L2 entry: bit 0 valid,
++/// bits 47:13 the L1 table; L1 entry: bit 0 valid, bits 47:8 the CCS data
++/// for that 64 KiB of main surface, 1 CCS byte per 256 B (ratio 1:256).
++///
++/// CCS byte values: 0 = uncompressed (the main surface holds the data; this
++/// is the documented value, Mesa blorp_ccs_ambiguate).  Intel does not
++/// document its compressed / clear encodings and no software decodes them
++/// (Mesa and IGT only test "zero or not"), so the model uses its own:
++/// CLEAR (the block reads as the surface's clear colour; main is stale) and
++/// COMPRESSED (the block was written while compressed; the model keeps the
++/// data in the main surface unchanged, i.e. an identity "compression").
++module FakeGpu.RenderCcs
++
++open FakeGpu.Ppgtt
++
++let [<Literal>] Uncompressed = 0uy
++let [<Literal>] Compressed = 0x11uy
++let [<Literal>] Clear = 0xCCuy
++
++/// GFX_AUX_TABLE_BASE_ADDR of the render engine.
++let [<Literal>] AUX_TABLE_RCS = 0x4200
++
++/// AUX-TT walker for one engine's address space.  `reg` reads an MMIO
++/// register.  Lookups are cached per 64 KiB of main surface for the life
++/// of the object (one draw / one sampler message batch).
++type Ccs(mem: GtMem, space: Space, reg: int -> uint32) =
++    let tableBase = ((uint64 (reg (AUX_TABLE_RCS + 4)) <<< 32) ||| uint64 (reg AUX_TABLE_RCS)) &&& 0xFFFF_FFFF_8000UL
++    let cache = System.Collections.Generic.Dictionary<uint64, uint64>()
++    let mutable lastFault = ""
++    member _.Enabled = tableBase <> 0UL
++    /// The last translation failure ("" when none): an invalid AUX-TT entry
++    /// for a surface the guest marked compressed.
++    member _.LastFault = lastFault
++    /// VA of the CCS byte for main surface VA `va`, or 0 when the AUX-TT has
++    /// no valid entry.
++    member _.ByteVa(va: uint64) : uint64 =
++        if tableBase = 0UL then 0UL
++        else
++        let page = va >>> 16
++        let aux =
++            match cache.TryGetValue page with
++            | true, a -> a
++            | _ ->
++                let l3 = mem.Read64(space, tableBase + 8UL * ((va >>> 36) &&& 0xFFFUL))
++                let a =
++                    if l3 &&& 1UL = 0UL then (lastFault <- $"L3 entry for 0x{va:x} invalid"; 0UL)
++                    else
++                    let l2 = mem.Read64(space, (l3 &&& 0xFFFF_FFFF_8000UL) + 8UL * ((va >>> 24) &&& 0xFFFUL))
++                    if l2 &&& 1UL = 0UL then (lastFault <- $"L2 entry for 0x{va:x} invalid"; 0UL)
++                    else
++                    let l1 = mem.Read64(space, (l2 &&& 0xFFFF_FFFF_E000UL) + 8UL * ((va >>> 16) &&& 0xFFUL))
++                    if l1 &&& 1UL = 0UL then (lastFault <- $"L1 entry for 0x{va:x} invalid"; 0UL)
++                    else l1 &&& 0xFFFF_FFFF_FF00UL
++                cache.[page] <- a
++                a
++        if aux = 0UL then 0UL else aux + ((va &&& 0xFFFFUL) >>> 8)
++    /// CCS state of the 256 B block holding `va` (Uncompressed when untranslatable).
++    member this.State(va: uint64) : byte =
++        let b = this.ByteVa va
++        if b = 0UL then Uncompressed
++        else
++            let buf = Array.zeroCreate<byte> 1
++            mem.Read(space, b, buf, 0, 1) |> ignore
++            buf.[0]
++    member this.SetState(va: uint64, v: byte) =
++        let b = this.ByteVa va
++        if b <> 0UL then mem.Write(space, b, [| v |], 0, 1) |> ignore
++
++/// Aux modes that use the CCS on Gen12 (AUX_CCS_D = 1, AUX_CCS_E = 5).
++let usesCcs (auxMode: int) = auxMode = 1 || auxMode = 5
++
++/// The surface's clear colour in its own format (the bytes a CLEAR block
++/// stands for): the raw CLEAR_COLOR dwords at ClearValueAddr, sRGB-encoded
++/// for sRGB formats, then packed.  Zero when the surface has no clear address.
++let clearBytes (mem: GtMem) (space: Space) (s: RenderSurf.Surf) : byte[] =
++    let f = s.Fmt
++    let b = Array.zeroCreate<byte> 16
++    if not (isNull f) && s.ClearValueAddrEnable then
++        let cv = Array.init 4 (fun i -> mem.Read32(space, s.ClearValueAddr + 4UL * uint64 i))
++        if f.Srgb && not f.IsInt then
++            for c in 0 .. 2 do
++                cv.[c] <- System.BitConverter.SingleToUInt32Bits(RenderSurf.linearToSrgb (System.BitConverter.UInt32BitsToSingle cv.[c]))
++        RenderSurf.encode f cv 0xF b 0
++    b
+diff -ruN a/fakegpu/Core/RenderSampler.fs b/fakegpu/Core/RenderSampler.fs
+--- a/fakegpu/Core/RenderSampler.fs	2026-12-15 03:35:42.720080893 -0800
++++ b/fakegpu/Core/RenderSampler.fs	2026-12-15 03:35:42.745862651 -0800
+@@ -30,7 +30,11 @@
+       /// GPU VA of the stage's binding table.
+       BindingTable: uint64
+       /// Sampler state pointer (offset from DynamicStateBase) of the stage.
+-      SamplerStatePointer: uint32 }
++      SamplerStatePointer: uint32
++      /// Reports a modelled-state gap the message hit (aux surface, anisotropic filter).
++      Note: string -> unit
++      /// AUX-TT / CCS walker of the address space (compressed textures).
++      Ccs: RenderCcs.Ccs }
+ 
+ module Msg =
+     let [<Literal>] Sample = 0
+@@ -287,6 +291,21 @@
+             if req.Header && hdr 3 &&& ~~~0x1Fu <> 0u then uint64 (hdr 3 &&& ~~~0x1Fu)
+             else uint64 ctx.SamplerStatePointer
+         readSampler ctx.Mem ctx.Space (ctx.DynamicStateBase + ptr + 16UL * uint64 samplerIdx)
++    if surf.AuxMode <> 0 && not (RenderCcs.usesCcs surf.AuxMode) then ctx.Note ("tex_aux" + string surf.AuxMode)
++    // CCS: a block in the CLEAR state reads as the surface's clear colour
++    let ccsOn = RenderCcs.usesCcs surf.AuxMode && ctx.Ccs.Enabled && surf.Type <> SurfType.Buffer
++    if RenderCcs.usesCcs surf.AuxMode && not ctx.Ccs.Enabled then ctx.Note "tex_ccs_without_aux_table"
++    let clearTexel =
++        lazy (
++            let o = Array.zeroCreate<uint32> 4
++            if not (isNull surf.Fmt) then decode surf.Fmt (RenderCcs.clearBytes ctx.Mem ctx.Space surf) 0 o
++            o)
++    let fetch (tm: TexMem) (s: Surf) (x: int) (y: int) (slice: int) (lod: int) (out: uint32[]) =
++        if ccsOn && not (isNull s.Fmt) && not s.Fmt.Compressed
++           && ctx.Ccs.State(elementVa s x y slice lod) = RenderCcs.Clear then
++            Array.blit clearTexel.Value 0 out 0 4
++        else fetch tm s x y slice lod out
++    if samp.MinFilter = 2 || samp.MagFilter = 2 then ctx.Note "sampler_aniso"
+     let fmt = surf.Fmt
+     let isInt = not (isNull fmt) && fmt.IsInt
+     let srgb = not (isNull fmt) && fmt.Srgb && not samp.SrgbDecodeSkip
+diff -ruN a/fakegpu/RENDER_GAPS.md b/fakegpu/RENDER_GAPS.md
+--- a/fakegpu/RENDER_GAPS.md	1969-12-31 16:00:00.000000000 -0800
++++ b/fakegpu/RENDER_GAPS.md	2026-12-15 03:35:42.747464214 -0800
+@@ -0,0 +1,79 @@
++# fakegpu Gen12 3D pipeline: gaps
++
++What the render model (`Core/Render*.fs`, track G5) does *not* yet do like an
++ADL (Gen12.0 / Xe-LP) GPU. Read this before building a renderer on the model
++(an OS-side Mesa-like driver, G4/J3). A gap either raises
++`Compute.Unsupported` (the CS reports `gt_unimplemented_cmd` and halts the
++context, so it is visible), or, where noted as **lint**, it is ignored but
++reported the first time a draw enables it: a `render gap NAME first used by
++draw N` backend log line plus `HWLINT gt_unimplemented_state`, which fails a
++strict Linux verdict. A test that depends on the state then fails loudly
++instead of matching by luck. The backend also logs `render gaps after N
++draws: name=count ...` every 500 draws, so a long run shows how often each one
++is hit. Where noted as **silent**, the state is ignored without a report.
++Every remaining silent entry is either something iris never emits, or a case
++where the ignored state cannot change what a reader observes (HiZ, below).
++
++Verified against hardware behaviour so far:
++- IGT `gem_render_linear_blits`, `gem_render_tiled_blits`, `gem_render_copy`
++  (linear/x/y; strict i915 verdict).
++- Mesa iris 26.0.8 (GLES 3.0, EGL surfaceless) vs llvmpipe: 17 scenes in
++  `multi/mesa` (clear, triangle, smooth, perspective, flat, uniform,
++  tex-nearest/linear/mip, blend, depth, stencil, cull, fan-scissor, discard,
++  clip, viewport).
++
++## Pipeline stages
++
++| Area | State | Notes |
++|---|---|---|
++| HS / TE / DS (tessellation) | Unsupported | `3DSTATE_HS` enable, `3DSTATE_TE` enable |
++| GS | Unsupported | `3DSTATE_GS` enable |
++| Stream output | Unsupported | `3DSTATE_STREAMOUT` SO enable; `SO_BUFFER*`, `SO_DECL_LIST` not parsed. Rendering Disable is honoured. |
++| Lines, points | Unsupported | all line/point topologies; `AA_LINE_PARAMETERS`, `LINE_STIPPLE` unread |
++| Patch lists, line/tri adjacency | Unsupported | topology error |
++| MSAA (NumSamples > 1) | Unsupported | `3DSTATE_MULTISAMPLE` count > 1. `SAMPLE_PATTERN` unread. |
++| `3DSTATE_SAMPLE_MASK` | **lint** `sample_mask` | treated as all-ones; a mask with bit 0 clear (single-sample `glSampleMaski`/coverage) is reported |
++| `3DSTATE_VF_COMPONENT_PACKING` | **lint** `vf_component_packing` | packing not applied; any nonzero enable dword is reported (iris emits all-zero) |
++| `3DSTATE_POLY_STIPPLE_*`, line stipple | **lint** `polygon_stipple` / `line_stipple` | stipple not applied; reported when `3DSTATE_WM` enables it (GL compat only) |
++| `3DSTATE_PRIMITIVE_REPLICATION` | **lint** `primitive_replication` | multiview replication not done; reported when the replica count is nonzero |
++| `3DSTATE_CHROMA_KEY`, `WM_CHROMAKEY` | **silent** | (D3D9 only) |
++| `3DSTATE_CPS_POINTERS` (coarse pixel shading) | **silent** | Gen12.0 has no CPS; ignored |
++| Hierarchical Z (`HIER_DEPTH_BUFFER`) | **silent** by design (log `hiz`, no lint) | HiZ is not modelled. The depth buffer always holds resolved depth: `WM_HZ_OP` depth clears write the depth surface directly, and HiZ resolves are no-ops. Final memory contents match a resolved surface; the HiZ buffer itself is never written. |
++| Yf/Ys (Tiled Resource) depth | Unsupported | |
++| `URB_*` for HS/DS/GS, `PUSH_CONSTANT_ALLOC_*` | **silent** | allocation is not checked against VS/PS use |
++| Gather constants / `GATHER_POOL_ALLOC`, `BINDING_TABLE_EDIT_*` | **silent** | not used by iris |
++| `RS_CONSTANT_POINTER`, `SAMPLER_PALETTE_LOAD*`, `MONOFILTER_SIZE` | **silent** | |
++| Pipeline statistics | partial | IA vertices/primitives and VS/PS invocation counters; clipper/HS/DS/GS/SO counters not updated |
++
++## Render targets and compression
++
++| Area | State | Notes |
++|---|---|---|
++| CCS_D / CCS_E via AUX-TT (`0x4200` GFX_AUX_TABLE_BASE_ADDR) | implemented (identity compression) | `Core/RenderCcs.fs`. The AUX-TT is walked as BSpec 44930 / Mesa `intel_aux_map.c` describe: L3 47:36, L2 35:24, L1 23:16, 1 CCS byte per 256 B. CCS byte 0 means uncompressed (documented). Intel does not document its compressed/clear encodings, so the model uses its own: `0x11` compressed (data kept verbatim in the main surface) and `0xCC` clear. RT writes mark blocks compressed. A fast clear (PS dw6 bit 8) marks blocks clear and writes the converted clear value at clear address +16. Ambiguate (bit 8 + FAST_CLEAR_0) zeroes CCS. Partial/full resolve (dw6 7:6) fill clear blocks with the clear colour and zero CCS. The sampler returns the clear colour for clear blocks, and RT read-modify-write (blend/logic op/masked writes) materializes the block first. Gaps: depth/stencil CCS (HiZ-CCS) is not modelled. Readers outside the 3D pipeline (blitter, display, CPU) see compressed blocks as resolved data, which is only right because the encoding is identity; a test that checks the main surface is *different* while compressed (IGT `gem_ccs` 'nothing was compressed' style) sees no compression. Without a programmed AUX table, CCS use raises render gap `rt_ccs_without_aux_table` / `tex_ccs_without_aux_table`. |
++| MCS (MSAA) / APPEND aux | **gap** | No MSAA model. Reported as `rt_aux<N>` / `tex_aux<N>` render gaps. |
++| Indirect clear colour | partial | read from the surface's Clear Value Address; the hardware-converted "native" clear colour at +16 is not written back |
++| Render target array index / LOD | yes | `MIP Count / LOD` selects the LOD rendered to; Minimum Array Element is honoured |
++| Dual-source blend, logic ops, sRGB, write masks | yes | |
++| Alpha test, alpha-to-one | yes | alpha-to-coverage needs MSAA (unsupported) |
++| oMask | single-sample bit 0 only | |
++
++## Shader / EU (G4's `Gen12Emu`)
++
++| Area | State | Notes |
++|---|---|---|
++| VS | SIMD8 only | SIMD4x2 (dual-object) VS is Unsupported |
++| PS | SIMD8/16/32 dispatch | 32 via two 16-lane RT write halves |
++| Sampler messages | sample, _b, _l, _c, _d, _lz, _c_lz, ld, ld_lz, lod, resinfo, sampleinfo, gather4(_c,_po,_po_c), ld_mcs, ld2dms_w | SIMD4x2 / SIMD8D sampler messages are Unsupported. Anisotropic filtering is treated as linear (**lint** `sampler_aniso`). Border colour: the first 16 bytes of SAMPLER_BORDER_COLOR_STATE as 32-bit RGBA (no per-format border variants). Min/max reduction and shadow compare are implemented. |
++| Data port (untyped/typed/atomics/SLM) from PS/VS | via `Gen12Emu` shared functions | the render path only routes Sampler, RenderCache (RT write) and URB; other SFIDs from VS/PS are Unsupported |
++| MATH | PRM-bounded precision | INV/SQRT 1 ULP, RSQ/EXP 3 ULP, LOG 2^-21, SIN/COS 0.0008 abs (G4) |
++
++## Binding / addressing rules implemented (easy to get wrong)
++
++- Binding table pointers: with `3DSTATE_BINDING_TABLE_POOL_ALLOC` enabled
++  (Gfx11-12.0), bits 20:5 hold the offset from the pool base shifted right by
++  3. Without the pool, bits 15:5 are a plain offset from Surface State Base.
++- Push constant buffer 0 is relative to Dynamic State Base unless
++  `CS_DEBUG_MODE2` (0x20D8) bit 4 is set; buffers 1-3 are absolute.
++- `3DSTATE_DEPTH_BOUNDS` / `3DSTATE_WM_DEPTH_STENCIL` modify-disable bits
++  keep the previous value of each field group.
++- Non-privileged batches may LRI only non-privileged registers (G3's Cs rule).
+diff -ruN a/fakegpu/harness/linux_verdict_allow_hang_test.sh b/fakegpu/harness/linux_verdict_allow_hang_test.sh
+--- a/fakegpu/harness/linux_verdict_allow_hang_test.sh	1969-12-31 16:00:00.000000000 -0800
++++ b/fakegpu/harness/linux_verdict_allow_hang_test.sh	2026-12-15 03:35:42.751223823 -0800
+@@ -0,0 +1,4 @@
++#!/bin/bash
++# linux_verdict.py --allow-hang: FILE windows ("igt: begin/end E") and glob forms (claim of G5).
++set -e; cd "$(dirname "$0")/../.."; d=$(mktemp -d); printf "[    0.000000] Linux version\n[    1.000000] [IGT] x: executing\n[    1.100000] i915 0000:00:02.0: [drm] GPU HANG: ecode 12:1:00000000, in x [5]\n[    1.200000] [IGT] x: exiting\n[    2.000000] i915 0000:00:02.0: [drm] Resetting rcs0 for preemption time out\n[    3.000000] igt: begin h@a-*\n[    3.100000] i915 0000:00:02.0: [drm] GPU HANG: ecode 12:1:00000000, in h [6]\n[    3.200000] igt: end h@a-* rc=0\n[    4.000000] igt: begin k@b\n[    4.100000] i915 0000:00:02.0: [drm] GPU HANG: ecode 12:1:00000000, in k [7]\n" >$d/q.log; : >$d/b.log; printf "h@a-*\n" >$d/allow; v=fakegpu/harness/linux_verdict.py; r() { python3 $v "$@" --qemu-log $d/q.log --backend-log $d/b.log; }; r | grep -q "FAIL\] gpu_hang: 4" && r --allow-hang x | grep -q "FAIL\] gpu_hang: 3" && r --allow-hang x,- | grep -q "FAIL\] gpu_hang: 2" && r --allow-hang $d/allow --allow-hang x,- | grep -q "FAIL\] gpu_hang: 1 " && r --allow-hang $d/allow --allow-hang x,- | grep -q "ADVISORY\] gpu_hang_allowed: 3"
++
+diff -ruN a/fakegpu/multi/deqp/build-deqp.sh b/fakegpu/multi/deqp/build-deqp.sh
+--- a/fakegpu/multi/deqp/build-deqp.sh	1969-12-31 16:00:00.000000000 -0800
++++ b/fakegpu/multi/deqp/build-deqp.sh	2026-12-15 03:17:10.149674911 -0800
+@@ -0,0 +1,47 @@
++#!/bin/bash
++# Build dEQP-GLES2 / dEQP-GLES3 (surfaceless target) for the deqp multi hook.
++#   fakegpu/multi/deqp/build-deqp.sh [DEQP_DIR]   (default .cache/deqp)
++# Version: opengl-es-cts-3.2.14.1, the DEQP_GLES_VERSION of Mesa's CI
++# (.gitlab-ci/container/build-deqp.sh).  Sources are fetched into
++# DEQP_DIR/src (about 2 GB with the external repos fetch_sources.py pulls; the
++# GLES modules build only zlib/libpng of them), the build goes to DEQP_DIR/build
++# and the result to DEQP_DIR/gles{2,3}.  Needs cmake, ninja, a C++ compiler,
++# the EGL headers (libegl-dev) and the host Mesa libEGL/libGLESv2.  GLES2/GLES3
++# headers come from DEQP_GLES_HEADERS (a Mesa source tree's include/) when the
++# system has none.
++set -euo pipefail
++ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
++D=${1:-$ROOT/.cache/deqp}
++TAG=opengl-es-cts-3.2.14.1
++mkdir -p "$D"
++if [[ ! -d "$D/src/.git" ]]; then
++    git init -q "$D/src"
++    git -C "$D/src" remote add origin https://github.com/KhronosGroup/VK-GL-CTS.git
++    git -C "$D/src" fetch -q --depth 1 origin "refs/tags/$TAG"
++    git -C "$D/src" checkout -q FETCH_HEAD
++    python3 -I "$D/src/external/fetch_sources.py"
++fi
++SYS=$D/sys; mkdir -p "$SYS/include" "$SYS/lib"
++if [[ ! -r /usr/include/GLES2/gl2.h ]]; then
++    [[ -n "${DEQP_GLES_HEADERS:-}" ]] || { echo "no GLES headers: set DEQP_GLES_HEADERS=<mesa>/include"; exit 1; }
++    cp -r "$DEQP_GLES_HEADERS/GLES2" "$DEQP_GLES_HEADERS/GLES3" "$SYS/include/"
++fi
++for l in /usr/lib/x86_64-linux-gnu/libGLESv2.so.2; do ln -sf "$l" "$SYS/lib/libGLESv2.so"; done
++cmake -S "$D/src" -B "$D/build" -G Ninja -DDEQP_TARGET=surfaceless -DCMAKE_BUILD_TYPE=Release \
++    "-DSELECTED_BUILD_TARGETS=deqp-gles2;deqp-gles3" \
++    -DCMAKE_INCLUDE_PATH="$SYS/include" -DCMAKE_LIBRARY_PATH="$SYS/lib"
++nice -n 15 ninja -C "$D/build" -j "${JOBS:-4}" modules/gles2/deqp-gles2 modules/gles3/deqp-gles3
++for m in gles2 gles3; do
++    rm -rf "${D:?}/$m"; mkdir -p "$D/$m"
++    cp "$D/build/modules/$m/deqp-$m" "$D/$m/"; strip "$D/$m/deqp-$m"
++    cp -r "$D/build/modules/$m/$m" "$D/$m/"
++    # the case list (TEST: lines), from a host llvmpipe run
++    (cd "$D/$m" && EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 ./deqp-$m --deqp-runmode=txt-caselist \
++        --deqp-surface-width=256 --deqp-surface-height=256 --deqp-surface-type=pbuffer \
++        --deqp-gl-config-name=rgba8888d24s8ms0 >/dev/null)
++    mv "$D/$m"/dEQP-*-cases.txt "$D/"
++done
++# the mustpass lists Mesa CI's iris-adl job runs (gles2-main, gles3-main)
++mkdir -p "$D/mustpass"
++cp "$D/src/external/openglcts/data/gl_cts/data/mustpass/gles/aosp_mustpass/main/"gles{2,3}-main.txt "$D/mustpass/"
++echo "deqp in $D: $(grep -c TEST: "$D"/dEQP-GLES2-cases.txt) GLES2, $(grep -c TEST: "$D"/dEQP-GLES3-cases.txt) GLES3 cases"
+diff -ruN a/fakegpu/multi/deqp/guest.sh b/fakegpu/multi/deqp/guest.sh
+--- a/fakegpu/multi/deqp/guest.sh	1969-12-31 16:00:00.000000000 -0800
++++ b/fakegpu/multi/deqp/guest.sh	2026-12-15 02:37:36.414381176 -0800
+@@ -0,0 +1,64 @@
++#!/bin/sh
++# deqp (guest): run the case list with Mesa iris, in batches of N cases per
++# deqp process.  A case that kills deqp is reported as Crash and the batch
++# resumes after it.  Output: "[deqp] RESULT case Status detail".
++mkdir -p /tmp /run /var/tmp; export HOME=/tmp XDG_RUNTIME_DIR=/tmp MESA_SHADER_CACHE_DISABLE=1
++export EGL_PLATFORM=surfaceless
++TO=$(sed -n 1p /etc/deqp_params 2>/dev/null); TO=${TO:-1800}
++BATCH=$(sed -n 2p /etc/deqp_params 2>/dev/null); BATCH=${BATCH:-100}
++CASE_TO=300
++start=$(cut -d. -f1 /proc/uptime)
++left() { echo $(( TO - ($(cut -d. -f1 /proc/uptime) - start) )); }
++n=0; while [ ! -e /dev/dri/renderD128 ] && [ $n -lt 30 ]; do sleep 1; n=$((n + 1)); done
++ARGS="--deqp-surface-width=256 --deqp-surface-height=256 --deqp-surface-type=pbuffer --deqp-gl-config-name=rgba8888d24s8ms0 --deqp-visibility=hidden --deqp-log-images=disable --deqp-log-shader-sources=disable --deqp-log-filename=/tmp/deqp.qpa"
++
++# per module: the cases of that module, in list order
++grep '^dEQP-GLES2\.' /etc/deqp_cases >/tmp/todo.gles2
++grep '^dEQP-GLES3\.' /etc/deqp_cases >/tmp/todo.gles3
++echo "@@ctl # deqp start"
++# the driver deqp gets (an llvmpipe fallback would make every result meaningless)
++( cd /opt/deqp/gles2 && EGL_LOG_LEVEL=debug timeout 120 ./deqp-gles2 $ARGS --deqp-case=dEQP-GLES2.info.renderer ) >/tmp/probe.out 2>&1
++r=$(sed -n 's/.*<Text>\(.*\)<\/Text>.*/\1/p' /tmp/deqp.qpa | head -1)
++echo "[deqp] renderer $r"
++case "$r" in *Intel*) ;; *) grep -v "^ *$" /tmp/probe.out | head -60 | sed 's/^/[deqp-probe] /' ;; esac
++case $r in *Intel*) ;; *) echo "[deqp] RESULT driver Crash renderer is not iris: $r" ;; esac
++for m in gles2 gles3; do
++    [ -s /tmp/todo.$m ] || continue
++    cp /tmp/todo.$m /tmp/rest
++    while [ -s /tmp/rest ]; do
++        l=$(left)
++        if [ "$l" -lt 20 ]; then
++            sed 's/$/ NotRun guest time budget/; s/^/[deqp] RESULT /' /tmp/rest; break
++        fi
++        head -n "$BATCH" /tmp/rest >/tmp/batch
++        echo "[deqp] batch $m $(wc -l </tmp/batch) case(s) from $(head -1 /tmp/batch), ${l}s left"
++        to=$(( $(wc -l </tmp/batch) * CASE_TO )); [ "$to" -gt "$l" ] && to=$l
++        ( cd /opt/deqp/$m && timeout "$to" ./deqp-$m $ARGS --deqp-caselist-file=/tmp/batch ) >/tmp/out 2>&1; rc=$?
++        # "Test case 'X'.." then "  Status (detail)"
++        awk -v rc="$rc" '
++            /^Test case \x27/ { if (cur != "") pend = 1; cur = $0; sub(/^Test case \x27/, "", cur); sub(/\x27\.\.$/, "", cur); next }
++            cur != "" && /^  [A-Za-z]+ \(/ {
++                st = $1; det = $0; sub(/^  [A-Za-z]+ \(/, "", det); sub(/\)$/, "", det)
++                print "[deqp] RESULT " cur " " st " " det; done[cur] = 1; cur = ""; next }
++            /^Renderer|GL_RENDERER/ { print "[deqp] renderer " $0 }
++            END { if (cur != "") print "[deqp] RESULT " cur " " (rc == 124 ? "Timeout" : "Crash") " rc=" rc }
++        ' /tmp/out >/tmp/res
++        cat /tmp/res
++        grep -q '^FATAL\|^ERROR' /tmp/out && grep -m3 '^FATAL\|^ERROR' /tmp/out | sed 's/^/[deqp] log: /'
++        # drop the cases with a result (and a crashed one) from the rest
++        sed -n 's/^\[deqp\] RESULT \([^ ]*\) .*/\1/p' /tmp/res >/tmp/doneids
++        if [ ! -s /tmp/doneids ]; then
++            # deqp died before the first case: report the batch and move on
++            sed "s/\$/ Crash deqp did not start rc=$rc/; s/^/[deqp] RESULT /" /tmp/batch
++            cat /tmp/batch >/tmp/doneids
++            tail -5 /tmp/out | sed 's/^/[deqp] log: /'
++        fi
++        grep -vxF -f /tmp/doneids /tmp/rest >/tmp/rest2; mv /tmp/rest2 /tmp/rest
++    done
++done
++echo "[deqp] done"
++if [ -x /bin/drm_kms_probe ]; then
++    /bin/drm_kms_probe /dev/dri/card0 -1 &
++    n=0; while [ ! -e /kms_ready ] && [ "$n" -lt 60 ]; do sleep 1; n=$((n + 1)); done
++    if [ -e /kms_ready ]; then echo "[probe] kms ready: $(cat /kms_ready) after ${n}s"; else echo "[probe] kms not ready after ${n}s"; fi
++fi
+diff -ruN a/fakegpu/multi/deqp/host.sh b/fakegpu/multi/deqp/host.sh
+--- a/fakegpu/multi/deqp/host.sh	1969-12-31 16:00:00.000000000 -0800
++++ b/fakegpu/multi/deqp/host.sh	2026-12-15 03:17:02.877176353 -0800
+@@ -0,0 +1,178 @@
++# shellcheck shell=bash
++# deqp: run dEQP-GLES2 / dEQP-GLES3 (Khronos VK-GL-CTS, the suites Mesa CI runs
++# for iris on ADL) with Mesa iris on the emulated Intel GPU.
++#   DEV_ARG = LIST[,key=val...]
++#     LIST    a list file (path, NAME for fakegpu/multi/deqp/lists/NAME.txt,
++#             or a CTS mustpass list DEQP_DIR/mustpass/NAME.txt: gles2-main,
++#             gles3-main, the lists Mesa CI's iris-adl job runs)
++#             or case globs joined with '+': dEQP-GLES2.functional.color_clear.*
++#             Lines: a case name or glob; '#' comments.
++#     keys    timeout=SECS (whole guest run, default 1800)  batch=N (cases per
++#             deqp process, default 100)  xfail=FILE|NAME (expected failures,
++#             default lists/xfail.txt)  verdict=0 (strict i915 verdict advisory)
++#             platform=adl-s|adl-p
++#             fraction=N[:K]  every Nth case of the list starting at K (default
++#             0), like deqp-runner --fraction: a deterministic slice of a full
++#             mustpass list
++#   e.g. harness/multi/multi.sh --mode linux 'deqp:dEQP-GLES2.functional.color_clear.*'
++# deqp comes from DEQP_DIR (default .cache/deqp; build-deqp.sh makes it):
++#   DEQP_DIR/gles{2,3}/deqp-gles{2,3} + data, DEQP_DIR/dEQP-GLES{2,3}-cases.txt.
++# Mesa comes from the host as in the mesa hook.  Each case runs on a 256x256
++# pbuffer, rgba8888d24s8ms0, as in Mesa's deqp-iris-adl.toml.
++# Results: linux/deqp/results.txt "case STATUS detail".  Device FAIL: any case
++# not Pass / NotSupported / QualityWarning / CompatibilityWarning that is not
++# in the xfail list, an xfail that passes (stale entry: listed, not fatal),
++# cases that never ran, or (verdict=1) a strict i915 verdict FAIL.
++# shellcheck disable=SC1091
++source "$DEV_HOOK_DIR/../_fgpu.sh"
++DEV_KSITE='i915|drm|gpu/drm'
++MESA_LIBDIR=${MESA_LIBDIR:-/usr/lib/x86_64-linux-gnu}
++DEQP_DIR=${DEQP_DIR:-$ROOT/.cache/deqp}
++
++IFS=',' read -r -a _kv <<<"$DEV_ARG"
++DEQP_LIST=${_kv[0]:-}; DEQP_TIMEOUT=1800; DEQP_BATCH=100; DEQP_VERDICT=1; DEQP_XFAIL=xfail; DEQP_FRACTION=1:0
++for _x in "${_kv[@]:1}"; do
++    case $_x in
++        platform=*) FGPU_PLATFORM=${_x#*=} ;;
++        timeout=*) DEQP_TIMEOUT=${_x#*=} ;;
++        batch=*) DEQP_BATCH=${_x#*=} ;;
++        verdict=*) DEQP_VERDICT=${_x#*=} ;;
++        xfail=*) DEQP_XFAIL=${_x#*=} ;;
++        fraction=*) DEQP_FRACTION=${_x#*=}; [[ $DEQP_FRACTION == *:* ]] || DEQP_FRACTION+=":0" ;;
++    esac
++done
++[[ ${MEMORY:-1024} -lt 3072 ]] && export MEMORY=3072
++GUEST_TIMEOUT=${GUEST_TIMEOUT:-$((DEQP_TIMEOUT + 240))}; export GUEST_TIMEOUT
++
++deqp_listfile() {   # NAME|path -> path
++    if [[ -f "$1" ]]; then echo "$1"
++    elif [[ -f "$DEQP_DIR/mustpass/$1.txt" ]]; then echo "$DEQP_DIR/mustpass/$1.txt"
++    else echo "$DEV_HOOK_DIR/lists/$1.txt"; fi
++}
++
++deqp_libs() {
++    local f
++    {
++        echo "$DEQP_DIR/gles2/deqp-gles2"; echo "$DEQP_DIR/gles3/deqp-gles3"
++        for f in libEGL_mesa.so.0 libgbm.so.1 gbm/dri_gbm.so dri/libdril_dri.so libgallium-*.so libGLdispatch.so.0 libEGL.so.1 libGLESv2.so.2; do
++            ls "$MESA_LIBDIR"/$f 2>/dev/null
++        done
++    } | while read -r f; do
++        ldd "$f" 2>/dev/null | awk '$2 == "=>" && $3 ~ /^\// { print $3 } $1 ~ /^\/.*ld-linux/ { print $1 }'
++        case $f in "$DEQP_DIR"/*) ;; *) echo "$f" ;; esac
++    done | sort -u
++}
++
++dev_check_available() {
++    fgpu_available || return 1
++    [[ -x "$DEQP_DIR/gles2/deqp-gles2" && -x "$DEQP_DIR/gles3/deqp-gles3" ]] \
++        || { echo "no deqp in $DEQP_DIR (fakegpu/multi/deqp/build-deqp.sh)"; return 1; }
++    [[ -r "$MESA_LIBDIR/libEGL_mesa.so.0" ]] || { echo "no host Mesa EGL in $MESA_LIBDIR"; return 1; }
++}
++
++dev_prepare() {
++    [[ $MODE = linux ]] || { echo "deqp: Linux only"; return 77; }
++    local src
++    if [[ "$DEQP_LIST" == *'*'* || "$DEQP_LIST" == dEQP-* ]]; then
++        tr '+' '\n' <<<"$DEQP_LIST" >"$DEV_DIR/globs"
++    else
++        src=$(deqp_listfile "$DEQP_LIST"); [[ -r "$src" ]] || { echo "deqp: no list $src"; return 1; }
++        sed 's/#.*//; s/[[:space:]]*$//; /^$/d' "$src" >"$DEV_DIR/globs"
++    fi
++    # expand the globs against deqp's own case lists (TEST: lines)
++    python3 - "$DEV_DIR/globs" "$DEQP_FRACTION" "$DEQP_DIR"/dEQP-GLES2-cases.txt "$DEQP_DIR"/dEQP-GLES3-cases.txt >"$DEV_DIR/cases" <<'EOF' || return 1
++import sys, fnmatch, re
++globs = [g.strip() for g in open(sys.argv[1]) if g.strip()]
++frac, start = (int(x) for x in sys.argv[2].split(':'))
++cases = []
++for f in sys.argv[3:]:
++    cases += [l.split(None, 1)[1].strip() for l in open(f) if l.startswith('TEST:')]
++known = set(cases)
++seen = []; have = set()
++for g in globs:
++    if not any(ch in g for ch in '*?['):
++        if g not in known: print("deqp: no case " + g, file=sys.stderr); sys.exit(1)
++        hit = [g]
++    else:
++        rx = re.compile(fnmatch.translate(g))
++        hit = [c for c in cases if rx.match(c)]
++        if not hit: print("deqp: no case matches " + g, file=sys.stderr); sys.exit(1)
++    for c in hit:
++        if c not in have: have.add(c); seen.append(c)
++for i, c in enumerate(seen):
++    if i % frac == start: print(c)
++EOF
++    echo "deqp: $(wc -l <"$DEV_DIR/cases") case(s)"
++    { echo "$DEQP_TIMEOUT"; echo "$DEQP_BATCH"; } >"$DEV_DIR/params"
++    dpkg-query -W -f='${Version}\n' libegl-mesa0 2>/dev/null >"$DEV_DIR/mesa_version" || true
++    gcc -O2 -Wall -static -o "$DEV_DIR/drm_kms_probe" "$ROOT/scripts/drm_kms_probe.c" || return 1
++}
++
++dev_files() {
++    echo "$DEV_DIR/cases etc/deqp_cases"
++    echo "$DEV_DIR/params etc/deqp_params"
++    echo "$DEV_DIR/drm_kms_probe bin/drm_kms_probe"
++    local m f
++    for m in gles2 gles3; do
++        echo "$DEQP_DIR/$m/deqp-$m opt/deqp/$m/deqp-$m"
++        (cd "$DEQP_DIR/$m" && find "$m" -type f) | while read -r f; do echo "$DEQP_DIR/$m/$f opt/deqp/$m/$f"; done
++    done
++    deqp_libs | while read -r f; do echo "$f ${f#/}"; done
++    echo "$MESA_LIBDIR/dri/libdril_dri.so ${MESA_LIBDIR#/}/dri/iris_dri.so"
++    # deqp dlopen()s the unversioned names
++    echo "$MESA_LIBDIR/libEGL.so.1 ${MESA_LIBDIR#/}/libEGL.so"
++    echo "$MESA_LIBDIR/libGLESv2.so.2 ${MESA_LIBDIR#/}/libGLESv2.so"
++    echo "/usr/share/glvnd/egl_vendor.d/50_mesa.json usr/share/glvnd/egl_vendor.d/50_mesa.json"
++    local ld; ld=$(ldd "$MESA_LIBDIR/libEGL.so.1" | awk '$1 ~ /ld-linux/ { print $1 }')
++    [[ -n "$ld" ]] && echo "$ld lib64/$(basename "$ld")"
++}
++dev_kmods() { echo i915; }
++dev_kmod_args() { echo "i915 enable_guc=0 reset=0 dmc_firmware_path=/dev/null enable_dc=0 disable_power_well=0 enable_fbc=0 enable_psr=0 enable_sagv=0"; }
++dev_qemu_args() { fgpu_qemu_args; }
++
++dev_linux_check() {
++    local vbad=0
++    fgpu_verdict >"$DEV_DIR/verdict.txt" 2>&1 || vbad=1
++    sed -n 's/^\[deqp\] RESULT //p' "$DEV_GUEST_LOG" >"$DEV_DIR/results.txt" 2>/dev/null
++    grep -a '^\[deqp\] \(renderer\|batch\|done\)' "$DEV_GUEST_LOG" | tail -3
++    local xf; xf=$(deqp_listfile "$DEQP_XFAIL")
++    python3 - "$DEV_DIR/cases" "$DEV_DIR/results.txt" "$xf" "$DEV_DIR" <<'EOF'
++import sys, fnmatch, re, os, collections
++cases = [l.strip() for l in open(sys.argv[1]) if l.strip()]
++res = {}
++for l in open(sys.argv[2], errors='replace'):
++    p = l.rstrip('\n').split(' ', 2)
++    if len(p) >= 2: res[p[0]] = (p[1], p[2] if len(p) > 2 else '')
++xf = []
++if os.path.exists(sys.argv[3]):
++    for l in open(sys.argv[3]):
++        l = l.split('#', 1)[0].strip()
++        if l: xf.append(re.compile(fnmatch.translate(l.split()[0])))
++ok = {'Pass', 'NotSupported', 'QualityWarning', 'CompatibilityWarning'}
++cnt = collections.Counter(); bad = []; xfailed = []; xpass = []; missing = []
++for c in cases:
++    if c not in res: missing.append(c); cnt['Missing'] += 1; continue
++    st, det = res[c]; cnt[st] += 1
++    isx = any(r.match(c) for r in xf)
++    if st in ok:
++        if isx and st == 'Pass': xpass.append(c)
++    elif isx: xfailed.append(c)
++    else: bad.append((c, st, det))
++with open(os.path.join(sys.argv[4], 'failures.txt'), 'w') as f:
++    for c, st, det in bad: f.write(f"{c} {st} {det}\n")
++    for c in missing: f.write(f"{c} Missing\n")
++if 'driver' in res: bad.insert(0, ('driver', res['driver'][0], res['driver'][1]))
++for c, st, det in bad[:10]: print(f"  {st:12} {c} {det[:100]}")
++for c in missing[:3]: print(f"  Missing      {c}")
++if xpass: print(f"  {len(xpass)} xfail(s) now pass (stale entries), e.g. {xpass[0]}")
++print("deqp: " + ", ".join(f"{k} {v}" for k, v in sorted(cnt.items())) + f"; xfail {len(xfailed)}")
++sys.exit(1 if bad or missing else 0)
++EOF
++    local bad=$?
++    if (( vbad )); then
++        grep -m1 VERDICT "$DEV_DIR/verdict.txt"
++        (( DEQP_VERDICT )) && bad=1
++    fi
++    echo "deqp (mesa $(cat "$DEV_DIR/mesa_version" 2>/dev/null)): $(wc -l <"$DEV_DIR/cases") case(s); i915 verdict $( (( vbad )) && echo FAIL || echo PASS)"
++    return $bad
++}
+diff -ruN a/fakegpu/multi/deqp/lists/smoke.txt b/fakegpu/multi/deqp/lists/smoke.txt
+--- a/fakegpu/multi/deqp/lists/smoke.txt	1969-12-31 16:00:00.000000000 -0800
++++ b/fakegpu/multi/deqp/lists/smoke.txt	2026-12-15 01:37:45.358920948 -0800
+@@ -0,0 +1,9 @@
++# quick deqp smoke set: clears, basic draw, depth/stencil, textures, blending
++dEQP-GLES2.info.*
++dEQP-GLES2.functional.prerequisite.*
++dEQP-GLES2.functional.color_clear.*
++dEQP-GLES2.functional.depth_stencil_clear.*
++dEQP-GLES2.functional.fragment_ops.depth.*
++dEQP-GLES2.functional.fragment_ops.stencil.*
++dEQP-GLES2.functional.texture.format.*
++dEQP-GLES2.functional.shaders.operator.angle_and_trigonometry.*
+diff -ruN a/fakegpu/multi/deqp/lists/xfail.txt b/fakegpu/multi/deqp/lists/xfail.txt
+--- a/fakegpu/multi/deqp/lists/xfail.txt	1969-12-31 16:00:00.000000000 -0800
++++ b/fakegpu/multi/deqp/lists/xfail.txt	2026-12-15 01:37:45.355920884 -0800
+@@ -0,0 +1,5 @@
++# deqp cases expected to fail on the fakegpu model, one glob per line, each
++# with the reason.  Real ADL + iris passes every dEQP-GLES2/GLES3 mustpass case
++# (Mesa CI src/intel/ci has no iris-adl-fails.txt; iris-adl-skips/flakes list
++# only GLES31/KHR cases), so every entry here is a model gap from
++# fakegpu/RENDER_GAPS.md, never an "iris bug".
+diff -ruN a/fakegpu/multi/mesa/glprobe.c b/fakegpu/multi/mesa/glprobe.c
+--- a/fakegpu/multi/mesa/glprobe.c	1969-12-31 16:00:00.000000000 -0800
++++ b/fakegpu/multi/mesa/glprobe.c	2026-12-14 23:17:23.174903350 -0800
+@@ -0,0 +1,654 @@
++/* glprobe: render a fixed set of small GLES 3.0 scenes off-screen (EGL
++ * surfaceless, FBO) and dump the pixels; or compare two dumps.
++ *
++ *   glprobe render OUT [SCENE...]   OUT = raw dump: per scene "name\0" + W*H*4 RGBA
++ *   glprobe cmp REF TEST            per scene: max channel diff, pixels over tolerance
++ *   glprobe list
++ *
++ * Used by fakegpu/multi/mesa: the same binary and the same Mesa build render
++ * every scene on the emulated GPU (iris) and on llvmpipe (the reference).
++ * Prints "[mesa] RESULT <scene> PASS|FAIL ..." lines in cmp mode.
++ */
++#define _GNU_SOURCE
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <math.h>
++
++#define W 128
++#define H 128
++
++static void die(const char *m) { fprintf(stderr, "glprobe: %s\n", m); exit(2); }
++
++/* Minimal GLES 3.0 subset: no GLES headers/libGLESv2 needed; entry points
++ * come from eglGetProcAddress (EGL 1.5 / Mesa: core functions too). */
++typedef unsigned int GLenum, GLuint; typedef int GLint; typedef unsigned char GLboolean;
++#define GL_ALWAYS 0x207
++#define GL_BACK 0x405
++#define GL_BLEND 0xbe2
++#define GL_CCW 0x901
++#define GL_CLAMP_TO_EDGE 0x812f
++#define GL_COLOR_ATTACHMENT0 0x8ce0
++#define GL_COLOR_BUFFER_BIT 0x4000
++#define GL_COMPILE_STATUS 0x8b81
++#define GL_CULL_FACE 0xb44
++#define GL_DEPTH24_STENCIL8 0x88f0
++#define GL_DEPTH_BUFFER_BIT 0x100
++#define GL_DEPTH_STENCIL_ATTACHMENT 0x821a
++#define GL_DEPTH_TEST 0xb71
++#define GL_EQUAL 0x202
++#define GL_FALSE 0x0
++#define GL_FLOAT 0x1406
++#define GL_FRAGMENT_SHADER 0x8b30
++#define GL_FRAMEBUFFER 0x8d40
++#define GL_FRAMEBUFFER_COMPLETE 0x8cd5
++#define GL_FUNC_ADD 0x8006
++#define GL_KEEP 0x1e00
++#define GL_LESS 0x201
++#define GL_LINEAR 0x2601
++#define GL_LINEAR_MIPMAP_LINEAR 0x2703
++#define GL_LINK_STATUS 0x8b82
++#define GL_NEAREST 0x2600
++#define GL_NOTEQUAL 0x205
++#define GL_ONE 0x1
++#define GL_ONE_MINUS_SRC_ALPHA 0x303
++#define GL_RENDERBUFFER 0x8d41
++#define GL_RENDERER 0x1f01
++#define GL_REPLACE 0x1e01
++#define GL_RGBA 0x1908
++#define GL_RGBA8 0x8058
++#define GL_SCISSOR_TEST 0xc11
++#define GL_SRC_ALPHA 0x302
++#define GL_STENCIL_BUFFER_BIT 0x400
++#define GL_STENCIL_TEST 0xb90
++#define GL_TEXTURE0 0x84c0
++#define GL_TEXTURE_2D 0xde1
++#define GL_TEXTURE_MAG_FILTER 0x2800
++#define GL_TEXTURE_MIN_FILTER 0x2801
++#define GL_TEXTURE_WRAP_S 0x2802
++#define GL_TEXTURE_WRAP_T 0x2803
++#define GL_TRIANGLES 0x4
++#define GL_TRIANGLE_FAN 0x6
++#define GL_TRIANGLE_STRIP 0x5
++#define GL_TRUE 0x1
++#define GL_UNSIGNED_BYTE 0x1401
++#define GL_VERSION 0x1f02
++#define GL_VERTEX_SHADER 0x8b31
++static void (*p_glActiveTexture)(GLenum);
++#define glActiveTexture p_glActiveTexture
++static void (*p_glAttachShader)(GLuint, GLuint);
++#define glAttachShader p_glAttachShader
++static void (*p_glBindAttribLocation)(GLuint, GLuint, const char *);
++#define glBindAttribLocation p_glBindAttribLocation
++static void (*p_glBindFramebuffer)(GLenum, GLuint);
++#define glBindFramebuffer p_glBindFramebuffer
++static void (*p_glBindRenderbuffer)(GLenum, GLuint);
++#define glBindRenderbuffer p_glBindRenderbuffer
++static void (*p_glBindTexture)(GLenum, GLuint);
++#define glBindTexture p_glBindTexture
++static void (*p_glBlendEquation)(GLenum);
++#define glBlendEquation p_glBlendEquation
++static void (*p_glBlendFunc)(GLenum, GLenum);
++#define glBlendFunc p_glBlendFunc
++static GLenum (*p_glCheckFramebufferStatus)(GLenum);
++#define glCheckFramebufferStatus p_glCheckFramebufferStatus
++static void (*p_glClear)(GLuint);
++#define glClear p_glClear
++static void (*p_glClearColor)(float, float, float, float);
++#define glClearColor p_glClearColor
++static void (*p_glClearDepthf)(float);
++#define glClearDepthf p_glClearDepthf
++static void (*p_glClearStencil)(GLint);
++#define glClearStencil p_glClearStencil
++static void (*p_glColorMask)(GLboolean, GLboolean, GLboolean, GLboolean);
++#define glColorMask p_glColorMask
++static void (*p_glCompileShader)(GLuint);
++#define glCompileShader p_glCompileShader
++static GLuint (*p_glCreateProgram)(void);
++#define glCreateProgram p_glCreateProgram
++static GLuint (*p_glCreateShader)(GLenum);
++#define glCreateShader p_glCreateShader
++static void (*p_glCullFace)(GLenum);
++#define glCullFace p_glCullFace
++static void (*p_glDeleteFramebuffers)(GLint, const GLuint *);
++#define glDeleteFramebuffers p_glDeleteFramebuffers
++static void (*p_glDeleteRenderbuffers)(GLint, const GLuint *);
++#define glDeleteRenderbuffers p_glDeleteRenderbuffers
++static void (*p_glDeleteTextures)(GLint, const GLuint *);
++#define glDeleteTextures p_glDeleteTextures
++static void (*p_glDepthFunc)(GLenum);
++#define glDepthFunc p_glDepthFunc
++static void (*p_glDisable)(GLenum);
++#define glDisable p_glDisable
++static void (*p_glDrawArrays)(GLenum, GLint, GLint);
++#define glDrawArrays p_glDrawArrays
++static void (*p_glEnable)(GLenum);
++#define glEnable p_glEnable
++static void (*p_glEnableVertexAttribArray)(GLuint);
++#define glEnableVertexAttribArray p_glEnableVertexAttribArray
++static void (*p_glFramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint);
++#define glFramebufferRenderbuffer p_glFramebufferRenderbuffer
++static void (*p_glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
++#define glFramebufferTexture2D p_glFramebufferTexture2D
++static void (*p_glFrontFace)(GLenum);
++#define glFrontFace p_glFrontFace
++static void (*p_glGenFramebuffers)(GLint, GLuint *);
++#define glGenFramebuffers p_glGenFramebuffers
++static void (*p_glGenRenderbuffers)(GLint, GLuint *);
++#define glGenRenderbuffers p_glGenRenderbuffers
++static void (*p_glGenTextures)(GLint, GLuint *);
++#define glGenTextures p_glGenTextures
++static void (*p_glGenerateMipmap)(GLenum);
++#define glGenerateMipmap p_glGenerateMipmap
++static GLenum (*p_glGetError)(void);
++#define glGetError p_glGetError
++static void (*p_glGetProgramiv)(GLuint, GLenum, GLint *);
++#define glGetProgramiv p_glGetProgramiv
++static void (*p_glGetShaderInfoLog)(GLuint, GLint, GLint *, char *);
++#define glGetShaderInfoLog p_glGetShaderInfoLog
++static void (*p_glGetShaderiv)(GLuint, GLenum, GLint *);
++#define glGetShaderiv p_glGetShaderiv
++static const unsigned char * (*p_glGetString)(GLenum);
++#define glGetString p_glGetString
++static GLint (*p_glGetUniformLocation)(GLuint, const char *);
++#define glGetUniformLocation p_glGetUniformLocation
++static void (*p_glLinkProgram)(GLuint);
++#define glLinkProgram p_glLinkProgram
++static void (*p_glReadPixels)(GLint, GLint, GLint, GLint, GLenum, GLenum, void *);
++#define glReadPixels p_glReadPixels
++static void (*p_glRenderbufferStorage)(GLenum, GLenum, GLint, GLint);
++#define glRenderbufferStorage p_glRenderbufferStorage
++static void (*p_glScissor)(GLint, GLint, GLint, GLint);
++#define glScissor p_glScissor
++static void (*p_glShaderSource)(GLuint, GLint, const char *const *, const GLint *);
++#define glShaderSource p_glShaderSource
++static void (*p_glStencilFunc)(GLenum, GLint, GLuint);
++#define glStencilFunc p_glStencilFunc
++static void (*p_glStencilOp)(GLenum, GLenum, GLenum);
++#define glStencilOp p_glStencilOp
++static void (*p_glTexImage2D)(GLenum, GLint, GLint, GLint, GLint, GLint, GLenum, GLenum, const void *);
++#define glTexImage2D p_glTexImage2D
++static void (*p_glTexParameteri)(GLenum, GLenum, GLint);
++#define glTexParameteri p_glTexParameteri
++static void (*p_glUniform1f)(GLint, float);
++#define glUniform1f p_glUniform1f
++static void (*p_glUniform4f)(GLint, float, float, float, float);
++#define glUniform4f p_glUniform4f
++static void (*p_glUseProgram)(GLuint);
++#define glUseProgram p_glUseProgram
++static void (*p_glVertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLint, const void *);
++#define glVertexAttribPointer p_glVertexAttribPointer
++static void (*p_glViewport)(GLint, GLint, GLint, GLint);
++#define glViewport p_glViewport
++static void gl_load(void) {
++    if (!(*(void **)&p_glActiveTexture = (void *)eglGetProcAddress("glActiveTexture"))) die("missing glActiveTexture");
++    if (!(*(void **)&p_glAttachShader = (void *)eglGetProcAddress("glAttachShader"))) die("missing glAttachShader");
++    if (!(*(void **)&p_glBindAttribLocation = (void *)eglGetProcAddress("glBindAttribLocation"))) die("missing glBindAttribLocation");
++    if (!(*(void **)&p_glBindFramebuffer = (void *)eglGetProcAddress("glBindFramebuffer"))) die("missing glBindFramebuffer");
++    if (!(*(void **)&p_glBindRenderbuffer = (void *)eglGetProcAddress("glBindRenderbuffer"))) die("missing glBindRenderbuffer");
++    if (!(*(void **)&p_glBindTexture = (void *)eglGetProcAddress("glBindTexture"))) die("missing glBindTexture");
++    if (!(*(void **)&p_glBlendEquation = (void *)eglGetProcAddress("glBlendEquation"))) die("missing glBlendEquation");
++    if (!(*(void **)&p_glBlendFunc = (void *)eglGetProcAddress("glBlendFunc"))) die("missing glBlendFunc");
++    if (!(*(void **)&p_glCheckFramebufferStatus = (void *)eglGetProcAddress("glCheckFramebufferStatus"))) die("missing glCheckFramebufferStatus");
++    if (!(*(void **)&p_glClear = (void *)eglGetProcAddress("glClear"))) die("missing glClear");
++    if (!(*(void **)&p_glClearColor = (void *)eglGetProcAddress("glClearColor"))) die("missing glClearColor");
++    if (!(*(void **)&p_glClearDepthf = (void *)eglGetProcAddress("glClearDepthf"))) die("missing glClearDepthf");
++    if (!(*(void **)&p_glClearStencil = (void *)eglGetProcAddress("glClearStencil"))) die("missing glClearStencil");
++    if (!(*(void **)&p_glColorMask = (void *)eglGetProcAddress("glColorMask"))) die("missing glColorMask");
++    if (!(*(void **)&p_glCompileShader = (void *)eglGetProcAddress("glCompileShader"))) die("missing glCompileShader");
++    if (!(*(void **)&p_glCreateProgram = (void *)eglGetProcAddress("glCreateProgram"))) die("missing glCreateProgram");
++    if (!(*(void **)&p_glCreateShader = (void *)eglGetProcAddress("glCreateShader"))) die("missing glCreateShader");
++    if (!(*(void **)&p_glCullFace = (void *)eglGetProcAddress("glCullFace"))) die("missing glCullFace");
++    if (!(*(void **)&p_glDeleteFramebuffers = (void *)eglGetProcAddress("glDeleteFramebuffers"))) die("missing glDeleteFramebuffers");
++    if (!(*(void **)&p_glDeleteRenderbuffers = (void *)eglGetProcAddress("glDeleteRenderbuffers"))) die("missing glDeleteRenderbuffers");
++    if (!(*(void **)&p_glDeleteTextures = (void *)eglGetProcAddress("glDeleteTextures"))) die("missing glDeleteTextures");
++    if (!(*(void **)&p_glDepthFunc = (void *)eglGetProcAddress("glDepthFunc"))) die("missing glDepthFunc");
++    if (!(*(void **)&p_glDisable = (void *)eglGetProcAddress("glDisable"))) die("missing glDisable");
++    if (!(*(void **)&p_glDrawArrays = (void *)eglGetProcAddress("glDrawArrays"))) die("missing glDrawArrays");
++    if (!(*(void **)&p_glEnable = (void *)eglGetProcAddress("glEnable"))) die("missing glEnable");
++    if (!(*(void **)&p_glEnableVertexAttribArray = (void *)eglGetProcAddress("glEnableVertexAttribArray"))) die("missing glEnableVertexAttribArray");
++    if (!(*(void **)&p_glFramebufferRenderbuffer = (void *)eglGetProcAddress("glFramebufferRenderbuffer"))) die("missing glFramebufferRenderbuffer");
++    if (!(*(void **)&p_glFramebufferTexture2D = (void *)eglGetProcAddress("glFramebufferTexture2D"))) die("missing glFramebufferTexture2D");
++    if (!(*(void **)&p_glFrontFace = (void *)eglGetProcAddress("glFrontFace"))) die("missing glFrontFace");
++    if (!(*(void **)&p_glGenFramebuffers = (void *)eglGetProcAddress("glGenFramebuffers"))) die("missing glGenFramebuffers");
++    if (!(*(void **)&p_glGenRenderbuffers = (void *)eglGetProcAddress("glGenRenderbuffers"))) die("missing glGenRenderbuffers");
++    if (!(*(void **)&p_glGenTextures = (void *)eglGetProcAddress("glGenTextures"))) die("missing glGenTextures");
++    if (!(*(void **)&p_glGenerateMipmap = (void *)eglGetProcAddress("glGenerateMipmap"))) die("missing glGenerateMipmap");
++    if (!(*(void **)&p_glGetError = (void *)eglGetProcAddress("glGetError"))) die("missing glGetError");
++    if (!(*(void **)&p_glGetProgramiv = (void *)eglGetProcAddress("glGetProgramiv"))) die("missing glGetProgramiv");
++    if (!(*(void **)&p_glGetShaderInfoLog = (void *)eglGetProcAddress("glGetShaderInfoLog"))) die("missing glGetShaderInfoLog");
++    if (!(*(void **)&p_glGetShaderiv = (void *)eglGetProcAddress("glGetShaderiv"))) die("missing glGetShaderiv");
++    if (!(*(void **)&p_glGetString = (void *)eglGetProcAddress("glGetString"))) die("missing glGetString");
++    if (!(*(void **)&p_glGetUniformLocation = (void *)eglGetProcAddress("glGetUniformLocation"))) die("missing glGetUniformLocation");
++    if (!(*(void **)&p_glLinkProgram = (void *)eglGetProcAddress("glLinkProgram"))) die("missing glLinkProgram");
++    if (!(*(void **)&p_glReadPixels = (void *)eglGetProcAddress("glReadPixels"))) die("missing glReadPixels");
++    if (!(*(void **)&p_glRenderbufferStorage = (void *)eglGetProcAddress("glRenderbufferStorage"))) die("missing glRenderbufferStorage");
++    if (!(*(void **)&p_glScissor = (void *)eglGetProcAddress("glScissor"))) die("missing glScissor");
++    if (!(*(void **)&p_glShaderSource = (void *)eglGetProcAddress("glShaderSource"))) die("missing glShaderSource");
++    if (!(*(void **)&p_glStencilFunc = (void *)eglGetProcAddress("glStencilFunc"))) die("missing glStencilFunc");
++    if (!(*(void **)&p_glStencilOp = (void *)eglGetProcAddress("glStencilOp"))) die("missing glStencilOp");
++    if (!(*(void **)&p_glTexImage2D = (void *)eglGetProcAddress("glTexImage2D"))) die("missing glTexImage2D");
++    if (!(*(void **)&p_glTexParameteri = (void *)eglGetProcAddress("glTexParameteri"))) die("missing glTexParameteri");
++    if (!(*(void **)&p_glUniform1f = (void *)eglGetProcAddress("glUniform1f"))) die("missing glUniform1f");
++    if (!(*(void **)&p_glUniform4f = (void *)eglGetProcAddress("glUniform4f"))) die("missing glUniform4f");
++    if (!(*(void **)&p_glUseProgram = (void *)eglGetProcAddress("glUseProgram"))) die("missing glUseProgram");
++    if (!(*(void **)&p_glVertexAttribPointer = (void *)eglGetProcAddress("glVertexAttribPointer"))) die("missing glVertexAttribPointer");
++    if (!(*(void **)&p_glViewport = (void *)eglGetProcAddress("glViewport"))) die("missing glViewport");
++}
++
++static GLuint shader(GLenum type, const char *src) {
++    GLuint s = glCreateShader(type);
++    glShaderSource(s, 1, &src, NULL);
++    glCompileShader(s);
++    GLint ok; glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
++    if (!ok) { char log[2048]; glGetShaderInfoLog(s, sizeof log, NULL, log); fprintf(stderr, "%s\n", log); die("compile"); }
++    return s;
++}
++
++static GLuint program(const char *vs, const char *fs) {
++    GLuint p = glCreateProgram();
++    glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
++    glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
++    glBindAttribLocation(p, 0, "pos");
++    glBindAttribLocation(p, 1, "attr");
++    glLinkProgram(p);
++    GLint ok; glGetProgramiv(p, GL_LINK_STATUS, &ok);
++    if (!ok) die("link");
++    glUseProgram(p);
++    return p;
++}
++
++static const char *VS_COLOR =
++    "#version 300 es\n"
++    "in vec4 pos; in vec4 attr; out vec4 v;\n"
++    "void main() { gl_Position = pos; v = attr; }\n";
++static const char *FS_COLOR =
++    "#version 300 es\nprecision highp float;\n"
++    "in vec4 v; out vec4 o;\n"
++    "void main() { o = v; }\n";
++static const char *VS_FLAT =
++    "#version 300 es\n"
++    "in vec4 pos; in vec4 attr; flat out vec4 v;\n"
++    "void main() { gl_Position = pos; v = attr; }\n";
++static const char *FS_FLAT =
++    "#version 300 es\nprecision highp float;\n"
++    "flat in vec4 v; out vec4 o;\n"
++    "void main() { o = v; }\n";
++static const char *FS_UNIFORM =
++    "#version 300 es\nprecision highp float;\n"
++    "uniform vec4 col; uniform float k; in vec4 v; out vec4 o;\n"
++    "void main() { o = col * k + v * (1.0 - k); }\n";
++static const char *FS_TEX =
++    "#version 300 es\nprecision highp float;\n"
++    "uniform sampler2D t; in vec4 v; out vec4 o;\n"
++    "void main() { o = texture(t, v.xy); }\n";
++static const char *FS_DISCARD =
++    "#version 300 es\nprecision highp float;\n"
++    "in vec4 v; out vec4 o;\n"
++    "void main() { if (fract(v.x * 8.0) < 0.5) discard; o = vec4(v.x, v.y, 0.5, 1.0); }\n";
++
++/* attribute arrays: pos (x,y,z,w) + attr (4 floats) per vertex */
++static void draw(GLenum mode, const float *v, int n) {
++    glEnableVertexAttribArray(0);
++    glEnableVertexAttribArray(1);
++    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 32, v);
++    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 32, v + 4);
++    glDrawArrays(mode, 0, n);
++}
++
++static void quad(float x0, float y0, float x1, float y1, float z, const float c[4]) {
++    float v[] = {
++        x0, y0, z, 1, c[0], c[1], c[2], c[3],
++        x1, y0, z, 1, c[0], c[1], c[2], c[3],
++        x0, y1, z, 1, c[0], c[1], c[2], c[3],
++        x1, y1, z, 1, c[0], c[1], c[2], c[3],
++    };
++    draw(GL_TRIANGLE_STRIP, v, 4);
++}
++
++static void tquad(float x0, float y0, float x1, float y1, float s0, float t0, float s1, float t1) {
++    float v[] = {
++        x0, y0, 0, 1, s0, t0, 0, 1,
++        x1, y0, 0, 1, s1, t0, 0, 1,
++        x0, y1, 0, 1, s0, t1, 0, 1,
++        x1, y1, 0, 1, s1, t1, 0, 1,
++    };
++    draw(GL_TRIANGLE_STRIP, v, 4);
++}
++
++static GLuint checker_tex(int n, int mips) {
++    GLuint t; glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t);
++    unsigned char *p = malloc(n * n * 4);
++    for (int y = 0; y < n; y++)
++        for (int x = 0; x < n; x++) {
++            int on = ((x / (n / 8)) + (y / (n / 8))) & 1;
++            unsigned char *q = p + 4 * (y * n + x);
++            q[0] = on ? 255 : (unsigned char)(x * 255 / (n - 1));
++            q[1] = on ? 200 : 20;
++            q[2] = (unsigned char)(y * 255 / (n - 1));
++            q[3] = 255;
++        }
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, n, n, 0, GL_RGBA, GL_UNSIGNED_BYTE, p);
++    free(p);
++    if (mips) glGenerateMipmap(GL_TEXTURE_2D);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    return t;
++}
++
++/* --- scenes ------------------------------------------------------------- */
++
++static void s_clear(void) { glClearColor(0.2f, 0.4f, 0.6f, 1.0f); glClear(GL_COLOR_BUFFER_BIT); }
++
++static void s_triangle(void) {
++    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
++    program(VS_COLOR, FS_COLOR);
++    float v[] = { -0.8f, -0.7f, 0, 1, 1, 0, 0, 1,  0.9f, -0.5f, 0, 1, 1, 0, 0, 1,  -0.1f, 0.85f, 0, 1, 1, 0, 0, 1 };
++    draw(GL_TRIANGLES, v, 3);
++}
++
++static void s_smooth(void) {
++    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
++    program(VS_COLOR, FS_COLOR);
++    float v[] = { -0.9f, -0.9f, 0, 1, 1, 0, 0, 1,  0.9f, -0.8f, 0, 1, 0, 1, 0, 1,  0.0f, 0.9f, 0, 1, 0, 0, 1, 1 };
++    draw(GL_TRIANGLES, v, 3);
++}
++
++static void s_perspective(void) {
++    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
++    program(VS_COLOR, FS_COLOR);
++    /* w varies: perspective-correct interpolation */
++    float v[] = { -0.9f, -0.9f, 0, 1, 1, 0, 0, 1,  1.8f, -1.6f, 0, 2, 0, 1, 0, 1,  0.0f, 3.6f, 0, 4, 0, 0, 1, 1 };
++    draw(GL_TRIANGLES, v, 3);
++}
++
++static void s_flat(void) {
++    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
++    program(VS_FLAT, FS_FLAT);
++    float v[] = { -0.9f, -0.9f, 0, 1, 1, 0, 0, 1,  0.9f, -0.9f, 0, 1, 0, 1, 0, 1,  -0.9f, 0.9f, 0, 1, 0, 0, 1, 1,
++                  0.9f, 0.9f, 0, 1, 1, 1, 0, 1 };
++    draw(GL_TRIANGLE_STRIP, v, 4);   /* provoking = last vertex of each triangle */
++}
++
++static void s_uniform(void) {
++    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
++    GLuint p = program(VS_COLOR, FS_UNIFORM);
++    glUniform4f(glGetUniformLocation(p, "col"), 0.25f, 0.5f, 0.75f, 1.0f);
++    glUniform1f(glGetUniformLocation(p, "k"), 0.6f);
++    float c[4] = { 1, 0, 1, 1 };
++    quad(-0.7f, -0.7f, 0.7f, 0.7f, 0, c);
++}
++
++static void s_tex_nearest(void) {
++    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
++    program(VS_COLOR, FS_TEX);
++    checker_tex(32, 0);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    tquad(-0.9f, -0.9f, 0.9f, 0.9f, 0, 0, 1, 1);
++}
++
++static void s_tex_linear(void) {
++    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
++    program(VS_COLOR, FS_TEX);
++    checker_tex(16, 0);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    tquad(-0.9f, -0.9f, 0.9f, 0.9f, 0, 0, 1, 1);
++}
++
++static void s_tex_mip(void) {
++    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
++    program(VS_COLOR, FS_TEX);
++    checker_tex(256, 1);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    tquad(-0.9f, -0.9f, 0.1f, 0.1f, 0, 0, 1, 1);   /* 64x64 px of a 256 texture: LOD 2 */
++}
++
++static void s_blend(void) {
++    glClearColor(0.1f, 0.1f, 0.1f, 1); glClear(GL_COLOR_BUFFER_BIT);
++    program(VS_COLOR, FS_COLOR);
++    glEnable(GL_BLEND);
++    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++    float a[4] = { 1, 0, 0, 0.5f }, b[4] = { 0, 0, 1, 0.75f };
++    quad(-0.8f, -0.8f, 0.4f, 0.4f, 0, a);
++    quad(-0.4f, -0.4f, 0.8f, 0.8f, 0, b);
++    glBlendEquation(GL_FUNC_ADD);
++    glBlendFunc(GL_ONE, GL_ONE);
++    float c[4] = { 0, 0.3f, 0, 1 };
++    quad(-0.2f, -0.9f, 0.2f, 0.9f, 0, c);
++    glDisable(GL_BLEND);
++}
++
++static void s_depth(void) {
++    glClearColor(0, 0, 0, 1); glClearDepthf(1.0f);
++    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++    program(VS_COLOR, FS_COLOR);
++    glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS);
++    float v1[] = { -0.9f, -0.9f, -0.5f, 1, 1, 0, 0, 1,  0.9f, -0.9f, 0.5f, 1, 1, 0, 0, 1,  0.0f, 0.9f, 0.5f, 1, 1, 0, 0, 1 };
++    float v2[] = { -0.9f, 0.9f, 0.0f, 1, 0, 1, 0, 1,  0.9f, 0.9f, 0.0f, 1, 0, 1, 0, 1,  0.0f, -0.9f, 0.0f, 1, 0, 1, 0, 1 };
++    draw(GL_TRIANGLES, v1, 3);
++    draw(GL_TRIANGLES, v2, 3);
++    glDisable(GL_DEPTH_TEST);
++}
++
++static void s_stencil(void) {
++    glClearColor(0, 0, 0, 1); glClearStencil(0);
++    glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
++    program(VS_COLOR, FS_COLOR);
++    glEnable(GL_STENCIL_TEST);
++    glStencilFunc(GL_ALWAYS, 1, 0xFF); glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
++    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
++    float z[4] = { 0, 0, 0, 1 };
++    quad(-0.5f, -0.5f, 0.5f, 0.5f, 0, z);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++    glStencilFunc(GL_EQUAL, 1, 0xFF); glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
++    float c[4] = { 1, 1, 0, 1 };
++    quad(-0.9f, -0.9f, 0.9f, 0.9f, 0, c);
++    glStencilFunc(GL_NOTEQUAL, 1, 0xFF);
++    float d[4] = { 0, 0.5f, 1, 1 };
++    quad(-0.9f, -0.2f, 0.9f, 0.2f, 0, d);
++    glDisable(GL_STENCIL_TEST);
++}
++
++static void s_cull(void) {
++    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
++    program(VS_COLOR, FS_COLOR);
++    glEnable(GL_CULL_FACE); glCullFace(GL_BACK); glFrontFace(GL_CCW);
++    float ccw[] = { -0.9f, -0.9f, 0, 1, 0, 1, 0, 1,  -0.1f, -0.9f, 0, 1, 0, 1, 0, 1,  -0.5f, 0.9f, 0, 1, 0, 1, 0, 1 };
++    float cw[] = { 0.1f, -0.9f, 0, 1, 1, 0, 0, 1,  0.5f, 0.9f, 0, 1, 1, 0, 0, 1,  0.9f, -0.9f, 0, 1, 1, 0, 0, 1 };
++    draw(GL_TRIANGLES, ccw, 3);   /* kept */
++    draw(GL_TRIANGLES, cw, 3);    /* culled */
++    glDisable(GL_CULL_FACE);
++}
++
++static void s_fan_scissor(void) {
++    glClearColor(0, 0, 0.2f, 1); glClear(GL_COLOR_BUFFER_BIT);
++    program(VS_COLOR, FS_COLOR);
++    glEnable(GL_SCISSOR_TEST); glScissor(16, 24, 80, 64);
++    float v[8 * 8];
++    for (int i = 0; i < 8; i++) {
++        float a = i * 6.2831853f / 6.0f;
++        float *p = v + 8 * i;
++        if (i == 0) { p[0] = 0; p[1] = 0; } else { p[0] = 0.95f * cosf(a); p[1] = 0.95f * sinf(a); }
++        p[2] = 0; p[3] = 1; p[4] = (float)(i & 1); p[5] = (float)((i >> 1) & 1); p[6] = 0.5f; p[7] = 1;
++    }
++    draw(GL_TRIANGLE_FAN, v, 8);
++    glDisable(GL_SCISSOR_TEST);
++}
++
++static void s_discard(void) {
++    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
++    program(VS_COLOR, FS_DISCARD);
++    float v[] = { -0.9f, -0.9f, 0, 1, 0, 0, 0, 1,  0.9f, -0.9f, 0, 1, 1, 0, 0, 1,
++                  -0.9f, 0.9f, 0, 1, 0, 1, 0, 1,  0.9f, 0.9f, 0, 1, 1, 1, 0, 1 };
++    draw(GL_TRIANGLE_STRIP, v, 4);
++}
++
++static void s_clip(void) {
++    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
++    program(VS_COLOR, FS_COLOR);
++    /* triangle crossing the viewport edges and the near plane */
++    float v[] = { -1.6f, -0.5f, 0.0f, 1, 1, 0, 0, 1,  1.4f, -1.3f, 0.5f, 1, 0, 1, 0, 1,  0.2f, 1.7f, -1.5f, 1, 0, 0, 1, 1 };
++    draw(GL_TRIANGLES, v, 3);
++}
++
++static void s_viewport(void) {
++    glClearColor(0.3f, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
++    program(VS_COLOR, FS_COLOR);
++    glViewport(20, 10, 64, 96);
++    float v[] = { -1, -1, 0, 1, 1, 1, 1, 1,  1, -1, 0, 1, 0, 1, 1, 1,  0, 1, 0, 1, 1, 0, 1, 1 };
++    draw(GL_TRIANGLES, v, 3);
++    glViewport(0, 0, W, H);
++}
++
++struct scene { const char *name; void (*fn)(void); };
++static const struct scene scenes[] = {
++    { "clear", s_clear }, { "triangle", s_triangle }, { "smooth", s_smooth }, { "perspective", s_perspective },
++    { "flat", s_flat }, { "uniform", s_uniform }, { "tex-nearest", s_tex_nearest }, { "tex-linear", s_tex_linear },
++    { "tex-mip", s_tex_mip }, { "blend", s_blend }, { "depth", s_depth }, { "stencil", s_stencil },
++    { "cull", s_cull }, { "fan-scissor", s_fan_scissor }, { "discard", s_discard }, { "clip", s_clip },
++    { "viewport", s_viewport },
++};
++#define NSCENES ((int)(sizeof scenes / sizeof scenes[0]))
++
++static int render(const char *out, int argc, char **argv) {
++    EGLDisplay d = EGL_NO_DISPLAY;
++    PFNEGLGETPLATFORMDISPLAYEXTPROC gpd = (void *)eglGetProcAddress("eglGetPlatformDisplayEXT");
++    if (gpd) d = gpd(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
++    if (d == EGL_NO_DISPLAY) die("no surfaceless display");
++    EGLint maj, min;
++    if (!eglInitialize(d, &maj, &min)) die("eglInitialize");
++    eglBindAPI(EGL_OPENGL_ES_API);
++    EGLint cattr[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, 0, EGL_NONE };
++    EGLConfig cfg; EGLint n = 0;
++    if (!eglChooseConfig(d, cattr, &cfg, 1, &n) || n < 1) {
++        /* configless */
++        cfg = (EGLConfig)0;
++    }
++    EGLint ctxattr[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 0, EGL_NONE };
++    EGLContext c = eglCreateContext(d, cfg, EGL_NO_CONTEXT, ctxattr);
++    if (c == EGL_NO_CONTEXT) die("eglCreateContext");
++    if (!eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, c)) die("eglMakeCurrent");
++    gl_load();
++    fprintf(stderr, "[mesa] renderer: %s | %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
++
++    FILE *f = fopen(out, "wb");
++    if (!f) die("open out");
++    unsigned char *px = malloc(W * H * 4);
++    for (int i = 0; i < NSCENES; i++) {
++        int want = argc == 0;
++        for (int k = 0; k < argc; k++) if (!strcmp(argv[k], scenes[i].name)) want = 1;
++        if (!want) continue;
++        GLuint fb, tex, ds;
++        glGenFramebuffers(1, &fb); glBindFramebuffer(GL_FRAMEBUFFER, fb);
++        glGenTextures(1, &tex); glBindTexture(GL_TEXTURE_2D, tex);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
++        glGenRenderbuffers(1, &ds); glBindRenderbuffer(GL_RENDERBUFFER, ds);
++        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, W, H);
++        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, ds);
++        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) die("fbo incomplete");
++        glViewport(0, 0, W, H);
++        glActiveTexture(GL_TEXTURE0);
++        scenes[i].fn();
++        memset(px, 0xEE, W * H * 4);
++        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px);
++        GLenum e = glGetError();
++        fwrite(scenes[i].name, 1, strlen(scenes[i].name) + 1, f);
++        fwrite(px, 1, W * H * 4, f);
++        fflush(f);
++        fprintf(stderr, "[mesa] rendered %s%s\n", scenes[i].name, e ? " (GL error)" : "");
++        glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        glDeleteFramebuffers(1, &fb); glDeleteTextures(1, &tex); glDeleteRenderbuffers(1, &ds);
++        glUseProgram(0);
++    }
++    fclose(f);
++    free(px);
++    eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++    eglTerminate(d);
++    return 0;
++}
++
++/* load a dump: returns count, fills names / images */
++static int load(const char *path, char names[][32], unsigned char **img) {
++    FILE *f = fopen(path, "rb");
++    if (!f) return 0;
++    int n = 0;
++    for (;;) {
++        int k = 0, ch;
++        while ((ch = fgetc(f)) != EOF && ch != 0) if (k < 31) names[n][k++] = (char)ch;
++        if (ch == EOF) break;
++        names[n][k] = 0;
++        img[n] = malloc(W * H * 4);
++        if (fread(img[n], 1, W * H * 4, f) != W * H * 4) { free(img[n]); break; }
++        if (++n == 64) break;
++    }
++    fclose(f);
++    return n;
++}
++
++/* Tolerance: 8-bit channels may differ by TOL (rounding / filtering
++ * precision); a pixel that differs by more is an error unless it lies on a
++ * primitive edge in the reference (a neighbour differs from it by more than
++ * TOL there), where up to EDGE_FRAC of the edge pixels may differ (different
++ * but conformant clipping / snapping).  Interior errors always fail. */
++#define TOL 3
++#define EDGE_FRAC 0.10
++
++static int pixdiff(const unsigned char *a, const unsigned char *b) {
++    int m = 0;
++    for (int c = 0; c < 4; c++) { int d = abs(a[c] - b[c]); if (d > m) m = d; }
++    return m;
++}
++
++static int cmp(const char *refp, const char *testp) {
++    static char rn[64][32], tn[64][32];
++    unsigned char *ri[64], *ti[64];
++    int nr = load(refp, rn, ri), nt = load(testp, tn, ti), bad = 0;
++    if (nr == 0) die("empty reference");
++    for (int i = 0; i < nr; i++) {
++        int j = -1;
++        for (int k = 0; k < nt; k++) if (!strcmp(rn[i], tn[k])) j = k;
++        if (j < 0) { printf("[mesa] RESULT %s FAIL missing\n", rn[i]); bad++; continue; }
++        int maxd = 0, interior = 0, edge = 0, edges = 0, fx = -1, fy = -1;
++        for (int y = 0; y < H; y++)
++            for (int x = 0; x < W; x++) {
++                const unsigned char *r = ri[i] + 4 * (y * W + x), *t = ti[j] + 4 * (y * W + x);
++                int isedge = 0;
++                for (int dy = -1; dy <= 1; dy++)
++                    for (int dx = -1; dx <= 1; dx++) {
++                        int xx = x + dx, yy = y + dy;
++                        if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
++                        if (pixdiff(r, ri[i] + 4 * (yy * W + xx)) > TOL) isedge = 1;
++                    }
++                edges += isedge;
++                int d = pixdiff(r, t);
++                if (d > maxd) maxd = d;
++                if (d > TOL) {
++                    if (isedge) edge++;
++                    else { if (!interior) { fx = x; fy = y; } interior++; }
++                }
++            }
++        int ok = interior == 0 && edge <= (int)(EDGE_FRAC * edges + 0.5);
++        if (!ok) bad++;
++        printf("[mesa] RESULT %s %s maxdiff=%d interior=%d edge=%d/%d", rn[i], ok ? "PASS" : "FAIL", maxd, interior, edge, edges);
++        if (fx >= 0) {
++            const unsigned char *r = ri[i] + 4 * (fy * W + fx), *t = ti[j] + 4 * (fy * W + fx);
++            printf(" first=(%d,%d) ref=%02x%02x%02x%02x got=%02x%02x%02x%02x", fx, fy, r[0], r[1], r[2], r[3], t[0], t[1], t[2], t[3]);
++        }
++        printf("\n");
++    }
++    return bad ? 1 : 0;
++}
++
++int main(int argc, char **argv) {
++    if (argc >= 3 && !strcmp(argv[1], "render")) return render(argv[2], argc - 3, argv + 3);
++    if (argc == 4 && !strcmp(argv[1], "cmp")) return cmp(argv[2], argv[3]);
++    if (argc == 2 && !strcmp(argv[1], "list")) { for (int i = 0; i < NSCENES; i++) puts(scenes[i].name); return 0; }
++    fprintf(stderr, "usage: glprobe render OUT [SCENE...] | cmp REF TEST | list\n");
++    return 2;
++}
+diff -ruN a/fakegpu/multi/mesa/guest.sh b/fakegpu/multi/mesa/guest.sh
+--- a/fakegpu/multi/mesa/guest.sh	1969-12-31 16:00:00.000000000 -0800
++++ b/fakegpu/multi/mesa/guest.sh	2026-12-14 23:17:23.175043085 -0800
+@@ -0,0 +1,37 @@
++#!/bin/sh
++# mesa (guest): render the scenes with llvmpipe (reference) and with iris on
++# the emulated GPU, then compare: "[mesa] RESULT scene PASS|FAIL ...".
++mkdir -p /tmp /run /var/tmp; export HOME=/tmp XDG_RUNTIME_DIR=/tmp MESA_SHADER_CACHE_DISABLE=1
++TO=$(cat /etc/mesa_timeout 2>/dev/null || echo 300)
++SC=$(cat /etc/mesa_scenes 2>/dev/null)
++DBG=$(cat /etc/mesa_debug 2>/dev/null)
++n=0; while [ ! -e /dev/dri/renderD128 ] && [ $n -lt 30 ]; do sleep 1; n=$((n + 1)); done
++ls -l /dev/dri | sed 's/^/[mesa] dri: /'
++
++echo "[mesa] run llvmpipe"
++LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe timeout "$TO" /bin/glprobe render /tmp/ref.raw $SC 2>&1 | sed 's/^/[mesa-ref] /'
++
++echo "[mesa] run iris"
++echo "@@ctl # mesa iris"
++if [ -n "$DBG" ]; then
++    INTEL_DEBUG=$DBG timeout "$TO" /bin/glprobe render /tmp/iris.raw $SC >/tmp/iris.out 2>&1; rc=$?
++else
++    timeout "$TO" /bin/glprobe render /tmp/iris.raw $SC >/tmp/iris.out 2>&1; rc=$?
++fi
++sed 's/^/[mesa-iris] /' /tmp/iris.out
++echo "[mesa] iris rc=$rc"
++grep -q 'renderer:.*llvmpipe' /tmp/iris.out && echo "[mesa] RESULT driver FAIL iris run fell back to llvmpipe"
++/bin/glprobe cmp /tmp/ref.raw /tmp/iris.raw
++[ $rc = 0 ] || echo "[mesa] RESULT iris-run FAIL rc=$rc"
++# dumps for the host (base64, framed)
++for f in ref iris; do
++    if [ -s /tmp/$f.raw ]; then
++        echo "[mesa] dump-begin $f"; gzip -c /tmp/$f.raw | base64 | sed 's/^/[mesa-b64] /'; echo "[mesa] dump-end $f"
++    fi
++done
++# Leave the display as the canonical probe does (the strict verdict samples it).
++if [ -x /bin/drm_kms_probe ]; then
++    /bin/drm_kms_probe /dev/dri/card0 -1 &
++    n=0; while [ ! -e /kms_ready ] && [ "$n" -lt 60 ]; do sleep 1; n=$((n + 1)); done
++    if [ -e /kms_ready ]; then echo "[probe] kms ready: $(cat /kms_ready) after ${n}s"; else echo "[probe] kms not ready after ${n}s"; fi
++fi
+diff -ruN a/fakegpu/multi/mesa/host.sh b/fakegpu/multi/mesa/host.sh
+--- a/fakegpu/multi/mesa/host.sh	1969-12-31 16:00:00.000000000 -0800
++++ b/fakegpu/multi/mesa/host.sh	2026-12-14 23:42:42.118340222 -0800
+@@ -0,0 +1,112 @@
++# shellcheck shell=bash
++# mesa: render GLES 3.0 scenes with Mesa iris on the emulated Intel GPU and
++# compare them with llvmpipe (same Mesa build, same binary) in the guest.
++#   DEV_ARG = [SCENES][,key=val...]
++#     SCENES  scene names joined with '+' (default: all; see glprobe list)
++#     keys    platform=adl-s|adl-p  timeout=SECS (per render, default 300)
++#             verdict=0 (do not let the strict i915 verdict fail the device)
++#             debug=INTEL_DEBUG flags for the iris run (e.g. fs,vs: shader dumps); join several with +
++#   e.g. harness/multi/multi.sh --mode linux mesa:triangle+depth
++# Mesa comes from the host (its EGL/glvnd/gallium/dri/gbm libraries and their
++# dependencies, copied into the initrd: ~200 MB, so MEMORY >= 3072 is set by
++# default here).  glprobe.c is built with the host gcc against the host EGL.
++# Results: linux/mesa/results.txt "scene PASS|FAIL detail"; the iris and
++# llvmpipe dumps as linux/mesa/{iris,ref}.png contact sheets when python3 can
++# write them.  Device FAIL: any scene FAIL/MISSING, an iris run that did not
++# finish, or (verdict=1) a strict verdict FAIL.
++# shellcheck disable=SC1091
++source "$DEV_HOOK_DIR/../_fgpu.sh"
++DEV_KSITE='i915|drm|gpu/drm'
++MESA_LIBDIR=${MESA_LIBDIR:-/usr/lib/x86_64-linux-gnu}
++
++IFS=',' read -r -a _kv <<<"$DEV_ARG"
++MESA_SCENES=${_kv[0]:-}; MESA_TIMEOUT=300; MESA_VERDICT=1; MESA_DEBUG=
++for _x in "${_kv[@]:1}"; do
++    case $_x in
++        platform=*) FGPU_PLATFORM=${_x#*=} ;;
++        timeout=*) MESA_TIMEOUT=${_x#*=} ;;
++        verdict=*) MESA_VERDICT=${_x#*=} ;;
++        debug=*) MESA_DEBUG=${_x#*=}; MESA_DEBUG=${MESA_DEBUG//+/,} ;;
++    esac
++done
++[[ ${MEMORY:-1024} -lt 3072 ]] && export MEMORY=3072
++
++mesa_libs() {
++    # the Mesa pieces dlopen()ed at run time, then the ldd closure of everything
++    local f
++    {
++        echo "$DEV_DIR/glprobe"
++        for f in libEGL_mesa.so.0 libgbm.so.1 gbm/dri_gbm.so dri/libdril_dri.so libgallium-*.so libGLdispatch.so.0 libEGL.so.1; do
++            ls "$MESA_LIBDIR"/$f 2>/dev/null
++        done
++    } | while read -r f; do
++        echo "$f"
++        ldd "$f" 2>/dev/null | awk '$2 == "=>" && $3 ~ /^\// { print $3 } $1 ~ /^\/.*ld-linux/ { print $1 }'
++    done | sort -u
++}
++
++dev_check_available() {
++    fgpu_available || return 1
++    [[ -r "$MESA_LIBDIR/libEGL_mesa.so.0" ]] || { echo "no host Mesa EGL in $MESA_LIBDIR"; return 1; }
++    ls "$MESA_LIBDIR"/libgallium-*.so >/dev/null 2>&1 || { echo "no host libgallium"; return 1; }
++    [[ -r /usr/include/EGL/egl.h ]] || { echo "no EGL headers (libegl-dev)"; return 1; }
++}
++
++dev_prepare() {
++    [[ $MODE = linux ]] || { echo "mesa: Linux only"; return 77; }
++    gcc -O2 -Wall -o "$DEV_DIR/glprobe" "$DEV_HOOK_DIR/glprobe.c" -lEGL -lm || return 1
++    tr '+' '\n' <<<"$MESA_SCENES" | sed '/^$/d' >"$DEV_DIR/scenes"
++    echo "$MESA_TIMEOUT" >"$DEV_DIR/timeout"
++    echo "$MESA_DEBUG" >"$DEV_DIR/debug"
++    dpkg-query -W -f='${Version}\n' libegl-mesa0 2>/dev/null >"$DEV_DIR/mesa_version" || true
++    gcc -O2 -Wall -static -o "$DEV_DIR/drm_kms_probe" "$ROOT/scripts/drm_kms_probe.c" || return 1
++}
++
++dev_files() {
++    echo "$DEV_DIR/scenes etc/mesa_scenes"
++    echo "$DEV_DIR/timeout etc/mesa_timeout"
++    echo "$DEV_DIR/debug etc/mesa_debug"
++    echo "$DEV_DIR/drm_kms_probe bin/drm_kms_probe"
++    local f
++    mesa_libs | while read -r f; do
++        case $f in
++            "$DEV_DIR/glprobe") echo "$f bin/glprobe" ;;
++            *) echo "$f ${f#/}" ;;
++        esac
++    done
++    # the DRI drivers the loader asks for by name (one megadriver)
++    echo "$MESA_LIBDIR/dri/libdril_dri.so ${MESA_LIBDIR#/}/dri/iris_dri.so"
++    echo "$MESA_LIBDIR/dri/libdril_dri.so ${MESA_LIBDIR#/}/dri/swrast_dri.so"
++    echo "/usr/share/glvnd/egl_vendor.d/50_mesa.json usr/share/glvnd/egl_vendor.d/50_mesa.json"
++    # ld.so: the copied libraries resolve from the default paths; lib64 for the interpreter
++    local ld; ld=$(ldd "$MESA_LIBDIR/libEGL.so.1" | awk '$1 ~ /ld-linux/ { print $1 }')
++    [[ -n "$ld" ]] && echo "$ld lib64/$(basename "$ld")"
++}
++dev_kmods() { echo i915; }
++dev_kmod_args() { echo "i915 enable_guc=0 reset=0 dmc_firmware_path=/dev/null enable_dc=0 disable_power_well=0 enable_fbc=0 enable_psr=0 enable_sagv=0"; }
++dev_qemu_args() { fgpu_qemu_args; }
++
++dev_linux_check() {
++    local bad=0 vbad=0
++    fgpu_verdict >"$DEV_DIR/verdict.txt" 2>&1 || vbad=1
++    sed -n 's/^\[mesa\] RESULT //p' "$DEV_GUEST_LOG" >"$DEV_DIR/results.txt" 2>/dev/null
++    grep -a '^\[mesa\] \(renderer\|run\|mesa-version\)' "$DEV_GUEST_LOG" | head -5
++    local d
++    for d in ref iris; do
++        sed -n "/^\[mesa\] dump-begin $d/,/^\[mesa\] dump-end $d/s/^\[mesa-b64\] //p" "$DEV_GUEST_LOG" \
++            | base64 -d 2>/dev/null | gunzip -c >"$DEV_DIR/$d.raw" 2>/dev/null
++        [[ -s "$DEV_DIR/$d.raw" ]] && python3 "$DEV_HOOK_DIR/raw2png.py" "$DEV_DIR/$d.raw" "$DEV_DIR/$d.png" >/dev/null 2>&1
++        rm -f "$DEV_DIR/$d.raw"
++    done
++    local p f
++    p=$(grep -c ' PASS' "$DEV_DIR/results.txt"); f=$(grep -cv ' PASS' "$DEV_DIR/results.txt")
++    grep -v ' PASS' "$DEV_DIR/results.txt" | head -8
++    (( p + f == 0 )) && { echo "mesa: no results"; bad=1; }
++    (( f > 0 )) && bad=1
++    if (( vbad )); then
++        grep -m1 VERDICT "$DEV_DIR/verdict.txt"
++        (( MESA_VERDICT )) && bad=1
++    fi
++    echo "mesa ($(cat "$DEV_DIR/mesa_version" 2>/dev/null)): $p PASS, $f FAIL; i915 verdict $( (( vbad )) && echo FAIL || echo PASS)"
++    return $bad
++}
+diff -ruN a/fakegpu/multi/mesa/raw2png.py b/fakegpu/multi/mesa/raw2png.py
+--- a/fakegpu/multi/mesa/raw2png.py	1969-12-31 16:00:00.000000000 -0800
++++ b/fakegpu/multi/mesa/raw2png.py	2026-12-14 23:17:23.175069054 -0800
+@@ -0,0 +1,28 @@
++#!/usr/bin/env python3
++# raw2png.py DUMP OUT.png: glprobe dump (name\0 + 128x128 RGBA per scene) -> contact sheet (6 per row).
++import sys, zlib, struct
++W=H=128
++def load(p):
++    d=open(p,'rb').read(); out=[]; i=0
++    while i < len(d):
++        j=d.index(b'\0', i); name=d[i:j].decode(); img=d[j+1:j+1+W*H*4]; out.append((name,img)); i=j+1+W*H*4
++    return out
++def png(path, w, h, rows):
++    raw=b''.join(b'\0'+r for r in rows)
++    def ch(t,b): return struct.pack('>I',len(b))+t+b+struct.pack('>I',zlib.crc32(t+b)&0xffffffff)
++    open(path,'wb').write(b'\x89PNG\r\n\x1a\n'+ch(b'IHDR',struct.pack('>IIBBBBB',w,h,8,6,0,0,0))+ch(b'IDAT',zlib.compress(raw))+ch(b'IEND',b''))
++scenes=load(sys.argv[1]); cols=6; n=len(scenes); rws=(n+cols-1)//cols
++gw, gh = cols*(W+4), rws*(H+4)
++rows=[]
++for gy in range(gh):
++    r=bytearray(gw*4)
++    ty, yy = divmod(gy, H+4)
++    if yy < H:
++        for tx in range(cols):
++            k=ty*cols+tx
++            if k<n:
++                img=scenes[k][1]; sy=H-1-yy   # GL origin bottom-left
++                r[tx*(W+4)*4:tx*(W+4)*4+W*4]=img[sy*W*4:(sy+1)*W*4]
++    rows.append(bytes(r))
++png(sys.argv[2], gw, gh, rows)
++print(' '.join(s[0] for s in scenes))

@@ -1,0 +1,17 @@
+Track I unsubmitted overlay (repo-relative paths).
+
+fakenic/Core/Igc.fs  (diff vs shared tree at baseline 9e90d4d7: Igc.fs.diff)
+  State: first step of the offloads work. Adds offload accounting to the I226
+  model's Summary() line: tso=<superframes>/<segments> txcsum=N rxcsum=N
+  rxhash=N rxq=q0,q1,q2,q3 (inserted before lint=, which stays last).
+  NOT built, NOT tested (the private publish was killed at wind-down).
+  Purpose: let the Linux verdict (and the OS gates) prove the TSO / checksum /
+  RSS paths actually ran, not just that traffic passed.
+  Check before use: any harness regex that parses the summary line (multi nic
+  hook, os_soak.sh, igc_verdict.py, os_smp.sh) - they match "PASS resets=",
+  "lint=[1-9]" and "tail -1", which the extra fields don't break.
+
+scripts/ (in handoff/I/scripts, scratch-only helpers, not for the repo as-is):
+  os_smp.sh    - boot an OS EFI on the I226 model at -smp N without multi.sh
+                 (multi.sh pins -smp 1); peer sha check; FAULT/IRQMAX knobs.
+  build_list.sh - build an OS EFI from a files.txt list with overlay sources.
