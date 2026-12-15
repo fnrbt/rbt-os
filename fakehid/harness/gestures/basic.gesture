@@ -1,0 +1,13 @@
+# fakehid basic gesture script: tap, two-finger scroll, drag, click.
+# Coordinates: XPS 13 9360 pad logical units (X 0..1216, Y 0..680, ~12/mm).
+start host 300        # 300 ms after the harness writes the vendor trigger
+rate 8                # 125 Hz scan while touching
+
+tap 600 340 dur=48            # single-finger tap
+wait 600
+scroll2 600 200 0 300 dur=400 sep=240   # two-finger scroll down
+wait 600
+drag 200 500 900 300 dur=500  # one-finger drag
+wait 600
+click 300 600 dur=160         # clickpad press
+wait 300

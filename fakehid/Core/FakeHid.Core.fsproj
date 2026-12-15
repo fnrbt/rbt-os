@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <Nullable>disable</Nullable>
+    <WarningLevel>3</WarningLevel>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <IsAotCompatible>true</IsAotCompatible>
+    <DefaultItemExcludes>$(DefaultItemExcludes);Tests/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Bus.fs" />
+    <Compile Include="HidDesc.fs" />
+    <Compile Include="I2cHid.fs" />
+    <Compile Include="Gesture.fs" />
+    <Compile Include="Ptp.fs" />
+    <Compile Include="Gpio.fs" />
+    <Compile Include="DwI2c.fs" />
+    <Compile Include="Lpss.fs" />
+    <Compile Include="Model.fs" />
+    <Compile Include="Ec.fs" />
+  </ItemGroup>
+</Project>
