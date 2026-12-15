@@ -16,7 +16,7 @@ REQUIRE_FLUSH="${REQUIRE_FLUSH:-0}"
 cd "$ROOT"
 
 mapfile -t OS_FILES < <(bash "$ROOT/scripts/os_files.sh")
-dotnet run --project fsc.fsproj -- --emit-pe "$EFI" "${OS_FILES[@]}"
+dotnet run --project compiler/fsc.fsproj -- --emit-pe "$EFI" "${OS_FILES[@]}"
 
 rm -rf "$ESP"
 mkdir -p "$ESP/EFI/BOOT"

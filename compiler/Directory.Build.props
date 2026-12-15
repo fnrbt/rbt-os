@@ -1,0 +1,8 @@
+<Project>
+  <!-- The compiler lives in compiler/, but its build output stays at the repo
+       root's bin/Debug/net10.0/fsc[.dll], the path every script and track uses.
+       (Must be a .props file: BaseOutputPath is read before the project body.) -->
+  <PropertyGroup>
+    <BaseOutputPath>$(MSBuildThisFileDirectory)../bin/</BaseOutputPath>
+  </PropertyGroup>
+</Project>

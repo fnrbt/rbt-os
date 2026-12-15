@@ -1,5 +1,5 @@
 /// Console demo: FizzBuzz + a small multiplication table, printed to stdout.
-///   dotnet run -- --emit-win32 fizz.exe examples/win32/win32.fs examples/win32/demo_console.fs
+///   dotnet run --project compiler -- --emit-win32 fizz.exe examples/win32/win32.fs examples/win32/demo_console.fs
 [<AutoOpen>]
 module DemoConsole
 

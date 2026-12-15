@@ -1,6 +1,6 @@
 # Review Notes: fsc Compiler + OS
 
-Scope: static review of the compiler and bare-metal OS, plus `dotnet build fsc.fsproj` and a full OS `--emit-pe` compile on 2026-05-10.
+Scope: static review of the compiler and bare-metal OS, plus `dotnet build compiler/fsc.fsproj` and a full OS `--emit-pe` compile on 2026-05-10.
 
 ## Fix Status
 
@@ -75,12 +75,12 @@ Still open:
 
 ## Verification
 
-- `dotnet build fsc.fsproj` succeeds with warnings.
+- `dotnet build compiler/fsc.fsproj` succeeds with warnings.
 - Full OS PE compile succeeds:
-  `dotnet run --project fsc.fsproj -- --emit-pe /tmp/fsc-review-BOOTX64.EFI ... os/kernel.fs`
+  `dotnet run --project compiler/fsc.fsproj -- --emit-pe /tmp/fsc-review-BOOTX64.EFI ... os/kernel.fs`
 - The OS compile produced repeated VReg missing warnings and still wrote `/tmp/fsc-review-BOOTX64.EFI`.
 - After the VReg and boot fixes, full OS PE compile succeeds without VReg-missing warnings:
-  `dotnet run --project fsc.fsproj -- --emit-pe /tmp/fsc-fakegpu-BOOTX64.EFI ... os/kernel.fs`
+  `dotnet run --project compiler/fsc.fsproj -- --emit-pe /tmp/fsc-fakegpu-BOOTX64.EFI ... os/kernel.fs`
 - QEMU smoke boot reaches the kernel after `ExitBootServices` and reports page allocator initialization, then is terminated by the test timeout:
   `[fsc] Booting...`, `[PIC] Disabled`, `[PAGE] 47556 free pages`, `[PCI] Bus scan:`.
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Crypto routines (Crypto*.fs): differential/vector harness on the host, then
-# the fsc intrinsics end to end (test_crypto_host.fsx), normal and GC torture.
+# the fsc intrinsics end to end (compiler/tests/test_crypto_host.fsx), normal and GC torture.
 set -eo pipefail
 R=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$R"
@@ -10,7 +10,7 @@ dotnet harness/cryptotest/bin/Debug/net10.0/CryptoTest.dll | tail -3
 dotnet harness/cryptotest/bin/Debug/net10.0/CryptoTest.dll timing | grep '^timing' || true
 FSC=$(tools/build/b path fsc | tail -1)
 for t in 0 1; do
-    out=$(FSC_GC_TORTURE=$t tools/build/b slot -- "$FSC" test_crypto_host.fsx 2>&1 | grep '^crypto host' || true)
+    out=$(FSC_GC_TORTURE=$t tools/build/b slot -- "$FSC" compiler/tests/test_crypto_host.fsx 2>&1 | grep '^crypto host' || true)
     echo "torture=$t: $out"
     echo "$out" | grep -q 'pass=25 fail=0'
 done

@@ -1,6 +1,6 @@
 /// A small comfort layer over the raw win32_call intrinsics, so Win32 programs
 /// read like ordinary code. Compile it alongside a program with:
-///   dotnet run -- --emit-win32 out.exe examples/win32/win32.fs prog.fs
+///   dotnet run --project compiler -- --emit-win32 out.exe examples/win32/win32.fs prog.fs
 ///
 /// The intrinsics (win32CallN, W32_* ids, strData, win32Scratch, ptrWrite32)
 /// come from the compiler prelude.

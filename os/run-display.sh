@@ -12,7 +12,7 @@ OVMF="/usr/share/OVMF/OVMF_CODE_4M.fd"
 
 if [ ! -f "$ESP_DIR/EFI/BOOT/BOOTX64.EFI" ]; then
     echo "Error: BOOTX64.EFI not found. Run from repo root:"
-    echo "  dotnet run -- --emit-pe os/esp/EFI/BOOT/BOOTX64.EFI $(bash "$SCRIPT_DIR/../scripts/os_files.sh" | tr '\n' ' ')"
+    echo "  dotnet run --project compiler -- --emit-pe os/esp/EFI/BOOT/BOOTX64.EFI $(bash "$SCRIPT_DIR/../scripts/os_files.sh" | tr '\n' ' ')"
     exit 1
 fi
 

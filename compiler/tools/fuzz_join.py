@@ -5,7 +5,7 @@ Generates random small F# functions that put if/&&/||/match/let/while in
 value position (plus calls, to force spills), compiles them with fsc (JIT
 runner) and with `dotnet fsi`, and compares the printed results.
 
-usage: fuzz_join.py FSC_DLL WORKDIR [rounds] [funcs_per_round] [seed]
+usage: compiler/tools/fuzz_join.py FSC_DLL WORKDIR [rounds] [funcs_per_round] [seed]
   FUZZ_STRESS=1  generate the register-pressure variant instead (many live
                  values, nested while loops with calls, tuples across calls)
   FSC_DLL  path to fsc.dll (e.g. bin/Debug/net10.0/fsc.dll)

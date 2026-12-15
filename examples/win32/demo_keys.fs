@@ -1,6 +1,6 @@
 /// Interactive demo: move a box with the arrow keys, Esc to quit.
 /// Input is polled with GetAsyncKeyState — no custom WndProc needed.
-///   dotnet run -- --emit-win32 keys.exe examples/win32/win32.fs examples/win32/demo_keys.fs
+///   dotnet run --project compiler -- --emit-win32 keys.exe examples/win32/win32.fs examples/win32/demo_keys.fs
 [<AutoOpen>]
 module DemoKeys
 

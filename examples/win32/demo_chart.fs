@@ -1,5 +1,5 @@
 /// Animated bar chart in a window, drawn with gdi32 every frame.
-///   dotnet run -- --emit-win32 chart.exe examples/win32/win32.fs examples/win32/demo_chart.fs
+///   dotnet run --project compiler -- --emit-win32 chart.exe examples/win32/win32.fs examples/win32/demo_chart.fs
 [<AutoOpen>]
 module DemoChart
 

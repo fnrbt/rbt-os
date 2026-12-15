@@ -7,7 +7,7 @@
 # quick (~5 min):
 #   fsc-build      build the compiler from a snapshot of the current sources
 #                  (into the check dir; the tree's bin/ obj/ are not touched)
-#   fsc-tests      every test_*.fsx with that compiler (pass = exit 0 and a
+#   fsc-tests      every compiler/tests/test_*.fsx with that compiler (pass = exit 0 and a
 #                  "Result:" line); FSC_XFAIL tests may fail
 #   core-tests     fakegpu/Core/Tests (dotnet run -c Release)
 #   regs-check     fakegpu/regs/RegsCheck
@@ -121,7 +121,7 @@ item_fsc_build() {
         return 0
     fi
     mkdir -p "$d/src"
-    cp "$ROOT"/*.fs "$ROOT/fsc.fsproj" "$d/src/"
+    cp "$ROOT"/compiler/*.fs "$ROOT/compiler/fsc.fsproj" "$d/src/"
     dotnet build "$d/src/fsc.fsproj" -c Release -o "$C/fsc" -nologo -v q 2>&1 | tail -n 20
     [[ -x "$C/fsc/fsc" ]]
 }
@@ -132,8 +132,8 @@ item_fsc_tests() {
     [[ -x "$fsc" ]] || { echo "no compiler at $fsc"; return 1; }
     mkdir -p "$d"
     export FSCBIN="$fsc" OUTD="$d"
-    ls test_*.fsx | xargs -P 6 -I{} bash -c '
-        f={}; b=${f%.fsx}; mkdir -p "$OUTD/tmp/$b"
+    ls compiler/tests/test_*.fsx | xargs -P 6 -I{} bash -c '
+        f={}; b=$(basename "${f%.fsx}"); mkdir -p "$OUTD/tmp/$b"
         TMPDIR="$OUTD/tmp/$b" timeout 300 "$FSCBIN" "$f" >"$OUTD/$b.out" 2>"$OUTD/$b.err"; rc=$?
         res=$(grep -a "^Result:" "$OUTD/$b.out" | tail -n 1)
         if [[ $rc -eq 0 && -n "$res" ]]; then echo "$b PASS rc=$rc $res"; else echo "$b FAIL rc=$rc $res"; fi >"$OUTD/$b.sum"'

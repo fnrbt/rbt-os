@@ -84,7 +84,7 @@ CLASS_DEC=$((0x030000))
 cd "$ROOT"
 
 # FSC=/path/to/fsc: compiler executable (default: the repo's prebuilt
-#   bin/Debug/net10.0/fsc; FSC=dotnet-run builds and runs fsc.fsproj instead).
+#   bin/Debug/net10.0/fsc; FSC=dotnet-run builds and runs compiler/fsc.fsproj instead).
 FSC="${FSC:-$ROOT/bin/Debug/net10.0/fsc}"
 # OS source list: os/files.txt (single source of truth, compile order)
 mapfile -t OS_FILES < <(bash "$ROOT/scripts/os_files.sh")
@@ -106,7 +106,7 @@ if [[ "$SKIP_BUILD" != "1" ]]; then
         "$FSC" --emit-pe "$EFI" "${OS_FILES[@]}" >"$WORKDIR/fsc-build.log" 2>&1 \
             || { tail -30 "$WORKDIR/fsc-build.log"; exit 1; }
     else
-        dotnet run --project fsc.fsproj -- --emit-pe "$EFI" "${OS_FILES[@]}" >"$WORKDIR/fsc-build.log" 2>&1 \
+        dotnet run --project compiler/fsc.fsproj -- --emit-pe "$EFI" "${OS_FILES[@]}" >"$WORKDIR/fsc-build.log" 2>&1 \
             || { tail -30 "$WORKDIR/fsc-build.log"; exit 1; }
     fi
     tail -1 "$WORKDIR/fsc-build.log"

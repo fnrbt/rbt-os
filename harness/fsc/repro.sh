@@ -32,7 +32,7 @@ run "$W/a" "$W/a/os" --emit-pe "$W/a/os.efi" $ABS
 run "$W/b/deeper/longer_directory_name" "$W/b/os" --emit-pe "$W/b/os.efi" $ABS
 same "os.efi (same dir, two runs)" "$W/a/os1.efi" "$W/a/os.efi"
 same "os.efi (different cwd/TMPDIR)" "$W/a/os.efi" "$W/b/os.efi"
-run "$W/a" "$W/a/w" --emit-win32 "$W/a/w.exe" "$R/test_gc_simple.fsx"
-run "$W/b/deeper/longer_directory_name" "$W/b/w" --emit-win32 "$W/b/w.exe" "$R/test_gc_simple.fsx"
+run "$W/a" "$W/a/w" --emit-win32 "$W/a/w.exe" "$R/compiler/tests/test_gc_simple.fsx"
+run "$W/b/deeper/longer_directory_name" "$W/b/w" --emit-win32 "$W/b/w.exe" "$R/compiler/tests/test_gc_simple.fsx"
 same "fsx win32 (different cwd/TMPDIR)" "$W/a/w.exe" "$W/b/w.exe"
 exit $rc

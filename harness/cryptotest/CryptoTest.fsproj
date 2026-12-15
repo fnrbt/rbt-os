@@ -11,12 +11,12 @@
     <ServerGarbageCollection>false</ServerGarbageCollection>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../CryptoAsm.fs" />
-    <Compile Include="../../CryptoHash.fs" />
-    <Compile Include="../../CryptoAes.fs" />
-    <Compile Include="../../CryptoChacha.fs" />
-    <Compile Include="../../CryptoEc.fs" />
-    <Compile Include="../../Crypto.fs" />
+    <Compile Include="../../compiler/CryptoAsm.fs" />
+    <Compile Include="../../compiler/CryptoHash.fs" />
+    <Compile Include="../../compiler/CryptoAes.fs" />
+    <Compile Include="../../compiler/CryptoChacha.fs" />
+    <Compile Include="../../compiler/CryptoEc.fs" />
+    <Compile Include="../../compiler/Crypto.fs" />
     <Compile Include="Native.fs" />
     <Compile Include="Ref.fs" />
     <Compile Include="Wycheproof.fs" />
