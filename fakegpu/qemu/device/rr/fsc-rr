@@ -1,0 +1,617 @@
+#!/usr/bin/python3 -I
+"""fsc-rr: QEMU record/replay for fsc runs (installed as PREFIX/libexec/fsc-rr).
+
+Record (every QEMU of a run, via the env; QEMU's main() re-execs through here):
+    FSC_RR=record (or RR=record) <any harness command>
+  Each QEMU writes RUNDIR/rr-<stamp>-<pid>/ : replay.bin (the -icount rr log),
+  manifest.json, saved inputs (in/), drive images as they were at start.
+  RUNDIR = directory of QEMU's stdout (or stderr) log file, else
+  FSC_RR_DIR, else the cwd.  The command line is changed for replay: TCG,
+  -icount shift=auto,rr=record (FSC_RR_ICOUNT overrides the -icount part),
+  every block drive behind a blkreplay node, a filter-replay on every
+  netdev.  Keeping the rr dir only on failure is retention's job (b slim).
+
+Replay inside the same harness command (outputs land where the harness looks):
+    FSC_RR=replay RUN=<failed run dir or rr dir> <the same harness command>
+  The n-th QEMU of the command replays the recording that matches it (same
+  machine and -device list; FSC_RR_PICK=<rr dir name> to choose).  Paths of
+  the old run dir in the recorded command line are mapped to the new one.
+
+Standalone replay:
+    fsc-rr replay <run dir | rr dir> [--gdb[=PORT]] [--out DIR] [--no-check]
+  Outputs go to <rr dir>/replay-<stamp>/ (qemu.log = stdout+stderr).  --gdb
+  starts QEMU stopped with a gdbstub (default port 1234).  Unless --no-check,
+  the guest-visible output (serial/stdout lines) is compared with the
+  recording's and the first difference is reported.
+"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+NOARG = {
+    "-nographic", "-no-reboot", "-no-shutdown", "-S", "-s", "-snapshot",
+    "-enable-kvm", "-nodefaults", "-daemonize", "-no-user-config", "-version",
+    "-help", "-h", "-preconfig", "-no-acpi", "-usb", "-only-migratable",
+    "-enable-sync-profile", "-win2k-hack", "-no-fd-bootchk", "-no-hpet",
+    "-full-screen", "-alt-grab", "-ctrl-grab", "-semihosting", "-old-param",
+    "-no-quit", "-no-frame", "-rtc-td-hack", "-singlestep", "-xen-attach",
+    "-nouserconfig", "-mem-prealloc", "-watchdog-action-none",
+}
+COPY_LIMIT = 1 << 30          # writable drive images are copied up to this
+REF_COPY_LIMIT = 64 << 20     # read-only inputs we cannot hardlink: copy below
+
+
+def log(msg):
+    sys.stderr.write("fsc-rr: %s\n" % msg)
+    sys.stderr.flush()
+
+
+# ------------------------------------------------------------ option parsing
+def split_args(args):
+    """[(opt, value|None)], options normalised to a single dash."""
+    out, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("--") and len(a) > 2:
+            a = a[1:]
+        if not a.startswith("-"):
+            out.append((None, a))
+            i += 1
+            continue
+        if a in NOARG or i + 1 >= len(args):
+            out.append((a, None))
+            i += 1
+        else:
+            out.append((a, args[i + 1]))
+            i += 2
+    return out
+
+
+def join_args(pairs):
+    out = []
+    for o, v in pairs:
+        if o is not None:
+            out.append(o)
+        if v is not None:
+            out.append(v)
+    return out
+
+
+def parse_opts(val, implied=None):
+    """QEMU opts 'a=b,c=d' (',,' escapes a comma) -> list of [key, value]."""
+    parts, cur, i = [], "", 0
+    while i < len(val):
+        c = val[i]
+        if c == ",":
+            if i + 1 < len(val) and val[i + 1] == ",":
+                cur += ","
+                i += 2
+                continue
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += c
+        i += 1
+    parts.append(cur)
+    kv = []
+    for n, p in enumerate(parts):
+        if "=" in p:
+            k, v = p.split("=", 1)
+            kv.append([k, v])
+        elif n == 0 and implied:
+            kv.append([implied, p])
+        elif p:
+            kv.append([p, None])
+    return kv
+
+
+def fmt_opts(kv, implied=None):
+    out = []
+    for n, (k, v) in enumerate(kv):
+        if v is None:
+            out.append(k)
+        elif n == 0 and k == implied:
+            out.append(v.replace(",", ",,"))
+        else:
+            out.append("%s=%s" % (k, v.replace(",", ",,")))
+    return ",".join(out)
+
+
+def kv_get(kv, key, default=None):
+    for k, v in kv:
+        if k == key:
+            return v
+    return default
+
+
+def kv_set(kv, key, value):
+    for item in kv:
+        if item[0] == key:
+            item[1] = value
+            return
+    kv.append([key, value])
+
+
+def kv_del(kv, *keys):
+    kv[:] = [item for item in kv if item[0] not in keys]
+
+
+# ------------------------------------------------------------------ helpers
+def fd_file(fd):
+    try:
+        p = os.readlink("/proc/self/fd/%d" % fd)
+    except OSError:
+        return None
+    return p if p.startswith("/") and os.path.isfile(p) else None
+
+
+def rundir_guess():
+    for fd in (1, 2):
+        p = fd_file(fd)
+        if p:
+            return os.path.dirname(p), p
+    return os.environ.get("FSC_RR_DIR") or os.getcwd(), None
+
+
+def sha256(path, limit=None):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        n = 0
+        while True:
+            b = f.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
+            n += len(b)
+            if limit and n >= limit:
+                break
+    return h.hexdigest()
+
+
+def save_input(path, dst):
+    """hardlink (immutable inputs) or copy; returns how."""
+    try:
+        os.link(path, dst)
+        return "link"
+    except OSError:
+        pass
+    if os.path.getsize(path) <= REF_COPY_LIMIT:
+        shutil.copy2(path, dst)
+        return "copy"
+    return None
+
+
+PATH_RE = re.compile(r"(/[^,:;\"'\s=]+)")
+
+
+def paths_in(value):
+    return [m.group(1) for m in PATH_RE.finditer(value or "")]
+
+
+def is_help(pairs):
+    for o, v in pairs:
+        if o in ("-help", "-h", "-version"):
+            return True
+        if v is not None and (v == "help" or v == "?" or v.endswith(",help")):
+            return True
+    return not pairs
+
+
+def device_sig(pairs):
+    """what identifies a QEMU of a run: machine + device drivers + models"""
+    sig = []
+    for o, v in pairs:
+        if o in ("-machine", "-M"):
+            sig.append("M:" + (parse_opts(v, "type")[0][1] or "") if v else "M:")
+        elif o == "-device" and v:
+            if v.lstrip().startswith("{"):
+                try:
+                    d = json.loads(v)
+                    sig.append("D:%s:%s" % (d.get("driver"),
+                                            os.path.basename(str(d.get("model", "")))))
+                except ValueError:
+                    sig.append("D:json")
+            else:
+                kv = parse_opts(v, "driver")
+                sig.append("D:%s:%s" % (kv[0][1], os.path.basename(kv_get(kv, "model", "") or "")))
+    return sorted(sig)
+
+
+# ------------------------------------------------------------------- record
+def record(exe, args):
+    pairs = split_args(args)
+    if is_help(pairs):
+        os.execv(exe, [exe] + args)
+    rundir, stdout_log = rundir_guess()
+    rundir = os.path.realpath(rundir)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    rr = os.path.join(rundir, "rr-%s-%d" % (stamp, os.getpid()))
+    os.makedirs(os.path.join(rr, "in"), exist_ok=True)
+    t0 = time.time()
+    notes, inputs, drives = [], {}, []
+    out = []
+    icount_seen = False
+    netdevs = []
+    ndrive = 0
+
+    def note(msg):
+        notes.append(msg)
+        log(msg)
+
+    for o, v in pairs:
+        if o == "-enable-kvm":
+            note("dropped -enable-kvm (record/replay needs TCG)")
+            continue
+        if o == "-accel" and v is not None:
+            kv = parse_opts(v, "accel")
+            if kv and kv[0][1] != "tcg":
+                note("-accel %s -> tcg" % kv[0][1])
+                kv = [["accel", "tcg"]] + [x for x in kv[1:] if x[0] in ("tb-size",)]
+            kv_del(kv, "thread")
+            out.append((o, fmt_opts(kv, "accel")))
+            continue
+        if o in ("-machine", "-M") and v is not None:
+            kv = parse_opts(v, "type")
+            if kv_get(kv, "accel") not in (None, "tcg"):
+                note("machine accel=%s -> tcg" % kv_get(kv, "accel"))
+                kv_set(kv, "accel", "tcg")
+            out.append((o, fmt_opts(kv, "type")))
+            continue
+        if o == "-cpu" and v is not None and v.split(",")[0] == "host":
+            note("-cpu host -> max (TCG)")
+            out.append((o, "max" + v[4:]))
+            continue
+        if o == "-icount" and v is not None:
+            kv = parse_opts(v, "shift")
+            kv_del(kv, "rr", "rrfile", "rrsnapshot")
+            kv += [["rr", "record"], ["rrfile", os.path.join(rr, "replay.bin")]]
+            out.append((o, fmt_opts(kv, "shift")))
+            icount_seen = True
+            continue
+        if o == "-netdev" and v is not None and not v.lstrip().startswith("{"):
+            nid = kv_get(parse_opts(v, "type"), "id")
+            if nid:
+                netdevs.append(nid)
+            out.append((o, v))
+            continue
+        if o == "-nic":
+            note("-nic cannot carry a filter-replay: its packets are not recorded "
+                 "(replay will diverge if the guest uses it)")
+        if o == "-blockdev":
+            note("-blockdev is not wrapped in blkreplay (replay may diverge)")
+        if o == "-drive" and v is not None:
+            kv = parse_opts(v)
+            iface = kv_get(kv, "if", "ide")
+            f = kv_get(kv, "file")
+            ro = kv_get(kv, "readonly") in ("on", "true", "yes") or \
+                kv_get(kv, "read-only") in ("on", "true", "yes")
+            if iface == "pflash":
+                # synchronous flash access: no blkreplay; save the image state
+                if f and os.path.isfile(f) and not ro:
+                    dst = os.path.join(rr, "drive%d-%s" % (ndrive, os.path.basename(f)))
+                    shutil.copy2(f, dst)
+                    drives.append({"file": f, "saved": os.path.basename(dst), "kind": "pflash"})
+                    ndrive += 1
+                out.append((o, v))
+                continue
+            if f and f.startswith("fat:"):
+                d = f.split(":")[-1]
+                dst = os.path.join(rr, "drive%d-vvfat" % ndrive)
+                if os.path.isdir(d):
+                    shutil.copytree(d, dst, symlinks=True)
+                    drives.append({"file": f, "dir": d, "saved": os.path.basename(dst), "kind": "vvfat"})
+                ndrive += 1
+            elif f and os.path.isfile(f):
+                size = os.path.getsize(f)
+                if not ro and size <= COPY_LIMIT:
+                    dst = os.path.join(rr, "drive%d-%s" % (ndrive, os.path.basename(f)))
+                    subprocess.run(["cp", "--sparse=always", "--reflink=auto", f, dst], check=True)
+                    drives.append({"file": f, "saved": os.path.basename(dst), "kind": "image"})
+                elif ro:
+                    how = save_input(f, os.path.join(rr, "in", "drive%d-%s" % (ndrive, os.path.basename(f))))
+                    drives.append({"file": f, "saved": ("in/drive%d-%s" % (ndrive, os.path.basename(f))) if how else None,
+                                   "sha256": sha256(f, 256 << 20), "kind": "readonly"})
+                else:
+                    note("drive %s is %d MiB: not saved (replay needs it unchanged)" % (f, size >> 20))
+                    drives.append({"file": f, "saved": None, "sha256": sha256(f, 256 << 20), "kind": "unsaved"})
+                ndrive += 1
+            # blkreplay: an image node (if=none) + a blkreplay drive with the
+            # original frontend options
+            front = ("if", "bus", "unit", "index", "media", "id", "serial", "addr",
+                     "werror", "rerror", "boot", "trans", "cyls", "heads", "secs")
+            node = [list(x) for x in kv if x[0] not in front]
+            img_id = "fsc-rr-img%d" % len([x for x in out if x[0] == "-drive"])
+            node += [["if", "none"], ["id", img_id]]
+            top = [["driver", "blkreplay"], ["image", img_id]] + \
+                [list(x) for x in kv if x[0] in front]
+            if kv_get(top, "if") is None:
+                top.append(["if", iface])
+            if ro:
+                top.append(["readonly", "on"])
+            out.append((o, fmt_opts(node)))
+            out.append((o, fmt_opts(top)))
+            continue
+        out.append((o, v))
+
+    if not icount_seen:
+        ic = os.environ.get("FSC_RR_ICOUNT", "shift=auto")
+        out.append(("-icount", "%s,rr=record,rrfile=%s" % (ic, os.path.join(rr, "replay.bin"))))
+    for n, nid in enumerate(netdevs):
+        out.append(("-object", "filter-replay,id=fsc-rr-net%d,netdev=%s" % (n, nid)))
+
+    # inputs: every existing regular file named in the command line
+    final = join_args(out)
+    for tok in final:
+        for p in paths_in(tok):
+            if p in inputs or not os.path.isfile(p) or p.startswith(rr) \
+                    or any(d.get("file") == p for d in drives):
+                continue
+            name = "in/%03d-%s" % (len(inputs), os.path.basename(p))
+            how = save_input(p, os.path.join(rr, name))
+            inputs[p] = {"saved": name if how else None, "how": how,
+                         "size": os.path.getsize(p)}
+            if not how:
+                inputs[p]["sha256"] = sha256(p, 256 << 20)
+    man = {
+        "version": 1, "exe": exe, "args": args, "rr_args": final,
+        "rundir": rundir, "stdout": stdout_log, "cwd": os.getcwd(),
+        "pid": os.getpid(), "start": time.time(), "setup_s": round(time.time() - t0, 3),
+        "sig": device_sig(pairs), "inputs": inputs, "drives": drives, "notes": notes,
+        "env": {k: v for k, v in os.environ.items()
+                if k.startswith(("FSC_", "FAKEGPU", "B_")) or k in ("RR", "TMPDIR")},
+    }
+    with open(os.path.join(rr, "manifest.json"), "w") as f:
+        json.dump(man, f, indent=1)
+    with open(os.path.join(rr, "cmdline.txt"), "w") as f:
+        f.write(" ".join(subprocess.list2cmdline([x]) for x in [exe] + final) + "\n")
+    os.environ["FSC_RR_ACTIVE"] = "record"
+    os.execv(exe, [exe] + final)
+
+
+# ------------------------------------------------------------------- replay
+def used_by(rr):
+    try:
+        with open(os.path.join(rr, "replayed-by")) as f:
+            return set(f.read().split("\n"))
+    except OSError:
+        return set()
+
+
+def find_rr(path, sig=None, consumer=None):
+    path = os.path.realpath(path)
+    if os.path.isfile(os.path.join(path, "manifest.json")):
+        return path
+    cands = []
+    for root, dirs, files in os.walk(path):
+        if "manifest.json" in files and os.path.basename(root).startswith("rr-"):
+            cands.append(root)
+            dirs[:] = []
+    if not cands:
+        sys.exit("fsc-rr: no recording (rr-*/manifest.json) under %s" % path)
+    pick = os.environ.get("FSC_RR_PICK")
+    if pick:
+        c = [x for x in cands if os.path.basename(x) == pick]
+        if not c:
+            sys.exit("fsc-rr: FSC_RR_PICK=%s not among %s" % (pick, [os.path.basename(x) for x in cands]))
+        return c[0]
+    if sig is not None:
+        same = [c for c in cands if json.load(open(os.path.join(c, "manifest.json"))).get("sig") == sig]
+        if same:
+            cands = same
+        # several QEMUs of one command: in recording order, one each (a
+        # recording consumed for this output dir is marked replayed-by)
+        if consumer:
+            rest = [c for c in sorted(cands) if consumer not in used_by(c)]
+            if rest:
+                cands = rest
+    if len(cands) > 1 and sig is None:
+        sys.exit("fsc-rr: several recordings, pick one: %s" %
+                 " ".join(sorted(cands)))
+    return sorted(cands)[0]
+
+
+def build_replay_args(rr, man, outdir, gdb=None):
+    """the recorded command line, re-pointed: rr=replay, inputs from rr/in,
+    drives from fresh copies, outputs (old run dir) -> outdir"""
+    work = os.path.join(outdir, "rr-work")
+    os.makedirs(work, exist_ok=True)
+    sub = {}
+    for p, info in man["inputs"].items():
+        if info.get("saved"):
+            src = os.path.join(rr, info["saved"])
+            dst = os.path.join(work, os.path.basename(info["saved"]))
+            if info.get("how") == "link" and not p.startswith(man["rundir"] + "/"):
+                try:
+                    os.link(src, dst)
+                except OSError:
+                    shutil.copy2(src, dst)
+            else:
+                shutil.copy2(src, dst)
+            sub[p] = dst
+        elif not os.path.isfile(p):
+            sys.exit("fsc-rr: input %s was not saved and is gone" % p)
+    for n, d in enumerate(man["drives"]):
+        if d.get("kind") == "vvfat" and d.get("saved"):
+            dst = os.path.join(work, "drive%d-vvfat" % n)
+            shutil.rmtree(dst, ignore_errors=True)
+            shutil.copytree(os.path.join(rr, d["saved"]), dst, symlinks=True)
+            sub[d["dir"]] = dst
+        elif d.get("saved"):
+            dst = os.path.join(work, os.path.basename(d["saved"]))
+            subprocess.run(["cp", "--sparse=always", "--reflink=auto",
+                            os.path.join(rr, d["saved"]), dst], check=True)
+            sub[d["file"]] = dst
+        elif d.get("sha256") and os.path.isfile(d["file"]) and \
+                sha256(d["file"], 256 << 20) != d["sha256"]:
+            log("warning: drive %s changed since the recording" % d["file"])
+    old = man["rundir"].rstrip("/") + "/"
+    orig_rr = None
+    for tok in man["rr_args"]:
+        m = re.search(r"rrfile=([^,]+)/replay\.bin", tok)
+        if m:
+            orig_rr = m.group(1)
+    nsock = 0
+    res = []
+    for tok in man["rr_args"]:
+        t = tok
+        if orig_rr:
+            t = t.replace(orig_rr + "/replay.bin", "\0RRFILE\0")
+        keys = sorted(sub, key=len, reverse=True)
+        for n, p in enumerate(keys):
+            t = re.sub(re.escape(p) + r"(?=$|[,:;\"'\s=])", "\0IN%d\0" % n, t)
+        t = t.replace("rr=record", "rr=replay")
+        if old in t:        # outputs of the old run dir -> outdir
+            t = t.replace(old, outdir.rstrip("/") + "/")
+        for n, p in enumerate(keys):
+            t = t.replace("\0IN%d\0" % n, sub[p])
+        t = t.replace("\0RRFILE\0", os.path.join(rr, "replay.bin"))
+        res.append(t)
+    # sockets outside the run dir, server waits, gdb
+    final = []
+    pairs = split_args(res)
+    for o, v in pairs:
+        if o in ("-s",) or (o == "-gdb"):
+            continue
+        if v is not None and o in ("-chardev", "-qmp", "-monitor", "-serial", "-mon"):
+            m = re.search(r"(unix:|path=)(/[^,]+)", v)
+            if m and not m.group(2).startswith(outdir):
+                nsock += 1
+                v = v.replace(m.group(2), os.path.join(outdir, "sock%d" % nsock))
+            v = v.replace("wait=on", "wait=off").replace(",wait,", ",wait=off,")
+            if ("server" in v) and "wait" not in v:
+                v += ",wait=off"
+        if o == "-pidfile":
+            v = os.path.join(outdir, "qemu.pid")
+        final.append((o, v))
+    if gdb:
+        final += [("-gdb", "tcp::%d" % gdb), ("-S", None)]
+    return join_args(final)
+
+
+GUEST_SKIP = re.compile(r"^(qemu-system-x86_64: |fsc-rr: |\[b \d)")
+
+
+def guest_lines(path):
+    try:
+        with open(path, "rb") as f:
+            data = f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    return [l.rstrip("\r") for l in data.split("\n") if not GUEST_SKIP.match(l)]
+
+
+def compare(rec, rep):
+    a, b = guest_lines(rec), guest_lines(rep)
+    if a is None or b is None:
+        return "no comparison (missing %s)" % (rec if a is None else rep)
+    n = min(len(a), len(b))
+    for i in range(n):
+        if a[i] != b[i]:
+            return ("DIFFERENT at line %d:\n  record: %s\n  replay: %s" % (i + 1, a[i][:200], b[i][:200]))
+    if len(a) != len(b):
+        return "identical for %d lines; record has %d, replay %d" % (n, len(a), len(b))
+    return "IDENTICAL (%d lines)" % n
+
+
+def replay_standalone(argv):
+    gdb, out, check, target = None, None, True, None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith("--gdb"):
+            gdb = int(a.split("=", 1)[1]) if "=" in a else 1234
+        elif a == "--out":
+            out = argv[i + 1]
+            i += 1
+        elif a == "--no-check":
+            check = False
+        else:
+            target = a
+        i += 1
+    target = target or os.environ.get("RUN")
+    if not target:
+        sys.exit(__doc__)
+    rr = find_rr(target)
+    man = json.load(open(os.path.join(rr, "manifest.json")))
+    if not os.path.isfile(os.path.join(rr, "replay.bin")):
+        sys.exit("fsc-rr: %s has no replay.bin" % rr)
+    outdir = os.path.realpath(out or os.path.join(rr, "replay-" + time.strftime("%Y%m%d-%H%M%S")))
+    os.makedirs(outdir, exist_ok=True)
+    args = build_replay_args(rr, man, outdir, gdb)
+    exe = man["exe"]
+    with open(os.path.join(outdir, "cmdline.txt"), "w") as f:
+        f.write(subprocess.list2cmdline([exe] + args) + "\n")
+    env = dict(os.environ, FSC_RR_ACTIVE="replay")
+    env.pop("RR", None)
+    env.pop("FSC_RR", None)
+    logp = os.path.join(outdir, "qemu.log")
+    log("replaying %s -> %s%s" % (rr, outdir, " (gdbstub tcp::%d, stopped)" % gdb if gdb else ""))
+    t0 = time.time()
+    with open(logp, "wb") as lf:
+        rc = subprocess.call([exe] + args, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT,
+                             cwd=man.get("cwd") if os.path.isdir(man.get("cwd", "")) else outdir, env=env)
+    log("replay rc=%d in %.1fs, log %s" % (rc, time.time() - t0, logp))
+    result = None
+    if check and man.get("stdout"):
+        result = compare(man["stdout"], logp)
+        log("guest output vs recording: " + result)
+    if check and result and result.startswith("IDENTICAL"):
+        # per-instance model logs etc. written under the old run dir
+        for name in sorted(os.listdir(outdir)):
+            rec = os.path.join(man["rundir"], name)
+            rep = os.path.join(outdir, name)
+            if name in ("qemu.log", "cmdline.txt", "result.txt") or not os.path.isfile(rep) \
+                    or not os.path.isfile(rec) or not name.endswith((".log", ".txt")):
+                continue
+            r = compare(rec, rep)
+            log("  %s: %s" % (name, r))
+            if not r.startswith("IDENTICAL"):
+                result = "%s DIFFERENT: %s" % (name, r)
+    with open(os.path.join(outdir, "result.txt"), "w") as f:
+        f.write("replay rc=%d%s\n" % (rc, (" check=" + result.split("\n")[0]) if result else ""))
+    return 0 if rc == 0 and (result is None or result.startswith(("IDENTICAL", "no comp"))) else 1
+
+
+def replay_in_harness(exe, args):
+    """RR=replay RUN=<dir> <harness command>: this QEMU plays the matching
+    recording; outputs follow the new run's paths."""
+    pairs = split_args(args)
+    if is_help(pairs):
+        os.execv(exe, [exe] + args)
+    run = os.environ.get("RUN")
+    if not run:
+        sys.exit("fsc-rr: RR=replay needs RUN=<recorded run dir>")
+    rundir, _ = rundir_guess()
+    rundir = os.path.realpath(rundir)
+    rr = find_rr(run, device_sig(pairs), consumer=rundir)
+    man = json.load(open(os.path.join(rr, "manifest.json")))
+    with open(os.path.join(rr, "replayed-by"), "a") as f:
+        f.write(rundir + "\n")
+    replay_args = build_replay_args(rr, man, os.path.realpath(rundir))
+    rexe = man["exe"] if os.path.exists(man["exe"]) else exe
+    log("replaying %s (recorded %s) instead of this command line" % (rr, time.ctime(man["start"])))
+    os.environ["FSC_RR_ACTIVE"] = "replay"
+    os.execv(rexe, [rexe] + replay_args)
+
+
+def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "replay":
+        sys.exit(replay_standalone(sys.argv[2:]))
+    if len(sys.argv) < 2 or not sys.argv[1].startswith("/"):
+        sys.exit(__doc__)
+    exe, args = sys.argv[1], sys.argv[2:]
+    mode = os.environ.get("FSC_RR") or os.environ.get("RR")
+    if mode == "record":
+        record(exe, args)
+    elif mode == "replay":
+        replay_in_harness(exe, args)
+    os.execv(exe, [exe] + args)
+
+
+if __name__ == "__main__":
+    main()

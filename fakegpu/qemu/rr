@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Replay a recorded fsc QEMU run (see libexec/fsc-rr in the QEMU prefix).
+#   fakegpu/qemu/rr replay <run dir | rr dir> [--gdb[=PORT]] [--out DIR] [--no-check]
+#   RR=replay RUN=<dir> fakegpu/qemu/rr          (same, from the environment)
+# Recording: run any harness with FSC_RR=record (or RR=record) in the env.
+# The replay uses the exact QEMU binary of the recording (from its manifest).
+set -euo pipefail
+Q="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export TMPDIR="${TMPDIR:-/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackQ}"
+unset DISPLAY WAYLAND_DISPLAY
+[[ "${1:-}" == replay ]] && shift
+target="${1:-${RUN:-}}"
+[[ -n "$target" ]] || { sed -n '2,6p' "$0"; exit 2; }
+[[ $# -gt 0 ]] && shift
+# helper from the recording's QEMU prefix if we can find it, else ours
+man=$(find "$(realpath "$target")" -maxdepth 3 -name manifest.json -path '*rr-*' 2>/dev/null | sort | head -1)
+helper="$Q/prefix/libexec/fsc-rr"
+if [[ -n "$man" ]]; then
+    exe=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["exe"])' "$man")
+    [[ -x "$(dirname "$(dirname "$exe")")/libexec/fsc-rr" ]] && helper="$(dirname "$(dirname "$exe")")/libexec/fsc-rr"
+fi
+[[ -x "$helper" ]] || helper="$Q/device/rr/fsc-rr"
+exec env -u RR -u FSC_RR "$helper" replay "$target" "$@"

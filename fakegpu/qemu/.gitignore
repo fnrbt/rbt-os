@@ -1,0 +1,7 @@
+src/
+build/
+prefix/
+dl/
+*.log
+prefixes/
+.prefix-new-*

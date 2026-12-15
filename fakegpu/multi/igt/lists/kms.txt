@@ -1,0 +1,24 @@
+# G1 emulator allowlist (display): subtests expected to PASS (or SKIP for a
+# stated reason) on the fake ADL-S / ADL-P.  Filled in from real runs.
+kms_addfb_basic
+kms_setmode@basic
+kms_flip@basic-flip-vs-modeset
+kms_flip@basic-flip-vs-wf_vblank
+kms_flip@basic-plain-flip
+kms_flip@flip-vs-panning
+kms_plane@plane-position-covered
+kms_plane@plane-position-hole
+kms_atomic@plane-overlay-legacy
+kms_atomic@plane-primary-legacy
+kms_atomic@test-only
+kms_atomic@atomic-invalid-params
+kms_atomic@crtc-invalid-params
+kms_cursor_legacy@basic-flip-before-cursor-legacy
+kms_cursor_legacy@basic-busy-flip-before-cursor-legacy
+kms_pipe_crc_basic@read-crc
+kms_pipe_crc_basic@compare-crc-sanitycheck-xr24
+kms_pipe_crc_basic@nonblocking-crc
+kms_hdmi_inject@inject-4k
+kms_force_connector_basic@force-connector-state
+kms_force_connector_basic@force-edid
+kms_force_connector_basic@prune-stale-modes

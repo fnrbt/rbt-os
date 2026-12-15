@@ -1,0 +1,4 @@
+# GEM blit tests sized from the 4 GiB GTT: need a 6 GiB guest (MEMORY=6144).
+gem_linear_blits@basic
+gem_tiled_blits@basic
+gem_linear_blits@normal

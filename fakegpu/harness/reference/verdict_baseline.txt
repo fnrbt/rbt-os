@@ -1,0 +1,169 @@
+# Strict Linux i915 verdict baseline (fakegpu/harness/linux_verdict.py)
+# Kernel 7.0.0-48-generic, canonical probe + HOLD_DISPLAY=1 DUMP_DMESG_END=1 (run_linux_probe.sh defaults).
+# Generated 2026-12-14 from:
+#   python : runs/acceptpy-1214-153256-50737  (accept_python.sh)
+#   F#     : runs/accept-1214-153256-50738  (BACKEND_CMD=fakegpu/Vfu/bin/Release/net10.0/FakeGpu.Vfu)
+# Both: lenient verdict PASS (checksum 0xab171509 from plane A1 @ GGTT 0x302000).
+# Strict: FAIL. Identical complaint set except atomic_update_failure, which is
+# timing-dependent (0-2 per run: Python 2/0 in other runs, F# 1).
+# This is the to-do list for model fidelity: every FAIL category below must go to 0.
+#
+# Notes for each category (what real hardware would do differently):
+#  gt_wedged        intel_gt_set_wedged_on_init: GT init failed and the render side was declared dead.
+#                   The reason is not printed at the default log level (rerun with KERNEL_APPEND=drm.debug=0x2).
+#                   It follows the two __uc_sanitize WARNs ("GuC status: 0x0, MIA core expected to be in
+#                   reset"): GUC_STATUS reads 0 where real HW reports the MIA core in reset.
+#  warn assert_iir_is_zero / iir_not_zero: IIR registers read back 0xffffffff at irq-reset time;
+#                   real HW returns 0 after the W1C clear (0x44448/0x44468/0x44478/0x444f8 DE misc/port/HPD IIRs,
+#                   0x60818..0x63818 transcoder IIRs, 0xc4008 SDE IIR). Unmodelled IIRs must default to 0 and be W1C.
+#  warn hsw_wait_for_power_well_enable drm_WARN_ON(!timeout_expected): a power well request
+#                   (HSW_PWR_WELL_CTL*, mostly the AUX wells via icl_aux_power_well_enable) did not set its
+#                   STATE bit within the timeout.
+#  flip_done_timeout / commit_wait_timeout: vblank/flip-done events not delivered for commits
+#                   (roadmap open item 1); each costs 10 s. kms_userspace PAGE_FLIP EBUSY is the knock-on.
+#  atomic_update_failure: vblank evasion failed - PIPEDSL scanline (779) never inside the evade window
+#                   (min 763, max 767); the scanline counter must advance like real hardware.
+#  vbt_missing      (advisory) no VBT via OpRegion/OPROM; real boards provide one.
+
+===== python backend =====
+linux_verdict (strict): dmesg source=dmesg dump lines=1696 flip=failed
+  backend: [vfio-fakegpu] PASS saw_flush=False saw_pixels=True checksum=0xab171509 samples=4096
+  sample:  [vfio-fakegpu] i915 scanout finish pipe=A plane=1 ggtt=0x302000 size=1024x768 stride=4096 tile=linear fmt=0x4000000 checksum=0xab171509 samples=4096
+  expected checksum: 0xab171509
+[FAIL] gt_wedged: 1 (1 distinct)
+       1x CI tainted: 0x9 by intel_gt_set_wedged_on_init [i915] first@9.7s
+           e.g. i915 0000:00:02.0: [drm] CI tainted: 0x9 by intel_gt_set_wedged_on_init+0x34/0x50 [i915]
+[FAIL] warn: 15 (11 distinct)
+       4x drivers/gpu/drm/i915/display/intel_display_power_well.c:317 hsw_wait_for_power_well_enable -- drm_WARN_ON(!timeout_expected) first@7.5s
+           e.g. WARNING: drivers/gpu/drm/i915/display/intel_display_power_well.c:317 at hsw_wait_for_power_well_enable+0x18b/0x1b0 [i915], CPU#0: insmod/108
+       2x drivers/gpu/drm/i915/gt/uc/intel_uc.c:70 __uc_sanitize -- GT0: GuC status: 0x0, MIA core expected to be in reset first@7.8s
+           e.g. WARNING: drivers/gpu/drm/i915/gt/uc/intel_uc.c:70 at __uc_sanitize+0xf5/0x130 [i915], CPU#0: insmod/108
+       1x drivers/gpu/drm/i915/display/intel_display_irq.c:57 assert_iir_is_zero -- Interrupt register 0xc4008 is not zero: 0xffffffff first@7.2s
+           e.g. WARNING: drivers/gpu/drm/i915/display/intel_display_irq.c:57 at assert_iir_is_zero+0x8d/0x1a0 [i915], CPU#0: insmod/108
+       1x drivers/gpu/drm/i915/display/intel_display_irq.c:57 assert_iir_is_zero -- Interrupt register 0x60818 is not zero: 0xffffffff first@7.3s
+           e.g. WARNING: drivers/gpu/drm/i915/display/intel_display_irq.c:57 at assert_iir_is_zero+0x8d/0x1a0 [i915], CPU#0: insmod/108
+       1x drivers/gpu/drm/i915/display/intel_display_irq.c:57 assert_iir_is_zero -- Interrupt register 0x61818 is not zero: 0xffffffff first@7.3s
+           e.g. WARNING: drivers/gpu/drm/i915/display/intel_display_irq.c:57 at assert_iir_is_zero+0x8d/0x1a0 [i915], CPU#0: insmod/108
+       1x drivers/gpu/drm/i915/display/intel_display_irq.c:57 assert_iir_is_zero -- Interrupt register 0x62818 is not zero: 0xffffffff first@7.3s
+           e.g. WARNING: drivers/gpu/drm/i915/display/intel_display_irq.c:57 at assert_iir_is_zero+0x8d/0x1a0 [i915], CPU#0: insmod/108
+       1x drivers/gpu/drm/i915/display/intel_display_irq.c:57 assert_iir_is_zero -- Interrupt register 0x63818 is not zero: 0xffffffff first@7.3s
+           e.g. WARNING: drivers/gpu/drm/i915/display/intel_display_irq.c:57 at assert_iir_is_zero+0x8d/0x1a0 [i915], CPU#0: insmod/108
+       1x drivers/gpu/drm/i915/display/intel_display_irq.c:57 assert_iir_is_zero -- Interrupt register 0x44448 is not zero: 0xffffffff first@7.4s
+           e.g. WARNING: drivers/gpu/drm/i915/display/intel_display_irq.c:57 at assert_iir_is_zero+0x8d/0x1a0 [i915], CPU#0: insmod/108
+       1x drivers/gpu/drm/i915/display/intel_display_irq.c:57 assert_iir_is_zero -- Interrupt register 0x44468 is not zero: 0xffffffff first@7.4s
+           e.g. WARNING: drivers/gpu/drm/i915/display/intel_display_irq.c:57 at assert_iir_is_zero+0x8d/0x1a0 [i915], CPU#0: insmod/108
+       1x drivers/gpu/drm/i915/display/intel_display_irq.c:57 assert_iir_is_zero -- Interrupt register 0x44478 is not zero: 0xffffffff first@7.4s
+           e.g. WARNING: drivers/gpu/drm/i915/display/intel_display_irq.c:57 at assert_iir_is_zero+0x8d/0x1a0 [i915], CPU#0: insmod/108
+       1x drivers/gpu/drm/i915/i915_irq.c:105 gen2_assert_iir_is_zero -- Interrupt register 0x444f8 is not zero: 0xffffffff first@7.4s
+           e.g. WARNING: drivers/gpu/drm/i915/i915_irq.c:105 at gen2_assert_iir_is_zero+0x70/0x110 [i915], CPU#0: insmod/108
+[FAIL] flip_done_timeout: 9 (2 distinct)
+       6x *ERROR* flip_done timed out first@33.2s
+           e.g. i915 0000:00:02.0: [drm] *ERROR* flip_done timed out
+       3x *ERROR* [CRTC:pipe A] flip_done timed out first@20.9s
+           e.g. i915 0000:00:02.0: [drm] *ERROR* [CRTC:150:pipe A] flip_done timed out
+[FAIL] commit_wait_timeout: 6 (3 distinct)
+       2x *ERROR* [CRTC:pipe A] commit wait timed out first@33.2s
+           e.g. i915 0000:00:02.0: [drm] *ERROR* [CRTC:150:pipe A] commit wait timed out
+       2x *ERROR* [CONNECTOR:eDP-1] commit wait timed out first@43.4s
+           e.g. i915 0000:00:02.0: [drm] *ERROR* [CONNECTOR:507:eDP-1] commit wait timed out
+       2x *ERROR* [PLANE:plane 1A] commit wait timed out first@53.7s
+           e.g. i915 0000:00:02.0: [drm] *ERROR* [PLANE:34:plane 1A] commit wait timed out
+[FAIL] iir_not_zero: 9 (9 distinct)
+       1x Interrupt register 0xc4008 first@7.2s
+           e.g. i915 0000:00:02.0: [drm] Interrupt register 0xc4008 is not zero: 0xffffffff
+       1x Interrupt register 0x60818 first@7.3s
+           e.g. i915 0000:00:02.0: [drm] Interrupt register 0x60818 is not zero: 0xffffffff
+       1x Interrupt register 0x61818 first@7.3s
+           e.g. i915 0000:00:02.0: [drm] Interrupt register 0x61818 is not zero: 0xffffffff
+       1x Interrupt register 0x62818 first@7.3s
+           e.g. i915 0000:00:02.0: [drm] Interrupt register 0x62818 is not zero: 0xffffffff
+       1x Interrupt register 0x63818 first@7.3s
+           e.g. i915 0000:00:02.0: [drm] Interrupt register 0x63818 is not zero: 0xffffffff
+       1x Interrupt register 0x44448 first@7.4s
+           e.g. i915 0000:00:02.0: [drm] Interrupt register 0x44448 is not zero: 0xffffffff
+       1x Interrupt register 0x44468 first@7.4s
+           e.g. i915 0000:00:02.0: [drm] Interrupt register 0x44468 is not zero: 0xffffffff
+       1x Interrupt register 0x44478 first@7.4s
+           e.g. i915 0000:00:02.0: [drm] Interrupt register 0x44478 is not zero: 0xffffffff
+       1x Interrupt register 0x444f8 first@7.4s
+           e.g. i915 0000:00:02.0: [drm] Interrupt register 0x444f8 is not zero: 0xffffffff
+[FAIL] kms_userspace: 2 (2 distinct)
+       1x [kms] PAGE_FLIP failed: errno=16 (Device or resource busy)
+       1x [kms] PAGE_FLIP(sync) failed: errno=16 (Device or resource busy)
+[ADVISORY] vbt_missing: 1 (1 distinct)
+       1x Failed to find VBIOS tables (VBT) first@7.2s
+           e.g. i915 0000:00:02.0: [drm] Failed to find VBIOS tables (VBT)
+VERDICT: FAIL (strict; 42 complaints in 6 failing categories)
+
+===== F# backend (FakeGpu.Vfu) =====
+linux_verdict (strict): dmesg source=dmesg dump lines=1681 flip=failed
+  backend: [vfio-fakegpu] PASS saw_flush=False saw_pixels=True checksum=0xab171509 samples=4096
+  sample:  [vfio-fakegpu] i915 scanout finish pipe=A plane=1 ggtt=0x302000 size=1024x768 stride=4096 tile=linear fmt=0x4000000 checksum=0xab171509 samples=4096
+  expected checksum: 0xab171509
+[FAIL] gt_wedged: 1 (1 distinct)
+       1x CI tainted: 0x9 by intel_gt_set_wedged_on_init [i915] first@9.6s
+           e.g. i915 0000:00:02.0: [drm] CI tainted: 0x9 by intel_gt_set_wedged_on_init+0x34/0x50 [i915]
+[FAIL] warn: 15 (11 distinct)
+       4x drivers/gpu/drm/i915/display/intel_display_power_well.c:317 hsw_wait_for_power_well_enable -- drm_WARN_ON(!timeout_expected) first@7.4s
+           e.g. WARNING: drivers/gpu/drm/i915/display/intel_display_power_well.c:317 at hsw_wait_for_power_well_enable+0x18b/0x1b0 [i915], CPU#0: insmod/108
+       2x drivers/gpu/drm/i915/gt/uc/intel_uc.c:70 __uc_sanitize -- GT0: GuC status: 0x0, MIA core expected to be in reset first@7.7s
+           e.g. WARNING: drivers/gpu/drm/i915/gt/uc/intel_uc.c:70 at __uc_sanitize+0xf5/0x130 [i915], CPU#0: insmod/108
+       1x drivers/gpu/drm/i915/display/intel_display_irq.c:57 assert_iir_is_zero -- Interrupt register 0xc4008 is not zero: 0xffffffff first@7.1s
+           e.g. WARNING: drivers/gpu/drm/i915/display/intel_display_irq.c:57 at assert_iir_is_zero+0x8d/0x1a0 [i915], CPU#0: insmod/108
+       1x drivers/gpu/drm/i915/display/intel_display_irq.c:57 assert_iir_is_zero -- Interrupt register 0x60818 is not zero: 0xffffffff first@7.2s
+           e.g. WARNING: drivers/gpu/drm/i915/display/intel_display_irq.c:57 at assert_iir_is_zero+0x8d/0x1a0 [i915], CPU#0: insmod/108
+       1x drivers/gpu/drm/i915/display/intel_display_irq.c:57 assert_iir_is_zero -- Interrupt register 0x61818 is not zero: 0xffffffff first@7.2s
+           e.g. WARNING: drivers/gpu/drm/i915/display/intel_display_irq.c:57 at assert_iir_is_zero+0x8d/0x1a0 [i915], CPU#0: insmod/108
+       1x drivers/gpu/drm/i915/display/intel_display_irq.c:57 assert_iir_is_zero -- Interrupt register 0x62818 is not zero: 0xffffffff first@7.2s
+           e.g. WARNING: drivers/gpu/drm/i915/display/intel_display_irq.c:57 at assert_iir_is_zero+0x8d/0x1a0 [i915], CPU#0: insmod/108
+       1x drivers/gpu/drm/i915/display/intel_display_irq.c:57 assert_iir_is_zero -- Interrupt register 0x63818 is not zero: 0xffffffff first@7.2s
+           e.g. WARNING: drivers/gpu/drm/i915/display/intel_display_irq.c:57 at assert_iir_is_zero+0x8d/0x1a0 [i915], CPU#0: insmod/108
+       1x drivers/gpu/drm/i915/display/intel_display_irq.c:57 assert_iir_is_zero -- Interrupt register 0x44448 is not zero: 0xffffffff first@7.3s
+           e.g. WARNING: drivers/gpu/drm/i915/display/intel_display_irq.c:57 at assert_iir_is_zero+0x8d/0x1a0 [i915], CPU#0: insmod/108
+       1x drivers/gpu/drm/i915/display/intel_display_irq.c:57 assert_iir_is_zero -- Interrupt register 0x44468 is not zero: 0xffffffff first@7.3s
+           e.g. WARNING: drivers/gpu/drm/i915/display/intel_display_irq.c:57 at assert_iir_is_zero+0x8d/0x1a0 [i915], CPU#0: insmod/108
+       1x drivers/gpu/drm/i915/display/intel_display_irq.c:57 assert_iir_is_zero -- Interrupt register 0x44478 is not zero: 0xffffffff first@7.3s
+           e.g. WARNING: drivers/gpu/drm/i915/display/intel_display_irq.c:57 at assert_iir_is_zero+0x8d/0x1a0 [i915], CPU#0: insmod/108
+       1x drivers/gpu/drm/i915/i915_irq.c:105 gen2_assert_iir_is_zero -- Interrupt register 0x444f8 is not zero: 0xffffffff first@7.3s
+           e.g. WARNING: drivers/gpu/drm/i915/i915_irq.c:105 at gen2_assert_iir_is_zero+0x70/0x110 [i915], CPU#0: insmod/108
+[FAIL] flip_done_timeout: 9 (2 distinct)
+       6x *ERROR* flip_done timed out first@32.2s
+           e.g. i915 0000:00:02.0: [drm] *ERROR* flip_done timed out
+       3x *ERROR* [CRTC:pipe A] flip_done timed out first@20.9s
+           e.g. i915 0000:00:02.0: [drm] *ERROR* [CRTC:150:pipe A] flip_done timed out
+[FAIL] commit_wait_timeout: 6 (3 distinct)
+       2x *ERROR* [CRTC:pipe A] commit wait timed out first@32.2s
+           e.g. i915 0000:00:02.0: [drm] *ERROR* [CRTC:150:pipe A] commit wait timed out
+       2x *ERROR* [CONNECTOR:eDP-1] commit wait timed out first@42.4s
+           e.g. i915 0000:00:02.0: [drm] *ERROR* [CONNECTOR:507:eDP-1] commit wait timed out
+       2x *ERROR* [PLANE:plane 1A] commit wait timed out first@52.7s
+           e.g. i915 0000:00:02.0: [drm] *ERROR* [PLANE:34:plane 1A] commit wait timed out
+[FAIL] atomic_update_failure: 1 (1 distinct)
+       1x *ERROR* Atomic update failure on pipe A (...) first@9.8s
+           e.g. i915 0000:00:02.0: [drm] *ERROR* Atomic update failure on pipe A (start=3 end=4) time 2766 us, min 763, max 767, scanline start 779, end 779
+[FAIL] iir_not_zero: 9 (9 distinct)
+       1x Interrupt register 0xc4008 first@7.1s
+           e.g. i915 0000:00:02.0: [drm] Interrupt register 0xc4008 is not zero: 0xffffffff
+       1x Interrupt register 0x60818 first@7.2s
+           e.g. i915 0000:00:02.0: [drm] Interrupt register 0x60818 is not zero: 0xffffffff
+       1x Interrupt register 0x61818 first@7.2s
+           e.g. i915 0000:00:02.0: [drm] Interrupt register 0x61818 is not zero: 0xffffffff
+       1x Interrupt register 0x62818 first@7.2s
+           e.g. i915 0000:00:02.0: [drm] Interrupt register 0x62818 is not zero: 0xffffffff
+       1x Interrupt register 0x63818 first@7.2s
+           e.g. i915 0000:00:02.0: [drm] Interrupt register 0x63818 is not zero: 0xffffffff
+       1x Interrupt register 0x44448 first@7.3s
+           e.g. i915 0000:00:02.0: [drm] Interrupt register 0x44448 is not zero: 0xffffffff
+       1x Interrupt register 0x44468 first@7.3s
+           e.g. i915 0000:00:02.0: [drm] Interrupt register 0x44468 is not zero: 0xffffffff
+       1x Interrupt register 0x44478 first@7.3s
+           e.g. i915 0000:00:02.0: [drm] Interrupt register 0x44478 is not zero: 0xffffffff
+       1x Interrupt register 0x444f8 first@7.3s
+           e.g. i915 0000:00:02.0: [drm] Interrupt register 0x444f8 is not zero: 0xffffffff
+[FAIL] kms_userspace: 2 (2 distinct)
+       1x [kms] PAGE_FLIP failed: errno=16 (Device or resource busy)
+       1x [kms] PAGE_FLIP(sync) failed: errno=16 (Device or resource busy)
+[ADVISORY] vbt_missing: 1 (1 distinct)
+       1x Failed to find VBIOS tables (VBT) first@7.1s
+           e.g. i915 0000:00:02.0: [drm] Failed to find VBIOS tables (VBT)
+VERDICT: FAIL (strict; 43 complaints in 7 failing categories)

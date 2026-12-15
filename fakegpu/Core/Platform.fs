@@ -1,0 +1,138 @@
+/// Platform descriptor: everything the model branches on per device,
+/// computed once from --platform.  Model code tests capabilities (display
+/// version, the PHY behind each port, power-well layout, DBUF slices, ...),
+/// never the platform name, so a new platform is a new descriptor plus the
+/// blocks that are genuinely new.  dGPU-only units hang off the IsDgfx hooks:
+/// MMIO range handlers (State.fs MmioHandler, Mmio.fs) and the memory-target
+/// resolver (MemTarget.fs, Mem.resolve).
+module FakeGpu.Platform
+
+/// The PHY behind an enum port (A = 0 .. I = 8).
+[<Struct>]
+type PortPhy =
+    | NoPort
+    /// Combo PHY by enum phy (0 = PHY A): MMIO block Platform.comboPhyBase.
+    | Combo of phy: int
+    /// Type-C port TCn (0-based tc index), Dekel PHY behind the FIA/TCSS.
+    | TypeC of tc: int
+    /// Synopsys PHY by enum phy (DG2 XE_HPD: ports A, B, C, D_XELPD, TC1).
+    | Snps of snps: int
+
+/// Display power-well layout (intel_display_power_map.c).
+type PowerWellMap =
+    /// tgl_power_wells_main: PW_1 (pipe A), PW_2, PW_3..PW_5 = pipes B..D.
+    | TglWells
+    /// xelpd_power_wells_main: PW_1, PW_2, PW_A..PW_D (idx 5..8) = pipes A..D.
+    | XelpdWells
+
+/// The board's external DP/HDMI connector when it is not on a Type-C port:
+/// the port and its south (SDE) hotplug pin and GMBUS pin.
+type ExtWiring =
+    { /// enum port
+      Port: int
+      /// SDEISR live-status bit
+      SdeBit: uint32
+      /// SHOTPLUG_CTL_DDI (0xC4030) / SHOTPLUG_CTL_TC (0xC4034) and the pin's nibble
+      HpdCtl: int
+      HpdShift: int
+      HpdName: string
+      /// GMBUS pin pair (DDC)
+      GmbusPin: uint32 }
+
+/// One QGV point: (dclk in 16.667 MHz units, tRP, tRCD, tRDPRE, tRAS) in dclk.
+type QgvPoint = uint32 * uint32 * uint32 * uint32 * uint32
+
+[<NoComparison; NoEquality>]
+type PlatformDesc =
+    { /// --platform name: adl-s | adl-p | dg2
+      Name: string
+      /// Default PCI device ID.
+      DeviceId: uint16
+      /// Discrete GPU: local memory (LMEM), no GMADR aperture, no OpRegion.
+      IsDgfx: bool
+      /// Graphics IP version * 100 + release (1200 = Xe-LP, 1255 = Xe-HPG).
+      GraphicsVer: int
+      /// Display IP version (12 = ADL-S XE_D, 13 = ADL-P XE_LPD / DG2 XE_HPD).
+      /// 13+: TRANS_SET_CONTEXT_LATENCY vblank start, DPT for tiled planes.
+      DisplayVer: int
+      /// PHY per enum port A..I.
+      Ports: PortPhy[]
+      /// Type-C (Dekel/FIA/TCSS) ports exist.
+      HasTypeC: bool
+      /// South display (SDE) on a PCH (ADL-S/ADL-P: PCH_ADP, DG2: PCH_DG2).
+      HasPch: bool
+      PowerWells: PowerWellMap
+      /// DBUF slices (DBUF_CTL_S1..S4).
+      DbufSlices: int
+      /// FBC instances (FBC_A, FBC_B).
+      FbcInstances: int
+      /// Laptop: eDP panel behind the panel power sequencer, BIOS-programmed
+      /// backlight PWM, firmware OpRegion and reserved stolen memory.
+      Laptop: bool
+      /// External connector when not on a Type-C port.
+      Ext: ExtWiring
+      /// DMC: the main DMC's vblank-A HRR event handler is not restored
+      /// after DC6 (ADL-S; i915 fixup_dmc_evt zeroes it up front).
+      Dc6LosesHrrHandler: bool
+      /// pcode MEM_SS_INFO: DRAM type (0 DDR4, 2 LPDDR5), channels, QGV points.
+      DramType: uint32
+      DramChannels: uint32
+      QgvPoints: QgvPoint[]
+      /// MMIO register space i915 maps from BAR0 (2 MiB iGPU, 4 MiB dGPU).
+      MmioSize: int }
+
+/// Combo PHY MMIO base per enum phy (A, B, C, D, E) (_ICL_COMBOPHY).
+let comboPhyBase = [| 0x162000; 0x6C000; 0x160000; 0x161000; 0x16B000 |]
+
+/// ADL-S: port A = PHY A, ports D..G (TC1..TC4 naming) = combo PHYs B..E.
+let adlS =
+    { Name = "adl-s"; DeviceId = 0x4680us; IsDgfx = false; GraphicsVer = 1200; DisplayVer = 12
+      Ports = [| Combo 0; NoPort; NoPort; Combo 1; Combo 2; Combo 3; Combo 4; NoPort; NoPort |]
+      HasTypeC = false; HasPch = true; PowerWells = TglWells; DbufSlices = 2; FbcInstances = 1
+      Laptop = false
+      Ext = { Port = 5; SdeBit = 1u <<< 26; HpdCtl = 0xC4034; HpdShift = 8; HpdName = "TC3"; GmbusPin = 11u }
+      Dc6LosesHrrHandler = true
+      // dual-channel DDR4-3200, QGV DDR4-2133..3200
+      DramType = 0u; DramChannels = 2u
+      QgvPoints = [| (64u, 15u, 15u, 8u, 35u); (80u, 19u, 19u, 10u, 43u); (88u, 21u, 21u, 11u, 47u); (96u, 22u, 22u, 12u, 52u) |]
+      MmioSize = 0x200000 }
+
+/// ADL-P: ports A, B = combo PHYs A, B; ports D..G = Type-C TC1..TC4.
+let adlP =
+    { adlS with
+        Name = "adl-p"; DeviceId = 0x46A6us; DisplayVer = 13
+        Ports = [| Combo 0; Combo 1; NoPort; TypeC 0; TypeC 1; TypeC 2; TypeC 3; NoPort; NoPort |]
+        HasTypeC = true; PowerWells = XelpdWells; DbufSlices = 4; FbcInstances = 2
+        Laptop = true
+        Ext = { Port = 1; SdeBit = 1u <<< 17; HpdCtl = 0xC4030; HpdShift = 4; HpdName = "DDI-B"; GmbusPin = 2u }
+        Dc6LosesHrrHandler = false
+        // LPDDR5-4800, 4 channels (x16 subchannels)
+        DramType = 2u; DramChannels = 4u
+        QgvPoints = [| (64u, 19u, 19u, 10u, 45u); (80u, 24u, 24u, 12u, 56u); (112u, 33u, 33u, 17u, 78u); (144u, 43u, 43u, 22u, 101u) |] }
+
+/// Arc A380 (DG2-G11).  The descriptor and hooks exist; the device itself
+/// is track G6's (display fields below are XE_HPD as far as they are known
+/// to the shared code; G6 completes them).
+let dg2 =
+    { adlP with
+        Name = "dg2"; DeviceId = 0x56A5us; IsDgfx = true; GraphicsVer = 1255; DisplayVer = 13
+        Ports = Array.create 9 NoPort
+        HasTypeC = false; Laptop = false; Dc6LosesHrrHandler = false
+        MmioSize = 0x400000 }
+
+let all = [ adlS; adlP; dg2 ]
+
+/// Descriptor of an --platform value (adl-s for anything unknown, like the
+/// option parser's default).
+let ofName (name: string) =
+    match name with
+    | "adl-p" -> adlP
+    | "dg2" -> dg2
+    | _ -> adlS
+
+/// The PHY behind enum port `port` (NoPort outside A..I).
+let phyOfPort (d: PlatformDesc) (port: int) = if port >= 0 && port < d.Ports.Length then d.Ports.[port] else NoPort
+let hasPort (d: PlatformDesc) (port: int) = phyOfPort d port <> NoPort
+/// MMIO bases of the combo PHYs present, by enum phy.
+let comboPhys (d: PlatformDesc) =
+    d.Ports |> Array.choose (function Combo p -> Some p | _ -> None) |> Array.sort |> Array.map (fun p -> comboPhyBase.[p]) |> List.ofArray

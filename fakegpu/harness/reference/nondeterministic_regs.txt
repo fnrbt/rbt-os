@@ -1,0 +1,12 @@
+# Registers whose (consecutive-duplicate-collapsed) read-value sequence
+# differed between reference runs of the same backend.  Format:
+# <vfio region index> <offset hex>   # name / per-run summaries
+# derived from: runs/D-fin1/trace.jsonl runs/D-fin2/trace.jsonl runs/D-fin3/trace.jsonl
+0 0xd50   # bar0+0xd50 (FORCEWAKE_ACK_MEDIA_VDBOX0) distinct-runs=6/6/4
+0 0xd58   # bar0+0xd58 (FORCEWAKE_ACK_MEDIA_VDBOX2) distinct-runs=6/6/4
+0 0xd70   # bar0+0xd70 (FORCEWAKE_ACK_MEDIA_VEBOX0) distinct-runs=6/6/4
+0 0xd84   # bar0+0xd84 (FORCEWAKE_ACK_RENDER) distinct-runs=10/8/8
+0 0x44404   # bar0+0x44404 (DE_PIPE_IMR(A)) distinct-runs=17/17/15
+0 0x70040   # bar0+0x70040 (PIPEFRAME(A)) distinct-runs=57/62/62
+0 0x130044   # bar0+0x130044 (FORCEWAKE_ACK_GT) distinct-runs=12/12/10
+0 0x190010   # bar0+0x190010 (GEN11_GFX_MSTR_IRQ) distinct-runs=76/61/63

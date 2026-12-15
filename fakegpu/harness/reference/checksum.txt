@@ -1,0 +1,7 @@
+checksum=0xab171509
+samples=4096
+[vfio-fakegpu] i915 scanout finish pipe=A plane=1 ggtt=0x302000 size=1024x768 stride=4096 tile=linear fmt=0x4000000 checksum=0xab171509 samples=4096
+run D-fin1: RESULT: PASS checksum=0xab171509 (122.8s)
+run D-fin2: RESULT: PASS checksum=0xab171509 (122.8s)
+run D-fin3: RESULT: PASS checksum=0xab171509 (122.8s)
+kver=7.0.0-48-generic timeout=120

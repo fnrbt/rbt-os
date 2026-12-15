@@ -1,0 +1,417 @@
+diff --git a/include/libvfio-user.h b/include/libvfio-user.h
+index e007d16..4a7ec3b 100644
+--- a/include/libvfio-user.h
++++ b/include/libvfio-user.h
+@@ -985,6 +985,30 @@ int
+ vfu_create_ioeventfd(vfu_ctx_t *vfu_ctx, uint32_t region_idx, int fd,
+                      size_t gpa_offset, uint32_t size, uint32_t flags,
+                      uint64_t datamatch, int shadow_fd, size_t shadow_offset);
++/*
++ * FAKEGPU PATCH: called for every client request after its payload has been
++ * received and before it is handled (VFIO_USER_VERSION included), so a device
++ * can trace protocol traffic. @payload excludes the vfio-user header.
++ */
++typedef void (vfu_fakegpu_msg_hook_t)(vfu_ctx_t *vfu_ctx, uint16_t cmd,
++                                      const void *payload, size_t len,
++                                      size_t nr_fds);
++
++void
++vfu_fakegpu_set_msg_hook(vfu_ctx_t *vfu_ctx, vfu_fakegpu_msg_hook_t *hook);
++
++/*
++ * FAKEGPU PATCH: wire layout of VFIO_USER_DMA_READ/WRITE payloads.
++ * SPEC: addr(8) count(8) data (docs/interop/vfio-user.rst, QEMU >= 11.1).
++ * QEMU10: addr(8) count(4) data pad(4) (QEMU < 11.1, VFIOUserDMARW).
++ * Process-wide. If never called, env LIBVFIO_USER_DMA_LAYOUT=spec|qemu10
++ * is read on first use (default spec).
++ */
++#define VFU_FAKEGPU_DMA_LAYOUT_SPEC   0
++#define VFU_FAKEGPU_DMA_LAYOUT_QEMU10 1
++void
++vfu_fakegpu_set_dma_layout(vfu_ctx_t *vfu_ctx, int layout);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/lib/libvfio-user.c b/lib/libvfio-user.c
+index fc94ddf..cfbc8ef 100644
+--- a/lib/libvfio-user.c
++++ b/lib/libvfio-user.c
+@@ -49,6 +49,7 @@
+ #include <sys/stat.h>
+ #include <inttypes.h>
+ #include <sys/eventfd.h>
++#include <poll.h>
+ 
+ #include "dma.h"
+ #include "irq.h"
+@@ -1665,6 +1666,21 @@ err:
+     return ERROR_INT(ENOMSG);
+ }
+ 
++EXPORT void
++vfu_fakegpu_set_msg_hook(vfu_ctx_t *vfu_ctx, vfu_fakegpu_msg_hook_t *hook)
++{
++    vfu_ctx->fakegpu_msg_hook = hook;
++}
++
++static void
++fakegpu_call_hook(vfu_ctx_t *vfu_ctx, vfu_msg_t *msg)
++{
++    if (vfu_ctx->fakegpu_msg_hook != NULL) {
++        vfu_ctx->fakegpu_msg_hook(vfu_ctx, msg->hdr.cmd, msg->in.iov.iov_base,
++                                  msg->in.iov.iov_len, msg->in.nr_fds);
++    }
++}
++
+ EXPORT int
+ vfu_run_ctx(vfu_ctx_t *vfu_ctx)
+ {
+@@ -1691,6 +1707,7 @@ vfu_run_ctx(vfu_ctx_t *vfu_ctx)
+         err = get_request(vfu_ctx, &msg);
+ 
+         if (err == 0) {
++            fakegpu_call_hook(vfu_ctx, msg);
+             err = handle_request(vfu_ctx, msg);
+             free_msg(vfu_ctx, msg);
+             reqs_processed++;
+@@ -2412,18 +2429,183 @@ vfu_sgl_put(vfu_ctx_t *vfu_ctx, dma_sg_t *sgl,
+     return dma_sgl_put(vfu_ctx->dma, sgl, cnt);
+ }
+ 
++/*
++ * FAKEGPU PATCH (see fakegpu/native/patches/README.md).
++ *
++ * (1) Layout. QEMU < 11.1 (hw/vfio-user/protocol.h VFIOUserDMARW) uses a
++ *     32-bit count: payload = addr(8) count(4) data pad(4), data at 12.
++ *     QEMU >= 11.1 and the spec use addr(8) count(8) data, data at 16. Both
++ *     read replies have the same length, so the layout is an explicit setting
++ *     (vfu_fakegpu_set_dma_layout / env LIBVFIO_USER_DMA_LAYOUT), not guessed.
++ * (2) QEMU 10.2 drops the tail of a reply that does not fit the socket buffer
++ *     in one non-blocking write, so DMA *reads* are chunked to 32 KiB.
++ * (3) QEMU has no twin_socket support: while waiting for our reply we service
++ *     client requests (as vfu_run_ctx would). A request handled there must not
++ *     start another message DMA (its wait could consume our reply), so nested
++ *     message DMA is refused with EDEADLK, and every wait has a timeout.
++ */
++#define FAKEGPU_DMA_READ_CHUNK (32 * 1024)
++#define FAKEGPU_DMA_REPLY_TIMEOUT_MS 10000
++
++static int fakegpu_dma_layout_setting = -1;   /* -1: not set, use env */
++static bool fakegpu_dma_in_flight;
++
++EXPORT void
++vfu_fakegpu_set_dma_layout(vfu_ctx_t *vfu_ctx UNUSED, int layout)
++{
++    fakegpu_dma_layout_setting = layout;
++}
++
++static int
++fakegpu_dma_layout(vfu_ctx_t *vfu_ctx)
++{
++    if (fakegpu_dma_layout_setting < 0) {
++        const char *env = getenv("LIBVFIO_USER_DMA_LAYOUT");
++        fakegpu_dma_layout_setting =
++            (env != NULL && strcmp(env, "qemu10") == 0) ?
++            VFU_FAKEGPU_DMA_LAYOUT_QEMU10 : VFU_FAKEGPU_DMA_LAYOUT_SPEC;
++        vfu_log(vfu_ctx, LOG_INFO, "DMA message layout: %s",
++                fakegpu_dma_layout_setting == VFU_FAKEGPU_DMA_LAYOUT_QEMU10 ?
++                "qemu10" : "spec");
++    }
++    return fakegpu_dma_layout_setting;
++}
++
++static int
++dma_msg_interleaved(vfu_ctx_t *vfu_ctx, uint16_t msg_id,
++                    enum vfio_user_command cmd, void *send_data,
++                    size_t send_len, void *recv_data, size_t recv_len,
++                    size_t *got_len)
++{
++    int fd = vfu_get_poll_fd(vfu_ctx);
++    int waited_ms = 0;
++    int result;
++
++    *got_len = 0;
++    if (fd < 0) {
++        return ERROR_INT(ENOTCONN);
++    }
++    if (fakegpu_dma_in_flight) {
++        vfu_log(vfu_ctx, LOG_ERR, "FAKEGPU: nested message DMA (cmd %d) refused: "
++                "a client request handled while waiting for a DMA reply tried "
++                "to start another DMA over the socket", cmd);
++        return ERROR_INT(EDEADLK);
++    }
++    if (tran_sock_send(fd, msg_id, false, cmd, send_data, send_len) < 0) {
++        return -1;
++    }
++    fakegpu_dma_in_flight = true;
++
++    for (;;) {
++        vfu_msg_t *msg = NULL;
++        int ret = get_request_header(vfu_ctx, &msg);
++
++        if (ret < 0) {
++            if (errno == EAGAIN || errno == EWOULDBLOCK) {
++                struct pollfd pfd = { .fd = fd, .events = POLLIN };
++                if (waited_ms >= FAKEGPU_DMA_REPLY_TIMEOUT_MS) {
++                    vfu_log(vfu_ctx, LOG_ERR, "FAKEGPU: no reply to DMA "
++                            "msg_id=%u cmd=%d after %d ms", msg_id, cmd,
++                            waited_ms);
++                    result = ERROR_INT(ETIMEDOUT);
++                    goto out;
++                }
++                if (poll(&pfd, 1, 100) == 0) {
++                    waited_ms += 100;
++                }
++                continue;
++            }
++            result = -1;
++            goto out;
++        }
++
++        if ((msg->hdr.flags & VFIO_USER_F_TYPE_MASK) == VFIO_USER_F_TYPE_REPLY) {
++            size_t body = msg->hdr.msg_size - sizeof(msg->hdr);
++            int err = 0;
++
++            if (msg->hdr.msg_id != msg_id || msg->hdr.cmd != cmd) {
++                vfu_log(vfu_ctx, LOG_ERR, "FAKEGPU: unexpected reply id=%u "
++                        "cmd=%u (waiting for id=%u cmd=%u)", msg->hdr.msg_id,
++                        msg->hdr.cmd, msg_id, cmd);
++                err = EINVAL;
++            }
++            if (body > 0) {
++                char *tmp = malloc(body);
++                ssize_t got;
++                if (tmp == NULL) {
++                    free_msg(vfu_ctx, msg);
++                    result = ERROR_INT(ENOMEM);
++                    goto out;
++                }
++                got = recv(fd, tmp, body, MSG_WAITALL);
++                if (got != (ssize_t)body) {
++                    free(tmp);
++                    free_msg(vfu_ctx, msg);
++                    result = ERROR_INT(got == 0 ? ENOMSG : ECONNRESET);
++                    goto out;
++                }
++                if (recv_data != NULL) {
++                    memcpy(recv_data, tmp, MIN(body, recv_len));
++                }
++                *got_len = MIN(body, recv_len);
++                free(tmp);
++            }
++            if (err == 0 && (msg->hdr.flags & VFIO_USER_F_ERROR)) {
++                err = msg->hdr.error_no ? (int)msg->hdr.error_no : EIO;
++            }
++            free_msg(vfu_ctx, msg);
++            result = err ? ERROR_INT(err) : 0;
++            goto out;
++        }
++
++        /* A client request: same steps as get_request() + vfu_run_ctx(). */
++        if (!is_valid_header(vfu_ctx, msg)) {
++            ret = ERROR_INT(EINVAL);
++            goto reply_err;
++        }
++        msg->in.iov.iov_len = msg->hdr.msg_size - sizeof(msg->hdr);
++        if (msg->in.iov.iov_len > 0) {
++            ret = vfu_ctx->tran->recv_body(vfu_ctx, msg);
++            if (ret < 0) {
++                goto reply_err;
++            }
++        }
++        if (!should_exec_command(vfu_ctx, msg->hdr.cmd)) {
++            ret = ERROR_INT(EINVAL);
++            goto reply_err;
++        }
++        fakegpu_call_hook(vfu_ctx, msg);
++        (void)handle_request(vfu_ctx, msg);
++        free_msg(vfu_ctx, msg);
++        waited_ms = 0;
++        continue;
++
++reply_err:
++        ret = do_reply(vfu_ctx, msg, errno);
++        free_msg(vfu_ctx, msg);
++        if (ret != 0) {
++            result = -1;
++            goto out;
++        }
++    }
++
++out:
++    fakegpu_dma_in_flight = false;
++    return result;
++}
++
+ static int
+ vfu_dma_transfer(vfu_ctx_t *vfu_ctx, enum vfio_user_command cmd,
+                  int flags, dma_sg_t *sg, void *data)
+ {
+-    struct vfio_user_dma_region_access *dma_reply;
+-    struct vfio_user_dma_region_access *dma_req;
+-    struct vfio_user_dma_region_access dma;
+     static int msg_id = 1;
+     size_t remaining;
+     size_t count;
+     size_t rlen;
+-    void *rbuf;
++    size_t chunk;
++    size_t hdr_len;
++    bool qemu10 = fakegpu_dma_layout(vfu_ctx) == VFU_FAKEGPU_DMA_LAYOUT_QEMU10;
++    char *rbuf;
+ 
+     assert(cmd == VFIO_USER_DMA_READ || cmd == VFIO_USER_DMA_WRITE);
+     assert(vfu_ctx != NULL);
+@@ -2475,11 +2657,14 @@ vfu_dma_transfer(vfu_ctx_t *vfu_ctx, enum vfio_user_command cmd,
+         assert(sg->region->access_mode == REGION_ACCESS_MODE_MSG);
+     }
+ 
+-    rlen = sizeof(struct vfio_user_dma_region_access) +
+-           MIN(sg->length, vfu_ctx->client_max_data_xfer_size);
+-
++    /* qemu10: addr(8) count(4) [data] pad(4); spec: addr(8) count(8) [data] */
++    hdr_len = qemu10 ? 12 : 16;
++    chunk = MIN(sg->length, vfu_ctx->client_max_data_xfer_size);
++    if (cmd == VFIO_USER_DMA_READ) {
++        chunk = MIN(chunk, FAKEGPU_DMA_READ_CHUNK);
++    }
++    rlen = 16 + chunk + 4;
+     rbuf = calloc(1, rlen);
+-
+     if (rbuf == NULL) {
+         return -1;
+     }
+@@ -2487,31 +2672,49 @@ vfu_dma_transfer(vfu_ctx_t *vfu_ctx, enum vfio_user_command cmd,
+     remaining = sg->length;
+     count = 0;
+ 
+-    if (cmd == VFIO_USER_DMA_READ) {
+-        dma_req = &dma;
+-        dma_reply = rbuf;
+-    } else {
+-        dma_req = rbuf;
+-        dma_reply = &dma;
+-    }
+-
+     while (remaining > 0) {
+         int ret;
+-
+-        dma_req->addr = (uintptr_t)sg->dma_addr + sg->offset + count;
+-        dma_req->count = MIN(remaining, vfu_ctx->client_max_data_xfer_size);
++        size_t got = 0;
++        uint64_t req_addr = (uintptr_t)sg->dma_addr + sg->offset + count;
++        uint64_t req_count = MIN(remaining, chunk);
++        uint64_t raddr = 0, rcount = 0;
+ 
+         if (cmd == VFIO_USER_DMA_WRITE) {
+-            memcpy(rbuf + sizeof(*dma_req), data + count, dma_req->count);
+-
+-            ret = vfu_ctx->tran->send_msg(vfu_ctx, msg_id++,
+-                                          VFIO_USER_DMA_WRITE, rbuf,
+-                                          dma_req->count + sizeof(*dma_req), NULL,
+-                                          dma_reply, sizeof(*dma_reply));
++            size_t len = hdr_len + req_count + (qemu10 ? 4 : 0);
++            memcpy(rbuf, &req_addr, 8);
++            memcpy(rbuf + 8, &req_count, qemu10 ? 4 : 8);
++            memcpy(rbuf + hdr_len, data + count, req_count);
++            if (qemu10) {
++                memset(rbuf + hdr_len + req_count, 0, 4);
++            }
++            ret = dma_msg_interleaved(vfu_ctx, msg_id++, VFIO_USER_DMA_WRITE,
++                                      rbuf, len, rbuf, 16, &got);
++            /* QEMU < 11.1 replies with the header only. */
++            if (ret == 0 && got >= 16) {
++                memcpy(&raddr, rbuf, 8);
++                memcpy(&rcount, rbuf + 8, 8);
++            } else if (ret == 0 && got >= 12) {
++                memcpy(&raddr, rbuf, 8);
++                memcpy(&rcount, rbuf + 8, 4);
++            } else {
++                raddr = req_addr;
++                rcount = req_count;
++            }
+         } else {
+-            ret = vfu_ctx->tran->send_msg(vfu_ctx, msg_id++, VFIO_USER_DMA_READ,
+-                                          dma_req, sizeof(*dma_req), NULL, rbuf,
+-                                          dma_req->count + sizeof(*dma_reply));
++            struct vfio_user_dma_region_access dma = {
++                .addr = req_addr, .count = req_count
++            };
++            ret = dma_msg_interleaved(vfu_ctx, msg_id++, VFIO_USER_DMA_READ,
++                                      &dma, sizeof(dma), rbuf,
++                                      hdr_len + req_count + (qemu10 ? 4 : 0),
++                                      &got);
++            if (ret == 0) {
++                memcpy(&raddr, rbuf, 8);
++                memcpy(&rcount, rbuf + 8, qemu10 ? 4 : 8);
++                if (got < hdr_len + req_count) {
++                    rcount = 0;
++                }
++            }
+         }
+ 
+         if (ret < 0) {
+@@ -2526,25 +2729,22 @@ vfu_dma_transfer(vfu_ctx_t *vfu_ctx, enum vfio_user_command cmd,
+             return ERROR_INT(ret);
+         }
+ 
+-        if (dma_reply->addr != dma_req->addr ||
+-            dma_reply->count != dma_req->count) {
+-            /* TODO shouldn't we use %#llx for both and also use the range format? */
+-            vfu_log(vfu_ctx, LOG_ERR, "bad reply to DMA transfer: "
++        if (raddr != req_addr || rcount != req_count) {
++            vfu_log(vfu_ctx, LOG_ERR, "bad reply to DMA transfer (%s layout): "
+                     "request:%#llx,%llu reply:%#llx,%llu",
+-                    (ull_t)dma_req->addr,
+-                    (ull_t)dma_req->count,
+-                    (ull_t)dma_reply->addr,
+-                    (ull_t)dma_reply->count);
++                    qemu10 ? "qemu10" : "spec",
++                    (ull_t)req_addr, (ull_t)req_count,
++                    (ull_t)raddr, (ull_t)rcount);
+             free(rbuf);
+             return ERROR_INT(EINVAL);
+         }
+ 
+         if (cmd == VFIO_USER_DMA_READ) {
+-            memcpy(data + count, rbuf + sizeof(*dma_reply), dma_req->count);
++            memcpy(data + count, rbuf + hdr_len, req_count);
+         }
+ 
+-        count += dma_req->count;
+-        remaining -= dma_req->count;
++        count += req_count;
++        remaining -= req_count;
+     }
+ 
+     free(rbuf);
+diff --git a/lib/private.h b/lib/private.h
+index ea93bea..6fec58a 100644
+--- a/lib/private.h
++++ b/lib/private.h
+@@ -154,6 +154,8 @@ enum cb_type {
+ 
+ struct vfu_ctx {
+     void                    *pvt;
++    /* FAKEGPU PATCH: observe every client request (see vfu_fakegpu_set_msg_hook) */
++    vfu_fakegpu_msg_hook_t  *fakegpu_msg_hook;
+     struct dma_controller   *dma;
+     int                     log_level;
+     vfu_log_fn_t            *log;
+diff --git a/lib/tran.c b/lib/tran.c
+index 46f5874..a53e793 100644
+--- a/lib/tran.c
++++ b/lib/tran.c
+@@ -212,6 +212,11 @@ recv_version(vfu_ctx_t *vfu_ctx, uint16_t *msg_idp,
+ 
+     cversion = msg.in.iov.iov_base;
+ 
++    if (vfu_ctx->fakegpu_msg_hook != NULL) {
++        vfu_ctx->fakegpu_msg_hook(vfu_ctx, msg.hdr.cmd, msg.in.iov.iov_base,
++                                  msg.in.iov.iov_len, msg.in.nr_fds);
++    }
++
+     if (cversion->major != LIB_VFIO_USER_MAJOR) {
+         vfu_log(vfu_ctx, LOG_ERR, "unsupported client major %hu (must be %u)",
+                 cversion->major, LIB_VFIO_USER_MAJOR);

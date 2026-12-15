@@ -1,0 +1,5 @@
+# GEM tests whose working set is sized from the 4 GiB GTT (they skip below
+# ~4.5 GiB of free RAM); run as their own VM with 6 GiB.
+gem_linear_blits@basic mem=6144
+gem_linear_blits@normal mem=6144
+gem_tiled_blits@basic mem=6144
