@@ -22,6 +22,9 @@ type S =
     | CallLabel of string
     | CallAddr of int64
     | LeaLabel of Reg * string
+    /// Direct `call rel32` to module function #id; the displacement is filled
+    /// in by the module linker (Compiler.compileModule) once layout is known.
+    | CallFunc of int
 
 /// Helper: sequence statements, dropping Nil
 let rec seqList (stmts: S list) : S =
@@ -86,6 +89,7 @@ type CInstr =
     | CCallLabel of int
     | CCallAddr of int64
     | CLeaLabel of Reg * int
+    | CCallFunc of int
 
 type CTerm =
     | CJmp of int
@@ -183,6 +187,10 @@ let rec private lowerStmt (ctx: LowerCtx) (stmt: S) (cur: int) : int =
         | LeaLabel(reg, label) ->
             let blockIdx = resolveLabel ctx label
             appendInstr ctx c (CLeaLabel(reg, blockIdx))
+            running <- false
+
+        | CallFunc funcId ->
+            appendInstr ctx c (CCallFunc funcId)
             running <- false
 
         | Ret ->
@@ -376,6 +384,149 @@ let private runBranchFolding (func: CFunc) =
         keepGoing <- branchFolding func
         iterations <- iterations + 1
 
+/// P0: Peephole over RAX-scratch copies (x64 only).
+/// CodeGen moves every value through RAX, producing `mov rax,X; mov Y,rax`
+/// pairs. Within a basic block:
+///   * `mov D,rax; mov rax,D`  → drop the second (RAX already equals D)
+///   * `<rax := src>; mov D,rax` (or `mov [b+d],rax`) where RAX is dead
+///     afterwards → a single move from src to D.
+/// RAX is only considered dead if a later instruction in the same block
+/// overwrites it before anything could read it; any instruction we don't
+/// decode (and the block end: terminators test/return RAX) counts as a read.
+/// Only exact single-instruction byte arrays of known shapes are rewritten.
+type private PInsn =
+    | PRR of dst: int * src: int                   // mov r64, r64
+    | PImm of dst: int * imm: byte[]               // movabs r64, imm64 (8 bytes)
+    | PLd of dst: int * baseR: int * disp: byte[]  // mov r64, [base+disp32]
+    | PSt of baseR: int * disp: byte[] * src: int  // mov [base+disp32], r64
+    | PXorRax                                      // xor rax, rax
+    | POther
+
+let private decodeP (b: byte[]) : PInsn =
+    let isRexW (x: byte) = x &&& 0xF8uy = 0x48uy
+    let rexR (x: byte) = if x &&& 4uy <> 0uy then 8 else 0
+    let rexB (x: byte) = if x &&& 1uy <> 0uy then 8 else 0
+    match b.Length with
+    | 3 when isRexW b.[0] && b.[0] &&& 2uy = 0uy && b.[1] = 0x89uy && b.[2] >= 0xC0uy ->
+        PRR((int b.[2] &&& 7) + rexB b.[0], ((int b.[2] >>> 3) &&& 7) + rexR b.[0])
+    | 3 when b.[0] = 0x48uy && b.[1] = 0x31uy && b.[2] = 0xC0uy -> PXorRax
+    | 10 when (b.[0] = 0x48uy || b.[0] = 0x49uy) && b.[1] >= 0xB8uy && b.[1] <= 0xBFuy ->
+        PImm((int b.[1] - 0xB8) + rexB b.[0], b.[2..9])
+    | 7 when isRexW b.[0] && b.[0] &&& 2uy = 0uy && (b.[1] = 0x8Buy || b.[1] = 0x89uy)
+             && b.[2] &&& 0xC0uy = 0x80uy && b.[2] &&& 7uy <> 4uy ->
+        let reg = ((int b.[2] >>> 3) &&& 7) + rexR b.[0]
+        let baseR = (int b.[2] &&& 7) + rexB b.[0]
+        if b.[1] = 0x8Buy then PLd(reg, baseR, b.[3..6]) else PSt(baseR, b.[3..6], reg)
+    | _ -> POther
+
+let private encRR (dst: int) (src: int) : byte[] =
+    [| rex 1 (src >>> 3) 0 (dst >>> 3); 0x89uy; modrm 0b11 (src &&& 7) (dst &&& 7) |]
+let private encImm (dst: int) (imm: byte[]) : byte[] =
+    Array.append [| rex 1 0 0 (dst >>> 3); byte (0xB8 + (dst &&& 7)) |] imm
+let private encMem (opc: byte) (reg: int) (baseR: int) (disp: byte[]) : byte[] =
+    Array.append [| rex 1 (reg >>> 3) 0 (baseR >>> 3); opc; modrm 0b10 (reg &&& 7) (baseR &&& 7) |] disp
+
+let private peepholeBlock (insns: ResizeArray<CInstr>) : bool =
+    let dec i = match insns.[i] with CRaw b -> decodeP b | _ -> POther
+    // Is RAX overwritten (before any possible read) after index i?
+    let raxDeadAfter (i: int) =
+        let mutable j = i + 1
+        let mutable result = None
+        while result.IsNone do
+            if j >= insns.Count then result <- Some false
+            else
+                match dec j with
+                | PRR(0, s) when s <> 0 -> result <- Some true
+                | PImm(0, _) -> result <- Some true
+                | PLd(0, b, _) when b <> 0 -> result <- Some true
+                | PXorRax -> result <- Some true
+                | PRR(d, s) when d <> 0 && s <> 0 -> j <- j + 1
+                | PImm(d, _) when d <> 0 -> j <- j + 1
+                | PLd(d, b, _) when d <> 0 && b <> 0 -> j <- j + 1
+                | PSt(b, _, s) when b <> 0 && s <> 0 -> j <- j + 1
+                | _ -> result <- Some false
+            ()
+        result.Value
+    let mutable changed = false
+    let mutable i = 0
+    while i + 1 < insns.Count do
+        let a = dec i
+        let b = dec (i + 1)
+        let replacement =
+            match a, b with
+            // mov D,rax ; mov rax,D  → second is a no-op
+            | PRR(d, 0), PRR(0, d2) when d = d2 && d <> 0 -> Some [insns.[i]]
+            // rax := S ; mov S,rax  → second is a no-op
+            | PRR(0, s), PRR(d, 0) when d = s -> Some [insns.[i]]
+            | PRR(0, s), PRR(d, 0) when s <> 0 && d <> 0 && raxDeadAfter (i + 1) -> Some [CRaw(encRR d s)]
+            | PRR(0, s), PSt(bs, disp, 0) when s <> 0 && bs <> 0 && raxDeadAfter (i + 1) ->
+                Some [CRaw(encMem 0x89uy s bs disp)]
+            // Stack slots only (base RBP), never MMIO:
+            // mov [rbp+d],R ; mov R,[rbp+d]  → drop the reload (R still holds the value)
+            | PSt(bs, disp, r), PLd(r2, bs2, disp2) when bs = 5 && r = r2 && bs = bs2 && disp = disp2 ->
+                Some [insns.[i]]
+            // mov [b+d],R ; mov R2,[b+d]  → mov R2,R  (same value, no memory read)
+            | PSt(bs, disp, r), PLd(r2, bs2, disp2) when bs = 5 && bs = bs2 && disp = disp2 && r <> r2 ->
+                Some [insns.[i]; CRaw(encRR r2 r)]
+            // rax := S ; mov rax,[rax+d]  → mov rax,[S+d]  (RAX overwritten anyway)
+            | PRR(0, s), PLd(0, 0, disp) when s <> 0 && (s &&& 7) <> 4 ->
+                Some [CRaw(encMem 0x8Buy 0 s disp)]
+            // mov D,rax ; mov X,rax ; ... ; mov D,rax  → last one is redundant
+            | PRR(d, 0), PRR(d2, 0) when d <> 0 && d2 <> 0 && d <> d2 && i + 2 < insns.Count
+                                        && dec (i + 2) = PRR(d, 0) ->
+                Some [insns.[i]; insns.[i + 1]; ]
+                |> Option.map (fun keep -> insns.RemoveAt(i + 2); keep)
+            | PImm(0, imm), PRR(d, 0) when d <> 0 && raxDeadAfter (i + 1) -> Some [CRaw(encImm d imm)]
+            | PLd(0, bs, disp), PRR(d, 0) when bs <> 0 && d <> 0 && raxDeadAfter (i + 1) ->
+                Some [CRaw(encMem 0x8Buy d bs disp)]
+            | _ -> None
+        match replacement with
+        | Some rs ->
+            insns.RemoveRange(i, 2)
+            insns.InsertRange(i, rs)
+            changed <- true
+            // Re-examine the previous pair: the rewrite may enable another.
+            if i > 0 then i <- i - 1
+        | None -> i <- i + 1
+    changed
+
+/// FSC_NO_PEEPHOLE=1 disables the pass (for A/B checks).
+let peepholeEnabled = System.Environment.GetEnvironmentVariable("FSC_NO_PEEPHOLE") <> "1"
+
+/// Drop reg-reg moves whose destination already holds the source's value.
+/// Tracks which registers are known copies of each other within the block;
+/// any instruction that is not a decoded move forgets everything.
+let private dropRedundantMoves (insns: ResizeArray<CInstr>) : bool =
+    // cls.[r] = id of the value register r currently holds (unique ids)
+    let cls = Array.init 16 id
+    let mutable next = 16
+    let fresh (r: int) = cls.[r] <- next; next <- next + 1
+    let resetAll () = for r in 0 .. 15 do fresh r
+    let mutable changed = false
+    let mutable i = 0
+    while i < insns.Count do
+        let d = match insns.[i] with CRaw b -> decodeP b | _ -> POther
+        match d with
+        | PRR(dst, src) when cls.[dst] = cls.[src] ->
+            insns.RemoveAt i
+            changed <- true
+        | PRR(dst, src) -> cls.[dst] <- cls.[src]; i <- i + 1
+        | PImm(dst, _) -> fresh dst; i <- i + 1
+        | PLd(dst, _, _) -> fresh dst; i <- i + 1
+        | PSt _ -> i <- i + 1
+        | PXorRax -> fresh 0; i <- i + 1
+        | POther -> resetAll (); i <- i + 1
+    changed
+
+let private peephole (func: CFunc) =
+    if arch64 then
+        for block in func.Blocks do
+            let mutable again = true
+            while again do
+                let a = dropRedundantMoves block.Insns
+                let b = peepholeBlock block.Insns
+                again <- a || b
+
 /// P2: Block placement and fall-through formation
 type private BlockOrder = {
     Order: int[]
@@ -452,6 +603,7 @@ let private jumpRelaxation (backend: IBackend) (func: CFunc) (ordering: BlockOrd
                        | CCallLabel _ -> 5
                        | CCallAddr _ -> if arch64 then 12 else 7    // mov+call imm64 vs imm32
                        | CLeaLabel _ -> if arch64 then 7 else 6     // REX dropped on x86
+                       | CCallFunc _ -> 5
         instrSize.[idx] <- sz
 
     let mutable changed = true
@@ -554,7 +706,8 @@ type AddrPatch = {
 /// disp32 fields that were patched function-relative but must be converted to
 /// ABSOLUTE virtual addresses by the image builder (x86 only — no RIP-relative
 /// addressing). The builder adds (VA of the byte after the field) to each.
-let emitFull (backend: IBackend) (func: CFunc) : byte[] * AddrPatch list * Map<string, int> * int list =
+let emitFull (backend: IBackend) (func: CFunc) : byte[] * AddrPatch list * Map<string, int> * int list * (int * int) list =
+    if peepholeEnabled then peephole func
     runBranchFolding func
     let ordering = blockPlacement func
     let (primarySizes, secondarySizes) = jumpRelaxation backend func ordering
@@ -565,6 +718,8 @@ let emitFull (backend: IBackend) (func: CFunc) : byte[] * AddrPatch list * Map<s
     let callPatches = ResizeArray<CallPatch>()
     let addrPatches = ResizeArray<AddrCallPatch>()
     let leaAbsPositions = ResizeArray<int>()
+    // (offset of rel32 field, target funcId) for CallFunc, resolved by the linker
+    let funcCallPatches = ResizeArray<int * int>()
 
     for i = 0 to ordering.Order.Length - 1 do
         let idx = ordering.Order.[i]
@@ -576,6 +731,10 @@ let emitFull (backend: IBackend) (func: CFunc) : byte[] * AddrPatch list * Map<s
             | CRaw bytes -> code.AddRange(bytes)
             | CCallSym name ->
                 code.AddRange(X64.nop())
+            | CCallFunc funcId ->
+                code.Add(0xE8uy)
+                funcCallPatches.Add((code.Count, funcId))
+                code.AddRange([| 0uy; 0uy; 0uy; 0uy |])
             | CCallLabel blockIdx ->
                 code.Add(0xE8uy)
                 let patchPos = code.Count
@@ -690,10 +849,11 @@ let emitFull (backend: IBackend) (func: CFunc) : byte[] * AddrPatch list * Map<s
     let labelOffsets =
         func.LabelMap
         |> Map.map (fun _ blockIdx -> blockOffsets.[blockIdx])
-    (code.ToArray(), resultPatches, labelOffsets, List.ofSeq leaAbsPositions)
+    (code.ToArray(), resultPatches, labelOffsets, List.ofSeq leaAbsPositions, List.ofSeq funcCallPatches)
 
 let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch list * Map<string, int> =
-    let (code, patches, labels, _) = emitFull backend func
+    let (code, patches, labels, _, calls) = emitFull backend func
+    if not calls.IsEmpty then failwith "CallFunc requires compileWithFuncCalls (module linking)"
     (code, patches, labels)
 
 let emit (backend: IBackend) (func: CFunc) : byte[] =
@@ -721,5 +881,13 @@ let compile (backend: IBackend) (funcName: string) (body: S) : byte[] =
 /// absolute VA by the image builder — x86 only, empty on x64).
 let compileFullInfo (backend: IBackend) (funcName: string) (body: S) : byte[] * int list =
     let cfg = lowerToCfg funcName Map.empty body
-    let (code, _, _, leaAbs) = emitFull backend cfg
+    let (code, _, _, leaAbs, calls) = emitFull backend cfg
+    if not calls.IsEmpty then failwith "CallFunc requires compileWithFuncCalls (module linking)"
     (code, leaAbs)
+
+/// Compile a module function. Also returns the direct-call relocations:
+/// (offset of the rel32 field in the returned code, target function id).
+let compileWithFuncCalls (backend: IBackend) (funcName: string) (body: S) : byte[] * (int * int) list =
+    let cfg = lowerToCfg funcName Map.empty body
+    let (code, _, _, _, calls) = emitFull backend cfg
+    (code, calls)

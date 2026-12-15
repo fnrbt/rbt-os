@@ -134,9 +134,13 @@ let constructSSA (cfg: CfgGraph) (domInfo: DomInfo) : Map<BlockId, SSABlock> =
     let phiPlacement = placePhis defs domInfo
 
     let mutable counter = 0
+    // SSA names use their own separator ('), which no later name generator
+    // produces: CpsEmit/Linearize temporaries are "$<prefix>_<n>" with their
+    // own counters, so "$op_19" for a user `op` used to collide with the
+    // comparison temp "$op_19" (V's NVMe WRITE-became-READ bug).
     let freshName (v: string) =
         counter <- counter + 1
-        sprintf "$%s_%d" v counter
+        sprintf "$%s'%d" v counter
 
     let mutable stacks : Map<string, string list> = Map.empty
 

@@ -26,10 +26,19 @@ module ObjKind =
 // bits [40:55] = type ID (index into type descriptor table)
 // bits [56:63] = reserved
 
+/// Slot-count value meaning "too big for 16 bits": the real size then comes
+/// from the object's word at +8 (array length / string byte length).
+[<Literal>]
+let SlotCountEscape = 0xFFFF
+
+/// Bytes placed right after the UD2 that traps an allocation larger than the
+/// semispace: ASCII "GCTOOBIG" (u64 little-endian 0x4749424F4F544347 at RIP+2).
+let GcTooBigMarker : byte[] = "GCTOOBIG"B
+
 let encodeHeader (kind: int) (tag: int) (slotCount: int) (typeId: int) : int64 =
     (int64 kind &&& 0xFFL) |||
     ((int64 tag &&& 0xFFL) <<< 8) |||
-    ((int64 slotCount &&& 0xFFFFL) <<< 16) |||
+    ((int64 (if slotCount >= SlotCountEscape || slotCount < 0 then SlotCountEscape else slotCount)) <<< 16) |||
     ((int64 typeId &&& 0xFFFFL) <<< 40)
 
 let headerKind (h: int64) : int = int (h &&& 0xFFL)

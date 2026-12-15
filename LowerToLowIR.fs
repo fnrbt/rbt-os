@@ -173,64 +173,93 @@ let rec private preBindInitVars (st: LowerState) (e: L.LExpr) =
 
 /// Lower prefix bindings in the loop init region, then at the trailing AppCont,
 /// initialize loop param VRegs and splice in the loop body (Label + lowered kCbody).
-let rec private lowerLoopInit (st: LowerState) (paramVregs: Low.VReg list) (loopBody: Low.Expr) (e: L.LExpr) : Low.Expr =
-    match e with
-    | L.LAppCont(_, initArgs) ->
-        let argAtoms = initArgs |> List.map (atomOf st)
-        let rec wrap vs atoms inner =
-            match vs, atoms with
-            | [], [] -> inner
-            | v :: vrest, a :: arest -> Low.LetAtom(v, a, wrap vrest arest inner)
-            | _ -> failwith "Mismatched"
-        wrap paramVregs argAtoms loopBody
-    | L.LLetVal(var, value, body) ->
-        let r = st.BindOrReuse(var)
-        Low.LetAtom(r, atomOf st value, lowerLoopInit st paramVregs loopBody body)
-    | L.LLetPrim(var, op, args, body) ->
-        let r = st.BindOrReuse(var)
-        Low.LetPrim(r, op, atomsOf st args, lowerLoopInit st paramVregs loopBody body)
-    | L.LLetDup(v1, v2, src, body) ->
-        let srcAtom = atomOf st src
-        let r1 = st.BindOrReuse(v1)
-        let r2 = st.BindOrReuse(v2)
-        Low.LetAtom(r1, srcAtom,
-            Low.LetAtom(r2, Low.Vreg r1, lowerLoopInit st paramVregs loopBody body))
-    | L.LDrop(_, body) ->
-        lowerLoopInit st paramVregs loopBody body
-    | L.LLetNewArray(var, ty, elems, body) ->
-        let lelems = atomsOf st elems
-        let r = st.BindOrReuse(var)
-        Low.LetNewArray(r, ty, lelems, lowerLoopInit st paramVregs loopBody body)
-    | L.LLetAlloc(var, typeName, tag, fields, body) ->
-        let lfields = atomsOf st fields
-        let r = st.BindOrReuse(var)
-        Low.LetAlloc(r, typeName, tag, lfields, lowerLoopInit st paramVregs loopBody body)
-    | L.LLetCall(var, target, funcName, typeArgs, retTy, args, body) ->
-        let r = st.BindOrReuse(var)
-        Low.LetCall(r, optAtomOf st target, funcName, typeArgs, retTy, atomsOf st args,
-                    lowerLoopInit st paramVregs loopBody body)
-    | L.LLetClosureCall(var, closure, args, retTy, body) ->
-        let r = st.BindOrReuse(var)
-        Low.LetClosureCall(r, atomOf st closure, atomsOf st args, retTy,
-                          lowerLoopInit st paramVregs loopBody body)
-    | L.LLetBuiltin(var, builtinName, args, retTy, body) ->
-        let r = st.BindOrReuse(var)
-        Low.LetBuiltin(r, builtinName, atomsOf st args, retTy,
-                      lowerLoopInit st paramVregs loopBody body)
-    | L.LLetField(var, obj, idx, body) ->
-        let r = st.BindOrReuse(var)
-        Low.LetField(r, atomOf st obj, idx, lowerLoopInit st paramVregs loopBody body)
-    | L.LLetTag(var, obj, body) ->
-        let r = st.BindOrReuse(var)
-        Low.LetTag(r, atomOf st obj, lowerLoopInit st paramVregs loopBody body)
-    | L.LLetNewObj(var, ty, args, body) ->
-        let r = st.BindOrReuse(var)
-        Low.LetNewObj(r, ty, atomsOf st args, lowerLoopInit st paramVregs loopBody body)
-    | L.LLetMakeClosure(var, funcName, env, body) ->
-        let r = st.BindOrReuse(var)
-        Low.LetMakeClosure(r, funcName, atomsOf st env,
-                          lowerLoopInit st paramVregs loopBody body)
-    | _ -> failwithf "Unexpected node in loop init: %A" e
+/// Lower a loop's straight-line init chain ending in the AppCont that enters
+/// the loop. Iterative: the chain can be thousands of bindings long (e.g. a
+/// module-init function), which overflowed the stack when done recursively.
+let private lowerLoopInit (st: LowerState) (paramVregs: Low.VReg list) (loopBody: Low.Expr) (e: L.LExpr) : Low.Expr =
+    let frames = System.Collections.Generic.Stack<Low.Expr -> Low.Expr>()
+    let mutable cur = e
+    let mutable result = None
+    while result.IsNone do
+        match cur with
+        | L.LAppCont(_, initArgs) ->
+            let argAtoms = initArgs |> List.map (atomOf st)
+            let rec wrap vs atoms inner =
+                match vs, atoms with
+                | [], [] -> inner
+                | v :: vrest, a :: arest -> Low.LetAtom(v, a, wrap vrest arest inner)
+                | _ -> failwith "Mismatched"
+            result <- Some(wrap paramVregs argAtoms loopBody)
+        | L.LLetVal(var, value, body) ->
+            let r = st.BindOrReuse(var)
+            let a = atomOf st value
+            frames.Push(fun k -> Low.LetAtom(r, a, k))
+            cur <- body
+        | L.LLetPrim(var, op, args, body) ->
+            let r = st.BindOrReuse(var)
+            let a = atomsOf st args
+            frames.Push(fun k -> Low.LetPrim(r, op, a, k))
+            cur <- body
+        | L.LLetDup(v1, v2, src, body) ->
+            let srcAtom = atomOf st src
+            let r1 = st.BindOrReuse(v1)
+            let r2 = st.BindOrReuse(v2)
+            frames.Push(fun k -> Low.LetAtom(r1, srcAtom, Low.LetAtom(r2, Low.Vreg r1, k)))
+            cur <- body
+        | L.LDrop(_, body) ->
+            cur <- body
+        | L.LLetNewArray(var, ty, elems, body) ->
+            let lelems = atomsOf st elems
+            let r = st.BindOrReuse(var)
+            frames.Push(fun k -> Low.LetNewArray(r, ty, lelems, k))
+            cur <- body
+        | L.LLetAlloc(var, typeName, tag, fields, body) ->
+            let lfields = atomsOf st fields
+            let r = st.BindOrReuse(var)
+            frames.Push(fun k -> Low.LetAlloc(r, typeName, tag, lfields, k))
+            cur <- body
+        | L.LLetCall(var, target, funcName, typeArgs, retTy, args, body) ->
+            let r = st.BindOrReuse(var)
+            let t = optAtomOf st target
+            let a = atomsOf st args
+            frames.Push(fun k -> Low.LetCall(r, t, funcName, typeArgs, retTy, a, k))
+            cur <- body
+        | L.LLetClosureCall(var, closure, args, retTy, body) ->
+            let r = st.BindOrReuse(var)
+            let c = atomOf st closure
+            let a = atomsOf st args
+            frames.Push(fun k -> Low.LetClosureCall(r, c, a, retTy, k))
+            cur <- body
+        | L.LLetBuiltin(var, builtinName, args, retTy, body) ->
+            let r = st.BindOrReuse(var)
+            let a = atomsOf st args
+            frames.Push(fun k -> Low.LetBuiltin(r, builtinName, a, retTy, k))
+            cur <- body
+        | L.LLetField(var, obj, idx, body) ->
+            let r = st.BindOrReuse(var)
+            let o = atomOf st obj
+            frames.Push(fun k -> Low.LetField(r, o, idx, k))
+            cur <- body
+        | L.LLetTag(var, obj, body) ->
+            let r = st.BindOrReuse(var)
+            let o = atomOf st obj
+            frames.Push(fun k -> Low.LetTag(r, o, k))
+            cur <- body
+        | L.LLetNewObj(var, ty, args, body) ->
+            let r = st.BindOrReuse(var)
+            let a = atomsOf st args
+            frames.Push(fun k -> Low.LetNewObj(r, ty, a, k))
+            cur <- body
+        | L.LLetMakeClosure(var, funcName, env, body) ->
+            let r = st.BindOrReuse(var)
+            let a = atomsOf st env
+            frames.Push(fun k -> Low.LetMakeClosure(r, funcName, a, k))
+            cur <- body
+        | _ -> failwithf "Unexpected node in loop init: %A" cur
+    let mutable r = result.Value
+    while frames.Count > 0 do
+        r <- frames.Pop() r
+    r
 
 /// Bind continuation parameters from arguments, return the lowered continuation body
 let private bindParamsAndLower (st: LowerState) (go: L.LExpr -> Low.Expr) (parms: string list) (args: L.LValue list) (body: L.LExpr) : Low.Expr =

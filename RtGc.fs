@@ -27,6 +27,46 @@ type FuncGcInfo = {
 }
 
 let mutable funcGcInfoTable : FuncGcInfo[] = [||]
+
+// ============================================================================
+// Native GC table formats (read by the native collector, $rt_cheneyCollect).
+// All fields are 8-byte little-endian ints (x86 reads the low dword).
+//
+// Stack maps, indexed so lookup is O(1) in the safepoint id:
+//   [N x off]               off = byte offset of entry i from the table start
+//   entry: [n][slot0]..[slot n-1]   RBP-relative offsets of pointer slots
+//
+// Per-function GC info, sorted for binary search by return address:
+//   [N x (codeOffset, codeSize, off)]   24-byte records, codeOffset ascending;
+//                                       off = byte offset of the slot list
+//   slot list: [n][slot0]..[slot n-1]   (same shape as a stack-map entry)
+// ============================================================================
+
+let private i64Bytes (acc: System.Collections.Generic.List<byte>) (v: int64) =
+    acc.AddRange(System.BitConverter.GetBytes v)
+
+let serializeStackMaps (maps: StackMapEntry[]) : byte[] =
+    let acc = System.Collections.Generic.List<byte>()
+    let mutable off = maps.Length * 8
+    for sm in maps do
+        i64Bytes acc (int64 off)
+        off <- off + 8 + sm.FrameSlots.Length * 8
+    for sm in maps do
+        i64Bytes acc (int64 sm.FrameSlots.Length)
+        for x in sm.FrameSlots do i64Bytes acc (int64 x)
+    acc.ToArray()
+
+let serializeFuncGcInfo (infos: FuncGcInfo[]) : byte[] =
+    let sorted = infos |> Array.sortBy (fun f -> f.CodeOffset)
+    let acc = System.Collections.Generic.List<byte>()
+    let mutable off = sorted.Length * 24
+    for f in sorted do
+        i64Bytes acc (int64 f.CodeOffset); i64Bytes acc (int64 f.CodeSize); i64Bytes acc (int64 off)
+        off <- off + 8 + f.PointerSlots.Length * 8
+    for f in sorted do
+        i64Bytes acc (int64 f.PointerSlots.Length)
+        for x in f.PointerSlots do i64Bytes acc (int64 x)
+    acc.ToArray()
 let mutable codeBaseAddr : int64 = 0L
 
 // ============================================================================
@@ -52,6 +92,16 @@ let managedCheneyCollect (stackMapId: int64) (rbpVal: int64) : int64 =
     let mutable skipCount = 0
 
     // --- Helper: copy/forward a 64-bit pointer ---
+    // Size by header, following the 0xFFFF slot-count escape (length word)
+    let sizeAt (addr: int64) (header: int64) : int =
+        if headerSlotCount header <> SlotCountEscape then objectSize header
+        else
+            let n = Marshal.ReadInt64(nativeint addr + 8n)
+            let kind = headerKind header
+            if kind = ObjKind.Array then int (8L + (1L + n) * 8L)
+            elif kind = ObjKind.String then int (16L + ((n + 8L) &&& ~~~7L))
+            else objectSize header
+
     let copyOrForward (ptr: int64) : int64 =
         if ptr = 0L then 0L
         // Check if in young from-space
@@ -69,8 +119,8 @@ let managedCheneyCollect (stackMapId: int64) (rbpVal: int64) : int64 =
                     skipCount <- skipCount + 1
                     ptr  // not a valid object, leave pointer unchanged
                 else
-                let size = objectSize header
-                if size <= 0 || size > 65536 then
+                let size = sizeAt ptr header
+                if size <= 0 || int64 size > youngSize then
                     skipCount <- skipCount + 1
                     ptr  // don't copy bad objects
                 elif freePtr + int64 size > youngToBase + youngSize then
@@ -79,10 +129,10 @@ let managedCheneyCollect (stackMapId: int64) (rbpVal: int64) : int64 =
                 else
                 copyCount <- copyCount + 1
                 let newAddr = freePtr
-                // Copy object bytes
-                for i in 0 .. size - 1 do
-                    Marshal.WriteByte(nativeint newAddr + nativeint i,
-                        Marshal.ReadByte(headerAddr + nativeint i))
+                // Copy object bytes (sizes are multiples of 8)
+                for i in 0 .. 8 .. size - 1 do
+                    Marshal.WriteInt64(nativeint newAddr + nativeint i,
+                        Marshal.ReadInt64(headerAddr + nativeint i))
                 freePtr <- freePtr + int64 size
                 // Install forwarding marker (set GC bits = 1 in header)
                 let fwdHeader = header ||| (1L <<< 32)
@@ -140,7 +190,10 @@ let managedCheneyCollect (stackMapId: int64) (rbpVal: int64) : int64 =
     while scanPtr < freePtr do
         let header = Marshal.ReadInt64(nativeint scanPtr)
         let kind = headerKind header
-        let slotCount = headerSlotCount header
+        let slotCount =
+            if headerSlotCount header = SlotCountEscape && headerKind header = ObjKind.Array then
+                int (1L + Marshal.ReadInt64(nativeint scanPtr + 8n))
+            else headerSlotCount header
         let typeId = headerTypeId header
 
         // Get pointer bitmask from type descriptor table
@@ -161,7 +214,7 @@ let managedCheneyCollect (stackMapId: int64) (rbpVal: int64) : int64 =
 
         for i in startSlot .. startSlot + scanCount - 1 do
             // Check bitmask if available, otherwise scan all
-            let shouldScan = bitmask = 0UL || (bitmask &&& (1UL <<< i) <> 0UL)
+            let shouldScan = bitmask = 0UL || i >= 64 || (bitmask &&& (1UL <<< i) <> 0UL)
             if shouldScan then
                 let slotAddr = nativeint scanPtr + nativeint (8 + i * 8)
                 let slotVal = Marshal.ReadInt64(slotAddr)
@@ -170,7 +223,7 @@ let managedCheneyCollect (stackMapId: int64) (rbpVal: int64) : int64 =
                     if newVal <> slotVal then
                         Marshal.WriteInt64(slotAddr, newVal)
 
-        scanPtr <- scanPtr + int64 (objectSize header)
+        scanPtr <- scanPtr + int64 (sizeAt scanPtr header)
 
     // --- Phase 3: Flip semispaces ---
     writeCtx64 CtxOff.YoungFromBase youngToBase

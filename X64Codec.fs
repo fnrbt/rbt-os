@@ -396,6 +396,18 @@ let setge (dst: Reg) = setcc 0x9Duy dst
 /// MFENCE
 let mfence () = [| 0x0Fuy; 0xAEuy; 0xF0uy |]
 
+/// SFENCE (0F AE F8)
+let sfence () = [| 0x0Fuy; 0xAEuy; 0xF8uy |]
+
+/// CLFLUSH [RAX] (0F AE /7, ModRM mod=00 reg=7 rm=RAX → 0x38)
+let clflushRax () = [| 0x0Fuy; 0xAEuy; 0x38uy |]
+
+/// CLFLUSHOPT [RAX] (66 0F AE /7)
+let clflushoptRax () = [| 0x66uy; 0x0Fuy; 0xAEuy; 0x38uy |]
+
+/// WBINVD (0F 09)
+let wbinvd () = [| 0x0Fuy; 0x09uy |]
+
 /// IN AL, DX — read byte from port in DX
 let inAlDx () = [| 0xECuy |]
 
@@ -416,6 +428,8 @@ let outDxEax () = [| 0xEFuy |]
 
 /// HLT — halt processor
 let hlt () = [| 0xF4uy |]
+/// UD2: guaranteed invalid-opcode trap (same encoding on x86 and x64)
+let ud2 () = [| 0x0Fuy; 0x0Buy |]
 
 /// STI — enable interrupts
 let sti () = [| 0xFBuy |]

@@ -98,16 +98,11 @@ let rec lower (env: TypeEnv) (expr: H.Expr) : L.Expr =
     | H.Var(v, ty) -> L.Var(v, ty)
     | H.Null ty -> L.Null ty
 
-    | H.Let(name, ty, value, body) ->
-        L.Let(name, ty, lower env value, lower env body)
-
-    | H.LetRec(bindings, body) ->
-        let lowered = bindings |> List.map (fun (n, ps, retTy, b) -> (n, ps, retTy, lower env b))
-        L.LetRec(lowered, lower env body)
+    // Binding/sequence spine: walked iteratively (see lowerSpine).
+    | H.Let _ | H.LetRec _ | H.Seq _ | H.LetType _ -> lowerSpine env expr
 
     | H.Set(name, value) -> L.Set(name, lower env value)
     | H.Lambda(param, paramTy, body) -> L.Lambda(param, paramTy, lower env body)
-    | H.Seq(a, b) -> L.Seq(lower env a, lower env b)
     | H.If(c, t, e) -> L.If(lower env c, lower env t, lower env e)
     | H.Block body -> L.Block(lower env body)
     | H.Loop body -> L.Loop(lower env body)
@@ -185,14 +180,42 @@ let rec lower (env: TypeEnv) (expr: H.Expr) : L.Expr =
         let ovs = overrides |> List.map (fun (n, ps, b) -> (n, ps, lower env b))
         L.ObjectExpr(baseTy, lower env baseCall, ovs)
 
-    // ── Type binding: register in env, emit LetType with Layout ──
-    | H.LetType(name, td, body) ->
-        let layout, fieldMap = lowerTypeDef name td
-        let env' = {
-            Layouts = Map.add name layout env.Layouts
-            Fields = Map.add name fieldMap env.Fields
-        }
-        L.LetType(name, layout, lower env' body)
+/// Lower a chain of Let/LetRec/Seq/LetType along the body position without
+/// recursing per link: a whole program is one such chain (one link per
+/// top-level declaration), deep enough to overflow the stack on the OS build.
+and private lowerSpine (env: TypeEnv) (expr: H.Expr) : L.Expr =
+    let frames = System.Collections.Generic.Stack<L.Expr -> L.Expr>()
+    let mutable env = env
+    let mutable cur = expr
+    let mutable result = None
+    while result.IsNone do
+        match cur with
+        | H.Let(name, ty, value, body) ->
+            let value' = lower env value
+            frames.Push(fun b -> L.Let(name, ty, value', b))
+            cur <- body
+        | H.LetRec(bindings, body) ->
+            let lowered = bindings |> List.map (fun (n, ps, retTy, b) -> (n, ps, retTy, lower env b))
+            frames.Push(fun b -> L.LetRec(lowered, b))
+            cur <- body
+        | H.Seq(a, b) ->
+            let a' = lower env a
+            frames.Push(fun b' -> L.Seq(a', b'))
+            cur <- b
+        // ── Type binding: register in env, emit LetType with Layout ──
+        | H.LetType(name, td, body) ->
+            let layout, fieldMap = lowerTypeDef name td
+            env <- {
+                Layouts = Map.add name layout env.Layouts
+                Fields = Map.add name fieldMap env.Fields
+            }
+            frames.Push(fun b -> L.LetType(name, layout, b))
+            cur <- body
+        | _ -> result <- Some(lower env cur)
+    let mutable r = result.Value
+    while frames.Count > 0 do
+        r <- frames.Pop() r
+    r
 
 // ============================================================================
 // Field resolution helpers

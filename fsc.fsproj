@@ -14,6 +14,7 @@
     <Compile Include="LIR.fs" />
     <Compile Include="LowerData.fs" />
     <Compile Include="ClosureConvert.fs" />
+    <Compile Include="NoAllocCheck.fs" />
     <Compile Include="STX.fs" />
     <Compile Include="LIRToSTX.fs" />
     <Compile Include="CfgIR.fs" />
@@ -30,6 +31,10 @@
     <Compile Include="X64Codec.fs" />
     <Compile Include="StructuredAsm.fs" />
     <Compile Include="X64Backend.fs" />
+    <Compile Include="CryptoAsm.fs" />
+    <Compile Include="CryptoHash.fs" />
+    <Compile Include="CryptoAes.fs" />
+    <Compile Include="CryptoChacha.fs" />
     <Compile Include="Crypto.fs" />
     <Compile Include="ObjectLayout.fs" />
     <Compile Include="RtContext.fs" />

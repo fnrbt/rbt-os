@@ -69,7 +69,10 @@ let rec private replaceBreakAt (targetDepth: int) (expr: S.Expr) (t: S.Term) : S
 /// Replace THalt with a fixed continuation term
 let rec private replaceHaltWith (cont: S.Term) (t: S.Term) : S.Term =
     match t with
-    | S.THalt _ -> cont
+    | S.THalt(S.ELit _ | S.EVar _ | S.ENull _ | S.EEnvGet _ | S.EDefaultValue _) -> cont
+    // A non-trivial halted value (e.g. a unit-returning builtin call such as
+    // `if c then memCopyWords a b n else (while ...)`) still has to run.
+    | S.THalt e -> S.TSeq([S.SDo e], cont)
     | S.TSeq(stmts, term) -> S.TSeq(stmts, replaceHaltWith cont term)
     | S.TIf(c, t1, t2) -> S.TIf(c, replaceHaltWith cont t1, replaceHaltWith cont t2)
     | S.TBlock(body, after) -> S.TBlock(replaceHaltWith cont body, after |> Option.map (replaceHaltWith cont))
@@ -136,6 +139,47 @@ let rec replaceHalt (cont: S.Expr -> S.Term) (t: S.Term) : S.Term =
 let private wrapStmts (stmts: S.Stmt list) (term: S.Term) : S.Term =
     if stmts.IsEmpty then term
     else S.TSeq(stmts, term)
+
+/// Operands of a value-position node, in evaluation order, plus a function to
+/// rebuild the node from (possibly replaced) operands. None for binding/control
+/// nodes (Let, Seq, If, ...) and leaves, which convertTerm handles itself.
+let private valueChildren (e: L.Expr) : (L.Expr list * (L.Expr list -> L.Expr)) option =
+    let one f = fun (xs: L.Expr list) -> f (List.exactlyOne xs)
+    let two f = fun (xs: L.Expr list) -> match xs with [a; b] -> f a b | _ -> failwith "valueChildren"
+    match e with
+    | L.Op(op, args) -> Some(args, fun xs -> L.Op(op, xs))
+    | L.Builtin(n, args) -> Some(args, fun xs -> L.Builtin(n, xs))
+    | L.Alloc(tn, tag, fs) -> Some(fs, fun xs -> L.Alloc(tn, tag, xs))
+    | L.NewArray(ty, es) -> Some(es, fun xs -> L.NewArray(ty, xs))
+    | L.NewObj(ty, es) -> Some(es, fun xs -> L.NewObj(ty, xs))
+    | L.MakeClosure(n, env) -> Some(env, fun xs -> L.MakeClosure(n, xs))
+    | L.Call(None, n, ta, rt, args) -> Some(args, fun xs -> L.Call(None, n, ta, rt, xs))
+    | L.Call(Some t, n, ta, rt, args) ->
+        Some(t :: args, fun xs -> L.Call(Some(List.head xs), n, ta, rt, List.tail xs))
+    | L.Apply(f, a) -> Some([f; a], two (fun f a -> L.Apply(f, a)))
+    | L.ClosureCall(c, args) -> Some(c :: args, fun xs -> L.ClosureCall(List.head xs, List.tail xs))
+    | L.Field(x, i) -> Some([x], one (fun x -> L.Field(x, i)))
+    | L.Tag x -> Some([x], one L.Tag)
+    | L.TagTest(x, t) -> Some([x], one (fun x -> L.TagTest(x, t)))
+    | L.LoadBox x -> Some([x], one L.LoadBox)
+    | L.AllocBox x -> Some([x], one L.AllocBox)
+    | L.TypeTest(x, ty) -> Some([x], one (fun x -> L.TypeTest(x, ty)))
+    | L.Upcast(x, ty) -> Some([x], one (fun x -> L.Upcast(x, ty)))
+    | L.Downcast(x, ty) -> Some([x], one (fun x -> L.Downcast(x, ty)))
+    | L.AddressOf x -> Some([x], one L.AddressOf)
+    | L.NewDelegate(ty, x) -> Some([x], one (fun x -> L.NewDelegate(ty, x)))
+    | L.ILFieldGet(Some x, tn, fn) -> Some([x], one (fun x -> L.ILFieldGet(Some x, tn, fn)))
+    | L.ArrayGet(a, i) -> Some([a; i], two (fun a i -> L.ArrayGet(a, i)))
+    | L.FieldSet(x, i, v) -> Some([x; v], two (fun x v -> L.FieldSet(x, i, v)))
+    | L.StoreBox(x, v) -> Some([x; v], two (fun x v -> L.StoreBox(x, v)))
+    | L.AddressSet(x, v) -> Some([x; v], two (fun x v -> L.AddressSet(x, v)))
+    | L.ArraySet(a, i, v) ->
+        Some([a; i; v], fun xs -> match xs with [a; i; v] -> L.ArraySet(a, i, v) | _ -> failwith "valueChildren")
+    | L.ILFieldSet(None, tn, fn, v) -> Some([v], one (fun v -> L.ILFieldSet(None, tn, fn, v)))
+    | L.ILFieldSet(Some x, tn, fn, v) -> Some([x; v], two (fun x v -> L.ILFieldSet(Some x, tn, fn, v)))
+    | L.Break(d, vs) -> Some(vs, fun xs -> L.Break(d, xs))
+    | L.Return vs -> Some(vs, fun xs -> L.Return xs)
+    | _ -> None
 
 // ============================================================================
 // exprOf: value-position conversion → (Stmt list * STX.Expr)
@@ -292,9 +336,10 @@ let rec exprOf (e: L.Expr) : S.Stmt list * S.Expr =
     | L.Let _ | L.Seq _ | L.Set _ | L.LetRec _
     | L.If _ | L.Block _ | L.Loop _ | L.Break _ | L.Continue _
     | L.Return _ | L.Try _ | L.Throw _ | L.Rethrow ->
-        // Should not normally reach here - convertTerm handles these.
-        // But if it does, create a dummy
-        [], S.ELit LIR.LUnit
+        // convertTerm hoists every control-flow operand out of value position
+        // before calling exprOf, so this is unreachable. Silently returning unit
+        // here used to miscompile e.g. `gW <- if c then a else b` to `gW <- ()`.
+        failwithf "LIRToSTX.exprOf: control flow in value position: %A" e
 
 and private exprOfList (es: L.Expr list) : S.Stmt list * S.Expr list =
     let pairs = es |> List.map exprOf
@@ -347,12 +392,50 @@ and stmtsOf (e: L.Expr) : S.Stmt list =
             let stmts, e' = exprOf e
             stmts @ [S.SDo e']
         else
-            // CF expression in stmt position: should be handled by convertTerm
-            []
+            // CF expression in stmt position: convertTerm must handle these.
+            failwithf "LIRToSTX.stmtsOf: control flow in statement position: %A" e
 
 // ============================================================================
 // convertTerm: tail-position conversion → STX.Term
 // ============================================================================
+
+/// True if t has at most n THalt exits.
+and private haltCountAtMost (n: int) (t: S.Term) : bool =
+    let stack = System.Collections.Generic.Stack<S.Term>()
+    stack.Push t
+    let mutable count = 0
+    while stack.Count > 0 && count <= n do
+        match stack.Pop() with
+        | S.THalt _ -> count <- count + 1
+        | S.TSeq(_, x) -> stack.Push x
+        | S.TIf(_, a, b) -> stack.Push a; stack.Push b
+        | S.TBlock(b, a) | S.TLoop(b, a) -> stack.Push b; Option.iter stack.Push a
+        | S.TLetRec(_, b) -> stack.Push b
+        | S.TTry(b, c, _) -> stack.Push b; Option.iter (fun (_, _, x) -> stack.Push x) c
+        | S.TBreak _ | S.TContinue _ | S.TReturn _ | S.TThrow _ | S.TRethrow -> ()
+    count <= n
+
+/// True if e has at most n nodes (counted iteratively, stops early).
+and private exprSizeAtMost (n: int) (e: L.Expr) : bool =
+    let stack = System.Collections.Generic.Stack<L.Expr>()
+    stack.Push e
+    let mutable count = 0
+    while stack.Count > 0 && count <= n do
+        let x = stack.Pop()
+        count <- count + 1
+        match valueChildren x with
+        | Some(kids, _) -> for k in kids do stack.Push k
+        | None ->
+            match x with
+            | L.Let(_, _, v, b) -> stack.Push v; stack.Push b
+            | L.Seq(a, b) -> stack.Push a; stack.Push b
+            | L.If(a, b, c) -> stack.Push a; stack.Push b; stack.Push c
+            | L.Set(_, v) -> stack.Push v
+            | L.Block b | L.Loop b -> stack.Push b
+            | L.Break(_, vs) | L.Return vs -> for v in vs do stack.Push v
+            | L.Lit _ | L.Var _ | L.Null _ | L.Continue _ | L.DefaultValue _ | L.EnvGet _ -> ()
+            | _ -> count <- n + 1   // anything else: treat as large
+    count <= n
 
 and convertTerm (e: L.Expr) : S.Term =
     match e with
@@ -360,9 +443,22 @@ and convertTerm (e: L.Expr) : S.Term =
         if hasControlFlow c then
             let cTerm = convertTerm c
             let tmp = freshName "cond"
-            replaceHalt (fun cv ->
-                S.TSeq([S.SLet(tmp, TBool, cv)],
-                    S.TIf(S.EVar(tmp, TBool), convertTerm t, convertTerm el))) cTerm
+            if exprSizeAtMost 24 t && exprSizeAtMost 24 el && haltCountAtMost 4 cTerm then
+                // Small branches, few condition exits: substitute the `if` at
+                // every exit of the condition (no bool materialised; best code
+                // for `a && b` tests). Bounded so it cannot blow up.
+                replaceHalt (fun cv ->
+                    S.TSeq([S.SLet(tmp, TBool, cv)],
+                        S.TIf(S.EVar(tmp, TBool), convertTerm t, convertTerm el))) cTerm
+            else
+                // Otherwise evaluate the condition into a bool at a join
+                // point and branch once. (Substituting at every exit copied t
+                // and el per exit: exponential in the number of &&/||, and in
+                // statement position a copy of the rest of the function per
+                // alternative.)
+                let cWithBreak = replaceHalt (fun cv ->
+                    S.TSeq([S.SLet(tmp, TBool, cv)], S.TBreak(0, [S.ELit LIR.LUnit]))) cTerm
+                S.TBlock(cWithBreak, Some (S.TIf(S.EVar(tmp, TBool), convertTerm t, convertTerm el)))
         else
             let stmts, c' = exprOf c
             wrapStmts stmts (S.TIf(c', convertTerm t, convertTerm el))
@@ -373,19 +469,14 @@ and convertTerm (e: L.Expr) : S.Term =
     | L.Loop body ->
         S.TLoop(convertTerm body, None)
 
-    | L.Break(d, vs) ->
-        if vs |> List.exists hasControlFlow then
-            // Rare: control flow in break values
-            let stmts, vs' = exprOfList vs
-            wrapStmts stmts (S.TBreak(d, vs'))
-        else
-            let stmts, vs' = exprOfList vs
-            wrapStmts stmts (S.TBreak(d, vs'))
+    | L.Break(d, vs) when not (vs |> List.exists hasControlFlow) ->
+        let stmts, vs' = exprOfList vs
+        wrapStmts stmts (S.TBreak(d, vs'))
 
     | L.Continue d ->
         S.TContinue d
 
-    | L.Return vs ->
+    | L.Return vs when not (vs |> List.exists hasControlFlow) ->
         let stmts, vs' = exprOfList vs
         wrapStmts stmts (S.TReturn vs')
 
@@ -453,83 +544,27 @@ and convertTerm (e: L.Expr) : S.Term =
 
     | L.LetType(_, _, body) -> convertTerm body
 
-    // Calls with control-flow arguments: extract CF args into let-bindings
-    | L.Call(target, name, typeArgs, returnTy, args) when args |> List.exists hasControlFlow ->
+    // Value-position node with control flow in one of its operands
+    // (e.g. `gW <- if c then a else b` → StoreBox(gW, If ...), `arr.[i] <- match ...`,
+    // `f (if ...)`). Hoist the operands into let-bindings so the CF operand goes
+    // through convertTerm's Let path, then convert the now-CF-free node.
+    // All non-trivial operands up to and including the last CF operand are hoisted,
+    // so left-to-right evaluation order is preserved.
+    | _ when (match valueChildren e with
+              | Some(kids, _) -> kids |> List.exists hasControlFlow
+              | None -> false) ->
+        let kids, rebuild = (valueChildren e).Value
+        let lastCf = kids |> List.findIndexBack hasControlFlow
         let mutable binds = []
-        let cleanArgs = args |> List.map (fun a ->
-            if hasControlFlow a then
-                let tmp = freshName "callArg"
-                binds <- (tmp, TUnknown, a) :: binds
-                L.Var(tmp, TUnknown)
-            else a)
-        let callExpr = L.Call(target, name, typeArgs, returnTy, cleanArgs)
-        let result = binds |> List.fold (fun body (n, ty, v) -> L.Let(n, ty, v, body)) callExpr
-        convertTerm result
-
-    | L.Apply(f, arg) when hasControlFlow f || hasControlFlow arg ->
-        let mutable binds = []
-        let f' = if hasControlFlow f then
-                    let tmp = freshName "applyF"
-                    binds <- (tmp, TUnknown, f) :: binds
-                    L.Var(tmp, TUnknown)
-                 else f
-        let arg' = if hasControlFlow arg then
-                     let tmp = freshName "applyA"
-                     binds <- (tmp, TUnknown, arg) :: binds
-                     L.Var(tmp, TUnknown)
-                   else arg
-        let applyExpr = L.Apply(f', arg')
-        let result = binds |> List.fold (fun body (n, ty, v) -> L.Let(n, ty, v, body)) applyExpr
-        convertTerm result
-
-    // Op/Alloc/Builtin/ClosureCall with CF args: extract into let-bindings
-    | L.Op(op, args) when args |> List.exists hasControlFlow ->
-        let mutable binds = []
-        let cleanArgs = args |> List.map (fun a ->
-            if hasControlFlow a then
-                let tmp = freshName "opArg"
-                binds <- (tmp, TUnknown, a) :: binds
-                L.Var(tmp, TUnknown)
-            else a)
-        let result = binds |> List.fold (fun body (n, ty, v) -> L.Let(n, ty, v, body)) (L.Op(op, cleanArgs))
-        convertTerm result
-
-    | L.Alloc(tn, tag, fields) when fields |> List.exists hasControlFlow ->
-        let mutable binds = []
-        let cleanFields = fields |> List.map (fun a ->
-            if hasControlFlow a then
-                let tmp = freshName "allocArg"
-                binds <- (tmp, TUnknown, a) :: binds
-                L.Var(tmp, TUnknown)
-            else a)
-        let result = binds |> List.fold (fun body (n, ty, v) -> L.Let(n, ty, v, body)) (L.Alloc(tn, tag, cleanFields))
-        convertTerm result
-
-    | L.Builtin(name, args) when args |> List.exists hasControlFlow ->
-        let mutable binds = []
-        let cleanArgs = args |> List.map (fun a ->
-            if hasControlFlow a then
-                let tmp = freshName "biArg"
-                binds <- (tmp, TUnknown, a) :: binds
-                L.Var(tmp, TUnknown)
-            else a)
-        let result = binds |> List.fold (fun body (n, ty, v) -> L.Let(n, ty, v, body)) (L.Builtin(name, cleanArgs))
-        convertTerm result
-
-    | L.ClosureCall(cl, args) when hasControlFlow cl || args |> List.exists hasControlFlow ->
-        let mutable binds = []
-        let cl' = if hasControlFlow cl then
-                    let tmp = freshName "clArg"
-                    binds <- (tmp, TUnknown, cl) :: binds
-                    L.Var(tmp, TUnknown)
-                  else cl
-        let cleanArgs = args |> List.map (fun a ->
-            if hasControlFlow a then
-                let tmp = freshName "clCallArg"
-                binds <- (tmp, TUnknown, a) :: binds
-                L.Var(tmp, TUnknown)
-            else a)
-        let result = binds |> List.fold (fun body (n, ty, v) -> L.Let(n, ty, v, body)) (L.ClosureCall(cl', cleanArgs))
+        let kids' = kids |> List.mapi (fun i k ->
+            match k with
+            | _ when i > lastCf -> k
+            | L.Lit _ | L.Var _ | L.Null _ | L.EnvGet _ | L.DefaultValue _ -> k
+            | _ ->
+                let tmp = freshName "cfArg"
+                binds <- (tmp, k) :: binds
+                L.Var(tmp, TUnknown))
+        let result = binds |> List.fold (fun body (n, v) -> L.Let(n, TUnknown, v, body)) (rebuild kids')
         convertTerm result
 
     // Everything else: convert to expr and wrap in THalt

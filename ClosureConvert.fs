@@ -3,6 +3,7 @@
 module Fsc.ClosureConvert
 
 open Fsc.Types
+open System.Collections.Generic
 module L = Fsc.LIR
 
 // ============================================================================
@@ -188,6 +189,56 @@ let private findCapturedMutables (expr: L.Expr) : Set<string> =
     walk Set.empty expr
     Set.ofSeq result
 
+/// Is this binding of `name` referenced from inside a closure (Lambda, LetRec
+/// function, object-expression override) within `e`, respecting shadowing?
+/// findCapturedMutables works on names, so one captured `s` used to box every
+/// mutable called `s` in the program; this decides per binding.
+let rec private capturedIn (name: string) (inClo: bool) (e: L.Expr) : bool =
+    let go = capturedIn name inClo
+    let goC = capturedIn name true
+    let binds (ps: (string * _) list) = ps |> List.exists (fun (p, _) -> p = name)
+    match e with
+    | L.Var(v, _) -> inClo && v = name
+    | L.Set(v, value) -> (inClo && v = name) || go value
+    | L.Let(n, _, value, body) -> go value || (n <> name && go body)
+    | L.Lambda(p, _, body) -> p <> name && goC body
+    | L.LetRec(bs, body) ->
+        if bs |> List.exists (fun (n, _, _, _) -> n = name) then false
+        else
+            bs |> List.exists (fun (_, ps, _, b) -> not (binds ps) && goC b) || go body
+    | L.ObjectExpr(_, bc, ovs) ->
+        go bc || ovs |> List.exists (fun (_, ps, b) -> not (binds ps) && goC b)
+    | L.Try(b, c, fb) ->
+        go b
+        || (match c with Some(v, _, cb) -> v <> name && go cb | None -> false)
+        || (match fb with Some f -> go f | None -> false)
+    | L.Seq(a, b) -> go a || go b
+    | L.If(c, t, e2) -> go c || go t || go e2
+    | L.Block b | L.Loop b | L.LetType(_, _, b) -> go b
+    | L.Break(_, vs) | L.Return vs -> List.exists go vs
+    | L.Op(_, args) | L.Builtin(_, args) | L.NewArray(_, args) | L.NewObj(_, args)
+    | L.Alloc(_, _, args) -> List.exists go args
+    | L.Call(target, _, _, _, args) ->
+        (match target with Some t -> go t | None -> false) || List.exists go args
+    | L.Apply(f, arg) -> go f || go arg
+    | L.Field(e2, _) | L.Tag e2 | L.TagTest(e2, _) | L.Throw e2 | L.AddressOf e2
+    | L.TypeTest(e2, _) | L.Upcast(e2, _) | L.Downcast(e2, _) | L.NewDelegate(_, e2)
+    | L.LoadBox e2 | L.AllocBox e2 -> go e2
+    | L.FieldSet(e2, _, v) | L.ArrayGet(e2, v) | L.AddressSet(e2, v) | L.StoreBox(e2, v) ->
+        go e2 || go v
+    | L.ArraySet(a, i, v) -> go a || go i || go v
+    | L.MakeClosure(_, env) -> List.exists go env
+    | L.ClosureCall(cl, args) -> go cl || List.exists go args
+    | L.ILFieldGet(e2, _, _) -> (match e2 with Some x -> go x | None -> false)
+    | L.ILFieldSet(e2, _, _, v) -> (match e2 with Some x -> go x | None -> false) || go v
+    | _ -> false
+
+/// Bindings boxed by preBoxMutables (FSC_BOXSTATS=1 prints them)
+let private boxedNames = ResizeArray<string>()
+/// Lets whose name matched a captured mutable but which were left unboxed
+/// (the old name-based rule boxed these too)
+let mutable private unboxedCandidates = 0
+
 /// Rewrite expression to box mutable variables: wrap definitions in AllocBox,
 /// reads in LoadBox, writes in StoreBox
 let rec private preBoxMutables (toBox: Set<string>) (e: L.Expr) : L.Expr =
@@ -196,10 +247,14 @@ let rec private preBoxMutables (toBox: Set<string>) (e: L.Expr) : L.Expr =
     | L.Var(name, ty) when Set.contains name toBox -> L.LoadBox(L.Var(name, ty))
     | L.Set(name, value) when Set.contains name toBox ->
         L.StoreBox(L.Var(name, TUnknown), go value)
-    | L.Let(name, ty, value, body) when Set.contains name toBox ->
-        L.Let(name, ty, L.AllocBox(go value), go body)
+    | L.Let(name, ty, value, body)
+        when Set.contains name toBox && hasSetInScope name body && capturedIn name false body ->
+        boxedNames.Add(name)
+        L.Let(name, ty, L.AllocBox(go value), preBoxMutables toBox body)
     | L.Let(name, ty, value, body) ->
-        // Non-mutable let: name shadows any outer boxed variable with the same name
+        // Not boxed (immutable, or no closure captures this binding): the
+        // name shadows any outer boxed variable with the same name
+        if Set.contains name toBox then unboxedCandidates <- unboxedCandidates + 1
         L.Let(name, ty, go value, preBoxMutables (Set.remove name toBox) body)
     | L.Seq(a, b) -> L.Seq(go a, go b)
     | L.If(c, t, e2) -> L.If(go c, go t, go e2)
@@ -397,188 +452,16 @@ let rec private convertExpr (state: ConvertState) (bound: Set<string>) (expr: L.
             let args' = allArgs |> List.map (convertExpr state bound)
             L.ClosureCall(target', args')
 
-    | L.Let(name, ty, value, body) ->
-        let value' = convertExpr state bound value
-        // If value is a closure, record so Call(name,...) → ClosureCall
-        match value' with
-        | L.MakeClosure _ -> state.ClosureNames.Add(name) |> ignore
-        | _ -> ()
-        let body' = convertExpr state (Set.add name bound) body
-        L.Let(name, ty, value', body')
+    // Binding/sequence spine (Let/Seq/LetRec/LetType chains). A whole program
+    // is one long chain of these, so walk it iteratively; recursing on each
+    // body overflowed the stack on the full OS build.
+    | L.Let _ | L.Seq _ | L.LetRec _ | L.LetType _ ->
+        convertSpine state bound expr
+
 
     | L.Set(name, value) ->
         L.Set(name, convertExpr state bound value)
 
-    | L.LetRec(bindings, body) ->
-        let funcNames = bindings |> List.map (fun (n, _, _, _) -> n) |> Set.ofList
-        let bound' = Set.union bound funcNames
-
-        // Register these as LetRec-bound function names
-        for n in funcNames do state.LetRecNames.Add(n) |> ignore
-
-        // Compute free variables across the entire LetRec group
-        let allFreeVars =
-            bindings |> List.map (fun (_, ps, _, b) ->
-                let paramNames = ps |> List.map fst |> Set.ofList
-                Set.difference (freeVars b) (Set.union funcNames paramNames))
-            |> Set.unionMany
-        // Exclude LetRec-bound function names from captured — they remain callable
-        // and their call sites will be rewritten by addExtraArgs from their own groups
-        let capturedSet = Set.difference (Set.intersect allFreeVars bound) (Set.ofSeq state.LetRecNames)
-        let captured = Set.toList capturedSet
-
-        if List.isEmpty captured then
-            // No free variables — keep as plain LetRec
-            let bindings' = bindings |> List.map (fun (n, ps, retTy, b) ->
-                let paramBound = ps |> List.map fst |> Set.ofList
-                (n, ps, retTy, convertExpr state (Set.union bound' paramBound) b))
-            L.LetRec(bindings', convertExpr state bound' body)
-        else
-            state.DidLetRecLift <- true
-            // Lambda-lift with shared env: pack all captured variables into a single
-            // tuple, pass ONE extra param instead of N. This avoids O(N*M) parameter
-            // cascade when many LetRec groups each capture from outer scope.
-            //
-            // But only the functions that actually need the env get it. A function
-            // needs the env iff it references a captured variable directly, OR it
-            // references a sibling function that needs the env (so it can forward
-            // it). Functions that need neither keep their original signature — this
-            // matters for code called "cold" through a raw pointer (e.g. a WndProc
-            // invoked by the OS), where no env argument can be supplied.
-            let envName = freshName state "lenv"
-            // A function initially needs the env iff it references a captured var.
-            // `needs` grows in the fixpoint below as call-site rewriting reveals
-            // transitive forwarding. addExtraArgs reads this mutable set.
-            let directNeed (b: L.Expr) =
-                not (Set.isEmpty (Set.intersect (freeVars b) capturedSet))
-            let mutable needs =
-                bindings |> List.choose (fun (n, _, _, b) -> if directNeed b then Some n else None) |> Set.ofList
-
-            // Helper: rewrite Apply chains and Call nodes targeting env-needing
-            // LetRec functions to include the env as a single extra argument.
-            let extraVarExprs = [L.Var(envName, TUnknown)]
-            let rec addExtraArgs (e: L.Expr) : L.Expr =
-                match e with
-                // Rewrite Apply chains: Apply(Var("f"), arg) → Apply(Apply(Var("f"), $env), arg)
-                | L.Apply _ ->
-                    let rec collectApply expr acc =
-                        match expr with
-                        | L.Apply(inner, a) -> collectApply inner (a :: acc)
-                        | _ -> (expr, acc)
-                    let (target, allArgs) = collectApply e []
-                    match target with
-                    | L.Var(name, _) when Set.contains name needs ->
-                        let allArgs' = allArgs |> List.map addExtraArgs
-                        (extraVarExprs @ allArgs') |> List.fold (fun f a -> L.Apply(f, a)) target
-                    | _ ->
-                        let target' = addExtraArgs target
-                        let allArgs' = allArgs |> List.map addExtraArgs
-                        allArgs' |> List.fold (fun f a -> L.Apply(f, a)) target'
-                // Rewrite direct Call nodes (from previous closure-conversion passes)
-                | L.Call(None, name, tyArgs, retTy, args) when Set.contains name needs ->
-                    L.Call(None, name, tyArgs, retTy, extraVarExprs @ (args |> List.map addExtraArgs))
-                | L.Let(n, ty, v, b) -> L.Let(n, ty, addExtraArgs v, addExtraArgs b)
-                | L.Seq(a, b) -> L.Seq(addExtraArgs a, addExtraArgs b)
-                | L.If(c, t, e2) -> L.If(addExtraArgs c, addExtraArgs t, addExtraArgs e2)
-                | L.LetRec(bs, b) ->
-                    let bs' = bs |> List.map (fun (n, ps, rt, body) -> (n, ps, rt, addExtraArgs body))
-                    L.LetRec(bs', addExtraArgs b)
-                | L.Block body -> L.Block(addExtraArgs body)
-                | L.Loop body -> L.Loop(addExtraArgs body)
-                | L.Break(d, vs) -> L.Break(d, vs |> List.map addExtraArgs)
-                | L.Return vs -> L.Return(vs |> List.map addExtraArgs)
-                | L.Op(op, args) -> L.Op(op, args |> List.map addExtraArgs)
-                | L.Call(target, name, tyArgs, retTy, args) ->
-                    L.Call(target |> Option.map addExtraArgs, name, tyArgs, retTy, args |> List.map addExtraArgs)
-                | L.Builtin(name, args) -> L.Builtin(name, args |> List.map addExtraArgs)
-                | L.Alloc(tn, tag, fields) -> L.Alloc(tn, tag, fields |> List.map addExtraArgs)
-                | L.Field(e2, i) -> L.Field(addExtraArgs e2, i)
-                | L.ArrayGet(a, i) -> L.ArrayGet(addExtraArgs a, addExtraArgs i)
-                | L.ArraySet(a, i, v) -> L.ArraySet(addExtraArgs a, addExtraArgs i, addExtraArgs v)
-                | L.Set(n, v) -> L.Set(n, addExtraArgs v)
-                | L.Lambda(p, ty, b) -> L.Lambda(p, ty, addExtraArgs b)
-                | L.MakeClosure(n, env) -> L.MakeClosure(n, env |> List.map addExtraArgs)
-                | L.ClosureCall(cl, args) -> L.ClosureCall(addExtraArgs cl, args |> List.map addExtraArgs)
-                | L.Try(b, c, fb) ->
-                    L.Try(addExtraArgs b,
-                          c |> Option.map (fun (v, ty, cb) -> (v, ty, addExtraArgs cb)),
-                          fb |> Option.map addExtraArgs)
-                | L.NewDelegate(ty, e2) -> L.NewDelegate(ty, addExtraArgs e2)
-                | L.LoadBox e2 -> L.LoadBox(addExtraArgs e2)
-                | L.AllocBox e2 -> L.AllocBox(addExtraArgs e2)
-                | L.StoreBox(e2, v) -> L.StoreBox(addExtraArgs e2, addExtraArgs v)
-                | L.LetType(name, layout, b) -> L.LetType(name, layout, addExtraArgs b)
-                // Remaining sub-expression-bearing nodes. Without these, an
-                // env-needing Call/Apply nested inside (e.g.) a FieldSet value
-                // — `record.field <- f x` — would fall through to `| _ -> e`
-                // and never get the env argument prepended, so f runs with a
-                // garbage env and faults on its first captured-var access.
-                | L.FieldSet(e2, i, v) -> L.FieldSet(addExtraArgs e2, i, addExtraArgs v)
-                | L.AddressSet(e2, v) -> L.AddressSet(addExtraArgs e2, addExtraArgs v)
-                | L.Tag e2 -> L.Tag(addExtraArgs e2)
-                | L.TagTest(e2, t) -> L.TagTest(addExtraArgs e2, t)
-                | L.Throw e2 -> L.Throw(addExtraArgs e2)
-                | L.AddressOf e2 -> L.AddressOf(addExtraArgs e2)
-                | L.TypeTest(e2, t) -> L.TypeTest(addExtraArgs e2, t)
-                | L.Upcast(e2, t) -> L.Upcast(addExtraArgs e2, t)
-                | L.Downcast(e2, t) -> L.Downcast(addExtraArgs e2, t)
-                | L.NewArray(t, args) -> L.NewArray(t, args |> List.map addExtraArgs)
-                | L.NewObj(t, args) -> L.NewObj(t, args |> List.map addExtraArgs)
-                | L.ILFieldGet(e2, tn, fn) -> L.ILFieldGet(e2 |> Option.map addExtraArgs, tn, fn)
-                | L.ILFieldSet(e2, tn, fn, v) ->
-                    L.ILFieldSet(e2 |> Option.map addExtraArgs, tn, fn, addExtraArgs v)
-                | L.ObjectExpr(ty, baseCall, overrides) ->
-                    L.ObjectExpr(ty, addExtraArgs baseCall,
-                                 overrides |> List.map (fun (mn, ps, b) -> (mn, ps, addExtraArgs b)))
-                | _ -> e
-
-            // Grow `needs` to a fixpoint: a function needs the env if rewriting its
-            // body (passing the env to already-needing callees) introduces an
-            // envName reference — i.e. it must forward the env. addExtraArgs handles
-            // both Call and Apply targets, so this catches direct calls that
-            // freeVars alone would miss.
-            let mutable changed = true
-            while changed do
-                changed <- false
-                for (n, _, _, b) in bindings do
-                    if not (Set.contains n needs) && Set.contains envName (freeVars (addExtraArgs b)) then
-                        needs <- Set.add n needs
-                        changed <- true
-
-            // Build Field extractions only for vars actually used by a specific body
-            let capturedWithIndex = captured |> List.mapi (fun i v -> (i, v))
-            let prependExtracts (usedVars: Set<string>) (b: L.Expr) : L.Expr =
-                let needed = capturedWithIndex |> List.filter (fun (_, v) -> Set.contains v usedVars)
-                List.foldBack (fun (i, v) acc ->
-                    L.Let(v, TUnknown, L.Field(L.Var(envName, TUnknown), i), acc))
-                    needed b
-
-            // Rewrite bindings. Env-needing functions get the env param + captured
-            // var extractions; the rest keep their original signature.
-            let envParam = [(envName, TUnknown)]
-            let bindings' = bindings |> List.map (fun (n, ps, retTy, b) ->
-                let rewritten = addExtraArgs b
-                if Set.contains n needs then
-                    let newParams = envParam @ ps
-                    let paramBound = newParams |> List.map fst |> Set.ofList
-                    // Only extract captured vars that are free in this function's rewritten body
-                    let bodyFree = freeVars rewritten
-                    let bodyWithExtracts = prependExtracts bodyFree rewritten
-                    (n, newParams, retTy, convertExpr state (Set.union bound' paramBound) bodyWithExtracts)
-                else
-                    let paramBound = ps |> List.map fst |> Set.ofList
-                    (n, ps, retTy, convertExpr state (Set.union bound' paramBound) rewritten))
-
-            // Rewrite the body: create env tuple, rewrite call sites, then convert
-            let rewrittenBody = addExtraArgs body
-            let envTypeName = freshName state "LEnvT"
-            let envTuple = L.Alloc(envTypeName, 0, captured |> List.map (fun v -> L.Var(v, TUnknown)))
-            let bodyWithEnv = L.Let(envName, TUnknown, envTuple, rewrittenBody)
-            let convertedBody = convertExpr state (Set.add envName bound') bodyWithEnv
-
-            L.LetRec(bindings', convertedBody)
-
-    | L.Seq(a, b) -> L.Seq(convertExpr state bound a, convertExpr state bound b)
     | L.If(c, t, e) ->
         L.If(convertExpr state bound c, convertExpr state bound t, convertExpr state bound e)
     | L.Block body -> L.Block(convertExpr state bound body)
@@ -707,8 +590,6 @@ let rec private convertExpr (state: ConvertState) (bound: Set<string>) (expr: L.
         // Sequence base call (for side effects) before the object allocation
         L.Seq(baseCall', result)
 
-    | L.LetType(name, layout, body) ->
-        L.LetType(name, layout, convertExpr state bound body)
 
     | L.MakeClosure(name, env) ->
         L.MakeClosure(name, env |> List.map (convertExpr state bound))
@@ -718,6 +599,354 @@ let rec private convertExpr (state: ConvertState) (bound: Set<string>) (expr: L.
     | L.LoadBox e -> L.LoadBox(convertExpr state bound e)
     | L.StoreBox(e, v) -> L.StoreBox(convertExpr state bound e, convertExpr state bound v)
 
+/// Convert one LetRec group's bindings. Returns the converted bindings plus
+/// the scope and (rewritten, not yet converted) body the group scopes over.
+and private convertLetRecHead (state: ConvertState) (bound: Set<string>)
+                              (bindings: (string * (string * Ty) list * Ty * L.Expr) list) (body: L.Expr)
+                              : (string * (string * Ty) list * Ty * L.Expr) list * Set<string> * L.Expr =
+    let funcNames = bindings |> List.map (fun (n, _, _, _) -> n) |> Set.ofList
+    let bound' = Set.union bound funcNames
+
+    // Register these as LetRec-bound function names
+    for n in funcNames do state.LetRecNames.Add(n) |> ignore
+
+    // Compute free variables across the entire LetRec group
+    let allFreeVars =
+        bindings |> List.map (fun (_, ps, _, b) ->
+            let paramNames = ps |> List.map fst |> Set.ofList
+            Set.difference (freeVars b) (Set.union funcNames paramNames))
+        |> Set.unionMany
+    // Exclude LetRec-bound function names from captured — they remain callable
+    // and their call sites will be rewritten by addExtraArgs from their own groups
+    let capturedSet = Set.difference (Set.intersect allFreeVars bound) (Set.ofSeq state.LetRecNames)
+    let captured = Set.toList capturedSet
+
+    if List.isEmpty captured then
+        // No free variables — keep as plain LetRec
+        let bindings' = bindings |> List.map (fun (n, ps, retTy, b) ->
+            let paramBound = ps |> List.map fst |> Set.ofList
+            (n, ps, retTy, convertExpr state (Set.union bound' paramBound) b))
+        bindings', bound', body
+    else
+        state.DidLetRecLift <- true
+        // Lambda-lift with shared env: pack all captured variables into a single
+        // tuple, pass ONE extra param instead of N. This avoids O(N*M) parameter
+        // cascade when many LetRec groups each capture from outer scope.
+        //
+        // But only the functions that actually need the env get it. A function
+        // needs the env iff it references a captured variable directly, OR it
+        // references a sibling function that needs the env (so it can forward
+        // it). Functions that need neither keep their original signature — this
+        // matters for code called "cold" through a raw pointer (e.g. a WndProc
+        // invoked by the OS), where no env argument can be supplied.
+        let envName = freshName state "lenv"
+        // A function initially needs the env iff it references a captured var.
+        // `needs` grows in the fixpoint below as call-site rewriting reveals
+        // transitive forwarding. addExtraArgs reads this mutable set.
+        let directNeed (b: L.Expr) =
+            not (Set.isEmpty (Set.intersect (freeVars b) capturedSet))
+        let mutable needs =
+            bindings |> List.choose (fun (n, _, _, b) -> if directNeed b then Some n else None) |> Set.ofList
+
+        // Helper: rewrite Apply chains and Call nodes targeting env-needing
+        // LetRec functions to include the env as a single extra argument.
+        let extraVarExprs = [L.Var(envName, TUnknown)]
+        let rec addExtraArgs (e: L.Expr) : L.Expr =
+            match e with
+            // Rewrite Apply chains: Apply(Var("f"), arg) → Apply(Apply(Var("f"), $env), arg)
+            | L.Apply _ ->
+                let rec collectApply expr acc =
+                    match expr with
+                    | L.Apply(inner, a) -> collectApply inner (a :: acc)
+                    | _ -> (expr, acc)
+                let (target, allArgs) = collectApply e []
+                match target with
+                | L.Var(name, _) when Set.contains name needs ->
+                    let allArgs' = allArgs |> List.map addExtraArgs
+                    (extraVarExprs @ allArgs') |> List.fold (fun f a -> L.Apply(f, a)) target
+                | _ ->
+                    let target' = addExtraArgs target
+                    let allArgs' = allArgs |> List.map addExtraArgs
+                    allArgs' |> List.fold (fun f a -> L.Apply(f, a)) target'
+            // Rewrite direct Call nodes (from previous closure-conversion passes)
+            | L.Call(None, name, tyArgs, retTy, args) when Set.contains name needs ->
+                L.Call(None, name, tyArgs, retTy, extraVarExprs @ (args |> List.map addExtraArgs))
+            | L.Let(n, ty, v, b) -> L.Let(n, ty, addExtraArgs v, addExtraArgs b)
+            | L.Seq(a, b) -> L.Seq(addExtraArgs a, addExtraArgs b)
+            | L.If(c, t, e2) -> L.If(addExtraArgs c, addExtraArgs t, addExtraArgs e2)
+            | L.LetRec(bs, b) ->
+                let bs' = bs |> List.map (fun (n, ps, rt, body) -> (n, ps, rt, addExtraArgs body))
+                L.LetRec(bs', addExtraArgs b)
+            | L.Block body -> L.Block(addExtraArgs body)
+            | L.Loop body -> L.Loop(addExtraArgs body)
+            | L.Break(d, vs) -> L.Break(d, vs |> List.map addExtraArgs)
+            | L.Return vs -> L.Return(vs |> List.map addExtraArgs)
+            | L.Op(op, args) -> L.Op(op, args |> List.map addExtraArgs)
+            | L.Call(target, name, tyArgs, retTy, args) ->
+                L.Call(target |> Option.map addExtraArgs, name, tyArgs, retTy, args |> List.map addExtraArgs)
+            | L.Builtin(name, args) -> L.Builtin(name, args |> List.map addExtraArgs)
+            | L.Alloc(tn, tag, fields) -> L.Alloc(tn, tag, fields |> List.map addExtraArgs)
+            | L.Field(e2, i) -> L.Field(addExtraArgs e2, i)
+            | L.ArrayGet(a, i) -> L.ArrayGet(addExtraArgs a, addExtraArgs i)
+            | L.ArraySet(a, i, v) -> L.ArraySet(addExtraArgs a, addExtraArgs i, addExtraArgs v)
+            | L.Set(n, v) -> L.Set(n, addExtraArgs v)
+            | L.Lambda(p, ty, b) -> L.Lambda(p, ty, addExtraArgs b)
+            | L.MakeClosure(n, env) -> L.MakeClosure(n, env |> List.map addExtraArgs)
+            | L.ClosureCall(cl, args) -> L.ClosureCall(addExtraArgs cl, args |> List.map addExtraArgs)
+            | L.Try(b, c, fb) ->
+                L.Try(addExtraArgs b,
+                      c |> Option.map (fun (v, ty, cb) -> (v, ty, addExtraArgs cb)),
+                      fb |> Option.map addExtraArgs)
+            | L.NewDelegate(ty, e2) -> L.NewDelegate(ty, addExtraArgs e2)
+            | L.LoadBox e2 -> L.LoadBox(addExtraArgs e2)
+            | L.AllocBox e2 -> L.AllocBox(addExtraArgs e2)
+            | L.StoreBox(e2, v) -> L.StoreBox(addExtraArgs e2, addExtraArgs v)
+            | L.LetType(name, layout, b) -> L.LetType(name, layout, addExtraArgs b)
+            // Remaining sub-expression-bearing nodes. Without these, an
+            // env-needing Call/Apply nested inside (e.g.) a FieldSet value
+            // — `record.field <- f x` — would fall through to `| _ -> e`
+            // and never get the env argument prepended, so f runs with a
+            // garbage env and faults on its first captured-var access.
+            | L.FieldSet(e2, i, v) -> L.FieldSet(addExtraArgs e2, i, addExtraArgs v)
+            | L.AddressSet(e2, v) -> L.AddressSet(addExtraArgs e2, addExtraArgs v)
+            | L.Tag e2 -> L.Tag(addExtraArgs e2)
+            | L.TagTest(e2, t) -> L.TagTest(addExtraArgs e2, t)
+            | L.Throw e2 -> L.Throw(addExtraArgs e2)
+            | L.AddressOf e2 -> L.AddressOf(addExtraArgs e2)
+            | L.TypeTest(e2, t) -> L.TypeTest(addExtraArgs e2, t)
+            | L.Upcast(e2, t) -> L.Upcast(addExtraArgs e2, t)
+            | L.Downcast(e2, t) -> L.Downcast(addExtraArgs e2, t)
+            | L.NewArray(t, args) -> L.NewArray(t, args |> List.map addExtraArgs)
+            | L.NewObj(t, args) -> L.NewObj(t, args |> List.map addExtraArgs)
+            | L.ILFieldGet(e2, tn, fn) -> L.ILFieldGet(e2 |> Option.map addExtraArgs, tn, fn)
+            | L.ILFieldSet(e2, tn, fn, v) ->
+                L.ILFieldSet(e2 |> Option.map addExtraArgs, tn, fn, addExtraArgs v)
+            | L.ObjectExpr(ty, baseCall, overrides) ->
+                L.ObjectExpr(ty, addExtraArgs baseCall,
+                             overrides |> List.map (fun (mn, ps, b) -> (mn, ps, addExtraArgs b)))
+            | _ -> e
+
+        // Grow `needs` to a fixpoint: a function needs the env if rewriting its
+        // body (passing the env to already-needing callees) introduces an
+        // envName reference — i.e. it must forward the env. addExtraArgs handles
+        // both Call and Apply targets, so this catches direct calls that
+        // freeVars alone would miss.
+        let mutable changed = true
+        while changed do
+            changed <- false
+            for (n, _, _, b) in bindings do
+                if not (Set.contains n needs) && Set.contains envName (freeVars (addExtraArgs b)) then
+                    needs <- Set.add n needs
+                    changed <- true
+
+        // Build Field extractions only for vars actually used by a specific body
+        let capturedWithIndex = captured |> List.mapi (fun i v -> (i, v))
+        let prependExtracts (usedVars: Set<string>) (b: L.Expr) : L.Expr =
+            let needed = capturedWithIndex |> List.filter (fun (_, v) -> Set.contains v usedVars)
+            List.foldBack (fun (i, v) acc ->
+                L.Let(v, TUnknown, L.Field(L.Var(envName, TUnknown), i), acc))
+                needed b
+
+        // Rewrite bindings. Env-needing functions get the env param + captured
+        // var extractions; the rest keep their original signature.
+        let envParam = [(envName, TUnknown)]
+        let bindings' = bindings |> List.map (fun (n, ps, retTy, b) ->
+            let rewritten = addExtraArgs b
+            if Set.contains n needs then
+                let newParams = envParam @ ps
+                let paramBound = newParams |> List.map fst |> Set.ofList
+                // Only extract captured vars that are free in this function's rewritten body
+                let bodyFree = freeVars rewritten
+                let bodyWithExtracts = prependExtracts bodyFree rewritten
+                (n, newParams, retTy, convertExpr state (Set.union bound' paramBound) bodyWithExtracts)
+            else
+                let paramBound = ps |> List.map fst |> Set.ofList
+                (n, ps, retTy, convertExpr state (Set.union bound' paramBound) rewritten))
+
+        // Rewrite the body: create env tuple, rewrite call sites, then convert
+        let rewrittenBody = addExtraArgs body
+        let envTypeName = freshName state "LEnvT"
+        let envTuple = L.Alloc(envTypeName, 0, captured |> List.map (fun v -> L.Var(v, TUnknown)))
+        let bodyWithEnv = L.Let(envName, TUnknown, envTuple, rewrittenBody)
+        // bodyWithEnv is a Let binding envName; the spine walker adds it to `bound`.
+        bindings', bound', bodyWithEnv
+
+/// Iteratively convert a chain of Let/Seq/LetRec/LetType nodes along their
+/// body position, then rebuild it innermost-first. Same evaluation order and
+/// scoping as converting each node recursively.
+and private convertSpine (state: ConvertState) (bound: Set<string>) (expr: L.Expr) : L.Expr =
+    let frames = System.Collections.Generic.Stack<L.Expr -> L.Expr>()
+    let mutable cur = expr
+    let mutable bound = bound
+    let mutable result = None
+    while result.IsNone do
+        match cur with
+        | L.Let(name, ty, value, body) ->
+            let value' = convertExpr state bound value
+            // If value is a closure, record so Call(name,...) → ClosureCall
+            match value' with
+            | L.MakeClosure _ -> state.ClosureNames.Add(name) |> ignore
+            | _ -> ()
+            frames.Push(fun b -> L.Let(name, ty, value', b))
+            bound <- Set.add name bound
+            cur <- body
+        | L.Seq(a, b) ->
+            let a' = convertExpr state bound a
+            frames.Push(fun b' -> L.Seq(a', b'))
+            cur <- b
+        | L.LetType(name, layout, body) ->
+            frames.Push(fun b -> L.LetType(name, layout, b))
+            cur <- body
+        | L.LetRec(bindings, body) ->
+            let bindings', bodyBound, body' = convertLetRecHead state bound bindings body
+            frames.Push(fun b -> L.LetRec(bindings', b))
+            bound <- bodyBound
+            cur <- body'
+        | _ ->
+            result <- Some(convertExpr state bound cur)
+    let mutable r = result.Value
+    while frames.Count > 0 do
+        r <- frames.Pop() r
+    r
+
+// ============================================================================
+// Constant propagation of immutable literal bindings
+// ============================================================================
+
+/// Names that are ever assigned (Set) or have their address taken anywhere.
+/// Bindings with these names are never treated as constants.
+let private collectAssignedNames (expr: L.Expr) : HashSet<string> =
+    let names = HashSet<string>()
+    let stack = Stack<L.Expr>()
+    stack.Push expr
+    let pushAll (es: L.Expr list) = for e in es do stack.Push e
+    while stack.Count > 0 do
+        match stack.Pop() with
+        | L.Set(n, v) -> names.Add n |> ignore; stack.Push v
+        | L.AddressOf(L.Var(n, _)) -> names.Add n |> ignore
+        | L.AddressSet(L.Var(n, _), v) -> names.Add n |> ignore; stack.Push v
+        | L.Lit _ | L.Var _ | L.Null _ | L.Continue _ | L.Rethrow | L.DefaultValue _ | L.EnvGet _ -> ()
+        | L.Let(_, _, v, b) -> stack.Push v; stack.Push b
+        | L.LetRec(bs, b) -> for (_, _, _, e) in bs do stack.Push e
+                             stack.Push b
+        | L.Lambda(_, _, b) | L.Block b | L.Loop b | L.LetType(_, _, b) -> stack.Push b
+        | L.Seq(a, b) | L.Apply(a, b) | L.ArrayGet(a, b) | L.FieldSet(a, _, b)
+        | L.StoreBox(a, b) | L.AddressSet(a, b) -> stack.Push a; stack.Push b
+        | L.If(c, t, e) | L.ArraySet(c, t, e) -> stack.Push c; stack.Push t; stack.Push e
+        | L.Break(_, vs) | L.Return vs | L.Op(_, vs) | L.Builtin(_, vs) | L.Alloc(_, _, vs)
+        | L.NewArray(_, vs) | L.NewObj(_, vs) | L.MakeClosure(_, vs) -> pushAll vs
+        | L.Call(t, _, _, _, args) -> Option.iter stack.Push t; pushAll args
+        | L.ClosureCall(c, args) -> stack.Push c; pushAll args
+        | L.Field(e, _) | L.Tag e | L.TagTest(e, _) | L.Throw e | L.TypeTest(e, _)
+        | L.Upcast(e, _) | L.Downcast(e, _) | L.AddressOf e | L.NewDelegate(_, e)
+        | L.LoadBox e | L.AllocBox e -> stack.Push e
+        | L.Try(b, c, f) -> stack.Push b; Option.iter (fun (_, _, cb) -> stack.Push cb) c; Option.iter stack.Push f
+        | L.ILFieldGet(e, _, _) -> Option.iter stack.Push e
+        | L.ILFieldSet(e, _, _, v) -> Option.iter stack.Push e; stack.Push v
+        | L.ObjectExpr(_, bc, ovs) -> stack.Push bc; for (_, _, b) in ovs do stack.Push b
+    names
+
+let private isInlinableLit (lit: L.Literal) =
+    match lit with
+    | L.LInt _ | L.LBool _ | L.LChar _ | L.LFloat _ -> true
+    | L.LString _ | L.LUnit -> false
+
+/// Replace references to immutable variables bound directly to a scalar
+/// literal (e.g. module-level `let stride = 256`) with the literal. Otherwise
+/// every function using such a constant captures it through its closure /
+/// lambda-lifted environment and loads it from memory on each use. The
+/// binding itself is kept. Scoping: a rebinding of the same name (Let, lambda
+/// or function parameter, LetRec name, catch variable) shadows the constant.
+let private propagateConstants (expr: L.Expr) : L.Expr =
+    let assigned = collectAssignedNames expr
+    let rec go (env: Map<string, L.Literal>) (e: L.Expr) : L.Expr =
+        if env.IsEmpty then goNoEnv env e else goNoEnv env e
+    and goNoEnv (env: Map<string, L.Literal>) (e: L.Expr) : L.Expr =
+        let g = go env
+        let shadow (names: string seq) = names |> Seq.fold (fun (m: Map<string, L.Literal>) n -> m.Remove n) env
+        match e with
+        | L.Var(n, _) ->
+            match env.TryFind n with
+            | Some lit -> L.Lit lit
+            | None -> e
+        | L.Lit _ | L.Null _ | L.Continue _ | L.Rethrow | L.DefaultValue _ | L.EnvGet _ -> e
+        | L.Let _ | L.Seq _ | L.LetRec _ | L.LetType _ -> goSpine env e
+        | L.Set(n, v) -> L.Set(n, g v)
+        | L.Lambda(p, ty, b) -> L.Lambda(p, ty, go (shadow [p]) b)
+        | L.If(c, t, el) -> L.If(g c, g t, g el)
+        | L.Block b -> L.Block(g b)
+        | L.Loop b -> L.Loop(g b)
+        | L.Break(d, vs) -> L.Break(d, List.map g vs)
+        | L.Return vs -> L.Return(List.map g vs)
+        | L.Op(op, args) -> L.Op(op, List.map g args)
+        | L.Call(t, n, ta, rt, args) -> L.Call(Option.map g t, n, ta, rt, List.map g args)
+        | L.Apply(f, a) -> L.Apply(g f, g a)
+        | L.Builtin(n, args) -> L.Builtin(n, List.map g args)
+        | L.Alloc(tn, tag, fs) -> L.Alloc(tn, tag, List.map g fs)
+        | L.Field(x, i) -> L.Field(g x, i)
+        | L.Tag x -> L.Tag(g x)
+        | L.TagTest(x, t) -> L.TagTest(g x, t)
+        | L.FieldSet(x, i, v) -> L.FieldSet(g x, i, g v)
+        | L.NewArray(ty, es) -> L.NewArray(ty, List.map g es)
+        | L.ArrayGet(a, i) -> L.ArrayGet(g a, g i)
+        | L.ArraySet(a, i, v) -> L.ArraySet(g a, g i, g v)
+        | L.Throw x -> L.Throw(g x)
+        | L.Try(b, c, f) ->
+            L.Try(g b, c |> Option.map (fun (v, ty, cb) -> (v, ty, go (shadow [v]) cb)), Option.map g f)
+        | L.TypeTest(x, ty) -> L.TypeTest(g x, ty)
+        | L.NewObj(ty, args) -> L.NewObj(ty, List.map g args)
+        | L.Upcast(x, ty) -> L.Upcast(g x, ty)
+        | L.Downcast(x, ty) -> L.Downcast(g x, ty)
+        | L.ILFieldGet(x, tn, fn) -> L.ILFieldGet(Option.map g x, tn, fn)
+        | L.ILFieldSet(x, tn, fn, v) -> L.ILFieldSet(Option.map g x, tn, fn, g v)
+        | L.AddressOf _ -> e          // never substitute under address-of
+        | L.AddressSet(x, v) -> L.AddressSet(x, g v)
+        | L.NewDelegate(ty, x) -> L.NewDelegate(ty, g x)
+        | L.ObjectExpr(ty, bc, ovs) ->
+            L.ObjectExpr(ty, g bc, ovs |> List.map (fun (n, ps, b) -> (n, ps, go (shadow (List.map fst ps)) b)))
+        | L.MakeClosure(n, envs) -> L.MakeClosure(n, List.map g envs)
+        | L.ClosureCall(c, args) -> L.ClosureCall(g c, List.map g args)
+        | L.AllocBox x -> L.AllocBox(g x)
+        | L.LoadBox x -> L.LoadBox(g x)
+        | L.StoreBox(x, v) -> L.StoreBox(g x, g v)
+    /// Binding spine walked iteratively (the whole program is one long chain).
+    and goSpine (env0: Map<string, L.Literal>) (e0: L.Expr) : L.Expr =
+        let frames = Stack<L.Expr -> L.Expr>()
+        let mutable env = env0
+        let mutable cur = e0
+        let mutable result = None
+        while result.IsNone do
+            match cur with
+            | L.Let(n, ty, v, b) ->
+                let v' = go env v
+                frames.Push(fun b' -> L.Let(n, ty, v', b'))
+                env <-
+                    match v' with
+                    | L.Lit lit when isInlinableLit lit && not (assigned.Contains n) -> env.Add(n, lit)
+                    | _ -> env.Remove n
+                cur <- b
+            | L.Seq(a, b) ->
+                let a' = go env a
+                frames.Push(fun b' -> L.Seq(a', b'))
+                cur <- b
+            | L.LetRec(bs, b) ->
+                env <- bs |> List.fold (fun (m: Map<string, L.Literal>) (n, _, _, _) -> m.Remove n) env
+                let bs' = bs |> List.map (fun (n, ps, rt, body) ->
+                    let inner = ps |> List.fold (fun (m: Map<string, L.Literal>) (p, _) -> m.Remove p) env
+                    (n, ps, rt, go inner body))
+                frames.Push(fun b' -> L.LetRec(bs', b'))
+                cur <- b
+            | L.LetType(n, layout, b) ->
+                frames.Push(fun b' -> L.LetType(n, layout, b'))
+                cur <- b
+            | _ -> result <- Some(go env cur)
+        let mutable r = result.Value
+        while frames.Count > 0 do
+            r <- frames.Pop() r
+        r
+    if System.Environment.GetEnvironmentVariable("FSC_NO_CONSTPROP") = "1" then expr
+    else go Map.empty expr
+
 // ============================================================================
 // Entry point
 // ============================================================================
@@ -725,8 +954,14 @@ let rec private convertExpr (state: ConvertState) (bound: Set<string>) (expr: L.
 let convert (expr: L.Expr) : L.Expr =
     // Pre-box mutable variables captured by LetRec bindings.
     // This must happen before closure conversion so boxes are shared across all functions.
+    let expr = propagateConstants expr
     let capturedMuts = findCapturedMutables expr
     let preBoxed = if Set.isEmpty capturedMuts then expr else preBoxMutables capturedMuts expr
+    if System.Environment.GetEnvironmentVariable("FSC_BOXSTATS") = "1" then
+        eprintfn "[boxstats] candidates=%d boxed=%d unboxed-same-name=%d: %s" capturedMuts.Count
+            boxedNames.Count unboxedCandidates (String.concat " " boxedNames)
+    boxedNames.Clear()
+    unboxedCandidates <- 0
 
     // Collect method names from ObjectExpr overrides and instance Call sites
     let methodNames = collectMethodNames preBoxed Set.empty

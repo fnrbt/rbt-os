@@ -106,10 +106,102 @@ let private getFullTypeName (t: FSharpType) =
         | None -> t.TypeDefinition.DisplayName
     else t.Format(FSharpDisplayContext.Empty)
 
+/// Names of local values are made unique by their declaration position:
+/// later passes key many decisions on names (closure-vs-direct call,
+/// captured-mutable boxing, ...), so a local `helper` used to turn calls of a
+/// top-level `helper` elsewhere into closure calls ("Variable helper not in
+/// scope"). Module-level values and members keep their compiled names.
+/// Module-level value names defined in more than one module of the
+/// compilation (set by setTopLevelDecls before lowering). Multi-file builds
+/// merge every module into one flat scope, so two `f`s used to bind every
+/// use to the first one; these get "<name>@<Module.Path>" instead.
+let private dupTopNames = System.Collections.Generic.HashSet<string>()
+
+let private isModuleLevel (v: FSharpMemberOrFunctionOrValue) =
+    v.IsModuleValueOrMember && not v.IsMember
+    && (match v.DeclaringEntity with Some e -> e.IsFSharpModule | None -> false)
+
+/// Record which module-level names are defined in more than one module.
+let setTopLevelDecls (decls: FSharpImplementationFileDeclaration list) =
+    dupTopNames.Clear()
+    let owners = System.Collections.Generic.Dictionary<string, Set<string>>()
+    let rec walk (ds: FSharpImplementationFileDeclaration list) =
+        for d in ds do
+            match d with
+            | FSharpImplementationFileDeclaration.Entity(_, sub) -> walk sub
+            | FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(v, _, _) when isModuleLevel v ->
+                let owner = match v.DeclaringEntity with Some e -> e.FullName | None -> ""
+                let n = v.CompiledName
+                let cur = match owners.TryGetValue n with | true, x -> x | _ -> Set.empty
+                owners.[n] <- Set.add owner cur
+            | _ -> ()
+    walk decls
+    for kv in owners do
+        if kv.Value.Count > 1 then
+            dupTopNames.Add(kv.Key) |> ignore
+            if System.Environment.GetEnvironmentVariable("FSC_NAMESTATS") = "1" then
+                eprintfn "[names] %s defined in: %s" kv.Key (String.concat ", " kv.Value)
+
+/// Source file -> its index in the compilation order (set by Main). Local
+/// names embed this, never a path or a String.GetHashCode (randomised per
+/// process), so output is identical across runs, cwds and TMPDIRs.
+let private fileIndex = Dictionary<string, int>()
+let setFileOrder (files: string seq) =
+    fileIndex.Clear()
+    files |> Seq.iteri (fun i f -> if not (fileIndex.ContainsKey f) then fileIndex.[f] <- i)
+let private fileTag (file: string) =
+    match fileIndex.TryGetValue file with
+    | true, i -> i
+    | _ ->
+        // not a compiled file (should not happen): stable FNV-1a of the base name
+        let mutable h = 2166136261u
+        for c in System.IO.Path.GetFileName file do
+            h <- (h ^^^ uint32 c) * 16777619u
+        100000 + int (h % 100000u)
+
+/// File tag used in local names ("x@<tag>_<line>_<col>") -> file
+let fileOfHash = Dictionary<int, string>()
+
 let private memberName (v: FSharpMemberOrFunctionOrValue) =
-    v.CompiledName
+    let n = v.CompiledName
+    if v.IsModuleValueOrMember then
+        if dupTopNames.Count > 0 && dupTopNames.Contains n && isModuleLevel v then
+            match v.DeclaringEntity with
+            | Some e -> sprintf "%s@%s" n e.FullName
+            | None -> n
+        else n
+    else
+        try
+            let r = v.DeclarationLocation
+            let h = fileTag r.FileName
+            fileOfHash.[h] <- r.FileName
+            sprintf "%s@%d_%d_%d" n h r.StartLine r.StartColumn
+        with _ -> n
 
 /// Get the tag (index) of a union case by finding it in its declaring type
+
+/// [<NoAlloc>] functions found by setNoAllocDecls: lowered name -> (file, line)
+let noAllocFuncs = Dictionary<string, string * int>()
+
+/// Record the module-level functions carrying [<NoAlloc>] (call after
+/// setTopLevelDecls, so names match the lowered ones).
+let setNoAllocDecls (decls: FSharpImplementationFileDeclaration list) =
+    noAllocFuncs.Clear()
+    let rec walk (ds: FSharpImplementationFileDeclaration list) =
+        for d in ds do
+            match d with
+            | FSharpImplementationFileDeclaration.Entity(_, sub) -> walk sub
+            | FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(v, _, _) ->
+                let isNoAlloc =
+                    v.Attributes |> Seq.exists (fun a ->
+                        let n = a.AttributeType.DisplayName
+                        n = "NoAllocAttribute" || n = "NoAlloc")
+                if isNoAlloc then
+                    let r = v.DeclarationLocation
+                    noAllocFuncs.[memberName v] <- (r.FileName, r.StartLine)
+            | _ -> ()
+    walk decls
+
 let private unionCaseTag (uc: FSharpUnionCase) =
     try
         let parentCases = uc.ReturnType.TypeDefinition.UnionCases
@@ -292,6 +384,58 @@ let private tryLowerOperator (gen: NameGen) (v: FSharpMemberOrFunctionOrValue) (
 // Expression lowering
 // ============================================================================
 
+/// Is `e` the FCS curried eta-adapter for the closure variable `clo`, i.e.
+///   fun a1 -> let c2 = clo a1 in fun a2 -> let c3 = c2 a2 in ... fun an -> cn an
+let rec private isEtaAdapterOf (clo: string) (e: Expr) : bool =
+    match e with
+    | Lambda(p, _, Apply(Var(c, _), Var(a, _))) -> c = clo && a = p
+    | Lambda(p, _, Let(next, _, Apply(Var(c, _), Var(a, _)), rest)) when c = clo && a = p ->
+        isEtaAdapterOf next rest
+    | _ -> false
+
+/// Set while lowering the body of a lambda whose body is another lambda
+let mutable private inLambdaChain = false
+
+/// Partial-application adapter `fun p1 .. pn -> f a1 .. ak p1 .. pn`: bind
+/// every supplied scalar variable argument (not one of the p's) to a fresh
+/// local outside the lambda, so it is read when the adapter is created.
+let private hoistPartialArgs (gen: NameGen) (lam: Expr) : Expr =
+    let rec peel (e: Expr) (ps: string list) =
+        match e with
+        | Lambda(p, _, b) -> peel b (p :: ps)
+        | _ -> e, ps
+    let inner, ps = peel lam []
+    let isScalar (t: Ty) =
+        match t with
+        | TInt _ | TFloat | TBool | TChar | TString -> true
+        | _ -> false
+    let args =
+        match inner with
+        | Call(_, _, _, _, args) -> args
+        | _ -> []
+    let hoist =
+        args |> List.choose (fun a ->
+            match a with
+            | Var(n, t) when isScalar t && not (List.contains n ps) -> Some (n, t)
+            | _ -> None)
+        |> List.distinct
+    if hoist.IsEmpty then lam
+    else
+        let temps = hoist |> List.map (fun (n, t) -> n, t, gen.Fresh "pa")
+        let sub (e: Expr) =
+            match e with
+            | Var(n, t) ->
+                match temps |> List.tryFind (fun (m, _, _) -> m = n) with
+                | Some (_, _, tmp) -> Var(tmp, t)
+                | None -> e
+            | _ -> e
+        let rec rebuild (e: Expr) =
+            match e with
+            | Lambda(p, t, b) -> Lambda(p, t, rebuild b)
+            | Call(tg, n, ta, rt, xs) -> Call(tg, n, ta, rt, List.map sub xs)
+            | _ -> e
+        List.foldBack (fun (n, t, tmp) acc -> Let(tmp, t, Var(n, t), acc)) temps (rebuild lam)
+
 let rec lowerExpr (gen: NameGen) (expr: FSharpExpr) : Expr =
     match expr with
     | P.DebugPoint(_, inner) ->
@@ -314,7 +458,26 @@ let rec lowerExpr (gen: NameGen) (expr: FSharpExpr) : Expr =
         match tryMatchForInList gen v rhs body with
         | Some result -> result
         | None ->
-        Let(memberName v, lowerType v.FullType, lowerExpr gen rhs, lowerExpr gen body)
+        let value = lowerExpr gen rhs
+        let body = lowerExpr gen body
+        // FCS eta-expands an applied function *value* of curried type into an
+        // adapter that calls it one argument at a time:
+        //   let clo1 = <f> in fun a1 -> let clo2 = clo1 a1 in fun a2 -> clo2 a2
+        // (e.g. every `printfn "%d %d %d" x y z`). Closure conversion flattens the
+        // lambda chain <f> into one n-ary closure but each `cloK aK` call passes a
+        // single argument, so args 2..n arrived as stale registers (printfn's 3rd
+        // arg printed garbage). When <f> is itself a lambda (pure), the adapter is
+        // equivalent to <f>, so drop it and let the call site apply <f> directly.
+        // Temporaries hoisted out of a partial-application adapter
+        // (hoistPartialArgs) go above the binding, so `let g = <lambda>`
+        // keeps the shape closure conversion recognises.
+        let rec floatTemps (value: Expr) =
+            match value with
+            | Let(t, ty, rhs, inner) when t.StartsWith "$pa_" -> Let(t, ty, rhs, floatTemps inner)
+            | _ -> Let(memberName v, lowerType v.FullType, value, body)
+        match value with
+        | Lambda _ when isEtaAdapterOf (memberName v) body -> value
+        | _ -> floatTemps value
 
     | P.LetRec(bindings, body) ->
         let lowered = bindings |> List.map (fun (v, rhs, _dbg) ->
@@ -326,7 +489,24 @@ let rec lowerExpr (gen: NameGen) (expr: FSharpExpr) : Expr =
         LetRec(lowered, lowerExpr gen body)
 
     | P.Lambda(v, body) ->
-        Lambda(memberName v, lowerType v.FullType, lowerExpr gen body)
+        // Only the outermost lambda of a chain hoists (inner ones see the flag)
+        let nested = inLambdaChain
+        inLambdaChain <- (match body with P.Lambda _ -> true | _ -> false)
+        let loweredBody = try lowerExpr gen body finally inLambdaChain <- nested
+        let lam = Lambda(memberName v, lowerType v.FullType, loweredBody)
+        // A partial application `f x` of a known function arrives as the
+        // compiler-generated adapter `fun arg@ -> f x arg@`. F# evaluates the
+        // supplied arguments when the partial application is made, so a
+        // variable argument must be read now, not when the adapter runs
+        // (`tab.[i] <- show i` in a loop captured the final i).
+        // (adapter params: "argN@", or copies of the callee's parameter
+        // names marked compiler-generated; a user's `fun () -> ..` has the
+        // compiler-generated "unitVarN" and must keep reading at call time)
+        if not nested
+           && (v.LogicalName.EndsWith "@"
+               || (v.IsCompilerGenerated && not (v.LogicalName.StartsWith "unitVar"))) then
+            hoistPartialArgs gen lam
+        else lam
 
     | P.ValueSet(v, value) ->
         Set(memberName v, lowerExpr gen value)
@@ -720,26 +900,29 @@ and private parseFormatSegments (fmt: string) : (string option * char option) li
     let mutable result = []
     let mutable i = 0
     let mutable litStart = 0
+    // Literal text from %% escapes, carried into the next segment's literal
+    let mutable pending = ""
     while i < fmt.Length do
         if fmt.[i] = '%' && i + 1 < fmt.Length then
-            let lit = if i > litStart then Some(fmt.[litStart..i-1]) else None
+            let litText = pending + (if i > litStart then fmt.[litStart..i-1] else "")
             let spec = fmt.[i + 1]
             if spec = '%' then
-                // %% → literal %
-                let litBefore = if i > litStart then fmt.[litStart..i-1] + "%" else "%"
-                litStart <- i + 2
+                // %% → literal %, accumulated into the next literal
+                pending <- litText + "%"
                 i <- i + 2
-                // Don't add segment yet, accumulate into next literal
-                result <- result  // nop, will be picked up by next segment
+                litStart <- i
             else
+                let lit = if litText.Length > 0 then Some litText else None
+                pending <- ""
                 result <- result @ [(lit, Some spec)]
                 i <- i + 2
                 litStart <- i
         else
             i <- i + 1
     // Trailing literal
-    if litStart < fmt.Length then
-        result <- result @ [(Some(fmt.[litStart..fmt.Length-1]), None)]
+    let trailing = pending + (if litStart < fmt.Length then fmt.[litStart..fmt.Length-1] else "")
+    if trailing.Length > 0 then
+        result <- result @ [(Some trailing, None)]
     result
 
 and private desugarPrintfn (gen: NameGen) (fmt: string) (withNewline: bool) : Expr =
@@ -747,11 +930,12 @@ and private desugarPrintfn (gen: NameGen) (fmt: string) (withNewline: bool) : Ex
     // Collect specifiers to determine how many args we need
     let specifiers = segments |> List.choose (fun (_, spec) -> spec)
     if specifiers.IsEmpty then
-        // No format specifiers — just print the literal
-        let arg = gen.Fresh("_u")
+        // No format specifiers: `printfn "text"` has type unit (FCS does not
+        // apply it to anything), so print directly. Wrapping this in a lambda
+        // made every argument-less printfn a silent no-op.
+        let text = segments |> List.choose fst |> String.concat ""
         let printName = if withNewline then "print_str_ln" else "print_str"
-        let printCall = Builtin(printName, [Lit(LString fmt)])
-        Lambda(arg, TUnit, printCall)
+        Builtin(printName, [Lit(LString text)])
     else
         // Build nested lambdas: one per specifier
         // The innermost lambda prints the last segment and returns unit
@@ -782,7 +966,13 @@ and private desugarPrintfn (gen: NameGen) (fmt: string) (withNewline: bool) : Ex
             | Some 'f' | Some 'g' | Some 'e' ->
                 bodyParts <- bodyParts @ [Builtin("print_float", [Var(argNames.[argIdx], argTypes.[argIdx])])]
                 argIdx <- argIdx + 1
-            | _ -> ()
+            | Some _ ->
+                // Other specifiers (%x, %A, %c, ...): no dedicated printer, print
+                // the raw integer, but always consume the argument so the
+                // following specifiers stay aligned with their arguments.
+                bodyParts <- bodyParts @ [Builtin("print_int", [Var(argNames.[argIdx], argTypes.[argIdx])])]
+                argIdx <- argIdx + 1
+            | None -> ()
 
         // Add newline at end if withNewline
         if withNewline then
@@ -813,9 +1003,9 @@ and private desugarSprintf (gen: NameGen) (fmt: string) : Expr =
     let segments = parseFormatSegments fmt
     let specifiers = segments |> List.choose (fun (_, spec) -> spec)
     if specifiers.IsEmpty then
-        // No format specifiers: just return the literal string
-        let arg = gen.Fresh("_u")
-        Lambda(arg, TUnit, Lit(LString fmt))
+        // No format specifiers: `sprintf "text"` has type string, so it is the
+        // literal itself (not a function of unit).
+        Lit(LString(segments |> List.choose fst |> String.concat ""))
     else
         let argNames = specifiers |> List.map (fun _ -> gen.Fresh("sArg"))
         let argTypes = specifiers |> List.map (fun spec ->
@@ -1532,6 +1722,8 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
         Call(None, "$rt_cleanerCount", [], TInt W64, [])
     | "cleanerCap" ->
         Call(None, "$rt_cleanerCap", [], TInt W64, [])
+    | "cleanerTableGrow" ->
+        Call(None, "$rt_cleanerTableGrow", [], TInt W64, loweredArgs)
 
     | _ ->
         let target = objOpt |> Option.map (lowerExpr gen)
@@ -1636,6 +1828,9 @@ let rec lowerDeclaration (gen: NameGen) (decl: FSharpImplementationFileDeclarati
     match decl with
     | FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(v, curriedArgs, body) ->
         if isAutoGeneratedMember v then []
+        // Crypto intrinsic stubs (userPrelude) are never called as functions;
+        // dropping them keeps images that don't use crypto byte-identical.
+        elif isCryptoIntrinsicStub v then []
         else
         let name = memberName v
         let allParams =
@@ -1650,6 +1845,14 @@ let rec lowerDeclaration (gen: NameGen) (decl: FSharpImplementationFileDeclarati
 
     | FSharpImplementationFileDeclaration.InitAction(expr) ->
         [DoDecl(lowerExpr gen expr)]
+
+and private isCryptoIntrinsicStub (v: FSharpMemberOrFunctionOrValue) =
+    v.Attributes |> Seq.exists (fun attr ->
+        let n = attr.AttributeType.DisplayName
+        (n = "CompilerIntrinsicAttribute" || n = "CompilerIntrinsic")
+        && (match attr.ConstructorArguments |> Seq.toList with
+            | [(_, (:? string as iname))] -> iname.StartsWith("crypto_")
+            | _ -> false))
 
 /// Check if a declaration is compiler-generated (auto-generated structural equality, comparison, etc.)
 and private isCompilerGenerated (decl: FSharpImplementationFileDeclaration) =

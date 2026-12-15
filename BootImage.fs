@@ -42,7 +42,27 @@ let private alignTo boundary value =
 /// and calls fsc code with RDI = context pointer (stack-allocated, zeroed).
 /// Sets up the function table so indirect calls through [R14+FuncTableBase] work.
 /// funcTable: list of (name, offset) pairs from compiled module.
-let generateUefiStub (funcTable: (string * int) list) : byte[] =
+/// Tables appended after the code (and string blob) in a UEFI image. All
+/// offsets are relative to the code base (= the stub's end = func offset 0).
+type UefiImageTables = {
+    TypeDescOff: int; TypeDescCount: int
+    StackMapOff: int; StackMapCount: int
+    FuncGcInfoOff: int; FuncGcInfoCount: int
+    /// code offset of $rt_cheneyCollect; -1 = no collector (ctx[72] stays 0)
+    CheneyOffset: int
+    /// symbol table offset; -1 = none
+    SymTabOff: int
+}
+
+let rec generateUefiStub (funcTable: (string * int) list) : byte[] =
+    generateUefiStubEx funcTable None
+
+/// UEFI entry stub. With tables: wires the process GC (ctx[72] = collector,
+/// ctx[80/88] type descs, ctx[96/104] stack maps, ctx[176/184] func GC info)
+/// and publishes the symbol table in the boot-info page. ctx[192] is always
+/// the code base, and kernel main is entered with RBP = 0 (end of the frame
+/// chain for the GC's and the panic handler's stack walks).
+and generateUefiStubEx (funcTable: (string * int) list) (tables: UefiImageTables option) : byte[] =
     let numFuncs = funcTable.Length
     let funcTableBytes = numFuncs * 8
     let funcTableAligned = alignTo 16 funcTableBytes
@@ -106,6 +126,25 @@ let generateUefiStub (funcTable: (string * int) list) : byte[] =
     // Context pointer in R15 for boot handoff setup.
     w (leaRegMemDisp32 Reg.R15 Reg.RSP stackCtxOffset)
 
+    // RBX = code base here. ctx[192] = code base; GC tables + collector.
+    w (movMemDisp32Reg Reg.R15 192 Reg.RBX)
+    match tables with
+    | Some t when t.CheneyOffset >= 0 ->
+        let ctxPtr (ctxOff: int) (codeOff: int) =
+            w (leaRegMemDisp32 Reg.RAX Reg.RBX codeOff)
+            w (movMemDisp32Reg Reg.R15 ctxOff Reg.RAX)
+        let ctxImm (ctxOff: int) (v: int) =
+            w (X64.movImm32 Reg.RAX (uint32 v))
+            w (movMemDisp32Reg Reg.R15 ctxOff Reg.RAX)
+        if t.TypeDescCount > 0 then ctxPtr 80 t.TypeDescOff
+        ctxImm 88 t.TypeDescCount
+        ctxPtr 96 t.StackMapOff
+        ctxImm 104 t.StackMapCount
+        ctxPtr 176 t.FuncGcInfoOff
+        ctxImm 184 t.FuncGcInfoCount
+        ctxPtr 72 t.CheneyOffset
+    | _ -> ()
+
     // Helper: write RAX to context[offset].
     let writeCtxRax (offset: int) =
         if offset < 128 then
@@ -118,7 +157,89 @@ let generateUefiStub (funcTable: (string * int) list) : byte[] =
         w (X64.movImm64 Reg.RAX (uint64 value))
         writeCtxRax offset
 
-    // --- Query UEFI GOP and store at physical 0x1000 ---
+    // --- Boot-info page (AllocatePages, EfiLoaderData), pointer in ctx[64] ---
+    // Layout (all little-endian), version 1:
+    //   +0x00 u64 GOP FrameBufferBase      +0x08 u64 GOP FrameBufferSize
+    //   +0x10 u32 HorizontalResolution     +0x14 u32 VerticalResolution
+    //   +0x18 u32 PixelsPerScanLine        +0x1C u32 PixelFormat
+    //   +0x20 u32 0x474F5021 "GOP!" if the GOP fields are valid, else 0
+    //   +0x28 u64 EFI_SYSTEM_TABLE*  (ConfigurationTable stays valid after
+    //             ExitBootServices: use it to find ACPI/SMBIOS)
+    //   +0x30 u64 EFI ImageHandle
+    //   +0x38 u64 version (= 2; 1 had no +0x40/+0x48)
+    //   +0x40 u64 symbol table address, 0 if none (format: Main.fs
+    //             buildSymTab; also written as a sidecar <image>.map)
+    //   +0x48 u64 code base: address of code offset 0 (same as ctx[192]);
+    //             a return address A is in function code offset A - base
+    // The final UEFI memory map is in ctx[40] (base), ctx[48] (descriptor
+    // count) and ctx[56] (descriptor size), as before. If the allocation
+    // fails ctx[64] is 0.
+    // (Legacy: unless FSC_LEGACY_GOP_1000=0, the GOP fields are also written
+    // to physical 0x1000..0x1023 for OS code that still reads them there.
+    // That memory is not ours on real firmware: migrate to ctx[64].)
+    let legacyGop = Environment.GetEnvironmentVariable("FSC_LEGACY_GOP_1000") <> "0"
+    w (X64.subImm32 Reg.RSP 40)
+    w (X64.xorRegReg Reg.RAX Reg.RAX)
+    w (movMemDisp32Reg Reg.RSP 32 Reg.RAX)
+    w (X64.xorRegReg Reg.RCX Reg.RCX)               // AllocateAnyPages
+    w (X64.movImm32 Reg.RDX 2u)                     // EfiLoaderData
+    w (X64.movImm32 Reg.R8 1u)                      // 1 page
+    w (leaRegMemDisp8 Reg.R9 Reg.RSP 32y)
+    w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y)
+    w (callMemDisp32 Reg.RAX 0x28)
+    w (X64.movRegReg Reg.RCX Reg.RAX)               // EFI_STATUS: nonzero = error
+    w (movRegMemDisp32 Reg.RAX Reg.RSP 32)
+    w (X64.addImm32 Reg.RSP 40)
+    w (X64.testRegReg Reg.RCX Reg.RCX)              // (after the add: it sets flags)
+    let jzBootOkPos = int ms.Position
+    w (X64.jeRel32 0)
+    w (X64.xorRegReg Reg.RAX Reg.RAX)               // failed: ctx[64] = 0
+    let bootOkTarget = int ms.Position
+    let jeLen = (X64.jeRel32 0).Length
+    let patchedJe = X64.jeRel32 (int32 (bootOkTarget - (jzBootOkPos + jeLen)))
+    ms.Seek(int64 jzBootOkPos, SeekOrigin.Begin) |> ignore
+    ms.Write(patchedJe, 0, patchedJe.Length)
+    ms.Seek(int64 bootOkTarget, SeekOrigin.Begin) |> ignore
+    writeCtxRax 64
+    // Zero it and fill the non-GOP fields (skipped when ctx[64] = 0).
+    w (X64.testRegReg Reg.RAX Reg.RAX)
+    let jzSkipFillPos = int ms.Position
+    w (X64.jeRel32 0)
+    w (X64.movRegReg Reg.RDI Reg.RAX)
+    w (X64.xorRegReg Reg.RAX Reg.RAX)
+    w (X64.movImm32 Reg.RCX 512u)
+    w (repStosq ())
+    w (movRegMemDisp8 Reg.RCX Reg.R15 64y)
+    w (movMemDisp8Reg Reg.RCX 0x28y Reg.R13)        // SystemTable
+    w (movMemDisp8Reg Reg.RCX 0x30y Reg.R12)        // ImageHandle
+    w (X64.movImm32 Reg.RAX 2u)
+    w (movMemDisp8Reg Reg.RCX 0x38y Reg.RAX)        // version
+    w (movRegMemDisp32 Reg.RAX Reg.R15 192)
+    w (movMemDisp8Reg Reg.RCX 0x48y Reg.RAX)        // code base
+    match tables with
+    | Some t when t.SymTabOff >= 0 ->
+        w (X64.addImm32 Reg.RAX t.SymTabOff)
+        w (movMemDisp8Reg Reg.RCX 0x40y Reg.RAX)    // symbol table
+    | _ -> ()
+    let skipFillTarget = int ms.Position
+    let patchedJe2 = X64.jeRel32 (int32 (skipFillTarget - (jzSkipFillPos + jeLen)))
+    ms.Seek(int64 jzSkipFillPos, SeekOrigin.Begin) |> ignore
+    ms.Write(patchedJe2, 0, patchedJe2.Length)
+    ms.Seek(int64 skipFillTarget, SeekOrigin.Begin) |> ignore
+
+    // Store a GOP field: RAX = value. Goes to boot-info page (if any) and,
+    // in legacy mode, to physical 0x1000 + off.
+    let storeGop (off: int) (is32: bool) =
+        w (movRegMemDisp8 Reg.RCX Reg.R15 64y)
+        w (X64.testRegReg Reg.RCX Reg.RCX)
+        let skip = if is32 then (movMemDisp32Reg32 Reg.RCX (int32 off) Reg.RAX) else (movMemDisp32Reg Reg.RCX (int32 off) Reg.RAX)
+        w (X64.jeRel32 (int32 skip.Length))
+        w skip
+        if legacyGop then
+            w (X64.movImm32 Reg.RCX (uint32 (0x1000 + off)))
+            if is32 then w (movMemReg32 Reg.RCX Reg.RAX) else w (movMemReg Reg.RCX Reg.RAX)
+
+    // --- Query UEFI GOP and store it in the boot-info page ---
 
     // Build GOP GUID on stack (16 bytes)
     // GUID: 9042a9de-23dc-4a38-96fb-7aded080516a
@@ -152,41 +273,36 @@ let generateUefiStub (funcTable: (string * int) list) : byte[] =
     // GOP->Mode (+24)
     w (movRegMemDisp8 Reg.RDI Reg.RSI 0x18y)     // rdi = Mode*
 
-    // Store FrameBufferBase (Mode+24) at 0x1000
+    // FrameBufferBase (Mode+24) -> +0x00
     w (movRegMemDisp8 Reg.RAX Reg.RDI 0x18y)
-    w (movabsStoreRax 0x1000L)
+    storeGop 0x00 false
 
-    // Store FrameBufferSize (Mode+32) at 0x1008
+    // FrameBufferSize (Mode+32) -> +0x08
     w (movRegMemDisp8 Reg.RAX Reg.RDI 0x20y)
-    w (movabsStoreRax 0x1008L)
+    storeGop 0x08 false
 
     // Load Info pointer (Mode+8)
     w (movRegMemDisp8 Reg.RSI Reg.RDI 0x08y)
 
     // Store HorizontalResolution (Info+4) at 0x1010
     w (movReg32MemDisp8 Reg.RAX Reg.RSI 4y)
-    w (X64.movImm32 Reg.RCX 0x1010u)
-    w (movMemReg32 Reg.RCX Reg.RAX)
+    storeGop 0x10 true
 
     // Store VerticalResolution (Info+8) at 0x1014
     w (movReg32MemDisp8 Reg.RAX Reg.RSI 8y)
-    w (X64.movImm32 Reg.RCX 0x1014u)
-    w (movMemReg32 Reg.RCX Reg.RAX)
+    storeGop 0x14 true
 
     // Store PixelsPerScanLine (Info+32) at 0x1018
     w (movReg32MemDisp8 Reg.RAX Reg.RSI 0x20y)
-    w (X64.movImm32 Reg.RCX 0x1018u)
-    w (movMemReg32 Reg.RCX Reg.RAX)
+    storeGop 0x18 true
 
     // Store PixelFormat (Info+12) at 0x101C
     w (movReg32MemDisp8 Reg.RAX Reg.RSI 0x0Cy)
-    w (X64.movImm32 Reg.RCX 0x101Cu)
-    w (movMemReg32 Reg.RCX Reg.RAX)
+    storeGop 0x1C true
 
     // Write signature 0x474F5021 ("GOP!") at 0x1020
     w (X64.movImm32 Reg.RAX 0x474F5021u)
-    w (X64.movImm32 Reg.RCX 0x1020u)
-    w (movMemReg32 Reg.RCX Reg.RAX)
+    storeGop 0x20 true
 
     // Patch jnz to skip GOP on failure
     let skipGopTarget = int ms.Position
@@ -289,10 +405,14 @@ let generateUefiStub (funcTable: (string * int) list) : byte[] =
     w (X64.movRegReg Reg.RDI Reg.R15)
 
     // call fsc entry point (rel32, patched later)
-    // Keep the compiled SysV callee entry stack at 8 mod 16.
+    // Keep the compiled SysV callee entry stack at 8 mod 16. The firmware's
+    // RBP is kept in that slot and RBP = 0 terminates the frame chain.
     w (X64.subImm32 Reg.RSP 8)
+    w (movMemDisp32Reg Reg.RSP 0 Reg.RBP)
+    w (X64.xorRegReg Reg.RBP Reg.RBP)
     let callPos = int ms.Position
     w (X64.callRel32 0)
+    w (movRegMemDisp32 Reg.RBP Reg.RSP 0)
     w (X64.addImm32 Reg.RSP 8)
 
     // Epilogue: restore stack and callee-saved registers

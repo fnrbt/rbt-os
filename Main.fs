@@ -162,6 +162,10 @@ let ctxRead64 (offset: int) : int = 0
 let ctxWrite64 (offset: int) (value: int) : unit = ()
 [<CompilerIntrinsic("reload_alloc_ptr")>]
 let reloadAllocPtr () : unit = ()
+[<CompilerIntrinsic("mem_copy_words")>]
+let memCopyWords (dst: int) (src: int) (nWords: int) : unit = ()
+[<CompilerIntrinsic("cpu_ud2")>]
+let cpuUd2 () : unit = ()
 [<CompilerIntrinsic("call_closure0")>]
 let callClosure0 (closurePtr: int) : int = 0
 [<CompilerIntrinsic("call_closure1")>]
@@ -222,6 +226,14 @@ let cpuVmresume () : int = 0
 let cpuInvept (type_: int) (desc: int) : int = 0
 [<CompilerIntrinsic("cpu_vmrun")>]
 let cpuVmrun (vmcbAddr: int) : unit = ()
+/// SVM VMRUN with guest GPR save/restore through saveArea (16 x 8 bytes:
+/// [0]=RAX [8]=RCX [16]=RDX [24]=RBX [32]=RSP [40]=RBP [48]=RSI [56]=RDI
+/// [64..120]=R8..R15). Guest RSI/RDI are loaded from it before VMRUN; all
+/// GPRs except RAX/RSP are stored back after #VMEXIT (guest RAX/RSP live in
+/// the VMCB). Prefer this over cpuVmrun, which reads the save-area pointer
+/// from physical 0xE00 (page 0, unmapped under NULL-pointer protection).
+[<CompilerIntrinsic("cpu_vmrun_regs")>]
+let cpuVmrunRegs (vmcbAddr: int) (saveArea: int) : unit = ()
 [<CompilerIntrinsic("cpu_vmload")>]
 let cpuVmload (vmcbAddr: int) : unit = ()
 [<CompilerIntrinsic("cpu_vmsave")>]
@@ -275,14 +287,34 @@ let ctxCleanerTableCap = 216
 // Cleaner registration
 // ============================================================================
 
+// A full table traps (UD2) rather than silently dropping the cleaner (a
+// dropped cleaner leaks whatever it would have released). Callers that may
+// exceed the capacity check cleanerCount() < cleanerCap() and grow the table
+// first with cleanerTableGrow.
 let registerCleaner (obj: int) (callback: int) : unit =
     let tableBase = ctxRead64 ctxCleanerTableBase
     let count = ctxRead64 ctxCleanerTableCount
     let cap = ctxRead64 ctxCleanerTableCap
-    if count < cap then
-        ptrWrite64 (tableBase + count * 16) obj
-        ptrWrite64 (tableBase + count * 16 + 8) callback
-        ctxWrite64 ctxCleanerTableCount (count + 1)
+    if count >= cap then cpuUd2 ()
+    ptrWrite64 (tableBase + count * 16) obj
+    ptrWrite64 (tableBase + count * 16 + 8) callback
+    ctxWrite64 ctxCleanerTableCount (count + 1)
+
+/// Move the cleaner table to newBase (newCap 16-byte entries, caller-owned
+/// memory outside the GC heap). Returns the old base for the caller to free,
+/// or 0 (and changes nothing) if newCap is smaller than the current count.
+let cleanerTableGrow (newBase: int) (newCap: int) : int =
+    let oldBase = ctxRead64 ctxCleanerTableBase
+    let count = ctxRead64 ctxCleanerTableCount
+    if newCap < count then 0
+    else
+        let mutable i = 0
+        while i < count * 16 do
+            ptrWrite64 (newBase + i) (ptrRead64 (oldBase + i))
+            i <- i + 8
+        ctxWrite64 ctxCleanerTableBase newBase
+        ctxWrite64 ctxCleanerTableCap newCap
+        oldBase
 
 let cleanerCount () : int =
     ctxRead64 ctxCleanerTableCount
@@ -324,9 +356,16 @@ let objectSize header =
 
 /// Object size read directly from the header bytes, with the arch's slot width.
 /// (objectSize above is value-based — fine on x64, broken on x86.)
+/// slotCount = 0xFFFF is an escape (count does not fit 16 bits): arrays then
+/// take their size from the length word at +8, strings from the byte length.
 let objectSizeAt a =
     let kind = hdrKind a
-    let slots = hdrSlotCount a
+    let slots0 = hdrSlotCount a
+    let slots =
+        if slots0 <> 0xFFFF then slots0
+        elif kind = 3 then 1 + ptrRead64 (a + 8)
+        elif kind = 4 then ptrRead64 (a + 8)
+        else slots0
     if kind = 4 then
         let raw = 16 + ((slots + 8) &&& ~~~7)
         if raw < 16 then 16 else raw
@@ -356,16 +395,24 @@ let gcCopyObject (ptr: int) (fromBase: int) (fromEnd: int) (toBase: int) (toSize
             if kind > 5 then ptr
             else
             let size = objectSizeAt ptr
+            // Any size is copied (objects over 64 KiB used to be left in
+            // from-space, dangling after the flip). A size that cannot fit
+            // to-space can only come from a non-object, so leave it alone.
             if size <= 0 then ptr
-            elif size > 65536 then ptr
+            elif size > toSize then ptr
             else
             let fp = ctxRead64 ctxGcFreePtr
             if fp + size > toBase + toSize then ptr
             else
-                let mutable i = 0
-                while i < size do
-                    ptrWrite8 (fp + i) (ptrRead8 (ptr + i))
-                    i <- i + 1
+                // Word copy (sizes are multiples of the pointer width on
+                // both arches); rep movs past 64 bytes
+                let w = gcSlotBytes ()
+                if size > 64 then memCopyWords fp ptr (size / w)
+                else
+                    let mutable i = 0
+                    while i < size do
+                        ptrWrite64 (fp + i) (ptrRead64 (ptr + i))
+                        i <- i + w
                 ctxWrite64 ctxGcFreePtr (fp + size)
                 hdrSetForwarded ptr               // mark gcBits=1 in byte 4
                 ptrWrite64 (ptr + 8) fp           // slot 0 = forwarding pointer
@@ -388,52 +435,37 @@ let gcForwardSlots (frameRbp: int) (mapAddr: int) (fromBase: int) (fromEnd: int)
         si <- si + 1
     0
 
-/// Find func GC info for a return address. Returns pointer to the entry or 0.
+/// Find the pointer-slot list ([n][slot..], same shape as a stack-map
+/// entry) of the function containing a return address, or 0. Binary search
+/// over the sorted 24-byte records (codeOffset, codeSize, listOffset).
 let gcFindFuncInfo (retAddr: int) : int =
     let codeBase = ctxRead64 ctxCodeBaseAddr
     if codeBase = 0 then 0
     else
     let offset = retAddr - codeBase
     let infoBase = ctxRead64 ctxFuncGcInfoBase
-    let infoCount = ctxRead64 ctxFuncGcInfoCount
-    let mutable ptr = infoBase
-    let mutable idx = 0
+    let mutable lo = 0
+    let mutable hi = ctxRead64 ctxFuncGcInfoCount - 1
     let mutable found = 0
-    while idx < infoCount do
-        if found = 0 then
-            let codeOff = ptrRead64 ptr
-            let codeSz = ptrRead64 (ptr + 8)
-            let numSlots = ptrRead64 (ptr + 16)
-            if offset >= codeOff then
-                if offset < codeOff + codeSz then
-                    found <- ptr
-            ptr <- ptr + 24 + numSlots * 8
+    while lo <= hi do
+        let mid = (lo + hi) / 2
+        let rec0 = infoBase + mid * 24
+        let codeOff = ptrRead64 rec0
+        if offset < codeOff then hi <- mid - 1
+        elif offset >= codeOff + ptrRead64 (rec0 + 8) then lo <- mid + 1
         else
-            idx <- infoCount
-        idx <- idx + 1
+            found <- infoBase + ptrRead64 (rec0 + 16)
+            lo <- hi + 1
     found
-
-/// Forward pointer slots from a func GC info entry for a caller frame.
-let gcForwardCallerSlots (frameRbp: int) (infoPtr: int) (fromBase: int) (fromEnd: int) (toBase: int) (toSize: int) : int =
-    let numSlots = ptrRead64 (infoPtr + 16)
-    let mutable si = 0
-    while si < numSlots do
-        let slotOffset = ptrRead64 (infoPtr + 24 + si * 8)
-        let slotAddr = frameRbp + slotOffset
-        let slotVal = ptrRead64 slotAddr
-        if slotVal <> 0 then
-            if slotVal >= fromBase then
-                if slotVal < fromEnd then
-                    let newVal = gcCopyObject slotVal fromBase fromEnd toBase toSize
-                    if newVal <> slotVal then
-                        ptrWrite64 slotAddr newVal
-        si <- si + 1
-    0
 
 /// Scan a single to-space object's slots, forwarding any from-space pointers.
 let gcScanObject (scanPtr: int) (fromBase: int) (fromEnd: int) (toBase: int) (toSize: int) : int =
     let kind = hdrKind scanPtr
-    let slotCount = hdrSlotCount scanPtr
+    let slotCount0 = hdrSlotCount scanPtr
+    let slotCount =
+        if slotCount0 = 0xFFFF then
+            if kind = 3 then 1 + ptrRead64 (scanPtr + 8) else slotCount0
+        else slotCount0
     let typeId = hdrTypeId scanPtr
 
     let typeDescBase = ctxRead64 ctxTypeDescTable
@@ -453,13 +485,17 @@ let gcScanObject (scanPtr: int) (fromBase: int) (fromEnd: int) (toBase: int) (to
         elif kind = 3 then (if slotCount > 1 then slotCount - 1 else 0)
         else slotCount
 
+    let w = gcSlotBytes ()
     let mutable si = startSlot
     while si < startSlot + scanCount do
+        // the bitmask value only covers slots 0..(bits per word - 1)
+        // (64 on x64, 32 on x86); scan the rest conservatively
         let shouldScan =
             if bitmask = 0 then true
+            elif si >= w * 8 then true
             else (bitmask >>> si) &&& 1 <> 0
         if shouldScan then
-            let slotAddr = scanPtr + 8 + si * gcSlotBytes ()
+            let slotAddr = scanPtr + 8 + si * w
             let slotVal = ptrRead64 slotAddr       // pointer-width (32-bit on x86)
             if slotVal <> 0 then
                 if slotVal >= fromBase then
@@ -534,10 +570,56 @@ let gcRunCleaners () : int =
     ctxWrite64 ctxCleanerTableCount wi
     0
 
-let cheneyCollect (stackMapId: int) (rbpVal: int) : int =
+// ---------------------------------------------------------------------------
+// ctx[72] (GcTrampoline) entry contract — what the allocation slow path
+// guarantees to whatever ctx[72] points at, and what it expects back.
+// (x64; x86 is the same with cdecl stack args instead of RDI/RSI.)
+//
+//  Entry:  RDI = safepoint id (index into the ctx[96] stack-map table);
+//                + 0x40000000 for FSC_GC_TORTURE forced pre-collections
+//          RSI = RBP of the allocating frame (start of the RBP-chain walk)
+//          R14 = this context, R12 = allocation pointer, ctx[0] = R12 (synced)
+//          RSP = 8 mod 16 (16-aligned at the CALL, SysV)
+//          The allocating code has already pushed every register that can
+//          hold a live value (R8-R11, RSI, RDI, RBX) and holds no heap
+//          pointer in RAX/RCX/RDX.
+//  May clobber: RAX, RCX, RDX, RSI, RDI, R8-R11, flags, and R12 (reloaded).
+//  Must preserve: RBX, RBP, RSP, R13, R14, R15 (SysV callee-saved).
+//  Exit:   ctx[0]/ctx[8] (AllocPtr/AllocEnd) describe the space to retry in.
+//          The caller reloads R12 from ctx[0] and retries the bump; if it
+//          still does not fit it calls ctx[72] again (no limit), so a hook
+//          that cannot make room must trap, not return.
+//  A shim that runs its own code and then chains to cheneyCollect must pass
+//  RDI/RSI through unchanged and keep an RBP frame chain (push rbp; mov
+//  rbp,rsp) so the walk can continue past it; the collector scans only
+//  frames whose return address is in a function with FuncGcInfo, so heap
+//  pointers held by the shim itself are NOT roots and go stale.
+//  Caller frames: each fsc frame keeps the stack-map id of the call it is
+//  making in the dword at [rbp-32] (0xFFFFFFFF before its first call, which
+//  selects the whole-function slot list; those slots are zeroed in the
+//  prologue). Hand-written frames that the walk passes through must keep
+//  [rbp-32] = 0xFFFFFFFF or not appear in FuncGcInfo.
+//  Allocation inside the hook: NOT allowed before the collection — the heap
+//  is full by definition, so the first allocation re-enters ctx[72]; with
+//  ctx[160] (GcActive) clear that is unbounded recursion (stack overflow,
+//  #DF/triple fault on a guard-less stack), and while cheneyCollect is
+//  running it returns 0 at once and the allocation retries forever. Note
+//  that `let mutable` locals captured by a closure, closures, options,
+//  tuples, strings and printf all allocate. After cheneyCollect returns it
+//  is allowed if the code first reloads R12 from ctx[0] (reloadAllocPtr)
+//  and the alloc pointer is written back to ctx[0] before returning (fsc
+//  code does both around callClosure0/1, as gcRunCleaners does).
+//  Cleaner callbacks run inside cheneyCollect after the flip with GcActive
+//  clear: they may allocate, but a collection they trigger nests.
+// ---------------------------------------------------------------------------
+let cheneyCollect (stackMapId0: int) (rbpVal: int) : int =
     if ctxRead64 ctxGcActive <> 0 then 0
     else
     ctxWrite64 ctxGcActive 1
+    // FSC_GC_TORTURE builds add 0x40000000 to the id for the forced
+    // pre-allocation collections (not an allocation failure)
+    let torture = if stackMapId0 >= 0x40000000 then 1 else 0
+    let stackMapId = if torture = 1 then stackMapId0 - 0x40000000 else stackMapId0
 
     let youngFromBase = ctxRead64 ctxYoungFromBase
     let youngToBase = ctxRead64 ctxYoungToBase
@@ -555,30 +637,44 @@ let cheneyCollect (stackMapId: int) (rbpVal: int) : int =
 
     if stackMapId >= 0 then
         if stackMapId < stackMapCountVal then
-            let mutable mapAddr = stackMapTablePtr
-            let mutable idx = 0
-            while idx < stackMapId do
-                let n = ptrRead64 mapAddr
-                mapAddr <- mapAddr + 8 + n * 8
-                idx <- idx + 1
+            // indexed table: entry offset at [table + id*8]
+            let mapAddr = stackMapTablePtr + ptrRead64 (stackMapTablePtr + stackMapId * 8)
             let _ = gcForwardSlots rbpVal mapAddr youngFromBase allocPtr youngToBase youngSize
             ()
 
-    // Walk caller frames via RBP chain with func GC info
+    // Walk every caller frame via the RBP chain (ends at RBP = 0; a chain
+    // that stops growing upward is treated as the end). Each frame costs one
+    // binary search, so root scanning is O(depth * log functions).
     let mutable retAddr = ptrRead64 (rbpVal + 8)
     let mutable frameRbp = ptrRead64 rbpVal
-    let mutable depth = 0
+    let mutable prevRbp = rbpVal
+    // one-entry cache: recursive frames share a return address
+    let mutable lastRet = 0
+    let mutable lastList = 0
     while frameRbp <> 0 do
-        if depth >= 256 then
+        if frameRbp <= prevRbp then
             frameRbp <- 0
         else
-            let infoPtr = gcFindFuncInfo retAddr
-            if infoPtr <> 0 then
-                let _ = gcForwardCallerSlots frameRbp infoPtr youngFromBase allocPtr youngToBase youngSize
+            if retAddr <> lastRet then
+                lastList <- gcFindFuncInfo retAddr
+                lastRet <- retAddr
+            let listPtr = lastList
+            if listPtr <> 0 then
+                // Precise: the frame's current call-site map id ([rbp-32],
+                // dword) names exactly the slots live across that call.
+                // Out of range (0xFFFFFFFF = no call-site map) falls back to
+                // the function's whole pointer-slot set (zeroed in the
+                // prologue, so never-written slots hold 0).
+                let siteId = ptrRead32 (frameRbp - 32)
+                let mapAddr =
+                    if siteId >= 0 && siteId < stackMapCountVal then
+                        stackMapTablePtr + ptrRead64 (stackMapTablePtr + siteId * 8)
+                    else listPtr
+                let _ = gcForwardSlots frameRbp mapAddr youngFromBase allocPtr youngToBase youngSize
                 ()
+            prevRbp <- frameRbp
             retAddr <- ptrRead64 (frameRbp + 8)
             frameRbp <- ptrRead64 frameRbp
-            depth <- depth + 1
 
     // --- Phase 1.5: Forward cleaner callback closures as strong roots ---
     let _ = gcForwardCleanerCallbacks youngFromBase allocPtr youngToBase youngSize
@@ -599,6 +695,12 @@ let cheneyCollect (stackMapId: int) (rbpVal: int) : int =
 
     // --- Phase 3: Flip semispaces ---
     let finalFreePtr = ctxRead64 ctxGcFreePtr
+    // Out of memory: everything in from-space survived, so the allocation
+    // that triggered this collection still cannot fit and the slow path would
+    // retry (collect, retry, ...) forever. Trap instead of hanging.
+    if torture = 0 then
+        if finalFreePtr - youngToBase >= allocPtr - youngFromBase then
+            cpuUd2 ()
     ctxWrite64 ctxYoungFromBase youngToBase
     ctxWrite64 ctxYoungToBase youngFromBase
     ctxWrite64 ctxAllocPtr finalFreePtr
@@ -670,19 +772,46 @@ let private checkScript (checker: FSharpChecker) (filePath: string) (source: str
     results.AssemblyContents.ImplementationFiles
 
 /// Lower an FCS implementation file through the full pipeline to linear CPS
+/// [<NoAlloc>] check on the closure-converted program; exits on violations
+let private noAllocGate (closed: Fsc.LIR.Expr) =
+    try Fsc.NoAllocCheck.check Fsc.Lower.noAllocFuncs closed
+    with Fsc.NoAllocCheck.NoAllocError msg ->
+        eprintfn "Compilation failed: %s" msg
+        exit 1
+
 let private lowerThroughPipeline (gen: NameGen) (file: FSharp.Compiler.Symbols.FSharpImplementationFileContents) : L.LExpr =
+    Fsc.Lower.setFileOrder [ file.FileName ]
+    Fsc.Lower.setTopLevelDecls file.Declarations
+    Fsc.Lower.setNoAllocDecls file.Declarations
     let m = lowerFile gen file
     let flat = flattenModule m
     let lir = Fsc.LowerData.lowerExpr flat
     let closed = Fsc.ClosureConvert.convert lir
+    noAllocGate closed
     let stx = Fsc.LIRToSTX.convert closed
     let cps = Fsc.CpsEmit.emitFromSTX stx
     Fsc.Linearize.linearizeExpr cps
 
+/// Per-invocation scratch directory under $TMPDIR: "fsc-<pid>-<random>",
+/// created on first use and deleted when the process exits. Every temp file
+/// the compiler writes (prelude, runtime source, .fsx copies) goes here, so
+/// concurrent fsc runs sharing a TMPDIR never collide, and a TMPDIR equal to
+/// the source folder can no longer overwrite the source.
+let private fscTmpDirLazy =
+    lazy (
+        let dir =
+            Path.Combine(Path.GetTempPath(),
+                         sprintf "fsc-%d-%s" Environment.ProcessId (Guid.NewGuid().ToString("N").Substring(0, 12)))
+        Directory.CreateDirectory(dir) |> ignore
+        AppDomain.CurrentDomain.ProcessExit.Add(fun _ ->
+            try Directory.Delete(dir, true) with _ -> ())
+        dir)
+let private fscTmpDir () = fscTmpDirLazy.Force()
+
 /// Compile the runtime source and extract function definitions with $rt_ prefix
 let private compileRuntime (checker: FSharpChecker) (gen: NameGen) : Fsc.Compiler.FuncInfo list =
     // Write runtime source to a temp file for FCS
-    let tmpPath = Path.Combine(Path.GetTempPath(), "fsc_runtime.fsx")
+    let tmpPath = Path.Combine(fscTmpDir(), "fsc_runtime.fsx")
     File.WriteAllText(tmpPath, runtimeSource)
     try
         let files = checkScript checker tmpPath runtimeSource
@@ -713,9 +842,15 @@ type CompilerIntrinsicAttribute(name: string) =
     inherit System.Attribute()
 type BitsAttribute(n: int) =
     inherit System.Attribute()
+/// fsc rejects any heap allocation in this function or anything it calls
+type NoAllocAttribute() =
+    inherit System.Attribute()
 let registerCleaner (_obj: 'a) (_callback: unit -> unit) : unit = ()
 let cleanerCount () : int = 0
 let cleanerCap () : int = 0
+/// Move the cleaner table to a bigger caller-owned buffer (16 bytes/entry);
+/// returns the old buffer (to free), or 0 if newCap < cleanerCount().
+let cleanerTableGrow (_newBase: int) (_newCap: int) : int = 0
 [<CompilerIntrinsic("obj_addr")>]
 let objAddr (_x: 'a) : int = 0
 [<CompilerIntrinsic("win32_putc")>]
@@ -974,6 +1109,14 @@ let cpuCli () : unit = ()
 let cpuPause () : unit = ()
 [<CompilerIntrinsic("cpu_mfence")>]
 let cpuMfence () : unit = ()
+[<CompilerIntrinsic("cpu_sfence")>]
+let cpuSfence () : unit = ()
+[<CompilerIntrinsic("cpu_wbinvd")>]
+let cpuWbinvd () : unit = ()
+[<CompilerIntrinsic("cpu_clflush")>]
+let cpuClflush (addr: int) : unit = ()
+[<CompilerIntrinsic("cpu_clflushopt")>]
+let cpuClflushopt (addr: int) : unit = ()
 [<CompilerIntrinsic("cpu_rdtsc")>]
 let cpuRdtsc () : int = 0
 [<CompilerIntrinsic("cpu_read_rsp")>]
@@ -996,10 +1139,31 @@ let ctxRead64 (offset: int) : int = 0
 let ctxWrite64 (offset: int) (value: int) : unit = ()
 [<CompilerIntrinsic("reload_alloc_ptr")>]
 let reloadAllocPtr () : unit = ()
+/// Copy nWords pointer-width words from src to dst (rep movsq / movsd).
+[<CompilerIntrinsic("mem_copy_words")>]
+let memCopyWords (dst: int) (src: int) (nWords: int) : unit = ()
+// Raw-pointer calls. Contract (x64): closurePtr points at a closure-shaped
+// block whose word at +8 is the code address. On entry RDI = closurePtr and,
+// for the 1-arg forms, RSI = arg; R14 = context. All allocatable registers
+// are treated as clobbered (spilled around the call); the alloc pointer is
+// synced to the context before and reloaded after.
+//   callClosure0 ptr     : result is ALWAYS 0 (unit). RAX is deliberately
+//                          zeroed after the call, so the callee's RAX is lost.
+//   callRaw0 ptr         : same call, result = the callee's RAX.
+//   callClosure1 ptr arg : result = the callee's RAX (guaranteed).
+//   callRaw1 ptr arg     : alias of callClosure1, for symmetry with callRaw0.
+// (x86 Win32: cdecl, closure then arg pushed on the stack, result in EAX.)
 [<CompilerIntrinsic("call_closure0")>]
 let callClosure0 (closurePtr: int) : int = 0
+[<CompilerIntrinsic("call_raw0")>]
+let callRaw0 (closurePtr: int) : int = 0
 [<CompilerIntrinsic("call_closure1")>]
 let callClosure1 (closurePtr: int) (arg: int) : int = 0
+[<CompilerIntrinsic("call_closure1")>]
+let callRaw1 (closurePtr: int) (arg: int) : int = 0
+/// UD2 (invalid-opcode trap). The GC uses this on heap exhaustion.
+[<CompilerIntrinsic("cpu_ud2")>]
+let cpuUd2 () : unit = ()
 [<CompilerIntrinsic("cpu_read_cs")>]
 let cpuReadCS () : int = 0
 [<CompilerIntrinsic("cpu_xchg64")>]
@@ -1020,6 +1184,10 @@ let cpuWriteCr4 (v: int) : unit = ()
 let cpuReadMsr (msr: int) : int = 0
 [<CompilerIntrinsic("cpu_write_msr")>]
 let cpuWriteMsr (msr: int) (v: int) : unit = ()
+[<CompilerIntrinsic("cpu_read_msr")>]
+let cpuRdmsr (msr: int) : int = 0
+[<CompilerIntrinsic("cpu_write_msr")>]
+let cpuWrmsr (msr: int) (v: int) : unit = ()
 [<CompilerIntrinsic("cpu_cpuid")>]
 let cpuCpuid (leaf: int) : int = 0
 [<CompilerIntrinsic("cpu_vmxon")>]
@@ -1040,6 +1208,14 @@ let cpuVmresume () : int = 0
 let cpuInvept (type_: int) (desc: int) : int = 0
 [<CompilerIntrinsic("cpu_vmrun")>]
 let cpuVmrun (vmcbAddr: int) : unit = ()
+/// SVM VMRUN with guest GPR save/restore through saveArea (16 x 8 bytes:
+/// [0]=RAX [8]=RCX [16]=RDX [24]=RBX [32]=RSP [40]=RBP [48]=RSI [56]=RDI
+/// [64..120]=R8..R15). Guest RSI/RDI are loaded from it before VMRUN; all
+/// GPRs except RAX/RSP are stored back after #VMEXIT (guest RAX/RSP live in
+/// the VMCB). Prefer this over cpuVmrun, which reads the save-area pointer
+/// from physical 0xE00 (page 0, unmapped under NULL-pointer protection).
+[<CompilerIntrinsic("cpu_vmrun_regs")>]
+let cpuVmrunRegs (vmcbAddr: int) (saveArea: int) : unit = ()
 [<CompilerIntrinsic("cpu_vmload")>]
 let cpuVmload (vmcbAddr: int) : unit = ()
 [<CompilerIntrinsic("cpu_vmsave")>]
@@ -1050,6 +1226,82 @@ let cpuClgi () : unit = ()
 let cpuStgi () : unit = ()
 [<CompilerIntrinsic("struct_at")>]
 let structAt<'T> (addr: int) : 'T = Unchecked.defaultof<'T>
+
+// Crypto intrinsics (Crypto*.fs). Pointer + length API over caller memory
+// (bufs / stack); `feat` = cryptoCpuFeatures () mask (1 AES-NI, 2 PCLMULQDQ,
+// 4 SHA-NI, 8 RDRAND, 16 RDSEED), or less to force the software paths.
+// Hash algs: 1 SHA-1, 2 SHA-224, 3 SHA-256, 4 SHA-384, 5 SHA-512.
+// Context sizes: hash 224, hmac 448, aes 1472 bytes. x86-64 only.
+[<CompilerIntrinsic("crypto_cpu_features")>]
+let cryptoCpuFeatures () : int = 0
+[<CompilerIntrinsic("crypto_ct_eq")>]
+let cryptoCtEq (a: int) (b: int) (len: int) : int = 0
+[<CompilerIntrinsic("crypto_rand_fill")>]
+let cryptoRandFill (out: int) (len: int) (useSeed: int) : int = 0
+[<CompilerIntrinsic("crypto_hash")>]
+let cryptoHash (alg: int) (out: int) (data: int) (len: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_hash_init")>]
+let cryptoHashInit (ctx: int) (alg: int) : int = 0
+[<CompilerIntrinsic("crypto_hash_update")>]
+let cryptoHashUpdate (ctx: int) (data: int) (len: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_hash_final")>]
+let cryptoHashFinal (ctx: int) (out: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_hmac")>]
+let cryptoHmac (alg: int) (out: int) (key: int) (keyLen: int) (msg: int) (msgLen: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_hmac_init")>]
+let cryptoHmacInit (ctx: int) (alg: int) (key: int) (keyLen: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_hmac_update")>]
+let cryptoHmacUpdate (ctx: int) (data: int) (len: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_hmac_final")>]
+let cryptoHmacFinal (ctx: int) (out: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_hkdf_extract")>]
+let cryptoHkdfExtract (alg: int) (prk: int) (salt: int) (saltLen: int) (ikm: int) (ikmLen: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_hkdf_expand")>]
+let cryptoHkdfExpand (alg: int) (okm: int) (okmLen: int) (prk: int) (prkLen: int) (info: int) (infoLen: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_pbkdf2")>]
+let cryptoPbkdf2 (alg: int) (out: int) (outLen: int) (pass: int) (passLen: int) (salt: int) (saltLen: int) (iters: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_wlan_prf")>]
+let cryptoWlanPrf (out: int) (outLen: int) (key: int) (keyLen: int) (label: int) (labelLen: int) (data: int) (dataLen: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_wlan_kdf")>]
+let cryptoWlanKdf (alg: int) (out: int) (outBits: int) (key: int) (keyLen: int) (label: int) (labelLen: int) (context: int) (contextLen: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_aes_init")>]
+let cryptoAesInit (ctx: int) (key: int) (keyLen: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_aes_ecb_encrypt")>]
+let cryptoAesEcbEncrypt (ctx: int) (inp: int) (out: int) (nblocks: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_aes_ecb_decrypt")>]
+let cryptoAesEcbDecrypt (ctx: int) (inp: int) (out: int) (nblocks: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_aes_ctr")>]
+let cryptoAesCtr (ctx: int) (ctr: int) (inp: int) (out: int) (len: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_aes_cbc_encrypt")>]
+let cryptoAesCbcEncrypt (ctx: int) (iv: int) (inp: int) (out: int) (nblocks: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_aes_cbc_decrypt")>]
+let cryptoAesCbcDecrypt (ctx: int) (iv: int) (inp: int) (out: int) (nblocks: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_aes_gcm_encrypt")>]
+let cryptoAesGcmEncrypt (ctx: int) (iv: int) (ivLen: int) (aad: int) (aadLen: int) (inp: int) (out: int) (len: int) (tag: int) (tagLen: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_aes_gcm_decrypt")>]
+let cryptoAesGcmDecrypt (ctx: int) (iv: int) (ivLen: int) (aad: int) (aadLen: int) (inp: int) (out: int) (len: int) (tag: int) (tagLen: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_aes_ccm_encrypt")>]
+let cryptoAesCcmEncrypt (ctx: int) (nonce: int) (nonceLen: int) (aad: int) (aadLen: int) (inp: int) (out: int) (len: int) (tag: int) (tagLen: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_aes_ccm_decrypt")>]
+let cryptoAesCcmDecrypt (ctx: int) (nonce: int) (nonceLen: int) (aad: int) (aadLen: int) (inp: int) (out: int) (len: int) (tag: int) (tagLen: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_aes_xts_encrypt")>]
+let cryptoAesXtsEncrypt (ctx1: int) (ctx2: int) (tweak: int) (inp: int) (out: int) (len: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_aes_xts_decrypt")>]
+let cryptoAesXtsDecrypt (ctx1: int) (ctx2: int) (tweak: int) (inp: int) (out: int) (len: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_aes_cmac")>]
+let cryptoAesCmac (ctx: int) (out: int) (msg: int) (len: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_aes_keywrap")>]
+let cryptoAesKeyWrap (ctx: int) (out: int) (inp: int) (inLen: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_aes_keyunwrap")>]
+let cryptoAesKeyUnwrap (ctx: int) (out: int) (inp: int) (inLen: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_chacha20")>]
+let cryptoChacha20 (key: int) (nonce: int) (counter: int) (inp: int) (out: int) (len: int) : int = 0
+[<CompilerIntrinsic("crypto_poly1305")>]
+let cryptoPoly1305 (tag: int) (key: int) (msg: int) (len: int) : int = 0
+[<CompilerIntrinsic("crypto_chacha20_poly1305_encrypt")>]
+let cryptoChacha20Poly1305Encrypt (key: int) (nonce: int) (aad: int) (aadLen: int) (inp: int) (out: int) (len: int) (tag: int) : int = 0
+[<CompilerIntrinsic("crypto_chacha20_poly1305_decrypt")>]
+let cryptoChacha20Poly1305Decrypt (key: int) (nonce: int) (aad: int) (aadLen: int) (inp: int) (out: int) (len: int) (tag: int) : int = 0
 """
 
 // ============================================================================
@@ -1061,7 +1313,7 @@ let structAt<'T> (addr: int) : 'T = Unchecked.defaultof<'T>
 /// then overrides SourceFiles with the prelude + real .fs files.
 let private checkProject (checker: FSharpChecker) (sourceFiles: string list) =
     // Write userPrelude to a temp file as first source
-    let preludePath = Path.Combine(Path.GetTempPath(), "_prelude.fs")
+    let preludePath = Path.Combine(fscTmpDir(), "_prelude.fs")
     File.WriteAllText(preludePath, "[<AutoOpen>]\nmodule Prelude\n" + userPrelude)
 
     // Get base options from a dummy script (for FSharp.Core refs etc.)
@@ -1108,12 +1360,18 @@ let private lowerMultiFile (gen: NameGen) (results: FSharp.Compiler.CodeAnalysis
     let allDecls =
         results.AssemblyContents.ImplementationFiles
         |> List.collect (fun f -> unwrapModuleDecls f.Declarations)
+    Fsc.Lower.setFileOrder (results.AssemblyContents.ImplementationFiles |> List.map (fun f -> f.FileName))
+    Fsc.Lower.setTopLevelDecls
+        (results.AssemblyContents.ImplementationFiles |> List.collect (fun f -> f.Declarations))
+    Fsc.Lower.setNoAllocDecls
+        (results.AssemblyContents.ImplementationFiles |> List.collect (fun f -> f.Declarations))
     let merged : Fsc.IR.Module =
         { Name = "Merged"
           Decls = allDecls |> List.collect (lowerDeclaration gen) }
     let flat = flattenModule merged
     let lir = Fsc.LowerData.lowerExpr flat
     let closed = Fsc.ClosureConvert.convert lir
+    noAllocGate closed
     let stx = Fsc.LIRToSTX.convert closed
     let cps = Fsc.CpsEmit.emitFromSTX stx
     Fsc.Linearize.linearizeExpr cps
@@ -1184,8 +1442,9 @@ let private emitBin (argv: string[]) =
         else
             let filePath = sourceFiles.Head
             let source = userPrelude + readSource filePath
-            let tmpUserPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(filePath))
+            let tmpUserPath = Path.Combine(fscTmpDir(), Path.GetFileName(filePath))
             File.WriteAllText(tmpUserPath, source)
+            Fsc.NoAllocCheck.setSourceMap tmpUserPath filePath (userPrelude |> Seq.filter ((=) '\n') |> Seq.length)
             let projOptions, _ =
                 checker.GetProjectOptionsFromScript(
                     tmpUserPath, SourceText.ofString source,
@@ -1266,8 +1525,9 @@ let private emitUefi (argv: string[]) =
         else
             let filePath = sourceFiles.Head
             let source = userPrelude + readSource filePath
-            let tmpUserPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(filePath))
+            let tmpUserPath = Path.Combine(fscTmpDir(), Path.GetFileName(filePath))
             File.WriteAllText(tmpUserPath, source)
+            Fsc.NoAllocCheck.setSourceMap tmpUserPath filePath (userPrelude |> Seq.filter ((=) '\n') |> Seq.length)
             let projOptions, _ =
                 checker.GetProjectOptionsFromScript(
                     tmpUserPath, SourceText.ofString source,
@@ -1317,6 +1577,103 @@ let private emitUefi (argv: string[]) =
 
         0
 
+/// GC tables in the flat 8-byte-int format the JIT path uses (Runner.fs):
+/// (typeDescs, stackMaps, funcGcInfo, cheneyCollect code offset or -1).
+let private serializeGcTables (compiled: Fsc.Compiler.CompiledModule) =
+    let i64 (acc: System.Collections.Generic.List<byte>) (v: int) =
+        acc.AddRange(System.BitConverter.GetBytes(int64 v))
+    let typeDescBytes =
+        let acc = System.Collections.Generic.List<byte>()
+        for i in 0 .. compiled.TypeDescs.Count - 1 do
+            acc.AddRange(System.BitConverter.GetBytes(compiled.TypeDescs.GetBitmask(i)))
+        acc.ToArray()
+    let stackMapBytes = Fsc.RtGc.serializeStackMaps compiled.StackMaps
+    let funcGcInfoBytes = Fsc.RtGc.serializeFuncGcInfo compiled.FuncGcInfo
+    let cheneyOff =
+        compiled.FuncTable
+        |> List.tryPick (fun (n, o) -> if n = "$rt_cheneyCollect" then Some o else None)
+        |> Option.defaultValue -1
+    (typeDescBytes, stackMapBytes, funcGcInfoBytes, cheneyOff)
+
+/// Symbol table for panic backtraces (in-image copy; boot-info +0x40).
+/// All fields little-endian:
+///   +0  u64 magic 0x314D5953435346 ("FSCSYM1\0")
+///   +8  u64 N (entries)
+///   +16 N x 24-byte entries, sorted by code offset:
+///         u32 codeOffset  u32 codeSize  u32 nameOffset (from table start)
+///         u32 nameLength  u32 funcIndex (ctx[112] function-table slot;
+///         0xFFFFFFFF for the top-level body "$main" at offset 0)  u32 0
+///   then the names (UTF-8, not NUL-terminated).
+/// codeOffset is relative to the code base (boot-info +0x48 / ctx[192]).
+/// Also returns the matching sidecar .map text.
+let private buildSymTab (funcTable: (string * int) list) (codeLen: int) : byte[] * string =
+    let entries = funcTable |> List.mapi (fun i (n, o) -> (o, i, n))
+    // The top-level body (kernel main) sits at offset 0 and has no table
+    // slot: index 0xFFFFFFFF (-1 in the .map).
+    let entries =
+        if entries |> List.exists (fun (o, _, _) -> o = 0) then entries
+        else (0, -1, "$main") :: entries
+    let sorted = entries |> List.sortBy (fun (o, i, _) -> (o, i)) |> Array.ofList
+    let n = sorted.Length
+    let names = sorted |> Array.map (fun (_, _, nm) -> System.Text.Encoding.UTF8.GetBytes(nm: string))
+    let hdr = 16 + n * 24
+    let total = hdr + (names |> Array.sumBy (fun b -> b.Length))
+    let buf = Array.zeroCreate<byte> ((total + 7) / 8 * 8)
+    let put32 (off: int) (v: int) = System.Array.Copy(System.BitConverter.GetBytes(uint32 v), 0, buf, off, 4)
+    System.Array.Copy(System.BitConverter.GetBytes(0x314D5953435346UL), 0, buf, 0, 8)
+    System.Array.Copy(System.BitConverter.GetBytes(uint64 n), 0, buf, 8, 8)
+    let sb = System.Text.StringBuilder()
+    sb.AppendLine("# fsc symbol map: offsets relative to the code base (boot-info +0x48, ctx[192])") |> ignore
+    sb.AppendLine("# offset   size     index  name") |> ignore
+    let mutable namePos = hdr
+    for k in 0 .. n - 1 do
+        let (o, i, nm) = sorted.[k]
+        // size: up to the next distinct offset (last function: end of code)
+        let next = seq { k + 1 .. n - 1 } |> Seq.map (fun j -> let (o2, _, _) = sorted.[j] in o2) |> Seq.tryFind (fun o2 -> o2 > o)
+        let size = (defaultArg next codeLen) - o
+        let e = 16 + k * 24
+        put32 e o; put32 (e + 4) size; put32 (e + 8) namePos; put32 (e + 12) names.[k].Length; put32 (e + 16) i
+        System.Array.Copy(names.[k], 0, buf, namePos, names.[k].Length)
+        namePos <- namePos + names.[k].Length
+        sb.AppendFormat("{0:x8} {1:x8} {2,5}  {3}\n", o, size, i, nm) |> ignore
+    (buf, sb.ToString())
+
+/// Append the GC tables and symbol table to a UEFI code blob (code at
+/// offset 0, then strings), build the stub and the PE, write the image and
+/// the sidecar <outPath>.map.
+let private writeUefiImage (outPath: string) (compiled: Fsc.Compiler.CompiledModule) (body: byte[]) =
+    let (td, sm, fg, cheney) = serializeGcTables compiled
+    let (symTab, mapText) = buildSymTab compiled.FuncTable compiled.Code.Length
+    let parts = ResizeArray<byte[]>([ body ])
+    let mutable pos = body.Length
+    let place (b: byte[]) =
+        let pad = (8 - pos % 8) % 8
+        if pad > 0 then parts.Add(Array.zeroCreate pad); pos <- pos + pad
+        let at = pos
+        parts.Add b; pos <- pos + b.Length
+        at
+    // FSC_UEFI_GC=0 leaves ctx[72] = 0 (no collector) as before.
+    let gcOn = cheney >= 0 && Environment.GetEnvironmentVariable("FSC_UEFI_GC") <> "0"
+    let tdOff = if gcOn then place td else 0
+    let smOff = if gcOn then place sm else 0
+    let fgOff = if gcOn then place fg else 0
+    let symOff = place symTab
+    let tables : Fsc.BootImage.UefiImageTables =
+        { TypeDescOff = tdOff; TypeDescCount = (if gcOn then compiled.TypeDescs.Count else 0)
+          StackMapOff = smOff; StackMapCount = (if gcOn then compiled.StackMaps.Length else 0)
+          FuncGcInfoOff = fgOff; FuncGcInfoCount = (if gcOn then compiled.FuncGcInfo.Length else 0)
+          CheneyOffset = (if gcOn then cheney else -1)
+          SymTabOff = symOff }
+    let blob = Array.concat parts
+    let stub = Fsc.BootImage.generateUefiStubEx compiled.FuncTable (Some tables)
+    let pe = Fsc.BootImage.buildPE (Array.append stub blob)
+    File.WriteAllBytes(outPath, pe)
+    File.WriteAllText(outPath + ".map", mapText)
+    eprintfn "GC: %s (cheney@%d, %d typedescs, %d stackmaps, %d funcgcinfo); symtab @code+0x%x (%d funcs), map %s.map"
+             (if gcOn then "wired" else "off") cheney compiled.TypeDescs.Count compiled.StackMaps.Length
+             compiled.FuncGcInfo.Length symOff compiled.FuncTable.Length outPath
+    eprintfn "Wrote %d byte UEFI PE to %s (stub=%d, code=%d, funcs=%d)" pe.Length outPath stub.Length blob.Length compiled.FuncTable.Length
+
 let private emitPE (argv: string[]) =
     // --emit-pe <output.efi> <input1.fs> [input2.fs ...]
     // Also supports legacy single .fsx file
@@ -1345,8 +1702,9 @@ let private emitPE (argv: string[]) =
             // Legacy single .fsx file mode
             let filePath = sourceFiles.Head
             let source = userPrelude + readSource filePath
-            let tmpUserPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(filePath))
+            let tmpUserPath = Path.Combine(fscTmpDir(), Path.GetFileName(filePath))
             File.WriteAllText(tmpUserPath, source)
+            Fsc.NoAllocCheck.setSourceMap tmpUserPath filePath (userPrelude |> Seq.filter ((=) '\n') |> Seq.length)
             let projOptions, _ =
                 checker.GetProjectOptionsFromScript(
                     tmpUserPath, SourceText.ofString source,
@@ -1422,11 +1780,14 @@ let private emitPE (argv: string[]) =
                     let imm = System.BitConverter.ToUInt64(code, i + 2)
                     match hostPtrs.TryGetValue(imm) with
                     | true, strOff ->
-                        // REX: preserve REX.B bit from original
+                        // MOV r64,imm64 names r8-r15 with REX.B (register in
+                        // the opcode byte); LEA names its destination in
+                        // ModRM.reg, which REX.R extends. Copying REX.B over
+                        // turned `mov r11, str` into `lea rbx, str`.
                         let rexB = int (b0 &&& 0x01uy)
                         let low3 = int (code.[i+1]) - 0xB8
-                        // LEA reg, [rip+rel32]: REX.W [0x8D] [modrm]
-                        code.[i]   <- byte (0x48 ||| rexB)  // REX.W (+ REX.B if needed)
+                        // LEA reg, [rip+rel32]: REX.W(+R) [0x8D] [modrm]
+                        code.[i]   <- byte (0x48 ||| (rexB <<< 2))  // REX.W + REX.R for r8-r15
                         code.[i+1] <- 0x8Duy                // LEA opcode
                         code.[i+2] <- byte ((low3 <<< 3) ||| 0x05) // ModRM: reg, [rip+disp32]
                         // rel32 = target - (instrAddr + 7), target = codeLen + strOff
@@ -1447,17 +1808,9 @@ let private emitPE (argv: string[]) =
                     i <- i + 1
             let relocatedCode = Array.append code stringBlob
             eprintfn "Relocated %d strings (%d bytes) into code section" compiled.StringPool.Count stringBlob.Length
-            let stub = Fsc.BootImage.generateUefiStub(compiled.FuncTable)
-            let combined = Array.append stub relocatedCode
-            let pe = Fsc.BootImage.buildPE combined
-            File.WriteAllBytes(outPath, pe)
-            eprintfn "Wrote %d byte UEFI PE to %s (stub=%d, code=%d, funcs=%d)" pe.Length outPath stub.Length relocatedCode.Length compiled.FuncTable.Length
+            writeUefiImage outPath compiled relocatedCode
         else
-            let stub = Fsc.BootImage.generateUefiStub(compiled.FuncTable)
-            let combined = Array.append stub code
-            let pe = Fsc.BootImage.buildPE combined
-            File.WriteAllBytes(outPath, pe)
-            eprintfn "Wrote %d byte UEFI PE to %s (stub=%d, code=%d, funcs=%d)" pe.Length outPath stub.Length code.Length compiled.FuncTable.Length
+            writeUefiImage outPath compiled code
 
         0
 
@@ -1485,8 +1838,9 @@ let private emitWin32 (argv: string[]) =
         else
             let filePath = sourceFiles.Head
             let source = userPrelude + readSource filePath
-            let tmpUserPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(filePath))
+            let tmpUserPath = Path.Combine(fscTmpDir(), Path.GetFileName(filePath))
             File.WriteAllText(tmpUserPath, source)
+            Fsc.NoAllocCheck.setSourceMap tmpUserPath filePath (userPrelude |> Seq.filter ((=) '\n') |> Seq.length)
             let projOptions, _ =
                 checker.GetProjectOptionsFromScript(
                     tmpUserPath, SourceText.ofString source,
@@ -1580,18 +1934,8 @@ let private emitWin32 (argv: string[]) =
             for i in 0 .. compiled.TypeDescs.Count - 1 do
                 acc.AddRange(System.BitConverter.GetBytes(compiled.TypeDescs.GetBitmask(i)))
             acc.ToArray()
-        let stackMapBytes =
-            let acc = System.Collections.Generic.List<byte>()
-            for sm in compiled.StackMaps do
-                i64 acc sm.FrameSlots.Length
-                for s in sm.FrameSlots do i64 acc s
-            acc.ToArray()
-        let funcGcInfoBytes =
-            let acc = System.Collections.Generic.List<byte>()
-            for fi in compiled.FuncGcInfo do
-                i64 acc fi.CodeOffset; i64 acc fi.CodeSize; i64 acc fi.PointerSlots.Length
-                for s in fi.PointerSlots do i64 acc s
-            acc.ToArray()
+        let stackMapBytes = Fsc.RtGc.serializeStackMaps compiled.StackMaps
+        let funcGcInfoBytes = Fsc.RtGc.serializeFuncGcInfo compiled.FuncGcInfo
         let cheneyOff =
             compiled.FuncTable
             |> List.tryPick (fun (n, o) -> if n = "$rt_cheneyCollect" then Some o else None)
@@ -1633,8 +1977,9 @@ let mainImpl (argv: string[]) =
         let source = userPrelude + readSource filePath
 
         // Write modified source to temp file so FCS can read it
-        let tmpUserPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(filePath))
+        let tmpUserPath = Path.Combine(fscTmpDir(), Path.GetFileName(filePath))
         File.WriteAllText(tmpUserPath, source)
+        Fsc.NoAllocCheck.setSourceMap tmpUserPath filePath (userPrelude |> Seq.filter ((=) '\n') |> Seq.length)
 
         // Get project options for the script file
         let projOptions, diagnostics =
@@ -1686,6 +2031,9 @@ let mainImpl (argv: string[]) =
             1
         | files ->
             for file in files do
+                Fsc.Lower.setFileOrder [ file.FileName ]
+                Fsc.Lower.setTopLevelDecls file.Declarations
+                Fsc.Lower.setNoAllocDecls file.Declarations
                 let m = lowerFile gen file
                 printfn "%s" (prettyPrintModule m)
                 printfn ""
@@ -1699,6 +2047,7 @@ let mainImpl (argv: string[]) =
                 printfn ""
 
                 let closed = Fsc.ClosureConvert.convert lir
+                noAllocGate closed
                 printfn "=== Closure-converted: %s ===" m.Name
                 printfn "%s" (Fsc.LIR.prettyPrint closed)
                 printfn ""
@@ -1736,6 +2085,22 @@ let mainImpl (argv: string[]) =
             try File.Delete(tmpUserPath) with _ -> ()
             0
 
+/// The front/middle passes recurse over the program's nesting depth, and a
+/// whole-OS build nests thousands of top-level declarations. Run the pipeline
+/// on a thread with a large stack so a stock `ulimit -s` (8 MiB) is enough.
+/// Set FSC_NO_BIG_STACK=1 to run on the main thread (for testing the passes'
+/// own stack usage).
+let private compilerStackBytes = 512 * 1024 * 1024
+
 [<EntryPoint>]
 let main (argv: string[]) =
-    mainImpl argv
+    if Environment.GetEnvironmentVariable("FSC_NO_BIG_STACK") = "1" then
+        mainImpl argv
+    else
+        let rc = ref 1
+        // An exception escaping the worker thread is unhandled and terminates
+        // the process with the usual stack trace, same as on the main thread.
+        let worker = System.Threading.Thread((fun () -> rc.Value <- mainImpl argv), compilerStackBytes)
+        worker.Start()
+        worker.Join()
+        rc.Value

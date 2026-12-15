@@ -109,42 +109,32 @@ let private allocOnHeap (totalSize: int) : nativeint =
         Marshal.WriteInt64(ctx + nativeint CtxOff.AllocPtr, allocPtr + int64 totalSize)
         ptr
 
-let private stringConcat (a: int64) (b: int64) : int64 =
-    // Allocate a new string object from the heap's bump allocator
-    let ba = if a <> 0L then readStringBytes (nativeint a) else [||]
-    let bb = if b <> 0L then readStringBytes (nativeint b) else [||]
-    let totalLen = ba.Length + bb.Length
-    let paddedLen = (totalLen + 7) &&& ~~~7
-    let totalSize = 16 + paddedLen  // header + length + bytes
-    let ptr = allocOnHeap totalSize
-    if ptr = 0n then 0L
-    else
-        // Write header: kind=4 (string), slotCount=0, typeId=0
-        let header = 4L ||| (int64 0 <<< 16)
-        Marshal.WriteInt64(ptr, header)
-        Marshal.WriteInt64(ptr + 8n, int64 totalLen)
-        Marshal.Copy(ba, 0, ptr + 16n, ba.Length)
-        Marshal.Copy(bb, 0, ptr + 16n + nativeint ba.Length, bb.Length)
-        // Zero-pad
-        for i in totalLen .. paddedLen - 1 do
-            Marshal.WriteByte(ptr + 16n + nativeint i, 0uy)
-        int64 ptr
-
-let private intToStr (a: int64) : int64 =
-    let s = string a
-    let bytes = System.Text.Encoding.UTF8.GetBytes(s)
+/// Allocate a heap string with the layout the collector sizes it by:
+/// header (kind 4, slotCount = byte length, escaped at 0xFFFF) + byte length
+/// + bytes + at least one NUL, padded to 8. Earlier builtins wrote
+/// slotCount = 0, so a collection copied only the first 8 bytes of text.
+let private allocStrBytes (bytes: byte[]) : int64 =
     let totalLen = bytes.Length
-    let paddedLen = (totalLen + 7) &&& ~~~7
-    let totalSize = 16 + paddedLen
-    let ptr = allocOnHeap totalSize
+    let paddedLen = (totalLen + 8) &&& ~~~7
+    let ptr = allocOnHeap (16 + paddedLen)
     if ptr = 0n then 0L
     else
-        Marshal.WriteInt64(ptr, 4L)  // header: kind=4 (string)
+        Marshal.WriteInt64(ptr, encodeHeader ObjKind.String 0 totalLen 0)
         Marshal.WriteInt64(ptr + 8n, int64 totalLen)
         Marshal.Copy(bytes, 0, ptr + 16n, totalLen)
         for i in totalLen .. paddedLen - 1 do
             Marshal.WriteByte(ptr + 16n + nativeint i, 0uy)
         int64 ptr
+
+
+let private stringConcat (a: int64) (b: int64) : int64 =
+    // Allocate a new string object from the heap's bump allocator
+    let ba = if a <> 0L then readStringBytes (nativeint a) else [||]
+    let bb = if b <> 0L then readStringBytes (nativeint b) else [||]
+    allocStrBytes (Array.append ba bb)
+
+let private intToStr (a: int64) : int64 =
+    allocStrBytes (System.Text.Encoding.UTF8.GetBytes(string a))
 
 let private stringSubstr3 (strPtr: int64) (startIdx: int64) (endIdx: int64) : int64 =
     if strPtr = 0L then 0L
@@ -152,28 +142,8 @@ let private stringSubstr3 (strPtr: int64) (startIdx: int64) (endIdx: int64) : in
         let ba = readStringBytes (nativeint strPtr)
         let s = int startIdx
         let e = min (int endIdx + 1) ba.Length  // F# slicing is inclusive
-        if s >= e || s >= ba.Length then
-            // Return empty string
-            let ptr = allocOnHeap 16
-            if ptr = 0n then 0L
-            else
-                Marshal.WriteInt64(ptr, 4L)
-                Marshal.WriteInt64(ptr + 8n, 0L)
-                int64 ptr
-        else
-            let subBytes = ba.[s..e-1]
-            let totalLen = subBytes.Length
-            let paddedLen = (totalLen + 7) &&& ~~~7
-            let totalSize = 16 + paddedLen
-            let ptr = allocOnHeap totalSize
-            if ptr = 0n then 0L
-            else
-                Marshal.WriteInt64(ptr, 4L)
-                Marshal.WriteInt64(ptr + 8n, int64 totalLen)
-                Marshal.Copy(subBytes, 0, ptr + 16n, totalLen)
-                for i in totalLen .. paddedLen - 1 do
-                    Marshal.WriteByte(ptr + 16n + nativeint i, 0uy)
-                int64 ptr
+        if s >= e || s >= ba.Length then allocStrBytes [||]
+        else allocStrBytes ba.[s..e-1]
 
 let private stringContains (strPtr: int64) (subPtr: int64) : int64 =
     if strPtr = 0L || subPtr = 0L then 0L
@@ -286,47 +256,21 @@ type CompiledImage = {
 // Layout: [numSlots:i64][slot0:i64][slot1:i64]... per entry, concatenated
 // ============================================================================
 
-let private writeStackMapsNative (stackMaps: RtGc.StackMapEntry[]) : nativeint * int =
-    // Calculate total size
-    let mutable totalSize = 0
-    for sm in stackMaps do
-        totalSize <- totalSize + 8 + sm.FrameSlots.Length * 8  // numSlots + slots
-    if totalSize = 0 then (0n, 0)
+let private writeBytesNative (bytes: byte[]) : nativeint =
+    if bytes.Length = 0 then 0n
     else
-        let ptr = Marshal.AllocHGlobal(totalSize)
-        let mutable offset = 0
-        for sm in stackMaps do
-            Marshal.WriteInt64(ptr + nativeint offset, int64 sm.FrameSlots.Length)
-            offset <- offset + 8
-            for slot in sm.FrameSlots do
-                Marshal.WriteInt64(ptr + nativeint offset, int64 slot)
-                offset <- offset + 8
-        (ptr, stackMaps.Length)
+        let ptr = Marshal.AllocHGlobal(bytes.Length)
+        Marshal.Copy(bytes, 0, ptr, bytes.Length)
+        ptr
 
-// ============================================================================
-// Write func GC info as flat native memory
-// Layout per entry: [codeOffset:i64][codeSize:i64][numSlots:i64][slot0:i64]...
-// ============================================================================
+// Formats: see RtGc.serializeStackMaps / serializeFuncGcInfo.
+let private writeStackMapsNative (stackMaps: RtGc.StackMapEntry[]) : nativeint * int =
+    if stackMaps.Length = 0 then (0n, 0)
+    else (writeBytesNative (RtGc.serializeStackMaps stackMaps), stackMaps.Length)
 
 let private writeFuncGcInfoNative (funcGcInfo: RtGc.FuncGcInfo[]) : nativeint * int =
-    let mutable totalSize = 0
-    for fi in funcGcInfo do
-        totalSize <- totalSize + 24 + fi.PointerSlots.Length * 8  // codeOffset + codeSize + numSlots + slots
-    if totalSize = 0 then (0n, 0)
-    else
-        let ptr = Marshal.AllocHGlobal(totalSize)
-        let mutable offset = 0
-        for fi in funcGcInfo do
-            Marshal.WriteInt64(ptr + nativeint offset, int64 fi.CodeOffset)
-            offset <- offset + 8
-            Marshal.WriteInt64(ptr + nativeint offset, int64 fi.CodeSize)
-            offset <- offset + 8
-            Marshal.WriteInt64(ptr + nativeint offset, int64 fi.PointerSlots.Length)
-            offset <- offset + 8
-            for slot in fi.PointerSlots do
-                Marshal.WriteInt64(ptr + nativeint offset, int64 slot)
-                offset <- offset + 8
-        (ptr, funcGcInfo.Length)
+    if funcGcInfo.Length = 0 then (0n, 0)
+    else (writeBytesNative (RtGc.serializeFuncGcInfo funcGcInfo), funcGcInfo.Length)
 
 // ============================================================================
 // linkImage: compile/link a CompiledModule into a shared CompiledImage

@@ -58,182 +58,174 @@ let private freshName (prefix: string) =
     stmtCounter <- stmtCounter + 1
     sprintf "$%s_%d" prefix stmtCounter
 
-/// Convert an STX.Expr to CPS, wrapping in a let-binding if needed
-let rec private emitExprBinding (e: S.Expr) (cont: C.Value -> C.Expr) : C.Expr =
+/// A pending CPS let-binding, waiting for the expression it scopes over.
+type private Binder = C.Expr -> C.Expr
+
+/// Close a run of binders (in emission order) around `body`.
+let private closeBinders (binders: ResizeArray<Binder>) (body: C.Expr) : C.Expr =
+    let mutable r = body
+    for i in binders.Count - 1 .. -1 .. 0 do
+        r <- binders.[i] r
+    r
+
+// Expressions and statements are emitted by appending binders to a list and
+// closing them around the block terminator at the end, rather than threading
+// a continuation through every binding. The continuation version recursed once
+// per binding of the whole basic block (several frames each), which overflowed
+// the stack on long straight-line functions in the OS build. Recursion depth is
+// now bounded by the nesting depth of a single expression.
+
+/// Emit an STX.Expr: append its bindings to `acc`, return the value naming it.
+let rec private emitExpr (acc: ResizeArray<Binder>) (e: S.Expr) : C.Value =
+    let bind (prefix: string) (mk: string -> C.Expr -> C.Expr) : C.Value =
+        let name = freshName prefix
+        acc.Add(mk name)
+        C.VVar name
     match e with
-    | S.EVar(v, _) -> cont (C.VVar v)
-    | S.ELit lit -> cont (C.VLit lit)
-    | S.ENull _ -> cont (C.VLit LIR.LUnit)
-    | S.EDefaultValue _ -> cont (C.VLit LIR.LUnit)
+    | S.EVar(v, _) -> C.VVar v
+    | S.ELit lit -> C.VLit lit
+    | S.ENull _ -> C.VLit LIR.LUnit
+    | S.EDefaultValue _ -> C.VLit LIR.LUnit
 
     | S.EOp(op, args) ->
-        emitExprListBindings args (fun vs ->
-            let name = freshName "op"
-            C.LetPrim(name, op, vs, cont (C.VVar name)))
+        let vs = emitExprs acc args
+        bind "op" (fun name k -> C.LetPrim(name, op, vs, k))
 
     | S.EAlloc(tn, tag, fields) ->
-        emitExprListBindings fields (fun vs ->
-            let name = freshName "alloc"
-            C.LetAlloc(name, tn, tag, vs, cont (C.VVar name)))
+        let vs = emitExprs acc fields
+        bind "alloc" (fun name k -> C.LetAlloc(name, tn, tag, vs, k))
 
     | S.EField(e, i) ->
-        emitExprBinding e (fun v ->
-            let name = freshName "field"
-            C.LetField(name, v, i, cont (C.VVar name)))
+        let v = emitExpr acc e
+        bind "field" (fun name k -> C.LetField(name, v, i, k))
 
     | S.ETag e ->
-        emitExprBinding e (fun v ->
-            let name = freshName "tag"
-            C.LetTag(name, v, cont (C.VVar name)))
+        let v = emitExpr acc e
+        bind "tag" (fun name k -> C.LetTag(name, v, k))
 
     | S.ETagTest(e, t) ->
-        emitExprBinding e (fun v ->
-            let tagName = freshName "tag"
-            C.LetTag(tagName, v,
-                let name = freshName "tagtest"
-                C.LetPrim(name, ICmp(W32, Eq), [C.VVar tagName; C.VLit(LIR.LInt(int64 t))], cont (C.VVar name))))
+        let v = emitExpr acc e
+        let tagV = bind "tag" (fun name k -> C.LetTag(name, v, k))
+        bind "tagtest" (fun name k ->
+            C.LetPrim(name, ICmp(W32, Eq), [tagV; C.VLit(LIR.LInt(int64 t))], k))
 
     | S.EArrayGet(a, i) ->
-        emitExprBinding a (fun va ->
-            emitExprBinding i (fun vi ->
-                let name = freshName "aget"
-                C.LetBuiltin(name, "array_get", [va; vi], TUnknown, cont (C.VVar name))))
+        let va = emitExpr acc a
+        let vi = emitExpr acc i
+        bind "aget" (fun name k -> C.LetBuiltin(name, "array_get", [va; vi], TUnknown, k))
 
     | S.EMakeClosure(funcName, env) ->
-        emitExprListBindings env (fun vs ->
-            let name = freshName "closure"
-            C.LetMakeClosure(name, funcName, vs, cont (C.VVar name)))
+        let vs = emitExprs acc env
+        bind "closure" (fun name k -> C.LetMakeClosure(name, funcName, vs, k))
 
     | S.EEnvGet i ->
-        let name = freshName "env"
-        C.LetBuiltin(name, sprintf "env_get_%d" i, [], TUnknown, cont (C.VVar name))
+        bind "env" (fun name k -> C.LetBuiltin(name, sprintf "env_get_%d" i, [], TUnknown, k))
 
     | S.ELoadBox e ->
-        emitExprBinding e (fun v ->
-            let name = freshName "unbox"
-            C.LetBuiltin(name, "load_box", [v], TUnknown, cont (C.VVar name)))
+        let v = emitExpr acc e
+        bind "unbox" (fun name k -> C.LetBuiltin(name, "load_box", [v], TUnknown, k))
 
     | S.EAllocBox e ->
-        emitExprBinding e (fun v ->
-            let name = freshName "box"
-            C.LetBuiltin(name, "alloc_box", [v], TUnknown, cont (C.VVar name)))
+        let v = emitExpr acc e
+        bind "box" (fun name k -> C.LetBuiltin(name, "alloc_box", [v], TUnknown, k))
 
     | S.ECall(target, funcName, typeArgs, retTy, args) ->
-        let emitWithArgs targetV argsV =
-            let name = freshName "call"
-            C.LetCall(name, targetV, funcName, typeArgs, retTy, argsV, cont (C.VVar name))
-        match target with
-        | None ->
-            emitExprListBindings args (fun argsV -> emitWithArgs None argsV)
-        | Some t ->
-            emitExprBinding t (fun tv ->
-                emitExprListBindings args (fun argsV -> emitWithArgs (Some tv) argsV))
+        let targetV = target |> Option.map (emitExpr acc)
+        let argsV = emitExprs acc args
+        bind "call" (fun name k -> C.LetCall(name, targetV, funcName, typeArgs, retTy, argsV, k))
 
     | S.EClosureCall(closure, args) ->
-        emitExprBinding closure (fun cv ->
-            emitExprListBindings args (fun argsV ->
-                let name = freshName "ccall"
-                C.LetClosureCall(name, cv, argsV, TUnknown, cont (C.VVar name))))
+        let cv = emitExpr acc closure
+        let argsV = emitExprs acc args
+        bind "ccall" (fun name k -> C.LetClosureCall(name, cv, argsV, TUnknown, k))
 
     | S.EBuiltin(builtinName, args) ->
-        emitExprListBindings args (fun vs ->
-            let name = freshName "builtin"
-            C.LetBuiltin(name, builtinName, vs, TUnknown, cont (C.VVar name)))
+        let vs = emitExprs acc args
+        bind "builtin" (fun name k -> C.LetBuiltin(name, builtinName, vs, TUnknown, k))
 
     | S.ENewArray(ty, elems) ->
-        emitExprListBindings elems (fun vs ->
-            let name = freshName "arr"
-            C.LetNewArray(name, ty, vs, cont (C.VVar name)))
+        let vs = emitExprs acc elems
+        bind "arr" (fun name k -> C.LetNewArray(name, ty, vs, k))
 
     | S.ENewObj(ty, args) ->
-        emitExprListBindings args (fun vs ->
-            let name = freshName "obj"
-            C.LetNewObj(name, ty, vs, cont (C.VVar name)))
+        let vs = emitExprs acc args
+        bind "obj" (fun name k -> C.LetNewObj(name, ty, vs, k))
 
     | S.ETypeTest(e, _ty) ->
-        emitExprBinding e (fun v ->
-            let name = freshName "typetest"
-            C.LetBuiltin(name, "type_test", [v], TUnknown, cont (C.VVar name)))
+        let v = emitExpr acc e
+        bind "typetest" (fun name k -> C.LetBuiltin(name, "type_test", [v], TUnknown, k))
 
     | S.EUpcast(e, _) | S.EDowncast(e, _) ->
-        emitExprBinding e cont
+        emitExpr acc e
 
     | S.EILFieldGet(e, tn, fn) ->
-        match e with
-        | Some e ->
-            emitExprBinding e (fun v ->
-                let name = freshName "ilfld"
-                C.LetBuiltin(name, sprintf "il_field_get_%s_%s" tn fn, [v], TUnknown, cont (C.VVar name)))
-        | None ->
-            let name = freshName "ilfld"
-            C.LetBuiltin(name, sprintf "il_field_get_%s_%s" tn fn, [], TUnknown, cont (C.VVar name))
+        let args = match e with Some e -> [emitExpr acc e] | None -> []
+        bind "ilfld" (fun name k -> C.LetBuiltin(name, sprintf "il_field_get_%s_%s" tn fn, args, TUnknown, k))
 
     | S.EAddressOf e ->
-        emitExprBinding e (fun v ->
-            let name = freshName "addr"
-            C.LetBuiltin(name, "address_of", [v], TUnknown, cont (C.VVar name)))
+        let v = emitExpr acc e
+        bind "addr" (fun name k -> C.LetBuiltin(name, "address_of", [v], TUnknown, k))
 
-and private emitExprListBindings (es: S.Expr list) (cont: C.Value list -> C.Expr) : C.Expr =
-    let rec go (remaining: S.Expr list) (acc: C.Value list) =
-        match remaining with
-        | [] -> cont (List.rev acc)
-        | e :: rest ->
-            emitExprBinding e (fun v -> go rest (v :: acc))
-    go es []
+and private emitExprs (acc: ResizeArray<Binder>) (es: S.Expr list) : C.Value list =
+    // Explicit left-to-right loop: evaluation (and binding) order matters.
+    let vs = ResizeArray<C.Value>()
+    for e in es do
+        vs.Add(emitExpr acc e)
+    List.ofSeq vs
 
-/// Emit a statement as CPS let-bindings, then call cont for the rest
-let private emitStmt (stmt: S.Stmt) (cont: unit -> C.Expr) : C.Expr =
+/// Continuation-style wrapper, for one-off uses (e.g. a branch condition).
+let private emitExprBinding (e: S.Expr) (cont: C.Value -> C.Expr) : C.Expr =
+    let acc = ResizeArray<Binder>()
+    let v = emitExpr acc e
+    closeBinders acc (cont v)
+
+/// Emit a statement: append its bindings to `acc`.
+let private emitStmt (acc: ResizeArray<Binder>) (stmt: S.Stmt) : unit =
+    let effect (prefix: string) (builtin: string) (args: C.Value list) =
+        let name = freshName prefix
+        acc.Add(fun k -> C.LetBuiltin(name, builtin, args, TUnit, k))
     match stmt with
-    | S.SLet(name, _ty, e) ->
-        emitExprBinding e (fun v -> C.LetVal(name, v, cont()))
-
+    | S.SLet(name, _, e)
     | S.SSet(name, e) ->
-        emitExprBinding e (fun v -> C.LetVal(name, v, cont()))
+        let v = emitExpr acc e
+        acc.Add(fun k -> C.LetVal(name, v, k))
 
     | S.SDo e ->
-        emitExprBinding e (fun _ -> cont())
+        emitExpr acc e |> ignore
 
     | S.SFieldSet(obj, i, v) ->
-        emitExprBinding obj (fun ov ->
-            emitExprBinding v (fun vv ->
-                let name = freshName "fset"
-                C.LetBuiltin(name, sprintf "field_set_%d" i, [ov; vv], TUnit, cont())))
+        let ov = emitExpr acc obj
+        let vv = emitExpr acc v
+        effect "fset" (sprintf "field_set_%d" i) [ov; vv]
 
     | S.SArraySet(a, i, v) ->
-        emitExprBinding a (fun av ->
-            emitExprBinding i (fun iv ->
-                emitExprBinding v (fun vv ->
-                    let name = freshName "aset"
-                    C.LetBuiltin(name, "array_set", [av; iv; vv], TUnit, cont()))))
+        let av = emitExpr acc a
+        let iv = emitExpr acc i
+        let vv = emitExpr acc v
+        effect "aset" "array_set" [av; iv; vv]
 
     | S.SStoreBox(e, v) ->
-        emitExprBinding e (fun ev ->
-            emitExprBinding v (fun vv ->
-                let name = freshName "sbox"
-                C.LetBuiltin(name, "store_box", [ev; vv], TUnit, cont())))
+        let ev = emitExpr acc e
+        let vv = emitExpr acc v
+        effect "sbox" "store_box" [ev; vv]
 
     | S.SILFieldSet(obj, tn, fn, v) ->
-        let emitWithTarget ov =
-            emitExprBinding v (fun vv ->
-                let name = freshName "ilfset"
-                let args = match ov with Some ov -> [ov; vv] | None -> [vv]
-                C.LetBuiltin(name, sprintf "il_field_set_%s_%s" tn fn, args, TUnit, cont()))
-        match obj with
-        | Some e -> emitExprBinding e (fun ov -> emitWithTarget (Some ov))
-        | None -> emitWithTarget None
+        let ov = obj |> Option.map (emitExpr acc)
+        let vv = emitExpr acc v
+        let args = match ov with Some ov -> [ov; vv] | None -> [vv]
+        effect "ilfset" (sprintf "il_field_set_%s_%s" tn fn) args
 
     | S.SAddressSet(e, v) ->
-        emitExprBinding e (fun ev ->
-            emitExprBinding v (fun vv ->
-                let name = freshName "addrset"
-                C.LetBuiltin(name, "address_set", [ev; vv], TUnit, cont())))
+        let ev = emitExpr acc e
+        let vv = emitExpr acc v
+        effect "addrset" "address_set" [ev; vv]
 
-/// Emit a list of stmts as nested CPS
-let rec private emitStmts (stmts: S.Stmt list) (cont: unit -> C.Expr) : C.Expr =
-    match stmts with
-    | [] -> cont()
-    | s :: rest ->
-        emitStmt s (fun () -> emitStmts rest cont)
+/// Emit a list of stmts as nested CPS bindings around `cont()`
+let private emitStmts (stmts: S.Stmt list) (cont: unit -> C.Expr) : C.Expr =
+    let acc = ResizeArray<Binder>()
+    for s in stmts do
+        emitStmt acc s
+    closeBinders acc (cont())
 
 // ============================================================================
 // Emit CPS from SSA blocks
