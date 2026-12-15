@@ -208,22 +208,23 @@ let mutable usbMscTag = 0
 // --- PCI discovery ---
 let xhciPciScan () =
     let mutable dev = 0
-    while dev < 32 && xhciFound = 0 do
+    while dev < 32 do
         let mutable func = 0
-        while func < 8 && xhciFound = 0 do
-            let id = pciRead32 0 dev func 0x00
-            let vid = id &&& 0xFFFF
-            if vid <> 0xFFFF then
-                let classCode = pciRead32 0 dev func 0x08
-                let baseClass = (classCode >>> 24) &&& 0xFF
-                let subClass = (classCode >>> 16) &&& 0xFF
-                let progIf = (classCode >>> 8) &&& 0xFF
-                if baseClass = 0x0C && subClass = 0x03 && progIf = 0x30 then
-                    xhciBar <- pciReadBar64 0 dev func 0
-                    xhciBus <- 0
-                    xhciDev <- dev
-                    xhciFunc <- func
-                    xhciFound <- 1
+        while func < 8 do
+            if xhciFound = 0 then
+                let id = pciRead32 0 dev func 0x00
+                let vid = id &&& 0xFFFF
+                if vid <> 0xFFFF then
+                    let classCode = pciRead32 0 dev func 0x08
+                    let baseClass = (classCode >>> 24) &&& 0xFF
+                    let subClass = (classCode >>> 16) &&& 0xFF
+                    let progIf = (classCode >>> 8) &&& 0xFF
+                    if baseClass = 0x0C && subClass = 0x03 && progIf = 0x30 then
+                        xhciBar <- pciReadBar64 0 dev func 0
+                        xhciBus <- 0
+                        xhciDev <- dev
+                        xhciFunc <- func
+                        xhciFound <- 1
             func <- func + 1
         dev <- dev + 1
 
@@ -408,12 +409,50 @@ let xhciWriteEpCtx (inCtx: int) (dci: int) (epTy: int) (maxPacket: int) (maxBurs
     ep.dw7 <- 0
 
 // --- Controller initialization ---
+// --- BIOS -> OS handoff (xHCI extended capability 1, USB Legacy Support) ---
+// Real PCs may still drive the controller from SMM (legacy keyboard
+// emulation). Take ownership and switch its SMIs off before resetting it;
+// QEMU's xHCI has no such capability, so this is a no-op there.
+let xhciFindExtCap (bar: int) (capId: int) =
+    let hcc1 = ptrRead32 (bar + 0x10)
+    let mutable off = ((hcc1 >>> 16) &&& 0xFFFF) * 4
+    let mutable found = 0
+    let mutable safety = 64
+    while off <> 0 && found = 0 && safety > 0 do
+        let v = ptrRead32 (bar + off)
+        if v &&& 0xFF = capId then found <- bar + off
+        else
+            let next = ((v >>> 8) &&& 0xFF) * 4
+            let nextOff = if next = 0 then 0 else off + next
+            off <- nextOff
+        safety <- safety - 1
+    found
+
+let xhciBiosHandoff (bar: int) =
+    let cap = xhciFindExtCap bar 1
+    if cap <> 0 then
+        ptrWrite8 (cap + 3) 1                       // HC OS Owned Semaphore
+        let mutable w = 0
+        while w < 5000000 && (ptrRead8 (cap + 2) &&& 1) <> 0 do
+            cpuPause ()
+            w <- w + 1
+        let biosStill = ptrRead8 (cap + 2) &&& 1
+        if biosStill <> 0 then ptrWrite8 (cap + 2) 0  // firmware never let go: take it
+        // USBLEGCTLSTS: SMI enables off, write-1-to-clear the SMI events
+        let ctl = ptrRead32 (cap + 4)
+        let keep = ctl &&& ((7 <<< 1) ||| (0xFF <<< 5) ||| (7 <<< 17))
+        ptrWrite32 (cap + 4) (keep ||| (7 <<< 29))
+        putS "[XHCI] BIOS handoff"
+        if biosStill <> 0 then putS " (forced)"
+        nl ()
+
 let xhciInit () =
     if xhciFound = 0 then ()
     else
 
     let bar = xhciBar
-    pciEnableBusMaster xhciBus xhciDev xhciFunc
+    pciEnableMemoryBusMaster xhciBus xhciDev xhciFunc
+    xhciBiosHandoff bar
 
     let capLen = ptrRead32 bar &&& 0xFF
     let hcsParams1 = ptrRead32 (bar + 0x04)
@@ -533,7 +572,10 @@ let xhciInit () =
             msixUnmask xhciBus xhciDev xhciFunc msixCap
             // Build ISR stub for vector 52
             if isrStubPage <> 0 then
-                let stub52 = isrStubPage + 256
+                // isrStubPage layout: +0 timer, +64 net RX, +128 net TX,
+                // +256 IDTR (APs load it from there, see ap.fs), +512 xHCI.
+                // This stub used to sit at +256 and overwrite the IDTR.
+                let stub52 = isrStubPage + 512
                 let eoiAddr = (0xFEE <<< 20) + 0xB0
                 let fa0 = xhciEvtFlag &&& 0xFF
                 let fa1 = (xhciEvtFlag >>> 8) &&& 0xFF
@@ -979,6 +1021,27 @@ let usbMouseDecode () =
     buttons ||| ((sdx &&& 0xFF) <<< 8) ||| ((sdy &&& 0xFF) <<< 16)
 
 // --- USB Mass Storage Bulk-Only Transport ---
+// Per-command trace "[MC cbw d<data> s<csw>/<status>]" (1 = on). Off by
+// default: with the log mirrored on screen it buries everything else when
+// booting from USB storage. Failures are always reported.
+let mutable usbMscTrace = 0
+let mscTr (c: int) (v: int) =
+    if usbMscTrace = 1 then
+        putc c
+        putd v
+let mscTrOpen (v: int) =
+    if usbMscTrace = 1 then
+        putS "[MC "
+        putd v
+let mscTrClose () =
+    if usbMscTrace = 1 then putS "]\n"
+let mscFail (stage: int) (cc: int) =
+    putS "[MSC] transfer failed stage="
+    putd stage
+    putS " cc="
+    putd cc
+    nl ()
+
 let usbMscCommand (cdb: int) (cdbLen: int) (dataDir: int) (dataBuf: int) (dataLen: int) =
     if usbMscSlot = 0 || usbMscBuf = 0 then -1
     else
@@ -1007,9 +1070,8 @@ let usbMscCommand (cdb: int) (cdbLen: int) (dataDir: int) (dataBuf: int) (dataLe
     xhciTrPut slot dciOut cbwLo cbwHi 31 outCtrl
     xhciRingDoorbell slot dciOut
     let cbwCc = xhciWaitEvent TRB_TRANSFER_EVENT
-    putS "[MC "
-    putd cbwCc
-    if cbwCc <> CC_SUCCESS then putS "!]\n"; -1
+    mscTrOpen cbwCc
+    if cbwCc <> CC_SUCCESS then mscFail 0 cbwCc; -1
     else
 
     if dataLen > 0 then
@@ -1020,7 +1082,7 @@ let usbMscCommand (cdb: int) (cdbLen: int) (dataDir: int) (dataBuf: int) (dataLe
         xhciTrPut slot dataDci dataLo dataHi dataLen dataCtrl
         xhciRingDoorbell slot dataDci
         let dataCc = xhciWaitEvent TRB_TRANSFER_EVENT
-        putc 100; putd dataCc  // 'd' + cc
+        mscTr 100 dataCc  // 'd' + cc
         if dataCc <> CC_SUCCESS && dataCc <> CC_SHORT_PACKET then
             ()
 
@@ -1031,14 +1093,14 @@ let usbMscCommand (cdb: int) (cdbLen: int) (dataDir: int) (dataBuf: int) (dataLe
     xhciTrPut slot dciIn cswLo cswHi 13 inCtrl
     xhciRingDoorbell slot dciIn
     let cswCc = xhciWaitEvent TRB_TRANSFER_EVENT
-    putc 115; putd cswCc  // 's' + cc
+    mscTr 115 cswCc  // 's' + cc
     if cswCc <> CC_SUCCESS && cswCc <> CC_SHORT_PACKET then
-        putS "!]\n"; -1
+        mscFail 2 cswCc; -1
     else
     let cswSig = ptrRead32 csw
     let cswSt = ptrRead8 (csw + 12)
-    putc 47; putd cswSt  // '/' + status
-    putS "]\n"
+    mscTr 47 cswSt  // '/' + status
+    mscTrClose ()
     if cswSig <> CSW_SIG then
         -1
     else
@@ -1097,3 +1159,342 @@ let usbMscInquiry (dataBuf: int) =
     ptrWrite8 (cdb + 4) 36
     usbMscCommand cdb 6 1 dataBuf 36
 
+// ============================================================================
+// USB HID keyboard report -> input queue (press/release by diffing reports)
+// ============================================================================
+let usbKbdPrev : int[] = Array.zeroCreate 8
+
+let usbKbdInReport (rep: int) (k: int) =
+    let mutable f = 0
+    let mutable i = 2
+    while i < 8 do
+        if ptrRead8 (rep + i) = k then f <- 1
+        i <- i + 1
+    f
+
+let usbKbdInPrev (k: int) =
+    let mutable f = 0
+    let mutable i = 2
+    while i < 8 do
+        if usbKbdPrev.[i] = k then f <- 1
+        i <- i + 1
+    f
+
+let usbKbdReportToInput (rep: int) =
+    let mods = ptrRead8 rep
+    let changed = mods ^^^ usbKbdPrev.[0]
+    let mutable b = 0
+    while b < 8 do
+        if (changed >>> b) &&& 1 = 1 then inputKeyPush (0xE0 + b) ((mods >>> b) &&& 1)
+        b <- b + 1
+    let mutable i = 2
+    while i < 8 do
+        let k = usbKbdPrev.[i]
+        if k > 3 && usbKbdInReport rep k = 0 then inputKeyPush k 0
+        i <- i + 1
+    i <- 2
+    while i < 8 do
+        let k = ptrRead8 (rep + i)
+        if k > 3 && usbKbdInPrev k = 0 then inputKeyPush k 1
+        i <- i + 1
+    i <- 0
+    while i < 8 do
+        usbKbdPrev.[i] <- ptrRead8 (rep + i)
+        i <- i + 1
+
+// IOAPIC helpers (ioapicInit, ioapicRouteIsa, ioapicRouteGsi): os/ioapic.fs
+
+// ============================================================================
+// i8042 PS/2 keyboard
+// ============================================================================
+// scancode set 1 make code -> HID usage
+let ps2Set1Hid : int[] = [|
+    0x00; 0x29; 0x1E; 0x1F; 0x20; 0x21; 0x22; 0x23; 0x24; 0x25; 0x26; 0x27; 0x2D; 0x2E; 0x2A; 0x2B
+    0x14; 0x1A; 0x08; 0x15; 0x17; 0x1C; 0x18; 0x0C; 0x12; 0x13; 0x2F; 0x30; 0x28; 0xE0; 0x04; 0x16
+    0x07; 0x09; 0x0A; 0x0B; 0x0D; 0x0E; 0x0F; 0x33; 0x34; 0x35; 0xE1; 0x31; 0x1D; 0x1B; 0x06; 0x19
+    0x05; 0x11; 0x10; 0x36; 0x37; 0x38; 0xE5; 0x55; 0xE2; 0x2C; 0x39; 0x3A; 0x3B; 0x3C; 0x3D; 0x3E
+    0x3F; 0x40; 0x41; 0x42; 0x43; 0x53; 0x47; 0x5F; 0x60; 0x61; 0x56; 0x5C; 0x5D; 0x5E; 0x57; 0x59
+    0x5A; 0x5B; 0x62; 0x63; 0x00; 0x00; 0x00; 0x44; 0x45; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00
+    0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00
+    0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00 |]
+
+// set 1 E0-prefixed make code -> HID usage
+let ps2Set1E0Hid : int[] = [|
+    0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00
+    0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x58; 0xE4; 0x00; 0x00
+    0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00
+    0x00; 0x00; 0x00; 0x00; 0x00; 0x54; 0x00; 0x00; 0xE6; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00
+    0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x4A; 0x52; 0x4B; 0x00; 0x50; 0x00; 0x4F; 0x00; 0x4D
+    0x51; 0x4E; 0x49; 0x4C; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0xE3; 0xE7; 0x00; 0x00; 0x00
+    0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00
+    0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00 |]
+
+// set 2 code -> set 1 code (the 8042 translation; 0x83 F7 handled apart)
+let ps2Set2To1 : int[] = [|
+    0x00; 0x43; 0x00; 0x3F; 0x3D; 0x3B; 0x3C; 0x58; 0x00; 0x44; 0x42; 0x40; 0x3E; 0x0F; 0x29; 0x00
+    0x00; 0x38; 0x2A; 0x00; 0x1D; 0x10; 0x02; 0x00; 0x00; 0x00; 0x2C; 0x1F; 0x1E; 0x11; 0x03; 0x5B
+    0x00; 0x2E; 0x2D; 0x20; 0x12; 0x05; 0x04; 0x5C; 0x00; 0x39; 0x2F; 0x21; 0x14; 0x13; 0x06; 0x00
+    0x00; 0x31; 0x30; 0x23; 0x22; 0x15; 0x07; 0x00; 0x00; 0x00; 0x32; 0x24; 0x16; 0x08; 0x09; 0x00
+    0x00; 0x33; 0x25; 0x17; 0x18; 0x0B; 0x0A; 0x00; 0x00; 0x34; 0x35; 0x26; 0x27; 0x19; 0x0C; 0x00
+    0x00; 0x00; 0x28; 0x00; 0x1A; 0x0D; 0x00; 0x00; 0x3A; 0x36; 0x1C; 0x1B; 0x00; 0x2B; 0x00; 0x00
+    0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x0E; 0x00; 0x00; 0x4F; 0x00; 0x4B; 0x47; 0x00; 0x00; 0x00
+    0x52; 0x53; 0x50; 0x4C; 0x4D; 0x48; 0x01; 0x45; 0x57; 0x4E; 0x51; 0x4A; 0x37; 0x49; 0x46; 0x00 |]
+
+// HID usage -> ASCII, unshifted
+let hidAscii : int[] = [|
+    0x00; 0x00; 0x00; 0x00; 0x61; 0x62; 0x63; 0x64; 0x65; 0x66; 0x67; 0x68; 0x69; 0x6A; 0x6B; 0x6C
+    0x6D; 0x6E; 0x6F; 0x70; 0x71; 0x72; 0x73; 0x74; 0x75; 0x76; 0x77; 0x78; 0x79; 0x7A; 0x31; 0x32
+    0x33; 0x34; 0x35; 0x36; 0x37; 0x38; 0x39; 0x30; 0x00; 0x00; 0x00; 0x00; 0x20; 0x2D; 0x3D; 0x5B
+    0x5D; 0x5C; 0x00; 0x3B; 0x27; 0x60; 0x2C; 0x2E; 0x2F; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00 |]
+
+// HID usage -> ASCII, shifted
+let hidAsciiShift : int[] = [|
+    0x00; 0x00; 0x00; 0x00; 0x41; 0x42; 0x43; 0x44; 0x45; 0x46; 0x47; 0x48; 0x49; 0x4A; 0x4B; 0x4C
+    0x4D; 0x4E; 0x4F; 0x50; 0x51; 0x52; 0x53; 0x54; 0x55; 0x56; 0x57; 0x58; 0x59; 0x5A; 0x21; 0x40
+    0x23; 0x24; 0x25; 0x5E; 0x26; 0x2A; 0x28; 0x29; 0x00; 0x00; 0x00; 0x00; 0x20; 0x5F; 0x2B; 0x7B
+    0x7D; 0x7C; 0x00; 0x3A; 0x22; 0x7E; 0x3C; 0x3E; 0x3F; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00 |]
+
+let ps2Vector = 0x41
+let mutable ps2Present = 0
+let mutable ps2Xlat = 0        // 1 = controller translates to set 1
+let mutable ps2Irq = 0         // 1 = IRQ1 routed through the IOAPIC
+let mutable ps2Ring = 0        // ISR ring: [+0] u32 write count, [+16..+271] bytes
+let mutable ps2RingTail = 0
+let mutable ps2E0 = 0
+let mutable ps2F0 = 0
+let mutable ps2Skip = 0        // bytes left of a Pause (E1) sequence
+let mutable ps2Trace = 0       // 1 = log each key event
+
+let ps2WaitIn () =
+    let mutable g = 0
+    while (portIn8 0x64 &&& 2) <> 0 && g < 200000 do
+        let _ = portIn8 0x80
+        g <- g + 1
+
+// next byte from the controller, -1 after ~50 ms
+let ps2ReadTimeout () =
+    let mutable g = 0
+    while (portIn8 0x64 &&& 1) = 0 && g < 50000 do
+        let _ = portIn8 0x80
+        g <- g + 1
+    if (portIn8 0x64 &&& 1) = 0 then -1 else portIn8 0x60
+
+let ps2Cmd (c: int) =
+    ps2WaitIn ()
+    portOut8 0x64 c
+
+let ps2CmdData (c: int) (d: int) =
+    ps2Cmd c
+    ps2WaitIn ()
+    portOut8 0x60 d
+
+let ps2Flush () =
+    let mutable g = 0
+    while (portIn8 0x64 &&& 1) <> 0 && g < 64 do
+        let _ = portIn8 0x60
+        g <- g + 1
+
+// keyboard command; returns the first reply byte (0xFA = ACK), -1 = none
+let ps2KbdCmd (c: int) =
+    ps2WaitIn ()
+    portOut8 0x60 c
+    ps2ReadTimeout ()
+
+// ISR: in al,0x60; ring[count & 255] = al; count++; LAPIC EOI; iretq
+let ps2BuildIsr (pg: int) =
+    let ring = pg + 2048
+    let eoi = lapicBase + 0xB0
+    let code = [| 0x50; 0x51; 0x52; 0xE4; 0x60; 0x48; 0xB9; 0; 0; 0; 0; 0; 0; 0; 0;
+                  0x8B; 0x11; 0x81; 0xE2; 0xFF; 0x00; 0x00; 0x00; 0x88; 0x44; 0x11; 0x10;
+                  0xFF; 0x01; 0x48; 0xB9; 0; 0; 0; 0; 0; 0; 0; 0; 0x31; 0xC0; 0x89; 0x01;
+                  0x5A; 0x59; 0x58; 0x48; 0xCF |]
+    let mutable i = 0
+    while i < Array.length code do
+        ptrWrite8 (pg + i) code.[i]
+        i <- i + 1
+    ptrWrite64 (pg + 7) ring
+    ptrWrite64 (pg + 31) eoi
+    // RAM survives a warm reset: a stale count would replay the last boot's keys
+    ptrWrite64 ring 0
+    ps2RingTail <- 0
+    ps2Ring <- ring
+
+// Self-test and set up the controller and keyboard. 1 = keyboard usable.
+let ps2Probe () =
+    if portIn8 0x64 = 0xFF then 0          // nothing decodes the ports
+    else
+        ps2Cmd 0xAD                          // disable keyboard port
+        ps2Cmd 0xA7                          // disable mouse port
+        ps2Flush ()
+        ps2Cmd 0x20
+        let cfg0 = ps2ReadTimeout ()
+        let cfg = if cfg0 < 0 then 0 else cfg0
+        ps2CmdData 0x60 (cfg &&& ~~~0x43)      // IRQs and translation off for the tests
+        ps2Cmd 0xAA
+        let st = ps2ReadTimeout ()
+        ps2CmdData 0x60 (cfg &&& ~~~0x43)      // some controllers reset the config
+        ps2Cmd 0xAB
+        let port1 = ps2ReadTimeout ()
+        putS "[PS2] self-test="
+        putx16 st
+        putS " port1-test="
+        putx16 port1
+        putS " cfg="
+        putx16 cfg
+        nl ()
+        if st <> 0x55 || port1 <> 0 then 0
+        else
+            ps2Cmd 0xAE                      // enable keyboard port
+            let ack = ps2KbdCmd 0xFF         // reset keyboard
+            let bat = ps2ReadTimeout ()
+            ps2Flush ()
+            let _ = ps2KbdCmd 0xF4           // enable scanning
+            putS "[PS2] kbd reset ack="
+            putx16 ack
+            putS " bat="
+            putx16 bat
+            nl ()
+            if ack = 0xFA then 1 else 0
+
+// QEMU test knob opt/fsc/ps2: 'r' = keep the controller in raw set 2
+// (software translation), 'p' = no IRQ (polling fallback)
+let ps2TestKnob () =
+    let key = fwcfgFind "opt/fsc/ps2"
+    if key = 0 then 0
+    else
+        fwcfgSel key
+        fwcfgByte ()
+
+let ps2Init () =
+    ps2Present <- ps2Probe ()
+    let knob = ps2TestKnob ()
+    if ps2Present = 1 then
+        // IRQ1 + translation (set 2 -> set 1) on, mouse IRQ off
+        ps2Cmd 0x20
+        let c = ps2ReadTimeout ()
+        let cfg = if c < 0 then 0 else c
+        let xl = if knob = 0x72 then 0 else 0x40
+        ps2CmdData 0x60 ((cfg &&& ~~~0x52) ||| 0x01 ||| xl)
+        ps2Cmd 0x20
+        let c2 = ps2ReadTimeout ()
+        let xl = if c2 >= 0 && (c2 &&& 0x40) <> 0 then 1 else 0
+        ps2Xlat <- xl
+        let pg = pageAllocContiguous 1
+        ioapicInit ()
+        if pg <> 0 && ioapicBase <> 0 && knob <> 0x70 then
+            ps2BuildIsr pg
+            idtSetEntry ps2Vector pg
+            ps2Irq <- ioapicRouteIsa 1 ps2Vector (getLapicId ())
+        putS "[PS2] keyboard ready xlat="
+        putd ps2Xlat
+        putS " irq="
+        putd ps2Irq
+        putS " ioapic="
+        putx32 ioapicBase
+        putS " gsi="
+        putd acpiIsoGsi.[1]
+        nl ()
+    else putS "[PS2] no i8042 keyboard\n"
+
+let ps2Set1Code (code: int) =
+    let pressed = if code &&& 0x80 = 0 then 1 else 0
+    let k = code &&& 0x7F
+    let usage = if ps2E0 = 1 then ps2Set1E0Hid.[k] else ps2Set1Hid.[k]
+    ps2E0 <- 0
+    if ps2Trace = 1 then
+        putS "[KBD] usage="
+        putx16 usage
+        if pressed = 1 then putS " down\n"
+        else putS " up\n"
+    if usage <> 0 then inputKeyPush usage pressed
+
+// raw set 2 (controller not translating)
+let ps2Set2Byte (b: int) =
+    if b = 0xE0 then ps2E0 <- 1
+    elif b = 0xF0 then ps2F0 <- 1
+    else
+        let s1 = if b = 0x83 then 0x41 elif b < 0x80 then ps2Set2To1.[b] else 0
+        let brk = if ps2F0 = 1 then 0x80 else 0
+        ps2F0 <- 0
+        if s1 <> 0 then ps2Set1Code (s1 ||| brk) else ps2E0 <- 0
+
+let ps2Byte (b: int) =
+    if ps2Skip > 0 then ps2Skip <- ps2Skip - 1
+    elif ps2Xlat = 0 then
+        if b = 0xE1 then ps2Skip <- 7 else ps2Set2Byte b
+    elif b = 0xE1 then ps2Skip <- 5
+    elif b = 0xE0 then ps2E0 <- 1
+    elif b = 0xFA || b = 0xFE || b = 0x00 || b = 0xFF then ()
+    else ps2Set1Code b
+
+// Drain the ISR ring, or poll the controller when IRQ1 isn't routed
+let ps2Service () =
+    if ps2Present = 1 then
+        if ps2Irq = 1 then
+            let head = ptrRead32 ps2Ring
+            while ps2RingTail <> head do
+                ps2Byte (ptrRead8 (ps2Ring + 16 + (ps2RingTail &&& 255)))
+                ps2RingTail <- (ps2RingTail + 1) &&& 0xFFFFFFFF
+        else
+            let mutable g = 0
+            while (portIn8 0x64 &&& 0x21) = 1 && g < 64 do
+                ps2Byte (portIn8 0x60)
+                g <- g + 1
+
+// ============================================================================
+// Console: a line editor on the input queue; commands help/reboot/poweroff
+// ============================================================================
+let conLine : int[] = Array.zeroCreate 80
+let mutable conLen = 0
+let mutable conShift = 0
+let mutable conCtrl = 0
+
+let conLineIs (s: string) =
+    let a = objAddr s
+    let len = (ptrRead64 a >>> 16) &&& 0xFFFF
+    let mutable same = if len = conLen then 1 else 0
+    let mutable i = 0
+    while same = 1 && i < len do
+        if ptrRead8 (a + 16 + i) <> conLine.[i] then same <- 0
+        i <- i + 1
+    same
+
+let conExec () =
+    putS "[CON] $ "
+    let mutable i = 0
+    while i < conLen do
+        putc conLine.[i]
+        i <- i + 1
+    nl ()
+    if conLineIs "help" = 1 then putS "[CON] commands: help, reboot, poweroff, keys (toggle key trace)\n"
+    elif conLineIs "reboot" = 1 then acpiReboot ()
+    elif conLineIs "poweroff" = 1 then acpiPoweroff ()
+    elif conLineIs "keys" = 1 then ps2Trace <- 1 - ps2Trace
+    elif conLen > 0 then putS "[CON] unknown command (try help)\n"
+    conLen <- 0
+
+let conKeyDown (u: int) =
+    if u = 0x28 || u = 0x58 then conExec ()
+    elif u = 0x2A then
+        if conLen > 0 then conLen <- conLen - 1
+    elif u < 64 then
+        let c = if conShift = 1 then hidAsciiShift.[u] else hidAscii.[u]
+        if c <> 0 && conLen < 80 then
+            conLine.[conLen] <- c
+            conLen <- conLen + 1
+
+let conEvent (ev: int) =
+    let u = ev &&& 0xFF
+    let down = (ev >>> 8) &&& 1
+    if u = 0xE1 || u = 0xE5 then conShift <- down
+    elif u = 0xE0 || u = 0xE4 then conCtrl <- down
+    elif down = 1 then conKeyDown u
+
+let rec conProc () =
+    ps2Service ()
+    let mutable ev = inputKeyPop ()
+    while ev >= 0 do
+        conEvent ev
+        ev <- inputKeyPop ()
+    yield_ ()
+    conProc ()

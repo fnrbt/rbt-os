@@ -101,27 +101,38 @@ let tcpSendSegment (dstIp0: int) (dstIp1: int) (dstIp2: int) (dstIp3: int) (srcP
 // Retransmit list (simple deadline-based)
 // ============================================================================
 
-let mutable retransmitClosures : (unit -> unit)[] = Array.zeroCreate 16
+// Pinned closures (gcPin0), see udpHandlers in net.fs; run by their owner.
+let mutable retransmitClosures : int[] = Array.zeroCreate 16
+let mutable retransmitOwners : int[] = Array.zeroCreate 16
 let mutable retransmitDeadlines : int[] = Array.zeroCreate 16
+let mutable retransmitIntervals : int[] = Array.zeroCreate 16
 let mutable retransmitPorts : int[] = Array.zeroCreate 16
 let mutable retransmitCount = 0
 
 let retransmitAdd (localPort: int) (deadline: int) (action: unit -> unit) =
     if retransmitCount < 16 then
+        let now = cpuRdtsc ()
         retransmitPorts.[retransmitCount] <- localPort
         retransmitDeadlines.[retransmitCount] <- deadline
-        retransmitClosures.[retransmitCount] <- action
+        // fsc stores 0 for `arr.[i] <- if ...` — bind the value first.
+        let interval = if deadline > now then deadline - now else 100000000
+        retransmitIntervals.[retransmitCount] <- interval
+        retransmitClosures.[retransmitCount] <- gcPin0 action
+        retransmitOwners.[retransmitCount] <- getMyPid ()
         retransmitCount <- retransmitCount + 1
 
 let retransmitRemove (localPort: int) =
     let mutable i = 0
     while i < retransmitCount do
         if retransmitPorts.[i] = localPort then
+            if retransmitOwners.[i] = getMyPid () then gcUnpin retransmitClosures.[i]
             let mutable j = i
             while j < retransmitCount - 1 do
                 retransmitPorts.[j] <- retransmitPorts.[j + 1]
                 retransmitDeadlines.[j] <- retransmitDeadlines.[j + 1]
+                retransmitIntervals.[j] <- retransmitIntervals.[j + 1]
                 retransmitClosures.[j] <- retransmitClosures.[j + 1]
+                retransmitOwners.[j] <- retransmitOwners.[j + 1]
                 j <- j + 1
             retransmitCount <- retransmitCount - 1
         else
@@ -131,13 +142,13 @@ let checkRetransmitTimers () =
     let now = cpuRdtsc ()
     let mutable i = 0
     while i < retransmitCount do
-        if retransmitDeadlines.[i] <= now then
-            retransmitClosures.[i] ()
-            // Reset deadline (double timeout)
-            retransmitDeadlines.[i] <- now + (retransmitDeadlines.[i] - now) * 2
-            // Cap at ~10 seconds worth of TSC
-            if retransmitDeadlines.[i] < now then
-                retransmitDeadlines.[i] <- now + 100000000
+        if retransmitDeadlines.[i] <= now && retransmitOwners.[i] = getMyPid () then
+            gcPinCall0 retransmitClosures.[i]
+            let mutable nextInterval = retransmitIntervals.[i] * 2
+            if nextInterval <= 0 || nextInterval > 1000000000 then
+                nextInterval <- 1000000000
+            retransmitIntervals.[i] <- nextInterval
+            retransmitDeadlines.[i] <- now + nextInterval
         i <- i + 1
 
 // ============================================================================

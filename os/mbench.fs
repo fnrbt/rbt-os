@@ -1,0 +1,469 @@
+[<AutoOpen>]
+module MBench
+
+// ============================================================================
+// Track M: process-model benchmark (small GC heaps + bufs + rings).
+// Runs only with  -fw_cfg name=opt/fsc/mbench,string=1  (QEMU).
+//   1. pause vs live set: structure-only workers, "bulk data in the heap"
+//      worker (old style, 256 KiB heap) vs the same work with bufs
+//   2. dozens of concurrent small-heap procs ping-ponged over rings
+//   3. pause budgets: a latency-critical proc collects at idle
+//   4. zero-copy pipeline (blk -> fs -> net) vs a copying one
+//   5. churn: spawn/exit waves holding/dropping bufs -> counts back to baseline
+// Every worker prints its own [HEAP] line (pause p50/p99/max in TSC ticks).
+// ============================================================================
+
+type Chain =
+    | CNil
+    | CCons of int * int * Chain
+
+type Pkt =
+    | PNone
+    | PArr of int[]
+
+type BSlot =
+    | BNone
+    | BSome of BufRef
+
+let rec chainMake (n: int) (acc: Chain) : Chain =
+    if n = 0 then acc else chainMake (n - 1) (CCons(n, n * 3, acc))
+
+let rec chainSum (c: Chain) (acc: int) : int =
+    match c with
+    | CNil -> acc
+    | CCons(a, b, r) -> chainSum r (acc + a + b)
+
+let mbReport (tag: string) =
+    putS "[MB] "
+    putS tag
+    putS " "
+    procHeapLine (getMyPid ())
+
+let mbSendSpin (ring: int) (v: int) =
+    while ringTryWriteWake ring v = 0 do
+        yield_ ()
+
+// ---------------------------------------------------------------- workers
+
+// Structure-only worker: a rolling window of 16 lists, `nodes` cells each
+// (32 B per cell -> live set ~ 16 * nodes * 32 B). Blocks on inRing per step.
+let mbStructWorker (nodes: int) (steps: int) (inRing: int) (outRing: int) (tag: string) =
+    let win : Chain[] = Array.create 16 CNil
+    let mutable i = 0
+    while i < steps do
+        let _ = sync (Recv inRing) 0
+        win.[i &&& 15] <- chainMake nodes CNil
+        let s = chainSum win.[(i + 9) &&& 15] 0
+        mbSendSpin outRing ((s &&& 0xFFFF) + 1)
+        i <- i + 1
+    mbReport tag
+
+let mbFillArr (a: int[]) (seed: int) =
+    let mutable k = 0
+    while k < 512 do
+        a.[k] <- seed + k
+        k <- k + 1
+
+let mbFillBuf (h: int) (seed: int) =
+    let a = bufAddr h
+    let mutable k = 0
+    while k < 512 do
+        ptrWrite64 (a + k * 8) (seed + k)
+        k <- k + 1
+
+// Old style: each 4 KiB "packet" is an int[] in the GC heap (window of 16).
+let mbHeapPktWorker (steps: int) (inRing: int) (outRing: int) =
+    let win : Pkt[] = Array.create 16 PNone
+    let mutable i = 0
+    while i < steps do
+        let _ = sync (Recv inRing) 0
+        let a : int[] = Array.zeroCreate 512
+        mbFillArr a i
+        win.[i &&& 15] <- PArr a
+        let _ = chainMake 40 CNil
+        mbSendSpin outRing (i + 1)
+        i <- i + 1
+    mbReport "pkt-in-heap"
+
+// Same work with bufs: the heap only holds 16 BufRefs.
+let mbBufPktWorker (steps: int) (inRing: int) (outRing: int) =
+    let win : BSlot[] = Array.create 16 BNone
+    let mutable i = 0
+    while i < steps do
+        let _ = sync (Recv inRing) 0
+        let r = bufOwn 4096
+        mbFillBuf r.BufH i
+        win.[i &&& 15] <- BSome r
+        let _ = chainMake 40 CNil
+        mbSendSpin outRing (i + 1)
+        i <- i + 1
+    mbReport "pkt-in-bufs"
+
+// Garbage only: pause = fixed cost (root scan + stack-map lookup).
+let mbGarbageWorker (steps: int) (inRing: int) (outRing: int) =
+    let mutable i = 0
+    while i < steps do
+        let _ = sync (Recv inRing) 0
+        let _ = chainMake 200 CNil
+        mbSendSpin outRing (i + 1)
+        i <- i + 1
+    mbReport "garbage-only"
+
+// ---------------------------------------------------------------- driver
+
+let mbMaxW = 48
+let mutable mbIn = 0       // page: per-worker in rings
+let mutable mbOut = 0      // page: per-worker out rings
+let mutable mbN = 0
+
+let mbRingsInit () =
+    if mbIn = 0 then
+        mbIn <- pageAllocContiguous 1
+        mbOut <- pageAllocContiguous 1
+        let mutable i = 0
+        while i < mbMaxW do
+            ptrWrite64 (mbIn + i * 8) (ringCreate 16)
+            ptrWrite64 (mbOut + i * 8) (ringCreate 16)
+            i <- i + 1
+
+let mbInR (i: int) = ptrRead64 (mbIn + i * 8)
+let mbOutR (i: int) = ptrRead64 (mbOut + i * 8)
+
+let mbDrain (i: int) =
+    let mutable v = ringTryRead (mbOutR i)
+    while v <> -1 do v <- ringTryRead (mbOutR i)
+
+// Feed `steps` tokens to workers 0..n-1, one at a time each, waiting for
+// every answer (so each worker blocks between steps: idle GC can run).
+let mbPump (n: int) (steps: int) =
+    let mutable s = 0
+    while s < steps do
+        let mutable i = 0
+        while i < n do
+            mbSendSpin (mbInR i) 1
+            i <- i + 1
+        let mutable j = 0
+        while j < n do
+            let _ = sync (Recv (mbOutR j)) 0
+            j <- j + 1
+        s <- s + 1
+
+let mbSpawnStruct (i: int) (nodes: int) (steps: int) (heap: int) (budget: int) (tag: string) =
+    let ir = mbInR i
+    let orr = mbOutR i
+    spawnWith heap 64 budget (fun () -> mbStructWorker nodes steps ir orr tag)
+
+let mbWaitExit (pid: int) =
+    while ptrRead64 (procDesc pid + procState) <> PROC_DEAD && ptrRead64 (procDesc pid + procState) <> PROC_FREE do
+        yield_ ()
+
+// 1. pause vs live set and bulk-in-heap vs bufs
+let mbPhase1 () =
+    putS "[MB] phase 1: pause vs live set (old 256K heap vs small growable)\n"
+    let steps = 64
+    let p0 = mbSpawnStruct 0 16 steps 262144 0 "old256K-live8K"
+    let p1 = mbSpawnStruct 1 16 steps 0 0 "small-live8K"
+    let p2 = mbSpawnStruct 2 128 steps 262144 0 "old256K-live64K"
+    let p3 = mbSpawnStruct 3 128 steps 0 0 "small-live64K"
+    let i4 = mbInR 4
+    let o4 = mbOutR 4
+    let p4 = spawnWith 262144 64 0 (fun () -> mbHeapPktWorker steps i4 o4)
+    let i5 = mbInR 5
+    let o5 = mbOutR 5
+    let p5 = spawnWith 0 64 0 (fun () -> mbBufPktWorker steps i5 o5)
+    let i6 = mbInR 6
+    let o6 = mbOutR 6
+    let p6 = spawnWith 0 64 0 (fun () -> mbGarbageWorker steps i6 o6)
+    mbPump 7 steps
+    mbWaitExit p0
+    mbWaitExit p1
+    mbWaitExit p2
+    mbWaitExit p3
+    mbWaitExit p4
+    mbWaitExit p5
+    mbWaitExit p6
+    procReapDead ()
+
+// 2. dozens of small-heap procs
+let mbPhase2 () =
+    let n0 = maxProcs - 8
+    let n = if n0 > mbMaxW then mbMaxW else n0
+    putS "[MB] phase 2: "
+    putd n
+    putS " concurrent procs, 16K heaps\n"
+    let mutable i = 0
+    let mutable got = 0
+    while i < n do
+        let p = mbSpawnStruct i (8 + (i &&& 7) * 8) 48 0 0 "many"
+        if p > 0 then got <- got + 1
+        i <- i + 1
+    mbN <- got
+    putS "[MB] spawned "
+    putd got
+    putS " (free pages "
+    putd freePages
+    putS ")\n"
+    let t0 = cpuRdtsc ()
+    mbPump got 48
+    let t1 = cpuRdtsc ()
+    putS "[MB] phase 2 round-trips="
+    putd (got * 48)
+    putS " tsc/rt="
+    putd ((t1 - t0) / (got * 48))
+    nl ()
+    let mutable w = 0
+    while w < 400 do
+        yield_ ()
+        w <- w + 1
+    procReapDead ()
+
+// 3. pause budget: same latency-critical work with and without a budget
+let mbPhase3 () =
+    putS "[MB] phase 3: 50us budget (idle GC) vs none\n"
+    let pa = mbSpawnStruct 0 48 96 0 50 "budget50us"
+    let pb = mbSpawnStruct 1 48 96 0 0 "nobudget"
+    mbPump 2 96
+    mbWaitExit pa
+    mbWaitExit pb
+    procReapDead ()
+    putS "[MB] cyc/livebyte x256="
+    putd (gcCyclesPerLiveByteX256 ())
+    putS " budget->maxlive: 20us="
+    putd (gcMaxLiveFor (20 * tscPerUs))
+    putS " 50us="
+    putd (gcMaxLiveFor (50 * tscPerUs))
+    putS " 200us="
+    putd (gcMaxLiveFor (200 * tscPerUs))
+    putS " 1ms="
+    putd (gcMaxLiveFor (1000 * tscPerUs))
+    putS " bytes\n"
+
+// 4. zero-copy pipeline vs copying pipeline (4 KiB blocks, 3 procs)
+let mutable mbCopied = 0
+
+let mbProduce (n: int) (r1: int) (mode: int) =
+    let mutable i = 0
+    while i < n do
+        if mode = 0 then
+            let h = bufAlloc 4096
+            mbFillBuf h i
+            bufSetLen h 4096
+            mbSendSpin r1 h
+        else
+            let m = msgAlloc 4096
+            let a = msgPayload m
+            let mutable k = 0
+            while k < 512 do
+                ptrWrite64 (a + k * 8) (i + k)
+                k <- k + 1
+            mbSendSpin r1 m
+        i <- i + 1
+
+let mbCopyMsg (m: int) : int =
+    let m2 = msgAlloc 4096
+    memCopy (msgPayload m2) (msgPayload m) 4096
+    mbCopied <- mbCopied + 4096
+    msgRelease m
+    m2
+
+let mbFsStage (n: int) (r1: int) (r2: int) (mode: int) =
+    let mutable i = 0
+    while i < n do
+        let v = sync (Recv r1) 0
+        if mode = 0 then mbSendSpin r2 v
+        else mbSendSpin r2 (mbCopyMsg v)
+        i <- i + 1
+
+let mbSum (a: int) =
+    let mutable s = 0
+    let mutable k = 0
+    while k < 512 do
+        s <- s + ptrRead64 (a + k * 8)
+        k <- k + 1
+    s
+
+let mbNetStage (n: int) (r2: int) (mode: int) (done_: int) =
+    let mutable sum = 0
+    let mutable i = 0
+    while i < n do
+        let v = sync (Recv r2) 0
+        if mode = 0 then
+            sum <- sum + mbSum (bufAddr v)
+            bufRelease v
+        else
+            let tx = mbCopyMsg v
+            sum <- sum + mbSum (msgPayload tx)
+            msgRelease tx
+        i <- i + 1
+    mbSendSpin done_ (sum &&& 0xFFFFFFF)
+
+let mbPipeline (mode: int) (n: int) =
+    let r1 = mbInR 10
+    let r2 = mbInR 11
+    let dn = mbOutR 10
+    let copied0 = bufCopiedBytes + mbCopied
+    let t0 = cpuRdtsc ()
+    let _ = spawnWith 0 64 0 (fun () -> mbNetStage n r2 mode dn)
+    let _ = spawnWith 0 64 0 (fun () -> mbFsStage n r1 r2 mode)
+    let _ = spawnWith 0 64 0 (fun () -> mbProduce n r1 mode)
+    let sum = sync (Recv dn) 0
+    let t1 = cpuRdtsc ()
+    putS "[MB] pipeline "
+    putS (if mode = 0 then "zero-copy(bufs)" else "copying(msgs)")
+    putS " blocks="
+    putd n
+    putS " bytes="
+    putd (n * 4096)
+    putS " tsc="
+    putd (t1 - t0)
+    putS " bytes/ktsc="
+    putd ((n * 4096 * 1000) / (t1 - t0))
+    putS " copied-bytes="
+    putd (bufCopiedBytes + mbCopied - copied0)
+    putS " copies/block="
+    putd ((bufCopiedBytes + mbCopied - copied0) / (n * 4096))
+    putS " sum="
+    putd sum
+    nl ()
+
+let mbPhase4 () =
+    putS "[MB] phase 4: block -> fs -> net pipeline, 4 KiB blocks\n"
+    mbPipeline 0 512
+    procReapDead ()
+    mbPipeline 1 512
+    procReapDead ()
+
+// 5. churn: no leaks
+let mbChurnChild (k: int) (pr: BufRef) (dn: int) =
+    let keep = bufOwn 8192
+    bufWr64 keep.BufH 0 k
+    let mutable j = 0
+    while j < 6 do
+        let x = bufOwn 4096
+        bufWr64 x.BufH 0 j
+        let _ = chainMake 200 CNil
+        j <- j + 1
+    let ok = if bufValid pr.BufH = 1 && bufRd64 pr.BufH 0 = 777 then 1 else 0
+    mbSendSpin dn ok
+
+let mbChurnWave (n: int) : int =
+    let dn = mbOutR 12
+    let pr = bufOwn 8192
+    bufWr64 pr.BufH 0 777
+    let mutable i = 0
+    let mutable spawned = 0
+    while i < n do
+        let p = spawnWith 0 32 0 (fun () -> mbChurnChild i pr dn)
+        if p > 0 then spawned <- spawned + 1
+        i <- i + 1
+    let mutable oks = 0
+    let mutable j = 0
+    while j < spawned do
+        oks <- oks + sync (Recv dn) 0
+        j <- j + 1
+    oks
+
+let mbLiveProcs () =
+    let mutable c = 0
+    let mutable i = 1
+    while i < maxProcs do
+        if ptrRead64 (procDesc i + procState) <> PROC_FREE then c <- c + 1
+        i <- i + 1
+    c
+
+let mbPhase5 () =
+    putS "[MB] phase 5: churn (spawn/exit waves holding and dropping bufs)\n"
+    procReapDead ()
+    gcIdleCollect ()
+    bufPoolDrain ()
+    let b0 = bufLive
+    let c0 = bufCellsLive
+    let f0 = freePages
+    let h0 = ctxRead64 ctxYoungSize
+    let p0 = mbLiveProcs ()
+    let mutable w = 0
+    let mutable oks = 0
+    let n0 = maxProcs - p0 - 2
+    let n = if n0 > 12 then 12 else n0
+    while w < 6 do
+        oks <- oks + mbChurnWave n
+        let mutable y = 0
+        while y < 50 do
+            yield_ ()
+            y <- y + 1
+        procReapDead ()
+        w <- w + 1
+    gcIdleCollect ()
+    procReapDead ()
+    bufPoolDrain ()
+    let dh = (ctxRead64 ctxYoungSize - h0) * 2 / 4096
+    putS "[MB] churn procs="
+    putd (6 * n)
+    putS " captured-buf-ok="
+    putd oks
+    putS " bufs live "
+    putd b0
+    putS "->"
+    putd bufLive
+    putS " cells "
+    putd c0
+    putS "->"
+    putd bufCellsLive
+    putS " procs "
+    putd p0
+    putS "->"
+    putd (mbLiveProcs ())
+    putS " free pages "
+    putd f0
+    putS "->"
+    putd freePages
+    putS " (own heap delta "
+    putd dh
+    putS " pages)"
+    putS (if bufLive = b0 && bufCellsLive = c0 then " LEAKS=0\n" else " LEAK!\n")
+
+// 6. ring-3 mapping: map a buf read-only into a fresh user PML4, check PTEs
+let mbPhase6 () =
+    let pml4 = pageAllocContiguous 1
+    memzero pml4 4096
+    let h = bufAlloc 8192
+    let va = (1 <<< 39) + 0x200000
+    let n = bufMapUser pml4 h va 0
+    let pte = bufPteAddr pml4 va
+    let e = ptrRead64 pte
+    putS "[MB] map-user pages="
+    putd n
+    putS " pte-phys-ok="
+    putd (if ((e >>> 12) <<< 12) &&& ((1 <<< 52) - 1) = bufAddr h then 1 else 0)
+    putS " flags="
+    putx (e &&& 0xFFF)
+    putS " (P|U, no RW)\n"
+    bufUnmapUser pml4 va n
+    bufRelease h
+
+let mbMain () =
+    mbRingsInit ()
+    putS "[MB] start tscPerUs="
+    putd tscPerUs
+    putS " maxProcs="
+    putd maxProcs
+    nl ()
+    bufStatsPrint ()
+    mbPhase1 ()
+    mbPhase2 ()
+    mbPhase3 ()
+    mbPhase4 ()
+    mbPhase5 ()
+    mbPhase6 ()
+    bufStatsPrint ()
+    procHeapDump ()
+    putS "[MB] done\n"
+
+let mbRunIfAsked () =
+    if fwcfgFind "opt/fsc/mbench" <> 0 then
+        let p = spawnWith 0 0 0 (fun () -> mbMain ())
+        putS "[MB] bench pid="
+        putd p
+        nl ()
+
+mprocHook <- fun () -> mbRunIfAsked ()

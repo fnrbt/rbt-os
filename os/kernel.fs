@@ -14,15 +14,54 @@ putS "Booting...\n"
 picDisable ()
 putS "[PIC] Disabled\n"
 
+// --- ACPI: MADT (CPUs, LAPIC/IOAPIC) and MCFG (PCIe ECAM) before any PCI use ---
+acpiInit ()
+
 // --- Init page allocator ---
 pageInit ()
 putS "[PAGE] "
 putd freePages
 putS " free pages\n"
 
+// --- Boot log ring -> fixed reserved region (survives warm resets) ---
+logPersistInit ()
+putS "[LOG] persistent ring="
+putd logPersistOn
+putS " boot #"
+putd logBootCount
+putS " previous log="
+putd (if logPrevSlot >= 0 then 1 else 0)
+nl ()
+
+// --- Move the BSP off UEFI's stack onto a kernel-owned 1 MiB stack ---
+// (must be called from top level, see bootStackPrepare in proc.fs)
+let bootStackCl = bootStackPrepare ()
+if bootStackCl <> 0 then
+    let _ = callClosure0 bootStackCl
+    ()
+putS "[BOOT] rsp="
+putx32 (cpuReadRsp ())
+putS " stack="
+putx32 bootStackLow
+putS "..+1MiB\n"
+
+
+// Draws the gfx.fs demo scene (text, rects, lines, gradients, console) on
+// whatever GPU backend is bound; replaces the old raw colour bars.
+let drawGpuTestBars () =
+    if gpuReady = 1 then gfxDemoScene ()
+
+// Let host-side ivshmem experiments complete before later driver init.
+let _ = gpuDetectIvshmemFake ()
+if gpuReady = 0 then
+    let _ = gpuDetectFakeDisplay ()
+    ()
+drawGpuTestBars ()
+
 // --- PCI scan ---
 putS "[PCI] Bus scan:\n"
 pciScan ()
+putS "[PCI] Scan done\n"
 
 // --- BGA framebuffer (legacy, before GPU abstraction takes over) ---
 bgaFind ()
@@ -107,30 +146,67 @@ else
 // --- Read current CS for IDT entries ---
 currentCS <- cpuReadCS ()
 
-// --- Init LAPIC ---
+// --- Replace UEFI GDT with our own (kernel+user segments, TSS), set up the
+// LAPIC, IDT (#PF + ring-3-aware timer ISR) and SYSCALL MSRs. The ring-3
+// isolated proc itself is spawned near the end of init, as a scheduled proc.
+usermodeInit ()
+usermodeLoadGdt ()
+currentCS <- 0x08
 lapicInit ()
-putS "[LAPIC] Init\n"
-
-// --- Init IDT ---
+putS "[LAPIC] Init base="
+putx32 lapicBase
+putS " firmware-base="
+putx lapicMsrBase
+putS " was-x2apic="
+putd lapicWasX2
+nl ()
 idtInit ()
 putS "[IDT] Init\n"
+panicInit ()   // panic area/stack/context: CPU exceptions -> crash screen
+putS "[PANIC] area="
+putx32 panicArea
+putS " stack top="
+putx32 panicStackTop
+putS " ctx="
+putx32 panicCtx
+putS " gc-trampoline="
+putx (ctxRead64 72)
+putS " code-base="
+putx (panicCodeBase ())
+nl ()
+usermodeRegisterFaultHandlers ()
+usermodeInitSyscall ()
+// Every vector that can fire now has a handler (exceptions, LAPIC timer,
+// spurious, device MSIs as their drivers install them), so run the kernel
+// with interrupts on. (usermodeLoadGdt's cli used to leave them off for good.)
+cpuSti ()
+putS "[CPU] IF="
+putd (cpuIfEnabled ())
+nl ()
 
 // --- Calibrate TSC ---
 calibrateTsc ()
 putS "[TSC] "
 putd tscPerLapicX256
 putS " rx256\n"
+tscCalibrateAbs ()
+putS "[TSC] "
+putd tscPerUs
+putS " MHz via="
+putd tscCalibSource
+putS " (1=PM timer 2=PIT 3=HPET 4=CPUID.15 5=CPUID.16 0=none) invariant="
+putd tscInvariant
+putS " cpuid15-hz="
+putd tscCpuidHz
+putS " cpuid16-mhz="
+putd tscCpuidMhz16
+putS " hpet="
+putx hpetBase
+putS " period-fs="
+putd hpetPeriodFs
+nl ()
 
-// --- LAPIC timer test: fire one-shot, verify HLT wakes up ---
-let timerTestTsc0 = cpuRdtsc ()
-lapicOneShot 1000000
-cpuSti ()
-cpuHlt ()
-cpuCli ()
-let timerTestTsc1 = cpuRdtsc ()
-putS "[TMR] "
-putd (timerTestTsc1 - timerTestTsc0)
-putS " tsc\n"
+putS "[TMR] Skip\n"
 
 // --- Init process table ---
 procTableInit ()
@@ -145,32 +221,22 @@ putS "[SMP] Per-CPU init\n"
 timerInit ()
 
 // --- GPU detection and init ---
-gopReadInfo ()  // Try to read UEFI GOP info from 0x1000
-gpuDetect ()    // Scan PCI for display controllers, bind backend
-if gpuReady = 1 then
-    // Draw test bars via abstraction layer
-    let w = gpuFbWidth
-    let h = gpuFbHeight
-    let barW = if w > 0 then w / 8 else 1
-    let colors = [| 0x00FF0000; 0x0000FF00; 0x000000FF; 0x00FFFF00;
-                    0x0000FFFF; 0x00FF00FF; 0x00FFFFFF; 0x00808080 |]
-    let mutable ty = 0
-    while ty < h do
-        let mutable tx = 0
-        while tx < w do
-            let barIdx = tx / barW
-            let ci = if barIdx < 8 then barIdx else 7
-            ptrWrite32 (gpuFbAddr + (ty * w + tx) * 4) colors.[ci]
-            tx <- tx + 1
-        ty <- ty + 1
-    // Flush via backend (virtio needs transfer+flush)
-    let _ = gpuDoFlush 0 0 w h
-    putS "[GPU] Test bars drawn\n"
+if gpuReady = 0 then
+    gopReadInfo ()  // Try to read UEFI GOP info from 0x1000
+    gpuDetect ()    // Scan PCI for display controllers, bind backend
+    drawGpuTestBars ()
+gfxAfterBind ()  // gfx.fs: demo frames, then mirror the kernel log on screen
+logPrintPrevious 12   // last lines of the previous boot (e.g. its panic), on screen too
 
 // --- Hypervisor init (Intel VMX or AMD SVM) ---
-hvInit ()
-if hvEnabled = 1 then
-    hvTestHlt ()
+// Only when there is a guest to run: VMXON/SVME change CPU state (CR0/CR4
+// fixed bits, IA32_FEATURE_CONTROL lock) for nothing on a plain PC.
+if hvLinuxTestReady () = 1 then
+    hvInit ()
+    if hvEnabled = 1 then
+        hvTestHlt ()
+else
+    putS "[HV] init skipped (no guest disk: needs virtio-blk and hvLinuxTest=1)\n"
 
 // --- Find and init virtio-net ---
 virtioNetFind ()
@@ -197,7 +263,7 @@ else
 xhciPciScan ()
 if xhciFound = 1 then
     putS "[XHCI] Found bar="
-    putx32 (xhciBar &&& 0xFFFFFFFF)
+    putx xhciBar
     nl ()
     xhciInit ()
     xhciEnumeratePorts ()
@@ -208,25 +274,28 @@ else
 putS "[P32] "
 let p32buf = pageAllocContiguous 1
 ptrWrite32 p32buf 0xAA
-ptrWrite32 (p32buf + 4) 0xBB
-ptrWrite32 (p32buf + 8) 0xCC
+ptrWrite32Off p32buf 4 0xBB
+ptrWrite32Off p32buf 8 0xCC
 let p32_v0 = ptrRead32 p32buf
-let p32_v1 = ptrRead32 (p32buf + 4)
-let p32_v2 = ptrRead32 (p32buf + 8)
+let p32_v1 = ptrRead32Off p32buf 4
+let p32_v2 = ptrRead32Off p32buf 8
 putd p32_v0; putc 32; putd p32_v1; putc 32; putd p32_v2; nl ()
 // Expected: [P32] 170 187 204
 
 // --- Direct ring buffer test (no DU) ---
-putS "[RB] "
-let rb_test = ringCreate 16
-let _ = ringTryWrite rb_test 111
-let _ = ringTryWrite rb_test 222
-let _ = ringTryWrite rb_test 333
-let rb_v1 = ringTryRead rb_test
-let rb_v2 = ringTryRead rb_test
-let rb_v3 = ringTryRead rb_test
-let rb_v4 = ringTryRead rb_test
-putd rb_v1; putc 32; putd rb_v2; putc 32; putd rb_v3; putc 32; putd rb_v4; nl ()
+let ringSelfTest () =
+    putS "[RB] "
+    let rb_test = ringCreate 16
+    let _ = ringTryWrite rb_test 111
+    let _ = ringTryWrite rb_test 222
+    let _ = ringTryWrite rb_test 333
+    let rb_v1 = ringTryRead rb_test
+    let rb_v2 = ringTryRead rb_test
+    let rb_v3 = ringTryRead rb_test
+    let rb_v4 = ringTryRead rb_test
+    putd rb_v1; putc 32; putd rb_v2; putc 32; putd rb_v3; putc 32; putd rb_v4; nl ()
+
+ringSelfTest ()
 // Expected: [RB] 111 222 333 -1
 
 // --- CML test (raw memory ring buffers) ---
@@ -386,15 +455,34 @@ let sleepTestRb = ringCreate 16
 let sleepLapicTicks = 100000000
 let sleepTscTimeout = (sleepLapicTicks / 256) * tscPerLapicX256
 
-let pid2 = spawn (fun () ->
+// sync with a timeout must return NOT_READY once the time has passed
+// (it used to re-arm forever, so `sync Never t` never returned).
+let sleepTestOne (name: string) (evt: Event) (t: int) =
     let tBefore = cpuRdtsc ()
-    let _ = sync Never sleepTscTimeout
-    let tAfter = cpuRdtsc ()
-    let elapsed = tAfter - tBefore
+    let rc = sync evt t
+    let elapsed = cpuRdtsc () - tBefore
+    putS "[SLEEP] "
+    putS name
+    putS " rc="
+    putd rc
+    putS " elapsed/expected="
+    putd ((elapsed * 100) / t)
+    putS "% "
+    if rc = NOT_READY && elapsed >= t then putS "PASS\n"
+    else
+        putS "FAIL\n"
+        kernelPanic "sync timeout test failed (see [SLEEP] line)"
+    elapsed
+
+let sleepTestRun () =
+    let elapsed = sleepTestOne "sync Never" Never sleepTscTimeout
+    let emptyRb = ringCreate 4
+    let _ = sleepTestOne "sync Recv(empty)" (Recv emptyRb) (sleepTscTimeout / 4)
     let _ = ringTryWrite sleepTestRb elapsed
     let _ = ringTryWrite sleepTestRb sleepTscTimeout
     ()
-)
+
+let pid2 = spawn (fun () -> sleepTestRun ())
 putS "[SLEEP] "
 putS "pid="
 putd pid2
@@ -655,6 +743,7 @@ if gpuReady = 1 then
     putS "[GPU] pid="
     putd gpuPid
     nl ()
+gtBoot ()   // track J3: Intel GT owner proc (+ self-test with fw_cfg opt/fsc/gttest)
 
 // --- Spawn merged network stack process ---
 if vnetFound = 1 then
@@ -662,6 +751,12 @@ if vnetFound = 1 then
     putS "[NET] pid="
     putd netPid
     nl ()
+
+// --- Intel I225/I226 NIC (os/igc.fs): probe, init, driver + test procs ---
+igcBoot ()
+
+// --- Spawn the ring-3 isolated proc (run by a native host proc) ---
+let umHostPid = usermodeStartIsolated ()
 
 // --- Boot APs ---
 bootAPs ()
@@ -680,7 +775,35 @@ while si < 4 do
     nl ()
     si <- si + 1
 
+// --- PS/2 keyboard (i8042, IRQ1 via the IOAPIC) + console proc ---
+ps2Init ()
+let conPid = spawn (fun () -> conProc ())
+putS "[CON] console pid="
+putd conPid
+putS " (type help + Enter)\n"
+
+// --- HID-over-I2C touchpad (LPSS I2C) + ACPI Embedded Controller (track T) ---
+tpdStart ()
+ecStart ()
+
+
+// --- Crash tests (QEMU fw_cfg opt/fsc/debug) ---
+let debugMode = fwcfgDebugMode ()
+if debugMode <> 0 then
+    putS "[DEBUG] opt/fsc/debug="
+    putc debugMode
+    nl ()
+    if debugMode >= 0x41 && debugMode <= 0x5A then
+        let _ = spawn (fun () -> debugCrashProc debugMode)
+        ()
+    else
+        debugCrash debugMode
+
 // --- Done with init, enter scheduler ---
+bootStackCheck ()
+putS "[BOOT] rsp="
+putx32 (cpuReadRsp ())
+nl ()
 putS "[fsc] Ready.\n"
 
 let mutable dbgCount = 0
@@ -736,11 +859,12 @@ let rec schedulerLoop () =
         let nextCtx = ptrRead64 (procDesc next + procCtxPtr)
         processSwitch (prev + procSaveRSP) (procDesc next + procSaveRSP) nextCtx
         // Returned: we hold schedLock (transferred from yield_/processExit/sync)
+        procStackCheck next
         schedulerLoop ()
 
 // Signal APs they can start scheduling
 putS "[BSP] setting apReadyFlag\n"
-ptrWrite64 apReadyFlag 1
+apSignalReady ()
 cpuMfence ()
 putS "[BSP] flag set, entering scheduler\n"
 

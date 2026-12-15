@@ -14,18 +14,19 @@ let mutable vscsiQI = 3       // virtqueue index for request queue (in vqCtx)
 
 let virtioScsiFind () =
     let mutable dev = 0
-    while dev < 32 && vscsiFound = 0 do
+    while dev < 32 do
         let mutable func = 0
-        while func < 8 && vscsiFound = 0 do
-            let id = pciRead32 0 dev func 0x00
-            let vid = id &&& 0xFFFF
-            let did = (id >>> 16) &&& 0xFFFF
-            if vid = 0x1AF4 && did = 0x1004 then
-                vscsiBar0 <- pciRead32 0 dev func 0x10 &&& ~~~3
-                vscsiBus <- 0
-                vscsiDev <- dev
-                vscsiFunc <- func
-                vscsiFound <- 1
+        while func < 8 do
+            if vscsiFound = 0 then
+                let id = pciRead32 0 dev func 0x00
+                let vid = id &&& 0xFFFF
+                let did = (id >>> 16) &&& 0xFFFF
+                if vid = 0x1AF4 && did = 0x1004 then
+                    vscsiBar0 <- pciRead32 0 dev func 0x10 &&& ~~~3
+                    vscsiBus <- 0
+                    vscsiDev <- dev
+                    vscsiFunc <- func
+                    vscsiFound <- 1
             func <- func + 1
         dev <- dev + 1
 
@@ -305,4 +306,3 @@ let scsiWrite (lba: int) (dataBuf: int) (blockSize: int) =
     ptrWrite8 (cdb + 7) 0                       // transfer length high = 0
     ptrWrite8 (cdb + 8) 1                       // transfer length low = 1 block
     vscsiSubmitOut dataBuf blockSize
-

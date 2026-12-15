@@ -635,11 +635,11 @@ let hvInit () =
 
     if hvEnabled = 1 then
         nptInit ()
-        // Allocate guest GPR save area and store pointer at phys 0xE00
+        // Guest GPR save area (16 x 8 bytes), passed to cpuVmrunRegs directly
+        // (no more page-0 pointer at 0xE00).
         hvGuestRegs <- pageAlloc ()
         if hvGuestRegs <> 0 then
             memzero hvGuestRegs 4096
-            ptrWrite64 0xE00 hvGuestRegs
             putS "[HV] Guest regs @"
             putx32 hvGuestRegs
             nl ()
@@ -944,7 +944,7 @@ let svmRunLoop (vmcbAddr: int) (maxExits: int) =
     while stop = 0 && count < maxExits do
         // Timer injection handled in RDTSC exit handler
         cpuClgi ()
-        cpuVmrun vmcbAddr
+        cpuVmrunRegs vmcbAddr hvGuestRegs
         cpuStgi ()
         let exitCode = ptrRead64 (vmcbAddr + VMCB_EXITCODE)
         if exitCode <> SVM_EXIT_HLT && exitCode <> SVM_EXIT_IOIO then
@@ -970,6 +970,48 @@ let svmRunLoop (vmcbAddr: int) (maxExits: int) =
 // Configure and run guest
 // ============================================================================
 
+// Linux-guest test memory. It used to load vmlinux at FIXED physical 16MB
+// (+ ramdisk at 32MB) and tell the guest (e820) that 1MB-256MB was its RAM,
+// all behind an identity NPT: that is page-allocator memory, so it overwrote
+// live kernel pages and the kernel triple-faulted once the scheduler ran.
+// Now the guest gets a 2MB-aligned 64MB window from the page allocator;
+// vmlinux goes at its start (startup_64 handles a physical load offset on a
+// CONFIG_RELOCATABLE kernel, 2MB aligned), the ramdisk 16MB in, and e820
+// lists only that window (+ low 640K, where boot params/cmdline live).
+let mutable hvLinuxTest = 1
+let hvGuestWinSize = 0x4000000          // 64MB guest RAM
+let hvLinkBase = 0x1000000              // vmlinux link (load) address
+let mutable hvGuestWin = 0
+
+let hvAllocGuestWindow () : int =
+    let raw = pageAllocContiguous ((hvGuestWinSize + 0x200000) / 4096)
+    if raw = 0 then 0
+    else (raw + 0x1FFFFF) &&& ~~~0x1FFFFF
+
+// (Kept out of hvTestHlt: a 3-way || inline there made fsc die with
+// "VReg ... is not in VRegLoc".)
+let hvLinuxTestReady () : int =
+    if vblkFound = 0 then 0
+    elif hvLinuxTest = 0 then 0
+    else 1
+
+// Is there a vmlinux on the disk? Reads the first sector of .text (raw
+// sector 2048 + 0x200000/512) and checks it is not all zero. Without an
+// image the guest just executes zeros and never exits, hanging boot (that
+// is what the stock os/disk.img, a blank FAT16 image, does).
+let hvProbeLinuxImage () : int =
+    let buf = pageAlloc ()
+    if buf = 0 then 0
+    else
+        let rc = virtioBlkRead (2048 + 0x200000 / 512) buf
+        let mutable nz = 0
+        let mutable i = 0
+        while i < 512 do
+            if ptrRead8 (buf + i) <> 0 then nz <- 1
+            i <- i + 1
+        pageFree buf
+        if rc = 1 && nz = 1 then 1 else 0
+
 let hvTestHlt () =
     if hvEnabled = 0 then
         putS "[HV] Not enabled\n"
@@ -977,9 +1019,22 @@ let hvTestHlt () =
 
     // --- Load Linux bzImage from virtio-blk disk ---
     // Kernel is at raw sector offset 2048 on the blk disk
-    if vblkFound = 0 then
-        putS "[HV] No virtio-blk\n"
+    if hvLinuxTestReady () = 0 then
+        putS "[HV] Linux guest test skipped (needs virtio-blk and hvLinuxTest=1)\n"
     else
+
+    if hvProbeLinuxImage () = 0 then
+        putS "[HV] Linux guest test skipped (no vmlinux at virtio-blk sector 2048)\n"
+    else
+
+    hvGuestWin <- hvAllocGuestWindow ()
+    if hvGuestWin = 0 then
+        putS "[HV] Linux guest test skipped (no 64MB window)\n"
+    else
+    putS "[HV] guest RAM window="
+    putx32 hvGuestWin
+    putS "+64MB\n"
+    let win = hvGuestWin
 
     let hdrBuf = pageAlloc ()
     if hdrBuf = 0 then () else
@@ -989,7 +1044,7 @@ let hvTestHlt () =
     // Seg 0: file 0x200000, phys 0x1000000, size 0x4350D8 (.text+.rodata)
     // Seg 1: file 0x800000, phys 0x1600000, size 0x0BB000 (.data)
     // Seg 2: file 0x8BB000, phys 0x16BB000, filesz 0x7A178, memsz 0x15B000 (.init+.bss)
-    let kernelBase = 0x1000000
+    let kernelBase = win
     let mutable readOk = 1
 
     let loadSeg (fileOff: int) (physAddr: int) (size: int) =
@@ -1008,21 +1063,21 @@ let hvTestHlt () =
             if s &&& 0x7FF = 0 then putS "."
         if readOk = 1 then putS "ok\n" else putS "FAIL\n"
 
-    loadSeg 0x200000 0x1000000 0x44A134
-    loadSeg 0x800000 0x1600000 0x0C0000
-    loadSeg 0x8C0000 0x16C0000 0x07EF38
+    loadSeg 0x200000 (win + 0x1000000 - hvLinkBase) 0x44A134
+    loadSeg 0x800000 (win + 0x1600000 - hvLinkBase) 0x0C0000
+    loadSeg 0x8C0000 (win + 0x16C0000 - hvLinkBase) 0x07EF38
 
     if readOk <> 1 then
         putS "[HV] Load failed\n"
     else
     // Zero BSS
-    let bssStart = 0x16C0000 + 0x07EF38
-    let bssEnd   = 0x16C0000 + 0x156000
+    let bssStart = win + 0x16C0000 - hvLinkBase + 0x07EF38
+    let bssEnd   = win + 0x16C0000 - hvLinkBase + 0x156000
     memzero bssStart (bssEnd - bssStart)
     putS "[HV] BSS zeroed\n"
 
     // Load initramfs from disk at sector 24576
-    let ramdiskAddr = 0x2000000  // 32MB — after kernel
+    let ramdiskAddr = win + 0x1000000  // 16MB into the window, after the kernel
     let ramdiskDiskSect = 24576
     let ramdiskSize = 1270925  // bytes
     let ramdiskSectors = (ramdiskSize + 511) / 512
@@ -1070,15 +1125,16 @@ let hvTestHlt () =
     ptrWrite8 (cmdLine + cmdLen) 0  // null terminate
     ptrWrite32 (bootParams + 0x228) cmdLine
 
-    // E820 memory map — simple: 0-640KB usable, 1MB-256MB usable
+    // E820 memory map: 0-640KB usable + the guest window. (It used
+    // to claim 1MB-256MB, i.e. all of the host kernel's memory.)
     let e820Base = bootParams + 0x2D0
     // Entry 0: 0 - 0x9FC00 (639KB) type 1 (usable)
     ptrWrite64 e820Base 0                    // base
     ptrWrite64 (e820Base + 8) 0x9FC00        // size
     ptrWrite32 (e820Base + 16) 1             // type = usable
-    // Entry 1: 0x100000 - 0x10000000 (255MB) type 1 (usable)
-    ptrWrite64 (e820Base + 20) 0x100000
-    ptrWrite64 (e820Base + 28) (0x10000000 - 0x100000)
+    // Entry 1: the guest window [win, win + 64MB), type 1
+    ptrWrite64 (e820Base + 20) win
+    ptrWrite64 (e820Base + 28) hvGuestWinSize
     ptrWrite32 (e820Base + 36) 1
     ptrWrite8 (bootParams + 0x1E8) 2        // e820_entries = 2
 
@@ -1356,10 +1412,10 @@ let hvTestHlt () =
         ptrWrite64 (v + VMCB_IDTR + 8) 0
 
         // Verify loaded kernel bytes
-        putS "[HV] @1000000: "
+        putS "[HV] @guest kernel: "
         let mutable di = 0
         while di < 16 do
-            putx8 (ptrRead8 (0x1000000 + di))
+            putx8 (ptrRead8 (hvGuestWin + di))
             putc 32
             di <- di + 1
         nl ()

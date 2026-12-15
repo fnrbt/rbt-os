@@ -20,6 +20,12 @@ let ctxYoungToBase = 24
 [<Literal>]
 let ctxYoungSize = 32
 [<Literal>]
+let ctxMemoryMapBase = 40
+[<Literal>]
+let ctxMemoryMapCount = 48
+[<Literal>]
+let ctxMemoryMapDescSize = 56
+[<Literal>]
 let ctxGcTrampoline = 72
 [<Literal>]
 let ctxTypeDescTable = 80
@@ -103,13 +109,166 @@ let uartInit () =
     portOut8 (com1 + 4) 0x03
 
 let serialWait () =
+    let mutable spins = 1024
     let mutable ready = 0
-    while ready = 0 do
+    while ready = 0 && spins > 0 do
         ready <- portIn8 (com1 + 5) &&& 0x20
+        spins <- spins - 1
 
-let putc (c: int) =
+// Console mirror hook: every byte putc sends to COM1 is also handed to
+// putcHook while putcHookActive = 1 (gfx.fs's screen console sets both once
+// the GPU is bound; until then this is a no-op). putcHookBusy stops
+// re-entrancy: output printed from inside the hook goes to serial only.
+// The hook sees the raw byte stream, including the 13 that precedes each 10.
+let mutable putcHook : int -> unit = fun _ -> ()
+let mutable putcHookActive = 0
+let mutable putcHookBusy = 0
+
+// ---------------------------------------------------------------------------
+// Log ring: every byte putc emits is also kept in memory, for the panic
+// screen (last lines) and, once page.fs moves it into a fixed reserved
+// region, for the next boot after a warm reset. Starts in this static 8 KiB
+// array (sizes are powers of two). No locks, no allocation.
+// ---------------------------------------------------------------------------
+let logRingStatic : int[] = Array.zeroCreate 1024
+let mutable logRingBase = 0      // data address; 0 = not set up yet (static)
+let mutable logRingSize = 8192
+let mutable logRingPos = 0       // total bytes ever written (monotonic)
+let mutable logRingPosSlot = 0   // persistent copy of logRingPos (0 = none)
+
+let logRingPutRaw (c: int) =
+    if logRingBase = 0 then logRingBase <- objAddr logRingStatic + 16
+    ptrWrite8 (logRingBase + (logRingPos &&& (logRingSize - 1))) c
+    logRingPos <- logRingPos + 1
+    if logRingPosSlot <> 0 then ptrWrite64 logRingPosSlot logRingPos
+
+// SMP: each CPU collects its bytes in its own 256-byte line buffer and
+// appends the whole line to the ring under logRingLock at '\n' (or when the
+// buffer fills), so ring lines never interleave even if the console line
+// lock times out. Single-CPU (logRingSmp = 0): bytes go straight in.
+let mutable logRingSmp = 0
+let logLineBuf : int[] = Array.zeroCreate (256 * 32)   // 256 CPUs x 256 bytes
+let logLineLen : int[] = Array.zeroCreate 256
+let logRingLock : int[] = Array.zeroCreate 1
+
+let logRingCommit (b: int) (n: int) =
+    let lk = objAddr logRingLock + 16
+    let mutable spins = 0
+    while cpuXchg64 lk 1 <> 0 && spins < 50000000 do
+        cpuPause ()
+        spins <- spins + 1
+    let mutable i = 0
+    while i < n do
+        logRingPutRaw (ptrRead8 (b + i))
+        i <- i + 1
+    ptrWrite64 lk 0
+
+let logLineCpu () = (((ptrRead32 ((0xFEE <<< 20) + 0x20)) >>> 24) &&& 255)
+
+// Push this CPU's unfinished line (panic path, before going single-CPU).
+let logRingFlushMine () =
+    let cpu = logLineCpu ()
+    let lenA = objAddr logLineLen + 16 + cpu * 8
+    let n = ptrRead64 lenA
+    if n > 0 then
+        logRingCommit (objAddr logLineBuf + 16 + cpu * 256) n
+        ptrWrite64 lenA 0
+
+let logRingPut (c: int) =
+    if logRingSmp = 0 then logRingPutRaw c
+    else
+        let cpu = logLineCpu ()
+        let b = objAddr logLineBuf + 16 + cpu * 256
+        let lenA = objAddr logLineLen + 16 + cpu * 8
+        let n = ptrRead64 lenA
+        ptrWrite8 (b + n) c
+        if c = 10 || n + 1 >= 256 then
+            logRingCommit b (n + 1)
+            ptrWrite64 lenA 0
+        else ptrWrite64 lenA (n + 1)
+
+// Kernel panic entry for software-detected failures (asserts, stack
+// canaries). ap.fs installs the real handler (serial report + crash screen,
+// never returns); before that this just halts.
+let mutable panicHook : string -> unit = fun _ -> ()
+let mutable panicActive = 0
+
+// The image's real collector (K's $rt_cheneyCollect, the kernel ctx[72] as
+// the UEFI stub set it). panicInit saves it here, then points the kernel's
+// own ctx[72] at a UD2 stub (PID 0 keeps heap addresses in raw memory and
+// must never collect). spawn (track M) wires processes to it.
+let mutable gcRealCollector = 0
+
+let kernelPanic (msg: string) =
+    panicHook msg
+    cpuCli ()
+    while 1 = 1 do
+        cpuHlt ()
+
+// SMP: the hook (screen console) is not reentrant, so it runs under a lock
+// word ([0]) with an owner tag ([1] = LAPIC ID + 1). Another CPU spins; the
+// owner re-entering (a print from inside the hook, or an ISR) skips the hook,
+// as putcHookBusy did on one CPU. The hook is installed only after lapicInit,
+// so reading the LAPIC ID here is safe.
+let putcHookLock : int[] = Array.zeroCreate 2
+let putcCpuTag () = ((ptrRead32 ((0xFEE <<< 20) + 0x20)) >>> 24) + 1
+
+let putcRunHookLocked (lk: int) (c: int) (me: int) =
+    while cpuXchg64 lk 1 <> 0 do
+        cpuPause ()
+    ptrWrite64 (lk + 8) me
+    putcHookBusy <- 1
+    putcHook c
+    putcHookBusy <- 0
+    ptrWrite64 (lk + 8) 0
+    ptrWrite64 lk 0
+
+let putcRunHook (c: int) =
+    let lk = objAddr putcHookLock + 16
+    let me = putcCpuTag ()
+    if ptrRead64 (lk + 8) <> me then putcRunHookLocked lk c me
+
+// SMP: whole lines, not single bytes, are atomic. Once APs run (bootAPs sets
+// putcSmp), a CPU takes the line lock ([0] = test-and-set flag, [1] = owner
+// tag) at its first byte and drops it after the 10 that ends the line. The
+// owner (incl. its ISRs and procs switched in on it) prints freely. A waiter
+// gives up after a bounded spin and prints anyway, so a CPU that leaves a
+// line unfinished (e.g. its proc migrated mid-line) can't stall the others.
+let mutable putcSmp = 0
+let putcLineLock : int[] = Array.zeroCreate 2
+
+let putcLineAcquire () =
+    let lk = objAddr putcLineLock + 16
+    let me = putcCpuTag ()
+    if ptrRead64 (lk + 8) <> me then
+        let mutable spins = 0
+        while cpuXchg64 lk 1 <> 0 && spins < 20000000 do
+            cpuPause ()
+            spins <- spins + 1
+        ptrWrite64 (lk + 8) me
+
+let putcLineRelease () =
+    let lk = objAddr putcLineLock + 16
+    if ptrRead64 (lk + 8) = putcCpuTag () then
+        ptrWrite64 (lk + 8) 0
+        ptrWrite64 lk 0
+
+// Serial only (no screen hook), but line-atomic like putc: for the ring-3
+// putc/drain syscalls, which run on the small SYSCALL kernel stack.
+let putcSerial (c: int) =
+    if putcSmp = 1 then putcLineAcquire ()
     serialWait ()
     portOut8 com1 c
+    logRingPut c
+    if putcSmp = 1 && c = 10 then putcLineRelease ()
+
+let putc (c: int) =
+    if putcSmp = 1 then putcLineAcquire ()
+    serialWait ()
+    portOut8 com1 c
+    logRingPut c
+    if putcHookActive = 1 then putcRunHook c
+    if putcSmp = 1 && c = 10 then putcLineRelease ()
 
 let puts (arr: int[]) =
     let mutable i = 0
@@ -130,36 +289,32 @@ let putS (str: string) =
         putc c
         i <- i + 1
 
-// Decimal output (non-allocating, uses stack buffer)
+// Decimal output without heap allocation; this is used in early boot paths.
 let putd (v: int) =
-    if v < 0 then
-        putc 45  // '-'
-        let mutable n = 0 - v
-        let buf = Array.zeroCreate 20
-        let mutable len = 0
-        while n > 0 do
-            buf.[len] <- 48 + (n - (n / 10) * 10)
-            n <- n / 10
-            len <- len + 1
-        if len = 0 then putc 48
-        else
-            let mutable j = len - 1
-            while j >= 0 do
-                putc buf.[j]
-                j <- j - 1
-    else if v = 0 then putc 48
-    else
-        let buf = Array.zeroCreate 20
+    if v = 0 then
+        putc 48
+    else if v < 0 then
+        putc 45
+        // Keep the value negative so the most-negative integer is printable.
         let mutable n = v
-        let mutable len = 0
-        while n > 0 do
-            buf.[len] <- 48 + (n - (n / 10) * 10)
-            n <- n / 10
-            len <- len + 1
-        let mutable j = len - 1
-        while j >= 0 do
-            putc buf.[j]
-            j <- j - 1
+        let mutable div = -1
+        while div >= n / 10 do
+            div <- div * 10
+        while div < 0 do
+            let digit = n / div
+            putc (48 + digit)
+            n <- n - digit * div
+            div <- div / 10
+    else
+        let mutable n = v
+        let mutable div = 1
+        while div <= n / 10 do
+            div <- div * 10
+        while div > 0 do
+            let digit = n / div
+            putc (48 + digit)
+            n <- n - digit * div
+            div <- div / 10
 
 // Hex output
 let putx (v: int) =
@@ -197,4 +352,31 @@ let nl () = putc 13; putc 10
 // Helper to avoid the printfn-no-args bug
 let ioWait () =
     portIn8 0x80 |> ignore
+
+// ============================================================================
+// Keyboard input queue: one path for every keyboard (PS/2 in xhci.fs, USB
+// HID reports via usbKbdReportToInput). Event = HID usage ||| (1 <<< 8 if
+// pressed). Single consumer (the console proc); producers run in procs, so
+// pushes are serialized by a small lock.
+// ============================================================================
+let inputQueue : int[] = Array.zeroCreate 256
+let inputLock : int[] = Array.zeroCreate 1
+let mutable inputHead = 0     // next write
+let mutable inputTail = 0     // next read
+
+let inputKeyPush (usage: int) (pressed: int) =
+    let lk = objAddr inputLock + 16
+    while cpuXchg64 lk 1 <> 0 do
+        cpuPause ()
+    if inputHead - inputTail < 256 then
+        inputQueue.[inputHead &&& 255] <- (usage &&& 0xFF) ||| ((pressed &&& 1) <<< 8)
+        inputHead <- inputHead + 1
+    ptrWrite64 lk 0
+
+let inputKeyPop () =
+    if inputTail = inputHead then -1
+    else
+        let ev = inputQueue.[inputTail &&& 255]
+        inputTail <- inputTail + 1
+        ev
 

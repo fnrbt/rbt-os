@@ -12,17 +12,41 @@ let lapicLvtTimer   = lapicBase + 0x320
 let lapicInitCount  = lapicBase + 0x380
 let lapicCurrCount  = lapicBase + 0x390
 let lapicDivConfig  = lapicBase + 0x3E0
+let ia32ApicBaseMsr = 0x1B
+let apicGlobalEnable = 1 <<< 11
+
+let apicX2Enable = 1 <<< 10
+let mutable lapicWasX2 = 0      // firmware handed this CPU over in x2APIC mode
+let mutable lapicMsrBase = 0    // base the firmware had programmed
+
+// All LAPIC access here is xAPIC MMIO at the fixed lapicBase (also baked into
+// ISR stubs and the MSI address). Real firmware may hand over in x2APIC mode
+// (MMIO then does nothing) or, rarely, with a relocated base, so force xAPIC
+// mode at lapicBase: x2APIC -> disabled -> xAPIC is the architected path.
+let lapicForceXapic () =
+    let apicMsr = cpuReadMsr ia32ApicBaseMsr
+    lapicMsrBase <- apicMsr &&& ~~~0xFFF
+    let keep = apicMsr &&& 0x100        // BSP flag (read-only, harmless)
+    if apicMsr &&& apicX2Enable <> 0 then
+        lapicWasX2 <- 1
+        cpuWriteMsr ia32ApicBaseMsr (lapicMsrBase ||| keep)
+    cpuWriteMsr ia32ApicBaseMsr (lapicBase ||| keep ||| apicGlobalEnable)
 
 let lapicInit () =
-    // Enable LAPIC: set bit 8 + spurious vector 0xFF
+    // Enable the local APIC globally; firmware usually leaves this on, but
+    // relying on that makes HLT wakeups non-deterministic under QEMU.
+    lapicForceXapic ()
+    // Enable LAPIC in the spurious interrupt register.
     ptrWrite32 lapicSpurious (0x100 ||| 0xFF)
     // Divide config: divide by 1 (0x0B)
     ptrWrite32 lapicDivConfig 0x0B
     // LVT Timer: vector 48, one-shot mode, unmasked
     ptrWrite32 lapicLvtTimer 48
+    ptrWrite32 lapicInitCount 0
 
 let lapicOneShot (count: int) =
     if count > 0 then
+        ptrWrite32 lapicLvtTimer 48
         ptrWrite32 lapicInitCount count
 
 // ============================================================================
@@ -85,10 +109,116 @@ let idtInit () =
         idtSetEntry 48 stub
 
         // Build IDTR: [limit:16][base:64] = 10 bytes, must be in memory
+        // isrStubPage layout: +0 timer stub, +64/+128 net MSI-X stubs (net.fs),
+        // +256 IDTR (also read by AP boot, ap.fs), +512 xHCI stub (xhci.fs).
         let idtr = isrStubPage + 256  // use space in stub page (after stub code)
         ptrWrite16 idtr 4095          // limit = 256*16 - 1
         ptrWrite64 (idtr + 2) idtPage // base
         cpuLidt idtr
+
+// ============================================================================
+// Raw-code helpers: RFLAGS read, BSP boot-stack switch
+// ============================================================================
+
+// A raw stub is called through a fake closure [0][codePtr]. callClosure1
+// returns the stub's RAX; callClosure0 always returns 0 (its codegen ends
+// with xor eax,eax), so value-returning stubs must use callClosure1.
+let mutable cpuFlagsClosure = 0
+
+let cpuFlagsInit () =
+    let pg = pageAllocContiguous 1
+    if pg <> 0 then
+        ptrWrite64 pg 0
+        ptrWrite64 (pg + 8) (pg + 16)
+        ptrWrite8 (pg + 16) 0x9C   // pushfq
+        ptrWrite8 (pg + 17) 0x58   // pop rax
+        ptrWrite8 (pg + 18) 0xC3   // ret
+        cpuFlagsClosure <- pg
+
+// Current RFLAGS (0 before the page allocator is up).
+let cpuReadFlags () : int =
+    if cpuFlagsClosure = 0 then cpuFlagsInit ()
+    if cpuFlagsClosure = 0 then 0 else callClosure1 cpuFlagsClosure 0
+
+let cpuIfEnabled () : int = (cpuReadFlags () >>> 9) &&& 1
+
+// Boot (BSP / PID 0) stack. UEFI hands us its own stack of unknown size, and
+// fsc frames run up to ~40KB, so early in boot kernel.fs switches RSP to a
+// kernel-owned 1 MiB stack with a canary page below it. The switch must be a
+// callClosure0 made directly from kernel.fs top-level code: the stub pops its
+// return address, loads the new RSP and jumps back, so the *caller* keeps
+// running on the new stack (its own locals stay RBP-relative on the old one).
+// Done inside a helper function, the helper's epilogue (mov rsp, rbp) would
+// undo it.
+let bootStackPages = 256
+let bootStackCanary = (0x5AFEC0DE <<< 32) ||| 0x0B0075
+let mutable bootStackGuard = 0      // canary page
+let mutable bootStackLow = 0        // lowest usable byte
+let mutable bootStackHigh = 0       // deepest use seen (bytes)
+let mutable bootStackOverflowed = 0
+
+let bootStackLimit () = bootStackLow + bootStackPages * 4096
+
+let stackCanaryFill (lo: int) (hi: int) (canary: int) =
+    let mutable a = lo
+    while a < hi do
+        ptrWrite64 a canary
+        a <- a + 8
+
+// Lowest address in [lo, hi) whose canary was overwritten (hi if none).
+let stackCanaryLowest (lo: int) (hi: int) (canary: int) : int =
+    let mutable a = lo
+    let mutable found = hi
+    while a < hi do
+        if ptrRead64 a <> canary then
+            found <- a
+            a <- hi
+        else
+            a <- a + 8
+    found
+
+let bootStackEmitStub (stub: int) (top: int) =
+    ptrWrite64 stub 0
+    ptrWrite64 (stub + 8) (stub + 16)
+    ptrWrite8 (stub + 16) 0x58          // pop rax          (our return address)
+    ptrWrite8 (stub + 17) 0x48          // movabs rsp, top
+    ptrWrite8 (stub + 18) 0xBC
+    ptrWrite64 (stub + 19) top
+    ptrWrite8 (stub + 27) 0xFF          // jmp rax
+    ptrWrite8 (stub + 28) 0xE0
+
+// Allocates guard + stack + stub page; returns the fake closure to pass to
+// callClosure0 (0 on failure: then stay on the UEFI stack).
+let bootStackPrepare () : int =
+    let g = pageAllocContiguous (bootStackPages + 2)
+    if g = 0 then 0
+    else
+        bootStackGuard <- g
+        bootStackLow <- g + 4096
+        let lim = bootStackLimit ()
+        stackCanaryFill g lim bootStackCanary
+        bootStackEmitStub lim (lim - 16)
+        lim
+
+let bootStackReportOverflow () =
+    if bootStackOverflowed = 0 then
+        bootStackOverflowed <- 1
+        putS "[BOOT] STACK OVERFLOW: boot stack ran into its guard page\n"
+        kernelPanic "boot stack overflow (canary page overwritten)"
+
+let bootStackCheck () =
+    if bootStackGuard <> 0 then
+        let lim = bootStackLimit ()
+        let low = stackCanaryLowest bootStackGuard lim bootStackCanary
+        let used = lim - low
+        if used > bootStackHigh then
+            bootStackHigh <- used
+            putS "[BOOT] stack high-water="
+            putd used
+            putS " of "
+            putd (bootStackPages * 4096)
+            putS " bytes\n"
+        if low < bootStackLow then bootStackReportOverflow ()
 
 // ============================================================================
 // TSC Calibration
@@ -122,6 +252,165 @@ let calibrateTsc () =
     // Stop LAPIC timer
     ptrWrite32 lapicInitCount 0
 
+// ---------------------------------------------------------------------------
+// Absolute TSC rate (for real-time delays such as INIT-SIPI-SIPI): ~10 ms
+// measured against the ACPI PM timer (3.579545 MHz, from the FADT), else
+// PIT channel 2 (1.193182 MHz, gated through port 0x61). 0 = unknown.
+// ---------------------------------------------------------------------------
+let mutable tscPerUs = 0
+let mutable tscCalibSource = 0   // 1 = ACPI PM timer, 2 = PIT, 0 = none
+
+let pmTimerMask () = if acpiPmTmr32 = 1 then (1 <<< 32) - 1 else 0xFFFFFF
+
+// TSC ticks across 35795 PM-timer ticks (10 ms), or 0 on timeout
+let tscMeasurePm () =
+    let mask = pmTimerMask ()
+    let p0 = portIn32 acpiPmTmrPort &&& mask
+    let t0 = cpuRdtsc ()
+    let mutable elapsed = 0
+    let mutable guard = 0
+    while elapsed < 35795 && guard < 100000000 do
+        elapsed <- ((portIn32 acpiPmTmrPort &&& mask) - p0) &&& mask
+        guard <- guard + 1
+    if elapsed >= 35795 then cpuRdtsc () - t0 else 0
+
+// TSC ticks across a PIT channel-2 one-shot of 11932 ticks (10 ms), or 0
+let tscMeasurePit () =
+    let gate = portIn8 0x61
+    portOut8 0x61 ((gate &&& 0xFD) ||| 0x01)   // speaker off, gate on
+    portOut8 0x43 0xB0                          // ch2, lo/hi, mode 0, binary
+    portOut8 0x42 (11932 &&& 0xFF)
+    portOut8 0x42 (11932 >>> 8)
+    let t0 = cpuRdtsc ()
+    let mutable guard = 0
+    while (portIn8 0x61 &&& 0x20) = 0 && guard < 100000000 do
+        guard <- guard + 1
+    let t1 = cpuRdtsc ()
+    portOut8 0x61 gate
+    if guard < 100000000 then t1 - t0 else 0
+
+// ---------------------------------------------------------------------------
+// Full CPUID (the cpuCpuid intrinsic only returns ECX): a raw stub called as
+// callClosure1 stub leaf; it stores EAX/EBX/ECX/EDX at stub+16..+28.
+//   push rbx; mov eax,esi; xor ecx,ecx; cpuid; mov [rdi+16],eax;
+//   mov [rdi+20],ebx; mov [rdi+24],ecx; mov [rdi+28],edx; pop rbx; ret
+let mutable cpuidStub = 0
+let cpuidStubBytes = [| 0x53; 0x89; 0xF0; 0x31; 0xC9; 0x0F; 0xA2; 0x89; 0x47; 0x10;
+                        0x89; 0x5F; 0x14; 0x89; 0x4F; 0x18; 0x89; 0x57; 0x1C; 0x5B; 0xC3 |]
+
+let cpuidQuery (leaf: int) =
+    if cpuidStub = 0 then
+        let pg = pageAllocContiguous 1
+        if pg <> 0 then
+            let mutable i = 0
+            while i < Array.length cpuidStubBytes do
+                ptrWrite8 (pg + 64 + i) cpuidStubBytes.[i]
+                i <- i + 1
+            ptrWrite64 (pg + 8) (pg + 64)
+            cpuidStub <- pg
+    if cpuidStub <> 0 then
+        let _ = callClosure1 cpuidStub leaf
+        ()
+
+let cpuidEax () = if cpuidStub = 0 then 0 else ptrRead32 (cpuidStub + 16)
+let cpuidEbx () = if cpuidStub = 0 then 0 else ptrRead32 (cpuidStub + 20)
+let cpuidEcx () = if cpuidStub = 0 then 0 else ptrRead32 (cpuidStub + 24)
+let cpuidEdx () = if cpuidStub = 0 then 0 else ptrRead32 (cpuidStub + 28)
+
+let mutable tscInvariant = 0     // CPUID 0x80000007 EDX bit 8
+let mutable tscCpuidHz = 0       // from CPUID 0x15 (crystal x ratio), 0 = n/a
+let mutable tscCpuidMhz16 = 0    // CPUID 0x16 EAX base MHz, 0 = n/a
+
+let tscCpuidProbe () =
+    cpuidQuery 0
+    let maxBasic = cpuidEax ()
+    let ext = 0x8000 <<< 16
+    cpuidQuery ext
+    let maxExt = cpuidEax ()
+    if maxExt >= ext + 7 && maxExt < ext + 0x100 then
+        cpuidQuery (ext + 7)
+        tscInvariant <- (cpuidEdx () >>> 8) &&& 1
+    if maxBasic >= 0x15 then
+        cpuidQuery 0x15
+        let den = cpuidEax ()
+        let num = cpuidEbx ()
+        let crystal = cpuidEcx ()
+        if den <> 0 && num <> 0 && crystal <> 0 then tscCpuidHz <- (crystal * num) / den
+    if maxBasic >= 0x16 then
+        cpuidQuery 0x16
+        tscCpuidMhz16 <- cpuidEax () &&& 0xFFFF
+
+// ---------------------------------------------------------------------------
+// HPET (ACPI "HPET" table): main counter as a clock source
+let mutable hpetBase = 0
+let mutable hpetPeriodFs = 0     // femtoseconds per tick
+
+let hpetInit () =
+    if acpiHpet <> 0 && hpetBase = 0 then
+        let b = ptrRead64 (acpiHpet + 44)
+        if ptrRead8 (acpiHpet + 40) = 0 && b <> 0 then
+            let per = (ptrRead64 b >>> 32) &&& 0xFFFFFFFF
+            if per > 0 && per <= 100000000 then        // <= 100 ns (spec)
+                hpetBase <- b
+                hpetPeriodFs <- per
+                let cfg = ptrRead64 (b + 0x10)
+                ptrWrite64 (b + 0x10) (cfg ||| 1)       // ENABLE_CNF
+
+let hpetCounter () = if hpetBase = 0 then 0 else ptrRead64 (hpetBase + 0xF0)
+
+// TSC ticks across 10 ms of HPET, or 0
+let tscMeasureHpet () =
+    if hpetBase = 0 then 0
+    else
+        let ticks = (10000 * 1000000000) / hpetPeriodFs      // 10 ms in HPET ticks
+        let h0 = hpetCounter ()
+        let t0 = cpuRdtsc ()
+        let mutable guard = 0
+        while hpetCounter () - h0 < ticks && guard < 100000000 do
+            guard <- guard + 1
+        if guard < 100000000 then cpuRdtsc () - t0 else 0
+
+// Source order: CPUID 0x15 (exact on Intel) -> HPET -> ACPI PM timer -> PIT
+// -> CPUID 0x16 nominal MHz. tscCalibSource: 1 PM, 2 PIT, 3 HPET, 4 CPUID.15,
+// 5 CPUID.16, 0 none.
+let tscCalibrateMeasured () =
+    let viaHpet = tscMeasureHpet ()
+    if viaHpet > 0 then
+        tscPerUs <- viaHpet / 10000
+        tscCalibSource <- 3
+    else
+        let viaPm = if acpiPmTmrPort <> 0 then tscMeasurePm () else 0
+        if viaPm > 0 then
+            tscPerUs <- viaPm / 10000
+            tscCalibSource <- 1
+        else
+            let viaPit = tscMeasurePit ()
+            if viaPit > 0 then
+                tscPerUs <- viaPit / 10000
+                tscCalibSource <- 2
+
+let tscCalibrateAbs () =
+    tscCpuidProbe ()
+    hpetInit ()
+    if tscCpuidHz > 0 then
+        tscPerUs <- tscCpuidHz / 1000000
+        tscCalibSource <- 4
+    else tscCalibrateMeasured ()
+    if tscCalibSource = 0 && tscCpuidMhz16 > 0 then
+        tscPerUs <- tscCpuidMhz16
+        tscCalibSource <- 5
+
+// Busy-wait about `us` microseconds (crude loop if the TSC rate is unknown)
+let delayUs (us: int) =
+    if tscPerUs > 0 then
+        let target = cpuRdtsc () + us * tscPerUs
+        while cpuRdtsc () < target do
+            cpuPause ()
+    else
+        let mutable i = 0
+        while i < us * 1000 do
+            i <- i + 1
+
 let tscToLapic (tscDelta: int) =
     if tscPerLapicX256 > 0 then (tscDelta * 256) / tscPerLapicX256
     else 1000000
@@ -130,8 +419,10 @@ let tscToLapic (tscDelta: int) =
 // SMP: Per-CPU state
 // ============================================================================
 
-let maxCpus = 1
-let perCpuEntrySize = 64  // bytes per CPU entry
+// CPUs brought up (BSP included); more than this in the MADT stay parked.
+let maxCpus = 8
+let perCpuEntrySize = 64  // bytes per CPU entry, indexed by LAPIC ID (0-255)
+let perCpuTableBytes = 256 * perCpuEntrySize
 // Per-CPU layout:
 //  +0:  currentPid (8)
 //  +8:  idleSaveRSP (8)
@@ -150,10 +441,15 @@ let getLapicId () =
 let getMyPid () = ptrRead64 (perCpuTable + getLapicId () * perCpuEntrySize)
 let setMyPid (pid: int) = ptrWrite64 (perCpuTable + getLapicId () * perCpuEntrySize) pid
 
+// LAPIC ID of the BSP (usually, but not necessarily, 0 on real machines)
+let mutable bspLapicId = 0
+let onBsp () = if getLapicId () = bspLapicId then 1 else 0
+
 let perCpuInit () =
-    perCpuTable <- pageAllocContiguous 1
+    bspLapicId <- getLapicId ()
+    perCpuTable <- pageAllocContiguous (perCpuTableBytes / 4096)
     if perCpuTable <> 0 then
-        memzero perCpuTable 4096
+        memzero perCpuTable perCpuTableBytes
     // Allocate lock page (separate cache lines)
     let lockPage = pageAllocContiguous 1
     if lockPage <> 0 then
@@ -179,7 +475,7 @@ let PROC_DEAD = 4
 [<Literal>]
 let PROC_YIELDING = 5
 
-let maxProcs = 16
+let maxProcs = 64   // track M: dozens of small-heap procs (descriptor table = 1 page)
 let procEntrySize = 64  // bytes per process descriptor
 
 // Offsets within a process descriptor
@@ -231,10 +527,12 @@ let mutable newProcessClosure = 0
 // BSP: acquires schedLock, transfers to scheduler.
 // AP: no lock needed (DEAD not schedulable, so no race).
 let processExit () =
+    gcRunAllCleaners ()       // release the bufs this proc still owns
     let myPid = getMyPid ()
     let d = procDesc myPid
+    ptrWrite64 (d + procSaveRBX) ((0xDEAD <<< 20) ||| 0xDEAD)   // procExitMagic: reaper waits
     let cpuId = getLapicId ()
-    if cpuId = 0 then
+    if cpuId = bspLapicId then
         spinLock schedLock
         ptrWrite64 (d + procState) PROC_DEAD
         let schedD = procDesc 0
@@ -262,109 +560,270 @@ let procFindFree () =
         i <- i + 1
     found
 
-let spawn (f: unit -> unit) : int =
+let procStackPages = 256
+let procStackCanary = (0x5AFEC0DE <<< 32) ||| 0x057AC
+let mutable procStackOverflowPid = 0
+
+// Canary over the lowest stack page, past the trampoline (stackBase+64..+4096).
+let procStackCanaryFill (stackBase: int) =
+    stackCanaryFill (stackBase + 64) (stackBase + 4096) procStackCanary
+
+let procStackReport (pid: int) =
+    if procStackOverflowPid = 0 then
+        procStackOverflowPid <- pid
+        putS "[PROC] STACK OVERFLOW: pid="
+        putd pid
+        putS " ran into the bottom page of its stack\n"
+        kernelPanic "process stack overflow (canary page overwritten)"
+
+// Called by the scheduler after a process switches back: checks the top 64
+// bytes of the process's canary page (the first part an overflow reaches).
+let procStackCheck (pid: int) =
+    let base_ = ptrRead64 (procDesc pid + procStackBase)
+    if base_ <> 0 then
+        let low = stackCanaryLowest (base_ + 4096 - 64) (base_ + 4096) procStackCanary
+        if low < base_ + 4096 then procStackReport pid
+
+// ---------------------------------------------------------------------------
+// Spawn with a per-process heap (track M). The heap starts small and grows on
+// pressure (ipc.fs gcHookBody); bulk data belongs in bufs, not here.
+//   spawnWith heapBytes stackPages budgetUs f
+//     heapBytes  initial semispace (0 = gcMinHeapBytes, 16 KiB)
+//     stackPages stack size in pages (0 = procStackPages)
+//     budgetUs   GC pause budget in microseconds (0 = none): latency-critical
+//                procs also collect whenever they block with garbage pending
+// A process that spawns gets its closure graph copied into the child's heap
+// (gcCopyGraph); kernel-made closures stay in the kernel heap, which never
+// collects. Dead slots are reaped (heap, stack, ctx, cleaner pages freed) by
+// the next spawn or procReapDead; processExit first runs the proc's cleaners,
+// which releases the bufs it still owns.
+// ---------------------------------------------------------------------------
+[<Literal>]
+let PROC_SPAWNING = 6
+let procCleanerPages = 2
+let procExitMagic = (0xDEAD <<< 20) ||| 0xDEAD
+let mutable procSpawnLock = 0
+let mutable procSpawned = 0
+let mutable procReaped = 0
+let mutable procCopiedBytes = 0
+
+let procReapSlot (pid: int) =
+    let d = procDesc pid
+    let ctx = ptrRead64 (d + procCtxPtr)
+    if ctx <> 0 then
+        gcHeapFree ctx
+        gcFreeRegion (ptrRead64 (ctx + ctxCleanerTableBase)) (procCleanerPages * 4096)
+        let sb = ptrRead64 (d + procStackBase)
+        if sb <> 0 then gcFreeRegion sb (ptrRead64 (ctx + gstBase + gstStackPages) * 4096)
+        pageFree ctx
+    memzero d procEntrySize
+    procReaped <- procReaped + 1
+
+// A DEAD proc is reapable once processSwitch has stored its registers (the
+// last store overwrites the exit magic in the RBX slot): its stack is idle.
+let procReapDead () =
+    spinLock schedLock
+    let mutable i = 1
+    while i < maxProcs do
+        let d = procDesc i
+        if ptrRead64 (d + procState) = PROC_DEAD && ptrRead64 (d + procSaveRBX) <> procExitMagic then
+            procReapSlot i
+        i <- i + 1
+    spinUnlock schedLock
+
+let procClaimSlot () : int =
+    if procSpawnLock = 0 then
+        let pg = pageAllocContiguous 1
+        if pg <> 0 then
+            memzero pg 4096
+            procSpawnLock <- pg
+    spinLock procSpawnLock
     let pid = procFindFree ()
-    if pid = -1 then -1
+    if pid <> -1 then ptrWrite64 (procDesc pid + procState) PROC_SPAWNING
+    spinUnlock procSpawnLock
+    pid
+
+let procCopyKernelTables (ctx: int) =
+    let copyCtxField off = ptrWrite64 (ctx + off) (ctxRead64 off)
+    copyCtxField ctxTypeDescTable
+    copyCtxField ctxTypeDescCount
+    copyCtxField ctxStackMapTable
+    copyCtxField ctxStackMapCount
+    copyCtxField ctxFuncTableBase
+    copyCtxField ctxFuncTableCount
+    copyCtxField ctxBuiltinTableBase
+    copyCtxField ctxBuiltinTableCount
+    copyCtxField ctxFuncGcInfoBase
+    copyCtxField ctxFuncGcInfoCount
+    copyCtxField ctxCodeBaseAddr
+    copyCtxField ctxGcTrampoline
+
+// ctx page with heap fields, tables and cleaner table; 0 on failure.
+let procMakeCtx (pid: int) (heapSize: int) : int =
+    let ctx = pageAllocContiguous 1
+    if ctx = 0 then 0
     else
-        let d = procDesc pid
-
-        // Allocate per-process heap: from-space (64 pages = 256KB)
-        let heapPages = 64
-        let fromBase = pageAllocContiguous heapPages
-        let toBase = pageAllocContiguous heapPages
-        if fromBase = 0 || toBase = 0 then -1
-        else
-
-        // Allocate context (1 page)
-        let ctx = pageAllocContiguous 1
-        if ctx = 0 then -1
-        else
-
         memzero ctx 4096
-
-        // Copy global tables from kernel context
-        let heapSize = heapPages * 4096
-        ptrWrite64 (ctx + ctxAllocPtr) fromBase
-        ptrWrite64 (ctx + ctxAllocEnd) (fromBase + heapSize)
+        ptrWrite64 (procDesc pid + procCtxPtr) ctx
+        let fromBase = pageAllocContiguous (heapSize / 4096)
+        let toBase = pageAllocContiguous (heapSize / 4096)
         ptrWrite64 (ctx + ctxYoungFromBase) fromBase
         ptrWrite64 (ctx + ctxYoungToBase) toBase
         ptrWrite64 (ctx + ctxYoungSize) heapSize
-
-        // Copy function/type/stackmap tables from kernel context
-        // Copy shared tables from kernel context
-        let copyCtxField off = ptrWrite64 (ctx + off) (ctxRead64 off)
-        copyCtxField ctxTypeDescTable
-        copyCtxField ctxTypeDescCount
-        copyCtxField ctxStackMapTable
-        copyCtxField ctxStackMapCount
-        copyCtxField ctxFuncTableBase
-        copyCtxField ctxFuncTableCount
-        copyCtxField ctxBuiltinTableBase
-        copyCtxField ctxBuiltinTableCount
-        copyCtxField ctxFuncGcInfoBase
-        copyCtxField ctxFuncGcInfoCount
-        copyCtxField ctxCodeBaseAddr
-        copyCtxField ctxGcTrampoline
-
-        // Allocate cleaner table for this process (1 page)
-        let cleanerPage = pageAllocContiguous 1
+        ptrWrite64 (ctx + ctxAllocPtr) fromBase
+        ptrWrite64 (ctx + ctxAllocEnd) (fromBase + heapSize)
+        procCopyKernelTables ctx
+        let cleanerPage = pageAllocContiguous procCleanerPages
+        ptrWrite64 (ctx + ctxCleanerTableBase) cleanerPage
         if cleanerPage <> 0 then
-            memzero cleanerPage 4096
-            ptrWrite64 (ctx + ctxCleanerTableBase) cleanerPage
-            ptrWrite64 (ctx + ctxCleanerTableCount) 0
-            ptrWrite64 (ctx + ctxCleanerTableCap) 256
-
-        // Allocate stack (64 pages = 256KB — env tuple extraction inflates frames)
-        let stackPages = 64
-        let stackBase = pageAllocContiguous stackPages
-        if stackBase = 0 then -1
+            memzero cleanerPage (procCleanerPages * 4096)
+            ptrWrite64 (ctx + ctxCleanerTableCap) (procCleanerPages * 256)
+        if fromBase = 0 || toBase = 0 || cleanerPage = 0 then 0
         else
+            gcHeapSetup ctx pid fromBase heapSize
+            ctx
 
-        let stackTop = stackBase + stackPages * 4096
+// Entry trampoline at the stack base:
+//   mov rdi, rbx; mov r11, [rdi+8]; push rbp; mov rbp, rsp; call r11; hlt; jmp -2
+let procWriteTramp (tramp: int) =
+    let trampBytes = [| 0x48; 0x89; 0xDF; 0x4C; 0x8B; 0x5F; 0x08; 0x55;
+                        0x48; 0x89; 0xE5; 0x41; 0xFF; 0xD3; 0xF4; 0xEB; 0xFD |]
+    let mutable ti = 0
+    while ti < Array.length trampBytes do
+        ptrWrite8 (tramp + ti) trampBytes.[ti]
+        ti <- ti + 1
 
-        // Create wrapper closure that calls f then exits
-        let wrapper () =
-            f ()
-            processExit ()
-        let closureAddr = objAddr wrapper
+// Place the entry closure: a process parent's closure graph is copied into
+// the child's from-space. Returns the closure address for the child, 0 = fail.
+let procPlaceClosure (ctx: int) (closureAddr: int) : int =
+    let lo = ctxRead64 ctxYoungFromBase
+    let hi = lo + ctxRead64 ctxYoungSize
+    if getMyPid () = 0 || closureAddr < lo || closureAddr >= hi then closureAddr
+    else
+        let fromBase = ptrRead64 (ctx + ctxYoungFromBase)
+        let size = ptrRead64 (ctx + ctxYoungSize)
+        let freeCell = ctx + gstBase + gstSmId     // scratch until the first GC
+        gcCopyChildCtx <- ctx
+        let r = gcCopyGraph closureAddr lo hi fromBase (fromBase + size - gcGap) freeCell
+        let used = ptrRead64 freeCell
+        ptrWrite64 (ctx + ctxAllocPtr) used
+        ptrWrite64 (ctx + gstBase + gstPostAp) used
+        procCopiedBytes <- procCopiedBytes + (used - fromBase)
+        r
 
-        // Write trampoline at stack base:
-        //   mov rdi, rbx       — closure ptr from RBX to first arg (RDI)
-        //   mov r11, [rdi+8]   — load func ptr from closure[1]
-        //   push rbp; mov rbp, rsp — set up frame
-        //   call r11            — call the wrapper closure
-        //   hlt; jmp -2         — should never reach here
-        let tramp = stackBase
-        let trampBytes = [| 0x48; 0x89; 0xDF;              // mov rdi, rbx
-                            0x4C; 0x8B; 0x5F; 0x08;        // mov r11, [rdi+8]
-                            0x55;                           // push rbp
-                            0x48; 0x89; 0xE5;               // mov rbp, rsp
-                            0x41; 0xFF; 0xD3;               // call r11
-                            0xF4;                           // hlt
-                            0xEB; 0xFD |]                   // jmp -2
-        let mutable ti = 0
-        while ti < Array.length trampBytes do
-            ptrWrite8 (tramp + ti) trampBytes.[ti]
-            ti <- ti + 1
+let procSpawnInto (pid: int) (heapBytes: int) (stackPages: int) (budgetUs: int) (f: unit -> unit) : int =
+    let d = procDesc pid
+    let hb0 = if heapBytes <= 0 then gcMinHeapBytes else heapBytes
+    let heapSize = ((hb0 + 4095) / 4096) * 4096
+    let ctx = procMakeCtx pid heapSize
+    if ctx = 0 then -1
+    else
+    gcSetBudgetUs ctx budgetUs tscPerUs
+    let sp = if stackPages <= 0 then procStackPages else stackPages
+    let stackBase = pageAllocContiguous sp
+    if stackBase = 0 then -1
+    else
+    ptrWrite64 (d + procStackBase) stackBase
+    ptrWrite64 (ctx + gstBase + gstStackPages) sp
+    procStackCanaryFill stackBase
+    procWriteTramp stackBase
+    let wrapper () =
+        f ()
+        processExit ()
+    let closureAddr = procPlaceClosure ctx (objAddr wrapper)
+    if closureAddr = 0 then
+        putS "[SPAWN] closure graph too big for the child heap\n"
+        -1
+    else
+    // Stack layout matches processSwitch: [top] resume addr, R15=0, R13=0
+    let newSP = stackBase + sp * 4096 - 24
+    ptrWrite64 newSP stackBase
+    ptrWrite64 (newSP + 8) 0
+    ptrWrite64 (newSP + 16) 0
+    ptrWrite64 (d + procSaveRSP) newSP
+    ptrWrite64 (d + procSaveRBP) 0
+    ptrWrite64 (d + procSaveRBX) closureAddr
+    ptrWrite64 (d + procWakeDeadline) 0
+    ptrWrite64 (d + procHeapFromBase) (ptrRead64 (ctx + ctxYoungFromBase))
+    procSpawned <- procSpawned + 1
+    cpuMfence ()
+    ptrWrite64 (d + procState) PROC_READY
+    pid
 
-        // Stack layout matches processSwitch push order:
-        // [top] resume/trampoline addr, [+8] R15=0, [+16] R13=0
-        let newSP = stackTop - 24
-        ptrWrite64 newSP tramp            // resume address (trampoline)
-        ptrWrite64 (newSP + 8) 0          // R15 (popped at resume label)
-        ptrWrite64 (newSP + 16) 0         // R13 (popped at resume label)
+let spawnWith (heapBytes: int) (stackPages: int) (budgetUs: int) (f: unit -> unit) : int =
+    if gcShimPage = 0 then gcHeapInit ()
+    if bufTable = 0 then bufInit ()
+    procReapDead ()
+    let pid = procClaimSlot ()
+    if pid = -1 then -1
+    else
+        let r = procSpawnInto pid heapBytes stackPages budgetUs f
+        if r = -1 then
+            spinLock schedLock
+            procReapSlot pid
+            spinUnlock schedLock
+        r
 
-        // Save area: RSP, RBP, RBX
-        ptrWrite64 (d + procSaveRSP) newSP
-        ptrWrite64 (d + procSaveRBP) 0           // RBP = 0 (end of chain)
-        ptrWrite64 (d + procSaveRBX) closureAddr  // RBX = closure ptr
-        ptrWrite64 (d + procCtxPtr) ctx
-        ptrWrite64 (d + procState) PROC_READY
-        ptrWrite64 (d + procWakeDeadline) 0
-        ptrWrite64 (d + procStackBase) stackBase
-        ptrWrite64 (d + procHeapFromBase) fromBase
+let spawn (f: unit -> unit) : int = spawnWith 0 0 0 f
 
-        pid
+// One line of heap/GC stats for a live proc (ctx from its descriptor).
+let procHeapLine (pid: int) =
+    let ctx = ptrRead64 (procDesc pid + procCtxPtr)
+    if ctx <> 0 then
+        if pid = getMyPid () then gcAccount ctx   // accumulators are owner-only
+        putS "[HEAP] pid="
+        putd pid
+        putS " semi="
+        putd (ptrRead64 (ctx + ctxYoungSize) / 1024)
+        putS "K live="
+        putd (gcStatAt ctx gstLastLive)
+        putS " maxlive="
+        putd (gcStatAt ctx gstMaxLive)
+        putS " gcs="
+        putd (gcStatAt ctx gstCount)
+        putS " idle="
+        putd (gcStatAt ctx gstIdle)
+        putS " grow="
+        putd (gcStatAt ctx gstGrows)
+        putS " p50="
+        putd (gcPausePct ctx 50)
+        putS " p99="
+        putd (gcPausePct ctx 99)
+        putS " max="
+        putd (gcStatAt ctx gstMax)
+        putS " hotmax="
+        putd (gcStatAt ctx gstHotMax)
+        putS " big="
+        putd (gcStatAt ctx gstBigCount)
+        putS "/"
+        putd (gcStatAt ctx gstBigMax)
+        putS " budget="
+        putd (gcStatAt ctx gstBudget)
+        putS " over="
+        putd (gcStatAt ctx gstOver)
+        putS " livewarn="
+        putd (gcStatAt ctx gstLiveWarn)
+        putS " noprog="
+        putd (gcStatAt ctx gstNoProg)
+        putS " shrink="
+        putd (gcStatAt ctx gstShrinks)
+        nl ()
+
+let procHeapDump () =
+    let mutable i = 1
+    while i < maxProcs do
+        let st = ptrRead64 (procDesc i + procState)
+        if st <> PROC_FREE && st <> PROC_DEAD then procHeapLine i
+        i <- i + 1
+    putS "[HEAP] spawned="
+    putd procSpawned
+    putS " reaped="
+    putd procReaped
+    putS " closure-copied="
+    putd procCopiedBytes
+    putS " cyc/livebyte x256="
+    putd (gcCyclesPerLiveByteX256 ())
+    nl ()
 
 // ============================================================================
 // Timer priority queue (min-heap, raw memory)
@@ -456,6 +915,13 @@ let getLastSched () =
 let setLastSched (pid: int) =
     ptrWrite64 (perCpuTable + getLapicId () * perCpuEntrySize + 48) pid
 
+// A proc only the BSP may run (the ring-3 host: TSS, SYSCALL MSRs and the
+// preemption timer are set up on the BSP only). APs skip it instead of
+// picking it up just to have it yield straight back. 0 = none.
+let mutable procBspOnlyPid = 0
+let procMayRunHere (pid: int) =
+    if pid <> procBspOnlyPid then 1 else onBsp ()
+
 let findNextReady () =
     // Round-robin starting from last scheduled + 1
     let last = getLastSched ()
@@ -465,7 +931,7 @@ let findNextReady () =
         let pid = ((last + i) - ((last + i) / maxProcs) * maxProcs)
         let pid2 = if pid < 0 then pid + maxProcs else pid
         if pid2 > 0 then  // skip PID 0 (scheduler)
-            if ptrRead64 (procDesc pid2 + procState) = PROC_READY then
+            if ptrRead64 (procDesc pid2 + procState) = PROC_READY && procMayRunHere pid2 = 1 then
                 found <- pid2
         i <- i + 1
     if found > 0 then setLastSched found
@@ -486,11 +952,19 @@ let checkTimers () =
         else
             cont <- 0
 
-let yield_ () =
+// GC safe point for yield_/sync (track M). Kept in its own function: an
+// `if .. then call` at the top of yield_/sync made fsc miscompile the AP
+// branch of yield_ (registers holding save/ctx clobbered across the call;
+// smp4 #UD/#GP with RIP in the per-CPU table pages). yield_ and sync now
+// make one unconditional call before their original bodies.
+let procSafePoint () =
+    if getMyPid () <> 0 then gcSafePoint 1
+
+let yieldSwitch () =
     let myPid = getMyPid ()
     let d = procDesc myPid
     let cpuId = getLapicId ()
-    if cpuId = 0 then
+    if cpuId = bspLapicId then
         spinLock schedLock
         ptrWrite64 (d + procState) PROC_READY
         let schedD = procDesc 0
@@ -500,13 +974,24 @@ let yield_ () =
         // schedLock transfers to BSP scheduler
         processSwitch (d + procSaveRSP) (schedD + procSaveRSP) schedCtx
     else
-        // AP: set YIELDING (not schedulable until AP scheduler converts to READY)
-        // No lock needed — YIELDING prevents other CPUs from dispatching
-        ptrWrite64 (d + procState) PROC_YIELDING
+        // AP: like sync, hold schedLock through processSwitch and hand it to
+        // the AP idle loop (hasLock flag, offset 40). The old YIELDING state
+        // did not close the race: every scheduler (BSP and the other APs)
+        // turns YIELDING into READY at the top of its loop, so another CPU
+        // could dispatch this proc from its stale saved RSP while this CPU
+        // was still between the state write and processSwitch's register
+        // save (smp4 #UD/#GP/#BP with RIP in per-CPU pages / garbage).
+        spinLock schedLock
+        ptrWrite64 (d + procState) PROC_READY
+        ptrWrite32 (perCpuTable + cpuId * perCpuEntrySize + 40) 1
         let save = perCpuTable + cpuId * perCpuEntrySize + 8
         let ctx = ptrRead64 (perCpuTable + cpuId * perCpuEntrySize + 32)
         setMyPid 0
         processSwitch (d + procSaveRSP) save ctx
+
+let yield_ () =
+    procSafePoint ()
+    yieldSwitch ()
 
 // ============================================================================
 // Channel wakeup (ring buffer + process wake)
@@ -519,16 +1004,28 @@ let ringSetWaiter (rb: int) (pid: int) =
 let ringClearWaiter (rb: int) =
     ptrWrite32 (rb + 12) 0
 
+// "[WAKE] pid=" per channel wakeup (1 = on); off by default, it floods the
+// on-screen log under block I/O.
+let mutable ringWakeTrace = 0
+
 let ringTryWriteWake (rb: int) (value: int) =
     let result = ringTryWrite rb value
     if result = 1 then
         let waiter = ptrRead32 (rb + 12)
         if waiter > 0 then
-            putS "[WAKE] pid="
-            putd waiter
-            nl ()
+            if ringWakeTrace = 1 then
+                putS "[WAKE] pid="
+                putd waiter
+                nl ()
             ptrWrite32 (rb + 12) 0
-            ptrWrite64 (procDesc waiter + procState) PROC_READY
+            // Only SLEEPING -> READY, and under schedLock (dispatch happens
+            // under it): the waiter may already be running (woken by another
+            // event of a Choose, waiter not yet cleared); forcing READY then
+            // lets a second CPU dispatch it from a stale save area. (track I)
+            spinLock schedLock
+            if ptrRead64 (procDesc waiter + procState) = PROC_SLEEPING then
+                ptrWrite64 (procDesc waiter + procState) PROC_READY
+            spinUnlock schedLock
     result
 
 // ============================================================================
@@ -562,14 +1059,18 @@ let rec clearWaiters (evt: Event) =
 // Uses double-check pattern for ISR safety (WaitFlag)
 // BSP: acquires schedLock, transfers to scheduler.
 // AP: acquires schedLock for state/waiter setup, releases before processSwitch.
-let sync (evt: Event) (timeoutTsc: int) : int =
+let syncBlock (evt: Event) (timeoutTsc: int) : int =
     let r = trySync evt
     if r <> NOT_READY then r
     else
     let myPid = getMyPid ()
     let d = procDesc myPid
     let mutable result = NOT_READY
-    while result = NOT_READY do
+    // timeoutTsc > 0: return NOT_READY once the deadline has passed (it used
+    // to go straight back to sleep, so a timed sync never timed out)
+    let deadline = if timeoutTsc > 0 then cpuRdtsc () + timeoutTsc else 0
+    let mutable timedOut = 0
+    while result = NOT_READY && timedOut = 0 do
         spinLock schedLock
         ptrWrite64 (d + procState) PROC_SLEEPING
         registerWaiters evt myPid
@@ -582,9 +1083,9 @@ let sync (evt: Event) (timeoutTsc: int) : int =
             result <- r2
         else
             if timeoutTsc > 0 then
-                ptrWrite64 (d + procWakeDeadline) (cpuRdtsc () + timeoutTsc)
+                ptrWrite64 (d + procWakeDeadline) deadline
             let cpuId = getLapicId ()
-            if cpuId = 0 then
+            if cpuId = bspLapicId then
                 // BSP: schedLock transfers to scheduler
                 let schedD = procDesc 0
                 currentPid <- 0
@@ -602,4 +1103,14 @@ let sync (evt: Event) (timeoutTsc: int) : int =
             // Woken up — lock is NOT held
             clearWaiters evt
             result <- trySync evt
+            if result = NOT_READY && deadline > 0 && cpuRdtsc () >= deadline then timedOut <- 1
     result
+
+// Blocking sync. Not ready: GC safe point (collect while we would block
+// anyway), then the original blocking path.
+let sync (evt: Event) (timeoutTsc: int) : int =
+    let r = trySync evt
+    if r <> NOT_READY then r
+    else
+        procSafePoint ()
+        syncBlock evt timeoutTsc

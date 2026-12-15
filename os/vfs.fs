@@ -25,6 +25,8 @@ let VFS_TYPE_DIR  = 2
 //   page 2-3: label string buffer (8KB)
 //   page 4: path parse buffer
 //   page 5: data buffer
+let mutable vfsCopied = 0   // bytes copied on the legacy VFS_READ path
+
 let vfsProc (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (vfsRespRing: int) (vfsMem: int) =
     putS "[VFS] enter\n"
 
@@ -71,9 +73,13 @@ let vfsProc (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (vfsRespRing: i
         msgRelease resp
         ino
 
-    let fsRead (ino: int) (offset: int) (buf: int) (len: int) =
+    // FS_READ returns the data in a buf: [status][bytesRead][bufHandle].
+    // Returns the handle (owned by the caller) or 0; fsReadLen = bytes.
+    let mutable fsReadLen = 0
+    let fsReadH (ino: int) (offset: int) (len: int) : int =
+        fsReadLen <- 0
         let req = msgAlloc 16
-        if req = 0 then -1
+        if req = 0 then 0
         else
         msgWriteI32 req 0 2  // FS_READ
         msgWriteI32 req 4 ino
@@ -81,21 +87,45 @@ let vfsProc (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (vfsRespRing: i
         msgWriteI32 req 12 len
         let _ = ringTryWriteWake fsReqRing req
         let resp = sync (Recv fsRespRing) 0
-        if resp <= 0 then -1
+        if resp <= 0 then 0
         else
         let status = msgReadI32 resp 0
-        if status <> 1 then
-            msgRelease resp
-            -1
-        else
-        let bytesRead = msgReadI32 resp 4
-        let rp = msgPayload resp + 8
-        let mutable i = 0
-        while i < bytesRead do
-            ptrWrite8 (buf + i) (ptrRead8 (rp + i))
-            i <- i + 1
+        let n = msgReadI32 resp 4
+        let h = msgReadI32 resp 8
         msgRelease resp
-        bytesRead
+        if status <> 1 then
+            if h <> 0 then bufRelease h
+            0
+        else
+            fsReadLen <- n
+            h
+
+    // VFS_READ reply. len bit 30 set = handle mode: [1][n][bufHandle], zero
+    // copy, the client owns the handle. Otherwise the legacy reply
+    // [1][n][data...]: one copy out of the buf (counted in vfsCopied).
+    let vfsReadResp (ino: int) (offset: int) (len: int) : int =
+        let hm = (len >>> 30) &&& 1
+        let h = fsReadH ino offset (len &&& 0x3FFFFFFF)
+        if h = 0 then 0
+        else
+            let n = fsReadLen
+            if hm = 1 then
+                let r = msgAlloc 12
+                if r > 0 then
+                    msgWriteI32 r 0 1
+                    msgWriteI32 r 4 n
+                    msgWriteI32 r 8 h
+                else bufRelease h
+                r
+            else
+                let r = msgAlloc (8 + n)
+                if r > 0 then
+                    msgWriteI32 r 0 1
+                    msgWriteI32 r 4 n
+                    memCopy (msgPayload r + 8) (bufAddr h) n
+                    vfsCopied <- vfsCopied + n
+                bufRelease h
+                r
 
     let fsWrite (ino: int) (offset: int) (dataAddr: int) (len: int) =
         let req = msgAlloc (16 + len)
@@ -443,20 +473,10 @@ let vfsProc (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (vfsRespRing: i
                 let offset = msgReadI32 reqMsg 12
                 let len = msgReadI32 reqMsg 16
                 let ok = checkPerm capIdx ino PERM_READ
-                if ok = 1 then
-                    let bytesRead = fsRead ino offset dataBuf len
-                    let rlen = if bytesRead > 0 then bytesRead else 0
-                    let resp = msgAlloc (8 + rlen)
-                    if resp > 0 then
-                        msgWriteI32 resp 0 (if bytesRead >= 0 then 1 else 0)
-                        msgWriteI32 resp 4 (if bytesRead >= 0 then bytesRead else 0)
-                        let rp = msgPayload resp + 8
-                        let mutable i = 0
-                        while i < rlen do
-                            ptrWrite8 (rp + i) (ptrRead8 (dataBuf + i))
-                            i <- i + 1
-                        let _ = ringTryWriteWake vfsRespRing resp
-                        ()
+                let resp = if ok = 1 then vfsReadResp ino offset len else 0
+                if ok = 1 && resp > 0 then
+                    let _ = ringTryWriteWake vfsRespRing resp
+                    ()
                 else
                     let resp = msgAlloc 4
                     if resp > 0 then

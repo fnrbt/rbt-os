@@ -45,8 +45,23 @@ let jfsTypeDir  = 2
 //   page 7-14: txnPages (8 pages)
 //   page 15:  inoBuf (128 bytes used)
 //   page 16:  pathBuf
-//   page 17:  readBuf
+//   page 17:  jfsRead partial-sector temp
 //   page 18:  spare
+// 1 if sector 0 carries the JFS magic or is all zero (blank disk), else 0
+// (MBR/GPT/FAT boot sector, unreadable, or unknown data).
+let jfsDiskIsOurs (secRead: int -> int -> int) (buf: int) =
+    if secRead 0 buf = 0 then 0
+    elif ptrRead32 buf = jfsMagic then 1
+    else
+        let mutable nz = 0
+        let mutable i = 0
+        while i < 512 do
+            if ptrRead8 (buf + i) <> 0 then nz <- 1
+            i <- i + 1
+        if nz = 0 then 1 else 0
+
+let mutable jfsCopied = 0   // bytes JFS copied on the read path (partial sectors only)
+
 let jfsProc (tag: string) (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRespRing: int) (jfsMem: int) =
     putS "[JFS] enter\n"
 
@@ -75,19 +90,13 @@ let jfsProc (tag: string) (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRes
     // Helper: modulo (no % operator)
     let jfsMod (n: int) (d: int) = n - (n / d) * d
 
-    let secRead (lba: int) (dst: int) =
-        let m = blkRead cmdRing respRing lba
-        if m > 0 then
-            let p = msgPayload m
-            let mutable i = 0
-            while i < 512 do
-                ptrWrite8 (dst + i) (ptrRead8 (p + i))
-                i <- i + 1
-            msgRelease m
-            1
-        else 0
-
     let mutable wrBufAddr = 0
+
+    // Sector reads DMA straight into dst through the block driver's
+    // read-into op (no msg, no copy). wrBufAddr is known before any read.
+    let secRead (lba: int) (dst: int) =
+        let r = blkReadInto wrCmdRing wrRespRing wrBufAddr lba dst
+        if r > 0 then 1 else 0
 
     let secWrite (lba: int) (src: int) =
         let r = blkWrite wrCmdRing wrRespRing wrBufAddr lba src
@@ -893,19 +902,27 @@ let jfsProc (tag: string) (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRes
             let sec = jfsGetBlock logBlk
             if sec < 0 then readOk <- 0
             else
-                // Use readBuf as temp sector buffer for partial reads
-                let tmpBuf = jfsMem + 17 * 4096
-                let rrc = secRead sec tmpBuf
-                if rrc = 0 then readOk <- 0
+                if blkOff = 0 && bytesLeft >= 512 then
+                    // whole sector: DMA straight into the caller's buffer
+                    if secRead sec (buf + outOff) = 0 then readOk <- 0
+                    else
+                        pos <- pos + 512
+                        outOff <- outOff + 512
+                        bytesLeft <- bytesLeft - 512
                 else
-                    let copyLen = if 512 - blkOff < bytesLeft then 512 - blkOff else bytesLeft
-                    let mutable ci = 0
-                    while ci < copyLen do
-                        ptrWrite8 (buf + outOff + ci) (ptrRead8 (tmpBuf + blkOff + ci))
-                        ci <- ci + 1
-                    pos <- pos + copyLen
-                    outOff <- outOff + copyLen
-                    bytesLeft <- bytesLeft - copyLen
+                    // partial sector: DMA into a private temp page, copy the
+                    // piece (page 17 is only this temp now: FS_READ output
+                    // goes to a buf, so it no longer aliases the result)
+                    let tmpBuf = jfsMem + 17 * 4096
+                    let rrc = secRead sec tmpBuf
+                    if rrc = 0 then readOk <- 0
+                    else
+                        let copyLen = if 512 - blkOff < bytesLeft then 512 - blkOff else bytesLeft
+                        memCopy (buf + outOff) (tmpBuf + blkOff) copyLen
+                        jfsCopied <- jfsCopied + copyLen
+                        pos <- pos + copyLen
+                        outOff <- outOff + copyLen
+                        bytesLeft <- bytesLeft - copyLen
         outOff
 
     // Write file data (ordered mode: data first, then journal metadata)
@@ -1366,6 +1383,15 @@ let jfsProc (tag: string) (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRes
     wrBufAddr <- sync (Recv wrRespRing) 0
     putS "[JFS] blk ready\n"
 
+    // Never format a disk that holds something else: on a real PC the USB
+    // stick we booted from (GPT/MBR + ESP) or any user drive would be wiped.
+    // Only a disk that is already JFS or whose sector 0 is blank is ours.
+    if jfsDiskIsOurs secRead scratch = 0 then
+        putS "[JFS] "
+        putS tag
+        putS " disk has a partition table or foreign filesystem: left untouched\n"
+    else
+
     // Format + mount (retry on mount failure — first write can fail due to USB timing)
     putS "[JFS] calling mkfs\n"
     let mkOk = jfsMkfs ()
@@ -1390,7 +1416,22 @@ let jfsProc (tag: string) (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRes
     else
     putS "[JFS] mount OK\n"
 
-    let readBuf = jfsMem + 17 * 4096
+    let readBuf = pageAlloc ()   // LIST/XATTR staging (page 17 is the jfsRead temp)
+
+    // FS_READ: data goes into a fresh buf (whole sectors by DMA, no copy);
+    // the response carries its handle: [status][bytesRead][bufHandle].
+    // Ownership of the handle passes to the requester.
+    let jfsReadBuf (ino: int) (offset: int) (len: int) : int =
+        let h = bufAlloc (if len < 1 then 1 else len)
+        let n = if h = 0 then -1 else jfsRead ino offset (bufAddr h) len
+        if n < 0 && h <> 0 then bufRelease h
+        if n >= 0 then bufSetLen h n
+        let resp = msgAlloc 12
+        if resp > 0 then
+            msgWriteI32 resp 0 (if n >= 0 then 1 else 0)
+            msgWriteI32 resp 4 (if n >= 0 then n else 0)
+            msgWriteI32 resp 8 (if n >= 0 then h else 0)
+        resp
 
     // Signal VFS that we're ready
     let _ = ringTryWriteWake fsRespRing 1
@@ -1417,22 +1458,9 @@ let jfsProc (tag: string) (cmdRing: int) (respRing: int) (wrCmdRing: int) (wrRes
                     ()
                 msgRelease reqMsg
             else if op = 2 then
-                // FS_READ: [op][ino][offset][len]
-                let ino = msgReadI32 reqMsg 4
-                let offset = msgReadI32 reqMsg 8
-                let len = msgReadI32 reqMsg 12
-                memzero readBuf len
-                let bytesRead = jfsRead ino offset readBuf len
-                let rlen = if bytesRead > 0 then bytesRead else 0
-                let resp = msgAlloc (8 + rlen)
+                // FS_READ: [op][ino][offset][len] -> [status][n][bufHandle]
+                let resp = jfsReadBuf (msgReadI32 reqMsg 4) (msgReadI32 reqMsg 8) (msgReadI32 reqMsg 12)
                 if resp > 0 then
-                    msgWriteI32 resp 0 (if bytesRead >= 0 then 1 else 0)
-                    msgWriteI32 resp 4 (if bytesRead >= 0 then bytesRead else 0)
-                    let rp = msgPayload resp + 8
-                    let mutable i = 0
-                    while i < rlen do
-                        ptrWrite8 (rp + i) (ptrRead8 (readBuf + i))
-                        i <- i + 1
                     let _ = ringTryWriteWake fsRespRing resp
                     ()
                 msgRelease reqMsg

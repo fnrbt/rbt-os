@@ -230,7 +230,8 @@ let fatWriteFile (rd: int -> int) (wr: int -> int -> int) (fatStart: int) (fatSz
                                 let copyLen = if secBytes < 512 then secBytes else 512
                                 memcpy sbuf (data + dataOff + si * 512) copyLen
                                 let wok = wr lba sbuf
-                                wok
+                                pageFree sbuf        // was leaked: one page per written sector
+                                writeSectors (si + 1) wok   // was: only the cluster's first sector
                 let wok = writeSectors 0 1
                 if wok = 0 then -1
                 else allocAndWrite (bytesLeft - spc * 512) (dataOff + spc * 512) c firstClus2

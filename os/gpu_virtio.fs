@@ -13,6 +13,10 @@ let mutable vgpuCmdBuf = 0
 let mutable vgpuFbAddr = 0
 let mutable vgpuFbW = 0
 let mutable vgpuFbH = 0
+let mutable vgpuVirgl = 0              // 1 if host accepted VIRTIO_GPU_F_VIRGL
+let mutable vgpuCapsetId = 0           // virgl capset id (1 = virgl, 2 = virgl2)
+let mutable vgpuCapsetMaxVer = 0
+let mutable vgpuCapsetMaxSize = 0
 
 let vgpuWriteHdr (buf: int) (cmdType: int) =
     ptrWrite32 buf cmdType
@@ -62,6 +66,32 @@ let vgpuTransfer (x: int) (y: int) (w: int) (h: int) =
     ptrWrite32 (cmd + 52) 0
     vgpuCmd 56 24
 
+// GET_CAPSET_INFO probe: ask the host which 3D capset lives at capsetIndex.
+// On success records id/max-version/max-size; on failure returns 0.
+let vgpuGetCapsetInfo (capsetIndex: int) : int =
+    let cmd = vgpuCmdBuf
+    vgpuWriteHdr cmd 0x0107            // GET_CAPSET_INFO
+    ptrWrite32 (cmd + 24) capsetIndex
+    ptrWrite32 (cmd + 28) 0
+    let respType = vgpuCmd 32 40
+    let resp = vgpuCmdBuf + 512
+    // 0x1102 = RESP_OK_CAPSET_INFO. Any other code (e.g. 0x1100 OK_NODATA)
+    // means virglrenderer didn't enumerate a capset for this index, even
+    // though the VIRGL feature was negotiated — the host GL context can be
+    // up but unable to expose a virgl capset.
+    if respType = 0x1102 then
+        vgpuCapsetId      <- ptrRead32 (resp + 24)
+        vgpuCapsetMaxVer  <- ptrRead32 (resp + 28)
+        vgpuCapsetMaxSize <- ptrRead32 (resp + 32)
+        1
+    else
+        putS "[GPU-V] CapsetInfo["
+        putd capsetIndex
+        putS "] resp="
+        putx32 respType
+        nl ()
+        0
+
 let vgpuFlushRect (x: int) (y: int) (w: int) (h: int) =
     let cmd = vgpuCmdBuf
     vgpuWriteHdr cmd 0x0104
@@ -94,7 +124,12 @@ let vgpuBackendInit () : int =
     putx32 vgpuNotify
     nl ()
 
-    virtioModernInit vgpuCommon
+    // Negotiate VIRTIO_F_VERSION_1 (bit 32 = high word bit 0) and
+    // VIRTIO_GPU_F_VIRGL (low word bit 0).
+    let acceptedLo = virtioModernInitWithFeatures vgpuCommon 0x1 0x1
+    vgpuVirgl <- acceptedLo &&& 0x1
+    if vgpuVirgl = 1 then putS "[GPU-V] VIRGL accepted\n"
+    else putS "[GPU-V] VIRGL not offered (2D-only)\n"
     let qSize = vqInitQueueModern vgpuQI vgpuCommon 0
     putS "[GPU-V] Q="
     putd qSize
@@ -158,6 +193,20 @@ let vgpuBackendInit () : int =
     ptrWrite32 (cmd4 + 40) 0
     ptrWrite32 (cmd4 + 44) 1
     let _ = vgpuCmd 48 24
+
+    // If VIRGL was accepted, probe capset 0 and report what the host offers.
+    if vgpuVirgl = 1 then
+        let ok = vgpuGetCapsetInfo 0
+        if ok = 1 then
+            putS "[GPU-V] Capset id="
+            putd vgpuCapsetId
+            putS " maxVer="
+            putd vgpuCapsetMaxVer
+            putS " maxSize="
+            putd vgpuCapsetMaxSize
+            nl ()
+        else
+            putS "[GPU-V] Capset probe failed\n"
 
     // Update global GPU state
     gpuFbAddr   <- vgpuFbAddr

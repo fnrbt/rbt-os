@@ -1,0 +1,307 @@
+[<AutoOpen>]
+module IntelPll
+
+// ============================================================================
+// Clocks for the combo PHY ports (track J2): DPLL divider calculation as in
+// i915 intel_dpll_mgr.c (icl_calc_dp_combo_pll table / icl_calc_wrpll for
+// HDMI), DPLL enable/disable, DDI clock mux (DPCLKA), and the combo PHY
+// signal levels from the DDI buffer translation tables
+// (intel_ddi_buf_trans.c, icl_combo_phy_set_signal_levels).
+// ============================================================================
+
+// ADL-S: DPLL0..3 (DPLL2 uses the DPLL4 CFGCR registers).  ADL-P: DPLL0/1
+// feed the combo PHYs (TC PLLs are separate).
+let mdPllEnRegs : int[] = [| 0x46010; 0x46014; 0x46018; 0x46030 |]
+let mdPllCfg0Regs : int[] = [| 0x164284; 0x16428C; 0x164294; 0x1642C0 |]
+let mdPllCfg1Regs : int[] = [| 0x164288; 0x164290; 0x164298; 0x1642C4 |]
+let mdPllCount () = if mdAdlp = 1 then 2 else 4
+
+let mdPllUsers : int[] = Array.zeroCreate 4     // bit mask of output slots
+let mdPllCfg0 : int[] = Array.zeroCreate 4
+let mdPllCfg1 : int[] = Array.zeroCreate 4
+
+let pllEnable = 1 <<< 31
+let pllLock = 1 <<< 30
+let pllPowerEnable = 1 <<< 27
+let pllPowerState = 1 <<< 26
+
+// Ref for WRPLL math: 38.4 MHz counts as 19.2 (the DPLL divides it).
+let mdWrpllRef () = if mdRefKHz = 38400 then 19200 else mdRefKHz
+
+// cfgcr fields: CFGCR0 = fraction << 10 | integer; CFGCR1 = qdiv_ratio << 10 |
+// qdiv_mode << 9 | kdiv << 6 | pdiv << 2 (TGL+: CFSELOVRD normal xtal = 0).
+let mdCfg1 (qratio: int) (qmode: int) (kdiv: int) (pdiv: int) =
+    (qratio <<< 10) ||| (qmode <<< 9) ||| (kdiv <<< 6) ||| (pdiv <<< 2)
+
+// Wa_22010492432 (ADL-S/ADL-P with a 38.4 MHz ref): half the fraction.
+let mdFrac (f: int) = if mdRefKHz = 38400 then (f + 1) / 2 else f
+
+// DP: fixed table per link rate (icl_dp_combo_pll_{24MHz,19_2MHz}_values):
+// rate kHz; integer; fraction; pdiv; kdiv; qmode; qratio.
+let mdDpPll24 : int[] =
+    [| 540000; 0x151; 0x4000; 2; 1; 0; 0
+       270000; 0x151; 0x4000; 2; 2; 0; 0
+       162000; 0x151; 0x4000; 4; 2; 0; 0
+       324000; 0x151; 0x4000; 4; 1; 0; 0
+       216000; 0x168; 0x0000; 1; 2; 1; 2
+       432000; 0x168; 0x0000; 1; 2; 0; 0
+       648000; 0x195; 0x0000; 2; 1; 0; 0
+       810000; 0x151; 0x4000; 1; 1; 0; 0 |]
+let mdDpPll19 : int[] =
+    [| 540000; 0x1A5; 0x7000; 2; 1; 0; 0
+       270000; 0x1A5; 0x7000; 2; 2; 0; 0
+       162000; 0x1A5; 0x7000; 4; 2; 0; 0
+       324000; 0x1A5; 0x7000; 4; 1; 0; 0
+       216000; 0x1C2; 0x0000; 1; 2; 1; 2
+       432000; 0x1C2; 0x0000; 1; 2; 0; 0
+       648000; 0x1FA; 0x2000; 2; 1; 0; 0
+       810000; 0x1A5; 0x7000; 1; 1; 0; 0 |]
+
+let mutable mdCalcCfg0 = 0
+let mutable mdCalcCfg1 = 0
+
+let mdCalcDpPll (rate: int) =
+    let t = if mdRefKHz = 24000 then mdDpPll24 else mdDpPll19
+    let mutable ok = 0
+    let mutable i = 0
+    while i < t.Length do
+        if t.[i] = rate then
+            mdCalcCfg0 <- ((mdFrac t.[i + 2]) <<< 10) ||| t.[i + 1]
+            mdCalcCfg1 <- mdCfg1 t.[i + 6] t.[i + 5] t.[i + 4] t.[i + 3]
+            ok <- 1
+        i <- i + 7
+    ok
+
+// HDMI: icl_calc_wrpll.  afe = 5 x port clock; the divider putting the DCO
+// closest to the middle of [7998, 10000] MHz wins.
+let mdWrpllDividers : int[] =
+    [| 2; 4; 6; 8; 10; 12; 14; 16; 18; 20; 24; 28; 30; 32; 36; 40
+       42; 44; 48; 50; 52; 54; 56; 60; 64; 66; 68; 70; 72; 76; 78; 80
+       84; 88; 90; 92; 96; 98; 100; 102; 3; 5; 7; 9; 15; 21 |]
+
+let mutable mdWpP = 0
+let mutable mdWpQ = 0
+let mutable mdWpK = 0
+
+// icl_wrpll_get_multipliers
+let mdWrpllMult (d: int) =
+    mdWpP <- 0
+    mdWpQ <- 1
+    mdWpK <- 1
+    if d % 2 = 0 then
+        if d = 2 then
+            mdWpP <- 2
+        elif d % 4 = 0 then
+            mdWpP <- 2
+            mdWpQ <- d / 4
+            mdWpK <- 2
+        elif d % 6 = 0 then
+            mdWpP <- 3
+            mdWpQ <- d / 6
+            mdWpK <- 2
+        elif d % 5 = 0 then
+            mdWpP <- 5
+            mdWpQ <- d / 10
+            mdWpK <- 2
+        elif d % 14 = 0 then
+            mdWpP <- 7
+            mdWpQ <- d / 14
+            mdWpK <- 2
+    else
+        if d = 3 || d = 5 || d = 7 then mdWpP <- d
+        else
+            mdWpP <- d / 3
+            mdWpK <- 3
+
+let mdPdivReg (p: int) = if p = 2 then 1 elif p = 3 then 2 elif p = 5 then 4 else 8
+let mdKdivReg (k: int) = if k = 1 then 1 elif k = 2 then 2 else 4
+
+let mdCalcWrpll (portClock: int) =
+    let afe = portClock * 5
+    let dcoMin = 7998000
+    let dcoMax = 10000000
+    let mid = (dcoMin + dcoMax) / 2
+    let mutable bestDiv = 0
+    let mutable bestDco = 0
+    let mutable bestCent = 1 <<< 40
+    let mutable i = 0
+    while i < mdWrpllDividers.Length do
+        let dco = afe * mdWrpllDividers.[i]
+        if dco <= dcoMax && dco >= dcoMin then
+            let c = if dco > mid then dco - mid else mid - dco
+            if c < bestCent then
+                bestCent <- c
+                bestDiv <- mdWrpllDividers.[i]
+                bestDco <- dco
+        i <- i + 1
+    if bestDiv = 0 then 0
+    else
+    mdWrpllMult bestDiv
+    let dco = (bestDco * 32768) / (mdWrpllRef ())
+    let qmode = if mdWpQ = 1 then 0 else 1
+    mdCalcCfg0 <- ((mdFrac (dco &&& 0x7FFF)) <<< 10) ||| (dco >>> 15)
+    mdCalcCfg1 <- mdCfg1 mdWpQ qmode (mdKdivReg mdWpK) (mdPdivReg mdWpP)
+    1
+
+// Pick a DPLL for `slot` with the computed cfg: share one already running
+// with the same dividers (as intel_find_shared_dpll), else the lowest free.
+let mdPllAlloc (slot: int) =
+    let mutable pick = -1
+    let mutable i = 0
+    while i < mdPllCount () do
+        if pick < 0 && mdPllUsers.[i] <> 0 && mdPllCfg0.[i] = mdCalcCfg0 && mdPllCfg1.[i] = mdCalcCfg1 then pick <- i
+        i <- i + 1
+    i <- 0
+    while i < mdPllCount () do
+        if pick < 0 && mdPllUsers.[i] = 0 then pick <- i
+        i <- i + 1
+    if pick >= 0 then
+        mdPllUsers.[pick] <- mdPllUsers.[pick] ||| (1 <<< slot)
+        mdPllCfg0.[pick] <- mdCalcCfg0
+        mdPllCfg1.[pick] <- mdCalcCfg1
+    pick
+
+// combo_pll_enable: power, dividers, enable, lock.
+let mdPllOn (pll: int) =
+    let en = mdPllEnRegs.[pll]
+    if (intelRd en) &&& pllLock <> 0 then 1
+    else
+    mdRmw en 0 pllPowerEnable
+    let p = mdWait en pllPowerState pllPowerState 100
+    intelWr mdPllCfg0Regs.[pll] mdPllCfg0.[pll]
+    intelWr mdPllCfg1Regs.[pll] mdPllCfg1.[pll]
+    let _ = intelRd mdPllCfg1Regs.[pll]
+    mdRmw en 0 pllEnable
+    let l = mdWait en pllLock pllLock 500
+    putS "[MODESET] DPLL"
+    putd pll
+    mdHex " CFGCR0=" mdPllCfg0.[pll]
+    mdHex " CFGCR1=" mdPllCfg1.[pll]
+    if p = 1 && l = 1 then putS " locked\n" else putS " LOCK TIMEOUT\n"
+    p &&& l
+
+// icl_pll_disable: clear enable, wait unlock, power off.
+let mdPllOff (pll: int) =
+    let en = mdPllEnRegs.[pll]
+    mdRmw en pllEnable 0
+    let _ = mdWait en pllLock 0 500
+    mdRmw en pllPowerEnable 0
+    let _ = mdWait en pllPowerState 0 100
+    ()
+
+let mdPllRelease (slot: int) (pll: int) =
+    if pll >= 0 then
+        mdPllUsers.[pll] <- mdPllUsers.[pll] &&& ~~~(1 <<< slot)
+        if mdPllUsers.[pll] = 0 then mdPllOff pll
+
+// ----------------------------------------------------------------------------
+// DDI clock mux.  ADL-S: ADLS_DPCLKA_CFGCR(phy) (0x164280 for phy A..C,
+// 0x1642BC for D, E), select at (phy % 3) * 2.  ADL-P: ICL_DPCLKA_CFGCR0,
+// select at phy * 2.  Clock-off bits (both): A 10, B 11, C 24, D 4, E 5.
+// ----------------------------------------------------------------------------
+let mdClkOffBits : int[] = [| 10; 11; 24; 4; 5 |]
+let mdDpclkaReg (phy: int) = if mdAdlp = 0 && phy >= 3 then 0x1642BC else 0x164280
+let mdDpclkaShift (phy: int) = if mdAdlp = 1 then phy * 2 else (phy % 3) * 2
+
+let mdDdiClockOn (phy: int) (pll: int) =
+    let r = mdDpclkaReg phy
+    let sh = mdDpclkaShift phy
+    mdRmw r (3 <<< sh) (pll <<< sh)
+    mdRmw r (1 <<< mdClkOffBits.[phy]) 0
+
+let mdDdiClockOff (phy: int) =
+    mdRmw (mdDpclkaReg phy) 0 (1 <<< mdClkOffBits.[phy])
+
+// ----------------------------------------------------------------------------
+// Signal levels.  Entry = NT swing select, DW7 n_scalar, DW4 cursor coeff,
+// post cursor 2, post cursor 1 (intel_ddi_buf_trans icl entries).
+// DP levels index (vswing, pre-emphasis): 0..3/0..3 -> 0,1,2,3,4,5,6,7,8,9
+// ----------------------------------------------------------------------------
+let mdTransTglDpHbr : int[] =
+    [| 0xA; 0x32; 0x3F; 0; 0x00;  0xA; 0x4F; 0x37; 0; 0x08;  0xC; 0x71; 0x2F; 0; 0x10;  0x6; 0x7D; 0x2B; 0; 0x14
+       0xA; 0x4C; 0x3F; 0; 0x00;  0xC; 0x73; 0x34; 0; 0x0B;  0x6; 0x7F; 0x2F; 0; 0x10;  0xC; 0x6C; 0x3C; 0; 0x03
+       0x6; 0x7F; 0x35; 0; 0x0A;  0x6; 0x7F; 0x3F; 0; 0x00 |]
+let mdTransAdlsDpHbr2 : int[] =
+    [| 0xA; 0x35; 0x3F; 0; 0x00;  0xA; 0x4F; 0x37; 0; 0x08;  0xC; 0x63; 0x31; 0; 0x0E;  0x6; 0x7F; 0x2C; 0; 0x13
+       0xA; 0x47; 0x3F; 0; 0x00;  0xC; 0x63; 0x37; 0; 0x08;  0x6; 0x73; 0x32; 0; 0x0D;  0xC; 0x58; 0x3F; 0; 0x00
+       0x6; 0x7F; 0x35; 0; 0x0A;  0x6; 0x7F; 0x3F; 0; 0x00 |]
+let mdTransAdlpDpHbr : int[] =
+    [| 0xA; 0x35; 0x3F; 0; 0x00;  0xA; 0x4F; 0x37; 0; 0x08;  0xC; 0x71; 0x31; 0; 0x0E;  0x6; 0x7F; 0x2C; 0; 0x13
+       0xA; 0x4C; 0x3F; 0; 0x00;  0xC; 0x73; 0x34; 0; 0x0B;  0x6; 0x7F; 0x2F; 0; 0x10;  0xC; 0x7C; 0x3C; 0; 0x03
+       0x6; 0x7F; 0x35; 0; 0x0A;  0x6; 0x7F; 0x3F; 0; 0x00 |]
+let mdTransAdlpDpHbr2 : int[] =
+    [| 0xA; 0x35; 0x3F; 0; 0x00;  0xA; 0x4F; 0x37; 0; 0x08;  0xC; 0x71; 0x30; 0; 0x0F;  0x6; 0x7F; 0x2B; 0; 0x14
+       0xA; 0x4C; 0x3F; 0; 0x00;  0xC; 0x73; 0x34; 0; 0x0B;  0x6; 0x7F; 0x30; 0; 0x0F;  0xC; 0x63; 0x3F; 0; 0x00
+       0x6; 0x7F; 0x38; 0; 0x07;  0x6; 0x7F; 0x3F; 0; 0x00 |]
+let mdTransHdmi : int[] =
+    [| 0xA; 0x60; 0x3F; 0; 0x00;  0xB; 0x73; 0x36; 0; 0x09;  0x6; 0x7F; 0x31; 0; 0x0E;  0xB; 0x73; 0x3F; 0; 0x00
+       0x6; 0x7F; 0x37; 0; 0x08;  0x6; 0x7F; 0x3F; 0; 0x00;  0x6; 0x7F; 0x35; 0; 0x0A |]
+let mdHdmiDefaultLevel = 6
+
+// Table for an output: hdmi = 1 for TMDS; rate = port clock (kHz).  eDP
+// without a low-vswing VBT uses the DP tables (adls/adlp_get_combo_buf_trans).
+let mdTransTable (hdmi: int) (rate: int) =
+    if hdmi = 1 then mdTransHdmi
+    elif mdAdlp = 1 then (if rate > 270000 then mdTransAdlpDpHbr2 else mdTransAdlpDpHbr)
+    else (if rate > 270000 then mdTransAdlsDpHbr2 else mdTransTglDpHbr)
+
+// (vswing, pre-emphasis) -> table index (intel_ddi_dp_level).
+let mdDpLevel (vs: int) (pe: int) =
+    if vs = 0 then pe elif vs = 1 then 4 + gpuMin pe 2 elif vs = 2 then 7 + gpuMin pe 1 else 9
+
+let mdLoadgen (rate: int) (lanes: int) (ln: int) =
+    if rate > 600000 then 0
+    elif lanes = 4 then (if ln >= 1 then 1 <<< 31 else 0)
+    elif ln = 1 || ln = 2 then 1 <<< 31
+    else 0
+
+let mdPhyLane (b: int) (dw: int) (ln: int) = b + phyTxDwLn dw ln
+
+// Program one level on all four lanes (icl_combo_phy_set_signal_levels).
+let mdSetLevelsCombo (phy: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) (level: int) =
+    let b = mdPhyBase phy
+    let t = mdTransTable hdmi rate
+    let e = level * 5
+    // 1. PCS_DW1 common keeper: on for DP/eDP, off for HDMI.
+    let pcs = intelRd (b + phyPcsDw1Ln0)
+    let pcs2 = if hdmi = 1 then pcs &&& ~~~(1 <<< 26) else pcs ||| (1 <<< 26)
+    intelWr (b + phyPcsDw1Grp) pcs2
+    // 2. loadgen select per lane.
+    let mutable ln = 0
+    while ln < 4 do
+        mdRmw (mdPhyLane b 4 ln) (1 <<< 31) (mdLoadgen rate lanes ln)
+        ln <- ln + 1
+    // 3. CL_DW5 SUS clock config 11b.
+    mdRmw (b + phyClDw5) 0 3
+    // 4. clear TX training enable.
+    intelWr (b + phyTxDwGrp 5) ((intelRd (mdPhyLane b 5 0)) &&& ~~~(1 <<< 31))
+    // 5. swing / de-emphasis (icl_ddi_combo_vswing_program).
+    if edp = 1 then mdRmw (b + phyClDw10) ((1 <<< 14) ||| (1 <<< 15)) 0
+    let dw5 = (intelRd (mdPhyLane b 5 0)) &&& ~~~((7 <<< 18) ||| (7 <<< 3) ||| (1 <<< 27) ||| (1 <<< 26) ||| (1 <<< 30) ||| (1 <<< 29))
+    intelWr (b + phyTxDwGrp 5) (dw5 ||| (2 <<< 18) ||| (6 <<< 3) ||| (1 <<< 29))
+    let sw = t.[e]
+    ln <- 0
+    while ln < 4 do
+        mdRmw (mdPhyLane b 2 ln) ((1 <<< 15) ||| (7 <<< 11) ||| 0xFF) (((sw >>> 3) <<< 15) ||| ((sw &&& 7) <<< 11) ||| 0x98)
+        ln <- ln + 1
+    ln <- 0
+    while ln < 4 do
+        mdRmw (mdPhyLane b 4 ln) ((0x3F <<< 12) ||| (0x3F <<< 6) ||| 0x3F) ((t.[e + 4] <<< 12) ||| (t.[e + 3] <<< 6) ||| t.[e + 2])
+        ln <- ln + 1
+    ln <- 0
+    while ln < 4 do
+        mdRmw (mdPhyLane b 7 ln) (0x7F <<< 24) (t.[e + 1] <<< 24)
+        ln <- ln + 1
+    // 6. set TX training enable to latch.
+    intelWr (b + phyTxDwGrp 5) ((intelRd (mdPhyLane b 5 0)) ||| (1 <<< 31))
+
+let mdSetLevels (phy: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) (level: int) =
+    if mdAdlp = 1 && phy >= 2 then tcSetLevels (phy - 2) hdmi rate level
+    else mdSetLevelsCombo phy hdmi edp rate lanes level
+
+// intel_ddi_power_up_lanes: CL_DW10 power down none (4 lanes).
+let mdPowerUpLanes (phy: int) (lanes: int) =
+    if mdAdlp = 1 && phy >= 2 then () else
+    let b = mdPhyBase phy
+    let pd = if lanes = 4 then 0 elif lanes = 2 then 0xC else 0xE
+    mdRmw (b + phyClDw10) (0xF <<< 4) (pd <<< 4)

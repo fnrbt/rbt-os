@@ -7,14 +7,16 @@ module GpuAmd
 
 let mutable amdBar0 = 0
 
-// Bind AMD GPU backend — stub for now
+// Bind AMD GPU backend
 let amdGpuBind () =
     amdBar0 <- gpuPciBar0
-    pciEnableBusMaster gpuPciBus gpuPciDev gpuPciFunc
-    putS "[GPU-AMD] Stub bound bar0="
+    pciEnableMemoryBusMaster gpuPciBus gpuPciDev gpuPciFunc
+    putS "[GPU-AMD] Bound bar0="
     putx32 amdBar0
     nl ()
-    if gpuFbAddr <> 0 then
+    let fake = fakeGpuTryBind "AMD" amdBar0
+    if fake = 0 && gpuFbAddr <> 0 then
+        putS "[GPU-AMD] Using GOP framebuffer\n"
         gpuReady <- 1
 
 gpuBindAmd <- fun () -> amdGpuBind ()

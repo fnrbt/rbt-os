@@ -14,18 +14,19 @@ let mutable vblkFound = 0
 
 let virtioBlkFind () =
     let mutable dev = 0
-    while dev < 32 && vblkFound = 0 do
+    while dev < 32 do
         let mutable func = 0
-        while func < 8 && vblkFound = 0 do
-            let id = pciRead32 0 dev func 0x00
-            let vid = id &&& 0xFFFF
-            let did = (id >>> 16) &&& 0xFFFF
-            if vid = 0x1AF4 && did = 0x1001 then
-                vblkBar0 <- pciRead32 0 dev func 0x10 &&& ~~~3
-                vblkBus <- 0
-                vblkDev <- dev
-                vblkFunc <- func
-                vblkFound <- 1
+        while func < 8 do
+            if vblkFound = 0 then
+                let id = pciRead32 0 dev func 0x00
+                let vid = id &&& 0xFFFF
+                let did = (id >>> 16) &&& 0xFFFF
+                if vid = 0x1AF4 && did = 0x1001 then
+                    vblkBar0 <- pciRead32 0 dev func 0x10 &&& ~~~3
+                    vblkBus <- 0
+                    vblkDev <- dev
+                    vblkFunc <- func
+                    vblkFound <- 1
             func <- func + 1
         dev <- dev + 1
 
@@ -325,16 +326,17 @@ let bgaSetMode (fb: int) (w: int) (h: int) =
 
 let bgaFind () =
     let mutable dev = 0
-    while dev < 32 && bgaFound = 0 do
+    while dev < 32 do
         let mutable func = 0
-        while func < 8 && bgaFound = 0 do
-            let id = pciRead32 0 dev func 0x00
-            let vid = id &&& 0xFFFF
-            let did = (id >>> 16) &&& 0xFFFF
-            if vid = 0x1234 && did = 0x1111 then
-                let bar0raw = pciRead32 0 dev func 0x10
-                bgaFbAddr <- bar0raw &&& ~~~0xF
-                bgaFound <- 1
+        while func < 8 do
+            if bgaFound = 0 then
+                let id = pciRead32 0 dev func 0x00
+                let vid = id &&& 0xFFFF
+                let did = (id >>> 16) &&& 0xFFFF
+                if vid = 0x1234 && did = 0x1111 then
+                    let bar0raw = pciRead32 0 dev func 0x10
+                    bgaFbAddr <- bar0raw &&& ~~~0xF
+                    bgaFound <- 1
             func <- func + 1
         dev <- dev + 1
 
@@ -446,6 +448,33 @@ let virtioModernInit (commonBase: int) =
     let st = cfg.deviceStatus
     if st &&& 8uy = 0uy then ()
     cfg.deviceStatus <- 15uy            // DRIVER_OK
+
+// Feature-aware init. Caller passes the bits it wants in the low (0-31) and
+// high (32-63) feature words; the function ANDs against device-advertised
+// features and writes the intersection back. Returns the accepted low word so
+// the driver can inspect which optional features (e.g. VIRGL) ended up on.
+// driverFeatHi should at minimum include bit 0 (= VIRTIO_F_VERSION_1) for
+// modern devices.
+let virtioModernInitWithFeatures (commonBase: int) (driverFeatLo: int) (driverFeatHi: int) : int =
+    let mutable cfg = structAt<VirtioCommonCfg> commonBase
+    cfg.deviceStatus <- 0uy             // reset
+    cfg.deviceStatus <- 1uy             // ACKNOWLEDGE
+    cfg.deviceStatus <- 3uy             // DRIVER
+    cfg.deviceFeatureSelect <- 0
+    let devLo = cfg.deviceFeature
+    cfg.deviceFeatureSelect <- 1
+    let devHi = cfg.deviceFeature
+    let acceptedLo = devLo &&& driverFeatLo
+    let acceptedHi = devHi &&& driverFeatHi
+    cfg.driverFeatureSelect <- 0
+    cfg.driverFeature <- acceptedLo
+    cfg.driverFeatureSelect <- 1
+    cfg.driverFeature <- acceptedHi
+    cfg.deviceStatus <- 11uy            // FEATURES_OK
+    let st = cfg.deviceStatus
+    if st &&& 8uy = 0uy then ()         // device rejected features (ignored)
+    cfg.deviceStatus <- 15uy            // DRIVER_OK
+    acceptedLo
 
 let vqInitQueueModern (qi: int) (commonBase: int) (queueIdx: int) =
     let mutable cfg = structAt<VirtioCommonCfg> commonBase

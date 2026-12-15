@@ -25,8 +25,11 @@ let msixIsrSetup (rxFlagAddr: int) =
                      0xC7; 0x01; 0x01; 0x00; 0x00; 0x00;
                      0x8B; 0x41; 0x04;
                      0x85; 0xC0;
-                     0x74; 0x06;
-                     0xC7; 0x00; 0x01; 0x00; 0x00; 0x00;
+                     0x74; 0x13;
+                     // waiter: SLEEPING(3) -> READY(1) only (a proc woken by
+                     // another event may be running): lock cmpxchg [state], edx
+                     0x48; 0x89; 0xC1; 0xB8; 0x03; 0x00; 0x00; 0x00;
+                     0x52; 0xBA; 0x01; 0x00; 0x00; 0x00; 0xF0; 0x0F; 0xB1; 0x11; 0x5A;
                      0xB9; ea0; ea1; ea2; ea3;
                      0x31; 0xC0;
                      0x89; 0x01;
@@ -68,18 +71,19 @@ let mutable vnetRxFlag = 0
 
 let virtioNetFind () =
     let mutable dev = 0
-    while dev < 32 && vnetFound = 0 do
+    while dev < 32 do
         let mutable func = 0
-        while func < 8 && vnetFound = 0 do
-            let id = pciRead32 0 dev func 0x00
-            let vid = id &&& 0xFFFF
-            let did = (id >>> 16) &&& 0xFFFF
-            if vid = 0x1AF4 && did = 0x1000 then
-                vnetBar0 <- pciRead32 0 dev func 0x10 &&& ~~~3
-                vnetBus <- 0
-                vnetDev <- dev
-                vnetFunc <- func
-                vnetFound <- 1
+        while func < 8 do
+            if vnetFound = 0 then
+                let id = pciRead32 0 dev func 0x00
+                let vid = id &&& 0xFFFF
+                let did = (id >>> 16) &&& 0xFFFF
+                if vid = 0x1AF4 && did = 0x1000 then
+                    vnetBar0 <- pciRead32 0 dev func 0x10 &&& ~~~3
+                    vnetBus <- 0
+                    vnetDev <- dev
+                    vnetFunc <- func
+                    vnetFound <- 1
             func <- func + 1
         dev <- dev + 1
 
@@ -437,13 +441,19 @@ let handleIcmpEchoReq (eth: int) =
 // UDP port dispatch (closure-based)
 // ============================================================================
 
-let mutable udpHandlers : (int -> unit)[] = Array.zeroCreate 32
+// Handlers are pinned closures (gcPin1): the tables live in the kernel boot
+// heap, which no proc's collector scans, so storing closure pointers here
+// dangled after the registering proc's first collection. A handler is only
+// called from the proc that registered it (its pin lives in that ctx).
+let mutable udpHandlers : int[] = Array.zeroCreate 32
+let mutable udpOwners : int[] = Array.zeroCreate 32
 let mutable udpPorts : int[] = Array.zeroCreate 32
 let mutable udpPortCount = 0
 
 let udpListen (port: int) (handler: int -> unit) =
     udpPorts.[udpPortCount] <- port
-    udpHandlers.[udpPortCount] <- handler
+    udpHandlers.[udpPortCount] <- gcPin1 handler
+    udpOwners.[udpPortCount] <- getMyPid ()
     udpPortCount <- udpPortCount + 1
 
 // Dispatch incoming UDP: eth points to ethernet header
@@ -455,8 +465,8 @@ let udpDispatch (eth: int) =
     let mutable i = 0
     let mutable handled = 0
     while i < udpPortCount && handled = 0 do
-        if udpPorts.[i] = dstPort then
-            udpHandlers.[i] eth
+        if udpPorts.[i] = dstPort && udpOwners.[i] = getMyPid () then
+            gcPinCall1 udpHandlers.[i] eth
             handled <- 1
         i <- i + 1
 
@@ -464,7 +474,8 @@ let udpDispatch (eth: int) =
 // TCP connection dispatch (closure-based)
 // ============================================================================
 
-let mutable tcpHandlers : (int -> unit)[] = Array.zeroCreate 32
+let mutable tcpHandlers : int[] = Array.zeroCreate 32   // pin indices (see udpHandlers)
+let mutable tcpOwners : int[] = Array.zeroCreate 32
 let mutable tcpLocalPorts : int[] = Array.zeroCreate 32
 let mutable tcpRemotePorts : int[] = Array.zeroCreate 32
 let mutable tcpRemoteIps : int[] = Array.zeroCreate 32  // packed IP
@@ -474,13 +485,15 @@ let tcpRegister (localPort: int) (remoteIp: int) (remotePort: int) (handler: int
     tcpLocalPorts.[tcpConnCount] <- localPort
     tcpRemoteIps.[tcpConnCount] <- remoteIp
     tcpRemotePorts.[tcpConnCount] <- remotePort
-    tcpHandlers.[tcpConnCount] <- handler
+    tcpHandlers.[tcpConnCount] <- gcPin1 handler
+    tcpOwners.[tcpConnCount] <- getMyPid ()
     tcpConnCount <- tcpConnCount + 1
 
 let tcpUnregister (localPort: int) =
     let mutable i = 0
     while i < tcpConnCount do
         if tcpLocalPorts.[i] = localPort then
+            if tcpOwners.[i] = getMyPid () then gcUnpin tcpHandlers.[i]
             // Shift remaining entries down
             let mutable j = i
             while j < tcpConnCount - 1 do
@@ -488,6 +501,7 @@ let tcpUnregister (localPort: int) =
                 tcpRemoteIps.[j] <- tcpRemoteIps.[j + 1]
                 tcpRemotePorts.[j] <- tcpRemotePorts.[j + 1]
                 tcpHandlers.[j] <- tcpHandlers.[j + 1]
+                tcpOwners.[j] <- tcpOwners.[j + 1]
                 j <- j + 1
             tcpConnCount <- tcpConnCount - 1
         else
@@ -505,8 +519,8 @@ let tcpDispatch (eth: int) =
     let mutable i = 0
     let mutable handled = 0
     while i < tcpConnCount && handled = 0 do
-        if tcpLocalPorts.[i] = dstPort && tcpRemotePorts.[i] = srcPort && tcpRemoteIps.[i] = srcIp then
-            tcpHandlers.[i] eth
+        if tcpLocalPorts.[i] = dstPort && tcpRemotePorts.[i] = srcPort && tcpRemoteIps.[i] = srcIp && tcpOwners.[i] = getMyPid () then
+            gcPinCall1 tcpHandlers.[i] eth
             handled <- 1
         i <- i + 1
 
@@ -516,49 +530,57 @@ let tcpDispatch (eth: int) =
 
 let mutable rxDescMap = 0
 
-// Drain all completed RX descriptors, dispatch packets
+// Drain all completed RX descriptors, dispatch packets.
+// Split into small helpers: the single big drainRx (while + nested
+// if/else-if chains) miscompiled with the current fsc and hung in its
+// msgAlloc/pageAllocContiguous call once it actually ran at boot.
+let rxDispatchArp (eth: int) =
+    let arpOp = (ptrRead8 (eth + 20) <<< 8) ||| ptrRead8 (eth + 21)
+    if arpOp = 2 then handleArpReply eth
+    if arpOp = 1 then sendArpReply eth
+
+let rxDispatchIcmp (eth: int) =
+    let icmpType = ptrRead8 (eth + 34)
+    if icmpType = 8 then handleIcmpEchoReq eth
+    if icmpType = 0 then putS "[NET] PONG\n"
+
+let rxDispatchIp (eth: int) =
+    let ipProto = ptrRead8 (eth + 23)
+    if ipProto = 1 then rxDispatchIcmp eth
+    if ipProto = 17 then udpDispatch eth
+    if ipProto = 6 then tcpDispatch eth
+
+let rxDispatchMsg (msg: int) =
+    // Skip 10-byte virtio-net header
+    let eth = msgPayload msg + 10
+    let ethertype = (ptrRead8 (eth + 12) <<< 8) ||| ptrRead8 (eth + 13)
+    if ethertype = 0x0806 then rxDispatchArp eth
+    if ethertype = 0x0800 then rxDispatchIp eth
+    msgRelease msg
+
+let rxPostMsg (newMsg: int) =
+    let di = vqAllocDescQ vnetRxQI
+    if di >= 0 then
+        vqSetDesc vnetRxQI di (msgPayload newMsg) 1600 2
+        vqPushAvail vnetRxQI di
+        ptrWrite64 (rxDescMap + di * 8) newMsg
+        portOut16 (vnetBar0 + 0x10) 0
+
+// Post a replacement RX buffer
+let rxRepost () =
+    let newMsg = msgAlloc 1600
+    if newMsg <> 0 then rxPostMsg newMsg
+
+let rxHandleOne (ud: int) =
+    let msg = ptrRead64 (rxDescMap + ud * 8)
+    if msg <> 0 then rxDispatchMsg msg
+    vqFreeDescQ vnetRxQI ud
+    rxRepost ()
+
 let drainRx () =
     let mutable ud = vqPollUsed vnetRxQI
     while ud >= 0 do
-        let msg = ptrRead64 (rxDescMap + ud * 8)
-        if msg <> 0 then
-            let pp = msgPayload msg
-            let rxLen = vqLastUsedLen
-            // Skip 10-byte virtio-net header
-            let eth = pp + 10
-            let ethertype = (ptrRead8 (eth + 12) <<< 8) ||| ptrRead8 (eth + 13)
-
-            if ethertype = 0x0806 then
-                let arpOp = (ptrRead8 (eth + 20) <<< 8) ||| ptrRead8 (eth + 21)
-                if arpOp = 2 then
-                    handleArpReply eth
-                else if arpOp = 1 then
-                    sendArpReply eth
-
-            else if ethertype = 0x0800 then
-                let ipProto = ptrRead8 (eth + 23)
-                if ipProto = 1 then
-                    let icmpType = ptrRead8 (eth + 34)
-                    if icmpType = 8 then
-                        handleIcmpEchoReq eth
-                    else if icmpType = 0 then
-                        putS "[NET] PONG\n"
-                else if ipProto = 17 then
-                    udpDispatch eth
-                else if ipProto = 6 then
-                    tcpDispatch eth
-
-            msgRelease msg
-        vqFreeDescQ vnetRxQI ud
-        // Post replacement buffer
-        let newMsg = msgAlloc 1600
-        if newMsg <> 0 then
-            let di = vqAllocDescQ vnetRxQI
-            if di >= 0 then
-                vqSetDesc vnetRxQI di (msgPayload newMsg) 1600 2
-                vqPushAvail vnetRxQI di
-                ptrWrite64 (rxDescMap + di * 8) newMsg
-                portOut16 (vnetBar0 + 0x10) 0
+        rxHandleOne ud
         ud <- vqPollUsed vnetRxQI
 
 // App request ring for external processes to send commands to netProc
