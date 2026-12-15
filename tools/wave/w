@@ -12,6 +12,7 @@ culprits, and lands the passing sets atomically.  See tools/wave/README.md.
     w preflight                              compose-only dry run: which sets would conflict, with whom
     w selftest <track> [<overlay|-> opts]    run a set's claimed tests in the gate's scrubbed env (before submitting)
     w guard [--nowait] -- CMD                run CMD editing the shared tree: waits for / refuses during a wave
+    w land-hold [REASON] / w land-release     a running wave gates but waits before landing (git/tree work)
     w provenance [DIR] [--out F]             which tree DIR is: candidate (baseline + sets) or tree id + diff vs baseline
     w status                                 baseline, queue, current/last wave
     w rebase <overlay>                       3-way update of an overlay to the current baseline
@@ -38,7 +39,7 @@ BTOOL = HERE.parent / "build" / "b"
 NPROC = os.cpu_count() or 4
 
 # ------------------------------------------------------------------ scope
-SCOPE_TOP_DIRS = ("os", "harness", "scripts", "tools", "compiler", "gpu")   # plus fake*/ (tools/wave itself excluded)
+SCOPE_TOP_DIRS = ("os", "harness", "scripts", "tools", "compiler", "gpu", "docs", "examples")   # plus fake*/ (tools/wave itself excluded)
 WALK_PATHS = {"tools/build"}                                   # a scope dir whose name is in LINK_DIRS
 SKIP_DIRS = {"bin", "obj", "out", "__pycache__", ".vs", "node_modules"}   # build output: absent in candidates
 LINK_DIRS = {"runs", "dl", "build", "prefix", "prefixes"}                 # data/artifacts: symlink to the shared tree
@@ -393,6 +394,57 @@ def dep_chain(track, after):
     return order_by_deps(deps_of(me, ps + [me]))
 
 
+def chain_rebase(changes, S, dep_man, dep_sets, desc):
+    """--after sets are recorded against baseline + chain.  Two kinds of overlay file:
+    - chain-derived (holds most of the lines the chain added; it is chain + own
+      edits): taken as is -- its diff against the chain IS the set's edit.
+    - shared-derived (copied from the shared tree before the chain; lacks most
+      chain lines, G4 vs J3c's os/files.txt): 3-way merged (cur=chain,
+      base=shared, new=overlay) so the chain's lines are kept.
+    (Merging a chain-derived file with the shared file as base would see the
+    chain's blocks as insertions on both sides and duplicate them -- J2d.)
+    Either way, chain-added lines the result really drops (not moved, not a
+    light edit) are refused unless --desc says 'REMOVES <track>:'."""
+    out, refused = [], []
+    tmpd = STATE / f"tmp-chain.{os.getpid()}"
+    try:
+        for rel, b, n, x in changes:
+            sb = S.get(rel, [None])[0]
+            if not (b and n) or b == sb:
+                out.append((rel, b, n, x))
+                continue
+            try:
+                tb, tn = read_blob(b).decode(), read_blob(n).decode()
+                ts = read_blob(sb).decode() if sb else ""
+            except (UnicodeDecodeError, FileNotFoundError):
+                out.append((rel, b, n, x))
+                continue
+            sh = set(ts.splitlines())
+            added = {l for l in tb.splitlines() if l not in sh and not _trivial_line(l)}
+            have = set(tn.splitlines())
+            frac = len(added & have) / len(added) if added else 1.0
+            if added and frac < 0.5 and sb:          # shared-derived copy
+                m, _ = merge3(rel, b, sb, n, tmpd)
+                if m:
+                    print(f"note: {rel}: the overlay's copy predates the --after chain (holds "
+                          f"{len(added & have)}/{len(added)} of its lines); 3-way merged the chain's edits in",
+                          file=sys.stderr)
+                    n, tn = m, read_blob(m).decode()
+            lost = [l for l in deleted_lines(tb.splitlines(), tn.splitlines()) if l in added]
+            if lost:
+                owners = [d["track"] for d in dep_sets if any(c[0] == rel for c in d["changes"])]
+                if not any(re.search(rf"\bREMOVES {re.escape(o)}:", desc or "") for o in owners):
+                    refused.append(f"  {rel}: drops {len(lost)} line(s) the --after chain ({' '.join(owners)}) "
+                                   f"adds: {' | '.join(sorted(lost)[:4])[:200]}")
+            out.append((rel, b, n, x))
+    finally:
+        shutil.rmtree(tmpd, ignore_errors=True)
+    if refused:
+        sys.exit("submit: REFUSED: the overlay drops lines its --after chain adds:\n" + "\n".join(refused)
+                 + "\nBase the file on the chain's version, or say 'REMOVES <track>:<why>' in --desc.")
+    return [c for c in out if c[1] != c[2]]
+
+
 def stage_overlay(ov, prefix, patches, sid, src_man=None):
     """Normalise the submission into one repo-rooted overlay dir: the overlay
     (placed under --prefix), then each --patch applied on top of it, or on
@@ -509,6 +561,8 @@ def cmd_submit(args, enqueue=True):
     if dep_sets and dep_man is not None:
         base_man = dep_man            # changes are recorded against baseline + the --after chain
     changes, skipped = overlay_changes(ov, base_man)
+    if dep_sets and dep_man is not None:
+        changes = chain_rebase(changes, S, dep_man, dep_sets, desc)
     if not changes:
         if (STATE / "staging") in ov.parents:
             shutil.rmtree(ov, ignore_errors=True)
@@ -1021,7 +1075,8 @@ class Wave:
         qemu = "source"     # always the candidate's own QEMU (cached by key); "published" went stale after Q landed
         env.update(B_VM_PRIO="1", B_STRICT="1",   # gate VMs first in the slot queue; failed source builds are fatal
                    B_ROOT=str(tree), B_SO="source", B_NATIVE="source", B_QEMU=qemu, USE_BUILD_SERVICE="1",
-                   JOBS=str(jobs or self.jobs))
+                   JOBS=str(jobs or self.jobs),
+                   B_BUILD_PRIO="0" if self.id.startswith("selftest-") else "1")   # waves: priority build lane
         for k in ("FSC", "MODEL_SO", "QEMU_BIN", "BUILD_FSC", "ONLY", "B_PINS", "B_SALT"):
             env.pop(k, None)
         results = {}
@@ -1165,6 +1220,12 @@ def pin_integrity(log, built, failed):
     m = re.search(r"b run: (\S+) source build failed \(B_STRICT\)", txt)
     if m:
         return f"build failed: {m.group(1)}"
+    m = re.search(r"LOADED MISMATCH (\S+): (.{0,160})", txt)
+    if m:
+        return f"loaded a different {m.group(1).rstrip(':')} than pinned: {m.group(2)}"
+    m = re.search(r"stale published (\S+) refused \(B_STRICT\)", txt)
+    if m:
+        return f"stale published {m.group(1)} (published binary does not match this tree's sources)"
     m = re.search(r"pin (\S+): source unavailable", txt) or re.search(r"FALLBACK: pin (\S+):", txt)
     if m:
         c = m.group(1)
@@ -1598,6 +1659,13 @@ def land_into_tree(W, S_id, S, land_sets, tmpd, rep, remerge=False):
     """All-or-nothing landing of land_sets (composed onto S) into the shared tree.
     remerge (w reland): files that moved since the snapshot get a 3-way merge of
     the shared edit and the tested result instead of aborting."""
+    lh = STATE / "land-hold"          # `w land-hold`: git/tree work that must not interleave with a landing
+    if lh.exists():
+        W.note(f"landing waits for land-hold: {lh.read_text().strip()[:160]}")
+        t0 = time.time()
+        while lh.exists() and time.time() - t0 < 3 * 3600:
+            time.sleep(5)
+        W.note("land-hold released" if not lh.exists() else "land-hold still set after 3 h; landing anyway")
     target = compose(S, land_sets, tmpd)[0]
     changed = sorted(set(target) ^ set(S) | {r for r in target if r in S and target[r] != S[r]})
     if remerge:
@@ -1714,15 +1782,7 @@ def commit_wave(W, landed):
     sets = prev["sets"] + [f"{s['track']}/{s['id']}: {(s.get('desc') or '').splitlines()[0][:150] if s.get('desc') else ''}"
                            for s in landed]
     waves = prev["waves"] + [W.id]
-    pol = ROOT / "tools/wave/policy"
-    try:
-        pol.mkdir(parents=True, exist_ok=True)
-        for f in ("known-owner.txt", "xfail-approvals.txt"):
-            if (STATE / f).exists():
-                shutil.copyfile(STATE / f, pol / f)
-                paths.append(f"tools/wave/policy/{f}")
-    except OSError:
-        pass
+    # exactly the landed files (the user's terms): no policy copies or other extras
 
     def keep(why):
         tmp = COMMIT_PENDING.with_suffix(f".{os.getpid()}")
@@ -2235,11 +2295,76 @@ def cmd_reland(args):
     return finish(W, rep, S_id, new_id, sets)
 
 
+def cmd_unittest(args):
+    """w unittest: self-tests of w's merge logic on synthetic blobs (no tree, no queue)."""
+    tmp = STATE / f"tmp-unittest.{os.getpid()}"
+    tmp.mkdir(parents=True, exist_ok=True)
+
+    def put(text):
+        f = tmp / "in"
+        f.write_text(text)
+        h = sha_file(f)
+        if not blob(h, False).exists():
+            put_blob(f, h, False)
+        return h
+
+    def run(name, shared, chain, overlay, desc="", expect=None, refuse=False):
+        S, D = {"f.fs": [put(shared), False]}, {"f.fs": [put(chain), False]}
+        ch = [("f.fs", D["f.fs"][0], put(overlay), False)]
+        try:
+            r = chain_rebase(ch, S, D, [{"track": "A", "changes": [["f.fs"]]}], desc)
+            got = read_blob(r[0][2]).decode() if r else chain
+            ok = not refuse and (expect is None or got == expect)
+            why = "" if ok else ("expected a refusal" if refuse else f"got:\n{got}")
+        except SystemExit as e:
+            ok, why = refuse, f"refused: {e}"
+        print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n{why}"))
+        return ok
+
+    base = "let a = 1\nlet b = 2\nlet c = 3\n"
+    X = "let mdSlotOfPort p =\n    p * 2\nlet mdFindTimings m =\n    m + 1\n"
+    chain = base + X + "let mdLimit = 10\n"
+    res = [
+        # J2d: chain-derived overlay replaces one chain line -> taken as is, no duplicated block
+        run("chain-derived overlay edits a chain line (J2d)", base, chain,
+            chain.replace("let mdLimit = 10", "let mdLimit = 12"),
+            expect=chain.replace("let mdLimit = 10", "let mdLimit = 12")),
+        # G4: shared-derived overlay with its own lines elsewhere -> chain lines merged in
+        run("shared-derived overlay gets the chain merged in (G4)",
+            "os/a.fs\nos/b.fs\nos/c.fs\nos/d.fs\nos/e.fs\nos/f.fs\n",
+            "os/a.fs\nos/b.fs\nos/x1.fs\nos/x2.fs\nos/c.fs\nos/d.fs\nos/e.fs\nos/f.fs\n",
+            "os/a.fs\nos/b.fs\nos/c.fs\nos/d.fs\nos/e.fs\nos/f.fs\nos/g1.fs\n",
+            expect="os/a.fs\nos/b.fs\nos/x1.fs\nos/x2.fs\nos/c.fs\nos/d.fs\nos/e.fs\nos/f.fs\nos/g1.fs\n"),
+        run("chain-derived overlay drops a chain block -> refused", base, chain + "let mdMore = 1\nlet mdMore2 = 2\n",
+            base + X, refuse=True),
+        run("... unless the desc says REMOVES", base, chain + "let mdMore = 1\nlet mdMore2 = 2\n",
+            base + X, desc="REMOVES A: unused limits"),
+        run("overlay identical to the chain + own appended line", base, chain, chain + "let own = 1\n",
+            expect=chain + "let own = 1\n"),
+    ]
+    shutil.rmtree(tmp, ignore_errors=True)
+    print(f"{sum(res)}/{len(res)} passed")
+    return 0 if all(res) else 1
+
+
 def cmd_hold(args):
     """w hold [REASON]: the daemon starts no new wave (a running one finishes)."""
     (STATE / "hold").write_text(f"{time.strftime('%F %T')} {' '.join(args) or 'held'}\n")
     cw = STATE / "current-wave"
     print(f"held: no new wave will start" + (f"; wave {cw.read_text().strip()} is still running" if cw.exists() else "; no wave running"))
+
+
+def cmd_land_hold(args):
+    """w land-hold [REASON]: a wave runs its gate but waits before writing the
+    shared tree until `w land-release` (max 3 h).  For short git/tree work
+    (commit series) that must not interleave with a landing."""
+    (STATE / "land-hold").write_text(f"{time.strftime('%F %T')} {' '.join(args) or 'held'}\n")
+    print("landing held (`w land-release` to release)")
+
+
+def cmd_land_release(args):
+    (STATE / "land-hold").unlink(missing_ok=True)
+    print("landing released")
 
 
 def cmd_resume(args):
@@ -2300,7 +2425,8 @@ def main():
         tier = args[args.index("--tier") + 1] if "--tier" in args else "full"
         return run_wave(tier, land="--no-land" not in args)
     fn = dict(checkout=cmd_checkout, submit=cmd_submit, withdraw=cmd_withdraw, diff=cmd_diff, rebase=cmd_rebase,
-              status=cmd_status, daemon=cmd_daemon, preflight=cmd_preflight, hold=cmd_hold, resume=cmd_resume, remap=cmd_remap,
+              status=cmd_status, daemon=cmd_daemon, preflight=cmd_preflight, hold=cmd_hold, resume=cmd_resume, unittest=cmd_unittest,
+              **{"land-hold": cmd_land_hold, "land-release": cmd_land_release}, remap=cmd_remap,
               selftest=cmd_selftest, provenance=cmd_provenance, guard=cmd_guard, reland=cmd_reland).get(cmd)
     if not fn:
         sys.exit(f"unknown command {cmd}\n{__doc__}")

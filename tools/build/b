@@ -16,6 +16,8 @@
     tools/build/b vm [--weight N] -- CMD...   wait for VM slot(s), exec CMD holding them
     tools/build/b gc [--keep N] [--dry-run] [--runs-older-than DAYS] [--drop-work] [--prune]
     tools/build/b slim DIR [--pass|--fail|--auto] [--dry-run]   run-dir retention
+    tools/build/b gpu-pin [--snapshot]           "HEAD FINGERPRINT [DIR]" of ../gpu (same definition as scripts/gpu_pin.sh)
+    tools/build/b lease DIR... -- CMD           run CMD; cleaners (prune/trim/gc) leave DIR alone meanwhile
     tools/build/b prune [--older-than HOURS] [--trim] [--dry-run]   slim old PASS runs in fake*/runs;
                                               --trim: also drop bulk (images, dumps, traces, non-golden PNGs) of ANY old run
 
@@ -158,9 +160,20 @@ def dotnet_tc():
 
 
 # ------------------------------------------------------------------ components
+def fsc_proj():
+    """fsc.fsproj at the root (old layout) or compiler/fsc.fsproj (after track Z's flip)."""
+    return "compiler/fsc.fsproj" if (ROOT / "compiler/fsc.fsproj").is_file() else "fsc.fsproj"
+
+
 def fsc_inputs(ctx):
-    proj = (ROOT / "fsc.fsproj").read_text()
-    return ["fsc.fsproj"] + re.findall(r'<Compile Include="([^"]+)"', proj)
+    pr = fsc_proj()
+    d = os.path.dirname(pr)
+    proj = (ROOT / pr).read_text()
+    out = [pr] + [os.path.normpath(os.path.join(d, x)) for x in re.findall(r'<Compile Include="([^"]+)"', proj)]
+    for extra in ("Directory.Build.props", "Directory.Build.targets"):
+        if d and (ROOT / d / extra).is_file():
+            out.append(f"{d}/{extra}")
+    return out
 
 
 def os_files_from(path):
@@ -453,28 +466,123 @@ def cmd_slot(args):
         sys.exit(f"b slot: {args[0]}: {e}")
 
 
+def build_slots():
+    """B_SLOTS env, else BUILD_SLOT_DIR/capacity (live-tunable, host-wide), else
+    the default.  Build slots are separate from VM-run slots."""
+    if os.environ.get("B_SLOTS"):
+        return SLOTS
+    try:
+        return max(1, int((BUILD_SLOT_DIR / "capacity").read_text().split()[0]))
+    except (OSError, ValueError, IndexError):
+        return SLOTS
+
+
+def _ancestors(pid):
+    out = []
+    while pid > 1 and len(out) < 64:
+        out.append(pid)
+        try:
+            st = open(f"/proc/{pid}/stat").read()
+            pid = int(st[st.rindex(")") + 2:].split()[1])
+        except (OSError, ValueError):
+            break
+    return out
+
+
+def build_prio():
+    """Priority lane for gating work (wave gate, verify of a tree flip, R/Z
+    jobs): B_BUILD_PRIO=1, or the process descends from a pid listed in
+    BUILD_SLOT_DIR/prio ("PID  note" lines; `b prio PID [note]` / `b prio -PID`).
+    Priority waiters go first and may also use one reserved slot (slot.prio)."""
+    if os.environ.get("B_BUILD_PRIO", "0") not in ("", "0"):
+        return True
+    try:
+        pids = {int(l.split()[0]) for l in (BUILD_SLOT_DIR / "prio").read_text().splitlines()
+                if l.strip() and l.split()[0].isdigit()}
+    except OSError:
+        return False
+    return bool(pids & set(_ancestors(os.getpid())))
+
+
+def prio_waiting(d):
+    """A live priority waiter (other than us) is queued."""
+    for f in d.glob("wait.*"):
+        try:
+            if "[PRIO]" in f.read_text() and pid_alive(int(f.name.split(".")[1])) \
+                    and int(f.name.split(".")[1]) != os.getpid():
+                return True
+        except (OSError, ValueError, IndexError):
+            pass
+    return False
+
+
 def acquire_slot(what):
-    """Global job limit: SLOTS lock files; hold one while building."""
+    """Global job limit: build_slots() lock files; hold one while building."""
     d = BUILD_SLOT_DIR          # host-wide: shared by every store/tree and by `b slot`
     d.mkdir(parents=True, exist_ok=True)
     said = False
     prio = os.environ.get("B_VM_PRIO", "0") not in ("", "0")
+    lane = build_prio()
+    wf = d / f"wait.{os.getpid()}.{threading.get_ident()}"
+    try:
+        wf.write_text(f"{'[PRIO] ' if lane else ''}{what} since {time.time():.0f}\n")
+    except OSError:
+        pass
+    try:
+        return _acquire_slot(d, what, prio, said, lane)
+    finally:
+        wf.unlink(missing_ok=True)
+
+
+def build_queue():
+    """(held [(slot, text)], waiting [(what, seconds)]) for status lines."""
+    d, now = BUILD_SLOT_DIR, time.time()
+    held, waiting = [], []
+    for f in sorted(d.glob("slot.*")):
+        fd = os.open(f, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except BlockingIOError:
+            held.append((f.name, f.read_text().strip()[:100]))
+        finally:
+            os.close(fd)
+    for f in d.glob("wait.*"):
+        try:
+            pid = int(f.name.split(".")[1])
+            txt = f.read_text().strip()
+            what, _, since = txt.rpartition(" since ")
+            if pid_alive(pid):
+                waiting.append((what[:80], now - float(since)))
+            else:
+                f.unlink(missing_ok=True)
+        except (OSError, ValueError, IndexError):
+            pass
+    return held, sorted(waiting, key=lambda x: -x[1])
+
+
+def _acquire_slot(d, what, prio, said, lane=False):
     while True:
-        for i in range(SLOTS):
-            fd = os.open(d / f"slot.{i}", os.O_RDWR | os.O_CREAT, 0o644)
+        names = [f"slot.{i}" for i in range(build_slots())]
+        if lane:
+            names.append("slot.prio")      # reserved for the priority lane
+        elif prio_waiting(d):
+            names = []                     # priority work is queued: let it go first
+        for name in names:
+            fd = os.open(d / name, os.O_RDWR | os.O_CREAT, 0o644)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 os.ftruncate(fd, 0)
-                os.pwrite(fd, f"{what} pid {os.getpid()} since {time.strftime('%H:%M:%S')}\n".encode(), 0)
-                if not prio:
+                os.pwrite(fd, f"{'[PRIO] ' if lane else ''}{what} pid {os.getpid()} since {time.strftime('%H:%M:%S')}\n".encode(), 0)
+                if not prio and not lane:
                     yield_to_vms(what)
                 return fd
             except BlockingIOError:
                 os.close(fd)
         if not said:
-            log(f"{what}: all {SLOTS} build slots busy, queued")
+            log(f"{what}: all {build_slots()} build slots busy, queued")
             said = True
-        time.sleep(0.3 if prio else 1)
+        time.sleep(0.3 if (prio or lane) else 1)
 
 
 # ------------------------------------------------------------------ VM run slots
@@ -971,7 +1079,7 @@ def vm_status():
           f"on {NPROC} cpus; set {VMDIR}/capacity to N or auto)")
     nk = sum(1 for h in hs if h.get("kvm"))
     print(f"local KVM: {nk}/{KVM_CAP} slots in use (b vm --kvm, B_KVM=1, or -enable-kvm in the command)"
-          + ("" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "; /dev/kvm NOT usable by this user"))
+          + f"; /dev/kvm {kvm_usable()}")
     g = gate_active()
     print(f"policy: {'WAVE GATE RUNNING: ' if g else ''}per-track cap {track_cap(g)} held+queued (gate VMs exempt)"
           + (f"; non-gate VMs limited to {nonprio_limit(cap, auto)} slot(s), the rest reserved for the gate" if g else ""))
@@ -1106,7 +1214,7 @@ def dotnet(stage, verb, proj, logf, extra=()):
 
 
 def recipe_fsc(ctx, stage, logf):
-    dotnet(stage, "build", "fsc.fsproj", logf)
+    dotnet(stage, "build", fsc_proj(), logf)
 
 
 def recipe_so(ctx, stage, logf):
@@ -1253,7 +1361,10 @@ def compute_key(comp, ctx, base=ROOT):
     c = spec(comp)
     rels = c["inputs"](ctx)
     salt = os.environ.get("B_SALT", "")
-    return key_of(comp, base, rels, c["extra"](ctx) + (f" salt={salt}" if salt else "")) + (rels,)
+    extra = c["extra"](ctx) + (f" salt={salt}" if salt else "")
+    if any(r.startswith("../gpu/") for r in rels):     # sibling ../gpu: its pinned state is an input
+        extra += f" gpu={gpu_pin()[1]}"
+    return key_of(comp, base, rels, extra) + (rels,)
 
 
 def ensure(comp, ctx):
@@ -1284,9 +1395,18 @@ def ensure(comp, ctx):
         stage = bdir(comp) / f".staging-{key}-{os.getpid()}"
         rmtree_force(stage)
         (stage / "src").mkdir(parents=True)
+        gsnap = None
+        if any(r.startswith("../gpu/") for r in rels):     # build against the read-only pinned copy, never ../gpu
+            ghead, gfp, gsnap = gpu_snapshot()
+            (stage / "gpu-pin.txt").write_text(f"{ghead} {gfp} {GPU_DIR}\n")
         for rel in rels:  # snapshot the inputs, then key the snapshot
             (stage / "src" / rel).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(ROOT / rel, stage / "src" / rel)
+            src = gsnap / rel[len("../gpu/"):] if gsnap and rel.startswith("../gpu/") else ROOT / rel
+            if gsnap and not src.exists():     # a git-ignored file the build reads: not in the pin, take it live
+                log(f"{comp}: {rel} is git-ignored in ../gpu (not in its pin); copied from the live tree")
+                src = ROOT / rel
+            shutil.copy2(src, stage / "src" / rel)
+            os.chmod(stage / "src" / rel, 0o644)
         key2, manifest, _ = compute_key(comp, ctx, base=stage / "src")
         if key2 != key:
             log(f"{comp}: inputs changed while snapshotting ({key} -> {key2}); retrying")
@@ -1450,6 +1570,13 @@ def cmd_publish(args):
             trash.parent.mkdir(parents=True, exist_ok=True)
             os.rename(tmp, trash)
             log(f"old {legacy.relative_to(ROOT)} parked in {trash} (gc after a day)")
+    try:      # provenance of the published artifact: its source key + content hash
+        (STORE / "published").mkdir(parents=True, exist_ok=True)
+        art_file = legacy if comp == "so" else Path(os.path.realpath(legacy)) / "bin/qemu-system-x86_64"
+        (STORE / "published" / f"{comp}.json").write_text(json.dumps(dict(
+            key=key, sha=sha_file(art_file), at=time.strftime("%F %T"), root=str(ROOT))))
+    except OSError:
+        pass
     log(f"published {comp} {key} -> {legacy.relative_to(ROOT)}")
     print(legacy)
 
@@ -1531,6 +1658,41 @@ def igt_used(argv, shadow):
 FALLBACKS = []   # pin fallbacks of this b run (recorded in pins.txt / FALLBACK.txt)
 
 
+def published_source_key(comp):
+    """Source key the published so/qemu was built from, or None if unknown
+    (published by an older b, or replaced by hand since)."""
+    try:
+        st = json.loads((STORE / "published" / f"{comp}.json").read_text())
+        lp = legacy_path(comp)
+        art_file = lp if comp == "so" else Path(os.path.realpath(lp)) / "bin/qemu-system-x86_64"
+        return st["key"] if sha_file(art_file) == st["sha"] else None
+    except Exception:
+        return None
+
+
+def check_published_fresh(comp):
+    """Loud warning when the published so/qemu does not match this tree's
+    sources; strict runs refuse unless B_SO/B_QEMU=published was asked for."""
+    if comp not in ("so", "qemu"):
+        return
+    try:
+        cur = compute_key(comp, {})[0]
+    except Exception:
+        return
+    pub = published_source_key(comp)
+    if pub == cur:
+        return
+    why = (f"the published {comp} was built from sources {pub}, this tree's are {cur}" if pub
+           else f"the published {comp}'s sources are unknown (published by hand or by an older b); this tree's are {cur}")
+    bar = "!" * 78
+    print(f"{bar}\n!! STALE MODEL: {why}\n!! this run does NOT test {comp} as the tree's sources define it."
+          f"\n!! fix: tools/build/b publish {comp}   (or run with B_{comp.upper()}=source)\n{bar}", file=sys.stderr, flush=True)
+    FALLBACKS.append(f"stale published {comp}: {why}")
+    explicit = os.environ.get(f"B_{comp.upper()}") == "published"
+    if os.environ.get("B_STRICT", "0") not in ("", "0") and not explicit:
+        raise SystemExit(f"b run: stale published {comp} refused (B_STRICT); set B_{comp.upper()}=published to use it anyway")
+
+
 def pin_one(comp, mode, ctx):
     """(key, path, mode actually used) for a pinned run; never raises."""
     order = {"source": ["source", "published", "latest"], "published": ["published", "latest", "source"]}[mode]
@@ -1543,6 +1705,8 @@ def pin_one(comp, mode, ctx):
                 k, p = import_published(comp)
             else:
                 k, p = latest(comp)
+            if m == "published":
+                check_published_fresh(comp)
             if m != mode:
                 msg = f"pin {comp}: {mode} unavailable ({'; '.join(errs)}); using {m} {k}"
                 bar = "!" * 78
@@ -1756,7 +1920,163 @@ def cmd_run(argv):
     if env.get("B_PROVENANCE") and Path(env["B_PROVENANCE"]).is_file():
         with open(env["B_PROVENANCE"], "a") as f:
             f.write(f"host       {os.uname().nodename} (local)\n")
+    start_load_watch(P, pins, rid, env)
     os.execvpe(cmd[0], cmd, env)
+
+
+# ------------------------------------------------------------------ what actually ran
+# pins.txt says what b *offered*; a harness can still reach past the shadow
+# (an absolute MODEL_SO, a realpath'd ROOT, a script kept outside the snapshot)
+# and load the shared tree's published .so / QEMU.  A watcher forked before the
+# exec looks at every process of the run (descendants, or anything carrying
+# B_PIN_ID=<this run>) and records which QEMU binary and model .so files it
+# really mapped.  Loading a different file than the pin (by content) kills
+# that process and marks the run "LOADED MISMATCH" in pins.txt, so the verdict
+# fails instead of silently testing other code.  B_LOADCHECK=warn only warns.
+def _proc_children_map():
+    kids = {}
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                st = open(f"/proc/{d}/stat").read()
+                ppid = int(st[st.rindex(")") + 2:].split()[1])
+                kids.setdefault(ppid, []).append(int(d))
+            except (OSError, ValueError):
+                pass
+    return kids
+
+
+def _proc_tagged(pid, tag):
+    try:
+        return tag in open(f"/proc/{pid}/environ", "rb").read().split(b"\0")
+    except OSError:
+        return False
+
+
+def load_watch(root_pid, P, expect, rid, workdir, mode):
+    """expect: {basename: (comp, pinned_path, sha)}."""
+    tag = f"B_PIN_ID={rid}".encode()
+    seen, shas, bad = set(), {}, []
+    me = os.getpid()
+
+    def sha_of(path):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        k = (st.st_dev, st.st_ino, st.st_mtime_ns)
+        if k not in shas:
+            shas[k] = sha_file(path)
+        return shas[k]
+
+    def record(line):
+        for f in [P / "pins.txt"] + ([Path(workdir) / "pins.txt"] if workdir else []):
+            try:
+                with open(f, "a") as fh:
+                    fh.write(line + "\n")
+            except OSError:
+                pass
+
+    tick = 0
+    while True:
+        try:
+            os.kill(root_pid, 0)
+            alive = True
+        except ProcessLookupError:
+            alive = False
+        kids = _proc_children_map()
+        procs, todo = set(), [root_pid]
+        while todo:
+            q = todo.pop()
+            if q not in procs and q != me:
+                procs.add(q)
+                todo += kids.get(q, [])
+        if tick % 5 == 0:         # reparented / daemonized processes of this run
+            for d in os.listdir("/proc"):
+                if d.isdigit() and int(d) not in procs and int(d) != me and _proc_tagged(d, tag):
+                    procs.add(int(d))
+        tick += 1
+        for q in procs:
+            paths = set()
+            try:
+                exe = os.readlink(f"/proc/{q}/exe")
+                paths.add(exe.removesuffix(" (deleted)"))
+                with open(f"/proc/{q}/maps") as fh:
+                    for l in fh:
+                        i = l.find("/")
+                        if i > 0:
+                            paths.add(l[i:].rstrip().removesuffix(" (deleted)"))
+            except OSError:
+                continue
+            for path in paths:
+                base = os.path.basename(path)
+                if base not in expect or (q, path) in seen:
+                    continue
+                seen.add((q, path))
+                comp, pinned, want = expect[base]
+                if comp == "qemu" and not any(t in path for t in ("/fakegpu/qemu/", "/builds/qemu/", "/prefixes/")):
+                    continue          # a system/distro QEMU some harnesses use on purpose: not ours to pin
+                got = sha_of(path)
+                try:
+                    cmdl = open(f"/proc/{q}/cmdline", "rb").read().split(b"\0")[0].decode(errors="replace")
+                except OSError:
+                    cmdl = "?"
+                if got == want:
+                    record(f"loaded     {comp:10} sha256={(got or '?')[:16]} {path} (pid {q} {os.path.basename(cmdl)}) == pin")
+                    continue
+                msg = (f"LOADED MISMATCH {comp}: pid {q} ({cmdl}) loaded {path} sha256={(got or '?')[:16]}, "
+                       f"but the run pinned {pinned} sha256={want[:16]}")
+                bad.append(msg)
+                record(f"loaded     {comp:10} sha256={(got or '?')[:16]} {path} (pid {q}) != pin {want[:16]}")
+                record(f"# {msg}")
+                bar = "!" * 78
+                try:
+                    os.write(2, (f"{bar}\n!! {msg}\n!! the run does not test what pins.txt says"
+                                 f"{'' if mode == 'warn' else '; killing it'}\n{bar}\n").encode())
+                except OSError:
+                    pass
+                if workdir:
+                    try:
+                        with open(Path(workdir) / "FALLBACK.txt", "a") as fh:
+                            fh.write(msg + "\n")
+                    except OSError:
+                        pass
+                if mode != "warn":
+                    try:
+                        os.kill(q, signal.SIGKILL)
+                    except OSError:
+                        pass
+        if not alive:
+            break
+        time.sleep(0.3)
+    record(f"# load check: {'FAILED, ' + str(len(bad)) + ' mismatch(es)' if bad else 'ok'} "
+           f"({len({p for _, p in seen})} pinned-binary load(s) checked)")
+
+
+def start_load_watch(P, pins, rid, env):
+    if os.environ.get("B_LOADCHECK") == "off":
+        return
+    expect = {}
+    for c, (k, p, m) in pins.items():
+        if c == "so" or c == "qemu" or is_native(c):
+            try:
+                expect[os.path.basename(os.path.realpath(p))] = (c, p, sha_file(p))
+            except OSError:
+                pass
+    if not expect:
+        return
+    root = os.getpid()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if os.fork() == 0:
+        try:
+            os.setsid()          # survive the run's process-group kill long enough to log
+            devnull = os.open(os.devnull, os.O_RDWR)
+            os.dup2(devnull, 0)
+            os.dup2(devnull, 1)  # stderr stays: the mismatch banner goes to the run's log
+            load_watch(root, P, expect, rid, env.get("WORKDIR"), os.environ.get("B_LOADCHECK", "kill"))
+        finally:
+            os._exit(0)
 
 
 # ------------------------------------------------------------------ remote VM pool (B_REMOTE=mdai|auto)
@@ -2473,16 +2793,64 @@ def slim(d, passed, dry=False):
 
 
 def busy_paths():
+    """Paths live processes use: cwd, exe, open fds, mapped files and the
+    absolute paths in their command lines, each also symlink-resolved (a run
+    dir reached through a tree's runs -> shared runs link is still busy)."""
     out = []
     for pd in Path("/proc").iterdir():
         if not pd.name.isdigit():
             continue
         try:
             out.append(os.readlink(pd / "cwd"))
-            out.append((pd / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace"))
+            cl = (pd / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+            out.append(cl)
+            for tok in re.findall(r"/[^\s,=:]+", cl):
+                out.append(os.path.realpath(tok))
+        except OSError:
+            continue
+        try:
+            out.append(os.readlink(pd / "exe"))
         except OSError:
             pass
+        try:
+            for fd in os.listdir(pd / "fd"):
+                try:
+                    out.append(os.readlink(pd / "fd" / fd))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        try:
+            out += sorted({l.split(None, 5)[5] for l in (pd / "maps").read_text().splitlines()
+                           if len(l.split(None, 5)) == 6 and l.split(None, 5)[5].startswith("/")})
+        except (OSError, ValueError):
+            pass
     return "\n".join(out)
+
+
+def run_dir_in_use(d, busy, older_h, now):
+    """True if a cleaner must leave run dir d alone: a live process uses a path
+    in it, it holds a live lease (.inuse.<pid> file: `b lease DIR -- CMD`), or
+    anything in it was created/copied/hardlinked recently (ctime: a fresh
+    hardlinked QEMU prefix keeps its old mtime)."""
+    real = os.path.realpath(d)
+    if str(d) in busy or real in busy:          # (substring: conservative, also matches any path inside d)
+        return True
+    for l in Path(d).glob(".inuse.*"):
+        try:
+            if pid_alive(int(l.name.split(".")[2])):
+                return True
+        except (ValueError, IndexError):
+            pass
+    try:
+        for dp, dns, fns in os.walk(d):
+            for n in dns + fns:
+                st = os.lstat(os.path.join(dp, n))
+                if now - max(st.st_mtime, st.st_ctime) < older_h * 3600:
+                    return True
+    except OSError:
+        return True
+    return False
 
 
 def prune(older_h=2.0, dry=False):
@@ -2496,7 +2864,7 @@ def prune(older_h=2.0, dry=False):
                 age = now - max([d.stat().st_mtime] + [f.stat().st_mtime for f in d.iterdir() if f.is_file()])
             except OSError:
                 continue
-            if age < older_h * 3600 or str(d) in busy:
+            if age < older_h * 3600 or run_dir_in_use(d, busy, older_h, now):
                 continue
             v = run_verdict(d)
             if v:
@@ -2525,7 +2893,7 @@ def trim(older_h=2.0, dry=False):
     for base in sorted(ROOT.glob(RUN_BASES)):
         for d in sorted(base.iterdir()):
             if d.name.startswith(".") or not d.is_dir() or d.is_symlink() or (d / ".keep").exists() \
-                    or str(d) in busy:
+                    or run_dir_in_use(d, busy, older_h, now):
                 continue
             for dp, dns, fns in os.walk(d):
                 for f in fns:
@@ -2534,8 +2902,9 @@ def trim(older_h=2.0, dry=False):
                         st = os.lstat(p_)
                     except OSError:
                         continue
-                    if not os.path.isfile(p_) or os.path.islink(p_) or now - st.st_mtime < older_h * 3600:
-                        continue
+                    if not os.path.isfile(p_) or os.path.islink(p_) \
+                            or now - max(st.st_mtime, st.st_ctime) < older_h * 3600 or st.st_nlink > 1:
+                        continue        # (a hardlinked copy: unlinking it frees nothing and breaks its user)
                     low = f.lower()
                     inframes = any(part in TRIM_DIRS for part in Path(dp).relative_to(d).parts)
                     bulk = (inframes or f.endswith(TRIM_EXT) or low.endswith(".gz")
@@ -2554,6 +2923,114 @@ def trim(older_h=2.0, dry=False):
                                 pass
     log(f"trim: {'would free' if dry else 'freed'} {freed >> 20} MiB in {n} bulk file(s) older than {older_h} h (any verdict)")
     return freed
+
+
+GPU_DIR = Path(os.environ.get("B_GPU_DIR") or (ROOT / "gpu" if (ROOT / "gpu/src").is_dir() else ROOT.parent / "gpu"))
+
+
+def gpu_pin(gdir=None):
+    """(HEAD, fingerprint, [paths]) of the gpu sources -- the shared definition
+    with scripts/gpu_pin.sh (G4), git-free so it is the same in the shared
+    tree, wave candidate trees and snapshots: sha256 over
+    "<sha256(content)>  <path>\\n" for every file or symlink under the dir
+    (symlinks hashed through to their target's content), paths relative to it,
+    byte-sorted, skipping .git and any bin/ obj/ __pycache__/ component and
+    *.swp/*.swo.  HEAD is informational ("-" without git)."""
+    g = Path(gdir or GPU_DIR)
+    try:
+        head = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(g),
+                               "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip() or "-"
+    except OSError:
+        head = "-"
+    skip = re.compile(rb"(^|/)(bin|obj|__pycache__)/|\.sw[po]$")
+    paths = []
+    for dp, dns, fns in os.walk(g):
+        dns[:] = [d for d in dns if d != ".git" and not os.path.islink(os.path.join(dp, d))]
+        rd = os.path.relpath(dp, g)
+        for n in fns:
+            if n == ".git":
+                continue
+            rel = os.fsencode(n if rd == "." else os.path.join(rd, n))
+            if not skip.search(rel):
+                paths.append(rel)
+    h, kept = hashlib.sha256(), []
+    for pb in sorted(set(paths)):
+        f = g / os.fsdecode(pb)
+        if not f.is_file():          # dangling link / link to a dir
+            continue
+        h.update(sha_file(f).encode() + b"  " + pb + b"\n")
+        kept.append(os.fsdecode(pb))
+    return head, h.hexdigest(), kept
+
+
+def gpu_snapshot():
+    """Read-only copy of the pinned ../gpu sources in the store, keyed by the
+    fingerprint: STORE/gpu/<fp> (PIN.txt = "HEAD FP").  Reused while unchanged."""
+    head, fp, paths = gpu_pin()
+    d = STORE / "gpu" / fp
+    if (d / "PIN.txt").is_file():
+        return head, fp, d
+    tmp = STORE / "gpu" / f".tmp-{fp[:12]}-{os.getpid()}-{os.urandom(4).hex()}"   # parallel builds of one b
+    rmtree_force(tmp)
+    for rel in paths:
+        src, dst = GPU_DIR / rel, tmp / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)          # content (links followed), as the fingerprint hashes it
+    (tmp / "PIN.txt").write_text(f"{head} {fp}\n")
+    for dp, dns, fns in os.walk(tmp):
+        for n in fns:
+            q = os.path.join(dp, n)
+            if not os.path.islink(q):
+                os.chmod(q, 0o444)
+    try:
+        os.rename(tmp, d)
+    except OSError:              # a concurrent snapshot won
+        rmtree_force(tmp)
+    if not (d / "PIN.txt").is_file():
+        raise BuildError(f"gpu snapshot {d} missing after creation")
+    return head, fp, d
+
+
+def cmd_gpu_pin(args):
+    """b gpu-pin [--snapshot]: print "HEAD FINGERPRINT" of ../gpu (B_GPU_DIR);
+    --snapshot also makes/reuses the read-only store copy and prints its dir."""
+    if "--snapshot" in args:
+        head, fp, d = gpu_snapshot()
+        print(f"{head} {fp} {d}")
+    else:
+        head, fp, _ = gpu_pin()
+        print(f"{head} {fp}")
+
+
+def kvm_usable():
+    """How this user reaches /dev/kvm, tested the way `b vm` runs KVM guests."""
+    if not os.path.exists("/dev/kvm"):
+        return "absent"
+    if os.access("/dev/kvm", os.R_OK | os.W_OK):
+        return "usable"
+    if shutil.which("sg") and subprocess.run(["sg", "kvm", "-c", "test -r /dev/kvm -a -w /dev/kvm"],
+                                             stdin=subprocess.DEVNULL, capture_output=True).returncode == 0:
+        return "usable (via sg kvm; b vm/run use that automatically)"
+    return "NOT usable by this user (not in the kvm group?)"
+
+
+def cmd_lease(args):
+    """b lease DIR... -- CMD: run CMD with a lease on each DIR (a .inuse.<pid>
+    file); prune/trim/gc leave leased dirs alone while the lease holder lives."""
+    if "--" not in args or args.index("--") == 0 or args.index("--") == len(args) - 1:
+        sys.exit("usage: b lease DIR... -- CMD [ARGS...]")
+    i = args.index("--")
+    leases = []
+    for d in args[:i]:
+        Path(d).mkdir(parents=True, exist_ok=True)
+        lf = Path(d) / f".inuse.{os.getpid()}"
+        lf.write_text(f"{' '.join(args[i + 1:])[:300]}\n")
+        leases.append(lf)
+    try:
+        return subprocess.call(args[i + 1:])
+    finally:
+        for lf in leases:
+            lf.unlink(missing_ok=True)
 
 
 def disk_guard():
@@ -2661,7 +3138,8 @@ def cmd_gc(args):
         for r in runs.iterdir():
             if r.name.startswith(".") or not r.is_dir():
                 continue
-            if now - r.stat().st_mtime > runs_days * 86400 and str(r) not in busy:
+            if now - r.stat().st_mtime > runs_days * 86400 and str(r) not in busy \
+                    and not run_dir_in_use(r, busy_paths(), runs_days * 24, now):
                 rm(r, f"run dir older than {runs_days} days")
     log(f"gc: {'would free' if dry else 'freed'} {freed >> 20} MiB")
     if prune_runs:
@@ -2669,6 +3147,10 @@ def cmd_gc(args):
 
 
 def cmd_status(args):
+    held, waiting = build_queue()
+    print(f"build slots: {len(held)}/{build_slots()} busy, {len(waiting)} waiting"
+          + (f" (longest {waiting[0][1] / 60:.0f} min: {waiting[0][0]})" if waiting else "")
+          + f"; set {BUILD_SLOT_DIR}/capacity to change (VM-run slots are separate)")
     vm_status()
     for l in remote_status_lines():
         print(l)
@@ -2785,6 +3267,26 @@ def main():
                     v = run_verdict(Path(d))
                 n = slim(d, bool(v), dry)
                 log(f"slim {d}: {'PASS' if v else 'FAIL/unknown: kept all'}; {'would free' if dry else 'freed'} {n >> 20} MiB")
+        elif cmd == "gpu-pin":
+            return cmd_gpu_pin(args)
+        elif cmd == "prio":         # b prio [PID [note]] | b prio -PID: priority build lane
+            f = BUILD_SLOT_DIR / "prio"
+            BUILD_SLOT_DIR.mkdir(parents=True, exist_ok=True)
+            try:
+                lines = [l for l in f.read_text().splitlines() if l.strip()]
+            except OSError:
+                lines = []
+            lines = [l for l in lines if l.split()[0].isdigit() and pid_alive(int(l.split()[0]))]
+            if args and args[0].startswith("-") and args[0][1:].isdigit():
+                lines = [l for l in lines if l.split()[0] != args[0][1:]]
+            elif args and args[0].isdigit():
+                lines.append(f"{args[0]}  {' '.join(args[1:]) or 'prio'}  (since {time.strftime('%H:%M')})")
+            tmp = f.with_name(f".prio.{os.getpid()}")
+            tmp.write_text("".join(l + "\n" for l in lines))
+            os.replace(tmp, f)
+            print("\n".join(lines) or "(no priority jobs)")
+        elif cmd == "lease":
+            return cmd_lease(args)
         elif cmd == "prune":
             h = float(args[args.index("--older-than") + 1]) if "--older-than" in args else 2.0
             prune(h, "--dry-run" in args)
