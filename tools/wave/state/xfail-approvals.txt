@@ -1,0 +1,2 @@
+V	K: nondeterministic EFI (identical inputs give EFIs differing in a 24-byte-stride table near EOF)
+G3	G5: model has no 3D draw yet (gem_render_linear_blits@basic, gem_render_tiled_blits@basic until G5 render set lands)

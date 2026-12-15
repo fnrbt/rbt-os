@@ -1,0 +1,141 @@
+# wave history: id, result lines (LANDED/REJECTED/DEFERRED/...), baselines
+
+== 1214-221238-reland
+wave 1214-221238-reland   2026-12-14 22:34:22   0.0 min   baseline 0a62da53d9a318a0 -> 135937b584779698
+LANDED    G3/1214-213223-2395242
+LANDED    L/1214-213305-2402144
+LANDED    J/1214-213611-2444705
+LANDED    B/1214-213909-2478701
+LANDED    I/1214-214540-2574613
+LANDED    P/1214-215428-2650712
+LANDED    K/1214-220416-2753977
+
+== 1214-221238
+wave 1214-221238   2026-12-14 22:33:27   20.8 min   baseline 0a62da53d9a318a0 -> 0a62da53d9a318a0
+REQUEUED  G3/1214-213223-2395242  (shared tree moved under the wave: scripts/run_fake_gpu_vfio_user.sh)
+REQUEUED  L/1214-213305-2402144  (shared tree moved under the wave: scripts/run_fake_gpu_vfio_user.sh)
+REQUEUED  J/1214-213611-2444705  (shared tree moved under the wave: scripts/run_fake_gpu_vfio_user.sh)
+REQUEUED  B/1214-213909-2478701  (shared tree moved under the wave: scripts/run_fake_gpu_vfio_user.sh)
+REQUEUED  I/1214-214540-2574613  (shared tree moved under the wave: scripts/run_fake_gpu_vfio_user.sh)
+REQUEUED  P/1214-215428-2650712  (shared tree moved under the wave: scripts/run_fake_gpu_vfio_user.sh)
+REQUEUED  K/1214-220416-2753977  (shared tree moved under the wave: scripts/run_fake_gpu_vfio_user.sh)
+REJECTED  G1/1214-213510-2429597  culprit: its own claimed test(s) fail: claim:G1:0
+REJECTED  V/1214-213718-2461066  culprit: its own claimed test(s) fail: claim:V:0
+REJECTED  M/1214-214240-2538762  culprit: its own claimed test(s) fail: claim:M:0
+REJECTED  T/1214-215348-2645501  culprit: its own claimed test(s) fail: claim:T:1
+REJECTED  A/1214-220511-2782034  culprit: its own claimed test(s) fail: claim:A:1 claim:A:2
+
+== 1214-224130
+wave 1214-224130   2026-12-14 22:52:07   10.6 min   baseline 409a5e027961a209 -> 8f2029d49d2ec001
+LANDED    T/1214-215348-2645501
+LANDED    Q/1214-223713-3151599
+LANDED    W/1214-222128-2998498
+LANDED    G1/1214-223246-3107391
+LANDED    A/1214-223345-3112689
+LANDED    G5/1214-224053-3196266
+DEFERRED  I/1214-224036-3191105  stays queued for the next wave: did not land: depends on V
+REJECTED  V/1214-222848-3076346  culprit: its own claimed test(s) fail twice: claim:V:0
+REJECTED  M/1214-223847-3163640  culprit: its own claimed test(s) fail twice: claim:M:0
+
+== 1214-225210
+wave 1214-225210   2026-12-14 23:34:36   42.4 min   baseline 8f2029d49d2ec001 -> acb75bf036870646
+LANDED    V/1214-224653-3296701
+LANDED    I/1214-224036-3191105
+LANDED    J2/1214-224250-3228496
+LANDED    G1/1214-224346-3244588
+LANDED    J2-4K/1214-224324-3235655
+LANDED    G1b/1214-224357-3248882
+LANDED    R/1214-224529-3277285
+LANDED    G2/1214-224850-3331594
+REJECTED  G5/1214-224148-3210211  conflict (applied after earlier sets): fakegpu/harness/linux_verdict.py: 3-way merge conflict  [/home/dave/Dev/fsc/.cache/wave/waves/1214-225210/conflicts/G5]
+
+== 1214-233440
+wave 1214-233440   2026-12-15 00:41:41   67.0 min   baseline acb75bf036870646 -> f1eceae3d5cb58d4
+LANDED    K/1214-225525-3457517
+LANDED    B/1214-225905-3532984
+LANDED    M/1214-230017-3550711
+LANDED    V2/1214-231142-3732167
+LANDED    C/1214-231212-3745412
+LANDED    Q/1214-231423-3780961
+LANDED    W/1214-231435-3782561
+LANDED    G5/1214-231607-3805516
+LANDED    J/1214-231639-3808800
+LANDED    N2/1214-232508-3881322
+LANDED    G3/1214-232753-3925082
+LANDED    K2/1214-232808-3928605
+LANDED    P/1214-233119-3950171
+REJECTED  J3/1214-233114-3949703  conflict (applied after earlier sets): os/files.txt: 3-way merge conflict  [/home/dave/Dev/fsc/.cache/wave/waves/1214-233440/conflicts/J3]
+
+== 1215-004145
+wave 1215-004145   ABORTED by R at 00:57 (coordinator request), nothing landed, queue left intact
+REJECTED  G2/1215-001401-239906  stale, withdrawn by owner; breaks the build with B3 (uses removed g.Adlp)
+
+== 1215-005724
+wave 1215-005724   2026-12-15 01:45:38   48.2 min   baseline 12f430a06aa7a02e -> d4a6c70faeebf9d6
+LANDED    X/1214-233513-3985853
+LANDED    J3/1214-234220-4065295
+LANDED    T/1214-235015-4149470
+LANDED    G1c/1215-000629-153804
+LANDED    B2/1215-000835-181908
+LANDED    B3/1215-002554-377722
+LANDED    R/1215-002954-438467
+LANDED    J3b/1215-004644-548803
+LANDED    X2/1215-004907-565017
+LANDED    N2/1215-005058-582173
+REJECTED  V3/1215-001332-231217  culprit: its own claimed test(s) fail twice: claim:V3:0
+REJECTED  G5/1215-001430-248130  culprit: its own claimed test(s) fail twice: claim:G5:1
+REJECTED  L/1214-235039-4155966  conflict (applied after earlier sets): os/proc.fs: 3-way merge conflict  [/home/dave/Dev/fsc/.cache/wave/waves/1215-005724/conflicts/L]
+REJECTED  J2/1215-005209-589313  conflict (applied after earlier sets): os/files.txt: 3-way merge conflict  [/home/dave/Dev/fsc/.cache/wave/waves/1215-005724/conflicts/J2]
+
+== 1215-014613
+wave 1215-014613   2026-12-15 03:12:35   86.4 min   baseline d4a6c70faeebf9d6 -> bb5b678924e39d87
+LANDED    Q/1215-010216-694197
+LANDED    C/1215-010750-759686
+LANDED    G3/1215-011004-781180
+LANDED    G5/1215-011537-898063
+LANDED    G2/1215-011721-924192
+LANDED    I/1215-012122-955046
+LANDED    Q2/1215-012320-983489
+DEFERRED  LU/1215-005801-650910  stays queued for the next wave: depends on rejected L (its own claimed test(s) fail: claim:LU:0)
+DEFERRED  LX/1215-013327-1058265  stays queued for the next wave: did not land: depends on L
+REJECTED  L/1215-005750-648589  culprit: its own claimed test(s) fail: claim:L:2 claim:L:3
+REJECTED  P/1215-010625-745891  culprit: its own claimed test(s) fail: claim:P:1
+REJECTED  M2/1215-011629-913996  conflict (applied after earlier sets): os/proc.fs: 3-way merge conflict  [/home/dave/Dev/fsc/.cache/wave/waves/1215-014613/conflicts/M2]
+
+== baselines
+dfe5bab2a34f40e9  
+a56cce8820f17089  
+61a3609031db2c60  
+1200d737dcd474e0  
+6389f8afa5c034aa  
+c75453f8475ece21  
+32e5a166d9253b71  
+94a5f878d1f52313  
+0a62da53d9a318a0  
+d91b1527d23febbd  
+231b0dfc60ae44b2  
+135937b584779698  
+b87d07ec3ad9d91f  
+409a5e027961a209  
+8f2029d49d2ec001  
+acb75bf036870646  
+be5235a31ef30a84  
+f1eceae3d5cb58d4  
+9abe984ec2653969  
+12f430a06aa7a02e  
+d4a6c70faeebf9d6  
+601696d1bf13897c  
+abb3028ccb4031f2  
+47624d2249c28dd8  
+bb5b678924e39d87  
+a9655c2f3c47df93  
+03bc135930daa7e7  
+c8747ce786037d98  
+9003e4f2e981b490  
+ced7a0efea2c4391  
+336f6dbf19f7077c  
+6b58ddfab54042f9  
+9e90d4d7d41553a1  
+8c50a51abe95a92d  
+8d3b04b309f4e77e  
+d34fdd8d6a0c286f  

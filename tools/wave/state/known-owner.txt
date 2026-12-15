@@ -1,0 +1,7 @@
+# ITEM<TAB>OWNER: reason   (coordinator-registered known failures; never block; listed in every wave report)
+os-kvm-smp1	L: ring-3 iretq #GP under KVM -cpu host (GDT accessed bits; L/H fixing)
+os-kvm-smp4	L: ring-3 iretq #GP under KVM -cpu host (GDT accessed bits; L/H fixing)
+os-kvm-mdai-smp4	L: ring-3 iretq #GP under KVM -cpu host (GDT accessed bits; L/H fixing)
+igt-gem-bat	G3: nondeterministic spinner-retire race (G2: hangs ~50% on both QEMU builds); G3 + Q rr
+# dropped 2026-12-15 01:49:31 by coordinator (passed in wave 1215-005724; QEMU note retracted): igt-kms-adlp	Q: possible QEMU regression a78adce->f2a31dd (Q set 1214-223713; G2 bisected the spinner hang to it)
+# dropped 2026-12-15 01:49:31 by coordinator (passed in wave 1215-005724; QEMU note retracted): igt-kms-adls	Q: possible QEMU regression a78adce->f2a31dd (Q set 1214-223713; G2 bisected the spinner hang to it)

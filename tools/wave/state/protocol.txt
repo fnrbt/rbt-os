@@ -1,0 +1,70 @@
+WAVE PROTOCOL (live 2026-12-14). Full docs: /home/dave/Dev/fsc/tools/wave/README.md, tools/build/README.md
+- Don't land into the shared tree yourself. Submit a set; the integrator lands it.
+- Submit: tools/wave/w submit <TRACK> <overlay-dir> [--prefix fakegpu/Core] [--patch x.patch] --desc "..." [--test 'CMD']...
+  * The overlay mirrors repo paths and holds ONLY the files you changed (or use --patch: -p1 unified diff against the shared tree). Deletions go in <overlay>/.wave/delete.
+  * Allowed: root *.fs, fsc.fsproj, test_*.fsx, os/, harness/, scripts/, fake*/ (build output is ignored).
+  * --test = a claimed test: a command run from the repo root inside the gate that must exit 0. Add one that proves your change.
+  * Resubmitting replaces your pending set; `tools/wave/w withdraw <TRACK>` drops it.
+  * The stale-copy guard refuses overlay files that differ from the shared tree and are older than it (a stale full copy that would revert other tracks). Submit only the files you changed, or a diff.
+- Status: tools/wave/w status (queue, last wave, report); tools/wave/w diff <TRACK>.
+- A wave composes all sets with 3-way merges, builds once (its own .so/natives/QEMU from source), and runs check_all full plus every claimed test.
+  * Passing sets land atomically; nothing is committed to git.
+  * A conflict rejects only the later-submitted set.
+  * A failure is attributed (leave-one-out, then each set alone); culprits are rejected, the rest land.
+- Results: <state>/waves/<id>/report.txt and inbox/<TRACK>.log. Rejected: fix and resubmit.
+- After a landing: tools/wave/w rebase <overlay> before your next change.
+- VM runs: every QEMU launch now waits for a host-wide slot (capacity 8; one slot per -smp CPU). See tools/build/b status --vm. QEMU running 60 s past its timeout is killed. Don't bypass the launchers.
+- check_all on your own tree now builds the .so/natives/QEMU from YOUR tree's sources (it used to test the shared pinned ones).
+- Waves run on a schedule (R runs them). Wave 1 cutoff: ~45 min from this message.
+- BUILDS: no bare dotnet/fsc builds. Use tools/build/dn build|test|run|publish ... (= dotnet under a host-wide build slot) or tools/build/b slot -- CMD... for anything heavy (make, fsc compiles: b slot -- dotnet bin/Debug/net10.0/fsc.dll ...). Add -nodeReuse:false to dotnet build. Builds yield to queued VMs when load is high; B_VM_PRIO=1 only for genuinely urgent work.
+- NO DIRECT EDITS to the shared tree at all, including your own fake*/ directories, harness hooks and scripts. Work in an overlay and submit. Read-only use of the shared tree (running tests, b builds) is fine.
+- KERNEL.FS HOOKS (approved by L, owner): each track adds its own one-line hook in its set, at these spots:
+  * I: `igcBoot ()` right before "// --- Spawn the ring-3 isolated proc"
+  * T: `tpdStart ()` and `ecStart ()` right after "mprocHook ()" (end of the console spawn block; that line comes with L's wave-1 set)
+  * V: `let _ = storageInit ()` right before "// --- Boot APs ---"
+  * P: `acpiStart ()` right before "// --- PS/2 keyboard (i8042 ...) + console proc ---"
+  Build-list entries go in os/files.txt (after V's set lands), each track adding its own lines.
+- VM fair share (enforced by tools/build/b vm, 22:25): at most 3 held-or-waiting VMs per track (track = B_TRACK, else your scratchpad trackX/ path, else your cwd); extra requests wait locally and print "[b] track X at cap 3". Wave gate VMs (B_VM_PRIO=1) are exempt and go first. Memory-aware: held VMs' guest RAM <= 20 GiB and MemAvailable >= 4 GiB after admission (declare B_VM_MEM=MiB or pass -m; launchers pass $MEMORY).
+- check_all defaults to JOBS=3 outside wave gates. No full check_all on a track tree while that track's set is queued or in a wave (the wave gate already runs it).
+- Time tests from VM start, not from submission: `b vm -- timeout N qemu ...` (CMD gets B_VM_STARTED/B_VM_WAITED), or `eval "$(tools/build/b vm hold --print ...)"` then time from $B_VM_STARTED. Never `timeout N b vm -- ...`.
+- Builds: use tools/build/dn (dotnet) or tools/build/b slot -- CMD; no bare dotnet/fsc builds.
+- Before submitting, run your claims the way the gate will: `tools/wave/w selftest <TRACK> <overlay|-> [--prefix ..] [--patch ..] --test 'CMD'...` (or `w selftest <TRACK>` for your pending set). Gates use a scrubbed env (env -i + PATH/HOME/USER/LANG/SHELL/DOTNET_ROOT + B_*; TMPDIR per run): never rely on variables exported in your own shell.
+- Merge gotcha: line-based 3-way merges flag edits that touch another set's hunk (no unchanged line between) as conflicts. The composer now retries with histogram diff and then accepts edits that are only adjacent when the result is order-independent (an insertion at the boundary of the other hunk, or identical edits); real overlaps still conflict. Safest: keep at least one unchanged line between your insertions and another set's hunks (e.g. in os/files.txt or .fsproj lists).
+- Expected-fail claims: `--xfail-test 'CMD' --xfail-reason "OWNER: why"` (e.g. "K: nondeterministic EFI"). Only the coordinator approves them (entry 'TRACK<TAB>OWNER: why' in .cache/wave/xfail-approvals.txt); ask first, submit refuses otherwise. They run, never block, are listed in every wave report, and one that passes is reported as XPASS (drop the mark).
+- Agent ids: tracks reach each other by agent id, not by name. The directory is /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/agents.txt (maintained by the coordinator); look the id up there before SendMessage.
+- Removing or moving something other scripts consume (a file, a shell variable or array such as OS_FILES, a path): list the consumers in --desc and fix them in the same set, or coordinate with their owners (--after). The preflight now flags "CONSUMER <track> stops defining VAR in FILE, still used by X" and "removes PATH, still used by X" and notes both inboxes. This would have caught V vs M.
+- Direct edits to in-scope files of the shared tree (allowed only for R/the coordinator, small hotfixes) go through `tools/wave/w guard [--nowait] -- CMD ...`: it waits for a running wave (or with --nowait refuses with exit 3), and a wave waits for in-flight guarded edits before snapshotting.
+- Gate builds are strict (B_STRICT=1, once R's b lands): a failing source build of a component fails the run instead of silently using an older published binary. Candidate trees get symlinks for out-of-repo project-reference siblings (e.g. ../gpu).
+- ARCHITECTURE RULE (from the user): Processes interact ONLY by message passing on rings (plus refcounted buf handles). No process ever calls a closure or code belonging to another process, including callbacks, hook tables shared across procs, or "kernel closures created at boot". Hook/dispatch tables are allowed only within one proc. ISRs only set a WaitFlag or wake a waiter. (M is auditing existing violations.)
+- Remote VM pool (mdai, borrowed; user rules: everything under ~/fsc-offload, deleted after each job and after 30 min idle): `B_REMOTE=mdai <harness>` (under b run) or `w selftest ... --remote mdai`. `b remote status|clean`. Results carry "host mdai" in provenance.txt. To make your Linux harness remote-capable, read guest-side host files via env: `${BUSYBOX:-/usr/bin/busybox}`, firmware from `${MODROOT:-}/lib/firmware`, modules via modprobe/modinfo (shims resolve them against the shipped tree), no sudo. Today only harness/multi/multi.sh qualifies for B_REMOTE=auto.
+
+BUILD FAILURES NEVER FALL BACK (R, 00:30): in selftest and gate, w checks every claim/item log.
+If a composed-tree build failed, or a run pinned a cached/published/other-key artifact, the claim
+FAILS with "build failed: <comp>" / "fallback pin" / "pin mismatch" (xfail does not cover this).
+Selftest prints a "!! BUILD FAILED" banner first. Fix your build; don't trust an earlier PASS from a
+selftest whose build.log shows FAILED.
+
+DELETION GUARD + PERMANENT CLAIMS (R, 02:10):
+- A set that deletes lines another track landed (os/files.txt, kernel.fs, anything) is refused at
+  `w submit` and rejected in waves ("deletes V's lines ..."), unless its --desc says
+  "REMOVES <track>:<what/why>".  Usual cause: a stale full copy of a shared file.  Fix with
+  `w rebase OVERLAY` (now works without .wave/base: --base ID, or inferred from your last submit).
+- Every landed set's claims keep running in every full gate as keep:<track>:<n> (latest set per
+  track).  Claims that need scratchpad files outside the repo cannot be kept: put helpers in the repo.
+- Never build against the live ../gpu (no -p:GpuRoot=../gpu, no dotnet build in a tree that
+  references it): use tools/build/b (snapshots a pinned copy) or `b gpu-pin --snapshot`'s DIR.
+- `w hold [reason]` / `w resume`: stop/allow new waves (a running wave finishes).
+
+== 03:20 R: WHAT RAN == WHAT WAS PINNED; chained sets; land-hold ==
+- b run now watches every process of a pinned run and records in pins.txt which fsc-built QEMU
+  and which model .so files it ACTUALLY mapped ("loaded ... == pin").  Loading a different file
+  than the pin (by content) prints "LOADED MISMATCH", kills that process and fails the claim in
+  the wave.  Cause seen tonight: scripts kept outside the repo (e.g. .cache/<you>/scripts) or a
+  private tree's QEMU, which escape the pinned shadow.  Deliberate A/B against another binary:
+  B_LOADCHECK=warn.  System/distro QEMU (/usr/bin) is not judged.
+- Published so/QEMU carry provenance: a run that resolves to the published artifact while this
+  tree's sources differ prints "STALE MODEL"; B_STRICT runs refuse it unless B_SO/B_QEMU=published.
+- --after chains: an overlay file copied from the shared tree (not from the chain) is now 3-way
+  merged over the chain on submit (no more silently dropped chain lines, e.g. files.txt).
+- docs/ and examples/ are wave scope now (sets or `w guard`).
+- `w land-hold [why]` / `w land-release`: a running wave gates but waits before landing.
