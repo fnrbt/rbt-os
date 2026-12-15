@@ -97,7 +97,7 @@
   "id": "1214-231607-3805516",
   "wave": "1214-233440",
   "tests": [
-   "bash /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackG5/verdict_test.sh"
+   "bash fakegpu/harness/linux_verdict_allow_hang_test.sh"
   ]
  },
  "V": {
