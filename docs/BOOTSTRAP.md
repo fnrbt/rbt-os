@@ -36,10 +36,11 @@ All of it is generated or downloaded, and reproducible from the steps below:
 - `fakegpu/igt/out/`, `fakegpu/igt/work/`: IGT build (binaries + Ubuntu shared-lib closure).
 - `**/Native*/out/`, `**/Native*/publish/`: NativeAOT outputs.
 - `fakehid/{dl,tools,osdev/gen}/`, `user/hello.elf`, `__pycache__/`.
-- **Deliberately left out (size, pending a user decision):**
-  `fakegpu/harness/reference/linux_i915.jsonl` (43 MB) and `fakegpu/harness/reference/dma/*.bin` (13 MB).
-  They are a Linux i915 reference capture, used only by hand via `fakegpu/harness/tracediff.py`; recapture
-  per `fakegpu/harness/reference/README.md` (3 runs × ~122 s with the Python backend).
+- **Committed compressed:** `fakegpu/harness/reference/linux_i915.jsonl` (43 MB) and
+  `fakegpu/harness/reference/dma/*.bin` (13 MB) are in git as `*.zst` (zstd -19); the uncompressed files
+  stay gitignored. Unpack: `bash fakegpu/harness/reference/unpack.sh` (needs `zstd`);
+  `fakegpu/harness/tracediff.py` also unpacks the trace on demand. They are a Linux i915 reference capture
+  (register trace + GGTT/scanout dumps); recapture per `fakegpu/harness/reference/README.md`.
 
 ## Host requirements
 

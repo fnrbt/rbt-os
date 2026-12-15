@@ -33,6 +33,8 @@ import argparse
 import collections
 import difflib
 import json
+import subprocess
+import os
 import sys
 
 ACCESS_EVS = ("read", "write", "cfg_read", "cfg_write")
@@ -82,6 +84,9 @@ def reg_name(region, off):
 
 def load(path):
     events = []
+    if not os.path.exists(path) and os.path.exists(path + ".zst"):
+        # committed compressed (reference/linux_i915.jsonl.zst): unpack on demand
+        subprocess.run(["zstd", "-d", "-q", "-f", path + ".zst", "-o", path], check=True)
     with open(path, encoding="utf-8") as fp:
         for lineno, line in enumerate(fp, 1):
             line = line.strip()

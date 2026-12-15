@@ -55,6 +55,6 @@ fakehid/tools/
 fakehid/osdev/gen/
 user/hello.elf
 
-# ---- large reference captures, kept out of git pending a decision ----------
+# ---- large reference captures: committed as *.zst (unpack: fakegpu/harness/reference/unpack.sh) ----
 fakegpu/harness/reference/linux_i915.jsonl
 fakegpu/harness/reference/dma/*.bin
