@@ -100,9 +100,73 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +void e820_reserve_ram_range(uint64_t address, uint64_t length, uint32_t type);
  
  #endif
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -393,6 +393,15 @@
+ void icount_account_warp_timer(void)
+ {
+     if (!icount_sleep) {
++        /*
++         * fsc: queued replay events (BH oneshots, block/char/net) are only
++         * saved/read here; returning before that with sleep=off left them
++         * pending forever under rr=record (e.g. PIIX IDE SRST never
++         * completes, SeaBIOS hangs).  Process them, without the warp.
++         */
++        if (replay_mode != REPLAY_MODE_NONE && runstate_is_running()) {
++            replay_async_events();
++        }
+         return;
+     }
+ 
+--- a/hw/acpi/acpi-stub.c
++++ b/hw/acpi/acpi-stub.c
+@@ -24,6 +24,10 @@
+ char unsigned *acpi_tables;
+ size_t acpi_tables_len;
+ 
++void acpi_rtc_alarm(void)
++{
++}
++
+ void acpi_table_add(const QemuOpts *opts, Error **errp)
+ {
+     g_assert_not_reached();
 --- a/hw/acpi/core.c
 +++ b/hw/acpi/core.c
-@@ -669,12 +669,34 @@
+@@ -362,6 +362,24 @@
+     return -1;
+ }
+ 
++/* PM blocks that see the RTC alarm in S0 (acpi_rtc_alarm) */
++static GSList *acpi_rtc_alarm_regs;
++
++void acpi_rtc_alarm(void)
++{
++    if (runstate_check(RUN_STATE_SUSPENDED)) {
++        return;     /* S3: qemu_system_wakeup_request -> acpi_notify_wakeup */
++    }
++    for (GSList *l = acpi_rtc_alarm_regs; l; l = l->next) {
++        ACPIREGS *ar = l->data;
++
++        ar->pm1.evt.sts |= ACPI_BITMASK_RT_CLOCK_STATUS;
++        if (ar->pm1.evt.update_sci) {
++            ar->pm1.evt.update_sci(ar);
++        }
++    }
++}
++
+ static void acpi_notify_wakeup(Notifier *notifier, void *data)
+ {
+     ACPIREGS *ar = container_of(notifier, ACPIREGS, wakeup);
+@@ -631,6 +649,7 @@
+     ar->pm1.cnt.acpi_only = acpi_only;
+     ar->wakeup.notify = acpi_notify_wakeup;
+     qemu_register_wakeup_notifier(&ar->wakeup);
++    acpi_rtc_alarm_regs = g_slist_append(acpi_rtc_alarm_regs, ar);
+ 
+     /*
+      * Register wake-up support in QMP query-current-machine API
+@@ -669,12 +688,34 @@
       */
      ar->gpe.sts = g_malloc0(len);
      ar->gpe.en = g_malloc0(len);
@@ -137,7 +201,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
  }
  
  static uint8_t *acpi_gpe_ioport_get_ptr(ACPIREGS *ar, uint32_t addr)
-@@ -699,8 +721,8 @@
+@@ -699,8 +740,8 @@
      cur = acpi_gpe_ioport_get_ptr(ar, addr);
      if (addr < ar->gpe.len / 2) {
          trace_acpi_gpe_sts_ioport_writeb(addr, val);
@@ -148,7 +212,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
      } else if (addr < ar->gpe.len) {
          trace_acpi_gpe_en_ioport_writeb(addr - (ar->gpe.len / 2), val);
          /* GPE_EN */
-@@ -743,9 +765,12 @@
+@@ -743,9 +784,12 @@
  
      pm1a_sts = acpi_pm1_evt_get_sts(regs);
  
@@ -1788,6 +1852,27 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
                                                TYPE_ICH9_SMB_DEVICE);
          pcms->smbus = I2C_BUS(qdev_get_child_bus(DEVICE(smb), "i2c"));
  
+--- a/hw/rtc/mc146818rtc.c
++++ b/hw/rtc/mc146818rtc.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "hw/acpi/acpi.h"
+ #include "qemu/cutils.h"
+ #include "qemu/module.h"
+ #include "qemu/bcd.h"
+@@ -412,6 +413,10 @@
+         irqs |= REG_C_AF;
+         if (s->cmos_data[RTC_REG_B] & REG_B_AIE) {
+             qemu_system_wakeup_request(QEMU_WAKEUP_REASON_RTC, NULL);
++            /* fsc: and PM1_STS.RTC_STS in S0 too, as on ICH/PIIX hardware */
++            if (!(s->cmos_data[RTC_REG_C] & REG_C_AF)) {
++                acpi_rtc_alarm();
++            }
+         }
+     }
+ 
 --- a/hw/usb/hcd-xhci.c
 +++ b/hw/usb/hcd-xhci.c
 @@ -1287,6 +1287,19 @@
@@ -1831,6 +1916,21 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
  
  void acpi_gpe_ioport_writeb(ACPIREGS *ar, uint32_t addr, uint32_t val);
  uint32_t acpi_gpe_ioport_readb(ACPIREGS *ar, uint32_t addr);
+@@ -188,6 +193,14 @@
+ 
+ void acpi_update_sci(ACPIREGS *acpi_regs, qemu_irq irq);
+ 
++/*
++ * fsc: the RTC alarm fired with AIE set.  Real ICH/PIIX PM sets
++ * PM1_STS.RTC_STS whenever the RTC asserts its alarm, in S0 too (an SCI if
++ * PM1_EN.RTC_EN), which Linux uses as the s2idle RTC wake source.  Upstream
++ * QEMU only does it via the S3 wakeup path (qemu_system_wakeup_request).
++ */
++void acpi_rtc_alarm(void);
++
+ /* acpi.c */
+ extern char unsigned *acpi_tables;
+ extern size_t acpi_tables_len;
 --- /dev/null
 +++ b/include/hw/display/fsc_audio.h
 @@ -0,0 +1,30 @@

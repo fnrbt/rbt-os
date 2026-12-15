@@ -490,6 +490,8 @@ putS " timeout="
 putd sleepTscTimeout
 nl ()
 
+cryptoSelfTest ()
+
 // --- Spawn SCSI block driver + FAT32 ---
 if vscsiFound = 1 then
     let scsiCmdRing = ringCreate 16

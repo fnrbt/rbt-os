@@ -468,6 +468,130 @@ with a GPE line and an aux MMIO window. Its register map is at the top of
 - an input held high across the guest's STS clear re-latches and runs it
   a second time (level semantics).
 
+### Record/replay (reproducing flaky runs)
+
+Any run can be recorded with QEMU's deterministic record/replay
+(`-icount rr=record`):
+
+```sh
+FSC_RR=record <any harness or smoke command>                # or RR=record
+fakegpu/qemu/rr replay <run dir> [--gdb[=PORT]] [--no-check]  # replay standalone
+FSC_RR=replay RUN=<failed run dir> <the same harness command>  # replay in the harness
+```
+
+**How it works.** With `FSC_RR`/`RR` set, QEMU's `main()` re-execs through
+`PREFIX/libexec/fsc-rr` (source: `device/rr/fsc-rr`). When the variable is
+unset, nothing changes. The helper rewrites the command line:
+
+- the accelerator becomes TCG (`-cpu host` becomes `max`);
+- `-icount shift=auto,rr=record` is added (`FSC_RR_ICOUNT` overrides the
+  icount part; an existing `-icount` is kept and extended);
+- every block `-drive` is placed behind a `blkreplay` node;
+- every `-netdev` gets a `filter-replay`.
+
+It writes `RUNDIR/rr-<stamp>-<pid>/`, where RUNDIR is the directory of
+QEMU's stdout/stderr log file, or else `FSC_RR_DIR`, or else the cwd. That
+directory holds:
+
+- `replay.bin`;
+- `manifest.json`;
+- `cmdline.txt`;
+- the input files named on the command line: hardlinks, or copies for files
+  inside the run dir;
+- the writable drive images and vvfat directories as they were at start.
+
+**Replay** runs the recording's own QEMU binary.
+
+- Inputs come from the saved copies, and drives from fresh copies, so a
+  recording can be replayed any number of times.
+- Paths under the old run dir are mapped to the replay's output dir (that
+  is, `log=` files and the serial output).
+- Server sockets get `wait=off`.
+- Standalone replay writes to `rr-.../replay-<stamp>/`. It then compares the
+  guest output and the per-instance model logs with the recording, line by
+  line, and reports `IDENTICAL` or the first difference.
+- In-harness replay (`FSC_RR=replay RUN=...`) replaces each QEMU of the
+  command with the matching recording: same machine and `-device` list, in
+  recording order; `FSC_RR_PICK=<rr dir>` forces a choice. The harness then
+  computes its verdict on the replayed output.
+- `--gdb` starts the replay stopped with a gdbstub, for forward debugging.
+  Reverse debugging would also need `rrsnapshot` and a qcow2 disk; this is
+  not wired up.
+
+**What is replay-safe in the fsc devices:**
+
+- model timers run on `QEMU_CLOCK_VIRTUAL`;
+- the NIC's flush bottom half uses `replay_bh_schedule_event`;
+- incoming packets are recorded by `filter-replay`;
+- `ctl` commands go through a per-instance null chardev registered with
+  replay, so they are logged as events and re-delivered at the same
+  instruction count. Under rr, `qom-set ctl` is therefore asynchronous: it
+  returns before the command runs, and the result is in the log and in
+  `qom-get ctl`. During replay, live `ctl` commands are ignored.
+- Guest input via QMP/HMP is recorded by QEMU itself.
+
+**Not covered:**
+
+- `set_link` (also not covered in stock QEMU);
+- `-nic` (no netdev id to filter);
+- `-blockdev`;
+- models that break the rules in `fsc_pci_model.h` ("Record/replay": no
+  threads, no wall clock).
+
+All in-QEMU models (GPU, NIC, HID, EC) follow those rules.
+
+**Retention.** A `replay.bin` is 10 MB to 1 GB per run (OS runs are the
+big ones). Every record start, and `fsc-rr gc`, collects the global index at
+`~/.cache/fsc-rr/index`:
+
+- a recording whose run passed is deleted. The verdict is found b-slim
+  style: `summary.txt` `CHECK:`, or `result.txt` `rc=`/`fail=`, in the run
+  dir or up to 3 parents.
+- finished recordings are compressed to `replay.bin.zst` (replay
+  decompresses into its work dir);
+- only the newest `FSC_RR_KEEP` (3) non-passing recordings are kept, and at
+  most `FSC_RR_MAX_GB` (8) in total;
+- a recording with no verdict yet stays for 30 minutes;
+- below `FSC_RR_MIN_FREE_GB` (15) free disk, QEMU runs without recording.
+
+`b slim --pass` should also drop `rr-*/` so a pass is cleaned at once.
+
+**`sleep=off` (QEMU bug, patched here).** Upstream QEMU (11.1.4 and master
+as of 2026-12) processes queued replay events (`replay_async_events`: BH
+oneshots, block, char and net events) only in `icount_account_warp_timer`,
+which returns at once when `-icount sleep=off`. So under `rr=record` such
+events never run: on `pc` the PIIX IDE soft reset never completes and SeaBIOS
+hangs probing the empty CD-ROM, and ctl commands, filter-replay network
+frames and blkreplay completions would stall the same way. Our tree patches
+`accel/tcg/icount-common.c` (`device/tree/`) to process the events without
+the warp when sleep is off. No upstream issue or fix was found. Nothing has
+been filed: that needs the user's OK.
+
+**Checked**, all with replays IDENTICAL to the recording:
+
+- the GPU smoke;
+- `MSIX=1` (slirp ARP with flow control, MSI-X, INTx, aux GSI/MMIO);
+- `MULTI=1` on q35;
+- `PLATFORM=1` on q35 (GPE 0x16);
+- live `ctl` commands injected over HMP during recording (the GPE SCI count
+  matched);
+- in-harness replay of the MSIX smoke, which passed.
+
+Overhead (measured 2026-12-14, TCG, one VM per run):
+
+| run | plain | record | replay | replay.bin |
+|---|---|---|---|---|
+| linux probe, q35 (`sleep=off`) | 26.9 s | 36.8 s (+37%) | 26 s | 2.4 MB |
+| linux probe, pc (measured with sleep forced on, before the icount fix) | 22.8 s | 41.3 s (+81%) | 61 s | 39 MB |
+| device smokes | 6-10 s | 10-20 s | 10-40 s | 10-66 MB |
+| OS multi run | | | | ~1 GB |
+
+zstd -3 shrinks a smoke recording about 70x (18 MB to 254 KB).
+Always-record is affordable for q35 items: about +40% wall time, a few MB
+each, deleted on pass. OS runs
+make about 1 GB each, so keep them under the retention caps (or record them
+only on a retry).
+
 ### Exit ordering
 
 QEMU runs exit notifiers from an `atexit` handler. That handler is registered

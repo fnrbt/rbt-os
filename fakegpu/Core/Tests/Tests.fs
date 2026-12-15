@@ -974,6 +974,22 @@ let goodPlane (h: Harness) (ramBase: uint64) =
     h.W32(0x7019C, 0x300000u)
     h.NextVblank()
 
+let testGucMmio () =
+    // MMIO H2G (SOFT_SCRATCH + GUC_HOST_INTERRUPT) reaches the same action
+    // handler as the CT: CLIENT_SOFT_RESET on suspend (CT already down).
+    let h = Harness()
+    let gs = Guc.state h.Model.State
+    gs.Running <- true
+    let send (action: uint32) =
+        h.W32(0x190240, (0u <<< 28) ||| action)                 // host origin, TYPE_REQUEST
+        h.W32(0x1901F0, 1u)
+        h.AdvanceTo(h.Now + 1_000_000L)
+        h.R32 0x190240
+    let r = send 0x5507u
+    checkEq "mmio CLIENT_SOFT_RESET: success" 0xF0000000u (r &&& 0xF0000000u)
+    let r = send 0x7777u
+    check "mmio unknown action: GuC failure reply" (r >>> 31 = 1u && (r >>> 28) &&& 7u <> 7u)
+
 let testCsDesync () =
     // Malformed command streams are linted (the CS still does what the dwords say).
     let runRcs (bb: uint32[]) =
@@ -995,6 +1011,9 @@ let testCsDesync () =
     // A fixed-length command whose DWord Length disagrees with the spec.
     let h = runRcs [| 0x7A000003u; 1u <<< 20; 0u; 0u; 0u; MI_BBE |]
     check "bad length: PIPE_CONTROL 5 dwords linted" (hasLint h "cs_bad_length")
+    // Short gfx9-form 3DSTATE_STENCIL_BUFFER (5 dw, gen12 spec 8): legal, not linted.
+    let h = runRcs [| 0x78060003u; 0u; 0u; 0u; 0u; MI_BBE |]
+    check "short 3DSTATE: not linted" (not (hasLint h "cs_bad_length" || hasLint h "cs_desync"))
     // Undecodable header: CS error + lint.
     let h = runRcs [| 0x3F800000u; MI_BBE |]
     check "undecodable header linted" (hasLint h "cs_desync")
@@ -2055,6 +2074,67 @@ let testEventsSnapshot () =
     checkEq "scanout len" (4096L * 16L) (FileInfo(Path.Combine(dir, "scanout_A1.bin")).Length)
     checkEq "pages" (64L * 4096L) (FileInfo(Path.Combine(dir, "ggtt_pages.bin")).Length)
 
+/// GT frequency (Freq.fs): fused caps, host RPS requests, CAGF in RC6, SLPC.
+let testGtFreq () =
+    // ADL-P fused limits: RP0 1400, RPe 300, RPn 100 MHz (50 MHz units).
+    let hp = Harness(fun o -> { ModelOptions.parse (Array.append canonicalArgv [| "--platform"; "adl-p" |]) with DisableTimers = true })
+    checkEq "freq adlp rp_state_cap" (28u ||| (6u <<< 8) ||| (2u <<< 16)) (hp.R32 0x145998)
+    checkEq "freq adlp rpe" (6u <<< 8) (hp.R32 0x145EF0)
+    // Host RPS (ADL-S): the PLL relocks to the request after the switch latency.
+    let r = GtRig()
+    let h = r.H
+    let cagf () = (h.R32 0x1381B4 >>> 11) &&& 0x1FFu
+    checkEq "freq adls caps" (31u ||| (8u <<< 8) ||| (6u <<< 16)) (h.R32 0x145998)
+    checkEq "freq boot at RPn" 18u (cagf ())
+    h.W32(0xA008, 60u <<< 23)                                  // 1000 MHz
+    checkEq "freq request readback" (60u <<< 23) (h.R32 0xA008)
+    checkEq "freq relocking" 18u (cagf ())
+    r.Run 60_000L
+    checkEq "freq relocked" 60u (cagf ())
+    h.W32(0xA008, 200u <<< 23)                                 // above RP0: clamped
+    r.Run 60_000L
+    checkEq "freq clamp rp0" 93u (cagf ())
+    // RC6 (HW timers, 10 x 1.28 us): CAGF reads 0 while the GT sleeps.
+    h.W32(0xA0AC, 10u)
+    h.W32(0xA090, (1u <<< 31) ||| (1u <<< 18))
+    r.Run 1_000_000L
+    checkEq "freq rc6 core status" 3u (h.R32 0x138060 &&& 7u)
+    checkEq "freq cagf 0 in rc6" 0u (h.R32 0x1381B4)
+    h.W32(0xA090, 0u)
+    r.Run 1_000L
+    checkEq "freq cagf after rc6" 93u (cagf ())
+    // SLPC: override params from the shared data at reset, then PARAMETER_SET.
+    let g = h.Model.State
+    (Guc.state g).Running <- true
+    let sp = 40
+    for i in 0 .. 1023 do r.Put sp i 0u
+    r.Put sp 48 (1u <<< 6)                                     // override bit: GLOBAL_MIN
+    r.Put sp (56 + 6) 600u                                     // min 600 MHz
+    let ga = r.Ga sp
+    let slpc ev (args: uint32[]) = Freq.onSlpc g ev (Array.append [| (uint32 ev <<< 8) ||| uint32 args.Length |] args)
+    slpc 0 [| ga; 0u |]
+    checkEq "slpc reset applies override min" (36u <<< 23) (h.R32 0xA008)
+    slpc 6 [| 6u; 300u |]                                      // min 300: floor is RPe (400)
+    checkEq "slpc floor rpe" (24u <<< 23) (h.R32 0xA008)
+    slpc 6 [| 28u; 1u |]                                       // ignore efficient frequency
+    checkEq "slpc floor min" (18u <<< 23) (h.R32 0xA008)
+    slpc 5 [| ga; 0u |]
+    let fw = r.Get sp 33
+    checkEq "slpc query max" 93u (fw &&& 0xFFu)
+    checkEq "slpc query min" 18u ((fw >>> 8) &&& 0xFFu)
+    checkEq "slpc query gtperf" 1u (r.Get sp 32)
+    slpc 6 [| 7u; 300u |]
+    slpc 6 [| 6u; 1000u |]                                     // waitboost: min above max wins
+    checkEq "slpc min above max" (60u <<< 23) (h.R32 0xA008)
+    slpc 6 [| 6u; 300u |]
+    slpc 6 [| 7u; 300u |]
+    checkEq "slpc min=max" (18u <<< 23) (h.R32 0xA008)
+    h.W32(0xA008, 90u <<< 23)                                  // host writes are ignored under SLPC
+    r.Run 60_000L
+    checkEq "slpc owns request" 18u (cagf ())
+    slpc 6 [| 21u; 1u |]                                       // GUCRC_NO_RC6
+    checkEq "slpc gucrc override" 1 g.Pm.Gt.GucRcOverride
+
 [<EntryPoint>]
 let main _ =
     testOptions ()
@@ -2075,6 +2155,7 @@ let main _ =
     testCompute ()
     testFaultRegs ()
     testCsDesync ()
+    testGucMmio ()
     testDumpSeed ()
     testLint ()
     testFrameDump ()
@@ -2091,6 +2172,7 @@ let main _ =
     testTc ()
     testTcHotplug ()
     testDpt ()
+    testGtFreq ()
     testEventsSnapshot ()
     testPlatformHooks ()
     printfn "%d passed, %d failed" passes failures

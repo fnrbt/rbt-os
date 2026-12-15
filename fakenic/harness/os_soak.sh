@@ -19,6 +19,9 @@ Q=${QEMU:-$(cd "$ROOT" && tools/build/b path qemu 2>/dev/null | tail -1)}
 [[ -x "$Q" ]] || Q=$ROOT/.cache/b/builds/qemu/current/prefix/bin/qemu-system-x86_64
 SO=${MODEL_SO:-$(cd "$ROOT" && B_NATIVE=${B_NATIVE:-source} tools/build/b path native:fakenic/Native 2>/dev/null | tail -1)}
 IRQ=(); [[ -n ${IRQMAX:-} ]] && IRQ=(-fw_cfg "name=opt/fsc/igc_irq,string=$IRQMAX")
+# FAULT=1: the driver drops one interrupt unmask (watchdog self-test: expect
+# "[I226] warn: lost interrupt" and TEST FAIL)
+[[ -n ${FAULT:-} ]] && IRQ+=(-fw_cfg "name=opt/fsc/igc_fault,string=$FAULT")
 ARGS=--hw-lint; [[ ${MSIX:-1} == 0 ]] && ARGS="--hw-lint --no-msix"
 PORT=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
 python3 -I "$ROOT/fakenic/harness/bulk_peer.py" "$PORT" "$W/bulk_peer.log" & PEER=$!

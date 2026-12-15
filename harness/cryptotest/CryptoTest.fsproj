@@ -15,6 +15,7 @@
     <Compile Include="../../CryptoHash.fs" />
     <Compile Include="../../CryptoAes.fs" />
     <Compile Include="../../CryptoChacha.fs" />
+    <Compile Include="../../CryptoEc.fs" />
     <Compile Include="../../Crypto.fs" />
     <Compile Include="Native.fs" />
     <Compile Include="Ref.fs" />
@@ -22,6 +23,8 @@
     <Compile Include="Tests.fs" />
     <Compile Include="TestsAes.fs" />
     <Compile Include="TestsChacha.fs" />
+    <Compile Include="TestsEc.fs" />
+    <Compile Include="TestsTiming.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
   <ItemGroup>

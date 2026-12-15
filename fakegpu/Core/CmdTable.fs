@@ -200,7 +200,7 @@ let cmd3d : struct (uint32 * uint32 * uint32 * int * int * string)[] =
         struct (0xffff0000u, 0x78630000u, 0xffu, 2, 1, "3DSTATE_SO_BUFFER_INDEX_3")
         struct (0xffff0000u, 0x786c0000u, 0xffu, 2, 1, "3DSTATE_PRIMITIVE_REPLICATION")
         struct (0xffff0000u, 0x786d0000u, 0xffu, 2, 1, "3DSTATE_CONSTANT_ALL")
-        struct (0xffff0000u, 0x78710000u, 0x0u, 2, 1, "3DSTATE_DEPTH_BOUNDS")
+        struct (0xffff0000u, 0x78710000u, 0xffu, 2, 1, "3DSTATE_DEPTH_BOUNDS")
         struct (0xffff0000u, 0x79000000u, 0xffu, 2, 1, "3DSTATE_DRAWING_RECTANGLE")
         struct (0xffff0000u, 0x79020000u, 0xffu, 2, 1, "3DSTATE_SAMPLER_PALETTE_LOAD0")
         struct (0xffff0000u, 0x79040000u, 0xffu, 2, 1, "3DSTATE_CHROMA_KEY")

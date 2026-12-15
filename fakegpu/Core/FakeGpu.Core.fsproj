@@ -39,11 +39,16 @@
     <Compile Include="Ppgtt.fs" />
     <Compile Include="Blt.fs" />
     <Compile Include="Compute.fs" />
+    <Compile Include="RenderFormatTable.fs" />
+    <Compile Include="RenderSurf.fs" />
+    <Compile Include="RenderSampler.fs" />
+    <Compile Include="Render.fs" />
     <Compile Include="Cs.fs" />
     <Compile Include="Execlists.fs" />
     <Compile Include="Guc.fs" />
     <Compile Include="Gt.fs" />
     <Compile Include="Rc6.fs" />
+    <Compile Include="Freq.fs" />
     <Compile Include="PowerMgmt.fs" />
     <Compile Include="Engine.fs" />
     <Compile Include="Link.fs" />

@@ -1,4 +1,4 @@
-# GEM blit tests sized from the 4 GiB GTT: need a 6 GiB guest (MEMORY=6144).
-gem_linear_blits@basic
-gem_tiled_blits@basic
-gem_linear_blits@normal
+# GEM blit tests whose working set is sized from the 4 GiB GTT: they need a 6 GiB guest.
+gem_linear_blits@basic mem=6144
+gem_tiled_blits@basic mem=6144
+gem_linear_blits@normal mem=6144

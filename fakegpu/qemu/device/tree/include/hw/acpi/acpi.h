@@ -193,6 +193,14 @@ void acpi_send_gpe_event(ACPIREGS *ar, qemu_irq irq,
 
 void acpi_update_sci(ACPIREGS *acpi_regs, qemu_irq irq);
 
+/*
+ * fsc: the RTC alarm fired with AIE set.  Real ICH/PIIX PM sets
+ * PM1_STS.RTC_STS whenever the RTC asserts its alarm, in S0 too (an SCI if
+ * PM1_EN.RTC_EN), which Linux uses as the s2idle RTC wake source.  Upstream
+ * QEMU only does it via the S3 wakeup path (qemu_system_wakeup_request).
+ */
+void acpi_rtc_alarm(void);
+
 /* acpi.c */
 extern char unsigned *acpi_tables;
 extern size_t acpi_tables_len;

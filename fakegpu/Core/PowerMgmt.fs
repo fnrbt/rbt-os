@@ -226,6 +226,7 @@ let private dcStateWrite (g: Gpu) (old: uint32) (v: uint32) =
 /// PG1+ access.
 let access (g: Gpu) (reg: int) =
     Rc6.access g reg
+    Freq.update g
     update g
     let p = g.Pm
     if (p.Dc = 5 || p.Dc = 6) && not (pg0 reg) then
@@ -302,6 +303,7 @@ let write (g: Gpu) (reg: int) (old: uint32) (v: uint32) : bool =
     Rc6.beforeWrite g reg
     if reg = Dmc.DC_STATE_EN then dcStateWrite g old v; true
     elif reg = I915_PCU_MAILBOX && pcode g v then true
+    elif Freq.write g reg v then true
     elif Fbc.write g reg then true
     elif Dmc.write g reg old v then true
     elif Psr.write g reg old v then (update g; true)
@@ -313,6 +315,9 @@ let read (g: Gpu) (reg: int) : uint32 option =
     | Some v -> Some v
     | None ->
     match Rc6.read g reg with
+    | Some v -> Some v
+    | None ->
+    match Freq.read g reg with
     | Some v -> Some v
     | None -> Psr.read g reg
 

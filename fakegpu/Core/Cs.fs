@@ -195,6 +195,7 @@ type Eng(def: EngineDef, idx: int) =
     member val GucOwned = false with get, set
     /// GPGPU front-end state (render engine).
     member val Compute = Compute.CsState()
+    member val Render = Render.RState()
     member this.Reg(off: int) = def.Base + off
     member this.Idle = not this.Active
 
@@ -484,8 +485,14 @@ let run (g: Gpu) (mem: GtMem) (e: Eng) (deadline: int64) (pending: unit -> bool)
                 match CmdTable.specLength.TryGetValue name3d with
                 | true, struct (lmask, bias, specLen, variable) ->
                     let hdrLen = int (dw0 &&& lmask) + bias
-                    if (not variable && hdrLen <> specLen) || hdrLen < specLen then
-                        let rel = if variable then ">= " else ""
+                    let rel = if variable then ">= " else ""
+                    if hdrLen < specLen && (dw0 >>> 24) &&& 7u = 0u then
+                        // 3DSTATE_* (3D opcode 0) shorter than the gen12 layout:
+                        // the CS parses by DWord Length and real ADL accepts the
+                        // older short forms (IGT rendercopy emits the 5-dword gfx9
+                        // 3DSTATE_STENCIL_BUFFER on gen12 and passes CI). Note only.
+                        log g e ($"cs_short_state: {name3d} DWord Length gives {hdrLen} dwords, spec {rel}{specLen}")
+                    elif (not variable && hdrLen <> specLen) || hdrLen < specLen then
                         desync "cs_bad_length" dw0
                             ($"{name3d} DWord Length gives {hdrLen} dwords, spec {rel}{specLen}")
                     elif hdrLen <> len then
@@ -774,7 +781,10 @@ let run (g: Gpu) (mem: GtMem) (e: Eng) (deadline: int64) (pending: unit -> bool)
                             else
                                 let dim (i: int) = g.U32(0x2500 + 4 * i)
                                 compute (Compute.walker e.Compute mem e.Space c len dim (fun m -> log g e m))
-                        | "3DPRIMITIVE" | "3DPRIMITIVE_EXTENDED" | "MEDIA_OBJECT" | "MEDIA_OBJECT_PRT"
+                        | n when n.StartsWith "3DSTATE_" || n = "3DPRIMITIVE" || n = "3DPRIMITIVE_EXTENDED"
+                                 || n = "PIPELINE_SELECT" || n = "STATE_SIP" ->
+                            compute (Render.exec g e.Render e.Compute mem e.Space name3d c len readReg (predResult ()) (fun m -> log g e m))
+                        | "MEDIA_OBJECT" | "MEDIA_OBJECT_PRT"
                         | "MEDIA_OBJECT_WALKER" | "MEDIA_OBJECT_GRPID" ->
                             unsupported dw0 name3d; Halt
                         | n when n.StartsWith "MF" || n.StartsWith "HCP_" || n.StartsWith "HUC_" || n.StartsWith "AVP_"

@@ -11,6 +11,7 @@ os/ipc.fs
 os/proc.fs
 # GPU BO + fence layer (track J3): device-agnostic, before every GPU driver
 os/gpu_bo.fs
+os/crypto.fs
 os/acpi_client.fs
 os/input.fs
 os/gpu_drv.fs

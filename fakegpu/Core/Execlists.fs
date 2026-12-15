@@ -315,7 +315,12 @@ let reset (g: Gpu) (mask: uint32) =
             e.Frames.Clear()
             e.WaQueue.Clear()
             e.Waiting <- false
-            e.Saved.Clear()
+            // e.Saved stands in for the batch state (BB_ADDR / BB_STATE) held in
+            // each context's own image: an engine reset does not touch other
+            // contexts' images, so a preempted (innocent) context resubmitted
+            // after the reset resumes inside its batch.  A context i915 rewinds
+            // (the guilty one) comes back with a different RING_HEAD and drops
+            // its entry in restore.
             e.Ports <- [| 0UL; 0UL |]
             e.PortIdx <- 0
             e.SetPred <- 0u

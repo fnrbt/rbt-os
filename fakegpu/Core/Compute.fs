@@ -124,7 +124,10 @@ let walker (st: CsState) (mem: GtMem) (space: Space) (c: uint32[]) (len: int)
     es.BindingTablePoolEnabled <- st.BindingTablePoolEnabled
     es.KernelStartOffset <- ((uint64 (d 1 &&& 0xFFFFu) <<< 32) ||| uint64 (d 0)) &&& ~~~0x3FUL
     es.SamplerStatePointer <- d 3 &&& ~~~0x1Fu
-    es.BindingTablePointer <- d 4 &&& 0xFFE0u
+    // Gfx11-12.0 with the binding table pool enabled: the field (20:5) holds
+    // the pool offset >> 3 (Mesa IRIS_BT_OFFSET_SHIFT / blorp); else SSB offset.
+    es.BindingTablePointer <-
+        if st.BindingTablePoolEnabled then (d 4 &&& 0x1FFFE0u) <<< 3 else d 4 &&& 0xFFE0u
     es.ConstantUrbEntryReadLength <- int (d 5 >>> 16)
     es.NumberOfThreadsInGpgpuThreadGroup <- int (d 6 &&& 0x3FFu)
     es.SharedLocalMemorySize <- SLM_BYTES ((d 6 >>> 16) &&& 0x1Fu)

@@ -35,6 +35,7 @@
     <Compile Include="CryptoHash.fs" />
     <Compile Include="CryptoAes.fs" />
     <Compile Include="CryptoChacha.fs" />
+    <Compile Include="CryptoEc.fs" />
     <Compile Include="Crypto.fs" />
     <Compile Include="ObjectLayout.fs" />
     <Compile Include="RtContext.fs" />

@@ -456,7 +456,8 @@ let private hwconfig =
 let private processMmio (g: Gpu) (gs: GucState) =
     let r i = g.U32(GEN11_SOFT_SCRATCH0 + 4 * i)
     let dw0 = r 0
-    if gs.Running && dw0 >>> 31 = 0u && (dw0 >>> 28) &&& 7u = TYPE_REQUEST then
+    // dw0 = 0: nothing was written to SOFT_SCRATCH0 (the doorbell is for the CT).
+    if gs.Running && dw0 <> 0u && dw0 >>> 31 = 0u && (dw0 >>> 28) &&& 7u = TYPE_REQUEST then
         let action = dw0 &&& 0xFFFFu
         let resp =
             if action = A_SELF_CFG then
@@ -482,8 +483,12 @@ let private processMmio (g: Gpu) (gs: GucState) =
                     hwconfig |> Array.iteri (fun i v -> mem.Write32(Ggtt, addr + uint64 (4 * i), v))
                     success bytes
             else
-                Lint.report g "guc_unknown_action" (int action) ($"GuC MMIO action 0x{action:x4} not modelled")
-                failure 0u 0x30u
+                // Any other action is the same request the CT channel carries
+                // (i915 uses MMIO once the CT is down, e.g. CLIENT_SOFT_RESET
+                // on suspend): payload = SOFT_SCRATCH 1..3.
+                match handle g gs action [| r 1; r 2; r 3 |] with
+                | Ok data0 -> success data0
+                | Error e -> failure 0u e
         g.Put(GEN11_SOFT_SCRATCH0, resp)
 
 // ------------------------------------------------------- reset / boot ----

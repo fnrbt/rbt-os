@@ -103,6 +103,16 @@ let pciCaps (m: nativeint) (c: nativeint) : int =
         Marshal.WriteByte(c, 18, 1uy)               // INTA#
         1)
 
+/// Optional ABI-1 addition (track Q's package C-state MSRs): the deepest
+/// package C-state the GPU allows now: 0, 8 (display DC5) or 10 (DC6/DC9/D3).
+/// Called from vCPU-synchronous points under the BQL.
+[<UnmanagedCallersOnly(EntryPoint = "fakegpu_pkg_cstate_limit")>]
+let pkgCstateLimit (m: nativeint) : int =
+    withHost "fakegpu_pkg_cstate_limit" m 0 (fun h ->
+        match h.Model with
+        | :? FakeGpu.IntelGpuModel as im -> im.PkgCstateLimit()
+        | _ -> 0)
+
 [<UnmanagedCallersOnly(EntryPoint = "fakegpu_config_read")>]
 let configRead (m: nativeint) (off: uint32) (len: uint32) (value: nativeint) : int =
     withHost "fakegpu_config_read" m 0 (fun h ->

@@ -17,6 +17,15 @@ Replay inside the same harness command (outputs land where the harness looks):
   machine and -device list; FSC_RR_PICK=<rr dir name> to choose).  Paths of
   the old run dir in the recorded command line are mapped to the new one.
 
+Retention (disk): replay.bin is ~10-1000 MB per run.  Every record start
+(and `fsc-rr gc`, which b slim can call) collects the global index
+(~/.cache/fsc-rr/index): a recording whose run has a PASS verdict
+(summary.txt CHECK: PASS, or result.txt with every rc=0 and no fail=, in the
+run dir or up to 3 parents) is deleted; finished ones are compressed
+(replay.bin.zst; replay decompresses); only the newest FSC_RR_KEEP (3)
+non-passing recordings and at most FSC_RR_MAX_GB (8) are kept.  Under
+FSC_RR_MIN_FREE_GB (15) free, QEMU runs without recording.
+
 Standalone replay:
     fsc-rr replay <run dir | rr dir> [--gdb[=PORT]] [--out DIR] [--no-check]
   Outputs go to <rr dir>/replay-<stamp>/ (qemu.log = stdout+stderr).  --gdb
@@ -222,10 +231,113 @@ def device_sig(pairs):
     return sorted(sig)
 
 
+# ---------------------------------------------------------------- retention
+RR_HOME = os.environ.get("FSC_RR_HOME", os.path.expanduser("~/.cache/fsc-rr"))
+INDEX = os.path.join(RR_HOME, "index")
+
+
+def verdict(rundir):
+    """'pass' | 'fail' | None, by b slim's rules, nearest verdict upwards"""
+    d = rundir
+    for _ in range(4):
+        sm = os.path.join(d, "summary.txt")
+        if os.path.isfile(sm):
+            t = open(sm, errors="replace").read()
+            if "CHECK:" in t:
+                return "pass" if "CHECK: PASS" in t else "fail"
+        rs = os.path.join(d, "result.txt")
+        if os.path.isfile(rs):
+            t = open(rs, errors="replace").read()
+            rcs = re.findall(r"\brc=(-?\d+)", t)
+            if re.search(r"^fail=|\bfail=", t, re.M) or any(r != "0" for r in rcs):
+                return "fail"
+            if rcs:
+                return "pass"
+        d = os.path.dirname(d)
+    return None
+
+
+def alive(man, rr):
+    try:
+        with open("/proc/%d/cmdline" % man["pid"], "rb") as f:
+            return rr.encode() in f.read()
+    except (OSError, KeyError):
+        return False
+
+
+def du(path):
+    n = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                n += os.lstat(os.path.join(root, f)).st_blocks * 512
+            except OSError:
+                pass
+    return n
+
+
+def gc(quiet=False):
+    os.makedirs(INDEX, exist_ok=True)
+    keep_n = int(os.environ.get("FSC_RR_KEEP", "3"))
+    max_b = float(os.environ.get("FSC_RR_MAX_GB", "8")) * (1 << 30)
+    kept = []
+    for e in sorted(os.listdir(INDEX)):
+        ep = os.path.join(INDEX, e)
+        try:
+            rr = open(ep).read().strip()
+            man = json.load(open(os.path.join(rr, "manifest.json")))
+        except (OSError, ValueError):
+            os.unlink(ep)
+            continue
+        if alive(man, rr):
+            continue
+        v = verdict(man["rundir"])
+        if v == "pass":
+            shutil.rmtree(rr, ignore_errors=True)
+            os.unlink(ep)
+            if not quiet:
+                log("gc: %s passed; recording deleted" % rr)
+            continue
+        rb = os.path.join(rr, "replay.bin")
+        if os.path.isfile(rb):
+            subprocess.run(["nice", "zstd", "-q", "-T2", "-3", "--rm", "-f", rb],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # unknown verdict while young: the harness may still be judging it
+        young = v is None and time.time() - man.get("start", 0) < 1800
+        kept.append((man.get("start", 0), rr, ep, young))
+    kept.sort(reverse=True)
+    total, n = 0, 0
+    for start, rr, ep, young in kept:
+        size = du(rr)
+        n += 0 if young else 1
+        if (n > keep_n and not young) or total + size > max_b:
+            shutil.rmtree(rr, ignore_errors=True)
+            os.unlink(ep)
+            if not quiet:
+                log("gc: %s beyond the keep limit; deleted" % rr)
+            continue
+        total += size
+
+
+def register(rr):
+    os.makedirs(INDEX, exist_ok=True)
+    with open(os.path.join(INDEX, os.path.basename(rr)), "w") as f:
+        f.write(rr + "\n")
+
+
 # ------------------------------------------------------------------- record
 def record(exe, args):
     pairs = split_args(args)
     if is_help(pairs):
+        os.execv(exe, [exe] + args)
+    try:
+        gc(quiet=True)
+    except Exception as ex:  # never block a run on housekeeping
+        log("gc failed: %s" % ex)
+    st = os.statvfs(os.environ.get("FSC_RR_DIR") or os.getcwd())
+    free_gb = st.f_bavail * st.f_frsize / (1 << 30)
+    if free_gb < float(os.environ.get("FSC_RR_MIN_FREE_GB", "15")):
+        log("only %.1f GB free: running WITHOUT record/replay" % free_gb)
         os.execv(exe, [exe] + args)
     rundir, stdout_log = rundir_guess()
     rundir = os.path.realpath(rundir)
@@ -360,6 +472,7 @@ def record(exe, args):
     man = {
         "version": 1, "exe": exe, "args": args, "rr_args": final,
         "rundir": rundir, "stdout": stdout_log, "cwd": os.getcwd(),
+        "out1": fd_file(1), "out2": fd_file(2),
         "pid": os.getpid(), "start": time.time(), "setup_s": round(time.time() - t0, 3),
         "sig": device_sig(pairs), "inputs": inputs, "drives": drives, "notes": notes,
         "env": {k: v for k, v in os.environ.items()
@@ -369,6 +482,7 @@ def record(exe, args):
         json.dump(man, f, indent=1)
     with open(os.path.join(rr, "cmdline.txt"), "w") as f:
         f.write(" ".join(subprocess.list2cmdline([x]) for x in [exe] + final) + "\n")
+    register(rr)
     os.environ["FSC_RR_ACTIVE"] = "record"
     os.execv(exe, [exe] + final)
 
@@ -420,6 +534,10 @@ def build_replay_args(rr, man, outdir, gdb=None):
     drives from fresh copies, outputs (old run dir) -> outdir"""
     work = os.path.join(outdir, "rr-work")
     os.makedirs(work, exist_ok=True)
+    rrfile = os.path.join(rr, "replay.bin")
+    if not os.path.isfile(rrfile) and os.path.isfile(rrfile + ".zst"):
+        rrfile = os.path.join(work, "replay.bin")
+        subprocess.run(["zstd", "-q", "-d", "-f", "-o", rrfile, os.path.join(rr, "replay.bin.zst")], check=True)
     sub = {}
     for p, info in man["inputs"].items():
         if info.get("saved"):
@@ -469,7 +587,7 @@ def build_replay_args(rr, man, outdir, gdb=None):
             t = t.replace(old, outdir.rstrip("/") + "/")
         for n, p in enumerate(keys):
             t = t.replace("\0IN%d\0" % n, sub[p])
-        t = t.replace("\0RRFILE\0", os.path.join(rr, "replay.bin"))
+        t = t.replace("\0RRFILE\0", rrfile)
         res.append(t)
     # sockets outside the run dir, server waits, gdb
     final = []
@@ -538,7 +656,7 @@ def replay_standalone(argv):
         sys.exit(__doc__)
     rr = find_rr(target)
     man = json.load(open(os.path.join(rr, "manifest.json")))
-    if not os.path.isfile(os.path.join(rr, "replay.bin")):
+    if not any(os.path.isfile(os.path.join(rr, f)) for f in ("replay.bin", "replay.bin.zst")):
         sys.exit("fsc-rr: %s has no replay.bin" % rr)
     outdir = os.path.realpath(out or os.path.join(rr, "replay-" + time.strftime("%Y%m%d-%H%M%S")))
     os.makedirs(outdir, exist_ok=True)
@@ -549,23 +667,45 @@ def replay_standalone(argv):
     env = dict(os.environ, FSC_RR_ACTIVE="replay")
     env.pop("RR", None)
     env.pop("FSC_RR", None)
-    logp = os.path.join(outdir, "qemu.log")
+    # QEMU's stdout and stderr go where they went in the recording: one file
+    # named like the recorded one, or two when the run split them (e.g.
+    # serial on stdout to qemu.log, QEMU/model messages on stderr to
+    # backend.log; a pipe is recorded as None and goes to stdout.log).
+    if "out1" in man:
+        o1, o2 = man["out1"], man["out2"]
+    else:
+        o1 = o2 = man.get("stdout")
+    n1 = os.path.basename(o1) if o1 else "stdout.log"
+    n2 = os.path.basename(o2) if o2 else "stderr.log"
+    if o1 == o2:
+        n2 = n1
+    pairs = [(o, os.path.join(outdir, n)) for o, n in ((o1, n1), (o2, n2)) if o]
+    if o1 == o2:
+        pairs = pairs[:1]
+    logp = os.path.join(outdir, n2)
     log("replaying %s -> %s%s" % (rr, outdir, " (gdbstub tcp::%d, stopped)" % gdb if gdb else ""))
     t0 = time.time()
-    with open(logp, "wb") as lf:
-        rc = subprocess.call([exe] + args, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT,
+    with open(os.path.join(outdir, n1), "wb") as f1, \
+            (open(os.path.join(outdir, n2), "wb") if n2 != n1 else open(os.devnull, "wb")) as f2:
+        rc = subprocess.call([exe] + args, stdin=subprocess.DEVNULL, stdout=f1,
+                             stderr=f2 if n2 != n1 else subprocess.STDOUT,
                              cwd=man.get("cwd") if os.path.isdir(man.get("cwd", "")) else outdir, env=env)
     log("replay rc=%d in %.1fs, log %s" % (rc, time.time() - t0, logp))
+    shutil.rmtree(os.path.join(outdir, "rr-work"), ignore_errors=True)
     result = None
-    if check and man.get("stdout"):
-        result = compare(man["stdout"], logp)
-        log("guest output vs recording: " + result)
+    if check:
+        for rec, repf in pairs:
+            r = compare(rec, repf)
+            log("%s vs recording: %s" % (os.path.basename(repf), r))
+            if result is None or (result.startswith("IDENTICAL") and not r.startswith("IDENTICAL")):
+                result = r
+    skip = {n1, n2}
     if check and result and result.startswith("IDENTICAL"):
         # per-instance model logs etc. written under the old run dir
         for name in sorted(os.listdir(outdir)):
             rec = os.path.join(man["rundir"], name)
             rep = os.path.join(outdir, name)
-            if name in ("qemu.log", "cmdline.txt", "result.txt") or not os.path.isfile(rep) \
+            if name in skip or name in ("cmdline.txt", "result.txt") or not os.path.isfile(rep) \
                     or not os.path.isfile(rec) or not name.endswith((".log", ".txt")):
                 continue
             r = compare(rec, rep)
@@ -600,6 +740,9 @@ def replay_in_harness(exe, args):
 
 
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "gc":
+        gc()
+        sys.exit(0)
     if len(sys.argv) >= 2 and sys.argv[1] == "replay":
         sys.exit(replay_standalone(sys.argv[2:]))
     if len(sys.argv) < 2 or not sys.argv[1].startswith("/"):

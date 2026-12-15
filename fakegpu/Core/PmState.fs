@@ -58,6 +58,36 @@ type GtRcState() =
         this.AckHidden.Clear()
         this.AckDueNs <- 0L
         this.Exits <- 0
+        this.GucRcOverride <- -1
+    /// SLPC_PARAM_PWRGATE_RC_MODE override set through SLPC (Freq.fs): -1 none,
+    /// 0 HW, 1 GUCRC_NO_RC6, 2 static timeout, 3 dynamic hysteresis.
+    member val GucRcOverride = -1 with get, set
+
+/// GT frequency (RPS / SLPC, Freq.fs).  Frequencies in hardware units of
+/// 50/3 MHz (i915 "hw units" on gen9+).
+type GtFreqState() =
+    /// Last frequency request (GEN6_RPNSWREQ ratio, by i915 or by GuC SLPC).
+    member val Req = 0 with get, set
+    /// The request before Req, still in effect until the PLL relocks.
+    member val Prev = 0 with get, set
+    member val ReqAtNs = 0L with get, set
+    /// GuC SLPC: running (after SLPC_EVENT_RESET), shared data GGTT address,
+    /// parameters (override params at reset, PARAMETER_SET / UNSET after).
+    member val Slpc = false with get, set
+    member val SlpcData = 0UL with get, set
+    member val Params = Dictionary<int, uint32>()
+    /// Last time an engine was seen running a context (SLPC busyness).
+    member val LastBusyNs = System.Int64.MinValue with get, set
+    member val LogCount = 0 with get, set
+    member this.Reset() =
+        this.Req <- 0
+        this.Prev <- 0
+        this.ReqAtNs <- 0L
+        this.Slpc <- false
+        this.SlpcData <- 0UL
+        this.Params.Clear()
+        this.LastBusyNs <- System.Int64.MinValue
+        this.LogCount <- 0
 
 type PmState() =
     /// Current hardware DC state: 0 (DC0..3), 5, 6, 9.
@@ -85,6 +115,7 @@ type PmState() =
     /// Lint keys already reported by the PSR/DC model.
     member val Reported = HashSet<string>()
     member val Gt = GtRcState()
+    member val Freq = GtFreqState()
     /// PCI power state D3hot (PMCSR PowerState = 3).
     member val D3 = false with get, set
     member this.Reset() =
@@ -101,6 +132,7 @@ type PmState() =
         this.WellState <- 0u
         this.Reported.Clear()
         this.Gt.Reset()
+        this.Freq.Reset()
         this.D3 <- false
 
 /// VBT contents for the panel self-refresh feature (BDB block 9 and the

@@ -1,4 +1,5 @@
 # G3: i915 fast-feedback (BAT) GEM subset + G3 allowlist (ADL-S execlists / ADL-P GuC).
+# Tags: allow_hang = the test injects GPU hangs (verdict gpu_hang advisory in its window).
 gem_basic@bad-close
 gem_basic@create-close
 gem_basic@create-fd-close
@@ -23,7 +24,7 @@ gem_blits@basic
 gem_flink_basic@basic
 gem_flink_basic@double-flink
 gem_flink_basic@flink-lifetime
-gem_linear_blits@basic
+# moved to igt_bigmem.txt (working set sized from the 4 GiB GTT; needs a 6 GiB guest): gem_linear_blits@basic
 gem_mmap@basic
 gem_mmap_gtt@basic
 gem_mmap_offset@basic-uaf
@@ -32,7 +33,7 @@ gem_render_tiled_blits@basic
 gem_ringfill@basic-all
 gem_sync@basic-all
 gem_sync@basic-each
-gem_tiled_blits@basic
+# moved to igt_bigmem.txt (working set sized from the 4 GiB GTT; needs a 6 GiB guest): gem_tiled_blits@basic
 gem_tiled_fence_blits@basic
 gem_tiled_pread_basic
 gem_wait@busy
@@ -41,8 +42,8 @@ gem_softpin@allocator-basic
 gem_softpin@allocator-basic-reserve
 gem_reset_stats@params
 # N/A on ADL: gem_reset_stats@reset-stats-render (legacy hang spinner uses relocations; i915 returns -EINVAL for relocs on GRAPHICS_VER>=12 except TGL)
-gem_exec_capture@capture-recoverable
+# N/A on Gen12: gem_exec_capture@capture-recoverable (needs_recoverable_ctx: legacy-only)
 gem_exec_whisper@basic-normal
-i915_hangman@error-state-basic
-i915_hangman@detector
-i915_hangman@engine-engine-hang
+i915_hangman@error-state-basic allow_hang
+i915_hangman@detector allow_hang
+i915_hangman@engine-engine-hang allow_hang

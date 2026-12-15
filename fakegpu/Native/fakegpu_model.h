@@ -36,6 +36,11 @@ int      fakegpu_passed(void *m);
  * *base / *size when the model has one, 0 otherwise.  The host reserves it in
  * the firmware memory map (E820_RESERVED), as real firmware does. */
 int      fakegpu_stolen_range(void *m, uint64_t *base, uint64_t *size);
+/* Optional export (ABI 1 addition, resolved with dlsym; absent = 0): the
+ * deepest package C-state the GPU lets the SoC enter right now: 0 = none
+ * (display active), 8 = PC8 (display in DC5), 10 = PC10 (DC6, DC9 or the
+ * device in D3hot).  Call under the device lock from vCPU-synchronous points. */
+int      fakegpu_pkg_cstate_limit(void *m);
 /* Optional exports (ABI 1 additions, resolved with dlsym; may be absent).
  * GMADR aperture: offset X of BAR ap_bar is GGTT address X, translated by the
  * 8-byte PTE at offset pte_off + (X >> 12) * 8 of BAR pte_bar; the guest

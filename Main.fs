@@ -1302,6 +1302,42 @@ let cryptoPoly1305 (tag: int) (key: int) (msg: int) (len: int) : int = 0
 let cryptoChacha20Poly1305Encrypt (key: int) (nonce: int) (aad: int) (aadLen: int) (inp: int) (out: int) (len: int) (tag: int) : int = 0
 [<CompilerIntrinsic("crypto_chacha20_poly1305_decrypt")>]
 let cryptoChacha20Poly1305Decrypt (key: int) (nonce: int) (aad: int) (aadLen: int) (inp: int) (out: int) (len: int) (tag: int) : int = 0
+// Public key (CryptoEc.fs): P-256 points are 64 bytes x||y big-endian, scalars
+// 32 bytes big-endian; X25519/Ed25519 use the RFC 7748/8032 encodings. Return 1/0.
+[<CompilerIntrinsic("crypto_x25519")>]
+let cryptoX25519 (out: int) (scalar: int) (u: int) : int = 0
+[<CompilerIntrinsic("crypto_x25519_base")>]
+let cryptoX25519Base (out: int) (scalar: int) : int = 0
+[<CompilerIntrinsic("crypto_p256_mul")>]
+let cryptoP256Mul (out: int) (scalar: int) (point: int) : int = 0
+[<CompilerIntrinsic("crypto_p256_base_mul")>]
+let cryptoP256BaseMul (out: int) (scalar: int) : int = 0
+[<CompilerIntrinsic("crypto_p256_add")>]
+let cryptoP256Add (out: int) (p: int) (q: int) : int = 0
+[<CompilerIntrinsic("crypto_p256_neg")>]
+let cryptoP256Neg (out: int) (p: int) : int = 0
+[<CompilerIntrinsic("crypto_p256_y_from_x")>]
+let cryptoP256YFromX (out: int) (x: int) (parity: int) : int = 0
+[<CompilerIntrinsic("crypto_p256_sswu")>]
+let cryptoP256Sswu (out: int) (u: int) : int = 0
+[<CompilerIntrinsic("crypto_p256_reduce")>]
+let cryptoP256Reduce (out: int) (inp: int) (inLen: int) (which: int) : int = 0
+[<CompilerIntrinsic("crypto_p256_scalar_add")>]
+let cryptoP256ScalarAdd (out: int) (a: int) (b: int) : int = 0
+[<CompilerIntrinsic("crypto_p256_scalar_check")>]
+let cryptoP256ScalarCheck (s: int) : int = 0
+[<CompilerIntrinsic("crypto_sae_pwe_hnp")>]
+let cryptoSaePweHnp (out: int) (pw: int) (pwLen: int) (addr1: int) (addr2: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_sae_pt")>]
+let cryptoSaePt (out: int) (ssid: int) (ssidLen: int) (pw: int) (pwLen: int) (pwid: int) (pwidLen: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_sae_pwe_h2e")>]
+let cryptoSaePweH2e (out: int) (pt: int) (addr1: int) (addr2: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_ed25519_pubkey")>]
+let cryptoEd25519Pubkey (pub: int) (sk: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_ed25519_sign")>]
+let cryptoEd25519Sign (sigOut: int) (sk: int) (msg: int) (len: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_ed25519_verify")>]
+let cryptoEd25519Verify (sigIn: int) (pub: int) (msg: int) (len: int) (feat: int) : int = 0
 """
 
 // ============================================================================

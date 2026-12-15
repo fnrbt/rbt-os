@@ -14,12 +14,28 @@
 /// (Main.fs userPrelude); the others are internal helpers. Compiler links only
 /// the routines an image references (plus their callees), so images without
 /// crypto are unchanged.
+///
+/// CONSTANT TIME (reviewed): no branch, loop bound or memory index depends on
+/// secret data. Secret-dependent choices use masks, cmov or cswap: soft AES is
+/// bitsliced (no tables), soft GHASH is shift/mask, Poly1305 uses a masked
+/// final reduction, the Montgomery engine ends in a cmov subtraction,
+/// exponentiation always multiplies and selects, scalar ladders cswap, SAE
+/// hunting-and-pecking always runs 40 iterations and keeps the first hit by
+/// mask, and every MAC/tag/unwrap check goes through crypto_ct_eq or an OR
+/// accumulator. Branches exist only on public values (lengths, algorithm and
+/// feature arguments, round counts, MAC addresses, verification inputs).
+/// harness/cryptotest `timing` is a dudect-style smoke test of this.
+///
+/// XMM: routines clobber xmm registers. Native procs are cooperative, so a
+/// routine is never interrupted by a switch; a preempted ring-3 caller would
+/// need its XMM state saved by the scheduler.
 module Fsc.Asm.Crypto
 
 open Fsc.Asm.CryptoAsm
 open Fsc.Asm.CryptoHash
 open Fsc.Asm.CryptoAes
 open Fsc.Asm.CryptoChacha
+open Fsc.Asm.CryptoEc
 
 // ============================================================================
 // Misc routines
@@ -216,6 +232,44 @@ let routines : (string * int * (Asm -> unit)) list = [
     "crypto_poly1305", 4, poly1305
     "crypto_chacha20_poly1305_encrypt", 8, aeadEntry 0
     "crypto_chacha20_poly1305_decrypt", 8, aeadEntry 1
+    // Montgomery engine + curves
+    "mm_mul", 4, mmMul
+    "mm_add", 4, mmAdd
+    "mm_sub", 4, mmSub
+    "mm_cswap", 4, mmCswap
+    "mm_select", 4, mmSelect
+    "mm_is_zero", 1, mmIsZero
+    "mm_reduce", 3, mmReduce
+    "mm_reduce_wide", 3, mmReduceWide
+    "mm_pow", 5, mmPow
+    "crypto_x25519", 3, x25519
+    "crypto_x25519_base", 2, x25519Base
+    "mm_lt", 2, mmLt
+    "be32", 2, be32
+    "p256_padd", 3, p256Padd
+    "p256_ladder", 3, p256Ladder
+    "p256_load", 2, p256Load
+    "p256_store", 2, p256Store
+    "crypto_p256_mul", 3, p256Mul
+    "crypto_p256_base_mul", 2, p256BaseMul
+    "crypto_p256_add", 3, p256Add
+    "crypto_p256_y_from_x", 3, p256YFromX
+    "crypto_p256_sswu", 2, p256Sswu
+    "crypto_p256_neg", 2, p256Neg
+    "crypto_p256_reduce", 4, p256Reduce
+    "crypto_p256_scalar_add", 3, p256ScalarAdd
+    "crypto_p256_scalar_check", 1, p256ScalarCheck
+    "crypto_sae_pwe_hnp", 6, saePweHnp
+    "crypto_sae_pt", 8, saePt
+    "crypto_sae_pwe_h2e", 5, saePweH2e
+    "ed_padd", 3, edPadd
+    "ed_ladder", 3, edLadder
+    "ed_encode", 2, edEncode
+    "ed_decode", 2, edDecode
+    "ed_scalar_from_hash", 2, edScalarFromHash
+    "crypto_ed25519_pubkey", 3, edPubkey
+    "crypto_ed25519_sign", 5, edSign
+    "crypto_ed25519_verify", 5, edVerify
 ]
 
 /// Public aliases for streaming internals (same code, crypto_ names)

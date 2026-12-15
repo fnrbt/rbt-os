@@ -25,9 +25,17 @@ let main argv =
         "cmac", TestsAes.testCmac
         "kw", TestsAes.testKeyWrap
         "chacha", TestsChacha.testChacha
+        "mm", TestsEc.testMont
+        "x25519", TestsEc.testX25519
+        "p256", TestsEc.testP256
+        "p256sae", TestsEc.testP256Sae
+        "sae", TestsEc.testSae
+        "ed25519", TestsEc.testEd25519
+        "timing", TestsTiming.testTiming
     ]
+    // "timing" is advisory (noise-sensitive on a loaded host): only when named
     for (n, f) in suites do
-        if only.IsEmpty || only.Contains n then
+        if (only.IsEmpty && n <> "timing") || only.Contains n then
             let sw = Diagnostics.Stopwatch.StartNew()
             try f () with e -> record n "exception" "-" false (fun () -> e.ToString())
             eprintfn "suite %s: %.1f s" n sw.Elapsed.TotalSeconds

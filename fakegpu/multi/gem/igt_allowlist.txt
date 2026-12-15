@@ -1,4 +1,5 @@
 # G3 IGT gem allowlist (ADL-S execlists; later ADL-P GuC).  Format: test@subtest per line.
+# Tags: allow_hang = the test injects GPU hangs (verdict gpu_hang advisory in its window).
 gem_exec_basic@basic
 gem_exec_store@basic
 gem_exec_nop@basic-series
@@ -14,8 +15,8 @@ gem_exec_fence@basic-wait
 gem_exec_fence@basic-await
 gem_exec_fence@nb-await
 gem_exec_fence@submit
-gem_exec_fence@busy-hang
-gem_exec_fence@wait-hang
+gem_exec_fence@busy-hang allow_hang
+gem_exec_fence@wait-hang allow_hang
 gem_blits@basic
 gem_exec_parallel@engines
 gem_reset_stats@params
@@ -29,8 +30,8 @@ gem_reset_stats@params-ctx
 gem_exec_capture@many-4K-zero
 gem_exec_whisper@basic-normal
 gem_exec_whisper@basic-queues
-i915_hangman@error-state-basic
-i915_hangman@detector
-i915_hangman@engine-engine-hang
-i915_hangman@engine-engine-error
-i915_hangman@hangcheck-unterminated
+i915_hangman@error-state-basic allow_hang
+i915_hangman@detector allow_hang
+i915_hangman@engine-engine-hang allow_hang
+i915_hangman@engine-engine-error allow_hang
+i915_hangman@hangcheck-unterminated allow_hang

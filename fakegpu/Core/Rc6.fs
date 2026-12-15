@@ -4,8 +4,11 @@
 ///
 ///   * RC6 is enabled by GEN6_RC_CONTROL.RC6_ENABLE together with either the
 ///     hardware idle timers (HW_ENABLE, entry after RC_IDLE_HYSTERSIS of idle
-///     in 1.28 us units) or a software target (GEN6_RC_STATE bits 18:16 >= 4,
-///     i915's park path), entered at once when the GT is idle.
+///     in 1.28 us units), a software target (GEN6_RC_STATE bits 18:16 >= 4,
+///     i915's park path), entered at once when the GT is idle, or GuC
+///     firmware control (H2G SETUP_PC_GUCRC = firmware, intel_guc_rc.c; i915
+///     then sets only RC6_ENABLE): the GuC promotes the idle GT to RC6 after
+///     its own idle timer, unless SLPC's PWRGATE_RC_MODE says GUCRC_NO_RC6.
 ///   * The GT is busy while any forcewake domain is requested (any request
 ///     bit of any FORCEWAKE_* register) or an engine runs a context.
 ///   * In RC6 GEN6_GT_CORE_STATUS reports RC6 (3) and GEN6_GT_GFX_RC6 counts
@@ -28,6 +31,9 @@ let GT_GFX_RC6 = 0x138108
 let RC_CTL_RC6_ENABLE = 1u <<< 18
 let RC_CTL_HW_ENABLE = 1u <<< 31
 let private RC6_EXIT_NS = 30_000L
+/// GuC RC6 promotion timer under firmware control (model choice: the
+/// firmware value is not published; 1 ms of idle).
+let private GUCRC_IDLE_NS = 1_000_000L
 let private RENDER_ACK = 0x0D84
 let private MEDIA_ACKS = [ 0x0D50; 0x0D58; 0x0D70 ]
 
@@ -47,20 +53,30 @@ let private forcewakeHeld (g: Gpu) =
 
 /// An engine (index into Cs.engines: rcs0, bcs0, vcs0, vcs2, vecs0) is
 /// running a context (execlists or GuC-scheduled).
-let private engineBusy (g: Gpu) (pred: int -> bool) =
+let engineBusy (g: Gpu) (pred: int -> bool) =
     (Execlists.state g).Engs |> Array.exists (fun e -> pred e.Idx && not (Execlists.isIdle g e))
 
 let private busy (g: Gpu) = forcewakeHeld g || engineBusy g (fun _ -> true)
 
+let private swTarget (g: Gpu) = (g.U32 RC_STATE >>> 16) &&& 7u >= 4u
+
+/// The GuC firmware owns RC6 (GUCRC firmware control, not overridden to
+/// GUCRC_NO_RC6 through SLPC).
+let private gucRc (g: Gpu) =
+    let gs = Guc.state g
+    gs.Running && gs.GucRcMode = 1 && g.Pm.Gt.GucRcOverride <> 1
+
 let private enabled (g: Gpu) =
     let ctl = g.U32 RC_CONTROL
     ctl &&& RC_CTL_RC6_ENABLE <> 0u
-    && (ctl &&& RC_CTL_HW_ENABLE <> 0u || (g.U32 RC_STATE >>> 16) &&& 7u >= 4u)
+    && (ctl &&& RC_CTL_HW_ENABLE <> 0u || swTarget g || gucRc g)
 
-/// Idle time before entry: the HW idle timer, or none for a SW target.
+/// Idle time before entry: the HW idle timer, none for a SW target, or the
+/// GuC's promotion timer.
 let private hysteresisNs (g: Gpu) =
     if g.U32 RC_CONTROL &&& RC_CTL_HW_ENABLE <> 0u then int64 (g.U32 RC_IDLE_HYSTERSIS) * 1280L
-    else 0L
+    elif swTarget g then 0L
+    else GUCRC_IDLE_NS
 
 /// Bring the RC state up to CurNs (lazy: entry is back-dated to when the
 /// idle and enable conditions plus the hysteresis were met).

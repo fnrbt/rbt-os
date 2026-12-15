@@ -13,23 +13,27 @@ module Igc
 // ref-counted, named by a handle), allocated only through nicBufAlloc.
 // Hardware holds a reference while a descriptor owns the buf.
 //
-// NIC interface (driver-neutral; what the network stack talks to):
-//   nicBufAlloc ()            -> buf handle able to hold one frame, 0 = none
-//   nicFrame h                -> address of the frame bytes (bufAddr + 16)
-//   nicFrameLen / nicSetFrameLen h n   (= bufLen / bufSetLen)
-//   nicFlags / nicSetFlags    -> per-frame flag word (bufAddr + 0):
-//        TX: bit0 = insert IPv4 header checksum, bit1 = insert TCP/UDP checksum
-//            (the stack leaves the pseudo-header sum, incl. length, in the
-//            L4 checksum field, as for every Intel NIC)
-//        RX: bit0 = IP checksum checked, bit1 = L4 checksum checked,
-//            bit2 = IP checksum bad, bit3 = L4 checksum bad
-//   nicTxRing  (stack -> driver): ring of buffers to send.  The buffer's
-//            reference moves to the driver, which releases it when the
-//            descriptor completes (DD), so nobody frees a buffer under DMA.
-//            A stack that keeps the buffer (retransmit) bufRetain's first.
-//   nicRxRing  (driver -> stack): received frames; the stack owns the
-//            reference and bufRelease's it when done.
-//   nicLinkUp / nicLinkMbps / nicMac(i) / nicPresent: link state, read-only.
+// Process model across procs: processes share nothing but rings and buf
+// handles.  The kernel only creates four rings and spawns the driver
+// (igcProc tx rx ctl st) and its client; the driver probes, resets and
+// owns the device and all igc* state.  Client view:
+//   tx  (client -> driver): frame bufs to send.  The reference moves to the
+//       driver, which releases it when the descriptor completes (DD), so
+//       nobody frees a buffer under DMA.  Keep one (retransmit): bufRetain.
+//   rx  (driver -> client): received frame bufs; the client releases them.
+//   ctl (client -> driver): requests, nicCtl* (nicCtlStats).
+//   st  (driver -> client): status bufs (nicSt* layout): nicStAbsent (no
+//       NIC, driver exits), nicStHello (after init: MAC, irq mode),
+//       nicStLink (every link change), nicStStats (reply to nicCtlStats).
+//       Every status buf is a full snapshot; the client releases it.
+// Frame bufs: nicBufAlloc () (0 = none), nicFrame h (bufAddr + 16),
+// nicFrameLen / nicSetFrameLen (= bufLen / bufSetLen), nicFlags /
+// nicSetFlags (bufAddr + 0):
+//   TX: bit0 = insert IPv4 header checksum, bit1 = insert TCP/UDP checksum
+//       (the stack leaves the pseudo-header sum, incl. length, in the L4
+//       checksum field, as for every Intel NIC)
+//   RX: bit0 = IP checksum checked, bit1 = L4 checksum checked,
+//       bit2 = IP checksum bad, bit3 = L4 checksum bad
 // ============================================================================
 
 let nicHeadroom = 16
@@ -45,19 +49,40 @@ let nicSetFrameLen (h: int) (n: int) = bufSetLen h n
 let nicFlags (h: int) = ptrRead32 (bufAddr h)
 let nicSetFlags (h: int) (f: int) = ptrWrite32 (bufAddr h) f
 
-let mutable nicPresent = 0
-let mutable nicLinkUp = 0
-let mutable nicLinkDowns = 0     // link up -> down transitions seen
-let mutable nicLinkMbps = 0
-let mutable nicTxRing = 0
-let mutable nicRxRing = 0
-let nicMacBytes : int[] = Array.zeroCreate 6
-let nicMac (i: int) = nicMacBytes.[i]
+// Status buf layout (driver -> client), 64-bit fields
+let nicStKind = 0
+let nicStMac = 8                 // byte 0 in bits 7:0 .. byte 5 in bits 47:40
+let nicStLinkUp = 16
+let nicStMbps = 24
+let nicStLinkDowns = 32
+let nicStTx = 40
+let nicStRx = 48
+let nicStRxDrops = 56
+let nicStIrqs = 64
+let nicStIrqMode = 72            // 2 MSI-X, 1 MSI, 3 INTx, 0 polling
+let nicStLost = 80               // lost interrupts caught by the watchdog
+let nicStBytes = 88
+let nicStAbsent = 0
+let nicStHello = 1
+let nicStLink = 2
+let nicStStats = 3
+// Control ring entries (client -> driver)
+let nicCtlStats = 1
+let nicMacByte (mac: int) (i: int) = (mac >>> (i * 8)) &&& 0xFF
 
 // ============================================================================
 // Device state
 // ============================================================================
 
+// Driver-private: everything below is touched only by the driver process.
+let mutable igcTxRing = 0
+let mutable igcRxRing = 0
+let mutable igcCtlRing = 0
+let mutable igcStRing = 0
+let mutable igcMac = 0               // 48-bit, nicStMac layout
+let mutable igcLinkUp = 0
+let mutable igcLinkDowns = 0         // link up -> down transitions seen
+let mutable igcLinkMbps = 0
 let mutable igcFound = 0
 let mutable igcBus = 0
 let mutable igcDev = 0
@@ -79,6 +104,11 @@ let mutable igcTxCount = 0
 let mutable igcRxDrops = 0
 let mutable igcTxFull = 0
 let mutable igcIrqs = 0
+let mutable igcLost = 0              // events the hardware never signalled
+let mutable igcWdSeen = 0            // watchdog: work pending at the last quiet tick
+let mutable igcWdIrqs = 0            // igcIrqs at that tick
+let mutable igcFault = 0             // test knob opt/fsc/igc_fault: 1 = drop one unmask
+let mutable igcServices = 0
 
 let igcRingSize = 64
 let igcVecQueue = 0x58
@@ -90,6 +120,24 @@ let igcR (off: int) = ptrRead32 (igcBar + off) &&& igcMask32
 let igcW (off: int) (v: int) = ptrWrite32 (igcBar + off) (v &&& igcMask32)
 let igcFlush () = igcR regStatus |> ignore
 let bit31 = 1 <<< 31
+
+// Snapshot to the client on the status ring (dropped when the ring is full)
+let igcSendStatus (kind: int) =
+    let h = bufAlloc nicStBytes
+    if h > 0 then
+        bufWr64 h nicStKind kind
+        bufWr64 h nicStMac igcMac
+        bufWr64 h nicStLinkUp igcLinkUp
+        bufWr64 h nicStMbps igcLinkMbps
+        bufWr64 h nicStLinkDowns igcLinkDowns
+        bufWr64 h nicStTx igcTxCount
+        bufWr64 h nicStRx igcRxCount
+        bufWr64 h nicStRxDrops igcRxDrops
+        bufWr64 h nicStIrqs igcIrqs
+        bufWr64 h nicStIrqMode igcIrqMode
+        bufWr64 h nicStLost igcLost
+        bufSetLen h nicStBytes
+        if ringTryWriteWake igcStRing h = 0 then bufRelease h
 
 let igcIsId (did: int) =
     if did = 0x125C || did = 0x125B || did = 0x125D || did = 0x125F || did = 0x3102 || did = 0x5503 then 1
@@ -103,7 +151,7 @@ let igcPutBdf () =
 let igcPutMac () =
     let mutable i = 0
     while i < 6 do
-        putx8 nicMacBytes.[i]
+        putx8 (nicMacByte igcMac i)
         if i < 5 then putc 58
         i <- i + 1
 
@@ -278,23 +326,15 @@ let igcReadMac () =
     let ral = igcR (regRal 0)
     let rah = igcR (regRah 0)
     if (rah &&& (1 <<< rahAvBit)) <> 0 && (ral ||| (rah &&& 0xFFFF)) <> 0 then
-        nicMacBytes.[0] <- ral &&& 0xFF
-        nicMacBytes.[1] <- (ral >>> 8) &&& 0xFF
-        nicMacBytes.[2] <- (ral >>> 16) &&& 0xFF
-        nicMacBytes.[3] <- (ral >>> 24) &&& 0xFF
-        nicMacBytes.[4] <- rah &&& 0xFF
-        nicMacBytes.[5] <- (rah >>> 8) &&& 0xFF
+        igcMac <- ral ||| ((rah &&& 0xFFFF) <<< 32)
     else
         // no valid receive address yet: take it from the NVM
-        let mutable w = 0
-        while w < 3 do
-            let v = igcNvmRead w
-            nicMacBytes.[w * 2] <- v &&& 0xFF
-            nicMacBytes.[w * 2 + 1] <- (v >>> 8) &&& 0xFF
-            w <- w + 1
-        let lo = nicMacBytes.[0] ||| (nicMacBytes.[1] <<< 8) ||| (nicMacBytes.[2] <<< 16) ||| (nicMacBytes.[3] <<< 24)
-        igcW (regRal 0) lo
-        igcW (regRah 0) (nicMacBytes.[4] ||| (nicMacBytes.[5] <<< 8) ||| (1 <<< rahAvBit))
+        let w0 = igcNvmRead 0 &&& 0xFFFF
+        let w1 = igcNvmRead 1 &&& 0xFFFF
+        let w2 = igcNvmRead 2 &&& 0xFFFF
+        igcMac <- w0 ||| (w1 <<< 16) ||| (w2 <<< 32)
+        igcW (regRal 0) (w0 ||| (w1 <<< 16))
+        igcW (regRah 0) (w2 ||| (1 <<< rahAvBit))
 
 // ============================================================================
 // PHY / link
@@ -341,19 +381,20 @@ let igcSpeedOf (st: int) =
 let igcCheckLink () =
     let st = igcR regStatus
     let up = if st &&& statusLu <> 0 then 1 else 0
-    if up <> nicLinkUp then
-        nicLinkUp <- up
+    if up <> igcLinkUp then
+        igcLinkUp <- up
         if up = 1 then
-            nicLinkMbps <- igcSpeedOf st
+            igcLinkMbps <- igcSpeedOf st
             putS "[I226] link up "
-            putd nicLinkMbps
+            putd igcLinkMbps
             putS " Mbps "
             if st &&& statusFd <> 0 then putS "full" else putS "half"
             putS " duplex\n"
         else
-            nicLinkMbps <- 0
-            nicLinkDowns <- nicLinkDowns + 1
+            igcLinkMbps <- 0
+            igcLinkDowns <- igcLinkDowns + 1
             putS "[I226] link down\n"
+        igcSendStatus nicStLink
 
 // ============================================================================
 // Rings
@@ -488,11 +529,11 @@ let igcTxOne (buf: int) =
         igcTxCount <- igcTxCount + 1
         1
 
-// A buffer sync already took off nicTxRing (waiting on Recv dequeues it)
+// A buffer sync already took off the TX ring (waiting on Recv dequeues it)
 let mutable igcTxPending = 0
 
 let igcTxSendOrDrop (buf: int) =
-    if nicLinkUp = 1 then
+    if igcLinkUp = 1 then
         if igcTxOne buf = 0 then
             igcTxPending <- buf
             0
@@ -517,7 +558,7 @@ let igcTxPump () =
             igcTxFull <- igcTxFull + 1
             go <- 0
         else
-            let buf = ringTryRead nicTxRing
+            let buf = ringTryRead igcTxRing
             if buf <= 0 then go <- 0
             else n <- n + igcTxSendOrDrop buf
     if n > 0 then igcW (regTdt 0) igcTxTail
@@ -541,7 +582,7 @@ let igcRxOne (i: int) (st: int) =
         nicSetFrameLen buf len
         nicSetFlags buf (igcRxFlags st)
         igcRxCount <- igcRxCount + 1
-        if ringTryWriteWake nicRxRing buf = 0 then
+        if ringTryWriteWake igcRxRing buf = 0 then
             igcRxDrops <- igcRxDrops + 1
             nicBufRelease buf
     else
@@ -644,6 +685,14 @@ let igcSetupMsi (cap: int) =
 
 // fw_cfg opt/fsc/igc_irq: highest interrupt mode to use (0 = INTx/poll,
 // 1 = MSI, 2 = MSI-X, the default), like Linux pci=nomsi. A test knob.
+let igcCfgDigit (name: string) (dflt: int) =
+    let key = fwcfgFind name
+    if key = 0 then dflt
+    else
+        fwcfgSel key
+        let c = fwcfgByte ()
+        if c >= 48 && c <= 57 then c - 48 else dflt
+
 let igcIrqLimit () =
     let key = fwcfgFind "opt/fsc/igc_irq"
     if key = 0 then 2
@@ -683,7 +732,7 @@ let igcEnableIrqs () =
     igcFlush ()
 
 // ============================================================================
-// Bring-up (called once from kernel init) and the driver process
+// Bring-up (in the driver process) and the driver loop
 // ============================================================================
 
 let igcPutIrqMode () =
@@ -716,15 +765,12 @@ let igcInit () =
     igcSetupIrq ()
     igcSetupTx ()
     igcSetupRx ()
-    nicTxRing <- ringCreate 256
-    nicRxRing <- ringCreate 256
     igcEnableIrqs ()
     putS "[I226] irq "
     igcPutIrqMode ()
     putS " rx/tx ring "
     putd igcRingSize
     nl ()
-    nicPresent <- 1
     1
 
 // The "other" cause (link change, ...) in MSI-X mode; any cause in MSI mode
@@ -734,13 +780,59 @@ let igcHandleOther () =
     if icr &&& icrDrsta <> 0 then putS "[I226] warn: device reset asserted\n"
     if igcIrqMode = 2 then igcW regEims 2
 
+// Interrupt ordering (edge-triggered MSI/MSI-X: an event that races the ack
+// must not be lost). Every mode acks BEFORE it drains and unmasks AFTER:
+//   MSI-X  the vector fires with EIAC (EICR auto-cleared) and EIAM (vector
+//          auto-masked); drain; EIMS re-enables. A cause that arrives while
+//          masked stays latched in EICR and fires on the EIMS write.
+//   MSI    ICR read (ack, deasserts) first, then drain: a cause after the
+//          read is a new 0 -> 1 assertion and sends a new message.
+//   INTx   the ISR masks (IMC = all); ICR read; drain; IMS rewrite: a cause
+//          latched meanwhile asserts the line again.
+// The watchdog (igcWdTick) checks that nothing slips through anyway.
+let igcUnmask () =
+    igcServices <- igcServices + 1
+    if igcFault = 1 && igcServices = 20 && igcIrqMode >= 2 then
+        putS "[I226] fault: dropping one unmask (opt/fsc/igc_fault)\n"
+    else
+        if igcIrqMode = 2 then igcW regEims 1
+        if igcIrqMode = 3 then igcW regIms igcImsLegacy     // the ISR masked everything
+
 let igcService () =
     if igcIrqMode = 1 || igcIrqMode = 3 then igcHandleOther ()
     if igcIrqMode = 0 then igcCheckLink ()
     igcRxPoll () |> ignore
     igcTxPump ()
-    if igcIrqMode = 2 then igcW regEims 1
-    if igcIrqMode = 3 then igcW regIms igcImsLegacy     // the ISR masked everything
+    igcUnmask ()
+
+// Lost-interrupt watchdog (interrupt modes). Only an interrupt drains RX
+// and unmasks; other wakes (TX buffers, client requests) just pump TX, so
+// a missing interrupt cannot hide behind unrelated traffic. Every 100 ms
+// the watchdog looks for work the hardware completed (RX DD at the next
+// slot, DD on the last TX descriptor not yet reclaimed). Work pending on
+// two ticks in a row with no interrupt in between was never signalled:
+// count it, warn, service it. (One tick is not proof: the interrupt may
+// be in flight or EITR-deferred.)
+let igcWorkPending () =
+    let rx = ptrRead32 (igcRxDesc + igcRxNext * 16 + 8) &&& rxdStatDd
+    let last = (igcTxTail - 1 + igcRingSize) % igcRingSize
+    let tx = if igcTxClean <> igcTxTail then ptrRead32 (igcTxDesc + last * 16 + 12) &&& txdStatDd else 0
+    if rx <> 0 || tx <> 0 then 1 else 0
+
+let igcWdLost () =
+    igcLost <- igcLost + 1
+    putS "[I226] warn: lost interrupt (work pending, no interrupt for 100 ms) lost="
+    putd igcLost
+    nl ()
+    igcWdSeen <- 0
+    igcService ()
+
+let igcWdTick () =
+    if igcWorkPending () = 0 then igcWdSeen <- 0
+    elif igcWdSeen = 1 && igcWdIrqs = igcIrqs then igcWdLost ()
+    else
+        igcWdSeen <- 1
+        igcWdIrqs <- igcIrqs
 
 // No MSI/MSI-X: route INTx through the IOAPIC from the ACPI _PRT
 // (pciIrqRoute, track P's ACPI service; must run in a proc). Falls back to
@@ -773,34 +865,75 @@ let igcSetupIntx () =
 // Wait for work. Interrupt modes block in an untimed sync (link changes
 // arrive as the LSC interrupt); polling mode never blocks, it yields.
 // Result: 1 = queue interrupt / poll pass, 2 = "other" interrupt (MSI-X),
-// > 2 = a TX buffer taken from nicTxRing. The event is built once by the
-// caller: the hot loop allocates nothing, so the driver heap stays idle.
-let igcWaitEvent (qFlag: int) (oFlag: int) =
-    if igcIrqMode = 2 then Choose(WaitFlag qFlag, Choose(WaitFlag oFlag, Recv nicTxRing))
-    else Choose(WaitFlag qFlag, Recv nicTxRing)
+// >= igcCtlTag = a client request, else (> 2) a TX buffer taken from the
+// TX ring. The event is built once by the caller: the hot loop allocates
+// nothing, so the driver heap stays idle.
+let igcCtlTag = 1 <<< 40
 
-let igcWait (evt: Event) =
-    if igcIrqMode > 0 then sync evt 0
+let igcWaitEvent (qFlag: int) (oFlag: int) =
+    let ctl = Wrap(Recv igcCtlRing, fun v -> v ||| igcCtlTag)
+    if igcIrqMode = 2 then Choose(WaitFlag qFlag, Choose(WaitFlag oFlag, Choose(ctl, Recv igcTxRing)))
+    else Choose(WaitFlag qFlag, Choose(ctl, Recv igcTxRing))
+
+let igcPollWait () =
+    let c = ringTryRead igcCtlRing
+    if c >= 0 then c ||| igcCtlTag
     else
-        let b = ringTryRead nicTxRing
+        let b = ringTryRead igcTxRing
         if b > 0 then b
         else
             yield_ ()
             1
 
-let igcProc () =
+let igcWdTsc () = if tscPerUs > 0 then 100000 * tscPerUs else 100000000
+let mutable igcWdNext = 0
+
+// NOT_READY (-1) = nothing until the next watchdog tick
+let igcWaitIrq (evt: Event) =
+    let left = igcWdNext - cpuRdtsc ()
+    if left <= 0 then NOT_READY else sync evt left
+
+let igcWait (evt: Event) =
+    if igcIrqMode > 0 then igcWaitIrq evt else igcPollWait ()
+
+let igcWdDue () =
+    if igcIrqMode > 0 && cpuRdtsc () >= igcWdNext then
+        igcWdTick ()
+        igcWdNext <- cpuRdtsc () + igcWdTsc ()
+
+let igcOnCtl (r: int) =
+    if (r &&& 0xFF) = nicCtlStats then igcSendStatus nicStStats
+
+let igcOnTx (r: int) =
+    if igcTxPending = 0 then igcTxPending <- r
+    else nicBufRelease r
+
+let igcLoop () =
     let qFlag = igcFlagPage
     let oFlag = igcFlagPage + 16
     if igcIrqMode = 0 && igcStubPage <> 0 then igcSetupIntx ()
     let evt = igcWaitEvent qFlag oFlag
+    igcSendStatus nicStHello
     igcCheckLink ()
     putS "[I226] driver running\n"
+    igcWdNext <- cpuRdtsc () + igcWdTsc ()
     let mutable running = 1
     while running = 1 do
         let r = igcWait evt
         if r = 1 || r = 2 then igcIrqs <- igcIrqs + 1
         if r = 2 then igcHandleOther ()
-        if r > 2 then
-            if igcTxPending = 0 then igcTxPending <- r
-            else nicBufRelease r
-        igcService ()
+        if r >= igcCtlTag then igcOnCtl r
+        if r > 2 && r < igcCtlTag then igcOnTx r
+        if r = 1 || igcIrqMode = 0 then igcService () else igcTxPump ()
+        igcWdDue ()
+
+// The driver process. Rings from the spawner (see the header); no NIC ->
+// one nicStAbsent status and exit.
+let igcProc (tx: int) (rx: int) (ctl: int) (st: int) =
+    igcTxRing <- tx
+    igcRxRing <- rx
+    igcCtlRing <- ctl
+    igcStRing <- st
+    igcFault <- igcCfgDigit "opt/fsc/igc_fault" 0
+    if igcInit () = 1 then igcLoop ()
+    else igcSendStatus nicStAbsent

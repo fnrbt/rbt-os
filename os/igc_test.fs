@@ -2,9 +2,11 @@
 module IgcTest
 
 // ============================================================================
-// I226 bring-up test client: talks to the driver ONLY through the NIC
-// interface (nicTxRing / nicRxRing / nicBufAlloc / nicLink*), so it is also
-// the reference for wiring the real stack (net/udp/tcp) to igc.
+// I226 bring-up test client: talks to the driver ONLY through its four
+// rings (tx / rx / ctl / st, see igc.fs) and buf handles - no shared
+// globals - so it is also the reference for wiring the real stack
+// (net/udp/tcp) to igc.  MAC, link state and driver stats arrive as
+// status bufs on st.
 //   DHCP lease from QEMU user-net -> ARP gateway -> ICMP ping ->
 //   TCP bulk to the host peer (fakenic/harness/bulk_peer.py, port from
 //   fw_cfg opt/fsc/igc_port): 16-hex-digit length + deterministic bytes out,
@@ -20,7 +22,23 @@ let mutable itGw0 = 10
 let mutable itGw1 = 0
 let mutable itGw2 = 2
 let mutable itGw3 = 2
-let itGwMac : int[] = Array.zeroCreate 6
+let mutable itGwMac = 0             // 48-bit, nicStMac layout
+let itGwMacByte (i: int) = nicMacByte itGwMac i
+// Client-private copies of the driver's state (from status bufs)
+let mutable itTx = 0
+let mutable itRx = 0
+let mutable itCtl = 0
+let mutable itSt = 0
+let mutable itMac = 0
+let mutable itLinkUp = 0
+let mutable itLinkDowns = 0
+let mutable itDrvTx = 0
+let mutable itDrvRx = 0
+let mutable itDrvRxDrops = 0
+let mutable itDrvIrqs = 0
+let mutable itDrvLost = 0
+let mutable itStatsSeen = 0
+let itMacB (i: int) = nicMacByte itMac i
 let mutable itGwMacKnown = 0
 let mutable itXid = 0x12260001
 let mutable itDhcpState = 0          // 0 none, 1 offered, 2 acked
@@ -41,7 +59,7 @@ let rd16 (a: int) = (ptrRead8 a <<< 8) ||| ptrRead8 (a + 1)
 let itSend (buf: int) (len: int) (flags: int) =
     nicSetFrameLen buf len
     nicSetFlags buf flags
-    if ringTryWriteWake nicTxRing buf = 0 then
+    if ringTryWriteWake itTx buf = 0 then
         itTxDrops <- itTxDrops + 1
         nicBufRelease buf
 
@@ -49,8 +67,8 @@ let itEth (f: int) (dstMac: int) (ethType: int) =
     // dstMac: 0 = broadcast, 1 = gateway
     let mutable i = 0
     while i < 6 do
-        ptrWrite8 (f + i) (if dstMac = 0 then 0xFF else itGwMac.[i])
-        ptrWrite8 (f + 6 + i) (nicMac i)
+        ptrWrite8 (f + i) (if dstMac = 0 then 0xFF else itGwMacByte i)
+        ptrWrite8 (f + 6 + i) (itMacB i)
         i <- i + 1
     writeBE16 (f + 12) ethType
 
@@ -89,7 +107,7 @@ let itArp (op: int) (dstMac: int) (tMacAddr: int) (t0: int) (t1: int) (t2: int) 
             let mutable i = 0
             while i < 6 do
                 ptrWrite8 (f + i) (ptrRead8 (tMacAddr + i))
-                ptrWrite8 (f + 6 + i) (nicMac i)
+                ptrWrite8 (f + 6 + i) (itMacB i)
                 i <- i + 1
             writeBE16 (f + 12) 0x0806
         else itEth f 0 0x0806
@@ -101,7 +119,7 @@ let itArp (op: int) (dstMac: int) (tMacAddr: int) (t0: int) (t1: int) (t2: int) 
         writeBE16 (a + 6) op
         let mutable j = 0
         while j < 6 do
-            ptrWrite8 (a + 8 + j) (nicMac j)
+            ptrWrite8 (a + 8 + j) (itMacB j)
             ptrWrite8 (a + 18 + j) (if dstMac = 2 then ptrRead8 (tMacAddr + j) else 0)
             j <- j + 1
         ptrWrite8 (a + 14) itIp0; ptrWrite8 (a + 15) itIp1
@@ -118,10 +136,12 @@ let itOnArp (f: int) =
     let s2 = ptrRead8 (a + 16)
     let s3 = ptrRead8 (a + 17)
     if op = 2 && s0 = itGw0 && s1 = itGw1 && s2 = itGw2 && s3 = itGw3 then
+        let mutable m = 0
         let mutable i = 0
         while i < 6 do
-            itGwMac.[i] <- ptrRead8 (a + 8 + i)
+            m <- m ||| (ptrRead8 (a + 8 + i) <<< (i * 8))
             i <- i + 1
+        itGwMac <- m
         itGwMacKnown <- 1
     let isMe = ptrRead8 (a + 24) = itIp0 && ptrRead8 (a + 25) = itIp1 && ptrRead8 (a + 26) = itIp2 && ptrRead8 (a + 27) = itIp3
     if op = 1 && isMe && itDhcpState = 2 then itArp 2 2 (a + 8) s0 s1 s2 s3
@@ -146,7 +166,7 @@ let itDhcpSend (msgType: int) =
         ptrWrite8 (d + 10) 0x80
         let mutable i = 0
         while i < 6 do
-            ptrWrite8 (d + 28 + i) (nicMac i)
+            ptrWrite8 (d + 28 + i) (itMacB i)
             i <- i + 1
         writeBE32 (d + 236) 0x63825363
         let o = d + 240
@@ -334,15 +354,37 @@ let itOnFrame (buf: int) =
     if et = 0x0800 then itOnIp f (nicFlags buf)
     nicBufRelease buf
 
+// Status bufs from the driver: copy the snapshot, release the buf
+let itOnStatus (h: int) =
+    let kind = bufRd64 h nicStKind
+    itMac <- bufRd64 h nicStMac
+    itLinkUp <- bufRd64 h nicStLinkUp
+    itLinkDowns <- bufRd64 h nicStLinkDowns
+    itDrvTx <- bufRd64 h nicStTx
+    itDrvRx <- bufRd64 h nicStRx
+    itDrvRxDrops <- bufRd64 h nicStRxDrops
+    itDrvIrqs <- bufRd64 h nicStIrqs
+    itDrvLost <- bufRd64 h nicStLost
+    if kind = nicStStats then itStatsSeen <- 1
+    bufRelease h
+    kind
+
+let itDrainStatus () =
+    let mutable more = 1
+    while more = 1 do
+        let h = ringTryRead itSt
+        if h > 0 then itOnStatus h |> ignore else more <- 0
+
 // Handle everything received within ms milliseconds (returns early if none)
 let itPump (ms: int) =
-    // Block until a frame arrives on nicRxRing (the driver wakes us) or ms pass
-    let r = sync (Recv nicRxRing) (itMs ms)
+    itDrainStatus ()
+    // Block until a frame arrives on the rx ring (the driver wakes us) or ms pass
+    let r = sync (Recv itRx) (itMs ms)
     if r > 0 then
         itOnFrame r
         let mutable more = 1
         while more = 1 do
-            let b = ringTryRead nicRxRing
+            let b = ringTryRead itRx
             if b > 0 then itOnFrame b else more <- 0
 
 let itRunFor (ms: int) =
@@ -354,10 +396,10 @@ let itRunFor (ms: int) =
 
 let itWaitLink () =
     let mutable i = 0
-    while nicLinkUp = 0 && i < 100 do
+    while itLinkUp = 0 && i < 100 do
         itRunFor 100
         i <- i + 1
-    nicLinkUp
+    itLinkUp
 
 let itDhcp () =
     putS "[I226] dhcp discover\n"
@@ -543,7 +585,7 @@ let mutable itSoakBytes = 0
 
 let itSoakOne () =
     let mutable w = 0
-    while nicLinkUp = 0 && w < 300 do
+    while itLinkUp = 0 && w < 300 do
         itRunFor 100
         w <- w + 1
     itTcpReset (1024 * 1024)
@@ -573,26 +615,48 @@ let itSoak (secs: int) =
     putS " bytes="
     putd itSoakBytes
     putS " linkdowns="
-    putd nicLinkDowns
+    putd itLinkDowns
     nl ()
     if itSoakFails = 0 && itSoakConns > 0 then 1 else 0
 
+// Ask the driver for its counters (nicCtlStats) and wait for the reply
+let itFetchStats () =
+    itStatsSeen <- 0
+    if ringTryWriteWake itCtl nicCtlStats = 1 then
+        let mutable i = 0
+        while itStatsSeen = 0 && i < 50 do
+            itRunFor 20
+            i <- i + 1
+
 let itStats () =
+    itFetchStats ()
     putS "[I226] stats tx="
-    putd igcTxCount
+    putd itDrvTx
     putS " rx="
-    putd igcRxCount
+    putd itDrvRx
     putS " rxdrop="
-    putd igcRxDrops
+    putd itDrvRxDrops
     putS " irqs="
-    putd igcIrqs
+    putd itDrvIrqs
+    putS " lost="
+    putd itDrvLost
     putS " txdrop="
     putd itTxDrops
     nl ()
     procHeapDump ()
     bufStatsPrint ()
 
-let igcTestProc () =
+// First status from the driver: nicStHello (NIC up) or nicStAbsent (none)
+let itWaitHello () =
+    let mutable kind = -1
+    let mutable i = 0
+    while kind < 0 && i < 300 do
+        let h = sync (Recv itSt) (itMs 100)
+        if h > 0 then kind <- itOnStatus h
+        i <- i + 1
+    kind
+
+let igcTestRun () =
     let mutable ok = 1
     putS "[I226] test start\n"
     if itWaitLink () = 0 then
@@ -607,7 +671,7 @@ let igcTestProc () =
             putS "[I226] arp gateway "
             let mutable i = 0
             while i < 6 do
-                putx8 itGwMac.[i]
+                putx8 (itGwMacByte i)
                 if i < 5 then putc 58
                 i <- i + 1
             nl ()
@@ -617,15 +681,31 @@ let igcTestProc () =
     let soak = itReadCfgNum "opt/fsc/igc_soak"
     if ok = 1 && soak > 0 then ok <- itSoak soak
     itStats ()
+    // a lost interrupt is a driver bug even when TCP recovered from it
+    if itDrvLost > 0 then
+        putS "[I226] FAIL lost interrupts="
+        putd itDrvLost
+        nl ()
+        ok <- 0
     if ok = 1 then putS "[I226] TEST PASS\n" else putS "[I226] TEST FAIL\n"
 
-// Kernel init hook: probe + init the NIC, spawn the driver and the test client
+let igcTestProc (tx: int) (rx: int) (ctl: int) (st: int) =
+    itTx <- tx
+    itRx <- rx
+    itCtl <- ctl
+    itSt <- st
+    let k = itWaitHello ()
+    if k = nicStHello then igcTestRun ()
+    if k < 0 then putS "[I226] FAIL driver never reported\n"
+
+// Kernel init hook: create the four rings and spawn the driver and its
+// client.  The kernel touches no igc state: the driver probes and inits
+// the NIC itself and reports to the client over the status ring.
 let igcBoot () =
-    if igcInit () = 1 then
-        let drv = spawnWith 0 0 50 (fun () -> igcProc ())
-        let tst = spawn (fun () -> igcTestProc ())
-        putS "[I226] driver pid="
-        putd drv
-        putS " test pid="
-        putd tst
-        nl ()
+    let tx = ringCreate 256
+    let rx = ringCreate 256
+    let ctl = ringCreate 16
+    let st = ringCreate 16
+    if tx <> 0 && rx <> 0 && ctl <> 0 && st <> 0 then
+        spawnWith 0 0 50 (fun () -> igcProc tx rx ctl st) |> ignore
+        spawn (fun () -> igcTestProc tx rx ctl st) |> ignore

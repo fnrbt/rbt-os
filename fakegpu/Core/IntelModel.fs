@@ -172,6 +172,7 @@ type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
         if int64 (FB_OFFSET + g.FbSize) > g.Bar0.Length then failwith "framebuffer does not fit in BAR0"
         g.WriteReg <- Mmio.regWrite g
         g.Edp.DpcdHook <- Psr.dpcd g g.Edp
+        (Guc.state g).OnSlpc <- Freq.onSlpc g
         if opts.FrameDumpDir.IsSome then
             // Snapshot a quarter frame after the latch (mid-scanout): copying
             // the surface takes ms, and doing it in the first MMIO after
@@ -394,6 +395,13 @@ type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
     member _.Control(cmd: string) = locked (fun () -> Control.exec g cmd)
     /// Display-audio state of transcoder `t` for the HDA codec (fakegpu_audio_pin).
     member _.AudioPin(t: int) = locked (fun () -> Audio.pin g t)
+    /// Deepest package C-state the GPU currently lets the SoC enter (0 = none,
+    /// 8 = PC8 with the display in DC5, 10 = PC10 in DC6 / DC9 or D3hot).
+    member _.PkgCstateLimit() =
+        locked (fun () ->
+            PowerMgmt.update g
+            if g.Pm.D3 then 10
+            else match g.Pm.Dc with 5 -> 8 | 6 | 9 -> 10 | _ -> 0)
     /// The model clock when it is a ManualClock (DisableTimers / tests / replay).
     member _.ManualClock = match g.DeviceClock with :? ManualClock as c -> Some c | _ -> None
     /// Advance a manual clock to `t` (ns), running due timers.
