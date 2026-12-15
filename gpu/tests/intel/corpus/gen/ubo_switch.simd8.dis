@@ -1,0 +1,83 @@
+(W)     mov (8)                   r35           r0.1<0>
+(W)     shl (8)                   r2:d          r1<0>:d           0x00000003
+(W)     mov (8)                   r42           r0
+(W)     mov (8)                   r3:uw         0x76543210:v
+(W)     mov (1)                   r42.2         0x00000010                        {@2}
+(W)     mov (8)                   r3            r3:uw                             {@2}
+(W)     send.hdc_ro (16)          r6      r42    null    0x00000000  0x02280300   {@2,$0}  // wr:1h+0, rd:2; oword_block_read:owords4 (16) bti(0)
+(W)     sync.nop (1)                            null                              {Compacted,@1}
+    ERROR: Destination horizontal stride must not be 0.
+        add (8)                   r4:d          r3:d              r2<0>:d         {Compacted}
+        and (8)                   r5            r3                0x00000003      {Compacted}
+        and (8)                   r8            r4                0x0000000f      {Compacted,@2}
+        shl (8)                   r9:d          r8:d              0x00000004      {@1}
+        send.hdc1 (8)             r10     r9     null    0x00000000  0x02406000   {@1,$1}  // wr:1+0, rd:4; untyped_read:xyzw simd8 (8) bti(0)
+(W)     sync.nop (1)                            null                              {Compacted,$0.dst}
+    ERROR: Destination horizontal stride must not be 0.
+        add (8)                   r7:d          r6<0>:d           r5:d            {Compacted,@3}
+        cmp (8)        (gt)f0.0   null          r7                0x00000002      {@1}
+(f0.0)  if (8)                                jip:L0              uip:L1
+(W)     sync.nop (1)                            null                              {Compacted,$1.dst}
+    ERROR: Destination horizontal stride must not be 0.
+        math.sqt (8)              r14:f         r10:f             null            {$2}
+        cmp (8)        (lt)f0.0   null:f        r10:f             0x00000000:f    {Compacted,$2.src}
+        math.sqt (8)              r15:f         r11:f             null            {$3}
+        math.sqt (8)              r16:f         r12:f             null            {$4}
+        math.sqt (8)              r17:f         r13:f             null            {$5}
+(f0.0)  sel (8)                   r36           r10               r14             {$2.dst}
+        cmp (8)        (lt)f0.0   null:f        r11:f             0x00000000:f    {Compacted,$3.src}
+(f0.0)  sel (8)                   r37           r11               r15             {$3.dst}
+        cmp (8)        (lt)f0.0   null:f        r12:f             0x00000000:f    {Compacted,$4.src}
+(f0.0)  sel (8)                   r38           r12               r16             {$4.dst}
+        cmp (8)        (lt)f0.0   null:f        r13:f             0x00000000:f    {Compacted,$5.src}
+(f0.0)  sel (8)                   r39           r13               r17             {$5.dst}
+        else (8)                              jip:L1              uip:L1
+
+L0:
+        mov (8)                   r39           r13                               {@2,$1.dst}
+        mov (8)                   r36           r10                               {@7}
+        mov (8)                   r37           r11                               {@7}
+        mov (8)                   r38           r12                               {@7}
+
+L1:
+        endif (8)                             L2
+
+L2:
+        mul (8)                   acc0:f        r36:f             0x40000000:f    {Compacted,@4}
+        cmp (8)        (eq)f0.0   null:d        r7:d              0:d
+        mul (8)                   acc1:f        r37:f             0x40000000:f    {Compacted,@5}
+        mul (8)                   r20:f         r38:f             0x40000000:f    {Compacted,@5}
+        mul (8)                   r22:f         r39:f             0x40000000:f    {Compacted,@7}
+(W)     mov (1)                   r41:d         1065353216:d
+(W)     shl (8)                   r32:d         r35<0>:d          0x00000004
+(W)     mov (8)                   r127          r0
+(f0.0)  sel (8)                   r18:f         acc0:f            r36:f           {@6}
+(f0.0)  sel (8)                   r19:f         acc1:f            r37:f
+(f0.0)  sel (8)                   r21           r20               r38             {@7}
+(f0.0)  sel (8)                   r23           r22               r39             {@7}
+(W)     sync.nop (1)                            null                              {Compacted,@6}
+    ERROR: Destination horizontal stride must not be 0.
+        add (8)                   r33:d         r32<0>:d          r8:d            {Compacted}
+        cmp (8)        (eq)f0.0   null:d        r7:d              1:d
+        shl (8)                   r34:d         r33:d             0x00000004      {@2}
+(f0.0)  sel (8)                   r24           r23               r18             {@4}
+(f0.0)  sel (8)                   r25           r21               r19             {@6}
+(f0.0)  sel (8)                   r26           r19               r21
+(f0.0)  sel (8)                   r27           r18               r23
+        cmp (8)        (eq)f0.1   r28:d         r7:d              2:d
+        cmp (8)        (gt)f0.0   null:f        r24:f             0x3f000000:f    {@5}
+(f0.0)  sel (8)                   r29           r41<0>            0xbf800000
+        add (8)                   r30:f         r24:f             r29:f           {Compacted,@1}
+        add (8)                   r31:f         r25:f             r29:f           {Compacted,@7}
+        add (8)                   acc1:f        r26:f             r29:f           {Compacted,@7}
+        add (8)                   acc0:f        r27:f             r29:f           {Compacted,@7}
+        cmp (8)        (ne)f0.0   null:d        r28:d             0:d             {@7}
+(f0.0)  sel (8)                   r40           r30               r24             {@5}
+(f0.0)  sel (8)                   r41           r31               r25             {@5}
+(W)     sync.nop (1)                            null                              {Compacted,$0.src}
+    ERROR: Destination horizontal stride must not be 0.
+(f0.0)  sel (8)                   r42:f         acc1:f            r26:f           {@4}
+(f0.0)  sel (8)                   r43:f         acc0:f            r27:f
+        send.hdc1 (8)             null    r34    r40     0x00000100  0x02026001   {@1,$6}  // wr:1+4, rd:0; untyped_write:xyzw simd8 (8) bti(1)
+(W)     mov (16)                  acc0:f        0x00000000:f                      {@1}
+(W)     send.ts (8)               null    r127   null    0x00000000  0x02000000   {EOT,@1}

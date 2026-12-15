@@ -1,0 +1,33 @@
+(W)     mov (8)                   r21           r0.1<0>
+(W)     shl (8)                   r3:d          r2<0>:d           0x00000004
+(W)     shl (8)                   r9:d          r21<0>:d          0x00000006      {@2}
+(W)     mov (8)                   r6:uw         0x76543210:v
+(W)     add (8)                   r6.8:uw       r6:uw             8:uw            {Compacted,@1}
+(W)     sync.nop (1)                            null                              {Compacted,@1}
+    ERROR: Destination horizontal stride must not be 0.
+        mov (16)                  r4            r6:uw
+(W)     sync.nop (1)                            null                              {Compacted,@1}
+    ERROR: Destination horizontal stride must not be 0.
+        add (16)                  r7:d          r4:d              r3<0>:d         {Compacted}
+        and (16)                  r10           r7                0x0000003f      {Compacted,@1}
+(W)     sync.nop (1)                            null                              {Compacted,@1}
+    ERROR: Destination horizontal stride must not be 0.
+        add (16)                  r12:d         r9<0>:d           r10:d           {Compacted}
+        cmp (16)       (lt)f0.0   null          r12               r1<0>           {@1}
+(f0.0)  if (16)                               jip:L0              uip:L0
+        shl (16)                  r14:d         r12:d             0x00000002
+        send.hdc1 (16)            r16     r14    null    0x00000000  0x04205E01   {@1,$0}  // wr:2+0, rd:2; untyped_read:x simd16 (16) bti(1)
+(W)     sync.nop (1)                            null                              {Compacted,$0.src}
+    ERROR: Destination horizontal stride must not be 0.
+        send.hdc1 (16)            r18     r14    null    0x00000000  0x04205E00   {$1}  // wr:2+0, rd:2; untyped_read:x simd16 (16) bti(0)
+(W)     sync.nop (1)                            null                              {Compacted,$0.dst}
+    ERROR: Destination horizontal stride must not be 0.
+        add (16)                  r20:f         r18:f             r16:f           {Compacted,$1.dst}
+        send.hdc1 (16)            null    r14    r20     0x00000080  0x04025E02   {@1,$2}  // wr:2+2, rd:0; untyped_write:x simd16 (16) bti(2)
+
+L0:
+        endif (16)                            L1
+
+L1:
+(W)     mov (8)                   r127          r0
+(W)     send.ts (16)              null    r127   null    0x00000000  0x02000000   {EOT,@1}

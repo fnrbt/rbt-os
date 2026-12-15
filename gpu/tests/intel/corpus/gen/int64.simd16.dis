@@ -1,0 +1,97 @@
+(W)     mov (8)                   r108          r0.1<0>
+(W)     mov (8)                   r127          r0
+(W)     shl (8)                   r3:d          r108<0>:d         0x00000004      {@2}
+(W)     mov (8)                   r2:uw         0x76543210:v
+(W)     add (8)                   r2.8:uw       r2:uw             8:uw            {Compacted,@1}
+(W)     sync.nop (1)                            null                              {Compacted,@1}
+    ERROR: Destination horizontal stride must not be 0.
+        mov (16)                  r0            r2:uw
+        and (16)                  r4            r0                0x0000000f      {Compacted,@1}
+(W)     sync.nop (1)                            null                              {Compacted,@1}
+    ERROR: Destination horizontal stride must not be 0.
+        add (16)                  r6:d          r3<0>:d           r4:d            {Compacted}
+        shl (16)                  r8:d          r6:d              0x00000003      {@1}
+        send.hdc1 (16)            r10     r8     null    0x00000000  0x04405C00   {@1,$0}  // wr:2+0, rd:4; untyped_read:xy simd16 (16) bti(0)
+        mul (16)                  r14:d         r10:d             57027:uw        {$0.dst}
+        mul (16)                  r16:d         r12:d             31765:uw
+        mul (16)                  r110:d        r12:d             32586:uw
+        mul (8)                   acc0          r10               31765:uw
+        shl (16)                  r23:d         r12:d             0x0000000f
+        shr (16)                  r25           r10               0x00000011      {Compacted}
+        mul (16)                  r29:d         r10:d             31765:uw
+        mul (16)                  r112:d        r10:d             32586:uw
+        shr (16)                  r33           r12               0x00000011      {Compacted}
+        shr (16)                  r40           r10               0x0000001b      {Compacted}
+        shl (16)                  r42:d         r12:d             0x00000005
+        shl (16)                  r46:d         r10:d             0x00000005
+        mul (16)                  r14:d         r14:d             46547:uw
+        add (16)                  r16.1<2>:uw   r16.1<2>:uw       r110<2>:uw
+        mach (8)                  r20           r10               0x7f4a7c15      {AccWrEn}
+        or (16)                   r27           r25               r23             {Compacted,@7}
+        add (16)                  r29.1<2>:uw   r29.1<2>:uw       r112<2>:uw      {@7}
+        or (16)                   r44           r42               r40             {Compacted,@7}
+        add (16)                  r18:d         r14:d             r16:d           {Compacted,@5}
+        mul (8|M8)                acc0          r11               31765:uw
+        add (16)                  r31:d         r29:d             r27:d           {Compacted,@4}
+        mach (8|M8)               r21           r11               0x7f4a7c15      {AccWrEn}
+        cmp (16)       (lt)f0.1   r37           r31               r29             {@2}
+        add (16)                  r48:d         r31:d             -r46:d          {Compacted}
+        cmp (16)       (lt)f0.1   r52           r31               r46
+        add (16)                  r22:d         r20:d             r18:d           {Compacted,@4}
+        mul (16)                  r56:d         r48:d             43690:uw        {@3}
+        mul (16)                  r113:d        r48:d             43690:uw
+        mul (8)                   acc0          r48               43691:uw
+        add (16)                  r35:d         r22:d             r33:d           {Compacted,@4}
+        add (16)                  r56.1<2>:uw   r56.1<2>:uw       r113<2>:uw      {@3}
+        mach (8)                  r58           r48               0xaaaaaaab      {AccWrEn}
+        add (16)                  r39:d         -r37:d            r35:d           {Compacted,@3}
+        mul (8|M8)                acc0          r49               43691:uw
+        add (16)                  r50:d         r39:d             -r44:d          {Compacted,@2}
+        mach (8|M8)               r59           r49               0xaaaaaaab      {AccWrEn}
+        add (16)                  r54:d         r50:d             r52:d           {Compacted,@2}
+        add (16)                  r60:d         r56:d             r58:d           {Compacted,@2}
+        mul (8)                   acc0          r48               43690:uw
+        mul (16)                  r67:d         r54:d             62571:uw        {@3}
+        mul (16)                  r76:d         r54:d             43690:uw
+        mul (16)                  r114:d        r54:d             43690:uw
+        cmp (16)       (lt)f0.1   r62           r60               r56             {@5}
+        mach (8)                  r64           r48               0xaaaaaaaa      {AccWrEn}
+        mul (16)                  r67:d         r67:d             45761:uw        {@5}
+        add (16)                  r76.1<2>:uw   r76.1<2>:uw       r114<2>:uw      {@4}
+        mul (8|M8)                acc0          r49               43690:uw
+        add (16)                  r69:d         r67:d             r60:d           {Compacted,@3}
+        mach (8|M8)               r65           r49               0xaaaaaaaa      {AccWrEn}
+        cmp (16)       (lt)f0.1   r71           r69               r67             {@2}
+        add (16)                  r66:d         -r62:d            r64:d           {Compacted,@2}
+        mul (8)                   acc0          r54               43691:uw
+        add (16)                  r78:d         r76:d             r66:d           {Compacted,@2}
+        mach (8)                  r73           r54               0xaaaaaaab      {AccWrEn}
+        cmp (16)       (lt)f0.1   r80           r78               r76             {@2}
+        mul (8|M8)                acc0          r55               43691:uw
+        mach (8|M8)               r74           r55               0xaaaaaaab      {AccWrEn}
+        add (16)                  r75:d         -r71:d            r73:d           {Compacted,@1}
+        mul (8)                   acc0          r54               43690:uw
+        add (16)                  r85:d         r78:d             r75:d           {Compacted,@2}
+        mach (8)                  r82           r54               0xaaaaaaaa      {AccWrEn}
+        cmp (16)       (lt)f0.1   r87           r85               r78             {@2}
+        shr (16)                  r97           r85               0x00000001      {Compacted}
+        mul (8|M8)                acc0          r55               43690:uw
+        mach (8|M8)               r83           r55               0xaaaaaaaa      {AccWrEn}
+        add (16)                  r84:d         -r80:d            r82:d           {Compacted,@1}
+        mul (8)                   acc0          r48               0:uw
+        add (16)                  r89:d         -r87:d            r84:d           {Compacted,@2}
+        mach (8)                  r91           r48               0x00000000      {AccWrEn,Compacted}
+        mul (8|M8)                acc0          r49               0:uw
+        mach (8|M8)               r92           r49               0x00000000      {AccWrEn}
+        add (16)                  r93:d         r91:d             r89:d           {Compacted,@1}
+        shl (16)                  r95:d         r93:d             0x0000001f      {@1}
+        shr (16)                  r105          r93               0x00000001      {Compacted}
+        or (16)                   r99           r97               r95             {Compacted,@2}
+        add (16)                  r101:d        r99:d             r6:d            {Compacted,@1}
+        cmp (16)       (lt)f0.0   r103          r101              r99             {Compacted,@1}
+        xor (16)                  r109          r48               r101            {Compacted}
+        add (16)                  r107:d        -r103:d           r105:d          {Compacted,@2}
+        xor (16)                  r111          r54               r107            {Compacted,@1}
+        send.hdc1 (16)            null    r8     r109    0x00000100  0x04025C01   {@1,$1}  // wr:2+4, rd:0; untyped_write:xy simd16 (16) bti(1)
+(W)     mov (16)                  acc0:f        0x00000000:f                      {@7}
+(W)     send.ts (16)              null    r127   null    0x00000000  0x02000000   {EOT,@1}

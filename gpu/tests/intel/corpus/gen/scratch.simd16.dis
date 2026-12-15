@@ -1,0 +1,65 @@
+(W)     mov (8)                   r34           r0.1<0>
+        mov (16)                  r35           0x00000000
+(W)     shl (8)                   r4:d          r34<0>:d          0x00000004      {@2}
+(W)     mov (8)                   r3:uw         0x76543210:v
+(W)     add (8)                   r3.8:uw       r3:uw             8:uw            {Compacted,@1}
+(W)     sync.nop (1)                            null                              {Compacted,@1}
+    ERROR: Destination horizontal stride must not be 0.
+        mov (16)                  r1            r3:uw
+        and (16)                  r5            r1                0x0000000f      {Compacted,@1}
+        shl (16)                  r9:d          r1:d              0x00000002
+(W)     sync.nop (1)                            null                              {Compacted,@2}
+    ERROR: Destination horizontal stride must not be 0.
+        add (16)                  r7:d          r4<0>:d           r5:d            {Compacted}
+
+L0:
+        add (16)                  r11:d         r7:d              r35:d           {Compacted,@1}
+        shl (16)                  r18:d         r35:d             0x00000006
+(W)     mov (8)                   r37           0x00000000                        {$0.src}
+(W)     and (1)                   r37.3         r0.3<0>           0x0000000f      {Compacted}
+(W)     and (1)                   r37.5         r0.5<0>           0xfffffc00
+        and (16)                  r13           r11               0x000003ff      {Compacted,@3}
+        add (16)                  r39:d         r18:d             r9:d            {Compacted,@3}
+(W)     sync.nop (1)                            null                              {Compacted,$1.src}
+    ERROR: Destination horizontal stride must not be 0.
+        shl (16)                  r15:d         r13:d             0x00000002      {@2}
+        send.hdc1 (16)            r17     r15    null    0x00000000  0x04205E00   {@1,$1}  // wr:2+0, rd:2; untyped_read:x simd16 (16) bti(0)
+        mul (16)                  r41:d         r17:d             r35<2>:uw       {$1.dst}
+        mul (16)                  r43:d         r17:d             r35.1<2>:uw
+        add (16)                  r35:d         r35:d             1:d             {Compacted}
+        add (16)                  r41.1<2>:uw   r41.1<2>:uw       r43<2>:uw       {@2}
+        cmp (16)       (ge)f0.0   null          r35               0x000000c8      {@2}
+(W)     sync.nop (1)                            null                              {Compacted,@2}
+    ERROR: Destination horizontal stride must not be 0.
+        send.hdc0 (16)            null    r37    r39     0x00000100  0x020B09FD   {$0}  // wr:1h+4, rd:0; byte_scattered_write:d32 simd16 (16) bti(253)
+(~f0.0) while (16)                            L0
+        mov (16)                  r42           0x00000000                        {$0.src}
+        mov (16)                  r36           0x00000000                        {@3}
+
+L1:
+        mul (16)                  r19:d         r36:d             7:w             {Compacted,@1}
+(W)     mov (8)                   r38           0x00000000                        {$0.src}
+(W)     and (1)                   r38.3         r0.3<0>           0x0000000f      {Compacted}
+(W)     and (1)                   r38.5         r0.5<0>           0xfffffc00
+        add (16)                  r36:d         r36:d             1:d             {Compacted}
+        add (16)                  r21:d         r42:d             r19:d           {Compacted,@3}
+        cmp (16)       (ge)f0.0   null          r36               0x00000040      {@2}
+        mul (8)                   acc0          r21               34079:uw        {@2}
+        mach (8)                  r23           r21               0x51eb851f      {AccWrEn}
+        mul (8|M8)                acc0          r22               34079:uw        {@4}
+        mach (8|M8)               r24           r22               0x51eb851f      {AccWrEn}
+        shr (16)                  r25           r23               0x00000006      {Compacted,@1}
+        mul (16)                  r27:d         r25:d             200:w           {Compacted,@1}
+        add (16)                  r29:d         r21:d             -r27:d          {Compacted,@1}
+        shl (16)                  r31:d         r29:d             0x00000006      {@1}
+        add (16)                  r40:d         r31:d             r9:d            {Compacted,@1}
+(W)     sync.nop (1)                            null                              {Compacted,@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.hdc0 (16)            r32     r38    r40     0x00000080  0x022909FD   {$0}  // wr:1h+2, rd:2; byte_scattered_read:d32 simd16 (16) bti(253)
+        add (16)                  r42:d         r42:d             r32:d           {Compacted,$0.dst}
+(~f0.0) while (16)                            L1
+        shl (16)                  r33:d         r7:d              0x00000002      {@3}
+(W)     mov (8)                   r127          r0
+        send.hdc1 (16)            null    r33    r42     0x00000080  0x04025E01   {@2,$2}  // wr:2+2, rd:0; untyped_write:x simd16 (16) bti(1)
+(W)     mov (16)                  acc0:f        0x00000000:f                      {@1}
+(W)     send.ts (16)              null    r127   null    0x00000000  0x02000000   {EOT,@1}

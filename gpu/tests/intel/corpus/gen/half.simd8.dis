@@ -1,0 +1,26 @@
+(W)     mov (8)                   r17           r0.1<0>
+(W)     shl (8)                   r2:d          r1<0>:d           0x00000003
+(W)     mov (8)                   r127          r0
+(W)     shl (8)                   r5:d          r17<0>:d          0x00000004      {@3}
+(W)     mov (8)                   r3:uw         0x76543210:v
+(W)     mov (8)                   r3            r3:uw                             {@1}
+(W)     sync.nop (1)                            null                              {Compacted,@1}
+    ERROR: Destination horizontal stride must not be 0.
+        add (8)                   r4:d          r3:d              r2<0>:d         {Compacted}
+        and (8)                   r6            r4                0x0000000f      {Compacted,@1}
+(W)     sync.nop (1)                            null                              {Compacted,@1}
+    ERROR: Destination horizontal stride must not be 0.
+        add (8)                   r7:d          r5<0>:d           r6:d            {Compacted}
+        shl (8)                   r8:d          r7:d              0x00000001      {@1}
+        send.hdc0 (8)             r10     r8     null    0x00000000  0x02110400   {@1,$0}  // wr:1+0, rd:1; byte_scattered_read:d16 simd8 (8) bti(0)
+        mov (8)                   r9:uw         r10<2>:uw                         {$0.dst}
+        mov (8)                   r11:hf        -(abs)r10<2>:hf
+        mul (8)                   r12:hf        r9:hf             0x3e00:hf       {@2}
+        add (8)                   r13:hf        r9:hf             0x4400:hf
+        add (8)                   r15:hf        r12:hf            0x3400:hf       {@2}
+        math.inv (8)              r14:hf        r13:hf            null            {@2,$1}
+        mad (8)                   r16:hf        r15:hf            r14:hf            r11<1>:hf {@1,$1.dst}
+        mov (8)                   r18           r16:uw                            {@1}
+        send.hdc0 (8)             null    r8     r18     0x00000040  0x02030402   {@1,$2}  // wr:1+1, rd:0; byte_scattered_write:d16 simd8 (8) bti(2)
+(W)     send.ts (8)               null    r127   null    0x00000000  0x02000000   {EOT,@1}
+        nop (16)                                                                  {Compacted}

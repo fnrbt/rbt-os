@@ -1,0 +1,110 @@
+(W)     mov (8)                   r53           r0.1<0>
+(W)     shl (8)                   r14:d         r53<0>:d          0x00000004      {@1}
+(W)     mov (8)                   r12:uw        0x76543210:v
+(W)     add (8)                   r12.8:uw      r12:uw            8:uw            {Compacted,@1}
+(W)     add (16)                  r13:uw        r12:uw            16:uw           {@1}
+        mov (16)                  r64           r12:uw
+(W)     sync.nop (1)                            null                              {Compacted,@2}
+    ERROR: Destination horizontal stride must not be 0.
+        mov (16|M16)              r10           r13:uw
+        and (16)                  r66           r64               0x0000000f      {Compacted,@2}
+        and (16|M16)              r15           r10               0x0000000f      {Compacted,@2}
+(W)     sync.nop (1)                            null                              {Compacted,@2}
+    ERROR: Destination horizontal stride must not be 0.
+        add (16)                  r68:d         r14<0>:d          r66:d           {Compacted}
+        add (16|M16)              r17:d         r14<0>:d          r15:d           {Compacted,@2}
+        cmp (16)       (lt)f0.0   null          r68               r1.6<0>         {@2}
+        cmp (16|M16)   (lt)f0.0   null          r17               r1.6<0>         {@2}
+(f0.0)  if (32)                               jip:L1              uip:L1
+        shl (16)                  r70:d         r68:d             0x00000002
+        shl (16|M16)              r19:d         r17:d             0x00000002
+        asr (16)                  r74:d         r68:d             0x0000001e
+        asr (16|M16)              r23:d         r17:d             0x0000001e
+        add (16)                  r72:d         r1<0>:d           r70:d           {Compacted,@4}
+        add (16)                  r82:d         r1.2<0>:d         r70:d           {Compacted}
+        add (16|M16)              r21:d         r1<0>:d           r19:d           {Compacted,@5}
+        add (16|M16)              r36:d         r1.2<0>:d         r19:d           {Compacted}
+        add (16)                  r76:d         r1.1<0>:d         r74:d           {Compacted,@6}
+        add (16)                  r84:d         r1.3<0>:d         r74:d           {Compacted}
+        add (16|M16)              r25:d         r1.1<0>:d         r23:d           {Compacted,@7}
+        add (16|M16)              r38:d         r1.3<0>:d         r23:d           {Compacted}
+        cmp (16)       (lt)f1.0   r78           r72               r1<0>           {Compacted,@7}
+        mov (8)                   r2<2>         r72
+        mov (8|M8)                r4<2>         r73
+        mov (8)                   r6<2>         r82                               {@7}
+        mov (8|M8)                r8<2>         r83
+        cmp (16|M16)   (lt)f1.0   r27           r21               r1<0>
+        mov (8|M16)               r31<2>        r21
+        mov (8|M24)               r33<2>        r22
+        mov (8|M16)               r44<2>        r36
+        mov (8|M24)               r46<2>        r37
+        cmp (16)       (lt)f1.0   r86           r82               r1.2<0>         {Compacted}
+        cmp (16|M16)   (lt)f1.0   r40           r36               r1.2<0>
+        add (16)                  r80:d         -r78:d            r76:d           {Compacted}
+        add (16|M16)              r29:d         -r27:d            r25:d           {Compacted,@7}
+        add (16)                  r88:d         -r86:d            r84:d           {Compacted,@4}
+        add (16|M16)              r42:d         -r40:d            r38:d           {Compacted,@4}
+        mov (8)                   r2.1<2>       r80                               {@4}
+        mov (8|M8)                r4.1<2>       r81                               {@5}
+        mov (8|M16)               r31.1<2>      r29                               {@5}
+        mov (8|M24)               r33.1<2>      r30                               {@6}
+        mov (8)                   r6.1<2>       r88                               {@6}
+        mov (8|M8)                r8.1<2>       r89                               {@7}
+        mov (8|M16)               r44.1<2>      r42                               {@7}
+        mov (8|M24)               r46.1<2>      r43                               {@7}
+        send.hdc1 (16)            r81     r2     null    0x00000000  0x08245EFD   {@7,$0}  // wr:4+0, rd:2; a64_untyped_read:x simd16 (16) flat+0x0
+        send.hdc1 (16|M16)        r35     r31    null    0x00000000  0x08245EFD   {@5,$1}  // wr:4+0, rd:2; a64_untyped_read:x simd16 (16) flat+0x0
+        mul (16)                  r89:f         r81:f             0x40000000:f    {Compacted,$0.dst}
+        mul (16|M16)              r48:f         r35:f             0x40000000:f    {Compacted,$1.dst}
+        add (16)                  r91:f         r89:f             0x3f800000:f    {Compacted,@2}
+        add (16|M16)              r50:f         r48:f             0x3f800000:f    {Compacted,@2}
+        send.hdc1 (16)            null    r6     r91     0x00000080  0x08065EFD   {@2,$2}  // wr:4+2, rd:0; a64_untyped_write:x simd16 (16) flat+0x0
+        send.hdc1 (16|M16)        null    r44    r50     0x00000080  0x08065EFD   {@1,$3}  // wr:4+2, rd:0; a64_untyped_write:x simd16 (16) flat+0x0
+(W)     mov (1)                   r93           mask0<0>                          {Compacted,@1}
+(W)     and (1)                   r93           r93<0>            0xffffffff      {@1}
+(W)     mov (1)                   r94           sr0.2<0>                          {Compacted,@1}
+(W)     and (1)                   r94           r94<0>            0xffffffff      {@1}
+(W)     and (1)                   r94           r93<0>            r94<0>          {Compacted,@1}
+(W)     mov (1)                   r56           r94<0>                            {@1}
+(W)     sync.nop (1)                            null                              {Compacted,$3.src}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     cbit (8)                  r51           r56<0>                            {@1}
+(W)     mov (1)                   r95           mask0<0>                          {Compacted,@1}
+(W)     and (1)                   r95           r95<0>            0xffffffff      {@1}
+(W)     fbl (1)                   r52           r95<0>                            {@1}
+(W)     sync.nop (1)                            null                              {Compacted,@1}
+    ERROR: Destination horizontal stride must not be 0.
+        cmp (16)       (eq)f0.0   null:d        r64:d             r52<0>:d
+        cmp (16|M16)   (eq)f0.0   null:d        r10:d             r52<0>:d
+(f0.0)  if (32)                               jip:L0              uip:L0
+        mov (8)                   r57.1<2>:d    r1.5<0>:d
+        mov (8|M8)                r59.1<2>:d    r1.5<0>:d
+        mov (8|M16)               r61.1<2>:d    r1.5<0>:d
+        mov (8|M24)               r63.1<2>:d    r1.5<0>:d
+        mov (8)                   r57<2>:d      r1.4<0>:d                         {@4}
+        mov (8|M8)                r59<2>:d      r1.4<0>:d                         {@4}
+        mov (8|M16)               r61<2>:d      r1.4<0>:d                         {@4}
+        mov (8|M24)               r63<2>:d      r1.4<0>:d                         {@4}
+(W)     sync.nop (1)                            null                              {Compacted,@4}
+    ERROR: Destination horizontal stride must not be 0.
+        send.hdc1 (8)             null    r57    r51     0x00000040  0x040487FD   {$4}  // wr:2+1, rd:0; a64_untyped_atomic_add simd16 (8) flat+0x0
+(W)     sync.nop (1)                            null                              {Compacted,$4.src}
+    ERROR: Destination horizontal stride must not be 0.
+        send.hdc1 (8|M8)          null    r59    r51     0x00000040  0x040487FD   {@3,$5}  // wr:2+1, rd:0; a64_untyped_atomic_add simd16 (8) flat+0x0
+(W)     sync.nop (1)                            null                              {Compacted,$5.src}
+    ERROR: Destination horizontal stride must not be 0.
+        send.hdc1 (8|M16)         null    r61    r51     0x00000040  0x040487FD   {@2,$6}  // wr:2+1, rd:0; a64_untyped_atomic_add simd16 (8) flat+0x0
+(W)     sync.nop (1)                            null                              {Compacted,$6.src}
+    ERROR: Destination horizontal stride must not be 0.
+        send.hdc1 (8|M24)         null    r63    r51     0x00000040  0x040487FD   {@1,$7}  // wr:2+1, rd:0; a64_untyped_atomic_add simd16 (8) flat+0x0
+
+L0:
+        endif (32)                            L1
+
+L1:
+        endif (32)                            L2
+
+L2:
+(W)     mov (8)                   r127          r0
+(W)     send.ts (32)              null    r127   null    0x00000000  0x02000000   {EOT,@1}
+        nop (16)                                                                  {Compacted}

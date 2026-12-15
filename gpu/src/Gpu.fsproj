@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Gpu</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarnOn>3390;$(WarnOn)</WarnOn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Ir.fs" />
+    <Compile Include="IrKernels.fs" />
+    <Compile Include="Quotation.fs" />
+    <Compile Include="Glsl.fs" />
+    <Compile Include="AmdGcn3.fs" />
+    <Compile Include="IntelGen12.fs" />
+    <Compile Include="AmdEmu.fs" />
+    <Compile Include="IntelEmu.fs" />
+    <Compile Include="AmdBackend.fs" />
+    <Compile Include="SpirV.fs" />
+    <Compile Include="IntelBackend.fs" />
+    <Compile Include="GpuTarget.fs" />
+    <Compile Include="IntelTests.fs" />
+    <Compile Include="IntelBackendTests.fs" />
+    <Compile Include="Tests.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="Intel/Gpu.Intel.fsproj" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,30 @@
+(W)     mov (8)                   r13           r0.1<0>
+(W)     shl (8)                   r3:d          r2<0>:d           0x00000003
+(W)     shl (8)                   r6:d          r13<0>:d          0x00000006      {@2}
+(W)     mov (8)                   r4:uw         0x76543210:v
+(W)     mov (8)                   r4            r4:uw                             {@1}
+(W)     sync.nop (1)                            null                              {Compacted,@1}
+    ERROR: Destination horizontal stride must not be 0.
+        add (8)                   r5:d          r4:d              r3<0>:d         {Compacted}
+        and (8)                   r7            r5                0x0000003f      {Compacted,@1}
+(W)     sync.nop (1)                            null                              {Compacted,@1}
+    ERROR: Destination horizontal stride must not be 0.
+        add (8)                   r8:d          r6<0>:d           r7:d            {Compacted}
+        cmp (8)        (lt)f0.0   null          r8                r1<0>           {@1}
+(f0.0)  if (8)                                jip:L0              uip:L0
+        shl (8)                   r9:d          r8:d              0x00000002
+        send.hdc1 (8)             r10     r9     null    0x00000000  0x02106E01   {@1,$0}  // wr:1+0, rd:1; untyped_read:x simd8 (8) bti(1)
+(W)     sync.nop (1)                            null                              {Compacted,$0.src}
+    ERROR: Destination horizontal stride must not be 0.
+        send.hdc1 (8)             r11     r9     null    0x00000000  0x02106E00   {$1}  // wr:1+0, rd:1; untyped_read:x simd8 (8) bti(0)
+(W)     sync.nop (1)                            null                              {Compacted,$0.dst}
+    ERROR: Destination horizontal stride must not be 0.
+        add (8)                   r12:f         r11:f             r10:f           {Compacted,$1.dst}
+        send.hdc1 (8)             null    r9     r12     0x00000040  0x02026E02   {@1,$2}  // wr:1+1, rd:0; untyped_write:x simd8 (8) bti(2)
+
+L0:
+        endif (8)                             L1
+
+L1:
+(W)     mov (8)                   r127          r0
+(W)     send.ts (8)               null    r127   null    0x00000000  0x02000000   {EOT,@1}

@@ -1,0 +1,34 @@
+
+tests/sum_reduce_gfx803.o:	file format elf64-amdgpu
+
+Disassembly of section .text:
+
+0000000000000000 <sum_reduce>:
+	s_load_dwordx4 s[0:3], s[8:9], 0x0                         // 000000000000: C00A0004 00000000
+	v_lshlrev_b32_e32 v3, 2, v0                                // 000000000008: 24060082
+	s_mov_b32 m0, -1                                           // 00000000000C: BEFC00C1
+	s_waitcnt lgkmcnt(0)                                       // 000000000010: BF8C007F
+	v_mov_b32_e32 v2, s1                                       // 000000000014: 7E040201
+	v_add_u32_e32 v1, vcc, s0, v3                              // 000000000018: 32020600
+	v_addc_u32_e32 v2, vcc, 0, v2, vcc                         // 00000000001C: 38040480
+	flat_load_dword v1, v[1:2]                                 // 000000000020: DC500000 01000001
+	s_mov_b32 s0, 0                                            // 000000000028: BE800080
+	v_cmp_eq_u32_e32 vcc, 0, v0                                // 00000000002C: 7D940080
+	s_waitcnt vmcnt(0)                                         // 000000000030: BF8C0F70
+	ds_write_b32 v3, v1                                        // 000000000034: D81A0000 00000103
+	s_waitcnt lgkmcnt(0)                                       // 00000000003C: BF8C007F
+	s_barrier                                                  // 000000000040: BF8A0000
+	s_and_saveexec_b64 s[4:5], vcc                             // 000000000044: BE84206A
+	s_cbranch_execz 13                                         // 000000000048: BF88000D <sum_reduce+0x80>
+	v_mov_b32_e32 v0, 0                                        // 00000000004C: 7E000280
+	v_mov_b32_e32 v1, s0                                       // 000000000050: 7E020200
+	ds_read_b32 v1, v1                                         // 000000000054: D86C0000 01000001
+	s_add_i32 s0, s0, 4                                        // 00000000005C: 81008400
+	s_cmpk_lg_i32 s0, 0x100                                    // 000000000060: B1800100
+	s_waitcnt lgkmcnt(0)                                       // 000000000064: BF8C007F
+	v_add_u32_e32 v0, vcc, v0, v1                              // 000000000068: 32000300
+	s_cbranch_scc1 65528                                       // 00000000006C: BF85FFF8 <sum_reduce+0x50>
+	v_mov_b32_e32 v1, s2                                       // 000000000070: 7E020202
+	v_mov_b32_e32 v2, s3                                       // 000000000074: 7E040203
+	flat_store_dword v[1:2], v0                                // 000000000078: DC700000 00000001
+	s_endpgm                                                   // 000000000080: BF810000

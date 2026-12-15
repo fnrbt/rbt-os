@@ -1,0 +1,23 @@
+#version 450
+// SSBO and SLM atomics (add, min, max, and, or, xor, exchange, compswap).
+layout(local_size_x = 32) in;
+layout(set=0, binding=0) buffer A { uint a[]; };
+layout(set=0, binding=1) buffer C { uint cnt[8]; int icnt[4]; };
+layout(set=0, binding=2) buffer O { uint o[]; };
+shared uint s_hist[16];
+void main() {
+  uint l = gl_LocalInvocationID.x;
+  if (l < 16u) s_hist[l] = 0u;
+  barrier();
+  uint v = a[gl_GlobalInvocationID.x];
+  atomicAdd(s_hist[v & 15u], 1u);
+  uint old = atomicAdd(cnt[0], v);
+  atomicMin(cnt[1], v); atomicMax(cnt[2], v);
+  atomicAnd(cnt[3], v | 0xffff0000u); atomicOr(cnt[4], v & 0xffu); atomicXor(cnt[5], v);
+  atomicMin(icnt[0], int(v) - 100); atomicMax(icnt[1], int(v) - 100);
+  uint prev = atomicCompSwap(cnt[6], 0u, v + 1u);
+  uint ex = atomicExchange(cnt[7], v);
+  o[gl_GlobalInvocationID.x] = old + prev + ex;
+  barrier();
+  if (l < 16u) atomicAdd(o[1024u + l], s_hist[l]);
+}
