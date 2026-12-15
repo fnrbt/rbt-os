@@ -20,9 +20,16 @@
     <Compile Include="IntelEmu.fs" />
     <Compile Include="AmdBackend.fs" />
     <Compile Include="SpirV.fs" />
+    <Compile Include="IntelBackend.fs" />
     <Compile Include="GpuTarget.fs" />
+    <Compile Include="IntelTests.fs" />
+    <Compile Include="IntelBackendTests.fs" />
     <Compile Include="Tests.fs" />
     <Compile Include="Program.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="Intel/Gpu.Intel.fsproj" />
   </ItemGroup>
 
 </Project>

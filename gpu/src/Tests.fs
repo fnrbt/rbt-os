@@ -897,7 +897,7 @@ let private testGpuTargetDetect () : Result<unit, string> =
 let private testIrValidatorRejectsBadUse () : Result<unit, string> =
     let bad : Ir.Kernel = {
         Name = "bad"; Stage = Ir.Compute (1,1,1)
-        Inputs = []; Outputs = []; Uniforms = []; Buffers = []; Textures = []
+        Inputs = []; Outputs = []; Uniforms = []; Buffers = []; Textures = []; SharedBytes = 0
         Body = { Instrs = [
             Ir.Instr.Bin(0, Ir.Scalar Ir.I32, Ir.BinOp.Add, 99, 100)
             Ir.Instr.Return
@@ -908,7 +908,7 @@ let private testIrValidatorRejectsBadUse () : Result<unit, string> =
     | Error _ -> Ok ()
     | Ok ()   -> Error "expected validator to reject use of undefined %99"
 
-let private tests : Test list = [
+let private baseTests : Test list = [
     { Name = "ir_builder_fresh_ids_monotonic";        Run = testIrBuilderIds }
     { Name = "ir_validator_rejects_use_before_def";   Run = testIrValidatorRejectsBadUse }
     { Name = "ir_vadd_interpreted_matches_reference"; Run = testIrVaddInterpreted }
@@ -939,8 +939,14 @@ let private tests : Test list = [
     { Name = "gcn3_codegen_pointwise_mul_executes";   Run = testGcn3CodegenMulExecutes }
 ]
 
-let runAll () : int =
+let private tests : Test list =
+    baseTests
+    @ [ for (n, f) in IntelTests.tests -> { Name = n; Run = f } ]
+    @ [ for (n, f) in IntelBackendTests.tests -> { Name = n; Run = f } ]
+
+let runAll (filter: string) : int =
     let mutable failed = 0
+    let tests = tests |> List.filter (fun t -> filter = "" || t.Name.Contains filter)
     for t in tests do
         match t.Run() with
         | Ok ()    -> printfn "  ok   %s" t.Name

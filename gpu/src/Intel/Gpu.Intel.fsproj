@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Intel Gen12 (Xe-LP) EU ISA: decoder, Mesa-identical disassembler,
+       encoder and EU emulator. Standalone library with no dependencies
+       beyond FSharp.Core, kept NativeAOT-safe (no reflection, no printf
+       with value-type holes) so fakegpu/Core can reference it. -->
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Gpu.Intel</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarnOn>3390;$(WarnOn)</WarnOn>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Gen12Types.fs" />
+    <Compile Include="Gen12Tables.fs" />
+    <Compile Include="Gen12Decode.fs" />
+    <Compile Include="Gen12Print.fs" />
+    <Compile Include="Gen12Encode.fs" />
+    <Compile Include="Gen12Swsb.fs" />
+    <Compile Include="Gen12Math.fs" />
+    <Compile Include="Gen12Emu.fs" />
+    <Compile Include="Gen12Payload.fs" />
+    <Compile Include="Gen12Package.fs" />
+  </ItemGroup>
+
+</Project>

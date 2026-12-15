@@ -1,0 +1,14 @@
+#version 450
+// Float ALU + extended math: sqrt, rsq, exp2, log2, sin, cos, pow, div, fract, floor, conversions, sat.
+layout(local_size_x = 16) in;
+layout(set=0, binding=0) buffer A { float a[]; };
+layout(set=0, binding=1) buffer O { vec4 o[]; };
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  float x = a[i];
+  float s = sqrt(abs(x)) + inversesqrt(abs(x) + 1.0) + exp2(x * 0.1) + log2(abs(x) + 2.0);
+  float t = sin(x) * cos(x) + pow(abs(x) + 1.0, 1.5) + 1.0 / (x + 3.5);
+  float u = fract(x) + floor(x) + ceil(x) + round(x) + trunc(x) + sign(x);
+  float v = clamp(x, 0.0, 1.0) + mix(x, 2.0, 0.25) + fma(x, x, 1.0) + float(int(x * 3.0)) + float(uint(abs(x)));
+  o[i] = vec4(s, t, u, v);
+}

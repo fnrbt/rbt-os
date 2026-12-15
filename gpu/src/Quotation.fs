@@ -251,6 +251,7 @@ module Compile =
             Uniforms = []
             Buffers  = List.ofSeq bufList
             Textures = []
+            SharedBytes = 0
             Body     = bld.Take()
             NextId   = bld.NextId
         }

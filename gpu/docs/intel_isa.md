@@ -237,3 +237,87 @@ target in upstream LLVM. The realistic options:
 
 Option 3 is what this project starts with. Options 1/2 become possible once
 we have someone's local iGPU on hand for cross-checking.
+
+## Status (Mesa as the oracle)
+
+Option 3 above was superseded: Mesa 26.3.2 built from source gives a local
+oracle after all.
+
+- `tools/intel/build_brwc.sh` builds `brwc`, an offline driver for Mesa's
+  brw compiler (`tools/intel/brwc.cpp`: SPIR-V → NIR → anv-like lowering →
+  `brw_compile`, for 8086:4680). `tools/intel/build_corpus.sh` compiles
+  `tests/intel/corpus/*.comp` at SIMD8/16/32 and records gentool's
+  disassembly as `.dis`.
+- `src/Intel/Gen12Decode.fs` + `Gen12Print.fs`: disassembly byte-identical
+  to `gentool disasm -p adl` (default, `--hex`, `-v`) on the whole corpus,
+  minus gentool's validator `ERROR:` lines.
+- `src/Intel/Gen12Encode.fs`: Xe encoder (inverse of the decoder, port of
+  `gen_encoding.cpp`) and the JIP/UIP fill pass (`gen_control_flow.cpp`).
+  Every corpus instruction re-encodes bit-exactly. No compaction.
+- `src/Intel/Gen12Emu.fs`: EU emulator (thread groups, barriers, SLM,
+  scratch, HDC0/HDC1/HDC_RO messages, typed images, A64, atomics). All
+  corpus kernels match CPU references. `EuState.StrictSwsb` (on in every
+  test harness run) faults on any SWSB hazard real hardware would not
+  serialise: a read/write of a register with an in-flight in-order write
+  not covered by a RegDist wait (distance <= 10), a read of an out-of-order
+  (send/math) destination without `$n.dst`, an overwrite of an in-flight
+  send/math source without `$n.src`, an unordered instruction without SET,
+  or SET on an in-order one. Waits on masked instructions that run with
+  every channel disabled are ignored (Wa_1407528679). Mesa's whole corpus is
+  hazard-free under it; with waits stripped (`IntelTests.stripSwsbWaits`)
+  every corpus and backend kernel faults. `Gpu swsb-sweep <simd>` strips
+  each corpus wait in turn and reports how many are detected (the rest are
+  redundant: read-after-read payload syncs, transitive RegDists).
+- `src/Intel/Gen12Swsb.fs`: SWSB scheduler (Mesa's brw_lower_scoreboard
+  model for Gfx12.0): one in-order pipe with RegDist (capped at 7, horizon
+  10), SBIDs round-robin over 16 for send/math, at most one wait baked into
+  an instruction and the rest as `sync.nop`, NoMask producers waited from a
+  `(W) sync.nop`. Control flow is structural: branches carry `@1`, a
+  `(W) sync.allwr` precedes WHILE/BREAK/CONT, the else arm starts from the
+  merge of the IF and then-arm states (divergent SIMD runs both), ENDIF
+  merges both arms.
+- `src/IntelBackend.fs`: IR → Gen12 compute kernels with brw's thread ABI
+  (r0 header; r1.0 = per-thread subgroup index, so
+  CrossThreadConstantDataReadLength = 0, ConstantUrbEntryReadLength = 1;
+  binding b = BTI b). SIMD8/16/32 (`Options.Simd`; 0 = widest without
+  spills); SIMD32 splits ALU into M0/M16 halves and sends per half like brw.
+  Virtual registers + linear-scan allocation (intervals extended over
+  loops) with spilling to scratch through stateless (BTI 253) oword block
+  messages and a scratch header (copy of r0.3[3:0] and r0.5[31:10]), as Mesa
+  does on Gfx12.0. Messages: untyped read/write (buffers; SLM = BTI 254),
+  untyped atomics with return (add/and/or/xor/xchg, signed and unsigned
+  min/max), typed read/write per SIMD8 slot group (images), and the barrier
+  sequence (SLM fence, gateway barrier, `sync.bar`).
+  `tools/intel/check_backend.sh <gentool> <dir>` checks every backend test
+  kernel (all widths) against gentool: disassembly, validator, `gentool asm`
+  round-trip. 182 kernels, 0 mismatches.
+
+- `src/Intel/Gen12Math.fs`: the float numerics the PRM documents for
+  Gfx12.0 (DG1 Vol 9 / Vol 2a; special-value tables from KBL Vol 7; INT DIV
+  by zero from G45 Vol 4; copies under the G4 scratch `dl/prm/`).
+  - Extended math results are not exact. Each lands at a deterministic
+    pseudo-random point inside the documented bound: INV and SQRT 1 ULP;
+    RSQ and EXP 3 ULP; LOG 2^-21 (absolute on [0.5, 2], relative
+    elsewhere); SIN/COS 0.0008 absolute within +/-32767 pi; FDIV =
+    a * INV(b); POW = EXP(b * LOG(a)).
+  - Special values (zeros, denormals, infinities, NaN, negatives) follow
+    the PRM tables, in both IEEE and ALT mode.
+  - Unsupported forms report Unsupported: MATH outside RNE, FDIV in ALT
+    mode, and INT DIV wider than SIMD8, with source modifiers, or with
+    the two-register quotient+remainder form.
+  - cr0.0[5:4] rounding modes apply to ADD, MUL and MAD, using the PRM's
+    overflow rule.
+  - cr0.0[0] ALT mode maps inputs and results.
+  - cr0.0[11] selects IEEE min/max with an sNaN source.
+  - Denormal flushing follows cr0.0[7]/[10]/[6]; ALT always flushes.
+  - `EuState.ExactMath` turns the approximation off, for debugging only.
+- The backend lowers integer Div/Rem to math INT DIV (quotient /
+  remainder) in SIMD8 pieces, as brw does.
+
+Known gaps: sampler/URB/LSC messages, DF ALU, JMPI and bindless-offset
+semantics unverified, CCS ignored, the exact hardware bits of approximate
+math (only the documented envelope is modelled), the bit pattern of
+generated NaNs, mixed-mode (HF/F) denormal rules, SWSB
+does not track flag registers or indirect operands (the backend uses
+neither across a dependency), the scheduler and allocator are simple
+(structural control flow; spills fill/store around every use).

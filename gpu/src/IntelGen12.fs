@@ -1,5 +1,8 @@
 module Gpu.IntelGen12
 
+// SUPERSEDED: the real Gen12 work lives in src/Intel/ (Gpu.Intel) and
+// src/IntelBackend.fs. Kept only as the original placeholder.
+//
 // Intel Gen12 / Xe-LP (Alder Lake-S iGPU) ISA emitter and helpers.
 //
 // Target rationale: fsc's Linux i915 probe binds 8086:4680 (Alder Lake-S),

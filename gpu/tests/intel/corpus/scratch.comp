@@ -1,0 +1,13 @@
+#version 450
+// Private array with dynamic indexing (likely scratch or indirect GRF).
+layout(local_size_x = 16) in;
+layout(set=0, binding=0) buffer A { uint a[]; };
+layout(set=0, binding=1) buffer O { uint o[]; };
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  uint arr[200];
+  for (uint k = 0u; k < 200u; k++) arr[k] = a[(i + k) & 1023u] * k;
+  uint acc = 0u;
+  for (uint k = 0u; k < 64u; k++) acc += arr[(acc + k * 7u) % 200u];
+  o[i] = acc;
+}

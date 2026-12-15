@@ -67,6 +67,17 @@ type Builtin =
 
 type ValueId = int
 
+/// Read-modify-write operation of an atomic. Min/Max are signed for i32,
+/// unsigned for u32. The atomic instruction yields the old value.
+type AtomicOp =
+    | AAdd
+    | AMin
+    | AMax
+    | AAnd
+    | AOr
+    | AXor
+    | AXchg
+
 type Const =
     | CF32 of float32
     | CI32 of int32
@@ -90,6 +101,13 @@ type Instr =
     | LoadBuffer of ValueId * Ty * int * ValueId       // (binding, byte offset)
     | StoreBuffer of int * ValueId * ValueId           // (binding, byte offset, value)
     | SampleTexture of ValueId * Ty * int * ValueId    // (binding, uv)
+    | LoadShared of ValueId * Ty * ValueId             // workgroup shared memory, byte offset
+    | StoreShared of ValueId * ValueId                 // (byte offset, value)
+    | AtomicBuffer of ValueId * Ty * AtomicOp * int * ValueId * ValueId  // old = buf[b][off] op= v
+    | AtomicShared of ValueId * Ty * AtomicOp * ValueId * ValueId        // old = shared[off] op= v
+    | Barrier                                          // workgroup barrier + memory fence
+    | LoadImage of ValueId * Ty * int * ValueId        // typed image read (binding, coord i32 / vec2<i32>)
+    | StoreImage of int * ValueId * ValueId            // typed image write (binding, coord, value)
     | If of ValueId * Block * Block                    // cond, then, else
     | Loop of Block                                    // body; uses Break/Continue
     | Break
@@ -119,6 +137,8 @@ type Kernel = {
     Textures: TextureDecl list
     Body:     Block
     NextId:   ValueId           // monotonic id counter for new values
+    /// Bytes of workgroup shared memory (LoadShared/StoreShared/AtomicShared).
+    SharedBytes: int
 }
 
 // --- builder ----------------------------------------------------------------
@@ -193,6 +213,19 @@ module Print =
             line (sprintf "%%%d : %s = load buf[%d] %%%d" v (ty t) b off)
         | Instr.StoreBuffer(b, off, value) ->
             line (sprintf "store buf[%d] %%%d <- %%%d" b off value)
+        | Instr.LoadShared(v, t, off) ->
+            line (sprintf "%%%d : %s = load shared %%%d" v (ty t) off)
+        | Instr.StoreShared(off, value) ->
+            line (sprintf "store shared %%%d <- %%%d" off value)
+        | Instr.AtomicBuffer(v, t, op, b, off, x) ->
+            line (sprintf "%%%d : %s = atomic.%A buf[%d] %%%d %%%d" v (ty t) op b off x)
+        | Instr.AtomicShared(v, t, op, off, x) ->
+            line (sprintf "%%%d : %s = atomic.%A shared %%%d %%%d" v (ty t) op off x)
+        | Instr.Barrier -> line "barrier"
+        | Instr.LoadImage(v, t, b, c) ->
+            line (sprintf "%%%d : %s = load image[%d] %%%d" v (ty t) b c)
+        | Instr.StoreImage(b, c, value) ->
+            line (sprintf "store image[%d] %%%d <- %%%d" b c value)
         | Instr.Return  -> line "ret"
         | Instr.Break   -> line "break"
         | Instr.Continue-> line "continue"
@@ -222,6 +255,7 @@ module Validate =
     /// referenced binding exists, every store matches a buffer.
     let kernel (k: Kernel) : Result<unit, string> =
         let bufBindings = k.Buffers |> List.map (fun b -> b.Binding) |> Set.ofList
+        let imgBindings = k.Textures |> List.map (fun b -> b.Binding) |> Set.ofList
         let defined = System.Collections.Generic.HashSet<ValueId>()
         let mutable err = None
         let useVal v =
@@ -233,10 +267,20 @@ module Validate =
         let checkBuffer b =
             if not (Set.contains b bufBindings) && err.IsNone then
                 err <- Some (sprintf "unknown buffer binding %d" b)
+        let checkImage b =
+            if not (Set.contains b imgBindings) && err.IsNone then
+                err <- Some (sprintf "unknown image binding %d" b)
         let rec block (b: Block) =
             for i in b.Instrs do
                 if err.IsSome then () else
                 match i with
+                | Instr.LoadShared(v, _, off)      -> useVal off; define v
+                | Instr.StoreShared(off, value)    -> useVal off; useVal value
+                | Instr.AtomicBuffer(v, _, _, b, off, x) -> checkBuffer b; useVal off; useVal x; define v
+                | Instr.AtomicShared(v, _, _, off, x) -> useVal off; useVal x; define v
+                | Instr.Barrier                    -> ()
+                | Instr.LoadImage(v, _, b, c)      -> checkImage b; useVal c; define v
+                | Instr.StoreImage(b, c, value)    -> checkImage b; useVal c; useVal value
                 | Instr.Const(v, _, _)             -> define v
                 | Instr.Bin(v, _, _, x, y)         -> useVal x; useVal y; define v
                 | Instr.Un(v, _, _, x)             -> useVal x; define v
@@ -274,6 +318,31 @@ module Optimize =
     /// kernels happen to be safe, a general optimizer must reason about memory
     /// aliasing first. Conservative is fine: the offset compute is the main
     /// thing we need to dedup for the pointwise lowering to fire.
+    /// Rename the operands (not the results) of an instruction, recursively.
+    let rec mapInstr (f: ValueId -> ValueId) (i: Instr) : Instr =
+        let blk (b: Block) = { Instrs = b.Instrs |> List.map (mapInstr f) }
+        match i with
+        | Instr.Const _ | Instr.LoadBuiltin _ | Instr.LoadInput _ | Instr.LoadUniform _
+        | Instr.Barrier | Instr.Break | Instr.Continue | Instr.Return -> i
+        | Instr.Bin(v, t, op, a, b) -> Instr.Bin(v, t, op, f a, f b)
+        | Instr.Un(v, t, op, a) -> Instr.Un(v, t, op, f a)
+        | Instr.Extract(v, t, a, n) -> Instr.Extract(v, t, f a, n)
+        | Instr.Insert(v, t, a, n, x) -> Instr.Insert(v, t, f a, n, f x)
+        | Instr.Compose(v, t, xs) -> Instr.Compose(v, t, List.map f xs)
+        | Instr.Select(v, t, c, a, b) -> Instr.Select(v, t, f c, f a, f b)
+        | Instr.StoreOutput(n, v) -> Instr.StoreOutput(n, f v)
+        | Instr.LoadBuffer(v, t, b, off) -> Instr.LoadBuffer(v, t, b, f off)
+        | Instr.StoreBuffer(b, off, x) -> Instr.StoreBuffer(b, f off, f x)
+        | Instr.SampleTexture(v, t, b, uv) -> Instr.SampleTexture(v, t, b, f uv)
+        | Instr.LoadShared(v, t, off) -> Instr.LoadShared(v, t, f off)
+        | Instr.StoreShared(off, x) -> Instr.StoreShared(f off, f x)
+        | Instr.AtomicBuffer(v, t, op, b, off, x) -> Instr.AtomicBuffer(v, t, op, b, f off, f x)
+        | Instr.AtomicShared(v, t, op, off, x) -> Instr.AtomicShared(v, t, op, f off, f x)
+        | Instr.LoadImage(v, t, b, c) -> Instr.LoadImage(v, t, b, f c)
+        | Instr.StoreImage(b, c, x) -> Instr.StoreImage(b, f c, f x)
+        | Instr.If(c, t, e) -> Instr.If(f c, blk t, blk e)
+        | Instr.Loop body -> Instr.Loop (blk body)
+
     let cse (k: Kernel) : Kernel =
         let canonical = System.Collections.Generic.Dictionary<string, ValueId>()
         let remap     = System.Collections.Generic.Dictionary<ValueId, ValueId>()
@@ -317,7 +386,9 @@ module Optimize =
             | Instr.Return | Instr.Break | Instr.Continue ->
                 out.Add(i)
             | other ->
-                out.Add(other)
+                // not CSE'd, but operands (also inside nested blocks) must
+                // follow the remapping
+                out.Add(mapInstr mapV other)
         { k with Body = { Instrs = List.ofSeq out } }
 
 // --- interpreter ------------------------------------------------------------
@@ -337,6 +408,7 @@ module Interp =
         Workgroup:  int * int * int
         LocalSize:  int * int * int
         Values:     System.Collections.Generic.Dictionary<ValueId, Value>
+        Shared:     byte []
     }
 
     let private asI32 = function VI32 v -> v | v -> failwithf "expected i32, got %A" v
@@ -351,8 +423,14 @@ module Interp =
         | CBool b -> VBool b
         | CVec _  -> failwith "vec const not yet handled in interp"
 
+    // Integer division truncates toward zero (remainder takes the dividend's
+    // sign); INT_MIN / -1 wraps. Division by zero is undefined in the IR.
     let private binOpI32 op (a: int32) (b: int32) : Value =
         match op with
+        | BinOp.Div when b = 0 -> failwith "interp: integer division by zero is undefined"
+        | BinOp.Rem when b = 0 -> failwith "interp: integer division by zero is undefined"
+        | BinOp.Div -> VI32 (if a = System.Int32.MinValue && b = -1 then a else a / b)
+        | BinOp.Rem -> VI32 (if b = -1 then 0 else a % b)
         | BinOp.Add -> VI32 (a + b)
         | BinOp.Sub -> VI32 (a - b)
         | BinOp.Mul -> VI32 (a * b)
@@ -392,6 +470,10 @@ module Interp =
 
     let private binOpU32 op (a: uint32) (b: uint32) : Value =
         match op with
+        | BinOp.Div when b = 0u -> failwith "interp: integer division by zero is undefined"
+        | BinOp.Rem when b = 0u -> failwith "interp: integer division by zero is undefined"
+        | BinOp.Div -> VU32 (a / b)
+        | BinOp.Rem -> VU32 (a % b)
         | BinOp.Add -> VU32 (a + b)
         | BinOp.Sub -> VU32 (a - b)
         | BinOp.Mul -> VU32 (a * b)
@@ -449,6 +531,24 @@ module Interp =
             | VBool b -> System.BitConverter.GetBytes(if b then 1 else 0)
         System.Buffer.BlockCopy(bs, 0, buf, off, bs.Length)
 
+    let private atomic (t: Ty) (op: AtomicOp) (buf: byte []) (off: int) (x: Value) : Value =
+        let old = readScalar t buf off
+        let nv =
+            match t, old, x with
+            | Scalar I32, VI32 a, _ ->
+                let b = asI32 x
+                VI32 (match op with
+                      | AAdd -> a + b | AMin -> min a b | AMax -> max a b | AAnd -> a &&& b
+                      | AOr -> a ||| b | AXor -> a ^^^ b | AXchg -> b)
+            | Scalar U32, VU32 a, _ ->
+                let b = asU32 x
+                VU32 (match op with
+                      | AAdd -> a + b | AMin -> min a b | AMax -> max a b | AAnd -> a &&& b
+                      | AOr -> a ||| b | AXor -> a ^^^ b | AXchg -> b)
+            | _ -> failwithf "interp: atomic on %A unsupported" t
+        writeScalar buf off nv
+        old
+
     let rec private runBlock (env: Env) (block: Block) : unit =
         for i in block.Instrs do
             match i with
@@ -474,12 +574,21 @@ module Interp =
                 if asBool env.Values.[cond]
                 then runBlock env thenBlock
                 else runBlock env elseBlock
+            | Instr.LoadShared(v, t, off) ->
+                env.Values.[v] <- readScalar t env.Shared (int (asI32 env.Values.[off]))
+            | Instr.StoreShared(off, value) ->
+                writeScalar env.Shared (int (asI32 env.Values.[off])) env.Values.[value]
+            | Instr.AtomicBuffer(v, t, op, b, off, x) ->
+                env.Values.[v] <- atomic t op env.Buffers.[b] (int (asI32 env.Values.[off])) env.Values.[x]
+            | Instr.AtomicShared(v, t, op, off, x) ->
+                env.Values.[v] <- atomic t op env.Shared (int (asI32 env.Values.[off])) env.Values.[x]
+            | Instr.Barrier -> failwith "interp: barrier is only supported at the top level of the kernel"
             | Instr.Return                     -> ()
             | _ -> failwithf "interp: %A not yet supported" i
 
     /// Run a compute kernel for every workitem in a single workgroup.
     /// Returns the buffer dictionary (mutated in place; returned for chaining).
-    let runCompute
+    let rec runCompute
             (k: Kernel)
             (buffers: System.Collections.Generic.Dictionary<int, byte []>)
             : System.Collections.Generic.Dictionary<int, byte []> =
@@ -487,15 +596,47 @@ module Interp =
             match k.Stage with
             | Compute size -> size
             | _ -> failwith "runCompute: kernel is not Compute"
-        for iz in 0 .. lz - 1 do
-            for iy in 0 .. ly - 1 do
-                for ix in 0 .. lx - 1 do
-                    let env = {
-                        Buffers   = buffers
-                        Workitem  = (ix, iy, iz)
-                        Workgroup = (0, 0, 0)
-                        LocalSize = (lx, ly, lz)
-                        Values    = System.Collections.Generic.Dictionary<ValueId, Value>()
-                    }
-                    runBlock env k.Body
+        runComputeGroups k buffers (1, 1, 1)
+
+    /// Run a compute kernel over a grid of workgroups (in order). Top-level
+    /// `Barrier`s split the body into phases that every workitem of the group
+    /// finishes before any starts the next; shared memory is per group.
+    and runComputeGroups
+            (k: Kernel)
+            (buffers: System.Collections.Generic.Dictionary<int, byte []>)
+            (groups: int * int * int)
+            : System.Collections.Generic.Dictionary<int, byte []> =
+        let (lx, ly, lz) =
+            match k.Stage with
+            | Compute size -> size
+            | _ -> failwith "runCompute: kernel is not Compute"
+        let phases =
+            let acc = System.Collections.Generic.List<Instr list>()
+            let cur = System.Collections.Generic.List<Instr>()
+            for i in k.Body.Instrs do
+                if i = Instr.Barrier then
+                    acc.Add (List.ofSeq cur)
+                    cur.Clear()
+                else cur.Add i
+            acc.Add (List.ofSeq cur)
+            List.ofSeq acc
+        let (gx, gy, gz) = groups
+        for wz in 0 .. gz - 1 do
+            for wy in 0 .. gy - 1 do
+                for wx in 0 .. gx - 1 do
+                    let shared : byte [] = Array.zeroCreate k.SharedBytes
+                    let envs =
+                        [| for iz in 0 .. lz - 1 do
+                             for iy in 0 .. ly - 1 do
+                               for ix in 0 .. lx - 1 do
+                                 yield {
+                                     Buffers   = buffers
+                                     Workitem  = (ix, iy, iz)
+                                     Workgroup = (wx, wy, wz)
+                                     LocalSize = (lx, ly, lz)
+                                     Values    = System.Collections.Generic.Dictionary<ValueId, Value>()
+                                     Shared    = shared
+                                 } |]
+                    for ph in phases do
+                        for env in envs do runBlock env { Instrs = ph }
         buffers

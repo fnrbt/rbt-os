@@ -1,0 +1,18 @@
+#version 450
+// Integer ALU: div/mod, shifts, bit ops, min/max/abs, mul_hi, bitfield ops.
+layout(local_size_x = 16) in;
+layout(set=0, binding=0) buffer A { int a[]; };
+layout(set=0, binding=1) buffer B { uint b[]; };
+layout(set=0, binding=2) buffer O { int o[]; };
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  int x = a[i]; uint y = b[i];
+  int r = 0;
+  r += x / 7; r += x % 5; r ^= int(y >> 3) | (x << 2);
+  r += max(x, -3) + min(int(y), 9) + abs(x);
+  r += int(bitCount(y)) + findMSB(x) + findLSB(int(y)) + int(bitfieldReverse(y) >> 28);
+  r += bitfieldExtract(x, 3, 5) + int(bitfieldInsert(y, 5u, 4, 3));
+  uint hi, lo; umulExtended(y, 0x9e3779b9u, hi, lo); r += int(hi ^ lo);
+  r += int(y / 13u) + int(y % 11u);
+  o[i] = r;
+}

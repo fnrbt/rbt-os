@@ -13,7 +13,8 @@ module Gpu.GpuTarget
 //                emulator (`AmdEmu`), our FSCP fake-GPU backend, or
 //                real Polaris silicon via `amdgpu_cs` once a driver
 //                exists.
-//   - IntelGen12 : Xe-LP machine code. Backend stubbed for now.
+//   - IntelGen12 : Xe-LP (Gfx12.0) SIMD16 machine code, Mesa brw thread ABI
+//                (see IntelBackend). Runs on Gpu.Intel.Gen12Emu.
 //
 // The dispatch / submission side of the story (queue setup, ioctl
 // invocations) lives in fsc's driver layer. This module owns only the
@@ -33,7 +34,7 @@ let compile (target: Target) (k: Kernel) : Result<uint32 [], string> =
     match target with
     | Target.AmdGcn3    -> AmdBackend.lowerKernelBytes k
     | Target.SpirV      -> SpirV.emit k
-    | Target.IntelGen12 -> Error "IntelGen12 backend not yet implemented"
+    | Target.IntelGen12 -> IntelBackend.lowerKernelWords k
 
 /// Compile straight from an F# expression quotation. Frontend → IR → CSE →
 /// target lowering.

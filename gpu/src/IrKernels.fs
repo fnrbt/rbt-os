@@ -43,6 +43,7 @@ let pointwiseBinary (sty: ScalarTy) (op: BinOp) (waveSize: int) : Kernel =
               { Binding = 1; ElementTy = Scalar sty; Name = "b" }
               { Binding = 2; ElementTy = Scalar sty; Name = "c" } ]
         Textures = []
+        SharedBytes = 0
         Body     = b.Take()
         NextId   = b.NextId
     }
@@ -68,6 +69,7 @@ let pointwiseBinaryI32 (op: BinOp) (waveSize: int) : Kernel =
               { Binding = 1; ElementTy = Scalar I32; Name = "b" }
               { Binding = 2; ElementTy = Scalar I32; Name = "c" } ]
         Textures = []
+        SharedBytes = 0
         Body     = b.Take()
         NextId   = b.NextId
     }

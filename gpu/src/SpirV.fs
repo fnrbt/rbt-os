@@ -10,7 +10,7 @@ module Gpu.SpirV
 // generator, bound, schema) followed by a sequence of instructions, each
 // prefixed by a (count<<16 | opcode) word.
 //
-// Why SPIR-V is the third backend (after AmdGcn3 and the stub IntelGen12):
+// Why SPIR-V is the third backend (after AmdGcn3 and IntelGen12):
 // SPIR-V is the only target whose execution model fits **virtio-gpu+virgl** —
 // the paravirtualised GPU that QEMU exposes when there is no real GPU
 // passed through. virgl forwards Vulkan compute pipelines to the host's

@@ -1,0 +1,16 @@
+#version 450
+// Workgroup reduction through shared local memory with barriers.
+layout(local_size_x = 64) in;
+layout(set=0, binding=0) buffer A { uint a[]; };
+layout(set=0, binding=1) buffer O { uint o[]; };
+shared uint tmp[64];
+void main() {
+  uint l = gl_LocalInvocationID.x;
+  tmp[l] = a[gl_GlobalInvocationID.x];
+  barrier();
+  for (uint s = 32u; s > 0u; s >>= 1) {
+    if (l < s) tmp[l] += tmp[l + s];
+    barrier();
+  }
+  if (l == 0u) o[gl_WorkGroupID.x] = tmp[0];
+}

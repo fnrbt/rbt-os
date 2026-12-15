@@ -94,20 +94,28 @@ Three guest demos pass end-to-end:
 docs/
   amd_isa.md         GCN3 encoding tables (SOPP/SOP1/SOP2/SOPK/SMEM/
                      VOP1/VOP2/VOP3a/VOPC/DS/FLAT) and gotchas.
-  intel_isa.md       Gen12 / Xe-LP notes (no decoder/emulator yet).
+  intel_isa.md       Gen12 / Xe-LP notes; Mesa oracle, decoder/emulator/backend status.
   pipeline.md        Compilation pipeline design.
   injection.md       Tiered design space for "test against Linux drivers".
   plan.md            Phased plan and current-status table.
   roadmap.md         Milestones M1..M7 with concrete pass criteria.
 src/
-  Ir.fs              Typed SSA IR + pretty-printer + validator + interpreter + CSE.
+  Ir.fs              Typed SSA IR + pretty-printer + validator + interpreter + CSE
+                     (incl. shared memory, barriers, atomics, typed images).
   IrKernels.fs       Hand-built IR kernels (pointwise binary i32/f32).
   Quotation.fs       F# quotation frontend (Buf<'T>, workitemX/Y/Z, builtins, ops).
   AmdGcn3.fs         GCN3 decode + encode + disassemble.
   AmdEmu.fs          GCN3 wavefront emulator (wave64, EXEC/VCC/SCC, LDS, flat mem).
   AmdBackend.fs      IR → GCN3 lowering (currently pointwise pattern only).
-  IntelGen12.fs      Stubs.
-  IntelEmu.fs        Stubs.
+  IntelGen12.fs      Superseded stub (see Intel/ and IntelBackend.fs).
+  IntelEmu.fs        Superseded stub (see Intel/Gen12Emu.fs).
+  Intel/             Gpu.Intel library (NativeAOT-safe): Gen12 decoder,
+                     printer (byte-identical to Mesa gentool), encoder,
+                     SWSB scheduler, EU emulator (strict SWSB hazard
+                     checking), thread payload builder.
+  IntelBackend.fs    IR → Gen12 SIMD8/16/32 compute kernels (Mesa brw thread ABI, RA + spills).
+  IntelTests.fs      Mesa corpus tests: disasm vs gentool, re-encode, emulator.
+  IntelBackendTests.fs  Backend kernels on the emulator vs CPU references.
   Tests.fs           In-process test driver.
   Program.fs         CLI: test, disasm, exec.
 tests/
@@ -188,8 +196,10 @@ Open:
   vfio-user server's MMIO surface (MSI cap, ATOM ROM, GMC/GART, PM4 ring
   parser). `../fsc-amd`'s backend has tracked this journey; we follow a
   similar shape but for compute.
-- **M6** — Intel Gen12 / Xe-LP. Decoder/emulator from scratch; no clean
-  local oracle (`intel-compute-runtime` / `ocloc` not installed).
+- **M6** — Intel Gen12 / Xe-LP. Decoder, encoder, EU emulator and IR
+  backend are in place (oracle: Mesa built from source, see
+  docs/intel_isa.md). Open: end-to-end through the fake GPU's
+  GPGPU_WALKER under Linux and fsc.
 - **M7** — polish: full IR type-checker, more LLVM fixtures, better
   quotation error messages, dual-target `gpu disasm`.
 
