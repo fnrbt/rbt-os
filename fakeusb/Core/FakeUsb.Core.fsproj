@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Emulated USB Video Class cameras (Logitech C270, ThinkPad X1C10 Chicony 04f2:b751) for Linux uvcvideo and the fsc OS. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>FakeUsb.Core</AssemblyName>
+    <RootNamespace>FakeUsb</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarnOn>3390</WarnOn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Clock.fs" />
+    <Compile Include="Options.fs" />
+    <Compile Include="Jpeg.fs" />
+    <Compile Include="Pattern.fs" />
+    <Compile Include="Profiles/C270.gen.fs" />
+    <Compile Include="Profiles/ChiconyB751.gen.fs" />
+    <Compile Include="DescParse.fs" />
+    <Compile Include="Controls.fs" />
+    <Compile Include="Profile.fs" />
+    <Compile Include="Stream.fs" />
+    <Compile Include="Camera.fs" />
+  </ItemGroup>
+</Project>
