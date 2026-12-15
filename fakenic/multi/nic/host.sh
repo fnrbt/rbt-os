@@ -1,0 +1,97 @@
+# shellcheck shell=bash
+# nic: emulated Intel I226-V (fakenic model on fsc-pci-model) at 00:05.0 with
+# its own QEMU user-net backend.  Linux: igc probes, link 2500/Full, ethtool
+# (info, offline self-test, statistics), ping and a content-checked TCP bulk
+# transfer in both directions against a host peer; judged by
+# fakenic/harness/igc_verdict.py (strict dmesg).  OS: SKIP until the fsc OS
+# prints "[I226" driver lines.
+DEV_SLOT=05.0
+DEV_KSITE='igc|enp0s5|eth[0-9]'
+# b run pins the model (native:fakenic/Native) into $ROOT/fakenic/Native/out.
+NIC_TREE="$ROOT/fakenic"
+NIC_SO="${FAKENIC_SO:-$NIC_TREE/Native/out/libfakenic_igc.so}"
+NIC_TESTS="${NIC_TESTS:-link ethtool net bulk selftest stats}"
+NIC_MAC=52:54:00:12:34:05
+
+dev_check_available() {
+    [[ -r "$NIC_SO" ]] || { echo "model not built: $NIC_SO (dotnet publish fakenic/Native)"; return 1; }
+    [[ "$MODE" = os ]] || [[ -r /lib/modules/$KVER/kernel/drivers/net/ethernet/intel/igc/igc.ko.zst || -r /lib/modules/$KVER/kernel/drivers/net/ethernet/intel/igc/igc.ko ]] ||
+        { echo "no igc module for $KVER"; return 1; }
+}
+dev_prepare() {
+    cp "$NIC_SO" "$DEV_DIR/model.so" || return 1      # immutable private copy
+    cp "$NIC_TREE/harness/igc_verdict.py" "$DEV_DIR/" || return 1
+    local port
+    port=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])') || return 1
+    echo "$port" >"$DEV_DIR/port"
+    setsid nohup python3 -I "$NIC_TREE/harness/bulk_peer.py" "$port" "$DEV_DIR/bulk_peer.log" \
+        >/dev/null 2>&1 </dev/null &
+    echo $! >"$DEV_DIR/peer.pid"
+    echo "bulk peer pid $(cat "$DEV_DIR/peer.pid") port $port"
+}
+dev_qemu_args() {
+    printf '%s\n' -netdev user,id=mnic0 -device
+    python3 -I -c 'import json,sys; print(json.dumps({"driver":"fsc-pci-model","model":sys.argv[1],
+        "netdev":"mnic0","mac":sys.argv[4],"log":sys.argv[3],"romfile":"","addr":sys.argv[2],"args":"--hw-lint"}))' \
+        "$DEV_DIR/model.so" "$DEV_ADDR" "$DEV_DIR/model.log" "$NIC_MAC"
+}
+# OS boot: same device, plus the bulk peer's port for the OS test client
+dev_os_qemu_args() {
+    dev_qemu_args
+    printf '%s\n' -fw_cfg "name=opt/fsc/igc_port,string=$(cat "$DEV_DIR/port")"
+}
+# The OS test client finishes asynchronously, after "[fsc] Ready."
+dev_os_done() { echo '\[I226\] TEST (PASS|FAIL)|\[I226\] FAIL'; }
+# Workaround until the OS halts when idle (L): under icount the OS's PAUSE
+# spins crawl virtual time and the native procs starve.
+dev_os_env() { printf '%s\n' ICOUNT=off POST_READY_MAX=60; }
+dev_kmods() { echo igc; }
+dev_files() {
+    echo "$NIC_TREE/harness/igc_guest.sh /bin/igc_guest.sh"
+    [[ -r "$DEV_DIR/port" ]] && echo "$DEV_DIR/port /etc/igc_port"
+    echo "/usr/sbin/ethtool /bin/ethtool"
+    local lib
+    for lib in $(ldd /usr/sbin/ethtool | awk '/=>/ {print $3} /ld-linux/ {print $1}'); do
+        echo "$lib ${lib#/}"
+    done
+}
+_nic_stop_peer() {
+    [[ -r "$DEV_DIR/peer.pid" ]] && kill "$(cat "$DEV_DIR/peer.pid")" 2>/dev/null
+    rm -f "$DEV_DIR/peer.pid"
+}
+dev_linux_check() {
+    _nic_stop_peer
+    rm -f "$DEV_DIR/model.so"
+    grep -a "\[fsc-pci-model\|fakenic\|libfakenic" "$QEMU_STDERR" >"$DEV_DIR/qemu-model.log" 2>/dev/null
+    python3 -I "$DEV_DIR/igc_verdict.py" --guest-log "$DEV_GUEST_LOG" --dmesg "$DMESG" \
+        --peer-log "$DEV_DIR/bulk_peer.log" --model-log "$DEV_DIR/model.log" --bdf "$DEV_PCI" \
+        --tests "$NIC_TESTS" --json "$DEV_DIR/verdict.json"
+}
+# OS boot: the fsc OS igc driver (os/igc.fs) + its test client (os/igc_test.fs)
+# print "[I226] ..." lines: probe, MAC, link, DHCP lease, ARP, ping, TCP bulk.
+dev_os_check() {
+    _nic_stop_peer
+    rm -f "$DEV_DIR/model.so"
+    grep -a '\[I226' "$SERIAL_LOG" | tr -d '\r' >"$DEV_DIR/os-i226.log"
+    [[ -s "$DEV_DIR/os-i226.log" ]] || { echo "no fsc OS I226 driver output"; return 77; }
+    cat "$DEV_DIR/os-i226.log"
+    local fail=0
+    grep -q '\[I226\] link up 2500 Mbps full' "$DEV_DIR/os-i226.log" || { echo "FAIL: no 2500/full link"; fail=1; }
+    grep -q '\[I226\] dhcp lease 10\.0\.2\.' "$DEV_DIR/os-i226.log" || { echo "FAIL: no DHCP lease"; fail=1; }
+    grep -q '\[I226\] ping summary [34]/4' "$DEV_DIR/os-i226.log" || { echo "FAIL: ping"; fail=1; }
+    grep -qE '\[I226\] (FAIL|warn)' "$DEV_DIR/os-i226.log" && { echo "FAIL: driver reported FAIL/warn"; fail=1; }
+    grep -q '\[I226\] TEST PASS' "$DEV_DIR/os-i226.log" || { echo "FAIL: no TEST PASS"; fail=1; }
+    # the bytes the OS sent must be exactly the deterministic stream (host-side SHA)
+    local n want got
+    n=$(grep -oP '\[I226\] tcp bulk sent=\K\d+' "$DEV_DIR/os-i226.log" | tail -1)
+    if [[ -n "$n" ]]; then
+        want=$(python3 -I -c 'import hashlib,sys; n=int(sys.argv[1]); print(hashlib.sha256(bytes((((i*0x7E3779B1)>>16)^(i>>8))&0xFF for i in range(n))).hexdigest())' "$n")
+        got=$(grep -oP 'recv_sha \K\w+' "$DEV_DIR/bulk_peer.log" 2>/dev/null | tail -1)
+        [[ "$want" = "$got" ]] || { echo "FAIL: peer received sha $got, expected $want"; fail=1; }
+    else
+        echo "FAIL: no tcp bulk result"; fail=1
+    fi
+    grep -a 'HWLINT' "$DEV_DIR/model.log" && { echo "FAIL: model HWLINT under the OS driver"; fail=1; }
+    (( fail == 0 )) || { echo "OS igc: FAIL"; return 1; }
+    echo "OS igc: $(grep -oh 'link up.*' "$DEV_DIR/os-i226.log" | head -1), lease, ping, tcp ${n}B each way verified"
+}

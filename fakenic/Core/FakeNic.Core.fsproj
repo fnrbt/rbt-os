@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Emulated Intel I226-V (8086:125C) for the Linux igc driver and the fsc OS. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>FakeNic.Core</AssemblyName>
+    <RootNamespace>FakeNic</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarnOn>3390</WarnOn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../regs/igc_regs.fs" />
+    <Compile Include="Clock.fs" />
+    <Compile Include="Packet.fs" />
+    <Compile Include="Options.fs" />
+    <Compile Include="Nvm.fs" />
+    <Compile Include="Phy.fs" />
+    <Compile Include="PciConfig.fs" />
+    <Compile Include="Igc.fs" />
+  </ItemGroup>
+</Project>

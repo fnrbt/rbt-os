@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Emulated Realtek RTL8125B (10EC:8125 rev 05) for the Linux r8169 driver and the fsc OS. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>FakeNic.Rtl8125.Core</AssemblyName>
+    <RootNamespace>FakeNic.Rtl</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarnOn>3390</WarnOn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../regs/rtl8125_regs.fs" />
+    <Compile Include="../../Core/Clock.fs" />
+    <Compile Include="../../Core/Packet.fs" />
+    <Compile Include="RtlOptions.fs" />
+    <Compile Include="RtlPhy.fs" />
+    <Compile Include="RtlPci.fs" />
+    <Compile Include="Rtl8125.fs" />
+  </ItemGroup>
+</Project>

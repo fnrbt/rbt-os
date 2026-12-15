@@ -1,0 +1,10 @@
+#!/bin/sh
+# minimal busybox udhcpc hook
+case "$1" in
+  deconfig) ip addr flush dev $interface ;;
+  bound|renew)
+    ip addr add $ip/${mask:-24} dev $interface
+    for r in $router; do ip route add default via $r dev $interface; break; done
+    echo "[dhcp] lease ip=$ip mask=$mask router=$router dns=$dns lease=$lease" ;;
+esac
+exit 0

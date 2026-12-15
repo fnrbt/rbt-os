@@ -1,0 +1,232 @@
+/// Unit tests for the RTL8125B model: `dotnet run` (exit 0 = all pass).
+/// The register sequences follow r8169 (v7.0) for RTL_GIGA_MAC_VER_63.
+module FakeNic.Rtl.Tests
+
+open System
+open System.Collections.Generic
+open FakeNic
+open FakeNic.Packet
+open FakeNic.Rtl
+open Rtl8125Regs
+
+type FakeHost() =
+    let mem = Array.zeroCreate<byte> (4 <<< 20)
+    member val Vectors = List<int>()
+    member val Intx = false with get, set
+    member val Mode = 2 with get, set
+    member val Sent = List<byte[]>()
+    member val Logs = List<string>()
+    member val RxReadyCalls = 0 with get, set
+    member _.Mem = mem
+    interface INicHost with
+        member _.DmaRead(a, b, o, l) =
+            if a + uint64 l > uint64 mem.Length then false else (Array.blit mem (int a) b o l; true)
+        member _.DmaWrite(a, b, o, l) =
+            if a + uint64 l > uint64 mem.Length then false else (Array.blit b o mem (int a) l; true)
+        member this.IrqMode() = this.Mode
+        member this.RaiseVector v = this.Vectors.Add v
+        member this.SetIntx l = this.Intx <- l
+        member this.Log(_, m) = this.Logs.Add m
+        member this.Send(f, len) = this.Sent.Add(Array.sub f 0 len); true
+        member this.RxReady() = this.RxReadyCalls <- this.RxReadyCalls + 1
+        member _.HasBackend = true
+        member _.BackendLinkUp() = true
+
+let mutable failures = 0
+let check name cond =
+    if cond then Console.WriteLine("ok   " + name)
+    else
+        failures <- failures + 1
+        Console.WriteLine("FAIL " + name)
+
+let mac = [| 0x52uy; 0x54uy; 0uy; 0x81uy; 0x25uy; 0x01uy |]
+
+type Dut(args: string[]) =
+    let clock = ManualClock()
+    let host = FakeHost()
+    let opts = RtlOptions.parse (Array.append [| "--hw-lint" |] args)
+    let dev = Rtl8125Device(opts, host, clock, Some mac)
+    do
+        dev.PowerOn()
+        // config: memory + bus master
+        dev.Pci.Write(0x04, 2, 0x0006u)
+    member _.Clock = clock
+    member _.Host = host
+    member _.Dev = dev
+    member _.R (o: int) (n: int) =
+        let b = Array.zeroCreate<byte> 4
+        dev.BarRead(rtlBarMmio, uint64 o, b, n)
+        let mutable v = 0u
+        for i in 0 .. n - 1 do v <- v ||| (uint32 b.[i] <<< (8 * i))
+        v
+    member _.W (o: int) (n: int) (v: uint32) =
+        let b = Array.init 4 (fun i -> byte (v >>> (8 * i)))
+        dev.BarWrite(rtlBarMmio, uint64 o, b, n)
+    member this.R8 o = this.R o 1
+    member this.R16 o = this.R o 2
+    member this.R32 o = this.R o 4
+    member this.W8 o v = this.W o 1 v
+    member this.W16 o v = this.W o 2 v
+    member this.W32 o v = this.W o 4 v
+    member this.MacOcpW (reg: int) (v: int) =
+        this.W32 rtlOcpDr ((1u <<< 31) ||| (uint32 reg <<< 15) ||| uint32 v)
+    member this.MacOcpR (reg: int) =
+        this.W32 rtlOcpDr (uint32 reg <<< 15)
+        int (this.R32 rtlOcpDr &&& 0xFFFFu)
+    member this.PhyW (reg: int) (v: int) =
+        this.W32 rtlGphyOcp ((1u <<< 31) ||| (uint32 reg <<< 15) ||| uint32 v)
+        clock.Advance 20_000L
+        if this.R32 rtlGphyOcp &&& (1u <<< 31) <> 0u then failwith "PHY write not done"
+    member this.PhyR (reg: int) =
+        this.W32 rtlGphyOcp (uint32 reg <<< 15)
+        clock.Advance 20_000L
+        let v = this.R32 rtlGphyOcp
+        if v &&& (1u <<< 31) = 0u then failwith "PHY read not valid"
+        int (v &&& 0xFFFFu)
+    member _.Lint = host.Logs |> Seq.filter (fun l -> l.Contains "HWLINT") |> List.ofSeq
+
+let put32 (m: byte[]) (a: int) (v: uint32) = for i in 0 .. 3 do m.[a + i] <- byte (v >>> (8 * i))
+let get32 (m: byte[]) (a: int) = uint32 m.[a] ||| (uint32 m.[a + 1] <<< 8) ||| (uint32 m.[a + 2] <<< 16) ||| (uint32 m.[a + 3] <<< 24)
+let put64 (m: byte[]) (a: int) (v: uint64) = for i in 0 .. 7 do m.[a + i] <- byte (v >>> (8 * i))
+
+let txRing = 0x10000
+let rxRing = 0x20000
+let bufBase = 0x100000
+
+/// Probe: rtl_hw_init_8125 + reset + MAC + PHY identity.
+let probe () =
+    let t = Dut [||]
+    let xid = (t.R32 rtlTxConfig >>> 20) &&& 0xFCFu
+    check "XID 0x641" (xid = 0x641u)
+    check "MAC0_BKP = -device mac" ([| for i in 0 .. 5 -> byte (t.R8 (rtlMac0Bkp + i)) |] = mac)
+    t.W32 rtlMisc (t.R32 rtlMisc ||| uint32 miscRxdvGatedEn)
+    t.W8 rtlChipCmd (uint32 chipCmdStopReq)
+    check "FIFOs empty (IntrMitigate 0x0103)" (t.R16 rtlIntrMitigate &&& 0x103u = 0x103u)
+    t.W8 rtlMcu (t.R8 rtlMcu &&& ~~~(uint32 mcuNowIsOob))
+    check "NOW_IS_OOB cleared" (t.R8 rtlMcu &&& uint32 mcuNowIsOob = 0u)
+    t.MacOcpW 0xE8DE (t.MacOcpR 0xE8DE &&& ~~~0x4000)
+    check "link list ready" (t.R8 rtlMcu &&& uint32 mcuLinkListRdy <> 0u)
+    t.W8 rtlChipCmd (uint32 chipCmdReset)
+    check "reset bit set while resetting" (t.R8 rtlChipCmd &&& uint32 chipCmdReset <> 0u)
+    t.Clock.Advance 100_000L
+    check "reset self-clears" (t.R8 rtlChipCmd &&& uint32 chipCmdReset = 0u)
+    check "PHY ID1" (t.PhyR phyOcpId1 = phyIdHi)
+    check "PHY ID2" (t.PhyR phyOcpId2 = phyIdLo)
+    check "2.5G ability (OCP 0xA616 bit 13)" (t.PhyR phyOcpPmaSpeed &&& pmaSpeed2500 <> 0)
+    check "MMD indirect reads 0 (C22 13/14)" (t.PhyR phyOcpMmdCtrl = 0 && t.PhyR phyOcpMmdData = 0)
+    check "no lint" (t.Lint.IsEmpty)
+    for l in t.Lint do Console.WriteLine("  " + l)
+
+/// Link: AN at 2.5G, PHYstatus, LinkChg through MSI-X vector 0.
+let link (mode: int) =
+    let t = Dut [||]
+    t.Host.Mode <- mode
+    t.W32 rtlIntrMask (uint32 intLinkChg)
+    t.PhyW phyOcpBmcr (miiBmcrAnEnable ||| miiBmcrAnRestart)
+    t.Clock.Advance 4_000_000_000L
+    let st = t.R16 rtlPhyStatus
+    check $"""[mode {mode}] PHYstatus link + 2500 + FD""" (st &&& uint32 phyStsLink <> 0u && st &&& uint32 phySts2500 <> 0u && st &&& uint32 phyStsFullDup <> 0u)
+    check $"""[mode {mode}] LinkChg latched""" (t.R32 rtlIntrStatus &&& uint32 intLinkChg <> 0u)
+    if mode = 0 then check "INTx asserted" t.Host.Intx
+    else check $"""[mode {mode}] vector 0 raised""" (t.Host.Vectors.Contains 0)
+    t.W32 rtlIntrStatus (uint32 intLinkChg)
+    check $"""[mode {mode}] W1C clears""" (t.R32 rtlIntrStatus = 0u)
+    if mode = 0 then check "INTx deasserted" (not t.Host.Intx)
+    // BMSR link is latched-low: the first read reports the earlier link-down
+    let bmsr0 = t.PhyR phyOcpBmsr
+    let bmsr1 = t.PhyR phyOcpBmsr
+    check "BMSR link latched low, then up" (bmsr0 &&& miiBmsrLink = 0 && bmsr1 &&& miiBmsrLink <> 0)
+    t
+
+let setupRings (t: Dut) (nrx: int) =
+    let m = t.Host.Mem
+    Array.fill m txRing 0x2000 0uy
+    for i in 0 .. nrx - 1 do
+        let d = rxRing + i * 16
+        put32 m d ((1u <<< 31) ||| (if i = nrx - 1 then uint32 descEor else 0u) ||| 2048u)
+        put32 m (d + 4) 0u
+        put64 m (d + 8) (uint64 (bufBase + 0x10000 + i * 2048))
+    t.W8 rtlCfg9346 (uint32 cfg9346Unlock)
+    t.W32 rtlTxDescStartLow (uint32 txRing)
+    t.W32 rtlTxDescStartHigh 0u
+    t.W32 rtlRxDescAddrLow (uint32 rxRing)
+    t.W32 rtlRxDescAddrHigh 0u
+    t.W16 rtlCPlusCmd (uint32 (cpNormalMode ||| cpRxChkSum ||| cpRxVlan))
+    t.W32 rtlRxConfig (uint32 (rxFetchDflt8125 ||| rxDmaBurst ||| rxVlanInner8125 ||| rxAcceptMyPhys ||| rxAcceptBroadcast))
+    t.W32 rtlMisc (t.R32 rtlMisc &&& ~~~(uint32 miscRxdvGatedEn))
+    t.W8 rtlChipCmd (uint32 (chipCmdTxEnb ||| chipCmdRxEnb))
+    t.W8 rtlCfg9346 0u
+    t.W32 rtlIntrMask (uint32 (intRxOk ||| intTxOk ||| intLinkChg ||| intRxDescUnavail))
+
+/// UDP/IPv4 frame from us to 10.0.2.2
+let udpFrame (dst: byte[]) (payload: int) =
+    let n = 14 + 20 + 8 + payload
+    let f = Array.zeroCreate<byte> n
+    Array.blit dst 0 f 0 6
+    Array.blit mac 0 f 6 6
+    put16be f 12 0x0800
+    f.[14] <- 0x45uy
+    put16be f 16 (20 + 8 + payload)
+    f.[22] <- 64uy
+    f.[23] <- 17uy
+    f.[26] <- 10uy; f.[29] <- 15uy
+    f.[30] <- 10uy; f.[33] <- 2uy
+    put16be f 34 5000
+    put16be f 36 6000
+    put16be f 38 (8 + payload)
+    for i in 0 .. payload - 1 do f.[42 + i] <- byte i
+    f
+
+let datapath () =
+    let t = link 2
+    setupRings t 4
+    let m = t.Host.Mem
+    // TX: one UDP frame with IPv4 + UDP checksum offload (v2: TCPHO = 34)
+    let f = udpFrame [| 0x52uy; 0x55uy; 10uy; 0uy; 2uy; 2uy |] 100
+    Array.blit f 0 m bufBase f.Length
+    put32 m (txRing + 4) (uint32 txIpv4Cs ||| (1u <<< txUdpCsBit) ||| (34u <<< txTcphoShift))
+    put64 m (txRing + 8) (uint64 bufBase)
+    put32 m txRing ((1u <<< 31) ||| uint32 (descFirstFrag ||| descLastFrag) ||| uint32 f.Length)
+    t.W16 rtlTxPoll 1u
+    t.Clock.Advance 1_000_000L
+    check "TX frame sent" (t.Host.Sent.Count = 1)
+    if t.Host.Sent.Count = 1 then
+        let s = t.Host.Sent.[0]
+        let p = parse s s.Length
+        check "TX IPv4 header checksum valid" (inetChecksum s 14 20 = 0)
+        check "TX UDP checksum valid" (verifyL4 s p = Some true)
+    check "TX descriptor returned (Own clear)" (get32 m txRing &&& (1u <<< 31) = 0u)
+    check "TxOk raised" (t.R32 rtlIntrStatus &&& uint32 intTxOk <> 0u)
+    // RX: broadcast-free unicast to our MAC, delivered with FCS, PID1 (UDP)
+    let r = udpFrame mac 64
+    Array.blit [| 0x52uy; 0x55uy; 10uy; 0uy; 2uy; 2uy |] 0 r 6 6
+    r.[24] <- 0uy; r.[25] <- 0uy
+    put16be r 24 (inetChecksum r 14 20)
+    let n = t.Dev.Receive(r, r.Length)
+    check "RX accepted" (n = r.Length)
+    let o1 = get32 m rxRing
+    check "RX descriptor owned by driver" (o1 &&& (1u <<< 31) = 0u)
+    check "RX length includes FCS" (int (o1 &&& uint32 rxLenMask) = r.Length + 4)
+    check "RX FS+LS" (o1 &&& uint32 (descFirstFrag ||| descLastFrag) = uint32 (descFirstFrag ||| descLastFrag))
+    check "RX PID1 (UDP), IP ok" (o1 &&& uint32 (rxPid0 ||| rxPid1) = uint32 rxPid1 && o1 &&& uint32 rxIpFail = 0u)
+    check "RX opts2 V4F" (get32 m (rxRing + 4) &&& uint32 rxV4f <> 0u)
+    check "RX data" (Array.sub m (bufBase + 0x10000) r.Length = r)
+    // fill the rest, then RDU + backpressure + re-poll
+    for _ in 1 .. 3 do t.Dev.Receive(r, r.Length) |> ignore
+    let n5 = t.Dev.Receive(r, r.Length)
+    check "RX ring full -> backpressure (0)" (n5 = 0)
+    check "RDU raised" (t.R32 rtlIntrStatus &&& uint32 intRxDescUnavail <> 0u)
+    put32 m rxRing ((1u <<< 31) ||| 2048u)
+    t.Clock.Advance 100_000L
+    check "re-poll finds the descriptor, RxReady called" (t.Host.RxReadyCalls > 0)
+    check "no lint" t.Lint.IsEmpty
+    for l in t.Lint do Console.WriteLine("  " + l)
+
+[<EntryPoint>]
+let main _ =
+    probe ()
+    link 0 |> ignore
+    link 1 |> ignore
+    datapath ()
+    Console.WriteLine(if failures = 0 then "ALL PASS" else $"""{failures} FAILED""")
+    if failures = 0 then 0 else 1
