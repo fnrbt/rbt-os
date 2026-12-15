@@ -65,6 +65,6 @@
   </ItemGroup>
   <ItemGroup>
     <!-- Gen12 EU emulator (GPGPU_WALKER, Compute.fs) -->
-    <ProjectReference Include="../../../gpu/src/Intel/Gpu.Intel.fsproj" />
+    <ProjectReference Include="../../gpu/src/Intel/Gpu.Intel.fsproj" />
   </ItemGroup>
 </Project>
