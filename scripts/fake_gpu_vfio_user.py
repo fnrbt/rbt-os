@@ -519,6 +519,20 @@ AMDGPU_GFX_PACKET3_SET_RESOURCES = 0xA0
 AMDGPU_GFX_PACKET3_MAP_QUEUES = 0xA2
 AMDGPU_GFX_PACKET3_UNMAP_QUEUES = 0xA3
 AMDGPU_GFX_PACKET3_QUERY_STATUS = 0xA4
+AMDGPU_GFX_PACKET3_DISPATCH_DIRECT = 0x15
+AMDGPU_GFX_PACKET3_DISPATCH_INDIRECT = 0x16
+# Polaris VI compute SH register dword offsets (relative to the SET_SH_REG
+# base at 0x2C00). The set-reg handler already stashes these in BAR5; the
+# dispatch decoder reads them back to find the shader VA and per-thread
+# resource descriptors.
+AMDGPU_BAR5_COMPUTE_NUM_THREAD_X = 0x2E07 * 4
+AMDGPU_BAR5_COMPUTE_NUM_THREAD_Y = 0x2E08 * 4
+AMDGPU_BAR5_COMPUTE_NUM_THREAD_Z = 0x2E09 * 4
+AMDGPU_BAR5_COMPUTE_PGM_LO       = 0x2E0C * 4
+AMDGPU_BAR5_COMPUTE_PGM_HI       = 0x2E0D * 4
+AMDGPU_BAR5_COMPUTE_PGM_RSRC1    = 0x2E12 * 4
+AMDGPU_BAR5_COMPUTE_PGM_RSRC2    = 0x2E13 * 4
+AMDGPU_BAR5_COMPUTE_USER_DATA_0  = 0x2E40 * 4
 AMDGPU_GFX_WRITE_DATA_DST_REGISTER = 0
 AMDGPU_GFX_WRITE_DATA_DST_MEMORY_SYNC = 1
 AMDGPU_GFX_WRITE_DATA_DST_TC_L2 = 2
@@ -2536,7 +2550,6 @@ class VfioUserFakeGpu:
             AMDGPU_GFX_PACKET3_CLEAR_STATE,
             AMDGPU_GFX_PACKET3_COND_EXEC,
             AMDGPU_GFX_PACKET3_CONTEXT_CONTROL,
-            AMDGPU_GFX_PACKET3_DISPATCH_DIRECT,
             AMDGPU_GFX_PACKET3_PFP_SYNC_ME,
             AMDGPU_GFX_PACKET3_SURFACE_SYNC,
             AMDGPU_GFX_PACKET3_EVENT_WRITE,
@@ -2572,6 +2585,10 @@ class VfioUserFakeGpu:
             return self._amdgpu_gfx_release_mem(count, ring_base, ring_size_dw, rptr, label)
         if op == AMDGPU_GFX_PACKET3_MAP_QUEUES:
             return self._amdgpu_gfx_map_queues(count, ring_base, ring_size_dw, rptr, label)
+        if op == AMDGPU_GFX_PACKET3_DISPATCH_DIRECT:
+            return self._amdgpu_gfx_dispatch_direct(count, ring_base, ring_size_dw, rptr, label)
+        if op == AMDGPU_GFX_PACKET3_DISPATCH_INDIRECT:
+            return self._amdgpu_gfx_dispatch_indirect(count, ring_base, ring_size_dw, rptr, label)
         if self.args.trace_access:
             header = self._amdgpu_gfx_read_dw(ring_base, ring_size_dw, rptr, label)
             print(
@@ -2813,6 +2830,180 @@ class VfioUserFakeGpu:
                 f"[vfio-fakegpu] amdgpu {label} map-queues "
                 f"doorbell=0x{doorbell_index:x} me={me} pipe={pipe} queue={queue} "
                 f"mqd=0x{mqd_addr:x} wptr=0x{wptr_addr:x}",
+                flush=True,
+            )
+        return True
+
+    def _amdgpu_compute_state(self):
+        """Read the SET_SH_REG-deposited compute dispatch state from BAR5.
+
+        Returns a dict with shader VA, workgroup thread dims, resource
+        descriptors, and the first 16 USER_DATA scalar regs (kernarg ptr +
+        descriptor table entries). Returns None if BAR5 isn't large enough."""
+        bar5 = self.bars.get(5)
+        if bar5 is None or AMDGPU_BAR5_COMPUTE_USER_DATA_0 + 64 > len(bar5):
+            return None
+        pgm_lo = struct.unpack_from("<I", bar5, AMDGPU_BAR5_COMPUTE_PGM_LO)[0]
+        pgm_hi = struct.unpack_from("<I", bar5, AMDGPU_BAR5_COMPUTE_PGM_HI)[0]
+        # COMPUTE_PGM_LO/HI store the shader byte address right-shifted by 8
+        # (256-byte alignment). Recompose the full 40-bit GPU VA.
+        shader_va = ((pgm_hi & 0xFF) << 40) | (pgm_lo << 8)
+        return {
+            "shader_va": shader_va,
+            "num_thread_x": struct.unpack_from(
+                "<I", bar5, AMDGPU_BAR5_COMPUTE_NUM_THREAD_X
+            )[0] & 0xFFFF,
+            "num_thread_y": struct.unpack_from(
+                "<I", bar5, AMDGPU_BAR5_COMPUTE_NUM_THREAD_Y
+            )[0] & 0xFFFF,
+            "num_thread_z": struct.unpack_from(
+                "<I", bar5, AMDGPU_BAR5_COMPUTE_NUM_THREAD_Z
+            )[0] & 0xFFFF,
+            "rsrc1": struct.unpack_from("<I", bar5, AMDGPU_BAR5_COMPUTE_PGM_RSRC1)[0],
+            "rsrc2": struct.unpack_from("<I", bar5, AMDGPU_BAR5_COMPUTE_PGM_RSRC2)[0],
+            "user_data": [
+                struct.unpack_from(
+                    "<I", bar5, AMDGPU_BAR5_COMPUTE_USER_DATA_0 + i * 4
+                )[0]
+                for i in range(16)
+            ],
+        }
+
+    def _amdgpu_gfx_dispatch_direct(self, count, ring_base, ring_size_dw, rptr, label="gfx"):
+        """PACKET3_DISPATCH_DIRECT — launch a compute workgroup grid.
+        Layout: header, dim_x, dim_y, dim_z, dispatch_initiator.
+
+        For now we don't *execute* the shader (that's the ../gpu repo's
+        job). We extract the dispatch parameters, peek at the shader bytes
+        through the VM walker, and log them so the path is visible. If the
+        peek succeeds the bytes can later be handed to a GCN3 emulator."""
+        if count < 3:
+            return False
+        dim_x = self._amdgpu_gfx_read_dw(ring_base, ring_size_dw, rptr + 1, label)
+        dim_y = self._amdgpu_gfx_read_dw(ring_base, ring_size_dw, rptr + 2, label)
+        dim_z = self._amdgpu_gfx_read_dw(ring_base, ring_size_dw, rptr + 3, label)
+        if None in (dim_x, dim_y, dim_z):
+            return False
+        initiator = None
+        if count >= 4:
+            initiator = self._amdgpu_gfx_read_dw(
+                ring_base, ring_size_dw, rptr + 4, label
+            )
+        st = self._amdgpu_compute_state()
+        if st is None:
+            return True
+        shader_va = st["shader_va"]
+        # Compute IBs run with the same VM context as the IB itself.
+        peek_bytes = max(16, self.args.amdgpu_shader_peek_bytes)
+        peek = self._amdgpu_gpu_read(shader_va, peek_bytes) if shader_va else None
+        peek_hex = peek[:16].hex() if peek else "n/a"
+        if self.args.trace_access:
+            print(
+                f"[vfio-fakegpu] amdgpu {label} dispatch-direct "
+                f"grid={dim_x}x{dim_y}x{dim_z} "
+                f"tg={st['num_thread_x']}x{st['num_thread_y']}x{st['num_thread_z']} "
+                f"shader_va=0x{shader_va:x} rsrc1=0x{st['rsrc1']:08x} "
+                f"rsrc2=0x{st['rsrc2']:08x} "
+                f"user_data[0..3]={[hex(x) for x in st['user_data'][:4]]} "
+                f"initiator={initiator} shader_first16={peek_hex}",
+                flush=True,
+            )
+        if peek and self.args.amdgpu_dispatch_dump_dir:
+            self._amdgpu_dispatch_dump(
+                label, dim_x, dim_y, dim_z, st, peek, initiator
+            )
+        return True
+
+    def _amdgpu_dispatch_dump(self, label, dim_x, dim_y, dim_z, st, shader_bytes, initiator):
+        """Write a self-contained dispatch dump: shader bytes + JSON metadata.
+
+        Layout per dispatch (atomically named):
+          dispatch_NNN.json — grid, threadgroup, rsrc, user_data, vmid
+          shader_NNN.bin    — raw shader bytes read from guest memory
+
+        This is the hand-off format an ISA emulator (e.g. ../gpu's Gpu.AmdEmu)
+        would consume: load shader_NNN.bin as the GCN3 program, read JSON for
+        the kernel parameters, walk USER_DATA[0..15] to find kernarg pointers
+        (which in turn point into guest RAM the emulator can also read)."""
+        import json
+        import os as os_mod
+        os_mod.makedirs(self.args.amdgpu_dispatch_dump_dir, exist_ok=True)
+        if not hasattr(self, "_amdgpu_dispatch_counter"):
+            self._amdgpu_dispatch_counter = 0
+        idx = self._amdgpu_dispatch_counter
+        self._amdgpu_dispatch_counter += 1
+        base = os_mod.path.join(
+            self.args.amdgpu_dispatch_dump_dir, f"dispatch_{idx:04d}"
+        )
+        with open(base + ".bin", "wb") as fh:
+            fh.write(shader_bytes)
+        # If USER_DATA[0:1] looks like a GPU VA in the user VM aperture
+        # (anything below the GART aperture and not in the BAR-mapped VRAM
+        # region), dump the page at that VA — an ISA emulator that wants to
+        # execute the shader's s_load_* needs to know what the kernarg buffer
+        # contains.
+        karg_lo = st["user_data"][0]
+        karg_hi = st["user_data"][1]
+        karg_va = (karg_hi << 32) | karg_lo
+        karg_dump_path = None
+        karg_bytes = None
+        if karg_va and karg_va < AMDGPU_GART_START:
+            karg_bytes = self._amdgpu_gpu_read(karg_va, 4096)
+            if karg_bytes is not None:
+                karg_dump_path = base + ".kernarg.bin"
+                with open(karg_dump_path, "wb") as fh:
+                    fh.write(karg_bytes)
+        meta = {
+            "ring": label,
+            "vmid": self.amdgpu_current_vmid,
+            "shader_va": st["shader_va"],
+            "shader_size": len(shader_bytes),
+            "grid_x": dim_x,
+            "grid_y": dim_y,
+            "grid_z": dim_z,
+            "threadgroup_x": st["num_thread_x"],
+            "threadgroup_y": st["num_thread_y"],
+            "threadgroup_z": st["num_thread_z"],
+            "compute_pgm_rsrc1": st["rsrc1"],
+            "compute_pgm_rsrc2": st["rsrc2"],
+            "user_data": st["user_data"],
+            "kernarg_va": karg_va if karg_dump_path else None,
+            "kernarg_size": len(karg_bytes) if karg_bytes else 0,
+            "kernarg_bin": (
+                os_mod.path.basename(karg_dump_path) if karg_dump_path else None
+            ),
+            "dispatch_initiator": initiator,
+            "isa": "amdgcn-gfx803",
+            "format": 1,
+        }
+        with open(base + ".json", "w") as fh:
+            json.dump(meta, fh, indent=2)
+        if self.args.trace_access:
+            print(
+                f"[vfio-fakegpu] amdgpu {label} dispatch-dump idx={idx} "
+                f"base={base} bytes={len(shader_bytes)}",
+                flush=True,
+            )
+
+    def _amdgpu_gfx_dispatch_indirect(self, count, ring_base, ring_size_dw, rptr, label="gfx"):
+        """PACKET3_DISPATCH_INDIRECT — workgroup count read from memory.
+        For now we just log the parameter buffer address; same caveat as
+        dispatch_direct, no actual shader execution."""
+        if count < 1:
+            return False
+        param_lo = self._amdgpu_gfx_read_dw(ring_base, ring_size_dw, rptr + 1, label)
+        param_hi = self._amdgpu_gfx_read_dw(ring_base, ring_size_dw, rptr + 2, label)
+        initiator = self._amdgpu_gfx_read_dw(ring_base, ring_size_dw, rptr + 3, label)
+        if None in (param_lo, param_hi, initiator):
+            return False
+        param_addr = (param_lo & 0xFFFFFFFC) | (param_hi << 32)
+        st = self._amdgpu_compute_state()
+        shader_va = st["shader_va"] if st else 0
+        if self.args.trace_access:
+            print(
+                f"[vfio-fakegpu] amdgpu {label} dispatch-indirect "
+                f"param_addr=0x{param_addr:x} "
+                f"shader_va=0x{shader_va:x} initiator=0x{initiator:08x}",
                 flush=True,
             )
         return True
@@ -4029,6 +4220,19 @@ def main():
     parser.add_argument("--amdgpu-polaris-shim", action="store_true")
     parser.add_argument("--amdgpu-vram-mb", type=parse_int, default=16)
     parser.add_argument("--amdgpu-count-low-vram-pixels", action="store_true")
+    parser.add_argument(
+        "--amdgpu-dispatch-dump-dir",
+        default=None,
+        help="When set, every compute DISPATCH_DIRECT writes "
+             "dispatch_NNN.json + shader_NNN.bin into this directory. "
+             "Self-contained hand-off format for downstream ISA emulators.",
+    )
+    parser.add_argument(
+        "--amdgpu-shader-peek-bytes",
+        type=parse_int,
+        default=64,
+        help="How many bytes of shader to read (and dump) per dispatch.",
+    )
     parser.add_argument("--probe-no-fb", action="store_true")
     parser.add_argument("--trace-jsonl")
     parser.add_argument("--trace-jsonl-hash-over", type=parse_int, default=-1)
