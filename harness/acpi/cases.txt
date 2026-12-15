@@ -1,0 +1,9 @@
+# name: tables (harness/acpi/corpus), DSDT first. Golden = ACPICA oracle output.
+q35 q35.dsdt
+pc pc.dsdt
+q35bridge q35bridge.dsdt
+ops1 ops1.aml
+ops2 ops2.aml
+touchpad_gpio q35.dsdt slot15.aml tp_gpio.aml
+touchpad_apic q35.dsdt slot15.aml tp_apic.aml
+ec q35.dsdt ec.aml
