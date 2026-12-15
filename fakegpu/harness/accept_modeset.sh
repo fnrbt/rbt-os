@@ -12,7 +12,7 @@
 #   command is written to the model ctl file; needs a model with --ctl-file).
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." 2>/dev/null && pwd)"
-[[ -x "$ROOT/scripts/run_fake_gpu_vfio_user.sh" ]] || ROOT=/home/dave/Dev/fsc
+[[ -x "$ROOT/scripts/run_fake_gpu_vfio_user.sh" ]] || { echo "accept_modeset: cannot find the repo root (set ROOT)" >&2; exit 2; }
 export WORKDIR="${WORKDIR:-$ROOT/fakegpu/runs/accept-modeset-$(date +%m%d-%H%M%S)-$$}"
 mkdir -p "$WORKDIR"; WORKDIR="$(cd "$WORKDIR" && pwd)"
 export BACKEND_MODE="${BACKEND_MODE:-inqemu}"

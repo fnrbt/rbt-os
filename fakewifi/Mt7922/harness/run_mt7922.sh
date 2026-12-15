@@ -19,7 +19,7 @@ set -uo pipefail
 H="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$H/../../.." && pwd)"
 # the repo with fakegpu/qemu and the kernel cache (ROOT itself, unless run from an overlay)
-REPO="${REPO:-$ROOT}"; [[ -d "$REPO/fakegpu/qemu" ]] || REPO=/home/dave/Dev/fsc
+REPO="${REPO:-$ROOT}"; [[ -d "$REPO/fakegpu/qemu" ]] || { echo "run_mt7922: no fakegpu/qemu under $REPO (set REPO)" >&2; exit 2; }
 export TMPDIR="${TMPDIR_TRACKX2:-/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackX2/tmp}"
 mkdir -p "$TMPDIR"
 unset DISPLAY WAYLAND_DISPLAY

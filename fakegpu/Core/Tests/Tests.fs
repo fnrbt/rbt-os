@@ -1944,7 +1944,7 @@ let testBars () =
     check "bar32" (h2.M.Bars |> List.forall (fun x -> not x.Is64 && not x.Prefetchable))
 
 let testStolenSeed () =
-    let seed = "/home/dave/Dev/fsc/fakegpu/harness/reference/seed_gop_1024x768.json"
+    let seed = System.IO.Path.Combine(__SOURCE_DIRECTORY__, "../../harness/reference/seed_gop_1024x768.json")
     let o = ModelOptions.parse (Array.append canonicalArgv [| "--seed-state"; seed |])
     checkEq "seed adopts stolen mb" 128 o.StolenMb
     checkEq "seed adopts stolen base" 0x28000000UL o.StolenBase
