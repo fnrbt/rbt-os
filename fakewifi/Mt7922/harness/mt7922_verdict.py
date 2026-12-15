@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Strict Linux-mt7921e verdict for the fakewifi MT7922 model.
+
+Usage: mt7922_verdict.py RUNDIR [--tests "..."] [--json FILE]
+
+RUNDIR (from run_mt7922.sh) holds serial.log (guest "[t] ..." result lines and
+raw dmesg between "[probe] dmesg-begin/-end") and model.log.
+Each check is PASS / FAIL / SKIP.  Any FAIL -> exit 1.
+"""
+import argparse, json, os, re, sys
+
+DRV = r"(mt7921e|mt7921|mt76|mt792x|ieee80211 phy\d+|phy\d+:|wlan\d|cfg80211)"
+BAD = [
+    (r"Message [0-9a-f]+ \(seq \d+\) timeout", "mcu-timeout"),
+    (r"Timeout for (driver own|initializing firmware)|driver own failed|firmware own failed", "own-timeout"),
+    (r"hardware init failed|Failed to (get patch semaphore|start patch|send patch|send firmware|start WM firmware|release patch semaphore)|Download request failed|Invalid firmware", "fw-load"),
+    (r"chip reset|Chip reset|coredump|fw_assert|Firmware assert", "chip-reset"),
+    (r"Access currently unsupported address", "bad-address"),
+    (r"register device failed|register debugfs failed|thermal init failed", "register"),
+    (r"failed|Failed|error|Error|timeout|Timeout|timed out", "driver-error"),
+]
+KERNEL_BAD = [
+    (r"WARNING:|BUG:|Oops|Call Trace|general protection|kernel panic|hung_task|soft lockup|rcu.*stall", "kernel-splat"),
+    (r"irq \d+: nobody cared|Disabling IRQ", "irq-storm"),
+]
+# Lines that are fine on any machine (no regulatory db signature check in the initrd, etc.)
+ADVISORY = [
+    r"cfg80211: Loading compiled-in X\.509 certificates",
+    r"cfg80211: loaded regulatory\.db",
+    r"failed to load regulatory\.db",
+    r"Direct firmware load for regulatory\.db",
+    r"ASPM: ",
+]
+EXPECT = [
+    (r"ASIC revision: 7922", "asic-revision"),
+    (r"HW/SW Version: 0x[0-9a-f]+, Build Time:", "patch-loaded"),
+    (r"WM Firmware Version: .*Build Time:", "wm-loaded"),
+]
+
+
+def read(p):
+    try:
+        with open(p, "rb") as f:
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def dmesg_lines(serial):
+    m = re.search(r"\[probe\] dmesg-begin\r?\n(.*?)\[probe\] dmesg-end", serial, re.S)
+    out = []
+    for raw in (m.group(1) if m else "").splitlines():
+        raw = raw.rstrip("\r")
+        mm = re.match(r"<(\d+)>\[\s*[\d.]+\]\s?(.*)", raw)
+        if mm:
+            out.append((int(mm.group(1)) & 7, mm.group(2)))
+        elif raw.strip():
+            out.append((None, raw))
+    return out, bool(m)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("rundir")
+    ap.add_argument("--tests", default="probe up reload")
+    ap.add_argument("--json")
+    a = ap.parse_args()
+    serial = read(os.path.join(a.rundir, "serial.log"))
+    model = read(os.path.join(a.rundir, "model.log"))
+    tests = a.tests.split()
+    res = {}
+    notes = []
+
+    def check(name, ok, detail=""):
+        res[name] = {"verdict": "PASS" if ok else "FAIL", "detail": detail}
+
+    lines, have = dmesg_lines(serial)
+    check("dmesg-captured", have)
+    problems = []
+    for lvl, msg in lines:
+        if any(re.search(p, msg) for p in ADVISORY):
+            continue
+        for pat, tag in KERNEL_BAD:
+            if re.search(pat, msg):
+                problems.append(f"{tag}: {msg}")
+        if re.search(DRV, msg) or (lvl is not None and lvl <= 3 and re.search(r"mt79|wlan|phy", msg)):
+            for pat, tag in BAD:
+                if re.search(pat, msg):
+                    problems.append(f"{tag}: {msg}")
+                    break
+            else:
+                if lvl is not None and lvl <= 3:
+                    problems.append(f"err-level: {msg}")
+    check("dmesg-strict", not problems, "; ".join(problems[:12]))
+    text = "\n".join(m for _, m in lines)
+    for pat, tag in EXPECT:
+        check(tag, re.search(pat, text) is not None)
+
+    t = {}
+    for m in re.finditer(r"^\[t\] (\S+) (\S+)(.*)$", serial, re.M):
+        t.setdefault(m.group(1), []).append((m.group(2), m.group(3).strip()))
+    for name in ["probe", "up", "scan", "scan6g", "connect", "dhcp", "ping", "wpa2", "wpa3", "roam", "ps", "rfkill", "reload", "rmmod"]:
+        key = name
+        if name == "rmmod":
+            if "reload" not in tests:
+                continue
+        elif name not in tests and not (name in ("dhcp", "ping") and any(x in tests for x in ("connect", "wpa2", "wpa3"))):
+            res[name] = {"verdict": "SKIP", "detail": ""}
+            continue
+        r = t.get(key, [])
+        ok = bool(r) and all(v == "OK" for v, _ in r)
+        check(name, ok, " | ".join(d for _, d in r) if r else "no result line")
+    if "scan" in tests and res.get("scan", {}).get("verdict") == "PASS":
+        m = re.search(r"\[t\] scan OK bss=(\d+)", serial)
+        if m and int(m.group(1)) == 0:
+            res["scan"] = {"verdict": "FAIL", "detail": "no BSS found"}
+
+    if "scan6g" in tests and res.get("scan6g", {}).get("verdict") == "PASS":
+        if not re.search(r"\[t\] scan6g OK .*freq: ?6135", serial):
+            res["scan6g"] = {"verdict": "FAIL", "detail": "6 GHz AP (6g:37, 6135 MHz) not in the scan"}
+
+    if "ps" in tests and res.get("ps", {}).get("verdict") == "PASS":
+        d = re.findall(r"status: .*?ps dozes=(\d+) wakes=(\d+) tim_wakes=(\d+)", model)
+        if not d or int(d[-1][0]) == 0:
+            res["ps"] = {"verdict": "FAIL", "detail": "firmware never dozed (no PS in the model)"}
+        else:
+            res["ps"]["detail"] += f" [fw dozes={d[-1][0]} wakes={d[-1][1]} tim_wakes={d[-1][2]}]"
+    if "roam" in tests and res.get("roam", {}).get("verdict") == "PASS":
+        if not re.search(r"beacon loss on bss", model):
+            notes.append("roam: no firmware beacon-loss event (mac80211 detected the loss itself)")
+    # model self-check
+    msum = re.findall(r"(PASS|FAIL) fw=.*", model)
+    perr = re.findall(r"MCU protocol: .*", model)
+    check("model-protocol", not perr, "; ".join(perr[:6]))
+    unh = sorted(set(re.findall(r"unhandled (?:CE|EXT|UNI) \S+", model)))
+    check("model-commands", not unh, ", ".join(unh))
+    # model faults (exceptions in a handler, DMA fetch failures): the device itself broke
+    merr = re.findall(r"\] error: (.{0,160})", model)
+    check("model-errors", not merr, f"{len(merr)} error lines, first: {merr[0]}" if merr else "")
+    lints = re.findall(r"hw-lint: .*", model)
+    if lints:
+        notes.append(f"{len(lints)} hw-lint lines, first: {lints[0]}")
+    unk = re.findall(r"(unhandled \S+ \S+|unmodelled register 0x[0-9a-f]+|unknown tag \d+)", model)
+    if unk:
+        notes.append("model unknowns: " + ", ".join(sorted(set(unk))[:20]))
+
+    fail = [k for k, v in res.items() if v["verdict"] == "FAIL"]
+    for k, v in res.items():
+        print(f"{v['verdict']:4} {k:16} {v['detail'][:400]}")
+    for n in notes:
+        print("NOTE", n)
+    print("VERDICT:", "FAIL" if fail else "PASS")
+    if a.json:
+        with open(a.json, "w") as f:
+            json.dump({"checks": res, "notes": notes, "fail": fail}, f, indent=1)
+    return 1 if fail else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

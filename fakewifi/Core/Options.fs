@@ -1,0 +1,80 @@
+/// Model flags (QEMU `args=` string, split on whitespace).
+namespace FakeWifi
+
+open System
+
+type WifiOptions =
+    { /// PCI device id: 0x51F0 (ADL-P CNVi) or 0x7AF0 (ADL-S CNVi).
+      DeviceId: int
+      Revision: int
+      SubsysVendor: int
+      SubsysDevice: int
+      /// Decompressed firmware image the guest will load (the model's "personality").
+      Firmware: string
+      /// Station MAC address (OTP); None = from the QEMU mac= property.
+      Mac: byte[] option
+      /// Radio environment description (APs); "" = built-in default set.
+      Env: string
+      /// Hardware rfkill switch asserted at power-on.
+      RfKill: bool
+      /// Log every host command / notification.
+      TraceCmds: bool
+      /// Log every register access.
+      TraceRegs: bool
+      /// Firmware host-command latency (ns).
+      CmdLatencyNs: int64
+      Verbose: bool }
+
+module WifiOptions =
+    let defaults =
+        { DeviceId = 0x51F0; Revision = 0x01; SubsysVendor = 0x8086; SubsysDevice = 0x0090
+          Firmware = "/lib/firmware/iwlwifi-so-a0-gf-a0-89.ucode"
+          Mac = None; Env = ""; RfKill = false; TraceCmds = false; TraceRegs = false
+          CmdLatencyNs = 30_000L; Verbose = false }
+
+    let parseInt (s: string) =
+        let s = s.Trim()
+        if s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) then Convert.ToInt64(s.Substring 2, 16) else int64 s
+
+    let parseMac (s: string) =
+        let parts = s.Split(':', '-')
+        if parts.Length <> 6 then failwith ("bad MAC " + s)
+        parts |> Array.map (fun p -> Convert.ToByte(p, 16))
+
+    let parse (argv: string[]) : WifiOptions =
+        let mutable o = defaults
+        let mutable i = 0
+        let value () =
+            if i + 1 >= argv.Length then failwith (argv.[i] + " expects a value")
+            i <- i + 1
+            argv.[i]
+        while i < argv.Length do
+            let a = argv.[i]
+            let a, inline' =
+                match a.IndexOf '=' with
+                | n when a.StartsWith "--" && n > 0 -> a.Substring(0, n), Some(a.Substring(n + 1))
+                | _ -> a, None
+            let v () = match inline' with Some x -> x | None -> value ()
+            match a with
+            | "--device-id" -> o <- { o with DeviceId = int (parseInt (v ())) }
+            | "--platform" ->
+                match (v ()).ToLowerInvariant() with
+                | "adl-p" -> o <- { o with DeviceId = 0x51F0 }
+                | "adl-s" -> o <- { o with DeviceId = 0x7AF0 }
+                | p -> failwith ("unknown platform " + p)
+            | "--revision" -> o <- { o with Revision = int (parseInt (v ())) }
+            | "--subsys" ->
+                let s = (v ()).Split(':')
+                o <- { o with SubsysVendor = int (parseInt ("0x" + s.[0])); SubsysDevice = int (parseInt ("0x" + s.[1])) }
+            | "--fw" -> o <- { o with Firmware = v () }
+            | "--mac" -> o <- { o with Mac = Some(parseMac (v ())) }
+            | "--env" -> o <- { o with Env = v () }
+            | "--rfkill" -> o <- { o with RfKill = true }
+            | "--trace-cmds" -> o <- { o with TraceCmds = false }
+            | "--trace-regs" -> o <- { o with TraceRegs = true }
+            | "--cmd-latency-us" -> o <- { o with CmdLatencyNs = parseInt (v ()) * 1000L }
+            | "--verbose" -> o <- { o with Verbose = true }
+            | "--hw-lint" -> ()
+            | _ -> failwith ("unknown model flag " + a)
+            i <- i + 1
+        o

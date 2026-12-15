@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Emulated Intel Wi-Fi 6E AX211 (CNVi 8086:51F0 / 8086:7AF0) for Linux iwlwifi/iwlmvm and the fsc OS. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>FakeWifi.Core</AssemblyName>
+    <RootNamespace>FakeWifi</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarnOn>3390</WarnOn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Bytes.fs" />
+    <Compile Include="Options.fs" />
+    <Compile Include="Ucode.fs" />
+    <Compile Include="Regs.fs" />
+    <Compile Include="CmdNames.fs" />
+    <Compile Include="PciConfig.fs" />
+    <Compile Include="Trans.fs" />
+    <Compile Include="Fw.fs" />
+    <Compile Include="Regd.fs" />
+    <Compile Include="Mvm.fs" />
+    <Compile Include="Radio.fs" />
+    <Compile Include="Ops.fs" />
+    <Compile Include="Sta.fs" />
+    <Compile Include="Device.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Air/FakeWifi.Air.fsproj" />
+  </ItemGroup>
+</Project>

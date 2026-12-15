@@ -1,0 +1,69 @@
+/// Intel Wi-Fi 6E AX211 (CNVi, PCI 8086:51F0 ADL-P / 8086:7AF0 ADL-S, MAC
+/// SO + CRF GF) as Linux iwlwifi/iwlmvm sees it.
+namespace FakeWifi
+
+open System
+open FakeWifi.Air
+
+type WifiDevice(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, qemuMac: byte[] option) =
+    let log (level: int) (msg: string) = host.Log(level, msg)
+    let ucode =
+        try Ucode.parse opts.Firmware
+        with ex -> failwith ($"firmware image {opts.Firmware}: {ex.Message}")
+    let mac = match opts.Mac, qemuMac with
+              | Some m, _ -> m
+              | None, Some m -> m
+              | None, None -> [| 0x00uy; 0x93uy; 0x37uy; 0x10uy; 0x20uy; 0x30uy |]
+    let trans = Transport(opts, host, clock, ucode)
+    let fw = Firmware(opts, trans, ucode, log)
+    let mutable pci : PciConfig = Unchecked.defaultof<_>
+    let mediumLog = { new IMediumLog with member _.Log(l, m) = host.Log(l, m) }
+    let uplink = { new IUplink with member _.Send(eth) = host.HasBackend && host.Send(eth, eth.Length) }
+    let env = Environment(clock, mediumLog, uplink, opts.Env)
+    do env.Build()
+    let radio = Radio(fw, env, mac)
+    do
+        pci <- PciConfig((fun () -> log 0 "FLR"; trans.DeviceReset()), (fun o n -> log 0 ($"power D{o} -> D{n}")))
+        trans.OnFwStart <- (fun () -> fw.Start())
+        trans.OnFwStop <- (fun () -> fw.Stop(); radio.Reset())
+        trans.OnDoorbell <- (fun v -> fw.Doorbell v)
+        trans.OnHostCommand <- (fun g c v s d -> fw.HostCommand g c v s d)
+        trans.SetMac mac
+        Mvm.register fw opts mac
+        Mvm.registerConfig fw
+        Ops.register fw radio
+        Sta.register fw radio
+        log 0 ($"AX211 8086:{opts.DeviceId:x4} rev {opts.Revision:x2} subsys {opts.SubsysVendor:x4}:{opts.SubsysDevice:x4} fw {ucode.Human} ({ucode.VersionString}) {ucode.CmdVersions.Count} cmd versions mac {Le.mac mac 0}")
+
+    member _.VendorId = 0x8086
+    member _.DeviceId = opts.DeviceId
+    member _.Revision = opts.Revision
+    member _.Mac = mac
+    member _.Pci = pci
+    member _.Trans = trans
+    member _.Fw = fw
+    member _.BarRead(off, buf, len) = trans.BarRead(off, buf, len)
+    member _.BarWrite(off, buf, len) = trans.BarWrite(off, buf, len)
+    member _.CanReceive = true
+    member _.Env = env
+    member _.Radio = radio
+    /// Ethernet frame from the QEMU netdev (the APs' wired side).
+    member _.Receive(frame: byte[], len: int) : int =
+        env.UplinkReceive(if frame.Length = len then frame else frame.[0 .. len - 1])
+        len
+    member _.BackendLinkChanged(_up: bool) = ()
+    member _.PowerOn() = trans.PowerOn()
+    member _.DeviceReset() = trans.DeviceReset(); pci.Reset()
+    member _.Errors = Seq.append trans.Errors fw.Errors |> List.ofSeq
+    member this.Passed = List.isEmpty this.Errors
+    member this.Summary() =
+        let e = this.Errors
+        let first = e |> List.truncate 10 |> String.concat " | "
+        $"{trans.Summary()} cmds={fw.CmdCount} fw_errors={fw.Errors.Count} fw_warns={fw.Warns.Count} {first}"
+    member _.Control(cmd: string) : int =
+        match cmd.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries) with
+        | [| "rfkill"; "on" |] -> trans.SetRfkill true; 0
+        | [| "rfkill"; "off" |] -> trans.SetRfkill false; 0
+        | [| "status" |] -> log 0 (fw.Trans.Summary()); log 0 (env.Control "aps"); 0
+        | a when a.Length >= 1 && (a.[0] = "ap" || a.[0] = "aps") -> log 0 (env.Control(cmd.Trim())); 0
+        | _ -> log 1 ("unknown control command: " + cmd); 1
