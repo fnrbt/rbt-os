@@ -1542,6 +1542,50 @@ def drop_known(W, passed):
         W.note(f"registered known failure(s) PASS on the landed tree, auto-unregistered: {'; '.join(gone)}")
 
 
+UNREG_ON_LAND = STATE / "unregister-on-land.txt"
+
+
+def unregister_on_land(W, landed):
+    """Coordinator rules "WHEN<TAB>ITEM[<TAB>note]" in STATE/unregister-on-land.txt:
+    when a set matching WHEN (a track, or TRACK/SET-ID) lands, ITEM leaves
+    known-owner.txt (commented out with the wave id) and the rule is retired."""
+    try:
+        rules = UNREG_ON_LAND.read_text().splitlines()
+    except OSError:
+        return
+    keys = {s["track"] for s in landed} | {f"{s['track']}/{s['id']}" for s in landed}
+    fire, rest = {}, []
+    for l in rules:
+        f = l.split("\t")
+        if l.strip() and not l.startswith("#") and len(f) >= 2 and f[0].strip() in keys:
+            fire[f[1].strip()] = f[0].strip()
+            rest.append(f"# fired {time.strftime('%F %T')} in wave {W.id}: {l}")
+        else:
+            rest.append(l)
+    if not fire:
+        return
+    try:
+        lines = OWNED_FAIL.read_text().splitlines()
+    except OSError:
+        lines = []
+    out, gone = [], []
+    for l in lines:
+        it = l.partition("\t")[0].strip()
+        if it in fire and not l.startswith("#"):
+            out.append(f"# unregistered {time.strftime('%F %T')} ({fire[it]} landed in wave {W.id}; coordinator rule): {l}")
+            gone.append(f"{it} [{fire[it]} landed]")
+        else:
+            out.append(l)
+    if gone:
+        tmp = OWNED_FAIL.with_suffix(f".{os.getpid()}")
+        tmp.write_text("\n".join(out) + "\n")
+        os.replace(tmp, OWNED_FAIL)
+        W.note(f"registered known failure(s) unregistered on landing (coordinator rule): {'; '.join(gone)}")
+    tmp = UNREG_ON_LAND.with_suffix(f".{os.getpid()}")
+    tmp.write_text("\n".join(rest) + "\n")
+    os.replace(tmp, UNREG_ON_LAND)
+
+
 def record_known_fails(bid, items):
     try:
         kf = json.loads(KNOWN_FAIL.read_text())
@@ -1873,6 +1917,10 @@ def finish(W, rep, S_id, new_id, subs):
             register_landed_claims(W.id, rep["landed"])
         except Exception as e:
             W.note(f"could not register landed claims: {e}")
+        try:
+            unregister_on_land(W, rep["landed"])
+        except Exception as e:
+            W.note(f"unregister-on-land failed: {e}")
         try:
             publish_models(W, rep["landed"])
         except Exception as e:
