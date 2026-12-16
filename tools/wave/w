@@ -1206,8 +1206,10 @@ def materialize(man, dest):
     for c in ROOT.iterdir():
         scoped_dir = c.is_dir() and not c.is_symlink() and scope_top(c.name)
         tracked_file = c.is_file() and not c.is_symlink() and root_file_tracked(c.name)
-        if not scoped_dir and not tracked_file:
-            (dest / c.name).symlink_to(c)        # .cache (shared b store), bin, tools, docs, ...
+        if c.name == ".cache" and c.is_dir():
+            private_cache(c, dest / ".cache")
+        elif not scoped_dir and not tracked_file:
+            (dest / c.name).symlink_to(c)        # bin, tools, docs, ...
     for top in ROOT.iterdir():
         if not top.is_dir() or top.is_symlink() or not scope_top(top.name):
             continue
@@ -1217,7 +1219,9 @@ def materialize(man, dest):
             keep = []
             for d in dns:
                 k = dir_kind(str(rd / d))
-                if os.path.islink(os.path.join(dp, d)) or k == "link":
+                if d == "runs" and k == "link" and not os.path.islink(os.path.join(dp, d)):
+                    private_runs(Path(dp) / d, dest / rd / d)
+                elif os.path.islink(os.path.join(dp, d)) or k == "link":
                     (dest / rd / d).symlink_to(Path(dp) / d)
                 elif k == "walk":
                     keep.append(d)
@@ -1236,6 +1240,28 @@ def materialize(man, dest):
         shutil.copyfile(blob(s, exe), p)
         os.chmod(p, 0o755 if exe else 0o644)
     link_siblings(dest)
+
+
+SHARED_CACHE = {"b", "wave", ".gitignore"}     # tree/.cache entries that stay shared (b store, w state)
+
+
+def private_cache(shared, d):
+    """12-16 (G4, N2): concurrent candidate trees must not share mutable work dirs.
+    tree/.cache is the tree's own dir; only the b store and w state link to the
+    shared ones.  Claims' fixed work dirs ($ROOT/.cache/X) are then per tree."""
+    d.mkdir()
+    for n in SHARED_CACHE:
+        if (shared / n).exists():
+            (d / n).symlink_to(shared / n)
+
+
+def private_runs(shared, d):
+    """A tree's own runs/ dir (fixed run NAMEs no longer collide across trees);
+    hidden entries (.kernel, .deps: caches) still link to the shared ones."""
+    d.mkdir(parents=True, exist_ok=True)
+    for c in shared.iterdir() if shared.is_dir() else []:
+        if c.name.startswith(".") and c.name != ".tmp":
+            (d / c.name).symlink_to(c)
 
 
 def link_siblings(dest):
