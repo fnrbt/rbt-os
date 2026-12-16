@@ -936,18 +936,41 @@ def prio_waiting(d):
     return False
 
 
+def pin_dirs():
+    """The pin dirs of every enclosing `b run` (a claim `b run`s a harness that `b run`s
+    again: 12-16 N2.4's outer --timeout saw no queue marker, they went to the inner dir)."""
+    ds = [d for d in (os.environ.get("B_PIN_DIRS") or "").split(":") + [os.environ.get("B_PIN_DIR") or ""] if d]
+    return [Path(d) for d in dict.fromkeys(ds) if os.path.isdir(d)]
+
+
+class _Marks:
+    def __init__(self, paths):
+        self.paths = paths
+
+    def unlink(self, missing_ok=True):
+        for f in self.paths:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+
+
+def mark_all(name, text):
+    """Write PIN/name into every enclosing pin dir; -> _Marks (unlink()) or None."""
+    out = []
+    for d in pin_dirs():
+        try:
+            (d / name).write_text(text)
+            out.append(d / name)
+        except OSError:
+            pass
+    return _Marks(out) if out else None
+
+
 def queue_mark(kind):
-    """A marker in the calling b run's pin dir while this process waits in a queue
-    (b run --timeout does not count that time).  Returns the path or None."""
-    pd = os.environ.get("B_PIN_DIR")
-    if not pd or not os.path.isdir(pd):
-        return None
-    f = Path(pd) / f"{kind}-waiting.{os.getpid()}.{threading.get_ident()}"
-    try:
-        f.write_text(time.strftime("%T") + "\n")
-        return f
-    except OSError:
-        return None
+    """A marker in the calling b runs' pin dirs while this process waits in a queue
+    (b run --timeout does not count that time).  Returns a _Marks or None."""
+    return mark_all(f"{kind}-waiting.{os.getpid()}.{threading.get_ident()}", time.strftime("%T") + "\n")
 
 
 def acquire_slot(what, escape=None, track=None):
@@ -1334,9 +1357,7 @@ def vm_acquire(weight, pid, tag, mem=1024):
     said = False
     stamp = VMDIR / "last-admit"
     pin = Path(os.environ["B_PIN_DIR"]) if os.environ.get("B_PIN_DIR") else None
-    qmark = pin / f"vm-waiting.{me}" if pin and pin.is_dir() else None
-    if qmark:
-        qmark.write_text(f"{tag[:100]}\n")      # b run --timeout does not count queued time
+    qmark = mark_all(f"vm-waiting.{me}", f"{tag[:100]}\n")      # b run --timeout does not count queued time
 
     def killed(sig, _f):
         w_ = (time.time() - t0) / 60
@@ -1344,7 +1365,7 @@ def vm_acquire(weight, pid, tag, mem=1024):
               f"NOT RUN -- this is no test result. Use `b run --timeout N` (counts from slot "
               f"acquisition), not an outer `timeout` ====", file=sys.stderr, flush=True)
         if pin and pin.is_dir():
-            (pin / "killed-queued").write_text(f"waited {w_:.1f} min ({tag[:100]})\n")
+            mark_all("killed-queued", f"waited {w_:.1f} min ({tag[:100]})\n")
         if qmark:
             qmark.unlink(missing_ok=True)
         wf.unlink(missing_ok=True)
@@ -1447,8 +1468,12 @@ def vm_acquire(weight, pid, tag, mem=1024):
             signal.signal(sg, h)
         if qmark:
             qmark.unlink(missing_ok=True)
-    if pin and pin.is_dir() and not (pin / "vm-started").exists():
-        (pin / "vm-started").write_text(f"{time.time():.0f}\n")
+    for d in pin_dirs():
+        if not (d / "vm-started").exists():
+            try:
+                (d / "vm-started").write_text(f"{time.time():.0f}\n")
+            except OSError:
+                pass
     waited = time.time() - t0
     if waited > 2:
         log(f"vm slot: got {weight} after {waited:.0f}s")
@@ -2852,7 +2877,8 @@ def cmd_run(argv):
             if r:
                 pins["efi"] = r
         env = dict(os.environ)
-        env.update(B_PINNED="1", B_PIN_DIR=str(P), B_PIN_ID=rid)
+        env.update(B_PINNED="1", B_PIN_DIR=str(P), B_PIN_ID=rid,
+                   B_PIN_DIRS=":".join([d for d in (os.environ.get("B_PIN_DIRS") or os.environ.get("B_PIN_DIR") or "").split(":") if d] + [str(P)]))
         try:
             hk, hd = host_env(env)
             pin_host_line = f"host       {hk:20} pinned    {hd}"
@@ -5373,7 +5399,7 @@ def cmd_selftest(args):
             fails.append(f"module global {name} is {type(globals().get(name)).__name__}, want {want.__name__}")
     salt = f"selftest-{os.getpid()}-{int(time.time())}"
     env = dict(os.environ, B_ROOT=str(ROOT), B_STORE=str(STORE), B_SALT=salt, B_DETACH="1")
-    for k in ("B_DETACHED", "B_PINNED", "B_PIN_DIR"):
+    for k in ("B_DETACHED", "B_PINNED", "B_PIN_DIR", "B_PIN_DIRS"):
         env.pop(k, None)
     comps = [a for a in args if not a.startswith("-")] or (["fsc"] if "--quick" in args else ["fsc", "efi", "qemu"])
     made = []
