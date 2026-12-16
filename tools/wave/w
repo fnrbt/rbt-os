@@ -2012,16 +2012,57 @@ KNOWN_FAIL = STATE / "known-fail.json"     # {baseline id: {item: failure signat
 OWNED_FAIL = STATE / "known-owner.txt"     # coordinator-registered: ITEM<TAB>OWNER: reason (never blocks)
 
 
-def owned_fails():
+def owned_rules():
+    """known-owner.txt lines: ITEM<TAB>OWNER: reason[<TAB>opts].  opts (space
+    separated): until=YYYY-MM-DDTHH:MM (entry ignored after that), only=REGEX
+    (scoped: exempt only when every FAIL/MISSING/... line of the item's log and
+    .note matches REGEX, e.g. one leg of multi-quick).  -> {item: (why, only)}"""
     out = {}
     try:
-        for l in OWNED_FAIL.read_text().splitlines():
-            it, _, why = l.partition("\t")
-            if it.strip() and not it.startswith("#"):
-                out[it.strip()] = why.strip() or "?"
+        lines = OWNED_FAIL.read_text().splitlines()
     except OSError:
-        pass
+        return out
+    for l in lines:
+        f = l.split("\t")
+        it = f[0].strip()
+        if not it or it.startswith("#"):
+            continue
+        why = (f[1].strip() if len(f) > 1 else "") or "?"
+        opts = dict(o.split("=", 1) for o in (f[2].split() if len(f) > 2 else []) if "=" in o)
+        if opts.get("until"):
+            try:
+                if time.time() > time.mktime(time.strptime(opts["until"], "%Y-%m-%dT%H:%M")):
+                    continue
+            except ValueError:
+                pass
+        out[it] = (why + (f" [until {opts['until']}]" if opts.get("until") else "")
+                   + (f" [only /{opts['only']}/]" if opts.get("only") else ""), opts.get("only"))
     return out
+
+
+def owned_fails():
+    return {it: why for it, (why, _) in owned_rules().items()}
+
+
+def owned_match(item, log, rules=None):
+    """The item is a registered known failure for this result (a scoped entry
+    only when all of its failure lines match the entry's pattern)."""
+    r = (rules if rules is not None else owned_rules()).get(item)
+    if not r:
+        return False
+    if not r[1]:
+        return True
+    bad = 0
+    for f in (Path(log), Path(log).with_suffix(".note")):
+        try:
+            txt = f.read_text(errors="replace")
+        except OSError:
+            continue
+        for l in txt.splitlines():
+            if re.search(r"\b(FAIL|FAILED|MISSING|NOTRUN|TIMEOUT|ERROR|CRASH)\b", l):
+                if not re.search(r[1], l):
+                    bad += 1
+    return bad == 0
 
 
 def fail_signature(log):
@@ -2226,7 +2267,8 @@ def attribute(W, S, ok, fails, res, tmpd):
     baseline, and all-minus-each-set."""
     S_id = manifest_id(S)
     owned = owned_fails()
-    own = sorted(f for f in fails if f in owned)
+    rules = owned_rules()
+    own = sorted(f for f in fails if f in owned and owned_match(f, res[f][1], rules))
     if own:
         W.note("registered known failure(s), never blocking: " + "; ".join(f"{f} [{owned[f]}]" for f in own))
         fails = [f for f in fails if f not in own]
@@ -2313,12 +2355,12 @@ def attribute_core(W, S, S_id, ok, fails, res, tmpd):
     # sets (e.g. a semantic conflict between two sets) = ambiguous: reject one,
     # preferring a set withdrawn by its owner, then the later-submitted set.
     if len(ok) > 1:
-        tolerated = set(pre) | set(known_fails(S_id, S)) | set(owned_fails()) \
+        tolerated = set(pre) | set(known_fails(S_id, S)) | {f for f, (_, o) in owned_rules().items() if not o} \
             | {f for f, (p_, _) in base.items() if not p_ and not f.startswith("claim:") and f != "check_all"}
         expl = []
         for s in ok:
             r = out.get(f"minus-{s['track']}", {})
-            if r and "check_all" not in r and all(p_ or f in tolerated for f, (p_, _) in r.items()) \
+            if r and "check_all" not in r and all(p_ or f in tolerated or owned_match(f, l_) for f, (p_, l_) in r.items()) \
                     and all(f in r for f in real if not f.startswith("claim:") and f != "check_all"):
                 expl.append(s)
         if expl:
