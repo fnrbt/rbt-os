@@ -1230,8 +1230,8 @@ def vm_acquire(weight, pid, tag, mem=1024):
         prio = float(os.environ.get("B_VM_PRIO") or 0)
     except ValueError:
         prio = 0
-    if not prio and rbt_class():
-        prio = 0.5                 # rbt: ahead of all non-gate VMs, behind gates (1)
+    if prio < 1 and rbt_class():
+        prio = 0.9                 # rbt (user: before all other OS work): gate 2 > spec 1 > rbt 0.9 > selftests 0.8 > ad-hoc
     track = vm_track(pid, tag)
     rec = {"owner": me, "owner_start": proc_start(me), "pid": pid, "weight": weight,
            "tag": tag[:200], "since": time.time(), "prio": prio, "track": track, "mem": mem}
