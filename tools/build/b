@@ -1505,12 +1505,15 @@ def pe_admit(reserve, what, escape=None, nowait=False):
     said, d = None, STORE / "locks"
     prio = build_prio()
     pmark = d / f"pe-prio.{os.getpid()}"
+    wmark = d / f"pe-wait.{os.getpid()}.{threading.get_ident()}"
     if prio:
         pmark.write_text(what[:100] + "\n")     # gates go first: others wait while this exists
+    wmark.write_text(f"{what[:100]}{' [PRIO]' if prio else ''} since {time.time():.0f}\n")   # for b status
     try:
         return _pe_admit(reserve, what, escape, nowait, prio, said, d)
     finally:
         pmark.unlink(missing_ok=True)
+        wmark.unlink(missing_ok=True)
 
 
 def _pe_admit(reserve, what, escape, nowait, prio, said, d):
@@ -2087,6 +2090,49 @@ def igt_used(argv, shadow):
     return dev_used("igt", argv, shadow)
 
 
+EFI_BOOT_WRAPPER = r'''#!/bin/sh
+# b (pinned run): log the OS EFI this QEMU boots from a fat: ESP dir -- w checks
+# it is the candidate's build or one compiled during this run, never a stale one
+for a in "$@"; do
+  case "$a" in
+    *fat:*) d=${a##*fat:}; d=${d#rw:}; d=${d%%,*}; f="$d/EFI/BOOT/BOOTX64.EFI"
+      if [ -f "$f" ]; then
+        echo "EFI-BOOT $(sha256sum "$f" | cut -c1-16) $(stat -L -c %Y "$f") $(date +%s) $f" >> "@LOG@" 2>/dev/null
+      fi ;;
+  esac
+done
+exec "@REAL@" "$@"
+'''
+
+
+def overlay_qemu(shadow, prefix, logf):
+    """The pinned QEMU prefix, with bin/qemu-system-x86_64 a logging wrapper
+    (EFI_BOOT_WRAPPER) around the real binary; everything else links to the build."""
+    try:
+        p = Path(OVERLAY["qemu"])
+        parent = materialize(shadow, p.parent)
+        dst = parent / p.name
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        elif dst.is_dir():
+            shutil.rmtree(dst)
+        dst.mkdir()
+        for c in Path(prefix).iterdir():
+            if c.name != "bin":
+                (dst / c.name).symlink_to(c)
+        (dst / "bin").mkdir()
+        for c in (Path(prefix) / "bin").iterdir():
+            if c.name == "qemu-system-x86_64":
+                w = dst / "bin" / c.name
+                w.write_text(EFI_BOOT_WRAPPER.replace("@LOG@", str(logf)).replace("@REAL@", str(c)))
+                w.chmod(0o755)
+            else:
+                (dst / "bin" / c.name).symlink_to(c)
+    except OSError as e:
+        log(f"qemu EFI-boot wrapper not installed ({e}); plain pin")
+        overlay(shadow, OVERLAY["qemu"], prefix)
+
+
 FALLBACKS = []   # pin fallbacks of this b run (recorded in pins.txt / FALLBACK.txt)
 
 
@@ -2235,7 +2281,7 @@ def cmd_run(argv):
         if "so" in pins:
             overlay(shadow, OVERLAY["so"] + "/libfakegpu_model.so", pins["so"][1])
         if "qemu" in pins:
-            overlay(shadow, OVERLAY["qemu"], Path(pins["qemu"][1]).parent.parent)
+            overlay_qemu(shadow, Path(pins["qemu"][1]).parent.parent, P / "efi-boots.txt")
         if "igt" in pins:
             overlay(shadow, "fakegpu/igt/out", Path(pins["igt"][1]).parent)
             env["B_PIN_IGT"] = str(Path(pins["igt"][1]).parent)
@@ -2803,7 +2849,10 @@ REMOTE_SHIMS = {
 }
 # auto mode only sends commands whose harness reads every guest-side host file
 # through MODROOT/BUSYBOX (others would mix in the remote host's busybox/firmware)
-REMOTE_AUTO_OK = re.compile(os.environ.get("B_REMOTE_AUTO_OK") or r"harness/multi/multi\.sh")
+# remote VM lane (night 12-16, user-approved): any in-tree harness/test script whose inputs b ships
+# (pinned QEMU bundle, models, EFI, the shadow tree); not commands naming paths outside the tree
+REMOTE_AUTO_OK = re.compile(os.environ.get("B_REMOTE_AUTO_OK")
+                            or r"(?:^|[\s/])(?:harness|scripts|fake\w+/(?:harness|multi))/\S+\.sh\b")
 def remote_needs_rtcwake(argv, shadow):
     """The command (or an IGT list / device guest script it names) suspends the guest."""
     txt = " ".join(argv)
@@ -2825,7 +2874,14 @@ def remote_needs_rtcwake(argv, shadow):
 
 
 REMOTE_SUSPEND = re.compile(r"suspend|rtcwake|s2idle|hibernat|\bresume\b", re.I)
-REMOTE_AUTO_NO = re.compile(r"\bsudo\b|\bdotnet\b|DISPLAY=")
+REMOTE_AUTO_NO = re.compile(r"\bsudo\b|\bdotnet\b|DISPLAY=|\bb slot\b|--emit-pe")
+
+
+def remote_outside_paths(argv):
+    """Absolute paths in the command outside the tree (scratchpads etc.): not shippable."""
+    root = str(ROOT)
+    return [p for p in re.findall(r"(?<![\w.])/(?:home|tmp|mnt|srv|opt)/[^\s'\";:,]+", " ".join(argv))
+            if not p.startswith(root + "/") and p != root]
 
 
 REMOTE_JOB = r'''#!/bin/bash
@@ -3371,15 +3427,15 @@ def remote_choice(argv=()):
     a local VM run is waiting or load1 > 14), 0/local = local.  Gates (priority
     lane, B_STRICT) default to local."""
     v = os.environ.get("B_REMOTE", "").strip()
-    if not v:      # default auto, except gates (priority lane / B_STRICT): those stay local
-        v = "0" if build_prio() or os.environ.get("B_STRICT", "0") not in ("", "0") else "auto"
+    if not v:      # default auto (dev runs and selftests too), except the landing gate: local
+        v = "0" if build_prio() else "auto"         # waves run B_BUILD_PRIO=1; selftests/spec 0
     if v in ("0", "local", "no", "off"):
         return None
     if v in REMOTE_HOSTS:
         return v
     if v == "auto":
         txt = " ".join(argv)
-        if not REMOTE_AUTO_OK.search(txt) or REMOTE_AUTO_NO.search(txt):
+        if not REMOTE_AUTO_OK.search(txt) or REMOTE_AUTO_NO.search(txt) or remote_outside_paths(argv):
             return None
         ws = vm_records("waiters")
         busy = len(ws) >= int(os.environ.get("B_REMOTE_AUTO_WAITERS") or 1)
@@ -4041,6 +4097,32 @@ def cmd_status(args):
     print(f"build slots: {len(held)}/{build_slots()} busy, {len(waiting)} waiting"
           + (f" (longest {waiting[0][1] / 60:.0f} min: {waiting[0][0]})" if waiting else "")
           + f"; set {BUILD_SLOT_DIR}/capacity to change (VM-run slots are separate)")
+    now = time.time()
+    for what, secs in waiting[:40]:
+        print(f"  build-slot wait {secs / 60:5.1f} min  {what}")
+    pw = []
+    for f in (STORE / "locks").glob("pe-wait.*"):
+        try:
+            if not pid_alive(int(f.name.split(".")[1])):
+                f.unlink(missing_ok=True)
+                continue
+            w_, _, since = f.read_text().strip().rpartition(" since ")
+            pw.append((now - float(since), w_))
+        except (OSError, ValueError, IndexError):
+            pass
+    toks = []
+    for i in range(PE_PAR):
+        try:
+            pid, res, *w_ = (STORE / "locks" / f"pe-par.{i}").read_text().split(None, 2)
+            if pid_alive(int(pid)):
+                toks.append(f"pid {pid} {_tree_rss_mb(int(pid)) >> 10}/{int(res) >> 10} GiB {' '.join(w_)[:60]}")
+        except (OSError, ValueError):
+            pass
+    print(f"OS compiles here (fsc --emit-pe): {len(toks)}/{PE_PAR} tokens"
+          + "".join(f"\n  running {t}" for t in toks)
+          + f"; {len(pw)} waiting for memory/token; MemAvailable {mem_available()} MiB")
+    for secs, w_ in sorted(pw, reverse=True)[:20]:
+        print(f"  OS-compile wait {secs / 60:5.1f} min  {w_}")
     vm_status()
     for l in remote_status_lines():
         print(l)
