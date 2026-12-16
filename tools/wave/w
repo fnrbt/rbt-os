@@ -845,6 +845,20 @@ def pending():
         rank = {}
     # user priority 12-16: the rbt switch's tracks (RC, RB*, K*) go first, then order.txt
     pr = prio_sets()
+    if pr:      # a prioritized set's pending --after chain goes first with it (else the batch defers it)
+        by = {m["track"]: m for m in out}
+        rank = {}
+        for m in out:
+            r = pr.get((m["track"], m["id"]), pr.get((m["track"], None)))
+            if r is None:
+                continue
+            todo = [m["track"]]
+            while todo:
+                t = todo.pop()
+                if t in by and rank.get(t, 1e9) > r:
+                    rank[t] = r
+                    todo += by[t].get("after") or []
+        pr = {(t, by[t]["id"]): r for t, r in rank.items()}
     return sorted(out, key=lambda m: (pr.get((m["track"], m["id"]), pr.get((m["track"], None), len(pr) + 1)),
                                       1 if m.get("untested") else 0, 0 if RBT_TRACK_RE.fullmatch(m["track"]) else 1,
                                       rank.get(m["track"], len(rank)), m.get("submitted_ns") or 0))
