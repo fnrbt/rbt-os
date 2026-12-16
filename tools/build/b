@@ -870,6 +870,26 @@ def build_prio():
     return bool(pids & set(_ancestors(os.getpid())))
 
 
+def listed_vm_prio():
+    """`b prio PID ... vm=N`: VM queue priority N for the listed pid's descendants
+    (coordinator bumps, e.g. a selftest that unblocks many sets)."""
+    try:
+        lines = (BUILD_SLOT_DIR / "prio").read_text().splitlines()
+    except OSError:
+        return 0
+    anc, p = set(_ancestors(os.getpid())), 0
+    for l in lines:
+        f = l.split()
+        if f and f[0].isdigit() and int(f[0]) in anc:
+            for t in f[1:]:
+                if t.startswith("vm="):
+                    try:
+                        p = max(p, float(t[3:]))
+                    except ValueError:
+                        pass
+    return p
+
+
 # user priority 12-16: the rbt compiler switch (tracks RC, RB*, K*) goes before all other
 # non-gate work -- build slots, OS-compile tokens, VM slots -- behind only landing gates
 RBT_TRACK_RE = re.compile(os.environ.get("B_RBT_TRACKS") or r"(?:RC|RB\d*|K\d*|Kdoc)(?:\.\d+)?")
@@ -1291,6 +1311,7 @@ def vm_acquire(weight, pid, tag, mem=1024):
         prio = float(os.environ.get("B_VM_PRIO") or 0)
     except ValueError:
         prio = 0
+    prio = max(prio, listed_vm_prio())
     if prio < 1 and rbt_class():
         prio = 0.9                 # rbt (user: before all other OS work): gate 2 > spec 1 > rbt 0.9 > selftests 0.8 > ad-hoc
     if prio < 2 and (os.environ.get("B_SGATE", "") not in ("", "0")
