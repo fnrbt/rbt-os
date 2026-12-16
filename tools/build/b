@@ -2064,7 +2064,7 @@ def pe_admit(reserve, what, escape=None, nowait=False):
     pmark = d / f"pe-prio.{os.getpid()}"
     wmark = d / f"pe-wait.{os.getpid()}.{threading.get_ident()}"
     if prio:
-        pmark.write_text(what[:100] + "\n")     # gates go first: others wait while this exists
+        pmark.write_text(what[:100] + f"\nsince {time.time():.0f}\n")     # gates go first: others wait while this exists
     wmark.write_text(f"{what[:100]}{' [PRIO]' if prio else ' [RBT]' if rbt_class() else ''} since {time.time():.0f}\n")   # for b status
     qm = queue_mark("pe")
     try:
@@ -2117,6 +2117,22 @@ def _pe_tokens_idle(d):
     return True
 
 
+def _pe_older_prio(d, t_mine):
+    """A live first-in-line (pe-prio) waiter that has waited longer than this one."""
+    me = os.getpid()
+    for f in d.glob("pe-prio.*"):
+        try:
+            pid = int(f.name.split(".")[1])
+            if pid == me or not pid_alive(pid):
+                continue
+            m = re.search(r"since (\d+)", f.read_text())
+            if m and int(m.group(1)) < t_mine - 1:
+                return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
 PE_AGE = float(os.environ.get("B_PE_AGE") or 1800)     # s: an OS compile waiting longer is treated like a gate's
 
 
@@ -2134,13 +2150,17 @@ def _pe_admit(reserve, what, escape, nowait, prio, said, d):
             # aging (12-16): a big compile starved for hours behind a stream of others: from now
             # on the others wait too (pe-prio marker), so memory drains to it
             prio = True
-            (d / f"pe-prio.{os.getpid()}").write_text(f"{what[:100]} [aged]\n")
+            (d / f"pe-prio.{os.getpid()}").write_text(f"{what[:100]} [aged]\nsince {t_q:.0f}\n")
             log(f"{what}: waited {int(time.time() - t_q)} s for an OS-compile slot: now first in line (aging)")
         why = f"{PE_PAR} OS compiles (fsc --emit-pe) already running here"
         gate_waiting = not prio and any(pid_alive(int(f.name.split(".")[1])) for f in d.glob("pe-prio.*")
                                         if f.name.split(".")[1].isdigit())
         if not prio and not gate_waiting and not rbt_class() and rbt_waiting(d, "pe-wait.*"):
             gate_waiting = True            # rbt OS compiles go before other non-gate ones
+        if prio and not gate_waiting and _pe_older_prio(d, t_q):
+            # 12-16 (E2, 4.5 h): among first-in-line compiles FIFO, so smaller later ones do not
+            # keep taking the memory a big one at the head is waiting for
+            gate_waiting = True
         order = range(1) if reserve >= PE_RESERVE_BIG else \
             reversed(range(max(PE_PAR, PE_PAR_SMALL) if reserve < 4096 else PE_PAR))  # big: token 0 only
         for i in ([] if gate_waiting else order):
