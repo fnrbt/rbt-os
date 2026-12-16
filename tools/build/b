@@ -30,6 +30,7 @@ NativeAOT shared-library project (e.g. native:fakenic/Native).  See tools/build/
 import concurrent.futures
 import ctypes
 import fcntl
+import stat
 import hashlib
 import json
 import os
@@ -4226,7 +4227,10 @@ def run_dir_in_use(d, busy, older_h, now):
         for dp, dns, fns in os.walk(d):
             for n in dns + fns:
                 st = os.lstat(os.path.join(dp, n))
-                if now - max(st.st_mtime, st.st_ctime) < older_h * 3600:
+                # ctime of a multiply-linked file moves whenever ANOTHER run links it (the shared
+                # guest kernel: 39 links), which made every run holding one look busy forever
+                t_ = st.st_mtime if st.st_nlink > 1 and not stat.S_ISDIR(st.st_mode) else max(st.st_mtime, st.st_ctime)
+                if now - t_ < older_h * 3600:
                     return True
     except OSError:
         return True
