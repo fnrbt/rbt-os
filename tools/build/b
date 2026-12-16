@@ -424,7 +424,61 @@ def recipe_media(ctx, stage, logf):
         raise BuildError("media: build.sh produced no out/MEDIA_PINS.txt + out/usr/bin/ffmpeg")
 
 
+# ---- rbtc: the rbt compiler's CLI, built from ../rbt-compiler at the commit in
+# tools/build/rbt.pin (RC owns bumps; they go through wave sets).  The commit is
+# exported with `git archive` (read-only: never a checkout, never a branch move),
+# only the JS-free rbtc graph is built, and NuGet restores offline from the
+# local package cache (nuget.org packages only; no private feed).
+RBT_DIR = Path(os.environ.get("B_RBT_DIR") or (HERE.parent.parent.resolve().parent / "rbt-compiler"))
+RBT_PATHS = ["Directory.Build.props", "Directory.Build.targets", "rbtc", "compiler"]   # never js/
+
+
+def rbt_pin():
+    f = ROOT / "tools/build/rbt.pin"
+    if not f.is_file():
+        raise BuildError("no tools/build/rbt.pin (an rbt fsc-os commit id)")
+    c = (f.read_text().split() + [""])[0]
+    if not re.fullmatch(r"[0-9a-f]{7,40}", c):
+        raise BuildError(f"tools/build/rbt.pin: not a commit id: {c!r}")
+    r = subprocess.run(["git", "-C", str(RBT_DIR), "rev-parse", "--verify", "-q", c + "^{commit}"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise BuildError(f"rbt.pin {c}: no such commit in {RBT_DIR}")
+    return r.stdout.strip()
+
+
+def recipe_rbtc(ctx, stage, logf):
+    c = rbt_pin()
+    src = stage / "src" / "rbt"
+    src.mkdir(parents=True, exist_ok=True)
+    have = subprocess.run(["git", "-C", str(RBT_DIR), "ls-tree", "--name-only", c, "--", *RBT_PATHS],
+                          capture_output=True, text=True).stdout.split()
+    with open(logf, "a") as lf:
+        lf.write(f"$ git -C {RBT_DIR} archive {c} {' '.join(have)} | tar -x\n")
+    a = subprocess.Popen(["git", "-C", str(RBT_DIR), "archive", "--format=tar", c, "--", *have],
+                         stdout=subprocess.PIPE)
+    t = subprocess.run(["tar", "-x", "-C", str(src)], stdin=a.stdout)
+    a.stdout.close()
+    if a.wait() != 0 or t.returncode != 0:
+        raise BuildError(f"rbtc: git archive {c} failed")
+    (src / "COMMIT").write_text(c + "\n")
+    pk = Path(os.environ.get("NUGET_PACKAGES") or Path.home() / ".nuget/packages")
+    (src / "NuGet.Config").write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n<configuration>\n  <packageSources>\n    <clear />\n'
+        f'    <add key="local-cache" value="{pk}" />\n  </packageSources>\n</configuration>\n')
+    run_logged(mem_scope(["dotnet", "build", src / "rbtc/Rbtc.fsproj", "-c", "Release", "-o", stage / "out",
+                          "-nologo", "-v", "q", "-nodeReuse:false", f"-maxcpucount:{max(2, JOBS // 2)}",
+                          "-p:RestoreConfigFile=" + str(src / "NuGet.Config"), "-p:RestoreNoHttpCache=true"],
+                         SCOPE_DOTNET_MB, "dotnet build rbtc"),
+               logf, env=dict(build_env(stage), NUGET_PACKAGES=str(pk)))
+    if not (stage / "out/rbtc").exists():
+        raise BuildError("rbtc: the build produced no out/rbtc")
+    shutil.copy2(src / "COMMIT", stage / "out/RBT_COMMIT")
+
+
 COMPONENTS = {
+    "rbtc": dict(inputs=lambda c: ["tools/build/rbt.pin"], extra=lambda c: dotnet_tc() + f" cfg=Release rbt={rbt_pin()}",
+                 art="out/rbtc"),
     # name: inputs(ctx) -> [rel], extra(ctx) -> str, artifact (relative to build dir)
     "fsc": dict(inputs=fsc_inputs, extra=lambda c: dotnet_tc() + " cfg=Release", art="out/fsc"),
     "so": dict(inputs=lambda c: proj_closure(ROOT / "fakegpu/Native/FakeGpu.Native.fsproj"),
@@ -559,6 +613,8 @@ def cmd_slot(args):
         elif not remote_ok and slot_auto_remote(args) and os.environ.get("B_SLOT_AUTO_REMOTE", "1") not in ("", "0"):
             remote_ok = auto = True
             ships = ships + project_ship_dirs(args)
+        elif remote_ok and any(re.search(r"\bdotnet\b|\.(?:fs|cs)proj\b", a) for a in args):
+            ships = ships + project_ship_dirs(args)     # explicit --remote-ok: ProjectReference closure too
         track = None if build_prio() else vm_track(os.getppid(), what + " " + " ".join(args)[:400])
         if track and SLOT_TRACK_CAP > 0:
             n = slot_track_queued(track)
@@ -739,6 +795,9 @@ def project_ship_dirs(args):
     through ProjectReferences (and Directory.Build.props up to the repo)."""
     projs = [os.path.abspath(t) for a in args for t in re.split(r"[\s=;'\"]+", a)
              if re.search(r"\.(?:fs|cs)proj$|\.sln$", t) and os.path.isfile(os.path.abspath(t))]
+    for a in args:                        # bash -c "cd Tests && dotnet run": that dir's projects
+        for d in re.findall(r"(?:^|[;&|(]\s*)cd\s+([^\s;&|)]+)", a):
+            projs += [str(p) for p in Path(os.path.abspath(d.strip("'\""))).glob("*.*proj")]
     if not projs:
         projs = [str(p) for p in Path.cwd().glob("*.*proj")]
     seen, dirs = set(), set()
@@ -1890,7 +1949,7 @@ def recipe_qemu(ctx, stage, logf):
         raise BuildError("fsc-intel-gpu missing from -device help")
 
 
-RECIPES = dict(igt=recipe_igt, media=recipe_media, fsc=recipe_fsc, so=recipe_so, coretests=recipe_coretests, regscheck=recipe_regscheck,
+RECIPES = dict(rbtc=recipe_rbtc, igt=recipe_igt, media=recipe_media, fsc=recipe_fsc, so=recipe_so, coretests=recipe_coretests, regscheck=recipe_regscheck,
                qemu=recipe_qemu, efi=recipe_efi)
 
 
@@ -2460,6 +2519,8 @@ def cmd_run(argv):
         want = [w for w in want if w != "nonative"]
         if "igt" not in want and igt_used(argv, shadow):
             want.append("igt")
+        if "rbtc" not in want and (shadow / "tools/build/rbt.pin").is_file():
+            want.append("rbtc")         # $RBTC for every claim (rbt switch)
         if "media" not in want and dev_used("media", argv, shadow) and not (
                 os.environ.get("MEDIA_ROOT") and os.environ.get("B_STRICT") != "1"):
             want.append("media")        # the caller's own MEDIA_ROOT wins, except in a gate
@@ -2475,7 +2536,7 @@ def cmd_run(argv):
         dflt = "published" if ROOT == HERE.parent.parent.resolve() else "source"
         modes = dict(igt="source", media="source", fsc=fsc_mode, so=os.environ.get("B_SO", dflt),
                      qemu=os.environ.get("B_QEMU", dflt),
-                     coretests="source", regscheck="source", efi="source")
+                     coretests="source", regscheck="source", efi="source", rbtc="source")
         for c in want:
             if is_native(c):
                 modes[c] = os.environ.get("B_NATIVE", dflt)
@@ -2496,6 +2557,12 @@ def cmd_run(argv):
                 pins["efi"] = r
         env = dict(os.environ)
         env.update(B_PINNED="1", B_PIN_DIR=str(P), B_PIN_ID=rid)
+        try:
+            hk, hd = host_env(env)
+            pin_host_line = f"host       {hk:20} pinned    {hd}"
+        except (OSError, subprocess.SubprocessError, BuildError) as e:
+            pin_host_line = f"host       NOT PINNED: {e}"
+            log(f"host files not pinned: {e}")
         if "fsc" in pins:
             overlay(shadow, OVERLAY["fsc"], Path(pins["fsc"][1]).parent)
             env["B_PIN_FSC"] = pins["fsc"][1]
@@ -2513,6 +2580,8 @@ def cmd_run(argv):
             if is_native(c):  # every place a consumer may look for it
                 for rel in native_legacy_candidates(c):
                     overlay(shadow, rel, pins[c][1])
+        if "rbtc" in pins:
+            env["RBTC"] = env["B_PIN_RBTC"] = pins["rbtc"][1]
         if "efi" in pins:
             env["B_PIN_EFI"] = pins["efi"][1]
             env["B_PIN_EFI_FSC"] = pins["fsc"][1]
@@ -2524,6 +2593,7 @@ def cmd_run(argv):
                  f"# cmd {' '.join(argv)}"]
         for c, (k, p, m) in pins.items():
             lines.append(f"{c:10} {k:20} {m:9} sha256={sha_file(p)[:16]} {p}")
+        lines.append(pin_host_line)
         for c, (k, p, m) in pins.items():
             inputs, note = meta_of(c, k).get("inputs"), "all in its key"
             if not inputs and (c == "so" or is_native(c)):   # published binary: record today's sources
@@ -3046,6 +3116,89 @@ def remote_qemu_bundle(key, qbin, extra_so):
     return b
 
 
+# ---- pinned guest-side host files (12-16): OVMF images, the guest kernel + its modules,
+# linux-firmware, busybox -- a content snapshot keyed by the packages they come from, so a
+# distro update on this host can never silently change a verdict.  Every b run exports
+# them (HOSTFILES, OVMF_CODE/VARS/FD/DIR, MODROOT, FW_DIR, KVER, VMLINUZ, BUSYBOX); the
+# pool gets the same snapshot.  Scripts read them via scripts/hostfiles.sh.
+HOST_KVER = os.environ.get("KVER") or "7.0.0-48-generic"
+
+
+def host_pin_key(kver):
+    pk = ["linux-firmware", "ovmf", f"linux-modules-{kver}", f"linux-modules-extra-{kver}",
+          f"linux-image-{kver}", "busybox-static", "busybox"]
+    r = subprocess.run(["dpkg-query", "-W", "-f", "${Package}=${Version}\\n", *pk], capture_output=True, text=True)
+    h = hashlib.sha256(f"hostfiles v1 {kver}\n{r.stdout}".encode())
+    for f in sorted(Path("/usr/share/OVMF").glob("*.fd")) + [Path("/usr/share/ovmf/OVMF.fd"), Path("/usr/bin/busybox")]:
+        try:
+            st = f.stat()
+            h.update(f"{f} {st.st_size} {int(st.st_mtime)}\n".encode())
+        except OSError:
+            pass
+    return h.hexdigest()[:16]
+
+
+def host_pin(kver=None):
+    """(key, dir) of the pinned host-files snapshot for kver (built once per key)."""
+    kver = kver or HOST_KVER
+    key = host_pin_key(kver)
+    d = STORE / "builds" / "host" / f"{kver}-{key}"
+    if (d / ".complete").exists():
+        return key, d
+    d.parent.mkdir(parents=True, exist_ok=True)
+    fd = lock(STORE / "locks" / f"host-{key}.lock", f"host files {kver} {key}")
+    try:
+        if (d / ".complete").exists():
+            return key, d
+        tmp = Path(f"{d}.tmp-{os.getpid()}")
+        rmtree_force(tmp)
+        (tmp / "kernel").mkdir(parents=True)
+        (tmp / "ovmf").mkdir()
+        (tmp / "modroot/lib/modules").mkdir(parents=True)
+        k = next((p for p in [ROOT / "fakegpu/runs/.kernel" / f"vmlinuz-{kver}", Path(f"/boot/vmlinuz-{kver}")]
+                  if p.is_file() and os.access(p, os.R_OK)), None)
+        if k:
+            shutil.copy2(k, tmp / "kernel" / f"vmlinuz-{kver}")
+        if Path(f"/lib/modules/{kver}").is_dir():
+            subprocess.run(["cp", "-a", f"/lib/modules/{kver}", str(tmp / "modroot/lib/modules/")], check=True)
+        subprocess.run(["cp", "-a", "/lib/firmware", str(tmp / "modroot/lib/")], check=True)
+        md = tmp / "modroot/modprobe.d"
+        md.mkdir()
+        for dd in ("/lib/modprobe.d", "/etc/modprobe.d"):
+            for f in sorted(Path(dd).glob("*.conf")) if Path(dd).is_dir() else []:
+                if f.is_file():
+                    shutil.copy2(f, md / f.name)
+        for f in sorted(Path("/usr/share/OVMF").glob("*.fd")):
+            shutil.copy2(f, tmp / "ovmf" / f.name)
+        if Path("/usr/share/ovmf/OVMF.fd").exists():
+            shutil.copy2("/usr/share/ovmf/OVMF.fd", tmp / "ovmf/OVMF.fd")
+        if Path("/usr/bin/busybox").exists():
+            shutil.copy2("/usr/bin/busybox", tmp / "busybox")
+        (tmp / ".complete").write_text(f"{kver} {key}\n")
+        for q in tmp.rglob("*"):          # read-only snapshot (like every build artifact)
+            if q.is_file() and not q.is_symlink():
+                os.chmod(q, q.stat().st_mode & ~0o222)
+        os.rename(tmp, d)
+        log(f"host files {kver} {key}: pinned ({d})")
+        return key, d
+    finally:
+        unlock(fd)
+
+
+def host_env(env):
+    """Export the pinned host files into a run's env (caller-set values win)."""
+    kver = env.get("KVER") or HOST_KVER
+    key, d = host_pin(kver)
+    o = d / "ovmf"
+    for k_, v in dict(HOSTFILES=str(d), HOSTFILES_KEY=key, KVER=kver, MODROOT=str(d / "modroot"),
+                      FW_DIR=str(d / "modroot/lib/firmware"), OVMF_DIR=str(o),
+                      OVMF_CODE=str(o / "OVMF_CODE_4M.fd"), OVMF_VARS=str(o / "OVMF_VARS_4M.fd"),
+                      OVMF_FD=str(o / "OVMF.fd"), VMLINUZ=str(d / "kernel" / f"vmlinuz-{kver}"),
+                      BUSYBOX=str(d / "busybox")).items():
+        env.setdefault(k_, v)
+    return key, d
+
+
 def remote_host_files(kver, ovmf):
     """Guest-side host files a run reads by absolute path: kernel, modules,
     firmware, busybox, OVMF images.  Staged locally (links), keyed by kver."""
@@ -3257,19 +3410,17 @@ def remote_run(host, P, shadow, pins, env, cmd, cwd):
         kver = env.get("KVER") or "7.0.0-48-generic"
         ovmf = {"OVMF.fd": env.get("OVMF_FD") or "/usr/share/ovmf/OVMF.fd",
                 "OVMF_CODE_4M.fd": env.get("OVMF_CODE") or "/usr/share/OVMF/OVMF_CODE_4M.fd"}
-        hs = remote_host_files(kver, ovmf)
-        hrel = f"host/{kver}-v2"     # v2: + guest-tools
-        if hrel not in have:
-            def fill_host(d):
-                rssh(host, f"mkdir -p {d}/modroot/lib/modules {d}/modroot/lib/firmware")
-                rsync(["-a", f"/lib/modules/{kver}", f"{host}:{d}/modroot/lib/modules/"])
-                rsync(["-a", "/lib/firmware/", f"{host}:{d}/modroot/lib/firmware/"])
-                rsync(["-a", "--exclude", "modprobe.d", f"{hs}/", f"{host}:{d}/"])
-                rsync(["-a", f"{hs}/modprobe.d/", f"{host}:{d}/modroot/modprobe.d/"])
-            remote_fill(host, rb, have, hrel, fill_host)
-        else:
-            remote_fill(host, rb, have, hrel, lambda d: rsync(["-a", f"{hs}/ovmf/", f"{host}:{d}/ovmf/"]), refresh=True)
+        hs = remote_host_files(kver, ovmf)                  # guest-tools (rtcwake + libs)
+        hk, hd = host_pin(kver)                             # the pinned snapshot, as local runs get it
+        hrel = f"host/{kver}-{hk}"
+
+        def fill_host(d):
+            rsync(["-a", f"{hd}/", f"{host}:{d}/"])
+            if (hs / "guest-tools").is_dir():
+                rsync(["-a", f"{hs}/guest-tools/", f"{host}:{d}/guest-tools/"])
+        remote_fill(host, rb, have, hrel, fill_host)
         hc = f"{rb}/cache/{hrel}"
+        mapping[str(hd)] = hc        # HOSTFILES/FW_DIR/OVMF_* in the env point at the shipped snapshot
         # the run tree: the shadow root, dereferenced, minus bulk / build outputs / pins
         overl, skip = [], []
         for dp, dns, fns in os.walk(shadow):
@@ -3351,6 +3502,17 @@ def remote_run(host, P, shadow, pins, env, cmd, cwd):
                     MODROOT=f"{hc}/modroot", BUSYBOX=f"{hc}/busybox", GUEST_TOOLS=f"{hc}/guest-tools",
                     OVMF_FD=f"{hc}/ovmf/OVMF.fd", OVMF_CODE=f"{hc}/ovmf/OVMF_CODE_4M.fd",
                     B_VM_DIR=f"{run}/vm", B_BUILD_SLOT_DIR=f"{run}/bslots", PWD=mp(str(cwd)))
+        if "rbtc" in pins:          # framework-dependent .NET apphost: the pool's user-local SDK as its runtime
+            ver = tool_version("dotnet --version").split()[0]
+            sdk_rel = f"dotnet-sdk-{ver}"
+
+            def fill_sdk(dst):
+                rssh(host, f"""set -e; cd {dst}
+curl -fsSL -o dotnet-install.sh https://dot.net/v1/dotnet-install.sh
+bash dotnet-install.sh --version {ver} --install-dir {dst} --no-path >/dev/null
+rm -f dotnet-install.sh; ./dotnet --version""", timeout=1800)
+            remote_fill(host, rb, have, sdk_rel, fill_sdk)
+            renv["DOTNET_ROOT"] = f"{rb}/cache/{sdk_rel}"
         if "B_ROOT" in env:
             renv["B_ROOT"] = rr
         mx = int(os.environ.get("B_REMOTE_MAX") or VM_HARD_MAX)
@@ -3586,7 +3748,7 @@ def remote_slot_ship_dirs(argv, ships):
 REMOTE_MISSING_RE = re.compile(r"No such file or directory|could not be found|does not exist|command not found|"
                                r"MSB1009|MSB3202|MSB4019|MSB4025|NETSDK1004|FS0078|FS0225|Unable to find|"
                                r"error while loading shared libraries|cannot execute|MSB3021|Access to the path|"
-                               r"Permission denied|Read-only file system")
+                               r"Permission denied|Read-only file system|error FS0039|error CS0246")
 REMOTE_MISSING = []
 
 
@@ -4247,7 +4409,7 @@ def cmd_lease(args):
             lf.unlink(missing_ok=True)
 
 
-FREE_FLOOR_GB = float(os.environ.get("B_FREE_FLOOR_GB") or 40)    # below: no new wave / selftest / VM start
+FREE_FLOOR_GB = float(os.environ.get("B_FREE_FLOOR_GB") or 25)    # below: no new wave / selftest / VM start
 LRU_CAP_GB = float(os.environ.get("B_LRU_CAP_GB") or 8)            # STORE/builds total
 KEEP_TEXT = (".log", ".txt", ".json", ".csv", ".md", ".sh", ".status", ".out", ".err", ".tsv", ".env", ".diff")
 
@@ -4303,7 +4465,7 @@ def autoprune(dry=False):
             if d.name.startswith(".") or not d.is_dir() or d.is_symlink() or (d / ".keep").exists():
                 continue
             age = _age_h(d, now)
-            if age < 2 or run_dir_in_use(d, busy, 2.0, now):
+            if age < 1 or run_dir_in_use(d, busy, 1.0, now):
                 continue
             v = run_verdict(d)
             if v is not True and age >= 24:
@@ -4320,6 +4482,28 @@ def autoprune(dry=False):
                             freed += _strip_to_logs(d / st.name[:-7], dry)
                     except (OSError, IndexError):
                         pass
+    # finished pinned runs' shadow roots (12-16: 1460 of them, 9.4 GB): the run's
+    # own process gone and 1 h old -> the root goes unless a run in it FAILED
+    # (kept 24 h for its logs); pins.txt / provenance stay (tiny)
+    for pd in sorted((STORE / "pins").iterdir()) if (STORE / "pins").is_dir() else []:
+        rt = pd / "root"
+        if not rt.is_dir() or rt.is_symlink() or (pd / ".keep").exists():
+            continue
+        try:
+            j = json.loads((pd / "pins.json").read_text()) if (pd / "pins.json").exists() else {}
+            age = (now - pd.stat().st_mtime) / 3600
+        except (OSError, ValueError):
+            continue
+        if age < 1 or pid_alive(j.get("pid", 0) or int((pd.name.split("-") + ["0"])[2] or 0)) \
+                or run_dir_in_use(pd, busy, 1.0, now):
+            continue
+        fail = any(run_verdict(d) is False for b_ in rt.glob("fake*/runs") if b_.is_dir() and not b_.is_symlink()
+                   for d in b_.iterdir() if d.is_dir() and not d.is_symlink())
+        if fail and age < 24:
+            continue
+        gone += 1
+        if not dry:
+            rmtree_force(rt)
     # wave / selftest / spec candidate trees
     for t in sorted((ROOT / ".cache" / "wave" / "waves").glob("*/*/tree")):
         try:
