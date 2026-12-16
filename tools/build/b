@@ -3057,6 +3057,7 @@ def load_watch(root_pid, P, expect, rid, workdir, mode):
                 pass
 
     tick = 0
+    t_start = time.time()
     while True:
         try:
             os.kill(root_pid, 0)
@@ -3127,7 +3128,13 @@ def load_watch(root_pid, P, expect, rid, workdir, mode):
                         pass
         if not alive:
             break
-        time.sleep(0.3)
+        # 12-16: ~100 concurrent runs each walking /proc every 0.3 s cost ~10 CPUs; a run
+        # queued for a VM/build/OS-compile slot starts nothing: watch it slowly then
+        try:
+            queued = any(P.glob("*-waiting.*"))
+        except OSError:
+            queued = False
+        time.sleep(3.0 if queued else (0.3 if time.time() - t_start < 60 else 1.0))
     record(f"# load check: {'FAILED, ' + str(len(bad)) + ' mismatch(es)' if bad else 'ok'} "
            f"({len({p for _, p in seen})} pinned-binary load(s) checked)")
 
