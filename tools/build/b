@@ -72,6 +72,17 @@ class BuildError(Exception):
     pass
 
 
+class BuildTransient(BuildError):
+    """A build that did not fail on its inputs: killed by a signal (a cancelled
+    wave or job, the OOM killer) or refused for lack of disk.  Never recorded
+    in .failed/, so the next ensure() builds it again."""
+    pass
+
+
+# a build tool that was told to stop, not one that hit an error in the inputs
+INTERRUPTED_RE = re.compile(r"interrupted by user|\bError 1(?:30|37|43)\b|^(?:Terminated|Killed)\b", re.M)
+
+
 # ------------------------------------------------------------------ hashing
 def sha_file(p):
     h = hashlib.sha256()
@@ -366,7 +377,7 @@ def recipe_igt(ctx, stage, logf):
     W = STORE / "work/igt"
     W.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(W).free < 3 << 30:
-        raise BuildError("igt: under 3 GiB free on the disk; not building")
+        raise BuildTransient("igt: under 3 GiB free on the disk; not building")
     wfd = lock(STORE / "locks/work-igt.lock", "igt work tree")
     try:
         env = build_env(stage)
@@ -1204,7 +1215,10 @@ def run_logged(cmd, logf, cwd=None, env=None):
         r = subprocess.run(list(map(str, cmd)), cwd=cwd, env=env, stdout=lf, stderr=subprocess.STDOUT)
     if r.returncode != 0:
         tail = Path(logf).read_text(errors="replace").splitlines()[-25:]
-        raise BuildError(f"{cmd[0]} failed (rc {r.returncode}):\n  " + "\n  ".join(tail))
+        msg = f"{cmd[0]} failed (rc {r.returncode}):\n  " + "\n  ".join(tail)
+        if r.returncode < 0 or r.returncode in (130, 137, 143) or INTERRUPTED_RE.search("\n".join(tail[-8:])):
+            raise BuildTransient("interrupted, not recorded as failed: " + msg)
+        raise BuildError(msg)
 
 
 def build_env(stage):
@@ -1284,7 +1298,7 @@ def recipe_qemu(ctx, stage, logf):
         need = 1 if (Q / "build/build.ninja").exists() else 3
         free = shutil.disk_usage(W).free >> 30
         if free < need:
-            raise BuildError(f"qemu: only {free} GiB free on the disk (need {need}); not building")
+            raise BuildTransient(f"qemu: only {free} GiB free on the disk (need {need}); not building")
         h = hashlib.sha256(qemu_base_extra().encode())
         for f in [S / "qemu-version.sh", S / "build.sh"] + sorted((S / "patches").iterdir()):
             h.update(f.name.encode() + f.read_bytes())
@@ -1431,6 +1445,12 @@ def ensure(comp, ctx):
         log(f"{comp} {key}: building ({len(rels)} inputs, log {logf})")
         try:
             spec(comp)["recipe"](ctx, stage, logf)
+        except BuildTransient as e:
+            keep = bdir(comp) / ".interrupted" / f"{key}.log"    # for reading only; never consulted
+            keep.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(logf, keep) if logf.exists() else keep.write_text(str(e))
+            rmtree_force(stage)
+            raise BuildError(f"{comp} {key} NOT BUILT (transient, a retry rebuilds): {e}\n  log: {keep}") from None
         except (BuildError, OSError) as e:
             failed.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(logf, failed) if logf.exists() else failed.write_text(str(e))
@@ -3160,7 +3180,7 @@ def cmd_gc(args):
             pid = int(s.name.rsplit("-", 1)[1])
             if not pid_alive(pid):
                 rm(s, "abandoned staging")
-        for f in (d / ".failed").glob("*.log") if (d / ".failed").is_dir() else []:
+        for f in [*(d / ".failed").glob("*.log"), *(d / ".interrupted").glob("*.log")]:
             if now - f.stat().st_mtime > REF_AGE:
                 rm(f, "old failure log")
     if drop_work and (STORE / "work").exists():
