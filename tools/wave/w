@@ -3540,7 +3540,7 @@ while :; do
     exec 9>&-
   done
   if [ -z "$said" ]; then
-    echo "w selftest: all selftest slots busy ($live selftests running, cap $((n + r))); queued in a small shell, starts when one frees (\`b prio $$ vm=1\` lets it skip the cap)" >&2
+    echo "w selftest: QUEUED -- not finished: all selftest slots busy ($live selftests running, cap $((n + r))). This same process ($$) keeps waiting in a small shell, then runs the selftest, prints its result here and exits with its rc; do not treat its return as a result unless a PASS/FAIL line was printed. (\`b prio $$ vm=1\` lets it skip the cap)" >&2
     said=1
   fi
   sleep 15
