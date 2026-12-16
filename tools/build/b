@@ -4214,6 +4214,8 @@ def cmd_gc(args):
             (STORE / "used" / comp / k).unlink(missing_ok=True)
         for s in d.glob(".staging-*"):
             pid = int(s.name.rsplit("-", 1)[1])
+            if (s / "src").is_symlink():      # kept on purpose: a test binary's baked __SOURCE_DIRECTORY__
+                continue
             if not pid_alive(pid):
                 rm(s, "abandoned staging")
         for f in [*(d / ".failed").glob("*.log"), *(d / ".interrupted").glob("*.log")]:
