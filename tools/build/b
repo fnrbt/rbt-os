@@ -1046,8 +1046,18 @@ def _acquire_slot(d, what, prio, said, lane=False, escape=None):
     state = None        # why we wait; every change is logged (a stale "low memory" line misled callers)
     wf = d / f"wait.{os.getpid()}.{threading.get_ident()}"
     t_q = time.time()
+    t_lane = t_q
     while True:
         aged = time.time() - t_q > BUILD_AGE        # aging (12-16 starvation): only gates still go first
+        if not lane and time.time() - t_lane > 10:  # `b prio PID` added while queued (12-16 Tdbg)
+            t_lane = time.time()
+            if build_prio():
+                lane = True
+                log(f"{what}: moved to the priority lane (b prio)")
+                try:
+                    wf.write_text("[PRIO] " + wf.read_text().replace("[RBT] ", ""))
+                except OSError:
+                    pass
         nb = build_slots()
         if not prio and nb > BUILD_LOAD_FLOOR and os.getloadavg()[0] > BUILD_LOAD_MAX:
             nb = BUILD_LOAD_FLOOR          # host overloaded: the slots above the floor wait (gates exempt)
