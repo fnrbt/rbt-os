@@ -1135,7 +1135,8 @@ def vm_eff_prio(w, now):
     p = w.get("prio", 0) or 0
     if p >= 2:
         return p
-    return min(VM_AGE_CAP, max(p, p + 0.1 * (now - w.get("since", now)) / VM_AGE_STEP))
+    base = w.get("prio0", p) or 0          # aged records publish their aged prio; age from the base
+    return max(p, min(VM_AGE_CAP, max(base, base + 0.1 * (now - w.get("since", now)) / VM_AGE_STEP)))
 
 
 def vm_capacity():
@@ -1261,7 +1262,7 @@ def gate_active():
     """A wave gate is running: the wave's marker, or any gate (B_VM_PRIO) VM held or queued."""
     if (HERE.parent.parent / ".cache/wave/current-wave").exists():
         return True
-    return any((r.get("prio") or 0) >= 1 for r in vm_records("holders") + vm_records("waiters"))
+    return any((r.get("prio0", r.get("prio")) or 0) >= 1 for r in vm_records("holders") + vm_records("waiters"))
 
 
 def track_cap(gate=None):
@@ -1424,6 +1425,7 @@ def vm_acquire(weight, pid, tag, mem=1024):
         wf = vm_record("waiters", rec)
     t0 = resume["t0"] if resume else time.time()
     t_proc = time.time()
+    t_pub = 0.0
     fds = []
     said = bool(resume)
     stamp = VMDIR / "last-admit"
@@ -1461,8 +1463,23 @@ def vm_acquire(weight, pid, tag, mem=1024):
                         log(f"vm slot: HELD BACK: track {rec['st']} has {n_st} selftest VM(s) running "
                             f"(cap {VM_ST_CAP}); others go first")
                         said = "st"
-            ws = [w for w in vm_records("waiters") if not w.get("capped")]
             now_ = time.time()
+            # 12-16 09:4x: a waiter running an older b (no aging) ranks by the raw record prio
+            # while newer ones rank by aged prio -> each side waited for the other, 0 VMs held
+            # with 99 queued.  Publish the aged prio in the record so every version agrees.
+            if (rec.get("prio") or 0) < 2 and now_ - t_pub > 30:
+                t_pub = now_
+                try:
+                    cur = json.loads(wf.read_text())
+                except (OSError, ValueError):
+                    cur = rec
+                e = vm_eff_prio(cur, now_)
+                if e > (cur.get("prio") or 0) + 0.04:
+                    cur.setdefault("prio0", cur.get("prio") or 0)
+                    cur["prio"] = round(e, 2)
+                    rec.update(prio0=cur["prio0"], prio=cur["prio"])
+                    vm_record("waiters", cur)
+            ws = [w for w in vm_records("waiters") if not w.get("capped")]
             key_ = lambda w: (-vm_eff_prio(w, now_), w["since"], w["owner"])
             head = min(ws, key=key_) if ws else ({"owner": None} if rec.get("capped") else rec)
             if head["owner"] != me and (head.get("prio") or 0) >= 2 and VM_NG_RESERVE:
@@ -1495,7 +1512,7 @@ def vm_acquire(weight, pid, tag, mem=1024):
                     ok = used + weight <= cap
                 if ok and prio < 1 and gate_active():
                     lim = nonprio_limit(cap, auto)
-                    np_used = sum(h.get("weight", 1) for h in hs if (h.get("prio") or 0) < 1 and h["owner"] != me)
+                    np_used = sum(h.get("weight", 1) for h in hs if (h.get("prio0", h.get("prio")) or 0) < 1 and h["owner"] != me)
                     if np_used + weight > lim:
                         ok = False
                         if said != "gate":
