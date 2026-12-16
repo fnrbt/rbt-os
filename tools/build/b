@@ -2954,6 +2954,14 @@ def cmd_run(argv):
         sys.exit("usage: b run [--timeout N] CMD [ARGS...]")
     t0 = time.time()
     disk_guard()
+
+    def _killed_setup(sig, _f):
+        # 12-16 (E2): a claim killed while its builds/pins were still being made printed nothing
+        # and was recorded as FAIL; it is no test result
+        print(f"[b] ==== KILLED BEFORE THE RUN STARTED (setup/builds took {time.time() - t0:.0f} s, signal {sig}): "
+              f"NOT RUN -- no test result ====", file=sys.stderr, flush=True)
+        os._exit(128 + sig)
+    _old_sig = {sg: signal.signal(sg, _killed_setup) for sg in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
     try:
         (STORE / "pins").mkdir(parents=True, exist_ok=True)
         rid = time.strftime("%m%d-%H%M%S") + f"-{os.getpid()}"
@@ -3153,6 +3161,8 @@ def cmd_run(argv):
             if pv.is_file():
                 with open(pv, "a") as f:
                     f.write(f"host       {host} (remote; inputs shipped from {os.uname().nodename})\n")
+        for sg, h in _old_sig.items():
+            signal.signal(sg, h)
         try:
             sys.exit(remote_run(host, P, shadow, pins, env, cmd, cwd))
         except (BuildError, OSError, subprocess.SubprocessError) as e:
@@ -3165,6 +3175,8 @@ def cmd_run(argv):
     if env.get("B_PROVENANCE") and Path(env["B_PROVENANCE"]).is_file():
         with open(env["B_PROVENANCE"], "a") as f:
             f.write(f"host       {os.uname().nodename} (local)\n")
+    for sg, h in _old_sig.items():
+        signal.signal(sg, h)
     start_load_watch(P, pins, rid, env)
     env.setdefault("B_TIME_SCALE", time_scale())      # harness timeouts multiply by it (load factor)
     with open(P / "pins.txt", "a") as f:
