@@ -429,7 +429,9 @@ def recipe_media(ctx, stage, logf):
 # exported with `git archive` (read-only: never a checkout, never a branch move),
 # only the JS-free rbtc graph is built, and NuGet restores offline from the
 # local package cache (nuget.org packages only; no private feed).
-RBT_DIR = Path(os.environ.get("B_RBT_DIR") or (HERE.parent.parent.resolve().parent / "rbt-compiler"))
+# the MAIN checkout's sibling: wave/selftest/pinned trees live under <main>/.cache/...
+RBT_DIR = Path(os.environ.get("B_RBT_DIR")
+               or Path(re.split(r"/\.cache/(?:wave|b)/", str(HERE.parent.parent.resolve()))[0]).parent / "rbt-compiler")
 RBT_PATHS = ["Directory.Build.props", "Directory.Build.targets", "rbtc", "compiler"]   # never js/
 
 
@@ -3792,7 +3794,7 @@ rm -f dotnet-install.sh; ./dotnet --version""", timeout=1800)
         sdk = f"{rb}/cache/{sdk_rel}"
         exf = [a for e in SHIP_EXCLUDES for a in ("--exclude", e)]
         for i, dd in enumerate(dirs):
-            rd = f"{run}/s{i}"
+            rd = f"{run}/fs{dd}"     # the dirs keep their relative layout (../X ProjectReferences between them)
             rssh(host, f"mkdir -p {rd}")
             rsync(["-a", "-L", "--max-size", "64M", *exf, f"{dd}/", f"{host}:{rd}/"])   # -L: pinned shadows are links
             mapping[dd] = rd
