@@ -76,6 +76,10 @@ class BuildError(Exception):
     pass
 
 
+class RemoteInfra(BuildError):
+    """A remote run failed for infrastructure reasons (not a test verdict): rerun locally."""
+
+
 class BuildTransient(BuildError):
     """A build that did not fail on its inputs: killed by a signal (a cancelled
     wave or job, the OOM killer) or refused for lack of disk.  Never recorded
@@ -2396,11 +2400,13 @@ def cmd_run(argv):
                     f.write(f"host       {host} (remote; inputs shipped from {os.uname().nodename})\n")
         try:
             sys.exit(remote_run(host, P, shadow, pins, env, cmd, cwd))
-        except BuildError as e:
+        except (BuildError, OSError, subprocess.SubprocessError) as e:
             log(f"remote {host}: {e}")
-            if os.environ.get("B_REMOTE", "").strip() not in ("", "auto"):
+            if os.environ.get("B_REMOTE", "").strip() not in ("", "auto") and not isinstance(e, RemoteInfra) \
+                    and os.environ.get("B_REMOTE_NO_FALLBACK", "0") not in ("", "0"):
                 sys.exit(1)
-            log("B_REMOTE=auto: running locally instead")
+            print(f"[b] ==== remote {host} infra/setup failure: any output above from the remote run is VOID; "
+                  f"rerunning locally ====", file=sys.stderr, flush=True)
     if env.get("B_PROVENANCE") and Path(env["B_PROVENANCE"]).is_file():
         with open(env["B_PROVENANCE"], "a") as f:
             f.write(f"host       {os.uname().nodename} (local)\n")
@@ -2842,6 +2848,8 @@ def remote_ship(host, rb, have, rel, src, extra_args=(), contents=True, refresh=
 # PATH shims on the remote host: modprobe/modinfo resolve against the shipped
 # module tree (harnesses that do not know MODROOT still get our modules).
 REMOTE_SHIMS = {
+    # no .NET SDK on the remote run PATH: a nested build is an infra failure (b reruns locally)
+    "dotnet": '#!/bin/sh\necho "b-remote-infra: dotnet is not available on the remote host (nested build)" >&2\nexit 127\n',
     "modprobe": '#!/bin/bash\ncase " $* " in *" -d "*|*" --dirname"*) exec /usr/sbin/modprobe "$@" ;; esac\n'
                 'exec /usr/sbin/modprobe -d "$MODROOT" -C "$MODROOT/modprobe.d" "$@"\n',
     "modinfo": '#!/bin/bash\ncase " $* " in *" -b "*|*" --basedir"*) exec /usr/sbin/modinfo "$@" ;; esac\n'
@@ -2903,10 +2911,19 @@ setsid bash -c '
     while IFS= read -r -d "" kv; do export "$kv"; done < "$0/env0"
     mapfile -d "" -t argv < "$0/argv0"
     cd "$(cat "$0/cwd")" || exit 97
+    exec 2> >(tee -a "$0/err" >&2)
     exec timeout -k 60 "$(cat "$0/max")" "${argv[@]}"' "$RUN" </dev/null &
 JP=$!
 wait $JP; rc=$?
 kill "$WP" 2>/dev/null; wait "$WP" 2>/dev/null
+sleep 0.3
+# remote infra failure (missing tool/binary/shipped file), not a test verdict: b reruns it locally
+if [[ $rc -ne 0 ]]; then
+    { [[ $rc -eq 126 || $rc -eq 127 || $rc -eq 97 ]] && echo "rc $rc"
+      grep -aE -m3 "b-remote-infra|exec: [^ ]+: not found|: command not found|failed to run command|$RUN/[^ ]*: No such file or directory|cannot execute|error while loading shared libraries" "$RUN/err" 2>/dev/null
+    } > "$RUN/infra"
+    [[ -s "$RUN/infra" ]] || rm -f "$RUN/infra"
+fi
 echo $rc > "$RUN/rc"
 echo "[b remote] job done rc=$rc" >&2
 while IFS= read -r l <&3; do [[ "$l" == clean ]] && break; done   # copy-back done (or ssh lost: EOF)
@@ -2939,6 +2956,10 @@ def remote_run(host, P, shadow, pins, env, cmd, cwd):
                 rel = f"qemu/{k}"
                 remote_ship(host, rb, have, rel, b, refresh=True)   # bundle libs may have grown
                 mapping[str(Path(p).parent.parent)] = f"{rb}/cache/{rel}"
+                chk = rssh(host, f"test -x {rb}/cache/{rel}/bin/qemu-system-x86_64 && "
+                                 f"test -x {rb}/cache/{rel}/bin/qemu-system-x86_64.real && echo OK", check=False)
+                if "OK" not in (chk.stdout or ""):      # setup failure, not a test failure: the caller falls back
+                    raise BuildError(f"remote {host}: QEMU bundle {rel} incomplete there (no bin/qemu-system-x86_64)")
             else:
                 src = Path(p).parent
                 rel = f"pins/{re.sub(r'[^A-Za-z0-9_.-]', '_', c)}/{k}"
@@ -3064,13 +3085,21 @@ def remote_run(host, P, shadow, pins, env, cmd, cwd):
         job = subprocess.Popen(SSH + [host, f"bash {run}/job.sh {run}"], stdin=subprocess.PIPE, text=True)
         try:
             while True:
-                r = subprocess.run(SSH + [host, f"cat {run}/rc 2>/dev/null"], capture_output=True, text=True,
-                                   timeout=60)
-                if r.stdout.strip():
-                    rc = int(r.stdout.strip())
+                try:
+                    r = subprocess.run(SSH + [host, f"cat {run}/rc 2>/dev/null && echo @@ && cat {run}/infra 2>/dev/null"],
+                                       capture_output=True, text=True, timeout=60)
+                except (OSError, subprocess.SubprocessError) as e:
+                    raise RemoteInfra(f"remote {host}: lost contact ({e})")
+                o = r.stdout.split("@@", 1)
+                if o[0].strip():
+                    rc = int(o[0].strip())
+                    infra = o[1].strip() if len(o) > 1 else ""
+                    if infra:
+                        raise RemoteInfra(f"remote {host}: infra failure, not a test result: "
+                                          + " | ".join(infra.splitlines()[:3])[:400])
                     break
                 if job.poll() is not None:
-                    raise BuildError(f"remote {host}: job session ended without a result (rc {job.returncode})")
+                    raise RemoteInfra(f"remote {host}: job session ended without a result (rc {job.returncode})")
                 time.sleep(3)
             # copy back: everything under */runs/ (and the external WORKDIR), small files only
             flt = ["--max-size", REMOTE_MAXFILE, "--exclude", ".kernel/", "--exclude", "*.img",
@@ -3430,7 +3459,7 @@ def remote_choice(argv=()):
     lane, B_STRICT) default to local."""
     v = os.environ.get("B_REMOTE", "").strip()
     if not v:      # default auto (dev runs and selftests too), except the landing gate: local
-        v = "0"   # remote VM lane paused 12-16 05:05 (infra failures); was: "0" if build_prio() else "auto"
+        v = "0" if build_prio() else "auto"         # waves run B_BUILD_PRIO=1; selftests/spec 0
     if v in ("0", "local", "no", "off"):
         return None
     if v in REMOTE_HOSTS:
