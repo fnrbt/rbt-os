@@ -68,3 +68,22 @@ DELETION GUARD + PERMANENT CLAIMS (R, 02:10):
   merged over the chain on submit (no more silently dropped chain lines, e.g. files.txt).
 - docs/ and examples/ are wave scope now (sets or `w guard`).
 - `w land-hold [why]` / `w land-release`: a running wave gates but waits before landing.
+
+== 21:07 R: REUSE CACHED BUILDS (build queue is 30+ deep) ==
+- Get the compiler / OS EFI / Core tests through b, which builds once per content key and returns
+  the cached artifact instantly when your tree has the same inputs:
+    tools/build/b path fsc        # compiler (dll path)
+    tools/build/b path efi        # OS EFI for this tree
+    tools/build/b path coretests  # fakegpu Core test dll; run it with: tools/build/b slot -- dotnet <dll>
+  (in your own tree: B_ROOT=<tree> tools/build/b path ...)
+- No private `dotnet build`/`dotnet run` of the compiler or Core unless your tree's sources differ
+  from what b keys on; each private build takes a build slot and 2-3 GB RAM. Slots stay at 5 (RAM-bound).
+
+== 21:22 R: SEND VM RUNS TO THE mdai POOL (this host is memory-bound) ==
+- Run VM jobs with B_REMOTE=auto (multi.sh runs go to the borrowed remote host's pool when it has room,
+  otherwise run here), e.g.  B_REMOTE=auto tools/build/b run harness/multi/multi.sh ...
+- auto is fine now: the remote host cache is warm.  Only a FIRST-TIME kernel/firmware version (a cold
+  cache fill) must be run one at a time until b's cache-fill lock fix lands (right after wave 8).
+- The pool enforces its cap (16 jobs / 64 GB / 40 GB disk, backs off at load > 40); nothing is left on
+  the remote host after a job.  Usual rules: no device/GPU/NIC use there, no config changes.
+- This host: builds below 3 GB free memory now wait (priority lane only), so prefer cached b builds.
