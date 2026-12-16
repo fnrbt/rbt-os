@@ -739,8 +739,10 @@ def slot_pe(args, tag, remote_ok, ships, pe_mark):
         if rc == 0 and any(not os.path.isfile(o) for o in outs):
             log(f"remote {host}: the OS image did not come back ({' '.join(outs)}): compiling here")
             rc = None
-        if rc is not None and rc not in (70, 75, 126, 127, 255) and not (rc != 0 and REMOTE_MISSING):
+        if rc == 0:
             return rc
+        if rc is not None:      # an OS compile from the pool is never a verdict: any failure is redone here
+            log(f"remote {host}: OS compile rc {rc} there: compiling here (the pool never decides a verdict)")
         print(f"[b] ==== remote {host}: {'failed' if rc is None else f'rc {rc}'} (infra); any output above from "
               f"the remote run is VOID; rerunning here ====", file=sys.stderr, flush=True)
         fd = pe_admit(res, f"slot {what}", None)
@@ -3750,7 +3752,7 @@ def remote_slot_ship_dirs(argv, ships):
 REMOTE_MISSING_RE = re.compile(r"No such file or directory|could not be found|does not exist|command not found|"
                                r"MSB1009|MSB3202|MSB4019|MSB4025|NETSDK1004|FS0078|FS0225|Unable to find|"
                                r"error while loading shared libraries|cannot execute|MSB3021|Access to the path|"
-                               r"Permission denied|Read-only file system|error FS0039|error CS0246")
+                               r"Permission denied|Read-only file system|error FS0039|error CS0246|File not found")
 REMOTE_MISSING = []
 
 
