@@ -1245,6 +1245,23 @@ def vm_acquire(weight, pid, tag, mem=1024):
     fds = []
     said = False
     stamp = VMDIR / "last-admit"
+    pin = Path(os.environ["B_PIN_DIR"]) if os.environ.get("B_PIN_DIR") else None
+    qmark = pin / f"vm-waiting.{me}" if pin and pin.is_dir() else None
+    if qmark:
+        qmark.write_text(f"{tag[:100]}\n")      # b run --timeout does not count queued time
+
+    def killed(sig, _f):
+        w_ = (time.time() - t0) / 60
+        print(f"[b] ==== KILLED WHILE QUEUED for a VM slot (waited {w_:.1f} min, signal {sig}): "
+              f"NOT RUN -- this is no test result. Use `b run --timeout N` (counts from slot "
+              f"acquisition), not an outer `timeout` ====", file=sys.stderr, flush=True)
+        if pin and pin.is_dir():
+            (pin / "killed-queued").write_text(f"waited {w_:.1f} min ({tag[:100]})\n")
+        if qmark:
+            qmark.unlink(missing_ok=True)
+        wf.unlink(missing_ok=True)
+        os._exit(128 + sig)
+    old = {sg: signal.signal(sg, killed) for sg in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
     try:
         while True:
             cap, auto = vm_capacity()
@@ -1300,6 +1317,12 @@ def vm_acquire(weight, pid, tag, mem=1024):
             time.sleep(0.5)
     finally:
         wf.unlink(missing_ok=True)
+        for sg, h in old.items():
+            signal.signal(sg, h)
+        if qmark:
+            qmark.unlink(missing_ok=True)
+    if pin and pin.is_dir() and not (pin / "vm-started").exists():
+        (pin / "vm-started").write_text(f"{time.time():.0f}\n")
     waited = time.time() - t0
     if waited > 2:
         log(f"vm slot: got {weight} after {waited:.0f}s")
@@ -2498,9 +2521,54 @@ def pin_one(comp, mode, ctx):
     return None
 
 
+def run_with_timeout(cmd, env, P, limit):
+    """b run --timeout N: the command's own time limit, counting only time when none
+    of its VMs is queued for a slot (vm-waiting.* markers in the pin dir)."""
+    pr = subprocess.Popen(cmd, env=env, start_new_session=True)
+
+    def fwd(sig, _f):
+        q = any(P.glob("vm-waiting.*")) and not (P / "vm-started").exists()
+        if q:
+            print(f"[b] ==== KILLED WHILE QUEUED (signal {sig}): NOT RUN -- no test result ====",
+                  file=sys.stderr, flush=True)
+        try:
+            os.killpg(pr.pid, sig)
+        except OSError:
+            pass
+    for sg in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sg, fwd)
+    used, queued, last = 0.0, 0.0, time.time()
+    while pr.poll() is None:
+        time.sleep(1)
+        now = time.time()
+        if any(P.glob("vm-waiting.*")):
+            queued += now - last
+        else:
+            used += now - last
+        last = now
+        if used > limit:
+            print(f"[b] ==== b run --timeout {limit}s: TIMED OUT after {used:.0f}s running "
+                  f"(+{queued:.0f}s queued for VM slots, not counted) ====", file=sys.stderr, flush=True)
+            for sg, d in ((signal.SIGTERM, 15), (signal.SIGKILL, 0)):
+                try:
+                    os.killpg(pr.pid, sg)
+                except OSError:
+                    break
+                try:
+                    pr.wait(d or None)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+            return 124
+    return pr.returncode if pr.returncode >= 0 else 128 - pr.returncode
+
+
 def cmd_run(argv):
+    run_timeout = None
+    if argv[:1] == ["--timeout"] and len(argv) > 1:
+        run_timeout, argv = int(float(argv[1])), argv[2:]
     if not argv:
-        sys.exit("usage: b run CMD [ARGS...]")
+        sys.exit("usage: b run [--timeout N] CMD [ARGS...]")
     t0 = time.time()
     disk_guard()
     try:
@@ -2711,6 +2779,8 @@ def cmd_run(argv):
             f.write(f"host       {os.uname().nodename} (local)\n")
     start_load_watch(P, pins, rid, env)
     cmd = mem_scope(cmd, SCOPE_RUN_MB, f"run {rid}")
+    if run_timeout:
+        sys.exit(run_with_timeout(cmd, env, P, run_timeout))
     os.execvpe(cmd[0], cmd, env)
 
 
@@ -4945,6 +5015,16 @@ def job_attach(jid, from_start=True):
     def on_sig(signum, frame):
         time.sleep(1)                   # a session teardown takes the parent with it
         if os.getppid() == ppid0 and pid_alive(ppid0):
+            try:                        # cancelled before its VM ever started: say so in the caller's log
+                rid = re.findall(r"pinned run (\S+)", (jd / "err.log").read_text(errors="replace"))
+                pd = STORE / "pins" / rid[-1] if rid else None
+                if pd and any(pd.glob("vm-waiting.*")) and not (pd / "vm-started").exists():
+                    w_ = (time.time() - json.loads((jd / "cmd.json").read_text())["started"]) / 60
+                    print(f"[b] ==== KILLED WHILE QUEUED for a VM slot (waited {w_:.1f} min): NOT RUN -- "
+                          f"no test result. Use `b run --timeout N` (counts from slot acquisition) "
+                          f"instead of an outer timeout ====", file=sys.stderr, flush=True)
+            except Exception:
+                pass
             job_cancel(jd)              # explicit cancel of this caller: cancel the job
             raise SystemExit(128 + signum)
         os._exit(128 + signum)          # session lost: leave the job running
