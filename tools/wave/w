@@ -400,6 +400,30 @@ def selftest_pass(key):
     return r if time.time() - r.get("t", 0) < SELFTEST_TTL else None
 
 
+def selftest_pass_landed_dep(meta, chain):
+    """A PASS recorded while some --after deps were still pending, and those deps
+    have landed since (the tree now holds them): same own edits + claims, the
+    record's chain = the current chain + landed sets (12-16: R3 after R2)."""
+    own = set_key(meta, [])
+    cur = {f"{c['track']}/{c['id']}" for c in chain}
+    landed = {f"{t}/{i}" for _, t, i in landed_history()}
+    for f in sorted(SELFTEST_OK.glob("*.json")) if SELFTEST_OK.is_dir() else []:
+        try:
+            r = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if r.get("own") != own or time.time() - r.get("t", 0) >= SELFTEST_TTL:
+            continue
+        rc = set(r.get("chain") or [])
+        if cur <= rc and all(c in landed for c in rc - cur):
+            # the remaining chain's edits must be the ones tested
+            if r.get("chain_keys", {}) and any(r["chain_keys"].get(f"{c['track']}/{c['id']}") != edit_key(c["changes"])
+                                               for c in chain):
+                continue
+            return dict(r, note=f"tested with since-landed dep(s) {' '.join(sorted(rc - cur))}")
+    return None
+
+
 def patch_paths(pf):
     out = []
     for line in Path(pf).read_text(errors="replace").splitlines():
@@ -706,7 +730,7 @@ def cmd_submit(args, enqueue=True):
                 urgent=urgent, after=after, xfail=xfail, xfail_reason=xreason, selftest=not enqueue)
     meta["selftest_key"] = set_key(meta, dep_sets)
     if enqueue and tests:
-        ok = selftest_pass(meta["selftest_key"])
+        ok = selftest_pass(meta["selftest_key"]) or selftest_pass_landed_dep(meta, dep_sets)
         if ok:
             meta["selftested"] = ok
         elif untested:
@@ -3154,9 +3178,15 @@ def cmd_selftest(args):
     if not hard_bad and len(res) == len(meta["tests"]):
         SELFTEST_OK.mkdir(parents=True, exist_ok=True)
         key = meta.get("selftest_key") or set_key(meta, dep_chain(meta["track"], meta.get("after")))
+        try:
+            _st_chain = dep_chain(meta["track"], meta.get("after"))
+        except SystemExit:
+            _st_chain = []
         (SELFTEST_OK / f"{key}.json").write_text(json.dumps(dict(
             t=time.time(), when=time.strftime("%F %T"), track=meta["track"], wave=W.id, base=S_id,
             tests=meta["tests"], files=[c[0] for c in meta["changes"]],
+            own=set_key(meta, []), chain=[f"{c['track']}/{c['id']}" for c in _st_chain],
+            chain_keys={f"{c['track']}/{c['id']}": edit_key(c["changes"]) for c in _st_chain},
             logs={k: str(lg) for k, (_, lg) in res.items()})))
         print(f"selftest PASS recorded ({key}): `w submit` with the same edits, claims and --after chain "
               f"is accepted for {SELFTEST_TTL / 3600:.0f} h")
