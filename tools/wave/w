@@ -665,7 +665,7 @@ def cmd_submit(args, enqueue=True):
     d.mkdir(parents=True)
     meta = dict(track=track, id=sid, desc=desc, tests=tests, base=bid, overlay=args[1] if args[1] == "-" else str(Path(args[1]).resolve()),
                 submitted=time.strftime("%F %T"), submitted_ns=time.time_ns(), changes=changes,
-                urgent=urgent, after=after, xfail=xfail, xfail_reason=xreason)
+                urgent=urgent, after=after, xfail=xfail, xfail_reason=xreason, selftest=not enqueue)
     (d / "meta.json").write_text(json.dumps(meta, indent=1))
     (d / "changes.diff").write_text("".join(unified(r, a, b) for r, a, b, x in changes))
     for p in d.rglob("*"):
@@ -739,6 +739,18 @@ def next_rebase(ov, track, dep_man, why, desc):
         else:
             merged, text = merge3(rel, cur, o, mine, tmpd)
             if merged is None:
+                # a chain-derived overlay (copied from baseline + the --after chain, J2 12-16) still
+                # carries the old shared-tree base: if it holds every line the chain added over that
+                # base, its real base is the chain's version -> its file is the result
+                ol, cl, ml = _blob_lines(o) or [], _blob_lines(cur) or [], set(p.read_text(errors="replace").splitlines())
+                added = set(cl) - set(ol)
+                if added and all(l in ml for l in added if l.strip()):
+                    print(f"(--after: {rel}: the overlay already contains the chain's edits: taken as based on "
+                          f"baseline + chain)")
+                    shutil.copyfile(p, dst)
+                    os.chmod(dst, 0o755 if exe else 0o644)
+                    n += 1
+                    continue
                 conflicts.append(rel)
                 continue
             dst.write_bytes(text)
@@ -2365,7 +2377,7 @@ def overlay_base(ov, explicit=None):
             j = json.loads(m.read_text())
         except Exception:
             continue
-        if j.get("overlay") == str(ov) and (best is None or j.get("submitted_ns", 0) > best.get("submitted_ns", 0)):
+        if j.get("overlay") == str(ov) and not j.get("selftest") and (best is None or j.get("submitted_ns", 0) > best.get("submitted_ns", 0)):
             best = j
     if best:
         return best["base"], f"base of the last set submitted from it ({best['track']}/{best['id']})"
