@@ -1494,9 +1494,24 @@ def purge_kept_trees():
             pass
 
 
+_W_TERMINATING = False
+
+
+def _not_run(lf):
+    """The claim's log ends with a b NOT RUN banner (killed before the run / while queued)."""
+    try:
+        with open(lf, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 4096))
+            return b"NOT RUN -- " in f.read()
+    except OSError:
+        return False
+
+
 class Wave:
     def __init__(self, wid, tier, jobs):
         self.id, self.tier, self.jobs = wid, tier, jobs
+        self.not_run = set()
         self.dir = STATE / "waves" / wid
         self.dir.mkdir(parents=True, exist_ok=True)
         self.t0 = time.time()
@@ -1650,9 +1665,9 @@ class Wave:
                         pass
                     results[it] = (False, lg)
 
-        def run_claim(name):
+        def run_claim(name, attempt=1):
             lf = vd / (name.replace(":", "_") + ".log")
-            with open(lf, "w") as f:
+            with open(lf, "w" if attempt == 1 else "a") as f:
                 try:
                     bt = tree / "tools/build/b" if (tree / "tools/build/b").is_file() else BTOOL
                     cenv = dict(env)
@@ -1667,6 +1682,21 @@ class Wave:
                     rc = r.returncode
                 except subprocess.TimeoutExpired:
                     rc = 124
+            if rc != 0 and _not_run(lf):
+                # 12-16 (E2): killed before it ran (setup/builds) or while queued for a VM: no test
+                # result.  One more try; a second NOT RUN is reported as NOT RUN, not as a test failure
+                if attempt == 1 and not _W_TERMINATING:
+                    with open(lf, "a") as f:
+                        f.write(f"\n[wave] NOT RUN (rc={rc}, no test result): running the claim once more\n")
+                    self.note(f"{name}: NOT RUN (killed before it ran); retrying once")
+                    return run_claim(name, 2)
+                with open(lf, "a") as f:
+                    f.write(f"\n[wave] NOT RUN twice (rc={rc}): no test result -- rerun the selftest; this is "
+                            f"not a failure of the set\n")
+                self.note(f"{name}: NOT RUN (no test result; rerun)")
+                results[name] = (False, str(lf))
+                self.not_run.add(name)
+                return
             bad = pin_integrity(lf, built, bfailed)
             if bad:             # never a pass on a cached/published/other-tree artifact (even for an xfail)
                 with open(lf, "a") as f:
@@ -3234,10 +3264,16 @@ def cmd_selftest(args):
             logs={k: str(lg) for k, (_, lg) in res.items()})))
         print(f"selftest PASS recorded ({key}): `w submit` with the same edits, claims and --after chain "
               f"is accepted for {SELFTEST_TTL / 3600:.0f} h")
+    nr = W.not_run
     for k, (ok_, lg) in sorted(res.items()):
-        print(f"{'PASS' if ok_ else 'FAIL'}  {k}  {meta['tests'][int(k.split(':')[2])][:100]}  log {lg}"
-              + ("" if ok_ else f"  (work dirs kept {KEEP_FAILED_H} h under {W.dir / 'selftest' / 'tree'} (.cache, */runs))"))
+        v = "PASS" if ok_ else "NOT RUN" if k in nr else "FAIL"
+        print(f"{v}  {k}  {meta['tests'][int(k.split(':')[2])][:100]}  log {lg}"
+              + ("" if ok_ else "  (killed before it ran: no test result, not a failure of the set -- rerun the selftest)"
+                 if k in nr else f"  (work dirs kept {KEEP_FAILED_H} h under {W.dir / 'selftest' / 'tree'} (.cache, */runs))"))
         bad += not ok_
+    if bad and nr and all(ok_ or k in nr for k, (ok_, _) in res.items()) and not bf.exists():
+        print("selftest: NOT RUN -- no claim failed, but some never ran (rc 75): rerun it")
+        return 75       # no .result record: an identical rerun must really run
     try:
         (rd / f"{key}.result").write_text(json.dumps(dict(
             t=time.time(), rc=1 if bad else 0, wave=W.id,
@@ -3579,6 +3615,8 @@ def teardown_on_signal():
     `b vm` waiters kept running and held queue places.  On TERM/HUP/INT every descendant
     gets SIGTERM (b run / b vm cancel their jobs and leave the queue), then w exits."""
     def h(sig, _frm):
+        global _W_TERMINATING
+        _W_TERMINATING = True
         kids = _descendants(os.getpid())
         for k in kids:
             try:
