@@ -623,7 +623,14 @@ def pending():
             out.append(m)
         except Exception:
             pass
-    return sorted(out, key=lambda m: m.get("submitted_ns") or 0)   # submission order: later sets lose conflicts
+    # submission order (later sets lose conflicts), except tracks named in STATE/order.txt
+    # (coordinator's landing order, one track per line) come first, in that order
+    try:
+        rank = {t: i for i, t in enumerate(l.split()[0] for l in (STATE / "order.txt").read_text().splitlines()
+                                            if l.strip() and not l.startswith("#"))}
+    except OSError:
+        rank = {}
+    return sorted(out, key=lambda m: (rank.get(m["track"], len(rank)), m.get("submitted_ns") or 0))
 
 
 def cmd_withdraw(args):
