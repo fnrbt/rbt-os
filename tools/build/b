@@ -1739,10 +1739,69 @@ PE_IDLE_MIN = int(os.environ.get("B_PE_IDLE_MIN_MB") or 8192)       # idle host:
 B_STARTED = time.time()          # MiB always left for VMs + agents
 
 
-def pe_reserve(argv):
-    """Reservation (MiB) for an `fsc --emit-pe` command line."""
+PE_PEAK_LOG = STORE / "pe-peak.log"     # "FSCKEY CLASS PEAK_KB RC" per local OS compile (measured)
+PE_PAR_SMALL = int(os.environ.get("B_PE_PAR_SMALL") or 4)   # OS compiles at once when each is measured small
+_fsc_keys = {}
+
+
+def pe_class(argv):
     n = sum(len(re.findall(r"\.fs\b", str(a))) for a in argv)
-    return PE_RESERVE_BIG if n > PE_BIG_FILES else PE_RESERVE
+    return "big" if n > PE_BIG_FILES else "small"
+
+
+def pe_fsc_key(argv):
+    """Identity of the fsc binary an OS-compile command runs (its build key, else
+    a content hash), or None when argv does not name an fsc binary."""
+    for a in map(str, argv[:4]):
+        if os.path.basename(a) != "fsc":
+            continue
+        p = shutil.which(a) or a
+        try:
+            rp = os.path.realpath(p)
+            st = os.stat(rp)
+        except OSError:
+            return None
+        m = re.search(r"/builds/fsc/([0-9a-f]{8,})/", rp)
+        if m:
+            return m.group(1)[:20]
+        k = (rp, st.st_size, st.st_mtime)
+        if k not in _fsc_keys:
+            h = hashlib.sha256()
+            with open(rp, "rb") as f:
+                for ch in iter(lambda: f.read(1 << 20), b""):
+                    h.update(ch)
+            _fsc_keys[k] = "sha-" + h.hexdigest()[:16]
+        return _fsc_keys[k]
+    return None
+
+
+def pe_measured_mb(key, cls):
+    """Largest measured peak (MiB) of successful compiles by this fsc and class, or None."""
+    if not key:
+        return None
+    try:
+        with open(PE_PEAK_LOG, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - (1 << 20)))
+            lines = f.read().decode(errors="replace").splitlines()
+    except OSError:
+        return None
+    pk = [int(x[2]) for x in (l.split() for l in lines)
+          if len(x) >= 4 and x[0] == key and x[1] == cls and x[3] == "0" and x[2].isdigit()]
+    return max(pk) // 1024 if pk else None
+
+
+def pe_reserve(argv):
+    """Reservation (MiB) for an `fsc --emit-pe` command line: the class default
+    (small 7 GiB / big 17 GiB), lowered to 1.3 x the measured peak + 512 MiB once
+    a compile by the same fsc binary and class has been measured (12-16: KM's fsc
+    peaks at ~0.9 GB; the reservation follows the compiler actually run)."""
+    cls = pe_class(argv)
+    dflt = PE_RESERVE_BIG if cls == "big" else PE_RESERVE
+    if os.environ.get("B_PE_MEASURED", "1") in ("", "0"):
+        return dflt
+    m = pe_measured_mb(pe_fsc_key(argv), cls)
+    return dflt if m is None else min(dflt, max(1536, int(m * 1.3) + 512))
 
 
 def _tree_rss_mb(pid):
@@ -1814,7 +1873,7 @@ def pe_reexec_check(d):
 
 
 def _pe_tokens_idle(d):
-    for j in range(PE_PAR):
+    for j in range(max(PE_PAR, PE_PAR_SMALL)):
         try:
             pid = int((Path(d / f"pe-par.{j}").read_text().split() + ["0"])[0])
         except (OSError, ValueError):
@@ -1839,7 +1898,8 @@ def _pe_admit(reserve, what, escape, nowait, prio, said, d):
                                         if f.name.split(".")[1].isdigit())
         if not prio and not gate_waiting and not rbt_class() and rbt_waiting(d, "pe-wait.*"):
             gate_waiting = True            # rbt OS compiles go before other non-gate ones
-        order = range(1) if reserve >= PE_RESERVE_BIG else reversed(range(PE_PAR))  # big: token 0 only
+        order = range(1) if reserve >= PE_RESERVE_BIG else \
+            reversed(range(max(PE_PAR, PE_PAR_SMALL) if reserve < 4096 else PE_PAR))  # big: token 0 only
         for i in ([] if gate_waiting else order):
             fd = os.open(d / f"pe-par.{i}", os.O_RDWR | os.O_CREAT, 0o644)
             try:
@@ -1850,7 +1910,7 @@ def _pe_admit(reserve, what, escape, nowait, prio, said, d):
             gate = lock(d / "pe-mem.lock", "OS compile memory admission")
             try:
                 grow = 0
-                for j in range(PE_PAR):
+                for j in range(max(PE_PAR, PE_PAR_SMALL)):
                     try:
                         pid, res = (Path(d / f"pe-par.{j}").read_text().split() + ["0", "0"])[:2]
                         pid, res = int(pid), int(res)
@@ -1917,8 +1977,18 @@ def mem_scope(argv, max_mb, what="b", oom_adj=600):
 
 
 def pe_scope(argv, reserve):
-    """OS compile: capped at its reservation + 4 GiB (full tree: 24 GiB), so a runaway dies alone (rc 137)."""
-    return mem_scope(argv, 24576 if reserve >= PE_RESERVE_BIG else reserve + 4096, "fsc --emit-pe", 800)
+    """OS compile: capped at its class default + 4 GiB (full tree: 24 GiB), so a runaway
+    dies alone (rc 137) -- the class cap, not the (possibly measured, smaller)
+    reservation.  The peak RSS is measured (/usr/bin/time) into PE_PEAK_LOG."""
+    cls = pe_class(argv)
+    key = pe_fsc_key(argv)
+    if key and os.path.exists("/usr/bin/time") and re.fullmatch(r"[\w.-]+", key):
+        pf = STORE / "locks" / f"pe-peak.{os.getpid()}.{os.urandom(3).hex()}"
+        argv = ["sh", "-c", f'/usr/bin/time -q -f %M -o {pf} "$@"; rc=$?; '
+                f'p=$(tail -n1 {pf} 2>/dev/null); rm -f {pf}; '
+                f'case "$p" in (*[!0-9]*|"") ;; (*) echo "{key} {cls} $p $rc" >> {PE_PEAK_LOG};; esac; exit $rc',
+                "sh", *map(str, argv)]
+    return mem_scope(argv, 24576 if cls == "big" else PE_RESERVE + 4096, "fsc --emit-pe", 800)
 
 
 def recipe_efi(ctx, stage, logf):
@@ -4895,7 +4965,7 @@ def cmd_status(args):
         except (OSError, ValueError, IndexError):
             pass
     toks = []
-    for i in range(PE_PAR):
+    for i in range(max(PE_PAR, PE_PAR_SMALL)):
         try:
             pid, res, *w_ = (STORE / "locks" / f"pe-par.{i}").read_text().split(None, 2)
             if pid_alive(int(pid)):
