@@ -1434,7 +1434,13 @@ def vm_acquire(weight, pid, tag, mem=1024):
             if not said and time.time() - t0 > 2:
                 log(f"vm slot: waiting for {weight} VM slot(s) ({tag[:60]})")
                 said = True
-            time.sleep(0.5)
+            # 12-16: 86 waiters each re-reading every record twice a second cost ~7 CPUs
+            # (load 36 then blocked VM admission): only waiters near the head poll fast
+            if head["owner"] == me or not ws:
+                time.sleep(0.5)
+            else:
+                rank = sorted(ws, key=key_).index(next((w for w in ws if w["owner"] == me), ws[-1]))
+                time.sleep(0.5 if rank < 4 else min(6.0, 1.0 + 0.1 * rank))
     finally:
         wf.unlink(missing_ok=True)
         for sg, h in old.items():
