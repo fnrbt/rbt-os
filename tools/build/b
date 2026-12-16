@@ -1677,12 +1677,13 @@ def _pe_admit(reserve, what, escape, nowait, prio, said, d):
                     if j != i and pid > 0 and pid_alive(pid):
                         grow += max(0, res - _tree_rss_mb(pid))
                 m = mem_available()
-                if m - grow >= reserve + PE_FLOOR:
+                floor = 2048 if prio and reserve >= PE_RESERVE_BIG else PE_FLOOR   # a gate's full tree must fit
+                if m - grow >= reserve + floor:
                     os.ftruncate(fd, 0)
                     os.pwrite(fd, f"{os.getpid()} {reserve} {what[:100]}\n".encode(), 0)
                     return fd
                 why = (f"MemAvailable {m} MiB - {grow} MiB still to come from running compiles "
-                       f"< {reserve} reserved + {PE_FLOOR} floor")
+                       f"< {reserve} reserved + {floor} floor")
             finally:
                 unlock(gate)
             os.close(fd)
