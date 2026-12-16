@@ -632,6 +632,13 @@ def slot_pe(args, tag, remote_ok, ships, pe_mark):
         pe_mark = True
     res = pe_reserve(args)
     hold = {}
+    gate_pool = False
+    if not host and res >= PE_RESERVE_BIG and build_prio() and GATE_REMOTE_EFI \
+            and os.environ.get("B_REMOTE_BUILD", "auto").strip() not in ("", "0", "off", "no") \
+            and not os.environ.get("B_REMOTE_RUN") and mem_available() < res + PE_FLOOR:
+        # a gate's full-tree OS compile does not fit here (17 GiB of 31): the pool, like gate efi
+        # builds; any doubt (infra, output not back) -> here
+        host, gate_pool = next(iter(REMOTE_HOSTS)), True
 
     def escape():
         now = time.time()
@@ -645,7 +652,7 @@ def slot_pe(args, tag, remote_ok, ships, pe_mark):
         if h:
             hold["h"] = h
         return bool(h)
-    if host and (os.environ.get("B_REMOTE_BUILD") == "force" or (res >= PE_RESERVE_BIG and not build_prio())):
+    if host and (os.environ.get("B_REMOTE_BUILD") == "force" or gate_pool or (res >= PE_RESERVE_BIG and not build_prio())):
         hold["h"], fd = remote_acquire(host, res, f"slot {what}"), None     # full tree, not a gate: the pool
     else:
         fd = pe_admit(res, f"slot {what}", escape if host else None)
@@ -660,6 +667,10 @@ def slot_pe(args, tag, remote_ok, ships, pe_mark):
             hold["h"].unlink(missing_ok=True)
             (rdir(host) / "last-used").touch()
             remote_idle_timer(host)
+        outs = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "--emit-pe"]
+        if rc == 0 and any(not os.path.isfile(o) for o in outs):
+            log(f"remote {host}: the OS image did not come back ({' '.join(outs)}): compiling here")
+            rc = None
         if rc is not None and rc not in (70, 75, 126, 127, 255) and not (rc != 0 and REMOTE_MISSING):
             return rc
         print(f"[b] ==== remote {host}: {'failed' if rc is None else f'rc {rc}'} (infra); any output above from "
@@ -3535,7 +3546,7 @@ def remote_slot_exec(host, argv, ships):
         return 75
     try:                  # shipping several GB per job costs more than it saves: build here
         ex = [f"--exclude={e.strip('/')}" for e in SHIP_EXCLUDES]
-        r = subprocess.run(["du", "-sk", "-c", *ex, *dirs], capture_output=True, text=True, timeout=30)
+        r = subprocess.run(["du", "-sLk", "-c", *ex, *dirs], capture_output=True, text=True, timeout=30)
         kb = int(r.stdout.strip().splitlines()[-1].split()[0])
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         kb = 0
@@ -3563,7 +3574,7 @@ rm -f dotnet-install.sh; ./dotnet --version""", timeout=1800)
         for i, dd in enumerate(dirs):
             rd = f"{run}/s{i}"
             rssh(host, f"mkdir -p {rd}")
-            rsync(["-a", "--max-size", "64M", *exf, f"{dd}/", f"{host}:{rd}/"])
+            rsync(["-a", "-L", "--max-size", "64M", *exf, f"{dd}/", f"{host}:{rd}/"])   # -L: pinned shadows are links
             mapping[dd] = rd
         for a in list(mapping):                      # the caller may name the dirs through symlinks
             for alias in {os.path.abspath(x) for x in [os.getcwd(), *ships]}:
