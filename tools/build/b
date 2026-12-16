@@ -2726,8 +2726,9 @@ def cmd_run(argv):
                      qemu=os.environ.get("B_QEMU", dflt),
                      coretests="source", regscheck="source", efi="source", rbtc="source")
         for c in want:
-            if is_native(c):
-                modes[c] = os.environ.get("B_NATIVE", dflt)
+            if is_native(c):        # 12-16: always the tree's sources (cached by key); the in-tree
+                # publish dirs were absent or stale, so "published" fell back to whatever build was latest
+                modes[c] = os.environ.get("B_NATIVE", "source")
         if os.environ.get("MODEL_SO"):
             want = [w for w in want if w != "so"]
         if os.environ.get("QEMU_BIN"):
