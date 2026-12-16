@@ -1,6 +1,8 @@
 # OS kernel source list, in compile order: the single source of truth.
 # Read by scripts/os_files.sh (bash consumers) and tools/build/b (efi_files).
 # One path per line, relative to the repo root; '#' starts a comment.
+# Typed addresses and handles (track RC, R0-addr): first, used by every file
+os/addr.fs
 os/base.fs
 os/pci.fs
 os/ioapic.fs
@@ -9,6 +11,8 @@ os/virtio.fs
 os/scsi.fs
 os/ipc.fs
 os/proc.fs
+# Typed twins of the core address APIs (track RC): after page/ipc/proc
+os/addr_k.fs
 # GPU BO + fence layer (track J3): device-agnostic, before every GPU driver
 os/gpu_bo.fs
 os/crypto.fs

@@ -1226,6 +1226,9 @@ let cpuClgi () : unit = ()
 let cpuStgi () : unit = ()
 [<CompilerIntrinsic("struct_at")>]
 let structAt<'T> (addr: int) : 'T = Unchecked.defaultof<'T>
+/// Type id carried in the header of every object of record type 'T
+[<CompilerIntrinsic("type_id_of")>]
+let typeIdOf<'T> () : int = 0
 
 // Crypto intrinsics (Crypto*.fs). Pointer + length API over caller memory
 // (bufs / stack); `feat` = cryptoCpuFeatures () mask (1 AES-NI, 2 PCLMULQDQ,

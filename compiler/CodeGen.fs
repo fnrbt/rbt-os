@@ -719,6 +719,17 @@ let private genBinOp (ctx: AllocCtx) (op: Op) (args: Low.Atom list) : SA.S =
             SA.Instr(setInstr Reg.RAX)
             SA.Instr(movzxRegByte Reg.RAX Reg.RAX)
         ]
+    | ICmpU(_, cmpOp), [a; b] ->
+        // unsigned compare (was missing: fell through to the int3 below)
+        let setInstr = match cmpOp with
+                        | Eq -> sete | Ne -> setne | Lt -> setb
+                        | Le -> setbe | Gt -> seta | Ge -> setae
+        SA.seqList [
+            loadAtomTo ctx a Reg.RAX; loadAtomTo ctx b Reg.RCX
+            SA.Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+            SA.Instr(setInstr Reg.RAX)
+            SA.Instr(movzxRegByte Reg.RAX Reg.RAX)
+        ]
     | FAdd, [a; b] ->
         SA.seqList [
             loadAtomTo ctx a Reg.RAX; loadAtomTo ctx b Reg.RCX
@@ -805,6 +816,15 @@ let private genBinOp (ctx: AllocCtx) (op: Op) (args: Low.Atom list) : SA.S =
 /// least one semispace (ctx YoungSize; 0 = unknown, no check). Emits UD2 followed by the "GCTOOBIG" marker bytes so a
 /// panic handler can name it (check ptrRead16 RIP = 0x0B0F and the u64 at
 /// RIP+2 = 0x4749424F4F544347). Clobbers RCX. Negative sizes trap too.
+/// VMX instruction status -> RAX: 0 = VMsucceed, 1 = VMfailInvalid (CF) or
+/// VMfailValid (ZF): setbe al; movzx eax, al. Must directly follow the VMX
+/// instruction (mov/pop in between leave the flags intact).
+/// TypeDescs key of a record / union case allocation (see typeIdOf)
+let private typeDescKey (typeName: string) (tag: int) (numFields: int) =
+    sprintf "%s/%d/%d" typeName tag numFields
+
+let private vmxStatusToRax : byte[] = [| 0x0Fuy; 0x96uy; 0xC0uy; 0x0Fuy; 0xB6uy; 0xC0uy |]
+
 let private genTooLargeCheck (sizeReg: Reg) : SA.S =
     let chk = freshLabel "szchk"
     let big = freshLabel "toobig"
@@ -836,6 +856,24 @@ let private gcTorture = System.Environment.GetEnvironmentVariable("FSC_GC_TORTUR
 /// Added to the stack-map id passed to ctx[72] by a torture pre-collection
 [<Literal>]
 let GcTortureBit = 0x40000000
+
+/// A torture pre-collection runs only while ctx[160] (GcActive) is 0. A
+/// context that must never collect (the OS kernel's PID 0, which keeps heap
+/// addresses in raw memory) sets GcActive = 1 permanently; the collector
+/// itself runs with it set, so torture never re-enters it either.
+/// Clobbers RAX (the GC call does too; no live value is held there).
+let private tortureGuard (call: SA.S) : SA.S =
+    let chk = freshLabel "tchk"
+    let doit = freshLabel "tgc"
+    let skip = freshLabel "tskip"
+    SA.LabelBlock [
+        (chk, SA.seqList [
+            SA.Instr(movRegMemDisp32 Reg.RAX arch.RegCtx Ctx.CtxOff.GcActive)
+            SA.Br(BI.CZero Reg.RAX, doit, skip)
+        ])
+        (doit, SA.seqList [ call; SA.Goto skip ])
+        (skip, SA.Nil)
+    ]
 
 /// prePushed: words the caller pushed just before (popped by writeSlots);
 /// each may hold a pointer and is reported as a root, and the saved-register
@@ -897,7 +935,7 @@ let private genBumpAllocPP (ctx: AllocCtx) (prePushed: int) (totalSize: int) (he
         (if gcPadFor prePushed > 0 then SA.Instr(X64.addImm32 Reg.RSP (gcPadFor prePushed)) else SA.Nil)
     ]
     // FSC_GC_TORTURE=1 (at compile time): collect before every allocation
-    SA.seqList [ (if gcTorture then gcCall GcTortureBit else SA.Nil)
+    SA.seqList [ (if gcTorture then tortureGuard (gcCall GcTortureBit) else SA.Nil)
                  SA.LabelBlock [
         (allocLabel, SA.seqList [
             // RAX = R12 + totalSize (new allocPtr)
@@ -1033,13 +1071,14 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
     // Allocation: LetAlloc, LetNewObj, LetNewArray, LetMakeClosure
     // ========================================================================
 
-      | Low.LetAlloc(vr, _typeName, tag, fields, body) ->
+      | Low.LetAlloc(vr, typeName, tag, fields, body) ->
         let numFields = List.length fields
         let totalSize = max (8 + arch.SlotBytes) (8 + numFields * arch.SlotBytes)  // min 16 for GC forwarding pointer
         let kind = if tag > 0 then ObjKind.Union else ObjKind.Product
-        // Register type descriptor (conservative: all slots are pointers)
+        // Register type descriptor (conservative: all slots are pointers),
+        // one per type/case so the typeId identifies the type at run time
         let pointerSlots = Array.create numFields true
-        let typeId = ctx.TypeDescs.Register(pointerSlots)
+        let typeId = ctx.TypeDescs.RegisterNamed(typeDescKey typeName tag numFields, pointerSlots)
         let headerImm = encodeHeader kind tag numFields typeId
 
         // Generate field writes (captures current VReg locations)
@@ -1317,6 +1356,21 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
         acc.Add(SA.seqList [spillCode; callBody; store])
         current <- body
 
+      | Low.LetBuiltin(vr, builtinName, args, retTy, body) when builtinName.StartsWith "type_id_of:" ->
+        // typeIdOf<'T>: "type_id_of:<Type>/<tag>/<fieldCount>" -> the id
+        // every allocation of that record carries (compile-time constant)
+        let spec = builtinName.Substring("type_id_of:".Length)
+        let parts = spec.Split('/')
+        let n = int parts.[parts.Length - 1]
+        let tag = int parts.[parts.Length - 2]
+        let tn = System.String.Join("/", parts.[0 .. parts.Length - 3])
+        let id = ctx.TypeDescs.RegisterNamed(typeDescKey tn tag n, Array.create n true)
+        freeAtoms ctx args
+        let loc = allocate ctx vr
+        setPtr ctx vr false
+        acc.Add(SA.seqList [SA.Instr(X64.movImm64 Reg.RAX (uint64 id)); storeTo loc])
+        current <- body
+
       | Low.LetBuiltin(vr, builtinName, args, retTy, body) ->
         let cryptoId =
             if builtinName.StartsWith("crypto_") then
@@ -1575,7 +1629,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                             // rather than collect-and-retry until OOM
                             genTooLargeCheck Reg.RDX
                             // FSC_GC_TORTURE: collect before every allocation
-                            (if gcTorture then dynGcCall GcTortureBit else SA.Nil)
+                            (if gcTorture then tortureGuard (dynGcCall GcTortureBit) else SA.Nil)
                             // Dynamic bump allocation (RDX = totalSize preserved across retry)
                             SA.LabelBlock [
                                 (allocLabel, SA.seqList [
@@ -2153,10 +2207,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                                 SA.Instr(X64.movRegReg Reg.RAX Reg.RSP);  // RAX = RSP
                                 SA.Instr(vmxon());                         // VMXON [RAX]
                                 SA.Instr(X64.pop Reg.RCX);                // restore stack
-                                // CF=1 on failure; use SBB to capture: RAX = 0 - CF
-                                SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX);
-                                SA.Instr(sbbRegReg Reg.RAX Reg.RAX);
-                                SA.Instr(andImm32 Reg.RAX 1)]             // RAX = CF (0=ok, 1=fail)
+                                SA.Instr(vmxStatusToRax)]             // 0 = ok, 1 = fail
                 | "cpu_vmptrld" ->
                     let loadAddr = loadAtom ctx args.[0]
                     freeAtoms ctx args
@@ -2165,9 +2216,7 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                                 SA.Instr(X64.movRegReg Reg.RAX Reg.RSP);
                                 SA.Instr(vmptrld());
                                 SA.Instr(X64.pop Reg.RCX);
-                                SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX);
-                                SA.Instr(sbbRegReg Reg.RAX Reg.RAX);
-                                SA.Instr(andImm32 Reg.RAX 1)]
+                                SA.Instr(vmxStatusToRax)]
                 | "cpu_vmclear" ->
                     let loadAddr = loadAtom ctx args.[0]
                     freeAtoms ctx args
@@ -2176,21 +2225,18 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                                 SA.Instr(X64.movRegReg Reg.RAX Reg.RSP);
                                 SA.Instr(vmclear());
                                 SA.Instr(X64.pop Reg.RCX);
-                                SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX);
-                                SA.Instr(sbbRegReg Reg.RAX Reg.RAX);
-                                SA.Instr(andImm32 Reg.RAX 1)]
+                                SA.Instr(vmxStatusToRax)]
                 | "cpu_vmwrite" ->
                     // VMWRITE: field in RCX, value in RAX → VMWRITE RCX, RAX
+                    // 0F 79 C1 = VMWRITE r64(reg=RAX: field), r/m64(rm=RCX: value)
                     let loadField = loadAtom ctx args.[0]
                     let loadVal = loadAtomTo ctx args.[1] Reg.RCX
                     freeAtoms ctx args
                     SA.seqList [loadVal; SA.Instr(X64.push Reg.RCX);      // save value
-                                loadField; SA.Instr(X64.movRegReg Reg.RCX Reg.RAX);  // RCX = field
-                                SA.Instr(X64.pop Reg.RAX);                // RAX = value
-                                SA.Instr(vmwrite());                       // VMWRITE RCX, RAX
-                                SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX);
-                                SA.Instr(sbbRegReg Reg.RAX Reg.RAX);
-                                SA.Instr(andImm32 Reg.RAX 1)]
+                                loadField;                                 // RAX = field
+                                SA.Instr(X64.pop Reg.RCX);                // RCX = value
+                                SA.Instr(vmwrite());                       // VMWRITE RAX(field) <- RCX
+                                SA.Instr(vmxStatusToRax)]
                 | "cpu_vmread" ->
                     // VMREAD: field in RCX → result in RAX via VMREAD RAX, RCX
                     let loadField = loadAtom ctx args.[0]
@@ -2217,18 +2263,20 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                                 loadType;
                                 SA.Instr(X64.pop Reg.RCX);                // RCX = desc addr
                                 SA.Instr(invept());
-                                SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX);
-                                SA.Instr(sbbRegReg Reg.RAX Reg.RAX);
-                                SA.Instr(andImm32 Reg.RAX 1)]
+                                SA.Instr(vmxStatusToRax)]
                 // --- AMD SVM instructions ---
                 | "cpu_vmrun" ->
                     // Full VMRUN cycle with guest GPR save/restore
                     // Save area pointer at phys 0xE00, layout: [0]=RAX,[8]=RCX,...[120]=R15
                     // Before VMRUN: load guest GPRs from save area
                     // Load guest RSI before VMRUN, save all GPRs after
+                    // The guest clobbers every caller-save register: spill
+                    // live values first (callee-saved ones are pushed below).
+                    let spillCode = spillCallerSaveRegs ctx
                     let loadAddr = loadAtom ctx args.[0]
                     freeAtoms ctx args
                     SA.seqList [
+                        spillCode
                         // Save host callee-saved regs
                         SA.Instr(X64.push Reg.RBX)
                         SA.Instr(X64.push Reg.RBP)
@@ -2275,10 +2323,13 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                 | "cpu_vmrun_regs" ->
                     // As cpu_vmrun, but the guest GPR save area is an argument
                     // (kept at [RSP] across VMRUN) instead of [0xE00].
+                    // The guest clobbers every caller-save register: spill.
+                    let spillCode = spillCallerSaveRegs ctx
                     let loadSave = loadAtom ctx args.[1]
                     let loadVmcb = loadAtom ctx args.[0]
                     freeAtoms ctx args
                     SA.seqList [
+                        spillCode
                         SA.Instr(X64.push Reg.RBX)
                         SA.Instr(X64.push Reg.RBP)
                         SA.Instr(X64.push arch.RegAlloc)
@@ -2289,8 +2340,22 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                         SA.Instr(X64.push Reg.RAX)                       // [rsp] = save area
                         loadVmcb                                         // RAX = VMCB (RBP-relative loads still valid)
                         SA.Instr(movRegMemDisp8 Reg.RCX Reg.RSP 0y)
-                        SA.Instr(movRegMemDisp8 Reg.RSI Reg.RCX 48y)     // guest RSI
-                        SA.Instr(movRegMemDisp8 Reg.RDI Reg.RCX 56y)     // guest RDI
+                        // Load all guest GPRs (same layout as the save below;
+                        // guest RAX comes from the VMCB). RCX, the base, last.
+                        SA.Instr(movRegMemDisp8 Reg.RDX Reg.RCX 16y)
+                        SA.Instr(movRegMemDisp8 Reg.RBX Reg.RCX 24y)
+                        SA.Instr(movRegMemDisp8 Reg.RBP Reg.RCX 40y)
+                        SA.Instr(movRegMemDisp8 Reg.RSI Reg.RCX 48y)
+                        SA.Instr(movRegMemDisp8 Reg.RDI Reg.RCX 56y)
+                        SA.Instr(movRegMemDisp8 Reg.R8 Reg.RCX 64y)
+                        SA.Instr(movRegMemDisp8 Reg.R9 Reg.RCX 72y)
+                        SA.Instr(movRegMemDisp8 Reg.R10 Reg.RCX 80y)
+                        SA.Instr(movRegMemDisp8 Reg.R11 Reg.RCX 88y)
+                        SA.Instr(movRegMemDisp8 arch.RegAlloc Reg.RCX 96y)
+                        SA.Instr(movRegMemDisp8 Reg.R13 Reg.RCX 104y)
+                        SA.Instr(movRegMemDisp8 arch.RegCtx Reg.RCX 112y)
+                        SA.Instr(movRegMemDisp8 Reg.R15 Reg.RCX 120y)
+                        SA.Instr(movRegMemDisp8 Reg.RCX Reg.RCX 8y)
                         SA.Instr(vmrun())
                         SA.Instr(X64.push Reg.RAX)                       // save VMCB addr
                         SA.Instr(movRegMemDisp8 Reg.RAX Reg.RSP 8y)      // RAX = save area

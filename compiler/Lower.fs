@@ -29,10 +29,16 @@ let private safeFullName (e: FSharpEntity) =
     | Some n -> n
     | None -> e.DisplayName
 
+/// See through type abbreviations: FCS keeps them in expression types (a
+/// `for i in a .. b` loop variable is typed with the `int` abbreviation, a
+/// user `type Foo = int64` stays Foo), so every FCS type test must strip them
+/// first or it misses the real type definition.
+let rec stripAbbr (ty: FSharpType) : FSharpType =
+    if ty.IsAbbreviation then stripAbbr ty.AbbreviatedType else ty
+
 let rec lowerType (t: FSharpType) : Ty =
-    if t.IsAbbreviation then
-        lowerType t.AbbreviatedType
-    elif t.IsFunctionType then
+    let t = stripAbbr t
+    if t.IsFunctionType then
         let args = t.GenericArguments |> Seq.toList
         match args with
         | [a; r] -> TFun(lowerType a, lowerType r)
@@ -73,6 +79,7 @@ let rec lowerType (t: FSharpType) : Ty =
 let structLayouts = Dictionary<string, Map<string, StructFieldInfo>>()
 
 let private fieldWidthFromFCS (ty: FSharpType) =
+    let ty = stripAbbr ty
     if ty.HasTypeDefinition then
         let fn = safeFullName ty.TypeDefinition
         match fn with
@@ -96,10 +103,12 @@ let private tryGetBitsAttr (f: FSharpField) =
 // ============================================================================
 
 let private getTypeName (t: FSharpType) =
+    let t = stripAbbr t
     if t.HasTypeDefinition then t.TypeDefinition.DisplayName
     else t.Format(FSharpDisplayContext.Empty)
 
 let private getFullTypeName (t: FSharpType) =
+    let t = stripAbbr t
     if t.HasTypeDefinition then
         match t.TypeDefinition.TryGetFullName() with
         | Some n -> n
@@ -121,21 +130,67 @@ let private isModuleLevel (v: FSharpMemberOrFunctionOrValue) =
     v.IsModuleValueOrMember && not v.IsMember
     && (match v.DeclaringEntity with Some e -> e.IsFSharpModule | None -> false)
 
+/// Types are still keyed by their bare name (record/union layouts, struct
+/// layouts, union tags), and multi-file builds share one flat scope, so two
+/// modules defining `type Cfg` would silently share one layout. Refuse that
+/// at compile time, naming both definitions.
+let private checkDuplicateTypeNames (decls: FSharpImplementationFileDeclaration list) =
+    let seen = Dictionary<string, string * string>()
+    let errors = ResizeArray<string>()
+    let site (e: FSharpEntity) =
+        try
+            let r = e.DeclarationLocation
+            sprintf "%s(%d)" r.FileName r.StartLine
+        with _ -> "?"
+    let rec walk (ds: FSharpImplementationFileDeclaration list) =
+        for d in ds do
+            match d with
+            | FSharpImplementationFileDeclaration.Entity(e, sub) ->
+                if not e.IsFSharpModule && not e.IsFSharpAbbreviation && not e.IsInterface then
+                    let key = e.DisplayName
+                    let full = (match e.TryGetFullName() with Some n -> n | None -> e.DisplayName)
+                    match seen.TryGetValue key with
+                    | true, (otherFull, otherSite) when otherFull <> full ->
+                        errors.Add(sprintf "%s: error DUPTYPE: type '%s' (%s) is also defined at %s (%s); fsc keys types by bare name across all files, so rename one"
+                                       (site e) key full otherSite otherFull)
+                    | true, _ -> ()
+                    | _ -> seen.[key] <- (full, site e)
+                walk sub
+            | _ -> ()
+    walk decls
+    if errors.Count > 0 then
+        for m in errors do eprintfn "%s" m
+        eprintfn "Compilation failed: %d duplicate type name(s)" errors.Count
+        exit 1
+
+/// FSC_XHEAP=1: every assignment of a reference value to a module-level
+/// `let mutable` is checked at run time. A collecting context (ctx[160]
+/// GcActive = 0) that stores a pointer into its own semispaces into a global
+/// leaves the global dangling after its next GC (the global is not a root of
+/// that heap). The check is inline; on a hit it calls the program's
+/// `xheapCheck (addr: int) (name: string)` if one is defined (the OS: print
+/// and panic), otherwise it executes UD2.
+let private xheapEnabled = System.Environment.GetEnvironmentVariable("FSC_XHEAP") = "1"
+let mutable private xheapUserCheck : FSharpMemberOrFunctionOrValue option = None
+
 /// Record which module-level names are defined in more than one module.
 let setTopLevelDecls (decls: FSharpImplementationFileDeclaration list) =
     dupTopNames.Clear()
+    xheapUserCheck <- None
     let owners = System.Collections.Generic.Dictionary<string, Set<string>>()
     let rec walk (ds: FSharpImplementationFileDeclaration list) =
         for d in ds do
             match d with
             | FSharpImplementationFileDeclaration.Entity(_, sub) -> walk sub
             | FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(v, _, _) when isModuleLevel v ->
+                if v.CompiledName = "xheapCheck" then xheapUserCheck <- Some v
                 let owner = match v.DeclaringEntity with Some e -> e.FullName | None -> ""
                 let n = v.CompiledName
                 let cur = match owners.TryGetValue n with | true, x -> x | _ -> Set.empty
                 owners.[n] <- Set.add owner cur
             | _ -> ()
     walk decls
+    checkDuplicateTypeNames decls
     for kv in owners do
         if kv.Value.Count > 1 then
             dupTopNames.Add(kv.Key) |> ignore
@@ -204,7 +259,7 @@ let setNoAllocDecls (decls: FSharpImplementationFileDeclaration list) =
 
 let private unionCaseTag (uc: FSharpUnionCase) =
     try
-        let parentCases = uc.ReturnType.TypeDefinition.UnionCases
+        let parentCases = (stripAbbr uc.ReturnType).TypeDefinition.UnionCases
         parentCases |> Seq.findIndex (fun c -> c.Name = uc.Name)
     with :? System.Collections.Generic.KeyNotFoundException ->
         // FSharp.Core types (Option, Result, List, etc.) — use well-known tags
@@ -219,16 +274,19 @@ let private unionCaseTag (uc: FSharpUnionCase) =
 // ============================================================================
 
 let private isFloatType (ty: FSharpType) =
+    let ty = stripAbbr ty
     ty.HasTypeDefinition &&
     (let fn = safeFullName ty.TypeDefinition
      fn = "System.Double" || fn = "System.Single" || fn = "float" || fn = "float32")
 
 let private isStringType (ty: FSharpType) =
+    let ty = stripAbbr ty
     ty.HasTypeDefinition &&
     (let fn = safeFullName ty.TypeDefinition
      fn = "System.String" || fn = "string")
 
 let private isIntType (ty: FSharpType) =
+    let ty = stripAbbr ty
     ty.HasTypeDefinition &&
     (let fn = safeFullName ty.TypeDefinition
      fn = "System.Int32" || fn = "System.Int64" || fn = "System.Int16" || fn = "System.Byte" ||
@@ -237,6 +295,7 @@ let private isIntType (ty: FSharpType) =
      fn = "uint32" || fn = "uint64" || fn = "uint16" || fn = "sbyte")
 
 let private widthOf (ty: FSharpType) =
+    let ty = stripAbbr ty
     if ty.HasTypeDefinition then
         match safeFullName ty.TypeDefinition with
         | "System.Byte" | "System.SByte" | "byte" | "sbyte" -> W8
@@ -436,6 +495,30 @@ let private hoistPartialArgs (gen: NameGen) (lam: Expr) : Expr =
             | _ -> e
         List.foldBack (fun (n, t, tmp) acc -> Let(tmp, t, Var(n, t), acc)) temps (rebuild lam)
 
+/// Heap-allocated reference types (strings, arrays, records, unions, closures,
+/// tuples); not value types, enums, struct records or type parameters.
+let private isHeapRefType (t: FSharpType) =
+    let t = stripAbbr t
+    if t.IsFunctionType then true
+    elif t.IsTupleType then not t.IsStructTupleType
+    elif t.HasTypeDefinition then
+        let td = t.TypeDefinition
+        td.IsArrayType || (not td.IsValueType && not td.IsEnum && not td.IsMeasure
+                           && safeFullName td <> "Microsoft.FSharp.Core.Unit")
+    else false
+
+/// Inline check: onHit runs if ctx[160] = 0 (a collecting context) and av
+/// (a variable) is inside the context's from- or to-space.
+let private xheapInlineCheck (gen: NameGen) (av: Expr) (onHit: Expr) : Expr =
+    let rd off = Builtin("ctx_read64", [Lit(LInt off)])
+    let inSpace baseOff =
+        // base <= av < base + size  <=>  (av - base) <u size (one compare;
+        // no nested if in a condition)
+        Op(ICmpU(W64, Lt), [Op(ISub W64, [av; rd (int64 baseOff)]); rd 32L])
+    If(Op(ICmp(W64, Eq), [rd 160L; Lit(LInt 0L)]),
+       If(inSpace 16, onHit, If(inSpace 24, onHit, Lit LUnit)),
+       Lit LUnit)
+
 let rec lowerExpr (gen: NameGen) (expr: FSharpExpr) : Expr =
     match expr with
     | P.DebugPoint(_, inner) ->
@@ -508,8 +591,31 @@ let rec lowerExpr (gen: NameGen) (expr: FSharpExpr) : Expr =
             hoistPartialArgs gen lam
         else lam
 
+    | P.ValueSet(v, value) when xheapEnabled && isModuleLevel v && isHeapRefType v.FullType ->
+        let ty = lowerType v.FullType
+        let tmp = gen.Fresh("xh")
+        let addr = Builtin("obj_addr", [Var(tmp, ty)])
+        let label = (match v.DeclaringEntity with Some e -> e.DisplayName + "." | None -> "") + v.DisplayName
+        let a = gen.Fresh("xa")
+        let onHit =
+            match xheapUserCheck with
+            | Some f -> Call(None, memberName f, [], TUnit, [Var(a, TInt W64); Lit(LString label)])
+            | None -> Builtin("cpu_ud2", [])
+        let check = Let(a, TInt W64, addr, xheapInlineCheck gen (Var(a, TInt W64)) onHit)
+        Let(tmp, ty, lowerExpr gen value, Seq(check, Set(memberName v, Var(tmp, ty))))
+
     | P.ValueSet(v, value) ->
         Set(memberName v, lowerExpr gen value)
+
+    // FCS wraps some property reads (e.g. option x.IsSome / x.Value) in an
+    // application to unit although the callee's type is not a function:
+    // applying a non-function is meaningless, so lower just the callee.
+    | P.Application((P.Call(_, m, _, _, _) as f), _tyArgs, args)
+        when m.IsPropertyGetterMethod
+             && not (stripAbbr f.Type).IsFunctionType
+             && not (stripAbbr f.Type).IsGenericParameter
+             && args |> List.forall (fun a -> lowerType a.Type = TUnit) ->
+        lowerExpr gen f
 
     | P.Application(f, _tyArgs, args) ->
         let fExpr = lowerExpr gen f
@@ -558,6 +664,7 @@ let rec lowerExpr (gen: NameGen) (expr: FSharpExpr) : Expr =
             Lit(LInt 0L)  // struct records created via structAt, not constructors
         else
         let fieldNames =
+            let ty = stripAbbr ty
             if ty.HasTypeDefinition then
                 ty.TypeDefinition.FSharpFields |> Seq.map (fun f -> f.Name) |> Seq.toList
             else
@@ -1356,6 +1463,16 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
     match intrinsicName with
     | Some "struct_at" ->
         match loweredArgs with [a] -> a | _ -> Builtin("struct_at", loweredArgs)
+    | Some "type_id_of" ->
+        // typeIdOf<'T> () for a (non-struct) record type: the typeId in the
+        // header of every 'T object, resolved by CodeGen
+        match tyArgs with
+        | [t] ->
+            let t = stripAbbr t
+            if t.HasTypeDefinition && t.TypeDefinition.IsFSharpRecord && not t.TypeDefinition.IsValueType then
+                Builtin(sprintf "type_id_of:%s/0/%d" (getTypeName t) t.TypeDefinition.FSharpFields.Count, [])
+            else failwithf "typeIdOf<%s>: only (non-struct) record types have a type id" (t.Format(FSharpDisplayContext.Empty))
+        | _ -> failwith "typeIdOf: expects one type argument"
     | Some builtinName ->
         Builtin(builtinName, loweredArgs)
     | None ->
@@ -1366,7 +1483,19 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
         |> Option.map (fun e -> let fn = safeFullName e in fn = "Microsoft.FSharp.Core.FSharpRef`1" || fn.Contains("FSharpRef"))
         |> Option.defaultValue false
 
+    // Option / list instance members (x.IsSome, x.Value, l.Length, ...):
+    // without these they fell through to a virtual method call through the
+    // object's first slot and crashed.
+    let declFull = m.DeclaringEntity |> Option.map safeFullName |> Option.defaultValue ""
+    let isOptionType = declFull = "Microsoft.FSharp.Core.FSharpOption`1"
+    let isListType = declFull = "Microsoft.FSharp.Collections.FSharpList`1"
     match name, objOpt with
+    | "get_IsSome", Some obj when isOptionType -> UnionTest(lowerExpr gen obj, 1)
+    | "get_IsNone", Some obj when isOptionType -> UnionTest(lowerExpr gen obj, 0)
+    | "get_Value", Some obj when isOptionType -> UnionField(lowerExpr gen obj, 1, 0)
+    | "get_IsSome", None when isOptionType && loweredArgs.Length = 1 -> UnionTest(loweredArgs.Head, 1)
+    | "get_IsNone", None when isOptionType && loweredArgs.Length = 1 -> UnionTest(loweredArgs.Head, 0)
+    | "get_Length", Some obj when isListType -> Call(None, "$rt_listLength", [], TUnknown, [lowerExpr gen obj])
     | ("get_Value" | "get_contents"), Some obj when isRefType ->
         RecordGet(lowerExpr gen obj, "contents")
     | ("set_Value" | "set_contents"), Some obj when isRefType ->
@@ -1393,7 +1522,7 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
         | [f; g], [rawF; _] ->
             let v = gen.Fresh("v")
             let vTy =
-                let ft = rawF.Type
+                let ft = stripAbbr rawF.Type
                 if ft.IsFunctionType then lowerType (ft.GenericArguments |> Seq.head)
                 else TUnknown
             Lambda(v, vTy, Apply(g, Apply(f, Var(v, vTy))))
@@ -1403,7 +1532,7 @@ and private lowerCallNormal (gen: NameGen) (objOpt: FSharpExpr option) (m: FShar
         | [g; f], [_; rawF] ->
             let v = gen.Fresh("v")
             let vTy =
-                let ft = rawF.Type
+                let ft = stripAbbr rawF.Type
                 if ft.IsFunctionType then lowerType (ft.GenericArguments |> Seq.head)
                 else TUnknown
             Lambda(v, vTy, Apply(g, Apply(f, Var(v, vTy))))

@@ -77,6 +77,7 @@ let isPointerTy (ty: Ty) : bool =
 /// Maps typeId → pointer bitmask (bit N = 1 means slot N is a GC pointer)
 type TypeDescTable() =
     let entries = System.Collections.Generic.List<uint64>()
+    let named = System.Collections.Generic.Dictionary<string, int>()
 
     /// Register a new type descriptor, returns typeId
     member _.Register(pointerSlots: bool[]) : int =
@@ -87,6 +88,16 @@ type TypeDescTable() =
         let id = entries.Count
         entries.Add(bitmask)
         id
+
+    /// One descriptor per key (e.g. "Type/tag/fieldCount"), so every object
+    /// of a record type / union case carries the same typeId (typeIdOf<'T>).
+    member this.RegisterNamed(key: string, pointerSlots: bool[]) : int =
+        match named.TryGetValue key with
+        | true, id -> id
+        | _ ->
+            let id = this.Register(pointerSlots)
+            named.[key] <- id
+            id
 
     member _.GetBitmask(typeId: int) : uint64 =
         if typeId >= 0 && typeId < entries.Count then entries.[typeId]
