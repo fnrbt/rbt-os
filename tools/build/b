@@ -640,11 +640,21 @@ def slot_pe(args, tag, remote_ok, ships, pe_mark):
         # builds; any doubt (infra, output not back) -> here
         host, gate_pool = next(iter(REMOTE_HOSTS)), True
 
+    t_wait = time.time()
+    pool_ok = os.environ.get("B_REMOTE_BUILD", "auto").strip() not in ("", "0", "off", "no") \
+        and not os.environ.get("B_REMOTE_RUN") and bool(REMOTE_HOSTS)
+
     def escape():
+        nonlocal host
         now = time.time()
         if now < hold.get("next", 0):
             return False
         hold["next"] = now + 15
+        if not host:
+            if not (pool_ok and now - t_wait >= PE_POOL_AFTER):
+                return False
+            host = next(iter(REMOTE_HOSTS))     # waited too long here: the pool (any doubt -> here)
+            log(f"slot {what}: waited {int(now - t_wait)} s for local memory: trying the pool ({host})")
         try:
             h = remote_acquire(host, res, f"slot {what}", wait=False)
         except Exception:
@@ -655,7 +665,7 @@ def slot_pe(args, tag, remote_ok, ships, pe_mark):
     if host and (os.environ.get("B_REMOTE_BUILD") == "force" or gate_pool or (res >= PE_RESERVE_BIG and not build_prio())):
         hold["h"], fd = remote_acquire(host, res, f"slot {what}"), None     # full tree, not a gate: the pool
     else:
-        fd = pe_admit(res, f"slot {what}", escape if host else None)
+        fd = pe_admit(res, f"slot {what}", escape)
     if fd is None:
         log(f"slot {what}: OS compile runs on {host}")
         rc = None
@@ -1607,7 +1617,10 @@ PE_RESERVE = int(os.environ.get("B_PE_RESERVE_MB") or 7168)      # MiB one OS co
 PE_RESERVE_BIG = int(os.environ.get("B_PE_RESERVE_BIG_MB") or 17408)   # ... the full composed tree (K: 16.3 GB peak,
 #   91 files, 509 s): only one at a time here (token 0 only), MemoryMax 24 GiB; non-gate ones go to the pool
 PE_BIG_FILES = 60                                                 # .fs inputs that make a tree "big"
-PE_FLOOR = int(os.environ.get("B_PE_FLOOR_MB") or 6144)          # MiB always left for VMs + agents
+PE_FLOOR = int(os.environ.get("B_PE_FLOOR_MB") or 6144)
+PE_POOL_AFTER = int(os.environ.get("B_PE_POOL_AFTER") or 600)       # s an OS compile waits here before the pool
+PE_IDLE_MIN = int(os.environ.get("B_PE_IDLE_MIN_MB") or 8192)       # idle host: admit one compile above this
+B_STARTED = time.time()          # MiB always left for VMs + agents
 
 
 def pe_reserve(argv):
@@ -1661,8 +1674,50 @@ def pe_admit(reserve, what, escape=None, nowait=False):
         wmark.unlink(missing_ok=True)
 
 
+def pe_reexec_check(d):
+    """Policy control file STORE/locks/pe-reexec ("PATH-TO-B"): a waiter that started
+    before it was written re-execs into that b (same pid, same argv, so the caller
+    never notices; flocks are non-inheritable and drop).  12-16: 24 waiters on old
+    admission code deadlocked for an hour."""
+    f = d / "pe-reexec"
+    try:
+        if f.stat().st_mtime <= B_STARTED:
+            return
+        tgt = f.read_text().split()[0]
+    except (OSError, IndexError):
+        return
+    if not os.path.isfile(tgt) or os.path.realpath(tgt) == os.path.realpath(sys.argv[0]) and \
+            os.path.getmtime(tgt) <= B_STARTED:
+        return
+    for m in list(d.glob(f"pe-prio.{os.getpid()}")) + list(d.glob(f"pe-wait.{os.getpid()}.*")):
+        m.unlink(missing_ok=True)
+    log(f"re-exec into {tgt} (OS-compile admission policy changed)")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execv(sys.executable, [sys.executable, "-I", tgt, *sys.argv[1:]])
+
+
+def _pe_tokens_idle(d):
+    for j in range(PE_PAR):
+        try:
+            pid = int((Path(d / f"pe-par.{j}").read_text().split() + ["0"])[0])
+        except (OSError, ValueError):
+            continue
+        if pid > 0 and pid_alive(pid):
+            fd = os.open(d / f"pe-par.{j}", os.O_RDWR | os.O_CREAT, 0o644)
+            try:                         # a live pid in the file but no lock: a stale record
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except BlockingIOError:
+                return False
+            finally:
+                os.close(fd)
+    return True
+
+
 def _pe_admit(reserve, what, escape, nowait, prio, said, d):
     while True:
+        pe_reexec_check(d)
         why = f"{PE_PAR} OS compiles (fsc --emit-pe) already running here"
         gate_waiting = not prio and any(pid_alive(int(f.name.split(".")[1])) for f in d.glob("pe-prio.*")
                                         if f.name.split(".")[1].isdigit())
@@ -1689,7 +1744,10 @@ def _pe_admit(reserve, what, escape, nowait, prio, said, d):
                         grow += max(0, res - _tree_rss_mb(pid))
                 m = mem_available()
                 floor = 2048 if prio and reserve >= PE_RESERVE_BIG else PE_FLOOR   # a gate's full tree must fit
-                if m - grow >= reserve + floor:
+                idle = m >= PE_IDLE_MIN and _pe_tokens_idle(d)     # nothing compiling here: never starve
+                if m - grow >= reserve + floor or idle:
+                    if idle and m - grow < reserve + floor:
+                        log(f"{what}: admitted on an idle host below the floor (MemAvailable {m} MiB)")
                     os.ftruncate(fd, 0)
                     os.pwrite(fd, f"{os.getpid()} {reserve} {what[:100]}\n".encode(), 0)
                     return fd
