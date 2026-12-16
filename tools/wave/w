@@ -33,6 +33,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -3508,7 +3509,21 @@ d=$1; n=$2; r=$3; shift 3
 names=""; i=0; while [ $i -lt $n ]; do names="$names slot.$i"; i=$((i+1)); done
 i=0; while [ $i -lt $r ]; do names="$names rbt.$i"; i=$((i+1)); done
 said=""
+pf=${B_BUILD_SLOT_DIR:-$HOME/.cache/fsc-b/buildslots}/prio
+prio_lane() {   # this queue shell (or an ancestor) is in `b prio`: the coordinator's lane skips the cap
+  [ -s "$pf" ] || return 1
+  local p=$$ n=0
+  while [ "$p" -gt 1 ] && [ $n -lt 40 ]; do
+    awk -v p="$p" '$1 == p {f=1} END {exit !f}' "$pf" && return 0
+    p=$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $2}'); case $p in ''|*[!0-9]*) return 1;; esac; n=$((n+1))
+  done
+  return 1
+}
 while :; do
+  if prio_lane; then
+    echo "w selftest: in the priority lane (b prio): starting without a selftest slot" >&2
+    W_ST_SLOT=prio exec "$@"
+  fi
   live=$(pgrep -fc '^[^ ]*python3 .*wave/w selftest ' 2>/dev/null || echo 0)
   for s in $names; do
     [ "$live" -ge $((n + r)) ] && break      # selftests started before the cap count too
@@ -3523,12 +3538,50 @@ while :; do
     exec 9>&-
   done
   if [ -z "$said" ]; then
-    echo "w selftest: all selftest slots busy ($(ls "$d"/*.who 2>/dev/null | wc -l) running); queued in a small shell, starts when one frees" >&2
+    echo "w selftest: all selftest slots busy ($live selftests running, cap $((n + r))); queued in a small shell, starts when one frees (\`b prio $$ vm=1\` lets it skip the cap)" >&2
     said=1
   fi
   sleep 15
 done
 """
+
+
+def _descendants(pid):
+    out, todo = [], [pid]
+    while todo:
+        p = todo.pop()
+        try:
+            tids = os.listdir(f"/proc/{p}/task")
+        except OSError:
+            continue
+        for t in tids:
+            try:
+                kids = [int(x) for x in open(f"/proc/{p}/task/{t}/children").read().split()]
+            except OSError:
+                continue
+            out += kids
+            todo += kids
+    return out
+
+
+def teardown_on_signal():
+    """12-16 (T): killing a `w selftest` killed only the top process; its claim runner and
+    `b vm` waiters kept running and held queue places.  On TERM/HUP/INT every descendant
+    gets SIGTERM (b run / b vm cancel their jobs and leave the queue), then w exits."""
+    def h(sig, _frm):
+        kids = _descendants(os.getpid())
+        for k in kids:
+            try:
+                os.kill(k, signal.SIGTERM)
+            except OSError:
+                pass
+        print(f"[w] signal {sig}: sent SIGTERM to {len(kids)} descendant process(es)", file=sys.stderr)
+        t = threading.Timer(60, os._exit, (128 + sig,))     # cleanup (finally blocks) gets 60 s
+        t.daemon = True
+        t.start()
+        raise SystemExit(128 + sig)
+    for sg in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sg, h)
 
 
 def selftest_gate(args):
@@ -3551,6 +3604,8 @@ def main():
     cmd, args = sys.argv[1], sys.argv[2:]
     if cmd == "selftest" and not os.environ.get("W_ST_SLOT") and os.environ.get("W_SELFTEST_MAX") != "0":
         selftest_gate(args)          # execs a tiny shell queue; returns only when uncapped
+    if cmd in ("selftest", "run"):
+        teardown_on_signal()
     if cmd == "selftest" and args and RBT_TRACK_RE.fullmatch(args[0]):
         os.environ["B_PRIORITY"] = "rbt"      # b: its builds/VMs go before other non-gate work
     if cmd == "run":
