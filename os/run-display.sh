@@ -8,7 +8,8 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ESP_DIR="$SCRIPT_DIR/esp"
-OVMF="/usr/share/OVMF/OVMF_CODE_4M.fd"
+source "$SCRIPT_DIR/../scripts/hostfiles.sh"   # pinned OVMF (b run)
+OVMF="$OVMF_CODE"
 
 if [ ! -f "$ESP_DIR/EFI/BOOT/BOOTX64.EFI" ]; then
     echo "Error: BOOTX64.EFI not found. Run from repo root:"

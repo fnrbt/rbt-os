@@ -34,7 +34,7 @@ IRQ_MODE="${IRQ_MODE:-apic}"
 ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
 TIMEOUT="${TIMEOUT:-600}"
 QEMU_BIN="${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
-OVMF_FD="${OVMF_FD:-/usr/share/ovmf/OVMF.fd}"
+source "$ROOT/scripts/hostfiles.sh"   # pinned OVMF / firmware / modules (b run)
 WORKDIR="${WORKDIR:-$ROOT/fakehid/runs/linux-$(date +%m%d-%H%M%S)-$$}"
 mkdir -p "$WORKDIR"; WORKDIR="$(cd "$WORKDIR" && pwd)"
 export TMPDIR="$WORKDIR/tmp"; mkdir -p "$TMPDIR"

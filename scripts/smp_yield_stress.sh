@@ -8,6 +8,7 @@
 # Env: SECS (60), SMP (4), MACHINE (q35), FSC, QEMU, SMPYS_OS (os/ source dir).
 set -uo pipefail
 R=${SMPYS_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}
+source "$(dirname "${BASH_SOURCE[0]}")/hostfiles.sh"   # pinned OVMF (b run)
 SECS=${SECS:-60}; N=${SMP:-4}; M=${MACHINE:-q35}
 W=${SMPYS_DIR:-$R/.cache/smp_yield_stress/$$}
 rm -rf "$W"; mkdir -p "$W/os" "$W/tmp" "$W/esp/EFI/BOOT"
@@ -66,7 +67,7 @@ rm -f "$W/vm.started"
 # so the boot clock below starts then, not while queued.
 "$R/tools/build/b" vm --weight "$N" --max $((SECS + 720)) -- bash -c 'echo "$B_VM_STARTED" > "$0"; shift 0; exec "$@"' "$W/vm.started" "$Q" -machine "$M" -m 1024 -smp "$N" \
     -vga none -net none -display none -serial "file:$W/serial.log" -no-reboot \
-    -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd "${DISK[@]}" \
+    -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" "${DISK[@]}" \
     2>"$W/qemu.stderr" & QP=$!
 until [ -s "$W/vm.started" ] || ! kill -0 $QP 2>/dev/null; do sleep 2; done
 # the clock starts once the APs are scheduling

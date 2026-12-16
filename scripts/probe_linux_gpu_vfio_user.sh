@@ -102,7 +102,7 @@ KMS_HOLD="${KMS_HOLD:-5}"
 BACKEND_MODE="${BACKEND_MODE:-vfio-user}"
 ICOUNT="${ICOUNT:-}"
 MACHINE="${MACHINE:-pc}"
-OVMF_FD="${OVMF_FD:-/usr/share/ovmf/OVMF.fd}"
+source "$ROOT/scripts/hostfiles.sh"   # pinned OVMF / firmware / modules (b run)
 EXTRA_QEMU_ARGS="${EXTRA_QEMU_ARGS:-}"
 PLATFORM="${PLATFORM:-}"
 GPU_BEHIND_RP="${GPU_BEHIND_RP:-0}"
@@ -248,7 +248,7 @@ for module_path in "${MODULE_PATHS[@]}"; do
             if [[ -n "$FIRMWARE_FILTER" && ! "$firmware" =~ $FIRMWARE_FILTER ]]; then
                 continue
             fi
-            src="/lib/firmware/$firmware"
+            src="$FW_DIR/$firmware"
             dst="$WORK/lib/firmware/$firmware"
             mkdir -p "$(dirname "$dst")"
             if [[ -r "$src" ]]; then

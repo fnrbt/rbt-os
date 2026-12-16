@@ -25,7 +25,8 @@ IRQ=(); [[ -n ${IRQMAX:-} ]] && IRQ=(-fw_cfg "name=opt/fsc/igc_irq,string=$IRQMA
 ARGS=--hw-lint; [[ ${MSIX:-1} == 0 ]] && ARGS="--hw-lint --no-msix"
 PORT=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
 python3 -I "$ROOT/fakenic/harness/bulk_peer.py" "$PORT" "$W/bulk_peer.log" & PEER=$!
-FW=(-drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd)
+source "$ROOT/scripts/hostfiles.sh"   # pinned OVMF (b run)
+FW=(-drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE")
 DISK=(-drive if=none,id=esp,format=raw,file=fat:rw:$W/esp -device ide-hd,drive=esp,bus=ide.5)
 [[ $M == pc ]] && DISK=(-drive format=raw,file=fat:rw:$W/esp)
 # host-wide VM slot (weight = -smp), held until this shell exits

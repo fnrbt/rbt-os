@@ -28,6 +28,7 @@ mkdir -p "$TMPDIR"
 unset DISPLAY WAYLAND_DISPLAY
 
 KVER="${KVER:-7.0.0-48-generic}"
+source "$ROOT/scripts/hostfiles.sh"   # pinned OVMF / firmware / modules (b run)
 NAME="${NAME:-igc-$$}"
 MACHINE="${MACHINE:-pc}"
 SMP="${SMP:-2}"
@@ -70,7 +71,7 @@ cp /usr/sbin/ethtool "$I/bin/ethtool"
 for lib in $(ldd /usr/sbin/ethtool | awk '/=>/ {print $3} /ld-linux/ {print $1}'); do
     mkdir -p "$I$(dirname "$lib")"; cp -L "$lib" "$I$lib"
 done
-zstd -q -d -c "/lib/modules/$KVER/kernel/drivers/net/ethernet/intel/igc/igc.ko.zst" >"$I/mods/igc.ko"
+zstd -q -d -c "$MOD_DIR/kernel/drivers/net/ethernet/intel/igc/igc.ko.zst" >"$I/mods/igc.ko"
 cp "$H/igc_guest.sh" "$I/bin/igc_guest.sh"
 cat >"$I/init" <<EOF
 #!/bin/sh
@@ -96,7 +97,7 @@ ARGS="--hw-lint ${MODEL_ARGS:-}"
 [[ "$MSIX" = "0" ]] && ARGS="$ARGS --no-msix"
 FW=()
 if [[ "$MACHINE" = q35 ]]; then
-    FW=(-bios "${OVMF_FD:-/usr/share/ovmf/OVMF.fd}")
+    FW=(-bios "$OVMF_FD")
     DEVPROPS="${DEVPROPS/addr=03.0/addr=05.0}"
 fi
 ICARGS=(); [[ -n "$ICOUNT" ]] && ICARGS=(-icount "$ICOUNT")

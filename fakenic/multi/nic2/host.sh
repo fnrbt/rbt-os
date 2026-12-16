@@ -15,8 +15,8 @@ NIC2_SO="${FAKENIC_RTL_SO:-$NIC2_TREE/NativeRtl8125/out/libfakenic_rtl8125.so}"
 NIC2_TESTS="${NIC2_TESTS:-probe link ethtool net dhcp bulk offload stats}"
 NIC2_MAC=52:54:00:81:25:07
 NIC2_NET=10.0.3
-NIC2_KO="/lib/modules/$KVER/kernel/drivers/net"
-NIC2_FW=/lib/firmware/rtl_nic/rtl8125b-2.fw.zst
+NIC2_KO="$MOD_DIR/kernel/drivers/net"      # multi.sh sourced scripts/hostfiles.sh
+NIC2_FW="$FW_DIR/rtl_nic/rtl8125b-2.fw.zst"
 
 dev_check_available() {
     [[ -r "$NIC2_SO" ]] || { echo "model not built: $NIC2_SO (native:fakenic/NativeRtl8125)"; return 1; }

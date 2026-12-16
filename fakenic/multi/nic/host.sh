@@ -15,7 +15,7 @@ NIC_MAC=52:54:00:12:34:05
 
 dev_check_available() {
     [[ -r "$NIC_SO" ]] || { echo "model not built: $NIC_SO (dotnet publish fakenic/Native)"; return 1; }
-    [[ "$MODE" = os ]] || [[ -r /lib/modules/$KVER/kernel/drivers/net/ethernet/intel/igc/igc.ko.zst || -r /lib/modules/$KVER/kernel/drivers/net/ethernet/intel/igc/igc.ko ]] ||
+    [[ "$MODE" = os ]] || [[ -r $MOD_DIR/kernel/drivers/net/ethernet/intel/igc/igc.ko.zst || -r $MOD_DIR/kernel/drivers/net/ethernet/intel/igc/igc.ko ]] ||
         { echo "no igc module for $KVER"; return 1; }
 }
 dev_prepare() {

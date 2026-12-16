@@ -126,12 +126,14 @@ DONE_GRACE="${DONE_GRACE:-2}"
 POST_READY_MAX="${POST_READY_MAX:-10}"
 ICOUNT="${ICOUNT:-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=
 QEMU_BIN="${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
-OVMF_LINUX="${OVMF_FD:-/usr/share/ovmf/OVMF.fd}"
-OVMF_OS="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 if [[ -z "${KVER:-}" ]]; then
     KVER=7.0.0-48-generic
     [[ -e /boot/vmlinuz-6.17.0-22-generic ]] && KVER=6.17.0-22-generic
 fi
+source "$ROOT/scripts/hostfiles.sh"   # pinned OVMF / firmware / modules (b run)
+OVMF_LINUX="$OVMF_FD"
+OVMF_OS="$OVMF_CODE"
+FWROOT="$FW_DIR"
 # RAM below 4G (where stolen memory / DSM goes): pc splits at 3G once RAM >=
 # 3.5G, q35 at 2G once RAM >= 2816M.
 set_low_ram() {

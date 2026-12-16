@@ -177,6 +177,9 @@ item_regs_check() {
     return "${PIPESTATUS[0]}"
 }
 
+item_host_paths() {  # guest-side host files only via scripts/hostfiles.sh (b's pinned snapshot)
+    bash "$ROOT/scripts/lint_hostpaths.sh" "$ROOT"
+}
 item_native_host() {
     local d=$1; mkdir -p "$d/out"
     [[ -r "$MODEL_SO" ]] || { echo "no model .so: $MODEL_SO"; return 1; }
@@ -341,6 +344,7 @@ run_item fsc-build   item_fsc_build
 run_item core-tests  item_core_tests
 run_item regs-check  item_regs_check
 run_item native-host item_native_host
+run_item host-paths  item_host_paths
 run_item linux       w_linux ""
 # Phase 2 needs the compiler; a pinned one is ready now, so don't wait.
 [[ -n "$PIN_FSC" ]] || wait_all

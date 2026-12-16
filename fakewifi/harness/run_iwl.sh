@@ -27,6 +27,7 @@ mkdir -p "$TMPDIR"
 unset DISPLAY WAYLAND_DISPLAY
 
 KVER="${KVER:-7.0.0-48-generic}"
+source "$ROOT/scripts/hostfiles.sh"   # pinned OVMF / firmware / modules (b run)
 NAME="${NAME:-iwl-$$}"
 MACHINE="${MACHINE:-pc}"
 SMP="${SMP:-2}"
@@ -43,7 +44,7 @@ LOG="$W/serial.log"
 MAC="${MAC:-00:93:37:a2:11:01}"
 FWN=iwlwifi-so-a0-gf-a0-89.ucode
 PNVM=iwlwifi-so-a0-gf-a0.pnvm
-FWD=/lib/firmware/intel/iwlwifi
+FWD="$FW_DIR/intel/iwlwifi"
 
 KC="$ROOT/fakegpu/runs/.kernel/vmlinuz-$KVER"
 if [[ ! -r "$KC" ]]; then
@@ -67,7 +68,7 @@ for b in /usr/sbin/iw /usr/sbin/wpa_supplicant /usr/sbin/wpa_cli; do
         mkdir -p "$I$(dirname "$lib")"; cp -L "$lib" "$I$lib"
     done
 done
-M=/lib/modules/$KVER/kernel
+M="$MOD_DIR/kernel"
 for m in lib/crypto/libarc4 net/wireless/cfg80211 net/mac80211/mac80211 crypto/ccm crypto/cmac \
          drivers/net/wireless/intel/iwlwifi/iwlwifi drivers/net/wireless/intel/iwlwifi/mvm/iwlmvm; do
     f="$M/$m.ko.zst"; [[ -r "$f" ]] || continue
@@ -75,7 +76,7 @@ for m in lib/crypto/libarc4 net/wireless/cfg80211 net/mac80211/mac80211 crypto/c
 done
 cp "$W/$FWN" "$I/lib/firmware/$FWN"
 zstd -q -d -c "$FWD/$PNVM.zst" >"$I/lib/firmware/$PNVM"
-for r in regulatory.db regulatory.db.p7s; do [[ -r /lib/firmware/$r ]] && cp /lib/firmware/$r "$I/lib/firmware/"; done
+for r in regulatory.db regulatory.db.p7s; do [[ -r $FW_DIR/$r ]] && cp "$FW_DIR/$r" "$I/lib/firmware/"; done
 cp "$H/iwl_guest.sh" "$I/bin/iwl_guest.sh"
 cat >"$I/bin/udhcpc.script" <<'UDH'
 #!/bin/sh
@@ -110,7 +111,7 @@ rm -rf "$I"
 ARGS="--fw $W/$FWN --platform $PLATFORM ${MODEL_ARGS:-}"
 DEVPROPS="model=$W/model.so,netdev=n0,mac=$MAC,log=$W/model.log,addr=14.3"
 FW=()
-[[ "$MACHINE" = q35 ]] && FW=(-bios "${OVMF_FD:-/usr/share/ovmf/OVMF.fd}")
+[[ "$MACHINE" = q35 ]] && FW=(-bios "$OVMF_FD")
 ICARGS=(); [[ -n "$ICOUNT" ]] && ICARGS=(-icount "$ICOUNT")
 CMD=("$QEMU" -machine "$MACHINE" -accel tcg "${ICARGS[@]}" "${FW[@]}" -kernel "$KC" -initrd "$W/initrd.cpio.gz"
      -append "console=ttyS0 loglevel=7 panic=-1 rdinit=/init ${APPEND:-}"

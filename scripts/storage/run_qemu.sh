@@ -6,10 +6,11 @@ EFI=$1; W=$2; T=${3:-60}
 unset DISPLAY
 mkdir -p $W
 exec 9>$W/.lock; flock -n 9 || { echo "run.sh: $W is busy" >&2; exit 75; }
+source "$(dirname "${BASH_SOURCE[0]}")/../hostfiles.sh"   # pinned OVMF (b run)
 MACH=${MACH:-q35}; SMP=${SMP:-1}; MEM=${MEM:-512}; BOOT=${BOOT:-esp}
-A=(-drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd)
+A=(-drive if=pflash,format=raw,readonly=on,file=$OVMF_CODE)
 # private VARS store, so firmware never falls back to writing NvVars onto a test disk's ESP
-cp /usr/share/OVMF/OVMF_VARS_4M.fd $W/vars.fd; A+=(-drive if=pflash,format=raw,file=$W/vars.fd)
+cp "$OVMF_VARS" $W/vars.fd; chmod u+w $W/vars.fd; A+=(-drive if=pflash,format=raw,file=$W/vars.fd)
 if [ "$MACH" = q35 ]; then A+=(-M q35); fi
 [ "${HOLE64:-1}" = 0 ] && { [ "$MACH" = q35 ] && A+=(-global q35-pcihost.pci-hole64-size=0) || A+=(-global i440FX-pcihost.pci-hole64-size=0); }
 if [ "$BOOT" = esp ]; then
