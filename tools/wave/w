@@ -7,8 +7,11 @@ culprits, and lands the passing sets atomically.  See tools/wave/README.md.
 -> [--prefix REL] [--patch F] [--desc D] [--test CMD]...|-> [--prefix REL] [--patch F] [--desc D] [--test CMD]...
              [--after TRACK[,TRACK]] [--urgent] [--force]           (re)submit the track's set
     w withdraw <track>                       drop the track's pending set
-    w run [--tier quick|full] [--no-land]    run a wave now (one at a time)
-    w daemon [--tier T] [--start HH:MM] [--min-gap SEC]   scheduled waves (+ preflight on queue changes)
+    w run [--tier quick|full] [--no-land] [--batch N | --sets T,T..]   run a wave now (one at a time);
+                                             --batch: only the first N sets (dependency order), --sets: these + deps
+    w daemon [--tier T] [--start HH:MM] [--min-gap SEC] [--batch N]   scheduled waves (+ preflight on queue changes);
+                                             --batch: back-to-back small waves; a batch that lands nothing
+                                             halves the next one (bisection), a landing resets it to N
     w preflight                              compose-only dry run: which sets would conflict, with whom
     w selftest <track> [<overlay|-> opts]    run a set's claimed tests in the gate's scrubbed env (before submitting)
     w guard [--nowait] -- CMD                run CMD editing the shared tree: waits for / refuses during a wave
@@ -1349,7 +1352,29 @@ def report_only(W, res):
             W.note(f"  {k}: {h[:220]}")
 
 
-def run_wave(tier="full", land=True):
+def batch_select(W, subs, batch=None, only=None):
+    """Small waves: `only` = these tracks + their pending --after deps; else the
+    first `batch` sets of the dependency order (a prefix of it is closed under
+    --after).  The rest stay queued, untouched."""
+    if only:
+        by = {x["track"]: x for x in subs}
+        want, todo = set(), [t for t in only if t in by]
+        while todo:
+            t = todo.pop()
+            if t not in want:
+                want.add(t)
+                todo += [d for d in by[t].get("after") or [] if d in by]
+        sel = [x for x in subs if x["track"] in want]
+    elif batch and len(subs) > batch:
+        sel = subs[:batch]
+    else:
+        return subs
+    W.note(f"batch: {len(sel)} of {len(subs)} queued set(s): {', '.join(x['track'] for x in sel)} "
+           f"(the rest stay queued for the next batch)")
+    return sel
+
+
+def run_wave(tier="full", land=True, batch=None, only=None):
     STATE.mkdir(parents=True, exist_ok=True)
     lf = open(STATE / "wave.lock", "a+")
     try:
@@ -1378,6 +1403,7 @@ def run_wave(tier="full", land=True):
                + ", ".join(f"{s['track']}/{s['id']}" for s in subs))
         subs = order_by_deps(subs)
         subs = defer_withdrawn_deps(W, rep, subs)
+        subs = batch_select(W, subs, batch, only)
         cand, ok, rej = compose(S, subs, tmpd)
         for s, conf in rej:
             cd = W.dir / "conflicts" / s["track"]
@@ -2497,6 +2523,8 @@ def cmd_daemon(args):
     def opt(k, d):
         return args[args.index(k) + 1] if k in args else d
     iv, tier, gap = int(opt("--interval", 60)), opt("--tier", "full"), int(opt("--min-gap", 3600))
+    batch0 = int(opt("--batch", 0)) or None
+    batch = batch0
     start = opt("--start", None)
     t_start = 0.0
     if start:
@@ -2504,6 +2532,7 @@ def cmd_daemon(args):
         lt = time.localtime()
         t_start = time.mktime(lt[:3] + (hh, mm, 0) + lt[6:])
     last = 0.0
+    last_landed = False
     seen_q = None
     pf = None       # the background preflight (it can take many minutes on a long queue)
     while True:
@@ -2516,13 +2545,26 @@ def cmd_daemon(args):
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                   stderr=open(STATE / "preflight.err", "a"))
         now = time.time()
-        due = p and now >= t_start and (now - last >= gap or any(m.get("urgent") for m in p))
+        due = p and now >= t_start and (now - last >= gap or any(m.get("urgent") for m in p)
+                                        or (batch0 and last_landed))
         if (STATE / "hold").exists():      # `w hold [REASON]` / `w resume`: no new wave starts
             due = False
         if due and not (STATE / "current-wave").exists():
             last = now
-            subprocess.run([sys.executable, "-I", os.path.realpath(__file__), "run", "--tier", tier])
+            subprocess.run([sys.executable, "-I", os.path.realpath(__file__), "run", "--tier", tier]
+                           + (["--batch", str(batch)] if batch else []))
             lw = STATE / "last-wave"
+            if batch0:      # batch mode: next batch at once after a landing; bisect after a dud
+                try:
+                    rt = (STATE / "waves" / lw.read_text().strip() / "report.txt").read_text()
+                except OSError:
+                    rt = ""
+                last_landed = "\nLANDED " in rt
+                batch = batch0 if last_landed else max(1, batch // 2)
+                if not last_landed and batch == 1:
+                    last_landed = True      # single sets: keep going (each one is its own verdict)
+                with open(STATE / "daemon.log", "a") as f:
+                    f.write(f"{time.strftime('%F %T')} batch mode: next batch {batch}\n")
             with open(STATE / "daemon.log", "a") as f:
                 f.write(f"{time.strftime('%F %T')} wave done ({time.time() - now:.0f}s): "
                         f"{lw.read_text().strip() if lw.exists() else '?'}\n")
@@ -2538,7 +2580,9 @@ def main():
     cmd, args = sys.argv[1], sys.argv[2:]
     if cmd == "run":
         tier = args[args.index("--tier") + 1] if "--tier" in args else "full"
-        return run_wave(tier, land="--no-land" not in args)
+        batch = int(args[args.index("--batch") + 1]) if "--batch" in args else None
+        only = re.split(r"[ ,]+", args[args.index("--sets") + 1]) if "--sets" in args else None
+        return run_wave(tier, land="--no-land" not in args, batch=batch, only=only)
     fn = dict(checkout=cmd_checkout, submit=cmd_submit, withdraw=cmd_withdraw, diff=cmd_diff, rebase=cmd_rebase,
               status=cmd_status, daemon=cmd_daemon, preflight=cmd_preflight, hold=cmd_hold, resume=cmd_resume, unittest=cmd_unittest,
               **{"land-hold": cmd_land_hold, "land-release": cmd_land_release}, remap=cmd_remap,
