@@ -979,10 +979,15 @@ def time_scale():
         return "1.0"
 
 
+BUILD_AGE = float(os.environ.get("B_BUILD_AGE") or 2700)    # s: an older build waiter no longer yields to rbt work
+
+
 def _acquire_slot(d, what, prio, said, lane=False, escape=None):
     state = None        # why we wait; every change is logged (a stale "low memory" line misled callers)
     wf = d / f"wait.{os.getpid()}.{threading.get_ident()}"
+    t_q = time.time()
     while True:
+        aged = time.time() - t_q > BUILD_AGE        # aging (12-16 starvation): only gates still go first
         nb = build_slots()
         if not prio and nb > BUILD_LOAD_FLOOR and os.getloadavg()[0] > BUILD_LOAD_MAX:
             nb = BUILD_LOAD_FLOOR          # host overloaded: the slots above the floor wait (gates exempt)
@@ -994,7 +999,7 @@ def _acquire_slot(d, what, prio, said, lane=False, escape=None):
             names.append("slot.prio")      # reserved for the priority lane
         elif prio_waiting(d):
             names, new = [], "prio"        # priority work is queued: let it go first
-        elif not rbt_class() and not LIGHT[0] and rbt_waiting(d):
+        elif not rbt_class() and not LIGHT[0] and not aged and rbt_waiting(d):
             names, new = [], "rbt"         # rbt (user priority) work is queued: it goes next
         elif not prio and mem_available() < BUILD_MEM_FLOOR:
             names, new = [], "lowmem"      # host nearly out of memory: only priority work starts
@@ -1030,7 +1035,7 @@ def _acquire_slot(d, what, prio, said, lane=False, escape=None):
             said = True
         if escape is not None and escape():
             return None
-        time.sleep(0.3 if (prio or lane) else 1)
+        time.sleep(0.3 if (prio or lane or aged) else 1)
 
 
 # ------------------------------------------------------------------ VM run slots
@@ -1046,6 +1051,20 @@ VM_MIN = int(os.environ.get("B_VM_MIN") or 6)    # 12-16: 8 VMs + 8 builds put l
 VM_MAX = int(os.environ.get("B_VM_MAX") or 16)
 VM_TARGET = float(os.environ.get("B_VM_TARGET_LOAD") or NPROC)   # 1-min load the admission aims at
 VM_STEP = 15                    # s between admissions above VM_MIN (load average lags)
+
+
+VM_AGE_STEP = float(os.environ.get("B_VM_AGE_STEP") or 300)   # s of waiting per +0.1 priority (aging)
+VM_AGE_CAP = 1.9                                               # aging never reaches the landing gate (2)
+
+
+def vm_eff_prio(w, now):
+    """Queue priority with aging (12-16: priority-0 runs starved 1.5 h+): +0.1 per
+    VM_AGE_STEP s waited, never above VM_AGE_CAP; gate-level (>= 2) unchanged.  A
+    priority-0 run passes selftests (0.8) after ~45 min and specs (1) after ~55 min."""
+    p = w.get("prio", 0) or 0
+    if p >= 2:
+        return p
+    return min(VM_AGE_CAP, max(p, p + 0.1 * (now - w.get("since", now)) / VM_AGE_STEP))
 
 
 def vm_capacity():
@@ -1303,7 +1322,8 @@ def vm_acquire(weight, pid, tag, mem=1024):
                             f"(cap {VM_ST_CAP}); others go first")
                         said = "st"
             ws = [w for w in vm_records("waiters") if not w.get("capped")]
-            head = min(ws, key=lambda w: (-w.get("prio", 0), w["since"], w["owner"])) if ws else \
+            now_ = time.time()
+            head = min(ws, key=lambda w: (-vm_eff_prio(w, now_), w["since"], w["owner"])) if ws else \
                 ({"owner": None} if rec.get("capped") else rec)
             if head["owner"] == me:
                 used = vm_used()
@@ -1582,7 +1602,7 @@ def vm_status():
     now = time.time()
     for h in hs:
         print(f"  holds  w={h['weight']} {h.get('mem', 1024):5}M {str(h.get('track') or '-')[:12]:12} {now - h['since']:6.0f}s pid {h['pid']}: {'[KVM] ' if h.get('kvm') else ''}{h['tag'][:110]}")
-    for w in sorted(ws, key=lambda w: (-w.get("prio", 0), w["since"])):
+    for w in sorted(ws, key=lambda w: (-vm_eff_prio(w, time.time()), w["since"])):
         print(f"  waits{'*' if w.get('prio') else ' '} w={w['weight']} {w.get('mem', 1024):5}M {str(w.get('track') or '-')[:12]:12} {now - w['since']:6.0f}s pid {w['pid']}: {w['tag'][:110]}")
 
 
