@@ -1378,6 +1378,22 @@ def link_siblings(dest):
                 link.symlink_to(real)
 
 
+def live_b(tree, subs):
+    """12-16 (N2.4 killed twice while queued): a tree's tools/build/b is the baseline's,
+    which can lag the live b by hours of fixes (queue accounting, admission).  Unless a
+    set under test changes b itself, the tree runs the live b (committed on master)."""
+    tb = tree / "tools/build/b"
+    if os.environ.get("W_TREE_B") == "0" or touched(subs, ("tools/build/b",)) or not tb.is_file() \
+            or tb.is_symlink() or not BTOOL.is_file():
+        return
+    try:
+        tmp = tb.with_name(".b.live")
+        shutil.copy2(BTOOL, tmp)
+        os.replace(tmp, tb)
+    except OSError:
+        pass
+
+
 def touched(subs, prefixes):
     return any(rel.startswith(prefixes) for s in subs for rel, *_ in s["changes"])
 
@@ -1533,6 +1549,7 @@ class Wave:
             shutil.rmtree(tree)
         vd.mkdir(parents=True, exist_ok=True)
         materialize(man, tree)
+        live_b(tree, subs)
         (tree / ".wave").mkdir(exist_ok=True)
         (tree / ".wave/tree.json").write_text(json.dumps(dict(
             kind="wave-candidate", wave=self.id, variant=name, baseline=getattr(self, "base_id", None),
