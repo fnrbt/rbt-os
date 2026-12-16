@@ -561,13 +561,23 @@ def build_queue():
     return held, sorted(waiting, key=lambda x: -x[1])
 
 
+BUILD_MEM_FLOOR = int(os.environ.get("B_BUILD_MEM_FLOOR") or 3072)   # MiB MemAvailable below which
+                                                                         # non-priority builds wait (OOM guard)
+
+
 def _acquire_slot(d, what, prio, said, lane=False):
+    lowmem_said = False
     while True:
         names = [f"slot.{i}" for i in range(build_slots())]
         if lane:
             names.append("slot.prio")      # reserved for the priority lane
         elif prio_waiting(d):
             names = []                     # priority work is queued: let it go first
+        elif not prio and mem_available() < BUILD_MEM_FLOOR:
+            names = []                     # host nearly out of memory: only priority work starts
+            if not lowmem_said:
+                log(f"{what}: MemAvailable {mem_available()} MiB < {BUILD_MEM_FLOOR}: waiting (priority work only)")
+                lowmem_said = True
         for name in names:
             fd = os.open(d / name, os.O_RDWR | os.O_CREAT, 0o644)
             try:
@@ -2286,15 +2296,45 @@ def remote_cache_has(host, rb):
     return set(l[2:] for l in r.stdout.split())
 
 
-def remote_ship(host, rb, have, rel, src, extra_args=(), contents=True):
-    """rsync src (dir contents) to <rb>/cache/<rel>/ once (.complete marker)."""
-    if rel in have:
+REMOTE_LOCKS = Path(os.path.expanduser("~/.cache/fsc-b/remote-locks"))
+
+
+def remote_fill(host, rb, have, rel, fill, refresh=False):
+    """Fill <rb>/cache/<rel> once, safely against concurrent b jobs (all remote jobs
+    start from this host): a host-wide flock per (host, rel); the fill goes to a
+    temp dir that is renamed into place with its .complete marker, so a reader
+    never sees a half-filled dir and two fills never collide (rsync "File
+    exists").  refresh=True (an existing dir that may need new files, e.g. a QEMU
+    bundle whose libs grew): rsync in place under the lock (running jobs keep
+    their files: rsync replaces by rename).  fill(dst_dir) does the rsyncs."""
+    if rel in have and not refresh:
         return
-    dst = f"{host}:{rb}/cache/{rel}/"
-    rssh(host, f"mkdir -p {rb}/cache/{rel}")
-    rsync(["-a", *extra_args, f"{src}/" if contents else str(src), dst])
-    rssh(host, f"touch {rb}/cache/{rel}/.complete")
-    have.add(rel)
+    REMOTE_LOCKS.mkdir(parents=True, exist_ok=True)
+    lf = open(REMOTE_LOCKS / (host + "-" + re.sub(r"[^A-Za-z0-9_.-]", "_", rel) + ".lock"), "a")
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        final = f"{rb}/cache/{rel}"
+        done = rssh(host, f"test -f {final}/.complete", check=False).returncode == 0
+        if done and not refresh:
+            have.add(rel)
+            return
+        if done:                       # refresh in place
+            fill(final)
+        else:
+            tmp = f"{final}.tmp-{os.getpid()}-{os.urandom(3).hex()}"
+            rssh(host, f"rm -rf {final}.tmp-* && mkdir -p {tmp}")
+            fill(tmp)
+            rssh(host, f"touch {tmp}/.complete && rm -rf {final} && mv -T {tmp} {final}")
+        have.add(rel)
+    finally:
+        lf.close()
+
+
+def remote_ship(host, rb, have, rel, src, extra_args=(), contents=True, refresh=False):
+    """rsync src (dir contents) to <rb>/cache/<rel>/ once (.complete marker)."""
+    remote_fill(host, rb, have, rel,
+                lambda d: rsync(["-a", *extra_args, f"{src}/" if contents else str(src), f"{host}:{d}/"]),
+                refresh=refresh)
 
 
 # PATH shims on the remote host: modprobe/modinfo resolve against the shipped
@@ -2383,8 +2423,7 @@ def remote_run(host, P, shadow, pins, env, cmd, cwd):
             if c == "qemu":
                 b = remote_qemu_bundle(k, p, so_files)
                 rel = f"qemu/{k}"
-                have.discard(rel)                 # bundle libs may have grown: rsync is incremental
-                remote_ship(host, rb, have, rel, b)
+                remote_ship(host, rb, have, rel, b, refresh=True)   # bundle libs may have grown
                 mapping[str(Path(p).parent.parent)] = f"{rb}/cache/{rel}"
             else:
                 src = Path(p).parent
@@ -2398,14 +2437,15 @@ def remote_run(host, P, shadow, pins, env, cmd, cwd):
         hs = remote_host_files(kver, ovmf)
         hrel = f"host/{kver}-v2"     # v2: + guest-tools
         if hrel not in have:
-            rssh(host, f"mkdir -p {rb}/cache/{hrel}/modroot/lib/modules {rb}/cache/{hrel}/modroot/lib/firmware")
-            rsync(["-a", f"/lib/modules/{kver}", f"{host}:{rb}/cache/{hrel}/modroot/lib/modules/"])
-            rsync(["-a", "/lib/firmware/", f"{host}:{rb}/cache/{hrel}/modroot/lib/firmware/"])
-            rsync(["-a", "--exclude", "modprobe.d", f"{hs}/", f"{host}:{rb}/cache/{hrel}/"])
-            rsync(["-a", f"{hs}/modprobe.d/", f"{host}:{rb}/cache/{hrel}/modroot/modprobe.d/"])
-            rssh(host, f"touch {rb}/cache/{hrel}/.complete")
+            def fill_host(d):
+                rssh(host, f"mkdir -p {d}/modroot/lib/modules {d}/modroot/lib/firmware")
+                rsync(["-a", f"/lib/modules/{kver}", f"{host}:{d}/modroot/lib/modules/"])
+                rsync(["-a", "/lib/firmware/", f"{host}:{d}/modroot/lib/firmware/"])
+                rsync(["-a", "--exclude", "modprobe.d", f"{hs}/", f"{host}:{d}/"])
+                rsync(["-a", f"{hs}/modprobe.d/", f"{host}:{d}/modroot/modprobe.d/"])
+            remote_fill(host, rb, have, hrel, fill_host)
         else:
-            rsync(["-a", f"{hs}/ovmf/", f"{host}:{rb}/cache/{hrel}/ovmf/"])
+            remote_fill(host, rb, have, hrel, lambda d: rsync(["-a", f"{hs}/ovmf/", f"{host}:{d}/ovmf/"]), refresh=True)
         hc = f"{rb}/cache/{hrel}"
         # the run tree: the shadow root, dereferenced, minus bulk / build outputs / pins
         overl, skip = [], []
