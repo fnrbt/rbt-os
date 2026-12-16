@@ -3780,7 +3780,7 @@ def remote_choice(argv=()):
     lane, B_STRICT) default to local."""
     v = os.environ.get("B_REMOTE", "").strip()
     if not v:      # default auto (dev runs and selftests too), except the landing gate: local
-        v = "0" if build_prio() else "auto"         # waves run B_BUILD_PRIO=1; selftests/spec 0
+        v = "0"   # 12-16 05:50: automatic remote VM lane OFF (false reds on mdai); explicit B_REMOTE=mdai only
     if v in ("0", "local", "no", "off"):
         return None
     if v in REMOTE_HOSTS:
