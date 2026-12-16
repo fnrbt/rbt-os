@@ -18,7 +18,7 @@ culprits, and lands the passing sets atomically.  See tools/wave/README.md.
     w land-hold [REASON] / w land-release     a running wave gates but waits before landing (git/tree work)
     w provenance [DIR] [--out F]             which tree DIR is: candidate (baseline + sets) or tree id + diff vs baseline
     w status                                 baseline, queue, current/last wave
-    w spec [--batch N]                       speculative: gate the next batch stacked on the running wave
+    w spec [--batch N | --sets T,..]         speculative: gate the next batch stacked on the running wave
     w check-master [--tier full]             the gate on the shared tree alone (hourly loop): GREEN/RED + commits since green
     w rebase <overlay>                       3-way update of an overlay to the current baseline
     w diff <track>                           show the track's pending diff
@@ -2633,6 +2633,7 @@ def cmd_spec(args):
     def opt(k, d):
         return args[args.index(k) + 1] if k in args else d
     batch, iv = int(opt("--batch", 4)), int(opt("--interval", 30))
+    only = [t for t in re.split(r"[ ,]+", opt("--sets", "")) if t] or None     # a fixed next batch
     os.environ.setdefault("W_REMOTE", "auto")
     tried = set()
     while True:
@@ -2650,7 +2651,7 @@ def cmd_spec(args):
                 tmpd = W.dir / "tmp"
                 S_id, S = snapshot()
                 W.base_id = S_id
-                nxt = batch_select(W, defer_withdrawn_deps(W, rep, order_by_deps(rest)), batch, None)
+                nxt = batch_select(W, defer_withdrawn_deps(W, rep, order_by_deps(rest)), batch, only)
                 cand, ok, rej = compose(S, order_by_deps(inf + nxt), tmpd) if nxt else (None, [], [])
                 if rej:
                     ok = [x for x in ok if x["id"] in {m["id"] for m in inf} or not any(
