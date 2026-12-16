@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -440,7 +441,17 @@ ALL = ["fsc", "so", "coretests", "regscheck", "qemu", "efi"]   # + igt, media, n
 
 
 # ------------------------------------------------------------------ locking
+# Components that build in one shared work tree: ensure() takes this lock
+# BEFORE asking for a build slot, so builds queued on the work tree don't sit
+# on slots meanwhile; the recipe's own lock() of the same path is then a no-op.
+SERIAL_LOCK = {"qemu": ("work-qemu", "qemu work tree"),
+               "igt": ("work-igt", "igt work tree"), "media": ("work-media", "media work tree")}
+_PRETAKEN = set()
+
+
 def lock(path, what):
+    if str(path) in _PRETAKEN:
+        return -1
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
     try:
@@ -458,6 +469,8 @@ def lock(path, what):
 
 
 def unlock(fd):
+    if fd == -1:        # a pre-taken serial lock (released by ensure())
+        return
     try:
         os.ftruncate(fd, 0)
     except OSError:
@@ -558,8 +571,9 @@ def prio_waiting(d):
     return False
 
 
-def acquire_slot(what):
-    """Global job limit: build_slots() lock files; hold one while building."""
+def acquire_slot(what, escape=None):
+    """Global job limit: build_slots() lock files; hold one while building.
+    escape(): polled while queued; True = give up the local wait (returns None)."""
     d = BUILD_SLOT_DIR          # host-wide: shared by every store/tree and by `b slot`
     d.mkdir(parents=True, exist_ok=True)
     said = False
@@ -571,7 +585,7 @@ def acquire_slot(what):
     except OSError:
         pass
     try:
-        return _acquire_slot(d, what, prio, said, lane)
+        return _acquire_slot(d, what, prio, said, lane, escape)
     finally:
         wf.unlink(missing_ok=True)
 
@@ -607,7 +621,7 @@ BUILD_MEM_FLOOR = int(os.environ.get("B_BUILD_MEM_FLOOR") or 3072)   # MiB MemAv
                                                                          # non-priority builds wait (OOM guard)
 
 
-def _acquire_slot(d, what, prio, said, lane=False):
+def _acquire_slot(d, what, prio, said, lane=False, escape=None):
     lowmem_said = False
     while True:
         names = [f"slot.{i}" for i in range(build_slots())]
@@ -634,6 +648,8 @@ def _acquire_slot(d, what, prio, said, lane=False):
         if not said:
             log(f"{what}: all {build_slots()} build slots busy, queued")
             said = True
+        if escape is not None and escape():
+            return None
         time.sleep(0.3 if (prio or lane) else 1)
 
 
@@ -1294,25 +1310,19 @@ EFI_FIXED = "fixedcwd1"     # recipe version in the key: compile at one fixed pa
 
 
 def recipe_efi(ctx, stage, logf):
-    """fsc output may depend on cwd/TMPDIR/output path (K's path bug): always
-    compile in the same place (STORE/work/efi, serialised) so equal inputs give
-    equal bytes, whatever the staging dir is called."""
+    """Compile in the staging dir.  fsc output used to depend on cwd/TMPDIR/
+    output path (K's path bug), so efi was serialised in one fixed work dir;
+    checked 12-16 (same 55 inputs, different cwd/TMPDIR/output path: identical
+    EFI and map), so builds now run in parallel.  The key's recipe tag stays
+    (identical bytes, cached EFIs remain valid)."""
     fsc = ctx["fsc"][1]
-    F = STORE / "work/efi"
-    lfd = lock(STORE / "locks/work-efi.lock", "efi fixed work dir")
-    try:
-        rmtree_force(F)
-        shutil.copytree(stage / "src", F / "src", symlinks=True)
-        (F / "tmp").mkdir()
-        (F / "out").mkdir()
-        env = build_env(stage)
-        env["TMPDIR"] = str(F / "tmp")
-        run_logged([fsc, "--emit-pe", F / "out/BOOTX64.EFI", *efi_files(ctx)], logf, cwd=F / "src", env=env)
-        if not (F / "out/BOOTX64.EFI").exists():
-            raise BuildError("fsc exited 0 but wrote no EFI")
-        shutil.copy(F / "out/BOOTX64.EFI", stage / "BOOTX64.EFI")
-    finally:
-        unlock(lfd)
+    (stage / "out").mkdir(exist_ok=True)
+    env = build_env(stage)
+    run_logged([fsc, "--emit-pe", stage / "out/BOOTX64.EFI", *efi_files(ctx)], logf, cwd=stage / "src", env=env)
+    if not (stage / "out/BOOTX64.EFI").exists():
+        raise BuildError("fsc exited 0 but wrote no EFI")
+    shutil.move(stage / "out/BOOTX64.EFI", stage / "BOOTX64.EFI")
+    rmtree_force(stage / "out")
     shutil.copy(logf, stage / "fsc-build.log")
 
 
@@ -1470,12 +1480,46 @@ def ensure(comp, ctx):
             fd = None
             return ensure(comp, ctx)
         isolate_snapshot(stage / "src", rels)
-        slot = acquire_slot(f"{comp} {key}")
+        sfd, spath = None, None
+        if comp in SERIAL_LOCK:
+            spath = STORE / "locks" / f"{SERIAL_LOCK[comp][0]}.lock"
+            sfd = lock(spath, SERIAL_LOCK[comp][1])
+            _PRETAKEN.add(str(spath))
+        rhost, rhold = remote_build_host(comp), {}
+
+        def escape():
+            """Queued locally for B_REMOTE_BUILD_AFTER s and a remote pool slot is free: build there."""
+            now = time.time()
+            if now - t_slot < REMOTE_BUILD_AFTER or now < rhold.get("next", 0):
+                return False
+            rhold["next"] = now + 20
+            try:
+                h = remote_acquire(rhost, REMOTE_BUILD_MEM, f"build {comp} {key}", wait=False)
+            except Exception:
+                h = None
+            if h:
+                rhold["h"] = h
+            return bool(h)
+        t_slot = time.time()
+        try:
+            if rhost and os.environ.get("B_REMOTE_BUILD") == "force":     # tests: always remote
+                rhold["h"] = remote_acquire(rhost, REMOTE_BUILD_MEM, f"build {comp} {key}")
+                slot = None
+            else:
+                slot = acquire_slot(f"{comp} {key}", escape if rhost else None)
+        except BaseException:
+            if sfd is not None:
+                _PRETAKEN.discard(str(spath))
+                unlock(sfd)
+            raise
         logf = stage / "build.log"
         t0 = time.time()
-        log(f"{comp} {key}: building ({len(rels)} inputs, log {logf})")
+        log(f"{comp} {key}: building{' on ' + rhost if slot is None else ''} ({len(rels)} inputs, log {logf})")
         try:
-            spec(comp)["recipe"](ctx, stage, logf)
+            if slot is None:
+                remote_build(rhost, comp, key, ctx, stage, logf)
+            else:
+                spec(comp)["recipe"](ctx, stage, logf)
         except BuildTransient as e:
             keep = bdir(comp) / ".interrupted" / f"{key}.log"    # for reading only; never consulted
             keep.parent.mkdir(parents=True, exist_ok=True)
@@ -1488,14 +1532,23 @@ def ensure(comp, ctx):
             rmtree_force(stage)
             raise BuildError(f"{comp} {key} FAILED: {e}\n  full log: {failed}") from None
         finally:
-            os.close(slot)
+            if slot is not None:
+                os.close(slot)
+            if rhold.get("h"):
+                rhold["h"].unlink(missing_ok=True)
+                (rdir(rhost) / "last-used").touch()
+                remote_idle_timer(rhost)
+            if sfd is not None:
+                _PRETAKEN.discard(str(spath))
+                unlock(sfd)
         secs = time.time() - t0
         rmtree_force(stage / "src")
         rmtree_force(stage / "tmp")
         shutil.move(logf, stage / "build.log.txt")
         files, saved = dedupe(stage, comp)
         meta = dict(component=comp, key=key, built=time.strftime("%F %T"), seconds=round(secs, 1),
-                    builder_pid=os.getpid(), extra=spec(comp)["extra"](ctx), inputs=manifest,
+                    builder_pid=os.getpid(), built_on=rhost if rhold.get("h") else "local",
+                    extra=spec(comp)["extra"](ctx), inputs=manifest,
                     artifact=art, artifact_sha256=sha_file(stage / art), files=files)
         if comp == "efi":
             meta["fsc"] = list(ctx["fsc"])
@@ -2651,6 +2704,86 @@ def remote_run(host, P, shadow, pins, env, cmd, cwd):
         remote_idle_timer(host)
 
 
+# Remote builds: dotnet-only components go to the pool when the local build
+# queue is long (B_REMOTE_BUILD=auto, the default; off = never; or a host).
+# Gates (priority lane, B_STRICT) always build locally.  The remote host gets
+# Microsoft's portable SDK of the same version as ours (in the key via
+# dotnet_tc) under cache/, a NuGet cache under cache/, and the build in
+# runs/build-<id> (deleted after; all of it goes with the idle clean).
+# NativeAOT (so, native:*) needs clang and qemu needs meson/ninja + dev
+# headers, which the host lacks: those stay local.
+REMOTE_BUILD_COMPS = {"fsc": "fsc", "coretests": "fakegpu/Core/Tests/FakeGpu.Core.Tests.fsproj",
+                      "regscheck": "fakegpu/regs/RegsCheck/RegsCheck.fsproj", "efi": None}
+REMOTE_BUILD_AFTER = int(os.environ.get("B_REMOTE_BUILD_AFTER") or 180)
+REMOTE_BUILD_MEM = int(os.environ.get("B_REMOTE_BUILD_MEM") or 3072)
+
+
+def remote_build_host(comp):
+    v = os.environ.get("B_REMOTE_BUILD", "auto").strip()
+    if v in ("", "0", "off", "no") or comp not in REMOTE_BUILD_COMPS:
+        return None
+    if build_prio() or os.environ.get("B_STRICT", "0") not in ("", "0") or os.environ.get("B_REMOTE_RUN"):
+        return None
+    return v if v in REMOTE_HOSTS else next(iter(REMOTE_HOSTS))     # auto / force
+
+
+def remote_build(host, comp, key, ctx, stage, logf):
+    t0 = time.time()
+    home = rhome(host)
+    rb = f"{home}/{RBASE}"
+    d = f"{rb}/runs/build-{cname(comp)}-{key}-{os.getpid()}"
+    ver = tool_version("dotnet --version").split()[0]
+    sdk_rel = f"dotnet-sdk-{ver}"
+    try:
+        rssh(host, f"mkdir -p {rb}/cache {d}/tmp {d}/out && chmod 700 {rb}")
+        have = remote_cache_has(host, rb)
+
+        def fill_sdk(dst):
+            rssh(host, f"""set -e; cd {dst}
+curl -fsSL -o dotnet-install.sh https://dot.net/v1/dotnet-install.sh
+bash dotnet-install.sh --version {ver} --install-dir {dst} --no-path >/dev/null
+rm -f dotnet-install.sh; ./dotnet --version""", timeout=1800)
+        remote_fill(host, rb, have, sdk_rel, fill_sdk)
+        sdk = f"{rb}/cache/{sdk_rel}"
+        rsync(["-a", f"{stage}/src/", f"{host}:{d}/src/"])
+        envs = (f"export DOTNET_ROOT={sdk} PATH={sdk}:/usr/bin:/bin DOTNET_CLI_HOME={rb}/cache/dotnet-home "
+                f"NUGET_PACKAGES={rb}/cache/nuget DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 "
+                f"DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 MSBUILDDISABLENODEREUSE=1 TMPDIR={d}/tmp; "
+                f"unset DISPLAY WAYLAND_DISPLAY; ")
+        if comp == "efi":
+            fk, fp = ctx["fsc"]
+            frel = f"pins/fsc/{fk}"
+            remote_ship(host, rb, have, frel, Path(fp).parent, ["-L"])
+            files = " ".join(shlex.quote(f) for f in efi_files(ctx))
+            cmd = f"cd {d}/src && timeout 3000 {rb}/cache/{frel}/fsc --emit-pe {d}/out/BOOTX64.EFI {files}"
+        else:
+            proj = fsc_proj() if comp == "fsc" else REMOTE_BUILD_COMPS[comp]
+            cmd = (f"cd {d} && timeout 3000 dotnet build src/{proj} -c Release -o {d}/out -nologo -v q "
+                   f"-nodeReuse:false -maxcpucount:8")
+        with open(logf, "a") as lf:
+            lf.write(f"$ [remote {host}] {cmd}\n")
+        r = rssh(host, envs + cmd, check=False, timeout=3600)
+        with open(logf, "a") as lf:
+            lf.write(r.stdout + r.stderr)
+        if r.returncode != 0:
+            tail = Path(logf).read_text(errors="replace").splitlines()[-25:]
+            msg = f"remote {host} build failed (rc {r.returncode}):\n  " + "\n  ".join(tail)
+            if r.returncode in (124, 137, 143, 255) or r.returncode < 0:
+                raise BuildTransient(msg)
+            raise BuildError(msg)
+        if comp == "efi":
+            rsync(["-a", f"{host}:{d}/out/BOOTX64.EFI", f"{stage}/BOOTX64.EFI"])
+            shutil.copy(logf, stage / "fsc-build.log")
+        else:
+            (stage / "out").mkdir(exist_ok=True)
+            rsync(["-a", f"{host}:{d}/out/", f"{stage}/out/"])
+        log(f"{comp} {key}: built on {host} in {time.time() - t0:.0f}s (incl. transfer)")
+    except subprocess.TimeoutExpired as e:
+        raise BuildTransient(f"remote {host}: timeout ({e})")
+    finally:
+        rssh(host, f"rm -rf {d}; pkill -KILL -u \"$USER\" -f -- '[{d[0]}]{d[1:]}/' ; true", check=False)
+
+
 def remote_idle_timer(host):
     """Detached local timer: removes all of ~/fsc-offload once the pool has
     been idle REMOTE_IDLE s.  One per host (lock); exits after cleaning."""
@@ -3478,7 +3611,7 @@ def cmd_selftest(args):
     env = dict(os.environ, B_ROOT=str(ROOT), B_STORE=str(STORE), B_SALT=salt, B_DETACH="1")
     for k in ("B_DETACHED", "B_PINNED", "B_PIN_DIR"):
         env.pop(k, None)
-    comps = [a for a in args if not a.startswith("-")] or (["fsc"] if "--quick" in args else ["fsc", "qemu"])
+    comps = [a for a in args if not a.startswith("-")] or (["fsc"] if "--quick" in args else ["fsc", "efi", "qemu"])
     made = []
     for c in comps:
         t0 = time.time()
