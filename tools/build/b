@@ -522,8 +522,10 @@ def cmd_slot(args):
     --remote-ok: after B_REMOTE_BUILD_AFTER s in the queue the command may run
     on the remote pool instead (see remote_slot_exec); only for commands that
     read the cwd / --ship dirs / paths in their args and write under them;
-    not NativeAOT publishes (no clang there)."""
-    tag, remote_ok, ships = None, False, []
+    not NativeAOT publishes (no clang there).
+    OS compiles (`--emit-pe` anywhere in CMD) are memory-gated instead of
+    slot-gated, see slot_pe: they need --remote-ok or --pe, else refused."""
+    tag, remote_ok, ships, pe_mark = None, False, [], False
     if args and args[0] == "--build":
         args = args[1:]
     while args and args[0] != "--" and args[0].startswith("--"):
@@ -531,6 +533,8 @@ def cmd_slot(args):
             tag, args = args[1], args[2:]
         elif args[0] == "--remote-ok":
             remote_ok, args = True, args[1:]
+        elif args[0] == "--pe":
+            pe_mark, args = True, args[1:]
         elif args[0] == "--ship" and len(args) > 1:
             ships.append(args[1])
             args = args[2:]
@@ -539,7 +543,9 @@ def cmd_slot(args):
     if args[:1] == ["--"]:
         args = args[1:]
     if not args:
-        sys.exit("usage: b slot [--tag T] [--remote-ok [--ship DIR]...] -- CMD...")
+        sys.exit("usage: b slot [--tag T] [--pe] [--remote-ok [--ship DIR]...] -- CMD...")
+    if any("--emit-pe" in a for a in args) and not os.environ.get("B_PE_HELD"):
+        return slot_pe(args, tag, remote_ok, ships, pe_mark)
     if not os.environ.get("B_BUILD_HELD") and os.environ.get("B_SLOTS") != "0":
         what = tag or " ".join(args)[:120]
         track = None if build_prio() else vm_track(os.getppid(), what + " " + " ".join(args)[:400])
@@ -580,10 +586,63 @@ def cmd_slot(args):
                 remote_idle_timer(host)
         os.set_inheritable(fd, True)
         os.environ["B_BUILD_HELD"] = "1"
+        args = mem_scope(args, SCOPE_SLOT_MB, f"slot {tag or args[0]}")
     try:
         os.execvp(args[0], args)
     except OSError as e:
         sys.exit(f"b slot: {args[0]}: {e}")
+
+
+def slot_pe(args, tag, remote_ok, ships, pe_mark):
+    """`b slot` of an OS compile (fsc --emit-pe).  One takes 4-13 GiB and the host
+    has no swap, so these never just take a build slot: they hold a pe_admit
+    token (at most PE_PAR locally, memory-checked) and run in a capped scope.
+      --remote-ok: run here if a token is free right now, else on the remote
+                   pool as soon as it has room (preferred: frees this host);
+      --pe:        wait here for a token (for runs that must be local);
+      neither:     refused (rc 64), so no OS compile goes unaccounted."""
+    what = tag or " ".join(args)[:120]
+    host = remote_policy_host() if remote_ok else None
+    if not (pe_mark or remote_ok):
+        print("b slot: REFUSED: this command runs an OS compile (fsc --emit-pe, 4-13 GiB, no swap here). "
+              "Use `b slot --remote-ok [--ship DIR] -- ...` (runs on the remote pool when the 2 local "
+              "OS-compile tokens are busy) or `b slot --pe -- ...` (waits for a local token). "
+              "Building the OS EFI itself? `b path efi` already does all of this.", file=sys.stderr)
+        sys.exit(64)
+    res = pe_reserve(args)
+    hold = {}
+
+    def escape():
+        now = time.time()
+        if now < hold.get("next", 0):
+            return False
+        hold["next"] = now + 15
+        try:
+            h = remote_acquire(host, res, f"slot {what}", wait=False)
+        except Exception:
+            h = None
+        if h:
+            hold["h"] = h
+        return bool(h)
+    if host and (os.environ.get("B_REMOTE_BUILD") == "force" or (res >= PE_RESERVE_BIG and not build_prio())):
+        hold["h"], fd = remote_acquire(host, res, f"slot {what}"), None     # full tree, not a gate: the pool
+    else:
+        fd = pe_admit(res, f"slot {what}", escape if host else None)
+    if fd is None:
+        log(f"slot {what}: OS compile runs on {host}")
+        try:
+            return remote_slot_exec(host, args, ships)
+        finally:
+            hold["h"].unlink(missing_ok=True)
+            (rdir(host) / "last-used").touch()
+            remote_idle_timer(host)
+    os.set_inheritable(fd, True)
+    os.environ.update(B_BUILD_HELD="1", B_PE_HELD="1")
+    argv = pe_scope(args, res)
+    try:
+        os.execvp(argv[0], argv)
+    except OSError as e:
+        sys.exit(f"b slot: {argv[0]}: {e}")
 
 
 def build_slots():
@@ -1174,6 +1233,7 @@ def cmd_vm(args):
         os.environ["B_VM_HELD"] = str(weight)
         os.environ["B_VM_WAITED"] = f"{waited:.0f}"
         os.environ["B_VM_STARTED"] = f"{time.time():.0f}"     # epoch the slot was granted: time from here
+        cmd = mem_scope(cmd, max(4096, 2 * mem * max(1, weight)) + 2048, f"vm {tag}")
         try:
             os.execvp(cmd[0], cmd)
         except OSError as e:
@@ -1357,9 +1417,15 @@ def build_env(stage):
     return e
 
 
+SCOPE_DOTNET_MB = int(os.environ.get("B_SCOPE_DOTNET_MB") or 10240)   # dotnet build/publish recipes
+SCOPE_SLOT_MB = int(os.environ.get("B_SCOPE_SLOT_MB") or 12288)       # b slot commands
+SCOPE_RUN_MB = int(os.environ.get("B_SCOPE_RUN_MB") or 12288)         # b run (harness + its VMs)
+
+
 def dotnet(stage, verb, proj, logf, extra=()):
-    run_logged(["dotnet", verb, stage / "src" / proj, "-c", "Release", "-o", stage / "out", "-nologo",
-                "-v", "q", "-nodeReuse:false", f"-maxcpucount:{max(2, JOBS // 2)}", *extra],
+    run_logged(mem_scope(["dotnet", verb, stage / "src" / proj, "-c", "Release", "-o", stage / "out", "-nologo",
+                          "-v", "q", "-nodeReuse:false", f"-maxcpucount:{max(2, JOBS // 2)}", *extra],
+                         SCOPE_DOTNET_MB, f"dotnet {verb} {proj}"),
                logf, env=build_env(stage))
 
 
@@ -1368,8 +1434,9 @@ def recipe_fsc(ctx, stage, logf):
 
 
 def recipe_so(ctx, stage, logf):
-    run_logged(["dotnet", "publish", stage / "src/fakegpu/Native/FakeGpu.Native.fsproj", "-c", "Release",
-                "-r", "linux-x64", "-o", stage / "pub", "-nologo", "-v", "q", "-nodeReuse:false"],
+    run_logged(mem_scope(["dotnet", "publish", stage / "src/fakegpu/Native/FakeGpu.Native.fsproj", "-c", "Release",
+                          "-r", "linux-x64", "-o", stage / "pub", "-nologo", "-v", "q", "-nodeReuse:false"],
+                         SCOPE_DOTNET_MB, "dotnet publish so"),
                logf, env=build_env(stage))
     for n in ("libfakegpu_model.so", "libfakegpu_model.so.dbg"):
         if (stage / "pub" / n).exists():
@@ -1388,6 +1455,145 @@ def recipe_regscheck(ctx, stage, logf):
 EFI_FIXED = "fixedcwd1"     # recipe version in the key: compile at one fixed path
 
 
+PE_PAR = int(os.environ.get("B_PE_PAR") or os.environ.get("B_EFI_PAR") or 2)   # local fsc --emit-pe at once
+PE_RESERVE = int(os.environ.get("B_PE_RESERVE_MB") or 7168)      # MiB one OS compile may grow to
+PE_RESERVE_BIG = int(os.environ.get("B_PE_RESERVE_BIG_MB") or 17408)   # ... the full composed tree (K: 16.3 GB peak,
+#   91 files, 509 s): only one at a time here (token 0 only), MemoryMax 24 GiB; non-gate ones go to the pool
+PE_BIG_FILES = 60                                                 # .fs inputs that make a tree "big"
+PE_FLOOR = int(os.environ.get("B_PE_FLOOR_MB") or 6144)          # MiB always left for VMs + agents
+
+
+def pe_reserve(argv):
+    """Reservation (MiB) for an `fsc --emit-pe` command line."""
+    n = sum(len(re.findall(r"\.fs\b", str(a))) for a in argv)
+    return PE_RESERVE_BIG if n > PE_BIG_FILES else PE_RESERVE
+
+
+def _tree_rss_mb(pid):
+    """RSS of pid and its descendants (MiB)."""
+    kids = {}
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            try:
+                st = open(f"/proc/{p}/stat").read()
+                kids.setdefault(int(st[st.rindex(")") + 2:].split()[1]), []).append(int(p))
+            except (OSError, ValueError):
+                pass
+    tot, todo = 0, [pid]
+    while todo:
+        q = todo.pop()
+        try:
+            for l in open(f"/proc/{q}/status"):
+                if l.startswith("VmRSS:"):
+                    tot += int(l.split()[1]) // 1024
+        except OSError:
+            pass
+        todo += kids.get(q, [])
+    return tot
+
+
+def pe_admit(reserve, what, escape=None, nowait=False):
+    """Host-wide gate for OS compiles (`fsc --emit-pe`: b efi, b slot): no swap
+    here and one compile takes 4-13 GiB, so at most PE_PAR run at once and a new
+    one starts only if MemAvailable, minus what the running ones may still grow
+    by (their reservation minus their current RSS), covers its own reservation
+    plus PE_FLOOR.  Token files STORE/locks/pe-par.N hold "PID RESERVE WHAT".
+    Returns the token fd (held for the compile's life; inheritable), or None
+    when escape() says the work went elsewhere, or (nowait) nothing is free."""
+    said, d = None, STORE / "locks"
+    prio = build_prio()
+    pmark = d / f"pe-prio.{os.getpid()}"
+    if prio:
+        pmark.write_text(what[:100] + "\n")     # gates go first: others wait while this exists
+    try:
+        return _pe_admit(reserve, what, escape, nowait, prio, said, d)
+    finally:
+        pmark.unlink(missing_ok=True)
+
+
+def _pe_admit(reserve, what, escape, nowait, prio, said, d):
+    while True:
+        why = f"{PE_PAR} OS compiles (fsc --emit-pe) already running here"
+        gate_waiting = not prio and any(pid_alive(int(f.name.split(".")[1])) for f in d.glob("pe-prio.*")
+                                        if f.name.split(".")[1].isdigit())
+        order = range(1) if reserve >= PE_RESERVE_BIG else reversed(range(PE_PAR))  # big: token 0 only
+        for i in ([] if gate_waiting else order):
+            fd = os.open(d / f"pe-par.{i}", os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                continue
+            gate = lock(d / "pe-mem.lock", "OS compile memory admission")
+            try:
+                grow = 0
+                for j in range(PE_PAR):
+                    try:
+                        pid, res = (Path(d / f"pe-par.{j}").read_text().split() + ["0", "0"])[:2]
+                        pid, res = int(pid), int(res)
+                    except (OSError, ValueError):
+                        continue
+                    if j != i and pid > 0 and pid_alive(pid):
+                        grow += max(0, res - _tree_rss_mb(pid))
+                m = mem_available()
+                if m - grow >= reserve + PE_FLOOR:
+                    os.ftruncate(fd, 0)
+                    os.pwrite(fd, f"{os.getpid()} {reserve} {what[:100]}\n".encode(), 0)
+                    return fd
+                why = (f"MemAvailable {m} MiB - {grow} MiB still to come from running compiles "
+                       f"< {reserve} reserved + {PE_FLOOR} floor")
+            finally:
+                unlock(gate)
+            os.close(fd)
+            break
+        if gate_waiting:
+            why = "a gate's OS compile is waiting for memory: it goes first"
+        if nowait:
+            return None
+        if escape is not None and escape():
+            return None
+        if why != said:
+            log(f"{what}: waiting to start the OS compile: {why}")
+            said = why
+        time.sleep(5)
+
+
+_SCOPE_OK = None
+
+
+def mem_scope(argv, max_mb, what="b", oom_adj=600):
+    """Wrap argv to run in its own systemd user scope with MemoryMax=max_mb and
+    OOMPolicy=continue (same pid: systemd-run --scope execs in place).  An OOM
+    kill, cgroup-local or global, then stays inside this scope and never makes
+    systemd stop the caller's session scope with it (12-16 03:33: one 8.3 GB
+    fsc took every agent down).  Plain argv if B_SCOPE=0 or systemd-run --user
+    does not work here (probed once)."""
+    global _SCOPE_OK
+    if os.environ.get("B_SCOPE", "1") == "0" or os.environ.get("B_PE_SCOPE") == "0":
+        return list(map(str, argv))
+    if _SCOPE_OK is None:
+        try:
+            _SCOPE_OK = bool(shutil.which("systemd-run")) and os.environ.get("XDG_RUNTIME_DIR") and \
+                subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", "true"],
+                               capture_output=True, timeout=20).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            _SCOPE_OK = False
+    if not _SCOPE_OK:
+        return list(map(str, argv))
+    # and the preferred OOM victim over the agents (oom_score_adj, inherited)
+    return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+            f"--description=fsc b: {what[:80]}",
+            "-p", f"MemoryMax={int(max_mb)}M", "-p", "MemorySwapMax=0",
+            "-p", "OOMPolicy=continue", "--",
+            "sh", "-c", f'echo {int(oom_adj)} > /proc/self/oom_score_adj 2>/dev/null; exec "$@"', "sh",
+            *map(str, argv)]
+
+
+def pe_scope(argv, reserve):
+    """OS compile: capped at its reservation + 4 GiB (full tree: 24 GiB), so a runaway dies alone (rc 137)."""
+    return mem_scope(argv, 24576 if reserve >= PE_RESERVE_BIG else reserve + 4096, "fsc --emit-pe", 800)
+
+
 def recipe_efi(ctx, stage, logf):
     """Compile in the staging dir.  fsc output used to depend on cwd/TMPDIR/
     output path (K's path bug), so efi was serialised in one fixed work dir;
@@ -1397,7 +1603,13 @@ def recipe_efi(ctx, stage, logf):
     fsc = ctx["fsc"][1]
     (stage / "out").mkdir(exist_ok=True)
     env = build_env(stage)
-    run_logged([fsc, "--emit-pe", stage / "out/BOOTX64.EFI", *efi_files(ctx)], logf, cwd=stage / "src", env=env)
+    argv = [fsc, "--emit-pe", stage / "out/BOOTX64.EFI", *efi_files(ctx)]
+    res = pe_reserve(argv)
+    tok = pe_admit(res, f"efi {stage.name}")
+    try:
+        run_logged(pe_scope(argv, res), logf, cwd=stage / "src", env=env)
+    finally:
+        os.close(tok)
     if not (stage / "out/BOOTX64.EFI").exists():
         raise BuildError("fsc exited 0 but wrote no EFI")
     shutil.move(stage / "out/BOOTX64.EFI", stage / "BOOTX64.EFI")
@@ -1573,7 +1785,8 @@ def ensure(comp, ctx):
                 return False
             rhold["next"] = now + 20
             try:
-                h = remote_acquire(rhost, REMOTE_BUILD_MEM, f"build {comp} {key}", wait=False)
+                h = remote_acquire(rhost, PE_RESERVE_BIG if comp == "efi" else REMOTE_BUILD_MEM,
+                                   f"build {comp} {key}", wait=False, cpus=2 if comp == "efi" else 4)
             except Exception:
                 h = None
             if h:
@@ -1581,8 +1794,14 @@ def ensure(comp, ctx):
             return bool(h)
         t_slot = time.time()
         try:
-            if rhost and os.environ.get("B_REMOTE_BUILD") == "force":     # tests: always remote
-                rhold["h"] = remote_acquire(rhost, REMOTE_BUILD_MEM, f"build {comp} {key}")
+            if rhost and comp == "efi" and os.environ.get("B_REMOTE_BUILD") != "force" \
+                    and pe_reserve(efi_files(ctx)) >= PE_RESERVE_BIG:
+                log(f"efi {key}: full-tree OS compile (~17 GB): on the pool, the one local slot is for gates")
+                rhold["h"] = remote_acquire(rhost, PE_RESERVE_BIG, f"build {comp} {key}", cpus=2)
+                slot = None
+            elif rhost and os.environ.get("B_REMOTE_BUILD") == "force":     # tests: always remote
+                rhold["h"] = remote_acquire(rhost, PE_RESERVE_BIG if comp == "efi" else REMOTE_BUILD_MEM,
+                                             f"build {comp} {key}", cpus=2 if comp == "efi" else 4)
                 slot = None
             else:
                 slot = acquire_slot(f"{comp} {key}", escape if rhost else None)
@@ -2119,13 +2338,14 @@ def cmd_run(argv):
             sys.exit(remote_run(host, P, shadow, pins, env, cmd, cwd))
         except BuildError as e:
             log(f"remote {host}: {e}")
-            if os.environ.get("B_REMOTE") != "auto":
+            if os.environ.get("B_REMOTE", "").strip() not in ("", "auto"):
                 sys.exit(1)
             log("B_REMOTE=auto: running locally instead")
     if env.get("B_PROVENANCE") and Path(env["B_PROVENANCE"]).is_file():
         with open(env["B_PROVENANCE"], "a") as f:
             f.write(f"host       {os.uname().nodename} (local)\n")
     start_load_watch(P, pins, rid, env)
+    cmd = mem_scope(cmd, SCOPE_RUN_MB, f"run {rid}")
     os.execvpe(cmd[0], cmd, env)
 
 
@@ -2296,7 +2516,13 @@ def start_load_watch(P, pins, rid, env):
 # shipped with its own glibc/library closure and loader (the host's glibc is
 # older), so the emulator, models, guest kernel, modules, firmware, busybox and
 # OVMF are bit-identical to a local run; the host is recorded in provenance.
-REMOTE_HOSTS = {"mdai": dict(slots=16, mem=64 << 10, disk=40 << 30, load_max=40.0)}
+REMOTE_HOSTS = {"mdai": dict(slots=32, efi_max=4, mem=100 << 10, cpus=48, disk=40 << 30, load_max=44.0, avail_min=40 << 10)}
+# mdai is the PHYSICAL host of devt (this VM) and runs the user's other services: a
+# memory relief valve with spare cores, not free capacity.  Our total there: at most
+# `cpus` CPUs' worth and `mem` MiB reserved; a job is admitted only while load1 <
+# load_max (64 cores: 44 keeps >30% idle) and the host's MemAvailable stays >= avail_min
+# after its reservation.  Night budget 12-16 (user OK while mdai is otherwise idle and we
+# clean up): 48 CPUs / 100 GiB / >= 40 GiB left; daytime was 32 / 60 / 60.
 RBASE = "fsc-offload"
 REMOTE_IDLE = int(os.environ.get("B_REMOTE_IDLE") or 1800)
 REMOTE_MAXFILE = "24M"
@@ -2334,8 +2560,17 @@ def rsync(args, timeout=1800):
     return r
 
 
+def remote_host_avail(host):
+    """The remote host's MemAvailable (MiB) from the last probe (0 = unknown)."""
+    try:
+        return int(json.loads((rdir(host) / "probe.json").read_text()).get("avail", 0))
+    except Exception:
+        return 0
+
+
 def remote_probe(host, max_age=20):
-    """(load1, bytes used under ~/fsc-offload), cached briefly."""
+    """(load1, bytes used under ~/fsc-offload), cached briefly; MemAvailable in
+    the cache too (remote_host_avail)."""
     f = rdir(host) / "probe.json"
     try:
         d = json.loads(f.read_text())
@@ -2343,10 +2578,11 @@ def remote_probe(host, max_age=20):
             return d["load"], d["used"]
     except Exception:
         pass
-    r = rssh(host, f'read l _ < /proc/loadavg; u=$(du -sb ~/{RBASE} 2>/dev/null | cut -f1); echo "$l ${{u:-0}}"',
+    r = rssh(host, f'read l _ < /proc/loadavg; u=$(du -sb ~/{RBASE} 2>/dev/null | cut -f1); '
+                   f'm=$(awk \'/^MemAvailable:/{{print int($2/1024)}}\' /proc/meminfo); echo "$l ${{u:-0}} ${{m:-0}}"',
              timeout=60)
-    load, used = r.stdout.split()[:2]
-    d = dict(t=time.time(), load=float(load), used=int(used))
+    load, used, avail = (r.stdout.split() + ["0"])[:3]
+    d = dict(t=time.time(), load=float(load), used=int(used), avail=int(avail))
     f.write_text(json.dumps(d))
     return d["load"], d["used"]
 
@@ -2365,10 +2601,12 @@ def remote_holders(host):
     return out
 
 
-def remote_acquire(host, mem, tag, wait=True):
-    """A slot in the host's pool (cap slots / guest RAM; backs off while its
-    load is above load_max or our disk use is at the cap).  Returns the record
-    file, or None (wait=False and nothing free)."""
+def remote_acquire(host, mem, tag, wait=True, cpus=2):
+    """A slot in the host's pool: our total there is capped at `slots` jobs,
+    `mem` MiB reserved and `cpus` CPUs' worth; backs off while its load is above
+    load_max, its MemAvailable would drop under avail_min after this job's
+    reservation, or our disk use is at the cap.  Returns the record file, or
+    None (wait=False and nothing free)."""
     cfg, d = REMOTE_HOSTS[host], rdir(host)
     me = os.getpid()
     said = None
@@ -2378,21 +2616,30 @@ def remote_acquire(host, mem, tag, wait=True):
             fcntl.flock(lf, fcntl.LOCK_EX)
             hs = remote_holders(host)
             used_mem = sum(h["mem"] for h in hs)
+            used_cpu = sum(h.get("cpus", 2) for h in hs)
             if len(hs) >= cfg["slots"]:
                 why = f"all {cfg['slots']} remote slots busy"
             elif used_mem + mem > cfg["mem"]:
-                why = f"remote guest RAM {used_mem}+{mem} MiB > {cfg['mem']}"
+                why = f"remote memory budget {used_mem}+{mem} MiB > {cfg['mem']}"
+            elif hs and used_cpu + cpus > cfg["cpus"]:
+                why = f"remote CPU budget {used_cpu}+{cpus} > {cfg['cpus']}"
+            elif mem >= PE_RESERVE_BIG and sum(1 for h in hs if h["mem"] >= PE_RESERVE_BIG) >= cfg.get("efi_max", 4):
+                why = f"{cfg.get('efi_max', 4)} full-tree OS compiles already running there"
             else:
                 try:
                     load, du = remote_probe(host)
                 except Exception as e:
                     load, du, why = 0, 0, f"host unreachable ({e})"
-                if not why and load > cfg["load_max"]:
-                    why = f"host load {load:.0f} > {cfg['load_max']:.0f}: backing off"
+                av = remote_host_avail(host)
+                if not why and load >= cfg["load_max"]:
+                    why = f"host load {load:.0f} >= {cfg['load_max']:.0f}: backing off"
+                elif not why and av and av - mem < cfg["avail_min"]:
+                    why = (f"host MemAvailable {av} MiB - {mem} would be < {cfg['avail_min']} "
+                           f"(it also runs this VM): backing off")
                 elif not why and du > cfg["disk"]:
                     why = f"our disk use there {du >> 30} GiB > {cfg['disk'] >> 30}"
             if not why:
-                rec = dict(owner=me, owner_start=proc_start(me), mem=mem, tag=tag[:200], since=time.time())
+                rec = dict(owner=me, owner_start=proc_start(me), mem=mem, cpus=cpus, tag=tag[:200], since=time.time())
                 p = d / "holders" / f"{me}.json"
                 p.write_text(json.dumps(rec))
                 (d / "last-used").touch()
@@ -2603,7 +2850,7 @@ def remote_run(host, P, shadow, pins, env, cmd, cwd):
     cfg = REMOTE_HOSTS[host]
     mem = int(os.environ.get("B_REMOTE_MEM") or os.environ.get("B_VM_MEM") or 4096)
     rid = P.name
-    hold = remote_acquire(host, mem, " ".join(cmd)[:200])
+    hold = remote_acquire(host, mem + 1024, " ".join(cmd)[:200], cpus=max(1, vm_smp(cmd)))
     home = rhome(host)
     rb = f"{home}/{RBASE}"
     run = f"{rb}/runs/{rid}"
@@ -3000,10 +3247,35 @@ true''', check=False)
     return 0
 
 
+def remote_check(host):
+    """List our leftovers on host (b's runs/ + cache/ under ~/RBASE, and processes
+    running from them).  rc 1 = leftovers while no job from here is active."""
+    hs = remote_holders(host)
+    r = rssh(host, f'''for d in runs cache; do [ -e ~/{RBASE}/$d ] && echo "FILES ~/{RBASE}/$d $(du -sh ~/{RBASE}/$d | cut -f1)"; done
+[ -d ~/{RBASE}/runs ] && ls -1 ~/{RBASE}/runs | sed 's/^/RUN /'
+[ -d ~/{RBASE}/cache ] && ls -1 ~/{RBASE}/cache | sed 's/^/CACHE /'
+pgrep -u "$USER" -af '[/]{RBASE}/(runs|cache)/' | cut -c1-160 | sed 's/^/PROC /'
+true''', check=False, timeout=60)
+    lines = [l for l in r.stdout.splitlines() if l.strip()]
+    print(f"remote {host}: {len(hs)} job(s) active from here"
+          + "".join(f"\n  job pid {x['owner']}: {x['tag'][:80]}" for x in hs))
+    print("  " + ("\n  ".join(lines) if lines else f"nothing of ours under ~/{RBASE} (runs/, cache/), no processes"))
+    if r.returncode not in (0, None) and not lines:
+        print(f"  (check failed: {r.stderr.strip()[:200]})")
+        return 2
+    if lines and not hs:
+        print(f"  LEFTOVERS while idle: `b remote clean {host}` removes them (the idle clean does after {REMOTE_IDLE}s)")
+        return 1
+    return 0
+
+
 def cmd_remote(args):
-    """b remote status [HOST] | clean [HOST] [--force] | idle-clean HOST"""
+    """b remote status [HOST] | check [HOST] | clean [HOST] [--force] | idle-clean HOST
+    (b remote-clean [--check] [HOST]: the same clean / check)"""
     sub = args[0] if args else "status"
     hosts = [a for a in args[1:] if not a.startswith("--")] or list(REMOTE_HOSTS)
+    if sub == "check":
+        return max(remote_check(h) for h in hosts)
     if sub == "clean":
         return max(remote_clean(h, "--force" in args) for h in hosts)
     if sub == "idle-clean":
@@ -3053,18 +3325,26 @@ def remote_status_lines():
             idle = f"idle {time.time() - (d / 'last-used').stat().st_mtime:.0f}s (cleaned after {REMOTE_IDLE}s)"
         except OSError:
             idle = ""
-        out.append(f"remote {h}: {len(hs)}/{cfg['slots']} jobs, {sum(x['mem'] for x in hs)}/{cfg['mem']} MiB; "
-                   f"{ld}; {idle if not hs else 'active'}")
+        try:
+            hav = f", host MemAvailable {pr.get('avail', 0)} MiB (admit only while >= {cfg['avail_min']} after)"
+        except Exception:
+            hav = ""
+        out.append(f"remote {h}: budget {len(hs)}/{cfg['slots']} jobs, {sum(x.get('cpus', 2) for x in hs)}/{cfg['cpus']} "
+                   f"CPUs, {sum(x['mem'] for x in hs)}/{cfg['mem']} MiB reserved; {ld}{hav} (load cap {cfg['load_max']:.0f}); "
+                   f"{idle if not hs else 'active'}")
         for x in hs:
-            out.append(f"  remote {h}  {x['mem']:5}M {time.time() - x['since']:6.0f}s pid {x['owner']}: {x['tag'][:100]}")
+            out.append(f"  remote {h}  {x['mem']:5}M {x.get('cpus', 2):2}c {time.time() - x['since']:6.0f}s pid {x['owner']}: {x['tag'][:100]}")
     return out
 
 
 def remote_choice(argv=()):
-    """B_REMOTE: a host name (always), 'auto' (a free remote slot when the
-    local VM queue is backed up), empty/0 = local."""
+    """B_REMOTE: a host name (always), 'auto' (default; a free remote slot when
+    a local VM run is waiting or load1 > 14), 0/local = local.  Gates (priority
+    lane, B_STRICT) default to local."""
     v = os.environ.get("B_REMOTE", "").strip()
-    if not v or v in ("0", "local", "no"):
+    if not v:      # default auto, except gates (priority lane / B_STRICT): those stay local
+        v = "0" if build_prio() or os.environ.get("B_STRICT", "0") not in ("", "0") else "auto"
+    if v in ("0", "local", "no", "off"):
         return None
     if v in REMOTE_HOSTS:
         return v
@@ -3073,7 +3353,12 @@ def remote_choice(argv=()):
         if not REMOTE_AUTO_OK.search(txt) or REMOTE_AUTO_NO.search(txt):
             return None
         ws = vm_records("waiters")
-        if len(ws) >= int(os.environ.get("B_REMOTE_AUTO_WAITERS") or 3):
+        busy = len(ws) >= int(os.environ.get("B_REMOTE_AUTO_WAITERS") or 1)
+        try:
+            busy = busy or os.getloadavg()[0] > float(os.environ.get("B_REMOTE_AUTO_LOAD") or 14)
+        except OSError:
+            pass
+        if busy:
             for h in REMOTE_HOSTS:
                 p = remote_acquire(h, int(os.environ.get("B_REMOTE_MEM") or 4096), "probe", wait=False)
                 if p:
@@ -3822,8 +4107,35 @@ def cmd_selftest(args):
     return 0
 
 
+def warn_private_tree():
+    """B_ROOT unset but the cwd is inside another fsc tree (a track's private tree
+    or overlay): b would build/pin the SHARED tree's components (QEMU, fsc, os/,
+    models) and a script testing the private tree silently tests the shared one.
+    Loud warning; B_ROOT=<that tree> makes b use it."""
+    if os.environ.get("B_ROOT") or os.environ.get("B_DETACHED"):
+        return
+    try:
+        d = Path(os.getcwd()).resolve()
+    except OSError:
+        return
+    if d == STORE or STORE in d.parents or d == ROOT or ROOT in d.parents:
+        return                                  # the shared tree itself / b's pinned run roots
+    for t in [d, *d.parents]:
+        if (t / "os").is_dir() and (t / "fakegpu").is_dir() and ((t / "fsc.fsproj").exists()
+                                                                  or (t / "compiler").is_dir()):
+            if t != ROOT:
+                bar = "!" * 78
+                print(f"{bar}\n[b] WARNING: the current directory is inside the tree {t}\n"
+                      f"[b]   but B_ROOT is not set, so b uses the SHARED tree {ROOT}:\n"
+                      f"[b]   its QEMU / fsc / os / models, NOT this tree's.  To test this tree:\n"
+                      f"[b]     export B_ROOT={t}\n{bar}", file=sys.stderr)
+            return
+
+
 def main():
     os.umask(0o022)
+    if len(sys.argv) > 1 and sys.argv[1] in ("run", "build", "path", "key"):
+        warn_private_tree()
     if len(sys.argv) > 2 and sys.argv[1] == "_jobwrap":
         signal.signal(signal.SIGTERM, lambda *a: None)    # outlives its own group SIGTERM to write rc
         return job_wrap(sys.argv[2:])
@@ -3913,6 +4225,8 @@ def main():
             return cmd_vm(args)
         elif cmd == "remote":
             return cmd_remote(args)
+        elif cmd == "remote-clean":
+            return cmd_remote(["check" if "--check" in args else "clean"] + [a for a in args if a != "--check"])
         elif cmd == "status":
             cmd_status(args)
         else:
