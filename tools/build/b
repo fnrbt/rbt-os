@@ -151,9 +151,16 @@ def walk(rel_dir, skip=(), exts=None):
     """Files under ROOT/rel_dir (relative to ROOT), skipping build dirs."""
     out = []
     base = ROOT / rel_dir
-    for dp, dns, fns in os.walk(base):
+    seen = set()
+    # followlinks: overlay trees (shared + overlay) symlink unchanged dirs to the shared tree (AP 12-16)
+    for dp, dns, fns in os.walk(base, followlinks=True):
+        rp = os.path.realpath(dp)
+        if rp in seen:
+            dns[:] = []
+            continue
+        seen.add(rp)
         rd = Path(dp).relative_to(ROOT)
-        dns[:] = [d for d in dns if d not in ("bin", "obj", "out", "__pycache__", ".vs")
+        dns[:] = [d for d in dns if d not in ("bin", "obj", "out", "__pycache__", ".vs", "runs", ".cache", "work")
                   and str(rd / d) not in skip]
         for fn in fns:
             if exts and not fn.endswith(exts):
@@ -2882,7 +2889,7 @@ REMOTE_HOSTS = {"mdai": dict(slots=32, efi_max=4, mem=100 << 10, cpus=48, disk=4
 # after its reservation.  Night budget 12-16 (user OK while mdai is otherwise idle and we
 # clean up): 48 CPUs / 100 GiB / >= 40 GiB left; daytime was 32 / 60 / 60.
 RBASE = "fsc-offload"
-REMOTE_IDLE = int(os.environ.get("B_REMOTE_IDLE") or 1800)
+REMOTE_IDLE = int(os.environ.get("B_REMOTE_IDLE") or 3600)
 REMOTE_MAXFILE = "24M"
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
        "-o", "ServerAliveCountMax=4"]
@@ -3329,6 +3336,12 @@ def remote_needs_rtcwake(argv, shadow):
 
 REMOTE_SUSPEND = re.compile(r"suspend|rtcwake|s2idle|hibernat|\bresume\b", re.I)
 REMOTE_AUTO_NO = re.compile(r"\bsudo\b|\bdotnet\b|DISPLAY=|\bb slot\b|--emit-pe")
+# timing-sensitive claims never leave this host (L latency, Z console, SMP stress, KVM timing)
+REMOTE_LOCAL_ONLY = re.compile(os.environ.get("B_REMOTE_LOCAL_ONLY") or
+                               r"smp_|_stress|lat(?:ency)?[_.-]|\blat\b|console|mbench|os_kvm|timing|bench|B_LOCAL_ONLY")
+# what a VM run looks like (OS / Linux boots under the pinned QEMU)
+REMOTE_VM_RUN = re.compile(r"(?:^|[\s/])(?:harness/multi/multi\.sh|scripts/test_os_\w+\.sh|scripts/run_fake_gpu_\w+\.sh|"
+                           r"fakegpu/harness/accept_\w+\.sh|harness/acpi/os_test\.sh|scripts/storage/test_storage\.sh)\b")
 
 
 def remote_outside_paths(argv):
@@ -3383,7 +3396,8 @@ def remote_run(host, P, shadow, pins, env, cmd, cwd):
     cfg = REMOTE_HOSTS[host]
     mem = int(os.environ.get("B_REMOTE_MEM") or os.environ.get("B_VM_MEM") or 4096)
     rid = P.name
-    hold = remote_acquire(host, mem + 1024, " ".join(cmd)[:200], cpus=max(1, vm_smp(cmd)))
+    hold = remote_acquire(host, mem + 1024, (os.environ.get("B_REMOTE_TAG") or "") + " ".join(cmd)[:200],
+                          cpus=max(1, vm_smp(cmd)))
     home = rhome(host)
     rb = f"{home}/{RBASE}"
     run = f"{rb}/runs/{rid}"
@@ -3411,6 +3425,12 @@ def remote_run(host, P, shadow, pins, env, cmd, cwd):
                 rel = f"pins/{re.sub(r'[^A-Za-z0-9_.-]', '_', c)}/{k}"
                 remote_ship(host, rb, have, rel, src, ["-L"])
                 mapping[str(src)] = f"{rb}/cache/{rel}"
+                if c == "efi":      # the pool boots byte-for-byte the EFI this host would
+                    want_sha = sha_file(p)
+                    got = rssh(host, f"sha256sum {rb}/cache/{rel}/{Path(p).name}", check=False).stdout.split()[:1]
+                    if got != [want_sha]:
+                        raise BuildError(f"remote {host}: shipped EFI sha256 {got} != local {want_sha[:16]}")
+                    log(f"remote {host}: EFI sha256={want_sha[:16]} (same as here)")
         # guest-side host files
         kver = env.get("KVER") or "7.0.0-48-generic"
         ovmf = {"OVMF.fd": env.get("OVMF_FD") or "/usr/share/ovmf/OVMF.fd",
@@ -3425,6 +3445,7 @@ def remote_run(host, P, shadow, pins, env, cmd, cwd):
                 rsync(["-a", f"{hs}/guest-tools/", f"{host}:{d}/guest-tools/"])
         remote_fill(host, rb, have, hrel, fill_host)
         hc = f"{rb}/cache/{hrel}"
+        log(f"remote {host}: host files {kver}-{hk} (the same pinned snapshot as here)")
         mapping[str(hd)] = hc        # HOSTFILES/FW_DIR/OVMF_* in the env point at the shipped snapshot
         # the run tree: the shadow root, dereferenced, minus bulk / build outputs / pins
         overl, skip = [], []
@@ -4021,6 +4042,37 @@ def remote_choice(argv=()):
         return None
     if v in REMOTE_HOSTS:
         return v
+    if v == "selftest":
+        # selftest VM runs (coordinator 12-16 06:40): the pool whenever it has room, except
+        # timing-sensitive claims; at most B_REMOTE_AUTO_MAX at once there, and none while
+        # the host's OTHER load (minus our own VMs) is above B_REMOTE_OTHER_LOAD
+        txt = " ".join(argv)
+        if not (ROOT / "scripts/hostfiles.sh").is_file():     # R2 (pinned host files in scripts) not in this tree
+            return None
+        if build_prio() or os.environ.get("B_STRICT", "0") not in ("", "0") \
+                or REMOTE_LOCAL_ONLY.search(txt) or REMOTE_AUTO_NO.search(txt) or remote_outside_paths(argv) \
+                or not REMOTE_VM_RUN.search(txt):
+            return None
+        hp = remote_host_path_reads(txt)
+        if hp:
+            log(f"not offloaded: {hp} reads this host's files by literal path")
+            return None
+        for h in REMOTE_HOSTS:
+            try:
+                hs = remote_holders(h)
+                mine = [x for x in hs if str(x.get("tag", "")).startswith("selftest: ")]
+                if len(mine) >= int(os.environ.get("B_REMOTE_AUTO_MAX") or 4):
+                    continue
+                load, _ = remote_probe(h)
+                other = load - sum(x.get("cpus", 2) for x in hs)
+                if other > float(os.environ.get("B_REMOTE_OTHER_LOAD") or 12):
+                    log(f"remote {h}: its other load {other:.0f} is up: selftest VM runs stay here")
+                    continue
+            except Exception:
+                continue
+            os.environ["B_REMOTE_TAG"] = "selftest: "
+            return h
+        return None
     if v == "auto":
         txt = " ".join(argv)
         if not REMOTE_AUTO_OK.search(txt) or REMOTE_AUTO_NO.search(txt) or remote_outside_paths(argv):
