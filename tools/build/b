@@ -3051,7 +3051,8 @@ def remote_policy_host():
     v = os.environ.get("B_REMOTE_BUILD", "auto").strip()
     if v in ("", "0", "off", "no"):
         return None
-    if build_prio() or os.environ.get("B_STRICT", "0") not in ("", "0") or os.environ.get("B_REMOTE_RUN"):
+    strict = os.environ.get("B_STRICT", "0") not in ("", "0") and not os.environ.get("B_REMOTE_STRICT_OK")
+    if build_prio() or strict or os.environ.get("B_REMOTE_RUN"):       # B_REMOTE_STRICT_OK: w spec
         return None
     return v if v in REMOTE_HOSTS else next(iter(REMOTE_HOSTS))     # auto / force
 
