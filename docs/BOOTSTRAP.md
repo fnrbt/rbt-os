@@ -64,7 +64,7 @@ All builds go through `tools/build/b` / `tools/build/dn` (host build slots); out
    Boot under QEMU: `scripts/run_fake_gpu_vfio_user.sh` (with the fake GPU) or `os/run.sh` (virtio devices).
 3. **fakegpu model .so**: `tools/build/b path so` (NativeAOT publish of `fakegpu/Native`, pulls in `fakegpu/Core` and `gpu/src/Intel`).
    Other models: `tools/build/b path native:fakenic/Native` (likewise `fakenic/NativeRtl8125`, `fakehid/Native`, `fakehid/NativeEc`, `fakeusb/Native`, `fakewifi/Native`, `fakewifi/NativeMt7922`).
-   Core unit tests: `tools/build/dn test fakegpu/Core/Tests` (or `b path coretests`).
+   Core unit tests: `tools/build/dn run -c Release --project fakegpu/Core/Tests/FakeGpu.Core.Tests.fsproj` (an Exe runner, not a `dotnet test` project; `dn test` runs nothing). Built copy: `b path coretests`.
 4. **QEMU** (with the `fsc-pci-model` / `fsc-platform-model` devices): `tools/build/b publish qemu`.
    Downloads QEMU **11.1.4** (`https://download.qemu.org/qemu-11.1.4.tar.xz`, sha256
    `2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458`, signing key
@@ -98,7 +98,7 @@ track scripts as defaults for `TMPDIR` (e.g. `fakewifi/Mt7922/harness/run_mt7922
 ```sh
 tools/build/dn build compiler/fsc.fsproj -nodeReuse:false
 tools/build/b build efi so coretests
-tools/build/dn test fakegpu/Core/Tests
+tools/build/dn run -c Release --project fakegpu/Core/Tests/FakeGpu.Core.Tests.fsproj
 bash harness/fsc/repro.sh bin/Debug/net10.0/fsc      # deterministic output across dirs
 bash harness/noalloc/run.sh bin/Debug/net10.0/fsc
 tools/build/b publish qemu && fakegpu/harness/check_all.sh quick
