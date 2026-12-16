@@ -1952,7 +1952,7 @@ def recipe_regscheck(ctx, stage, logf):
 EFI_FIXED = "fixedcwd1"     # recipe version in the key: compile at one fixed path
 
 
-PE_PAR = int(os.environ.get("B_PE_PAR") or os.environ.get("B_EFI_PAR") or 2)   # local fsc --emit-pe at once
+PE_PAR = int(os.environ.get("B_PE_PAR") or os.environ.get("B_EFI_PAR") or 4)   # local fsc --emit-pe at once (KM landed 12-16 10:26: compiles by its fsc peak ~0.75 GB; reservations follow pe-peak.log)
 PE_RESERVE = int(os.environ.get("B_PE_RESERVE_MB") or 7168)      # MiB one OS compile may grow to
 PE_RESERVE_BIG = int(os.environ.get("B_PE_RESERVE_BIG_MB") or 17408)   # ... the full composed tree (K: 16.3 GB peak,
 #   91 files, 509 s): only one at a time here (token 0 only), MemoryMax 24 GiB; non-gate ones go to the pool
