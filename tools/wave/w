@@ -18,6 +18,7 @@ culprits, and lands the passing sets atomically.  See tools/wave/README.md.
     w land-hold [REASON] / w land-release     a running wave gates but waits before landing (git/tree work)
     w provenance [DIR] [--out F]             which tree DIR is: candidate (baseline + sets) or tree id + diff vs baseline
     w status                                 baseline, queue, current/last wave
+    w spec [--batch N]                       speculative: gate the next batch stacked on the running wave
     w check-master [--tier full]             the gate on the shared tree alone (hourly loop): GREEN/RED + commits since green
     w rebase <overlay>                       3-way update of an overlay to the current baseline
     w diff <track>                           show the track's pending diff
@@ -1078,6 +1079,48 @@ class Wave:
         log(msg)
 
     def variant(self, name, man, subs, items=None, jobs=None):
+        """Materialize, build, run the gate (or only `items`) -> {item: (ok, log)}.
+        Full gates ("all", every item) are cached by candidate manifest + tier in
+        STATE/spec/: a later wave on the same candidate whose every item passed
+        in a cached run (claims matched by command text) reuses that verdict --
+        how `w spec` pre-tests the next batch stacked on the in-flight one."""
+        if name != "all" or items is not None:
+            return self._variant(name, man, subs, items, jobs)
+        key = f"{manifest_id(man)}-{self.tier}"
+        cf = STATE / "spec" / f"{key}.json"
+        want = {f"claim:{s['track']}:{n}": t for s in subs for n, t in enumerate(s["tests"])}
+        want.update(keep_claims({s["track"] for s in subs}))
+        norm = lambda c: re.sub(r"\s+", " ", c.strip())
+        try:
+            c = json.loads(cf.read_text())
+            by_cmd = {norm(c["cmds"][k]): v for k, v in c["results"].items() if k in c["cmds"]}
+            checks = {k: v for k, v in c["results"].items() if k not in c["cmds"]}
+            got = dict(checks)
+            for it, cmd in want.items():
+                if norm(cmd) in by_cmd:
+                    got[it] = by_cmd[norm(cmd)]
+            xf = {f"claim:{s['track']}:{n}" for s in subs for n in (s.get("xfail") or [])}
+            if checks and all(v[0] for v in got.values()) and all(it in got for it in want if it not in xf) \
+                    and not os.environ.get("W_NO_SPEC"):
+                self.note(f"{name}: candidate {key} already passed in {c['wave']} "
+                          f"({len(got)} items, {c['when']}): reusing that verdict")
+                return {k: (bool(v[0]), v[1]) for k, v in got.items()}
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        res = self._variant(name, man, subs, items, jobs)
+        try:
+            cf.parent.mkdir(parents=True, exist_ok=True)
+            claims = {f"claim:{s['track']}:{n}": t for s in subs for n, t in enumerate(s["tests"])}
+            claims.update(keep_claims({s["track"] for s in subs}))
+            tmp = cf.with_suffix(".tmp")
+            tmp.write_text(json.dumps(dict(wave=self.id, when=time.strftime("%F %T"), results=res,
+                                           cmds={k: v for k, v in claims.items() if k in res})))
+            tmp.rename(cf)
+        except OSError:
+            pass
+        return res
+
+    def _variant(self, name, man, subs, items=None, jobs=None):
         """Materialize, build, run the gate (or only `items`) -> {item: (ok, log)}."""
         vd = self.dir / name
         tree = vd / "tree"
@@ -1094,7 +1137,9 @@ class Wave:
         env.update(B_VM_PRIO="1", B_STRICT="1",   # gate VMs first in the slot queue; failed source builds are fatal
                    B_ROOT=str(tree), B_SO="source", B_NATIVE="source", B_QEMU=qemu, USE_BUILD_SERVICE="1",
                    JOBS=str(jobs or self.jobs),
-                   B_BUILD_PRIO="0" if self.id.startswith(("selftest-", "master-")) else "1")   # waves: priority build lane
+                   B_BUILD_PRIO="0" if self.id.startswith(("selftest-", "master-", "spec-")) else "1")
+        if self.id.startswith("spec-"):
+            env["B_REMOTE_STRICT_OK"] = "1"      # spec builds may go to the pool (byte-identical outputs)   # waves: priority build lane
         for k in ("FSC", "MODEL_SO", "QEMU_BIN", "BUILD_FSC", "ONLY", "B_PINS", "B_SALT"):
             env.pop(k, None)
         results = {}
@@ -1423,6 +1468,7 @@ def run_wave(tier="full", land=True, batch=None, only=None):
         subs = defer_withdrawn_deps(W, rep, subs)
         subs = batch_select(W, subs, batch, only)
         cand, ok, rej = compose(S, subs, tmpd)
+        (W.dir / "sets.json").write_text(json.dumps([x["id"] for x in ok]))   # in flight, for `w spec`
         for s, conf in rej:
             cd = W.dir / "conflicts" / s["track"]
             cd.mkdir(parents=True, exist_ok=True)
@@ -2577,6 +2623,57 @@ def cmd_check_master(args):
     return 1 if fails else 0
 
 
+def cmd_spec(args):
+    """w spec [--batch N] [--interval S]: speculative pipeline.  While a wave runs,
+    gate the NEXT batch stacked on it (baseline + in-flight sets + next N, the
+    daemon's own selection) as wave spec-<time>, low priority, claims allowed on
+    the remote pool, builds too.  The verdict is cached by candidate manifest
+    (Wave.variant): if the in-flight wave lands whole, the next wave's candidate
+    is that same manifest and lands at once on a green spec."""
+    def opt(k, d):
+        return args[args.index(k) + 1] if k in args else d
+    batch, iv = int(opt("--batch", 4)), int(opt("--interval", 30))
+    os.environ.setdefault("W_REMOTE", "auto")
+    tried = set()
+    while True:
+        try:
+            cw = STATE / "current-wave"
+            wid = cw.read_text().strip() if cw.exists() else None
+            sf = STATE / "waves" / (wid or "-") / "sets.json"
+            if wid and sf.exists():
+                inflight = set(json.loads(sf.read_text()))
+                ps = pending()
+                inf = [m for m in ps if m["id"] in inflight]
+                rest = [m for m in ps if m["id"] not in inflight]
+                W = Wave("spec-" + time.strftime("%m%d-%H%M%S"), "quick", max(2, NPROC // 4))
+                rep = {"deferred": []}
+                tmpd = W.dir / "tmp"
+                S_id, S = snapshot()
+                W.base_id = S_id
+                nxt = batch_select(W, defer_withdrawn_deps(W, rep, order_by_deps(rest)), batch, None)
+                cand, ok, rej = compose(S, order_by_deps(inf + nxt), tmpd) if nxt else (None, [], [])
+                if rej:
+                    ok = [x for x in ok if x["id"] in {m["id"] for m in inf} or not any(
+                        d in {r["track"] for r, _ in rej} for d in x.get("after") or [])]
+                    cand = compose(S, ok, tmpd)[0]
+                key = f"{manifest_id(cand)}-quick" if cand is not None else None
+                if key and key not in tried and not (STATE / "spec" / f"{key}.json").exists() \
+                        and any(m not in inf for m in ok):
+                    tried.add(key)
+                    W.note(f"spec: on {wid} (in flight: {', '.join(m['track'] for m in inf)}) + next: "
+                           f"{', '.join(m['track'] for m in ok if m not in inf)}")
+                    res = W.variant("all", cand, ok)
+                    fails = sorted(k for k, (p, _) in res.items() if not p and not k.startswith("report-"))
+                    W.note(f"spec: {len(res) - len(fails)}/{len(res)} pass" + (f"; failing: {' '.join(fails)}" if fails else ""))
+                    shutil.rmtree(W.dir / "all" / "tree", ignore_errors=True)
+                    shutil.rmtree(tmpd, ignore_errors=True)
+                else:
+                    shutil.rmtree(W.dir, ignore_errors=True)
+        except Exception as e:
+            log(f"spec: {type(e).__name__}: {e}")
+        time.sleep(iv)
+
+
 def cmd_daemon(args):
     """w daemon [--tier full] [--start HH:MM] [--min-gap SEC] [--interval SEC]:
     run a wave whenever the queue is non-empty, not before --start, and at most
@@ -2648,7 +2745,7 @@ def main():
     fn = dict(checkout=cmd_checkout, submit=cmd_submit, withdraw=cmd_withdraw, diff=cmd_diff, rebase=cmd_rebase,
               status=cmd_status, daemon=cmd_daemon, preflight=cmd_preflight, hold=cmd_hold, resume=cmd_resume, unittest=cmd_unittest,
               **{"land-hold": cmd_land_hold, "land-release": cmd_land_release}, remap=cmd_remap,
-              selftest=cmd_selftest, provenance=cmd_provenance, **{"check-master": cmd_check_master}, guard=cmd_guard, reland=cmd_reland).get(cmd)
+              selftest=cmd_selftest, provenance=cmd_provenance, **{"check-master": cmd_check_master}, spec=cmd_spec, guard=cmd_guard, reland=cmd_reland).get(cmd)
     if not fn:
         sys.exit(f"unknown command {cmd}\n{__doc__}")
     return fn(args) or 0
