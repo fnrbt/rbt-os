@@ -2189,15 +2189,24 @@ def attribute_core(W, S, S_id, ok, fails, res, tmpd):
         variants[f"minus-{ok[0]['track']}"] = (S, [])
     jobs = max(2, (NPROC // 2) // max(1, len(variants)))
     out = {}
+    # capacity (12-16): the baseline first; items failing there too are pre-existing and
+    # are not rerun on the leave-one-out candidates (that tripled the attribution's VM runs)
+    base_its = [f for f in fails if not f.startswith("claim:")]
+    if base_its:
+        out["baseline"] = W.variant("baseline", S, [], base_its, max(2, NPROC // 2))
+    base_fail = {f for f in base_its if out["baseline"].get(f, (True,))[0] is False} if base_its else set()
+    if base_fail:
+        W.note(f"attribution: fail on the baseline too (pre-existing; not rerun leave-one-out): {' '.join(sorted(base_fail))}")
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(variants)) as ex:
         futs = {}
         for name, (man, subs) in variants.items():
-            if name.startswith("minus-") and len(ok) == 1:
+            if name == "baseline" or name.startswith("minus-") and len(ok) == 1:
                 continue
-            its = [f for f in fails if not f.startswith("claim:")]
-            if name != "baseline":   # a set's claimed tests run only where the set is present
-                its += [f for f in fails if f.startswith("claim:") and f.split(":")[1] in {x["track"] for x in subs}]
-            futs[name] = ex.submit(W.variant, name, man, subs, its, jobs)
+            its = [f for f in fails if not f.startswith("claim:") and f not in base_fail]
+            # a set's claimed tests run only where the set is present
+            its += [f for f in fails if f.startswith("claim:") and f.split(":")[1] in {x["track"] for x in subs}]
+            if its:
+                futs[name] = ex.submit(W.variant, name, man, subs, its, jobs)
         for name, f in futs.items():
             out[name] = f.result()
     base = out.get("baseline", {})
@@ -2963,6 +2972,33 @@ def cmd_selftest(args):
         meta = cmd_submit(args, enqueue=False)
     if not meta.get("tests"):
         sys.exit("selftest: the set claims no tests (--test CMD)")
+    # dedupe (12-16): an identical selftest (same key: edits, claims, --after chain) already
+    # running -> wait for it and reuse its verdict instead of a second set of VM runs
+    key = meta.get("selftest_key") or set_key(meta, dep_chain(meta["track"], meta.get("after")))
+    rd = STATE / "selftest-running"
+    rd.mkdir(parents=True, exist_ok=True)
+    lk = open(rd / f"{key}.lock", "a+")
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"selftest: an identical selftest of this set is already running "
+              f"({(rd / f'{key}.lock').read_text().strip() or '?'}); waiting for its verdict instead of rerunning")
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            r = json.loads((rd / f"{key}.result").read_text())
+        except (OSError, ValueError):
+            r = None
+        if r and time.time() - r.get("t", 0) < 3600:
+            print(f"selftest: reusing the identical selftest's verdict: {'PASS' if r['rc'] == 0 else 'FAIL'} "
+                  f"(wave {r['wave']}; logs {STATE / 'waves' / r['wave'] / 'selftest'})")
+            for k, v in sorted(r.get("lines", {}).items()):
+                print(v)
+            return r["rc"]
+        print("selftest: no verdict from it (it was interrupted): running this one")
+    lk.seek(0)
+    lk.truncate()
+    lk.write(f"pid {os.getpid()} track {meta['track']} since {time.strftime('%T')}\n")
+    lk.flush()
     subprocess.run([str(BTOOL), "floor-wait", f"selftest {meta['track']}"])    # disk floor (prunes, waits)
     S_id, S = snapshot()
     W = Wave(f"selftest-{meta['track']}-{time.strftime('%m%d-%H%M%S')}", "quick", 3)
@@ -2997,6 +3033,12 @@ def cmd_selftest(args):
         print(f"{'PASS' if ok_ else 'FAIL'}  {k}  {meta['tests'][int(k.split(':')[2])][:100]}  log {lg}"
               + ("" if ok_ else f"  (work dirs kept {KEEP_FAILED_H} h under {W.dir / 'selftest' / 'tree'} (.cache, */runs))"))
         bad += not ok_
+    try:
+        (rd / f"{key}.result").write_text(json.dumps(dict(
+            t=time.time(), rc=1 if bad else 0, wave=W.id,
+            lines={k: f"{'PASS' if ok_ else 'FAIL'}  {k}  log {lg}" for k, (ok_, lg) in res.items()})))
+    except OSError:
+        pass
     return 1 if bad else 0
 
 
