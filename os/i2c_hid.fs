@@ -92,10 +92,23 @@ let tpdScanDevice () =
         if dsm = 1 then tpdScanDsm p
         p <- p + 1
 
-// PNP0C50 as a string (0D "PNP0C50" 00) or EISAID (0C D0 41 0C 50)
+// an ELAN native-protocol touchpad _HID: 0D "ELAN" 4 hex digits 00
+// (ELAN0000..ELAN06xx, Linux elan-i2c-ids.h; never with a PNP0C50 _CID)
+let elanHex (c: int) = if (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46) then 1 else 0
+let elanHidAt (p: int) =
+    if ptrRead8 p = 0x0D && ptrRead32 (p + 1) = 0x4E414C45 && ptrRead8 (p + 9) = 0 then
+        elanHex (ptrRead8 (p + 5)) * elanHex (ptrRead8 (p + 6)) * elanHex (ptrRead8 (p + 7)) * elanHex (ptrRead8 (p + 8))
+    else 0
+
+// PNP0C50 as a string (0D "PNP0C50" 00) or EISAID (0C D0 41 0C 50): 1 / 2;
+// an ELAN native-protocol touchpad: 3
+let mutable tpdElanHid = 0        // AML address of the ELANxxxx string
 let tpdHitAt (p: int) =
     if ptrRead8 p = 0x0D && amlMatch (p + 1) pnp0c50 = 1 then 1
     elif ptrRead8 p = 0x0C && ptrRead32 (p + 1) = 0x500C41D0 then 2
+    elif elanHidAt p = 1 then
+        tpdElanHid <- p + 1
+        3
     else 0
 
 let tpdScanTable (t: int) =
@@ -123,8 +136,16 @@ let tpdDiscover () =
     putS "[TPD] ACPI: tables="
     putd tpdTableCount
     if tpdAddr <> 0 then
-        putS " PNP0C50 via "
-        if tpdAcpiVia = 1 then putS "string" else putS "EISAID"
+        if tpdAcpiVia = 3 then
+            putS " "
+            let mutable k = 0
+            while k < 8 do
+                putc (ptrRead8 (tpdElanHid + k))
+                k <- k + 1
+            putS " (ELAN protocol) via string"
+        else
+            putS " PNP0C50 via "
+            if tpdAcpiVia = 1 then putS "string" else putS "EISAID"
         putS " in "
         putc (ptrRead8 tpdAcpiTable); putc (ptrRead8 (tpdAcpiTable + 1)); putc (ptrRead8 (tpdAcpiTable + 2)); putc (ptrRead8 (tpdAcpiTable + 3))
         putS " i2c=0x"
@@ -145,7 +166,7 @@ let tpdDiscover () =
         putd tpdIrqLevel
         putS " low="
         putd tpdIrqLow
-    else putS " no PNP0C50 device (static scan)"
+    else putS " no PNP0C50 or ELAN device (static scan)"
     nl ()
 
 // --- HID over I2C ---------------------------------------------------------
@@ -446,6 +467,9 @@ let mutable tpdIrqCount = 0
 let le32 (v: int) (k: int) = (v >>> (8 * k)) &&& 0xFF
 
 // push rax; push rcx; [flag] = 1; IOAPIC[sel] |= MASK; [EOI] = 0; pop; iretq
+// The IOAPIC index register (IOREGSEL) is saved and restored around the mask:
+// the interrupt can land between another ioapicWrite's index and data writes,
+// which would otherwise write that value into this entry (1-CPU stalls).
 let tpdBuildIsr (pg: int) (flag: int) (sel: int) =
     let eoi = (0xFEE <<< 20) + 0xB0
     let io = ioapicBase
@@ -462,10 +486,12 @@ let tpdBuildIsr (pg: int) (flag: int) (sel: int) =
                   0xB9; 0x01; 0x00; 0x00; 0x00             // mov ecx, PROC_READY
                   0xF0; 0x0F; 0xB1; 0x0A                   // lock cmpxchg [rdx], ecx
                   0xB9; le32 io 0; le32 io 1; le32 io 2; le32 io 3
+                  0x8B; 0x11                               // mov edx, [rcx]: save IOREGSEL
                   0xC7; 0x01; le32 sel 0; le32 sel 1; le32 sel 2; le32 sel 3
                   0x8B; 0x41; 0x10
                   0x0D; 0x00; 0x00; 0x01; 0x00
                   0x89; 0x41; 0x10
+                  0x89; 0x11                               // mov [rcx], edx: restore it
                   0xB9; le32 eoi 0; le32 eoi 1; le32 eoi 2; le32 eoi 3
                   0x31; 0xC0
                   0x89; 0x01
@@ -632,6 +658,7 @@ let tpdDrain () =
     let mutable more = 1
     let mutable g = 0
     while more = 1 && g < 64 do
+        inputBackoff ()
         more <- tpdReadInput ()
         g <- g + 1
     tpdIrqDone ()
@@ -731,6 +758,7 @@ let tpdInit () =
     tpdDiscover ()
     lpssWantDevfn <- tpdCtrlDevfn
     if lpssI2cStart () = 0 then 0
+    elif tpdAcpiVia = 3 then 2      // ELAN native protocol: elan_i2c.fs takes over
     else
         hidInBuf <- i2cRBuf
         if hidFindDesc () = 0 then
@@ -773,18 +801,6 @@ let tpdStatus () =
     putS " dropped="
     putd (inputDroppedAll ())
     nl ()
-
-let tpdProc () =
-    if tpdInit () = 1 then
-        let mutable idle = 0
-        while idle < 300 do
-            let w = tpdWaitIrq 10
-            if w > 0 then
-                tpdDrain ()
-                idle <- 0
-            else idle <- idle + 1
-        tpdStatus ()
-    else putS "[TPD] touchpad driver not started\n"
 
 // --- input monitor: the pointer queue as [INPUT] log lines ---------------------
 let monX : int[] = Array.zeroCreate 16
@@ -866,21 +882,4 @@ let inputMonProc (ring: int) =
     putd monFrames
     putS " dropped="
     putd (inputDropped ring)
-    nl ()
-
-// Input procs are latency-critical: minimum GC heap (spawnWith 0 = gcMinHeapBytes)
-// and a 50 us pause budget.  No closures live in globals (the ISR is a raw stub
-// on its own page; report state is in module-level int arrays), so no gcPin.
-let tpdHeapBytes = 0
-let tpdPauseUs = 50
-
-let tpdStart () =
-    let p = spawnWith tpdHeapBytes 0 tpdPauseUs (fun () -> tpdProc ())
-    // subscribe before the driver can post; the ring is the monitor's argument
-    let ring = inputSubscribe ((1 <<< INPUT_ABS) ||| (1 <<< INPUT_BTN) ||| (1 <<< INPUT_SYN))
-    let m = spawnWith tpdHeapBytes 0 tpdPauseUs (fun () -> inputMonProc ring)
-    putS "[TPD] driver pid="
-    putd p
-    putS " input monitor pid="
-    putd m
     nl ()

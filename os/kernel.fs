@@ -190,6 +190,7 @@ putS "[TSC] "
 putd tscPerLapicX256
 putS " rx256\n"
 tscCalibrateAbs ()
+timeSetTscPerUs (int64 tscPerUs)  // hand the calibration to the layer's time.fs (nowUs panics until this runs)
 putS "[TSC] "
 putd tscPerUs
 putS " MHz via="
@@ -543,12 +544,8 @@ if usbMscSlot > 0 then
             let _ = ringTryWriteWake vfsReqRing msg
             sync (Recv vfsRespRing) 0
         // Helper: copy string bytes into msg payload at offset
-        let copyName (msg: int) (off: int) (strAddr: int) (len: int) =
-            let rp = msgPayload msg + off
-            let mutable i = 0
-            while i < len do
-                ptrWrite8 (rp + i) (ptrRead8 (strAddr + i))
-                i <- i + 1
+        let copyName (msg: int) (off: int) (name: string) (len: int) =
+            strCopyBytes name (kptrOf (int64 (msgPayload msg + off))) (len * 1<bytes>) |> ignore
         let mutable dataIno = 0
         let mutable helloIno = 0
         let mutable capId = 0
@@ -562,7 +559,7 @@ if usbMscSlot > 0 then
             msgWriteI32 m1 8 1
             msgWriteI32 m1 12 4
             msgWriteI32 m1 16 2
-            copyName m1 20 (objAddr "data" + 16) 4
+            copyName m1 20 "data" 4
             let r1 = vfsSend m1
             if r1 > 0 then
                 if msgReadI32 r1 0 = 1 then dataIno <- msgReadI32 r1 4
@@ -579,7 +576,7 @@ if usbMscSlot > 0 then
                 msgWriteI32 m2 4 0
                 msgWriteI32 m2 8 dataIno
                 msgWriteI32 m2 12 3
-                copyName m2 16 (objAddr "app" + 16) 3
+                copyName m2 16 "app" 3
                 let r2 = vfsSend m2
                 if r2 > 0 then
                     putS "[VFS-T] define_share="
@@ -595,7 +592,7 @@ if usbMscSlot > 0 then
                 msgWriteI32 m3 8 dataIno
                 msgWriteI32 m3 12 9
                 msgWriteI32 m3 16 1
-                copyName m3 20 (objAddr "hello.txt" + 16) 9
+                copyName m3 20 "hello.txt" 9
                 let r3 = vfsSend m3
                 if r3 > 0 then
                     if msgReadI32 r3 0 = 1 then helloIno <- msgReadI32 r3 4
@@ -606,7 +603,7 @@ if usbMscSlot > 0 then
 
         if helloIno > 0 then
             // 4. Write "hello from vfs" (VFS_WRITE=3)
-            let wdata = objAddr "hello from vfs" + 16
+            let wdata = "hello from vfs"
             let m4 = msgAlloc 36
             if m4 > 0 then
                 msgWriteI32 m4 0 3
@@ -655,7 +652,7 @@ if usbMscSlot > 0 then
                 msgWriteI32 m6 8 dataIno
                 msgWriteI32 m6 12 3
                 msgWriteI32 m6 16 1
-                copyName m6 20 (objAddr "app" + 16) 3
+                copyName m6 20 "app" 3
                 let r6 = vfsSend m6
                 if r6 > 0 then
                     putS "[VFS-T] set_perm="
@@ -670,7 +667,7 @@ if usbMscSlot > 0 then
                 msgWriteI32 m7 4 0
                 msgWriteI32 m7 8 dataIno
                 msgWriteI32 m7 12 3
-                copyName m7 16 (objAddr "app" + 16) 3
+                copyName m7 16 "app" 3
                 let r7 = vfsSend m7
                 if r7 > 0 then
                     if msgReadI32 r7 0 = 1 then capId <- msgReadI32 r7 4
@@ -759,6 +756,7 @@ igcBoot ()
 
 // --- Spawn the ring-3 isolated proc (run by a native host proc) ---
 let umHostPid = usermodeStartIsolated ()
+umLatStart ()
 
 // --- Boot APs ---
 bootAPs ()
@@ -777,16 +775,21 @@ while si < 4 do
     nl ()
     si <- si + 1
 
+// --- ACPI namespace service (track P: os/acpi_*.fs; SCI, events, power, quiesce) ---
+acpiStart ()
+
 // --- PS/2 keyboard (i8042, IRQ1 via the IOAPIC) + console proc ---
 ps2Init ()
-let conPid = spawn (fun () -> conProc ())
+let conPid = spawnWith 16384 0 50 (fun () -> conProc ())
 putS "[CON] console pid="
 putd conPid
 putS " (type help + Enter)\n"
+mprocHook ()   // track M: no-op unless fw_cfg opt/fsc/mbench is set
 
 // --- HID-over-I2C touchpad (LPSS I2C) + ACPI Embedded Controller (track T) ---
 tpdStart ()
 ecStart ()
+btnStart ()
 
 
 // --- Crash tests (QEMU fw_cfg opt/fsc/debug) ---
@@ -815,42 +818,35 @@ let mutable dbgCount = 0
 // On return from processSwitch, we inherit it from yield_/processExit/sync.
 let rec schedulerLoop () =
     // schedLock is held here
+    let mark = allocPtrNow ()
     // Convert YIELDING→READY (AP yield_ sets YIELDING; state saved by processSwitch)
-    let mutable yi = 1
-    while yi < maxProcs do
-        if ptrRead64 (procDesc yi + procState) = PROC_YIELDING then
-            ptrWrite64 (procDesc yi + procState) PROC_READY
-        yi <- yi + 1
+    schedYieldingToReady 1
     checkTimers ()
     collectSleepDeadlines ()
     checkTimers ()
+    schedAllocCheck mark "BSP scheduler allocated (timers / sleep deadlines)"
     let next = findNextReady ()
-    ()
+    schedAllocCheck mark "BSP scheduler allocated (findNextReady)"
     if next = -1 then
         // No ready process — check if any processes are still alive
-        let mutable anyAlive = 0
-        let mutable pi = 1
-        while pi < maxProcs do
-            let st = ptrRead64 (procDesc pi + procState)
-            if st = PROC_READY || st = PROC_RUNNING || st = PROC_SLEEPING || st = PROC_YIELDING then
-                anyAlive <- 1
-            pi <- pi + 1
+        let anyAlive = schedAnyAlive 1
         spinUnlock schedLock
         if anyAlive = 0 then
             putS "[SCH] done ap="
             putd apSchedCount
             nl ()
         else
-            checkTimers ()
+            // (no checkTimers here: schedLock is released, and the timer heap
+            // is shared with the AP schedulers; the next round checks it
+            // under the lock)
             // Yield CPU time in idle loop (critical for QEMU TCG mode)
-            let mutable idle = 0
-            while idle < 100 do
-                cpuPause ()
-                idle <- idle + 1
+            schedIdle bspLapicId
+            schedAllocCheck mark "BSP scheduler allocated (idle)"
             spinLock schedLock
             schedulerLoop ()
     else
         // Mark target RUNNING while holding lock
+        schedBusy bspLapicId
         ptrWrite64 (procDesc next + procState) PROC_RUNNING
         currentPid <- next
         setMyPid next
@@ -862,15 +858,25 @@ let rec schedulerLoop () =
         processSwitch (prev + procSaveRSP) (procDesc next + procSaveRSP) nextCtx
         // Returned: we hold schedLock (transferred from yield_/processExit/sync)
         procStackCheck next
+        schedAllocCheck mark "BSP scheduler allocated (dispatch / procStackCheck)"
         schedulerLoop ()
 
 // Signal APs they can start scheduling
+churnStart ()
+irqStormStart ()
+delayInstallSleep ()
+putS "[SCHED] alloc guard self-test bytes="
+putd (schedAllocProbe ())
+putS " guard="
+putd schedAllocGuard
+nl ()
 putS "[BSP] setting apReadyFlag\n"
 apSignalReady ()
 cpuMfence ()
 putS "[BSP] flag set, entering scheduler\n"
 
 // Initial lock acquisition, then enter scheduler
+kernelHeapFreeze ()      // PID 0 must not allocate from here on (ap.fs / proc.fs)
 spinLock schedLock
 schedulerLoop ()
 

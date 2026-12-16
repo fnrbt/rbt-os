@@ -8,7 +8,7 @@ WORKDIR="${WORKDIR:-$ROOT/fakegpu/runs/fsc-vfio}"
 mkdir -p "$WORKDIR"
 EFI="$WORKDIR/fsc-fakegpu-vfio-BOOTX64.EFI"
 ESP="$WORKDIR/fsc-fakegpu-vfio-esp"
-SOCK="$WORKDIR/fsc-fakegpu-vfio.sock"
+SOCK="$(sock_dir "$WORKDIR")/fsc-fakegpu-vfio.sock"   # 108-byte socket path limit
 PROOF="$WORKDIR/fsc-fakegpu-vfio.proof"
 PPM="$WORKDIR/fsc-fakegpu-vfio.ppm"
 LOG="$WORKDIR/fsc-fakegpu-vfio-qemu.log"
@@ -71,6 +71,7 @@ QEMU_RTC="${QEMU_RTC:-}"
 SEED_STATE="${SEED_STATE:-}"
 DUMP_STATE="${DUMP_STATE:-}"
 TIMEOUT="${TIMEOUT:-40}"
+SMP="${SMP:-1}"          # guest CPUs (-smp)
 MEMORY_GIVEN="${MEMORY:-}"
 # MACHINE=pc (default, i440fx) | q35 (64G 64-bit PCI hole, ECAM); both OVMF.
 MACHINE="${MACHINE:-pc}"
@@ -202,6 +203,10 @@ if [[ "$SHARED_MEMORY" = "1" ]]; then
 fi
 
 QEMU_EXTRA_ARGS=()
+# QEMU_EXTRA="...": extra QEMU arguments (word-split), e.g. -fw_cfg knobs
+if [[ -n "${QEMU_EXTRA:-}" ]]; then
+    QEMU_EXTRA_ARGS+=($QEMU_EXTRA)
+fi
 if [[ -n "$ICOUNT" ]]; then
     QEMU_EXTRA_ARGS+=(-icount "$ICOUNT")
 fi
@@ -270,7 +275,7 @@ QEMU_CMD=(
     -drive if=pflash,format=raw,readonly=on,file="$OVMF"
     -drive format=raw,file=fat:rw:"$ESP"
     -device "$DEVICE_JSON"
-    -smp 1
+    -smp "$SMP"
     "${QEMU_MEMORY_ARGS[@]}"
     -vga none
     -net none

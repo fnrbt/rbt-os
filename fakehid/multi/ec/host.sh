@@ -19,7 +19,11 @@ ec_video_slot() { if ec_with_gpu; then echo 0x02; else echo "0x${DEV_SLOT%.*}"; 
 ec_bochs() { [[ $MODE != os ]] && ! ec_with_gpu; }
 ec_video_args() { if ec_with_gpu || ec_bochs; then echo --video-slot "$(ec_video_slot)"; else echo --no-video; fi; }
 DEV_KSITE='ACPI: EC|ec_sys|acpi.video|video|battery|ACPI: AC|button|PNP0C0[9ACD]|ACPI0003'
-EC_SO="${FAKEEC_SO:-$ROOT/fakehid/NativeEc/bin/Release/net10.0/linux-x64/publish/libfakeec_model.so}"
+# The model .so is built from this tree's sources by the build service (a
+# legacy published .so may predate the model); FAKEEC_SO overrides.  Every
+# hook function runs in its own shell: ec_so resolves it each time (cache hit).
+EC_SO="${FAKEEC_SO:-}"
+ec_so() { [[ -n $EC_SO ]] || EC_SO=$("$ROOT/tools/build/b" path native:fakehid/NativeEc 2>/dev/null | tail -n 1); }
 EC_H="$ROOT/fakehid/harness"
 # DEV_ARG: a script name (fakehid/harness/ec/NAME.ecs) or path; default basic.
 EC_SCRIPT=${DEV_ARG:-basic}
@@ -28,7 +32,8 @@ EC_SCRIPT=${DEV_ARG:-basic}
 ec_gpe() { [[ $MACHINE = q35 ]] && echo 22 || echo 7; }
 
 dev_check_available() {
-    [[ -r $EC_SO ]] || { echo "no $EC_SO (tools/build/b path native:fakehid/NativeEc)"; return 1; }
+    ec_so
+    [[ -r $EC_SO ]] || { echo "no model .so (tools/build/b path native:fakehid/NativeEc failed)"; return 1; }
     [[ -r $EC_SCRIPT ]] || { echo "no EC script $EC_SCRIPT"; return 1; }
 }
 
@@ -40,6 +45,7 @@ dev_prepare() {
 }
 
 dev_qemu_args() {
+    ec_so
     printf '%s\n' -acpitable "file=$DEV_DIR/fakeec-ssdt.aml"
     ec_bochs && printf '%s\n' -device "bochs-display,addr=0x${DEV_SLOT%.*}.0"
     # No log= file: the EC's lines go to QEMU's stderr, interleaved in order
@@ -51,7 +57,7 @@ dev_qemu_args() {
         "$EC_SO" "$DEV_DIR/script.ecs" "$(ec_gpe)"
 }
 
-dev_kmods() { printf '%s\n' video ec_sys; }
+dev_kmods() { printf '%s\n' video ec_sys intel_hid; }
 dev_kmod_args() { echo "ec_sys write_support=1"; }
 dev_files() { echo "$DEV_DIR/ecmon bin/ecmon"; }
 
@@ -77,7 +83,7 @@ dev_os_done() { echo '\[EC\] (status:|no PNP0C09)'; }
 dev_os_check() {
     grep -aq '\[EC\]' "$SERIAL_LOG" || { echo "OS has no EC driver in this EFI (no [EC] lines)"; return 77; }
     grep -a '\[fakeec0\]\|\[vfio-fakegpu\]' "$QEMU_STDERR" >"$DEV_DIR/model.log"
-    python3 -I "$EC_H/ec_os_verdict.py" "$SERIAL_LOG" "$DEV_DIR/model.log" --gpe "$(ec_gpe)" \
+    python3 -I "$EC_H/ec_os_verdict.py" "$SERIAL_LOG" "$DEV_DIR/model.log" --gpe "$(ec_gpe)" --ssdt "$DEV_DIR/fakeec-ssdt.dsl" \
         --json "$DEV_DIR/os-verdict.json" >"$DEV_DIR/os-verdict.txt"
     local rc=$?
     cat "$DEV_DIR/os-verdict.txt"

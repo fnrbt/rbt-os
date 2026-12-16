@@ -12,6 +12,8 @@ raised must be seen by Linux the way a laptop's would be:
   battery remove     netlink battery 81 0, BAT0 present=0 (insert: 81 1, present=1)
   rate MW            netlink battery 80 1, BAT0 power_now=MW*1000
   key brightup/down  Video Bus   EV_KEY KEY_BRIGHTNESSUP/DOWN press+release
+  key volup/voldown/mute  Intel HID events (INT33D5, intel-hid: Notify 0xC0
+                     + HDEM) EV_KEY KEY_VOLUMEUP/DOWN/MUTE press+release
   key power          Power Button (PNP0C0C) EV_KEY KEY_POWER press+release,
                      netlink button/power PNP0C0C:00 80
 plus: EC probed on 0x66/0x62 with the right GPE, interrupt (GPE) mode used,
@@ -24,6 +26,7 @@ import re
 import sys
 
 KEY_POWER, KEY_BRIGHTNESSDOWN, KEY_BRIGHTNESSUP = 116, 224, 225
+KEY_MUTE, KEY_VOLUMEDOWN, KEY_VOLUMEUP = 113, 114, 115
 EV_KEY, EV_SW, SW_LID = 1, 5, 0
 
 
@@ -158,7 +161,8 @@ def main():
         if m:
             acpi.setdefault(m.group(2), []).append((m.group(1), m.group(3), m.group(4), m.group(5)))
     want = {'PNP0C09': ('acpi-ec',), 'PNP0C0D': ('acpi-button', 'button'), 'PNP0C0C': ('acpi-button', 'button'),
-            'ACPI0003': ('ac',), 'PNP0C0A': ('acpi-battery', 'battery'), 'LNXVIDEO': None}
+            'ACPI0003': ('ac',), 'PNP0C0A': ('acpi-battery', 'battery'), 'LNXVIDEO': None,
+            'INT33D5': ('intel-hid',)}
     bad = []
     for hid, drv in want.items():
         devs = acpi.get(hid, [])
@@ -166,7 +170,7 @@ def main():
             bad.append('%s missing' % hid)
         elif drv and not any(d[3] in drv for d in devs):
             bad.append('%s driver=%s' % (hid, ','.join(d[3] or '-' for d in devs)))
-    check('acpi', not bad, '; '.join(bad) or 'EC, lid, power button, AC, battery, video bus enumerated and bound')
+    check('acpi', not bad, '; '.join(bad) or 'EC, lid, power button, AC, battery, video bus, Intel HID enumerated and bound')
 
     # ---- video bus on the display function's node
     vid = acpi.get('LNXVIDEO', [])
@@ -179,8 +183,9 @@ def main():
     have_lid = any('name="Lid Switch"' in l for l in inputs)
     have_pwr = any('name="Power Button"' in l and 'PNP0C0C' in l for l in inputs)
     have_vid = any('name="Video Bus"' in l for l in inputs)
-    check('inputs', have_lid and have_pwr and have_vid,
-          'Lid Switch=%s Power Button(PNP0C0C)=%s Video Bus=%s' % (have_lid, have_pwr, have_vid))
+    have_hid = any('name="Intel HID events"' in l for l in inputs)
+    check('inputs', have_lid and have_pwr and have_vid and have_hid,
+          'Lid Switch=%s Power Button(PNP0C0C)=%s Video Bus=%s Intel HID events=%s' % (have_lid, have_pwr, have_vid, have_hid))
 
     # ---- events
     events = []
@@ -259,6 +264,10 @@ def main():
             k = KEY_BRIGHTNESSUP if c.endswith('up') else KEY_BRIGHTNESSDOWN
             steps = [('Video Bus key %d down' % k, ev('Video Bus', EV_KEY, k, 1)),
                      ('Video Bus key %d up' % k, ev('Video Bus', EV_KEY, k, 0))]
+        elif c in ('key volup', 'key voldown', 'key mute'):
+            k = {'key volup': KEY_VOLUMEUP, 'key voldown': KEY_VOLUMEDOWN, 'key mute': KEY_MUTE}[c]
+            steps = [('Intel HID events key %d down' % k, ev('Intel HID events', EV_KEY, k, 1)),
+                     ('Intel HID events key %d up' % k, ev('Intel HID events', EV_KEY, k, 0))]
         elif c == 'key power':
             steps = [('KEY_POWER down', lambda l: 'dev="Power Button"' in l and 'PNP0C0C' in l and
                       l.endswith('type=1 code=116 value=1')),

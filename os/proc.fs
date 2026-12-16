@@ -108,6 +108,14 @@ let idtInit () =
         // Set IDT entry for vector 48
         idtSetEntry 48 stub
 
+        // Vector 0xF0 = scheduler wake IPI (schedKick): the same EOI + iretq
+        // body, at isrStubPage+32. It only has to end a HLT.
+        let mutable wi = 0
+        while wi < Array.length bytes do
+            ptrWrite8 (stub + 32 + wi) bytes.[wi]
+            wi <- wi + 1
+        idtSetEntry 0xF0 (stub + 32)
+
         // Build IDTR: [limit:16][base:64] = 10 bytes, must be in memory
         // isrStubPage layout: +0 timer stub, +64/+128 net MSI-X stubs (net.fs),
         // +256 IDTR (also read by AP boot, ap.fs), +512 xHCI stub (xhci.fs).
@@ -142,6 +150,65 @@ let cpuReadFlags () : int =
 
 let cpuIfEnabled () : int = (cpuReadFlags () >>> 9) &&& 1
 
+// ---------------------------------------------------------------------------
+// Scheduler allocation guard. Kernel contexts (PID 0 and each AP's idle
+// context) have no collector (ctx[72] = UD2 stub), so the scheduler loops
+// must never allocate. allocPtrNow returns the live allocation pointer (R12):
+// a raw stub "mov rax, r12; ret" called through callClosure1 (which syncs
+// R12 to ctx[0] around the call). schedAllocCheck panics, naming the
+// place, when the pointer moved since the mark.
+let mutable allocPtrStub = 0
+let mutable schedAllocGuard = 1      // 1 = check (cheap: one call per point)
+
+let allocPtrNow () : int =
+    if allocPtrStub = 0 then
+        let pg = pageAllocContiguous 1
+        if pg <> 0 then
+            ptrWrite64 pg 0
+            ptrWrite64 (pg + 8) (pg + 16)
+            ptrWrite8 (pg + 16) 0x4C   // mov rax, r12
+            ptrWrite8 (pg + 17) 0x89
+            ptrWrite8 (pg + 18) 0xE0
+            ptrWrite8 (pg + 19) 0xC3   // ret
+            allocPtrStub <- pg
+    if allocPtrStub = 0 then 0 else callClosure1 allocPtrStub 0
+
+// Boot self-test: the guard sees a 4-slot array allocation (returns bytes
+// moved; 0 would mean the guard is blind and gets disabled)
+let schedAllocProbe () =
+    let a = allocPtrNow ()
+    let arr : int[] = Array.zeroCreate 4
+    arr.[0] <- 1
+    let d = allocPtrNow () - a
+    if d = 0 then schedAllocGuard <- 0
+    d
+
+// ---------------------------------------------------------------------------
+// Kernel heap freeze. The kernel context (PID 0) and the AP idle contexts
+// have no collector, so after init they must not allocate at all. Freezing
+// sets the context's allocation limit to the current allocation pointer: the
+// next allocation, however small, calls the GC trampoline (the UD2 stub)
+// and the panic screen names the allocating function. Runtime work that
+// needs a heap belongs in a process.
+// ---------------------------------------------------------------------------
+let kernelHeapFreezeHere () =
+    let p = allocPtrNow ()
+    if p <> 0 then ctxWrite64 ctxAllocEnd p
+
+let mutable kernelHeapFrozenAt = 0
+
+let kernelHeapFreeze () =
+    kernelHeapFrozenAt <- allocPtrNow ()
+    kernelHeapFrozen <- 1
+    putS "[KHEAP] kernel heap frozen at "
+    putx kernelHeapFrozenAt
+    nl ()
+    kernelHeapFreezeHere ()
+
+let schedAllocCheck (mark: int) (where: string) =
+    if schedAllocGuard = 1 && mark <> 0 && allocPtrNow () <> mark then
+        kernelPanic where
+
 // Boot (BSP / PID 0) stack. UEFI hands us its own stack of unknown size, and
 // fsc frames run up to ~40KB, so early in boot kernel.fs switches RSP to a
 // kernel-owned 1 MiB stack with a canary page below it. The switch must be a
@@ -166,16 +233,11 @@ let stackCanaryFill (lo: int) (hi: int) (canary: int) =
         a <- a + 8
 
 // Lowest address in [lo, hi) whose canary was overwritten (hi if none).
-let stackCanaryLowest (lo: int) (hi: int) (canary: int) : int =
-    let mutable a = lo
-    let mutable found = hi
-    while a < hi do
-        if ptrRead64 a <> canary then
-            found <- a
-            a <- hi
-        else
-            a <- a + 8
-    found
+// Allocation-free (runs in the scheduler): recursion instead of mutables
+let rec stackCanaryLowest (lo: int) (hi: int) (canary: int) : int =
+    if lo >= hi then hi
+    elif ptrRead64 lo <> canary then lo
+    else stackCanaryLowest (lo + 8) hi canary
 
 let bootStackEmitStub (stub: int) (top: int) =
     ptrWrite64 stub 0
@@ -401,11 +463,56 @@ let tscCalibrateAbs () =
         tscCalibSource <- 5
 
 // Busy-wait about `us` microseconds (crude loop if the TSC rate is unknown)
+// delayUs: short delays (< delaySpinMaxUs) busy-wait. Longer ones don't
+// spin (under QEMU icount each PAUSE costs host time but almost no virtual
+// time, so spins crawl): a process sleeps on the timer (sync Never, via
+// delaySleepHook, installed once the scheduler exists); the boot context
+// halts with the LAPIC one-shot armed, if interrupts are on.
+let delaySpinMaxUs = 50
+let mutable delaySleepHook : int -> int = fun _ -> 0   // 1 = slept
+let mutable delaySleepReady = 0      // 1 = delaySleepHook usable
+let mutable delayHaltStub = 0
+
+// raw stub: sti ; hlt ; ret (the STI shadow covers the HLT)
+let delayHaltInit () =
+    let pg = pageAllocContiguous 1
+    if pg <> 0 then
+        ptrWrite64 pg 0
+        ptrWrite64 (pg + 8) (pg + 16)
+        ptrWrite8 (pg + 16) 0xFB
+        ptrWrite8 (pg + 17) 0xF4
+        ptrWrite8 (pg + 18) 0xC3
+        delayHaltStub <- pg
+
+let delaySpinUntil (target: int) =
+    while cpuRdtsc () < target do
+        cpuPause ()
+
+// Halt until target (boot context): LAPIC one-shot wakes us
+let delayHaltUntil (target: int) =
+    if delayHaltStub = 0 then delayHaltInit ()
+    while cpuRdtsc () + tscPerUs * delaySpinMaxUs < target && delayHaltStub <> 0 do
+        let left = target - cpuRdtsc ()
+        let cnt = (left * 256) / tscPerLapicX256
+        let cnt2 = if cnt > 0x7FFFFFFF then 0x7FFFFFFF elif cnt < 1 then 1 else cnt
+        ptrWrite32 (lapicBase + 0x320) 48
+        ptrWrite32 (lapicBase + 0x380) cnt2
+        cpuCli ()
+        let _ = callClosure0 delayHaltStub
+        ()
+    delaySpinUntil target
+
+let delayLong (us: int) (target: int) =
+    let slept = if delaySleepReady = 1 then delaySleepHook (us * tscPerUs - tscPerUs * delaySpinMaxUs) else 0
+    if slept = 1 then delaySpinUntil target
+    elif tscPerLapicX256 > 0 && idtPage <> 0 && cpuIfEnabled () = 1 then delayHaltUntil target
+    else delaySpinUntil target
+
 let delayUs (us: int) =
     if tscPerUs > 0 then
         let target = cpuRdtsc () + us * tscPerUs
-        while cpuRdtsc () < target do
-            cpuPause ()
+        if us < delaySpinMaxUs then delaySpinUntil target
+        else delayLong us target
     else
         let mutable i = 0
         while i < us * 1000 do
@@ -867,27 +974,46 @@ let rec timerSiftUp (i: int) =
             timerSwap i p
             timerSiftUp p
 
+// The smaller-deadline index of a and b (b only if it is in the heap)
+let timerMinIdx (a: int) (b: int) =
+    if b < timerCount && ptrRead64 (timerDeadlinesBase + b * 8) < ptrRead64 (timerDeadlinesBase + a * 8) then b
+    else a
+
 let rec timerSiftDown (i: int) =
-    let l = timerLeft i
-    let r = timerRight i
-    let mutable smallest = i
-    if l < timerCount then
-        if ptrRead64 (timerDeadlinesBase + l * 8) < ptrRead64 (timerDeadlinesBase + smallest * 8) then
-            smallest <- l
-    if r < timerCount then
-        if ptrRead64 (timerDeadlinesBase + r * 8) < ptrRead64 (timerDeadlinesBase + smallest * 8) then
-            smallest <- r
+    let smallest = timerMinIdx (timerMinIdx i (timerLeft i)) (timerRight i)
     if smallest <> i then
         timerSwap i smallest
         timerSiftDown smallest
 
-let timerInsert (deadline: int) (pid: int) =
+let timerAppend (deadline: int) (pid: int) =
     if timerCount < timerMaxEntries then
         let idx = timerCount
         ptrWrite64 (timerDeadlinesBase + idx * 8) deadline
         ptrWrite64 (timerPidsBase + idx * 8) pid
         timerCount <- timerCount + 1
         timerSiftUp idx
+
+// heap index of pid's entry, or -1
+let rec timerFind (pid: int) (i: int) =
+    if i >= timerCount then -1
+    elif ptrRead64 (timerPidsBase + i * 8) = pid then i
+    else timerFind pid (i + 1)
+
+let timerUpdate (at: int) (deadline: int) =
+    let old = ptrRead64 (timerDeadlinesBase + at * 8)
+    ptrWrite64 (timerDeadlinesBase + at * 8) deadline
+    if deadline < old then timerSiftUp at
+    else timerSiftDown at
+
+// One entry per pid: a proc's newer deadline replaces its old one (a timed
+// sync woken early by its event left the old entry behind; enough of those
+// filled the 64-entry heap and timerInsert dropped new deadlines, so a
+// sleeper was never woken and every CPU idled forever: the smp4 soak
+// stall). Bounded by maxProcs, so the heap can't overflow.
+let timerInsert (deadline: int) (pid: int) =
+    let at = timerFind pid 0
+    if at >= 0 then timerUpdate at deadline
+    else timerAppend deadline pid
 
 let timerPeekDeadline () =
     if timerCount > 0 then ptrRead64 timerDeadlinesBase
@@ -922,35 +1048,260 @@ let mutable procBspOnlyPid = 0
 let procMayRunHere (pid: int) =
     if pid <> procBspOnlyPid then 1 else onBsp ()
 
+// ---------------------------------------------------------------------------
+// Scheduler paths run in kernel contexts (PID 0 on the BSP, each AP's idle
+// context) that have no collector, so they must not allocate: no `let
+// mutable` locals (fsc boxes them), no closures, tuples, options, lists or
+// arrays. Loops are written as small recursive functions (bounded depth:
+// maxProcs, timer entries, pause count). schedAllocCheck guards this.
+// ---------------------------------------------------------------------------
+let schedPidAt (last: int) (i: int) =
+    let pid = ((last + i) - ((last + i) / maxProcs) * maxProcs)
+    if pid < 0 then pid + maxProcs else pid
+
+let schedRunnable (pid: int) =
+    if pid > 0 && ptrRead64 (procDesc pid + procState) = PROC_READY && procMayRunHere pid = 1 then 1 else 0
+
+// Round-robin starting from last scheduled + 1 (PID 0 = scheduler, skipped)
+let rec schedScan (last: int) (i: int) =
+    if i >= maxProcs then -1
+    elif schedRunnable (schedPidAt last i) = 1 then schedPidAt last i
+    else schedScan last (i + 1)
+
 let findNextReady () =
-    // Round-robin starting from last scheduled + 1
-    let last = getLastSched ()
-    let mutable i = 1
-    let mutable found = -1
-    while i < maxProcs && found = -1 do
-        let pid = ((last + i) - ((last + i) / maxProcs) * maxProcs)
-        let pid2 = if pid < 0 then pid + maxProcs else pid
-        if pid2 > 0 then  // skip PID 0 (scheduler)
-            if ptrRead64 (procDesc pid2 + procState) = PROC_READY && procMayRunHere pid2 = 1 then
-                found <- pid2
-        i <- i + 1
+    let found = schedScan (getLastSched ()) 1
     if found > 0 then setLastSched found
     found
 
-let checkTimers () =
+let timerWake (pid: int) =
+    if pid >= 0 && pid < maxProcs then
+        if ptrRead64 (procDesc pid + procState) = PROC_SLEEPING then
+            ptrWrite64 (procDesc pid + procState) PROC_READY
+            ptrWrite64 (procDesc pid + procWakeDeadline) 0
+
+let rec checkTimersAt (now: int) =
+    let deadline = timerPeekDeadline ()
+    if deadline > 0 && deadline <= now then
+        timerWake (timerPop ())
+        checkTimersAt now
+
+let checkTimers () = checkTimersAt (cpuRdtsc ())
+
+// YIELDING -> READY for pids i.. (state is saved once processSwitch returned)
+let rec schedYieldingToReady (i: int) =
+    if i < maxProcs then
+        if ptrRead64 (procDesc i + procState) = PROC_YIELDING then
+            ptrWrite64 (procDesc i + procState) PROC_READY
+        schedYieldingToReady (i + 1)
+
+let procAlive (pid: int) =
+    let st = ptrRead64 (procDesc pid + procState)
+    if st = PROC_READY || st = PROC_RUNNING || st = PROC_SLEEPING || st = PROC_YIELDING then 1 else 0
+
+let rec schedAnyAlive (i: int) =
+    if i >= maxProcs then 0
+    elif procAlive i = 1 then 1
+    else schedAnyAlive (i + 1)
+
+let rec schedPause (n: int) =
+    if n > 0 then
+        cpuPause ()
+        schedPause (n - 1)
+
+// ---------------------------------------------------------------------------
+// Idle: spin a little, then halt. After schedSpinBudget empty scheduler
+// rounds a CPU arms its LAPIC one-shot for the next timer deadline (capped at
+// schedIdleMaxUs), disables interrupts, re-checks for work and runs
+// "sti; hlt" (the STI shadow covers the HLT, so a wakeup between the check
+// and the HLT is not lost). Wakeups: the LAPIC timer, device MSIs (they land
+// on the CPU that then schedules the woken proc) and the wake IPI (vector
+// 49) that schedKick sends when a proc becomes READY while CPUs are halted.
+// Allocation-free (kernel scheduler contexts have no collector).
+// ---------------------------------------------------------------------------
+let SCHED_WAKE_VECTOR = 0xF0   // 48 timer, 49/50 net, 52 xHCI, 53 Intel GPU, 0x41 PS/2
+let schedSpinBudget = 64
+let schedIdleMaxUs = 10000
+// Idle HLT is off for now (set La): the arm-before-cli lost wakeup (LF) and
+// the ring-3 latency stall are fixed in set Lb, which turns it back on.
+let mutable schedIdleHalt = 0          // 0 = spin only (old behaviour)
+let mutable schedHaltStub = 0
+let mutable schedMaxCpu = 0            // highest LAPIC ID that went idle
+let mutable schedHaltCount = 0         // number of halts (statistics)
+let schedIdleSpins : int[] = Array.zeroCreate 256
+let schedHalted : int[] = Array.zeroCreate 256
+
+// raw stub: sti ; hlt ; ret
+let schedHaltInit () =
+    let pg = pageAllocContiguous 1
+    if pg <> 0 then
+        ptrWrite64 pg 0
+        ptrWrite64 (pg + 8) (pg + 16)
+        ptrWrite8 (pg + 16) 0xFB
+        ptrWrite8 (pg + 17) 0xF4
+        ptrWrite8 (pg + 18) 0xC3
+        schedHaltStub <- pg
+
+// Work for a scheduler: a READY proc this CPU may run, or a YIELDING one
+let schedWorkAt (pid: int) =
+    if schedRunnable pid = 1 then 1
+    elif ptrRead64 (procDesc pid + procState) = PROC_YIELDING then 1
+    else 0
+
+let rec schedWorkPending (i: int) =
+    if i >= maxProcs then 0
+    elif schedWorkAt i = 1 then 1
+    else schedWorkPending (i + 1)
+
+// LAPIC one-shot for the earlier of the next timer deadline and the cap
+let schedArmIdleTimer () =
     let now = cpuRdtsc ()
-    let mutable cont = 1
-    while cont = 1 do
-        let deadline = timerPeekDeadline ()
-        if deadline > 0 && deadline <= now then
-            let pid = timerPop ()
-            if pid >= 0 && pid < maxProcs then
-                let st = ptrRead64 (procDesc pid + procState)
-                if st = PROC_SLEEPING then
-                    ptrWrite64 (procDesc pid + procState) PROC_READY
-                    ptrWrite64 (procDesc pid + procWakeDeadline) 0
-        else
-            cont <- 0
+    let cap = now + tscPerUs * schedIdleMaxUs
+    let dl = timerPeekDeadline ()
+    let t = if dl > 0 && dl < cap then dl else cap
+    let delta = if t > now then t - now else 1
+    let cnt = if tscPerLapicX256 > 0 then (delta * 256) / tscPerLapicX256 else 100000
+    let cnt2 = if cnt < 1 then 1 elif cnt > 0x7FFFFFFF then 0x7FFFFFFF else cnt
+    lapicOneShot cnt2
+
+// A scheduler found nothing to run (schedLock not held)
+let schedIdle (cpuId: int) =
+    let n = schedIdleSpins.[cpuId]
+    if schedIdleHalt = 0 || n < schedSpinBudget || tscPerUs = 0 then
+        schedIdleSpins.[cpuId] <- n + 1
+        schedPause 100
+    else
+        if schedHaltStub = 0 then schedHaltInit ()
+        if cpuId > schedMaxCpu then schedMaxCpu <- cpuId
+        let wasIf = cpuIfEnabled ()
+        schedArmIdleTimer ()
+        cpuCli ()
+        schedHalted.[cpuId] <- 1
+        cpuMfence ()
+        if schedWorkPending 1 = 0 && schedHaltStub <> 0 then
+            schedHaltCount <- schedHaltCount + 1
+            let _ = callClosure0 schedHaltStub
+            ()
+        schedHalted.[cpuId] <- 0
+        if wasIf = 1 then cpuSti ()
+
+// A scheduler round ran a proc: back to spinning first next time
+let schedBusy (cpuId: int) = schedIdleSpins.[cpuId] <- 0
+
+let rec schedAnyHalted (i: int) =
+    if i > schedMaxCpu then 0
+    elif schedHalted.[i] = 1 then 1
+    else schedAnyHalted (i + 1)
+
+// LAPIC ID of the CPU running ring-3 code right now (-1 = none). Set by
+// usermode.fs around each dispatch of the isolated proc.
+let mutable schedRing3Cpu = -1
+
+// CPUs running the scheduler (ap.fs bootAPs sets it)
+let mutable smpCpusOnline = 1
+
+// A proc became READY: wake halted CPUs (fixed IPI, all excluding self),
+// and preempt a CPU running ring 3 (timer vector 48: its ISR treats an
+// interrupted ring 3 as a quantum end), so the native proc runs at once.
+let schedKick () =
+    if schedAnyHalted 0 = 1 then
+        ptrWrite32 (lapicBase + 0x300) ((3 <<< 18) ||| SCHED_WAKE_VECTOR)
+    let r = schedRing3Cpu
+    if r >= 0 && r <> getLapicId () then
+        ptrWrite32 (lapicBase + 0x310) (r <<< 24)
+        ptrWrite32 (lapicBase + 0x300) 48
+
+// ---------------------------------------------------------------------------
+// isrWake: the one wake path for raw ISR stubs (WaitFlag events). Every
+// device ISR that wakes a proc calls it instead of open-coding the wake.
+//   entry isrWakeAddr ()      : rcx = WaitFlag address. Sets the flag to 1,
+//                               then wakes the waiter registered at flag+4.
+//   entry isrWakeAddr () + 16 : rcx = address of a proc's state word.
+// The wake moves SLEEPING(3) -> READY(1) only, with lock cmpxchg (a proc
+// woken by another event may already be running; a plain store let a second
+// CPU dispatch it from a stale save area). If it woke someone, it sends
+// vector 0xF0 to the other CPUs (only with SMP: a halted CPU picks the proc
+// up) and, only if a ring-3 proc is dispatched on this CPU, a self-IPI
+// vector 48, delivered after the stub's iretq, which preempts it at once.
+// Clobbers rax, rcx, rdx and flags; needs a stack (call it, don't jmp).
+// Stub pattern: push rax/rcx/rdx; movabs rcx, flag; movabs rax, isrWakeAddr;
+// call rax; EOI; pop rdx/rcx/rax; iretq.
+// ---------------------------------------------------------------------------
+let isrWakeCode : int[] = [|
+    0xC7; 0x01; 0x01; 0x00; 0x00; 0x00     //  0 mov dword [rcx], 1
+    0x8B; 0x41; 0x04                       //  6 mov eax, [rcx+4]   (waiter state addr)
+    0x85; 0xC0                             //  9 test eax, eax
+    0x74; 0x48                             // 11 jz done
+    0x48; 0x89; 0xC1                       // 13 mov rcx, rax
+    0xBA; 0x01; 0x00; 0x00; 0x00           // 16 mov edx, 1 (READY)   <- entry 2
+    0xB8; 0x03; 0x00; 0x00; 0x00           // 21 mov eax, 3 (SLEEPING)
+    0xF0; 0x0F; 0xB1; 0x11                 // 26 lock cmpxchg [rcx], edx
+    0x75; 0x35                             // 30 jne done
+    0xB9; 0x00; 0x03; 0xE0; 0xFE           // 32 mov ecx, 0xFEE00300 (ICR low)
+    0x80; 0x3D; 0xD4; 0x07; 0x00; 0x00; 0x00  // 37 cmp byte [rip+0x7D4], 0 (page+0x800: SMP)
+    0x74; 0x0E                             // 44 je r3chk
+    0xC7; 0x01; 0xF0; 0x00; 0x0C; 0x00     // 46 ICR = all-excluding-self, vector 0xF0
+    0xF7; 0x01; 0x00; 0x10; 0x00; 0x00     // 52 test dword [rcx], 0x1000 (pending)
+    0x75; 0xF8                             // 58 jnz 52
+    0x8B; 0x81; 0x20; 0xFD; 0xFF; 0xFF     // 60 r3chk: mov eax, [rcx-0x2E0] (LAPIC ID reg)
+    0xC1; 0xE8; 0x18                       // 66 shr eax, 24
+    0xFF; 0xC0                             // 69 inc eax
+    0x3B; 0x05; 0xBB; 0x07; 0x00; 0x00     // 71 cmp eax, [rip+0x7BB] (page+0x808: ring-3 cpu+1)
+    0x75; 0x06                             // 77 jne done
+    0xC7; 0x01; 0x30; 0x00; 0x04; 0x00     // 79 ICR = self, vector 48
+    0xC3 |]                                // 85 done: ret
+
+let mutable isrWakePage = 0
+
+let isrWakeAddr () =
+    if isrWakePage = 0 then
+        let pg = pageAllocContiguous 1
+        if pg <> 0 then
+            let mutable i = 0
+            while i < Array.length isrWakeCode do
+                ptrWrite8 (pg + i) isrWakeCode.[i]
+                i <- i + 1
+            ptrWrite8 (pg + 0x800) 0
+            ptrWrite32 (pg + 0x808) 0
+            isrWakePage <- pg
+    isrWakePage
+
+// 1 once APs run the scheduler: wakes from ISRs also kick other CPUs
+let isrWakeSetSmp (on: int) =
+    let pg = isrWakeAddr ()
+    if pg <> 0 then ptrWrite8 (pg + 0x800) on
+
+// LAPIC ID of the CPU running a ring-3 proc, or -1: only then does a wake
+// from an ISR send the self-IPI 48 that preempts it (usermode.fs dispatch)
+let isrWakeSetRing3Cpu (cpu: int) =
+    let pg = isrWakeAddr ()
+    if pg <> 0 then ptrWrite32 (pg + 0x808) (cpu + 1)
+
+// Emit the standard WaitFlag ISR stub at p (vector handler): wake + EOI +
+// iretq. 39 bytes. Returns the next free byte.
+let isrEmitWakeStub (p: int) (flagAddr: int) =
+    ptrWrite8 p 0x50
+    ptrWrite8 (p + 1) 0x51
+    ptrWrite8 (p + 2) 0x52
+    ptrWrite8 (p + 3) 0x48                 // movabs rcx, flagAddr
+    ptrWrite8 (p + 4) 0xB9
+    ptrWrite64 (p + 5) flagAddr
+    ptrWrite8 (p + 13) 0x48                // movabs rax, isrWake
+    ptrWrite8 (p + 14) 0xB8
+    ptrWrite64 (p + 15) (isrWakeAddr ())
+    ptrWrite8 (p + 23) 0xFF                // call rax
+    ptrWrite8 (p + 24) 0xD0
+    ptrWrite8 (p + 25) 0xB9                // mov ecx, 0xFEE000B0 (EOI)
+    ptrWrite32 (p + 26) (lapicBase + 0xB0)
+    ptrWrite8 (p + 30) 0x31                // xor eax, eax
+    ptrWrite8 (p + 31) 0xC0
+    ptrWrite8 (p + 32) 0x89                // mov [rcx], eax
+    ptrWrite8 (p + 33) 0x01
+    ptrWrite8 (p + 34) 0x5A                // pop rdx ; pop rcx ; pop rax
+    ptrWrite8 (p + 35) 0x59
+    ptrWrite8 (p + 36) 0x58
+    ptrWrite8 (p + 37) 0x48                // iretq
+    ptrWrite8 (p + 38) 0xCF
+    p + 39
 
 // GC safe point for yield_/sync (track M). Kept in its own function: an
 // `if .. then call` at the top of yield_/sync made fsc miscompile the AP
@@ -1026,6 +1377,7 @@ let ringTryWriteWake (rb: int) (value: int) =
             if ptrRead64 (procDesc waiter + procState) = PROC_SLEEPING then
                 ptrWrite64 (procDesc waiter + procState) PROC_READY
             spinUnlock schedLock
+            schedKick ()
     result
 
 // ============================================================================
@@ -1114,3 +1466,17 @@ let sync (evt: Event) (timeoutTsc: int) : int =
     else
         procSafePoint ()
         syncBlock evt timeoutTsc
+
+// In a process: sleep (1). In a kernel context (PID 0): can't block (0).
+let delaySleep (t: int) =
+    if getMyPid () = 0 then 0
+    else
+        if t > 0 then
+            let _ = sync Never t
+            ()
+        1
+
+// Called once processes can block (before the scheduler starts)
+let delayInstallSleep () =
+    delaySleepHook <- fun t -> delaySleep t
+    delaySleepReady <- 1

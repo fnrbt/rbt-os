@@ -49,11 +49,9 @@ module Addr
 
 // The type intrinsics take for addresses and 64-bit words (see the header).
 // (No type abbreviation on purpose: fsc 5c60d58c aborts on arithmetic through one.)
-#if ADDR64
-let rawWord (x: int64) : int64 = x
-#else
-let rawWord (x: int64) : int = int x
-#endif
+// Layer v1 (RC.13): every access and conversion below goes through module Raw (os/raw.fs);
+// rawWord stays as the legacy name of Raw.word for interim RC-HOT callers.
+let rawWord (x: int64) = Raw.word x
 
 /// Marks a [<Struct>] record as a typed view of raw memory (an overlay at an
 /// address, via kStruct/mmioStruct/structAt) rather than a value type. fsc
@@ -86,11 +84,15 @@ let paddrOf (raw: int64) : PAddr = raw * 1L<paddr>
 let kptrOf (raw: int64) : KPtr = raw * 1L<kva>
 let mmioOf (raw: int64) : MmioBase = raw * 1L<mmio>
 /// Identity map: a physical address is its own kernel-virtual address.
-let kvaOfPaddr (p: PAddr) : KPtr = int64 p * 1L<kva>
-let paddrOfKva (k: KPtr) : PAddr = int64 k * 1L<paddr>
+let kvaOfPaddr (p: PAddr) : KPtr = Raw.physToKva (int64 p) * 1L<kva>
+let paddrOfKva (k: KPtr) : PAddr = Raw.kvaToPhys (int64 k) * 1L<paddr>
 /// Bus address for DMA (no IOMMU yet).
-let dmaOfKva (k: KPtr) : DmaAddr = int64 k * 1L<dma>
+let dmaOfKva (k: KPtr) : DmaAddr = Raw.kvaToDma (int64 k) * 1L<dma>
 let dmaRaw (d: DmaAddr) : int64 = int64 d
+let dmaOfPaddr (p: PAddr) : DmaAddr = Raw.physToDma (int64 p) * 1L<dma>
+// A device-side address that never was a KVA (e.g. a GPU's local-memory base plus an offset).
+// The raw value comes from the device (BAR/register), not from a CPU pointer. (RC.10)
+let dmaOfDevice (raw: int64) : DmaAddr = raw * 1L<dma>
 let bufH (raw: int) : BufH = raw * 1<bufh>
 let bufRaw (h: BufH) : int = int h
 
@@ -102,49 +104,55 @@ let kAddL (k: KPtr) (off: int64) : KPtr = kptrOf (int64 k + off)
 let kDiff (a: KPtr) (b: KPtr) : int64 = int64 a - int64 b
 
 // ---- raw memory (KPtr) --------------------------------------------------------
-let kRd8 (k: KPtr) (off: int) : int = ptrRead8 (rawWord (int64 (kAdd k off)))
-let kRd16 (k: KPtr) (off: int) : int = ptrRead16 (rawWord (int64 (kAdd k off)))
-let kRd32 (k: KPtr) (off: int) : int = ptrRead32 (rawWord (int64 (kAdd k off)))
-let kRd64 (k: KPtr) (off: int) : int64 = int64 (ptrRead64 (rawWord (int64 (kAdd k off))))
-let kWr8 (k: KPtr) (off: int) (v: int) = ptrWrite8 (rawWord (int64 (kAdd k off))) v
-let kWr16 (k: KPtr) (off: int) (v: int) = ptrWrite16 (rawWord (int64 (kAdd k off))) v
-let kWr32 (k: KPtr) (off: int) (v: int) = ptrWrite32 (rawWord (int64 (kAdd k off))) v
-let kWr64 (k: KPtr) (off: int) (v: int64) = ptrWrite64 (rawWord (int64 (kAdd k off))) (rawWord v)
+let kRd8 (k: KPtr) (off: int) : int = Raw.rd8 (int64 (kAdd k off))
+let kRd16 (k: KPtr) (off: int) : int = Raw.rd16 (int64 (kAdd k off))
+let kRd32 (k: KPtr) (off: int) : int = Raw.rd32 (int64 (kAdd k off))
+let kRd64 (k: KPtr) (off: int) : int64 = Raw.rd64 (int64 (kAdd k off))
+let kWr8 (k: KPtr) (off: int) (v: int) = Raw.wr8 (int64 (kAdd k off)) v
+let kWr16 (k: KPtr) (off: int) (v: int) = Raw.wr16 (int64 (kAdd k off)) v
+let kWr32 (k: KPtr) (off: int) (v: int) = Raw.wr32 (int64 (kAdd k off)) v
+let kWr64 (k: KPtr) (off: int) (v: int64) = Raw.wr64 (int64 (kAdd k off)) v
 /// A pointer-valued 64-bit slot (page-table entries, list links in raw memory).
 let kRdPtr (k: KPtr) (off: int) : KPtr = kRd64 k off * 1L<kva>
 let kWrPtr (k: KPtr) (off: int) (v: KPtr) = kWr64 k off (int64 v)
 
 // ---- MMIO (MmioBase + register offset) -----------------------------------------
-let mmioRd8 (m: MmioBase) (reg: int) : int = ptrRead8 (rawWord (int64 m + int64 reg))
-let mmioRd16 (m: MmioBase) (reg: int) : int = ptrRead16 (rawWord (int64 m + int64 reg))
-let mmioRd32 (m: MmioBase) (reg: int) : int = ptrRead32 (rawWord (int64 m + int64 reg))
-let mmioRd64 (m: MmioBase) (reg: int) : int64 = int64 (ptrRead64 (rawWord (int64 m + int64 reg)))
-let mmioWr8 (m: MmioBase) (reg: int) (v: int) = ptrWrite8 (rawWord (int64 m + int64 reg)) v
-let mmioWr16 (m: MmioBase) (reg: int) (v: int) = ptrWrite16 (rawWord (int64 m + int64 reg)) v
-let mmioWr32 (m: MmioBase) (reg: int) (v: int) = ptrWrite32 (rawWord (int64 m + int64 reg)) v
-let mmioWr64 (m: MmioBase) (reg: int) (v: int64) = ptrWrite64 (rawWord (int64 m + int64 reg)) (rawWord v)
+let mmioRd8 (m: MmioBase) (reg: int) : int = Raw.rd8 (int64 m + int64 reg)
+let mmioRd16 (m: MmioBase) (reg: int) : int = Raw.rd16 (int64 m + int64 reg)
+let mmioRd32 (m: MmioBase) (reg: int) : int = Raw.rd32 (int64 m + int64 reg)
+let mmioRd64 (m: MmioBase) (reg: int) : int64 = Raw.rd64 (int64 m + int64 reg)
+let mmioWr8 (m: MmioBase) (reg: int) (v: int) = Raw.wr8 (int64 m + int64 reg) v
+let mmioWr16 (m: MmioBase) (reg: int) (v: int) = Raw.wr16 (int64 m + int64 reg) v
+let mmioWr32 (m: MmioBase) (reg: int) (v: int) = Raw.wr32 (int64 m + int64 reg) v
+let mmioWr64 (m: MmioBase) (reg: int) (v: int64) = Raw.wr64 (int64 m + int64 reg) v
 
 // ---- struct overlays --------------------------------------------------------
 // [<Struct>] records stay raw 64-bit address overlays. Typed entry points:
 //   kStruct<'T>    raw memory (descriptors, rings, msg payloads)
 //   mmioStruct<'T> device register blocks
 // Both lower to structAt, so field access stays ptr_readN at base + offset.
-let kStruct<'T> (k: KPtr) : 'T = structAt<'T> (rawWord (int64 k))
-let mmioStruct<'T> (m: MmioBase) : 'T = structAt<'T> (rawWord (int64 m))
+let kStruct<'T> (k: KPtr) : 'T = Raw.structAt<'T> (int64 k)
+let mmioStruct<'T> (m: MmioBase) : 'T = Raw.structAt<'T> (int64 m)
 
 // ---- R0 follow-up (RC.2): helpers asked for by porting tracks ---------------
 /// The raw address for an intrinsic that takes an untyped address (crypto_*, memory
 /// helpers outside addr.fs). The one place that changes when the intrinsics' address
 /// parameters become int64 under int32 semantics; never strip a KPtr with `int k` elsewhere.
-let kRaw (k: KPtr) = rawWord (int64 k)
+let kRaw (k: KPtr) = Raw.word (int64 k)
 /// Atomic exchange of the 64-bit word at k+off; returns the old value.
-let kXchg64 (k: KPtr) (off: int) (v: int64) : int64 = int64 (cpuXchg64 (rawWord (int64 (kAdd k off))) (rawWord v))
+let kXchg64 (k: KPtr) (off: int) (v: int64) : int64 = Raw.xchg64 (int64 (kAdd k off)) v
 /// Low and high 32 bits of a device address, for split descriptor fields.
 let dmaLo32 (d: DmaAddr) : int = int (dmaRaw d &&& 0xFFFFFFFFL)
 let dmaHi32 (d: DmaAddr) : int = int (dmaRaw d >>> 32)
 /// Raw address of a heap object (the one sanctioned use of objAddr; its meaning
 /// is re-defined by the rbt runtime, so keep every such use behind this helper).
-let kptrOfObj (x: 'a) : KPtr = kptrOf (int64 (objAddr x))
+// kptrOfObj: the address of a heap object, for handing a whole object to code that treats it as
+// opaque (identity only, never dereferenced). NEVER on an array (or string) used as raw memory, nor as a
+// lock cell or anything another proc/CPU reads by address:
+// element offsets are compiler-specific (fsc: +16 header, 8-byte slots; rbt: its own header and
+// natural element widths, e.g. 4-byte int), and rbt objects move. Raw memory and shared cells come from
+// pageAllocK / a raw block with kRd*/kWr* or a RawOverlay record. (RC.10)
+let kptrOfObj (x: 'a) : KPtr = kptrOf (Raw.objAddr x)
 /// Copy n bytes from src to dst (8 bytes at a time, byte tail). Not overlap-safe.
 let kCopy (dst: KPtr) (src: KPtr) (n: int) =
     let n8 = n &&& ~~~7

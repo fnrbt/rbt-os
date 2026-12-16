@@ -1,0 +1,14 @@
+# fakehid gesture script for the ELAN touchpad (ElanI2c.fs): tap, two-finger
+# scroll, drag, click.  Coordinates: ELAN logical units (X 0..3200,
+# Y 0..2198, 35/mm).  Contact ids 0..4 are the pad's finger slots.
+start host 500        # 500 ms after the pad comes back from a suspend/resume
+rate 8                # 125 Hz scan while touching
+
+tap 1600 1100 dur=48              # single-finger tap
+wait 600
+scroll2 1600 600 0 900 dur=400 sep=640   # two-finger scroll down
+wait 600
+drag 500 1600 2400 900 dur=500    # one-finger drag
+wait 600
+click 800 1900 dur=160            # clickpad press
+wait 300

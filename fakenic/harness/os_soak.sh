@@ -26,17 +26,18 @@ ARGS=--hw-lint; [[ ${MSIX:-1} == 0 ]] && ARGS="--hw-lint --no-msix"
 PORT=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
 python3 -I "$ROOT/fakenic/harness/bulk_peer.py" "$PORT" "$W/bulk_peer.log" & PEER=$!
 source "$ROOT/scripts/hostfiles.sh"   # pinned OVMF (b run)
+MS="$(sock_dir "$W")/mon.sock"   # 108-byte socket path limit
 FW=(-drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE")
 DISK=(-drive if=none,id=esp,format=raw,file=fat:rw:$W/esp -device ide-hd,drive=esp,bus=ide.5)
 [[ $M == pc ]] && DISK=(-drive format=raw,file=fat:rw:$W/esp)
 # host-wide VM slot (weight = -smp), held until this shell exits
 [[ -x "$ROOT/tools/build/b" ]] && "$ROOT/tools/build/b" vm hold --pid "$BASHPID" --weight "$N" --max "$((SOAK + 600))" --tag "os_soak $W" || true
 "$Q" -machine "$M" -m 1024 -smp "$N" -vga none -net none -display none \
-   -serial "file:$W/serial.log" -monitor "unix:$W/mon.sock,server=on,wait=off" -no-reboot "${FW[@]}" "${DISK[@]}" \
+   -serial "file:$W/serial.log" -monitor "unix:$MS,server=on,wait=off" -no-reboot "${FW[@]}" "${DISK[@]}" \
    -netdev user,id=n0 -device "fsc-pci-model,model=$SO,netdev=n0,mac=52:54:00:12:34:05,log=$W/model.log,addr=05.0,args=$ARGS" \
    -fw_cfg "name=opt/fsc/igc_port,string=$PORT" -fw_cfg "name=opt/fsc/igc_soak,string=$SOAK" "${IRQ[@]}" 2>"$W/qemu.stderr" & QP=$!
 mon() { python3 -I -c 'import socket,sys,time
-s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall((sys.argv[2]+"\n").encode()); time.sleep(0.3); s.close()' "$W/mon.sock" "$1" 2>/dev/null; }
+s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall((sys.argv[2]+"\n").encode()); time.sleep(0.3); s.close()' "$MS" "$1" 2>/dev/null; }
 t0=$SECONDS; started=; flaps=0; next=0
 done_re='\[I226\] TEST (PASS|FAIL)|KERNEL PANIC'
 while kill -0 $QP 2>/dev/null; do

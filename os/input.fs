@@ -11,7 +11,10 @@ module Input
 //   w0 = kind <<< 24 ||| dev <<< 16 ||| code    w1 = value (signed 32)
 //   w2 = TSC low 32                             w3 = TSC high 32
 // Kinds and codes (codes are Linux evdev numbers where evdev has one):
-//   1 KEY  code = HID usage (page 7; modifiers 0xE0..0xE7), value 1 down / 0 up / 2 repeat
+//   1 KEY  code = HID usage (page 7; modifiers 0xE0..0xE7), value 1 down / 0 up / 2 repeat;
+//          codes >= 0x100 are 0x0C00 | consumer-page usage: 0x0C30 power,
+//          0x0C6F / 0x0C70 brightness up / down, 0x0CE2 mute, 0x0CE9 / 0x0CEA
+//          volume up / down
 //   2 REL  code REL_X 0, REL_Y 1, REL_HWHEEL 6, REL_WHEEL 8; value = delta
 //   3 BTN  code 0 left, 1 right, 2 middle, 3 side, 4 extra; value 1 / 0
 //   4 ABS  code ABS_X 0, ABS_Y 1, ABS_MT_SLOT 0x2f, ABS_MT_POSITION_X 0x35,
@@ -19,6 +22,7 @@ module Input
 //          ABS_MT_TRACKING_ID 0x39 (-1 = contact lifted)
 //   5 SYN  end of one device report; value = contact count (touch), else 0
 //   6 MSC  code 5 = MSC_TIMESTAMP (device scan time)
+//   7 SW   code 0 = SW_LID, value 1 closed / 0 open
 // dev = inputDevRegister id.
 //
 //   inputDevRegister kind maxX maxY resX resY maxContacts -> dev (1..15)
@@ -35,6 +39,8 @@ let INPUT_BTN = 3
 let INPUT_ABS = 4
 let INPUT_SYN = 5
 let INPUT_MSC = 6
+let INPUT_SW = 7
+let SW_LID = 0
 
 let ABS_X = 0
 let ABS_Y = 1
@@ -51,7 +57,7 @@ let inputKind (w0: int) = (w0 >>> 24) &&& 0xFF
 let inputDev (w0: int) = (w0 >>> 16) &&& 0xFF
 let inputCode (w0: int) = w0 &&& 0xFFFF
 
-// --- device registry: kind (1 touchpad, 2 touchscreen, 3 mouse, 4 keyboard),
+// --- device registry: kind (1 touchpad, 2 touchscreen, 3 mouse, 4 keyboard, 5 platform buttons),
 // maxX, maxY, resX, resY (units/mm), maxContacts
 let inputDevInfo : int[] = Array.zeroCreate 96
 let mutable inputDevCount = 0
@@ -155,6 +161,34 @@ let inputWake (rb: int) =
         if ptrRead64 (procDesc waiter + procState) = PROC_SLEEPING then
             ptrWrite64 (procDesc waiter + procState) PROC_READY
         spinUnlock schedLock
+
+// Producer backpressure: a burst producer (a touchpad draining a backlog of
+// reports) yields while some frame consumer's ring (subscribed to SYN) has
+// room for less than about two frames (32 events, or half of a small
+// ring), so the consumer runs before events have to be dropped.  No yields in
+// the steady state; rings that never see SYN (key/switch-only consumers) are
+// not looked at.  Bounded: a stalled consumer delays the producer by at most
+// 32 yields per call, after which events drop (and are counted) as before.
+let inputLowRoom = 128            // ring words (32 events)
+
+let inputTight () =
+    let mutable tight = 0
+    let mutable i = 0
+    while i < inputSubCount do
+        if (inputSubMask.[i] &&& (1 <<< INPUT_SYN)) <> 0 then
+            let rb = inputSubRing.[i]
+            let cap = ptrRead32 (rb + 8)
+            let used = (ptrRead32 rb - ptrRead32 (rb + 4)) &&& (cap - 1)
+            let low = if cap / 2 < inputLowRoom then cap / 2 else inputLowRoom
+            if cap - 1 - used < low then tight <- 1
+        i <- i + 1
+    tight
+
+let inputBackoff () =
+    let mutable g = 0
+    while g < 32 && inputTight () = 1 do
+        yield_ ()
+        g <- g + 1
 
 let inputPost (kind: int) (dev: int) (code: int) (value: int) =
     let w0 = ((kind &&& 0xFF) <<< 24) ||| ((dev &&& 0xFF) <<< 16) ||| (code &&& 0xFFFF)

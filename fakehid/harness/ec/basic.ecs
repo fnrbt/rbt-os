@@ -18,6 +18,12 @@ key brightdown
 wait 400
 key power
 wait 600
+key volup
+wait 400
+key voldown
+wait 400
+key mute
+wait 600
 battery remove
 wait 1200
 battery insert

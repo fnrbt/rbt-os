@@ -421,16 +421,18 @@ let gpeWakeStr (g: int) =
 let gpeOnStr (g: int) =
     if gpeOn.[g] <> 0 then putS " enabled" else putS " disabled"
 // "@GPE nn method wake enabled": compared with Linux /sys/firmware/acpi/interrupts
+// (re-printed when a driver takes a GPE: the last line per GPE is its state)
+let logGpe (g: int) =
+    putS "@GPE "
+    outHex2 g
+    gpeKindStr g
+    gpeWakeStr g
+    gpeOnStr g
+    nl ()
 let logGpes () =
     let mutable g = 0
     while g < sciGpeCount do
-        if gpeKind.[g] <> 0 || gpeOn.[g] <> 0 then
-            putS "@GPE "
-            outHex2 g
-            gpeKindStr g
-            gpeWakeStr g
-            gpeOnStr g
-            nl ()
+        if gpeKind.[g] <> 0 || gpeOn.[g] <> 0 then logGpe g
         g <- g + 1
 
 // deliver a fixed event to subscribers as NOTIFY with a pseudo path
@@ -501,6 +503,7 @@ let reqGpeRegister (m: int) =
         gpeOn.[g] <- 1
         gpeClearStatus g
         gpeSetEnable g 1
+        logGpe g
         pWr32 m 4 0
 
 // ---- request handlers ------------------------------------------------------------
@@ -652,10 +655,15 @@ let reqEcQuery (m: int) =
         aErr <- 0
         drainNotify ()
 
+// set by EC_UP: the main loop re-prints @AC/@BAT once the EC is bound (like
+// Linux, whose ec driver probes before battery/ac); the last line per device
+// is its state
+let mutable powerLogPending = 0
 let reqEcUp (m: int) =
     acpiEcBound <- 1
     regMask <- regMask ||| 8
     runRegs 3
+    powerLogPending <- 1
     pWr32 m 0 9
     pWr32 m 4 0
 
@@ -1091,23 +1099,26 @@ let acpiHandle (m: int) =
 // the same fields as Linux's /sys/bus/acpi/devices/*/{path,hid,status}
 let putIdOrDash (ok: bool) (h: AObj) =
     if ok then putBytes (idStr h) else putS "-"
-let adevLine (n: int) =
+// line-atomic: both evaluations (which may block on the EC driver) come first
+let adevPrint (n: int) (h: AObj) (hf: bool) (st: AObj) (sf: bool) (sok: bool) =
     putS "@ADEV "
     outPath n
     putS " "
-    let h = evalChild n segHID
-    let hf = childFound && aErr = 0
-    aErr <- 0
     putIdOrDash hf h
     putS " "
-    let st = evalChild n segSTA
-    let sf = childFound
-    let sok = aErr = 0
-    aErr <- 0
     if not sf then putS "-"
     elif not sok then putS "0"
     else (match st with OInt x -> putd (int x) | _ -> putS "0")
     nl ()
+let adevLine (n: int) =
+    let h = evalChild n segHID
+    let hf = childFound && aErr = 0
+    aErr <- 0
+    let st = evalChild n segSTA
+    let sf = childFound
+    let sok = aErr = 0
+    aErr <- 0
+    adevPrint n h hf st sf sok
 let logRoutes () =
     let mutable d = 0
     while d < 32 do
@@ -1148,6 +1159,13 @@ let disableLinks () =
         aErr <- 0
         k <- k + 1
         n <- findDevice (abOfString "PNP0C0F") k
+// after EC_UP: _STA of EC-backed devices (battery present bit) can change;
+// the last @ADEV line per path is the state (harness/multi/devices/acpi)
+let relistDevices () =
+    let mutable n = nsWalkNext 0 0
+    while n >= 0 do
+        if nsType.[n] = tyDevice || nsType.[n] = tyProc || nsType.[n] = tyThermal || nsType.[n] = tyPower then adevLine n
+        n <- nsWalkNext 0 n
 let logDevices () =
     disableLinks ()
     // route INTx of every PCI function first: Linux enables (_SRS) a link
@@ -1184,23 +1202,34 @@ let tzPut (label: string) (v: int64) =
         putS "="
         tzMilli v
 // _AC0.._AC9: the packed name's last byte is the digit
-let tzActive (n: int) (i: int) =
-    let v = tzEvalSeg n (nsSegOf "_AC0" + (i <<< 24))
+// Each @-line is printed in one go AFTER every evaluation it needs: an
+// evaluation may block on another proc (EC_RW to the EC driver), and that
+// proc's output would land in the middle of a half-printed line.
+let tzVals : int64[] = Array.zeroCreate 14
+let tzActivePut (i: int) (v: int64) =
     if v > 0L then
         putS " active"
         putd i
         putS "="
         tzMilli v
 let logThermalZone (n: int) =
-    putS "@TZ "
-    outPath n
-    tzPut "temp" (tzEvalInt n "_TMP")
-    tzPut "critical" (tzEvalInt n "_CRT")
-    tzPut "hot" (tzEvalInt n "_HOT")
-    tzPut "passive" (tzEvalInt n "_PSV")
+    tzVals.[0] <- tzEvalInt n "_TMP"
+    tzVals.[1] <- tzEvalInt n "_CRT"
+    tzVals.[2] <- tzEvalInt n "_HOT"
+    tzVals.[3] <- tzEvalInt n "_PSV"
     let mutable i = 0
     while i < 10 do
-        tzActive n i
+        tzVals.[4 + i] <- tzEvalSeg n (nsSegOf "_AC0" + (i <<< 24))
+        i <- i + 1
+    putS "@TZ "
+    outPath n
+    tzPut "temp" tzVals.[0]
+    tzPut "critical" tzVals.[1]
+    tzPut "hot" tzVals.[2]
+    tzPut "passive" tzVals.[3]
+    i <- 0
+    while i < 10 do
+        tzActivePut i tzVals.[4 + i]
         i <- i + 1
     nl ()
 let logThermal () =
@@ -1225,9 +1254,10 @@ let putUnit (k: string) (v: int64) =
     // ACPI "unknown" = 0xFFFFFFFF; Linux omits those
     if v >= 0L && v < 0xFFFFFFFFL then putKv k (v * 1000L)
 let logAc (n: int) =
+    let v = tzEvalInt n "_PSR"
     putS "@AC "
     outPath n
-    putKv "online" (tzEvalInt n "_PSR")
+    putKv "online" v
     nl ()
 // drivers/acpi/battery.c acpi_battery_get_property(STATUS)
 let putBatStatus (st: int64) (rem: int64) (full: int64) =
@@ -1259,23 +1289,26 @@ let batInfoOf (v: AObj) (ok: bool) (off: int) (st: AObj) =
         match v with
         | OPkg a -> logBatInfo a off st
         | _ -> ()
-let logBattery (n: int) =
+let batPresent (sta: int64) : bool = ((sta >>> 4) &&& 1L) <> 0L
+let logBatLine (n: int) (sta: int64) (bix: AObj) (bixOk: bool) (bif: AObj) (bifOk: bool) (st: AObj) =
     putS "@BAT "
     outPath n
-    let sta = staOfDev n
     putKv "present" ((sta >>> 4) &&& 1L)
-    if ((sta >>> 4) &&& 1L) <> 0L then
-        let bix = evalChild n (nsSegOf "_BIX")
-        let bixOk = childFound && aErr = 0
-        aErr <- 0
-        let bif = if bixOk then ONone else evalChild n (nsSegOf "_BIF")
-        let bifOk = (not bixOk) && childFound && aErr = 0
-        aErr <- 0
-        let st = evalChild n (nsSegOf "_BST")
-        aErr <- 0
+    if batPresent sta then
         batInfoOf bix bixOk 1 st
         batInfoOf bif bifOk 0 st
     nl ()
+let logBattery (n: int) =
+    let sta = staOfDev n
+    let bix = if batPresent sta then evalChild n (nsSegOf "_BIX") else ONone
+    let bixOk = batPresent sta && childFound && aErr = 0
+    aErr <- 0
+    let bif = if batPresent sta && not bixOk then evalChild n (nsSegOf "_BIF") else ONone
+    let bifOk = batPresent sta && (not bixOk) && childFound && aErr = 0
+    aErr <- 0
+    let st = if batPresent sta then evalChild n (nsSegOf "_BST") else ONone
+    aErr <- 0
+    logBatLine n sta bix bixOk bif bifOk st
 let logPower () =
     let mutable k = 0
     let mutable n = findDevice (abOfString "ACPI0003") 0
@@ -1358,6 +1391,10 @@ let acpiMain () =
         if acpiGcTripped () then acpiWithdraw ()
         else
             if m > 0x10000 then acpiHandle m
+            if powerLogPending <> 0 then
+                powerLogPending <- 0
+                relistDevices ()
+                logPower ()
             sciPoll ()
             if acpiGcTripped () then acpiWithdraw ()
     // withdrawn: keep the proc parked (its heap must not be touched again)

@@ -205,7 +205,7 @@ DMA_SNAPSHOT_DIR="${DMA_SNAPSHOT_DIR:-}"
 
 mkdir -p "$WORKDIR"
 WORKDIR="$(cd "$WORKDIR" && pwd)"
-SOCK="$WORKDIR/vfio.sock"
+SOCK="$(sock_dir "$WORKDIR")/vfio.sock"   # 108-byte socket path limit
 WORK="$WORKDIR/initrd"
 INITRD="$WORKDIR/initrd.cpio.gz"
 VMLINUX="$WORKDIR/vmlinuz-$KVER"

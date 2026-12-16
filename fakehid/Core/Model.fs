@@ -1,12 +1,17 @@
-/// Composition: an LPSS I2C controller with an I2C-HID Precision Touchpad
-/// behind it, configured from CLI-style flags (the in-QEMU device passes
-/// its `args=` property through).
+/// Composition: an LPSS I2C controller with a touchpad behind it (an I2C-HID
+/// Precision Touchpad, or an ELAN touchpad on the native elan_i2c protocol),
+/// configured from CLI-style flags (the in-QEMU device passes its `args=`
+/// property through).
 ///
 ///   --lpss-device 0x51e8          PCI device ID (ADL-P I2C0; any ID that
 ///                                 intel-lpss-pci binds to bxt_i2c_info)
 ///   --revision 0x01
 ///   --subsystem 8086:7270         subsystem vendor:device
 ///   --no-touchpad                 bare controller (empty bus)
+///   --pad ptp|elan                ptp = I2C-HID Precision Touchpad (default);
+///                                 elan = ELAN touchpad, native ELAN I2C
+///                                 protocol (ElanI2c.fs), address --elan-addr
+///   --elan-addr 0x15
 ///   --hid-addr 0x2c               7-bit I2C address of the touchpad
 ///   --hid-regs 20,21,24,25,22,23  HID desc, report desc, input, output,
 ///                                 command, data registers (hex)
@@ -45,7 +50,9 @@ type ModelOptions =
       GestureFile: string option
       IrqMode: string
       GpioBase: uint64
-      GpioLock: bool }
+      GpioLock: bool
+      Pad: string
+      ElanAddr: int }
 
 module ModelOptions =
     let defaults =
@@ -65,7 +72,9 @@ module ModelOptions =
           GestureFile = None
           IrqMode = "apic"
           GpioBase = 0xfed50000UL
-          GpioLock = false }
+          GpioLock = false
+          Pad = "ptp"
+          ElanAddr = 0x15 }
 
     let private num (s: string) =
         if s.StartsWith "0x" then Convert.ToInt64(s.Substring 2, 16) else int64 s
@@ -103,6 +112,11 @@ module ModelOptions =
                 o <- { o with IrqMode = m }
             | "--gpio-base" -> o <- { o with GpioBase = uint64 (num (next ())) }
             | "--gpio-lock" -> o <- { o with GpioLock = true }
+            | "--pad" ->
+                let m = next ()
+                if m <> "ptp" && m <> "elan" then failwith "--pad takes ptp or elan"
+                o <- { o with Pad = m }
+            | "--elan-addr" -> o <- { o with ElanAddr = int (num (next ())) }
             | a -> failwith $"""unknown model flag {a}"""
             i <- i + 1
         o
@@ -140,8 +154,17 @@ type FakeHidModel(opts: ModelOptions, clock: IClock, intx: IIrqLine, auxIrq: IIr
               SubsystemVendor = opts.SubsystemVendor; SubsystemId = opts.SubsystemId; Dw = LpssDefaults.dw },
             clock, intx, log)
     let script = opts.GestureFile |> Option.map Gesture.load
+    let elan =
+        if not opts.Touchpad || opts.Pad <> "elan" then None
+        else
+            let e =
+                ElanTouchpad(
+                    { ElanDefaults.config with Address = opts.ElanAddr; Name = $"""elan@{opts.ElanAddr:x2}"""; Script = script },
+                    clock, touchIrq, (fun s -> log ("elan: " + s)))
+            lpss.Bus.Attach e
+            Some e
     let ptp, hid =
-        if not opts.Touchpad then None, None
+        if not opts.Touchpad || opts.Pad = "elan" then None, None
         else
             let rdesc =
                 match opts.RdescFile with
@@ -160,7 +183,10 @@ type FakeHidModel(opts: ModelOptions, clock: IClock, intx: IIrqLine, auxIrq: IIr
             lpss.Bus.Attach hid
             Some ptp, Some hid
     do
-        log ($"""fakehid: LPSS I2C 8086:{opts.LpssDevice:x4} rev {opts.Revision:x2}, touchpad={opts.Touchpad} addr=0x{opts.HidAddr:x2} hid={opts.HidVendor:x4}:{opts.HidProduct:x4} script={(match opts.GestureFile with Some f -> f | None -> "none")}""")
+        if opts.Pad = "elan" then
+            log ($"""fakehid: LPSS I2C 8086:{opts.LpssDevice:x4} rev {opts.Revision:x2}, touchpad={opts.Touchpad} pad=elan addr=0x{opts.ElanAddr:x2} product=0x{ElanDefaults.config.ProductId:x4} script={(match opts.GestureFile with Some f -> f | None -> "none")}""")
+        else
+            log ($"""fakehid: LPSS I2C 8086:{opts.LpssDevice:x4} rev {opts.Revision:x2}, touchpad={opts.Touchpad} addr=0x{opts.HidAddr:x2} hid={opts.HidVendor:x4}:{opts.HidProduct:x4} script={(match opts.GestureFile with Some f -> f | None -> "none")}""")
         match hid with
         | Some h ->
             log ($"""fakehid: HID descriptor {(Convert.ToHexString h.HidDescriptorBytes)} (wMaxInputLength={h.MaxInputLength})""")
@@ -169,6 +195,7 @@ type FakeHidModel(opts: ModelOptions, clock: IClock, intx: IIrqLine, auxIrq: IIr
     member _.Lpss = lpss
     member _.Hid = hid
     member _.Ptp = ptp
+    member _.Elan = elan
     member _.VendorId = 0x8086us
     member _.DeviceId = opts.LpssDevice
     member _.ClassCode = 0x0c8000u
@@ -246,6 +273,9 @@ type FakeHidModel(opts: ModelOptions, clock: IClock, intx: IIrqLine, auxIrq: IIr
         match hid with
         | Some h -> h.PowerOn()
         | None -> ()
+        match elan with
+        | Some e -> e.PowerOn()
+        | None -> ()
 
     member _.Lint = lpss.Lint
     member _.Summary() =
@@ -264,10 +294,16 @@ type FakeHidModel(opts: ModelOptions, clock: IClock, intx: IIrqLine, auxIrq: IIr
             match gpio with
             | Some g -> $""" gpio: events={g.Events} locked_writes={g.LockedWrites} irq={g.Level}"""
             | None -> ""
-        $"""dw: transactions={dw.Transactions} bytes={dw.Bytes} aborts={dw.Aborts} lint={lpss.Lint}{hs}{ps}{gs}"""
+        let es =
+            match elan with
+            | Some e -> " " + e.Summary
+            | None -> ""
+        $"""dw: transactions={dw.Transactions} bytes={dw.Bytes} aborts={dw.Aborts} lint={lpss.Lint}{hs}{ps}{es}{gs}"""
     member this.Passed =
         let scriptOk =
-            match script, ptp with
-            | Some s, Some p -> p.FramesSent = s.Frames.Length
+            match script, ptp, elan with
+            | Some s, Some p, _ -> p.FramesSent = s.Frames.Length
+            | Some s, _, Some e -> e.FramesSent = s.Frames.Length
             | _ -> true
         lpss.Lint = 0 && scriptOk && (match hid with Some h -> h.Stats.Errors = 0 | None -> true)
+        && (match elan with Some e -> e.Stats.Lint = 0 | None -> true)

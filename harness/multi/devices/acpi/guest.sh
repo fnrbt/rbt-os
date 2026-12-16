@@ -44,7 +44,7 @@ for ps in /sys/class/power_supply/*; do
 done
 echo "ACPI-PWRBTN-READY"
 n=0
-while [ $n -lt 40 ]; do
+while [ $n -lt 240 ]; do   # up to 120 s: the host injects once it sees READY (slow under load)
     c=$(awk '{print $1; exit}' /sys/firmware/acpi/interrupts/ff_pwr_btn 2>/dev/null)
     [ -n "$c" ] && [ "$c" -gt 0 ] && break
     sleep 0.5; n=$((n + 1))

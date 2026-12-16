@@ -75,12 +75,13 @@ let memzero (addr: int) (bytes: int) =
 let mutable pageAllocLock = 0
 let mutable schedLock = 0
 
+// Allocation-free (no `let mutable`: fsc boxes mutable locals on the heap,
+// and kernel/AP scheduler contexts have no collector).
 let spinLock (lockAddr: int) =
     if lockAddr <> 0 then
-        let mutable old = 1
-        while old <> 0 do
-            old <- cpuXchg64 lockAddr 1
-            if old <> 0 then cpuPause ()
+        while cpuXchg64 lockAddr 1 <> 0 do
+            cpuPause ()
+
 
 let spinUnlock (lockAddr: int) =
     if lockAddr <> 0 then
@@ -198,6 +199,9 @@ let mutable panicActive = 0
 // own ctx[72] at a UD2 stub (PID 0 keeps heap addresses in raw memory and
 // must never collect). spawn (track M) wires processes to it.
 let mutable gcRealCollector = 0
+// 1 once kernel init is done: the kernel context's heap (and each AP idle
+// context's) is frozen; any later allocation there traps at once (ap.fs)
+let mutable kernelHeapFrozen = 0
 
 let kernelPanic (msg: string) =
     panicHook msg

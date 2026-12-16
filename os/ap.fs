@@ -5,17 +5,18 @@ module Ap
 // SMP: Collect sleep deadlines (moved here so AP/BSP scheduler can use it)
 // ============================================================================
 
-let collectSleepDeadlines () =
-    let mutable pi = 1
-    while pi < maxProcs do
+// Allocation-free (scheduler path): recursion, no mutable locals
+let rec collectSleepFrom (pi: int) =
+    if pi < maxProcs then
         let d = procDesc pi
-        let st = ptrRead64 (d + procState)
-        if st = PROC_SLEEPING then
+        if ptrRead64 (d + procState) = PROC_SLEEPING then
             let deadline = ptrRead64 (d + procWakeDeadline)
             if deadline > 0 then
                 ptrWrite64 (d + procWakeDeadline) 0
                 timerInsert deadline pi
-        pi <- pi + 1
+        collectSleepFrom (pi + 1)
+
+let collectSleepDeadlines () = collectSleepFrom 1
 
 // ============================================================================
 // SMP: AP entry function
@@ -47,8 +48,11 @@ let apEntry () =
         cpuPause ()
     putS "[AP] sched start cpu="; putd cpuId; nl ()
     // AP scheduler loop — uses while loop (not let rec) to avoid closure allocation on AP heap
-    let mutable apRunning = 1
-    while apRunning = 1 do
+    // No `let mutable` in this loop: fsc boxes mutable locals on the heap and
+    // this AP context has no collector (schedAllocCheck guards it).
+    kernelHeapFreezeHere ()   // this AP's idle context must not allocate from here on
+    while apReadyFlag <> 0 do
+        let mark = allocPtrNow ()
         // Check if sync transferred schedLock to us via per-CPU flag at offset 40
         let hasLock = ptrRead32 (perCpuTable + cpuId * perCpuEntrySize + 40)
         if hasLock = 1 then
@@ -56,14 +60,14 @@ let apEntry () =
         else
             spinLock schedLock
         // Convert YIELDING→READY (state is now fully saved by processSwitch)
-        let mutable yi = 1
-        while yi < maxProcs do
-            if ptrRead64 (procDesc yi + procState) = PROC_YIELDING then
-                ptrWrite64 (procDesc yi + procState) PROC_READY
-            yi <- yi + 1
+        schedYieldingToReady 1
+        collectSleepDeadlines ()
         checkTimers ()
+        schedAllocCheck mark "AP scheduler allocated (YIELDING scan / checkTimers)"
         let next = findNextReady ()
+        schedAllocCheck mark "AP scheduler allocated (findNextReady)"
         if next <> -1 then
+            schedBusy cpuId
             apSchedCount <- apSchedCount + 1
             if apSchedCount < 0 then
                 putS "[AP] d="; putd next; nl ()
@@ -74,14 +78,12 @@ let apEntry () =
             spinUnlock schedLock
             processSwitch save (procDesc next + procSaveRSP) nextCtx
             // Resume: immediately re-enter loop (do NOT HLT — sync may have transferred lock)
-            ()
+            schedAllocCheck mark "AP scheduler allocated (dispatch / processSwitch return)"
         else
             spinUnlock schedLock
-            // Yield CPU time in idle loop (critical for QEMU TCG mode)
-            let mutable idle = 0
-            while idle < 100 do
-                cpuPause ()
-                idle <- idle + 1
+            // Idle: spin a little, then HLT until a timer/IPI/MSI (proc.fs)
+            schedIdle cpuId
+            schedAllocCheck mark "AP scheduler allocated (idle)"
 
 // ============================================================================
 // SMP: AP trampoline and boot
@@ -397,6 +399,8 @@ let bootAPs () =
         let sent = if acpiCpuCount > 1 then apStartListed vector (slots - 1) else 0
         if acpiCpuCount <= 1 then apStartBroadcast vector
         let ready = apWaitReady tb (slots - 1)
+        smpCpusOnline <- ready + 1
+        if ready > 0 then isrWakeSetSmp 1
         putS "[SMP] "
         putd (ready + 1)
         putS " CPUs online (madt="
@@ -455,7 +459,8 @@ let panicDrawChar (col: int) (rowIdx: int) (ch: int) (fg: int) (bg: int) =
             let p = panicFb + (y0 + r) * panicStride + x0 * 4
             let mutable b = 0
             while b < 8 do
-                ptrWrite32 (p + b * 4) (if (bits >>> (7 - b)) &&& 1 = 1 then fg else bg)
+                let px = if (bits >>> (7 - b)) &&& 1 = 1 then fg else bg
+                ptrWrite32 (p + b * 4) px
                 b <- b + 1
             r <- r + 1
 
@@ -478,11 +483,10 @@ let panicCh (c: int) =
         panicCol <- panicCol + 1
 
 let panicDrawText (str: string) =
-    let s = objAddr str
-    let byteLen = (ptrRead64 s >>> 16) &&& 0xFFFF
+    let byteLen = int (strByteLen str)
     let mutable i = 0
     while i < byteLen do
-        panicCh (ptrRead8 (s + 16 + i))
+        panicCh (strByteAt str i)
         i <- i + 1
 
 let panicHexN (v: int) (digits: int) =
@@ -539,6 +543,7 @@ let panicOnPid0 () =
 
 let panicExcName (v: int) =
     if panicIsGcOom () = 1 then "GC heap exhausted (UD2 trap in the collector)"
+    elif panicIsGcOom () = 2 && panicOnPid0 () = 1 && kernelHeapFrozen = 1 then "kernel allocated after init (kernel heap is frozen; see the frames below)"
     elif panicIsGcOom () = 2 && panicOnPid0 () = 1 then "kernel heap exhausted (kernel context has no collector)"
     elif panicIsGcOom () = 2 then "GC heap exhausted (process heap full; no collector wired for it)"
     elif v = 255 then "kernel panic"
@@ -1077,3 +1082,100 @@ let debugCrashProc (mode: int) =
     putd (getLapicId ())
     nl ()
     debugCrash mode
+
+// ---------------------------------------------------------------------------
+// Scheduler soak (QEMU: -fw_cfg name=opt/fsc/churn,string=<digit>): spawns
+// 2 x digit processes that allocate garbage (so their collectors run), keep
+// some of it live, yield and sleep on timers. Proc 0 of the set prints a
+// heartbeat about every 10 s. Exercises the scheduler loops on every CPU.
+// ---------------------------------------------------------------------------
+let mutable churnTotal = 0
+let mutable churnT0 = 0
+
+let churnWork (id: int) (keep: int[][]) (n: int) =
+    let a : int[] = Array.zeroCreate (16 + (n &&& 63))
+    a.[0] <- n
+    keep.[n &&& 31] <- a
+    let l = [ n; id; n + 1 ]
+    List.length l
+
+let rec churnLoop (id: int) (keep: int[][]) (n: int) (lastBeat: int) =
+    let _ = churnWork id keep n
+    churnTotal <- churnTotal + 1
+    if (n &&& 7) = 0 then
+        let _ = sync Never (tscPerUs * 200)
+        ()
+    else yield_ ()
+    let now = cpuRdtsc ()
+    if id = 0 && now - lastBeat > tscPerUs * 10000000 then
+        putS "[CHURN] t="
+        putd ((now - churnT0) / (tscPerUs * 1000000))
+        putS "s iterations="
+        putd churnTotal
+        putS " cpu="
+        putd (getLapicId ())
+        putS " halts="
+        putd schedHaltCount
+        nl ()
+        churnLoop id keep (n + 1) now
+    else churnLoop id keep (n + 1) lastBeat
+
+let churnProc (id: int) =
+    let keep : int[][] = Array.zeroCreate 32
+    churnLoop id keep 0 (cpuRdtsc ())
+
+let churnStart () =
+    let key = fwcfgFind "opt/fsc/churn"
+    if key <> 0 then
+        fwcfgSel key
+        let d = fwcfgByte () - 0x30
+        if d > 0 && d <= 9 then
+            churnT0 <- cpuRdtsc ()
+            let mutable i = 0
+            while i < d * 2 do
+                let id = i
+                let pid = spawn (fun () -> churnProc id)
+                putS "[CHURN] pid="
+                putd pid
+                nl ()
+                i <- i + 1
+
+// ---------------------------------------------------------------------------
+// Interrupt storm (QEMU: -fw_cfg name=opt/fsc/irqstorm,string=<digit>): PIT
+// channel 0 periodic at digit x 5 kHz, routed (IOAPIC, ISA IRQ 0) to the
+// EOI-only wake vector on the BSP, plus one proc in a tight yield_ loop.
+// Asynchronous interrupts at a high rate land in every window of the
+// scheduler and the ring-3 dispatch path (stress for switch/IF races).
+// ---------------------------------------------------------------------------
+let mutable stormYields = 0
+let mutable stormOn = 0   // 1: ring-3 hello keeps busy-looping (usermode.fs)
+
+let rec stormYieldLoop (n: int) =
+    yield_ ()
+    stormYields <- stormYields + 1
+    stormYieldLoop (n + 1)
+
+let stormPit (hz: int) =
+    let div = 1193182 / hz
+    portOut8 0x43 0x34                 // ch0, lo/hi, mode 2 (rate generator)
+    portOut8 0x40 (div &&& 0xFF)
+    portOut8 0x40 ((div >>> 8) &&& 0xFF)
+
+let irqStormStart () =
+    let key = fwcfgFind "opt/fsc/irqstorm"
+    if key <> 0 then
+        fwcfgSel key
+        let d = fwcfgByte () - 0x30
+        if d > 0 && d <= 9 then
+            ioapicInit ()
+            let routed = ioapicRouteIsa 0 SCHED_WAKE_VECTOR (getLapicId ())
+            stormOn <- 1
+            stormPit (d * 5000)
+            let pid = spawn (fun () -> stormYieldLoop 0)
+            putS "[STORM] PIT irq0 at "
+            putd (d * 5)
+            putS " kHz routed="
+            putd routed
+            putS " yield pid="
+            putd pid
+            nl ()

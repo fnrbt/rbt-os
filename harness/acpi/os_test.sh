@@ -6,6 +6,8 @@
 # list (os/files.txt, else OS_FILES of scripts/run_fake_gpu_vfio_user.sh) plus
 # os/acpi_client.fs after os/proc.fs and the service files before
 # os/kernel.fs, with a kernel.fs copy that calls acpiStart () if needed.
+# ACPI_DEVS="acpi ec": the multi devices for the comparison (default "acpi
+# nvme"); with track T's ec model the battery/AC lines are checked too.
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
@@ -55,15 +57,15 @@ for m in "${machines[@]}"; do
         OS_EFI="$W/BOOTX64.EFI" WORKDIR="$W/multi-$m" harness/multi/multi.sh --mode os --machine "$m" acpi > "$W/multi-$m.log" 2>&1
         L="$W/multi-$m/os/serial.log"
         # order: test-ok acks, test-stuck times out, then S5 + the PM1 write
-        seq=$(grep -aoE 'quiesce test-ok: done|quiesce test-stuck: no ack within 300 ms|^\[acpi\] S5 prepared|^\[PWR\] poweroff s5=' "$L" | tr '\n' '|')
+        seq=$(grep -aoE 'quiesce test-ok: done|quiesce test-stuck: no ack within 300 ms|\[acpi\] S5 prepared|\[PWR\] poweroff s5=' "$L" | tr '\n' '|')
         if [ "$seq" = 'quiesce test-ok: done|quiesce test-stuck: no ack within 300 ms|[acpi] S5 prepared|[PWR] poweroff s5=|' ] \
            && ! grep -aq 'poweroff failed' "$L" && ! grep -aq 'KERNEL PANIC' "$L"; then
-            echo "$m: quiesce + poweroff PASS ($(grep -a '^\[acpi\] S5 prepared' "$L"))"
+            echo "$m: quiesce + poweroff PASS ($(grep -ao '\[acpi\] S5 prepared.*' "$L" | head -n 1))"
         else echo "$m: quiesce + poweroff FAIL: $seq (see $L)"; rc=1; fi
         continue
     fi
-    OS_EFI="$W/BOOTX64.EFI" WORKDIR="$W/multi-$m" harness/multi/multi.sh --mode both --machine "$m" acpi nvme > "$W/multi-$m.log" 2>&1 || rc=1
-    grep -E '^(linux|os) +acpi|^MULTI' "$W/multi-$m.log" | sed "s/^/$m: /"
+    OS_EFI="$W/BOOTX64.EFI" WORKDIR="$W/multi-$m" harness/multi/multi.sh --mode both --machine "$m" ${ACPI_DEVS:-acpi nvme} > "$W/multi-$m.log" 2>&1 || rc=1
+    grep -E '^(linux|os) +[a-z]|^MULTI' "$W/multi-$m.log" | sed "s/^/$m: /"
     grep -a '\[acpi\] INTx' "$W/multi-$m/os/serial.log" 2>/dev/null | sed "s/^/$m: /"
 done
 rm -f "$W/BOOTX64.EFI"

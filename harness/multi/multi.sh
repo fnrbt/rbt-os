@@ -182,6 +182,7 @@ hook() {
         export DEV_DIR="$RUN/$m/$d" SERIAL_LOG="$RUN/$m/serial.log" QEMU_STDERR="$RUN/$m/qemu-stderr.log"
         export DMESG="$RUN/$m/dmesg.txt" DEV_GUEST_LOG="$RUN/$m/$d/guest.log"
         mkdir -p "$DEV_DIR"
+        DEV_SOCK_DIR=$(sock_dir "$DEV_DIR"); export DEV_SOCK_DIR    # hooks' UNIX sockets (108-byte limit)
         DEV_SLOT=""; DEV_KSITE=""
         # shellcheck disable=SC1091
         source "$DEV_HOOK_DIR/host.sh" || exit 3

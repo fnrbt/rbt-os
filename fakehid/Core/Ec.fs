@@ -1,6 +1,6 @@
 /// ACPI Embedded Controller (ACPI 6.5 ch. 12) of a laptop, with the
-/// platform it fronts: lid switch, AC adapter, one battery, brightness and
-/// power hotkeys.  The EC sits on fixed legacy ports (data 0x62, command/
+/// platform it fronts: lid switch, AC adapter, one battery, brightness,
+/// volume/mute and power hotkeys.  The EC sits on fixed legacy ports (data 0x62, command/
 /// status 0x66) and signals the OS through one GPE (the EC SCI).
 ///
 /// Interface behaviour, as on a real EC (and as Linux drivers/acpi/ec.c
@@ -43,6 +43,9 @@
 ///   0x13 battery inserted/removed -> Notify(BAT0, 0x81)
 ///   0x14 / 0x15 brightness up / down -> Notify(<video output>, 0x86 / 0x87)
 ///   0x16 power button -> Notify(PWRB, 0x80)
+///   0x17 / 0x18 / 0x19 volume up / volume down / mute (Fn hotkeys through
+///        the Intel HID event filter, INT33D5): HIDD.HDEV = key index
+///        (17 / 18 / 16), Notify(HIDD, 0xC0); the OS reads it back with HDEM
 namespace FakeHid
 
 open System
@@ -79,6 +82,9 @@ module EcQuery =
     let BrightUp = 0x14uy
     let BrightDown = 0x15uy
     let Power = 0x16uy
+    let VolUp = 0x17uy
+    let VolDown = 0x18uy
+    let Mute = 0x19uy
 
 module EcStatus =
     let OBF = 0x01uy
@@ -359,7 +365,10 @@ type LaptopPlatform(ec: EcChip, clock: IClock, log: Logger) =
             | "brightup" -> event cmd [ EcQuery.BrightUp ]; None
             | "brightdown" -> event cmd [ EcQuery.BrightDown ]; None
             | "power" -> event cmd [ EcQuery.Power ]; None
-            | _ -> Some $"""key: brightup, brightdown or power: {k}"""
+            | "volup" -> event cmd [ EcQuery.VolUp ]; None
+            | "voldown" -> event cmd [ EcQuery.VolDown ]; None
+            | "mute" -> event cmd [ EcQuery.Mute ]; None
+            | _ -> Some $"""key: brightup, brightdown, volup, voldown, mute or power: {k}"""
         | [| "query"; q |] ->
             // raw query number, for firmware bring-up (no state change)
             let ok, v = Int32.TryParse((if q.StartsWith "0x" then q.Substring 2 else q), Globalization.NumberStyles.HexNumber, null)
@@ -372,7 +381,8 @@ type LaptopPlatform(ec: EcChip, clock: IClock, log: Logger) =
 ///                                 the guest writes 0xA5 to EC RAM 0xF0
 ///   wait MS                       pause
 ///   <platform command>            lid open|close, ac on|off, battery N|remove|insert,
-///                                 rate MW, key brightup|brightdown|power, query XX
+///                                 rate MW, key brightup|brightdown|volup|voldown|mute|power,
+///                                 query XX
 /// At the end the EC sets RAM 0xF2 = 0x5A.
 type EcScript =
     { StartGuest: bool

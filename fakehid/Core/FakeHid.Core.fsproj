@@ -14,6 +14,7 @@
     <Compile Include="I2cHid.fs" />
     <Compile Include="Gesture.fs" />
     <Compile Include="Ptp.fs" />
+    <Compile Include="ElanI2c.fs" />
     <Compile Include="Gpio.fs" />
     <Compile Include="DwI2c.fs" />
     <Compile Include="Lpss.fs" />

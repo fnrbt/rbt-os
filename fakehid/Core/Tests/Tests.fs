@@ -322,6 +322,79 @@ let main argv =
     eclk.Advance 100_000L
     check "ctl status / unknown" (em.Control "status" = 0 && em.Control "lid sideways" = 1 && em.Control "key power" = 0)
     IO.File.Delete scriptPath
+    printfn "ELAN touchpad (native elan_i2c protocol)"
+    let eIrq = ref false
+    let elogs = ResizeArray<string>()
+    let egest = IO.Path.Combine(AppContext.BaseDirectory, "elan.gesture")
+    IO.File.WriteAllText(egest, "start ptp 50\nrate 8\ntap 600 340 dur=16\nwait 20\nscroll2 500 200 0 64 dur=32 sep=150\n")
+    let elm = FakeHidModel({ ModelOptions.defaults with Pad = "elan"; GestureFile = Some egest }, clk, IrqLine.none,
+                           IrqLine.ofFn (fun l -> eIrq.Value <- l), (fun s -> elogs.Add s))
+    elm.Reset()
+    elm.Lpss.BarWrite(0x204, 0u)
+    elm.Lpss.BarWrite(0x204, 7u)
+    for (r, v) in [ DwReg.ENABLE, 0u; DwReg.FS_SCL_HCNT, 0x72u; DwReg.FS_SCL_LCNT, 0xd8u; DwReg.TX_TL, 32u; DwReg.CON, 0x65u ] do
+        elm.Lpss.BarWrite(r, v)
+    let ea = 0x15
+    let ecmd reg n =
+        match xfer clk elm ea [ { Read = false; Data = le16 reg }; { Read = true; Data = Array.zeroCreate n } ] with
+        | Ok o -> o.[1]
+        | Error _ -> [||]
+    let ewr reg v = xfer clk elm ea [ { Read = false; Data = Array.append (le16 reg) (le16 v) } ] |> ignore
+    check "no i2c-hid device at 0x2c" (match xfer clk elm 0x2c [ { Read = true; Data = [| 0uy |] } ] with Error _ -> true | Ok _ -> false)
+    check "smbus read byte ACKs" (match xfer clk elm ea [ { Read = true; Data = [| 0uy |] } ] with Ok _ -> true | Error _ -> false)
+    ewr 0x0005 0x0100
+    check "no irq during reset" (not eIrq.Value)
+    clk.Advance 40_000_000L
+    check "reset ack irq" eIrq.Value
+    (match xfer clk elm ea [ { Read = true; Data = Array.zeroCreate 2 } ] with
+     | Ok o -> check "reset ack 0000" (o.[0] = [| 0uy; 0uy |])
+     | Error _ -> check "reset ack" false)
+    check "irq drops after ack" (not eIrq.Value)
+    let dd = ecmd 0x0001 30
+    check "device descriptor 30 bytes, 04f3" (dd.Length = 30 && dd.[0] = 30uy && dd.[20] = 0xf3uy && dd.[21] = 0x04uy)
+    check "report descriptor 158" ((ecmd 0x0002 158).Length = 158)
+    let r16 reg = let b = ecmd reg 2 in int b.[0] ||| (int b.[1] <<< 8)
+    check "pattern 1" ((ecmd 0x0100 2).[1] = 1uy)
+    check "ic type 0x0d (BE)" (let b = ecmd 0x0103 2 in b.[0] = 0uy && b.[1] = 0x0duy)
+    check "max x/y" (r16 0x0106 = 3200 && r16 0x0107 = 2198)
+    check "clickpad bit" ((ecmd 0x0104 2).[0] &&& 0x10uy <> 0uy)
+    ewr 0x0300 0x0001
+    let ereports = ResizeArray<byte[]>()
+    let collect (ms: int64) =
+        let tEnd = clk.Now + ms * 1_000_000L
+        while clk.Now < tEnd do
+            if eIrq.Value then
+                match xfer clk elm ea [ { Read = true; Data = Array.zeroCreate 34 } ] with
+                | Ok o -> ereports.Add o.[0]
+                | Error _ -> ()
+            else clk.Advance 500_000L
+    // suspend right after probe: the script start is cancelled, resume re-arms it
+    collect 10L
+    ewr 0x0307 0x0001
+    check "power off" (elm.Elan.Value.Stats.PowerOff = 1)
+    collect 100L
+    check "nothing while powered off" (ereports.Count = 0 && not elm.Elan.Value.Started)
+    ewr 0x0307 0x0000
+    ewr 0x0005 0x0100
+    clk.Advance 40_000_000L
+    (match xfer clk elm ea [ { Read = true; Data = Array.zeroCreate 2 } ] with
+     | Ok o -> check "resume: reset ack" (o.[0] = [| 0uy; 0uy |])
+     | Error _ -> check "resume: reset ack" false)
+    ewr 0x0300 0x0001
+    collect 500L
+    let esent = elm.Elan.Value.FramesSent
+    check $"all frames delivered ({ereports.Count}/{esent})" (esent > 0 && ereports.Count = esent)
+    check "reports: 34 bytes, id 0x5d" (ereports |> Seq.forall (fun r -> r.Length = 34 && r.[0] = 34uy && r.[2] = 0x5duy))
+    if ereports.Count > 0 then
+        let r = ereports.[0]
+        let x = ((int r.[4] &&& 0xf0) <<< 4) ||| int r.[5]
+        let y = 2198 - (((int r.[4] &&& 0x0f) <<< 8) ||| int r.[6])
+        check $"first frame finger 0 at ({x},{y})" (r.[3] = 0x08uy && x = 600 && y = 340)
+    check "two-finger frame has fingers 0 and 1" (ereports |> Seq.exists (fun r -> r.[3] &&& 0xf8uy = 0x18uy))
+    check "unknown register reads FF FF" (r16 0x0999 = 0xffff)
+    check "elan model passed" elm.Passed
+    printfn "%s" (elm.Summary())
+    for l in elogs do if l.Contains "HWLINT" then printfn "    %s" l
     printfn "%s" (em.Summary())
     printfn "%s" (gm.Summary())
     for l in logs do if l.Contains "HWLINT" then printfn "    %s" l

@@ -20,6 +20,17 @@ _hf() {   # _hf VAR fallback
     fi
     export "$1"
 }
+# sock_dir DIR: a directory for DIR's UNIX sockets whose paths stay under the 108-byte
+# limit.  Under b, B_SOCK_DIR (/run/user/UID/b/<run id>, removed with the run) gets a
+# subdir per DIR; outside b, DIR itself when short, else ~/.cache/fsc-sock/<hash>.
+# (12-16: per-tree selftest run dirs made 130+ byte QMP paths; QEMU refused to start.)
+sock_dir() {
+    local d=$1 h b
+    if [[ -z "${B_SOCK_DIR:-}" && ${#d} -lt 80 ]]; then printf '%s\n' "$d"; return; fi
+    h=$(printf '%s' "$d" | md5sum | cut -c1-10)
+    b=${B_SOCK_DIR:-$HOME/.cache/fsc-sock}
+    mkdir -p "$b/$h" && printf '%s\n' "$b/$h"
+}
 _hf KVER      "${KVER:-7.0.0-48-generic}"
 _hf OVMF_CODE /usr/share/OVMF/OVMF_CODE_4M.fd
 _hf OVMF_VARS /usr/share/OVMF/OVMF_VARS_4M.fd

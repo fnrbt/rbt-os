@@ -9,6 +9,9 @@ Describes, the way laptop firmware does:
   \_SB.ADP1       ACPI0003 AC adapter, _PSR from ACEX
   \_SB.BAT0       PNP0C0A battery, _STA/_BIF/_BIX/_BST from EC fields
   \_SB.PWRB       PNP0C0C control-method power button (EC hotkey)
+  \_SB.HIDD       INT33D5 Intel HID event filter (Linux intel-hid): simple
+                  mode (HDMM 0), HDSM enable, HDEM = pending key index; the
+                  EC volume/mute hotkeys (_Q17.._Q19) set it and Notify 0xC0
   \_SB.PCI0.S<xx> ACPI video bus on a display function (_DOS/_DOD) with an
                   LCD output (_BCL/_BCM/_BQC on BRTL); EC brightness hotkeys
                   Notify it 0x86/0x87
@@ -143,6 +146,24 @@ ASL = r'''DefinitionBlock ("", "SSDT", 2, "FSC   ", "FAKEEC  ", 0x00000001)
             {
                 Notify (\_SB.PWRB, 0x80)
             }
+
+            Method (_Q17, 0, NotSerialized)
+            {
+                \_SB.HIDD.HDEV = 0x11
+                Notify (\_SB.HIDD, 0xC0)
+            }
+
+            Method (_Q18, 0, NotSerialized)
+            {
+                \_SB.HIDD.HDEV = 0x12
+                Notify (\_SB.HIDD, 0xC0)
+            }
+
+            Method (_Q19, 0, NotSerialized)
+            {
+                \_SB.HIDD.HDEV = 0x10
+                Notify (\_SB.HIDD, 0xC0)
+            }
         }
     }
 
@@ -166,6 +187,40 @@ ASL = r'''DefinitionBlock ("", "SSDT", 2, "FSC   ", "FAKEEC  ", 0x00000001)
         {
             Name (_HID, EisaId ("PNP0C0C"))
             Name (_UID, One)
+        }
+
+        Device (HIDD)
+        {
+            Name (_HID, "INT33D5")
+            Name (_UID, One)
+            Name (HDEV, Zero)
+            Name (HEN, Zero)
+            Method (_STA, 0, NotSerialized)
+            {
+                Return (0x0F)
+            }
+
+            Method (HDMM, 0, NotSerialized)
+            {
+                Return (Zero)
+            }
+
+            Method (HDSM, 1, NotSerialized)
+            {
+                HEN = Arg0
+            }
+
+            Method (HDEM, 0, NotSerialized)
+            {
+                Local0 = HDEV
+                HDEV = Zero
+                Return (Local0)
+            }
+
+            Method (BTNL, 0, NotSerialized)
+            {
+                Return (Zero)
+            }
         }
 
         Device (ADP1)

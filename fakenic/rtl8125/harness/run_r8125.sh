@@ -40,6 +40,7 @@ QEMU="${QEMU:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
 W="${WORKDIR:-$ROOT/fakenic/runs/$NAME}"
 mkdir -p "$W" && find "$W" -mindepth 1 -maxdepth 1 ! -name 'pins.*' -exec rm -rf {} +
 W="$(cd "$W" && pwd)"
+if [[ -n "${B_SOCK_DIR:-}" ]]; then QS="$B_SOCK_DIR/r8125-$$.qmp"; else QS="$W/qmp.sock"; fi   # 108-byte socket path limit
 LOG="$W/serial.log"
 MAC="${MAC:-52:54:00:81:25:01}"
 KM="/lib/modules/$KVER/kernel/drivers/net"
@@ -58,7 +59,7 @@ PORT=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));pr
 python3 -I "$ROOT/fakenic/harness/bulk_peer.py" "$PORT" "$W/bulk_peer.log" &
 PEER=$!
 : >"$LOG"
-python3 -I "$H/hostctl.py" "$LOG" "$W/qmp.sock" n0 "$W/hostctl.log" &
+python3 -I "$H/hostctl.py" "$LOG" "$QS" n0 "$W/hostctl.log" &
 CTL=$!
 trap 'kill $PEER $CTL 2>/dev/null' EXIT
 
@@ -123,7 +124,7 @@ CMD=("$QEMU" -machine "$MACHINE" -accel tcg "${ICARGS[@]}" "${FW[@]}" -kernel "$
      -append "console=ttyS0 loglevel=7 panic=-1 rdinit=/init $EXTRA_APPEND ${APPEND:-}"
      -netdev user,id=n0
      -device "fsc-pci-model,$DEVPROPS,args=$ARGS"
-     -qmp "unix:$W/qmp.sock,server=on,wait=off"
+     -qmp "unix:$QS,server=on,wait=off"
      -smp "$SMP" -m 1024 -vga none -display none -monitor none -serial "file:$LOG" -no-reboot)
 printf '%q ' "${CMD[@]}" >"$W/cmdline.txt"; echo >>"$W/cmdline.txt"
 if [[ -x "$ROOT/tools/build/b" ]]; then "$ROOT/tools/build/b" vm hold --pid "$BASHPID" --max "$TIMEOUT" --tag "fakenic run_r8125 $W" || true; fi
@@ -138,5 +139,5 @@ python3 -I "$H/r8169_verdict.py" "$W" --tests "$TESTS" --irq "$IRQ" --machine "$
 rc=${PIPESTATUS[0]}
 echo "RESULT: $([[ $rc -eq 0 ]] && echo PASS || echo FAIL) ($NAME, ${elapsed}s)"
 echo "rc=$rc elapsed=$elapsed" >"$W/result.txt"
-rm -f "$W/initrd.cpio.gz" "$W/model.so" "$W/qmp.sock"
+rm -f "$W/initrd.cpio.gz" "$W/model.so" "$QS"
 exit $rc

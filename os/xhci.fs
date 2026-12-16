@@ -576,27 +576,9 @@ let xhciInit () =
                 // +256 IDTR (APs load it from there, see ap.fs), +512 xHCI.
                 // This stub used to sit at +256 and overwrite the IDTR.
                 let stub52 = isrStubPage + 512
-                let eoiAddr = (0xFEE <<< 20) + 0xB0
-                let fa0 = xhciEvtFlag &&& 0xFF
-                let fa1 = (xhciEvtFlag >>> 8) &&& 0xFF
-                let fa2 = (xhciEvtFlag >>> 16) &&& 0xFF
-                let fa3 = (xhciEvtFlag >>> 24) &&& 0xFF
-                let ea0 = eoiAddr &&& 0xFF
-                let ea1 = (eoiAddr >>> 8) &&& 0xFF
-                let ea2 = (eoiAddr >>> 16) &&& 0xFF
-                let ea3 = (eoiAddr >>> 24) &&& 0xFF
-                let isrBytes = [| 0x50; 0x51;
-                                  0xB9; fa0; fa1; fa2; fa3;
-                                  0xC7; 0x01; 0x01; 0x00; 0x00; 0x00;
-                                  0xB9; ea0; ea1; ea2; ea3;
-                                  0x31; 0xC0;
-                                  0x89; 0x01;
-                                  0x59; 0x58;
-                                  0x48; 0xCF |]
-                let mutable ii = 0
-                while ii < Array.length isrBytes do
-                    ptrWrite8 (stub52 + ii) isrBytes.[ii]
-                    ii <- ii + 1
+                // flag + wake (a proc in sync (WaitFlag xhciEvtFlag) blocks
+                // instead of polling) + EOI: the shared path, proc.fs isrWake
+                let _ = isrEmitWakeStub stub52 xhciEvtFlag
                 idtSetEntry 52 stub52
             putS "[XHCI] MSI-X OK\n"
 
@@ -1459,6 +1441,11 @@ let conLineIs (s: string) =
         i <- i + 1
     same
 
+// heap: per-proc GC heap stats + buf counters (track M)
+let conHeap () =
+    procHeapDump ()
+    bufStatsPrint ()
+
 let conExec () =
     putS "[CON] $ "
     let mutable i = 0
@@ -1466,10 +1453,12 @@ let conExec () =
         putc conLine.[i]
         i <- i + 1
     nl ()
-    if conLineIs "help" = 1 then putS "[CON] commands: help, reboot, poweroff, keys (toggle key trace)\n"
-    elif conLineIs "reboot" = 1 then acpiReboot ()
-    elif conLineIs "poweroff" = 1 then acpiPoweroff ()
+    if conLineIs "help" = 1 then putS "[CON] commands: help, reboot, poweroff, keys (toggle key trace), heap, brightness [0-100]\n"
+    elif conLineIs "reboot" = 1 then acpiSvcReboot ()
+    elif conLineIs "poweroff" = 1 then acpiSvcPoweroff ()
     elif conLineIs "keys" = 1 then ps2Trace <- 1 - ps2Trace
+    elif conLineIs "heap" = 1 then conHeap ()
+    elif gpuConBrightness conLine conLen = 1 then ()   // gpu_drv.fs (J)
     elif conLen > 0 then putS "[CON] unknown command (try help)\n"
     conLen <- 0
 

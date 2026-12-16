@@ -18,7 +18,8 @@ module Usermode
 //
 // STAR MSR:
 //   bits[47:32] = 0x08  → SYSCALL CS=0x08, SS=0x10
-//   bits[63:48] = 0x10  → SYSRET CS=0x20|3=0x23, SS=0x18|3=0x1B
+//   bits[63:48] = 0x13  → SYSRET CS=0x13+16=0x23, SS=0x13+8=0x1B (RPL 3
+//                         on AMD too, which doesn't force SS.RPL=3)
 // ============================================================================
 
 // Local MSR numbers — kept independent so usermode.fs can be compiled before vmx.fs.
@@ -58,6 +59,7 @@ let umOff_DrainBase    = 336    // 8 bytes: base addr the drain syscall (rdi=0xF
 let umOff_KernelR14    = 344    // kernel R14 (ctx ptr) — set at init
 let umOff_KernelR12    = 352    // kernel R12 (alloc ptr cache) — set at init
 let umOff_SyscallReturn   = 360
+let umOff_MidLine = 1264        // 1 = ring 3's last putc wasn't a newline
 let umOff_DispatchClosure = 368  // closure ptr for the F# dispatcher
 let umOff_SavedUserRcx    = 376  // user RIP (hardware put it in RCX on SYSCALL)
 let umOff_SavedUserR11    = 384  // user RFLAGS (hardware put it in R11 on SYSCALL)
@@ -178,6 +180,9 @@ let umLog (msg: string) =
 
 // --- GDT/TSS construction ---
 
+// Access bytes have the accessed bit (bit 0) preset: loading a selector
+// otherwise makes the CPU write it into the GDT, which real CPUs / KVM do
+// strictly (track H: #GP 0x18 at the trampoline's iretq under KVM).
 let umBuildGdt () =
     let g = umAddr umOff_Gdt
     // zero everything
@@ -189,23 +194,23 @@ let umBuildGdt () =
     // 0x08: kernel CS (64-bit code, DPL=0)
     //   limit=0xFFFFF, base=0, access=0x9A, flags=G|L|limit_hi(0xF) = 0xAF
     ptrWrite16 (g + 8) 0xFFFF
-    ptrWrite8  (g + 13) 0x9A
+    ptrWrite8  (g + 13) 0x9B
     ptrWrite8  (g + 14) 0xAF
 
     // 0x10: kernel SS (data, DPL=0)
     //   access=0x92, flags=G|D|limit_hi(0xF) = 0xCF
     ptrWrite16 (g + 16) 0xFFFF
-    ptrWrite8  (g + 21) 0x92
+    ptrWrite8  (g + 21) 0x93
     ptrWrite8  (g + 22) 0xCF
 
     // 0x18: user SS (data, DPL=3) — access=0xF2
     ptrWrite16 (g + 24) 0xFFFF
-    ptrWrite8  (g + 29) 0xF2
+    ptrWrite8  (g + 29) 0xF3
     ptrWrite8  (g + 30) 0xCF
 
     // 0x20: user CS (64-bit code, DPL=3) — access=0xFA, flags=0xAF
     ptrWrite16 (g + 32) 0xFFFF
-    ptrWrite8  (g + 37) 0xFA
+    ptrWrite8  (g + 37) 0xFB
     ptrWrite8  (g + 38) 0xAF
 
     // 0x28: TSS descriptor (16 bytes, fills slots 5 and 6)
@@ -387,13 +392,31 @@ let umDispatchPutcOrDrain () : unit =
         umDrainSharedRegion ()
     else
         putcSerial arg
+        let ml = if arg = 10 then 0 else 1
+        ptrWrite64 (umAddr umOff_MidLine) ml
+
+// Sleep syscall (rax = 0x61, rdi = microseconds): note the wake time and
+// yield; the host proc then blocks on the timer (umHostSleep) instead of
+// re-dispatching ring 3, so the CPU can idle.
+let mutable umSleepUntil = 0
+
+let umSleepSyscall () : unit =
+    let us = ptrRead64 (umAddr umOff_LastArg)
+    let t = if us > 0 then us else 1
+    umSleepUntil <- cpuRdtsc () + t * tscPerUs
+    umYield ()
+
+let umDispatchOther () : unit =
+    let rax = ptrRead64 (umAddr umOff_LastSyscall)
+    if rax = 0x61 then umSleepSyscall ()
+    else umDispatchPutcOrDrain ()
 
 let umDispatch () : unit =
     let rax = ptrRead64 (umAddr umOff_LastSyscall)
     if rax = 0x60 then
         umYield ()
     else
-        umDispatchPutcOrDrain ()
+        umDispatchOther ()
     // Non-yield syscalls return here; yield never does.
     ptrWrite64 (umAddr umOff_SyscallReturn) 0
 
@@ -630,7 +653,55 @@ let umBuildPfStub () =
 //                dispatcher). Never returns through here.
 //   CS == 0x08 → interrupted a native proc — cooperative, leave it alone:
 //                EOI, re-arm, restore rax, iretq.
-let umTimerQuantum = 20000000   // LAPIC one-shot count per isolated-proc quantum
+// Isolated-proc quantum: 2 ms (it was a fixed 20M LAPIC counts, ~170 ms
+// under QEMU, so a native proc woken by I/O waited up to that long on a
+// single CPU). The one-shot is also cut short by the next timer deadline
+// (sleeping native procs), and wakeups preempt ring 3 early (schedKick's
+// IPI from another CPU, or a device ISR firing the LAPIC timer).
+let umQuantumUs = 2000
+// ...when native procs are waiting for the CPU: they get it back sooner. A
+// native proc that yields every ~1 ms (the GPU proc) then gets ~2/3 of the
+// CPU instead of 1/21 with a 20 ms quantum (track J's measurement).
+let umQuantumBusyUs = 500
+let umTimerQuantum = 20000000   // fallback before TSC/LAPIC calibration
+
+let mutable umLastArm = 0
+let mutable umLastDl = 0
+
+// A timer deadline already due: skip ring 3 for a turn so the scheduler
+// serves it first, but at most 2 turns in a row. Procs that keep re-arming
+// short sleeps (AML Stall loops under an interrupt storm) always have one
+// due, and ring 3 would never run again; the 3rd turn runs ring 3 for the
+// minimum quantum.
+let mutable umDueSkips = 0
+let umDueSkip (minC: int) : int =
+    if umDueSkips < 2 then
+        umDueSkips <- umDueSkips + 1
+        0
+    else
+        umDueSkips <- 0
+        minC
+
+// Quantum cut at the next timer deadline: off for now (set La), the fixed
+// fallback quantum as before; set Lb turns it on with the latency fix.
+let mutable umQuantumCut = 0
+
+let umQuantumCount () =
+    if umQuantumCut = 1 && tscPerLapicX256 > 0 && tscPerUs > 0 then
+        let qUs = if schedWorkPending 1 = 1 then umQuantumBusyUs else umQuantumUs
+        let q = (qUs * tscPerUs * 256) / tscPerLapicX256
+        let now = cpuRdtsc ()
+        let dl = timerPeekDeadline ()
+        // a deadline already due: 0 = don't dispatch ring 3 this turn
+        let toDl = if dl > now then ((dl - now) * 256) / tscPerLapicX256 elif dl > 0 then 0 else q
+        let c = if toDl < q then toDl else q
+        umLastArm <- c
+        umLastDl <- if dl > 0 then (dl - now) / tscPerUs else -1
+        // at least 20 us, so it can't fire before the iretq into ring 3
+        // (the kernel-mode path of the timer ISR only EOIs)
+        let minC = (20 * tscPerUs * 256) / tscPerLapicX256
+        if c <= 0 then umDueSkip minC elif c < minC then minC else c
+    else umTimerQuantum
 
 // Timer ISR (task #14). Emitted in small pieces: every helper takes the
 // write cursor and returns the next one, so no F# function gets a long
@@ -724,9 +795,27 @@ let umTimerEmitEnterKernel (p0: int) : int =
     umEmit p [| 0xF4; 0xEB; 0xFD |]; p <- p + 3           // hlt ; jmp $-1 (never)
     p
 
-// Kernel was interrupted (CS != 0x23): EOI and return, no re-arm.
-let umTimerEmitNotRing3 (p0: int) : int =
+// Kernel was interrupted (CS != 0x23): EOI and return. If ring 3 is
+// dispatched on this CPU (isrWakeSetRing3Cpu: [isrWake page + 0x808] =
+// LAPIC ID + 1) the quantum fired inside one of its SYSCALLs (a handler
+// that ran with IF=1, e.g. a console hook): re-arm a short one-shot, so it
+// lands again once the SYSCALL returns to ring 3. Without it ring 3 ran on
+// with no timer armed and the native procs starved (J's 1-CPU desktop).
+//   movabs rcx, LAPIC ID reg ; mov eax,[rcx] ; shr eax,24 ; inc eax
+//   movabs rcx, ring3Cpu ; cmp eax,[rcx] ; jne +16
+//   movabs rcx, LAPIC initial count ; mov dword [rcx], 0x2000
+let umTimerEmitRearm (p0: int) : int =
     let mutable p = p0
+    umEmit p [| 0x48; 0xB9 |]; umEmitImm64 (p + 2) (lapicBase + 0x20); p <- p + 10
+    umEmit p [| 0x8B; 0x01; 0xC1; 0xE8; 0x18; 0xFF; 0xC0 |]; p <- p + 7
+    umEmit p [| 0x48; 0xB9 |]; umEmitImm64 (p + 2) (isrWakeAddr () + 0x808); p <- p + 10
+    umEmit p [| 0x3B; 0x01; 0x75; 0x10 |]; p <- p + 4
+    umEmit p [| 0x48; 0xB9 |]; umEmitImm64 (p + 2) (lapicBase + 0x380); p <- p + 10
+    umEmit p [| 0xC7; 0x01; 0x00; 0x20; 0x00; 0x00 |]; p <- p + 6
+    p
+
+let umTimerEmitNotRing3 (p0: int) : int =
+    let mutable p = umTimerEmitRearm p0
     umEmit p [| 0x48; 0xB9 |]; umEmitImm64 (p + 2) (lapicBase + 0xB0); p <- p + 10
     umEmit p [| 0x31; 0xC0; 0x89; 0x01 |]; p <- p + 4     // xor eax,eax ; mov [rcx],eax
     umEmit p [| 0x59; 0x58; 0x48; 0xCF |]; p <- p + 4     // pop rcx ; pop rax ; iretq
@@ -892,13 +981,18 @@ let umMapUserVa (pml4: int) (virt: int) (phys: int) (leafFlags: int) =
 // The user window itself is PDPT entry 0 (first GiB from 0x80_0000_0000).
 let mutable umKernelPml4 = 0
 
+// Mirror one kernel entry, supervisor-only (no if-expression as a call
+// argument: fsc miscompiles that shape)
+let umSyncEntry (dst: int) (e: int) =
+    if e &&& 1 = 1 then ptrWrite64 dst (e &&& ~~~0x4)
+    else ptrWrite64 dst 0
+
 let umSyncKernelHigh (userPml4: int) =
     let kp = umKernelPml4
     if kp <> 0 && userPml4 <> 0 then
         let mutable i = 2
         while i < 256 do
-            let e = ptrRead64 (kp + i * 8)
-            ptrWrite64 (userPml4 + i * 8) (if e &&& 1 = 1 then e &&& ~~~0x4 else 0)
+            umSyncEntry (userPml4 + i * 8) (ptrRead64 (kp + i * 8))
             i <- i + 1
         let ke = ptrRead64 (kp + 8)
         let ue = ptrRead64 (userPml4 + 8)
@@ -907,8 +1001,10 @@ let umSyncKernelHigh (userPml4: int) =
             let updpt = ue &&& ~~~0xFFF &&& ((1 <<< 52) - 1)
             let mutable j = 1
             while j < 512 do
-                let e = ptrRead64 (kpdpt + j * 8)
-                ptrWrite64 (updpt + j * 8) (if e &&& 1 = 1 then e &&& ~~~0x4 else 0)
+                // entries the user window uses (U/S set: the ring-3 code at
+                // GiB 0, its stack at GiB 1) are the proc's own: keep them
+                if ptrRead64 (updpt + j * 8) &&& 0x4 = 0 then
+                    umSyncEntry (updpt + j * 8) (ptrRead64 (kpdpt + j * 8))
                 j <- j + 1
 
 let umCreateUserPml4 () =
@@ -1151,7 +1247,12 @@ let usermodeInit () =
         umLog "[UM] pml4="; putx32 umUserPml4; nl ()
 
         // User stack: one page at a fixed high VA (separate from any ELF segment).
-        let userStackVa = umUserVaBase + (1 <<< 30)   // 0x80_0000_0000 + 1 GiB
+        // Top of the user window (PDPT entry 0, GiB 0). It used to sit at
+        // +1 GiB = PDPT entry 1, which umSyncKernelHigh fills with the
+        // kernel's (supervisor) mapping, so umMapUserVa walked into kernel
+        // tables and the stack was never user-writable: the old ring-3 demo
+        // never touched its stack, the first push faulted.
+        let userStackVa = umUserVaBase + (1 <<< 30) - 0x100000   // 0x80_3FF0_0000
         umUserStackVa <- userStackVa
         umMapUserVa umUserPml4 userStackVa umUserStackPage 0x7
         umLog "[UM] stack mapped\n"
@@ -1229,9 +1330,13 @@ let usermodeLoadGdt () =
 
 // Program the SYSCALL MSRs.
 let usermodeInitSyscall () =
-    // STAR: bits[47:32]=0x08 (SYSCALL CS/SS base), bits[63:48]=0x10 (SYSRET base)
-    // value = (0x10 << 48) | (0x08 << 32)
-    let star = (0x10 <<< 48) ||| (0x08 <<< 32)
+    // STAR: bits[47:32]=0x08 (SYSCALL CS/SS base), bits[63:48]=0x13 (SYSRET
+    // base, RPL 3 included). SYSRET loads SS = STAR[63:48]+8; Intel ORs in
+    // RPL 3, AMD does not: with 0x10 ring 3 ran with SS=0x18 (RPL 0) after
+    // its first SYSRET, a timer preempt saved that, and the next dispatch
+    // iretq took #GP(0x18) on AMD under KVM (track H). Linux does the same
+    // (__USER32_CS = 0x23).
+    let star = (0x13 <<< 48) ||| (0x08 <<< 32)
     cpuWriteMsr IA32_STAR star
     cpuWriteMsr IA32_LSTAR (umAddr umOff_SyscallStub)
     // FMASK: clear IF and trap flag on entry
@@ -1490,7 +1595,31 @@ let umSetupIsolatedProc () =
 // Dispatch the isolated proc: processSwitch from the dispatcher into the
 // trampoline (Ring3ProcSave's stack RETs to it). Returns when the proc
 // yields (umYield processSwitches back via DispatchSave).
+let mutable umTrampClobbers = 0
+
+// The trampoline's RET slot must still hold the trampoline address
+let umTrampSlotCheck () =
+    let slot = umTrampStackPage + 4096 - 24
+    let v = ptrRead64 slot
+    if v <> umAddr umOff_TrampStub then
+        umTrampClobbers <- umTrampClobbers + 1
+        putS "[UM] tramp RET slot clobbered n="
+        putd umTrampClobbers
+        putS " value="
+        putx v
+        nl ()
+        kernelPanic "ring-3 trampoline RET slot clobbered (interrupt during dispatch)"
+
 let umDispatchIsolatedProc () =
+    umTrampSlotCheck ()
+    // Interrupts off from here to the trampoline's iretq: processSwitch RETs
+    // off the tramp stack (RSP = trampTop + 8), so an interrupt taken before
+    // the trampoline's own cli pushed its frame over the RET slot (SS = 0
+    // lands there). The next dispatch then RET to 0 and ran through zeroed
+    // low memory to a #UD at 0xE0000 (track I's soak; reproduced with
+    // opt/fsc/irqstorm). The iretq sets IF again from Ring3State; the host
+    // re-enables it after a yield or preempt.
+    cpuCli ()
     processSwitch (umAddr umOff_DispatchSave) (umAddr umOff_Ring3ProcSave) (ctxSelfAddr ())
 
 // Minimal scheduler loop: dispatch the isolated proc, regain control on
@@ -1511,7 +1640,7 @@ let usermodeRunIsolated () =
     umLog "[UM] isolated proc set up, entering dispatch loop\n"
     // Arm the LAPIC one-shot timer for preemption (ISR still just OUTs 'T'
     // until the timer-preempt save path is wired).
-    lapicOneShot umTimerQuantum
+    lapicOneShot (umQuantumCount ())
     umMiniSched ()
     // unreachable
 
@@ -1523,7 +1652,10 @@ let usermodeRunIsolated () =
 
 let umStopTimer () = ptrWrite32 lapicInitCount 0
 
-let umHostReport (before: int) =
+// The ring-3 proc's output is mid-line (umOff_MidLine): the host stays quiet
+// then, so its own lines don't split the proc's (os-kvm matches the hello
+// line; KVM preempts in the middle of it).
+let umHostReport1 (before: int) =
     let after = ptrRead64 (umAddr umOff_PreemptCount)
     if after = before then
         putS "[SCHED] isolated proc yielded\n"
@@ -1533,6 +1665,13 @@ let umHostReport (before: int) =
             putd after
             nl ()
 
+let umHostReport0 (before: int) =
+    if ptrRead64 (umAddr umOff_MidLine) = 0 then umHostReport1 before
+
+// quiet when the proc went to sleep (sleep syscall)
+let umHostReport (before: int) =
+    if umSleepUntil = 0 then umHostReport0 before
+
 let mutable umHostTurns = 0
 
 let umHostDispatchOnce () =
@@ -1541,19 +1680,36 @@ let umHostDispatchOnce () =
     ptrWrite64 (umAddr umOff_KernelR14) (ctxSelfAddr ())
     ptrWrite64 (umAddr umOff_DispatchClosure) (objAddr umDispatchClosure)
     ptrWrite64 (umAddr umOff_TimerClosure) (objAddr umTimerClosure)
-    lapicOneShot umTimerQuantum
-    umDispatchIsolatedProc ()
+    let q = umQuantumCount ()
+    if q > 0 then
+        schedRing3Cpu <- getLapicId ()
+        isrWakeSetRing3Cpu schedRing3Cpu
+        lapicOneShot q
+        umDispatchIsolatedProc ()
+        isrWakeSetRing3Cpu -1
+        schedRing3Cpu <- -1
+        umHostReport before
+        // the canary scan reads most of the 128 KiB kernel stack: not on
+        // every turn (it made each host turn ~1 ms under TCG)
+        if (umHostTurns &&& 15) = 0 then umKStackCheck ()
     // Back via yield (SYSCALL cleared IF) or timer preempt (interrupt gate
     // cleared IF): native procs run with interrupts on.
     cpuSti ()
     umStopTimer ()
-    umHostReport before
-    umKStackCheck ()
     umHostTurns <- umHostTurns + 1
     if (umHostTurns &&& 63) = 1 then bootStackCheck ()
 
+// The isolated proc asked to sleep: block this host proc until then
+let umHostSleep () =
+    // sync can return early (a stale timer entry): sleep until really due
+    while umSleepUntil > cpuRdtsc () do
+        let _ = sync Never (umSleepUntil - cpuRdtsc ())
+        ()
+    umSleepUntil <- 0
+
 let rec umHostLoop () =
     if onBsp () = 1 then
+        umHostSleep ()
         umSyncKernelHigh umUserPml4
         umHostDispatchOnce ()
     yield_ ()
@@ -1578,3 +1734,73 @@ let usermodeTest () =
     usermodeInitSyscall ()
     cpuSti ()
     usermodeRunIsolated ()
+
+// ----------------------------------------------------------------------------
+// Wakeup latency under ring-3 load. The ring-3 demo busy-loops (no PAUSE)
+// until shared[120] is set; meanwhile a native proc sleeps 200 us at a time
+// and measures how late it wakes. With one CPU this used to take a whole
+// isolated-proc quantum (~170 ms); now the quantum is cut at the next timer
+// deadline and wakeups preempt ring 3. Report-only (see umLatTest).
+// ----------------------------------------------------------------------------
+let umLatIters = 20
+
+let umLatOnce (sleepTsc: int) =
+    let t0 = cpuRdtsc ()
+    let _ = sync Never sleepTsc
+    let late = cpuRdtsc () - t0 - sleepTsc
+    if late > 0 then late else 0
+
+let umLatSamples : int[] = Array.zeroCreate 64
+
+// sort the first n samples (insertion sort; n is small)
+let rec umLatInsert (j: int) =
+    if j > 0 && umLatSamples.[j - 1] > umLatSamples.[j] then
+        let t = umLatSamples.[j]
+        umLatSamples.[j] <- umLatSamples.[j - 1]
+        umLatSamples.[j - 1] <- t
+        umLatInsert (j - 1)
+
+let rec umLatSort (i: int) (n: int) =
+    if i < n then
+        umLatInsert i
+        umLatSort (i + 1) n
+
+// Report-only (timing under TCG on a loaded host is not a boot assertion):
+// prints median / p90 / worst wake lateness and PASS or WARN against the
+// target (median < 1 ms, p90 < 5 ms). scripts/test_os_ring3_latency.sh
+// asserts it.
+let umLatTest () =
+    while umHostTurns < 4 do
+        let _ = sync Never (tscPerUs * 1000)
+        ()
+    let sleepTsc = 200 * tscPerUs
+    // warm-up wake, not counted
+    let _ = umLatOnce sleepTsc
+    let mutable i = 0
+    while i < umLatIters do
+        umLatSamples.[i] <- umLatOnce sleepTsc
+        i <- i + 1
+    // irqstorm: keep ring 3 busy (preempted every quantum) for the stress
+    if stormOn = 0 then ptrWrite8 (umIpcSharedPhys + 120) 1
+    umLatSort 1 umLatIters
+    let med = umLatSamples.[umLatIters / 2] / tscPerUs
+    let p90 = umLatSamples.[(umLatIters * 9) / 10] / tscPerUs
+    let worst = umLatSamples.[umLatIters - 1] / tscPerUs
+    putS "[LAT] wake under ring-3 load: cpu="
+    putd (getLapicId ())
+    putS " cpus="
+    putd smpCpusOnline
+    putS " n="
+    putd umLatIters
+    putS " median-us="
+    putd med
+    putS " p90-us="
+    putd p90
+    putS " worst-us="
+    putd worst
+    if med < 1000 && p90 < 5000 then putS " PASS\n" else putS " WARN\n"
+
+let umLatStart () =
+    if umIpcSharedPhys <> 0 && tscPerUs > 0 then
+        let _ = spawn (fun () -> umLatTest ())
+        ()

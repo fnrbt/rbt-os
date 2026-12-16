@@ -67,7 +67,7 @@ fgpu_qemu_args() {
         python3 -I -c 'import json, sys; print(json.dumps({"driver": "fsc-intel-gpu", "id": sys.argv[4], "model": sys.argv[1],
             "args": sys.argv[2], "romfile": "", "addr": sys.argv[3]}))' "$GPU_MODEL_SO" "$(fgpu_model_args)" "$DEV_ADDR" "$FGPU_DEVID"
     fi
-    if [[ "${FGPU_CTL:-none}" = qmp ]]; then echo -qmp; echo "unix:$DEV_DIR/qmp.sock,server=on,wait=off"; fi
+    if [[ "${FGPU_CTL:-none}" = qmp ]]; then echo -qmp; echo "unix:${DEV_SOCK_DIR:-$DEV_DIR}/qmp.sock,server=on,wait=off"; fi
 }
 
 fgpu_available() {
@@ -80,10 +80,10 @@ fgpu_available() {
 fgpu_ctl_watch() {
     [[ "${FGPU_CTL:-none}" = none ]] && return 0
     : >"$DEV_DIR/gpu.ctl"
-    rm -f "$DEV_DIR/qmp.sock"
+    rm -f "${DEV_SOCK_DIR:-$DEV_DIR}/qmp.sock"
     local send
     if [[ "${FGPU_CTL:-none}" = qmp ]]; then
-        send="python3 -I $ROOT/fakegpu/harness/fgpu_qmp_ctl.py $DEV_DIR/qmp.sock $FGPU_DEVID"
+        send="python3 -I $ROOT/fakegpu/harness/fgpu_qmp_ctl.py ${DEV_SOCK_DIR:-$DEV_DIR}/qmp.sock $FGPU_DEVID"
     else
         send=""
     fi

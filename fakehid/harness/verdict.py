@@ -59,7 +59,7 @@ def parse_frames(model_log):
             script.append(dict(n=int(m.group(1)), t=float(m.group(2)), g=m.group(3),
                                c=parse_contacts(m.group(4)), btn=int(m.group(5))))
             continue
-        m = re.search(r"frame n=(\d+) t_ns=(\d+) gesture=(\S+) mode=ptp contacts=(\S*) btn=(\d)", line)
+        m = re.search(r"frame n=(\d+) t_ns=(\d+) gesture=(\S+) mode=(?:ptp|abs) contacts=(\S*) btn=(\d)", line)
         if m:
             sent.append(dict(n=int(m.group(1)), t=int(m.group(2)) / 1e9, g=m.group(3),
                              c=parse_contacts(m.group(4)), btn=int(m.group(5))))

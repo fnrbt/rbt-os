@@ -1,12 +1,29 @@
 # OS kernel source list, in compile order: the single source of truth.
 # Read by scripts/os_files.sh (bash consumers) and tools/build/b (efi_files).
 # One path per line, relative to the repo root; '#' starts a comment.
+os/rc_attrs.fs
+# OS layer v1 (track RC; docs/handoff/RBT/OS_TRACKS.txt): units, Raw (not AutoOpen; layer files only), typed addresses
+os/units.fs
+os/raw.fs
 # Typed addresses and handles (track RC, R0-addr): first, used by every file
 os/addr.fs
+os/time.fs
+os/hw.fs
+# Bulk memory, byte order, checksums (OS layer v1 mem.fs; track RB5): after addr.fs
+os/mem.fs
 os/base.fs
+# Runtime layer, strings (RB7/RB8, layer v1): the only reader of string storage. Moves ahead of
+# base.fs with the base.fs port (its putS uses it).
+os/rt_str.fs
+# Runtime layer, boot facts (RB7/RB8, layer v1): memory map + boot info, before pci/page
+os/rt_boot.fs
 os/pci.fs
 os/ioapic.fs
 os/page.fs
+# OS layer v1 (track RC): BARs, MSI-X, DMA memory (needs the page tables)
+os/dev.fs
+# Runtime layer (RB7/RB8 fsc, RB3 rbt; layer v1): the only runtime-aware file
+os/rt.fs
 os/virtio.fs
 os/scsi.fs
 os/ipc.fs
@@ -17,6 +34,14 @@ os/addr_k.fs
 os/gpu_bo.fs
 os/crypto.fs
 os/acpi_client.fs
+os/acpi_plat_os.fs
+os/acpi_obj.fs
+os/acpi_field.fs
+os/acpi_aml.fs
+os/acpi_res.fs
+os/acpi_init.fs
+os/acpi_dump.fs
+os/acpi_svc.fs
 os/input.fs
 os/gpu_drv.fs
 fakegpu/regs/intel_regs.fs
@@ -51,7 +76,10 @@ os/acpi_scan.fs
 os/lpss_i2c.fs
 os/pch_gpio.fs
 os/i2c_hid.fs
+os/elan_i2c.fs
+os/touchpad.fs
 os/ec.fs
+os/acpi_buttons.fs
 os/xhci.fs
 os/blk.fs
 os/fat32.fs

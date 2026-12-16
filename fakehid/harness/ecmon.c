@@ -105,7 +105,8 @@ static void open_inputs(void)
         ioctl(fd, EVIOCGNAME(sizeof name - 1), name);
         ioctl(fd, EVIOCGPHYS(sizeof phys - 1), phys);
         if (!strcmp(name, "Lid Switch") || !strcmp(name, "Power Button") ||
-            !strcmp(name, "Sleep Button") || !strcmp(name, "Video Bus")) {
+            !strcmp(name, "Sleep Button") || !strcmp(name, "Video Bus") ||
+            !strcmp(name, "Intel HID events")) {
             evs[nevs].fd = fd;
             strcpy(evs[nevs].name, name);
             strcpy(evs[nevs].phys, phys);

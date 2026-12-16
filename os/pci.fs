@@ -576,13 +576,12 @@ let fwcfgPresent () =
 
 // Reads one 56-byte directory name and compares it with str
 let fwcfgNameIs (str: string) =
-    let s = objAddr str
-    let len = (ptrRead64 s >>> 16) &&& 0xFFFF
+    let len = int (strByteLen str)
     let mutable same = 1
     let mutable i = 0
     while i < 56 do
         let c = fwcfgByte ()
-        let want = if i < len then ptrRead8 (s + 16 + i) else 0
+        let want = if i < len then strByteAt str i else 0
         if c <> want then same <- 0
         i <- i + 1
     same

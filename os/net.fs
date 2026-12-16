@@ -12,33 +12,12 @@ let msixIsrSetup (rxFlagAddr: int) =
     else
     let stub49 = isrStubPage + 64
     let eoiAddr = (0xFEE <<< 20) + 0xB0
-    let fa0 = rxFlagAddr &&& 0xFF
-    let fa1 = (rxFlagAddr >>> 8) &&& 0xFF
-    let fa2 = (rxFlagAddr >>> 16) &&& 0xFF
-    let fa3 = (rxFlagAddr >>> 24) &&& 0xFF
     let ea0 = eoiAddr &&& 0xFF
     let ea1 = (eoiAddr >>> 8) &&& 0xFF
     let ea2 = (eoiAddr >>> 16) &&& 0xFF
     let ea3 = (eoiAddr >>> 24) &&& 0xFF
-    let rxBytes = [| 0x50; 0x51;
-                     0xB9; fa0; fa1; fa2; fa3;
-                     0xC7; 0x01; 0x01; 0x00; 0x00; 0x00;
-                     0x8B; 0x41; 0x04;
-                     0x85; 0xC0;
-                     0x74; 0x13;
-                     // waiter: SLEEPING(3) -> READY(1) only (a proc woken by
-                     // another event may be running): lock cmpxchg [state], edx
-                     0x48; 0x89; 0xC1; 0xB8; 0x03; 0x00; 0x00; 0x00;
-                     0x52; 0xBA; 0x01; 0x00; 0x00; 0x00; 0xF0; 0x0F; 0xB1; 0x11; 0x5A;
-                     0xB9; ea0; ea1; ea2; ea3;
-                     0x31; 0xC0;
-                     0x89; 0x01;
-                     0x59; 0x58;
-                     0x48; 0xCF |]
-    let mutable i = 0
-    while i < Array.length rxBytes do
-        ptrWrite8 (stub49 + i) rxBytes.[i]
-        i <- i + 1
+    // flag + wake + EOI: the shared ISR wake path (proc.fs isrWake)
+    let _ = isrEmitWakeStub stub49 rxFlagAddr
     idtSetEntry 49 stub49
 
     let stub50 = isrStubPage + 128
