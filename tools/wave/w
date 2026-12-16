@@ -5,7 +5,7 @@ culprits, and lands the passing sets atomically.  See tools/wave/README.md.
 
     w checkout <overlay> [PATH...]          start an overlay at the current baseline
 -> [--prefix REL] [--patch F] [--desc D] [--test CMD]...|-> [--prefix REL] [--patch F] [--desc D] [--test CMD]...
-             [--after TRACK[,TRACK]] [--urgent] [--force] [--next]  (re)submit the track's set;
+             [--after TRACK[,TRACK]] [--urgent] [--force] [--next] [--untested]  (re)submit the track's set;
                                              --next: a follow-up set queued as TRACK.N --after the previous
     w withdraw <track>                       drop the track's pending set
     w run [--tier quick|full] [--no-land] [--batch N | --sets T,T..]   run a wave now (one at a time);
@@ -31,6 +31,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -364,6 +365,41 @@ def unified(rel, a_sha, b_sha):
                                         f"a/{rel}", f"b/{rel}" if b_sha else "/dev/null"))
 
 
+SELFTEST_OK = STATE / "selftest-pass"
+SELFTEST_TTL = float(os.environ.get("W_SELFTEST_TTL_H") or 24) * 3600
+
+
+def edit_key(changes):
+    """The set's own edits (added/removed lines per file, exec bits), not their
+    context: stable when unrelated parts of the touched files move on master."""
+    h = hashlib.sha256()
+    for rel, a, b, x in sorted(changes, key=lambda c: c[0]):
+        h.update(f"F {rel} {x} {'del' if not b else ''}\n".encode())
+        d = [l for l in unified(rel, a, b).splitlines()
+             if l[:1] in "+-" and not l.startswith(("+++", "---"))]
+        for l in sorted(d):
+            h.update(l.encode(errors="replace") + b"\n")
+    return h.hexdigest()
+
+
+def set_key(meta, chain):
+    """selftest identity: own edits + claims + the --after chain's edits."""
+    h = hashlib.sha256(edit_key(meta["changes"]).encode())
+    h.update(json.dumps([meta.get("tests") or [], sorted(meta.get("xfail") or [])]).encode())
+    for c in chain:
+        h.update(f"|{c['track']}:{edit_key(c['changes'])}".encode())
+    return h.hexdigest()[:32]
+
+
+def selftest_pass(key):
+    f = SELFTEST_OK / f"{key}.json"
+    try:
+        r = json.loads(f.read_text())
+    except (OSError, ValueError):
+        return None
+    return r if time.time() - r.get("t", 0) < SELFTEST_TTL else None
+
+
 def patch_paths(pf):
     out = []
     for line in Path(pf).read_text(errors="replace").splitlines():
@@ -530,7 +566,7 @@ def cmd_submit(args, enqueue=True):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", track):
         sys.exit("track: letters, digits, _ . - only")
     desc, tests, patches, prefix, force, urgent, after, it = "", [], [], "", False, False, [], iter(args[2:])
-    xfail, xreason, nxt, replace = [], "", False, False
+    xfail, xreason, nxt, replace, untested = [], "", False, False, False
     for a in it:
         if a == "--desc":
             desc = next(it)
@@ -555,6 +591,8 @@ def cmd_submit(args, enqueue=True):
             nxt = True
         elif a == "--replace":
             replace = True
+        elif a == "--untested":   # no PASSing `w selftest` of these claims: flagged, lands last
+            untested = True
         else:
             sys.exit(f"submit: unknown arg {a}")
     if nxt:     # a follow-up set while the track's set is still queued: pseudo-track TRACK.N, --after the last one
@@ -666,6 +704,23 @@ def cmd_submit(args, enqueue=True):
     meta = dict(track=track, id=sid, desc=desc, tests=tests, base=bid, overlay=args[1] if args[1] == "-" else str(Path(args[1]).resolve()),
                 submitted=time.strftime("%F %T"), submitted_ns=time.time_ns(), changes=changes,
                 urgent=urgent, after=after, xfail=xfail, xfail_reason=xreason, selftest=not enqueue)
+    meta["selftest_key"] = set_key(meta, dep_sets)
+    if enqueue and tests:
+        ok = selftest_pass(meta["selftest_key"])
+        if ok:
+            meta["selftested"] = ok
+        elif untested:
+            meta["untested"] = True
+            print("WARN: --untested: no PASSing `w selftest` of this set; it is flagged UNTESTED and lands last",
+                  file=sys.stderr)
+        else:
+            shutil.rmtree(d, ignore_errors=True)
+            if (STATE / "staging") in ov.parents:
+                shutil.rmtree(ov, ignore_errors=True)
+            sys.exit(f"submit: REFUSED: no PASSing `w selftest` of this set (same edits, same claims, same "
+                     f"--after chain) in the last {SELFTEST_TTL / 3600:.0f} h.\n"
+                     f"  run:  w selftest {' '.join(shlex.quote(a) for a in args)}\n"
+                     f"  then submit with the same arguments.  (Override: --untested -- flagged in w status, lands last.)")
     (d / "meta.json").write_text(json.dumps(meta, indent=1))
     (d / "changes.diff").write_text("".join(unified(r, a, b) for r, a, b, x in changes))
     for p in d.rglob("*"):
@@ -789,7 +844,7 @@ def pending():
     except OSError:
         rank = {}
     # user priority 12-16: the rbt switch's tracks (RC, RB*, K*) go first, then order.txt
-    return sorted(out, key=lambda m: (0 if RBT_TRACK_RE.fullmatch(m["track"]) else 1,
+    return sorted(out, key=lambda m: (1 if m.get("untested") else 0, 0 if RBT_TRACK_RE.fullmatch(m["track"]) else 1,
                                       rank.get(m["track"], len(rank)), m.get("submitted_ns") or 0))
 
 
@@ -2612,7 +2667,8 @@ def cmd_status(args):
     subs = pending()
     print(f"queue ({len(subs)}):")
     for s in subs:
-        print(f"  {s['track']:14} {s['id']}  {len(s['changes'])} file(s)  base {s['base']}  tests {len(s['tests'])}  {s['desc']}")
+        print(f"  {s['track']:14} {s['id']}  {len(s['changes'])} file(s)  base {s['base']}  tests {len(s['tests'])}  "
+              f"{'UNTESTED (no selftest PASS; lands last)  ' if s.get('untested') else ''}{s['desc']}")
     pf = STATE / "preflight.txt"
     if pf.exists():
         print(pf.read_text().rstrip())
@@ -2899,6 +2955,17 @@ def cmd_selftest(args):
         bar = "!" * 78
         print(f"{bar}\n!! {bf.read_text().splitlines()[0]}\n{bar}")
         bad += 1
+    xf = set(meta.get("xfail") or [])
+    hard_bad = bool(bf.exists()) or any(not ok_ for k, (ok_, _) in res.items() if int(k.split(":")[2]) not in xf)
+    if not hard_bad and len(res) == len(meta["tests"]):
+        SELFTEST_OK.mkdir(parents=True, exist_ok=True)
+        key = meta.get("selftest_key") or set_key(meta, dep_chain(meta["track"], meta.get("after")))
+        (SELFTEST_OK / f"{key}.json").write_text(json.dumps(dict(
+            t=time.time(), when=time.strftime("%F %T"), track=meta["track"], wave=W.id, base=S_id,
+            tests=meta["tests"], files=[c[0] for c in meta["changes"]],
+            logs={k: str(lg) for k, (_, lg) in res.items()})))
+        print(f"selftest PASS recorded ({key}): `w submit` with the same edits, claims and --after chain "
+              f"is accepted for {SELFTEST_TTL / 3600:.0f} h")
     for k, (ok_, lg) in sorted(res.items()):
         print(f"{'PASS' if ok_ else 'FAIL'}  {k}  {meta['tests'][int(k.split(':')[2])][:100]}  log {lg}"
               + ("" if ok_ else f"  (work dirs kept {KEEP_FAILED_H} h: {W.dir / 'selftest' / 'tree' / '.cache'})"))
