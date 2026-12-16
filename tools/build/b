@@ -2929,6 +2929,8 @@ def remote_run(host, P, shadow, pins, env, cmd, cwd):
         rssh(host, f"mkdir -p {rb}/cache {run}/root {run}/ext {run}/pin {run}/tmp && chmod 700 {rb}")
         have = remote_cache_has(host, rb)
         mapping = {}
+        if "qemu" in pins:      # the EFI-BOOT wrapper dir is local-only: the plain pin link, mapped to the bundle
+            overlay(shadow, OVERLAY["qemu"], Path(pins["qemu"][1]).parent.parent)
         # pinned artifacts -> cache/pins/<comp>/<key> (qemu: relocatable bundle)
         so_files = [p for c, (k, p, m) in pins.items() if str(p).endswith(".so")]
         for c, (k, p, m) in pins.items():
