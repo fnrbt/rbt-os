@@ -2010,7 +2010,7 @@ def run_wave(tier="full", land=True, batch=None, only=None):
             new_id = land_into_tree(W, S_id, S, land_sets, tmpd, rep, remerge=True)
             # the gate ran on exactly the new baseline when everything in it landed unchanged:
             # its failing items are known failures of the new baseline
-            if new_id and [x["id"] for x in land_sets] == [x["id"] for x in ok] and manifest_id(cand) == new_id:
+            if new_id and [x["id"] for x in land_sets] == [x["id"] for x in ok] and same_but_infra(cand, new_id):
                 if fails:
                     kf = {f: fail_signature(res[f][1]) for f in fails if not f.startswith("claim:")}
                     record_known_fails(new_id, kf)
@@ -2264,6 +2264,24 @@ def cmd_known(args):
             f"expires {time.strftime('%m-%d %H:%M', time.localtime(t + KNOWN_TTL_H * 3600))}" if t else "no date"
         print(f"  {it:24} owner {m.get('owner', known_owner(it)):8} since "
               f"{time.strftime('%m-%d %H:%M', time.localtime(m['since'])) if m.get('since') else '?':12} {exp}")
+
+
+INFRA_PREFIXES = ("tools/wave/", "tools/build/", "docs/")
+
+
+def same_but_infra(cand, new_id):
+    """The new baseline is the gated candidate, up to infrastructure commits that
+    landed on master during the wave (12-16: R's tools/ commits made every landing
+    lose the known-failure carry-over, so the next wave re-bisected 5 pre-existing
+    failures, ~10 min each wave)."""
+    if manifest_id(cand) == new_id:
+        return True
+    try:
+        B = load_baseline(new_id)
+    except Exception:
+        return False
+    diff = [r for r in set(cand) | set(B) if cand.get(r) != B.get(r)]
+    return bool(diff) and all(r.startswith(INFRA_PREFIXES) for r in diff)
 
 
 def record_known_fails(bid, items):
