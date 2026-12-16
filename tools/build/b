@@ -18,6 +18,9 @@
     tools/build/b slim DIR [--pass|--fail|--auto] [--dry-run]   run-dir retention
     tools/build/b gpu-pin [--snapshot]           "HEAD FINGERPRINT [DIR]" of ../gpu (same definition as scripts/gpu_pin.sh)
     tools/build/b lease DIR... -- CMD           run CMD; cleaners (prune/trim/gc) leave DIR alone meanwhile
+    tools/build/b selftest [--quick]           real fsc (dotnet) + qemu (build.sh/make) builds through THIS file
+                                              under a fresh B_SALT; run on a candidate before installing:
+                                              B_ROOT=<repo> python3 -I CANDIDATE selftest
     tools/build/b prune [--older-than HOURS] [--trim] [--dry-run]   slim old PASS runs in fake*/runs;
                                               --trim: also drop bulk (images, dumps, traces, non-golden PNGs) of ANY old run
 
@@ -390,6 +393,32 @@ def recipe_igt(ctx, stage, logf):
         raise BuildError("igt: build.sh produced no out/MANIFEST.txt")
 
 
+def media_inputs(ctx):
+    if not (ROOT / "fakegpu/media/build.sh").exists():
+        raise BuildError("no fakegpu/media/build.sh")
+    return [f for f in walk("fakegpu/media", skip=("fakegpu/media/work", "fakegpu/media/out"))]
+
+
+def recipe_media(ctx, stage, logf):
+    """G7's fakegpu/media/build.sh WORK OUT: iHD + libva from pinned debs and a
+    pinned ffmpeg tarball; persistent work tree (downloads, sysroot, ffmpeg
+    build) in STORE/work/media, locked; the guest-root overlay into out/."""
+    W = STORE / "work/media"
+    W.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(W).free < 2 << 30:
+        raise BuildTransient("media: under 2 GiB free on the disk; not building")
+    wfd = lock(STORE / "locks/work-media.lock", "media work tree")
+    try:
+        env = build_env(stage)
+        env["JOBS"] = str(JOBS)
+        run_logged(["bash", stage / "src/fakegpu/media/build.sh", W, stage / "out"], logf,
+                   cwd=stage / "src", env=env)
+    finally:
+        unlock(wfd)
+    if not (stage / "out/MEDIA_PINS.txt").exists() or not (stage / "out/usr/bin/ffmpeg").exists():
+        raise BuildError("media: build.sh produced no out/MEDIA_PINS.txt + out/usr/bin/ffmpeg")
+
+
 COMPONENTS = {
     # name: inputs(ctx) -> [rel], extra(ctx) -> str, artifact (relative to build dir)
     "fsc": dict(inputs=fsc_inputs, extra=lambda c: dotnet_tc() + " cfg=Release", art="out/fsc"),
@@ -404,8 +433,10 @@ COMPONENTS = {
     "efi": dict(inputs=efi_files, extra=efi_extra, art="BOOTX64.EFI"),
     "igt": dict(inputs=igt_inputs, extra=lambda c: f"gcc={tool_version('gcc --version')} "
                 f"arch={tool_version('dpkg --print-architecture')}", art="out/MANIFEST.txt"),
+    "media": dict(inputs=media_inputs, extra=lambda c: f"gcc={tool_version('gcc --version')} "
+                  f"arch={tool_version('dpkg --print-architecture')}", art="out/MEDIA_PINS.txt"),
 }
-ALL = ["fsc", "so", "coretests", "regscheck", "qemu", "efi"]   # + igt, native:<dir> (on demand)
+ALL = ["fsc", "so", "coretests", "regscheck", "qemu", "efi"]   # + igt, media, native:<dir> (on demand)
 
 
 # ------------------------------------------------------------------ locking
@@ -1347,7 +1378,7 @@ def recipe_qemu(ctx, stage, logf):
         raise BuildError("fsc-intel-gpu missing from -device help")
 
 
-RECIPES = dict(igt=recipe_igt, fsc=recipe_fsc, so=recipe_so, coretests=recipe_coretests, regscheck=recipe_regscheck,
+RECIPES = dict(igt=recipe_igt, media=recipe_media, fsc=recipe_fsc, so=recipe_so, coretests=recipe_coretests, regscheck=recipe_regscheck,
                qemu=recipe_qemu, efi=recipe_efi)
 
 
@@ -1669,20 +1700,26 @@ def overlay(shadow, rel, target):
 IGT_WORD = re.compile(r"(?<![\w-])igt(?![\w-])")
 
 
-def igt_used(argv, shadow):
-    """The run uses the igt device: named in the args or DEVICES, or the
-    (snapshotted) command script lists it (check_all's MULTI_* sets)."""
-    if not (ROOT / "fakegpu/igt/build.sh").exists():
+def dev_used(dev, argv, shadow):
+    """The run uses the multi device DEV (igt, media): named in the args or
+    DEVICES, or the (snapshotted) command script lists it (check_all's MULTI_*
+    sets, multi.sh lines)."""
+    if not (ROOT / f"fakegpu/{dev}/build.sh").exists():
         return False
-    if IGT_WORD.search(" ".join(argv[1:]) + " " + os.environ.get("DEVICES", "")):
+    word = re.compile(r"(?<![\w-])" + dev + r"(?![\w-])")
+    if word.search(" ".join(argv[1:]) + " " + os.environ.get("DEVICES", "")):
         return True
     try:
         rel = Path(os.path.abspath(argv[0])).relative_to(ROOT)
         text = (shadow / rel).read_text(errors="replace")
     except (ValueError, OSError):
         return False
-    return bool(re.search(r"MULTI\w*=.*" + IGT_WORD.pattern, text) or IGT_WORD.search(" ".join(
+    return bool(re.search(r"MULTI\w*=.*" + word.pattern, text) or word.search(" ".join(
         l for l in text.splitlines() if "multi" in l and not l.lstrip().startswith("#"))))
+
+
+def igt_used(argv, shadow):
+    return dev_used("igt", argv, shadow)
 
 
 FALLBACKS = []   # pin fallbacks of this b run (recorded in pins.txt / FALLBACK.txt)
@@ -1791,6 +1828,9 @@ def cmd_run(argv):
         want = [w for w in want if w != "nonative"]
         if "igt" not in want and igt_used(argv, shadow):
             want.append("igt")
+        if "media" not in want and dev_used("media", argv, shadow) and not (
+                os.environ.get("MEDIA_ROOT") and os.environ.get("B_STRICT") != "1"):
+            want.append("media")        # the caller's own MEDIA_ROOT wins, except in a gate
         # The caller's explicit choices win and are left unpinned.  (check_all
         # reads FSC only with BUILD_FSC=0.)
         if os.environ.get("FSC") and (not is_check or os.environ.get("BUILD_FSC") == "0"):
@@ -1801,7 +1841,7 @@ def cmd_run(argv):
         # A tree other than the one b lives in (a track's own checkout): pin
         # builds of *its* sources, not whatever binaries happen to sit in it.
         dflt = "published" if ROOT == HERE.parent.parent.resolve() else "source"
-        modes = dict(igt="source", fsc=fsc_mode, so=os.environ.get("B_SO", dflt),
+        modes = dict(igt="source", media="source", fsc=fsc_mode, so=os.environ.get("B_SO", dflt),
                      qemu=os.environ.get("B_QEMU", dflt),
                      coretests="source", regscheck="source", efi="source")
         for c in want:
@@ -1834,6 +1874,9 @@ def cmd_run(argv):
         if "igt" in pins:
             overlay(shadow, "fakegpu/igt/out", Path(pins["igt"][1]).parent)
             env["B_PIN_IGT"] = str(Path(pins["igt"][1]).parent)
+        if "media" in pins:
+            overlay(shadow, "fakegpu/media/out", Path(pins["media"][1]).parent)
+            env["B_PIN_MEDIA"] = env["MEDIA_ROOT"] = str(Path(pins["media"][1]).parent)
         for c in pins:
             if is_native(c):  # every place a consumer may look for it
                 for rel in native_legacy_candidates(c):
@@ -2479,7 +2522,7 @@ def remote_run(host, P, shadow, pins, env, cmd, cwd):
                         overl.append((rel, t))
                         skip.append("/" + rel)
         exf = P / "remote-exclude.txt"
-        exf.write_text("\n".join(["/.cache", "/.git", "/bin", "/obj", "runs/", "/fakegpu/qemu", "/fakegpu/igt",
+        exf.write_text("\n".join(["/.cache", "/.git", "/bin", "/obj", "runs/", "/fakegpu/qemu", "/fakegpu/igt", "/fakegpu/media/work", "/fakegpu/media/out",
                                   "bin/Debug/", "bin/Release/", "obj/", "*.img", "*.qcow2", "/.wave/tmp"] + skip) + "\n")
         rsync(["-a", "-L", "--max-size", REMOTE_MAXFILE, "--exclude-from", str(exf), f"{shadow}/", f"{host}:{rr}/"])
         rsync(["-a", f"{P}/", f"{host}:{run}/pin/", "--exclude", "root", "--exclude", "remote-*"])
@@ -3421,6 +3464,48 @@ def jobs_gc(days=2.0):
             pass
 
 
+def cmd_selftest(args):
+    """Build fsc (the dotnet() helper) and qemu (build.sh -> make -jJOBS) for real
+    through this very file, under a fresh B_SALT so nothing comes from the cache,
+    via the normal detached `b path` route.  Catches module-level breakage (e.g. a
+    name like JOBS rebound) that only shows when a recipe actually runs."""
+    me = os.path.realpath(__file__)
+    fails = []
+    for name, want in (("JOBS", int), ("NPROC", int), ("STORE", Path), ("ROOT", Path)):
+        if not isinstance(globals().get(name), want):
+            fails.append(f"module global {name} is {type(globals().get(name)).__name__}, want {want.__name__}")
+    salt = f"selftest-{os.getpid()}-{int(time.time())}"
+    env = dict(os.environ, B_ROOT=str(ROOT), B_STORE=str(STORE), B_SALT=salt, B_DETACH="1")
+    for k in ("B_DETACHED", "B_PINNED", "B_PIN_DIR"):
+        env.pop(k, None)
+    comps = [a for a in args if not a.startswith("-")] or (["fsc"] if "--quick" in args else ["fsc", "qemu"])
+    made = []
+    for c in comps:
+        t0 = time.time()
+        r = subprocess.run([sys.executable, "-I", me, "path", c], env=env, capture_output=True, text=True)
+        art = (r.stdout.strip().splitlines() or [""])[-1]
+        built = bool(art) and os.path.exists(art) and f": built in " in r.stderr
+        jflag = re.search(r"-j(\S+)", r.stderr) if c == "qemu" else None
+        if r.returncode != 0 or not built:
+            fails.append(f"{c}: rc {r.returncode}, artifact {art or '-'}; stderr tail:\n    "
+                         + "\n    ".join(r.stderr.strip().splitlines()[-8:]))
+        elif jflag and not jflag.group(1).isdigit():
+            fails.append(f"{c}: built with -j{jflag.group(1)} (not a number)")
+        else:
+            log(f"selftest {c}: built for real in {time.time() - t0:.0f}s ({art})")
+        k = subprocess.run([sys.executable, "-I", me, "key", c], env=dict(env, B_DETACH="0"),
+                           capture_output=True, text=True).stdout.strip()
+        if k:
+            made.append(bdir(c, k))
+    for d in made:                                  # salted builds are throwaway
+        rmtree_force(d)
+    if fails:
+        print("b selftest: FAIL\n  " + "\n  ".join(fails), file=sys.stderr)
+        return 1
+    print(f"b selftest: PASS ({' '.join(comps)})")
+    return 0
+
+
 def main():
     os.umask(0o022)
     if len(sys.argv) > 2 and sys.argv[1] == "_jobwrap":
@@ -3453,6 +3538,8 @@ def main():
             print(compute_key(comps[0], ctx)[0])
         elif cmd == "build":
             return cmd_build(args)
+        elif cmd == "selftest":
+            return cmd_selftest(args)
         elif cmd == "run":
             cmd_run(args)
         elif cmd == "warm":
