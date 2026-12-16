@@ -1796,9 +1796,18 @@ def ensure(comp, ctx):
         try:
             if rhost and comp == "efi" and os.environ.get("B_REMOTE_BUILD") != "force" \
                     and pe_reserve(efi_files(ctx)) >= PE_RESERVE_BIG:
-                log(f"efi {key}: full-tree OS compile (~17 GB): on the pool, the one local slot is for gates")
-                rhold["h"] = remote_acquire(rhost, PE_RESERVE_BIG, f"build {comp} {key}", cpus=2)
-                slot = None
+                gate = build_prio() or os.environ.get("B_STRICT", "0") not in ("", "0")
+                try:
+                    rhold["h"] = remote_acquire(rhost, PE_RESERVE_BIG, f"build {comp} {key}", cpus=2, wait=not gate)
+                except Exception as e:
+                    log(f"efi {key}: pool unavailable ({e})")
+                    rhold["h"] = None
+                if rhold["h"]:
+                    log(f"efi {key}: full-tree OS compile (~17 GB): on the pool")
+                    slot = None
+                else:
+                    log(f"efi {key}: full-tree OS compile: no pool room right now; building here")
+                    slot = acquire_slot(f"{comp} {key}", None)
             elif rhost and os.environ.get("B_REMOTE_BUILD") == "force":     # tests: always remote
                 rhold["h"] = remote_acquire(rhost, PE_RESERVE_BIG if comp == "efi" else REMOTE_BUILD_MEM,
                                              f"build {comp} {key}", cpus=2 if comp == "efi" else 4)
@@ -3057,8 +3066,22 @@ def remote_policy_host():
     return v if v in REMOTE_HOSTS else next(iter(REMOTE_HOSTS))     # auto / force
 
 
+GATE_REMOTE_EFI = os.environ.get("B_GATE_REMOTE_EFI", "1") not in ("", "0")
+
+
 def remote_build_host(comp):
-    return remote_policy_host() if comp in REMOTE_BUILD_COMPS else None
+    """Pool host for a build of comp, or None.  Gates (priority lane / B_STRICT)
+    may send efi there too (B_GATE_REMOTE_EFI, default on): a full-tree OS compile
+    needs ~17 GB, which this host rarely has free with agents running, and the
+    remote EFI is byte-identical (checked 12-16); they fall back to local if the
+    pool has no room right now."""
+    if comp not in REMOTE_BUILD_COMPS:
+        return None
+    h = remote_policy_host()
+    if h is None and comp == "efi" and GATE_REMOTE_EFI and not os.environ.get("B_REMOTE_RUN") \
+            and os.environ.get("B_REMOTE_BUILD", "auto").strip() not in ("", "0", "off", "no"):
+        h = next(iter(REMOTE_HOSTS))
+    return h
 
 
 def remote_build(host, comp, key, ctx, stage, logf):
