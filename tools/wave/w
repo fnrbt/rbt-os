@@ -1350,7 +1350,10 @@ class Wave:
             sets=[x["id"] for x in subs], manifest=manifest_id(man), root=str(tree)), indent=1) + "\n")
         env = scrubbed_env(vd)
         qemu = "source"     # always the candidate's own QEMU (cached by key); "published" went stale after Q landed
-        env.update(B_VM_PRIO="1", B_STRICT="1",   # gate VMs first in the slot queue; failed source builds are fatal
+        # VM queue: the landing gate strictly first (2), then spec gates (1), then selftests (0.8,
+        # still ahead of rbt-class 0.5 and ad-hoc runs); failed source builds are fatal
+        vprio = "0.8" if self.id.startswith("selftest-") else "1" if self.id.startswith(("spec-", "master-")) else "2"
+        env.update(B_VM_PRIO=vprio, B_STRICT="1",
                    B_ROOT=str(tree), B_SO="source", B_NATIVE="source", B_QEMU=qemu, USE_BUILD_SERVICE="1",
                    JOBS=str(jobs or self.jobs),
                    B_BUILD_PRIO="0" if self.id.startswith(("selftest-", "master-", "spec-")) else "1")
