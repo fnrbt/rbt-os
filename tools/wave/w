@@ -582,6 +582,8 @@ def cmd_submit(args, enqueue=True):
         src = stage_overlay(ov, prefix, patches, f"{track}.{os.getpid()}", dep_man) if (prefix or patches) else ov
         if src is None:
             sys.exit("submit: nothing to submit (overlay '-' and no --patch)")
+        if dep_sets and dep_man is not None and ov is not None and not prefix and not patches:
+            src, why = next_rebase(ov, track, dep_man, why, desc)
         # Stale full copies are caught by content, not mtime: the deletion guard below
         # refuses any overlay that lacks lines another track landed (hint: w rebase).
     ov = src
@@ -639,6 +641,76 @@ def cmd_submit(args, enqueue=True):
           + " ".join(r for r, *_ in changes[:30]) + (" ..." if len(changes) > 30 else "")
           + (f"; ignored out-of-scope: {' '.join(skipped[:8])}" if skipped else "")
           + (f"; tests: {tests}" if tests else ""))
+
+
+def next_rebase(ov, track, dep_man, why, desc):
+    """--after / --next: the overlay's edits are its files vs ITS OWN base (.wave/base,
+    else the base of the last set submitted from it), 3-way merged onto baseline +
+    the --after chain -- never "overlay vs today's tree", which silently reverts
+    whatever landed after the overlay was taken (AP 12-16).  Without any known base,
+    a set that drops lines of the baseline + chain is refused unless --desc says REMOVES."""
+    ob, how = overlay_base(ov)
+    st = STATE / "staging" / f"{track}.{os.getpid()}.next"
+    shutil.rmtree(st, ignore_errors=True)
+    if ob and compiler_flipped():
+        ob = remap_baseline(ob)
+    if not ob or not (STATE / "baselines" / f"{ob}.json").exists():
+        drops = []
+        for rel, p in sorted(overlay_files(ov).items()):
+            if not in_scope(rel) or rel not in dep_man:
+                continue
+            old_, new_ = _blob_lines(dep_man[rel][0]), None
+            try:
+                new_ = p.read_text(errors="replace").splitlines()
+            except OSError:
+                continue
+            if old_ and new_ is not None:
+                gone = [l for l in deleted_lines(old_, new_) if l.strip()]
+                if gone:
+                    drops.append(f"{rel}: {len(gone)} line(s), e.g. {gone[0][:100]}")
+        if drops and "REMOVES" not in desc:
+            sys.exit("submit: REFUSED: the overlay has no known base (.wave/base, or an earlier set submitted from it),\n"
+                     "and against baseline + the --after chain it drops lines:\n  " + "\n  ".join(drops[:12]) +
+                     "\nIf it is a full copy from an older tree it would revert them. Fix: `w rebase OVERLAY --base ID`\n"
+                     "(the baseline it was copied from) and resubmit, or say 'REMOVES <track>:<what>' in --desc.")
+        return ov, why
+    B = load_baseline(ob)
+    st.mkdir(parents=True)
+    conflicts, n = [], 0
+    tmpd = STATE / "tmp"
+    for rel0, p in sorted(overlay_files(ov).items()):
+        rel = map_compiler(rel0) if compiler_flipped() else rel0
+        if not in_scope(rel) or not file_tracked(rel, p):
+            continue
+        mine, exe = sha_file(p), os.access(p, os.X_OK)
+        o = B.get(rel, [None])[0]
+        if mine == o:
+            continue                              # untouched copy of its base: not this set's change
+        put_blob(p, mine, exe)
+        cur = dep_man.get(rel, [None])[0]
+        dst = st / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if cur is None or o is None or cur == o:
+            shutil.copyfile(p, dst)               # new file, or nothing newer upstream: the overlay's file
+        else:
+            merged, text = merge3(rel, cur, o, mine, tmpd)
+            if merged is None:
+                conflicts.append(rel)
+                continue
+            dst.write_bytes(text)
+        os.chmod(dst, 0o755 if exe else 0o644)
+        n += 1
+    dl = ov / ".wave/delete"
+    if dl.exists():
+        (st / ".wave").mkdir(exist_ok=True)
+        shutil.copyfile(dl, st / ".wave/delete")
+    if conflicts:
+        shutil.rmtree(st, ignore_errors=True)
+        sys.exit(f"submit: REFUSED: the overlay's edits (vs its base {ob}, {how}) conflict with baseline + the "
+                 f"--after chain in: {' '.join(conflicts)}\nFix: `w rebase OVERLAY`, resolve, resubmit.")
+    print(f"(--after/--next: {n} file(s) = the overlay's own edits vs its base {ob} ({how}), "
+          f"3-way merged onto baseline + chain)")
+    return st, why + f"; overlay edits vs its base {ob}, 3-way merged"
 
 
 def pending():
