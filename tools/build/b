@@ -3076,8 +3076,8 @@ REMOTE_SHIMS = {
 # remote VM lane (night 12-16, user-approved): any in-tree harness/test script whose inputs b ships
 # (pinned QEMU bundle, models, EFI, the shadow tree); not commands naming paths outside the tree
 REMOTE_AUTO_OK = re.compile(os.environ.get("B_REMOTE_AUTO_OK")
-                            or r"(?:^|[\s/])(?:harness/multi/multi|harness/acpi/\w+|scripts/(?:test_os\w*|smp_\w+|"
-                               r"storage/\w+|check_os\w*)|fakenic/multi/nic/os_gate)\.sh\b")
+                            or r"(?:^|[\s/])harness/multi/multi\.sh\b")
+# 12-16 05:45: OS timing claims (test_os_*, smp_*) failed on the pool (L, Z): back to multi.sh only
 # allowlist (12-16 05:25): OS-booting scripts (pinned QEMU + EFI) and multi.sh, which run
 # the same there; Linux-probe harnesses (accept_linux.sh etc.) failed on the pool (G6)
 def remote_needs_rtcwake(argv, shadow):
