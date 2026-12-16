@@ -1876,15 +1876,16 @@ def known_fails(S_id, S):
         kf = json.loads(KNOWN_FAIL.read_text())
     except Exception:
         return {}
+    meta = known_meta()
     if S_id in kf:
-        return kf[S_id]
+        return {i: v for i, v in kf[S_id].items() if not known_expired(i, meta)}
     for bid, items in reversed(list(kf.items())):
         try:
             B = load_baseline(bid)
         except Exception:
             continue
         if all(S.get(r) == v for r, v in B.items()):      # S = B + new files only
-            return items
+            return {i: v for i, v in items.items() if not known_expired(i, meta)}
     return {}
 
 
@@ -1902,6 +1903,10 @@ def drop_known(W, passed):
             tmp.write_text(json.dumps(kf, indent=1))
             os.replace(tmp, KNOWN_FAIL)
             W.note(f"known failure(s) pass now, dropped from the cache: {' '.join(hit)}")
+            meta = known_meta()
+            for i in hit:
+                meta.pop(i, None)
+            _known_meta_write(meta)
     except Exception:
         pass
     try:
@@ -1967,7 +1972,67 @@ def unregister_on_land(W, landed):
     os.replace(tmp, UNREG_ON_LAND)
 
 
+KNOWN_META = STATE / "known-fail-meta.json"   # {item: {since, renewed, owner}}: visible, 48 h unless renewed
+KNOWN_TTL_H = float(os.environ.get("W_KNOWN_TTL_H") or 48)
+
+
+def known_owner(item):
+    m = re.match(r"(?:keep|claim)[:_]([A-Za-z0-9.]+?)(?:[:_]\d+)?$", item)
+    return re.sub(r"\.\d+$", "", m.group(1)) if m else "?"
+
+
+def known_meta():
+    try:
+        return json.loads(KNOWN_META.read_text())
+    except Exception:
+        return {}
+
+
+def known_expired(item, meta=None):
+    m = (meta if meta is not None else known_meta()).get(item)
+    if not m:
+        return False
+    return time.time() - max(m.get("since", 0), m.get("renewed", 0)) > KNOWN_TTL_H * 3600
+
+
+def _known_meta_write(meta):
+    tmp = KNOWN_META.with_suffix(f".{os.getpid()}")
+    tmp.write_text(json.dumps(meta, indent=1))
+    os.replace(tmp, KNOWN_META)
+
+
+def cmd_known(args):
+    """w known [renew ITEM... | drop ITEM...]: list known baseline failures (owner, since,
+    expiry); an owner renews an entry for another 48 h."""
+    meta = known_meta()
+    if args and args[0] in ("renew", "drop"):
+        for it in args[1:]:
+            if args[0] == "renew" and it in meta:
+                meta[it]["renewed"] = time.time()
+            elif args[0] == "drop":
+                meta.pop(it, None)
+        _known_meta_write(meta)
+    try:
+        kf = json.loads(KNOWN_FAIL.read_text())
+    except Exception:
+        kf = {}
+    items = sorted({i for v in kf.values() for i in v})
+    print(f"known baseline failures ({len(items)}; expire {KNOWN_TTL_H:g} h after since/renewed unless renewed):")
+    for it in items:
+        m = meta.get(it, {})
+        t = max(m.get("since", 0), m.get("renewed", 0))
+        exp = "EXPIRED (blocks again)" if known_expired(it, meta) else \
+            f"expires {time.strftime('%m-%d %H:%M', time.localtime(t + KNOWN_TTL_H * 3600))}" if t else "no date"
+        print(f"  {it:24} owner {m.get('owner', known_owner(it)):8} since "
+              f"{time.strftime('%m-%d %H:%M', time.localtime(m['since'])) if m.get('since') else '?':12} {exp}")
+
+
 def record_known_fails(bid, items):
+    meta = known_meta()
+    for it in items:
+        if it not in meta:
+            meta[it] = dict(since=time.time(), owner=known_owner(it))
+    _known_meta_write(meta)
     try:
         kf = json.loads(KNOWN_FAIL.read_text())
     except Exception:
@@ -2027,6 +2092,8 @@ def attribute_core(W, S, S_id, ok, fails, res, tmpd):
         land = [s for s in ok if s not in [c for c, _ in culprits]]
         W.note(f"culprit(s): {', '.join(s['track'] for s, _ in culprits) or 'none'}; landing {', '.join(s['track'] for s in land) or 'nothing'}")
         return land, culprits, []
+    if len(ok) > BISECT_MIN:
+        return bisect_attr(W, S, S_id, ok, fails, res, tmpd)
     W.note(f"attribution: rerunning {len(fails)} failing item(s) on baseline and {len(ok)} leave-one-out candidate(s)")
     variants = {"baseline": (S, [])}
     if len(ok) > 1:
@@ -2131,6 +2198,82 @@ def attribute_core(W, S, S_id, ok, fails, res, tmpd):
                 W.note(f"verify of the remaining sets failed ({' '.join(bad)}); rejecting all")
                 return [], [(s, f"failures not resolved by removing culprits: {' '.join(bad)}") for s in ok], pre
     W.note(f"culprit(s): {', '.join(s['track'] for s, _ in culprits)}; landing {', '.join(s['track'] for s in land) or 'nothing'}")
+    return land, culprits, pre
+
+
+BISECT_MIN = int(os.environ.get("W_BISECT_MIN") or 4)     # batches larger than this bisect
+
+
+def bisect_attr(W, S, S_id, ok, fails, res, tmpd):
+    """Big batches (12-16): rerun ONLY the failing items, on the baseline and on the two
+    halves of the batch (each with its --after deps), in parallel; a half on which every
+    failing item passes is green; recurse into red halves down to single sets (culprits).
+    The union of the green sets is verified once on the failing items, then lands."""
+    jobs = max(2, NPROC // 4)
+
+    def items_for(subs, real):
+        tr = {x["track"] for x in subs}
+        return [f for f in real if not f.startswith("claim:") or f.split(":")[1] in tr]
+
+    def closure(part):
+        out = []
+        for x in part:
+            for d in deps_of(x, ok) + [x]:
+                if d not in out:
+                    out.append(d)
+        return order_by_deps(out)
+
+    W.note(f"bisect: {len(fails)} failing item(s) over {len(ok)} sets: baseline + halves, failing items only")
+    base = W.variant("baseline", S, [], [f for f in fails if not f.startswith("claim:")], jobs)
+    pre = sorted(f for f in fails if not f.startswith("claim:") and base.get(f, (True,))[0] is False)
+    if pre:
+        record_known_fails(S_id, {f: fail_signature(base[f][1]) for f in pre})
+        W.note(f"pre-existing (fail on the baseline too, not blocking): {' '.join(pre)}")
+    real = [f for f in fails if f not in pre]
+    if not real:
+        return list(ok), [], pre
+    green, culprits, rnd = [], [], [0]
+
+    def run(part, label):
+        subs = closure(part)
+        its = items_for(subs, real)
+        if not its:
+            return True, {}
+        r = W.variant(label, compose(S, subs, tmpd)[0], subs, its, jobs)
+        return all(r.get(f, (False,))[0] for f in its), r
+
+    todo = [list(ok)]
+    while todo:
+        rnd[0] += 1
+        nxt, futs = [], {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, 2 * len(todo))) as ex:
+            for k, part in enumerate(todo):
+                if len(part) == 1:
+                    futs[(k, 0)] = (part, ex.submit(run, part, f"bis{rnd[0]}-{part[0]['track']}"))
+                    continue
+                h = len(part) // 2
+                for j, half in enumerate((part[:h], part[h:])):
+                    futs[(k, j)] = (half, ex.submit(run, half, f"bis{rnd[0]}-{k}{'ab'[j]}-{half[0]['track']}"))
+            for key, (half, f) in futs.items():
+                g, r = f.result()
+                if g:
+                    green += [x for x in half if x not in green]
+                elif len(half) == 1:
+                    bad = sorted(i for i, (p_, _) in r.items() if not p_)
+                    culprits.append((half[0], f"bisect: fails with it: {' '.join(bad)[:300]}"))
+                else:
+                    nxt.append(half)
+        W.note(f"bisect round {rnd[0]}: green {len(green)}, culprits {', '.join(c['track'] for c, _ in culprits) or '-'}, "
+               f"still red {sum(len(x) for x in nxt)}")
+        todo = nxt
+    bad = [c for c, _ in culprits]
+    land = [x for x in ok if x in green and x not in bad and not any(d in bad for d in deps_of(x, ok))]
+    if land and culprits:
+        g, r = run(land, "bisect-verify")
+        if not g:
+            W.note("bisect: the green sets together still fail the items; landing nothing")
+            return [], [(x, f"unattributable together: {' '.join(real)}") for x in ok], pre
+    W.note(f"culprit(s): {', '.join(c['track'] for c in bad) or 'none'}; landing {', '.join(x['track'] for x in land) or 'nothing'}")
     return land, culprits, pre
 
 
@@ -2459,6 +2602,10 @@ def cmd_status(args):
         wid = cw.read_text().strip()
         pf = STATE / "waves" / wid / "progress.txt"
         print(f"RUNNING wave {wid}:\n  " + "\n  ".join((pf.read_text() if pf.exists() else "").splitlines()[-6:]))
+    try:
+        cmd_known([])
+    except Exception:
+        pass
     subs = pending()
     print(f"queue ({len(subs)}):")
     for s in subs:
@@ -2718,6 +2865,9 @@ def cmd_selftest(args):
         args = args[:i] + args[i + 2:]
     if not args:
         sys.exit("usage: w selftest <track> [<overlay|-> [--prefix REL] [--patch F] --test CMD ...] [--remote HOST]")
+    # selftest VM runs go to the pool when it has room (b B_REMOTE=selftest: capped, backs off on the
+    # pool host's other load, timing claims stay here, any infra issue reruns here); gates stay local
+    os.environ.setdefault("W_REMOTE", "selftest")
     if len(args) == 1:
         p = STATE / "pending" / args[0]
         if not p.is_symlink():
@@ -3029,7 +3179,7 @@ def main():
         batch = int(args[args.index("--batch") + 1]) if "--batch" in args else None
         only = re.split(r"[ ,]+", args[args.index("--sets") + 1]) if "--sets" in args else None
         return run_wave(tier, land="--no-land" not in args, batch=batch, only=only)
-    fn = dict(checkout=cmd_checkout, submit=cmd_submit, withdraw=cmd_withdraw, diff=cmd_diff, rebase=cmd_rebase,
+    fn = dict(known=cmd_known, checkout=cmd_checkout, submit=cmd_submit, withdraw=cmd_withdraw, diff=cmd_diff, rebase=cmd_rebase,
               status=cmd_status, daemon=cmd_daemon, preflight=cmd_preflight, hold=cmd_hold, resume=cmd_resume, unittest=cmd_unittest,
               **{"land-hold": cmd_land_hold, "land-release": cmd_land_release}, remap=cmd_remap,
               selftest=cmd_selftest, provenance=cmd_provenance, **{"check-master": cmd_check_master}, spec=cmd_spec, guard=cmd_guard, reland=cmd_reland).get(cmd)
