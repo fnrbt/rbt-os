@@ -1087,6 +1087,7 @@ VM_DEFAULT = 8
 VM_MIN = int(os.environ.get("B_VM_MIN") or 6)    # 12-16: 8 VMs + 8 builds put load at 40 on 18 CPUs (timeouts measured contention)
 VM_MAX = int(os.environ.get("B_VM_MAX") or 16)
 VM_TARGET = float(os.environ.get("B_VM_TARGET_LOAD") or NPROC)   # 1-min load the admission aims at
+VM_NG_RESERVE = int(os.environ.get("B_VM_NG_RESERVE") or 2)   # slots kept for non-gate VMs while a gate queues
 VM_STEP = 15                    # s between admissions above VM_MIN (load average lags)
 
 
@@ -1370,11 +1371,25 @@ def vm_acquire(weight, pid, tag, mem=1024):
                         said = "st"
             ws = [w for w in vm_records("waiters") if not w.get("capped")]
             now_ = time.time()
-            head = min(ws, key=lambda w: (-vm_eff_prio(w, now_), w["since"], w["owner"])) if ws else \
-                ({"owner": None} if rec.get("capped") else rec)
+            key_ = lambda w: (-vm_eff_prio(w, now_), w["since"], w["owner"])
+            head = min(ws, key=key_) if ws else ({"owner": None} if rec.get("capped") else rec)
+            if head["owner"] != me and (head.get("prio") or 0) >= 2 and VM_NG_RESERVE:
+                # 12-16 (Q, coordinator): back-to-back gates kept every non-gate VM (selftests
+                # that new submissions need) queued for 40 min+: the best non-gate waiter is a
+                # second head while fewer than VM_NG_RESERVE non-gate VMs run
+                ng = [w for w in ws if (w.get("prio") or 0) < 2]
+                if ng and min(ng, key=key_)["owner"] == me:
+                    ng_held = sum(h.get("weight", 1) for h in vm_records("holders") if (h.get("prio") or 0) < 2)
+                    if ng_held + weight <= VM_NG_RESERVE:
+                        head = rec
             if head["owner"] == me:
                 used = vm_used()
                 hs = vm_records("holders")
+                if prio >= 2 and VM_NG_RESERVE:     # leave the non-gate reserve free for queued non-gate VMs
+                    ng_wait = [w for w in ws if (w.get("prio") or 0) < 2]
+                    ng_held = sum(h.get("weight", 1) for h in hs if (h.get("prio") or 0) < 2)
+                    if ng_wait:
+                        used += max(0, VM_NG_RESERVE - ng_held)
                 held_mem = sum(h.get("mem", 1024) for h in hs if h["owner"] != me)
                 mem_ok = not hs or (held_mem + mem <= VM_MEM_BUDGET and mem_available() - mem >= VM_MEM_FLOOR)
                 ok = used + weight <= VM_MIN
