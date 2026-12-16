@@ -1162,7 +1162,10 @@ def vm_capacity():
 def proc_start(pid):
     try:
         s = Path(f"/proc/{pid}/stat").read_text()
-        return s[s.rindex(")") + 2:].split()[19]
+        fields = s[s.rindex(")") + 2:].split()
+        # An unreaped child still has a start time, but has released its
+        # descriptors and must no longer hold a VM slot or a watchdog.
+        return None if fields[0] == "Z" else fields[19]
     except (OSError, ValueError, IndexError):
         return None
 
