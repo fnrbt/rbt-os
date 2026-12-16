@@ -916,6 +916,20 @@ def prio_waiting(d):
     return False
 
 
+def queue_mark(kind):
+    """A marker in the calling b run's pin dir while this process waits in a queue
+    (b run --timeout does not count that time).  Returns the path or None."""
+    pd = os.environ.get("B_PIN_DIR")
+    if not pd or not os.path.isdir(pd):
+        return None
+    f = Path(pd) / f"{kind}-waiting.{os.getpid()}.{threading.get_ident()}"
+    try:
+        f.write_text(time.strftime("%T") + "\n")
+        return f
+    except OSError:
+        return None
+
+
 def acquire_slot(what, escape=None, track=None):
     """Global job limit: build_slots() lock files; hold one while building.
     escape(): polled while queued; True = give up the local wait (returns None)."""
@@ -929,10 +943,13 @@ def acquire_slot(what, escape=None, track=None):
         wf.write_text(f"{'[PRIO] ' if lane else '[RBT] ' if rbt_class() else ''}{what}{f' track={track}' if track else ''} since {time.time():.0f}\n")
     except OSError:
         pass
+    qm = queue_mark("build")
     try:
         return _acquire_slot(d, what, prio, said, lane, escape)
     finally:
         wf.unlink(missing_ok=True)
+        if qm:
+            qm.unlink(missing_ok=True)
 
 
 def build_queue():
@@ -1247,6 +1264,9 @@ def vm_track_gate(track, prio, rec):
                 return vm_record("waiters", rec)
         finally:
             os.close(lf)
+        if rec.get("pid") and rec["pid"] != os.getpid() and not pid_alive(rec["pid"]):
+            log(f"vm slot: the run this waits for (pid {rec['pid']}) is gone; not waiting any more")
+            sys.exit(0)
         if said != tc:
             why = "a wave gate is running (cap 1 per track until it ends)" if gate and VM_TRACK_CAP <= 0 \
                 else f"per-track cap {tc}"
@@ -1311,6 +1331,12 @@ def vm_acquire(weight, pid, tag, mem=1024):
     try:
         while True:
             cap, auto = vm_capacity()
+            if pid and pid != me and not pid_alive(pid):    # AP 12-16: ghost waiters held per-track caps
+                log(f"vm slot: the run this waits for (pid {pid}) is gone; leaving the queue")
+                if qmark:
+                    qmark.unlink(missing_ok=True)
+                wf.unlink(missing_ok=True)
+                sys.exit(0)
             if rec.get("st"):
                 n_st = sum(h.get("weight", 1) for h in vm_records("holders") if h.get("st") == rec["st"])
                 capped = n_st + weight > VM_ST_CAP
@@ -1878,9 +1904,12 @@ def pe_admit(reserve, what, escape=None, nowait=False):
     if prio:
         pmark.write_text(what[:100] + "\n")     # gates go first: others wait while this exists
     wmark.write_text(f"{what[:100]}{' [PRIO]' if prio else ' [RBT]' if rbt_class() else ''} since {time.time():.0f}\n")   # for b status
+    qm = queue_mark("pe")
     try:
         return _pe_admit(reserve, what, escape, nowait, prio, said, d)
     finally:
+        if qm:
+            qm.unlink(missing_ok=True)
         pmark.unlink(missing_ok=True)
         wmark.unlink(missing_ok=True)
 
@@ -1926,9 +1955,25 @@ def _pe_tokens_idle(d):
     return True
 
 
+PE_AGE = float(os.environ.get("B_PE_AGE") or 1800)     # s: an OS compile waiting longer is treated like a gate's
+
+
 def _pe_admit(reserve, what, escape, nowait, prio, said, d):
+    t_q = time.time()
+    for f in d.glob("pe-prio.*"):          # markers of dead waiters (crashed / killed b processes)
+        try:
+            if f.name.split(".")[1].isdigit() and not pid_alive(int(f.name.split(".")[1])):
+                f.unlink()
+        except OSError:
+            pass
     while True:
         pe_reexec_check(d)
+        if not prio and time.time() - t_q > PE_AGE:
+            # aging (12-16): a big compile starved for hours behind a stream of others: from now
+            # on the others wait too (pe-prio marker), so memory drains to it
+            prio = True
+            (d / f"pe-prio.{os.getpid()}").write_text(f"{what[:100]} [aged]\n")
+            log(f"{what}: waited {int(time.time() - t_q)} s for an OS-compile slot: now first in line (aging)")
         why = f"{PE_PAR} OS compiles (fsc --emit-pe) already running here"
         gate_waiting = not prio and any(pid_alive(int(f.name.split(".")[1])) for f in d.glob("pe-prio.*")
                                         if f.name.split(".")[1].isdigit())
@@ -2655,7 +2700,7 @@ def run_with_timeout(cmd, env, P, limit):
     pr = subprocess.Popen(cmd, env=env, start_new_session=True)
 
     def fwd(sig, _f):
-        q = any(P.glob("vm-waiting.*")) and not (P / "vm-started").exists()
+        q = any(P.glob("*-waiting.*")) and not (P / "vm-started").exists()
         if q:
             print(f"[b] ==== KILLED WHILE QUEUED (signal {sig}): NOT RUN -- no test result ====",
                   file=sys.stderr, flush=True)
@@ -2669,7 +2714,7 @@ def run_with_timeout(cmd, env, P, limit):
     while pr.poll() is None:
         time.sleep(1)
         now = time.time()
-        if any(P.glob("vm-waiting.*")):
+        if any(P.glob("*-waiting.*")):
             queued += now - last
         else:
             used += now - last
