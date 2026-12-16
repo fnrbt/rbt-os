@@ -1293,6 +1293,34 @@ def defer_unmet(W, rep, sets, gone, why):
     return keep
 
 
+def withdrawn_unlanded_tracks():
+    """Tracks whose latest withdrawal is newer than their latest landing: an
+    --after on them is unmet (not "assumed landed")."""
+    wd, ld = {}, {}
+    for k in withdrawn_ids():
+        t, i = k.split("/", 1)
+        wd[t] = max(wd.get(t, ""), i)
+    for _, t, i in landed_history():
+        ld[t] = max(ld.get(t, ""), i)
+    return {t for t, i in wd.items() if i > ld.get(t, "")}
+
+
+def defer_withdrawn_deps(W, rep, subs):
+    """Defer sets whose --after track is not queued because it was withdrawn
+    (and has not landed since), and, transitively, sets that depend on them."""
+    gone_tracks = withdrawn_unlanded_tracks() - {x["track"] for x in subs}
+    keep, deferred = [], set()
+    for x in subs:                              # subs is in dependency order
+        bad = [t for t in x.get("after") or [] if t in gone_tracks or t in deferred]
+        if bad:
+            deferred.add(x["track"])
+            rep["deferred"].append((x, f"--after {', '.join(bad)}, which was withdrawn / is deferred"))
+            W.note(f"deferred: {x['track']} (--after {', '.join(bad)}, withdrawn or deferred; not assumed landed)")
+        else:
+            keep.append(x)
+    return keep
+
+
 def run_wave(tier="full", land=True):
     STATE.mkdir(parents=True, exist_ok=True)
     lf = open(STATE / "wave.lock", "a+")
@@ -1321,6 +1349,7 @@ def run_wave(tier="full", land=True):
         W.note(f"wave {wid}: baseline {S_id}, {len(subs)} set(s): "
                + ", ".join(f"{s['track']}/{s['id']}" for s in subs))
         subs = order_by_deps(subs)
+        subs = defer_withdrawn_deps(W, rep, subs)
         cand, ok, rej = compose(S, subs, tmpd)
         for s, conf in rej:
             cd = W.dir / "conflicts" / s["track"]
