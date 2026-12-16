@@ -2493,15 +2493,16 @@ def cmd_daemon(args):
         t_start = time.mktime(lt[:3] + (hh, mm, 0) + lt[6:])
     last = 0.0
     seen_q = None
+    pf = None       # the background preflight (it can take many minutes on a long queue)
     while True:
         p = pending()
         q = tuple(sorted((m["track"], m["id"]) for m in p))
-        if q and q != seen_q and not (STATE / "current-wave").exists():
-            seen_q = q
-            try:
-                preflight(quiet=True)       # early conflict warnings on every queue change
-            except Exception as e:
-                print(f"preflight failed: {e}", flush=True)
+        if q and q != seen_q and not (STATE / "current-wave").exists() \
+                and (pf is None or pf.poll() is not None):
+            seen_q = q                  # early conflict warnings on every queue change: in the background
+            pf = subprocess.Popen([sys.executable, "-I", os.path.realpath(__file__), "preflight"],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=open(STATE / "preflight.err", "a"))
         now = time.time()
         due = p and now >= t_start and (now - last >= gap or any(m.get("urgent") for m in p))
         if (STATE / "hold").exists():      # `w hold [REASON]` / `w resume`: no new wave starts
