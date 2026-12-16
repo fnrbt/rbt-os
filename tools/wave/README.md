@@ -17,7 +17,7 @@ The b disk guard still applies.
 
 ```sh
 tools/wave/w checkout <overlay> [PATH...]   # start or extend an overlay at the current baseline (writes <overlay>/.wave/base)
-tools/wave/w submit <track> <overlay> [--desc "..."] [--test 'CMD']...   # (re)submit; replaces the track's pending set
+tools/wave/w submit <track> <overlay> [--desc "..."] [--test 'CMD']...   # a track with a pending set: --replace (replace it) or --next (follow-up set)
 tools/wave/w withdraw <track>               # drop the pending set
 tools/wave/w diff <track>                   # the pending unified diff
 tools/wave/w run [--tier full|quick] [--no-land]   # run a wave now (one at a time; default tier full)

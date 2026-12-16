@@ -500,13 +500,13 @@ def stage_overlay(ov, prefix, patches, sid, src_man=None):
 def cmd_submit(args, enqueue=True):
     if len(args) < 2:
         sys.exit("usage: w submit <track> <overlay-dir|-> [--prefix REL] [--patch F]... "
-                 "[--desc D] [--test CMD]... [--after TRACK[,TRACK]] [--urgent] [--force]")
+                 "[--desc D] [--test CMD]... [--after TRACK[,TRACK]] [--next | --replace] [--urgent] [--force]")
     track = args[0]
     ov = None if args[1] == "-" else Path(args[1]).resolve()
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", track):
         sys.exit("track: letters, digits, _ . - only")
     desc, tests, patches, prefix, force, urgent, after, it = "", [], [], "", False, False, [], iter(args[2:])
-    xfail, xreason, nxt = [], "", False
+    xfail, xreason, nxt, replace = [], "", False, False
     for a in it:
         if a == "--desc":
             desc = next(it)
@@ -529,6 +529,8 @@ def cmd_submit(args, enqueue=True):
             after += [t for t in re.split(r"[ ,]+", next(it)) if t]
         elif a == "--next":
             nxt = True
+        elif a == "--replace":
+            replace = True
         else:
             sys.exit(f"submit: unknown arg {a}")
     if nxt:     # a follow-up set while the track's set is still queued: pseudo-track TRACK.N, --after the last one
@@ -548,6 +550,24 @@ def cmd_submit(args, enqueue=True):
         print(f"(--next: queued as {track}, --after {prev}; it lands on its own, after {prev})")
     if ov is not None and not ov.is_dir():
         sys.exit(f"submit: {ov} is not a directory")
+    if enqueue and not nxt and not replace and (STATE / "pending" / track).is_symlink():
+        # 12-16: a plain submit silently replaced W's queued set with unrelated content
+        try:
+            om = json.loads((STATE / "pending" / track / "meta.json").read_text())
+        except (OSError, ValueError):
+            om = {}
+        old = [c[0] for c in om.get("changes", [])]
+        new = sorted(str(f.relative_to(ov)) for f in ov.rglob("*")
+                     if f.is_file() and ".wave" not in f.relative_to(ov).parts) if ov else []
+        if prefix:
+            new = [f"{prefix}/{f}" for f in new]
+        gone = [f for f in old if f not in new]
+        sys.exit(f"submit: {track} already has a pending set {om.get('id', '?')} ({len(old)} file(s); "
+                 f"{om.get('desc', '')[:100]!r}).\n"
+                 f"  this submit would REPLACE it with {len(new)} file(s){' + patches' if patches else ''}"
+                 + (f"; {len(gone)} of its file(s) would leave the set: {' '.join(gone[:12])}"
+                    + (' ...' if len(gone) > 12 else '') if gone else "") + ".\n"
+                 f"  replace it: add --replace.   a follow-up set behind it: --next.")
     if xfail:
         if not re.match(r"^\S+:\s*\S", xreason):
             sys.exit('submit: --xfail-test needs --xfail-reason "OWNER: why" (e.g. "K: nondeterministic EFI")')
