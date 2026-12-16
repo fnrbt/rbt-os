@@ -732,7 +732,12 @@ def pending():
                                             if l.strip() and not l.startswith("#"))}
     except OSError:
         rank = {}
-    return sorted(out, key=lambda m: (rank.get(m["track"], len(rank)), m.get("submitted_ns") or 0))
+    # user priority 12-16: the rbt switch's tracks (RC, RB*, K*) go first, then order.txt
+    return sorted(out, key=lambda m: (0 if RBT_TRACK_RE.fullmatch(m["track"]) else 1,
+                                      rank.get(m["track"], len(rank)), m.get("submitted_ns") or 0))
+
+
+RBT_TRACK_RE = re.compile(os.environ.get("B_RBT_TRACKS") or r"(?:RC|RB\d*|K\d*|Kdoc)(?:\.\d+)?")
 
 
 def cmd_withdraw(args):
@@ -2943,6 +2948,8 @@ def main():
         print(__doc__)
         return 0
     cmd, args = sys.argv[1], sys.argv[2:]
+    if cmd == "selftest" and args and RBT_TRACK_RE.fullmatch(args[0]):
+        os.environ["B_PRIORITY"] = "rbt"      # b: its builds/VMs go before other non-gate work
     if cmd == "run":
         tier = args[args.index("--tier") + 1] if "--tier" in args else "full"
         batch = int(args[args.index("--batch") + 1]) if "--batch" in args else None
