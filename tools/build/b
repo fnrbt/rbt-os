@@ -1888,8 +1888,9 @@ def ensure(comp, ctx):
                 return False
             rhold["next"] = now + 20
             try:
-                h = remote_acquire(rhost, PE_RESERVE_BIG if comp == "efi" else REMOTE_BUILD_MEM,
-                                   f"build {comp} {key}", wait=False, cpus=2 if comp == "efi" else 4)
+                h = remote_acquire(rhost, PE_RESERVE_BIG if comp == "efi" else 6144 if comp == "so" or is_native(comp)
+                                   else REMOTE_BUILD_MEM, f"build {comp} {key}", wait=False,
+                                   cpus=2 if comp == "efi" else 4)
             except Exception:
                 h = None
             if h:
@@ -1930,7 +1931,21 @@ def ensure(comp, ctx):
         log(f"{comp} {key}: building{' on ' + rhost if slot is None else ''} ({len(rels)} inputs, log {logf})")
         try:
             if slot is None:
-                remote_build(rhost, comp, key, ctx, stage, logf)
+                try:
+                    remote_build(rhost, comp, key, ctx, stage, logf)
+                except (BuildError, BuildTransient, OSError, subprocess.SubprocessError) as e:
+                    # never a verdict from the pool: build here (a real compile error fails here too)
+                    log(f"{comp} {key}: pool build failed ({str(e).splitlines()[0][:200]}); building here")
+                    with open(logf, "a") as lf:
+                        lf.write(f"\n==== pool build failed: VOID; rebuilding here ====\n")
+                    for n in list(stage.iterdir()) if stage.is_dir() else []:
+                        if n.name not in ("src", "build.log"):
+                            rmtree_force(n) if n.is_dir() else n.unlink()
+                    if rhold.get("h"):
+                        rhold["h"].unlink(missing_ok=True)
+                        rhold["h"] = None
+                    slot = acquire_slot(f"{comp} {key}", None)
+                    spec(comp)["recipe"](ctx, stage, logf)
             else:
                 spec(comp)["recipe"](ctx, stage, logf)
         except BuildTransient as e:
@@ -2831,6 +2846,74 @@ exec "$d/lib/ld-linux-x86-64.so.2" --library-path "$d/lib" --argv0 "$0" "$d/bin/
 '''
 
 
+# NativeAOT on the pool (12-16): this host's own link toolchain, relocatable --
+# clang/ld.bfd/llvm-objcopy with their glibc + libraries (loader wrappers) and a
+# sysroot of this host's crt files, libc/libm/... link stubs and gcc runtime, so a
+# .so linked there uses exactly the inputs a local link would (no remote system
+# toolchain or headers involved; nothing installed outside ~/fsc-offload)
+TC_TOOLS = {"clang": "/usr/bin/clang", "ld.bfd": "/usr/bin/ld.bfd", "llvm-objcopy": "/usr/bin/llvm-objcopy"}
+TC_SYSLIB = ["crt1.o", "crti.o", "crtn.o", "Scrt1.o", "gcrt1.o", "rcrt1.o", "libc_nonshared.a"] + \
+    [f"lib{n}.{x}" for n in ("c", "m", "mvec", "dl", "rt", "pthread", "util", "resolv", "z", "stdc++", "gcc_s",
+                              "ssl", "crypto", "atomic", "anl") for x in ("so", "a")]
+TC_WRAPPER = r'''#!/bin/sh
+# b: this host's @NAME@ with its own glibc + libraries (shipped by b; NativeAOT links on the pool)
+d=$(cd "$(dirname "$0")/.." && pwd)
+exec "$d/lib/ld-linux-x86-64.so.2" --library-path "$d/lib" --argv0 "$0" "$d/libexec/@NAME@" @ARGS@ "$@"
+'''
+
+
+def tc_key():
+    vs = [tool_version(f"{t} --version") for t in TC_TOOLS.values()]
+    vs.append(tool_version("ldd --version"))
+    return hashlib.sha256("\n".join(vs + ["tc3"]).encode()).hexdigest()[:16]
+
+
+def remote_toolchain_bundle():
+    """Local staging of the relocatable NativeAOT link toolchain (see TC_TOOLS)."""
+    key = tc_key()
+    b = STORE / "remote" / f"toolchain-{key}"
+    if (b / ".complete").exists():
+        return key, b
+    tmp = Path(f"{b}.tmp-{os.getpid()}")
+    rmtree_force(tmp)
+    for sub in ("bin", "lib", "libexec", "sysroot/usr/lib/x86_64-linux-gnu", "sysroot/usr/lib64"):
+        (tmp / sub).mkdir(parents=True, exist_ok=True)
+    (tmp / "sysroot/lib").symlink_to("usr/lib")
+    (tmp / "sysroot/lib64").symlink_to("usr/lib64")
+    real = {n: os.path.realpath(p) for n, p in TC_TOOLS.items()}
+    shutil.copy2(os.path.realpath("/lib64/ld-linux-x86-64.so.2"), tmp / "lib/ld-linux-x86-64.so.2")
+    for so, rp in lib_closure(list(real.values())).items():
+        shutil.copy2(rp, tmp / "lib" / so)
+    clang_ver = re.search(r"version (\d+)", tool_version("clang --version")).group(1)
+    res = Path(f"/usr/lib/llvm-{clang_ver}/lib/clang/{clang_ver}")
+    shutil.copytree(res, tmp / "clang-res", symlinks=False, ignore=shutil.ignore_patterns("include"))
+    gccv = sorted((p.name for p in Path("/usr/lib/gcc/x86_64-linux-gnu").iterdir() if p.name.isdigit()), key=int)[-1]
+    shutil.copytree(f"/usr/lib/gcc/x86_64-linux-gnu/{gccv}", tmp / f"sysroot/usr/lib/gcc/x86_64-linux-gnu/{gccv}",
+                    symlinks=False, ignore=shutil.ignore_patterns("include", "plugin", "*.so.*.py"))
+    sl = Path("/usr/lib/x86_64-linux-gnu")
+    for n in TC_SYSLIB:
+        for f in [sl / n] + sorted(sl.glob(n + ".*")):
+            if f.exists():
+                shutil.copy2(os.path.realpath(f), tmp / "sysroot/usr/lib/x86_64-linux-gnu" / f.name)
+    shutil.copy2(os.path.realpath("/lib64/ld-linux-x86-64.so.2"), tmp / "sysroot/usr/lib64/ld-linux-x86-64.so.2")
+    shutil.copy2(os.path.realpath("/lib64/ld-linux-x86-64.so.2"),
+                 tmp / "sysroot/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2")
+    args = {"clang": ('-Qunused-arguments -resource-dir "$d/clang-res" --sysroot="$d/sysroot" -B"$d/bin" '
+                      f'--gcc-install-dir="$d/sysroot/usr/lib/gcc/x86_64-linux-gnu/{gccv}"'),
+            "ld.bfd": "", "llvm-objcopy": ""}
+    for n, rp in real.items():
+        shutil.copy2(rp, tmp / "libexec" / n)
+        w = tmp / "bin" / n
+        w.write_text(TC_WRAPPER.replace("@NAME@", n).replace("@ARGS@", args[n]))
+        w.chmod(0o755)
+    (tmp / "bin/ld").symlink_to("ld.bfd")
+    (tmp / "bin/objcopy").symlink_to("llvm-objcopy")
+    (tmp / ".complete").write_text(key + "\n")
+    rmtree_force(b)
+    os.rename(tmp, b)
+    return key, b
+
+
 def remote_qemu_bundle(key, qbin, extra_so):
     """Local staging of the relocatable QEMU bundle (bin/ wrapper + .real,
     lib/ = loader + closure of QEMU and of the models it dlopens, share/qemu)."""
@@ -3195,18 +3278,30 @@ def remote_run(host, P, shadow, pins, env, cmd, cwd):
                 if job.poll() is not None:
                     raise RemoteInfra(f"remote {host}: job session ended without a result (rc {job.returncode})")
                 time.sleep(3)
-            # copy back: everything under */runs/ (and the external WORKDIR), small files only
-            flt = ["--max-size", REMOTE_MAXFILE, "--exclude", ".kernel/", "--exclude", "*.img",
+        finally:
+            # copy back ALWAYS (pass, fail, infra error, lost job), before the remote dir goes:
+            # everything under */runs/ and the external WORKDIR, small files only; text logs
+            # (serial, summary) up to 256 MiB so a big serial log is never lost
+            flt = ["--exclude", ".kernel/", "--exclude", "*.img",
                    "--exclude", "*.qcow2", "--exclude", "*.cpio*", "--exclude", "initrd/",
                    "--exclude", "esp/", "--exclude", "vmlinuz*", "--exclude", "*.so", "--exclude", "*.EFI",
                    "--exclude", "*.efi", "--exclude", "*.zst"]
-            for rdn in runs_dirs:                    # into the real dir (candidate trees link runs/ to the shared one)
-                dst = os.path.realpath(ROOT / rdn)
-                if os.path.isdir(dst):
-                    rsync(["-a", *flt, f"{host}:{rr}/{rdn}/", f"{dst}/"])
-            for a, b in ext.items():
-                rsync(["-a", *flt, f"{host}:{b}/", f"{a}/"])
-        finally:
+            pairs = [(f"{rr}/{rdn}/", os.path.realpath(ROOT / rdn)) for rdn in runs_dirs] + \
+                [(f"{b}/", a) for a, b in ext.items()]
+            for src_, dst in pairs:   # into the real dir (candidate trees link runs/ to the shared one)
+                if not os.path.isdir(dst):
+                    continue
+                for extra in (["--max-size", REMOTE_MAXFILE],
+                              ["--max-size", "256M", "--include", "*/", "--include", "*.log", "--include", "*.txt",
+                               "--include", "serial*", "--include", "*.out", "--exclude", "*"]):
+                    try:
+                        rsync(["-a", *flt, *extra, f"{host}:{src_}", f"{dst}/"])
+                    except (BuildError, OSError, subprocess.SubprocessError) as e:
+                        log(f"remote {host}: copy-back of {src_} incomplete: {e}")
+            try:                      # the job's own stderr capture, next to the pin's logs
+                rsync(["-a", f"{host}:{run}/err", f"{P}/remote-stderr.txt"])
+            except (BuildError, OSError, subprocess.SubprocessError):
+                pass
             try:
                 job.stdin.write("clean\n")
                 job.stdin.close()
@@ -3252,6 +3347,7 @@ def remote_policy_host():
     return v if v in REMOTE_HOSTS else next(iter(REMOTE_HOSTS))     # auto / force
 
 
+REMOTE_NATIVE = os.environ.get("B_REMOTE_NATIVE", "1") not in ("", "0")   # NativeAOT on the pool (toolchain bundle)
 GATE_REMOTE_EFI = os.environ.get("B_GATE_REMOTE_EFI", "1") not in ("", "0")
 
 
@@ -3261,7 +3357,7 @@ def remote_build_host(comp):
     needs ~17 GB, which this host rarely has free with agents running, and the
     remote EFI is byte-identical (checked 12-16); they fall back to local if the
     pool has no room right now."""
-    if comp not in REMOTE_BUILD_COMPS:
+    if comp not in REMOTE_BUILD_COMPS and not ((comp == "so" or is_native(comp)) and REMOTE_NATIVE):
         return None
     h = remote_policy_host()
     if h is None and comp == "efi" and GATE_REMOTE_EFI and not os.environ.get("B_REMOTE_RUN") \
@@ -3293,7 +3389,17 @@ rm -f dotnet-install.sh; ./dotnet --version""", timeout=1800)
                 f"NUGET_PACKAGES={rb}/cache/nuget DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 "
                 f"DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 MSBUILDDISABLENODEREUSE=1 TMPDIR={d}/tmp; "
                 f"unset DISPLAY WAYLAND_DISPLAY; ")
-        if comp == "efi":
+        if comp == "so" or is_native(comp):
+            tk, tb = remote_toolchain_bundle()
+            trel = f"toolchain/{tk}"
+            remote_ship(host, rb, have, trel, tb)
+            tc = f"{rb}/cache/{trel}"
+            envs = envs.replace(f"PATH={sdk}:", f"PATH={tc}/bin:{sdk}:")
+            proj = "fakegpu/Native/FakeGpu.Native.fsproj" if comp == "so" else \
+                str(native_proj(native_rel(comp)).relative_to(ROOT))
+            cmd = (f"cd {d} && timeout 3000 dotnet publish src/{proj} -c Release -r linux-x64 -o {d}/pub -nologo "
+                   f"-v q -nodeReuse:false")
+        elif comp == "efi":
             fk, fp = ctx["fsc"]
             frel = f"pins/fsc/{fk}"
             remote_ship(host, rb, have, frel, Path(fp).parent, ["-L"])
@@ -3314,7 +3420,14 @@ rm -f dotnet-install.sh; ./dotnet --version""", timeout=1800)
             if r.returncode in (124, 137, 143, 255) or r.returncode < 0:
                 raise BuildTransient(msg)
             raise BuildError(msg)
-        if comp == "efi":
+        if comp == "so" or is_native(comp):
+            so = "libfakegpu_model.so" if comp == "so" else native_asm(comp) + ".so"
+            rsync(["-a", f"{host}:{d}/pub/{so}", f"{stage}/{so}"])
+            try:
+                rsync(["-a", f"{host}:{d}/pub/{so}.dbg", f"{stage}/{so}.dbg"])
+            except BuildError:
+                pass
+        elif comp == "efi":
             rsync(["-a", f"{host}:{d}/out/BOOTX64.EFI", f"{stage}/BOOTX64.EFI"])
             shutil.copy(logf, stage / "fsc-build.log")
         else:
@@ -3342,6 +3455,8 @@ def remote_slot_ship_dirs(argv, ships):
         for tok in re.split(r"[\s=,:;'\"()]+", a):      # also inside `bash -c "..."` strings
             if tok.startswith("/") and os.path.exists(tok):
                 cands.append(tok if os.path.isdir(tok) else os.path.dirname(tok))
+            elif tok.startswith("/") and len(tok) > 1 and os.path.isdir(os.path.dirname(tok.rstrip("/"))):
+                cands.append(os.path.dirname(tok.rstrip("/")))    # an output path to be created (-o DIR)
     out = []
     for c in sorted({os.path.realpath(os.path.abspath(x)) for x in cands}, key=len):
         if not c.startswith(home + "/"):
@@ -3359,7 +3474,8 @@ def remote_slot_ship_dirs(argv, ships):
 # output of a pool run that means "an input was not shipped" (not a real failure): rerun here
 REMOTE_MISSING_RE = re.compile(r"No such file or directory|could not be found|does not exist|command not found|"
                                r"MSB1009|MSB3202|MSB4019|MSB4025|NETSDK1004|FS0078|FS0225|Unable to find|"
-                               r"error while loading shared libraries|cannot execute")
+                               r"error while loading shared libraries|cannot execute|MSB3021|Access to the path|"
+                               r"Permission denied|Read-only file system")
 REMOTE_MISSING = []
 
 
@@ -3374,6 +3490,15 @@ def remote_slot_exec(host, argv, ships):
     dirs = remote_slot_ship_dirs(argv, ships)
     if dirs is None:
         log(f"remote {host}: command reads a too-broad dir (home / repo parent): not offloaded")
+        return 75
+    try:                  # shipping several GB per job costs more than it saves: build here
+        ex = [f"--exclude={e.strip('/')}" for e in SHIP_EXCLUDES]
+        r = subprocess.run(["du", "-sk", "-c", *ex, *dirs], capture_output=True, text=True, timeout=30)
+        kb = int(r.stdout.strip().splitlines()[-1].split()[0])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        kb = 0
+    if kb > 3 << 20:
+        log(f"remote {host}: the dirs this command reads total {kb >> 20} GiB: not offloaded")
         return 75
     home = rhome(host)
     rb = f"{home}/{RBASE}"
@@ -3573,6 +3698,40 @@ def remote_status_lines():
     return out
 
 
+_HOST_PATH_RE = re.compile(r"(?<![\w}$/.-])/(?:lib|usr/lib)/firmware\b|(?<![\w}$/.-])/lib/modules/")
+
+
+def remote_host_path_reads(txt, root=None, depth=3):
+    """The first in-tree script the command runs (directly or through scripts it
+    names, depth 3) that reads guest-side host files by literal path (/lib/firmware,
+    /lib/modules) instead of $MODROOT/$FWROOT; None if all go through them."""
+    root = Path(root or ROOT)
+    todo, seen = [(m, depth) for m in re.findall(r"[\w./-]+\.sh\b", txt)], set()
+    while todo:
+        rel, dd = todo.pop()
+        f = (root / rel) if not rel.startswith("/") else Path(rel)
+        try:
+            f = f.resolve()
+        except OSError:
+            continue
+        if f in seen or not f.is_file() or not str(f).startswith(str(root.resolve())):
+            continue
+        seen.add(f)
+        try:
+            t = f.read_text(errors="replace")
+        except OSError:
+            continue
+        for ln in t.splitlines():
+            if ln.lstrip().startswith("#") or re.search(r"MODROOT|FWROOT", ln):
+                continue
+            if _HOST_PATH_RE.search(ln):
+                return str(f.relative_to(root.resolve()))
+        if dd > 0:
+            todo += [(m if m.startswith("/") or (root / m).exists() else str(f.parent.relative_to(root.resolve()) / m), dd - 1)
+                     for m in re.findall(r"[\w./-]+\.sh\b", t) if not m.startswith("/")]
+    return None
+
+
 def remote_choice(argv=()):
     """B_REMOTE: a host name (always), 'auto' (default; a free remote slot when
     a local VM run is waiting or load1 > 14), 0/local = local.  Gates (priority
@@ -3587,6 +3746,10 @@ def remote_choice(argv=()):
     if v == "auto":
         txt = " ".join(argv)
         if not REMOTE_AUTO_OK.search(txt) or REMOTE_AUTO_NO.search(txt) or remote_outside_paths(argv):
+            return None
+        hp = remote_host_path_reads(txt)
+        if hp:
+            log(f"not offloaded: {hp} reads this host's files by literal path (the pool host's differ)")
             return None
         ws = vm_records("waiters")
         busy = len(ws) >= int(os.environ.get("B_REMOTE_AUTO_WAITERS") or 1)
