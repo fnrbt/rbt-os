@@ -3105,6 +3105,7 @@ def pid_alive(pid):
 
 def cmd_gc(args):
     keep, dry, runs_days, drop_work, prune_runs = KEEP, False, None, False, False
+    jobs_gc()
     it = iter(args)
     for a in it:
         if a == "--keep":
@@ -3263,8 +3264,155 @@ def cmd_build(args):
     return rc
 
 
+# ------------------------------------------------------------------ detached jobs
+# `b run` / `b build` / `b path` survive the loss of the caller's session (the
+# agent shell, its process group, the whole harness): the real work runs in its
+# own session (setsid), stdin /dev/null, stdout/stderr to STORE/jobs/<id>/, rc to
+# a file.  The caller's process only relays the output and returns the rc
+# ("attached").  If the caller is cancelled while its parent lives (timeout,
+# Ctrl-C, kill of that pid), the job is cancelled too; if the caller's parent is
+# gone (session loss), the job keeps running.  Reattach: `b attach ID`;
+# list: `b jobs`.  B_DETACH=0: old in-process behaviour.
+JOBS = STORE / "jobs"
+
+
+def job_detach(argv):
+    jid = time.strftime("%m%d-%H%M%S") + f"-{os.getpid()}"
+    jd = JOBS / jid
+    jd.mkdir(parents=True)
+    (jd / "cmd.json").write_text(json.dumps(dict(argv=argv, cwd=os.getcwd(), started=time.time(),
+                                                 caller=os.getpid(), ppid=os.getppid())))
+    env = dict(os.environ, B_DETACHED=jid)
+    out, err = open(jd / "out.log", "wb"), open(jd / "err.log", "wb")
+    me = os.path.realpath(__file__)
+    anc = [x for x in _ancestors(os.getppid())[:2] if x > 1]     # caller's parent + grandparent
+    p = subprocess.Popen([sys.executable, "-I", me, "_jobwrap", str(jd), str(os.getpid()), ",".join(map(str, anc)) or "0",
+                          "--", sys.executable, "-I", me, *argv],
+                         stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env,
+                         start_new_session=True, cwd=os.getcwd())
+    (jd / "pid").write_text(str(p.pid))
+    out.close()
+    err.close()
+    return jid
+
+
+def job_wrap(args):
+    """b _jobwrap JOBDIR CALLER CALLER_PPID -- CMD: run CMD (the real b command);
+    if the attached caller is killed outright (even SIGKILL) while its parent
+    lives, that was a cancel: end the job.  Caller and parent both gone = the
+    session was lost: keep going."""
+    jd, caller = Path(args[0]), int(args[1])
+    anc = [int(x) for x in args[2].split(",") if x.isdigit() and int(x) > 1]
+    cmd = args[args.index("--") + 1:]
+    child = subprocess.Popen(cmd)
+    cancelled = False
+    while child.poll() is None:
+        time.sleep(2)
+        if not cancelled and not pid_alive(caller):
+            time.sleep(2)
+            if any(pid_alive(a) for a in anc) and child.poll() is None:
+                cancelled = True
+                log(f"job {jd.name}: its caller {caller} was killed (its parent/grandparent lives): cancelling")
+                try:
+                    os.killpg(os.getpgid(0), signal.SIGTERM)
+                except OSError:
+                    pass
+    rc = child.returncode
+    (jd / "rc.tmp").write_text(str(rc))
+    os.replace(jd / "rc.tmp", jd / "rc")
+    return rc
+
+
+def job_cancel(jd):
+    try:
+        pgid = int((jd / "pid").read_text())
+        os.killpg(pgid, signal.SIGTERM)
+        time.sleep(3)
+        os.killpg(pgid, signal.SIGKILL)
+    except (OSError, ValueError):
+        pass
+
+
+def job_attach(jid, from_start=True):
+    """Relay a job's stdout/stderr until it ends; returns its rc."""
+    jd = JOBS / jid
+    if not jd.is_dir():
+        sys.exit(f"b attach: no job {jid}")
+    ppid0 = os.getppid()
+
+    def on_sig(signum, frame):
+        time.sleep(1)                   # a session teardown takes the parent with it
+        if os.getppid() == ppid0 and pid_alive(ppid0):
+            job_cancel(jd)              # explicit cancel of this caller: cancel the job
+            raise SystemExit(128 + signum)
+        os._exit(128 + signum)          # session lost: leave the job running
+    for sg in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sg, on_sig)
+    fo, fe = open(jd / "out.log", "rb"), open(jd / "err.log", "rb")
+    if not from_start:
+        fo.seek(0, 2)
+        fe.seek(0, 2)
+    while True:
+        done = (jd / "rc").exists()
+        for f, dst in ((fo, sys.stdout.buffer), (fe, sys.stderr.buffer)):
+            b = f.read()
+            if b:
+                try:
+                    dst.write(b)
+                    dst.flush()
+                except (BrokenPipeError, OSError):
+                    pass
+        if done:
+            try:
+                return int((jd / "rc").read_text().strip() or 1)
+            except ValueError:
+                return 1
+        try:
+            if not pid_alive(int((jd / "pid").read_text())):
+                time.sleep(0.5)
+                if not (jd / "rc").exists():
+                    return 1            # wrapper died without an rc (killed)
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.2)
+
+
+def cmd_jobs(args):
+    for jd in sorted(JOBS.glob("*"))[-50:]:
+        try:
+            c = json.loads((jd / "cmd.json").read_text())
+        except (OSError, ValueError):
+            continue
+        rc = (jd / "rc").read_text().strip() if (jd / "rc").exists() else None
+        try:
+            alive = pid_alive(int((jd / "pid").read_text()))
+        except (OSError, ValueError):
+            alive = False
+        st = f"rc={rc}" if rc is not None else ("RUNNING" if alive else "LOST")
+        print(f"{jd.name:28} {st:8} {' '.join(c['argv'])[:120]}")
+
+
+def jobs_gc(days=2.0):
+    for jd in JOBS.glob("*"):
+        try:
+            if (jd / "rc").exists() and time.time() - jd.stat().st_mtime > days * 86400:
+                rmtree_force(jd)
+        except OSError:
+            pass
+
+
 def main():
     os.umask(0o022)
+    if len(sys.argv) > 2 and sys.argv[1] == "_jobwrap":
+        signal.signal(signal.SIGTERM, lambda *a: None)    # outlives its own group SIGTERM to write rc
+        return job_wrap(sys.argv[2:])
+    if (len(sys.argv) > 1 and sys.argv[1] in ("run", "build", "path") and not os.environ.get("B_DETACHED")
+            and os.environ.get("B_DETACH", "1") not in ("", "0")):
+        STORE.mkdir(parents=True, exist_ok=True)
+        jid = job_detach(sys.argv[1:])
+        if os.environ.get("B_DETACH_QUIET", "1") in ("", "0"):
+            print(f"[b] job {jid} (reattach: tools/build/b attach {jid})", file=sys.stderr)
+        return job_attach(jid)
     STORE.mkdir(parents=True, exist_ok=True)
     gi = STORE.parent / ".gitignore"
     if STORE.parent != ROOT and not gi.exists():
@@ -3309,6 +3457,10 @@ def main():
                 log(f"slim {d}: {'PASS' if v else 'FAIL/unknown: kept all'}; {'would free' if dry else 'freed'} {n >> 20} MiB")
         elif cmd == "gpu-pin":
             return cmd_gpu_pin(args)
+        elif cmd == "attach":        # b attach JOB [--tail]: relay a detached job's output, return its rc
+            return job_attach(args[0], "--tail" not in args)
+        elif cmd == "jobs":
+            cmd_jobs(args)
         elif cmd == "prio":         # b prio [PID [note]] | b prio -PID: priority build lane
             f = BUILD_SLOT_DIR / "prio"
             BUILD_SLOT_DIR.mkdir(parents=True, exist_ok=True)
