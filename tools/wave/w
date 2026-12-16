@@ -430,7 +430,63 @@ def selftest_pass_landed_dep(meta, chain):
                                                for c in chain):
                 continue
             return dict(r, note=f"tested with since-landed dep(s) {' '.join(sorted(rc - cur))}")
+        rep = _replaced_deps_ok(meta, chain, r, cur, rc, landed)
+        if rep:
+            return dict(r, note=rep)
     return None
+
+
+def _claim_files(tests):
+    """Repo files a set's claim commands name (scripts they run)."""
+    out = set()
+    for t in tests or []:
+        for tok in re.findall(r"[\w./-]+", t):
+            tok = tok.lstrip("./")
+            if "/" in tok and (ROOT / tok).is_file():
+                out.add(tok)
+    return out
+
+
+def _old_set_changes(sid):
+    t, _, i = sid.partition("/")
+    try:
+        return {rel: new for rel, _, new, *_ in json.loads((STATE / "subs" / t / i / "meta.json").read_text())["changes"]}
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def _replaced_deps_ok(meta, chain, r, cur, rc, landed):
+    """12-16 (coordinator, RB7.11 after a replaced RB7.9): a PASS survives a dependency that was
+    REPLACED (same track, new id) while it waited, when the replacement's edits differ from the
+    tested version only in files the dependent neither edits nor names in its claims.  Every
+    other dep must be the tested one (same edits) or have landed since.  Gates still catch real
+    interactions."""
+    rec_by_track = {x.partition("/")[0]: x for x in rc}
+    mine = {c[0] for c in meta["changes"]} | _claim_files(meta.get("tests"))
+    notes, used = [], set()
+    for c in chain:
+        sid = f"{c['track']}/{c['id']}"
+        if sid in rc:
+            if r.get("chain_keys", {}).get(sid) not in (None, edit_key(c["changes"])):
+                return None
+            used.add(sid)
+            continue
+        old = rec_by_track.get(c["track"])
+        if not old or old in landed:
+            return None              # a dep the PASS never had
+        oldch = _old_set_changes(old)
+        if oldch is None:
+            return None
+        newch = {rel: new for rel, _, new, *_ in c["changes"]}
+        delta = {f for f in set(oldch) | set(newch) if oldch.get(f) != newch.get(f)}
+        hit = sorted(delta & mine)
+        if hit:
+            return None
+        used.add(old)
+        notes.append(f"{old} -> {c['id']} (changed {len(delta)} file(s), none this set edits or its claims run)")
+    if any(x not in used and x not in landed for x in rc):
+        return None
+    return ("selftest PASS kept across replaced dep(s): " + "; ".join(notes)) if notes else None
 
 
 def patch_paths(pf):
@@ -742,6 +798,9 @@ def cmd_submit(args, enqueue=True):
         ok = selftest_pass(meta["selftest_key"]) or selftest_pass_landed_dep(meta, dep_sets)
         if ok:
             meta["selftested"] = ok
+            if isinstance(ok, dict) and ok.get("note"):
+                print(f"submit: NOTE: {ok['note']}")
+                meta["desc"] = (meta.get("desc") or "") + f" [w: {ok['note']}]"
         elif untested:
             meta["untested"] = True
             print("WARN: --untested: no PASSing `w selftest` of this set; it is flagged UNTESTED and lands last",
