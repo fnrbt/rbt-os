@@ -3817,7 +3817,8 @@ while :; do
     echo "w selftest: in the priority lane (b prio): starting without a selftest slot" >&2
     W_ST_SLOT=prio exec "$@"
   fi
-  live=$(pgrep -fc '^[^ ]*python3 .*wave/w selftest ' 2>/dev/null || echo 0)
+  # pgrep -c already prints 0 on no matches (exit 1).
+  live=$(pgrep -fc '^[^ ]*python3 .*wave/w selftest ') || [ "$?" -eq 1 ] || exit 2
   for s in $names; do
     # general slots: selftests started before the cap count too; the rbt slots (user
     # priority, coordinator 12-16 10:1x) are counted only by their own locks
