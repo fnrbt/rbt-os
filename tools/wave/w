@@ -1321,6 +1321,22 @@ def defer_withdrawn_deps(W, rep, subs):
     return keep
 
 
+def report_only(W, res):
+    """Gate items named report-* (e.g. report-xheap: FSC_XHEAP=1 OS build that
+    lists module-level mutables holding a proc's heap pointer) never block.  Their
+    lines starting with "REPORT" go into the wave report, by item."""
+    for k, (ok, lg) in sorted(res.items()):
+        if not k.startswith("report-"):
+            continue
+        try:
+            hits = [l.rstrip() for l in Path(lg).read_text(errors="replace").splitlines() if l.startswith("REPORT")]
+        except (OSError, TypeError):
+            hits = []
+        W.note(f"report-only {k}: {'ran' if ok else 'item itself failed (see log)'}; {len(hits)} finding(s) [{lg}]")
+        for h in hits[:60]:
+            W.note(f"  {k}: {h[:220]}")
+
+
 def run_wave(tier="full", land=True):
     STATE.mkdir(parents=True, exist_ok=True)
     lf = open(STATE / "wave.lock", "a+")
@@ -1375,6 +1391,8 @@ def run_wave(tier="full", land=True):
         # b+c. builds + one combined gate
         W.note(f"gate ({tier}) on candidate = baseline + {', '.join(s['track'] for s in ok)}")
         res = W.variant("all", cand, ok)
+        report_only(W, res)        # "report-*" items: findings into the report, never blocking
+        res = {k: v for k, v in res.items() if not k.startswith("report-")}
         fails = sorted(k for k, (p, _) in res.items() if not p)
         W.note(f"gate: {len(res) - len(fails)}/{len(res)} pass" + (f"; failing: {' '.join(fails)}" if fails else ""))
         for it, why in owned_fails().items():
