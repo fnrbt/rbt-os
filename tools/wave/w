@@ -1519,8 +1519,12 @@ class Wave:
                     cenv = dict(env)
                     if os.environ.get("W_REMOTE"):          # claims may run on the remote VM pool (b B_REMOTE)
                         cenv["B_REMOTE"] = os.environ["W_REMOTE"]
-                    r = subprocess.run([str(bt), "run", "bash", "-c", claims[name]], cwd=tree, env=cenv,
-                                       stdout=f, stderr=subprocess.STDOUT, timeout=3600)
+                    # the claim's 1 h limit counts only time not queued for a VM slot (b run --timeout);
+                    # the outer limit is a backstop (12-16: M2 claims got rc 124 without ever running)
+                    has_to = b"run_timeout" in Path(bt).read_bytes()
+                    r = subprocess.run([str(bt), "run"] + (["--timeout", "3600"] if has_to else [])
+                                       + ["bash", "-c", claims[name]], cwd=tree, env=cenv,
+                                       stdout=f, stderr=subprocess.STDOUT, timeout=4 * 3600 if has_to else 3600)
                     rc = r.returncode
                 except subprocess.TimeoutExpired:
                     rc = 124
