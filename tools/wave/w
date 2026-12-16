@@ -1293,35 +1293,58 @@ KEEP_FAILED_H = 24        # failed variants keep their tree's .cache (run work d
 
 
 def drop_tree(t):
-    """Remove a candidate tree.  If its variant failed anything (failed.txt),
-    keep tree/.cache -- pinned runs write their work dirs there (serial logs of
-    failed claims; paths in the claim logs resolve through it) -- minus bulk
-    images, for KEEP_FAILED_H hours (purged by purge_kept_trees)."""
+    """Remove a candidate tree.  If its variant failed anything (failed.txt), keep
+    the run work dirs -- tree/.cache (pinned runs' work dirs) and every runs/ dir
+    (fake*/runs, ... : serial logs, dmesg, verdicts of failed claims; the pinned
+    roots' runs symlinks resolve here) -- minus bulk images, for KEEP_FAILED_H hours
+    (purged by purge_kept_trees / b autoprune)."""
     t = Path(t)
     if not (t.parent / "failed.txt").exists():
         shutil.rmtree(t, ignore_errors=True)
         return
-    for c in list(t.iterdir()) if t.is_dir() else []:
-        if c.name == ".cache" and c.is_dir() and not c.is_symlink():
-            for dp, dns, fns in os.walk(c):
-                for f in fns:
-                    p_ = os.path.join(dp, f)
-                    try:
-                        if f.lower().endswith((".img", ".qcow2", ".raw", ".efi", ".so", ".cpio", ".gz", ".zst")) \
-                                and os.lstat(p_).st_size >= 1 << 20:
-                            os.unlink(p_)
-                    except OSError:
-                        pass
-            continue
-        if c.is_dir() and not c.is_symlink():
-            shutil.rmtree(c, ignore_errors=True)
-        else:
+
+    def strip(c):
+        for dp, dns, fns in os.walk(c):
+            for f in fns:
+                p_ = os.path.join(dp, f)
+                try:
+                    if f.lower().endswith((".img", ".qcow2", ".raw", ".efi", ".so", ".cpio", ".gz", ".zst")) \
+                            and os.lstat(p_).st_size >= 1 << 20:
+                        os.unlink(p_)
+                except OSError:
+                    pass
+
+    def keep_dir(c, depth):
+        return c.is_dir() and not c.is_symlink() and (
+            (depth == 0 and c.name == ".cache") or (depth >= 1 and c.name in ("runs", "logs")))
+
+    def has_keep(c, depth):
+        if depth > 3:
+            return False
+        try:
+            return any(keep_dir(x, depth + 1) or (x.is_dir() and not x.is_symlink() and has_keep(x, depth + 1))
+                       for x in c.iterdir())
+        except OSError:
+            return False
+
+    def prune(d, depth):
+        for c in list(d.iterdir()) if d.is_dir() else []:
             try:
-                c.unlink()
+                if keep_dir(c, depth):
+                    strip(c)
+                elif c.is_dir() and not c.is_symlink():
+                    if has_keep(c, depth):
+                        prune(c, depth + 1)
+                    else:
+                        shutil.rmtree(c, ignore_errors=True)
+                else:
+                    c.unlink()
             except OSError:
                 pass
+    prune(t, 0)
     (t.parent / "failed.txt").write_text((t.parent / "failed.txt").read_text() +
-                                         f"kept {t}/.cache until {time.strftime('%F %T', time.localtime(time.time() + KEEP_FAILED_H * 3600))}\n")
+                                         f"kept {t}/.cache and its runs/ dirs until "
+                                         f"{time.strftime('%F %T', time.localtime(time.time() + KEEP_FAILED_H * 3600))}\n")
 
 
 def purge_kept_trees():
@@ -2968,7 +2991,7 @@ def cmd_selftest(args):
               f"is accepted for {SELFTEST_TTL / 3600:.0f} h")
     for k, (ok_, lg) in sorted(res.items()):
         print(f"{'PASS' if ok_ else 'FAIL'}  {k}  {meta['tests'][int(k.split(':')[2])][:100]}  log {lg}"
-              + ("" if ok_ else f"  (work dirs kept {KEEP_FAILED_H} h: {W.dir / 'selftest' / 'tree' / '.cache'})"))
+              + ("" if ok_ else f"  (work dirs kept {KEEP_FAILED_H} h under {W.dir / 'selftest' / 'tree'} (.cache, */runs))"))
         bad += not ok_
     return 1 if bad else 0
 
