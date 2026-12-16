@@ -550,8 +550,15 @@ def cmd_slot(args):
         sys.exit("usage: b slot [--tag T] [--pe] [--remote-ok [--ship DIR]...] -- CMD...")
     if any("--emit-pe" in a for a in args) and not os.environ.get("B_PE_HELD"):
         return slot_pe(args, tag, remote_ok, ships, pe_mark)
+    auto = False
     if not os.environ.get("B_BUILD_HELD") and os.environ.get("B_SLOTS") != "0":
         what = tag or " ".join(args)[:120]
+        if slot_is_light(args):
+            LIGHT[0] = True
+            what = "[light] " + what
+        elif not remote_ok and slot_auto_remote(args) and os.environ.get("B_SLOT_AUTO_REMOTE", "1") not in ("", "0"):
+            remote_ok = auto = True
+            ships = ships + project_ship_dirs(args)
         track = None if build_prio() else vm_track(os.getppid(), what + " " + " ".join(args)[:400])
         if track and SLOT_TRACK_CAP > 0:
             n = slot_track_queued(track)
@@ -582,12 +589,23 @@ def cmd_slot(args):
         else:
             fd = acquire_slot(what, escape if host else None, track)
         if fd is None:
+            rc = None
             try:
-                return remote_slot_exec(host, args, ships)
+                rc = remote_slot_exec(host, args, ships)
+            except (BuildError, OSError, subprocess.SubprocessError) as e:
+                log(f"remote {host}: {e}")
             finally:
                 hold["h"].unlink(missing_ok=True)
                 (rdir(host) / "last-used").touch()
                 remote_idle_timer(host)
+            # fall back here: setup/infra failures always; for auto-offloaded commands any failure
+            if rc is not None and rc not in (70, 75, 126, 127, 255) and not (rc != 0 and REMOTE_MISSING):
+                return rc     # a real verdict (a build/test that fails on the pool fails here too)
+            if REMOTE_MISSING:
+                log(f"remote {host}: looks like a missing input, not a real failure: {REMOTE_MISSING[0]}")
+            print(f"[b] ==== remote {host}: {'failed' if rc is None else f'rc {rc}'}; any output above from "
+                  f"the remote run is VOID; rerunning here ====", file=sys.stderr, flush=True)
+            fd = acquire_slot(what, None, track)
         os.set_inheritable(fd, True)
         os.environ["B_BUILD_HELD"] = "1"
         args = mem_scope(args, SCOPE_SLOT_MB, f"slot {tag or args[0]}")
@@ -633,12 +651,20 @@ def slot_pe(args, tag, remote_ok, ships, pe_mark):
         fd = pe_admit(res, f"slot {what}", escape if host else None)
     if fd is None:
         log(f"slot {what}: OS compile runs on {host}")
+        rc = None
         try:
-            return remote_slot_exec(host, args, ships)
+            rc = remote_slot_exec(host, args, ships)
+        except (BuildError, OSError, subprocess.SubprocessError) as e:
+            log(f"remote {host}: {e}")
         finally:
             hold["h"].unlink(missing_ok=True)
             (rdir(host) / "last-used").touch()
             remote_idle_timer(host)
+        if rc is not None and rc not in (70, 75, 126, 127, 255) and not (rc != 0 and REMOTE_MISSING):
+            return rc
+        print(f"[b] ==== remote {host}: {'failed' if rc is None else f'rc {rc}'} (infra); any output above from "
+              f"the remote run is VOID; rerunning here ====", file=sys.stderr, flush=True)
+        fd = pe_admit(res, f"slot {what}", None)
     os.set_inheritable(fd, True)
     os.environ.update(B_BUILD_HELD="1", B_PE_HELD="1")
     argv = pe_scope(args, res)
@@ -646,6 +672,72 @@ def slot_pe(args, tag, remote_ok, ships, pe_mark):
         os.execvp(argv[0], argv)
     except OSError as e:
         sys.exit(f"b slot: {argv[0]}: {e}")
+
+
+LIGHT = [False]     # this b slot is a light job (small fsc test compile): the light lane
+
+
+def light_slots():
+    """Light lane (12-16): small `fsc` test compiles (no --emit-pe) get their own
+    slots so they never queue behind dotnet/NativeAOT/OS builds.
+    BUILD_SLOT_DIR/light-capacity, default 4."""
+    try:
+        return max(1, int((BUILD_SLOT_DIR / "light-capacity").read_text().split()[0]))
+    except (OSError, ValueError, IndexError):
+        return int(os.environ.get("B_LIGHT_SLOTS") or 4)
+
+
+_FSC_BIN = re.compile(r"(?:^|/)fsc(?:\.dll)?$")
+
+
+def slot_is_light(args):
+    """A plain fsc compile (test .fsx/.fs, no --emit-pe), maybe under timeout/env."""
+    a = list(args)
+    while a and (a[0] in ("timeout", "env", "nice", "ionice") or re.fullmatch(r"-\S*|\d+[smh]?|[A-Za-z_]\w*=.*", a[0])):
+        a = a[1:]
+    if a[:1] == ["dotnet"] and len(a) > 1 and _FSC_BIN.search(a[1]):
+        a = a[1:]
+    return bool(a) and bool(_FSC_BIN.search(a[0])) and not any("--emit-pe" in x for x in args)
+
+
+_AUTO_REMOTE_NO = re.compile(r"\bsudo\b|DISPLAY=|qemu|PublishAot|-r\s+linux|--runtime|/dev/|\bb (?:run|vm|slot)\b")
+
+
+def slot_auto_remote(args):
+    """Unmarked `b slot` commands the pool may take (12-16 night lane): managed
+    dotnet build/test/run/publish (not NativeAOT: no clang there).  On any
+    remote failure the command reruns here, so the pool never decides a verdict."""
+    txt = " ".join(args)
+    return bool(re.search(r"(?:^|[\s;&|(])dotnet\s+(?:build|test|run|publish|msbuild)\b", txt)) \
+        and not _AUTO_REMOTE_NO.search(txt)
+
+
+def project_ship_dirs(args):
+    """Dirs a dotnet command's projects read outside their own dir: every
+    Include="..." path of the named (or cwd's) project files, recursively
+    through ProjectReferences (and Directory.Build.props up to the repo)."""
+    projs = [os.path.abspath(t) for a in args for t in re.split(r"[\s=;'\"]+", a)
+             if re.search(r"\.(?:fs|cs)proj$|\.sln$", t) and os.path.isfile(os.path.abspath(t))]
+    if not projs:
+        projs = [str(p) for p in Path.cwd().glob("*.*proj")]
+    seen, dirs = set(), set()
+    while projs:
+        pf = projs.pop()
+        if pf in seen or len(seen) > 60:
+            continue
+        seen.add(pf)
+        dirs.add(os.path.dirname(pf))
+        try:
+            txt = Path(pf).read_text(errors="replace")
+        except OSError:
+            continue
+        for inc in re.findall(r'(?:Include|Project)="([^"*$]+)"', txt):
+            q = os.path.normpath(os.path.join(os.path.dirname(pf), inc.replace("\\", "/")))
+            if os.path.exists(q):
+                dirs.add(q if os.path.isdir(q) else os.path.dirname(q))
+                if re.search(r"\.(?:fs|cs)proj$", q):
+                    projs.append(q)
+    return sorted(dirs)
 
 
 def build_slots():
@@ -754,6 +846,8 @@ def _acquire_slot(d, what, prio, said, lane=False, escape=None):
     while True:
         names = [f"slot.{i}" for i in range(build_slots())]
         new = "slots"
+        if LIGHT[0]:
+            names = [f"light.{i}" for i in range(light_slots())]
         if lane:
             names.append("slot.prio")      # reserved for the priority lane
         elif prio_waiting(d):
@@ -3141,7 +3235,7 @@ def remote_run(host, P, shadow, pins, env, cmd, cwd):
 # headers, which the host lacks: those stay local.
 REMOTE_BUILD_COMPS = {"fsc": "fsc", "coretests": "fakegpu/Core/Tests/FakeGpu.Core.Tests.fsproj",
                       "regscheck": "fakegpu/regs/RegsCheck/RegsCheck.fsproj", "efi": None}
-REMOTE_BUILD_AFTER = int(os.environ.get("B_REMOTE_BUILD_AFTER") or 180)
+REMOTE_BUILD_AFTER = int(os.environ.get("B_REMOTE_BUILD_AFTER") or 0)   # 12-16: pool first when local slots are busy
 REMOTE_BUILD_MEM = int(os.environ.get("B_REMOTE_BUILD_MEM") or 3072)
 
 
@@ -3244,7 +3338,7 @@ def remote_slot_ship_dirs(argv, ships):
     nested ones fold into their parent.  None if a dir is too broad."""
     home = os.path.realpath(os.path.expanduser("~"))
     cands = [os.getcwd()] + ships
-    for a in argv[1:]:
+    for a in argv:                                      # argv[0] too: an fsc build named by path
         for tok in re.split(r"[\s=,:;'\"()]+", a):      # also inside `bash -c "..."` strings
             if tok.startswith("/") and os.path.exists(tok):
                 cands.append(tok if os.path.isdir(tok) else os.path.dirname(tok))
@@ -3254,9 +3348,19 @@ def remote_slot_ship_dirs(argv, ships):
             continue                                   # system paths: present on the host too
         if c in (home, os.path.dirname(str(ROOT)), os.path.realpath(os.path.expanduser("~/.cache"))):
             return None
-        if not any(c == d or c.startswith(d + "/") for d in out):
+        # fold into a shipped parent, unless the path runs through a dir the ship excludes
+        # (an fsc build under .cache/b/builds named from the repo root: ship it on its own)
+        if not any((c == d or c.startswith(d + "/")) and not re.search(r"/(?:\.cache|\.git|runs|obj)(?:/|$)",
+                                                                       c[len(d):]) for d in out):
             out.append(c)
     return out
+
+
+# output of a pool run that means "an input was not shipped" (not a real failure): rerun here
+REMOTE_MISSING_RE = re.compile(r"No such file or directory|could not be found|does not exist|command not found|"
+                               r"MSB1009|MSB3202|MSB4019|MSB4025|NETSDK1004|FS0078|FS0225|Unable to find|"
+                               r"error while loading shared libraries|cannot execute")
+REMOTE_MISSING = []
 
 
 def remote_slot_exec(host, argv, ships):
@@ -3319,8 +3423,24 @@ rm -f dotnet-install.sh; ./dotnet --version""", timeout=1800)
                   " ".join(shlex.quote(mp(a)) for a in argv)]
         log(f"remote {host}: running {' '.join(argv)[:100]} (queued here {time.time() - t0:.0f}s+; "
             f"shipped {len(dirs)} dir(s))")
-        r = subprocess.run(SSH + [host, "bash -s"], input="\n".join(lines) + "\n", text=True)
-        rc = r.returncode
+        pr = subprocess.Popen(SSH + [host, "bash -s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, errors="replace")
+
+        def pump(src, dst):
+            for ln in src:
+                dst.write(ln)
+                dst.flush()
+                if REMOTE_MISSING_RE.search(ln):
+                    REMOTE_MISSING.append(ln.strip()[:200])
+        ths = [threading.Thread(target=pump, args=(pr.stdout, sys.stdout), daemon=True),
+               threading.Thread(target=pump, args=(pr.stderr, sys.stderr), daemon=True)]
+        for th in ths:
+            th.start()
+        pr.stdin.write("\n".join(lines) + "\n")
+        pr.stdin.close()
+        rc = pr.wait()
+        for th in ths:
+            th.join(timeout=10)
         back = [a for e in BACK_EXCLUDES for a in ("--exclude", e)]
         for dd, rd in [(d_, mapping[d_]) for d_ in dirs]:
             rsync(["-a", "--update", *back, f"{host}:{rd}/", f"{dd}/"])
