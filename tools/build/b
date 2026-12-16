@@ -3188,6 +3188,10 @@ def remote_off():
 
 
 if remote_off():
+    if os.environ.get("B_REMOTE", "") not in ("", "0", "off", "no") and not os.environ.get("B_REMOTE_OFF_SAID"):
+        print(f"b: B_REMOTE={os.environ['B_REMOTE']} ignored: the remote pool is off (user: no mdai use after "
+              f"09:00 12-16; ask the user first) -- running locally", file=sys.stderr)
+        os.environ["B_REMOTE_OFF_SAID"] = "1"
     os.environ["B_REMOTE_BUILD"] = "off"
     os.environ["B_REMOTE"] = "0"
     os.environ["B_GATE_REMOTE_EFI"] = "0"
