@@ -1,0 +1,29 @@
+--- a/scripts/test_rbtc_pin.sh
++++ b/scripts/test_rbtc_pin.sh
+@@ -1,7 +1,7 @@
+ #!/bin/bash
+ # Claim for tools/build/rbt.pin: the pinned rbtc ($RBTC, set by b from the pin) compiles a small
+ # F# program with a string literal and an array to a .rbo plus its F# runtime companion module,
+-# leaving only rt_* runtime symbols undefined.
++# and (--kernel) the kernel stubs, leaving nothing undefined.
+ set -e
+ [ -n "$RBTC" ] || { echo "FAIL: RBTC not set (b exports it when tools/build/rbt.pin exists)"; exit 1; }
+ d=$(mktemp -d "$PWD/.rbtc-pin.XXXXXX")
+@@ -15,9 +15,9 @@
+     keep <- "world"
+     a.Length + a.[1]
+ FS
+-out=$("$RBTC" -o "$d/p.rbo" --entry main --arg 3 "$d/p.fs" 2>&1) || { echo "$out"; echo "FAIL: rbtc"; exit 1; }
++out=$("$RBTC" --kernel -o "$d/p.rbo" --entry main --arg 3 "$d/p.fs" 2>&1) || { echo "$out"; echo "FAIL: rbtc"; exit 1; }
+ echo "$out"
+-[ -s "$d/p.rbo" ] && [ -s "$d/p.runtime.rbo" ] || { echo "FAIL: missing p.rbo or p.runtime.rbo"; exit 1; }
+-bad=$(echo "$out" | sed -n '/^undefined:/,$p' | tail -n +2 | grep -v '^  rt_' || true)
++[ -s "$d/p.rbo" ] && [ -s "$d/p.runtime.rbo" ] && [ -s "$d/p.kernel.rbo" ] || { echo "FAIL: missing p.rbo, p.runtime.rbo or p.kernel.rbo"; exit 1; }
++bad=$(echo "$out" | sed -n '/^undefined:/,$p' | tail -n +2 | cat)
+ [ -z "$bad" ] || { echo "FAIL: unexpected undefined symbols: $bad"; exit 1; }
+ echo "PASS: pinned rbtc $(cat tools/build/rbt.pin 2>/dev/null | cut -c1-12)"
+--- a/tools/build/rbt.pin
++++ b/tools/build/rbt.pin
+@@ -1 +1 @@
+-7647865794d10cf316186c5d47a7c260bff5bedd
++51b01f6322ac0799edefa85b8f70add3672d1da6

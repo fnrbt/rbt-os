@@ -1,9 +1,28 @@
-WF overlay (track WF, OS Wi-Fi). State: DESIGN + FIRST CODE ONLY. Not compiled, not tested.
-- os/wifi.fs : chip-agnostic Wi-Fi class contract: message kinds 0x0E01.. (K registered range 0x0E00-0x0EFF),
-  [<Struct>] message bodies (hand-written 8-byte header, hash 0), boot rings (wifiInit), driver-side
-  helpers (wfDrvRegister/Done/Event), byte/MAC/IE helpers.  Not yet in os/files.txt.
-- os/wf_fw.fs : stopgap firmware loader from ESP \FW\<8.3 name> via storage.fs (fcOpen/fatMount/fatWalk/
-  fatReadStream).  To be REPLACED by V's os/fwsvc.fs (fwClientOpen/fwLoad, ESP:/firmware/<linux path>).
-Baseline: shared tree bb5b678924e39d87 + pending M2,N2,V3,V4,L os diffs + N2 set5 files (netsvc). That
-composed base did NOT compile (netdev.fs set5 vs set2/L mismatch: ndGw/ndArp*/ndDefault undefined,
-mprocHook removed by M2 but still called in kernel.fs) -> rebuild base from whatever has landed.
+WF unsubmitted work (2026-12-16 wind-down). Paths are repo-relative.
+
+overlay/os/{wifi,wlan,iwl,mt7922,wifitest}.fs  = INT32 PORT SET (draft, not submitted; HELD for RC layer v1)
+overlay/os/wpa.fs + wifitest.fs (with wpaBoot ()) = SUPPLICANT SET (not submitted)
+  The overlay is the combined dev tree. For the port set alone, use notes/wifitest.port-only.fs
+  (identical except it has no `wpaBoot ()` line).
+  os/files.txt for the supplicant: patches/wf4-files.patch (adds os/wpa.fs after os/wlan.fs; 3/3 context).
+overlay/scripts/wifi_fw.sh = linux-firmware fetcher pinned at 217ca6e4 with sha256 (never submitted; the
+  multi hooks in WF1/WF2 use the host's /lib/firmware .zst instead, which is the same pinned package).
+
+State:
+- BUILDS: yes. Combined tree built as efi/dev2.EFI (58 MB) on base7 = shared tree + pending chain through
+  WF1/WF2 + RC.2/RC.3/RC.4 addr.fs/addr_k.fs, before RC.22. It needs a retype for the RC.22 int<bytes> offsets
+  (run scripts/retype_offsets.py, hand-fix REVIEW lines) before it builds on the current chain.
+- TESTED (KVM, tools/run_iwl_os.sh, both chips, model logs clean):
+    open + DHCP + ping 3/3 (both); WPA2-PSK fsc-wpa2: 4-way + GTK, DHCP, ping 3/3, done ok=5 fail=0 (both);
+    WPA3-SAE fsc-wpa3 (H2E commit/confirm, 4-way, GTK + IGTK/PMF), DHCP, ping 3/3, ok=5 fail=0: AX211 PASS,
+    model errors=0. MT7922 WPA3 NOT RUN (wind-down stopped it in the VM queue).
+- Port is NOT "DONE" by the review rule: it still has local helpers in wifi.fs (kRd16be, kBytesEq, ieFindK,
+  wfDmaK, wfBar64, wfAllOnes32, ...) that must move to/consume layer v1 hw.fs/dma.fs/time.fs; fixed MSI
+  vectors 0x78/0x79 + iwlWriteStub/idtSetEntry/MSI cap pokes must go to RB8's vectorAlloc/msiProgram/
+  irqWaitAlloc (see notes/port_notes.txt); units on every dimensioned number still to do.
+
+--after chains:
+- port set:       --after WF2, RC.22 (and RC layer v1 sets), RB8.vec/1216-094556-658905, RB8's irqWaitAlloc set.
+                  Must also patch os/dev.fs to delete the two lyrVectorReserved 0x78/0x79 (owner WF) lines, and
+                  --desc must contain "REMOVES RB8: lyrVectorReserved 0x78/0x79 (WF's own reservations)".
+- supplicant set: --after WF2, C.4/1216-070842-1300877 (and the port set if it uses KPtr crypto twins).

@@ -1,0 +1,11 @@
+# ADL-S GT frequency (host RPS) and RC6 with i915 at its defaults.  Owner: G2.
+# Not here until G3's spinner-retire race is fixed (hangs ~50%):
+#   i915_pm_rps@waitboost, i915_pm_rps@thresholds*
+i915_pm_rps@basic-api
+i915_pm_rps@min-max-config-idle
+i915_pm_rps@min-max-config-loaded
+i915_pm_rc6_residency@rc6-accuracy
+i915_pm_rc6_residency@rc6-fence
+# 512 MiB objects: the guest OOMs at 2 GiB.
+i915_pm_rps@fence-order mem=4096
+i915_pm_rps@engine-order mem=4096

@@ -1,0 +1,6 @@
+[DIVTRAP] rbt kernel up (layer: stubs.fs excStubsInstall, rt.fs onCpuException)
+[DIVTRAP] exception stubs installed (vectors 0..31)
+[DIVTRAP] spawned ctlproc (pid 1): x / z with x = 1000, z = 1
+[DIVTRAP] control: ctlproc 1000 / 1 = 1000
+[DIVTRAP] spawned divproc (pid 1): x / z with x = 1000, z = 0
+[PANIC] #UD (vector 6) err=0x0000000000000000 rip=0x000000000e70d716 in proc divproc (pid 1)

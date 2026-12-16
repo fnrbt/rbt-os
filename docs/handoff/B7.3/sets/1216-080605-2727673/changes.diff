@@ -1,0 +1,224 @@
+--- a/fakegpu/Core/Display.fs
++++ b/fakegpu/Core/Display.fs
+@@ -11,7 +11,9 @@
+ let private forcewakeMtl = dict I915_FORCEWAKE_REQ_ACK_MTL
+ /// Forcewake request -> ack registers of this platform's fw domains.
+ let private forcewakeAckOf (g: Gpu) = if g.Desc.GraphicsVer >= 1270 then forcewakeMtl else forcewakeGen12
+-let private resetRegs = HashSet I915_RESET_CTL_REGS
++let private resetGen12 = HashSet I915_RESET_CTL_REGS
++let private resetMtl = HashSet I915_RESET_CTL_REGS_MTL
++let private resetRegsOf (g: Gpu) = if g.Desc.GraphicsVer >= 1270 then resetMtl else resetGen12
+ let private selfClear = HashSet I915_SELF_CLEAR_REGS
+ let private wellFamily =
+     dict [ for fam in I915_POWER_WELL_FAMILIES do for r in fam -> r, fam ]
+@@ -121,11 +123,22 @@
+         true
+     | None -> false
+ 
++/// MTL_STEER_SEMAPHORE (graphics 12.70+, one per GT): a read returns 1 and
++/// takes the hardware MCR steering lock when it is free, 0 while it is held;
++/// writing 1 releases it (intel_gt_mcr_lock / _unlock / _lock_sanitize).
++/// The register word holds the lock state (1 = held).
++let isMcrSemaphore (g: Gpu) (reg: int) = g.Desc.GraphicsVer >= 1270 && List.contains reg I915_MCR_SEMAPHORES
++let mcrSemaphoreRead (g: Gpu) (reg: int) =
++    if g.U32 reg = 0u then g.Put(reg, 1u); 1u else 0u
++let private mcrSemaphoreWrite (g: Gpu) (reg: int) (v: uint32) =
++    if v &&& 1u <> 0u then g.Put(reg, 0u)
++
+ /// Handle a write to one of the handshake registers.  Returns false if `reg`
+ /// is not one of them.
+ let write (g: Gpu) (reg: int) (v: uint32) : bool =
+     if (forcewakeAckOf g).ContainsKey reg then forcewake g reg v; true
+-    elif resetRegs.Contains reg then resetCtl g reg v; true
++    elif (resetRegsOf g).Contains reg then resetCtl g reg v; true
++    elif isMcrSemaphore g reg then mcrSemaphoreWrite g reg v; true
+     elif selfClear.Contains reg then g.Put(reg, 0u); true
+     elif wellFamily.ContainsKey reg then powerWell g reg v; true
+     elif dbufRegs.Contains reg || (g.Desc.DbufSlices > 2 && adlpDbuf.Contains reg) then dbuf g reg v; true
+--- a/fakegpu/Core/IntelModel.fs
++++ b/fakegpu/Core/IntelModel.fs
+@@ -121,6 +121,11 @@
+             if g.Desc.PowerWells = Platform.XelpdWells then b.PutU32(0x42000, I915_ADLP_FUSE_STATUS)
+             // GMD_ID: IP versions and steppings (always-on, read-only).
+             for (off, v) in g.Desc.GmdIds do b.PutU32(off, v)
++            // Pre-locked GuC WOPCM per GT: DMA_GUC_WOPCM_OFFSET | VALID,
++            // GUC_WOPCM_SIZE | LOCKED.
++            for (gt, baseK, sizeK) in g.Desc.GucWopcm do
++                b.PutU32(gt + 0xC340, (baseK * 1024u) ||| 1u)
++                b.PutU32(gt + 0xC050, (sizeK * 1024u) ||| 1u)
+             if g.Desc.Laptop then
+                 // Laptop BIOS programs the panel PWM from the VBT (200 Hz on
+                 // the 19.2 MHz PCH raw clock) at its default level, output off
+--- a/fakegpu/Core/Lint.fs
++++ b/fakegpu/Core/Lint.fs
+@@ -91,7 +91,9 @@
+ /// are reserved for GGTT on display 12 (PAT bits 53:52 are MTL+ only).
+ let onPte (g: Gpu) (page: int64) (pte: uint64) =
+     if g.Opts.HwLint && pte &&& 1UL <> 0UL then
+-        if pte &&& 0xFFCUL <> 0UL || (pte >>> 46) <> 0UL then
++        // MTL+ (graphics 12.70): bits 53:52 are the PAT index (MTL_GGTT_PTE_PAT0/1).
++        let hi = if g.Desc.GraphicsVer >= 1270 then (pte >>> 46) &&& ~~~0xC0UL else pte >>> 46
++        if pte &&& 0xFFCUL <> 0UL || hi <> 0UL then
+             report g "ggtt_pte_reserved_bits" (int page)
+                 ("GGTT PTE page 0x" + page.ToString("x") + " = 0x" + pte.ToString("x16") + ": reserved bits set")
+ 
+--- a/fakegpu/Core/Mmio.fs
++++ b/fakegpu/Core/Mmio.fs
+@@ -45,7 +45,8 @@
+         match PowerMgmt.read g reg with
+         | Some v -> v
+         | None ->
+-        if reg = I915_GEN11_GFX_MSTR_IRQ then Irq.mstrRead g
++        if Display.isMcrSemaphore g reg then Display.mcrSemaphoreRead g reg
++        elif reg = I915_GEN11_GFX_MSTR_IRQ then Irq.mstrRead g
+         elif reg = I915_GEN11_DISPLAY_INT_CTL then Irq.intCtlRead g
+         elif reg >= 0x70000 && reg < 0x74000 && (reg &&& 0xFFF) <= 0x44 then
+             let pipe = (reg - 0x70000) / 0x1000
+--- a/fakegpu/Core/Platform.fs
++++ b/fakegpu/Core/Platform.fs
+@@ -120,6 +120,13 @@
+       /// to learn the IP versions and steppings (intel_ipver_early_init,
+       /// probe_gmdid_display).  Empty on older parts (no GMD_ID).
+       GmdIds: (int * uint32) list
++      /// GuC WOPCM partition the firmware pre-locks per GT (GuC deprivilege):
++      /// (GT GSI offset, base KiB, size KiB); the registers are GSI (below
++      /// 0x40000), so the media GT's sit at 0x380000 + 0xC340 / 0xC050.  i915 needs it locked on parts
++      /// with a media GT ("Unlocked WOPCM regs with media GT") and cannot
++      /// rewrite it (GUC_SHIM_CONTROL2.GUC_IS_PRIVILEGED clear).  Empty: i915
++      /// partitions the WOPCM itself.
++      GucWopcm: (int * uint32 * uint32) list
+       /// MMIO register space i915 maps from BAR0 (2 MiB iGPU, 4 MiB dGPU).
+       MmioSize: int
+       /// PCI revision ID of the production part (i915 maps it to the GT /
+@@ -154,7 +161,7 @@
+       // dual-channel DDR4-3200, QGV DDR4-2133..3200
+       DramType = 0u; DramChannels = 2u
+       QgvPoints = [| (64u, 15u, 15u, 8u, 35u); (80u, 19u, 19u, 10u, 43u); (88u, 21u, 21u, 11u, 47u); (96u, 22u, 22u, 12u, 52u) |]
+-      MemInfoMmio = false; MaxDc = 4; GmdIds = []
++      MemInfoMmio = false; MaxDc = 4; GmdIds = []; GucWopcm = []
+       MmioSize = 0x200000
+       // 0x0C: ADL-S GT D0 / display C0, ADL-P display D0 ("rev 0c" in lspci)
+       PciRevision = 0x0Cuy
+@@ -272,6 +279,12 @@
+         // A0..B0/C0 workaround windows (intel_gt_mcr.c, intel_rc6.c,
+         // i915_perf.c, intel_display_wa.c).
+         GmdIds = [ (0xD8C, gmdId 12 70 4); (0x380D8C, gmdId 13 0 8); (0x510A0, gmdId 14 0 8) ]
++        // [DERIVED] the 4 MiB WOPCM split between the GuCs of the primary GT
++        // and the media GT (GSI 0x380000): 1 MiB each after the reserved
++        // low area, inside MAX_WOPCM_SIZE less the context reserve, as
++        // __check_layout requires.  Replace with a real MTL capture ("GuC
++        // WOPCM is already locked [..]") when one exists.
++        GucWopcm = [ (0, 1024u, 1024u); (0x380000, 3072u, 1024u) ]
+         MmioSize = 0x400000
+         PciRevision = 0x08uy
+         TcVbt = [||]; TcPllRegs = []
+--- a/fakegpu/Core/Regs.fs
++++ b/fakegpu/Core/Regs.fs
+@@ -48,6 +48,12 @@
+       0x38A560, 0x380D70
+       0x38A618, 0x380DF8 ]
+ let I915_RESET_CTL_REGS = [ 0x20D0; 0x220D0; 0x1C00D0; 0x1D00D0; 0x1C80D0 ]
++/// Graphics 12.70+ adds CCS0 (GEN12_COMPUTE0_RING_BASE 0x1A000) and the
++/// media GT's GSC engine (MTL_GSC_RING_BASE 0x11A000; not a GSI register,
++/// so no media offset) to the engine RING_RESET_CTL set.
++let I915_RESET_CTL_REGS_MTL = I915_RESET_CTL_REGS @ [ 0x1A0D0; 0x11A0D0 ]
++/// MTL_STEER_SEMAPHORE (GSI): the primary GT's and the media GT's.
++let I915_MCR_SEMAPHORES = [ 0xFD0; 0x380FD0 ]
+ let I915_SELF_CLEAR_REGS = [ 0x941C ]
+ /// Reset values (ADL-S).  IMRs reset to all-masked; GUC_STATUS reports the
+ /// GuC MIA core held in reset (GS_MIA_IN_RESET) since no GuC firmware runs.
+--- a/fakegpu/Core/Tests/Tests.fs
++++ b/fakegpu/Core/Tests/Tests.fs
+@@ -4,6 +4,18 @@
+ open System.IO
+ open FakeGpu
+ open FakeGpu.Regs
++
++
++/// Scratch directory for files the tests write: $FAKEGPU_TEST_TMP, else
++/// test-scratch next to the test assembly (no machine-specific absolute paths;
++/// works when the suite is offloaded to another host).
++let testScratch =
++    let d =
++        match Environment.GetEnvironmentVariable "FAKEGPU_TEST_TMP" with
++        | null | "" -> Path.Combine(AppContext.BaseDirectory, "test-scratch")
++        | v -> v
++    Directory.CreateDirectory d |> ignore
++    d
+ 
+ let mutable failures = 0
+ let mutable passes = 0
+@@ -333,7 +345,7 @@
+         check "scanout fmt" (l.StartsWith(sprintf "[vfio-fakegpu] i915 scanout dma-unmap pipe=A plane=1 ggtt=0x302000 size=1024x768 stride=4096 tile=linear fmt=0x4000000 checksum=0x%08x samples=%d" (fst expected) (snd expected)))
+     | None -> ()
+     check "passed" h.M.Passed
+-    let proof = Path.Combine("/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackB", "proof.txt")
++    let proof = Path.Combine(testScratch, "proof.txt")
+     let h2 = Harness(fun o -> { o with Proof = Some proof })
+     h2.M.Stop()
+     check "fail line" (h2.Logs |> Seq.exists (fun l -> l = "[vfio-fakegpu] FAIL saw_flush=False saw_pixels=False checksum=0x00000000 samples=0"))
+@@ -909,7 +921,7 @@
+     check "no hang" (not (h.Logs |> Seq.exists (fun l -> l.Contains "engine hangs" || l.Contains "invalid instruction")))
+ 
+ let testDumpSeed () =
+-    let dir = "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackB"
++    let dir = testScratch
+     let path = Path.Combine(dir, "state_test.json")
+     let h = Harness(fun o -> { o with DumpState = Some path })
+     h.W32(0x45404, 0x2u)                         // driver requests PW1
+@@ -1080,7 +1092,7 @@
+     checkEq "lint off by default" [] (lintLines d)
+ 
+ let testFrameDump () =
+-    let dir = "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackB/frames_test"
++    let dir = Path.Combine(testScratch, "frames_test")
+     if Directory.Exists dir then Directory.Delete(dir, true)
+     let h = Harness(fun o -> { o with FrameDumpDir = Some dir; FrameDumpMax = 2 })
+     let ram = h.Dma.Map(0x40000000UL, 768 * 4096)
+@@ -1187,7 +1199,7 @@
+     checkEq "gmbus stop idle" 0u (hd.R32 0xC5108)
+     // HDMI port: AUX on USBC3 times out
+     // dump/seed carries the external sink's link state and the sink config
+-    let path = "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackB/state_ext_test.json"
++    let path = Path.Combine(testScratch, "state_ext_test.json")
+     let ext = Harness(fun o -> { o with ExtSink = Some "dp:1920x1080" })
+     let x = ext.Model.State.Ext.Value
+     Aux.responseFromG ext.Model.State x [| 0x80uy; 0x01uy; 0x00uy; 0uy; 0x14uy |] |> ignore
+@@ -1959,7 +1971,7 @@
+     let h2 = Harness(fun o -> { o with StolenMb = 128; StolenBase = 0x28000000UL; SeedState = Some seed })
+     checkEq "recorded base pte" 0x28000000UL h2.Model.State.Ggtt.[0x602L]
+     // dumps record the stolen config
+-    let path = "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackB/state_stolen_test.json"
++    let path = Path.Combine(testScratch, "state_stolen_test.json")
+     h.M.DumpState path
+     checkEq "dump stolen roundtrip" (Some(128, 0x30000000UL)) (ModelOptions.seedStolen path)
+ 
+@@ -2098,6 +2110,19 @@
+     checkEq "mtl media fw acks" (1u, 1u) (h.R32 0x380DFC &&& 0xFFFFu, h.R32 0x380DF8 &&& 0xFFFFu)
+     h.W32(0x38A188, 0x00010000u)
+     checkEq "mtl media fw release" 0u (h.R32 0x380DFC &&& 0xFFFFu)
++    // GuC WOPCM pre-locked on both GTs (valid / locked bits set).
++    checkEq "mtl wopcm gt0" (0x100001u, 0x100001u) (h.R32 0xC340, h.R32 0xC050)
++    checkEq "mtl wopcm media" (0x300001u, 0x100001u) (h.R32 0x38C340, h.R32 0x38C050)
++    check "adl wopcm not locked" (List.isEmpty Platform.adlP.GucWopcm)
++    // MCR steering semaphore: read takes it (1), held reads 0, write 1 frees.
++    checkEq "mtl mcr sem take" (1u, 0u) (h.R32 0xFD0, h.R32 0xFD0)
++    checkEq "mtl media mcr sem independent" 1u (h.R32 0x380FD0)
++    h.W32(0xFD0, 1u)
++    checkEq "mtl mcr sem release" 1u (h.R32 0xFD0)
++    // CCS0 and media GSC engine resets handshake (READY_TO_RESET).
++    h.W32(0x1A0D0, 0x00010001u)
++    h.W32(0x11A0D0, 0x00010001u)
++    check "mtl ccs0/gsc reset ready" (h.R32 0x1A0D0 &&& 2u <> 0u && h.R32 0x11A0D0 &&& 2u <> 0u)
+ 
+ let testPlatformHooks () =
+     // Descriptors (Platform.fs) and --platform dg2.
+@@ -2261,7 +2286,7 @@
+     let evs = sink.Events |> Seq.map fst |> List.ofSeq
+     check "sample ev" (List.contains "sample" evs)
+     checkEq "finish last" "finish" (List.last evs)
+-    let dir = "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackB/snap_test"
++    let dir = Path.Combine(testScratch, "snap_test")
+     h.M.DumpSnapshot dir
+     check "snapshot json" (File.Exists(Path.Combine(dir, "snapshot.json")))
+     checkEq "scanout len" (4096L * 16L) (FileInfo(Path.Combine(dir, "scanout_A1.bin")).Length)

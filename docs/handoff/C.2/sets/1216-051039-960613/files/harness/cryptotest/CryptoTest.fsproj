@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Differential test harness for the fsc crypto routines (Crypto*.fs).
+       Assembles the routines in-process, runs them from executable memory and
+       compares against System.Security.Cryptography / BouncyCastle and the
+       published vectors. Run: tools/build/dn run -project tools/cryptotest -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <NoWarn>NU1605;NU1504;FS0009;FS0051</NoWarn>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../compiler/CryptoAsm.fs" />
+    <Compile Include="../../compiler/CryptoHash.fs" />
+    <Compile Include="../../compiler/CryptoAes.fs" />
+    <Compile Include="../../compiler/CryptoChacha.fs" />
+    <Compile Include="../../compiler/CryptoEc.fs" />
+    <Compile Include="../../compiler/Crypto.fs" />
+    <Compile Include="Native.fs" />
+    <Compile Include="Ref.fs" />
+    <Compile Include="Wycheproof.fs" />
+    <Compile Include="Tests.fs" />
+    <Compile Include="TestsAes.fs" />
+    <Compile Include="TestsChacha.fs" />
+    <Compile Include="TestsEc.fs" />
+    <Compile Include="TestsPk.fs" />
+    <Compile Include="TestsCavp.fs" />
+    <Compile Include="TestsTiming.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="vectors/*.json" CopyToOutputDirectory="PreserveNewest" LinkBase="vectors" />
+    <None Include="vectors/cavp/*.rsp" CopyToOutputDirectory="PreserveNewest" LinkBase="vectors/cavp" />
+  </ItemGroup>
+</Project>

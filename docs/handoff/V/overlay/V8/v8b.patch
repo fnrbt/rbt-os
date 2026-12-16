@@ -1,0 +1,56 @@
+--- a/os/bdev.fs
++++ b/os/bdev.fs
+@@ -80,47 +80,13 @@
+ let bdevDeadline (us: int) = cpuRdtsc () + us * bdevTscPerUs ()
+ let bdevExpired (deadline: int) = if cpuRdtsc () > deadline then 1 else 0
+ 
+-// sync with a real timeout: returns the event value, or NOT_READY once
+-// timeoutTsc ticks pass without the event (proc.fs's sync only re-checks
+-// the event at the deadline and goes back to sleep).
++// sync with a timeout of timeoutTsc ticks: the event value, or NOT_READY
++// once they pass. proc.fs's timed sync does exactly this now (it used to go
++// back to sleep at the deadline), so this is RC.3's syncUntil: bdev no longer
++// copies the scheduler's sleep path (procState / schedLock / processSwitch),
++// whose double-check ran trySync under schedLock (L's self-deadlock).
+ let bdevSyncFor (evt: Event) (timeoutTsc: int) : int =
+-    let r = trySync evt
+-    if r <> NOT_READY then r
+-    else
+-    let myPid = getMyPid ()
+-    let d = procDesc myPid
+-    let deadline = cpuRdtsc () + timeoutTsc
+-    let mutable result = NOT_READY
+-    let mutable expired = 0
+-    while result = NOT_READY && expired = 0 do
+-        spinLock schedLock
+-        ptrWrite64 (d + procState) PROC_SLEEPING
+-        registerWaiters evt myPid
+-        let r2 = trySync evt
+-        if r2 <> NOT_READY then
+-            clearWaiters evt
+-            ptrWrite64 (d + procState) PROC_RUNNING
+-            spinUnlock schedLock
+-            result <- r2
+-        else
+-            ptrWrite64 (d + procWakeDeadline) deadline
+-            let cpuId = getLapicId ()
+-            if cpuId = bspLapicId then
+-                let schedD = procDesc 0
+-                currentPid <- 0
+-                setMyPid 0
+-                processSwitch (d + procSaveRSP) (schedD + procSaveRSP) (ptrRead64 (schedD + procCtxPtr))
+-            else
+-                ptrWrite32 (perCpuTable + cpuId * perCpuEntrySize + 40) 1
+-                let save = perCpuTable + cpuId * perCpuEntrySize + 8
+-                let ctxVal = ptrRead64 (perCpuTable + cpuId * perCpuEntrySize + 32)
+-                setMyPid 0
+-                processSwitch (d + procSaveRSP) save ctxVal
+-            clearWaiters evt
+-            result <- trySync evt
+-            if result = NOT_READY && cpuRdtsc () >= deadline then expired <- 1
+-    ptrWrite64 (d + procWakeDeadline) 0
+-    result
++    syncUntil evt (int64 (cpuRdtsc ()) + int64 (if timeoutTsc < 1 then 1 else timeoutTsc))
+ 
+ // ----------------------------------------------------------------------------
+ // Device registry (one entry per namespace / SATA disk)

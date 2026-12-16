@@ -1,21 +1,45 @@
-Track M overlay: M3, NOT submitted. Buf capabilities + large bufs + bufcap gate item.
+Track M unsubmitted overlays, 2026-12-16 wind-down. Each subdir is a full-file overlay using repo-relative paths.
+Submit with tools/wave/w selftest/submit <TRACK> <dir>, using the descriptions in ../desc/.
 
-Files (full copies, repo-relative):
-  os/ipc.fs, os/proc.fs, os/mbench.fs        M3 on top of M2 (these copies already CONTAIN M2's changes)
-  scripts/mbench_check.sh                     M2's checker + phase 10 (caps) + phase 11 (big bufs) + no-STRICT check
-  scripts/bufcap_audit.sh                     new: scans OS logs under a dir for [BUFCAP] lines; rc 1 on STRICT
-  fakegpu/harness/check_all.sh                + item `bufcap-audit` after the final wait_all (copied from the
-                                              post-compiler-move tree, i.e. baseline bb5b678 + git 89dcf4b paths)
+The chain, in order: M2 -> M3 -> (M4) ; M3 -> M6a -> M8 -> M7a
 
-Baseline: os files = baseline bb5b678924e39d87 + pending M2/1215-015142-1221337 (w rebase reported 0 changes needed).
-Submit as: w submit M3 <overlay> --after M2 --test 'bash scripts/mbench_check.sh'
-(the overlay has full M2+M3 copies; submit diffs against shared+M2, same as U4 did).
-
-State:
-  - Typecheck: first build found one error (ringRecvBuf used `sync` before its definition) -> FIXED (moved after `sync`).
-    The rebuild after that never got a build slot (wind-down). So: NOT yet known to compile cleanly, NOT run.
-  - Unit-tested: scripts/bufcap_audit.sh on synthetic logs (rc 0 with implicit only, rc 1 with a STRICT line).
-  - Test command: MBC_ROOT=<repo> MBC_OS=<dir with repo os/*.fs + os/files.txt overlaid with these>
-      MBC_DIR=<scratch> bash scripts/mbench_check.sh   -> expect "MBC PASS ... | caps OK | big bufs OK"
-  - Also re-run U4's scripts/blkfs_check.sh and V's scripts/storage/test_storage.sh on top (bufAddr semantics
-    unchanged for contiguous bufs, so no regressions expected).
+M2/  The fix for wave 1216-084121, where R held M2 as a CULPRIT. Its scripts named /usr/share/OVMF/OVMF_CODE_4M.fd
+     literally; they now `source scripts/hostfiles.sh` and use "$OVMF_CODE". Otherwise it is identical to the
+     pending M2/1216-044614-682714, so resubmit with `--replace --after M`.
+     Tests: 'bash scripts/mbench_check.sh', 'bash scripts/smp_yield_stress.sh'.
+     State: the code passed selftest earlier as M2/1216-044614; the OVMF line is the only change. The new selftest
+     was killed by the wind-down after waiting for VMs.
+     Expected WARN: drops 15 pre-wave lines in base/ipc/mbench/proc. These are M2's intended rewrites.
+M3/  Pending M3/1216-023816 plus the same OVMF fix. Resubmit with `--replace --after M2`.
+     Test: 'bash scripts/mbench_check.sh'.
+M4/  Pending M4/1216-031712 plus the OVMF fix in blkfs_check.sh. Resubmit with `--replace --after M3,U4`.
+     Tests: blkfs_check.sh smp1, BFC_SMP=4 blkfs_check.sh, and 'bash scripts/storage/test_storage.sh q35-jfs'.
+M6a/ Msg handles ((gen<<16)|idx, >= 0x10000). Not yet submitted. Use `--after M3`.
+     Tests: 'MCC_KVM=1 bash scripts/msgcap_check.sh', 'bash scripts/mbench_check.sh'. Compiled and passed msgcap
+     earlier in the day, before the OVMF fix.
+M8/  A verbatim move of the GC heap and graph-copy code into the new os/rt_heap.fs (files.txt lists it after
+     ipc.fs). Use `--after M6a`. Same two tests. Compiled earlier. rt_heap.fs is under RC.23's ratchet: <= 900
+     code lines, may only shrink.
+M7a/ ipc.fs moves onto OS layer v1, and the fsc cleaner machinery moves into rt.fs. This merges the earlier M7a
+     and M.rtc into one set. Description: ../desc/m7adesc.txt.
+     --after: M8, RC.22, RB8/1216-102248-1703088, Tb, RB3.7/1216-104537-2509315, RC.30/1216-104211-2398994.
+     Tests: 'MCC_KVM=1 bash scripts/msgcap_check.sh', 'bash scripts/mbench_check.sh'.
+     STATE:
+     - The fsc full OS compile passes (EXIT=0). It was built on the hand-composed tree
+       trackM/merge/m7rtc = the RC.22 layer chain + M2..M8 + RB8 + Tb's i2c_hid + this overlay, with a local
+       stand-in for RC.30's kIsNull / spinLockK / overlay. In that build, rt.fs had the RB3.4/3.5/3.7 hunks
+       reverted, because the test tree lacked RB3.3's stubs.fs (CodePtr).
+     - The overlay's rt.fs is 3-way merged onto RB3.4+3.5+3.7. Its #if RBT cleaner section takes RB3's rbt
+       bodies; the #else (fsc) section is M's. RB3.7's fsc placeholders for gcPressureAdd / gcCleanersLiveAll
+       are removed, and M's direct bodies replace them.
+     - input.fs and kernel.fs include T's hunks (INPUT_SW, btnStart) and Tb's inputBackoff, with inputTight
+       converted to ringCapacity / ringUsed.
+     - NOT YET BOOT-TESTED after the fix below. The first boot of this tree hit a UEFI-time #PF (RSP=0,
+       CR2=-8) in cleanerKindWithAdopt. Cause: ipc.fs's module-level `let bufKind = cleanerKindWithAdopt ...`
+       runs at module init, before pageInit, and rtCleanersInit called pageAlloc. Fix (in this overlay): the
+       kind table is a boot-heap array, rtKindTab : int64[] of 2*256 entries, and cleanerKindWithAdopt no
+       longer allocates pages. The cell page and lock are still made lazily in rtCleanersInit, which
+       rtCellGet calls. The re-test (msgcap + mbench) was killed while it was still waiting for a VM.
+     - Host build (RB6's hb30 scripts): ipc.fs's only remaining host errors were kStruct/rtLock, now
+       overlay/spinLockK (RC.30); the CML WaitFlag ptrRead32/ptrWrite32 (M7b); and kCopy int64<bytes> in the
+       old stand-in (fixed in RB6.hb.2).

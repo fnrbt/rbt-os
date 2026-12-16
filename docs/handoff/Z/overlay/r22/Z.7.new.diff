@@ -1,0 +1,168 @@
+--- a/os/ap.fs
++++ b/os/ap.fs
+@@ -933,7 +933,6 @@
+ let panicReport () =
+     putFlush ()             // this CPU's unfinished line first (track Z)
+     panicActive <- 1
+-    putcHookActive <- 0     // no screen-console hook, no line lock: raw serial
+     logRingFlushMine ()
+     putcSmp <- 0
+     logRingSmp <- 0
+--- a/os/base.fs
++++ b/os/base.fs
+@@ -118,15 +118,6 @@
+         ready <- portIn8 (com1 + 5) &&& 0x20
+         spins <- spins - 1
+ 
+-// Console mirror hook: every byte putc sends to COM1 is also handed to
+-// putcHook while putcHookActive = 1 (gfx.fs's screen console sets both once
+-// the GPU is bound; until then this is a no-op). putcHookBusy stops
+-// re-entrancy: output printed from inside the hook goes to serial only.
+-// The hook sees the raw byte stream, including the 13 that precedes each 10.
+-let mutable putcHook : int -> unit = fun _ -> ()
+-let mutable putcHookActive = 0
+-let mutable putcHookBusy = 0
+-
+ // ---------------------------------------------------------------------------
+ // Log ring: every byte putc emits is also kept in memory, for the panic
+ // screen (last lines) and, once page.fs moves it into a fixed reserved
+@@ -211,28 +202,8 @@
+     while 1 = 1 do
+         cpuHlt ()
+ 
+-// SMP: the hook (screen console) is not reentrant, so it runs under a lock
+-// word ([0]) with an owner tag ([1] = LAPIC ID + 1). Another CPU spins; the
+-// owner re-entering (a print from inside the hook, or an ISR) skips the hook,
+-// as putcHookBusy did on one CPU. The hook is installed only after lapicInit,
+-// so reading the LAPIC ID here is safe.
+-let putcHookLock : int[] = Array.zeroCreate 2
+-let putcCpuTag () = ((ptrRead32 ((0xFEE <<< 20) + 0x20)) >>> 24) + 1
+-
+-let putcRunHookLocked (lk: int) (c: int) (me: int) =
+-    while cpuXchg64 lk 1 <> 0 do
+-        cpuPause ()
+-    ptrWrite64 (lk + 8) me
+-    putcHookBusy <- 1
+-    putcHook c
+-    putcHookBusy <- 0
+-    ptrWrite64 (lk + 8) 0
+-    ptrWrite64 lk 0
+-
+-let putcRunHook (c: int) =
+-    let lk = objAddr putcHookLock + 16
+-    let me = putcCpuTag ()
+-    if ptrRead64 (lk + 8) <> me then putcRunHookLocked lk c me
++// Console lock owner tag: LAPIC ID + 1 (0 = free).
++let putcCpuTag () = ((mmioRd32 lapicMmio 0x20) >>> 24) + 1
+ 
+ // SMP: whole lines, not single bytes, are atomic. Once APs run (bootAPs sets
+ // putcSmp), a CPU takes the line lock ([0] = test-and-set flag, [1] = owner
+@@ -273,7 +244,6 @@
+     serialWait ()
+     portOut8 com1 c
+     logRingPut c
+-    if putcHookActive = 1 then putcRunHook c
+     if putcSmp = 1 && c = 10 then putcLineRelease ()
+ 
+ // ---------------------------------------------------------------------------
+@@ -316,44 +286,43 @@
+         cpuPause ()
+         logRingTake lk (spins + 1)
+ 
+-let putcWire (c: int) (hook: int) =
++let putcWire (c: int) =
+     serialWait ()
+     portOut8 com1 c
+     logRingPutRaw c
+-    if hook = 1 && putcHookActive = 1 then putcRunHook c
+-
+-let rec putcWireFrom (p: KPtr) (i: int) (len: int) (hook: int) =
++
++let rec putcWireFrom (p: KPtr) (i: int) (len: int) =
+     if i < len then
+-        putcWire (kRd8 p (i * 1<bytes>)) hook
+-        putcWireFrom p (i + 1) len hook
++        putcWire (kRd8 p (i * 1<bytes>))
++        putcWireFrom p (i + 1) len
+ 
+ // Under the console lock (lk: [0] flag, [8] owner tag, [16] slot index + 1
+ // whose unfinished line is on the wire, 0 = the wire is at a line start):
+ // break another slot's open line, write this slot's bytes, remember whether
+ // this slot's line is left open.
+-let putcEmitLocked (lk: KPtr) (slot: int) (len: int) (hook: int) =
++let putcEmitLocked (lk: KPtr) (slot: int) (len: int) =
+     let rl = kAdd (kptrOfObj logRingLock) 16<bytes>
+     if logRingSmp = 1 then logRingTake rl 0
+     let p = putcSlotPtr slot
+     let op = int (kRd64 lk 16<bytes>)
+     if op <> 0 && op <> slot + 1 then
+-        putcWire 13 hook
+-        putcWire 10 hook
+-    putcWireFrom (kAdd p 8<bytes>) 0 len hook
++        putcWire 13
++        putcWire 10
++    putcWireFrom (kAdd p 8<bytes>) 0 len
+     if kRd8 p ((7 + len) * 1<bytes>) = 10 then kWr64 lk 16<bytes> 0L
+     else kWr64 lk 16<bytes> (int64 (slot + 1))
+     kWr64 p 0<bytes> 0L
+     if logRingSmp = 1 then kWr64 rl 0<bytes> 0L
+ 
+-let putcEmit (slot: int) (len: int) (hook: int) =
++let putcEmit (slot: int) (len: int) =
+     let lk = kAdd (kptrOfObj putcLineLock) 16<bytes>
+     let me = int64 (putcCpuTag ())
+-    if kRd64 lk 8<bytes> = me then putcEmitLocked lk slot len hook   // re-entered on this CPU
++    if kRd64 lk 8<bytes> = me then putcEmitLocked lk slot len   // re-entered on this CPU
+     else
+         while kXchg64 lk 0<bytes> 1L <> 0L && panicActive = 0 do
+             cpuPause ()
+         kWr64 lk 8<bytes> me
+-        putcEmitLocked lk slot len hook
++        putcEmitLocked lk slot len
+         kWr64 lk 8<bytes> 0L
+         kWr64 lk 0<bytes> 0L
+ 
+@@ -362,20 +331,20 @@
+     let p = putcSlotPtr slot
+     let len = int (kRd64 p 0<bytes>)
+     kWr8 p ((8 + len) * 1<bytes>) c
+-    if c = 10 || len + 1 >= putcLineCap then putcEmit slot (len + 1) (1 - ring3)
++    if c = 10 || len + 1 >= putcLineCap then putcEmit slot (len + 1)
+     else kWr64 p 0<bytes> (int64 (len + 1))
+ 
+-let putcFlushSlot (slot: int) (hook: int) =
++let putcFlushSlot (slot: int) =
+     let len = int (kRd64 (putcSlotPtr slot) 0<bytes>)
+-    if len > 0 then putcEmit slot len hook
++    if len > 0 then putcEmit slot len
+ 
+ // Push the running context's unfinished line (and its ring-3 one) out now:
+ // explicit flush, processExit, panic.
+ let putFlush () =
+     if putcLineBufs <> kptrNull && panicActive = 0 then
+-        putcFlushSlot (putcSlot 0) 1
++        putcFlushSlot (putcSlot 0)
+         let slot = putcSlot 1
+-        if slot <> putcSlot 0 then putcFlushSlot slot 0
++        if slot <> putcSlot 0 then putcFlushSlot slot
+ 
+ // proc.fs, when a proc yields or blocks: push its ring-3 output only. For an
+ // isolated proc's host that is the end of every ring-3 turn, so partial
+@@ -385,7 +354,7 @@
+ let putFlushRing3 () =
+     if putcLineBufs <> kptrNull && panicActive = 0 then
+         let slot = putcSlot 1
+-        if slot <> putcSlot 0 then putcFlushSlot slot 0
++        if slot <> putcSlot 0 then putcFlushSlot slot
+ 
+ // spawn: a reused PID starts with empty slots.
+ let putcLineReset (pid: int) =
+@@ -412,7 +381,7 @@
+     portOut8 com1 c
+     logRingPut c
+ 
+-// Ring-3 putc/drain syscalls: serial and logRing only (no screen hook).
++// Ring-3 putc/drain syscalls: their own slot (see putFlushRing3).
+ let putcSerial (c: int) =
+     if putcLineBufs = kptrNull || panicActive = 1 then putcSerialDirect c
+     else putcBuffered c 1

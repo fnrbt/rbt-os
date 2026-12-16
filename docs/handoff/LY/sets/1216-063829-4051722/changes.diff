@@ -1,0 +1,110 @@
+--- a/os/ap.fs
++++ b/os/ap.fs
+@@ -1162,7 +1162,40 @@
+     portOut8 0x40 (div &&& 0xFF)
+     portOut8 0x40 ((div >>> 8) &&& 0xFF)
+ 
++// ---------------------------------------------------------------------------
++// Sync fairness (QEMU: -fw_cfg name=opt/fsc/synchog,string=1): one proc loops
++// on an event that is always ready (sync returns at once every time), and a
++// second proc sleeps 10 ms three times and reports. On one CPU the second
++// proc only runs if sync's fast path yields now and then (proc.fs).
++// ---------------------------------------------------------------------------
++let mutable hogSyncs = 0
++
++let rec hogLoop (evt: Event) =
++    let _ = sync evt 0
++    hogSyncs <- hogSyncs + 1
++    hogLoop evt
++
++let rec hogVictim (round: int) =
++    let _ = sync Never (tscPerUs * 10000)
++    if round >= 3 then
++        putS "[HOG] PASS victim ran 3 rounds, hog syncs="
++        putd hogSyncs
++        nl ()
++    else hogVictim (round + 1)
++
++let syncHogStart () =
++    let key = fwcfgFind "opt/fsc/synchog"
++    if key <> 0 then
++        let hp = spawn (fun () -> hogLoop (Always 1))
++        let vp = spawn (fun () -> hogVictim 1)
++        putS "[HOG] hog pid="
++        putd hp
++        putS " victim pid="
++        putd vp
++        nl ()
++
+ let irqStormStart () =
++    syncHogStart ()
+     let key = fwcfgFind "opt/fsc/irqstorm"
+     if key <> 0 then
+         fwcfgSel key
+--- a/os/proc.fs
++++ b/os/proc.fs
+@@ -1460,10 +1460,35 @@
+ 
+ // Blocking sync. Not ready: GC safe point (collect while we would block
+ // anyway), then the original blocking path.
++// Fairness: native procs are cooperative and sync returns at once when the
++// event is already ready, so a proc whose source stays ready (an un-acked
++// level IRQ, a flooding ring) would never give up the CPU and starve every
++// other proc on that CPU. After syncFastMax immediate returns in a row a
++// proc yields once (the result is still returned: nothing is lost).
++let syncFastMax = 64
++let syncFastRun : int[] = Array.zeroCreate maxProcs
++
++// one immediate return (ready = 1) or one blocking sync (ready = 0) by pid
++let syncFastBump (pid: int) =
++    let n = syncFastRun.[pid] + 1
++    if n >= syncFastMax then
++        syncFastRun.[pid] <- 0
++        yield_ ()
++    else syncFastRun.[pid] <- n
++
++let syncFastNote (ready: int) =
++    let pid = getMyPid ()
++    let ok = pid > 0 && pid < maxProcs
++    if ok && ready = 1 then syncFastBump pid
++    if ok && ready = 0 then syncFastRun.[pid] <- 0
++
+ let sync (evt: Event) (timeoutTsc: int) : int =
+     let r = trySync evt
+-    if r <> NOT_READY then r
+-    else
++    if r <> NOT_READY then
++        syncFastNote 1
++        r
++    else
++        syncFastNote 0
+         procSafePoint ()
+         syncBlock evt timeoutTsc
+ 
+--- a/scripts/test_os_sync_fair.sh
++++ b/scripts/test_os_sync_fair.sh
+@@ -0,0 +1,24 @@
++#!/usr/bin/env bash
++# Claimed test (track LY): sync fairness on one CPU. fw_cfg opt/fsc/synchog
++# spawns a proc that loops on an always-ready event (sync returns at once
++# every time) and a victim proc that sleeps 10 ms three times. Native procs
++# are cooperative: before the fix the hog never yielded and the victim (and
++# every other proc on the CPU) starved. -smp 1.
++set -u
++ROOT=${ROOT:-$(pwd)}
++W="$ROOT/fakegpu/runs/test-os-sync-fair-$$"
++rm -rf "$W"; mkdir -p "$W"
++WORKDIR=$W BACKEND_MODE=inqemu TRACE=0 TIMEOUT=${TIMEOUT:-150} SMP=1 MEMORY=2048 \
++  QEMU_EXTRA="-fw_cfg name=opt/fsc/synchog,string=1" \
++  DONE_RE='\[HOG\] PASS|KERNEL PANIC' \
++  SEED_STATE=$ROOT/fakegpu/harness/reference/seed_gop_1024x768.json \
++  bash "$ROOT/scripts/run_fake_gpu_vfio_user.sh" > "$W/run.out" 2>&1 || true
++log=$W/fsc-fakegpu-vfio-qemu.log
++if [ ! -s "$log" ]; then tail -5 "$W/run.out"; echo "FAIL: no OS log"; exit 1; fi
++clean() { tr -d '\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g'; }
++if grep -aq "KERNEL PANIC" "$log"; then grep -a -A10 "KERNEL PANIC" "$log" | clean | head -12; echo "FAIL: panic"; exit 1; fi
++grep -a "\[HOG\]" "$log" | clean | head -3
++grep -aq "\[HOG\] hog pid=" "$log" || { echo "FAIL: hog test not started"; exit 1; }
++grep -aq "\[HOG\] PASS victim ran 3 rounds" "$log" || { echo "FAIL: victim starved (sync fast path never yields)"; exit 1; }
++echo "PASS: sync fairness"
++rm -rf "$W"

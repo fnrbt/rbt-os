@@ -1,0 +1,359 @@
+--- a/os/gpu_intel.fs
++++ b/os/gpu_intel.fs
+@@ -90,9 +90,10 @@
+ 
+ // --- Flip polling (TSC cycles).  Defaults until the frame period has been
+ // measured from PIPE_FRMCOUNT (intelMeasureFrame), then derived from it.
+-let mutable intelPollDelay = 100000
+-let mutable intelFlipTimeoutCycles = 200000000
+-let mutable intelFrameCycles = 0   // TSC cycles per refresh (0 = unknown)
++// TSC quantities are int64 (cycle counts exceed 2^31 within a second).
++let mutable intelPollDelay = 100000L
++let mutable intelFlipTimeoutCycles = 200000000L
++let mutable intelFrameCycles = 0L  // TSC cycles per refresh (0 = unknown)
+ 
+ // Debug: exercise GGTT + PLANE_SURF/STRIDE programming with no enabled pipe.
+ // -1 = auto (only when BAR0 carries the fake device's FSGP magic), 0 = off, 1 = on.
+@@ -133,9 +134,11 @@
+         putc hex.[int ((v >>> i) &&& 0xFL)]
+         i <- i - 4
+ 
+-let intelDelay (cycles: int) =
+-    let t0 = cpuRdtsc ()
+-    while cpuRdtsc () - t0 < cycles do
++let intelTsc () : int64 = int64 (cpuRdtsc ())
++
++let intelDelay (cycles: int64) =
++    let t0 = intelTsc ()
++    while intelTsc () - t0 < cycles do
+         cpuPause ()
+ 
+ let intelMemcpy (dst: int) (src: int) (bytes: int) =
+@@ -854,8 +857,8 @@
+ let mutable intelFlushCalls = 0
+ let mutable intelFlushBytes = 0
+ let mutable intelFlushLines = 0
+-let mutable intelFlushCycles = 0   // last call
+-let mutable intelFlushCyclesTotal = 0
++let mutable intelFlushCycles = 0L  // last call
++let mutable intelFlushCyclesTotal = 0L
+ let mutable intelEmitP = 0
+ 
+ let intelE8 (b: int) =
+@@ -929,10 +932,10 @@
+         intelFlushLines <- intelFlushLines + (e - a + 63) / 64
+ 
+ let gpuIntelFlushRange (addr: int) (len: int) =
+-    let t0 = cpuRdtsc ()
++    let t0 = intelTsc ()
+     intelFlushSpan addr len
+     cpuSfence ()
+-    intelFlushCycles <- cpuRdtsc () - t0
++    intelFlushCycles <- intelTsc () - t0
+     intelFlushCyclesTotal <- intelFlushCyclesTotal + intelFlushCycles
+     intelFlushCalls <- intelFlushCalls + 1
+ 
+@@ -1175,9 +1178,9 @@
+     if intelTiling = intelOrigTiling && intelFbStride = intelOrigStrideBytes && intelOrigOffset = 0 && intelOrigFmt = planeFmtXrgb8888 then 1
+     else 0
+ 
+-let mutable intelPreserveCopyCyc = 0
+-let mutable intelPreserveVerifyCyc = 0
+-let mutable intelPreserveFillCyc = 0
++let mutable intelPreserveCopyCyc = 0L
++let mutable intelPreserveVerifyCyc = 0L
++let mutable intelPreserveFillCyc = 0L
+ 
+ let intelLogKeptImage (dstSum: int) =
+     putS "[GPU-INTEL] firmware image kept: "
+@@ -1194,11 +1197,11 @@
+     putx dstSum
+     if dstSum = intelKeptSumSrc then putS " OK" else putS " MISMATCH"
+     putS " (copy="
+-    putd (intelPreserveCopyCyc / 1000)
++    putd (int (intelPreserveCopyCyc / 1000L))
+     putS "kcyc verify="
+-    putd (intelPreserveVerifyCyc / 1000)
++    putd (int (intelPreserveVerifyCyc / 1000L))
+     putS "kcyc shadow+fb1="
+-    putd (intelPreserveFillCyc / 1000)
++    putd (int (intelPreserveFillCyc / 1000L))
+     putS "kcyc)\n"
+ 
+ // Full read-back: our copy of every page the firmware had mapped.
+@@ -1217,19 +1220,19 @@
+         intelTileBox intelFbCpu1 0 0 intelModeW intelModeH 1
+     else
+     intelMapOldPages ()
+-    let t0 = cpuRdtsc ()
++    let t0 = intelTsc ()
+     let mutable k = 0
+     while k < intelFbPages do
+         intelCopyOldPage k
+         k <- k + 1
+-    let t1 = cpuRdtsc ()
++    let t1 = intelTsc ()
+     let dstSum = intelKeptDstSum ()
+-    let t2 = cpuRdtsc ()
++    let t2 = intelTsc ()
+     intelTileBox intelFbCpu0 0 0 intelModeW intelModeH 0
+     intelTileBox intelFbCpu1 0 0 intelModeW intelModeH 1
+     intelPreserveCopyCyc <- t1 - t0
+     intelPreserveVerifyCyc <- t2 - t1
+-    intelPreserveFillCyc <- cpuRdtsc () - t2
++    intelPreserveFillCyc <- intelTsc () - t2
+     intelLogKeptImage dstSum
+ 
+ // ----------------------------------------------------------------------------
+@@ -1437,49 +1440,49 @@
+     elif regs = 1 then intelFlipStatusRegs gfx
+     else 0
+ 
+-let mutable intelLastWaitCycles = 0
++let mutable intelLastWaitCycles = 0L
+ let mutable intelLastWaitFrames = 0
+ // With MSI on, registers are only polled after this long (fallback if the
+ // interrupt is lost): 2 frames once measured; ~2 frames at 60 Hz on a ~3 GHz
+ // TSC before that.
+-let mutable intelMsiGraceCycles = 100000000
++let mutable intelMsiGraceCycles = 100000000L
+ 
+ let intelFrameCount () = intelRd (regPipeFrmCount intelPipe)
+ 
+-let intelWaitFlip (gfx: int) (t0: int) =
+-    let grace = if intelMsiOn = 1 then intelMsiGraceCycles else 0
++let intelWaitFlip (gfx: int) (t0: int64) =
++    let grace = if intelMsiOn = 1 then intelMsiGraceCycles else 0L
+     let mutable st = 0
+-    while st = 0 && cpuRdtsc () - t0 < intelFlipTimeoutCycles do
++    while st = 0 && intelTsc () - t0 < intelFlipTimeoutCycles do
+         gpuYieldPoint ()
+-        st <- intelFlipStatus gfx (if cpuRdtsc () - t0 >= grace then 1 else 0)
++        st <- intelFlipStatus gfx (if intelTsc () - t0 >= grace then 1 else 0)
+         if st = 0 then intelDelay intelPollDelay
+-    intelLastWaitCycles <- cpuRdtsc () - t0
++    intelLastWaitCycles <- intelTsc () - t0
+     st
+ 
+ // Frame period from PIPE_FRMCOUNT (increments at every vblank start): sync
+ // to one edge, time the next.  Flip timeouts / MSI grace then derive from it.
+ let intelWaitFrameEdge () =
+     let f0 = intelFrameCount ()
+-    let t0 = cpuRdtsc ()
+-    while intelFrameCount () = f0 && cpuRdtsc () - t0 < intelFlipTimeoutCycles do
++    let t0 = intelTsc ()
++    while intelFrameCount () = f0 && intelTsc () - t0 < intelFlipTimeoutCycles do
+         gpuYieldPoint ()
+         cpuPause ()
+-    cpuRdtsc ()
++    intelTsc ()
+ 
+ let intelMeasureFrame () =
+     let _ = intelWaitFrameEdge ()
+-    let t0 = cpuRdtsc ()
++    let t0 = intelTsc ()
+     let t1 = intelWaitFrameEdge ()
+     let c = t1 - t0
+-    if c > 0 && c < intelFlipTimeoutCycles / 2 then
++    if c > 0L && c < intelFlipTimeoutCycles / 2L then
+         intelFrameCycles <- c
+-        intelMsiGraceCycles <- 2 * c
+-        intelFlipTimeoutCycles <- 6 * c
+-        intelPollDelay <- c / 64
++        intelMsiGraceCycles <- 2L * c
++        intelFlipTimeoutCycles <- 6L * c
++        intelPollDelay <- c / 64L
+     putS "[GPU-INTEL] vblank period (PIPE_FRMCOUNT): "
+-    putd (c / 1000)
++    putd (int (c / 1000L))
+     putS "kcyc"
+-    if intelFrameCycles = 0 then putS " (not measurable; default timeouts)"
++    if intelFrameCycles = 0L then putS " (not measurable; default timeouts)"
+     nl ()
+ 
+ let mutable intelFlipsMsi = 0
+@@ -1505,7 +1508,7 @@
+ // Wait as a share of one refresh, and vblanks (frame counter) it spanned.
+ let intelLogWaitFrames () =
+     putS " ="
+-    putd ((intelLastWaitCycles * 100) / intelFrameCycles)
++    putd (int ((intelLastWaitCycles * 100L) / intelFrameCycles))
+     putS "% frame, vblanks="
+     putd intelLastWaitFrames
+ 
+@@ -1515,9 +1518,9 @@
+     intelPutHex " PLANE_SURF=" (intelBufGgtt idx)
+     intelLogFlipHow st
+     putS " wait="
+-    putd (intelLastWaitCycles / 1000)
++    putd (int (intelLastWaitCycles / 1000L))
+     putS "kcyc"
+-    if intelFrameCycles > 0 then intelLogWaitFrames ()
++    if intelFrameCycles > 0L then intelLogWaitFrames ()
+     if intelMsiOn = 1 then intelLogIrqState ()
+     nl ()
+ 
+@@ -1529,7 +1532,7 @@
+     intelIrqFlagClear ()
+     cpuMfence ()
+     let f0 = intelFrameCount ()
+-    let t0 = cpuRdtsc ()
++    let t0 = intelTsc ()
+     intelWr (regPlaneSurf intelPipe intelPlane) gfx
+     let st = intelWaitFlip gfx t0
+     intelLastWaitFrames <- intelFrameCount () - f0
+@@ -1546,19 +1549,19 @@
+ // to the back buffer and grows gpu_drv's dirty box; after the flip only that
+ // box is copied from the new front into the new back buffer.
+ let mutable intelCopiedBytes = 0
+-let mutable intelTileCycles = 0
+-let mutable intelSyncCycles = 0
+-let mutable intelMirrorCycles = 0
++let mutable intelTileCycles = 0L
++let mutable intelSyncCycles = 0L
++let mutable intelMirrorCycles = 0L
+ 
+ let mutable intelFlushLinesLast = 0
+ 
+ let intelFlushDirtyCached (buf: int) =
+     if gpuDirtyAny = 1 then
+-        let t0 = cpuRdtsc ()
++        let t0 = intelTsc ()
+         let l0 = intelFlushLines
+         intelFlushBox buf gpuDirtyX0 gpuDirtyY0 gpuDirtyX1 gpuDirtyY1
+         cpuSfence ()
+-        intelFlushCycles <- cpuRdtsc () - t0
++        intelFlushCycles <- intelTsc () - t0
+         intelFlushLinesLast <- intelFlushLines - l0
+ 
+ // Aperture (WC) buffers need no clflush, only the sfence that drains the
+@@ -1566,7 +1569,7 @@
+ let intelFlushDirty (buf: int) =
+     if intelIsAper buf = 1 then
+         cpuSfence ()
+-        intelFlushCycles <- 0
++        intelFlushCycles <- 0L
+         intelFlushLinesLast <- 0
+     else intelFlushDirtyCached buf
+ 
+@@ -1595,13 +1598,13 @@
+     putS "B flush="
+     putd intelFlushLinesLast
+     putS " lines/"
+-    putd (intelFlushCycles / 1000)
++    putd (int (intelFlushCycles / 1000L))
+     putS "kcyc tile="
+-    putd (intelTileCycles / 1000)
++    putd (int (intelTileCycles / 1000L))
+     putS "kcyc resync="
+-    putd (intelSyncCycles / 1000)
++    putd (int (intelSyncCycles / 1000L))
+     putS "kcyc mirror="
+-    putd (intelMirrorCycles / 1000)
++    putd (int (intelMirrorCycles / 1000L))
+     putS "kcyc\n"
+ 
+ // Linear: drawing went straight into the back buffer.
+@@ -1693,11 +1696,11 @@
+ 
+ // The new surface is live once PLANE_SURFLIVE reports it (next vblank).
+ let intelSecWaitLive (p: int) =
+-    let t0 = cpuRdtsc ()
+-    while ((intelRd (regPlaneSurfLive p 0)) &&& ~~~0xFFF) <> intelSecGgtt.[p] && cpuRdtsc () - t0 < intelFlipTimeoutCycles do
++    let t0 = intelTsc ()
++    while ((intelRd (regPlaneSurfLive p 0)) &&& ~~~0xFFF) <> intelSecGgtt.[p] && intelTsc () - t0 < intelFlipTimeoutCycles do
+         gpuYieldPoint ()
+         intelDelay intelPollDelay
+-    intelLastWaitCycles <- cpuRdtsc () - t0
++    intelLastWaitCycles <- intelTsc () - t0
+     if ((intelRd (regPlaneSurfLive p 0)) &&& ~~~0xFFF) = intelSecGgtt.[p] then 1 else 0
+ 
+ let intelLogSec (p: int) (st: int) =
+@@ -1716,7 +1719,7 @@
+     intelPutHex " PLANE_CTL=" (intelRd (regPlaneCtl p 0))
+     if st = 1 then putS " live" else putS " TIMEOUT"
+     putS " wait="
+-    putd (intelLastWaitCycles / 1000)
++    putd (int (intelLastWaitCycles / 1000L))
+     putS "kcyc\n"
+ 
+ // ----------------------------------------------------------------------------
+@@ -1725,11 +1728,11 @@
+ // panel on with the backlight lit (the takeover case): nothing is
+ // re-sequenced then.  PSR is never enabled.
+ // ----------------------------------------------------------------------------
+-let intelPollCap = 4000 * 1000000      // TSC cycles: bound for ms-scale sequences
++let intelPollCap = 4000000000L        // TSC cycles: bound for ms-scale sequences
+ 
+ let intelWaitBits (reg: int) (mask: int) (want: int) =
+-    let t0 = cpuRdtsc ()
+-    while ((intelRd reg) &&& mask) <> want && cpuRdtsc () - t0 < intelPollCap do
++    let t0 = intelTsc ()
++    while ((intelRd reg) &&& mask) <> want && intelTsc () - t0 < intelPollCap do
+         intelDelay intelPollDelay
+     if ((intelRd reg) &&& mask) = want then 1 else 0
+ 
+@@ -1816,8 +1819,8 @@
+ 
+ let intelWaitFrames (n: int) =
+     let f0 = intelRd (regPipeFrmCount intelPipe)
+-    let t0 = cpuRdtsc ()
+-    while ((intelRd (regPipeFrmCount intelPipe)) - f0) &&& 0xFFFFFFFF < n && cpuRdtsc () - t0 < intelPollCap do
++    let t0 = intelTsc ()
++    while ((intelRd (regPipeFrmCount intelPipe)) - f0) &&& 0xFFFFFFFF < n && intelTsc () - t0 < intelPollCap do
+         intelDelay intelPollDelay
+ 
+ // VBT delays (100 us units) into PP_ON/OFF_DELAYS; power-cycle delay
+@@ -1829,14 +1832,14 @@
+         intelWr (regPpOffDelays 0) ((vbtT10 <<< 16) ||| vbtT9)
+     let cycle = gpuMin 31 ((vbtT11T12 + 999) / 1000)
+     let ctl = ((intelRd (regPpControl 0)) &&& ~~~0x1F0) ||| (cycle <<< 4) ||| 3
+-    let t0 = cpuRdtsc ()
++    let t0 = intelTsc ()
+     intelWr (regPpControl 0) ctl
+     let ok = intelWaitBits (regPpStatus 0) ppOnIdleMask ppOnIdle
+     intelPutHex "[GPU-INTEL] eDP panel power-up: PP_CONTROL=" ctl
+     intelPutHex " PP_STATUS=" (intelRd (regPpStatus 0))
+     if ok = 1 then putS " on" else putS " TIMEOUT"
+     putS " after "
+-    putd ((cpuRdtsc () - t0) / 1000)
++    putd (int ((intelTsc () - t0) / 1000L))
+     putS "kcyc\n"
+     ok
+ 
+@@ -2065,18 +2068,18 @@
+     let back = 1 - intelFront
+     let bb = intelBufCpu back
+     intelShadowPrepare ()
+-    let t0 = cpuRdtsc ()
++    let t0 = intelTsc ()
+     intelTileDirty bb
+-    intelTileCycles <- cpuRdtsc () - t0
++    intelTileCycles <- intelTsc () - t0
+     intelFlushDirty bb
+-    let t1 = cpuRdtsc ()
++    let t1 = intelTsc ()
+     intelMirrorDirty ()
+-    intelMirrorCycles <- cpuRdtsc () - t1
++    intelMirrorCycles <- intelTsc () - t1
+     let st = intelFlipTo back
+     if intelFlips <= 8 then intelLogFlip back st
+-    let t2 = cpuRdtsc ()
++    let t2 = intelTsc ()
+     intelResync (intelBufCpu (1 - back)) bb
+-    intelSyncCycles <- cpuRdtsc () - t2
++    intelSyncCycles <- intelTsc () - t2
+     if intelFlips <= 8 then intelLogPresent ()
+     gpuFbAddr <- intelDrawBuf ()
+     gpuDirtyClear ()
+@@ -2153,8 +2156,8 @@
+ let intelDbgRun () =
+     putS "[GPU-INTEL] debug: exercising GGTT/PLANE_SURF on pipe A (no pipe enabled)\n"
+     intelPipe <- 0
+-    intelPollDelay <- 2000000
+-    intelFlipTimeoutCycles <- 20000000
++    intelPollDelay <- 2000000L
++    intelFlipTimeoutCycles <- 20000000L
+     intelReadMode 0
+     intelDbgModeDefaults ()
+     let ok = intelAllocFbs ()

@@ -1,0 +1,7 @@
+RESTART NOTICE 3 (2026-12-16 ~03:37): the coordinator's session died at about 03:35 and took every agent, b job, VM, waiter and the wave daemon with it. The machine is idle (load 0.4, 29 GB free).
+Wave 1216-032604 shows RUNNING but its processes are dead: R cleans it up and reruns it.
+EVERY TRACK:
+1. Re-check all your background waiters and b jobs. Assume they're dead: `b jobs` shows what finished. Restart anything unfinished. With detached b jobs (383867d), finished results are on disk under .cache/b/jobs/<id>.
+2. Don't resubmit sets that are already queued (`w status` lists them). Sets you meant to replace or submit, submit now unless R says a wave is starting.
+3. Rules unchanged: common_brief.txt; the heap RULE (no proc-heap pointers in module mutables); `b slot --remote-ok` for pure compile/test commands; at most 3 queued b slot commands per track.
+4. Reply "RESUMED <TRACK>" to main with a one-line state, then continue your plan.

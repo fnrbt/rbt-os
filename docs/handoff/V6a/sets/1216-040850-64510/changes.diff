@@ -1,0 +1,97 @@
+--- a/os/acpi_svc.fs
++++ b/os/acpi_svc.fs
+@@ -707,26 +707,14 @@
+ let mutable brBus = 0
+ let mutable brDev = 0
+ let mutable brFn = 0
++// The bridge whose secondary bus is bus (from the boot PCI table, pci_enum.fs)
+ let findParentBridge (bus: int) : bool =
+-    let mutable found = false
+-    let mutable b = 0
+-    while b < bus && not found do
+-        let mutable d = 0
+-        while d < 32 && not found do
+-            let mutable f = 0
+-            while f < 8 && not found do
+-                let id = pciRead32 b d f 0
+-                if (id &&& 0xFFFF) <> 0xFFFF then
+-                    let ht = (pciRead32 b d f 0x0C >>> 16) &&& 0x7F
+-                    if ht = 1 && ((pciRead32 b d f 0x18 >>> 8) &&& 0xFF) = bus then
+-                        found <- true
+-                        brBus <- b
+-                        brDev <- d
+-                        brFn <- f
+-                f <- f + 1
+-            d <- d + 1
+-        b <- b + 1
+-    found
++    let i = pciBridgeToBus bus
++    if i >= 0 then
++        brBus <- pciBusOf i
++        brDev <- pciDevOf i
++        brFn <- pciFnOf i
++    i >= 0
+ let rec acpiNodeForBus (bus: int) : int =
+     let h = hostBridgeFor bus
+     if h >= 0 then h
+@@ -1119,33 +1107,34 @@
+     let sok = aErr = 0
+     aErr <- 0
+     adevPrint n h hf st sf sok
++// INTx routes of every function on any bus (bridged ones via the swizzle);
++// the route is computed before anything of the line is printed
++let logRoute (b: int) (d: int) (f: int) =
++    let pin = (pciRead32 b d f 0x3C >>> 8) &&& 0xFF
++    if pin >= 1 && pin <= 4 then
++        let v = routeIrq b d pin 0
++        putS "[acpi] INTx "
++        putx8 b
++        putS ":"
++        putd d
++        putS "."
++        putd f
++        putS " pin "
++        putd pin
++        if v < 0 then putS " -> none"
++        else
++            putS " -> gsi "
++            putd (v &&& 0xFFFFFF)
++            putS " level="
++            putd ((v >>> 25) &&& 1)
++            putS " low="
++            putd ((v >>> 24) &&& 1)
++        nl ()
+ let logRoutes () =
+-    let mutable d = 0
+-    while d < 32 do
+-        let mutable f = 0
+-        while f < 8 do
+-            let id = pciRead32 0 d f 0
+-            if (id &&& 0xFFFF) <> 0xFFFF then
+-                let pin = (pciRead32 0 d f 0x3C >>> 8) &&& 0xFF
+-                if pin >= 1 && pin <= 4 then
+-                    let v = routeIrq 0 d pin 0
+-                    putS "[acpi] INTx 00:"
+-                    putd d
+-                    putS "."
+-                    putd f
+-                    putS " pin "
+-                    putd pin
+-                    if v < 0 then putS " -> none"
+-                    else
+-                        putS " -> gsi "
+-                        putd (v &&& 0xFFFFFF)
+-                        putS " level="
+-                        putd ((v >>> 25) &&& 1)
+-                        putS " low="
+-                        putd ((v >>> 24) &&& 1)
+-                    nl ()
+-            f <- f + 1
+-        d <- d + 1
++    let mutable i = 0
++    while i < pciCount () do
++        logRoute (pciBusOf i) (pciDevOf i) (pciFnOf i)
++        i <- i + 1
+ 
+ // Linux's pci_link driver disables every interrupt link when it binds and
+ // re-enables it (_SRS) on first use; do the same so _STA/_CRS agree with it

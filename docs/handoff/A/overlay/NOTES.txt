@@ -1,21 +1,67 @@
-Track A unsubmitted work (not in any pending set)
+Track A unsubmitted work (wind-down 2026-12-16). Not in any pending set.
+Each subdirectory holds repo-relative paths. Copy it over the tree in the order given.
 
-fakegpu/qemu/device/tree/hw/audio/hda-intel-hdmi.c
-  State: edited, NOT COMPILED, NOT TESTED. The QEMU build was killed at wind-down.
-  Base: the shared-tree copy of 2026-12-15 (identical to the shared file when the
-  edit started). Diff: ../docs/hdmi-codec-pattern-check.diff.
-  What it adds:
-  - A per-converter pcmpat pattern check for the iDisp codec (16-bit stereo only),
-    the same as hda-realtek-alc.c.
-  - Route tracking. A frame counts as "sink" when all of these hold: the converter
-    has DIGEN set, a pin has OUT enabled and its conn_sel equals this converter,
-    and the pin's port has AUDIO_OUTPUT_ENABLE (codec PD) from the GPU model.
-    ELD valid is not required (i915 leaves the hardware ELD invalid).
-  - Whether an audio infoframe was transmitted (DIP packet 0, type 0x84, xmit set).
-  - A log line when the stream stops (or on a stream change, or a link reset in D3):
-    "hda-intel-hdmi: playback seq N cvt 0xNN tag T fmt F frames .. pattern ok .. bad ..
-     tail .. lead-zero .. sink .. pin 0xNN port P ch C infoframe I"
-  - Migration fields are added to vmstate. version_id was not bumped; consider
-    bumping it.
-  Purpose: frame-exact verification of OS HDMI/DP playback (coordinator task 1).
-  The codec goes in through Q (the QEMU tree owner), like Q3.
+A-sockfix/   fakegpu/multi/audio/host.sh  (+ SET_DESC.txt)
+  What: the fix that pending set A/1215-032733-2163513 needs. The jack-relay QMP socket
+  goes through audio_sock(). When $DEV_DIR/audio-qmp.sock would be >= 100 bytes, that
+  function points a short symlink ~/.cache/fsc-sock/<sha1(DEV_DIR)[:16]> at DEV_DIR and
+  uses it, pruning stale links.
+  Why: wave selftest trees run claims under .../selftest/tree/fakegpu/runs/..., so the
+  socket path was 136 bytes, over the 108-byte UNIX limit. QEMU refused to start, and A's
+  two analog claims failed in selftest-A-1216-084600 (claim_A_2 linux, claim_A_3 os). The
+  two HDMI claims passed in that run.
+  State: syntax checked; helper checked by hand (58-byte path). NOT selftested. The rerun
+  was refused because Q3 was not pending at that moment (Q is resubmitting Q3).
+  Chain: resubmit A with this host.sh: w submit A ... --after Q3 --replace, same 4 claims
+  (see SET_DESC.txt and A.md).
+  BETTER: R's central fix has landed in b (7408775, B_SOCK_DIR). When set R5/1216-101850-1629375
+  lands, multi.sh exports DEV_SOCK_DIR. Then use "${DEV_SOCK_DIR:-$DEV_DIR}/audio-qmp.sock"
+  in host.sh (3 places) instead of audio_sock(). That is what the coordinator asked for;
+  the symlink workaround is only an interim fix.
+
+A2-sockfix/  fakegpu/multi/audio/host.sh
+  The same change applied to A2's version of host.sh (A2/1216-034446-3938575 carries the
+  full hook). Only needed if A2 is resubmitted. Otherwise the 3-way merge keeps A's fix.
+
+A5-rc22/ A6-rc22/ A7-rc22/   os/hda.fs, os/hda_test.fs (+ os/intel_audio.fs in A6/A7), SET_DESC.txt
+  What: RC.22 flag-day retype of the pending sets A5/A6/A7. KPtr offsets and
+  kZero/kCopy sizes become int<bytes>, typed at the source:
+  - slot index * 8<bytes>
+  - BDL entry * 16<bytes>
+  - RIRB entry e = 2048<bytes> + rp * 8<bytes>
+  - audPeriodSize = 4096<bytes> and stRingSize; int audPeriodBytes and stRingBytes are
+    derived from them for the untyped APIs (bufAlloc, SD registers)
+  - ELD byte loop: 20<bytes> + i * 1<bytes>
+  Made with RC's scripts/retype_offsets.py plus hand fixes (RC confirmed the 3 remaining
+  --check REVIEW rows are false positives).
+  Each directory is the COMPLETE file set of that set (cumulative: A6 includes A5's edits).
+  State: NOT compiled, NOT selftested (stopped for A's socket failure, then wind-down).
+  Chains: A5 --after A3,RC.22 ; A6 --after A5,A2 ; A7 --after A6 ; each with w submit --replace
+  and the two OS claims (audio:display=1 on gpu:edp1024_hdmi1920x1080; audio:analog=alc256).
+  Risk to check first: unit-typed int<bytes> +/- under fsc (RC once saw fsc crash on
+  unit-typed arithmetic through a type abbreviation; K3 may have fixed it).
+
+uac/   os/uac.fs, scripts/{uac_xhci_patch.py, build_os.sh, run_os_uac.sh}
+  What: OS USB Audio Class 2 driver (class 0x01) for the fakeusb UAC2 headset (A4).
+  - It sits on W's OS xHCI class API (usbClassRegister, ATTACH/DETACH msgs, 72-byte
+    requests; ops 10 CTRL, 11 SET_IF, 13 INTR_IN, 14 ISO_IN, 15 EP_STOP).
+  - It adds op 16 ISO_OUT through uac_xhci_patch.py, which must run after W's
+    uvc_xhci_patch.py on xhci.fs.
+  - Client ring API mirrors hda.fs (UAC_CMD_START/DRAIN/STOP/STATUS). Self-test proc
+    prints "[UAC] TEST PASS/FAIL".
+  - int32-clean: KPtr/BufH, msgReadI64/msgWriteI64, int64 setup packet, syncUs, kCopy/kZero.
+    NOT yet retyped for RC.22 int<bytes> offsets (run retype_offsets.py), and NOT moved onto
+    RC's v1 layer (hw.fs/dma.fs/time.fs).
+  - Hooks needed: os/files.txt "os/uac.fs" after os/uvc.fs, plus os/addr.fs/addr_k.fs per RC.
+    os/kernel.fs: "uacRegister ()" after uvcRegister () (before enumeration), and
+    "uacStart ()" after uvcStart ().
+  State: NEVER COMPILED. The OS compile slot was starved, and remote fsc paths were
+  missing on mdai. Not tested.
+  Next: after W.2 (OS UVC driver, after LU) lands: apply uac_xhci_patch.py, retype, build,
+  run with run_os_uac.sh (env REPO, UVC_SO=fakeusb libfakeusb_model.so, EFI, QEMU_BIN),
+  then add an OS claim to the headset multi hook (host.sh dev_os_check already expects
+  "[UAC] TEST PASS" and SKIPs without [UAC]).
+
+fakegpu/qemu/device/tree/hw/audio/hda-intel-hdmi.c  (from 12-15)
+  SUPERSEDED: this pattern-check/route-log change went into pending set A2
+  (A2/1216-034446-3938575 carries hda-intel-hdmi.c). Kept only for reference; do not apply.

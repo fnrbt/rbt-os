@@ -1,0 +1,1041 @@
+--- a/os/addr.fs
++++ b/os/addr.fs
+@@ -97,24 +97,25 @@
+ let bufRaw (h: BufH) : int = int h
+ 
+ // ---- offsets ----------------------------------------------------------------
+-// fsc note: arithmetic operators directly on unit-typed values (k + x<kva>, a - b)
+-// crash fsc-compiled code today, so strip the unit, compute in int64, re-tag.
+-let kAdd (k: KPtr) (off: int) : KPtr = kptrOf (int64 k + int64 off)
+-let kAddL (k: KPtr) (off: int64) : KPtr = kptrOf (int64 k + off)
+-let kDiff (a: KPtr) (b: KPtr) : int64 = int64 a - int64 b
++// Offsets are int<bytes> (int64<bytes> for kAddL/kDiff) in every signature (user's units rule, RC.22);
++// plain int only inside these bodies (lyrKAt).
++let lyrKAt (k: KPtr) (off: int<bytes>) : int64 = int64 k + int64 (int off)
++let kAdd (k: KPtr) (off: int<bytes>) : KPtr = kptrOf (lyrKAt k off)
++let kAddL (k: KPtr) (off: int64<bytes>) : KPtr = kptrOf (int64 k + int64 off)
++let kDiff (a: KPtr) (b: KPtr) : int64<bytes> = (int64 a - int64 b) * 1L<bytes>
+ 
+ // ---- raw memory (KPtr) --------------------------------------------------------
+-let kRd8 (k: KPtr) (off: int) : int = Raw.rd8 (int64 (kAdd k off))
+-let kRd16 (k: KPtr) (off: int) : int = Raw.rd16 (int64 (kAdd k off))
+-let kRd32 (k: KPtr) (off: int) : int = Raw.rd32 (int64 (kAdd k off))
+-let kRd64 (k: KPtr) (off: int) : int64 = Raw.rd64 (int64 (kAdd k off))
+-let kWr8 (k: KPtr) (off: int) (v: int) = Raw.wr8 (int64 (kAdd k off)) v
+-let kWr16 (k: KPtr) (off: int) (v: int) = Raw.wr16 (int64 (kAdd k off)) v
+-let kWr32 (k: KPtr) (off: int) (v: int) = Raw.wr32 (int64 (kAdd k off)) v
+-let kWr64 (k: KPtr) (off: int) (v: int64) = Raw.wr64 (int64 (kAdd k off)) v
++let kRd8 (k: KPtr) (off: int<bytes>) : int = Raw.rd8 (lyrKAt k off)
++let kRd16 (k: KPtr) (off: int<bytes>) : int = Raw.rd16 (lyrKAt k off)
++let kRd32 (k: KPtr) (off: int<bytes>) : int = Raw.rd32 (lyrKAt k off)
++let kRd64 (k: KPtr) (off: int<bytes>) : int64 = Raw.rd64 (lyrKAt k off)
++let kWr8 (k: KPtr) (off: int<bytes>) (v: int) = Raw.wr8 (lyrKAt k off) v
++let kWr16 (k: KPtr) (off: int<bytes>) (v: int) = Raw.wr16 (lyrKAt k off) v
++let kWr32 (k: KPtr) (off: int<bytes>) (v: int) = Raw.wr32 (lyrKAt k off) v
++let kWr64 (k: KPtr) (off: int<bytes>) (v: int64) = Raw.wr64 (lyrKAt k off) v
+ /// A pointer-valued 64-bit slot (page-table entries, list links in raw memory).
+-let kRdPtr (k: KPtr) (off: int) : KPtr = kRd64 k off * 1L<kva>
+-let kWrPtr (k: KPtr) (off: int) (v: KPtr) = kWr64 k off (int64 v)
++let kRdPtr (k: KPtr) (off: int<bytes>) : KPtr = kRd64 k off * 1L<kva>
++let kWrPtr (k: KPtr) (off: int<bytes>) (v: KPtr) = kWr64 k off (int64 v)
+ 
+ // ---- MMIO (MmioBase + register offset) -----------------------------------------
+ let mmioRd8 (m: MmioBase) (reg: int) : int = Raw.rd8 (int64 m + int64 reg)
+@@ -140,7 +141,7 @@
+ /// parameters become int64 under int32 semantics; never strip a KPtr with `int k` elsewhere.
+ let kRaw (k: KPtr) = Raw.word (int64 k)
+ /// Atomic exchange of the 64-bit word at k+off; returns the old value.
+-let kXchg64 (k: KPtr) (off: int) (v: int64) : int64 = Raw.xchg64 (int64 (kAdd k off)) v
++let kXchg64 (k: KPtr) (off: int<bytes>) (v: int64) : int64 = Raw.xchg64 (lyrKAt k off) v
+ /// Low and high 32 bits of a device address, for split descriptor fields.
+ let dmaLo32 (d: DmaAddr) : int = int (dmaRaw d &&& 0xFFFFFFFFL)
+ let dmaHi32 (d: DmaAddr) : int = int (dmaRaw d >>> 32)
+@@ -154,22 +155,24 @@
+ // pageAllocK / a raw block with kRd*/kWr* or a RawOverlay record. (RC.10)
+ let kptrOfObj (x: 'a) : KPtr = kptrOf (Raw.objAddr x)
+ /// Copy n bytes from src to dst (8 bytes at a time, byte tail). Not overlap-safe.
+-let kCopy (dst: KPtr) (src: KPtr) (n: int) =
+-    let n8 = n &&& ~~~7
++let kCopy (dst: KPtr) (src: KPtr) (n: int<bytes>) =
++    let nb = int n
++    let n8 = nb &&& ~~~7
+     let mutable i = 0
+     while i < n8 do
+-        kWr64 dst i (kRd64 src i)
++        Raw.wr64 (int64 dst + int64 i) (Raw.rd64 (int64 src + int64 i))
+         i <- i + 8
+-    while i < n do
+-        kWr8 dst i (kRd8 src i)
++    while i < nb do
++        Raw.wr8 (int64 dst + int64 i) (Raw.rd8 (int64 src + int64 i))
+         i <- i + 1
+ /// Zero exactly n bytes at k (8 bytes at a time, byte tail).
+-let kZero (k: KPtr) (n: int) =
+-    let n8 = n &&& ~~~7
++let kZero (k: KPtr) (n: int<bytes>) =
++    let nb = int n
++    let n8 = nb &&& ~~~7
+     let mutable i = 0
+     while i < n8 do
+-        kWr64 k i 0L
++        Raw.wr64 (int64 k + int64 i) 0L
+         i <- i + 8
+-    while i < n do
+-        kWr8 k i 0
++    while i < nb do
++        Raw.wr8 (int64 k + int64 i) 0
+         i <- i + 1
+--- a/os/dev.fs
++++ b/os/dev.fs
+@@ -112,17 +112,17 @@
+ let lyrDevBufTabK () : KPtr =
+     if lyrDevBufTab = 0L then
+         let k = pageAllocContiguousK 4
+-        kZero k 16384
++        kZero k 16384<bytes>
+         lyrDevBufTab <- int64 k
+     kptrOf lyrDevBufTab
+ let lyrDevLock () =
+     let t = lyrDevBufTabK ()
+-    while kXchg64 t 0 1L <> 0L do pause ()
+-let lyrDevUnlock () = kWr64 (lyrDevBufTabK ()) 0 0L
+-let lyrDevSlot (i: int) : KPtr = kAdd (lyrDevBufTabK ()) (24 * i)
+-let dmaBufK (d: DmaBuf) : KPtr = kRdPtr (lyrDevSlot (int d)) 0
+-let dmaBufDma (d: DmaBuf) : DmaAddr = dmaOfDevice (kRd64 (lyrDevSlot (int d)) 8)
+-let dmaBufBytes (d: DmaBuf) : int64<bytes> = kRd64 (lyrDevSlot (int d)) 16 * 1L<bytes>
++    while kXchg64 t 0<bytes> 1L <> 0L do pause ()
++let lyrDevUnlock () = kWr64 (lyrDevBufTabK ()) 0<bytes> 0L
++let lyrDevSlot (i: int) : KPtr = kAdd (lyrDevBufTabK ()) ((24 * i) * 1<bytes>)
++let dmaBufK (d: DmaBuf) : KPtr = kRdPtr (lyrDevSlot (int d)) 0<bytes>
++let dmaBufDma (d: DmaBuf) : DmaAddr = dmaOfDevice (kRd64 (lyrDevSlot (int d)) 8<bytes>)
++let dmaBufBytes (d: DmaBuf) : int64<bytes> = kRd64 (lyrDevSlot (int d)) 16<bytes> * 1L<bytes>
+ let dmaBufValid (d: DmaBuf) : bool = int d > 0
+ /// Zeroed, physically contiguous, page-aligned 4 KiB pages; an invalid DmaBuf (dmaBufValid = false) on failure.
+ let dmaPagesTry (n: int<pages>) : DmaBuf =
+@@ -130,14 +130,14 @@
+     if int64 p = 0L then 0<dmabuf>
+     else
+         let k = kvaOfPaddr p
+-        kZero k (int (int64 (pagesToBytes n)))
++        kZero k ((int (int64 (pagesToBytes n))) * 1<bytes>)
+         lyrDevLock ()
+         let mutable i = 1
+-        while i < lyrDevBufMax && kRd64 (lyrDevSlot i) 16 <> 0L do i <- i + 1
++        while i < lyrDevBufMax && kRd64 (lyrDevSlot i) 16<bytes> <> 0L do i <- i + 1
+         if i < lyrDevBufMax then
+-            kWrPtr (lyrDevSlot i) 0 k
+-            kWr64 (lyrDevSlot i) 8 (int64 (dmaOfPaddr p))
+-            kWr64 (lyrDevSlot i) 16 (int64 (pagesToBytes n))
++            kWrPtr (lyrDevSlot i) 0<bytes> k
++            kWr64 (lyrDevSlot i) 8<bytes> (int64 (dmaOfPaddr p))
++            kWr64 (lyrDevSlot i) 16<bytes> (int64 (pagesToBytes n))
+         lyrDevUnlock ()
+         if i < lyrDevBufMax then i * 1<dmabuf>
+         else
+@@ -152,19 +152,19 @@
+     if dmaBufValid d then
+         let k = dmaBufK d
+         lyrDevLock ()
+-        kWr64 (lyrDevSlot (int d)) 16 0L
++        kWr64 (lyrDevSlot (int d)) 16<bytes> 0L
+         lyrDevUnlock ()
+         pageFreeP (paddrOfKva k)
+-let dmaBufKAt (d: DmaBuf) (off: int64<bytes>) : KPtr = kAddL (dmaBufK d) (int64 off)
++let dmaBufKAt (d: DmaBuf) (off: int64<bytes>) : KPtr = kAddL (dmaBufK d) off
+ let dmaBufAt (d: DmaBuf) (off: int64<bytes>) : DmaAddr = dmaOfDevice (int64 (dmaBufDma d) + int64 off)
+ /// A device address stored at index i of an array of 64-bit addresses (xHCI DCBAA, scratchpad arrays).
+-let dmaWrAddrAt (d: DmaBuf) (index: int) (a: DmaAddr) = kWr64 (dmaBufK d) (8 * index) (int64 a)
++let dmaWrAddrAt (d: DmaBuf) (index: int) (a: DmaAddr) = kWr64 (dmaBufK d) ((8 * index) * 1<bytes>) (int64 a)
+ /// Descriptor rings: entry i of entryBytes each.
+-let ringSlotK (d: DmaBuf) (entryBytes: int<bytes>) (i: int) : KPtr = kAddL (dmaBufK d) (int64 (int entryBytes) * int64 i)
++let ringSlotK (d: DmaBuf) (entryBytes: int<bytes>) (i: int) : KPtr = kAddL (dmaBufK d) ((int64 (int entryBytes) * int64 i) * 1L<bytes>)
+ let ringSlotDma (d: DmaBuf) (entryBytes: int<bytes>) (i: int) : DmaAddr =
+     dmaOfDevice (int64 (dmaBufDma d) + int64 (int entryBytes) * int64 i)
+ /// Publish entry i: the caller has written every other field; make them visible, then write the
+ /// ownership/cycle word LAST.
+ let ringPublish32 (d: DmaBuf) (entryBytes: int<bytes>) (i: int) (ownOff: int<bytes>) (value: int) =
+     dmaWmb ()
+-    kWr32 (ringSlotK d entryBytes i) (int ownOff) value
++    kWr32 (ringSlotK d entryBytes i) ownOff value
+--- a/os/page.fs
++++ b/os/page.fs
+@@ -45,14 +45,14 @@
+ 
+ let bitmapSet (idx: int) =
+     let off = (idx >>> 6) * 8
+-    kWr64 pageBitmapBase off (kRd64 pageBitmapBase off ||| (1L <<< (idx &&& 63)))
++    kWr64 pageBitmapBase (off * 1<bytes>) (kRd64 pageBitmapBase (off * 1<bytes>) ||| (1L <<< (idx &&& 63)))
+ 
+ let bitmapClear (idx: int) =
+     let off = (idx >>> 6) * 8
+-    kWr64 pageBitmapBase off (kRd64 pageBitmapBase off &&& ~~~(1L <<< (idx &&& 63)))
++    kWr64 pageBitmapBase (off * 1<bytes>) (kRd64 pageBitmapBase (off * 1<bytes>) &&& ~~~(1L <<< (idx &&& 63)))
+ 
+ let bitmapTest (idx: int) =
+-    int ((kRd64 pageBitmapBase ((idx >>> 6) * 8) >>> (idx &&& 63)) &&& 1L)
++    int ((kRd64 pageBitmapBase (((idx >>> 6) * 8) * 1<bytes>) >>> (idx &&& 63)) &&& 1L)
+ 
+ let mutable totalPages = 0
+ let mutable freePages = 0
+@@ -111,10 +111,10 @@
+     let mutable found = 0L
+     let mutable di = 0
+     while di < mapCount && found = 0L do
+-        let desc = kAdd mapBase (di * descSize)
+-        if kRd32 desc 0 = 7 then
+-            let phys = kRd64 desc 8
+-            let endPhys = pageAlignDown (phys + kRd64 desc 24 * pageSizeL)
++        let desc = kAdd mapBase ((di * descSize) * 1<bytes>)
++        if kRd32 desc 0<bytes> = 7 then
++            let phys = kRd64 desc 8<bytes>
++            let endPhys = pageAlignDown (phys + kRd64 desc 24<bytes> * pageSizeL)
+             let mutable a = if phys < pageAllocMinPhys then pageAllocMinPhys else pageAlignUp phys
+             a <- pageSkipWindow a need sLo sHi
+             a <- pageSkipWindow a need lLo lHi
+@@ -140,7 +140,7 @@
+     // No usable map (early bring-up fallback) or no room: the fallback's first page.
+     let bitmapPhys = if picked = 0L then pageAllocMinPhys else picked
+     pageBitmapBase <- kvaOfPaddr (paddrOf bitmapPhys)
+-    kZero pageBitmapBase bitmapBytes
++    kZero pageBitmapBase (bitmapBytes * 1<bytes>)
+ 
+     if noMap then
+         // Last-resort fallback for early bring-up if firmware handoff failed.
+@@ -157,11 +157,11 @@
+         let limit = pageBasePhys + int64 maxPages * pageSizeL
+         let mutable di = 0
+         while di < mapCount do
+-            let desc = kAdd mapBase (di * descSize)
+-            let typ = kRd32 desc 0
++            let desc = kAdd mapBase ((di * descSize) * 1<bytes>)
++            let typ = kRd32 desc 0<bytes>
+             if typ = 7 then  // EfiConventionalMemory
+-                let phys = kRd64 desc 8
+-                let pages = kRd64 desc 24
++                let phys = kRd64 desc 8<bytes>
++                let pages = kRd64 desc 24<bytes>
+                 let startPhys =
+                     if phys < pageAllocMinPhys then pageAllocMinPhys
+                     else pageAlignUp phys
+@@ -295,15 +295,15 @@
+ /// The table an entry points to, allocating a zeroed one if the entry is not
+ /// present (kptrNull when out of memory).
+ let pageTableEnsureK (entry: KPtr) : KPtr =
+-    let e = kRd64 entry 0
++    let e = kRd64 entry 0<bytes>
+     if e &&& 1L = 1L then
+         kptrOf (e &&& ~~~0xFFFL)
+     else
+         let page = pageAllocK ()
+         if int64 page = 0L then kptrNull
+         else
+-            kZero page pageSize
+-            kWr64 entry 0 (int64 page ||| 0x3L)
++            kZero page (pageSize * 1<bytes>)
++            kWr64 entry 0<bytes> (int64 page ||| 0x3L)
+             page
+ 
+ /// Identity-map the page holding `a` (1 = mapped or inside a large page,
+@@ -316,23 +316,23 @@
+     let pdi = int ((phys / pagePtSpanL) &&& 0x1FFL)
+     let pti = int ((phys / pageSizeL) &&& 0x1FFL)
+ 
+-    let pdpt = pageTableEnsureK (kAdd pml4 (pml4i * 8))
++    let pdpt = pageTableEnsureK (kAdd pml4 ((pml4i * 8) * 1<bytes>))
+     if int64 pdpt = 0L then 0
+     else
+-    let pdpte = kRd64 pdpt (pdpti * 8)
++    let pdpte = kRd64 pdpt ((pdpti * 8) * 1<bytes>)
+     if pdpte &&& 0x80L <> 0L then 1
+     else
+-    let pd = pageTableEnsureK (kAdd pdpt (pdpti * 8))
++    let pd = pageTableEnsureK (kAdd pdpt ((pdpti * 8) * 1<bytes>))
+     if int64 pd = 0L then 0
+     else
+-    let pde = kRd64 pd (pdi * 8)
++    let pde = kRd64 pd ((pdi * 8) * 1<bytes>)
+     if pde &&& 0x80L <> 0L then 1
+     else
+-    let pt = pageTableEnsureK (kAdd pd (pdi * 8))
++    let pt = pageTableEnsureK (kAdd pd ((pdi * 8) * 1<bytes>))
+     if int64 pt = 0L then 0
+     else
+         // Present | writable | cache-disable. Identity VA == PA.
+-        kWr64 pt (pti * 8) (phys ||| 0x13L)
++        kWr64 pt ((pti * 8) * 1<bytes>) (phys ||| 0x13L)
+         1
+ 
+ /// Identity-map [p, p+bytes) (1 = mapped, 0 = out of page-table memory).
+@@ -385,10 +385,10 @@
+     let mutable di = 0
+     if int64 mapBase <> 0L && descSize <> 0 then
+         while di < mapCount do
+-            let desc = kAdd mapBase (di * descSize)
+-            let phys = kRd64 desc 8
+-            let bytes = kRd64 desc 24 * 4096L
+-            if addr >= phys && addr + 4096L <= phys + bytes then typ <- kRd32 desc 0
++            let desc = kAdd mapBase ((di * descSize) * 1<bytes>)
++            let phys = kRd64 desc 8<bytes>
++            let bytes = kRd64 desc 24<bytes> * 4096L
++            if addr >= phys && addr + 4096L <= phys + bytes then typ <- kRd32 desc 0<bytes>
+             di <- di + 1
+     typ
+ 
+@@ -400,7 +400,7 @@
+         i <- i + 1
+     ok
+ 
+-let logSlotAddr (slot: int) : KPtr = kAdd logPersistBase (4096 + slot * logPersistSlotSize)
++let logSlotAddr (slot: int) : KPtr = kAdd logPersistBase ((4096 + slot * logPersistSlotSize) * 1<bytes>)
+ 
+ // Move the live ring (bytes so far) into the new slot and keep writing there
+ let logPersistAdopt (slot: int) =
+@@ -411,13 +411,13 @@
+     let n = if logRingPos < logRingSize then logRingPos else logRingSize
+     let mutable k = logRingPos - n
+     while k < logRingPos do
+-        kWr8 dst (k &&& (logPersistSlotSize - 1)) (kRd8 oldBase (k &&& (logRingSize - 1)))
++        kWr8 dst ((k &&& (logPersistSlotSize - 1)) * 1<bytes>) (kRd8 oldBase ((k &&& (logRingSize - 1)) * 1<bytes>))
+         k <- k + 1
+-    kWr64 logPersistBase (24 + slot * 8) (int64 logRingPos)
++    kWr64 logPersistBase ((24 + slot * 8) * 1<bytes>) (int64 logRingPos)
+     // int32-port: retype with base.fs (logRingBase, logRingPosSlot are raw addresses)
+     logRingBase <- int (int64 dst)
+     logRingSize <- logPersistSlotSize
+-    logRingPosSlot <- int (int64 (kAdd logPersistBase (24 + slot * 8)))
++    logRingPosSlot <- int (int64 (kAdd logPersistBase ((24 + slot * 8) * 1<bytes>)))
+ 
+ let logPersistInit () =
+     if logPersistUsable () = 1 then
+@@ -425,19 +425,19 @@
+         pageReserveIdxRange startIdx (startIdx + logPersistPages)
+         pageResetHint ()
+         let h = logPersistBase
+-        let valid = if kRd64 h 0 = logPersistMagic then 1 else 0
+-        let cur = int (kRd64 h 16 &&& 1L)
++        let valid = if kRd64 h 0<bytes> = logPersistMagic then 1 else 0
++        let cur = int (kRd64 h 16<bytes> &&& 1L)
+         if valid = 1 then
+             logPrevSlot <- cur
+-            logPrevPos <- int (kRd64 h (24 + cur * 8))
+-            logBootCount <- int (kRd64 h 8) + 1
++            logPrevPos <- int (kRd64 h ((24 + cur * 8) * 1<bytes>))
++            logBootCount <- int (kRd64 h 8<bytes>) + 1
+         else
+             logBootCount <- 1
+         let slot = if valid = 1 then 1 - cur else 0
+-        kWr64 h 8 (int64 logBootCount)
+-        kWr64 h 16 (int64 slot)
++        kWr64 h 8<bytes> (int64 logBootCount)
++        kWr64 h 16<bytes> (int64 slot)
+         logPersistAdopt slot
+-        kWr64 h 0 logPersistMagic
++        kWr64 h 0<bytes> logPersistMagic
+         logPersistOn <- 1
+ 
+ // Start offset (absolute position) of the last `lines` lines ending at pos
+@@ -446,7 +446,7 @@
+     let mutable k = pos - 1
+     let mutable seen = 0
+     while k > lowest && seen <= lines do
+-        if kRd8 rb (k &&& (size - 1)) = 10 then seen <- seen + 1
++        if kRd8 rb ((k &&& (size - 1)) * 1<bytes>) = 10 then seen <- seen + 1
+         k <- k - 1
+     if seen > lines then k + 2 else lowest
+ 
+@@ -464,7 +464,7 @@
+         putS "), last lines ----\n"
+         let mutable k = start
+         while k < logPrevPos do
+-            let c = kRd8 rb (k &&& (logPersistSlotSize - 1))
++            let c = kRd8 rb ((k &&& (logPersistSlotSize - 1)) * 1<bytes>)
+             if c <> 13 then putc c
+             k <- k + 1
+         putS "[LOG] ---- end of previous boot ----\n"
+--- a/os/rt.fs
++++ b/os/rt.fs
+@@ -73,7 +73,7 @@
+     let n = a.Length
+     let mutable i = 0
+     while i < n do
+-        kWr8 dst i (int a.[i])
++        kWr8 dst (i * 1<bytes>) (int a.[i])
+         i <- i + 1
+ 
+ let bytesCopyOut (src: KPtr) (n: int<bytes>) : byte[] =
+@@ -81,7 +81,7 @@
+     let a : byte[] = Array.zeroCreate len
+     let mutable i = 0
+     while i < len do
+-        a.[i] <- byte (kRd8 src i)
++        a.[i] <- byte (kRd8 src (i * 1<bytes>))
+         i <- i + 1
+     a
+ 
+@@ -102,13 +102,13 @@
+ let rtAreaGet () : KPtr =
+     if int64 rtArea = 0L then
+         let a = kptrOf (int64 (pageAllocContiguous 2))
+-        kZero a 8192
++        kZero a 8192<bytes>
+         rtArea <- a
+     rtArea
+ 
+ let rtLock (a: KPtr) =
+-    while kXchg64 a 0 1L <> 0L do Raw.pause ()
+-let rtUnlock (a: KPtr) = kWr64 a 0 0L
++    while kXchg64 a 0<bytes> 1L <> 0L do Raw.pause ()
++let rtUnlock (a: KPtr) = kWr64 a 0<bytes> 0L
+ 
+ /// LAPIC id of this CPU (xAPIC MMIO; proc.fs keeps the LAPIC in xAPIC mode).
+ let rtLapicId () : int = (Raw.rd32 0xFEE00020L >>> 24) &&& 0xFF
+@@ -117,22 +117,22 @@
+ let cpuIndex () : int =
+     let a = rtAreaGet ()
+     let id = rtLapicId ()
+-    let v = kRd8 a (256 + id)
++    let v = kRd8 a ((256 + id) * 1<bytes>)
+     if v <> 0 then v - 1
+     else
+         rtLock a
+-        let v2 = kRd8 a (256 + id)
++        let v2 = kRd8 a ((256 + id) * 1<bytes>)
+         let idx =
+             if v2 <> 0 then v2 - 1
+             else
+-                let n = int (kRd64 a 8)
+-                kWr8 a (256 + id) (n + 1)
+-                kWr64 a 8 (int64 (n + 1))
++                let n = int (kRd64 a 8<bytes>)
++                kWr8 a ((256 + id) * 1<bytes>) (n + 1)
++                kWr64 a 8<bytes> (int64 (n + 1))
+                 n
+         rtUnlock a
+         idx
+ 
+-let perCpuBlock (cpu: int) : KPtr = kAdd (rtAreaGet ()) (4096 + cpu * rtCpuBlockBytes)
++let perCpuBlock (cpu: int) : KPtr = kAdd (rtAreaGet ()) ((4096 + cpu * rtCpuBlockBytes) * 1<bytes>)
+ 
+ // ---- shared: per-proc OS block (one page per pid slot, kept for the slot's next proc) ----
+ let procBlockOf (pid: Pid) : KPtr =
+@@ -140,19 +140,19 @@
+     if p < 0 || p >= rtMaxPids then kptrNull
+     else
+         let a = rtAreaGet ()
+-        let b = kRdPtr a (1024 + p * 8)
++        let b = kRdPtr a ((1024 + p * 8) * 1<bytes>)
+         if int64 b <> 0L then b
+         else
+             let nb = kptrOf (int64 (pageAlloc ()))
+             if int64 nb <> 0L then
+-                kZero nb (int procBlockBytes)
+-                kWrPtr a (1024 + p * 8) nb
++                kZero nb ((int procBlockBytes) * 1<bytes>)
++                kWrPtr a ((1024 + p * 8) * 1<bytes>) nb
+             nb
+ 
+ /// A new proc in slot pid starts with a zeroed block.
+ let rtProcBlockReset (pid: Pid) =
+     let b = procBlockOf pid
+-    if int64 b <> 0L then kZero b (int procBlockBytes)
++    if int64 b <> 0L then kZero b ((int procBlockBytes) * 1<bytes>)
+ 
+ // ---- shared: proc stacks (RB2's S2 finding: an overflow silently corrupted what lay below) ----
+ // Default 1 MiB (spawnProc's stackBytes; 0 = this default). Until rt.fs/page.fs own the page
+@@ -164,10 +164,10 @@
+ let rtStackBytesOr (b: int64<bytes>) : int64<bytes> = if int64 b <= 0L then rtDefaultStackBytes else b
+ let rtStackCanary = 0x5AFEC0DE0B0075L
+ /// Arm the canary at the stack floor (lowest address of the stack area).
+-let rtStackCanarySet (floor: KPtr) = if int64 floor <> 0L then kWr64 floor 0 rtStackCanary
++let rtStackCanarySet (floor: KPtr) = if int64 floor <> 0L then kWr64 floor 0<bytes> rtStackCanary
+ /// Check it; on a broken canary panic naming the pid (no return).
+ let rtStackCanaryCheck (floor: KPtr) (pid: Pid) =
+-    if int64 floor <> 0L && kRd64 floor 0 <> rtStackCanary then
++    if int64 floor <> 0L && kRd64 floor 0<bytes> <> rtStackCanary then
+         putS "[RT] stack overflow: pid="
+         putd (int pid)
+         putS " floor="
+--- a/os/rt_boot.fs
++++ b/os/rt_boot.fs
+@@ -109,12 +109,12 @@
+ #endif
+ 
+ // ---- shared: memory map entries (scalars; no record) ----
+-let rtMemDescAt (i: int) : KPtr = kAdd (bootMemMapK ()) (i * int (bootMemDescBytes ()))
++let rtMemDescAt (i: int) : KPtr = kAdd (bootMemMapK ()) ((i * int (bootMemDescBytes ())) * 1<bytes>)
+ /// UEFI memory type of entry i (7 = conventional, 3/4 = boot services code/data, ...).
+-let bootMemDescType (i: int) : int = kRd32 (rtMemDescAt i) 0
+-let bootMemDescPhys (i: int) : PAddr = paddrOf (kRd64 (rtMemDescAt i) 8)
+-let bootMemDescPages (i: int) : int64 = kRd64 (rtMemDescAt i) 24
+-let bootMemDescAttr (i: int) : int64 = kRd64 (rtMemDescAt i) 32
++let bootMemDescType (i: int) : int = kRd32 (rtMemDescAt i) 0<bytes>
++let bootMemDescPhys (i: int) : PAddr = paddrOf (kRd64 (rtMemDescAt i) 8<bytes>)
++let bootMemDescPages (i: int) : int64 = kRd64 (rtMemDescAt i) 24<bytes>
++let bootMemDescAttr (i: int) : int64 = kRd64 (rtMemDescAt i) 32<bytes>
+ 
+ // ---- shared: whole records (allocate under fsc: not for PID 0 loops) ----
+ let bootMemDesc (i: int) : MemDesc =
+--- a/os/rt_str.fs
++++ b/os/rt_str.fs
+@@ -60,21 +60,21 @@
+ /// under fsc a use of this is a compile error.
+ let strFromBytes (src: KPtr) (n: int<bytes>) : string = strFromUtf8 (kRaw src) (int64 (int n))
+ #else
+-let strByteLen (s: string) : int<bytes> = int ((kRd64 (kptrOfObj s) 0 >>> 16) &&& 0xFFFFL) * 1<bytes>
++let strByteLen (s: string) : int<bytes> = int ((kRd64 (kptrOfObj s) 0<bytes> >>> 16) &&& 0xFFFFL) * 1<bytes>
+ 
+ let strByteAt (s: string) (i: int) : int =
+-    if i < 0 || i >= int (strByteLen s) then 0 else kRd8 (kptrOfObj s) (16 + i)
++    if i < 0 || i >= int (strByteLen s) then 0 else kRd8 (kptrOfObj s) ((16 + i) * 1<bytes>)
+ 
+ let strCopyBytes (s: string) (dst: KPtr) (max: int<bytes>) : int<bytes> =
+     let k = kptrOfObj s
+     let len = int (strByteLen s)
+     let mutable m = if int max < len then int max else len
+     // Whole code points only, as under rbt: never end inside a UTF-8 sequence.
+-    while m > 0 && m < len && (kRd8 k (16 + m) &&& 0xC0) = 0x80 do
++    while m > 0 && m < len && (kRd8 k ((16 + m) * 1<bytes>) &&& 0xC0) = 0x80 do
+         m <- m - 1
+     let mutable i = 0
+     while i < m do
+-        kWr8 dst i (kRd8 k (16 + i))
++        kWr8 dst (i * 1<bytes>) (kRd8 k ((16 + i) * 1<bytes>))
+         i <- i + 1
+     m * 1<bytes>
+ #endif
+--- a/scripts/check_hw_abstraction.sh
++++ b/scripts/check_hw_abstraction.sh
+@@ -26,6 +26,13 @@
+ # Deadline opacity (README "OPAQUE VALUE TYPES"): outside time.fs a Deadline is only passed to/returned from time.fs.
+ NL=(); for f in "${F[@]}"; do [ "$f" = os/time.fs ] || NL+=("$f"); done
+ if ! python3 "$HERE/check_deadline_opaque.py" "${NL[@]}"; then fail=1; fi
++# KPtr offsets are int<bytes> (RC.22): a plain-int offset/length into k* outside the layer is reported here
++# with the fix (FCS also rejects it at compile time; this names the call and the rewrite).
++NLK=(); for f in "${F[@]}"; do [[ $f =~ $ALLOW ]] || NLK+=("$f"); done
++if [ ${#NLK[@]} -gt 0 ]; then
++  kout=$(python3 "$HERE/retype_offsets.py" --lint "${NLK[@]}")
++  if [ -n "$kout" ]; then echo "$kout" | sed 's/^/FAIL /'; echo "  fix: python3 scripts/retype_offsets.py FILE (then review the REVIEW lines)"; fail=1; fi
++fi
+ # Structural rule: module Raw (os/raw.fs) is reachable from layer files only.
+ for f in "${F[@]}"; do
+   [[ $f =~ $ALLOW ]] && continue
+--- a/scripts/retype_offsets.py
++++ b/scripts/retype_offsets.py
+@@ -0,0 +1,143 @@
++#!/usr/bin/env python3
++"""retype_offsets.py (track RC, RC.22): mechanical rewrite of KPtr byte offsets to int<bytes>.
++Since RC.22 the addr.fs accessors take typed offsets (the user's units rule; one API, no plain-int twins):
++  kRd8/16/32/64, kWr8/16/32/64, kRdPtr, kWrPtr, kAdd, kXchg64   offset : int<bytes>    (2nd argument)
++  kAddL                                                          offset : int64<bytes>  (2nd argument)
++  kZero k n / kCopy dst src n                                    n      : int<bytes>    (last argument)
++Usage: scripts/retype_offsets.py [--check|--lint] FILE...
++  --lint (used by check_hw_abstraction.sh): report every untyped offset (PLAIN/REVIEW), skip MANUAL.
++  rewrites in place (--check: only report). A literal becomes 12<bytes>; an expression E becomes (E * 1<bytes>)
++  and is LISTED for review: if E already carries <bytes>, the compiler rejects it (int<bytes^2>) -- drop the
++  "* 1<bytes>" then; better still, give E's variables the <bytes> unit at their source. Calls whose arguments
++  span lines, or partial applications, are listed as MANUAL. Exit 1 when anything is listed."""
++import re, sys
++
++FN2 = {'kRd8','kRd16','kRd32','kRd64','kWr8','kWr16','kWr32','kWr64','kRdPtr','kWrPtr','kAdd','kXchg64'}
++FN2L = {'kAddL'}
++FNLAST = {'kZero': 2, 'kCopy': 3}
++LINT = False
++ALL = FN2 | FN2L | set(FNLAST)
++CALL = re.compile(r'(?<![\w.])(' + '|'.join(sorted(ALL, key=len, reverse=True)) + r')(?![\w\'])')
++INTLIT = re.compile(r'^-?(0x[0-9A-Fa-f_]+|0b[01_]+|[0-9][0-9_]*)$')
++LONGLIT = re.compile(r'^-?(0x[0-9A-Fa-f_]+|0b[01_]+|[0-9][0-9_]*)L$')
++
++def atom(s, i):
++    """Return (start, end) of the next argument atom at/after i, or None. Atoms: (...)-balanced, [...]-balanced,
++    string, char, identifier/literal with .field / .[...] suffixes."""
++    n = len(s)
++    while i < n and s[i] in ' \t':
++        i += 1
++    if i >= n or s[i] in ')]}|;,=' or s[i:i+2] in ('//', '<-', '->', '&&', '||', '|>', '<|') :
++        return None
++    st = i
++    def balanced(j, o, c):
++        d = 0
++        while j < n:
++            ch = s[j]
++            if ch == '"':
++                j += 1
++                while j < n and s[j] != '"':
++                    j += 2 if s[j] == '\\' else 1
++            elif ch == o: d += 1
++            elif ch == c:
++                d -= 1
++                if d == 0: return j + 1
++            j += 1
++        return -1
++    if s[i] == '(':
++        e = balanced(i, '(', ')')
++    elif s[i] == '[':
++        e = balanced(i, '[', ']')
++    elif s[i] == '"':
++        j = i + 1
++        while j < n and s[j] != '"':
++            j += 2 if s[j] == '\\' else 1
++        e = j + 1 if j < n else -1
++    else:
++        m = re.match(r"-?[A-Za-z0-9_'][A-Za-z0-9_'.]*(<[A-Za-z0-9_/^*]+>)?", s[i:])
++        if not m: return None
++        e = i + m.end()
++        while e < n and s[e:e+2] == '.[':
++            e2 = balanced(e + 1, '[', ']')
++            if e2 < 0: return None
++            e = e2
++    if e < 0: return None
++    return (st, e)
++
++def retag(arg, long_):
++    a = arg.strip()
++    if '<bytes>' in a:
++        return arg, False   # already typed (or re-tagged): the compiler checks it
++    if (not long_) and INTLIT.match(a):
++        return a + '<bytes>', False
++    if long_ and LONGLIT.match(a):
++        return a + '<bytes>', False
++    if long_ and INTLIT.match(a):
++        return a + 'L<bytes>', False
++    return '(' + a + (' * 1L<bytes>)' if long_ else ' * 1<bytes>)'), True
++
++def process(text, path, report):
++    out = []
++    for ln, line in enumerate(text.split('\n'), 1):
++        code_end = line.find('//')
++        pos = 0
++        new = ''
++        for m in CALL.finditer(line):
++            if code_end >= 0 and m.start() >= code_end:
++                break
++            if m.start() < pos:
++                continue
++            fn = m.group(1)
++            # skip definitions: `let kRd32 ...`
++            if re.search(r'\blet\s+(inline\s+)?$', line[:m.start()]):
++                continue
++            idx = FNLAST.get(fn, 2)
++            spans, j = [], m.end()
++            for _ in range(idx):
++                a = atom(line, j)
++                if a is None: break
++                spans.append(a); j = a[1]
++            if len(spans) < idx:
++                if not LINT:
++                    report.append(f'{path}:{ln}: MANUAL {fn}: arguments not on this line / partial application')
++                continue
++            st, en = spans[idx - 1]
++            arg = line[st:en]
++            # an argument that is itself a k* call etc. is rewritten later by recursion on the result
++            rep, flag = retag(arg, fn in FN2L)
++            if rep != arg:
++                new += line[pos:st] + rep
++                pos = en
++                if flag:
++                    report.append(f'{path}:{ln}: REVIEW {fn}: {arg.strip()} -> {rep}')
++                elif LINT:
++                    report.append(f'{path}:{ln}: PLAIN {fn}: {arg.strip()} -> {rep}')
++        new += line[pos:]
++        out.append(new)
++    return '\n'.join(out)
++
++def main():
++    args = sys.argv[1:]
++    global LINT
++    check = '--check' in args or '--lint' in args
++    LINT = '--lint' in args
++    files = [a for a in args if a not in ('--check', '--lint')]
++    rep_all = []
++    for p in files:
++        src = open(p, encoding='utf-8').read()
++        report = []
++        res = process(src, p, report)
++        # nested calls (a k* call inside another's argument): run to a fixed point
++        for _ in range(4):
++            r2 = []
++            res2 = process(res, p, r2)
++            if res2 == res: break
++            res = res2; report += r2
++        rep_all += report
++        if not check and res != src:
++            open(p, 'w', encoding='utf-8').write(res)
++    for r in rep_all: print(r)
++    sys.exit(1 if rep_all else 0)
++
++if __name__ == '__main__':
++    main()
+--- a/scripts/test_addr.sh
++++ b/scripts/test_addr.sh
+@@ -18,44 +18,44 @@
+ 
+ let addrTestBuf = (0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)
+ let k0 = kptrOf (int64 (objAddr addrTestBuf + 8))
+-kWr64 k0 0 0x1_2340_0000L
+-kWr32 k0 8 1500
+-kWr16 k0 12 0x8001
+-kWr8 k0 14 3
++kWr64 k0 0<bytes> 0x1_2340_0000L
++kWr32 k0 8<bytes> 1500
++kWr16 k0 12<bytes> 0x8001
++kWr8 k0 14<bytes> 3
+ printfn "A %d" (if kvaOfPaddr (paddrOfKva k0) = k0 then 1 else 0)
+-printfn "B %d" (int ((kRd64 k0 0) >>> 20))
+-printfn "C %d" (kRd32 k0 8)
+-printfn "D %d" (kRd16 k0 12)
++printfn "B %d" (int ((kRd64 k0 0<bytes>) >>> 20))
++printfn "C %d" (kRd32 k0 8<bytes>)
++printfn "D %d" (kRd16 k0 12<bytes>)
+ printfn "E %d" (mmioRd8 (mmioOf (int64 k0)) 14)
+ let mutable addrTestD = kStruct<AddrTestDesc> k0
+ printfn "F %d" (int (addrTestD.Addr >>> 20))
+ printfn "G %d" addrTestD.Len
+ addrTestD.Len <- 1600
+-printfn "H %d" (kRd32 k0 8)
++printfn "H %d" (kRd32 k0 8<bytes>)
+ printfn "I %d" (bufRaw (bufH 0x1005))
+-printfn "J %d" (int (kDiff (kAdd k0 40) k0))
+-kWrPtr k0 16 (kAddL k0 24L)
+-printfn "K %d" (int (kDiff (kRdPtr k0 16) k0))
++printfn "J %d" (int (kDiff (kAdd k0 40<bytes>) k0))
++kWrPtr k0 16<bytes> (kAddL k0 24L<bytes>)
++printfn "K %d" (int (kDiff (kRdPtr k0 16<bytes>) k0))
+ printfn "L %d" (int (dmaRaw (dmaOfKva k0) - int64 k0))
+-kWr64 k0 32 5L
+-let addrTestOld = kXchg64 k0 32 9L
+-printfn "M %d" (int (addrTestOld * 10L + kRd64 k0 32))
++kWr64 k0 32<bytes> 5L
++let addrTestOld = kXchg64 k0 32<bytes> 9L
++printfn "M %d" (int (addrTestOld * 10L + kRd64 k0 32<bytes>))
+ printfn "N %d" (dmaLo32 (dmaOfKva (kptrOf 0x1_2345_6789L)))
+ printfn "O %d" (dmaHi32 (dmaOfKva (kptrOf 0x1_2345_6789L)))
+-kWr64 k0 40 0x0102030405060708L
+-kWr8 k0 48 0x55
+-kWr8 k0 65 7
+-kWr32 k0 200 -1
+-kCopy (kAdd k0 56) (kAdd k0 40) 9
+-printfn "P %d" (kRd8 k0 64 * 1000 + int (kRd64 k0 56 >>> 56))
+-kZero (kAdd k0 56) 9
+-printfn "Q %d" (int (kRd64 k0 56) + kRd8 k0 64)
+-printfn "R %d" (kRd8 k0 65)
++kWr64 k0 40<bytes> 0x0102030405060708L
++kWr8 k0 48<bytes> 0x55
++kWr8 k0 65<bytes> 7
++kWr32 k0 200<bytes> -1
++kCopy (kAdd k0 56<bytes>) (kAdd k0 40<bytes>) 9<bytes>
++printfn "P %d" (kRd8 k0 64<bytes> * 1000 + int (kRd64 k0 56<bytes> >>> 56))
++kZero (kAdd k0 56<bytes>) 9<bytes>
++printfn "Q %d" (int (kRd64 k0 56<bytes>) + kRd8 k0 64<bytes>)
++printfn "R %d" (kRd8 k0 65<bytes>)
+ printfn "S %d" (int (kDiff k0 (kptrOfObj addrTestBuf)))
+-printfn "T %d" (kRaw (kAdd k0 8) - kRaw k0)
++printfn "T %d" (kRaw (kAdd k0 8<bytes>) - kRaw k0)
+ printfn "U %d" (int (pagesToBytes 3<pages>) + int (bytesToPagesCeil 4097L<bytes>))
+ printfn "V %d" (sx32 4294967295L + sx32 2147483648L + lsr32 (-1) 28)
+-printfn "W %d" (if isOnes32 (kRd32 (kptrOf (int64 (Raw.objAddr addrTestBuf) + 8L)) 200) then 1 else 0)
++printfn "W %d" (if isOnes32 (kRd32 (kptrOf (int64 (Raw.objAddr addrTestBuf) + 8L)) 200<bytes>) then 1 else 0)
+ printfn "X %d" (seqDiff (seqAdd 2147483647 3) 2147483647 + (if seqLt 2147483647 (seqAdd 2147483647 1) then 100 else 0))
+ printfn "Y %d" (ip4Octet (ip4Of 192 168 1 77) 0 * 1000 + ip4Octet (ip4Of 192 168 1 77) 3)
+ printfn "Z %d" (int (msToUs 3L<ms>) + int (sectorsToBytes 2L<sectors>) + int (blkToBytes 2L<blk> 4096<bytes/blk>))
+--- a/scripts/test_dev.sh
++++ b/scripts/test_dev.sh
+@@ -33,19 +33,19 @@
+   cat <<'FSX'
+ let d1 = dmaPages 2<pages>
+ let k1 = dmaBufK d1
+-kWr32 k1 8188 77
++kWr32 k1 8188<bytes> 77
+ printfn "A %d" (int d1)
+ printfn "B %d" (int (int64 (dmaBufBytes d1)))
+ printfn "C %d" (if int64 (dmaBufDma d1) = int64 k1 then 1 else 0)
+ printfn "D %d" (int (int64 (dmaBufAt d1 100L<bytes>) - int64 (dmaBufDma d1)))
+ let d2 = dmaPages 1<pages>
+-printfn "E %d" (int d2 * 10 + kRd32 (dmaBufK d2) 0)
++printfn "E %d" (int d2 * 10 + kRd32 (dmaBufK d2) 0<bytes>)
+ dmaWrAddrAt d2 3 (dmaOfDevice 0x1_2345_0000L)
+-printfn "F %d" (int (kRd64 (dmaBufK d2) 24 >>> 16))
++printfn "F %d" (int (kRd64 (dmaBufK d2) 24<bytes> >>> 16))
+ let rk = ringSlotK d2 16<bytes> 5
+ printfn "G %d" (int (kDiff rk (dmaBufK d2)))
+ ringPublish32 d2 16<bytes> 5 12<bytes> 0x81
+-printfn "H %d" (kRd32 rk 12)
++printfn "H %d" (kRd32 rk 12<bytes>)
+ printfn "I %d" (int (int64 (ringSlotDma d2 16<bytes> 2) - int64 (dmaBufDma d2)))
+ dmaFree d1
+ let d3 = dmaPages 1<pages>
+@@ -59,7 +59,7 @@
+     if barIsIo r then ioWr8 (barPort r) 0<regoff> 1
+     msixOn b |> ignore
+     msixSetVector b 0 (0x40 * 1<vector>) 0
+-    int (int64 (barBytes r)) + msixCount b + regRd32 m 0<regoff> + kRd32 k 0 + (if barPrefetch r then 1 else 0) + int (int64 (barPhys r))
++    int (int64 (barBytes r)) + msixCount b + regRd32 m 0<regoff> + kRd32 k 0<bytes> + (if barPrefetch r then 1 else 0) + int (int64 (barPhys r))
+ printfn "L 1"
+ FSX
+ } > "$W/dev_test.fsx"
+--- a/scripts/test_mem.sh
++++ b/scripts/test_mem.sh
+@@ -20,104 +20,104 @@
+ let mtPut (k: KPtr) (n: int) (mul: int) (add: int) =
+     let mutable i = 0
+     while i < n do
+-        kWr8 k i ((i * mul + add) &&& 255)
++        kWr8 k (i * 1<bytes>) ((i * mul + add) &&& 255)
+         i <- i + 1
+ let mtByteSum (k: KPtr) (n: int) =
+     let mutable s = 0
+     let mutable i = 0
+     while i < n do
+-        s <- s + kRd8 k i * (i + 1)
++        s <- s + kRd8 k (i * 1<bytes>) * (i + 1)
+         i <- i + 1
+     s
+ let mtA1 () =
+     let k = mtBase ()
+     mtPut k 16 1 1
+-    kCopyB (kAdd k 4) k 8L<bytes>
++    kCopyB (kAdd k 4<bytes>) k 8L<bytes>
+     be64 k 0<bytes>
+ let mtA2 () =
+     let k = mtBase ()
+     mtPut k 16 1 1
+-    kCopyB (kAdd k 4) k 8L<bytes>
++    kCopyB (kAdd k 4<bytes>) k 8L<bytes>
+     be64 k 8<bytes>
+ let mtB1 () =
+     let k = mtBase ()
+     mtPut k 16 1 1
+-    kCopyB k (kAdd k 4) 8L<bytes>
++    kCopyB k (kAdd k 4<bytes>) 8L<bytes>
+     be64 k 0<bytes>
+ let mtB2 () =
+     let k = mtBase ()
+     mtPut k 16 1 1
+-    kCopyB k (kAdd k 4) 8L<bytes>
++    kCopyB k (kAdd k 4<bytes>) 8L<bytes>
+     be64 k 8<bytes>
+ let mtC () =
+     let k = mtBase ()
+     kZeroB k 8800L<bytes>
+-    mtPut (kAdd k 3) 1000 7 5
+-    kCopyB (kAdd k 2053) (kAdd k 3) 1000L<bytes>
+-    (if kEq (kAdd k 2053) (kAdd k 3) 1000L<bytes> then 1 else 0) * 10
+-    + (if kEq (kAdd k 2053) (kAdd k 3) 1001L<bytes> then 1 else 0)
++    mtPut (kAdd k 3<bytes>) 1000 7 5
++    kCopyB (kAdd k 2053<bytes>) (kAdd k 3<bytes>) 1000L<bytes>
++    (if kEq (kAdd k 2053<bytes>) (kAdd k 3<bytes>) 1000L<bytes> then 1 else 0) * 10
++    + (if kEq (kAdd k 2053<bytes>) (kAdd k 3<bytes>) 1001L<bytes> then 1 else 0)
+ let mtD () =
+     let k = mtBase ()
+     kZeroB k 8800L<bytes>
+     mtPut k 1013 1 0
+-    kCopyB (kAdd k 13) k 1000L<bytes>
++    kCopyB (kAdd k 13<bytes>) k 1000L<bytes>
+     crc32 k 1013L<bytes>
+ let mtD2 () =
+     let k = mtBase ()
+     kZeroB k 8800L<bytes>
+     mtPut k 1013 3 1
+-    kCopyB k (kAdd k 13) 1000L<bytes>
++    kCopyB k (kAdd k 13<bytes>) 1000L<bytes>
+     crc32 k 1013L<bytes>
+ let mtE () =
+     let k = mtBase ()
+     let mutable i = 0
+     while i < 32 do
+-        kWr8 k i 255
++        kWr8 k (i * 1<bytes>) 255
+         i <- i + 1
+-    kZeroB (kAdd k 3) 21L<bytes>
++    kZeroB (kAdd k 3<bytes>) 21L<bytes>
+     let mutable z = 0
+     let mutable j = 0
+     while j < 32 do
+-        if kRd8 k j = 0 then z <- z + 1
++        if kRd8 k (j * 1<bytes>) = 0 then z <- z + 1
+         j <- j + 1
+-    z * 10000 + kRd8 k 2 * 10 + (if kRd8 k 24 = 255 then 1 else 0)
++    z * 10000 + kRd8 k 2<bytes> * 10 + (if kRd8 k 24<bytes> = 255 then 1 else 0)
+ let mtF () =
+     let k = mtBase ()
+     kZeroB k 64L<bytes>
+-    kFill32 (kAdd k 4) 5 0x01020304
+-    be32 k 4<bytes> + kRd32 k 20 + kRd32 k 24 + kRd32 k 0
++    kFill32 (kAdd k 4<bytes>) 5 0x01020304
++    be32 k 4<bytes> + kRd32 k 20<bytes> + kRd32 k 24<bytes> + kRd32 k 0<bytes>
+ let mtG () =
+     let k = mtBase ()
+     kZeroB k 8800L<bytes>
+     mtPut k 128 1 0
+-    kCopyRows (kAdd k 1024) 32<bytes> k 16<bytes> 12<bytes> 3
+-    crc32 (kAdd k 1024) 96L<bytes>
++    kCopyRows (kAdd k 1024<bytes>) 32<bytes> k 16<bytes> 12<bytes> 3
++    crc32 (kAdd k 1024<bytes>) 96L<bytes>
+ let mtG2 () =
+     let k = mtBase ()
+     kZeroB k 8800L<bytes>
+     mtPut k 256 5 3
+-    kCopyRows (kAdd k 1024) 16<bytes> k 64<bytes> 16<bytes> 4
+-    crc32 (kAdd k 1024) 80L<bytes>
++    kCopyRows (kAdd k 1024<bytes>) 16<bytes> k 64<bytes> 16<bytes> 4
++    crc32 (kAdd k 1024<bytes>) 80L<bytes>
+ let mtH () =
+     let k = mtBase ()
+-    kFlushRange (kAdd k 5) 4000L<bytes>
++    kFlushRange (kAdd k 5<bytes>) 4000L<bytes>
+     kFlushFence ()
+     1
+ let mtI () =
+     let k = mtBase ()
+-    kWr64 k 0 3L
+-    kWr64 k 8 -1L
+-    kWr64 k 16 0x7000000000000000L
+-    kWr64 k 24 0x7000000000000000L
++    kWr64 k 0<bytes> 3L
++    kWr64 k 8<bytes> -1L
++    kWr64 k 16<bytes> 0x7000000000000000L
++    kWr64 k 24<bytes> 0x7000000000000000L
+     kSum64 k 31L<bytes>
+ let mtJ () =
+     let k = mtBase ()
+     mtPut k 64 1 0
+-    mtPut (kAdd k 100) 64 1 0
+-    let e1 = if kEq k (kAdd k 100) 64L<bytes> then 1 else 0
+-    kWr8 k 62 9
+-    let e2 = if kEq k (kAdd k 100) 64L<bytes> then 1 else 0
+-    let e3 = if kEq k (kAdd k 100) 62L<bytes> then 1 else 0
++    mtPut (kAdd k 100<bytes>) 64 1 0
++    let e1 = if kEq k (kAdd k 100<bytes>) 64L<bytes> then 1 else 0
++    kWr8 k 62<bytes> 9
++    let e2 = if kEq k (kAdd k 100<bytes>) 64L<bytes> then 1 else 0
++    let e3 = if kEq k (kAdd k 100<bytes>) 62L<bytes> then 1 else 0
+     e1 * 100 + e2 * 10 + e3
+ let mtK1 () =
+     let k = mtBase ()
+@@ -151,30 +151,30 @@
+ let mtL3 () =
+     let k = mtBase ()
+     mtPut k 9 1 49
+-    let inc = crc32Finish (crc32Update (crc32Update crc32Init k 4L<bytes>) (kAdd k 4) 5L<bytes>)
+-    let incC = crc32Finish (crc32cUpdate (crc32cUpdate crc32Init k 2L<bytes>) (kAdd k 2) 7L<bytes>)
++    let inc = crc32Finish (crc32Update (crc32Update crc32Init k 4L<bytes>) (kAdd k 4<bytes>) 5L<bytes>)
++    let incC = crc32Finish (crc32cUpdate (crc32cUpdate crc32Init k 2L<bytes>) (kAdd k 2<bytes>) 7L<bytes>)
+     (if inc = crc32 k 9L<bytes> then 10 else 0) + (if incC = crc32c k 9L<bytes> then 1 else 0)
+ let mtM1 () =
+     let k = mtBase ()
+-    kWr8 k 0 0x00
+-    kWr8 k 1 0x01
+-    kWr8 k 2 0xf2
+-    kWr8 k 3 0x03
+-    kWr8 k 4 0xf4
+-    kWr8 k 5 0xf5
+-    kWr8 k 6 0xf6
+-    kWr8 k 7 0xf7
++    kWr8 k 0<bytes> 0x00
++    kWr8 k 1<bytes> 0x01
++    kWr8 k 2<bytes> 0xf2
++    kWr8 k 3<bytes> 0x03
++    kWr8 k 4<bytes> 0xf4
++    kWr8 k 5<bytes> 0xf5
++    kWr8 k 6<bytes> 0xf6
++    kWr8 k 7<bytes> 0xf7
+     inetSum k 8<bytes> 0
+ let mtM2 () =
+     let k = mtBase ()
+-    kWr8 k 0 0x00
+-    kWr8 k 1 0x01
+-    kWr8 k 2 0xf2
+-    kWr8 k 3 0x03
+-    kWr8 k 4 0xf4
+-    kWr8 k 5 0xf5
+-    kWr8 k 6 0xf6
+-    kWr8 k 7 0xf7
++    kWr8 k 0<bytes> 0x00
++    kWr8 k 1<bytes> 0x01
++    kWr8 k 2<bytes> 0xf2
++    kWr8 k 3<bytes> 0x03
++    kWr8 k 4<bytes> 0xf4
++    kWr8 k 5<bytes> 0xf5
++    kWr8 k 6<bytes> 0xf6
++    kWr8 k 7<bytes> 0xf7
+     int64 (inetSum k 7<bytes> 0xf7) * 100000L + int64 (inetSum k 3<bytes> 0xFFFF)
+ let mtN () =
+     let k = mtBase ()
+--- a/scripts/test_page_int32.sh
++++ b/scripts/test_page_int32.sh
+@@ -93,7 +93,7 @@
+   sed '1,2d' "$R/os/addr.fs"; sed '1,2d' "$W/basestub.fs"; sed '1,2d' "$R/os/page.fs"
+   cat "$W/body2.fs" "$W/body.fs"
+   echo 'let pageTestBuf : int[] = Array.zeroCreate 16400'
+-  echo 'pageBitmapBase <- kAdd (kptrOfObj pageTestBuf) 16'
++  echo 'pageBitmapBase <- kAdd (kptrOfObj pageTestBuf) 16<bytes>'
+   echo 'pt ()'; } > "$W/fsc_test.fsx"
+ (cd "$W" && TMPDIR="$W" timeout 600 "$FSC" "$W/fsc_test.fsx") > "$W/fsc.out" 2>&1
+ check "page.fs allocator under fsc (64-bit int)" "$W/fsc.out" "$want"
+@@ -179,7 +179,7 @@
+     pageWpRestore wp
+     printfn "Q2 %d" (int ((hostCr0 >>> 16) &&& 1L))
+     // Reset for the allocator checks.
+-    kZero pageBitmapBase bitmapBytes
++    kZero pageBitmapBase (bitmapBytes * 1<bytes>)
+     freePages <- 0
+ EOF
+ { echo "module PageTest"; echo "open PageRun"; cat "$W/body2.fs" "$W/body.fs"; echo "pinit ()"; echo "pt ()"; } > "$W/pagetest.fs"
+--- a/scripts/test_retype_offsets.sh
++++ b/scripts/test_retype_offsets.sh
+@@ -0,0 +1,36 @@
++#!/usr/bin/env bash
++# Claimed test (track RC, RC.22): retype_offsets.py rewrites plain-int KPtr offsets to int<bytes>, lists
++# expressions for review, is idempotent, and --lint reports untyped offsets only.
++set -u
++R=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
++W=$(mktemp -d -p "${TMPDIR:-$R/.cache}" rotest.XXXXXX) || exit 2
++trap 'rm -rf "$W"' EXIT
++cat > "$W/a.fs" <<'G'
++let a = kRd32 k 4
++let b = kWr64 (kAdd base 16) 0x10 (int64 v)
++let c = kRd8 (kptrOfObj s) (16 + i)
++kCopy d s (n * 4)
++let f = kAddL k 100L
++let g = kRd32 k 4<bytes>  // kRd32 k 5
++let x = kRd32 (kAdd k 8) (kRd32 k 0)
++G
++cat > "$W/want.fs" <<'G'
++let a = kRd32 k 4<bytes>
++let b = kWr64 (kAdd base 16<bytes>) 0x10<bytes> (int64 v)
++let c = kRd8 (kptrOfObj s) ((16 + i) * 1<bytes>)
++kCopy d s ((n * 4) * 1<bytes>)
++let f = kAddL k 100L<bytes>
++let g = kRd32 k 4<bytes>  // kRd32 k 5
++let x = kRd32 (kAdd k 8<bytes>) ((kRd32 k 0<bytes>) * 1<bytes>)
++G
++python3 "$R/scripts/retype_offsets.py" "$W/a.fs" > "$W/rep.txt"
++n=$(grep -c REVIEW "$W/rep.txt")
++diff "$W/a.fs" "$W/want.fs" || { echo "RETYPE FAIL: rewrite differs"; exit 1; }
++cp "$W/a.fs" "$W/b.fs"; python3 "$R/scripts/retype_offsets.py" "$W/b.fs" >/dev/null
++cmp -s "$W/a.fs" "$W/b.fs" || { echo "RETYPE FAIL: not idempotent"; exit 1; }
++python3 "$R/scripts/retype_offsets.py" --lint "$W/b.fs" >/dev/null || { echo "RETYPE FAIL: lint flags typed file"; exit 1; }
++printf 'let a = kRd32 k 4\nlet r = kRd32\n' > "$W/c.fs"
++m=$(python3 "$R/scripts/retype_offsets.py" --lint "$W/c.fs" | wc -l)
++echo "review=$n (want 3) lint=$m (want 1)"
++[ "$n" = 3 ] && [ "$m" = 1 ] && { echo "RETYPE PASS"; exit 0; }
++echo "RETYPE FAIL"; exit 1
+--- a/scripts/test_rt_str.sh
++++ b/scripts/test_rt_str.sh
+@@ -19,7 +19,7 @@
+   echo "module Raw ="; sed '1d' "$R/os/raw.fs" | sed 's/^/    /'
+   sed '1,2d' "$R/os/addr.fs"; sed '1,2d' "$R/os/rt_str.fs"; cat <<'EOF'
+ let rtStrBuf = (0,0,0,0,0,0,0,0)
+-let rtStrDst = kAdd (kptrOfObj rtStrBuf) 8
++let rtStrDst = kAdd (kptrOfObj rtStrBuf) 8<bytes>
+ let rtStrT () =
+     printfn "A %d" (int (strByteLen "hello"))
+     printfn "B %d" (int (strByteLen "héllo €"))
+@@ -27,7 +27,7 @@
+     printfn "D %d" (strByteAt "abc" 3 + strByteAt "abc" (-1))
+     // "a€" = 61 E2 82 AC: a 3-byte cap must stop before the euro sign.
+     printfn "E %d" (int (strCopyBytes "a€" rtStrDst 3<bytes>))
+-    printfn "F %d" (int (strCopyBytes "a€" rtStrDst 4<bytes>) * 1000 + kRd8 rtStrDst 3)
++    printfn "F %d" (int (strCopyBytes "a€" rtStrDst 4<bytes>) * 1000 + kRd8 rtStrDst 3<bytes>)
+ rtStrT ()
+ EOF
+ } > "$W/t.fsx"

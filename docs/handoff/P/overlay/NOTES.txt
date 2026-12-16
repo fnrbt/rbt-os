@@ -1,39 +1,37 @@
-Track P overlay (unlanded). Repo-relative paths. Base: shared baseline bb5b678924e39d87.
+Track P unsubmitted work (wind-down 2026-12-16 ~10:30). Base: baseline 57ea37a775fdf1c4
+(wave 1216-103245, which landed P/1216-025317-3345016 = the list set, and R5).
+Nothing from P is pending in the wave queue.
 
-STATE: compiles, but the full claim set has NOT been re-run on these exact files. The retests
-were killed at wind-down before any VM booted.
+overlay/ = P.2 (fix) + P.3 (processor objects) stacked, full files at repo paths:
+  os/acpi_svc.fs, os/acpi_plat_os.fs
+  harness/acpi/os_test.sh      (b slot --pe for the EFI build)
+  harness/acpi/cases.txt       (+ "cpu q35.dsdt cpu.aml")
+  harness/acpi/corpus/cpu.aml, harness/acpi/golden/cpu.txt (ACPICA oracle output, 402 lines)
+  harness/multi/devices/acpi/{host.sh,guest.sh,cpu.asl,cpu.aml}
+    host.sh is 3-way merged with R5's DEV_SOCK_DIR change (clean merge, not run since).
 
-Two groups:
+p2-fix-only/os/ = P.2 alone (acpi_svc.fs + acpi_plat_os.fs, based on the landed list set).
+  Submit it FIRST, on its own (L's LU input test is waiting for it):
+    w selftest P handoff/P/p2-fix-only --test 'harness/acpi/os_test.sh q35 pc' \
+      --test 'ACPI_POWEROFF_TEST=1 harness/acpi/os_test.sh q35 pc' \
+      --test 'ACPI_DEVS="acpi ec" harness/acpi/os_test.sh q35 pc'
+  then w submit with the same arguments. Contents: yield_ every acpiMain loop
+  round + between bring-up phases + per device in the @ADEV walk; aSleep yields each ms; SCI ISR
+  saves/restores IOREGSEL (code offsets +18/+25/+34/+76; byte layout verified by hand).
+  State: compiles (an fsc build with it + cpu code was queued but never booted); NOT VM-tested:
+  three selftests died on infra (VM queue timeout; then the 108-byte qmp.sock path, fixed by R5).
 
-A) "list set": turns the ACPI service on at boot. Rejected once (P/1215-010625-745891) only
-   because of the hook's anchored grep (see B).
-   - os/files.txt: os/acpi_{plat_os,obj,field,aml,res,init,dump,svc}.fs right after
-     os/acpi_client.fs.
-   - os/kernel.fs: "acpiStart ()" before "// --- PS/2 keyboard (i8042 ...".
-   - os/xhci.fs: conExec reboot/poweroff call acpiSvcReboot/acpiSvcPoweroff.
-   - harness/multi/devices/acpi/guest.sh: Linux waits up to 120 s for the power button.
-   The same change as a -p1 patch against bb5b6789 is ../list-set.patch. Prefer the patch:
-   os/files.txt, kernel.fs and xhci.fs are whole-file copies, and other sets (e.g. I's netdev
-   set, which deletes the os/igc_test.fs line) also edit files.txt.
-   Tested: an equivalent list on baseline f1eceae3 passed w selftest (difftest 8/8; OS vs
-   Linux q35 40/40 and pc 59/59; quiesce+poweroff q35+pc). It was rejected on bb5b6789 only by
-   the hook bug fixed in B.
+P.3 processor objects = overlay/ minus p2-fix-only. Service logs "@CST <path> C<i> <lat> <desc>"
+  (Linux acpi_idle rules) and "@PSS <path> n=N freq=a,b,c ppc=P"; hook adds -acpitable cpu.aml
+  and compares @CST with Linux cpuidle (ACST lines). Expected Linux on q35 TCG: driver
+  acpi_idle, C1 1 "ACPI HLT", C2 50 "ACPI IOPORT 0x614".
+  State: difftest cpu case SAME vs ACPICA (402 lines). OS-vs-Linux never ran (VM queue).
+  Claims: harness/acpi/difftest.sh + the three os_test claims above.
 
-B) Fixes after that rejection and after T's battery report:
-   - harness/multi/devices/acpi/host.sh: OS markers are matched anywhere in a line (another
-     proc printed "." without a newline, so the line became ".[acpi] event: ..."). For @GPE and
-     @AC/@BAT, the last line per GPE/device is the state.
-   - harness/acpi/os_test.sh: ACPI_DEVS knob (default "acpi nvme"); unanchored S5/PWR matches;
-     prints every device verdict.
-   - os/acpi_svc.fs: after EC_UP (_REG done) the main loop re-prints @AC/@BAT (before the EC's
-     GPE_REGISTER/test rig); GPE_REGISTER prints the GPE's @GPE line (logGpe).
-   Verified offline only: the new extraction on the rejected gate's serial log finds the event,
-   GPEs 01 02 and 40 devices.
-
-To land: overlay = os/acpi_svc.fs + harness/acpi/os_test.sh +
-harness/multi/devices/acpi/host.sh, plus --patch list-set.patch (it carries guest.sh). Claims:
-  harness/acpi/difftest.sh
-  harness/acpi/os_test.sh q35 pc
-  ACPI_POWEROFF_TEST=1 harness/acpi/os_test.sh q35 pc
-  ACPI_DEVS="acpi ec" harness/acpi/os_test.sh q35 pc   (battery/AC vs Linux; needs T's ec,
-                                                       landed in d4a6c70f)
+int32-draft/ (handoff/P/int32-draft): NOT to submit as is. First int32 port of acpi_plat_os.fs
+  (typed table/SystemMemory access via addr.fs KPtr/PAddr) and acpi_svc.fs (FADT via KPtr,
+  sciPage KPtr, TSC int64, i64 payload helpers pRd64/pWr64 typed, ring fields pRdRing/pWrRing).
+  It uses local helpers (acpiTabK, acpiPtr32, tscNow64, pRdRing) and ctx offsets, which the
+  later LAYER_NOTICE forbids: redo against RC's v1 layer (hw.fs port I/O/PCI/register blocks,
+  time.fs, rt.fs). Compiled? no (its q35 run was killed at the build queue).
+  acpi_svc.base-for-diff.fs = the file it was edited from.

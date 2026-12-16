@@ -1,0 +1,63 @@
+--- a/harness/multi/multi.sh
++++ b/harness/multi/multi.sh
+@@ -16,8 +16,8 @@
+ #          turn, then dmesg is dumped; every hook's dev_linux_check judges it,
+ #          plus a "linux-kernel" check (boot finished, no unclaimed
+ #          WARN/BUG/Oops/panic, no QEMU errors).
+-#   os     boots the fsc OS (EFI from OS_EFI, the build service's pin or
+-#          `tools/build/b path efi`) on the same device set; every hook's
++#   os     boots the fsc OS (EFI from OS_EFI or the build service's pin,
++#          B_PIN_EFI; neither = "EFI BUILD FAILED") on the same device set; every hook's
+ #          dev_os_check judges the OS serial log, plus "os-kernel" (no panic).
+ # Output: RUN/summary.txt (per-device PASS/FAIL/SKIP + overall), RUN/<mode>/:
+ #   serial.log, qemu-stderr.log, qemu-cmdline.txt, dmesg.txt, <dev>/ (the
+@@ -468,13 +468,23 @@
+         echo "multi os: dev_os_env workaround in use: $envnote-> ICOUNT=${ICOUNT:-off} OS_TIMEOUT=$OS_TIMEOUT POST_READY_MAX=$POST_READY_MAX" \
+             | tee "$RUN/$m/os-env.txt"
+     fi
+-    if [[ -z "$efi" && -s "${B_PIN_EFI:-}" ]]; then efi=$B_PIN_EFI; fi
+-    if [[ -z "$efi" && -x "$ROOT/tools/build/b" ]]; then
+-        efi=$("$ROOT/tools/build/b" path efi 2>"$RUN/$m/efi-build.log" | tail -n 1)
++    # The EFI comes from the caller (OS_EFI=) or the build service's pin
++    # (tools/build/b run sets B_PIN_EFI). No silent fallback to a fresh
++    # `b path efi`: a missing pin means the EFI build failed (or the run is
++    # unpinned), and booting some other image would test the wrong tree.
++    if [[ -z "$efi" ]]; then
++        if [[ -n "${B_PIN_EFI:-}" && -s "$B_PIN_EFI" ]]; then efi=$B_PIN_EFI
++        else
++            echo "EFI BUILD FAILED: no OS_EFI and the pinned EFI (B_PIN_EFI=${B_PIN_EFI:-unset}) is missing; run under tools/build/b run or pass OS_EFI=" \
++                | tee "$RUN/$m/efi-build.log" >&2
++            RES[$m/kernel]=FAIL; NOTE[$m/kernel]="EFI BUILD FAILED (no OS_EFI, B_PIN_EFI ${B_PIN_EFI:-unset})"; return
++        fi
+     fi
+     if [[ ! -s "$efi" ]]; then
+-        RES[$m/kernel]=FAIL; NOTE[$m/kernel]="no OS EFI (set OS_EFI=; see $RUN/$m/efi-build.log)"; return
+-    fi
++        echo "EFI BUILD FAILED: OS_EFI=$efi is missing or empty" | tee "$RUN/$m/efi-build.log" >&2
++        RES[$m/kernel]=FAIL; NOTE[$m/kernel]="EFI BUILD FAILED (OS_EFI=$efi missing)"; return
++    fi
++    echo "EFI: $efi sha256=$(sha256sum "$efi" | cut -c1-16) built=$(stat -c %Y "$efi")" | tee "$RUN/$m/efi-id.txt"
+     echo "$efi" >"$RUN/$m/efi-path.txt"
+     qemu_base $m
+     mkdir -p "$RUN/$m/esp/EFI/BOOT"; cp "$efi" "$RUN/$m/esp/EFI/BOOT/BOOTX64.EFI"
+--- a/scripts/test_multi_efi_missing.sh
++++ b/scripts/test_multi_efi_missing.sh
+@@ -0,0 +1,18 @@
++#!/usr/bin/env bash
++# Claimed test (track Z): harness/multi/multi.sh --mode os must fail loudly
++# ("EFI BUILD FAILED", rc 1) when neither OS_EFI nor a pinned EFI exists,
++# instead of quietly building/booting some other image; and must print the
++# standard "EFI: <path> sha256=... built=..." line when given an EFI. No VM
++# boots in the failing case; the passing case only checks the id line.
++set -u
++ROOT=${ROOT:-$(pwd)}
++W="$ROOT/fakegpu/runs/test-multi-efi-missing-$$"
++rm -rf "$W"; mkdir -p "$W"
++USE_BUILD_SERVICE=0 B_PIN_EFI="$W/no-such.efi" OS_EFI= WORKDIR="$W/run" \
++  bash "$ROOT/harness/multi/multi.sh" --mode os nvme >"$W/out.txt" 2>&1
++rc=$?
++grep -q 'EFI BUILD FAILED' "$W/out.txt" || { tail -20 "$W/out.txt"; echo "FAIL: no 'EFI BUILD FAILED' (rc=$rc)"; exit 1; }
++[ "$rc" -ne 0 ] || { echo "FAIL: rc 0 without an EFI"; exit 1; }
++if grep -q 'qemu-system' "$W/run/os/qemu-cmdline.txt" 2>/dev/null; then echo "FAIL: booted without an EFI"; exit 1; fi
++echo "missing EFI: rc=$rc, loud: $(grep -m1 'EFI BUILD FAILED' "$W/out.txt" | cut -c1-80)"
++echo "PASS: multi.sh refuses to run the OS phase without an EFI"

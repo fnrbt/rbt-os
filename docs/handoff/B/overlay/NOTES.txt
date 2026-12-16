@@ -1,15 +1,24 @@
-Track B: unsubmitted TGL-UP3 (8086:9A49) platform set. Repo-relative paths. .wave/base = bb5b678924e39d87
-(this was rebased there with `w rebase --base d4a6c70faeebf9d6`, and the 3 files that needed it merged cleanly).
+B7.4 (unsubmitted; written for `w submit B7 <overlay> --next`, which queues it as B7.4 after B7.3)
+MTL: master-unit interrupt for graphics 12.10+ integrated parts.
 
-Display.fs also carries B4's dead-pcode cleanup (B4/1215-022908-1604448, pending). Submit this with --after B4.
+What it does:
+- Irq.fs: new `masterUnit g = IsDgfx || GraphicsVer >= 1210`. It replaces the 3 IsDgfx checks in mstrRead, updateLine and mstrWrite.
+  - Why: i915 picks dg1_irq_handler by GRAPHICS_VER_FULL >= 12.10, not by whether the part is discrete. On MTL that means the master enable is DG1_MSTR_TILE_INTR (0x190008) and GFX_MSTR_IRQ is status only.
+  - Without this, no MTL interrupt ever reaches i915. The first H2G that needs a reply (0x550a SET_ENG_UTIL_BUFF) times out: "GuC initialization failed -ETIMEDOUT", and the GT is wedged.
+- Mmio.fs: 0x190008 read and write go to Irq.tileRead/tileWrite when masterUnit holds. On DG2, the Dg2.fs handler still owns the register first.
+- Tests.fs (testMtlDesc): tile enable, GuC2Host raise, tile level 0x80000001, one MSI, GFX_MSTR status-only.
+
+Files and how they were made: 3-way merged onto the chain versions.
+- Irq.fs: shared tree + G6/1216-042620's Irq.fs diff (G6 is in the chain: B4 -> G6 -> B5 -> B6 -> B7 -> B7.2 -> B7.3).
+- Mmio.fs and Tests.fs: B7.3's overlay versions.
+- No .wave/base. Submit with --next after B7.3, as before.
 
 State:
-- Core tests 764/0 on the pre-rebase tree (d4a6c70 + B4 + this). That includes the new testTgl.
-  Not yet re-run after the rebase onto bb5b678: the ct.sh attempt failed only because the scratch tree lacked
-  the ../gpu symlink (the Core fsproj references gpu/src/Intel). Re-run before submitting.
-- Linux: TGL probe (eDP only), accept_linux --platform tgl: VERDICT PASS (strict), HWLINT 0.
-  That run used the Native default revision 0x0C ("Unknown revision 0x0c", display stepping "**"). The Host.fs
-  change here fixes it (TGL -> 0x01) but has not been Linux-run yet.
-- NOT YET RUN: the eDP run (BACKLIGHT_TEST=1) and the Type-C DP-alt run
-  (--ext-sink dp:2560x1440 --ext-port tc5). Both were queued, then killed at wind-down.
-- Host.fs is B's now (coordinator). G6 also edits Host.fs (LmemSize); say so in the set description.
+- Builds.
+- Core tests 911/0 on the dev tree (= wave-1216-032604 candidate + B5..B7.3 + this). The candidate includes G1's Mst module, which is why the overlay files were re-merged against the chain and not copied.
+- Not yet tested in Linux. The probe was queued for a VM when the wind-down started, and it was killed.
+- Not selftested.
+
+To submit:
+w selftest B7 <overlay> --next --desc "..." --test 'tools/build/b path coretests >/dev/null && dotnet $(tools/build/b path coretests)'
+Then `w submit` with the same arguments.

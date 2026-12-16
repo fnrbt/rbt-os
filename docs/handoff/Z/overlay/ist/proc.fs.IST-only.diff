@@ -1,0 +1,30 @@
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackZ/tlb/os/proc.fs	2026-12-16 10:07:58.048949081 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackZ/ist/os/proc.fs	2026-12-16 10:22:56.004582535 -0800
+@@ -620,7 +620,10 @@
+         gcHeapFree ctx
+         gcFreeRegion (ptrRead64 (ctx + ctxCleanerTableBase)) (procCleanerPages * 4096)
+         let sb = ptrRead64 (d + procStackBase)
+-        if sb <> 0 then gcFreeRegion sb (ptrRead64 (ctx + gstBase + gstStackPages) * 4096)
++        if sb <> 0 then
++            // the guard page below the stack is mapped again before its frame goes back (track Z)
++            pageMapIdentityRangeWbP (paddrOfKva (kptrOf (int64 (sb - 4096)))) 4096 |> ignore
++            gcFreeRegion (sb - 4096) ((ptrRead64 (ctx + gstBase + gstStackPages) + 1) * 4096)
+         pageFree ctx
+     memzero d procEntrySize
+     procReaped <- procReaped + 1
+@@ -726,9 +729,13 @@
+     else
+     gcSetBudgetUs ctx budgetUs tscPerUs
+     let sp = if stackPages <= 0 then procStackPages else stackPages
+-    let stackBase = pageAllocContiguous sp
+-    if stackBase = 0 then -1
++    // one extra page below the stack, unmapped: an overflow past the canary page faults (#PF on its
++    // IST stack -> [PANIC]) instead of corrupting the frame below (track Z)
++    let stackBlock = pageAllocContiguous (sp + 1)
++    if stackBlock = 0 then -1
+     else
++    let stackBase = stackBlock + 4096
++    pageGuardP (paddrOfKva (kptrOf (int64 stackBlock))) 4096
+     ptrWrite64 (d + procStackBase) stackBase
+     ptrWrite64 (ctx + gstBase + gstStackPages) sp
+     procStackCanaryFill stackBase

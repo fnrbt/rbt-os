@@ -1,4 +1,44 @@
-Track W overlay: EMPTY on purpose.
-All track-W work has landed. The last set, W/1214-231435-3782561, landed in wave 1214-233440 (baseline f1eceae3d5cb58d4).
-The scratch overlay (trackW/ov/fakeusb) matched the shared tree's fakeusb/ exactly; the only difference was Native/out, a build output (a .so) that was not copied.
-Nothing is unsubmitted.
+Track W overlay, 2026-12-16 wind-down. Nothing from W is pending.
+
+All three W sets were REJECTED in wave 1216-111229 and none landed:
+- W/1216-054420-1932601: collateral. "unattributable together" gate failures (claims N2:3, RB3:0, RB7.6:0, keep R2/RB7) failed 24 sets as a group; nothing of W's was implicated, since W only touches two fakeusb harness files.
+- W.2/1216-054437-1938249: conflict cascade. LU/1216-054257 itself conflicted (os/kernel.fs) in the same wave, so W.2's kernel.fs and xhci.fs (which sit on LU) did not merge.
+- W.3/1216-102557-1860294: it depends on W.2, so its files were "deleted in the candidate".
+R exported only W/1216-054420 into docs/handoff/W/sets/. The others are captured here.
+
+Each subdir holds repo-relative files: copy its contents onto a tree and submit.
+
+W-verdict/   (= W/1216-054420; same edits as the landed-era set W/1216-041234)
+  fakeusb/harness/uvc_verdict.py: --no-hostctl; STOP_OK for "Failed to resubmit video URB (-1)" at STREAMOFF, with the Linux citation in the code
+  fakeusb/multi/webcam/host.sh: passes --no-hostctl
+  Base: any tree; no --after. Tested: the multi webcam hook (c270 + b751) PASS on QEMU 26668682. Claim: bash fakeusb/harness/wave_test.sh
+
+W.2-uvc-driver/   (= W.2/1216-054437, the OS UVC driver)
+  os/uvc.fs (new), os/xhci.fs (class-request plumbing), os/kernel.fs (+2 lines), os/files.txt (+1 line), fakeusb/harness/run_os_uvc.sh (new)
+  These are FULL files from master(~05:40) + L/1216-052705 + LS/1216-035554 + LU/1216-054257. They are stale against today's tree; do NOT copy them blindly.
+  Re-applying them:
+    - xhci.fs: run handoff/W/scripts/uvc_xhci_patch.py <tree>/os on LU's current xhci.fs. It is an exact-string patcher and fails loudly on drift.
+    - kernel.fs: add `uvcRegister ()` before `xhciPciScan ()` and `uvcStart ()` after `usbStackStart ()`.
+    - files.txt: add os/uvc.fs after os/xhci.fs.
+  Must go --after LU (whatever LU's resubmitted id is). Tested locally: C270 OS TEST PASS, 24/24 frames bit-exact.
+  Claim: CAMS="c270:2" bash fakeusb/harness/run_os_uvc.sh
+
+W.3-uvc-int32/   (= W.3/1216-102557; replaces W.2's os/uvc.fs, folds in the B751 fixes)
+  os/uvc.fs: int32 + OS layer (BufH, bufAtK + kRd*/kWr* with int<bytes> offsets per RC.22, syncUs, nowUs), per-function bcdUVC, Y8/L8 grey GUIDs, 120 s verdict wait
+  fakeusb/harness/run_os_uvc.sh: + MODEL_ARGS passthrough
+  --after W.2 + RC.22 (RC.22/1216-103716 in the last wave). w selftest PASSED both claims at 10:25 (C270, B751 2/2 streams).
+  Its desc needs "REMOVES W.2: ..." (in DESC.txt).
+  Claims: CAMS="c270:2" bash fakeusb/harness/run_os_uvc.sh ; CAMS="b751:8" TIMEOUT=400 bash fakeusb/harness/run_os_uvc.sh
+
+W.4-bt-protocol/   (never submitted; the selftest was killed at wind-down while still QUEUED)
+  w4.patch: the authoritative change, a diff against W.2's xhci/kernel/files.txt plus the new files. It applied exactly onto the composed chain L..W.3 at 11:4x (checked with scripts/compose.py).
+    - BULK_OUT op 16 (chained TDs up to 256 KiB, ZLP flag)
+    - usbClassRegisterIf cls sub proto ring (most specific wins), with ATTACH +56 ifnum and +64 key
+    - Link TRB chain bit (CH) in xhciTrPut (agreed with L)
+    - os/usbclstest.fs + scripts/test_os_usbcls.sh
+  os/xhci.fs: the full patched file, pre-RC.22 base, for reference only.
+  os/usbclstest.fs: already retyped to int<bytes>.
+  Tested locally (tree master+L+LS+LU+W.2+RC..RC.15+W.3pre+this): usbcls PASS (attach key 0x00500608, 128 KiB BULK_OUT as 3 TRBs, read back 0 bad, image 0 differ), C270 PASS, B751 PASS.
+  Desc (DESC.txt) needs "REMOVES W.2:" for the usbClassRing line.
+  Claim: bash scripts/test_os_usbcls.sh
+  Track BT (ac282065ccbe66c88) writes its OS btusb driver against exactly this spec (op 16 + usbClassRegisterIf 0xE0 0x01 0x01) and waits for this set's id.

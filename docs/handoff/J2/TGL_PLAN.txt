@@ -1,0 +1,36 @@
+J2: Tiger Lake (TGL-UP3, 8086:9A49) display support. Plan, written 2026-12-16 ~04:45.
+Status: not started in code. Model = B5/1216-033751-3851792 (queued, --after B4).
+Set to build: J2f, chained --after J2e,B5. Selftest rows: ADL regressions (s-dp1080,
+seed-p-lap) plus TGL rows (--platform tgl ...). Copy of B5's diff: trackJ2/B5.diff.
+
+TGL facts from B5 (Platform.fs / Tc.fs):
+- display 12, PCH TGP, laptop (eDP + OpRegion), PCI rev 1.
+- Ports: A, B combo (PHY A/B); there is no DDI C; TC1..TC6 = ports D..I on Dekel PHYs.
+- FIA bases [|0x163000; 0x16E000; 0x16F000|], FIA = tc/2, lane bit = tc%2.
+  The OS today has tcFia = tc<2 ? 0x163000 : 0x16E000, which is wrong for tc 4 and 5.
+- DKL PHY bank via HIP_INDEX_REG: 0x1010A0 for tc 0..3, 0x1010A4 for tc 4..5, byte tc%4.
+  The OS's tcSel always uses 0x1010A0.
+- PLL enable: MG_PLL_ENABLE(tc) = 0x46030 + 4*tc (ADL-P: 0x46038 + 8*tc); TBT 0x46020.
+- PHY ownership: FIA DFLEXDPCSSS bit (tc%2) = DP_PHY_MODE_STATUS_NOT_SAFE
+  (ADL-P: DDI_BUF_CTL bit 6). On TGL a DDI_BUF enable without it is a HWLINT error.
+- Ready: FIA DFLEXDPPMS (TGL has no TCSS_DDI_STATUS 0x161500).
+- Live: FIA DFLEXDPSP (same as ADL-P).
+- TC-cold: pcode mailbox cmd 0x26 (TGL_PCODE_TCCOLD), data0 = 0 blocks, bit0 = 1 unblocks.
+  i915: legacy mode -> AUX power well; DP-alt/TBT -> pcode block.
+- Power wells: TglWells (same as ADL-S -> OS pwTgl). DBuf slices 2. FBC 1.
+- VBT TC entries: DvoDp 9,11,13,15,17,19; Aux 0x30,0x50..0x90; DdcPin 4..9 -> GMBUS pins 9..14.
+
+OS work (intel_platforms/intel_tc/intel_hpd/intel_pll):
+1. mdTglInfo: DisplayVer 12, pwTgl, HasTypeC 1, HasEdp 1, DbufSlices 2,
+   6 mdDklPort entries (tc 0..5, ports 3..8, SDE/north hpd bits, GMBUS 9..14).
+   TGL CDCLK table (tgl = icl table; check i915 intel_cdclk.c icl_cdclk_table),
+   TGL DKL trans tables (tgl_dkl_phy_trans), combo trans (tgl/icl combo tables).
+   mdPlatformOf: 0x9A4x/0x9A6x/0x9A7x -> TGL (i915 INTEL_TGL_IDS).
+2. intel_tc: arrays sized 6; tcHip tc; tcFia per FIA_BASES; tcPllEn per platform;
+   a flavour switch (tcTgl): ownership via DFLEXDPCSSS, ready via DFLEXDPPMS,
+   TC-cold via pcode 0x26 block/unblock around the connect (i915 tgl_tc_cold_request).
+3. Hotplug: north TC HPD for 6 ports (GEN11 DE HPD TC/TBT bits 16..21) plus SDE for A/B.
+4. Rows: tgl eDP + TC1 DP-alt, TC5 (exercises HIP 0x1010A4 and FIA3), TC legacy HDMI,
+   hotplug script on TC6.
+Can start now (consolidation is lifted). Keep it small: 1+2 as one set
+(platform + TC flavour), hotplug and extra rows as a follow-up --after it.

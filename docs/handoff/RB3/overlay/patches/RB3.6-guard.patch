@@ -1,0 +1,75 @@
+diff -ruN a/os/rt.fs b/os/rt.fs
+--- a/os/rt.fs	2026-12-16 10:52:04.189167617 -0800
++++ b/os/rt.fs	2026-12-16 10:52:04.194528695 -0800
+@@ -356,10 +356,17 @@
+     Raw.wr64 (save + 8L) 0L
+     Raw.wr64 (save + 16L) (ctx + rtCtxBytes + closureRef)
+ 
++/// The guard page below a stack: unmapped while the stack is in use, mapped again (write-back, as
++/// all RAM) before its pages go back to the allocator. pageGuardP (no shootdown) is only correct because
++/// the guard frame stays allocated until rtProcReap has remapped it: remap first, then free. (RC-SHOOTDOWN)
++let rtGuardUnmap (guard: int64) = pageGuardP (paddrOfKva (kptrOf guard)) 4096
++let rtGuardRemap (guard: int64) = pageMapIdentityRangeWbP (paddrOfKva (kptrOf guard)) 4096 |> ignore
++
+ /// Reclaim a dead proc's window and stack (it no longer runs: called from another context).
+ let rtProcReap (pid: int) =
+     let r = rtProcRec pid
+     if Raw.rd64 r = rtProcDead then
++        rtGuardRemap (Raw.rd64 (r + 40L) - 4096L)
+         rtFreePages (Raw.rd64 (r + 40L) - 4096L) (Raw.rd64 (r + 48L))
+         rtFreePages (Raw.rd64 (r + 56L)) (Raw.rd64 (r + 64L))
+         kZero (kptrOf r) (int rtProcRecBytes * 1<bytes>)
+@@ -383,8 +390,8 @@
+         let struct (ctx, win) = rtHeapNew hs
+         let cref = if ctx = 0L then 0L else Raw.copyGraph run ctx slots
+         let sbytes = int64 (rtStackBytesOr stackBytes)
+-        // one extra page below the stack: the guard page (unmapped once rt owns the page
+-        // tables; until then the canary at the floor above it catches an overflow)
++        // one extra page below the stack: the guard page, unmapped (an overflow faults: #PF, or #DF
++        // until the IST stacks exist); the canary at the floor above it stays as a second check
+         let spages = rtPagesOf sbytes + 1
+         let stack = if cref = 0L then 0L else int64 (pageAllocContiguousK spages)
+         if stack = 0L then
+@@ -392,6 +399,7 @@
+             Raw.wr64 r rtProcFree
+             0<pid>
+         else
++            rtGuardUnmap stack
+             rtProcBlockReset (pid * 1<pid>)
+             Raw.wr64 (ctx + int64 rtHostEmbedder) 0L
+             Raw.wr64 (r + 8L) ctx
+@@ -491,8 +499,10 @@
+     let struct (ctx, _) = rtHeapNew hs
+     let cref = if ctx = 0L then 0L else Raw.copyGraph (fun () -> entry (); while true do Raw.hlt ()) ctx slots
+     let sbytes = int64 rtDefaultStackBytes
+-    let stack = if cref = 0L then 0L else int64 (pageAllocContiguousK (rtPagesOf sbytes))
+-    if stack = 0L then failwith "startCpu: no room for the CPU's heap or stack"
++    let guarded = if cref = 0L then 0L else int64 (pageAllocContiguousK (rtPagesOf sbytes + 1))
++    if guarded = 0L then failwith "startCpu: no room for the CPU's heap or stack"
++    rtGuardUnmap guarded                                // the CPU's stack gets a guard page too
++    let stack = guarded + 4096L
+     let blk = int64 (perCpuBlock cpu)
+     Raw.wr64 blk ctx
+     rtStackPrepare (blk + 8L) stack sbytes ctx cref
+diff -ruN a/scripts/test_rt_rbt.sh b/scripts/test_rt_rbt.sh
+--- a/scripts/test_rt_rbt.sh	2026-12-16 10:52:04.190654775 -0800
++++ b/scripts/test_rt_rbt.sh	2026-12-16 10:52:04.195044152 -0800
+@@ -5,7 +5,8 @@
+ # startCpu, roots, cleaner kinds (with adopt), gcCollect/gcStats/policy, boot info, fsharpEntry1/2,
+ # isrFsharp with a [<NoAlloc>]-checked handler ([<NoAllocArg>]). Nothing undefined.
+ # page.fs and base.fs are not rbt-clean yet (int32 port in progress): a check-only stand-in provides
+-# the five names rt.fs uses from them (pageAlloc, pageAllocContiguous(K), pageFreeK, put*).
++# the names rt.fs uses from them (pageAlloc, pageAllocContiguous(K), pageFreeK, pageGuardP,
++# pageMapIdentityRangeWbP, put*).
+ set -u
+ R=$(cd "$(dirname "$0")/.." && pwd)
+ if [ -z "${RBTC:-}" ] || [ ! -f "$RBTC" ]; then echo "FAIL: RBTC not set or missing (pinned rbtc required)"; exit 1; fi
+@@ -19,6 +20,8 @@
+ let pageAllocContiguous (n: int) : int64 = 0L
+ let pageAllocContiguousK (n: int) : KPtr = kptrOf 0L
+ let pageFreeK (k: KPtr) : unit = ()
++let pageGuardP (p: PAddr) (bytes: int) : unit = ()
++let pageMapIdentityRangeWbP (p: PAddr) (bytes: int) : int = 0
+ let putS (s: string) : unit = ()
+ let putd (x: int) : unit = ()
+ let putx (x: int) : unit = ()

@@ -1,0 +1,67 @@
+S3 plan: rbt-built OS image passing the os-gop / os-q35-<seed> gate items   (RB4, 2026-12-16; for RC to drive)
+Sources: fakegpu/harness/check_all.sh, accept_os.sh, scripts/run_fake_gpu_vfio_user.sh, os/*.fs (file:line refs as of bb5b678),
+owners from docs/handoff/RC/owners.txt, FCS error counts from trackRB6 out9 (= out6; no ADDR64 progress between them).
+
+1. PASS BAR (accept_os.sh; os-gop = seed_gop_1024x768 on pc; os-q35-* = MACHINE=q35 on gop_1024x768, edp1920x1080_dp2560x1440, edp_3840x2160)
+ QEMU: fakegpu/qemu prefix, OVMF_CODE_4M, ESP fat:rw only disk, -m 1024 (memfd shared), -smp 1, -icount shift=1,sleep=off (TCG),
+   -vga none -net none, device fsc-intel-gpu @02.0 (vendor 8086 dev 4680, BAR0 16M, BAR2 256M, MSI 1 vector, stolen 128 MiB at 0x38000000),
+   q35: pci-hole64-size=64G (BARs above 4G). No NIC/USB/virtio/fw_cfg switches. TIMEOUT 40 s; "[fsc] Ready." only ends it early.
+ REQUIRED serial lines (all of them):
+   R1 "[GPU-INTEL] active pipe "            gpu_intel.fs intelProbe :2037
+   R2 "[GPU-INTEL] takeover OK: "           gpu_intel.fs intelPublish :1923
+   R3 "[GFX] demo scene presented"          gfx.fs gfxDemoScene :378  (via kernel.fs drawGpuTestBars :227)
+   R4 "[GFX] frame 5 "                      gfx.fs gfxDemoAnimate :406 (via kernel.fs gfxAfterBind :228)
+   R5 "[GFX] kernel log mirrored ... band=X,Y,W,H"  gfx.fs gfxLogMirrorOn :434 (also supplies the golden mask; no R5 => golden fails)
+   R6 "firmware image kept: ... OK"         gpu_intel.fs intelLogKeptImage :1053 (intelPreserveFirmware :1084 <- intelTakeover :1945)
+   R7 "[GPU-INTEL] GGC... stolen=128MiB"    gpu_intel.fs intelLogGgc :167
+   R8 "stolen 0x<base> +128MiB: UEFI memory type 0"  gpu_intel.fs intelReserveStolen :233 (needs the UEFI memory map)
+   R9 kept-image phys inside the stolen range;  R10 no "[GPU-INTEL] flip...TIMEOUT"
+ REQUIRED otherwise: R11 zero HWLINT lines in the model log; R12/R13 pixel-exact golden of the last scanout of every lit pipe
+   (reference/os_demo_<seed>[_pipeB].png, log band masked); R14 Linux i915 strict reverse check on the state the OS leaves (fsc_state.json).
+ NOT needed: procs/spawn/rings/sync, scheduler, IOAPIC, MSI-X, storage, net, USB, ACPI AML, APs, ring 3. MSI flip IRQ is optional
+   (flips fall back to IIR polling when idtPage=0).
+ Hook for S3 runs: accept_os.sh honours SKIP_BUILD=1 with a prebuilt $WORKDIR/fsc-fakegpu-vfio-BOOTX64.EFI, so an osimg-linked
+   rbt EFI can go through the unmodified gate script (WORKDIR=..., SKIP_BUILD=1, SEED_STATE=..., [MACHINE=q35]).
+ The golden shows gpuFbWidth/Height/Stride and gpuBackend (=2) as text, and every glyph comes from font.fs: any port drift in
+   gfx/font/gpu_drv layout shows as a pixel diff, not a missing marker.
+
+2. MINIMAL FILE SET (os/files.txt order) — the markers and the whole golden come from kernel.fs :9-228 only
+ file                        owner  FCS errs  role in S3
+ os/addr.fs (+prelude)       RC     fe ok     done (S1)
+ os/base.fs                  RB8    39        uart/putS/putc, putcHook (R5 mirror; the hook lock reads the LAPIC ID), log ring  [S1 port exists: RB2 s1/os/base.fs]
+ os/pci.fs                   RB7    181       acpiInit (MCFG/ECAM: required on q35), pciRead/Write*, pciFindCap, bootGopInfo (0x1000 legacy GOP copy; osimg still writes it), picDisable
+ os/page.fs                  RB8    74        pageInit from the UEFI memory map (rbt: bootInfo +0x50/+0x58/+0x60, not fsc's location), pageAlloc/Contiguous,
+                                              pageMapIdentityRange (BAR0/BAR2; >4G on q35), pageReserveIdxRange (R8)
+ os/ipc.fs                   RB8    360       build-time only (proc/gpu_drv reference it) -> S2 deliverable; no runtime role here
+ os/proc.fs                  RB8    335       lapicInit/lapicBase, idtInit/idtSetEntry (MSI flip path, optional); else build-time -> S2
+ os/gpu_drv.fs               J      216       gpuDetect (8086 -> gpuBindIntel), gpuFb*, dirty rects, gpuDo* hooks
+ fakegpu/regs/intel_regs.fs  -      0         no port needed (FCS-OK, blocked only by earlier files)
+ os/font.fs                  -      0         no port needed
+ os/gfx.fs                   J      116       demo scene/animation/console/log band: R3-R5 + golden
+ os/intel_vbt.fs             J2     60        build-time dep of gpu_intel only (not reached for display ver 12)
+ os/gpu_intel.fs             J2     495       R1,R2,R6-R10, scanout, clone pipe B; the largest single port
+ s3_main.fs (new)            RB2/RC -         replaces kernel.fs (445 errs) for S3: kernel.fs :9-228 minus the gated items below, then print "[fsc] Ready." and hlt
+ Deliberately LEFT OUT of the S3 image (kernel.fs calls them before :228 but no marker needs them):
+   virtio.fs/scsi.fs (no such devices), ap.fs (panic screen only), usermode.fs+user_blobs.fs, calibrateTsc/procTableInit/perCpuInit/timerInit,
+   logPersistInit; intel_disp/dpaux/tc/edid/pll/dp/modeset/hpd (only via mdBind; with intel_hpd.fs absent the gpu_intel.fs:2062 binding
+   stays and the firmware-lit seeds go straight to intelGpuBind); everything kernel.fs runs after :228.
+ Left out ON PURPOSE for R11/R14: gt_* + gpu_bo (gtBoot after Ready programs GT registers; every write counts for HWLINT and the Linux check).
+   Dropping them can only lower risk; re-adding them is S4+ work.
+ Caveat: a panic paints the full framebuffer (ap.fs panicDrawAll) — without ap.fs a fault just stops output, which is easier to read anyway.
+
+3. ORDER / CRITICAL PATH
+ Each step is "FCS-clean + rbtc compiles + S-gate boot of the prefix" (the S1 method: an sN_main.fs driving the ported prefix).
+  a) base.fs full port (RB8; RB2's S1 port covers the S1 subset)        -- blocks everything
+  b) pci.fs (RB7)  ||  page.fs (RB8, incl. bootInfo memory-map source)   -- parallel after (a)
+  c) ipc.fs + proc.fs (RB8) = S2                                         -- only needed so gpu_drv/gfx/gpu_intel type-check;
+     shortcut if S2 slips: a stub module exporting the few names gpu_drv/gpu_intel use (gpuProc spawn, ring types, lapicBase, idt*)
+  d) gpu_drv.fs + gfx.fs (J)  -- after (b)/(c); gfx can be checked early by an S3a boot on the GOP framebuffer (gpuBackend sw)
+  e) intel_vbt.fs + gpu_intel.fs (J2) -- after (b),(d); 555 errors, the long pole
+  f) s3_main.fs + osimg link + accept_os.sh SKIP_BUILD=1 on the 4 seeds (RB4/RB2), B_SGATE=1
+ Critical path owners: RB8 (base, page, ipc, proc: ~800 errors) -> J (gpu_drv, gfx: 332) -> J2 (gpu_intel, intel_vbt: 555).
+ RB7 (pci, 181) is parallel but also on the path (ECAM on q35, MSI cap).
+ Runtime needs from RB3 (not file ports): closures stored in mutable globals (gpuDo* hooks, putcHook, gpuBind* assignments),
+   top-level module initialisers in file order (gpu_virtio/gpu_amd bind assignments are skipped by leaving those files out),
+   enough boot-window heap for gfx's buffers (default window 8 MiB; osimg --boot-window-mib N raises it), cpuRdtsc/MMIO/port intrinsics.
+ Suggested intermediate gates: S3a = GOP framebuffer + gfx demo on stock OVMF (no fake GPU: proves gfx/font/gpu_drv pixels),
+   S3b = fake GPU probe through R1+R7+R8 (pci/page/MMIO >4G), S3 = full pass bar on gop then the 3 q35 seeds.

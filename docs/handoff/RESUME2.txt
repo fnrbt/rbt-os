@@ -1,0 +1,6 @@
+RESUME 2 (2026-12-16 ~01:30): the previous Claude Code session ended around 21:30 on 12-15 and killed EVERY background job: the wave daemon, all b builds and queue waiters, every VM, every Monitor/waiter of yours. Nothing is running now. Your files are intact (scratch dir, overlays, .cache).
+- Don't trust any waiter or "build queued" state you remember: re-check. Restart whatever you had in flight (builds, VM runs, selftests) from your scratch copy.
+- Wave 8 (1215-210249) died in its gate with no verdict; nothing landed. R restarts the daemon and reruns it. Your submitted sets are still in the queue; don't resubmit unless R or w says your set is gone or stale.
+- Same rules as before (common_brief.txt, wave_protocol.txt, RESUME.txt). Machine is idle now, but 30+ tracks restart at once: expect queueing again; no broad pkill.
+- New: AMD tracks are starting (AV Vega APU GPU model, AG gfx9 shader backend in gpu/, AP AMD laptop platform). Ids will be in agents.txt.
+- Send main one line "RESUMED <TRACK>: <first step>", then work.

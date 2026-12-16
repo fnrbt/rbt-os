@@ -1,78 +1,81 @@
-# Track BT (Bluetooth: emulated AX211 + MT7922 BT dongles, then the OS driver). Handoff 2026-12-15
+# Track BT (Bluetooth: emulated Intel AX211 + MediaTek MT7922 BT dongles, then the OS driver). Handoff 2026-12-16
 
 ## Owned
-- New dir `fakebt/` (model Core, Native, harness). Nothing has landed. No wave sets are pending or landed.
-- Unsubmitted code: `handoff/BT/overlay/fakebt/` (see NOTES.txt there). It is unbuilt and incomplete.
+- `fakebt/` (new dir, touches nothing else): Core (F# model), Native (NativeAOT glue for QEMU's fsc-usb-model, copied
+  from fakeusb), Tests (unit tests), harness (Linux oracle), refs (descriptor dumps), DERIVED.md (every assumed value).
+- Future OS side: a new leaf file for the USB-BT transport + host stack proc (not started; see the rules below).
 
-## Done so far (design + code skeleton)
-- `Core/Crypto.fs`: AES-CMAC, LE SC f4/f5/f6/g2, legacy c1/s1/ah, BR/EDR SSP P-256 f1/g/f2/f3/h4/h5,
-  and deterministic P-256 keys. .NET ECDH import from the private scalar alone was verified to work.
-  The test vectors from Core 5.3 Vol 3 Part H App. D still need to be checked in a unit test.
-- `Core/Hci.fs`: opcodes, events, status codes, packet builders.
-- `Core/Identity.fs`: the supported-commands bitmap table (opcode -> octet/bit, Vol 4 Part E 6.27). The bits
-  Linux checks were cross-checked against hci_sync.c/hci_core.h. Also the list of opcodes the model implements.
-- `Core/Air.fs`: BT medium (inquiry, paging, LE advertisers pulled by scanners, LE connect, links that carry
-  abstracted LMP/LL PDUs plus L2CAP fragments, per-direction FIFO with latency on the device clock).
-- `Core/Controller.fs` (about 70%): HCI dispatcher, BR/EDR inquiry/page/accept/reject/disconnect/name/features/
-  version/role/sniff, SSP state machine (numeric comparison / just works, real f1/g/f2/f3), SC auth via h4/h5,
-  encryption, ACL plus Number of Completed Packets, event masks (page 1/2/LE).
-- Still missing in Controller.fs: the whole LE part. That is LeDispatch (adv legacy/ext, scan legacy/ext with
-  a 50 ms tick and dup filter, create conn/ext create conn/cancel, accept/resolv lists, data len, PHY,
-  conn update, LE start enc/LTK reply), OnLlPdu, OnIncomingLeConn, StopScan, ResumeAdvAfterConn, plus
-  `Conn.PendingName : (byte[]->unit) option` and `Conn.LocalRand : byte[]`.
+## Sets
+- Landed today: none.
+- Pending (R exports these into docs/handoff/BT/sets/):
+  - BT/1216-051043-961158: 28 files, the whole fakebt/ model plus unit tests. Claim `bash fakebt/harness/wave_test.sh`
+    (Linux smp.c/selftest.c crypto vectors + a two-controller radio test; 28/28 ALL PASS). No --after.
+  - BT.2/1216-080959-2794799, --after BT (via --next): the Linux oracle harness (run_bt.sh, bt_guest.sh, bt_verdict.py)
+    plus AX211 fixes (cnvi_bt 0x00183700, bootloader timestamp order, 0xfca6/0xfca1, no printf-reflection on DUs).
+    Claim: same unit-test script (selftest PASS). The Linux run is evidence only (needs a VM + host firmware).
+- Unsubmitted: handoff/BT/overlay/ (see its NOTES.txt). Five files on top of BT.2: MT7922 0xfd98 fix, verdict allow-list
+  for the MTK eSCO quirk warning, guest `ssp/le/bondable on`, new guest tests, RTC on the VM clock, per-step watchdog.
+  Builds; harness parts not yet run end-to-end. Submit as `w submit BT <overlay> --next` after a passing `w selftest ... --next`.
+
+## Linux verdict status (host kernel 7.0.0-48-generic guest, q35 + qemu-xhci + fsc-usb-model, TCG icount shift=1)
+- ax211-3: VERDICT PASS. Strict dmesg clean; btusb+btintel: TLV read, bootloader, sfi download (720024 B payload),
+  boot, DDC, fseq; mgmt power on and off/on. (setup power cycle.)
+- ax211-4 (longer test list, pre-fix): setup/power/cycle/scan/rfkill PASS; lescan/pair/l2ping FAIL because the kernel
+  leaves SSP and LE off until mgmt Set SSP/LE (bluetoothd does it; btmgmt-only tests did not) -> legacy PIN request and
+  "Unable to start discovery 0x0b". Fixed in the overlay (guest runs ssp/le/bondable on). suspend hung (default RTC on host
+  clock never woke the icount guest) -> fixed with -rtc clock=vm + watchdog; ctl never ran (was after suspend; now before).
+- mt7922-1: probe/setup/power/cycle PASS, model PASS; dmesg FAIL on "Failed to apply iso setting (-56)" (model bug, 0xfd98,
+  fixed in overlay) and the eSCO quirk warning (real-hardware behaviour, allow-listed in overlay).
+- Not yet seen passing: lescan, pair (SSP), l2ping, ctl (bluetoothctl scan/pair), suspend, on both chips.
+
+## Open bugs / unknowns
+- None known in the model beyond the above. Unverified against real hardware: everything in fakebt/DERIVED.md
+  (e.g. MT7922 BOS, MTK register values, Intel build numbers, timings, the 0xfd98 reply, debug-features page bits).
+- l2ping failure in ax211-4 is believed to follow from the failed pairing/connection; recheck after the SSP fix.
+- The decoder `handoff/BT/tools/hcipcap.py` turns the run's usb.pcap (usbmon, linktype 220) into an HCI trace;
+  it was how the SSP/LE cause was found. The model's own log (model.log) does not include controller traces.
 
 ## Next steps, in order
-1. Finish Controller.fs (the LE part above). Add `FakeBt.Core.fsproj` (net10.0, IsAotCompatible, InvariantGlobalization).
-2. `Intel.fs` (IVendorExt, AX211 8087:0033, FS speed). Bootloader mode answers 0xfc05 (param 0xff) with TLVs:
-   - cnvi_top 0x00080400 (same as track X's CNVI_AUX_MISC_CHIP, ADL-P) and cnvr_top 0x410. These give fw name ibt-0040-0041.
-   - cnvi_bt 0x00370018 or 0x19 (platform 0x37; the variant is a guess: GfP2/Slr), img_type 1, limited_cce 0, sbe_type 0 (RSA).
-   - Real dmesg values: "Device revision is 0", secure boot/OTP/API lock enabled, debug lock disabled,
-     "Minimum firmware build 1 week 10 2014", "Bootloader timestamp 2019.40 buildtype 1 build 38".
-   - Secure send 0xfc09 arrives on bulk OUT. CC and vendor events go on bulk IN.
-   - Expected payload = CSS size*4 - header_len*4 (offset 0x18 / 0x04). For ibt-0040-0041 that is 720024 bytes,
-     sent after 128+256+256 bytes of RSA header.
-   - When the payload is complete, send vendor event FF 05 06 00 09 fc 00 (secure send result).
-   - 0xfc01 Intel reset: no CC (btusb injects one). After the boot delay, send the bootup event FF 07 02 00 01 ... (struct intel_bootup, 6 bytes).
-   - Op mode then reports img_type 3, timestamp = (ww 5, yy 26) and build_num with low byte 202. These must match the sfi
-     boot params (boot addr 0x100800, ver 202-5.26), or the next setup says "Firmware already loaded".
-   - Also needed: 0xfc8b DDC write, 0xfc52 event mask, 0xfcb3 fseq (>= 66 bytes, status 0), 0xfc1e MSFT read
-     features, 0xfc3f, 0xfc0d.
-3. `Mtk.fs` (MT7922). Use btusb id 0489:e0d8 or 0e8d:0608. The real lsusb -v dump is still needed (linux-hardware.org
-   rate-limits with 429: wait and retry, extract the device block and strip serials). It has interface 2 (MTK_ISO_IFNUM).
-   - Vendor ctrl reads: 0x63/0xC0 (0x80000008 -> not 0x7663, 0x70010200 -> 0x7922, 0x80021004 -> fw_ver low byte 0, 0x70010020 flavor).
-   - uhw read 0x01/0xDE and uhw write 0x02/0x5E (0x70002610 subsys rst, 0x74011890, 0x70002510 bit8 = reset done).
-   - WMT: 0xfc6f over control gets no CC. The event 0xE4 (hdr dir/op/dlen/flag) is returned to vendor IN polls 0xC0/bRequest 1/wValue 48/len 64,
-     and is 0 bytes when none is pending.
-   - PATCH_DWNLD: flag 0 = section header (answer whdr.flag 0 = undone, 2 = done on a warm reboot), then 1/2/3 data blocks of up to 250 bytes.
-   - FW: 3 sections, the third has dlsize 0. Check each section's dlsize and CRC (dlmodecrctype 0x101).
-   - FUNC_CTRL op 6, 0xfc7a is unused on the 79xx path. MSFT 0xFD30, AOSP 0xfd53 (v1.00, BQR supported).
-4. UsbDevice.fs: chapter 9, plus EP0 class req 0x20/0 = HCI cmd, 0x81 int = events (<= len per transfer, remainder
-   next), 0x02 bulk out = ACL stream parser, 0x82 bulk in = ACL, iso alts accepted with 0-length data.
-   Copy fakeusb/Native (Host.fs/Exports.fs) for the fsc-usb-model ABI (fakegpu/qemu/abi/fsc_usb_model.h).
-5. Peer.fs: a scripted remote device = Controller + mini host over in-process HCI. Events are delivered async via clock.Schedule.
-   It needs: page/inquiry scan, EIR + name, auto IO-cap/confirm, L2CAP signalling (info, echo for l2ping, conn/config),
-   a minimal SDP server, LE adv, an ATT/GAP server and an SMP LE SC responder (this validates f4/f5/f6/g2 against Linux).
-   Env spec like fakewifi's Air/Env.fs.
-6. Harness `fakebt/harness/run_bt.sh`, modelled on fakeusb/harness/run_uvc.sh.
-   - initrd: modules btusb (deps: bluetooth btintel btmtk btbcm btrtl, ecdh_generic, rfkill), firmware,
-     plus host bluez 5.85 (bluetoothd, bluetoothctl, btmgmt, l2ping, dbus-daemon) with their libs.
-   - Verdict: strict dmesg, power on, scan sees the peer, pair, l2ping, LE scan, rfkill, suspend (Q's RTC wake).
-7. Then the OS side: USB-BT transport on os/xhci.fs, fw loaders via V's fwsvc (fwClientOpen/fwLoad, ESP:/firmware/),
-   host stack proc, claims.
-8. Later: a cross-VM medium bridge (two controllers in two VMs).
+1. Rebuild nothing in the model unless needed; run `run_bt.sh` for both profiles with the overlay harness:
+   `FSC_ROOT=<repo> NAME=ax211-5 PROFILE=ax211 TESTS="setup power cycle scan lescan pair l2ping rfkill ctl suspend" TIMEOUT=2400 bash fakebt/harness/run_bt.sh`
+   (and PROFILE=mt7922). The model .so is built by `dotnet publish fakebt/Native/FakeBt.Native.fsproj -c Release -r linux-x64 -o fakebt/Native/out` via `b slot` (local only; NativeAOT).
+2. Fix what the runs show (use hcipcap.py on usb.pcap). Submit overlay + fixes as BT.3 (--next).
+3. Move `start=` after `b vm hold` in run_bt.sh (RESULT elapsed currently includes queue wait).
+4. OS side, after both chips pass Linux: write the BT driver as a NEW leaf file against RC's v1 layer only
+   (units, hw/dev, dma, time, rt); no raw ptr*/cpuRdtsc. Transport = W's usbCls protocol (notes/usbcls_api.txt):
+   usbClassRegisterIf 0xE0 0x01 0x01 ring; CTRL(10) for HCI commands (bmRequestType 0x20) and MTK vendor EP0 (0xC0/0x40);
+   INTR_IN(13) events and BULK_IN(12) ACL with >= 4 requests in flight, each its own buf (L's LU lesson); BULK_OUT(16) for ACL
+   and the Intel .sfi download (8 x 64 KiB in flight OK). Chain the OS set --after W.4 (W's set; it was called "W.5"
+   earlier; not yet submitted at wind-down: ask W for its id). Firmware via V's fwsvc (fwClientOpen, fwLoad reply
+   "intel/ibt-0040-0041.sfi" timeoutUs -> buf or -2/-19/-27/-110; files from ESP:/firmware/<path>, max 2 MiB).
+   Crypto from track C (cryptoLeF4/F5/F6/G2/Ah, crypto_p256_*, AES-CMAC for h6/h7; all big-endian).
+5. Host stack proc (HCI, L2CAP, SMP LE SC, GAP) and claims: scan, pair, l2ping on both chips.
+6. Later: a cross-VM radio bridge; SCO (needs W's ISO_OUT).
+
+## Rulings to keep
+- Fidelity: the model does what the real hardware does, as judged by Linux (strict dmesg, BlueZ tools). Never shape it for our OS.
+- Processes interact only by ring messages + refcounted buf handles; no cross-proc closures; ISRs only set a WaitFlag.
+- GC heaps for data structures only; bulk data in out-of-heap bufs; no proc-heap pointers in module mutables.
+- rbt switch: new OS files are int32-clean, against RC's layer only (v1: units, hw/dev, dma, time, rt); hw lint + host build enforce it.
+  Don't edit xhci.fs (L/W own it). Don't edit docs/handoff/ in the repo.
+- Model determinism: no wall time, PRNG seeded from BD_ADDR. No F# printf/sprintf, and no interpolating DU/record values
+  in $"..." (printf reflection crashes NativeAOT); format DUs via an explicit match.
+- Build/VM etiquette: b slot / dn for builds, b vm for VMs, <=3 queued slots, no mdai/--remote-ok since 09:00 on 12-16
+  without asking the user. Firmware never in git. No real MACs/SSIDs/hostnames in anything committed.
+- Every guest step has a host-side deadline; watchdogs start only after the VM slot is held.
 
 ## External inputs
-- Linux v7.0 sources (guest kernel 7.0.0-48-generic). Fetch with
-  `curl https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/<path>?h=v7.0`.
-  Used: drivers/bluetooth/{btintel,btmtk,btusb}.[ch], net/bluetooth/{hci_sync,hci_event,hci_core,hci_conn,l2cap_core,smp,mgmt,msft,aosp}.c, include/net/bluetooth/*.h
-- Firmware (host linux-firmware, never in git), sha256 of the decompressed files:
-  - intel/ibt-0040-0041.sfi 8dcfb3a7c1592c11c3e80505d21ee78dbde3de0c830d8e3e856371c37717b62c (.zst e60cedcf...a673)
+- Linux v7.0 sources: `https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/<path>?h=v7.0`
+  (drivers/bluetooth/{btintel,btmtk,btusb}.[ch], net/bluetooth/*, include/net/bluetooth/*). Guest kernel 7.0.0-48-generic.
+- BlueZ 5.85 from the host (bluetoothd, bluetoothctl, btmgmt, l2ping, hciconfig, dbus-daemon).
+- Firmware from host /lib/firmware (linux-firmware; never in git), sha256 of the decompressed files:
+  - intel/ibt-0040-0041.sfi 8dcfb3a7c1592c11c3e80505d21ee78dbde3de0c830d8e3e856371c37717b62c
   - intel/ibt-0040-0041.ddc fe272982577efdc289cfe3e8bedafca607c0b7d6c9df1aab1880e22ef930d077
-  - mediatek/BT_RAM_CODE_MT7922_1_1_hdr.bin b5dbcf0d27439db36a797203cabeb46220a8557ac488ecf69a0cfcb473b2dfa1 (.zst 8e937f8e...72c7)
-    Header: build 20260224103448, hw/sw ver 0x008a008a.
-- Still needed: real `hciconfig -a` / btmon Read Local Version/Features/Commands for both chips (features in Identity are
-  currently educated guesses, e.g. page0 bf fe 0f fe db ff 7b 87). Also the MT7922 lsusb -v and a real MT7922 dmesg.
-- Coordination: V's firmware API was agreed (os/fwsvc.fs, msgs 0x0F01/0x0F80). X/X2 (combo rfkill/coex) not contacted yet.
+  - mediatek/BT_RAM_CODE_MT7922_1_1_hdr.bin b5dbcf0d27439db36a797203cabeb46220a8557ac488ecf69a0cfcb473b2dfa1
+- Still wanted from real hardware: btmon of init for both chips (local version/features/commands, 0xfd98, 0xfca6),
+  MT7922 lsusb -v (BOS), real MT7922 dmesg.
 
-## Open bugs
-None. Nothing has run yet.
+## Files in handoff/BT/
+- overlay/ (unsubmitted delta + NOTES.txt + delta-vs-BT.2.patch)
+- notes/usbcls_api.txt (W's usbCls contract for the OS driver), notes/rules.txt
+- tools/hcipcap.py (usbmon pcap -> HCI trace)

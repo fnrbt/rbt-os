@@ -16,6 +16,10 @@ G4 (after J3c): compositor GPU kernels for our OS. scripts/gkpgen (host generato
     scripts/test_os_gk.sh adl-s
     scripts/test_os_gk.sh adl-p
 
+## Selftest of this exact set
+
+(no PASS record for this set's edits + claims + --after chain)
+
 ## Latest selftest of this track (may be for an earlier version of the set)
 
 selftest-G4-1215-022618:

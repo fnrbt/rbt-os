@@ -16,13 +16,15 @@
 # powers itself off through the service; done = the PM1 write.
 dev_qemu_args() {
     printf '%s\n' -acpitable "file=$DEV_HOOK_DIR/tz.aml"
+    # processor power objects for \_SB.CPUS.C000 (cpu.asl): _CST vs acpi_idle
+    printf '%s\n' -acpitable "file=$DEV_HOOK_DIR/cpu.aml"
     [[ -n "${ACPI_POWEROFF_TEST:-}" ]] && return 0
     local marker='ACPI-PWRBTN-READY'
     [[ $MODE = os ]] && marker='[acpi] service ready'
-    rm -f "$DEV_DIR/qmp.sock"
-    ( python3 -I "$DEV_HOOK_DIR/inject.py" "$DEV_DIR/qmp.sock" "$(dirname "$SERIAL_LOG")" "$marker" ) \
+    rm -f "${DEV_SOCK_DIR:-$DEV_DIR}/qmp.sock"
+    ( python3 -I "$DEV_HOOK_DIR/inject.py" "${DEV_SOCK_DIR:-$DEV_DIR}/qmp.sock" "$(dirname "$SERIAL_LOG")" "$marker" ) \
         > "$DEV_DIR/inject.log" 2>&1 < /dev/null &
-    printf '%s\n' -qmp "unix:$DEV_DIR/qmp.sock,server=on,wait=off"
+    printf '%s\n' -qmp "unix:${DEV_SOCK_DIR:-$DEV_DIR}/qmp.sock,server=on,wait=off"
 }
 dev_kmods() { echo button; echo thermal; echo ac; echo battery; }
 # the ACPI service finishes after [fsc] Ready.; give the event test time
@@ -37,6 +39,8 @@ dev_linux_check() {
     grep '^ATZ ' "$DEV_GUEST_LOG" | while read -r _ p rest; do echo "$p $(printf '%s\n' $rest | sort | tr '\n' ' ')"; done | sort > "$DEV_DIR/linux-tz.txt"
     grep '^APS ' "$DEV_GUEST_LOG" | cut -d' ' -f2- | sort > "$DEV_DIR/linux-ps.txt"
     grep '^AGPE ' "$DEV_GUEST_LOG" | awk '$3 == "enabled" { print $2 }' | sort > "$DEV_DIR/linux-gpes.txt"
+    grep '^ACST ' "$DEV_GUEST_LOG" | cut -d' ' -f2- > "$DEV_DIR/linux-cst.txt"
+    awk '/^ACSTDRV/ { print $2 }' "$DEV_GUEST_LOG" > "$DEV_DIR/linux-cstdrv.txt"
     local pb; pb=$(awk '/^APWRBTN/ { print $2 }' "$DEV_GUEST_LOG")
     echo "$pb" > "$DEV_DIR/linux-pwrbtn.txt"
     [[ "${pb:-0}" -gt 0 ]] || { echo "power button press not seen by Linux (ff_pwr_btn=${pb:-?})"; return 1; }
@@ -44,7 +48,8 @@ dev_linux_check() {
 }
 dev_os_check() {
     # OS markers are matched anywhere in a line: other procs' output can share it
-    grep -ao '@ADEV .*' "$SERIAL_LOG" | tr -d '\r' | cut -d' ' -f2- | sort > "$DEV_DIR/os-devs.txt"
+    # the last @ADEV line per path is the state (re-listed once the EC is bound)
+    grep -ao '@ADEV .*' "$SERIAL_LOG" | tr -d '\r' | cut -d' ' -f2- | awk '{ last[$1] = $0 } END { for (k in last) print last[k] }' | sort > "$DEV_DIR/os-devs.txt"
     [[ -s "$DEV_DIR/os-devs.txt" ]] || { echo "no @ADEV lines from the OS ACPI service: SKIP"; return 77; }
     local n; n=$(wc -l < "$DEV_DIR/os-devs.txt")
     grep -aq '\[acpi\] service ready' "$SERIAL_LOG" || { echo "ACPI service did not finish ($n devices)"; return 1; }
@@ -74,11 +79,25 @@ dev_os_check() {
             "$run/linux/$DEV/linux-ps.txt" "$DEV_DIR/os-ps.txt" > "$DEV_DIR/ps-diff.txt" \
             || { echo "power supplies differ: $(head -n1 "$DEV_DIR/ps-diff.txt")"; return 1; }
     fi
+    # C-states of the first processor with a _CST vs Linux acpi_idle on cpu0
+    grep -ao '@CST .*' "$SERIAL_LOG" | tr -d '\r' | awk 'NR == 1 { p = $2 } $2 == p { $1 = ""; $2 = ""; sub(/^  /, ""); print }' > "$DEV_DIR/os-cst.txt"
+    if [[ -s "$run/linux/$DEV/linux-cst.txt" || -s "$DEV_DIR/os-cst.txt" ]]; then
+        if ! diff "$run/linux/$DEV/linux-cst.txt" "$DEV_DIR/os-cst.txt" > "$DEV_DIR/cst-diff.txt"; then
+            echo "C-states differ (Linux driver $(cat "$run/linux/$DEV/linux-cstdrv.txt" 2>/dev/null)): $(grep -m1 '^[<>]' "$DEV_DIR/cst-diff.txt")"; return 1
+        fi
+    fi
     if ! diff -q "$run/linux/$DEV/linux-gpes.txt" "$DEV_DIR/os-gpes.txt" >/dev/null; then
         echo "enabled GPEs differ: OS $(tr '\n' ' ' < "$DEV_DIR/os-gpes.txt")Linux $(tr '\n' ' ' < "$run/linux/$DEV/linux-gpes.txt")"; return 1
     fi
-    awk 'NR == FNR { lh[$1] = $2; ls[$1] = $3; next }
-         { seen[$1] = 1
+    # track T's ec hook without the gpu hook gives only the Linux boot a display
+    # function at its slot 0e (\_SB_.PCI0.S70_) with an ACPI video bus (by
+    # design: the OS has no video driver); not part of the comparison
+    local skip='-'
+    [[ -d "$DEV_HOOK_DIR/../ec" && ! -d "$DEV_HOOK_DIR/../gpu" ]] && skip='\_SB_.PCI0.S70_'
+    awk -v skip="$skip" 'function sk(p) { return skip != "-" && index(p, skip) == 1 }
+         NR == FNR { if (sk($1)) next; lh[$1] = $2; ls[$1] = $3; next }
+         { if (sk($1)) next
+           seen[$1] = 1
            if (!($1 in lh)) { print "only in OS: " $0; bad++; next }
            if ($2 != "-" && lh[$1] !~ /^LNX/ && $2 != lh[$1]) { print "hid " $1 ": OS " $2 " Linux " lh[$1]; bad++ }
            if ($3 != ls[$1] && !($3 == "-" && ls[$1] == "-")) { print "sta " $1 ": OS " $3 " Linux " ls[$1]; bad++ } }
@@ -87,5 +106,5 @@ dev_os_check() {
     local rc=$?
     head -n 5 "$DEV_DIR/diff.txt"
     if (( rc )); then echo "$(wc -l < "$DEV_DIR/diff.txt") difference(s) vs Linux over $n devices"; return 1; fi
-    echo "$n ACPI devices match Linux (path, _HID, _STA); GPEs enabled $(tr '\n' ' ' < "$DEV_DIR/os-gpes.txt")match; $(wc -l < "$DEV_DIR/os-tz.txt") thermal zone(s) match; power button event delivered"
+    echo "$n ACPI devices match Linux (path, _HID, _STA); GPEs enabled $(tr '\n' ' ' < "$DEV_DIR/os-gpes.txt")match; $(wc -l < "$DEV_DIR/os-tz.txt") thermal zone(s) match; $(wc -l < "$DEV_DIR/os-cst.txt") C-state(s) match; power button event delivered"
 }

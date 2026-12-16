@@ -1,0 +1,41 @@
+# int32-port file owners (RC's map; sources: pending wave sets + track reports). Check before assigning.
+# file            owner   note
+acpi_scan.fs      T       T.3 typed helpers (waits on T.2)
+lpss_i2c.fs       T       T.3
+pch_gpio.fs       T       T.3
+input.fs          T       T.5
+ec.fs             T       T.5
+acpi_buttons.fs   T       T.5
+intel_vbt.fs      J2      VBT KPtr set
+gpu_intel.fs      J2
+gpu_virtio.fs     J       Ji
+gpu_amd.fs        J       Ji
+gpu_drv.fs        J
+gpu_disp.fs       J
+gfx.fs            J
+console*.fs       Z       Z.3
+ioapic.fs         Z       Z.4 submitted
+acpi_client.fs    Z       Z.5 submitted (P handed over)
+igc_test.fs       I       I deletes it
+proc.fs ipc.fs page.fs kernel.fs base.fs ap.fs usermode.fs   RB8 (P3 core)
+vmx.fs            H
+# TODO RC: add `dmaOfDevice (raw: int64) : DmaAddr` to addr.fs in next RC set; fold J3's gpu_bo.fs gpuDmaOfLmem (tagged `int32-port: -> addr.fs dmaOfDevice`).
+# --- assigned 2026-12-16 from the --int32-report per-file table (main's direction) ---
+jfs.fs            V       storage
+vfs.fs            V       storage
+fat32.fs          V       storage
+blk.fs            V       storage
+scsi.fs           V       storage
+virtio.fs         V       storage (virtio core; net/gpu users coordinate with V)
+net.fs            N2      net
+udp.fs            N2      net
+tcp.fs            N2      net
+igc.fs            I       igc owner
+xhci.fs           L       L ports --after W.2; W then ports its usbCls*/usbCe* sections on L's helpers; M2/P/V6 rebase small hunks
+i2c_hid.fs        T       input/HID (T owns acpi_scan/ec/lpss/pch)
+pci.fs            RB7     core (as RB8)
+gt_intel.fs gt_proc.fs gt_comp.fs gt_main.fs gt_client.fs gt_compute.fs gt_test.fs   J3   GT
+intel_disp.fs intel_dpaux.fs intel_tc.fs intel_edid.fs intel_pll.fs intel_dp.fs intel_modeset.fs intel_hpd.fs   J2   display
+crypto.fs         C       crypto
+usermode.fs       RB7     core (as RB8; L has features pending)
+# no port needed (0 report rows / generated data): intel_regs.fs igc_regs.fs font.fs gkp_samples.fs user_blobs.fs

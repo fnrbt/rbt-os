@@ -243,6 +243,21 @@ let build4k (kind: string) (product: int) (name: string) : byte[] =
     checksum c
     Array.append b c
 
+/// A DP monitor with speakers (or an audio-out jack): the base block plus a
+/// CTA-861 extension carrying only basic audio (byte 3) and the audio blocks.
+/// DP needs no HDMI VSDB; i915 reads the ELD from these blocks.
+let buildDpAudio (tm: Timing) (product: int) (name: string) : byte[] =
+    let b = build tm product name false
+    b.[126] <- 1uy
+    checksum b
+    let c = Array.zeroCreate<byte> 128
+    c.[0] <- 0x02uy; c.[1] <- 0x03uy
+    c.[2] <- byte (4 + audioBlocks.Length)
+    c.[3] <- 0x40uy                                     // basic audio
+    Array.blit audioBlocks 0 c 4 audioBlocks.Length
+    checksum c
+    Array.append b c
+
 /// The downstream ports of an MST branch spec "A+[B+C]+-": split on the
 /// '+' outside brackets.  "[...]" is another branch (a hub daisy-chained
 /// behind that port), "-" or "" an empty port.
@@ -290,21 +305,28 @@ let rec external (spec: string) : SinkSpec =
         { first with Name = String.Join("+", ports); Kind = "mst"; MaxLinkRate = 0x14uy; MaxLanes = 4 }
     else
     if kind <> "dp" && kind <> "hdmi" then failwith ("--ext-sink " + spec + ": kind must be dp, hdmi or mst")
-    let key = parseName mode
+    // MODE-audio: a monitor with speakers (CTA audio blocks).  HDMI and 4K
+    // presets carry them already; DP presets get a CTA extension.
+    let key0 = parseName mode
+    let audio = key0.EndsWith "-audio"
+    let key = if audio then key0.Substring(0, key0.Length - 6) else key0
+    let key = parseName key
+    let tag = if audio then "-audio" else ""
     match monitorPresets |> List.tryFind (fun (n, _) -> n = key) with
     | _ when key = "3840x2160" ->
         let tm = snd ctaTimings.Head
-        { Name = key; Kind = kind; Timing = tm; MaxLinkRate = 0x14uy; MaxLanes = 4
+        { Name = key + tag; Kind = kind; Timing = tm; MaxLinkRate = 0x14uy; MaxLanes = 4
           Edid = build4k kind ((if kind = "hdmi" then 0x3000 else 0x2000) + 3840) ((if kind = "hdmi" then "FSC HDMI " else "FSC DP ") + "4K")
           Modes = (ctaTimings |> List.map snd) @ dmtEstablished
           MaxTmdsKHz = (if kind = "hdmi" then 600000 else 0); Scdc = (kind = "hdmi") }
     | Some(n, tm) ->
-        { Name = n; Kind = kind; Timing = tm; MaxLinkRate = 0x14uy; MaxLanes = 4
+        { Name = n + tag; Kind = kind; Timing = tm; MaxLinkRate = 0x14uy; MaxLanes = 4
           Edid =
             if kind = "hdmi" then buildHdmi tm (0x3000 + tm.HActive) ("FSC HDMI " + n)
+            elif audio then buildDpAudio tm (0x2400 + tm.HActive) ("FSC DP " + n + " A")
             else build tm (0x2000 + tm.HActive) ("FSC DP " + n) false
           Modes = [ tm ]
           MaxTmdsKHz = (if kind = "hdmi" then 340000 else 0); Scdc = false }
     | None ->
         failwith ("--ext-sink " + spec + ": unknown mode (one of "
-                  + String.Join(", ", (monitorPresets |> List.map fst) @ [ "3840x2160" ]) + ", optional @60)")
+                  + String.Join(", ", (monitorPresets |> List.map fst) @ [ "3840x2160" ]) + ", optional @60 and -audio)")

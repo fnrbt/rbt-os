@@ -1,0 +1,69 @@
+RB7 / RB8 handoff (2026-12-16 ~08:50). Rules: own worktree for rbt, never commit to fsc master, never push,
+never /tmp, never DISPLAY :1, heavy builds via tools/build/b slot, submit via tools/wave/w (selftest first).
+Scratch: /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackRB7  ($S below)
+
+QUEUED WAVE SETS (mine)
+- RB7.4/1216-080822   os/page.fs int32 port, bitmap from UEFI map (claim test_page_int32; boot evidence in desc,
+                      main option 2: boots to the same point as baseline L #GP). overlay $S/ov_e
+- RB7.6/1216-073159   rbt_prelude overlaySizeOf stub          - RB7.10/1216-081738 drop rbt-only marker (after KV)
+                      + test_rbt_prelude rbtc part gated on RBTC_LAYER
+- RB7.7/1216-075109   os/rt_str.fs (+ scripts/test_rt_str.sh). overlay $S/ov_g
+- RB7.8/1216-075540   ap/pci/kernel string sites -> rt_str.  overlay $S/ov_h
+- RB7.9/1216-082915   os/rt.fs + os/rt_boot.fs, 13 RC-HOOKs, hook_baseline 13, accessors, stack-canary helpers
+                      (now RB3's). overlay $S/ov_rt ; sources $S/rtfs/os ; RBT fsi typecheck $S/rtfs/tc/tc.fsx
+- RB7.12/1216-083331  overlay sign/width parity claim (scripts/test_struct_sign_parity.sh +
+                      compiler/tests/struct_signed_parity.fs), after KS,RB7.10. overlay $S/ov_par
+                      rbt half SKIPs until rbt.pin >= 351d98a0 (rbtc --run).
+
+IN SELFTEST / NOT SUBMITTED
+- RB7.11 (ap.fs apUefiTypeAt/apPickTrampoline + pci.fs acpiScanMap -> bootMemDesc* scalars), overlay $S/ov_ap,
+  claims: grep no ctxMemoryMap; scripts/test_boot_memmap.sh (smp1, SMP=4). Selftest waited for VMs since 08:16:
+  check .cache/wave/waves/selftest-RB7.11-*/selftest/claim_*.log ; if PASS: w submit RB7.11 $S/ov_ap --after RB7.9
+  with the same three --test lines (see $S/st711.log command in this history; tests:
+  "bash -c '! grep -n ctxMemoryMap os/ap.fs os/pci.fs'", 'bash scripts/test_boot_memmap.sh', 'SMP=4 bash scripts/test_boot_memmap.sh').
+- RB7.13 = pci.fs S1 (cfg-space (bus,dev,fn,off) wrappers over hw.fs Bdf API, hwSetEcam in acpiParseMcfg,
+  8 wrappers tagged RC-HOOK, hook_baseline 21; new scripts/test_boot_pci.sh boots q35 and compares the [PCI] scan
+  block + ECAM line). overlay $S/ov_pci1. Selftest selftest-RB7.13-1216-084049: lint PASS (21/21); EFI build and
+  boot claim pending. If PASS: w submit RB7.13 $S/ov_pci1 --after RC.21,RB7.9 (re-chain --after RC.22 when it exists)
+  --test 'bash scripts/check_hw_abstraction.sh --report' --test 'bash -c "tools/build/b path efi"' --test 'bash scripts/test_boot_pci.sh'
+- pci.fs S5 (all port I/O in PIC/fw_cfg/reset/poweroff -> ioPortOf/ioRd*/ioWr*, reset mmio write -> mmioWr8;
+  0xCF8/0xCFC left to S1): overlay $S/ov_pci5, NOT selftested. Chain --after RB7.13, claims EFI build + test_boot_pci.
+
+PCI.FS PLAN (approved by RC/main)
+ S1 cfg wrappers (above). S2 ACPI parsing onto KPtr/PAddr (kRd*), rsdp via rt_boot bootRsdp, keep int acpi* globals.
+ S3 MSI-X (msixEnable/msixSetEntry/msixUnmask) out of pci.fs into NEW os/pci_compat.fs right after dev.fs; every
+    function tagged `// RC-COMPAT: <caller tracks>` (RC.23 adds the ratchet); callers move to dev.fs msixOn/msixSetVector.
+ S4 drop pciScan bus walk for V6 pci_enum (pciFindClass cls sub progif nth / pciFindId vendor device nth / pciEntBdf),
+    keep the boot print. RB6 follows V6's pciFindClass shape (main).
+ S5 ports (above). Also left in pci.fs: cpuLidt(objAddr pwrZeroIdtr), cpuCli, structAt 1 (RB6 host-error list).
+ Goal: pci.fs compiles unchanged in RB6's tools/hostbuild (118 errors on master; meter.sh).
+ Everything chains --after RC.22 (int<bytes> flag day) once queued.
+
+NEXT AFTER PCI.FS
+- irqWaitAlloc in rt.fs (RB6 stand-in names irqWaitVector/irqWaitMask/irqWaitCount, opaque IrqWait; vectorAlloc +
+  counter + RB3's generic ISR stub: ask RB3 a48a58984e16c53ff for its name/ETA). First user: igc igcWriteStub.
+- page.fs follow-up after RB7.4 lands: ctxRead64/cpu*Cr*/cpuReadRsp -> Raw / rt_boot bootMemDesc*; keep
+  pageAllocContiguousP/K, pageFreeP, pageMapIdentityRangeP signatures (RB6 host fakes).
+- base.fs port (RB2 seed trackRB2/s1/os/base.fs; putS may use strCopyBytes), then ipc/proc (rt-proc/rt-gc/
+  rt-cleaners hook moves, after M2 M3 L LS LY), ap (after J flip), usermode (after La), kernel.fs last.
+
+RBT
+- fsc-os has my 2540755c (as 6a114e06), c417da2c, 351d98a0. Branches fsc-os-rb8 (stale, leave), fsc-os-rb8b
+  (== fsc-os 351d98a0 at handoff). Worktree /home/dave/Dev/rbt-compiler-wt/rb8. test-native via
+  b slot -- bash $S/../trackRC/scripts/rbt_native.sh <tree>.
+- Known: pinned $RBTC (76478657) can't do units -> claims gate rbtc parts on RBTC_LAYER / RBTC_RUN until RC bumps.
+
+ADDED 08:55 (M's asks)
+- PRIORITY: nobody calls rtInstallFscHooks yet. M7a (ipc.fs port) needs rt's selfPid hook live under fsc.
+  Do the install set (proc.fs init -> rtInstallFscHooks with adapters to proc.fs/ipc.fs functions), selfPid first.
+- procBlock offsets 0..63 are reserved for ipc.fs's IpcProc record (M). Told M.
+- pageTlbFlushAll (): M adds it in page.fs --after RB7.4 (above pageMapIdentityRangeP, Raw.writeCr3 (Raw.readCr3 ())).
+- RB7.11 UPDATE 09:00: first selftest ALL PASS (smp1/smp4: trampoline map check, RSDP, PAGE), but submit was refused
+  because RB7.9 was replaced after that selftest started (chain fingerprint changed). Re-selftest started in the
+  background, log $S/st711b.log; when it PASSes, submit with the same three --test lines and --after RB7.9.
+- RB7.13 UPDATE 09:05: selftest selftest-RB7.13-1216-084049 ALL PASS (lint 21/21, EFI build, q35 PCI boot claim).
+  Not submitted (handed off): RB8 submits with the exact --after/--test lines above (selftest valid 24 h,
+  unless the chain changes; re-chain --after RC.22 needs a new selftest).
+- V (10:10): V10 is V10/1216-101005-1196937 (virtio.fs int32 port + kernel.fs `vqCtxInit ()`). Chain the
+  kernel.fs port --after V10. Old int-address wrappers kept: vqCtxGet/Set, vqSetDesc, virtioBlkRead,
+  virtioPciFindCfg, virtioModernInit*, bgaFbAddr.

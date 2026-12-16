@@ -1,0 +1,1 @@
+RB2: no unsubmitted fsc work. Both overlays are in pending sets (RB2/1216-105958-2912842, RB2.2/1216-110658-3146820). rbt work is committed on fsc-os-w2* and merged into fsc-os (11503d06). See ../RB2.md.

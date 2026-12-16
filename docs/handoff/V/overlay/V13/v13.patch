@@ -1,0 +1,99 @@
+--- a/os/bdev.fs
++++ b/os/bdev.fs
+@@ -375,12 +375,11 @@
+ 
+ // Compare an ASCII F# string with a UTF-16LE GPT name (prefix match + NUL/end)
+ let gptNameIs (name16: int) (s: string) =
+-    let sp = objAddr s + 16
+-    let n = ptrRead64 (objAddr s + 8)
++    let n = int (strByteLen s)
+     let mutable ok = 1
+     let mutable i = 0
+     while i < n && ok = 1 do
+-        if ptrRead16 (name16 + i * 2) <> ptrRead8 (sp + i) then ok <- 0
++        if ptrRead16 (name16 + i * 2) <> strByteAt s i then ok <- 0
+         i <- i + 1
+     if ok = 1 && n < 36 then
+         if ptrRead16 (name16 + n * 2) <> 0 then ok <- 0
+@@ -388,12 +387,11 @@
+ 
+ // GPT name starts with prefix s and has at least one more character
+ let gptNamePrefix (name16: int) (s: string) =
+-    let sp = objAddr s + 16
+-    let n = ptrRead64 (objAddr s + 8)
++    let n = int (strByteLen s)
+     let mutable ok = 1
+     let mutable i = 0
+     while i < n && ok = 1 do
+-        if ptrRead16 (name16 + i * 2) <> ptrRead8 (sp + i) then ok <- 0
++        if ptrRead16 (name16 + i * 2) <> strByteAt s i then ok <- 0
+         i <- i + 1
+     if ok = 1 && n < 36 && ptrRead16 (name16 + n * 2) = 0 then ok <- 0
+     ok
+@@ -449,8 +447,7 @@
+ // Partition index whose GPT name equals s, or -1. Callers should wait for
+ // partScanDone = 1 first.
+ let partFindName (s: string) =
+-    let sp = objAddr s + 16
+-    let n = ptrRead64 (objAddr s + 8)
++    let n = int (strByteLen s)
+     let mutable r = -1
+     let mutable i = 0
+     while i < partCount && r < 0 && partNames <> 0 do
+@@ -458,7 +455,7 @@
+         let mutable ok = if n < 64 && ptrRead8 (nm + n) = 0 then 1 else 0
+         let mutable j = 0
+         while j < n && ok = 1 do
+-            if ptrRead8 (nm + j) <> ptrRead8 (sp + j) then ok <- 0
++            if ptrRead8 (nm + j) <> strByteAt s j then ok <- 0
+             j <- j + 1
+         if ok = 1 then r <- i
+         i <- i + 1
+@@ -609,11 +606,11 @@
+ 
+ // FAT32 volume label (BPB +71, 11 bytes) == "FSCTEST    " marks a test image
+ let fatLabelIsTest (b: int) =
+-    let s = objAddr "FSCTEST    " + 16
++    let s = "FSCTEST    "
+     let mutable ok = 1
+     let mutable i = 0
+     while i < 11 do
+-        if ptrRead8 (b + 71 + i) <> ptrRead8 (s + i) then ok <- 0
++        if ptrRead8 (b + 71 + i) <> strByteAt s i then ok <- 0
+         i <- i + 1
+     ok
+ 
+--- a/os/storage.fs
++++ b/os/storage.fs
+@@ -486,7 +486,7 @@
+     ok
+ 
+ // 8.3 name helpers: write an 11-char literal, set a decimal digit
+-let nameSet (buf: int) (s: string) = bdevCopy buf (objAddr s + 16) 11
++let nameSet (buf: int) (s: string) = strCopyBytes s (kptrOf (int64 buf)) 11<bytes> |> ignore
+ let nameDigit (buf: int) (pos: int) (d: int) = ptrWrite8 (buf + pos) (48 + d)
+ 
+ let fatPutName (e: int) =
+@@ -741,7 +741,7 @@
+     sync (Recv resp) 0
+ 
+ let vfsCopyIn (m: int) (off: int) (s: string) (n: int) =
+-    bdevCopy (msgPayload m + off) (objAddr s + 16) n
++    strCopyBytes s (kptrOf (int64 (msgPayload m + off))) (n * 1<bytes>) |> ignore
+ 
+ // create file "nvme.dat" under root, write `chunks` x 1000 pattern bytes, read back
+ let storageVfsTest (req: int) (resp: int) (chunks: int) =
+--- a/os/fat32.fs
++++ b/os/fat32.fs
+@@ -390,8 +390,9 @@
+             ptrWrite8 (worldName + 10) 0x54 // T
+ 
+             let worldData = "hello from fat32 write"
+-            let worldAddr = objAddr worldData + 16  // skip header + charCount to UTF-8 bytes
+-            let worldLen = 22
++            // the bytes go through a raw buffer (the same page, past the name)
++            let worldAddr = helloName + 64
++            let worldLen = int (strCopyBytes worldData (kptrOf (int64 worldAddr)) 22<bytes>)
+             let wResult = fatWriteFile rd wr fatStart fatSz32 numFats dataStart spc rootClus worldName worldAddr worldLen
+             if wResult > 0 then
+                 putS "[FAT32] "

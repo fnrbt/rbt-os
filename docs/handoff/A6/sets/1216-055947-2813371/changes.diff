@@ -1,0 +1,222 @@
+--- a/os/hda.fs
++++ b/os/hda.fs
+@@ -58,8 +58,6 @@
+ // low 32 bits under fsc's 64-bit int (whose ptrRead32 / hex literals
+ // >= 0x80000000 sign-extend)
+ let hdaMask32 : int = int 0xFFFFFFFFL
+-let hdaDmaLo (d: DmaAddr) : int = int (dmaRaw d &&& 0xFFFFFFFFL)
+-let hdaDmaHi (d: DmaAddr) : int = int (dmaRaw d >>> 32)
+ let hdaVector = 0x5A
+ 
+ // controller registers
+@@ -266,8 +264,8 @@
+     let r = dmaOfKva (kAdd hdaCorb 2048)
+     // CORB: stop, 256 entries, reset RP
+     hdaW8 hdaCorbCtl 0
+-    hdaW32 hdaCorbLo (hdaDmaLo p)
+-    hdaW32 hdaCorbHi (hdaDmaHi p)
++    hdaW32 hdaCorbLo (dmaLo32 p)
++    hdaW32 hdaCorbHi (dmaHi32 p)
+     hdaW8 hdaCorbSize 2
+     hdaW16 hdaCorbRp 0x8000
+     let mutable i = 0
+@@ -284,8 +282,8 @@
+     hdaW8 hdaCorbCtl 2
+     // RIRB: 256 entries, reset WP, interrupt after every response
+     hdaW8 hdaRirbCtl 0
+-    hdaW32 hdaRirbLo (hdaDmaLo r)
+-    hdaW32 hdaRirbHi (hdaDmaHi r)
++    hdaW32 hdaRirbLo (dmaLo32 r)
++    hdaW32 hdaRirbHi (dmaHi32 r)
+     hdaW16 hdaRirbWp 0x8000
+     hdaRirbRpos <- 0
+     hdaW16 hdaRintCnt 1
+@@ -562,34 +560,37 @@
+             p <- p + 1
+ 
+ // ELD (drm layout): monitor name at 20, mnl = eld[4] & 0x1f, SAD count eld[5] >> 4
++// msg payload as a KPtr (until M6's MsgH gives msgPayload : MsgH -> KPtr)
++let hdaMsgK (m: int) : KPtr = kptrOf (int64 (msgPayload m))
++
+ let diOnEld (m: int) =
+     let port = msgReadI32 m 4
+     let en = msgReadI32 m 12
+     let len = msgReadI32 m 16
+-    let e = m + 8 + 20
++    let e = kAdd (hdaMsgK m) 20
+     if en = 1 && len >= 20 then
+         let fresh = if diPort <> port || diEldLen <> len then 1 else 0
+         diPort <- port
+         diEldLen <- len
+-        diSads <- (ptrRead8 (e + 5) &&& 0xFF) >>> 4
+-        diDp <- if (ptrRead8 (e + 5) &&& 0x0C) = 4 then 1 else 0
++        diSads <- (kRd8 e 5 &&& 0xFF) >>> 4
++        diDp <- if (kRd8 e 5 &&& 0x0C) = 4 then 1 else 0
+         if fresh = 1 then
+             putS "[HDA] display port "
+             putd port
+             putS " (pin 0x"
+             putx8 (diPinOfPort port)
+             putS "): monitor '"
+-            let mnl = ptrRead8 (e + 4) &&& 0x1F
++            let mnl = kRd8 e 4 &&& 0x1F
+             let mutable i = 0
+             while i < mnl do
+-                putc (ptrRead8 (e + 20 + i) &&& 0xFF)
++                putc (kRd8 e (20 + i) &&& 0xFF)
+                 i <- i + 1
+             putS "' eld "
+             putd len
+             putS " bytes, "
+             putd diSads
+             putS " SADs, "
+-            if (ptrRead8 (e + 5) &&& 0x0C) = 4 then putS "DP\n" else putS "HDMI\n"
++            if (kRd8 e 5 &&& 0x0C) = 4 then putS "DP\n" else putS "HDMI\n"
+     elif diPort = port then
+         diPort <- -1
+         diEldLen <- 0
+@@ -634,8 +635,8 @@
+ let stSetup (s: int) =
+     tsK (560 + s) (pageAllocContiguousK 1)
+     tsK (562 + s) (pageAllocContiguousK audPeriods)
+-    memzero (int (tgK (560 + s))) 4096
+-    memzero (int (tgK (562 + s))) stRingBytes
++    kZero (tgK (560 + s)) 4096
++    kZero (tgK (562 + s)) stRingBytes
+     let bdl = tgK (560 + s)
+     let mutable i = 0
+     while i < audPeriods do
+@@ -650,15 +651,15 @@
+ // the DMA will play (absolute); silence if there is none: an underrun,
+ // unless the client asked to drain (end of stream)
+ let stRefill (n: int) =
+-    let dst = int (kAdd (tgK (562 + 0)) ((n % audPeriods) * audPeriodBytes))
++    let dst = kAdd (tgK (562 + 0)) ((n % audPeriods) * audPeriodBytes)
+     let b = ringTryRead (audFillRing 0)
+     if b > 0 then
+         bufTake b |> ignore
+-        memCopy dst (int (bufAddrK (bufH b))) audPeriodBytes
++        kCopy dst (bufAddrK (bufH b)) audPeriodBytes
+         ts (572 + 0) ((n + 1) * audPeriodBytes)
+         if ringSendBuf (audDoneRing 0) b = 0 then bufRelease b
+     else
+-        memzero dst audPeriodBytes
++        kZero dst audPeriodBytes
+         if (tg (566 + 0)) = 0 then ts (544 + 0) ((tg (544 + 0)) + 1)
+ 
+ // Captured period p -> an empty client buf; dropped (overrun) without one
+@@ -666,7 +667,7 @@
+     let b = ringTryRead (audFillRing 1)
+     if b > 0 then
+         bufTake b |> ignore
+-        memCopy (int (bufAddrK (bufH b))) (int (kAdd (tgK (562 + 1)) (p * audPeriodBytes))) audPeriodBytes
++        kCopy (bufAddrK (bufH b)) (kAdd (tgK (562 + 1)) (p * audPeriodBytes)) audPeriodBytes
+         bufSetLen b audPeriodBytes
+         if ringSendBuf (audDoneRing 1) b = 0 then
+             bufRelease b
+@@ -743,8 +744,8 @@
+     hdaW8 (b + sdCtl) 0
+     delayUs 10
+     hdaW8 (b + sdSts) 0x1C
+-    hdaW32 (b + sdBdlLo) (hdaDmaLo (dmaOfKva (tgK (560 + s))))
+-    hdaW32 (b + sdBdlHi) (hdaDmaHi (dmaOfKva (tgK (560 + s))))
++    hdaW32 (b + sdBdlLo) (dmaLo32 (dmaOfKva (tgK (560 + s))))
++    hdaW32 (b + sdBdlHi) (dmaHi32 (dmaOfKva (tgK (560 + s))))
+     hdaW32 (b + sdCbl) stRingBytes
+     hdaW16 (b + sdLvi) (audPeriods - 1)
+     hdaW16 (b + sdFmt) audFmt
+@@ -865,7 +866,7 @@
+     if h > 0 then
+         let a = bufAddrK (bufH h)
+         // this proc's own context block (ipc.fs GC accounting takes it raw)
+-        let ctx = int (ctxSelfK ())
++        let ctx = kRaw (ctxSelfK ())
+         gcAccount ctx
+         let f = [| audOutPresent; audInPresent; audHdmiPins; audHdmiPresent; audHpPlugged;
+                    audJackEvents; (tg (548 + s)); (tg (544 + s)); (tg (546 + s));
+@@ -905,9 +906,9 @@
+     let stub = pageAllocContiguousK 1
+     let msi = pciFindCap hdaBus hdaDev hdaFunc 0x05
+     if int64 hdaFlagPage <> 0L && int64 stub <> 0L && msi <> 0 then
+-        memzero (int hdaFlagPage) 4096
+-        igcWriteStub (int stub) (int hdaFlagPage) 1      // flag + wake + EOI (igc.fs)
+-        idtSetEntry hdaVector (int stub)
++        kZero hdaFlagPage 4096
++        igcWriteStub (kRaw stub) (kRaw hdaFlagPage) 1    // flag + wake + EOI (igc.fs)
++        idtSetEntry hdaVector (kRaw stub)
+         let ctl = pciRead16 hdaBus hdaDev hdaFunc (msi + 2)
+         pciWrite32 hdaBus hdaDev hdaFunc (msi + 4) (0xFEE <<< 20)
+         if ctl &&& 0x80 <> 0 then
+@@ -922,7 +923,7 @@
+     hdaMem <- pageAllocContiguousK 2
+     if int64 hdaMem = 0L then 0
+     else
+-    memzero (int hdaMem) 8192
++    kZero hdaMem 8192
+     if hdaFind () = 0 then 0
+     else
+     hdaBar <- hdaBarBase ()
+@@ -945,15 +946,15 @@
+     hdaOss <- (gcap >>> 12) &&& 0xF
+     hdaCorb <- pageAllocContiguousK 1
+     hdaPosBuf <- pageAllocContiguousK 1
+-    memzero (int hdaCorb) 4096
+-    memzero (int hdaPosBuf) 4096
++    kZero hdaCorb 4096
++    kZero hdaPosBuf 4096
+     if hdaResetLink () = 0 then
+         putS "[HDA] FAIL: controller did not leave reset\n"
+         0
+     else
+     hdaSetupCorbRirb ()
+-    hdaW32 hdaDplLo (hdaDmaLo (dmaOfKva hdaPosBuf) ||| 1)
+-    hdaW32 hdaDplHi (hdaDmaHi (dmaOfKva hdaPosBuf))
++    hdaW32 hdaDplLo (dmaLo32 (dmaOfKva hdaPosBuf) ||| 1)
++    hdaW32 hdaDplHi (dmaHi32 (dmaOfKva hdaPosBuf))
+     putS "[HDA] gcap "
+     putx16 gcap
+     putS " (in "
+@@ -987,7 +988,7 @@
+     if hdaInit () = 0 then putS "[HDA] no HD Audio controller\n"
+     else
+     let evt =
+-        if hdaMsi = 1 then Choose(WaitFlag (int hdaFlagPage), Recv audCtl)
++        if hdaMsi = 1 then Choose(WaitFlag (kRaw hdaFlagPage), Recv audCtl)
+         else Recv audCtl
+     putS "[HDA] driver running, irq "
+     if hdaMsi = 1 then putS "msi\n" else putS "poll\n"
+--- a/os/hda_test.fs
++++ b/os/hda_test.fs
+@@ -239,7 +239,7 @@
+ 
+ // this proc's own stats (accumulators are owner-only), the driver's by message
+ let atGcLines () =
+-    let ctx = int (ctxSelfK ())
++    let ctx = kRaw (ctxSelfK ())
+     gcAccount ctx
+     let us = if tscPerUs > 0 then tscPerUs else 1
+     atGcPut "client" (gcStatAt ctx gstCount) (gcStatAt ctx gstIdle) (gcStatAt ctx gstMax / us) (gcPausePct ctx 99 / us)
+--- a/os/intel_audio.fs
++++ b/os/intel_audio.fs
+@@ -298,6 +298,9 @@
+         mdRmw regAudPinBufCtl 0 (1 <<< 31)
+     adPowerRefs <- adPowerRefs + 1
+ 
++// msg payload as a KPtr (until M6's MsgH gives msgPayload : MsgH -> KPtr)
++let adMsgK (m: int) : KPtr = kptrOf (int64 (msgPayload m))
++
+ let adReply (kind: int) (port: int) (t: int) (arg: int) =
+     let m = msgAlloc adMsgBytes
+     if m > 0 then
+@@ -308,9 +311,10 @@
+         msgWriteI32 m 16 0
+         if kind = adEvEld && t >= 0 then
+             msgWriteI32 m 16 adEldLen.[t]
++            let e = adMsgK m
+             let mutable i = 0
+             while i < adEldLen.[t] do
+-                ptrWrite8 (m + 8 + 20 + i) adEld.[t * adEldMax + i]
++                kWr8 e (20 + i) adEld.[t * adEldMax + i]
+                 i <- i + 1
+         if ringTryWriteWake audDispEv m = 0 then msgRelease m
+ 

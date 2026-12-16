@@ -1,0 +1,299 @@
+--- /home/dave/Dev/fsc/os/ap.fs	2026-12-16 11:12:22.756177293 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackZ/tlbfull/os/ap.fs	2026-12-16 10:33:17.108863287 -0800
+@@ -5,18 +5,17 @@
+ // SMP: Collect sleep deadlines (moved here so AP/BSP scheduler can use it)
+ // ============================================================================
+ 
+-// Allocation-free (scheduler path): recursion, no mutable locals
+-let rec collectSleepFrom (pi: int) =
+-    if pi < maxProcs then
++let collectSleepDeadlines () =
++    let mutable pi = 1
++    while pi < maxProcs do
+         let d = procDesc pi
+-        if ptrRead64 (d + procState) = PROC_SLEEPING then
++        let st = ptrRead64 (d + procState)
++        if st = PROC_SLEEPING then
+             let deadline = ptrRead64 (d + procWakeDeadline)
+             if deadline > 0 then
+                 ptrWrite64 (d + procWakeDeadline) 0
+                 timerInsert deadline pi
+-        collectSleepFrom (pi + 1)
+-
+-let collectSleepDeadlines () = collectSleepFrom 1
++        pi <- pi + 1
+ 
+ // ============================================================================
+ // SMP: AP entry function
+@@ -48,11 +47,8 @@
+         cpuPause ()
+     putS "[AP] sched start cpu="; putd cpuId; nl ()
+     // AP scheduler loop — uses while loop (not let rec) to avoid closure allocation on AP heap
+-    // No `let mutable` in this loop: fsc boxes mutable locals on the heap and
+-    // this AP context has no collector (schedAllocCheck guards it).
+-    kernelHeapFreezeHere ()   // this AP's idle context must not allocate from here on
+-    while apReadyFlag <> 0 do
+-        let mark = allocPtrNow ()
++    let mutable apRunning = 1
++    while apRunning = 1 do
+         // Check if sync transferred schedLock to us via per-CPU flag at offset 40
+         let hasLock = ptrRead32 (perCpuTable + cpuId * perCpuEntrySize + 40)
+         if hasLock = 1 then
+@@ -60,14 +56,14 @@
+         else
+             spinLock schedLock
+         // Convert YIELDING→READY (state is now fully saved by processSwitch)
+-        schedYieldingToReady 1
+-        collectSleepDeadlines ()
++        let mutable yi = 1
++        while yi < maxProcs do
++            if ptrRead64 (procDesc yi + procState) = PROC_YIELDING then
++                ptrWrite64 (procDesc yi + procState) PROC_READY
++            yi <- yi + 1
+         checkTimers ()
+-        schedAllocCheck mark "AP scheduler allocated (YIELDING scan / checkTimers)"
+         let next = findNextReady ()
+-        schedAllocCheck mark "AP scheduler allocated (findNextReady)"
+         if next <> -1 then
+-            schedBusy cpuId
+             apSchedCount <- apSchedCount + 1
+             if apSchedCount < 0 then
+                 putS "[AP] d="; putd next; nl ()
+@@ -78,12 +74,14 @@
+             spinUnlock schedLock
+             processSwitch save (procDesc next + procSaveRSP) nextCtx
+             // Resume: immediately re-enter loop (do NOT HLT — sync may have transferred lock)
+-            schedAllocCheck mark "AP scheduler allocated (dispatch / processSwitch return)"
++            ()
+         else
+             spinUnlock schedLock
+-            // Idle: spin a little, then HLT until a timer/IPI/MSI (proc.fs)
+-            schedIdle cpuId
+-            schedAllocCheck mark "AP scheduler allocated (idle)"
++            // Yield CPU time in idle loop (critical for QEMU TCG mode)
++            let mutable idle = 0
++            while idle < 100 do
++                cpuPause ()
++                idle <- idle + 1
+ 
+ // ============================================================================
+ // SMP: AP trampoline and boot
+@@ -363,6 +361,69 @@
+         ms <- ms + 1
+     ready
+ 
++// ---------------------------------------------------------------------------
++// All-CPU TLB shootdown (track Z; page.fs lyrPageShootdown). Before the first
++// SIPI: an IDT vector (dev.fs vectorAlloc) whose ISR (stubs.fs isrTlbFlushStub)
++// flushes the whole TLB of the CPU it runs on and counts an ack, an ack block
++// (one raw page: +0 ack counter, +8 shootdown lock), and pageNoteSmpUp. The CPU
++// count stays 1 until the APs have checked in (an AP flushes its TLB anyway on
++// its CR3 load in the trampoline), then it is every CPU that checked in; parked
++// APs (over the slot limit) never ack and are not counted. CR4.PGE is left as
++// the firmware set it: both the local flush and the ISR flush global entries.
++// ---------------------------------------------------------------------------
++let mutable tlbAckBlock : KPtr = kptrNull
++
++let tlbShootdownInit () =
++    let blk = pageAllocK ()
++    if blk <> kptrNull then
++        kZero blk 4096<bytes>
++        let v = vectorAlloc ()
++        isrTlbFlushStub v blk
++        putS "[TLBDBG] arena0="
++        putx (int (kRd64 (kptrOf stubArena) 0x210<bytes>))
++        nl ()
++        tlbAckBlock <- blk
++        pageSetTlbShootdown v blk 1
++        putS "[TLB] shootdown vector="
++        putx8 (int v)
++        nl ()
++    else putS "[TLB] no page for the shootdown ack block: attribute changes with APs up will panic\n"
++    pageNoteSmpUp ()
++
++// Test hook (QEMU: -fw_cfg name=opt/fsc/tlbtest,string=1; scripts/test_os_tlb_shootdown.sh):
++// with the APs up, remap a free page uncached (splits its large page or rewrites its 4K
++// PTE), then back to write-back: two shootdowns, every other CPU must ack both.
++let tlbShootdownTest (cpus: int) =
++    if fwcfgFind "opt/fsc/tlbtest" <> 0 && tlbAckBlock <> kptrNull then
++        let p = pageAllocP ()
++        // DEBUG(track Z): dump the gate and the stub bytes
++        let ge = kptrOf (int64 idtPage + int64 (int lyrPageTlbVector) * 16L)
++        let tgt = (kRd64 ge 0<bytes> &&& 0xFFFFL) ||| ((kRd64 ge 0<bytes> >>> 32) &&& 0xFFFF0000L) ||| ((kRd64 ge 8<bytes> &&& 0xFFFFFFFFL) <<< 32)
++        putS "[TLBDBG] gate lo="
++        putx (int (kRd64 ge 0<bytes>))
++        putS " tgt="
++        putx (int tgt)
++        putS " bytes="
++        putx (int (kRd64 (kptrOf tgt) 0<bytes>))
++        putS " "
++        putx (int (kRd64 (kptrOf tgt) 8<bytes>))
++        nl ()
++        let a0 = kRd64 tlbAckBlock 0<bytes>
++        let ok1 = pageMapIdentity4kP p
++        let ok2 = pageMapIdentityRangeWbP p 4096
++        let acks = kRd64 tlbAckBlock 0<bytes> - a0
++        let want = int64 (2 * (cpus - 1))
++        putS "[TLB] shootdown test: cpus="
++        putd cpus
++        putS " maps="
++        putd (ok1 + ok2)
++        putS " acks="
++        putd (int acks)
++        putS "/"
++        putd (int want)
++        if ok1 + ok2 = 2 && acks = want && cpus > 1 then putS " PASS\n" else putS " FAIL\n"
++        pageFreeP p
++
+ let bootAPs () =
+     let want = apWantCpus () - 1
+     let tb = apPickTrampoline ()
+@@ -396,11 +457,11 @@
+         // line-atomic console + per-CPU log lines before any AP can print
+         putcSmp <- 1
+         logRingSmp <- 1
++        tlbShootdownInit ()   // pageNoteSmpUp + shootdown vector/ISR before the first SIPI
+         let sent = if acpiCpuCount > 1 then apStartListed vector (slots - 1) else 0
+         if acpiCpuCount <= 1 then apStartBroadcast vector
+         let ready = apWaitReady tb (slots - 1)
+-        smpCpusOnline <- ready + 1
+-        if ready > 0 then isrWakeSetSmp 1
++        if tlbAckBlock <> kptrNull then pageSetTlbShootdown (lyrPageTlbVector) tlbAckBlock (ready + 1)
+         putS "[SMP] "
+         putd (ready + 1)
+         putS " CPUs online (madt="
+@@ -408,6 +469,7 @@
+         putS " sent="
+         putd sent
+         putS ")\n"
++        tlbShootdownTest (ready + 1)
+ 
+ // ============================================================================
+ // Kernel panic: serial report + crash screen drawn straight into the
+@@ -459,8 +521,7 @@
+             let p = panicFb + (y0 + r) * panicStride + x0 * 4
+             let mutable b = 0
+             while b < 8 do
+-                let px = if (bits >>> (7 - b)) &&& 1 = 1 then fg else bg
+-                ptrWrite32 (p + b * 4) px
++                ptrWrite32 (p + b * 4) (if (bits >>> (7 - b)) &&& 1 = 1 then fg else bg)
+                 b <- b + 1
+             r <- r + 1
+ 
+@@ -543,7 +604,6 @@
+ 
+ let panicExcName (v: int) =
+     if panicIsGcOom () = 1 then "GC heap exhausted (UD2 trap in the collector)"
+-    elif panicIsGcOom () = 2 && panicOnPid0 () = 1 && kernelHeapFrozen = 1 then "kernel allocated after init (kernel heap is frozen; see the frames below)"
+     elif panicIsGcOom () = 2 && panicOnPid0 () = 1 then "kernel heap exhausted (kernel context has no collector)"
+     elif panicIsGcOom () = 2 then "GC heap exhausted (process heap full; no collector wired for it)"
+     elif v = 255 then "kernel panic"
+@@ -930,6 +990,7 @@
+         else cpuPause ()
+ 
+ let panicReport () =
++    putFlush ()             // this CPU's unfinished line first (track Z)
+     panicActive <- 1
+     putcHookActive <- 0     // no screen-console hook, no line lock: raw serial
+     logRingFlushMine ()
+@@ -1082,100 +1143,3 @@
+     putd (getLapicId ())
+     nl ()
+     debugCrash mode
+-
+-// ---------------------------------------------------------------------------
+-// Scheduler soak (QEMU: -fw_cfg name=opt/fsc/churn,string=<digit>): spawns
+-// 2 x digit processes that allocate garbage (so their collectors run), keep
+-// some of it live, yield and sleep on timers. Proc 0 of the set prints a
+-// heartbeat about every 10 s. Exercises the scheduler loops on every CPU.
+-// ---------------------------------------------------------------------------
+-let mutable churnTotal = 0
+-let mutable churnT0 = 0
+-
+-let churnWork (id: int) (keep: int[][]) (n: int) =
+-    let a : int[] = Array.zeroCreate (16 + (n &&& 63))
+-    a.[0] <- n
+-    keep.[n &&& 31] <- a
+-    let l = [ n; id; n + 1 ]
+-    List.length l
+-
+-let rec churnLoop (id: int) (keep: int[][]) (n: int) (lastBeat: int) =
+-    let _ = churnWork id keep n
+-    churnTotal <- churnTotal + 1
+-    if (n &&& 7) = 0 then
+-        let _ = sync Never (tscPerUs * 200)
+-        ()
+-    else yield_ ()
+-    let now = cpuRdtsc ()
+-    if id = 0 && now - lastBeat > tscPerUs * 10000000 then
+-        putS "[CHURN] t="
+-        putd ((now - churnT0) / (tscPerUs * 1000000))
+-        putS "s iterations="
+-        putd churnTotal
+-        putS " cpu="
+-        putd (getLapicId ())
+-        putS " halts="
+-        putd schedHaltCount
+-        nl ()
+-        churnLoop id keep (n + 1) now
+-    else churnLoop id keep (n + 1) lastBeat
+-
+-let churnProc (id: int) =
+-    let keep : int[][] = Array.zeroCreate 32
+-    churnLoop id keep 0 (cpuRdtsc ())
+-
+-let churnStart () =
+-    let key = fwcfgFind "opt/fsc/churn"
+-    if key <> 0 then
+-        fwcfgSel key
+-        let d = fwcfgByte () - 0x30
+-        if d > 0 && d <= 9 then
+-            churnT0 <- cpuRdtsc ()
+-            let mutable i = 0
+-            while i < d * 2 do
+-                let id = i
+-                let pid = spawn (fun () -> churnProc id)
+-                putS "[CHURN] pid="
+-                putd pid
+-                nl ()
+-                i <- i + 1
+-
+-// ---------------------------------------------------------------------------
+-// Interrupt storm (QEMU: -fw_cfg name=opt/fsc/irqstorm,string=<digit>): PIT
+-// channel 0 periodic at digit x 5 kHz, routed (IOAPIC, ISA IRQ 0) to the
+-// EOI-only wake vector on the BSP, plus one proc in a tight yield_ loop.
+-// Asynchronous interrupts at a high rate land in every window of the
+-// scheduler and the ring-3 dispatch path (stress for switch/IF races).
+-// ---------------------------------------------------------------------------
+-let mutable stormYields = 0
+-let mutable stormOn = 0   // 1: ring-3 hello keeps busy-looping (usermode.fs)
+-
+-let rec stormYieldLoop (n: int) =
+-    yield_ ()
+-    stormYields <- stormYields + 1
+-    stormYieldLoop (n + 1)
+-
+-let stormPit (hz: int) =
+-    let div = 1193182 / hz
+-    portOut8 0x43 0x34                 // ch0, lo/hi, mode 2 (rate generator)
+-    portOut8 0x40 (div &&& 0xFF)
+-    portOut8 0x40 ((div >>> 8) &&& 0xFF)
+-
+-let irqStormStart () =
+-    let key = fwcfgFind "opt/fsc/irqstorm"
+-    if key <> 0 then
+-        fwcfgSel key
+-        let d = fwcfgByte () - 0x30
+-        if d > 0 && d <= 9 then
+-            ioapicInit ()
+-            let routed = ioapicRouteIsa 0 SCHED_WAKE_VECTOR (getLapicId ())
+-            stormOn <- 1
+-            stormPit (d * 5000)
+-            let pid = spawn (fun () -> stormYieldLoop 0)
+-            putS "[STORM] PIT irq0 at "
+-            putd (d * 5)
+-            putS " kHz routed="
+-            putd routed
+-            putS " yield pid="
+-            putd pid
+-            nl ()

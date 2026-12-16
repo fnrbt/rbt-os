@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Emulated AMD Vega APU (Raven 1002:15dd / Picasso 1002:15d8) for Linux amdgpu
+       and the fsc OS.  One file per IP block; per-chip table in Chip.fs. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>FakeAmd.Core</AssemblyName>
+    <RootNamespace>FakeAmd</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarnOn>3390</WarnOn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../regs/raven_regs.fs" />
+    <EmbeddedResource Include="../regs/raven_regnames.txt" LogicalName="raven_regnames.txt" />
+    <Compile Include="Clock.fs" />
+    <Compile Include="Chip.fs" />
+    <Compile Include="Host.fs" />
+    <Compile Include="RegNames.fs" />
+    <Compile Include="Mmio.fs" />
+    <Compile Include="Lint.fs" />
+    <Compile Include="Options.fs" />
+    <Compile Include="Ctx.fs" />
+    <Compile Include="PciConfig.fs" />
+    <Compile Include="Mem.fs" />
+    <Compile Include="Engine.fs" />
+    <Compile Include="Nbio.fs" />
+    <Compile Include="Gmc.fs" />
+    <Compile Include="Ih.fs" />
+    <Compile Include="Soc.fs" />
+    <Compile Include="Psp10.fs" />
+    <Compile Include="Smu10.fs" />
+    <Compile Include="Sdma4.fs" />
+    <Compile Include="Gfx9.fs" />
+    <Compile Include="Vcn1.fs" />
+    <Compile Include="Device.fs" />
+  </ItemGroup>
+</Project>

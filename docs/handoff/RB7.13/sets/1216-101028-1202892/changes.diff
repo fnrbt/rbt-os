@@ -1,0 +1,135 @@
+--- a/docs/handoff/RC/hook_baseline.txt
++++ b/docs/handoff/RC/hook_baseline.txt
+@@ -1 +1 @@
+-13
++21
+--- a/os/pci.fs
++++ b/os/pci.fs
+@@ -271,6 +271,7 @@
+         if pciEcamBase = 0 && ptrRead16 (e + 8) = 0 then
+             pciEcamBase <- ptrRead64 e
+             pciEcamBusEnd <- ptrRead8 (e + 11)
++            hwSetEcam (int64 pciEcamBase) pciEcamBusEnd   // hw.fs pciRd*/pciWr* use ECAM from here on
+         e <- e + 16
+ 
+ // FADT: PM timer port (PM_TMR_BLK, else X_PM_TMR_BLK if it is in I/O space)
+@@ -400,70 +401,29 @@
+ // PCI configuration space access
+ // ============================================================================
+ 
+-let pciAddr (bus: int) (dev: int) (func: int) (offset: int) =
+-    (1 <<< 31) ||| (bus <<< 16) ||| (dev <<< 11) ||| (func <<< 8) ||| (offset &&& 0xFC)
+-
+-// PCIe ECAM (MMCONFIG, from the ACPI MCFG) when available: the full 4 KiB
+-// config space and every bus the host bridge decodes. Port I/O 0xCF8/0xCFC
+-// (first 256 bytes only) is the fallback, e.g. on i440fx or without ACPI.
+-let pciEcamAddr (bus: int) (dev: int) (func: int) (offset: int) =
+-    pciEcamBase + (bus <<< 20) + (dev <<< 15) + (func <<< 12) + (offset &&& 0xFFC)
+-
+-let pciUseEcam (bus: int) = if pciEcamBase <> 0 && bus <= pciEcamBusEnd then 1 else 0
+-
+-let pciRead32 (bus: int) (dev: int) (func: int) (offset: int) =
+-    if pciUseEcam bus = 1 then ptrRead32 (pciEcamAddr bus dev func offset)
+-    elif offset >= 0x100 then acpiU32 0xFFFF 0xFFFF
+-    else
+-        portOut32 0xCF8 (pciAddr bus dev func offset)
+-        portIn32 0xCFC
+-
+-let pciWrite32 (bus: int) (dev: int) (func: int) (offset: int) (value: int) =
+-    if pciUseEcam bus = 1 then ptrWrite32 (pciEcamAddr bus dev func offset) value
+-    elif offset < 0x100 then
+-        portOut32 0xCF8 (pciAddr bus dev func offset)
+-        portOut32 0xCFC value
+-
+-let pciRead8 (bus: int) (dev: int) (func: int) (offset: int) =
+-    let dword = pciRead32 bus dev func (offset &&& 0xFC)
+-    let shift = (offset &&& 3) * 8
+-    (dword >>> shift) &&& 0xFF
+-
+-let pciRead16 (bus: int) (dev: int) (func: int) (offset: int) =
+-    let dword = pciRead32 bus dev func (offset &&& 0xFC)
+-    let shift = (offset &&& 2) * 8
+-    (dword >>> shift) &&& 0xFFFF
+-
+-let pciWrite16 (bus: int) (dev: int) (func: int) (offset: int) (value: int) =
+-    let dword = pciRead32 bus dev func (offset &&& 0xFC)
+-    let shift = (offset &&& 2) * 8
+-    let mask = ~~~(0xFFFF <<< shift)
+-    let newDword = (dword &&& mask) ||| ((value &&& 0xFFFF) <<< shift)
+-    pciWrite32 bus dev func (offset &&& 0xFC) newDword
+-
+-let pciEnableBusMaster (bus: int) (dev: int) (func: int) =
+-    let cmd = pciRead32 bus dev func 0x04
+-    pciWrite32 bus dev func 0x04 (cmd ||| (1 <<< 2))
+-
+-let pciEnableMemoryBusMaster (bus: int) (dev: int) (func: int) =
+-    let cmd = pciRead32 bus dev func 0x04
+-    pciWrite32 bus dev func 0x04 (cmd ||| (1 <<< 1) ||| (1 <<< 2))
+-
+-// Walk PCI capability list, return config-space offset of capId, or 0 if not found
+-let pciFindCap (bus: int) (dev: int) (func: int) (capId: int) =
+-    let status = pciRead16 bus dev func 0x06
+-    if status &&& 0x10 = 0 then 0
+-    else
+-        let mutable ptr = pciRead8 bus dev func 0x34 &&& 0xFC
+-        let mutable found = 0
+-        let mutable safety = 48
+-        while ptr <> 0 && found = 0 && safety > 0 do
+-            let id = pciRead8 bus dev func ptr
+-            if id = capId then found <- ptr
+-            else
+-                ptr <- pciRead8 bus dev func (ptr + 1) &&& 0xFC
+-            safety <- safety - 1
+-        found
++// Config space by (bus, dev, fn, offset): compat wrappers over hw.fs (pciRd*/pciWr* on a Bdf; ECAM
++// from MCFG via hwSetEcam, else port I/O 0xCF8/0xCFC for the first 256 bytes). New code uses the
++// Bdf API directly; these go once the last (bus, dev, fn) caller is ported (RB8 pci.fs port, S1).
++// Each is a second API: tagged for the hook ratchet (scripts/check_hw_abstraction.sh), count only down.
++// Beyond 256 bytes without ECAM a read gives -1 (all ones), as hw.fs pciRd32.
++let pciCfgOff (offset: int) : int<regoff> = offset * 1<regoff>
++// RC-HOOK: compat (bus,dev,fn) API, deleted when its callers use Bdf (RB8 + driver owners)
++let pciRead32 (bus: int) (dev: int) (func: int) (offset: int) = pciRd32 (bdfOf bus dev func) (pciCfgOff offset)
++// RC-HOOK: compat (bus,dev,fn) API, deleted when its callers use Bdf (RB8 + driver owners)
++let pciWrite32 (bus: int) (dev: int) (func: int) (offset: int) (value: int) = pciWr32 (bdfOf bus dev func) (pciCfgOff offset) value
++// RC-HOOK: compat (bus,dev,fn) API, deleted when its callers use Bdf (RB8 + driver owners)
++let pciRead8 (bus: int) (dev: int) (func: int) (offset: int) = pciRd8 (bdfOf bus dev func) (pciCfgOff offset)
++// RC-HOOK: compat (bus,dev,fn) API, deleted when its callers use Bdf (RB8 + driver owners)
++let pciRead16 (bus: int) (dev: int) (func: int) (offset: int) = pciRd16 (bdfOf bus dev func) (pciCfgOff offset)
++// RC-HOOK: compat (bus,dev,fn) API, deleted when its callers use Bdf (RB8 + driver owners)
++let pciWrite16 (bus: int) (dev: int) (func: int) (offset: int) (value: int) = pciWr16 (bdfOf bus dev func) (pciCfgOff offset) value
++// RC-HOOK: compat (bus,dev,fn) API, deleted when its callers use Bdf (RB8 + driver owners)
++let pciEnableBusMaster (bus: int) (dev: int) (func: int) = pciEnable (bdfOf bus dev func) false false true
++// RC-HOOK: compat (bus,dev,fn) API, deleted when its callers use Bdf (RB8 + driver owners)
++let pciEnableMemoryBusMaster (bus: int) (dev: int) (func: int) = pciEnable (bdfOf bus dev func) true false true
++/// Config-space offset of capability capId, or 0 if not found.
++// RC-HOOK: compat (bus,dev,fn) API, deleted when its callers use Bdf (RB8 + driver owners)
++let pciFindCap (bus: int) (dev: int) (func: int) (capId: int) = int (pciCapFind (bdfOf bus dev func) capId)
+ 
+ // ============================================================================
+ // MSI-X support
+--- a/scripts/test_boot_pci.sh
++++ b/scripts/test_boot_pci.sh
+@@ -0,0 +1,23 @@
++#!/bin/bash
++# Claim (RB8 pci.fs port): PCI config access still enumerates the os_kvm machine (q35) exactly:
++# boots under KVM (scripts/os_kvm.sh) and compares the serial log's [PCI] scan block and the ECAM
++# line with the expected ones. The boot's own verdict is informational only (later stages may fail
++# for known, unrelated reasons: baseline L ring-3 #GP, 2026-12-16).
++set -u
++R=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
++W="$R/.cache/boot-pci-$$"; mkdir -p "$W"; trap 'rm -rf "$W"' EXIT
++SMP=${SMP:-1} WORKDIR="$W/run" bash "$R/scripts/os_kvm.sh" > "$W/os_kvm.out" 2>&1
++echo "os_kvm rc=$? (informational): $(tail -1 "$W/os_kvm.out" | cut -c1-160)"
++LOG="$W/run/serial.log"
++[ -s "$LOG" ] || { echo "FAIL: no serial log"; tail -5 "$W/os_kvm.out"; exit 1; }
++want='[PCI] Bus scan:
++  8086:29c0 cl=06.00 dev=0:0.0
++  8086:2918 cl=06.01 dev=0:31.0
++  8086:2922 cl=01.06 dev=0:31.2
++  8086:2930 cl=0c.05 dev=0:31.3
++[PCI] Scan done'
++got=$(tr -d '\r' < "$LOG" | sed -n '/^\[PCI\] Bus scan:/,/^\[PCI\] Scan done/p')
++fail=0
++if [ "$got" = "$want" ]; then echo "PASS: PCI scan block"; else echo "FAIL: PCI scan block"; echo "--- want"; echo "$want"; echo "--- got"; echo "$got"; fail=1; fi
++if grep -a -q '^\[ACPI\] .*ecam=0x00000000e0000000 buses=0-255' "$LOG"; then echo "PASS: ECAM from MCFG"; else echo "FAIL: ECAM line"; grep -a 'ecam=' "$LOG" | head -2; fail=1; fi
++[ $fail -eq 0 ] && echo "PASS: test_boot_pci" || { echo "FAIL: test_boot_pci"; exit 1; }

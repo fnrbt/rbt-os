@@ -1,0 +1,296 @@
+--- a/fakenic/Core/Igc.fs
++++ b/fakenic/Core/Igc.fs
+@@ -96,6 +96,13 @@
+     let mutable inRx = false
+     let mutable framesSent = 0L
+     let mutable framesRecv = 0L
++    // offload accounting (Summary; the Linux/OS harnesses prove the paths ran)
++    let mutable tsoPkts = 0L          // TSE super-frames
++    let mutable tsoSegs = 0L          // frames cut from them
++    let mutable txCsumPkts = 0L       // frames with IXSM/TXSM insertion
++    let mutable rxCsumPkts = 0L       // frames with RXCSUM status (IPCS/TCPCS/UDPCS)
++    let mutable rxHashPkts = 0L       // frames delivered with an RSS hash type
++    let rxQueuePkts = Array.zeroCreate<int64> igcMaxQueues
+     let mutable framesLooped = 0L
+     let mutable framesDropped = 0L
+ 
+@@ -510,6 +517,11 @@
+                                 wr (regRdh q) (u h)
+                                 countRxGood f len
+                                 framesRecv <- framesRecv + 1L
++                                rxQueuePkts.[q] <- rxQueuePkts.[q] + 1L
++                                if status &&& (u rxdStatIpcs ||| u rxdStatTcpcs ||| u rxdStatUdpcs) <> 0u then
++                                    rxCsumPkts <- rxCsumPkts + 1L
++                                if rssType <> rssTypeNone && (rd regMrqc &&& u mrqcRssMask) = u mrqcEnableRss then
++                                    rxHashPkts <- rxHashPkts + 1L
+                                 queueCause false q
+                                 len0
+ 
+@@ -590,6 +602,8 @@
+                 let l4 = maclen + iplen
+                 let total = data.Length - hdr
+                 let nseg = max 1 ((total + mss - 1) / mss)
++                tsoPkts <- tsoPkts + 1L
++                tsoSegs <- tsoSegs + int64 nseg
+                 let seq0 = be32 data (l4 + 4)
+                 let ipid0 = if isV4 then be16 data (l3 + 4) else 0
+                 let flags0 = int data.[l4 + 13]
+@@ -620,6 +634,7 @@
+                     finish f
+         else
+             let f = Array.copy data
++            if ixsm || txsm then txCsumPkts <- txCsumPkts + 1L
+             if ixsm && maclen > 0 then ipv4HdrChecksum f maclen iplen
+             if txsm then
+                 if maclen = 0 && iplen = 0 then lint "tx-csum-ctx" "TXSM with an empty context"
+@@ -1211,4 +1226,4 @@
+     member _.Passed = lintCount = 0
+ 
+     member _.Summary() =
+-        $"""resets={resets} irqs={irqCount} tx={framesSent} rx={framesRecv} looped={framesLooped} dropped={framesDropped} linkups={phy.LinkUps} nvm_flash_updates={nvm.FlashUpdates} lint={lintCount}"""
++        $"""resets={resets} irqs={irqCount} tx={framesSent} rx={framesRecv} looped={framesLooped} dropped={framesDropped} linkups={phy.LinkUps} nvm_flash_updates={nvm.FlashUpdates} tso={tsoPkts}/{tsoSegs} txcsum={txCsumPkts} rxcsum={rxCsumPkts} rxhash={rxHashPkts} rxq={String.Join(",", rxQueuePkts)} lint={lintCount}"""
+--- a/fakenic/harness/get_iperf3.sh
++++ b/fakenic/harness/get_iperf3.sh
+@@ -0,0 +1,32 @@
++#!/usr/bin/env bash
++# Pinned iperf3 for the igc offload checks (guest client + host server).
++# Downloads the Ubuntu .debs with `apt-get download`, each into its own fresh
++# directory, checks the sha256 pins, extracts them into a private prefix and
++# prints that prefix (bin: $P/usr/bin/iperf3, libs: $P/usr/lib/x86_64-linux-gnu).
++# The prefix is reused when its stamp matches.  libssl3/libcrypto3/libc come
++# from the host (copied into the guest via ldd).
++#   get_iperf3.sh [WORK]   (default: <repo>/.cache/fakenic/iperf3)
++set -euo pipefail
++ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
++WORK=${1:-$ROOT/.cache/fakenic/iperf3}
++PINS=(
++  "iperf3=3.20-2 d250f399e089044b44b6bea8a773c8be04af3bdfbe69d4ca92c46bba0a08e6f8"
++  "libiperf0=3.20-2 177daa30cb8b3d70646298c054355914cd9775c0249719d4abdded4f6aae51ae"
++  "libsctp1=1.0.21+dfsg-1build2 92924c463cf0e6630b1e9fd3969d45b21558f7ecbf0c9ef12c80523669f8a271"
++)
++P=$WORK/prefix
++STAMP=$P/.stamp-$(printf '%s\n' "${PINS[@]}" | sha256sum | cut -c1-16)
++if [[ -e $STAMP && -x $P/usr/bin/iperf3 ]]; then echo "$P"; exit 0; fi
++rm -rf "$P"; mkdir -p "$P" "$WORK/debs"
++for pin in "${PINS[@]}"; do
++    spec=${pin% *}; want=${pin#* }; pkg=${spec%%=*}
++    d=$WORK/debs/$pkg
++    rm -rf "$d"; mkdir -p "$d"
++    (cd "$d" && apt-get download -q "$spec" >&2)
++    f=$(ls "$d"/*.deb)
++    got=$(sha256sum "$f" | cut -d' ' -f1)
++    [[ $got == "$want" ]] || { echo "get_iperf3: $pkg sha256 $got, pinned $want" >&2; exit 1; }
++    dpkg-deb -x "$f" "$P"
++done
++touch "$STAMP"
++echo "$P"
+--- a/fakenic/harness/igc_guest.sh
++++ b/fakenic/harness/igc_guest.sh
+@@ -1,7 +1,8 @@
+ #!/bin/sh
+ # igc acceptance steps inside a busybox guest (shared by run_igc.sh and the
+ # multi-device hook).  Env: TESTS, IFACE (default: netdev of DEV_PCI or eth0),
+-# PORT (host bulk peer, via 10.0.2.2), SOAK_S, BULK_MB, IGC_KO (for reload).
++# PORT (host bulk peer, via 10.0.2.2), IPORT (host iperf3 server, via
++# 10.0.2.2; offload/rss), IPERF_S, SOAK_S, BULK_MB, IGC_KO (for reload).
+ # Prints "[igc] ..." / "[<tag>] ..." lines; never powers off.
+ TESTS="${TESTS:-link ethtool net bulk selftest stats}"
+ SOAK_S="${SOAK_S:-60}"; BULK_MB="${BULK_MB:-4}"
+@@ -28,6 +29,12 @@
+     T1=$(cut -d' ' -f1 /proc/uptime)
+     say "$2 out_sha $(sha256sum /tmp/igc_out | cut -d' ' -f1) in_sha $(sha256sum /tmp/igc_in | cut -d' ' -f1) bytes $1 got $(wc -c </tmp/igc_in) guest_s $T0-$T1"
+     rm -f /tmp/igc_in /tmp/igc_out
++}
++# iperf3 to the host server: $1 = tag, rest = extra args (-R = host -> guest)
++iperf() {
++    t=$1; shift
++    if [ -z "$IPORT" ] || ! command -v iperf3 >/dev/null; then say "$t skipped (no iperf3/IPORT)"; return; fi
++    iperf3 -c 10.0.2.2 -p $IPORT -t ${IPERF_S:-5} -f m "$@" 2>&1 | sed "s/^/[$t] /"
+ }
+ IF="${IFACE:-$(find_if)}"
+ D=$(readlink -f /sys/class/net/$IF/device)
+@@ -58,6 +65,33 @@
+     up_wait 150
+     has net && { ipcfg; ping -c 3 -W 3 10.0.2.2 | sed 's/^/[ping-after-test] /'; }
+ fi
++# Offloads (ethtool -k/-K): throughput with everything on, everything off
++# (software checksum/segmentation paths, content-checked bulk) and on again.
++if has offload; then
++    ethtool -k $IF | sed 's/^/[offload-k0] /'
++    iperf iperf-on-tx
++    iperf iperf-on-rx -R
++    ethtool -K $IF tx off rx off tso off gso off gro off sg off rxhash off 2>&1 | sed 's/^/[offload-set-off] /'
++    ethtool -k $IF | sed 's/^/[offload-koff] /'
++    [ -n "$PORT" ] && bulk 1048576 bulk-nooffload
++    iperf iperf-off-tx
++    iperf iperf-off-rx -R
++    ethtool -K $IF tx on rx on tso on gso on gro on sg on rxhash on 2>&1 | sed 's/^/[offload-set-on] /'
++    ethtool -k $IF | sed 's/^/[offload-kon] /'
++    [ -n "$PORT" ] && bulk 1048576 bulk-reoffload
++    ping -c 3 -W 3 10.0.2.2 | sed 's/^/[ping-offload] /'
++fi
++# RSS / multi-queue: 4 parallel host -> guest flows must spread over >= 2 RX
++# queues (needs >= 2 CPUs: igc uses min(4, cpus) queues).
++if has rss; then
++    ethtool -l $IF | sed 's/^/[rss-l] /'
++    ethtool -x $IF 2>&1 | sed 's/^/[rss-x] /'
++    ethtool -n $IF rx-flow-hash tcp4 2>&1 | sed 's/^/[rss-n] /'
++    ethtool -S $IF | grep -E 'rx_queue_[0-9]+_packets' | sed 's/^/[rss-q0] /'
++    iperf iperf-rss -R -P 4
++    ethtool -S $IF | grep -E 'rx_queue_[0-9]+_packets' | sed 's/^/[rss-q1] /'
++    grep -E "$IF" /proc/interrupts | sed 's/^/[rss-irq] /'
++fi
+ if has soak; then
+     say "soak ${SOAK_S}s"
+     ping -i 0.2 -q -w $SOAK_S 10.0.2.2 | sed 's/^/[soak] /' &
+--- a/fakenic/harness/igc_verdict.py
++++ b/fakenic/harness/igc_verdict.py
+@@ -169,6 +169,65 @@
+         v.add("tcp-bulk", ok, det)
+     else:
+         v.add("tcp-bulk", None, "not run")
++
++    # ---- offloads: ethtool -K off/on must take effect, the software paths must
++    # carry content-checked data, iperf3 must run in both states, and the
++    # model must have executed the hardware paths (summary counters).
++    def kstate(tag):
++        return dict(re.findall(r"\[" + tag + r"\] ([a-z0-9-]+): (on|off)", guest))
++
++    def iperf(tag):
++        # receiver-side rate of the summary (iperf3 prints sender + receiver)
++        m = re.findall(r"\[" + tag + r"\] \[(?:SUM|\s*\d+)\]\s+[\d.]+-[\d.]+\s+sec\s+[\d.]+ \w?Bytes\s+([\d.]+) Mbits/sec.*receiver", guest)
++        return float(m[-1]) if m else None
++    summ = next((l for l in model.splitlines() if "resets=" in l), "")
++    mc = {k: x for k, x in re.findall(r"\b(tso|txcsum|rxcsum|rxhash|rxq)=(\S+)", summ)}
++    if has("offload"):
++        notes = []
++        koff, kon = kstate("offload-koff"), kstate("offload-kon")
++        feats = ("tx-checksumming", "rx-checksumming", "tcp-segmentation-offload", "scatter-gather", "receive-hashing")
++        for f in feats:
++            if koff.get(f) != "off": notes.append(f"{f} not off ({koff.get(f)})")
++            if kon.get(f) != "on": notes.append(f"{f} not back on ({kon.get(f)})")
++        for tag in ("bulk-nooffload", "bulk-reoffload"):
++            r = bulk_ok(tag)
++            if not r or not all(x[0] for x in r): notes.append(f"{tag} {'MISMATCH' if r else 'missing'}")
++        rates = {t: iperf(t) for t in ("iperf-on-tx", "iperf-on-rx", "iperf-off-tx", "iperf-off-rx")}
++        for t, r in rates.items():
++            if not r or r <= 0: notes.append(f"{t} no result")
++        tso = mc.get("tso", "0/0").split("/")
++        if not mc: notes.append("model summary has no offload counters")
++        else:
++            if int(tso[0]) <= 0: notes.append("model saw no TSO super-frame with tso on")
++            if int(mc.get("txcsum", 0)) <= 0: notes.append("model saw no TX checksum insertion")
++            if int(mc.get("rxcsum", 0)) <= 0: notes.append("model reported no RX checksum status")
++        det = " ".join(f"{t[6:]}={r:.0f}" if r else f"{t[6:]}=-" for t, r in rates.items()) + " Mbit/s"
++        if mc: det += f"; model tso={mc.get('tso')} txcsum={mc.get('txcsum')} rxcsum={mc.get('rxcsum')}"
++        v.add("offload", not notes, ("; ".join(notes) + " | " if notes else "") + det)
++    else:
++        v.add("offload", None, "not run")
++
++    # ---- RSS: >= 2 RX queues carried the 4 parallel host -> guest flows
++    if has("rss"):
++        cpus = re.search(r"\[igc\] iface \S+ pci \S+ driver=\S+ cpus=(\d+)", guest)
++        ncpu = int(cpus.group(1)) if cpus else 1
++        q0 = {k: int(x) for k, x in re.findall(r"\[rss-q0\]\s+(rx_queue_\d+)_packets: (\d+)", guest)}
++        q1 = {k: int(x) for k, x in re.findall(r"\[rss-q1\]\s+(rx_queue_\d+)_packets: (\d+)", guest)}
++        used = sorted(k for k in q1 if q1[k] - q0.get(k, 0) > 50)
++        rate = iperf("iperf-rss")
++        reta = re.search(r"\[rss-x\] RX flow hash indirection table for \S+ with (\d+) RX ring", guest)
++        if ncpu < 2:
++            v.add("rss", None, f"guest has {ncpu} CPU: igc runs one queue")
++        else:
++            notes = []
++            if len(used) < 2: notes.append(f"flows on {len(used)} queue(s) {used}")
++            if not reta: notes.append("no RSS indirection table (ethtool -x)")
++            if not rate: notes.append("iperf3 -P 4 no result")
++            if mc and int(mc.get("rxhash", 0)) <= 0: notes.append("model hashed no frame")
++            v.add("rss", not notes, ("; ".join(notes) + " | " if notes else "")
++                  + f"rings={reta and reta.group(1)} queues={used} rate={rate} Mbit/s model rxq={mc.get('rxq')}")
++    else:
++        v.add("rss", None, "not run")
+ 
+     # ---- offline self-test
+     if has("selftest"):
+--- a/fakenic/harness/run_igc.sh
++++ b/fakenic/harness/run_igc.sh
+@@ -13,7 +13,9 @@
+ #   MSIX        1 (default) | 0: model --no-msix (no MSI-X capability), igc
+ #               falls back to MSI
+ #   ICOUNT      default shift=1,sleep=off (deterministic guest time); off = none
+-#   TESTS       space list (default "probe link ethtool net bulk selftest stats soak reload")
++#   TESTS       space list (default "probe link ethtool net bulk offload rss selftest stats soak reload");
++#               offload/rss use iperf3 (pinned debs, fakenic/harness/get_iperf3.sh)
++#   IPERF_S     seconds per iperf3 run (default 5)
+ #   SOAK_S      soak seconds of guest time (default 120)
+ #   BULK_MB     TCP bulk size per direction (default 8)
+ #   MODEL_ARGS  extra model args (e.g. --link-speed 1000, --hw-lint is always on)
+@@ -23,7 +25,7 @@
+ set -uo pipefail
+ H="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ ROOT="$(cd "$H/../.." && pwd)"
+-export TMPDIR="${TMPDIR_TRACKI:-/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackI/tmp}"
++export TMPDIR="${TMPDIR_TRACKI:-$ROOT/fakenic/runs/.tmp}"
+ mkdir -p "$TMPDIR"
+ unset DISPLAY WAYLAND_DISPLAY
+ 
+@@ -33,7 +35,7 @@
+ SMP="${SMP:-2}"
+ MSIX="${MSIX:-1}"
+ ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
+-TESTS="${TESTS:-link ethtool net bulk selftest stats soak reload}"
++TESTS="${TESTS:-link ethtool net bulk offload rss selftest stats soak reload}"
+ SOAK_S="${SOAK_S:-120}"
+ BULK_MB="${BULK_MB:-8}"
+ TIMEOUT="${TIMEOUT:-1500}"
+@@ -59,7 +61,15 @@
+ PORT=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
+ python3 -I "$H/bulk_peer.py" "$PORT" "$W/bulk_peer.log" &
+ PEER=$!
+-trap 'kill $PEER 2>/dev/null' EXIT
++IPERF=; IPORT=
++case " $TESTS " in *" offload "*|*" rss "*)
++    IP3=$("$H/get_iperf3.sh") || { echo "iperf3 unavailable" >&2; exit 3; }
++    IPLIB=$IP3/usr/lib/x86_64-linux-gnu
++    IPORT=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
++    LD_LIBRARY_PATH=$IPLIB "$IP3/usr/bin/iperf3" -s -B 127.0.0.1 -p "$IPORT" --logfile "$W/iperf3_server.log" &
++    IPERF=$!
++esac
++trap 'kill $PEER $IPERF 2>/dev/null' EXIT
+ 
+ # ---- initrd: busybox + ethtool (+libs) + igc.ko
+ I="$W/initrd"
+@@ -70,6 +80,16 @@
+ for lib in $(ldd /usr/sbin/ethtool | awk '/=>/ {print $3} /ld-linux/ {print $1}'); do
+     mkdir -p "$I$(dirname "$lib")"; cp -L "$lib" "$I$lib"
+ done
++if [[ -n $IPORT ]]; then
++    cp "$IP3/usr/bin/iperf3" "$I/bin/iperf3"
++    for lib in $(LD_LIBRARY_PATH=$IPLIB ldd "$IP3/usr/bin/iperf3" | awk '/=>/ {print $3} /ld-linux/ {print $1}'); do
++        case $lib in "$IP3"/*) dst=/usr/lib/x86_64-linux-gnu/$(basename "$lib");; *) dst=$lib;; esac
++        mkdir -p "$I$(dirname "$dst")"; cp -L "$lib" "$I$dst"
++    done
++    # glibc dlopens libgcc_s for pthread_cancel (iperf3 -t ends its threads that way)
++    g=$(ldconfig -p | awk '/libgcc_s.so.1 .*x86-64/ {print $NF; exit}')
++    [[ -n $g ]] && { mkdir -p "$I$(dirname "$g")"; cp -L "$g" "$I$g"; }
++fi
+ zstd -q -d -c "/lib/modules/$KVER/kernel/drivers/net/ethernet/intel/igc/igc.ko.zst" >"$I/mods/igc.ko"
+ cp "$H/igc_guest.sh" "$I/bin/igc_guest.sh"
+ cat >"$I/init" <<EOF
+@@ -80,7 +100,7 @@
+ echo "[igc] start \$(uname -r)"
+ insmod /mods/igc.ko
+ sleep 2
+-TESTS="$TESTS" SOAK_S=$SOAK_S BULK_MB=$BULK_MB PORT=$PORT IGC_KO=/mods/igc.ko sh /bin/igc_guest.sh
++TESTS="$TESTS" SOAK_S=$SOAK_S BULK_MB=$BULK_MB PORT=$PORT IPORT=$IPORT IPERF_S=${IPERF_S:-5} IGC_KO=/mods/igc.ko sh /bin/igc_guest.sh
+ echo "[probe] dmesg-begin"
+ dmesg -r
+ echo "[probe] dmesg-end"
+@@ -114,7 +134,7 @@
+ qrc=$?
+ end=$(date +%s.%N)
+ elapsed=$(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.1f", b-a}')
+-kill $PEER 2>/dev/null; wait $PEER 2>/dev/null
++kill $PEER $IPERF 2>/dev/null; wait $PEER 2>/dev/null
+ echo "workdir=$W machine=$MACHINE smp=$SMP msix=$MSIX icount=${ICOUNT:-off} append='${APPEND:-}' qemu_rc=$qrc elapsed=${elapsed}s"
+ python3 -I "$H/igc_verdict.py" "$W" --tests "$TESTS" --json "$W/verdict.json" | tee "$W/verdict.txt"
+ rc=${PIPESTATUS[0]}

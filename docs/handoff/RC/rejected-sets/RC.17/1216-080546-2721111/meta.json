@@ -1,0 +1,44 @@
+{
+ "track": "RC.17",
+ "id": "1216-080546-2721111",
+ "desc": "RC.17 (docs only, after RC.11): docs/handoff/RBT/OS_TRACKS.txt gains, at the top, the port's governing rules (the user's three principles and the no-future-refactors rule, verbatim) as permanent OS architecture; THE LAYER (module list and order, Raw only in layer files, runtime knowledge only in rt/rt_str/stubs, TSC only in time.fs, units, OPAQUE value types, missing helpers go to the layer, enforcement by lint + host build + review, the DONE definition); and the TEMPORARY RUNTIME HOOKS removal schedule for RB7.9's 13 fsc-only hooks (which M/L/J set each moves after, owners) plus the open ipc.fs gcSafePoint/gcPolicy shadowing. Additive.",
+ "tests": [
+  "bash scripts/test_rbt_handoff_docs.sh"
+ ],
+ "base": "a8fc7cfc0a418488",
+ "overlay": "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackRC/r17",
+ "submitted": "2026-12-16 08:05:46",
+ "submitted_ns": 1797437146589754291,
+ "changes": [
+  [
+   "docs/handoff/RBT/OS_TRACKS.txt",
+   "6b7660f2b75613c69c413564e6b750a39993829db70d93986927e884feb663bb",
+   "5236246c730b77f72aaeb03e19cd0ab86bdbe4d7db6d55dc05b77bfb37911110",
+   false
+  ]
+ ],
+ "urgent": false,
+ "after": [
+  "RC.11"
+ ],
+ "xfail": [],
+ "xfail_reason": "",
+ "selftest": false,
+ "selftest_key": "9c07e7cf57a0534c44b75f3869affad5",
+ "selftested": {
+  "t": 1797437144.84941,
+  "when": "2026-12-16 08:05:44",
+  "track": "RC.17",
+  "wave": "selftest-RC.17-1216-080536",
+  "base": "a8fc7cfc0a418488",
+  "tests": [
+   "bash scripts/test_rbt_handoff_docs.sh"
+  ],
+  "files": [
+   "docs/handoff/RBT/OS_TRACKS.txt"
+  ],
+  "logs": {
+   "claim:RC.17:0": "/home/dave/Dev/fsc/.cache/wave/waves/selftest-RC.17-1216-080536/selftest/claim_RC.17_0.log"
+  }
+ }
+}

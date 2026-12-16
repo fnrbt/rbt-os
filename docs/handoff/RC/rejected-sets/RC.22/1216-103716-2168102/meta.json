@@ -1,0 +1,200 @@
+{
+ "track": "RC.22",
+ "id": "1216-103716-2168102",
+ "desc": "RC.22 (OS layer v1: KPtr offsets typed, the int<bytes> flag day approved by main; after KU, RC.21, RB5, RB7.4, RB7.7, RB7.9). addr.fs: kRd8/16/32/64, kWr8/16/32/64, kRdPtr/kWrPtr, kAdd, kXchg64 take off: int<bytes>; kAddL off: int64<bytes>; kDiff returns int64<bytes>; kCopy/kZero n: int<bytes>. Plain int only inside layer bodies (lyrKAt). Layer callers retyped: dev.fs, page.fs, rt.fs, rt_boot.fs, rt_str.fs (mem.fs was already typed). New scripts/retype_offsets.py: the mechanical rewriter for driver tracks (a literal becomes 12<bytes>, an expression becomes (E * 1<bytes>) listed as REVIEW; --lint mode). check_hw_abstraction.sh fails plain-int k* offsets outside the layer (FCS also rejects them). test_page_int32.sh (RB7.4's claim) now loads units.fs/raw.fs: since RC.13 it failed with 'Raw is not defined'; its host prelude shadows rbt_prelude. REMOVES RC: the 'fsc note' comment on unit arithmetic (bodies strip units in lyrKAt; KU makes it obsolete) and the plain-int k* signatures. REMOVES RC.13/RC.2/RC.4: plain-int k* signatures. REMOVES RB7.4/RB7.7/RB7.9/RC.19/RC.20: plain-int call sites. REMOVES RB7.4: the test_page_int32 load lines. DRIVER TRACKS with pending k* users (A5, A6, C.3, I3.2, J2f.5, Ji, T.2, W.3, WFk, Z.3, Z.5, Z.7) rebase with scripts/retype_offsets.py --after RC.22. RESUBMIT 12-16 10:45: re-chained after RB7.4/1216-103130-2042982 (KU has landed, dropped from --after); scripts/test_page_int32.sh is now RB7.4's file plus only the two <bytes> edits (pageTestBuf 16<bytes>, kZero bitmapBytes * 1<bytes>); now submitted as a patch on baseline + the --after chain. REMOVES RB5: plain-int k* call sites in test_mem.sh (retyped). REMOVES RB7: plain-int k* call sites (retyped).",
+ "tests": [
+  "bash scripts/test_addr.sh",
+  "bash scripts/test_dev.sh",
+  "bash scripts/test_mem.sh",
+  "bash scripts/test_page_int32.sh",
+  "bash scripts/test_rt_str.sh",
+  "bash scripts/test_retype_offsets.sh",
+  "bash scripts/check_hw_abstraction.sh --report"
+ ],
+ "base": "7505832afda3fa82",
+ "overlay": "-",
+ "submitted": "2026-12-16 10:37:16",
+ "submitted_ns": 1797446236564146863,
+ "changes": [
+  [
+   "os/addr.fs",
+   "ee66afa19cacbc6d497a54b6d29bfeaf03574e29f6100482f9392299b5d9b599",
+   "38d579ea393cff7fffd3a243058f4608aecd4275f0b7ee8b8ec4054b8d688de2",
+   false
+  ],
+  [
+   "os/dev.fs",
+   "5c9c789b6d5a1b06a85b0eaac55f321c4004ef4cd902a783f0f8770b9adae3a7",
+   "070d180fa9f2078e0fcca6c8fbd441bd5c327d2b19ec8b1314d4d57a0ef406fe",
+   false
+  ],
+  [
+   "os/page.fs",
+   "5a7194418c3eaebdc42553ee96d10650c6d40f96a68298772c4ef4b0ee813416",
+   "26c4ce77a33a44289808874909a70006c7a9aded4edc1dba397f2ac183b4acd3",
+   false
+  ],
+  [
+   "os/rt.fs",
+   "db07a873ee796bb496b347a7dc7a32118b1c31a962ab25a41830d6bdd7b033f0",
+   "4335744f3165b511df90e04c317327ae206c1970c09e661d99955270546a85a6",
+   false
+  ],
+  [
+   "os/rt_boot.fs",
+   "8cc8c5f5d475d032f8088bc10736362abd1d6d28b2f80b97d9659468dd5a3eaa",
+   "6ce41d4c4a3b1f55ac140e9b7cb1b551ba5ddbbafbd9478939d4ee113af7ccec",
+   false
+  ],
+  [
+   "os/rt_str.fs",
+   "41f0d2047821d9cbfafec421054a722ba171396b33c08d8e49d25e8d4db4e2f9",
+   "7af76360d7417b0ef2f1d3b6a69d022607db6ee54dc785a6d9daaeb80dd56218",
+   false
+  ],
+  [
+   "scripts/check_hw_abstraction.sh",
+   "a4dde033b72f5a4d4d26a2d66b3605de5c2c22e5d28dfdf28bbcd3e09c327e52",
+   "ae96466644289856a21988876aeb5612e32abba16fc78e24dead60c112047e8b",
+   true
+  ],
+  [
+   "scripts/retype_offsets.py",
+   null,
+   "ef4e53e25209ff682f5af2c543e422220ed0d254bb9a6fcf3ac58a524556f0d9",
+   false
+  ],
+  [
+   "scripts/test_addr.sh",
+   "6510402b035e21a90f2a3d10e79db0b1bcdb01e43c6857ab1425caaaaa257b2a",
+   "98b5a87b453e109f9d8a3837d670671ce30683518d318b5cc6e25f98774262c5",
+   true
+  ],
+  [
+   "scripts/test_dev.sh",
+   "cc5cc469a75074ed810825f7cc4cf3d2b486df46d8a9c85116a22d5b64c5b084",
+   "496a38526c5e1460becf9d207d7d0c36e799f93d81eb483465e3b1be4bf21fd1",
+   true
+  ],
+  [
+   "scripts/test_mem.sh",
+   "09fe90e8e2ecb450ed9ecdc16362b4ad63bd41a0055a3a1b469a79d6dfb7f0f5",
+   "b67356096d202e9f1f0c27a680ed1890b14eda3c525ec75c332d5639472bd415",
+   true
+  ],
+  [
+   "scripts/test_page_int32.sh",
+   "67d5de7e62c1835ee38ad11c3e67a5ebce40c343ad22a44d8e09614ab4aec2f5",
+   "af705a9cf5377f293f4f9d199667222e102d6c802af7a7d402bcd645d8c1b2a6",
+   true
+  ],
+  [
+   "scripts/test_retype_offsets.sh",
+   null,
+   "362bd0fb3d6bb760e3f4ce7aa1710f5e7f3fb08b9af7186497e0250c9c5537d4",
+   false
+  ],
+  [
+   "scripts/test_rt_str.sh",
+   "5e75ca165cc1fa2735b7362df4e18d2f9c0ecdf74954b46a70bfaac66611ad12",
+   "41400c730a8a09640e305888efc5e4d94f95ea5cdcd960565199d6063b85e06b",
+   false
+  ]
+ ],
+ "urgent": false,
+ "after": [
+  "RC.21",
+  "RB5",
+  "RB7.4",
+  "RB7.7",
+  "RB7.9"
+ ],
+ "xfail": [],
+ "xfail_reason": "",
+ "selftest": false,
+ "selftest_key": "567a0d9c1eecb64fb3d9d5962c09a6e2",
+ "selftested": {
+  "t": 1797446235.1691322,
+  "when": "2026-12-16 10:37:15",
+  "track": "RC.22",
+  "wave": "selftest-RC.22-1216-103622",
+  "base": "7505832afda3fa82",
+  "tests": [
+   "bash scripts/test_addr.sh",
+   "bash scripts/test_dev.sh",
+   "bash scripts/test_mem.sh",
+   "bash scripts/test_page_int32.sh",
+   "bash scripts/test_rt_str.sh",
+   "bash scripts/test_retype_offsets.sh",
+   "bash scripts/check_hw_abstraction.sh --report"
+  ],
+  "files": [
+   "os/addr.fs",
+   "os/dev.fs",
+   "os/page.fs",
+   "os/rt.fs",
+   "os/rt_boot.fs",
+   "os/rt_str.fs",
+   "scripts/check_hw_abstraction.sh",
+   "scripts/retype_offsets.py",
+   "scripts/test_addr.sh",
+   "scripts/test_dev.sh",
+   "scripts/test_mem.sh",
+   "scripts/test_page_int32.sh",
+   "scripts/test_retype_offsets.sh",
+   "scripts/test_rt_str.sh"
+  ],
+  "own": "f6f211edf2ef7ea14008dcedd147feda",
+  "chain": [
+   "RC.10/1216-070044-919842",
+   "RC.8/1216-065539-559221",
+   "RC.9/1216-065644-651560",
+   "RC.11/1216-071125-1338360",
+   "RC.13/1216-073958-1674702",
+   "RC.14/1216-075737-2170284",
+   "RC.18/1216-080637-2737471",
+   "RB7/1216-101330-1348760",
+   "RB7.5/1216-070709-1276933",
+   "RB7.7/1216-075109-1932900",
+   "RB7.8/1216-075540-2144257",
+   "RB7.9/1216-082915-3369566",
+   "RB7.4/1216-103130-2042982",
+   "RB5/1216-075314-1953809",
+   "RC.15/1216-080441-2694604",
+   "RC.16/1216-080741-2757821",
+   "RC.19/1216-081347-2936002",
+   "RC.20/1216-082137-3202517",
+   "RC.21/1216-082547-3252210"
+  ],
+  "chain_keys": {
+   "RC.10/1216-070044-919842": "d1d36e87110f2ef9de7f8061dff74da38975367f923577bdcce12138f41a605a",
+   "RC.8/1216-065539-559221": "d3946e6d73bff1d2e0645452a2a61f80fc0586910abb6b4df4b2c8d25ab75236",
+   "RC.9/1216-065644-651560": "0972ced1d750e4d27e3423edfb031047ed0546a7cdf64a23143c9e16272c3ce5",
+   "RC.11/1216-071125-1338360": "976f3cea6345452ba08ad178f385f7b77f5c4621ea71239eb8b74273a85a6e69",
+   "RC.13/1216-073958-1674702": "794ad2c0d9a1561ee24000e54efa706b664a43746bd9b11a935233f786a49513",
+   "RC.14/1216-075737-2170284": "eaa6919aa3863fdf671a8426a205071f9198f18ff738b0d5497caa2830164ded",
+   "RC.18/1216-080637-2737471": "45758a7c26620b826d735434c036f13fa914faa22f902be276101ce3e5662a6d",
+   "RB7/1216-101330-1348760": "7e4c9107e90f7d30ebdbf27ed2e70db6d5049019ad2faf4a27ba7f3c67310b61",
+   "RB7.5/1216-070709-1276933": "c07d2b887964f9738e76510ff337ce9133754a0878fb957e6fc8cb4dd84230b9",
+   "RB7.7/1216-075109-1932900": "958ed68efc77c60d231e8ab33fc1b65a4fcd7c024f0a33df30360c185d1a32bc",
+   "RB7.8/1216-075540-2144257": "10e398a740cecd2e36c781306cdf019870b963f250f0ec006f10ae3c6a64ddab",
+   "RB7.9/1216-082915-3369566": "5063fe29ec24f21ca487e5d1fc061faf4d2962b51e1dc4d35f80597171c2076e",
+   "RB7.4/1216-103130-2042982": "a40885da4dd3d9a0429ba4770cda95b6c6ce527d8781e15922d93a034554f4de",
+   "RB5/1216-075314-1953809": "6c31d29aff5657c8369e7eb98edd285b253e8a78dd2de630cf1d3c43df31743c",
+   "RC.15/1216-080441-2694604": "7d39d2698f75b05bdeb58c560ea98da929c3617b056276f546441b850c49e21e",
+   "RC.16/1216-080741-2757821": "38887981cdf19c70e17d96be35306467ca76a431c5b289739af85a92ffe38817",
+   "RC.19/1216-081347-2936002": "2647d75dc7bc3ae435920f17c86af8f866890d2f82dc2e4e3573f7fede8831f0",
+   "RC.20/1216-082137-3202517": "8effa5596a403c875f28754ec4165186f8da4b4b18638c62eacf9c9ad5567dd1",
+   "RC.21/1216-082547-3252210": "7ca7a883b899da58b54ff9127994400218d1cabfe77386c5e32369b2407e098f"
+  },
+  "logs": {
+   "claim:RC.22:6": "/home/dave/Dev/fsc/.cache/wave/waves/selftest-RC.22-1216-103622/selftest/claim_RC.22_6.log",
+   "claim:RC.22:5": "/home/dave/Dev/fsc/.cache/wave/waves/selftest-RC.22-1216-103622/selftest/claim_RC.22_5.log",
+   "claim:RC.22:0": "/home/dave/Dev/fsc/.cache/wave/waves/selftest-RC.22-1216-103622/selftest/claim_RC.22_0.log",
+   "claim:RC.22:2": "/home/dave/Dev/fsc/.cache/wave/waves/selftest-RC.22-1216-103622/selftest/claim_RC.22_2.log",
+   "claim:RC.22:1": "/home/dave/Dev/fsc/.cache/wave/waves/selftest-RC.22-1216-103622/selftest/claim_RC.22_1.log",
+   "claim:RC.22:4": "/home/dave/Dev/fsc/.cache/wave/waves/selftest-RC.22-1216-103622/selftest/claim_RC.22_4.log",
+   "claim:RC.22:3": "/home/dave/Dev/fsc/.cache/wave/waves/selftest-RC.22-1216-103622/selftest/claim_RC.22_3.log"
+  }
+ }
+}

@@ -9,5 +9,5 @@ mapfile -t F < <(grep -v '^\s*#' $T/os/files.txt | sed '/^\s*$/d')
 export TMPDIR=$S/tmp/fsc; mkdir -p $TMPDIR
 FSC=${FSC:-$(cd $R && tools/build/b path fsc | tail -1)}
 cd $T
-"$R/tools/build/b" slot -- "$FSC" --emit-pe $EFI "${F[@]}" 2>&1 | grep -v "func\[" | tail -${TAILN:-15}
+"$R/tools/build/b" slot --pe -- "$FSC" --emit-pe $EFI "${F[@]}" 2>&1 | grep -v "func\[" | tail -${TAILN:-15}
 ls -la $EFI

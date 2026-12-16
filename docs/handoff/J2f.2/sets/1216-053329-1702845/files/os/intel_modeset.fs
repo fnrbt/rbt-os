@@ -1,0 +1,681 @@
+[<AutoOpen>]
+module IntelModeset
+
+// ============================================================================
+// Modeset (track J2): pipes, transcoders, DDI enable for DP / eDP / HDMI,
+// DDB + watermarks, the primary plane, and the disable path, in i915's
+// order (hsw_crtc_enable, tgl_ddi_pre_enable_dp, intel_ddi_enable_hdmi,
+// skl_write_plane_wm, hsw_crtc_disable).  Transcoder = pipe; pipe A is
+// kept for the eDP panel.
+// ============================================================================
+
+let mpSlot : int[] = [| -1; -1; -1; -1 |]
+let mpW : int[] = Array.zeroCreate 4
+let mpH : int[] = Array.zeroCreate 4
+let mpClk : int[] = Array.zeroCreate 4
+let mutable mdZeroPage = 0
+let mdFbGgtt (p: int) = 0x1000000 + p * 0x4000000
+
+let mdActiveMask () =
+    let mutable m = 0
+    let mutable p = 0
+    while p < 4 do
+        if mpSlot.[p] >= 0 then m <- m ||| (1 <<< p)
+        p <- p + 1
+    m
+
+// ----------------------------------------------------------------------------
+// Register addresses (transcoder t = pipe p).
+// ----------------------------------------------------------------------------
+let regTr (off: int) (t: int) = off + t * 0x1000
+let regPipeMisc (p: int) = 0x70030 + p * 0x1000
+let regPipeChicken (p: int) = 0x70038 + p * 0x1000
+let regPipeArbCtl (p: int) = 0x70028 + p * 0x1000
+let regTransClkSel (t: int) = 0x46140 + t * 4
+let regWmLinetime (p: int) = 0x45270 + p * 4
+let regCsc (p: int) (off: int) = 0x49000 + p * 0x100 + off
+let regDipCtl (t: int) = 0x60200 + t * 0x1000
+let regCurBufCfg (p: int) = 0x7017C + p * 0x1000
+let regCurWm (p: int) (l: int) = 0x70140 + p * 0x1000 + l * 4
+
+// ----------------------------------------------------------------------------
+// Mode selection.
+// ----------------------------------------------------------------------------
+let mdModeClk (s: int) (m: int) = mdModeAt s m mfClock
+
+// VIC of a mode (CEA-861 timings, +-0.5% clock) or 0.
+let mdFindVic (s: int) (m: int) =
+    let clk = mdModeClk s m
+    let mutable vic = 0
+    let mutable i = 0
+    while i < mdVicTable.Length do
+        let t = mdVicTable
+        let ht = t.[i + 2] + t.[i + 3] + t.[i + 4] + t.[i + 5]
+        let vt = t.[i + 6] + t.[i + 7] + t.[i + 8] + t.[i + 9]
+        let d = if clk > t.[i + 1] then clk - t.[i + 1] else t.[i + 1] - clk
+        if vic = 0 && t.[i + 2] = mdModeAt s m mfHact && t.[i + 6] = mdModeAt s m mfVact
+           && ht = mdModeAt s m mfHtot && vt = mdModeAt s m mfVtot && d * 200 <= clk then vic <- t.[i]
+        i <- i + 11
+    vic
+
+// Max TMDS clock for an HDMI/DVI sink (HF-VSDB, else HDMI 1.4 340 MHz, DVI
+// single link 165 MHz), capped at the combo PHY's 594 MHz.
+let mdMaxTmds (s: int) =
+    let sink = if mdSinkMaxTmds.[s] > 0 then mdSinkMaxTmds.[s] elif moKind.[s] = 2 then 340000 else 165000
+    gpuMin sink 594000
+
+let mdModeFits (s: int) (m: int) =
+    let clk = mdModeClk s m
+    if clk > 594000 || mdModeAt s m mfHact > 5120 || mdModeAt s m mfVact > 4096 then 0
+    elif moIsDp s = 1 then mdPickLink s clk (mdSinkMaxRate s) (gpuMin 4 moMaxLanes.[s])
+    elif clk > mdMaxTmds s then 0
+    elif mdPhyType s = phySnps then snpsHasState 1 clk
+    else 1
+
+// Preferred mode if it fits, else the largest (area, then clock) that does.
+let mdModeBetter (s: int) (a: int) (b: int) =
+    if b < 0 then 1
+    else
+    let pa = (mdModeAt s a mfHact) * (mdModeAt s a mfVact)
+    let pb = (mdModeAt s b mfHact) * (mdModeAt s b mfVact)
+    if pa > pb then 1
+    elif pa = pb && mdModeClk s a > mdModeClk s b then 1
+    else 0
+
+let mdPickLargest (s: int) =
+    let mutable best = -1
+    let mutable i = 0
+    while i < mdModeCount.[s] do
+        if mdModeFits s i = 1 && mdModeBetter s i best = 1 then best <- i
+        i <- i + 1
+    best
+
+let mdPickMode (s: int) =
+    let pref = mdPreferred s
+    let best = if pref >= 0 && mdModeFits s pref = 1 then pref else mdPickLargest s
+    if best >= 0 then
+        let _ = mdModeFits s best    // leaves moRate/moLanes for DP
+        ()
+    best
+
+// ----------------------------------------------------------------------------
+// DDB (skl_crtc_allocate_ddb) and watermarks.
+// ----------------------------------------------------------------------------
+// TGL dbuf slice map (tgl_allowed_dbufs): per active-pipe mask, slices of
+// pipe p in nibble p.  ADL-P (adlp_allowed_dbufs, MBUS not joined): A and D
+// on S1|S2, B and C on S3|S4.
+let mdTglSlices : int[] =
+    [| 0; 0x3; 0x30; 0x12; 0x300; 0x201; 0x210; 0x211
+       0x3000; 0x2001; 0x2010; 0x2011; 0x2100; 0x2201; 0x2210; 0x2211 |]
+
+// DG2 (dg2_allowed_dbufs): A/B share S1|S2 (one each when both run), C/D
+// share S3|S4.
+let mdDg2Slices : int[] =
+    [| 0; 0x3; 0x30; 0x21; 0xC00; 0xC03; 0xC30; 0xC21
+       0xC000; 0xC003; 0xC030; 0xC021; 0x8400; 0x8403; 0x8430; 0x8421 |]
+
+let mdSliceTable () = if mdHas featDbufDg2 = 1 then mdDg2Slices else mdTglSlices
+
+let mdPipeSlices (p: int) (mask: int) =
+    if mdHas featDdbFixedSlices = 1 then (if p = 0 || p = 3 then 3 else 0xC)
+    else ((mdSliceTable ()).[mask &&& 0xF] >>> (4 * p)) &&& 0xF
+
+let mdLowBit (m: int) =
+    let mutable i = 0
+    while i < 4 && (m >>> i) &&& 1 = 0 do
+        i <- i + 1
+    i
+
+let mdHighBit (m: int) =
+    let mutable i = 3
+    while i > 0 && (m >>> i) &&& 1 = 0 do
+        i <- i - 1
+    i
+
+let mdDdbStart : int[] = Array.zeroCreate 4
+let mdDdbEnd : int[] = Array.zeroCreate 4
+
+// Slice range minus the MBUS offset, split among the pipes sharing the
+// slices in proportion to their widths.
+let mdDdbCalc (p: int) (mask: int) =
+    let sl = mdPipeSlices p mask
+    let rs = (mdLowBit sl) * 1024
+    let re = ((mdHighBit sl) + 1) * 1024
+    let mbus = if mdHas featDdbFixedSlices = 1 && (sl &&& 3) = 0 then 2048 else 0
+    // mbus_ddb_offset: a range in S3/S4 counts from the start of S3 (DG2 too).
+    let mbus = if mbus = 0 && mdHas featDbufDg2 = 1 && sl <> 0 && (sl &&& 3) = 0 then 2048 else mbus
+    let mutable wt = 0
+    let mutable ws = 0
+    let mutable q = 0
+    while q < 4 do
+        if (mask >>> q) &&& 1 = 1 && mdPipeSlices q mask = sl then
+            wt <- wt + mpW.[q]
+            if q < p then ws <- ws + mpW.[q]
+        q <- q + 1
+    let size = re - rs
+    mdDdbStart.[p] <- rs - mbus + size * ws / gpuMax 1 wt
+    mdDdbEnd.[p] <- rs - mbus + size * (ws + mpW.[p]) / gpuMax 1 wt
+
+let mdSlicesNeeded (mask: int) =
+    let mutable m = 1
+    let mutable p = 0
+    while p < 4 do
+        if (mask >>> p) &&& 1 = 1 then m <- m ||| mdPipeSlices p mask
+        p <- p + 1
+    m
+
+// Linear XRGB8888: blocks per line = ceil(width * 4 / 512); level 0 = one
+// line + 1 block (no memory latency on this part), transition +14 blocks.
+let mdWmBlocks (w: int) = (w * 4 + 511) / 512 + 1
+
+let mdPlaneWm (p: int) =
+    let b = mdWmBlocks mpW.[p]
+    let v = (1 <<< 14) ||| b
+    intelWr (regPlaneWm p 0 0) ((1 <<< 31) ||| v)
+    let mutable l = 1
+    while l < 6 do
+        intelWr (regPlaneWm p 0 l) v
+        l <- l + 1
+    intelWr (regPlaneWmTrans p 0) ((1 <<< 31) ||| (b + 14))
+    let sv = if mdHas featSagvWmZero = 1 then 0 else v
+    intelWr (regPlaneWmSagv p 0) sv
+    intelWr (regPlaneWmSagv p 0 + 4) sv
+
+let mdBufCfg (s: int) (e: int) = s ||| ((e - 1) <<< 16)
+
+let mdWriteDdb (p: int) =
+    let e = mdDdbEnd.[p]
+    intelWr (regPlaneBufCfg p 0) (mdBufCfg mdDdbStart.[p] (e - 8))
+    intelWr (regCurBufCfg p) (mdBufCfg (e - 8) e)
+
+let mdWaitVblank (p: int) =
+    let f0 = intelRd (regPipeFrmCount p)
+    let _ = mdWait (regPipeFrmCount p) (-1) (f0 + 1) 100000
+    ()
+
+// Re-split the DDB for the pipes in `mask`.  Running pipes whose share
+// changes are re-armed (PLANE_SURF rewrite) and waited for one vblank
+// before a new pipe uses the freed blocks.
+let mdDdbUpdate (mask: int) (newPipe: int) =
+    mdDbufSet (mdSlicesNeeded mask)
+    let mutable p = 0
+    while p < 4 do
+        if (mask >>> p) &&& 1 = 1 then
+            let os = mdDdbStart.[p]
+            let oe = mdDdbEnd.[p]
+            mdDdbCalc p mask
+            if p <> newPipe && (os <> mdDdbStart.[p] || oe <> mdDdbEnd.[p]) then
+                mdWriteDdb p
+                intelWr (regPlaneSurf p 0) (intelRd (regPlaneSurf p 0))
+                mdWaitVblank p
+        p <- p + 1
+
+// ----------------------------------------------------------------------------
+// Primary plane: linear XRGB8888, a black surface (every GGTT page of the
+// surface maps one zeroed page) until gpu_intel.fs takes the pipe over.
+// ----------------------------------------------------------------------------
+let mpGgtt : int[] = Array.zeroCreate 4
+let mpGgttPages : int[] = Array.zeroCreate 4
+let mpGgttOwn : int[] = Array.zeroCreate 4
+
+let mdMapBlack (p: int) =
+    if mdZeroPage = 0 then
+        mdZeroPage <- pageAlloc ()
+        memzero mdZeroPage 4096
+    let pages = (mpW.[p] * 4 * mpH.[p] + 4095) / 4096
+    // Before gpu_intel.fs owns the GGTT: fixed per-pipe ranges.  After its
+    // takeover (hotplug): carve from its allocator, so its buffers stay
+    // intact; a pipe keeps its range while it is large enough.
+    if intelGgttNext > 0 then
+        if mpGgttOwn.[p] = 0 || mpGgttPages.[p] < pages then
+            mpGgtt.[p] <- intelGgttNext
+            mpGgttPages.[p] <- pages
+            mpGgttOwn.[p] <- 1
+            intelGgttNext <- intelGgttNext + intelAlignUp (pages * 4096) 0x100000
+    else
+        mpGgtt.[p] <- mdFbGgtt p
+        mpGgttOwn.[p] <- 0
+    let g = mpGgtt.[p]
+    // dGfx scans out of LMEM only: one zeroed LMEM page (LM bit) instead.
+    let pte = if intelIsDgfx = 1 then intelLmemBlack () ||| ggttPteLm ||| 1 else mdZeroPage ||| 1
+    let mutable i = 0
+    while i < pages do
+        mmioWr64 intelMmio (ggttPteAddr (g + i * 4096)) (int64 pte)
+        i <- i + 1
+    intelGgttFlush ()
+
+let mdPlaneOn (p: int) =
+    let w = mpW.[p]
+    let h = mpH.[p]
+    mdMapBlack p
+    intelWr (regPlaneStride p 0) ((w * 4 + 63) / 64)
+    intelWr (regPlanePos p 0) 0
+    intelWr (regPlaneSize p 0) (((h - 1) <<< 16) ||| (w - 1))
+    intelWr (regPlaneOffset p 0) 0
+    intelWr (regPlaneColorCtl p 0) (1 <<< 13)          // plane gamma disable
+    mdPlaneWm p
+    mdWriteDdb p
+    let ctl = (1 <<< 31) ||| (planeFmtXrgb8888 <<< 24) ||| (if mdHas featPlaneCtlB28 = 1 then 1 <<< 28 else 0)
+    intelWr (regPlaneCtl p 0) ctl
+    intelWr (regPlaneSurf p 0) mpGgtt.[p]
+    // let the flip latch (next vblank) before anyone rewrites PLANE_SURF
+    let _ = mdWait (regPlaneSurfLive p 0) (~~~0xFFF) mpGgtt.[p] 200000
+    ()
+
+let mdPlaneOff (p: int) =
+    intelWr (regPlaneCtl p 0) 0
+    intelWr (regPlaneSurf p 0) 0
+    mdWaitVblank p
+    intelWr (regPlaneBufCfg p 0) 0
+    intelWr (regCurBufCfg p) 0
+    let mutable l = 0
+    while l < 6 do
+        intelWr (regPlaneWm p 0 l) 0
+        l <- l + 1
+    intelWr (regPlaneWmTrans p 0) 0
+
+// ----------------------------------------------------------------------------
+// Pipe / transcoder.
+// ----------------------------------------------------------------------------
+let mdTimings (s: int) (p: int) (m: int) =
+    let ha = mdModeAt s m mfHact
+    let ht = mdModeAt s m mfHtot
+    let va = mdModeAt s m mfVact
+    let vt = mdModeAt s m mfVtot
+    if mdHas featSetCtxLatency = 1 then intelWr (regTr 0x6007C p) 0          // TRANS_SET_CONTEXT_LATENCY
+    intelWr (regTr 0x60028 p) 0                               // VSYNCSHIFT
+    intelWr (regTr 0x60000 p) (((ht - 1) <<< 16) ||| (ha - 1))
+    intelWr (regTr 0x60004 p) (((ht - 1) <<< 16) ||| (ha - 1))
+    intelWr (regTr 0x60008 p) (((mdModeAt s m mfHse - 1) <<< 16) ||| (mdModeAt s m mfHss - 1))
+    intelWr (regTr 0x6000C p) (((vt - 1) <<< 16) ||| (va - 1))
+    intelWr (regTr 0x60010 p) (((vt - 1) <<< 16) ||| (if mdHas featVblankStartZero = 1 then 0 else va - 1))
+    intelWr (regTr 0x60014 p) (((mdModeAt s m mfVse - 1) <<< 16) ||| (mdModeAt s m mfVss - 1))
+    intelWr (regTr 0x6002C p) 0                               // TRANS_MULT
+
+// Output CSC for limited-range RGB: 219/255 gain (0x0DB0 in 1.3.12 form
+// = 0.8555), +16 post offset (0x100 in 0.12), as i915 ilk_csc_limited_range.
+let mdCscLimited (p: int) =
+    intelWr (regCsc p 0x68) 0
+    intelWr (regCsc p 0x6C) 0
+    intelWr (regCsc p 0x70) 0
+    intelWr (regCsc p 0x50) (0x0DB0 <<< 16)
+    intelWr (regCsc p 0x54) 0
+    intelWr (regCsc p 0x58) 0x0DB0
+    intelWr (regCsc p 0x5C) 0
+    intelWr (regCsc p 0x60) 0
+    intelWr (regCsc p 0x64) (0x0DB0 <<< 16)
+    intelWr (regCsc p 0x74) 0x100
+    intelWr (regCsc p 0x78) 0x100
+    intelWr (regCsc p 0x7C) 0x100
+    intelWr (regCsc p 0x28) (1 <<< 30)                     // output CSC enable
+
+let mdPipeSetup (s: int) (p: int) (m: int) =
+    intelWr (regPipeSrc p) (((mpW.[p] - 1) <<< 16) ||| (mpH.[p] - 1))
+    intelWr (regPipeMisc p) 0x00800100                       // HDR precision, rounding trunc, 8 bpc
+    mdTimings s p m
+    if moLimited.[s] = 1 then mdCscLimited p else intelWr (regCsc p 0x28) 0
+    let lt = (mdModeAt s m mfHtot * 8000 + mpClk.[p] - 1) / mpClk.[p]
+    intelWr (regWmLinetime p) (gpuMin 0x1FF lt)
+    intelWr (regPipeChicken p) (mdI ()).PipeChicken
+
+let mdSyncBits (s: int) (m: int) =
+    let f = mdModeAt s m mfFlags
+    ((f &&& 1) <<< 16) ||| (((f >>> 1) &&& 1) <<< 17)
+
+// TRANS_DDI_FUNC_CTL: port select (port+1) << 27, mode 24:26 (HDMI 0,
+// DVI 1, DP SST 2), sync polarity, DP lane count, HDMI scrambling bits.
+let mdFuncCtl (s: int) (m: int) =
+    let bse = ((moPort s + 1) <<< 27) ||| (mdSyncBits s m)
+    if moIsDp s = 1 then bse ||| (2 <<< 24) ||| ((moLanes.[s] - 1) <<< 1)
+    elif moKind.[s] = 3 then bse ||| (1 <<< 24)
+    elif moScramble.[s] = 1 then bse ||| (1 <<< 4) ||| 1
+    else bse
+
+let mdTransOn (s: int) (p: int) (m: int) =
+    intelWr (regTr 0x60404 p) 0                               // FUNC_CTL2
+    intelWr (regTr 0x60400 p) ((1 <<< 31) ||| (mdFuncCtl s m))
+    if mdHas featPipeArbCtl = 1 then intelWr (regPipeArbCtl p) (1 <<< 13)
+    intelWr (regTransConf p) (1 <<< 31)
+    let _ = mdWait (regTransConf p) (1 <<< 30) (1 <<< 30) 100000
+    ()
+
+// DP M/N (intel_link_compute_m_n): data = pixel * 24 bpp : link * lanes * 8
+// with N = 0x8000000 reduced to 24 bits; link = pixel : link with N 0x80000.
+let mutable mdMnM = 0
+let mutable mdMnN = 0
+let mdReduceMn (m: int) (n: int) =
+    mdMnM <- m
+    mdMnN <- n
+    while mdMnM > 0xFFFFFF || mdMnN > 0xFFFFFF do
+        mdMnM <- mdMnM >>> 1
+        mdMnN <- mdMnN >>> 1
+
+let mdDpMn (s: int) (p: int) =
+    let clk = mpClk.[p]
+    let dataN = 0x8000000
+    let dataM = (clk * 24 * dataN) / (moRate.[s] * moLanes.[s] * 8)
+    mdReduceMn dataM dataN
+    let dm = mdMnM
+    let dn = mdMnN
+    let linkN = 0x80000
+    let linkM = (clk * linkN) / moRate.[s]
+    intelWr (regTr 0x60030 p) ((63 <<< 25) ||| dm)
+    intelWr (regTr 0x60034 p) dn
+    intelWr (regTr 0x60040 p) linkM
+    intelWr (regTr 0x60044 p) linkN
+    // MSA MISC: synchronous clock, 8 bpc, CEA limited range flag
+    intelWr (regTr 0x60410 p) (0x21 ||| (if moLimited.[s] = 1 then 8 else 0))
+
+// ----------------------------------------------------------------------------
+// Clocks for a slot: PLL, DPCLKA mux, DDI IO well, TRANS_CLK_SEL.
+// ----------------------------------------------------------------------------
+// TRANS_CLK_SEL value of the slot's port (device info).
+let mdTransClkVal (s: int) = (mdPt s).TransClk <<< 28
+
+// --- Dekel (Type-C) PHY module ---
+let mdClocksOnTc (s: int) (p: int) =
+    let tc = moTc s
+    let l = tcClocksOn tc (moIsDp s) moRate.[s] (if moIsDp s = 1 then moLanes.[s] else 4)
+    moPll.[s] <- 10 + tc
+    let _ = mdWellOn regPwrDdi (moPort s)
+    tcDpMode tc (if moIsDp s = 1 then moLanes.[s] else 4)
+    intelWr (regTransClkSel p) (mdTransClkVal s)
+    l
+
+let mdClocksOffTc (s: int) = tcClocksOff (moTc s)
+let mdBufBitsTc (s: int) = tcBufBits (moTc s) (moIsDp s) moRate.[s]
+let mdPreBufWaTc (s: int) = tcSoftResetWa (moTc s)
+
+// --- Combo PHY module ---
+let mdClocksOnComboPhy (s: int) (p: int) =
+    let ok = if moIsDp s = 1 then mdCalcDpPll moRate.[s] else mdCalcWrpll moRate.[s]
+    let pll = if ok = 1 then mdPllAlloc s else -1
+    moPll.[s] <- pll
+    if pll < 0 then 0
+    else
+    let locked = mdPllOn pll
+    mdDdiClockOn (moPhy s) pll
+    let _ = mdWellOn regPwrDdi (moPort s)
+    intelWr (regTransClkSel p) (mdTransClkVal s)
+    locked
+
+let mdClocksOffComboPhy (s: int) =
+    mdDdiClockOff (moPhy s)
+    mdPllRelease s moPll.[s]
+
+// --- SNPS PHY module (DG2): the port's own MPLLB, no DPCLKA mux ---
+let mdClocksOnSnps (s: int) (p: int) =
+    let phy = moPhy s
+    let locked = snpsPllOn phy (if moIsDp s = 1 then 0 else 1) moRate.[s]
+    moPll.[s] <- 20 + phy
+    let _ = mdWellOn regPwrDdi (moPort s)
+    intelWr (regTransClkSel p) (mdTransClkVal s)
+    locked
+
+let mdClocksOffSnps (s: int) = snpsPllOff (moPhy s)
+
+// Non-Type-C ports: combo PHY + shared DPLL, or SNPS PHY + its MPLLB.
+let mdClocksOnCombo (s: int) (p: int) =
+    if mdPhyType s = phySnps then mdClocksOnSnps s p else mdClocksOnComboPhy s p
+let mdClocksOffCombo (s: int) =
+    if mdPhyType s = phySnps then mdClocksOffSnps s else mdClocksOffComboPhy s
+
+// --- generic ---
+// PHY dispatch (one match per operation; new PHY = new case + module).
+let mdClocksOn (s: int) (p: int) = if mdPhyType s = phyDkl then mdClocksOnTc s p else mdClocksOnCombo s p
+let mdPhyBufBits (s: int) = if mdPhyType s = phyDkl then mdBufBitsTc s else 0
+let mdPhyPreBufWa (s: int) = if mdPhyType s = phyDkl then mdPreBufWaTc s
+
+let mdClocksOff (s: int) (p: int) =
+    intelWr (regTransClkSel p) 0
+    let _ = mdWellOff regPwrDdi (moPort s)
+    if mdPhyType s = phyDkl then mdClocksOffTc s else mdClocksOffCombo s
+    moPll.[s] <- -1
+
+// CDCLK for all pipes: >= pixel rate / 2 (two pixels per clock), and
+// voltage level 2 above a 594 MHz port clock (intel_ddi_min_voltage_level).
+let mdNeedCdclk (extraClk: int) =
+    let mutable mx = extraClk
+    let mutable p = 0
+    while p < 4 do
+        if mpSlot.[p] >= 0 then mx <- gpuMax mx mpClk.[p]
+        p <- p + 1
+    mdCalcCdclk ((mx + 1) / 2)
+
+let mdEnsureCdclk (clk: int) (portClk: int) =
+    let want = gpuMax mdCdclk (mdNeedCdclk clk)
+    let volt = if portClk > 594000 then 2 else 0
+    if want <> mdCdclk || volt > mdVoltLevel then mdSetCdclk want volt
+
+// ----------------------------------------------------------------------------
+// DP / eDP enable (tgl_ddi_pre_enable_dp + hsw_crtc_enable).
+// ----------------------------------------------------------------------------
+let mdDdiBufOn (s: int) =
+    let port = moPort s
+    let v = if moIsDp s = 1 then (1 <<< 31) ||| ((moLanes.[s] - 1) <<< 1) else (1 <<< 31)
+    let tcb = mdPhyBufBits s
+    intelWr (mdRegDdiBuf port) (v ||| tcb)
+    let _ = mdWait (mdRegDdiBuf port) (1 <<< 7) 0 600
+    ()
+
+let mdDdiBufOff (s: int) =
+    let port = moPort s
+    mdRmw (mdRegDdiBuf port) (1 <<< 31) 0
+    let _ = mdWait (mdRegDdiBuf port) (1 <<< 7) (1 <<< 7) 600
+    ()
+
+let mdDpLinkUp (s: int) (p: int) (m: int) =
+    intelWr (regTr 0x60400 p) (mdFuncCtl s m)
+    mdApplyLevels s
+    mdPowerUpLanes s moLanes.[s]
+    mdTpCtl p 0
+    mdPhyPreBufWa s
+    mdDdiBufOn s
+    mdTrainOnce s
+
+let mdDpLinkDown (s: int) (p: int) =
+    intelWr (mdRegTpCtl p) 0
+    mdDdiBufOff s
+    intelWr (regTr 0x60400 p) 0
+
+// Next lower configuration that still carries the mode (lower rate first,
+// then fewer lanes), as intel_dp_get_link_train_fallback_values.
+let mdDpFallback (s: int) =
+    let clk = mdModeClk s moMode.[s]
+    let cur = moRate.[s]
+    let mutable r = 0
+    let mutable i = 0
+    while i < mdRates.Length do
+        if mdRates.[i] < cur && mdRateOk mdRates.[i] = 1 && mdFits clk mdRates.[i] moLanes.[s] = 1 then r <- mdRates.[i]
+        i <- i + 1
+    if r > 0 then
+        moRate.[s] <- r
+        1
+    elif moLanes.[s] < 4 && moLanes.[s] < moMaxLanes.[s] then 0
+    else 0
+
+let mdEnableDp (s: int) (p: int) (m: int) =
+    let mutable ok = 0
+    let mutable tries = 0
+    let mutable more = 1
+    while ok = 0 && more = 1 && tries < 4 do
+        let c = mdClocksOn s p
+        if c = 0 then putS "[MODESET] DPLL failed\n"
+        ok <- mdDpLinkUp s p m
+        if ok = 0 then
+            moTrainFails.[s] <- moTrainFails.[s] + 1
+            mdDpLinkDown s p
+            mdClocksOff s p
+            more <- mdDpFallback s
+        tries <- tries + 1
+    ok
+
+// ----------------------------------------------------------------------------
+// HDMI: infoframes (GCP + AVI), SCDC above 340 MHz.
+// ----------------------------------------------------------------------------
+let mdAviByte : int[] = Array.zeroCreate 20
+
+let mdAviBuild (s: int) =
+    let vic = moVic.[s]
+    let aspect = if vic = 1 then 1 elif vic > 1 then 2 else 0
+    let mutable i = 0
+    while i < 20 do
+        mdAviByte.[i] <- 0
+        i <- i + 1
+    mdAviByte.[0] <- 0x82
+    mdAviByte.[1] <- 2
+    mdAviByte.[2] <- 13
+    mdAviByte.[5] <- 0x12                           // A0, underscan
+    mdAviByte.[6] <- (aspect <<< 4) ||| 8           // picture aspect, AFD same
+    mdAviByte.[7] <- if moLimited.[s] = 1 then 0x04 else 0x08
+    mdAviByte.[8] <- vic
+    let mutable sum = 0
+    i <- 0
+    while i < 20 do
+        sum <- sum + mdAviByte.[i]
+        i <- i + 1
+    mdAviByte.[4] <- (256 - (sum &&& 0xFF)) &&& 0xFF
+
+let mdWriteAvi (t: int) =
+    let mutable w = 0
+    while w < 8 do
+        let b = w * 4
+        let v = mdAviByte.[b] ||| (mdAviByte.[b + 1] <<< 8) ||| (mdAviByte.[b + 2] <<< 16) ||| (mdAviByte.[b + 3] <<< 24)
+        intelWr (0x60220 + t * 0x1000 + w * 4) (if b < 20 then v else 0)
+        w <- w + 1
+
+let mdInfoframes (s: int) (p: int) =
+    if moKind.[s] = 2 then
+        intelWr (0x60210 + p * 0x1000) 0             // GCP data
+        intelWr (regDipCtl p) (1 <<< 16)              // GCP
+        mdAviBuild s
+        mdWriteAvi p
+        intelWr (regDipCtl p) ((1 <<< 16) ||| (1 <<< 12))
+    else intelWr (regDipCtl p) 0
+
+// SCDC TMDS_Config (0x20): scrambling enable + 1/40 bit clock ratio.
+let mdScdcWrite (pin: int) (off: int) (v: int) =
+    intelWr regGmbus0 pin
+    intelWr regGmbus3 (off ||| (v <<< 8))
+    intelWr regGmbus1 (gmSwRdy ||| gmCycleWait ||| (2 <<< 16) ||| (0x54 <<< 1))
+    let r = mdGmbusWaitRdy ()
+    let _ = mdWait regGmbus2 (gmHwWaitPhase ||| gmSatoer) gmHwWaitPhase 10000
+    if r = 1 then mdGmbusStop () else mdGmbusClear ()
+    r
+
+let mdEnableHdmi (s: int) (p: int) (m: int) =
+    let c = mdClocksOn s p
+    if c = 0 then putS "[MODESET] DPLL failed\n"
+    mdInfoframes s p
+    mdPipeSetup s p m
+    mdTransOn s p m
+    mdSetLevels s 1 0 moRate.[s] 4 mdHdmiDefaultLevel
+    mdPowerUpLanes s 4
+    if moScramble.[s] = 1 then
+        let r = mdScdcWrite (moPin s) 0x20 3
+        if r <> 1 then putS "[MODESET] SCDC write NAK\n"
+    mdDdiBufOn s
+    c
+
+// ----------------------------------------------------------------------------
+// eDP panel: VDD for AUX, then panel power and backlight (gpu_intel.fs).
+// ----------------------------------------------------------------------------
+let mdVddOn () =
+    if vbtHavePps = 1 then
+        intelWr (regPpOnDelays 0) ((vbtT1T3 <<< 16) ||| vbtT8)
+        intelWr (regPpOffDelays 0) ((vbtT10 <<< 16) ||| vbtT9)
+    if (intelRd (regPpControl 0)) &&& 8 = 0 then
+        mdRmw (regPpControl 0) 0 8
+        if (intelRd (regPpStatus 0)) &&& (1 <<< 31) = 0 then delayUs (gpuMax 1000 (vbtT1T3 * 100))
+
+let mdVddOff () = mdRmw (regPpControl 0) 8 0
+
+let mdEdpPanelOn () =
+    let _ = intelPanelPowerOn ()
+    ()
+
+let mdEdpBacklight () =
+    intelBlc <- if vbtBlcType = 2 || vbtBlcType < 0 then vbtBlcController else -1
+    mdRmw (regPpControl 0) 0 4                         // EDP_BLC_ENABLE
+    if intelBlc >= 0 then intelBacklightOn ()
+
+// ----------------------------------------------------------------------------
+// Enable / disable an output on a pipe.
+// ----------------------------------------------------------------------------
+let mdLogEnable (s: int) (p: int) (m: int) (ok: int) =
+    putS "[MODESET] "
+    mdPutSlot s
+    putS " -> pipe "
+    putc (65 + p)
+    putc 32
+    mdLogMode s m
+    if moIsDp s = 1 then
+        putS " DP "
+        putd moRate.[s]
+        putS "kHz x"
+        putd moLanes.[s]
+    else
+        putS (if moKind.[s] = 2 then " HDMI" else " DVI")
+        if moScramble.[s] = 1 then putS " scrambled" else putS ""
+    if moLimited.[s] = 1 then putS " limited-range" else putS ""
+    putS " DPLL"
+    putd moPll.[s]
+    if ok = 1 then putS " ON\n" else putS " FAILED\n"
+
+let mdEnableOn (s: int) (p: int) (m: int) =
+    mpSlot.[p] <- s
+    mpW.[p] <- mdModeAt s m mfHact
+    mpH.[p] <- mdModeAt s m mfVact
+    mpClk.[p] <- mdModeClk s m
+    moPipe.[s] <- p
+    moMode.[s] <- m
+    moVic.[s] <- mdFindVic s m
+    moLimited.[s] <- if moKind.[s] <> 3 && moKind.[s] <> 4 && moVic.[s] > 1 then 1 else 0
+    if moIsDp s = 0 then moRate.[s] <- mdModeClk s m
+    moScramble.[s] <- if moIsDp s = 0 && moRate.[s] > 340000 then 1 else 0
+    let pw = mdPipeWellOn p
+    if pw = 0 then putS "[MODESET] pipe power well TIMEOUT\n"
+    mdEnsureCdclk mpClk.[p] moRate.[s]
+    mdDdbUpdate (mdActiveMask ()) p
+
+let mdEnableDpAll (s: int) (p: int) (m: int) =
+    if moKind.[s] = 4 then mdEdpPanelOn ()
+    let ok = mdEnableDp s p m
+    if ok = 1 then
+        mdPipeSetup s p m
+        mdDpMn s p
+        mdTransOn s p m
+    ok
+
+let mdEnable (s: int) (p: int) (m: int) =
+    mdEnableOn s p m
+    let ok = if moIsDp s = 1 then mdEnableDpAll s p m else mdEnableHdmi s p m
+    if ok = 1 then
+        mdPlaneOn p
+        if moKind.[s] = 4 then mdEdpBacklight ()
+    mdLogEnable s p m ok
+    if ok = 0 then
+        mpSlot.[p] <- -1
+        moPipe.[s] <- -1
+    ok
+
+// hsw_crtc_disable + post-disable, reverse of the enable.
+let mdDisable (s: int) =
+    let p = moPipe.[s]
+    if p >= 0 then
+        if moKind.[s] = 4 && intelBlc >= 0 then intelPanelPowerOff ()
+        mdPlaneOff p
+        intelWr (regTransConf p) 0
+        let _ = mdWait (regTransConf p) (1 <<< 30) 0 100000
+        intelWr (regTr 0x60400 p) 0
+        intelWr (regDipCtl p) 0
+        if moIsDp s = 1 then intelWr (mdRegTpCtl p) 0
+        mdDdiBufOff s
+        mdClocksOff s p
+        mpSlot.[p] <- -1
+        moPipe.[s] <- -1
+        putS "[MODESET] "
+        mdPutSlot s
+        putS " disabled (pipe "
+        putc (65 + p)
+        putS ")\n"

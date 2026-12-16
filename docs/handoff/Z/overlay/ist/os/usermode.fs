@@ -1,0 +1,1593 @@
+[<AutoOpen>]
+module Usermode
+
+// ============================================================================
+// Ring-3 (user mode) plumbing — experimental
+// ----------------------------------------------------------------------------
+// Replaces UEFI's GDT with our own that has both kernel and user segments
+// plus a TSS, sets up SYSCALL/SYSRET MSRs, and runs a hand-written ring-3
+// blob that issues SYSCALLs.
+//
+// GDT layout (chosen so SYSCALL/SYSRET selectors line up):
+//   0x00  null
+//   0x08  kernel CS  (64-bit code, DPL=0)
+//   0x10  kernel SS  (data,        DPL=0)
+//   0x18  user   SS  (data,        DPL=3)
+//   0x20  user   CS  (64-bit code, DPL=3)
+//   0x28  TSS (16 bytes — fills slots 5 and 6)
+//
+// STAR MSR:
+//   bits[47:32] = 0x08  → SYSCALL CS=0x08, SS=0x10
+//   bits[63:48] = 0x10  → SYSRET CS=0x20|3=0x23, SS=0x18|3=0x1B
+// ============================================================================
+
+// Local MSR numbers — kept independent so usermode.fs can be compiled before vmx.fs.
+let IA32_EFER_UM       = 0xC0000080
+let IA32_STAR          = 0xC0000081
+let IA32_LSTAR         = 0xC0000082
+let IA32_FMASK         = 0xC0000084
+let IA32_KERNEL_GS_BASE = 0xC0000102
+
+let EFER_SCE_BIT = 1   // bit 0: System Call Extensions
+
+// Allocated at init
+let mutable umCtrlPage      = 0   // control + GDT + TSS + stubs + slots
+let mutable umKernelStack   = 0   // kernel stack for SYSCALL/ISR (lowest usable byte)
+let mutable umKStackGuard   = 0   // canary page directly below umKernelStack
+let mutable umUserCodePage  = 0   // user-mapped page holding ring-3 code
+let mutable umUserStackPage = 0   // user-mapped page for ring-3 stack
+
+// Offsets within umCtrlPage
+let umOff_Gdt          = 0      // 64 bytes
+let umOff_Tss          = 128    // 104 bytes
+let umOff_Gdtr         = 256    // 10 bytes (limit:2 + base:8)
+let umOff_SyscallSavedRsp = 272 // 8 bytes: user RSP stashed by syscall stub
+let umOff_KernelRsp    = 280    // 8 bytes: kernel RSP to use in syscall handler
+let umOff_UserRip      = 288    // 8 bytes
+let umOff_UserRsp      = 296    // 8 bytes
+let umOff_SyscallCount = 304    // 8 bytes: counts handled syscalls
+let umOff_LastSyscall  = 312    // 8 bytes: last RAX seen
+let umOff_LastArg      = 320    // 8 bytes: last RDI seen
+let umOff_KernelCr3    = 328    // 8 bytes: kernel's original CR3 (for return path)
+let umOff_DrainBase    = 336    // 8 bytes: base addr the drain syscall (rdi=0xFF) reads from
+
+// State captured by SYSCALL stub before calling F# dispatch.
+// Args: SyscallArg0/Arg1 reuse LastSyscall/LastArg (=312/320, written by stub).
+// Return: dispatcher writes here; stub puts it in RAX.
+// SavedUserRsp reuses umOff_SyscallSavedRsp (=272).
+let umOff_KernelR14    = 344    // kernel R14 (ctx ptr) — set at init
+let umOff_KernelR12    = 352    // kernel R12 (alloc ptr cache) — set at init
+let umOff_SyscallReturn   = 360
+let umOff_DispatchClosure = 368  // closure ptr for the F# dispatcher
+let umOff_SavedUserRcx    = 376  // user RIP (hardware put it in RCX on SYSCALL)
+let umOff_SavedUserR11    = 384  // user RFLAGS (hardware put it in R11 on SYSCALL)
+let umOff_SavedUserRsi    = 392
+let umOff_SavedUserRdi    = 400
+let umOff_SavedUserR8     = 408
+let umOff_SavedUserR9     = 416
+let umOff_SavedUserR14    = 424
+let umOff_SavedUserR12    = 432
+let umOff_SavedUserRbx    = 440
+let umOff_SavedUserRbp    = 448
+let umOff_SavedUserR13    = 456
+let umOff_SavedUserR15    = 464
+let umOff_TimerClosure    = 472  // closure ptr for the timer-preempt F# entry
+let umOff_PreemptCount    = 480  // counts timer preemptions of the isolated proc
+
+// Raw-bytes regions. SyscallStub grew past 256B once it saves the full
+// register set, so the layout is re-packed tighter.
+let umOff_SyscallStub  = 512    // raw bytes (~290B, slot 320B)
+let umOff_ReloadStub   = 832    // raw bytes
+let umOff_IretStub     = 896    // raw bytes
+let umOff_PfStub       = 960    // raw bytes — #PF handler
+// Timer ISR lives at 2560 (past the fake closures): the full-save version
+// is ~330 bytes and no longer fits in the old 1024..1279 slot.
+let umOff_TimerStub    = 2560   // raw bytes — ring-3-aware LAPIC timer ISR
+
+// Isolated-proc full register save area + scheduler save areas. The trampoline
+// (umOff_TrampStub) restores from Ring3State and IRETQs; yield/timer save into
+// Ring3State and processSwitch back to the dispatcher.
+let umOff_Ring3State    = 1280   // 168-byte register state (see r3* offsets below)
+let umOff_Ring3ProcSave = 1448   // 24 bytes: processSwitch load-area, constant → trampoline stack
+let umOff_DispatchSave  = 1472   // 24 bytes: processSwitch save-area for the dispatcher
+let umOff_DummySave     = 1496   // 24 bytes: throwaway save-area for the one-way switch back
+let umOff_TrampStub     = 1536   // raw bytes: ring-3 dispatch trampoline (~220B)
+
+let umOff_ReloadCl     = 2048   // fake closure (16 bytes)
+let umOff_IretCl       = 2080   // fake closure (16 bytes)
+
+// Field offsets within the Ring3State region.
+let r3RAX = 0
+let r3RBX = 8
+let r3RCX = 16
+let r3RDX = 24
+let r3RSI = 32
+let r3RDI = 40
+let r3RBP = 48
+let r3RSP = 56
+let r3R8  = 64
+let r3R9  = 72
+let r3R10 = 80
+let r3R11 = 88
+let r3R12 = 96
+let r3R13 = 104
+let r3R14 = 112
+let r3R15 = 120
+let r3RIP = 128
+let r3RFLAGS = 136
+let r3CS = 144
+let r3SS = 152
+let r3CR3 = 160
+
+let umAddr (off: int) = umCtrlPage + off
+
+// Kernel stack for the SYSCALL path and ring3->ring0 interrupts (TSS.RSP0).
+// F# frames here are >= 4 KiB each and the syscall path nests 3-4 of them, so
+// one page overflowed downward into whatever page lay below (it used to be
+// ctrlPage, and below that the framebuffer). 32 pages + one canary page below
+// that is checked after every dispatch (we can't unmap it: the kernel half
+// shares UEFI's identity map, which uses large pages).
+let umKStackPages = 32
+let umKStackCanary = (0x5AFEC0DE <<< 32) ||| 0x0DDBA11
+let umKStackTop () = umKernelStack + umKStackPages * 4096 - 16
+let mutable umKStackHigh = 0       // deepest use seen so far (bytes)
+let mutable umKStackOverflowed = 0
+
+// Fill guard page + stack with the canary so umKStackCheck can measure depth.
+let umKStackFill () =
+    let lim = umKernelStack + umKStackPages * 4096
+    let mutable a = umKStackGuard
+    while a < lim do
+        ptrWrite64 a umKStackCanary
+        a <- a + 8
+
+// Lowest address whose canary was overwritten (= lim if untouched).
+let umKStackLowest () : int =
+    let lim = umKernelStack + umKStackPages * 4096
+    let mutable a = umKStackGuard
+    let mutable found = lim
+    while a < lim do
+        if ptrRead64 a <> umKStackCanary then
+            found <- a
+            a <- lim
+        else
+            a <- a + 8
+    found
+
+let umKStackReportOverflow () =
+    if umKStackOverflowed = 0 then
+        umKStackOverflowed <- 1
+        putS "[UM] KSTACK OVERFLOW: syscall/ISR stack ran into its guard page\n"
+        kernelPanic "SYSCALL/ISR kernel stack overflow (canary page overwritten)"
+
+let umKStackCheck () =
+    if umKStackGuard <> 0 then
+        let low = umKStackLowest ()
+        let used = umKernelStack + umKStackPages * 4096 - low
+        if used > umKStackHigh then
+            umKStackHigh <- used
+            putS "[UM] kstack high-water="
+            putd used
+            putS " of "
+            putd (umKStackPages * 4096)
+            putS " bytes\n"
+        if low < umKernelStack then umKStackReportOverflow ()
+
+let umLog (msg: string) =
+    putS msg
+
+// --- GDT/TSS construction ---
+
+let umBuildGdt () =
+    let g = umAddr umOff_Gdt
+    // zero everything
+    let mutable i = 0
+    while i < 64 do
+        ptrWrite8 (g + i) 0
+        i <- i + 1
+
+    // 0x08: kernel CS (64-bit code, DPL=0)
+    //   limit=0xFFFFF, base=0, access=0x9A, flags=G|L|limit_hi(0xF) = 0xAF
+    ptrWrite16 (g + 8) 0xFFFF
+    ptrWrite8  (g + 13) 0x9A
+    ptrWrite8  (g + 14) 0xAF
+
+    // 0x10: kernel SS (data, DPL=0)
+    //   access=0x92, flags=G|D|limit_hi(0xF) = 0xCF
+    ptrWrite16 (g + 16) 0xFFFF
+    ptrWrite8  (g + 21) 0x92
+    ptrWrite8  (g + 22) 0xCF
+
+    // 0x18: user SS (data, DPL=3) — access=0xF2
+    ptrWrite16 (g + 24) 0xFFFF
+    ptrWrite8  (g + 29) 0xF2
+    ptrWrite8  (g + 30) 0xCF
+
+    // 0x20: user CS (64-bit code, DPL=3) — access=0xFA, flags=0xAF
+    ptrWrite16 (g + 32) 0xFFFF
+    ptrWrite8  (g + 37) 0xFA
+    ptrWrite8  (g + 38) 0xAF
+
+    // 0x28: TSS descriptor (16 bytes, fills slots 5 and 6)
+    let tssAddr = umAddr umOff_Tss
+    ptrWrite16 (g + 40) 103                       // limit (TSS size - 1)
+    ptrWrite16 (g + 42) (tssAddr &&& 0xFFFF)      // base 15:0
+    ptrWrite8  (g + 44) ((tssAddr >>> 16) &&& 0xFF)  // base 23:16
+    ptrWrite8  (g + 45) 0x89                      // type=9 (avail 64-bit TSS), DPL=0, P=1
+    ptrWrite8  (g + 46) 0                         // flags=0, limit_hi=0
+    ptrWrite8  (g + 47) ((tssAddr >>> 24) &&& 0xFF)  // base 31:24
+    ptrWrite32 (g + 48) ((tssAddr >>> 32) &&& 0xFFFFFFFF)  // base 63:32
+    ptrWrite32 (g + 52) 0
+
+let umBuildTss () =
+    let t = umAddr umOff_Tss
+    let mutable i = 0
+    while i < 104 do
+        ptrWrite8 (t + i) 0
+        i <- i + 1
+    // RSP0 at offset +4 — kernel stack top for ring 3 → ring 0 (interrupt) transitions
+    let kStackTop = umKStackTop ()
+    ptrWrite64 (t + 4) kStackTop
+    // IO map base offset at +102 = size of TSS → no IO bitmap
+    ptrWrite16 (t + 102) 104
+
+let umBuildGdtr () =
+    let p = umAddr umOff_Gdtr
+    ptrWrite16 p 63                                // limit (8 entries * 8 - 1)
+    ptrWrite64 (p + 2) (umAddr umOff_Gdt)
+
+// --- Raw-bytes stubs ---
+// Helper to write a byte sequence at a target address.
+let umEmit (target: int) (bytes: int[]) =
+    let mutable i = 0
+    while i < Array.length bytes do
+        ptrWrite8 (target + i) bytes.[i]
+        i <- i + 1
+
+let umEmitImm64 (target: int) (value: int) =
+    ptrWrite8 target (value &&& 0xFF)
+    ptrWrite8 (target + 1) ((value >>> 8) &&& 0xFF)
+    ptrWrite8 (target + 2) ((value >>> 16) &&& 0xFF)
+    ptrWrite8 (target + 3) ((value >>> 24) &&& 0xFF)
+    ptrWrite8 (target + 4) ((value >>> 32) &&& 0xFF)
+    ptrWrite8 (target + 5) ((value >>> 40) &&& 0xFF)
+    ptrWrite8 (target + 6) ((value >>> 48) &&& 0xFF)
+    ptrWrite8 (target + 7) ((value >>> 56) &&& 0xFF)
+
+// Reload-GDT stub: load GDTR, refresh data segments, far-return to caller with new CS=0x08.
+//   Entry: standard System-V (RDI = closure ptr, ignored). Interrupts assumed disabled by caller.
+//   Sequence:
+//     movabs rax, <gdtr_addr>         ; 48 B8 + imm64
+//     lgdt   [rax]                    ; 0F 01 10
+//     mov    eax, 0x10                ; B8 10 00 00 00
+//     mov    ds, ax                   ; 8E D8
+//     mov    es, ax                   ; 8E C0
+//     mov    ss, ax                   ; 8E D0
+//     xor    eax, eax                 ; 31 C0
+//     mov    fs, ax                   ; 8E E0
+//     mov    gs, ax                   ; 8E E8
+//     pop    rax                      ; 58  (return addr)
+//     push   0x08                     ; 6A 08
+//     push   rax                      ; 50
+//     lretq                           ; 48 CB
+let umBuildReloadStub () =
+    let s = umAddr umOff_ReloadStub
+    let gdtrAddr = umAddr umOff_Gdtr
+    // movabs rax, gdtrAddr
+    umEmit s [| 0x48; 0xB8 |]
+    umEmitImm64 (s + 2) gdtrAddr
+    // lgdt [rax]; mov eax,0x10; data seg reloads; xor eax,eax; fs/gs; lretq dance
+    umEmit (s + 10) [|
+        0x0F; 0x01; 0x10                              // lgdt [rax]
+        0xB8; 0x10; 0x00; 0x00; 0x00                  // mov eax, 0x10
+        0x8E; 0xD8                                    // mov ds, ax
+        0x8E; 0xC0                                    // mov es, ax
+        0x8E; 0xD0                                    // mov ss, ax
+        0x31; 0xC0                                    // xor eax, eax
+        0x8E; 0xE0                                    // mov fs, ax
+        0x8E; 0xE8                                    // mov gs, ax
+        0x58                                          // pop rax
+        0x6A; 0x08                                    // push 0x08
+        0x50                                          // push rax
+        0x48; 0xCB                                    // lretq
+    |]
+
+// ============================================================================
+// SYSCALL dispatch (F#)
+// ----------------------------------------------------------------------------
+// The SYSCALL stub saves user state, restores kernel R14/R12, then invokes
+// the closure stored at umOff_DispatchClosure. The closure reads its args
+// from the LastSyscall/LastArg slots and writes its return value to the
+// SyscallReturn slot. New syscalls are added here, not in raw asm.
+//
+// The dispatcher MUST NOT allocate (no heap allocs in the closure body),
+// because we still run on the user stack and the kernel safepoint/stackmap
+// machinery isn't set up for this call frame.
+// ============================================================================
+
+let mutable umDispatchClosure : unit -> unit = fun () -> ()
+
+// Drain helper — kept as a top-level function so its compiled control flow
+// doesn't bleed into umDispatch's frame.
+let umDrainSharedRegion () : unit =
+    let mutable p = ptrRead64 (umAddr umOff_DrainBase)
+    let mutable c = ptrRead8 p
+    while c <> 0 do
+        putcSerial c
+        p <- p + 1
+        c <- ptrRead8 p
+
+// Slot holding the active isolated proc's CR3 (= its user PML4 phys addr).
+let mutable umActiveUserCr3 = 0
+
+// Scratch stack page for the ring-3 dispatch trampoline. Allocated in
+// usermodeInit (before umBuildTrampStub, which embeds an address into it).
+let mutable umTrampStackPage = 0
+
+// --- Isolated-proc state capture (yield path) ---
+// The SYSCALL stub saved the full user register set into ctrlPage slots.
+// These helpers copy that into Ring3State in the layout the trampoline reads.
+// Split into small chunks so no single F# function has a long bind chain
+// (fsc's CpsEmit recursion overflows on long sequences).
+
+let umSaveYieldGprs1 () =
+    let st = umAddr umOff_Ring3State
+    ptrWrite64 (st + r3RAX) 0   // syscall return value (yield returns 0)
+    ptrWrite64 (st + r3RBX) (ptrRead64 (umAddr umOff_SavedUserRbx))
+    ptrWrite64 (st + r3RCX) (ptrRead64 (umAddr umOff_SavedUserRcx))
+    ptrWrite64 (st + r3RDX) 0   // RDX clobbered across syscall — don't care
+    ptrWrite64 (st + r3RSI) (ptrRead64 (umAddr umOff_SavedUserRsi))
+    ptrWrite64 (st + r3RDI) (ptrRead64 (umAddr umOff_SavedUserRdi))
+    ptrWrite64 (st + r3RBP) (ptrRead64 (umAddr umOff_SavedUserRbp))
+
+let umSaveYieldGprs2 () =
+    let st = umAddr umOff_Ring3State
+    ptrWrite64 (st + r3RSP) (ptrRead64 (umAddr umOff_SyscallSavedRsp))
+    ptrWrite64 (st + r3R8)  (ptrRead64 (umAddr umOff_SavedUserR8))
+    ptrWrite64 (st + r3R9)  (ptrRead64 (umAddr umOff_SavedUserR9))
+    ptrWrite64 (st + r3R10) 0   // R10 clobbered across syscall
+    ptrWrite64 (st + r3R11) (ptrRead64 (umAddr umOff_SavedUserR11))
+    ptrWrite64 (st + r3R12) (ptrRead64 (umAddr umOff_SavedUserR12))
+
+let umSaveYieldGprs3 () =
+    let st = umAddr umOff_Ring3State
+    ptrWrite64 (st + r3R13) (ptrRead64 (umAddr umOff_SavedUserR13))
+    ptrWrite64 (st + r3R14) (ptrRead64 (umAddr umOff_SavedUserR14))
+    ptrWrite64 (st + r3R15) (ptrRead64 (umAddr umOff_SavedUserR15))
+    ptrWrite64 (st + r3RIP) (ptrRead64 (umAddr umOff_SavedUserRcx))    // SYSCALL put user RIP in RCX
+    ptrWrite64 (st + r3RFLAGS) (ptrRead64 (umAddr umOff_SavedUserR11)) // ...and user RFLAGS in R11
+
+let umSaveYieldFrame () =
+    let st = umAddr umOff_Ring3State
+    ptrWrite64 (st + r3CS) 0x23
+    ptrWrite64 (st + r3SS) 0x1B
+    ptrWrite64 (st + r3CR3) umActiveUserCr3
+
+let umSaveYieldState () =
+    umSaveYieldGprs1 ()
+    umSaveYieldGprs2 ()
+    umSaveYieldGprs3 ()
+    umSaveYieldFrame ()
+
+// yield: capture full ring-3 state into Ring3State (from the SYSCALL stub's
+// saved slots), switch to kernel CR3, then one-way processSwitch back to the
+// dispatcher. Does not return here — the dispatcher re-dispatches us later
+// through the trampoline, which restores Ring3State and IRETQs into ring 3.
+let umYield () : unit =
+    umSaveYieldState ()
+    cpuWriteCr3 (ptrRead64 (umAddr umOff_KernelCr3))
+    processSwitch (umAddr umOff_DummySave) (umAddr umOff_DispatchSave) (ctxSelfAddr ())
+
+// Each syscall path is its own top-level helper to keep umDispatch's control
+// flow flat. Combining the branches in-line hits the same codegen quirk that
+// extracting the drain loop fixed earlier.
+let umDispatchPutcOrDrain () : unit =
+    let arg = ptrRead64 (umAddr umOff_LastArg)
+    if arg = 0xFF then
+        umDrainSharedRegion ()
+    else
+        putcSerial arg
+
+let umDispatch () : unit =
+    let rax = ptrRead64 (umAddr umOff_LastSyscall)
+    if rax = 0x60 then
+        umYield ()
+    else
+        umDispatchPutcOrDrain ()
+    // Non-yield syscalls return here; yield never does.
+    ptrWrite64 (umAddr umOff_SyscallReturn) 0
+
+// Timer preemption of the isolated proc: the timer ISR has already saved the
+// full ring-3 register state into Ring3State and switched to the kernel CR3,
+// stack and ctx. One-way switch back to the host proc, like umYield.
+let mutable umTimerClosure : unit -> unit = fun () -> ()
+let umTimerPreempt () : unit =
+    let n = ptrRead64 (umAddr umOff_PreemptCount)
+    ptrWrite64 (umAddr umOff_PreemptCount) (n + 1)
+    processSwitch (umAddr umOff_DummySave) (umAddr umOff_DispatchSave) (ctxSelfAddr ())
+
+let umInstallDispatch () =
+    umTimerClosure <- fun () -> umTimerPreempt ()
+    ptrWrite64 (umAddr umOff_TimerClosure) (objAddr umTimerClosure)
+    umDispatchClosure <- fun () -> umDispatch ()
+    // objAddr returns the closure pointer (header + funcPtr + env layout).
+    // The SYSCALL stub follows the closure-call ABI: load this addr into RDI,
+    // load funcPtr from [closure+8], and CALL it.
+    let cl = objAddr umDispatchClosure
+    ptrWrite64 (umAddr umOff_DispatchClosure) cl
+
+// SYSCALL entry stub — calls into the F# dispatcher.
+//
+// On entry: RAX=syscall#, RDI=arg, RCX=user RIP, R11=user RFLAGS,
+//           RSP=user RSP, CS=0x08, SS=0x10. IF cleared by FMASK.
+//
+// We stash user state in ctrlPage slots, restore kernel R14/R12 (so F# can
+// run), invoke the dispatch closure (closure-call ABI: RDI=closure ptr, call
+// [closure+8]), then restore user state and SYSRETQ.
+//
+// Stack: we stay on the user stack throughout. F# dispatcher MUST be small
+// (no allocs, no nested calls into safepoint-heavy F#). Real kernel-stack
+// switching comes when we add yield.
+//
+// All slot references go through R10 = umCtrlPage. Each ld/st is REX.W +
+// opcode + ModRM (mod=10, reg=src, rm=010 for R10) + disp32 = 7 bytes.
+let umBuildSyscallStub () =
+    let s = umAddr umOff_SyscallStub
+    let ctrlPage = umCtrlPage
+
+    // Emit `mov [r10+disp32], <reg>` (REX.W store). regCode 0..7 = RAX..RDI,
+    // 8..15 = R8..R15 (REX.R). Returns next byte addr.
+    let storeViaR10 (p: int) (disp: int) (regCode: int) : int =
+        let rex = 0x49 ||| (if regCode >= 8 then 0x04 else 0)
+        let modrm = 0x82 ||| ((regCode &&& 7) <<< 3)
+        ptrWrite8 p rex
+        ptrWrite8 (p + 1) 0x89
+        ptrWrite8 (p + 2) modrm
+        ptrWrite8 (p + 3) (disp &&& 0xFF)
+        ptrWrite8 (p + 4) ((disp >>> 8) &&& 0xFF)
+        ptrWrite8 (p + 5) ((disp >>> 16) &&& 0xFF)
+        ptrWrite8 (p + 6) ((disp >>> 24) &&& 0xFF)
+        p + 7
+    // Emit `mov <reg>, [r10+disp32]` (REX.W load).
+    let loadViaR10 (p: int) (regCode: int) (disp: int) : int =
+        let rex = 0x49 ||| (if regCode >= 8 then 0x04 else 0)
+        let modrm = 0x82 ||| ((regCode &&& 7) <<< 3)
+        ptrWrite8 p rex
+        ptrWrite8 (p + 1) 0x8B
+        ptrWrite8 (p + 2) modrm
+        ptrWrite8 (p + 3) (disp &&& 0xFF)
+        ptrWrite8 (p + 4) ((disp >>> 8) &&& 0xFF)
+        ptrWrite8 (p + 5) ((disp >>> 16) &&& 0xFF)
+        ptrWrite8 (p + 6) ((disp >>> 24) &&& 0xFF)
+        p + 7
+
+    let RAX = 0
+    let RCX = 1
+    let RDX = 2
+    let RBX = 3
+    let RBP = 5
+    let RSI = 6
+    let RDI = 7
+    let R8  = 8
+    let R9  = 9
+    let R11 = 11
+    let R12 = 12
+    let R13 = 13
+    let R14 = 14
+    let R15 = 15
+    let RSP_ = 4    // RSP is reg #4 in encoding (special — but ok for reg field)
+
+    let mutable p = s
+    // movabs r10, ctrlPage                                ; 49 BA + imm64
+    umEmit p [| 0x49; 0xBA |]; umEmitImm64 (p + 2) ctrlPage; p <- p + 10
+
+    // Save user regs to slots. We save ALL of RBX/RBP/R13/R15 too (the
+    // callee-saved set) because the yield path captures the full register
+    // state for later trampoline restore — it can't rely on F# preserving
+    // them through the dispatch call.
+    p <- storeViaR10 p umOff_SyscallSavedRsp RSP_
+    p <- storeViaR10 p umOff_SavedUserRcx RCX
+    p <- storeViaR10 p umOff_SavedUserR11 R11
+    p <- storeViaR10 p umOff_SavedUserRsi RSI
+    p <- storeViaR10 p umOff_SavedUserRdi RDI
+    p <- storeViaR10 p umOff_SavedUserR8  R8
+    p <- storeViaR10 p umOff_SavedUserR9  R9
+    p <- storeViaR10 p umOff_SavedUserR14 R14
+    p <- storeViaR10 p umOff_SavedUserR12 R12
+    p <- storeViaR10 p umOff_SavedUserRbx RBX
+    p <- storeViaR10 p umOff_SavedUserRbp RBP
+    p <- storeViaR10 p umOff_SavedUserR13 R13
+    p <- storeViaR10 p umOff_SavedUserR15 R15
+    // Stash syscall # (rax) and arg (rdi) where the dispatcher reads them.
+    p <- storeViaR10 p umOff_LastSyscall RAX
+    p <- storeViaR10 p umOff_LastArg     RDI
+
+    // Restore kernel R14, R12, RSP. F# functions reserve >=4KB on entry,
+    // so we MUST be off the user stack before the call.
+    p <- loadViaR10 p R14 umOff_KernelR14
+    p <- loadViaR10 p R12 umOff_KernelR12
+    p <- loadViaR10 p RSP_ umOff_KernelRsp
+
+    // Load dispatch closure ptr into RDI = first arg (closure env).
+    p <- loadViaR10 p RDI umOff_DispatchClosure
+    // mov r11, [rdi+8]   — load funcPtr from closure[1]              ; 4C 8B 5F 08
+    umEmit p [| 0x4C; 0x8B; 0x5F; 0x08 |]; p <- p + 4
+    // Take the alloc ptr from the ctx: mov r12, [r14+0]               ; 4D 8B 26
+    // (The ctx is authoritative: processSwitch flushed R12 into it when the
+    // host proc dispatched ring 3. Writing the KernelR12 slot back into the
+    // ctx, as this used to do, rewound the heap to wherever it was when
+    // usermodeInit ran, once the kernel kept allocating after that.)
+    umEmit p [| 0x4D; 0x8B; 0x26 |]; p <- p + 3
+    // call r11                                                       ; 41 FF D3
+    umEmit p [| 0x41; 0xFF; 0xD3 |]; p <- p + 3
+
+    // R10 was caller-save and likely clobbered; reload it.
+    // movabs r10, ctrlPage                                ; 49 BA + imm64
+    umEmit p [| 0x49; 0xBA |]; umEmitImm64 (p + 2) ctrlPage; p <- p + 10
+    // Reload alloc ptr: mov r12, [r14+0]                              ; 4D 8B 26
+    umEmit p [| 0x4D; 0x8B; 0x26 |]; p <- p + 3
+    // Persist updated kernel R12 (alloc ptr advanced) and R14 for next time.
+    p <- storeViaR10 p umOff_KernelR14 R14
+    p <- storeViaR10 p umOff_KernelR12 R12
+
+    // Read syscall return value into RAX.
+    p <- loadViaR10 p RAX umOff_SyscallReturn
+
+    // Restore user state.
+    p <- loadViaR10 p R12 umOff_SavedUserR12
+    p <- loadViaR10 p R14 umOff_SavedUserR14
+    p <- loadViaR10 p R13 umOff_SavedUserR13
+    p <- loadViaR10 p R15 umOff_SavedUserR15
+    p <- loadViaR10 p RBX umOff_SavedUserRbx
+    p <- loadViaR10 p RBP umOff_SavedUserRbp
+    p <- loadViaR10 p R9  umOff_SavedUserR9
+    p <- loadViaR10 p R8  umOff_SavedUserR8
+    p <- loadViaR10 p RDI umOff_SavedUserRdi
+    p <- loadViaR10 p RSI umOff_SavedUserRsi
+    p <- loadViaR10 p R11 umOff_SavedUserR11
+    p <- loadViaR10 p RCX umOff_SavedUserRcx
+    p <- loadViaR10 p RSP_ umOff_SyscallSavedRsp
+
+    // sysretq (64-bit) = REX.W 0F 07                                 ; 48 0F 07
+    umEmit p [| 0x48; 0x0F; 0x07 |]; p <- p + 3
+
+// IRET-to-ring-3 stub.
+//   Reads user RIP and user RSP from fixed slots, pushes iretq frame, executes IRETQ.
+//
+//   Sequence:
+//     movabs rdi, userRipSlot
+//     mov    rdi, [rdi]
+//     movabs rsi, userRspSlot
+//     mov    rsi, [rsi]
+//     push   0x1B                 (user SS, RPL=3)
+//     push   rsi
+//     push   0x202                (RFLAGS: bit 1 reserved + IF)
+//     push   0x23                 (user CS, RPL=3)
+//     push   rdi
+//     iretq
+let umBuildIretStub () =
+    let s = umAddr umOff_IretStub
+    let ripSlot = umAddr umOff_UserRip
+    let rspSlot = umAddr umOff_UserRsp
+
+    let mutable p = s
+    // movabs rdi, ripSlot
+    umEmit p [| 0x48; 0xBF |]; umEmitImm64 (p + 2) ripSlot; p <- p + 10
+    // mov rdi, [rdi]
+    umEmit p [| 0x48; 0x8B; 0x3F |]; p <- p + 3
+    // movabs rsi, rspSlot
+    umEmit p [| 0x48; 0xBE |]; umEmitImm64 (p + 2) rspSlot; p <- p + 10
+    // mov rsi, [rsi]
+    umEmit p [| 0x48; 0x8B; 0x36 |]; p <- p + 3
+    // push 0x1B
+    umEmit p [| 0x6A; 0x1B |]; p <- p + 2
+    // push rsi
+    umEmit p [| 0x56 |]; p <- p + 1
+    // push 0x202 (imm32 sign-extended)
+    umEmit p [| 0x68; 0x02; 0x02; 0x00; 0x00 |]; p <- p + 5
+    // push 0x23
+    umEmit p [| 0x6A; 0x23 |]; p <- p + 2
+    // push rdi
+    umEmit p [| 0x57 |]; p <- p + 1
+    // iretq
+    umEmit p [| 0x48; 0xCF |]; p <- p + 2
+
+// #PF (vector 14) handler stub.
+//   Hardware pushes: error_code, RIP, CS, RFLAGS, RSP, SS (in standard order).
+//   We don't pop them; we just emit "X!\n" on COM1 and halt forever.
+//   This is enough to *prove* a fault fired without needing iretq plumbing.
+//
+//   Sequence:
+//     mov dx, 0x3F8
+//     mov al, 'X'  ; out dx, al
+//     mov al, '!'  ; out dx, al
+//     mov al, '\n' ; out dx, al
+//   loop:
+//     hlt
+//     jmp loop
+let umBuildPfStub () =
+    let s = umAddr umOff_PfStub
+    umEmit s [|
+        0x66; 0xBA; 0xF8; 0x03            // mov dx, 0x3F8
+        0xB0; 0x58                         // mov al, 'X'
+        0xEE                                // out dx, al
+        0xB0; 0x21                         // mov al, '!'
+        0xEE
+        0xB0; 0x0A                         // mov al, '\n'
+        0xEE
+        0xF4                                // hlt
+        0xEB; 0xFD                          // jmp $-3
+    |]
+
+// LAPIC timer ISR — ring-3-aware preemptive scheduler entry.
+//
+// On a timer interrupt the CPU pushes (from rsp): RIP, CS, RFLAGS, RSP, SS.
+// We `push rax` to free a scratch reg, then check the saved CS:
+//   CS == 0x23 → interrupted an isolated proc. Save the FULL register set
+//                (preemption can land anywhere) into Ring3State, EOI, re-arm,
+//                switch to a clean kernel stack + kernel R14/R12, and call the
+//                umTimerPreempt closure (which processSwitches to the
+//                dispatcher). Never returns through here.
+//   CS == 0x08 → interrupted a native proc — cooperative, leave it alone:
+//                EOI, re-arm, restore rax, iretq.
+let umTimerQuantum = 20000000   // LAPIC one-shot count per isolated-proc quantum
+
+// Timer ISR (task #14). Emitted in small pieces: every helper takes the
+// write cursor and returns the next one, so no F# function gets a long
+// ptrWrite8 chain (those used to blow up fsc's frame size).
+
+// mov [rax+disp32], reg   (REX.W store, base = RAX)
+let umStRax (p: int) (reg: int) (disp: int) : int =
+    let rex = 0x48 ||| (if reg >= 8 then 0x04 else 0)
+    let modrm = 0x80 ||| ((reg &&& 7) <<< 3)
+    ptrWrite8 p rex
+    ptrWrite8 (p + 1) 0x89
+    ptrWrite8 (p + 2) modrm
+    ptrWrite32 (p + 3) disp
+    p + 7
+
+// mov reg, [r10+disp32]   (REX.W load, base = R10)
+let umLdR10 (p: int) (reg: int) (disp: int) : int =
+    let rex = 0x49 ||| (if reg >= 8 then 0x04 else 0)
+    let modrm = 0x82 ||| ((reg &&& 7) <<< 3)
+    ptrWrite8 p rex
+    ptrWrite8 (p + 1) 0x8B
+    ptrWrite8 (p + 2) modrm
+    ptrWrite32 (p + 3) disp
+    p + 7
+
+// movabs rax, Ring3State ; save RBX RDX RSI RDI RBP
+let umTimerEmitSave1 (p0: int) : int =
+    umEmit p0 [| 0x48; 0xB8 |]
+    umEmitImm64 (p0 + 2) (umAddr umOff_Ring3State)
+    let mutable p = p0 + 10
+    p <- umStRax p 3 r3RBX
+    p <- umStRax p 2 r3RDX
+    p <- umStRax p 6 r3RSI
+    p <- umStRax p 7 r3RDI
+    p <- umStRax p 5 r3RBP
+    p
+
+// save R8..R15
+let umTimerEmitSave2 (p0: int) : int =
+    let mutable p = p0
+    p <- umStRax p 8  r3R8
+    p <- umStRax p 9  r3R9
+    p <- umStRax p 10 r3R10
+    p <- umStRax p 11 r3R11
+    p <- umStRax p 12 r3R12
+    p <- umStRax p 13 r3R13
+    p <- umStRax p 14 r3R14
+    p <- umStRax p 15 r3R15
+    p
+
+// pop the ISR's scratch RCX/RAX into the state, then copy the iretq frame
+// ([rsp]=RIP, +8 CS, +16 RFLAGS, +24 RSP, +32 SS) and CR3.
+let umTimerEmitSave3 (p0: int) : int =
+    let mutable p = p0
+    umEmit p [| 0x59 |]; p <- p + 1                       // pop rcx (user rcx)
+    p <- umStRax p 1 r3RCX
+    umEmit p [| 0x59 |]; p <- p + 1                       // pop rcx (user rax)
+    p <- umStRax p 1 r3RAX
+    umEmit p [| 0x48; 0x8B; 0x0C; 0x24 |]; p <- p + 4     // mov rcx, [rsp]
+    p <- umStRax p 1 r3RIP
+    umEmit p [| 0x48; 0x8B; 0x4C; 0x24; 0x08 |]; p <- p + 5
+    p <- umStRax p 1 r3CS
+    umEmit p [| 0x48; 0x8B; 0x4C; 0x24; 0x10 |]; p <- p + 5
+    p <- umStRax p 1 r3RFLAGS
+    p
+
+let umTimerEmitSave4 (p0: int) : int =
+    let mutable p = p0
+    umEmit p [| 0x48; 0x8B; 0x4C; 0x24; 0x18 |]; p <- p + 5
+    p <- umStRax p 1 r3RSP
+    umEmit p [| 0x48; 0x8B; 0x4C; 0x24; 0x20 |]; p <- p + 5
+    p <- umStRax p 1 r3SS
+    umEmit p [| 0x0F; 0x20; 0xD9 |]; p <- p + 3           // mov rcx, cr3
+    p <- umStRax p 1 r3CR3
+    p
+
+// EOI, then kernel CR3 / RSP / R14 / R12 and call the preempt closure.
+let umTimerEmitEnterKernel (p0: int) : int =
+    let mutable p = p0
+    umEmit p [| 0x48; 0xB9 |]; umEmitImm64 (p + 2) (lapicBase + 0xB0); p <- p + 10
+    umEmit p [| 0x31; 0xD2; 0x89; 0x11 |]; p <- p + 4     // xor edx,edx ; mov [rcx],edx
+    umEmit p [| 0x49; 0xBA |]; umEmitImm64 (p + 2) umCtrlPage; p <- p + 10
+    p <- umLdR10 p 1 umOff_KernelCr3
+    umEmit p [| 0x0F; 0x22; 0xD9 |]; p <- p + 3           // mov cr3, rcx
+    p <- umLdR10 p 4 umOff_KernelRsp
+    p <- umLdR10 p 14 umOff_KernelR14
+    umEmit p [| 0x4D; 0x8B; 0x26 |]; p <- p + 3           // mov r12, [r14]
+    p <- umLdR10 p 7 umOff_TimerClosure
+    umEmit p [| 0x4C; 0x8B; 0x5F; 0x08 |]; p <- p + 4     // mov r11, [rdi+8]
+    umEmit p [| 0x41; 0xFF; 0xD3 |]; p <- p + 3           // call r11
+    umEmit p [| 0xF4; 0xEB; 0xFD |]; p <- p + 3           // hlt ; jmp $-1 (never)
+    p
+
+// Kernel was interrupted (CS != 0x23): EOI and return, no re-arm.
+let umTimerEmitNotRing3 (p0: int) : int =
+    let mutable p = p0
+    umEmit p [| 0x48; 0xB9 |]; umEmitImm64 (p + 2) (lapicBase + 0xB0); p <- p + 10
+    umEmit p [| 0x31; 0xC0; 0x89; 0x01 |]; p <- p + 4     // xor eax,eax ; mov [rcx],eax
+    umEmit p [| 0x59; 0x58; 0x48; 0xCF |]; p <- p + 4     // pop rcx ; pop rax ; iretq
+    p
+
+// LAPIC timer ISR (vector 48):
+//   push rax ; push rcx ; mov rax,[rsp+0x18] (saved CS) ; cmp rax,0x23 ; jne notRing3
+//   ring 3: save the full register set into Ring3State, EOI, switch to the
+//           kernel CR3 + umKernelStack + host ctx, call umTimerPreempt, which
+//           processSwitches back to the host proc (never returns here).
+//   kernel: EOI + iretq.
+// The host proc arms the one-shot before each dispatch and disarms after.
+let umBuildTimerStub () =
+    let s = umAddr umOff_TimerStub
+    umEmit s [| 0x50; 0x51; 0x48; 0x8B; 0x44; 0x24; 0x18; 0x48; 0x83; 0xF8; 0x23;
+                0x0F; 0x85; 0; 0; 0; 0 |]
+    let p1 = umTimerEmitSave1 (s + 17)
+    let p2 = umTimerEmitSave2 p1
+    let p3 = umTimerEmitSave3 p2
+    let p4 = umTimerEmitSave4 p3
+    let notR3 = umTimerEmitEnterKernel p4
+    ptrWrite32 (s + 13) (notR3 - (s + 17))
+    let _ = umTimerEmitNotRing3 notR3
+    ()
+
+// Ring-3 dispatch trampoline. Reached via processSwitch (its stack-top RET
+// target). Restores the isolated proc's full register state from Ring3State,
+// switches CR3, and IRETQs into ring 3. Used for the first dispatch and for
+// every resume after yield/timer-preempt (Ring3State holds the latest state).
+//
+//   movabs rax, Ring3State
+//   mov rcx, [rax+r3CR3] ; mov cr3, rcx
+//   push [rax+r3SS] ; push [rax+r3RSP] ; push [rax+r3RFLAGS] ; push [rax+r3CS] ; push [rax+r3RIP]
+//   restore RBX,RCX,RDX,RSI,RDI,RBP,R8..R15, then RAX last
+//   iretq
+let umBuildTrampStub () =
+    let s = umAddr umOff_TrampStub
+    let stateAddr = umAddr umOff_Ring3State
+    // Scratch RSP for building the iretq frame — a fixed spot inside the
+    // tramp-stack page, well clear of the [trampTop] return slot that
+    // processSwitch RETs through. The page is allocated before this runs.
+    let scratchRsp = umTrampStackPage + 2048
+    // mov <reg>, [rax + disp32]   (REX.W load, base = RAX, rm=000, mod=10)
+    let ldRax (p: int) (reg: int) (disp: int) : int =
+        let rex = 0x48 ||| (if reg >= 8 then 0x04 else 0)
+        let modrm = 0x80 ||| ((reg &&& 7) <<< 3)
+        ptrWrite8 p rex
+        ptrWrite8 (p + 1) 0x8B
+        ptrWrite8 (p + 2) modrm
+        ptrWrite8 (p + 3) (disp &&& 0xFF)
+        ptrWrite8 (p + 4) ((disp >>> 8) &&& 0xFF)
+        ptrWrite8 (p + 5) ((disp >>> 16) &&& 0xFF)
+        ptrWrite8 (p + 6) ((disp >>> 24) &&& 0xFF)
+        p + 7
+    let mutable p = s
+    // cli: the host proc runs with IF=1; an interrupt taken between here and
+    // the iretq would land on the scratch stack with the user CR3 loaded (and
+    // the one-shot timer could be eaten). iretq reloads IF from Ring3State.
+    umEmit p [| 0xFA |]; p <- p + 1
+    // movabs rax, stateAddr
+    umEmit p [| 0x48; 0xB8 |]; umEmitImm64 (p + 2) stateAddr; p <- p + 10
+    // movabs rsp, scratchRsp  — reset to a safe scratch area before pushing
+    umEmit p [| 0x48; 0xBC |]; umEmitImm64 (p + 2) scratchRsp; p <- p + 10
+    // mov rcx, [rax+r3CR3] ; mov cr3, rcx
+    p <- ldRax p 1 r3CR3
+    umEmit p [| 0x0F; 0x22; 0xD9 |]; p <- p + 3
+    // build iretq frame (push SS, RSP, RFLAGS, CS, RIP so RIP ends on top)
+    p <- ldRax p 1 r3SS;     umEmit p [| 0x51 |]; p <- p + 1
+    p <- ldRax p 1 r3RSP;    umEmit p [| 0x51 |]; p <- p + 1
+    p <- ldRax p 1 r3RFLAGS; umEmit p [| 0x51 |]; p <- p + 1
+    p <- ldRax p 1 r3CS;     umEmit p [| 0x51 |]; p <- p + 1
+    p <- ldRax p 1 r3RIP;    umEmit p [| 0x51 |]; p <- p + 1
+    // restore GPRs (RAX last — it holds the state base until then)
+    p <- ldRax p 3  r3RBX
+    p <- ldRax p 1  r3RCX
+    p <- ldRax p 2  r3RDX
+    p <- ldRax p 6  r3RSI
+    p <- ldRax p 7  r3RDI
+    p <- ldRax p 5  r3RBP
+    p <- ldRax p 8  r3R8
+    p <- ldRax p 9  r3R9
+    p <- ldRax p 10 r3R10
+    p <- ldRax p 11 r3R11
+    p <- ldRax p 12 r3R12
+    p <- ldRax p 13 r3R13
+    p <- ldRax p 14 r3R14
+    p <- ldRax p 15 r3R15
+    p <- ldRax p 0  r3RAX
+    umEmit p [| 0x48; 0xCF |]; p <- p + 2   // iretq
+
+// Fake closures for call_closure0: header at +0, code ptr at +8.
+let umBuildClosures () =
+    let rc = umAddr umOff_ReloadCl
+    ptrWrite64 rc 0
+    ptrWrite64 (rc + 8) (umAddr umOff_ReloadStub)
+
+    let ic = umAddr umOff_IretCl
+    ptrWrite64 ic 0
+    ptrWrite64 (ic + 8) (umAddr umOff_IretStub)
+
+// --- Per-process page table construction ---
+
+// User virtual layout:
+//   PML4[0]   = shared with kernel (kernel identity map, MMIO, etc.)
+//   PML4[1]   = private user mappings (VA 0x80_0000_0000 .. 0x100_0000_0000)
+let umUserVaBase = 1 <<< 39   // 0x80_0000_0000 — first byte usable by ring 3
+
+// IPC shared region — kernel-allocated pages mapped into the isolated proc's
+// user half with U/S=1 so ring 3 can read/write them directly. Physical pages
+// stay reachable from kernel via the identity map; both halves alias the
+// same RAM, so atomics work across mappings.
+//   0x80_0001_0000 = shared message page (one 4KB page; first prototype)
+let umIpcSharedVa = umUserVaBase + 0x10000   // 0x80_0001_0000
+
+let mutable umUserPml4   = 0
+let mutable umUserCodeVa = 0
+let mutable umUserStackVa = 0
+let mutable umIpcSharedPhys = 0   // kernel-half phys addr of the shared page
+
+let umAllocZeroedPage () =
+    let p = pageAllocContiguous 1
+    if p <> 0 then
+        let mutable i = 0
+        while i < 4096 do
+            ptrWrite64 (p + i) 0
+            i <- i + 8
+    p
+
+// Walk pml4 → pdpt → pd → pt, allocating intermediate tables on the fly.
+// All intermediate entries are written with U/S=1 (0x4) so ring 3 can traverse.
+// The leaf PTE is written with the caller-supplied flags (use 0x7 for U|R/W|P).
+let umMapUserVa (pml4: int) (virt: int) (phys: int) (leafFlags: int) =
+    let pml4i = (virt >>> 39) &&& 0x1FF
+    let pdpti = (virt >>> 30) &&& 0x1FF
+    let pdi   = (virt >>> 21) &&& 0x1FF
+    let pti   = (virt >>> 12) &&& 0x1FF
+
+    let ensure (entryAddr: int) =
+        let e = ptrRead64 entryAddr
+        if e &&& 1 = 1 then e &&& ~~~0xFFF
+        else
+            let p = umAllocZeroedPage ()
+            // P | R/W | U/S = 0x7
+            ptrWrite64 entryAddr (p ||| 0x7)
+            p
+
+    let pdpt = ensure (pml4 + pml4i * 8)
+    let pd   = ensure (pdpt + pdpti * 8)
+    let pt   = ensure (pd + pdi * 8)
+    ptrWrite64 (pt + pti * 8) ((phys &&& ~~~0xFFF) ||| leafFlags)
+
+// Build a process page table: fresh PML4 with kernel-half PML4[0] copied
+// (shallow — same PDPT pointer) so SYSCALL handlers, kernel data, MMIO, etc.
+// remain reachable. Returns the new PML4's physical address.
+//
+// The rest of the kernel's lower half must stay reachable too: interrupts
+// (e.g. the Intel GPU MSI handler, which writes BAR0 at 0xC0_1000_0000 on
+// q35) run on whatever CR3 is live, including the user one. So PML4[2..255]
+// are copied, and PML4[1] (shared with the user window 0x80_0000_0000) gets
+// a private PDPT whose entries 1..511 mirror the kernel's. The copies have
+// U/S cleared (supervisor only). umSyncKernelHigh refreshes them before each
+// dispatch, so kernel mappings added later (pageMapIdentity*) show up.
+// The user window itself is PDPT entry 0 (first GiB from 0x80_0000_0000).
+let mutable umKernelPml4 = 0
+
+let umSyncKernelHigh (userPml4: int) =
+    let kp = umKernelPml4
+    if kp <> 0 && userPml4 <> 0 then
+        let mutable i = 2
+        while i < 256 do
+            let e = ptrRead64 (kp + i * 8)
+            ptrWrite64 (userPml4 + i * 8) (if e &&& 1 = 1 then e &&& ~~~0x4 else 0)
+            i <- i + 1
+        let ke = ptrRead64 (kp + 8)
+        let ue = ptrRead64 (userPml4 + 8)
+        if ke &&& 1 = 1 && ue &&& 1 = 1 then
+            let kpdpt = ke &&& ~~~0xFFF &&& ((1 <<< 52) - 1)
+            let updpt = ue &&& ~~~0xFFF &&& ((1 <<< 52) - 1)
+            let mutable j = 1
+            while j < 512 do
+                let e = ptrRead64 (kpdpt + j * 8)
+                ptrWrite64 (updpt + j * 8) (if e &&& 1 = 1 then e &&& ~~~0x4 else 0)
+                j <- j + 1
+
+let umCreateUserPml4 () =
+    let kernelPml4 = cpuReadCr3 () &&& ~~~0xFFF
+    umKernelPml4 <- kernelPml4
+    let newPml4 = umAllocZeroedPage ()
+    // Copy PML4[0] (covers VA 0 .. 512 GiB — all of kernel + identity-mapped RAM + MMIO).
+    let e0 = ptrRead64 kernelPml4
+    ptrWrite64 newPml4 e0
+    // private PDPT for PML4[1] (user window at entry 0, kernel mirror 1..511)
+    let pdpt = umAllocZeroedPage ()
+    ptrWrite64 (newPml4 + 8) (pdpt ||| 0x7)
+    umSyncKernelHigh newPml4
+    newPml4
+
+// Legacy: mark a page already in the kernel PT as user-accessible. Unused
+// now that each process gets its own PML4 — kept temporarily for reference.
+let umMarkUser4k (virt: int) =
+    let phys = virt &&& ~~~0xFFF
+    let pml4 = cpuReadCr3 () &&& ~~~0xFFF
+    let pml4i = (phys >>> 39) &&& 0x1FF
+    let pdpti = (phys >>> 30) &&& 0x1FF
+    let pdi   = (phys >>> 21) &&& 0x1FF
+    let pti   = (phys >>> 12) &&& 0x1FF
+
+    let pml4eAddr = pml4 + pml4i * 8
+    let pml4e = ptrRead64 pml4eAddr
+    if pml4e &&& 1 = 1 then
+        ptrWrite64 pml4eAddr (pml4e ||| 0x4)
+        let pdpt = pml4e &&& ~~~0xFFF
+        let pdpteAddr = pdpt + pdpti * 8
+        let pdpte = ptrRead64 pdpteAddr
+        if pdpte &&& 1 = 1 then
+            ptrWrite64 pdpteAddr (pdpte ||| 0x4)
+            if pdpte &&& 0x80 = 0 then
+                // PDPT → PD
+                let pd = pdpte &&& ~~~0xFFF
+                let pdeAddr = pd + pdi * 8
+                let pde = ptrRead64 pdeAddr
+                if pde &&& 1 = 1 then
+                    ptrWrite64 pdeAddr (pde ||| 0x4)
+                    if pde &&& 0x80 = 0 then
+                        let pt = pde &&& ~~~0xFFF
+                        let pteAddr = pt + pti * 8
+                        let pte = ptrRead64 pteAddr
+                        if pte &&& 1 = 1 then
+                            ptrWrite64 pteAddr (pte ||| 0x4)
+
+// --- Test user blobs ---
+
+// Hello blob: 4 SYSCALLs that print "ABC\n", then halt in an infinite jmp.
+let umWriteHelloBlob (page: int) =
+    let mutable p = page
+    umEmit p [| 0x48; 0xC7; 0xC0; 0x55; 0x00; 0x00; 0x00 |]; p <- p + 7   // mov rax, 0x55
+    umEmit p [| 0x48; 0xC7; 0xC7; 0x41; 0x00; 0x00; 0x00 |]; p <- p + 7   // mov rdi, 'A'
+    umEmit p [| 0x0F; 0x05 |]; p <- p + 2                                  // syscall
+    umEmit p [| 0x48; 0xC7; 0xC7; 0x42; 0x00; 0x00; 0x00 |]; p <- p + 7
+    umEmit p [| 0x0F; 0x05 |]; p <- p + 2
+    umEmit p [| 0x48; 0xC7; 0xC7; 0x43; 0x00; 0x00; 0x00 |]; p <- p + 7
+    umEmit p [| 0x0F; 0x05 |]; p <- p + 2
+    umEmit p [| 0x48; 0xC7; 0xC7; 0x0A; 0x00; 0x00; 0x00 |]; p <- p + 7
+    umEmit p [| 0x0F; 0x05 |]; p <- p + 2
+    umEmit p [| 0xEB; 0xFE |]; p <- p + 2                                  // jmp .
+
+// Isolation blob: tries to read a kernel-only address (0x12345). If the MMU
+// is doing its job we never reach the syscall — #PF fires and the handler
+// emits "X!\n" instead. If we instead see "ABC", isolation is broken.
+//
+//   mov rax, 0x12345
+//   mov rbx, [rax]     ; expected to #PF (U/S=0 page in PML4[0])
+//   ; fall-through ABC path (only reached if isolation broke)
+//   mov rax, 0x55 ; mov rdi,'A'; syscall ; ... ABC\n
+//   jmp .
+let umWriteIsolationBlob (page: int) =
+    let mutable p = page
+    // mov rax, 0x12345
+    umEmit p [| 0x48; 0xC7; 0xC0; 0x45; 0x23; 0x01; 0x00 |]; p <- p + 7
+    // mov rbx, [rax]
+    umEmit p [| 0x48; 0x8B; 0x18 |]; p <- p + 3
+    // Fall-through: ABC path
+    umEmit p [| 0x48; 0xC7; 0xC0; 0x55; 0x00; 0x00; 0x00 |]; p <- p + 7
+    umEmit p [| 0x48; 0xC7; 0xC7; 0x41; 0x00; 0x00; 0x00 |]; p <- p + 7
+    umEmit p [| 0x0F; 0x05 |]; p <- p + 2
+    umEmit p [| 0x48; 0xC7; 0xC7; 0x42; 0x00; 0x00; 0x00 |]; p <- p + 7
+    umEmit p [| 0x0F; 0x05 |]; p <- p + 2
+    umEmit p [| 0x48; 0xC7; 0xC7; 0x43; 0x00; 0x00; 0x00 |]; p <- p + 7
+    umEmit p [| 0x0F; 0x05 |]; p <- p + 2
+    umEmit p [| 0x48; 0xC7; 0xC7; 0x0A; 0x00; 0x00; 0x00 |]; p <- p + 7
+    umEmit p [| 0x0F; 0x05 |]; p <- p + 2
+    umEmit p [| 0xEB; 0xFE |]; p <- p + 2
+
+// Default test: which blob to write into the user code page. Flip at the
+// caller's discretion — both observable outcomes are informative.
+let mutable umUseIsolationBlob = 0   // 1 = test isolation, 0 = print ABC
+
+let umWriteUserBlob (page: int) =
+    if umUseIsolationBlob = 1 then umWriteIsolationBlob page
+    else umWriteHelloBlob page
+
+// --- ELF64 loader ---
+//
+// Parses an ELF64 executable (already byte-copied into a contiguous kernel
+// buffer at `elfBuf`), walks its program headers, and maps each PT_LOAD
+// segment into the given user PML4 with U/S=1. Allocates fresh physical
+// pages for each segment so the user can't see kernel data through them.
+// Returns the entry-point VA (or 0 on failure).
+let umElfLoad (pml4: int) (elfBuf: int) (elfLen: int) : int =
+    if elfLen < 64 then 0
+    elif ptrRead8 elfBuf <> 0x7F then 0
+    elif ptrRead8 (elfBuf + 1) <> 0x45 then 0
+    elif ptrRead8 (elfBuf + 2) <> 0x4C then 0
+    elif ptrRead8 (elfBuf + 3) <> 0x46 then 0
+    elif ptrRead8 (elfBuf + 4) <> 2 then 0        // EI_CLASS = 2 (ELF64)
+    else
+        let eEntry  = ptrRead64 (elfBuf + 0x18)
+        let ePhoff  = ptrRead64 (elfBuf + 0x20)
+        let ePhentsize = ptrRead16 (elfBuf + 0x36) &&& 0xFFFF
+        let ePhnum  = ptrRead16 (elfBuf + 0x38) &&& 0xFFFF
+        umLog "[ELF] entry="; putx32 eEntry
+        putS " phoff="; putx32 ePhoff
+        putS " phnum="; putd ePhnum; nl ()
+        let mutable pi = 0
+        let mutable ok = 1
+        while pi < ePhnum && ok = 1 do
+            let ph = elfBuf + ePhoff + pi * ePhentsize
+            let pType = ptrRead32 ph
+            umLog "[ELF] ph#"; putd pi; putS " type="; putd pType; nl ()
+            if pType = 1 then  // PT_LOAD
+                let pOffset = ptrRead64 (ph + 0x08)
+                let pVaddr  = ptrRead64 (ph + 0x10)
+                let pFilesz = ptrRead64 (ph + 0x20)
+                let pMemsz  = ptrRead64 (ph + 0x28)
+                umLog "  vaddr="; putx32 pVaddr
+                putS " filesz="; putx32 pFilesz
+                putS " memsz="; putx32 pMemsz; nl ()
+                // pFlags = pRead32 (ph + 0x04); 1=X, 2=W, 4=R. We always grant
+                // R/W since per-page protection isn't separated here yet; X
+                // is always allowed too (kernel x86 has no NX in our flags).
+                let segVaStart = pVaddr &&& ~~~0xFFF
+                let segVaEnd   = (pVaddr + pMemsz + 4095) &&& ~~~0xFFF
+                let mutable curVa = segVaStart
+                while curVa < segVaEnd do
+                    let phys = pageAllocContiguous 1
+                    if phys = 0 then ok <- 0
+                    else
+                        // Zero the page
+                        let mutable z = 0
+                        while z < 4096 do
+                            ptrWrite64 (phys + z) 0
+                            z <- z + 8
+                        // Copy any bytes from this page that lie within filesz.
+                        // Byte offset in segment for the start of this page:
+                        let pageOffInSeg = curVa - pVaddr
+                        // Number of file bytes available in this page:
+                        let fileStart =
+                            if pageOffInSeg < 0 then 0
+                            else pageOffInSeg
+                        let pageStart =
+                            if pageOffInSeg < 0 then -pageOffInSeg
+                            else 0
+                        if fileStart < pFilesz then
+                            let avail = pFilesz - fileStart
+                            let copyMax = 4096 - pageStart
+                            let copyLen =
+                                if avail < copyMax then avail else copyMax
+                            let mutable bi = 0
+                            while bi < copyLen do
+                                let srcByte = ptrRead8 (elfBuf + pOffset + fileStart + bi)
+                                ptrWrite8 (phys + pageStart + bi) srcByte
+                                bi <- bi + 1
+                        umMapUserVa pml4 curVa phys 0x7  // P | R/W | U/S
+                    curVa <- curVa + 4096
+            pi <- pi + 1
+        if ok = 1 then eEntry else 0
+
+// Copy the embedded byte array into a kernel-accessible buffer.
+let umMaterializeElf (elfBytes: int[]) (elfLen: int) : int =
+    let pages = (elfLen + 4095) / 4096
+    let buf = pageAllocContiguous pages
+    if buf = 0 then 0
+    else
+        let mutable i = 0
+        while i < elfLen do
+            ptrWrite8 (buf + i) elfBytes.[i]
+            i <- i + 1
+        buf
+
+// --- Setup ---
+
+let usermodeInit () =
+    umLog "[UM] init begin\n"
+
+    umCtrlPage      <- pageAllocContiguous 1
+    umKStackGuard   <- pageAllocContiguous (umKStackPages + 1)
+    let kstackLow = if umKStackGuard = 0 then 0 else umKStackGuard + 4096
+    umKernelStack   <- kstackLow
+    umUserCodePage  <- pageAllocContiguous 1
+    umUserStackPage <- pageAllocContiguous 1
+    umLog "[UM] pages ok\n"
+    if umCtrlPage = 0 || umKernelStack = 0 || umUserCodePage = 0 || umUserStackPage = 0 then
+        umLog "[UM] ALLOC FAIL\n"
+    else
+        // Zero ctrl page
+        let mutable i = 0
+        while i < 4096 do
+            ptrWrite8 (umCtrlPage + i) 0
+            i <- i + 1
+
+        umBuildGdt ()       ; umLog "[UM] gdt\n"
+        umBuildTss ()       ; umLog "[UM] tss\n"
+        umBuildGdtr ()      ; umLog "[UM] gdtr\n"
+        umBuildReloadStub ()  ; umLog "[UM] reload\n"
+        // Install the F# dispatch closure FIRST — it allocates the closure
+        // object, advancing AllocPtr. Then capture the resulting AllocPtr so
+        // the syscall stub's R12 sees the same value the rest of the kernel
+        // uses. (If you reverse the order, R12 ends up pointing INTO the
+        // closure and the next F# heap touch corrupts it.)
+        umInstallDispatch ()
+        ptrWrite64 (umAddr umOff_KernelR14) (ctxSelfAddr ())
+        ptrWrite64 (umAddr umOff_KernelR12) (ctxRead64 ctxAllocPtr)
+        // Kernel stack for syscall (16-byte aligned, top-of-page minus 16).
+        // F# functions reserve >=4096 bytes on entry, so the syscall path
+        // MUST switch off the user stack before calling F# or it overflows
+        // immediately.
+        umKStackFill ()
+        ptrWrite64 (umAddr umOff_KernelRsp) (umKStackTop ())
+        umBuildSyscallStub () ; umLog "[UM] syscall\n"
+        umBuildIretStub ()    ; umLog "[UM] iret\n"
+        umBuildPfStub ()      ; umLog "[UM] pf\n"
+        umBuildTimerStub ()   ; umLog "[UM] timer\n"
+        // Tramp-stack page must exist before umBuildTrampStub embeds an
+        // address into it.
+        umTrampStackPage <- pageAllocContiguous 1
+        umBuildTrampStub ()   ; umLog "[UM] tramp\n"
+        umBuildClosures ()    ; umLog "[UM] cls\n"
+
+        // Build a private PML4 for the ring-3 process. Kernel-half (PML4[0])
+        // is shared by reference; user-half (PML4[1]+) is private.
+        umUserPml4 <- umCreateUserPml4 ()
+        umLog "[UM] pml4="; putx32 umUserPml4; nl ()
+
+        // User stack: one page at a fixed high VA (separate from any ELF segment).
+        let userStackVa = umUserVaBase + (1 <<< 30)   // 0x80_0000_0000 + 1 GiB
+        umUserStackVa <- userStackVa
+        umMapUserVa umUserPml4 userStackVa umUserStackPage 0x7
+        umLog "[UM] stack mapped\n"
+
+        // IPC shared page — one page, dual-mapped:
+        //   [0..127]   = kernel → ring 3 (kernel pre-writes; ring 3 reads)
+        //   [128..]    = ring 3 → kernel (ring 3 writes; kernel drains on
+        //                SYSCALL rdi=0xFF; see umBuildSyscallStub)
+        // Both halves are the same physical bytes — kernel reaches via the
+        // identity map, ring 3 reaches via umIpcSharedVa with U/S=1.
+        umIpcSharedPhys <- pageAllocContiguous 1
+        if umIpcSharedPhys <> 0 then
+            let pg = umIpcSharedPhys
+            let mutable z = 0
+            while z < 4096 do
+                ptrWrite8 (pg + z) 0
+                z <- z + 1
+            // Pre-write kernel→ring3 region: "ipc!\n\0"
+            ptrWrite8 (pg + 0) 0x69
+            ptrWrite8 (pg + 1) 0x70
+            ptrWrite8 (pg + 2) 0x63
+            ptrWrite8 (pg + 3) 0x21
+            ptrWrite8 (pg + 4) 0x0A
+            ptrWrite8 (pg + 5) 0x00
+            // Drain syscall reads from the ring-3→kernel region.
+            ptrWrite64 (umAddr umOff_DrainBase) (pg + 128)
+            umMapUserVa umUserPml4 umIpcSharedVa pg 0x7
+            umLog "[UM] ipc shared mapped\n"
+
+        // Try loading the embedded C ELF. Falls back to the hand-written
+        // assembly blob if the embed isn't there or fails to parse.
+        let elfBuf = umMaterializeElf helloElf helloElfLen
+        umLog "[UM] elf-buf="; putx32 elfBuf; nl ()
+        let elfEntry =
+            if elfBuf = 0 then 0
+            else umElfLoad umUserPml4 elfBuf helloElfLen
+
+        if elfEntry <> 0 then
+            umUserCodeVa <- elfEntry
+            umLog "[UM] ELF loaded, entry="
+            putx32 elfEntry
+            nl ()
+        else
+            // Fallback: hand-written assembly blob
+            umLog "[UM] no ELF — using inline blob\n"
+            umUserCodeVa <- umUserVaBase
+            umMapUserVa umUserPml4 umUserCodeVa umUserCodePage 0x7
+            umWriteUserBlob umUserCodePage
+
+        // Pre-set the user RIP / RSP slots for the iret stub
+        ptrWrite64 (umAddr umOff_UserRip) umUserCodeVa
+        ptrWrite64 (umAddr umOff_UserRsp) (umUserStackVa + 4096 - 16)
+
+        umLog "[UM] ctrlPage="
+        putx32 umCtrlPage
+        putS " gdt="
+        putx32 (umAddr umOff_Gdt)
+        putS " tss="
+        putx32 (umAddr umOff_Tss)
+        nl ()
+        umLog "[UM] userCode="
+        putx32 umUserCodePage
+        putS " userStack="
+        putx32 umUserStackPage
+        nl ()
+
+// Reload our GDT (interrupts must already be off) and load TR.
+let usermodeLoadGdt () =
+    cpuCli ()
+    // Invoke the reload stub as a fake closure: RDI=closure ptr (ignored), then call [rdi+8].
+    callClosure0 (umAddr umOff_ReloadCl)
+    // After lretq, CS=0x08, SS=DS=ES=0x10. Now load TR.
+    cpuLtr 0x28
+    umLog "[UM] GDT/TR loaded\n"
+
+// Program the SYSCALL MSRs.
+let usermodeInitSyscall () =
+    // STAR: bits[47:32]=0x08 (SYSCALL CS/SS base), bits[63:48]=0x10 (SYSRET base)
+    // value = (0x10 << 48) | (0x08 << 32)
+    let star = (0x10 <<< 48) ||| (0x08 <<< 32)
+    cpuWriteMsr IA32_STAR star
+    cpuWriteMsr IA32_LSTAR (umAddr umOff_SyscallStub)
+    // FMASK: clear IF and trap flag on entry
+    cpuWriteMsr IA32_FMASK 0x200
+    // EFER.SCE = 1
+    let efer = cpuReadMsr IA32_EFER_UM
+    cpuWriteMsr IA32_EFER_UM (efer ||| EFER_SCE_BIT)
+    umLog "[UM] SYSCALL MSRs set, LSTAR="
+    putx32 (umAddr umOff_SyscallStub)
+    nl ()
+
+// Wire the #PF handler into vector 14 and our ring-3-aware LAPIC timer ISR
+// into vector 48 of the live IDT. Must be called *after* idtInit() (which
+// allocates idtPage and installs the basic timer ISR we override here).
+// --- Catch-all exception stubs ---
+// Without IDT entries every CPU exception other than #PF triple-faults
+// (QEMU just resets). Each stub prints "!EXC vv rip=XXXXXXXXXXXXXXXX" on COM1
+// and halts. 128 bytes per vector in one page; the last 16 bytes hold an
+// iretq used for the LAPIC spurious vector (0xFF).
+let mutable umExcPage = 0
+
+let umHexDigit (n: int) : int = if n < 10 then 0x30 + n else 0x37 + n
+
+// mov al, c ; out dx, al
+let umEmitOutChar (p: int) (c: int) : int =
+    ptrWrite8 p 0xB0
+    ptrWrite8 (p + 1) c
+    ptrWrite8 (p + 2) 0xEE
+    p + 3
+
+// Prints the 64-bit value in RBX as 16 hex digits (DX = COM1).
+let umEmitHex64Rbx (p: int) : int =
+    umEmit p [| 0xB9; 0x10; 0x00; 0x00; 0x00;   // mov ecx, 16
+                0x48; 0xC1; 0xC3; 0x04;         // l: rol rbx, 4
+                0x88; 0xD8;                     // mov al, bl
+                0x24; 0x0F;                     // and al, 0x0F
+                0x04; 0x30;                     // add al, '0'
+                0x3C; 0x39;                     // cmp al, '9'
+                0x76; 0x02;                     // jbe +2
+                0x04; 0x07;                     // add al, 7
+                0xEE;                           // out dx, al
+                0xFF; 0xC9;                     // dec ecx
+                0x75; 0xEB |]                   // jnz l
+    p + 26
+
+let umExcHasErrCode (v: int) : int =
+    if v = 8 || v = 10 || v = 11 || v = 12 || v = 13 || v = 14 || v = 17 || v = 21 || v = 29 || v = 30 then 1 else 0
+
+// --- CPU exceptions -> kernel panic (ap.fs) ---
+// Per-vector stub at umExcPage + v*16: cli ; [push 0 if the CPU pushes no
+// error code] ; push v ; jmp common. The common stub (umExcPage + 2048)
+// takes the panic lock (losers, incl. CPUs stopped by the panic NMI, park),
+// saves every register plus vector/error/RIP/CS/RFLAGS/RSP/SS/CR2/CR3 into
+// panicArea, switches to the panic stack and panic context and calls
+// panicFromException. #DF uses IST1 (own stack) so a blown stack still lands
+// here instead of triple-faulting.
+let umExcCommonOff = 2048
+
+let umEmitImm (p: int) (opBytes: int[]) (imm: int) : int =
+    umEmit p opBytes
+    let q = p + Array.length opBytes
+    umEmitImm64 q imm
+    q + 8
+
+let umEmitExcVector (p0: int) (v: int) =
+    let common = umExcPage + umExcCommonOff
+    ptrWrite8 p0 0xFA                                   // cli
+    let mutable p = p0 + 1
+    if umExcHasErrCode v = 0 then
+        umEmit p [| 0x6A; 0x00 |]                       // push 0
+        p <- p + 2
+    umEmit p [| 0x6A; v |]                              // push v
+    p <- p + 2
+    ptrWrite8 p 0xE9                                    // jmp rel32 common
+    ptrWrite32 (p + 1) (common - (p + 5))
+
+// Save area writes: rcx/rdx/rbx/rbp/rsi/rdi/r8..r15 at reg*8
+let umExcEmitSaveGprs (p0: int) : int =
+    let mutable p = p0
+    p <- umStRax p 1 8
+    p <- umStRax p 2 16
+    p <- umStRax p 3 24
+    p <- umStRax p 5 40
+    p <- umStRax p 6 48
+    p <- umStRax p 7 56
+    let mutable r = 8
+    while r < 16 do
+        p <- umStRax p r (r * 8)
+        r <- r + 1
+    p
+
+// mov rcx, [rsp+k] ; mov [rax+off], rcx
+let umExcEmitFrameWord (p: int) (k: int) (off: int) : int =
+    umEmit p [| 0x48; 0x8B; 0x4C; 0x24; k |]
+    umStRax (p + 5) 1 off
+
+let umExcEmitSaveFrame (p0: int) : int =
+    let mutable p = p0
+    umEmit p [| 0x59 |]                                 // pop rcx (orig rax)
+    p <- umStRax (p + 1) 1 0
+    umEmit p [| 0x59 |]                                 // pop rcx (vector)
+    p <- umStRax (p + 1) 1 128
+    umEmit p [| 0x59 |]                                 // pop rcx (error code)
+    p <- umStRax (p + 1) 1 136
+    p <- umExcEmitFrameWord p 0 144                     // RIP
+    p <- umExcEmitFrameWord p 8 152                     // CS
+    p <- umExcEmitFrameWord p 16 160                    // RFLAGS
+    p <- umExcEmitFrameWord p 24 168                    // RSP
+    p <- umStRax p 1 32                                 //   (also as GPR rsp)
+    p <- umExcEmitFrameWord p 32 176                    // SS
+    umEmit p [| 0x0F; 0x20; 0xD1 |]                     // mov rcx, cr2
+    p <- umStRax (p + 3) 1 184
+    umEmit p [| 0x0F; 0x20; 0xD9 |]                     // mov rcx, cr3
+    umStRax (p + 3) 1 192
+
+// Switch to the panic stack/context and call the panic closure
+let umExcEmitCall (p0: int) (closure: int) : int =
+    let mutable p = umEmitImm p0 [| 0x48; 0xBC |] panicStackTop   // movabs rsp
+    umEmit p [| 0x31; 0xED |]                                     // xor ebp, ebp
+    p <- umEmitImm (p + 2) [| 0x49; 0xBE |] panicCtx              // movabs r14
+    umEmit p [| 0x4D; 0x8B; 0x26 |]                               // mov r12, [r14]
+    p <- umEmitImm (p + 3) [| 0x48; 0xBF |] closure               // movabs rdi
+    umEmit p [| 0x4C; 0x8B; 0x5F; 0x08; 0x55; 0x48; 0x89; 0xE5; 0x41; 0xFF; 0xD3 |]
+    p <- p + 11                                                   // r11=[rdi+8]; push rbp; mov rbp,rsp; call r11
+    umEmit p [| 0xFA; 0xF4; 0xEB; 0xFD |]                         // cli; hlt; jmp hlt
+    p + 4
+
+// Lost the panic lock: park. NMIs (the panic stop signal) park silently;
+// anything else (a fault inside the panic path, or a 2nd CPU) leaves
+// "!EXC2 <vector> @<rip>" on COM1 first. Stack: rcx, rax, vector, err, rip.
+let umExcEmitPark (p0: int) : int =
+    umEmit p0 [| 0x48; 0x8B; 0x5C; 0x24; 0x10;      // mov rbx, [rsp+16]
+                 0x48; 0x83; 0xFB; 0x02;            // cmp rbx, 2
+                 0x74; 0x00;                        // je hlt (patched)
+                 0x66; 0xBA; 0xF8; 0x03 |]          // mov dx, 0x3F8
+    let jePos = p0 + 9
+    let mutable p = p0 + 15
+    p <- umEmitOutChar p 0x0A
+    p <- umEmitOutChar p 0x21
+    p <- umEmitOutChar p 0x45
+    p <- umEmitOutChar p 0x58
+    p <- umEmitOutChar p 0x43
+    p <- umEmitOutChar p 0x32
+    p <- umEmitOutChar p 0x20
+    p <- umEmitHex64Rbx p
+    p <- umEmitOutChar p 0x20
+    p <- umEmitOutChar p 0x40
+    umEmit p [| 0x48; 0x8B; 0x5C; 0x24; 0x20 |]     // mov rbx, [rsp+32] (rip)
+    p <- umEmitHex64Rbx (p + 5)
+    p <- umEmitOutChar p 0x0A
+    ptrWrite8 (jePos + 1) (p - (jePos + 2))
+    umEmit p [| 0xFA; 0xF4; 0xEB; 0xFD |]
+    p + 4
+
+let umEmitExcCommon (closure: int) =
+    let c = umExcPage + umExcCommonOff
+    umEmit c [| 0x50; 0x51 |]                                     // push rax; push rcx
+    let mutable p = umEmitImm (c + 2) [| 0x48; 0xB8 |] (panicArea + 256)
+    umEmit p [| 0xB9; 0x01; 0x00; 0x00; 0x00;                     // mov ecx, 1
+                0x48; 0x87; 0x08;                                 // xchg [rax], rcx
+                0x48; 0x85; 0xC9;                                 // test rcx, rcx
+                0x0F; 0x85; 0; 0; 0; 0;                           // jnz park
+                0x59 |]                                           // pop rcx
+    let jnzPos = p + 11
+    p <- umEmitImm (p + 18) [| 0x48; 0xB8 |] panicArea            // movabs rax, area
+    p <- umExcEmitSaveGprs p
+    p <- umExcEmitSaveFrame p
+    p <- umExcEmitCall p closure
+    ptrWrite32 (jnzPos + 2) (p - (jnzPos + 6))
+    umExcEmitPark p
+
+// IST stacks (track Z; layout in stubs.fs excIstApply): umIstPages usable pages above one guard
+// page that is unmapped (pageGuardP), so even an overflow of the IST stack itself faults cleanly.
+let umIstPages = 16
+
+let umIstStack () : KPtr =
+    let blk = pageAllocContiguousK (umIstPages + 1)
+    if blk = kptrNull then kptrNull
+    else
+        pageGuardP (paddrOfKva blk) 4096
+        kAdd blk (((umIstPages + 1) * 4096) * 1<bytes>)
+
+// This CPU's TSS gets IST1 and IST2 stacks (BSP: the umOff_Tss TSS; APs: their own copy).
+let umTssIstInit (tss: KPtr) =
+    let ist1 = umIstStack ()
+    let ist2 = umIstStack ()
+    if ist1 <> kptrNull then tssSetIst tss 1 ist1
+    if ist2 <> kptrNull then tssSetIst tss 2 ist2
+
+let umInstallExcHandlers () =
+    umExcPage <- pageAllocContiguous 1
+    if umExcPage <> 0 && panicArea <> 0 && panicCtx <> 0 then
+        memzero umExcPage 4096
+        umEmitExcCommon (objAddr (fun () -> panicFromException ()))
+        let mutable v = 0
+        while v < 32 do
+            umEmitExcVector (umExcPage + v * 16) v
+            idtSetEntry v (umExcPage + v * 16)
+            v <- v + 1
+        umTssIstInit (kptrOf (int64 (umAddr umOff_Tss)))   // BSP TSS: IST1/IST2
+        excIstApply ()                                     // #DF/NMI/#MC on IST1, #PF on IST2
+        umEmit (umExcPage + 4080) [| 0x48; 0xCF |]  // iretq (spurious: no EOI)
+        idtSetEntry 0xFF (umExcPage + 4080)
+
+// Each AP gets its own GDT copy + TSS (so the IST stacks work there too; the
+// trampoline GDT has no TSS). Called on the AP from apEntry.
+let umApCpuSetup () =
+    let pg = pageAllocContiguous 1
+    if pg <> 0 then
+        memzero pg 4096
+        let mutable i = 0
+        while i < 64 do
+            ptrWrite64 (pg + i) (ptrRead64 (umAddr umOff_Gdt + i))
+            i <- i + 8
+        let tss = pg + 256
+        umTssIstInit (kptrOf (int64 tss))           // IST1/IST2 (guard-paged)
+        ptrWrite16 (tss + 102) 104                  // no I/O bitmap
+        ptrWrite16 (pg + 42) (tss &&& 0xFFFF)
+        ptrWrite8 (pg + 44) ((tss >>> 16) &&& 0xFF)
+        ptrWrite8 (pg + 45) 0x89                    // available 64-bit TSS
+        ptrWrite8 (pg + 47) ((tss >>> 24) &&& 0xFF)
+        ptrWrite32 (pg + 48) (tss >>> 32)
+        ptrWrite16 (pg + 128) 63
+        ptrWrite64 (pg + 130) pg
+        cpuLgdt (pg + 128)
+        cpuLtr 0x28
+
+let usermodeRegisterFaultHandlers () =
+    umInstallExcHandlers ()
+    apCpuSetupHook <- fun () -> umApCpuSetup ()
+    idtSetEntry 48 (umAddr umOff_TimerStub)
+    umLog "[UM] exception + #PF + timer handlers wired\n"
+
+// --- Isolated proc setup + dispatch loop ---
+
+// Fill Ring3State with the initial entry state for the isolated proc.
+let umZeroRing3Gprs () =
+    let st = umAddr umOff_Ring3State
+    let mutable i = 0
+    while i < 128 do        // r3RAX..r3R15 occupy 0..120
+        ptrWrite64 (st + i) 0
+        i <- i + 8
+
+let umSetupInitialRing3State () =
+    umZeroRing3Gprs ()
+    let st = umAddr umOff_Ring3State
+    ptrWrite64 (st + r3RSP) (umUserStackVa + 4096 - 16)
+    ptrWrite64 (st + r3RIP) umUserCodeVa
+    ptrWrite64 (st + r3RFLAGS) 0x202     // reserved bit 1 + IF
+    ptrWrite64 (st + r3CS) 0x23          // user CS, RPL 3
+    ptrWrite64 (st + r3SS) 0x1B          // user SS, RPL 3
+    ptrWrite64 (st + r3CR3) umUserPml4
+
+// Set up the isolated proc: initial register state + the trampoline stack
+// that Ring3ProcSave points at. Ring3ProcSave is constant — the trampoline
+// always re-reads the (mutable) Ring3State. The tramp-stack page itself was
+// allocated in usermodeInit; we place the RET-to-trampoline slot near the
+// top (the trampoline's pushes happen at page+2048, well clear of it).
+let umSetupIsolatedProc () =
+    umSetupInitialRing3State ()
+    let trampTop = umTrampStackPage + 4096 - 24
+    ptrWrite64 trampTop (umAddr umOff_TrampStub)
+    ptrWrite64 (trampTop + 8) 0
+    ptrWrite64 (trampTop + 16) 0
+    ptrWrite64 (umAddr umOff_Ring3ProcSave + 0) trampTop
+    ptrWrite64 (umAddr umOff_Ring3ProcSave + 8) 0
+    ptrWrite64 (umAddr umOff_Ring3ProcSave + 16) 0
+
+// Dispatch the isolated proc: processSwitch from the dispatcher into the
+// trampoline (Ring3ProcSave's stack RETs to it). Returns when the proc
+// yields (umYield processSwitches back via DispatchSave).
+let umDispatchIsolatedProc () =
+    processSwitch (umAddr umOff_DispatchSave) (umAddr umOff_Ring3ProcSave) (ctxSelfAddr ())
+
+// Minimal scheduler loop: dispatch the isolated proc, regain control on
+// yield, loop. (Native-proc interleaving comes next.)
+let rec umMiniSched () =
+    umDispatchIsolatedProc ()
+    putS "[SCHED] isolated proc yielded\n"
+    umMiniSched ()
+
+// Set up the isolated proc and enter the dispatch loop. Replaces the old
+// direct-IRETQ usermodeJumpRing3 — now the kernel keeps control between
+// ring-3 dispatches.
+let usermodeRunIsolated () =
+    let kernelCr3 = cpuReadCr3 ()
+    ptrWrite64 (umAddr umOff_KernelCr3) kernelCr3
+    umActiveUserCr3 <- umUserPml4
+    umSetupIsolatedProc ()
+    umLog "[UM] isolated proc set up, entering dispatch loop\n"
+    // Arm the LAPIC one-shot timer for preemption (ISR still just OUTs 'T'
+    // until the timer-preempt save path is wired).
+    lapicOneShot umTimerQuantum
+    umMiniSched ()
+    // unreachable
+
+// --- Isolated proc as a scheduled process ---
+// A native "host" proc owns the isolated proc: each turn it dispatches ring 3
+// for one timer quantum (or until it yields), then yield_()s so the other
+// native procs run. Ring 3 only ever runs on the BSP (the TSS, GDT and
+// SYSCALL MSRs are only set up there), so on an AP the host just yields.
+
+let umStopTimer () = ptrWrite32 lapicInitCount 0
+
+let umHostReport (before: int) =
+    let after = ptrRead64 (umAddr umOff_PreemptCount)
+    if after = before then
+        putS "[SCHED] isolated proc yielded\n"
+    else
+        if after < 4 || (after &&& 63) = 0 then
+            putS "[SCHED] isolated proc preempted n="
+            putd after
+            nl ()
+
+let mutable umHostTurns = 0
+
+let umHostDispatchOnce () =
+    let before = ptrRead64 (umAddr umOff_PreemptCount)
+    // The SYSCALL stub and the timer ISR run F# with this ctx (the host's).
+    ptrWrite64 (umAddr umOff_KernelR14) (ctxSelfAddr ())
+    ptrWrite64 (umAddr umOff_DispatchClosure) (objAddr umDispatchClosure)
+    ptrWrite64 (umAddr umOff_TimerClosure) (objAddr umTimerClosure)
+    lapicOneShot umTimerQuantum
+    umDispatchIsolatedProc ()
+    // Back via yield (SYSCALL cleared IF) or timer preempt (interrupt gate
+    // cleared IF): native procs run with interrupts on.
+    cpuSti ()
+    umStopTimer ()
+    umHostReport before
+    umKStackCheck ()
+    umHostTurns <- umHostTurns + 1
+    if (umHostTurns &&& 63) = 1 then bootStackCheck ()
+
+let rec umHostLoop () =
+    if onBsp () = 1 then
+        umSyncKernelHigh umUserPml4
+        umHostDispatchOnce ()
+    yield_ ()
+    umHostLoop ()
+
+// Set up the isolated proc and spawn its host proc. Returns the host's pid;
+// ring 3 first runs when the scheduler picks the host.
+let usermodeStartIsolated () : int =
+    ptrWrite64 (umAddr umOff_KernelCr3) (cpuReadCr3 ())
+    umActiveUserCr3 <- umUserPml4
+    umSetupIsolatedProc ()
+    let pid = spawn (fun () -> umHostLoop ())
+    procBspOnlyPid <- pid
+    umLog "[UM] isolated proc host pid="
+    putd pid
+    nl ()
+    pid
+
+let usermodeTest () =
+    usermodeInit ()
+    usermodeLoadGdt ()
+    usermodeInitSyscall ()
+    cpuSti ()
+    usermodeRunIsolated ()

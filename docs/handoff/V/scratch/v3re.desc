@@ -1,0 +1,2 @@
+Track V: (1) restore V2's os/files.txt entries (bdev/nvme/ahci after xhci, storage after vfs) and the kernel.fs storageInit hook, both reverted by J3b's stale overlay in wave 1215-005724 (storage stack was not compiled; caused V3's earlier claim failure). (2) edge-triggered MSI ack races: NVMe re-reaps after every CQ-head doorbell write until phase says empty; AHCI second port pass after acks re-reads PxCI/PxIS.
+ Resubmitted with a fresh selftest on the current base (queue prune; same content).

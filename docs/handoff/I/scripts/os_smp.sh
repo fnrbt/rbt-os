@@ -17,12 +17,15 @@ DISK=(-drive if=none,id=esp,format=raw,file=fat:rw:$W/esp -device ide-hd,drive=e
 [[ $M = pc ]] && DISK=(-drive format=raw,file=fat:rw:$W/esp)
 [[ -x $R/tools/build/b ]] && $R/tools/build/b vm hold --pid $BASHPID --weight $N --max 900 --tag "os_smp $W" || true
 $Q -machine $M -m 1024 -smp $N -vga none -net none -display none \
-   -serial file:$W/serial.log -no-reboot "${FW[@]}" \
+   -serial file:$W/serial.log -monitor unix:$W/mon.sock,server,nowait -no-reboot "${FW[@]}" \
    "${DISK[@]}" \
-   -netdev user,id=n0 -device "fsc-pci-model,model=$SO,netdev=n0,mac=52:54:00:12:34:05,log=$W/model.log,addr=05.0,args=--hw-lint" \
-   -fw_cfg name=opt/fsc/igc_port,string=$PORT -fw_cfg name=opt/fsc/nd_port_igc,string=$PORT ${FAULT:+-fw_cfg name=opt/fsc/igc_fault,string=$FAULT} ${IRQMAX:+-fw_cfg name=opt/fsc/igc_irq,string=$IRQMAX} 2>$W/qemu.stderr & QP=$!
+   -netdev user,id=n0 -device "fsc-pci-model,model=$SO,netdev=n0,mac=52:54:00:12:34:05,log=$W/model.log,addr=05.0,args=--hw-lint${MODEL_ARGS:+ $MODEL_ARGS}" \
+   -fw_cfg name=opt/fsc/igc_port,string=$PORT -fw_cfg name=opt/fsc/nd_port_igc,string=$PORT ${FAULT:+-fw_cfg name=opt/fsc/igc_fault,string=$FAULT} ${SELFTEST:+-fw_cfg name=opt/fsc/igc_selftest,string=1} ${IRQMAX:+-fw_cfg name=opt/fsc/igc_irq,string=$IRQMAX} 2>$W/qemu.stderr & QP=$!
 t0=$SECONDS
 until grep -aqE '\[I226\] TEST (PASS|FAIL)|\[I226\] FAIL|\[ND\] (ALL PASS|FAIL)|KERNEL PANIC' $W/serial.log 2>/dev/null || (( SECONDS - t0 > ${TMO:-150} )); do sleep 2; done
+if [[ -n "${MONDUMP:-}" ]] && ! grep -aqE '\[ND\] (ALL PASS|FAIL)' $W/serial.log; then
+  python3 -I $S/mondump.py $W/mon.sock $W/mondump.txt $N
+fi
 sleep 2; kill $QP 2>/dev/null; wait $QP 2>/dev/null; kill $PEER 2>/dev/null
 el=$((SECONDS - t0))
 grep -aE "I226\]|ND[0-9]*:igc\]|\[ND\] " $W/serial.log | grep -v "ping 10" 

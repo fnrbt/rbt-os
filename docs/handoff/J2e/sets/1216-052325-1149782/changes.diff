@@ -1,0 +1,389 @@
+--- a/os/gpu_intel.fs
++++ b/os/gpu_intel.fs
+@@ -149,6 +149,24 @@
+ 
+ let mutable intelDisplayVer = 12
+ 
++// Discrete Intel (DG2 / Arc, 8086:56xx): local memory (LMEM) behind BAR2,
++// no GGC / stolen system memory, no GMADR aperture.  GGTT PTEs for LMEM pages
++// carry the LM bit and hold the LMEM offset, which the CPU reaches through
++// BAR2 (the CPU-visible part of LMEM).
++let mutable intelIsDgfx = 0
++let intelIsDgfxId (did: int) = if (did >>> 8) &&& 0xFF = 0x56 then 1 else 0
++let ggttPteLm = 2
++
++// Display-owned LMEM (until J3's LMEM allocator adopts it as a SCANOUT BO):
++// plain ints, read by J3's allocator at init to reserve both ranges.
++let mutable intelLmemFwBase = 0    // firmware fb pages, from the live GGTT PTEs
++let mutable intelLmemFwEnd = 0
++let mutable intelLmemDispBase = 0  // our two scanout buffers
++let mutable intelLmemDispEnd = 0
++let intelLmemDispMax = 128 * 0x100000   // cap; actual use is intelLmemDispEnd
++let mutable intelLmemReady = 0     // display range allocator set up
++let mutable intelLmemBlackPg = 0   // zeroed LMEM block for black planes
++
+ let intelHasFakeMagic () =
+     if ptrRead32 (intelBar0 + fakeGpuRegMagic) = fakeGpuMagic then 1 else 0
+ 
+@@ -495,7 +513,44 @@
+     intelMapRange phys pages
+     phys
+ 
++// LMEM span the firmware's GGTT mappings (LM bit) use, below intelFwEnd.
++let intelLmemFwScan () =
++    let mutable lo = -1
++    let mutable hi = 0
++    let mutable g = 0
++    while g < intelFwEnd do
++        let pte = ptrRead64 (intelBar0 + ggttPteAddr g)
++        if pte &&& 3 = 3 then
++            let off = pte &&& intelPtePhysMask
++            if lo < 0 || off < lo then lo <- off
++            if off + 4096 > hi then hi <- off + 4096
++        g <- g + 4096
++    intelLmemFwBase <- if lo < 0 then 0 else lo
++    intelLmemFwEnd <- hi
++
++// Our buffers sit right above the firmware image (never at offset 0, so 0
++// stays "no buffer"), 64 KiB aligned (DG2 scanout alignment), inside the
++// CPU-visible window (BAR2), capped at intelLmemDispMax.
++let intelLmemInit () =
++    intelLmemFwScan ()
++    intelLmemDispBase <- intelAlignUp (gpuMax intelLmemFwEnd 0x10000) 0x10000
++    intelLmemDispEnd <- intelLmemDispBase
++    intelStolenNext <- intelLmemDispBase
++    intelStolenEnd <- gpuMin intelAperBytes (intelLmemDispBase + intelLmemDispMax)
++    intelLmemReady <- 1
++
++let intelLmemAlloc (pages: int) =
++    let bytes = intelAlignUp (pages * 4096) 0x10000
++    if intelStolenNext + bytes > intelStolenEnd then 0
++    else
++    let off = intelStolenNext
++    intelStolenNext <- off + bytes
++    intelLmemDispEnd <- intelStolenNext
++    off
++
+ let intelScanoutAlloc (pages: int) =
++    if intelIsDgfx = 1 then intelLmemAlloc pages
++    else
+     let st = intelStolenAlloc pages
+     if st <> 0 then st else pageAllocContiguous pages
+ 
+@@ -507,7 +562,8 @@
+     if intelAper <> 0 && addr >= intelAper && addr < intelAper + intelAperBytes then 1 else 0
+ 
+ let intelCpuOf (phys: int) (ggtt: int) (bytes: int) =
+-    if intelInStolen phys = 1 && intelAper <> 0 && ggtt + bytes <= intelAperBytes then intelAper + ggtt
++    if intelIsDgfx = 1 then intelAper + phys
++    elif intelInStolen phys = 1 && intelAper <> 0 && ggtt + bytes <= intelAperBytes then intelAper + ggtt
+     else phys
+ 
+ // BAR size by the usual all-ones probe (memory decode off meanwhile);
+@@ -612,9 +668,33 @@
+         putd intelAperSplits
+         putS " firmware 1GiB page(s) split\n"
+ 
++let intelLmemBlack () =
++    if intelLmemBlackPg = 0 then
++        if intelAper = 0 then intelAperInit ()
++        let pg = if intelLmemReady = 1 then intelLmemAlloc 16 else 0x10000
++        if pg <> 0 && intelAper <> 0 && pg + 0x10000 <= intelAperBytes then
++            memzero (intelAper + pg) 0x10000
++            cpuSfence ()
++            intelLmemBlackPg <- pg
++    intelLmemBlackPg
++
+ let intelLogWhere (phys: int) =
+     putx phys
+-    if intelInStolen phys = 1 then putS " (stolen)" else putS " (RAM)"
++    if intelIsDgfx = 1 then putS " (lmem)"
++    elif intelInStolen phys = 1 then putS " (stolen)" else putS " (RAM)"
++
++let intelLogLmem () =
++    putS "[GPU-INTEL] lmem: firmware fb "
++    putx intelLmemFwBase
++    putS ".."
++    putx intelLmemFwEnd
++    putS ", display "
++    putx intelLmemDispBase
++    putS ".."
++    putx intelLmemDispEnd
++    putS " (BAR2 window "
++    putd (intelAperBytes / 0x100000)
++    putS "MiB)\n"
+ 
+ let intelLogFbs () =
+     putS "[GPU-INTEL] scanout buffers: fb0="
+@@ -641,11 +721,12 @@
+     intelChooseLayout ()
+     intelFbBytes <- intelFbStride * intelFbRows
+     intelFbPages <- (intelFbBytes + 4095) / 4096
+-    intelStolenInit ()
++    if intelIsDgfx = 1 then intelLmemInit () else intelStolenInit ()
+     intelFbPhys0 <- intelScanoutAlloc intelFbPages
+     intelFbPhys1 <- intelScanoutAlloc intelFbPages
+     if intelFbPhys0 = 0 || intelFbPhys1 = 0 then 0
+     else
++    if intelIsDgfx = 1 then intelLogLmem ()
+     intelLogFbs ()
+     intelFbGgtt0 <- intelPickGgttBase ()
+     intelFbGgtt1 <- intelFbGgtt0 + intelAlignUp (intelFbPages * 4096) 0x100000
+@@ -656,12 +737,16 @@
+     intelGgttNext <- intelFbGgtt1 + intelAlignUp (intelFbPages * 4096) 0x100000
+     if intelFbGgtt1 + intelFbPages * 4096 > intelGgttLimit () then 0 else intelAllocShadow ()
+ 
+-// One 64-bit PTE per 4 KiB page: phys | present (Gen12 iGPU: LM=0, PAT 0).
+-let intelGgttMap (gfx: int) (phys: int) (pages: int) =
++// One 64-bit PTE per 4 KiB page: phys | flags | present.  flags: LM (bit 1)
++// for LMEM pages on dGfx (phys is then the LMEM offset); PAT 0.
++let intelGgttMapF (gfx: int) (phys: int) (pages: int) (flags: int) =
+     let mutable i = 0
+     while i < pages do
+-        ptrWrite64 (intelBar0 + ggttPteAddr (gfx + i * 4096)) ((phys + i * 4096) ||| 1)
++        ptrWrite64 (intelBar0 + ggttPteAddr (gfx + i * 4096)) ((phys + i * 4096) ||| flags ||| 1)
+         i <- i + 1
++
++let intelGgttMap (gfx: int) (phys: int) (pages: int) = intelGgttMapF gfx phys pages 0
++let intelFbPteFlags () = if intelIsDgfx = 1 then ggttPteLm else 0
+ 
+ let intelGgttFlush () =
+     cpuMfence ()
+@@ -683,8 +768,8 @@
+     nl ()
+ 
+ let intelSetupGgtt () =
+-    intelGgttMap intelFbGgtt0 intelFbPhys0 intelFbPages
+-    intelGgttMap intelFbGgtt1 intelFbPhys1 intelFbPages
++    intelGgttMapF intelFbGgtt0 intelFbPhys0 intelFbPages (intelFbPteFlags ())
++    intelGgttMapF intelFbGgtt1 intelFbPhys1 intelFbPages (intelFbPteFlags ())
+     intelGgttFlush ()
+     intelLogFb 0
+     intelLogFb 1
+@@ -1016,7 +1101,7 @@
+     s
+ 
+ let intelMapOldPages () =
+-    let mutable k = 0
++    let mutable k = if intelIsDgfx = 1 then intelFbPages else 0
+     while k < intelFbPages do
+         let phys = intelOldPagePhys k
+         if phys <> 0 then
+@@ -1028,13 +1113,17 @@
+ // The firmware image is read through the aperture at its old GGTT address
+ // when that is inside BAR2, else from its pages directly.
+ let intelOldPageCpu (k: int) (phys: int) =
+-    if intelAper <> 0 && intelOrigSurf + (k + 1) * 4096 <= intelAperBytes then intelAper + intelOrigSurf + k * 4096
++    if intelIsDgfx = 1 then intelAper + phys
++    elif intelAper <> 0 && intelOrigSurf + (k + 1) * 4096 <= intelAperBytes then intelAper + intelOrigSurf + k * 4096
+     else phys
+ 
+ let mutable intelKeptLastK = 0
+ 
+ let intelCopyOldPage (k: int) =
+     let phys = intelOldPagePhys k
++    // dGfx: only LMEM pages (LM bit) inside the CPU-visible window are readable.
++    let lm = (ptrRead64 (intelBar0 + ggttPteAddr (intelOrigSurf + k * 4096))) &&& ggttPteLm
++    let phys = if intelIsDgfx = 1 && (lm = 0 || phys + 4096 > intelAperBytes) then 0 else phys
+     if phys = 0 then intelKeptMissing <- intelKeptMissing + 1
+     else
+         if intelKeptPages = 0 then intelKeptFirstPhys <- phys
+@@ -1548,7 +1637,7 @@
+     intelSecStride.[p] <- stride
+     intelSecGgtt.[p] <- intelGgttNext
+     intelGgttNext <- intelGgttNext + intelAlignUp (pages * 4096) 0x100000
+-    intelGgttMap intelSecGgtt.[p] fb pages
++    intelGgttMapF intelSecGgtt.[p] fb pages (intelFbPteFlags ())
+     intelGgttFlush ()
+     intelSecCpu.[p] <- intelCpuOf fb intelSecGgtt.[p] (pages * 4096)
+     memzero intelSecCpu.[p] (pages * 4096)
+@@ -1867,9 +1956,10 @@
+     let _ = intelEnsurePipeWell intelPipe
+     intelDbufAll ()
+     let _ = vbtInit gpuPciBus gpuPciDev gpuPciFunc
+-    if intelDdiPort intelPipe = 1 then intelPanelInit ()
+-    let _ = intelTcCheck intelPipe
+-    ()
++    if intelIsDgfx = 0 then
++        if intelDdiPort intelPipe = 1 then intelPanelInit ()
++        let _ = intelTcCheck intelPipe
++        ()
+ 
+ let intelSecTakeover (p: int) =
+     let well = intelEnsurePipeWell p
+@@ -1988,7 +2078,7 @@
+ let intelTakeover () =
+     if intelDisplayVer >= 13 then intelDisplay13Init ()
+     intelReadMode intelPipe
+-    intelAperInit ()
++    if intelAper = 0 then intelAperInit ()
+     let ok = intelAllocFbs ()
+     if ok = 0 then
+         putS "[GPU-INTEL] framebuffer alloc / GGTT placement failed\n"
+@@ -2064,15 +2154,30 @@
+     let mutable tc = structAt<TransConf> (intelBar0 + regTransConf 0)
+     tc.enable <- 1
+ 
++// GGTT / stolen.  dGfx: no GGC or DSM in config space, and no stolen system
++// memory to withdraw; 8 MiB of GGTT PTEs at BAR0 + 8 MiB (4 GiB of space).
++let intelProbeMem () =
++    if intelIsDgfx = 1 then
++        intelGgttBytes <- 8 * 0x100000
++        intelGgttSpace <- (intelGgttBytes / ggttPteSize) * ggttPageSize
++        intelStolenBytes <- 0
++        intelDsmBase <- 0
++        putS "[GPU-INTEL] discrete: LMEM via BAR2, no stolen/GMADR, GGTT "
++        putd (intelGgttSpace / 0x100000)
++        putS "MiB\n"
++    else
++        intelReadGgc ()
++        intelReadDsm ()
++        intelReserveStolen ()
++
+ let intelProbe () =
+     intelGen <- intelGuessGen gpuPciDid
+-    intelDisplayVer <- if intelGen < 12 then intelGen elif intelIsDisplay13Id gpuPciDid = 1 then 13 else 12
++    intelIsDgfx <- intelIsDgfxId gpuPciDid
++    intelDisplayVer <- if intelGen < 12 then intelGen elif intelIsDisplay13Id gpuPciDid = 1 || intelIsDgfx = 1 then 13 else 12
+     putS "[GPU-INTEL] display version "
+     putd intelDisplayVer
+     if intelDisplayVer >= 13 then putS " (ADL-P class: PW_A..PW_D, 4 DBUF slices, PCH backlight)\n" else nl ()
+-    intelReadGgc ()
+-    intelReadDsm ()
+-    intelReserveStolen ()
++    intelProbeMem ()
+     if intelDbgExercise = 2 && intelHasFakeMagic () = 1 then intelDbgSeedHandoff ()
+     let pipe = intelFindPipe ()
+     if pipe < 0 then intelNoPipe ()
+--- a/os/gpu_out.fs
++++ b/os/gpu_out.fs
+@@ -24,17 +24,14 @@
+ let gpuOutPipe : int[] = [| -1; -1; -1; -1; -1; -1 |]
+ let gpuOutMode : int[] = [| -1; -1; -1; -1; -1; -1 |]
+ 
+-// Mode list of an output (the sink's EDID modes the backend can drive).
+-// Fields of gpuOutModeAt o m f:
++// Mode list of an output (the sink's EDID modes the backend can drive):
++// the GPU proc reads it with the backend's mdOutModeCount o / mdOutModeAt o m f
++// (direct calls, no hooks).  Fields f:
+ let gpuOutModeW = 0
+ let gpuOutModeH = 1
+ let gpuOutModeHz = 2         // mHz
+ let gpuOutModeClk = 3        // pixel clock, kHz
+ let gpuOutModePref = 4       // 1 = the sink's preferred mode
+-let mutable gpuOutModeCountHook : int -> int = fun _ -> 0
+-let mutable gpuOutModeAtHook : int -> int -> int -> int = fun _ _ _ -> 0
+-let gpuOutModeCount (o: int) = gpuOutModeCountHook o
+-let gpuOutModeAt (o: int) (m: int) (f: int) = gpuOutModeAtHook o m f
+ 
+ // Events, kind << 8 | o.
+ let gpuOutEvConnect = 1
+@@ -53,17 +50,12 @@
+ 
+ // ---------------------------------------------------------------------------
+ // The display backend runs entirely inside the GPU proc (ARCHITECTURE RULE:
+-// procs only talk by ring messages).  These are the GPU proc's own dispatch
+-// entries into its display backend, set at bind and called ONLY from the GPU
+-// proc's loop; no other proc calls them.
++// procs only talk by ring messages).  The GPU proc calls it directly: the
++// hotplug service (mdHpdService) from its loop, intelOutEnable/Disable/
++// Retrain for configuration, and mdShutdown on the power service's QUIESCE.
+ // ---------------------------------------------------------------------------
+-// (The hotplug service and the per-output enable/disable/retrain are the
+-// gpuDoOut* entries in gpu_drv.fs, called by the GPU proc loop.)
+-// Orderly display shutdown (all outputs, PLLs, Type-C PHYs off): the GPU
+-// proc runs it when the power service sends it QUIESCE, then acks.
+-let mutable gpuOutQuiesce : unit -> unit = fun () -> ()
+ 
+-// In-proc queue: producer = the hotplug service (gpuDoOutService), consumer = the GPU proc loop.
++// In-proc queue: producer = the hotplug service (mdHpdService), consumer = the GPU proc loop.
+ let gpuOutEventPush (kind: int) (o: int) =
+     let next = (gpuOutEvTail + 1) % 64
+     if next = gpuOutEvHead then gpuOutEvDropped <- gpuOutEvDropped + 1
+--- a/os/intel_hpd.fs
++++ b/os/intel_hpd.fs
+@@ -611,6 +611,7 @@
+         pciEnableMemoryBusMaster gpuPciBus gpuPciDev gpuPciFunc
+         let mapped = if intelBar0 = 0 then 0 else pageMapIdentityRange intelBar0 intelBar0Bytes
+         if mapped = 1 then
++            intelIsDgfx <- intelIsDgfxId gpuPciDid
+             mdInfoInit gpuPciDid
+             if mdFirmwareLit () = 0 then mdColdStart () else mdAdoptFirmware ()
+     if intelBound = 0 && mdCoreUp = 1 then
+--- a/os/intel_modeset.fs
++++ b/os/intel_modeset.fs
+@@ -236,9 +236,11 @@
+         mpGgtt.[p] <- mdFbGgtt p
+         mpGgttOwn.[p] <- 0
+     let g = mpGgtt.[p]
++    // dGfx scans out of LMEM only: one zeroed LMEM page (LM bit) instead.
++    let pte = if intelIsDgfx = 1 then intelLmemBlack () ||| ggttPteLm ||| 1 else mdZeroPage ||| 1
+     let mutable i = 0
+     while i < pages do
+-        ptrWrite64 (intelBar0 + ggttPteAddr (g + i * 4096)) (mdZeroPage ||| 1)
++        ptrWrite64 (intelBar0 + ggttPteAddr (g + i * 4096)) pte
+         i <- i + 1
+     intelGgttFlush ()
+ 
+--- a/scripts/run_fake_gpu_vfio_user.sh
++++ b/scripts/run_fake_gpu_vfio_user.sh
+@@ -74,6 +74,19 @@
+ MEMORY_GIVEN="${MEMORY:-}"
+ # MACHINE=pc (default, i440fx) | q35 (64G 64-bit PCI hole, ECAM); both OVMF.
+ MACHINE="${MACHINE:-pc}"
++# PLATFORM=dg2: discrete GPU topology, as in probe_linux_gpu_vfio_user.sh
++# (MACHINE=q35, GPU at 01:00.0 behind a pcie-root-port at GPU_ADDR's slot,
++# default 1c.0; inqemu only) and --platform dg2 (LMEM_GB=N adds --lmem-gb N).
++# GPU_BEHIND_RP=1 gives the topology alone.
++PLATFORM="${PLATFORM:-}"
++GPU_BEHIND_RP="${GPU_BEHIND_RP:-0}"
++VM_LMEM_TOUCH=0
++if [[ "$PLATFORM" = dg2 ]]; then GPU_BEHIND_RP=1; VM_LMEM_TOUCH=256; fi
++if [[ "$GPU_BEHIND_RP" = 1 ]]; then
++    MACHINE=q35
++    RP_ADDR="${GPU_ADDR:-1c.0}"; [[ "$RP_ADDR" = 02.0 ]] && RP_ADDR=1c.0
++    GPU_ADDR=""
++fi
+ case "$MACHINE" in pc|q35) ;; *) echo "MACHINE must be pc or q35, got '$MACHINE'" >&2; exit 2 ;; esac
+ MEMORY="${MEMORY:-256}"
+ VENDOR="${VENDOR:-0x8086}"
+@@ -176,6 +189,9 @@
+     fi
+     BACKEND_ARGS+=(--stolen-mb "$STOLEN_MB" --stolen-base "$STOLEN_BASE")
+ fi
++if [[ "$PLATFORM" = dg2 ]]; then
++    EXTRA_MODEL_ARGS="$EXTRA_MODEL_ARGS --platform dg2${LMEM_GB:+ --lmem-gb $LMEM_GB}"
++fi
+ if [[ -n "$EXTRA_MODEL_ARGS" ]]; then
+     # shellcheck disable=SC2206
+     BACKEND_ARGS+=($EXTRA_MODEL_ARGS)
+@@ -218,6 +234,10 @@
+ if [[ "$MACHINE" = "q35" ]]; then
+     QEMU_EXTRA_ARGS+=(-machine q35 -global q35-pcihost.pci-hole64-size=64G)
+ fi
++if [[ "$GPU_BEHIND_RP" = 1 ]]; then
++    [[ "$BACKEND_MODE" = inqemu ]] || { echo "GPU_BEHIND_RP/PLATFORM=dg2 need BACKEND_MODE=inqemu" >&2; exit 2; }
++    QEMU_EXTRA_ARGS+=(-device "pcie-root-port,id=rp0,bus=pcie.0,chassis=1,slot=1,addr=$RP_ADDR")
++fi
+ if [[ -n "${FW_CFG:-}" ]]; then
+     IFS=';' read -ra fw_items <<<"$FW_CFG"
+     for fw_item in "${fw_items[@]}"; do QEMU_EXTRA_ARGS+=(-fw_cfg "$fw_item"); done
+@@ -225,7 +245,7 @@
+ 
+ # Host-wide VM run slot: wait here (before any timer starts) until one of the
+ # shared slots is free; held until this shell exits.  `tools/build/b status --vm`.
+-if [[ -x "$ROOT/tools/build/b" ]]; then "$ROOT/tools/build/b" vm hold --pid "$BASHPID" --mem "${MEMORY:-1024}" --max "$TIMEOUT" --tag "run_fake_gpu_vfio_user $WORKDIR" || true; fi
++if [[ -x "$ROOT/tools/build/b" ]]; then "$ROOT/tools/build/b" vm hold --pid "$BASHPID" --mem "$(( ${MEMORY:-1024} + VM_LMEM_TOUCH ))" --max "$TIMEOUT" --tag "run_fake_gpu_vfio_user $WORKDIR" || true; fi
+ if [[ "$BACKEND_MODE" = "inqemu" ]]; then
+     QEMU_BIN="${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
+     MODEL_SO="${MODEL_SO:-$ROOT/fakegpu/Native/bin/Release/net10.0/linux-x64/publish/libfakegpu_model.so}"
+@@ -246,7 +266,8 @@
+ import json, sys
+ d = {"driver": "fsc-intel-gpu", "model": sys.argv[1], "args": sys.argv[2], "romfile": ""}
+ if sys.argv[3]: d["addr"] = sys.argv[3]
+-print(json.dumps(d))' "$MODEL_SO" "${MODEL_ARGV[*]}" "${GPU_ADDR-02.0}")
++if sys.argv[4] == "1": d.update(bus="rp0", addr="00.0", express="on")
++print(json.dumps(d))' "$MODEL_SO" "${MODEL_ARGV[*]}" "${GPU_ADDR-02.0}" "$GPU_BEHIND_RP")
+     BACKEND_PID=
+ else
+     QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"

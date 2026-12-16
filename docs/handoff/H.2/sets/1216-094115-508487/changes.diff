@@ -1,0 +1,309 @@
+--- a/os/hv_vmm.fs
++++ b/os/hv_vmm.fs
+@@ -52,19 +52,20 @@
+ let hvBswap32 (x: int) =
+     ((x &&& 0xFF) <<< 24) ||| ((x &&& 0xFF00) <<< 8) ||| ((x >>> 8) &&& 0xFF00) ||| ((x >>> 24) &&& 0xFF)
+ 
+-// Returns sel | size << 16 (0 = absent)
+-let hvFwcfgFile (name: string) : int =
+-    if fwcfgPresent () = 0 then 0
++// Returns sel | size << 16 (0 = absent); int64: a size of 32 KiB or more
++// would overflow an int32 after the shift
++let hvFwcfgFile (name: string) : int64 =
++    if fwcfgPresent () = 0 then 0L
+     else
+         fwcfgSel 0x19
+         let count = fwcfgBE 4
+-        let mutable found = 0
++        let mutable found = 0L
+         let mutable i = 0
+         while i < count && i < 4096 do
+             let size = fwcfgBE 4
+             let sel = fwcfgBE 2
+             let _ = fwcfgBE 2
+-            if fwcfgNameIs name = 1 && found = 0 then found <- sel ||| (size <<< 16)
++            if fwcfgNameIs name = 1 && found = 0L then found <- int64 sel ||| ((int64 size &&& 0xFFFFFFFFL) <<< 16)
+             i <- i + 1
+         found
+ 
+@@ -118,7 +119,10 @@
+         memzero vm (VM_PAGES * 4096)
+         ptrWrite64 (vm + VM_VENDOR) vendor
+         ptrWrite64 (vm + VM_ID) id
+-        ptrWrite64 (vm + VM_TSCHZ) (if tscPerUs > 0 then tscPerUs * 1000000 else 2000000000)
++        // TSC Hz exceeds 31 bits above 2.1 GHz: written as two halves
++        let hzL = if tscPerUs > 0 then int64 tscPerUs * 1000000L else 2000000000L
++        ptrWrite32 (vm + VM_TSCHZ) (int (hzL &&& 0xFFFFFFFFL))
++        ptrWrite32 (vm + VM_TSCHZ + 4) (int (hzL >>> 32))
+         ptrWrite64 (vm + VM_BOOTTSC) (cpuRdtsc ())
+         let raw = pageAllocContiguous ((ramBytes + 0x200000) / 4096)
+         if raw = 0 then
+@@ -165,13 +169,18 @@
+         let pd = vmHost vm pdg
+         let mutable j = 0
+         while j < 512 do
+-            ptrWrite64 (pd + j * 8) (((i * 512 + j) * 0x200000) ||| 0x83)
++            // two 32-bit halves: (idx * 2 MiB) needs 33 bits for 4 GiB
++            let idx = i * 512 + j
++            ptrWrite32 (pd + j * 8) (((idx &&& 0x7FF) <<< 21) ||| 0x83)
++            ptrWrite32 (pd + j * 8 + 4) (idx >>> 11)
+             j <- j + 1
+         i <- i + 1
+     let gdt = vmHost vm HV_GDT_GPA
+     memzero gdt 32
+-    ptrWrite64 (gdt + 16) ((0x00AF9A00 <<< 32) ||| 0xFFFF)   // 0x10: code64
+-    ptrWrite64 (gdt + 24) ((0x00CF9200 <<< 32) ||| 0xFFFF)   // 0x18: data
++    ptrWrite32 (gdt + 16) 0xFFFF                 // 0x10: code64
++    ptrWrite32 (gdt + 20) 0x00AF9A00
++    ptrWrite32 (gdt + 24) 0xFFFF                 // 0x18: data
++    ptrWrite32 (gdt + 28) 0x00CF9200
+ 
+ // ============================================================================
+ // MP table (no ACPI: the guest boots with acpi=off and finds CPUs, the
+@@ -296,8 +305,8 @@
+ 
+ let hvCpuidEmulate (vm: int) (v: int) =
+     let s = hvS v
+-    let leaf = hvGpr v GR_RAX &&& hvM32
+-    let sub = hvGpr v GR_RCX &&& hvM32
++    let leaf = ptrRead32 (v + GR_RAX * 8)
++    let sub = ptrRead32 (v + GR_RCX * 8)
+     let id = ptrRead64 (v + VC_ID)
+     let nc = ptrRead64 (vm + VM_NVCPU)
+     let extBase = 0x8000 <<< 16
+@@ -375,7 +384,7 @@
+         c <- 0
+         d <- 0
+     elif leaf = extBase then
+-        if a > extBase + 8 then a <- extBase + 8
++        if a - extBase > 8 then a <- extBase + 8
+     elif leaf = extBase + 1 then
+         b <- 0
+         c <- c &&& cpuidKeepX1C
+@@ -395,10 +404,15 @@
+         b <- 0
+         c <- 0
+         d <- 0
+-    hvSetGpr v GR_RAX a
+-    hvSetGpr v GR_RBX b
+-    hvSetGpr v GR_RCX c
+-    hvSetGpr v GR_RDX d
++    // CPUID zero-extends: 32-bit halves, so bit 31 never sign-extends
++    ptrWrite32 (v + GR_RAX * 8) a
++    ptrWrite32 (v + GR_RAX * 8 + 4) 0
++    ptrWrite32 (v + GR_RBX * 8) b
++    ptrWrite32 (v + GR_RBX * 8 + 4) 0
++    ptrWrite32 (v + GR_RCX * 8) c
++    ptrWrite32 (v + GR_RCX * 8 + 4) 0
++    ptrWrite32 (v + GR_RDX * 8) d
++    ptrWrite32 (v + GR_RDX * 8 + 4) 0
+ 
+ // ============================================================================
+ // MSRs
+@@ -424,7 +438,7 @@
+ 
+ // Accepted with reads of 0 / last write (no host effect)
+ let hvMsrHarmless (msr: int) : int =
+-    let hi = msr >>> 16
++    let hi = (msr >>> 16) &&& 0xFFFF
+     if msr = 0x8B || msr = 0x79 || msr = 0x17 then 1
+     elif hi = 0xC001 then
+         let lo = msr &&& 0xFFFF
+@@ -583,8 +597,12 @@
+     elif msr = 0x10 then value <- cpuRdtsc ()
+     elif msr = 0x6E0 then value <- ptrRead64 (la + LA_TSCDL)
+     elif msr >= 0x800 && msr <= 0x8FF then
+-        let r = hvX2apicRead vm la (msr - 0x800)
+-        if r = -1 then ok <- 0 else value <- r
++        // valid registers decided by number: any 32-bit value (also
++        // 0xFFFFFFFF = -1 at int32) is a legal register value
++        let reg = msr - 0x800
++        if reg = 2 || reg = 3 || reg = 8 || reg = 0x0A || reg = 0x0D || reg = 0x0F || (reg >= 0x10 && reg <= 0x28) || reg = 0x2F || reg = 0x30 || (reg >= 0x32 && reg <= 0x39) || reg = 0x3E then
++            value <- hvX2apicRead vm la reg
++        else ok <- 0
+     elif msr = hvMsrEfer then value <- hvEfer v
+     elif msr = MSR_KVM_SYSTIME then value <- ptrRead64 (v + VX_KVMCLK)
+     elif msr = MSR_KVM_WALL then value <- 0
+@@ -763,8 +781,8 @@
+     let u = vs + VM_UART
+     let dlab = (ptrRead64 (u + 8) >>> 7) &&& 1
+     if ptrRead64 (vs + VM_NVCPU) > 1 then
+-        if off = 5 then (if ptrRead64 (u + 64) >= 0 then 0x61 else 0x60) else -1
+-    elif off = 0 then (if dlab = 1 then ptrRead64 (u + 32) else -1)
++        if off = 5 then (if ptrRead64 (u + 64) >= 0 then 0x61 else 0x60) else -2
++    elif off = 0 then (if dlab = 1 then ptrRead64 (u + 32) else -2)
+     elif off = 1 then (if dlab = 1 then ptrRead64 (u + 40) else ptrRead64 u)
+     elif off = 2 then
+         // IIR from the shadow (same rules as vUartIir)
+@@ -800,12 +818,13 @@
+ 
+ // Ports whose reads are constants (no device behind them): answered by the
+ // vCPU itself. Linux's i8042 reset path polls 0x64 up to 64K times.
++// -2 = not local (-1 is a real value: an all-ones read at int32).
+ let hvIoLocalConst (port: int) (size: int) : int =
+     if port = 0x60 || port = 0x64 || port = 0x80 || port = 0xED then 0xFF
+     elif (port >= 0x2F8 && port <= 0x2FF) || (port >= 0x3E8 && port <= 0x3EF) || (port >= 0x2E8 && port <= 0x2EF) then 0xFF
+     elif port = 0x20 || port = 0xA0 then 0
+     elif port = 0xCF8 || port = 0xCFC || port = 0xCFE || port = 0xCFA then hvSizeMask size
+-    else -1
++    else -2
+ 
+ let hvHandleIo (vm: int) (v: int) =
+     let port = ptrRead64 (v + VC_Q1)
+@@ -819,7 +838,7 @@
+     else
+         let uoff = port - 0x3F8
+         let isUart = if uoff >= 0 && uoff < 8 && size = 1 then 1 else 0
+-        let local = if isUart = 1 && isIn = 1 then hvUartLocalRead vm uoff elif isIn = 1 then hvIoLocalConst port size else -1
++        let local = if isUart = 1 && isIn = 1 then hvUartLocalRead vm uoff elif isIn = 1 then hvIoLocalConst port size else -2
+         if isUart = 1 && isIn = 0 then hvUartLocalWrite vm uoff (hvGpr v GR_RAX)
+         // a THRE IIR read acknowledges the interrupt: clear it here and post it
+         if isUart = 1 && isIn = 1 && uoff = 2 && local &&& 0x0F = 0x02 then
+@@ -827,7 +846,7 @@
+             let _ = hvVcpuRequest vm v HVR_UARTACK 0 1 1 0
+             ()
+         if isIn = 1 then
+-            let r = if local >= 0 then local else hvVcpuRequest vm v HVR_PIO port size 0 0
++            let r = if local <> -2 then local else hvVcpuRequest vm v HVR_PIO port size 0 0
+             let m = hvSizeMask size
+             let old = hvGpr v GR_RAX
+             let nv = if size = 4 then r &&& hvM32 else (old &&& ~~~m) ||| (r &&& m)
+@@ -887,7 +906,8 @@
+ let hvHandleNpf (vm: int) (v: int) : int =
+     let gpa = ptrRead64 (v + VC_Q1)
+     let d = hvDecodeMmio vm v
+-    if d < 0 then
++    // -1 = failure; d < 0 is also a valid movzx r64 (opsize 8 at bit 31)
++    if d = -1 then
+         putS "[HV] MMIO decode failed gpa="
+         putx gpa
+         putS " rip="
+@@ -990,12 +1010,12 @@
+ let vmLoadLinux (vm: int) : int =
+     let desc = vm + 0x3800
+     let kf = hvFwcfgFile "opt/fsc/hv/kernel"
+-    if kf = 0 then
++    if kf = 0L then
+         putS "[HV] no opt/fsc/hv/kernel\n"
+         0
+     else
+-    let ksel = kf &&& 0xFFFF
+-    let ksize = kf >>> 16
++    let ksel = int (kf &&& 0xFFFFL)
++    let ksize = int (kf >>> 16)
+     let bp = vmHost vm HV_BOOTP_GPA
+     memzero bp 4096
+     // setup sectors first (into the zero page area, then fixed up)
+@@ -1035,12 +1055,13 @@
+     let ram = ptrRead64 (vm + VM_RAMSIZE)
+     // initrd near the top of RAM (below initrd_addr_max)
+     let inf = hvFwcfgFile "opt/fsc/hv/initrd"
+-    if inf <> 0 then
+-        let isize = inf >>> 16
++    if inf <> 0L then
++        let isize = int (inf >>> 16)
+         let maxA = ptrRead32 (hdr + 0x22C)
+-        let top = if ram - 1 < maxA then ram else maxA + 1
++        // unsigned: 0xFFFFFFFF is negative as an int32
++        let top = if maxA < 0 || ram - 1 < maxA then ram else maxA + 1
+         let at = (top - isize - 4096) &&& ~~~0xFFF
+-        let ok2 = hvFwcfgRead desc (inf &&& 0xFFFF) 0 isize (vmHost vm at)
++        let ok2 = hvFwcfgRead desc (int (inf &&& 0xFFFFL)) 0 isize (vmHost vm at)
+         if ok2 = 1 then
+             ptrWrite32 (bp + 0x218) at
+             ptrWrite32 (bp + 0x21C) isize
+@@ -1063,11 +1084,11 @@
+     ptrWrite8 (cl + n) (48 + bt % 10)
+     n <- n + 1
+     let cf = hvFwcfgFile "opt/fsc/hv/cmdline"
+-    if cf <> 0 then
+-        let clen = cf >>> 16
++    if cf <> 0L then
++        let clen = int (cf >>> 16)
+         if clen > 0 && clen < 3000 then
+             ptrWrite8 (cl + n) 32
+-            let _ = hvFwcfgRead desc (cf &&& 0xFFFF) 0 clen (cl + n + 1)
++            let _ = hvFwcfgRead desc (int (cf &&& 0xFFFFL)) 0 clen (cl + n + 1)
+             n <- n + 1 + clen
+             // drop a trailing newline / NULs
+             while n > 0 && (ptrRead8 (cl + n - 1) = 10 || ptrRead8 (cl + n - 1) = 0) do
+@@ -1086,12 +1107,12 @@
+     // console input script
+     // (read once: the buffer lives as long as the VM; input continues across reboots)
+     let ipf = hvFwcfgFile "opt/fsc/hv/input"
+-    if ipf <> 0 && ptrRead64 (vm + VM_INPUT) = 0 then
+-        let ilen = ipf >>> 16
++    if ipf <> 0L && ptrRead64 (vm + VM_INPUT) = 0 then
++        let ilen = int (ipf >>> 16)
+         let buf = pageAllocContiguous ((ilen + 4095) / 4096 + 1)
+         if buf <> 0 then
+             ptrWrite64 (vm + 0x2B28) ((ilen + 4095) / 4096 + 1)     // VM_INPUTPAGES
+-            let _ = hvFwcfgRead desc (ipf &&& 0xFFFF) 0 ilen buf
++            let _ = hvFwcfgRead desc (int (ipf &&& 0xFFFFL)) 0 ilen buf
+             ptrWrite64 (vm + VM_INPUT) buf
+             ptrWrite64 (vm + VM_INPUTLEN) ilen
+     vmBuildBootTables vm
+@@ -1151,11 +1172,11 @@
+ let hvFwcfgNum (name: string) : int =
+     let f = hvFwcfgFile name
+     let mutable r = 0
+-    if f <> 0 then
+-        fwcfgSel (f &&& 0xFFFF)
++    if f <> 0L then
++        fwcfgSel (int (f &&& 0xFFFFL))
+         let mutable k = 0
+         let mutable go = 1
+-        while go = 1 && k < (f >>> 16) && k < 8 do
++        while go = 1 && k < int (f >>> 16) && k < 8 do
+             let c = fwcfgByte ()
+             if c >= 48 && c <= 57 then r <- r * 10 + (c - 48) else go <- 0
+             k <- k + 1
+@@ -1165,11 +1186,11 @@
+ let hvFwcfgNum2 (name: string) : int =
+     let f = hvFwcfgFile name
+     let mutable r = 0
+-    if f <> 0 then
+-        fwcfgSel (f &&& 0xFFFF)
++    if f <> 0L then
++        fwcfgSel (int (f &&& 0xFFFFL))
+         let mutable k = 0
+         let mutable phase = 0
+-        while phase < 2 && k < (f >>> 16) && k < 16 do
++        while phase < 2 && k < int (f >>> 16) && k < 16 do
+             let c = fwcfgByte ()
+             if phase = 0 && c = 120 then phase <- 1
+             elif phase = 1 && c >= 48 && c <= 57 then r <- r * 10 + (c - 48)
+@@ -1825,9 +1846,10 @@
+                             vmResetPlatform vm
+                             putS "[HV] guest reboot\n"
+                             again <- 1
++            let tscHz = ptrRead64 (vm + VM_TSCHZ)
+             vmTeardown vm nb
+             // let the scheduler reap the exited procs, then account
+-            let _ = sync Never (ptrRead64 (vm + VM_TSCHZ) / 5)
++            let _ = sync Never (tscHz / 5)
+             procReapDead ()
+             putS "[HV] teardown: free pages before="
+             putd free0
+@@ -1839,8 +1861,8 @@
+ // is present. Default off: no CPU state is touched otherwise.
+ let hvBoot () =
+     let f = hvFwcfgFile "opt/fsc/hv"
+-    if f <> 0 then
+-        fwcfgSel (f &&& 0xFFFF)
++    if f <> 0L then
++        fwcfgSel (int (f &&& 0xFFFFL))
+         let c = fwcfgByte ()
+         let mode = if c = 0x6C then 2 else 1          // 'l'inux, else test
+         // opt/fsc/hv/smp: vCPU count (1..8; default 1)
+--- a/os/vmx.fs
++++ b/os/vmx.fs
+@@ -435,7 +435,7 @@
+ 
+ let hvMsrPermClear (map: int) (msr: int) =
+     let lo = msr &&& 0x1FFF
+-    let hi = msr >>> 13
++    let hi = (msr >>> 13) &&& 0x7FFFF
+     let baseByte = if hi = 0 then 0 elif hi = 0x60000 then 0x800 else 0x1000
+     let bit = lo * 2
+     let a = map + baseByte + bit / 8

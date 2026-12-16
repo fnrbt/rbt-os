@@ -1,14 +1,6 @@
-Track G7 unlanded work (nothing submitted as a wave set). Repo-relative paths. Wave baseline bb5b678924e39d87.
-
-State per file:
-- fakegpu/Core/Media/AvcTables.fs, AvcBits.fs, AvcEnc.fs: the H.264 encoder core. Builds (in the standalone ../enctest project).
-  TESTED: ffmpeg -xerror decodes the output to frames byte-identical to the model's recon on these cases:
-  I+P, CAVLC/CABAC, 1-3 slices, dbk 0/1/2, high profile (8x8 off), QP 10..51, synthetic + testsrc2 320x240.
-- fakegpu/Core/Media/Vdbox.fs: VCS MFX/VDEnc command model plus the MFC status regs. Written, NEVER COMPILED: the .so build was killed while queued.
-- fakegpu/Core/Cs.fs: three small edits vs baseline: Eng.Media member; FAKEGPU_MEDIA_TRACE hook after e.Cmds++;
-  the video type-3 arm routes CmdFlag=4 engines to Vdbox.exec.
-  FakeGpu.Core.fsproj: adds the 4 Media/*.fs before Cs.fs. Do a 3-way merge onto the current baseline; do not copy over it.
-- fakegpu/Core/Media/DERIVED.md: derived-behaviour doc.
-- fakegpu/media/build.sh + vaprobe.c: pinned guest userspace build. WORKS (builds OUT: ffmpeg 8.0.1, iHD 26.1.2, ...).
-- fakegpu/multi/media/{host.sh,guest.sh,check.py}: multi hook plus host judge. Never run in a VM yet.
-Note: building the .so needs gpu/src (in-repo). The overlay checkout lacked it, so the build was done in a private tree copy.
+G7 overlay: EMPTY on purpose (wind-down 2026-12-16).
+All G7 work is in the two pending wave sets (R exports them to docs/handoff/G7/sets/):
+  G7   1216-030947-3531371  (13 files, CQP encode)
+  G7.2 1216-102918-1921625  (--after G7, CBR/VBR via HuC BRC + slice-header rewrite + Cs.fs regAddr mask)
+The working overlay (scratchpad/trackG7/ov, base 2493676ece6dc1df) equals G7+G7.2 composed; nothing unsubmitted.
+The earlier copy here (base bb5b678924e39d87, pre-trace) was stale and has been removed.

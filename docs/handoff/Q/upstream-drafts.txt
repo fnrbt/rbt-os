@@ -60,3 +60,24 @@ Verified: s2idle with rtcwake +3 s resumes on pc, q35, q35+OVMF, and q35 with
 Our test: fakegpu/qemu/test/gate_smokes.sh s2idle.
 Note: with -icount sleep=off, the default -rtc clock=host alarm fires after
 3 *wall* seconds (about 55 guest seconds). Use -rtc clock=vm for guest-time alarms.
+
+== 4. (NOT A DRAFT YET, note only) block/vvfat: assertion in get_cluster_count_for_direntry with fat:32:rw ==
+Seen by J3 (fakegpu/runs/trackJ3-g1/os/qemu-stderr.log), QEMU 11.1.4:
+  block/vvfat.c:1901: get_cluster_count_for_direntry: Assertion `mapping->mode & MODE_DELETED' failed.
+The disk was `fat:32:rw`, and the guest (fsc OS) reportedly only reads it. J3 worked around it with readonly=on.
+Analysis so far:
+- The assert is only reachable from the write-commit path (s->qcow set, i.e. :rw). Some guest
+  write reached vvfat_write and started do_commit -> check_directory_consistency, so "only
+  reads" is probably not literally true. Candidates: the FAT[1] clean/dirty bit, the FSInfo
+  sector, or an access-time update. Next step: log the sectors written.
+- check_directory_consistency found a direntry whose first cluster already belongs to a live
+  (not deleted) mapping. vvfat's rw code assumes every pre-existing mapping was first marked
+  MODE_DELETED by the directory walk, and that assumption breaks here.
+- Upstream status (searched 2026-12-16): no report of this exact assert found. The 2024 series
+  by Amjad Alsharafi ("vvfat: Fix wrong checks for cluster mappings invariant", f60a6f7e, plus
+  the info.file.offset and non-contiguous-read fixes) touched this function and is already in
+  11.1.4, so it does not fix this. Related open vvfat-rw issues: gitlab #4446 (written files
+  read back as zeroes), #2786 (deleting files fails). Upstream treats vvfat rw as fragile.
+- To make it filable: a minimal reproducer (host dir contents + the exact guest writes, e.g.
+  a qemu-io script against fat:32:rw:DIR). Needs user approval before posting, like the others.
+Workaround: readonly=on, or a real FAT image (mkfs.fat + mcopy) when the guest must write.

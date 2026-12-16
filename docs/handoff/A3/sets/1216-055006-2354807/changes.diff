@@ -1,0 +1,177 @@
+--- a/fakegpu/multi/audio/os_check.py
++++ b/fakegpu/multi/audio/os_check.py
+@@ -82,6 +82,15 @@
+     for l in hda:
+         if "FAIL" in l:
+             res(False, l.strip())
++    # buf capabilities: both audio procs hand bufs over explicitly
++    # (ringSendBuf / bufTake, bufCapStrict); any [BUFCAP] line of theirs
++    # (implicit transfer or STRICT denial) is a protocol bug
++    pids = set(re.findall(r"\[HDA\] (?:driver|test) pid=(\d+)", serial))
++    cap = [l for l in serial.splitlines()
++           if "[BUFCAP]" in l and re.search(r" pid=(\d+)", l) and re.search(r" pid=(\d+)", l).group(1) in pids]
++    res(len(pids) == 2 and not cap,
++        f"buf capabilities: driver + client pids {sorted(pids)}, {len(cap)} [BUFCAP] line(s) of theirs"
++        + (": " + cap[0].strip() if cap else ""))
+     if mode in ("display", "both"):
+         disp_checks(serial, qerr, res)
+     if mode == "display":
+--- a/os/hda.fs
++++ b/os/hda.fs
+@@ -642,9 +642,10 @@
+     let dst = (tg (562 + 0)) + (n % audPeriods) * audPeriodBytes
+     let b = ringTryRead (audFillRing 0)
+     if b > 0 then
++        bufTake b |> ignore
+         memCopy dst (bufAddr b) audPeriodBytes
+         ts (572 + 0) ((n + 1) * audPeriodBytes)
+-        if ringTryWriteWake (audDoneRing 0) b = 0 then bufRelease b
++        if ringSendBuf (audDoneRing 0) b = 0 then bufRelease b
+     else
+         memzero dst audPeriodBytes
+         if (tg (566 + 0)) = 0 then ts (544 + 0) ((tg (544 + 0)) + 1)
+@@ -653,9 +654,10 @@
+ let stDeliver (p: int) =
+     let b = ringTryRead (audFillRing 1)
+     if b > 0 then
++        bufTake b |> ignore
+         memCopy (bufAddr b) ((tg (562 + 1)) + p * audPeriodBytes) audPeriodBytes
+         bufSetLen b audPeriodBytes
+-        if ringTryWriteWake (audDoneRing 1) b = 0 then
++        if ringSendBuf (audDoneRing 1) b = 0 then
+             bufRelease b
+             ts (546 + 1) ((tg (546 + 1)) + 1)
+     else ts (546 + 1) ((tg (546 + 1)) + 1)
+@@ -753,6 +755,15 @@
+     hdaW8 (b + sdCtl) 0x1E                       // RUN | IOCE | FEIE | DEIE
+     ts (564 + s) (1)
+ 
++// Client bufs still queued on a stopped stream's fill ring were given to
++// this proc (ringSendBuf): take them and let them go.
++let stFlushFill (s: int) =
++    let mutable b = ringTryRead (audFillRing s)
++    while b > 0 do
++        bufTake b |> ignore
++        bufRelease b
++        b <- ringTryRead (audFillRing s)
++
+ let stStop (s: int) =
+     let b = stBase s
+     hdaW8 (b + sdCtl) 0
+@@ -763,6 +774,7 @@
+     hdaW8 (b + sdSts) 0x1C
+     stCodecOn s 0
+     ts (564 + s) (0)
++    stFlushFill s
+ 
+ // Position: posbuf (DMA side) drives everything; LPIB (link side) trails it
+ // by what sits in the controller FIFO.
+@@ -854,7 +866,7 @@
+             ptrWrite64 (a + i * 8) f.[i]
+             i <- i + 1
+         bufSetLen h (AS_FIELDS * 8)
+-        if ringTryWriteWake audStat h = 0 then bufRelease h
++        if ringSendBuf audStat h = 0 then bufRelease h
+ 
+ let hdaCommand (c: int) =
+     let s = c &&& 0xFF
+@@ -953,6 +965,11 @@
+ // hda*/an*/st* state; without a controller it exits (clients' status
+ // requests then time out).
+ let hdaProc () =
++    // client bufs arrive on the fill rings (given to this proc); capability
++    // rules enforced for it
++    ringSetReader audFill0
++    ringSetReader audFill1
++    bufCapStrict ()
+     if hdaInit () = 0 then putS "[HDA] no HD Audio controller\n"
+     else
+     let evt =
+--- a/os/hda_test.fs
++++ b/os/hda_test.fs
+@@ -64,7 +64,10 @@
+ let atStatusWait (s: int) (ms: int) =
+     ringTryWriteWake audCtl (audCmdStatus ||| s) |> ignore
+     let h = sync (Recv audStat) (atMs ms)
+-    if h > 0 then h else 0
++    if h > 0 then
++        bufTake h |> ignore
++        h
++    else 0
+ let atStatus (s: int) = atStatusWait s 3000
+ 
+ let atGet (s: int) (field: int) =
+@@ -83,7 +86,7 @@
+     while sent < audPeriods do
+         let b = bufAlloc audPeriodBytes
+         atFillBuf b
+-        ringTryWriteWake (audFillRing 0) b |> ignore
++        if ringSendBuf (audFillRing 0) b = 0 then bufRelease b
+         sent <- sent + 1
+     atCmd (audCmdStart ||| 0) |> ignore
+     while sent < periods do
+@@ -93,15 +96,17 @@
+             atFailMsg "playback: no buf back from the driver in 1 s"
+             sent <- periods
+         else
++            bufTake b |> ignore
+             if stallAt > 0 && sent = stallAt then atSleep 600
+             if churn = 1 then atChurn ()
+             atFillBuf b
+-            ringTryWriteWake (audFillRing 0) b |> ignore
++            if ringSendBuf (audFillRing 0) b = 0 then bufRelease b
+             sent <- sent + 1
+     atCmd (audCmdDrain ||| 0) |> ignore
+     // collect the returned bufs
+     let mutable b = ringTryRead (audDoneRing 0)
+     while b > 0 do
++        bufTake b |> ignore
+         bufRelease b
+         b <- ringTryRead (audDoneRing 0)
+ 
+@@ -165,7 +170,8 @@
+     atRecPhase <- -1
+     let mutable i = 0
+     while i < 8 do
+-        ringTryWriteWake (audFillRing 1) (bufAlloc audPeriodBytes) |> ignore
++        let e = bufAlloc audPeriodBytes
++        if e > 0 && ringSendBuf (audFillRing 1) e = 0 then bufRelease e
+         i <- i + 1
+     atCmd (audCmdStart ||| 1) |> ignore
+     let mutable got = 0
+@@ -175,17 +181,16 @@
+             atFailMsg "capture: no data in 1 s"
+             got <- periods
+         else
++            bufTake b |> ignore
+             if stall > 0 && got = 8 then atSleep 400
+             if stall = 0 then atCheckBuf b
+-            ringTryWriteWake (audFillRing 1) b |> ignore
++            if ringSendBuf (audFillRing 1) b = 0 then bufRelease b
+             got <- got + 1
++    // the driver lets go of the empty bufs still queued when it stops
+     atCmd (audCmdStop ||| 1) |> ignore
+-    let mutable b = ringTryRead (audFillRing 1)
++    let mutable b = ringTryRead (audDoneRing 1)
+     while b > 0 do
+-        bufRelease b
+-        b <- ringTryRead (audFillRing 1)
+-    b <- ringTryRead (audDoneRing 1)
+-    while b > 0 do
++        bufTake b |> ignore
+         bufRelease b
+         b <- ringTryRead (audDoneRing 1)
+ 
+@@ -316,6 +321,12 @@
+     if ov1 < 1 then atFailMsg "capture stall without an overrun"
+ 
+ let hdaTestProc () =
++    // bufs from the driver (status records, played / captured periods) are
++    // given to this proc; capability rules enforced for it
++    ringSetReader audStat
++    ringSetReader audDone0
++    ringSetReader audDone1
++    bufCapStrict ()
+     // the driver probes the controller and codecs first
+     let h = atStatusWait 0 15000
+     if h = 0 then putS "[HDA] test: no driver answer (no controller?), not run\n"

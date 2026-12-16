@@ -1,0 +1,5 @@
+OS PORT — LAYER FIRST (08:2x, user direction)
+User principles: 1) abstract hardware details, 2) don't assume compiler/runtime knowledge, 3) use F# units.
+RC is writing the v1 interface layer (lands ~tonight): units.fs, raw.fs (non-AutoOpen Raw module), addr.fs, hw.fs (register blocks, named int<regoff> offsets, typed port I/O, PCI, BAR mapping), dma.fs, time.fs (nowUs, Deadline, syncUs), rt.fs (the ONLY runtime-aware file), stubs.fs (native-entry API).
+Until v1 lands: continue mechanical port parts (types, units on obvious values), but DO NOT invent local helpers. Ask RC (a03f98aecb829e11b) for anything missing.
+Port DONE = hw lint 0 + no certain/likely --int32-report rows + register blocks/DMA/time via the layer + no runtime knowledge outside rt.fs/stubs.fs + units on every dimensioned number. An int->int64 widening alone is rejected in review.

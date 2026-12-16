@@ -1,0 +1,2559 @@
+--- a/fakegpu/harness/accept_modeset.sh
++++ b/fakegpu/harness/accept_modeset.sh
+@@ -34,7 +34,9 @@
+     export EXTRA_MODEL_ARGS
+ fi
+ export TIMEOUT="${TIMEOUT:-60}"
+-export DONE_RE="${DONE_RE-\[fsc\] Ready\.|KERNEL PANIC|\*\*\* system halted}"
++# The modeset runs in the GPU proc after "[fsc] Ready." (set JB): stop on the
++# demo scene, not on Ready, or QEMU is stopped mid-modeset; TIMEOUT is the backstop.
++export DONE_RE="${DONE_RE-\[GFX\] demo scene presented|KERNEL PANIC|\*\*\* system halted}"
+ [[ -n "${CTL_SCRIPT:-}" ]] && export DONE_RE="${DONE_RE_CTL:-\[HPD\] script done|KERNEL PANIC|\*\*\* system halted}"
+ export DUMP_STATE="$WORKDIR/fsc_state.json" DMA_SNAPSHOT_DIR="$WORKDIR/dma"
+ export TRACE="${TRACE:-0}" HW_LINT=1 FRAME_DUMP_DIR="${FRAME_DUMP_DIR-}"
+--- a/fakegpu/harness/accept_os.sh
++++ b/fakegpu/harness/accept_os.sh
+@@ -82,9 +82,11 @@
+ print(" ".join(a))' "$SEED_STATE")
+ export EXTRA_MODEL_ARGS="${EXTRA_MODEL_ARGS:+$EXTRA_MODEL_ARGS }$SINK_ARGS"
+ export TIMEOUT="${TIMEOUT:-40}"
+-# Stop the OS boot once the OS has finished init (or panicked) instead of
+-# waiting out TIMEOUT; DONE_RE="" waits it out.
+-export DONE_RE="${DONE_RE-\[fsc\] Ready\.|KERNEL PANIC|\*\*\* system halted}"
++# Stop the OS boot once the GPU proc has finished the demo (or the OS
++# panicked) instead of waiting out TIMEOUT; DONE_RE="" waits it out. Not
++# "[fsc] Ready.": detect, takeover and the demo run in the GPU proc after it.
++# "kernel log mirrored" comes after the frames and the brightness demo.
++export DONE_RE="${DONE_RE-\[GFX\] kernel log mirrored|KERNEL PANIC|\*\*\* system halted}"
+ export DUMP_STATE="$WORKDIR/fsc_state.json"
+ export DMA_SNAPSHOT_DIR="$WORKDIR/dma"
+ export TRACE="${TRACE:-0}"
+Binary file fakegpu/harness/reference/os_desktop_bochs.png changed
+Binary file fakegpu/harness/reference/os_desktop_virtio.png changed
+--- a/harness/multi/devices/gpu/host.sh
++++ b/harness/multi/devices/gpu/host.sh
+@@ -93,6 +93,9 @@
+         --backend-log "$DEV_DIR/backend.log" --warn-filter "$DEV_KSITE" --json "$DEV_DIR/verdict.json"
+ }
+ 
++# OS early stop: the takeover and demo run in the GPU proc after "[fsc] Ready."
++dev_os_done() { echo '\[GFX\] demo scene presented'; }
++
+ # OS: takeover + demo scene presented, no HWLINT, model PASS.
+ dev_os_check() {
+     grep -a '\[vfio-fakegpu\]\|fsc-intel-gpu' "$QEMU_STDERR" >"$DEV_DIR/backend.log"
+--- a/os/ap.fs
++++ b/os/ap.fs
+@@ -943,9 +943,7 @@
+     panicSerialReport cpu pid
+     panicDrawAll cpu pid
+     putS "*** system halted ***\n"
+-    if gpuReady = 1 && gpuBackend <> 2 then
+-        let _ = gpuDoFlush 0 0 gpuFbWidth gpuFbHeight   // virtio etc.: best effort, last
+-        ()
++    gpuPanicFlush ()   // gpu_main.fs: virtio-gpu transfer + flush, no closures (best effort, last)
+     putS "press R to reboot, P to power off (PS/2 keyboard)\n"
+     cpuCli ()
+     panicWaitKey ()
+--- a/os/files.txt
++++ b/os/files.txt
+@@ -18,7 +18,6 @@
+ os/gpu_drv.fs
+ fakegpu/regs/intel_regs.fs
+ os/font.fs
+-os/gfx.fs
+ os/gpu_virtio.fs
+ os/intel_vbt.fs
+ os/gpu_intel.fs
+@@ -45,6 +44,10 @@
+ os/net.fs
+ os/udp.fs
+ os/tcp.fs
++os/gpu_disp.fs
++os/gfx.fs
++os/gpu_comp.fs
++os/gpu_main.fs
+ fakenic/regs/igc_regs.fs
+ os/igc.fs
+ os/igc_test.fs
+--- a/os/gfx.fs
++++ b/os/gfx.fs
+@@ -4,7 +4,7 @@
+ // ============================================================================
+ // Drawing layer over whatever GPU backend is bound (gpu_drv.fs globals):
+ // rects, copies, lines, 8x16 text (os/font.fs), a scrolling text console,
+-// and gfxPresent (dirty-rect present through gpuDoFlush).
++// and gfxPresent (dirty-rect present through gpuFlush).
+ //
+ // All drawing goes to gpuFbAddr (the backend's draw / back buffer) and marks
+ // gpu_drv's dirty box.  Nothing is visible until gfxPresent ().
+@@ -17,7 +17,7 @@
+ 
+ // --- Rectangles ---
+ let gfxFill (x: int) (y: int) (w: int) (h: int) (c: int) =
+-    let _ = gpuDoFillRect x y w h c
++    let _ = gpuFillRect x y w h c
+     ()
+ 
+ let gfxRectOutline (x: int) (y: int) (w: int) (h: int) (c: int) =
+@@ -30,7 +30,7 @@
+ 
+ // Blit from another surface into the framebuffer (backend fast path).
+ let gfxBlit (src: int) (srcStride: int) (sx: int) (sy: int) (dx: int) (dy: int) (w: int) (h: int) =
+-    let _ = gpuDoBlit src sx sy dx dy w h srcStride
++    let _ = gpuBlit src sx sy dx dy w h srcStride
+     ()
+ 
+ // Copy a rect inside the framebuffer.  Overlap-safe when moving up
+@@ -41,6 +41,7 @@
+         let src = gpuFbAddr + (sy + r) * gpuFbStride + sx * 4
+         let dst = gpuFbAddr + (dy + r) * gpuFbStride + dx * 4
+         gpuCopySpan dst src w
++        gpuYieldPoint ()
+         r <- r + 1
+ 
+ let gfxCopyRowsUp (sx: int) (sy: int) (dx: int) (dy: int) (w: int) (h: int) =
+@@ -49,6 +50,7 @@
+         let src = gpuFbAddr + (sy + r) * gpuFbStride + sx * 4
+         let dst = gpuFbAddr + (dy + r) * gpuFbStride + dx * 4
+         gpuCopySpan dst src w
++        gpuYieldPoint ()
+         r <- r - 1
+ 
+ // Source and destination must lie inside the framebuffer (no clipping).
+@@ -186,7 +188,7 @@
+     if gpuDirtyAny = 1 then
+         let x = gpuDirtyX0
+         let y = gpuDirtyY0
+-        let _ = gpuDoFlush x y (gpuDirtyX1 - x) (gpuDirtyY1 - y)
++        let _ = gpuFlush x y (gpuDirtyX1 - x) (gpuDirtyY1 - y)
+         ()
+ 
+ // ============================================================================
+@@ -226,16 +228,19 @@
+     gfxFill conX (conY + (conRows - 1) * 16) w 16 conBg
+     conScrolls <- conScrolls + 1
+ 
++let mutable conBatch = 0      // 1: scrolling was done up front (conDrainQueued)
++
+ let conNewline () =
+     conCol <- 0
+     conRow <- conRow + 1
+     if conRow >= conRows then
+-        conScroll ()
++        if conBatch = 0 then conScroll ()
+         conRow <- conRows - 1
+ 
++// conRow < 0: a line that scrolled off within the current batch (not drawn).
+ let conGlyph (c: int) =
+     if conCol >= conCols then conNewline ()
+-    gfxChar (conX + conCol * 8) (conY + conRow * 16) c conFg conBg
++    if conRow >= 0 then gfxChar (conX + conCol * 8) (conY + conRow * 16) c conFg conBg
+     conCol <- conCol + 1
+ 
+ let conPutcOn (c: int) =
+@@ -278,16 +283,87 @@
+ 
+ let conFlush () = gfxPresent ()
+ 
++// ----------------------------------------------------------------------------
++// Batched rendering of the GPU proc's log queue (gpu_drv.fs gpuConDrain):
++// simulate the cursor over the queued bytes to count the scrolls, scroll once
++// by that many lines, then draw the bytes with scrolling off (lines that
++// scrolled off within the batch are skipped).  One band move per batch
++// instead of one per line.
++// ----------------------------------------------------------------------------
++let mutable conSimCol = 0
++let mutable conSimRow = 0
++let mutable conSimK = 0
++
++let conSimNewline () =
++    conSimCol <- 0
++    conSimRow <- conSimRow + 1
++    if conSimRow >= conRows then
++        conSimK <- conSimK + 1
++        conSimRow <- conRows - 1
++
++let conSimByte (c: int) =
++    if c = 10 then conSimNewline ()
++    elif c = 13 then conSimCol <- 0
++    else
++        if conSimCol >= conCols then conSimNewline ()
++        conSimCol <- conSimCol + 1
++
++let conSimScrolls (t0: int) (n: int) =
++    conSimCol <- conCol
++    conSimRow <- conRow
++    conSimK <- 0
++    let mutable i = 0
++    while i < n do
++        conSimByte (gpuLogByte (t0 + i))
++        i <- i + 1
++    conSimK
++
++let conScrollBy (k: int) =
++    let w = conCols * 8
++    if k >= conRows then gfxFill conX conY w (conRows * 16) conBg
++    else
++        gfxCopyRect conX (conY + 16 * k) conX conY w ((conRows - k) * 16)
++        gfxFill conX (conY + (conRows - k) * 16) w (16 * k) conBg
++    conScrolls <- conScrolls + k
++    conRow <- conRow - k
++
++let conDrainBytes (t0: int) (n: int) =
++    let mutable i = 0
++    while i < n do
++        conPutc (gpuLogByte (t0 + i))
++        gpuYieldPoint ()
++        i <- i + 1
++
++let conDrainQueued () =
++    let n = gpuMin (gpuLogAvail ()) 16384
++    let t0 = gpuLogTail
++    let k = conSimScrolls t0 n
++    if k > 0 then conScrollBy k
++    conBatch <- 1
++    conDrainBytes t0 n
++    conBatch <- 0
++    gpuLogTail <- t0 + n
++    gpuConBytes <- gpuConBytes + n
++
+ // ============================================================================
+ // Demo scene (deterministic: the visual acceptance test compares it with a
+ // golden image).  Scales with the mode; clipped on small framebuffers.
+ // ============================================================================
++// One subtitle per backend (Intel's is the one in the Intel goldens).
++let gfxDemoSubtitle (x: int) =
++    let s =
++        if gpuBackend = 2 then "- Intel display takeover, double-buffered, dirty-rect present"
++        elif gpuBackend = 1 then "- virtio-gpu 2D, dirty-rect transfer + flush"
++        elif gpuBackend = 4 then "- UEFI GOP framebuffer (bochs/std VGA)"
++        else "- framebuffer"
++    let _ = gfxText x 8 s 0x90C8FF 0x101828
++    ()
++
+ let gfxDemoTitle (w: int) =
+     gfxFill 0 0 w 32 0x101828
+     gfxFill 0 32 w 2 0x40A0FF
+     let x = gfxText 12 8 "fsc OS" 0xFFFFFF 0x101828
+-    let _ = gfxText (x + 8) 8 "- Intel display takeover, double-buffered, dirty-rect present" 0x90C8FF 0x101828
+-    ()
++    gfxDemoSubtitle (x + 8)
+ 
+ // Layout from the mode (gfxLayout): the 1024x768 golden is the reference
+ // (fan r=120 at (680,200), frame box at (560,340), log band from y=518).
+@@ -411,17 +487,13 @@
+             i <- i + 1
+ 
+ // ============================================================================
+-// Kernel log mirror: base.fs putc hands every byte to putcHook once
+-// putcHookActive = 1.  The log gets its own console band at the bottom of the
+-// screen (below the demo scene, sized to what is left of the mode), enabled
+-// only after the demo scene and the animation, so everything above the band
+-// stays deterministic; the visual acceptance test masks the band
+-// (accept_os.sh takes the rectangle from the "band=" log line).
+-// One present per line (the hook sees CR before LF; CR only rewinds).
+-// ============================================================================
+-let gfxLogPutc (c: int) =
+-    conPutc c
+-    if c = 10 then gfxPresent ()
++// Kernel log console: a band at the bottom of the screen (below the demo
++// scene, sized to what is left of the mode), set up in the GPU proc after
++// the demo scene and the animation, so everything above the band stays
++// deterministic; the visual acceptance test masks the band (accept_os.sh
++// takes the rectangle from the "band=" log line).  The GPU proc tails the
++// log ring into it (gpu_drv.fs gpuConDrain); putc never draws.
++// ============================================================================
+ 
+ let gfxLogMirrorOn () =
+     if gfxReady () = 1 then
+@@ -440,8 +512,8 @@
+         putS " rows="
+         putd rows
+         nl ()
+-        putcHook <- gfxLogPutc
+-        putcHookActive <- 1
++        gpuConBandY <- top                 // the GPU proc adopts the band as a surface
++        gpuConBandH <- gpuFbHeight - top
+ 
+ // Called once after gpuDetect: incremental demo frames, then the log mirror.
+ // Laptop panels: step the backlight (30%, 70%) once the demo is up, then
+@@ -455,74 +527,3 @@
+         putS "[GFX] brightness demo: 30% -> 70% -> "
+         putd orig
+         putS "% (as found)\n"
+-
+-// ============================================================================
+-// Compositor demo client (gpu_drv.fs GPU_SURF_*): surfaces are bufs, painted
+-// by the client and handed to the GPU proc.  Off by default (it changes the
+-// screen, so the demo goldens would not hold); QEMU
+-// -fw_cfg name=opt/fsc/compdemo,string=1 turns it on.  It runs as its own
+-// proc once the scheduler starts and the GPU proc is up.
+-// ============================================================================
+-let mutable gfxCompDemoForce = 0
+-
+-let gfxSurfPaint (h: int) (w: int) (hh: int) (c0: int) (c1: int) (edge: int) =
+-    let p0 = bufAddr h
+-    let stride = w * 4
+-    let mutable y = 0
+-    while y < hh do
+-        let c = if y < 3 || y >= hh - 3 then edge else gfxLerpRgb c0 c1 y hh
+-        let row = p0 + y * stride
+-        let mutable x = 0
+-        while x < w do
+-            let px = if x < 3 || x >= w - 3 then edge else c
+-            ptrWrite32 (row + x * 4) px
+-            x <- x + 1
+-        y <- y + 1
+-
+-let gfxCompLog (what: string) (rc: int) =
+-    putS "[GFX] compositor client: "
+-    putS what
+-    putS " -> "
+-    putd rc
+-    nl ()
+-
+-let gfxCompSurf (w: int) (h: int) (c0: int) (c1: int) =
+-    let b = bufAlloc (w * h * 4)
+-    if b <> 0 then gfxSurfPaint b w h c0 c1 0xFFFFFF
+-    b
+-
+-let gfxCompClient () =
+-    let mutable spins = 0
+-    while gpuReqRingG = 0 && spins < 100000 do
+-        yield_ ()
+-        spins <- spins + 1
+-    let a = gpuCall GPU_SURF_CREATE 120 140 320 200
+-    gfxCompLog "create A 320x200 at 120,140" a
+-    gfxCompLog "present A blue" (gpuCall GPU_SURF_PRESENT a (gfxCompSurf 320 200 0x2050C0 0x60A0FF) 0 0)
+-    gfxCompLog "present A green (replaces blue)" (gpuCall GPU_SURF_PRESENT a (gfxCompSurf 320 200 0x208040 0x80E0A0) 0 0)
+-    let b = gpuCall GPU_SURF_CREATE 300 220 260 160
+-    gfxCompLog "create B 260x160 at 300,220" b
+-    gfxCompLog "present B orange (over A)" (gpuCall GPU_SURF_PRESENT b (gfxCompSurf 260 160 0xC06020 0xFFC080) 0 0)
+-    gfxCompLog "move A to 160,180" (gpuCall GPU_SURF_MOVE a 160 180 0)
+-    gfxCompLog "destroy B" (gpuCall GPU_SURF_DESTROY b 0 0 0)
+-    gfxCompLog "present to a stale sid" (gpuCall GPU_SURF_PRESENT b (gfxCompSurf 16 16 0 0) 0 0)
+-    putS "[GFX] compositor client done: composes="
+-    putd gpuSurfComposes
+-    putS " bufs released by the GPU proc="
+-    putd gpuSurfReleased
+-    nl ()
+-    bufStatsPrint ()
+-
+-let gfxCompDemoStart () =
+-    let on = if gfxCompDemoForce = 1 || fwcfgFind "opt/fsc/compdemo" <> 0 then 1 else 0
+-    if on = 1 && gfxReady () = 1 then
+-        let pid = spawnWith 0 0 0 gfxCompClient
+-        putS "[GFX] compositor demo client pid="
+-        putd pid
+-        nl ()
+-
+-let gfxAfterBind () =
+-    gfxDemoAnimate ()
+-    gfxBrightnessDemo ()
+-    gfxLogMirrorOn ()
+-    gfxCompDemoStart ()
+--- a/os/gpu_amd.fs
++++ b/os/gpu_amd.fs
+@@ -19,4 +19,3 @@
+         putS "[GPU-AMD] Using GOP framebuffer\n"
+         gpuReady <- 1
+ 
+-gpuBindAmd <- fun () -> amdGpuBind ()
+--- a/os/gpu_comp.fs
++++ b/os/gpu_comp.fs
+@@ -0,0 +1,666 @@
++[<AutoOpen>]
++module GpuComp
++
++// ============================================================================
++// Compositor (track J).  Client surfaces are bufs (ipc.fs).  A client draws
++// into a buf and hands one reference to the GPU proc with GPU_SURF_PRESENT
++// (a hand-off: the client does not release it).  The GPU proc composes every
++// surface -- slot order is z order, back to front -- over the desktop colour
++// into the draw buffer and presents the damaged box (a flip on Intel).  It
++// keeps each surface's current buf until the next present replaces it or
++// the surface is destroyed, so moves and overlaps recompose without the
++// client; the replaced buf is released right after the compose that stops
++// showing it.  Screen work runs under the GPU proc's screen lock (state
++// buf +2056); only the GPU proc draws.
++//
++// Requests: [op][a][b][c][d] (i32), reply [rc]:
++//   GPU_SURF_CREATE  x y w h       -> sid, or -1 (table full / bad size)
++//   GPU_SURF_PRESENT sid buf stride -> 1, or 0 (bad sid / buf too small: the
++//                                      reference is released anyway)
++//   GPU_SURF_MOVE    sid x y        -> 1 / 0
++//   GPU_SURF_DESTROY sid            -> 1 / 0
++// ============================================================================
++let GPU_SURF_CREATE  = 12
++let GPU_SURF_PRESENT = 13
++let GPU_SURF_MOVE    = 14
++let GPU_SURF_DESTROY = 15
++let gpuSurfMax = 8
++let gpuSurfBg = 0x1E2430
++let mutable gpuSurfTab = 0          // state buf: +0 gpuSurfMax slots x 16 i64 (used buf x y w h stride owner
++                                    // raw pendBuf pendFence pendStride), +1024 client slots,
++                                    // +2048 connect lock, +2056 screen lock, +2072 wake flag
++let mutable gpuSurfComposes = 0
++// GT fence test for fenced presents: J3's gpuFenceDone (gpu_bo.fs, a
++// lock-free read of the timeline breadcrumb).  GT work itself goes by
++// message to gtReqRing.
++let gpuFenceSignaled (f: int) = gpuFenceDone f
++// Output service (J2: hotplug detect/report, a library run in this proc):
++// the GPU proc loop runs gpuOutServiceMaybe at least every gpuOutPeriodUs.
++// J2's code is called directly from here (no hooks): mdHpdService
++// (intel_hpd.fs) is a no-op unless the Intel hotplug service is on.
++let gpuOutPeriodUs = 20000
++let mutable gpuOutSvcT = 0
++let mutable gpuOutSvcRuns = 0
++let gpuOutServiceMaybe () =
++    let now = cpuRdtsc ()
++    if now - gpuOutSvcT >= gpuOutPeriodUs * tscPerUs then
++        gpuOutSvcT <- now
++        gpuOutSvcRuns <- gpuOutSvcRuns + 1
++        if gpuBackend = 2 && mdCoreUp = 1 then mdHpdService ()
++let mutable gpuSurfReleased = 0
++
++let gpuSurfF (sid: int) (f: int) = gpuSurfTab + sid * 128 + f * 8
++let gpuSurfGet (sid: int) (f: int) = ptrRead64 (gpuSurfF sid f)
++let gpuSurfSet (sid: int) (f: int) (v: int) = ptrWrite64 (gpuSurfF sid f) v
++
++let gpuSurfInit () =
++    if gpuSurfTab = 0 then
++        let h = bufAlloc 4096
++        if h <> 0 then
++            bufFill h 0 4096 0
++            gpuSurfTab <- bufAddr h
++
++// Screen work happens only in the GPU proc once it runs (the console is a
++// surface then, see gpuConAdopt); the lock guards against anything else.
++let gpuScreenLock () = spinLock (gpuSurfTab + 2056)
++let gpuScreenUnlock () = spinUnlock (gpuSurfTab + 2056)
++
++// Pixels of a surface: its buf, or raw kernel memory (the console store).
++let gpuSurfPix (s: int) =
++    let b = gpuSurfGet s 1
++    if b <> 0 then bufAddr b else gpuSurfGet s 8
++
++let gpuSurfBlitBox (s: int) (bx0: int) (by0: int) (bx1: int) (by1: int) =
++    if gpuSurfGet s 0 = 1 && gpuSurfPix s <> 0 then
++        let x = gpuSurfGet s 2
++        let y = gpuSurfGet s 3
++        let ix0 = gpuMax bx0 x
++        let iy0 = gpuMax by0 y
++        let ix1 = gpuMin bx1 (x + gpuSurfGet s 4)
++        let iy1 = gpuMin by1 (y + gpuSurfGet s 5)
++        if ix1 > ix0 && iy1 > iy0 then
++            let _ = gpuBlit (gpuSurfPix s) (ix0 - x) (iy0 - y) ix0 iy0 (ix1 - ix0) (iy1 - iy0) (gpuSurfGet s 6)
++            ()
++
++// Recompose a screen box: desktop colour, then every surface back to front.
++let gpuSurfComposeBox (x0: int) (y0: int) (x1: int) (y1: int) =
++    let cx0 = gpuClamp x0 0 gpuFbWidth
++    let cy0 = gpuClamp y0 0 gpuFbHeight
++    let cx1 = gpuClamp x1 0 gpuFbWidth
++    let cy1 = gpuClamp y1 0 gpuFbHeight
++    if cx1 > cx0 && cy1 > cy0 then
++        let _ = gpuFillRect cx0 cy0 (cx1 - cx0) (cy1 - cy0) gpuSurfBg
++        let mutable s = 0
++        while s < gpuSurfMax do
++            gpuSurfBlitBox s cx0 cy0 cx1 cy1
++            s <- s + 1
++        gpuSurfComposes <- gpuSurfComposes + 1
++
++let gpuSurfComposeSlot (s: int) =
++    let x = gpuSurfGet s 2
++    let y = gpuSurfGet s 3
++    gpuSurfComposeBox x y (x + gpuSurfGet s 4) (y + gpuSurfGet s 5)
++
++let gpuSurfFlushDirty () =
++    if gpuDirtyAny = 1 then
++        let x = gpuDirtyX0
++        let y = gpuDirtyY0
++        let _ = gpuFlush x y (gpuDirtyX1 - x) (gpuDirtyY1 - y)
++        ()
++
++let gpuSurfOk (sid: int) = if gpuSurfTab <> 0 && sid >= 0 && sid < gpuSurfMax && gpuSurfGet sid 0 = 1 then 1 else 0
++// owner 0 = the kernel ring, c + 1 = client c: a client may only touch its own surfaces.
++let gpuSurfMine (sid: int) (owner: int) = if gpuSurfOk sid = 1 && gpuSurfGet sid 7 = owner then 1 else 0
++
++let gpuSurfRelease (h: int) =
++    if h <> 0 then
++        bufRelease h
++        gpuSurfReleased <- gpuSurfReleased + 1
++
++let gpuSurfCreate (owner: int) (x: int) (y: int) (w: int) (h: int) =
++    gpuSurfInit ()
++    let mutable sid = -1
++    let mutable s = 0
++    while s < gpuSurfMax && gpuSurfTab <> 0 do
++        if sid < 0 && gpuSurfGet s 0 = 0 then sid <- s
++        s <- s + 1
++    if sid >= 0 && w > 0 && h > 0 then
++        gpuSurfSet sid 0 1
++        gpuSurfSet sid 1 0
++        gpuSurfSet sid 2 x
++        gpuSurfSet sid 3 y
++        gpuSurfSet sid 4 w
++        gpuSurfSet sid 5 h
++        gpuSurfSet sid 6 (w * 4)
++        gpuSurfSet sid 7 owner
++        gpuSurfSet sid 8 0
++        gpuSurfSet sid 9 0
++        sid
++    else -1
++
++// Show buf on sid now: compose, present, release the buf it replaces.
++let gpuSurfShow (sid: int) (buf: int) (stride: int) =
++    let old = gpuSurfGet sid 1
++    gpuSurfSet sid 1 buf
++    gpuSurfSet sid 6 stride
++    gpuScreenLock ()
++    gpuSurfComposeSlot sid
++    gpuSurfFlushDirty ()
++    gpuScreenUnlock ()
++    gpuSurfRelease old
++
++// Fenced present whose fence has not signalled: park the buf (a newer one
++// replaces and releases it); gpuSurfPromote shows it once the fence fires.
++let gpuSurfPark (sid: int) (buf: int) (stride: int) (fence: int) =
++    let pend = gpuSurfGet sid 9
++    gpuSurfSet sid 9 buf
++    gpuSurfSet sid 10 fence
++    gpuSurfSet sid 11 stride
++    gpuSurfRelease pend
++
++let gpuSurfPromote () =
++    let mutable s = 0
++    while s < gpuSurfMax && gpuSurfTab <> 0 do
++        let pend = gpuSurfGet s 9
++        if pend <> 0 && gpuFenceSignaled (gpuSurfGet s 10) = 1 then
++            gpuSurfSet s 9 0
++            gpuSurfShow s pend (gpuSurfGet s 11)
++        s <- s + 1
++
++let gpuSurfPresent (owner: int) (sid: int) (buf: int) (stride0: int) (fence: int) =
++    let ok = gpuSurfMine sid owner
++    let w = if ok = 1 then gpuSurfGet sid 4 else 0
++    let h = if ok = 1 then gpuSurfGet sid 5 else 0
++    let stride = if stride0 > 0 then stride0 else w * 4
++    let fits = if ok = 1 && bufValid buf = 1 && stride >= w * 4 && bufCap buf >= stride * h then 1 else 0
++    if fits = 0 then
++        if bufValid buf = 1 then gpuSurfRelease buf
++        0
++    elif fence <> 0 && gpuFenceSignaled fence = 0 then
++        gpuSurfPark sid buf stride fence
++        1
++    else
++        gpuSurfShow sid buf stride
++        1
++
++let gpuSurfMove (owner: int) (sid: int) (nx: int) (ny: int) =
++    if gpuSurfMine sid owner = 0 then 0
++    else
++    gpuScreenLock ()
++    let ox = gpuSurfGet sid 2
++    let oy = gpuSurfGet sid 3
++    gpuSurfSet sid 2 nx
++    gpuSurfSet sid 3 ny
++    gpuSurfComposeBox ox oy (ox + gpuSurfGet sid 4) (oy + gpuSurfGet sid 5)
++    gpuSurfComposeSlot sid
++    gpuSurfFlushDirty ()
++    gpuScreenUnlock ()
++    1
++
++// Remove a surface whoever owns it (destroy request, client reaping).
++let gpuSurfDrop (sid: int) =
++    let pend = gpuSurfGet sid 9
++    gpuSurfSet sid 9 0
++    gpuSurfRelease pend
++    let old = gpuSurfGet sid 1
++    gpuScreenLock ()
++    gpuSurfSet sid 0 0
++    gpuSurfSet sid 1 0
++    gpuSurfComposeSlot sid
++    gpuSurfFlushDirty ()
++    gpuScreenUnlock ()
++    gpuSurfRelease old
++    1
++
++let gpuSurfDestroy (owner: int) (sid: int) =
++    if gpuSurfMine sid owner = 0 then 0 else gpuSurfDrop sid
++
++// ============================================================================
++// GPU clients.  Rings are SPSC, so every client gets its own request/reply
++// ring pair.  Handshake: the client creates both rings and sends GPU_CONNECT
++// [op][pid][req:i64 @8][resp:i64 @16] on the shared connect ring (producers
++// serialised by a lock word); the reply on its own reply ring is [cid][lease].
++// The lease is a small buf: the GPU proc keeps one reference and hands the
++// other to the client, which holds it as a BufRef (gpuConnect).  When the
++// client exits (or drops its GpuConn), M's exit cleaners release that
++// reference; the GPU proc sees the lease back at one reference and reaps the
++// client: its surfaces are destroyed (bufs released, screen recomposed), its
++// rings drained and freed.  The GPU proc wakes at least every gpuOutPeriodUs.
++// ============================================================================
++let GPU_CONNECT = 16
++let GPU_SET_BRIGHTNESS = 17         // percent -> 1, or 0 (no backlight)
++// 0 = starting (bind in progress), 1 = serving, -1 = no display (clients fail fast)
++let mutable gpuState = 0
++// Scanout as bound (written once by the GPU proc after the bind, then only
++// read): for the panic screen, which must not follow gpuFbAddr while the GPU
++// proc has the drawing target switched to an off-screen store.
++let mutable gpuScanAddr = 0
++let mutable gpuScanStride = 0
++let mutable gpuScanW = 0
++let mutable gpuScanH = 0
++let gpuCliMax = 8
++let gpuTagShift = 40                // sync value tag: 0 kernel ring, 1 connect, 3 wake, 4 + c client c
++let mutable gpuProcPid = 0
++let mutable gpuConnRing = 0
++let mutable gpuCliConnects = 0
++let mutable gpuCliReaped = 0
++
++let gpuCliF (c: int) (f: int) = gpuSurfTab + 1024 + c * 64 + f * 8  // used req resp lease pid
++let gpuCliGet (c: int) (f: int) = ptrRead64 (gpuCliF c f)
++let gpuCliSet (c: int) (f: int) (v: int) = ptrWrite64 (gpuCliF c f) v
++let gpuConnLockAddr () = gpuSurfTab + 2048
++
++let gpuCliFree () =
++    let mutable cid = -1
++    let mutable c = 0
++    while c < gpuCliMax do
++        if cid < 0 && gpuCliGet c 0 = 0 then cid <- c
++        c <- c + 1
++    cid
++
++let gpuCliLog (c: int) (pid: int) (what: string) =
++    putS "[GPU-P] client "
++    putd c
++    putS " (pid "
++    putd pid
++    putS ") "
++    putS what
++    nl ()
++
++let gpuCliAdd (c: int) (req: int) (resp: int) (lease: int) (pid: int) =
++    gpuCliSet c 1 req
++    gpuCliSet c 2 resp
++    gpuCliSet c 3 lease
++    gpuCliSet c 4 pid
++    gpuCliSet c 0 1
++    bufRetain lease                 // the client's reference, handed over in the reply
++    gpuCliConnects <- gpuCliConnects + 1
++    gpuCliLog c pid "connected"
++
++let gpuCliAccept (msg: int) =
++    let pid = msgReadI32 msg 4
++    let req = msgReadI64 msg 8
++    let resp = msgReadI64 msg 16
++    msgRelease msg
++    let c = gpuCliFree ()
++    let lease = if c >= 0 then bufAlloc 64 else 0
++    if lease <> 0 then gpuCliAdd c req resp lease pid
++    let r = msgAlloc 32
++    if r > 0 then
++        msgWriteI32 r 0 (if lease <> 0 then c else -1)
++        msgWriteI32 r 4 lease
++        let _ = ringTryWriteWake resp r
++        ()
++
++let gpuCliDrainRing (rb: int) =
++    let mutable m = ringTryRead rb
++    while m <> NOT_READY do
++        if m > 0 then msgRelease m
++        m <- ringTryRead rb
++
++let gpuCliDropSurfaces (owner: int) =
++    let mutable s = 0
++    while s < gpuSurfMax do
++        if gpuSurfMine s owner = 1 then
++            let _ = gpuSurfDrop s
++            ()
++        s <- s + 1
++
++let gpuCliDrop (c: int) =
++    gpuCliDropSurfaces (c + 1)
++    gpuCliDrainRing (gpuCliGet c 1)
++    gpuCliDrainRing (gpuCliGet c 2)
++    pageFree (gpuCliGet c 1)
++    pageFree (gpuCliGet c 2)
++    bufRelease (gpuCliGet c 3)
++    gpuCliSet c 0 0
++    gpuCliReaped <- gpuCliReaped + 1
++    gpuCliLog c (gpuCliGet c 4) "gone: surfaces destroyed, bufs released"
++
++let gpuCliReapAll () =
++    let mutable c = 0
++    while c < gpuCliMax && gpuSurfTab <> 0 do
++        if gpuCliGet c 0 = 1 && bufRefs (gpuCliGet c 3) <= 1 then gpuCliDrop c
++        c <- c + 1
++
++let rec gpuEvtClients (c: int) (acc: Event) : Event =
++    if c >= gpuCliMax then acc
++    elif gpuCliGet c 0 = 1 then
++        let tag = (c + 4) <<< gpuTagShift
++        gpuEvtClients (c + 1) (Choose(Wrap(Recv (gpuCliGet c 1), fun m -> m ||| tag), acc))
++    else gpuEvtClients (c + 1) acc
++
++// Wake flag (+2072: [flag:i32][waiter state addr:i32], the WaitFlag
++// protocol): an ISR sets the flag and moves the waiter SLEEPING -> READY with
++// lock cmpxchg; procs call gpuKick.  The GPU proc then re-checks fences.
++let gpuWakeFlagAddr () = gpuSurfTab + 2072
++
++let gpuKick () =
++    if gpuSurfTab <> 0 then
++        let f = gpuWakeFlagAddr ()
++        ptrWrite32 f 1
++        let st = ptrRead32 (f + 4)
++        if st <> 0 then
++            spinLock schedLock
++            if ptrRead64 st = PROC_SLEEPING then ptrWrite64 st PROC_READY
++            spinUnlock schedLock
++
++let gpuWaitEvt (reqRing: int) =
++    let base0 = Choose(Recv reqRing, Wrap(Recv gpuConnRing, fun m -> m ||| (1 <<< gpuTagShift)))
++    let base1 = Choose(Wrap(WaitFlag (gpuWakeFlagAddr ()), fun _ -> 3 <<< gpuTagShift), base0)
++    gpuEvtClients 0 base1
++
++// One request -> reply fields in resp (owner: 0 kernel ring, c + 1 client c).
++let gpuHandle (msg: int) (owner: int) (resp: int) =
++    let reqOp = msgReadI32 msg 0   // (not `op`: collides with an fsc temporary before K's naming fix)
++    if reqOp = GPU_GET_INFO then
++        msgWriteI32 resp 0 1  // status OK
++        msgWriteI32 resp 4 gpuFbWidth
++        msgWriteI32 resp 8 gpuFbHeight
++        msgWriteI32 resp 12 gpuFbStride
++        msgWriteI32 resp 16 gpuFbAddr
++        msgWriteI32 resp 20 gpuBackend
++    elif reqOp = GPU_SET_MODE then
++        let w = msgReadI32 msg 4
++        let h = msgReadI32 msg 8
++        let bpp = msgReadI32 msg 12
++        let rc = gpuSetMode w h bpp
++        msgWriteI32 resp 0 rc
++    elif reqOp = GPU_FILL_RECT then
++        let x = msgReadI32 msg 4
++        let y = msgReadI32 msg 8
++        let w = msgReadI32 msg 12
++        let h = msgReadI32 msg 16
++        let c = msgReadI32 msg 20
++        let rc = gpuFillRect x y w h c
++        msgWriteI32 resp 0 rc
++    elif reqOp = GPU_FLIP then
++        let buf = msgReadI32 msg 4
++        let rc = gpuFlip buf
++        msgWriteI32 resp 0 rc
++    elif reqOp = GPU_FLUSH then
++        let x = msgReadI32 msg 4
++        let y = msgReadI32 msg 8
++        let w = msgReadI32 msg 12
++        let h = msgReadI32 msg 16
++        let rc = gpuFlush x y w h
++        msgWriteI32 resp 0 rc
++    elif reqOp = GPU_BLIT then
++        let sf = msgReadI32 msg 4
++        let sx = msgReadI32 msg 8
++        let sy = msgReadI32 msg 12
++        let dx = msgReadI32 msg 16
++        let dy = msgReadI32 msg 20
++        let w  = msgReadI32 msg 24
++        let h  = msgReadI32 msg 28
++        let ss = if msgReadI32 msg 32 > 0 then msgReadI32 msg 32 else gpuFbStride
++        let rc = gpuBlit sf sx sy dx dy w h ss
++        msgWriteI32 resp 0 rc
++    elif reqOp = GPU_SURF_CREATE then
++        msgWriteI32 resp 0 (gpuSurfCreate owner (msgReadI32 msg 4) (msgReadI32 msg 8) (msgReadI32 msg 12) (msgReadI32 msg 16))
++    elif reqOp = GPU_SURF_PRESENT then
++        msgWriteI32 resp 0 (gpuSurfPresent owner (msgReadI32 msg 4) (msgReadI32 msg 8) (msgReadI32 msg 12) (msgReadI32 msg 16))
++    elif reqOp = GPU_SURF_MOVE then
++        msgWriteI32 resp 0 (gpuSurfMove owner (msgReadI32 msg 4) (msgReadI32 msg 8) (msgReadI32 msg 12))
++    elif reqOp = GPU_SURF_DESTROY then
++        msgWriteI32 resp 0 (gpuSurfDestroy owner (msgReadI32 msg 4))
++    elif reqOp = GPU_SET_BRIGHTNESS then
++        msgWriteI32 resp 0 (gpuSetBrightness (msgReadI32 msg 4))
++    else
++        msgWriteI32 resp 0 0  // unknown op
++
++let gpuServe (v: int) (reqRing: int) (respRing: int) =
++    let tag = v >>> gpuTagShift
++    let msg = v &&& ((1 <<< gpuTagShift) - 1)
++    if tag = 1 then gpuCliAccept msg
++    elif tag = 3 then ()
++    else
++    let c = tag - 4
++    let replyRing = if tag = 0 then respRing else gpuCliGet c 2
++    let owner = if tag = 0 then 0 else c + 1
++    let resp = msgAlloc 32
++    if resp > 0 then
++        gpuHandle msg owner resp
++        msgRelease msg
++        let _ = ringTryWriteWake replyRing resp
++        ()
++    else
++        msgRelease msg
++
++// ============================================================================
++// Kernel console as a surface (track J).  putc only appends to base.fs's
++// log ring (logRingPos counts every byte ever written); nothing draws on the
++// printing CPU.  The GPU proc owns the console: gpuConAdopt (at its start,
++// after the bind) allocates a kernel store for the band (it can exceed a
++// buf's 2 MiB) and registers it as the bottom surface.  At every wake
++// (requests, or every gpuOutPeriodUs) the GPU proc tails the ring from
++// gpuLogTail to logRingPos, renders the new bytes into the store with gfx's
++// console renderer (drawing target temporarily switched to the store) and
++// composes the damaged box.  When the ring has lapped the tail, the lost
++// bytes are counted in gpuLogDrops and the tail jumps forward.
++// ============================================================================
++let mutable gpuConStore = 0
++let mutable gpuConSid = -1
++
++// Drawing target switch (the gfx primitives draw into gpuFb*).
++let mutable gpuSavAddr = 0
++let mutable gpuSavStride = 0
++let mutable gpuSavW = 0
++let mutable gpuSavH = 0
++let mutable gpuSavDirty = 0
++let mutable gpuSavX0 = 0
++let mutable gpuSavY0 = 0
++let mutable gpuSavX1 = 0
++let mutable gpuSavY1 = 0
++
++let gpuTargetPush (addr: int) (stride: int) (w: int) (h: int) =
++    gpuSavAddr <- gpuFbAddr
++    gpuSavStride <- gpuFbStride
++    gpuSavW <- gpuFbWidth
++    gpuSavH <- gpuFbHeight
++    gpuSavDirty <- gpuDirtyAny
++    gpuSavX0 <- gpuDirtyX0
++    gpuSavY0 <- gpuDirtyY0
++    gpuSavX1 <- gpuDirtyX1
++    gpuSavY1 <- gpuDirtyY1
++    gpuFbAddr <- addr
++    gpuFbStride <- stride
++    gpuFbWidth <- w
++    gpuFbHeight <- h
++    gpuDirtyAny <- 0
++
++let gpuTargetPop () =
++    gpuFbAddr <- gpuSavAddr
++    gpuFbStride <- gpuSavStride
++    gpuFbWidth <- gpuSavW
++    gpuFbHeight <- gpuSavH
++    gpuDirtyAny <- gpuSavDirty
++    gpuDirtyX0 <- gpuSavX0
++    gpuDirtyY0 <- gpuSavY0
++    gpuDirtyX1 <- gpuSavX1
++    gpuDirtyY1 <- gpuSavY1
++
++
++let gpuConDrain () =
++    if gpuConSid >= 0 && gpuLogAvail () > 0 then
++        gpuScreenLock ()
++        let w = gpuSurfGet gpuConSid 4
++        gpuTargetPush gpuConStore (w * 4) w gpuConBandH
++        conDrainQueued ()
++        let any = gpuDirtyAny
++        let x0 = gpuDirtyX0
++        let y0 = gpuDirtyY0 + gpuConBandY
++        let x1 = gpuDirtyX1
++        let y1 = gpuDirtyY1 + gpuConBandY
++        gpuTargetPop ()
++        if any = 1 then gpuSurfComposeBox x0 y0 x1 y1
++        gpuSurfFlushDirty ()
++        gpuScreenUnlock ()
++
++let gpuConCopyBand (store: int) (w: int) (h: int) =
++    let mutable r = 0
++    while r < h do
++        gpuCopySpan (store + r * w * 4) (gpuFbAddr + (gpuConBandY + r) * gpuFbStride) w
++        gpuYieldPoint ()
++        r <- r + 1
++
++// The console becomes surface 0 (the bottom of the z order): called in
++// gpuProc after the bind, before any client surface exists.  The band was
++// drawn by gfx (separator, empty console); the copy seeds the store with it.
++// The tail starts at what the ring still holds, so the band shows the end of
++// the boot log.
++// Start of the last n lines the ring still holds (only those can show).
++let gpuConLastLines (n: int) =
++    let head = logRingPos
++    let lo = gpuMax 0 (head - (logRingSize - 1024))
++    let mutable i = head - 1
++    let mutable k = 0
++    while i > lo && k <= n do
++        if gpuLogByte (i - 1) = 10 then k <- k + 1
++        if k <= n then i <- i - 1
++    i
++
++let gpuConAdoptAt (store: int) (w: int) (h: int) =
++    gpuConCopyBand store w h
++    let sid = gpuSurfCreate 0 0 gpuConBandY w h
++    if sid >= 0 then
++        gpuSurfSet sid 8 store
++        gpuConStore <- store
++        gpuConSid <- sid
++        conY <- conY - gpuConBandY
++        gpuLogTail <- gpuConLastLines conRows
++    putS "[GPU-P] console is surface "
++    putd sid
++    putS " band=0,"
++    putd gpuConBandY
++    putc 44
++    putd w
++    putc 44
++    putd h
++    putS ": the GPU proc tails the log ring and draws it\n"
++
++let gpuConAdopt () =
++    if gpuConBandH > 0 && gpuConSid < 0 && gpuFbAddr <> 0 then
++        let w = gpuFbWidth
++        let h = gpuConBandH
++        let store = pageAllocContiguous ((w * h * 4 + 4095) / 4096)
++        if store <> 0 then gpuConAdoptAt store w h
++
++// --- GPU driver process (IPC server) ---
++let gpuProc (reqRing: int) (respRing: int) =
++    putS "[GPU-P] started\n"
++    gpuSurfInit ()
++    gpuProcPid <- getMyPid ()
++    gpuConAdopt ()
++    if gpuConnRing = 0 then gpuConnRing <- ringCreate 16
++    gpuState <- 1
++    let mutable running = 1
++    while running = 1 do
++        let v = sync (gpuWaitEvt reqRing) (gpuOutPeriodUs * tscPerUs)
++        gpuSliceT0 <- cpuRdtsc ()
++        if v <> NOT_READY then gpuServe v reqRing respRing
++        gpuOutServiceMaybe ()
++        gpuCliReapAll ()
++        gpuSurfPromote ()
++        gpuConDrain ()
++
++// --- Client side ---
++// Keep the GpuConn reachable while connected: its Lease is what tells the
++// GPU proc the client is alive (dropping it disconnects at the next GC).
++type GpuConn = { Cid: int; Req: int; Resp: int; Lease: BufRef }
++
++let gpuConnFail () = { Cid = -1; Req = 0; Resp = 0; Lease = { BufH = 0 } }
++
++let gpuConnSend (msg: int) =
++    spinLock (gpuConnLockAddr ())
++    let ok = ringTryWriteWake gpuConnRing msg
++    spinUnlock (gpuConnLockAddr ())
++    ok
++
++let gpuConnect () : GpuConn =
++    let mutable spins = 0
++    while gpuState = 0 && spins < 1000000 do
++        yield_ ()
++        spins <- spins + 1
++    let req = if gpuState = 1 && gpuConnRing <> 0 then ringCreate 16 else 0
++    let resp = if req <> 0 then ringCreate 16 else 0
++    let msg = if resp <> 0 then msgAlloc 32 else 0
++    if msg <= 0 then gpuConnFail ()
++    else
++    msgWriteI32 msg 0 GPU_CONNECT
++    msgWriteI32 msg 4 (getMyPid ())
++    msgWriteI64 msg 8 req
++    msgWriteI64 msg 16 resp
++    if gpuConnSend msg <> 1 then
++        msgRelease msg
++        gpuConnFail ()
++    else
++    let r = sync (Recv resp) 0
++    let cid = msgReadI32 r 0
++    let lease = msgReadI32 r 4
++    msgRelease r
++    if lease = 0 then gpuConnFail ()
++    else { Cid = cid; Req = req; Resp = resp; Lease = bufHold lease }
++
++let gpuReq (c: GpuConn) (op: int) (a: int) (b: int) (cc: int) (d: int) =
++    let msg = msgAlloc 32
++    if msg <= 0 || c.Req = 0 then -1
++    else
++    msgWriteI32 msg 0 op
++    msgWriteI32 msg 4 a
++    msgWriteI32 msg 8 b
++    msgWriteI32 msg 12 cc
++    msgWriteI32 msg 16 d
++    if ringTryWriteWake c.Req msg <> 1 then
++        msgRelease msg
++        -1
++    else
++    let resp = sync (Recv c.Resp) 0
++    let rc = msgReadI32 resp 0
++    msgRelease resp
++    rc
++
++// Console command "brightness [0-100]" (line = chars, len = count), for
++// xhci.fs conExec: returns 1 when the line was this command.
++let gpuConWordIs (line: int[]) (len: int) (w: string) =
++    let a = objAddr w
++    let n = (ptrRead64 a >>> 16) &&& 0xFFFF
++    let mutable same = if len = n || (len > n && line.[n] = 32) then 1 else 0
++    let mutable i = 0
++    while same = 1 && i < n do
++        if ptrRead8 (a + 16 + i) <> line.[i] then same <- 0
++        i <- i + 1
++    same
++
++let gpuConNumber (line: int[]) (len: int) (start: int) =
++    let mutable v = 0
++    let mutable digits = 0
++    let mutable i = start
++    while i < len do
++        let c = line.[i]
++        if c >= 48 && c <= 57 then
++            v <- v * 10 + (c - 48)
++            digits <- digits + 1
++        i <- i + 1
++    if digits = 0 then -1 else v
++
++let gpuConBrightnessSet (v: int) =
++    let c = gpuConnect ()
++    let rc = if c.Cid < 0 then 0 else gpuReq c GPU_SET_BRIGHTNESS v 0 0 0
++    if rc = 1 then
++        putS "[CON] brightness set to "
++        putd (gpuClamp v 0 100)
++        putS "%\n"
++    else putS "[CON] no backlight on this display\n"
++
++let gpuConBrightness (line: int[]) (len: int) =
++    if gpuConWordIs line len "brightness" = 0 then 0
++    else
++    let v = gpuConNumber line len 10
++    if v >= 0 then gpuConBrightnessSet v
++    elif gpuBrightnessPct >= 0 then
++        putS "[CON] brightness "
++        putd gpuBrightnessPct
++        putS "% (brightness 0-100 to change)\n"
++    else putS "[CON] no backlight on this display\n"
++    1
+--- a/os/gpu_disp.fs
++++ b/os/gpu_disp.fs
+@@ -0,0 +1,41 @@
++[<AutoOpen>]
++module GpuDisp
++
++// ============================================================================
++// Backend dispatch (track J): direct calls on the bound backend, no closures.
++// Placed after every backend file.  Everything that draws (gfx.fs, the
++// compositor) calls these; only the GPU proc does, after it has bound.
++// ============================================================================
++
++// Present the dirty rectangle (Intel: tile/copy + flip; virtio-gpu: transfer
++// + flush; fake ABI: doorbell).  Plain framebuffers (GOP/BGA) need nothing.
++// The dirty box is consumed: Intel's present clears it itself, the others
++// here.
++let gpuFlushOther (x: int) (y: int) (w: int) (h: int) =
++    let rc =
++        if vgpuBound = 1 then vgpuDoFlush x y w h
++        elif fakeGpuActiveBar <> 0 then fakeGpuActiveFlush x y w h
++        else 0
++    gpuDirtyClear ()
++    rc
++
++let gpuFlush (x: int) (y: int) (w: int) (h: int) =
++    if intelDispOn = 1 then intelDoFlush x y w h
++    else gpuFlushOther x y w h
++
++let gpuFlip (buf: int) =
++    if intelDispOn = 1 then intelDoFlip buf else 0
++
++let gpuSetMode (w: int) (h: int) (bpp: int) =
++    if intelDispOn = 1 then intelDoSetMode w h bpp
++    elif vgpuBound = 1 then vgpuDoSetMode w h bpp
++    elif fakeGpuActiveBar <> 0 then fakeGpuActiveSetMode w h bpp
++    else 0
++
++// Panel backlight, percent 0..100 (laptops); 0 when there is none.
++let gpuSetBrightness (percent: int) =
++    if intelDispOn = 1 then intelSetBrightness (gpuClamp percent 0 100) else 0
++
++let gpuFillRect (x: int) (y: int) (w: int) (h: int) (c: int) = swFillRect x y w h c
++let gpuBlit (sf: int) (sx: int) (sy: int) (dx: int) (dy: int) (w: int) (h: int) (ss: int) =
++    swBlit sf sx sy dx dy w h ss
+--- a/os/gpu_drv.fs
++++ b/os/gpu_drv.fs
+@@ -26,66 +26,43 @@
+ let mutable gpuFbBpp    = 32
+ let mutable gpuReady    = 0
+ 
+-// --- Closure dispatch table ---
+-// Backends set these at init time. Default = software fallback.
+-
+-let mutable gpuDoInit    : unit -> int = fun () -> 0
+-let mutable gpuDoSetMode : int -> int -> int -> int = fun _ _ _ -> 0
+-let mutable gpuDoFlip    : int -> int = fun _ -> 0
+-let mutable gpuDoFlush   : int -> int -> int -> int -> int = fun _ _ _ _ -> 0
+-// Panel backlight, percent 0..100 (laptops); returns 0 when there is none.
+-let mutable gpuDoSetBrightness : int -> int = fun _ -> 0
++// --- Backend dispatch ---
++// No closures: gpu_disp.fs (after every backend) calls the bound backend
++// directly by gpuBackend.  (A closure the GPU proc stored in a global would
++// dangle after that proc's next collection: GC roots are only the stack and
++// the cleaner table.)
+ let mutable gpuBrightnessPct = -1      // current backlight level (-1 = no backlight)
++// UEFI memory map as handed to the kernel (ctx fields are per proc, so the
++// GPU proc reads this copy; gpu_main.fs gpuStart fills it at boot).
++let mutable gpuBootMapBase = 0
++let mutable gpuBootMapCount = 0
++let mutable gpuBootMapDescSize = 0
+ 
+ // --- Helpers ---
+ let gpuMin (a: int) (b: int) = if a < b then a else b
+ let gpuMax (a: int) (b: int) = if a > b then a else b
+ let gpuClamp (v: int) (lo: int) (hi: int) = gpuMax lo (gpuMin v hi)
+ 
+-let gpuSetBrightness (percent: int) = gpuDoSetBrightness (gpuClamp percent 0 100)
+-
+-// Console command "brightness [0-100]" (line = chars, len = count), for
+-// xhci.fs conExec: returns 1 when the line was this command.
+-let gpuConWordIs (line: int[]) (len: int) (w: string) =
+-    let a = objAddr w
+-    let n = (ptrRead64 a >>> 16) &&& 0xFFFF
+-    let mutable same = if len = n || (len > n && line.[n] = 32) then 1 else 0
+-    let mutable i = 0
+-    while same = 1 && i < n do
+-        if ptrRead8 (a + 16 + i) <> line.[i] then same <- 0
+-        i <- i + 1
+-    same
+-
+-let gpuConNumber (line: int[]) (len: int) (start: int) =
+-    let mutable v = 0
+-    let mutable digits = 0
+-    let mutable i = start
+-    while i < len do
+-        let c = line.[i]
+-        if c >= 48 && c <= 57 then
+-            v <- v * 10 + (c - 48)
+-            digits <- digits + 1
+-        i <- i + 1
+-    if digits = 0 then -1 else v
+-
+-let gpuConBrightnessSet (v: int) =
+-    if gpuSetBrightness v = 1 then
+-        putS "[CON] brightness set to "
+-        putd (gpuClamp v 0 100)
+-        putS "%\n"
+-    else putS "[CON] no backlight on this display\n"
+-
+-let gpuConBrightness (line: int[]) (len: int) =
+-    if gpuConWordIs line len "brightness" = 0 then 0
+-    else
+-    let v = gpuConNumber line len 10
+-    if v >= 0 then gpuConBrightnessSet v
+-    elif gpuBrightnessPct >= 0 then
+-        putS "[CON] brightness "
+-        putd gpuBrightnessPct
+-        putS "% (brightness 0-100 to change)\n"
+-    else putS "[CON] no backlight on this display\n"
+-    1
++// Latency rule: drawing (demo scene, composes, presents, console) never runs
++// more than ~1 ms without yielding when it runs in a proc.  Long loops call
++// gpuYieldPoint once per row.  Not in the kernel (pid 0, not a proc).  All
++// drawing runs in the GPU proc, so no other proc waits on its screen lock.
++let mutable gpuSliceT0 = 0
++let mutable gpuYields = 0
++let gpuSliceTsc () = 1000 * gpuMax 1 tscPerUs
++
++// 1 while the GPU proc binds and draws the boot demo (as at boot before it
++// moved into the proc: one-off init, no yields), 0 once it serves.
++let mutable gpuYieldOff = 0
++
++let gpuYieldPoint () =
++    let now = cpuRdtsc ()
++    if now - gpuSliceT0 > gpuSliceTsc () && gpuYieldOff = 0 && getMyPid () <> 0 then
++        yield_ ()
++        gpuYields <- gpuYields + 1
++        gpuSliceT0 <- cpuRdtsc ()
++
++
+ 
+ // --- Dirty-rectangle tracking ---
+ // One bounding box [x0,x1) x [y0,y1) of pixels changed since the last
+@@ -170,6 +147,7 @@
+     let mutable py = y0
+     while py < y1 && n > 0 do
+         gpuFillSpan (gpuFbAddr + py * gpuFbStride + x0 * 4) n color
++        gpuYieldPoint ()
+         py <- py + 1
+     if n > 0 && y1 > y0 then gpuDirtyUnion x0 y0 x1 y1
+     1
+@@ -188,12 +166,11 @@
+     while py < dy1 && n > 0 do
+         let srcRow = srcFb + (srcY + py - dstY) * srcStride + (srcX + dx0 - dstX) * 4
+         gpuCopySpan (gpuFbAddr + py * gpuFbStride + dx0 * 4) srcRow n
++        gpuYieldPoint ()
+         py <- py + 1
+     if n > 0 && dy1 > dy0 then gpuDirtyUnion dx0 dy0 dx1 dy1
+     1
+ 
+-let mutable gpuDoFillRect : int -> int -> int -> int -> int -> int = fun x y w h c -> swFillRect x y w h c
+-let mutable gpuDoBlit     : int -> int -> int -> int -> int -> int -> int -> int -> int = fun sf sx sy dx dy w h ss -> swBlit sf sx sy dx dy w h ss
+ 
+ // --- Fake GPU MMIO ABI ---
+ // This is a deliberately small device contract for QEMU experiments. A fake
+@@ -280,8 +257,6 @@
+         gpuFbBpp <- 32
+         gpuReady <- 1
+         fakeGpuActiveBar <- bar
+-        gpuDoFlush <- fakeGpuActiveFlush
+-        gpuDoSetMode <- fakeGpuActiveSetMode
+         putS "[GPU-FAKE] "
+         putS name
+         putS " fb="
+@@ -326,8 +301,6 @@
+         gpuFbBpp <- 32
+         gpuReady <- 1
+         fakeGpuActiveBar <- bar
+-        gpuDoFlush <- fakeGpuActiveFlush
+-        gpuDoSetMode <- fakeGpuActiveSetMode
+         putS "[GPU-IVSHMEM] fb="
+         putx fb
+         putS " "
+@@ -507,7 +480,8 @@
+             func <- func + 1
+         dev <- dev + 1
+ 
+-    // Bind backend
++    // Pick the backend; the GPU proc binds it (gpu_main.fs gpuBindDetected),
++    // so every dispatch closure is created by the proc that calls it.
+     if found >= 10 then
+         gpuBackend <- 2
+         putS "[GPU] Intel "
+@@ -515,7 +489,6 @@
+         putS " bar0="
+         putx32 gpuPciBar0
+         nl ()
+-        gpuBindIntel ()
+     elif found >= 8 then
+         gpuBackend <- 3
+         putS "[GPU] AMD "
+@@ -523,316 +496,38 @@
+         putS " bar0="
+         putx32 gpuPciBar0
+         nl ()
+-        gpuBindAmd ()
+     elif found >= 5 then
+         gpuBackend <- 1
+         putS "[GPU] Virtio "
+         putx16 gpuPciDid
+         nl ()
+-        gpuBindVirtio ()
+     elif found >= 2 then
+         gpuBackend <- 4
+         putS "[GPU] BGA bar0="
+         putx32 gpuPciBar0
+         nl ()
+-        gpuBindSw ()
+     else
+         let fake = gpuDetectIvshmemFake ()
+         if fake = 0 then
+             putS "[GPU] No display controller\n"
+ 
+-// ============================================================================
+-// Compositor (track J).  Client surfaces are bufs (ipc.fs).  A client draws
+-// into a buf and hands one reference to the GPU proc with GPU_SURF_PRESENT
+-// (a hand-off: the client does not release it).  The GPU proc composes every
+-// surface -- slot order is z order, back to front -- over the desktop colour
+-// into the draw buffer and presents the damaged box (a flip on Intel).  It
+-// keeps each surface's current buf until the next present replaces it or
+-// the surface is destroyed, so moves and overlaps recompose without the
+-// client; the replaced buf is released right after the compose that stops
+-// showing it.  Screen work runs under the console hook's lock (base.fs
+-// putcHookLock), so a log line mirrored from another CPU cannot interleave.
+-//
+-// Requests: [op][a][b][c][d] (i32), reply [rc]:
+-//   GPU_SURF_CREATE  x y w h       -> sid, or -1 (table full / bad size)
+-//   GPU_SURF_PRESENT sid buf stride -> 1, or 0 (bad sid / buf too small: the
+-//                                      reference is released anyway)
+-//   GPU_SURF_MOVE    sid x y        -> 1 / 0
+-//   GPU_SURF_DESTROY sid            -> 1 / 0
+-// ============================================================================
+-let GPU_SURF_CREATE  = 12
+-let GPU_SURF_PRESENT = 13
+-let GPU_SURF_MOVE    = 14
+-let GPU_SURF_DESTROY = 15
+-let gpuSurfMax = 8
+-let gpuSurfBg = 0x1E2430
+-let mutable gpuSurfTab = 0          // gpuSurfMax slots x 8 i64: used buf x y w h stride -
+-let mutable gpuSurfComposes = 0
+-// GT fence test (J3: a lock-free read of the GT seqno, no proc state), for
+-// fenced presents.  GT work itself goes by message to gtReqRing.
+-let mutable gpuFenceSignaled : int -> int = fun _ -> 1
+-// Output modeset hooks (J2's intel_*.fs sets them at bind time); called only
+-// from the GPU proc, the only toucher of display registers after boot.
+-let mutable gpuDoOutEnable : int -> int -> int = fun _ _ -> 0     // output, mode index
+-let mutable gpuDoOutDisable : int -> int = fun _ -> 0
+-let mutable gpuDoOutRetrain : int -> int = fun _ -> 0
+-// Output service (J2: hotplug detect/report, a library run in this proc):
+-// the GPU proc loop calls it at least every gpuOutPeriodUs.
+-let mutable gpuDoOutService : unit -> unit = fun () -> ()
+-let gpuOutPeriodUs = 20000
+-let mutable gpuOutSvcT = 0
+-let mutable gpuOutSvcRuns = 0
+-let gpuOutServiceMaybe () =
+-    let now = cpuRdtsc ()
+-    if now - gpuOutSvcT >= gpuOutPeriodUs * tscPerUs then
+-        gpuOutSvcT <- now
+-        gpuOutSvcRuns <- gpuOutSvcRuns + 1
+-        gpuDoOutService ()
+-let mutable gpuSurfReleased = 0
+-let mutable gpuReqRingG = 0         // set by gpuProc (one client at a time)
+-let mutable gpuRespRingG = 0
+-
+-let gpuSurfF (sid: int) (f: int) = gpuSurfTab + sid * 64 + f * 8
+-let gpuSurfGet (sid: int) (f: int) = ptrRead64 (gpuSurfF sid f)
+-let gpuSurfSet (sid: int) (f: int) (v: int) = ptrWrite64 (gpuSurfF sid f) v
+-
+-let gpuSurfInit () =
+-    if gpuSurfTab = 0 then
+-        let h = bufAlloc 4096
+-        if h <> 0 then
+-            bufFill h 0 4096 0
+-            gpuSurfTab <- bufAddr h
+-
+-let gpuScreenLock () =
+-    let lk = objAddr putcHookLock + 16
+-    while cpuXchg64 lk 1 <> 0 do
+-        cpuPause ()
+-    ptrWrite64 (lk + 8) (putcCpuTag ())
+-
+-let gpuScreenUnlock () =
+-    let lk = objAddr putcHookLock + 16
+-    ptrWrite64 (lk + 8) 0
+-    ptrWrite64 lk 0
+-
+-let gpuSurfBlitBox (s: int) (bx0: int) (by0: int) (bx1: int) (by1: int) =
+-    if gpuSurfGet s 0 = 1 && gpuSurfGet s 1 <> 0 then
+-        let x = gpuSurfGet s 2
+-        let y = gpuSurfGet s 3
+-        let ix0 = gpuMax bx0 x
+-        let iy0 = gpuMax by0 y
+-        let ix1 = gpuMin bx1 (x + gpuSurfGet s 4)
+-        let iy1 = gpuMin by1 (y + gpuSurfGet s 5)
+-        if ix1 > ix0 && iy1 > iy0 then
+-            let _ = gpuDoBlit (bufAddr (gpuSurfGet s 1)) (ix0 - x) (iy0 - y) ix0 iy0 (ix1 - ix0) (iy1 - iy0) (gpuSurfGet s 6)
+-            ()
+-
+-// Recompose a screen box: desktop colour, then every surface back to front.
+-let gpuSurfComposeBox (x0: int) (y0: int) (x1: int) (y1: int) =
+-    let cx0 = gpuClamp x0 0 gpuFbWidth
+-    let cy0 = gpuClamp y0 0 gpuFbHeight
+-    let cx1 = gpuClamp x1 0 gpuFbWidth
+-    let cy1 = gpuClamp y1 0 gpuFbHeight
+-    if cx1 > cx0 && cy1 > cy0 then
+-        let _ = gpuDoFillRect cx0 cy0 (cx1 - cx0) (cy1 - cy0) gpuSurfBg
+-        let mutable s = 0
+-        while s < gpuSurfMax do
+-            gpuSurfBlitBox s cx0 cy0 cx1 cy1
+-            s <- s + 1
+-        gpuSurfComposes <- gpuSurfComposes + 1
+-
+-let gpuSurfComposeSlot (s: int) =
+-    let x = gpuSurfGet s 2
+-    let y = gpuSurfGet s 3
+-    gpuSurfComposeBox x y (x + gpuSurfGet s 4) (y + gpuSurfGet s 5)
+-
+-let gpuSurfFlushDirty () =
+-    if gpuDirtyAny = 1 then
+-        let x = gpuDirtyX0
+-        let y = gpuDirtyY0
+-        let _ = gpuDoFlush x y (gpuDirtyX1 - x) (gpuDirtyY1 - y)
+-        ()
+-
+-let gpuSurfOk (sid: int) = if gpuSurfTab <> 0 && sid >= 0 && sid < gpuSurfMax && gpuSurfGet sid 0 = 1 then 1 else 0
+-
+-let gpuSurfRelease (h: int) =
+-    if h <> 0 then
+-        bufRelease h
+-        gpuSurfReleased <- gpuSurfReleased + 1
+-
+-let gpuSurfCreate (x: int) (y: int) (w: int) (h: int) =
+-    gpuSurfInit ()
+-    let mutable sid = -1
+-    let mutable s = 0
+-    while s < gpuSurfMax && gpuSurfTab <> 0 do
+-        if sid < 0 && gpuSurfGet s 0 = 0 then sid <- s
+-        s <- s + 1
+-    if sid >= 0 && w > 0 && h > 0 then
+-        gpuSurfSet sid 0 1
+-        gpuSurfSet sid 1 0
+-        gpuSurfSet sid 2 x
+-        gpuSurfSet sid 3 y
+-        gpuSurfSet sid 4 w
+-        gpuSurfSet sid 5 h
+-        gpuSurfSet sid 6 (w * 4)
+-        sid
+-    else -1
+-
+-let gpuSurfPresent (sid: int) (buf: int) (stride0: int) =
+-    let ok = gpuSurfOk sid
+-    let w = if ok = 1 then gpuSurfGet sid 4 else 0
+-    let h = if ok = 1 then gpuSurfGet sid 5 else 0
+-    let stride = if stride0 > 0 then stride0 else w * 4
+-    let fits = if ok = 1 && bufValid buf = 1 && stride >= w * 4 && bufCap buf >= stride * h then 1 else 0
+-    if fits = 0 then
+-        if bufValid buf = 1 then gpuSurfRelease buf
+-        0
+-    else
+-    let old = gpuSurfGet sid 1
+-    gpuSurfSet sid 1 buf
+-    gpuSurfSet sid 6 stride
+-    gpuScreenLock ()
+-    gpuSurfComposeSlot sid
+-    gpuSurfFlushDirty ()
+-    gpuScreenUnlock ()
+-    gpuSurfRelease old
+-    1
+-
+-let gpuSurfMove (sid: int) (nx: int) (ny: int) =
+-    if gpuSurfOk sid = 0 then 0
+-    else
+-    gpuScreenLock ()
+-    let ox = gpuSurfGet sid 2
+-    let oy = gpuSurfGet sid 3
+-    gpuSurfSet sid 2 nx
+-    gpuSurfSet sid 3 ny
+-    gpuSurfComposeBox ox oy (ox + gpuSurfGet sid 4) (oy + gpuSurfGet sid 5)
+-    gpuSurfComposeSlot sid
+-    gpuSurfFlushDirty ()
+-    gpuScreenUnlock ()
+-    1
+-
+-let gpuSurfDestroy (sid: int) =
+-    if gpuSurfOk sid = 0 then 0
+-    else
+-    let old = gpuSurfGet sid 1
+-    gpuScreenLock ()
+-    gpuSurfSet sid 0 0
+-    gpuSurfSet sid 1 0
+-    gpuSurfComposeSlot sid
+-    gpuSurfFlushDirty ()
+-    gpuScreenUnlock ()
+-    gpuSurfRelease old
+-    1
+-
+-// Wake flag (state buf +2072: [flag:i32][waiter state addr:i32], the
+-// WaitFlag protocol).  An ISR sets the flag and moves the waiter SLEEPING ->
+-// READY with lock cmpxchg (proc.fs wake helper); procs call gpuKick.  The GPU
+-// proc then re-checks its work (fences, events).
+-let mutable gpuProcPid = 0
+-let mutable gpuKicks = 0
+-let gpuWakeFlagAddr () = gpuSurfTab + 2072
+-
+-let gpuKick () =
+-    if gpuSurfTab <> 0 then
+-        let f = gpuWakeFlagAddr ()
+-        ptrWrite32 f 1
+-        let st = ptrRead32 (f + 4)
+-        if st <> 0 then
+-            spinLock schedLock
+-            if ptrRead64 st = PROC_SLEEPING then ptrWrite64 st PROC_READY
+-            spinUnlock schedLock
+-
+-// Client side: one request, wait for the reply (one client at a time).
+-let gpuCall (op: int) (a: int) (b: int) (c: int) (d: int) =
+-    let msg = msgAlloc 32
+-    if msg <= 0 || gpuReqRingG = 0 then -1
+-    else
+-    msgWriteI32 msg 0 op
+-    msgWriteI32 msg 4 a
+-    msgWriteI32 msg 8 b
+-    msgWriteI32 msg 12 c
+-    msgWriteI32 msg 16 d
+-    if ringTryWriteWake gpuReqRingG msg <> 1 then
+-        msgRelease msg
+-        -1
+-    else
+-    let resp = sync (Recv gpuRespRingG) 0
+-    let rc = msgReadI32 resp 0
+-    msgRelease resp
+-    rc
+-
+-// --- GPU driver process (IPC server) ---
+-let gpuProc (reqRing: int) (respRing: int) =
+-    putS "[GPU-P] started\n"
+-    gpuSurfInit ()
+-    gpuProcPid <- getMyPid ()
+-    gpuReqRingG <- reqRing
+-    gpuRespRingG <- respRing
+-
+-    let mutable running = 1
+-    while running = 1 do
+-        let msg = sync (Choose(Recv reqRing, Wrap(WaitFlag (gpuWakeFlagAddr ()), fun _ -> 0))) (gpuOutPeriodUs * tscPerUs)
+-        if msg = 0 then gpuKicks <- gpuKicks + 1
+-        gpuOutServiceMaybe ()
+-        if msg > 0 then
+-            let op = msgReadI32 msg 0
+-            let resp = msgAlloc 32
+-            if resp > 0 then
+-                if op = GPU_GET_INFO then
+-                    msgWriteI32 resp 0 1  // status OK
+-                    msgWriteI32 resp 4 gpuFbWidth
+-                    msgWriteI32 resp 8 gpuFbHeight
+-                    msgWriteI32 resp 12 gpuFbStride
+-                    msgWriteI32 resp 16 gpuFbAddr
+-                    msgWriteI32 resp 20 gpuBackend
+-                elif op = GPU_SET_MODE then
+-                    let w = msgReadI32 msg 4
+-                    let h = msgReadI32 msg 8
+-                    let bpp = msgReadI32 msg 12
+-                    let rc = gpuDoSetMode w h bpp
+-                    msgWriteI32 resp 0 rc
+-                elif op = GPU_FILL_RECT then
+-                    let x = msgReadI32 msg 4
+-                    let y = msgReadI32 msg 8
+-                    let w = msgReadI32 msg 12
+-                    let h = msgReadI32 msg 16
+-                    let c = msgReadI32 msg 20
+-                    let rc = gpuDoFillRect x y w h c
+-                    msgWriteI32 resp 0 rc
+-                elif op = GPU_FLIP then
+-                    let buf = msgReadI32 msg 4
+-                    let rc = gpuDoFlip buf
+-                    msgWriteI32 resp 0 rc
+-                elif op = GPU_FLUSH then
+-                    let x = msgReadI32 msg 4
+-                    let y = msgReadI32 msg 8
+-                    let w = msgReadI32 msg 12
+-                    let h = msgReadI32 msg 16
+-                    let rc = gpuDoFlush x y w h
+-                    msgWriteI32 resp 0 rc
+-                elif op = GPU_BLIT then
+-                    let sf = msgReadI32 msg 4
+-                    let sx = msgReadI32 msg 8
+-                    let sy = msgReadI32 msg 12
+-                    let dx = msgReadI32 msg 16
+-                    let dy = msgReadI32 msg 20
+-                    let w  = msgReadI32 msg 24
+-                    let h  = msgReadI32 msg 28
+-                    let ss = if msgReadI32 msg 32 > 0 then msgReadI32 msg 32 else gpuFbStride
+-                    let rc = gpuDoBlit sf sx sy dx dy w h ss
+-                    msgWriteI32 resp 0 rc
+-                elif op = GPU_SURF_CREATE then
+-                    msgWriteI32 resp 0 (gpuSurfCreate (msgReadI32 msg 4) (msgReadI32 msg 8) (msgReadI32 msg 12) (msgReadI32 msg 16))
+-                elif op = GPU_SURF_PRESENT then
+-                    msgWriteI32 resp 0 (gpuSurfPresent (msgReadI32 msg 4) (msgReadI32 msg 8) (msgReadI32 msg 12))
+-                elif op = GPU_SURF_MOVE then
+-                    msgWriteI32 resp 0 (gpuSurfMove (msgReadI32 msg 4) (msgReadI32 msg 8) (msgReadI32 msg 12))
+-                elif op = GPU_SURF_DESTROY then
+-                    msgWriteI32 resp 0 (gpuSurfDestroy (msgReadI32 msg 4))
+-                else
+-                    msgWriteI32 resp 0 0  // unknown op
+-                msgRelease msg
+-                let _ = ringTryWriteWake respRing resp
+-                ()
+-            else
+-                msgRelease msg
++// Console log tail (the GPU proc draws the kernel log ring into the console
++// band; gfx.fs renders, gpu_comp.fs drives).  Here so gfx.fs can use them.
++let mutable gpuConBandY = 0
++let mutable gpuConBandH = 0                             // 0: no console band (gfx sets it)
++let mutable gpuConBytes = 0
++let mutable gpuLogTail = 0                              // consumer (GPU proc): next logRingPos to draw
++let mutable gpuLogDrops = 0
++
++// Bytes ready to draw, after skipping what the ring has overwritten (keep a
++// 1 KiB margin: the writer may be filling the slot just behind the tail).
++let gpuLogAvail () =
++    let head = logRingPos
++    let keep = logRingSize - 1024
++    if head - gpuLogTail > keep then
++        gpuLogDrops <- gpuLogDrops + (head - keep - gpuLogTail)
++        gpuLogTail <- head - keep
++    head - gpuLogTail
++
++let gpuLogByte (i: int) =
++    if logRingBase = 0 then 32 else ptrRead8 (logRingBase + (i &&& (logRingSize - 1)))
+--- a/os/gpu_intel.fs
++++ b/os/gpu_intel.fs
+@@ -12,7 +12,7 @@
+ //      and point PLANE_SURF/PLANE_STRIDE at them,
+ //   4. double buffer: flip by writing PLANE_SURF, poll DE_PIPE_IIR flip-done
+ //      (or PLANE_SURFLIVE) for completion,
+-//   5. bind into gpu_drv.fs (gpuFbAddr = back buffer, gpuDoFlip/gpuDoFlush =
++//   5. bind into gpu_drv.fs (gpuFbAddr = back buffer, gpu_disp.fs flip/flush =
+ //      present).
+ // With no enabled pipe we fall back to the old stub behaviour (fake FSGP ABI
+ // or the GOP framebuffer).  On the fake device (FSGP magic in BAR0) the GGTT /
+@@ -217,9 +217,9 @@
+ // map types it (it should be reserved), then remove it from the page
+ // allocator whatever the map says.
+ let intelUefiMemType (phys: int) =
+-    let mapBase = ctxRead64 ctxMemoryMapBase
+-    let mapCount = ctxRead64 ctxMemoryMapCount
+-    let descSize = ctxRead64 ctxMemoryMapDescSize
++    let mapBase = gpuBootMapBase
++    let mapCount = gpuBootMapCount
++    let descSize = gpuBootMapDescSize
+     let mutable typ = -1
+     let mutable di = 0
+     while di < mapCount && mapBase <> 0 && descSize <> 0 do
+@@ -941,6 +941,7 @@
+     let mutable y = y0
+     while y < y1 do
+         intelFlushSpan (buf + y * stride + x0 * 4) ((x1 - x0) * 4)
++        gpuYieldPoint ()
+         y <- y + 1
+ 
+ // X tiles: a row's span is contiguous within each 512-byte tile column.
+@@ -955,6 +956,7 @@
+     let mutable y = y0
+     while y < y1 do
+         intelFlushRowX (intelTileRowBaseX buf y) (x0 * 4) (x1 * 4)
++        gpuYieldPoint ()
+         y <- y + 1
+ 
+ // Y tiles: one 16-byte column of a 32-row band is 512 contiguous bytes, so
+@@ -968,6 +970,7 @@
+ let intelFlushBoxY (buf: int) (x0: int) (y0: int) (x1: int) (y1: int) =
+     let mutable y = y0
+     while y < y1 do
++        gpuYieldPoint ()
+         let band = y / 32
+         let yb = gpuMin y1 ((band + 1) * 32)
+         let tileRow = buf + band * (intelFbStride / 128) * 4096
+@@ -983,6 +986,7 @@
+     let mutable y = y0
+     while y < y1 do
+         intelTileSpan buf x0 x1 y toTiled
++        gpuYieldPoint ()
+         y <- y + 1
+ 
+ // Tiled only: bring buf up to date with the shadow's dirty box.
+@@ -1138,16 +1142,51 @@
+     intelEN (lapicBase + 0xB0) 8
+     intelEBytes [| 0x31; 0xC0; 0x89; 0x01; 0x5A; 0x59; 0x58; 0x48; 0xCF |]  // EOI; pop; iretq
+ 
+-// Extra ISR code (J3's GT interrupt handshake), emitted between the display
+-// body and the tail.  It runs with rax/rcx/rdx saved and rcx = BAR0, and must
+-// preserve every other register.  Set it, then call intelRebuildIsr.  To wake
+-// the GPU proc from there use proc.fs's wake helper on gpuWakeFlagAddr ().
++// Extra ISR code (J3's GT interrupt handshake), copied between the display
++// body and the tail: intelIsrExtraLen position-independent bytes at
++// intelIsrExtraAddr (data, not a closure: the stub is built by whichever proc
++// binds).  The code runs with rax/rcx/rdx saved and rcx = BAR0, and must
++// preserve every other register.  Set both, then call intelRebuildIsr.
++// Too big for the stub page: skipped, intelIsrExtraSkipped = 1.
++let mutable intelIsrExtraAddr = 0
++let mutable intelIsrExtraLen = 0
++let mutable intelIsrExtraSkipped = 0
++// Deprecated (closure form, J set A): until extra bytes exist, intelRebuildIsr
++// runs it, in the proc that set it, into a scratch page and keeps the bytes as
++// the data above.  Once bytes exist it is never called again, and the stub
++// builder never calls it (a closure in a global dangles after its proc's next
++// collection).
+ let mutable intelIsrEmitExtra : unit -> unit = fun () -> ()
++let mutable intelIsrScratch = 0
++
++let intelIsrCaptureExtra () =
++    if intelIsrExtraLen = 0 && intelIsrScratch = 0 then intelIsrScratch <- pageAlloc ()
++    if intelIsrExtraLen = 0 && intelIsrScratch <> 0 then
++        let save = intelEmitP
++        intelEmitP <- intelIsrScratch
++        intelIsrEmitExtra ()
++        let n = intelEmitP - intelIsrScratch
++        intelEmitP <- save
++        if n > 0 && n <= 2048 then
++            intelIsrExtraAddr <- intelIsrScratch
++            intelIsrExtraLen <- n
++
++let intelIsrCopyExtra () =
++    let n = intelIsrExtraLen
++    if intelIsrExtraAddr <> 0 && n > 0 then
++        if intelEmitP + n + 64 <= intelIrqFlag + 4096 then
++            let mutable i = 0
++            while i < n do
++                ptrWrite8 (intelEmitP + i) (ptrRead8 (intelIsrExtraAddr + i))
++                i <- i + 1
++            intelEmitP <- intelEmitP + n
++            intelIsrExtraSkipped <- 0
++        else intelIsrExtraSkipped <- 1
+ 
+ let intelBuildIsr () =
+     intelEmitP <- intelIrqStub
+     intelEmitIsrBody ()
+-    intelIsrEmitExtra ()
++    intelIsrCopyExtra ()
+     intelEmitIsrTail ()
+ 
+ // (Re)install the IDT gate if something (a later idtInit) replaced it.
+@@ -1163,6 +1202,7 @@
+ let intelRebuildIsr () =
+     if intelIrqStub = 0 then 0
+     else
++        intelIsrCaptureExtra ()
+         cpuCli ()
+         intelBuildIsr ()
+         intelIdtCheck ()
+@@ -1285,6 +1325,7 @@
+     let grace = if intelMsiOn = 1 then intelMsiGraceCycles else 0
+     let mutable st = 0
+     while st = 0 && cpuRdtsc () - t0 < intelFlipTimeoutCycles do
++        gpuYieldPoint ()
+         st <- intelFlipStatus gfx (if cpuRdtsc () - t0 >= grace then 1 else 0)
+         if st = 0 then intelDelay intelPollDelay
+     intelLastWaitCycles <- cpuRdtsc () - t0
+@@ -1296,6 +1337,7 @@
+     let f0 = intelFrameCount ()
+     let t0 = cpuRdtsc ()
+     while intelFrameCount () = f0 && cpuRdtsc () - t0 < intelFlipTimeoutCycles do
++        gpuYieldPoint ()
+         cpuPause ()
+     cpuRdtsc ()
+ 
+@@ -1410,6 +1452,7 @@
+     while y < gpuDirtyY1 && gpuDirtyAny = 1 do
+         let off = y * intelFbStride + x0 * 4
+         gpuCopySpan (dst + off) (src + off) n
++        gpuYieldPoint ()
+         y <- y + 1
+     intelCopiedBytes <- n * 4 * (gpuDirtyY1 - gpuDirtyY0)
+ 
+@@ -1477,6 +1520,7 @@
+     while y < cy1 && x0 < cx1 do
+         gpuCopySpan64 (fb + y * st + x0 * 4) (src + y * srcStride + x0 * 4) ((cx1 - x0) * 4)
+         intelFlushSpan (fb + y * st + x0 * 4) ((cx1 - x0) * 4)
++        gpuYieldPoint ()
+         y <- y + 1
+ 
+ let intelMirrorBox (src: int) (srcStride: int) (x0: int) (y0: int) (x1: int) (y1: int) =
+@@ -1526,6 +1570,7 @@
+ let intelSecWaitLive (p: int) =
+     let t0 = cpuRdtsc ()
+     while ((intelRd (regPlaneSurfLive p 0)) &&& ~~~0xFFF) <> intelSecGgtt.[p] && cpuRdtsc () - t0 < intelFlipTimeoutCycles do
++        gpuYieldPoint ()
+         intelDelay intelPollDelay
+     intelLastWaitCycles <- cpuRdtsc () - t0
+     if ((intelRd (regPlaneSurfLive p 0)) &&& ~~~0xFFF) = intelSecGgtt.[p] then 1 else 0
+@@ -1920,16 +1965,14 @@
+ // ----------------------------------------------------------------------------
+ // Step 5: bind
+ // ----------------------------------------------------------------------------
++let mutable intelDispOn = 0
+ let intelPublish () =
+     gpuFbAddr <- intelDrawBuf ()
+     gpuFbWidth <- intelModeW
+     gpuFbHeight <- intelModeH
+     gpuFbStride <- intelDrawStride ()
+     gpuFbBpp <- 32
+-    gpuDoFlip <- intelDoFlip
+-    gpuDoFlush <- intelDoFlush
+-    gpuDoSetMode <- intelDoSetMode
+-    gpuDoSetBrightness <- intelSetBrightness
++    intelDispOn <- 1          // gpu_disp.fs dispatches to intelDo* (no closures)
+     gpuBrightnessPct <- if intelBlc >= 0 && intelBlcFreq > 0 then intelBlcPct else -1
+     gpuDirtyClear ()
+     gpuReady <- 1
+@@ -2059,4 +2102,3 @@
+         intelFallback ()
+     else intelProbe ()
+ 
+-gpuBindIntel <- fun () -> intelGpuBind ()
+--- a/os/gpu_main.fs
++++ b/os/gpu_main.fs
+@@ -0,0 +1,240 @@
++[<AutoOpen>]
++module GpuMain
++
++// ============================================================================
++// GPU proc entry (track J).  Everything display runs in the GPU proc: the
++// kernel only calls gpuStart, which creates the shared state (surface table,
++// connect ring) and the proc.  The proc detects and binds the backend
++// itself (backend dispatch is by gpuBackend, no closures: gpu_disp.fs), then
++// draws the demo and the console band and serves clients (gpu_comp.fs
++// gpuProc).  Last of the GPU files: after every backend, gfx.fs and
++// gpu_comp.fs.  Also the compositor demo clients (gfx*), which use the
++// client API.
++// ============================================================================
++
++// ============================================================================
++// Compositor demo client (gpu_drv.fs GPU_SURF_*): surfaces are bufs, painted
++// by the client and handed to the GPU proc.  Off by default (it changes the
++// screen, so the demo goldens would not hold); QEMU
++// -fw_cfg name=opt/fsc/compdemo,string=1 turns it on.  It runs as its own
++// proc once the scheduler starts and the GPU proc is up.
++// ============================================================================
++let mutable gfxCompDemoForce = 0
++
++let gfxSurfPaint (h: int) (w: int) (hh: int) (c0: int) (c1: int) (edge: int) =
++    let p0 = bufAddr h
++    let stride = w * 4
++    let mutable y = 0
++    while y < hh do
++        let c = if y < 3 || y >= hh - 3 then edge else gfxLerpRgb c0 c1 y hh
++        let row = p0 + y * stride
++        let mutable x = 0
++        while x < w do
++            let px = if x < 3 || x >= w - 3 then edge else c
++            ptrWrite32 (row + x * 4) px
++            x <- x + 1
++        gpuYieldPoint ()
++        y <- y + 1
++
++let gfxCompLog (what: string) (rc: int) =
++    putS "[GFX] compositor client: "
++    putS what
++    putS " -> "
++    putd rc
++    nl ()
++
++let gfxCompSurf (w: int) (h: int) (c0: int) (c1: int) =
++    let b = bufAlloc (w * h * 4)
++    if b <> 0 then gfxSurfPaint b w h c0 c1 0xFFFFFF
++    b
++
++// Client B: its own connection; a surface over A's; it may not touch A's
++// surface; then it exits without cleaning up -- the GPU proc reaps it.
++let mutable gfxCompSidA = -1
++
++// Latency probe: yields in a loop and records the longest time until it runs
++// again, i.e. the longest stretch another proc kept the CPU.
++let mutable gfxProbeOn = 0
++let mutable gfxProbeMax = 0
++let mutable gfxProbeRounds = 0
++
++let gfxProbe () =
++    while gfxProbeOn = 1 do
++        let t0 = cpuRdtsc ()
++        yield_ ()
++        let d = cpuRdtsc () - t0
++        if d > gfxProbeMax then gfxProbeMax <- d
++        gfxProbeRounds <- gfxProbeRounds + 1
++
++let gfxCompClientB () =
++    let c = gpuConnect ()
++    gfxCompLog "B connect" c.Cid
++    let b = gpuReq c GPU_SURF_CREATE 300 220 260 160
++    gfxCompLog "B create 260x160 at 300,220" b
++    gfxCompLog "B present orange (over A)" (gpuReq c GPU_SURF_PRESENT b (gfxCompSurf 260 160 0xC06020 0xFFC080) 0 0)
++    gfxCompLog "B destroy A's surface (not its own)" (gpuReq c GPU_SURF_DESTROY gfxCompSidA 0 0 0)
++    gfxCompLog "B present to a stale sid" (gpuReq c GPU_SURF_PRESENT 7 (gfxCompSurf 16 16 0 0) 0 0)
++    putS "[GFX] compositor client B exits without cleanup\n"
++
++// Client A: connects, presents twice (the second buf replaces the first),
++// starts B, waits until the GPU proc has reaped B, moves its surface, then
++// stays connected (blocks on its reply ring) so its surface stays up.
++// putc hammer: procs that print log lines while the clients present.  putc
++// only appends to the log ring; the GPU proc draws it, so this checks that
++// concurrent printers never draw (or race the compositor) themselves.
++let gfxHamLock : int[] = Array.zeroCreate 2
++let gfxHamProcs = 3
++let gfxHamLines = 200
++let mutable gfxHamDone = 0
++
++let gfxHammer (k: int) =
++    let mutable i = 0
++    while i < gfxHamLines do
++        putS "[HAM] proc "
++        putd k
++        putS " line "
++        putd i
++        nl ()
++        if (i &&& 7) = 7 then yield_ ()
++        i <- i + 1
++    let lk = objAddr gfxHamLock + 16
++    spinLock lk
++    gfxHamDone <- gfxHamDone + 1
++    spinUnlock lk
++
++let gfxCompClient () =
++    gfxProbeOn <- 1
++    let _ = spawnWith 0 0 0 gfxProbe
++    let mutable hk = 0
++    while hk < gfxHamProcs do
++        let k = hk
++        let _ = spawnWith 0 0 0 (fun () -> gfxHammer k)
++        hk <- hk + 1
++    let c = gpuConnect ()
++    gfxCompLog "A connect" c.Cid
++    let a = gpuReq c GPU_SURF_CREATE 120 140 320 200
++    gfxCompLog "A create 320x200 at 120,140" a
++    gfxCompSidA <- a
++    gfxCompLog "A present blue" (gpuReq c GPU_SURF_PRESENT a (gfxCompSurf 320 200 0x2050C0 0x60A0FF) 0 0)
++    gfxCompLog "A present green (replaces blue)" (gpuReq c GPU_SURF_PRESENT a (gfxCompSurf 320 200 0x208040 0x80E0A0) 0 0)
++    let _ = spawnWith 0 0 0 gfxCompClientB
++    let mutable spins = 0
++    while gpuCliReaped < 1 && spins < 5000000 do
++        yield_ ()
++        spins <- spins + 1
++    gfxCompLog "B reaped by the GPU proc" gpuCliReaped
++    gfxCompLog "A move to 160,180" (gpuReq c GPU_SURF_MOVE a 160 180 0)
++    spins <- 0
++    while gfxHamDone < gfxHamProcs && spins < 5000000 do
++        yield_ ()
++        spins <- spins + 1
++    putS "[GFX] putc hammer: procs done="
++    putd gfxHamDone
++    putS " of "
++    putd gfxHamProcs
++    nl ()
++    putS "[GFX] compositor client done: composes="
++    putd gpuSurfComposes
++    putS " bufs released by the GPU proc="
++    putd gpuSurfReleased
++    putS " clients connected="
++    putd gpuCliConnects
++    putS " reaped="
++    putd gpuCliReaped
++    nl ()
++    gfxProbeOn <- 0
++    putS "[GFX] latency probe: worst wait="
++    putd (gfxProbeMax / gpuMax 1 tscPerUs)
++    putS "us rounds="
++    putd gfxProbeRounds
++    putS " gpu yields="
++    putd gpuYields
++    nl ()
++    putS "[GFX] console: rendered by the GPU proc bytes="
++    putd gpuConBytes
++    putS " queued="
++    putd (logRingPos - gpuLogTail)
++    putS " drops="
++    putd gpuLogDrops
++    nl ()
++    bufStatsPrint ()
++    let _ = sync (Recv c.Resp) 0      // stay connected (nothing is ever sent here)
++    ()
++
++let gfxCompDemoStart () =
++    let on = if gfxCompDemoForce = 1 || fwcfgFind "opt/fsc/compdemo" <> 0 then 1 else 0
++    if on = 1 && gfxReady () = 1 then
++        let pid = spawnWith 0 0 0 gfxCompClient
++        putS "[GFX] compositor demo client pid="
++        putd pid
++        nl ()
++
++let gfxAfterBind () =
++    gfxDemoAnimate ()
++    gfxBrightnessDemo ()
++    gfxLogMirrorOn ()
++    gfxCompDemoStart ()
++
++// Bind the backend gpuDetect picked (direct calls, no registration closures).
++let gpuBindDetected () =
++    if gpuBackend = 2 then mdBind ()          // J2: cold-start modeset when firmware lit nothing, then intelGpuBind
++    elif gpuBackend = 3 then amdGpuBind ()
++    elif gpuBackend = 1 then virtioGpuBind ()
++    elif gpuBackend = 4 then swGpuBind ()
++
++// Probe order as at boot before: the ivshmem / vfio-user fake devices first
++// (host-side experiments), then UEFI GOP info and the PCI display scan.
++let gpuDetectAndBind () =
++    let _ = gpuDetectIvshmemFake ()
++    if gpuReady = 0 then
++        let _ = gpuDetectFakeDisplay ()
++        ()
++    if gpuReady = 0 then
++        let _ = gopReadInfo ()
++        gpuDetect ()
++        gpuBindDetected ()
++
++let gpuMain (reqRing: int) (respRing: int) =
++    putS "[GPU-P] detect + bind in the GPU proc\n"
++    gpuYieldOff <- 1
++    gpuDetectAndBind ()
++    if gpuReady = 1 then
++        gpuScanAddr <- gpuFbAddr
++        gpuScanStride <- gpuFbStride
++        gpuScanW <- gpuFbWidth
++        gpuScanH <- gpuFbHeight
++        gfxDemoScene ()
++        // J3's GT owner proc: needs the bound BAR and our MSI stub (built
++        // at the first present) for its ISR bytes; no-op unless Intel.
++        gtBoot ()
++        gfxAfterBind ()
++        gpuYieldOff <- 0
++        gpuSliceT0 <- cpuRdtsc ()
++        gpuProc reqRing respRing
++    else
++        gpuYieldOff <- 0
++        gpuState <- -1
++        putS "[GPU-P] no display: the GPU proc exits\n"
++
++// Kernel side: shared state first (clients may connect as soon as the proc
++// exists), then the proc.
++let gpuStart () =
++    gpuBootMapBase <- ctxRead64 ctxMemoryMapBase
++    gpuBootMapCount <- ctxRead64 ctxMemoryMapCount
++    gpuBootMapDescSize <- ctxRead64 ctxMemoryMapDescSize
++    gpuSurfInit ()
++    gpuConnRing <- ringCreate 16
++    let req = ringCreate 16
++    let resp = ringCreate 16
++    let pid = spawn (fun () -> gpuMain req resp)
++    putS "[GPU] pid="
++    putd pid
++    nl ()
++
++// Panic path (ap.fs): no closures, no locks; draws were already made to the
++// scanout by the panic screen code.  virtio-gpu needs a transfer + flush to
++// show them (best effort: the GPU proc may have been mid-command).
++let gpuPanicFlush () =
++    if gpuReady = 1 && gpuBackend = 1 then
++        let _ = vgpuDoFlush 0 0 gpuFbWidth gpuFbHeight
++        ()
+--- a/os/gpu_virtio.fs
++++ b/os/gpu_virtio.fs
+@@ -61,7 +61,9 @@
+     ptrWrite32 (cmd + 28) y
+     ptrWrite32 (cmd + 32) w
+     ptrWrite32 (cmd + 36) h
+-    ptrWrite64 (cmd + 40) 0
++    // offset: where the rect starts in the backing (QEMU copies row r from
++    // offset + r * stride, so 0 would send the top-left rows for any y/x)
++    ptrWrite64 (cmd + 40) (y * vgpuFbW * 4 + x * 4)
+     ptrWrite32 (cmd + 48) 1
+     ptrWrite32 (cmd + 52) 0
+     vgpuCmd 56 24
+@@ -228,25 +230,36 @@
+     // Full resize would need destroy + recreate resource
+     0
+ 
+-// Bind virtio-GPU backend into dispatch table
++// Bind virtio-GPU backend (gpu_disp.fs dispatches on vgpuBound)
++let mutable vgpuBound = 0
+ let virtioGpuBind () =
+     let rc = vgpuBackendInit ()
+     if rc = 1 then
+-        gpuDoFlush   <- fun x y w h -> vgpuDoFlush x y w h
+-        gpuDoSetMode <- fun w h bpp -> vgpuDoSetMode w h bpp
++        vgpuBound <- 1           // gpu_disp.fs dispatches to vgpuDo* (no closures)
+         putS "[GPU-V] Bound\n"
+     else
+         putS "[GPU-V] Init failed\n"
+ 
+-// BGA software backend — uses BGA already set up in virtio.fs
++// Plain framebuffer backend (std VGA / bochs-display, i.e. the BGA PCI id).
++// Keep the mode firmware set up (UEFI GOP, read by gopReadInfo) when there is
++// one: bochs-display has no legacy dispi ports, so a mode set through them
++// would not take and the drawing would not match the scanout.  Without GOP
++// info, program 1024x768 through the dispi ports (std VGA).
+ let swGpuBind () =
+-    gpuFbAddr   <- bgaFbAddr
+-    gpuFbWidth  <- bgaFbWidth
+-    gpuFbHeight <- bgaFbHeight
+-    gpuFbStride <- bgaFbWidth * 4
++    if gpuFbAddr <> 0 && gpuFbWidth > 0 && gpuFbHeight > 0 && gpuFbStride >= gpuFbWidth * 4 then
++        putS "[GPU-BGA] keeping the GOP mode\n"
++    else
++        bgaSetMode bgaFbAddr 1024 768
++        gpuFbAddr   <- bgaFbAddr
++        gpuFbWidth  <- bgaFbWidth
++        gpuFbHeight <- bgaFbHeight
++        gpuFbStride <- bgaFbWidth * 4
+     gpuReady    <- 1
+-    putS "[GPU-BGA] Bound\n"
+-
+-// Register bind functions into gpu_drv dispatch
+-gpuBindVirtio <- fun () -> virtioGpuBind ()
+-gpuBindSw     <- fun () -> swGpuBind ()
++    putS "[GPU-BGA] Bound "
++    putd gpuFbWidth
++    putc 120
++    putd gpuFbHeight
++    putS " stride="
++    putd gpuFbStride
++    nl ()
++
+--- a/os/intel_hpd.fs
++++ b/os/intel_hpd.fs
+@@ -487,7 +487,7 @@
+         else mdPutHpdEnd s " link OK"
+ 
+ // ----------------------------------------------------------------------------
+-// Entry points for the GPU proc (gpuDoOutEnable / Disable / Retrain).
++// Entry points for the GPU proc (called directly from its loop).
+ // ----------------------------------------------------------------------------
+ // Light output o at mode m (-1 = preferred / largest that fits).  1/0.
+ let intelOutEnable (o: int) (m: int) =
+@@ -614,15 +614,7 @@
+             mdInfoInit gpuPciDid
+             if mdFirmwareLit () = 0 then mdColdStart () else mdAdoptFirmware ()
+     if intelBound = 0 && mdCoreUp = 1 then
+-        gpuOutModeCountHook <- fun o -> mdOutModeCount o
+-        gpuOutModeAtHook <- fun o m f -> mdOutModeAt o m f
+         mdOutPublishAll ()
+     intelGpuBind ()
+-    // Hotplug + shutdown run in the GPU proc (gpu_out.fs dispatch entries).
+-    gpuDoOutService <- fun () -> mdHpdService ()
+-    gpuDoOutEnable <- fun o m -> intelOutEnable o m
+-    gpuDoOutDisable <- fun o -> intelOutDisable o
+-    gpuDoOutRetrain <- fun o -> intelOutRetrain o
+-    gpuOutQuiesce <- fun () -> mdShutdown ()
+-
+-gpuBindIntel <- fun () -> mdBind ()
++    // Hotplug + shutdown run in the GPU proc, called directly from its loop
++    // (gpu_comp.fs gpuOutServiceMaybe -> mdHpdService; mdShutdown on QUIESCE).
+--- a/os/kernel.fs
++++ b/os/kernel.fs
+@@ -46,17 +46,8 @@
+ putS "..+1MiB\n"
+ 
+ 
+-// Draws the gfx.fs demo scene (text, rects, lines, gradients, console) on
+-// whatever GPU backend is bound; replaces the old raw colour bars.
+-let drawGpuTestBars () =
+-    if gpuReady = 1 then gfxDemoScene ()
+-
+-// Let host-side ivshmem experiments complete before later driver init.
+-let _ = gpuDetectIvshmemFake ()
+-if gpuReady = 0 then
+-    let _ = gpuDetectFakeDisplay ()
+-    ()
+-drawGpuTestBars ()
++// Display: detected, bound and drawn by the GPU proc (gpu_main.fs gpuStart,
++// spawned below), not at boot.
+ 
+ // --- PCI scan ---
+ putS "[PCI] Bus scan:\n"
+@@ -69,8 +60,6 @@
+     putS "[VGA] bar0="
+     putx32 bgaFbAddr
+     nl ()
+-    bgaSetMode bgaFbAddr 640 480
+-    putS "[VGA] 640x480x32\n"
+ 
+ // --- Find virtio-blk ---
+ virtioBlkFind ()
+@@ -220,12 +209,6 @@
+ // --- Init timer queue ---
+ timerInit ()
+ 
+-// --- GPU detection and init ---
+-if gpuReady = 0 then
+-    gopReadInfo ()  // Try to read UEFI GOP info from 0x1000
+-    gpuDetect ()    // Scan PCI for display controllers, bind backend
+-    drawGpuTestBars ()
+-gfxAfterBind ()  // gfx.fs: demo frames, then mirror the kernel log on screen
+ logPrintPrevious 12   // last lines of the previous boot (e.g. its panic), on screen too
+ 
+ // --- Hypervisor init (Intel VMX or AMD SVM) ---
+@@ -738,14 +721,7 @@
+     nl ()
+ 
+ // --- Spawn GPU driver process ---
+-if gpuReady = 1 then
+-    let gpuReqRing = ringCreate 16
+-    let gpuRespRing = ringCreate 16
+-    let gpuPid = spawn (fun () -> gpuProc gpuReqRing gpuRespRing)
+-    putS "[GPU] pid="
+-    putd gpuPid
+-    nl ()
+-gtBoot ()   // track J3: Intel GT owner proc (+ self-test with fw_cfg opt/fsc/gttest)
++gpuStart ()   // gpu_main.fs: the GPU proc detects, binds and draws (and starts J3's GT proc)
+ 
+ // --- Spawn merged network stack process ---
+ if vnetFound = 1 then
+--- a/os/run-desktop.sh
++++ b/os/run-desktop.sh
+@@ -0,0 +1,57 @@
++#!/usr/bin/env bash
++# Boot the fsc OS as a desktop on stock QEMU (q35 + OVMF) in a window.
++# No fake devices: the display is virtio-gpu (2D), or with DISPLAY_DEV=bochs
++# the plain UEFI GOP framebuffer (bochs-display) as the fallback.  Keyboard:
++# PS/2 (i8042) always; USB keyboard + mouse on qemu-xhci with USB=1.
++# Network virtio-net (user mode), disk virtio-blk (a scratch image).
++# Serial console on stdio.
++#
++# env: EFI (default: build from os/files.txt with tools/build/b, else
++#      os/esp/EFI/BOOT/BOOTX64.EFI), DISPLAY_DEV=virtio|bochs,
++#      UI=gtk|sdl|none (QEMU -display; none = headless, e.g. with -qmp),
++#      USB=1, SMP (default 1), MEM (MiB, default 512), QEMU, OVMF,
++#      EXTRA="more qemu args".
++# Testing: scripts/test_os_desktop.sh runs it headless with QMP input and
++# screendumps.  For a visible display in automation use a private Xvfb
++# (e.g. :9), never the user's desktop.
++set -euo pipefail
++ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
++QEMU="${QEMU:-qemu-system-x86_64}"
++OVMF="${OVMF:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
++DISPLAY_DEV="${DISPLAY_DEV:-virtio}"
++UI="${UI:-gtk}"
++SMP="${SMP:-1}"
++MEM="${MEM:-512}"
++RUN="${RUN_DIR:-$HOME/.cache/fsc-desktop}"
++
++if [[ -z "${EFI:-}" ]]; then
++    if [[ -x "$ROOT/tools/build/b" ]]; then
++        mapfile -t FILES < <(bash "$ROOT/scripts/os_files.sh")
++        EFI=$("$ROOT/tools/build/b" path efi --files "${FILES[@]}" | tail -n 1)
++    else
++        EFI="$ROOT/os/esp/EFI/BOOT/BOOTX64.EFI"
++    fi
++fi
++[[ -s "$EFI" ]] || { echo "no EFI image: $EFI" >&2; exit 1; }
++
++mkdir -p "$RUN/esp/EFI/BOOT"
++cp "$EFI" "$RUN/esp/EFI/BOOT/BOOTX64.EFI"
++[[ -f "$RUN/disk.img" ]] || truncate -s 64M "$RUN/disk.img"
++
++case "$DISPLAY_DEV" in
++    virtio) GPU=(-vga none -device virtio-gpu-pci) ;;
++    bochs)  GPU=(-vga none -device bochs-display) ;;
++    *) echo "DISPLAY_DEV must be virtio or bochs" >&2; exit 2 ;;
++esac
++INPUT=(-device qemu-xhci,id=xhci)
++[[ "${USB:-0}" == 1 ]] && INPUT+=(-device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0)
++
++echo "fsc OS desktop: $DISPLAY_DEV display, UI=$UI, serial on stdio (Ctrl-A X quits)"
++# shellcheck disable=SC2086
++exec "$QEMU" -machine q35 -smp "$SMP" -m "$MEM" \
++    -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
++    -drive format=raw,file=fat:rw:"$RUN/esp" \
++    "${GPU[@]}" -display "$UI" "${INPUT[@]}" \
++    -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
++    -drive file="$RUN/disk.img",if=none,id=d0,format=raw -device virtio-blk-pci,drive=d0 \
++    -serial mon:stdio -no-reboot ${EXTRA:-}
+--- a/scripts/qmp_drive.py
++++ b/scripts/qmp_drive.py
+@@ -0,0 +1,82 @@
++#!/usr/bin/env python3
++# qmp_drive.py SOCK SERIAL OUTDIR STEPS... : drive a running QEMU over QMP
++# (track J; os-virtio-desktop test).  Steps, in order:
++#   (connecting waits while $QMP_PID lives -- the VM may queue for a slot --
++#   else up to QMP_WAIT/10 s)
++#   wait:REGEX[:SECS]  wait until the serial log matches (default 120 s);
++#                      a timeout prints TIMEOUT and makes the exit code 1
++#   sleep:S  shot:NAME (screendump to OUTDIR/NAME.ppm)  keys:TEXT (\n = Enter)
++#   key:QCODE  mouse:DX,DY (relative)  click:BUTTON  quit
++#   shotcheck:NAME:SECS  screendump to OUTDIR/NAME.ppm every 2 s until the
++#                      shell command $SHOTCHECK (with {} = the .ppm path)
++#                      exits 0; a timeout prints TIMEOUT, exit code 1
++import json, os, re, socket, subprocess, sys, time
++sock, serial, outdir = sys.argv[1], sys.argv[2], sys.argv[3]
++def connect():
++    # QMP_PID: the QEMU (or slot wrapper) pid -- wait for the socket as long
++    # as it lives (it may queue for a VM slot); else up to QMP_WAIT/10 s.
++    pid = os.environ.get("QMP_PID")
++    n = 0
++    while (pid and os.path.exists(f"/proc/{pid}")) or (not pid and n < int(os.environ.get("QMP_WAIT", "36000"))):
++        try:
++            s = socket.socket(socket.AF_UNIX); s.connect(sock); return s
++        except OSError: time.sleep(0.1)
++        n += 1
++    sys.exit("qmp: no socket (QEMU gone or never started)")
++s = connect(); f = s.makefile("rw")
++def rd():
++    while True:
++        m = json.loads(f.readline())
++        if "event" not in m: return m
++def cmd(c, **a):
++    f.write(json.dumps({"execute": c, "arguments": a} if a else {"execute": c}) + "\n"); f.flush()
++    r = rd()
++    if "error" in r: print("qmp error", c, r["error"], flush=True)
++    return r
++rd(); cmd("qmp_capabilities")
++QC = {" ": "spc", "\n": "ret", "-": "minus", ".": "dot", "/": "slash", "=": "equal", ",": "comma"}
++def keyev(q, down): return {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": q}}}
++def tap(q):
++    cmd("input-send-event", events=[keyev(q, True)]); time.sleep(0.05)
++    cmd("input-send-event", events=[keyev(q, False)]); time.sleep(0.05)
++def serial_text():
++    try: return open(serial, "rb").read().decode("latin-1")
++    except OSError: return ""
++failed = 0
++for st in sys.argv[4:]:
++    k, _, v = st.partition(":")
++    if k == "wait":
++        pat, _, secs = v.rpartition(":")
++        if not pat or not re.fullmatch(r"[0-9.]+", secs): pat, secs = v, ""
++        t = float(secs) if secs else 120.0; t0 = time.time()
++        while not re.search(pat, serial_text()) and time.time() - t0 < t: time.sleep(0.2)
++        ok = re.search(pat, serial_text()) is not None
++        if not ok: failed = 1
++        print(f"wait {pat!r}: {'ok' if ok else 'TIMEOUT'} {time.time()-t0:.1f}s", flush=True)
++    elif k == "sleep": time.sleep(float(v))
++    elif k == "shot":
++        cmd("screendump", filename=os.path.join(outdir, v + ".ppm")); print("shot", v, flush=True)
++    elif k == "shotcheck":
++        name, _, secs = v.partition(":")
++        path = os.path.join(outdir, name + ".ppm")
++        t0 = time.time(); ok = False
++        while True:
++            cmd("screendump", filename=path); time.sleep(0.5)
++            ok = subprocess.run(os.environ["SHOTCHECK"].replace("{}", path), shell=True).returncode == 0
++            if ok or time.time() - t0 > float(secs or 60): break
++            time.sleep(1.5)
++        if not ok: failed = 1
++        print(f"shotcheck {name}: {'ok' if ok else 'TIMEOUT'} {time.time()-t0:.1f}s", flush=True)
++    elif k == "keys":
++        for ch in v.replace("\\n", "\n"):
++            tap(QC.get(ch, ch))
++    elif k == "key": tap(v)
++    elif k == "mouse":
++        dx, dy = (int(x) for x in v.split(","))
++        cmd("input-send-event", events=[{"type": "rel", "data": {"axis": "x", "value": dx}}, {"type": "rel", "data": {"axis": "y", "value": dy}}])
++    elif k == "click":
++        for d in (True, False):
++            cmd("input-send-event", events=[{"type": "btn", "data": {"down": d, "button": v}}]); time.sleep(0.1)
++    elif k == "quit":
++        cmd("quit"); break
++sys.exit(failed)
+--- a/scripts/screen_text.py
++++ b/scripts/screen_text.py
+@@ -0,0 +1,62 @@
++#!/usr/bin/env python3
++"""Read text back from a screenshot of the OS console (track J).
++
++The OS draws text with the 8x16 font in os/font.fs (fontGlyphs, MSB = left
++pixel).  Each 8x16 cell of the given grid is matched against every glyph:
++a pixel is "on" when it differs from the background colour.  Unknown cells
++print as '?', blank cells as ' '.
++
++usage: screen_text.py IMAGE X0 Y0 COLS ROWS [BG_RGB_HEX] [FONT_FS]
++prints ROWS lines (trailing blanks stripped).
++"""
++import re
++import sys
++from pathlib import Path
++
++from PIL import Image
++
++
++def load_font(path):
++    text = Path(path).read_text()
++    body = text[text.index("fontGlyphs"):]
++    body = re.sub(r"//[^\n]*", "", body)          # drop the per-glyph comments
++    vals = [int(v, 16) for v in re.findall(r"0x[0-9A-Fa-f]+", body)]
++    glyphs = {}
++    for ch in range(128):
++        rows = tuple(vals[ch * 16:(ch + 1) * 16])
++        if len(rows) == 16 and rows not in glyphs:
++            glyphs[rows] = ch
++    return glyphs
++
++
++def main():
++    if len(sys.argv) < 6:
++        sys.exit(__doc__)
++    img = Image.open(sys.argv[1]).convert("RGB")
++    x0, y0, cols, rows = (int(v) for v in sys.argv[2:6])
++    bg = int(sys.argv[6], 16) if len(sys.argv) > 6 else 0
++    font = sys.argv[7] if len(sys.argv) > 7 else str(Path(__file__).resolve().parent.parent / "os" / "font.fs")
++    glyphs = load_font(font)
++    bg_rgb = ((bg >> 16) & 255, (bg >> 8) & 255, bg & 255)
++    px = img.load()
++    w, h = img.size
++    for r in range(rows):
++        line = []
++        for c in range(cols):
++            x, y = x0 + c * 8, y0 + r * 16
++            if x + 8 > w or y + 16 > h:
++                break
++            bits = []
++            for yy in range(16):
++                b = 0
++                for xx in range(8):
++                    if px[x + xx, y + yy] != bg_rgb:
++                        b |= 0x80 >> xx
++                bits.append(b)
++            ch = glyphs.get(tuple(bits))
++            line.append(" " if ch is not None and ch <= 32 else (chr(ch) if ch is not None else "?"))
++        print("".join(line).rstrip())
++
++
++if __name__ == "__main__":
++    main()
+--- a/scripts/test_compositor.sh
++++ b/scripts/test_compositor.sh
+@@ -1,11 +1,19 @@
+ #!/usr/bin/env bash
+-# Compositor test (track J; gpu_drv.fs GPU_SURF_*, gfx.fs demo client).
+-# Boots the OS on the laptop seed with the compositor demo client switched on
+-# (fw_cfg opt/fsc/compdemo), runs accept_os.sh against the compositor golden
+-# (pixel-exact, 0 HWLINT, Linux reverse check), then checks every surface
+-# op's reply and the buf accounting: the GPU proc released exactly the bufs
+-# it no longer shows (replaced, destroyed, stale-sid hand-off) and holds
+-# the rest; no buf payload was copied.
++# Compositor test (track J; gpu_drv.fs GPU_SURF_* / GPU_CONNECT, gfx.fs demo).
++# Boots the OS on the laptop seed with the compositor demo switched on
++# (fw_cfg opt/fsc/compdemo) and runs accept_os.sh against the compositor golden
++# (pixel-exact, 0 HWLINT, Linux reverse check).  Then it checks the demo log:
++#   - two clients, each on its own ring pair; client B exits without cleanup
++#     and the GPU proc reaps it (its surface goes, its bufs are released);
++#   - surface ownership: B cannot touch A's surface;
++#   - buf accounting: exactly the bufs no longer shown were released, the
++#     rest are held, nothing was copied;
++#   - the kernel console is a surface the GPU proc draws from the log ring;
++#   - putc hammer: 3 procs print 200 lines each while the clients present;
++#     every line reaches the log (console drops, if the ring laps the GPU
++#     proc, are reported; nothing but the GPU proc draws);
++#   - latency: a probe proc's worst wait while all this runs stays under
++#     LAT_MAX_US (default 20000; T's rule: no GPU-proc step longer than ~1 ms).
+ set -uo pipefail
+ ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+ export WORKDIR="${WORKDIR:-$ROOT/fakegpu/runs/compositor-$(date +%m%d-%H%M%S)-$$}"
+@@ -14,24 +22,41 @@
+ export FW_CFG="name=opt/fsc/compdemo,string=1"
+ export DONE_RE='compositor client done|KERNEL PANIC|\*\*\* system halted'
+ export DONE_GRACE="${DONE_GRACE:-3}"
+-export TIMEOUT="${TIMEOUT:-120}"
++export TIMEOUT="${TIMEOUT:-200}"
++LAT_MAX_US="${LAT_MAX_US:-20000}"
+ "$ROOT/fakegpu/harness/accept_os.sh"
+ rc=$?
+ LOG="$WORKDIR/fsc-fakegpu-vfio-qemu.log"
+ fails=0
+ for want in \
+-    'compositor client: create A 320x200 at 120,140 -> 0' \
+-    'compositor client: present A blue -> 1' \
+-    'compositor client: present A green (replaces blue) -> 1' \
+-    'compositor client: create B 260x160 at 300,220 -> 1' \
+-    'compositor client: present B orange (over A) -> 1' \
+-    'compositor client: move A to 160,180 -> 1' \
+-    'compositor client: destroy B -> 1' \
+-    'compositor client: present to a stale sid -> 0' \
+-    'compositor client done: composes=6 bufs released by the GPU proc=3' \
+-    '\[BUF\] live=2 .* copied=0 bad=0 oob=0'; do
++    '\[GPU-P\] console is surface 0 ' \
++    'compositor client: A connect -> 0' \
++    'compositor client: A create 320x200 at 120,140 -> 1' \
++    'compositor client: A present blue -> 1' \
++    'compositor client: A present green (replaces blue) -> 1' \
++    'compositor client: B connect -> 1' \
++    'compositor client: B create 260x160 at 300,220 -> 2' \
++    'compositor client: B present orange (over A) -> 1' \
++    "compositor client: B destroy A's surface (not its own) -> 0" \
++    'compositor client: B present to a stale sid -> 0' \
++    '\[GPU-P\] client 1 (pid [0-9]*) gone: surfaces destroyed, bufs released' \
++    'compositor client: B reaped by the GPU proc -> 1' \
++    'compositor client: A move to 160,180 -> 1' \
++    'compositor client done: composes=[0-9]* bufs released by the GPU proc=3 clients connected=2 reaped=1' \
++    'console: rendered by the GPU proc bytes=[0-9]* queued=[0-9]* drops=[0-9]*' \
++    'putc hammer: procs done=3 of 3' \
++    '\[BUF\] live=[0-9]* .* copied=0 bad=0 oob=0'; do
+     grep -aq -- "$want" "$LOG" 2>/dev/null || { echo "FAIL: compositor log: missing /$want/"; fails=$((fails + 1)); }
+ done
++# Not anchored at ^: another proc's raw putc (the ring-3 demo's A/B/C) can land
++# just before a line until line-atomic logging lands; count distinct intact lines.
++ham=$(tr -d '\r' < "$LOG" 2>/dev/null | grep -aoE '\[HAM\] proc [0-2] line [0-9]+$' | sort -u | wc -l)
++if [[ "$ham" != 600 ]]; then echo "FAIL: putc hammer: $ham of 600 lines in the log"; fails=$((fails + 1))
++else echo "putc hammer: 600 of 600 lines; $(grep -ao 'drops=[0-9]*' "$LOG" | tail -n 1) on the console"; fi
++lat=$(grep -ao 'latency probe: worst wait=[0-9]*us' "$LOG" 2>/dev/null | tail -n 1 | sed 's/.*=//; s/us//')
++if [[ -z "$lat" ]]; then echo "FAIL: no latency probe line"; fails=$((fails + 1))
++elif (( lat > LAT_MAX_US )); then echo "FAIL: latency: worst wait ${lat}us > ${LAT_MAX_US}us"; fails=$((fails + 1))
++else echo "latency: worst wait ${lat}us (limit ${LAT_MAX_US}us)"; fi
+ if [[ $rc -eq 0 && $fails -eq 0 ]]; then echo "COMPOSITOR: PASS"; exit 0; fi
+-echo "COMPOSITOR: FAIL (accept_os rc=$rc, $fails log problem(s); workdir $WORKDIR)"
++echo "COMPOSITOR: FAIL (accept_os rc=$rc, $fails problem(s); workdir $WORKDIR)"
+ exit 1
+--- a/scripts/test_os_desktop.sh
++++ b/scripts/test_os_desktop.sh
+@@ -0,0 +1,114 @@
++#!/usr/bin/env bash
++# os-virtio-desktop (track J): the OS as a desktop on stock QEMU devices, no
++# fake GPU.  For each display device -- virtio-gpu, and the plain UEFI GOP
++# framebuffer (bochs-display) as the fallback -- boot q35 + OVMF headless
++# (-display none; never a real display), then over QMP:
++#   1. wait for the GPU proc's console surface and the console proc;
++#   2. type "help" + Enter on the PS/2 keyboard (input-send-event);
++#   3. screendump.
++# Checks: the backend bound in the GPU proc, no panic; the screen above the
++# console band equals the golden (the deterministic demo scene); the console
++# band, read back as text with the OS font (scripts/screen_text.py), shows
++# the typed command echoed and its output -- i.e. the key reached the
++# console proc and the GPU proc drew the log line.
++# USB keyboard / mouse + cursor: added when L's HID set and T's input.fs land.
++#
++# env: EFI (default: build from os/files.txt with tools/build/b), DEVICES
++# ("virtio bochs"), QEMU (stock /usr/bin/qemu-system-x86_64), OVMF,
++# REF (golden dir), UPDATE_GOLDEN=1 (write the goldens instead of comparing).
++set -uo pipefail
++HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"     # helper scripts live next to this one
++ROOT="${ROOT:-$(cd "$HERE/.." && pwd)}"
++QEMU="${QEMU:-/usr/bin/qemu-system-x86_64}"
++OVMF="${OVMF:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
++DEVICES="${DEVICES:-virtio bochs}"
++REF="${REF:-$ROOT/fakegpu/harness/reference}"
++W="${WORKDIR:-$ROOT/fakegpu/runs/os-desktop-$(date +%m%d-%H%M%S)-$$}"
++mkdir -p "$W"
++if [[ -z "${EFI:-}" ]]; then
++    mapfile -t FILES < <(bash "$ROOT/scripts/os_files.sh")
++    EFI=$("$ROOT/tools/build/b" path efi --files "${FILES[@]}" | tail -n 1)
++fi
++[[ -s "$EFI" ]] || { echo "FAIL: no EFI ($EFI)"; exit 1; }
++VM="$ROOT/tools/build/b"
++fails=0
++fail() { echo "FAIL[$dev]: $*"; fails=$((fails + 1)); }
++
++for dev in $DEVICES; do
++    d="$W/$dev"; rm -rf "$d"; mkdir -p "$d/esp/EFI/BOOT"
++    cp "$EFI" "$d/esp/EFI/BOOT/BOOTX64.EFI"
++    truncate -s 16M "$d/disk.img"
++    case $dev in
++        virtio) G=(-vga none -device virtio-gpu-pci); bound='\[GPU-V\] Bound' ;;
++        bochs)  G=(-vga none -device bochs-display);  bound='\[GPU-BGA\] Bound' ;;
++        *) echo "unknown device $dev"; exit 2 ;;
++    esac
++    # QMP socket: a UNIX socket path is limited to 107 bytes, which a gate pin
++    # root (.cache/b/pins/<id>/root/fakegpu/runs/...) exceeds; use a short
++    # per-run path under $HOME/.cache then.
++    sock="$d/qmp.sock"
++    if (( ${#sock} > 100 )); then
++        mkdir -p "$HOME/.cache/fsc-qmp"
++        sock="$HOME/.cache/fsc-qmp/$$-$dev.sock"
++        rm -f "$sock"
++    fi
++    "$VM" vm --tag "os-desktop $dev" -- timeout 300 "$QEMU" -machine q35 -smp 1 -m 512 \
++        -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
++        -drive format=raw,file=fat:rw:"$d/esp" "${G[@]}" -display none \
++        -device qemu-xhci,id=xhci \
++        -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
++        -drive file="$d/disk.img",if=none,id=d0,format=raw -device virtio-blk-pci,drive=d0 \
++        -serial file:"$d/serial.log" -qmp unix:"$sock",server=on,wait=off \
++        -no-reboot > "$d/qemu.out" 2>&1 &
++    qpid=$!
++    # Screen check, polled (the GPU proc draws the log asynchronously): the
++    # console lines are matched unanchored (another proc's raw output, e.g.
++    # the ring-3 heartbeat dots, can precede them on the same line); the
++    # console band (from the "band=" log line), read back as text, shows the
++    # typed command and its output.
++    printf '%s\n' \
++        "band=\$(grep -a -m1 -o 'band=0,[0-9]*,[0-9]*,[0-9]*' '$d/serial.log' | head -1)" \
++        'IFS=, read -r _ top bw bh <<< "${band#band=}"' \
++        '[[ -n "$top" ]] || exit 1' \
++        "python3 -I '$HERE/screen_text.py' \"\$1\" 0 \$((top + 2)) \$((bw / 8)) \$(((bh - 2) / 16)) 000000 '$ROOT/os/font.fs' > '$d/screen.txt' || exit 1" \
++        "grep -q '\[CON\] \\\$ help\$' '$d/screen.txt' && grep -q '\[CON\] commands: help' '$d/screen.txt'" \
++        > "$d/check.sh"
++    SHOTCHECK="bash $d/check.sh {}" QMP_PID=$qpid python3 -I "$HERE/qmp_drive.py" "$sock" "$d/serial.log" "$d" \
++        'wait:\[GPU-P\] console is surface 0:200' 'wait:\[CON\] console pid:200' sleep:2 \
++        'keys:help\n' 'wait:\[CON\] commands:30' shotcheck:screen:90 quit > "$d/drive.out" 2>&1
++    rc=$?
++    wait $qpid 2>/dev/null
++    cat "$d/drive.out" | sed "s/^/[$dev] /"
++    log="$d/serial.log"
++    [[ $rc -eq 0 ]] || fail "QMP script (timeout or no QEMU): $(tail -2 "$d/qemu.out" | tr '\n' ' ')"
++    grep -aq "KERNEL PANIC\|\*\*\* system halted" "$log" && fail "panic: $(grep -a -m1 -A2 'KERNEL PANIC' "$log" | tr '\n' ' ')"
++    grep -aq "$bound" "$log" || fail "backend not bound (/$bound/)"
++    grep -aq "\[CON\] \$ help" "$log" || fail "typed command not seen by the console proc"
++    band=$(grep -a -m1 -o 'band=0,[0-9]*,[0-9]*,[0-9]*' "$log" | head -1)
++    [[ -n "$band" && -s "$d/screen.ppm" ]] || { fail "no console band or no screendump"; continue; }
++    IFS=, read -r _ top bw bh <<< "${band#band=}"
++    gold="$REF/os_desktop_${dev}.png"
++    python3 -I - "$d/screen.ppm" "$gold" "$top" "${UPDATE_GOLDEN:-0}" "$d/screen.png" <<'EOF' || fail "screen above the console band differs from the golden"
++import sys
++from PIL import Image, ImageChops
++shot, gold, top, update, png = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4] == "1", sys.argv[5]
++im = Image.open(shot).convert("RGB")
++im.save(png)
++above = im.crop((0, 0, im.size[0], top))
++if update:
++    above.save(gold); print("golden written:", gold); sys.exit(0)
++g = Image.open(gold).convert("RGB")
++if g.size != above.size:
++    print(f"size {above.size} != golden {g.size}"); sys.exit(1)
++box = ImageChops.difference(above, g).getbbox()
++if box:
++    print("differs in box", box); sys.exit(1)
++print(f"screen above y={top} matches the golden ({above.size[0]}x{top})")
++EOF
++    grep -q '\[CON\] \$ help$' "$d/screen.txt" || fail "typed command not echoed on screen (console band: $d/screen.txt)"
++    grep -q '\[CON\] commands: help' "$d/screen.txt" || fail "command output not on screen (console band: $d/screen.txt)"
++    echo "[$dev] screen text tail:"; grep . "$d/screen.txt" | tail -3 | sed 's/^/    /'
++done
++if [[ $fails -eq 0 ]]; then echo "OS-DESKTOP: PASS ($DEVICES)"; exit 0; fi
++echo "OS-DESKTOP: FAIL ($fails problem(s); workdir $W)"
++exit 1

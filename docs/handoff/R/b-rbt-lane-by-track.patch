@@ -1,0 +1,98 @@
+--- a/tools/build/b
++++ b/tools/build/b
+@@ -892,22 +892,55 @@
+ 
+ # user priority 12-16: the rbt compiler switch (tracks RC, RB*, K*) goes before all other
+ # non-gate work -- build slots, OS-compile tokens, VM slots -- behind only landing gates
+-RBT_TRACK_RE = re.compile(os.environ.get("B_RBT_TRACKS") or r"(?:RC|RB\d*|K\d*|Kdoc)(?:\.\d+)?")
++RBT_TRACK_RE = re.compile(os.environ.get("B_RBT_TRACKS") or r"(?:RC|RB\d*|K[A-Z]?\d*|Kdoc)(?:\.\w+)?")
+ _RBT = []
+ 
+ 
+ SGATE_RE = re.compile(r"(?i)(?:^|[^a-z0-9])s[1-5](?:[-_]?boot\w*)?(?:$|[^a-z0-9])")
+ 
+ 
++def listed_track():
++    """`b track PID TRACK`: the track that owns the listed pid's descendants (an explicit
++    declaration; RB2 12-16: ad-hoc runs from the repo root had no track and lost the rbt lane)."""
++    try:
++        lines = (BUILD_SLOT_DIR / "tracks").read_text().splitlines()
++    except OSError:
++        return None
++    own = {}
++    for l in lines:
++        f = l.split()
++        if len(f) >= 2 and f[0].isdigit():
++            own[int(f[0])] = f[1]
++    for a in _ancestors(os.getpid()):
++        if a in own:
++            return own[a]
++    return None
++
++
++def _track_candidates():
++    """Tracks this job may belong to, by evidence that names a track (not tag text)."""
++    out = [os.environ.get(k) for k in ("B_TRACK", "W_TRACK", "B_SELFTEST_TRACK")] + [listed_track()]
++    for a in _ancestors(os.getpid())[:24]:      # a scratchpad trackX cwd anywhere up the chain (a real
++        try:                                     # cwd, not command text: agent shells carry whole scripts)
++            m = re.findall(r"/scratchpad/track([A-Za-z0-9]+)(?=/|$)", os.readlink(f"/proc/{a}/cwd"))
++        except OSError:
++            continue
++        if m:
++            out.append(m[-1])
++            break
++    return [t for t in out if t]
++
++
+ def rbt_class():
+-    """This job is rbt priority work: B_PRIORITY=rbt, or its track (B_TRACK, a
+-    scratchpad trackX dir in the cwd chain, or W_TRACK from w) is an rbt track."""
++    """This job is rbt priority work: B_PRIORITY=rbt, or the track that owns it is an rbt
++    track: B_TRACK / W_TRACK / B_SELFTEST_TRACK (w), `b track PID TRACK`, a scratchpad
++    trackX cwd up the process chain; the tag's track path only as a fallback."""
+     if _RBT:
+         return _RBT[0]
+     v = os.environ.get("B_PRIORITY", "").strip().lower() == "rbt"
+     if not v:
+-        t = os.environ.get("W_TRACK") or vm_track(os.getpid(), " ".join(sys.argv)[:400]) or ""
+-        v = bool(RBT_TRACK_RE.fullmatch(t))
++        ts = _track_candidates() + [vm_track(os.getpid(), " ".join(sys.argv)[:400]) or ""]
++        v = any(RBT_TRACK_RE.fullmatch(re.sub(r"[a-z]*$", "", t)) or RBT_TRACK_RE.fullmatch(t) for t in ts if t)
+     _RBT.append(v)
+     return v
+ 
+@@ -1280,7 +1313,7 @@
+     """Which track a VM request belongs to: B_TRACK, else a scratchpad
+     .../trackX/ path in the tag or the caller's cwd, else the caller's cwd
+     (not the shared repo root, which every track uses)."""
+-    t = os.environ.get("B_TRACK")
++    t = os.environ.get("B_TRACK") or listed_track()
+     if t:
+         return t
+     cwds = []
+@@ -5757,6 +5790,25 @@
+             tmp.write_text("".join(l + "\n" for l in lines))
+             os.replace(tmp, f)
+             print("\n".join(lines) or "(no priority jobs)")
++        elif cmd == "track":        # b track [PID TRACK [note]] | b track -PID: the track owning PID's jobs
++            f = BUILD_SLOT_DIR / "tracks"
++            BUILD_SLOT_DIR.mkdir(parents=True, exist_ok=True)
++            try:
++                lines = [l for l in f.read_text().splitlines() if l.strip()]
++            except OSError:
++                lines = []
++            lines = [l for l in lines if l.split()[0].isdigit() and pid_alive(int(l.split()[0]))]
++            if args and args[0].startswith("-") and args[0][1:].isdigit():
++                lines = [l for l in lines if l.split()[0] != args[0][1:]]
++            elif len(args) >= 2 and args[0].isdigit() and re.fullmatch(r"[A-Za-z0-9_.-]+", args[1]):
++                lines = [l for l in lines if l.split()[0] != args[0]]
++                lines.append(f"{args[0]}  {args[1]}  {' '.join(args[2:])}  (since {time.strftime('%H:%M')})")
++            elif args:
++                sys.exit("usage: b track [PID TRACK [note]] | b track -PID")
++            tmp = f.with_name(f".tracks.{os.getpid()}")
++            tmp.write_text("".join(l + "\n" for l in lines))
++            os.replace(tmp, f)
++            print("\n".join(lines) or "(no track declarations)")
+         elif cmd == "lease":
+             return cmd_lease(args)
+         elif cmd == "prune":

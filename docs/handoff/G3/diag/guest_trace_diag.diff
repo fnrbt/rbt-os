@@ -1,0 +1,19 @@
+--- /home/dave/Dev/fsc/fakegpu/multi/igt/guest.sh	2026-12-15 01:45:38.213922977 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackG3/dtree/fakegpu/multi/igt/guest.sh	2026-12-16 04:13:27.863264726 -0800
+@@ -38,9 +38,16 @@
+     echo "@@ctl # igt $e"
+     kmsg "igt: begin $e"
+     start=$(date +%s)
++    # DIAG (G3): i915 scheduler state 25 s into a test, i915 tracepoints per test
++    ( sleep 25; for f in /sys/kernel/debug/dri/*/i915_engine_info /sys/kernel/debug/dri/*/gt0/i915_engine_info; do [ -r "$f" ] && { echo "[diag] == $f"; sed 's/^/[diag] /' "$f"; }; done ) &
++    dpid=$!
++    T=/sys/kernel/debug/tracing; [ -d $T ] || T=/sys/kernel/tracing
++    if [ -d $T/events/i915 ]; then echo 0 > $T/tracing_on; echo > $T/trace; echo 8192 > $T/buffer_size_kb 2>/dev/null; echo 1 > $T/events/i915/i915_request_add/enable; echo 1 > $T/events/i915/i915_request_retire/enable; echo 1 > $T/tracing_on; fi
+     if [ -n "$sub" ]; then setsid timeout "$to" "$B/$t" --run-subtest "$sub" >/tmp/igt.out 2>&1 </dev/null; rc=$?
+     else setsid timeout "$to" "$B/$t" >/tmp/igt.out 2>&1 </dev/null; rc=$?; fi
+     kmsg "igt: end $e rc=$rc"
++    kill $dpid 2>/dev/null
++    if [ -d $T/events/i915 ]; then echo 0 > $T/tracing_on; echo "[trace] == $e"; grep -v '^#' $T/trace | tail -n 3000 | sed 's/^/[trace] /'; fi
+     sed 's/^/[igt-out] /' /tmp/igt.out
+     secs=$(( $(date +%s) - start ))
+     # per (dynamic) subtest verdicts

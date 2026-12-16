@@ -1,0 +1,688 @@
+--- a/os/files.txt
++++ b/os/files.txt
+@@ -25,6 +25,7 @@
+ os/intel_info.fs
+ os/intel_platforms.fs
+ os/intel_disp.fs
++os/intel_snps.fs
+ os/intel_dpaux.fs
+ os/intel_tc.fs
+ os/intel_edid.fs
+--- a/os/intel_disp.fs
++++ b/os/intel_disp.fs
+@@ -234,7 +234,24 @@
+     if d >= 8 then 3 elif d >= 4 then 2 elif d >= 3 then 1 else 0
+ 
+ let mdCdclkCtl (vco: int) (cdclk: int) =
+-    (7 <<< 19) ||| ((mdCd2x vco cdclk) <<< 22) ||| ((cdclk - 1000) / 500)
++    let cd2x = if mdHas featCdclkSquash = 1 then 0 else mdCd2x vco cdclk
++    (7 <<< 19) ||| (cd2x <<< 22) ||| ((cdclk - 1000) / 500)
++
++// CDCLK squash (dg2_cdclk_squash_program): CDCLK_SQUASH_CTL = enable (31) |
++// window size 0xF (27:24) | waveform, or 0 for none.
++let regCdclkSquash = 0x46008
++
++let mdSquashWaveform (cdclk: int) =
++    let i = mdI ()
++    let mutable w = 0
++    let mutable k = 0
++    while k < i.CdclkSquash.Length do
++        if i.Cdclk38.[2 * k] = cdclk then w <- i.CdclkSquash.[k]
++        k <- k + 1
++    w
++
++let mdSquashProgram (w: int) =
++    intelWr regCdclkSquash (if w <> 0 then (mdBit 31) ||| (0xF <<< 24) ||| w else 0)
+ 
+ let mdCdclkPllOff () =
+     mdRmw regCdclkPll (mdBit 31) 0
+@@ -277,7 +294,7 @@
+ let mdSetCdclk (cdclk: int) (minVolt: int) =
+     let ratio = mdCdclkRatio cdclk
+     let volt = gpuMax minVolt (mdVoltageOf cdclk)
+-    let ready = mdPcodeCdclkPrepare ()
++    let ready = if mdHas featNoPcodeCdclk = 1 then 1 else mdPcodeCdclkPrepare ()
+     if ready = 0 then putS "[MODESET] PCU did not acknowledge the CDCLK change\n"
+     let vco = ratio * mdRefKHz
+     if mdCdclkVco <> vco then
+@@ -285,11 +302,16 @@
+             let _ = mdCdclkCrawl ratio
+             ()
+         else
++            // wa_15010685871 (dg2): no squash while the PLL is re-enabled.
++            if mdHas featCdclkSquash = 1 && mdCdclkVco > 0 then mdSquashProgram 0
+             if mdCdclkVco > 0 then mdCdclkPllOff ()
+             let ok = mdCdclkPllOn ratio
+             if ok = 0 then putS "[MODESET] CDCLK PLL lock TIMEOUT\n"
++    if mdHas featCdclkSquash = 1 then mdSquashProgram (mdSquashWaveform cdclk)
+     intelWr mdRegCdclkCtl (mdCdclkCtl vco cdclk)
+-    let _ = mdPcode 7 volt
++    if mdHas featNoPcodeCdclk = 0 then
++        let _ = mdPcode 7 volt
++        ()
+     mdCdclk <- cdclk
+     mdVoltLevel <- volt
+     mdLogCdclk " set"
+@@ -308,13 +330,16 @@
+ // 1 = 19.2 MHz, 2 = 38.4 MHz.
+ let mdReadRefclk () =
+     let r = ((intelRd regDssm) >>> 29) &&& 7
+-    mdRefKHz <- if r = 1 then 19200 elif r = 2 then 38400 else 24000
++    let fixedRef = (mdI ()).RefKHz
++    mdRefKHz <- if fixedRef > 0 then fixedRef elif r = 1 then 19200 elif r = 2 then 38400 else 24000
+ 
+ // ----------------------------------------------------------------------------
+ // PCH raw clock (cnp_rawclk): 24 MHz if SFUSE_STRAP RAW_FREQUENCY, else 19.2.
+ // PCH_RAWCLK_FREQ = DIV(MHz) << 16 | NUM(1) << 11 (ICP+) | DEN(1000/200 - 1) << 26.
+ // ----------------------------------------------------------------------------
+ let mdRawclk () =
++    if mdHas featRawclkDg1 = 1 then intelWr 0xC6204 ((3 <<< 26) ||| (37 <<< 16) ||| (2 <<< 11))
++    else
+     let strap = intelRd 0xC2014
+     let is24 = (strap >>> 8) &&& 1
+     let v = if is24 = 1 then (24 <<< 16) else ((19 <<< 16) ||| (1 <<< 11) ||| (4 <<< 26))
+--- a/os/intel_dp.fs
++++ b/os/intel_dp.fs
+@@ -87,7 +87,7 @@
+     moTps3.[s] <- (mdRx.[3] >>> 6) &&& 1
+     moTps4.[s] <- (mdRx.[4] >>> 7) &&& 1
+     moAuxRdInt.[s] <- mdRx.[15] &&& 0x7F
+-    if s = 0 && moDpcdRev.[s] >= 0x13 then mdReadEdpRates s port
++    if s = 0 && (mdI ()).HasEdp = 1 && moDpcdRev.[s] >= 0x13 then mdReadEdpRates s port
+     1
+ 
+ let mdLogDpcd (s: int) =
+--- a/os/intel_hpd.fs
++++ b/os/intel_hpd.fs
+@@ -73,7 +73,7 @@
+     moKind.[s] <- 0
+     mdEdidLen.[s] <- 0
+     mdModeCount.[s] <- 0
+-    if s = 0 then
++    if s = 0 && (mdI ()).HasEdp = 1 then
+         mdVddOn ()
+         let ok = mdProbeDp 0
+         if ok = 1 then moKind.[0] <- 4 else mdVddOff ()
+@@ -108,7 +108,7 @@
+     moKind.[s]
+ 
+ let mdFreePipe (s: int) =
+-    let mutable p = if s = 0 then 0 else 1
++    let mutable p = if s = 0 || (mdI ()).HasEdp = 0 then 0 else 1
+     let mutable found = -1
+     while found < 0 && p < 4 do
+         if mpSlot.[p] < 0 then found <- p
+@@ -143,7 +143,7 @@
+         if moIsTc s = 1 then
+             mdDeHpdMask <- mdDeHpdMask ||| (1 <<< (16 + moTc s)) ||| (1 <<< moTc s)
+         s <- s + 1
+-    intelWr regHpdFilter 0xF8
++    if (mdI ()).IsDgfx = 0 then intelWr regHpdFilter 0xF8     // SHPD_FILTER_CNT (PCH <= TGP only)
+     intelWr regSdeImr ((intelRd regSdeImr) &&& ~~~mdHpdMask)
+     intelWr regHotplugDdi ddi
+     intelWr regHotplugTc tc
+@@ -181,10 +181,18 @@
+         p <- p + 1
+     lit
+ 
++// VBT: OpRegion, else (discrete) SPI flash (intel_bios_get_vbt order).
++let mdVbtInit () =
++    let ok = vbtInit gpuPciBus gpuPciDev gpuPciFunc
++    if ok = 0 && (mdI ()).IsDgfx = 1 then
++        let _ = vbtFromSpi ()
++        ()
++
+ let mdColdStart () =
+     putS "[MODESET] no firmware display: cold-start modeset\n"
+-    let _ = vbtInit gpuPciBus gpuPciDev gpuPciFunc
++    mdVbtInit ()
+     mdCoreInit 0
++    if mdHas featSnpsCal = 1 then snpsWaitCalibration ()
+     mdHpdSetup ()
+     let mutable n = 0
+     let mutable s = 0
+@@ -227,13 +235,19 @@
+     r
+ 
+ // Combo DPLL feeding phy (DPCLKA select), recorded as in use by slot s.
+-let mdAdoptPll (s: int) =
++let mdAdoptPllCombo (s: int) =
+     let phy = moPhy s
+     let pll = ((intelRd (mdDpclkaReg phy)) >>> (mdDpclkaShift phy)) &&& 3
+     moPll.[s] <- pll
+     mdPllUsers.[pll] <- mdPllUsers.[pll] ||| (1 <<< s)
+     mdPllCfg0.[pll] <- intelRd mdPllCfg0Regs.[pll]
+     mdPllCfg1.[pll] <- intelRd mdPllCfg1Regs.[pll]
++
++// PLL of a lit non-Type-C slot: SNPS -> its own MPLLB, combo -> the DPLL
++// selected in DPCLKA.
++let mdAdoptPll (s: int) =
++    if mdPhyType s = phySnps then moPll.[s] <- 20 + moPhy s
++    else mdAdoptPllCombo s
+ 
+ // Sink caps + EDID of a lit slot, without re-running the connect sequence.
+ let mdAdoptSink (s: int) (mode: int) =
+@@ -266,6 +280,8 @@
+     else
+     let ddiMode = (fc >>> 24) &&& 7
+     let kind = if s = 0 then 4 elif ddiMode = 2 then 1 elif ddiMode = 1 then 3 else 2
++    // no eDP on the platform: slot 0 is an external DDI like the others
++    let kind = if kind = 4 && (mdI ()).HasEdp = 0 then (if ddiMode = 2 then 1 elif ddiMode = 1 then 3 else 2) else kind
+     moKind.[s] <- kind
+     if moIsTc s = 1 then
+         let _ = tcAdopt (moTc s)
+@@ -314,7 +330,7 @@
+ 
+ let mdAdoptFirmware () =
+     putS "[MODESET] firmware display: adopting it\n"
+-    let _ = vbtInit gpuPciBus gpuPciDev gpuPciFunc
++    mdVbtInit ()
+     mdReadRefclk ()
+     mdReadCdclk ()
+     mdVoltLevel <- mdVoltageOf mdCdclk
+@@ -329,6 +345,7 @@
+     // Connected sinks firmware left dark.
+     let mutable n = 0
+     let mutable s = 1
++    if (mdI ()).HasEdp = 0 then s <- 0
+     while s < moSlots () do
+         if moPipe.[s] < 0 && mdLive s = 1 then
+             let k = mdDetect s
+--- a/os/intel_info.fs
++++ b/os/intel_info.fs
+@@ -36,11 +36,17 @@
+ let featErrFatalMask = 1 <<< 8       // XELPD_DISPLAY_ERR_FATAL_MASK all ones
+ let featWa14011508470 = 1 <<< 9      // GEN8_CHICKEN_DCPR_1 bit 15
+ let featNorthTcHpd = 1 <<< 10        // Type-C DP-alt / TBT HPD in the north DE
++let featCdclkSquash = 1 <<< 11       // CDCLK by squash waveform at a fixed VCO (DG2)
++let featNoPcodeCdclk = 1 <<< 12      // no PCU CDCLK prepare / voltage handshake (DG2)
++let featRawclkDg1 = 1 <<< 13         // 38.4 MHz rawclk: PCH_RAWCLK_FREQ num 2 / den 4 / div 37
++let featSnpsCal = 1 <<< 14           // wait for SNPS PHY calibration at core init
++let featDbufDg2 = 1 <<< 15           // dg2_allowed_dbufs slice map
+ 
+ // One output slot (connector) of a platform.
+ type PortInfo =
+     { Port: int         // DDI index (A = 0)
+       Phy: int          // combo PHY index (phyCombo ports), else -1
++                        // (SNPS ports: the SNPS PHY index)
+       PhyType: int
+       Tc: int           // Type-C port index (TCn = Tc + 1), else -1
+       SdeBit: int       // SDE (PCH) ISR / IMR bit
+@@ -57,6 +63,9 @@
+       Ports: PortInfo[]
+       PowerWells: int           // pwTgl / pwXelpd (intel_display_power_map.c)
+       HasTypeC: int             // 1: Type-C ports (FIA / TCSS / PHY ownership)
++      IsDgfx: int               // 1: discrete (VBT may come from SPI flash)
++      HasEdp: int               // 1: slot 0 is the eDP panel (port A behind the PPS)
++      RefKHz: int               // fixed display refclk (kHz), 0 = read DSSM
+       ComboPhys: int
+       PhyMiscMask: int          // combo PHYs with PHY_MISC
+       PhyMasterMask: int        // combo PHYs that are compensation masters
+@@ -65,6 +74,7 @@
+       Cdclk19: int[]            // (cdclk, ratio) pairs per refclk
+       Cdclk24: int[]
+       Cdclk38: int[]
++      CdclkSquash: int[]        // squash waveform per Cdclk38 row (featCdclkSquash)
+       PllCount: int             // combo DPLLs
+       DpclkaHiPhy: int          // first combo PHY on DPCLKA_CFGCR1 (99 = none)
+       DpclkaMod: int            // select shift = (phy % mod) * 2
+--- a/os/intel_modeset.fs
++++ b/os/intel_modeset.fs
+@@ -68,8 +68,9 @@
+     let clk = mdModeClk s m
+     if clk > 594000 || mdModeAt s m mfHact > 5120 || mdModeAt s m mfVact > 4096 then 0
+     elif moIsDp s = 1 then mdPickLink s clk (mdSinkMaxRate s) (gpuMin 4 moMaxLanes.[s])
+-    elif clk <= mdMaxTmds s then 1
+-    else 0
++    elif clk > mdMaxTmds s then 0
++    elif mdPhyType s = phySnps then snpsHasState 1 clk
++    else 1
+ 
+ // Preferred mode if it fits, else the largest (area, then clock) that does.
+ let mdModeBetter (s: int) (a: int) (b: int) =
+@@ -107,9 +108,17 @@
+     [| 0; 0x3; 0x30; 0x12; 0x300; 0x201; 0x210; 0x211
+        0x3000; 0x2001; 0x2010; 0x2011; 0x2100; 0x2201; 0x2210; 0x2211 |]
+ 
++// DG2 (dg2_allowed_dbufs): A/B share S1|S2 (one each when both run), C/D
++// share S3|S4.
++let mdDg2Slices : int[] =
++    [| 0; 0x3; 0x30; 0x21; 0xC00; 0xC03; 0xC30; 0xC21
++       0xC000; 0xC003; 0xC030; 0xC021; 0x8400; 0x8403; 0x8430; 0x8421 |]
++
++let mdSliceTable () = if mdHas featDbufDg2 = 1 then mdDg2Slices else mdTglSlices
++
+ let mdPipeSlices (p: int) (mask: int) =
+     if mdHas featDdbFixedSlices = 1 then (if p = 0 || p = 3 then 3 else 0xC)
+-    else (mdTglSlices.[mask &&& 0xF] >>> (4 * p)) &&& 0xF
++    else ((mdSliceTable ()).[mask &&& 0xF] >>> (4 * p)) &&& 0xF
+ 
+ let mdLowBit (m: int) =
+     let mutable i = 0
+@@ -133,6 +142,8 @@
+     let rs = (mdLowBit sl) * 1024
+     let re = ((mdHighBit sl) + 1) * 1024
+     let mbus = if mdHas featDdbFixedSlices = 1 && (sl &&& 3) = 0 then 2048 else 0
++    // mbus_ddb_offset: a range in S3/S4 counts from the start of S3 (DG2 too).
++    let mbus = if mbus = 0 && mdHas featDbufDg2 = 1 && sl <> 0 && (sl &&& 3) = 0 then 2048 else mbus
+     let mutable wt = 0
+     let mutable ws = 0
+     let mutable q = 0
+@@ -374,7 +385,7 @@
+ let mdPreBufWaTc (s: int) = tcSoftResetWa (moTc s)
+ 
+ // --- Combo PHY module ---
+-let mdClocksOnCombo (s: int) (p: int) =
++let mdClocksOnComboPhy (s: int) (p: int) =
+     let ok = if moIsDp s = 1 then mdCalcDpPll moRate.[s] else mdCalcWrpll moRate.[s]
+     let pll = if ok = 1 then mdPllAlloc s else -1
+     moPll.[s] <- pll
+@@ -386,9 +397,26 @@
+     intelWr (regTransClkSel p) (mdTransClkVal s)
+     locked
+ 
+-let mdClocksOffCombo (s: int) =
++let mdClocksOffComboPhy (s: int) =
+     mdDdiClockOff (moPhy s)
+     mdPllRelease s moPll.[s]
++
++// --- SNPS PHY module (DG2): the port's own MPLLB, no DPCLKA mux ---
++let mdClocksOnSnps (s: int) (p: int) =
++    let phy = moPhy s
++    let locked = snpsPllOn phy (if moIsDp s = 1 then 0 else 1) moRate.[s]
++    moPll.[s] <- 20 + phy
++    let _ = mdWellOn regPwrDdi (moPort s)
++    intelWr (regTransClkSel p) (mdTransClkVal s)
++    locked
++
++let mdClocksOffSnps (s: int) = snpsPllOff (moPhy s)
++
++// Non-Type-C ports: combo PHY + shared DPLL, or SNPS PHY + its MPLLB.
++let mdClocksOnCombo (s: int) (p: int) =
++    if mdPhyType s = phySnps then mdClocksOnSnps s p else mdClocksOnComboPhy s p
++let mdClocksOffCombo (s: int) =
++    if mdPhyType s = phySnps then mdClocksOffSnps s else mdClocksOffComboPhy s
+ 
+ // --- generic ---
+ // PHY dispatch (one match per operation; new PHY = new case + module).
+--- a/os/intel_platforms.fs
++++ b/os/intel_platforms.fs
+@@ -53,6 +53,22 @@
+     { Port = port; Phy = -1; PhyType = phyDkl; Tc = tc; SdeBit = sdeBit
+       HpdCtl = 1; HpdShift = 4 * tc; GmbusPin = pin; Label = tc + 1; TransClk = port + 3 }
+ 
++// An SNPS PHY output slot (DG2): pulse status in SHOTPLUG_CTL_DDI / _TC,
++// TRANS_CLK_SEL = phy + 1 (display 13: TGL_TRANS_CLK_SEL_PORT(phy)).
++let mdSnpsPort (port: int) (phy: int) (sdeBit: int) (hpdCtl: int) (hpdShift: int) (pin: int) =
++    { Port = port; Phy = phy; PhyType = phySnps; Tc = -1; SdeBit = sdeBit
++      HpdCtl = hpdCtl; HpdShift = hpdShift; GmbusPin = pin; Label = (if port = 3 then 1 else 0); TransClk = phy + 1 }
++
++let mdNoSquash : int[] = [| |]
++
++// dg2_cdclk_table (38.4 MHz refclk): VCO fixed at ratio 34 (1305.6 MHz),
++// frequency set by the squash waveform.
++let mdDg2Cdclk38 : int[] =
++    [| 163200; 34; 204000; 34; 244800; 34; 285600; 34; 326400; 34; 367200; 34; 408000; 34
++       448800; 34; 489600; 34; 530400; 34; 571200; 34; 612000; 34; 652800; 34 |]
++let mdDg2Squash : int[] =
++    [| 0x8888; 0x9248; 0xA4A4; 0xA54A; 0xAAAA; 0xAD5A; 0xB6B6; 0xDBB6; 0xEEEE; 0xF7DE; 0xFEFE; 0xFFFE; 0xFFFF |]
++
+ // Alder Lake-S (display 12): DDI A (eDP) + DDI TC1..TC4 (= D..G) on combo
+ // PHYs A..E; pipe A in PW_1; 2 DBUF slices; DPLL0..3.
+ let mdAdlsInfo =
+@@ -64,9 +80,11 @@
+            mdComboPort 5 3 26 1 8 11 3 6
+            mdComboPort 6 4 27 1 12 12 4 7 |]
+       PowerWells = pwTgl; HasTypeC = 0
++      IsDgfx = 0; HasEdp = 1; RefKHz = 0
+       ComboPhys = 5; PhyMiscMask = 0x1; PhyMasterMask = 0x9
+       DbufSlices = 2; DbufTracker = 8 <<< 19
+       Cdclk19 = mdIclCdclk19; Cdclk24 = mdIclCdclk24; Cdclk38 = mdIclCdclk38
++      CdclkSquash = mdNoSquash
+       PllCount = 4; DpclkaHiPhy = 3; DpclkaMod = 3
+       TransDpHbr = mdTransTglDpHbr; TransDpHbr2 = mdTransAdlsDpHbr2; TransHdmi = mdTransHdmi
+       PipeChicken = 0x8080
+@@ -84,9 +102,11 @@
+            mdDklPort 5 2 26 11
+            mdDklPort 6 3 27 12 |]
+       PowerWells = pwXelpd; HasTypeC = 1
++      IsDgfx = 0; HasEdp = 1; RefKHz = 0
+       ComboPhys = 2; PhyMiscMask = 0x3; PhyMasterMask = 0x1
+       DbufSlices = 4; DbufTracker = 0
+       Cdclk19 = mdAdlpCdclk19; Cdclk24 = mdAdlpCdclk24; Cdclk38 = mdAdlpCdclk38
++      CdclkSquash = mdNoSquash
+       PllCount = 2; DpclkaHiPhy = 99; DpclkaMod = 99
+       TransDpHbr = mdTransAdlpDpHbr; TransDpHbr2 = mdTransAdlpDpHbr2; TransHdmi = mdTransHdmi
+       PipeChicken = 0x40008080
+@@ -94,7 +114,32 @@
+              ||| featSetCtxLatency ||| featVblankStartZero ||| featPipeArbCtl ||| featMbusXelpd
+              ||| featErrFatalMask ||| featWa14011508470 ||| featNorthTcHpd }
+ 
+-let mdPlatforms : DispInfo[] = [| mdAdlsInfo; mdAdlpInfo |]
++// DG2 / Arc (display 13, XE_HPD): no eDP; DDI A, B, C, D_XELPD (port 7) and
++// TC1 (port 3) on SNPS PHYs A, B, C, D, F; SDE (PCH_DG2) hotplug: DDI pins
++// A..D = SDE bits 16..19 in SHOTPLUG_CTL_DDI, TC1 = SDE bit 25 in
++// SHOTPLUG_CTL_TC nibble 0; GMBUS pins dpa..dpd = 1..4, tc1 = 9;
++// xehpd wells (= xelpd main); 4 DBUF slices; 38.4 MHz refclk; CDCLK squash,
++// no crawl, no PCU CDCLK handshake.
++let mdDg2Info =
++    { Name = "DG2"; DisplayVer = 13; Pipes = 4
++      Ports =
++        [| mdSnpsPort 0 0 16 0 0 1
++           mdSnpsPort 1 1 17 0 4 2
++           mdSnpsPort 2 2 18 0 8 3
++           mdSnpsPort 7 3 19 0 12 4
++           mdSnpsPort 3 5 25 1 0 9 |]
++      PowerWells = pwXelpd; HasTypeC = 0; IsDgfx = 1; HasEdp = 0; RefKHz = 38400
++      ComboPhys = 0; PhyMiscMask = 0; PhyMasterMask = 0
++      DbufSlices = 4; DbufTracker = 0
++      Cdclk19 = mdDg2Cdclk38; Cdclk24 = mdDg2Cdclk38; Cdclk38 = mdDg2Cdclk38; CdclkSquash = mdDg2Squash
++      PllCount = 0; DpclkaHiPhy = 99; DpclkaMod = 99
++      TransDpHbr = mdTransHdmi; TransDpHbr2 = mdTransHdmi; TransHdmi = mdTransHdmi
++      PipeChicken = 0x40008080
++      Feat = featSagvWmZero ||| featPlaneCtlB28 ||| featSetCtxLatency ||| featVblankStartZero
++             ||| featPipeArbCtl ||| featMbusXelpd ||| featErrFatalMask ||| featWa14011508470
++             ||| featCdclkSquash ||| featNoPcodeCdclk ||| featRawclkDg1 ||| featSnpsCal ||| featDbufDg2 }
++
++let mdPlatforms : DispInfo[] = [| mdAdlsInfo; mdAdlpInfo; mdDg2Info |]
+ 
+ let mdI () = mdPlatforms.[mdPlatIdx]
+ let mdHas (f: int) = if ((mdI ()).Feat &&& f) <> 0 then 1 else 0
+@@ -106,7 +151,11 @@
+ let mdPipeWellBase () = if (mdI ()).PowerWells = pwTgl then 1 else 5
+ 
+ // PCI id -> platform index.  (intelIsDisplay13Id: the ADL-P / RPL-P ids.)
+-let mdPlatformOf (did: int) = if intelIsDisplay13Id did = 1 then 1 else 0
++// DG2: INTEL_DG2_G10/G11/G12_IDS (0x56xx) and ATS-M (0x56C0..0x56C2).
++let mdIsDg2Id (did: int) = if (did >>> 8) &&& 0xFF = 0x56 then 1 else 0
++
++let mdPlatformOf (did: int) =
++    if mdIsDg2Id did = 1 then 2 elif intelIsDisplay13Id did = 1 then 1 else 0
+ 
+ let mdInfoInit (did: int) =
+     mdPlatIdx <- mdPlatformOf did
+--- a/os/intel_pll.fs
++++ b/os/intel_pll.fs
+@@ -281,6 +281,7 @@
+ // PHY dispatch: slot s.
+ let mdSetLevels (s: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) (level: int) =
+     if mdPhyType s = phyDkl then tcSetLevels (mdPt s).Tc hdmi rate level
++    elif mdPhyType s = phySnps then snpsSetLevels (mdPt s).Phy hdmi level
+     else mdSetLevelsCombo (mdPt s).Phy hdmi edp rate lanes level
+ 
+ // intel_ddi_power_up_lanes: CL_DW10 power down none (4 lanes).
+--- a/os/intel_snps.fs
++++ b/os/intel_snps.fs
+@@ -0,0 +1,272 @@
++[<AutoOpen>]
++module IntelSnps
++
++// ============================================================================
++// Synopsys (SNPS) PHY module: DG2 (display 13, XE_HPD).  As i915
++// intel_snps_phy.c: every DDI has its own PHY with a dedicated port PLL
++// (MPLLB) programmed from fixed per-rate states; no shared DPLLs, no
++// DPCLKA mux.  Port -> PHY (intel_port_to_phy): A..C = PHY A..C,
++// D_XELPD (port 7) = PHY D, TC1 (port 3) = PHY F.
++//   MPLLB block      0x168000 + 0x1000 * phy (TC1 0x16D000)
++//   PLL enable       DG2_PLL_ENABLE 0x46010/14/18 (PHY A..C), 0x4601C (PHY D),
++//                    MG_PLL_ENABLE(0) 0x46030 (TC1): ENABLE 31, LOCK 30
++//   PHY_MISC         0x64C00 + 4 * phy (PHY E/F: 0x64C14), DP_TX_ACK 23:20
++//   TX_EQ(lane)      +0x300 + 0x10 * lane: MAIN 23:18, POST 15:10, PRE 7:2
++// Also here: DG2 VBT from SPI flash (intel_rom.c), used when the dGPU has no
++// OpRegion VBT.
++// ============================================================================
++
++// GENERATED by gen_mpllb.py from i915 intel_snps_phy.c (DG2 MPLLB states).
++// Row: clock kHz, CP, DIV, DIV2, SSCEN, SSCSTEP, FRACN1, FRACN2, REF_CONTROL.
++let snpsRow = 9
++let snpsDpTable : int[] =
++    [|
++      162000; 0x88228FE; 0x2A000440; 0x20E2; 0x0; 0x0; ((1 <<< 31) ||| 0x40000005); 0x39999; 0x18000000   // dg2_dp_rbr_100
++      270000; 0x88228FE; 0x2B000020; 0x20B8; 0x0; 0x0; 0x40000001; 0x0; 0x18000000   // dg2_dp_hbr1_100
++      540000; 0x88228FE; 0x2B000000; 0x20B8; 0x0; 0x0; 0x40000001; 0x0; 0x18000000   // dg2_dp_hbr2_100
++      810000; 0x88226FE; 0x28000000; 0x2124; 0x0; 0x0; 0x40000001; 0x0; 0x18000000   // dg2_dp_hbr3_100
++      1000000; 0x8822AFE; 0x68080701; 0x2170; 0x0; 0x94A2800; ((1 <<< 31) ||| 0x43999801); 0x0; 0x18000000   // dg2_dp_uhbr10_100
++      1350000; 0xA825AFE; 0x6C080700; 0x21FC; 0x0; 0xC8A8800; ((1 <<< 31) ||| 0x44DC2801); 0x0; 0x18000000   // dg2_dp_uhbr13_100
++    |]
++let snpsEdpTable : int[] =
++    [|
++      162000; 0x88228FE; 0x2A000440; 0x20E2; 0x0; 0x0; ((1 <<< 31) ||| 0x40000005); 0x39999; 0x18000000   // dg2_dp_rbr_100
++      216000; 0x88226FE; 0x28000440; 0x2138; ((1 <<< 31) ||| 0x31C4400); 0x806C000; ((1 <<< 31) ||| 0x40000005); 0x4CCCC; 0x18000000   // dg2_edp_r216
++      243000; 0x88228FE; 0x28000440; 0x2164; ((1 <<< 31) ||| 0x37FCC00); 0x9079800; ((1 <<< 31) ||| 0x40000005); 0x26666; 0x18000000   // dg2_edp_r243
++      270000; 0x88228FE; 0x2B000020; 0x20B8; 0x0; 0x0; 0x40000001; 0x0; 0x18000000   // dg2_dp_hbr1_100
++      324000; 0x88228FE; 0x2A000420; 0x20E2; ((1 <<< 31) ||| 0x2553400); 0x6051000; ((1 <<< 31) ||| 0x40000005); 0x39999; 0x18000000   // dg2_edp_r324
++      432000; 0x88226FE; 0x28000420; 0x2138; ((1 <<< 31) ||| 0x31C4400); 0x806C000; ((1 <<< 31) ||| 0x40000005); 0x4CCCC; 0x18000000   // dg2_edp_r432
++      540000; 0x88228FE; 0x2B000000; 0x20B8; 0x0; 0x0; 0x40000001; 0x0; 0x18000000   // dg2_dp_hbr2_100
++      810000; 0x88226FE; 0x28000000; 0x2124; 0x0; 0x0; 0x40000001; 0x0; 0x18000000   // dg2_dp_hbr3_100
++    |]
++let snpsHdmiTable : int[] =
++    [|
++      25175; 0xA801EF8; 0x280004A0; 0x9080; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000008F); 0x478F37; 0x18000000   // dg2_hdmi_25_175
++      27000; 0xA801EF8; 0x280004A0; 0x908C; 0x40000000; 0x0; ((1 <<< 31) ||| 0x40000005); 0x26666; 0x18000000   // dg2_hdmi_27_0
++      74250; 0x8801EF8; 0x2B000460; 0x9056; 0x40000000; 0x0; ((1 <<< 31) ||| 0x40000005); 0x26666; 0x18000000   // dg2_hdmi_74_25
++      148500; 0x8801EF8; 0x2B000440; 0x9056; 0x40000000; 0x0; ((1 <<< 31) ||| 0x40000005); 0x26666; 0x18000000   // dg2_hdmi_148_5
++      297000; 0xC801CF8; 0x2B000420; 0x9056; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); 0x66666666; 0x18000000   // dg2_hdmi_297
++      594000; 0x8801EF8; 0x2B000400; 0x9056; 0x40000000; 0x0; ((1 <<< 31) ||| 0x40000005); 0x26666; 0x18000000   // dg2_hdmi_594
++      25200; 0xE801CF8; 0x280004A0; 0x9080; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); 0xA3DA3D7; 0x18000000   // dg2_hdmi_25200
++      27027; 0xC801CF8; 0x280004A0; 0x908C; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); ((1 <<< 31) ||| 0x35DB7C84); 0x18000000   // dg2_hdmi_27027
++      28320; 0xC801CF8; 0x280004A0; 0x9094; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); 0x76C89FBE; 0x18000000   // dg2_hdmi_28320
++      30240; 0xC801CF8; 0x280004A0; 0x90A0; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); ((1 <<< 31) ||| 0x25E2C49B); 0x18000000   // dg2_hdmi_30240
++      31500; 0xE801CF8; 0x2B000480; 0x9044; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); 0x66666666; 0x18000000   // dg2_hdmi_31500
++      36000; 0xC801CF8; 0x2B000480; 0x9052; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); ((1 <<< 31) ||| 0x19989999); 0x18000000   // dg2_hdmi_36000
++      40000; 0xC801CF8; 0x2A000080; 0x9060; 0x40000000; 0x0; 0x4000FFFF; 0x0; 0x18000000   // dg2_hdmi_40000
++      49500; 0xC801CF8; 0x29000480; 0x907E; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); 0x33333333; 0x18000000   // dg2_hdmi_49500
++      50000; 0xC801CF8; 0x29000080; 0x9080; 0x40000000; 0x0; 0x4000FFFF; 0x0; 0x18000000   // dg2_hdmi_50000
++      57284; 0xC801CF8; 0x28000480; 0x9096; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); ((1 <<< 31) ||| 0x4225A786); 0x18000000   // dg2_hdmi_57284
++      58000; 0xC801CF8; 0x28000480; 0x9098; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); ((1 <<< 31) ||| 0x4CCBCCCC); 0x18000000   // dg2_hdmi_58000
++      65000; 0xE801CF8; 0x2B000060; 0x9048; 0x40000000; 0x0; 0x4000FFFF; 0x0; 0x18000000   // dg2_hdmi_65000
++      71000; 0xC801CF8; 0x2B000460; 0x9050; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); ((1 <<< 31) ||| 0x4CCBCCCC); 0x18000000   // dg2_hdmi_71000
++      74176; 0xC801CF8; 0x2B000460; 0x9056; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); ((1 <<< 31) ||| 0x2B35573E); 0x18000000   // dg2_hdmi_74176
++      75000; 0xC801CF8; 0x2B000060; 0x9058; 0x40000000; 0x0; 0x4000FFFF; 0x0; 0x18000000   // dg2_hdmi_75000
++      78750; 0xC801CF8; 0x2A000060; 0x905E; 0x40000000; 0x0; 0x4000FFFF; 0x0; 0x18000000   // dg2_hdmi_78750
++      85500; 0xC801CF8; 0x2A000460; 0x9068; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); 0x66666666; 0x18000000   // dg2_hdmi_85500
++      88750; 0xE801EF8; 0x29000060; 0x906E; 0x40000000; 0x0; 0x4000FFFF; 0x0; 0x18000000   // dg2_hdmi_88750
++      106500; 0xC801CF8; 0x28000460; 0x908A; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); 0x33333333; 0x18000000   // dg2_hdmi_106500
++      108000; 0xC801CF8; 0x28000460; 0x908C; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); 0x66666666; 0x18000000   // dg2_hdmi_108000
++      115500; 0xC801CF8; 0x28000460; 0x9098; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); 0x66666666; 0x18000000   // dg2_hdmi_115500
++      119000; 0xC801CF8; 0x28000460; 0x909E; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); 0x33333333; 0x18000000   // dg2_hdmi_119000
++      135000; 0xE801EF8; 0x2B000040; 0x904C; 0x40000000; 0x0; 0x4000FFFF; 0x0; 0x18000000   // dg2_hdmi_135000
++      138500; 0xC801CF8; 0x2B000440; 0x904E; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); 0x66666666; 0x18000000   // dg2_hdmi_138500
++      147160; 0xC801CF8; 0x2B000440; 0x9054; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); 0x1A9FDD2F; 0x18000000   // dg2_hdmi_147160
++      148352; 0xC801CF8; 0x2B000440; 0x9056; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); ((1 <<< 31) ||| 0x2B35573E); 0x18000000   // dg2_hdmi_148352
++      154000; 0xC801AF8; 0x2A000440; 0x905A; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); ((1 <<< 31) ||| 0x19989999); 0x18000000   // dg2_hdmi_154000
++      162000; 0xC801CF8; 0x2A000440; 0x9060; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); ((1 <<< 31) ||| 0x4CCBCCCC); 0x18000000   // dg2_hdmi_162000
++      209800; 0xE801CF8; 0x28000440; 0x9086; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); 0x1EB8EB85; 0x18000000   // dg2_hdmi_209800
++      241500; 0xC801CF8; 0x28000440; 0x90A0; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); ((1 <<< 31) ||| 0x19989999); 0x18000000   // dg2_hdmi_241500
++      262750; 0xE801CF8; 0x2B000420; 0x9048; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); ((1 <<< 31) ||| 0x4CCB8CCC); 0x18000000   // dg2_hdmi_262750
++      267300; 0xE801CF8; 0x2B000420; 0x904A; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); ((1 <<< 31) ||| 0xF5B75C2); 0x18000000   // dg2_hdmi_267300
++      268500; 0xE801CF8; 0x2B000420; 0x904A; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); 0x3333B333; 0x18000000   // dg2_hdmi_268500
++      296703; 0xC801CF8; 0x2B000420; 0x9056; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); ((1 <<< 31) ||| 0xFC45731); 0x18000000   // dg2_hdmi_296703
++      319890; 0xC801CF8; 0x2A000420; 0x905E; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); 0x353FFA5E; 0x18000000   // dg2_hdmi_319890
++      497750; 0xC801EF8; 0x28000420; 0x90A6; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); ((1 <<< 31) ||| 0x4CCB8CCC); 0x18000000   // dg2_hdmi_497750
++      592000; 0xC801CF8; 0x2B000400; 0x9056; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); 0x33333333; 0x18000000   // dg2_hdmi_592000
++      593407; 0xC801CF8; 0x2B000400; 0x9056; 0x40000000; 0x0; ((1 <<< 31) ||| 0x4000FFFF); 0x1D7D5738; 0x18000000   // dg2_hdmi_593407
++    |]
++
++// dg2_snps_trans (DP up to HBR3 and HDMI): (vswing/main, pre, post) per level
++// (level = intel_ddi_dp_level: VS0 PE0..3, VS1 PE0..2, VS2 PE0..1, VS3 PE0);
++// HDMI default entry = last.
++let snpsTrans : int[] =
++    [| 25; 0; 0;  32; 0; 6;  35; 0; 10;  43; 0; 17;  35; 0; 0
++       45; 0; 8;  48; 0; 14;  47; 0; 0;  55; 0; 7;  62; 0; 0 |]
++let snpsHdmiLevel = 9
++
++let snpsBase (phy: int) = 0x168000 + 0x1000 * phy
++let snpsCp (phy: int) = snpsBase phy
++let snpsDiv (phy: int) = snpsBase phy + 0x4
++let snpsFracn1 (phy: int) = snpsBase phy + 0x8
++let snpsFracn2 (phy: int) = snpsBase phy + 0xC
++let snpsSscen (phy: int) = snpsBase phy + 0x14
++let snpsSscstep (phy: int) = snpsBase phy + 0x18
++let snpsDiv2 (phy: int) = snpsBase phy + 0x1C
++let snpsTxEq (phy: int) (ln: int) = snpsBase phy + 0x300 + 0x10 * ln
++
++let snpsPllEnableReg (phy: int) =
++    if phy <= 2 then 0x46010 + 4 * phy elif phy = 3 then 0x4601C else 0x46030
++
++let snpsPhyMiscReg (phy: int) = if phy >= 4 then 0x64C14 else 0x64C00 + 4 * phy
++
++// intel_snps_phy_wait_for_calibration: PHY A..E, DP_TX_ACK (23:20) clear
++// within 25 ms; a PHY that never settles is remembered and not used.
++let mutable snpsFailedCal = 0
++
++let snpsWaitCalibration () =
++    snpsFailedCal <- 0
++    let mutable phy = 0
++    while phy <= 4 do
++        let ok = mdWait (snpsPhyMiscReg phy) (0xF <<< 20) 0 25000
++        if ok = 0 then
++            snpsFailedCal <- snpsFailedCal ||| (1 <<< phy)
++            putS "[MODESET] SNPS PHY "
++            putc (65 + phy)
++            putS ": calibration did not complete\n"
++        phy <- phy + 1
++
++// Row index in `t` of port clock `clk` (kHz), -1 if none.
++let snpsFind (t: int[]) (clk: int) =
++    let mutable r = -1
++    let mutable i = 0
++    while i < t.Length do
++        if r < 0 && t.[i] = clk then r <- i
++        i <- i + snpsRow
++    r
++
++// MPLLB state for a DP link rate / HDMI TMDS clock: (table, row) packed as
++// table id * 0x10000 + row; -1 when no precomputed state exists (i915 then
++// computes HDMI states algorithmically; not done here).
++let snpsPick (hdmi: int) (clk: int) =
++    if hdmi = 1 then
++        let r = snpsFind snpsHdmiTable clk
++        if r < 0 then -1 else 0x20000 + r
++    else
++        let r = snpsFind snpsDpTable clk
++        if r < 0 then -1 else r
++
++let snpsHasState (hdmi: int) (clk: int) = if snpsPick hdmi clk >= 0 then 1 else 0
++
++// intel_mpllb_enable.
++let snpsPllOn (phy: int) (hdmi: int) (clk: int) =
++    let k = snpsPick hdmi clk
++    if k < 0 then
++        putS "[MODESET] SNPS: no MPLLB state for "
++        putd clk
++        putS " kHz\n"
++        0
++    else
++    let t = if k >= 0x20000 then snpsHdmiTable else snpsDpTable
++    let r = k &&& 0xFFFF
++    let en = snpsPllEnableReg phy
++    intelWr (snpsCp phy) t.[r + 1]
++    intelWr (snpsDiv phy) t.[r + 2]
++    intelWr (snpsDiv2 phy) t.[r + 3]
++    intelWr (snpsSscen phy) t.[r + 4]
++    intelWr (snpsSscstep phy) t.[r + 5]
++    intelWr (snpsFracn1 phy) t.[r + 6]
++    intelWr (snpsFracn2 phy) t.[r + 7]
++    mdRmw en 0 (mdBit 31)
++    intelWr (snpsDiv phy) (t.[r + 2] ||| (mdBit 31))
++    let ok = mdWait en (mdBit 30) (mdBit 30) 5000
++    if ok = 0 then
++        putS "[MODESET] SNPS PHY "
++        putc (65 + phy)
++        putS ": MPLLB not locked\n"
++    ok
++
++// intel_mpllb_disable.
++let snpsPllOff (phy: int) =
++    let en = snpsPllEnableReg phy
++    mdRmw en (mdBit 31) 0
++    mdRmw (snpsDiv phy) (mdBit 31) 0
++    let ok = mdWait en (mdBit 30) 0 5000
++    if ok = 0 then
++        putS "[MODESET] SNPS PHY "
++        putc (65 + phy)
++        putS ": MPLLB did not unlock\n"
++
++// intel_mpllb_calc_port_clock on the live registers (100 MHz reference).
++let snpsPortClock (phy: int) =
++    let div = (intelRd (snpsDiv phy)) &&& ~~~(mdBit 31)
++    let div2 = intelRd (snpsDiv2 phy)
++    let f1 = intelRd (snpsFracn1 phy)
++    let f2 = intelRd (snpsFracn2 phy)
++    let refclk = 100000 >>> (((div2 >>> 12) &&& 7) - 1)
++    let fracEn = (f1 >>> 31) &&& 1
++    let quot = if fracEn = 1 then f2 &&& 0xFFFF else 0
++    let rem = if fracEn = 1 then (f2 >>> 16) &&& 0xFFFF else 0
++    let den = if fracEn = 1 then gpuMax 1 (f1 &&& 0xFFFF) else 1
++    let mult = (div2 &&& 0xFFF) / 2 + 16
++    let tx = (div >>> 5) &&& 7
++    let d = 10 <<< (tx + 16)
++    let num = refclk * ((mult <<< 16) + quot) + (refclk * rem + den / 2) / den
++    (num + d / 2) / d
++
++let snpsPllLocked (phy: int) = ((intelRd (snpsPllEnableReg phy)) >>> 30) &&& 1
++
++// intel_snps_phy_set_signal_levels: one level on all four lanes.
++let snpsSetLevels (phy: int) (hdmi: int) (level: int) =
++    let l = if hdmi = 1 then snpsHdmiLevel else gpuMin level snpsHdmiLevel
++    let e = l * 3
++    let v = (snpsTrans.[e] <<< 18) ||| (snpsTrans.[e + 1] <<< 2) ||| (snpsTrans.[e + 2] <<< 10)
++    let mutable ln = 0
++    while ln < 4 do
++        intelWr (snpsTxEq phy ln) v
++        ln <- ln + 1
++
++// ----------------------------------------------------------------------------
++// VBT from SPI flash (intel_rom_spi + oprom_get_vbt): select the option-ROM
++// region, read dwords through PRIMARY_SPI_ADDRESS / PRIMARY_SPI_TRIGGER,
++// find "$VBT" in the 2 MiB window, copy vbt_size bytes to RAM and parse.
++// ----------------------------------------------------------------------------
++let regSpiTrigger = 0x102040
++let regSpiAddress = 0x102080
++let regSpiRegionId = 0x102084
++let regSpiStaticRegions = 0x102090
++let regOromOffset = 0x1020C0
++
++let mutable snpsRomOff = 0
++
++let snpsSpiRead32 (off: int) =
++    intelWr regSpiAddress (snpsRomOff + off)
++    intelRd regSpiTrigger
++
++let vbtFromSpi () =
++    let region = (intelRd regSpiStaticRegions) &&& 0xFF
++    intelWr regSpiRegionId region
++    snpsRomOff <- (intelRd regOromOffset) &&& (0x1F <<< 16)
++    let mutable off = -1
++    let mutable i = 0
++    while off < 0 && i < 0x200000 do
++        if snpsSpiRead32 i = 0x54425624 then off <- i
++        i <- i + 4
++    if off < 0 then
++        putS "[INTEL-VBT] no VBT in SPI flash\n"
++        0
++    else
++    let size = (snpsSpiRead32 (off + 0x18)) &&& 0xFFFF
++    if size < 0x30 || size > 0x200000 - off then
++        putS "[INTEL-VBT] SPI VBT incomplete\n"
++        0
++    else
++    let buf = pageAllocContiguous ((size + 4095) / 4096)
++    let mutable j = 0
++    while j < size do
++        ptrWrite32 (buf + j) (snpsSpiRead32 (off + j))
++        j <- j + 4
++    vbtAddr <- buf
++    putS "[INTEL-VBT] VBT in SPI flash at "
++    putx (snpsRomOff + off)
++    putS ", "
++    putd size
++    putS " bytes"
++    if vbtCheck buf = 0 then
++        putS " INVALID\n"
++        0
++    else
++    putS " ok\n"
++    vbtBdb <- buf + vbtU32 (buf + 0x1C)
++    vbtParse ()
++    1

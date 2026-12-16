@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- AMD GCN gfx8 / gfx9 (Vega) ISA: LLVM-derived opcode tables, decoder,
+       encoder, LLVM-identical disassembler and wavefront / dispatch emulator.
+       Standalone, NativeAOT-safe (no printf, no reflection) so the fakeamd
+       model can reference it.  Track AG. -->
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Gpu.Amd</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarnOn>3390;$(WarnOn)</WarnOn>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="AmdTables.fs" />
+    <Compile Include="AmdIsa.fs" />
+    <Compile Include="AmdEmu9.fs" />
+    <Compile Include="AmdPackage.fs" />
+  </ItemGroup>
+
+</Project>

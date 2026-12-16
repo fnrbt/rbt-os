@@ -1,0 +1,4 @@
+V8 (track V, fix of the bdevSyncFor deadlock L reported; after RC.3, U4, V6). bdevSyncFor (os/bdev.fs) was a copy of the scheduler's sleep path (procState, schedLock, registerWaiters, processSwitch) that ran trySync (which can run a Wrap that takes schedLock) under schedLock. That is a self-deadlock.
+proc.fs's timed sync now returns NOT_READY at the deadline itself, so bdevSyncFor becomes a one-line call to RC.3's syncUntil with the same signature. No caller changes (nvme, ahci, fwsvc).
+This also takes bdev.fs out of the scheduler's internals: no runtime knowledge outside the core, which the rbt port needs.
+Supersedes the never-submitted V8 draft, which kept the copy and only moved the probe.

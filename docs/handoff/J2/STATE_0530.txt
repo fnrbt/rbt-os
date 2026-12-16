@@ -1,0 +1,230 @@
+J2 state 2026-12-16 05:30 (written by J2 continuation #2)
+
+Queued sets:
+- J2e/1216-052325-1149782 (--after JB,V6,G6b): DG2 bind, resubmitted under w a7cf68a. Overlay trackJ2/ov9 is chain-derived and has NO .wave/base on purpose.
+  The gpu_out.fs lines it drops are exactly J2's dead hooks (REMOVES J2 in desc). DG2 selftest 4/4 (old J2).
+- J2f/1216-052425-1175671 (--after J2e,B5): Tiger Lake. Overlay trackJ2/j2f (no base; REMOVES J2 note for intel_tc.fs header comments).
+  Claims: trackJ2/tgl_claims1.txt (3 TGL rows + s-dp1080, seed-p-lap, p-tc3-tbt). Selftest 6/6: .cache/wave/waves/selftest-J2f-1216-044226. Desc: trackJ2/j2f_desc.txt.
+
+w gotchas (a7cf68a):
+- An overlay dir that has been selftested/submitted remembers that set's base. If its files are chain-derived, the 3-way merge then conflicts (intel_hpd.fs).
+  Fix: copy the files to a fresh dir with no .wave/base, and add "REMOVES <track>:<what>" to --desc if you rewrote chain lines.
+- trackJ2/tools2/chain.py TRACK AFTER1,AFTER2 OUTDIR [PATH..] materializes baseline + the dep chain (composed by w's own compose()), for starting chain-derived overlays.
+
+Next, in order:
+1. Priority (handoff/RBT/OS_TRACKS.txt): port the display files to int32 in small --next sets --after RC/1216-044233-644669.
+   Worklist: docs/handoff/RC/intcat_files.tsv (gpu_intel 307 sites, intel_modeset 119, intel_dp 70, intel_edid 61, intel_pll 60, intel_tc 56, intel_dpaux 55, intel_disp 53, intel_hpd 22, intel_vbt 15).
+   Advisory tool: python3 docs/handoff/RC/intcat.py OS_DIR OUT_DIR.
+   Suggested first set: intelBar0 -> MmioBase, intelRd/intelWr on mmioRd32/mmioWr32 (most display files only pass register offsets, which are i32).
+2. TGL follow-up, as J2f.N (--next): bless goldens tgl-tc5-dp1440, tgl-tc1-hdmi1080, tgl-tc6-tbt (pipe A 1024x768 eDP, pipe B mode).
+   Bless only from a Linux strict + HWLINT 0 run that also passes fakegpu/harness/j2_content_check.py, and add them to reference/j2/PROVENANCE.txt.
+   Hotplug row on TC6, e.g. a ctl file:
+     hotplug service started -> unplug port=tc6
+     unplugged: outputs off (#1) -> plug port=tc5 tc-mode=dp-alt
+     plugged: pipe B lit (#2) -> unplug port=tc5
+     unplugged: outputs off (#3) -> plug port=tc6 tc-mode=tbt
+   with DONE_RE_CTL "plugged: pipe B lit \(#4\)|FAILED|KERNEL PANIC".
+   Also a TGL seeded/GOP handoff row once a TGL seed exists.
+
+05:35 update: int32 port set 1 submitted as J2f.2/1216-053329-1702845 (--after J2f, RC; overlay trackJ2/i32a_s; claims trackJ2/i32a_claims.txt; selftest 4/4).
+ It adds intelMmio : MmioBase, intelSetBar0 and intelAt, and moves intelRd/intelWr, the struct overlays and the GGTT PTE accesses onto os/addr.fs.
+ The raw intelBar0 int stays in step for gt_* (J3/GT), the ISR stub emitter (intelEN intelBar0 8) and pageMapIdentityRange.
+ Next sets: GGTT PTE values as int64, plus intelEN64 for the ISR stub; then the per-file worklist (intcat: python3 docs/handoff/RC/intcat.py OSDIR OUTDIR).
+ Agreed file split with J: J2 owns intel_*, gpu_out and gpu_intel; gpu_bo belongs to J3.
+
+05:45 set 2 design (NOT started; J2 continuation #2 handing off, context tight):
+ Goal: GGTT PTE values become int64 and the ISR stub gets a 64-bit immediate.
+ Typing the PTE int64 cascades, because FCS type-checks int vs int64. All of the following sit in gpu_intel.fs (use counts in brackets):
+  intelPtePhysMask (l.485, 4 uses) -> int64.
+  Physical addresses -> PAddr (or int64): intelDsmBase(13) intelStolenNext(12) intelStolenEnd(7) intelInStolen(4)
+   intelFwStolenTop(2) intelStolenAlloc(2, returns phys) intelMapRange(2; pageMapIdentity4k takes int (page.fs is frozen),
+   so convert at that boundary with int (int64 p)) intelLmemFwBase(3)/intelLmemFwEnd(4) (LMEM offsets) intelLmemAlloc(3)
+   intelLmemBlack (also intel_modeset.fs l.240) intelOrigSurf(8) intelBufPhys(2).
+  PTE readers: gpu_intel.fs l.497, 532, 1102, 1135 (currently int (mmioRd64 ...)).
+  PTE writers: l.755 (intelGgttMap) and intel_modeset.fs l.243.
+  Suggested helpers: intelPteRd (g: int) : int64, intelPteWr (g: int) (pte: int64), intelPtePhys (pte: int64) : int64.
+ ISR stub: gpu_intel.fs l.1224 intelEN intelBar0 8 and l.1241 intelEN (lapicBase + 0xB0) 8 -> add intelEN64 (v: int64) emitting 8 bytes;
+  pass int64 intelMmio. l.1233 intelIrqFlag is a kernel address -> KPtr/int64.
+ Overlay: start from chain J2f.2 + RC: python3 trackJ2/tools2/chain.py J2X J2f.2,RC OUT os. Submit from a fresh dir with no .wave/base,
+  with w submit J2f DIR --next --after RC --desc "... REMOVES J2:<replaced lines>".
+ Claims (each ~30-40 min with the current queue): trackJ2/i32a_claims.txt (s-dp1080, seed-p-lap, tgl-tc5-dp1440, dg2-g12-hdmi1080);
+  dg2 covers the LMEM / LM-bit PTE paths, seed-p-lap covers the firmware-PTE scans.
+ After set 2: the rest of the worklist in small sets. intcat output for the ported files is in trackJ2/intcat/intcat.tsv:
+  fb/copy helpers l.920-1000 (rowBase/lin = framebuffer kernel addresses -> KPtr), PPGTT l.590-640, then intel_modeset (~100 rows).
+
+05:50 J2 continuation #3:
+ set 2 (PTE int64 + stolen/LMEM phys int64 + intelEN64): overlay trackJ2/s2 (no .wave/base), desc s2_desc.txt, private build tree s2tree (EFI built OK),
+  selftest running -> s2_selftest.log; then submit: w submit J2f s2 --next --after RC --desc "$(cat s2_desc.txt)" + 4 --test from i32a_claims.txt.
+ set 3 (TSC cycles int64: intelTsc, intelDelay, poll/flip/flush/present cycle vars, intelPollCap 4e9L): overlay trackJ2/s3 = s2 + edits (s2tools/e_tsc.py), build tree s3tree.
+ Freeze (f): no new stub->closure paths (set 2 only changes the ISR immediates; compliant).
+05:57 set 2 SUBMITTED as J2f.3/1216-055448-2487408 (selftest 4/4; submitted from fresh copy s2f: a selftested dir remembers its base -> submit REFUSED).
+ set 3 (s3, TSC int64) and set 4 (s4: intel_vbt KPtr, intel_snps SPI VBT KPtr, intel_pll 1<<<40 sentinel) selftests running: s3_selftest.log, s4_selftest.log; descs s3_desc.txt/s4_desc.txt.
+  Submit each from a FRESH copy dir (s3f/s4f) after PASS.
+ set 5 prepared in trackJ2/s5: accept_modeset.sh prints "EFI: ... sha256= built=" and fails "EFI BUILD FAILED"; reference/j2/hp-tgl.ctl (TC6 hotplug).
+ TGL golden candidates: ./tglbless.sh (s2tree, BLESS into tglgold/, runs in tglruns/) -> then j2_content_check.py tglgold NAME W H, add to s5 + PROVENANCE.
+06:05 set 6 prepared: trackJ2/s6 (gpu_intel = s3 + BAR size/aperture int64, UEFI map KPtr, BAR0 map via intelMmio; intel_hpd same; intel_modeset mdZeroPage KPtr), builds OK (s6tree), desc s6_desc.txt. Selftest after s3/s4 (host VM queue saturated, disk floor 40 GiB stalls).
+ Not done (needs RC's call): framebuffer CPU addresses -> KPtr. fsc does not inline, so kRd32/kWr32 per pixel in the tile loops (intelTileRow*, intelMemcpy, intelSum) adds 3 calls per access; ask RC for a bulk/hot-loop policy (e.g. addr.fs kCopy64/kRow helpers) before porting those.
+06:20 RC's answer on hot loops (framebuffer KPtr set, "set 7"): functions take KPtr params, convert ONCE at the top with `let p = kRaw k`
+ (RC.2 adds kRaw/kCopy/kZero; RC says chain --after RC.4, which redefines kRaw via rawWord), loop on raw words with the intrinsics inside that function only, tag `// RC-HOT`.
+ Raw words must not cross function boundaries or live in globals. Use kCopy/kZero for runs (intelMemcpy -> kCopy). No per-pixel wrappers.
+ Scope: intelFbCpu0/1, intelShadow, intelSecCpu, intelAper(+intelIsAper/intelCpuOf/intelOldPageCpu), tile/flush/copy fns l.~880-1240, intelIrqFlag page.
+ Boundaries owned by others (keep int, convert with kRaw at call): gpuFbAddr, gpuCopySpan/gpuCopySpan64 (gpu_drv, J).
+06:40 main: native-entry contract final (rbt fsc-os a2f82bc5): trackRB3/native-entry-contract.txt, migration trackRB2/native-entry-migration.txt.
+ gpu_intel's ISR stub (flag + EOI only) needs no change; fake-closure calls (intelBuildCpuidStubs/callRaw0 [0][code]) -> call_raw* with the raw code address.
+ rbt-side only, applied when porting to rbt; NOT in fsc sets.
+ J2f.4/1216-060955-3141330 = set 3 (TSC) submitted (selftest 4/4).
+06:55 HANDOFF (J2 continuation #3, context tight). Host: 42 VMs waiting, per-track cap 1 during the wave gate; runs wait ~1 h+ for a slot.
+ Submitted: J2f.3/1216-055448-2487408 (set 2), J2f.4/1216-060955-3141330 (set 3).
+ Auto: trackJ2/autosubmit.sh runs in background: waits for s4 selftest (s4_selftest.log) -> submits fresh copy s4f as J2f.5,
+  then s6 (s6_selftest.log) -> s6f as J2f.6. Results in autosubmit_s4.out / autosubmit_s6.out. If a selftest is red, fix it first.
+ TGL goldens: tglbless.sh (background, sequential) writes candidates to trackJ2/tglgold/ (runs in tglruns/<name>.out; first one still waiting for a VM).
+  When done: for each RESULT PASS row, check linux strict + HWLINT 0 in the run, then
+   python3 -I s2tree/fakegpu/harness/j2_content_check.py tglgold tgl-tc5-dp1440 2560 1440 (tc1-hdmi1080: 1920 1080; tc6-tbt: 2560 1440),
+  copy passing PNGs into s5/fakegpu/harness/reference/j2/, add them to PROVENANCE.txt (copy chain's file into s5 first),
+  add claims for the 3 TGL rows + the TC6 hotplug row:
+   NAME=tgl-hp-tc6 EXTRA_MODEL_ARGS="--platform tgl --ext-sink dp:2560x1440 --ext-port tc6 --tc-mode tbt" CTL_SCRIPT=fakegpu/harness/reference/j2/hp-tgl.ctl DONE_RE_CTL="plugged: pipe B lit \(#4\)|FAILED|KERNEL PANIC" TIMEOUT=150 bash fakegpu/harness/accept_modeset.sh
+  s5 already has: accept_modeset.sh EFI line ("EFI: $EFI sha256=.. built=..", "EFI BUILD FAILED" on a missing image) + hp-tgl.ctl. Selftest s5 then submit from a fresh copy.
+ Next int32 set (7): framebuffer CPU addresses -> KPtr per RC's hot-loop rule (see 06:20 note), --after RC.4. Remaining after that: ISR/IRQ flag page + cpuid stub page (KPtr), page-table WC mapping (intelSplit1G/intelMapWc2M, waits on page.fs P3), intelSum checksums.
+ intel_* files other than gpu_intel are int32-clean after sets 4+6 (remaining intcat rows there are false positives: p=pipe, s=slot, m=mode; `1 <<< 31` register constants are correct 32-bit patterns).
+07:00 tglbless first try: tgl-tc5-dp1440 rc=124 = my own `timeout 2700` firing while the run was STILL WAITING for a VM slot (not a test failure).
+ Removed the timeout from tglbless.sh and restarted all 3 rows (tglbless.out).
+
+05:55: R fixed the w gotcha above in w 9871be0. Chain-derived overlays now submit cleanly (taken as based on baseline + chain), and selftests no longer count as "the last set submitted from it". The fresh-dir / no-.wave/base workaround is no longer needed.
+07:05 s4 selftest: 3/4; s-dp1080 FAILED with os_rc=1 and NO OS log lines at all (Linux strict PASS on the model), workdir already reaped -> cause unknown
+ (s-dp1080 is ADL-S desktop: no OpRegion, ASLS=0 path). Rerunning only s-dp1080: s4_selftest2.log. If it fails again, look at the serial log
+ (keep the run dir) for the vbtInit path; if it passes, submit s4 from a fresh copy with all 4 claims.
+07:20 Rules from R (CONSOLIDATE 07:15): use `b run --timeout N` (not own timeout); w submit needs a matching selftest PASS (same edits/claims/--after) within 24 h.
+ Lost s-dp1080 logs were w deleting fakegpu/runs on failed trees (fixed w a324ef8), so the set-4 s-dp1080 failure is still unexplained; logs now kept 24 h.
+ Single-claim rerun dropped (would not match). Full 4-claim selftest of s4 -> s4_selftest3.log; autosubmit chain now: s6 (s6_selftest.log) then s4 (s4_selftest3.log).
+ autosubmit submits from a fresh copy (s4f/s6f); if w refuses it as "no matching selftest", submit with the selftested dir itself or selftest the fresh copy.
+ tglbless.sh currently runs with no timeout (accept_modeset has its own TIMEOUT=150 for the OS run); next edit: `b run --timeout 2700`.
+07:35 main: J2 owns intel_disp/dpaux/tc/edid/pll/dp/modeset/hpd + intel_*/gpu_intel/gpu_out. Real worklist = K's report:
+ trackK/rep/os-int32-report.tsv (baseline tree, 06:46; fsc --int32-report out.tsv --emit-pe ...). Chain --after RC.4; RC.md 9.3 for shared tables.
+ Review of its certain+likely rows for the intel_* files:
+  - PTR rows (intel_vbt 37-39/160, intel_modeset 229 PTE write): fixed by sets 1, 2 and 4.
+  - SHIFT32 intel_pll 126 (1 <<< 40): fixed in set 4.
+  - ARITH "1 <<< 31" / "7 <<< 29" (dp, dpaux, modeset, pll, tc; snps table not in the report): register masks/values. Do NOT rewrite as 0x80000000:
+    fsc's ptr_read32 ZERO-extends (CodeGen.fs "ptr_read32": mov eax,[rax]) and fsc sign-extends hex literals >= 0x80000000, so
+    `rd &&& m = 0x80000000`-style tests would change behaviour under fsc. `1 <<< 31` is +2^31 under fsc (matches zero-extended reads)
+    and Int32.MinValue under int32 (matches signed reads): correct under both. Asked main/K to treat it as a sign-bit mask, not a finding.
+  - GLOBAL "module-level let mutable int": scalars are fine under 9.3 (static scalar globals). The real 9.3 work is module-level
+    F# ARRAYS shared across procs (mpW/mpH/mpGgtt*, moLanes, intelSecFb/Cpu/..., tc tables): classify per globals_audit.tsv
+    (shared-table -> raw KPtr view, per-proc, or immutable). Not started.
+  - gpu_intel.fs 212 certain+likely: mostly the framebuffer/IRQ/page-table addresses (set 7 plan above).
+07:45 main: §9.3 globals for J2 files (docs/handoff/RC/globals_audit.tsv, col 10 = class): 81 rows = 53 shared-table, 27 immutable, 1 kernel-only.
+ Do AFTER set 7, as part of the int32 port:
+  - immutable (27): mdPhyBases, md{Icl,Adlp}Cdclk{19,24,38}, tcTrans{DpHbr,DpHbr2,Hdmi}, mdVicTable, mdPll{En,Cfg0,Cfg1}Regs, mdDpPll{24,19},
+    mdWrpllDividers, mdClkOffBits, mdTrans{TglDpHbr,AdlsDpHbr2,AdlpDpHbr,AdlpDpHbr2,Hdmi}, moPortS, moPortP, mdRates, mdTglSlices -> [<Immutable>].
+    NOTE: no ImmutableAttribute exists yet (RC.4 defines only RawOverlayAttribute; prelude changes are frozen) -> ask RC/RB6 where it will be defined.
+  - shared-table (53): mo* (intel_dp), mp*/mdDdb*/mdAviByte (intel_modeset), mdTx/mdRx/mdAuxIo/mdEdid* (dpaux), mdModes/mdSink* (edid),
+    tcMode/tcLanes/tcPinAsg (tc), mdPllUsers/Cfg0/Cfg1 (pll), mdSt, intelSec* (gpu_intel), intel_hpd tables, intelIsrEmitExtra (closure: deprecated, remove)
+    -> raw views: one page (pageAllocK at mdBind/intel bind, before the hpd spawn) + [<RawOverlay>] structs / kRd32/kWr32 at fixed offsets.
+07:55 s6 selftest 3/4: tgl claim failed in the EFI BUILD: accept_modeset.sh `printf | grep -qx` under pipefail -> SIGPIPE -> duplicate J2 file in
+ the list (intel_tc before intel_disp). Fixed (assoc-array membership) and folded with the EFI-line change into set 6 = overlay s6b (desc s6b_desc.txt).
+ Z leak report: per-call array literals in PID 0. Fixed intelPutxL (J2f.3) + 11 CPUID/ISR stub byte literals -> module-level intelStubB0..10 (in s6b),
+ vbtPutxK (in s4). Other indented `[|` hits in intel_* are module-level tables (mdTglPorts () is called once, in a module-level record).
+ Both rebuilt OK; selftests restarted: s6b_selftest.log, s4_selftest3.log; autosubmit s6b then s4 (fresh copies incl. fakegpu/).
+ s5 now = TGL goldens + hp-tgl.ctl only (accept_modeset.sh moved to s6b; drop it from s5).
+ RC.8/1216-065539-559221 adds os/rc_attrs.fs ([<PerProc>], [<Immutable>], [<HeapEntry>]); marking sets chain --after RC.8.
+
+======== 08:05 HANDOFF for the next J2 (continuation #3 is out of context) ========
+PRIORITY CHANGE (main 08:00): the int32/ADDR64 port of gpu_intel.fs (495 FCS errors under the int32 prelude) and intel_vbt.fs (60) is on the
+ rbt S3 CRITICAL PATH (docs/handoff/RC/S3-plan.txt, step e; pass bar = accept_os.sh R1-R10 + HWLINT 0 + goldens + i915 reverse check).
+ It goes BEFORE TGL goldens / set 5. Order: set 7 (framebuffer CPU addresses -> KPtr, RC-HOT rule, --after RC.4) and the gpu_intel shared-table
+ conversion (intelSec* etc. -> raw views, [<Immutable>] for constant tables, --after RC.8) first. Coordinate with J (aafb588f0f6a59392: gpu_drv/gfx,
+ the gpuFbAddr/gpuCopySpan* boundary) and RB7 (core: pci/page).
+ S3 image leaves OUT intel_disp/dpaux/tc/edid/pll/dp/modeset/hpd: for S3 only gpu_intel.fs (+ intel_vbt.fs build dep) matter; R1,R2,R6-R10 live in
+ gpu_intel (intelProbe, intelPublish, intelLogKeptImage/intelPreserveFirmware, intelLogGgc, intelReserveStolen needs the UEFI memory map).
+ Error lists: RB6's rbtcov coverage (trackRB6/out6/main/coverage.tsv, SUMMARY.txt; rerun is RB6's tool, ask RB6 for a per-error dump of
+ gpu_intel.fs/intel_vbt.fs under the ADDR64 prelude). Most errors = raw int addresses reaching ptr*/structAt (under ADDR64 they need int64),
+ i.e. exactly what sets 2/4/6/7 remove. Rerun after sets 2-6 land to see the remaining count.
+
+IN FLIGHT (background, keep watching):
+ - s6b selftest (s6b_selftest.log) -> autosubmit (autosubmit_s6b.out) as next J2f set. Set 6 = BAR/aperture int64, UEFI map KPtr, BAR0 map via
+   intelMmio, mdZeroPage KPtr, Z leak fix (intelPutxL digits, intelStubB0..10), accept_modeset.sh pipefail fix + EFI line.
+ - s4 selftest (s4_selftest3.log) -> autosubmit (autosubmit_s4.out). Set 4 = intel_vbt KPtr + vbtPutxK leak fix, snps SPI VBT KPtr, pll sentinel.
+ - tglbless.sh (tglbless.out, tglgold/): low priority now.
+ If an autosubmit says REFUSED (no matching selftest), submit the selftested dir itself (s6b / s4) with the same --desc/--test args.
+ If a selftest is red: claim logs are now kept 24 h under the wave tree (w a324ef8).
+Build a private tree: python3 trackJ2/tools2/chain.py J2X <after,..> OUT (materializes baseline+chain); copy overlay files in; then
+ B_ROOT=OUT B_STORE=/home/dave/Dev/fsc/.cache/b B_PINS="fsc so qemu" tools/build/b path efi --files $(cd OUT; bash scripts/os_files.sh)
+Edit helper: trackJ2/s2tools/apply.py FILE EDITS.py (exact-once replacements).
+08:15 J (aafb588f0f6a59392) offers typed gpu_drv APIs in Ji.2 (gpu_drv/gpu_disp/gfx, --after Ji, in selftest). Use them in SET 7 (chain --after Ji.2 too):
+ draw buffer: write ONLY via gpuSetFb (k: KPtr) (intelDrawBuf sites ~1955/1970: gpuFbAddr <- intelDrawBuf ()), read ONLY via gpuFbK ();
+ gpuFillSpanK / gpuCopySpanK / gpuCopySpan64K / gpuCopySpan32K (dst: KPtr) (src: KPtr) n  (replace gpuCopySpan64/gpuCopySpan in the tile/sync/mirror code);
+ gpuReadBarP bus dev func idx : PAddr (intelAperInit BAR2), gpuPciBar0P : PAddr (bind: intelSetBar0), fakeGpuTryBindP name (bar: PAddr),
+ fakeGpuActive () instead of `fakeGpuActiveBar <> 0`, gpuBlitK (sf: KPtr).
+ gpuBootMapBase (read in intelUefiMemType): J will make it a KPtr in its flip set (agreed: J owns it); then drop the kptrOf (int64 mapBase) in set 6's code.
+ After set 7 lands, TELL J (SendMessage aafb588f0f6a59392) the set id: J chains its gpuFb storage flip (deletes gpuFbAddr + raw wrappers) --after it.
+ Status told to J at 08:15: nothing switched yet; all planned for set 7.
+
+======== 07:25 (wall clock; J2 continuation #4) ========
+NOTE: earlier section times (08:05/08:15) were ahead of the wall clock; trust `date`.
+In flight (background):
+ - autosubmit.sh s6b (pid 917461, waits s6b_selftest.log) and the chain s4 (pid 909352, s4_selftest3.log). Selftest keys are content-based (w set_key),
+   so fresh-copy submits match. Claims there = i32a_claims.txt.
+ - s7wait.sh (s7wait.out): waits for s6b+s4 "submitted" AND Ji.2 in w status -> w selftest J2f s7 --next --after RC.4,RC.8,Ji.2 (s7_selftest.log)
+   -> submit the same dir on 4/4. After it lands in the queue: SendMessage J (aafb588f0f6a59392) the set id (J chains its gpuFb flip after it).
+SET 7 (overlay trackJ2/s7, desc s7_desc.txt, tree s7tree = chain J2f.4,RC.4,RC.8,Ji + s4 + s6b + J's ovi2s files; EFI builds 68ef3d12):
+ framebuffer CPU addrs -> KPtr, J's Ji.2 APIs, 7 RC-HOT loops, intelSetBar0P, intelBufCpuK (raw intelBufCpu kept for ap.fs panic painter),
+ int64 checksums, + [<Immutable>] on 36 set-once tables (25 audit rows; moPortS/P gone since J2b; intelStubB0..10). Edit scripts s2tools/e_s7*.py.
+ADDR64 checker (mine): trackJ2/tc64/mk.sh TREE -> tc64/errs.tsv (FCS, rbt_prelude from trackRB7/ov_b, --define:ADDR64, maxerrors off; ~5 min).
+ gpu_intel own errors: 31 (s6b) -> 15 (s7). Left: CPUID stub page (l.914-920), ISR extra copy (1378, 1394), intelSplit1G/intelMapWc2M (P3).
+ intel_vbt/intel_hpd: 0 own (rest = core cascades: putS/pciRead.. undefined). RC's j2dump predates 2-6.
+DIRECTION (LAYER_NOTICE.txt, user): v1 layer (units/raw/addr/hw/dma/time/rt/stubs) lands tonight; no local helpers; units on dimensioned values;
+ driver files may not open Raw. RC (07:2x): set 7 OK as INTERIM; after v1 swap RC-HOT loops to kCopyRows/kFlushRange/kSum*; intelSec* tables HOLD
+ for v1 `kStaticBlock (size:int<bytes>) : KPtr` + `overlayAt<T> k idx` over a [<Struct; RawOverlay>] per-pipe record (no kRd/kWr accessors).
+ Sent RC the exact shapes (X: kCopyRows dst 4096 src 512 512; Y: chunk k at k*512 -> kCopyRows dst 512 src 16 16, 4-byte granularity;
+ flush without fence; kSum64; ISR emitter + WC page mapping belong in hw/page).
+Next: when v1 lands -> set 8: intelSec* via kStaticBlock/overlayAt, RC-HOT -> layer primitives, registers via hw.fs, units (bytes/pixels/strides).
+ intelIsrEmitExtra (closure, kernel-only, set by gt_* J3) still to remove with J3. TGL goldens / set 5 still parked.
+07:30 RC accepted the shapes (docs/handoff/RC/layer/v1/mem.fsi, hw.fsi): kCopyRows (4-byte granularity, both directions; head/tail via kCopy),
+ kFlushRange (no fence) + kFlushFence (clflushopt picked via hw.fs cpuFeature, so the CPUID stub page goes), kSum64;
+ the ISR stub emitter moves to stubs.fs as `stubInstall name template patches(offset, imm64)` (template bytes stay in gpu_intel);
+ 2M WC mapping -> page.fs mapWc. Set 8 after v1 = adopt all of these and delete intelEN/intelEN64/intelEBytes, intelBuildCpuidStubs, intelSplit1G/intelMapWc2M.
+07:35 set-4 s-dp1080 failure EXPLAINED (logs: fakegpu/runs/accept-modeset-1216-062938-3875853): harness wall-clock timeout, not code.
+ s-dp1080 claim had no TIMEOUT -> accept_modeset default 60 s; host load ~40 -> OS reached only "[GPU] Intel 4680 bar0" (93 lines in 64 s; a pass prints 223).
+ Set 7 uses s7_claims.txt (= i32a_claims + TIMEOUT=150 on s-dp1080). i32a_claims.txt left unchanged for the in-flight s6b/s4 autosubmits (keys).
+ s7wait.sh restarted with s7_claims.txt.
+07:40 intelBar0 decision (told J, to forward to J3): stays a raw int mirror. J3 moves gt_intel:271/1261, gt_proc:339 and gt_test:447 to intelMmio
+ (exists since J2f.2) --after J2f.2. After J3's set lands, a J2 set drops intelBar0 --after it (J3 to send me the set id).
+07:45 J3 (ae088c6b78a9d4d0d): J3j (--after J3i,J2f.2; not yet submitted, J3 sends id) moves the gt_* intelBar0 readers to intelMmio.
+ Then the drop set: s2tools/e_dropbar0.py on gpu_intel.fs (removes intelBar0 + the uncalled raw intelSetBar0; Bound log via intelPutxL)
+ + fix the intel_disp.fs:17 comment; chain --next --after J3j (and set 7). Build/selftest in a tree with J3j's gt_* files.
+07:50 s9wait.sh (s9wait.out) automates the intelBar0 drop: waits for set 7 submitted + J3j in w status (J3j id also in trackJ3/submit_j3j.out), selftest s9 -> submit.
+07:55 J: gpuBootMap* mirrors go away. When RC/RB7's rt set (rt.fsi: bootMemDescCount/bootMemDesc -> MemDesc{Type;Phys:PAddr;Pages;Attr}) is queued:
+ J2 set --next --after <rt set>: s2tools/e_bootmap.py on gpu_intel.fs (intelUefiMemType loops bootMemDesc; caller passes paddrOf intelDsmBase).
+ Then send J the id; J drops gpuBootMapBase/Count/DescSize --after it. (Page-count *4096L: switch to a v1 units constant if mem/units provide one.)
+08:15 Boot map: RB7.9/1216-081401-2940428 (os/rt_boot.fs) has SCALAR accessors (no MemDesc record for drivers): bootMemDescCount/Type/Phys(PAddr)/Pages/Attr.
+ e_bootmap.py updated. Order: set 7 -> set 10 (s10wait.sh: bootmap, --after RB7.9) -> set 9 (s9wait.sh: intelBar0 drop, --after J3j, derived from s10's file).
+ Same file each time, so each overlay derives from the previous one. Send J set 10's id (J drops gpuBootMap* --after it). Send J set 7's id too.
+08:20 set 4 SUBMITTED as J2f.5/1216-075916-2269975. Set 6 (s6b) selftest 0/4: all rc=124 at exactly 1 h, with the OS part done
+ (s-dp1080 goldens MATCH). The OS VMs only started 07:56-58, so ~55 min of waiting counted toward the claim limit -> reported to R.
+ Rerun: s6bwait.sh -> s6b_selftest2.log (s7_claims.txt) -> submit; output in autosubmit_s6b.out (s7wait checks it for "submitted").
+08:25 R: s6b 0/4 was the OLD w 1 h wall-clock limit (selftest started before w 42e8aac 07:08). Selftests started now use b run --timeout 3600 excluding VM queue, build-slot and OS-compile admission time (b f89d6e7). The s6b rerun gets both; no action needed.
+08:40 QUEUE PRUNE (R, coordinator-approved): J2/1215-015747, J2b, J2c are dropped at 11:00 unless resubmitted with a fresh selftest (--replace).
+ Overlays re_J2, re_J2b, re_J2c (chain.py J2X <T> on current baseline, restricted to each set's files; re_J2b KEEPS .wave/base:
+ without it w REFUSES J2b's intended line drops). Args from the stored meta: re_<T>_{desc,tests,after}.txt.
+ Selftests: re_<T>_selftest.log (J2 and J2c logs get no rc= line; their launcher was killed, w keeps running).
+ rewait2.sh (rewait.out): waits for all three, checks "selftest PASS recorded" + PASS count, then w submit --replace J2, J2b, J2c in order.
+ RISK: J2b/J2c selftest keys include the chain (old queued J2/J2b edits). If --replace changes those +/- lines, submit says REFUSED:
+ then re-selftest that set immediately (before 11:00) or ask R for a short extension. Everything J2d..J2f.* depends on these three.
+08:55 main: the prune keeps sets whose fresh selftest is running (1 h to fix a failed one); no extension needed.
+ J2f.5 (set 4) is on FLAG-DAY HOLD: resubmit --after RC.22 once RC.22 is queued. s4hold.sh (s4hold.out, s4hold_selftest.log): waits for RC.22
+ queued + set 6's submit attempt over -> selftest J2f.5 s4 --after RC,J2f.4,RC.22 -> submit --replace -> touch s4hold.done.
+ s7wait.sh now also waits for s4hold.done, so set 7's selftest key sees the new J2f.5 chain. Sets 10 and 9 follow set 7 as before.
+ If set 6 isn't green, s4hold still proceeds; set 6 then needs a re-selftest after J2f.5 is replaced.
+09:15 RC.22 FLAG DAY (RC.22/1216-085745-4032832: KPtr offsets int<bytes>, kDiff -> int64<bytes>). Stopped s6bwait/s4hold/s7wait/s10wait/s9wait
+ and the s6b selftest. FOLDED sets 4+6+7+10 into ONE replacement of J2f.5: overlay trackJ2/sF, desc sF_desc.txt, claims s7_claims.txt,
+ --after RC,J2f.4,RC.22,RB7.9,Ji (J folds Ji.2 into a new `Ji --replace --after RC.22`; no Ji.2 id). Tree r22tree = chain J2f.4,RC.22,RB7.9
+ + sF files + J's ovi2s files retyped locally (build only; not ours to submit). retype_offsets.py: 48 REVIEW, all (E * 1<bytes>) bridges,
+ + 3 hand fixes for kDiff int64<bytes> (s2tools/e_r22fix*.py). ADDR64 check: gpu_intel own 14 (known), other J2 files 0.
+ sFwait.sh (sFwait.out): waits for the new Ji id -> selftest J2f.5 sF -> submit --replace. s9wait2.sh: intelBar0 drop after sF + J3j.
+ FOLLOW-UP (main: the casts are flag-day only): after J's gpuFbStride : int<bytes> set (option A agreed with J; J edits gpu_intel's
+ `gpuFbStride <- intelDrawStride () * 1<bytes>`), a J2 units set types intel strides/pitches/byte offsets as int<bytes> at their source
+ and removes the casts. Also send J the folded J2f.5 id (its gpuFb flip and gpuBootMap* drop chain after it).
+10:40 r22tree (folded sF + J's retyped ovi2s locally) BUILDS: EFI d527cce6. sF/ has the fixed files.
+ Re-selftests J2/J2b/J2c (waves selftest-J2-1216-084615, -J2b-1216-084913, -J2c-1216-084616): OS phases done (goldens MATCH),
+ Linux verdict phase running at 10:20; the w stdout logs re_*_selftest.log stay empty until w exits (buffered). rewait2.sh submits --replace in order.
+ Waiting: sFwait.sh (new Ji id from J), s9wait2.sh (sF submitted + J3j). Nothing else is running for J2.
+11:55 WIND-DOWN done: all J2 processes killed; unsubmitted folded J2f.5 in handoff/J2/overlay (NOTES.txt); handoff/J2.md rewritten. J2/J2b/J2c resubmitted 10:46 (1216-104657-2559557, -104658-2560669, -104700-2561946).

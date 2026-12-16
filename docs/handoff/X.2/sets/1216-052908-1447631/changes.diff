@@ -1,0 +1,14 @@
+--- a/fakewifi/Air/Ap.fs
++++ b/fakewifi/Air/Ap.fs
+@@ -145,7 +145,10 @@
+         let heCap =
+             Ie.makeExt 35 (Array.concat [
+                 [| 0x01uy; 0x00uy; 0x08uy; 0x12uy; 0x00uy; 0x10uy |]                  // HE MAC capabilities
+-                [| 0x00uy; 0x20uy; 0x02uy; 0xC0uy; 0x0Fuy; 0x03uy; 0x95uy; 0x18uy; 0x00uy; 0xCCuy; 0x00uy |] // HE PHY capabilities
++                // HE PHY capabilities. Byte 6 bit 7 (PPE Thresholds Present) stays clear:
++                // this element carries no PPE field, and with the bit set mac80211's
++                // ieee80211_he_capa_size_ok drops the whole HE capability (6 GHz then refused)
++                [| 0x00uy; 0x20uy; 0x02uy; 0xC0uy; 0x0Fuy; 0x03uy; 0x15uy; 0x18uy; 0x00uy; 0xCCuy; 0x00uy |]
+                 [| 0xFAuy; 0xFFuy; 0xFAuy; 0xFFuy |] ])                                   // <=80 MHz rx/tx MCS map
+         let ch = spec.Channel.Number
+         let oper =

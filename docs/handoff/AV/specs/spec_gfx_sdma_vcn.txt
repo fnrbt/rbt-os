@@ -1,0 +1,1480 @@
+=============================================================================
+ AMD Raven / Picasso APU (PCI 1002:15dd, 1002:15d8) -- GFX9 / SDMA4.1 / VCN1.0
+ Interface spec as seen by Linux amdgpu (v7.0), for a hardware+firmware model
+=============================================================================
+
+Source tree: trackAV/linux/drivers/gpu/drm/amd/  (paths below relative to it;
+"amdgpu/" omitted for files in drivers/gpu/drm/amd/amdgpu/).
+Extra headers: trackAV/extra/sdma0_4_2_offset.h, sdma0_4_2_sh_mask.h (v7.0).
+Helper scripts: trackAV/tools/reg.py (abs offsets), fields.py (bitfields),
+mqd.py + mqd_layout.txt (MQD dword map).
+
+Conventions
+-----------
+* "abs" = absolute DWORD register index = base_segment[BASE_IDX] + offset.
+  MMIO byte address = abs*4. Values from vega10_ip_offset.h (Raven uses
+  vega10_reg_base_init, amdgpu_discovery.c:2741-2747):
+     GC      seg0 0x2000  seg1 0xA000
+     SDMA0   seg0 0x1260
+     UVD/VCN/JPEG seg0 0x7800 seg1 0x7E00   (JPEG_HWIP == VCN_HWIP alias,
+                                              amdgpu_ip.h:51)
+     MMHUB   0x1A000   OSSSYS 0x10A0   HDP 0xF20   MP0/MP1 0x16000
+     NBIO    0x0, 0x14, 0xD20, 0x10400
+* GC offsets come from gc_9_0_offset.h (gfx_v9_0.c includes gc_9_0, not 9_1).
+  SDMA from sdma0_4_2_offset.h (sdma_v4_0.c:33). VCN from vcn_1_0_offset.h.
+* Access: RW = read/write storage; RO = model-produced; W1 = write-triggered
+  action; "poll" = driver busy-waits on it.
+* [UNCERTAIN] marks anything not derivable from driver source alone.
+* PM4 header: PACKET3(op,n) = 0xC0000000 | (op&0xff)<<8 | (n&0x3fff)<<16,
+  n = body dwords - 1 (soc15d.h). PACKET0(reg,n) = (reg&0xffff)|(n&0x3fff)<<16
+  (type 0, soc15d.h:41-43).
+* Timeouts: adev->usec_timeout = 100000 (100 ms; amdgpu.h:277,
+  amdgpu_device.c:4404). IB-test fence wait = 1000 ms (amdgpu_ib.c:38).
+  IB tests run from delayed work 2000 ms after init (amdgpu_device.c:102,
+  4789; amdgpu_ib.c:408-480).
+* Generic register poll helper SOC15_WAIT_ON_RREG (soc15_common.h:100) =
+  amdgpu_device_wait_on_rreg (amdgpu_device.c:7615-7643): loops until
+  (val & mask) == expected; timeout counter RESETS whenever the read value
+  changes; on timeout prints dev_warn "Register(..) [name] failed to reach
+  value ...". => Any such poll the model fails produces a visible warning.
+
+Global facts that shape all three blocks
+----------------------------------------
+* Firmware load type: default amdgpu_fw_load_type=-1 => AMDGPU_FW_LOAD_PSP
+  for Raven (amdgpu_ucode.c:556-598). With PSP: RLC/CP/MEC/SDMA/VCN ucode is
+  NOT streamed via MMIO by gfx/sdma/vcn code; PSP (psp_v10_0) loads it
+  (separate track). Direct load (amdgpu.fw_load_type=0) paths are documented
+  below for completeness. [DEPENDENCY: PSP model must "accept" the ucode
+  loads; afterwards the emulated engines simply behave as if running.]
+* SMU (powerplay smu10_hwmgr) is initialised BEFORE GFX/SDMA/VCN (IP order:
+  common, gmc, ih, psp, smu, dce, gfx, sdma, vcn; amdgpu_discovery.c:3236-
+  3300) and sets adev->pm.dpm_enabled=true in hwmgr_hw_init
+  (pm/powerplay/hwmgr/hwmgr.c:266). SMU messages used by these blocks
+  (pm/powerplay/inc/rv_ppsmc.h:38-46):
+     PowerUpGfx 0x6, PowerDownVcn 0xB, PowerUpVcn 0xC,
+     PowerDownSdma 0xD, PowerUpSdma 0xE
+  mailbox: MP1_SMN_C2PMSG_66 (msg) / _82 (arg) / _90 (resp)
+  (pm/powerplay/smumgr/smu9_smumgr.c:76-173). [DEPENDENCY: SMU track]
+* cg_flags/pg_flags (soc15.c:1072-1133). Raven1: cg = GFX_MGCG|MGLS|RLC_LS|
+  CP_LS|3D_CGLS|CGCG|CGLS|BIF_MGCG|BIF_LS|HDP_MGCG|HDP_LS|DRM_MGCG|DRM_LS|
+  MC_MGCG|MC_LS|SDMA_MGCG|SDMA_LS|VCN_MGCG; pg = SDMA|VCN.
+  Picasso: same minus RLC_LS and 3D_CGCG. NOTE: no AMD_PG_SUPPORT_VCN_DPG
+  => VCN uses SPG (static) mode, never DPG. GFXOFF may add GFX_PG|CP|
+  RLC_SMU_HS (gfx_v9_0.c:1419-1453; condition depends on RLC fw version
+  >=531 or kicker, rlc_feature_version>=1, is_rlc_v2_1; quirk list
+  gfx_v9_0.c:1368-1382).
+* No full ASIC reset on Raven: soc15_asic_reset returns 0 for RAVEN
+  (soc15.c:620-632).
+* HDP flush/invalidate are SKIPPED on a bare-metal x86-64 APU
+  (amdgpu_device.c:7316-7350), so the emit_hdp_flush ring functions are not
+  used on the normal path.
+* Doorbells (amdgpu_doorbell.h:242-317, vega10_reg_init.c:58-94): 64-bit
+  doorbell index assignments, ring->doorbell_index = assignment<<1 (DWORD
+  index into the doorbell BAR; byte offset = index*4):
+     KIQ          0x00  -> dw 0x000  (byte 0x000)
+     MEC_RING0..7 0x03..0x0A -> dw 0x006..0x014 (byte 0x018..0x050)
+     GFX ring     0x8B  -> dw 0x116  (byte 0x458)
+     sDMA0        0xF0  -> dw 0x1E0  (byte 0x780)
+     IH           0xF4 ; VCN0_1 0xF8 (VCN 1.0 rings do NOT use doorbells)
+  WDOORBELL64(index, v) writes a 64-bit value; the wptr value is in the
+  ring's own units (CP: dwords; SDMA: bytes).
+* IH client IDs (include/soc15_ih_clientid.h): SDMA0 0x08, UVD/VCN 0x10,
+  GRBM_CP 0x14. An interrupt with no registered handler is silently dropped
+  (dev_dbg only; amdgpu_irq.c:497-525), so spurious IVs are harmless, but
+  missing fence IVs are not (see fence fallback below).
+* Fence processing: amdgpu_fence_process reads the 32-bit seq from the
+  ring's fence writeback slot. If no interrupt arrives, a fallback timer
+  logs "Fence fallback timer expired on ring %s" (amdgpu_fence.c:197-287).
+  => Every fence emitted with INT must raise the IH vector listed per ring.
+* Ring allocation (amdgpu_ring.c:246-410): ring_size =
+  roundup_pow2(max_dw*4*sched_hw_submission); sched_hw_submission default 2
+  (amdgpu_drv.c:178), KIQ 256. 5 writeback slots per ring (rptr, wptr,
+  fence, trail, cond_exe); cond_exe word initialised to 1. Writeback slots
+  are 8 dwords (256-bit) apart.
+     gfx ring       1024 dw -> 8192 B     compute rings 1024 -> 8192 B
+     KIQ            1024 dw * 256 -> 1 MiB
+     sdma0          1024 -> 8192 B
+     vcn_dec / vcn_enc0/1 / jpeg_dec  512 -> 4096 B (jpeg BO +256 B extra)
+* amdgpu_ring_test_helper (amdgpu_ring.c:758-774) sets sched.ready from the
+  result and prints DRM_DEV_ERROR on failure. amdgpu_ring_alloc calls
+  funcs->begin_use, commit calls end_use (amdgpu_ring.c:101-127,207-223).
+* IB submission order (amdgpu_ib.c:124-330): [emit_mem_sync if flag]
+  [wave_limit(on) if hw_prio HIGH] [insert_start] [if job: amdgpu_vm_flush]
+  [init_cond_exec] [hdp flush: skipped on APU] [cntxcntl (job)] emit_ib x N
+  [wave_limit(off)] [user fence] fence(FLAG_INT) [patch cond_exec]
+  [insert_end] [switch_buffer (job)] commit (pad to align_mask+1 with
+  insert_nop, then set_wptr).
+* amdgpu_vm_flush for "direct" kernel jobs (VCN/JPEG/compute IB tests use
+  amdgpu_job_submit_direct with vm==NULL, vmid 0) (amdgpu_vm.c:783-870):
+  no TLB flush (vm_pd_addr invalid), BUT pasid_mapping_needed is true the
+  first time (id->pasid_mapping == NULL) => the ring emits
+  emit_wreg(IH_VMID_0_LUT{,_MM}+vmid, pasid=0) followed by an extra fence
+  (amdgpu_fence_emit flags 0 = no INT, but VCN/JPEG fence emit always traps)
+  gmc_v9_0.c:1004-1020. LUT regs: IH_VMID_0_LUT abs 0x10A0 (GFXHUB rings),
+  IH_VMID_0_LUT_MM abs 0x10B0 (MMHUB rings: SDMA, VCN, JPEG).
+  [UNCERTAIN whether the sdma ib test (no job) ever reaches this; it does
+   not: ib test with job==NULL skips amdgpu_vm_flush (amdgpu_ib.c:228).]
+
+
+#############################################################################
+ SECTION A -- GFX 9.1.0 (gfx902) on Raven
+#############################################################################
+
+A.0 Identity / IP versions
+--------------------------
+Raven1 & Picasso: GC 9.1.0. Raven2 (rev_id >= 8, soc15.c:1064): GC 9.2.2.
+APU flags: 0x15dd -> AMD_APU_IS_RAVEN, 0x15d8 -> AMD_APU_IS_PICASSO
+(amdgpu_device.c:2195). Firmware names (gfx_v9_0.c:1455-1622):
+raven_/picasso_/raven2_ {pfp,me,ce,rlc,mec,mec2}.bin; picasso_rlc_am4 for
+PCI rev 0xC8-0xCF / 0xD8-0xDF; raven_kicker_rlc if SMU fw >= 0x41e2b (the
+RLC selection calls amdgpu_pm_load_smu_firmware => needs SMU version).
+
+A.1 early_init (gfx_v9_0.c:4796)
+--------------------------------
+num_gfx_rings = 1, num_compute_rings = 8 (amdgpu_gfx_get_num_kcq default 8);
+sets ring/irq/gds/rlc funcs; requests microcode. No MMIO.
+
+A.2 gpu_info firmware & gfx config (where SE/SH/CU/RB counts come from)
+-------------------------------------------------------------------------
+amdgpu/raven_gpu_info.bin (picasso identical) is parsed in
+amdgpu_device_parse_gpu_info_fw (amdgpu_device.c:2480-2585). This is a
+filesystem firmware file; the model does NOT control it. Values (header
+v1.0, payload @256 in extra/fw/raven_gpu_info.bin):
+   max_shader_engines 1, max_cu_per_sh 11, max_sh_per_se 1,
+   max_backends_per_se 2, max_texture_channel_caches 4, max_gprs 256,
+   max_gs_threads 32, gs_vgt_table_depth 32, gs_prim_buffer_depth 1792,
+   parameter_cache_depth 1024, double_offchip_lds_buffer 1, wave_size 64,
+   max_waves_per_simd 10, max_scratch_slots_per_cu 32, lds_size 64.
+gpu_early_init (gfx_v9_0.c:2023-2212): gb_addr_config is the constant
+RAVEN_GB_ADDR_CONFIG_GOLDEN = 0x24000042 (Raven2 0x26013041)
+(gfx_v9_0.c:870-873, 2062-2072) -- not read from HW. GB_ADDR_CONFIG fields:
+NUM_PIPES[2:0], PIPE_INTERLEAVE_SIZE[5:3], MAX_COMPRESSED_FRAGS[7:6],
+NUM_BANKS[14:12], NUM_SHADER_ENGINES[20:19], NUM_RB_PER_SE[27:26].
+GDS: gds_size 0x1000, gds_compute_max_wave_id 0x15f (Raven1) / 0x77 (Raven2),
+gws 64, oa 16 (gfx_v9_0.c:7756-7811).
+
+Active RB / CU masks are READ FROM HW (model-controlled), per SE/SH after
+selecting with GRBM_GFX_INDEX (setup_rb 2541-2563, get_cu_info 7842-7910):
+  CC_RB_BACKEND_DISABLE      abs 0x263D  RO-ish  BACKEND_DISABLE[23:16]
+  GC_USER_RB_BACKEND_DISABLE abs 0x26DF  RW      BACKEND_DISABLE[23:16]
+     active_rbs = ~(cc|user)>>16 & mask(rb_per_se/sh_per_se = 2 bits)
+  CC_GC_SHADER_ARRAY_CONFIG  abs 0x226F  INACTIVE_CUS[31:16]
+  GC_USER_SHADER_ARRAY_CONFIG abs 0x2270 INACTIVE_CUS[31:16]
+     active_cu = ~(cc|user)>>16 & mask(11 bits)
+  Recommended model reset: all four = 0 (2 RBs, 11 CUs active). Real Raven
+  parts expose 8 or 11 CUs; driver accepts any non-zero mask.
+  [UNCERTAIN: exact fused CU count of a particular SKU; 0 disable is safe.]
+Always-on CU mask for APU = first 4 active CUs (get_cu_info), written to
+RLC_PG_ALWAYS_ON_CU_MASK / RLC_LB_ALWAYS_ACTIVE_CU_MASK.
+
+A.3 sw_init (gfx_v9_0.c:2214-2453)
+----------------------------------
+* MEC: num_mec 2, 4 pipes/MEC, 8 queues/pipe. Cleaner shader enabled if
+  me fw >= 167, pfp >= 196, mec >= 474.
+* IRQ sources registered on client GRBM_CP (0x14):
+     181 EOP (CP_EOP_INTERRUPT), 183 BAD_OPCODE, 184 PRIV_REG_FAULT,
+     185 PRIV_INSTR_FAULT, 197 ECC_ERROR, 201 FUE.
+* RLC init (amdgpu_rlc.c:128-260): clear-state BO (CSB), and for APU the
+  cp_table BO (5 jump tables CE/PFP/ME/MEC/MEC2 copied from fw images).
+* mec_init: HPD EOP BO = num_compute_rings * GFX9_MEC_HPD_SIZE(4096)
+  (gfx_v9_0.c:62); MEC fw copied into a GTT BO (used by direct load).
+* gfx ring: doorbell 0x116, max_dw 1024.
+* compute rings (multipipe policy amdgpu_gfx.c:206-240), in order:
+     i : me.pipe.queue  doorbell(dw)  irq_type
+     0 : 1.0.0          0x006         MEC1_PIPE0_EOP   (hw_prio HIGH)
+     1 : 1.1.0          0x008         MEC1_PIPE1_EOP
+     2 : 1.2.0          0x00A         MEC1_PIPE2_EOP
+     3 : 1.3.0          0x00C         MEC1_PIPE3_EOP
+     4 : 1.0.1          0x00E         MEC1_PIPE0_EOP
+     5 : 1.1.1          0x010
+     6 : 1.2.1          0x012
+     7 : 1.3.1          0x014
+  eop_gpu_addr = hpd_base + i*4096.
+* KIQ (amdgpu_gfx.c:271-352): me 2, pipe 1, queue 0 ("kiq_0.2.1.0"),
+  doorbell 0, max_dw 1024 * 256 submissions = 1 MiB ring.
+* MQD BOs (amdgpu_gfx.c:381-470): sizeof(struct v9_mqd_allocation); KIQ
+  MQD in VRAM|GTT, KCQ MQDs in GTT.
+* gpu_early_init at end.
+
+A.4 hw_init (gfx_v9_0.c:4022-4049)
+----------------------------------
+Order: cleaner_shader_init -> init_golden_registers -> constants_init ->
+rlc resume -> cp_resume. (On APU, SMU/RLC GFXOFF interplay: see A.13.)
+
+A.4.1 Golden registers (gfx_v9_0.c:737-820, applied 1096-1158;
+      soc15_program_register_sequence soc15.c:471-504)
+Semantics: if and_mask == 0xffffffff write or_mask; else
+new = (old & ~and_mask) | (or_mask & and_mask). The model needs plain RW
+storage for each (no side effects required).
+  golden_settings_gc_9_1 (all Raven):        abs    and        or
+    CB_HW_CONTROL                            0x2680 fffdf3cf 00014104
+    CPC_UTCL1_CNTL                           0x303D 08000000 08000080
+    CPF_UTCL1_CNTL                           0x303E 08000000 08000080
+    CPG_UTCL1_CNTL                           0x303C 08000000 08000080
+    DB_DEBUG2                                0x260D f00fffff 00000420
+    GB_GPU_ID                                0x2640 0000000f 00000000
+    IA_UTCL1_CNTL                            0x2246 08000000 08000080
+    PA_SC_BINNER_EVENT_CNTL_3                0x22CF 00000003 82400024
+    PA_SC_ENHANCE                            0x22FC 3fffffff 00000001
+    PA_SC_LINE_STIPPLE_STATE                 0xC281 0000ff0f 00000000
+    RLC_GPM_UTCL1_CNTL_0/1/2                 0xECB2-4 08000000 08000080
+    RLC_PREWALKER_UTCL1_CNTL                 0xECCD 08000000 08000080
+    RLC_SPM_UTCL1_CNTL                       0xECB5 08000000 08000080
+    TA_CNTL_AUX                              0x2542 fffffeef 010b0000
+    TCP_CHAN_STEER_HI                        0x2B04 ffffffff 00000000
+    TCP_CHAN_STEER_LO                        0x2B03 ffffffff 00003120
+    VGT_CACHE_INVALIDATION                   0x2231 3fff3af3 19200000
+    VGT_GS_MAX_WAVE_ID                       0x2269 00000fff 000000ff
+    WD_UTCL1_CNTL                            0x2243 08000000 08000080
+    CP_MEC1_F32_INT_DIS                      0x30BD 00000800 00000800
+    CP_MEC2_F32_INT_DIS                      0x30BE 00000800 00000800
+    CP_DEBUG                                 0x307F 00008000 00008000
+  golden_settings_gc_9_1_rv1 (Raven1/Picasso):
+    CB_HW_CONTROL_3 0x2683 30000000 10000000
+    GB_ADDR_CONFIG 0x263E ffff77ff 24000042
+    GB_ADDR_CONFIG_READ 0x2642 ffff77ff 24000042
+    PA_SC_ENHANCE_1 0x22FD ffffffff 04048000
+    PA_SC_MODE_CNTL_1 0xA293 06000000 06000000
+    RMI_UTCL1_CNTL2 0x278C 00030000 00020000
+    TD_CNTL 0x2525 01bd9f33 00000800
+  golden_settings_gc_9_1_rv2 (Raven2) -- see gfx_v9_0.c:776-813
+    (GB_ADDR_CONFIG(_READ) 26013041, CB_DCC_CONFIG 0x2688, CB_HW_CONTROL_2
+    0x2682, ...).
+  golden_settings_gc_9_x_common: CP_SD_CNTL 0x31B7 = 0x1ff,
+    GRBM_CAM_INDEX 0xFA04 = 0, GRBM_CAM_DATA 0xFA05 = 0x2544c382.
+Model reset values: GB_ADDR_CONFIG / GB_ADDR_CONFIG_READ should read
+0x24000042 (Raven1/Picasso) even before golden programming.
+
+A.4.2 constants_init (gfx_v9_0.c:2664-2714)
+* GRBM_CNTL (abs 0x2000) READ_TIMEOUT = 0xff.
+* setup_rb, get_cu_info (A.2), read DB_DEBUG2.
+* For each VMID v (0..15) select via GRBM_GFX_CNTL.VMID (abs 0x2022,
+  PIPEID[1:0] MEID[3:2] VMID[7:4] QUEUEID[10:8]); write SH_MEM_CONFIG
+  (abs 0x230D; ALIGNMENT_MODE=UNALIGNED, RETRY_DISABLE per noretry) and
+  SH_MEM_BASES (abs 0x230A; 0 for vmid0, else (shared_ap>>48)<<16 |
+  private_ap>>48). KFD vmids: SH_MEM_BASES 0x60006000, 64-bit mode.
+  => GRBM_GFX_CNTL is a selector: SH_MEM_*, the HQD block (A.6) and
+  CP_ME1_PIPEn state are banked by (me,pipe,queue,vmid). Model must bank
+  SH_MEM_CONFIG/BASES per VMID and HQD registers per (me,pipe,queue).
+* GDS_VMIDn_BASE/SIZE (abs 0x3300 + 2n / 0x3301 + 2n), GDS_GWS_VMIDn
+  (0x3320+n), GDS_OA_VMIDn (0x3330+n) cleared. GDS_COMPUTE_MAX_WAVE_ID
+  abs 0x3348.
+* GRBM_GFX_INDEX abs 0xC200: INSTANCE_INDEX[7:0], SH_INDEX[15:8],
+  SE_INDEX[23:16], SH_BROADCAST 29, INSTANCE_BROADCAST 30, SE_BROADCAST 31.
+  Driver writes 0xE0000000 (broadcast) when done.
+
+A.5 RLC (gfx_v9_0.c:3095-3243; amdgpu_rlc.c)
+--------------------------------------------
+Registers (abs):
+  RLC_CNTL 0xEC00 RW: RLC_ENABLE_F32 bit0.
+  RLC_STAT 0xEC04 RO.  RLC_SAFE_MODE 0xEC05 W1/poll: CMD bit0,
+     MESSAGE[4:1].  RLC_MEM_SLP_CNTL 0xEC06.  RLC_GPM_STAT 0xEC40 RO.
+  RLC_PG_CNTL 0xEC43, RLC_GPM_THREAD_ENABLE 0xEC45, RLC_CGTT_MGCG_OVERRIDE
+     0xEC48, RLC_CGCG_CGLS_CTRL 0xEC49, RLC_PG_DELAY 0xEC4D,
+  RLC_LB_INIT_CU_MASK 0xEC4F, RLC_LB_ALWAYS_ACTIVE_CU_MASK 0xEC50,
+  RLC_LB_PARAMS 0xEC51, RLC_PG_ALWAYS_ON_CU_MASK 0xEC53, RLC_AUTO_PG_CTRL
+     0xEC55, RLC_SERDES_CU_MASTER_BUSY 0xEC61 (poll 0),
+  RLC_SERDES_NONCU_MASTER_BUSY 0xEC62 (poll 0), RLC_GPM_GENERAL_6 0xEC69,
+  RLC_GPM_GENERAL_7 0xEC6A, RLC_GPM_SCRATCH_ADDR/DATA 0xEC6C/0xEC6D,
+  RLC_SPM_MC_CNTL 0xEC71, RLC_PG_DELAY_3 0xEC78, RLC_SRM_CNTL 0xEC80,
+  RLC_SRM_ARAM_ADDR/DATA 0xEC83/0xEC84, RLC_SRM_INDEX_CNTL_ADDR_0..7
+     0xEC8B.., RLC_SRM_INDEX_CNTL_DATA_0..7 0xEC93..,
+  RLC_CSIB_ADDR_LO/HI/LENGTH 0xECA2/0xECA3/0xECA4, RLC_CP_SCHEDULERS 0xECAA,
+  RLC_LB_CNTR_MAX 0xEC12, RLC_LB_CNTL 0xEC19, RLC_LB_CNTR_INIT 0xEC1B,
+  RLC_JUMP_TABLE_RESTORE 0xEC1E, RLC_PG_DELAY_2 0xEC1F,
+  RLC_LB_THR_CONFIG_2/3/4 0xECB8-0xECBA, RLC_LB_THR_CONFIG_1 0xECBF,
+  RLC_GPU_CLOCK_COUNT_LSB/MSB 0xEC24/0xEC25 RO,
+  RLC_CAPTURE_GPU_CLOCK_COUNT 0xEC26 W1 (latch counter), RLC_SPARE_INT
+     0xECCC, RLC_GPM_UCODE_ADDR/DATA 0xF83C/0xF83D.
+Sequence rlc_resume (3195-3243):
+ 1. rlc_stop (3123): RLC_CNTL.RLC_ENABLE_F32=0; disable gui-idle interrupt
+    (CP_INT_CNTL_RING0 CNTX_BUSY/CNTX_EMPTY/CMP_BUSY/GFX_IDLE = 0); wait
+    RLC_SERDES_CU_MASTER_BUSY == 0 for every SE/SH (GRBM_GFX_INDEX select)
+    then RLC_SERDES_NONCU_MASTER_BUSY & (SE|GC|TC0|TC1 masks) == 0.
+    Model: both SERDES busy registers always read 0.
+ 2. RLC_CGCG_CGLS_CTRL = 0 (CGCG/CGLS off).
+ 3. init_pg (3095): init_csb: RLC_CSIB_ADDR_HI/LO = clear-state BO address,
+    RLC_CSIB_LENGTH = csb size. If is_rlc_v2_1: the save/restore list
+    (RLC_SRM_ARAM_*, RLC_GPM_SCRATCH_*, RLC_SRM_INDEX_CNTL_*;
+    gfx_v9_0.c:2821-2922) is programmed only for GC 9.2.1 or Raven2; then
+    RLC_SRM_CNTL.SRM_ENABLE=1. If any PG flag: RLC_JUMP_TABLE_RESTORE =
+    cp_table_gpu_addr>>8; CP_RB_WPTR_POLL_CNTL.IDLE_POLL_COUNT=0x60;
+    RLC_PG_DELAY/RLC_PG_DELAY_2/RLC_PG_DELAY_3; RLC_AUTO_PG_CTRL
+    GRBM_REG_SAVE_GFX_IDLE_THRESHOLD=0x55f0; PWR_MISC_CNTL_STATUS
+    PWR_GFX_RLC_CGPG_EN=1, PWR_GFXOFF_STATUS=2.
+    Model: store; RLC firmware behaviour (save/restore, CGPG) is not
+    observable by the driver except through GFXOFF (A.13).
+ 4. Direct load only (3170): RLC_GPM_UCODE_ADDR = RLCG_UCODE_LOADING_START_
+    ADDRESS, stream dwords to RLC_GPM_UCODE_DATA, then ADDR = fw_version.
+ 5. init_lbpw (Raven uses gfx_v9_0_init_lbpw 1710): RLC_LB_THR_CONFIG_1..4,
+    RLC_LB_CNTR_MAX, RLC_LB_INIT_CU_MASK, RLC_LB_PARAMS, RLC_GPM_GENERAL_7,
+    RLC_LB_CNTR_INIT, RLC_LB_CNTL; always_on_cu_mask to
+    RLC_LB_ALWAYS_ACTIVE_CU_MASK / RLC_PG_ALWAYS_ON_CU_MASK.
+    enable_lbpw per amdgpu_lbpw (RLC_LB_CNTL.LOAD_BALANCE_ENABLE).
+ 6. RLC_SPM_MC_CNTL.RLC_SPM_VMID = 0xf.
+ 7. rlc_start (3138): RLC_CNTL.RLC_ENABLE_F32=1. (APU: gui-idle interrupt is
+    not re-enabled here; it is enabled at end of cp_resume.)
+RLC safe mode (gfx_v9_0.c:4887-4922, amdgpu_rlc.c:38-78): used only if
+RLC_CNTL.RLC_ENABLE_F32==1 and cg_flags has CGCG|MGCG|3D_CGCG (true).
+  enter: write RLC_SAFE_MODE = CMD(1) | MESSAGE(1)<<1 (=0x3); poll until
+         RLC_SAFE_MODE.CMD == 0 (timeout is silent).
+  exit:  write RLC_SAFE_MODE = CMD(1) (MESSAGE 0) (=0x1); no poll.
+  Model: on write with CMD=1, record MESSAGE (1=enter, 0=exit) and clear
+  CMD immediately.
+RLC_GPU_CLOCK_COUNT: driver writes 1 to RLC_CAPTURE_GPU_CLOCK_COUNT then
+reads LSB/MSB (gfx_v9_0_get_gpu_clock_counter, gfx_v9_0.c:4273-4309:
+GC 9.1.0/9.2.2 use this RLC path wrapped in gfx_off_ctrl(false/true);
+only 9.3.0 Renoir uses SMUIO GOLDEN_TSC). Model: free-running counter
+(e.g. 100 MHz) latched into LSB/MSB on the CAPTURE write.
+
+A.6 CP gfx and compute: microcode, enable, rings
+-------------------------------------------------
+Registers (abs):
+  CP_ME_CNTL 0x21B6 RW: CE_INVALIDATE_ICACHE 4, PFP_INVALIDATE_ICACHE 6,
+     ME_INVALIDATE_ICACHE 8, CE/PFP/ME pipe resets 16-21, CE_HALT 24,
+     PFP_HALT 26, ME_HALT 28.
+  CP_PFP_UCODE_ADDR/DATA 0xF814/0xF815, CP_ME_RAM_WADDR/DATA 0xF816/0xF817,
+  CP_CE_UCODE_ADDR/DATA 0xF818/0xF819.
+  CP_MEC_CNTL 0x208D RW: MEC_INVALIDATE_ICACHE 4, ME1 pipe0-3 reset 16-19,
+     ME2 pipe0-1 reset 20-21, MEC_ME2_HALT 28, MEC_ME1_HALT 30.
+  CP_CPC_IC_BASE_LO/HI/CNTL 0x30B9/0x30BA/0x30BB.
+  CP_MEC_ME1_UCODE_ADDR/DATA 0xF81A/0xF81B, ME2 0xF81C/0xF81D.
+  CP_MAX_CONTEXT 0x30AE, CP_DEVICE_ID 0x304B, CP_RB_WPTR_DELAY 0x21C1,
+  CP_RB_VMID 0x3051.
+  CP_RB0_BASE 0x3040 (addr>>8), CP_RB0_BASE_HI 0x30B1, CP_RB0_CNTL 0x3041
+     (RB_BUFSZ[5:0]=log2(size/8), RB_BLKSZ[13:8]), CP_RB0_RPTR 0x21C0 RO,
+     CP_RB0_WPTR 0x3054, CP_RB0_WPTR_HI 0x3055, CP_RB0_RPTR_ADDR 0x3043,
+     CP_RB0_RPTR_ADDR_HI 0x3044, CP_RB_WPTR_POLL_ADDR_LO/HI 0x3046/0x3047,
+     CP_RB_WPTR_POLL_CNTL 0x21C2.
+  CP_RB_DOORBELL_CONTROL 0x3059: DOORBELL_OFFSET[27:2], DOORBELL_EN 30,
+     DOORBELL_HIT 31. CP_RB_DOORBELL_RANGE_LOWER 0x305A,
+     CP_RB_DOORBELL_RANGE_UPPER 0x305B.
+  CP_MEC_DOORBELL_RANGE_LOWER 0x305C, _UPPER 0x305D.
+  CP_PQ_WPTR_POLL_CNTL 0x3083 (EN bit31), CP_PQ_STATUS 0x30B8
+     (DOORBELL_ENABLE bit1).
+  Status: CP_STAT 0x21A0, CP_CPF_STATUS 0x2087, CP_CPC_STATUS 0x2084,
+     CP_BUSY_STAT 0x219F, GRBM_STATUS 0x2004 (GUI_ACTIVE 31, CP_BUSY 29),
+     GRBM_STATUS2 0x2002, GRBM_STATUS_SE0/1 0x2005/0x2006,
+     GRBM_SOFT_RESET 0x2008 (SOFT_RESET_CP 0, RLC 2, GFX 16, CPF 17, CPC 18,
+     CPG 19). Model: idle values (all busy bits 0) when queues are drained.
+cp_resume (gfx_v9_0.c:3941-3995):
+ 1. Direct load only: cp_gfx_load_microcode (3265): CP_ME_CNTL halt
+    (ME/PFP/CE), PFP_UCODE_ADDR=0, stream DATA, ADDR=fw_version; same for
+    CE (CE_UCODE_ADDR/DATA) and ME (ME_RAM_WADDR/DATA). cp_compute_load
+    (3481): CP_MEC_CNTL halt; CP_CPC_IC_BASE_CNTL = 0 (VMID 0, cache policy);
+    CP_CPC_IC_BASE_LO/HI = mec fw BO (4K aligned); CP_MEC_ME1_UCODE_ADDR =
+    jt_offset; write jt_size dwords of jump table; ADDR = fw_version.
+    With PSP load: skipped (3947-3958).
+ 2. cp_gfx_enable(false) (3245): CP_ME_CNTL halt ME|PFP|CE.
+    cp_compute_enable(false) (3461): CP_MEC_CNTL = ME1_HALT|ME2_HALT.
+ 3. kiq_resume (3920) -> kiq_setting (3524): RLC_CP_SCHEDULERS =
+    (me<<5)|(pipe<<3)|queue = (2<<5)|(1<<3)|0 = 0x48, then |= 0x80 (=0xC8)
+    in a second write. Model: RLC uses this to know which HQD is the KIQ.
+    Then mqd_init (A.7) and kiq_init_register (A.8) under grbm_select(2,1,0).
+ 4. cp_gfx_resume (3392-3459) on ring 0:
+      CP_RB_WPTR_DELAY = 0; CP_RB_VMID = 0;
+      CP_RB0_CNTL = RB_BUFSZ(log2(8192/8)=10) | RB_BLKSZ(8) [| swap BE];
+      CP_RB0_WPTR = 0, CP_RB0_WPTR_HI = 0;
+      CP_RB0_RPTR_ADDR(_HI) = rptr writeback address (dword aligned);
+      CP_RB_WPTR_POLL_ADDR_LO/HI = wptr writeback address;
+      CP_RB0_CNTL rewritten (same value);
+      CP_RB0_BASE = gpu_addr>>8, CP_RB0_BASE_HI = gpu_addr>>40;
+      CP_RB_DOORBELL_CONTROL = OFFSET(0x116)<<2 | EN;
+      CP_RB_DOORBELL_RANGE_LOWER = 0x116<<2 (field DOORBELL_RANGE_LOWER);
+      CP_RB_DOORBELL_RANGE_UPPER = CP_RB_DOORBELL_RANGE_UPPER__..._MASK.
+      Then cp_gfx_start.
+    Semantics required: on any write of CP_RB0_BASE the CP resets its
+    internal rptr to 0 (driver starts with wptr 0). rptr is reported by
+    writing the 32-bit rptr (dwords) to RPTR_ADDR after consuming packets;
+    CP_RB0_RPTR also readable. Driver reads rptr from writeback
+    (get_rptr_gfx: *rptr_cpu_addr). wptr: driver writes 64-bit dword wptr
+    to the wptr writeback slot and rings doorbell 0x116 with the same
+    value (set_wptr_gfx); the CP must fetch from rptr to wptr modulo ring
+    size. Non-doorbell fallback: CP_RB0_WPTR / _HI MMIO.
+ 5. cp_gfx_start (3322-3390):
+      CP_MAX_CONTEXT = adev->gfx.config.max_hw_contexts - 1 (= 7);
+      CP_DEVICE_ID = 1; cp_gfx_enable(true) => CP_ME_CNTL = 0 (all halt and
+      reset bits cleared).
+      Ring stream (skipped on APU S3 resume):
+        PACKET3(PREAMBLE_CNTL 0x4A,0), 0x20000000 (BEGIN_CLEAR_STATE 2<<28)
+        PACKET3(CONTEXT_CONTROL 0x28,1), 0x80000000, 0x80000000
+        for each SECT_CONTEXT extent in gfx9_cs_data (clearstate_gfx9.h):
+          PACKET3(SET_CONTEXT_REG 0x69, n), reg_index - 0xA000, values...
+        PACKET3(PREAMBLE_CNTL,0), 0x30000000 (END_CLEAR_STATE 3<<28)
+        PACKET3(CLEAR_STATE 0x12,0), 0
+        PACKET3(SET_BASE 0x11,2), 3 (CE_PARTITION_BASE), 0x8000, 0x8000
+        PACKET3(SET_UCONFIG_REG 0x79,1), (2<<28)|(VGT_INDEX_TYPE 0xC243 -
+          0xC000 = 0x243), 0
+      commit, then ring test (A.11) -- failure is fatal to init.
+ 6. kcq_resume (3926): CP_MEC_CNTL = 0 (unhalt MEC, compute_enable(true)),
+    mqd_init for each KCQ (memory only; no HQD register writes), then
+    amdgpu_gfx_enable_kcq (amdgpu_gfx.c:662-724): queue_mask bit =
+    mec*32 + pipe*8 + queue (mec 0 based => bits 0,8,16,24,1,9,17,25 for
+    the 8 KCQs); [HDP flush]; on KIQ ring: SET_RESOURCES + 8 x MAP_QUEUES;
+    commit; KIQ ring test (A.11).
+ 7. gfx ring test (A.11, fatal), compute ring tests (each via
+    amdgpu_ring_test_helper), enable gui-idle interrupt
+    (CP_INT_CNTL_RING0 CNTX_BUSY/EMPTY/CMP_BUSY/GFX_IDLE).
+
+A.7 MQD (gfx_v9_0.c:3549-3679; include/v9_structs.h; tools/mqd_layout.txt)
+--------------------------------------------------------------------------
+struct v9_mqd = 512 dwords; v9_mqd_allocation appends wptr_poll_mem
+(dw512), rptr_report_mem (dw513), dynamic_cu_mask (dw514), dynamic_rb_mask
+(dw515). MQD dw128..dw183 map 1:1 to HQD registers abs 0x3245..0x327C
+(dw128 -> CP_MQD_BASE_ADDR ... dw183 -> CP_HQD_PQ_WPTR_HI; dw144 =
+reserved/0x3255). Same loop is used by KFD hqd_load
+(amdgpu_amdkfd_gfx_v9.c:236-242).
+Key fields (dw: name -> register, value written by driver):
+  0      header = 0xC0310800
+  ...    compute_pipelinestat_enable = 1, compute_static_thread_mgmt_se0..7
+         = 0xffffffff, compute_misc_reserved = 3,
+         dynamic_cu_mask_addr = mqd_gpu + offsetof(dynamic_cu_mask)
+  128/129 cp_mqd_base_addr_lo/hi       -> 0x3245/0x3246  = mqd gpu addr
+  130    cp_hqd_active                 -> 0x3247  = 1 only for KIQ
+  131    cp_hqd_vmid                   -> 0x3248  = 0
+  132    cp_hqd_persistent_state       -> 0x3249  PRELOAD_SIZE = 0x53
+  133    cp_hqd_pipe_priority          -> 0x324A  (2=HIGH for compute_ring[0])
+  134    cp_hqd_queue_priority         -> 0x324B  (15 for compute_ring[0])
+  135    cp_hqd_quantum                -> 0x324C  QUANTUM_EN etc.
+  136/137 cp_hqd_pq_base_lo/hi         -> 0x324D/0x324E = ring_addr>>8
+  138    cp_hqd_pq_rptr                -> 0x324F
+  139/140 cp_hqd_pq_rptr_report_addr   -> 0x3250/0x3251 = rptr wb addr
+  141/142 cp_hqd_pq_wptr_poll_addr     -> 0x3252/0x3253 = wptr wb addr
+  143    cp_hqd_pq_doorbell_control    -> 0x3254 DOORBELL_OFFSET<<2 |
+                                         DOORBELL_EN (bit30)
+  145    cp_hqd_pq_control             -> 0x3256 QUEUE_SIZE = log2(size/4)-1
+         (KCQ 10, KIQ 17), RPTR_BLOCK_SIZE = 9, PRIV_STATE=1, KMD_QUEUE=1,
+         UNORD_DISPATCH=0, ROQ_PQ_IB_FLIP=0
+  149    cp_hqd_ib_control             -> 0x325A MIN_IB_AVAIL_SIZE = 3
+  152    cp_hqd_dequeue_request        -> 0x325D = 0
+  162    cp_mqd_control                -> 0x3267 VMID = 0
+  165/166 cp_hqd_eop_base_addr_lo/hi  -> 0x326A/0x326B = eop_addr>>8
+  167    cp_hqd_eop_control            -> 0x326C EOP_SIZE = log2(4096/4)-1 = 9
+  182/183 cp_hqd_pq_wptr_lo/hi         -> 0x327B/0x327C = 0
+The base value of several fields is obtained by READING the currently
+selected HQD register (EOP_CONTROL, PQ_DOORBELL_CONTROL, MQD_CONTROL,
+PQ_CONTROL, PQ_RPTR, PERSISTENT_STATE, IB_CONTROL, QUANTUM) and modifying
+fields => the model must return sane reset values for those registers
+per (me,pipe,queue) (all-zero reset is acceptable).
+For KCQs the MQD is also backed up to a CPU copy (mqd_backup).
+
+A.8 HQD registers and KIQ register-level init (gfx_v9_0.c:3681-3832)
+---------------------------------------------------------------------
+HQD block (banked by GRBM_GFX_CNTL me/pipe/queue), abs:
+  CP_MQD_BASE_ADDR 0x3245, _HI 0x3246, CP_HQD_ACTIVE 0x3247 (bit0 ACTIVE),
+  CP_HQD_VMID 0x3248, CP_HQD_PERSISTENT_STATE 0x3249, CP_HQD_PIPE_PRIORITY
+  0x324A, CP_HQD_QUEUE_PRIORITY 0x324B, CP_HQD_QUANTUM 0x324C,
+  CP_HQD_PQ_BASE 0x324D, _HI 0x324E, CP_HQD_PQ_RPTR 0x324F,
+  CP_HQD_PQ_RPTR_REPORT_ADDR 0x3250, _HI 0x3251, CP_HQD_PQ_WPTR_POLL_ADDR
+  0x3252, _HI 0x3253, CP_HQD_PQ_DOORBELL_CONTROL 0x3254 (OFFSET[27:2],
+  EN 30, HIT 31), CP_HQD_PQ_CONTROL 0x3256, CP_HQD_IB_CONTROL 0x325A,
+  CP_HQD_IQ_TIMER 0x325B, CP_HQD_DEQUEUE_REQUEST 0x325D (DEQUEUE_REQ[2:0]),
+  CP_MQD_CONTROL 0x3267, CP_HQD_EOP_BASE_ADDR 0x326A, _HI 0x326B,
+  CP_HQD_EOP_CONTROL 0x326C, CP_HQD_EOP_RPTR 0x326D (INIT_FETCHER bit),
+  CP_HQD_EOP_WPTR 0x326E, CP_HQD_PQ_WPTR_LO 0x327B, CP_HQD_PQ_WPTR_HI
+  0x327C.
+kiq_init_register sequence (selected me2/pipe1/queue0):
+ 1. CP_PQ_WPTR_POLL_CNTL.EN = 0.
+ 2. HQD_EOP_BASE_ADDR/HI, HQD_EOP_CONTROL, HQD_PQ_DOORBELL_CONTROL (from MQD).
+ 3. If CP_HQD_ACTIVE.ACTIVE == 1: write CP_HQD_DEQUEUE_REQUEST = 1, poll
+    HQD_ACTIVE bit0 == 0 (usec_timeout), then DEQUEUE_REQUEST = 0,
+    HQD_PQ_RPTR = mqd value, WPTR_LO/HI = mqd values.
+    Model semantic: DEQUEUE_REQUEST != 0 on an active queue => drain /
+    save, set ACTIVE = 0 promptly.
+ 4. CP_MQD_BASE_ADDR/HI, CP_MQD_CONTROL, HQD_PQ_BASE/HI, HQD_PQ_CONTROL,
+    HQD_PQ_RPTR_REPORT_ADDR/HI, HQD_PQ_WPTR_POLL_ADDR/HI.
+ 5. CP_MEC_DOORBELL_RANGE_LOWER = (kiq doorbell 0 * 2)<<2 = 0;
+    CP_MEC_DOORBELL_RANGE_UPPER = (0x8A*2)<<2 = 0x450 (userqueue end).
+    (Doorbells 0x000..0x114 dw range are routed to the MEC.)
+ 6. HQD_PQ_DOORBELL_CONTROL (EN), HQD_PQ_WPTR_LO/HI (0), HQD_VMID,
+    HQD_PERSISTENT_STATE, CP_HQD_ACTIVE = 1.
+ 7. CP_PQ_STATUS.DOORBELL_ENABLE = 1.
+Model semantic for an ACTIVE HQD: queue base = PQ_BASE<<8 (| BASE_HI<<40),
+size = 2^(QUEUE_SIZE+1) dwords (KCQ 2048 dw = 8 KiB); a doorbell write
+whose dword index equals PQ_DOORBELL_CONTROL.OFFSET latches the 64-bit
+wptr (dwords); the MEC fetches rptr..wptr, executes PM4, writes the 32-bit
+rptr (dwords, mod size) to PQ_RPTR_REPORT_ADDR. KIQ also has WPTR_POLL
+(wptr writeback) -- driver always rings the doorbell after writing the
+wptr writeback, so doorbell-triggered fetch is sufficient.
+kiq_fini_register (3795-3832) reverses: if ACTIVE, DEQUEUE_REQUEST=1, poll
+ACTIVE==0; then clear doorbell, PQ regs, EOP, MQD regs to 0.
+kiq_reset_hw_queue (1044-1075, used for queue reset): DEQUEUE_REQUEST=2
+and SPI_COMPUTE_QUEUE_RESET (abs 0x31DB) = 1, then poll ACTIVE == 0.
+
+A.9 KIQ packets and firmware reaction (gfx_v9_0.c:927-1089; soc15d.h)
+----------------------------------------------------------------------
+SET_RESOURCES  PACKET3(0xA0, 6)  8 dw total:
+  dw1 VMID_MASK[15:0]=0 | UNMAP_LATENCY[23:16]=0 | QUEUE_TYPE[31:29]=0
+  dw2 queue_mask lo   dw3 queue_mask hi
+  dw4 cleaner shader gpu_addr>>8 lo (or 0)  dw5 hi   dw6 oac_mask 0
+  dw7 gds_heap_base/size 0
+  Firmware: record the set of queues it may schedule; no memory side
+  effects. (Must not fault on cleaner-shader address 0.)
+MAP_QUEUES  PACKET3(0xA2, 5)  7 dw total:
+  dw1 QUEUE_SEL[5:4]=0 (map to specified queue) | VMID[11:8]=0 |
+      QUEUE[18:13]=queue | PIPE[20:16]... exact: QUEUE<<13, PIPE<<16,
+      ME<<18 (0 for MEC1, 1 for MEC2), QUEUE_TYPE<<21 (0 normal compute),
+      ALLOC_FORMAT<<24 (0 all_on_one), ENGINE_SEL<<26 (0 compute, 1 HIQ,
+      4 gfx), NUM_QUEUES<<29 (1)
+  dw2 DOORBELL_OFFSET<<2 (dword doorbell index, e.g. 0x006<<2)
+  dw3 mqd_addr lo  dw4 mqd_addr hi
+  dw5 wptr_addr lo dw6 wptr_addr hi
+  Firmware reaction (required): read the MQD from memory, load HQD
+  registers of (me, pipe, queue) from MQD dw128..183 (as KFD hqd_load
+  does), enable the doorbell for DOORBELL_OFFSET, set CP_HQD_ACTIVE=1,
+  begin fetching. rptr is reported to cp_hqd_pq_rptr_report_addr
+  (MQD dw139/140) and wptr polled from wptr_addr / doorbell.
+UNMAP_QUEUES  PACKET3(0xA3, 4)  6 dw:
+  dw1 ACTION[1:0] (0 PREEMPT_QUEUES, 1 RESET_QUEUES, 2 DISABLE_PROCESS,
+      3 PREEMPT_QUEUES_NO_UNMAP) | QUEUE_SEL[5:4] | ENGINE_SEL<<26 |
+      NUM_QUEUES<<29
+  dw2 DOORBELL_OFFSET0<<2
+  dw3 (ACTION==PREEMPT_NO_UNMAP) wptr & buf_mask, else 0
+  dw4 0  dw5 0
+  Firmware: deactivate the queue with that doorbell (save state into MQD,
+  HQD_ACTIVE=0). Used at hw_fini / reset only.
+QUERY_STATUS  PACKET3(0xA4, 5)  7 dw:
+  dw1 CONTEXT_ID[27:0] | INTERRUPT_SEL[29:28] | COMMAND[31:30]=2
+  dw2 DOORBELL_OFFSET<<2 | ENG_SEL[27:25]
+  dw3/4 address  dw5/6 64-bit seq
+  Firmware: after preceding work, write the 64-bit value to address.
+INVALIDATE_TLBS PACKET3(0x98, 0): dw1 DST_SEL(1)[0] | ALL_HUB[4] |
+  PASID[20:5] | FLUSH_TYPE[30:29]. (Used by KFD only on gfx9 APU.)
+Sizes: set_resources 8, map 7, unmap 6, query 7, invalidate 2 dw.
+[UNCERTAIN/DEPENDENCY: KFD HWS packets (RUN_LIST, MAP_PROCESS, HIQ) live
+in amdkfd/, not present in the sparse checkout. KFD hiq_mqd_load sends a
+MAP_QUEUES with ENGINE_SEL=1 on the KIQ (amdgpu_amdkfd_gfx_v9.c:301-345).]
+
+A.10 PM4 packets emitted by gfx_v9_0 ring functions
+---------------------------------------------------
+All counts below are the PACKET3 n field. Opcodes (soc15d.h): NOP 0x10,
+SET_BASE 0x11, CLEAR_STATE 0x12, COND_EXEC 0x22, CONTEXT_CONTROL 0x28,
+INDIRECT_BUFFER_CONST 0x33, WRITE_DATA 0x37, WAIT_REG_MEM 0x3C,
+INDIRECT_BUFFER 0x3F, COPY_DATA 0x40, PFP_SYNC_ME 0x42, EVENT_WRITE 0x46,
+RELEASE_MEM 0x49, PREAMBLE_CNTL 0x4A, DMA_DATA 0x50, ACQUIRE_MEM 0x58,
+SET_CONFIG_REG 0x68 (base 0x2000), SET_CONTEXT_REG 0x69 (base 0xA000),
+SET_SH_REG 0x76 (base 0x2C00), SET_UCONFIG_REG 0x79 (base 0xC000),
+SWITCH_BUFFER 0x8B, FRAME_CONTROL 0x90, INVALIDATE_TLBS 0x98,
+SET_RESOURCES 0xA0, MAP_QUEUES 0xA2, UNMAP_QUEUES 0xA3, QUERY_STATUS 0xA4,
+RUN_CLEANER_SHADER_9_0 0xD7.
+SET_*_REG body: dw1 = reg_abs - base (plus INDEX in [31:28] for UCONFIG),
+then n values to consecutive registers. The model must implement
+SET_UCONFIG_REG writes into real registers (ring test uses it), and
+should accept SET_CONTEXT/SH/CONFIG_REG (store or ignore).
+
+NOP / padding (gfx_v9_ring_insert_nop, gfx_v9_0.c:7162-7175):
+  ring nop value = PACKET3(NOP, 0x3FFF) = 0xFFFF1000 is a one-dword NOP
+  (count 0x3FFF is the CP convention for "header only").
+  insert_nop(n): n==1 -> 0xFFFF1000; else header PACKET3(NOP,
+  min(n-2, 0x3FFE)) followed by n-1 dwords of 0xFFFF1000 (which are the
+  NOP body when n-2 <= 0x3FFE; any excess are standalone 1-dw NOPs).
+  align_mask 0xff: every commit pads the ring to a 256-dword boundary.
+  IB padding (amdgpu_ring_generic_pad_ib) appends 0xFFFF1000 dwords.
+
+RELEASE_MEM (fence) (5536-5575)  PACKET3(0x49, 6), 8 dw:
+  dw1 EVENT_TYPE[5:0]=CACHE_FLUSH_AND_INV_TS_EVENT(0x14) |
+      EVENT_INDEX[11:8]=5 | TC_WB_ACTION_ENA bit15 | TCL1_ACTION_ENA bit16 |
+      TC_ACTION_ENA bit17 | TC_NC_ACTION_ENA bit19 (only for
+      writeback-only fences) | TC_MD_ACTION_ENA bit21 | EXECUTE bit28 (if
+      FLAG_EXEC)
+  dw2 DATA_SEL[31:29] (1 = 32-bit low, 2 = 64-bit) | INT_SEL[26:24] (2 =
+      send interrupt after write confirm, 0 = none) | DST_SEL[17:16]=0
+  dw3 addr lo (dword aligned)  dw4 addr hi
+  dw5 seq lo  dw6 seq hi  dw7 0
+  Model: after all prior work, write data, then if INT_SEL==2 raise IV
+  client 0x14 src 181 with ring_id = (queue<<4)|(me<<2)|pipe (gfx me=0).
+INDIRECT_BUFFER gfx (emit_ib_gfx 5400-5439) PACKET3(0x3F or 0x33 CONST, 2):
+  dw1 ib addr lo (bits[1:0]=0; BUG_ON swap)  dw2 addr hi (16 bits)
+  dw3 control = size_dw[19:0] | VMID[27:24] | (PRE_ENB bit21 /
+      PRE_RESUME bit30 only with MCBP)  [VALID bit23 not set on gfx]
+  CE IBs use INDIRECT_BUFFER_CONST.
+INDIRECT_BUFFER compute (emit_ib_compute 5501-5534): optional
+  PACKET3(SET_CONFIG_REG,1), GDS_COMPUTE_MAX_WAVE_ID-0x2000 (=0x1348),
+  max_wave_id (only when ib->flags & AMDGPU_IB_FLAG_RESET_GDS_MAX_WAVE_ID);
+  then PACKET3(INDIRECT_BUFFER,2), addr lo, hi, size | VALID(bit23) |
+  vmid<<24.
+  Model: execute IB dwords as PM4 at (addr, size), using VMID for GPU VA
+  translation (vmid 0 = GART/kernel).
+EVENT_WRITE (5577): PACKET3(0x46,0), EVENT_TYPE | EVENT_INDEX(4)<<8.
+pipeline_sync (5605-5613): gfx: EVENT_WRITE VS_PARTIAL_FLUSH (0xF,idx4),
+  PS_PARTIAL_FLUSH (0x10,idx4); all: EVENT_WRITE CS_PARTIAL_FLUSH (7,idx4);
+  then emit_mem_sync. (Verified: no WAIT_REG_MEM in v7.0 pipeline_sync.)
+  Model: EVENT_WRITE partial flushes = wait for prior work (in-order
+  execution makes them no-ops).
+ACQUIRE_MEM (emit_mem_sync 5586-5603) PACKET3(0x58,5): CP_COHER_CNTL =
+  SH_ICACHE(29)|SH_KCACHE(27)|TC(23)|TCL1(22)|TC_WB(18); 0xffffffff;
+  0x00ffffff; 0; 0; 0x0000000A. Model: no-op (caches are coherent).
+vm_flush (5615): gmc_v9_0_emit_flush_gpu_tlb (A.14) then on gfx
+  PACKET3(PFP_SYNC_ME,0), 0.
+cntxcntl (5829-5860): first gfx_v9_0_ring_emit_ce_meta /de_meta (WRITE_DATA
+  ENGINE_SEL=2 (CE) or 1, DST_SEL=8 (mem, CE/DE meta) to CSA address) only
+  when MCBP/SRIOV; then PACKET3(CONTEXT_CONTROL,1), 0x80000000 | load
+  flags, 0. [UNCERTAIN: on bare-metal Raven MCBP is off by default
+  (amdgpu_device.c:4312-4324) so CE/DE meta should not be emitted.]
+cond_exec (init_cond_exec): PACKET3(COND_EXEC,3), addr lo, addr hi, 0,
+  count (patched later). Semantics: if *addr == 0 skip next `count`
+  dwords. ring->cond_exe word is 1 => never skips.
+SWITCH_BUFFER (5685): PACKET3(0x8B,0), 0. No-op for model.
+FRAME_CONTROL (5820): PACKET3(0x90,0), TMZ bit0 | CMD<<28. No-op.
+RUN_CLEANER_SHADER_9_0 (7426): PACKET3(0xD7,0), 0. Model: no-op (or run
+  the cleaner shader -- invisible to the driver).
+rreg (KIQ, 5877): PACKET3(COPY_DATA,4), SRC_SEL(0 reg) | DST_SEL(5 mem)<<8 |
+  WR_CONFIRM bit20, reg, 0, wb lo, wb hi. Model: copy register value to
+  memory (driver then polls the fence).
+wreg (5894): PACKET3(WRITE_DATA,3), control, reg, 0, val.
+  control gfx: ENGINE_SEL(1)<<30 | WR_CONFIRM | DST_SEL 0;
+  KIQ: (1<<16) WR_ONE_ADDR;  compute: WR_CONFIRM.
+  Model: register write (absolute dword index in dw2).
+reg_wait (5917): PACKET3(WAIT_REG_MEM,5), FUNCTION(3 eq)|MEM_SPACE(0
+  reg)|ENGINE(0), reg, 0, ref, mask, poll interval 0x20.
+reg_write_reg_wait (5923): if fw supports: PACKET3(WAIT_REG_MEM,5),
+  OPERATION(1 write-then-wait)<<6 | FUNCTION 3 | ENGINE(eng), reg0 (write
+  ref to reg0), reg1 (wait), ref, mask, 0x20; else wreg + reg_wait.
+WAIT_REG_MEM general: dw1 FUNCTION[2:0] (0 always,1 <,2 <=,3 ==,4 !=,
+  5 >=, 6 >), MEM_SPACE bit4 (0 reg,1 mem), OPERATION[7:6], ENGINE[9:8]
+  (0 ME, 1 PFP); dw2 addr0 (reg or addr lo), dw3 addr1 (reg or addr hi),
+  dw4 ref, dw5 mask, dw6 poll interval.
+gds_switch (4312): 4x WRITE_DATA to GDS_VMID0_BASE+2v, GDS_VMID0_SIZE+2v,
+  GDS_GWS_VMID0+v, GDS_OA_VMID0+v.
+wave_limit (7103-7160): compute_ring[0] has hw_prio HIGH => around each
+  IB: wreg SPI_WCL_PIPE_PERCENT_GFX (abs 0x31C7) = 0x1f / default, and
+  SPI_WCL_PIPE_PERCENT_CS1..3 = 0x1 / default (pipes != ring pipe).
+KIQ fence (emit_fence_kiq 5658-5683): PACKET3(WRITE_DATA,3),
+  DST_SEL(5)|WR_CONFIRM, addr lo, addr hi, seq (32-bit only); if FLAG_INT:
+  PACKET3(WRITE_DATA,3), DST_SEL(0), CPC_INT_STATUS (abs 0x30B5), 0,
+  0x20000000 ("src_id 178"). [UNCERTAIN: gfx9 registers no KIQ irq
+  handler; KIQ fences are polled (amdgpu_fence_emit_polling). Model:
+  treat the CPC_INT_STATUS write as a register write; raising IV src 178
+  is harmless (dropped).]
+WRITE_DATA general: PACKET3(0x37, n): dw1 DST_SEL[11:8] (0 reg, 5 mem
+  async, 8 CE/DE meta mem), WR_ONE_ADDR bit16, WR_CONFIRM bit20,
+  CACHE_POLICY[26:25], ENGINE_SEL[31:30]; dw2 dst lo (reg index if reg),
+  dw3 dst hi, dw4.. data.
+
+A.11 Ring tests and IB tests (gfx_v9_0.c:1194-1279)
+----------------------------------------------------
+Ring test (gfx, each compute ring, KIQ):
+  1. CPU: WREG32 SCRATCH_REG0 (abs 0xC040) = 0xCAFEDEAD.
+  2. Ring: PACKET3(SET_UCONFIG_REG,1) = 0xC0017900, 0x00000040,
+     0xDEADBEEF; commit (padding to 256 dw with NOPs, doorbell).
+  3. CPU polls SCRATCH_REG0 == 0xDEADBEEF for up to 100 ms.
+  SCRATCH_REG0..3 abs 0xC040..0xC043 RW.
+IB test (compute rings only; gfx hw ring has no .test_ib in v7.0
+  (gfx_v9_0.c:7491-7546), KIQ excluded):
+  wb slot = 0xCAFEDEAD; IB (16 dw alloc, length 5):
+    PACKET3(WRITE_DATA,3) = 0xC0033700, DST_SEL(5)<<8 | WR_CONFIRM(1<<20)
+    = 0x00100500, addr lo, addr hi, 0xDEADBEEF
+  Scheduled with amdgpu_ib_schedule(job=NULL) => ring stream:
+    [wave_limit wregs for compute_ring[0]] INDIRECT_BUFFER (VALID, vmid 0)
+    [wave_limit restore] RELEASE_MEM fence (INT) + pad.
+  Waits on the fence (needs EOP IV src 181) up to 1 s, then checks wb ==
+  0xDEADBEEF. Runs ~2 s after init from delayed work.
+
+A.12 Interrupts (gfx_v9_0.c:5969-6254)
+--------------------------------------
+Enables: CP_INT_CNTL_RING0 (abs 0x306A): TIME_STAMP_INT_ENABLE bit26
+  (gfx EOP), PRIV_INSTR_INT_ENABLE 22, PRIV_REG_INT_ENABLE 23,
+  OPCODE_ERROR_INT_ENABLE 24, CNTX_BUSY 19/CNTX_EMPTY 20/CMP_BUSY 18/
+  GFX_IDLE 21 (gui idle), CP_ECC_ERROR 14. CP_INT_STATUS_RING0 0x306D.
+  CP_ME1_PIPE0..3_INT_CNTL (abs 0x3085..0x3088): TIME_STAMP_INT_ENABLE
+  bit26 for compute EOP per pipe. (ME2 pipe regs for MEC2 KIQ unused.)
+  CPC_INT_CNTL 0x30B4, CPC_INT_STATUS 0x30B5.
+EOP IV (client 0x14, src 181): ring_id byte: pipe = [1:0], me = [3:2],
+  queue = [6:4]. me 0 => gfx ring; me 1/2 => compute ring matching
+  (me,pipe,queue). The model should only raise when the corresponding
+  TIME_STAMP_INT_ENABLE is set (driver enables it via amdgpu_irq_get at
+  fence driver start).
+Faults (183/184/185) => DRM_ERROR "Illegal opcode/register access/
+  instruction in command stream" -- the model must never raise these for
+  valid driver streams.
+
+A.13 late_init, clock/power gating, GFXOFF
+------------------------------------------
+late_init (4856): irq_get priv_reg/priv_inst/bad_op; ecc_late_init (no RAS
+on Raven => EDC workarounds skipped); debug_trap_config_init:
+SPI_GDBG_TRAP_CONFIG 0x31D2 (VMID_SEL, TRAP_EN), SPI_GDBG_TRAP_MASK 0x31D3,
+SPI_GDBG_TRAP_DATA0/1 0x31D8/0x31D9.
+Clock gating (set_clockgating_state 5233-5302): under RLC safe mode
+enter/exit: RLC_CGTT_MGCG_OVERRIDE, RLC_MEM_SLP_CNTL, CP_MEM_SLP_CNTL,
+RLC_CGCG_CGLS_CTRL / _3D, CP_RB_WPTR_POLL_CNTL = 0x00900100 (CGCG idle
+poll). Powergating: RLC_PG_CNTL bits (GFX_POWER_GATING_ENABLE,
+STATIC/DYN_PER_CU_PG, SMU_CLK_SLOWDOWN...). Model: RW storage only.
+Compute begin_use/end_use on GC 9.1.0 toggles amdgpu_gfx_off_ctrl /
+powergating (gfx_v9_0.c:7439-7469).
+GFXOFF: if enabled the SMU (message from amdgpu_gfx_off_ctrl via
+smu10 powerplay) may power GFX off when idle. Requirement for the model:
+whenever GFX is "off", register reads still return last values (or the
+model simply never really powers off). [DEPENDENCY: SMU track; simplest
+model: accept GFXOFF messages, never lose state.]
+
+A.14 VM TLB flush (gmc_v9_0.c:768-1002; amdgpu_gmc.c:637-690, 862-915)
+---------------------------------------------------------------------
+Invalidation engines per hub, eng bitmap 0x1FFF3 (engines 0,1,4..16 for
+rings; 17 used by driver MMIO flush); assigned in ring order.
+GFXHUB regs (gc_9_0): VM_INVALIDATE_ENG0_SEM 0x2891, ENG0_REQ 0x28A3,
+  ENG0_ACK 0x28B5 (engine n: +n), VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32
+  0x28EB, HI32 0x28EC (context v: +2v).
+MMHUB regs (mmhub_1_0): SEM 0x1A6D1, REQ 0x1A6E3, ACK 0x1A6F5,
+  CTX0 PTB LO32 0x1A72B, HI32 0x1A72C.
+REQ value: PER_VMID_INVALIDATE_REQ = 1<<vmid [15:0], FLUSH_TYPE[18:16],
+  INVALIDATE_L2_PTES 19, L2_PDE0 20, L2_PDE1 21, L2_PDE2 22, L1_PTES 23
+  (bits per gmc_v9_0_get_invalidate_req). ACK: bit vmid set when done.
+  Semaphore (SEM, read returns 1 when acquired) used only for MMHUB on
+  Raven1/Raven2, not Picasso (gmc_v9_0.c:768-780).
+CPU flush (gmc_v9_0_flush_gpu_tlb 811-914): before KIQ ready: MMIO on
+  engine 17 (sem acquire for MMHUB, write REQ, for GFXHUB dummy read of
+  REQ, poll ACK bit vmid; timeout => "Timeout waiting for VM flush ACK!").
+  After KIQ ready: via amdgpu_gmc_fw_reg_write_reg_wait on the KIQ:
+  WAIT_REG_MEM op=1 (write REQ, wait ACK) + polling fence WRITE_DATA.
+Ring emit (emit_flush_gpu_tlb 955-1002): [MMHUB sem: reg_wait SEM==1]
+  wreg PTB_LO32+2v, wreg PTB_HI32+2v, reg_write_reg_wait(REQ, ACK, req,
+  1<<vmid), [MMHUB: wreg SEM=0].
+Model: writing REQ sets ACK bit(s) for requested vmids immediately and
+  invalidates its translation cache; SEM read returns 1.
+
+A.15 Absolute register index summary (GC, BASE_IDX 0 = 0x2000, 1 = 0xA000)
+--------------------------------------------------------------------------
+(see sections above; all computed with tools/reg.py from gc_9_0_offset.h)
+GRBM_CNTL 0x2000, GRBM_STATUS2 0x2002, GRBM_STATUS 0x2004, GRBM_STATUS_SE0
+0x2005, SE1 0x2006, GRBM_SOFT_RESET 0x2008, GRBM_GFX_CNTL 0x2022,
+CP_CPC_STATUS 0x2084, CP_CPF_STATUS 0x2087, CP_MEC_CNTL 0x208D,
+CP_BUSY_STAT 0x219F, CP_STAT 0x21A0, CP_ME_CNTL 0x21B6, CP_RB0_RPTR 0x21C0,
+CP_RB_WPTR_DELAY 0x21C1, CP_RB_WPTR_POLL_CNTL 0x21C2, SH_MEM_BASES 0x230A,
+SH_MEM_CONFIG 0x230D, SQ_CMD 0x237B, DB_DEBUG2 0x260D, CC_RB_BACKEND_DISABLE
+0x263D, GB_ADDR_CONFIG 0x263E, GB_ADDR_CONFIG_READ 0x2642,
+GC_USER_RB_BACKEND_DISABLE 0x26DF, CC_GC_SHADER_ARRAY_CONFIG 0x226F,
+GC_USER_SHADER_ARRAY_CONFIG 0x2270, CP_RB0_BASE 0x3040, CP_RB0_CNTL 0x3041,
+CP_RB0_RPTR_ADDR 0x3043, _HI 0x3044, CP_RB_WPTR_POLL_ADDR_LO 0x3046, HI
+0x3047, CP_DEVICE_ID 0x304B, CP_RB_VMID 0x3051, CP_RB0_WPTR 0x3054, _HI
+0x3055, CP_RB_DOORBELL_CONTROL 0x3059, RANGE_LOWER 0x305A, UPPER 0x305B,
+CP_MEC_DOORBELL_RANGE_LOWER 0x305C, UPPER 0x305D, CP_INT_CNTL_RING0 0x306A,
+CP_INT_STATUS_RING0 0x306D, CP_DEBUG 0x307F, CP_PQ_WPTR_POLL_CNTL 0x3083,
+CP_ME1_PIPE0..3_INT_CNTL 0x3085..0x3088, CP_MAX_CONTEXT 0x30AE,
+CP_RB0_BASE_HI 0x30B1, CPC_INT_CNTL 0x30B4, CPC_INT_STATUS 0x30B5,
+CP_VMID_PREEMPT 0x30B6, CP_PQ_STATUS 0x30B8, CP_CPC_IC_BASE_LO/HI/CNTL
+0x30B9/0x30BA/0x30BB, CP_MEC1_F32_INT_DIS 0x30BD, CP_MEC2_F32_INT_DIS 0x30BE,
+CP_SD_CNTL 0x31B7, SPI_WCL_PIPE_PERCENT_GFX 0x31C7, SPI_WCL_PIPE_PERCENT_CS0
+0x31C9, SPI_GDBG_TRAP_CONFIG 0x31D2, SPI_GDBG_TRAP_MASK 0x31D3,
+SPI_GDBG_TRAP_DATA0/1 0x31D8/0x31D9, SPI_COMPUTE_QUEUE_RESET 0x31DB,
+HQD block 0x3245..0x327C, GDS_VMID0_BASE 0x3300, GDS_GWS_VMID0 0x3320,
+GDS_OA_VMID0 0x3330, GDS_COMPUTE_MAX_WAVE_ID 0x3348, DB_RENDER_CONTROL
+0xA000, SCRATCH_REG0..3 0xC040..0xC043, CP_COHER_CNTL 0xC07C, GRBM_GFX_INDEX
+0xC200, VGT_INDEX_TYPE 0xC243, RLC block 0xEC00..0xECCD, CP ucode ports
+0xF814..0xF81D, RLC_GPM_UCODE_ADDR/DATA 0xF83C/0xF83D, GRBM_CAM_INDEX/DATA
+0xFA04/0xFA05.
+
+A.16 Minimal firmware behaviour checklist for GFX
+--------------------------------------------------
+* RLC: SERDES busy = 0; RLC_SAFE_MODE.CMD self-clears; clock counter.
+* CP gfx (ME/PFP): once CP_ME_CNTL clears halts, fetch ring 0 from
+  CP_RB0_BASE on doorbell 0x116 or CP_RB0_WPTR write; execute PM4 subset:
+  NOP, PREAMBLE_CNTL, CONTEXT_CONTROL, SET_CONTEXT_REG, SET_UCONFIG_REG
+  (real register writes), SET_CONFIG_REG, SET_SH_REG, CLEAR_STATE,
+  SET_BASE, WRITE_DATA (reg/mem), WAIT_REG_MEM (incl. op=1), COPY_DATA,
+  EVENT_WRITE, ACQUIRE_MEM, RELEASE_MEM (+EOP IV), INDIRECT_BUFFER(_CONST),
+  COND_EXEC, PFP_SYNC_ME, SWITCH_BUFFER, FRAME_CONTROL, RUN_CLEANER_SHADER.
+  Report rptr to CP_RB0_RPTR_ADDR and CP_RB0_RPTR.
+* MEC: KIQ HQD loaded by MMIO (A.8); KIQ executes SET_RESOURCES,
+  MAP_QUEUES (load HQD from MQD, activate), UNMAP_QUEUES, QUERY_STATUS,
+  plus WRITE_DATA/WAIT_REG_MEM/COPY_DATA/SET_UCONFIG_REG; KCQs execute the
+  same compute PM4 subset; EOP IV with me/pipe/queue ring_id.
+* Unsupported/garbage opcodes should be skipped by count (not fault) to
+  avoid spurious "Illegal opcode" errors from the driver.
+
+
+#############################################################################
+ SECTION B -- SDMA 4.1.0 (one instance, SDMA0)
+#############################################################################
+
+B.0 Identity
+------------
+Raven1/Picasso SDMA 4.1.0, Raven2 4.1.1 (amdgpu_discovery.c:2741-2786).
+num_instances 1. Firmware: amdgpu/raven_sdma.bin / picasso_sdma.bin /
+raven2_sdma.bin (amdgpu_ucode.c:1309-1312; amdgpu_sdma.c:212-222).
+burst_nop = (feature_version >= 20) (amdgpu_sdma.c:183).
+Page queue: has_page_queue = sdma_v4_0_fw_support_paging_queue() which
+returns false for 4.1.x (sdma_v4_0.c:1737-1752) => NO page queue on Raven.
+Only ring "sdma0" exists. RLC (user) queues are not started by amdgpu
+(rlc_stop is a stub, sdma_v4_0.c:982-985).
+
+B.1 Registers (SDMA0 base 0x1260, BASE_IDX 0; sdma0_4_2_offset.h)
+------------------------------------------------------------------
+ name                          abs     notes
+ SDMA0_UCODE_ADDR              0x1260  direct-load ucode port
+ SDMA0_UCODE_DATA              0x1261
+ SDMA0_POWER_CNTL              0x127A  PG_CNTL_ENABLE 0, EXT_PG_POWER_ON_REQ 1,
+                                       EXT_PG_POWER_OFF_REQ 2,
+                                       ON_OFF_CONDITION_HOLD_TIME[7:3],
+                                       MEM_POWER_OVERRIDE 8, LS_EN 9, DS_EN 10,
+                                       SD_EN 11, MEM_POWER_DELAY[21:12],
+                                       ON_OFF_STATUS_DURATION_TIME[31:26];
+                                       default 0x4003C050 (sdma0_4_1_default.h:44)
+ SDMA0_CLK_CTRL                0x127B  SOFT_OVERRIDE0..7 (MGCG)
+ SDMA0_CNTL                    0x127C  TRAP_ENABLE 0, UTC_L1_ENABLE 1,
+                                       SEM_WAIT_INT_ENABLE 2, DATA_SWAP 3,
+                                       FENCE_SWAP 4, MIDCMD_PREEMPT 5,
+                                       MIDCMD_WORLDSWITCH 17,
+                                       AUTO_CTXSW_ENABLE 18,
+                                       CTXEMPTY_INT_ENABLE 28, FROZEN_INT 29,
+                                       IB_PREEMPT_INT 30
+ SDMA0_CHICKEN_BITS            0x127D
+ SDMA0_GB_ADDR_CONFIG          0x127E
+ SDMA0_GB_ADDR_CONFIG_READ     0x127F
+ SDMA0_SEM_WAIT_FAIL_TIMER_CNTL 0x1281
+ SDMA0_STATUS_REG              0x1285  RO: IDLE 0, REG_IDLE 1, RB_EMPTY 2,
+                                       RB_CMD_IDLE 4, IB_CMD_IDLE 6,
+                                       BLOCK_IDLE 8, INSIDE_IB 9, ...,
+                                       CONTEXT_EMPTY 15
+ SDMA0_STATUS1_REG             0x1286
+ SDMA0_F32_CNTL                0x128A  HALT 0, STEP 1
+ SDMA0_PHASE0_QUANTUM          0x128C  (PHASE1/2 follow; only written if
+                                        amdgpu_sdma_phase_quantum != 0;
+                                        default param 32 => written)
+ SDMA0_UTCL1_CNTL              0x129C
+ SDMA0_UTCL1_WATERMK           0x129D
+ SDMA0_UTCL1_TIMEOUT           0x12A7  driver writes 0x00800080
+ SDMA0_UTCL1_PAGE              0x12A8
+ SDMA0_PUB_DUMMY_REG2          0x12B3  (4.2.2 only)
+ SDMA0_GFX_RB_CNTL             0x12E0  RB_ENABLE 0, RB_SIZE[5:1]
+                                       (log2 dwords), RB_SWAP 9,
+                                       RPTR_WRITEBACK_ENABLE 12,
+                                       RPTR_WRITEBACK_SWAP 13,
+                                       RPTR_WRITEBACK_TIMER[20:16],
+                                       RB_PRIV 23, RB_VMID[27:24]
+ SDMA0_GFX_RB_BASE             0x12E1  addr>>8
+ SDMA0_GFX_RB_BASE_HI          0x12E2  addr>>40
+ SDMA0_GFX_RB_RPTR             0x12E3  bytes (lo)
+ SDMA0_GFX_RB_RPTR_HI          0x12E4
+ SDMA0_GFX_RB_WPTR             0x12E5  bytes (lo)
+ SDMA0_GFX_RB_WPTR_HI          0x12E6
+ SDMA0_GFX_RB_WPTR_POLL_CNTL   0x12E7  ENABLE 0, SWAP 1, F32_POLL_ENABLE 2,
+                                       FREQUENCY[15:4], IDLE_POLL_COUNT[31:16]
+ SDMA0_GFX_RB_RPTR_ADDR_HI     0x12E8
+ SDMA0_GFX_RB_RPTR_ADDR_LO     0x12E9  (bits[1:0] masked)
+ SDMA0_GFX_IB_CNTL             0x12EA  IB_ENABLE 0, IB_SWAP 4,
+                                       SWITCH_INSIDE_IB 8, CMD_VMID[19:16]
+ SDMA0_GFX_CONTEXT_STATUS      0x12F1
+ SDMA0_GFX_DOORBELL            0x12F2  ENABLE 28, CAPTURED 30
+ SDMA0_GFX_DOORBELL_OFFSET     0x130B  OFFSET[27:2] (dword doorbell index)
+ SDMA0_GFX_RB_WPTR_POLL_ADDR_HI 0x1312
+ SDMA0_GFX_RB_WPTR_POLL_ADDR_LO 0x1313
+ SDMA0_GFX_MINOR_PTR_UPDATE    0x1315  ENABLE 0
+ SDMA0_PAGE_RB_CNTL / IB_CNTL  0x1340 / 0x134A (written only if page queue;
+                                       not on Raven)
+ SDMA0_RLC0_RB_WPTR_POLL_CNTL  0x13A7, SDMA0_RLC0_IB_CNTL 0x13AA,
+ SDMA0_RLC1_RB_WPTR_POLL_CNTL  0x1407, SDMA0_RLC1_IB_CNTL 0x140A (golden only)
+NBIO side: soc15_sdma_doorbell_range_init (soc15.c:1270-1282) ->
+  nbio_v7_0_sdma_doorbell_range (nbio_v7_0.c:67-82): BIF_SDMA0_DOORBELL_RANGE
+  OFFSET = 0x1E0, SIZE = 4 (sdma_doorbell_range, vega10_reg_init.c:93).
+  [DEPENDENCY: NBIO track routes doorbell dword 0x1E0..0x1E3 to SDMA0.]
+
+B.2 Init sequence
+-----------------
+early_init (sdma_v4_0.c:1754-1777): init_microcode (request fw, no MMIO),
+  has_page_queue false, set funcs.
+sw_init (1789-1917): IRQ ids on client SDMA0 (0x08):
+  224 (0xE0) TRAP, 228 (0xE4) SRAM_ECC, 242 (0xF2) VM_HOLE,
+  244 (0xF4) DOORBELL_INVALID, 246 (0xF6) POLL_TIMEOUT, 247 (0xF7)
+  SRBM_WRITE (irqsrcs_sdma0_4_0.h). Ring "sdma0": use_doorbell, doorbell
+  index 0x1E0, vm_hub MMHUB0, max_dw 1024 (8 KiB).
+hw_init (1951-1962):
+  1. APU: amdgpu_dpm_set_powergating_by_smu(SDMA, gate=false) => SMU msg
+     PowerUpSdma (0xE) (smu10_hwmgr.c:1405-1411).
+  2. Golden (517-579; tables 184-196, 263-273):
+       SDMA0_CHICKEN_BITS         and fe931f07 or 02831d07
+       SDMA0_CLK_CTRL             ffffffff     3f000100
+       SDMA0_GFX_IB_CNTL          800f0111     00000100
+       SDMA0_GFX_RB_WPTR_POLL_CNTL fffffff7    00403000
+       SDMA0_POWER_CNTL           fc3fffff     40000051
+       SDMA0_RLC0_IB_CNTL         800f0111     00000100
+       SDMA0_RLC0_RB_WPTR_POLL_CNTL fffffff7   00403000
+       SDMA0_RLC1_IB_CNTL         800f0111     00000100
+       SDMA0_RLC1_RB_WPTR_POLL_CNTL fffffff7   00403000
+       SDMA0_UTCL1_PAGE           000003ff     000003e0
+       SDMA0_UTCL1_WATERMK        fc000000     00000000
+     then rv1: SDMA0_GB_ADDR_CONFIG / _READ mask 0018773f value 00000002
+     (Raven2: 00003001).
+  3. sdma_v4_0_start (1382-1460), non-SRIOV path:
+     a. If fw_load_type != PSP: load_microcode (1339-1376):
+        sdma_v4_0_enable(false) => gfx_enable(false) (RB_CNTL.RB_ENABLE=0,
+        IB_CNTL.IB_ENABLE=0), F32_CNTL.HALT=1; UCODE_ADDR=0; stream
+        ucode dwords to UCODE_DATA; UCODE_ADDR = fw_version.
+     b. sdma_v4_0_enable(true): F32_CNTL.HALT = 0 (RMW).
+     c. ctx_switch_enable(true) (1005-1050): PHASE0/1/2_QUANTUM =
+        value<<VALUE_SHIFT|unit<<UNIT_SHIFT (amdgpu_sdma_phase_quantum
+        default 32 => value 32 unit 0); SDMA0_CNTL.AUTO_CTXSW_ENABLE=1;
+        SDMA0_UTCL1_TIMEOUT = 0x00800080.
+     d. SDMA0_SEM_WAIT_FAIL_TIMER_CNTL = 0.
+     e. gfx_resume (1080-1161):
+          RB_CNTL = RMW RB_SIZE = order_base_2(8192/4) = 11
+          RB_RPTR = 0, RB_RPTR_HI = 0, RB_WPTR = 0, RB_WPTR_HI = 0
+          RB_RPTR_ADDR_HI/LO = rptr writeback addr (64-bit slot)
+          (RPTR_WRITEBACK_ENABLE=1 kept in local rb_cntl)
+          RB_BASE = gpu_addr>>8, RB_BASE_HI = gpu_addr>>40
+          MINOR_PTR_UPDATE = 1
+          GFX_DOORBELL.ENABLE = 1; GFX_DOORBELL_OFFSET.OFFSET = 0x1E0
+          set_wptr(0): writes 0 to wptr writeback (64-bit) and
+            WDOORBELL64(0x1E0, 0)
+          MINOR_PTR_UPDATE = 0
+          RB_WPTR_POLL_ADDR_LO/HI = wptr writeback addr
+          WPTR_POLL_CNTL.F32_POLL_ENABLE = 0 (bare metal)
+          RB_CNTL |= RB_ENABLE (and RPTR_WRITEBACK_ENABLE) -- written
+          IB_CNTL.IB_ENABLE = 1
+        Semantics: writing RB_RPTR/RB_WPTR while MINOR_PTR_UPDATE=1 resets
+        the engine's pointers (ring starts at 0). The writing of RB_BASE
+        also should reset internal rptr.
+     f. SDMA0_CNTL.UTC_L1_ENABLE = 1; F32_CNTL.HALT = 0 (again).
+     g. rlc_resume => init_pg (1300-1316) since pg_flags has SDMA and IP is
+        4.1.x: POWER_CNTL |= PG_CNTL_ENABLE; CNTL |= CTXEMPTY_INT_ENABLE;
+        POWER_CNTL hold/duration fields from default; update_power_gating
+        (1252-1270) sets CTXEMPTY_INT_ENABLE again. CTXEMPTY (src 243) is not
+        a registered IRQ => if raised, dropped silently.
+     h. amdgpu_ring_test_helper(sdma0) (B.5).
+  late_init: setup_ulv (Arcturus only) / RAS reset (no-op).
+  IB test: from delayed work (B.5).
+hw_fini (1964-1986): ctx_switch_enable(false), enable(false) (halt), APU
+  PowerDownSdma (0xD).
+Idle: is_idle / wait_for_idle read SDMA0_STATUS_REG.IDLE (bit0) (2020-
+  2046). Model: IDLE = 1 when ring drained.
+CG (2225-2300): SDMA0_CLK_CTRL SOFT_OVERRIDE0..7 cleared for MGCG;
+  POWER_CNTL.MEM_POWER_OVERRIDE set for LS. RW storage.
+Trap interrupt enable (2052-2063): SDMA0_CNTL.TRAP_ENABLE (bit0) set via
+  amdgpu_irq_get when fence driver starts.
+
+B.3 Ring pointer semantics (sdma_v4_0.c:653-730)
+------------------------------------------------
+* rptr: driver reads a 64-bit value at rptr writeback and shifts >>2 =>
+  the engine must write the BYTE offset of rptr (64-bit) to
+  RB_RPTR_ADDR_HI:LO after consuming packets (RPTR_WRITEBACK_ENABLE).
+* wptr: driver keeps wptr in dwords; it writes (wptr<<2) BYTES as a
+  64-bit value to the wptr writeback slot, then WDOORBELL64(0x1E0,
+  wptr<<2). Model: on doorbell 0x1E0 (64-bit write) set internal wptr =
+  value (bytes), fetch from rptr to wptr modulo ring size
+  (4 << RB_SIZE bytes = 8 KiB).
+* Fallback (no doorbell): GFX_RB_WPTR / _HI MMIO (bytes).
+* WPTR_POLL is disabled on bare metal; the doorbell is the only kick.
+
+B.4 Packet formats (vega10_sdma_pkt_open.h) and driver usage
+-----------------------------------------------------------
+Header dword: OP[7:0], SUB_OP[15:8], op-specific bits [31:16].
+Opcodes: NOP 0, COPY 1, WRITE 2, INDIRECT 4, FENCE 5, TRAP 6, SEM 7,
+POLL_REGMEM 8, COND_EXE 9, ATOMIC 10, CONST_FILL 11, PTEPDE 12,
+TIMESTAMP 13, SRBM_WRITE 14, PRE_EXE 15, DUMMY_TRAP 16.
+Sub-ops: COPY_LINEAR 0, COPY_TILED 1, LINEAR_SUB_WIND 4, ...;
+WRITE_LINEAR 0, WRITE_TILED 1; PTEPDE_GEN 0, COPY 1, RMW 2;
+TIMESTAMP_SET 0, GET 1, GET_GLOBAL 2; POLL_REG_WRITE_MEM 1, ...
+
+NOP: dw0 = 0x00000000 | COUNT[29:16] (burst NOP: count = number of
+  following padding dwords, only when burst_nop) followed by count dwords
+  of payload (ignored). ring nop value = 0. insert_nop (784-795): first
+  NOP carries COUNT(n-1) if burst_nop, rest are plain 0.
+  Model: NOP with count c skips c following dwords; plain 0 is 1 dw.
+COPY LINEAR (emit_copy_buffer 2560-2577, vm_copy_pte 1586-1601), 7 dw:
+  dw0 OP 1 | SUB_OP 0 | ENCRYPT bit16 | TMZ bit18 | BROADCAST bit27
+  dw1 COUNT[21:0] = byte_count - 1   (copy_max_bytes 0x400000)
+  dw2 DST_SW[17:16] | SRC_SW[25:24] (driver: 0)
+  dw3 src lo  dw4 src hi  dw5 dst lo  dw6 dst hi
+WRITE UNTILED (ring/IB tests, vm_write_pte 1603-1631), 4+N dw:
+  dw0 OP 2 | SUB_OP 0 (| ENCRYPT 16 | TMZ 18)
+  dw1 dst lo (dword aligned)  dw2 dst hi
+  dw3 COUNT[19:0] = ndw - 1 | SW[25:24]
+  dw4.. data (COUNT+1 dwords)
+FENCE (emit_fence 870-901), 4 dw: dw0 OP 5; dw1 addr lo (bits[1:0]=0);
+  dw2 addr hi; dw3 data (32-bit). 64-bit fences emit a second FENCE at
+  addr+4 with upper_32_bits(seq).
+TRAP, 2 dw: dw0 OP 6; dw1 INT_CONTEXT[27:0] = 0.
+  Model: raise IV client 0x08 (SDMA0) src 224 (0xE0) with ring_id 0 (gfx
+  queue) when SDMA0_CNTL.TRAP_ENABLE=1. Handler (2071-2105): ring_id 0 =>
+  amdgpu_fence_process(sdma0). (ring_id 3 = page queue on non-4.2.0.)
+  Fence emission always ends with TRAP (no INT flag check).
+POLL_REGMEM (wait_reg_mem 822-844), 6 dw:
+  dw0 OP 8 | HDP_FLUSH bit26 | FUNC[30:28] (3 = equal) | MEM_POLL bit31
+  dw1 mem: addr lo / reg: reg_index<<2 (byte address)
+  dw2 mem: addr hi / reg: second reg<<2 (used by HDP flush req)
+  dw3 reference  dw4 mask
+  dw5 INTERVAL[15:0] | RETRY_COUNT[27:16] (driver 0xfff)
+  Uses: pipeline_sync (1689-1700): mem poll on own fence addr, ref =
+  sync_seq, mask 0xffffffff, interval 4. reg_wait (1719-1723): reg poll
+  interval 10. HDP flush (852-866; skipped on APU): HDP_FLUSH=1 with
+  done/req registers.
+  Model: wait until (*addr & mask) == ref (func 3) before continuing.
+  [UNCERTAIN: retry exhaustion semantics; raising POLL_TIMEOUT (246)
+   prints via dev_dbg only.]
+SRBM_WRITE (emit_wreg 1710-1717), 3 dw:
+  dw0 OP 14 | BYTE_EN[31:28] = 0xF
+  dw1 ADDR[17:0] = register dword index (abs)
+  dw2 data
+  Model: register write into GPU register space (used for VM flush,
+  IH_VMID_0_LUT_MM pasid mapping).
+CONSTANT_FILL (emit_fill_buffer 2589-2598), 5 dw:
+  dw0 OP 11 | SW[17:16] | FILLSIZE[31:30] (driver 0 = 1 byte? see note)
+  dw1 dst lo  dw2 dst hi  dw3 src_data  dw4 COUNT[21:0] = bytes - 1
+  [UNCERTAIN: FILLSIZE 0 with byte count: driver uses only dword-multiple
+   fills of a 32-bit pattern; model should fill byte_count bytes with the
+   repeating 32-bit pattern.]
+PTEPDE (GEN) (vm_set_pte_pde 1648-1666), 10 dw:
+  dw0 OP 12 | SUB_OP 0
+  dw1 pe lo  dw2 pe hi  dw3 flags lo (mask)  dw4 flags hi
+  dw5 addr lo (value)  dw6 addr hi  dw7 incr  dw8 0  dw9 COUNT = n-1
+  Semantics: for i in 0..count: *(u64*)(pe + 8i) = (addr + i*incr) | flags.
+INDIRECT (emit_ib 806-820), 6 dw, preceded by NOPs so the packet ends on
+  an 8-dw boundary (insert_nop((2 - wptr) & 7)):
+  dw0 OP 4 | VMID[19:16]
+  dw1 ib addr lo (32-byte aligned)  dw2 hi  dw3 IB_SIZE[19:0] (dwords)
+  dw4 CSA lo 0  dw5 CSA hi 0
+  IBs are padded to a multiple of 8 dwords (pad_ib 1668-1686).
+TIMESTAMP: GET (sub 1) dw0, dw1 addr lo [31:3], dw2 addr hi: write 64-bit
+  timestamp. Not emitted by amdgpu kernel paths (userspace may).
+SEM/ATOMIC/COND_EXE/PRE_EXE: not emitted by the kernel driver.
+Ring funcs (2413-2443): align_mask 0xff (commit pads to 256 dw with NOP
+  0 / burst NOP), emit_frame_size, emit_ib_size 13, emit_reg_write_reg_wait
+  = generic helper (SRBM_WRITE + POLL_REGMEM).
+
+B.5 Ring test and IB test (sdma_v4_0.c:1463-1585)
+-------------------------------------------------
+Ring test: wb = 0xCAFEDEAD; ring:
+  0x00000002 (WRITE LINEAR), addr lo, addr hi, 0x00000000 (COUNT 0),
+  0xDEADBEEF; commit (NOP padding, doorbell 0x1E0). Poll wb == 0xDEADBEEF
+  for 100 ms. No interrupt needed.
+IB test: IB = WRITE LINEAR (5 dw) + 3 NOPs (0x00000000) = 8 dw; wb =
+  0xCAFEDEAD; amdgpu_ib_schedule(job=NULL) => ring: NOP padding to 8-dw
+  boundary, INDIRECT, FENCE (seq), TRAP, padding. Waits for fence (needs
+  TRAP IV) up to 1 s; then wb must be 0xDEADBEEF.
+VM flush on SDMA (MMHUB0 ring): emit_vm_flush = amdgpu_gmc_emit_flush_gpu_tlb
+  using SRBM_WRITE / POLL_REGMEM on MMHUB invalidation regs (A.14) incl.
+  semaphore on Raven1/Raven2.
+
+
+#############################################################################
+ SECTION C -- VCN 1.0.0 + JPEG 1.0 (one instance)
+#############################################################################
+
+C.0 Presence / harvest
+----------------------
+* UVD_HWIP version 1.0.0 is hard-coded for Raven (amdgpu_discovery.c:
+  2741-2786); the IP block vcn_v1_0 is always added
+  (amdgpu_discovery.c:2502-2507). JPEG 1.0 is part of the VCN block (no
+  separate jpeg ip block on 1.0; jpeg_v1_0_* called from vcn_v1_0).
+* Harvesting: for CHIP_RAVEN amdgpu_discovery_harvest_ip() is NOT called
+  (only the default/discovery path calls it, amdgpu_discovery.c:2893,2926),
+  so adev->harvest_ip_mask / vcn.harvest_config stay 0. No fuse register is
+  read. amdgpu_device_ip_block_add skips VCN only if harvest_ip_mask has
+  VCN (amdgpu_ip.c:221-251). => VCN cannot be legitimately "fused off" on
+  Raven from the driver's point of view. Ways the block disappears:
+  (a) amdgpu.ip_block_mask module parameter (prints dev_warn "disabled ip
+      block", amdgpu_device.c:2737-2740);
+  (b) missing raven_vcn.bin: early_init -> amdgpu_ucode_request(REQUIRED)
+      -> request_firmware fails -ENOENT -> block marked invalid
+      (amdgpu_device.c:2743-2744) but the firmware loader prints a
+      "Direct firmware load ... failed" warning.
+  => The model must implement VCN to get a clean log.
+* Firmware: raven_vcn.bin / picasso_vcn.bin / raven2_vcn.bin
+  (amdgpu_ucode.c:1349-1352). With PSP load the VCN ucode lives in the PSP
+  TMR (ucode[AMDGPU_UCODE_ID_VCN].tmr_mc_addr).
+
+C.1 early_init / sw_init (vcn_v1_0.c:104-220; amdgpu_vcn.c:99-260)
+-------------------------------------------------------------------
+* num_enc_rings = 2; set_pg_state = vcn_v1_0_set_pg_state; jpeg early
+  init (num_jpeg_inst 1, rings 1).
+* IRQ sources (client VCN/UVD 0x10, irqsrcs_vcn_1_0.h):
+     124 (0x7C) UVD_SYSTEM_MESSAGE_INTERRUPT -> vcn_dec fence
+     119 (0x77) ENC_GENERAL_PURPOSE         -> vcn_enc0 fence
+     120 (0x78) ENC_LOW_LATENCY             -> vcn_enc1 fence
+     126 (0x7E) JPEG trap                   -> jpeg_dec fence
+  (handlers vcn_v1_0.c:1804-1827, jpeg_v1_0.c:439-463; set_interrupt_state
+   is a no-op => there is NO per-source enable register; the model raises
+   these whenever the trap command executes). Unknown src => DRM_ERROR
+   "Unhandled interrupt" -- do not raise other VCN src ids.
+* VCPU BO (VRAM|GTT): [fw image if direct load] + stack 128 KiB +
+  context 512 KiB + fw_shared (page aligned) (amdgpu_vcn.c:205-243).
+  amdgpu_vcn_resume copies fw (direct load) and zeroes the rest.
+* Rings (no doorbells, MMIO wptr): vcn_dec (512 dw, 4 KiB), vcn_enc0,
+  vcn_enc1 (4 KiB each), jpeg_dec (4 KiB + 256 B). vm_hub MMHUB0.
+* internal/external register indices: scratch9 = UVD_SCRATCH9, data0 =
+  UVD_GPCOM_VCPU_DATA0, data1 = DATA1, cmd = UVD_GPCOM_VCPU_CMD, nop =
+  UVD_NO_OP; jpeg_pitch = UVD_JPEG_PITCH.
+
+C.2 hw_init is only ring tests (vcn_v1_0.c:247-275)
+----------------------------------------------------
+hw_init calls amdgpu_ring_test_helper on vcn_dec, vcn_enc0, vcn_enc1,
+jpeg_dec. The block is started lazily from ring begin_use:
+  amdgpu_ring_alloc -> vcn_v1_0_ring_begin_use (1909-1921) ->
+  vcn_v1_0_set_pg_for_begin_use (1923-1960): if idle work was not pending:
+    amdgpu_gfx_off_ctrl(false);
+    dpm_enabled (true on Raven) => amdgpu_dpm_enable_vcn(true)
+      -> amdgpu_dpm_set_powergating_by_smu(VCN, gate=false)
+         (pm/amdgpu_dpm.c:615-623, 73-123)
+      -> smu10_powergate_vcn(false) (smu10_hwmgr.c:1413-1431):
+           SMU msg PowerUpVcn (0xC) with param 0, then
+           amdgpu_device_ip_set_powergating_state(VCN, UNGATE)
+      -> vcn_v1_0_set_pg_state(UNGATE) (1842-1866) -> vcn_v1_0_start ->
+         start_spg_mode (no DPG on Raven).
+  ring end_use schedules idle work (1 s, VCN_IDLE_TIMEOUT); when all VCN/
+  JPEG fences are idle: gfx_off_ctrl(true) and amdgpu_dpm_enable_vcn(false)
+  -> set_pg_state(GATE) -> stop_spg_mode, then SMU PowerDownVcn (0xB).
+  => The model will see repeated start/stop cycles (every ~1 s idle).
+  The dpm path de-duplicates by pwr_state (amdgpu_dpm.c:84-90).
+
+C.3 Registers (UVD seg0 0x7800, seg1 0x7E00; all below BASE_IDX 1)
+-------------------------------------------------------------------
+ name                              off    abs     semantics
+ UVD_PGFSM_CONFIG                  0x0C0  0x7EC0  W: per-tile power request
+                                                  (2 bits each: UVDM[1:0],
+                                                  UVDU[3:2], UVDF[5:4],
+                                                  UVDC[7:6], UVDB[9:8],
+                                                  UVDIL[11:10], UVDIR[13:12],
+                                                  UVDTD[15:14], UVDTE[17:16],
+                                                  UVDE[19:18], UVDW[21:20];
+                                                  1 = power on, 2 = power off)
+ UVD_PGFSM_STATUS                  0x0C1  0x7EC1  RO poll: same layout,
+                                                  reflects CONFIG (0 = on,
+                                                  2 = off) -- see C.4
+ UVD_POWER_STATUS                  0x0C4  0x7EC4  UVD_POWER_STATUS[1:0]
+                                                  (1 = TILES_OFF),
+                                                  UVD_PG_MODE 2,
+                                                  UVD_CG_MODE[5:4], UVD_PG_EN 8,
+                                                  RBC_SNOOP_DIS 9,
+                                                  JRBC_SNOOP_DIS 10,
+                                                  SW_RB_SNOOP_DIS 11
+ UVD_SCRATCH2                      0x0D6  0x7ED6  RW
+ UVD_SCRATCH9                      0x0DD  0x7EDD  RW (dec ring test target)
+ UVD_JPEG_ADDR_CONFIG              0x21F  0x801F  RW
+ UVD_JPEG_PITCH                    0x222  0x8022  RW (jpeg ring/IB test)
+ UVD_JPEG_GPCOM_CMD                0x22C  0x802C  JPEG fence command
+ UVD_JPEG_GPCOM_DATA0/1            0x22D/0x22E
+ UVD_JPEG_UV_ADDR_CONFIG           0x238  0x8038
+ UVD_GPCOM_VCPU_CMD                0x3C3  0x81C3  W1: VCPU mailbox command
+ UVD_GPCOM_VCPU_DATA0              0x3C4  0x81C4
+ UVD_GPCOM_VCPU_DATA1              0x3C5  0x81C5
+ UVD_UDEC_ADDR_CONFIG              0x3D3  0x81D3  (+DB/DBW/DBW_UV, MIF_* :
+                                                  all written with
+                                                  gb_addr_config; RW storage)
+ UVD_SUVD_CGC_GATE / _CTRL         0x3E4/0x3E6  0x81E4/0x81E6
+ UVD_LMI_VCPU_CACHE1_64BIT_BAR_LOW/HIGH 0x3EC/0x3ED 0x81EC/0x81ED
+ UVD_LMI_VCPU_CACHE2_64BIT_BAR_LOW/HIGH 0x3F0/0x3F1 0x81F0/0x81F1
+ UVD_NO_OP                         0x3FF  0x81FF  W: ignored (nop target)
+ UVD_GP_SCRATCH8                   0x40A  0x820A  reg-wait mask
+ UVD_RB_BASE_LO2/HI2/SIZE2         0x421/0x422/0x423  0x8221-0x8223 enc1
+ UVD_RB_RPTR2 / WPTR2              0x424/0x425  0x8224/0x8225  enc1 (dwords)
+ UVD_RB_BASE_LO/HI/SIZE            0x426/0x427/0x428  0x8226-0x8228 enc0
+ UVD_RB_RPTR / WPTR                0x429/0x42A  0x8229/0x822A  enc0 (dwords)
+ UVD_JRBC_RB_RPTR                  0x457  0x8257  JPEG rptr (dwords)
+ UVD_LMI_JPEG_VMID                 0x45D  0x825D
+ UVD_LMI_VCPU_CACHE_64BIT_BAR_HIGH/LOW 0x45E/0x45F 0x825E/0x825F
+ UVD_LMI_RBC_IB_64BIT_BAR_HIGH/LOW 0x466/0x467  0x8266/0x8267
+ UVD_LMI_RBC_RB_64BIT_BAR_HIGH/LOW 0x468/0x469  0x8268/0x8269
+ UVD_LMI_JRBC_RB_64BIT_BAR_LOW/HIGH 0x503/0x504 0x8303/0x8304
+ UVD_LMI_JRBC_IB_64BIT_BAR_LOW/HIGH 0x505/0x506 0x8305/0x8306
+ UVD_LMI_JRBC_IB_VMID              0x507  0x8307
+ UVD_LMI_JRBC_RB_VMID              0x508  0x8308
+ UVD_JRBC_RB_WPTR                  0x509  0x8309  (dwords)
+ UVD_JRBC_RB_CNTL                  0x50A  0x830A  RB_NO_FETCH 0,
+                                                  RB_RPTR_WR_EN 1,
+                                                  RB_PRE_WRITE_TIMER[18:4]
+ UVD_JRBC_IB_SIZE                  0x50B  0x830B
+ UVD_LMI_JRBC_RB_MEM_WR_64BIT_BAR_LOW/HIGH 0x50E/0x50F 0x830E/0x830F
+ UVD_LMI_JRBC_RB_MEM_RD_64BIT_BAR_LOW/HIGH 0x510/0x511 0x8310/0x8311
+ UVD_JRBC_RB_REF_DATA              0x512  0x8312
+ UVD_JRBC_RB_COND_RD_TIMER         0x513  0x8313
+ UVD_JRBC_EXTERNAL_REG_BASE        0x517  0x8317
+ UVD_JRBC_STATUS                   0x51A  0x831A  RB_JOB_DONE 0, IB_JOB_DONE 1,
+                                                  ... RB_TRAP_STATUS 10,
+                                                  IB_TRAP_STATUS 12
+ JPEG_CGC_GATE                     0x526  0x8326
+ UVD_CGC_GATE                      0x52A  0x832A
+ UVD_CGC_CTRL                      0x52C  0x832C
+ UVD_LMI_CTRL2                     0x53D  0x833D  STALL_ARB_UMC bit8
+ UVD_MASTINT_EN                    0x540  0x8340  VCPU_EN bit1, SYS_EN bit2
+ UVD_SYS_INT_EN                    0x541  0x8341  UVD_JRBC_EN bit4
+ JPEG_CGC_CTRL                     0x565  0x8365
+ UVD_LMI_CTRL                      0x566  0x8366
+ UVD_LMI_STATUS                    0x567  0x8367  RO: READ_CLEAN 0,
+                                                  WRITE_CLEAN 1,
+                                                  WRITE_CLEAN_RAW 2,
+                                                  VCPU_LMI_WRITE_CLEAN 3,
+                                                  UMC_WRITE_CLEAN_RAW 6,
+                                                  UMC_READ_CLEAN_RAW 9
+ UVD_LMI_SWAP_CNTL                 0x56D  0x836D
+ UVD_MPC_CNTL                      0x577  0x8377
+ UVD_MPC_SET_MUXA0/MUXB0/MUX       0x579/0x57B/0x57D  0x8379/0x837B/0x837D
+ UVD_VCPU_CACHE_OFFSET0/SIZE0      0x582/0x583  0x8382/0x8383
+ UVD_VCPU_CACHE_OFFSET1/SIZE1      0x584/0x585  0x8384/0x8385
+ UVD_VCPU_CACHE_OFFSET2/SIZE2      0x586/0x587  0x8386/0x8387
+ UVD_VCPU_CNTL                     0x598  0x8398  CLK_EN bit9
+ UVD_SOFT_RESET                    0x5A0  0x83A0  RBC 0, LMI 2, VCPU 3,
+                                                  LMI_UMC 13, ...
+ UVD_LMI_RBC_IB_VMID               0x5A1  0x83A1
+ UVD_RBC_IB_SIZE                   0x5A2  0x83A2
+ UVD_RBC_RB_RPTR                   0x5A4  0x83A4  dec rptr (dwords)
+ UVD_RBC_RB_WPTR                   0x5A5  0x83A5  dec wptr (dwords)
+ UVD_RBC_RB_WPTR_CNTL              0x5A6  0x83A6
+ UVD_RBC_RB_CNTL                   0x5A9  0x83A9  RB_BUFSZ[4:0],
+                                                  RB_BLKSZ[12:8],
+                                                  RB_NO_FETCH 16,
+                                                  RB_WPTR_POLL_EN 20,
+                                                  RB_NO_UPDATE 24,
+                                                  RB_RPTR_WR_EN 28
+ UVD_RBC_RB_RPTR_ADDR              0x5AA  0x83AA
+ UVD_RBC_XX_IB_REG_CHECK_1_0       0x5AB  0x83AB  (defined in vcn_v1_0.c:43)
+ UVD_REG_XX_MASK_1_0               0x5AC  0x83AC  (vcn_v1_0.c:45)
+ UVD_STATUS                        0x5AF  0x83AF  see C.4 (VCPU_REPORT[7:1];
+                                                  driver constants: IDLE =
+                                                  0x2, UVD_BUSY = 0x4,
+                                                  RBC_BUSY = 0x1;
+                                                  amdgpu_vcn.h:256-266)
+ UVD_CONTEXT_ID                    0x5BD  0x83BD  dec fence seq
+MMHUB reg touched by JPEG start/end: PCTL_MMHUB_DEEPSLEEP abs 0x1A381
+  (byte 0x68E04) via EXTERNAL_REG_BASE (C.8).
+
+C.4 start_spg_mode (vcn_v1_0.c:840-1018) -- what the model must do
+-------------------------------------------------------------------
+ 1. vcn_1_0_disable_static_power_gating (745-789), pg_flags has VCN:
+      UVD_PGFSM_CONFIG = UVDM=1, UVDU=1, others(F,C,B,IL,IR,TD,TE,E,W)=2
+        = 0x2AAAA5 [computed: 1|1<<2|2<<4|...|2<<20]
+      SOC15_WAIT_ON_RREG(UVD_PGFSM_STATUS, 0x2AAAA0 (UVDM_UVDU_PWR_ON),
+        mask 0xFFFFFF)  => model: PGFSM_STATUS reads 0x2AAAA0 after this
+        write (UVDM/UVDU status 0 = on, others 2 = off).
+        Generic rule: status field = 0 if config field == 1 (on),
+        2 if config == 2 (off).
+      UVD_POWER_STATUS = (old & ~0x103) | 0x2 | UVD_PG_EN(0x100)
+        [UVD_PGFSM_CONFIG__UVDM_UVDU_PWR_ON = 2 is ORed into POWER_STATUS
+         -- odd but faithful; RW storage].
+ 2. UVD_STATUS |= UVD_BUSY (0x4).
+ 3. disable_clock_gating (496-621): RMW JPEG_CGC_CTRL/GATE, UVD_CGC_CTRL/
+    GATE, UVD_SUVD_CGC_GATE/CTRL. RW storage.
+ 4. UVD_MASTINT_EN.VCPU_EN = 0.
+ 5. UVD_LMI_CTRL |= WRITE_CLEAN_TIMER_EN|MASK_MC_URGENT|DATA_COHERENCY_EN|
+    VCPU_DATA_COHERENCY_EN; UVD_LMI_SWAP_CNTL = 0; UVD_MPC_CNTL
+    REPLACEMENT_MODE=2; UVD_MPC_SET_MUXA0/MUXB0/MUX constants.
+ 6. mc_resume_spg (348-414):
+      PSP: LMI_VCPU_CACHE_64BIT_BAR_LOW/HIGH = TMR addr of VCN ucode,
+           VCPU_CACHE_OFFSET0 = 0, offset = 0
+      direct: BAR = vcpu_bo gpu_addr, OFFSET0 = 256>>3, offset = size
+      VCPU_CACHE_SIZE0 = PAGE_ALIGN(fw size + 4)
+      CACHE1 BAR = bo + offset, OFFSET1 0, SIZE1 = 128 KiB (stack)
+      CACHE2 BAR = bo + offset + 128K, OFFSET2 0, SIZE2 = 512 KiB (context)
+      12 x *_ADDR_CONFIG = gb_addr_config.
+ 7. UVD_REG_XX_MASK_1_0 = 0x10; UVD_RBC_XX_IB_REG_CHECK_1_0 |= 0x3.
+ 8. UVD_VCPU_CNTL = CLK_EN (0x200).
+ 9. UVD_SOFT_RESET.VCPU_SOFT_RESET = 0 (boot VCPU); UVD_LMI_CTRL2.
+    STALL_ARB_UMC = 0; UVD_SOFT_RESET LMI_SOFT_RESET = LMI_UMC_SOFT_RESET = 0.
+10. Poll UVD_STATUS & UVD_STATUS__IDLE (bit1, value 0x2) up to 100 x 10 ms,
+    up to 10 tries with VCPU soft-reset toggling; failure prints
+    DRM_ERROR "VCN decode not responding, trying to reset the VCPU!!!" /
+    "giving up!!!".
+    => Model: when VCPU is out of reset and VCPU_CNTL.CLK_EN=1, UVD_STATUS
+       must report bit1 (IDLE) set promptly (firmware booted).
+       UVD_STATUS is also written by the driver (step 2, 12, stop): keep
+       driver-written bits, but force bit1 when the VCPU runs.
+11. UVD_MASTINT_EN.VCPU_EN = 1; UVD_SYS_INT_EN.UVD_JRBC_EN = 1.
+12. UVD_STATUS &= ~UVD_BUSY.
+13. Decode ring (RBC):
+      UVD_RBC_RB_CNTL = RB_BUFSZ(order_base_2(4096)=12) | RB_BLKSZ(1)<<8 |
+        RB_NO_FETCH | RB_NO_UPDATE | RB_RPTR_WR_EN  (= 0x1101010C)
+      UVD_RBC_RB_WPTR_CNTL = 0
+      UVD_RBC_RB_RPTR_ADDR = upper_32_bits(ring gpu_addr) >> 2 (as written;
+        no rptr writeback used)
+      UVD_LMI_RBC_RB_64BIT_BAR_LOW/HIGH = ring gpu_addr
+      UVD_RBC_RB_RPTR = 0; UVD_SCRATCH2 = 0
+      wptr = read UVD_RBC_RB_RPTR (must read 0); UVD_RBC_RB_WPTR = wptr
+      UVD_RBC_RB_CNTL.RB_NO_FETCH = 0  => start fetching.
+      [UNCERTAIN: RB_BUFSZ unit -- driver passes log2(bytes)=12; the model
+       should take ring size = 4096 bytes = 1024 dwords for wrap; rptr/wptr
+       registers are in dwords (driver writes ring->wptr dword index).]
+14. Encode rings: UVD_RB_RPTR/WPTR = ring->wptr (0), UVD_RB_BASE_LO =
+    gpu_addr lo, BASE_HI, UVD_RB_SIZE = 1024 (dwords); same for *2.
+15. jpeg_v1_0_start(adev, 0) (jpeg_v1_0.c:531-552):
+      UVD_LMI_JRBC_RB_VMID = 0
+      UVD_JRBC_RB_CNTL = RB_NO_FETCH | RB_RPTR_WR_EN (0x3)
+      UVD_LMI_JRBC_RB_64BIT_BAR_LOW/HIGH = ring gpu_addr
+      UVD_JRBC_RB_RPTR = 0; UVD_JRBC_RB_WPTR = 0
+      UVD_JRBC_RB_CNTL = RB_RPTR_WR_EN (0x2)   (fetch enabled)
+      wptr = read UVD_JRBC_RB_WPTR; write the "patch" command sequence
+      into ring memory at dword (wptr + 512*2) = 1024 (= right after the
+      4 KiB ring, inside the extra 256 B) -- see C.8.
+16. Read back UVD_STATUS.
+stop_spg_mode (1185-1236) for idle gating:
+  poll UVD_STATUS & 0x7 == 0x2 (IDLE, not busy); poll UVD_LMI_STATUS &
+  0x0F == 0x0F (READ_CLEAN|WRITE_CLEAN|WRITE_CLEAN_RAW|VCPU_LMI_WRITE_
+  CLEAN); LMI_CTRL2.STALL_ARB_UMC=1; poll LMI_STATUS & 0x240 == 0x240
+  (UMC_READ/WRITE_CLEAN_RAW); VCPU_CNTL.CLK_EN = 0; SOFT_RESET |=
+  LMI_UMC, LMI, VCPU; UVD_STATUS = 0; enable_clock_gating;
+  enable_static_power_gating (791-838): POWER_STATUS[1:0] = 1 (TILES_OFF);
+  PGFSM_CONFIG = all fields 2 (0x2AAAAA); poll PGFSM_STATUS == 0x2AAAAA
+  (all off) mask 0xFFFFFFFF.
+  => Model: UVD_LMI_STATUS reads 0x24F when idle; UVD_STATUS low bits read
+  0x2 while the VCPU idles; PGFSM_STATUS tracks CONFIG as above. Any
+  failure prints the "Register ... failed to reach value" warning.
+hw_fini (277-298) gates if UVD_STATUS != 0 and not already gated.
+wait_for_idle / is_idle: UVD_STATUS == 0x2 exactly (1418-1434).
+
+C.5 Decode ring (vcn_v1_0.c:1462-1666, ring funcs 2115-2147)
+------------------------------------------------------------
+Ring format: pairs of PACKET0(reg_abs, 0) header + 1 value dword; the
+register index is the absolute dword index (e.g. 0x81C3) masked to 16 bits.
+align_mask 0xf (commit pads to 16 dwords) with insert_nop: pairs
+PACKET0(UVD_NO_OP 0x81FF), 0. funcs->nop is 0 (not set) => IB padding by
+generic pad_ib would be 0x00000000 dwords = PACKET0(reg 0) [UNCERTAIN:
+treat PACKET0 to reg 0 as a no-op]. get_rptr = UVD_RBC_RB_RPTR, get_wptr /
+set_wptr = UVD_RBC_RB_WPTR (MMIO write = kick).
+Model: RBC fetches dwords from (BAR + rptr*4) to wptr; for each PACKET0
+header take the next dword and "write" it to the named register through
+the VCPU path; GPCOM_VCPU_CMD writes trigger VCPU commands (below);
+advance UVD_RBC_RB_RPTR (dwords, wrap at 1024).
+VCPU command encoding: value written to UVD_GPCOM_VCPU_CMD is (cmd << 1)
+(amdgpu_vcn.h:41-47):
+  FENCE 0x0, TRAP 0x1, WRITE_REG 0x4, REG_READ_COND_WAIT 0x6,
+  PACKET_START 0xA, PACKET_END 0xB; (cmd 0 with DATA0/1 = msg addr = the
+  "decode message" command used by IB tests).
+Emitted sequences:
+ insert_start (1508): DATA0 <- 0; CMD <- 0xA<<1 = 0x14.
+ insert_end (1527):   CMD <- 0xB<<1 = 0x16.
+ emit_ib (1587): UVD_LMI_RBC_IB_VMID <- vmid; UVD_LMI_RBC_IB_64BIT_BAR_LOW
+   <- addr lo; _HIGH <- addr hi; UVD_RBC_IB_SIZE <- length_dw.
+   Writing IB_SIZE executes the IB (same PACKET0 format) at that address.
+ emit_fence (1546-1585): UVD_CONTEXT_ID <- seq; DATA0 <- addr lo;
+   DATA1 <- addr hi & 0xff; CMD <- 0 (FENCE): write CONTEXT_ID (32-bit seq)
+   to addr. Then DATA0 <- 0; DATA1 <- 0; CMD <- 1<<1 = 2 (TRAP): raise IV
+   client 0x10 src 124.
+ emit_wreg (1645): DATA0 <- reg<<2 (byte addr); DATA1 <- val;
+   CMD <- 4<<1 = 8 (WRITE_REG).
+ emit_reg_wait (1610): DATA0 <- reg<<2; DATA1 <- val; GP_SCRATCH8 <- mask;
+   CMD <- 6<<1 = 0xC (wait until (reg & mask) == val).
+ emit_vm_flush (1630): gmc emit_flush_gpu_tlb (wreg/reg_wait on MMHUB
+   regs) + reg_wait on CTX PTB LO32.
+Ring test (amdgpu_vcn.c:556-585): CPU WREG32(UVD_SCRATCH9 abs 0x7EDD) =
+  0xCAFEDEAD; ring: PACKET0(0x7EDD,0) = 0x00007EDD, 0xDEADBEEF; commit
+  (pad with NO_OP pairs to 16 dw); poll SCRATCH9 == 0xDEADBEEF (100 ms).
+  Note: the ring test path goes through begin_use => the block is started
+  (C.2/C.4) immediately before.
+IB test (amdgpu_vcn.c:618-759): two messages (create, destroy) each sent
+  as a direct job; IB (16 dw):
+     PACKET0(DATA0 0x81C4), msg_addr lo, PACKET0(DATA1 0x81C5), msg_addr hi,
+     PACKET0(CMD 0x81C3), 0, then 5 x {PACKET0(NO_OP 0x81FF), 0}
+  create msg (page-aligned in a 2-page IB BO): dw0 0x28, dw1 0x38, dw2 1,
+  dw3 0, dw4 handle(1), dw5 0, dw6 1, dw7 0x28, dw8 0x10, dw9 0,
+  dw10 7, dw11 0, dw12 0x780, dw13 0x440, rest 0.
+  destroy msg: dw0 0x28, dw1 0x18, dw2 0, dw3 2, dw4 handle, rest 0.
+  Ring stream per job: insert_start, [pasid mapping wreg (C.0 note) +
+  extra fence], emit_ib, fence (CONTEXT_ID/FENCE/TRAP), insert_end, pad.
+  Only the destroy job's fence is waited (1 s). Model: execute CMD 0
+  (decode message) by accepting it (no output required), process fences/
+  traps. [UNCERTAIN: real firmware validates messages; driver checks
+  nothing but the fence.]
+
+C.6 Encode rings (vcn_v1_0.c:1668-1794, ring funcs 2149-2178)
+--------------------------------------------------------------
+Raw command stream (no PACKET0), dword commands (amdgpu_vcn.h:60-66):
+  NO_OP 0, END 1, IB 2, FENCE 3, TRAP 4, REG_WRITE 0xB, REG_WAIT 0xC.
+  nop = 0; align_mask 0x3f (commit pads to 64 dw with 0).
+  enc0: UVD_RB_BASE_LO/HI, SIZE, RPTR (0x8229), WPTR (0x822A);
+  enc1: *2 registers. Pointers in dwords; set_wptr = MMIO write = kick.
+  FENCE: 3, addr lo, addr hi, seq  -> write 32-bit seq.
+  TRAP: 4 -> IV client 0x10 src 119 (enc0) / 120 (enc1).
+  IB: 2, vmid, addr lo, addr hi, length_dw.
+  REG_WAIT: 0xC, reg<<2, mask, val.  REG_WRITE: 0xB, reg<<2, val.
+  END: 1 (insert_end).
+Ring test (amdgpu_vcn.c:892-920): read rptr; ring: 0x00000001 (END) + 63
+  NOP zeros; commit; poll until UVD_RB_RPTR(2) != old rptr (100 ms).
+  Model: consume the ring and advance RB_RPTR to WPTR.
+IB test (amdgpu_vcn.c:923-1090): create + destroy session IBs (16 dw):
+  0x18, 1 (session info), handle, msg_addr hi, msg_addr lo, 0,
+  0x14, 2 (task info), 0x1C, 0, 0,
+  0x08, 0x08000001 (op initialize) / 0x08000002 (op close session),
+  zeros. Accept; fence + TRAP. Waits only on the destroy fence (1 s).
+
+C.7 JPEG decode ring (jpeg_v1_0.c, ring funcs 554-587)
+-------------------------------------------------------
+PACKETJ(reg, r, cond, type) = reg[17:0] | r[23:18] | cond[27:24] |
+type[31:28] (soc15d.h:74-77). Types used: TYPE0 (write next dword to reg),
+TYPE2 (memory read using MEM_RD BAR; cond check), TYPE3 (conditional
+register read: wait until (reg & mask) == REF_DATA, mask in next dword,
+timeout in COND_RD_TIMER), TYPE4 (conditional on GPCOM_CMD), TYPE6 (NOP,
+next dword ignored), TYPE7 (trap). ring nop = PACKET0(0x81ff,0) = 0x81FF;
+insert_nop emits pairs PACKETJ(0,0,0,TYPE6)=0x60000000, 0.
+External register access: write UVD_JRBC_EXTERNAL_REG_BASE (0x8317) with a
+BYTE address, then PACKETJ(0,...,TYPE0) writes the following dword to that
+register (or, for byte offsets 0x1f800-0x21fff and 0x1e000-0x1e1ff i.e.
+UVD's own range, the driver uses PACKETJ(reg_offset>>2) directly).
+Register-index argument of PACKETJ is the absolute dword index.
+Sequences:
+ insert_start (182): EXT_REG_BASE <- 0x68E04 (MMHUB PCTL_MMHUB_DEEPSLEEP);
+   PACKETJ(0,TYPE0) <- 0x80010000.
+ insert_end (201): EXT_REG_BASE <- 0x68E04; PACKETJ(0) <- 0x00010000.
+ emit_fence (223-295): GPCOM_DATA0 <- seq; GPCOM_DATA1 <- seq;
+   LMI_JRBC_RB_MEM_WR_64BIT_BAR_LOW/HIGH <- addr; GPCOM_CMD <- 0x8
+   (=> write DATA0 (seq) to MEM_WR BAR address); PACKETJ(GPCOM_CMD, cond0,
+   TYPE4), 0; COND_RD_TIMER <- 0x01400200; REF_DATA <- seq;
+   LMI_JRBC_RB_MEM_RD_64BIT_BAR_LOW/HIGH <- addr; PACKETJ(0, cond3,
+   TYPE2), 0xffffffff (wait until mem == ref); EXT_REG_BASE <- 0x3fbc;
+   PACKETJ(0) <- 0x1 [UNCERTAIN: target of byte 0x3fbc (dword 0xFEF) not
+   identified in vega10 headers; model may ignore]; PACKETJ(0,TYPE7), 0
+   => trap: IV client 0x10 src 126.
+ emit_ib (297-351): LMI_JRBC_IB_VMID <- 0 (parse_cs set) ; LMI_JPEG_VMID
+   <- vmid|vmid<<4; LMI_JRBC_IB_64BIT_BAR_LOW/HIGH <- ib addr;
+   JRBC_IB_SIZE <- length (execute IB of PACKETJ); MEM_RD_BAR <- ring
+   gpu_addr; PACKETJ(0,cond0,TYPE2), 0; COND_RD_TIMER <- 0x01400200;
+   REF_DATA <- 0x2; PACKETJ(JRBC_STATUS, cond3, TYPE3), 0x2 (wait
+   JRBC_STATUS & 2 == 2, i.e. IB_JOB_DONE).
+   => Model: set UVD_JRBC_STATUS.IB_JOB_DONE (bit1) after an IB completes.
+ emit_wreg / emit_reg_wait: via EXTERNAL_REG_BASE (+TYPE0 / TYPE3).
+ Patch sequence at ring end (57-137, written by jpeg_v1_0_start at dword
+   1024): reprogram MEM_RD BAR, 3x TYPE2 reads, JRBC_RB_CNTL <- 0x13,
+   REF_DATA <- 1, TYPE3 wait on JRBC_RB_CNTL&1==1, 13x TYPE6 NOP,
+   JRBC_RB_RPTR <- 0, JRBC_RB_CNTL <- 0x12. Purpose: the JRBC has no ring
+   size register; it runs linearly, and when it reaches dword 1024 these
+   commands reset RPTR to 0 (wrap). Model options: (a) treat the JRBC as
+   linear and interpret the patch commands (RB_RPTR write resets fetch to
+   base), or (b) wrap at 1024 dwords. Ring/IB tests never wrap.
+Ring test (amdgpu_jpeg.c:152-186): CPU WREG32 UVD_JPEG_PITCH (0x8022) =
+  0xCAFEDEAD (+readback); ring: PACKET0(0x8022,0) = 0x00008022 (identical
+  to PACKETJ TYPE0), 0xABADCAFE; commit (pad TYPE6 pairs to 16 dw); poll
+  JPEG_PITCH == 0xABADCAFE (100 ms).
+IB test (amdgpu_jpeg.c:188-268): IB 16 dw: PACKETJ(0x8022,TYPE0),
+  0xDEADBEEF, 7 x {0x60000000, 0}; direct job; wait fence (TRAP src 126,
+  1 s); then poll JPEG_PITCH == 0xDEADBEEF.
+begin_use for jpeg (604-631) waits vcn dec/enc rings idle, then same
+  power-up path as VCN (C.2).
+
+C.8 Minimal VCN/JPEG behaviour checklist
+----------------------------------------
+* PGFSM: STATUS follows CONFIG (on=0/off=2 per 2-bit field).
+* VCPU boot: VCPU_CNTL.CLK_EN && !SOFT_RESET.VCPU => UVD_STATUS bit1 set;
+  LMI_STATUS = 0x24F (clean) when idle.
+* RBC (dec): PACKET0 register writes; GPCOM CMD actions FENCE/TRAP/
+  WRITE_REG/REG_READ_COND_WAIT/PACKET_START/END/decode-msg(0); IB via
+  RBC_IB_SIZE write; rptr register update.
+* Enc rings: command interpreter (END/IB/FENCE/TRAP/REG_WRITE/REG_WAIT/
+  NOP), rptr update, kick on WPTR write.
+* JRBC: PACKETJ interpreter (TYPE0/2/3/4/6/7 + EXTERNAL_REG_BASE),
+  GPCOM_CMD 0x8 memory write, JRBC_STATUS.IB_JOB_DONE, kick on JRBC_RB_WPTR
+  write when RB_NO_FETCH=0.
+* IVs: client 0x10, src 124 (dec), 119/120 (enc0/1), 126 (jpeg); always on.
+* Register writes from rings to MMHUB (VM flush) and IH LUT_MM must be
+  routed to those blocks.
+
+
+#############################################################################
+ UNCERTAINTIES / DEPENDENCIES (summary)
+#############################################################################
+1. PSP (psp_v10_0, MP0 C2PMSG_64/67/69-71) loads RLC/CP/MEC/SDMA/VCN ucode
+   by default; this spec assumes the PSP model acknowledges those loads.
+2. SMU messages PowerUpSdma/PowerDownSdma/PowerUpVcn/PowerDownVcn and
+   GFXOFF control (MP1 mailbox) -- SMU track.
+3. NBIO doorbell routing (BIF_SDMA0_DOORBELL_RANGE offset 0x1E0 size 4;
+   CP/MEC ranges) -- NBIO track. Doorbell BAR must deliver 64-bit writes.
+4. KFD HWS/HIQ packets not covered (amdkfd/ absent from checkout).
+5. CE/DE meta (WRITE_DATA DST_SEL 8 to CSA) should not appear on bare-metal
+   Raven (MCBP off); if it does, treat as memory writes.
+6. KIQ fence "interrupt" via CPC_INT_STATUS write (src 178) has no handler.
+7. gfx hardware ring has no IB test in v7.0; only compute (8), sdma0,
+   vcn_dec, vcn_enc0/1, jpeg_dec run IB tests.
+8. (resolved) gfx pipeline_sync = EVENT_WRITE x2/x1 + ACQUIRE_MEM.
+9. VCN dec RB_BUFSZ unit and RBC_RB_RPTR_ADDR meaning (driver writes
+   upper_32_bits(addr)>>2) -- no rptr writeback is consumed by the driver.
+10. JPEG EXTERNAL_REG_BASE byte 0x3fbc target unidentified.
+11. Exact CU harvest of real Raven SKUs (8 vs 11 CUs) -- zero disable
+    masks are accepted by the driver.
+12. SDMA CONSTANT_FILL FILLSIZE semantics; POLL_REGMEM retry exhaustion.
+13. Generic PM4 NOP count 0x3FFF = single-dword NOP (CP convention relied
+    upon by gfx_v9_ring_insert_nop).

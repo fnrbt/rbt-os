@@ -251,10 +251,10 @@ let vbtFromSpi () =
         putS "[INTEL-VBT] SPI VBT incomplete\n"
         0
     else
-    let buf = pageAllocContiguous ((size + 4095) / 4096)
+    let buf = pageAllocContiguousK ((size + 4095) / 4096)
     let mutable j = 0
     while j < size do
-        ptrWrite32 (buf + j) (snpsSpiRead32 (off + j))
+        kWr32 buf (j * 1<bytes>) (snpsSpiRead32 (off + j))
         j <- j + 4
     vbtAddr <- buf
     putS "[INTEL-VBT] VBT in SPI flash at "
@@ -267,6 +267,6 @@ let vbtFromSpi () =
         0
     else
     putS " ok\n"
-    vbtBdb <- buf + vbtU32 (buf + 0x1C)
+    vbtBdb <- kAdd buf ((vbtU32 buf 0x1C) * 1<bytes>)
     vbtParse ()
     1

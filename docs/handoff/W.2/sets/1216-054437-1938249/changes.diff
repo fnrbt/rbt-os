@@ -1,0 +1,1711 @@
+--- a/fakeusb/harness/run_os_uvc.sh
++++ b/fakeusb/harness/run_os_uvc.sh
+@@ -0,0 +1,104 @@
++#!/usr/bin/env bash
++# Boot our OS with emulated UVC cameras on a qemu-xhci and judge the OS UVC
++# driver (os/uvc.fs) from its serial log.
++#
++#   CAMS="c270:2 b751:8"   profile:usb2-port[:bulk] per camera (default c270:2)
++#   EFI=path               prebuilt OS EFI (default: build the tree's OS file list)
++#   WORKDIR, TIMEOUT (s, default 240), SMP (1), MEMORY (2048),
++#   QEMU_BIN (default fakegpu/qemu/prefix), UVC_SO (libfakeusb_model.so),
++#   REPO: tree whose scripts/run_fake_gpu_vfio_user.sh boots the OS (default: this one)
++#   FW_CFG="name=opt/fsc/usbtrace,string=1" (passed to the OS run script)
++#   UNPLUG=cam0            after the first "[UVC] TEST" line, unplug that camera
++#                          (device_del) and expect "[UVC] camera gone"
++#
++# Verdict: per camera "[UVC] TEST PASS" (every streaming interface streamed
++# and every frame matched the fakeusb test pattern bit-exactly in the OS's
++# sink process), no panic, the model's own verdict PASS.
++set -u
++ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
++H="$ROOT/fakeusb/harness"
++CAMS="${CAMS:-c270:2}"
++W="${WORKDIR:-$ROOT/fakeusb/runs/os-uvc-$$}"
++TIMEOUT="${TIMEOUT:-240}"
++UVC_SO="${UVC_SO:-$ROOT/fakeusb/Native/out/libfakeusb_model.so}"
++REPO="${REPO:-$ROOT}"
++REAL_QEMU="${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
++rm -rf "$W"; mkdir -p "$W"
++if [[ ! -r "$UVC_SO" && -x "$ROOT/tools/build/b" ]]; then
++    UVC_SO=$("$ROOT/tools/build/b" path native:fakeusb/Native 2>/dev/null | tail -n1)
++fi
++[[ -r "$UVC_SO" ]] || { echo "model .so missing: $UVC_SO" >&2; exit 3; }
++"$REAL_QEMU" -device help 2>/dev/null | grep -q '"fsc-usb-model"' || { echo "QEMU has no fsc-usb-model" >&2; exit 3; }
++
++# camera devices (JSON -device, so model args may contain spaces)
++DEVS=(-device "qemu-xhci,id=uhc,p2=10,p3=4,addr=0x0a")
++n=0; want=0
++for c in $CAMS; do
++    IFS=: read -r prof port tr <<<"$c"
++    cp "$UVC_SO" "$W/model$n.so"
++    a="--profile $prof --transport ${tr:-iso}"
++    DEVS+=(-device "{\"driver\":\"fsc-usb-model\",\"id\":\"cam$n\",\"bus\":\"uhc.0\",\"port\":\"$port\",\"model\":\"$W/model$n.so\",\"log\":\"$W/model$n.log\",\"args\":\"$a\"}")
++    n=$((n + 1)); want=$((want + 1))
++done
++MON="$W/mon.sock"
++# QTRACE="usb_xhci_*,...": QEMU trace events into $W/qemu.trace
++if [[ -n "${QTRACE:-}" ]]; then
++    for t in ${QTRACE//,/ }; do DEVS+=(-trace "enable=$t"); done
++    DEVS+=(-D "$W/qemu.trace")
++fi
++# QEMU wrapper: the OS run script word-splits QEMU_EXTRA, the JSON can't go there
++{
++    echo '#!/usr/bin/env bash'
++    printf 'exec %q "$@"' "$REAL_QEMU"
++    printf ' %q' "${DEVS[@]}" -monitor "unix:$MON,server,nowait"
++    echo
++} >"$W/qemu.sh"
++chmod +x "$W/qemu.sh"
++
++if [[ -n "${EFI:-}" ]]; then
++    cp "$EFI" "$W/fsc-fakegpu-vfio-BOOTX64.EFI"; SKIP=1
++else SKIP=0; fi
++
++LOG="$W/fsc-fakegpu-vfio-qemu.log"
++if [[ -n "${UNPLUG:-}" ]]; then
++    python3 -I - "$LOG" "$MON" "$UNPLUG" >"$W/unplug.log" 2>&1 <<'PY' &
++import socket, sys, time
++log, mon, dev = sys.argv[1:4]
++for _ in range(7200):
++    try:
++        if b'[UVC] TEST' in open(log, 'rb').read(): break
++    except OSError: pass
++    time.sleep(0.25)
++s = socket.socket(socket.AF_UNIX); s.connect(mon); time.sleep(0.2)
++s.send(('device_del ' + dev + '\n').encode()); time.sleep(0.5)
++print('unplugged', dev, flush=True)
++PY
++    UPID=$!
++fi
++
++env -u MODEL_SO WORKDIR=$W SKIP_BUILD=$SKIP BACKEND_MODE=inqemu TRACE=0 TIMEOUT=$TIMEOUT SMP=${SMP:-1} MEMORY=${MEMORY:-2048} \
++  QEMU_BIN="$W/qemu.sh" \
++  DONE_RE="${DONE_RE:-UVC\] TEST (PASS|FAIL).*cameras=$want/$want|UVC\] camera gone|KERNEL PANIC}" \
++  SEED_STATE=$REPO/fakegpu/harness/reference/seed_gop_1024x768.json \
++  bash "$REPO/scripts/run_fake_gpu_vfio_user.sh" >"$W/run.out" 2>&1 || true
++[[ -n "${UPID:-}" ]] && { kill "$UPID" 2>/dev/null; wait "$UPID" 2>/dev/null; }
++
++clean() { tr -d '\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g'; }
++rc=0
++if [[ ! -s "$LOG" ]]; then tail -5 "$W/run.out"; echo "FAIL: no OS log"; echo "rc=1" >"$W/result.txt"; exit 1; fi
++grep -a '\[UVC\]\|\[USB\] class\|\[USB-CLS\]' "$LOG" | clean | head -60
++if grep -aq "KERNEL PANIC" "$LOG"; then grep -a -A10 "KERNEL PANIC" "$LOG" | clean | head -12; echo "FAIL: panic"; rc=1; fi
++np=$(grep -ac '\[UVC\] TEST PASS' "$LOG")
++nf=$(grep -ac '\[UVC\] TEST FAIL' "$LOG")
++[[ $np -ge $want && $nf -eq 0 ]] || { echo "FAIL: UVC self-test pass=$np fail=$nf want=$want"; rc=1; }
++if [[ -n "${UNPLUG:-}" ]]; then
++    grep -aq '\[UVC\] camera gone' "$LOG" || { echo "FAIL: no '[UVC] camera gone' after unplug"; rc=1; }
++fi
++for ((i = 0; i < n; i++)); do
++    v=$(grep -a '\[fakeusb\].*\(PASS\|FAIL\)' "$W/model$i.log" 2>/dev/null | tail -1)
++    echo "model cam$i: ${v:-no verdict}"
++    [[ -z "$v" || "$v" == *FAIL* ]] && { echo "FAIL: model cam$i verdict"; rc=1; }
++done
++[[ $rc = 0 ]] && echo "PASS: OS UVC driver, $want camera(s): $CAMS" || echo "FAIL: OS UVC ($CAMS) log $LOG"
++echo "rc=$rc" >"$W/result.txt"
++exit $rc
+--- a/os/files.txt
++++ b/os/files.txt
+@@ -49,6 +49,7 @@
+ os/i2c_hid.fs
+ os/ec.fs
+ os/xhci.fs
++os/uvc.fs
+ os/blk.fs
+ os/fat32.fs
+ os/jfs.fs
+--- a/os/kernel.fs
++++ b/os/kernel.fs
+@@ -260,6 +260,7 @@
+     putS "[NET] Not found\n"
+ 
+ // --- Find and init xHCI USB controller ---
++uvcRegister ()             // video class driver claims class 0x0E before enumeration (track W)
+ xhciPciScan ()
+ if xhciFound = 1 then
+     putS "[XHCI] Found bar="
+@@ -508,6 +509,7 @@
+ 
+ // --- USB: xHCI driver process (owns the controller) + HID client ---
+ usbStackStart ()
++uvcStart ()                // UVC + frame sink processes (track W)
+ 
+ // --- Spawn USB block client + JFS + VFS ---
+ if usbMscSlot > 0 then
+--- a/os/uvc.fs
++++ b/os/uvc.fs
+@@ -0,0 +1,877 @@
++[<AutoOpen>]
++module Uvc
++
++// ============================================================================
++// USB Video Class driver (track W)
++// ============================================================================
++// One UVC process for every camera. It never touches the xHCI controller:
++//   * xHCI driver -> uvcClassRing: ATTACH (slot, speed, config descriptor
++//     buf, request ring) / DETACH msgs for devices with a video interface
++//     (class 0x0E, registered with usbClassRegister before enumeration);
++//   * uvc -> the slot's request ring: CTRL / SET_INTERFACE / ISO_IN /
++//     BULK_IN / EP_STOP requests (72-byte msgs, see xhci.fs "Class
++//     requests"); data goes straight into M's bufs, completions come back
++//     on uvcReply.
++//   * uvc -> uvcFrameRing: every complete frame as a buf handle (the
++//     receiver owns that reference) with w/h/fourcc/sequence.
++// Frames: uncompressed formats (YUY2 -> YUYV, Y800 -> GREY), the smallest
++// frame size; payloads (UVC 1.5 2.4.3.3: bHeaderLength, BFH FID/EOF/ERR) are
++// reassembled into the frame buf.
++// Self-test (on by default; fw_cfg opt/fsc/uvctest=0 turns it off): every
++// streaming interface of every camera streams `uvcTestFrames` frames; the
++// sink process checks each against the fakeusb test pattern (frame counter
++// bands top/bottom, bit-exact pixels) and the camera reports
++// "[UVC] TEST PASS" / "[UVC] TEST FAIL".
++// ============================================================================
++
++let UVC_OP_CTRL = 10
++let UVC_OP_SETIF = 11
++let UVC_OP_BULK = 12
++let UVC_OP_ISO = 14
++let UVC_OP_STOP = 15
++
++let mutable uvcClassRing = 0      // ATTACH / DETACH from the xHCI driver
++let mutable uvcReply = 0          // request completions (uvc process)
++let mutable uvcFrameRing = 0      // complete frames -> sink
++let mutable uvcVerdictRing = 0    // sink -> uvc: per-stream verdicts
++let mutable uvcPid = 0
++let mutable uvcSinkPid = 0
++let mutable uvcTrace = 0
++let mutable uvcSelfTest = 1
++let mutable uvcTestFrames = 24
++let mutable uvcCams = 0
++let mutable uvcPassCams = 0
++
++// --- current camera (the uvc process serves one camera at a time) ---
++let mutable uvcSlot = 0
++let mutable uvcReq = 0
++let mutable uvcCfg = 0
++let mutable uvcCfgLen = 0
++let mutable uvcBcd = 0
++let mutable uvcIo = 0             // 4 KiB buf for control data
++let mutable uvcGone = 0
++
++// streaming interfaces of the current camera (up to 4)
++let uvcVsIf : int[] = Array.zeroCreate 4
++let uvcVsFmt : int[] = Array.zeroCreate 4
++let uvcVsFourcc : int[] = Array.zeroCreate 4
++let uvcVsBpp : int[] = Array.zeroCreate 4
++let uvcVsFrame : int[] = Array.zeroCreate 4
++let uvcVsW : int[] = Array.zeroCreate 4
++let uvcVsH : int[] = Array.zeroCreate 4
++let uvcVsIval : int[] = Array.zeroCreate 4
++let uvcVsEp : int[] = Array.zeroCreate 4
++let uvcVsBulk : int[] = Array.zeroCreate 4
++let mutable uvcVsN = 0
++// iso alt settings: interface, alt, bytes per (micro)frame
++let uvcAltIf : int[] = Array.zeroCreate 32
++let uvcAltNum : int[] = Array.zeroCreate 32
++let uvcAltEsit : int[] = Array.zeroCreate 32
++let mutable uvcAltN = 0
++
++let uvcLe16 (a: int) = ptrRead8 a ||| (ptrRead8 (a + 1) <<< 8)
++let uvcLe32 (a: int) = uvcLe16 a ||| (uvcLe16 (a + 2) <<< 16)
++
++let uvcFourccStr (f: int) =
++    putc (f &&& 0xFF)
++    putc ((f >>> 8) &&& 0xFF)
++    putc ((f >>> 16) &&& 0xFF)
++    putc ((f >>> 24) &&& 0xFF)
++
++// ---------------------------------------------------------------------------
++// Requests to the xHCI driver
++// ---------------------------------------------------------------------------
++let uvcPost (m: int) =
++    let mutable ok = 0
++    let mutable tries = 0
++    while ok = 0 && tries < 1000 do
++        ok <- ringTryWriteWake uvcReq m
++        if ok = 0 then
++            yield_ ()
++            tries <- tries + 1
++    ok
++
++let uvcNewReq (op: int) (dci: int) (a16: int) (a24: int) (buf: int) (off: int) (a64: int) =
++    let m = msgAlloc 72
++    if m <> 0 then
++        let p = msgPayload m
++        ptrWrite64 p op
++        ptrWrite64 (p + 8) ((uvcSlot <<< 8) ||| dci)
++        ptrWrite64 (p + 16) a16
++        ptrWrite64 (p + 24) a24
++        ptrWrite64 (p + 32) buf
++        ptrWrite64 (p + 40) uvcReply
++        ptrWrite64 (p + 48) 0
++        ptrWrite64 (p + 56) off
++        ptrWrite64 (p + 64) a64
++    m
++
++// Wait for one completion (any request); 0 on timeout
++let uvcWaitAny (ms: int) =
++    let v = sync (Recv uvcReply) (tscPerUs * 1000 * ms)
++    if v > 0 then v else 0
++
++// A completion nobody waits for (a stream request back after a timeout:
++// uvcStreamFree left that msg to this path)
++let uvcStray (r: int) = msgRelease r
++
++// Post a request and wait for it; returns its status (msg released)
++let uvcCall (m: int) =
++    if m = 0 then -12
++    elif uvcPost m = 0 then
++        msgRelease m
++        -11
++    else
++        let mutable st = -110
++        let mutable waiting = 1
++        while waiting = 1 do
++            let r = uvcWaitAny 5000
++            if r = 0 then waiting <- 0
++            elif r = m then
++                st <- ptrRead64 (msgPayload m + 48)
++                msgRelease m
++                waiting <- 0
++            else uvcStray r
++        if st = -19 then uvcGone <- 1
++        st
++
++let uvcCtrl (bm: int) (rq: int) (wv: int) (wi: int) (wl: int) =
++    let setup = (bm &&& 0xFF) ||| ((rq &&& 0xFF) <<< 8) ||| ((wv &&& 0xFFFF) <<< 16) ||| ((wi &&& 0xFFFF) <<< 32)
++    uvcCall (uvcNewReq UVC_OP_CTRL 0 setup wl uvcIo 0 0)
++
++// ---------------------------------------------------------------------------
++// Descriptor parsing (UVC 1.5 sections 3.7 / 3.9)
++// ---------------------------------------------------------------------------
++let uvcVsOf (ifn: int) =
++    let mutable r = -1
++    let mutable i = 0
++    while i < uvcVsN do
++        if uvcVsIf.[i] = ifn then r <- i
++        i <- i + 1
++    r
++
++let mutable uvcPCls = 0
++let mutable uvcPSub = 0
++let mutable uvcPIf = 0
++let mutable uvcPAlt = 0
++let mutable uvcPFmtSel = 0      // frames of the chosen format follow
++
++let uvcParseIf (a: int) =
++    uvcPIf <- ptrRead8 (a + 2)
++    uvcPAlt <- ptrRead8 (a + 3)
++    uvcPCls <- ptrRead8 (a + 5)
++    uvcPSub <- ptrRead8 (a + 6)
++    uvcPFmtSel <- 0
++    if uvcPCls = 0x0E && uvcPSub = 2 && uvcPAlt = 0 && uvcVsN < 4 && uvcVsOf uvcPIf < 0 then
++        let v = uvcVsN
++        uvcVsIf.[v] <- uvcPIf
++        uvcVsFmt.[v] <- 0
++        uvcVsFrame.[v] <- 0
++        uvcVsW.[v] <- 0
++        uvcVsH.[v] <- 0
++        uvcVsBulk.[v] <- 0
++        uvcVsEp.[v] <- 0
++        uvcVsN <- v + 1
++
++// Class-specific VS descriptors of alt 0
++let uvcParseVs (a: int) (v: int) =
++    let st = ptrRead8 (a + 2)
++    if st = 0x01 then uvcVsEp.[v] <- ptrRead8 (a + 6)
++    elif st = 0x04 then
++        // uncompressed format: take the first one
++        if uvcVsFmt.[v] = 0 then
++            uvcVsFmt.[v] <- ptrRead8 (a + 3)
++            uvcVsFourcc.[v] <- uvcLe32 (a + 5)
++            uvcVsBpp.[v] <- ptrRead8 (a + 21)
++            uvcPFmtSel <- 1
++        else uvcPFmtSel <- 0
++    elif st = 0x06 || st = 0x10 then uvcPFmtSel <- 0
++    elif st = 0x05 && uvcPFmtSel = 1 then
++        let w = uvcLe16 (a + 5)
++        let h = uvcLe16 (a + 7)
++        if uvcVsFrame.[v] = 0 || w * h < uvcVsW.[v] * uvcVsH.[v] then
++            uvcVsFrame.[v] <- ptrRead8 (a + 3)
++            uvcVsW.[v] <- w
++            uvcVsH.[v] <- h
++            uvcVsIval.[v] <- uvcLe32 (a + 21)
++
++let uvcParseEp (a: int) =
++    let v = uvcVsOf uvcPIf
++    if uvcPCls = 0x0E && uvcPSub = 2 && v >= 0 then
++        let addr = ptrRead8 (a + 2)
++        let attr = ptrRead8 (a + 3) &&& 3
++        let mp = uvcLe16 (a + 4)
++        if attr = 1 && uvcPAlt > 0 && uvcAltN < 32 then
++            uvcAltIf.[uvcAltN] <- uvcPIf
++            uvcAltNum.[uvcAltN] <- uvcPAlt
++            uvcAltEsit.[uvcAltN] <- (mp &&& 0x7FF) * (((mp >>> 11) &&& 3) + 1)
++            uvcAltN <- uvcAltN + 1
++            uvcVsEp.[v] <- addr
++        elif attr = 2 && uvcPAlt = 0 && (addr &&& 0x80) <> 0 then
++            uvcVsBulk.[v] <- 1
++            uvcVsEp.[v] <- addr
++
++let uvcParse () =
++    let b = bufAddr uvcCfg
++    uvcVsN <- 0
++    uvcAltN <- 0
++    uvcBcd <- 0x0100
++    uvcPCls <- 0
++    let mutable pos = 0
++    while pos + 2 <= uvcCfgLen do
++        let a = b + pos
++        let dl = ptrRead8 a
++        let dt = ptrRead8 (a + 1)
++        if dl < 2 then pos <- uvcCfgLen
++        else
++            if dt = 4 && dl >= 9 then uvcParseIf a
++            elif dt = 5 && dl >= 7 then uvcParseEp a
++            elif dt = 0x24 && uvcPCls = 0x0E && uvcPSub = 1 && ptrRead8 (a + 2) = 1 then
++                uvcBcd <- uvcLe16 (a + 3)
++            elif dt = 0x24 && uvcPCls = 0x0E && uvcPSub = 2 && uvcPAlt = 0 then
++                let v = uvcVsOf uvcPIf
++                if v >= 0 then uvcParseVs a v
++            pos <- pos + dl
++
++// ---------------------------------------------------------------------------
++// Frame reassembly
++// ---------------------------------------------------------------------------
++let mutable uvcFb = 0           // frame buf being filled
++let mutable uvcFill = 0
++let mutable uvcFSize = 0
++let mutable uvcFW = 0
++let mutable uvcFH = 0
++let mutable uvcFFourcc = 0
++let mutable uvcFStream = 0
++let mutable uvcLastFid = -1
++let mutable uvcFErr = 0
++let mutable uvcFrames = 0       // delivered
++let mutable uvcPartial = 0      // dropped as incomplete / errored
++let mutable uvcBadHdr = 0
++let mutable uvcSinkFull = 0
++let mutable uvcPayloads = 0
++
++let uvcFrameStart () =
++    if uvcFb = 0 then uvcFb <- bufAlloc uvcFSize
++    uvcFill <- 0
++    uvcFErr <- 0
++
++let uvcFrameEnd () =
++    if uvcFill = uvcFSize && uvcFErr = 0 && uvcFb <> 0 then
++        let m = msgAlloc 64
++        if m = 0 then uvcSinkFull <- uvcSinkFull + 1
++        else
++            let p = msgPayload m
++            bufSetLen uvcFb uvcFSize
++            ptrWrite64 p uvcFb
++            ptrWrite64 (p + 8) uvcFW
++            ptrWrite64 (p + 16) uvcFH
++            ptrWrite64 (p + 24) uvcFFourcc
++            ptrWrite64 (p + 32) uvcFrames
++            ptrWrite64 (p + 40) uvcFSize
++            ptrWrite64 (p + 48) uvcFStream
++            ptrWrite64 (p + 56) 0
++            if ringTryWriteWake uvcFrameRing m = 1 then
++                uvcFb <- 0             // the sink owns that reference now
++                uvcFrames <- uvcFrames + 1
++            else
++                uvcSinkFull <- uvcSinkFull + 1
++                msgRelease m
++    elif uvcFill > 0 || uvcFErr <> 0 then uvcPartial <- uvcPartial + 1
++    uvcFrameStart ()
++
++// One payload: header + image data (the header may be the whole payload)
++let uvcPayload (buf: int) (off: int) (n: int) =
++    let a = bufAt buf off n
++    if a <> 0 && n >= 2 then
++        uvcPayloads <- uvcPayloads + 1
++        let hl = ptrRead8 a
++        let fl = ptrRead8 (a + 1)
++        if uvcTrace = 1 && uvcPayloads < 40 then
++            putS "[UVC] pl n="
++            putd n
++            putS " hl="
++            putd hl
++            putS " fl="
++            putx8 fl
++            putS " fill="
++            putd uvcFill
++            nl ()
++        if hl < 2 || hl > n then uvcBadHdr <- uvcBadHdr + 1
++        else
++            let fid = fl &&& 1
++            if uvcLastFid >= 0 && fid <> uvcLastFid && uvcFill > 0 then uvcFrameEnd ()
++            uvcLastFid <- fid
++            if (fl &&& 0x40) <> 0 then uvcFErr <- 1
++            let dn = n - hl
++            if dn > 0 && uvcFb <> 0 then
++                if uvcFill + dn > uvcFSize then uvcFErr <- 1
++                else
++                    let _ = bufCopy uvcFb uvcFill buf (off + hl) dn
++                    uvcFill <- uvcFill + dn
++            if (fl &&& 2) <> 0 then uvcFrameEnd ()
++
++// ---------------------------------------------------------------------------
++// Streaming
++// ---------------------------------------------------------------------------
++let UVC_K = 5                    // requests in flight (as Linux uvcvideo: 5 URBs
++let UVC_TDS = 32                 // iso TDs per request         x 32 packets = 20 ms at HS)
++let uvcDBuf : int[] = Array.zeroCreate 8
++let uvcDOff : int[] = Array.zeroCreate 8
++let uvcRBuf : int[] = Array.zeroCreate 8
++let uvcMsg : int[] = Array.zeroCreate 8
++let uvcBusy : int[] = Array.zeroCreate 8   // request k is with the driver
++
++let uvcProbeLen () =
++    if uvcBcd >= 0x0150 then 48 elif uvcBcd >= 0x0110 then 34 else 26
++
++// PROBE (SET_CUR, GET_CUR) then COMMIT; returns dwMaxPayloadTransferSize
++// (0 on failure)
++let uvcNegotiate (v: int) =
++    let len = uvcProbeLen ()
++    let io = bufAddr uvcIo
++    memzero io 64
++    ptrWrite8 io 1                              // bmHint: dwFrameInterval fixed
++    ptrWrite8 (io + 2) uvcVsFmt.[v]
++    ptrWrite8 (io + 3) uvcVsFrame.[v]
++    ptrWrite32 (io + 4) uvcVsIval.[v]
++    let s1 = uvcCtrl 0x21 0x01 0x0100 uvcVsIf.[v] len
++    let s2 = if s1 = 0 then uvcCtrl 0xA1 0x81 0x0100 uvcVsIf.[v] len else s1
++    let fmtOk = ptrRead8 (io + 2) = uvcVsFmt.[v] && ptrRead8 (io + 3) = uvcVsFrame.[v]
++    let maxPay = uvcLe32 (io + 22)
++    let maxFrame = uvcLe32 (io + 18)
++    let s3 = if s2 = 0 && fmtOk then uvcCtrl 0x21 0x01 0x0200 uvcVsIf.[v] len else -1
++    putS "[UVC] if="
++    putd uvcVsIf.[v]
++    putS " probe set="
++    putd s1
++    putS " get="
++    putd s2
++    putS " commit="
++    putd s3
++    putS " maxFrame="
++    putd maxFrame
++    putS " maxPayload="
++    putd maxPay
++    nl ()
++    if s3 = 0 then maxPay else 0
++
++// Smallest iso alt of interface `ifn` that carries `need` bytes per interval
++let uvcPickAlt (ifn: int) (need: int) =
++    let mutable best = -1
++    let mutable bestEsit = 0
++    let mutable big = -1
++    let mutable bigEsit = 0
++    let mutable i = 0
++    while i < uvcAltN do
++        if uvcAltIf.[i] = ifn then
++            let e = uvcAltEsit.[i]
++            if e >= need && (best < 0 || e < bestEsit) then
++                best <- i
++                bestEsit <- e
++            if e > bigEsit then
++                big <- i
++                bigEsit <- e
++        i <- i + 1
++    if best >= 0 then best else big
++
++// Payloads of a finished request
++let uvcConsume (k: int) (st: int) (bulk: int) =
++    let p = msgPayload uvcMsg.[k]
++    if st = 0 && bulk = 1 then uvcPayload uvcDBuf.[k] uvcDOff.[k] (ptrRead64 (p + 24))
++    elif st = 0 then
++        let ra = bufAddr uvcRBuf.[k]
++        let mutable i = 0
++        while i < UVC_TDS do
++            let r = ptrRead64 (ra + i * 8)
++            let cc = (r >>> 32) &&& 0xFF
++            let n = r &&& 0xFFFFF                 // (0xFFFFFFFF would sign-extend in fsc)
++            if (cc = 1 || cc = 13) && n > 0 then uvcPayload uvcDBuf.[k] (i * 4096) n
++            i <- i + 1
++
++let uvcIndexOf (m: int) =
++    let mutable r = -1
++    let mutable k = 0
++    while k < UVC_K do
++        if uvcMsg.[k] = m then r <- k
++        k <- k + 1
++    r
++
++// (Re)post request slot k
++let uvcSubmit (k: int) (dci: int) (bulk: int) (payLen: int) =
++    let p = msgPayload uvcMsg.[k]
++    if bulk = 1 then
++        ptrWrite64 p UVC_OP_BULK
++        ptrWrite64 (p + 16) payLen
++        ptrWrite64 (p + 24) 0
++        ptrWrite64 (p + 64) 0
++    else
++        ptrWrite64 p UVC_OP_ISO
++        ptrWrite64 (p + 16) UVC_TDS
++        ptrWrite64 (p + 24) 4096
++        ptrWrite64 (p + 64) uvcRBuf.[k]
++    ptrWrite64 (p + 8) ((uvcSlot <<< 8) ||| dci)
++    ptrWrite64 (p + 32) uvcDBuf.[k]
++    ptrWrite64 (p + 40) uvcReply
++    ptrWrite64 (p + 48) 0
++    ptrWrite64 (p + 56) uvcDOff.[k]
++    uvcPost uvcMsg.[k]
++
++// Bulk: a payload must not cross a 64 KiB boundary (one TRB per request)
++let uvcBulkBuf (k: int) (len: int) =
++    let h = bufAlloc (len * 2)
++    uvcDBuf.[k] <- h
++    let a = bufAddr h
++    let room = 0x10000 - (a &&& 0xFFFF)
++    uvcDOff.[k] <- if room >= len then 0 else room
++
++let uvcStreamBufs (bulk: int) (payLen: int) =
++    let mutable k = 0
++    while k < UVC_K do
++        if bulk = 1 then uvcBulkBuf k payLen
++        else
++            uvcDBuf.[k] <- bufAlloc (UVC_TDS * 4096)
++            uvcDOff.[k] <- 0
++        uvcRBuf.[k] <- bufAlloc 4096
++        uvcMsg.[k] <- msgAlloc 72
++        k <- k + 1
++
++let uvcStreamFree () =
++    let mutable k = 0
++    while k < UVC_K do
++        if uvcDBuf.[k] <> 0 then bufRelease uvcDBuf.[k]
++        if uvcRBuf.[k] <> 0 then bufRelease uvcRBuf.[k]
++        if uvcMsg.[k] <> 0 && uvcBusy.[k] = 0 then msgRelease uvcMsg.[k]
++        uvcBusy.[k] <- 0
++        uvcDBuf.[k] <- 0
++        uvcRBuf.[k] <- 0
++        uvcMsg.[k] <- 0
++        k <- k + 1
++    if uvcFb <> 0 then bufRelease uvcFb
++    uvcFb <- 0
++
++let mutable uvcDone = 0
++let uvcProgress () =
++    uvcDone <- uvcDone + 1
++    if uvcDone % 200 = 0 then
++        putS "[UVC] progress reqs="
++        putd uvcDone
++        putS " payloads="
++        putd uvcPayloads
++        putS " frames="
++        putd uvcFrames
++        putS " partial="
++        putd uvcPartial
++        putS " badhdr="
++        putd uvcBadHdr
++        putS " fill="
++        putd uvcFill
++        putS " sinkfull="
++        putd uvcSinkFull
++        nl ()
++
++// Run the transfer loop until `frames` frames were delivered (or error)
++let uvcPump (dci: int) (bulk: int) (payLen: int) (frames: int) =
++    let mutable out = 0
++    let mutable k = 0
++    while k < UVC_K do
++        if uvcSubmit k dci bulk payLen = 1 then
++            out <- out + 1
++            uvcBusy.[k] <- 1
++        k <- k + 1
++    let mutable errs = 0
++    let mutable idle = 0
++    let mutable lastSt = 0
++    while out > 0 do
++        let r = uvcWaitAny 3000
++        if r = 0 then
++            idle <- idle + 1
++            if idle >= 3 then out <- 0
++        else
++            let kk = uvcIndexOf r
++            if kk < 0 then msgRelease r
++            else
++                out <- out - 1
++                uvcBusy.[kk] <- 0
++                let st = ptrRead64 (msgPayload r + 48)
++                if st <> 0 then
++                    errs <- errs + 1
++                    lastSt <- st
++                if st = -19 then uvcGone <- 1
++                uvcConsume kk st bulk
++                uvcProgress ()
++                if uvcGone = 0 && uvcFrames < frames && errs < 16 then
++                    if uvcSubmit kk dci bulk payLen = 1 then
++                        out <- out + 1
++                        uvcBusy.[kk] <- 1
++    if errs > 0 then
++        putS "[UVC] transfer errors="
++        putd errs
++        putS " last="
++        putd lastSt
++        nl ()
++    if idle >= 3 then putS "[UVC] transfer timeout\n"
++
++// Stream one VS interface; returns 1 when the stream ran
++let uvcStream (v: int) =
++    let pay = uvcNegotiate v
++    let bulk = uvcVsBulk.[v]
++    let dci = (uvcVsEp.[v] &&& 15) * 2 + 1
++    let ai = if bulk = 1 then -1 else uvcPickAlt uvcVsIf.[v] pay
++    if pay <= 0 || (bulk = 0 && ai < 0) || uvcVsEp.[v] = 0 then
++        putS "[UVC] if="
++        putd uvcVsIf.[v]
++        putS " no usable stream\n"
++        0
++    else
++    let payLen = if pay > 32768 then 32768 else pay
++    let si = if bulk = 1 then 0 else uvcCall (uvcNewReq UVC_OP_SETIF 0 (uvcVsIf.[v] ||| (uvcAltNum.[ai] <<< 8)) 0 0 0 0)
++    putS "[UVC] stream if="
++    putd uvcVsIf.[v]
++    putS " "
++    uvcFourccStr uvcVsFourcc.[v]
++    putS " "
++    putd uvcVsW.[v]
++    putc 120
++    putd uvcVsH.[v]
++    putS " ival="
++    putd uvcVsIval.[v]
++    if bulk = 1 then
++        putS " bulk ep="
++        putx8 uvcVsEp.[v]
++    else
++        putS " iso alt="
++        putd uvcAltNum.[ai]
++        putS " esit="
++        putd uvcAltEsit.[ai]
++    putS " setif="
++    putd si
++    nl ()
++    if si <> 0 then 0
++    else
++    uvcFW <- uvcVsW.[v]
++    uvcFH <- uvcVsH.[v]
++    uvcFFourcc <- uvcVsFourcc.[v]
++    uvcFSize <- uvcVsW.[v] * uvcVsH.[v] * uvcVsBpp.[v] / 8
++    uvcFStream <- (uvcSlot <<< 8) ||| uvcVsIf.[v]
++    uvcLastFid <- -1
++    uvcFrames <- 0
++    uvcPartial <- 0
++    uvcBadHdr <- 0
++    uvcSinkFull <- 0
++    uvcPayloads <- 0
++    uvcFrameStart ()
++    uvcStreamBufs bulk payLen
++    let t0 = cpuRdtsc ()
++    uvcPump dci bulk payLen uvcTestFrames
++    let us = if tscPerUs > 0 then (cpuRdtsc () - t0) / tscPerUs else 0
++    if uvcGone = 0 then
++        let _ = uvcCall (uvcNewReq UVC_OP_STOP dci 0 0 0 0 0)
++        if bulk = 0 then
++            let _ = uvcCall (uvcNewReq UVC_OP_SETIF 0 uvcVsIf.[v] 0 0 0 0)
++            ()
++    uvcStreamFree ()
++    putS "[UVC] if="
++    putd uvcVsIf.[v]
++    putS " frames="
++    putd uvcFrames
++    putS " partial="
++    putd uvcPartial
++    putS " badhdr="
++    putd uvcBadHdr
++    putS " sinkfull="
++    putd uvcSinkFull
++    putS " payloads="
++    putd uvcPayloads
++    putS " ms="
++    putd (us / 1000)
++    nl ()
++    1
++
++// End-of-stream marker to the sink; returns its verdict (1 = pass)
++let uvcStreamVerdict (v: int) =
++    let m = msgAlloc 64
++    if m = 0 then 0
++    else
++        let p = msgPayload m
++        ptrWrite64 p 0
++        ptrWrite64 (p + 48) ((uvcSlot <<< 8) ||| uvcVsIf.[v])
++        ptrWrite64 (p + 32) uvcFrames
++        ptrWrite64 (p + 56) 1
++        if ringTryWriteWake uvcFrameRing m = 0 then
++            msgRelease m
++            0
++        else
++            let r = sync (Recv uvcVerdictRing) (tscPerUs * 1000 * 20000)
++            if r > 0 then
++                let ok = ptrRead64 (msgPayload r)
++                msgRelease r
++                ok
++            else 0
++
++let uvcAttach (m: int) =
++    let p = msgPayload m
++    uvcSlot <- (ptrRead64 (p + 8) >>> 8) &&& 0x7F
++    uvcCfg <- ptrRead64 (p + 32)
++    uvcCfgLen <- ptrRead64 (p + 24)
++    uvcReq <- ptrRead64 (p + 40)
++    uvcGone <- 0
++    uvcCams <- uvcCams + 1
++    if uvcIo = 0 then uvcIo <- bufAlloc 4096
++    uvcParse ()
++    putS "[UVC] camera slot="
++    putd uvcSlot
++    putS " port="
++    putd (ptrRead64 (p + 48))
++    putS " speed="
++    putd (ptrRead64 (p + 16))
++    putS " bcdUVC="
++    putx32 uvcBcd
++    putS " streams="
++    putd uvcVsN
++    putS " isoAlts="
++    putd uvcAltN
++    nl ()
++    let mutable v = 0
++    let mutable ran = 0
++    let mutable pass = 0
++    while v < uvcVsN do
++        if uvcVsFmt.[v] <> 0 && uvcGone = 0 then
++            putS "[UVC] if="
++            putd uvcVsIf.[v]
++            putS " format "
++            uvcFourccStr uvcVsFourcc.[v]
++            putS " bpp="
++            putd uvcVsBpp.[v]
++            putS " frame="
++            putd uvcVsFrame.[v]
++            putS " "
++            putd uvcVsW.[v]
++            putc 120
++            putd uvcVsH.[v]
++            nl ()
++            if uvcSelfTest = 1 then
++                if uvcStream v = 1 then
++                    ran <- ran + 1
++                    pass <- pass + uvcStreamVerdict v
++        v <- v + 1
++    if uvcSelfTest = 1 then
++        if ran > 0 && pass = ran then
++            uvcPassCams <- uvcPassCams + 1
++            putS "[UVC] TEST PASS slot="
++        else putS "[UVC] TEST FAIL slot="
++        putd uvcSlot
++        putS " streams="
++        putd pass
++        putc 47
++        putd ran
++        putS " cameras="
++        putd uvcPassCams
++        putc 47
++        putd uvcCams
++        nl ()
++    bufRelease uvcCfg
++    uvcCfg <- 0
++
++let rec uvcLoop () =
++    let m = sync (Recv uvcClassRing) 0
++    if m > 0 then
++        let kind = ptrRead64 (msgPayload m)
++        if kind = 1 then uvcAttach m
++        elif kind = 2 then
++            putS "[UVC] camera gone slot="
++            putd ((ptrRead64 (msgPayload m + 8) >>> 8) &&& 0x7F)
++            nl ()
++        msgRelease m
++    uvcLoop ()
++
++// ---------------------------------------------------------------------------
++// Sink: checks frames against the fakeusb test pattern (fakeusb/Core/Pattern.fs)
++// ---------------------------------------------------------------------------
++let uvcBarY : int[] = [| 180; 162; 131; 112; 84; 65; 35; 16 |]
++let uvcBarCb : int[] = [| 128; 44; 156; 72; 184; 100; 212; 128 |]
++let uvcBarCr : int[] = [| 128; 142; 44; 58; 198; 212; 114; 128 |]
++
++// Pattern pixel: Y | Cb<<8 | Cr<<16
++let uvcPat (w: int) (h: int) (seq: int) (x: int) (y: int) =
++    if y < 16 || y >= h - 16 then
++        let by = if y < 16 then y else y - (h - 16)
++        let c0 = x * 16 / w
++        let cell = if c0 > 15 then 15 else c0
++        let b0 = (seq >>> (15 - cell)) &&& 1
++        let b = if by >= 8 then 1 - b0 else b0
++        (if b = 1 then 235 else 16) ||| (128 <<< 8) ||| (128 <<< 16)
++    elif y < 32 then
++        let wm = if w - 1 < 1 then 1 else w - 1
++        let yy = 16 + x * 219 / wm
++        let s = x * 64 / w
++        yy ||| ((128 + s - 32) <<< 8) ||| ((128 - s + 32) <<< 16)
++    else
++        let midY = h / 2 - 8
++        let cells = if w / 16 < 1 then 1 else w / 16
++        let sx = (seq % cells) * 16
++        if y >= midY && y < midY + 16 && x >= sx && x < sx + 16 then 128 ||| (128 <<< 8) ||| (128 <<< 16)
++        else
++            let b0 = x * 8 / w
++            let bi = if b0 > 7 then 7 else b0
++            uvcBarY.[bi] ||| (uvcBarCb.[bi] <<< 8) ||| (uvcBarCr.[bi] <<< 16)
++
++let UVC_YUY2 = 0x32595559
++let UVC_Y800 = 0x30303859
++
++let uvcLuma (a: int) (w: int) (fourcc: int) (x: int) (y: int) =
++    if fourcc = UVC_YUY2 then ptrRead8 (a + y * w * 2 + x * 2) else ptrRead8 (a + y * w + x)
++
++// Counter band at y0: 16 cells (bits) + complement rows; -1 if inconsistent
++let uvcCounter (a: int) (w: int) (fourcc: int) (y0: int) =
++    let mutable v = 0
++    let mutable ok = 1
++    let mutable cell = 0
++    while cell < 16 do
++        let cx = (cell * w + w / 2) / 16
++        let b = if uvcLuma a w fourcc cx (y0 + 3) >= 128 then 1 else 0
++        let nb = if uvcLuma a w fourcc cx (y0 + 11) >= 128 then 1 else 0
++        if b = nb then ok <- 0
++        v <- (v <<< 1) ||| b
++        cell <- cell + 1
++    if ok = 1 then v else -1
++
++// Bytes that differ from the pattern of frame `seq`
++let uvcCompareRow (a: int) (w: int) (h: int) (fourcc: int) (seq: int) (y: int) =
++    let mutable bad = 0
++    if fourcc = UVC_YUY2 then
++        let row = a + y * w * 2
++        let mutable x = 0
++        while x + 1 < w do
++            let p0 = uvcPat w h seq x y
++            let p1 = uvcPat w h seq (x + 1) y
++            if ptrRead8 (row + x * 2) <> (p0 &&& 0xFF) then bad <- bad + 1
++            if ptrRead8 (row + x * 2 + 1) <> ((p0 >>> 8) &&& 0xFF) then bad <- bad + 1
++            if ptrRead8 (row + x * 2 + 2) <> (p1 &&& 0xFF) then bad <- bad + 1
++            if ptrRead8 (row + x * 2 + 3) <> ((p0 >>> 16) &&& 0xFF) then bad <- bad + 1
++            x <- x + 2
++    else
++        let row = a + y * w
++        let mutable x = 0
++        while x < w do
++            if ptrRead8 (row + x) <> (uvcPat w h seq x y &&& 0xFF) then bad <- bad + 1
++            x <- x + 1
++    bad
++
++let uvcCompare (a: int) (w: int) (h: int) (fourcc: int) (seq: int) =
++    let mutable bad = 0
++    let mutable y = 0
++    while y < h do
++        bad <- bad + uvcCompareRow a w h fourcc seq y
++        // native procs are cooperative: let the stream keep its TDs queued
++        if (y &&& 7) = 7 then yield_ ()
++        y <- y + 1
++    bad
++
++let mutable uvkFrames = 0
++let mutable uvkTorn = 0
++let mutable uvkDup = 0
++let mutable uvkDrop = 0
++let mutable uvkBad = 0
++let mutable uvkChecked = 0
++let mutable uvkLast = -1
++let mutable uvkFirst = -1
++let mutable uvkFmtBad = 0
++
++let uvcSinkFrame (p: int) =
++    let h = ptrRead64 p
++    let w = ptrRead64 (p + 8)
++    let ht = ptrRead64 (p + 16)
++    let fc = ptrRead64 (p + 24)
++    let a = bufAt h 0 (ptrRead64 (p + 40))
++    if a = 0 || (fc <> UVC_YUY2 && fc <> UVC_Y800) || w < 64 || ht < 32 then uvkFmtBad <- uvkFmtBad + 1
++    else
++        uvkFrames <- uvkFrames + 1
++        let top = uvcCounter a w fc 0
++        let bot = uvcCounter a w fc (ht - 16)
++        if top < 0 || top <> bot then uvkTorn <- uvkTorn + 1
++        else
++            if uvkLast >= 0 then
++                let d = (top - uvkLast) &&& 0xFFFF
++                if d = 0 then uvkDup <- uvkDup + 1
++                elif d > 1 then uvkDrop <- uvkDrop + d - 1
++            else uvkFirst <- top
++            uvkLast <- top
++            // bit-exact check of every pixel (seq < 65536 here, so the
++            // counter is the whole sequence number)
++            uvkBad <- uvkBad + uvcCompare a w ht fc top
++            uvkChecked <- uvkChecked + 1
++    if h <> 0 then bufRelease h
++
++let uvcSinkEnd (p: int) =
++    let st = ptrRead64 (p + 48)
++    let sent = ptrRead64 (p + 32)
++    let want = if uvcTestFrames > 4 then uvcTestFrames - 4 else 1
++    let ok = uvkChecked >= want && uvkChecked = sent && uvkTorn = 0 && uvkDup = 0 && uvkBad = 0 && uvkFmtBad = 0
++    putS "[UVC] verify slot="
++    putd ((st >>> 8) &&& 0x7F)
++    putS " if="
++    putd (st &&& 0xFF)
++    putS " frames="
++    putd uvkFrames
++    putS " checked="
++    putd uvkChecked
++    putS " seq="
++    putd uvkFirst
++    putS ".."
++    putd uvkLast
++    putS " torn="
++    putd uvkTorn
++    putS " dup="
++    putd uvkDup
++    putS " dropped="
++    putd uvkDrop
++    putS " badbytes="
++    putd uvkBad
++    putS (if ok then " PASS" else " FAIL")
++    nl ()
++    uvkFrames <- 0
++    uvkTorn <- 0
++    uvkDup <- 0
++    uvkDrop <- 0
++    uvkBad <- 0
++    uvkChecked <- 0
++    uvkLast <- -1
++    uvkFirst <- -1
++    uvkFmtBad <- 0
++    let r = msgAlloc 16
++    if r <> 0 then
++        ptrWrite64 (msgPayload r) (if ok then 1 else 0)
++        if ringTryWriteWake uvcVerdictRing r = 0 then msgRelease r
++
++let rec uvcSinkLoop () =
++    let m = sync (Recv uvcFrameRing) 0
++    if m > 0 then
++        let p = msgPayload m
++        if ptrRead64 (p + 56) = 1 then uvcSinkEnd p else uvcSinkFrame p
++        msgRelease m
++    uvcSinkLoop ()
++
++// ---------------------------------------------------------------------------
++// Boot
++// ---------------------------------------------------------------------------
++// Before xHCI enumeration: claim the video class (devices found at boot are
++// then configured as class devices and announced when the driver runs)
++let uvcRegister () =
++    uvcClassRing <- ringCreate 16
++    uvcReply <- ringCreate 64
++    uvcFrameRing <- ringCreate 64
++    uvcVerdictRing <- ringCreate 16
++    usbClassRegister 0x0E uvcClassRing
++    if fwcfgFind "opt/fsc/uvctrace" <> 0 then uvcTrace <- 1
++
++// After usbStackStart: the uvc and sink processes
++let uvcStart () =
++    if xhciFound = 1 then
++        uvcPid <- spawnWith 65536 0 0 (fun () -> uvcLoop ())
++        uvcSinkPid <- spawnWith 16384 0 0 (fun () -> uvcSinkLoop ())
++        putS "[UVC] driver pid="
++        putd uvcPid
++        putS " sink pid="
++        putd uvcSinkPid
++        nl ()
+--- a/os/xhci.fs
++++ b/os/xhci.fs
+@@ -253,6 +253,9 @@
+         xhciCmdIdx <- 0
+     ptrWrite32 (xhciDbBase + 0) 0
+ 
++// TRBs per transfer ring (0 = TR_RING_SIZE); class endpoint rings use 256 (track W)
++let xhciTrSz : int[] = Array.zeroCreate 4096
++
+ let xhciAllocTrRing (slot: int) (dci: int) =
+     let idx = slot * 32 + dci
+     let page = pageAlloc ()
+@@ -261,6 +264,7 @@
+         xhciTrBase.[idx] <- page
+         xhciTrIdx.[idx] <- 0
+         xhciTrCycle.[idx] <- 1
++        xhciTrSz.[idx] <- 0
+     page
+ 
+ let xhciTrPut (slot: int) (dci: int) (plo: int) (phi: int) (st: int) (ctrl: int) =
+@@ -277,7 +281,8 @@
+     cpuMfence ()
+     t.control <- (ctrl &&& ~~~1) ||| cyc
+     let nextWi = wi + 1
+-    if nextWi >= TR_RING_SIZE - 1 then
++    let rsz = if xhciTrSz.[idx] > 0 then xhciTrSz.[idx] else TR_RING_SIZE
++    if nextWi >= rsz - 1 then
+         let loff = ring + nextWi * 16
+         let mutable lt = structAt<Trb> loff
+         lt.paramLo <- ring &&& 0xFFFFFFFF
+@@ -384,6 +389,142 @@
+         putd cc
+         nl ()
+ 
++
++// ----------------------------------------------------------------------------
++// USB class drivers (track W): per-class client rings, per-slot request rings,
++// in-flight transfer queues. All of it is touched only by the xHCI driver
++// process (and by boot code before that process exists).
++// ----------------------------------------------------------------------------
++let USB_KIND_CLASS = 4
++let USB_ESTALL = -32
++let USB_ENOSPC = -28
++let USB_EGONE = -19
++let USB_EBADREQ = -22
++let USB_EAGAIN = -11
++let USB_EPROTO = -71
++let USB_ETIMEDOUT = -110
++let USB_ECANCELED = -125
++let usbClassRing : int[] = Array.zeroCreate 256   // interface class -> client ring
++let usbClsReq : int[] = Array.zeroCreate 128      // per slot: request ring
++let usbClsCfg : int[] = Array.zeroCreate 128      // per slot: config descriptor buf
++let usbClsCfgLen : int[] = Array.zeroCreate 128
++let usbClsCls : int[] = Array.zeroCreate 128      // per slot: claimed interface class
++let usbClsAlt : int[] = Array.zeroCreate 4096     // slot*32 + interface -> alt setting
++let usbClsEpTy : int[] = Array.zeroCreate 4096    // slot*32 + dci -> xHCI EP type (0 = off)
++let usbClsEpMp : int[] = Array.zeroCreate 4096    // slot*32 + dci -> wMaxPacketSize (raw)
++let usbClsEpIf : int[] = Array.zeroCreate 4096    // slot*32 + dci -> interface
++let usbClsEpHalt : int[] = Array.zeroCreate 4096  // slot*32 + dci -> halted, reset before next use
++// In-flight queues: 32 endpoints x 16 requests
++let usbCeKey : int[] = Array.zeroCreate 32        // slot*32 + dci, 0 = free
++let usbCeQ : int[] = Array.zeroCreate 512
++let usbCeHead : int[] = Array.zeroCreate 32
++let usbCeCount : int[] = Array.zeroCreate 32
++let usbCeTd : int[] = Array.zeroCreate 32         // TDs done of the head request
++let usbCeTrbs : int[] = Array.zeroCreate 32       // TRBs on the ring
++let mutable usbClsTrace = 0
++
++let usbClassRegister (cls: int) (ring: int) =
++    if cls > 0 && cls < 256 then usbClassRing.[cls] <- ring
++
++let usbCeFind (key: int) =
++    let mutable r = -1
++    let mutable i = 0
++    while i < 32 do
++        if usbCeKey.[i] = key then
++            r <- i
++            i <- 32
++        else i <- i + 1
++    r
++
++let usbCeGet (key: int) =
++    let e = usbCeFind key
++    if e >= 0 then e
++    else
++        let f = usbCeFind 0
++        if f >= 0 then
++            usbCeKey.[f] <- key
++            usbCeHead.[f] <- 0
++            usbCeCount.[f] <- 0
++            usbCeTd.[f] <- 0
++            usbCeTrbs.[f] <- 0
++        f
++
++// Finish a request: drop the driver's buf references, status, reply ring
++let usbClsDone (m: int) (status: int) =
++    let p = msgPayload m
++    let b = ptrRead64 (p + 32)
++    if b <> 0 then
++        ptrWrite64 (p + 32) 0
++        bufRelease b
++    let r = ptrRead64 (p + 64)
++    if ptrRead64 p = 14 && r <> 0 then
++        ptrWrite64 (p + 64) 0
++        bufRelease r
++    ptrWrite64 (p + 48) status
++    if usbClsTrace = 1 then
++        putS "[USB-CLS] done op="
++        putd (ptrRead64 p)
++        putS " st="
++        putd status
++        nl ()
++    if ringTryWriteWake (ptrRead64 (p + 40)) m = 0 then msgRelease m
++
++// Fail a request the driver never took buf references for
++let usbClsReject (m: int) (status: int) =
++    let p = msgPayload m
++    ptrWrite64 (p + 32) 0
++    if ptrRead64 p = 14 then ptrWrite64 (p + 64) 0
++    usbClsDone m status
++
++let usbCcStatus (cc: int) =
++    if cc = CC_SUCCESS || cc = CC_SHORT_PACKET then 0
++    elif cc = 6 then USB_ESTALL
++    elif cc = 0 then USB_ETIMEDOUT
++    elif cc = 26 || cc = 27 then USB_ECANCELED
++    else USB_EPROTO
++
++// Pop the head request of endpoint entry e
++let usbCePop (e: int) =
++    let m = usbCeQ.[e * 16 + usbCeHead.[e]]
++    usbCeHead.[e] <- (usbCeHead.[e] + 1) &&& 15
++    usbCeCount.[e] <- usbCeCount.[e] - 1
++    usbCeTd.[e] <- 0
++    m
++
++// ISO TD finished: record actual | cc<<32; the request completes after its last TD
++let usbClsIsoTd (e: int) (m: int) (cc: int) (resid: int) =
++    let p = msgPayload m
++    let td = usbCeTd.[e]
++    let len = ptrRead64 (p + 24)
++    let actual = if resid > len then 0 else len - resid
++    let ra = bufAt (ptrRead64 (p + 64)) (td * 8) 8
++    if ra <> 0 then ptrWrite64 ra (actual ||| ((cc &&& 0xFF) <<< 32))
++    usbCeTd.[e] <- td + 1
++    usbCeTrbs.[e] <- usbCeTrbs.[e] - 1
++    if td + 1 >= ptrRead64 (p + 16) then
++        let _ = usbCePop e
++        usbClsDone m 0
++
++// A transfer event on a class endpoint (async dispatch). One event per TD:
++// IOC and ISP sit on the TD's only TRB. Events without a TRB (ring
++// under/overrun) carry no TD.
++let usbClsXferEvent (slot: int) (ep: int) =
++    let cc = trbCompCode xEvtStatus
++    let resid = xEvtStatus &&& 0xFFFFFF
++    let e = usbCeFind (slot * 32 + ep)
++    let noTd = (xEvtParamLo = 0 && xEvtParamHi = 0) || cc = 14 || cc = 15
++    if e >= 0 && noTd = false && usbCeCount.[e] > 0 then
++        let m = usbCeQ.[e * 16 + usbCeHead.[e]]
++        let p = msgPayload m
++        if ptrRead64 p = 14 then usbClsIsoTd e m cc resid
++        else
++            let len = ptrRead64 (p + 16)
++            ptrWrite64 (p + 24) (if resid > len then 0 else len - resid)
++            usbCeTrbs.[e] <- usbCeTrbs.[e] - 1
++            let _ = usbCePop e
++            if cc = 6 then usbClsEpHalt.[slot * 32 + ep] <- 1
++            usbClsDone m (usbCcStatus cc)
++
+ // An event nobody is synchronously waiting for
+ let xhciDispatchAsync () =
+     let ty = trbType xEvtControl
+@@ -392,6 +533,8 @@
+         let ep = (xEvtControl >>> 16) &&& 0x1F
+         if slot < 128 && usbIntDci.[slot] = ep && ep <> 0 && usbHidArmed.[slot] = 1 then
+             xhciHidDone slot (trbCompCode xEvtStatus)
++        elif slot < 128 && usbKind.[slot] = USB_KIND_CLASS then
++            usbClsXferEvent slot ep
+     elif ty = TRB_PORT_STATUS_CHANGE then
+         let port = (xEvtParamLo >>> 24) &&& 0xFF
+         usbPortPending.[port] <- 1
+@@ -848,6 +991,220 @@
+     if usbMscReq.[slot] = 0 then usbMscReq.[slot] <- ringCreate 64
+     if usbMscReq2.[slot] = 0 then usbMscReq2.[slot] <- ringCreate 64
+ 
++
++// --- Class devices: endpoint contexts from the kept config descriptor ---
++let usbClsTmpDci : int[] = Array.zeroCreate 32
++let usbClsTmpTy : int[] = Array.zeroCreate 32
++let usbClsTmpMp : int[] = Array.zeroCreate 32
++let usbClsTmpIv : int[] = Array.zeroCreate 32
++let usbClsTmpIf : int[] = Array.zeroCreate 32
++
++// xHCI endpoint type from bmAttributes + direction
++let usbClsEpType (attr: int) (dirIn: int) =
++    let t = attr &&& 3
++    if t = 1 then (if dirIn = 1 then 5 else 1)
++    elif t = 2 then (if dirIn = 1 then EP_BULK_IN else EP_BULK_OUT)
++    elif t = 3 then (if dirIn = 1 then EP_INTR_IN else 3)
++    else EP_CONTROL
++
++// Endpoint context Interval: HS/SS periodic = bInterval - 1 (2^n microframes);
++// FS iso = bInterval - 1 + 3; FS/LS interrupt = log2(bInterval ms * 8)
++let usbClsInterval (spd: int) (attr: int) (bInterval: int) =
++    let t = attr &&& 3
++    let bi = if bInterval < 1 then 1 else bInterval
++    if t = 0 || t = 2 then 0
++    elif spd = XSPEED_HIGH || spd = XSPEED_SUPER then (if bi > 16 then 15 else bi - 1)
++    elif t = 1 then (if bi > 16 then 18 else bi + 2)
++    else
++        let mutable n = 3
++        let mutable v = 1
++        while v * 2 <= bi && n < 10 do
++            v <- v * 2
++            n <- n + 1
++        n
++
++// Collect the endpoints of (ifNum, alt); ifNum = -1: alt `alt` of every
++// interface. Returns the count (<= 32) in usbClsTmp*.
++let usbClsCollect (slot: int) (ifNum: int) (alt: int) =
++    let b = bufAddr usbClsCfg.[slot]
++    let len = usbClsCfgLen.[slot]
++    let spd = xhciSlotSpeed.[slot]
++    let mutable n = 0
++    let mutable curIf = -1
++    let mutable curAlt = -1
++    let mutable pos = 0
++    while pos + 2 <= len do
++        let dl = ptrRead8 (b + pos)
++        let dt = ptrRead8 (b + pos + 1)
++        if dl < 2 then pos <- len
++        else
++            if dt = USB_DESC_INTERFACE && dl >= 9 then
++                curIf <- ptrRead8 (b + pos + 2)
++                curAlt <- ptrRead8 (b + pos + 3)
++            elif dt = USB_DESC_ENDPOINT && dl >= 7 && n < 32 && curAlt = alt && (ifNum < 0 || curIf = ifNum) then
++                let a = ptrRead8 (b + pos + 2)
++                let attr = ptrRead8 (b + pos + 3)
++                let dirIn = (a >>> 7) &&& 1
++                usbClsTmpDci.[n] <- (a &&& 15) * 2 + dirIn
++                usbClsTmpTy.[n] <- usbClsEpType attr dirIn
++                usbClsTmpMp.[n] <- ptrRead8 (b + pos + 4) ||| (ptrRead8 (b + pos + 5) <<< 8)
++                usbClsTmpIv.[n] <- usbClsInterval spd attr (ptrRead8 (b + pos + 6))
++                usbClsTmpIf.[n] <- curIf
++                n <- n + 1
++            pos <- pos + dl
++    n
++
++let usbClsWriteEp (inCtx: int) (dci: int) (ty: int) (mp: int) (intv: int) (ring: int) =
++    let maxp = mp &&& 0x7FF
++    let mult = if ty = 1 || ty = 5 || ty = 3 || ty = EP_INTR_IN then (mp >>> 11) &&& 3 else 0
++    let periodic = ty = 1 || ty = 5 || ty = 3 || ty = EP_INTR_IN
++    let mutable ep = structAt<XhciEpCtx> (inCtx + (dci + 1) * xhciCtxSize)
++    ep.epState <- 0
++    ep.rsvd0 <- 0
++    ep.mult <- mult
++    ep.maxPStreams <- 0
++    ep.rsvd1 <- 0
++    ep.interval <- intv
++    ep.rsvd2 <- 0
++    ep.rsvd3 <- 0
++    ep.cErr <- (if ty = 1 || ty = 5 then 0 else 3)
++    ep.epType <- ty
++    ep.rsvd4 <- 0
++    ep.maxBurstSize <- 0
++    ep.maxPacketSize <- maxp
++    ep.trDeqLo <- (ring &&& 0xFFFFFFFF) ||| 1
++    ep.trDeqHi <- (ring >>> 32) &&& 0xFFFFFFFF
++    ep.avgTrbLen <- (if periodic then maxp * (mult + 1) else 1024)
++    ep.maxESITPayload <- (if periodic then maxp * (mult + 1) else 0)
++    ep.dw5 <- 0
++    ep.dw6 <- 0
++    ep.dw7 <- 0
++
++// Drop endpoint entry state (no transfers left on it)
++let usbClsEpOff (idx: int) =
++    usbClsEpTy.[idx] <- 0
++    usbClsEpMp.[idx] <- 0
++    usbClsEpHalt.[idx] <- 0
++    if xhciTrBase.[idx] <> 0 then
++        pageFree xhciTrBase.[idx]
++        xhciTrBase.[idx] <- 0
++    xhciTrSz.[idx] <- 0
++
++// Highest configured DCI of a slot (EP0 = 1)
++let usbClsMaxDci (slot: int) =
++    let mutable m = 1
++    let mutable d = 2
++    while d < 32 do
++        if usbClsEpTy.[slot * 32 + d] <> 0 then m <- d
++        d <- d + 1
++    m
++
++// Configure Endpoint: drop the endpoints of `ifNum`'s current alt and add
++// those of `alt` (ifNum = -1: add alt `alt` of every interface). An endpoint
++// in both (same address in every alt) is dropped and added: reconfigured.
++// Rings and bookkeeping change only when the command succeeds, so a
++// bandwidth error leaves the old alt running. Returns the cc.
++let usbClsNewRing : int[] = Array.zeroCreate 32
++
++let usbClsConfigure (slot: int) (ifNum: int) (alt: int) =
++    let inCtx = xhciInCtx.[slot]
++    memzero inCtx 4096
++    let mutable drop = 0
++    if ifNum >= 0 then
++        let mutable d = 2
++        while d < 32 do
++            let idx = slot * 32 + d
++            if usbClsEpTy.[idx] <> 0 && usbClsEpIf.[idx] = ifNum then drop <- drop ||| (1 <<< d)
++            d <- d + 1
++    let n = usbClsCollect slot ifNum alt
++    let mutable add = 1
++    let mutable i = 0
++    while i < n do
++        let dci = usbClsTmpDci.[i]
++        if dci >= 2 then
++            let ring = pageAlloc ()
++            memzero ring 4096
++            usbClsNewRing.[dci] <- ring
++            usbClsWriteEp inCtx dci usbClsTmpTy.[i] usbClsTmpMp.[i] usbClsTmpIv.[i] ring
++            add <- add ||| (1 <<< dci)
++        i <- i + 1
++    let mutable maxDci = 1
++    let mutable d2 = 2
++    while d2 < 32 do
++        let on = usbClsEpTy.[slot * 32 + d2] <> 0 && (drop &&& (1 <<< d2)) = 0
++        if on || (add &&& (1 <<< d2)) <> 0 then maxDci <- d2
++        d2 <- d2 + 1
++    xhciInputCtrlCtx inCtx add drop
++    xhciWriteSlotCtx inCtx xhciSlotSpeed.[slot] 0 maxDci xhciSlotPort.[slot]
++    let cc = xhciCommand (inCtx &&& 0xFFFFFFFF) ((inCtx >>> 32) &&& 0xFFFFFFFF) 0 TRB_CONFIGURE_EP (slot <<< 24)
++    if cc = CC_SUCCESS then
++        let mutable d = 2
++        while d < 32 do
++            if (drop &&& (1 <<< d)) <> 0 then usbClsEpOff (slot * 32 + d)
++            d <- d + 1
++    let mutable j = 0
++    while j < n do
++        let dci = usbClsTmpDci.[j]
++        if dci >= 2 then
++            let idx = slot * 32 + dci
++            if cc = CC_SUCCESS then
++                if xhciTrBase.[idx] <> 0 then pageFree xhciTrBase.[idx]
++                xhciTrBase.[idx] <- usbClsNewRing.[dci]
++                xhciTrIdx.[idx] <- 0
++                xhciTrCycle.[idx] <- 1
++                xhciTrSz.[idx] <- 256
++                usbClsEpTy.[idx] <- usbClsTmpTy.[j]
++                usbClsEpMp.[idx] <- usbClsTmpMp.[j]
++                usbClsEpIf.[idx] <- usbClsTmpIf.[j]
++                usbClsEpHalt.[idx] <- 0
++            else pageFree usbClsNewRing.[dci]
++            usbClsNewRing.[dci] <- 0
++        j <- j + 1
++    cc
++
++// A device with an interface of a registered class: keep the whole config
++// descriptor, SET_CONFIGURATION, configure alt 0 of every interface.
++let usbClsEnumerate (slot: int) (configVal: int) (totalLen: int) (cls: int) =
++    let len = if totalLen > 4096 then 4096 else totalLen
++    let cb = bufAlloc 4096
++    if cb = 0 then 0
++    else
++    memzero (bufAddr cb) 4096
++    let cc = usbGetDescriptor slot USB_DESC_CONFIG 0 (bufAddr cb) len
++    if cc <> CC_SUCCESS && cc <> CC_SHORT_PACKET then
++        putS "[USB] class cfg read fail cc="
++        putd cc
++        nl ()
++        bufRelease cb
++        0
++    else
++    bufSetLen cb len
++    usbClsCfg.[slot] <- cb
++    usbClsCfgLen.[slot] <- len
++    usbClsCls.[slot] <- cls
++    let mutable i = 0
++    while i < 32 do
++        usbClsAlt.[slot * 32 + i] <- 0
++        usbClsEpTy.[slot * 32 + i] <- 0
++        usbClsEpHalt.[slot * 32 + i] <- 0
++        i <- i + 1
++    let sc = usbSetConfig slot configVal
++    let ec = usbClsConfigure slot (-1) 0
++    if usbClsReq.[slot] = 0 then usbClsReq.[slot] <- ringCreate 64
++    usbKind.[slot] <- USB_KIND_CLASS
++    putS "[USB] class device slot="
++    putd slot
++    putS " cls="
++    putx8 cls
++    putS " cfg="
++    putd len
++    putS " setcfg="
++    putd sc
++    putS " eps="
++    putd ec
++    nl ()
++    4
++
+ // --- Parse config descriptor and enumerate device ---
+ let mutable xhciDescBuf = 0
+ 
+@@ -906,6 +1263,7 @@
+     let mutable ifSubClass = 0
+     let mutable ifProtocol = 0
+     let mutable ifNum = 0
++    let mutable clsHit = 0
+     let mutable pos = 0
+     while pos < fetchLen - 1 do
+         let dLen = ptrRead8 (buf + pos)
+@@ -917,6 +1275,7 @@
+             ifClass <- ptrRead8 (buf + pos + 5)
+             ifSubClass <- ptrRead8 (buf + pos + 6)
+             ifProtocol <- ptrRead8 (buf + pos + 7)
++            if clsHit = 0 && usbClassRing.[ifClass &&& 0xFF] <> 0 then clsHit <- ifClass
+             putS "[XHCI] if="
+             putd ifNum
+             putS " cls="
+@@ -983,6 +1342,9 @@
+             numEps <- numEps + 1
+         pos <- pos + dLen
+ 
++    if clsHit <> 0 then usbClsEnumerate slot configVal totalLen clsHit
++    else
++
+     if numEps = 0 then 0
+     else
+ 
+@@ -1719,6 +2081,215 @@
+         let status = if st = 0 then 0 elif st < 0 then USB_EIO else st
+         usbReqComplete m status
+ 
++
++// --- Class requests (driver process) ---
++let TRB_STOP_EP = 15
++
++// Halted endpoint: Reset Endpoint + dequeue to our enqueue position
++let usbClsResetEp (slot: int) (dci: int) =
++    let _ = xhciCommand 0 0 0 TRB_RESET_EP ((slot <<< 24) ||| (dci <<< 16))
++    let idx = slot * 32 + dci
++    let deq = xhciTrBase.[idx] + xhciTrIdx.[idx] * 16
++    let _ = xhciCommand ((deq &&& 0xFFFFFFFF) ||| xhciTrCycle.[idx]) ((deq >>> 32) &&& 0xFFFFFFFF) 0 TRB_SET_TR_DEQ ((slot <<< 24) ||| (dci <<< 16))
++    usbClsEpHalt.[idx] <- 0
++
++// Complete every queued request of an endpoint entry
++let usbCeFlush (e: int) (status: int) =
++    while usbCeCount.[e] > 0 do
++        let m = usbCePop e
++        usbClsDone m status
++    usbCeTrbs.[e] <- 0
++
++let usbClsFlushIf (slot: int) (ifNum: int) (status: int) =
++    let mutable e = 0
++    while e < 32 do
++        let k = usbCeKey.[e]
++        if k <> 0 && k / 32 = slot && (ifNum < 0 || usbClsEpIf.[k] = ifNum) then
++            usbCeFlush e status
++            usbCeKey.[e] <- 0
++        e <- e + 1
++
++let usbClsCtrl (m: int) (slot: int) =
++    let p = msgPayload m
++    let setup = ptrRead64 (p + 16)
++    let bm = setup &&& 0xFF
++    let rq = (setup >>> 8) &&& 0xFF
++    let wl = ptrRead64 (p + 24) &&& 0xFFFF
++    let buf = ptrRead64 (p + 32)
++    let off = ptrRead64 (p + 56)
++    // SET_ADDRESS / SET_CONFIGURATION / SET_INTERFACE belong to the driver
++    let owned = (bm &&& 0x60) = 0 && (rq = 5 || rq = 9 || rq = 11)
++    if owned || (wl > 0 && (bufValid buf = 0 || off < 0 || off + wl > bufCap buf)) then usbClsReject m USB_EBADREQ
++    else
++        if wl > 0 then bufRetain buf else ptrWrite64 (p + 32) 0
++        let addr = if wl > 0 then bufAddr buf + off else 0
++        let cc = xhciControlXfer slot bm rq ((setup >>> 16) &&& 0xFFFF) ((setup >>> 32) &&& 0xFFFF) wl addr ((bm >>> 7) &&& 1)
++        if cc = 6 then usbClsResetEp slot 1
++        ptrWrite64 (p + 24) wl
++        usbClsDone m (usbCcStatus cc)
++
++let usbClsSetIf (m: int) (slot: int) =
++    let p = msgPayload m
++    let ifNum = ptrRead64 (p + 16) &&& 0xFF
++    let alt = (ptrRead64 (p + 16) >>> 8) &&& 0xFF
++    ptrWrite64 (p + 32) 0
++    usbClsFlushIf slot ifNum USB_ECANCELED
++    let cc = usbClsConfigure slot ifNum alt
++    if cc = 7 || cc = 8 then usbClsDone m USB_ENOSPC
++    elif cc <> CC_SUCCESS then usbClsDone m USB_EPROTO
++    else
++        usbClsAlt.[slot * 32 + ifNum] <- alt
++        let cc2 = xhciControlXfer slot 0x01 11 alt ifNum 0 0 0
++        if cc2 = 6 then usbClsResetEp slot 1
++        usbClsDone m (usbCcStatus cc2)
++
++// Queue a request on an endpoint entry; -1 when the queue / ring is full
++let usbCePush (slot: int) (dci: int) (m: int) (trbs: int) =
++    let e = usbCeGet (slot * 32 + dci)
++    if e < 0 || usbCeCount.[e] >= 16 || usbCeTrbs.[e] + trbs > 240 then -1
++    else
++        usbCeQ.[e * 16 + ((usbCeHead.[e] + usbCeCount.[e]) &&& 15)] <- m
++        usbCeCount.[e] <- usbCeCount.[e] + 1
++        usbCeTrbs.[e] <- usbCeTrbs.[e] + trbs
++        e
++
++let usbClsEpReady (slot: int) (dci: int) =
++    let idx = slot * 32 + dci
++    if usbClsEpTy.[idx] = 0 || xhciTrBase.[idx] = 0 then 0
++    else
++        if usbClsEpHalt.[idx] = 1 then usbClsResetEp slot dci
++        1
++
++let usbClsBulk (m: int) (slot: int) (dci: int) =
++    let p = msgPayload m
++    let len = ptrRead64 (p + 16)
++    let buf = ptrRead64 (p + 32)
++    let off = ptrRead64 (p + 56)
++    let a = if bufValid buf = 1 && off >= 0 && len > 0 && off + len <= bufCap buf then bufAddr buf + off else 0
++    if a = 0 || (a &&& 0xFFFF) + len > 0x10000 || (dci &&& 1) = 0 || usbClsEpReady slot dci = 0 then usbClsReject m USB_EBADREQ
++    elif usbCePush slot dci m 1 < 0 then usbClsReject m USB_EAGAIN
++    else
++        bufRetain buf
++        ptrWrite64 (p + 24) 0
++        xhciTrPut slot dci (a &&& 0xFFFFFFFF) ((a >>> 32) &&& 0xFFFFFFFF) len ((TRB_NORMAL <<< 10) ||| (1 <<< 5) ||| (1 <<< 2))
++        xhciRingDoorbell slot dci
++
++// One isoch TD (single TRB) of `len` bytes at `a`; HS: MaxBurst 0, so
++// TBC = packets - 1 and TLBPC = 0
++let usbClsIsoTrb (slot: int) (dci: int) (a: int) (len: int) (maxp: int) =
++    let pk = if maxp > 0 then (len + maxp - 1) / maxp else 1
++    let tbc = if pk < 1 then 0 elif pk > 4 then 3 else pk - 1
++    let ctrl = (5 <<< 10) ||| (1 <<< 5) ||| (1 <<< 2) ||| (tbc <<< 7) ||| (1 <<< 31)
++    xhciTrPut slot dci (a &&& 0xFFFFFFFF) ((a >>> 32) &&& 0xFFFFFFFF) len ctrl
++
++let usbClsIso (m: int) (slot: int) (dci: int) =
++    let p = msgPayload m
++    let n = ptrRead64 (p + 16)
++    let stride = ptrRead64 (p + 24)
++    let buf = ptrRead64 (p + 32)
++    let off = ptrRead64 (p + 56)
++    let res = ptrRead64 (p + 64)
++    let mp = usbClsEpMp.[slot * 32 + dci]
++    let esit = (mp &&& 0x7FF) * (((mp >>> 11) &&& 3) + 1)
++    let tdLen = if stride < esit then stride else esit
++    let okBuf = bufValid buf = 1 && bufValid res = 1 && off >= 0 && off + n * stride <= bufCap buf && n * 8 <= bufCap res
++    let a0 = if okBuf then bufAddr buf + off else 0
++    // no TD may cross a 64 KiB boundary
++    let cross = if stride <= 0 || 0x10000 % stride <> 0 || a0 % stride <> 0 then 1 else 0
++    if n < 1 || n > 32 || a0 = 0 || tdLen <= 0 || cross = 1 || usbClsEpTy.[slot * 32 + dci] <> 5 || usbClsEpReady slot dci = 0 then usbClsReject m USB_EBADREQ
++    elif usbCePush slot dci m n < 0 then usbClsReject m USB_EAGAIN
++    else
++        bufRetain buf
++        bufRetain res
++        ptrWrite64 (p + 24) tdLen
++        let mutable i = 0
++        while i < n do
++            usbClsIsoTrb slot dci (a0 + i * stride) tdLen (mp &&& 0x7FF)
++            i <- i + 1
++        xhciRingDoorbell slot dci
++
++let usbClsStop (m: int) (slot: int) (dci: int) =
++    let idx = slot * 32 + dci
++    ptrWrite64 (msgPayload m + 32) 0
++    if usbClsEpTy.[idx] = 0 || xhciTrBase.[idx] = 0 then usbClsDone m USB_EBADREQ
++    else
++        let cc = xhciCommand 0 0 0 TRB_STOP_EP ((slot <<< 24) ||| (dci <<< 16))
++        let deq = xhciTrBase.[idx] + xhciTrIdx.[idx] * 16
++        let _ = xhciCommand ((deq &&& 0xFFFFFFFF) ||| xhciTrCycle.[idx]) ((deq >>> 32) &&& 0xFFFFFFFF) 0 TRB_SET_TR_DEQ ((slot <<< 24) ||| (dci <<< 16))
++        let e = usbCeFind idx
++        if e >= 0 then
++            usbCeFlush e USB_ECANCELED
++            usbCeKey.[e] <- 0
++        usbClsDone m (if cc = CC_SUCCESS || cc = 19 then 0 else USB_EPROTO)
++
++let usbClsServe (m: int) =
++    let p = msgPayload m
++    let op = ptrRead64 p
++    let unit = ptrRead64 (p + 8)
++    let slot = (unit >>> 8) &&& 0x7F
++    let dci = unit &&& 0x1F
++    if usbClsTrace = 1 then
++        putS "[USB-CLS] op="
++        putd op
++        putS " slot="
++        putd slot
++        putS " dci="
++        putd dci
++        nl ()
++    if usbKind.[slot] <> USB_KIND_CLASS then usbClsReject m USB_EGONE
++    elif op = 10 then usbClsCtrl m slot
++    elif op = 11 then usbClsSetIf m slot
++    elif op = 12 || op = 13 then usbClsBulk m slot dci
++    elif op = 14 then usbClsIso m slot dci
++    elif op = 15 then usbClsStop m slot dci
++    else usbClsReject m USB_EBADREQ
++
++// Device gone: fail queued and waiting requests, tell the client
++let usbClsGone (slot: int) =
++    usbClsFlushIf slot (-1) USB_EGONE
++    let r = usbClsReq.[slot]
++    if r <> 0 then
++        let mutable m = ringTryRead r
++        while m > 0 do
++            usbClsReject m USB_EGONE
++            m <- ringTryRead r
++    let mutable i = 0
++    while i < 32 do
++        usbClsEpTy.[slot * 32 + i] <- 0
++        usbClsEpHalt.[slot * 32 + i] <- 0
++        i <- i + 1
++    let cr = usbClassRing.[usbClsCls.[slot] &&& 0xFF]
++    let dm = if cr <> 0 then msgAlloc 72 else 0
++    if dm <> 0 then
++        let p = msgPayload dm
++        ptrWrite64 p 2
++        ptrWrite64 (p + 8) (slot <<< 8)
++        ptrWrite64 (p + 32) 0
++        if ringTryWriteWake cr dm = 0 then msgRelease dm
++    if usbClsCfg.[slot] <> 0 then bufRelease usbClsCfg.[slot]
++    usbClsCfg.[slot] <- 0
++    usbClsCfgLen.[slot] <- 0
++
++// Configured class device: ATTACH to the client with a reference to the
++// config descriptor buf (the client releases it)
++let usbClsAttach (slot: int) =
++    let cr = usbClassRing.[usbClsCls.[slot] &&& 0xFF]
++    let m = if cr <> 0 then msgAlloc 72 else 0
++    if m <> 0 then
++        let p = msgPayload m
++        bufRetain usbClsCfg.[slot]
++        ptrWrite64 p 1
++        ptrWrite64 (p + 8) (slot <<< 8)
++        ptrWrite64 (p + 16) xhciSlotSpeed.[slot]
++        ptrWrite64 (p + 24) usbClsCfgLen.[slot]
++        ptrWrite64 (p + 32) usbClsCfg.[slot]
++        ptrWrite64 (p + 40) usbClsReq.[slot]
++        ptrWrite64 (p + 48) xhciSlotPort.[slot]
++        ptrWrite64 (p + 56) 0
++        if ringTryWriteWake cr m = 0 then
++            bufRelease usbClsCfg.[slot]
++            msgRelease m
++
+ let usbReqServe (m: int) =
+     let p = msgPayload m
+     let slot = (ptrRead64 (p + 8) >>> 8) &&& 0x7F
+@@ -1731,7 +2302,8 @@
+         putS " cnt="
+         putd (ptrRead64 (p + 24))
+         nl ()
+-    if usbKind.[slot] <> USB_KIND_MSC || usbMscReady.[slot] = 0 then usbReqReject m USB_ENODEV
++    if usbKind.[slot] = USB_KIND_CLASS then usbClsServe m
++    elif usbKind.[slot] <> USB_KIND_MSC || usbMscReady.[slot] = 0 then usbReqReject m USB_ENODEV
+     elif op = 1 then usbReqRw m slot 0
+     elif op = 2 then usbReqRw m slot 1
+     elif op = 3 then usbReqReject m 0
+@@ -1754,6 +2326,7 @@
+         if usbKind.[slot] = USB_KIND_MSC then
+             usbServeRing usbMscReq.[slot]
+             usbServeRing usbMscReq2.[slot]
++        if usbKind.[slot] = USB_KIND_CLASS then usbServeRing usbClsReq.[slot]
+         slot <- slot + 1
+ 
+ // --- attach / detach ---
+@@ -1793,6 +2366,7 @@
+     if k = USB_KIND_MSC then
+         let _ = usbMscAnnounce slot
+         ()
++    if k = USB_KIND_CLASS then usbClsAttach slot
+ 
+ let usbFreePage (a: int) =
+     if a <> 0 then pageFree a
+@@ -1838,6 +2412,7 @@
+         usbFreePage usbHidBuf.[slot]
+         usbHidBuf.[slot] <- 0
+         usbIntDci.[slot] <- 0
++    if k = USB_KIND_CLASS then usbClsGone slot
+     if k = USB_KIND_MSC then
+         usbDrainGone slot
+         let _ = usbMscGoneHook (slot <<< 8)
+@@ -1878,6 +2453,8 @@
+         if usbKind.[slot] = USB_KIND_MSC && usbMscReq.[slot] <> 0 then
+             e <- Choose(Recv usbMscReq.[slot], e)
+             e <- Choose(Recv usbMscReq2.[slot], e)
++        if usbKind.[slot] = USB_KIND_CLASS && usbClsReq.[slot] <> 0 then
++            e <- Choose(Recv usbClsReq.[slot], e)
+         slot <- slot + 1
+     e
+ 
+@@ -2061,6 +2638,7 @@
+         if tk <> 0 then
+             usbReqTrace <- 1
+             usbMscTrace <- 1
++            usbClsTrace <- 1
+         let k = usbStressKnob ()
+         if k >= 0x31 && k <= 0x39 then
+             let rounds = (k - 0x30) * 100

@@ -1,0 +1,64 @@
+--- a/os/gt_comp.fs
++++ b/os/gt_comp.fs
+@@ -74,26 +74,26 @@
+ let GT_E_BANNED = -4
+ 
+ // Common request fields (first in every GT request, 24 bytes).
+-[<Struct>]
++[<Struct; RawOverlay>]
+ type GtHdr = { mutable Cid: int; mutable Tag: int; mutable InFence: int; mutable HPad: int; mutable ReplyRing: int64 }
+-[<Struct>]
++[<Struct; RawOverlay>]
+ type GtReqAlloc = { mutable ACid: int; mutable ATag: int; mutable AInFence: int; mutable AHPad: int; mutable AReplyRing: int64
+                     mutable Bytes: int; mutable Flags: int; mutable Align: int; mutable APad: int }
+-[<Struct>]
++[<Struct; RawOverlay>]
+ type GtReqBo = { mutable BCid: int; mutable BTag: int; mutable BInFence: int; mutable BHPad: int; mutable BReplyRing: int64
+                  mutable Bo: int; mutable BPad: int }
+-[<Struct>]
++[<Struct; RawOverlay>]
+ type GtReqBoFree = { mutable FrCid: int; mutable FrTag: int; mutable FrInFence: int; mutable FrHPad: int; mutable FrReplyRing: int64
+                      mutable FrBo: int; mutable FrPad: int }
+-[<Struct>]
++[<Struct; RawOverlay>]
+ type GtReqKLoad = { mutable KCid: int; mutable KTag: int; mutable KInFence: int; mutable KHPad: int; mutable KReplyRing: int64
+                     mutable PkgBuf: int64; mutable PkgBytes: int; mutable KPad: int }
+ // GT_BATCH: these fields, then N op slots of GT_SLOT_BYTES each (K's
+ // Tail = GtOp: size covers header + fields + N slots; tail at +40).
+-[<Struct>]
++[<Struct; RawOverlay>]
+ type GtReqBatch = { mutable QCid: int; mutable QTag: int; mutable QInFence: int; mutable QHPad: int; mutable QReplyRing: int64
+                     mutable N: int; mutable QPad: int }
+-[<Struct>]
++[<Struct; RawOverlay>]
+ type GtReply = { mutable Status: int; mutable Fence: int; mutable RTag: int; mutable Val: int; mutable Val2: int64 }
+ let gtReqBatchBytes = 32            // GtReqBatch fields
+ let gtMsgHdrBytes = 8
+@@ -106,22 +106,22 @@
+     ptrWrite32 (msgPayload m + 4) 0                 // layout hash: filled by fsc once [<Message>] lands
+     gtMsgFields m
+ // Surface view: 7 ints.  Op slots place surfaces at fixed offsets.
+-[<Struct>]
++[<Struct; RawOverlay>]
+ type GtSurf = { mutable SBo: int; mutable SOff: int; mutable SPitch: int; mutable SFmt: int
+                 mutable SW: int; mutable SH: int; mutable STiling: int }
+ // Op slots (first dword = kind):
+ //   fill   : Kind, Color, Surf @8, X,Y,RW,RH @36
+ //   copy   : Kind, Pad, Src @8, Dst @36, SX,SY,DX,DY,RW,RH @64
+ //   kernel : Kind, Kid, NSurf, Pad, S0..S3 @16 (28 bytes each), X,Y,RW,RH @128, P0..P7 @144
+-[<Struct>]
++[<Struct; RawOverlay>]
+ type GtOpFill = { mutable FKind: int; mutable FColor: int
+                   mutable FBo: int; mutable FOff: int; mutable FPitch: int; mutable FFmt: int; mutable FW: int; mutable FH: int; mutable FTiling: int
+                   mutable FX: int; mutable FY: int; mutable FRW: int; mutable FRH: int }
+-[<Struct>]
++[<Struct; RawOverlay>]
+ type GtOpCopyRect = { mutable CSX: int; mutable CSY: int; mutable CDX: int; mutable CDY: int; mutable CRW: int; mutable CRH: int }
+-[<Struct>]
++[<Struct; RawOverlay>]
+ type GtOpKernelHdr = { mutable XKind: int; mutable XKid: int; mutable XNSurf: int; mutable XPad: int }
+-[<Struct>]
++[<Struct; RawOverlay>]
+ type GtRect = { mutable RX: int; mutable RY: int; mutable RRW: int; mutable RRH: int }
+ 
+ let gtOpCopySrc = 8

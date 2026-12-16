@@ -1,0 +1,49 @@
+RB3 overlay (wind-down 2026-12-16 ~11:30). Three sets were ready but NOT submitted; each was waiting
+for a dependency to be pending in the wave queue. Nothing here is in a pending set.
+
+Files in os/ and scripts/ are the FINAL combined state with RB3.6 + RB3.10 + RB3.12 applied on top of
+the chain (full files, repo-relative). os/files.txt is NOT included as a file (only a fragment was
+available); its change is in patches/RB3.10-base.patch: move os/rt_str.fs (and its comment) ahead of
+os/base.fs.
+
+patches/ holds each set as its own patch, made against the composed chain files (use with
+`w selftest <label> - --patch P --after CHAIN --desc ... --test ...`, then `w submit` with identical args;
+runset.sh in handoff/RB3/ does both).
+
+1. RB3.6  patches/RB3.6-guard.patch   --after RB3.8,RC.29   (RC.29 was still in selftest)
+   rt.fs: real guard pages. rtSpawn/startCpu unmap the page under each stack with RC.29's
+   pageGuardP (4096 bytes, page-aligned); rtProcReap remaps it WB (pageMapIdentityRangeWbP) BEFORE
+   freeing (RC-SHOOTDOWN; pageGuardP is only correct because the frame stays allocated until then).
+   test_rt_rbt.sh stand-ins gain pageGuardP / pageMapIdentityRangeWbP.
+   Claims: bash scripts/test_rt_rbt.sh ; bash -c "tools/build/b path efi"
+   State: test_rt_rbt PASS locally (rbtc 6ff3880a and 4191659f). Rebased onto rt.fs after RB3.8; RB3.11
+   (submitted) touches a different region, applies with offset. fsc efi not yet run (selftest does it).
+   Z's IST/#DF set chains --after RB3.6.
+
+2. RB3.10 patches/RB3.10-base.patch  --after Z.7,RB3.9,RB3.8,RC.33
+   (needs Z's REPLACEMENT Z.7, retyped on RC.22: base side = trackZ/z7base/os/base.fs; and RC.33)
+   base.fs port to the layer: no raw intrinsics (hw.fs uartConsole/uartTxReady/uartThr, 16550 init
+   offsets named in base.fs, com1 gone; addr.fs k*; putS through rt_str.fs). Lock words, SMP log line
+   buffers, first log ring, keyboard queue -> raw base block carved from putcLineInit's pages
+   (putcLinePages += baseRawPages=20), so kernel.fs is unchanged. Before putcLineInit: BSP only, locks
+   skipped, log ring bytes not kept (serial still has them), key events dropped. putd uses literal
+   divisors only (rbt #54). files.txt: rt_str.fs ahead of base.fs. stubs.fs: exception patch-slot
+   comment fixed (+3/+5). New claim scripts/test_base_noalloc_rbt.sh (NoAllocArg probe over
+   putc/putd/putx*/nl/putcNow/putFlush + no raw intrinsics in base.fs; negative-tested: a hook call in
+   putc makes it FAIL).
+   Claims: bash scripts/test_base_noalloc_rbt.sh ; bash scripts/test_os_linetest.sh ;
+           bash -c "tools/build/b path efi"
+   Desc must carry: REMOVES Z: ..., REMOVES Z.3: ..., REMOVES Z.7: ..., REMOVES RB7.9: files.txt rt_str
+   comment, REMOVES RB3.5: stubs.fs slot comment (see wait310.sh in handoff/RB3 for the full text).
+   State: rbtc compile + NoAlloc claim PASS locally with rbtc 4191659f and 11503d06. NOT yet built with
+   fsc (efi) or booted (linetest): first real check is the selftest. If Z.7's final base.fs differs
+   from z7base, regenerate the base.fs hunk against the composed file (probe selftest trick: a claim
+   that copies os/*.fs out of the selftest tree).
+
+3. RB3.12 patches/RB3.12-strun.patch --after RB3.10,RC.33
+   rbt_prelude.fs: rbt-only stub strCharUnchecked (str_char_unchecked, rbt 11503d06, RB2).
+   rt_str.fs rbt strByteAt reads code units with it (no throw, no alloc). test_base_noalloc_rbt.sh adds
+   putS (non-ASCII) to the probe.
+   Claims: bash scripts/test_base_noalloc_rbt.sh ; bash scripts/test_rbt_prelude.sh ;
+           bash -c "tools/build/b path efi"
+   State: PASS locally with rbtc 11503d06 (incl. putS). Needs the RC.33 pin.

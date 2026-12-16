@@ -11,4 +11,4 @@ while read -r f; do
   [[ -z $f || $f == \#* ]] && continue
   if [[ $f == os/* && -f ${SRC:-$S}/$f ]]; then A+=("${SRC:-$S}/$f"); else A+=("$R/$f"); fi
 done < "$L"
-"$R/tools/build/b" slot -- "$FSC" --emit-pe ${OUT:-$S/efi/BOOTX64.EFI} "${A[@]}"
+"$R/tools/build/b" slot --remote-ok -- "$FSC" --emit-pe ${OUT:-$S/efi/BOOTX64.EFI} "${A[@]}"

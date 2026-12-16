@@ -1,0 +1,41 @@
+AV handoff: unsubmitted work (2026-12-16 wind-down)
+
+overlay/  = candidate set AV.2 (NOT submitted). Repo-relative paths. It is a
+            complete fakeamd/ tree, so it supersedes pending set AV
+            (AV/1216-043818-585248), plus:
+            - scripts/test_fakeamd_model.sh;
+            - harness/multi/multi.sh, which is master's (e801f8b) plus the
+              dev_fw_filter hunk. It was rebased today after w refused a stale
+              copy that dropped R's hostfiles.sh lines.
+  State:  builds (the NativeAOT .so and the Core self-test).
+          Tested:
+          - run r5n (AMD_REBIND=0) PASSED the strict amd_verdict: amdgpu init
+            complete, all ring/IB tests, test_ib passed, all 15 rings'
+            fences signalled, HWLINT 0;
+          - the Core self-test (FakeAmd.Tests) PASSES.
+          The w selftest of AV.2 never ran: it sat queued for a slot and was
+          killed at wind-down.
+  Submit as:
+    w selftest AV.2 overlay --test 'scripts/test_fakeamd_model.sh' --test 'AMD_REBIND=0 bash harness/multi/multi.sh --mode linux vega'
+    then the same with `w submit AV.2 overlay --after AV ...`
+  The title and description must say that it covers the FIRST BIND ONLY and
+  that unbind/rebind is not covered yet (main's ruling).
+
+overlay-diag/ = two files that differ from overlay/: diagnostics only, for
+            the rebind investigation. Not tested in a boot (run r6 was killed
+            while still queued).
+            - fakeamd/Core/Gmc.fs logs the first 16 VM faults per hub.
+            - fakeamd/Native/Host.fs counts DMA failures and logs "DMA works
+              again after N failed transfer(s)" (it was "further failures not
+              logged").
+            Apply on top of overlay/ to debug rebind.
+            Do NOT put the engine timer guard back unless a run shows a lost
+            timer (main's ruling); it has already been removed.
+
+tools/    cycle.sh / cycle2.sh are the scratch build+boot loops; edit the AV
+          paths. desprintf.py converts sprintf to $"" interpolation.
+specs/    Notes derived from the Linux v7.0 amdgpu source: VBIOS/VFCT layout,
+          PSP/SMU, SOC/GMC/IH, GFX/SDMA/VCN.
+firmware-sha256.txt  host /lib/firmware/amdgpu raven_* and picasso_*
+          (linux-firmware 20260319.git217ca6e4.1ubuntu). This is a hash record
+          only; never commit the blobs.

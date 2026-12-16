@@ -1,0 +1,550 @@
+SPEC: VBIOS (AtomBIOS / atomfirmware) image for an emulated AMD Raven/Picasso APU
+=================================================================================
+Target: PCI 1002:15DD (Raven) / 1002:15D8 (Picasso), CHIP_RAVEN | AMD_IS_APU
+(amdgpu_drv.c:2099-2100), GC 9.1.0, NBIO 7.0.0, MP0 10.0.0, MP1 10.0.0, DCN 1.0.
+Source: Linux v7.0.
+
+Path abbreviations used in citations:
+  A/  = trackAV/linux/drivers/gpu/drm/amd/amdgpu/
+  I/  = trackAV/linux/drivers/gpu/drm/amd/include/
+  P/  = trackAV/linux/drivers/gpu/drm/amd/pm/
+  X/  = trackAV/extra/   (single files fetched from v7.0: display/dc/bios/bios_parser2.c,
+        command_table2.c, command_table_helper2.c, bios_parser_helper.c,
+        bios_parser_interface.c, core/dc.c, amdgpu_dm/amdgpu_dm.c,
+        clk_mgr/dcn10/rv1_clk_mgr.c, clk_mgr/dce100/dce_clk_mgr.c,
+        resource/dcn10/dcn10_resource.c)
+Struct offsets below were not hand-computed: they were printed by compiling the
+real v7.0 headers with gcc (trackAV/offs/o1.c, o2.c; all structs are #pragma pack(1),
+I/atomfirmware.h:214, I/atombios.h:191,9245).
+
+Everything is little-endian. "LE16/LE32" = little-endian 16/32-bit.
+
+-------------------------------------------------------------------------------
+0. EXECUTIVE SUMMARY: FATAL vs. TOLERATED
+-------------------------------------------------------------------------------
+For CHIP_RAVEN the VBIOS is mandatory:
+  amdgpu_device_get_vbios_flags() returns 0 for Raven (aid_mask==0) (A/amdgpu_device.c:1556-1565),
+  so in early init "if (!amdgpu_get_bios(adev) && !optional) return -EINVAL"
+  (A/amdgpu_device.c:2763-2770), and amdgpu_atombios_init() failure is fatal
+  (A/amdgpu_device.c:2777-2787).
+  adev->is_atom_fw = (asic_type >= CHIP_VEGA10) -> TRUE for Raven (A/amdgpu_bios.c:540-541),
+  so all atomfirmware (v3.x-format) paths are used, NOT the legacy atombios ones.
+
+FATAL (probe fails):
+  F1  No image found by any APU method (VFCT, VRAM BAR, ROM BAR, platform ROM):
+      dev_err "Unable to locate a BIOS ROM" (A/amdgpu_bios.c:459-460) -> -EINVAL.
+  F2  check_atom_bios() fails (55 AA, header ptr at 0x48, "ATOM"/"MOTA" at hdr+4)
+      (A/amdgpu_bios.c:50-85).
+  F3  amdgpu_atom_parse() fails: CU16(0)!=0xAA55, " 761295520" not at 0x30, or "ATOM"
+      not at hdr+4 (A/atom.c:1538-1558) -> amdgpu_atombios_init returns -ENOMEM ->
+      "amdgpu_atombios_init failed" (A/amdgpu_atombios.c:1914-1918, A/amdgpu_device.c:2778-2786).
+      Note: parse requires "ATOM" exactly; "MOTA" passes check_atom_bios but fails parse.
+  F4  None of firmwareinfo / smu_info / umc_info present -> amdgpu_atomfirmware_get_clock_info
+      returns -EINVAL -> "amdgpu_atomfirmware_get_clock_info failed" -> goto failed
+      (A/amdgpu_atomfirmware.c:801-895, A/amdgpu_device.c:4708-4716).
+  F5  If the driver decides to POST (BIOS_SCRATCH_7 bit 9 clear, see section 4):
+      firmwareinfo missing/zero bootup_sclk or bootup_mclk, or ASIC_Init command-table
+      slot == 0 -> amdgpu_atom_asic_init returns 1 -> "gpu post error!" (A/atom.c:1590-1602,
+      A/amdgpu_device.c:4694-4705).
+  F6  displayobjectinfo (legacy name Object_Header) PRESENT but DC firmware parser cannot
+      construct (ROM header rev < 2.2, object table not v1.4/v1.5, tables outside
+      bios[2]*512) -> dc_create fails -> amdgpu_dm_init returns -EINVAL -> dm hw_init fails
+      (X/bios_parser2.c:3694-3787, X/dc.c:1129-1135, X/amdgpu_dm.c:2015-2023,2206-2209).
+TOLERATED (with quiet fallbacks):
+  - displayobjectinfo slot == 0: DM is skipped with drm_info "No object header, skipping DM"
+    (-ENOENT => block marked invalid, not an error) (X/amdgpu_dm.c:5906-5919,
+    A/amdgpu_device.c:2741-2744). => a "headless" VBIOS is a valid first milestone.
+  - integratedsysteminfo missing: gmc vram_width/vram_type stay 0 (width then from DF)
+    (A/gmc_v9_0.c:1856-1884); prints "RAM width 0bits UNKNOWN"-style line (A/amdgpu_object.c:1078-1080).
+  - smu_info missing: spll.reference_freq stays 0 -> soc15_get_xclk()=0 -> userspace
+    gpu_counter_freq 0 (A/soc15.c:345-360, A/amdgpu_kms.c:957). Not fatal but wrong.
+  - vram_usagebyfirmware missing: 20 KiB atom scratch (A/amdgpu_atomfirmware.c:203-211).
+  - IIO table missing: fine as long as image byte 0x0004 != 0x01 (section 2.3).
+  - gfx_info, umc_info, vram_info, lcd_info, gpio_pin_lut, dce_info: not read by
+    non-display code on Raven.
+
+-------------------------------------------------------------------------------
+1. HOW THE IMAGE IS FETCHED ON AN APU (amdgpu_bios.c)
+-------------------------------------------------------------------------------
+1.1 Order (amdgpu_get_bios_apu, A/amdgpu_bios.c:437-464):
+   1) ACPI VFCT          -> "Fetched VBIOS from VFCT"            (dev_info, :440)
+   2) VRAM BAR (BAR0)    -> "Fetched VBIOS from VRAM BAR"        (:445)
+   3) PCI ROM BAR        -> "Fetched VBIOS from ROM BAR"         (:450)
+   4) platform ROM (pdev->rom) -> "Fetched VBIOS from platform"  (:455)
+   else dev_err "Unable to locate a BIOS ROM" (:459)  [FATAL F1]
+   (amdgpu_soc15_read_bios_from_rom refuses APUs: A/amdgpu_bios.c:560-562; ATRM is dGPU-only.)
+   Note: for APUs the VRAM-BAR path does NOT call need_post (A/amdgpu_bios.c:108-110); it copies
+   the first 256 KiB of BAR0 (A/amdgpu_bios.c:106,113-142). Alternate delivery: put the image at
+   FB offset 0. VFCT is the primary/preferred path.
+
+1.2 amdgpu_acpi_vfct_bios (A/amdgpu_bios.c:374-429)
+   - acpi_get_table("VFCT", 1, &hdr): first VFCT instance (:381). The table must be reachable
+     through RSDT/XSDT. (Recommend a correct ACPI checksum: ACPICA validates it at install and
+     warns otherwise; amdgpu itself does not check it.)
+   - tbl_size = hdr->Length; if tbl_size < sizeof(UEFI_ACPI_VFCT)=0x4C -> dev_info "ACPI VFCT
+     table present but broken (too short #1),skipping" (:383-387).
+   - offset = VBIOSImageOffset (:390). Loop while offset < tbl_size (:392):
+       hdr at offset; offset += 0x1C; if > tbl_size -> "image header truncated" (:396-400)
+       offset += ImageLength; if > tbl_size -> "image truncated" (:402-406)
+       MATCH iff ImageLength != 0 && PCIBus == pdev->bus->number && PCIDevice == PCI_SLOT(devfn)
+             && PCIFunction == PCI_FUNC(devfn) && VendorID == pdev->vendor (0x1002)
+             && DeviceID == pdev->device (0x15DD or 0x15D8)   (:408-413)
+       on match: adev->bios = kmemdup(VbiosContent, ImageLength); check_atom_bios(ImageLength);
+                 adev->bios_size = ImageLength; success (:414-423)
+     Non-matching entries are skipped (loop continues). No match -> dev_info "ACPI VFCT table
+     present but broken (too short #2),skipping" (:427) and fall through to VRAM BAR.
+   - NOT checked: ACPI revision/OEM fields, TableUUID, Lib1ImageOffset, SSVID, SSID, Revision.
+   - Bus number compared is the Linux-enumerated bus number of the iGPU.
+
+1.3 VFCT byte layout (I/atombios.h:9245-9303, pack(1); sizes from gcc):
+   ACPI header (AMD_ACPI_DESCRIPTION_HEADER, 0x24 bytes):
+     0x00 "VFCT"  0x04 Length(LE32, whole table)  0x08 Revision(u8)  0x09 Checksum(u8)
+     0x0A OemId[6] 0x10 OemTableId[8] 0x18 OemRevision 0x1C CreatorId 0x20 CreatorRevision
+   UEFI_ACPI_VFCT body:
+     0x24 TableUUID[16]
+     0x34 VBIOSImageOffset (LE32)  -> offset from table start to first GOP_VBIOS_CONTENT; use 0x4C
+     0x38 Lib1ImageOffset (LE32)   -> unused by Linux; 0
+     0x3C Reserved[4] (16 bytes)
+     sizeof(UEFI_ACPI_VFCT) = 0x4C
+   GOP_VBIOS_CONTENT at VBIOSImageOffset (VFCT_IMAGE_HEADER = 0x1C bytes):
+     +0x00 PCIBus      (LE32)
+     +0x04 PCIDevice   (LE32)
+     +0x08 PCIFunction (LE32)
+     +0x0C VendorID    (LE16) = 0x1002
+     +0x0E DeviceID    (LE16) = 0x15DD / 0x15D8
+     +0x10 SSVID (LE16) +0x12 SSID (LE16)   (not checked)
+     +0x14 Revision (LE32)                  (not checked)
+     +0x18 ImageLength (LE32)
+     +0x1C VbiosContent[ImageLength]
+   With VBIOSImageOffset=0x4C the ROM image starts at table offset 0x68.
+   Table Length must be >= 0x68 + ImageLength.
+
+1.4 check_atom_bios(size) (A/amdgpu_bios.c:50-85) - the only validation on the VFCT path:
+   - size >= 0x49
+   - bios[0]==0x55 && bios[1]==0xAA (A/amdgpu_bios.c:44)
+   - hdr = LE16 at 0x48, must be != 0
+   - size >= hdr+4 (note: then reads 4 bytes at hdr+4 - keep hdr+8 <= size)
+   - bytes hdr+4..hdr+7 == "ATOM" (or "MOTA", but see F3)
+   NOT checked here: " 761295520", bios[2] length byte, PCIR, ROM checksum.
+   (" 761295520" at 0x30 IS checked later by amdgpu_atom_parse, A/atom.c:1543-1549, and by the
+   dGPU-only read_bios_from_rom path A/amdgpu_bios.c:195-199.)
+
+1.5 Image size rules
+   - amdgpu core never bounds-checks table reads (CU8/CU16/CU32 are raw array reads,
+     I/atom-bits.h:28-46). Every offset referenced must lie inside the image.
+   - Version/PN string searches read up to offset 1024+64 (A/atom.c:1447,1484-1491) ->
+     image must be >= 0x0440 bytes in any case; realistically use 64 KiB.
+   - DC's firmware parser sets bios_size = bios[2] * 512 (X/bios_parser2.c:90,3712) and its
+     GET_IMAGE() returns NULL unless offset+sizeof < bios_size (strict <)
+     (X/bios_parser_helper.c:36-44). => bios[2] MUST be set so that bios[2]*512 covers every
+     display table + 1 byte. Max representable 255*512 = 0x1FE00.
+   - Recommended: ImageLength = 0x10000, bios[2] = 0x80. Keep ImageLength == bios[2]*512.
+
+-------------------------------------------------------------------------------
+2. PARSE: amdgpu_atom_parse / amdgpu_atombios_init (atom.c, amdgpu_atombios.c)
+-------------------------------------------------------------------------------
+2.1 Legacy-ROM-area fields (offsets in the image) used by amdgpu_atom_parse (A/atom.c:1523-1586),
+    constants in A/atom.h:32-55 and I/atomfirmware.h:202-225:
+   0x0000 LE16 == 0xAA55 (bytes 55 AA)                       A/atom.c:1538 [FATAL]
+   0x0002 u8 image size in 512-byte units (DC only, see 1.5)  X/bios_parser2.c:3712
+   0x002F u8 OFFSET_TO_GET_ATOMBIOS_NUMBER_OF_STRINGS          A/atom.c:1342,1437
+   0x0030 " 761295520" (10 chars, strncmp, no NUL needed)      A/atom.c:1543-1549 [FATAL]
+   0x0048 LE16 ATOM ROM header offset (OFFSET_TO_ATOM_ROM_HEADER_POINTER) A/atom.c:1551,1481
+   0x0050 14-byte date "MM/DD/YY HH:MM" (OFFSET_TO_VBIOS_DATE) A/atom.c:1376-1402
+   0x006E LE16 OFFSET_TO_GET_ATOMBIOS_STRING_START             A/atom.c:1344-1345,1438-1439,1477-1478
+   0x0080 part-number string used only if [0x2F]==0 (OFFSET_TO_VBIOS_PART_NUMBER) A/atom.c:1443
+
+2.2 ROM header (struct atom_rom_header_v2_2, I/atomfirmware.h:243-262; size 0x28):
+   +0x00 structuresize LE16 (=0x28)  +0x02 format_revision (=2)  +0x03 content_revision (=2)
+   +0x04 "ATOM"                                     [FATAL F2/F3]
+   +0x08 bios_segment_address  +0x0A protectedmodeoffset
+   +0x0C configfilenameoffset  (ATOM_ROM_CFG_PTR, used for build string, A/atom.c:1510)
+   +0x0E crc_block_offset +0x10 vbios_bootupmessageoffset +0x12 int10_offset
+   +0x14 pcibusdevinitcode +0x16 iobaseaddress +0x18 subsystem_vendor_id +0x1A subsystem_id
+   +0x1C pci_info_offset
+   +0x1E masterhwfunction_offset (ATOM_ROM_CMD_PTR)  -> ctx->cmd_table  (A/atom.c:1560)
+   +0x20 masterdatatable_offset  (ATOM_ROM_DATA_PTR) -> ctx->data_table (A/atom.c:1561)
+   +0x22 reserved  +0x24 pspdirtableoffset (LE32; no reader found in amdgpu/pm/DC)
+   amdgpu core does not check the ROM header revision. DC does: requires
+   format_revision>=2 AND content_revision>=2 (each &0x3f) (X/bios_parser2.c:115-133,3729-3731)
+   -> use exactly 2.2 (e.g. 3.1 would FAIL the minor>=2 test).
+   The legacy struct _ATOM_ROM_HEADER used at A/atom.c:1568-1571 has usMasterDataTableOffset
+   at the same +0x20 (gcc-verified).
+
+2.3 IIO index (A/atom.c:1312-1326, 1562-1566)
+   atom_index_iio(ctx, LE16(data_table + 0x32) + 4): 0x32 = master-data-table slot
+   "indirectioaccess" (index 23). ctx->iio (512 B) is always allocated; then
+   while (byte[base] == ATOM_IIO_START(1)) { iio[byte[base+1]] = base+2; walk ops until
+   ATOM_IIO_END(9); base += 3 }. Ops lengths {1,2,3,3,3,3,4,4,4,3} (A/atom.c:1312).
+   - IIO table is NOT required. If slot==0 then base = 4: image byte 0x0004 must NOT be 0x01
+     (else garbage is walked). If provided, it is only needed by bytecode that uses
+     indirect IO modes (io_mode 0x80|n, A/atom.c:206-219,487-498).
+   - Recommendation: slot = 0 and byte[4] = 0x00, or a 5-byte IIO table
+     {LE16 5, 1, 1, 0x00}: first post-header byte != 1 ends the loop.
+   - kzalloc failure is the only failure here (-> parse returns NULL).
+
+2.4 firmware revision for ctx->version (A/atom.c:1568-1577): if master data table slot
+   FirmwareInfo (+0x0C) != 0, ctx->version = LE32 at firmwareinfo+4 (= firmware_revision).
+   Exposed via AMDGPU_INFO_VBIOS (A/amdgpu_kms.c:1128-1138). Any value; suggest nonzero.
+
+2.5 Strings (all informational, but some can CRASH if malformed):
+   atom_get_vbios_name (A/atom.c:1328-1374):
+     n = byte[0x2F]; if n==0 -> name "--N/A--". Else c = image + LE16[0x6E]; skip n NUL-
+     terminated strings; skip 2 bytes (expected 0D 0A); name = strnlen(c, 63) bytes; trailing
+     spaces trimmed. HAZARD: if the name is empty, the trim loop reads before ctx->name
+     (A/atom.c:1370-1372) -> ensure a non-empty name after CRLF when n != 0.
+   atom_get_vbios_pn (A/atom.c:1427-1467): if byte[0x2F]!=0, pn = image+LE16[0x6E] (= first
+     string) else image+0x80. If that byte is 0 -> search "ATOMBIOS" in [3..1024]; if NOT
+     FOUND the code does NULL+8 and then dereferences it (A/atom.c:1446-1453) -> KERNEL OOPS.
+     => PN string must be non-empty. Copies chars in [' '..'z'], max 43 (I/atomfirmware.h:204).
+     Logs drm_info "ATOM BIOS: <pn>" (A/atom.c:1466) - the expected log line.
+     Avoid "D16406"/"D36002"/"D161"/"D163"/"D673"/"D707" substrings (vega20/server quirks:
+     A/amdgpu_ras.c:4022-4026, A/amdgpu_fru_eeprom.c:67-70, A/amdgpu_ras_eeprom.c:204-223;
+     none of these paths run on an APU anyway).
+   atom_get_vbios_date (A/atom.c:1376-1402): from 0x50 "MM/DD/YY HH:MM" -> "20YY/MM/DD HH:MM".
+   atom_get_vbios_version (A/atom.c:1469-1499): start=LE16[0x6E], end=LE16[0x48]; if end<=start
+     use [3..1024]; find "ATOMBIOSBK-AMD" (I/atomfirmware.h:203); copy 32 bytes from match+18
+     (i.e. after "ATOMBIOSBK-AMD VER") into vbios_ver_str. Absent -> empty string, no log.
+   atom_get_vbios_build (A/atom.c:1501-1521): str = image + LE16[hdr+0x0C]; skip config-file
+     string, skip change-list string (both bounded by hdr); build_num = next string,
+     len=min(hdr-str,32). Shown as sysfs vbios_build only if non-empty
+     (A/amdgpu_atombios.c:1837-1850). sysfs vbios_version shows vbios_pn (:1807-1816).
+   None of the string fields produces a warning when absent (except the PN crash hazard).
+
+2.6 amdgpu_atombios_init, atom_fw branch (A/amdgpu_atombios.c:1897-1933):
+   a) amdgpu_atomfirmware_scratch_regs_init (A/amdgpu_atomfirmware.c:88-103):
+      if firmwareinfo present: adev->bios_scratch_reg_offset = LE32 firmwareinfo+0x18
+      (bios_scratch_reg_startaddr, "1st bios scratch register dword address").
+      If firmwareinfo absent the offset stays 0 and need_post would read MMIO dword 7 (bogus).
+      Nothing is written to scratch registers here (unlike legacy path :1575-1595).
+   b) amdgpu_atomfirmware_allocate_fb_scratch (A/amdgpu_atomfirmware.c:173-212): see 3.4.
+   c) firmware_flags = firmwareinfo.firmware_capability if frev==3&&crev>=1 (or frev>3)
+      (A/amdgpu_atomfirmware.c:47-70, cached A/amdgpu_atombios.c:1925-1926).
+   The legacy amdgpu_atombios_scratch_regs_init / allocate_fb_scratch are NOT used on Raven.
+
+2.7 Master tables: lookups use amdgpu_atom_parse_data_header / parse_cmd_header
+   (A/atom.c:1618-1654): slot = LE16 at (table + 4 + 2*index); slot 0 => "absent"; for a data
+   table size=LE16[slot], frev=byte[slot+2], crev=byte[slot+3]. These read slots WITHOUT
+   checking the master table's own size: both master tables MUST exist (cmd_table==0 would make
+   parse_cmd_header read image bytes 4.. as slots). Index = offsetof(list, field)/2
+   (A/amdgpu_atomfirmware.h:27).
+   atom_master_data_table_v2_1 (size 0x4A) slot offsets (from table start):
+     0x06 multimedia_info  0x08 smc_dpm_info  0x0C firmwareinfo  0x10 lcd_info
+     0x14 smu_info  0x1A vram_usagebyfirmware  0x1C gpio_pin_lut  0x20 gfx_info
+     0x22 powerplayinfo  0x24 (sw_datatable16 = legacy GPUVirtualizationInfo)
+     0x30 displayobjectinfo (= legacy Object_Header)  0x32 indirectioaccess  0x34 umc_info
+     0x3A dce_info  0x3C vram_info  0x40 integratedsysteminfo  0x42 asic_profiling_info
+     0x44 voltageobject_info
+   atom_master_command_function_v2_1 (size 0xA6) slot offsets:
+     0x04 asic_init (index 0)  0x0C digxencodercontrol  0x1C setpixelclock
+     0x1E enabledisppowergating  0x48 blankcrtc  0x4A enablecrtc  0x56 getsmuclockinfo
+     0x58 selectcrtc_source  0x60 setdceclock  0x66 setcrtc_usingdtdtiming
+     0x68 externalencodercontrol  0x70 processi2cchanneltransaction  0x9C dig1transmittercontrol
+     0xA0 processauxchanneltransaction  0xA4 getvoltageinfo
+
+-------------------------------------------------------------------------------
+3. DATA TABLES READ BY NON-DISPLAY CODE ON RAVEN (probe .. late init)
+-------------------------------------------------------------------------------
+3.1 firmwareinfo  (struct atom_firmware_info_v3_1, I/atomfirmware.h:479-498, size 0x48)
+   Use frev=3, crev=1 (Raven-era; v3_2 also fine; frev must be 3, see 3.1.e).
+   Layout: +0x00 hdr(size 0x48,3,1) +0x04 firmware_revision +0x08 bootup_sclk_in10khz
+   +0x0C bootup_mclk_in10khz +0x10 firmware_capability +0x14 main_call_parser_entry
+   +0x18 bios_scratch_reg_startaddr +0x1C bootup_vddc_mv +0x1E vddci +0x20 mvddc +0x22 vddgfx
+   +0x24 mem_module_id +0x25 coolingsolution_id +0x26 reserved1[2] +0x28 mc_baseaddr_high
+   +0x2C mc_baseaddr_low +0x30 reserved2[6]
+   Readers:
+   a) atom_parse: firmware_revision -> ctx->version (A/atom.c:1572-1575).
+   b) scratch_regs_init: bios_scratch_reg_startaddr (A/amdgpu_atomfirmware.c:100-101).
+   c) query_firmware_capability: firmware_capability (A/amdgpu_atomfirmware.c:61-66). Bits used:
+      0x2 GPU_VIRTUALIZATION (only checked if SR-IOV VF, A/amdgpu_device.c:4082-4095),
+      0x200 SRAM_ECC and RAS (RAS not supported on Raven: A/amdgpu_ras.c:3975-4008,4120-4124),
+      0x400 2STAGE_BIST_TRAINING (A/amdgpu_ttm.c:1805-1810; only on reserve_tmr path, not Raven),
+      0x20000 DYNAMIC_BOOT_CFG (A/amdgpu_psp.c:1922; RAS TA path, not Raven).
+      -> set firmware_capability = 0x00000000 (or 0x1 FIRMWARE_POSTED; no reader in Linux).
+   d) get_clock_info: adev->clock.default_sclk/default_mclk and pm.current_* = bootup_* (10 kHz)
+      (A/amdgpu_atomfirmware.c:805-820). Used for AMDGPU_INFO dev_info max/min engine/memory
+      clock only when DPM is disabled (A/amdgpu_kms.c:963-969).
+   e) get_fw_reserved_fb_size: frev!=3 -> returns -EINVAL (A/amdgpu_atomfirmware.c:1005-1006),
+      crev 1..3 -> 0. Only called from amdgpu_ttm_reserve_tmr when discovery.reserve_tmr
+      (A/amdgpu_ttm.c:2092-2093); Raven loads IP discovery from file
+      (A/amdgpu_discovery.c:476-482, 513-519) so reserve_tmr stays false. Keep frev=3 anyway.
+   f) legacy amdgpu_atom_asic_init (POST): LE32 at firmwareinfo+8 and +0xC must be nonzero
+      (ATOM_FWI_DEFSCLK_PTR=8, DEFMCLK_PTR=0xC; A/atom.h:54-55, A/atom.c:1590-1599).
+   g) amdgpu_atomfirmware_ras_rom_addr only for crev>=4 (not reached on APU).
+   h) DC: see section 5.
+   Missing firmwareinfo => F4 only if smu_info/umc_info also missing; bios_scratch offset 0
+      (need_post reads wrong reg); ASIC_Init impossible (F5).
+
+3.2 smu_info  (struct atom_smu_info_v3_1, I/atomfirmware.h:1949-1969, size 0x1C)
+   frev=3, crev=1. Reader: get_clock_info (A/amdgpu_atomfirmware.c:822-846):
+   frev==3 -> spll->reference_freq = LE32 core_refclk_10khz (+0x10); frev==4 -> v4_0 field;
+   other frev -> reference_freq untouched (0). Also sets fixed spll dividers.
+   Consumer: soc15_get_xclk(): for MP1 10.0.0 returns reference_freq/4 (A/soc15.c:345-360);
+   AMDGPU_INFO gpu_counter_freq = xclk*10 kHz (A/amdgpu_kms.c:957).
+   -> core_refclk_10khz = 10000 (100 MHz) gives xclk 2500 (25 MHz), gpu_counter_freq 25000 kHz.
+   (Not verified against a physical Raven ROM; 25 MHz is the commonly reported Raven value.)
+   Other fields: no non-display reader. Set gpio bits to 0xFF (=invalid per header comments).
+
+3.3 umc_info: read in get_clock_info if present (mem_refclk_10khz +0x1C ->
+   mpll->reference_freq, A/amdgpu_atomfirmware.c:848-869) - no further Raven consumer found.
+   amdgpu_atomfirmware_mem_ecc_supported is RAS-only (not Raven). OMIT on APU.
+
+3.4 vram_usagebyfirmware  (vram_usagebyfirmware_v2_1, I/atomfirmware.h:784-790, size 0x0C)
+   amdgpu_atomfirmware_allocate_fb_scratch (A/amdgpu_atomfirmware.c:173-212):
+   frev==2&&crev==1 -> v2_1: start_address_in_kb(+4), used_by_firmware_in_kb(+8),
+   used_by_driver_in_kb(+0xA). If (start & 0xC0000000) == (2<<30) [SRIOV_MSG_SHARE] it sets
+   mman.fw_vram_usage_start_offset/size EVEN ON BARE METAL (A/amdgpu_atomfirmware.c:119-128,
+   I/atombios.h:4298-4302) -> keep top bits 0. Else usage_bytes = used_by_driver_in_kb*1024.
+   frev>=2&&crev>=2 -> v2_2: only SR-IOV effects; usage_bytes=0.
+   usage_bytes==0 -> 20 KiB. ctx->scratch is the ATOM "FB" scratch for bytecode
+   (A/atom.c:285-296,548-557).
+   Recommended: present, v2.1, all fields 0 (or omit table: identical result).
+
+3.5 integratedsysteminfo  (atom_integrated_system_info_v1_11, I/atomfirmware.h:1458-1505,
+   size 0x400). Use frev=1, crev=11 (DCN1.0 / Raven era).
+   Non-display reader: amdgpu_atomfirmware_get_vram_info from gmc_v9_0_sw_init
+   (A/gmc_v9_0.c:1856-1884, A/amdgpu_atomfirmware.c:395-473):
+     frev 1 crev 11|12: umachannelnumber (+0x2B; 0 -> treated as 1), memorytype (+0x2A);
+       width = channels * (memorytype==LpDdr5(35) ? 32 : 64);
+       type: Ddr2/LpDdr2->DDR2, Ddr3(24)/LpDdr3(29)->DDR3, Ddr4(26)->DDR4, LpDdr4(30)->LPDDR4,
+       Ddr5(34)->DDR5, LpDdr5(35)->LPDDR5, else UNKNOWN (A/amdgpu_atomfirmware.c:243-273,
+       enum I/atomfirmware.h:1739-1772).
+     other crev for frev 1 -> -EINVAL; return value ignored by gmc_v9_0 (vram_width stays 0 ->
+     DF channel count fallback, A/gmc_v9_0.c:1868-1881).
+     Result printed: "RAM width %dbits %s" (A/amdgpu_object.c:1078-1080); exported via
+     AMDGPU_INFO vram_type/vram_bit_width (A/amdgpu_kms.c:1024-1025) and KFD (A/amdgpu_amdkfd.c:502).
+   -> DDR4 dual channel: memorytype=0x1A, umachannelnumber=2 => "RAM width 128bits DDR4".
+   amdgpu_atomfirmware_get_uma_carveout_info: only v2_3 (A/amdgpu_atomfirmware.c:336-374) and only
+   if ACPI supports UMA allocation (A/amdgpu_device.c:510-525); v1_11 -> -ENODEV, drm_dbg only.
+   NOTE: the UMA carve-out SIZE is NOT in the VBIOS on Raven; VRAM size comes from register
+   RCC_CONFIG_MEMSIZE (MB) (A/nbio_v7_0.c:62-65, A/gmc_v9_0.c:1681-1682). Emulate 512 MiB or
+   1 GiB there, not in the ROM.
+   v1_11 offsets (gcc): +0x04 vbios_misc +0x08 gpucapinfo +0x0C system_config +0x10 cpucapinfo
+   +0x14 gpuclk_ss_percentage +0x16 gpuclk_ss_type +0x18 lvds_ss_pct +0x1A lvds_ss_rate_10hz
+   +0x1C hdmi_ss_pct +0x1E hdmi_ss_rate +0x20 dvi_ss_pct +0x22 dvi_ss_rate +0x24 dpphy_override
+   +0x26 lvds_misc +0x28 backlight_pwm_hz +0x2A memorytype +0x2B umachannelnumber
+   +0x2C..0x35 pwr seq bytes (pwr_on_digon_to_de .. min_allowed_bl_level@0x33) +0x34 htc_hyst
+   +0x35 htc_tmp +0x36 reserved1 +0x37 reserved2 +0x38 extdispconninfo (0x8C bytes:
+   hdr, guid[16]@+4, path[7]@+0x14 (16 B each), checksum@+0x84 ...) +0xC4 dvi_tuningset ...
+   +0x158 camera_info ... +0x2C0 edp_tuningset +0x2F8 reserved[66] (to 0x400).
+
+3.6 gfx_info: NOT read for GC 9.1.0. gfx_v9_0_gpu_early_init calls
+   amdgpu_atomfirmware_get_gfx_info only for GC 9.4.0 and 9.4.2 (A/gfx_v9_0.c:2046-2060,
+   2094-2108); 9.1.0 uses RAVEN_GB_ADDR_CONFIG_GOLDEN (:2061-2072); shader-engine config comes
+   from raven_gpu_info.bin / picasso_gpu_info.bin (A/amdgpu_device.c:2479-2522), not the VBIOS.
+   get_clock_info reads gfx_info only for asic_type >= CHIP_NAVI10 (A/amdgpu_atomfirmware.c:873).
+   OMIT.
+
+3.7 vram_info / umc_info for vram: APU path uses integratedsysteminfo only
+   (A/amdgpu_atomfirmware.c:395-397). OMIT.
+
+3.8 Power management: Raven = powerplay smu10 (P/powerplay/hwmgr/hwmgr.c:180-183). grep of
+   smu10_hwmgr.c, smu10_smumgr.c, hwmgr.c, amd_powerplay.c, amdgpu_dpm.c, amdgpu_pm.c: no ATOM
+   data-table reads or command-table executions (only header includes). No powerplayinfo,
+   voltageobject_info, asic_profiling_info, smc_dpm_info needed. (The ppatomctrl/ppatomfwctrl
+   helpers are used by vega10/12/20/polaris-class hwmgrs, not smu10.)
+
+3.9 Other atom-context users, all non-fatal / not on Raven init path:
+   - SR-IOV detection (GPUVirtualizationInfo / CAP bit) only if amdgpu_sriov_vf
+     (A/amdgpu_device.c:4082-4095).
+   - FRU EEPROM: returns false for APU before touching vbios_pn (A/amdgpu_fru_eeprom.c:47-48).
+   - RAS: Raven not in amdgpu_ras_asic_supported (A/amdgpu_ras.c:3975-4008).
+   - AMDGPU_INFO_VBIOS / debugfs / devcoredump copy name/pn/ver/date (A/amdgpu_kms.c:1128-1138,
+     1995; A/amdgpu_dev_coredump.c:191-195).
+   - sysfs vbios_version/vbios_build (A/amdgpu_atombios.c:1829-1864, A/amdgpu_device.c:4330).
+
+-------------------------------------------------------------------------------
+4. SCRATCH REGISTERS, need_post, AND ASIC_Init
+-------------------------------------------------------------------------------
+4.1 Register addresses
+   adev->bios_scratch_reg_offset := firmwareinfo.bios_scratch_reg_startaddr (dword index).
+   For Raven the reg map is vega10_reg_base_init (A/amdgpu_discovery.c:2741-2747);
+   NBIO_BASE seg1 = 0x14 (I/vega10_ip_offset.h:41); mmBIOS_SCRATCH_0 = 0x0038 seg1
+   (I/asic_reg/nbio/nbio_7_0_offset.h:4044-4045) => BIOS_SCRATCH_0 = dword 0x4C
+   (byte MMIO 0x130); BIOS_SCRATCH_n = 0x4C+n. Cross-check: gmc_v9_0 hardcodes
+   regBIF_BIOS_SCRATCH_4 = 0x50 (A/gmc_v9_0.c:1815) = 0x4C+4.
+   => set bios_scratch_reg_startaddr = 0x0000004C. (Derived from register headers; I have not
+   seen a physical Raven ROM dump to confirm the literal value, but any other value would make
+   the driver read the wrong register.)
+   DC uses its own fixed register list for BIOS_SCRATCH_3/6 (X/dcn10_resource.c:411-414),
+   independent of the ROM field.
+
+4.2 What amdgpu (non-display) reads/writes on Raven
+   - READ BIOS_SCRATCH_7 (0x53): amdgpu_device_need_post -> amdgpu_atombios_scratch_need_asic_init:
+     bit ATOM_S7_ASIC_INIT_COMPLETE_MASK 0x00000200 set => no POST (A/amdgpu_device.c:1953-1955,
+     A/amdgpu_atombios.c:1622-1630, I/atombios.h:7074-7075; same bit = ATOM_ASIC_INIT_COMPLETE in
+     I/atomfirmware.h:4620). Called at init (A/amdgpu_device.c:4694) and resume (:5329).
+     need_post other exits: SR-IOV VF false; vbios_flags SKIP (not Raven); has_hw_reset (only
+     set in cik/si/vi, not soc15); CHIP_FIJI passthrough special (A/amdgpu_device.c:1909-1951).
+   - WRITE BIOS_SCRATCH_3 bit 29 (ATOM_S3_ASIC_GUI_ENGINE_HUNG 0x20000000, I/atombios.h:6885)
+     only inside amdgpu_device_mode1_reset (A/amdgpu_device.c:5728-5729,5777-5778).
+   - atomfirmware path writes no scratch at init (A/amdgpu_atomfirmware.c:88-103).
+   - BIOS_SCRATCH_4 read only for dGPU vram_info paths (A/amdgpu_atomfirmware.c:486,504).
+   - DC (if DM enabled): reads BIOS_SCRATCH_6 S6_ACC_MODE (0x10) to decide
+     enable_accelerated_mode; writes S6_ACC_MODE / S6_CRITICAL_STATE (0x100)
+     (X/bios_parser_helper.c:56-80, X/dc.c:2149-2151,6314-6317, I/atombios.h:6977,6981).
+   - Legacy helpers scratch_regs_lock / set_backlight_level are legacy-DCE only.
+
+4.3 Cold APU: does it POST?
+   Only if BIOS_SCRATCH_7 bit 9 is clear. On real hardware SBIOS/GOP has run the VBIOS init and
+   the bit is set, so the driver does not post. RECOMMENDATION: the device model should reset
+   BIOS_SCRATCH_7 to a value with bit 9 set (e.g. 0x00000200; optionally ATOM_PRE_OS_MODE_GOP
+   0x2 in bits[1:0], I/atomfirmware.h:4612-4621) to mirror a GOP-posted part, and keep it set
+   across S3 unless the model loses power state.
+   If it does POST: amdgpu_device_asic_init -> amdgpu_asic_pre_asic_init (soc15:
+   gmc_v9_0_restore_registers, A/soc15.c:891-894) -> GC 9.1.0 is not in the
+   {9.4.3,9.4.4,9.5.0,>=11} list, so the LEGACY amdgpu_atom_asic_init is used
+   (A/amdgpu_device.c:1584-1598):
+     hwi = LE16(data_table+0xC) (firmwareinfo); ps[0]=LE32 hwi+8, ps[1]=LE32 hwi+0xC;
+     either zero -> return 1 (FATAL "gpu post error!"); cmd slot 0 == 0 -> return 1 (FATAL);
+     else execute command table 0 with 16-dword PS (A/atom.c:1588-1610).
+   Executing a table (A/atom.c:1221-1289): header at slot: +0 LE16 size, +2 frev, +3 crev,
+   +4 WS size (u8, dwords; kcalloc(4,ws)), +5 PS size (u8 &0x7F; ps_shift=ps/4), code at +6.
+   Interpreter loop: op byte; op==0 or op>=127 -> break; ATOM_OP_EOT=91 (0x5B) is a no-op that
+   ends the table (A/atom.h:59-66, A/atom.c:724-727,1260-1281). Returns 0.
+   => A trivial ASIC_Init table WORKS: 07 00 02 01 00 00 5B  (size 7, frev 2, crev 1, WS 0,
+      PS 0, EOT). It programs nothing, so the device model must present post-init state itself.
+   The same table is executed UNCONDITIONALLY after any full GPU reset
+   (A/amdgpu_device.c:5915-5921: failure -> "asic atom init failed!"), so include it even if
+   BIOS_SCRATCH_7 bit 9 is always set.
+   The atomfirmware asic_init path (A/amdgpu_atomfirmware.c:1033-1088, requires cmd frev==2
+   crev>=1) is NOT used for GC 9.1.0, but frev 2 / crev 1 also satisfies it.
+   Interpreter error logs to avoid if real bytecode is ever supplied: "atombios stuck executing",
+   "ATOM: fb read/write beyond scratch region", "PS/WS index out of range", "Undefined indirect
+   IO", "Unknown IIO opcode" (A/atom.c:177-289,482-552,767,1267).
+
+-------------------------------------------------------------------------------
+5. DISPLAY (DM / DC bios parser) ACCESSES - brief
+-------------------------------------------------------------------------------
+Gate: dm_early_init: displayobjectinfo slot (legacy Object_Header, master+0x30) == 0 ->
+  harvest DMU, drm_info "No object header, skipping DM", -ENOENT (X/amdgpu_dm.c:5906-5919).
+If present, DC receives adev->mode_info.atom_context->bios (X/amdgpu_dm.c:1902-1903) and
+dal_bios_parser_create -> firmware_parser_create (bp2) else legacy bios_parser
+(X/bios_parser_interface.c:35-48); failure => FATAL F6.
+bios_parser2_construct (X/bios_parser2.c:3694-3787) requires/reads:
+  - bios[2]*512 as bounds (3712); ROM header at LE16[0x48] with rev >= 2.2 (3718-3731);
+    master data table (3733-3738); displayobjectinfo v1.4 (Raven) or v1.5 (3740-3778).
+  - command-table revisions probed (X/command_table2.c:1070-1086): digxencodercontrol crev 5
+    (v1.5), dig1transmittercontrol crev 6 (v1.6; BREAK_TO_DEBUGGER if absent on DCN<=2.0,
+    :225-243), setpixelclock crev 7, setcrtc_usingdtdtiming crev 3, enablecrtc crev 1,
+    externalencodercontrol crev 3, enabledisppowergating crev 1, setdceclock crev 1 (v2.1);
+    getsmuclockinfo/lvtma unconditionally. Absent -> *_fallback which return BP_RESULT_FAILURE
+    on DCN1.0 (no DMUB) (:192-201,421-430,565-574,875-885) => modesets/link training fail.
+    These tables contain real DCN/PHY-programming bytecode on hardware; an emulator must either
+    supply bytecode for the register model or EOT stubs while modelling the effects itself.
+  - integrated info: integratedsysteminfo v1.11/1.12 -> get_integrated_info_v11
+    (X/bios_parser2.c:3008-3055,2509-2650): gpucapinfo, system_config, cpucapinfo, memorytype,
+    umachannelnumber, ss percentages/rates, lvds_misc, extdispconninfo paths/checksum,
+    dp0..3 retimer sets. dentist_vco_freq is NOT filled for v1.11 (code #if 0, :2651-2655).
+  - firmware info: firmwareinfo v3.1 -> get_firmware_info_v3_1 (X/bios_parser2.c:1776-1834)
+    needs firmwareinfo AND dce_info (atom_display_controller_info_v4_1, 0x38 B) inside bounds,
+    else fw_info_valid=false; reads bootup clocks, dce_refclk_10khz (0 -> 27000 kHz),
+    dpphy_refclk, i2c_engine_refclk, board_i2c_feature_*; EXECUTES getsmuclockinfo (cmd slot
+    0x56) for SMU9_SYSPLL0 VCO (X/command_table2.c:982-1005); absent table -> 0.
+  - rv1_clk_mgr_construct: dentist VCO = integrated_info (0 for v1.11) -> if fw_info_valid,
+    smu_gpu_pll_output_freq -> 3600000 kHz fallback; if fw_info INVALID dentist VCO stays 0
+    (X/rv1_clk_mgr.c:333-339) => provide dce_info so fw_info_valid. DFS bypass if
+    gpucapinfo & 0x10 (:341-343). Spread spectrum from dce_info v4.1 (X/bios_parser2.c:806-830,
+    1066-1109, X/dce_clk_mgr.c:330-370).
+  - vram info: umc_info v4.0 / vram_info v2.3-3.0 only (X/bios_parser2.c:3132-3202) - absent OK.
+  - soc_bb: dce_info v4.4/4.5 only (X/bios_parser2.c:1164-1205) - v4.1 OK silently.
+  - link creation (X/dc.c:199-259): connector count = paths with encoderobjid != 0
+    (X/bios_parser2.c:138-160); per path: connector id, src obj, i2c (gpio_pin_lut v2.1),
+    hpd record/gpio, device tag, encoder caps, connector caps; eDP panel from lcd_info v2.1.
+  - BIOS_SCRATCH_6 ACC_MODE / CRITICAL_STATE register use (section 4.2).
+  A display-capable VBIOS therefore needs: displayobjectinfo v1.4, dce_info v4.1, gpio_pin_lut
+  v2.1, (lcd_info v2.1 for eDP), integratedsysteminfo v1.11, and the command tables above.
+  That is a separate spec; not required for a headless first milestone.
+
+-------------------------------------------------------------------------------
+6. CONCRETE MINIMAL IMAGE (headless milestone) - 64 KiB
+-------------------------------------------------------------------------------
+All unspecified bytes = 0x00. Offsets are image offsets (= VFCT table offset - 0x68).
+
+ Offset  Len   Content
+ 0x0000  2     55 AA
+ 0x0002  1     0x80                 (64 KiB / 512)
+ 0x0003  3     E9 00 00             (legacy entry stub; never executed; keeps byte[4]=0x00 so
+                                     the IIO scan at base 4 stops - see 2.3)
+ 0x0018  2     LE16 0x01C0          (pointer to PCIR; optional, not read by amdgpu)
+ 0x001E  3     "IBM"                (legacy convention; optional, not read)
+ 0x002F  1     0x04                 (number of ATOMBIOS strings)
+ 0x0030  10    " 761295520"         [required]
+ 0x0048  2     LE16 0x0400          (ATOM ROM header)            [required]
+ 0x0050  14    "12/16/26 12:00"     (MM/DD/YY HH:MM)
+ 0x006E  2     LE16 0x0100          (string block start)
+ 0x0080  ...   "113-RAVEN-EMU0" NUL (duplicate PN; only used if [0x2F]==0)
+ 0x0100        strings: "113-RAVEN-EMU0\0" "RAVEN\0" "PCI_EXPRESS\0" "DDR4\0" 0D 0A
+               "AMD RAVEN EMULATED VBIOS\0"      (PN = 1st string; name after CRLF, non-empty)
+ 0x01C0  0x18  PCI Data Structure (optional): "PCIR", LE16 1002, LE16 15DD, LE16 0, LE16 0x18,
+               u8 0, class 00 00 03, LE16 0x0080 (image len/512), LE16 0, u8 0 (code type),
+               u8 0x80 (last image), LE16 0
+ 0x0200        "ATOMBIOSBK-AMD VER017.001.000.000.000001\0"  (version anchor; between 0x0100
+               and 0x0400 so it is in the search window)
+ 0x0300        "RAVEN_EMU.CFG\0" "CL000000\0" "00000001\0"   (config, changelist, build;
+               build string must end before 0x0400)
+ 0x0400  0x28  atom_rom_header_v2_2:
+               28 00 | 02 | 02 | "ATOM" | LE16 0xC000 | LE16 0 | LE16 0x0300 (configfilename)
+               | LE16 0 crc | LE16 0 bootmsg | LE16 0 int10 | LE16 0 | LE16 0 iobase
+               | LE16 0x1002 ssvid | LE16 <ssid> | LE16 0x01C0 pci_info
+               | LE16 0x0440 (master cmd table) | LE16 0x0500 (master data table) | LE16 0
+               | LE32 0 pspdirtableoffset
+ 0x0440  0xA6  atom_master_command_function_v2_1: hdr A6 00 02 01; all slots 0 except
+               asic_init (+0x04) = LE16 0x0580
+ 0x0500  0x4A  atom_master_data_table_v2_1: hdr 4A 00 02 01; slots:
+               +0x0C firmwareinfo          = 0x0600
+               +0x14 smu_info              = 0x0680
+               +0x1A vram_usagebyfirmware  = 0x06A0
+               +0x40 integratedsysteminfo  = 0x0700
+               +0x30 displayobjectinfo     = 0      (headless: DM skipped cleanly)
+               +0x32 indirectioaccess      = 0      (or 0x0560 -> {05 00 01 01 00})
+               everything else 0
+ 0x0580  7     ASIC_Init: 07 00 02 01 00 00 5B
+ 0x0600  0x48  atom_firmware_info_v3_1: hdr 48 00 03 01
+               +0x04 firmware_revision            = 0x00011001 (any nonzero)
+               +0x08 bootup_sclk_in10khz          = 20000  (200 MHz; must be nonzero)
+               +0x0C bootup_mclk_in10khz          = 120000 (1200 MHz = DDR4-2400; nonzero)
+               +0x10 firmware_capability          = 0
+               +0x14 main_call_parser_entry       = 0
+               +0x18 bios_scratch_reg_startaddr   = 0x0000004C
+               +0x1C bootup_vddc_mv = 0 (unused for Raven; e.g. 800 OK) rest 0
+ 0x0680  0x1C  atom_smu_info_v3_1: hdr 1C 00 03 01; smuip_min_ver=0x0A, smuip_max_ver=0x0A,
+               all ss fields 0, +0x10 core_refclk_10khz = 10000, +0x14..+0x1B gpio bits 0xFF,
+               polarities 0
+ 0x06A0  0x0C  vram_usagebyfirmware_v2_1: hdr 0C 00 02 01; start_address_in_kb=0,
+               used_by_firmware_in_kb=0, used_by_driver_in_kb=0  (20 KiB default scratch)
+ 0x0700  0x400 atom_integrated_system_info_v1_11: hdr 00 04 01 0B;
+               gpucapinfo=0, system_config=0, cpucapinfo=0, memorytype(+0x2A)=0x1A (DDR4),
+               umachannelnumber(+0x2B)=2, backlight_pwm_hz/pwr seq: 0 (headless) - for a later
+               display build use real-laptop-like values (e.g. pwm 200 Hz, seq in 4 ms units);
+               extdispconninfo all 0.
+ 0x0B00..0xFFFF  0x00
+ Optional: last byte as legacy option-ROM checksum (sum of 64 KiB == 0 mod 256); not checked
+ by amdgpu.
+
+ VFCT: Signature "VFCT", Revision 1, OEM fields arbitrary, VBIOSImageOffset=0x4C,
+ Lib1ImageOffset=0, one GOP_VBIOS_CONTENT {bus, dev, fn of the iGPU, 0x1002, 0x15DD|0x15D8,
+ SSVID, SSID, Revision=PCI rev id, ImageLength=0x10000}, table Length = 0x68+0x10000 = 0x10068,
+ valid ACPI checksum.
+
+ Device-model registers that go with this image (not in ROM):
+   BIOS_SCRATCH_7 (dword 0x53) reset value with bit 9 set (0x00000200 [| 0x2]).
+   RCC_CONFIG_MEMSIZE = carve-out in MiB (512 or 1024).
+
+ Expected dmesg lines attributable to the VBIOS (no warnings/errors):
+   "Fetched VBIOS from VFCT"            (A/amdgpu_bios.c:440)
+   "ATOM BIOS: 113-RAVEN-EMU0"          (A/atom.c:1466)
+   "No object header, skipping DM"      (headless only, X/amdgpu_dm.c:5917)
+   "RAM width 128bits DDR4"             (A/amdgpu_object.c:1078-1080)
+   and NOT "GPU posting now..." if BIOS_SCRATCH_7 bit 9 is set (A/amdgpu_device.c:4700).
+
+-------------------------------------------------------------------------------
+7. UNCERTAINTIES / NOT VERIFIED
+-------------------------------------------------------------------------------
+ - Literal values in physical Raven ROMs (firmware_revision, bootup clocks, smu core refclk,
+   scratch start addr, master-table revisions) were not checked against a real dump; the values
+   above are chosen to satisfy the driver code paths cited. 0x4C is derived from register headers.
+ - ACPI checksum enforcement is ACPICA behaviour (outside drivers/gpu); only "warn" is expected.
+ - Behaviour of the rest of amdgpu with DM skipped was checked only through early_init
+   (-ENOENT handling, A/amdgpu_device.c:2741-2744); no VBIOS dependency was found elsewhere.
+ - Display-path command-table bytecode semantics (DIG/transmitter/pixel clock) are out of scope.

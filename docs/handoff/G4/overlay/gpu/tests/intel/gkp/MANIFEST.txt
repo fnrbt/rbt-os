@@ -1,0 +1,24 @@
+GKP sample packages (format: ../gpu/docs/gkp.md). Integer-only; SIMD16.
+Dispatch: GROUPS x 1 x 1 thread groups; buffer bN = binding table index N (RAW buffer surface).
+
+gkp_fill_i32.gkp  704 bytes  SIMD16  local 64x1x1  threads/group 4  GROUPS 4
+  reference: b0[i] = 3*i + 7 for i in 0..255 (4 groups of 64); b0: 256 x i32, written
+  bindings: bti 0 Buffer I32 access 2
+  CURBE: cross-thread 0 regs, per-thread 1 reg(s), per-thread dword 0 = thread index in group
+  IDD template: 00000000 00000000 00000000 00000000 00000001 00010000 00000004 00000000
+  walker: SIMD field 1, thread width 4, right mask 0x0000ffff, X dim = GROUPS
+
+gkp_vadd_i32.gkp  736 bytes  SIMD16  local 64x1x1  threads/group 4  GROUPS 4
+  reference: b2[i] = b0[i] + b1[i] for i in 0..255 (4 groups of 64); b0, b1 read, b2 written; 256 x i32 each
+  bindings: bti 0 Buffer I32 access 1, bti 1 Buffer I32 access 1, bti 2 Buffer I32 access 2
+  CURBE: cross-thread 0 regs, per-thread 1 reg(s), per-thread dword 0 = thread index in group
+  IDD template: 00000000 00000000 00000000 00000000 00000003 00010000 00000004 00000000
+  walker: SIMD field 1, thread width 4, right mask 0x0000ffff, X dim = GROUPS
+
+gkp_saxpy_i32.gkp  720 bytes  SIMD16  local 64x1x1  threads/group 4  GROUPS 4
+  reference: b1[i] = 5*b0[i] + b1[i] for i in 0..255 (4 groups of 64); b0 read, b1 read+written; 256 x i32 each
+  bindings: bti 0 Buffer I32 access 1, bti 1 Buffer I32 access 3
+  CURBE: cross-thread 0 regs, per-thread 1 reg(s), per-thread dword 0 = thread index in group
+  IDD template: 00000000 00000000 00000000 00000000 00000002 00010000 00000004 00000000
+  walker: SIMD field 1, thread width 4, right mask 0x0000ffff, X dim = GROUPS
+

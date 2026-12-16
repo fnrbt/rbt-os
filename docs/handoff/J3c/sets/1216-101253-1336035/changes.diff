@@ -1,0 +1,2089 @@
+--- a/fakegpu/multi/gt/host.sh
++++ b/fakegpu/multi/gt/host.sh
+@@ -49,7 +49,7 @@
+     grep -a '\[GT-T\] .* FAIL' "$DEV_DIR/gt.txt" | head -10
+     grep -q '\[GT-T\] done pass=' "$DEV_DIR/gt.txt" || { echo "GT self-test did not finish"; bad=1; }
+     (( fail == 0 )) || bad=1
+-    (( pass >= ${GT_MIN_PASS:-24} )) || { echo "only $pass checks passed (want >= ${GT_MIN_PASS:-24})"; bad=1; }
++    (( pass >= ${GT_MIN_PASS:-31} )) || { echo "only $pass checks passed (want >= ${GT_MIN_PASS:-31})"; bad=1; }
+     # the model saw the work: ELSP loads on both engines, blits/walkers, the reset and the fault
+     local m
+     for m in 'i915 gt bcs0 ELSP load' 'i915 gt rcs0 ELSP load' 'i915 gt page fault' 'i915 gt bcs0 reset'; do
+--- a/os/files.txt
++++ b/os/files.txt
+@@ -36,6 +36,8 @@
+ # Intel GT: GT owner proc, client lib, compute, self-test (track J3)
+ os/gt_intel.fs
+ os/gt_proc.fs
++os/gt_comp.fs
++os/gt_main.fs
+ os/gt_client.fs
+ os/gkp_samples.fs
+ os/gt_compute.fs
+--- a/os/gpu_bo.fs
++++ b/os/gpu_bo.fs
+@@ -62,6 +62,8 @@
+ let boOCur = 64         // current backing: BO_SYS or BO_VRAM
+ let boOPins = 68        // GPU bindings (PPGTT/GGTT); pinned BOs never move
+ let boOExt = 72         // device-private word (e.g. virtio-gpu resource id)
++let boOChunks = 76      // SYS BOs > 2 MiB: buf handle of the chunk handle list (int32 each)
++let boChunkBytes = 2097152   // largest buf (M's pool: 512 pages)
+ 
+ let mutable boTable = 0
+ let mutable boLock = 0
+@@ -278,7 +280,57 @@
+ 
+ // New zeroed SYS BO (bufs are not zeroed by M's pool: stale contents must
+ // never reach another proc or the GPU).
++let boFreeChunks (lst: int) =
++    let la = bufAddr lst
++    let n = bufCap lst / 4
++    let mutable i = 0
++    while i < n do
++        let h = ptrRead32 (la + i * 4)
++        if h <> 0 then bufRelease h
++        i <- i + 1
++    bufRelease lst
++
++// Fill the chunk list with zeroed 2 MiB bufs; 1 if all allocated.
++let boChunksAlloc (la: int) (n: int) =
++    let mutable ok = 1
++    let mutable i = 0
++    while i < n do
++        let h = if ok = 1 then bufAlloc boChunkBytes else 0
++        if h = 0 then ok <- 0
++        else bufFill h 0 boChunkBytes 0
++        ptrWrite32 (la + i * 4) h
++        i <- i + 1
++    ok
++
++// SYS BO bigger than one buf: 2 MiB chunks, contiguous only in GPU address
++// space (PPGTT / GGTT map them page by page); no single CPU address.
++let boCreateSysChunked (dev: int) (bytes: int) (place: int) : int =
++    let n = (bytes + boChunkBytes - 1) / boChunkBytes
++    let lst = bufAlloc (n * 4)
++    if lst = 0 then 0
++    else
++    let la = bufAddr lst
++    memzero la (bufCap lst)
++    if boChunksAlloc la n = 0 then
++        boFreeChunks lst
++        0
++    else
++    let first = ptrRead32 la
++    bufRetain first                       // the list and the BO's Buf slot share it
++    let bo = boFromBuf dev first place
++    if bo = 0 then
++        bufRelease first
++        boFreeChunks lst
++        0
++    else
++    let e = boCheck bo
++    ptrWrite64 (e + boOSize) (n * boChunkBytes)
++    ptrWrite32 (e + boOChunks) lst
++    bo
++
+ let boCreateSys (dev: int) (bytes: int) (place: int) : int =
++    if bytes > boChunkBytes then boCreateSysChunked dev bytes place
++    else
+     let h = bufAlloc bytes
+     if h = 0 then 0
+     else
+@@ -356,18 +408,21 @@
+     let r = ptrRead32 (e + boORefs) - 1
+     let mutable freeBuf = 0
+     let mutable freeLm = -1
++    let mutable freeCh = 0
+     let dev = ptrRead32 (e + boODev)
+     let sz = ptrRead64 (e + boOSize)
+     if r > 0 then ptrWrite32 (e + boORefs) r
+     else
+         if ptrRead32 (e + boOCur) = BO_VRAM then freeLm <- ptrRead64 (e + boOLmem)
+         else freeBuf <- ptrRead32 (e + boOBuf)
++        freeCh <- ptrRead32 (e + boOChunks)
+         ptrWrite32 (e + boOGen) (ptrRead32 (e + boOGen) &&& 0x7FFF)
+         ptrWrite32 (e + boOSize) boFreeIdx
+         boFreeIdx <- bo &&& 0xFFFF
+         boLive <- boLive - 1
+     spinUnlock boLock
+     if freeBuf <> 0 then bufRelease freeBuf
++    if freeCh <> 0 then boFreeChunks freeCh
+     if freeLm >= 0 then gpuLmemFree dev freeLm sz
+ 
+ let boValid (bo: int) = if boCheck bo <> 0 then 1 else 0
+@@ -400,11 +455,25 @@
+ // the WC BAR window when the BO lies in the CPU-visible part, else 0 (the
+ // caller migrates it to SYS first: boMigrate).
+ let boCpuAddrOf (e: int) =
+-    if ptrRead32 (e + boOCur) <> BO_VRAM then bufAddr (ptrRead32 (e + boOBuf))
++    if ptrRead32 (e + boOChunks) <> 0 then 0
++    elif ptrRead32 (e + boOCur) <> BO_VRAM then bufAddr (ptrRead32 (e + boOBuf))
+     else
+     let d = ptrRead32 (e + boODev)
+     let off = ptrRead64 (e + boOLmem)
+     if gdBarVa.[d] <> 0 && off + ptrRead64 (e + boOSize) <= gdBarSize.[d] then gdBarVa.[d] + off else 0
++
++let boIsChunked (bo: int) = if boField bo boOChunks <> 0 then 1 else 0
++// CPU address of byte `off` of a SYS BO (valid to the end of its chunk).
++let boCpuAddrAt (bo: int) (off: int) : int =
++    let e = boCheck bo
++    if e = 0 || ptrRead32 (e + boOCur) = BO_VRAM then 0
++    else
++    let ch = ptrRead32 (e + boOChunks)
++    if ch = 0 then bufAddr (ptrRead32 (e + boOBuf)) + off
++    else bufAddr (ptrRead32 (bufAddr ch + (off / boChunkBytes) * 4)) + off % boChunkBytes
++// Contiguous bytes from `off` within one backing piece.
++let boRunBytes (bo: int) (off: int) =
++    if boIsChunked bo = 0 then boSize bo - off else boChunkBytes - off % boChunkBytes
+ 
+ let boCpuMap (bo: int) : int =
+     let e = boCheck bo
+@@ -430,11 +499,10 @@
+         let d = ptrRead32 (e + boODev)
+         if ptrRead32 (e + boOCur) = BO_VRAM then cpuSfence ()
+         elif gpuDevCoherent d = 0 || ptrRead32 (e + boOCache) <> BO_CACHE_WB then
+-            let a = bufAddr (ptrRead32 (e + boOBuf))
+             let n = ptrRead64 (e + boOSize)
+             let mutable i = 0
+             while i < n do
+-                cpuClflush (a + i)
++                cpuClflush (boCpuAddrAt bo i)
+                 i <- i + 64
+             cpuMfence ()
+ 
+@@ -446,7 +514,8 @@
+     if e = 0 then 0
+     else
+     let d = ptrRead32 (e + boODev)
+-    if ptrRead32 (e + boOCur) = BO_VRAM then gpuLmemAddr d (ptrRead64 (e + boOLmem) + off)
++    if ptrRead32 (e + boOChunks) <> 0 then gpuDmaMap d (boCpuAddrAt bo off)
++    elif ptrRead32 (e + boOCur) = BO_VRAM then gpuLmemAddr d (ptrRead64 (e + boOLmem) + off)
+     else gpuDmaMap d (bufAddr (ptrRead32 (e + boOBuf)) + off)
+ 
+ // GPU bindings pin a BO in place (no migration / eviction while mapped).
+@@ -632,6 +701,7 @@
+     if e = 0 then -1
+     elif gpuDevIsOwner (ptrRead32 (e + boODev)) = 0 then -1   // GT_BO_MIGRATE msg
+     elif ptrRead32 (e + boOCur) = target then 1
++    elif ptrRead32 (e + boOChunks) <> 0 then -1             // chunked: SYS only
+     elif boIdle e = 0 || rpN >= rpMax then 0
+     elif target = BO_VRAM && gpuDevHasLmem (ptrRead32 (e + boODev)) = 0 then 0
+     elif target = BO_VRAM then boMigrateToVram ops e
+--- a/os/gt_client.fs
++++ b/os/gt_client.fs
+@@ -81,3 +81,163 @@
+     gttArgs.[0] <- cid
+     gtcCall rr GT_CLOSE gttArgs 1
+ 
++
++// ============================================================================
++// Typed compositor API (gt_comp.fs; GT_COMP_API.txt).  gtcRep after a call:
++// [status; fence; val; val2].
++// ============================================================================
++let gtcRep : int[] = Array.zeroCreate 4
++
++// New request message of `kind` with `fieldBytes` of fields; writes the
++// common header fields and returns the message (0 = no memory).
++let gtcTNew (kind: int) (fieldBytes: int) (cid: int) (rr: int) (tag: int) (inFence: int) =
++    let m = msgAlloc (gtMsgHdrBytes + fieldBytes)
++    if m > 0 then
++        let f = gtMsgInit m kind (gtMsgHdrBytes + fieldBytes)
++        memzero f fieldBytes
++        let mutable h = structAt<GtHdr> f
++        h.Cid <- cid
++        h.Tag <- tag
++        h.InFence <- inFence
++        h.ReplyRing <- int64 rr
++    m
++
++// Send and wait for the reply; returns its status.
++let gtcTCall (m: int) (rr: int) =
++    if m <= 0 || gtReqRing = 0 then -3
++    elif ringTryWriteWake gtReqRing m <> 1 then
++        msgRelease m
++        -3
++    else
++    let resp = sync (Recv rr) 0
++    let mutable p = structAt<GtReply> (gtMsgFields resp)
++    gtcRep.[0] <- gtSx32 p.Status
++    gtcRep.[1] <- p.Fence
++    gtcRep.[2] <- p.Val
++    gtcRep.[3] <- int p.Val2
++    msgRelease resp
++    gtcRep.[0]
++
++let gtcOpenT (rr: int) =
++    let st = gtcTCall (gtcTNew GT_OPEN_T 24 0 rr 0 0) rr
++    if st = 0 then gtcRep.[2] else -1
++
++// SCANOUT|cache or plain BO of `bytes`; 0 on failure.
++let gtcAlloc (rr: int) (cid: int) (bytes: int) (flags: int) =
++    let m = gtcTNew GT_BO_ALLOC 40 cid rr 0 0
++    if m > 0 then
++        let mutable q = structAt<GtReqAlloc> (gtMsgFields m)
++        q.Bytes <- bytes
++        q.Flags <- flags
++        q.Align <- 4096
++    if gtcTCall m rr = 0 then gtcRep.[2] else 0
++
++let gtcBoReq (rr: int) (cid: int) (kind: int) (bo: int) =
++    let m = gtcTNew kind 32 cid rr 0 0
++    if m > 0 then
++        let mutable q = structAt<GtReqBo> (gtMsgFields m)
++        q.Bo <- bo
++    gtcTCall m rr
++
++// GGTT offset of a scanout BO (-1 if none).
++let gtcGgtt (rr: int) (cid: int) (bo: int) =
++    if gtcBoReq rr cid GT_BO_GGTT bo = 0 then gtcRep.[3] else -1
++let gtcFree (rr: int) (cid: int) (bo: int) =
++    let m = gtcTNew GT_BO_FREE 32 cid rr 0 0
++    if m > 0 then
++        let mutable q = structAt<GtReqBoFree> (gtMsgFields m)
++        q.FrBo <- bo
++    gtcTCall m rr
++
++// Load a GKP package held in buf `h` (the handle passes to the GT proc).
++let gtcKLoad (rr: int) (cid: int) (h: int) (bytes: int) =
++    let m = gtcTNew GT_KERNEL_LOAD 40 cid rr 0 0
++    if m > 0 then
++        let mutable q = structAt<GtReqKLoad> (gtMsgFields m)
++        q.PkgBuf <- int64 h
++        q.PkgBytes <- bytes
++    if gtcTCall m rr = 0 then gtcRep.[2] else 0
++
++// Package from an int64[] (gkp_*.fs) into a fresh buf, then load it.
++let gtcKLoadPkg (rr: int) (cid: int) (p: int64[]) =
++    let bytes = Array.length p * 4
++    let h = bufAlloc bytes
++    if h = 0 then 0
++    else
++    let a = bufAddr h
++    let mutable i = 0
++    while i < Array.length p do
++        ptrWrite32 (a + i * 4) (int p.[i])
++        i <- i + 1
++    gtcKLoad rr cid h bytes
++
++// ---- batches: gtbNew, then gtbFill / gtbCopy / gtbKernel*, then gtbSubmit ----
++let gtbNew (cid: int) (rr: int) (inFence: int) =
++    let m = gtcTNew GT_BATCH (gtReqBatchBytes + GT_BATCH_MAX * GT_SLOT_BYTES) cid rr 0 inFence
++    m
++
++let gtbSlot (m: int) (i: int) = gtMsgFields m + gtReqBatchBytes + i * GT_SLOT_BYTES
++
++let gtbSurf (sa: int) (bo: int) (off: int) (pitch: int) (fmt: int) (w: int) (h: int) (tiling: int) =
++    let mutable s = structAt<GtSurf> sa
++    s.SBo <- bo
++    s.SOff <- off
++    s.SPitch <- pitch
++    s.SFmt <- fmt
++    s.SW <- w
++    s.SH <- h
++    s.STiling <- tiling
++
++let gtbRect (ra: int) (x: int) (y: int) (w: int) (h: int) =
++    let mutable r = structAt<GtRect> ra
++    r.RX <- x
++    r.RY <- y
++    r.RRW <- w
++    r.RRH <- h
++
++// Fill op i: surface (bo, pitch, w x h, linear/X), rect, color.
++let gtbFill (m: int) (i: int) (bo: int) (pitch: int) (w: int) (h: int) (tiling: int) (x: int) (y: int) (rw: int) (rh: int) (color: int) =
++    let a = gtbSlot m i
++    ptrWrite32 a GT_OP_FILL
++    ptrWrite32 (a + 4) color
++    gtbSurf (a + gtOpFillSurf) bo 0 pitch GT_FMT_ARGB w h tiling
++    gtbRect (a + gtOpFillRect) x y rw rh
++
++// Copy op i: src (bo, pitch, w x h) at (sx,sy) -> dst (bo, pitch, w x h, tiling) at (dx,dy).
++let gtbCopy (m: int) (i: int) (sbo: int) (spitch: int) (sw: int) (sh: int)
++            (dbo: int) (dpitch: int) (dw: int) (dh: int) (dtiling: int)
++            (sx: int) (sy: int) (dx: int) (dy: int) (rw: int) (rh: int) =
++    let a = gtbSlot m i
++    ptrWrite32 a GT_OP_COPY
++    gtbSurf (a + gtOpCopySrc) sbo 0 spitch GT_FMT_ARGB sw sh 0
++    gtbSurf (a + gtOpCopyDst) dbo 0 dpitch GT_FMT_ARGB dw dh dtiling
++    let mutable r = structAt<GtOpCopyRect> (a + gtOpCopyRect)
++    r.CSX <- sx
++    r.CSY <- sy
++    r.CDX <- dx
++    r.CDY <- dy
++    r.CRW <- rw
++    r.CRH <- rh
++
++// Kernel op i: kid, dest rect; then gtbKSurf for S0..S(n-1) and gtbKParam.
++let gtbKernel (m: int) (i: int) (kid: int) (nsurf: int) (x: int) (y: int) (rw: int) (rh: int) =
++    let a = gtbSlot m i
++    let mutable k = structAt<GtOpKernelHdr> a
++    k.XKind <- GT_OP_KERNEL
++    k.XKid <- kid
++    k.XNSurf <- nsurf
++    gtbRect (a + gtOpKRect) x y rw rh
++let gtbKSurf (m: int) (i: int) (si: int) (bo: int) (off: int) (pitch: int) (fmt: int) (w: int) (h: int) (tiling: int) =
++    gtbSurf (gtbSlot m i + gtOpKSurf + 28 * si) bo off pitch fmt w h tiling
++let gtbKParam (m: int) (i: int) (pi: int) (v: int) =
++    ptrWrite32 (gtbSlot m i + gtOpKParams + 4 * pi) v
++
++// Submit n ops; returns the batch fence (>= 0) or an error (< 0).
++let gtbSubmit (m: int) (n: int) (rr: int) =
++    if m <= 0 then -3
++    else
++    let mutable q = structAt<GtReqBatch> (gtMsgFields m)
++    q.N <- n
++    let _ = gtMsgInit m GT_BATCH (gtMsgHdrBytes + gtReqBatchBytes + n * GT_SLOT_BYTES)
++    let st = gtcTCall m rr
++    if st = 0 then gtcRep.[1] else st
+--- a/os/gt_comp.fs
++++ b/os/gt_comp.fs
+@@ -0,0 +1,1018 @@
++[<AutoOpen>]
++module GtComp
++
++// ============================================================================
++// GT compositor API, server side (track J3).  Spec: GT_COMP_API.txt v1, kernel
++// ABI: G4_KERNEL_ABI.txt (G4).
++// ============================================================================
++// Clients (gpuProc's compositor, G4's kernel test, ...) send typed messages:
++//   GT_BO_ALLOC     {hdr; Bytes; Flags; Align}  -> Val = bo (owned by the cid)
++//   GT_BO_GGTT      {hdr; Bo}                   -> Val2 = GGTT offset (scanout BO)
++//   GT_BO_FREE      {hdr; Bo}                   -> 0
++//   GT_KERNEL_LOAD  {hdr; PkgBuf; Bytes}        -> Val = kernel id
++//   GT_BATCH        {hdr; N} + N x 256-byte op slots (fill / copy / kernel)
++//                                               -> Fence (one for the batch)
++// Every request is checked before anything reaches the GPU: handles must be
++// the cid's own, surfaces must lie inside their BO, rects are clipped (blits)
++// or must lie inside the destination (kernels).  A bad op fails the whole
++// request.  Work runs on the client's own contexts in the client's own PPGTT,
++// so a faulting or hanging kernel only bans that client.
++//
++// Engines: fill / copy on bcs0 (XY_FAST_COLOR_BLT, XY_COLOR_BLT for X-tiled
++// destinations, XY_FAST_COPY_BLT), kernels on rcs0 (GPGPU_WALKER from a GKP
++// package).  A batch that switches engine closes the job on the old engine
++// and starts the next with MI_SEMAPHORE_WAIT on the old context's breadcrumb
++// (i915 emit_semaphore_wait), so the batch runs in order without CPU help.
++// The batch fence is the fence of its last job.
++
++// ---- GKP v1 header dwords (G4, ../gpu docs/gkp.md) ----
++let gkpMagic = 0x31504B47
++let gkpHSimd = 6
++let gkpHLocalX = 8
++let gkpHLocalY = 9
++let gkpHThreads = 11
++let gkpHSlm = 12
++let gkpHScratch = 13
++let gkpHCross = 15
++let gkpHPer = 16
++let gkpHIsaOff = 17
++let gkpHIsaBytes = 18
++let gkpHBindOff = 19
++let gkpHBindCount = 20
++let gkpHCurbeOff = 21
++let gkpHCurbeCount = 22
++let gkpHIddOff = 23
++let gkpHWalkerSimd = 26
++let gkpHRightMask = 27
++let gkpHScratchEnc = 28
++let gkpHChecksum = 29
++
++// ---- messages (kinds 0x0300-0x03FF, agreed with K) ----
++// Layout per K's GLOBALS_DESIGN.md: an 8-byte message header (kind:16 |
++// size:16 | layout hash:32), then the fields.  Until fsc's [<Message(kind)>]
++// lands (K3/K4), we write the header by hand and view the fields at +8
++// (gtMsgFields); afterwards the same structs gain the attribute unchanged.
++let GT_BO_ALLOC = 0x0301
++let GT_BO_GGTT = 0x0302
++let GT_BO_FREE = 0x0303
++let GT_KERNEL_LOAD = 0x0304
++let GT_BATCH = 0x0305
++let GT_OPEN_T = 0x0306              // typed GT_OPEN: Val = cid
++let GT_REPLY = 0x0380
++let GT_OP_FILL = 1
++let GT_OP_COPY = 2
++let GT_OP_KERNEL = 3
++let GT_BATCH_MAX = 16
++let GT_SLOT_BYTES = 256
++let GT_FMT_XRGB = 1
++let GT_FMT_ARGB = 2
++let GT_FMT_RGB565 = 3
++let GT_FMT_R8 = 4
++let GT_E_ARG = -1
++let GT_E_HANDLE = -2
++let GT_E_SPACE = -3
++let GT_E_BANNED = -4
++
++// Common request fields (first in every GT request, 24 bytes).
++[<Struct>]
++type GtHdr = { mutable Cid: int; mutable Tag: int; mutable InFence: int; mutable HPad: int; mutable ReplyRing: int64 }
++[<Struct>]
++type GtReqAlloc = { mutable ACid: int; mutable ATag: int; mutable AInFence: int; mutable AHPad: int; mutable AReplyRing: int64
++                    mutable Bytes: int; mutable Flags: int; mutable Align: int; mutable APad: int }
++[<Struct>]
++type GtReqBo = { mutable BCid: int; mutable BTag: int; mutable BInFence: int; mutable BHPad: int; mutable BReplyRing: int64
++                 mutable Bo: int; mutable BPad: int }
++[<Struct>]
++type GtReqBoFree = { mutable FrCid: int; mutable FrTag: int; mutable FrInFence: int; mutable FrHPad: int; mutable FrReplyRing: int64
++                     mutable FrBo: int; mutable FrPad: int }
++[<Struct>]
++type GtReqKLoad = { mutable KCid: int; mutable KTag: int; mutable KInFence: int; mutable KHPad: int; mutable KReplyRing: int64
++                    mutable PkgBuf: int64; mutable PkgBytes: int; mutable KPad: int }
++// GT_BATCH: these fields, then N op slots of GT_SLOT_BYTES each (K's
++// Tail = GtOp: size covers header + fields + N slots; tail at +40).
++[<Struct>]
++type GtReqBatch = { mutable QCid: int; mutable QTag: int; mutable QInFence: int; mutable QHPad: int; mutable QReplyRing: int64
++                    mutable N: int; mutable QPad: int }
++[<Struct>]
++type GtReply = { mutable Status: int; mutable Fence: int; mutable RTag: int; mutable Val: int; mutable Val2: int64 }
++let gtReqBatchBytes = 32            // GtReqBatch fields
++let gtMsgHdrBytes = 8
++
++// Message helpers: header at the payload start, fields at +8.
++let gtMsgFields (m: int) = msgPayload m + gtMsgHdrBytes
++let gtMsgKind (m: int) = ptrRead32 (msgPayload m) &&& 0xFFFF
++let gtMsgInit (m: int) (kind: int) (bytes: int) =
++    ptrWrite32 (msgPayload m) (kind ||| ((bytes &&& 0xFFFF) <<< 16))
++    ptrWrite32 (msgPayload m + 4) 0                 // layout hash: filled by fsc once [<Message>] lands
++    gtMsgFields m
++// Surface view: 7 ints.  Op slots place surfaces at fixed offsets.
++[<Struct>]
++type GtSurf = { mutable SBo: int; mutable SOff: int; mutable SPitch: int; mutable SFmt: int
++                mutable SW: int; mutable SH: int; mutable STiling: int }
++// Op slots (first dword = kind):
++//   fill   : Kind, Color, Surf @8, X,Y,RW,RH @36
++//   copy   : Kind, Pad, Src @8, Dst @36, SX,SY,DX,DY,RW,RH @64
++//   kernel : Kind, Kid, NSurf, Pad, S0..S3 @16 (28 bytes each), X,Y,RW,RH @128, P0..P7 @144
++[<Struct>]
++type GtOpFill = { mutable FKind: int; mutable FColor: int
++                  mutable FBo: int; mutable FOff: int; mutable FPitch: int; mutable FFmt: int; mutable FW: int; mutable FH: int; mutable FTiling: int
++                  mutable FX: int; mutable FY: int; mutable FRW: int; mutable FRH: int }
++[<Struct>]
++type GtOpCopyRect = { mutable CSX: int; mutable CSY: int; mutable CDX: int; mutable CDY: int; mutable CRW: int; mutable CRH: int }
++[<Struct>]
++type GtOpKernelHdr = { mutable XKind: int; mutable XKid: int; mutable XNSurf: int; mutable XPad: int }
++[<Struct>]
++type GtRect = { mutable RX: int; mutable RY: int; mutable RRW: int; mutable RRH: int }
++
++let gtOpCopySrc = 8
++let gtOpCopyDst = 36
++let gtOpCopyRect = 64
++let gtOpFillSurf = 8
++let gtOpFillRect = 36
++let gtOpKSurf = 16
++let gtOpKRect = 128
++let gtOpKParams = 144
++
++// ---- GKP packages in memory ----
++let gkpA (a: int) (i: int) = ptrRead32 (a + 4 * i)
++
++let gkpFnvMem (a: int) (dwords: int) =
++    let mutable h = ((0x811C <<< 16) ||| 0x9DC5)
++    let mutable i = 0
++    while i < dwords do
++        let v = if i = gkpHChecksum then 0 else gkpA a i
++        let mutable b = 0
++        while b < 4 do
++            h <- ((h ^^^ ((v >>> (8 * b)) &&& 0xFF)) * 16777619) &&& gpuM32
++            b <- b + 1
++        i <- i + 1
++    h
++
++let gkpCopyMem (p: int) (off: int) (bytes: int) (dst: int) =
++    let mutable i = 0
++    while i < bytes / 4 do
++        ptrWrite32 (dst + i * 4) (ptrRead32 (p + off + i * 4))
++        i <- i + 1
++
++// Kernel sub-slot layout (16 KiB per kernel op inside a scratch slot):
++// binding table, surface states (S0..S3, params), params, IDD, CURBE, batch.
++let gtsSub = 16384
++let gtsBt = 0x40
++let gtsSs = 0x100
++let gtsPar = 0x400
++let gtsIdd = 0x500
++let gtsCurbe = 0x600
++let gtsCurbeMax = 0x2000
++let gtsBatchOff = 0x3000
++
++let gkpCurbeBytes (a: int) = gkpA a gkpHCross * 32 + gkpA a gkpHThreads * gkpA a gkpHPer * 32
++
++let gkpShapeOk (a: int) =
++    if gkpA a gkpHLocalX < 1 || gkpA a gkpHLocalY < 1 then 0
++    elif gkpA a gkpHThreads < 1 || gkpA a gkpHThreads > 64 then 0
++    elif gkpCurbeBytes a > gtsCurbeMax then 0
++    else 1
++
++// 1 if `bytes` at CPU address a are a GKP v1 package we can dispatch.
++let gkpCheckMem (a: int) (bytes: int) =
++    let n = bytes / 4
++    if n < 32 || (bytes &&& 3) <> 0 then 0
++    elif gkpA a 0 <> gkpMagic || gkpA a 1 <> 1 || gkpA a 2 <> 128 then 0
++    elif gkpA a 3 <> bytes then 0
++    elif gkpFnvMem a n <> gkpA a gkpHChecksum then 0
++    elif gkpA a gkpHIsaOff + gkpA a gkpHIsaBytes > bytes || gkpA a gkpHIsaBytes < 16 then 0
++    elif gkpA a gkpHIddOff + 32 > bytes then 0
++    elif gkpA a gkpHCurbeOff + 16 * gkpA a gkpHCurbeCount > bytes then 0
++    else gkpShapeOk a
++
++// ---- surfaces and rects ----
++let gtsBpp (fmt: int) = if fmt = 1 || fmt = 2 then 4 elif fmt = 3 then 2 elif fmt = 4 then 1 else 0
++
++let gtsTiledOk (off: int) (pitch: int) (h: int) (sz: int) =
++    if (pitch &&& 511) = 0 && (off &&& 4095) = 0 && off + pitch * ((h + 7) / 8 * 8) <= sz then 1 else 0
++
++let gtsExtentOk (off: int) (pitch: int) (w: int) (h: int) (bpp: int) (tiling: int) (sz: int) =
++    if off < 0 || pitch < w * bpp || pitch > 262143 then 0
++    elif tiling = 0 then (if off + pitch * (h - 1) + w * bpp <= sz then 1 else 0)
++    elif tiling = 1 then gtsTiledOk off pitch h sz
++    else 0
++
++// 1 if the surface at `sa` names one of cid's BOs and lies inside it;
++// dst32 = 1 requires a 32 bpp surface.
++let gtsSurfOk (cid: int) (sa: int) (dst32: int) =
++    let mutable s = structAt<GtSurf> sa
++    let bpp = gtsBpp s.SFmt
++    if gtBoOwned cid s.SBo = 0 then 0
++    elif bpp = 0 || (dst32 = 1 && bpp <> 4) then 0
++    elif s.SW < 1 || s.SH < 1 || s.SW > 16384 || s.SH > 16384 then 0
++    else gtsExtentOk s.SOff s.SPitch s.SW s.SH bpp s.STiling (boSize s.SBo)
++
++// Clipped rect scratch: x, y, w, h (and sx, sy for copies).
++let gtsR : int[] = Array.zeroCreate 8
++
++let gtsMin (a: int) (b: int) = if a < b then a else b
++
++// Clip (x,y,w,h) to a W x H surface into gtsR.[0..3]; 1 if non-empty.
++let gtsClip (x: int) (y: int) (w: int) (h: int) (sw: int) (sh: int) =
++    if x > 65535 || y > 65535 || w > 65535 || h > 65535 then 0
++    else
++    let x2 = gtsMin (x + w) sw
++    let y2 = gtsMin (y + h) sh
++    gtsR.[0] <- x
++    gtsR.[1] <- y
++    gtsR.[2] <- x2 - x
++    gtsR.[3] <- y2 - y
++    if x2 > x && y2 > y then 1 else 0
++
++// ---- client VAs ----
++let gtsVaOf (cid: int) (bo: int) =
++    let mutable va = 0
++    let mutable i = 0
++    while i < gtMapMax do
++        if gtMapBo.[cid * gtMapMax + i] = bo then va <- gtMapVa.[cid * gtMapMax + i]
++        i <- i + 1
++    va
++
++// VA of bo in the client's PPGTT, mapping it on first use (0 = no space).
++let gtsVa (cid: int) (bo: int) =
++    let va = gtsVaOf cid bo
++    if va <> 0 then va else gtCliMap cid bo
++
++// ---- command emitters (client context ring) ----
++let gtsPitchField (pitch: int) (tiling: int) = if tiling = 0 then pitch else pitch / 4
++
++// XY_FAST_COLOR_BLT (linear dst, 32 bpp), gen120.xml.
++let gtsEmitFastColor (c: int) (va: int) (pitch: int) (x: int) (y: int) (w: int) (h: int) (color: int) =
++    gtEmit c ((2 <<< 29) ||| (0x44 <<< 22) ||| (2 <<< 19) ||| 9)
++    gtEmit c ((pitch - 1) ||| ((gtMocsWb <<< 1) <<< 21))
++    gtEmit c ((y <<< 16) ||| x)
++    gtEmit c (((y + h) <<< 16) ||| (x + w))
++    gtEmit c (va &&& gpuM32)
++    gtEmit c (va >>> 32)
++    gtEmit c 0
++    gtEmit c (color &&& gpuM32)
++    gtEmit c 0
++    gtEmit c 0
++    gtEmit c 0
++
++// XY_COLOR_BLT for X-tiled destinations (BLT_WRITE_ALPHA|RGB, dst tiled,
++// pitch in dwords, ROP PATCOPY 0xF0, 32 bpp).
++let gtsEmitColorTiled (c: int) (va: int) (pitch: int) (x: int) (y: int) (w: int) (h: int) (color: int) =
++    gtEmit c ((2 <<< 29) ||| (0x50 <<< 22) ||| (3 <<< 20) ||| (1 <<< 11) ||| 5)
++    gtEmit c ((3 <<< 24) ||| (0xF0 <<< 16) ||| (pitch / 4))
++    gtEmit c ((y <<< 16) ||| x)
++    gtEmit c (((y + h) <<< 16) ||| (x + w))
++    gtEmit c (va &&& gpuM32)
++    gtEmit c (va >>> 32)
++    gtEmit c (color &&& gpuM32)
++
++// XY_FAST_COPY_BLT, 32 bpp; tiling 0 linear / 1 X for either side.
++let gtsEmitFastCopy (c: int) (sva: int) (spitch: int) (st: int) (sx: int) (sy: int)
++                    (dva: int) (dpitch: int) (dt: int) (dx: int) (dy: int) (w: int) (h: int) =
++    gtEmit c ((2 <<< 29) ||| (0x42 <<< 22) ||| (st <<< 20) ||| (dt <<< 13) ||| 8)
++    gtEmit c ((3 <<< 24) ||| gtsPitchField dpitch dt)
++    gtEmit c ((dy <<< 16) ||| dx)
++    gtEmit c (((dy + h) <<< 16) ||| (dx + w))
++    gtEmit c (dva &&& gpuM32)
++    gtEmit c (dva >>> 32)
++    gtEmit c ((sy <<< 16) ||| sx)
++    gtEmit c (gtsPitchField spitch st)
++    gtEmit c (sva &&& gpuM32)
++    gtEmit c (sva >>> 32)
++
++// ---- validation of one op slot; 1 = ok ----
++let gtsCheckFill (cid: int) (a: int) =
++    if gtsSurfOk cid (a + gtOpFillSurf) 1 = 0 then 0
++    else
++    let mutable r = structAt<GtRect> (a + gtOpFillRect)
++    if r.RX > 65535 || r.RY > 65535 || r.RRW > 65535 || r.RRH > 65535 then 0 else 1
++
++let gtsCheckCopy (cid: int) (a: int) =
++    let mutable s = structAt<GtSurf> (a + gtOpCopySrc)
++    let mutable d = structAt<GtSurf> (a + gtOpCopyDst)
++    if gtsSurfOk cid (a + gtOpCopySrc) 1 = 0 || gtsSurfOk cid (a + gtOpCopyDst) 1 = 0 then 0
++    elif s.STiling > 1 || d.STiling > 1 then 0
++    else
++    let mutable r = structAt<GtOpCopyRect> (a + gtOpCopyRect)
++    if r.CSX > 65535 || r.CSY > 65535 || r.CDX > 65535 || r.CDY > 65535 || r.CRW > 65535 || r.CRH > 65535 then 0 else 1
++
++let gtsKernelOk (cid: int) (kid: int) =
++    if kid < 1 || kid > gtKMax then 0
++    elif gtKCid.[kid - 1] <> cid then 0
++    else 1
++
++let gtsCheckKSurfs (cid: int) (a: int) (n: int) =
++    let mutable ok = 1
++    let mutable i = 0
++    while i < n do
++        if gtsSurfOk cid (a + gtOpKSurf + 28 * i) (if i = 0 then 1 else 0) = 0 then ok <- 0
++        i <- i + 1
++    ok
++
++let gtsCheckKernel (cid: int) (a: int) =
++    let mutable k = structAt<GtOpKernelHdr> a
++    let mutable d = structAt<GtSurf> (a + gtOpKSurf)
++    let mutable r = structAt<GtRect> (a + gtOpKRect)
++    if gtsKernelOk cid k.XKid = 0 || k.XNSurf < 1 || k.XNSurf > 4 then 0
++    elif gtsCheckKSurfs cid a k.XNSurf = 0 then 0
++    elif r.RRW < 1 || r.RRH < 1 || r.RX > 65535 || r.RY > 65535 || r.RRW > 65535 || r.RRH > 65535 then 0
++    elif r.RX + r.RRW > d.SW || r.RY + r.RRH > d.SH then 0
++    else 1
++
++let gtsCheckOp (cid: int) (a: int) =
++    let kind = ptrRead32 a
++    if kind = GT_OP_FILL then gtsCheckFill cid a
++    elif kind = GT_OP_COPY then gtsCheckCopy cid a
++    elif kind = GT_OP_KERNEL then gtsCheckKernel cid a
++    else 0
++
++let gtsEngOf (a: int) = if ptrRead32 a = GT_OP_KERNEL then GT_RCS else GT_BCS
++
++// ---- per-client scratch (kernel state + batches) ----
++// Slot for this batch: CPU address (gtsScr.[0]) and VA (gtsScr.[1]).
++let gtsScr : int[] = Array.zeroCreate 2
++
++let gtsScrEnsure (cid: int) =
++    if gtScrBo.[cid] <> 0 then 1
++    else
++    let bo = boCreateSys gtDev (gtScrSlots * gtScrSlotBytes) BO_SYS
++    if bo = 0 then 0
++    else
++    let va = gtCliMap cid bo
++    if va = 0 then
++        boRelease bo
++        0
++    else
++    gtScrBo.[cid] <- bo
++    gtScrVa.[cid] <- va
++    let mutable i = 0
++    while i < gtScrSlots do
++        gtScrFence.[cid * gtScrSlots + i] <- 0
++        i <- i + 1
++    1
++
++// Take the next slot if its last batch is done; -1 = all busy.
++let gtsScrTake (cid: int) =
++    let s = gtScrNext.[cid]
++    if gpuFenceDone gtScrFence.[cid * gtScrSlots + s] = 0 then -1
++    else
++    gtScrNext.[cid] <- (s + 1) % gtScrSlots
++    gtsScr.[0] <- boCpuAddrAt gtScrBo.[cid] (s * gtScrSlotBytes)
++    gtsScr.[1] <- gtScrVa.[cid] + s * gtScrSlotBytes
++    s
++
++// ---- kernel sub-batch ----
++let gtsEP : int[] = Array.zeroCreate 1
++let gtsE (b: int) (v: int) =
++    ptrWrite32 (b + gtsEP.[0]) v
++    gtsEP.[0] <- gtsEP.[0] + 4
++let gtsE64 (b: int) (v: int) =
++    gtsE b (v &&& gpuM32)
++    gtsE b (v >>> 32)
++
++// RAW SURFTYPE_BUFFER RENDER_SURFACE_STATE for `bytes` at va.
++let gtsSurfBuffer (ss: int) (va: int) (bytes: int) =
++    memzero ss 64
++    let sz = bytes - 1
++    ptrWrite32 ss ((4 <<< 29) ||| (0x1FF <<< 18))
++    ptrWrite32 (ss + 4) ((gtMocsWb <<< 1) <<< 24)
++    ptrWrite32 (ss + 8) ((sz &&& 0x7F) ||| (((sz >>> 7) &&& 0x3FFF) <<< 16))
++    ptrWrite32 (ss + 12) (((sz >>> 21) &&& 0x7FF) <<< 21)
++    ptrWrite32 (ss + 32) (va &&& gpuM32)
++    ptrWrite32 (ss + 36) (va >>> 32)
++
++let gtsPipeControl (b: int) (flags: int) =
++    gtsE b PIPE_CONTROL6
++    gtsE b flags
++    gtsE b 0
++    gtsE b 0
++    gtsE b 0
++    gtsE b 0
++
++let gtsSba (b: int) (stateVa: int) (isaVa: int) =
++    let size = (0xFFFFF <<< 12) ||| 1
++    gtsE b (0x61010000 ||| 20)
++    gtsE64 b 1
++    gtsE b 0
++    gtsE64 b (stateVa ||| 1)                       // surface state base
++    gtsE64 b (stateVa ||| 1)                       // dynamic state base
++    gtsE64 b 1
++    gtsE64 b (isaVa ||| 1)                         // instruction base
++    gtsE b size
++    gtsE b size
++    gtsE b size
++    gtsE b size
++    gtsE64 b 0
++    gtsE b 0
++    gtsE64 b 0
++    gtsE b 0
++
++let gtsVfeCurbeIdd (b: int) (p: int) (curbeBytes: int) =
++    gtsE b (0x70000000 ||| 7)                      // MEDIA_VFE_STATE
++    gtsE b (gkpA p gkpHScratchEnc)
++    gtsE b 0
++    gtsE b (((96 * 7 - 1) <<< 16) ||| (2 <<< 8))
++    gtsE b 0
++    gtsE b ((2 <<< 16) ||| ((curbeBytes + 31) / 32))
++    gtsE b 0
++    gtsE b 0
++    gtsE b 0
++    gtsE b (0x70010000 ||| 2)                      // MEDIA_CURBE_LOAD
++    gtsE b 0
++    gtsE b curbeBytes
++    gtsE b gtsCurbe
++    gtsE b (0x70020000 ||| 2)                      // MEDIA_INTERFACE_DESCRIPTOR_LOAD
++    gtsE b 0
++    gtsE b 32
++    gtsE b gtsIdd
++
++let gtsWalker (b: int) (p: int) (gx: int) (gy: int) =
++    gtsE b (0x71050000 ||| 13)                     // GPGPU_WALKER
++    gtsE b 0
++    gtsE b 0
++    gtsE b 0
++    gtsE b (((gkpA p gkpHWalkerSimd) <<< 30) ||| (gkpA p gkpHThreads - 1))
++    gtsE b 0
++    gtsE b 0
++    gtsE b gx
++    gtsE b 0
++    gtsE b 0
++    gtsE b gy
++    gtsE b 0
++    gtsE b 1
++    gtsE b (gkpA p gkpHRightMask)
++    gtsE b gpuM32
++    gtsE b 0x70040000                              // MEDIA_STATE_FLUSH
++    gtsE b 0
++
++// Dispatch batch at sc + gtsBatchOff; returns its length.
++let gtsBuildBatch (sc: int) (sv: int) (p: int) (isaVa: int) (gx: int) (gy: int) (curbeBytes: int) =
++    let b = sc + gtsBatchOff
++    gtsEP.[0] <- 0
++    gtsE b 0x69040302                              // PIPELINE_SELECT GPGPU
++    gtsPipeControl b ((1 <<< 20) ||| (1 <<< 11) ||| (1 <<< 2) ||| (1 <<< 10))
++    gtsSba b sv isaVa
++    gtsVfeCurbeIdd b p curbeBytes
++    gtsWalker b p gx gy
++    gtsPipeControl b ((1 <<< 20) ||| (1 <<< 5))    // CS stall | DC flush
++    gtsE b MI_BB_END
++    gtsE b 0
++    gtsEP.[0]
++
++// CURBE from the package's entries (KIND 1 = per-thread thread index).
++let gtsBuildCurbe (c: int) (p: int) =
++    let cross = gkpA p gkpHCross * 32
++    let per = gkpA p gkpHPer * 32
++    let threads = gkpA p gkpHThreads
++    let total = cross + threads * per
++    memzero c total
++    let n = gkpA p gkpHCurbeCount
++    let bas = gkpA p gkpHCurbeOff / 4
++    let mutable k = 0
++    while k < n do
++        if gkpA p (bas + 4 * k) = 1 && gkpA p (bas + 4 * k + 2) = 1 then
++            let off = gkpA p (bas + 4 * k + 1)
++            let mutable t = 0
++            while t < threads do
++                ptrWrite32 (c + cross + t * per + off) t
++                t <- t + 1
++        k <- k + 1
++    total
++
++// Surface i of a kernel op: bind S_i (or S0 when unused) at BTI i.
++let gtsBindSurf (cid: int) (a: int) (sc: int) (i: int) (n: int) =
++    let mutable s = structAt<GtSurf> (a + gtOpKSurf + 28 * (if i < n then i else 0))
++    let va = gtsVa cid s.SBo
++    gtsSurfBuffer (sc + gtsSs + i * 64) (va + s.SOff) (boSize s.SBo - s.SOff)
++    ptrWrite32 (sc + gtsBt + i * 4) (gtsSs + i * 64)
++    va
++
++// PARAMS (BTI 4, 32 dwords): rect, per-surface pitch, Fmt|tiling<<8, W|H<<16, P0..P7.
++let gtsWriteParams (a: int) (pa: int) (n: int) =
++    memzero pa 128
++    let mutable k = 0
++    while k < 4 do
++        ptrWrite32 (pa + k * 4) (ptrRead32 (a + gtOpKRect + k * 4))
++        k <- k + 1
++    let mutable i = 0
++    while i < n do
++        let mutable s = structAt<GtSurf> (a + gtOpKSurf + 28 * i)
++        ptrWrite32 (pa + 16 + i * 4) s.SPitch
++        ptrWrite32 (pa + 32 + i * 4) (s.SFmt ||| (s.STiling <<< 8))
++        ptrWrite32 (pa + 48 + i * 4) (s.SW ||| (s.SH <<< 16))
++        i <- i + 1
++    let mutable q = 0
++    while q < 8 do
++        ptrWrite32 (pa + 64 + q * 4) (ptrRead32 (a + gtOpKParams + q * 4))
++        q <- q + 1
++
++// Build state + batch for kernel op `a` in sub-slot (sc, sv); returns the
++// batch VA, 0 on failure (VA space).
++let gtsKernelBuild (cid: int) (a: int) (sc: int) (sv: int) =
++    let mutable k = structAt<GtOpKernelHdr> a
++    let mutable r = structAt<GtRect> (a + gtOpKRect)
++    let kid = k.XKid - 1
++    let p = bufAddr gtKPkg.[kid]
++    let n = k.XNSurf
++    memzero sc gtsBatchOff
++    let mutable ok = 1
++    let mutable i = 0
++    while i < 4 do
++        if gtsBindSurf cid a sc i n = 0 then ok <- 0
++        i <- i + 1
++    gtsWriteParams a (sc + gtsPar) n
++    gtsSurfBuffer (sc + gtsSs + 4 * 64) (sv + gtsPar) 128
++    ptrWrite32 (sc + gtsBt + 16) (gtsSs + 4 * 64)
++    let curbe = gtsBuildCurbe (sc + gtsCurbe) p
++    gkpCopyMem p (gkpA p gkpHIddOff) 32 (sc + gtsIdd)
++    ptrWrite32 (sc + gtsIdd) 0                     // KSP: ISA at offset 0
++    ptrWrite32 (sc + gtsIdd + 4) 0
++    ptrWrite32 (sc + gtsIdd + 16) (((ptrRead32 (sc + gtsIdd + 16)) &&& 0x1F) ||| (gtsBt &&& 0xFFE0))
++    let lx = gkpA p gkpHLocalX
++    let ly = gkpA p gkpHLocalY
++    let _ = gtsBuildBatch sc sv p gtKIsaVa.[kid] ((r.RRW + lx - 1) / lx) ((r.RRH + ly - 1) / ly) curbe
++    if ok = 0 then 0 else sv + gtsBatchOff
++
++// ============================================================================
++// Request handlers (run in the GT proc).  Each fills gtsRep: status, fence,
++// val, val2.
++// ============================================================================
++let gtsRep : int[] = Array.zeroCreate 4
++let gtsSet (st: int) (f: int) (v: int) (v2: int) =
++    gtsRep.[0] <- st
++    gtsRep.[1] <- f
++    gtsRep.[2] <- v
++    gtsRep.[3] <- v2
++
++// GT_BO_ALLOC: SYS memory (chunked above 2 MiB), zeroed; SCANOUT BOs get a
++// GGTT binding at once (pinned for the BO's life).
++let gtsBoGgttBind (bo: int) =
++    let pages = boSize bo / 4096
++    let gfx = gtGgttFind pages
++    if gfx = 0 then 0
++    else
++    gtGgttMark gfx pages 1
++    gtGgttUsed <- gtGgttUsed + pages
++    let mutable p = 0
++    while p < pages do
++        let run = boRunBytes bo (p * 4096) / 4096
++        let n = gtsMin run (pages - p)
++        intelGgttMap (gfx + p * 4096) (boDmaAddr bo (p * 4096)) n
++        p <- p + n
++    intelGgttFlush ()
++    boPin bo
++    let i = gtBoIdx bo
++    gtBoGgtt.[i] <- gfx
++    gtBoGgttPages.[i] <- pages
++    gfx
++
++let gtsAlloc (f: int) =
++    let mutable q = structAt<GtReqAlloc> f
++    let cid = q.ACid
++    let bytes = (q.Bytes + 4095) &&& ~~~4095
++    if gtCliOk cid = 0 then gtsSet GT_E_HANDLE 0 0 0
++    elif bytes < 4096 || bytes > 64 * 1048576 then gtsSet GT_E_ARG 0 0 0
++    else
++    let scan = (q.Flags &&& BO_SCANOUT) <> 0
++    let bo = boCreateSys gtDev bytes (BO_SYS ||| (q.Flags &&& BO_SCANOUT))
++    if bo = 0 then gtsSet GT_E_SPACE 0 0 0
++    else
++    gtBoAdopt cid bo
++    if scan then boSetField bo boOCache BO_CACHE_UC
++    if scan && gtsBoGgttBind bo = 0 then
++        gtBoDrop bo
++        gtsSet GT_E_SPACE 0 0 0
++    else gtsSet 0 0 bo 0
++
++let gtsGgtt (f: int) =
++    let mutable q = structAt<GtReqBo> f
++    if gtBoOwned q.BCid q.Bo = 0 then gtsSet GT_E_HANDLE 0 0 0
++    else
++    let g = gtBoGgtt.[gtBoIdx q.Bo]
++    if g = 0 then gtsSet GT_E_ARG 0 0 -1 else gtsSet 0 0 0 g
++
++let gtsFree (f: int) =
++    let mutable q = structAt<GtReqBoFree> f
++    if gtBoOwned q.FrCid q.FrBo = 0 then gtsSet GT_E_HANDLE 0 0 0
++    else
++    let _ = gtCliUnmap q.FrCid q.FrBo
++    gtBoDrop q.FrBo
++    gtsSet 0 0 0 0
++
++// GT_KERNEL_LOAD: the package arrives in a buf (handle transferred to us).
++let gtsKFree () =
++    let mutable r = -1
++    let mutable k = 0
++    while k < gtKMax do
++        if r < 0 && gtKCid.[k] = 0 then r <- k
++        k <- k + 1
++    r
++
++let gtsKInstall (cid: int) (k: int) (p: int) (bytes: int) =
++    let pk = bufAlloc bytes
++    let isaBytes = gkpA p gkpHIsaBytes
++    let isa = boCreateSys gtDev ((isaBytes + 4095) &&& ~~~4095) BO_SYS
++    if pk = 0 || isa = 0 then
++        if pk <> 0 then bufRelease pk
++        if isa <> 0 then boRelease isa
++        0
++    else
++    gkpCopyMem p 0 bytes (bufAddr pk)
++    gkpCopyMem p (gkpA p gkpHIsaOff) isaBytes (boCpuAddrAt isa 0)
++    boCpuFlush isa
++    let va = gtCliMap cid isa
++    if va = 0 then
++        bufRelease pk
++        boRelease isa
++        0
++    else
++    gtKCid.[k] <- cid
++    gtKIsa.[k] <- isa
++    gtKIsaVa.[k] <- va
++    gtKPkg.[k] <- pk
++    k + 1
++
++let gtsKLoad (f: int) =
++    let mutable q = structAt<GtReqKLoad> f
++    let cid = q.KCid
++    let h = int q.PkgBuf
++    let bytes = q.PkgBytes
++    if gtCliOk cid = 0 then gtsSet GT_E_HANDLE 0 0 0
++    elif bufValid h = 0 then gtsSet GT_E_HANDLE 0 0 0
++    else
++    let ok = if bytes > 0 && bytes <= bufCap h then gkpCheckMem (bufAddr h) bytes else 0
++    let k = gtsKFree ()
++    let kid = if ok = 1 && k >= 0 then gtsKInstall cid k (bufAddr h) bytes else 0
++    bufRelease h
++    if ok = 0 then gtsSet GT_E_ARG 0 0 0
++    elif kid = 0 then gtsSet GT_E_SPACE 0 0 0
++    else gtsSet 0 0 kid 0
++
++// ---- GT_BATCH ----
++let gtsJob : int[] = Array.zeroCreate 4     // current job, its ctx, last fence, engine
++
++let gtsHoldSurf (cid: int) (j: int) (sa: int) =
++    let mutable s = structAt<GtSurf> sa
++    gtJobHold j s.SBo 0 0
++
++let gtsEmitFill (cid: int) (c: int) (j: int) (a: int) =
++    let mutable s = structAt<GtSurf> (a + gtOpFillSurf)
++    let mutable r = structAt<GtRect> (a + gtOpFillRect)
++    if gtsClip r.RX r.RY r.RRW r.RRH s.SW s.SH = 1 then
++        let va = gtsVa cid s.SBo + s.SOff
++        gtJobHold j s.SBo 0 0
++        let color = ptrRead32 (a + 4)
++        if s.STiling = 0 then gtsEmitFastColor c va s.SPitch gtsR.[0] gtsR.[1] gtsR.[2] gtsR.[3] color
++        else gtsEmitColorTiled c va s.SPitch gtsR.[0] gtsR.[1] gtsR.[2] gtsR.[3] color
++
++// Copy clip: dst rect to D, src rect to S, shifting the other side along.
++let gtsClipCopy (a: int) =
++    let mutable s = structAt<GtSurf> (a + gtOpCopySrc)
++    let mutable d = structAt<GtSurf> (a + gtOpCopyDst)
++    let mutable r = structAt<GtOpCopyRect> (a + gtOpCopyRect)
++    let w0 = gtsMin r.CRW (gtsMin (d.SW - gtsMin r.CDX d.SW) (s.SW - gtsMin r.CSX s.SW))
++    let h0 = gtsMin r.CRH (gtsMin (d.SH - gtsMin r.CDY d.SH) (s.SH - gtsMin r.CSY s.SH))
++    gtsR.[0] <- r.CDX
++    gtsR.[1] <- r.CDY
++    gtsR.[2] <- w0
++    gtsR.[3] <- h0
++    gtsR.[4] <- r.CSX
++    gtsR.[5] <- r.CSY
++    if w0 > 0 && h0 > 0 then 1 else 0
++
++let gtsEmitCopy (cid: int) (c: int) (j: int) (a: int) =
++    let mutable s = structAt<GtSurf> (a + gtOpCopySrc)
++    let mutable d = structAt<GtSurf> (a + gtOpCopyDst)
++    if gtsClipCopy a = 1 then
++        let sva = gtsVa cid s.SBo + s.SOff
++        let dva = gtsVa cid d.SBo + d.SOff
++        gtJobHold j s.SBo 0 0
++        gtJobHold j d.SBo 0 0
++        gtsEmitFastCopy c sva s.SPitch s.STiling gtsR.[4] gtsR.[5] dva d.SPitch d.STiling gtsR.[0] gtsR.[1] gtsR.[2] gtsR.[3]
++
++let gtsEmitKernel (cid: int) (c: int) (j: int) (a: int) (i: int) =
++    let sc = gtsScr.[0] + i * gtsSub
++    let sv = gtsScr.[1] + i * gtsSub
++    let bva = gtsKernelBuild cid a sc sv
++    let mutable k = structAt<GtOpKernelHdr> a
++    let mutable n = 0
++    while n < k.XNSurf do
++        gtsHoldSurf cid j (a + gtOpKSurf + 28 * n)
++        n <- n + 1
++    gtJobHold j gtKIsa.[k.XKid - 1] 0 0
++    gtJobHold j gtScrBo.[cid] 0 0
++    if bva <> 0 then
++        gtEmit c MI_ARB_CHECK
++        gtEmit c MI_BB_START_PPGTT
++        gtEmit c (bva &&& gpuM32)
++        gtEmit c (bva >>> 32)
++
++// Start a job on engine e for cid (state in gtsJob).
++let gtsJobStart (cid: int) (e: int) =
++    let c = gtCliCtx.[cid * 2 + e]
++    let j = gtJobNew c
++    gtsJob.[0] <- j
++    gtsJob.[1] <- c
++    gtsJob.[3] <- e
++    j
++
++let gtsJobEnd () =
++    let f = gtJobClose gtsJob.[0] gtsJob.[1]
++    gtsJob.[2] <- f
++    gtsJob.[0] <- -1
++    f
++
++let gtsEmitOp (cid: int) (a: int) (i: int) =
++    let kind = ptrRead32 a
++    let c = gtsJob.[1]
++    let j = gtsJob.[0]
++    if kind = GT_OP_FILL then gtsEmitFill cid c j a
++    elif kind = GT_OP_COPY then gtsEmitCopy cid c j a
++    else gtsEmitKernel cid c j a i
++
++// Map every surface of the batch in the client's PPGTT before any job is
++// kicked (then one TLB invalidate covers them).  1 = ok.
++let gtsMapSurf (cid: int) (sa: int) =
++    let mutable s = structAt<GtSurf> sa
++    if gtsVa cid s.SBo = 0 then 0 else 1
++
++let gtsPremapOp (cid: int) (a: int) =
++    let kind = ptrRead32 a
++    if kind = GT_OP_FILL then gtsMapSurf cid (a + gtOpFillSurf)
++    elif kind = GT_OP_COPY then gtsMapSurf cid (a + gtOpCopySrc) &&& gtsMapSurf cid (a + gtOpCopyDst)
++    else
++    let n = ptrRead32 (a + 8)
++    let mutable ok = 1
++    let mutable i = 0
++    while i < n do
++        ok <- ok &&& gtsMapSurf cid (a + gtOpKSurf + 28 * i)
++        i <- i + 1
++    ok
++
++let gtsPremap (cid: int) (ops: int) (n: int) =
++    let mutable ok = 1
++    let mutable i = 0
++    while i < n do
++        ok <- ok &&& gtsPremapOp cid (ops + i * GT_SLOT_BYTES)
++        i <- i + 1
++    if gtVmTlbDirty = 1 then
++        gtUnpark ()
++        gtTlbInvalidate ()
++    ok
++
++// Pre-flight: every op valid, rings have room, contexts not banned, and a
++// scratch slot is free when the batch has kernels.  0 = ok, else an error.
++let gtsBatchCheck (cid: int) (ops: int) (n: int) =
++    let mutable bad = 0
++    let mutable kern = 0
++    let mutable i = 0
++    while i < n do
++        if gtsCheckOp cid (ops + i * GT_SLOT_BYTES) = 0 then bad <- 1
++        if ptrRead32 (ops + i * GT_SLOT_BYTES) = GT_OP_KERNEL then kern <- 1
++        i <- i + 1
++    let cb = gtCliCtx.[cid * 2 + GT_BCS]
++    let cr = gtCliCtx.[cid * 2 + GT_RCS]
++    if bad = 1 then GT_E_ARG
++    elif gtCtxBanned.[cb] = 1 || gtCtxBanned.[cr] = 1 then GT_E_BANNED
++    elif kern = 1 && gtsScrEnsure cid = 0 then GT_E_SPACE
++    elif kern = 1 && gtsScrTake cid < 0 then GT_E_SPACE
++    else 0
++
++let gtsHasKernel (ops: int) (n: int) =
++    let mutable r = 0
++    let mutable i = 0
++    while i < n do
++        if ptrRead32 (ops + i * GT_SLOT_BYTES) = GT_OP_KERNEL then r <- 1
++        i <- i + 1
++    r
++
++// ---- batch sequencing ----
++// A batch runs as per-engine parts: consecutive ops on one engine form one
++// job; the next part is submitted only after the previous one completed
++// without error (the GT proc does the ordering, i915-style dependency
++// tracking).  The client gets one fence on its batch timeline (software,
++// signalled here): it signals when the last part is done, and it signals
++// with an error if ANY part (or the InFence) failed; the parts not yet
++// submitted are dropped.  A failed batch bans the batch timeline, so the
++// client's later queued batches fail too (i915 context ban); the client's
++// next batch gets a fresh timeline unless its contexts are banned.
++let gtsQMax = 4
++// Test knob (self-test only, set at boot when opt/fsc/gttest is present):
++// the next part starts with a PPGTT store to an unmapped VA, i.e. a real
++// page fault on that engine (GT_TEST_FAULT, old protocol op 15).
++let GT_TEST_FAULT = 15
++let mutable gtsTestKnob = 0
++let mutable gtsInjectFault = 0
++let gtsQBuf : int[] = Array.zeroCreate 64       // cid*4 + k: buf with the op slots
++let gtsQN : int[] = Array.zeroCreate 64
++let gtsQNext : int[] = Array.zeroCreate 64
++let gtsQWait : int[] = Array.zeroCreate 64      // fence the next step waits for
++let gtsQFence : int[] = Array.zeroCreate 64     // the batch fence
++let gtsQScr : int[] = Array.zeroCreate 64       // scratch slot CPU address / VA
++let gtsQScrVa : int[] = Array.zeroCreate 64
++let gtsQHead : int[] = Array.zeroCreate 16
++let gtsQCount : int[] = Array.zeroCreate 16
++let gtsBtl : int[] = Array.zeroCreate 16        // batch timeline per cid
++let mutable gtsBtlPage = 0                      // breadcrumbs (64 bytes per cid)
++let mutable gtsBatchErrors = 0
++
++let gtsTlBanned (tl: int) = if ptrRead32 (fenceTlE tl + 16) <> 0 then 1 else 0
++
++let gtsBtlFor (cid: int) =
++    if gtsBtlPage = 0 then
++        let h = bufAlloc 4096
++        if h <> 0 then
++            gtsBtlPage <- bufAddr h
++            memzero gtsBtlPage 4096
++    if gtsBtlPage <> 0 && (gtsBtl.[cid] = 0 || gtsTlBanned gtsBtl.[cid] = 1) then
++        gtsBtl.[cid] <- fenceTimelineNew gtDev (gtsBtlPage + cid * 64)
++    gtsBtl.[cid]
++
++let boRefAdj (bo: int) (d: int) = if d > 0 then boRetain bo else boRelease bo
++
++// BO references a queued batch holds (surfaces + kernel ISAs) until it ends.
++let gtsRefOp (a: int) (d: int) =
++    let kind = ptrRead32 a
++    if kind = GT_OP_FILL then boRefAdj (ptrRead32 (a + gtOpFillSurf)) d
++    elif kind = GT_OP_COPY then
++        boRefAdj (ptrRead32 (a + gtOpCopySrc)) d
++        boRefAdj (ptrRead32 (a + gtOpCopyDst)) d
++    else
++    let n = ptrRead32 (a + 8)
++    let mutable i = 0
++    while i < n do
++        boRefAdj (ptrRead32 (a + gtOpKSurf + 28 * i)) d
++        i <- i + 1
++    boRefAdj gtKIsa.[ptrRead32 (a + 4) - 1] d
++
++let gtsRefOps (ops: int) (n: int) (d: int) =
++    let mutable i = 0
++    while i < n do
++        gtsRefOp (ops + i * GT_SLOT_BYTES) d
++        i <- i + 1
++
++let gtsQPop (cid: int) =
++    let e = cid * gtsQMax + gtsQHead.[cid]
++    let h = gtsQBuf.[e]
++    gtsRefOps (bufAddr h) gtsQN.[e] (-1)
++    bufRelease h
++    gtsQBuf.[e] <- 0
++    gtsQHead.[cid] <- (gtsQHead.[cid] + 1) % gtsQMax
++    gtsQCount.[cid] <- gtsQCount.[cid] - 1
++
++// Fail the head batch and everything queued behind it.
++let gtsQFail (cid: int) =
++    let e = cid * gtsQMax + gtsQHead.[cid]
++    gtsBatchErrors <- gtsBatchErrors + 1
++    fenceTimelineBan gtsBtl.[cid] (fenceSeq gtsQFence.[e])
++    while gtsQCount.[cid] > 0 do gtsQPop cid
++
++// Submit the next part of the head batch: ops from Next on one engine.
++// 1 = submitted, 0 = no room yet (retry later), -1 = failed.
++let gtsPartEnd (ops: int) (n: int) (i0: int) =
++    let e = gtsEngOf (ops + i0 * GT_SLOT_BYTES)
++    let mutable i = i0
++    while i < n && gtsEngOf (ops + i * GT_SLOT_BYTES) = e do i <- i + 1
++    i
++
++let gtsPartEmit (cid: int) (ops: int) (i0: int) (i1: int) =
++    let mutable i = i0
++    while i < i1 do
++        gtsEmitOp cid (ops + i * GT_SLOT_BYTES) i
++        i <- i + 1
++
++let gtsPart (cid: int) (e: int) =
++    let ops = bufAddr gtsQBuf.[e]
++    let n = gtsQN.[e]
++    let i0 = gtsQNext.[e]
++    let i1 = gtsPartEnd ops n i0
++    let eng = gtsEngOf (ops + i0 * GT_SLOT_BYTES)
++    let c = gtCliCtx.[cid * 2 + eng]
++    if gtCtxBanned.[c] = 1 then -1
++    elif gtRingSpace c < 2048 then 0
++    elif gtsPremap cid (ops + i0 * GT_SLOT_BYTES) (i1 - i0) = 0 then -1
++    elif gtsJobStart cid eng < 0 then 0
++    else
++    gtsScr.[0] <- gtsQScr.[e]
++    gtsScr.[1] <- gtsQScrVa.[e]
++    gtUnpark ()
++    if gtsInjectFault = 1 then
++        gtsInjectFault <- 0
++        gtEmit c ((0x20 <<< 23) ||| 2)              // MI_STORE_DATA_IMM, PPGTT
++        gtEmit c 0
++        gtEmit c 256                               // VA 1 << 40: never mapped
++        gtEmit c 0xFA17
++    gtsPartEmit cid ops i0 i1
++    gtsQWait.[e] <- gtsJobEnd ()
++    gtsQNext.[e] <- i1
++    1
++
++// Advance cid's queue as far as possible; 1 = still has work queued.
++let gtsQStep (cid: int) =
++    let e = cid * gtsQMax + gtsQHead.[cid]
++    let w = gtsQWait.[e]
++    if w <> 0 && gpuFenceDone w = 0 then 0
++    elif w <> 0 && gpuFenceError w = 1 then
++        gtsQFail cid
++        0
++    elif gtsQNext.[e] < gtsQN.[e] then
++        let r = gtsPart cid e
++        if r < 0 then gtsQFail cid
++        if r = 1 then 1 else 0
++    else
++        fenceTimelineSignalTo gtsBtl.[cid] (fenceSeq gtsQFence.[e])
++        gtsQPop cid
++        1
++
++let gtsQPoll (cid: int) =
++    if gtCliOk cid = 0 || gtCloseCid.[cid] = 1 then
++        if gtsQCount.[cid] > 0 then gtsQFail cid
++    else
++    let mutable go = 1
++    while go = 1 && gtsQCount.[cid] > 0 do
++        go <- gtsQStep cid
++
++let gtsQPollAll () =
++    let mutable cid = 1
++    while cid < gtCliMax do
++        if gtsQCount.[cid] > 0 then gtsQPoll cid
++        cid <- cid + 1
++
++let gtsQBusy () =
++    let mutable r = 0
++    let mutable cid = 1
++    while cid < gtCliMax do
++        if gtsQCount.[cid] > 0 then r <- 1
++        cid <- cid + 1
++    r
++
++// Queue a validated batch; returns its fence (< 0 = error).
++let gtsEnqueue (cid: int) (ops: int) (n: int) (inFence: int) (kern: int) =
++    let tl = gtsBtlFor cid
++    let h = if tl <> 0 && gtsQCount.[cid] < gtsQMax then bufAlloc (n * GT_SLOT_BYTES) else 0
++    if h = 0 then GT_E_SPACE
++    else
++    gkpCopyMem ops 0 (n * GT_SLOT_BYTES) (bufAddr h)
++    gtsRefOps (bufAddr h) n 1
++    let e = cid * gtsQMax + (gtsQHead.[cid] + gtsQCount.[cid]) % gtsQMax
++    let f = fenceNext tl
++    gtsQBuf.[e] <- h
++    gtsQN.[e] <- n
++    gtsQNext.[e] <- 0
++    gtsQWait.[e] <- inFence
++    gtsQFence.[e] <- f
++    gtsQScr.[e] <- gtsScr.[0]
++    gtsQScrVa.[e] <- gtsScr.[1]
++    gtsQCount.[cid] <- gtsQCount.[cid] + 1
++    if kern = 1 then
++        gtScrFence.[cid * gtScrSlots + ((gtScrNext.[cid] + gtScrSlots - 1) % gtScrSlots)] <- f
++    gtsQPoll cid
++    f
++
++let gtsBatch (f: int) (msgBytes: int) =
++    let mutable q = structAt<GtReqBatch> f
++    let cid = q.QCid
++    let n = q.N
++    let ops = f + gtReqBatchBytes
++    if gtCliOk cid = 0 then gtsSet GT_E_HANDLE 0 0 0
++    elif n < 1 || n > GT_BATCH_MAX || gtReqBatchBytes + n * GT_SLOT_BYTES + gtMsgHdrBytes > msgBytes then gtsSet GT_E_ARG 0 0 0
++    elif gtsQCount.[cid] >= gtsQMax then gtsSet GT_E_SPACE 0 0 0
++    else
++    let chk = gtsBatchCheck cid ops n
++    if chk <> 0 then gtsSet chk 0 0 0
++    else
++    let r = gtsEnqueue cid ops n q.QInFence (gtsHasKernel ops n)
++    if r < 0 then gtsSet r 0 0 0 else gtsSet 0 r 0 0
++
++// Serve one GT compositor request; returns 1 if `m` was one.
++let gtsReply (ring: int) (tag: int) =
++    let r = msgAlloc 32
++    if r > 0 then
++        let rf = gtMsgInit r GT_REPLY 32
++        let mutable p = structAt<GtReply> rf
++        p.Status <- gtsRep.[0]
++        p.Fence <- gtsRep.[1]
++        p.RTag <- tag
++        p.Val <- gtsRep.[2]
++        p.Val2 <- int64 gtsRep.[3]
++        if ringTryWriteWake ring r <> 1 then msgRelease r
++
++// Size from the message header, capped by the allocation.
++let gtsMsgLen (m: int) = gtsMin ((ptrRead32 (msgPayload m) >>> 16) &&& 0xFFFF) (msgSize m)
++
++let gtsServe (m: int) =
++    let kind = gtMsgKind m
++    let f = gtMsgFields m
++    let mutable h = structAt<GtHdr> f
++    let ring = int h.ReplyRing
++    let tag = h.Tag
++    gtsSet GT_E_ARG 0 0 0
++    if kind = GT_BO_ALLOC then gtsAlloc f
++    elif kind = GT_BO_GGTT then gtsGgtt f
++    elif kind = GT_BO_FREE then gtsFree f
++    elif kind = GT_KERNEL_LOAD then gtsKLoad f
++    elif kind = GT_BATCH then gtsBatch f (gtsMsgLen m)
++    elif kind = GT_OPEN_T then
++        let cid = gtCliOpen ()
++        if cid > 0 then gtsSet 0 0 cid 0 else gtsSet GT_E_SPACE 0 0 0
++    gtsReply ring tag
+--- a/os/gt_compute.fs
++++ b/os/gt_compute.fs
+@@ -17,26 +17,7 @@
+ //   MEDIA_INTERFACE_DESCRIPTOR_LOAD, GPGPU_WALKER, MEDIA_STATE_FLUSH,
+ //   PIPE_CONTROL(CS stall, DC flush), MI_BATCH_BUFFER_END.
+ 
+-// header dword indices
+-let gkpMagic = 0x31504B47
+-let gkpHSimd = 6
+-let gkpHLocalX = 8
+-let gkpHThreads = 11
+-let gkpHSlm = 12
+-let gkpHScratch = 13
+-let gkpHCross = 15
+-let gkpHPer = 16
+-let gkpHIsaOff = 17
+-let gkpHIsaBytes = 18
+-let gkpHBindOff = 19
+-let gkpHBindCount = 20
+-let gkpHCurbeOff = 21
+-let gkpHCurbeCount = 22
+-let gkpHIddOff = 23
+-let gkpHWalkerSimd = 26
+-let gkpHRightMask = 27
+-let gkpHScratchEnc = 28
+-let gkpHChecksum = 29
++// GKP header dword indices: gt_comp.fs (shared with the GT proc).
+ 
+ let gkpDw (p: int64[]) (i: int) = int p.[i]
+ 
+--- a/os/gt_intel.fs
++++ b/os/gt_intel.fs
+@@ -759,15 +759,15 @@
+ // Jobs: what the GPU holds until a fence signals.
+ // ============================================================================
+ let gtJobMax = 128
+-let gtJobBos = 8
++let gtJobBos = 32                                 // compositor batches name many BOs
+ let gtJobUsed : int[] = Array.zeroCreate 128
+ let gtJobCtx : int[] = Array.zeroCreate 128
+ let gtJobFence : int[] = Array.zeroCreate 128
+ let gtJobStart : int[] = Array.zeroCreate 128
+ let gtJobBoN : int[] = Array.zeroCreate 128
+-let gtJobBo : int[] = Array.zeroCreate 1024      // gtJobMax * gtJobBos
+-let gtJobKva : int[] = Array.zeroCreate 1024     // kernel-VM mapping to undo at retire (va), 0 = none
+-let gtJobKpages : int[] = Array.zeroCreate 1024
++let gtJobBo : int[] = Array.zeroCreate 4096      // gtJobMax * gtJobBos
++let gtJobKva : int[] = Array.zeroCreate 4096     // kernel-VM mapping to undo at retire (va), 0 = none
++let gtJobKpages : int[] = Array.zeroCreate 4096
+ let gtJobErr : int[] = Array.zeroCreate 128
+ let mutable gtJobsLive = 0
+ let mutable gtJobErrors = 0
+@@ -787,9 +787,17 @@
+     j
+ 
+ // The job takes a reference on `bo` until it retires.
++let gtJobHolds (j: int) (bo: int) =
++    let mutable r = 0
++    let mutable k = 0
++    while k < gtJobBoN.[j] do
++        if gtJobBo.[j * gtJobBos + k] = bo && gtJobKva.[j * gtJobBos + k] = 0 then r <- 1
++        k <- k + 1
++    r
++
+ let gtJobHold (j: int) (bo: int) (kva: int) (kpages: int) =
+     let n = gtJobBoN.[j]
+-    if n < gtJobBos then
++    if n < gtJobBos && (kva <> 0 || gtJobHolds j bo = 0) then
+         boRetain bo
+         gtJobBo.[j * gtJobBos + n] <- bo
+         gtJobKva.[j * gtJobBos + n] <- kva
+--- a/os/gt_main.fs
++++ b/os/gt_main.fs
+@@ -0,0 +1,197 @@
++[<AutoOpen>]
++module GtMain
++
++// GT proc request loop, start-up and the client call helpers (track J3);
++// split from gt_proc.fs so gt_comp.fs (compositor ops) sits in between.
++
++let gtA (m: int) (i: int) = msgReadI32 m (4 + 4 * i)
++let gtA64 (m: int) (i: int) = (msgReadI32 m (4 + 4 * i)) ||| ((msgReadI32 m (8 + 4 * i)) <<< 32)
++
++let gtDoExec (m: int) =
++    let cid = gtA m 0
++    let eng = gtA m 1
++    if gtCliOk cid = 0 || eng < 0 || eng > 1 then -1
++    else
++    let bos : int[] = Array.zeroCreate 6
++    bos.[0] <- gtA m 2
++    let n = gtA m 5
++    let mutable k = 0
++    while k < n && k < 5 do
++        bos.[k + 1] <- gtA m (6 + k)
++        k <- k + 1
++    let mutable ok = 1
++    k <- 0
++    while k <= n && k < 6 do
++        if boValid bos.[k] = 0 then ok <- 0
++        k <- k + 1
++    if ok = 0 then -1
++    else gtSubmitBatch gtCliCtx.[cid * 2 + eng] (gtA64 m 3) bos (if n + 1 > 6 then 6 else n + 1)
++
++let gtDoFill (m: int) =
++    let bo = gtA m 0
++    if boValid bo = 0 || boIsChunked bo = 1 then -1
++    else
++    let bas = boDmaAddr bo (gtA m 1)
++    gtBlitFill bas (boSize bo - gtA m 1) (gtA m 2) (gtA m 3) (gtA m 4) (gtA m 5) (gtA m 6) (gtA m 7) (boCache bo) bo
++
++let gtDoCopy (m: int) =
++    let sbo = gtA m 0
++    let dbo = gtA m 5
++    if boValid sbo = 0 || boValid dbo = 0 || boIsChunked sbo = 1 || boIsChunked dbo = 1 then -1
++    else
++    let s = boDmaAddr sbo (gtA m 1)
++    let d = boDmaAddr dbo (gtA m 6)
++    gtBlitCopy s (boSize sbo - gtA m 1) (gtA m 2) (gtA m 3) (gtA m 4) d (boSize dbo - gtA m 6) (gtA m 7) (gtA m 8) (gtA m 9) (gtA m 10) (gtA m 11) sbo dbo
++
++let gtHandleOld (m: int) =
++    let op = msgReadI32 m 0
++    let ring = msgReadI64 m 56
++    let mutable r = 0
++    let mutable r2 = 0
++    let mutable deferred = 0
++    if op = GT_OPEN then r <- gtCliOpen ()
++    elif op = GT_BO_NEW then
++        let dev = if gtA m 3 > 0 then gtA m 3 else gtDev
++        r <- if gtCliOk (gtA m 0) = 1 && gdCopyKind.[dev] = 1 then boCreate gtDevOps dev (gtA m 1) (gtA m 2) else 0
++        if r > 0 then gtBoAdopt (gtA m 0) r
++    elif op = GT_BO_MAP then
++        let va = gtCliMap (gtA m 0) (gtA m 1)
++        r <- va &&& gpuM32
++        r2 <- va >>> 32
++    elif op = GT_BO_UNMAP then r <- gtCliUnmap (gtA m 0) (gtA m 1)
++    elif op = GT_EXEC then r <- gtDoExec m
++    elif op = GT_FILL then r <- gtDoFill m
++    elif op = GT_COPY then r <- gtDoCopy m
++    elif op = GT_FILL_PHYS then
++        r <- gtBlitFill (gtA64 m 0) (gtA m 2 * 1024) (gtA m 3) (gtA m 4) (gtA m 5) (gtA m 6) (gtA m 7) (gtA m 8) (if gtA m 9 = 1 then BO_CACHE_UC else BO_CACHE_WB) 0
++    elif op = GT_WAIT then
++        let f = gtA m 0
++        gtService ()                        // faults / retire before answering
++        if gpuFenceDone f = 1 then r <- gtFenceStatus f
++        else
++            gtAddWaiter f ring
++            deferred <- 1
++    elif op = GT_CLOSE then
++        let cid = gtA m 0
++        if gtCliOk cid = 0 then r <- 0
++        else
++            gtCloseCid.[cid] <- 1
++            gtCloseRing.[cid] <- ring
++            deferred <- 1
++    elif op = GT_STATS then
++        gtStatsPrint ()
++        r <- 1
++    elif op = GT_BO_MIGRATE then r <- boMigrate gtDevOps (gtA m 0) (gtA m 1)
++    elif op = GT_BO_INFO then
++        let b = gtA m 0
++        r <- boField b boOCur ||| (boRefs b <<< 8) ||| (boField b boOPins <<< 16)
++    elif op = GT_TEST_FAULT then
++        gtsInjectFault <- gtsTestKnob
++        r <- gtsTestKnob
++    elif op = GT_SET_HANG_US then
++        gtHangUs <- gtA m 0
++        r <- 1
++    else r <- 0
++    msgRelease m
++    if deferred = 0 then gtReply ring r r2
++
++// Typed compositor requests (kinds 0x03xx, gt_comp.fs) or the original
++// int-slot protocol (ops 1..14).
++let gtHandle (m: int) =
++    let kind = gtMsgKind m
++    if kind >= 0x0300 && kind < 0x0400 then
++        gtsServe m
++        msgRelease m
++    else gtHandleOld m
++
++let gtProcMain () =
++    gpuDevSetOwner gtDev (getMyPid ())
++    gtInit ()
++    if gtWantIrq = 1 && gtUp = 1 then gtIrqArm ()
++    putS "[GT-P] started irq="
++    putd gtIrqOn
++    nl ()
++    let req = gtReqRing
++    let flag = gtIrqFlag
++    let mutable running = 1
++    while running = 1 do
++        // Without the GT interrupt (or while it is not armed) poll every
++        // 100 us while the GPU has work; block otherwise.
++        let busy = gtAnyBusy () ||| gtsQBusy ()
++        // With the GT interrupt armed the poll is only a safety net.
++        let tmo = if busy = 1 || gtWaitN > 0 then gtUs (if gtIrqOn = 1 then 2000 else 100) else 0
++        let m = sync (Choose(Recv req, Wrap(WaitFlag flag, fun _ -> 1))) tmo
++        if m > 1 then gtHandle m
++        if m = 1 then gtIrqs <- gtIrqs + 1
++        gtService ()
++        gtsQPollAll ()
++        gtWaitersPoll ()
++
++// Start the GT owner proc (Intel GPU bound).
++let gtStart () =
++    if intelBar0 <> 0 && gtProcPid < 0 then
++        // generic BO layer (tables only) + this device
++        gpuBoInit ()
++        gtDev <- gpuDevRegister GPU_DEV_IGPU_INTEL GPU_DF_SYS_COHERENT
++        gdCopyKind.[gtDev] <- 1
++        gtReqRing <- ringCreate 64
++        let pg = pageAlloc ()
++        if pg <> 0 && gtReqRing <> 0 then
++            memzero pg 4096
++            gtIrqFlag <- pg
++            gtIrqFlagPage <- pg
++            // GT interrupt: our handshake bytes go into J's MSI stub; the
++            // emitter runs here and now (kernel, at boot, by intelRebuildIsr),
++            // never in another proc.  Armed by the GT proc after bring-up.
++            intelIsrEmitExtra <- (fun () -> gtEmitIsrGt ())
++            gtWantIrq <- intelRebuildIsr ()
++            intelIsrEmitExtra <- (fun () -> ())
++            gtProcPid <- spawnWith 0 0 50 (fun () -> gtProcMain ())
++            putS "[GT] owner proc pid="
++            putd gtProcPid
++            nl ()
++
++// ============================================================================
++// Client side (any proc).  Each client proc owns a reply ring.
++// ============================================================================
++let gtcRingNew () = ringCreate 16
++let gtSx32 (v: int) = (v <<< 32) >>> 32
++
++let gtcCall (rr: int) (op: int) (args: int[]) (n: int) =
++    let m = msgAlloc 64
++    if m <= 0 || gtReqRing = 0 then -1
++    else
++    msgWriteI32 m 0 op
++    let mutable i = 0
++    while i < 13 do
++        msgWriteI32 m (4 + 4 * i) (if i < n then args.[i] else 0)
++        i <- i + 1
++    msgWriteI64 m 56 rr
++    if ringTryWriteWake gtReqRing m <> 1 then
++        msgRelease m
++        -1
++    else
++    let resp = sync (Recv rr) 0
++    let v = gtSx32 (msgReadI32 resp 0)
++    msgRelease resp
++    v
++
++let gtcCall2 (rr: int) (op: int) (args: int[]) (n: int) (hiOut: int[]) =
++    let m = msgAlloc 64
++    if m <= 0 || gtReqRing = 0 then -1
++    else
++    msgWriteI32 m 0 op
++    let mutable i = 0
++    while i < 13 do
++        msgWriteI32 m (4 + 4 * i) (if i < n then args.[i] else 0)
++        i <- i + 1
++    msgWriteI64 m 56 rr
++    if ringTryWriteWake gtReqRing m <> 1 then
++        msgRelease m
++        -1
++    else
++    let resp = sync (Recv rr) 0
++    let v = msgReadI32 resp 0
++    hiOut.[0] <- msgReadI32 resp 4
++    msgRelease resp
++    v
+--- a/os/gt_proc.fs
++++ b/os/gt_proc.fs
+@@ -98,6 +98,17 @@
+ let gtCliOk (cid: int) = if cid > 0 && cid < gtCliMax && gtCliUsed.[cid] = 1 then 1 else 0
+ 
+ // Map a BO into the client's PPGTT (only that client's address space).
++// Map a BO's pages at va (chunked BOs piece by piece); 1 = ok.
++let gtVmMapBo (vm: int) (va: int) (bo: int) (pages: int) =
++    let mutable ok = 1
++    let mutable p = 0
++    while ok = 1 && p < pages do
++        let run = boRunBytes bo (p * 4096) / 4096
++        let n = if run > pages - p then pages - p else run
++        if gtVmMapPhys vm (va + p * 4096) (boDmaAddr bo (p * 4096)) n (boCache bo) = 0 then ok <- 0
++        p <- p + n
++    ok
++
+ let gtCliMap (cid: int) (bo: int) =
+     if gtCliOk cid = 0 || boValid bo = 0 then
+         0
+@@ -113,7 +124,7 @@
+     let bytes = boSize bo
+     let pages = bytes / 4096
+     let va = gtVmAllocVa vm bytes
+-    let ok = gtVmMapPhys vm va (boDmaAddr bo 0) pages (boCache bo)
++    let ok = gtVmMapBo vm va bo pages
+     if ok = 0 then 0
+     else
+     boRetain bo                                 // the mapping holds a reference
+@@ -159,7 +170,69 @@
+     bufRelease gtCtxRingH.[c]
+     gtCtxUsed.[c] <- 0
+ 
++// ---- per-client objects of the compositor API (gt_comp.fs) ----
++// BOs a client may name: by BO index, its owner cid and full handle.
++let gtBoOwner : int[] = Array.zeroCreate 1024
++let gtBoHandle : int[] = Array.zeroCreate 1024
++let gtBoGgtt : int[] = Array.zeroCreate 1024        // scanout BO: GGTT offset (0 = none)
++let gtBoGgttPages : int[] = Array.zeroCreate 1024
++let gtBoIdx (bo: int) = bo &&& 0xFFFF
++let gtBoOwned (cid: int) (bo: int) =
++    let i = gtBoIdx bo
++    if bo <= 0 || i >= 1024 || boValid bo = 0 then 0
++    elif gtBoHandle.[i] = bo && gtBoOwner.[i] = cid then 1
++    else 0
++let gtBoAdopt (cid: int) (bo: int) =
++    let i = gtBoIdx bo
++    if bo > 0 && i < 1024 then
++        gtBoOwner.[i] <- cid
++        gtBoHandle.[i] <- bo
++        gtBoGgtt.[i] <- 0
++        gtBoGgttPages.[i] <- 0
++// Forget a client BO: unbind its GGTT range, drop the creation reference
++// (jobs and VM mappings hold their own).
++let gtBoDrop (bo: int) =
++    let i = gtBoIdx bo
++    if gtBoGgtt.[i] <> 0 then
++        gtGgttUnmap gtBoGgtt.[i] gtBoGgttPages.[i]
++        boUnpin bo
++    gtBoGgtt.[i] <- 0
++    gtBoOwner.[i] <- 0
++    gtBoHandle.[i] <- 0
++    boRelease bo
++
++// Loaded kernels (GT_KERNEL_LOAD): id = index + 1.
++let gtKMax = 32
++let gtKCid : int[] = Array.zeroCreate 32
++let gtKIsa : int[] = Array.zeroCreate 32           // ISA BO (mapped in the client VM)
++let gtKIsaVa : int[] = Array.zeroCreate 32
++let gtKPkg : int[] = Array.zeroCreate 32           // buf: our copy of the package
++// Per-client scratch BO for kernel state + batches: 4 slots of 256 KiB.
++let gtScrSlots = 4
++let gtScrSlotBytes = 262144
++let gtScrBo : int[] = Array.zeroCreate 16
++let gtScrVa : int[] = Array.zeroCreate 16
++let gtScrFence : int[] = Array.zeroCreate 64       // cid*4 + slot: last job fence
++let gtScrNext : int[] = Array.zeroCreate 16
++
++let gtCliFreeOwned (cid: int) =
++    let mutable i = 1
++    while i < 1024 do
++        if gtBoOwner.[i] = cid && gtBoHandle.[i] <> 0 then gtBoDrop gtBoHandle.[i]
++        i <- i + 1
++    let mutable k = 0
++    while k < gtKMax do
++        if gtKCid.[k] = cid then
++            boRelease gtKIsa.[k]
++            bufRelease gtKPkg.[k]
++            gtKCid.[k] <- 0
++        k <- k + 1
++    if gtScrBo.[cid] <> 0 then
++        boRelease gtScrBo.[cid]
++        gtScrBo.[cid] <- 0
++
+ let gtCliClose (cid: int) =
++    gtCliFreeOwned cid
+     let mutable i = 0
+     while i < gtMapMax do
+         gtCliUnmapSlot cid i
+@@ -225,180 +298,3 @@
+     putd gtTlbTimeouts
+     nl ()
+ 
+-let gtA (m: int) (i: int) = msgReadI32 m (4 + 4 * i)
+-let gtA64 (m: int) (i: int) = (msgReadI32 m (4 + 4 * i)) ||| ((msgReadI32 m (8 + 4 * i)) <<< 32)
+-
+-let gtDoExec (m: int) =
+-    let cid = gtA m 0
+-    let eng = gtA m 1
+-    if gtCliOk cid = 0 || eng < 0 || eng > 1 then -1
+-    else
+-    let bos : int[] = Array.zeroCreate 6
+-    bos.[0] <- gtA m 2
+-    let n = gtA m 5
+-    let mutable k = 0
+-    while k < n && k < 5 do
+-        bos.[k + 1] <- gtA m (6 + k)
+-        k <- k + 1
+-    let mutable ok = 1
+-    k <- 0
+-    while k <= n && k < 6 do
+-        if boValid bos.[k] = 0 then ok <- 0
+-        k <- k + 1
+-    if ok = 0 then -1
+-    else gtSubmitBatch gtCliCtx.[cid * 2 + eng] (gtA64 m 3) bos (if n + 1 > 6 then 6 else n + 1)
+-
+-let gtDoFill (m: int) =
+-    let bo = gtA m 0
+-    if boValid bo = 0 then -1
+-    else
+-    let bas = boDmaAddr bo (gtA m 1)
+-    gtBlitFill bas (boSize bo - gtA m 1) (gtA m 2) (gtA m 3) (gtA m 4) (gtA m 5) (gtA m 6) (gtA m 7) (boCache bo) bo
+-
+-let gtDoCopy (m: int) =
+-    let sbo = gtA m 0
+-    let dbo = gtA m 5
+-    if boValid sbo = 0 || boValid dbo = 0 then -1
+-    else
+-    let s = boDmaAddr sbo (gtA m 1)
+-    let d = boDmaAddr dbo (gtA m 6)
+-    gtBlitCopy s (boSize sbo - gtA m 1) (gtA m 2) (gtA m 3) (gtA m 4) d (boSize dbo - gtA m 6) (gtA m 7) (gtA m 8) (gtA m 9) (gtA m 10) (gtA m 11) sbo dbo
+-
+-let gtHandle (m: int) =
+-    let op = msgReadI32 m 0
+-    let ring = msgReadI64 m 56
+-    let mutable r = 0
+-    let mutable r2 = 0
+-    let mutable deferred = 0
+-    if op = GT_OPEN then r <- gtCliOpen ()
+-    elif op = GT_BO_NEW then
+-        let dev = if gtA m 3 > 0 then gtA m 3 else gtDev
+-        r <- if gtCliOk (gtA m 0) = 1 && gdCopyKind.[dev] = 1 then boCreate gtDevOps dev (gtA m 1) (gtA m 2) else 0
+-    elif op = GT_BO_MAP then
+-        let va = gtCliMap (gtA m 0) (gtA m 1)
+-        r <- va &&& gpuM32
+-        r2 <- va >>> 32
+-    elif op = GT_BO_UNMAP then r <- gtCliUnmap (gtA m 0) (gtA m 1)
+-    elif op = GT_EXEC then r <- gtDoExec m
+-    elif op = GT_FILL then r <- gtDoFill m
+-    elif op = GT_COPY then r <- gtDoCopy m
+-    elif op = GT_FILL_PHYS then
+-        r <- gtBlitFill (gtA64 m 0) (gtA m 2 * 1024) (gtA m 3) (gtA m 4) (gtA m 5) (gtA m 6) (gtA m 7) (gtA m 8) (if gtA m 9 = 1 then BO_CACHE_UC else BO_CACHE_WB) 0
+-    elif op = GT_WAIT then
+-        let f = gtA m 0
+-        gtService ()                        // faults / retire before answering
+-        if gpuFenceDone f = 1 then r <- gtFenceStatus f
+-        else
+-            gtAddWaiter f ring
+-            deferred <- 1
+-    elif op = GT_CLOSE then
+-        let cid = gtA m 0
+-        if gtCliOk cid = 0 then r <- 0
+-        else
+-            gtCloseCid.[cid] <- 1
+-            gtCloseRing.[cid] <- ring
+-            deferred <- 1
+-    elif op = GT_STATS then
+-        gtStatsPrint ()
+-        r <- 1
+-    elif op = GT_BO_MIGRATE then r <- boMigrate gtDevOps (gtA m 0) (gtA m 1)
+-    elif op = GT_BO_INFO then
+-        let b = gtA m 0
+-        r <- boField b boOCur ||| (boRefs b <<< 8) ||| (boField b boOPins <<< 16)
+-    elif op = GT_SET_HANG_US then
+-        gtHangUs <- gtA m 0
+-        r <- 1
+-    else r <- 0
+-    msgRelease m
+-    if deferred = 0 then gtReply ring r r2
+-
+-let gtProcMain () =
+-    gpuDevSetOwner gtDev (getMyPid ())
+-    gtInit ()
+-    if gtWantIrq = 1 && gtUp = 1 then gtIrqArm ()
+-    putS "[GT-P] started irq="
+-    putd gtIrqOn
+-    nl ()
+-    let req = gtReqRing
+-    let flag = gtIrqFlag
+-    let mutable running = 1
+-    while running = 1 do
+-        // Without the GT interrupt (or while it is not armed) poll every
+-        // 100 us while the GPU has work; block otherwise.
+-        let busy = gtAnyBusy ()
+-        // With the GT interrupt armed the poll is only a safety net.
+-        let tmo = if busy = 1 || gtWaitN > 0 then gtUs (if gtIrqOn = 1 then 2000 else 100) else 0
+-        let m = sync (Choose(Recv req, Wrap(WaitFlag flag, fun _ -> 1))) tmo
+-        if m > 1 then gtHandle m
+-        if m = 1 then gtIrqs <- gtIrqs + 1
+-        gtService ()
+-        gtWaitersPoll ()
+-
+-// Start the GT owner proc (Intel GPU bound).
+-let gtStart () =
+-    if intelBar0 <> 0 && gtProcPid < 0 then
+-        // generic BO layer (tables only) + this device
+-        gpuBoInit ()
+-        gtDev <- gpuDevRegister GPU_DEV_IGPU_INTEL GPU_DF_SYS_COHERENT
+-        gdCopyKind.[gtDev] <- 1
+-        gtReqRing <- ringCreate 64
+-        let pg = pageAlloc ()
+-        if pg <> 0 && gtReqRing <> 0 then
+-            memzero pg 4096
+-            gtIrqFlag <- pg
+-            gtIrqFlagPage <- pg
+-            // GT interrupt: our handshake bytes go into J's MSI stub; the
+-            // emitter runs here and now (kernel, at boot, by intelRebuildIsr),
+-            // never in another proc.  Armed by the GT proc after bring-up.
+-            intelIsrEmitExtra <- (fun () -> gtEmitIsrGt ())
+-            gtWantIrq <- intelRebuildIsr ()
+-            intelIsrEmitExtra <- (fun () -> ())
+-            gtProcPid <- spawnWith 0 0 50 (fun () -> gtProcMain ())
+-            putS "[GT] owner proc pid="
+-            putd gtProcPid
+-            nl ()
+-
+-// ============================================================================
+-// Client side (any proc).  Each client proc owns a reply ring.
+-// ============================================================================
+-let gtcRingNew () = ringCreate 16
+-let gtSx32 (v: int) = (v <<< 32) >>> 32
+-
+-let gtcCall (rr: int) (op: int) (args: int[]) (n: int) =
+-    let m = msgAlloc 64
+-    if m <= 0 || gtReqRing = 0 then -1
+-    else
+-    msgWriteI32 m 0 op
+-    let mutable i = 0
+-    while i < 13 do
+-        msgWriteI32 m (4 + 4 * i) (if i < n then args.[i] else 0)
+-        i <- i + 1
+-    msgWriteI64 m 56 rr
+-    if ringTryWriteWake gtReqRing m <> 1 then
+-        msgRelease m
+-        -1
+-    else
+-    let resp = sync (Recv rr) 0
+-    let v = gtSx32 (msgReadI32 resp 0)
+-    msgRelease resp
+-    v
+-
+-let gtcCall2 (rr: int) (op: int) (args: int[]) (n: int) (hiOut: int[]) =
+-    let m = msgAlloc 64
+-    if m <= 0 || gtReqRing = 0 then -1
+-    else
+-    msgWriteI32 m 0 op
+-    let mutable i = 0
+-    while i < 13 do
+-        msgWriteI32 m (4 + 4 * i) (if i < n then args.[i] else 0)
+-        i <- i + 1
+-    msgWriteI64 m 56 rr
+-    if ringTryWriteWake gtReqRing m <> 1 then
+-        msgRelease m
+-        -1
+-    else
+-    let resp = sync (Recv rr) 0
+-    let v = msgReadI32 resp 0
+-    hiOut.[0] <- msgReadI32 resp 4
+-    msgRelease resp
+-    v
+--- a/os/gt_test.fs
++++ b/os/gt_test.fs
+@@ -420,6 +420,161 @@
+     gttCompRun rr cid "compute gkp_vadd_i32" gkp_vadd_i32 3 1
+     gttCompRun rr cid "compute gkp_saxpy_i32" gkp_saxpy_i32 2 2
+ 
++// ---- compositor API (typed messages, gt_comp.fs) ----
++let gttPx (bo: int) (pitch: int) (x: int) (y: int) = (ptrRead32 (boCpuAddrAt bo (y * pitch + x * 4))) &&& gpuM32
++let gttPxX (bo: int) (pitch: int) (x: int) (y: int) =
++    let bx = x * 4
++    (ptrRead32 (boCpuAddrAt bo ((y / 8) * pitch * 8 + (bx / 512) * 4096 + (y % 8) * 512 + bx % 512))) &&& gpuM32
++let gttSrcPat (x: int) (y: int) = (((x * 7 + y * 131) &&& 0xFFFFFF) ||| (0x80 <<< 24)) &&& gpuM32
++
++// Mismatches in the copied rect (dst at dx,dy from src at sx,sy) of a linear dst.
++let mutable gttDbgN = 0
++let gttDbg (x: int) (y: int) (got: int) (want: int) =
++    if gttDbgN < 6 then
++        gttDbgN <- gttDbgN + 1
++        putS "[GT-T] px "
++        putd x
++        putS ","
++        putd y
++        putS " got="
++        putx got
++        putS " want="
++        putx want
++        nl ()
++
++let gttCheckCopy (src: int) (dst: int) (dpitch: int) (sx: int) (sy: int) (dx: int) (dy: int) (w: int) (h: int) (tiled: int) =
++    let mutable bad = 0
++    let mutable y = 0
++    while y < h do
++        let mutable x = 0
++        while x < w do
++            let want = gttSrcPat (sx + x) (sy + y)
++            let got = if tiled = 1 then gttPxX dst dpitch (dx + x) (dy + y) else gttPx dst dpitch (dx + x) (dy + y)
++            if got <> want then
++                bad <- bad + 1
++                gttDbg (dx + x) (dy + y) got want
++            x <- x + 1
++        y <- y + 1
++    bad
++
++let gttCheckFill (dst: int) (pitch: int) (x0: int) (y0: int) (w: int) (h: int) (v: int) (tiled: int) =
++    let mutable bad = 0
++    let mutable y = 0
++    while y < h do
++        let mutable x = 0
++        while x < w do
++            let got = if tiled = 1 then gttPxX dst pitch (x0 + x) (y0 + y) else gttPx dst pitch (x0 + x) (y0 + y)
++            if got <> (v &&& gpuM32) then
++                bad <- bad + 1
++                gttDbg (x0 + x) (y0 + y) got v
++            x <- x + 4
++        y <- y + 4
++    bad
++
++let gttSrcFill (src: int) =
++    let mutable y = 0
++    while y < 256 do
++        let mutable x = 0
++        while x < 256 do
++            ptrWrite32 (boCpuAddrAt src (y * 1024 + x * 4)) (gttSrcPat x y)
++            x <- x + 1
++        y <- y + 1
++    boCpuFlush src
++
++let gttCompLinear (rr: int) (cid: int) (fb: int) (src: int) =
++    gttDbgN <- 0
++    let pitch = 7680
++    let m = gtbNew cid rr 0
++    gtbFill m 0 fb pitch 1920 1080 0 0 0 1920 1080 0xFF102030
++    gtbCopy m 1 src 1024 256 256 fb pitch 1920 1080 0 10 20 100 200 64 32
++    gtbFill m 2 fb pitch 1920 1080 0 1900 1070 100 100 0xFF00FF00      // clipped to 20 x 10
++    let f = gtbSubmit m 3 rr
++    let r = if f > 0 then gttWait rr f else -9
++    let bad = gttCheckCopy src fb pitch 10 20 100 200 64 32 0
++    let badF = gttCheckFill fb pitch 0 0 96 196 0xFF102030 0 + gttCheckFill fb pitch 1900 1070 20 10 0xFF00FF00 0
++    gttResult "comp batch: fill + copy into a chunked 8 MiB scanout BO, clipped" (if r = 1 && bad = 0 && badF = 0 then 1 else 0) (bad * 1000 + badF * 10 + (r + 2))
++
++let gttCompTiled (rr: int) (cid: int) (src: int) =
++    gttDbgN <- 0
++    let t = gtcAlloc rr cid (512 * 64) 0
++    let m = gtbNew cid rr 0
++    gtbFill m 0 t 512 128 64 1 5 3 50 40 0xFFABCDEF
++    gtbCopy m 1 src 1024 256 256 t 512 128 64 1 0 0 70 9 40 30
++    let f = gtbSubmit m 2 rr
++    let r = if f > 0 then gttWait rr f else -9
++    let bad = gttCheckCopy src t 512 0 0 70 9 40 30 1
++    let badF = gttCheckFill t 512 5 3 50 40 0xFFABCDEF 1
++    gttResult "comp batch: X-tiled fill (XY_COLOR_BLT) + copy (XY_FAST_COPY_BLT)" (if t > 0 && r = 1 && bad = 0 && badF = 0 then 1 else 0) (bad * 1000 + badF * 10 + (r + 2))
++    let _ = gtcFree rr cid t
++    ()
++
++// Hostile requests: out-of-bounds surface, a foreign handle, a bad kernel id.
++let gttCompHostile (rr: int) (cid: int) (src: int) =
++    let m1 = gtbNew cid rr 0
++    gtbFill m1 0 src 1024 256 300 0 0 0 10 10 0xFFFFFFFF           // 300 rows > BO
++    let r1 = gtbSubmit m1 1 rr
++    let other = gtcOpenT rr
++    let m2 = gtbNew other rr 0
++    gtbFill m2 0 src 1024 256 256 0 0 0 10 10 0xFFFFFFFF           // not other's BO
++    let r2 = gtbSubmit m2 1 rr
++    let m3 = gtbNew cid rr 0
++    gtbKernel m3 0 7 1 0 0 8 8
++    gtbKSurf m3 0 0 src 0 1024 GT_FMT_ARGB 256 256 0
++    let r3 = gtbSubmit m3 1 rr
++    let intact = if gttPx src 1024 0 0 = gttSrcPat 0 0 then 1 else 0
++    gttResult "comp rejects hostile ops (bounds, foreign handle, bad kernel)" (if r1 = GT_E_ARG && r2 = GT_E_ARG && r3 = GT_E_ARG && intact = 1 then 1 else 0) (r1 * 100 + r2 * 10 + r3)
++
++// Two-engine batch: fill (bcs), kernel (rcs), fill (bcs); `fault` = 1
++// injects a page fault into the first part.  Returns the wait status; the
++// second fill's pixel is left in gttTwoPx.
++let gttTwoPx : int[] = Array.zeroCreate 2
++let gttTwoEngine (rr: int) (cid: int) (kid: int) (dst: int) (kb: int) (fault: int) =
++    gttA0 ()
++    if fault = 1 then
++        let _ = gtcCall rr GT_TEST_FAULT gttArgs 0
++        ()
++    let m = gtbNew cid rr 0
++    gtbFill m 0 dst 1024 256 64 0 0 0 16 16 0xFF111111
++    gtbKernel m 1 kid 1 0 0 64 1
++    gtbKSurf m 1 0 kb 0 256 GT_FMT_ARGB 64 1 0
++    gtbFill m 2 dst 1024 256 64 0 32 0 16 16 0xFF222222
++    let f = gtbSubmit m 3 rr
++    let r = if f > 0 then gttWait rr f else f - 100
++    gttTwoPx.[0] <- gttPx dst 1024 0 0
++    gttTwoPx.[1] <- gttPx dst 1024 32 0
++    r
++
++let gttCompEngines (rr: int) =
++    gttDbgN <- 0
++    let c1 = gtcOpenT rr
++    let kid = gtcKLoadPkg rr c1 gkp_fill_i32
++    let dst = gtcAlloc rr c1 (1024 * 64) 0
++    let kb = gtcAlloc rr c1 65536 0
++    let r1 = gttTwoEngine rr c1 kid dst kb 0
++    gttResult "comp: two-engine batch (bcs, rcs, bcs) in order, one fence" (if kid > 0 && r1 = 1 && gttTwoPx.[0] = (0xFF111111 &&& gpuM32) && gttTwoPx.[1] = (0xFF222222 &&& gpuM32) then 1 else 0) (kid * 1000 + (r1 + 200))
++    let c2 = gtcOpenT rr
++    let kid2 = gtcKLoadPkg rr c2 gkp_fill_i32
++    let dst2 = gtcAlloc rr c2 (1024 * 64) 0
++    let kb2 = gtcAlloc rr c2 65536 0
++    let r2 = gttTwoEngine rr c2 kid2 dst2 kb2 1
++    gttResult "comp: fault in part 1 errors the batch fence, later parts dropped" (if r2 = -1 && gttTwoPx.[1] = 0 && gtsBatchErrors > 0 then 1 else 0) (r2 * 10 + (if gttTwoPx.[1] = 0 then 0 else 1))
++
++let gttComp (rr: int) =
++    let cid = gtcOpenT rr
++    let fb = if cid > 0 then gtcAlloc rr cid (7680 * 1080) BO_SCANOUT else 0
++    let g = if fb > 0 then gtcGgtt rr cid fb else -1
++    gttResult "comp: typed open + scanout BO with a GGTT binding" (if cid > 0 && fb > 0 && g >= gtGgttBase && boIsChunked fb = 1 then 1 else 0) g
++    let src = if cid > 0 then gtcAlloc rr cid (1024 * 256) 0 else 0
++    if fb > 0 && src > 0 then
++        gttSrcFill src
++        gttCompLinear rr cid fb src
++        gttCompTiled rr cid src
++        gttCompHostile rr cid src
++        let a = gtcFree rr cid fb
++        let b = gtcFree rr cid src
++        gttResult "comp: BOs freed, GGTT binding released" (if a = 0 && b = 0 && boValid fb = 0 then 1 else 0) (a * 10 + b)
++    gttCompEngines rr
++
+ let gttMain () =
+     putS "[GT-T] start\n"
+     let rr = gtcRingNew ()
+@@ -431,6 +586,7 @@
+     gttBatches rr cid
+     gttIsolation rr cid
+     gttCompute rr cid
++    gttComp rr
+     gttHang rr cid
+     gttLmem rr cid
+     let _ = gttClose rr cid
+@@ -447,6 +603,7 @@
+     if intelBar0 <> 0 then
+         gtStart ()
+         if fwcfgFind "opt/fsc/gttest" <> 0 then
++            gtsTestKnob <- 1
+             gttLmSetup ()
+             let p = spawnWith 0 0 0 (fun () -> gttMain ())
+             putS "[GT-T] test pid="

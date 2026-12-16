@@ -1,0 +1,90 @@
+{
+ "track": "V6",
+ "id": "1216-043551-530184",
+ "desc": "V6 (track V, coordinator task): PCI device table for all buses + find API; drivers no longer scan bus 0 only. New os/pci_enum.fs (after page.fs, before every driver and acpi_client.fs): pciEnumInit () right after pageInit in kernel.fs builds a table of every present function in pageAlloc'd pages (64 B entries, ints only, no GC heap), sorted by bus/dev/fn so bus-0 devices keep the old scan order. Pass 1 follows firmware-configured bridges breadth-first (plus any other root bus the ECAM window decodes, as the old pciScan listed); pass 2 numbers unconfigured or broken bridges depth-first from the highest bus in use, Linux pci_scan_bridge style (secondary = max+1, subordinate 0xFF while scanning, then the max found below; bus numbers only, no memory windows). Boot line \"[PCI] table: N functions, buses 0-M, bridges numbered K\". Find API: pciFindClass cls sub prog start (-1 = any), pciFindId vid did start, pciFindIds ids start (vid | did<<16, did 0xFFFF = any), pciIndexOf, pciBridgeToBus, accessors pciBusOf/DevOf/FnOf/VendorOf/DeviceOf/ClassOf/RevOf/HdrOf/SubsysOf/SecBusOf/SubBusOf/ParentOf, pciEntRead32. Converted (owners agreed): virtio.fs virtioBlkFind + bgaFind, scsi.fs virtioScsiFind (M), gpu.fs vgpuFind + gpu_drv.fs gpuDetect / gpuDetectIvshmemFake / gpuDetectFakeDisplay (J, J2: TryBind*At take a bus; gpuPciBus is the real bus; same priority + tie order), xhci.fs xhciPciScan (M; L and W: no overlap), lpss_i2c.fs lpssFind (T: Intel functions on any bus, ACPI devfn only on bus 0, i2cBus set), bdev.fs pciForEach (V). The boot \"[PCI] Bus scan\" listing comes from the table (pciTablePrint, same lines). Not in this set: os/net.fs (N2's set 5 replaces virtio-net with vnet.fs, N2 converts it after this lands), os/acpi_svc.fs (follow-up --after P), igc.fs (already scans all ECAM buses). q35 and pc boots with nvme + virtio-scsi + virtio-net + xhci + std VGA: PCI listing, driver and INTx lines identical to the baseline EFI. Test knob fw_cfg opt/fsc/pci_unconfig clears the root bridges' bus numbers before the walk. Claim scripts/test_os_pci_bridge.sh: q35 with nvme behind pcie-root-port (bus 1) and qemu-xhci + usb-kbd behind pcie-root-port -> pcie-pci-bridge (bus 3): table reaches bus 3, NVMe and xHCI listed there, xHCI driver starts and enumerates the keyboard; same with pci_unconfig (OS numbers all 3 bridges). [STOR] nvme=1 is also checked when the storage stack is built in.\nREMOVES pci:pciScanSlot/pciScanBus/pciScan (the walk is pciEnumInit, the listing pciTablePrint).\nREMOVES V:bdev.fs pciForEach's own all-bus loop (now iterates the table, same semantics).\nREMOVES T:lpss_i2c.fs lpssFind's bus-0 dev/fn loop (lpssCheckFn d f), replaced by the table walk (T agreed).\nREMOVES gpu_drv:gpuDetect's bus-0 dev/fn loop (let mutable dev = 0 ...), replaced by the table walk (J agreed). test_os_pci_bridge.sh: no EFI fallback (missing B_PIN_EFI = FAIL: EFI BUILD FAILED, rc 2) and prints the tested EFI's sha256 + build time. selftest PASS selftest-V6-1216-030015.",
+ "tests": [
+  "bash scripts/test_os_pci_bridge.sh"
+ ],
+ "base": "ad9f53c5ce699508",
+ "overlay": "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackV/pcie",
+ "submitted": "2026-12-16 04:35:51",
+ "submitted_ns": 1797424551092262279,
+ "changes": [
+  [
+   "os/bdev.fs",
+   "97085d2db5142593d2324b6c8ae9cf8b8911c13797a4e0486e9c9cb56099bf9b",
+   "91b8b313deee1cf43562e3eef3de154862c111f89a0a4fcbab996a16c74f79f2",
+   false
+  ],
+  [
+   "os/files.txt",
+   "b237df9a191cd3060f5a04c8059b2b9b2b0a474f6e798640e822a54aed877f57",
+   "63a605713933a2df1cb16722fab03368ed51bb17ea4c4722e1a56e7a671637a1",
+   false
+  ],
+  [
+   "os/gpu.fs",
+   "67bad03dde7a103b80f6a26ed9a30c46b60c962d145cc785929b15a64d8ef60e",
+   "b82e54e811ff3447bdff6d4707dfc923e29c5a3d089bebe8228ce6a507a0382a",
+   false
+  ],
+  [
+   "os/gpu_drv.fs",
+   "1a31232628684d70aba7c693b4a8a87781eb9163630192640d342ec7bf97b40c",
+   "2eeac5980053d427bc03da75d0572038c21aeb606962db39e3cd0b249e237aca",
+   false
+  ],
+  [
+   "os/kernel.fs",
+   "8331187db0f324a5b55c9e83ffc7ef7fdae98fd1a4d5bfd75db973f84fadd1ee",
+   "68dcf2b7920c5fc6a5c91b0b3ff5eabfc484813fb56dd9f624d24c062e073f23",
+   false
+  ],
+  [
+   "os/lpss_i2c.fs",
+   "5c24c77b1611bf19e59d18e14228de2bf43e94851a7866d993e2d9d50b19c20a",
+   "e232a848dec6547a36369ae54deeb9424c1e667d188195a974b54ae40ba8eae2",
+   false
+  ],
+  [
+   "os/pci.fs",
+   "0bd873bc21c974985adae6d40bdb32c32d1ecaf9ccff73bcd96cd9f8dff0aa41",
+   "7af3ad436d9c2e8038e6a238ca1e72493cd6783afddd7507de0c72b66cc55d1c",
+   false
+  ],
+  [
+   "os/pci_enum.fs",
+   null,
+   "b6abdab48bb74a4c61a69f6773dfa3cfb6571024ad572a730786ab253ee54daa",
+   false
+  ],
+  [
+   "os/scsi.fs",
+   "aded5902276a1ab337fa9603a8a036678f6d9a51846a366fb67d4d87529bdf7e",
+   "1387be523a35b8e20dfe768d510d22d005ccc20cb8665056037a94d3d9086bc7",
+   false
+  ],
+  [
+   "os/virtio.fs",
+   "80aee522a4abba2c12bff325b556b65281967c91d4bc184c0649cb2d435e993c",
+   "5098598fe14459cac7d973800928a272df579953f89fbe7e4dfc72eb9e9e81fd",
+   false
+  ],
+  [
+   "os/xhci.fs",
+   "544d90ab0438a37ec9836f715d8e150896b5f04b1c6b31cc9d878e1ca166dff6",
+   "4da0835b729d3554a9c2322968c044e928bf9b84a5beee0be986403319810bfa",
+   false
+  ],
+  [
+   "scripts/test_os_pci_bridge.sh",
+   null,
+   "1d655ca435f758fef796d45bf6b9a9be9bd103021e4c5ff73fddffb28dae6261",
+   true
+  ]
+ ],
+ "urgent": false,
+ "after": [],
+ "xfail": [],
+ "xfail_reason": ""
+}

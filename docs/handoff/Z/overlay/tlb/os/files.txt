@@ -1,0 +1,85 @@
+# OS kernel source list, in compile order: the single source of truth.
+# Read by scripts/os_files.sh (bash consumers) and tools/build/b (efi_files).
+# One path per line, relative to the repo root; '#' starts a comment.
+os/rc_attrs.fs
+# OS layer v1 (track RC; docs/handoff/RBT/OS_TRACKS.txt): units, Raw (not AutoOpen; layer files only), typed addresses
+os/units.fs
+os/raw.fs
+# Typed addresses and handles (track RC, R0-addr): first, used by every file
+os/addr.fs
+os/time.fs
+os/hw.fs
+# Native-entry contract (RB3, layer v1): machine-code stubs, IDT gates, wake ISRs, AP entry.
+os/stubs.fs
+# Bulk memory, byte order, checksums (OS layer v1 mem.fs; track RB5): after addr.fs
+os/mem.fs
+os/base.fs
+# Runtime layer, strings (RB7/RB8, layer v1): the only reader of string storage. Moves ahead of
+# base.fs with the base.fs port (its putS uses it).
+os/rt_str.fs
+# Runtime layer, boot facts (RB7/RB8, layer v1): memory map + boot info, before pci/page
+os/rt_boot.fs
+os/pci.fs
+os/ioapic.fs
+os/page.fs
+# OS layer v1 (track RC): BARs, MSI-X, DMA memory (needs the page tables)
+os/dev.fs
+# Runtime layer (RB7/RB8 fsc, RB3 rbt; layer v1): the only runtime-aware file
+os/rt.fs
+os/virtio.fs
+os/scsi.fs
+os/ipc.fs
+os/proc.fs
+# Typed twins of the core address APIs (track RC): after page/ipc/proc
+os/addr_k.fs
+# GPU BO + fence layer (track J3): device-agnostic, before every GPU driver
+os/gpu_bo.fs
+os/crypto.fs
+os/acpi_client.fs
+os/input.fs
+os/gpu_drv.fs
+fakegpu/regs/intel_regs.fs
+os/font.fs
+os/gfx.fs
+os/gpu_virtio.fs
+os/intel_vbt.fs
+os/gpu_intel.fs
+os/intel_disp.fs
+os/intel_dpaux.fs
+os/intel_tc.fs
+os/intel_edid.fs
+os/intel_pll.fs
+os/intel_dp.fs
+os/intel_modeset.fs
+os/intel_hpd.fs
+# Intel GT: GT owner proc, client lib, compute, self-test (track J3)
+os/gt_intel.fs
+os/gt_proc.fs
+os/gt_client.fs
+os/gkp_samples.fs
+os/gt_compute.fs
+os/gt_test.fs
+os/gpu_amd.fs
+os/net.fs
+os/udp.fs
+os/tcp.fs
+fakenic/regs/igc_regs.fs
+os/igc.fs
+os/igc_test.fs
+os/acpi_scan.fs
+os/lpss_i2c.fs
+os/pch_gpio.fs
+os/i2c_hid.fs
+os/ec.fs
+os/xhci.fs
+os/blk.fs
+os/fat32.fs
+os/jfs.fs
+os/vfs.fs
+os/vmx.fs
+os/ap.fs
+# line-atomic console test hook (track Z, fw_cfg opt/fsc/linetest)
+os/linetest.fs
+os/user_blobs.fs
+os/usermode.fs
+os/kernel.fs

@@ -1,0 +1,22 @@
+--- a/scripts/storage/test_storage.sh
++++ b/scripts/storage/test_storage.sh
+@@ -18,9 +18,16 @@
+ S="$ROOT/scripts/storage"
+ WORK="${WORKDIR:-$ROOT/.cache/storage-test}/storage.$$"
+ mkdir -p "$WORK"
+-EFI="${B_PIN_EFI:-}"
+-[[ -s "$EFI" ]] || EFI="$("$ROOT/tools/build/b" path efi | tail -1)"
+-[[ -s "$EFI" ]] || { echo "FAIL: no EFI"; exit 1; }
++# The image under test: B_PIN_EFI when set (it must exist: a failed build
++# is a FAIL, never a fallback to another EFI), else `b path efi`.
++if [[ -n "${B_PIN_EFI:-}" ]]; then
++  EFI="$B_PIN_EFI"
++  [[ -s "$EFI" ]] || { echo "FAIL: EFI BUILD FAILED (B_PIN_EFI=$EFI missing or empty)"; exit 2; }
++else
++  EFI="$("$ROOT/tools/build/b" path efi | tail -1)" || EFI=""
++  [[ -s "$EFI" ]] || { echo "FAIL: EFI BUILD FAILED (tools/build/b path efi)"; exit 2; }
++fi
++echo "EFI: $EFI sha256=$(sha256sum < "$EFI" | cut -c1-16) built=$(date -r "$EFI" '+%F %T')"
+ cp "$EFI" "$WORK/os.efi"; EFI="$WORK/os.efi"
+ CONFIGS=("$@"); ((${#CONFIGS[@]})) || CONFIGS=(q35-nvme pc-ahci q35-foreign)
+ img() { local f="$WORK/img/$1-$2.img"; mkdir -p "$WORK/img"

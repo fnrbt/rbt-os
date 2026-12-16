@@ -1,0 +1,409 @@
+--- a/fakebt/Core/Air.fs
++++ b/fakebt/Core/Air.fs
+@@ -145,7 +145,9 @@
+             clock.Schedule(due, fun () ->
+                 try target.Receive(this, msg)
+                 with ex -> log.Log(2, $"air: {target.Name} receive failed: {ex}")) |> ignore
+-    override _.ToString() = $"link{id}({kind} {a.Name}<->{b.Name})"
++    override _.ToString() =
++        let k = match kind with BrEdr -> "BR/EDR" | Le -> "LE"
++        $"link{id}({k} {a.Name}<->{b.Name})"
+ 
+ and AirMedium(clock: IDeviceClock, log: IAirLog) =
+     let radios = List<IBtRadio>()
+--- a/fakebt/Core/Controller.fs
++++ b/fakebt/Core/Controller.fs
+@@ -1212,7 +1212,7 @@
+             this.LenChanged(c, min defTxOctets rxO, min defTxTime rxT, min ident.MaxRxOctets txO, min ident.MaxRxTime txT)
+         | LlLengthRsp (rxO, rxT, txO, txT) ->
+             this.LenChanged(c, min defTxOctets rxO, min defTxTime rxT, min ident.MaxRxOctets txO, min ident.MaxRxTime txT)
+-        | other -> trace ($"unexpected link PDU {other}")
++        | other -> trace ("unexpected link PDU " + other.GetType().Name)
+ 
+     member private this.LenChanged(c: Conn, txO: int, txT: int, rxO: int, rxT: int) =
+         if txO <> c.TxOctets || rxO <> c.RxOctets then
+--- a/fakebt/Core/Intel.fs
++++ b/fakebt/Core/Intel.fs
+@@ -47,8 +47,8 @@
+ module IntelConfig =
+     let ax211 =
+         { CnviTop = 0x00080400u; CnvrTop = 0x00000410u
+-          CnviBt = 0x00370018u; CnvrBt = 0x00000000u; DevRevId = 0
+-          BootTimestamp = (19, 40); BootBuildType = 1; BootBuild = 38
++          CnviBt = 0x00183700u; CnvrBt = 0x00000000u; DevRevId = 0
++          BootTimestamp = (40, 19); BootBuildType = 1; BootBuild = 38
+           MinFw = (1, 10, 14)
+           OpBuildHigh = 0x0001_5D00; OpGitSha1 = 0x5c1a8d2bu
+           BootDelayNs = 15_000_000L }
+@@ -124,7 +124,8 @@
+     member _.Loaded = loaded
+     member _.Summary() =
+         let fw = match loaded with Some (a, n, w, y) -> $"fw {n}-{w}.{y} boot 0x{a:x}" | None -> "no fw"
+-        $"intel mode={mode} {fw} ddc={ddcWrites}"
++        let ms = match mode with Bootloader -> "bootloader" | Operational -> "operational"
++        $"intel mode={ms} {fw} ddc={ddcWrites}"
+ 
+     /// Power-on: ROM bootloader (the operational image lives in RAM).
+     member _.PowerOn() =
+@@ -233,6 +234,13 @@
+             | Operational, 0xfc52 -> Some [| 0uy |]
+             | Operational, 0xfc86 -> Some (Array.zeroCreate 9)
+             | Operational, 0xfc3f -> Some [| 0uy |]
++            // Read Supported (debug) Features: status, page, max page, page bits
++            | Operational, 0xfca6 ->
++                let page = if p.Length > 0 then int p.[0] else 1
++                let bits = Array.zeroCreate<byte> 16
++                if page = 1 then bits.[0] <- 0x3Fuy
++                Some (Array.concat [ [| 0uy; byte page; 2uy |]; bits ])
++            | Operational, 0xfca1 -> Some [| 0uy |]       // link statistics trace enable
+             | Operational, 0xfc0a -> Some [| 0uy |]
+             | Operational, 0xfc1e -> Some (this.Msft p)
+             | Operational, 0xfcb3 ->
+--- a/fakebt/DERIVED.md
++++ b/fakebt/DERIVED.md
+@@ -58,6 +58,7 @@
+ | reset to bootloader (boot_option 0, reset type 1) re-enumerates after 50 ms | usbmon / dmesg on `hciconfig reset` in the bootloader-reset path |
+ | commands other than read version, secure send, reset and HCI_Reset in the bootloader get Unknown Command | real bootloader behaviour unknown |
+ | fseq (0xfcb3) reply contents (status 0, versions 0x00010000, CNVi/CNVr tops) | btmon (btintel_print_fseq_info output in dmesg) |
++| debug features (0xfca6) page 1 byte 0 = 0x3F (telemetry exception formats), max page 2; 0xfca1 trace enable accepted | btmon of a real AX211 init (btintel_register_devcoredump_support) |
+ | offload use cases (0xfc86) all zero, so no HFP offload | btmon |
+ | MSFT features 0x1F, no event prefix | btmon |
+ | Identity (Chips.fs ax211Ident): LMP/HCI 0x0C, subver 0, features, LE features 0x597F, LE states, buffers 1021x4 / 96x6 / 251x12, list sizes 25, 12 adv sets, 1650 adv data | btmon of HCI init on a real AX211 |
+--- a/fakebt/harness/bt_guest.sh
++++ b/fakebt/harness/bt_guest.sh
+@@ -0,0 +1,87 @@
++#!/bin/sh
++# fakebt guest checks (busybox sh), run inside the Linux guest after btusb
++# is loaded.  Prints "[bt] ..." lines that bt_verdict.py judges.
++# Env: PROFILE ax211|mt7922, TESTS (space list: setup power cycle scan lescan
++#      pair l2ping rfkill suspend), PEER (the model's default radio peer)
++PROFILE=${PROFILE:-ax211}
++TESTS=${TESTS:-setup power cycle}
++PEER=${PEER:-00:1B:DC:0F:00:01}
++say() { echo "[bt] $*"; }
++until_ok() { t=$1; shift; while [ $t -gt 0 ]; do "$@" && return 0; sleep 0.5; t=$((t - 1)); done; return 1; }
++have_hci() { [ -e /sys/class/bluetooth/hci0 ]; }
++setup_done() { dmesg | grep -q -E 'hci0: (Firmware timestamp|Device setup in)'; }
++mgmt() { timeout "$1" btmgmt --index 0 $2 2>&1 | tee /tmp/mgmt.out | sed 's/^/[bt] mgmt: /'; }
++power_on() { powered || btmgmt --index 0 power on >/dev/null 2>&1; until_ok 20 powered; }
++powered() { btmgmt --index 0 info 2>/dev/null | grep -q 'current settings:.*powered'; }
++
++until_ok 120 have_hci || { say "FAIL setup: no hci0"; ls /sys/class/bluetooth; exit 1; }
++say "hci0 present: $(readlink -f /sys/class/bluetooth/hci0)"
++until_ok 120 setup_done || say "FAIL setup: vendor setup did not finish"
++for t in $TESTS; do
++case $t in
++setup)
++  if setup_done; then say "OK setup"; fi ;;
++power)
++  btmgmt --index 0 info 2>&1 | sed 's/^/[bt] info: /'
++  btmgmt --index 0 power on 2>&1 | sed 's/^/[bt] mgmt: /'
++  if until_ok 20 powered; then say "OK power on"; else say "FAIL power: not powered"; fi
++  hciconfig -a hci0 2>&1 | sed 's/^/[bt] hciconfig: /' ;;
++cycle)
++  btmgmt --index 0 power off 2>&1 | sed 's/^/[bt] mgmt: /'
++  btmgmt --index 0 power on 2>&1 | sed 's/^/[bt] mgmt: /'
++  if until_ok 20 powered; then say "OK cycle"; else say "FAIL cycle: not powered after off/on"; fi ;;
++scan)    # BR/EDR inquiry with name resolution
++  power_on
++  mgmt 30 "find -b"
++  if grep -qi "dev_found: $PEER type BR/EDR" /tmp/mgmt.out && grep -q 'name fakebt-peer' /tmp/mgmt.out
++  then say "OK scan"; else say "FAIL scan: peer $PEER not found"; fi ;;
++lescan)  # LE active scan
++  power_on
++  mgmt 30 "find -l"
++  if grep -qi "dev_found: $PEER type LE" /tmp/mgmt.out
++  then say "OK lescan"; else say "FAIL lescan: peer $PEER not found"; fi ;;
++pair)    # SSP just-works, BR/EDR
++  power_on
++  btmgmt --index 0 bondable on >/dev/null 2>&1
++  mgmt 40 "pair -c 3 -t 0 $PEER"
++  if grep -qi "paired with $PEER" /tmp/mgmt.out
++  then say "OK pair"; else say "FAIL pair"; fi ;;
++l2ping)
++  power_on
++  timeout 40 l2ping -c 3 -t 10 "$PEER" 2>&1 | tee /tmp/l2.out | sed 's/^/[bt] l2ping: /'
++  if grep -q '3 sent, 3 received' /tmp/l2.out
++  then say "OK l2ping"; else say "FAIL l2ping"; fi ;;
++rfkill)  # soft block must power the controller down, unblock must allow power on
++  power_on
++  idx=$(basename "$(ls -d /sys/class/bluetooth/hci0/rfkill* 2>/dev/null | head -1)")
++  rfkill list bluetooth 2>&1 | sed 's/^/[bt] rfkill: /'
++  rfkill block bluetooth
++  until_ok 20 sh -c '! btmgmt --index 0 info 2>/dev/null | grep -q "current settings:.*powered"'
++  b=$?
++  rfkill unblock bluetooth
++  if [ -n "$idx" ] && [ $b -eq 0 ] && power_on; then say "OK rfkill"
++  else say "FAIL rfkill: idx=$idx blocked_off=$b"; fi ;;
++suspend) # s2idle with an RTC wake, then the controller must still be usable
++  power_on
++  rtcwake -m freeze -s 3 2>&1 | sed 's/^/[bt] rtcwake: /'
++  if until_ok 40 powered && mgmt 30 "find -b" && grep -qi "dev_found: $PEER" /tmp/mgmt.out
++  then say "OK suspend"; else say "FAIL suspend"; fi ;;
++ctl)     # bluetoothd + bluetoothctl: power, scan, pair, connect, info
++  mkdir -p /run/dbus /var/lib/bluetooth
++  dbus-daemon --config-file=/etc/dbus-1/system.conf --fork --nopidfile 2>&1 | sed 's/^/[bt] dbus: /'
++  bluetoothd -n >/tmp/bluetoothd.log 2>&1 &
++  until_ok 20 sh -c 'bluetoothctl list 2>/dev/null | grep -q Controller' || say "FAIL ctl: no controller via bluetoothd"
++  c() { timeout 60 bluetoothctl --agent NoInputNoOutput "$@" 2>&1 | tee -a /tmp/ctl.out | sed 's/^/[bt] ctl: /'; }
++  : >/tmp/ctl.out
++  c power on
++  c --timeout 15 scan on
++  c pair "$PEER"
++  c connect "$PEER"
++  c info "$PEER"
++  sed 's/^/[bt] bluetoothd: /' /tmp/bluetoothd.log
++  if grep -q "Device $PEER fakebt-peer" /tmp/ctl.out && grep -q 'Pairing successful' /tmp/ctl.out \
++     && grep -q 'Paired: yes' /tmp/ctl.out
++  then say "OK ctl"; else say "FAIL ctl"; fi ;;
++*) say "FAIL $t: unknown test" ;;
++esac
++done
+--- a/fakebt/harness/bt_verdict.py
++++ b/fakebt/harness/bt_verdict.py
+@@ -0,0 +1,80 @@
++#!/usr/bin/env python3
++"""Judge a fakebt Linux oracle run (serial.log + model.log in RUNDIR).
++
++checks:
++  dmesg-strict  no Bluetooth/btusb/btintel/btmtk/usb/xhci errors or warnings
++                (by log level <= 4 or by wording), no kernel splats
++  probe         btusb bound and the vendor setup ran to the end
++                (ax211: firmware found, loaded, booted, DDC applied, timestamp;
++                 mt7922: HW/SW version + device setup time)
++  setup/power/cycle   the guest's OK lines
++  model         model log ends with PASS (no HWLINT)
++Exit 0 iff every check passes.
++"""
++import argparse, json, re, sys
++
++BAD = [
++    (r"(Bluetooth|btusb|btintel|btmtk).*(fail|Fail|error|Error|timeout|timed out|Malformed|Unsupported|unexpected|"
++     r"Unknown|unknown|mismatch|Invalid|invalid|too short|Bad flag|corrupted|unresponded)", "bluetooth"),
++    (r"usb \S+: (device descriptor read|device not accepting address|unable to enumerate|can't set config|"
++     r"config \d+ has an invalid|invalid descriptor|descriptor type mismatch|parse error)", "usb enum"),
++    (r"xhci_hcd.*(ERROR|WARN|error|Transfer error|Babble|underrun|overrun)", "xhci"),
++    (r"(BUG|WARNING|Oops|general protection|Call Trace|kernel panic|RIP:|hung_task)", "kernel splat"),
++]
++EXPECT = {
++    "ax211": [r"Bluetooth: hci0: Bootloader timestamp 2019\.40 buildtype 1 build 38",
++              r"Bluetooth: hci0: Found device firmware: intel/ibt-0040-0041\.sfi",
++              r"Bluetooth: hci0: Firmware loaded in \d+ usecs",
++              r"Bluetooth: hci0: Device booted in \d+ usecs",
++              r"Bluetooth: hci0: Found Intel DDC parameters: intel/ibt-0040-0041\.ddc",
++              r"Bluetooth: hci0: Applying Intel DDC parameters completed",
++              r"Bluetooth: hci0: Firmware timestamp 2026\.5 buildtype 1 build \d+"],
++    "mt7922": [r"Bluetooth: hci0: HW/SW Version: 0x008a008a, Build Time: \d+",
++               r"Bluetooth: hci0: Device setup in \d+ usecs"],
++}
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("rundir"); ap.add_argument("--profile", default="ax211")
++    ap.add_argument("--tests", default="setup power cycle"); ap.add_argument("--json")
++    a = ap.parse_args()
++    serial = open(f"{a.rundir}/serial.log", errors="replace").read()
++    m = re.search(r"\[probe\] dmesg-begin\r?\n(.*?)\[probe\] dmesg-end", serial, re.S)
++    dm = m.group(1) if m else ""
++    items = []
++    add = lambda n, ok, d: items.append({"check": n, "ok": bool(ok), "detail": d})
++    probs = []
++    for ln in dm.splitlines():
++        mm = re.match(r"<(\d+)>\[\s*[\d.]+\]\s?(.*)", ln)
++        lvl, txt = (int(mm.group(1)) & 7, mm.group(2)) if mm else (None, ln.strip())
++        if lvl is not None and lvl <= 4 and re.search(r"Bluetooth|btusb|btintel|btmtk|usb \d|xhci", txt):
++            probs.append(f"<{lvl}> {txt}"); continue
++        for pat, what in BAD:
++            if re.search(pat, txt):
++                probs.append(f"{what}: {txt}"); break
++    add("dmesg-strict", dm and not probs, "; ".join(probs[:10]) or ("clean" if dm else "no dmesg"))
++    miss = [p for p in EXPECT.get(a.profile, []) if not re.search(p, dm)]
++    bound = re.search(r"usbcore: registered new interface driver btusb", dm)
++    add("probe", bound and not miss, "missing: " + "; ".join(miss) if miss else "vendor setup complete")
++    for t in a.tests.split():
++        ok = re.search(rf"\[bt\] OK {t}\b", serial)
++        fail = re.findall(rf"\[bt\] FAIL {t}\b.*", serial)
++        add(t, ok and not fail, fail[0] if fail else ("ok" if ok else "no result"))
++    try:
++        ml = open(f"{a.rundir}/model.log", errors="replace").read()
++    except OSError:
++        ml = ""
++    lint = [l for l in ml.splitlines() if "HWLINT" in l]
++    fin = re.findall(r"\[fakebt\] (PASS|FAIL) (.*)", ml)
++    add("model", fin and fin[-1][0] == "PASS" and not lint, (lint[0] if lint else (fin[-1][1] if fin else "no final line")))
++    for it in items:
++        print(f"{'PASS' if it['ok'] else 'FAIL'}  {it['check']:<13} {it['detail']}")
++    ok = all(i["ok"] for i in items)
++    print(f"VERDICT: {'PASS' if ok else 'FAIL'}")
++    if a.json:
++        json.dump({"ok": ok, "items": items}, open(a.json, "w"), indent=1)
++    sys.exit(0 if ok else 1)
++
++
++main()
+--- a/fakebt/harness/run_bt.sh
++++ b/fakebt/harness/run_bt.sh
+@@ -0,0 +1,162 @@
++#!/usr/bin/env bash
++# Linux oracle for the fakebt Bluetooth dongles: boot the host kernel with a
++# busybox initrd (btusb + btintel/btmtk and deps, the vendor firmware from
++# linux-firmware, BlueZ btmgmt/hciconfig) on q35 with the dongle model on
++# QEMU's fsc-usb-model device behind qemu-xhci, run bt_guest.sh, then judge
++# with bt_verdict.py (strict dmesg).
++#
++# Env:
++#   NAME       run dir fakebt/runs/<NAME> (default bt-<pid>)
++#   PROFILE    ax211 (default) | mt7922
++#   FWDIR      linux-firmware tree (default /lib/firmware; .zst decompressed)
++#   TESTS      guest tests (default: setup power cycle)
++#   MODEL_ARGS extra model args
++#   PORT       root port (default 10: internal USB2 port like the X1's 1-10)
++#   ACCEL      tcg (default) | kvm;  ICOUNT default shift=1,sleep=off; off = none
++#   QEMU_BIN, MODEL_SO, TIMEOUT (default 1800)
++# Never uses /tmp or a display.  Exit status = verdict (0 = PASS).
++set -uo pipefail
++H="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++ROOT="${ROOT:-$(cd "$H/../.." && pwd)}"
++FSC="${FSC_ROOT:-$ROOT}"
++export TMPDIR="${TMPDIR_TRACKBT:-$ROOT/fakebt/runs/.tmp}"
++mkdir -p "$TMPDIR"
++unset DISPLAY WAYLAND_DISPLAY
++
++KVER="${KVER:-$(uname -r)}"
++NAME="${NAME:-bt-$$}"
++PROFILE="${PROFILE:-ax211}"
++TESTS="${TESTS:-setup power cycle}"
++FWDIR="${FWDIR:-/lib/firmware}"
++ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
++ACCEL="${ACCEL:-tcg}"
++TIMEOUT="${TIMEOUT:-1800}"
++PORT="${PORT:-10}"
++MODEL_SO="${MODEL_SO:-$ROOT/fakebt/Native/out/libfakebt_model.so}"
++QEMU="${QEMU_BIN:-$FSC/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
++W="${WORKDIR:-$ROOT/fakebt/runs/$NAME}"
++mkdir -p "$W" && find "$W" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
++W="$(cd "$W" && pwd)"
++LOG="$W/serial.log"
++
++KC="$FSC/fakegpu/runs/.kernel/vmlinuz-$KVER"
++if [[ ! -r "$KC" ]]; then
++    mkdir -p "$(dirname "$KC")"
++    sudo -n cp "/boot/vmlinuz-$KVER" "$KC" && sudo -n chown "$(id -u):$(id -g)" "$KC" || {
++        echo "cannot copy /boot/vmlinuz-$KVER" >&2; exit 3; }
++fi
++[[ -r "$MODEL_SO" ]] || { echo "model .so missing: $MODEL_SO" >&2; exit 3; }
++[[ -x "$QEMU" ]] || { echo "QEMU missing: $QEMU" >&2; exit 3; }
++case $PROFILE in
++ax211) FW=(intel/ibt-0040-0041.sfi intel/ibt-0040-0041.ddc); VMOD=btintel ;;
++mt7922) FW=(mediatek/BT_RAM_CODE_MT7922_1_1_hdr.bin); VMOD=btmtk ;;
++*) echo "PROFILE=ax211|mt7922" >&2; exit 2 ;;
++esac
++cp "$MODEL_SO" "$W/model.so"
++
++# ---- initrd: busybox, BlueZ tools (+libs), firmware, modules with deps
++I="$W/initrd"
++mkdir -p "$I"/{bin,dev,proc,sys,tmp,mods,etc,lib/firmware}
++cp /usr/bin/busybox "$I/bin/"
++ln -s busybox "$I/bin/sh"
++TOOLS="btmgmt hciconfig l2ping rfkill rtcwake"
++case " $TESTS " in *" ctl"*) TOOLS="$TOOLS dbus-daemon bluetoothd bluetoothctl" ;; esac
++for b in $TOOLS; do
++    p=$(command -v $b) || { echo "missing host tool $b" >&2; exit 3; }
++    cp "$p" "$I/bin/"
++    for lib in $(ldd "$p" | awk '/=>/ {print $3} /ld-linux/ {print $1}'); do
++        [[ -e "$I/lib64/$(basename "$lib")" ]] && continue
++        mkdir -p "$I/lib64"; cp -L "$lib" "$I/lib64/"
++    done
++done
++mkdir -p "$I/lib/x86_64-linux-gnu" && cp -L "$I"/lib64/* "$I/lib/x86_64-linux-gnu/" 2>/dev/null
++for f in "${FW[@]}"; do
++    mkdir -p "$I/lib/firmware/$(dirname "$f")"
++    if [[ -r "$FWDIR/$f" ]]; then cp "$FWDIR/$f" "$I/lib/firmware/$f"
++    elif [[ -r "$FWDIR/$f.zst" ]]; then zstd -q -d -c "$FWDIR/$f.zst" >"$I/lib/firmware/$f"
++    else echo "firmware missing: $FWDIR/$f" >&2; exit 3; fi
++    sha256sum "$I/lib/firmware/$f" | sed "s|$I/lib/firmware/||" >>"$W/firmware.sha256"
++done
++declare -A seen; ORDER=()
++addmod() {
++    local m=$1 p d
++    [[ -n "${seen[$m]:-}" ]] && return; seen[$m]=1
++    p=$(modinfo -k "$KVER" -n "$m" 2>/dev/null) || return 0
++    [[ $p = "(builtin)" || -z $p ]] && return 0
++    for d in $(modinfo -k "$KVER" -F depends "$m" | tr ',' ' '); do addmod "$d"; done
++    ORDER+=("$p")
++}
++for m in btusb cmac; do addmod "$m"; done   # cmac: SMP crypto (ecdh_generic is built in here)
++: >"$I/mods/order"
++for p in "${ORDER[@]}"; do
++    b=$(basename "$p"); b=${b%.zst}
++    case "$p" in *.zst) zstd -q -d -c "$p" >"$I/mods/$b" ;; *) cp "$p" "$I/mods/$b" ;; esac
++    echo "$b" >>"$I/mods/order"
++done
++cp "$H/bt_guest.sh" "$I/bin/bt_guest.sh"
++# BlueZ daemon side (only for the bluetoothctl tests): a private system bus
++# with an allow-all policy, root-only passwd, state on tmpfs.
++if [[ " $TESTS " = *" ctl"* ]]; then
++    mkdir -p "$I/etc/dbus-1" "$I/run/dbus" "$I/var/lib/bluetooth" "$I/etc/bluetooth"
++    printf 'root:x:0:0:root:/:/bin/sh\nmessagebus:x:100:100::/:/bin/false\n' >"$I/etc/passwd"
++    printf 'root:x:0:\nmessagebus:x:100:\n' >"$I/etc/group"
++    cat >"$I/etc/dbus-1/system.conf" <<'EOD'
++<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
++ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
++<busconfig>
++  <type>system</type>
++  <listen>unix:path=/run/dbus/system_bus_socket</listen>
++  <auth>EXTERNAL</auth>
++  <policy context="default">
++    <allow user="*"/><allow own="*"/><allow send_type="method_call"/>
++    <allow send_destination="*" eavesdrop="true"/><allow receive_sender="*"/>
++  </policy>
++</busconfig>
++EOD
++    printf '[General]\nName = fakebt-host\n[Policy]\nAutoEnable=false\n' >"$I/etc/bluetooth/main.conf"
++fi
++cat >"$I/init" <<EOI
++#!/bin/sh
++/bin/busybox --install -s /bin
++mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev 2>/dev/null
++mount -t tmpfs tmpfs /tmp
++export LD_LIBRARY_PATH=/lib64
++echo "[bt] start \$(uname -r)"
++for m in \$(cat /mods/order); do
++  insmod /mods/\$m ${MODARGS:-} || echo "[bt] insmod \$m failed"
++done
++PROFILE=$PROFILE TESTS="$TESTS" sh /bin/bt_guest.sh
++echo "[probe] dmesg-begin"
++dmesg -r
++echo "[probe] dmesg-end"
++sleep 2
++echo b >/proc/sysrq-trigger
++sleep 30
++EOI
++chmod +x "$I/init"
++(cd "$I" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -1 >"$W/initrd.cpio.gz")
++rm -rf "$I"
++
++ARGS="--profile $PROFILE ${MODEL_ARGS:-}"
++MON="$W/mon.sock"
++ICARGS=(); [[ -n "$ICOUNT" && $ACCEL = tcg ]] && ICARGS=(-icount "$ICOUNT")
++CMD=("$QEMU" -machine q35 -accel "$ACCEL" "${ICARGS[@]}" -kernel "$KC" -initrd "$W/initrd.cpio.gz"
++     -append "console=ttyS0 loglevel=7 panic=-1 rdinit=/init ${APPEND:-}"
++     -device "qemu-xhci,id=hc0,p2=10,p3=4,addr=14.0"
++     -device "{\"driver\":\"fsc-usb-model\",\"id\":\"bt0\",\"bus\":\"hc0.0\",\"port\":\"$PORT\",\"model\":\"$W/model.so\",\"log\":\"$W/model.log\",\"args\":\"$ARGS\",\"pcap\":\"$W/usb.pcap\"}"
++     -smp "${SMP:-2}" -m 1024 -vga none -display none -net none -monitor "unix:$MON,server,nowait" -serial stdio -no-reboot)
++printf '%q ' "${CMD[@]}" >"$W/cmdline.txt"; echo >>"$W/cmdline.txt"
++start=$(date +%s.%N)
++if [[ -x "$FSC/tools/build/b" ]]; then "$FSC/tools/build/b" vm hold --pid "$BASHPID" --max "$TIMEOUT" --tag "fakebt run_bt $W" || true; fi
++timeout "${TIMEOUT}s" "${CMD[@]}" </dev/null >"$LOG" 2>"$W/qemu.stderr"
++qrc=$?
++end=$(date +%s.%N)
++elapsed=$(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.1f", b-a}')
++echo "workdir=$W profile=$PROFILE port=$PORT accel=$ACCEL icount=${ICOUNT:-off} qemu_rc=$qrc elapsed=${elapsed}s"
++python3 -I "$H/bt_verdict.py" "$W" --profile "$PROFILE" --tests "$TESTS" --json "$W/verdict.json" | tee "$W/verdict.txt"
++rc=${PIPESTATUS[0]}
++echo "RESULT: $([[ $rc -eq 0 ]] && echo PASS || echo FAIL) ($NAME, ${elapsed}s)"
++echo "rc=$rc elapsed=$elapsed" >"$W/result.txt"
++rm -f "$W/initrd.cpio.gz" "$W/model.so"
++[[ $rc = 0 ]] && rm -f "$W/usb.pcap"
++exit $rc

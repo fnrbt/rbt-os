@@ -42,6 +42,13 @@ for ps in /sys/class/power_supply/*; do
     done
     echo "$line"
 done
+# cpuidle states of cpu0 (acpi_idle from _CST): "ACST <name> <latency> <desc>"
+echo "ACSTDRV $(cat /sys/devices/system/cpu/cpuidle/current_driver 2>/dev/null || echo none)"
+for st in /sys/devices/system/cpu/cpu0/cpuidle/state*; do
+    [ -d "$st" ] || continue
+    nm=$(cat "$st/name"); [ "$nm" = POLL ] && continue
+    echo "ACST $nm $(cat "$st/latency") $(cat "$st/desc")"
+done
 echo "ACPI-PWRBTN-READY"
 n=0
 while [ $n -lt 240 ]; do   # up to 120 s: the host injects once it sees READY (slow under load)

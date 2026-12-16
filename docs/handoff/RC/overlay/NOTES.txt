@@ -1,0 +1,27 @@
+RC unsubmitted work, captured at wind-down 2026-12-16 11:45
+
+1. RC.29 (layer map calls honour the requested attributes): overlay/os/page.fs, overlay/os/dev.fs,
+   overlay/scripts/test_dev.sh, overlay/scripts/test_page_int32.sh, overlay/scripts/test_vector_alloc.sh.
+   The same content as a patch: ../patches/RC.29.diff (a/ b/ headers).
+   - Base: baseline 57ea37a775fdf1c4 + chain RC.22 (rejected, needs resubmission), RC.28, RB8.vec, RB3.2.
+     The files are full copies of that composed chain plus RC.29's edits. Intended --after RC.28,RB8.vec.
+   - Tested: the selftest at 11:08 passed 4/5 claims: test_dev, test_vector_alloc, test_page_int32 (with
+     the M1-M8 fix: free 16 P5 pages + nextFreeHint <- 0 so fake tables come from host memory), and
+     check_hw_abstraction. Claim 5, `bash harness/acpi/os_test.sh q35 pc`, was still waiting for a VM
+     slot when it was killed for the wind-down. Not submitted.
+   - Builds: the fsc host checks pass. The full EFI build is part of os_test.sh and has not run on it yet.
+   - Description, REMOVES notes and claims: ../scripts/run29.sh (D29/A29 there; run2829.sh has both 28 and 29).
+
+2. RC.33 resubmission (pin 53bffa94 -> 11503d06, run with every rbt claim, per main): ../patches/RC.33-pin-11503d06.diff,
+   args in ../scripts/run33b.sh (--replace --after RC.32,RB2.2,RB7.10; 7 claims). The selftest at 11:14 passed
+   6/7: test_rbtc_pin, test_rbt_div_trap, test_rt_rbt, test_stubs_rbt, test_raw_rbt, test_rbt_prelude.
+   test_osimg_rbtc was waiting for a VM slot when killed. The pending RC.33/1216-111325-3506896 is the same
+   pin patch with only the pin claim, --after RC.32.
+
+3. Rejected in wave 1216-111229 (11:40), culprit "unattributable together" (claim:N2:3, claim:RB3:0,
+   claim:RB7.6:0, host-paths, keep:R2:0, keep:RB7:0; no RC claim failed). They left the queue, and their
+   submissions are saved in ../rejected-sets/:
+   RC.22/1216-103716-2168102 (KPtr int<bytes> flag day; --after RC.21,RB5,RB7.4,RB7.7,RB7.9; patch on
+   baseline+chain), RC.7/1216-064108-12465 (pin 51b01f63, after RC.6), RC.17/1216-080546-2721111 (docs).
+   Resubmit them unchanged (`w submit RC.22 - --patch changes.diff ...` with the meta's desc/tests/after),
+   after a selftest. Many sets chain after RC.22 (RC.23/25/26/28/30, RB3.4, Z.3/5/7, C.3, W.3, I3.2, J2f.5, A5-7, ...).

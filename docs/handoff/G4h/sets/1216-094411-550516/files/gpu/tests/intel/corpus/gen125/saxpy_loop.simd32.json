@@ -1,0 +1,21 @@
+{
+  "pci_id": 22181,
+  "verx10": 125,
+  "program_size": 640,
+  "prog_mask": 4,
+  "prog_offset": [0, 0, 0],
+  "prog_spilled": 0,
+  "local_size": [32, 1, 1],
+  "uses_barrier": false,
+  "total_shared": 0,
+  "total_scratch": 0,
+  "user_push_bytes": 16,
+  "push_bytes": 32,
+  "subgroup_id_index": -1,
+  "cross_thread_dwords": 8,
+  "cross_thread_regs": 1,
+  "per_thread_dwords": 0,
+  "per_thread_regs": 0,
+  "dispatch_grf_start_reg": 0,
+  "simd_size": 4
+}

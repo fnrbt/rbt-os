@@ -1,0 +1,327 @@
+--- a/compiler/CodeGen.fs
++++ b/compiler/CodeGen.fs
+@@ -1757,6 +1757,19 @@
+                     freeAtoms ctx args
+                     // loadAtom only touches RAX and RCX is never allocated, so no save is needed
+                     SA.seqList [loadVal; loadAddr; SA.Instr(movMemReg Reg.RAX Reg.RCX); SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)]
++                | "sx32" | "sx16" | "sx8" | "zx32" | "zx16" | "zx8" ->
++                    // fsc --int32 normalization of a narrow integer value in RAX
++                    let loadArg = loadAtom ctx args.[0]
++                    freeAtoms ctx args
++                    let bytes =
++                        match builtinName with
++                        | "sx32" -> [| 0x48uy; 0x63uy; 0xC0uy |]          // movsxd rax, eax
++                        | "sx16" -> [| 0x48uy; 0x0Fuy; 0xBFuy; 0xC0uy |]  // movsx rax, ax
++                        | "sx8" -> [| 0x48uy; 0x0Fuy; 0xBEuy; 0xC0uy |]   // movsx rax, al
++                        | "zx32" -> [| 0x89uy; 0xC0uy |]                  // mov eax, eax
++                        | "zx16" -> [| 0x0Fuy; 0xB7uy; 0xC0uy |]          // movzx eax, ax
++                        | _ -> [| 0x0Fuy; 0xB6uy; 0xC0uy |]               // movzx eax, al
++                    SA.seqList [loadArg; SA.Instr bytes]
+                 | "ptr_read8" ->
+                     // movzx rax, byte [rax]  — load byte, zero-extend
+                     let loadAddr = loadAtom ctx args.[0]
+--- a/compiler/Lower.fs
++++ b/compiler/Lower.fs
+@@ -52,6 +52,38 @@
+     match e.TryGetFullName() with
+     | Some n -> measuredPrimName n
+     | None -> e.DisplayName
++
++// ============================================================================
++// fsc --int32 (FSC_INT32=1): standard F# int32/int16/sbyte/uint32/... semantics.
++// Values stay in 64-bit registers; a value of a narrow integer type is kept
++// normalized: sign-extended (int, int16, sbyte) or zero-extended (uint32,
++// uint16, byte, char) from its width. Every producer that can leave that range
++// (+ - * neg <<< / %, conversions, 32-bit loads) is wrapped in an
++// sx32/sx16/sx8/zx32/zx16/zx8 builtin; & | ^ ~ and compares preserve it.
++// Shift counts are masked to 5 bits; MIN / -1 throws like .NET.
++// ============================================================================
++let int32Mode = System.Environment.GetEnvironmentVariable "FSC_INT32" = "1"
++
++/// The normalizing builtin for an FCS integer type narrower than 64 bits.
++let private normOf (t: FSharpType) : string option =
++    let t = if t.IsAbbreviation then t.AbbreviatedType else t
++    if not t.HasTypeDefinition then None else
++    let rec full (e: FSharpEntity) =
++        if e.IsFSharpAbbreviation && e.AbbreviatedType.HasTypeDefinition then full e.AbbreviatedType.TypeDefinition
++        else match e.TryGetFullName() with Some n -> measuredPrimName n | None -> e.DisplayName
++    match full t.TypeDefinition with
++    | "System.Int32" -> Some "sx32"
++    | "System.Int16" -> Some "sx16"
++    | "System.SByte" -> Some "sx8"
++    | "System.UInt32" -> Some "zx32"
++    | "System.UInt16" | "System.Char" -> Some "zx16"
++    | "System.Byte" -> Some "zx8"
++    | _ -> None
++
++/// Wrap e so its value is normalized for FCS type t (identity off --int32).
++let normInt (t: FSharpType) (e: Expr) : Expr =
++    if not int32Mode then e
++    else match normOf t with Some b -> Builtin(b, [e]) | None -> e
+ 
+ /// See through type abbreviations: FCS keeps them in expression types (a
+ /// `for i in a .. b` loop variable is typed with the `int` abbreviation, a
+@@ -646,6 +678,9 @@
+         let fExpr = lowerExpr gen f
+         args |> List.fold (fun acc arg -> Apply(acc, lowerExpr gen arg)) fExpr
+ 
++    | P.Call(objOpt, m, _tyArgs1, tyArgs2, args) when int32Mode && int32Call m args expr.Type ->
++        lowerInt32Call gen m args expr.Type
++
+     | P.Call(objOpt, m, _tyArgs1, tyArgs2, args) ->
+         let returnTy = lowerType expr.Type
+         lowerCall gen objOpt m tyArgs2 args returnTy
+@@ -876,6 +911,58 @@
+ // ============================================================================
+ // Call lowering
+ // ============================================================================
++
++/// --int32: calls whose result must be normalized or that need int32 semantics.
++and private int32Call (m: FSharpMemberOrFunctionOrValue) (args: FSharpExpr list) (resTy: FSharpType) =
++    match normOf resTy with
++    | None -> false
++    | Some _ ->
++        match m.CompiledName, args with
++        | ("op_Addition" | "op_Subtraction" | "op_Multiply" | "op_Division" | "op_Modulus" | "op_LeftShift" | "op_RightShift"), [a; _] -> normOf a.Type = normOf resTy
++        | "op_UnaryNegation", [a] -> normOf a.Type = normOf resTy
++        | ("ToInt" | "ToInt32" | "ToUInt32" | "ToInt16" | "ToUInt16" | "ToSByte" | "ToByte" | "ToChar" | "ToUInt" | "op_Explicit"), [a] ->
++            // integer -> narrower integer (float conversions keep their builtin)
++            let at = a.Type
++            let at = if at.IsAbbreviation then at.AbbreviatedType else at
++            at.HasTypeDefinition &&
++            (match safeFullName at.TypeDefinition with
++             | "System.Double" | "System.Single" | "System.Decimal" | "System.String" -> false
++             | _ -> true)
++        | _ -> false
++
++and private lowerInt32Call (gen: NameGen) (m: FSharpMemberOrFunctionOrValue) (args: FSharpExpr list) (resTy: FSharpType) : Expr =
++    let la = args |> List.map (lowerExpr gen)
++    let norm e = normInt resTy e
++    let signed = match normOf resTy with Some n -> n.StartsWith "sx" | None -> false
++    match m.CompiledName, la with
++    | "op_Addition", [a; b] -> norm (Op(IAdd W64, [a; b]))
++    | "op_Subtraction", [a; b] -> norm (Op(ISub W64, [a; b]))
++    | "op_Multiply", [a; b] -> norm (Op(IMul W64, [a; b]))
++    | "op_UnaryNegation", [a] -> norm (Op(INeg W64, [a]))
++    | "op_LeftShift", [a; b] -> norm (Op(IShl W64, [a; Op(IAnd W64, [b; Lit(LInt 31L)])]))
++    | "op_RightShift", [a; b] ->
++        // normalized operand: sar on a sign-extended value is int >>>, and on a
++        // zero-extended (unsigned) value it equals shr
++        norm (Op(IShr W64, [a; Op(IAnd W64, [b; Lit(LInt 31L)])]))
++    | ("op_Division" | "op_Modulus") as op, [a; b] ->
++        let isDiv = op = "op_Division"
++        let mk x y = if isDiv then Op(IDiv W64, [x; y]) else Op(IRem W64, [x; y])
++        if signed && normOf resTy = Some "sx32" then
++            // MIN / -1 and MIN % -1 throw (OverflowException in .NET)
++            let ta = gen.Fresh "da"
++            let tb = gen.Fresh "db"
++            let va = Var(ta, TInt W64)
++            let vb = Var(tb, TInt W64)
++            Let(ta, TInt W64, a,
++                Let(tb, TInt W64, b,
++                    If(Op(ICmp(W64, Eq), [vb; Lit(LInt -1L)]),
++                       If(Op(ICmp(W64, Eq), [va; Lit(LInt (int64 System.Int32.MinValue))]),
++                          Throw(Lit(LInt 0L)),
++                          norm (mk va vb)),
++                       norm (mk va vb))))
++        else norm (mk a b)
++    | _, [a] -> norm a                                       // integer conversions
++    | _ -> failwithf "lowerInt32Call: %s" m.CompiledName
+ 
+ and private lowerCall (gen: NameGen) (objOpt: FSharpExpr option) (m: FSharpMemberOrFunctionOrValue) (tyArgs: FSharpType list) (args: FSharpExpr list) (returnTy: Ty) : Expr =
+     // Special zero-arg operators
+@@ -1547,6 +1634,11 @@
+                 Builtin(sprintf "type_id_of:%s/0/%d" (getTypeName t) t.TypeDefinition.FSharpFields.Count, [])
+             else failwithf "typeIdOf<%s>: only (non-struct) record types have a type id" (t.Format(FSharpDisplayContext.Empty))
+         | _ -> failwith "typeIdOf: expects one type argument"
++    | Some builtinName when int32Mode && (m.ReturnParameter.Type |> normOf).IsSome
++                            && not (builtinName.StartsWith "ptr_read8") && not (builtinName.StartsWith "ptr_read16") ->
++        // --int32: an intrinsic returning int (ptrRead32 = the raw 32-bit
++        // pattern as an int32, portIn32, cpuid ...) is normalized
++        normInt m.ReturnParameter.Type (Builtin(builtinName, loweredArgs))
+     | Some builtinName ->
+         Builtin(builtinName, loweredArgs)
+     | None ->
+--- a/compiler/tests/int32/arith.fsx
++++ b/compiler/tests/int32/arith.fsx
+@@ -0,0 +1,31 @@
++// fsc --int32 differential corpus: int32 wraparound (reference: dotnet fsi)
++let mutable mx = 2147483647
++let mutable mn = -2147483648
++let mutable one = 1
++let mutable m1 = -1
++let mutable big = 65536
++let mutable k = 123456789
++printfn "add %d" (mx + one)
++printfn "sub %d" (mn - one)
++printfn "mul %d" (big * big)
++printfn "mul2 %d" (k * 31)
++printfn "mul3 %d" (mx * mx)
++printfn "neg %d" (-mn)
++printfn "neg2 %d" (-mx)
++printfn "abs-ish %d" (mn * m1)
++let mutable acc = 0
++for i in 1 .. 100 do acc <- acc * 31 + i
++printfn "hash %d" acc
++let mutable h = 0x811C9DC5u
++for i in 0 .. 9 do h <- (h ^^^ uint32 i) * 16777619u
++printfn "fnv %d" h
++printfn "fnvint %d" (int h)
++let mutable u = 0u
++printfn "uwrap %d" (u - 1u)
++printfn "uwrap2 %d" (0xFFFFFFFFu + 1u)
++printfn "hex %d %d %d" 0xFFFFFFFF 0x80000000 0x7FFFFFFF
++printfn "and %d" (mn &&& 0x7FFFFFFF)
++printfn "not %d" (~~~mx)
++printfn "xor %d" (mx ^^^ m1)
++printfn "minmax %d %d" (min mn mx) (max mn mx)
++printfn "cmp %d %d %d" (if mn < mx then 1 else 0) (if mx + one < 0 then 1 else 0) (compare (mx + one) 0)
+--- a/compiler/tests/int32/array.fsx
++++ b/compiler/tests/int32/array.fsx
+@@ -0,0 +1,12 @@
++// array index/length arithmetic with int
++let arr = Array.init 10 (fun i -> i * 0x10000000)
++printfn "len %d" arr.Length
++for i in 0 .. arr.Length - 1 do printfn "a%d %d" i arr.[i]
++let mutable s = 0
++for v in arr do s <- s + v
++printfn "sum %d" s
++let idx = (0x7FFFFFFF + 6) &&& 7
++printfn "idx %d %d" idx arr.[idx]
++let mutable bb = 0xFFuy
++let mutable b8 = 0x80uy
++printfn "bytes %d %d %d" (int bb - 256) (int (sbyte b8)) (0x7Fuy + bb)
+--- a/compiler/tests/int32/conv.fsx
++++ b/compiler/tests/int32/conv.fsx
+@@ -0,0 +1,24 @@
++// conversions between integer widths (and floats)
++let mutable big = 0x123456789ABCDEF0L
++let mutable neg = -1L
++let mutable x = -5
++let mutable u = 0xFFFFFFFBu
++printfn "int %d %d %d" (int big) (int neg) (int 0x80000000L)
++printfn "uint32 %d %d" (uint32 big) (uint32 x)
++printfn "int16 %d %d" (int16 big) (int16 x)
++printfn "uint16 %d %d" (uint16 big) (uint16 x)
++printfn "sbyte %d %d" (sbyte big) (sbyte 200)
++printfn "byte %d %d" (byte big) (byte x)
++printfn "int64 %d %d" (int64 x) (int64 u)
++printfn "int_of_u %d" (int u)
++printfn "u_of_int %d" (uint32 x)
++printfn "uint64 %d" (uint64 u)
++printfn "i64 of byte %d" (int64 (byte x))
++let mutable f = 3.9
++let mutable g = -3.9
++printfn "float %d %d" (int f) (int g)
++printfn "tofloat %d %d" (int64 (float x * 2.0)) (int64 (float u * 2.0))
++let mutable c = 'é'
++printfn "char %d %d" (int c) (int (c + char 1))
++printfn "char2 %d" (int (char (int 'A' + 2)))
++printfn "charwrap %d" (int (char 65535 + char 1))
+--- a/compiler/tests/int32/divrem.fsx
++++ b/compiler/tests/int32/divrem.fsx
+@@ -0,0 +1,18 @@
++// division and remainder signs; MIN / -1 throws (rbt-known-diff)
++let mutable a = 7
++let mutable b = -7
++let mutable two = 2
++let mutable m2 = -2
++printfn "div %d %d %d %d" (a / two) (b / two) (a / m2) (b / m2)
++printfn "rem %d %d %d %d" (a % two) (b % two) (a % m2) (b % m2)
++let mutable ua = 0xFFFFFFFEu
++printfn "udiv %d %d" (ua / 3u) (ua % 7u)
++let mutable mn = -2147483648
++let mutable m1 = -1
++printfn "mindiv2 %d %d" (mn / 2) (mn % 3)
++let r = try string (mn / m1) with _ -> "throws"
++printfn "min/-1 %s" r // rbt-known-diff
++let r2 = try string (mn % m1) with _ -> "throws"
++printfn "min%%-1 %s" r2 // rbt-known-diff
++// x / 0 is not here: it is #DE (no handler under fsc), and try/with around
++// it does not compile in fsc today
+--- a/compiler/tests/int32/narrow.fsx
++++ b/compiler/tests/int32/narrow.fsx
+@@ -0,0 +1,11 @@
++// int16 / sbyte / byte / uint16 arithmetic wraps at its own width
++let mutable s = 32767s
++let mutable sm = -32768s
++let mutable y = -128y
++let mutable b = 255uy
++let mutable w = 65535us
++printfn "s16 %d %d %d" (s + 1s) (sm - 1s) (s * s)
++printfn "s8 %d %d %d" (y - 1y) (y * y) (-y)
++printfn "u8 %d %d %d" (b + 1uy) (b * b) (0uy - 1uy)
++printfn "u16 %d %d" (w + 1us) (w * w)
++printfn "div16 %d %d" (sm / 3s) (sm % 7s)
+--- a/compiler/tests/int32/shift.fsx
++++ b/compiler/tests/int32/shift.fsx
+@@ -0,0 +1,17 @@
++// shifts: counts masked & 31, >>> arithmetic on int, logical on uint32
++let mutable one = 1
++let mutable m = -16
++let mutable u = 0x80000000u
++for c in [0; 1; 31; 32; 33; 63; 64] do
++    let mutable cc = c
++    printfn "shl %d: %d %d" c (one <<< cc) (m <<< cc)
++    printfn "sar %d: %d %d" c (m >>> cc) (0x40000000 >>> cc)
++    printfn "shru %d: %d %d" c (u >>> cc) (u <<< cc)
++let mutable s16 = 0x4000s
++printfn "shl16 %d %d" (s16 <<< 1) (s16 <<< 2)
++let mutable b = 0x81uy
++printfn "shl8 %d %d" (b <<< 1) (b >>> 1)
++let mutable sb = -128y
++printfn "sar8 %d %d" (sb >>> 1) (sb <<< 1)
++let mutable l = 1L
++printfn "shl64 %d %d" (l <<< 32) (l <<< 63)
+--- a/compiler/tests/test_int32_prelude.fsx
++++ b/compiler/tests/test_int32_prelude.fsx
+@@ -19,4 +19,11 @@
+ if b <> 0xAB then failwith "ptrRead8"
+ if defined <> 1 then failwith "ADDR64 not defined"
+ if t = 0L then failwith "cpuRdtsc"
++// P2b: ptrRead32 is the raw 32-bit pattern as an int32
++ptrWrite32 a 0xFFFFFFFF
++let neg : int = ptrRead32 a
++if neg <> -1 then failwith "ptrRead32 0xFFFFFFFF <> -1"
++if neg + 1 <> 0 then failwith "ptrRead32 arithmetic"
++ptrWrite32 a 0x80000000
++if ptrRead32 a >= 0 then failwith "ptrRead32 0x80000000 not negative"
+ printfn "int32 prelude ok"
+--- a/harness/fsc/int32_corpus.sh
++++ b/harness/fsc/int32_corpus.sh
+@@ -0,0 +1,35 @@
++#!/bin/bash
++# fsc --int32 differential corpus (P2b): every compiler/tests/int32/*.fsx must
++# print exactly what `dotnet fsi` prints. With $INT32_CORPUS_RBT set to a
++# command that compiles+runs an .fsx with rbt and prints its output (e.g. a
++# wrapper around rbtc -o X.rbo + the runner), rbt's output is compared too; lines whose label (first word) is tagged rbt-known-diff in the
++# source are reported but don't fail the rbt leg.
++# usage: int32_corpus.sh [FSC_DLL_OR_EXE]
++set -u
++cd "$(dirname "$0")/../.."
++FSC=${1:-bin/Debug/net10.0/fsc}
++case "$FSC" in *.dll) FSCCMD=(dotnet "$FSC");; *) FSCCMD=("$FSC");; esac
++T=${TMPDIR:-.}/int32corpus.$$; mkdir -p "$T"
++fail=0
++for f in compiler/tests/int32/*.fsx; do
++    n=$(basename "$f" .fsx)
++    timeout 300 dotnet fsi --quiet "$f" > "$T/$n.ref" 2>&1 || { echo "REF-FAIL $n"; cat "$T/$n.ref" | head; fail=1; continue; }
++    timeout 600 "${FSCCMD[@]}" --int32 "$f" > "$T/$n.raw" 2>&1
++    # fsc prints its own progress lines before the program's output: keep the
++    # tail that has as many lines as the reference
++    # (and its [GC] notes, "Result: N" and the blank line after it)
++    grep -av '^\[GC\]' "$T/$n.raw" | sed -e '/^Result: -\?[0-9]*$/,$d' | tail -n "$(wc -l < "$T/$n.ref")" > "$T/$n.out"
++    if diff -u "$T/$n.ref" "$T/$n.out" > "$T/$n.diff"; then echo "ok $n"
++    else echo "DIFF $n (fsc --int32 vs dotnet fsi)"; cat "$T/$n.diff"; tail -5 "$T/$n.raw"; fail=1; fi
++    if [ -n "${INT32_CORPUS_RBT:-}" ]; then
++        known=$(grep -o 'printfn "[^ "%]*' "$f" | sed 's/printfn "//' | sort -u | while read -r l; do grep -q "printfn \"$l.*rbt-known-diff" "$f" && echo "$l"; done | paste -sd'|')
++        timeout 600 $INT32_CORPUS_RBT "$f" > "$T/$n.rbt" 2>&1
++        tail -n "$(wc -l < "$T/$n.ref")" "$T/$n.rbt" > "$T/$n.rbto"
++        if [ -n "$known" ]; then grep -Ev "^($known) " "$T/$n.ref" > "$T/$n.refr"; grep -Ev "^($known) " "$T/$n.rbto" > "$T/$n.rbto2"
++        else cp "$T/$n.ref" "$T/$n.refr"; cp "$T/$n.rbto" "$T/$n.rbto2"; fi
++        if diff -u "$T/$n.refr" "$T/$n.rbto2"; then echo "ok rbt $n"; else echo "DIFF rbt $n"; fail=1; fi
++    fi
++done
++rm -rf "$T"
++[ $fail = 0 ] && echo "int32 corpus ok"
++exit $fail

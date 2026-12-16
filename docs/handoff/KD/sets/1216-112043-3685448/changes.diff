@@ -1,0 +1,19 @@
+--- a/compiler/tests/int32/divrem.fsx
++++ b/compiler/tests/int32/divrem.fsx
+@@ -1,4 +1,4 @@
+-// division and remainder signs; MIN / -1 throws (rbt-known-diff)
++// division and remainder signs; MIN / -1 and MIN % -1 throw
+ let mutable a = 7
+ let mutable b = -7
+ let mutable two = 2
+@@ -11,8 +11,8 @@
+ let mutable m1 = -1
+ printfn "mindiv2 %d %d" (mn / 2) (mn % 3)
+ let r = try string (mn / m1) with _ -> "throws"
+-printfn "min/-1 %s" r // rbt-known-diff
++printfn "min/-1 %s" r
+ let r2 = try string (mn % m1) with _ -> "throws"
+-printfn "min%%-1 %s" r2 // rbt-known-diff
++printfn "min%%-1 %s" r2
+ // x / 0 is not here: it is #DE (no handler under fsc), and try/with around
+ // it does not compile in fsc today

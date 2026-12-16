@@ -1,0 +1,533 @@
+--- a/os/jfs.fs
++++ b/os/jfs.fs
+@@ -63,6 +63,12 @@
+ let mutable jfsCopied = 0   // bytes JFS copied on the read path (partial sectors only)
+ 
+ // partRing delivers (partition index + 1) once the block driver is up; 0 = none
++// Hand a buf to the registered reader of a ring (track M capabilities):
++// 1 = granted; 0 = no reader (left to the audit's implicit path).
++let jfsGiveReader (ring: int) (h: int) : int =
++    let s = ringReaderSerial ring
++    if s >= 0 then bufGiveTo h s else 0
++
+ let jfsProc (tag: string) (partRing: int) (jfsMem: int) =
+     putS "[JFS] enter\n"
+ 
+@@ -1441,6 +1447,9 @@
+         let n = if h = 0 then -1 else jfsRead ino offset h len
+         if n < 0 && h <> 0 then bufRelease h
+         if n >= 0 then bufSetLen h n
++        if n >= 0 then
++            let _ = jfsGiveReader fsRespRing h
++            ()
+         let resp = msgAlloc 12
+         if resp > 0 then
+             msgWriteI32 resp 0 (if n >= 0 then 1 else 0)
+@@ -1448,7 +1457,28 @@
+             msgWriteI32 resp 8 (if n >= 0 then h else 0)
+         resp
+ 
+-    // Signal VFS that we're ready
++    // FS_WRITE handle mode: write len bytes from a buf the VFS gave us
++    // (taken here, released when done); chunk by chunk for scatter bufs.
++    let jfsWriteBuf (ino: int) (offset: int) (h: int) (len: int) : int =
++        let _ = bufTake h
++        let mutable off = 0
++        let mutable ok = 1
++        while ok = 1 && off < len do
++            let sp = bufSpan h off
++            let k = if sp < len - off then sp else len - off
++            let a = if k > 0 then bufAt h off k else 0
++            if a = 0 then ok <- 0
++            else
++                let w = jfsWrite ino (offset + off) a k
++                if w <> k then ok <- 0
++                if w > 0 then off <- off + w
++        bufRelease h
++        if ok = 1 then off else (if off > 0 then off else -1)
++
++    // Signal VFS that we're ready (we read the request ring: bufs the VFS
++    // passes in FS_WRITE handle mode are granted to us)
++    ringSetReader fsReqRing
++    bufCapStrict ()
+     let _ = ringTryWriteWake fsRespRing 1
+     ()
+ 
+@@ -1483,9 +1513,10 @@
+                 // FS_WRITE: [op][ino][offset][len][data...]
+                 let ino = msgReadI32 reqMsg 4
+                 let offset = msgReadI32 reqMsg 8
+-                let len = msgReadI32 reqMsg 12
++                let len0 = msgReadI32 reqMsg 12
++                let len = len0 &&& 0x3FFFFFFF
+                 let dataAddr = msgPayload reqMsg + 16
+-                let written = jfsWrite ino offset dataAddr len
++                let written = if ((len0 >>> 30) &&& 1) = 1 then jfsWriteBuf ino offset (msgReadI32 reqMsg 16) len else jfsWrite ino offset dataAddr len
+                 let resp = msgAlloc 8
+                 if resp > 0 then
+                     msgWriteI32 resp 0 (if written >= 0 then 1 else 0)
+--- a/os/kernel.fs
++++ b/os/kernel.fs
+@@ -642,6 +642,10 @@
+                         putS "FAIL"
+                     nl ()
+                     msgRelease r5
++
++        // 5b. Own ring pair (VFS_CONNECT) + handle-mode write/read (track M)
++        if helloIno > 0 then
++            vfsTestHandles vfsReqRing vfsRespRing helloIno
+ 
+         if dataIno > 0 && helloIno > 0 then
+             // 6. SET_PERM p:app=READ on /data (VFS_SET_PERM=11)
+--- a/os/vfs.fs
++++ b/os/vfs.fs
+@@ -26,6 +26,14 @@
+ //   page 4: path parse buffer
+ //   page 5: data buffer
+ let mutable vfsCopied = 0   // bytes copied on the legacy VFS_READ path
++
++// Event over the request rings of all VFS clients; the chosen one's slot
++// goes to cur.[0].
++let rec vfsClientEvent (reqs: int[]) (cur: int[]) (n: int) : Event =
++    vfsClientEv reqs cur 0 n
++and vfsClientEv (reqs: int[]) (cur: int[]) (i: int) (n: int) : Event =
++    let e = Wrap (Recv reqs.[i], fun m -> cur.[0] <- i; m)
++    if i >= n - 1 then e else Choose (e, vfsClientEv reqs cur (i + 1) n)
+ 
+ let vfsProc (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (vfsRespRing: int) (vfsMem: int) =
+     putS "[VFS] enter\n"
+@@ -46,6 +54,16 @@
+     // Page 5: data buffer
+     let dataBuf        = vfsMem + 5 * 4096
+ 
++    // Client ring pairs (VFS_CONNECT): slot 0 = the boot pair; the request
++    // being served came from slot vfsCur.[0]; replies go to its resp ring.
++    let vfsCliReq = Array.zeroCreate 9
++    let vfsCliResp = Array.zeroCreate 9
++    let vfsCur = Array.zeroCreate 1
++    vfsCliReq.[0] <- vfsReqRing
++    vfsCliResp.[0] <- vfsRespRing
++    let mutable vfsCliCount = 1
++    let vfsRespOf () = vfsCliResp.[vfsCur.[0]]
++
+     let mutable capCount = 0
+     let mutable mountCount = 0
+     let mutable capLabelBufOff = 0
+@@ -93,6 +111,9 @@
+         let n = msgReadI32 resp 4
+         let h = msgReadI32 resp 8
+         msgRelease resp
++        if h <> 0 then
++            let _ = bufTake h
++            ()
+         if status <> 1 then
+             if h <> 0 then bufRelease h
+             0
+@@ -110,6 +131,7 @@
+         else
+             let n = fsReadLen
+             if hm = 1 then
++                let _ = jfsGiveReader (vfsRespOf ()) h
+                 let r = msgAlloc 12
+                 if r > 0 then
+                     msgWriteI32 r 0 1
+@@ -140,6 +162,29 @@
+         while i < len do
+             ptrWrite8 (rp + i) (ptrRead8 (dataAddr + i))
+             i <- i + 1
++        let _ = ringTryWriteWake fsReqRing req
++        let resp = sync (Recv fsRespRing) 0
++        if resp <= 0 then -1
++        else
++        let status = msgReadI32 resp 0
++        let written = if status = 1 then msgReadI32 resp 4 else -1
++        msgRelease resp
++        written
++
++    // FS_WRITE handle mode: [3][ino][offset][len|1<<30][bufHandle]; the buf
++    // is given to the FS proc (reader of fsReqRing), which releases it.
++    let fsWriteH (ino: int) (offset: int) (h: int) (len: int) =
++        let req = msgAlloc 20
++        if req = 0 then
++            bufRelease h
++            -1
++        else
++        msgWriteI32 req 0 3
++        msgWriteI32 req 4 ino
++        msgWriteI32 req 8 offset
++        msgWriteI32 req 12 (len ||| (1 <<< 30))
++        msgWriteI32 req 16 h
++        let _ = jfsGiveReader fsReqRing h
+         let _ = ringTryWriteWake fsReqRing req
+         let resp = sync (Recv fsRespRing) 0
+         if resp <= 0 then -1
+@@ -427,19 +472,41 @@
+     // --- VFS dispatch loop ---
+     // Client request: [op:4][mountId:4][...params...]
+     // Response: [status:4][...data...]
++    bufCapStrict ()               // converted (track M): violations are denied
++    ringSetReader fsRespRing      // bufs the FS proc returns are ours
++    ringSetReader vfsReqRing      // clients give write bufs to the VFS
+     putS "[VFS] dispatch loop\n"
+     let mutable vfsRunning = 1
+     while vfsRunning = 1 do
+-        let reqMsg = sync (Recv vfsReqRing) 0
++        let reqMsg = sync (vfsClientEvent vfsCliReq vfsCur vfsCliCount) 0
+         if reqMsg > 0 then
+             let op = msgReadI32 reqMsg 0
+             let mountId = msgReadI32 reqMsg 4
++            if op = 14 then
++                // VFS_CONNECT: [op] -> [1][reqRing][respRing] (a fresh pair for
++                // the caller; it registers as reader of respRing), [0] if full
++                let resp = msgAlloc 24
++                if resp > 0 then
++                    let nq = if vfsCliCount < 9 then ringCreate 16 else 0
++                    let ns = if nq <> 0 then ringCreate 16 else 0
++                    if nq <> 0 && ns <> 0 then
++                        vfsCliReq.[vfsCliCount] <- nq
++                        vfsCliResp.[vfsCliCount] <- ns
++                        vfsCliCount <- vfsCliCount + 1
++                        msgWriteI32 resp 0 1
++                        ptrWrite64 (msgPayload resp + 8) nq
++                        ptrWrite64 (msgPayload resp + 16) ns
++                    else
++                        msgWriteI32 resp 0 0
++                    let _ = ringTryWriteWake (vfsRespOf ()) resp
++                    ()
++                msgRelease reqMsg
+             // Validate mount
+-            if mountId < 0 || mountId >= mountCount then
++            elif mountId < 0 || mountId >= mountCount then
+                 let resp = msgAlloc 4
+                 if resp > 0 then
+                     msgWriteI32 resp 0 0
+-                    let _ = ringTryWriteWake vfsRespRing resp
++                    let _ = ringTryWriteWake (vfsRespOf ()) resp
+                     ()
+                 msgRelease reqMsg
+             else
+@@ -463,7 +530,7 @@
+                     else
+                         msgWriteI32 resp 0 0
+                         msgWriteI32 resp 4 0
+-                    let _ = ringTryWriteWake vfsRespRing resp
++                    let _ = ringTryWriteWake (vfsRespOf ()) resp
+                     ()
+                 msgRelease reqMsg
+ 
+@@ -475,13 +542,13 @@
+                 let ok = checkPerm capIdx ino PERM_READ
+                 let resp = if ok = 1 then vfsReadResp ino offset len else 0
+                 if ok = 1 && resp > 0 then
+-                    let _ = ringTryWriteWake vfsRespRing resp
++                    let _ = ringTryWriteWake (vfsRespOf ()) resp
+                     ()
+                 else
+                     let resp = msgAlloc 4
+                     if resp > 0 then
+                         msgWriteI32 resp 0 0
+-                        let _ = ringTryWriteWake vfsRespRing resp
++                        let _ = ringTryWriteWake (vfsRespOf ()) resp
+                         ()
+                 msgRelease reqMsg
+ 
+@@ -489,22 +556,29 @@
+                 // VFS_WRITE: [op][mountId][ino][offset][len][data...]
+                 let ino = msgReadI32 reqMsg 8
+                 let offset = msgReadI32 reqMsg 12
+-                let len = msgReadI32 reqMsg 16
++                let len0 = msgReadI32 reqMsg 16
++                let len = len0 &&& 0x3FFFFFFF
++                let hmode = (len0 >>> 30) &&& 1
++                let wh = if hmode = 1 then msgReadI32 reqMsg 20 else 0
++                if hmode = 1 then
++                    let _ = bufTake wh
++                    ()
+                 let dataAddr = msgPayload reqMsg + 20
+                 let ok = checkPerm capIdx ino PERM_WRITE
++                if ok = 0 && hmode = 1 then bufRelease wh
+                 if ok = 1 then
+-                    let written = fsWrite ino offset dataAddr len
++                    let written = if hmode = 1 then fsWriteH ino offset wh len else fsWrite ino offset dataAddr len
+                     let resp = msgAlloc 8
+                     if resp > 0 then
+                         msgWriteI32 resp 0 (if written >= 0 then 1 else 0)
+                         msgWriteI32 resp 4 (if written >= 0 then written else 0)
+-                        let _ = ringTryWriteWake vfsRespRing resp
++                        let _ = ringTryWriteWake (vfsRespOf ()) resp
+                         ()
+                 else
+                     let resp = msgAlloc 4
+                     if resp > 0 then
+                         msgWriteI32 resp 0 0
+-                        let _ = ringTryWriteWake vfsRespRing resp
++                        let _ = ringTryWriteWake (vfsRespOf ()) resp
+                         ()
+                 msgRelease reqMsg
+ 
+@@ -523,13 +597,13 @@
+                     if resp > 0 then
+                         msgWriteI32 resp 0 (if ino >= 0 then 1 else 0)
+                         msgWriteI32 resp 4 (if ino >= 0 then ino else 0)
+-                        let _ = ringTryWriteWake vfsRespRing resp
++                        let _ = ringTryWriteWake (vfsRespOf ()) resp
+                         ()
+                 else
+                     let resp = msgAlloc 4
+                     if resp > 0 then
+                         msgWriteI32 resp 0 0
+-                        let _ = ringTryWriteWake vfsRespRing resp
++                        let _ = ringTryWriteWake (vfsRespOf ()) resp
+                         ()
+                 msgRelease reqMsg
+ 
+@@ -544,13 +618,13 @@
+                     let resp = msgAlloc 4
+                     if resp > 0 then
+                         msgWriteI32 resp 0 res
+-                        let _ = ringTryWriteWake vfsRespRing resp
++                        let _ = ringTryWriteWake (vfsRespOf ()) resp
+                         ()
+                 else
+                     let resp = msgAlloc 4
+                     if resp > 0 then
+                         msgWriteI32 resp 0 0
+-                        let _ = ringTryWriteWake vfsRespRing resp
++                        let _ = ringTryWriteWake (vfsRespOf ()) resp
+                         ()
+                 msgRelease reqMsg
+ 
+@@ -562,13 +636,13 @@
+                     let resp = fsList dirIno
+                     if resp > 0 then
+                         // Forward backend response directly
+-                        let _ = ringTryWriteWake vfsRespRing resp
++                        let _ = ringTryWriteWake (vfsRespOf ()) resp
+                         ()
+                 else
+                     let resp = msgAlloc 4
+                     if resp > 0 then
+                         msgWriteI32 resp 0 0
+-                        let _ = ringTryWriteWake vfsRespRing resp
++                        let _ = ringTryWriteWake (vfsRespOf ()) resp
+                         ()
+                 msgRelease reqMsg
+ 
+@@ -579,13 +653,13 @@
+                 if ok = 1 then
+                     let resp = fsStat ino
+                     if resp > 0 then
+-                        let _ = ringTryWriteWake vfsRespRing resp
++                        let _ = ringTryWriteWake (vfsRespOf ()) resp
+                         ()
+                 else
+                     let resp = msgAlloc 4
+                     if resp > 0 then
+                         msgWriteI32 resp 0 0
+-                        let _ = ringTryWriteWake vfsRespRing resp
++                        let _ = ringTryWriteWake (vfsRespOf ()) resp
+                         ()
+                 msgRelease reqMsg
+ 
+@@ -608,13 +682,13 @@
+                     let resp = msgAlloc 4
+                     if resp > 0 then
+                         msgWriteI32 resp 0 1
+-                        let _ = ringTryWriteWake vfsRespRing resp
++                        let _ = ringTryWriteWake (vfsRespOf ()) resp
+                         ()
+                 else
+                     let resp = msgAlloc 4
+                     if resp > 0 then
+                         msgWriteI32 resp 0 0
+-                        let _ = ringTryWriteWake vfsRespRing resp
++                        let _ = ringTryWriteWake (vfsRespOf ()) resp
+                         ()
+                 msgRelease reqMsg
+ 
+@@ -650,13 +724,13 @@
+                     let resp = msgAlloc 4
+                     if resp > 0 then
+                         msgWriteI32 resp 0 1
+-                        let _ = ringTryWriteWake vfsRespRing resp
++                        let _ = ringTryWriteWake (vfsRespOf ()) resp
+                         ()
+                 else
+                     let resp = msgAlloc 4
+                     if resp > 0 then
+                         msgWriteI32 resp 0 0
+-                        let _ = ringTryWriteWake vfsRespRing resp
++                        let _ = ringTryWriteWake (vfsRespOf ()) resp
+                         ()
+                 msgRelease reqMsg
+ 
+@@ -711,19 +785,19 @@
+                         if resp > 0 then
+                             msgWriteI32 resp 0 1
+                             msgWriteI32 resp 4 ci
+-                            let _ = ringTryWriteWake vfsRespRing resp
++                            let _ = ringTryWriteWake (vfsRespOf ()) resp
+                             ()
+                     else
+                         let resp = msgAlloc 4
+                         if resp > 0 then
+                             msgWriteI32 resp 0 0
+-                            let _ = ringTryWriteWake vfsRespRing resp
++                            let _ = ringTryWriteWake (vfsRespOf ()) resp
+                             ()
+                 else
+                     let resp = msgAlloc 4
+                     if resp > 0 then
+                         msgWriteI32 resp 0 0
+-                        let _ = ringTryWriteWake vfsRespRing resp
++                        let _ = ringTryWriteWake (vfsRespOf ()) resp
+                         ()
+                 msgRelease reqMsg
+ 
+@@ -739,13 +813,13 @@
+                     if resp > 0 then
+                         msgWriteI32 resp 0 1
+                         msgWriteI32 resp 4 mi
+-                        let _ = ringTryWriteWake vfsRespRing resp
++                        let _ = ringTryWriteWake (vfsRespOf ()) resp
+                         ()
+                 else
+                     let resp = msgAlloc 4
+                     if resp > 0 then
+                         msgWriteI32 resp 0 0
+-                        let _ = ringTryWriteWake vfsRespRing resp
++                        let _ = ringTryWriteWake (vfsRespOf ()) resp
+                         ()
+                 msgRelease reqMsg
+ 
+@@ -753,7 +827,109 @@
+                 let resp = msgAlloc 4
+                 if resp > 0 then
+                     msgWriteI32 resp 0 0
+-                    let _ = ringTryWriteWake vfsRespRing resp
++                    let _ = ringTryWriteWake (vfsRespOf ()) resp
+                     ()
+                 msgRelease reqMsg
+         () // end while iteration
++
++// ---------------------------------------------------------------------------
++// Client-side test of the handle paths (track M): VFS_CONNECT gives this proc
++// its own ring pair; on it, a 1000-byte handle-mode VFS_WRITE at offset 14
++// (the buf is given to the VFS, which passes it on to the FS proc) and a
++// handle-mode VFS_READ of the same range (the reply buf is given to us).
++// Prints "[VFS-T] connect=1 hwrite=1000 hread=1000 match=1".
++let mutable vfsTestPair = 0   // scratch page (int words only)
++
++let vfsTxn (req: int) (resp: int) (m: int) : int =
++    let _ = ringTryWriteWake req m
++    sync (Recv resp) 0
++
++let vfsTestConnect (req: int) (resp: int) : int =
++    let m = msgAlloc 8
++    if m = 0 then 0
++    else
++        msgWriteI32 m 0 14
++        msgWriteI32 m 4 0
++        let r = vfsTxn req resp m
++        if r <= 0 then 0
++        else
++            let ok = msgReadI32 r 0
++            let pair = if ok = 1 then msgPayload r + 8 else 0
++            if pair <> 0 then
++                ptrWrite64 (vfsTestPair) (ptrRead64 pair)
++                ptrWrite64 (vfsTestPair + 8) (ptrRead64 (pair + 8))
++            msgRelease r
++            ok
++
++let vfsTestHWrite (req: int) (resp: int) (ino: int) (n: int) : int =
++    let h = bufAlloc n
++    if h = 0 then -1
++    else
++        let mutable i = 0
++        while i < n do
++            bufWr8 h i (65 + (i % 26))
++            i <- i + 1
++        bufSetLen h n
++        let _ = bufGiveTo h (ringReaderSerial req)
++        let m = msgAlloc 24
++        if m = 0 then -1
++        else
++            msgWriteI32 m 0 3
++            msgWriteI32 m 4 0
++            msgWriteI32 m 8 ino
++            msgWriteI32 m 12 14
++            msgWriteI32 m 16 (n ||| (1 <<< 30))
++            msgWriteI32 m 20 h
++            let r = vfsTxn req resp m
++            if r <= 0 then -1
++            else
++                let w = if msgReadI32 r 0 = 1 then msgReadI32 r 4 else -1
++                msgRelease r
++                w
++
++let vfsTestHRead (req: int) (resp: int) (ino: int) (n: int) : int =
++    let m = msgAlloc 20
++    if m = 0 then -1
++    else
++        msgWriteI32 m 0 2
++        msgWriteI32 m 4 0
++        msgWriteI32 m 8 ino
++        msgWriteI32 m 12 14
++        msgWriteI32 m 16 (n ||| (1 <<< 30))
++        let r = vfsTxn req resp m
++        if r <= 0 then -1
++        else
++            let st = msgReadI32 r 0
++            let got = if st = 1 then msgReadI32 r 4 else -1
++            let h = if st = 1 then msgReadI32 r 8 else 0
++            msgRelease r
++            if h <> 0 then
++                let _ = bufTake h
++                let mutable bad = 0
++                let mutable i = 0
++                while i < got do
++                    if bufRd8 h i <> 65 + (i % 26) then bad <- bad + 1
++                    i <- i + 1
++                ptrWrite64 (vfsTestPair + 16) bad
++                bufRelease h
++            got
++
++let vfsTestHandles (req0: int) (resp0: int) (ino: int) =
++    vfsTestPair <- pageAlloc ()
++    let c = if vfsTestPair <> 0 then vfsTestConnect req0 resp0 else 0
++    let req = if c = 1 then ptrRead64 vfsTestPair else req0
++    let resp = if c = 1 then ptrRead64 (vfsTestPair + 8) else resp0
++    ringSetReader resp
++    let w = vfsTestHWrite req resp ino 1000
++    ptrWrite64 (vfsTestPair + 16) -1
++    let r = vfsTestHRead req resp ino 1000
++    let bad = ptrRead64 (vfsTestPair + 16)
++    putS "[VFS-T] connect="
++    putd c
++    putS " hwrite="
++    putd w
++    putS " hread="
++    putd r
++    putS " match="
++    putd (if r = 1000 && bad = 0 then 1 else 0)
++    nl ()
+--- a/scripts/blkfs_check.sh
++++ b/scripts/blkfs_check.sh
+@@ -57,6 +57,11 @@
+ w=$(g 'SCSI WORLD.TXT (');  grep -q 'hello from fat32 write' <<<"$w" || fail "SCSI WORLD.TXT readback: '$w'"
+ grep -aq '\[VFS-T\] done' "$L" || fail "no [VFS-T] done within ${TMO}s"
+ rd=$(g '\[VFS-T\] read='); grep -q 'hello from vfs' <<<"$rd" || fail "USB/JFS VFS readback: '$rd'"
++hm=""
++if grep -q 'vfsTestHandles' "$OSD/vfs.fs" 2>/dev/null; then
++    hm=$(g '\[VFS-T\] connect='); grep -q 'connect=1 hwrite=1000 hread=1000 match=1' <<<"$hm" || fail "VFS connect / handle-mode write+read: '$hm'"
++    grep -aq '\[BUFCAP\] STRICT' "$L" && fail "[BUFCAP] STRICT: $(grep -a '\[BUFCAP\] STRICT' "$L" | head -2)"
++fi
+ hw=$(mtype -i "$SD" ::WORLD.TXT 2>/dev/null)
+ [ "$hw" = "hello from fat32 write" ] || fail "host does not see WORLD.TXT on the SCSI image: '$hw'"
+ fsck.fat -n "$SD" > "$W/fsck.log" 2>&1 || { cat "$W/fsck.log" | head; fail "fsck.fat"; }
+@@ -64,4 +69,4 @@
+     grep -aq '\[SCSI-BLK\] bdev' "$L" || fail "SCSI driver did not register a bdev"
+     grep -aq '\[USB-BLK\] bdev' "$L" || fail "USB driver did not register a bdev"
+ fi
+-echo "BFC PASS smp=$SMP | $h | $w | $rd | host mtype WORLD.TXT ok | fsck ok"
++echo "BFC PASS smp=$SMP | $h | $w | $rd | ${hm:+$hm | }host mtype WORLD.TXT ok | fsck ok"

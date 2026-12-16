@@ -190,6 +190,12 @@ let ctxSelfAddr () : int = 0
 let cpuReadCS () : int = 0
 [<CompilerIntrinsic("cpu_xchg64")>]
 let cpuXchg64 (addr: int) (value: int) : int = 0
+/// lock cmpxchg [addr], desired if [addr] = expected; returns the old value
+[<CompilerIntrinsic("cpu_cmpxchg64")>]
+let cpuCmpxchg64 (addr: int) (expected: int) (desired: int) : int = 0
+/// RFLAGS (pushfq; pop)
+[<CompilerIntrinsic("cpu_read_flags")>]
+let cpuReadFlags () : int = 0
 [<CompilerIntrinsic("cpu_read_cr3")>]
 let cpuReadCr3 () : int = 0
 [<CompilerIntrinsic("cpu_write_cr3")>]
@@ -243,6 +249,10 @@ let cpuClgi () : unit = ()
 [<CompilerIntrinsic("cpu_stgi")>]
 let cpuStgi () : unit = ()
 
+/// Byte span of a [<Struct>] layout record (max field offset + width, no tail
+/// padding), a compile-time constant: overlaySizeOf<MyRegs> ()
+[<CompilerIntrinsic("overlay_size_of")>]
+let overlaySizeOf<'T> () : int = 0
 [<CompilerIntrinsic("struct_at")>]
 let structAt<'T> (addr: int) : 'T = Unchecked.defaultof<'T>
 
@@ -837,7 +847,7 @@ let private compileRuntime (checker: FSharpChecker) (gen: NameGen) : Fsc.Compile
 // User-visible prelude — prepended to user source for FCS type checking
 // ============================================================================
 
-let private userPrelude = """
+let private userPrelude64 = """
 type CompilerIntrinsicAttribute(name: string) =
     inherit System.Attribute()
 type BitsAttribute(n: int) =
@@ -1168,6 +1178,12 @@ let cpuUd2 () : unit = ()
 let cpuReadCS () : int = 0
 [<CompilerIntrinsic("cpu_xchg64")>]
 let cpuXchg64 (addr: int) (value: int) : int = 0
+/// lock cmpxchg [addr], desired if [addr] = expected; returns the old value
+[<CompilerIntrinsic("cpu_cmpxchg64")>]
+let cpuCmpxchg64 (addr: int) (expected: int) (desired: int) : int = 0
+/// RFLAGS (pushfq; pop)
+[<CompilerIntrinsic("cpu_read_flags")>]
+let cpuReadFlags () : int = 0
 [<CompilerIntrinsic("cpu_read_cr3")>]
 let cpuReadCr3 () : int = 0
 [<CompilerIntrinsic("cpu_write_cr3")>]
@@ -1224,6 +1240,10 @@ let cpuVmsave (vmcbAddr: int) : unit = ()
 let cpuClgi () : unit = ()
 [<CompilerIntrinsic("cpu_stgi")>]
 let cpuStgi () : unit = ()
+/// Byte span of a [<Struct>] layout record (max field offset + width, no tail
+/// padding), a compile-time constant: overlaySizeOf<MyRegs> ()
+[<CompilerIntrinsic("overlay_size_of")>]
+let overlaySizeOf<'T> () : int = 0
 [<CompilerIntrinsic("struct_at")>]
 let structAt<'T> (addr: int) : 'T = Unchecked.defaultof<'T>
 /// Type id carried in the header of every object of record type 'T
@@ -1343,17 +1363,34 @@ let cryptoEd25519Sign (sigOut: int) (sk: int) (msg: int) (len: int) (feat: int) 
 let cryptoEd25519Verify (sigIn: int) (pub: int) (msg: int) (len: int) (feat: int) : int = 0
 """
 
+/// fsc --int32 (FSC_INT32=1): standard F# int32 semantics. Uses the int32
+/// prelude (Int32Prelude.fs, the same signatures as os/rbt_prelude.fs) and
+/// defines ADDR64 for the checked sources.
+let private int32Mode () = Environment.GetEnvironmentVariable "FSC_INT32" = "1"
+let private userPreludeText () = if int32Mode () then Fsc.Int32Prelude.text else userPrelude64
+let private withInt32Opts (o: FSharp.Compiler.CodeAnalysis.FSharpProjectOptions) =
+    if int32Mode () then { o with OtherOptions = Array.append o.OtherOptions [| "--define:ADDR64" |] }
+    else o
+
+
 // ============================================================================
 // Multi-file project support
 // ============================================================================
 
 /// Check multiple .fs files as a project using FCS.
-/// Writes userPrelude as a temp _prelude.fs, gets base options from a dummy script,
+/// Writes (userPreludeText ()) as a temp _prelude.fs, gets base options from a dummy script,
 /// then overrides SourceFiles with the prelude + real .fs files.
+/// FSC_INT32_REPORT=<path> (or --int32-report <path>): write the int32
+/// porting worklist for the checked files; compilation is unchanged.
+let private int32Report (results: FSharp.Compiler.CodeAnalysis.FSharpCheckProjectResults) =
+    match Environment.GetEnvironmentVariable "FSC_INT32_REPORT" with
+    | null | "" -> ()
+    | path -> Fsc.Int32Report.run results.AssemblyContents.ImplementationFiles path |> ignore
+
 let private checkProject (checker: FSharpChecker) (sourceFiles: string list) =
-    // Write userPrelude to a temp file as first source
+    // Write (userPreludeText ()) to a temp file as first source
     let preludePath = Path.Combine(fscTmpDir(), "_prelude.fs")
-    File.WriteAllText(preludePath, "[<AutoOpen>]\nmodule Prelude\n" + userPrelude)
+    File.WriteAllText(preludePath, "[<AutoOpen>]\nmodule Prelude\n" + (userPreludeText ()))
 
     // Get base options from a dummy script (for FSharp.Core refs etc.)
     let dummyOpts, _ =
@@ -1373,7 +1410,7 @@ let private checkProject (checker: FSharpChecker) (sourceFiles: string list) =
             else { projOptions with OtherOptions = Array.append projOptions.OtherOptions [| "-r:" + fscorePath |] }
         | None -> projOptions
 
-    let results = checker.ParseAndCheckProject(projOptions) |> Async.RunSynchronously
+    let results = checker.ParseAndCheckProject(withInt32Opts projOptions) |> Async.RunSynchronously
     let hasErrors = results.Diagnostics |> Array.exists (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
     if hasErrors then
         for d in results.Diagnostics do
@@ -1480,10 +1517,10 @@ let private emitBin (argv: string[]) =
             checkProject checker sourceFiles
         else
             let filePath = sourceFiles.Head
-            let source = userPrelude + readSource filePath
+            let source = (userPreludeText ()) + readSource filePath
             let tmpUserPath = Path.Combine(fscTmpDir(), Path.GetFileName(filePath))
             File.WriteAllText(tmpUserPath, source)
-            Fsc.NoAllocCheck.setSourceMap tmpUserPath filePath (userPrelude |> Seq.filter ((=) '\n') |> Seq.length)
+            Fsc.NoAllocCheck.setSourceMap tmpUserPath filePath ((userPreludeText ()) |> Seq.filter ((=) '\n') |> Seq.length)
             let projOptions, _ =
                 checker.GetProjectOptionsFromScript(
                     tmpUserPath, SourceText.ofString source,
@@ -1496,7 +1533,7 @@ let private emitBin (argv: string[]) =
                     if hasRef then projOptions
                     else { projOptions with OtherOptions = Array.append projOptions.OtherOptions [| "-r:" + fscorePath |] }
                 | None -> projOptions
-            let results = checker.ParseAndCheckProject(projOptions) |> Async.RunSynchronously
+            let results = checker.ParseAndCheckProject(withInt32Opts projOptions) |> Async.RunSynchronously
             let hasErrors = results.Diagnostics |> Array.exists (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
             if hasErrors then
                 for d in results.Diagnostics do
@@ -1512,6 +1549,7 @@ let private emitBin (argv: string[]) =
     match resultsOpt with
     | None -> 1
     | Some results ->
+    int32Report results
 
     let gen = NameGen()
     let runtimeFuncs = compileRuntime checker gen
@@ -1563,10 +1601,10 @@ let private emitUefi (argv: string[]) =
             checkProject checker sourceFiles
         else
             let filePath = sourceFiles.Head
-            let source = userPrelude + readSource filePath
+            let source = (userPreludeText ()) + readSource filePath
             let tmpUserPath = Path.Combine(fscTmpDir(), Path.GetFileName(filePath))
             File.WriteAllText(tmpUserPath, source)
-            Fsc.NoAllocCheck.setSourceMap tmpUserPath filePath (userPrelude |> Seq.filter ((=) '\n') |> Seq.length)
+            Fsc.NoAllocCheck.setSourceMap tmpUserPath filePath ((userPreludeText ()) |> Seq.filter ((=) '\n') |> Seq.length)
             let projOptions, _ =
                 checker.GetProjectOptionsFromScript(
                     tmpUserPath, SourceText.ofString source,
@@ -1579,7 +1617,7 @@ let private emitUefi (argv: string[]) =
                     if hasRef then projOptions
                     else { projOptions with OtherOptions = Array.append projOptions.OtherOptions [| "-r:" + fscorePath |] }
                 | None -> projOptions
-            let results = checker.ParseAndCheckProject(projOptions) |> Async.RunSynchronously
+            let results = checker.ParseAndCheckProject(withInt32Opts projOptions) |> Async.RunSynchronously
             let hasErrors = results.Diagnostics |> Array.exists (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
             if hasErrors then
                 for d in results.Diagnostics do
@@ -1595,6 +1633,7 @@ let private emitUefi (argv: string[]) =
     match resultsOpt with
     | None -> 1
     | Some results ->
+    int32Report results
 
     let gen = NameGen()
     let runtimeFuncs = compileRuntime checker gen
@@ -1740,10 +1779,10 @@ let private emitPE (argv: string[]) =
         else
             // Legacy single .fsx file mode
             let filePath = sourceFiles.Head
-            let source = userPrelude + readSource filePath
+            let source = (userPreludeText ()) + readSource filePath
             let tmpUserPath = Path.Combine(fscTmpDir(), Path.GetFileName(filePath))
             File.WriteAllText(tmpUserPath, source)
-            Fsc.NoAllocCheck.setSourceMap tmpUserPath filePath (userPrelude |> Seq.filter ((=) '\n') |> Seq.length)
+            Fsc.NoAllocCheck.setSourceMap tmpUserPath filePath ((userPreludeText ()) |> Seq.filter ((=) '\n') |> Seq.length)
             let projOptions, _ =
                 checker.GetProjectOptionsFromScript(
                     tmpUserPath, SourceText.ofString source,
@@ -1756,7 +1795,7 @@ let private emitPE (argv: string[]) =
                     if hasRef then projOptions
                     else { projOptions with OtherOptions = Array.append projOptions.OtherOptions [| "-r:" + fscorePath |] }
                 | None -> projOptions
-            let results = checker.ParseAndCheckProject(projOptions) |> Async.RunSynchronously
+            let results = checker.ParseAndCheckProject(withInt32Opts projOptions) |> Async.RunSynchronously
             let hasErrors = results.Diagnostics |> Array.exists (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
             if hasErrors then
                 for d in results.Diagnostics do
@@ -1772,6 +1811,7 @@ let private emitPE (argv: string[]) =
     match resultsOpt with
     | None -> 1
     | Some results ->
+    int32Report results
 
     let gen = NameGen()
     let runtimeFuncs = compileRuntime checker gen
@@ -1876,10 +1916,10 @@ let private emitWin32 (argv: string[]) =
             checkProject checker sourceFiles
         else
             let filePath = sourceFiles.Head
-            let source = userPrelude + readSource filePath
+            let source = (userPreludeText ()) + readSource filePath
             let tmpUserPath = Path.Combine(fscTmpDir(), Path.GetFileName(filePath))
             File.WriteAllText(tmpUserPath, source)
-            Fsc.NoAllocCheck.setSourceMap tmpUserPath filePath (userPrelude |> Seq.filter ((=) '\n') |> Seq.length)
+            Fsc.NoAllocCheck.setSourceMap tmpUserPath filePath ((userPreludeText ()) |> Seq.filter ((=) '\n') |> Seq.length)
             let projOptions, _ =
                 checker.GetProjectOptionsFromScript(
                     tmpUserPath, SourceText.ofString source,
@@ -1892,7 +1932,7 @@ let private emitWin32 (argv: string[]) =
                     if hasRef then projOptions
                     else { projOptions with OtherOptions = Array.append projOptions.OtherOptions [| "-r:" + fscorePath |] }
                 | None -> projOptions
-            let results = checker.ParseAndCheckProject(projOptions) |> Async.RunSynchronously
+            let results = checker.ParseAndCheckProject(withInt32Opts projOptions) |> Async.RunSynchronously
             let hasErrors = results.Diagnostics |> Array.exists (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
             if hasErrors then
                 for d in results.Diagnostics do
@@ -1907,6 +1947,7 @@ let private emitWin32 (argv: string[]) =
     match resultsOpt with
     | None -> 1
     | Some results ->
+    int32Report results
 
     // Switch the whole toolchain to 32-bit x86 codegen.
     Fsc.Asm.Encoding.arch64 <- false
@@ -2012,13 +2053,13 @@ let mainImpl (argv: string[]) =
         else
 
         let checker = FSharpChecker.Create(keepAssemblyContents=true)
-        let userPrelude = userPrelude
-        let source = userPrelude + readSource filePath
+        let userPrelude = userPreludeText ()
+        let source = (userPreludeText ()) + readSource filePath
 
         // Write modified source to temp file so FCS can read it
         let tmpUserPath = Path.Combine(fscTmpDir(), Path.GetFileName(filePath))
         File.WriteAllText(tmpUserPath, source)
-        Fsc.NoAllocCheck.setSourceMap tmpUserPath filePath (userPrelude |> Seq.filter ((=) '\n') |> Seq.length)
+        Fsc.NoAllocCheck.setSourceMap tmpUserPath filePath ((userPreludeText ()) |> Seq.filter ((=) '\n') |> Seq.length)
 
         // Get project options for the script file
         let projOptions, diagnostics =
@@ -2044,7 +2085,7 @@ let mainImpl (argv: string[]) =
             eprintfn "%s" (d.ToString())
 
         // Parse and check the project
-        let results = checker.ParseAndCheckProject(projOptions) |> Async.RunSynchronously
+        let results = checker.ParseAndCheckProject(withInt32Opts projOptions) |> Async.RunSynchronously
 
         // Report diagnostics
         let mutable hasErrors = false
@@ -2133,6 +2174,25 @@ let private compilerStackBytes = 512 * 1024 * 1024
 
 [<EntryPoint>]
 let main (argv: string[]) =
+    // --int32 (anywhere on the command line) = FSC_INT32=1
+    let argv =
+        if Array.contains "--int32" argv then
+            Environment.SetEnvironmentVariable("FSC_INT32", "1")
+            argv |> Array.filter ((<>) "--int32")
+        else argv
+    // --int32-report <out.tsv> (anywhere on the command line) = FSC_INT32_REPORT
+    let argv =
+        match Array.tryFindIndex ((=) "--int32-report") argv with
+        | Some i when i + 1 < argv.Length ->
+            Environment.SetEnvironmentVariable("FSC_INT32_REPORT", Path.GetFullPath argv.[i + 1])
+            Array.append argv.[.. i - 1] argv.[i + 2 ..]
+        | _ -> argv
+    let argv =
+        match Array.tryFindIndex ((=) "--int32-report-files") argv with
+        | Some i when i + 1 < argv.Length ->
+            Environment.SetEnvironmentVariable("FSC_INT32_REPORT_FILES", argv.[i + 1])
+            Array.append argv.[.. i - 1] argv.[i + 2 ..]
+        | _ -> argv
     if Environment.GetEnvironmentVariable("FSC_NO_BIG_STACK") = "1" then
         mainImpl argv
     else

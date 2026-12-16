@@ -1,0 +1,175 @@
+--- a/os/bdev.fs
++++ b/os/bdev.fs
+@@ -268,6 +268,12 @@
+ let PART_RAW_FAT = 6       // whole disk FAT32, no partition table
+ let PART_MBR_FAT = 7
+ let PART_OTHER = 8
++let PART_VM = 9            // GPT name "FSCVM-<name>": a VM disk we created (writable)
++
++// GPT partition names, ASCII, 64 bytes per partition (set at scan time)
++let mutable partNames = 0
++// Set by the storage manager once every device's partitions are registered
++let mutable partScanDone = 0
+ 
+ let partEnt (i: int) = partTab + i * partEntSize
+ let partDev (i: int) = ptrRead64 (partEnt i)
+@@ -314,6 +320,7 @@
+     elif k = PART_TEST_RAW then "FSCTEST-RAW"
+     elif k = PART_RAW_FAT then "raw-FAT32"
+     elif k = PART_MBR_FAT then "MBR-FAT32"
++    elif k = PART_VM then "FSCVM"
+     else "other"
+ 
+ // CRC32 (IEEE, reflected), table-driven (table page built on first use)
+@@ -360,6 +367,18 @@
+         if ptrRead16 (name16 + n * 2) <> 0 then ok <- 0
+     ok
+ 
++// GPT name starts with prefix s and has at least one more character
++let gptNamePrefix (name16: int) (s: string) =
++    let sp = objAddr s + 16
++    let n = ptrRead64 (objAddr s + 8)
++    let mutable ok = 1
++    let mutable i = 0
++    while i < n && ok = 1 do
++        if ptrRead16 (name16 + i * 2) <> ptrRead8 (sp + i) then ok <- 0
++        i <- i + 1
++    if ok = 1 && n < 36 && ptrRead16 (name16 + n * 2) = 0 then ok <- 0
++    ok
++
+ // GUID compare against (d1, d2, d3, last8) in on-disk mixed-endian layout
+ let gptGuidIs (g: int) (d1: int) (d23: int) (b8hi: int) (b8lo: int) =
+     if ptrRead32 g = d1 && ptrRead32 (g + 4) = d23 && ptrRead32 (g + 8) = b8hi && ptrRead32 (g + 12) = b8lo then 1 else 0
+@@ -379,12 +398,52 @@
+     if gptNameIs name "FSCTEST-FAT" = 1 then PART_TEST_FAT
+     elif gptNameIs name "FSCTEST-JFS" = 1 then PART_TEST_JFS
+     elif gptNameIs name "FSCTEST-RAW" = 1 then PART_TEST_RAW
++    elif gptNamePrefix name "FSCVM-" = 1 then PART_VM
+     elif gptIsEsp ent = 1 then PART_ESP
+     elif gptIsBasicData ent = 1 then PART_DATA
+     else PART_OTHER
+ 
+ let partIsTestKind (k: int) =
+     if k = PART_TEST_FAT || k = PART_TEST_JFS || k = PART_TEST_RAW then 1 else 0
++
++// Writes are allowed only to partitions we created: FSCTEST-* (tests) and
++// FSCVM-* (VM disks, created host-side on an image)
++let partWritableKind (k: int) =
++    if partIsTestKind k = 1 || k = PART_VM then 1 else 0
++
++// Record partition pi's GPT name (UTF-16LE, up to 36 chars) as ASCII
++let partSetName (pi: int) (name16: int) =
++    if partNames = 0 then
++        let p = pageAllocContiguous 1
++        if p <> 0 then
++            memzero p 4096
++            partNames <- p
++    if partNames <> 0 && pi >= 0 && pi < partMax then
++        let dst = partNames + pi * 64
++        let mutable i = 0
++        while i < 36 && ptrRead16 (name16 + i * 2) <> 0 do
++            let c = ptrRead16 (name16 + i * 2)
++            ptrWrite8 (dst + i) (if c < 128 then c else 63)
++            i <- i + 1
++        ptrWrite8 (dst + i) 0
++
++// Partition index whose GPT name equals s, or -1. Callers should wait for
++// partScanDone = 1 first.
++let partFindName (s: string) =
++    let sp = objAddr s + 16
++    let n = ptrRead64 (objAddr s + 8)
++    let mutable r = -1
++    let mutable i = 0
++    while i < partCount && r < 0 && partNames <> 0 do
++        let nm = partNames + i * 64
++        let mutable ok = if n < 64 && ptrRead8 (nm + n) = 0 then 1 else 0
++        let mutable j = 0
++        while j < n && ok = 1 do
++            if ptrRead8 (nm + j) <> ptrRead8 (sp + j) then ok <- 0
++            j <- j + 1
++        if ok = 1 then r <- i
++        i <- i + 1
++    r
+ 
+ let putGptName (name16: int) =
+     let mutable i = 0
+@@ -471,9 +530,10 @@
+                 let first = ptrRead64 (ent + 32)
+                 let last = ptrRead64 (ent + 40)
+                 let kind = gptClassify ent
+-                let wr = partIsTestKind kind
++                let wr = partWritableKind kind
+                 let pi = partAdd d first (last - first + 1) kind wr i
+                 if pi >= 0 then
++                    partSetName pi (ent + 56)
+                     partReport pi (ent + 56)
+                     added <- added + 1
+         i <- i + 1
+--- a/os/storage.fs
++++ b/os/storage.fs
+@@ -900,8 +900,21 @@
+         e <- e + 1
+         pi <- partFind PART_ESP e
+ 
++// VM-disk lookup check: the test image carries FSCVM-selftest
++let storageVmCheck () =
++    if partFind PART_VM 0 >= 0 then
++        let pi = partFindName "FSCVM-selftest"
++        if pi >= 0 && partKind pi = PART_VM && partWritable pi = 1 then
++            putS "[STOR] vm-disk FSCVM-selftest found pi="
++            putd pi
++            nl ()
++        else putS "[STOR] vm-disk FSCVM-selftest lookup FAILED\n"
++
+ let storageMain () =
+     storageScanAll ()
++    cpuMfence ()
++    partScanDone <- 1
++    storageVmCheck ()
+     storageEspAll ()
+     storageRunTests ()
+     putS "[STOR] lost-interrupts="
+--- a/scripts/storage/mkimg.sh
++++ b/scripts/storage/mkimg.sh
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env bash
+ # mkimg.sh IMG SS KIND [EFI]
+-#  KIND full    : GPT: ESP (EFI if given) + FSCTEST-FAT (host files) + FSCTEST-RAW + "Linux data"
++#  KIND full    : GPT: ESP (EFI if given) + FSCTEST-FAT (host files) + FSCTEST-RAW + "Linux data" + FSCVM-selftest (VM disk)
+ #       jfs     : GPT: ESP + FSCTEST-JFS (blank) + "Linux data"
+ #       rawfat  : no partition table, whole-disk FAT32 labelled FSCTEST (host files)
+ #       foreign : GPT: ESP + "Basic data" FAT32 (host files, NOT test-marked) + "Linux data"
+@@ -34,11 +34,15 @@
+ case $KIND in
+ full)
+   python3 -I $T/gptmake.py $IMG $TOTAL $SS "EFI system:esp:1:$ESPM" "FSCTEST-FAT:data:$((ESPM+1)):$FATM" \
+-     "FSCTEST-RAW:linux:$((ESPM+FATM+1)):32" "Linux data:linux:$((ESPM+FATM+33)):16" > $W/layout
++     "FSCTEST-RAW:linux:$((ESPM+FATM+1)):32" "Linux data:linux:$((ESPM+FATM+33)):16" \
++     "FSCVM-selftest:linux:$((ESPM+FATM+49)):8" > $W/layout
+   mkfat $W/esp.img $ESPM EFI; espfill $W/esp.img; put $(off "EFI system") $W/esp.img
+   mkfat $W/fat.img $FATM FSCTEST; hostfiles $W/fat.img; put $(off FSCTEST-FAT) $W/fat.img
+   python3 -I -c "import sys,random; open(sys.argv[1],'wb').write(random.Random(7).randbytes(16<<20))" $W/linux.img
+   put $(off "Linux data") $W/linux.img
++  # a VM disk (writable for a VMM, never touched by the storage manager)
++  python3 -I -c "import sys,random; open(sys.argv[1],'wb').write(random.Random(9).randbytes(8<<20))" $W/vm.img
++  put $(off FSCVM-selftest) $W/vm.img
+   ;;
+ jfs)
+   python3 -I $T/gptmake.py $IMG $TOTAL $SS "EFI system:esp:1:$ESPM" "FSCTEST-JFS:linux:$((ESPM+1)):32" \
+--- a/scripts/storage/verify.py
++++ b/scripts/storage/verify.py
+@@ -67,6 +67,14 @@
+         if name.startswith('FSCTEST') or name == 'WHOLE': continue
+         f.seek(off); d = f.read(size)
+         ok(hashlib.sha256(d).hexdigest()[:16] == h, f'protected region "{name}" unchanged')
++# 5b. VM disks (FSCVM-*): registered writable for a VMM; the protected-region
++# check above proves the storage manager itself never wrote to them
++for name, off, size, h in meta:
++    if name.startswith('FSCVM-'):
++        ok(re.search(r'\[PART\] .* FSCVM .* rw name=' + re.escape(name), log) is not None,
++           f'VM disk "{name}" registered as FSCVM rw')
++        if '[STOR] vm-disk' in log:
++            ok(f'[STOR] vm-disk {name} found' in log, f'partFindName finds "{name}"')
+ # 6. OS verdict
+ if '[STOR] self-test' in log:
+     ok('[STOR] self-test PASS' in log, 'OS self-test verdict PASS')

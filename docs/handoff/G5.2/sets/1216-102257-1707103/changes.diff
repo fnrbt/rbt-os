@@ -1,0 +1,243 @@
+--- a/fakegpu/Core/Render.fs
++++ b/fakegpu/Core/Render.fs
+@@ -103,9 +103,12 @@
+       mutable Y: float32
+       mutable Z: float32
+       /// 1/w (perspective) of the clip-space position.
+-      mutable InvW: float32 }
+-
+-let private vtxOf (vue: uint32[]) = { Vue = vue; X = 0.0f; Y = 0.0f; Z = 0.0f; InvW = 1.0f }
++      mutable InvW: float32
++      /// Point sprite texture coordinate at this (point corner) vertex.
++      mutable S: float32
++      mutable T: float32 }
++
++let private vtxOf (vue: uint32[]) = { Vue = vue; X = 0.0f; Y = 0.0f; Z = 0.0f; InvW = 1.0f; S = 0.0f; T = 0.0f }
+ 
+ // ---------------------------------------------------------- draw context --
+ 
+@@ -431,6 +434,28 @@
+                     out.Add nv
+             cur <- List.ofSeq out
+     cur
++
++/// Clip a line segment (clip-space VUEs) against the planes; None if it is
++/// entirely outside.
++let private clipSeg (a: uint32[]) (b: uint32[]) (planes: (float32 * float32 * float32 * float32) list) =
++    let mutable t0, t1 = 0.0f, 1.0f
++    let mutable keep = true
++    for (pa, pb, pc, pe) in planes do
++        if keep then
++            let dist (v: uint32[]) = pa * fbits v.[4] + pb * fbits v.[5] + pc * fbits v.[6] + pe * fbits v.[7]
++            let da, db = dist a, dist b
++            if da < 0.0f && db < 0.0f then keep <- false
++            elif da < 0.0f then t0 <- max t0 (da / (da - db))
++            elif db < 0.0f then t1 <- min t1 (da / (da - db))
++    if not keep || t0 > t1 then None
++    else
++        let at (t: float32) =
++            if t = 0.0f then a elif t = 1.0f then b
++            else
++                let nv = Array.init a.Length (fun k -> ubits (fbits a.[k] + t * (fbits b.[k] - fbits a.[k])))
++                for k in 0 .. 3 do nv.[k] <- a.[k]
++                nv
++        Some (at t0, at t1)
+ 
+ // ---------------------------------------------------------- output merger --
+ 
+@@ -954,6 +979,13 @@
+       DsActive: bool
+       PsOn: bool
+       Clip: int * int * int * int
++      /// Viewport extents of the current primitive's viewport (SF_CLIP_VIEWPORT
++      /// X/Y Min/Max ViewPort, inclusive, screen space): with guardband
++      /// clipping the rasterizer discards pixels outside them.
++      mutable VpClip: int * int * int * int
++      /// Attributes replaced by the point sprite coordinate (3DSTATE_SBE dw2)
++      /// while a point is rasterized; 0 otherwise.
++      mutable Sprite: uint32
+       Origin: int * int
+       PixelOffset: float32
+       Stats: bool
+@@ -986,7 +1018,10 @@
+     let maxX = pts |> Array.map fst |> Array.max
+     let minY = pts |> Array.map snd |> Array.min
+     let maxY = pts |> Array.map snd |> Array.max
+-    let (cx0, cy0, cx1, cy1) = r.Clip
++    let (cx0, cy0, cx1, cy1) =
++        let (a0, b0, a1, b1) = r.Clip
++        let (v0, w0, v1, w1) = r.VpClip
++        max a0 v0, max b0 w0, min a1 v1, min b1 w1
+     let off = int64 (r.PixelOffset * 256.0f)
+     let px0 = max cx0 (int ((minX - off) >>> 8) - 1)
+     let px1 = min cx1 (int ((maxX - off) >>> 8) + 1)
+@@ -1020,9 +1055,10 @@
+     let setupData = Array.zeroCreate<byte> (r.NumAttrs * 64)
+     for a in 0 .. r.NumAttrs - 1 do
+         let flat = bit r.Flat a
+-        let a0 = r.Attrs.[a] v0.Vue v0 front
+-        let a1 = r.Attrs.[a] v1.Vue v1 front
+-        let a2 = r.Attrs.[a] v2.Vue v2 front
++        let attr (v: Vtx) =
++            if (r.Sprite >>> a) &&& 1u <> 0u then [| ubits v.S; ubits v.T; 0u; ubits 1.0f |]
++            else r.Attrs.[a] v.Vue v front
++        let a0, a1, a2 = attr v0, attr v1, attr v2
+         for c in 0 .. 3 do
+             let o = a * 64 + c * 16
+             let put k (v: float32) = BitConverter.TryWriteBytes(Span<byte>(setupData, o + 4 * k, 4), v) |> ignore
+@@ -1316,7 +1352,7 @@
+           PosOffset = bits p6 4 3 <> 0u; SampleMask = bits e1 1 0 <> 0u
+           VectorMask = not (isNull ps) && bit ps.[3] 30
+           EarlyZ = early; LateZ = not early; DsActive = dsActive; PsOn = psOn
+-          Clip = (cx0, cy0, cx1, cy1); Origin = (ox, oy); PixelOffset = pixOff
++          Clip = (cx0, cy0, cx1, cy1); VpClip = (Int32.MinValue, Int32.MinValue, Int32.MaxValue, Int32.MaxValue); Sprite = 0u; Origin = (ox, oy); PixelOffset = pixOff
+           Stats = bit w1 31; Instrs = 0L }
+ 
+ /// Statistics register (64-bit) increment.
+@@ -1493,35 +1529,50 @@
+                     | 3 -> not front
+                     | _ -> false
+                 let ox, oy = rr.Origin
++                // viewport extents test (SF_CLIP_VIEWPORT dw12-15), for the
++                // provoking vertex's viewport; only with the viewport transform
++                // (blorp's RECTLISTs run with it disabled)
++                let setVp (pvVue: uint32[]) =
++                    rr.VpClip <-
++                        if not vpEnable then (Int32.MinValue, Int32.MinValue, Int32.MaxValue, Int32.MaxValue)
++                        else
++                            let i = if maxVp > 0 then min maxVp (int pvVue.[2]) else 0
++                            let va = d.Cs.DynamicStateBase + uint64 (pkt d "3DSTATE_VIEWPORT_STATE_POINTERS_SF_CLIP" 1 &&& ~~~0x3Fu) + 64UL * uint64 i
++                            let m k = fbits (d.Mem.Read32(d.Space, va + 4UL * uint64 k))
++                            let fl (f: float32) = int (Math.Floor(float f))
++                            fl (m 12) + ox, fl (m 14) + oy, fl (m 13) + ox, fl (m 15) + oy
+                 let shade (sv: Vtx[]) (front: bool) =
+                     let cover = sv |> Array.map (fun v -> v.X + float32 ox, v.Y + float32 oy)
+                     let setup = sv |> Array.map (fun v -> { v with X = v.X + float32 ox; Y = v.Y + float32 oy })
+                     rasterize rr setup cover front
+                 // rectangles: v0 lower right, v1 lower left, v2 upper left; v3 = v0 + v2 - v1
+                 for struct (a, b, cc) in rects do
++                    setVp vtx.[a].Vue
+                     let va, vb, vc = toScreen (vtxOf vtx.[a].Vue), toScreen (vtxOf vtx.[b].Vue), toScreen (vtxOf vtx.[cc].Vue)
+                     let setup = [| va; vb; vc |] |> Array.map (fun v -> { v with X = v.X + float32 ox; Y = v.Y + float32 oy })
+                     let x3, y3 = va.X + vc.X - vb.X, va.Y + vc.Y - vb.Y
+                     let cover = [| va.X, va.Y; vb.X, vb.Y; vc.X, vc.Y; x3, y3 |] |> Array.map (fun (x, y) -> x + float32 ox, y + float32 oy)
+                     rasterize rr setup cover true
++                // clip planes (guardband x/y, near/far z, w > 0) in clip space
++                let clipPlanes () =
++                    let gb = d.Cs.DynamicStateBase + uint64 (pkt d "3DSTATE_VIEWPORT_STATE_POINTERS_SF_CLIP" 1 &&& ~~~0x3Fu)
++                    let gm i = fbits (d.Mem.Read32(d.Space, gb + 4UL * uint64 i))
++                    let gxmin, gxmax, gymin, gymax = gm 8, gm 9, gm 10, gm 11
++                    let gxmin, gxmax = (if gxmin = 0.0f && gxmax = 0.0f then -1.0f, 1.0f else gxmin, gxmax)
++                    let gymin, gymax = (if gymin = 0.0f && gymax = 0.0f then -1.0f, 1.0f else gymin, gymax)
++                    [ yield (1.0f, 0.0f, 0.0f, -gxmin)
++                      yield (-1.0f, 0.0f, 0.0f, gxmax)
++                      yield (0.0f, 1.0f, 0.0f, -gymin)
++                      yield (0.0f, -1.0f, 0.0f, gymax)
++                      if zNearClip then yield (if apiD3D then (0.0f, 0.0f, 1.0f, 0.0f) else (0.0f, 0.0f, 1.0f, 1.0f))
++                      if zFarClip then yield (0.0f, 0.0f, -1.0f, 1.0f)
++                      yield (0.0f, 0.0f, 0.0f, 1.0f) ]
+                 for struct (a, b, cc, pv) in tris do
+                     let tri = [| vtx.[a]; vtx.[b]; vtx.[cc] |]
+                     let polys =
+                         if clipEnable && clipMode = 3 then []
+                         elif clipEnable && clipMode <> 4 then
+-                            let gb = d.Cs.DynamicStateBase + uint64 (pkt d "3DSTATE_VIEWPORT_STATE_POINTERS_SF_CLIP" 1 &&& ~~~0x3Fu)
+-                            let gm i = fbits (d.Mem.Read32(d.Space, gb + 4UL * uint64 i))
+-                            let gxmin, gxmax, gymin, gymax = gm 8, gm 9, gm 10, gm 11
+-                            let gxmin, gxmax = (if gxmin = 0.0f && gxmax = 0.0f then -1.0f, 1.0f else gxmin, gxmax)
+-                            let gymin, gymax = (if gymin = 0.0f && gymax = 0.0f then -1.0f, 1.0f else gymin, gymax)
+-                            let planes =
+-                                [ yield (1.0f, 0.0f, 0.0f, -gxmin)
+-                                  yield (-1.0f, 0.0f, 0.0f, gxmax)
+-                                  yield (0.0f, 1.0f, 0.0f, -gymin)
+-                                  yield (0.0f, -1.0f, 0.0f, gymax)
+-                                  if zNearClip then yield (if apiD3D then (0.0f, 0.0f, 1.0f, 0.0f) else (0.0f, 0.0f, 1.0f, 1.0f))
+-                                  if zFarClip then yield (0.0f, 0.0f, -1.0f, 1.0f)
+-                                  yield (0.0f, 0.0f, 0.0f, 1.0f) ]
++                            let planes = clipPlanes ()
+                             // trivially accept when inside everything
+                             let inside (v: uint32[]) =
+                                 planes |> List.forall (fun (pa, pb, pc, pe) -> pa * fbits v.[4] + pb * fbits v.[5] + pc * fbits v.[6] + pe * fbits v.[7] >= 0.0f)
+@@ -1532,6 +1583,7 @@
+                         else [ tri |> Array.map (fun v -> v.Vue) |> List.ofArray ]
+                     // provoking vertex's VUE is used for flat attributes on every clipped piece
+                     let pvVue = tri.[pv].Vue
++                    setVp pvVue
+                     for poly in polys do
+                         let sv = poly |> List.map (fun vue -> toScreen (vtxOf vue)) |> List.toArray
+                         if sv.Length >= 3 then
+@@ -1549,7 +1601,60 @@
+                                         let t0 = { t.[0] with Vue = Array.init t.[0].Vue.Length (fun i -> if bit rr.Flat ((i / 4) - (int (bits (pkt d "3DSTATE_SBE" 1) 10 5)) * 2) then pvVue.[i] else t.[0].Vue.[i]) }
+                                         ignore flatV
+                                         shade [| t0; t.[1]; t.[2] |] front
+-                if lines.Count > 0 || points.Count > 0 then unsupported "line / point rasterization"
++                // non-antialiased lines: GL-style parallelograms, the line
++                // widened by its width along the minor axis
++                // (3DSTATE_SF Line Width u11.7, 0 = thinnest line); attributes
++                // vary along the line only, flat ones come from the provoking vertex
++                if lines.Count > 0 || points.Count > 0 then
++                    if bit raster1 2 then gap d "antialiased_lines" ""
++                    if bit sf3 13 then gap d "smooth_points" ""
++                let lineW = max 1.0f (float32 (bits sf1 29 12) / 128.0f)
++                let clipOn = clipEnable && clipMode <> 4 && clipMode <> 3
++                for struct (a, b) in lines do
++                    let seg =
++                        if clipEnable && clipMode = 3 then None
++                        elif clipOn then clipSeg vtx.[a].Vue vtx.[b].Vue (clipPlanes ())
++                        else Some (vtx.[a].Vue, vtx.[b].Vue)
++                    match seg with
++                    | None -> ()
++                    | Some (ua, ub) ->
++                        let pvFirst = linePv = 0
++                        setVp (if pvFirst then vtx.[a].Vue else vtx.[b].Vue)
++                        let va, vb = toScreen (vtxOf ua), toScreen (vtxOf ub)
++                        let dx, dy = vb.X - va.X, vb.Y - va.Y
++                        let hx, hy = if abs dx >= abs dy then 0.0f, lineW / 2.0f else lineW / 2.0f, 0.0f
++                        let mv (v: Vtx) (sx: float32) = { v with X = v.X + sx * hx + float32 ox; Y = v.Y + sx * hy + float32 oy }
++                        let a0, a1, b0, b1 = mv va -1.0f, mv va 1.0f, mv vb -1.0f, mv vb 1.0f
++                        let setup = if pvFirst then [| a0; b0; a1 |] else [| b0; a0; b1 |]
++                        rasterize rr setup [| a0.X, a0.Y; b0.X, b0.Y; b1.X, b1.Y; a1.X, a1.Y |] true
++                // points: squares of the point width (3DSTATE_SF dw3: state or
++                // the VUE header's point width), sprite coordinates per SBE
++                let sbeP = d.St.Pkt "3DSTATE_SBE"
++                let spriteMask = if isNull sbeP || sbeP.Length < 3 then 0u else sbeP.[2]
++                let spriteLowerLeft = not (isNull sbeP) && bit sbeP.[1] 20
++                for p in points do
++                    let vue = vtx.[p].Vue
++                    let w = fbits vue.[7]
++                    let inside =
++                        if not clipOn then true
++                        else clipPlanes () |> List.forall (fun (pa, pb, pc, pe) ->
++                                pa * fbits vue.[4] + pb * fbits vue.[5] + pc * fbits vue.[6] + pe * w >= 0.0f)
++                    if inside && not (clipEnable && clipMode = 3) then
++                        setVp vue
++                        let v = toScreen (vtxOf vue)
++                        // the SF clamps the width to the U8.3 range [0.125, 255.875]
++                        let size = if bit sf3 11 then float32 (bits sf3 10 0) / 8.0f else fbits vue.[3]
++                        let size = if Single.IsNaN size then 0.125f else max 0.125f (min 255.875f size)
++                        let h = size / 2.0f
++                        let corner (sx: float32) (sy: float32) =
++                            let c = { v with X = v.X + sx * h + float32 ox; Y = v.Y + sy * h + float32 oy }
++                            c.S <- (sx + 1.0f) / 2.0f
++                            c.T <- if spriteLowerLeft then (1.0f - sy) / 2.0f else (sy + 1.0f) / 2.0f
++                            c
++                        let c0, c1, c2, c3 = corner -1.0f -1.0f, corner 1.0f -1.0f, corner 1.0f 1.0f, corner -1.0f 1.0f
++                        rr.Sprite <- spriteMask
++                        rasterize rr [| c0; c1; c3 |] [| c0.X, c0.Y; c1.X, c1.Y; c2.X, c2.Y; c3.X, c3.Y |] true
++                        rr.Sprite <- 0u
+                 totalInstrs <- totalInstrs + rr.Instrs
+                 rr.Instrs <- 0L
+     for kv in d.St.DrawGaps do
+--- a/fakegpu/RENDER_GAPS.md
++++ b/fakegpu/RENDER_GAPS.md
+@@ -28,7 +28,9 @@
+ | HS / TE / DS (tessellation) | Unsupported | `3DSTATE_HS` enable, `3DSTATE_TE` enable |
+ | GS | Unsupported | `3DSTATE_GS` enable |
+ | Stream output | Unsupported | `3DSTATE_STREAMOUT` SO enable; `SO_BUFFER*`, `SO_DECL_LIST` not parsed. Rendering Disable is honoured. |
+-| Lines, points | Unsupported | all line/point topologies; `AA_LINE_PARAMETERS`, `LINE_STIPPLE` unread |
++| Lines | implemented (non-AA) | GL-style parallelograms: the segment (clipped in clip space like triangles) widened by `3DSTATE_SF` Line Width along the minor axis (0 = one pixel). Attributes vary along the line; flat ones come from the provoking vertex. Gaps: Last Pixel Enable is not applied (the end pixel follows the top-left rule); antialiased lines (`3DSTATE_RASTER` AA enable) **lint** `antialiased_lines` and are drawn aliased; `AA_LINE_PARAMETERS` unread. |
++| Points | implemented (non-AA) | squares of the point width (`3DSTATE_SF` dw3: state, or the VUE header's point width, clamped to the U8.3 range [0.125, 255.875]), discarded when the centre is outside the clip volume (the square itself may cross the viewport edge; the viewport extents test cuts it). Point sprite coordinates replace the attributes enabled in `3DSTATE_SBE` dw2 (origin from dw1 bit 20). Smooth points **lint** `smooth_points`. |
++| Viewport extents | implemented | pixels outside `SF_CLIP_VIEWPORT` X/Y Min/Max ViewPort of the primitive's viewport are discarded when the viewport transform is on (guardband clipping lets primitives cross the viewport). |
+ | Patch lists, line/tri adjacency | Unsupported | topology error |
+ | MSAA (NumSamples > 1) | Unsupported | `3DSTATE_MULTISAMPLE` count > 1. `SAMPLE_PATTERN` unread. |
+ | `3DSTATE_SAMPLE_MASK` | **lint** `sample_mask` | treated as all-ones; a mask with bit 0 clear (single-sample `glSampleMaski`/coverage) is reported |

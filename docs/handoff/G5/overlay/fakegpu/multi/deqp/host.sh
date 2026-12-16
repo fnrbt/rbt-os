@@ -10,10 +10,13 @@
 #     keys    timeout=SECS (whole guest run, default 1800)  batch=N (cases per
 #             deqp process, default 100)  xfail=FILE|NAME (expected failures,
 #             default lists/xfail.txt)  verdict=0 (strict i915 verdict advisory)
+#             skip=FILE|NAME (cases not run, default lists/skip.txt: model gaps
+#             that hang the engine, which wedges i915 for the rest of the run)
 #             platform=adl-s|adl-p
 #             fraction=N[:K]  every Nth case of the list starting at K (default
 #             0), like deqp-runner --fraction: a deterministic slice of a full
 #             mustpass list
+#             qpa=1  save the deqp log with images as linux/deqp/deqp.qpa
 #   e.g. harness/multi/multi.sh --mode linux 'deqp:dEQP-GLES2.functional.color_clear.*'
 # deqp comes from DEQP_DIR (default .cache/deqp; build-deqp.sh makes it):
 #   DEQP_DIR/gles{2,3}/deqp-gles{2,3} + data, DEQP_DIR/dEQP-GLES{2,3}-cases.txt.
@@ -30,7 +33,7 @@ MESA_LIBDIR=${MESA_LIBDIR:-/usr/lib/x86_64-linux-gnu}
 DEQP_DIR=${DEQP_DIR:-$ROOT/.cache/deqp}
 
 IFS=',' read -r -a _kv <<<"$DEV_ARG"
-DEQP_LIST=${_kv[0]:-}; DEQP_TIMEOUT=1800; DEQP_BATCH=100; DEQP_VERDICT=1; DEQP_XFAIL=xfail; DEQP_FRACTION=1:0
+DEQP_LIST=${_kv[0]:-}; DEQP_TIMEOUT=1800; DEQP_BATCH=100; DEQP_VERDICT=1; DEQP_XFAIL=xfail; DEQP_FRACTION=1:0; DEQP_QPA=0; DEQP_SKIP=skip
 for _x in "${_kv[@]:1}"; do
     case $_x in
         platform=*) FGPU_PLATFORM=${_x#*=} ;;
@@ -38,6 +41,8 @@ for _x in "${_kv[@]:1}"; do
         batch=*) DEQP_BATCH=${_x#*=} ;;
         verdict=*) DEQP_VERDICT=${_x#*=} ;;
         xfail=*) DEQP_XFAIL=${_x#*=} ;;
+        skip=*) DEQP_SKIP=${_x#*=} ;;
+        qpa=*) DEQP_QPA=${_x#*=} ;;
         fraction=*) DEQP_FRACTION=${_x#*=}; [[ $DEQP_FRACTION == *:* ]] || DEQP_FRACTION+=":0" ;;
     esac
 done
@@ -80,30 +85,14 @@ dev_prepare() {
         sed 's/#.*//; s/[[:space:]]*$//; /^$/d' "$src" >"$DEV_DIR/globs"
     fi
     # expand the globs against deqp's own case lists (TEST: lines)
-    python3 - "$DEV_DIR/globs" "$DEQP_FRACTION" "$DEQP_DIR"/dEQP-GLES2-cases.txt "$DEQP_DIR"/dEQP-GLES3-cases.txt >"$DEV_DIR/cases" <<'EOF' || return 1
-import sys, fnmatch, re
-globs = [g.strip() for g in open(sys.argv[1]) if g.strip()]
-frac, start = (int(x) for x in sys.argv[2].split(':'))
-cases = []
-for f in sys.argv[3:]:
-    cases += [l.split(None, 1)[1].strip() for l in open(f) if l.startswith('TEST:')]
-known = set(cases)
-seen = []; have = set()
-for g in globs:
-    if not any(ch in g for ch in '*?['):
-        if g not in known: print("deqp: no case " + g, file=sys.stderr); sys.exit(1)
-        hit = [g]
-    else:
-        rx = re.compile(fnmatch.translate(g))
-        hit = [c for c in cases if rx.match(c)]
-        if not hit: print("deqp: no case matches " + g, file=sys.stderr); sys.exit(1)
-    for c in hit:
-        if c not in have: have.add(c); seen.append(c)
-for i, c in enumerate(seen):
-    if i % frac == start: print(c)
-EOF
-    echo "deqp: $(wc -l <"$DEV_DIR/cases") case(s)"
-    { echo "$DEQP_TIMEOUT"; echo "$DEQP_BATCH"; } >"$DEV_DIR/params"
+    local sk; sk=$(deqp_listfile "$DEQP_SKIP")
+    # skip.txt may only shrink (see expand.py): a skip beyond skip.cases is refused
+    python3 "$DEV_HOOK_DIR/expand.py" --ratchet "$DEV_HOOK_DIR/lists/skip.txt" "$DEV_HOOK_DIR/lists/skip.cases" \
+        "$DEQP_DIR"/dEQP-GLES2-cases.txt "$DEQP_DIR"/dEQP-GLES3-cases.txt || return 1
+    python3 "$DEV_HOOK_DIR/expand.py" "$DEV_DIR/globs" "$DEQP_FRACTION" "$sk" "$DEV_DIR/skipped" \
+        "$DEQP_DIR"/dEQP-GLES2-cases.txt "$DEQP_DIR"/dEQP-GLES3-cases.txt >"$DEV_DIR/cases" || return 1
+    echo "deqp: $(wc -l <"$DEV_DIR/cases") case(s), $(wc -l <"$DEV_DIR/skipped") skipped ($(basename "$sk"))"
+    { echo "$DEQP_TIMEOUT"; echo "$DEQP_BATCH"; echo "$DEQP_QPA"; } >"$DEV_DIR/params"
     dpkg-query -W -f='${Version}\n' libegl-mesa0 2>/dev/null >"$DEV_DIR/mesa_version" || true
     gcc -O2 -Wall -static -o "$DEV_DIR/drm_kms_probe" "$ROOT/scripts/drm_kms_probe.c" || return 1
 }
@@ -119,9 +108,8 @@ dev_files() {
     done
     deqp_libs | while read -r f; do echo "$f ${f#/}"; done
     echo "$MESA_LIBDIR/dri/libdril_dri.so ${MESA_LIBDIR#/}/dri/iris_dri.so"
-    # deqp dlopen()s the unversioned names
-    echo "$MESA_LIBDIR/libEGL.so.1 ${MESA_LIBDIR#/}/libEGL.so"
-    echo "$MESA_LIBDIR/libGLESv2.so.2 ${MESA_LIBDIR#/}/libGLESv2.so"
+    # deqp dlopen()s the unversioned libEGL.so / libGLESv2.so: guest.sh makes
+    # them symlinks (a copy would be a second libEGL instance, see there)
     echo "/usr/share/glvnd/egl_vendor.d/50_mesa.json usr/share/glvnd/egl_vendor.d/50_mesa.json"
     local ld; ld=$(ldd "$MESA_LIBDIR/libEGL.so.1" | awk '$1 ~ /ld-linux/ { print $1 }')
     [[ -n "$ld" ]] && echo "$ld lib64/$(basename "$ld")"
@@ -134,6 +122,10 @@ dev_linux_check() {
     local vbad=0
     fgpu_verdict >"$DEV_DIR/verdict.txt" 2>&1 || vbad=1
     sed -n 's/^\[deqp\] RESULT //p' "$DEV_GUEST_LOG" >"$DEV_DIR/results.txt" 2>/dev/null
+    if grep -q '^\[deqp\] dump-begin qpa' "$DEV_GUEST_LOG"; then
+        sed -n '/^\[deqp\] dump-begin qpa/,/^\[deqp\] dump-end qpa/s/^\[deqp-b64\] //p' "$DEV_GUEST_LOG" \
+            | base64 -d 2>/dev/null | gunzip -c >"$DEV_DIR/deqp.qpa" 2>/dev/null
+    fi
     grep -a '^\[deqp\] \(renderer\|batch\|done\)' "$DEV_GUEST_LOG" | tail -3
     local xf; xf=$(deqp_listfile "$DEQP_XFAIL")
     python3 - "$DEV_DIR/cases" "$DEV_DIR/results.txt" "$xf" "$DEV_DIR" <<'EOF'
@@ -165,7 +157,9 @@ if 'driver' in res: bad.insert(0, ('driver', res['driver'][0], res['driver'][1])
 for c, st, det in bad[:10]: print(f"  {st:12} {c} {det[:100]}")
 for c in missing[:3]: print(f"  Missing      {c}")
 if xpass: print(f"  {len(xpass)} xfail(s) now pass (stale entries), e.g. {xpass[0]}")
-print("deqp: " + ", ".join(f"{k} {v}" for k, v in sorted(cnt.items())) + f"; xfail {len(xfailed)}")
+sk = os.path.join(sys.argv[4], 'skipped')
+nskip = sum(1 for l in open(sk) if l.strip()) if os.path.exists(sk) else 0
+print("deqp: " + ", ".join(f"{k} {v}" for k, v in sorted(cnt.items())) + f"; xfail {len(xfailed)}; skipped {nskip}")
 sys.exit(1 if bad or missing else 0)
 EOF
     local bad=$?

@@ -1,0 +1,1025 @@
+--- a/os/gpu_bo.fs
++++ b/os/gpu_bo.fs
+@@ -65,15 +65,18 @@
+ let boOChunks = 76      // SYS BOs > 2 MiB: buf handle of the chunk handle list (int32 each)
+ let boChunkBytes = 2097152   // largest buf (M's pool: 512 pages)
+ 
+-let mutable boTable = 0
+-let mutable boLock = 0
++let mutable boTable = kptrNull
++let rpMax = 64
++let rpRow = 32
++let mutable rpTable = kptrNull
++let mutable boLock = 0          // lock word (raw address: spinLock)
+ let mutable boNextIdx = 1
+ let mutable boFreeIdx = 0      // free list head (idx; next in boOSize slot)
+ let mutable boLive = 0
+ let mutable boCreates = 0
+ let mutable boBad = 0
+ 
+-let boE (idx: int) = boTable + idx * boEntSize
++let boE (idx: int) : KPtr = kAdd boTable (idx * boEntSize)
+ 
+ // ============================================================================
+ // Devices and memory regions
+@@ -94,29 +97,57 @@
+ let GPU_DF_SYS_COHERENT = 1   // CPU-cached SYS memory is coherent for the device
+ let GPU_DF_LMEM = 2           // has a local memory region
+ let GPU_DF_LM_ADDR = 4        // device addresses of LMEM carry gpuAddrLm
+-let gpuAddrLm = 1 <<< 60      // "this device address is LMEM" (PTE LM bit)
++let gpuAddrLm = 1L <<< 60     // "this device address is LMEM" (PTE LM bit)
+ let LMEM_CHUNK = 65536        // allocation granule (DG2 needs 64K LMEM pages)
+ 
+ let gpuDevMax = 8
+-let gdKind : int[] = Array.zeroCreate 8
+-let gdFlags : int[] = Array.zeroCreate 8
+-let gdLmemSize : int[] = Array.zeroCreate 8
+-let gdLmemDpa : int[] = Array.zeroCreate 8
+-let gdBarPhys : int[] = Array.zeroCreate 8
+-let gdBarSize : int[] = Array.zeroCreate 8   // CPU-visible part of LMEM
+-let gdBarVa : int[] = Array.zeroCreate 8     // CPU address of the BAR mapping (WC)
+-let gdLmemMap : int[] = Array.zeroCreate 8   // chunk bitmap (buf address)
+-let gdLmemFree : int[] = Array.zeroCreate 8  // free bytes
+-let gdCopyKind : int[] = Array.zeroCreate 8  // which engine backend copies for it
+-let gdOwner : int[] = Array.zeroCreate 8     // pid of the engine owner proc (+1; 0 = none)
++// Device table: shared by every proc (clients check placement and LMEM, the
++// owner proc allocates), so it is raw memory in a buf, not F# arrays (RC.md
++// 9.3).  One 128-byte row per device:
++let GD_KIND = 0
++let GD_FLAGS = 4
++let GD_COPYKIND = 8         // which engine backend copies for it
++let GD_OWNER = 12           // pid of the engine owner proc + 1 (0 = none)
++let GD_LMSIZE = 16          // int64 LMEM bytes
++let GD_LMDPA = 24           // int64 device address of LMEM offset 0
++let GD_BARPHYS = 32         // PAddr of the CPU-visible LMEM window
++let GD_BARSIZE = 40         // int64 CPU-visible part of LMEM
++let GD_BARVA = 48           // KPtr of the BAR mapping (WC; null = none)
++let GD_LMMAP = 56           // KPtr of the LMEM chunk bitmap (in a buf)
++let GD_LMFREE = 64          // int64 free LMEM bytes
++let gdRow = 128
++let mutable gdTable = kptrNull
++let gdE (d: int) : KPtr = kAdd gdTable (d * gdRow)
++let gdKind (d: int) = kRd32 (gdE d) GD_KIND
++let gdFlags (d: int) = kRd32 (gdE d) GD_FLAGS
++let gdCopyKind (d: int) = kRd32 (gdE d) GD_COPYKIND
++let gdOwner (d: int) = kRd32 (gdE d) GD_OWNER
++let gdLmemSize (d: int) = kRd64 (gdE d) GD_LMSIZE
++let gdLmemDpa (d: int) = kRd64 (gdE d) GD_LMDPA
++let gdBarPhys (d: int) : PAddr = paddrOf (kRd64 (gdE d) GD_BARPHYS)
++let gdBarSize (d: int) = kRd64 (gdE d) GD_BARSIZE
++let gdBarVa (d: int) : KPtr = kRdPtr (gdE d) GD_BARVA
++let gdLmemMap (d: int) : KPtr = kRdPtr (gdE d) GD_LMMAP
++let gdLmemFree (d: int) = kRd64 (gdE d) GD_LMFREE
++let gdSetKind (d: int) (v: int) = kWr32 (gdE d) GD_KIND v
++let gdSetFlags (d: int) (v: int) = kWr32 (gdE d) GD_FLAGS v
++let gdSetCopyKind (d: int) (v: int) = kWr32 (gdE d) GD_COPYKIND v
++let gdSetOwner (d: int) (v: int) = kWr32 (gdE d) GD_OWNER v
++let gdSetLmemSize (d: int) (v: int64) = kWr64 (gdE d) GD_LMSIZE v
++let gdSetLmemDpa (d: int) (v: int64) = kWr64 (gdE d) GD_LMDPA v
++let gdSetBarPhys (d: int) (v: PAddr) = kWr64 (gdE d) GD_BARPHYS (int64 v)
++let gdSetBarSize (d: int) (v: int64) = kWr64 (gdE d) GD_BARSIZE v
++let gdSetBarVa (d: int) (v: KPtr) = kWrPtr (gdE d) GD_BARVA v
++let gdSetLmemMap (d: int) (v: KPtr) = kWrPtr (gdE d) GD_LMMAP v
++let gdSetLmemFree (d: int) (v: int64) = kWr64 (gdE d) GD_LMFREE v
+ 
+ // Message passing only: device operations run only inside the device's
+ // engine owner proc (its own `ops`); every other proc asks that proc by ring
+ // message (gt_proc.fs) and gets a reply / fence back.  gpuDevIsOwner guards
+ // every path that needs the device.
+-let gpuDevSetOwner (d: int) (pid: int) = gdOwner.[d] <- pid + 1
+-let gpuDevIsOwner (d: int) = if d > 0 && d < 8 && gdOwner.[d] = getMyPid () + 1 then 1 else 0
+ let mutable gpuDevN = 1                      // 0 = no device
++let gpuDevSetOwner (d: int) (pid: int) = gdSetOwner d (pid + 1)
++let gpuDevIsOwner (d: int) = if d > 0 && d < gpuDevN && (gdOwner d) = getMyPid () + 1 then 1 else 0
+ let mutable gpuEvictions = 0
+ let mutable gpuMigrations = 0
+ 
+@@ -131,40 +162,42 @@
+ let GPU_OP_POLL = 3
+ 
+ let gpuDevRegister (kind: int) (flags: int) : int =
+-    if gpuDevN >= gpuDevMax then 0
++    if gpuDevN >= gpuDevMax || gdTable = kptrNull then 0
+     else
+     let d = gpuDevN
+     gpuDevN <- gpuDevN + 1
+-    gdKind.[d] <- kind
+-    gdFlags.[d] <- flags
++    gdSetKind d (kind)
++    gdSetFlags d (flags)
+     d
+ 
+ let gpuDevOk (d: int) = if d > 0 && d < gpuDevN then 1 else 0
+-let gpuDevHasLmem (d: int) = if gpuDevOk d = 1 && (gdFlags.[d] &&& GPU_DF_LMEM) <> 0 && gdLmemMap.[d] <> 0 then 1 else 0
+-let gpuDevCoherent (d: int) = if gpuDevOk d = 1 && (gdFlags.[d] &&& GPU_DF_SYS_COHERENT) <> 0 then 1 else 0
++let gpuDevHasLmem (d: int) = if gpuDevOk d = 1 && ((gdFlags d) &&& GPU_DF_LMEM) <> 0 && (gdLmemMap d) <> kptrNull then 1 else 0
++let gpuDevCoherent (d: int) = if gpuDevOk d = 1 && ((gdFlags d) &&& GPU_DF_SYS_COHERENT) <> 0 then 1 else 0
+ 
+ // LMEM region: `bytes` at device address dpa; the first barSize bytes are
+ // CPU visible at barVa (0 = no CPU access).  The bitmap lives in a buf.
+-let gpuDevSetLmem (d: int) (dpa: int) (bytes: int) (barPhys: int) (barSize: int) (barVa: int) =
+-    let chunks = bytes / LMEM_CHUNK
++let gpuDevSetLmem (d: int) (dpa: int64) (bytes: int64) (barPhys: PAddr) (barSize: int64) (barVa: KPtr) =
++    let chunks = int (bytes / int64 LMEM_CHUNK)
+     let mb = (chunks + 7) / 8
+     let h = if chunks > 0 && mb <= 2097152 then bufAlloc mb else 0
+     if h <> 0 then
+-        memzero (bufAddr h) mb
+-        gdLmemMap.[d] <- bufAddr h
+-        gdLmemSize.[d] <- chunks * LMEM_CHUNK
+-        gdLmemFree.[d] <- chunks * LMEM_CHUNK
+-        gdLmemDpa.[d] <- dpa
+-        gdBarPhys.[d] <- barPhys
+-        gdBarSize.[d] <- if barSize > bytes then bytes else barSize
+-        gdBarVa.[d] <- barVa
+-        gdFlags.[d] <- gdFlags.[d] ||| GPU_DF_LMEM
+-
+-let lmBit (d: int) (c: int) = ((ptrRead8 (gdLmemMap.[d] + c / 8)) >>> (c &&& 7)) &&& 1
++        let m = bufAddrK (bufH h)
++        kZero m mb
++        gdSetLmemMap d (m)
++        gdSetLmemSize d (int64 chunks * int64 LMEM_CHUNK)
++        gdSetLmemFree d (int64 chunks * int64 LMEM_CHUNK)
++        gdSetLmemDpa d (dpa)
++        gdSetBarPhys d (barPhys)
++        gdSetBarSize d (if barSize > bytes then bytes else barSize)
++        gdSetBarVa d (barVa)
++        gdSetFlags d ((gdFlags d) ||| GPU_DF_LMEM)
++
++let lmBit (d: int) (c: int) = ((kRd8 (gdLmemMap d) (c / 8)) >>> (c &&& 7)) &&& 1
+ let lmSet (d: int) (c: int) (v: int) =
+-    let a = gdLmemMap.[d] + c / 8
++    let a = (gdLmemMap d)
+     let m = 1 <<< (c &&& 7)
+-    ptrWrite8 a (if v = 1 then (ptrRead8 a) ||| m else (ptrRead8 a) &&& (255 - m))
++    let b = kRd8 a (c / 8)
++    kWr8 a (c / 8) (if v = 1 then b ||| m else b &&& (255 - m))
+ 
+ // First fit of n free chunks in [lo, hi); returns the first chunk or -1.
+ let lmFind (d: int) (n: int) (lo: int) (hi: int) =
+@@ -180,12 +213,13 @@
+ // Allocate LMEM: CPU_ACCESS BOs from the CPU-visible window, the others from
+ // above it first (keep the small BAR for those that need it).  Returns the
+ // byte offset or -1.
+-let gpuLmemAlloc (d: int) (bytes: int) (cpu: int) =
+-    if gpuDevHasLmem d = 0 then -1
+-    else
+-    let n = (bytes + LMEM_CHUNK - 1) / LMEM_CHUNK
+-    let total = gdLmemSize.[d] / LMEM_CHUNK
+-    let vis = gdBarSize.[d] / LMEM_CHUNK
++// Chunk counts are int: 2^31 chunks of 64 KiB is far beyond any LMEM.
++let gpuLmemAlloc (d: int) (bytes: int64) (cpu: int) : int64 =
++    if gpuDevHasLmem d = 0 then -1L
++    else
++    let n = int ((bytes + int64 LMEM_CHUNK - 1L) / int64 LMEM_CHUNK)
++    let total = int ((gdLmemSize d) / int64 LMEM_CHUNK)
++    let vis = int ((gdBarSize d) / int64 LMEM_CHUNK)
+     spinLock boLock
+     let mutable c = -1
+     if cpu = 1 then c <- lmFind d n 0 vis
+@@ -197,45 +231,56 @@
+         while i < n do
+             lmSet d (c + i) 1
+             i <- i + 1
+-        gdLmemFree.[d] <- gdLmemFree.[d] - n * LMEM_CHUNK
++        gdSetLmemFree d ((gdLmemFree d) - int64 n * int64 LMEM_CHUNK)
+     spinUnlock boLock
+-    if c < 0 then -1 else c * LMEM_CHUNK
+-
+-let gpuLmemFree (d: int) (off: int) (bytes: int) =
+-    if gpuDevHasLmem d = 1 && off >= 0 then
+-        let n = (bytes + LMEM_CHUNK - 1) / LMEM_CHUNK
++    if c < 0 then -1L else int64 c * int64 LMEM_CHUNK
++
++let gpuLmemFree (d: int) (off: int64) (bytes: int64) =
++    if gpuDevHasLmem d = 1 && off >= 0L then
++        let n = int ((bytes + int64 LMEM_CHUNK - 1L) / int64 LMEM_CHUNK)
++        let c0 = int (off / int64 LMEM_CHUNK)
+         spinLock boLock
+         let mutable i = 0
+         while i < n do
+-            lmSet d (off / LMEM_CHUNK + i) 0
++            lmSet d (c0 + i) 0
+             i <- i + 1
+-        gdLmemFree.[d] <- gdLmemFree.[d] + n * LMEM_CHUNK
++        gdSetLmemFree d ((gdLmemFree d) + int64 n * int64 LMEM_CHUNK)
+         spinUnlock boLock
+ 
+ // Device address of LMEM offset `off`.
+-let gpuLmemAddr (d: int) (off: int) =
+-    (gdLmemDpa.[d] + off) ||| (if (gdFlags.[d] &&& GPU_DF_LM_ADDR) <> 0 then gpuAddrLm else 0)
++// A device's own bus address for its local memory (not a CPU address, so
++// not from dmaOfKva): the LMEM base the device reports plus the offset.
++let gpuDmaOfLmem (raw: int64) : DmaAddr = raw * 1L<dma>   // int32-port: -> addr.fs dmaOfDevice
++let gpuLmemAddrD (d: int) (off: int64) : DmaAddr =
++    gpuDmaOfLmem (((gdLmemDpa d) + off) ||| (if ((gdFlags d) &&& GPU_DF_LM_ADDR) <> 0 then gpuAddrLm else 0L))
+ 
+ let boInit () =
+-    if boTable = 0 then
++    if boTable = kptrNull then
+         let h = bufAlloc (boMax * boEntSize)
+         if h <> 0 then
+-            let a = bufAddr h
+-            memzero a (boMax * boEntSize)
+-            boLock <- a           // entry 0 is never a BO: its first qword is the lock
++            let a = bufAddrK (bufH h)
++            kZero a (boMax * boEntSize)
++            boLock <- kRaw a      // entry 0 is never a BO: its first qword is the lock
+             boTable <- a
++    if gdTable = kptrNull then
++        let h = bufAlloc (gpuDevMax * gdRow + rpMax * rpRow)
++        if h <> 0 then
++            let a = bufAddrK (bufH h)
++            kZero a (gpuDevMax * gdRow + rpMax * rpRow)
++            gdTable <- a
++            rpTable <- kAdd a (gpuDevMax * gdRow)
+ 
+ // Entry address of a live handle, or 0.
+-let boCheck (bo: int) : int =
+-    if boTable = 0 || bo <= 0 then 0
++let boCheck (bo: int) : KPtr =
++    if boTable = kptrNull || bo <= 0 then kptrNull
+     else
+     let idx = bo &&& 0xFFFF
+     let gen = (bo >>> 16) &&& 0x7FFF
+-    if idx <= 0 || idx >= boMax then 0
++    if idx <= 0 || idx >= boMax then kptrNull
+     else
+     let e = boE idx
+-    let g = ptrRead32 (e + boOGen)
+-    if (g &&& 0x10000) = 0 || (g &&& 0x7FFF) <> gen then 0 else e
++    let g = kRd32 e boOGen
++    if (g &&& 0x10000) = 0 || (g &&& 0x7FFF) <> gen then kptrNull else e
+ 
+ let boBadHandle () =
+     boBad <- boBad + 1
+@@ -244,7 +289,7 @@
+ let boTakeIdx () : int =
+     if boFreeIdx <> 0 then
+         let idx = boFreeIdx
+-        boFreeIdx <- ptrRead32 (boE idx + boOSize)
++        boFreeIdx <- kRd32 (boE idx) boOSize
+         idx
+     elif boNextIdx < boMax then
+         let idx = boNextIdx
+@@ -254,24 +299,24 @@
+ 
+ // Wrap a SYS buf (one reference transferred to the BO).
+ let boFromBuf (dev: int) (bufH: int) (place: int) : int =
+-    if boTable = 0 || bufValid bufH = 0 then 0
++    if boTable = kptrNull || bufValid bufH = 0 then 0
+     else
+     spinLock boLock
+     let idx = boTakeIdx ()
+     let mutable bo = 0
+     if idx <> 0 then
+         let e = boE idx
+-        let gen = ((ptrRead32 (e + boOGen) &&& 0x7FFF) + 1) &&& 0x7FFF
++        let gen = ((kRd32 e boOGen &&& 0x7FFF) + 1) &&& 0x7FFF
+         let gen1 = if gen = 0 then 1 else gen
+-        memzero e boEntSize
+-        ptrWrite32 (e + boORefs) 1
+-        ptrWrite32 (e + boODev) dev
+-        ptrWrite32 (e + boOPlace) place
+-        ptrWrite64 (e + boOSize) (bufCap bufH)
+-        ptrWrite32 (e + boOBuf) bufH
+-        ptrWrite32 (e + boOCur) BO_SYS
+-        ptrWrite32 (e + boOCache) (if (place &&& BO_SCANOUT) <> 0 then BO_CACHE_UC else BO_CACHE_WB)
+-        ptrWrite32 (e + boOGen) (0x10000 ||| gen1)
++        kZero e boEntSize
++        kWr32 e boORefs 1
++        kWr32 e boODev dev
++        kWr32 e boOPlace place
++        kWr64 e boOSize (int64 (bufCap bufH))
++        kWr32 e boOBuf bufH
++        kWr32 e boOCur BO_SYS
++        kWr32 e boOCache (if (place &&& BO_SCANOUT) <> 0 then BO_CACHE_UC else BO_CACHE_WB)
++        kWr32 e boOGen (0x10000 ||| gen1)
+         boLive <- boLive + 1
+         boCreates <- boCreates + 1
+         bo <- (gen1 <<< 16) ||| idx
+@@ -281,24 +326,24 @@
+ // New zeroed SYS BO (bufs are not zeroed by M's pool: stale contents must
+ // never reach another proc or the GPU).
+ let boFreeChunks (lst: int) =
+-    let la = bufAddr lst
++    let la = bufAddrK (bufH lst)
+     let n = bufCap lst / 4
+     let mutable i = 0
+     while i < n do
+-        let h = ptrRead32 (la + i * 4)
++        let h = kRd32 la (i * 4)
+         if h <> 0 then bufRelease h
+         i <- i + 1
+     bufRelease lst
+ 
+ // Fill the chunk list with zeroed 2 MiB bufs; 1 if all allocated.
+-let boChunksAlloc (la: int) (n: int) =
++let boChunksAlloc (la: KPtr) (n: int) =
+     let mutable ok = 1
+     let mutable i = 0
+     while i < n do
+         let h = if ok = 1 then bufAlloc boChunkBytes else 0
+         if h = 0 then ok <- 0
+         else bufFill h 0 boChunkBytes 0
+-        ptrWrite32 (la + i * 4) h
++        kWr32 la (i * 4) h
+         i <- i + 1
+     ok
+ 
+@@ -309,13 +354,13 @@
+     let lst = bufAlloc (n * 4)
+     if lst = 0 then 0
+     else
+-    let la = bufAddr lst
+-    memzero la (bufCap lst)
++    let la = bufAddrK (bufH lst)
++    kZero la (bufCap lst)
+     if boChunksAlloc la n = 0 then
+         boFreeChunks lst
+         0
+     else
+-    let first = ptrRead32 la
++    let first = kRd32 la 0
+     bufRetain first                       // the list and the BO's Buf slot share it
+     let bo = boFromBuf dev first place
+     if bo = 0 then
+@@ -324,8 +369,8 @@
+         0
+     else
+     let e = boCheck bo
+-    ptrWrite64 (e + boOSize) (n * boChunkBytes)
+-    ptrWrite32 (e + boOChunks) lst
++    kWr64 e boOSize (int64 n * int64 boChunkBytes)
++    kWr32 e boOChunks lst
+     bo
+ 
+ let boCreateSys (dev: int) (bytes: int) (place: int) : int =
+@@ -341,22 +386,25 @@
+ 
+ // Clear LMEM: through the BAR when CPU visible, else the device's engine.
+ // Returns a fence (0 = done).
+-let gpuLmemClear (ops: int -> int -> int -> int -> int -> int) (d: int) (off: int) (bytes: int) =
+-    if gdBarVa.[d] <> 0 && off + bytes <= gdBarSize.[d] then
+-        memzero (gdBarVa.[d] + off) bytes
++// The copy-engine hooks (`ops`) still take raw device addresses: the GT side
++// that implements them is retyped in the next port step (gt_intel/gt_proc).
++let gpuDmaInt (d: DmaAddr) : int = int (dmaRaw d)
++let gpuLmemClear (ops: int -> int -> int -> int -> int -> int) (d: int) (off: int64) (bytes: int) =
++    if (gdBarVa d) <> kptrNull && off + int64 bytes <= (gdBarSize d) then
++        kZero (kAddL (gdBarVa d) off) bytes
+         cpuSfence ()
+         0
+-    else ops GPU_OP_CLEAR d (gpuLmemAddr d off) bytes 0
++    else ops GPU_OP_CLEAR d (gpuDmaInt (gpuLmemAddrD d off)) bytes 0
+ 
+ // New VRAM BO; 0 if LMEM is full (the caller may evict or fall back).
+ let boCreateVram (ops: int -> int -> int -> int -> int -> int) (dev: int) (bytes: int) (place: int) : int =
+     let sz = ((bytes + LMEM_CHUNK - 1) / LMEM_CHUNK) * LMEM_CHUNK
+-    let off = gpuLmemAlloc dev sz (if (place &&& BO_CPU_ACCESS) <> 0 then 1 else 0)
+-    if off < 0 then 0
++    let off = gpuLmemAlloc dev (int64 sz) (if (place &&& BO_CPU_ACCESS) <> 0 then 1 else 0)
++    if off < 0L then 0
+     else
+     let f = gpuLmemClear ops dev off sz
+     if f < 0 then
+-        gpuLmemFree dev off sz
++        gpuLmemFree dev off (int64 sz)
+         0
+     else
+     spinLock boLock
+@@ -364,23 +412,23 @@
+     let mutable bo = 0
+     if idx <> 0 then
+         let e = boE idx
+-        let gen = ((ptrRead32 (e + boOGen) &&& 0x7FFF) + 1) &&& 0x7FFF
++        let gen = ((kRd32 e boOGen &&& 0x7FFF) + 1) &&& 0x7FFF
+         let gen1 = if gen = 0 then 1 else gen
+-        memzero e boEntSize
+-        ptrWrite32 (e + boORefs) 1
+-        ptrWrite32 (e + boODev) dev
+-        ptrWrite32 (e + boOPlace) place
+-        ptrWrite64 (e + boOSize) sz
+-        ptrWrite64 (e + boOLmem) off
+-        ptrWrite32 (e + boOCur) BO_VRAM
+-        ptrWrite32 (e + boOCache) BO_CACHE_WC
+-        ptrWrite32 (e + boOWFence) f
+-        ptrWrite32 (e + boOGen) (0x10000 ||| gen1)
++        kZero e boEntSize
++        kWr32 e boORefs 1
++        kWr32 e boODev dev
++        kWr32 e boOPlace place
++        kWr64 e boOSize (int64 sz)
++        kWr64 e boOLmem off
++        kWr32 e boOCur BO_VRAM
++        kWr32 e boOCache BO_CACHE_WC
++        kWr32 e boOWFence f
++        kWr32 e boOGen (0x10000 ||| gen1)
+         boLive <- boLive + 1
+         boCreates <- boCreates + 1
+         bo <- (gen1 <<< 16) ||| idx
+     spinUnlock boLock
+-    if bo = 0 then gpuLmemFree dev off sz
++    if bo = 0 then gpuLmemFree dev off (int64 sz)
+     bo
+ 
+ 
+@@ -395,46 +443,46 @@
+ 
+ let boRetain (bo: int) =
+     let e = boCheck bo
+-    if e <> 0 then
++    if e <> kptrNull then
+         spinLock boLock
+-        ptrWrite32 (e + boORefs) (ptrRead32 (e + boORefs) + 1)
++        kWr32 e boORefs (kRd32 e boORefs + 1)
+         spinUnlock boLock
+ 
+ let boRelease (bo: int) =
+     let e = boCheck bo
+-    if e = 0 then boBad <- boBad + 1
++    if e = kptrNull then boBad <- boBad + 1
+     else
+     spinLock boLock
+-    let r = ptrRead32 (e + boORefs) - 1
++    let r = kRd32 e boORefs - 1
+     let mutable freeBuf = 0
+-    let mutable freeLm = -1
++    let mutable freeLm = -1L
+     let mutable freeCh = 0
+-    let dev = ptrRead32 (e + boODev)
+-    let sz = ptrRead64 (e + boOSize)
+-    if r > 0 then ptrWrite32 (e + boORefs) r
+-    else
+-        if ptrRead32 (e + boOCur) = BO_VRAM then freeLm <- ptrRead64 (e + boOLmem)
+-        else freeBuf <- ptrRead32 (e + boOBuf)
+-        freeCh <- ptrRead32 (e + boOChunks)
+-        ptrWrite32 (e + boOGen) (ptrRead32 (e + boOGen) &&& 0x7FFF)
+-        ptrWrite32 (e + boOSize) boFreeIdx
++    let dev = kRd32 e boODev
++    let sz = kRd64 e boOSize
++    if r > 0 then kWr32 e boORefs r
++    else
++        if kRd32 e boOCur = BO_VRAM then freeLm <- kRd64 e boOLmem
++        else freeBuf <- kRd32 e boOBuf
++        freeCh <- kRd32 e boOChunks
++        kWr32 e boOGen (kRd32 e boOGen &&& 0x7FFF)
++        kWr32 e boOSize boFreeIdx
+         boFreeIdx <- bo &&& 0xFFFF
+         boLive <- boLive - 1
+     spinUnlock boLock
+     if freeBuf <> 0 then bufRelease freeBuf
+     if freeCh <> 0 then boFreeChunks freeCh
+-    if freeLm >= 0 then gpuLmemFree dev freeLm sz
+-
+-let boValid (bo: int) = if boCheck bo <> 0 then 1 else 0
++    if freeLm >= 0L then gpuLmemFree dev freeLm sz
++
++let boValid (bo: int) = if boCheck bo <> kptrNull then 1 else 0
+ let boField (bo: int) (off: int) =
+     let e = boCheck bo
+-    if e = 0 then 0 else ptrRead32 (e + off)
++    if e = kptrNull then 0 else kRd32 e off
+ let boSetField (bo: int) (off: int) (v: int) =
+     let e = boCheck bo
+-    if e <> 0 then ptrWrite32 (e + off) v
++    if e <> kptrNull then kWr32 e off v
+ let boSize (bo: int) =
+     let e = boCheck bo
+-    if e = 0 then 0 else ptrRead64 (e + boOSize)
++    if e = kptrNull then 0 else int (kRd64 e boOSize)     // BOs are < 2 GiB
+ let boBuf (bo: int) = boField bo boOBuf
+ let boDev (bo: int) = boField bo boODev
+ let boRefs (bo: int) = boField bo boORefs
+@@ -447,47 +495,53 @@
+ let boStride (bo: int) = boField bo boOStride
+ 
+ let boIsVram (bo: int) = if boField bo boOCur = BO_VRAM then 1 else 0
+-let boLmemOff (bo: int) =
+-    let e = boCheck bo
+-    if e = 0 then -1 else ptrRead64 (e + boOLmem)
++let boLmemOffL (bo: int) : int64 =
++    let e = boCheck bo
++    if e = kptrNull then -1L else kRd64 e boOLmem
++// Interim int view (the test carve-out is 2 MiB); gt_test moves to boLmemOffL.
++let boLmemOff (bo: int) : int = int (boLmemOffL bo)
+ 
+ // CPU address of a BO's backing, or 0: SYS = the identity-mapped buf; VRAM =
+ // the WC BAR window when the BO lies in the CPU-visible part, else 0 (the
+ // caller migrates it to SYS first: boMigrate).
+-let boCpuAddrOf (e: int) =
+-    if ptrRead32 (e + boOChunks) <> 0 then 0
+-    elif ptrRead32 (e + boOCur) <> BO_VRAM then bufAddr (ptrRead32 (e + boOBuf))
+-    else
+-    let d = ptrRead32 (e + boODev)
+-    let off = ptrRead64 (e + boOLmem)
+-    if gdBarVa.[d] <> 0 && off + ptrRead64 (e + boOSize) <= gdBarSize.[d] then gdBarVa.[d] + off else 0
++let boCpuAddrOf (e: KPtr) : KPtr =
++    if kRd32 e boOChunks <> 0 then kptrNull
++    elif kRd32 e boOCur <> BO_VRAM then bufAddrK (bufH (kRd32 e boOBuf))
++    else
++    let d = kRd32 e boODev
++    let off = kRd64 e boOLmem
++    if (gdBarVa d) <> kptrNull && off + kRd64 e boOSize <= (gdBarSize d) then kAddL (gdBarVa d) off else kptrNull
+ 
+ let boIsChunked (bo: int) = if boField bo boOChunks <> 0 then 1 else 0
+ // CPU address of byte `off` of a SYS BO (valid to the end of its chunk).
+-let boCpuAddrAt (bo: int) (off: int) : int =
+-    let e = boCheck bo
+-    if e = 0 || ptrRead32 (e + boOCur) = BO_VRAM then 0
+-    else
+-    let ch = ptrRead32 (e + boOChunks)
+-    if ch = 0 then bufAddr (ptrRead32 (e + boOBuf)) + off
+-    else bufAddr (ptrRead32 (bufAddr ch + (off / boChunkBytes) * 4)) + off % boChunkBytes
++let boCpuAddrAtK (bo: int) (off: int) : KPtr =
++    let e = boCheck bo
++    if e = kptrNull || kRd32 e boOCur = BO_VRAM then kptrNull
++    else
++    let ch = kRd32 e boOChunks
++    if ch = 0 then kAdd (bufAddrK (bufH (kRd32 e boOBuf))) off
++    else
++    let piece = kRd32 (bufAddrK (bufH ch)) ((off / boChunkBytes) * 4)
++    kAdd (bufAddrK (bufH piece)) (off % boChunkBytes)
+ // Contiguous bytes from `off` within one backing piece.
+ let boRunBytes (bo: int) (off: int) =
+     if boIsChunked bo = 0 then boSize bo - off else boChunkBytes - off % boChunkBytes
+ 
+-let boCpuMap (bo: int) : int =
+-    let e = boCheck bo
+-    if e = 0 then boBadHandle ()
++let boCpuMapK (bo: int) : KPtr =
++    let e = boCheck bo
++    if e = kptrNull then
++        boBad <- boBad + 1
++        kptrNull
+     else
+     let a = boCpuAddrOf e
+-    if a <> 0 then ptrWrite32 (e + boOCpuMaps) (ptrRead32 (e + boOCpuMaps) + 1)
++    if a <> kptrNull then kWr32 e boOCpuMaps (kRd32 e boOCpuMaps + 1)
+     a
+ 
+ let boCpuUnmap (bo: int) =
+     let e = boCheck bo
+-    if e <> 0 then
+-        let n = ptrRead32 (e + boOCpuMaps)
+-        if n > 0 then ptrWrite32 (e + boOCpuMaps) (n - 1)
++    if e <> kptrNull then
++        let n = kRd32 e boOCpuMaps
++        if n > 0 then kWr32 e boOCpuMaps (n - 1)
+ 
+ // Coherency (i915 rules).  Call after CPU writes, before the GPU reads:
+ // SYS on a snooping device (LLC iGPU, PCIe-snooped dGPU) with a WB cache
+@@ -495,34 +549,42 @@
+ // flushed; VRAM through the WC BAR needs the write-combining buffers drained.
+ let boCpuFlush (bo: int) =
+     let e = boCheck bo
+-    if e <> 0 then
+-        let d = ptrRead32 (e + boODev)
+-        if ptrRead32 (e + boOCur) = BO_VRAM then cpuSfence ()
+-        elif gpuDevCoherent d = 0 || ptrRead32 (e + boOCache) <> BO_CACHE_WB then
+-            let n = ptrRead64 (e + boOSize)
++    if e <> kptrNull then
++        let d = kRd32 e boODev
++        if kRd32 e boOCur = BO_VRAM then cpuSfence ()
++        elif gpuDevCoherent d = 0 || kRd32 e boOCache <> BO_CACHE_WB then
++            let n = int (kRd64 e boOSize)
+             let mutable i = 0
+             while i < n do
+-                cpuClflush (boCpuAddrAt bo i)
++                cpuClflush (kRaw (boCpuAddrAtK bo i))
+                 i <- i + 64
+             cpuMfence ()
+ 
+ // Device (DMA) address of SYS memory: identity today (no IOMMU, no bus
+ // offset); per device so an IOMMU domain can slot in.
+-let gpuDmaMap (dev: int) (phys: int) = phys
+-let boDmaAddr (bo: int) (off: int) : int =
+-    let e = boCheck bo
+-    if e = 0 then 0
+-    else
+-    let d = ptrRead32 (e + boODev)
+-    if ptrRead32 (e + boOChunks) <> 0 then gpuDmaMap d (boCpuAddrAt bo off)
+-    elif ptrRead32 (e + boOCur) = BO_VRAM then gpuLmemAddr d (ptrRead64 (e + boOLmem) + off)
+-    else gpuDmaMap d (bufAddr (ptrRead32 (e + boOBuf)) + off)
++let gpuDmaMapK (dev: int) (k: KPtr) : DmaAddr = dmaOfKva k
++let boDmaAddrD (bo: int) (off: int) : DmaAddr =
++    let e = boCheck bo
++    if e = kptrNull then dmaOfKva kptrNull
++    else
++    let d = kRd32 e boODev
++    if kRd32 e boOChunks <> 0 then gpuDmaMapK d (boCpuAddrAtK bo off)
++    elif kRd32 e boOCur = BO_VRAM then gpuLmemAddrD d (kRd64 e boOLmem + int64 off)
++    else gpuDmaMapK d (kAdd (bufAddrK (bufH (kRd32 e boOBuf))) off)
+ 
+ // GPU bindings pin a BO in place (no migration / eviction while mapped).
+ let boPin (bo: int) = boSetField bo boOPins (boField bo boOPins + 1)
+ let boUnpin (bo: int) =
+     let n = boField bo boOPins
+     if n > 0 then boSetField bo boOPins (n - 1)
++
++// ---- interim raw views for the GT files not yet on typed addresses --------
++// (removed once gt_*.fs use the K/D forms; under fsc these are no-ops)
++let boCpuAddrAt (bo: int) (off: int) : int = kRaw (boCpuAddrAtK bo off)
++let boCpuMap (bo: int) : int = kRaw (boCpuMapK bo)
++let gpuDmaMap (dev: int) (phys: int) : int = phys
++let boDmaAddr (bo: int) (off: int) : int = gpuDmaInt (boDmaAddrD bo off)
++let gpuLmemAddr (d: int) (off: int) : int = gpuDmaInt (gpuLmemAddrD d (int64 off))
+ 
+ // ============================================================================
+ // Fences
+@@ -531,53 +593,54 @@
+ let fenceTlEnt = 32
+ // timeline entry: +0 breadcrumb address (int64), +8 dev, +12 next seqno (24
+ // bit), +16 banned (0/1), +20 ban-from seqno, +24 in use
+-let mutable fenceTl = 0
++let mutable fenceTl = kptrNull
+ let mutable fenceTlNext = 1
+ let mutable fenceErrors = 0
+ 
+ let fenceInit () =
+-    if fenceTl = 0 then
++    if fenceTl = kptrNull then
+         let h = bufAlloc (fenceTlMax * fenceTlEnt)
+         if h <> 0 then
+-            fenceTl <- bufAddr h
+-            memzero fenceTl (fenceTlMax * fenceTlEnt)
+-
+-let fenceTlE (tl: int) = fenceTl + tl * fenceTlEnt
++            fenceTl <- bufAddrK (bufH h)
++            kZero fenceTl (fenceTlMax * fenceTlEnt)
++
++let fenceTlE (tl: int) : KPtr = kAdd fenceTl (tl * fenceTlEnt)
++let fenceTlBc (tl: int) : KPtr = kRdPtr (fenceTlE tl) 0
+ 
+ // New timeline whose breadcrumb lives at `bcAddr` (CPU address, the device
+ // writes it).  Returns the timeline id (1..127) or 0.
+-let fenceTimelineNew (dev: int) (bcAddr: int) : int =
+-    if fenceTl = 0 || fenceTlNext >= fenceTlMax then 0
++let fenceTimelineNew (dev: int) (bcAddr: KPtr) : int =
++    if fenceTl = kptrNull || fenceTlNext >= fenceTlMax then 0
+     else
+     let tl = fenceTlNext
+     fenceTlNext <- fenceTlNext + 1
+     let e = fenceTlE tl
+-    ptrWrite64 e bcAddr
+-    ptrWrite32 (e + 8) dev
+-    ptrWrite32 (e + 12) 0
+-    ptrWrite32 (e + 16) 0
+-    ptrWrite32 (e + 24) 1
+-    ptrWrite32 bcAddr 0
++    kWrPtr e 0 bcAddr
++    kWr32 e 8 dev
++    kWr32 e 12 0
++    kWr32 e 16 0
++    kWr32 e 24 1
++    kWr32 bcAddr 0 0
+     tl
+ 
+ // Next fence on a timeline (the device writes its seqno when done).
+ let fenceNext (tl: int) : int =
+     let e = fenceTlE tl
+-    let s = (ptrRead32 (e + 12) + 1) &&& 0xFFFFFF
++    let s = (kRd32 e 12 + 1) &&& 0xFFFFFF
+     let s1 = if s = 0 then 1 else s
+-    ptrWrite32 (e + 12) s1
++    kWr32 e 12 s1
+     (tl <<< 24) ||| s1
+ 
+ let fenceSeq (f: int) = f &&& 0xFFFFFF
+ let fenceTimeline (f: int) = (f >>> 24) &&& 0x7F
+-let fenceTlCurrent (tl: int) = (ptrRead32 (ptrRead64 (fenceTlE tl))) &&& 0xFFFFFF
+-let fenceTlLast (tl: int) = ptrRead32 (fenceTlE tl + 12)
++let fenceTlCurrent (tl: int) = (kRd32 (fenceTlBc tl) 0) &&& 0xFFFFFF
++let fenceTlLast (tl: int) = kRd32 (fenceTlE tl) 12
+ 
+ // a is at or after b on a 24-bit wrapping counter.
+ let fenceSeqGe (a: int) (b: int) = if ((a - b) &&& 0xFFFFFF) < 0x800000 then 1 else 0
+ 
+ let gpuFenceDone (f: int) : int =
+-    if f = 0 || fenceTl = 0 then 1
++    if f = 0 || fenceTl = kptrNull then 1
+     else
+     let tl = fenceTimeline f
+     if tl <= 0 || tl >= fenceTlNext then 1
+@@ -585,30 +648,30 @@
+ 
+ // 1 if the fence signalled because its context was banned (hang / fault).
+ let gpuFenceError (f: int) : int =
+-    if f = 0 || fenceTl = 0 then 0
++    if f = 0 || fenceTl = kptrNull then 0
+     else
+     let tl = fenceTimeline f
+     if tl <= 0 || tl >= fenceTlNext then 0
+     else
+     let e = fenceTlE tl
+-    if ptrRead32 (e + 16) = 0 then 0
+-    else fenceSeqGe (fenceSeq f) (ptrRead32 (e + 20))
++    if kRd32 e 16 = 0 then 0
++    else fenceSeqGe (fenceSeq f) (kRd32 e 20)
+ 
+ // Ban: every fence from `fromSeq` on errors; all issued ones signal now.
+ let fenceTimelineBan (tl: int) (fromSeq: int) =
+     let e = fenceTlE tl
+-    if ptrRead32 (e + 16) = 0 then
+-        ptrWrite32 (e + 16) 1
+-        ptrWrite32 (e + 20) fromSeq
++    if kRd32 e 16 = 0 then
++        kWr32 e 16 1
++        kWr32 e 20 fromSeq
+     fenceErrors <- fenceErrors + 1
+-    ptrWrite32 (ptrRead64 e) (ptrRead32 (e + 12))
++    kWr32 (kRdPtr e 0) 0 (kRd32 e 12)
+ 
+ // Signal (CPU side) everything issued so far, without an error: used after an
+ // engine reset for innocent contexts whose work completed but whose breadcrumb
+ // write was lost.  Never moves backwards.
+ let fenceTimelineSignalTo (tl: int) (seq: int) =
+-    let bc = ptrRead64 (fenceTlE tl)
+-    if fenceSeqGe seq (ptrRead32 bc) = 1 then ptrWrite32 bc seq
++    let bc = fenceTlBc tl
++    if fenceSeqGe seq (kRd32 bc 0) = 1 then kWr32 bc 0 seq
+ 
+ // ============================================================================
+ // Migration and eviction (fence-aware)
+@@ -618,106 +681,106 @@
+ // fence becomes the copy fence (every later user orders behind it), and the
+ // old backing is freed when that fence signals (gpuBoReap).  Returns 1 moved
+ // (or already there), 0 busy / no space (retry later), -1 bad handle.
+-let rpMax = 64
+-let rpKind : int[] = Array.zeroCreate 64    // 1 buf, 2 lmem
+-let rpDev : int[] = Array.zeroCreate 64
+-let rpVal : int[] = Array.zeroCreate 64
+-let rpSize : int[] = Array.zeroCreate 64
+-let rpFence : int[] = Array.zeroCreate 64
++// Deferred frees: GT-proc private, but kept in raw memory like every module
++// table (RC.md 9.3).  Row: +0 kind (1 buf, 2 lmem) +4 dev +8 fence
++// +16 value (int64: buf handle or LMEM offset) +24 size (int64).
++let rpRowAt (i: int) : KPtr = kAdd rpTable (i * rpRow)
+ let mutable rpN = 0
++
++let rpCopy (dst: int) (src: int) = kCopy (rpRowAt dst) (rpRowAt src) rpRow
+ 
+ let gpuBoReap () =
+     let mutable i = 0
+     while i < rpN do
+-        if gpuFenceDone rpFence.[i] = 1 then
+-            if rpKind.[i] = 1 then bufRelease rpVal.[i]
+-            else gpuLmemFree rpDev.[i] rpVal.[i] rpSize.[i]
++        let r = rpRowAt i
++        if gpuFenceDone (kRd32 r 8) = 1 then
++            if kRd32 r 0 = 1 then bufRelease (int (kRd64 r 16))
++            else gpuLmemFree (kRd32 r 4) (kRd64 r 16) (kRd64 r 24)
+             rpN <- rpN - 1
+-            rpKind.[i] <- rpKind.[rpN]
+-            rpDev.[i] <- rpDev.[rpN]
+-            rpVal.[i] <- rpVal.[rpN]
+-            rpSize.[i] <- rpSize.[rpN]
+-            rpFence.[i] <- rpFence.[rpN]
++            rpCopy i rpN
+         else i <- i + 1
+ 
+-let gpuBoDefer (kind: int) (dev: int) (v: int) (size: int) (f: int) =
+-    rpKind.[rpN] <- kind
+-    rpDev.[rpN] <- dev
+-    rpVal.[rpN] <- v
+-    rpSize.[rpN] <- size
+-    rpFence.[rpN] <- f
++let gpuBoDefer (kind: int) (dev: int) (v: int64) (size: int64) (f: int) =
++    let r = rpRowAt rpN
++    kWr32 r 0 kind
++    kWr32 r 4 dev
++    kWr32 r 8 f
++    kWr64 r 16 v
++    kWr64 r 24 size
+     rpN <- rpN + 1
+     gpuBoReap ()
+ 
+-let boIdle (e: int) =
+-    if ptrRead32 (e + boOPins) = 0 && ptrRead32 (e + boOCpuMaps) = 0
+-       && gpuFenceDone (ptrRead32 (e + boOWFence)) = 1
+-       && gpuFenceDone (ptrRead32 (e + boORFence)) = 1 then 1 else 0
+-
+-let boMigrateToVram (ops: int -> int -> int -> int -> int -> int) (e: int) =
+-    let d = ptrRead32 (e + boODev)
+-    let sz = ptrRead64 (e + boOSize)
+-    let cpu = if (ptrRead32 (e + boOPlace) &&& BO_CPU_ACCESS) <> 0 then 1 else 0
++let boIdle (e: KPtr) =
++    if kRd32 e boOPins = 0 && kRd32 e boOCpuMaps = 0
++       && gpuFenceDone (kRd32 e boOWFence) = 1
++       && gpuFenceDone (kRd32 e boORFence) = 1 then 1 else 0
++
++let boMigrateToVram (ops: int -> int -> int -> int -> int -> int) (e: KPtr) =
++    let d = kRd32 e boODev
++    let sz = kRd64 e boOSize
++    let cpu = if (kRd32 e boOPlace &&& BO_CPU_ACCESS) <> 0 then 1 else 0
+     let off = gpuLmemAlloc d sz cpu
+-    if off < 0 then 0
+-    else
+-    let h = ptrRead32 (e + boOBuf)
+-    let f = ops GPU_OP_COPY d (gpuDmaMap d (bufAddr h)) (gpuLmemAddr d off) sz
++    if off < 0L then 0
++    else
++    let h = kRd32 e boOBuf
++    let src = gpuDmaMapK d (bufAddrK (bufH h))
++    let f = ops GPU_OP_COPY d (gpuDmaInt src) (gpuDmaInt (gpuLmemAddrD d off)) (int sz)
+     if f < 0 then
+         gpuLmemFree d off sz
+         0
+     else
+-    ptrWrite64 (e + boOLmem) off
+-    ptrWrite32 (e + boOBuf) 0
+-    ptrWrite32 (e + boOCur) BO_VRAM
+-    ptrWrite32 (e + boOWFence) f
+-    gpuBoDefer 1 d h sz f
++    kWr64 e boOLmem off
++    kWr32 e boOBuf 0
++    kWr32 e boOCur BO_VRAM
++    kWr32 e boOWFence f
++    gpuBoDefer 1 d (int64 h) sz f
+     gpuMigrations <- gpuMigrations + 1
+     1
+ 
+-let boMigrateToSys (ops: int -> int -> int -> int -> int -> int) (e: int) =
+-    let d = ptrRead32 (e + boODev)
+-    let sz = ptrRead64 (e + boOSize)
+-    let h = if sz <= 2097152 then bufAlloc sz else 0
++let boMigrateToSys (ops: int -> int -> int -> int -> int -> int) (e: KPtr) =
++    let d = kRd32 e boODev
++    let sz = kRd64 e boOSize
++    let h = if sz <= 2097152L then bufAlloc (int sz) else 0
+     if h = 0 then 0
+     else
+-    let off = ptrRead64 (e + boOLmem)
+-    let f = ops GPU_OP_COPY d (gpuLmemAddr d off) (gpuDmaMap d (bufAddr h)) sz
++    let off = kRd64 e boOLmem
++    let dst = gpuDmaMapK d (bufAddrK (bufH h))
++    let f = ops GPU_OP_COPY d (gpuDmaInt (gpuLmemAddrD d off)) (gpuDmaInt dst) (int sz)
+     if f < 0 then
+         bufRelease h
+         0
+     else
+-    ptrWrite32 (e + boOBuf) h
+-    ptrWrite64 (e + boOLmem) 0
+-    ptrWrite32 (e + boOCur) BO_SYS
+-    ptrWrite32 (e + boOCache) BO_CACHE_WB
+-    ptrWrite32 (e + boOWFence) f
++    kWr32 e boOBuf h
++    kWr64 e boOLmem 0L
++    kWr32 e boOCur BO_SYS
++    kWr32 e boOCache BO_CACHE_WB
++    kWr32 e boOWFence f
+     gpuBoDefer 2 d off sz f
+     gpuMigrations <- gpuMigrations + 1
+     1
+ 
+ let boMigrate (ops: int -> int -> int -> int -> int -> int) (bo: int) (target: int) =
+     let e = boCheck bo
+-    if e = 0 then -1
+-    elif gpuDevIsOwner (ptrRead32 (e + boODev)) = 0 then -1   // GT_BO_MIGRATE msg
+-    elif ptrRead32 (e + boOCur) = target then 1
+-    elif ptrRead32 (e + boOChunks) <> 0 then -1             // chunked: SYS only
++    if e = kptrNull then -1
++    elif gpuDevIsOwner (kRd32 e boODev) = 0 then -1   // GT_BO_MIGRATE msg
++    elif kRd32 e boOCur = target then 1
++    elif kRd32 e boOChunks <> 0 then -1             // chunked: SYS only
+     elif boIdle e = 0 || rpN >= rpMax then 0
+-    elif target = BO_VRAM && gpuDevHasLmem (ptrRead32 (e + boODev)) = 0 then 0
++    elif target = BO_VRAM && gpuDevHasLmem (kRd32 e boODev) = 0 then 0
+     elif target = BO_VRAM then boMigrateToVram ops e
+     else boMigrateToSys ops e
+ 
+ // Default eviction: move idle ANY/SYS-allowed VRAM BOs of `dev` to SYS until
+ // `bytes` of LMEM are free again; waits (bounded, 50 ms) for the copies.
+ // Returns the bytes evicted.
+-let boEvictable (e: int) (dev: int) =
+-    if (ptrRead32 (e + boOGen) &&& 0x10000) = 0 || ptrRead32 (e + boODev) <> dev then 0
+-    elif ptrRead32 (e + boOCur) <> BO_VRAM || (ptrRead32 (e + boOPlace) &&& BO_SYS) = 0 then 0
++let boEvictable (e: KPtr) (dev: int) =
++    if (kRd32 e boOGen &&& 0x10000) = 0 || kRd32 e boODev <> dev then 0
++    elif kRd32 e boOCur <> BO_VRAM || (kRd32 e boOPlace &&& BO_SYS) = 0 then 0
+     else boIdle e
+ 
+-let boEvictOne (ops: int -> int -> int -> int -> int -> int) (e: int) (dev: int) =
++let boEvictOne (ops: int -> int -> int -> int -> int -> int) (e: KPtr) (dev: int) =
+     if boEvictable e dev = 0 || rpN >= rpMax then 0
+-    elif boMigrateToSys ops e = 1 then ptrRead64 (e + boOSize)
++    elif boMigrateToSys ops e = 1 then int (kRd64 e boOSize)
+     else 0
+ 
+ let boEvict (ops: int -> int -> int -> int -> int -> int) (dev: int) (bytes: int) =
+@@ -729,7 +792,7 @@
+         let n = boEvictOne ops e dev
+         if n > 0 then
+             got <- got + n
+-            last <- ptrRead32 (e + boOWFence)
++            last <- kRd32 e boOWFence
+         idx <- idx + 1
+     let t0 = cpuRdtsc ()
+     let lim = if tscPerUs > 0 then 50000 * tscPerUs else 100000000
+@@ -755,7 +818,7 @@
+     bo
+ 
+ let gpuBoInit () =
+-    if boTable = 0 then
++    if boTable = kptrNull then
+         boInit ()
+         fenceInit ()
+ 
+--- a/os/gt_comp.fs
++++ b/os/gt_comp.fs
+@@ -817,7 +817,7 @@
+ let mutable gtsBtlPage = 0                      // breadcrumbs (64 bytes per cid)
+ let mutable gtsBatchErrors = 0
+ 
+-let gtsTlBanned (tl: int) = if ptrRead32 (fenceTlE tl + 16) <> 0 then 1 else 0
++let gtsTlBanned (tl: int) = if kRd32 (fenceTlE tl) 16 <> 0 then 1 else 0
+ 
+ let gtsBtlFor (cid: int) =
+     if gtsBtlPage = 0 then
+@@ -826,7 +826,7 @@
+             gtsBtlPage <- bufAddr h
+             memzero gtsBtlPage 4096
+     if gtsBtlPage <> 0 && (gtsBtl.[cid] = 0 || gtsTlBanned gtsBtl.[cid] = 1) then
+-        gtsBtl.[cid] <- fenceTimelineNew gtDev (gtsBtlPage + cid * 64)
++        gtsBtl.[cid] <- fenceTimelineNew gtDev (kptrOf (int64 (gtsBtlPage + cid * 64)))
+     gtsBtl.[cid]
+ 
+ let boRefAdj (bo: int) (d: int) = if d > 0 then boRetain bo else boRelease bo
+--- a/os/gt_intel.fs
++++ b/os/gt_intel.fs
+@@ -357,8 +357,8 @@
+ // (gpuAddrLm) gets the Gen12 PPGTT LM bit (11) instead (discrete parts).
+ let gtPteLm = 1 <<< 11
+ let gtVmMapPhys (vm: int) (va: int) (dphys: int) (pages: int) (cache: int) =
+-    let lm = if (dphys &&& gpuAddrLm) <> 0 then gtPteLm else 0
+-    let phys = dphys &&& (gpuAddrLm - 1)
++    let lm = if (int64 dphys &&& gpuAddrLm) <> 0L then gtPteLm else 0
++    let phys = int (int64 dphys &&& (gpuAddrLm - 1L))
+     let bits = (gtPteBits cache) ||| lm
+     let mutable ok = 1
+     let mutable i = 0
+@@ -698,7 +698,7 @@
+     gtCtxOwner.[c] <- owner
+     gtCtxBanned.[c] <- 0
+     gtCtxUsed.[c] <- 1
+-    gtCtxTl.[c] <- fenceTimelineNew gtDev (gtCtxBc c)
++    gtCtxTl.[c] <- fenceTimelineNew gtDev (kptrOf (int64 (gtCtxBc c)))
+     gtCtxInitRegs c
+     c
+ 
+@@ -1194,10 +1194,10 @@
+ // carve-out): linear byte ranges as 1024-pixel-wide 32 bpp surfaces.
+ let gtLinH (bytes: int) = (bytes + 4095) / 4096
+ let gtDevCopy (d: int) (src: int) (dst: int) (bytes: int) =
+-    if gdCopyKind.[d] <> 1 || (bytes &&& 4095) <> 0 then -1
++    if (gdCopyKind d) <> 1 || (bytes &&& 4095) <> 0 then -1
+     else gtBlitCopy src bytes 4096 0 0 dst bytes 4096 0 0 1024 (gtLinH bytes) 0 0
+ let gtDevClear (d: int) (dst: int) (bytes: int) (v: int) =
+-    if gdCopyKind.[d] <> 1 || (bytes &&& 4095) <> 0 then -1
++    if (gdCopyKind d) <> 1 || (bytes &&& 4095) <> 0 then -1
+     else gtBlitFill dst bytes 4096 0 0 1024 (gtLinH bytes) v BO_CACHE_WB 0
+ 
+ // ============================================================================
+--- a/os/gt_main.fs
++++ b/os/gt_main.fs
+@@ -52,7 +52,7 @@
+     if op = GT_OPEN then r <- gtCliOpen ()
+     elif op = GT_BO_NEW then
+         let dev = if gtA m 3 > 0 then gtA m 3 else gtDev
+-        r <- if gtCliOk (gtA m 0) = 1 && gdCopyKind.[dev] = 1 then boCreate gtDevOps dev (gtA m 1) (gtA m 2) else 0
++        r <- if gtCliOk (gtA m 0) = 1 && (gdCopyKind dev) = 1 then boCreate gtDevOps dev (gtA m 1) (gtA m 2) else 0
+         if r > 0 then gtBoAdopt (gtA m 0) r
+     elif op = GT_BO_MAP then
+         let va = gtCliMap (gtA m 0) (gtA m 1)
+@@ -149,7 +149,7 @@
+         // generic BO layer (tables only) + this device
+         gpuBoInit ()
+         gtDev <- gpuDevRegister GPU_DEV_IGPU_INTEL GPU_DF_SYS_COHERENT
+-        gdCopyKind.[gtDev] <- 1
++        gdSetCopyKind gtDev (1)
+         gtReqRing <- ringCreate 64
+         let pg = pageAlloc ()
+         if pg <> 0 && gtReqRing <> 0 then
+--- a/os/gt_test.fs
++++ b/os/gt_test.fs
+@@ -244,9 +244,9 @@
+         bufFill h 0 2097152 0xAB              // garbage: clears must be real
+         let d = gpuDevRegister GPU_DEV_TEST_LMEM GPU_DF_SYS_COHERENT
+         if d <> 0 then
+-            gdCopyKind.[d] <- 1
++            gdSetCopyKind d (1)
+             gpuDevSetOwner d gtProcPid          // its engine is the GT proc's blitter
+-            gpuDevSetLmem d gttLmBase 2097152 gttLmBase 1048576 gttLmBase
++            gpuDevSetLmem d (int64 gttLmBase) 2097152L (paddrOf (int64 gttLmBase)) 1048576L (kptrOf (int64 gttLmBase))
+             gttLmDev <- d
+ 
+ let gttBoNewOn (rr: int) (cid: int) (bytes: int) (place: int) (dev: int) =
+@@ -360,7 +360,7 @@
+         boRelease bos.[n]
+         n <- n + 1
+     boRelease big
+-    gttResult "lmem: all chunks returned" (if gdLmemFree.[gttLmDev] = 2097152 then 1 else 0) gdLmemFree.[gttLmDev]
++    gttResult "lmem: all chunks returned" (if (gdLmemFree gttLmDev) = 2097152L then 1 else 0) (int (gdLmemFree gttLmDev))
+ 
+ let gttLmem (rr: int) (cid: int) =
+     if gttLmDev = 0 then gttResult "lmem carve-out" 0 0

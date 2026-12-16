@@ -1,0 +1,2657 @@
+--- a/fakegpu/Core/Cs.fs
++++ b/fakegpu/Core/Cs.fs
+@@ -195,6 +195,8 @@
+     member val GucOwned = false with get, set
+     /// GPGPU front-end state (render engine).
+     member val Compute = Compute.CsState()
++    /// VDBox (MFX + VDEnc) state (video engines).
++    member val Media = FakeGpu.Media.Vdbox.VState()
+     member val Render = Render.RState()
+     member this.Reg(off: int) = def.Base + off
+     member this.Idle = not this.Active
+@@ -268,6 +270,11 @@
+     // Blitter tiling select stays user-accessible on the copy engine (IGT
+     // gem_blits writes it from unprivileged batches for Y-tiled XY_SRC_COPY).
+     && not (e.Def.Class = 3 && r = BCS_SWCTRL)
++    // The CS general purpose registers (engine base + 0x600..0x67F) of every
++    // engine are user state, also on the media engines above 0x130000: iHD
++    // runs MI_MATH / MI_ATOMIC status sequences on GPR0/GPR4 of vcs from its
++    // non-privileged encode batches (CodechalEncoderState status counter).
++    && not (enginesOf g |> Array.exists (fun d -> r >= d.Base + 0x600 && r < d.Base + 0x680))
+ 
+ let private forcedNonpriv (g: Gpu) (e: Eng) (r: int) =
+     let b = e.Def.Base
+@@ -512,6 +519,8 @@
+             advance len
+             e.Time <- e.Time + CMD_NS + int64 len
+             e.Cmds <- e.Cmds + 1L
++            if e.Def.CmdFlag = 4 && FakeGpu.Media.Vdbox.Trace.enabled then
++                FakeGpu.Media.Vdbox.Trace.cmd e.Def.Name (if e.Frames.Count > 0 then "bb" else "ring") start name3d c len
+             let typ = dw0 >>> 29
+             let miOp = (dw0 >>> 23) &&& 0x3Fu
+             // MI_SET_PREDICATE: NOOP commands while the selected predicate holds.
+@@ -789,10 +798,21 @@
+                             unsupported dw0 name3d; Halt
+                         | n when n.StartsWith "MF" || n.StartsWith "HCP_" || n.StartsWith "HUC_" || n.StartsWith "AVP_"
+                                  || n.StartsWith "VDENC_" || n.StartsWith "SFC_" || n.StartsWith "VD_" ->
+-                            if n.EndsWith "OBJECT" || n = "HUC_START" || n = "SFC_FRAME_START" || n = "VDENC_WALKER_STATE" then
++                            if e.Def.CmdFlag = 4 then
++                                compute (FakeGpu.Media.Vdbox.exec g e.Media mem e.Space e.Def.Base n c len (fun m -> log g e m))
++                            elif n.EndsWith "OBJECT" || n = "HUC_START" || n = "SFC_FRAME_START" || n = "VDENC_WALKER_STATE" then
+                                 unsupported dw0 n; Halt
+                             else Next
+                         | _ -> Next                                              // state: no effect yet
++            if e.Def.CmdFlag = 4 && FakeGpu.Media.Vdbox.Trace.enabled && typ = 0u && not predicated then
++                match miOp with
++                | 0x24u | 0x29u ->
++                    let r = regAddr c.[1] (dw0 &&& (1u <<< 19) <> 0u)
++                    FakeGpu.Media.Vdbox.Trace.line ($"  -> reg 0x{r:x} = 0x{readReg r:x8}")
++                | 0x2Fu ->
++                    let a = addr48 (c.[1] &&& ~~~3u) c.[2]
++                    FakeGpu.Media.Vdbox.Trace.line ($"  -> mem 0x{a:x} = 0x{mem.Read32(spaceOf (dw0 &&& (1u <<< 22) <> 0u), a):x8} gpr0=0x{gpr g e 0:x}")
++                | _ -> ()
+             match act with
+             | Next -> ()
+             | Block -> stop <- Blocked; go <- false
+--- a/fakegpu/Core/FakeGpu.Core.fsproj
++++ b/fakegpu/Core/FakeGpu.Core.fsproj
+@@ -39,6 +39,10 @@
+     <Compile Include="Ppgtt.fs" />
+     <Compile Include="Blt.fs" />
+     <Compile Include="Compute.fs" />
++    <Compile Include="Media/AvcTables.fs" />
++    <Compile Include="Media/AvcBits.fs" />
++    <Compile Include="Media/AvcEnc.fs" />
++    <Compile Include="Media/Vdbox.fs" />
+     <Compile Include="RenderFormatTable.fs" />
+     <Compile Include="RenderSurf.fs" />
+     <Compile Include="RenderSampler.fs" />
+--- a/fakegpu/Core/Media/AvcBits.fs
++++ b/fakegpu/Core/Media/AvcBits.fs
+@@ -0,0 +1,143 @@
++/// Bitstream writer (with H.264 emulation prevention) and the CABAC
++/// arithmetic encoder (ITU-T H.264 9.3.4) for the VDBox PAK model.
++module FakeGpu.Media.AvcBits
++
++open System
++open FakeGpu.Media.AvcTables
++
++/// MSB-first bit writer.  Bytes pass through the emulation-prevention filter
++/// (0x000000..0x000003 -> 0x000003xx) while `Ep` is set, as the PAK's
++/// bitstream output unit does for slice data and for insert objects that ask
++/// for it (MFX_PAK_INSERT_OBJECT EmulationFlag).
++type BitWriter() =
++    let out = ResizeArray<byte>(1 <<< 16)
++    let mutable acc = 0u
++    let mutable nacc = 0
++    let mutable zeros = 0
++    /// Emulation prevention for bytes completed from now on.
++    member val Ep = false with get, set
++    /// Bytes still exempt from emulation prevention (start code + NAL header).
++    member val EpSkip = 0 with get, set
++    member _.Bytes = out
++    member _.Count = out.Count
++    member _.PendingBits = nacc
++    member _.ByteAligned = nacc = 0
++    member this.PutByte(b: byte) =
++        if this.EpSkip > 0 then
++            this.EpSkip <- this.EpSkip - 1
++            out.Add b
++            zeros <- (if b = 0uy then zeros + 1 else 0)
++        else
++            if this.Ep && zeros >= 2 && b <= 3uy then
++                out.Add 3uy
++                zeros <- 0
++            out.Add b
++            zeros <- (if b = 0uy then zeros + 1 else 0)
++    /// Forget the zero run (a new NAL unit starts; start codes are not filtered).
++    member _.ResetEp() = zeros <- 0
++    member this.Bit(b: int) =
++        acc <- (acc <<< 1) ||| uint32 (b &&& 1)
++        nacc <- nacc + 1
++        if nacc = 8 then
++            this.PutByte(byte acc)
++            acc <- 0u
++            nacc <- 0
++    /// n bits (n <= 32) of v, MSB first.
++    member this.U(n: int, v: uint32) =
++        for i in n - 1 .. -1 .. 0 do this.Bit(int ((v >>> i) &&& 1u))
++    member this.Ue(v: int) =
++        let x = uint32 v + 1u
++        let len = 32 - Numerics.BitOperations.LeadingZeroCount x
++        this.U(len - 1, 0u)
++        this.U(len, x)
++    member this.Se(v: int) = this.Ue(if v > 0 then 2 * v - 1 else -2 * v)
++    /// rbsp_trailing_bits: stop bit + zero alignment.
++    member this.Trailing() =
++        this.Bit 1
++        while nacc <> 0 do this.Bit 0
++    member this.AlignZero() = while nacc <> 0 do this.Bit 0
++    member this.AlignOne() = while nacc <> 0 do this.Bit 1
++
++/// CABAC context models: pStateIdx and valMPS per ctxIdx.
++type CabacCtx() =
++    member val State = Array.zeroCreate<byte> 1024
++    member val Mps = Array.zeroCreate<byte> 1024
++    /// 9.3.1.1 initialisation for a slice (cabacInitIdc -1 = I/SI slice).
++    member this.Init(sliceQp: int, cabacInitIdc: int) =
++        let qp = max 0 (min 51 sliceQp)
++        for i in 0 .. 1023 do
++            let m, n =
++                if cabacInitIdc < 0 then cabacInitI.[2 * i], cabacInitI.[2 * i + 1]
++                else
++                    let b = (cabacInitIdc * 1024 + i) * 2
++                    cabacInitPB.[b], cabacInitPB.[b + 1]
++            let pre = max 1 (min 126 (((m * qp) >>> 4) + n))
++            if pre <= 63 then
++                this.State.[i] <- byte (63 - pre)
++                this.Mps.[i] <- 0uy
++            else
++                this.State.[i] <- byte (pre - 64)
++                this.Mps.[i] <- 1uy
++
++/// CABAC arithmetic encoder (9.3.4.2-9.3.4.6) writing into a BitWriter.
++type CabacEnc(w: BitWriter, ctx: CabacCtx) =
++    let mutable low = 0
++    let mutable range = 510
++    let mutable firstBit = true
++    let mutable outstanding = 0
++    let putBit (b: int) =
++        if firstBit then firstBit <- false else w.Bit b
++        while outstanding > 0 do
++            w.Bit(1 - b)
++            outstanding <- outstanding - 1
++    let renorm () =
++        while range < 256 do
++            if low < 256 then putBit 0
++            elif low >= 512 then
++                low <- low - 512
++                putBit 1
++            else
++                low <- low - 256
++                outstanding <- outstanding + 1
++            range <- range <<< 1
++            low <- low <<< 1
++    /// Number of bins coded (statistics).
++    member val Bins = 0 with get, set
++    member _.Ctx = ctx
++    member this.Decision(ctxIdx: int, bin: int) =
++        this.Bins <- this.Bins + 1
++        let s = int ctx.State.[ctxIdx]
++        let mps = int ctx.Mps.[ctxIdx]
++        let rLps = rangeTabLps.[4 * s + ((range >>> 6) &&& 3)]
++        range <- range - rLps
++        if bin <> mps then
++            low <- low + range
++            range <- rLps
++            if s = 0 then ctx.Mps.[ctxIdx] <- byte (1 - mps)
++            ctx.State.[ctxIdx] <- byte transIdxLps.[s]
++        else
++            ctx.State.[ctxIdx] <- byte (min (s + 1) 62)
++        renorm ()
++    member this.Bypass(bin: int) =
++        this.Bins <- this.Bins + 1
++        low <- low <<< 1
++        if bin <> 0 then low <- low + range
++        if low >= 1024 then
++            putBit 1
++            low <- low - 1024
++        elif low < 512 then putBit 0
++        else
++            low <- low - 512
++            outstanding <- outstanding + 1
++    /// Terminate bin (end_of_slice_flag, I_PCM); bin 1 flushes the engine,
++    /// writing the rbsp_stop_one_bit as its last bit (9.3.4.5).
++    member this.Terminate(bin: int) =
++        this.Bins <- this.Bins + 1
++        range <- range - 2
++        if bin <> 0 then
++            low <- low + range
++            range <- 2
++            renorm ()
++            putBit ((low >>> 9) &&& 1)
++            w.U(2, uint32 (((low >>> 7) &&& 3) ||| 1))
++        else renorm ()
+--- a/fakegpu/Core/Media/AvcEnc.fs
++++ b/fakegpu/Core/Media/AvcEnc.fs
+@@ -0,0 +1,1246 @@
++/// H.264 (AVC) macroblock encoder for the VDBox model: what the VDEnc (mode
++/// decision, motion search) + MFX PAK (transform, quantisation, entropy
++/// coding, reconstruction, in-loop deblocking) pair computes for one slice.
++///
++/// The bitstream syntax, the reconstruction and the deblocking follow ITU-T
++/// H.264 (clauses 7, 8.3-8.7, 9) exactly, so the reconstructed reference the
++/// model writes is bit-identical to what any conforming decoder produces from
++/// the emitted stream (the PAK's recon output is the decoder's picture).
++/// Encoder *decisions* (mode choice, motion vectors, quantiser rounding) are
++/// the model's own: Intel's exact VDEnc heuristics are not public.  What the
++/// commands program is honoured: slice type, QP, entropy mode, cabac_init_idc,
++/// deblocking control, chroma QP offsets, number of active references,
++/// constrained intra prediction, transform_8x8_mode (flag coded as 0).
++///
++/// Macroblock types produced: I_16x16 (all four prediction modes), P_L0_16x16
++/// (quarter-pel motion vectors), P_Skip; intra MBs inside P slices.
++module FakeGpu.Media.AvcEnc
++
++open System
++open FakeGpu.Media.AvcTables
++open FakeGpu.Media.AvcBits
++
++/// Planar 4:2:0 picture, dimensions multiples of 16.
++type Pic(w: int, h: int) =
++    member _.W = w
++    member _.H = h
++    member val Y = Array.zeroCreate<byte> (w * h)
++    member val Cb = Array.zeroCreate<byte> (w * h / 4)
++    member val Cr = Array.zeroCreate<byte> (w * h / 4)
++    /// Identity of the picture for deblocking's "different reference pictures".
++    member val Id = 0 with get, set
++
++type SliceKind =
++    | SliceI
++    | SliceP
++
++/// What the slice-level commands program (MFX_AVC_IMG_STATE + MFX_AVC_SLICE_STATE).
++type SliceCfg =
++    { Kind: SliceKind
++      Qp: int
++      FirstMb: int
++      /// One past the last MB of the slice.
++      EndMb: int
++      Cabac: bool
++      CabacInitIdc: int
++      /// disable_deblocking_filter_idc (0 on, 1 off, 2 not across slices)
++      DisableDbk: int
++      AlphaOffsetDiv2: int
++      BetaOffsetDiv2: int
++      NumRefL0: int
++      ChromaQpOffset: int
++      ChromaQpOffset2: int
++      Transform8x8Mode: bool
++      ConstrainedIntra: bool
++      /// MB-type controls: intra 16x16 allowed in P slices / inter allowed.
++      AllowIntraInP: bool }
++
++// MB types
++let MB_NONE = 0
++let MB_I16 = 1
++let MB_P16 = 2
++let MB_PSKIP = 3
++
++let inline private clip1 (v: int) = if v < 0 then 0 elif v > 255 then 255 else v
++let inline private clip3 lo hi (v: int) = if v < lo then lo elif v > hi then hi else v
++
++let zigzag = [| 0; 1; 4; 8; 5; 2; 3; 6; 9; 12; 13; 10; 7; 11; 14; 15 |]
++/// luma4x4BlkIdx -> raster 4x4 index (x + 4y) within the MB.
++let blkRaster = Array.init 16 (fun i -> let b8, b4 = i / 4, i % 4 in ((b8 % 2) * 2 + b4 % 2) + 4 * ((b8 / 2) * 2 + b4 / 2))
++let private normAdjust = [| [| 10; 16; 13 |]; [| 11; 18; 14 |]; [| 13; 20; 16 |]; [| 14; 23; 18 |]; [| 16; 25; 20 |]; [| 18; 29; 23 |] |]
++let private quantMf = [| [| 13107; 5243; 8066 |]; [| 11916; 4660; 7490 |]; [| 10082; 4194; 6554 |]
++                         [| 9362; 3647; 5825 |]; [| 8192; 3355; 5243 |]; [| 7282; 2893; 4559 |] |]
++let inline private posClass (r: int) = let x, y = r % 4, r / 4 in if x % 2 = 0 && y % 2 = 0 then 0 elif x % 2 = 1 && y % 2 = 1 then 1 else 2
++let private qpcTab = [| 29; 30; 31; 32; 32; 33; 34; 34; 35; 35; 36; 36; 37; 37; 37; 38; 38; 38; 39; 39; 39; 39 |]
++/// QPc from QPY and the chroma offset (8.5.8, 8-bit).
++let chromaQp (qpy: int) (off: int) = let q = clip3 0 51 (qpy + off) in if q < 30 then q else qpcTab.[q - 30]
++
++// ------------------------------------------------------------ transforms ----
++
++/// Forward 4x4 core transform of residual r (raster) into w (raster).
++let fwd4 (r: int[]) (w: int[]) =
++    let t = Array.zeroCreate<int> 16
++    for y in 0 .. 3 do
++        let a = r.[4 * y] + r.[4 * y + 3]
++        let b = r.[4 * y + 1] + r.[4 * y + 2]
++        let c = r.[4 * y + 1] - r.[4 * y + 2]
++        let d = r.[4 * y] - r.[4 * y + 3]
++        t.[4 * y] <- a + b
++        t.[4 * y + 1] <- 2 * d + c
++        t.[4 * y + 2] <- a - b
++        t.[4 * y + 3] <- d - 2 * c
++    for x in 0 .. 3 do
++        let a = t.[x] + t.[12 + x]
++        let b = t.[4 + x] + t.[8 + x]
++        let c = t.[4 + x] - t.[8 + x]
++        let d = t.[x] - t.[12 + x]
++        w.[x] <- a + b
++        w.[4 + x] <- 2 * d + c
++        w.[8 + x] <- a - b
++        w.[12 + x] <- d - 2 * c
++
++/// Inverse 4x4 transform (8.5.12.2): d (raster, row-major) -> residual r.
++let inv4 (d: int[]) (r: int[]) =
++    let f = Array.zeroCreate<int> 16
++    for i in 0 .. 3 do
++        let d0, d1, d2, d3 = d.[4 * i], d.[4 * i + 1], d.[4 * i + 2], d.[4 * i + 3]
++        let e0 = d0 + d2
++        let e1 = d0 - d2
++        let e2 = (d1 >>> 1) - d3
++        let e3 = d1 + (d3 >>> 1)
++        f.[4 * i] <- e0 + e3
++        f.[4 * i + 1] <- e1 + e2
++        f.[4 * i + 2] <- e1 - e2
++        f.[4 * i + 3] <- e0 - e3
++    for j in 0 .. 3 do
++        let f0, f1, f2, f3 = f.[j], f.[4 + j], f.[8 + j], f.[12 + j]
++        let g0 = f0 + f2
++        let g1 = f0 - f2
++        let g2 = (f1 >>> 1) - f3
++        let g3 = f1 + (f3 >>> 1)
++        r.[j] <- (g0 + g3 + 32) >>> 6
++        r.[4 + j] <- (g1 + g2 + 32) >>> 6
++        r.[8 + j] <- (g1 - g2 + 32) >>> 6
++        r.[12 + j] <- (g0 - g3 + 32) >>> 6
++
++/// 4x4 Hadamard (luma DC): out = H * m * H.
++let had4 (m: int[]) (o: int[]) =
++    let t = Array.zeroCreate<int> 16
++    for y in 0 .. 3 do
++        let a, b, c, d = m.[4 * y], m.[4 * y + 1], m.[4 * y + 2], m.[4 * y + 3]
++        t.[4 * y] <- a + b + c + d
++        t.[4 * y + 1] <- a + b - c - d
++        t.[4 * y + 2] <- a - b - c + d
++        t.[4 * y + 3] <- a - b + c - d
++    for x in 0 .. 3 do
++        let a, b, c, d = t.[x], t.[4 + x], t.[8 + x], t.[12 + x]
++        o.[x] <- a + b + c + d
++        o.[4 + x] <- a + b - c - d
++        o.[8 + x] <- a - b - c + d
++        o.[12 + x] <- a - b + c - d
++
++/// Quantise one coefficient (forward; encoder choice of rounding).
++let inline private quant (w: int) (mf: int) (f: int) (qbits: int) =
++    if w >= 0 then (w * mf + f) >>> qbits else -((-w * mf + f) >>> qbits)
++
++/// Dequantise a 4x4 block's levels (scan order, from `start`) into d
++/// (raster), flat scaling (Flat_4x4_16), qp; d[0] left for the caller when start = 1.
++let dequant4 (lev: int[]) (start: int) (qp: int) (d: int[]) =
++    Array.Clear(d, 0, 16)
++    let q6, m = qp / 6, qp % 6
++    for k in start .. 15 do
++        let l = lev.[k]
++        if l <> 0 then
++            let r = zigzag.[k]
++            d.[r] <- (l * normAdjust.[m].[posClass r]) <<< q6
++
++// ------------------------------------------------------------ per-frame state ----
++
++/// Per-macroblock decoded state the neighbours, the entropy coders and the
++/// deblocking filter need.
++type FrameState(wMb: int, hMb: int) =
++    let n = wMb * hMb
++    member _.WMb = wMb
++    member _.HMb = hMb
++    member _.N = n
++    member val MbType = Array.zeroCreate<int> n
++    member val Slice = Array.create n -1
++    member val Qp = Array.zeroCreate<int> n
++    member val Cbp = Array.zeroCreate<int> n
++    /// Luma total coefficients per 4x4 block (raster x+4y); for I_16x16 the AC count.
++    member val NzY = Array.zeroCreate<int> (n * 16)
++    /// Chroma AC total coefficients: [mb*8 + comp*4 + raster 2x2].
++    member val NzC = Array.zeroCreate<int> (n * 8)
++    /// DC coded_block_flag: [mb*3 + (0 luma, 1 Cb, 2 Cr)].
++    member val CbfDc = Array.zeroCreate<int> (n * 3)
++    member val Mvx = Array.zeroCreate<int> n
++    member val Mvy = Array.zeroCreate<int> n
++    member val Ref = Array.create n -1
++    member val RefPicId = Array.create n -1
++    member val Mvdx = Array.zeroCreate<int> n
++    member val Mvdy = Array.zeroCreate<int> n
++    member val ChromaMode = Array.zeroCreate<int> n
++    member val I16Mode = Array.zeroCreate<int> n
++    /// Deblocking control of the MB's slice.
++    member val DbkIdc = Array.zeroCreate<int> n
++    member val DbkA = Array.zeroCreate<int> n
++    member val DbkB = Array.zeroCreate<int> n
++    member val ChromaOff = Array.zeroCreate<int> n
++    member val ChromaOff2 = Array.zeroCreate<int> n
++
++/// Statistics the PAK reports (MFC status registers / PAK stream-out).
++type SliceStats =
++    { mutable IntraMbs: int
++      mutable InterMbs: int
++      mutable SkipMbs: int
++      mutable Bins: int }
++
++// ------------------------------------------------------------ prediction ----
++
++/// Luma sample of a reference with edge replication (8.4.2.2.1 xInt/yInt clipping).
++let inline private refY (p: Pic) (x: int) (y: int) = int p.Y.[(clip3 0 (p.H - 1) y) * p.W + clip3 0 (p.W - 1) x]
++
++let inline private tap6 a b c d e f = a - 5 * b + 20 * c + 20 * d - 5 * e + f
++
++/// Quarter-sample luma interpolation (8.4.2.2.1, Table 8-12) at integer
++/// position (xi, yi) with fractional (xf, yf).
++let lumaQpel (p: Pic) (xi: int) (yi: int) (xf: int) (yf: int) =
++    let G x y = refY p x y
++    let b1 x y = tap6 (G (x - 2) y) (G (x - 1) y) (G x y) (G (x + 1) y) (G (x + 2) y) (G (x + 3) y)
++    let h1 x y = tap6 (G x (y - 2)) (G x (y - 1)) (G x y) (G x (y + 1)) (G x (y + 2)) (G x (y + 3))
++    let b x y = clip1 ((b1 x y + 16) >>> 5)
++    let h x y = clip1 ((h1 x y + 16) >>> 5)
++    let j x y =
++        let j1 = tap6 (b1 x (y - 2)) (b1 x (y - 1)) (b1 x y) (b1 x (y + 1)) (b1 x (y + 2)) (b1 x (y + 3))
++        clip1 ((j1 + 512) >>> 10)
++    let x, y = xi, yi
++    match xf, yf with
++    | 0, 0 -> G x y
++    | 0, 1 -> (G x y + h x y + 1) >>> 1
++    | 0, 2 -> h x y
++    | 0, 3 -> (G x (y + 1) + h x y + 1) >>> 1
++    | 1, 0 -> (G x y + b x y + 1) >>> 1
++    | 1, 1 -> (b x y + h x y + 1) >>> 1
++    | 1, 2 -> (h x y + j x y + 1) >>> 1
++    | 1, 3 -> (h x y + b x (y + 1) + 1) >>> 1
++    | 2, 0 -> b x y
++    | 2, 1 -> (b x y + j x y + 1) >>> 1
++    | 2, 2 -> j x y
++    | 2, 3 -> (j x y + b x (y + 1) + 1) >>> 1
++    | 3, 0 -> (G (x + 1) y + b x y + 1) >>> 1
++    | 3, 1 -> (b x y + h (x + 1) y + 1) >>> 1
++    | 3, 2 -> (j x y + h (x + 1) y + 1) >>> 1
++    | _ -> (h (x + 1) y + b x (y + 1) + 1) >>> 1
++
++/// 16x16 luma inter prediction for MB at (mx, my) pixels with mv in quarter samples.
++let predLuma16 (p: Pic) (mx: int) (my: int) (mvx: int) (mvy: int) (dst: int[]) =
++    let xf, yf = mvx &&& 3, mvy &&& 3
++    let bx, by = mx + (mvx >>> 2), my + (mvy >>> 2)
++    if xf = 0 && yf = 0 then
++        for y in 0 .. 15 do
++            for x in 0 .. 15 do dst.[16 * y + x] <- refY p (bx + x) (by + y)
++    else
++        for y in 0 .. 15 do
++            for x in 0 .. 15 do dst.[16 * y + x] <- lumaQpel p (bx + x) (by + y) xf yf
++
++/// 8x8 chroma inter prediction (8.4.2.2.2, 4:2:0 frame: 1/8 sample).
++let predChroma8 (p: Pic) (plane: byte[]) (cx: int) (cy: int) (mvx: int) (mvy: int) (dst: int[]) =
++    let w, h = p.W / 2, p.H / 2
++    let xf, yf = mvx &&& 7, mvy &&& 7
++    let bx, by = cx + (mvx >>> 3), cy + (mvy >>> 3)
++    let s x y = int plane.[(clip3 0 (h - 1) y) * w + clip3 0 (w - 1) x]
++    for y in 0 .. 7 do
++        for x in 0 .. 7 do
++            let xa, ya = bx + x, by + y
++            dst.[8 * y + x] <-
++                ((8 - xf) * (8 - yf) * s xa ya + xf * (8 - yf) * s (xa + 1) ya
++                 + (8 - xf) * yf * s xa (ya + 1) + xf * yf * s (xa + 1) (ya + 1) + 32) >>> 6
++
++// ------------------------------------------------------------ the slice encoder ----
++
++/// One macroblock's coded data.
++type private MbData() =
++    member val Type = MB_NONE with get, set
++    member val I16Mode = 0 with get, set
++    member val ChromaMode = 0 with get, set
++    member val Cbp = 0 with get, set
++    member val Mvx = 0 with get, set
++    member val Mvy = 0 with get, set
++    member val Mvdx = 0 with get, set
++    member val Mvdy = 0 with get, set
++    /// Luma DC levels (scan order, I_16x16).
++    member val Dc = Array.zeroCreate<int> 16
++    /// Luma levels per raster 4x4 block, scan order: [raster*16 + k].
++    member val Ac = Array.zeroCreate<int> 256
++    /// Chroma DC [comp*4 + k] and AC [(comp*4 + raster2x2)*16 + k].
++    member val CDc = Array.zeroCreate<int> 8
++    member val CAc = Array.zeroCreate<int> 128
++    member this.Clear() =
++        Array.Clear this.Dc
++        Array.Clear this.Ac
++        Array.Clear this.CDc
++        Array.Clear this.CAc
++
++type Encoder(fs: FrameState, src: Pic, recon: Pic, refs: Pic[], cfg: SliceCfg, sliceId: int, w: BitWriter) =
++    let wMb = fs.WMb
++    let W = src.W
++    let CW = W / 2
++    let qp = cfg.Qp
++    let stats = { IntraMbs = 0; InterMbs = 0; SkipMbs = 0; Bins = 0 }
++    let md = MbData()
++    // scratch
++    let pred = Array.zeroCreate<int> 256
++    let predCb = Array.zeroCreate<int> 64
++    let predCr = Array.zeroCreate<int> 64
++    let tmp16 = Array.zeroCreate<int> 16
++    let tmpW = Array.zeroCreate<int> 16
++    let tmpD = Array.zeroCreate<int> 16
++    let tmpR = Array.zeroCreate<int> 16
++    let cabacCtx = CabacCtx()
++    let mutable cabac : CabacEnc = Unchecked.defaultof<_>
++    let mutable skipRun = 0
++    // lambda for SAD-domain decisions (approximation of the HM/JM lambda)
++    let lambda = max 1 (int (0.85 * Math.Pow(2.0, float (qp - 12) / 6.0) + 0.5))
++
++    let avail (cur: int) (nb: int) = nb >= 0 && fs.Slice.[nb] = sliceId
++    let mbLeft (m: int) = if m % wMb > 0 then m - 1 else -1
++    let mbTop (m: int) = if m >= wMb then m - wMb else -1
++    let mbTopRight (m: int) = if m >= wMb && m % wMb < wMb - 1 then m - wMb + 1 else -1
++    let mbTopLeft (m: int) = if m >= wMb && m % wMb > 0 then m - wMb - 1 else -1
++    let isInter (m: int) = let t = fs.MbType.[m] in t = MB_P16 || t = MB_PSKIP
++    let availIntra (cur: int) (nb: int) = avail cur nb && not (cfg.ConstrainedIntra && isInter nb)
++
++    // ---------------------------------------------------- intra prediction
++    let i16Pred (m: int) (mode: int) (dst: int[]) =
++        let mx, my = (m % wMb) * 16, (m / wMb) * 16
++        let top x = int recon.Y.[(my - 1) * W + mx + x]
++        let left y = int recon.Y.[(my + y) * W + mx - 1]
++        let aT, aL = availIntra m (mbTop m), availIntra m (mbLeft m)
++        match mode with
++        | 0 -> if not aT then false else (for y in 0 .. 15 do (for x in 0 .. 15 do dst.[16 * y + x] <- top x)); true
++        | 1 -> if not aL then false else (for y in 0 .. 15 do (for x in 0 .. 15 do dst.[16 * y + x] <- left y)); true
++        | 2 ->
++            let v =
++                if aT && aL then ((Seq.sum (Seq.init 16 top)) + (Seq.sum (Seq.init 16 left)) + 16) >>> 5
++                elif aL then (Seq.sum (Seq.init 16 left) + 8) >>> 4
++                elif aT then (Seq.sum (Seq.init 16 top) + 8) >>> 4
++                else 128
++            Array.Fill(dst, v)
++            true
++        | _ ->
++            if not (aT && aL && availIntra m (mbTopLeft m)) then false
++            else
++                let tl = int recon.Y.[(my - 1) * W + mx - 1]
++                let t x = if x < 0 then tl else top x
++                let l y = if y < 0 then tl else left y
++                let mutable hh = 0
++                let mutable vv = 0
++                for i in 0 .. 7 do
++                    hh <- hh + (i + 1) * (t (8 + i) - t (6 - i))
++                    vv <- vv + (i + 1) * (l (8 + i) - l (6 - i))
++                let a = 16 * (l 15 + t 15)
++                let b = (5 * hh + 32) >>> 6
++                let c = (5 * vv + 32) >>> 6
++                for y in 0 .. 15 do
++                    for x in 0 .. 15 do dst.[16 * y + x] <- clip1 ((a + b * (x - 7) + c * (y - 7) + 16) >>> 5)
++                true
++
++    let chromaPred (m: int) (plane: byte[]) (mode: int) (dst: int[]) =
++        let cx, cy = (m % wMb) * 8, (m / wMb) * 8
++        let top x = int plane.[(cy - 1) * CW + cx + x]
++        let left y = int plane.[(cy + y) * CW + cx - 1]
++        let aT, aL = availIntra m (mbTop m), availIntra m (mbLeft m)
++        match mode with
++        | 0 ->
++            for b in 0 .. 3 do
++                let xo, yo = (b % 2) * 4, (b / 2) * 4
++                let sT () = top xo + top (xo + 1) + top (xo + 2) + top (xo + 3)
++                let sL () = left yo + left (yo + 1) + left (yo + 2) + left (yo + 3)
++                let v =
++                    if (xo = 0 && yo = 0) || (xo > 0 && yo > 0) then
++                        if aT && aL then (sT () + sL () + 4) >>> 3
++                        elif aL then (sL () + 2) >>> 2
++                        elif aT then (sT () + 2) >>> 2
++                        else 128
++                    elif xo > 0 then
++                        if aT then (sT () + 2) >>> 2 elif aL then (sL () + 2) >>> 2 else 128
++                    else
++                        if aL then (sL () + 2) >>> 2 elif aT then (sT () + 2) >>> 2 else 128
++                for y in 0 .. 3 do
++                    for x in 0 .. 3 do dst.[8 * (yo + y) + xo + x] <- v
++            true
++        | 1 -> if not aL then false else (for y in 0 .. 7 do (for x in 0 .. 7 do dst.[8 * y + x] <- left y)); true
++        | 2 -> if not aT then false else (for y in 0 .. 7 do (for x in 0 .. 7 do dst.[8 * y + x] <- top x)); true
++        | _ ->
++            if not (aT && aL && availIntra m (mbTopLeft m)) then false
++            else
++                let tl = int plane.[(cy - 1) * CW + cx - 1]
++                let t x = if x < 0 then tl else top x
++                let l y = if y < 0 then tl else left y
++                let mutable hh = 0
++                let mutable vv = 0
++                for i in 0 .. 3 do
++                    hh <- hh + (i + 1) * (t (4 + i) - t (2 - i))
++                    vv <- vv + (i + 1) * (l (4 + i) - l (2 - i))
++                let a = 16 * (l 7 + t 7)
++                let b = (34 * hh + 32) >>> 6
++                let c = (34 * vv + 32) >>> 6
++                for y in 0 .. 7 do
++                    for x in 0 .. 7 do dst.[8 * y + x] <- clip1 ((a + b * (x - 3) + c * (y - 3) + 16) >>> 5)
++                true
++
++    let sadLuma (m: int) (p: int[]) =
++        let mx, my = (m % wMb) * 16, (m / wMb) * 16
++        let mutable s = 0
++        for y in 0 .. 15 do
++            let row = (my + y) * W + mx
++            for x in 0 .. 15 do s <- s + abs (int src.Y.[row + x] - p.[16 * y + x])
++        s
++
++    // ---------------------------------------------------- residual coding
++    /// Luma residual of a 16x16 MB, I_16x16 style (DC Hadamard) or inter
++    /// (16 4x4 blocks).  Writes levels into md and reconstruction into recon.
++    let codeLuma (m: int) (intra16: bool) =
++        let mx, my = (m % wMb) * 16, (m / wMb) * 16
++        let q6 = qp / 6
++        let qbits = 15 + q6
++        let f = if intra16 then (1 <<< qbits) / 3 else (1 <<< qbits) / 6
++        let mf = quantMf.[qp % 6]
++        let wAll = Array.zeroCreate<int> 256
++        for r in 0 .. 15 do
++            let bx, by = (r % 4) * 4, (r / 4) * 4
++            for y in 0 .. 3 do
++                for x in 0 .. 3 do
++                    tmp16.[4 * y + x] <- int src.Y.[(my + by + y) * W + mx + bx + x] - pred.[16 * (by + y) + bx + x]
++            fwd4 tmp16 tmpW
++            Array.blit tmpW 0 wAll (16 * r) 16
++            let start = if intra16 then 1 else 0
++            for k in start .. 15 do
++                let rr = zigzag.[k]
++                md.Ac.[16 * r + k] <- quant tmpW.[rr] mf.[posClass rr] f qbits
++        // DC
++        let dcRec = Array.zeroCreate<int> 16
++        if intra16 then
++            for r in 0 .. 15 do tmp16.[r] <- wAll.[16 * r]
++            had4 tmp16 tmpW
++            for k in 0 .. 15 do
++                let v = tmpW.[zigzag.[k]] / 2
++                md.Dc.[k] <- quant v mf.[0] (2 * f) (qbits + 1)
++            // decoder: inverse Hadamard + DC scaling (8.5.10)
++            Array.Clear tmp16
++            for k in 0 .. 15 do tmp16.[zigzag.[k]] <- md.Dc.[k]
++            had4 tmp16 tmpW
++            let ls = 16 * normAdjust.[qp % 6].[0]
++            for r in 0 .. 15 do
++                dcRec.[r] <-
++                    if qp >= 36 then (tmpW.[r] * ls) <<< (q6 - 6)
++                    else (tmpW.[r] * ls + (1 <<< (5 - q6))) >>> (6 - q6)
++        // cbp + total coeff
++        let nz r = let mutable c = 0 in (for k in 0 .. 15 do if md.Ac.[16 * r + k] <> 0 then c <- c + 1); c
++        let mutable cbpL = 0
++        if intra16 then
++            let any = Seq.exists (fun r -> nz r > 0) (seq { 0 .. 15 })
++            cbpL <- if any then 15 else 0
++        else
++            for b8 in 0 .. 3 do
++                let rs = [| 0; 1; 4; 5 |] |> Array.map (fun o -> o + (b8 % 2) * 2 + (b8 / 2) * 8)
++                // drop an 8x8 holding only a few +-1 levels (cost not worth it)
++                let cnt = rs |> Array.sumBy nz
++                let big = rs |> Array.exists (fun r -> Seq.exists (fun k -> abs md.Ac.[16 * r + k] > 1) (seq { 0 .. 15 }))
++                if cnt > 0 && (big || cnt > 3) then cbpL <- cbpL ||| (1 <<< b8)
++                else for r in rs do Array.Clear(md.Ac, 16 * r, 16)
++        if intra16 && cbpL = 0 then
++            for r in 0 .. 15 do Array.Clear(md.Ac, 16 * r + 1, 15)
++        // reconstruct
++        for r in 0 .. 15 do
++            let bx, by = (r % 4) * 4, (r / 4) * 4
++            let lev = Array.sub md.Ac (16 * r) 16
++            dequant4 lev (if intra16 then 1 else 0) qp tmpD
++            if intra16 then tmpD.[0] <- dcRec.[r]
++            inv4 tmpD tmpR
++            for y in 0 .. 3 do
++                for x in 0 .. 3 do
++                    recon.Y.[(my + by + y) * W + mx + bx + x] <- byte (clip1 (pred.[16 * (by + y) + bx + x] + tmpR.[4 * y + x]))
++            fs.NzY.[16 * m + r] <- nz r
++        cbpL
++
++    /// Chroma residual (both components); returns CodedBlockPatternChroma.
++    let codeChroma (m: int) (intra: bool) =
++        let cx, cy = (m % wMb) * 8, (m / wMb) * 8
++        let mutable anyDc = false
++        let mutable anyAc = false
++        let recDc = Array.zeroCreate<int> 8
++        for comp in 0 .. 1 do
++            let plane, pr, recP = if comp = 0 then src.Cb, predCb, recon.Cb else src.Cr, predCr, recon.Cr
++            let qpc = chromaQp qp (if comp = 0 then cfg.ChromaQpOffset else cfg.ChromaQpOffset2)
++            let qbits = 15 + qpc / 6
++            let f = if intra then (1 <<< qbits) / 3 else (1 <<< qbits) / 6
++            let mf = quantMf.[qpc % 6]
++            let dcW = Array.zeroCreate<int> 4
++            for b in 0 .. 3 do
++                let bx, by = (b % 2) * 4, (b / 2) * 4
++                for y in 0 .. 3 do
++                    for x in 0 .. 3 do
++                        tmp16.[4 * y + x] <- int plane.[(cy + by + y) * CW + cx + bx + x] - pr.[8 * (by + y) + bx + x]
++                fwd4 tmp16 tmpW
++                dcW.[b] <- tmpW.[0]
++                for k in 1 .. 15 do
++                    let rr = zigzag.[k]
++                    let l = quant tmpW.[rr] mf.[posClass rr] f qbits
++                    md.CAc.[(comp * 4 + b) * 16 + k] <- l
++                    if l <> 0 then anyAc <- true
++            // 2x2 DC Hadamard
++            let c0 = dcW.[0] + dcW.[1] + dcW.[2] + dcW.[3]
++            let c1 = dcW.[0] - dcW.[1] + dcW.[2] - dcW.[3]
++            let c2 = dcW.[0] + dcW.[1] - dcW.[2] - dcW.[3]
++            let c3 = dcW.[0] - dcW.[1] - dcW.[2] + dcW.[3]
++            let lv = [| c0; c1; c2; c3 |] |> Array.map (fun v -> quant v mf.[0] (2 * f) (qbits + 1))
++            for k in 0 .. 3 do
++                md.CDc.[comp * 4 + k] <- lv.[k]
++                if lv.[k] <> 0 then anyDc <- true
++            // decoder DC (8.5.11)
++            let f0 = lv.[0] + lv.[1] + lv.[2] + lv.[3]
++            let f1 = lv.[0] - lv.[1] + lv.[2] - lv.[3]
++            let f2 = lv.[0] + lv.[1] - lv.[2] - lv.[3]
++            let f3 = lv.[0] - lv.[1] - lv.[2] + lv.[3]
++            let ls = 16 * normAdjust.[qpc % 6].[0]
++            let dq v = ((v * ls) <<< (qpc / 6)) >>> 5
++            recDc.[comp * 4] <- dq f0
++            recDc.[comp * 4 + 1] <- dq f1
++            recDc.[comp * 4 + 2] <- dq f2
++            recDc.[comp * 4 + 3] <- dq f3
++        let cbpC = if anyAc then 2 elif anyDc then 1 else 0
++        if cbpC < 2 then Array.Clear md.CAc
++        if cbpC = 0 then
++            Array.Clear md.CDc
++            Array.Clear recDc
++        for comp in 0 .. 1 do
++            let pr, recP = if comp = 0 then predCb, recon.Cb else predCr, recon.Cr
++            let qpc = chromaQp qp (if comp = 0 then cfg.ChromaQpOffset else cfg.ChromaQpOffset2)
++            for b in 0 .. 3 do
++                let bx, by = (b % 2) * 4, (b / 2) * 4
++                let lev = Array.sub md.CAc ((comp * 4 + b) * 16) 16
++                dequant4 lev 1 qpc tmpD
++                tmpD.[0] <- recDc.[comp * 4 + b]
++                inv4 tmpD tmpR
++                for y in 0 .. 3 do
++                    for x in 0 .. 3 do
++                        recP.[(cy + by + y) * CW + cx + bx + x] <- byte (clip1 (pr.[8 * (by + y) + bx + x] + tmpR.[4 * y + x]))
++                let mutable c = 0
++                for k in 1 .. 15 do if lev.[k] <> 0 then c <- c + 1
++                fs.NzC.[8 * m + comp * 4 + b] <- c
++            let mutable dcnz = 0
++            for k in 0 .. 3 do if md.CDc.[comp * 4 + k] <> 0 then dcnz <- 1
++            fs.CbfDc.[3 * m + 1 + comp] <- dcnz
++        cbpC
++
++    // ---------------------------------------------------- motion vector prediction
++    /// (available, refIdx, mvx, mvy) of a neighbouring MB for mv prediction.
++    let mvNb (cur: int) (nb: int) =
++        if not (avail cur nb) then struct (false, -1, 0, 0)
++        elif not (isInter nb) then struct (true, -1, 0, 0)
++        else struct (true, fs.Ref.[nb], fs.Mvx.[nb], fs.Mvy.[nb])
++    /// 16x16 mv predictor for refIdx (8.4.1.3).
++    let mvPred (m: int) (refIdx: int) =
++        let struct (aA, rA, xA, yA) = mvNb m (mbLeft m)
++        let struct (aB, rB, xB, yB) = mvNb m (mbTop m)
++        let struct (aC0, rC0, xC0, yC0) = mvNb m (mbTopRight m)
++        let struct (aC, rC, xC, yC) = if aC0 then struct (aC0, rC0, xC0, yC0) else mvNb m (mbTopLeft m)
++        if not aB && not aC && aA then struct (xA, yA)
++        else
++            let n = (if rA = refIdx then 1 else 0) + (if rB = refIdx then 1 else 0) + (if rC = refIdx then 1 else 0)
++            if n = 1 then
++                if rA = refIdx then struct (xA, yA) elif rB = refIdx then struct (xB, yB) else struct (xC, yC)
++            else
++                let med a b c = max (min a b) (min (max a b) c)
++                struct (med xA xB xC, med yA yB yC)
++    /// P_Skip motion vector (8.4.1.1).
++    let mvSkip (m: int) =
++        let l, t = mbLeft m, mbTop m
++        if not (avail m l) || not (avail m t) then struct (0, 0)
++        else
++            let struct (_, rA, xA, yA) = mvNb m l
++            let struct (_, rB, xB, yB) = mvNb m t
++            if (rA = 0 && xA = 0 && yA = 0) || (rB = 0 && xB = 0 && yB = 0) then struct (0, 0)
++            else mvPred m 0
++
++    // ---------------------------------------------------- entropy: CAVLC
++    let nzLumaNb (m: int) (r: int) (dir: int) =
++        // dir 0 = left, 1 = top; returns (available, count)
++        let x, y = r % 4, r / 4
++        if dir = 0 then
++            if x > 0 then struct (true, fs.NzY.[16 * m + r - 1])
++            else let nb = mbLeft m in if avail m nb then struct (true, (if fs.MbType.[nb] = MB_PSKIP then 0 else fs.NzY.[16 * nb + r + 3])) else struct (false, 0)
++        else
++            if y > 0 then struct (true, fs.NzY.[16 * m + r - 4])
++            else let nb = mbTop m in if avail m nb then struct (true, (if fs.MbType.[nb] = MB_PSKIP then 0 else fs.NzY.[16 * nb + r + 12])) else struct (false, 0)
++    let nzChromaNb (m: int) (comp: int) (b: int) (dir: int) =
++        let x, y = b % 2, b / 2
++        if dir = 0 then
++            if x > 0 then struct (true, fs.NzC.[8 * m + comp * 4 + b - 1])
++            else let nb = mbLeft m in if avail m nb then struct (true, (if fs.MbType.[nb] = MB_PSKIP then 0 else fs.NzC.[8 * nb + comp * 4 + b + 1])) else struct (false, 0)
++        else
++            if y > 0 then struct (true, fs.NzC.[8 * m + comp * 4 + b - 2])
++            else let nb = mbTop m in if avail m nb then struct (true, (if fs.MbType.[nb] = MB_PSKIP then 0 else fs.NzC.[8 * nb + comp * 4 + b + 2])) else struct (false, 0)
++    let nC (struct (aA: bool, nA: int)) (struct (aB: bool, nB: int)) =
++        if aA && aB then (nA + nB + 1) >>> 1 elif aA then nA elif aB then nB else 0
++
++    /// residual_block_cavlc for levels coeff[0..maxNum-1] (scan order).
++    let cavlcBlock (coeff: int[]) (off: int) (maxNum: int) (nc: int) =
++        let mutable total = 0
++        let mutable last = -1
++        for i in 0 .. maxNum - 1 do
++            if coeff.[off + i] <> 0 then
++                total <- total + 1
++                last <- i
++        // levels in reverse scan order
++        let lv = Array.zeroCreate<int> total
++        let pos = Array.zeroCreate<int> total
++        let mutable j = 0
++        for i in maxNum - 1 .. -1 .. 0 do
++            if coeff.[off + i] <> 0 then
++                lv.[j] <- coeff.[off + i]
++                pos.[j] <- i
++                j <- j + 1
++        let mutable t1 = 0
++        while t1 < total && t1 < 3 && abs lv.[t1] = 1 do t1 <- t1 + 1
++        if nc = -1 then
++            w.U(chromaDcCoeffTokenLen.[4 * total + t1], uint32 chromaDcCoeffTokenBits.[4 * total + t1])
++        else
++            let tab = if nc < 2 then 0 elif nc < 4 then 1 elif nc < 8 then 2 else 3
++            w.U(coeffTokenLen.[tab * 68 + 4 * total + t1], uint32 coeffTokenBits.[tab * 68 + 4 * total + t1])
++        if total > 0 then
++            for i in 0 .. t1 - 1 do w.Bit(if lv.[i] < 0 then 1 else 0)
++            let mutable sl = if total > 10 && t1 < 3 then 1 else 0
++            for i in t1 .. total - 1 do
++                let l = lv.[i]
++                let mutable code = if l > 0 then 2 * l - 2 else -2 * l - 1
++                if i = t1 && t1 < 3 then code <- code - 2
++                let escape (v: int) =
++                    // levelCode beyond prefix 15's range: prefix >= 16 (8-bit allows up to 15)
++                    let mutable p = 16
++                    while v - ((1 <<< (p - 3)) - 4096) >= (1 <<< (p - 3)) do p <- p + 1
++                    w.U(p, 0u)
++                    w.Bit 1
++                    w.U(p - 3, uint32 (v - ((1 <<< (p - 3)) - 4096)))
++                if sl = 0 then
++                    if code < 14 then
++                        w.U(code, 0u); w.Bit 1
++                    elif code < 30 then
++                        w.U(14, 0u); w.Bit 1; w.U(4, uint32 (code - 14))
++                    else
++                        let v = code - 30
++                        if v < 4096 then (w.U(15, 0u); w.Bit 1; w.U(12, uint32 v)) else escape v
++                else
++                    if code < (15 <<< sl) then
++                        w.U(code >>> sl, 0u); w.Bit 1; w.U(sl, uint32 (code &&& ((1 <<< sl) - 1)))
++                    else
++                        let v = code - (15 <<< sl)
++                        if v < 4096 then (w.U(15, 0u); w.Bit 1; w.U(12, uint32 v)) else escape v
++                if sl = 0 then sl <- 1
++                if abs l > (3 <<< (sl - 1)) && sl < 6 then sl <- sl + 1
++            if total < maxNum then
++                let tz = last + 1 - total
++                if nc = -1 then
++                    w.U(chromaDcTotalZerosLen.[4 * (total - 1) + tz], uint32 chromaDcTotalZerosBits.[4 * (total - 1) + tz])
++                else
++                    w.U(totalZerosLen.[16 * (total - 1) + tz], uint32 totalZerosBits.[16 * (total - 1) + tz])
++                let mutable zl = tz
++                for i in 0 .. total - 2 do
++                    if zl > 0 then
++                        let run = pos.[i] - pos.[i + 1] - 1
++                        let ti = 16 * (min zl 7 - 1) + run
++                        w.U(runLen.[ti], uint32 runBits.[ti])
++                        zl <- zl - run
++        total
++
++    let cavlcResidual (m: int) =
++        let i16 = md.Type = MB_I16
++        if i16 then
++            cavlcBlock md.Dc 0 16 (nC (nzLumaNb m 0 0) (nzLumaNb m 0 1)) |> ignore
++        for b8 in 0 .. 3 do
++            if md.Cbp &&& (1 <<< b8) <> 0 then
++                for b4 in 0 .. 3 do
++                    let r = blkRaster.[b8 * 4 + b4]
++                    let nc = nC (nzLumaNb m r 0) (nzLumaNb m r 1)
++                    if i16 then cavlcBlock md.Ac (16 * r + 1) 15 nc |> ignore
++                    else cavlcBlock md.Ac (16 * r) 16 nc |> ignore
++        let cbpC = md.Cbp >>> 4
++        if cbpC > 0 then
++            for comp in 0 .. 1 do cavlcBlock md.CDc (comp * 4) 4 -1 |> ignore
++        if cbpC = 2 then
++            for comp in 0 .. 1 do
++                for b in 0 .. 3 do
++                    let nc = nC (nzChromaNb m comp b 0) (nzChromaNb m comp b 1)
++                    cavlcBlock md.CAc ((comp * 4 + b) * 16 + 1) 15 nc |> ignore
++
++    let cavlcMb (m: int) =
++        if cfg.Kind = SliceP then
++            w.Ue skipRun
++            skipRun <- 0
++        match md.Type with
++        | t when t = MB_I16 ->
++            let cbpL = if md.Cbp &&& 15 <> 0 then 1 else 0
++            let mbType = 1 + md.I16Mode + 4 * (md.Cbp >>> 4) + 12 * cbpL
++            w.Ue(if cfg.Kind = SliceP then 5 + mbType else mbType)
++            w.Ue md.ChromaMode
++            w.Se 0                                          // mb_qp_delta
++            cavlcResidual m
++        | _ ->
++            w.Ue 0                                          // P_L0_16x16
++            if cfg.NumRefL0 > 1 then
++                if cfg.NumRefL0 = 2 then w.Bit 1 else w.Ue 0 // ref_idx_l0 = 0, te(v)
++            w.Se md.Mvdx
++            w.Se md.Mvdy
++            w.Ue cbpInterCode.[md.Cbp]
++            if md.Cbp &&& 15 <> 0 && cfg.Transform8x8Mode then w.Bit 0
++            if md.Cbp <> 0 then
++                w.Se 0
++                cavlcResidual m
++
++    // ---------------------------------------------------- entropy: CABAC
++    let cbfLuma (m: int) (r: int) (dir: int) (curIntra: bool) =
++        let x, y = r % 4, r / 4
++        let inMb = if dir = 0 then x > 0 else y > 0
++        if inMb then
++            let rn = if dir = 0 then r - 1 else r - 4
++            let b8n = (rn % 4) / 2 + 2 * ((rn / 4) / 2)
++            if md.Cbp &&& (1 <<< b8n) = 0 then 0 else (if fs.NzY.[16 * m + rn] > 0 then 1 else 0)
++        else
++            let nb = if dir = 0 then mbLeft m else mbTop m
++            if not (avail m nb) then (if curIntra then 1 else 0)
++            elif fs.MbType.[nb] = MB_PSKIP then 0
++            else
++                let rn = if dir = 0 then r + 3 else r + 12
++                let b8n = (rn % 4) / 2 + 2 * ((rn / 4) / 2)
++                if fs.Cbp.[nb] &&& (1 <<< b8n) = 0 then 0 else (if fs.NzY.[16 * nb + rn] > 0 then 1 else 0)
++    let cbfChromaAc (m: int) (comp: int) (b: int) (dir: int) (curIntra: bool) =
++        let x, y = b % 2, b / 2
++        let inMb = if dir = 0 then x > 0 else y > 0
++        if inMb then (if fs.NzC.[8 * m + comp * 4 + (if dir = 0 then b - 1 else b - 2)] > 0 then 1 else 0)
++        else
++            let nb = if dir = 0 then mbLeft m else mbTop m
++            if not (avail m nb) then (if curIntra then 1 else 0)
++            elif fs.MbType.[nb] = MB_PSKIP || (fs.Cbp.[nb] >>> 4) <> 2 then 0
++            else (if fs.NzC.[8 * nb + comp * 4 + (if dir = 0 then b + 1 else b + 2)] > 0 then 1 else 0)
++    let cbfDcNb (m: int) (idx: int) (dir: int) (curIntra: bool) =
++        let nb = if dir = 0 then mbLeft m else mbTop m
++        if not (avail m nb) then (if curIntra then 1 else 0)
++        elif idx = 0 then (if fs.MbType.[nb] = MB_I16 then fs.CbfDc.[3 * nb] else 0)
++        elif fs.MbType.[nb] = MB_PSKIP || (fs.Cbp.[nb] >>> 4) = 0 then 0
++        else fs.CbfDc.[3 * nb + idx]
++
++    let cbfOff = [| 0; 4; 8; 12; 16 |]
++    let sigOff = [| 0; 15; 29; 44; 47 |]
++    let absOff = [| 0; 10; 20; 30; 39 |]
++    let cabacBlock (coeff: int[]) (off: int) (maxNum: int) (cat: int) (cbfInc: int) =
++        let mutable last = -1
++        for i in 0 .. maxNum - 1 do if coeff.[off + i] <> 0 then last <- i
++        cabac.Decision(85 + cbfOff.[cat] + cbfInc, (if last >= 0 then 1 else 0))
++        if last >= 0 then
++            let mutable i = 0
++            let mutable fin = false
++            while not fin && i < maxNum - 1 do
++                let inc = if cat = 3 then min i 2 else i
++                let sigf = if coeff.[off + i] <> 0 then 1 else 0
++                cabac.Decision(105 + sigOff.[cat] + inc, sigf)
++                if sigf = 1 then
++                    let isLast = if i = last then 1 else 0
++                    cabac.Decision(166 + sigOff.[cat] + inc, isLast)
++                    if isLast = 1 then fin <- true
++                i <- i + 1
++            let mutable eq1 = 0
++            let mutable gt1 = 0
++            let c3 = if cat = 3 then 1 else 0
++            for k in last .. -1 .. 0 do
++                let l = coeff.[off + k]
++                if l <> 0 then
++                    let a = abs l - 1
++                    let b = 227 + absOff.[cat]
++                    cabac.Decision(b + (if gt1 <> 0 then 0 else min 4 (1 + eq1)), (if a > 0 then 1 else 0))
++                    if a > 0 then
++                        let ctx2 = b + 5 + min (4 - c3) gt1
++                        let pre = min a 14
++                        for _ in 2 .. pre do cabac.Decision(ctx2, 1)
++                        if a < 14 then cabac.Decision(ctx2, 0)
++                        else
++                            // UEG0 suffix, bypass
++                            let mutable v = a - 14
++                            let mutable kk = 0
++                            while v >= (1 <<< kk) do
++                                cabac.Bypass 1
++                                v <- v - (1 <<< kk)
++                                kk <- kk + 1
++                            cabac.Bypass 0
++                            for bit in kk - 1 .. -1 .. 0 do cabac.Bypass((v >>> bit) &&& 1)
++                    cabac.Bypass(if l < 0 then 1 else 0)
++                    if a = 0 then eq1 <- eq1 + 1 else gt1 <- gt1 + 1
++
++    let cabacResidual (m: int) =
++        let intra = md.Type = MB_I16
++        if intra then
++            cabacBlock md.Dc 0 16 0 (cbfDcNb m 0 0 true + 2 * cbfDcNb m 0 1 true)
++        for b8 in 0 .. 3 do
++            if md.Cbp &&& (1 <<< b8) <> 0 then
++                for b4 in 0 .. 3 do
++                    let r = blkRaster.[b8 * 4 + b4]
++                    let inc = cbfLuma m r 0 intra + 2 * cbfLuma m r 1 intra
++                    if intra then cabacBlock md.Ac (16 * r + 1) 15 1 inc
++                    else cabacBlock md.Ac (16 * r) 16 2 inc
++        let cbpC = md.Cbp >>> 4
++        if cbpC > 0 then
++            for comp in 0 .. 1 do
++                cabacBlock md.CDc (comp * 4) 4 3 (cbfDcNb m (1 + comp) 0 intra + 2 * cbfDcNb m (1 + comp) 1 intra)
++        if cbpC = 2 then
++            for comp in 0 .. 1 do
++                for b in 0 .. 3 do
++                    let inc = cbfChromaAc m comp b 0 intra + 2 * cbfChromaAc m comp b 1 intra
++                    cabacBlock md.CAc ((comp * 4 + b) * 16 + 1) 15 4 inc
++
++    let cabacMvd (ctxBase: int) (v: int) (sumAbs: int) =
++        let a = abs v
++        let inc0 = if sumAbs < 3 then 0 elif sumAbs > 32 then 2 else 1
++        let pre = min a 9
++        // TU prefix, cMax 9: ctxIdxInc 0 (by neighbours), then 3,4,5,6,6,...
++        for i in 0 .. pre - 1 do
++            let inc = if i = 0 then inc0 else min 6 (i + 2)
++            cabac.Decision(ctxBase + inc, 1)
++        if pre < 9 then
++            let inc = if pre = 0 then inc0 else min 6 (pre + 2)
++            cabac.Decision(ctxBase + inc, 0)
++        else
++            let mutable s = a - 9
++            let mutable k = 3
++            while s >= (1 <<< k) do
++                cabac.Bypass 1
++                s <- s - (1 <<< k)
++                k <- k + 1
++            cabac.Bypass 0
++            for bit in k - 1 .. -1 .. 0 do cabac.Bypass((s >>> bit) &&& 1)
++        if a <> 0 then cabac.Bypass(if v < 0 then 1 else 0)
++
++    let cabacCbp (m: int) =
++        let cbp = md.Cbp
++        let lumaBitOf (nb: int) (b8: int) =
++            // condTermFlagN for the luma prefix (9.3.3.1.1.4)
++            if nb < 0 then 0
++            elif nb = m then (if cbp &&& (1 <<< b8) <> 0 then 0 else 1)
++            elif not (avail m nb) then 0
++            elif fs.MbType.[nb] <> MB_PSKIP && fs.Cbp.[nb] &&& (1 <<< b8) <> 0 then 0
++            else 1
++        for b8 in 0 .. 3 do
++            let bx, by = b8 % 2, b8 / 2
++            let condA = if bx > 0 then lumaBitOf m (b8 - 1) else lumaBitOf (mbLeft m) (b8 + 1)
++            let condB = if by > 0 then lumaBitOf m (b8 - 2) else lumaBitOf (mbTop m) (b8 + 2)
++            cabac.Decision(73 + condA + 2 * condB, (cbp >>> b8) &&& 1)
++        let cc = cbp >>> 4
++        let chromaCond (nb: int) (two: bool) =
++            if not (avail m nb) then 0
++            elif fs.MbType.[nb] = MB_PSKIP then 0
++            else let c = fs.Cbp.[nb] >>> 4 in if (if two then c = 2 else c <> 0) then 1 else 0
++        let a0 = chromaCond (mbLeft m) false
++        let b0 = chromaCond (mbTop m) false
++        cabac.Decision(77 + a0 + 2 * b0, (if cc > 0 then 1 else 0))
++        if cc > 0 then
++            let a1 = chromaCond (mbLeft m) true
++            let b1 = chromaCond (mbTop m) true
++            cabac.Decision(77 + 4 + a1 + 2 * b1, (if cc = 2 then 1 else 0))
++
++    let cabacI16Type (m: int) (inP: bool) =
++        let cbpL = if md.Cbp &&& 15 <> 0 then 1 else 0
++        let cc = md.Cbp >>> 4
++        let pm = md.I16Mode
++        if not inP then
++            let cond nb = if avail m nb && fs.MbType.[nb] = MB_I16 then 1 else 0   // != I_NxN
++            cabac.Decision(3 + cond (mbLeft m) + cond (mbTop m), 1)
++            cabac.Terminate 0
++            cabac.Decision(3 + 3, cbpL)
++            cabac.Decision(3 + 4, (if cc <> 0 then 1 else 0))
++            if cc <> 0 then cabac.Decision(3 + 5, (if cc = 2 then 1 else 0))
++            cabac.Decision(3 + 6, pm >>> 1)
++            cabac.Decision(3 + 7, pm &&& 1)
++        else
++            cabac.Decision(14, 1)                         // prefix: intra
++            cabac.Decision(17, 1)                         // suffix b0: not I_NxN
++            cabac.Terminate 0
++            cabac.Decision(17 + 1, cbpL)
++            cabac.Decision(17 + 2, (if cc <> 0 then 1 else 0))
++            if cc <> 0 then cabac.Decision(17 + 2, (if cc = 2 then 1 else 0))
++            cabac.Decision(17 + 3, pm >>> 1)
++            cabac.Decision(17 + 3, pm &&& 1)
++
++    let cabacSkipFlag (m: int) (skip: int) =
++        let cond nb = if avail m nb && fs.MbType.[nb] <> MB_PSKIP then 1 else 0
++        cabac.Decision(11 + cond (mbLeft m) + cond (mbTop m), skip)
++
++    let cabacMb (m: int) =
++        if cfg.Kind = SliceP then cabacSkipFlag m 0
++        match md.Type with
++        | t when t = MB_I16 ->
++            cabacI16Type m (cfg.Kind = SliceP)
++            // intra_chroma_pred_mode, TU cMax 3
++            let cond nb = if avail m nb && fs.MbType.[nb] = MB_I16 && fs.ChromaMode.[nb] <> 0 then 1 else 0
++            let cm = md.ChromaMode
++            cabac.Decision(64 + cond (mbLeft m) + cond (mbTop m), (if cm > 0 then 1 else 0))
++            if cm > 0 then
++                cabac.Decision(64 + 3, (if cm > 1 then 1 else 0))
++                if cm > 1 then cabac.Decision(64 + 3, (if cm > 2 then 1 else 0))
++            cabac.Decision(60, 0)                         // mb_qp_delta = 0
++            cabacResidual m
++        | _ ->
++            cabac.Decision(14, 0)                         // P_L0_16x16: 0 0 0
++            cabac.Decision(15, 0)
++            cabac.Decision(16, 0)
++            if cfg.NumRefL0 > 1 then cabac.Decision(54, 0) // ref_idx_l0 = 0 (neighbours never > 0)
++            let absN (arr: int[]) nb = if avail m nb && fs.MbType.[nb] = MB_P16 then abs arr.[nb] else 0
++            cabacMvd 40 md.Mvdx (absN fs.Mvdx (mbLeft m) + absN fs.Mvdx (mbTop m))
++            cabacMvd 47 md.Mvdy (absN fs.Mvdy (mbLeft m) + absN fs.Mvdy (mbTop m))
++            cabacCbp m
++            if md.Cbp &&& 15 <> 0 && cfg.Transform8x8Mode then cabac.Decision(399, 0)
++            if md.Cbp <> 0 then
++                cabac.Decision(60, 0)
++                cabacResidual m
++
++    // ---------------------------------------------------- decisions
++    let commit (m: int) =
++        fs.MbType.[m] <- md.Type
++        fs.Qp.[m] <- qp
++        fs.Cbp.[m] <- md.Cbp
++        fs.I16Mode.[m] <- md.I16Mode
++        fs.ChromaMode.[m] <- md.ChromaMode
++        let inter = md.Type = MB_P16 || md.Type = MB_PSKIP
++        fs.Mvx.[m] <- (if inter then md.Mvx else 0)
++        fs.Mvy.[m] <- (if inter then md.Mvy else 0)
++        fs.Ref.[m] <- (if inter then 0 else -1)
++        fs.RefPicId.[m] <- (if inter then refs.[0].Id else -1)
++        fs.Mvdx.[m] <- (if md.Type = MB_P16 then md.Mvdx else 0)
++        fs.Mvdy.[m] <- (if md.Type = MB_P16 then md.Mvdy else 0)
++        fs.CbfDc.[3 * m] <- (if md.Type = MB_I16 && Array.exists ((<>) 0) md.Dc then 1 else 0)
++        if md.Type = MB_PSKIP then
++            Array.Clear(fs.NzY, 16 * m, 16)
++            Array.Clear(fs.NzC, 8 * m, 8)
++            fs.CbfDc.[3 * m + 1] <- 0
++            fs.CbfDc.[3 * m + 2] <- 0
++
++    /// Best I_16x16 luma mode by SAD; leaves its prediction in `pred`.
++    let pickI16 (m: int) =
++        let mutable best = -1
++        let mutable bestSad = Int32.MaxValue
++        let tmp = Array.zeroCreate<int> 256
++        for mode in [ 2; 0; 1; 3 ] do
++            if i16Pred m mode tmp then
++                let s = sadLuma m tmp
++                if s < bestSad then
++                    bestSad <- s
++                    best <- mode
++        i16Pred m best pred |> ignore
++        struct (best, bestSad)
++
++    let codeIntraMb (m: int) (mode: int) =
++        md.Clear()
++        i16Pred m mode pred |> ignore
++        md.Type <- MB_I16
++        md.I16Mode <- mode
++        fs.MbType.[m] <- MB_I16          // so availability of this MB is "intra" for chroma pred decisions
++        let cbpL = codeLuma m true
++        // chroma mode by SAD over both components
++        let cx, cy = (m % wMb) * 8, (m / wMb) * 8
++        let mutable bestC = 0
++        let mutable bestS = Int32.MaxValue
++        let tb = Array.zeroCreate<int> 64
++        let tr = Array.zeroCreate<int> 64
++        for cm in 0 .. 3 do
++            if chromaPred m recon.Cb cm tb && chromaPred m recon.Cr cm tr then
++                let mutable s = 0
++                for y in 0 .. 7 do
++                    for x in 0 .. 7 do
++                        s <- s + abs (int src.Cb.[(cy + y) * CW + cx + x] - tb.[8 * y + x])
++                             + abs (int src.Cr.[(cy + y) * CW + cx + x] - tr.[8 * y + x])
++                if s < bestS then
++                    bestS <- s
++                    bestC <- cm
++        chromaPred m recon.Cb bestC predCb |> ignore
++        chromaPred m recon.Cr bestC predCr |> ignore
++        md.ChromaMode <- bestC
++        let cbpC = codeChroma m true
++        md.Cbp <- cbpL ||| (cbpC <<< 4)
++
++    let sadMv (m: int) (mvx: int) (mvy: int) (limit: int) =
++        let mx, my = (m % wMb) * 16, (m / wMb) * 16
++        let r = refs.[0]
++        let xf, yf = mvx &&& 3, mvy &&& 3
++        let bx, by = mx + (mvx >>> 2), my + (mvy >>> 2)
++        let mutable s = 0
++        let mutable y = 0
++        while y < 16 && s < limit do
++            let row = (my + y) * W + mx
++            for x in 0 .. 15 do
++                let p = if xf = 0 && yf = 0 then refY r (bx + x) (by + y) else lumaQpel r (bx + x) (by + y) xf yf
++                s <- s + abs (int src.Y.[row + x] - p)
++            y <- y + 1
++        s
++
++    let seBits (v: int) = let x = uint32 (if v > 0 then 2 * v - 1 else -2 * v) + 1u in 2 * (32 - Numerics.BitOperations.LeadingZeroCount x) - 1
++
++    /// Motion search: predictor candidates + small diamond at full pel, then
++    /// half- and quarter-pel refinement.  Cost = SAD + lambda * mvd bits.
++    let motionSearch (m: int) (struct (px: int, py: int)) =
++        let mx, my = (m % wMb) * 16, (m / wMb) * 16
++        let range = 64 * 4                                   // +-64 full pels
++        let clampMv (v: int) (pos: int) (size: int) = clip3 (-(pos + 16 + 32) * 4) ((size - pos + 32) * 4) v
++        let cost (x: int) (y: int) best =
++            let c = lambda * (seBits (x - px) + seBits (y - py))
++            if c >= best then Int32.MaxValue else c + sadMv m x y (best - c)
++        let bxr, byr = ref 0, ref 0
++        let bcr = ref (cost 0 0 Int32.MaxValue)
++        let tryMv x y =
++            let x = clampMv (clip3 (-range) range x) mx W
++            let y = clampMv (clip3 (-range) range y) my src.H
++            let c = cost x y bcr.Value
++            if c < bcr.Value then
++                bcr.Value <- c
++                bxr.Value <- x
++                byr.Value <- y
++                true
++            else false
++        tryMv ((px + 2) &&& ~~~3) ((py + 2) &&& ~~~3) |> ignore
++        let nb = [ mbLeft m; mbTop m; mbTopRight m ]
++        for n in nb do
++            if avail m n && isInter n then tryMv ((fs.Mvx.[n] + 2) &&& ~~~3) ((fs.Mvy.[n] + 2) &&& ~~~3) |> ignore
++        // diamond at full pel
++        let mutable step = 8
++        while step >= 1 do
++            let mutable moved = true
++            let mutable iters = 0
++            while moved && iters < 16 do
++                moved <- false
++                let cx, cy = bxr.Value, byr.Value
++                for (dx, dy) in [ (step, 0); (-step, 0); (0, step); (0, -step) ] do
++                    if tryMv (cx + 4 * dx) (cy + 4 * dy) then moved <- true
++                iters <- iters + 1
++            step <- step / 2
++        // sub-pel
++        for s in [ 2; 1 ] do
++            let cx, cy = bxr.Value, byr.Value
++            for dy in -1 .. 1 do
++                for dx in -1 .. 1 do
++                    if dx <> 0 || dy <> 0 then tryMv (cx + s * dx) (cy + s * dy) |> ignore
++        struct (bxr.Value, byr.Value, bcr.Value)
++
++    let codeInterMb (m: int) (mvx: int) (mvy: int) (struct (px: int, py: int)) =
++        md.Clear()
++        let mx, my = (m % wMb) * 16, (m / wMb) * 16
++        predLuma16 refs.[0] mx my mvx mvy pred
++        predChroma8 refs.[0] refs.[0].Cb (mx / 2) (my / 2) mvx mvy predCb
++        predChroma8 refs.[0] refs.[0].Cr (mx / 2) (my / 2) mvx mvy predCr
++        md.Type <- MB_P16
++        md.Mvx <- mvx
++        md.Mvy <- mvy
++        md.Mvdx <- mvx - px
++        md.Mvdy <- mvy - py
++        let cbpL = codeLuma m false
++        let cbpC = codeChroma m false
++        md.Cbp <- cbpL ||| (cbpC <<< 4)
++
++    member _.Stats = stats
++
++    /// Encode MBs cfg.FirstMb .. cfg.EndMb-1 as slice_data (after the slice
++    /// header bits already in the writer).
++    member this.Run() =
++        if cfg.Cabac then
++            w.AlignOne()                                    // cabac_alignment_one_bit
++            cabacCtx.Init(qp, (if cfg.Kind = SliceI then -1 else cfg.CabacInitIdc))
++            cabac <- CabacEnc(w, cabacCtx)
++        for m in cfg.FirstMb .. cfg.EndMb - 1 do
++            fs.Slice.[m] <- sliceId
++            fs.Qp.[m] <- qp
++            fs.DbkIdc.[m] <- cfg.DisableDbk
++            fs.DbkA.[m] <- cfg.AlphaOffsetDiv2 * 2
++            fs.DbkB.[m] <- cfg.BetaOffsetDiv2 * 2
++            fs.ChromaOff.[m] <- cfg.ChromaQpOffset
++            fs.ChromaOff2.[m] <- cfg.ChromaQpOffset2
++            let mutable skip = false
++            match cfg.Kind with
++            | SliceI ->
++                let struct (mode, _) = pickI16 m
++                codeIntraMb m mode
++                stats.IntraMbs <- stats.IntraMbs + 1
++            | SliceP ->
++                let mvp = mvPred m 0
++                let struct (sx, sy) = mvSkip m
++                // P_Skip if the skip prediction leaves nothing to code
++                md.Clear()
++                fs.MbType.[m] <- MB_P16
++                codeInterMb m sx sy mvp
++                if md.Cbp = 0 && md.Mvx = sx && md.Mvy = sy then
++                    md.Type <- MB_PSKIP
++                    skip <- true
++                else
++                    let struct (bx, by, bc) = motionSearch m mvp
++                    let struct (imode, isad) = if cfg.AllowIntraInP then pickI16 m else struct (-1, Int32.MaxValue)
++                    if imode >= 0 && isad + 6 * lambda < bc then
++                        codeIntraMb m imode
++                    else
++                        codeInterMb m bx by mvp
++                        if md.Cbp = 0 && bx = sx && by = sy then
++                            md.Type <- MB_PSKIP
++                            skip <- true
++                if skip then
++                    // reconstruct as P_Skip: prediction only
++                    let mx, my = (m % wMb) * 16, (m / wMb) * 16
++                    predLuma16 refs.[0] mx my sx sy pred
++                    predChroma8 refs.[0] refs.[0].Cb (mx / 2) (my / 2) sx sy predCb
++                    predChroma8 refs.[0] refs.[0].Cr (mx / 2) (my / 2) sx sy predCr
++                    for y in 0 .. 15 do
++                        for x in 0 .. 15 do recon.Y.[(my + y) * W + mx + x] <- byte pred.[16 * y + x]
++                    for y in 0 .. 7 do
++                        for x in 0 .. 7 do
++                            recon.Cb.[(my / 2 + y) * CW + mx / 2 + x] <- byte predCb.[8 * y + x]
++                            recon.Cr.[(my / 2 + y) * CW + mx / 2 + x] <- byte predCr.[8 * y + x]
++                    md.Mvx <- sx
++                    md.Mvy <- sy
++                    md.Cbp <- 0
++                    stats.SkipMbs <- stats.SkipMbs + 1
++                elif md.Type = MB_I16 then stats.IntraMbs <- stats.IntraMbs + 1
++                else stats.InterMbs <- stats.InterMbs + 1
++            commit m
++            // entropy
++            if cfg.Cabac then
++                if skip then cabacSkipFlag m 1 else cabacMb m
++                cabac.Terminate(if m = cfg.EndMb - 1 then 1 else 0)
++            else
++                if skip then skipRun <- skipRun + 1 else cavlcMb m
++        if cfg.Cabac then
++            stats.Bins <- cabac.Bins
++            w.AlignZero()                                   // after the stop bit written by the flush
++        else
++            if skipRun > 0 then w.Ue skipRun
++            w.Trailing()
++
++// ------------------------------------------------------------ deblocking (8.7) ----
++
++let private bsOf (fs: FrameState) (mp: int) (rp: int) (mq: int) (rq: int) (mbEdge: bool) =
++    if fs.MbType.[mp] = MB_I16 || fs.MbType.[mq] = MB_I16 then (if mbEdge then 4 else 3)
++    elif fs.NzY.[16 * mp + rp] > 0 || fs.NzY.[16 * mq + rq] > 0 then 2
++    elif fs.RefPicId.[mp] <> fs.RefPicId.[mq] then 1
++    elif abs (fs.Mvx.[mp] - fs.Mvx.[mq]) >= 4 || abs (fs.Mvy.[mp] - fs.Mvy.[mq]) >= 4 then 1
++    else 0
++
++/// Filter one line of samples across an edge: q0 at index q, step between samples.
++let private filterLine (a: byte[]) (q: int) (step: int) (bS: int) (alpha: int) (beta: int) (indexA: int) (chroma: bool) =
++    let p0 = int a.[q - step]
++    let p1 = int a.[q - 2 * step]
++    let q0 = int a.[q]
++    let q1 = int a.[q + step]
++    if bS > 0 && abs (p0 - q0) < alpha && abs (p1 - p0) < beta && abs (q1 - q0) < beta then
++        if bS < 4 then
++            let tc0 = tc0Tab.[4 * indexA + bS]
++            if chroma then
++                let tc = tc0 + 1
++                let delta = clip3 -tc tc ((((q0 - p0) <<< 2) + (p1 - q1) + 4) >>> 3)
++                a.[q - step] <- byte (clip1 (p0 + delta))
++                a.[q] <- byte (clip1 (q0 - delta))
++            else
++                let p2 = int a.[q - 3 * step]
++                let q2 = int a.[q + 2 * step]
++                let ap = abs (p2 - p0)
++                let aq = abs (q2 - q0)
++                let tc = tc0 + (if ap < beta then 1 else 0) + (if aq < beta then 1 else 0)
++                let delta = clip3 -tc tc ((((q0 - p0) <<< 2) + (p1 - q1) + 4) >>> 3)
++                a.[q - step] <- byte (clip1 (p0 + delta))
++                a.[q] <- byte (clip1 (q0 - delta))
++                if ap < beta then a.[q - 2 * step] <- byte (p1 + clip3 -tc0 tc0 ((p2 + ((p0 + q0 + 1) >>> 1) - (p1 <<< 1)) >>> 1))
++                if aq < beta then a.[q + step] <- byte (q1 + clip3 -tc0 tc0 ((q2 + ((p0 + q0 + 1) >>> 1) - (q1 <<< 1)) >>> 1))
++        else
++            if chroma then
++                a.[q - step] <- byte ((2 * p1 + p0 + q1 + 2) >>> 2)
++                a.[q] <- byte ((2 * q1 + q0 + p1 + 2) >>> 2)
++            else
++                let p2 = int a.[q - 3 * step]
++                let q2 = int a.[q + 2 * step]
++                let p3 = int a.[q - 4 * step]
++                let q3 = int a.[q + 3 * step]
++                let ap = abs (p2 - p0)
++                let aq = abs (q2 - q0)
++                let strong = abs (p0 - q0) < ((alpha >>> 2) + 2)
++                if ap < beta && strong then
++                    a.[q - step] <- byte ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >>> 3)
++                    a.[q - 2 * step] <- byte ((p2 + p1 + p0 + q0 + 2) >>> 2)
++                    a.[q - 3 * step] <- byte ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >>> 3)
++                else a.[q - step] <- byte ((2 * p1 + p0 + q1 + 2) >>> 2)
++                if aq < beta && strong then
++                    a.[q] <- byte ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >>> 3)
++                    a.[q + step] <- byte ((p0 + q0 + q1 + q2 + 2) >>> 2)
++                    a.[q + 2 * step] <- byte ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >>> 3)
++                else a.[q] <- byte ((2 * q1 + q0 + p1 + 2) >>> 2)
++
++/// In-loop deblocking of a whole picture (8.7), MBs in raster order, using
++/// each MB's slice deblocking controls.  Run after every slice is reconstructed.
++let deblock (fs: FrameState) (pic: Pic) =
++    let wMb = fs.WMb
++    let W = pic.W
++    let CW = W / 2
++    for m in 0 .. fs.N - 1 do
++        if fs.Slice.[m] >= 0 && fs.DbkIdc.[m] <> 1 then
++            let mbx, mby = m % wMb, m / wMb
++            let left = if mbx > 0 then m - 1 else -1
++            let top = if mby > 0 then m - wMb else -1
++            let edgeOk nb = nb >= 0 && fs.Slice.[nb] >= 0 && (fs.DbkIdc.[m] <> 2 || fs.Slice.[nb] = fs.Slice.[m])
++            let filtL, filtT = edgeOk left, edgeOk top
++            let qpOf mb = fs.Qp.[mb]
++            let offA, offB = fs.DbkA.[m], fs.DbkB.[m]
++            // bS per (edge, block along the edge): vertical edges dir 0, horizontal dir 1
++            let bs = Array.zeroCreate<int> 32
++            for dir in 0 .. 1 do
++                for e in 0 .. 3 do
++                    for k in 0 .. 3 do
++                        let rq = if dir = 0 then e + 4 * k else k + 4 * e
++                        let v =
++                            if e = 0 then
++                                let nb = if dir = 0 then left else top
++                                if (dir = 0 && not filtL) || (dir = 1 && not filtT) then 0
++                                else bsOf fs nb (if dir = 0 then rq + 3 else rq + 12) m rq true
++                            else bsOf fs m (if dir = 0 then rq - 1 else rq - 4) m rq false
++                        bs.[16 * dir + 4 * e + k] <- v
++            // luma
++            for dir in 0 .. 1 do
++                for e in 0 .. 3 do
++                    let mp = if e = 0 then (if dir = 0 then left else top) else m
++                    if not (e = 0 && mp < 0) then
++                        let qpav = (qpOf (if mp < 0 then m else mp) + qpOf m + 1) >>> 1
++                        let indexA = clip3 0 51 (qpav + offA)
++                        let indexB = clip3 0 51 (qpav + offB)
++                        let alpha, beta = alphaTab.[indexA], betaTab.[indexB]
++                        for i in 0 .. 15 do
++                            let b = bs.[16 * dir + 4 * e + i / 4]
++                            if b > 0 then
++                                if dir = 0 then
++                                    let q = (mby * 16 + i) * W + mbx * 16 + 4 * e
++                                    filterLine pic.Y q 1 b alpha beta indexA false
++                                else
++                                    let q = (mby * 16 + 4 * e) * W + mbx * 16 + i
++                                    filterLine pic.Y q W b alpha beta indexA false
++            // chroma: edges 0 and 2 of luma -> chroma edges at 0 and 4
++            for comp in 0 .. 1 do
++                let plane = if comp = 0 then pic.Cb else pic.Cr
++                let off nb = if comp = 0 then fs.ChromaOff.[nb] else fs.ChromaOff2.[nb]
++                for dir in 0 .. 1 do
++                    for ce in 0 .. 1 do
++                        let e = 2 * ce
++                        let mp = if e = 0 then (if dir = 0 then left else top) else m
++                        if not (e = 0 && mp < 0) then
++                            let qpp = chromaQp (qpOf (if mp < 0 then m else mp)) (off m)
++                            let qpq = chromaQp (qpOf m) (off m)
++                            let qpav = (qpp + qpq + 1) >>> 1
++                            let indexA = clip3 0 51 (qpav + offA)
++                            let indexB = clip3 0 51 (qpav + offB)
++                            let alpha, beta = alphaTab.[indexA], betaTab.[indexB]
++                            for i in 0 .. 7 do
++                                let b = bs.[16 * dir + 4 * e + i / 2]
++                                if b > 0 then
++                                    if dir = 0 then
++                                        let q = (mby * 8 + i) * CW + mbx * 8 + 4 * ce
++                                        filterLine plane q 1 b alpha beta indexA true
++                                    else
++                                        let q = (mby * 8 + 4 * ce) * CW + mbx * 8 + i
++                                        filterLine plane q CW b alpha beta indexA true
+--- a/fakegpu/Core/Media/AvcTables.fs
++++ b/fakegpu/Core/Media/AvcTables.fs
+@@ -0,0 +1,37 @@
++/// H.264 entropy-coding tables (ITU-T H.264 clause 9), transcribed by
++/// tools/gentables.py from ffmpeg 8.0.1 libavcodec (h264_cavlc.c, h264_cabac.c,
++/// cabac.c).  Generated: do not edit.
++module FakeGpu.Media.AvcTables
++
++// CAVLC (Tables 9-5, 9-7..9-10).  coeffToken*: [nCTable*68 + 4*TotalCoeff + TrailingOnes]
++let coeffTokenLen : int[] = [| 1; 0; 0; 0; 6; 2; 0; 0; 8; 6; 3; 0; 9; 8; 7; 5; 10; 9; 8; 6; 11; 10; 9; 7; 13; 11; 10; 8; 13; 13; 11; 9; 13; 13; 13; 10; 14; 14; 13; 11; 14; 14; 14; 13; 15; 15; 14; 14; 15; 15; 15; 14; 16; 15; 15; 15; 16; 16; 16; 15; 16; 16; 16; 16; 16; 16; 16; 16; 2; 0; 0; 0; 6; 2; 0; 0; 6; 5; 3; 0; 7; 6; 6; 4; 8; 6; 6; 4; 8; 7; 7; 5; 9; 8; 8; 6; 11; 9; 9; 6; 11; 11; 11; 7; 12; 11; 11; 9; 12; 12; 12; 11; 12; 12; 12; 11; 13; 13; 13; 12; 13; 13; 13; 13; 13; 14; 13; 13; 14; 14; 14; 13; 14; 14; 14; 14; 4; 0; 0; 0; 6; 4; 0; 0; 6; 5; 4; 0; 6; 5; 5; 4; 7; 5; 5; 4; 7; 5; 5; 4; 7; 6; 6; 4; 7; 6; 6; 4; 8; 7; 7; 5; 8; 8; 7; 6; 9; 8; 8; 7; 9; 9; 8; 8; 9; 9; 9; 8; 10; 9; 9; 9; 10; 10; 10; 10; 10; 10; 10; 10; 10; 10; 10; 10; 6; 0; 0; 0; 6; 6; 0; 0; 6; 6; 6; 0; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6; 6 |]
++let coeffTokenBits : int[] = [| 1; 0; 0; 0; 5; 1; 0; 0; 7; 4; 1; 0; 7; 6; 5; 3; 7; 6; 5; 3; 7; 6; 5; 4; 15; 6; 5; 4; 11; 14; 5; 4; 8; 10; 13; 4; 15; 14; 9; 4; 11; 10; 13; 12; 15; 14; 9; 12; 11; 10; 13; 8; 15; 1; 9; 12; 11; 14; 13; 8; 7; 10; 9; 12; 4; 6; 5; 8; 3; 0; 0; 0; 11; 2; 0; 0; 7; 7; 3; 0; 7; 10; 9; 5; 7; 6; 5; 4; 4; 6; 5; 6; 7; 6; 5; 8; 15; 6; 5; 4; 11; 14; 13; 4; 15; 10; 9; 4; 11; 14; 13; 12; 8; 10; 9; 8; 15; 14; 13; 12; 11; 10; 9; 12; 7; 11; 6; 8; 9; 8; 10; 1; 7; 6; 5; 4; 15; 0; 0; 0; 15; 14; 0; 0; 11; 15; 13; 0; 8; 12; 14; 12; 15; 10; 11; 11; 11; 8; 9; 10; 9; 14; 13; 9; 8; 10; 9; 8; 15; 14; 13; 13; 11; 14; 10; 12; 15; 10; 13; 12; 11; 14; 9; 12; 8; 10; 13; 8; 13; 7; 9; 12; 9; 12; 11; 10; 5; 8; 7; 6; 1; 4; 3; 2; 3; 0; 0; 0; 0; 1; 0; 0; 4; 5; 6; 0; 8; 9; 10; 11; 12; 13; 14; 15; 16; 17; 18; 19; 20; 21; 22; 23; 24; 25; 26; 27; 28; 29; 30; 31; 32; 33; 34; 35; 36; 37; 38; 39; 40; 41; 42; 43; 44; 45; 46; 47; 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 58; 59; 60; 61; 62; 63 |]
++/// chroma DC (nC = -1): [4*TotalCoeff + TrailingOnes]
++let chromaDcCoeffTokenLen : int[] = [| 2; 0; 0; 0; 6; 1; 0; 0; 6; 6; 3; 0; 6; 7; 7; 6; 6; 8; 8; 7 |]
++let chromaDcCoeffTokenBits : int[] = [| 1; 0; 0; 0; 7; 1; 0; 0; 4; 6; 1; 0; 3; 3; 2; 5; 2; 3; 2; 0 |]
++/// total_zeros for 4x4 blocks: [16*(TotalCoeff-1) + total_zeros]
++let totalZerosLen : int[] = [| 1; 3; 3; 4; 4; 5; 5; 6; 6; 7; 7; 8; 8; 9; 9; 9; 3; 3; 3; 3; 3; 4; 4; 4; 4; 5; 5; 6; 6; 6; 6; 0; 4; 3; 3; 3; 4; 4; 3; 3; 4; 5; 5; 6; 5; 6; 0; 0; 5; 3; 4; 4; 3; 3; 3; 4; 3; 4; 5; 5; 5; 0; 0; 0; 4; 4; 4; 3; 3; 3; 3; 3; 4; 5; 4; 5; 0; 0; 0; 0; 6; 5; 3; 3; 3; 3; 3; 3; 4; 3; 6; 0; 0; 0; 0; 0; 6; 5; 3; 3; 3; 2; 3; 4; 3; 6; 0; 0; 0; 0; 0; 0; 6; 4; 5; 3; 2; 2; 3; 3; 6; 0; 0; 0; 0; 0; 0; 0; 6; 6; 4; 2; 2; 3; 2; 5; 0; 0; 0; 0; 0; 0; 0; 0; 5; 5; 3; 2; 2; 2; 4; 0; 0; 0; 0; 0; 0; 0; 0; 0; 4; 4; 3; 3; 1; 3; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 4; 4; 2; 1; 3; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 3; 3; 1; 2; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 2; 2; 1; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 1; 1; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0 |]
++let totalZerosBits : int[] = [| 1; 3; 2; 3; 2; 3; 2; 3; 2; 3; 2; 3; 2; 3; 2; 1; 7; 6; 5; 4; 3; 5; 4; 3; 2; 3; 2; 3; 2; 1; 0; 0; 5; 7; 6; 5; 4; 3; 4; 3; 2; 3; 2; 1; 1; 0; 0; 0; 3; 7; 5; 4; 6; 5; 4; 3; 3; 2; 2; 1; 0; 0; 0; 0; 5; 4; 3; 7; 6; 5; 4; 3; 2; 1; 1; 0; 0; 0; 0; 0; 1; 1; 7; 6; 5; 4; 3; 2; 1; 1; 0; 0; 0; 0; 0; 0; 1; 1; 5; 4; 3; 3; 2; 1; 1; 0; 0; 0; 0; 0; 0; 0; 1; 1; 1; 3; 3; 2; 2; 1; 0; 0; 0; 0; 0; 0; 0; 0; 1; 0; 1; 3; 2; 1; 1; 1; 0; 0; 0; 0; 0; 0; 0; 0; 1; 0; 1; 3; 2; 1; 1; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 1; 1; 2; 1; 3; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 1; 1; 1; 1; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 1; 1; 1; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 1; 1; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 1; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0 |]
++/// total_zeros for chroma DC 2x2: [4*(TotalCoeff-1) + total_zeros]
++let chromaDcTotalZerosLen : int[] = [| 1; 2; 3; 3; 1; 2; 2; 0; 1; 1; 0; 0 |]
++let chromaDcTotalZerosBits : int[] = [| 1; 1; 1; 0; 1; 1; 0; 0; 1; 0; 0; 0 |]
++/// run_before: [16*min(zerosLeft-1, 6) + run_before]
++let runLen : int[] = [| 1; 1; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 1; 2; 2; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 2; 2; 2; 2; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 2; 2; 2; 3; 3; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 2; 2; 3; 3; 3; 3; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 2; 3; 3; 3; 3; 3; 3; 0; 0; 0; 0; 0; 0; 0; 0; 0; 3; 3; 3; 3; 3; 3; 3; 4; 5; 6; 7; 8; 9; 10; 11; 0 |]
++let runBits : int[] = [| 1; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 1; 1; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 3; 2; 1; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 3; 2; 1; 1; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 3; 2; 3; 2; 1; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 3; 0; 1; 3; 2; 5; 4; 0; 0; 0; 0; 0; 0; 0; 0; 0; 7; 6; 5; 4; 3; 2; 1; 1; 1; 1; 1; 1; 1; 1; 1; 0 |]
++
++// CABAC context initialisation (Tables 9-12..9-33): (m, n) pairs, ctxIdx 0..1023
++let cabacInitI : int[] = [| 20; -15; 2; 54; 3; 74; 20; -15; 2; 54; 3; 74; -28; 127; -23; 104; -6; 53; -1; 54; 7; 51; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 41; 0; 63; 0; 63; 0; 63; -9; 83; 4; 86; 0; 97; -7; 72; 13; 41; 3; 62; 0; 11; 1; 55; 0; 69; -17; 127; -13; 102; 0; 82; -7; 74; -21; 107; -27; 127; -31; 127; -24; 127; -18; 95; -27; 127; -21; 114; -30; 127; -17; 123; -12; 115; -16; 122; -11; 115; -12; 63; -2; 68; -15; 84; -13; 104; -3; 70; -8; 93; -10; 90; -30; 127; -1; 74; -6; 97; -7; 91; -20; 127; -4; 56; -5; 82; -7; 76; -22; 125; -7; 93; -11; 87; -3; 77; -5; 71; -4; 63; -4; 68; -12; 84; -7; 62; -7; 65; 8; 61; 5; 56; -2; 66; 1; 64; 0; 61; -2; 78; 1; 50; 7; 52; 10; 35; 0; 44; 11; 38; 1; 45; 0; 46; 5; 44; 31; 17; 1; 51; 7; 50; 28; 19; 16; 33; 14; 62; -13; 108; -15; 100; -13; 101; -13; 91; -12; 94; -10; 88; -16; 84; -10; 86; -7; 83; -13; 87; -19; 94; 1; 70; 0; 72; -5; 74; 18; 59; -8; 102; -15; 100; 0; 95; -4; 75; 2; 72; -11; 75; -3; 71; 15; 46; -13; 69; 0; 62; 0; 65; 21; 37; -15; 72; 9; 57; 16; 54; 0; 62; 12; 72; 24; 0; 15; 9; 8; 25; 13; 18; 15; 9; 13; 19; 10; 37; 12; 18; 6; 29; 20; 33; 15; 30; 4; 45; 1; 58; 0; 62; 7; 61; 12; 38; 11; 45; 15; 39; 11; 42; 13; 44; 16; 45; 12; 41; 10; 49; 30; 34; 18; 42; 10; 55; 17; 51; 17; 46; 0; 89; 26; -19; 22; -17; 26; -17; 30; -25; 28; -20; 33; -23; 37; -27; 33; -23; 40; -28; 38; -17; 33; -11; 40; -15; 41; -6; 38; 1; 41; 17; 30; -6; 27; 3; 26; 22; 37; -16; 35; -4; 38; -8; 38; -3; 37; 3; 38; 5; 42; 0; 35; 16; 39; 22; 14; 48; 27; 37; 21; 60; 12; 68; 2; 97; -3; 71; -6; 42; -5; 50; -3; 54; -2; 62; 0; 58; 1; 63; -2; 72; -1; 74; -9; 91; -5; 67; -5; 27; -3; 39; -2; 44; 0; 46; -16; 64; -8; 68; -10; 78; -6; 77; -10; 86; -12; 92; -15; 55; -10; 60; -6; 62; -4; 65; -12; 73; -8; 76; -7; 80; -9; 88; -17; 110; -11; 97; -20; 84; -11; 79; -6; 73; -4; 74; -13; 86; -13; 96; -11; 97; -19; 117; -8; 78; -5; 33; -4; 48; -2; 53; -3; 62; -13; 71; -10; 79; -12; 86; -13; 90; -14; 97; 0; 0; -6; 93; -6; 84; -8; 79; 0; 66; -1; 71; 0; 62; -2; 60; -2; 59; -5; 75; -3; 62; -4; 58; -9; 66; -1; 79; 0; 71; 3; 68; 10; 44; -7; 62; 15; 36; 14; 40; 16; 27; 12; 29; 1; 44; 20; 36; 18; 32; 5; 42; 1; 48; 10; 62; 17; 46; 9; 64; -12; 104; -11; 97; -16; 96; -7; 88; -8; 85; -7; 85; -9; 85; -13; 88; 4; 66; -3; 77; -3; 76; -6; 76; 10; 58; -1; 76; -1; 83; -7; 99; -14; 95; 2; 95; 0; 76; -5; 74; 0; 70; -11; 75; 1; 68; 0; 65; -14; 73; 3; 62; 4; 62; -1; 68; -13; 75; 11; 55; 5; 64; 12; 70; 15; 6; 6; 19; 7; 16; 12; 14; 18; 13; 13; 11; 13; 15; 15; 16; 12; 23; 13; 23; 15; 20; 14; 26; 14; 44; 17; 40; 17; 47; 24; 17; 21; 21; 25; 22; 31; 27; 22; 29; 19; 35; 14; 50; 10; 57; 7; 63; -2; 77; -4; 82; -3; 94; 9; 69; -12; 109; 36; -35; 36; -34; 32; -26; 37; -30; 44; -32; 34; -18; 34; -15; 40; -15; 33; -7; 35; -5; 33; 0; 38; 2; 33; 13; 23; 35; 13; 58; 29; -3; 26; 0; 22; 30; 31; -7; 35; -15; 34; -3; 34; 3; 36; -1; 34; 5; 32; 11; 35; 5; 34; 12; 39; 11; 30; 29; 34; 26; 29; 39; 19; 66; 31; 21; 31; 31; 25; 50; -17; 120; -20; 112; -18; 114; -11; 85; -15; 92; -14; 89; -26; 71; -15; 81; -14; 80; 0; 68; -14; 70; -24; 56; -23; 68; -24; 50; -11; 74; 23; -13; 26; -13; 40; -15; 49; -14; 44; 3; 45; 6; 44; 34; 33; 54; 19; 82; -3; 75; -1; 23; 1; 34; 1; 43; 0; 54; -2; 55; 0; 61; 1; 64; 0; 68; -9; 92; -14; 106; -13; 97; -15; 90; -12; 90; -18; 88; -10; 73; -9; 79; -14; 86; -10; 73; -10; 70; -10; 69; -5; 66; -9; 64; -5; 58; 2; 59; 21; -10; 24; -11; 28; -8; 28; -1; 29; 3; 29; 9; 35; 20; 29; 36; 14; 67; -17; 123; -12; 115; -16; 122; -11; 115; -12; 63; -2; 68; -15; 84; -13; 104; -3; 70; -8; 93; -10; 90; -30; 127; -17; 123; -12; 115; -16; 122; -11; 115; -12; 63; -2; 68; -15; 84; -13; 104; -3; 70; -8; 93; -10; 90; -30; 127; -7; 93; -11; 87; -3; 77; -5; 71; -4; 63; -4; 68; -12; 84; -7; 62; -7; 65; 8; 61; 5; 56; -2; 66; 1; 64; 0; 61; -2; 78; 1; 50; 7; 52; 10; 35; 0; 44; 11; 38; 1; 45; 0; 46; 5; 44; 31; 17; 1; 51; 7; 50; 28; 19; 16; 33; 14; 62; -13; 108; -15; 100; -13; 101; -13; 91; -12; 94; -10; 88; -16; 84; -10; 86; -7; 83; -13; 87; -19; 94; 1; 70; 0; 72; -5; 74; 18; 59; -7; 93; -11; 87; -3; 77; -5; 71; -4; 63; -4; 68; -12; 84; -7; 62; -7; 65; 8; 61; 5; 56; -2; 66; 1; 64; 0; 61; -2; 78; 1; 50; 7; 52; 10; 35; 0; 44; 11; 38; 1; 45; 0; 46; 5; 44; 31; 17; 1; 51; 7; 50; 28; 19; 16; 33; 14; 62; -13; 108; -15; 100; -13; 101; -13; 91; -12; 94; -10; 88; -16; 84; -10; 86; -7; 83; -13; 87; -19; 94; 1; 70; 0; 72; -5; 74; 18; 59; 24; 0; 15; 9; 8; 25; 13; 18; 15; 9; 13; 19; 10; 37; 12; 18; 6; 29; 20; 33; 15; 30; 4; 45; 1; 58; 0; 62; 7; 61; 12; 38; 11; 45; 15; 39; 11; 42; 13; 44; 16; 45; 12; 41; 10; 49; 30; 34; 18; 42; 10; 55; 17; 51; 17; 46; 0; 89; 26; -19; 22; -17; 26; -17; 30; -25; 28; -20; 33; -23; 37; -27; 33; -23; 40; -28; 38; -17; 33; -11; 40; -15; 41; -6; 38; 1; 41; 17; 24; 0; 15; 9; 8; 25; 13; 18; 15; 9; 13; 19; 10; 37; 12; 18; 6; 29; 20; 33; 15; 30; 4; 45; 1; 58; 0; 62; 7; 61; 12; 38; 11; 45; 15; 39; 11; 42; 13; 44; 16; 45; 12; 41; 10; 49; 30; 34; 18; 42; 10; 55; 17; 51; 17; 46; 0; 89; 26; -19; 22; -17; 26; -17; 30; -25; 28; -20; 33; -23; 37; -27; 33; -23; 40; -28; 38; -17; 33; -11; 40; -15; 41; -6; 38; 1; 41; 17; -17; 120; -20; 112; -18; 114; -11; 85; -15; 92; -14; 89; -26; 71; -15; 81; -14; 80; 0; 68; -14; 70; -24; 56; -23; 68; -24; 50; -11; 74; -14; 106; -13; 97; -15; 90; -12; 90; -18; 88; -10; 73; -9; 79; -14; 86; -10; 73; -10; 70; -10; 69; -5; 66; -9; 64; -5; 58; 2; 59; 23; -13; 26; -13; 40; -15; 49; -14; 44; 3; 45; 6; 44; 34; 33; 54; 19; 82; 21; -10; 24; -11; 28; -8; 28; -1; 29; 3; 29; 9; 35; 20; 29; 36; 14; 67; -3; 75; -1; 23; 1; 34; 1; 43; 0; 54; -2; 55; 0; 61; 1; 64; 0; 68; -9; 92; -17; 120; -20; 112; -18; 114; -11; 85; -15; 92; -14; 89; -26; 71; -15; 81; -14; 80; 0; 68; -14; 70; -24; 56; -23; 68; -24; 50; -11; 74; -14; 106; -13; 97; -15; 90; -12; 90; -18; 88; -10; 73; -9; 79; -14; 86; -10; 73; -10; 70; -10; 69; -5; 66; -9; 64; -5; 58; 2; 59; 23; -13; 26; -13; 40; -15; 49; -14; 44; 3; 45; 6; 44; 34; 33; 54; 19; 82; 21; -10; 24; -11; 28; -8; 28; -1; 29; 3; 29; 9; 35; 20; 29; 36; 14; 67; -3; 75; -1; 23; 1; 34; 1; 43; 0; 54; -2; 55; 0; 61; 1; 64; 0; 68; -9; 92; -6; 93; -6; 84; -8; 79; 0; 66; -1; 71; 0; 62; -2; 60; -2; 59; -5; 75; -3; 62; -4; 58; -9; 66; -1; 79; 0; 71; 3; 68; 10; 44; -7; 62; 15; 36; 14; 40; 16; 27; 12; 29; 1; 44; 20; 36; 18; 32; 5; 42; 1; 48; 10; 62; 17; 46; 9; 64; -12; 104; -11; 97; -16; 96; -7; 88; -8; 85; -7; 85; -9; 85; -13; 88; 4; 66; -3; 77; -3; 76; -6; 76; 10; 58; -1; 76; -1; 83; -6; 93; -6; 84; -8; 79; 0; 66; -1; 71; 0; 62; -2; 60; -2; 59; -5; 75; -3; 62; -4; 58; -9; 66; -1; 79; 0; 71; 3; 68; 10; 44; -7; 62; 15; 36; 14; 40; 16; 27; 12; 29; 1; 44; 20; 36; 18; 32; 5; 42; 1; 48; 10; 62; 17; 46; 9; 64; -12; 104; -11; 97; -16; 96; -7; 88; -8; 85; -7; 85; -9; 85; -13; 88; 4; 66; -3; 77; -3; 76; -6; 76; 10; 58; -1; 76; -1; 83; 15; 6; 6; 19; 7; 16; 12; 14; 18; 13; 13; 11; 13; 15; 15; 16; 12; 23; 13; 23; 15; 20; 14; 26; 14; 44; 17; 40; 17; 47; 24; 17; 21; 21; 25; 22; 31; 27; 22; 29; 19; 35; 14; 50; 10; 57; 7; 63; -2; 77; -4; 82; -3; 94; 9; 69; -12; 109; 36; -35; 36; -34; 32; -26; 37; -30; 44; -32; 34; -18; 34; -15; 40; -15; 33; -7; 35; -5; 33; 0; 38; 2; 33; 13; 23; 35; 13; 58; 15; 6; 6; 19; 7; 16; 12; 14; 18; 13; 13; 11; 13; 15; 15; 16; 12; 23; 13; 23; 15; 20; 14; 26; 14; 44; 17; 40; 17; 47; 24; 17; 21; 21; 25; 22; 31; 27; 22; 29; 19; 35; 14; 50; 10; 57; 7; 63; -2; 77; -4; 82; -3; 94; 9; 69; -12; 109; 36; -35; 36; -34; 32; -26; 37; -30; 44; -32; 34; -18; 34; -15; 40; -15; 33; -7; 35; -5; 33; 0; 38; 2; 33; 13; 23; 35; 13; 58; -3; 71; -6; 42; -5; 50; -3; 54; -2; 62; 0; 58; 1; 63; -2; 72; -1; 74; -9; 91; -5; 67; -5; 27; -3; 39; -2; 44; 0; 46; -16; 64; -8; 68; -10; 78; -6; 77; -10; 86; -12; 92; -15; 55; -10; 60; -6; 62; -4; 65; -12; 73; -8; 76; -7; 80; -9; 88; -17; 110; -3; 71; -6; 42; -5; 50; -3; 54; -2; 62; 0; 58; 1; 63; -2; 72; -1; 74; -9; 91; -5; 67; -5; 27; -3; 39; -2; 44; 0; 46; -16; 64; -8; 68; -10; 78; -6; 77; -10; 86; -12; 92; -15; 55; -10; 60; -6; 62; -4; 65; -12; 73; -8; 76; -7; 80; -9; 88; -17; 110; -3; 70; -8; 93; -10; 90; -30; 127; -3; 70; -8; 93; -10; 90; -30; 127; -3; 70; -8; 93; -10; 90; -30; 127 |]
++let cabacInitPB : int[] = [| 20; -15; 2; 54; 3; 74; 20; -15; 2; 54; 3; 74; -28; 127; -23; 104; -6; 53; -1; 54; 7; 51; 23; 33; 23; 2; 21; 0; 1; 9; 0; 49; -37; 118; 5; 57; -13; 78; -11; 65; 1; 62; 12; 49; -4; 73; 17; 50; 18; 64; 9; 43; 29; 0; 26; 67; 16; 90; 9; 104; -46; 127; -20; 104; 1; 67; -13; 78; -11; 65; 1; 62; -6; 86; -17; 95; -6; 61; 9; 45; -3; 69; -6; 81; -11; 96; 6; 55; 7; 67; -5; 86; 2; 88; 0; 58; -3; 76; -10; 94; 5; 54; 4; 69; -3; 81; 0; 88; -7; 67; -5; 74; -4; 74; -5; 80; -7; 72; 1; 58; 0; 41; 0; 63; 0; 63; 0; 63; -9; 83; 4; 86; 0; 97; -7; 72; 13; 41; 3; 62; 0; 45; -4; 78; -3; 96; -27; 126; -28; 98; -25; 101; -23; 67; -28; 82; -20; 94; -16; 83; -22; 110; -21; 91; -18; 102; -13; 93; -29; 127; -7; 92; -5; 89; -7; 96; -13; 108; -3; 46; -1; 65; -1; 57; -9; 93; -3; 74; -9; 92; -8; 87; -23; 126; 5; 54; 6; 60; 6; 59; 6; 69; -1; 48; 0; 68; -4; 69; -8; 88; -2; 85; -6; 78; -1; 75; -7; 77; 2; 54; 5; 50; -3; 68; 1; 50; 6; 42; -4; 81; 1; 63; -4; 70; 0; 67; 2; 57; -2; 76; 11; 35; 4; 64; 1; 61; 11; 35; 18; 25; 12; 24; 13; 29; 13; 36; -10; 93; -7; 73; -2; 73; 13; 46; 9; 49; -7; 100; 9; 53; 2; 53; 5; 53; -2; 61; 0; 56; 0; 56; -13; 63; -5; 60; -1; 62; 4; 57; -6; 69; 4; 57; 14; 39; 4; 51; 13; 68; 3; 64; 1; 61; 9; 63; 7; 50; 16; 39; 5; 44; 4; 52; 11; 48; -5; 60; -1; 59; 0; 59; 22; 33; 5; 44; 14; 43; -1; 78; 0; 60; 9; 69; 11; 28; 2; 40; 3; 44; 0; 49; 0; 46; 2; 44; 2; 51; 0; 47; 4; 39; 2; 62; 6; 46; 0; 54; 3; 54; 2; 58; 4; 63; 6; 51; 6; 57; 7; 53; 6; 52; 6; 55; 11; 45; 14; 36; 8; 53; -1; 82; 7; 55; -3; 78; 15; 46; 22; 31; -1; 84; 25; 7; 30; -7; 28; 3; 28; 4; 32; 0; 34; -1; 30; 6; 30; 6; 32; 9; 31; 19; 26; 27; 26; 30; 37; 20; 28; 34; 17; 70; 1; 67; 5; 59; 9; 67; 16; 30; 18; 32; 18; 35; 22; 29; 24; 31; 23; 38; 18; 43; 20; 41; 11; 63; 9; 59; 9; 64; -1; 94; -2; 89; -9; 108; -6; 76; -2; 44; 0; 45; 0; 52; -3; 64; -2; 59; -4; 70; -4; 75; -8; 82; -17; 102; -9; 77; 3; 24; 0; 42; 0; 48; 0; 55; -6; 59; -7; 71; -12; 83; -11; 87; -30; 119; 1; 58; -3; 29; -1; 36; 1; 38; 2; 43; -6; 55; 0; 58; 0; 64; -3; 74; -10; 90; 0; 70; -4; 29; 5; 31; 7; 42; 1; 59; -2; 58; -3; 72; -3; 81; -11; 97; 0; 58; 8; 5; 10; 14; 14; 18; 13; 27; 2; 40; 0; 58; -3; 70; -6; 79; -8; 85; 0; 0; -13; 106; -16; 106; -10; 87; -21; 114; -18; 110; -14; 98; -22; 110; -21; 106; -18; 103; -21; 107; -23; 108; -26; 112; -10; 96; -12; 95; -5; 91; -9; 93; -22; 94; -5; 86; 9; 67; -4; 80; -10; 85; -1; 70; 7; 60; 9; 58; 5; 61; 12; 50; 15; 50; 18; 49; 17; 54; 10; 41; 7; 46; -1; 51; 7; 49; 8; 52; 9; 41; 6; 47; 2; 55; 13; 41; 10; 44; 6; 50; 5; 53; 13; 49; 4; 63; 6; 64; -2; 69; -2; 59; 6; 70; 10; 44; 9; 31; 12; 43; 3; 53; 14; 34; 10; 38; -3; 52; 13; 40; 17; 32; 7; 44; 7; 38; 13; 50; 10; 57; 26; 43; 14; 11; 11; 14; 9; 11; 18; 11; 21; 9; 23; -2; 32; -15; 32; -15; 34; -21; 39; -23; 42; -33; 41; -31; 46; -28; 38; -12; 21; 29; 45; -24; 53; -45; 48; -26; 65; -43; 43; -19; 39; -10; 30; 9; 18; 26; 20; 27; 0; 57; -14; 82; -5; 75; -19; 97; -35; 125; 27; 0; 28; 0; 31; -4; 27; 6; 34; 8; 30; 10; 24; 22; 33; 19; 22; 32; 26; 31; 21; 41; 26; 44; 23; 47; 16; 65; 14; 71; 8; 60; 6; 63; 17; 65; 21; 24; 23; 20; 26; 23; 27; 32; 28; 23; 28; 24; 23; 40; 24; 32; 28; 29; 23; 42; 19; 57; 22; 53; 22; 61; 11; 86; 12; 40; 11; 51; 14; 59; -4; 79; -7; 71; -5; 69; -9; 70; -8; 66; -10; 68; -19; 73; -12; 69; -16; 70; -15; 67; -20; 62; -19; 70; -16; 66; -22; 65; -20; 63; 9; -2; 26; -9; 33; -9; 39; -7; 41; -2; 45; 3; 49; 9; 45; 27; 36; 59; -6; 66; -7; 35; -7; 42; -8; 45; -5; 48; -12; 56; -6; 60; -5; 62; -8; 66; -8; 76; -5; 85; -6; 81; -10; 77; -7; 81; -17; 80; -18; 73; -4; 74; -10; 83; -9; 71; -9; 67; -1; 61; -8; 66; -14; 66; 0; 59; 2; 59; 21; -13; 33; -14; 39; -7; 46; -2; 51; 2; 60; 6; 61; 17; 55; 34; 42; 62; -7; 92; -5; 89; -7; 96; -13; 108; -3; 46; -1; 65; -1; 57; -9; 93; -3; 74; -9; 92; -8; 87; -23; 126; -7; 92; -5; 89; -7; 96; -13; 108; -3; 46; -1; 65; -1; 57; -9; 93; -3; 74; -9; 92; -8; 87; -23; 126; -2; 85; -6; 78; -1; 75; -7; 77; 2; 54; 5; 50; -3; 68; 1; 50; 6; 42; -4; 81; 1; 63; -4; 70; 0; 67; 2; 57; -2; 76; 11; 35; 4; 64; 1; 61; 11; 35; 18; 25; 12; 24; 13; 29; 13; 36; -10; 93; -7; 73; -2; 73; 13; 46; 9; 49; -7; 100; 9; 53; 2; 53; 5; 53; -2; 61; 0; 56; 0; 56; -13; 63; -5; 60; -1; 62; 4; 57; -6; 69; 4; 57; 14; 39; 4; 51; 13; 68; -2; 85; -6; 78; -1; 75; -7; 77; 2; 54; 5; 50; -3; 68; 1; 50; 6; 42; -4; 81; 1; 63; -4; 70; 0; 67; 2; 57; -2; 76; 11; 35; 4; 64; 1; 61; 11; 35; 18; 25; 12; 24; 13; 29; 13; 36; -10; 93; -7; 73; -2; 73; 13; 46; 9; 49; -7; 100; 9; 53; 2; 53; 5; 53; -2; 61; 0; 56; 0; 56; -13; 63; -5; 60; -1; 62; 4; 57; -6; 69; 4; 57; 14; 39; 4; 51; 13; 68; 11; 28; 2; 40; 3; 44; 0; 49; 0; 46; 2; 44; 2; 51; 0; 47; 4; 39; 2; 62; 6; 46; 0; 54; 3; 54; 2; 58; 4; 63; 6; 51; 6; 57; 7; 53; 6; 52; 6; 55; 11; 45; 14; 36; 8; 53; -1; 82; 7; 55; -3; 78; 15; 46; 22; 31; -1; 84; 25; 7; 30; -7; 28; 3; 28; 4; 32; 0; 34; -1; 30; 6; 30; 6; 32; 9; 31; 19; 26; 27; 26; 30; 37; 20; 28; 34; 17; 70; 11; 28; 2; 40; 3; 44; 0; 49; 0; 46; 2; 44; 2; 51; 0; 47; 4; 39; 2; 62; 6; 46; 0; 54; 3; 54; 2; 58; 4; 63; 6; 51; 6; 57; 7; 53; 6; 52; 6; 55; 11; 45; 14; 36; 8; 53; -1; 82; 7; 55; -3; 78; 15; 46; 22; 31; -1; 84; 25; 7; 30; -7; 28; 3; 28; 4; 32; 0; 34; -1; 30; 6; 30; 6; 32; 9; 31; 19; 26; 27; 26; 30; 37; 20; 28; 34; 17; 70; -4; 79; -7; 71; -5; 69; -9; 70; -8; 66; -10; 68; -19; 73; -12; 69; -16; 70; -15; 67; -20; 62; -19; 70; -16; 66; -22; 65; -20; 63; -5; 85; -6; 81; -10; 77; -7; 81; -17; 80; -18; 73; -4; 74; -10; 83; -9; 71; -9; 67; -1; 61; -8; 66; -14; 66; 0; 59; 2; 59; 9; -2; 26; -9; 33; -9; 39; -7; 41; -2; 45; 3; 49; 9; 45; 27; 36; 59; 21; -13; 33; -14; 39; -7; 46; -2; 51; 2; 60; 6; 61; 17; 55; 34; 42; 62; -6; 66; -7; 35; -7; 42; -8; 45; -5; 48; -12; 56; -6; 60; -5; 62; -8; 66; -8; 76; -4; 79; -7; 71; -5; 69; -9; 70; -8; 66; -10; 68; -19; 73; -12; 69; -16; 70; -15; 67; -20; 62; -19; 70; -16; 66; -22; 65; -20; 63; -5; 85; -6; 81; -10; 77; -7; 81; -17; 80; -18; 73; -4; 74; -10; 83; -9; 71; -9; 67; -1; 61; -8; 66; -14; 66; 0; 59; 2; 59; 9; -2; 26; -9; 33; -9; 39; -7; 41; -2; 45; 3; 49; 9; 45; 27; 36; 59; 21; -13; 33; -14; 39; -7; 46; -2; 51; 2; 60; 6; 61; 17; 55; 34; 42; 62; -6; 66; -7; 35; -7; 42; -8; 45; -5; 48; -12; 56; -6; 60; -5; 62; -8; 66; -8; 76; -13; 106; -16; 106; -10; 87; -21; 114; -18; 110; -14; 98; -22; 110; -21; 106; -18; 103; -21; 107; -23; 108; -26; 112; -10; 96; -12; 95; -5; 91; -9; 93; -22; 94; -5; 86; 9; 67; -4; 80; -10; 85; -1; 70; 7; 60; 9; 58; 5; 61; 12; 50; 15; 50; 18; 49; 17; 54; 10; 41; 7; 46; -1; 51; 7; 49; 8; 52; 9; 41; 6; 47; 2; 55; 13; 41; 10; 44; 6; 50; 5; 53; 13; 49; 4; 63; 6; 64; -13; 106; -16; 106; -10; 87; -21; 114; -18; 110; -14; 98; -22; 110; -21; 106; -18; 103; -21; 107; -23; 108; -26; 112; -10; 96; -12; 95; -5; 91; -9; 93; -22; 94; -5; 86; 9; 67; -4; 80; -10; 85; -1; 70; 7; 60; 9; 58; 5; 61; 12; 50; 15; 50; 18; 49; 17; 54; 10; 41; 7; 46; -1; 51; 7; 49; 8; 52; 9; 41; 6; 47; 2; 55; 13; 41; 10; 44; 6; 50; 5; 53; 13; 49; 4; 63; 6; 64; 14; 11; 11; 14; 9; 11; 18; 11; 21; 9; 23; -2; 32; -15; 32; -15; 34; -21; 39; -23; 42; -33; 41; -31; 46; -28; 38; -12; 21; 29; 45; -24; 53; -45; 48; -26; 65; -43; 43; -19; 39; -10; 30; 9; 18; 26; 20; 27; 0; 57; -14; 82; -5; 75; -19; 97; -35; 125; 27; 0; 28; 0; 31; -4; 27; 6; 34; 8; 30; 10; 24; 22; 33; 19; 22; 32; 26; 31; 21; 41; 26; 44; 23; 47; 16; 65; 14; 71; 14; 11; 11; 14; 9; 11; 18; 11; 21; 9; 23; -2; 32; -15; 32; -15; 34; -21; 39; -23; 42; -33; 41; -31; 46; -28; 38; -12; 21; 29; 45; -24; 53; -45; 48; -26; 65; -43; 43; -19; 39; -10; 30; 9; 18; 26; 20; 27; 0; 57; -14; 82; -5; 75; -19; 97; -35; 125; 27; 0; 28; 0; 31; -4; 27; 6; 34; 8; 30; 10; 24; 22; 33; 19; 22; 32; 26; 31; 21; 41; 26; 44; 23; 47; 16; 65; 14; 71; -6; 76; -2; 44; 0; 45; 0; 52; -3; 64; -2; 59; -4; 70; -4; 75; -8; 82; -17; 102; -9; 77; 3; 24; 0; 42; 0; 48; 0; 55; -6; 59; -7; 71; -12; 83; -11; 87; -30; 119; 1; 58; -3; 29; -1; 36; 1; 38; 2; 43; -6; 55; 0; 58; 0; 64; -3; 74; -10; 90; -6; 76; -2; 44; 0; 45; 0; 52; -3; 64; -2; 59; -4; 70; -4; 75; -8; 82; -17; 102; -9; 77; 3; 24; 0; 42; 0; 48; 0; 55; -6; 59; -7; 71; -12; 83; -11; 87; -30; 119; 1; 58; -3; 29; -1; 36; 1; 38; 2; 43; -6; 55; 0; 58; 0; 64; -3; 74; -10; 90; -3; 74; -9; 92; -8; 87; -23; 126; -3; 74; -9; 92; -8; 87; -23; 126; -3; 74; -9; 92; -8; 87; -23; 126; 20; -15; 2; 54; 3; 74; 20; -15; 2; 54; 3; 74; -28; 127; -23; 104; -6; 53; -1; 54; 7; 51; 22; 25; 34; 0; 16; 0; -2; 9; 4; 41; -29; 118; 2; 65; -6; 71; -13; 79; 5; 52; 9; 50; -3; 70; 10; 54; 26; 34; 19; 22; 40; 0; 57; 2; 41; 36; 26; 69; -45; 127; -15; 101; -4; 76; -6; 71; -13; 79; 5; 52; 6; 69; -13; 90; 0; 52; 8; 43; -2; 69; -5; 82; -10; 96; 2; 59; 2; 75; -3; 87; -3; 100; 1; 56; -3; 74; -6; 85; 0; 59; -3; 81; -7; 86; -5; 95; -1; 66; -1; 77; 1; 70; -2; 86; -5; 72; 0; 61; 0; 41; 0; 63; 0; 63; 0; 63; -9; 83; 4; 86; 0; 97; -7; 72; 13; 41; 3; 62; 13; 15; 7; 51; 2; 80; -39; 127; -18; 91; -17; 96; -26; 81; -35; 98; -24; 102; -23; 97; -27; 119; -24; 99; -21; 110; -18; 102; -36; 127; 0; 80; -5; 89; -7; 94; -4; 92; 0; 39; 0; 65; -15; 84; -35; 127; -2; 73; -12; 104; -9; 91; -31; 127; 3; 55; 7; 56; 7; 55; 8; 61; -3; 53; 0; 68; -7; 74; -9; 88; -13; 103; -13; 91; -9; 89; -14; 92; -8; 76; -12; 87; -23; 110; -24; 105; -10; 78; -20; 112; -17; 99; -78; 127; -70; 127; -50; 127; -46; 127; -4; 66; -5; 78; -4; 71; -8; 72; 2; 59; -1; 55; -7; 70; -6; 75; -8; 89; -34; 119; -3; 75; 32; 20; 30; 22; -44; 127; 0; 54; -5; 61; 0; 58; -1; 60; -3; 61; -8; 67; -25; 84; -14; 74; -5; 65; 5; 52; 2; 57; 0; 61; -9; 69; -11; 70; 18; 55; -4; 71; 0; 58; 7; 61; 9; 41; 18; 25; 9; 32; 5; 43; 9; 47; 0; 44; 0; 51; 2; 46; 19; 38; -4; 66; 15; 38; 12; 42; 9; 34; 0; 89; 4; 45; 10; 28; 10; 31; 33; -11; 52; -43; 18; 15; 28; 0; 35; -22; 38; -25; 34; 0; 39; -18; 32; -12; 102; -94; 0; 0; 56; -15; 33; -4; 29; 10; 37; -5; 51; -29; 39; -9; 52; -34; 69; -58; 67; -63; 44; -5; 32; 7; 55; -29; 32; 1; 0; 0; 27; 36; 33; -25; 34; -30; 36; -28; 38; -28; 38; -27; 34; -18; 35; -16; 34; -14; 32; -8; 37; -6; 35; 0; 30; 10; 28; 18; 26; 25; 29; 41; 0; 75; 2; 72; 8; 77; 14; 35; 18; 31; 17; 35; 21; 30; 17; 45; 20; 42; 18; 45; 27; 26; 16; 54; 7; 66; 16; 56; 11; 73; 10; 67; -10; 116; -23; 112; -15; 71; -7; 61; 0; 53; -5; 66; -11; 77; -9; 80; -9; 84; -10; 87; -34; 127; -21; 101; -3; 39; -5; 53; -7; 61; -11; 75; -15; 77; -17; 91; -25; 107; -25; 111; -28; 122; -11; 76; -10; 44; -10; 52; -10; 57; -9; 58; -16; 72; -7; 69; -4; 69; -5; 74; -9; 86; 2; 66; -9; 34; 1; 32; 11; 31; 5; 52; -2; 55; -2; 67; 0; 73; -8; 89; 3; 52; 7; 4; 10; 8; 17; 8; 16; 19; 3; 37; -1; 61; -5; 73; -1; 70; -4; 78; 0; 0; -21; 126; -23; 124; -20; 110; -26; 126; -25; 124; -17; 105; -27; 121; -27; 117; -17; 102; -26; 117; -27; 116; -33; 122; -10; 95; -14; 100; -8; 95; -17; 111; -28; 114; -6; 89; -2; 80; -4; 82; -9; 85; -8; 81; -1; 72; 5; 64; 1; 67; 9; 56; 0; 69; 1; 69; 7; 69; -7; 69; -6; 67; -16; 77; -2; 64; 2; 61; -6; 67; -3; 64; 2; 57; -3; 65; -3; 66; 0; 62; 9; 51; -1; 66; -2; 71; -2; 75; -1; 70; -9; 72; 14; 60; 16; 37; 0; 47; 18; 35; 11; 37; 12; 41; 10; 41; 2; 48; 12; 41; 13; 41; 0; 59; 3; 50; 19; 40; 3; 66; 18; 50; 19; -6; 18; -6; 14; 0; 26; -12; 31; -16; 33; -25; 33; -22; 37; -28; 39; -30; 42; -30; 47; -42; 45; -36; 49; -34; 41; -17; 32; 9; 69; -71; 63; -63; 66; -64; 77; -74; 54; -39; 52; -35; 41; -10; 36; 0; 40; -1; 30; 14; 28; 26; 23; 37; 12; 55; 11; 65; 37; -33; 39; -36; 40; -37; 38; -30; 46; -33; 42; -30; 40; -24; 49; -29; 38; -12; 40; -10; 38; -3; 46; -5; 31; 20; 29; 30; 25; 44; 12; 48; 11; 49; 26; 45; 22; 22; 23; 22; 27; 21; 33; 20; 26; 28; 30; 24; 27; 34; 18; 42; 25; 39; 18; 50; 12; 70; 21; 54; 14; 71; 11; 83; 25; 32; 21; 49; 21; 54; -5; 85; -6; 81; -10; 77; -7; 81; -17; 80; -18; 73; -4; 74; -10; 83; -9; 71; -9; 67; -1; 61; -8; 66; -14; 66; 0; 59; 2; 59; 17; -10; 32; -13; 42; -9; 49; -5; 53; 0; 64; 3; 68; 10; 66; 27; 47; 57; -5; 71; 0; 24; -1; 36; -2; 42; -2; 52; -9; 57; -6; 63; -4; 65; -4; 67; -7; 82; -3; 81; -3; 76; -7; 72; -6; 78; -12; 72; -14; 68; -3; 70; -6; 76; -5; 66; -5; 62; 0; 57; -4; 61; -9; 60; 1; 54; 2; 58; 17; -10; 32; -13; 42; -9; 49; -5; 53; 0; 64; 3; 68; 10; 66; 27; 47; 57; 0; 80; -5; 89; -7; 94; -4; 92; 0; 39; 0; 65; -15; 84; -35; 127; -2; 73; -12; 104; -9; 91; -31; 127; 0; 80; -5; 89; -7; 94; -4; 92; 0; 39; 0; 65; -15; 84; -35; 127; -2; 73; -12; 104; -9; 91; -31; 127; -13; 103; -13; 91; -9; 89; -14; 92; -8; 76; -12; 87; -23; 110; -24; 105; -10; 78; -20; 112; -17; 99; -78; 127; -70; 127; -50; 127; -46; 127; -4; 66; -5; 78; -4; 71; -8; 72; 2; 59; -1; 55; -7; 70; -6; 75; -8; 89; -34; 119; -3; 75; 32; 20; 30; 22; -44; 127; 0; 54; -5; 61; 0; 58; -1; 60; -3; 61; -8; 67; -25; 84; -14; 74; -5; 65; 5; 52; 2; 57; 0; 61; -9; 69; -11; 70; 18; 55; -13; 103; -13; 91; -9; 89; -14; 92; -8; 76; -12; 87; -23; 110; -24; 105; -10; 78; -20; 112; -17; 99; -78; 127; -70; 127; -50; 127; -46; 127; -4; 66; -5; 78; -4; 71; -8; 72; 2; 59; -1; 55; -7; 70; -6; 75; -8; 89; -34; 119; -3; 75; 32; 20; 30; 22; -44; 127; 0; 54; -5; 61; 0; 58; -1; 60; -3; 61; -8; 67; -25; 84; -14; 74; -5; 65; 5; 52; 2; 57; 0; 61; -9; 69; -11; 70; 18; 55; 4; 45; 10; 28; 10; 31; 33; -11; 52; -43; 18; 15; 28; 0; 35; -22; 38; -25; 34; 0; 39; -18; 32; -12; 102; -94; 0; 0; 56; -15; 33; -4; 29; 10; 37; -5; 51; -29; 39; -9; 52; -34; 69; -58; 67; -63; 44; -5; 32; 7; 55; -29; 32; 1; 0; 0; 27; 36; 33; -25; 34; -30; 36; -28; 38; -28; 38; -27; 34; -18; 35; -16; 34; -14; 32; -8; 37; -6; 35; 0; 30; 10; 28; 18; 26; 25; 29; 41; 4; 45; 10; 28; 10; 31; 33; -11; 52; -43; 18; 15; 28; 0; 35; -22; 38; -25; 34; 0; 39; -18; 32; -12; 102; -94; 0; 0; 56; -15; 33; -4; 29; 10; 37; -5; 51; -29; 39; -9; 52; -34; 69; -58; 67; -63; 44; -5; 32; 7; 55; -29; 32; 1; 0; 0; 27; 36; 33; -25; 34; -30; 36; -28; 38; -28; 38; -27; 34; -18; 35; -16; 34; -14; 32; -8; 37; -6; 35; 0; 30; 10; 28; 18; 26; 25; 29; 41; -5; 85; -6; 81; -10; 77; -7; 81; -17; 80; -18; 73; -4; 74; -10; 83; -9; 71; -9; 67; -1; 61; -8; 66; -14; 66; 0; 59; 2; 59; -3; 81; -3; 76; -7; 72; -6; 78; -12; 72; -14; 68; -3; 70; -6; 76; -5; 66; -5; 62; 0; 57; -4; 61; -9; 60; 1; 54; 2; 58; 17; -10; 32; -13; 42; -9; 49; -5; 53; 0; 64; 3; 68; 10; 66; 27; 47; 57; 17; -10; 32; -13; 42; -9; 49; -5; 53; 0; 64; 3; 68; 10; 66; 27; 47; 57; -5; 71; 0; 24; -1; 36; -2; 42; -2; 52; -9; 57; -6; 63; -4; 65; -4; 67; -7; 82; -5; 85; -6; 81; -10; 77; -7; 81; -17; 80; -18; 73; -4; 74; -10; 83; -9; 71; -9; 67; -1; 61; -8; 66; -14; 66; 0; 59; 2; 59; -3; 81; -3; 76; -7; 72; -6; 78; -12; 72; -14; 68; -3; 70; -6; 76; -5; 66; -5; 62; 0; 57; -4; 61; -9; 60; 1; 54; 2; 58; 17; -10; 32; -13; 42; -9; 49; -5; 53; 0; 64; 3; 68; 10; 66; 27; 47; 57; 17; -10; 32; -13; 42; -9; 49; -5; 53; 0; 64; 3; 68; 10; 66; 27; 47; 57; -5; 71; 0; 24; -1; 36; -2; 42; -2; 52; -9; 57; -6; 63; -4; 65; -4; 67; -7; 82; -21; 126; -23; 124; -20; 110; -26; 126; -25; 124; -17; 105; -27; 121; -27; 117; -17; 102; -26; 117; -27; 116; -33; 122; -10; 95; -14; 100; -8; 95; -17; 111; -28; 114; -6; 89; -2; 80; -4; 82; -9; 85; -8; 81; -1; 72; 5; 64; 1; 67; 9; 56; 0; 69; 1; 69; 7; 69; -7; 69; -6; 67; -16; 77; -2; 64; 2; 61; -6; 67; -3; 64; 2; 57; -3; 65; -3; 66; 0; 62; 9; 51; -1; 66; -2; 71; -2; 75; -21; 126; -23; 124; -20; 110; -26; 126; -25; 124; -17; 105; -27; 121; -27; 117; -17; 102; -26; 117; -27; 116; -33; 122; -10; 95; -14; 100; -8; 95; -17; 111; -28; 114; -6; 89; -2; 80; -4; 82; -9; 85; -8; 81; -1; 72; 5; 64; 1; 67; 9; 56; 0; 69; 1; 69; 7; 69; -7; 69; -6; 67; -16; 77; -2; 64; 2; 61; -6; 67; -3; 64; 2; 57; -3; 65; -3; 66; 0; 62; 9; 51; -1; 66; -2; 71; -2; 75; 19; -6; 18; -6; 14; 0; 26; -12; 31; -16; 33; -25; 33; -22; 37; -28; 39; -30; 42; -30; 47; -42; 45; -36; 49; -34; 41; -17; 32; 9; 69; -71; 63; -63; 66; -64; 77; -74; 54; -39; 52; -35; 41; -10; 36; 0; 40; -1; 30; 14; 28; 26; 23; 37; 12; 55; 11; 65; 37; -33; 39; -36; 40; -37; 38; -30; 46; -33; 42; -30; 40; -24; 49; -29; 38; -12; 40; -10; 38; -3; 46; -5; 31; 20; 29; 30; 25; 44; 19; -6; 18; -6; 14; 0; 26; -12; 31; -16; 33; -25; 33; -22; 37; -28; 39; -30; 42; -30; 47; -42; 45; -36; 49; -34; 41; -17; 32; 9; 69; -71; 63; -63; 66; -64; 77; -74; 54; -39; 52; -35; 41; -10; 36; 0; 40; -1; 30; 14; 28; 26; 23; 37; 12; 55; 11; 65; 37; -33; 39; -36; 40; -37; 38; -30; 46; -33; 42; -30; 40; -24; 49; -29; 38; -12; 40; -10; 38; -3; 46; -5; 31; 20; 29; 30; 25; 44; -23; 112; -15; 71; -7; 61; 0; 53; -5; 66; -11; 77; -9; 80; -9; 84; -10; 87; -34; 127; -21; 101; -3; 39; -5; 53; -7; 61; -11; 75; -15; 77; -17; 91; -25; 107; -25; 111; -28; 122; -11; 76; -10; 44; -10; 52; -10; 57; -9; 58; -16; 72; -7; 69; -4; 69; -5; 74; -9; 86; -23; 112; -15; 71; -7; 61; 0; 53; -5; 66; -11; 77; -9; 80; -9; 84; -10; 87; -34; 127; -21; 101; -3; 39; -5; 53; -7; 61; -11; 75; -15; 77; -17; 91; -25; 107; -25; 111; -28; 122; -11; 76; -10; 44; -10; 52; -10; 57; -9; 58; -16; 72; -7; 69; -4; 69; -5; 74; -9; 86; -2; 73; -12; 104; -9; 91; -31; 127; -2; 73; -12; 104; -9; 91; -31; 127; -2; 73; -12; 104; -9; 91; -31; 127; 20; -15; 2; 54; 3; 74; 20; -15; 2; 54; 3; 74; -28; 127; -23; 104; -6; 53; -1; 54; 7; 51; 29; 16; 25; 0; 14; 0; -10; 51; -3; 62; -27; 99; 26; 16; -4; 85; -24; 102; 5; 57; 6; 57; -17; 73; 14; 57; 20; 40; 20; 10; 29; 0; 54; 0; 37; 42; 12; 97; -32; 127; -22; 117; -2; 74; -4; 85; -24; 102; 5; 57; -6; 93; -14; 88; -6; 44; 4; 55; -11; 89; -15; 103; -21; 116; 19; 57; 20; 58; 4; 84; 6; 96; 1; 63; -5; 85; -13; 106; 5; 63; 6; 75; -3; 90; -1; 101; 3; 55; -4; 79; -2; 75; -12; 97; -7; 50; 1; 60; 0; 41; 0; 63; 0; 63; 0; 63; -9; 83; 4; 86; 0; 97; -7; 72; 13; 41; 3; 62; 7; 34; -9; 88; -20; 127; -36; 127; -17; 91; -14; 95; -25; 84; -25; 86; -12; 89; -17; 91; -31; 127; -14; 76; -18; 103; -13; 90; -37; 127; 11; 80; 5; 76; 2; 84; 5; 78; -6; 55; 4; 61; -14; 83; -37; 127; -5; 79; -11; 104; -11; 91; -30; 127; 0; 65; -2; 79; 0; 72; -4; 92; -6; 56; 3; 68; -8; 71; -13; 98; -4; 86; -12; 88; -5; 82; -3; 72; -4; 67; -8; 72; -16; 89; -9; 69; -1; 59; 5; 66; 4; 57; -4; 71; -2; 71; 2; 58; -1; 74; -4; 44; -1; 69; 0; 62; -7; 51; -4; 47; -6; 42; -3; 41; -6; 53; 8; 76; -9; 78; -11; 83; 9; 52; 0; 67; -5; 90; 1; 67; -15; 72; -5; 75; -8; 80; -21; 83; -21; 64; -13; 31; -25; 64; -29; 94; 9; 75; 17; 63; -8; 74; -5; 35; -2; 27; 13; 91; 3; 65; -7; 69; 8; 77; -10; 66; 3; 62; -3; 68; -20; 81; 0; 30; 1; 7; -3; 23; -21; 74; 16; 66; -23; 124; 17; 37; 44; -18; 50; -34; -22; 127; 4; 39; 0; 42; 7; 34; 11; 29; 8; 31; 6; 37; 7; 42; 3; 40; 8; 33; 13; 43; 13; 36; 4; 47; 3; 55; 2; 58; 6; 60; 8; 44; 11; 44; 14; 42; 7; 48; 4; 56; 4; 52; 13; 37; 9; 49; 19; 58; 10; 48; 12; 45; 0; 69; 20; 33; 8; 63; 35; -18; 33; -25; 28; -3; 24; 10; 27; 0; 34; -14; 52; -44; 39; -24; 19; 17; 31; 25; 36; 29; 24; 33; 34; 15; 30; 20; 22; 73; 20; 34; 19; 31; 27; 44; 19; 16; 15; 36; 15; 36; 21; 28; 25; 21; 30; 20; 31; 12; 27; 16; 24; 42; 0; 93; 14; 56; 15; 57; 26; 38; -24; 127; -24; 115; -22; 82; -9; 62; 0; 53; 0; 59; -14; 85; -13; 89; -13; 94; -11; 92; -29; 127; -21; 100; -14; 57; -12; 67; -11; 71; -10; 77; -21; 85; -16; 88; -23; 104; -15; 98; -37; 127; -10; 82; -8; 48; -8; 61; -8; 66; -7; 70; -14; 75; -10; 79; -9; 83; -12; 92; -18; 108; -4; 79; -22; 69; -16; 75; -2; 58; 1; 58; -13; 78; -9; 83; -4; 81; -13; 99; -13; 81; -6; 38; -13; 62; -6; 58; -2; 59; -16; 73; -10; 76; -13; 86; -9; 83; -10; 87; 0; 0; -22; 127; -25; 127; -25; 120; -27; 127; -19; 114; -23; 117; -25; 118; -26; 117; -24; 113; -28; 118; -31; 120; -37; 124; -10; 94; -15; 102; -10; 99; -13; 106; -50; 127; -5; 92; 17; 57; -5; 86; -13; 94; -12; 91; -2; 77; 0; 71; -1; 73; 4; 64; -7; 81; 5; 64; 15; 57; 1; 67; 0; 68; -10; 67; 1; 68; 0; 77; 2; 64; 0; 68; -5; 78; 7; 55; 5; 59; 2; 65; 14; 54; 15; 44; 5; 60; 2; 70; -2; 76; -18; 86; 12; 70; 5; 64; -12; 70; 11; 55; 5; 56; 0; 69; 2; 65; -6; 74; 5; 54; 7; 54; -6; 76; -11; 82; -2; 77; -2; 77; 25; 42; 17; -13; 16; -9; 17; -12; 27; -21; 37; -30; 41; -40; 42; -41; 48; -47; 39; -32; 46; -40; 52; -51; 46; -41; 52; -39; 43; -19; 32; 11; 61; -55; 56; -46; 62; -50; 81; -67; 45; -20; 35; -2; 28; 15; 34; 1; 39; 1; 30; 17; 20; 38; 18; 45; 15; 54; 0; 79; 36; -16; 37; -14; 37; -17; 32; 1; 34; 15; 29; 15; 24; 25; 34; 22; 31; 16; 35; 18; 31; 28; 33; 41; 36; 28; 27; 47; 21; 62; 18; 31; 19; 26; 36; 24; 24; 23; 27; 16; 24; 30; 31; 29; 22; 41; 22; 42; 16; 60; 15; 52; 14; 60; 3; 78; -16; 123; 21; 53; 22; 56; 25; 61; 21; 33; 19; 50; 17; 61; -3; 78; -8; 74; -9; 72; -10; 72; -18; 75; -12; 71; -11; 63; -5; 70; -17; 75; -14; 72; -16; 67; -8; 53; -14; 59; -9; 52; -11; 68; 9; -2; 30; -10; 31; -4; 33; -1; 33; 7; 31; 12; 37; 23; 31; 38; 20; 64; -9; 71; -7; 37; -8; 44; -11; 49; -10; 56; -12; 59; -8; 63; -9; 67; -6; 68; -10; 79; -3; 78; -8; 74; -9; 72; -10; 72; -18; 75; -12; 71; -11; 63; -5; 70; -17; 75; -14; 72; -16; 67; -8; 53; -14; 59; -9; 52; -11; 68; 9; -2; 30; -10; 31; -4; 33; -1; 33; 7; 31; 12; 37; 23; 31; 38; 20; 64; 11; 80; 5; 76; 2; 84; 5; 78; -6; 55; 4; 61; -14; 83; -37; 127; -5; 79; -11; 104; -11; 91; -30; 127; 11; 80; 5; 76; 2; 84; 5; 78; -6; 55; 4; 61; -14; 83; -37; 127; -5; 79; -11; 104; -11; 91; -30; 127; -4; 86; -12; 88; -5; 82; -3; 72; -4; 67; -8; 72; -16; 89; -9; 69; -1; 59; 5; 66; 4; 57; -4; 71; -2; 71; 2; 58; -1; 74; -4; 44; -1; 69; 0; 62; -7; 51; -4; 47; -6; 42; -3; 41; -6; 53; 8; 76; -9; 78; -11; 83; 9; 52; 0; 67; -5; 90; 1; 67; -15; 72; -5; 75; -8; 80; -21; 83; -21; 64; -13; 31; -25; 64; -29; 94; 9; 75; 17; 63; -8; 74; -5; 35; -2; 27; 13; 91; -4; 86; -12; 88; -5; 82; -3; 72; -4; 67; -8; 72; -16; 89; -9; 69; -1; 59; 5; 66; 4; 57; -4; 71; -2; 71; 2; 58; -1; 74; -4; 44; -1; 69; 0; 62; -7; 51; -4; 47; -6; 42; -3; 41; -6; 53; 8; 76; -9; 78; -11; 83; 9; 52; 0; 67; -5; 90; 1; 67; -15; 72; -5; 75; -8; 80; -21; 83; -21; 64; -13; 31; -25; 64; -29; 94; 9; 75; 17; 63; -8; 74; -5; 35; -2; 27; 13; 91; 4; 39; 0; 42; 7; 34; 11; 29; 8; 31; 6; 37; 7; 42; 3; 40; 8; 33; 13; 43; 13; 36; 4; 47; 3; 55; 2; 58; 6; 60; 8; 44; 11; 44; 14; 42; 7; 48; 4; 56; 4; 52; 13; 37; 9; 49; 19; 58; 10; 48; 12; 45; 0; 69; 20; 33; 8; 63; 35; -18; 33; -25; 28; -3; 24; 10; 27; 0; 34; -14; 52; -44; 39; -24; 19; 17; 31; 25; 36; 29; 24; 33; 34; 15; 30; 20; 22; 73; 4; 39; 0; 42; 7; 34; 11; 29; 8; 31; 6; 37; 7; 42; 3; 40; 8; 33; 13; 43; 13; 36; 4; 47; 3; 55; 2; 58; 6; 60; 8; 44; 11; 44; 14; 42; 7; 48; 4; 56; 4; 52; 13; 37; 9; 49; 19; 58; 10; 48; 12; 45; 0; 69; 20; 33; 8; 63; 35; -18; 33; -25; 28; -3; 24; 10; 27; 0; 34; -14; 52; -44; 39; -24; 19; 17; 31; 25; 36; 29; 24; 33; 34; 15; 30; 20; 22; 73; -3; 78; -8; 74; -9; 72; -10; 72; -18; 75; -12; 71; -11; 63; -5; 70; -17; 75; -14; 72; -16; 67; -8; 53; -14; 59; -9; 52; -11; 68; -3; 78; -8; 74; -9; 72; -10; 72; -18; 75; -12; 71; -11; 63; -5; 70; -17; 75; -14; 72; -16; 67; -8; 53; -14; 59; -9; 52; -11; 68; 9; -2; 30; -10; 31; -4; 33; -1; 33; 7; 31; 12; 37; 23; 31; 38; 20; 64; 9; -2; 30; -10; 31; -4; 33; -1; 33; 7; 31; 12; 37; 23; 31; 38; 20; 64; -9; 71; -7; 37; -8; 44; -11; 49; -10; 56; -12; 59; -8; 63; -9; 67; -6; 68; -10; 79; -3; 78; -8; 74; -9; 72; -10; 72; -18; 75; -12; 71; -11; 63; -5; 70; -17; 75; -14; 72; -16; 67; -8; 53; -14; 59; -9; 52; -11; 68; -3; 78; -8; 74; -9; 72; -10; 72; -18; 75; -12; 71; -11; 63; -5; 70; -17; 75; -14; 72; -16; 67; -8; 53; -14; 59; -9; 52; -11; 68; 9; -2; 30; -10; 31; -4; 33; -1; 33; 7; 31; 12; 37; 23; 31; 38; 20; 64; 9; -2; 30; -10; 31; -4; 33; -1; 33; 7; 31; 12; 37; 23; 31; 38; 20; 64; -9; 71; -7; 37; -8; 44; -11; 49; -10; 56; -12; 59; -8; 63; -9; 67; -6; 68; -10; 79; -22; 127; -25; 127; -25; 120; -27; 127; -19; 114; -23; 117; -25; 118; -26; 117; -24; 113; -28; 118; -31; 120; -37; 124; -10; 94; -15; 102; -10; 99; -13; 106; -50; 127; -5; 92; 17; 57; -5; 86; -13; 94; -12; 91; -2; 77; 0; 71; -1; 73; 4; 64; -7; 81; 5; 64; 15; 57; 1; 67; 0; 68; -10; 67; 1; 68; 0; 77; 2; 64; 0; 68; -5; 78; 7; 55; 5; 59; 2; 65; 14; 54; 15; 44; 5; 60; 2; 70; -22; 127; -25; 127; -25; 120; -27; 127; -19; 114; -23; 117; -25; 118; -26; 117; -24; 113; -28; 118; -31; 120; -37; 124; -10; 94; -15; 102; -10; 99; -13; 106; -50; 127; -5; 92; 17; 57; -5; 86; -13; 94; -12; 91; -2; 77; 0; 71; -1; 73; 4; 64; -7; 81; 5; 64; 15; 57; 1; 67; 0; 68; -10; 67; 1; 68; 0; 77; 2; 64; 0; 68; -5; 78; 7; 55; 5; 59; 2; 65; 14; 54; 15; 44; 5; 60; 2; 70; 17; -13; 16; -9; 17; -12; 27; -21; 37; -30; 41; -40; 42; -41; 48; -47; 39; -32; 46; -40; 52; -51; 46; -41; 52; -39; 43; -19; 32; 11; 61; -55; 56; -46; 62; -50; 81; -67; 45; -20; 35; -2; 28; 15; 34; 1; 39; 1; 30; 17; 20; 38; 18; 45; 15; 54; 0; 79; 36; -16; 37; -14; 37; -17; 32; 1; 34; 15; 29; 15; 24; 25; 34; 22; 31; 16; 35; 18; 31; 28; 33; 41; 36; 28; 27; 47; 21; 62; 17; -13; 16; -9; 17; -12; 27; -21; 37; -30; 41; -40; 42; -41; 48; -47; 39; -32; 46; -40; 52; -51; 46; -41; 52; -39; 43; -19; 32; 11; 61; -55; 56; -46; 62; -50; 81; -67; 45; -20; 35; -2; 28; 15; 34; 1; 39; 1; 30; 17; 20; 38; 18; 45; 15; 54; 0; 79; 36; -16; 37; -14; 37; -17; 32; 1; 34; 15; 29; 15; 24; 25; 34; 22; 31; 16; 35; 18; 31; 28; 33; 41; 36; 28; 27; 47; 21; 62; -24; 115; -22; 82; -9; 62; 0; 53; 0; 59; -14; 85; -13; 89; -13; 94; -11; 92; -29; 127; -21; 100; -14; 57; -12; 67; -11; 71; -10; 77; -21; 85; -16; 88; -23; 104; -15; 98; -37; 127; -10; 82; -8; 48; -8; 61; -8; 66; -7; 70; -14; 75; -10; 79; -9; 83; -12; 92; -18; 108; -24; 115; -22; 82; -9; 62; 0; 53; 0; 59; -14; 85; -13; 89; -13; 94; -11; 92; -29; 127; -21; 100; -14; 57; -12; 67; -11; 71; -10; 77; -21; 85; -16; 88; -23; 104; -15; 98; -37; 127; -10; 82; -8; 48; -8; 61; -8; 66; -7; 70; -14; 75; -10; 79; -9; 83; -12; 92; -18; 108; -5; 79; -11; 104; -11; 91; -30; 127; -5; 79; -11; 104; -11; 91; -30; 127; -5; 79; -11; 104; -11; 91; -30; 127 |]
++/// [3 * 1024 * 2]: cabac_init_idc, ctxIdx, (m, n)
++/// rangeTabLPS (Table 9-44): [4*pStateIdx + qCodIRangeIdx]
++let rangeTabLps : int[] = [| 128; 176; 208; 240; 128; 167; 197; 227; 128; 158; 187; 216; 123; 150; 178; 205; 116; 142; 169; 195; 111; 135; 160; 185; 105; 128; 152; 175; 100; 122; 144; 166; 95; 116; 137; 158; 90; 110; 130; 150; 85; 104; 123; 142; 81; 99; 117; 135; 77; 94; 111; 128; 73; 89; 105; 122; 69; 85; 100; 116; 66; 80; 95; 110; 62; 76; 90; 104; 59; 72; 86; 99; 56; 69; 81; 94; 53; 65; 77; 89; 51; 62; 73; 85; 48; 59; 69; 80; 46; 56; 66; 76; 43; 53; 63; 72; 41; 50; 59; 69; 39; 48; 56; 65; 37; 45; 54; 62; 35; 43; 51; 59; 33; 41; 48; 56; 32; 39; 46; 53; 30; 37; 43; 50; 29; 35; 41; 48; 27; 33; 39; 45; 26; 31; 37; 43; 24; 30; 35; 41; 23; 28; 33; 39; 22; 27; 32; 37; 21; 26; 30; 35; 20; 24; 29; 33; 19; 23; 27; 31; 18; 22; 26; 30; 17; 21; 25; 28; 16; 20; 23; 27; 15; 19; 22; 25; 14; 18; 21; 24; 14; 17; 20; 23; 13; 16; 19; 22; 12; 15; 18; 21; 12; 14; 17; 20; 11; 14; 16; 19; 11; 13; 15; 18; 10; 12; 15; 17; 10; 12; 14; 16; 9; 11; 13; 15; 9; 11; 12; 14; 8; 10; 12; 14; 8; 9; 11; 13; 7; 9; 11; 12; 7; 9; 10; 12; 7; 8; 10; 11; 6; 8; 9; 11; 6; 7; 9; 10; 6; 7; 8; 9; 2; 2; 2; 2 |]
++/// transIdxLPS (Table 9-45)
++let transIdxLps : int[] = [| 0; 0; 1; 2; 2; 4; 4; 5; 6; 7; 8; 9; 9; 11; 11; 12; 13; 13; 15; 15; 16; 16; 18; 18; 19; 19; 21; 21; 22; 22; 23; 24; 24; 25; 26; 26; 27; 27; 28; 29; 29; 30; 30; 30; 31; 32; 32; 33; 33; 33; 34; 34; 35; 35; 35; 36; 36; 36; 37; 37; 37; 38; 38; 63 |]
++
++// Deblocking (Tables 8-16, 8-17): alpha'(indexA), beta'(indexB), tC0[4*indexA + bS] (bS 0..3; bS 0 unused)
++let alphaTab : int[] = [| 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 4; 4; 5; 6; 7; 8; 9; 10; 12; 13; 15; 17; 20; 22; 25; 28; 32; 36; 40; 45; 50; 56; 63; 71; 80; 90; 101; 113; 127; 144; 162; 182; 203; 226; 255; 255 |]
++let betaTab : int[] = [| 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 2; 2; 2; 3; 3; 3; 3; 4; 4; 4; 6; 6; 7; 7; 8; 8; 9; 9; 10; 10; 11; 11; 12; 12; 13; 13; 14; 14; 15; 15; 16; 16; 17; 17; 18; 18 |]
++let tc0Tab : int[] = [| -1; 0; 0; 0; -1; 0; 0; 0; -1; 0; 0; 0; -1; 0; 0; 0; -1; 0; 0; 0; -1; 0; 0; 0; -1; 0; 0; 0; -1; 0; 0; 0; -1; 0; 0; 0; -1; 0; 0; 0; -1; 0; 0; 0; -1; 0; 0; 0; -1; 0; 0; 0; -1; 0; 0; 0; -1; 0; 0; 0; -1; 0; 0; 0; -1; 0; 0; 0; -1; 0; 0; 1; -1; 0; 0; 1; -1; 0; 0; 1; -1; 0; 0; 1; -1; 0; 1; 1; -1; 0; 1; 1; -1; 1; 1; 1; -1; 1; 1; 1; -1; 1; 1; 1; -1; 1; 1; 1; -1; 1; 1; 2; -1; 1; 1; 2; -1; 1; 1; 2; -1; 1; 1; 2; -1; 1; 2; 3; -1; 1; 2; 3; -1; 2; 2; 3; -1; 2; 2; 4; -1; 2; 3; 4; -1; 2; 3; 4; -1; 3; 3; 5; -1; 3; 4; 6; -1; 3; 4; 6; -1; 4; 5; 7; -1; 4; 5; 8; -1; 4; 6; 9; -1; 5; 7; 10; -1; 6; 8; 11; -1; 6; 8; 13; -1; 7; 10; 14; -1; 8; 11; 16; -1; 9; 12; 18; -1; 10; 13; 20; -1; 11; 15; 23; -1; 13; 17; 25 |]
++// coded_block_pattern me(v) (Table 9-4): codeNum of cbp (chroma*16 + luma)
++let cbpIntraCode : int[] = [| 3; 29; 30; 17; 31; 18; 37; 8; 32; 38; 19; 9; 20; 10; 11; 2; 16; 33; 34; 21; 35; 22; 39; 4; 36; 40; 23; 5; 24; 6; 7; 1; 41; 42; 43; 25; 44; 26; 46; 12; 45; 47; 27; 13; 28; 14; 15; 0 |]
++let cbpInterCode : int[] = [| 0; 2; 3; 7; 4; 8; 17; 13; 5; 18; 9; 14; 10; 15; 16; 11; 1; 32; 33; 36; 34; 37; 44; 40; 35; 45; 38; 41; 39; 42; 43; 19; 6; 24; 25; 20; 26; 21; 46; 28; 27; 47; 22; 29; 23; 30; 31; 12 |]
+--- a/fakegpu/Core/Media/DERIVED.md
++++ b/fakegpu/Core/Media/DERIVED.md
+@@ -0,0 +1,70 @@
++# VDBox AVC encode model: derived behaviour (track G7)
++
++The model must encode the way the hardware is programmed and produce a valid
++H.264 stream. Its output is not bit-exact with ADL silicon, because Intel's
++mode-decision and rate heuristics are not public. Each behaviour below is
++derived from a source (iHD 26.1.2, the gen12 mhw hwcmd headers, ITU-T H.264)
++rather than measured on hardware.
++
++## Bitstream assembly
++
++| Behaviour | Source / reasoning |
++|---|---|
++| `MFX_PAK_INSERT_OBJECT` payload. The data dwords are stream bytes in memory order: dword byte 0 is the first stream byte. DataBitsInLastDW gives the valid bits of the last dword (0 means 32). DataByteOffset skips leading bytes. | iHD `AddMfxPakInsertObject` copies the packed header bytes into the command (MOS_SecureMemcpy) and sets `DataBitsInLastDW = bitSize % 32` (or 32). |
++| Inserts and slice data concatenate at bit level. There is no implicit alignment between them. | The slice header insert ends mid-byte and slice data follows directly (cabac_alignment_one_bit / CAVLC MB data). |
++| With EmulationFlag set, emulation prevention runs on the insert from byte SkipEmulByteCount onwards. The zero-run state carries across insert/slice boundaries. | hwcmd: "hardware will handle a start code prefix crossing the boundary between insertion commands". |
++| SliceHeaderIndicator inserts in VDEnc mode: first_mb_in_slice is rewritten to the slice start from MFX_AVC_SLICE_STATE DW4. | iHD packs `first_mb_in_slice = 0` when VDEnc is enabled ("PAK only gets this command at the beginning of the frame for slice position X=0,Y=0. It internally generates the header"). |
++| BitstreamStartReset rewinds the write position to the PAK-BSE buffer start. | hwcmd BITSTREAMSTARTRESET. |
++| The write position is reset at MFX_PIPE_MODE_SELECT. Slices and inserts then append sequentially from MFX_IND_OBJ_BASE_ADDR_STATE PAK-BSE base + 0. Writes stop at the PAK-BSE upper bound. | iHD leaves MFX_AVC_SLICE_STATE DW7 (IndirectPakBseDataStartAddressWrite) at 0 for encode and programs the picture-level state per frame. |
++| Slice data is always emulation-prevented. | MFX_AVC_SLICE_STATE DW6 Emulationbytesliceinsertenable is always 1 from iHD. |
++| cabac_zero_word appended after the last slice when DW6 Cabaczerowordinsertionenable=1. Count k per 7.4.2.10 / 9.3.4.6, RawMbBits=3072. | H.264 7.4.2.10. |
++
++## Encode decisions (the model's own, within what is programmed)
++
++| Behaviour | Note |
++|---|---|
++| MB types: I_16x16 (4 modes, plus chroma DC/H/V/plane). P slices also use P_L0_16x16 and P_Skip. Intra MBs are allowed in P slices. | Within the VDEnc AVC tool set. 4x4 / 8x8 intra and sub-partitions are not used (legal choices). |
++| QP: every MB uses SliceQP (MFX_AVC_SLICE_STATE DW3) and mb_qp_delta = 0. | CQP. Rate control (MB-level QP) arrives with BRC. |
++| Motion search: predictor candidates, full-pel diamond (+-64), half/quarter refinement. Cost = SAD + lambda * mvd bits, with lambda = round(0.85 * 2^((QP-12)/6)), at least 1. | Any MV in range is legal. VDEnc's search is HME-assisted and not reproducible. |
++| transform_size_8x8_flag is coded as 0 when Transform8x8 is enabled in MFX_AVC_IMG_STATE. | 8x8 transform is optional per MB. |
++| Quantisation: flat (no scaling matrices). Rounding is 1/3 intra and 1/6 inter (JM-like). | MFX_QM/FQM states are latched but not applied. iHD sends flat matrices for CQP without a custom QM. |
++
++## Reconstruction and references
++
++| Behaviour | Source |
++|---|---|
++| Recon is exactly the decoder's reconstruction (8.3/8.4/8.5), deblocked per 8.7 after the last slice of the picture (DW6 IsLastSlice, or the slice reaching the last MB). | Needed: the recon is the next frame's reference. Verified byte-exact against ffmpeg's decoder on I/P, CAVLC/CABAC, multi-slice and dbk on/off. |
++| Recon goes to MFX_PIPE_BUF_ADDR_STATE PostDeblocking (DW4/5) when PostDeblockingOutputEnable is set, otherwise PreDeblocking (DW1/2), in the MFX_SURFACE_STATE id 0 layout. | MFX_PIPE_MODE_SELECT DW1 bits 8/9. |
++| The reference for L0[0] comes from MFX_AVC_REF_IDX_STATE entry 0 frameStoreID (bits 1..4) to MFX_PIPE_BUF_ADDR_STATE reference picture DW19+2*id, read with the recon surface layout. | iHD AddMfxAvcRefIdx / MFX_PIPE_BUF_ADDR. |
++| The source is VDENC_PIPE_BUF_ADDR_STATE OriginalUncompressedPicture (DW10/11; FwdRef0 is DW22/23, per the iHD trace) with the VDENC_SRC_SURFACE_STATE layout in VDEnc mode. Otherwise it is MFX DW7/8 with MFX_SURFACE_STATE id 4. Samples beyond the surface are edge-replicated up to the MB-aligned size. | |
++| Tiling: legacy TileY (128B x 32 rows, 16B OWord columns), TileX and linear, per TiledSurface/TileWalk. | Gen12 (pre-12.5) tiling. |
++
++## Status registers (offsets from the VDBox engine base; mhw_mmio_g12.h)
++
++| Register | Value after each slice |
++|---|---|
++| MFC_BITSTREAM_BYTECOUNT_FRAME 0x8A0 | Bytes written to the PAK-BSE buffer since the picture start, inserts included. iHD reports bitstreamSize = this (+0) and ffmpeg copies that many bytes. |
++| MFC_BITSTREAM_SE_BITCOUNT_FRAME 0x8A4 | Slice-data bits of the picture. |
++| MFC_BITSTREAM_BYTECOUNT_SLICE 0x8D0 | Bytes of the last slice. |
++| MFC_QP_STATUS_COUNT 0x8BC | Bits 0..23: sum of MB QPs. iHD reports AverageQp = this / MBs. |
++| MFC_AVC_NUM_SLICES 0x954 | Slices so far in the picture. |
++| MFC_IMAGE_STATUS_CTRL 0x8B8, MFX_ERROR_FLAG 0x800 | 0: no panic, one pass, no errors. |
++| MFX_MB_COUNT 0x868 | MBs coded so far. |
++
++## Not modelled (reported as gt_unimplemented_cmd + engine hang)
++
++- B slices.
++- Non-AVC standards, decode (MFD), HuC (HUC_START) and SFC.
++
++## Completion counter and GPRs
++
++After the status SRMs iHD runs, from the (non-privileged) user batch: LRM GPR0 <- status+0,
++LRI GPR4 = 1, MI_MATH ADD, SRM GPR0, MI_ATOMIC ADD on status+0. The command-streamer GPRs
++(engine base + 0x600..0x67F) are therefore user-writable on every engine, as on real
++hardware (they are not in the privileged MMIO range even though vcs sits above 0x130000).
++Dropping these writes leaves the counter stale; iHD then fails vaMapBuffer on the coded
++buffer ("Failed to map output buffers: 24").
++Evidence: Gen12 has no i915 software command parser (i915_cmd_parser.c runs on Gen7 and
++Gen9 BCS only), so hardware is the only gate. Every register allowlist that parser has
++includes GEN8_RING_CS_GPR 0..15 (hsw_render_regs, gen9_blt_regs), and iHD issues these
++writes from user batches on real ADL VCS.
+--- a/fakegpu/Core/Media/Vdbox.fs
++++ b/fakegpu/Core/Media/Vdbox.fs
+@@ -0,0 +1,440 @@
++/// Gen12 (Xe-LP, ADL-S / ADL-P) VDBox AVC encode: the MFX + VDEnc state the
++/// video command streamer latches, MFX_PAK_INSERT_OBJECT bitstream assembly,
++/// the slice encode started by VDENC_WALKER_STATE (AvcEnc), reconstructed
++/// picture output and the MFC status registers.
++///
++/// Field layouts: intel-media-driver 26.1.2 mhw_vdbox_mfx_hwcmd_g12_X.h and
++/// mhw_vdbox_vdenc_hwcmd_g12_X.h (the programming the Linux iHD driver
++/// emits).  What the model derives instead of reproducing silicon bit-exactly
++/// is listed in fakegpu/Core/Media/DERIVED.md.
++module FakeGpu.Media.Vdbox
++
++open System
++open System.IO
++open FakeGpu
++open FakeGpu.Ppgtt
++open FakeGpu.Media.AvcBits
++open FakeGpu.Media.AvcEnc
++
++// ------------------------------------------------------------------ trace ----
++
++/// FAKEGPU_MEDIA_TRACE=FILE: every command executed on a video engine
++/// (name, location and dwords), plus model events.  Off by default.
++module Trace =
++    let private path = Environment.GetEnvironmentVariable "FAKEGPU_MEDIA_TRACE"
++    let enabled = not (String.IsNullOrEmpty path)
++    let mutable private w : StreamWriter = null
++    let mutable private lines = 0
++    let line (s: string) =
++        if enabled && lines < 200000 then
++            if isNull w then w <- new StreamWriter(path, true, AutoFlush = true)
++            w.WriteLine s
++            lines <- lines + 1
++    let cmd (eng: string) (where: string) (addr: uint64) (name: string) (c: uint32[]) (len: int) =
++        if enabled then
++            let sb = Text.StringBuilder()
++            sb.Append(eng).Append(' ').Append(where).Append(" 0x").Append(addr.ToString("x"))
++              .Append(' ').Append(if isNull name then "?" else name).Append(" len=").Append(len).Append(':') |> ignore
++            for i in 0 .. len - 1 do sb.Append(' ').Append(c.[i].ToString("x8")) |> ignore
++            line (sb.ToString())
++
++// ---------------------------------------------------------------- surfaces ----
++
++/// A planar 4:2:0 8-bit surface (NV12) as MFX_SURFACE_STATE / VDENC surface
++/// state fields describe it.
++type Surf =
++    { Width: int
++      Height: int
++      Pitch: int
++      Tiled: bool
++      /// TileWalk: true = Y-major (TileY), false = X-major (TileX).
++      YMajor: bool
++      Format: int
++      /// Row of the interleaved UV plane.
++      YOffCb: int }
++
++let private noSurf = { Width = 0; Height = 0; Pitch = 0; Tiled = false; YMajor = false; Format = -1; YOffCb = 0 }
++
++/// MFX_SURFACE_STATE DW2..DW4.
++let private mfxSurf (c: uint32[]) =
++    { Width = int ((c.[2] >>> 4) &&& 0x3FFFu) + 1
++      Height = int ((c.[2] >>> 18) &&& 0x3FFFu) + 1
++      Tiled = c.[3] &&& 2u <> 0u
++      YMajor = c.[3] &&& 1u <> 0u
++      Pitch = int ((c.[3] >>> 3) &&& 0x1FFFFu) + 1
++      Format = int (c.[3] >>> 28)
++      YOffCb = int (c.[4] &&& 0x7FFFu) }
++
++/// VDENC_Surface_State_Fields (4 dwords starting at c.[i]).
++let private vdencSurf (c: uint32[]) (i: int) =
++    { Width = int ((c.[i] >>> 4) &&& 0x3FFFu) + 1
++      Height = int ((c.[i] >>> 18) &&& 0x3FFFu) + 1
++      Tiled = c.[i + 1] &&& 2u <> 0u
++      YMajor = c.[i + 1] &&& 1u <> 0u
++      Pitch = int ((c.[i + 1] >>> 3) &&& 0x1FFFFu) + 1
++      Format = int (c.[i + 1] >>> 27)
++      YOffCb = int (c.[i + 2] &&& 0x7FFFu) }
++
++/// Byte offset of (x, y) in a surface (gen12 legacy TileY / TileX / linear).
++let private offs (s: Surf) (x: int) (y: int) =
++    if not s.Tiled then y * s.Pitch + x
++    elif s.YMajor then
++        (y >>> 5) * (s.Pitch * 32) + (x >>> 7) * 4096 + ((x &&& 127) >>> 4) * 512 + (y &&& 31) * 16 + (x &&& 15)
++    else
++        (y >>> 3) * (s.Pitch * 8) + (x >>> 9) * 4096 + (y &&& 7) * 512 + (x &&& 511)
++
++/// Bytes spanned by the luma plane plus the UV plane.
++let private span (s: Surf) =
++    let rows = s.YOffCb + (s.Height + 1) / 2
++    let rows = if s.Tiled then (rows + 31) &&& ~~~31 else rows
++    s.Pitch * rows
++
++/// Read an NV12 surface into a Pic of w x h (MB-aligned); samples beyond the
++/// surface are edge-replicated.
++let private readPic (mem: GtMem) (space: Space) (va: uint64) (s: Surf) (w: int) (h: int) =
++    let buf = Array.zeroCreate<byte> (span s)
++    mem.Read(space, va, buf, 0, buf.Length) |> ignore
++    let p = Pic(w, h)
++    let sw, sh = min s.Width w, min s.Height h
++    for y in 0 .. h - 1 do
++        let yy = min y (sh - 1)
++        for x in 0 .. w - 1 do
++            p.Y.[y * w + x] <- buf.[offs s (min x (sw - 1)) yy]
++    let cw, ch = w / 2, h / 2
++    let scw, sch = max 1 (sw / 2), max 1 (sh / 2)
++    for y in 0 .. ch - 1 do
++        let yy = s.YOffCb + min y (sch - 1)
++        for x in 0 .. cw - 1 do
++            let o = offs s (2 * min x (scw - 1)) yy
++            p.Cb.[y * cw + x] <- buf.[o]
++            p.Cr.[y * cw + x] <- buf.[o + 1]
++    p
++
++/// Write a Pic into an NV12 surface (clipped to the surface size).
++let private writePic (mem: GtMem) (space: Space) (va: uint64) (s: Surf) (p: Pic) =
++    let buf = Array.zeroCreate<byte> (span s)
++    mem.Read(space, va, buf, 0, buf.Length) |> ignore
++    let w, h = min s.Width p.W, min s.Height p.H
++    for y in 0 .. h - 1 do
++        for x in 0 .. w - 1 do buf.[offs s x y] <- p.Y.[y * p.W + x]
++    let cw = p.W / 2
++    for y in 0 .. h / 2 - 1 do
++        for x in 0 .. w / 2 - 1 do
++            let o = offs s (2 * x) (s.YOffCb + y)
++            buf.[o] <- p.Cb.[y * cw + x]
++            buf.[o + 1] <- p.Cr.[y * cw + x]
++    mem.Write(space, va, buf, 0, buf.Length) |> ignore
++
++// ------------------------------------------------------------------- state ----
++
++/// The picture being encoded (from the first slice until IsLastSlice).
++type FrameCtx(fs: FrameState, src: Pic, recon: Pic, refs: Pic[]) =
++    member _.Fs = fs
++    member _.Src = src
++    member _.Recon = recon
++    member _.Refs = refs
++    member val Slices = 0 with get, set
++    member val Bins = 0 with get, set
++    member val SliceBytes = 0 with get, set
++
++/// VDBox front-end state of one video engine (context state on real HW;
++/// iHD re-emits all of it for every picture).
++type VState() =
++    member val PipeMode = 0u with get, set
++    member val MfxSurf : Surf[] = Array.create 16 noSurf
++    member val PipeBuf : uint32[] = Array.zeroCreate 68 with get, set
++    member val IndObj : uint32[] = Array.zeroCreate 26 with get, set
++    member val Img : uint32[] = Array.zeroCreate 40 with get, set
++    member val Slice : uint32[] = Array.zeroCreate 12 with get, set
++    member val RefIdx : uint32[][] = [| Array.zeroCreate 9; Array.zeroCreate 9 |]
++    member val VSrc = noSurf with get, set
++    member val VRef = noSurf with get, set
++    member val VPipeBuf : uint32[] = Array.zeroCreate 100 with get, set
++    member val VdencMode = 0u with get, set
++    /// Bitstream assembly: bits inserted and coded since the last flush, and
++    /// the write position in the PAK-BSE buffer.
++    member val Out = BitWriter() with get, set
++    member val Cursor = 0 with get, set
++    member val SeBits = 0L with get, set
++    member val QpSum = 0 with get, set
++    member val Frame : obj = null with get, set
++    member val Frames = 0L with get, set
++    member val SlicesDone = 0L with get, set
++
++/// Result for the CS.
++type Outcome = FakeGpu.Compute.Outcome
++
++let private addr48 (lo: uint32) (hi: uint32) = ((uint64 (hi &&& 0xFFFFu) <<< 32) ||| uint64 lo) &&& ~~~0x3FUL
++
++// MFC status registers (offsets from the VDBox engine base; mhw_mmio_g12.h).
++let private MFC_BITSTREAM_BYTECOUNT_FRAME = 0x8A0
++let private MFC_BITSTREAM_SE_BITCOUNT_FRAME = 0x8A4
++let private MFC_IMAGE_STATUS_MASK = 0x8B4
++let private MFC_IMAGE_STATUS_CTRL = 0x8B8
++let private MFC_QP_STATUS_COUNT = 0x8BC
++let private MFC_BITSTREAM_BYTECOUNT_SLICE = 0x8D0
++let private MFC_AVC_NUM_SLICES = 0x954
++let private MFX_ERROR_FLAG = 0x800
++let private MFX_MB_COUNT = 0x868
++
++/// Flush the completed bytes of the assembly buffer to the PAK-BSE buffer.
++let private flushOut (st: VState) (mem: GtMem) (space: Space) =
++    let b = st.Out.Bytes
++    if b.Count > 0 then
++        let bse = addr48 st.IndObj.[21] st.IndObj.[22]
++        let upper = addr48 st.IndObj.[24] st.IndObj.[25]
++        let arr = b.ToArray()
++        let n =
++            if upper > bse then int (min (uint64 arr.Length) (max 0UL (upper - bse - uint64 st.Cursor)))
++            else arr.Length
++        if n > 0 then mem.Write(space, bse + uint64 st.Cursor, arr, 0, n) |> ignore
++        st.Cursor <- st.Cursor + arr.Length
++        b.Clear()
++
++/// Exp-Golomb read helper over a byte array at a bit position.
++type private BitReader(d: byte[], startBit: int, endBit: int) =
++    let mutable pos = startBit
++    member _.Pos = pos
++    member _.Left = endBit - pos
++    member _.Bit() =
++        let b = if pos < endBit then int (d.[pos >>> 3] >>> (7 - (pos &&& 7))) &&& 1 else 0
++        pos <- pos + 1
++        b
++    member this.Ue() =
++        let mutable z = 0
++        while this.Bit() = 0 && z < 32 do z <- z + 1
++        let mutable v = 0
++        for _ in 1 .. z do v <- (v <<< 1) ||| this.Bit()
++        (1 <<< z) - 1 + v
++
++/// MFX_PAK_INSERT_OBJECT: append the inline data (DataBitsInLastDW bits of
++/// the last dword) to the bitstream, emulation-prevented from byte
++/// SkipEmulByteCount on when EmulationFlag is set.  A slice-header insert
++/// (SliceHeaderIndicator, VDEnc mode) gets first_mb_in_slice patched to the
++/// slice start the slice state programs: iHD packs 0 there for VDEnc.
++let private insert (st: VState) (mem: GtMem) (space: Space) (c: uint32[]) (len: int) (log: string -> unit) =
++    let f = c.[1]
++    if f &&& 1u <> 0u then
++        st.Out.Bytes.Clear()
++        st.Cursor <- 0
++    let nDw = len - 2
++    let lastBits = let b = int ((f >>> 8) &&& 0x3Fu) in if b = 0 then 32 else b
++    let byteOff = int ((f >>> 16) &&& 3u)
++    let data = Array.zeroCreate<byte> (4 * max 0 nDw)
++    for i in 0 .. nDw - 1 do
++        // dword payload in stream order: the driver copies bytes, so byte 0
++        // of the dword (little-endian memory) is the first stream byte
++        let v = c.[2 + i]
++        data.[4 * i] <- byte v
++        data.[4 * i + 1] <- byte (v >>> 8)
++        data.[4 * i + 2] <- byte (v >>> 16)
++        data.[4 * i + 3] <- byte (v >>> 24)
++    let totalBits = if nDw = 0 then 0 else 32 * (nDw - 1) + lastBits
++    let startBit = 8 * byteOff
++    let emul = f &&& 8u <> 0u
++    let skip = int ((f >>> 4) &&& 0xFu)
++    let w = st.Out
++    w.Ep <- emul
++    w.EpSkip <- if emul then skip else 0
++    let isSliceHdr = f &&& (1u <<< 14) <> 0u && st.VdencMode <> 0u
++    if isSliceHdr then
++        // start code + nal header, then ue(first_mb_in_slice)
++        let r = BitReader(data, startBit, totalBits)
++        let mutable zeros = 0
++        let mutable found = false
++        while not found && r.Left >= 8 do
++            let mutable b = 0
++            for _ in 1 .. 8 do b <- (b <<< 1) ||| r.Bit()
++            if b = 1 && zeros >= 2 then found <- true
++            zeros <- (if b = 0 then zeros + 1 else 0)
++        if not found then
++            log "media: slice header insert without a start code"
++            for i in startBit .. totalBits - 1 do w.Bit(int (data.[i >>> 3] >>> (7 - (i &&& 7))) &&& 1)
++        else
++            let hdrEnd = r.Pos + 8                           // nal_unit_header
++            for i in startBit .. hdrEnd - 1 do w.Bit(int (data.[i >>> 3] >>> (7 - (i &&& 7))) &&& 1)
++            let r2 = BitReader(data, hdrEnd, totalBits)
++            r2.Ue() |> ignore
++            let first = int (st.Slice.[4] &&& 0x7FFFu)
++            let first = if first = 0 then int ((st.Slice.[4] >>> 24) &&& 0xFFu) * int ((st.Img.[2] &&& 0xFFu) + 1u) + int ((st.Slice.[4] >>> 16) &&& 0xFFu) else first
++            w.Ue first
++            for i in r2.Pos .. totalBits - 1 do w.Bit(int (data.[i >>> 3] >>> (7 - (i &&& 7))) &&& 1)
++    else
++        for i in startBit .. totalBits - 1 do w.Bit(int (data.[i >>> 3] >>> (7 - (i &&& 7))) &&& 1)
++    w.EpSkip <- 0
++    if w.ByteAligned then flushOut st mem space
++
++/// Encode one slice (VDENC_WALKER_STATE in VDEnc mode).
++let private encodeSlice (g: Gpu) (st: VState) (mem: GtMem) (space: Space) (base': int) (log: string -> unit) : Outcome =
++    let img, sl = st.Img, st.Slice
++    let wMb = int (img.[2] &&& 0xFFu) + 1
++    let hMb = int ((img.[2] >>> 16) &&& 0xFFu) + 1
++    let wPx, hPx = 16 * wMb, 16 * hMb
++    let sliceType = int (sl.[1] &&& 0xFu)
++    let kind =
++        match sliceType with
++        | 2 | 7 | 4 | 9 -> Some SliceI                       // I (and SI coded as I)
++        | 0 | 5 | 3 | 8 -> Some SliceP
++        | _ -> None
++    match kind with
++    | None -> Compute.Unsupported ($"AVC encode slice_type {sliceType} (B slices)")
++    | Some kind ->
++    let qp = int ((sl.[3] >>> 16) &&& 0x3Fu)
++    let first = int ((sl.[4] >>> 24) &&& 0xFFu) * wMb + int ((sl.[4] >>> 16) &&& 0xFFu)
++    let next = int ((sl.[5] >>> 16) &&& 0x1FFu) * wMb + int (sl.[5] &&& 0x1FFu)
++    let last = sl.[6] &&& (1u <<< 19) <> 0u
++    let endMb = if last || next <= first then wMb * hMb else min (wMb * hMb) next
++    let cabac = img.[4] &&& (1u <<< 7) <> 0u
++    let sext (v: uint32) (bits: int) = let s = 32 - bits in (int (v <<< s)) >>> s
++    let cqo = sext ((img.[3] >>> 16) &&& 0x1Fu) 5
++    let cqo2 = sext ((img.[3] >>> 24) &&& 0x1Fu) 5
++    let cfg =
++        { Kind = kind
++          Qp = qp
++          FirstMb = first
++          EndMb = endMb
++          Cabac = cabac
++          CabacInitIdc = int ((sl.[3] >>> 24) &&& 3u)
++          DisableDbk = int ((sl.[3] >>> 27) &&& 3u)
++          AlphaOffsetDiv2 = sext (sl.[3] &&& 0xFu) 4
++          BetaOffsetDiv2 = sext ((sl.[3] >>> 8) &&& 0xFu) 4
++          NumRefL0 = max 1 (int ((sl.[2] >>> 16) &&& 0x3Fu))
++          ChromaQpOffset = cqo
++          ChromaQpOffset2 = cqo2
++          Transform8x8Mode = img.[4] &&& 8u <> 0u
++          ConstrainedIntra = img.[4] &&& 0x20u <> 0u
++          AllowIntraInP = true }
++    // the picture: started by its first slice
++    let frame =
++        match st.Frame with
++        | :? FrameCtx as f when first > 0 -> f
++        | _ ->
++            let srcVa, srcSurf =
++                if st.VdencMode <> 0u then addr48 st.VPipeBuf.[10] st.VPipeBuf.[11], st.VSrc
++                else addr48 st.PipeBuf.[7] st.PipeBuf.[8], st.MfxSurf.[4]
++            let src = readPic mem space srcVa srcSurf wPx hPx
++            let refs =
++                if kind = SliceI then [||]
++                else
++                    // MFX_AVC_REF_IDX_STATE L0 entry 0 -> frame store id ->
++                    // MFX_PIPE_BUF_ADDR_STATE reference picture address
++                    let e0 = int (st.RefIdx.[0].[2] &&& 0xFFu)
++                    let fsid = (e0 >>> 1) &&& 0xF
++                    let ra = addr48 st.PipeBuf.[19 + 2 * fsid] st.PipeBuf.[20 + 2 * fsid]
++                    // (no MFX reference address: VDENC FwdRef0, DW22/23)
++                    let ra = if ra <> 0UL || st.VdencMode = 0u then ra else addr48 st.VPipeBuf.[22] st.VPipeBuf.[23]
++                    let p = readPic mem space ra st.MfxSurf.[0] wPx hPx
++                    p.Id <- 100 + fsid
++                    Trace.line ($"media: ref L0[0] entry=0x{e0:x2} fsid={fsid} va=0x{ra:x}")
++                    [| p |]
++            let f = FrameCtx(FrameState(wMb, hMb), src, Pic(wPx, hPx), refs)
++            st.Frame <- box f
++            f
++    if kind = SliceP && frame.Refs.Length = 0 then Compute.Unsupported "P slice after an I slice in the same picture"
++    else
++    let w = st.Out
++    w.Ep <- true
++    w.EpSkip <- 0
++    let before = int64 w.Count * 8L + int64 w.PendingBits
++    let enc = Encoder(frame.Fs, frame.Src, frame.Recon, frame.Refs, cfg, frame.Slices, w)
++    enc.Run()
++    let sliceBits = int64 w.Count * 8L - before
++    frame.Slices <- frame.Slices + 1
++    frame.Bins <- frame.Bins + enc.Stats.Bins
++    st.SeBits <- st.SeBits + sliceBits
++    st.QpSum <- st.QpSum + qp * (endMb - first)
++    let startCursor = st.Cursor
++    flushOut st mem space
++    let sliceBytes = st.Cursor - startCursor
++    frame.SliceBytes <- frame.SliceBytes + sliceBytes
++    st.SlicesDone <- st.SlicesDone + 1L
++    let isLast = endMb >= wMb * hMb
++    if isLast then
++        // cabac_zero_words (7.4.2.10) when the slice state enables them
++        if cabac && sl.[6] &&& (1u <<< 12) <> 0u then
++            let rawMbBits = 3072
++            let picMbs = wMb * hMb
++            let need = (32 * frame.Bins - rawMbBits * picMbs + 1023) / 1024 * 3
++            let k = max 0 ((need / 3 - frame.SliceBytes + 2) / 3)
++            for _ in 1 .. k do
++                w.Ep <- false
++                w.PutByte 0uy; w.PutByte 0uy; w.PutByte 3uy
++            flushOut st mem space
++        deblock frame.Fs frame.Recon
++        let reconVa =
++            if st.PipeMode &&& (1u <<< 9) <> 0u then addr48 st.PipeBuf.[4] st.PipeBuf.[5]
++            else addr48 st.PipeBuf.[1] st.PipeBuf.[2]
++        writePic mem space reconVa st.MfxSurf.[0] frame.Recon
++        st.Frame <- null
++        st.Frames <- st.Frames + 1L
++    g.Put(base' + MFC_BITSTREAM_BYTECOUNT_FRAME, uint32 st.Cursor)
++    g.Put(base' + MFC_BITSTREAM_SE_BITCOUNT_FRAME, uint32 st.SeBits)
++    g.Put(base' + MFC_BITSTREAM_BYTECOUNT_SLICE, uint32 sliceBytes)
++    g.Put(base' + MFC_QP_STATUS_COUNT, uint32 (st.QpSum &&& 0xFFFFFF))
++    g.Put(base' + MFC_AVC_NUM_SLICES, uint32 frame.Slices)
++    g.Put(base' + MFC_IMAGE_STATUS_CTRL, 0u)
++    g.Put(base' + MFX_ERROR_FLAG, 0u)
++    g.Put(base' + MFX_MB_COUNT, uint32 endMb)
++    let s = enc.Stats
++    Trace.line ($"media: slice {frame.Slices - 1} type={sliceType} qp={qp} mbs {first}..{endMb - 1} cabac={cabac} dbk={cfg.DisableDbk} intra={s.IntraMbs} inter={s.InterMbs} skip={s.SkipMbs} bytes={sliceBytes} cursor={st.Cursor} last={isLast}")
++    // PAK throughput: ~1 MB per 50 ns at the model clock
++    Compute.Done (int64 (endMb - first) * 50L)
++
++/// Apply one video-engine command (MFX_* / VDENC_* / VD_* / MFC_*).
++let exec (g: Gpu) (st: VState) (mem: GtMem) (space: Space) (base': int) (name: string) (c: uint32[]) (len: int)
++         (log: string -> unit) : Outcome =
++    let std = c.[1] &&& 0xFu                                   // StandardSelect
++    // Decode by opcode (dw0[31:16]): the generated command table resolves
++    // 0x7000 / 0x7100 to MFX_VP8_PIC_STATE (its mask ignores the media
++    // opcode), so the name alone is not reliable for MFX commands.
++    let name =
++        match c.[0] >>> 16 with
++        | 0x7000u -> "MFX_PIPE_MODE_SELECT"
++        | 0x7001u -> "MFX_SURFACE_STATE"
++        | 0x7002u -> "MFX_PIPE_BUF_ADDR_STATE"
++        | 0x7003u -> "MFX_IND_OBJ_BASE_ADDR_STATE"
++        | 0x7048u -> "MFX_PAK_INSERT_OBJECT"
++        | 0x7100u -> "MFX_AVC_IMG_STATE"
++        | 0x7103u -> "MFX_AVC_SLICE_STATE"
++        | 0x7104u -> "MFX_AVC_REF_IDX_STATE"
++        | 0x7080u -> "VDENC_PIPE_MODE_SELECT"
++        | 0x7081u -> "VDENC_SRC_SURFACE_STATE"
++        | 0x7082u -> "VDENC_REF_SURFACE_STATE"
++        | 0x7084u -> "VDENC_PIPE_BUF_ADDR_STATE"
++        | 0x7087u -> "VDENC_WALKER_STATE"
++        | _ -> name
++    match name with
++    | "MFX_PIPE_MODE_SELECT" ->
++        st.PipeMode <- c.[1]
++        if std <> 2u || c.[1] &&& 0x10u = 0u then
++            Compute.Unsupported ($"MFX_PIPE_MODE_SELECT standard {std} codec {(c.[1] >>> 4) &&& 1u} (only AVC encode is modelled)")
++        else
++            // a new picture: bitstream position from the buffer start
++            st.Out <- BitWriter()
++            st.Cursor <- 0
++            st.SeBits <- 0L
++            st.QpSum <- 0
++            st.Frame <- null
++            Compute.Done 0L
++    | "MFX_SURFACE_STATE" ->
++        let id = int (c.[1] &&& 0xFu)
++        st.MfxSurf.[id] <- mfxSurf c
++        Compute.Done 0L
++    | "MFX_PIPE_BUF_ADDR_STATE" -> st.PipeBuf <- Array.sub c 0 len; Compute.Done 0L
++    | "MFX_IND_OBJ_BASE_ADDR_STATE" -> st.IndObj <- Array.sub c 0 len; Compute.Done 0L
++    | "MFX_AVC_IMG_STATE" -> st.Img <- Array.sub c 0 len; Compute.Done 0L
++    | "MFX_AVC_SLICE_STATE" -> st.Slice <- Array.sub c 0 len; Compute.Done 0L
++    | "MFX_AVC_REF_IDX_STATE" ->
++        st.RefIdx.[int (c.[1] &&& 1u)] <- Array.sub c 0 len
++        Compute.Done 0L
++    | "MFX_PAK_INSERT_OBJECT" -> insert st mem space c len log; Compute.Done (int64 len)
++    | "VDENC_PIPE_MODE_SELECT" ->
++        st.VdencMode <- 1u
++        if std <> 2u then Compute.Unsupported ($"VDENC_PIPE_MODE_SELECT standard {std} (only AVC is modelled)")
++        else Compute.Done 0L
++    | "VDENC_SRC_SURFACE_STATE" -> st.VSrc <- vdencSurf c 2; Compute.Done 0L
++    | "VDENC_REF_SURFACE_STATE" -> st.VRef <- vdencSurf c 2; Compute.Done 0L
++    | "VDENC_PIPE_BUF_ADDR_STATE" -> st.VPipeBuf <- Array.sub c 0 len; Compute.Done 0L
++    | "VDENC_WALKER_STATE" -> encodeSlice g st mem space base' log
++    | n when n.EndsWith "OBJECT" || n = "HUC_START" || n = "SFC_FRAME_START" -> Compute.Unsupported n
++    | _ -> Compute.Done 0L                                     // other state: latched by HW, no model effect
+--- a/fakegpu/Core/Tests/Tests.fs
++++ b/fakegpu/Core/Tests/Tests.fs
+@@ -750,6 +750,30 @@
+     checkEq "tlb gfx done" 0u (h.R32 0xCED8)
+     checkEq "tlb blt done" 0u (h.R32 0xCEE4)
+     checkEq "tlb vd done" 0u (h.R32 0xCEDC)
++
++let testVcsGprNonpriv () =
++    // Unprivileged (PPGTT) batch on vcs0: the CS GPRs at engine base + 0x600 are
++    // user state (iHD's encode status counter runs MI_MATH on them), both by
++    // absolute address and through the MMIO remap bit; RING_TAIL stays privileged.
++    let r = GtRig()
++    let h = r.H
++    let vcs = 0x1C0000
++    let lri (reg: uint32) (v: uint32) = [| (0x22u <<< 23) ||| 1u; reg; v |]
++    let lriRemap (reg: uint32) (v: uint32) = [| (0x22u <<< 23) ||| (1u <<< 19) ||| 1u; reg; v |]
++    h.W32(vcs + 0x80, 0x104000u)
++    let bb = Array.concat [ lri (uint32 vcs + 0x600u) 0x1234u
++                            lriRemap 0x620u 0x5678u
++                            lri (uint32 vcs + 0x34u) 0x40u
++                            [| MI_BBE |] ]
++    bb |> Array.iteri (fun i v -> r.VaPut (0x1000 + 4 * i) v)
++    let ring = Array.append (bbStart true 0x1000u) [| MI_NOOP |]
++    r.Ring 8 ring
++    r.Image 3 8 0 16
++    r.Submit vcs (r.Desc 2 6) 0UL
++    r.Run 100_000L
++    checkEq "vcs nonpriv gpr0 written" 0x1234u (h.R32 (vcs + 0x600))
++    checkEq "vcs nonpriv gpr4 written (remap)" 0x5678u (h.R32 (vcs + 0x620))
++    check "vcs nonpriv RING_TAIL dropped" (h.R32 (vcs + 0x34) <> 0x40u)
+ 
+ /// ../gpu backend kernel q_global_id (IntelBackendTests): c[i] = a[i] * 3 + workgroupX,
+ /// local size 64 (4 SIMD16 threads), bindings a = BTI 0, c = BTI 1; per-thread CURBE
+@@ -2152,6 +2176,7 @@
+     testGt ()
+     testBlt ()
+     testTlbInv ()
++    testVcsGprNonpriv ()
+     testCompute ()
+     testFaultRegs ()
+     testCsDesync ()
+--- a/fakegpu/media/build.sh
++++ b/fakegpu/media/build.sh
+@@ -0,0 +1,146 @@
++#!/usr/bin/env bash
++# Build the guest media userspace for the fakegpu VAAPI encode tests (track G7)
++# without root: Intel's iHD VAAPI driver (intel-media-driver) + libva from
++# pinned Ubuntu debs, and a minimal ffmpeg built from a pinned release tarball
++# (VAAPI h264 encoder, native h264 decoder, lavfi testsrc2, trace_headers bsf).
++#
++# usage: build.sh WORK OUT
++#   WORK  scratch dir: downloads, sysroot, ffmpeg source + build. TMPDIR=WORK/tmp.
++#   OUT   guest-root overlay (recreated on every run): usr/bin/ffmpeg,
++#         usr/bin/ffprobe, usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so, the
++#         shared-library closure and the loader, all from the pinned debs.
++# The same OUT/usr/bin/ffmpeg also runs on the host (through OUT's loader and
++# libraries) for the decode / PSNR / header checks, so the host verdict does
++# not depend on the host's ffmpeg version.
++# Idempotent: each step is skipped when its stamp/output exists.
++set -euo pipefail
++
++[ $# -eq 2 ] || { echo "usage: $0 WORK OUT" >&2; exit 2; }
++mkdir -p "$1" "$2"
++WORK=$(cd "$1" && pwd)
++OUT=$(cd "$2" && pwd)
++
++FFMPEG_VERSION=8.0.1
++FFMPEG_SHA256=05ee0b03119b45c0bdb4df654b96802e909e0a752f72e4fe3794f487229e5a41
++FFMPEG_URL=https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz
++
++# Build-time: headers, .pc and .so links only.
++DEV_DEBS=(
++  libva-dev=2.23.0-1ubuntu1.1
++  libdrm-dev=2.4.134-3~ubuntu0.26.04.1
++)
++# Runtime closure shipped to the guest (glibc included).
++RT_DEBS=(
++  libc6=2.43-2ubuntu2.8
++  libgcc-s1=16-20260322-1ubuntu1.1
++  libstdc++6=16-20260322-1ubuntu1.1
++  libdrm2=2.4.134-3~ubuntu0.26.04.1
++  libdrm-common=2.4.134-3~ubuntu0.26.04.1
++  libva2=2.23.0-1ubuntu1.1
++  libva-drm2=2.23.0-1ubuntu1.1
++  libigdgmm12=22.9.0+ds1-1
++  intel-media-va-driver=26.1.2+dfsg1-1
++)
++
++export TMPDIR=$WORK/tmp
++unset DISPLAY
++mkdir -p "$TMPDIR" "$WORK/debs" "$WORK/src"
++SYS=$WORK/sysroot
++ML=lib/x86_64-linux-gnu
++log() { printf '\n=== %s\n' "$*"; }
++
++# 1. pinned debs, each downloaded into its own fresh directory, extracted ----
++mkdir -p "$SYS"
++for spec in "${DEV_DEBS[@]}" "${RT_DEBS[@]}"; do
++  pkg=${spec%%=*}
++  ddir=$WORK/debs/$pkg
++  stamp=$SYS/.stamp.$pkg.$(printf %s "${spec#*=}" | tr ':~+' '___')
++  [ -e "$stamp" ] && continue
++  log "deb $spec"
++  rm -rf "$ddir"; mkdir -p "$ddir"
++  (cd "$ddir" && apt-get download -q "$spec")
++  dpkg-deb -x "$ddir"/*.deb "$SYS"
++  touch "$stamp"
++done
++for pc in "$SYS"/usr/lib/x86_64-linux-gnu/pkgconfig/*.pc; do
++  [ -e "$pc" ] || continue
++  sed -i -E "s#^(prefix|exec_prefix|libdir|includedir)=/usr#\1=$SYS/usr#" "$pc"
++done
++find "$SYS" -type l -lname '/*' | while read -r l; do
++  t=$(readlink "$l"); case $t in "$SYS"/*) continue ;; esac; ln -sfn "$SYS$t" "$l"
++done
++
++# 2. ffmpeg source (pinned tarball) -------------------------------------------
++SRC=$WORK/src/ffmpeg-$FFMPEG_VERSION
++if [ ! -d "$SRC" ]; then
++  log "ffmpeg $FFMPEG_VERSION"
++  mkdir -p "$WORK/dl/ffmpeg"
++  tb=$WORK/dl/ffmpeg/ffmpeg-$FFMPEG_VERSION.tar.xz
++  [ -s "$tb" ] || curl -fsSL -o "$tb" "$FFMPEG_URL"
++  echo "$FFMPEG_SHA256  $tb" | sha256sum -c - >/dev/null || { echo "ffmpeg tarball sha256 mismatch" >&2; exit 1; }
++  tar -C "$WORK/src" -xf "$tb"
++fi
++
++# 3. configure + build (minimal: VAAPI encode, native decode, checks) ---------
++BLD=$WORK/build-ffmpeg
++export PKG_CONFIG_PATH=$SYS/usr/lib/x86_64-linux-gnu/pkgconfig
++export PKG_CONFIG_LIBDIR=$PKG_CONFIG_PATH
++if [ ! -f "$BLD/ffbuild/config.mak" ]; then
++  rm -rf "$BLD"; mkdir -p "$BLD"
++  log "ffmpeg configure"
++  (cd "$BLD" && "$SRC/configure" --prefix=/usr --disable-doc --disable-debug \
++    --disable-autodetect --disable-x86asm --disable-everything --disable-network --disable-shared --enable-static \
++    --disable-ffplay --enable-ffmpeg --enable-ffprobe \
++    --enable-vaapi --enable-libdrm \
++    --extra-cflags="-I$SYS/usr/include -I$SYS/usr/include/libdrm" \
++    --extra-ldflags="-L$SYS/usr/$ML -Wl,-rpath-link=$SYS/usr/$ML" \
++    --enable-encoder=h264_vaapi,rawvideo,wrapped_avframe \
++    --enable-decoder=h264,rawvideo,wrapped_avframe \
++    --enable-hwaccel=h264_vaapi \
++    --enable-parser=h264 \
++    --enable-demuxer=h264,rawvideo,lavfi \
++    --enable-muxer=h264,rawvideo,null,framemd5 \
++    --enable-protocol=file,pipe \
++    --enable-indev=lavfi \
++    --enable-filter=testsrc2,testsrc,format,hwupload,hwdownload,scale,scale_vaapi,null,psnr,ssim,showinfo,split,trim,setpts,buffer,buffersink,color,drawbox,overlay,nullsrc \
++    --enable-bsf=h264_metadata,trace_headers,h264_mp4toannexb,null \
++    --enable-swscale --enable-avfilter) >"$WORK/configure.log" 2>&1 || { tail -30 "$WORK/configure.log"; exit 1; }
++fi
++log "ffmpeg make"
++make -C "$BLD" -j"$(nproc)" >"$WORK/make.log" 2>&1 || { tail -40 "$WORK/make.log"; exit 1; }
++
++# vaprobe (vainfo without X11/Wayland)
++HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
++gcc -O2 -Wall -I"$SYS/usr/include" -o "$WORK/vaprobe" "$HERE/vaprobe.c" \
++  -L"$SYS/usr/$ML" -Wl,-rpath-link="$SYS/usr/$ML" -lva -lva-drm
++
++# 4. assemble OUT ---------------------------------------------------------------
++log "assemble $OUT"
++rm -rf "$OUT"; mkdir -p "$OUT/$ML/dri" "$OUT/lib64" "$OUT/usr/bin"
++cp "$BLD/ffmpeg" "$BLD/ffprobe" "$WORK/vaprobe" "$OUT/usr/bin/"
++strip --strip-debug "$OUT/usr/bin/ffmpeg" "$OUT/usr/bin/ffprobe"
++cp -L "$SYS/usr/$ML/dri/iHD_drv_video.so" "$OUT/$ML/dri/"
++cp -L "$SYS/usr/$ML/ld-linux-x86-64.so.2" "$OUT/lib64/ld-linux-x86-64.so.2"
++cp -L "$SYS/usr/$ML/libgcc_s.so.1" "$OUT/$ML/"
++# DT_NEEDED closure from the sysroot only.
++while :; do
++  added=0
++  for f in "$OUT/usr/bin/"* "$OUT/$ML"/*.so* "$OUT/$ML/dri"/*.so; do
++    for n in $(readelf -d "$f" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
++      [ -e "$OUT/$ML/$n" ] && continue
++      [ "$n" = ld-linux-x86-64.so.2 ] && continue
++      src=""
++      for d in "$SYS/usr/$ML" "$SYS/$ML"; do [ -e "$d/$n" ] && { src=$d/$n; break; }; done
++      [ -n "$src" ] || { echo "missing $n (needed by $f)" >&2; exit 1; }
++      cp -L "$src" "$OUT/$ML/$n"; added=1
++    done
++  done
++  [ $added = 0 ] && break
++done
++# The VAAPI encode test runs ffmpeg with LIBVA_DRIVERS_PATH; record what we ship.
++{
++  echo "ffmpeg $FFMPEG_VERSION sha256=$FFMPEG_SHA256"
++  printf '%s\n' "${RT_DEBS[@]}" "${DEV_DEBS[@]}"
++  (cd "$OUT" && find . -type f | LC_ALL=C sort | xargs sha256sum)
++} >"$OUT/MEDIA_PINS.txt"
++echo "OK $OUT"
+--- a/fakegpu/media/vaprobe.c
++++ b/fakegpu/media/vaprobe.c
+@@ -0,0 +1,40 @@
++// vaprobe: vainfo-like VAAPI capability dump for the fakegpu media harness
++// (no X11/Wayland dependency).  Prints one line per profile/entrypoint:
++//   [vaprobe] PROFILE <name> ENTRYPOINT <name> rc=0x.. packed=0x..
++// and "[vaprobe] driver <vendor string>".  Exit 0 iff vaInitialize succeeded.
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
++#include <va/va.h>
++#include <va/va_drm.h>
++#include <va/va_str.h>
++
++int main(int argc, char **argv) {
++    const char *node = argc > 1 ? argv[1] : "/dev/dri/renderD128";
++    int fd = open(node, O_RDWR);
++    if (fd < 0) { printf("[vaprobe] FAIL open %s\n", node); return 1; }
++    VADisplay dpy = vaGetDisplayDRM(fd);
++    int maj = 0, min = 0;
++    VAStatus st = vaInitialize(dpy, &maj, &min);
++    if (st != VA_STATUS_SUCCESS) { printf("[vaprobe] FAIL vaInitialize: %s\n", vaErrorStr(st)); return 1; }
++    printf("[vaprobe] va %d.%d driver %s\n", maj, min, vaQueryVendorString(dpy));
++    int np = vaMaxNumProfiles(dpy), ne = vaMaxNumEntrypoints(dpy);
++    VAProfile *profs = calloc(np, sizeof *profs);
++    VAEntrypoint *eps = calloc(ne, sizeof *eps);
++    vaQueryConfigProfiles(dpy, profs, &np);
++    for (int i = 0; i < np; i++) {
++        int n = 0;
++        if (vaQueryConfigEntrypoints(dpy, profs[i], eps, &n) != VA_STATUS_SUCCESS) continue;
++        for (int j = 0; j < n; j++) {
++            VAConfigAttrib a[2] = { { VAConfigAttribRateControl, 0 }, { VAConfigAttribEncPackedHeaders, 0 } };
++            vaGetConfigAttributes(dpy, profs[i], eps[j], a, 2);
++            printf("[vaprobe] PROFILE %s ENTRYPOINT %s rc=0x%x packed=0x%x\n",
++                   vaProfileStr(profs[i]), vaEntrypointStr(eps[j]), a[0].value, a[1].value);
++        }
++    }
++    vaTerminate(dpy);
++    close(fd);
++    printf("[vaprobe] OK\n");
++    return 0;
++}
+--- a/fakegpu/multi/media/check.py
++++ b/fakegpu/multi/media/check.py
+@@ -0,0 +1,252 @@
++#!/usr/bin/env python3
++"""media (track G7) host-side judge for the VAAPI H.264 encode cases.
++
++For every case in --cases ("NAME ffmpeg-args..."), the guest log carries the
++encoded stream base64'd between "@@media-begin NAME" and "@@media-end NAME
++rc=N bytes=B".  A case PASSes when all hold:
++  * ffmpeg (guest) exited 0 and the stream is non-empty;
++  * the stream decodes with ffmpeg's native h264 decoder in strict mode
++    (-xerror -err_detect explode) to exactly the requested frame count;
++  * PSNR-Y of every decoded frame against the identical lavfi source (same
++    pinned ffmpeg, same filter chain) is above the QP-dependent floor;
++  * the SPS/PPS/slice headers (trace_headers bsf) match the request: slice QP
++    (CQP), I/P pattern from -g with -bf 0, CAVLC/CABAC, profile_idc;
++  * rate-controlled cases: bitrate within +-RC_TOL of the target.
++The decoder/PSNR tool is the pinned ffmpeg from --media-root run on the host
++through that tree's own loader and libraries.
++Writes OUT/media_results.txt (one line per case) and OUT/media_summary.txt.
++"""
++import argparse
++import base64
++import os
++import re
++import subprocess
++import sys
++
++RC_TOL = 0.15
++
++
++def psnr_floor(qp):
++    # Floor for testsrc2 at 320x240 (sharp synthetic edges + gradients).  The
++    # floor is deliberately loose: it catches a wrong QP / broken prediction
++    # / mismatched reconstruction (which give < 20 dB or garbage), not
++    # encoder quality.  50 - 0.65*QP: QP18 38.3, QP26 33.1, QP40 24.0.
++    return 50.0 - 0.65 * qp
++
++
++def opt(args, name, default=None):
++    if name in args:
++        i = args.index(name)
++        if i + 1 < len(args):
++            return args[i + 1]
++    return default
++
++
++class Ff:
++    def __init__(self, root):
++        self.root = root
++        lib = os.path.join(root, "lib/x86_64-linux-gnu")
++        self.pre = [os.path.join(root, "lib64/ld-linux-x86-64.so.2"), "--library-path", lib]
++
++    def run(self, prog, args, **kw):
++        cmd = self.pre + [os.path.join(self.root, "usr/bin", prog)] + args
++        return subprocess.run(cmd, capture_output=True, text=True, **kw)
++
++
++def parse_guest(path):
++    streams, meta, probe = {}, {}, []
++    cur, buf = None, []
++    with open(path, errors="replace") as f:
++        for line in f:
++            line = line.rstrip("\r\n")
++            if line.startswith("[vaprobe]"):
++                probe.append(line)
++            m = re.match(r"@@media-begin (\S+)", line)
++            if m:
++                cur, buf = m.group(1), []
++                continue
++            m = re.match(r"@@media-end (\S+) rc=(\d+) bytes=(\d+)", line)
++            if m:
++                name = m.group(1)
++                try:
++                    streams[name] = base64.b64decode("".join(buf)) if buf else b""
++                except Exception:
++                    streams[name] = None
++                meta[name] = (int(m.group(2)), int(m.group(3)))
++                cur = None
++                continue
++            if cur is not None:
++                buf.append(line.strip())
++    return streams, meta, probe
++
++
++TRACE_RE = re.compile(r"\]\s+\d+\s+([A-Za-z_][\w\[\]]*)\s+[01]+\s+=\s+(-?\d+)\s*$")
++
++
++def parse_headers(text):
++    """Very small trace_headers reader: SPS/PPS fields + one dict per slice."""
++    sps, pps, slices = {}, {}, []
++    unit = None
++    for line in text.splitlines():
++        if "Sequence Parameter Set" in line:
++            unit = sps
++            continue
++        if "Picture Parameter Set" in line:
++            unit = pps
++            continue
++        if re.search(r"Slice Header|Slice\b", line) and "trace_headers" in line and "=" not in line:
++            unit = {}
++            slices.append(unit)
++            continue
++        if re.search(r"(Access Unit Delimiter|Supplemental Enhancement|Filler|End of)", line):
++            unit = None
++            continue
++        m = TRACE_RE.search(line)
++        if m and unit is not None:
++            unit.setdefault(m.group(1), int(m.group(2)))
++    return sps, pps, slices
++
++
++def judge(ff, name, args, data, rc, out):
++    errs = []
++    if rc != 0:
++        errs.append(f"guest ffmpeg rc={rc}")
++    if not data:
++        errs.append("empty stream")
++        return errs, {}
++    path = os.path.join(out, name + ".h264")
++    with open(path, "wb") as f:
++        f.write(data)
++    frames = int(opt(args, "-frames:v", "1"))
++    src = opt(args, "-i")
++    info = {"bytes": len(data), "frames": frames}
++
++    # 1. strict conforming decode
++    r = ff.run("ffmpeg", ["-hide_banner", "-nostdin", "-xerror", "-err_detect", "explode",
++                          "-i", path, "-f", "framemd5", "-"])
++    nfr = len([l for l in r.stdout.splitlines() if l and not l.startswith("#")])
++    if r.returncode != 0:
++        errs.append("strict decode failed: " + (r.stderr.strip().splitlines() or ["?"])[-1][:160])
++    if nfr != frames:
++        errs.append(f"decoded {nfr} frames, want {frames}")
++    info["decoded"] = nfr
++
++    # 2. PSNR vs the same lavfi source
++    stats = os.path.join(out, name + ".psnr")
++    r = ff.run("ffmpeg", ["-hide_banner", "-nostdin", "-i", path, "-f", "lavfi", "-i", src,
++                          "-lavfi", "[0:v]format=yuv420p[a];[1:v]format=nv12,format=yuv420p[b];"
++                                    f"[a][b]psnr=stats_file={stats}:shortest=1",
++                          "-frames:v", str(frames), "-f", "null", "-"])
++    ys = []
++    if os.path.exists(stats):
++        for l in open(stats):
++            m = re.search(r"psnr_y:(\S+)", l)
++            if m:
++                ys.append(float("inf") if m.group(1) == "inf" else float(m.group(1)))
++    # framesync may emit one extra entry (last decoded frame repeated vs the
++    # next source frame) before EOF; only the encoded frames count.
++    ys = ys[:frames]
++    if not ys:
++        errs.append("no PSNR (" + (r.stderr.strip().splitlines() or ["?"])[-1][:120] + ")")
++
++    # 3. headers
++    r = ff.run("ffmpeg", ["-hide_banner", "-nostdin", "-loglevel", "info", "-i", path, "-c", "copy",
++                          "-bsf:v", "trace_headers", "-f", "null", "-"])
++    with open(os.path.join(out, name + ".headers.txt"), "w") as f:
++        f.write(r.stderr)
++    sps, pps, slices = parse_headers(r.stderr)
++    if not sps or not pps:
++        errs.append("no SPS/PPS in stream")
++    init_qp = 26 + pps.get("pic_init_qp_minus26", 0)
++    pics = [s for s in slices if s.get("first_mb_in_slice", 0) == 0]
++    info["slices"] = len(slices)
++    qps = [init_qp + s.get("slice_qp_delta", 0) for s in slices]
++    info["qp"] = sorted(set(qps))
++    types = "".join("PBI"[s["slice_type"] % 5] if s.get("slice_type", 9) % 5 < 3 else "?" for s in pics)
++    info["types"] = types
++    rcm = opt(args, "-rc_mode", "CQP")
++    if rcm == "CQP":
++        qp = int(opt(args, "-qp", "26"))
++        if qps and set(qps) != {qp}:
++            errs.append(f"slice QP {sorted(set(qps))} != requested {qp}")
++        floor = psnr_floor(qp)
++        info["psnr_floor"] = round(floor, 1)
++        if ys and min(ys) < floor:
++            errs.append(f"PSNR-Y min {min(ys):.2f} dB < floor {floor:.1f} (QP {qp})")
++    else:
++        if ys and min(ys) < 20.0:
++            errs.append(f"PSNR-Y min {min(ys):.2f} dB < 20")
++        target = float(opt(args, "-b:v", "0").rstrip("k")) * 1000
++        rate = float(re.search(r"rate=(\d+)", src).group(1)) if re.search(r"rate=(\d+)", src) else 30.0
++        br = len(data) * 8 / (frames / rate)
++        info["bitrate"] = int(br)
++        if target and abs(br - target) > RC_TOL * target:
++            errs.append(f"bitrate {br/1000:.0f}k outside +-{int(RC_TOL*100)}% of {target/1000:.0f}k")
++    if ys:
++        info["psnr_y_min"] = round(min(ys), 2)
++        info["psnr_y_avg"] = round(sum(ys) / len(ys), 2)
++    g = int(opt(args, "-g", "30"))
++    want = "".join("I" if i % g == 0 else "P" for i in range(frames))
++    if types != want:
++        errs.append(f"frame types {types} != expected {want}")
++    coder = opt(args, "-coder")
++    prof = opt(args, "-profile:v")
++    ent = pps.get("entropy_coding_mode_flag")
++    info["entropy"] = {0: "cavlc", 1: "cabac"}.get(ent, "?")
++    info["profile_idc"] = sps.get("profile_idc")
++    if (coder == "cavlc" or prof == "constrained_baseline") and ent != 0:
++        errs.append(f"entropy_coding_mode_flag={ent}, want 0 (CAVLC)")
++    if coder == "cabac" and ent != 1:
++        errs.append(f"entropy_coding_mode_flag={ent}, want 1 (CABAC)")
++    pidc = {"constrained_baseline": 66, "main": 77, "high": 100}.get(prof)
++    if pidc and sps.get("profile_idc") != pidc:
++        errs.append(f"profile_idc={sps.get('profile_idc')}, want {pidc}")
++    return errs, info
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--guest-log", required=True)
++    ap.add_argument("--cases", required=True)
++    ap.add_argument("--media-root", required=True)
++    ap.add_argument("--out", required=True)
++    ap.add_argument("--want-probe", action="store_true")
++    a = ap.parse_args()
++    ff = Ff(a.media_root)
++    streams, meta, probe = parse_guest(a.guest_log)
++    lines, bad = [], 0
++    if a.want_probe:
++        lp = [l for l in probe if "VAEntrypointEncSliceLP" in l and "H264" in l]
++        ok = any("[vaprobe] va " in l for l in probe) and len(lp) >= 1
++        lines.append(f"probe {'PASS' if ok else 'FAIL'} H264-EncSliceLP-profiles={len(lp)} "
++                     + " ".join(l.split()[2] + ":" + l.split()[-2] for l in lp))
++        bad += not ok
++    for l in open(a.cases):
++        parts = l.split()
++        if not parts or parts[0].startswith("#"):
++            continue
++        name, args = parts[0], parts[1:]
++        if name not in meta:
++            lines.append(f"{name} FAIL missing (guest never finished the case)")
++            bad += 1
++            continue
++        try:
++            errs, info = judge(ff, name, args, streams.get(name), meta[name][0], a.out)
++        except Exception as e:  # a judge crash is a failure, not a pass
++            errs, info = [f"check crashed: {e!r}"], {}
++        bad += bool(errs)
++        lines.append(f"{name} {'FAIL' if errs else 'PASS'} " + " ".join(f"{k}={v}" for k, v in info.items())
++                     + ("" if not errs else " :: " + "; ".join(errs)))
++    n = len(lines)
++    summ = f"{n - bad}/{n} PASS"
++    with open(os.path.join(a.out, "media_results.txt"), "w") as f:
++        f.write("\n".join(lines) + "\n")
++    with open(os.path.join(a.out, "media_summary.txt"), "w") as f:
++        f.write(summ + "\n")
++    print("\n".join(lines))
++    print(summ)
++    return 1 if bad else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+--- a/fakegpu/multi/media/guest.sh
++++ b/fakegpu/multi/media/guest.sh
+@@ -0,0 +1,43 @@
++#!/bin/sh
++# media (guest, track G7): VAAPI H.264 encode through Intel's iHD driver on the
++# emulated GPU's video engine.  Holds KMS like "gpu" (the strict i915 verdict
++# samples the scanout), runs vaprobe, then every case of /etc/media_cases:
++#   NAME ARGS...   ->  ffmpeg -vaapi_device /dev/dri/renderD128 ARGS... /m/NAME.h264
++# Each stream goes to the console base64-encoded between
++#   @@media-begin NAME / @@media-end NAME rc=N bytes=B
++# and the host (check.py) judges it.
++export LIBVA_DRIVERS_PATH=/lib/x86_64-linux-gnu/dri LIBVA_DRIVER_NAME=iHD
++[ -e /dev/dri/card0 ] || { echo "MEDIA FAIL no /dev/dri/card0"; exit 1; }
++/bin/drm_kms_probe /dev/dri/card0 -1 &
++n=0
++while [ ! -e /kms_ready ] && [ "$n" -lt 60 ]; do sleep 1; n=$((n + 1)); done
++echo "[probe] kms ready: $(cat /kms_ready 2>/dev/null) after ${n}s"
++ls -l /dev/dri
++mkdir -p /m
++/usr/bin/vaprobe /dev/dri/renderD128 2>&1
++if [ -e /etc/media_strace ] && [ -x /bin/strace ]; then
++    echo "@@media strace vaprobe"
++    /bin/strace -f -e trace=openat,ioctl,mmap -X verbose /usr/bin/vaprobe /dev/dri/renderD128 2>&1 | tail -n 150
++fi
++echo "@@media vaprobe rc=$?"
++[ -r /etc/media_cases ] || exit 0
++while read -r name args; do
++    case "$name" in ''|'#'*) continue ;; esac
++    [ "$name" = probe ] && continue
++    echo "@@media-run $name $args"
++    # shellcheck disable=SC2086
++    /usr/bin/ffmpeg -nostdin -hide_banner -loglevel info -vaapi_device /dev/dri/renderD128 $args -y /m/$name.h264 \
++        >/m/$name.log 2>&1
++    rc=$?
++    tail -n 25 /m/$name.log
++    b=$(wc -c </m/$name.h264 2>/dev/null || echo 0)
++    echo "@@media-begin $name"
++    [ -s /m/$name.h264 ] && base64 /m/$name.h264
++    echo "@@media-end $name rc=$rc bytes=$b"
++    rm -f /m/$name.h264
++done </etc/media_cases
++mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
++for f in /sys/kernel/debug/dri/0/gt0/uc/huc_info /sys/kernel/debug/dri/0/gt0/uc/guc_info; do
++    [ -r $f ] && { echo "[media] $f:"; head -n 12 $f; }
++done
++exit 0
+--- a/fakegpu/multi/media/host.sh
++++ b/fakegpu/multi/media/host.sh
+@@ -0,0 +1,101 @@
++# shellcheck shell=bash
++# media (track G7): H.264 hardware encode on the emulated Intel GPU's video
++# engine (VCS: MFX + VDEnc), judged by Linux's real userspace stack: Intel's
++# iHD VAAPI driver + ffmpeg h264_vaapi in the guest, then on the host a
++# conforming software decode (ffmpeg's native h264 decoder with -xerror
++# -err_detect explode), PSNR against the identical lavfi source, and the
++# SPS/PPS/slice headers compared with what the case asked iHD for
++# (check.py).  Plus the strict i915 verdict (dmesg clean, HWLINT 0).
++#   DEV_ARG = CASES[,key=val...]
++#     CASES  '+'-joined case names (see media_case below), or "all", or "probe"
++#            (vaprobe only: the H264 VAEntrypointEncSliceLP profiles must be listed).
++#     keys   platform=adl-s|adl-p (default adl-s)  guc=N (i915 enable_guc; default: i915's own)
++#            size=WxH (default 320x240)
++# Media userspace comes from $MEDIA_ROOT (default fakegpu/media/out; built by
++# fakegpu/media/build.sh from pinned debs + a pinned ffmpeg tarball).
++# shellcheck disable=SC1091
++source "$DEV_HOOK_DIR/../_fgpu.sh"
++DEV_KSITE='i915|drm|gpu/drm'
++MEDIA_ROOT="${MEDIA_ROOT:-$ROOT/fakegpu/media/out}"
++
++IFS=',' read -r -a _kv <<<"$DEV_ARG"
++MEDIA_CASES=${_kv[0]:-probe}; MEDIA_GUC=""; MEDIA_SIZE=320x240
++for _x in "${_kv[@]:1}"; do
++    case $_x in
++        platform=*) FGPU_PLATFORM=${_x#*=} ;;
++        guc=*) MEDIA_GUC=${_x#*=} ;;
++        size=*) MEDIA_SIZE=${_x#*=} ;;
++    esac
++done
++
++# NAME -> ffmpeg input+encoder args (the output file is appended by guest.sh).
++media_case() {
++    local src="-f lavfi -i testsrc2=size=$MEDIA_SIZE:rate=30 -vf format=nv12,hwupload"
++    local enc="-c:v h264_vaapi -low_power 1 -bf 0"
++    case $1 in
++        cqp-i26)       echo "$src -frames:v 3 $enc -rc_mode CQP -qp 26 -g 1" ;;
++        cqp-ip26)      echo "$src -frames:v 10 $enc -rc_mode CQP -qp 26 -g 30" ;;
++        cqp-ip18)      echo "$src -frames:v 6 $enc -rc_mode CQP -qp 18 -g 30" ;;
++        cqp-ip40)      echo "$src -frames:v 6 $enc -rc_mode CQP -qp 40 -g 30" ;;
++        cqp-cavlc)     echo "$src -frames:v 6 $enc -rc_mode CQP -qp 28 -g 30 -coder cavlc" ;;
++        cqp-cbp)       echo "$src -frames:v 6 $enc -rc_mode CQP -qp 28 -g 30 -profile:v constrained_baseline" ;;
++        cqp-high)      echo "$src -frames:v 6 $enc -rc_mode CQP -qp 28 -g 30 -profile:v high" ;;
++        cqp-gop4)      echo "$src -frames:v 9 $enc -rc_mode CQP -qp 30 -g 4" ;;
++        cbr)           echo "$src -frames:v 30 $enc -rc_mode CBR -b:v 400k -maxrate 400k -g 30" ;;
++        vbr)           echo "$src -frames:v 30 $enc -rc_mode VBR -b:v 400k -maxrate 800k -g 30" ;;
++        *) return 1 ;;
++    esac
++}
++MEDIA_ALL="cqp-i26+cqp-ip26+cqp-ip18+cqp-ip40+cqp-cavlc+cqp-cbp+cqp-high+cqp-gop4"
++
++dev_check_available() {
++    fgpu_available || return 1
++    [[ -x "$MEDIA_ROOT/usr/bin/ffmpeg" && -r "$MEDIA_ROOT/lib/x86_64-linux-gnu/dri/iHD_drv_video.so" ]] \
++        || { echo "no media userspace at $MEDIA_ROOT (run fakegpu/media/build.sh WORK $MEDIA_ROOT)"; return 1; }
++}
++
++dev_prepare() {
++    [[ $MODE = linux ]] || { echo "media: Linux only"; return 77; }
++    local c list=$MEDIA_CASES
++    [[ $list = all ]] && list=$MEDIA_ALL
++    : >"$DEV_DIR/cases"
++    for c in ${list//+/ }; do
++        [[ $c = probe ]] && continue
++        local a; a=$(media_case "$c") || { echo "unknown media case '$c'"; return 1; }
++        echo "$c $a" >>"$DEV_DIR/cases"
++    done
++    gcc -O2 -Wall -static -o "$DEV_DIR/drm_kms_probe" "$ROOT/scripts/drm_kms_probe.c" || return 1
++}
++
++dev_files() {
++    echo "$DEV_DIR/cases etc/media_cases"
++    echo "$DEV_DIR/drm_kms_probe bin/drm_kms_probe"
++    (cd "$MEDIA_ROOT" && find lib lib64 usr -type f) | while read -r f; do echo "$MEDIA_ROOT/$f $f"; done
++    # MEDIA_STRACE=1 (debug only): the host's strace + its libraries, run on vaprobe
++    if [[ "${MEDIA_STRACE:-0}" = 1 ]]; then
++        local st; st=$(command -v strace) && {
++            echo "$st bin/strace"
++            ldd "$st" | awk '/=> \//{print $3}' | while read -r l; do
++                [[ -e "$MEDIA_ROOT/lib/x86_64-linux-gnu/$(basename "$l")" ]] || echo "$l lib/x86_64-linux-gnu/$(basename "$l")"
++            done
++            echo "$DEV_DIR/cases etc/media_strace"
++        }
++    fi
++}
++dev_kmods() { echo i915; }
++dev_kmod_args() { echo "i915 ${MEDIA_GUC:+enable_guc=$MEDIA_GUC}"; }
++dev_memory() { echo 2048; }
++dev_guest_timeout() { echo 900; }
++# The Ubuntu 26.04 userspace (libigdgmm, iHD) uses SSE4.1+ (pinsrq); QEMU's
++# default TCG CPU (qemu64) lacks it.  An ADL host CPU has it, so give the guest
++# a modern CPU model.
++dev_qemu_args() { fgpu_qemu_args; echo -cpu; echo max; }
++
++dev_linux_check() {
++    local bad=0
++    fgpu_verdict >"$DEV_DIR/verdict.txt" 2>&1 || { bad=1; grep -m3 -i 'verdict\|fail' "$DEV_DIR/verdict.txt"; }
++    python3 -I "$DEV_HOOK_DIR/check.py" --guest-log "$DEV_GUEST_LOG" --cases "$DEV_DIR/cases" \
++        --media-root "$MEDIA_ROOT" --out "$DEV_DIR" --want-probe || bad=1
++    echo "media: $(tail -n1 "$DEV_DIR/media_summary.txt" 2>/dev/null); i915 verdict $(grep -q 'VERDICT: PASS' "$DEV_DIR/verdict.txt" && echo PASS || echo FAIL)"
++    return $bad
++}

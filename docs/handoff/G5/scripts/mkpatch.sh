@@ -8,7 +8,7 @@ python3 strip_dbg.py tree/fakegpu/Core/Render.fs clean/Render.fs
 MOD="fakegpu/Core/Render.fs fakegpu/Core/RenderSampler.fs fakegpu/Core/FakeGpu.Core.fsproj"
 for f in $MOD; do mkdir -p comp/a/$(dirname $f) comp/b/$(dirname $f); cp $SH/$f comp/a/$f; done
 cp clean/Render.fs comp/b/fakegpu/Core/
-cp tree/fakegpu/Core/RenderSampler.fs tree/fakegpu/Core/RenderCcs.fs tree/fakegpu/Core/FakeGpu.Core.fsproj comp/b/fakegpu/Core/
+cp tree/fakegpu/Core/RenderSampler.fs tree/fakegpu/Core/RenderCcs.fs tree/fakegpu/Core/RenderTexc.fs tree/fakegpu/Core/FakeGpu.Core.fsproj comp/b/fakegpu/Core/
 cp tree/fakegpu/RENDER_GAPS.md comp/b/fakegpu/
 mkdir -p comp/b/fakegpu/harness
 cp save/linux_verdict_allow_hang_test.sh comp/b/fakegpu/harness/; chmod +x comp/b/fakegpu/harness/linux_verdict_allow_hang_test.sh

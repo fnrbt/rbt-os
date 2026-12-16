@@ -1,0 +1,21 @@
+MT7922 key facts (from model digest 12-16; model O=handoff/X2/overlay/fakewifi/Mt7922/Core):
+- BAR0 1MiB; L1 remap: BAR 0xfe24c = chip>>16, access BAR 0x40000+(chip&0xffff). CHIPID 0x70010200.
+- PCIE_MAC_INT_ENABLE BAR 0x10188=0xff; HOST_INT_STA 0xd4200 (W1C) ENA 0xd4204.
+  RX0 b0 RX2 b2 RX4 b22; TX0 b4 TX16 b26 TX17 b27.
+- LPCTL BAR 0xe0010: SET_OWN 1, CLR_OWN 2, OWN_SYNC b2. TOP_LPCR 0x18060010 write 2 poll b0==0.
+- WFSYS reset BAR 0xf0140: clr b0, 50ms, set b0, poll b4.
+- WFDMA: TX ring n BAR 0xd4300+0x10n {BASE,CNT,CIDX,DIDX}; RX ring n 0xd4500+0x10n. GLO_CFG 0xd4208 b6 WB_DDONE b0 TXEN b2 RXEN. RST_DTX 0xd420c.
+- desc {buf0, ctrl=len<<16|LAST_SEC0 b30|DONE b31, buf1, info}. RX post ctrl=size<<16; consume i -> rearm i, CIDX=(i+1)%CNT.
+- MCU on TX17: TXD0=len|0x41000000 TXD1=0x80010000; legacy hdr: +32 len-32 u16, +34 0x8000, +36 cid, +37 0xa0, +38 set_query, +39 seq, +41 ext_cid, +43 ext_ack; payload +64.
+  ROM cmds set_query 3. EXT cid 0xED. UNI hdr: +32 len, +34 cid u16, +37 0xa0, +39 seq, +43 opt 7; payload +48.
+  Events RX0 (pre-run)/RX4: +28 eid, +29 seq, +30 option, +32 ext_eid/status, payload +36. CE SET w/o result: NO reply.
+- FW: PATCH_SEM 0x10 op1 -> status@+32 (2 proceed, 1 skip); patch hdr BE: n_region @0x2c, sec @0x60+64i: type@0 low16=2, offs@4, addr@0xc, len@0x10, key@0x14; PATCH_START 0x05 {addr,len,mode}; scatter TX16; PATCH_FINISH 0x07 {0}; SEM op0.
+  RAM: trailer last 36 (n_region @+2); region i at trailer-(n-i)*40: addr@16 len@20 fs@24; data sequential from 0 (NON_DL fs&0x40 skip but advance). mode=b31|(fs&1?9:0)|(fs&0x10?0x40:0). TARGET_ADDR_LEN 0x01; FW_START 0x02 {opt 1 if fs&0x20, addr}. Poll BAR 0xe00f0 &3==3.
+- init: CE NIC_CAPAB 0x8a (TLV 7 MAC); EXT MAC_INIT_CTRL 0x46 {1,0}; EXT WF_RF_PIN_CTRL 0xbd {act,0} reply byte0 1=on; UNI DEV_INFO 0x01 {0,0,pad2}+{tag0 len12 active1 link0 mac6}.
+- scan CE 0x03 1186B (no reply): types/ssids@8 (4x36), dwell@154, chtype@158=4, n@159, ch[32]@160 {band 1/2/3,ch}, ies_len@224 ies@226, ext_n@826, ext_ch@830, bssid@1110=ff. done eid 0x0d.
+- RX2 rxd: rxd1 G1 b11 G2 b12 G3 b13 G4 b14, SEC_MODE[20:16]; rxd2 HDR_TRANS b13; rxd3 ch[15:8] (6G (ch-1)/4+181); groups order G4(16) G1(16) G2(8) G3(8; RCPI0 dword1[7:0], rssi=rcpi/2-110). PKT_TYPE 6 = TXRX_NOTIFY: dw from 2: b31 PAIR|wcid<<14; else token<<16|fail b13.
+- UNI BSS_INFO 0x02 {bss,pad3}+TLV BASIC tag0 len32 (+4 active +5 omac +6 hwbss +7 band +8 conntype 0x10001 +12 connstate(0 conn) +13 wmm +14 bssid +20 bmc idx +22 bcn +24 dtim +25 phymode +26 sta_idx); RLM tag2 len16 (+4 ch +5 center +7 bw +8 tx +9 rx +13 band 0/1/2); PS 21; BCNFT 22 {bcn u16, dtim}.
+- ROC UNI 0x27 {rsv4}+{tag0 len24 +4 bss +5 token +6 ch +7 sco +8 band(1/2/3) +9 bw +10 center +15 reqtype 0 JOIN +16 interval u32 +20 0xff}; grant eid 0x27; abort tag1 len8.
+- STA_REC UNI 0x03 {bss, wlan_lo, tlv_num u16, append 1, muar, wlan_hi, rsv} + BASIC tag0 len20 (+4 conntype AP 0x10002 BC 0x10020, +8 state 0/1/2, +9 qos, +10 aid, +12 peer); STATE 7; WTBL 13 {hdr8 wlan,op1,tlvnum,...} nested GENERIC0 len20 peer@4, HDR_TRANS6 len8 to_ds@4 from_ds@5; KEY_V2 17 {len 8+36n, add 0, n, rsv2}+{cipher(CCMP5,GCMP7),36,keyid,keylen,key32}. GTK on BC wcid w/ conntype 0x10020.
+- data TX TX0: TXD0=(len+32)|q<<25 TXD1=wlan|fmt<<16 (0 802.3 +b15; 2 802.11 +hdrlen/2<<11)|b31 TXD2 fixrate b31|type<<4|sub TXD3 protect b1|15<<11 TXD6 rate<<16 (OFDM6 0x4b). TXP@32 msdu0=token|0x8000; ptr0@40 {buf u32,len|0x8000 u16,0,0}. 64B packet.
+- beacon loss eid 0x13 (needs BCNFT). Vendor/harness: run_mt7922.sh; device addr 03.0 (q35 05.0).

@@ -1,0 +1,74 @@
+# OS kernel source list, in compile order: the single source of truth.
+# Read by scripts/os_files.sh (bash consumers) and tools/build/b (efi_files).
+# One path per line, relative to the repo root; '#' starts a comment.
+os/base.fs
+os/pci.fs
+os/ioapic.fs
+os/page.fs
+os/virtio.fs
+os/scsi.fs
+os/ipc.fs
+os/proc.fs
+# GPU BO + fence layer (track J3): device-agnostic, before every GPU driver
+os/gpu_bo.fs
+os/crypto.fs
+os/acpi_client.fs
+os/input.fs
+os/gpu_drv.fs
+fakegpu/regs/intel_regs.fs
+os/font.fs
+os/gfx.fs
+os/gpu_virtio.fs
+os/intel_vbt.fs
+os/gpu_intel.fs
+os/intel_disp.fs
+os/intel_dpaux.fs
+os/intel_tc.fs
+os/intel_edid.fs
+os/intel_pll.fs
+os/intel_dp.fs
+os/intel_modeset.fs
+os/intel_hpd.fs
+# Intel GT: GT owner proc, client lib, compute, self-test (track J3)
+os/gt_intel.fs
+os/gt_proc.fs
+os/gt_client.fs
+os/gkp_samples.fs
+os/gt_compute.fs
+os/gt_test.fs
+os/gpu_amd.fs
+os/comp_proto.fs
+os/net.fs
+os/udp.fs
+os/tcp.fs
+fakenic/regs/igc_regs.fs
+os/igc.fs
+os/igc_test.fs
+os/acpi_scan.fs
+os/lpss_i2c.fs
+os/pch_gpio.fs
+os/i2c_hid.fs
+os/ec.fs
+os/xhci.fs
+# block layer + NVMe/AHCI drivers (track V)
+os/bdev.fs
+os/nvme.fs
+os/ahci.fs
+os/blk.fs
+os/fat32.fs
+os/jfs.fs
+os/vfs.fs
+# storage manager: GPT/FAT32 on NVMe/AHCI, self-test (track V)
+os/storage.fs
+# screen recording (track E): encoder protocol, SW H.264, capture stub, encoder service, MP4, recorder
+os/enc_proto.fs
+os/h264enc.fs
+os/cap_stub.fs
+os/enc_svc.fs
+os/mp4mux.fs
+os/recorder.fs
+os/vmx.fs
+os/ap.fs
+os/user_blobs.fs
+os/usermode.fs
+os/kernel.fs

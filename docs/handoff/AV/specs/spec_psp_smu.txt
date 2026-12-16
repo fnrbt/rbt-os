@@ -1,0 +1,699 @@
+==============================================================================
+ HLE FIRMWARE INTERFACE SPEC: AMD Raven Ridge / Picasso APU (PSP 10, SMU 10, RLC/GFXOFF)
+ Target: Linux v7.0 amdgpu, PCI 1002:15dd (Raven1) / 1002:15d8 (Picasso)
+ Source tree: scratchpad/trackAV/linux/drivers/gpu/drm/amd/  (cited as path:line,
+              relative to drivers/gpu/drm/amd/). Display files that are missing from
+              the sparse checkout were fetched to scratchpad/trackAV/extra/display/
+              (cited as extra/display/<file>:line).
+ Firmware headers that were parsed (decompressed copies): scratchpad/trackAV/extra/fw/
+ Conventions: "dword" = MMIO register index (RREG32 index); "byte" = BAR5 (rmmio)
+              byte offset = dword*4. "MC" = GPU MC address (FB aperture or GART).
+              [UNCERTAIN] marks a point that was not proven from source.
+==============================================================================
+
+0. IDENTITY, IP VERSIONS, WHICH CODE PATHS RUN
+------------------------------------------------------------------------------
+0.1 apu_flags: 15dd -> AMD_APU_IS_RAVEN, 15d8 -> AMD_APU_IS_PICASSO
+    (amdgpu/amdgpu_device.c:2195-2207).
+    soc15.c:1059-1135 (soc15_common_early_init): for 15dd, rev_id >= 0x8 makes it
+    RAVEN2, which changes the IP versions to MP0/MP1 10.0.1 and GC 9.2.2. To get the target
+    (Raven1) the PCI revision must be < 0x08.
+    external_rev_id: Raven2 = rev+0x79, Picasso = rev+0x41, Raven1: rev==1 -> +0x20,
+    else +0x01.
+    pg_flags for Raven1 and Picasso = AMD_PG_SUPPORT_SDMA | AMD_PG_SUPPORT_VCN (no MMHUB;
+    the Picasso comment says MMHUB PG is disabled). GFX_PG/CP/RLC_SMU_HS are added later
+    by gfx_v9_0_check_if_need_gfxoff when GFXOFF stays enabled (see C.2).
+0.2 The IP versions are hardcoded for CHIP_RAVEN (amdgpu/amdgpu_discovery.c:2741-2788):
+    MP0 10.0.0, MP1 10.0.0, THM 10.0.0, SMUIO 10.0.0, GC 9.1.0, SDMA 4.1.0, UVD/VCN 1.0.0,
+    DCE 1.0.0. The PSP block is psp_v10_0_ip_block (amdgpu_discovery.c:2122-2131). The SMU
+    block is pp_smu_ip_block, the legacy powerplay path, not swsmu
+    (amdgpu_discovery.c:2193-2203; swsmu/amdgpu_smu.c:593 is_support_sw_smu is false
+    for MP1 < 11).
+0.3 IP block order (amdgpu_discovery.c:3241-3330): common, gmc, ih, psp, smu(powerplay),
+    dm, gfx, sdma, vcn.
+0.4 Firmware name prefix: MP0 10.0.x -> "raven" / "picasso" / "raven2"
+    (amdgpu/amdgpu_ucode.c:1220-1242). GC uses the same prefix (amdgpu_ucode.c:1383-1397).
+    VCN uses "raven_vcn" / "picasso_vcn" (amdgpu_ucode.c:1344-1352).
+0.5 Load type: amdgpu_fw_load_type defaults to -1 (amdgpu/amdgpu_drv.c:164);
+    amdgpu_ucode_get_load_type default branch (amdgpu/amdgpu_ucode.c:556-599) gives
+    AMDGPU_FW_LOAD_PSP for Raven. If psp_hw_init fails, the driver falls back to DIRECT
+    (amdgpu/amdgpu_psp.c:3210-3233), so the emulator must succeed or the GFX/SDMA/VCN
+    paths change.
+0.6 Overall init order (amdgpu/amdgpu_device.c:2815-2916, 3097-3107, 3399):
+    a) early_init of all blocks. gfx_v9_0 early_init -> init_microcode -> init_rlc
+       (gfx_v9_0.c:1490-1533). On Raven1 ("raven" prefix) this calls
+       amdgpu_pm_load_smu_firmware() -> smu10_start_smu, so the first SMU messages
+       arrive BEFORE PSP is touched (see B.5).
+    b) sw_init of all blocks. ucode[] entries are registered here; DM registers DMCU here.
+    c) amdgpu_ucode_create_bo + init_bo: one GTT buffer, each ucode page-aligned
+       (amdgpu_ucode.c:1147-1210).
+    d) hw_init phase1: common, IH.
+    e) amdgpu_device_fw_loading (amdgpu_device.c:2870-2916): PSP hw_init (section A),
+       then amdgpu_pm_load_smu_firmware -> smu10_start_smu (B.5).
+    f) hw_init phase2: SMC (pp_hw_init, B.6), DM, GFX, SDMA (PowerUpSdma), VCN.
+    g) late_init: pp_late_init (B.7), then set_powergating_state(GATE) -> GFXOFF enable
+       (amdgpu_device.c:3399; C.3).
+
+==============================================================================
+A. PSP v10.0.0 (MP0)
+==============================================================================
+A.1 What PSP is expected to be on entry
+  - psp_v10_0 implements no bootloader functions, no wait_for_bootloader and no
+    mem_training (amdgpu/psp_v10_0.c, whole file; the funcs table holds only
+    init_microcode, ring_create, ring_stop, ring_destroy, mode1_reset, ring_get_wptr,
+    ring_set_wptr). The driver assumes sOS is already running (loaded by SBIOS), so the
+    first contact is ring create.
+  - psp_early_init (amdgpu/amdgpu_psp.c:168-287): for 10.0.0, autoload_supported=false,
+    boot_time_tmr=false. adev->psp_timeout = 20000. pmfw_centralized_cstate_management
+    is false for 10.x (amdgpu_psp.c:97-124).
+  - No sOS binary is loaded on Raven. adev->psp.sos.fw_version therefore stays 0, so the
+    SOS version reported by AMDGPU_INFO / debugfs is 0 (amdgpu/amdgpu_kms.c:329-335).
+    This matches real HW.
+  - C2PMSG_81 (sOS sign of life) is read only in the passthrough non-APU path
+    (soc15.c:872). It is not needed for the target.
+
+A.2 Firmware selection (psp_v10_0_init_microcode, amdgpu/psp_v10_0.c:47-68)
+  - Requests <prefix>_asd.bin (REQUIRED) via psp_init_asd_microcode
+    (amdgpu_psp.c:3493-3514), then <prefix>_ta.bin via psp_init_ta_microcode
+    (amdgpu_psp.c:3967-3999; v1 parser 3884-3937, v2 3939-3965). The TA error is returned,
+    so a missing ta.bin is fatal. MODULE_FIRMWARE list: psp_v10_0.c:40-45.
+  - Quirk: if GC 9.1.0, pdev->revision == 0xa1 and securedisplay fw_version >= 0x27000008,
+    the securedisplay size is zeroed (psp_v10_0.c:58-66), so that TA is skipped.
+  - Parsed headers of the host blobs (extra/fw/, read via scripts/hdr.py):
+      raven_asd.bin    hdr v1.0, ucode_version 0x210000e7, size 192768, asd feature 0
+      picasso_asd.bin  hdr v1.0, ucode_version 0x210000ed, size 196864, asd feature 0
+      raven_ta.bin     hdr v1.0 (ta_firmware_header_v1_0):
+                       xgmi none, ras none, hdcp ver 0x17000042 size 24832,
+                       dtm ver 0x12000017 size 8448, securedisplay none
+      picasso_ta.bin   hdr v1.0: xgmi none, ras none, hdcp 0x17000044 size 28928,
+                       dtm 0x12000018 size 8448, securedisplay 0x27000008 size 8448
+    So the TAs actually loaded are: Raven1 = HDCP, DTM. Picasso = HDCP, DTM and
+    SECUREDISPLAY, except when pdev->revision == 0xa1 (then securedisplay is skipped).
+    RAS, XGMI and RAP are never loaded.
+
+A.3 Buffers allocated by the driver (psp_sw_init, amdgpu_psp.c:451-555;
+    sizes from amdgpu/amdgpu_psp.h:35-39)
+  - KM ring:      0x1000 bytes, domain VRAM|GTT (psp_ring_init, amdgpu_psp.c:55-80).
+  - fw_pri_bo:    1 MiB (PSP_1_MEG), GTT. VRAM is used only under SRIOV/debug.
+                  TA and ASD binaries are copied here (psp_copy_fw memset 1 MiB + memcpy,
+                  amdgpu_psp.c:4176-4187).
+  - fence_buf:    0x1000, VRAM|GTT. The driver memsets it at psp_load_fw start.
+  - cmd_buf:      0x1000, VRAM|GTT. Only the first 1024 bytes are used.
+  - TA shared buffers: 0x4000 each, VRAM|GTT, PAGE aligned
+    (amdgpu_psp.h:68-74; amdgpu_psp.c:1336-1349).
+  - TMR: 0x400000 (PSP_TMR_SIZE, non-Aldebaran), alignment 0x100000, domain GTT|VRAM
+    (amdgpu_psp.h:38-39; amdgpu_psp.c:862-904). There is no TOC on Raven, so the size is
+    not negotiated.
+  - Runtime DB: psp_get_runtime_db_entry reads VRAM at (mc_vram_size - 0x100000), looking
+    for cookie 0x0ed5 (amdgpu_psp.c:376-449; amdgpu_psp.h:289-290). If it is absent
+    there is only a dev_dbg. The emulator does not need to populate it; leaving it
+    zero/garbage-without-cookie is fine.
+  ADDRESSING: every address the driver hands PSP is an MC address. VRAM BOs resolve to
+  FB-aperture MC (subtract FB base, add the stolen-memory physical base). GTT BOs
+  (fw_buf, fw_pri_bo, possibly others) must go through the GART page table. The PSP
+  model therefore needs an MC->host-phys translator that implements both the FB
+  aperture and GART lookup.
+
+A.4 Ring create / stop / destroy (mailbox registers, MP0 base 0x16000)
+  psp_v10_0_ring_create (psp_v10_0.c:70-100):
+    1. write C2PMSG_69 = lower_32(ring MC addr)
+    2. write C2PMSG_70 = upper_32(ring MC addr)
+    3. write C2PMSG_71 = ring size in bytes (0x1000)
+    4. write C2PMSG_64 = ring_type << 16. KM ring type = 2 (amdgpu_psp.h:110-117), so
+       the value is 0x00020000 = GFX_CTRL_CMD_ID_INIT_GPCOM_RING (psp_gfx_if.h:40-52).
+    5. mdelay(20)
+    6. psp_wait_for(C2PMSG_64, 0x80000000, mask 0x8000FFFF)
+       (psp_v10_0.c; amdgpu_psp.h:55-63)
+       i.e. the driver requires (C2PMSG_64 & 0x8000FFFF) == 0x80000000:
+       bit31 = GFX_FLAG_RESPONSE set, and the low 16 bits = status = 0.
+  psp_wait_for (amdgpu_psp.c:590-620) loops adev->usec_timeout times
+  (AMDGPU_MAX_USEC_TIMEOUT = 100000, amdgpu.h:277) with udelay(1), about 100 ms.
+  On timeout: dev_err "psp reg (0x%x) wait timed out, mask: %x, read: %x exp: %x".
+  -> EMULATOR: on a write of 0x00020000 to C2PMSG_64, latch ring base (69/70) and size
+     (71), set internal rptr := current C2PMSG_67 value, and immediately make C2PMSG_64
+     read 0x80020000. Bits 16-19 (cmd id) are not checked by the mask. [UNCERTAIN:
+     whether real HW echoes the cmd id bits; either is accepted.]
+  psp_v10_0_ring_stop (psp_v10_0.c:102-121): write C2PMSG_64 = 3<<16 = 0x00030000
+    (GFX_CTRL_CMD_ID_DESTROY_RINGS), mdelay(20), then the same wait
+    (0x80000000 / 0x8000FFFF). The emulator must respond 0x80030000 (or 0x80000000).
+  psp_v10_0_ring_destroy (psp_v10_0.c:123-139) = ring_stop + free.
+    On failure: DRM_ERROR "Fail to stop psp ring".
+  mode1_reset: unsupported (psp_v10_0.c:141-145, "psp mode 1 reset not supported now!").
+    The Raven reset method is MODE2 through the SMU instead (soc15.c:549-553, see B.9).
+  wptr: get = RREG C2PMSG_67, set = WREG C2PMSG_67 (psp_v10_0.c:147-159).
+    C2PMSG_67 must be a plain R/W register (the driver reads back what it wrote). It reads
+    0 at cold boot.
+
+A.5 GPCOM (KM) ring and frame protocol
+  Ring = 0x1000 bytes = 64 frames x 64 bytes. Driver pointer units are DWORDS
+  (ring_size_dw = 1024).
+  psp_ring_cmd_submit (amdgpu_psp.c:3441-3491):
+    wptr = RREG C2PMSG_67. Frame index = (wptr % 1024 == 0) ? 0 : wptr/16.
+    The frame is memset to 0, then filled:
+      +0  cmd_buf_addr_lo   +4 cmd_buf_addr_hi  (MC of cmd_buf; 4K aligned)
+      +8  cmd_buf_size = 0  (driver leaves it 0!)
+      +12 fence_addr_lo     +16 fence_addr_hi   (MC of fence_buf)
+      +20 fence_value = index (atomic_inc_return(&psp->fence_value): starts at 1 and is
+          never reset across suspend/resume)
+      +24 sid_lo/+28 sid_hi = 0, +32 vmid = 0, +33 frame_type = 0, rest 0
+      (struct psp_gfx_rb_frame, psp_gfx_if.h:496-511)
+    HDP flush, then WREG C2PMSG_67 = (wptr + 16) % 1024.
+  -> EMULATOR: on a C2PMSG_67 write, process frames from internal rptr up to the new
+     wptr (16 dwords per frame, modulo 1024). For each frame:
+       read 1024-byte psp_gfx_cmd_resp at cmd_buf MC; execute; write the resp fields
+       (at cmd_buf+864) BEFORE the fence; then write the u32 fence_value to fence_addr
+       (fence_buf+0); advance rptr.
+     No interrupt is needed: the driver polls.
+  psp_cmd_submit_buf (amdgpu_psp.c:704-787):
+    - memset the cmd_buf to 0 and copy in the command. The driver does NOT set
+      buf_size / buf_version (both 0).
+    - Poll *(u32*)fence_buf == index, at most psp_timeout = 20000 iterations of
+      usleep_range(60,100) (~1.2-2 s).
+    - Copy resp back. If resp.status != 0 OR timed out:
+        if ucode: dev_warn "failed to load ucode %s(0x%X) "
+        dev_warn "psp gfx command %s(0x%X) failed and response status is (0x%X)"
+        Timeout returns -EINVAL. A nonzero status is only a warning (not SRIOV).
+      -> resp.status MUST be 0 for every command, or Linux prints warnings.
+    - For LOAD_IP_FW: ucode->tmr_mc_addr_lo/hi = resp.fw_addr_lo/hi.
+  psp_gfx_cmd_resp layout (psp_gfx_if.h:467-490), 1024 bytes:
+    +0 buf_size, +4 buf_version, +8 cmd_id, +12..+24 resp_buf_* (0 for GPCOM),
+    +28 command union, +864 psp_gfx_resp, total 1024.
+  psp_gfx_resp (psp_gfx_if.h:448-461), 96 bytes, at cmd_buf+864:
+    +0 status (u32; low 16 bits = status, mask psp_gfx_if.h:28-32)
+    +4 session_id   +8 fw_addr_lo   +12 fw_addr_hi   +16 tmr_size
+    +20 reserved[11]   +64 uresp (32 bytes)
+  Error codes: PSP_ERR_UNKNOWN_COMMAND 0x100; TEE_ERROR_NOT_SUPPORTED 0xFFFF000A
+  (psp_gfx_if.h:513-519). Both are only tolerated under SRIOV, so never return them.
+
+A.6 Commands Linux sends to PSP 10 (all with GFX_CMD_ID values, psp_gfx_if.h:84-105)
+  ID  name          when / payload (union at cmd_buf+28)                     required response
+  --- ------------- --------------------------------------------------------- --------------------
+  5   SETUP_TMR     psp_hw_start -> psp_tmr_load (amdgpu_psp.c:916-937; prep   status 0
+                    805-828). Payload (psp_gfx_if.h:189-205):
+                      +0 buf_phy_addr_lo/+4 hi = tmr MC
+                      +8 buf_size = 0x400000
+                      +12 tmr_flags: bitfield.virt_phy_addr=1 (bit1) -> 0x2
+                      +16/+20 system_phy_addr lo/hi = amdgpu_gmc_vram_pa(tmr_bo)
+                        (= vram_mc2pa(gpu offset), amdgpu_gmc.c:1187-1190;
+                         meaningful only if the TMR landed in VRAM/carve-out)
+                    Driver log (dev_info): "reserve 0x400000 from 0x%llx for PSP TMR"
+  6   LOAD_IP_FW    psp_load_non_psp_fw (amdgpu_psp.c:3050-3117), once per    status 0,
+                    registered ucode in enum order. Payload (psp_gfx_if.h:     fw_addr_lo/hi
+                    313-320): +0 fw_phy_addr_lo/+4 hi = ucode->mc_addr (in the (see below)
+                    GTT fw_buf), +8 fw_size, +12 fw_type. Prep 2909-2925.
+  4   LOAD_ASD      psp_asd_initialize (amdgpu_psp.c:1224-1249). cmd_load_ta  status 0,
+                    payload (psp_gfx_if.h:129-142): app addr = fw_pri MC,      session_id
+                    app_len = asd size (raven 192768 / picasso 196864),
+                    cmd_buf addr 0, len 0 (ASD shared mem size 0).
+  1   LOAD_TA       psp_ta_load (amdgpu_psp.c:1379-1407; prep 1320-1334)      status 0,
+                    for HDCP, DTM, (Picasso) SECUREDISPLAY: app = fw_pri MC,   session_id
+                    app_len = TA size, cmd_buf = shared buf MC, len 0x4000.    (unique, nonzero
+                                                                               recommended)
+  3   INVOKE_CMD    psp_ta_invoke (amdgpu_psp.c:1351-1377): +0 session_id,    status 0 + TA
+                    +4 ta_cmd_id, +8 buf list (zero). The TA command/data      status in the
+                    live in the TA shared buffer (see A.8).                    shared buffer
+  2   UNLOAD_TA     psp_ta_unload (amdgpu_psp.c:1251-1272): +0 session_id.    status 0
+                    Used at suspend/fini for TAs and for ASD.
+  7   DESTROY_TMR   psp_tmr_unload (amdgpu_psp.c:939-967) at suspend/hw_fini;  status 0
+                    no payload. dev_dbg "free PSP TMR buffer".
+  NOT used on Raven: LOAD_TOC, AUTOLOAD_RLC, PROG_REG, BOOT_CFG (only from RAS init,
+  which does not run), FB_FW_RESERV (psp_update_fw_reservation returns 0 for MP0 10,
+  amdgpu_psp.c:1040-1101), RL load (no rl fw, amdgpu_psp.c:1151-1176),
+  GET_FW_ATTESTATION (debugfs only). Respond to anything unknown with status 0 and log it
+  [policy suggestion].
+
+A.7 LOAD_IP_FW sequence (exact order = enum AMDGPU_UCODE_ID order, amdgpu_ucode.h:478-553;
+    skip rule fw_load_skip_check amdgpu_psp.c:3006-3032; type mapping
+    amdgpu_psp.c:2633-2857; sizes amdgpu_ucode.c:860-1121 / amdgpu_gfx.c:1380-1456)
+    Sizes below were computed from the host firmware headers.
+    #  ucode id                 fw_type (value)                   fw_size (raven / picasso)
+    1  SDMA0                    GFX_FW_TYPE_SDMA0 (9)             17152 / 17152
+    2  CP_CE                    GFX_FW_TYPE_CP_CE (3)             9088 / 9088
+    3  CP_PFP                   GFX_FW_TYPE_CP_PFP (2)            21376 / 21376
+    4  CP_ME                    GFX_FW_TYPE_CP_ME (1)             17280 / 17280
+    5  CP_MEC1                  GFX_FW_TYPE_CP_MEC (4)            266912 (267808 - 224*4)
+    6  CP_MEC1_JT               GFX_FW_TYPE_CP_MEC_ME1 (5)        896 (jt at jt_offset*4)
+    7  CP_MEC2                  GFX_FW_TYPE_CP_MEC (4)            266912
+    8  CP_MEC2_JT               GFX_FW_TYPE_CP_MEC_ME2 (6)        896
+    9  RLC_RESTORE_LIST_CNTL    GFX_FW_TYPE_RLC_RESTORE_LIST_SRM_CNTL (22)  608
+    10 RLC_RESTORE_LIST_GPM_MEM GFX_FW_TYPE_RLC_RESTORE_LIST_GPM_MEM (20)   1312
+    11 RLC_RESTORE_LIST_SRM_MEM GFX_FW_TYPE_RLC_RESTORE_LIST_SRM_MEM (21)   10144
+    12 RLC_G                    GFX_FW_TYPE_RLC_G (8)             16896
+    13 VCN                      GFX_FW_TYPE_VCN (13)              366304
+    14 DMCU_ERAM (Picasso/Raven2 only) GFX_FW_TYPE_DMCU_ERAM (11) 22384 (22928-544)
+    15 DMCU_INTV (Picasso/Raven2 only) GFX_FW_TYPE_DMCU_ISR (12)  544
+    Notes:
+    - MEC2 is loaded because gfx_v9_0_load_mec2_fw_bin_support is true for GC 9.1.0
+      (gfx_v9_0.c:1539-1547, 1568-1580).
+    - The restore lists (9-11) are registered only for RLC header v2.1 with nonzero sizes
+      (amdgpu_rlc.c:366-388). All host rlc blobs are v2.1 with the sizes above.
+    - DMCU: amdgpu_dm.c load_dmcu_fw (extra/display/amdgpu_dm_amdgpu_dm.c ~2310-2410)
+      loads raven_dmcu.bin only for Picasso and Raven2. Raven1 has no DMCU.
+    - The SMC ucode is not registered on Raven (the SMU fw is loaded by SBIOS), so nothing
+      goes to PSP for the SMU.
+    - psp_print_fw_hdr prints only at DRM debug level (amdgpu_psp.c:2859-2907).
+    Response: status 0, plus fw_addr_lo/hi. The driver stores these as
+    ucode->tmr_mc_addr. Only VCN consumes them: vcn_v1_0_mc_resume_spg_mode writes them to
+    UVD_LMI_VCPU_CACHE_64BIT_BAR_LOW/HIGH with UVD_VCPU_CACHE_OFFSET0 = 0
+    (amdgpu/vcn_v1_0.c:348-365). -> EMULATOR: copy each image into the TMR
+    (tmr_mc + running page-aligned offset) and return that MC address. The emulated VCN
+    must then find the firmware (or HLE it) at that BAR. [UNCERTAIN: exact placement real
+    PSP uses inside the TMR; Linux does not care.]
+
+A.8 Trusted Applications (TA shared-buffer protocol)
+  TA init order in psp_load_fw (amdgpu_psp.c:3168-3193):
+  RAS -> HDCP -> DTM -> RAP -> SECUREDISPLAY. Each absent TA prints a dev_info
+  (these lines appear on real Raven/Picasso dmesg too):
+    "RAS: optional ras ta ucode is not available"            (amdgpu_psp.c:1915-1918)
+    "RAP: optional rap ta ucode is not available"            (amdgpu_psp.c:2244-2248)
+    Raven1 only: "SECUREDISPLAY: optional securedisplay ta ucode is not available"
+                                                              (amdgpu_psp.c:2346-2351)
+  HDCP (amdgpu_psp.c:2085-2121): LOAD_TA only, no invoke at init.
+  DTM  (amdgpu_psp.c:2159-2195): LOAD_TA only at init. Runtime invokes come from DM (below).
+  SECUREDISPLAY (Picasso, rev != 0xa1) (amdgpu_psp.c:2331-2400):
+    LOAD_TA, then INVOKE ta_cmd_id=1 (TA_SECUREDISPLAY_COMMAND__QUERY_TA).
+    Before the invoke the driver writes to the shared buffer
+    (amdgpu/amdgpu_securedisplay.c:80-87): memset 48 bytes, cmd_id=1 at +0,
+    status=1 (GENERIC_FAILURE) at +4.
+    The emulator must write status (+4) = 0 (SUCCESS) and
+    securedisplay_out_message.query_ta.query_cmd_ret (+32) = 0xAB
+    (TA_SECUREDISPLAY_QUERY_CMD_RET, amdgpu/ta_secureDisplay_if.h), then complete the
+    fence with resp.status 0. If status != 0: dev_err "Secure display: ..." and
+    "SECUREDISPLAY: query securedisplay TA failed. ret 0x%x" (amdgpu_psp.c:2390-2396).
+    ta_securedisplay_cmd layout: +0 cmd_id, +4 status, +8 reserved[2], +16 in (16B),
+    +32 out (16B); 48 bytes total.
+  DTM runtime (DM HDCP workqueue, created for every DCN1 device:
+  extra/display/amdgpu_dm_amdgpu_dm.c:2118-2125):
+    DCN 1.0 is not in the dtm_v3 list (extra/display/amdgpu_dm_amdgpu_dm_hdcp.c:780-790),
+    so the V2 topology path is used. On every stream enable/disable (update_config ->
+    mod_hdcp_add_display / remove), the driver INVOKEs DTM with
+    ta_dtm_shared_memory (extra/display/modules_hdcp_hdcp_psp.h:147-154):
+      +0 cmd_id, +4 resp_id, +8 dtm_status (pre-set 1 = GENERIC_FAILURE), +12 reserved,
+      +16 dtm_in_message.
+    cmd 2 TOPOLOGY_UPDATE_V2 (input: display_handle, is_active, is_miracast, controller,
+    ddc_line, dig_be, dig_fe, dp_mst_vcid, is_assr, max_hdcp_supported_version=22).
+    cmd 3 TOPOLOGY_ASSR_ENABLE (eDP ASSR): failure prints drm_info "Failed to enable ASSR"
+    (amdgpu_dm_hdcp.c:498-530).
+    -> EMULATOR: set dtm_status (+8) = 0 for cmds 2/3/4.
+    (modules_hdcp_hdcp_psp.c:131-215 for add/remove.)
+  HDCP TA runtime invokes (HDCP1/2 create session etc.,
+  extra/display/modules_hdcp_hdcp_psp.c:250+) happen only when userspace requests
+  content protection, or for SRM sysfs get/set (amdgpu_dm_hdcp.c:121-150). A minimal HLE
+  can answer hdcp_status = failure for those; nothing prints at default log level.
+  [UNCERTAIN: exact default-level messages from a failed HDCP auth; out of scope for boot.]
+
+A.9 Full PSP sequence at boot (psp_hw_init -> psp_load_fw, amdgpu_psp.c:3119-3208)
+  1. memset fence buf; psp_ring_init (allocate the ring, first time only)
+  2. psp_hw_start (amdgpu_psp.c:2487-2631): bootloader steps skipped -> ring_create (A.4) ->
+     psp_update_fw_reservation (no-op) -> psp_tmr_init (allocate 4 MiB) ->
+     psp_tmr_load = SETUP_TMR
+  3. psp_load_non_psp_fw: LOAD_IP_FW x 13 (Raven1) or x 15 (Picasso)  (A.7)
+  4. psp_asd_initialize: LOAD_ASD
+  5. psp_rl_load: nothing
+  6. TAs: LOAD_TA HDCP, LOAD_TA DTM, [Picasso: LOAD_TA SECUREDISPLAY + INVOKE QUERY_TA]
+  Then amdgpu_pm_load_smu_firmware (B.5).
+  Reported versions: ASD fw_version = ucode_version (0x210000e7 / 0x210000ed) with
+  feature 0. TA versions are taken from the ta header (A.2). SOS = 0.
+
+A.10 Suspend / resume / fini
+  psp_suspend (amdgpu_psp.c:3260-3321): if ta_fw, terminate the TAs (UNLOAD_TA per
+    initialized TA: HDCP, DTM, [SECUREDISPLAY]) -> UNLOAD_TA ASD -> DESTROY_TMR ->
+    psp_ring_stop (C2PMSG_64 = 0x30000, A.4).
+  psp_resume (amdgpu_psp.c:3323-3410): dev_info "PSP is resuming..." -> psp_hw_start
+    (ring_create again, reusing the same ring BO; tmr_init reuses the BO; SETUP_TMR) ->
+    LOAD_IP_FW list again (fw_buf is not re-copied on resume, amdgpu_ucode.c:1170-1210) ->
+    LOAD_ASD -> TAs again.
+    The fence counter keeps increasing. C2PMSG_67 is NOT rewritten by the driver before
+    ring create, and the next frame is placed at RREG(C2PMSG_67). On real S3 the MP0
+    registers lose power and come back 0. [UNCERTAIN] Recommended: on S3 reset C2PMSG_64
+    to 0 and C2PMSG_67 to 0, and on ring create set rptr := C2PMSG_67.
+  psp_hw_fini (amdgpu_psp.c:3236-3258): terminate TAs, ASD, DESTROY_TMR, ring_destroy.
+
+==============================================================================
+B. SMU 10 (MP1) - powerplay smu10 hwmgr/smumgr
+==============================================================================
+B.1 Driver mailbox (smumgr/smu10_smumgr.c:47-111; MP1 base 0x16000)
+  C2PMSG_66 (dword 0x16282, byte 0x58A08)  message ID (driver writes a 16-bit msg)
+  C2PMSG_82 (dword 0x16292, byte 0x58A48)  argument in / return value out
+  C2PMSG_90 (dword 0x1629A, byte 0x58A68)  response
+  send_msg (smu10_smumgr.c:75-89; with_parameter 92-111):
+    1. wait until C2PMSG_90 != 0 (phm_wait_for_register_unequal, mask 0xFFFFFFFF;
+       smu_helper.c:155-177; hwmgr->usec_timeout = AMD_MAX_USEC_TIMEOUT = 1000000
+       iterations of udelay(1) = 1 s; a timeout is SILENT, -ETIME is ignored)
+    2. write C2PMSG_90 = 0
+    3. [with param] write C2PMSG_82 = param
+    4. write C2PMSG_66 = msg
+    5. wait until C2PMSG_90 != 0 again. If the value read is 0 (timeout):
+       dev_err "Failed to send Message %x." The actual response code is NOT checked.
+    Return value: smum_send_msg_to_smc reads C2PMSG_82 when the caller wants a result
+    (smumgr.c:130-182; smu10_smumgr.c:68-73).
+  -> EMULATOR: C2PMSG_90 must read nonzero at reset (use 1 = PPSMC_Result_OK).
+     Otherwise the very first message stalls 1 s silently. On the C2PMSG_66 write:
+     execute, put the return value into C2PMSG_82, then set C2PMSG_90 = 1.
+  Response codes (powerplay/inc/rv_ppsmc.h): OK 0x1, Failed 0xFF, UnknownCmd 0xFE,
+  RejectedPrereq 0xFD, Busy 0xFC. Always answer 0x1.
+  Unused defines in smu10_smumgr.c:40-45 (MP0/MP1 public/sram, smnMP1_FIRMWARE_FLAGS
+  0x3010028): smu10 never reads FIRMWARE_FLAGS.
+
+B.2 DC (display) VBIOS-SMU mailbox: a second, independent mailbox on MP1
+  (extra/display/dc_clk_mgr_dcn10_rv1_clk_mgr_vbios_smu.c:44-123; used for Raven1 and
+  Picasso through rv1_clk_mgr)
+    C2PMSG_67 (dword 0x16283, byte 0x58A0C)  msg
+    C2PMSG_83 (dword 0x16293, byte 0x58A4C)  param in (MHz) / actual value out (MHz)
+    C2PMSG_91 (dword 0x1629B, byte 0x58A6C)  response
+  Protocol: write 91 = 0, write 83 = param, write 67 = msg, poll 91 != 0
+  (10 us x 1001), ASSERT(result == 1), then read 83 as the actual dispclk in MHz.
+  Messages: VBIOSSMC_MSG_SetDispclkFreq 0x4 (used), SetDprefclkFreq 0x5 (defined only).
+  -> EMULATOR: write 83 = requested MHz (or the achievable clock), then 91 = 1. The
+     returned dispclk is also used to program the DMCU PSR wait loop (Picasso).
+
+B.3 Messages (powerplay/inc/rv_ppsmc.h; values in hex)
+  01 TestMessage            02 GetSmuVersion          03 GetDriverIfVersion
+  06 PowerUpGfx             07 EnableGfxOff           08 DisableGfxOff
+  09 PowerDownIspByTile     0A PowerUpIspByTile       0B PowerDownVcn
+  0C PowerUpVcn             0D PowerDownSdma          0E PowerUpSdma
+  0F SetHardMinIspclkByFreq 10 SetHardMinVcn          11 SetMinDisplayClock
+  12 SetHardMinFclkByFreq   13 SetAllowFclkSwitch     14 SetMinVideoGfxclkFreq
+  15 ActiveProcessNotify    16 SetCustomPolicy        17 SetVideoFps
+  18 SetDisplayCount        19 QueryPowerLimit        1A SetDriverDramAddrHigh
+  1B SetDriverDramAddrLow   1C TransferTableSmu2Dram  1D TransferTableDram2Smu
+  1E DeviceDriverReset      1F SetGfxclkOverdriveByFreqVid
+  20 SetHardMinDcefclkByFreq 21 SetHardMinSocclkByFreq 22 SetMinVddcrSocVoltage
+  23 SetMinVideoFclkFreq    24 SetMinDeepSleepDcefclk 25 ForcePowerDownGfx
+  26 SetPhyclkVoltageByFreq 27 SetDppclkVoltageByFreq 28 SetSoftMinVcn
+  2A GetGfxclkFrequency     2B GetFclkFrequency       2C GetMinGfxclkFrequency
+  2D GetMaxGfxclkFrequency  2E SoftReset              2F SetGfxCGPG
+  30 SetSoftMaxGfxClk       31 SetHardMinGfxClk       32 SetSoftMaxSocclkByFreq
+  33 SetSoftMaxFclkByFreq   34 SetSoftMaxVcn          35 PowerGateMmHub
+  36 SetRccPfcPmeRestoreRegister 37 GpuChangeState    3D GetGfxBusy
+  (count 0x42)
+
+B.4 Tables (smu10_smumgr.c:114-177, 234-280; powerplay/inc/smu10.h; smu10_driver_if.h)
+  Two BOs are allocated in smu10_smu_init (VRAM|GTT, PAGE aligned):
+    TABLE_WATERMARKS = 1, sizeof(Watermarks_t) = 124 bytes
+    TABLE_DPMCLOCKS  = 4, sizeof(DpmClocks_t)  = 160 bytes
+  SMU->DRAM (driver read): SetDriverDramAddrHigh(upper32 MC) -> SetDriverDramAddrLow
+    (lower32 MC) -> TransferTableSmu2Dram(table_id). HDP invalidate, then memcpy.
+    -> the emulator writes the table at that MC address before setting C2PMSG_90.
+  DRAM->SMU (driver write): memcpy, HDP flush, then High, Low, TransferTableDram2Smu(id).
+  DpmClocks_t (smu10_driver_if.h): DpmClock_t {u32 Freq (MHz); u32 Vol (mV, quoted
+    as "2 fractional bits" in the header)}:
+      DcefClocks[4] @0, SocClocks[8] @32, FClocks[4] @96, MemClocks[4] @128
+  Watermarks_t: WatermarkRowGeneric_t WatermarkRow[2][4] (12 B each: u16 MinClock,
+    u16 MaxClock, u16 MinUclk, u16 MaxUclk, u8 WmSetting, u8 WmType, u8 pad[2]) +
+    u32 MmHubPadding[7] = 124 B. Row 1 = DMIF (dcfclk ranges), row 0 = MCIF (socclk),
+    MHz (hwmgr/smu_helper.c:713-760).
+  SANE-VALUE REQUIREMENTS for DpmClocks_t (smu10_hwmgr.c:493-546, 1176-1262;
+  extra/display/dc_resource_dcn10_dcn10_resource.c:1331-1344, 1538-1584):
+    - If DcefClocks[0].Freq != 0, all 4/8/4/4 entries are used as-is (clk = Freq*100 in
+      10 kHz units). Otherwise hardcoded fallback tables are used (smu10_hwmgr.c:425-460).
+    - get_clock_by_type_with_latency/voltage skip zero entries and return -EINVAL if none
+      are left. DC verify_clock_values requires num_levels > 0 and all values nonzero.
+    - Recommended (plausible Raven 2500U-class): DcefClocks 300/600/600/600 MHz;
+      SocClocks 200,300,400,600,720,800,1067,1200; FClocks 400,933,1067,1200 (DDR4-2400);
+      MemClocks = same as FClocks; Vol about 750..1100 (mV). [UNCERTAIN: exact
+      real-silicon values; any monotonic nonzero set is accepted.]
+    - FClocks[0] is the floor for min_mclk in force_dpm_level.
+    - DM prints DRM_INFO "DM_PPLIB: values for F clock" / "DCEF clock" plus per-level
+      lines (extra/display/amdgpu_dm_amdgpu_dm_pp_smu.c:266-292). These appear on real
+      HW.
+
+B.5 smu10_start_smu: SMU version & interface check (smu10_smumgr.c:223-240; verify_smc_interface 184-202)
+  GetSmuVersion -> hwmgr->smu_version = raw C2PMSG_82; adev->pm.fw_version = raw >> 8.
+  Raven1 only (RAVEN and not RAVEN2): if pm.fw_version < 0x1e45, clear PP_GFXOFF_MASK
+    (GFXOFF disabled) (smu10_smumgr.c:230-234).
+  GetDriverIfVersion: must return 0x6 (SMU10_DRIVER_IF_VERSION, smu10_driver_if.h:27) or
+    0x7. Otherwise pr_err "Attempt to read SMC IF Version Number Failed!" and -EINVAL;
+    then pp_dpm_load_fw prints "fw load failed" and amdgpu_pm_load_smu_firmware prints
+    "smu firmware loading failed".
+  Version comparisons Linux makes. Note the mixed scales: raw = hwmgr->smu_version,
+  fw = raw>>8.
+    - gfx is_raven_kicker: fw >= 0x41e2b -> raven_kicker_rlc.bin (gfx_v9_0.c:1400-1406,
+      1490-1533). Raven1 only.
+    - start_smu: Raven1 fw < 0x1e45 -> no GFXOFF.
+    - force_dpm_level: raw < 0x1E3700 -> pr_info "smu firmware version too old, can not
+      set dpm level" and nothing is sent (smu10_hwmgr.c:633-636).
+    - GPU_LOAD sensor (GetGfxBusy): Picasso raw >= 0x41e3b ("PCO 4.30.59"), Raven raw >=
+      0x1e5500 ("RV 30.85.00"), else -EOPNOTSUPP (smu10_hwmgr.c:1314-1323).
+    - smu10_is_raven1_refresh: RAVEN flag && raw >= 0x41e2b (smu10_hwmgr.c:1494-1502).
+      This toggles GFXOFF around ActiveProcessNotify.
+  Version encoding: raw = (program<<24)|(major<<16)|(minor<<8)|debug as printed by
+  amdgpu_kms.c:1910-1915 ("SMC feature version: %u, program: %d, firmware version:
+  0x%08x (%d.%d.%d)" using AMDGPU_INFO_FW_SMC ver = pm.fw_version, amdgpu_kms.c:282-285).
+  RECOMMENDED values:
+    Raven1 (15dd, rev < 8): raw = 0x001E5500 (30.85.0). fw = 0x1E55: GFXOFF kept, non-kicker
+      -> raven_rlc.bin (rlc ucode_ver 0x213 = 531 >= 531, feature 1, v2.1, so GFXOFF kept,
+      gfx_v9_0.c:1419-1453), GetGfxBusy available, dpm-level OK, not raven1_refresh.
+    Picasso (15d8): raw = 0x00041E3C (program 0, "4.30.60" in the PCO convention used by
+      the source comment). fw = 0x41E. GetGfxBusy available.
+      NOTE: raw < 0x1E3700, so force_dpm_level prints "smu firmware version too old, can
+      not set dpm level" (pr_info, not an error). This follows from the comparisons in
+      the source for any 4.x PCO firmware. [UNCERTAIN: exact real Picasso raw values;
+      believed to be the real behaviour.]
+  Raven1 sends GetSmuVersion + GetDriverIfVersion TWICE: once from gfx early_init
+  (gfx_v9_0.c:1490-1533 via amdgpu_pm_load_smu_firmware, amdgpu_dpm.c:670-692) and once
+  in fw_loading after PSP. Picasso sends them once.
+
+B.6 pp hw_init sequence (amd_powerplay.c:152-164; hwmgr.c:216-267)
+  pptable_init: Raven uses the built-in soft_dummy_pp_table, no VBIOS dependency
+    (processpptables.c:822-844, 1697).
+  backend_init (smu10_hwmgr.c:548-594) -> smu10_populate_clock_table:
+    SetDriverDramAddrHigh, SetDriverDramAddrLow, TransferTableSmu2Dram(4) [DpmClocks],
+    GetMinGfxclkFrequency -> return MHz (gfx_min_freq_limit = r/10*1000 in 10 kHz, so
+      return a multiple of 10; e.g. 200),
+    GetMaxGfxclkFrequency -> MHz (e.g. Raven 2500U 1100; Picasso 3500U 1200).
+  phm_setup_asic -> smu10_init_power_gate_state (smu10_hwmgr.c:293-310):
+    SetGfxCGPG(param 1) only if pg_flags has GFX_PG (true when GFXOFF is enabled).
+  phm_enable_dynamic_state_management -> smu10_enable_dpm_tasks (388-414):
+    populate_umdpstate -> GetMaxGfxclkFrequency. (On resume it first sends SetHardMinGfxClk
+    (saved min) and SetSoftMaxGfxClk (saved max) with pr_info "restore the fine grain
+    parameters".)
+  thermal start: no messages.
+  psm_set_performance_states -> power_state_set -> smu10_set_clock_limit:
+    SetHardMinDcefclkByFreq only if min_dcef_set_clk/100 changes from 0 (not at boot).
+  Then pm.dpm_enabled = true.
+  hwmgr_sw_init prints pr_info "hwmgr_sw_init smu backed is smu10_smu".
+
+B.7 Late init and runtime
+  pp_late_init (amd_powerplay.c:214-226) -> AMD_PP_TASK_COMPLETE_INIT ->
+  psm_adjust_power_state_dynamic -> force_dpm_level(AUTO) (pp_psm.c:246-307;
+  smu10_hwmgr.c:760-800):
+    GetMinGfxclkFrequency, GetMaxGfxclkFrequency,
+    SetHardMinGfxClk(min_sclk MHz), SetHardMinFclkByFreq(min_mclk MHz | fclk[0]),
+    SetHardMinSocclkByFreq(socclk[0] MHz), SetHardMinVcn(0x0190012C = SMU10_UMD_PSTATE_MIN_VCE),
+    SetSoftMaxGfxClk(max MHz), SetSoftMaxFclkByFreq(fclk[last] MHz),
+    SetSoftMaxSocclkByFreq(socclk[last] MHz), SetSoftMaxVcn(0x03C00320 = SMU10_UMD_PSTATE_VCE)
+    (constants smu10_hwmgr.h:312-323). Picasso with raw < 0x1E3700: none of these are
+    sent (B.5).
+  This also runs on each AMD_PP_TASK_DISPLAY_CONFIG_CHANGE (hwmgr.c:366-379).
+  Display-driven (DC rv1_clk_mgr via amdgpu_dm_pp_smu.c:466-552 rv funcs):
+    SetDisplayCount(n)         - only on change (smu10_hwmgr.c:273-286)
+    SetHardMinFclkByFreq(MHz)  - only on change (51-82)
+    SetHardMinDcefclkByFreq(MHz) - only on change
+    SetMinDeepSleepDcefclk(MHz) - nonzero and changed (203-215)
+    SetRccPfcPmeRestoreRegister - set_pme_wa_enable (smus_notify_pwe, 1394)
+    TransferTableDram2Smu(1) watermarks, after High/Low (1370-1392), from
+      dcn10_resource.c:1538-1584 at DC init and on bandwidth changes.
+  SDMA: sdma_v4_0 hw_init on APU -> PowerUpSdma; hw_fini/suspend -> PowerDownSdma
+    (sdma_v4_0.c:1953-1988; smu10_hwmgr.c:1405-1411).
+  VCN: begin_use -> PowerUpVcn(0); idle work -> PowerDownVcn(0)
+    (vcn_v1_0.c:1890-1935; smu10_hwmgr.c:1413-1430). The VCN_POWER_STATE sensor
+    reflects this.
+  Power profiles (switch_power_profile, amd_powerplay.c:901-940): ActiveProcessNotify
+    (1 << workload) when the profile changes (smu10_hwmgr.c:1504-1536).
+  MMHUB: PowerGateMmHub only with PG_SUPPORT_MMHUB, which is not set (mmhub_v1_0.c:351-360).
+  s0ix: GpuChangeState(param) via gfx_state_change (smu10_hwmgr.c:1642;
+    amdgpu_device.c:3716-3721 D3Entry, 5326 D0Entry).
+  Reset: soc15 picks MODE2 for MP1 10.0.0 (soc15.c:549-553); pp_asic_reset_mode_2 ->
+    DeviceDriverReset(param = SMU_ASIC_RESET_MODE_2 = 2) (amd_powerplay.c:1427-1439;
+    smu10_hwmgr.c:1538-1544; hwmgr.h:193-197). dev_info "MODE2 reset" (soc15.c).
+  Sensors (smu10_read_sensor, smu10_hwmgr.c:1306-1368):
+    GFX_SCLK = GetGfxclkFrequency (MHz) * 100; GFX_MCLK = GetFclkFrequency * 100;
+    GPU_TEMP from THM_TCON_CUR_TMP (B.8); GPU_LOAD = GetGfxBusy (0..100, clamped).
+  sysfs pp_dpm_sclk etc. (smu10_emit_clock_levels, 1026-1118): GetGfxclkFrequency,
+    GetFclkFrequency, GetMin/MaxGfxclkFrequency. The current clock should match one of
+    the levels or lie within min..max.
+  Parameter semantics for the emulator: all *ByFreq / *GfxClk params are MHz. The VCN
+  params are packed (hi16 = dclk? lo16 = vclk?). [UNCERTAIN, not needed: just ack.]
+
+B.8 Thermal register (smu10_hwmgr.c:1291-1304)
+  THM_TCON_CUR_TMP: THM base 0x16600 + 0x0 = dword 0x16600, byte 0x59800.
+  CUR_TEMP = bits[31:21] (mask 0xFFE00000), units 1/8 degC; RANGE_SEL mask 0x00080000
+  (thm_10_0_sh_mask.h:35-44).
+  Driver bug: RANGE_SEL is tested on the already-shifted value (bit19 of CUR_TEMP, which
+  never sets). Effectively temp_mC = (CUR_TEMP/8)*1000.
+  -> e.g. 45 degC: CUR_TEMP = 360 -> reg = 360 << 21 = 0x2D000000.
+
+B.9 Suspend / resume (hwmgr.c:297-345; amd_powerplay.c:241-258)
+  suspend: disable_smc_firmware_ctf (NULL for smu10 -> -EINVAL, ignored); boot state;
+    adjust (force AUTO again -> same message batch); power_off_asic (no msg).
+  resume: amdgpu_device_fw_loading again: PSP resume, then amdgpu_pm_load_smu_firmware
+    -> GetSmuVersion, GetDriverIfVersion [likely; same call path as init]; setup_asic
+    (SetGfxCGPG 1); enable_dpm_tasks (in_suspend: SetHardMinGfxClk, SetSoftMaxGfxClk,
+    GetMaxGfxclkFrequency); adjust -> AUTO batch. Note phm_enable_dynamic_state_management
+    explicitly does not skip on Raven (hardwaremanager.c:83-89).
+
+==============================================================================
+C. RLC / GFXOFF / power gating seen through firmware
+==============================================================================
+C.1 RLC autoload: NOT used (psp->autoload_supported = false for MP0 10.0.0). The RLC_G
+  image and the 3 restore lists reach the RLC only through PSP LOAD_IP_FW (A.7).
+  gfx_v9_0_rlc_resume (gfx_v9_0.c:3195-3240) under PSP: rlc stop (RLC_CNTL.F32=0, then
+  wait_for_rlc_serdes: polls RLC_SERDES_CU_MASTER_BUSY == 0 per SE/SH and NONCU busy;
+  on timeout drm_info "Timeout wait for RLC serdes %u,%u", gfx_v9_0.c:2716-2738) ->
+  RLC_CGCG_CGLS_CTRL = 0 -> init_pg -> (no legacy RLC load) -> LBPW (GC 9.1.0) ->
+  rlc start (RLC_CNTL.RLC_ENABLE_F32 = 1, gfx_v9_0.c:3138-3151).
+  -> The emulated RLC must: report SERDES busy = 0; treat RLC_CNTL as R/W; have the
+     RLC_G "firmware" logically present from the moment PSP returned LOAD_IP_FW RLC_G.
+  CP/SDMA under PSP: the driver skips the CP/SDMA ucode writes (gfx_v9_0.c:3949;
+  sdma_v4_0) and expects the engines to run the PSP-loaded firmware (GFX/SDMA model
+  scope).
+
+C.2 GFXOFF enablement
+  Default ppfeaturemask = 0xfff7bfff (amdgpu_drv.c:202), PP_GFXOFF_MASK = 0x8000 is SET
+  (amd_shared.h:231). So GFXOFF is ON by default for Raven/Picasso in v7.0 unless it is
+  cleared by:
+    - smu10_start_smu: Raven1 with fw_version < 0x1e45 (B.5)
+    - gfx_v9_0_check_if_need_gfxoff (gfx_v9_0.c:1419-1453): the quirk list
+      (gfx_v9_0.c:1360-1398, PCI-ID/subsystem specific); Raven1 non-kicker needs
+      rlc_fw_version >= 531 && rlc_feature_version >= 1 && is_rlc_v2_1. raven_rlc.bin =
+      0x213 (531), feature 1, v2.1, which passes.
+  If it stays on: pg_flags |= GFX_PG | CP | RLC_SMU_HS.
+  gfx_off_req_count starts at 1 (amdgpu_device.c:4528), i.e. GFXOFF is disallowed until
+  late_init.
+
+C.3 GFXOFF control flow
+  late_init: amdgpu_device_set_pg_state(GATE) (amdgpu_device.c:3399) -> gfx_v9_0
+    set_powergating_state GATE for GC 9.1.0 -> amdgpu_gfx_off_ctrl_immediate(true)
+    (gfx_v9_0.c:5235-5273; amdgpu_gfx.c:784-837) -> amdgpu_dpm_set_powergating_by_smu(GFX,
+    gate) -> pp powergate_gfx -> smu10_gfx_off_control(true) -> EnableGfxOff (0x07)
+    (smu10_hwmgr.c:367-375, 416-422). The delayed work (GFX_OFF_DELAY_ENABLE) re-enables
+    after each use.
+  Every GFX use that needs it on (ring begin_use on 9.1.0 compute rings toggles PG,
+    gfx_v9_0.c:7439-7468; register access; suspend UNGATE amdgpu_device.c:3665/3699/4921/7385):
+    DisableGfxOff (0x08) followed by
+      while (!smu10_is_gfx_on()) msleep(1);   NO TIMEOUT (smu10_hwmgr.c:347-360)
+    smu10_is_gfx_on: (PWR_MISC_CNTL_STATUS & 0x6) == (2 << 1), i.e. PWR_GFXOFF_STATUS == 2
+    (smu10_hwmgr.c:334-345).
+    -> CRITICAL: after DisableGfxOff the emulator MUST make PWR_MISC_CNTL_STATUS bits[2:1]
+       read 2, or the kernel thread hangs forever.
+  Also at RLC resume the driver itself writes PWR_MISC_CNTL_STATUS
+  (pwr_10_0_gfxip_control_over_cgpg, gfx_v9_0.c:2929-2953, called from
+  init_gfx_power_gating 2955-2993 when GFX_PG): sets bit0 PWR_GFX_RLC_CGPG_EN, then
+  writes GFXOFF_STATUS = 2.
+  -> Model PWR_MISC_CNTL_STATUS as R/W storage. EnableGfxOff MAY drop the status to 0
+     (gfx off) while idle, but status must be 2 immediately after DisableGfxOff and
+     whenever the GFX model is being accessed.
+     Simplest faithful-enough model: keep status == 2 at all times (GFX never actually
+     powers off). Linux cannot tell the difference at default log level. [UNCERTAIN:
+     real value encoding 0/1/3 during the transition; Linux only checks == 2.]
+  RLC safe mode (gfx_v9_0.c:4899-4922): write RLC_SAFE_MODE = CMD(bit0) | MESSAGE=1<<1, then
+    poll until CMD (bit0) clears (usec_timeout, silent). Exit: write CMD only.
+    -> The RLC model must clear bit0 on write.
+  Other registers written in init_gfx_power_gating (plain R/W is fine): CP_RB_WPTR_POLL_CNTL
+    (IDLE_POLL_COUNT = 0x60), RLC_PG_DELAY, RLC_PG_DELAY_2 (SERDES_CMD_DELAY 4),
+    RLC_PG_DELAY_3 (CGCG_ACTIVE_BEFORE_CGPG 0xff), RLC_AUTO_PG_CTRL
+    (GRBM_REG_SAVE_GFX_IDLE_THRESHOLD 0x55f0), RLC_JUMP_TABLE_RESTORE = cp_table_gpu_addr>>8.
+  init_pg also enables SRM: RLC_SRM_CNTL.SRM_ENABLE = 1 (gfx_v9_0.c:2924-2927) for RLC v2.1.
+    For Raven1/Picasso the save/restore list is NOT programmed by the driver (only for
+    GC 9.2.1 or RAVEN2, gfx_v9_0.c:3103-3107). It comes from the PSP-loaded
+    RESTORE_LIST_* images.
+
+==============================================================================
+D. REGISTER TABLE (all dword indices = IP base + offset; byte = dword*4 in BAR5)
+==============================================================================
+ IP bases (include/vega10_ip_offset.h:56-63,186-200 via vega10_reg_init.c):
+   MP0 0x16000, MP1 0x16000 (NOT 0x16200: the MP1_BASE__INST0_SEG0 #define at
+   vega10_ip_offset.h:363 is unused), THM 0x16600, SMUIO 0x16800, PWR 0x16A00,
+   GC seg0 0x2000 / seg1 0xA000.
+ Offsets: include/asic_reg/mp/mp_10_0_offset.h, pwr_10_0_offset.h:24, thm_10_0_offset.h:28,
+          gc_9_1_offset.h, soc15.c:82-85.
+
+ name                     dword    byte     acc  semantics
+ ----------------------   -------  -------  ---  ------------------------------------------
+ MP0_SMN_C2PMSG_64        0x16080  0x58200  RW   PSP ctrl mailbox: driver writes cmd<<16
+                                                 (0x20000 create KM, 0x30000 destroy); PSP
+                                                 sets bit31 + status 0 in [15:0]
+ MP0_SMN_C2PMSG_67        0x16083  0x5820C  RW   KM ring wptr (dwords, %1024); write = doorbell
+ MP0_SMN_C2PMSG_69        0x16085  0x58214  RW   ring MC addr lo
+ MP0_SMN_C2PMSG_70        0x16086  0x58218  RW   ring MC addr hi
+ MP0_SMN_C2PMSG_71        0x16087  0x5821C  RW   ring size bytes (0x1000)
+ MP0_SMN_C2PMSG_81        0x16091  0x58244  R    sOS sign of life (not read for APU)
+ MP0_MISC_CGTT_CTRL0      0x161B9  0x586E4  RW   MP0 clock-gating RMW (soc15.c:1368-1410)
+ MP0_MISC_LIGHT_SLEEP_CTRL 0x161BA 0x586E8  RW   MP0 light-sleep RMW
+ MP1_SMN_C2PMSG_66        0x16282  0x58A08  W    SMU msg (driver mailbox)
+ MP1_SMN_C2PMSG_67        0x16283  0x58A0C  W    SMU msg (DC VBIOS mailbox)
+ MP1_SMN_C2PMSG_82        0x16292  0x58A48  RW   SMU arg / return value
+ MP1_SMN_C2PMSG_83        0x16293  0x58A4C  RW   DC mailbox arg / return (MHz)
+ MP1_SMN_C2PMSG_90        0x1629A  0x58A68  RW   SMU response (reset value 1!)
+ MP1_SMN_C2PMSG_91        0x1629B  0x58A6C  RW   DC mailbox response (driver clears to 0)
+ THM_TCON_CUR_TMP         0x16600  0x59800  R    [31:21] temp in 1/8 degC
+ PWR_MISC_CNTL_STATUS     0x16B83  0x5AE0C  RW   bit0 PWR_GFX_RLC_CGPG_EN; [2:1] GFXOFF_STATUS
+                                                 (2 = GFX on) - must read 2 after
+                                                 DisableGfxOff
+ GC: CP_RB_WPTR_POLL_CNTL 0x021C2  0x08708  RW   (seg0 0x2000 + 0x1c2)
+ GC: RLC_CNTL             0x0EC00  0x3B000  RW   bit0 RLC_ENABLE_F32
+ GC: RLC_SAFE_MODE        0x0EC05  0x3B014  RW   bit0 CMD (self-clearing), [4:1] MESSAGE
+ GC: RLC_JUMP_TABLE_RESTORE 0x0EC1E 0x3B078 RW
+ GC: RLC_PG_DELAY_2       0x0EC1F  0x3B07C  RW
+ GC: RLC_PG_CNTL          0x0EC43  0x3B10C  RW
+ GC: RLC_CGCG_CGLS_CTRL   0x0EC49  0x3B124  RW
+ GC: RLC_PG_DELAY         0x0EC4D  0x3B134  RW
+ GC: RLC_AUTO_PG_CTRL     0x0EC55  0x3B154  RW
+ GC: RLC_SERDES_CU_MASTER_BUSY    0x0EC61 0x3B184 R  must read 0
+ GC: RLC_SERDES_NONCU_MASTER_BUSY 0x0EC62 0x3B188 R  must read 0 (masked check)
+ GC: RLC_GPM_SCRATCH_ADDR/DATA 0x0EC6C/0x0EC6D     RW
+ GC: RLC_PG_DELAY_3       0x0EC78  0x3B1E0  RW
+ GC: RLC_SRM_CNTL         0x0EC80  0x3B200  RW   SRM_ENABLE set by init_pg
+
+==============================================================================
+E. CONSOLIDATED MESSAGE/COMMAND TIMELINE (cold boot, Raven1; Picasso differences noted)
+==============================================================================
+ [gfx early_init, Raven1 only] SMU: GetSmuVersion, GetDriverIfVersion
+ [fw_loading] PSP: C2PMSG_64=0x20000 (ring) -> SETUP_TMR -> LOAD_IP_FW x13 (Picasso x15
+   incl. DMCU) -> LOAD_ASD -> LOAD_TA HDCP -> LOAD_TA DTM -> [Picasso: LOAD_TA SECUREDISPLAY,
+   INVOKE 1]
+ [fw_loading] SMU: GetSmuVersion, GetDriverIfVersion
+ [SMC hw_init] SMU: SetDriverDramAddrHigh, SetDriverDramAddrLow, TransferTableSmu2Dram(4),
+   GetMinGfxclkFrequency, GetMaxGfxclkFrequency, SetGfxCGPG(1) [if GFXOFF],
+   GetMaxGfxclkFrequency
+ [DM hw_init] DC: High/Low/TransferTableDram2Smu(1) watermarks; DC mailbox
+   SetDispclkFreq(0x4); SetDisplayCount / SetHardMinFclkByFreq / SetHardMinDcefclkByFreq /
+   SetMinDeepSleepDcefclk as the display config settles; PSP: DTM INVOKE 2 per enabled
+   stream
+ [GFX hw_init] RLC/CP registers (C.1, C.3); PWR_MISC_CNTL_STATUS written by driver
+ [SDMA hw_init] SMU: PowerUpSdma
+ [VCN hw_init/ring test] SMU: PowerUpVcn(0) ... PowerDownVcn(0) when idle
+ [late_init] SMU: force AUTO batch (10 msgs; Picasso: none, pr_info "too old")
+ [late_init GATE] SMU: EnableGfxOff; afterwards DisableGfxOff/EnableGfxOff pairs on GFX use
+
+==============================================================================
+F. EXPECTED (BENIGN) LOG LINES ON A SUCCESSFUL BOOT
+==============================================================================
+  dev_info "reserve 0x400000 from 0x... for PSP TMR"
+  dev_info "RAS: optional ras ta ucode is not available"
+  dev_info "RAP: optional rap ta ucode is not available"
+  dev_info "SECUREDISPLAY: optional securedisplay ta ucode is not available" (Raven1;
+           Picasso only when rev == 0xa1)
+  pr_info  "hwmgr_sw_init smu backed is smu10_smu"
+  pr_info  "smu firmware version too old, can not set dpm level" (Picasso with 4.x fw)
+  DRM_INFO "DM_PPLIB: values for F clock" / "DCEF clock" + per-level lines
+  On resume: "PSP is resuming...", "restore the fine grain parameters"
+  Must NEVER appear: "psp reg (...) wait timed out", "failed to load ucode",
+  "psp gfx command ... failed", "Failed to send Message", "Attempt to read SMC IF Version
+  Number Failed!", "smu firmware loading failed", "SECUREDISPLAY: query securedisplay TA
+  failed", "Fail to stop psp ring", "PSP create ring failed!", "PSP load tmr failed!".
+
+==============================================================================
+G. OPEN QUESTIONS / UNCERTAINTIES
+==============================================================================
+  1. Real PSP behaviour for C2PMSG_67 on ring create / after S3 (recommendation in A.10).
+  2. Whether real PSP echoes the cmd-id bits in C2PMSG_64 (the mask ignores them).
+  3. Exact real TMR placement of the copied images (A.7). Only VCN observes it.
+  4. Exact real DpmClocks_t contents and SMU version numbers (B.4/B.5). Values given are
+     plausible and satisfy every Linux check.
+  5. PWR_GFXOFF_STATUS values other than 2 during transitions (C.3).
+  6. HDCP TA command semantics beyond topology (only needed for content protection).
+  7. Resume path re-sending GetSmuVersion/GetDriverIfVersion (B.9): follows from
+     amdgpu_device_fw_loading being called on resume, but not traced line by line.
+  8. VCN packed parameter encoding for SetHardMinVcn/SetSoftMaxVcn (ack-only is fine).

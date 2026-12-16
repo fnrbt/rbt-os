@@ -1,0 +1,21 @@
+--- a/fakegpu/harness/check_all.sh
++++ b/fakegpu/harness/check_all.sh
+@@ -22,8 +22,8 @@
+ #                  /sys/class/backlight writes must reach the model PWM duty)
+ #   multi-quick    harness/multi combined boot (q35; Linux + OS) of every
+ #                  device: gpu nvme ahci xhci-kbd nic touchpad (quick tier)
+-#   os-kvm-smp1/smp4/mdai-smp4  full tier: OS boot under real KVM (-cpu host;
+-#                  local nested KVM and the mdai pool): console + ring-3 heartbeat
++#   os-kvm-smp1/smp4  full tier: OS boot under real KVM (-cpu host;
++#                  local nested KVM; the mdai pool item retired 12-16): console + ring-3 heartbeat
+ #   igt-kms-adls/adlp, gem, igt-gem-bat, gpupm   full tier: GPU-area regression
+ #                  boots (Linux; IGT kms lists on ADL-S/ADL-P, G3 GEM, G2 PM)
+ #   multi-*        full tier: pc variant, dual-pipe / 4K GPU sets, storage,
+@@ -382,7 +382,6 @@
+     # OS under real KVM (L owns the ring-3 #GP under -cpu host: registered known failure)
+     run_item os-kvm-smp1      w_os_kvm 1 local
+     run_item os-kvm-smp4      w_os_kvm 4 local
+-    run_item os-kvm-mdai-smp4 w_os_kvm 4 remote
+ fi
+ wait_all
+ T1=$(date +%s)

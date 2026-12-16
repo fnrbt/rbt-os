@@ -1,0 +1,355 @@
+(W)     mov (8)                   r63           r0.1<0>
+        mov (16)                  r3            r1:uw
+        mov (16|M16)              r64           r2:uw
+(W)     mov (8)                   r14           0x00000000
+(W)     shl (8)                   r5:d          r63<0>:d          0x00000006      {I@4}
+        shl (16)                  r84:d         r3:d              0x00000002      {I@4}
+        cmp (16)       (lt)f0.0   null          r3                0x00000020
+        shl (16|M16)              r8:d          r64:d             0x00000002      {I@5}
+        cmp (16|M16)   (lt)f0.0   null          r64               0x00000020
+(W)     mov (2)                   r14.10:ub     r0.11<0>:ub                       {I@6}
+(W)     sync.nop (1)                            null                              {Compacted,I@6}
+    ERROR: Destination horizontal stride must not be 0.
+        add (16)                  r82:d         r5<0>:d           r3:d            {Compacted}
+        add (16|M16)              r6:d          r5<0>:d           r64:d           {Compacted}
+        shl (16)                  r86:d         r82:d             0x00000002      {I@2}
+        shl (16|M16)              r10:d         r6:d              0x00000002      {I@2}
+(W)     sync.nop (1)                            null                              {Compacted,I@2}
+    ERROR: Destination horizontal stride must not be 0.
+        send.ugm (16)             r88     r86    null:0  0x00000000  0x64200500   {$0}  // wr:2+0, rd:2; load.ugm.d32.a32.bti[0]
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.ugm (16|M16)         r12     r10    null:0  0x00000000  0x64200500   {$1}  // wr:2+0, rd:2; load.ugm.d32.a32.bti[0]
+(W)     sync.nop (1)                            null                              {Compacted,$0.dst}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.nop (1)                            null                              {Compacted,I@7}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16)             null    r84    r88:2   0x00000080  0x04000504   {$2}  // wr:2+2, rd:0; store.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,$1.dst}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.nop (1)                            null                              {Compacted,I@7}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16|M16)         null    r8     r12:2   0x00000080  0x04000504   {$3}  // wr:2+2, rd:0; store.slm.d32.a32
+(W)     sync.allwr (1)                          null
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.allwr (1)                          null
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.nop (1)                            null                              {Compacted,$3.src}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.slm (1)              r13     r0     null:0  0x00000000  0x0210011F   {$4}  // wr:1+0, rd:1; fence.slm.threadgroup.none
+(W)     sync.nop (1)                            null                              {Compacted,$4.dst}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.nop (1)                            null                              {Compacted,I@5}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.gtwy (32)            null    r14    null:0  0x00000000  0x02000004   {$5}  // wr:1+0, rd:0; barrier_msg (32)
+(W)     sync.bar (32)                           null
+    ERROR: Destination horizontal stride must not be 0.
+(f0.0)  if (32)                               jip:L0              uip:L0
+        add (16)                  r89:d         r84:d             128:d           {Compacted,$2.src}
+        add (16|M16)              r15:d         r8:d              128:d           {Compacted,$3.src}
+        send.slm (16)             r93     r84    null:0  0x00000000  0x04200500   {$6}  // wr:2+0, rd:2; load.slm.d32.a32
+        send.slm (16|M16)         r19     r8     null:0  0x00000000  0x04200500   {$7}  // wr:2+0, rd:2; load.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,I@2}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16)             r91     r89    null:0  0x00000000  0x04200500   {$2}  // wr:2+0, rd:2; load.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16|M16)         r17     r15    null:0  0x00000000  0x04200500   {$8}  // wr:2+0, rd:2; load.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,$2.dst}
+    ERROR: Destination horizontal stride must not be 0.
+        add (16)                  r95:d         r93:d             r91:d           {Compacted,$6.dst}
+(W)     sync.nop (1)                            null                              {Compacted,$8.dst}
+    ERROR: Destination horizontal stride must not be 0.
+        add (16|M16)              r21:d         r19:d             r17:d           {Compacted,$7.dst}
+(W)     sync.nop (1)                            null                              {Compacted,I@2}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16)             null    r84    r95:2   0x00000080  0x04000504   {$2}  // wr:2+2, rd:0; store.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16|M16)         null    r8     r21:2   0x00000080  0x04000504   {$3}  // wr:2+2, rd:0; store.slm.d32.a32
+
+L0:
+        endif (32)                            L1
+
+L1:
+(W)     sync.allwr (1)                          null
+    ERROR: Destination horizontal stride must not be 0.
+(W)     mov (8)                   r23           0x00000000
+        cmp (16)       (lt)f0.0   null          r3                0x00000010
+        cmp (16|M16)   (lt)f0.0   null          r64               0x00000010
+(W)     sync.allwr (1)                          null
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.nop (1)                            null                              {Compacted,$4.src}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.nop (1)                            null                              {Compacted,$3.src}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.slm (1)              r22     r0     null:0  0x00000000  0x0210011F   {$9}  // wr:1+0, rd:1; fence.slm.threadgroup.none
+(W)     sync.nop (1)                            null                              {Compacted,$9.src}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     mov (2)                   r23.10:ub     r0.11<0>:ub                       {I@3}
+(W)     sync.nop (1)                            null                              {Compacted,$9.dst}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.gtwy (32)            null    r23    null:0  0x00000000  0x02000004   {$10}  // wr:1+0, rd:0; barrier_msg (32)
+(W)     sync.bar (32)                           null
+    ERROR: Destination horizontal stride must not be 0.
+(f0.0)  if (32)                               jip:L2              uip:L2
+        add (16)                  r96:d         r84:d             64:d            {Compacted,$2.src}
+        add (16|M16)              r24:d         r8:d              64:d            {Compacted,$3.src}
+        send.slm (16)             r100    r84    null:0  0x00000000  0x04200500   {$11}  // wr:2+0, rd:2; load.slm.d32.a32
+        send.slm (16|M16)         r28     r8     null:0  0x00000000  0x04200500   {$12}  // wr:2+0, rd:2; load.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,I@2}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16)             r98     r96    null:0  0x00000000  0x04200500   {$2}  // wr:2+0, rd:2; load.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16|M16)         r26     r24    null:0  0x00000000  0x04200500   {$13}  // wr:2+0, rd:2; load.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,$2.dst}
+    ERROR: Destination horizontal stride must not be 0.
+        add (16)                  r102:d        r100:d            r98:d           {Compacted,$11.dst}
+(W)     sync.nop (1)                            null                              {Compacted,$13.dst}
+    ERROR: Destination horizontal stride must not be 0.
+        add (16|M16)              r30:d         r28:d             r26:d           {Compacted,$12.dst}
+(W)     sync.nop (1)                            null                              {Compacted,I@2}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16)             null    r84    r102:2  0x00000080  0x04000504   {$2}  // wr:2+2, rd:0; store.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16|M16)         null    r8     r30:2   0x00000080  0x04000504   {$3}  // wr:2+2, rd:0; store.slm.d32.a32
+
+L2:
+        endif (32)                            L3
+
+L3:
+(W)     sync.allwr (1)                          null
+    ERROR: Destination horizontal stride must not be 0.
+(W)     mov (8)                   r32           0x00000000
+        cmp (16)       (lt)f0.0   null          r3                0x00000008
+        cmp (16|M16)   (lt)f0.0   null          r64               0x00000008
+(W)     sync.allwr (1)                          null
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.nop (1)                            null                              {Compacted,$3.src}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.slm (1)              r31     r0     null:0  0x00000000  0x0210011F   {$14}  // wr:1+0, rd:1; fence.slm.threadgroup.none
+(W)     sync.nop (1)                            null                              {Compacted,$14.src}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     mov (2)                   r32.10:ub     r0.11<0>:ub                       {I@3}
+(W)     sync.nop (1)                            null                              {Compacted,$14.dst}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.gtwy (32)            null    r32    null:0  0x00000000  0x02000004   {$15}  // wr:1+0, rd:0; barrier_msg (32)
+(W)     sync.bar (32)                           null
+    ERROR: Destination horizontal stride must not be 0.
+(f0.0)  if (32)                               jip:L4              uip:L4
+        add (16)                  r103:d        r84:d             32:d            {Compacted,$2.src}
+        add (16|M16)              r33:d         r8:d              32:d            {Compacted,$3.src}
+        send.slm (16)             r107    r84    null:0  0x00000000  0x04200500   {$0}  // wr:2+0, rd:2; load.slm.d32.a32
+        send.slm (16|M16)         r37     r8     null:0  0x00000000  0x04200500   {$1}  // wr:2+0, rd:2; load.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,I@2}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16)             r105    r103   null:0  0x00000000  0x04200500   {$2}  // wr:2+0, rd:2; load.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16|M16)         r35     r33    null:0  0x00000000  0x04200500   {$2}  // wr:2+0, rd:2; load.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,$2.dst}
+    ERROR: Destination horizontal stride must not be 0.
+        add (16)                  r109:d        r107:d            r105:d          {Compacted,$0.dst}
+(W)     sync.nop (1)                            null                              {Compacted,$2.dst}
+    ERROR: Destination horizontal stride must not be 0.
+        add (16|M16)              r39:d         r37:d             r35:d           {Compacted,$1.dst}
+(W)     sync.nop (1)                            null                              {Compacted,I@2}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16)             null    r84    r109:2  0x00000080  0x04000504   {$2}  // wr:2+2, rd:0; store.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16|M16)         null    r8     r39:2   0x00000080  0x04000504   {$3}  // wr:2+2, rd:0; store.slm.d32.a32
+
+L4:
+        endif (32)                            L5
+
+L5:
+(W)     sync.allwr (1)                          null
+    ERROR: Destination horizontal stride must not be 0.
+(W)     mov (8)                   r41           0x00000000
+        cmp (16)       (lt)f0.0   null          r3                0x00000004
+        cmp (16|M16)   (lt)f0.0   null          r64               0x00000004
+(W)     sync.allwr (1)                          null
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.slm (1)              r40     r0     null:0  0x00000000  0x0210011F   {$3}  // wr:1+0, rd:1; fence.slm.threadgroup.none
+(W)     sync.nop (1)                            null                              {Compacted,$3.src}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     mov (2)                   r41.10:ub     r0.11<0>:ub                       {I@3}
+(W)     sync.nop (1)                            null                              {Compacted,$3.dst}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.gtwy (32)            null    r41    null:0  0x00000000  0x02000004   {$4}  // wr:1+0, rd:0; barrier_msg (32)
+(W)     sync.bar (32)                           null
+    ERROR: Destination horizontal stride must not be 0.
+(f0.0)  if (32)                               jip:L6              uip:L6
+        add (16)                  r110:d        r84:d             16:d            {Compacted,$2.src}
+        add (16|M16)              r42:d         r8:d              16:d            {Compacted,$3.src}
+        send.slm (16)             r114    r84    null:0  0x00000000  0x04200500   {$5}  // wr:2+0, rd:2; load.slm.d32.a32
+        send.slm (16|M16)         r46     r8     null:0  0x00000000  0x04200500   {$6}  // wr:2+0, rd:2; load.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,I@2}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16)             r112    r110   null:0  0x00000000  0x04200500   {$2}  // wr:2+0, rd:2; load.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16|M16)         r44     r42    null:0  0x00000000  0x04200500   {$7}  // wr:2+0, rd:2; load.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,$2.dst}
+    ERROR: Destination horizontal stride must not be 0.
+        add (16)                  r116:d        r114:d            r112:d          {Compacted,$5.dst}
+(W)     sync.nop (1)                            null                              {Compacted,$7.dst}
+    ERROR: Destination horizontal stride must not be 0.
+        add (16|M16)              r48:d         r46:d             r44:d           {Compacted,$6.dst}
+(W)     sync.nop (1)                            null                              {Compacted,I@2}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16)             null    r84    r116:2  0x00000080  0x04000504   {$2}  // wr:2+2, rd:0; store.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16|M16)         null    r8     r48:2   0x00000080  0x04000504   {$3}  // wr:2+2, rd:0; store.slm.d32.a32
+
+L6:
+        endif (32)                            L7
+
+L7:
+(W)     sync.allwr (1)                          null
+    ERROR: Destination horizontal stride must not be 0.
+(W)     mov (8)                   r50           0x00000000
+        cmp (16)       (lt)f0.0   null          r3                0x00000002
+        cmp (16|M16)   (lt)f0.0   null          r64               0x00000002
+(W)     sync.allwr (1)                          null
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.nop (1)                            null                              {Compacted,$3.src}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.slm (1)              r49     r0     null:0  0x00000000  0x0210011F   {$8}  // wr:1+0, rd:1; fence.slm.threadgroup.none
+(W)     sync.nop (1)                            null                              {Compacted,$8.src}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     mov (2)                   r50.10:ub     r0.11<0>:ub                       {I@3}
+(W)     sync.nop (1)                            null                              {Compacted,$8.dst}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.gtwy (32)            null    r50    null:0  0x00000000  0x02000004   {$9}  // wr:1+0, rd:0; barrier_msg (32)
+(W)     sync.bar (32)                           null
+    ERROR: Destination horizontal stride must not be 0.
+(f0.0)  if (32)                               jip:L8              uip:L8
+(W)     sync.nop (1)                            null                              {Compacted,$2.src}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16)             r72     r84    null:0  0x00000000  0x04602500   {$10}  // wr:2+0, rd:6; load.slm.d32x3.a32
+(W)     sync.nop (1)                            null                              {Compacted,$3.src}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16|M16)         r66     r8     null:0  0x00000000  0x04602500   {$11}  // wr:2+0, rd:6; load.slm.d32x3.a32
+        add (16)                  r117:d        r72:d             r76:d           {Compacted,$10.dst}
+        add (16|M16)              r51:d         r66:d             r70:d           {Compacted,$11.dst}
+(W)     sync.nop (1)                            null                              {Compacted,I@2}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16)             null    r84    r117:2  0x00000080  0x04000504   {$2}  // wr:2+2, rd:0; store.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16|M16)         null    r8     r51:2   0x00000080  0x04000504   {$3}  // wr:2+2, rd:0; store.slm.d32.a32
+
+L8:
+        endif (32)                            L9
+
+L9:
+(W)     sync.allwr (1)                          null
+    ERROR: Destination horizontal stride must not be 0.
+(W)     mov (8)                   r53           0x00000000
+        cmp (16)       (eq)f0.0   null:d        r3:d              0:d
+        cmp (16|M16)   (eq)f0.0   null:d        r64:d             0:d
+(W)     sync.allwr (1)                          null
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.nop (1)                            null                              {Compacted,$3.src}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.slm (1)              r52     r0     null:0  0x00000000  0x0210011F   {$12}  // wr:1+0, rd:1; fence.slm.threadgroup.none
+(W)     sync.nop (1)                            null                              {Compacted,$12.src}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     mov (2)                   r53.10:ub     r0.11<0>:ub                       {I@3}
+(W)     sync.nop (1)                            null                              {Compacted,$12.dst}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.gtwy (32)            null    r53    null:0  0x00000000  0x02000004   {$13}  // wr:1+0, rd:0; barrier_msg (32)
+(W)     sync.bar (32)                           null
+    ERROR: Destination horizontal stride must not be 0.
+(f0.0)  if (32)                               jip:L10             uip:L10
+(W)     mov (8)                   r73:d         4:d
+(W)     sync.nop (1)                            null                              {Compacted,$2.src}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16)             r118    r84    null:0  0x00000000  0x04200500   {$14}  // wr:2+0, rd:2; load.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,$3.src}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16|M16)         r55     r8     null:0  0x00000000  0x04200500   {$15}  // wr:2+0, rd:2; load.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.slm (1)              r54     r73    null:0  0x00000000  0x02108500   {$0}  // wr:1+0, rd:1; load.slm.d32x1t.a32
+(W)     sync.nop (1)                            null                              {Compacted,$0.dst}
+    ERROR: Destination horizontal stride must not be 0.
+        add (16)                  r120:d        r118:d            r54<0>:d        {Compacted,$14.dst}
+        add (16|M16)              r57:d         r55:d             r54<0>:d        {Compacted,$15.dst}
+(W)     sync.nop (1)                            null                              {Compacted,I@2}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16)             null    r84    r120:2  0x00000080  0x04000504   {$2}  // wr:2+2, rd:0; store.slm.d32.a32
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.slm (16|M16)         null    r8     r57:2   0x00000080  0x04000504   {$3}  // wr:2+2, rd:0; store.slm.d32.a32
+
+L10:
+        endif (32)                            L11
+
+L11:
+(W)     sync.allwr (1)                          null
+    ERROR: Destination horizontal stride must not be 0.
+(W)     mov (8)                   r59           0x00000000
+        cmp (16)       (eq)f0.0   null:d        r3:d              0:d
+        cmp (16|M16)   (eq)f0.0   null:d        r64:d             0:d
+(W)     sync.allwr (1)                          null
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.nop (1)                            null                              {Compacted,$3.src}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.slm (1)              r58     r0     null:0  0x00000000  0x0210011F   {$1}  // wr:1+0, rd:1; fence.slm.threadgroup.none
+(W)     sync.nop (1)                            null                              {Compacted,$1.src}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     mov (2)                   r59.10:ub     r0.11<0>:ub                       {I@3}
+(W)     sync.nop (1)                            null                              {Compacted,$1.dst}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.gtwy (32)            null    r59    null:0  0x00000000  0x02000004   {$2}  // wr:1+0, rd:0; barrier_msg (32)
+(W)     sync.bar (32)                           null
+    ERROR: Destination horizontal stride must not be 0.
+(f0.0)  if (32)                               jip:L12             uip:L12
+(W)     mov (8)                   r74:d         0:d                               {$10.dst}
+(W)     shl (8)                   r61:d         r63<0>:d          0x00000002
+(W)     sync.nop (1)                            null                              {Compacted,I@2}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.slm (1)              r60     r74    null:0  0x00000000  0x02108500   {$10}  // wr:1+0, rd:1; load.slm.d32x1t.a32
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        mov (16)                  r75:d         r61<0>:d                          {$10.dst}
+        mov (16|M16)              r79:d         r61<0>:d
+        mov (16)                  r77           r60<0>
+        mov (16|M16)              r81           r60<0>
+(W)     sync.nop (1)                            null                              {Compacted,I@2}
+    ERROR: Destination horizontal stride must not be 0.
+        send.ugm (16)             null    r75    r77:2   0x01000080  0x64000504   {$10}  // wr:2+2, rd:0; store.ugm.d32.a32.bti[1]
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.ugm (16|M16)         null    r79    r81:2   0x01000080  0x64000504   {$3}  // wr:2+2, rd:0; store.ugm.d32.a32.bti[1]
+
+L12:
+        endif (32)                            L13
+
+L13:
+(W)     sync.allwr (1)                          null
+    ERROR: Destination horizontal stride must not be 0.
+(W)     mov (8)                   r127          r0
+(W)     send.slm (1)              r62     r0     null:0  0x00000000  0x0210011F   {$4}  // wr:1+0, rd:1; fence.slm.threadgroup.none
+(W)     sync.nop (1)                            null                              {Compacted,$4.dst}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.gtwy (32)            null    r127   null:0  0x00000000  0x02000000   {EOT,A@1}  // wr:1+0, rd:0; open (32)
+        nop (16)                                                                  {Compacted}

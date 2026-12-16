@@ -313,9 +313,12 @@ let sciBuildIsr () =
     let isr = pg + 64
     let code = [| 0x50; 0x51; 0x52;
                   0x48; 0xB9; 0; 0; 0; 0; 0; 0; 0; 0;          // mov rcx, ioapicBase   (+3, imm at +5)
-                  0xC7; 0x01; 0; 0; 0; 0;                      // mov dword [rcx], reg   (imm at +15)
-                  0xC7; 0x41; 0x10; 0; 0; 0; 0;                // mov dword [rcx+16], redir|mask (imm at +22)
-                  0x48; 0xB9; 0; 0; 0; 0; 0; 0; 0; 0;          // mov rcx, flag          (imm at +28)
+                  0x8B; 0x01; 0x50;                            // mov eax, [rcx]; push rax (save IOREGSEL)
+                  0xC7; 0x01; 0; 0; 0; 0;                      // mov dword [rcx], reg   (imm at +18)
+                  0xC7; 0x41; 0x10; 0; 0; 0; 0;                // mov dword [rcx+16], redir|mask (imm at +25)
+                  0x58; 0x89; 0x01;                            // pop rax; mov [rcx], eax (restore IOREGSEL:
+                                                               //  the ISR may land inside ioapicRead/Write)
+                  0x48; 0xB9; 0; 0; 0; 0; 0; 0; 0; 0;          // mov rcx, flag          (imm at +34)
                   0xC7; 0x01; 0x01; 0x00; 0x00; 0x00;          // mov dword [rcx], 1
                   0xFF; 0x41; 0x08;                            // inc dword [rcx+8] (ISR count)
                   0x8B; 0x49; 0x04;                            // mov ecx, [rcx+4]
@@ -325,7 +328,7 @@ let sciBuildIsr () =
                   0xBA; 0x01; 0x00; 0x00; 0x00;                // mov edx, READY
                   0xF0; 0x48; 0x0F; 0xB1; 0x11;                // lock cmpxchg [rcx], rdx
                   0x90;
-                  0x48; 0xB9; 0; 0; 0; 0; 0; 0; 0; 0;          // mov rcx, eoi           (imm at +70)
+                  0x48; 0xB9; 0; 0; 0; 0; 0; 0; 0; 0;          // mov rcx, eoi           (imm at +76)
                   0xC7; 0x01; 0x00; 0x00; 0x00; 0x00;          // mov dword [rcx], 0
                   0x5A; 0x59; 0x58; 0x48; 0xCF |]
     let mutable i = 0
@@ -333,10 +336,10 @@ let sciBuildIsr () =
         ptrWrite8 (isr + i) code.[i]
         i <- i + 1
     ptrWrite64 (isr + 5) ioapicBase
-    ptrWrite32 (isr + 15) (0x10 + sciIoIdx * 2)
-    ptrWrite32 (isr + 22) (sciRedir ||| 0x10000)
-    ptrWrite64 (isr + 28) pg
-    ptrWrite64 (isr + 70) (lapicBase + 0xB0)
+    ptrWrite32 (isr + 18) (0x10 + sciIoIdx * 2)
+    ptrWrite32 (isr + 25) (sciRedir ||| 0x10000)
+    ptrWrite64 (isr + 34) pg
+    ptrWrite64 (isr + 76) (lapicBase + 0xB0)
     idtSetEntry sciVector isr
 
 // SCI pin: the ISO's flags; "conforming" means level/active-low for the SCI
@@ -1099,23 +1102,26 @@ let acpiHandle (m: int) =
 // the same fields as Linux's /sys/bus/acpi/devices/*/{path,hid,status}
 let putIdOrDash (ok: bool) (h: AObj) =
     if ok then putBytes (idStr h) else putS "-"
-let adevLine (n: int) =
+// line-atomic: both evaluations (which may block on the EC driver) come first
+let adevPrint (n: int) (h: AObj) (hf: bool) (st: AObj) (sf: bool) (sok: bool) =
     putS "@ADEV "
     outPath n
     putS " "
-    let h = evalChild n segHID
-    let hf = childFound && aErr = 0
-    aErr <- 0
     putIdOrDash hf h
     putS " "
-    let st = evalChild n segSTA
-    let sf = childFound
-    let sok = aErr = 0
-    aErr <- 0
     if not sf then putS "-"
     elif not sok then putS "0"
     else (match st with OInt x -> putd (int x) | _ -> putS "0")
     nl ()
+let adevLine (n: int) =
+    let h = evalChild n segHID
+    let hf = childFound && aErr = 0
+    aErr <- 0
+    let st = evalChild n segSTA
+    let sf = childFound
+    let sok = aErr = 0
+    aErr <- 0
+    adevPrint n h hf st sf sok
 let logRoutes () =
     let mutable d = 0
     while d < 32 do
@@ -1156,6 +1162,13 @@ let disableLinks () =
         aErr <- 0
         k <- k + 1
         n <- findDevice (abOfString "PNP0C0F") k
+// after EC_UP: _STA of EC-backed devices (battery present bit) can change;
+// the last @ADEV line per path is the state (harness/multi/devices/acpi)
+let relistDevices () =
+    let mutable n = nsWalkNext 0 0
+    while n >= 0 do
+        if nsType.[n] = tyDevice || nsType.[n] = tyProc || nsType.[n] = tyThermal || nsType.[n] = tyPower then adevLine n
+        n <- nsWalkNext 0 n
 let logDevices () =
     disableLinks ()
     // route INTx of every PCI function first: Linux enables (_SRS) a link
@@ -1169,6 +1182,7 @@ let logDevices () =
             dumpDev n
             adevLine n
             count <- count + 1
+            yield_ ()           // native procs are cooperative: don't hold a CPU through the walk
         n <- nsWalkNext 0 n
     putS "[acpi] devices: "
     putd count
@@ -1192,23 +1206,34 @@ let tzPut (label: string) (v: int64) =
         putS "="
         tzMilli v
 // _AC0.._AC9: the packed name's last byte is the digit
-let tzActive (n: int) (i: int) =
-    let v = tzEvalSeg n (nsSegOf "_AC0" + (i <<< 24))
+// Each @-line is printed in one go AFTER every evaluation it needs: an
+// evaluation may block on another proc (EC_RW to the EC driver), and that
+// proc's output would land in the middle of a half-printed line.
+let tzVals : int64[] = Array.zeroCreate 14
+let tzActivePut (i: int) (v: int64) =
     if v > 0L then
         putS " active"
         putd i
         putS "="
         tzMilli v
 let logThermalZone (n: int) =
-    putS "@TZ "
-    outPath n
-    tzPut "temp" (tzEvalInt n "_TMP")
-    tzPut "critical" (tzEvalInt n "_CRT")
-    tzPut "hot" (tzEvalInt n "_HOT")
-    tzPut "passive" (tzEvalInt n "_PSV")
+    tzVals.[0] <- tzEvalInt n "_TMP"
+    tzVals.[1] <- tzEvalInt n "_CRT"
+    tzVals.[2] <- tzEvalInt n "_HOT"
+    tzVals.[3] <- tzEvalInt n "_PSV"
     let mutable i = 0
     while i < 10 do
-        tzActive n i
+        tzVals.[4 + i] <- tzEvalSeg n (nsSegOf "_AC0" + (i <<< 24))
+        i <- i + 1
+    putS "@TZ "
+    outPath n
+    tzPut "temp" tzVals.[0]
+    tzPut "critical" tzVals.[1]
+    tzPut "hot" tzVals.[2]
+    tzPut "passive" tzVals.[3]
+    i <- 0
+    while i < 10 do
+        tzActivePut i tzVals.[4 + i]
         i <- i + 1
     nl ()
 let logThermal () =
@@ -1233,9 +1258,10 @@ let putUnit (k: string) (v: int64) =
     // ACPI "unknown" = 0xFFFFFFFF; Linux omits those
     if v >= 0L && v < 0xFFFFFFFFL then putKv k (v * 1000L)
 let logAc (n: int) =
+    let v = tzEvalInt n "_PSR"
     putS "@AC "
     outPath n
-    putKv "online" (tzEvalInt n "_PSR")
+    putKv "online" v
     nl ()
 // drivers/acpi/battery.c acpi_battery_get_property(STATUS)
 let putBatStatus (st: int64) (rem: int64) (full: int64) =
@@ -1267,23 +1293,164 @@ let batInfoOf (v: AObj) (ok: bool) (off: int) (st: AObj) =
         match v with
         | OPkg a -> logBatInfo a off st
         | _ -> ()
-let logBattery (n: int) =
+let batPresent (sta: int64) : bool = ((sta >>> 4) &&& 1L) <> 0L
+let logBatLine (n: int) (sta: int64) (bix: AObj) (bixOk: bool) (bif: AObj) (bifOk: bool) (st: AObj) =
     putS "@BAT "
     outPath n
-    let sta = staOfDev n
     putKv "present" ((sta >>> 4) &&& 1L)
-    if ((sta >>> 4) &&& 1L) <> 0L then
-        let bix = evalChild n (nsSegOf "_BIX")
-        let bixOk = childFound && aErr = 0
-        aErr <- 0
-        let bif = if bixOk then ONone else evalChild n (nsSegOf "_BIF")
-        let bifOk = (not bixOk) && childFound && aErr = 0
-        aErr <- 0
-        let st = evalChild n (nsSegOf "_BST")
-        aErr <- 0
+    if batPresent sta then
         batInfoOf bix bixOk 1 st
         batInfoOf bif bifOk 0 st
     nl ()
+let logBattery (n: int) =
+    let sta = staOfDev n
+    let bix = if batPresent sta then evalChild n (nsSegOf "_BIX") else ONone
+    let bixOk = batPresent sta && childFound && aErr = 0
+    aErr <- 0
+    let bif = if batPresent sta && not bixOk then evalChild n (nsSegOf "_BIF") else ONone
+    let bifOk = batPresent sta && (not bixOk) && childFound && aErr = 0
+    aErr <- 0
+    let st = if batPresent sta then evalChild n (nsSegOf "_BST") else ONone
+    aErr <- 0
+    logBatLine n sta bix bixOk bif bifOk st
+// ---- processor power objects (_CST, _PSS, _PPC) -------------------------------------
+// "@CST <path> C<i> <latency> <desc>" per C-state acpi_idle would register
+// (drivers/acpi/acpi_processor.c acpi_processor_evaluate_cst + processor_idle.c
+// verify): type 1..3; Register() in FFixedHW = MWAIT (needs CPUID.1:ECX.MONITOR
+// bit 3) else HLT for C1, else skipped; SystemIO = "ACPI IOPORT 0x<addr>"; C2
+// needs latency <= 100 us; C3 <= 1000 us and FADT PM2_CNT (approximation of
+// Linux's bus-master checks). C<i>: i counts the accepted _CST entries.
+// "@PSS <path> n=<count> freq=<MHz,...> ppc=<_PPC>" (no Linux reference in
+// QEMU: acpi-cpufreq needs EST; ACPICA difftest case "cpu" covers parsing).
+let cstName : int[] = Array.zeroCreate 8
+let cstLat : int[] = Array.zeroCreate 8
+let cstKind : int[] = Array.zeroCreate 8      // 1 HLT, 2 MWAIT, 3 IOPORT
+let cstAddr : int64[] = Array.zeroCreate 8
+let mutable cstN = 0
+let cpuHasMwait () : bool = ((cpuCpuid 1 >>> 3) &&& 1) <> 0
+let gasSpace (b: ABuf) : int = if b.BLen >= 15 && abGet b 0 = 0x82 then abGet b 3 else -1
+let gasAddr (b: ABuf) : int64 =
+    let mutable v = 0L
+    let mutable i = 7
+    while i >= 0 do
+        v <- (v <<< 8) ||| int64 (abGet b (7 + i))
+        i <- i - 1
+    v
+let cstFadtPm2 () : bool = acpiFadt <> 0 && ptrRead8 (acpiFadt + 91) > 0
+// one _CST entry (accepted index i, already counted): -> cst* arrays if valid
+let cstAdd (i: int) (kind: int) (addr: int64) (ctype: int) (lat: int) =
+    let ok =
+        if ctype = 1 then true
+        elif ctype = 2 then lat <= 100
+        else lat <= 1000 && cstFadtPm2 ()
+    if ok && cstN < 8 then
+        cstName.[cstN] <- i
+        cstLat.[cstN] <- lat
+        cstKind.[cstN] <- kind
+        cstAddr.[cstN] <- addr
+        cstN <- cstN + 1
+// kind for a Register() and C-type: 0 = Linux skips the entry
+let cstKindOf (b: ABuf) (ctype: int) : int =
+    let sp = gasSpace b
+    if sp = 0x7F then (if cpuHasMwait () then 2 elif ctype = 1 then 1 else 0)
+    elif sp = 1 then 3
+    else 0
+let cstEntryBuf (r: AObj) (ctype: int) (lat: int) (accepted: int) : int =
+    match r with
+    | OBuf b ->
+        let kind = cstKindOf b ctype
+        if kind = 0 then accepted
+        else
+            cstAdd (accepted + 1) kind (gasAddr b) ctype lat
+            accepted + 1
+    | _ -> accepted
+let cstEntryPkg (a: AObj[]) (accepted: int) : int =
+    let ctype = int (pkgInt a 1)
+    let lat = int (pkgInt a 2)
+    if a.Length < 4 || ctype < 1 || ctype > 3 then accepted
+    else cstEntryBuf a.[0] ctype lat accepted
+let cstEntry (e: AObj) (accepted: int) : int =
+    // returns the new accepted count
+    match e with
+    | OPkg a -> cstEntryPkg a accepted
+    | _ -> accepted
+let cstWalk (a: AObj[]) =
+    let count = int (pkgInt a 0)
+    let mutable acc = 0
+    let mutable i = 1
+    while i <= count && i < a.Length do
+        acc <- cstEntry a.[i] acc
+        i <- i + 1
+let cstCollect (v: AObj) =
+    cstN <- 0
+    match v with
+    | OPkg a -> cstWalk a
+    | _ -> ()
+let cstDesc (k: int) =
+    if cstKind.[k] = 1 then putS "ACPI HLT"
+    elif cstKind.[k] = 2 then
+        putS "ACPI FFH MWAIT 0x"
+        outHex cstAddr.[k]
+    else
+        putS "ACPI IOPORT 0x"
+        outHex cstAddr.[k]
+let cstPrint (n: int) =
+    let mutable k = 0
+    while k < cstN do
+        putS "@CST "
+        outPath n
+        putS " C"
+        putd cstName.[k]
+        putS " "
+        putd cstLat.[k]
+        putS " "
+        cstDesc k
+        nl ()
+        k <- k + 1
+let pssFreq (e: AObj) =
+    match e with
+    | OPkg x -> putd (int (pkgInt x 0))
+    | _ -> putS "?"
+let pssFreqs (a: AObj[]) =
+    let mutable i = 0
+    while i < a.Length do
+        if i > 0 then putS ","
+        pssFreq a.[i]
+        i <- i + 1
+let pssLine (n: int) (a: AObj[]) (ppc: int64) =
+    putS "@PSS "
+    outPath n
+    putS " n="
+    putd a.Length
+    putS " freq="
+    pssFreqs a
+    putS " ppc="
+    putd (int ppc)
+    nl ()
+let pssPrint (n: int) (pss: AObj) (ppc: int64) =
+    match pss with
+    | OPkg a -> pssLine n a ppc
+    | _ -> ()
+let logCpu (n: int) =
+    let cst = evalChild n (nsSegOf "_CST")
+    let cstOk = childFound && aErr = 0
+    aErr <- 0
+    let pss = evalChild n (nsSegOf "_PSS")
+    let pssOk = childFound && aErr = 0
+    aErr <- 0
+    let ppc = tzEvalInt n "_PPC"
+    if cstOk then cstCollect cst else cstN <- 0
+    cstPrint n
+    if pssOk then pssPrint n pss (if ppc < 0L then 0L else ppc)
+let isCpu (n: int) : bool =
+    nsType.[n] = tyProc || (nsType.[n] = tyDevice && idMatches (evalChild n segHID) (abOfString "ACPI0007"))
+let logCpus () =
+    let mutable n = nsWalkNext 0 0
+    while n >= 0 do
+        if isCpu n then logCpu n
+        aErr <- 0
+        n <- nsWalkNext 0 n
+
 let logPower () =
     let mutable k = 0
     let mutable n = findDevice (abOfString "ACPI0003") 0
@@ -1334,7 +1501,9 @@ let acpiMain () =
     nl ()
     // handlers present in the OS: memory, I/O, PCI config; EC once bound
     regMask <- if acpiEcBound <> 0 then 0x0F else 0x07
+    yield_ ()
     acpiBringUp ()
+    yield_ ()
     // APIC mode, as Linux's acpi_bus_init_irq does (selects the GSI _PRTs)
     let pic = resolveStrPath (abOfString "\\_PIC") 0
     if pic >= 0 then
@@ -1354,6 +1523,7 @@ let acpiMain () =
     logGpes ()
     logThermal ()
     logPower ()
+    logCpus ()
     acpiHeapLine ()
     acpiSvcUp <- 1
     putS "[acpi] service ready"
@@ -1362,12 +1532,17 @@ let acpiMain () =
     // the SCI wakes us; a slow poll (~100 ms) covers lost or unrouted SCIs
     let tmo = if sciIoIdx >= 0 then 300000000 else 60000000
     while acpiReqRing <> 0 do
+        // sync returns at once when an event is already ready (a request
+        // queued, the SCI flag set): yield every round so a request flood or
+        // an SCI that keeps firing cannot starve other procs on one CPU
+        yield_ ()
         let m = if sciUseFlag <> 0 then sync (Choose (Recv rb, WaitFlag sciPage)) tmo else sync (Recv rb) tmo
         if acpiGcTripped () then acpiWithdraw ()
         else
             if m > 0x10000 then acpiHandle m
             if powerLogPending <> 0 then
                 powerLogPending <- 0
+                relistDevices ()
                 logPower ()
             sciPoll ()
             if acpiGcTripped () then acpiWithdraw ()

@@ -1,17 +1,8 @@
-Track I unsubmitted overlay (repo-relative paths).
-
-fakenic/Core/Igc.fs  (diff vs shared tree at baseline 9e90d4d7: Igc.fs.diff)
-  State: first step of the offloads work. Adds offload accounting to the I226
-  model's Summary() line: tso=<superframes>/<segments> txcsum=N rxcsum=N
-  rxhash=N rxq=q0,q1,q2,q3 (inserted before lint=, which stays last).
-  NOT built, NOT tested (the private publish was killed at wind-down).
-  Purpose: let the Linux verdict (and the OS gates) prove the TSO / checksum /
-  RSS paths actually ran, not just that traffic passed.
-  Check before use: any harness regex that parses the summary line (multi nic
-  hook, os_soak.sh, igc_verdict.py, os_smp.sh) - they match "PASS resets=",
-  "lint=[1-9]" and "tail -1", which the extra fields don't break.
-
-scripts/ (in handoff/I/scripts, scratch-only helpers, not for the repo as-is):
-  os_smp.sh    - boot an OS EFI on the I226 model at -smp N without multi.sh
-                 (multi.sh pins -smp 1); peer sha check; FAULT/IRQMAX knobs.
-  build_list.sh - build an OS EFI from a files.txt list with overlay sources.
+Track I unsubmitted set: the -smp 4 claim for the igc driver (intended set I3.3, harness only).
+Files (repo-relative): fakenic/multi/nic/os_smp.sh (new), fakenic/multi/nic/os_gate.sh (adds --smp4).
+os_gate.sh here = the I3 version (uses the build service EFI B_PIN_EFI / `b path efi` when files.txt+kernel.fs build igc) + the --smp4 flag.
+State: shell syntax checked. Earlier dev runs of the same os_smp.sh logic (scratch copy handoff/I/scripts/os_smp.sh) PASSed q35 and pc -smp 4 with the selftest on (I + N2 set 5 + LS + I3).
+The `w selftest` was queued behind the selftest cap at wind-down, killed, and never ran. NOT selftested.
+Submit: tools/wave/w selftest I3 <this overlay> --next --after L --test "bash fakenic/multi/nic/os_gate.sh --smp4" --desc "$(cat DESC.txt)"
+then `w submit` with the same args. --next queues it after I3.2/1216-104748-2594096. Its base is baseline + chain (I, I3), so os_gate.sh's only own change is --smp4.
+Note: if RB6's igc layer port lands first, the selftest line text and 'msix vectors=5 rxq=4' must still be printed by the driver.

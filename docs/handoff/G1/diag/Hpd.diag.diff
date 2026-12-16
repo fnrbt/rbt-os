@@ -1,0 +1,27 @@
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackG1/Hpd.fs.orig	2026-12-16 03:38:54.419536939 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackG1/tree3/fakegpu/Core/Hpd.fs	2026-12-16 04:12:23.669149915 -0800
+@@ -55,8 +55,16 @@
+     g.Put(reg, (v &&& ~~~STATUS_MASK) ||| (old &&& STATUS_MASK &&& ~~~v))
+ 
+ /// Drive the live-status bit from the sink's connection.
++let private lowSince = System.Collections.Generic.Dictionary<string, int64>()
+ let setLive (g: Gpu) (pin: Pin) (live: bool) =
+     let v = g.U32 pin.Isr
++    let wasLive = v &&& pin.Bit <> 0u
++    if wasLive <> live && g.Opts.HwLint then g.Log($"[vfio-fakegpu] DIAG live {pin.Name} -> {live} t={g.CurNs / 1000L} us")
++    if wasLive && not live then lowSince.[pin.Name] <- g.CurNs
++    if live && not wasLive then
++        match lowSince.TryGetValue pin.Name with
++        | true, t0 when g.CurNs - t0 >= 2_000_000L -> g.Log($"[vfio-fakegpu] DIAG hpd {pin.Name} live low {(g.CurNs - t0) / 1000L} us")
++        | _ -> ()
+     g.Put(pin.Isr, if live then v ||| pin.Bit else v &&& ~~~pin.Bit)
+ 
+ let syncLive (g: Gpu) =
+@@ -120,6 +128,7 @@
+     match extPin g with
+     | Some pin when k.Connected ->
+         let viaIom = g.ExtTc > 0 && g.Opts.TcMode <> "legacy"
++        if not viaIom && g.U32 pin.Isr &&& pin.Bit = 0u then g.Log($"[vfio-fakegpu] DIAG irq_hpd {pin.Name} during a dip")
+         if not viaIom then setLive g pin false
+         later g 1_000_000L (fun () ->
+             if k.Connected then

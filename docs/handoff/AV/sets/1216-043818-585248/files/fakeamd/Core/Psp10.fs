@@ -1,0 +1,203 @@
+/// PSP 10.0 (MP0) high-level emulation: the secure OS is already running when
+/// the driver starts (loaded by the SBIOS), so Linux talks to it through the
+/// C2PMSG mailbox (ring create/destroy) and the GPCOM ring of 64-byte frames
+/// pointing at 1 KiB command buffers.  Firmware images handed over with
+/// LOAD_IP_FW are copied into the TMR (as the real PSP does) and recorded, so
+/// the engines that need firmware (RLC, CP, SDMA, VCN, DMCU) can tell whether
+/// theirs was loaded.  Sources: amdgpu/psp_v10_0.c, amdgpu_psp.c, psp_gfx_if.h.
+namespace FakeAmd
+
+open System
+open System.Collections.Generic
+open FakeAmd.RavenRegs
+
+/// psp_gfx_if.h enum psp_gfx_fw_type (subset used on Raven).
+module PspFw =
+    let CP_ME = 1
+    let CP_PFP = 2
+    let CP_CE = 3
+    let CP_MEC = 4
+    let CP_MEC_ME1 = 5
+    let CP_MEC_ME2 = 6
+    let RLC_G = 8
+    let SDMA0 = 9
+    let DMCU_ERAM = 11
+    let DMCU_ISR = 12
+    let VCN = 13
+    let RLC_RESTORE_LIST_GPM_MEM = 20
+    let RLC_RESTORE_LIST_SRM_MEM = 21
+    let RLC_RESTORE_LIST_SRM_CNTL = 22
+    let name t =
+        match t with
+        | 1 -> "CP_ME" | 2 -> "CP_PFP" | 3 -> "CP_CE" | 4 -> "CP_MEC" | 5 -> "CP_MEC_ME1" | 6 -> "CP_MEC_ME2"
+        | 8 -> "RLC_G" | 9 -> "SDMA0" | 11 -> "DMCU_ERAM" | 12 -> "DMCU_ISR" | 13 -> "VCN"
+        | 20 -> "RLC_RESTORE_LIST_GPM_MEM" | 21 -> "RLC_RESTORE_LIST_SRM_MEM" | 22 -> "RLC_RESTORE_LIST_SRM_CNTL"
+        | t -> $"""type{t}"""
+
+type LoadedFw = { Type: int; Size: int; TmrMc: uint64; Version: uint32 }
+
+type Psp10(ctx: Ctx, gmc: Gmc9) =
+    inherit IpBlock(ctx, MP0)
+    let r = ctx.Regs
+    // PSP reaches memory through the MMHUB system context (FB aperture + GART).
+    let view = VmView(gmc.Mm, gmc.Mem, 0)
+    let loaded = Dictionary<int, LoadedFw>()
+    let sessions = Dictionary<uint32, string>()
+    let mutable nextSession = 1u
+    let mutable ringBase = 0UL
+    let mutable ringSize = 0u
+    let mutable ringActive = false
+    let mutable rptr = 0u                 // dwords
+    let mutable tmrMc = 0UL
+    let mutable tmrSize = 0UL
+    let mutable tmrNext = 0UL
+    let mutable commands = 0
+    let mutable failures = 0
+    let cmdBuf = Array.zeroCreate<byte> 1024
+    let fwSlots = Dictionary<int, FwSlot>()
+    let frame = Array.zeroCreate<byte> 64
+    let rd32 (b: byte[]) o = BitConverter.ToUInt32(b, o)
+    let wr32 (b: byte[]) o (v: uint32) = BitConverter.TryWriteBytes(Span(b, o, 4), v) |> ignore
+    let mc lo hi = uint64 lo ||| (uint64 hi <<< 32)
+
+    /// Copy `len` bytes at MC `src` into the TMR; return the TMR MC address used.
+    let copyToTmr (src: uint64) (len: int) =
+        let dst = tmrMc + tmrNext
+        if tmrSize = 0UL || tmrNext + uint64 len > tmrSize then 0UL
+        else
+            let buf = Array.zeroCreate<byte> len
+            view.ReadBytes(src, buf, 0, len) |> ignore
+            view.WriteBytes(dst, buf, 0, len) |> ignore
+            tmrNext <- (tmrNext + uint64 len + 0xFFFUL) &&& ~~~0xFFFUL
+            dst
+
+    let taName (len: uint32) = $"""TA({len} bytes)"""
+
+    /// Execute one GPCOM command (cmd_buf already read into cmdBuf).
+    let execute () =
+        let id = rd32 cmdBuf 8
+        let u = 28                       // command union
+        let mutable status = 0u
+        let mutable fwLo = 0u
+        let mutable fwHi = 0u
+        let mutable session = 0u
+        match id with
+        | 5u -> // SETUP_TMR
+            tmrMc <- mc (rd32 cmdBuf u) (rd32 cmdBuf (u + 4))
+            tmrSize <- uint64 (rd32 cmdBuf (u + 8))
+            tmrNext <- 0UL
+            ctx.Log($"""PSP: SETUP_TMR mc 0x{tmrMc:x} size 0x{tmrSize:x}""")
+        | 7u -> // DESTROY_TMR
+            tmrMc <- 0UL; tmrSize <- 0UL; tmrNext <- 0UL
+        | 6u -> // LOAD_IP_FW
+            let src = mc (rd32 cmdBuf u) (rd32 cmdBuf (u + 4))
+            let size = int (rd32 cmdBuf (u + 8))
+            let t = int (rd32 cmdBuf (u + 12))
+            let at = copyToTmr src size
+            if at = 0UL then
+                ctx.Warn($"""PSP: LOAD_IP_FW {PspFw.name t}: no room in TMR""")
+                status <- 0xFFFF0005u
+            else
+                let first = view.Read32 src
+                loaded.[t] <- { Type = t; Size = size; TmrMc = at; Version = first }
+                match fwSlots.TryGetValue t with
+                | true, slot -> slot.Load()
+                | _ -> ()
+                fwLo <- uint32 at; fwHi <- uint32 (at >>> 32)
+                ctx.Log($"""PSP: LOAD_IP_FW {PspFw.name t} {size} bytes -> TMR 0x{at:x}""")
+        | 4u | 1u -> // LOAD_ASD / LOAD_TA
+            let len = rd32 cmdBuf (u + 8)
+            session <- nextSession
+            nextSession <- nextSession + 1u
+            sessions.[session] <- (if id = 4u then "ASD" else taName len)
+            ctx.Log($"""PSP: {if id = 4u then "LOAD_ASD" else "LOAD_TA"} {len} bytes -> session {session}""")
+        | 2u -> // UNLOAD_TA
+            sessions.Remove(rd32 cmdBuf u) |> ignore
+        | 3u -> // INVOKE_CMD: TA command in the TA's shared buffer (registered at LOAD_TA)
+            let sid = rd32 cmdBuf u
+            let taCmd = rd32 cmdBuf (u + 4)
+            session <- sid
+            ctx.Log($"""PSP: INVOKE_CMD session {sid} ta_cmd {taCmd}""")
+        | x ->
+            ctx.Lint("psp_cmd", x.ToString("x"), $"""PSP: unhandled GFX_CMD 0x{x:x} (acknowledged with status 0)""")
+        // psp_gfx_resp at +864
+        wr32 cmdBuf 864 status
+        wr32 cmdBuf 868 session
+        wr32 cmdBuf 872 fwLo
+        wr32 cmdBuf 876 fwHi
+        if status <> 0u then failures <- failures + 1
+        commands <- commands + 1
+
+    // TA shared buffers: LOAD_TA gives cmd_buf_phy_addr (u+16/u+20) and len;
+    // remember them so INVOKE can answer in the TA's protocol.
+    let taShared = Dictionary<uint32, uint64>()
+
+    let processRing (wptr: uint32) =
+        if ringActive then
+            let sizeDw = ringSize / 4u
+            let mutable guard = 0
+            while rptr <> wptr % sizeDw && guard < 64 do
+                guard <- guard + 1
+                view.ReadBytes(ringBase + uint64 rptr * 4UL, frame, 0, 64) |> ignore
+                let cmdMc = mc (rd32 frame 0) (rd32 frame 4)
+                let fenceMc = mc (rd32 frame 12) (rd32 frame 16)
+                let fenceVal = rd32 frame 20
+                view.ReadBytes(cmdMc, cmdBuf, 0, 1024) |> ignore
+                let id = rd32 cmdBuf 8
+                execute ()
+                // TA protocol responses written into the TA's shared buffer
+                if id = 1u then
+                    let sid = rd32 cmdBuf 868
+                    taShared.[sid] <- mc (rd32 cmdBuf (28 + 16)) (rd32 cmdBuf (28 + 20))
+                elif id = 3u then
+                    let sid = rd32 cmdBuf 28
+                    match taShared.TryGetValue sid with
+                    | true, shm when shm <> 0UL ->
+                        let taCmd = rd32 cmdBuf 32
+                        let name = match sessions.TryGetValue sid with | true, n -> n | _ -> "?"
+                        // SECUREDISPLAY QUERY_TA: status 0, query_cmd_ret 0xAB.
+                        // DTM topology (2/3/4): dtm_status (+8) = 0.  Others: status 0.
+                        if taCmd = 1u && view.Read32 shm = 1u && view.Read32(shm + 4UL) = 1u && view.Read32(shm + 8UL) = 0u then
+                            view.Write32(shm + 4UL, 0u)
+                            view.Write32(shm + 32UL, 0xABu)
+                        else
+                            view.Write32(shm + 8UL, 0u)
+                        ignore name
+                    | _ -> ()
+                view.WriteBytes(cmdMc + 864UL, cmdBuf, 864, 96) |> ignore   // response first
+                view.Write32(fenceMc, fenceVal)                       // then the fence
+                rptr <- (rptr + 16u) % sizeDw
+
+    member _.Loaded(t: int) = loaded.ContainsKey t
+    /// An engine's firmware slot, filled when LOAD_IP_FW delivers that type.
+    member _.Bind(t: int, slot: FwSlot) = fwSlots.[t] <- slot
+    member _.Firmware(t: int) = match loaded.TryGetValue t with | true, f -> Some f | _ -> None
+    member _.Commands = commands
+    member _.Failures = failures
+
+    override _.Reset() =
+        loaded.Clear(); sessions.Clear(); taShared.Clear()
+        ringActive <- false; rptr <- 0u; tmrMc <- 0UL; tmrSize <- 0UL; tmrNext <- 0UL
+        for a in [ Mp.MP0_SMN_C2PMSG_69; Mp.MP0_SMN_C2PMSG_70; Mp.MP0_SMN_C2PMSG_71; Mp.MP0_SMN_C2PMSG_81 ] do
+            r.Plain(a, 0u)
+        // sOS sign of life (non-zero when the secure OS runs)
+        r.[Mp.MP0_SMN_C2PMSG_81] <- 0x00000001u
+        r.Plain(Mp.MP0_SMN_C2PMSG_64, 0x80000000u)          // ready, no command pending
+        r.OnWrite(Mp.MP0_SMN_C2PMSG_64, fun a v ->
+            let cmd = (v >>> 16) &&& 0xFFu
+            match cmd with
+            | 2u -> // INIT_GPCOM_RING (KM ring)
+                ringBase <- mc r.[Mp.MP0_SMN_C2PMSG_69] r.[Mp.MP0_SMN_C2PMSG_70]
+                ringSize <- r.[Mp.MP0_SMN_C2PMSG_71]
+                rptr <- r.[Mp.MP0_SMN_C2PMSG_67] % (max 1u (ringSize / 4u))
+                ringActive <- ringSize >= 64u
+                ctx.Log($"""PSP: GPCOM ring at mc 0x{ringBase:x} size 0x{ringSize:x}""")
+                r.[a] <- 0x80000000u ||| (cmd <<< 16)
+            | 3u -> // DESTROY_RINGS
+                ringActive <- false
+                r.[a] <- 0x80000000u ||| (cmd <<< 16)
+            | _ ->
+                ctx.Lint("psp_mailbox", v.ToString("x"), $"""PSP: unknown C2PMSG_64 command 0x{v:x}""")
+                r.[a] <- 0x80000000u ||| (cmd <<< 16))
+        r.Plain(Mp.MP0_SMN_C2PMSG_67, 0u)
+        r.OnWrite(Mp.MP0_SMN_C2PMSG_67, fun a v -> r.[a] <- v; processRing v)

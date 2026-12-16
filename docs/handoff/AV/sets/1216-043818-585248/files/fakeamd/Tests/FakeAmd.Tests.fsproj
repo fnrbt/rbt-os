@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Model self-test (no VM): drives the device through its BARs with an
+       in-memory host and a manual clock, the way amdgpu does at init.
+       Run: dotnet run -c Release (exit 0 = all checks pass). -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Core/FakeAmd.Core.fsproj" />
+  </ItemGroup>
+</Project>

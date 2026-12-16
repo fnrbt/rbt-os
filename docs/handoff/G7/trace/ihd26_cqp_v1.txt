@@ -1,0 +1,302 @@
+iHD 26.1.2 / ffmpeg 8.0.1 h264_vaapi, ADL-S model, vcs0, 320x240 (20x15 MB), CQP qp=26, CABAC, High.
+v1: from a run where all 9 CQP cases PASS (strict decode, PSNR, headers, i915 strict verdict).
+Content: tail of the previous frame's status/completion sequence (lines up to ~60), then one full
+IDR frame (slice type=2, 300 intra MBs, 5189 B), then one P frame (type=0, ref L0[0] fsid=0).
+Line format: "<n>: <bb|ring> <CMD> dwIdx:value ..." (only nonzero DWs; DW0 always shown).
+"  -> reg X = V" / "-> mem" lines show what the model returned to an SRM/LRM/MI_ATOMIC.
+"media:" lines are the model's own encode summary for that VDENC_WALKER_STATE.
+
+BO ROLES (DW pairs are lo/hi of a 48-bit GPU VA; VA values are per-run):
+  MFX_PIPE_MODE_SELECT  DW1=0x000222d2: AVC, encode, VDEnc mode, post-deblock out enabled.
+  MFX_SURFACE_STATE     id0 = recon/ref (Tile-Y, pitch 384, height 256, UV Y-offset 256)
+                        id4 = source (NV12, height 240)   id5 = 4x downscaled (VDEnc HME)
+  MFX_PIPE_BUF_ADDR     DW1/2 pre-deblock out = DW4/5 post-deblock out (recon, same BO)
+                        DW7/8 original source; DW19/20 ref frame store 0 (P frames)
+                        other nonzero pairs = row-store / intra / deblock scratch
+  MFX_IND_OBJ_BASE      DW21/22 PAK-BSE output bitstream base; DW24/25 upper bound
+  MFX_BSP_BUF_BASE      BSD/MPC + MPR row-store scratch
+  VDENC_PIPE_BUF_ADDR   DW1/2 4x-DS ref; DW10/11 ORIGINAL SOURCE (the one the encoder reads);
+                        DW16, DW18 row-store scratch; DW22/23 FwdRef0 (full-res recon of L0[0]);
+                        DW34/35 VDEnc stats streamout
+  MFX_AVC_IMG_STATE     DW2=0x000e0013 frame size in MBs (w-1, h-1); DW4 0x159c CABAC+8x8
+  MFX_AVC_SLICE_STATE   DW3 slice QP; DW6 0x000b3000 (cabac_zero_word, emulation, IsLastSlice)
+  MFX_PAK_INSERT_OBJECT x3: WA zero-byte, SPS+PPS (HeaderLengthExclude), slice header
+                        (SliceHeaderIndicator, emulation, 3-byte start code). Payload is the raw
+                        NAL bytes in byte order; DW1 bits[13:8] DataBitsInLastDW.
+  then VDENC_WEIGHTSOFFSETS (3dw), VDENC_WALKER_STATE (kicks the encode), VD_PIPELINE_FLUSH.
+
+STATUS / COMPLETION (after MI_FLUSH_DW). Reg offsets are ENGINE-RELATIVE (CS MMIO remap,
+SRM/LRM DW0 bit 19): vcs0 = 0x1C0000 + off.
+  SRM 0x8A0 MFC_BITSTREAM_BYTECOUNT_FRAME -> status+0x97c   (iHD reads this as coded size)
+  SRM 0x8A4 MFC_BITSTREAM_SE_BITCOUNT_FRAME
+  SRM 0x8BC MFC_QP_STATUS_COUNT  (sum of MB QPs)
+  SRM 0x954 MFC_NUM_SLICES
+  SRM 0x8B4 / 0x8B8 IMAGE_STATUS_MASK / IMAGE_STATUS_CTRL (0 = no panic/overflow)
+  MI_STORE_DATA_IMM 0xFF at status+8 (dwStoredDataMfx)
+  Completion counter: LRM GPR0 <- status+0; LRI GPR4=1 (0x620/0x624); MI_MATH ADD; SRM GPR0 ->
+  ...; MI_ATOMIC ADD on status+0. GPRs at engine+0x600..0x67F MUST be writable from a
+  non-privileged batch (the model used to drop them -> iHD "Failed to map output buffers: 24").
+
+TILING ANSWERS:
+  recon / ref / 4x-DS: Tile-Y in iHD (TileWalk Y, pitch multiple of 128, height aligned to 32).
+  source: iHD allocated it Tile-Y here (VA surface from hwupload). The model's VDBox reads
+  whatever MFX/VDENC_SRC_SURFACE_STATE says (linear, Tile-X, Tile-Y), so linear NV12 source is
+  accepted by the model. Whether real Gen12 VDEnc accepts a linear source is NOT verified
+  (iHD never sends one in these runs); Tile-Y source is the safe choice. Keep recon/ref Tile-Y.
+------------------------------------------------------------------------------------------
+1: bb VD_PIPELINE_FLUSH            0:77800000 1:0002001a
+2: bb MI_FLUSH_DW                                             0:13000082
+3: bb MI_FLUSH_DW                                             0:13000002
+4: bb MI_STORE_REGISTER_MEM                                   0:12080002 1:000008a0 2:ff5f097c 3:000000ff
+5:   -> reg 0x1c08a0 = 0x000014d3
+6: bb MI_STORE_REGISTER_MEM                                   0:12080002 1:000008a4 2:ff5f0980 3:000000ff
+7:   -> reg 0x1c08a4 = 0x0000a530
+8: bb MI_STORE_REGISTER_MEM                                   0:12080002 1:000008bc 2:ff5f09e8 3:000000ff
+9:   -> reg 0x1c08bc = 0x00001e78
+10: bb MI_STORE_REGISTER_MEM                                   0:12080002 1:00000954 2:ff5f0998 3:000000ff
+11:   -> reg 0x1c0954 = 0x00000001
+12: bb MI_STORE_REGISTER_MEM                                   0:12080002 1:000008b4 2:ff5f0988 3:000000ff
+13:   -> reg 0x1c08b4 = 0x00000000
+14: bb MI_STORE_REGISTER_MEM                                   0:12080002 1:000008b8 2:ff5f098c 3:000000ff
+15:   -> reg 0x1c08b8 = 0x00000000
+16: bb MI_FLUSH_DW                                             0:13000002
+17: bb MI_STORE_DATA_IMM                                       0:10000002 1:ff5f0788 2:000000ff 3:000000ff
+18: bb MI_FLUSH_DW                                             0:13000082
+19: bb MI_LOAD_REGISTER_MEM                                    0:14880002 1:00000600 2:ff5f0000 3:000000ff
+20:   -> reg 0x1c0600 = 0x00000002
+21: bb MI_LOAD_REGISTER_IMM                                    0:11080001 1:00000604
+22: bb MI_LOAD_REGISTER_IMM                                    0:11080001 1:00000620 2:ffffffff
+23: bb MI_LOAD_REGISTER_IMM                                    0:11080001 1:00000624
+24: bb MI_FLUSH_DW                                             0:13000082
+25: bb MI_MATH                                                 0:0d000003 1:08008000 2:08008404 3:10108404 4:18000032
+26: bb MI_LOAD_REGISTER_IMM                                    0:11080001 1:00000620 2:00000001
+27: bb MI_LOAD_REGISTER_IMM                                    0:11080001 1:00000624
+28: bb MI_MATH                                                 0:0d000003 1:08008000 2:08008404 3:10208404 4:18000031
+29: bb MI_STORE_REGISTER_MEM                                   0:12080002 1:00000600 2:ff560040 3:000000ff
+30:   -> reg 0x1c0600 = 0x00000000
+31: bb MI_FLUSH_DW                                             0:13000082
+32: bb MI_FLUSH_DW                                             0:13000002
+33: bb MI_STORE_DATA_IMM                                       0:10000002 1:ff560084 2:000000ff 3:00000001
+34: bb MI_LOAD_REGISTER_MEM                                    0:14880002 1:00000600 2:ff560084 3:000000ff
+35:   -> reg 0x1c0600 = 0x00000001
+36: bb MI_FLUSH_DW                                             0:13000002
+37: bb MI_ATOMIC                                               0:17800701 1:ff5f0000 2:000000ff
+38:   -> mem 0xffff5f0000 = 0x00000003 gpr0=0x1
+39: bb MI_FLUSH_DW                                             0:13000002
+40: bb MI_LOAD_REGISTER_MEM                                    0:14880002 1:00000600 2:ff560040 3:000000ff
+41:   -> reg 0x1c0600 = 0x00000000
+42: bb MI_ATOMIC                                               0:17800701 1:ff5f0000 2:000000ff
+43:   -> mem 0xffff5f0000 = 0x00000003 gpr0=0x0
+44: bb MI_FLUSH_DW                                             0:13000002
+45: bb MI_BATCH_BUFFER_END                                     0:05000000
+46: ring MI_ARB_ON_OFF                                           0:04000000
+47: ring MI_FLUSH_DW                                             0:13000002
+48: ring MI_FLUSH_DW                                             0:13004002 1:fed47004 3:00000006
+49: ring MI_0x02                                                 0:01000000
+50: ring MI_ARB_ON_OFF                                           0:04000001
+51: ring MI_ARB_CHECK                                            0:02800000
+52: ring MI_SEMAPHORE_WAIT                                       0:0e40c003 2:fede60c8
+53: bb MI_LOAD_REGISTER_MEM                                    0:14c80002 1:00000600 2:fede208c
+54:   -> reg 0x1c0600 = 0x00000000
+55: bb MI_LOAD_REGISTER_REG                                    0:150c0001 1:00000600 2:000003a8
+56: bb MI_LOAD_REGISTER_REG                                    0:150c0001 1:00000600 2:000003a8
+57: bb MI_LOAD_REGISTER_MEM                                    0:14c80002 1:00000600 2:fede21d4
+58:   -> reg 0x1c0600 = 0x00000000
+59: bb MI_LOAD_REGISTER_IMM                                    0:11020001 1:00004218 2:00000001
+60: bb MI_SEMAPHORE_WAIT                                       0:0e01c003 2:00004218
+61: bb MI_BATCH_BUFFER_END                                     0:05000000
+62: ring MI_ARB_CHECK                                            0:02800101
+63: ring MI_FLUSH_DW                                             0:13244082 1:000000d0
+64: ring MI_LOAD_REGISTER_IMM                                    0:11020001 1:00004218 2:00000001
+65: ring MI_SEMAPHORE_WAIT                                       0:0e01c003 2:00004218
+66: ring MI_ARB_CHECK                                            0:02800100
+67: ring MI_FLUSH_DW                                             0:13000002
+68: ring MI_FLUSH_DW                                             0:13004002 1:fede6104 3:00000004
+69: ring MI_0x02                                                 0:01000000
+70: ring MI_ARB_ON_OFF                                           0:04000001
+71: ring MI_ARB_CHECK                                            0:02800000
+72: ring MI_SEMAPHORE_WAIT                                       0:0e40c003 2:fede60c8
+73: bb MI_LOAD_REGISTER_MEM                                    0:14c80002 1:00000600 2:fed4408c
+74:   -> reg 0x1c0600 = 0x00000000
+75: bb MI_LOAD_REGISTER_REG                                    0:150c0001 1:00000600 2:000003a8
+76: bb MI_LOAD_REGISTER_REG                                    0:150c0001 1:00000600 2:000003a8
+77: bb MI_LOAD_REGISTER_MEM                                    0:14c80002 1:00000600 2:fed441d4
+78:   -> reg 0x1c0600 = 0x00000000
+79: bb MI_BATCH_BUFFER_END                                     0:05000000
+80: ring MI_ARB_CHECK                                            0:02800101
+81: ring MI_FLUSH_DW                                             0:13244082 1:000000d0
+82: ring MI_ARB_CHECK                                            0:02800100
+83: ring MI_STORE_DATA_IMM                                       0:10400002 1:fed47000 3:00000001
+84: ring MI_ARB_CHECK                                            0:02800000
+85: ring MI_ARB_ON_OFF                                           0:04000001
+86: ring MI_BATCH_BUFFER_START                                   0:18800101 1:fffe0000 2:000000ff
+87: bb MI_0x1d                                                 0:0e800000 1:03000200
+88: bb MI_LOAD_REGISTER_IMM                                    0:11000001 1:00004210 2:ffff0000
+89: bb MI_LOAD_REGISTER_IMM                                    0:11000001 1:00004214 2:000000ff
+90: bb MI_LOAD_REGISTER_IMM                                    0:11000001 1:00004290 2:ffff0000
+91: bb MI_LOAD_REGISTER_IMM                                    0:11000001 1:00004294 2:000000ff
+92: bb MI_FLUSH_DW                                             0:13000082
+93: bb MI_STORE_DATA_IMM                                       0:10000002 1:ff5f0008 2:000000ff 3:00000001
+94: bb MFX_WAIT                     0:68000100
+95: bb MFX_PIPE_MODE_SELECT                    0:70000003 1:000222d2
+96: bb MFX_WAIT                     0:68000100
+97: bb MFX_SURFACE_STATE            0:70010004 2:03fc13f0 3:48000bfb 4:00000100 5:00000100
+98: bb MFX_SURFACE_STATE            0:70010004 1:00000004 2:03bc13f0 3:48000bfb 4:00000100 5:00000100
+99: bb MFX_SURFACE_STATE            0:70010004 1:00000005 2:00fc04f0 3:480003fb 4:00000040 5:00000040
+100: bb MFX_PIPE_BUF_ADDR_STATE      0:70020042 1:ff670000 2:000000ff 3:00000006 4:ff670000 5:000000ff 6:00000006 7:ff6a0000 8:000000ff 9:00000006 10:ff1e0000 11:000000ff 12:00000006 13:00008000 15:00001000 16:0000c000 18:00001000 51:0000000a 52:ff1e0000 53:000000ff 54:00000006 62:ff050000 63:000000ff 64:00000004 65:ff460000 66:000000ff 67:0000000c
+101: bb MFX_IND_OBJ_BASE_ADDR_STATE  0:70030018 21:ff0c0000 22:000000ff 23:0000000a 24:ff109000 25:000000ff
+102: bb MFX_BSP_BUF_BASE_ADDR_STATE  0:70040008 3:00001000 4:00004000 6:00001000
+103: bb VDENC_PIPE_MODE_SELECT       0:70800004 1:012200a2 2:002b030a 3:07000303
+104: bb VDENC_SRC_SURFACE_STATE      0:70810004 2:03bc13f8 3:20700bfb 4:00000100 5:00000100
+105: bb VDENC_REF_SURFACE_STATE      0:70820004 2:03fc13f0 3:20000bfb 4:00000100 5:00000100
+106: bb VDENC_DS_REF_SURFACE_STATE   0:70830008 2:00fc04f0 3:200003fb 4:00000040 5:00000040 7:00000003
+107: bb VDENC_PIPE_BUF_ADDR_STATE    0:70840045 10:ff6a0000 11:000000ff 12:00000006 16:00014000 18:00001000 34:ff1f0000 35:000000ff 36:00000006 61:000000c0
+108: bb VDENC_CONST_QPT_STATE        0:7086003b 1:01010101 2:02010101 3:03020202 4:04040303 5:07060505 6:0a090807 7:110f0d0c 8:1a171513 9:2a25211e 10:423b352f 11:0000534a
+109: bb MI_BATCH_BUFFER_START                                   0:18c00101 1:ff0b0000 2:000000ff
+110: bb MFX_AVC_IMG_STATE                       0:71000013 1:0000012c 2:000e0013 3:00002000 4:0000159c 5:0800008f 6:0fff0a8c 10:ffffc000 11:80000000 17:00000100
+111: bb VDENC_IMG_STATE              0:70850021 1:000000c0 3:00140000 4:708a0000 5:0001000e 6:0000000e 9:2e01000c 14:0000001a 20:00040c24 22:ffff0000 27:02002000 33:0f000a33
+112: bb MI_BATCH_BUFFER_END                                     0:05000000
+113: bb MFX_QM_STATE                 0:70070010 2:10101010 3:10101010 4:10101010 5:10101010 6:10101010 7:10101010 8:10101010 9:10101010 10:10101010 11:10101010 12:10101010 13:10101010
+114: bb MFX_QM_STATE                 0:70070010 1:00000001 2:10101010 3:10101010 4:10101010 5:10101010 6:10101010 7:10101010 8:10101010 9:10101010 10:10101010 11:10101010 12:10101010 13:10101010
+115: bb MFX_QM_STATE                 0:70070010 1:00000002 2:10101010 3:10101010 4:10101010 5:10101010 6:10101010 7:10101010 8:10101010 9:10101010 10:10101010 11:10101010 12:10101010 13:10101010 14:10101010 15:10101010 16:10101010 17:10101010
+116: bb MFX_QM_STATE                 0:70070010 1:00000003 2:10101010 3:10101010 4:10101010 5:10101010 6:10101010 7:10101010 8:10101010 9:10101010 10:10101010 11:10101010 12:10101010 13:10101010 14:10101010 15:10101010 16:10101010 17:10101010
+117: bb VDENC_WEIGHTSOFFSETS_STATE   0:70080020 2:10001000 3:10001000 4:10001000 5:10001000 6:10001000 7:10001000 8:10001000 9:10001000 10:10001000 11:10001000 12:10001000 13:10001000 14:10001000 15:10001000 16:10001000 17:10001000 18:10001000 19:10001000 20:10001000 21:10001000 22:10001000 23:10001000 24:10001000 25:10001000
+118: bb VDENC_WEIGHTSOFFSETS_STATE   0:70080020 1:00000001 2:10001000 3:10001000 4:10001000 5:10001000 6:10001000 7:10001000 8:10001000 9:10001000 10:10001000 11:10001000 12:10001000 13:10001000 14:10001000 15:10001000 16:10001000 17:10001000 18:10001000 19:10001000 20:10001000 21:10001000 22:10001000 23:10001000 24:10001000 25:10001000
+119: bb VDENC_WEIGHTSOFFSETS_STATE   0:70080020 1:00000002 2:10001000 3:10001000 4:10001000 5:10001000 6:10001000 7:10001000 8:10001000 9:10001000 10:10001000 11:10001000 12:10001000 13:10001000 14:10001000 15:10001000 16:10001000 17:10001000 18:10001000 19:10001000 20:10001000 21:10001000 22:10001000 23:10001000 24:10001000 25:10001000 26:10001000 27:10001000 28:10001000 29:10001000 30:10001000 31:10001000 32:10001000 33:10001000
+120: bb VDENC_WEIGHTSOFFSETS_STATE   0:70080020 1:00000003 2:10001000 3:10001000 4:10001000 5:10001000 6:10001000 7:10001000 8:10001000 9:10001000 10:10001000 11:10001000 12:10001000 13:10001000 14:10001000 15:10001000 16:10001000 17:10001000 18:10001000 19:10001000 20:10001000 21:10001000 22:10001000 23:10001000 24:10001000 25:10001000 26:10001000 27:10001000 28:10001000 29:10001000 30:10001000 31:10001000 32:10001000 33:10001000
+121: bb MFX_AVC_SLICE_STATE          0:71030009 1:00000002 3:001a0000 5:000f0000 6:000b3000 9:2d000000
+122: bb MFX_PAK_INSERT_OBJECT        0:7048000a 1:00008850 2:01000000 3:0d0c6467 4:a0402bac 5:40b480fd 6:00030000 7:0f000040 8:0a01c223 9:00000080 10:38ee6801 11:000000b0
+123: bb MFX_PAK_INSERT_OBJECT        0:7048001c 1:000090e0 2:01000000 3:59660506 4:11288b94 5:96af45ec 6:1fd41975 7:4c4da9ea 8:36637661 9:31312e32 10:3030312e 11:56202f20 12:49504141 13:322e3120 14:20302e33 15:6e49202f 16:206c6574 17:20444869 18:76697264 19:66207265 20:4920726f 21:6c65746e 22:20295228 23:206e6547 24:70617247 25:73636968 26:32202d20 27:2e312e36 28:29282032 29:00008000
+124: bb MFX_PAK_INSERT_OBJECT        0:70480001 1:00000800
+125: bb MFX_PAK_INSERT_OBJECT        0:70480002 1:0000588c 2:65010000 3:004f8088
+126: bb VDENC_WEIGHTSOFFSETS_STATE   0:70880001 1:00010001 2:00000001
+127: bb VDENC_WALKER_STATE           0:70870019 2:0000000f 5:0000013f 14:3f400000 16:003f3f3f
+128: media: slice 0 type=2 qp=26 mbs 0..299 cabac=True dbk=0 intra=300 inter=0 skip=0 bytes=5189 cursor=5344 last=True
+129: bb VD_PIPELINE_FLUSH            0:77800000 1:0002001a
+130: bb MI_FLUSH_DW                                             0:13000082
+131: bb MI_FLUSH_DW                                             0:13000002
+132: bb MI_STORE_REGISTER_MEM                                   0:12080002 1:000008a0 2:ff5f01fc 3:000000ff
+133:   -> reg 0x1c08a0 = 0x000014e0
+134: bb MI_STORE_REGISTER_MEM                                   0:12080002 1:000008a4 2:ff5f0200 3:000000ff
+135:   -> reg 0x1c08a4 = 0x0000a228
+136: bb MI_STORE_REGISTER_MEM                                   0:12080002 1:000008bc 2:ff5f0268 3:000000ff
+137:   -> reg 0x1c08bc = 0x00001e78
+138: bb MI_STORE_REGISTER_MEM                                   0:12080002 1:00000954 2:ff5f0218 3:000000ff
+139:   -> reg 0x1c0954 = 0x00000001
+140: bb MI_STORE_REGISTER_MEM                                   0:12080002 1:000008b4 2:ff5f0208 3:000000ff
+141:   -> reg 0x1c08b4 = 0x00000000
+142: bb MI_STORE_REGISTER_MEM                                   0:12080002 1:000008b8 2:ff5f020c 3:000000ff
+143:   -> reg 0x1c08b8 = 0x00000000
+144: bb MI_FLUSH_DW                                             0:13000002
+145: bb MI_STORE_DATA_IMM                                       0:10000002 1:ff5f0008 2:000000ff 3:000000ff
+146: bb MI_FLUSH_DW                                             0:13000082
+147: bb MI_LOAD_REGISTER_MEM                                    0:14880002 1:00000600 2:ff5f0000 3:000000ff
+148:   -> reg 0x1c0600 = 0x00000000
+149: bb MI_LOAD_REGISTER_IMM                                    0:11080001 1:00000604
+150: bb MI_LOAD_REGISTER_IMM                                    0:11080001 1:00000620 2:ffffffff
+151: bb MI_LOAD_REGISTER_IMM                                    0:11080001 1:00000624
+152: bb MI_FLUSH_DW                                             0:13000082
+153: bb MI_MATH                                                 0:0d000003 1:08008000 2:08008404 3:10108404 4:18000032
+154: bb MI_LOAD_REGISTER_IMM                                    0:11080001 1:00000620 2:00000001
+155: bb MI_LOAD_REGISTER_IMM                                    0:11080001 1:00000624
+156: bb MI_MATH                                                 0:0d000003 1:08008000 2:08008404 3:10208404 4:18000031
+157: bb MI_STORE_REGISTER_MEM                                   0:12080002 1:00000600 2:ff560040 3:000000ff
+158:   -> reg 0x1c0600 = 0x00000000
+159: bb MI_FLUSH_DW                                             0:13000082
+160: bb MI_FLUSH_DW                                             0:13000002
+161: bb MI_STORE_DATA_IMM                                       0:10000002 1:ff560084 2:000000ff 3:00000001
+162: bb MI_LOAD_REGISTER_MEM                                    0:14880002 1:00000600 2:ff560084 3:000000ff
+163:   -> reg 0x1c0600 = 0x00000001
+164: bb MI_FLUSH_DW                                             0:13000002
+165: bb MI_ATOMIC                                               0:17800701 1:ff5f0000 2:000000ff
+166:   -> mem 0xffff5f0000 = 0x00000001 gpr0=0x1
+167: bb MI_FLUSH_DW                                             0:13000002
+168: bb MI_LOAD_REGISTER_MEM                                    0:14880002 1:00000600 2:ff560040 3:000000ff
+169:   -> reg 0x1c0600 = 0x00000000
+170: bb MI_ATOMIC                                               0:17800701 1:ff5f0000 2:000000ff
+171:   -> mem 0xffff5f0000 = 0x00000001 gpr0=0x0
+172: bb MI_FLUSH_DW                                             0:13000002
+173: bb MI_BATCH_BUFFER_END                                     0:05000000
+174: ring MI_ARB_ON_OFF                                           0:04000000
+175: ring MI_FLUSH_DW                                             0:13000002
+176: ring MI_FLUSH_DW                                             0:13004002 1:fed47004 3:00000002
+177: ring MI_0x02                                                 0:01000000
+178: ring MI_ARB_ON_OFF                                           0:04000001
+179: ring MI_ARB_CHECK                                            0:02800000
+180: ring MI_SEMAPHORE_WAIT                                       0:0e40c003 2:fede60c8
+181: bb MI_LOAD_REGISTER_MEM                                    0:14c80002 1:00000600 2:fede208c
+182:   -> reg 0x1c0600 = 0x00000000
+183: bb MI_LOAD_REGISTER_REG                                    0:150c0001 1:00000600 2:000003a8
+184: bb MI_LOAD_REGISTER_REG                                    0:150c0001 1:00000600 2:000003a8
+185: bb MI_LOAD_REGISTER_MEM                                    0:14c80002 1:00000600 2:fede21d4
+186:   -> reg 0x1c0600 = 0x00000000
+187: bb MI_LOAD_REGISTER_IMM                                    0:11020001 1:00004218 2:00000001
+188: bb MI_SEMAPHORE_WAIT                                       0:0e01c003 2:00004218
+189: bb MI_BATCH_BUFFER_END                                     0:05000000
+190: ring MI_ARB_CHECK                                            0:02800101
+191: ring MI_FLUSH_DW                                             0:13244082 1:000000d0
+192: ring MI_LOAD_REGISTER_IMM                                    0:11020001 1:00004218 2:00000001
+193: ring MI_SEMAPHORE_WAIT                                       0:0e01c003 2:00004218
+194: ring MI_ARB_CHECK                                            0:02800100
+195: ring MI_FLUSH_DW                                             0:13000002
+196: ring MI_FLUSH_DW                                             0:13004002 1:fede6104 3:00000005
+197: ring MI_0x02                                                 0:01000000
+198: ring MI_ARB_ON_OFF                                           0:04000001
+199: ring MI_ARB_CHECK                                            0:02800000
+200: ring MI_SEMAPHORE_WAIT                                       0:0e40c003 2:fede60c8
+201: bb MI_LOAD_REGISTER_MEM                                    0:14c80002 1:00000600 2:fed4408c
+202:   -> reg 0x1c0600 = 0x00000153
+203: bb MI_LOAD_REGISTER_REG                                    0:150c0001 1:00000600 2:000003a8
+204: bb MI_LOAD_REGISTER_REG                                    0:150c0001 1:00000600 2:000003a8
+205: bb MI_LOAD_REGISTER_MEM                                    0:14c80002 1:00000600 2:fed441d4
+206:   -> reg 0x1c0600 = 0x00000000
+207: bb MI_BATCH_BUFFER_END                                     0:05000000
+208: ring MI_ARB_CHECK                                            0:02800101
+209: ring MI_FLUSH_DW                                             0:13244082 1:000000d0
+210: ring MI_ARB_CHECK                                            0:02800100
+211: ring MI_STORE_DATA_IMM                                       0:10400002 1:fed47000 3:00000003
+212: ring MI_ARB_CHECK                                            0:02800000
+213: ring MI_ARB_ON_OFF                                           0:04000001
+214: ring MI_BATCH_BUFFER_START                                   0:18800101 1:fffd0000 2:000000ff
+215: bb MI_0x1d                                                 0:0e800000 1:03000200
+216: bb MI_LOAD_REGISTER_IMM                                    0:11000001 1:00004210 2:ffff0000
+217: bb MI_LOAD_REGISTER_IMM                                    0:11000001 1:00004214 2:000000ff
+218: bb MI_LOAD_REGISTER_IMM                                    0:11000001 1:00004290 2:ffff0000
+219: bb MI_LOAD_REGISTER_IMM                                    0:11000001 1:00004294 2:000000ff
+220: bb MI_FLUSH_DW                                             0:13000082 3:00000001
+221: bb MI_STORE_DATA_IMM                                       0:10000002 1:ff5f03c8 2:000000ff 3:00000001
+222: bb MFX_WAIT                     0:68000100
+223: bb MFX_PIPE_MODE_SELECT                    0:70000003 1:000222d2
+224: bb MFX_WAIT                     0:68000100
+225: bb MFX_SURFACE_STATE            0:70010004 2:03fc13f0 3:48000bfb 4:00000100 5:00000100
+226: bb MFX_SURFACE_STATE            0:70010004 1:00000004 2:03bc13f0 3:48000bfb 4:00000100 5:00000100
+227: bb MFX_SURFACE_STATE            0:70010004 1:00000005 2:00fc04f0 3:480003fb 4:00000040 5:00000040
+228: bb MFX_PIPE_BUF_ADDR_STATE      0:70020042 1:fefd0000 2:000000ff 3:00000006 4:fefd0000 5:000000ff 6:00000006 7:ff110000 8:000000ff 9:00000006 10:ff1e0000 11:000000ff 12:00000006 13:00008000 15:00001000 16:0000c000 18:00001000 19:ff670000 20:000000ff 51:0000000a 52:ff1e0000 53:000000ff 54:00000006 62:fef70000 63:000000ff 64:00000004 65:ff460000 66:000000ff 67:0000000c
+229: bb MFX_IND_OBJ_BASE_ADDR_STATE  0:70030018 21:fef80000 22:000000ff 23:0000000a 24:fefc9000 25:000000ff
+230: bb MFX_BSP_BUF_BASE_ADDR_STATE  0:70040008 3:00001000 4:00004000 6:00001000
+231: bb VDENC_PIPE_MODE_SELECT       0:70800004 1:012200a2 2:002b030a 3:07000303
+232: bb VDENC_SRC_SURFACE_STATE      0:70810004 2:03bc13f8 3:20700bfb 4:00000100 5:00000100
+233: bb VDENC_REF_SURFACE_STATE      0:70820004 2:03fc13f0 3:20000bfb 4:00000100 5:00000100
+234: bb VDENC_DS_REF_SURFACE_STATE   0:70830008 2:00fc04f0 3:200003fb 4:00000040 5:00000040 7:00000003
+235: bb VDENC_PIPE_BUF_ADDR_STATE    0:70840045 1:ff050000 2:000000ff 3:0000000a 10:ff110000 11:000000ff 12:00000006 16:00014000 18:00001000 22:ff670000 23:000000ff 24:0000000a 34:ff1f0000 35:000000ff 36:00000006 61:000000c0
+236: bb VDENC_CONST_QPT_STATE        0:7086003b 1:01010101 2:02010101 3:03020202 4:04040303 5:07060505 6:0a090807 7:110f0d0c 8:1a171513 9:2a25211e 10:423b352f 11:0000534a 14:000c0006 15:00210015 16:004b0033 17:00960069 18:011100cc 19:01cb0165 20:02d30246 21:04380378 22:06030510 23:08460714 24:0b100999 26:00020002 27:00040003 28:00050004 29:00090007 30:000e000b 31:00140012 32:001d0018 33:00250020 34:0034002a 35:003f0039 36:0051004e 37:0063005b 38:007f006f 40:05050403 41:0e0b0907 42:211c1712 43:3b332c27 44:1a5c5141 45:2622211e 46:0000302c 47:04030202 48:09070504 49:14120e0b 50:25201d18 51:0f39342a 52:18161413 53:00001f1b 54:09060504 55:16120d0b 56:332c231b 57:5b4f453d 58:2a8e7f66 59:3c37322f 60:00004c45
+237: bb MI_BATCH_BUFFER_START                                   0:18c00101 1:ff0a0000 2:000000ff
+238: bb MFX_AVC_IMG_STATE                       0:71000013 1:0000012c 2:000e0013 3:00002000 4:0000159c 5:0800008f 6:0fff0a8c 10:ffffc000 11:80000000 17:00000100
+239: bb VDENC_IMG_STATE              0:70850021 1:000000c0 2:00200000 3:00140000 4:70ae3000 5:2003000e 6:0000000e 8:00000060 9:381d1c06 10:07050208 11:00040006 12:09060600 13:180e0d0a 14:0000001a 20:00040c24 22:ffff0000 27:02002000 28:05010000 29:1a1a0a0a 31:03200000 32:09600640 33:0f000a33 34:06400000
+240: bb MI_BATCH_BUFFER_END                                     0:05000000
+241: bb MFX_QM_STATE                 0:70070010 2:10101010 3:10101010 4:10101010 5:10101010 6:10101010 7:10101010 8:10101010 9:10101010 10:10101010 11:10101010 12:10101010 13:10101010
+242: bb MFX_QM_STATE                 0:70070010 1:00000001 2:10101010 3:10101010 4:10101010 5:10101010 6:10101010 7:10101010 8:10101010 9:10101010 10:10101010 11:10101010 12:10101010 13:10101010
+243: bb MFX_QM_STATE                 0:70070010 1:00000002 2:10101010 3:10101010 4:10101010 5:10101010 6:10101010 7:10101010 8:10101010 9:10101010 10:10101010 11:10101010 12:10101010 13:10101010 14:10101010 15:10101010 16:10101010 17:10101010
+244: bb MFX_QM_STATE                 0:70070010 1:00000003 2:10101010 3:10101010 4:10101010 5:10101010 6:10101010 7:10101010 8:10101010 9:10101010 10:10101010 11:10101010 12:10101010 13:10101010 14:10101010 15:10101010 16:10101010 17:10101010
+245: bb VDENC_WEIGHTSOFFSETS_STATE   0:70080020 2:10001000 3:10001000 4:10001000 5:10001000 6:10001000 7:10001000 8:10001000 9:10001000 10:10001000 11:10001000 12:10001000 13:10001000 14:10001000 15:10001000 16:10001000 17:10001000 18:10001000 19:10001000 20:10001000 21:10001000 22:10001000 23:10001000 24:10001000 25:10001000
+246: bb VDENC_WEIGHTSOFFSETS_STATE   0:70080020 1:00000001 2:10001000 3:10001000 4:10001000 5:10001000 6:10001000 7:10001000 8:10001000 9:10001000 10:10001000 11:10001000 12:10001000 13:10001000 14:10001000 15:10001000 16:10001000 17:10001000 18:10001000 19:10001000 20:10001000 21:10001000 22:10001000 23:10001000 24:10001000 25:10001000
+247: bb VDENC_WEIGHTSOFFSETS_STATE   0:70080020 1:00000002 2:10001000 3:10001000 4:10001000 5:10001000 6:10001000 7:10001000 8:10001000 9:10001000 10:10001000 11:10001000 12:10001000 13:10001000 14:10001000 15:10001000 16:10001000 17:10001000 18:10001000 19:10001000 20:10001000 21:10001000 22:10001000 23:10001000 24:10001000 25:10001000 26:10001000 27:10001000 28:10001000 29:10001000 30:10001000 31:10001000 32:10001000 33:10001000
+248: bb VDENC_WEIGHTSOFFSETS_STATE   0:70080020 1:00000003 2:10001000 3:10001000 4:10001000 5:10001000 6:10001000 7:10001000 8:10001000 9:10001000 10:10001000 11:10001000 12:10001000 13:10001000 14:10001000 15:10001000 16:10001000 17:10001000 18:10001000 19:10001000 20:10001000 21:10001000 22:10001000 23:10001000 24:10001000 25:10001000 26:10001000 27:10001000 28:10001000 29:10001000 30:10001000 31:10001000 32:10001000 33:10001000
+249: bb MFX_AVC_REF_IDX_STATE        0:71040008 2:80808000 3:80808080 4:80808080 5:80808080 6:80808080 7:80808080 8:80808080 9:80808080
+250: bb MFX_AVC_SLICE_STATE          0:71030009 2:00010000 3:001a0000 5:000f0000 6:000b3000 9:8d000000
+251: bb MFX_PAK_INSERT_OBJECT        0:70480001 1:00000800
+252: bb MFX_PAK_INSERT_OBJECT        0:70480002 1:0000609c 2:21010000 3:ff57029a
+253: bb VDENC_WEIGHTSOFFSETS_STATE   0:70880001 1:00010001 2:00000001
+254: bb VDENC_WALKER_STATE           0:70870019 2:0000000f 5:0000013f 14:3f400000 16:003f3f3f
+255: media: ref L0[0] entry=0x00 fsid=0 va=0xffff670000
+256: media: slice 0 type=0 qp=26 mbs 0..299 cabac=True dbk=0 intra=4 inter=72 skip=224 bytes=1907 cursor=1916 last=True

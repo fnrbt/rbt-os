@@ -1,0 +1,7 @@
+linux_verdict (strict): dmesg source=dmesg dump lines=532 flip=delivered
+  backend: [vfio-fakegpu] PASS saw_flush=False saw_pixels=True checksum=0x17c9f800 samples=4096
+  sample:  [vfio-fakegpu] i915 scanout finish pipe=A plane=1 ggtt=0x10a2000 size=1024x768 stride=4096 tile=linear fmt=0x4000000 checksum=0x17c9f800 samples=4096
+  expected checksum: 0x17c9f800
+[ADVISORY] vbt_missing: 1 (1 distinct)
+       1x Failed to find VBIOS tables (VBT) first@13.6s
+VERDICT: PASS (strict; 0 complaints in 0 failing categories)

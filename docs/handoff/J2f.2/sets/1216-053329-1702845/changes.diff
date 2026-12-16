@@ -1,0 +1,260 @@
+--- a/os/gpu_intel.fs
++++ b/os/gpu_intel.fs
+@@ -35,8 +35,18 @@
+ let planeCtlTakeoverMask = 0x0F801C03
+ 
+ // --- Device state ---
++// GTTMMADR (BAR0): registers + GGTT at +8 MiB.  intelMmio is the typed base
++// (os/addr.fs) every register access goes through; intelBar0 is the same
++// value as a raw int, kept only for readers not yet ported to int32
++// (gt_intel.fs, gt_proc.fs, gt_test.fs, the ISR stub emitter, page mapping).
++let mutable intelMmio : MmioBase = mmioOf 0L
+ let mutable intelBar0 = 0
+ let intelBar0Bytes = 0x1000000     // GTTMMADR: 16 MiB (regs + GGTT at +8 MiB)
++let intelSetBar0 (raw: int) =
++    intelBar0 <- raw
++    intelMmio <- mmioOf (int64 raw)
++// Register `reg` of BAR0 as a typed base (for mmioStruct overlays).
++let intelAt (reg: int) : MmioBase = mmioOf (int64 intelMmio + int64 reg)
+ let mutable intelGen = 12
+ let mutable intelGgc = 0
+ let mutable intelGgttBytes = 0     // PTE table size (bytes)
+@@ -93,8 +103,8 @@
+ // ----------------------------------------------------------------------------
+ // Small helpers
+ // ----------------------------------------------------------------------------
+-let intelRd (off: int) = ptrRead32 (intelBar0 + off)
+-let intelWr (off: int) (v: int) = ptrWrite32 (intelBar0 + off) v
++let intelRd (off: int) = mmioRd32 intelMmio off
++let intelWr (off: int) (v: int) = mmioWr32 intelMmio off v
+ 
+ let intelPutHex (label: string) (v: int) =
+     putS label
+@@ -168,7 +178,7 @@
+ let mutable intelLmemBlackPg = 0   // zeroed LMEM block for black planes
+ 
+ let intelHasFakeMagic () =
+-    if ptrRead32 (intelBar0 + fakeGpuRegMagic) = fakeGpuMagic then 1 else 0
++    if mmioRd32 intelMmio fakeGpuRegMagic = fakeGpuMagic then 1 else 0
+ 
+ let intelDbgEnabled () =
+     if intelDbgExercise >= 0 then intelDbgExercise
+@@ -217,7 +227,7 @@
+ 
+ let intelReadDsm () =
+     intelDsmBase <- intelReadDsmCfg ()
+-    let mutable dsm = structAt<DsmBase> (intelBar0 + regDsmBase)
++    let mutable dsm = mmioStruct<DsmBase> (intelAt (regDsmBase))
+     let mmioLo = dsm.baseLo
+     let mmioHi = dsm.baseHi
+     putS "[GPU-INTEL] gen="
+@@ -270,17 +280,17 @@
+ // Step 2: find the active pipe / primary plane, log the current mode
+ // ----------------------------------------------------------------------------
+ let intelTransEnabled (pipe: int) =
+-    let mutable tc = structAt<TransConf> (intelBar0 + regTransConf pipe)
++    let mutable tc = mmioStruct<TransConf> (intelAt (regTransConf pipe))
+     tc.enable
+ 
+ let intelEdpEnabled () =
+     if intelGen >= 11 then 0
+     else
+-    let mutable tc = structAt<TransConf> (intelBar0 + regTransConfEdp)
++    let mutable tc = mmioStruct<TransConf> (intelAt (regTransConfEdp))
+     tc.enable
+ 
+ let intelPlaneEnabled (pipe: int) =
+-    let mutable pc = structAt<PlaneCtl> (intelBar0 + regPlaneCtl pipe 0)
++    let mutable pc = mmioStruct<PlaneCtl> (intelAt (regPlaneCtl pipe 0))
+     pc.enable
+ 
+ let intelPipeActive (pipe: int) =
+@@ -312,7 +322,7 @@
+ 
+ // TRANS_DDI_FUNC_CTL port select (TGL+: port+1; 1 = DDI A, normally eDP).
+ let intelDdiPort (pipe: int) =
+-    let mutable f = structAt<TransDdiFuncCtl> (intelBar0 + regTransDdiFuncCtl pipe)
++    let mutable f = mmioStruct<TransDdiFuncCtl> (intelAt (regTransDdiFuncCtl pipe))
+     f.port
+ 
+ let mutable intelActiveMask = 0    // bit p = pipe p active at boot
+@@ -323,9 +333,9 @@
+ // Plane 1 of an active pipe: where its surface ends in the GGTT (every
+ // firmware surface stays mapped until we have flipped away from it).
+ let intelPlaneEnd (pipe: int) =
+-    let mutable pc = structAt<PlaneCtl> (intelBar0 + regPlaneCtl pipe 0)
+-    let mutable st = structAt<PlaneStride> (intelBar0 + regPlaneStride pipe 0)
+-    let mutable sz = structAt<PlaneSize> (intelBar0 + regPlaneSize pipe 0)
++    let mutable pc = mmioStruct<PlaneCtl> (intelAt (regPlaneCtl pipe 0))
++    let mutable st = mmioStruct<PlaneStride> (intelAt (regPlaneStride pipe 0))
++    let mutable sz = mmioStruct<PlaneSize> (intelAt (regPlaneSize pipe 0))
+     let surf = (intelRd (regPlaneSurf pipe 0)) &&& ~~~0xFFF
+     let stride = st.stride * (intelStrideUnit pc.tiled)
+     surf + stride * (intelAlignUp (sz.heightM1 + 1) 32)
+@@ -367,8 +377,8 @@
+ 
+ 
+ let intelModeFromRegs (pipe: int) =
+-    let mutable src = structAt<PipeSrc> (intelBar0 + regPipeSrc pipe)
+-    let mutable sz = structAt<PlaneSize> (intelBar0 + regPlaneSize pipe intelPlane)
++    let mutable src = mmioStruct<PipeSrc> (intelAt (regPipeSrc pipe))
++    let mutable sz = mmioStruct<PlaneSize> (intelAt (regPlaneSize pipe intelPlane))
+     let srcW = src.widthM1 + 1
+     let srcH = src.heightM1 + 1
+     let szW = sz.widthM1 + 1
+@@ -377,8 +387,8 @@
+     intelModeH <- if srcH > 1 then srcH else szH
+ 
+ let intelLogTimings (pipe: int) =
+-    let mutable ht = structAt<TransTotal> (intelBar0 + regTransHtotal pipe)
+-    let mutable vt = structAt<TransTotal> (intelBar0 + regTransVtotal pipe)
++    let mutable ht = mmioStruct<TransTotal> (intelAt (regTransHtotal pipe))
++    let mutable vt = mmioStruct<TransTotal> (intelAt (regTransVtotal pipe))
+     putS "[GPU-INTEL] timings h="
+     putd (ht.activeM1 + 1)
+     putc 47
+@@ -408,8 +418,8 @@
+     nl ()
+ 
+ let intelReadMode (pipe: int) =
+-    let mutable pc = structAt<PlaneCtl> (intelBar0 + regPlaneCtl pipe intelPlane)
+-    let mutable st = structAt<PlaneStride> (intelBar0 + regPlaneStride pipe intelPlane)
++    let mutable pc = mmioStruct<PlaneCtl> (intelAt (regPlaneCtl pipe intelPlane))
++    let mutable st = mmioStruct<PlaneStride> (intelAt (regPlaneStride pipe intelPlane))
+     let tiling = pc.tiled
+     let fmt = pc.format
+     intelOrigCtl <- intelRd (regPlaneCtl pipe intelPlane)
+@@ -484,7 +494,7 @@
+     let mutable hi = intelDsmBase
+     let mutable g = 0
+     while g < intelFwEnd do
+-        let pte = ptrRead64 (intelBar0 + ggttPteAddr g)
++        let pte = int (mmioRd64 intelMmio (ggttPteAddr g))
+         let phys = pte &&& intelPtePhysMask
+         if pte &&& 1 = 1 && intelInStolen phys = 1 then hi <- gpuMax hi (phys + 4096)
+         g <- g + 4096
+@@ -519,7 +529,7 @@
+     let mutable hi = 0
+     let mutable g = 0
+     while g < intelFwEnd do
+-        let pte = ptrRead64 (intelBar0 + ggttPteAddr g)
++        let pte = int (mmioRd64 intelMmio (ggttPteAddr g))
+         if pte &&& 3 = 3 then
+             let off = pte &&& intelPtePhysMask
+             if lo < 0 || off < lo then lo <- off
+@@ -742,7 +752,7 @@
+ let intelGgttMapF (gfx: int) (phys: int) (pages: int) (flags: int) =
+     let mutable i = 0
+     while i < pages do
+-        ptrWrite64 (intelBar0 + ggttPteAddr (gfx + i * 4096)) ((phys + i * 4096) ||| flags ||| 1)
++        mmioWr64 intelMmio (ggttPteAddr (gfx + i * 4096)) (int64 ((phys + i * 4096) ||| flags ||| 1))
+         i <- i + 1
+ 
+ let intelGgttMap (gfx: int) (phys: int) (pages: int) = intelGgttMapF gfx phys pages 0
+@@ -1089,7 +1099,7 @@
+ let mutable intelKeptSumSrc = 0
+ 
+ let intelOldPagePhys (k: int) =
+-    let pte = ptrRead64 (intelBar0 + ggttPteAddr (intelOrigSurf + k * 4096))
++    let pte = int (mmioRd64 intelMmio (ggttPteAddr (intelOrigSurf + k * 4096)))
+     if pte &&& 1 = 0 then 0 else pte &&& intelPtePhysMask
+ 
+ let intelSum (addr: int) (bytes: int) =
+@@ -1122,7 +1132,7 @@
+ let intelCopyOldPage (k: int) =
+     let phys = intelOldPagePhys k
+     // dGfx: only LMEM pages (LM bit) inside the CPU-visible window are readable.
+-    let lm = (ptrRead64 (intelBar0 + ggttPteAddr (intelOrigSurf + k * 4096))) &&& ggttPteLm
++    let lm = (int (mmioRd64 intelMmio (ggttPteAddr (intelOrigSurf + k * 4096)))) &&& ggttPteLm
+     let phys = if intelIsDgfx = 1 && (lm = 0 || phys + 4096 > intelAperBytes) then 0 else phys
+     if phys = 0 then intelKeptMissing <- intelKeptMissing + 1
+     else
+@@ -1334,9 +1344,9 @@
+ let intelIrqEnableDevice () =
+     intelIrqQuiesce ()
+     intelWr (regDePipeIer intelPipe) (intelFlipBit ())
+-    let mutable dc = structAt<DisplayIntCtl> (intelBar0 + regDisplayIntCtl)
++    let mutable dc = mmioStruct<DisplayIntCtl> (intelAt (regDisplayIntCtl))
+     dc.enable <- 1
+-    let mutable m = structAt<GfxMstrIrq> (intelBar0 + regGfxMstrIrq)
++    let mutable m = mmioStruct<GfxMstrIrq> (intelAt (regGfxMstrIrq))
+     m.master <- 1
+ 
+ let intelLogMsi () =
+@@ -1591,11 +1601,11 @@
+ let mutable intelSecMask = 0
+ 
+ let intelPlaneW (p: int) =
+-    let mutable sz = structAt<PlaneSize> (intelBar0 + regPlaneSize p 0)
++    let mutable sz = mmioStruct<PlaneSize> (intelAt (regPlaneSize p 0))
+     sz.widthM1 + 1
+ 
+ let intelPlaneH (p: int) =
+-    let mutable sz = structAt<PlaneSize> (intelBar0 + regPlaneSize p 0)
++    let mutable sz = mmioStruct<PlaneSize> (intelAt (regPlaneSize p 0))
+     sz.heightM1 + 1
+ 
+ // Copy the box (clipped to the secondary) from the primary's linear drawing
+@@ -2111,8 +2121,8 @@
+ // complete (no active pipe), so use a short poll budget.
+ let intelDbgModeDefaults () =
+     if intelModeW < 16 || intelModeH < 16 then
+-        intelModeW <- ptrRead32 (intelBar0 + fakeGpuRegWidth)
+-        intelModeH <- ptrRead32 (intelBar0 + fakeGpuRegHeight)
++        intelModeW <- mmioRd32 intelMmio fakeGpuRegWidth
++        intelModeH <- mmioRd32 intelMmio fakeGpuRegHeight
+ 
+ let intelDbgRun () =
+     putS "[GPU-INTEL] debug: exercising GGTT/PLANE_SURF on pipe A (no pipe enabled)\n"
+@@ -2142,16 +2152,16 @@
+ 
+ // Debug mode 2: what GOP would leave behind (no PLLs/DDI, the fake ignores them).
+ let intelDbgSeedHandoff () =
+-    let w = ptrRead32 (intelBar0 + fakeGpuRegWidth)
+-    let h = ptrRead32 (intelBar0 + fakeGpuRegHeight)
++    let w = mmioRd32 intelMmio fakeGpuRegWidth
++    let h = mmioRd32 intelMmio fakeGpuRegHeight
+     putS "[GPU-INTEL] debug: seeding a GOP-like handoff on pipe A\n"
+     intelWr (regPipeSrc 0) (((w - 1) <<< 16) ||| (h - 1))
+     intelWr (regPlaneSize 0 0) (((h - 1) <<< 16) ||| (w - 1))
+     intelWr (regPlaneStride 0 0) ((w * 4) / planeStrideUnitLinear)
+-    let mutable pc = structAt<PlaneCtl> (intelBar0 + regPlaneCtl 0 0)
++    let mutable pc = mmioStruct<PlaneCtl> (intelAt (regPlaneCtl 0 0))
+     pc.format <- planeFmtXrgb8888
+     pc.enable <- 1
+-    let mutable tc = structAt<TransConf> (intelBar0 + regTransConf 0)
++    let mutable tc = mmioStruct<TransConf> (intelAt (regTransConf 0))
+     tc.enable <- 1
+ 
+ // GGTT / stolen.  dGfx: no GGC or DSM in config space, and no stolen system
+@@ -2194,7 +2204,7 @@
+     if intelBound = 1 then ()
+     else
+     intelBound <- 1
+-    intelBar0 <- gpuPciBar0
++    intelSetBar0 gpuPciBar0
+     pciEnableMemoryBusMaster gpuPciBus gpuPciDev gpuPciFunc
+     putS "[GPU-INTEL] Bound bar0="
+     putx intelBar0
+--- a/os/intel_hpd.fs
++++ b/os/intel_hpd.fs
+@@ -608,7 +608,7 @@
+ 
+ let mdBind () =
+     if intelBound = 0 then
+-        intelBar0 <- gpuPciBar0
++        intelSetBar0 gpuPciBar0
+         pciEnableMemoryBusMaster gpuPciBus gpuPciDev gpuPciFunc
+         let mapped = if intelBar0 = 0 then 0 else pageMapIdentityRange intelBar0 intelBar0Bytes
+         if mapped = 1 then
+--- a/os/intel_modeset.fs
++++ b/os/intel_modeset.fs
+@@ -240,7 +240,7 @@
+     let pte = if intelIsDgfx = 1 then intelLmemBlack () ||| ggttPteLm ||| 1 else mdZeroPage ||| 1
+     let mutable i = 0
+     while i < pages do
+-        ptrWrite64 (intelBar0 + ggttPteAddr (g + i * 4096)) pte
++        mmioWr64 intelMmio (ggttPteAddr (g + i * 4096)) (int64 pte)
+         i <- i + 1
+     intelGgttFlush ()
+ 

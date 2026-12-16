@@ -1,11 +1,17 @@
 # Track RC: replacing fsc's compiler with ../rbt-compiler (phase 1: feasibility)
 
-Status: phase 1 is done except the parts that are **blocked on the F# front-end merge** (section 9).
-The user's direction holds: **32-bit heap offsets, relative to each proc's heap base, are the target design** (section 3).
-Nothing in the repo changed except this file. All PoC code and logs are in the track scratch dir
-`~/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackRC/` (`poc/`, `repro/`, `fscout/`, `rbt/` = a clean copy of rbt@51d87e7).
+Status (2026-12-16): phase 1 is done. The F# front end is merged into rbt. rbt is no longer read-only: changes go on branch
+`fsc-os` in ../rbt-compiler (section 9, log in `CHANGES-fsc-os.md` on that branch).
+User decisions in force:
+- **32-bit heap offsets** relative to each proc's heap base (section 3).
+- **No fsc dialect.** `int` is standard 32-bit F#. Addresses are int64 behind typed abstractions (`os/addr.fs`, R0).
+  The OS is being ported int64→int32 per file.
 
-Trees: fsc = /home/dave/Dev/fsc @ 01d0cdc (compiler/ = 21,626 lines). rbt = ../rbt-compiler @ 51d87e7 (compiler/ = 49,840 lines; read-only, built out of tree).
+Scratch (PoC code, logs): `~/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackRC/` (`poc/`, `fepoc/`, `repro/`, `fscout/`, `rbtwt/` = the fsc-os worktree).
+
+Trees: fsc = /home/dave/Dev/fsc. rbt = ../rbt-compiler, master 33531810 (front end merged, then split), branch fsc-os 76478657 (2026-12-16: AOT front door + rbtc, heap-literal pool, F# runtime
++ crypto companion modules, Align, RawOverlay/Bits, --define, machine pack incl. cpu_read_flags/rbp/cpuid_regs; test-native
+18/18 groups, 294 PASS). Pin for b: tools/build/rbt.pin (set RC.6, selftest PASS after b 2cd03be).
 
 ## 0. Summary
 
@@ -13,26 +19,28 @@ Trees: fsc = /home/dave/Dev/fsc @ 01d0cdc (compiler/ = 21,626 lines). rbt = ../r
    was rewritten using rbt's design vocabulary. Since then, rbt has moved far ahead on the backend (multi-arch Masm, stack-safe
    passes, LowIR optimizer, typed register kinds, GC policies, AOT objects). fsc has moved ahead on everything the OS needs (OS
    intrinsics, struct/MMIO overlays, bitfields, UEFI/PE/Win32 emission, crypto, per-proc GC, cleaners, NoAlloc).
-2. **No F# front end in rbt today.** `compiler/FSharp/` is only a *language pack* (backend hooks). The FCS→HighLang lowerer
-   lives in `experiments/fcs-renderer`, which is not in the repo (`compiler/FSharp/FSharpPack.fs:2`). The user says it will be merged.
-   Everything in section 9 waits for it.
-3. **No JS needed for compiling.** Asm + Compiler (core) + Compiler.FSharp build and link with no JS assembly (verified, section 5).
-   But F# *runtime builtins* (strings, arrays, ResizeArray and so on) live in `js/FSharpRuntime`, which references `js/Js.fsproj`.
-   An OS needs its own runtime for those builtins anyway.
+2. **The F# front end is merged** (`compiler/FSharpFrontend`, e87c2aac) and split so it builds without js/ (33531810).
+   Real F# now runs natively in-process from the front end, including unions, records, lists, closures, captured mutables, the
+   fsc prelude and os/font.fs (section 6b). This works once the native function table and ABI from fsc-os 8cf59ab9 are in place.
+3. **No JS needed for compiling** (section 5). Asm, Compiler, Compiler.FSharp and Compiler.FSharpFrontend.Core build from
+   nuget.org with no Js project and no Rbt.Unicode. One gap remains: the F# *runtime builtins* (`fsharp_*`: arrays, strings,
+   printf) are still defined in `js/FSharpRuntime`. They are QuoteLang over heap primitives in compiler/, so a freestanding
+   copy is planned rbt change 5.
 4. **32-bit offsets fit the tiny-heap OS well.** Refs are 8-aligned unsigned offsets from R14, so each heap window can be up to
    4 GiB (2 GiB per semispace). The OS caps a semispace at 16 MiB. The main **gaps**: (a) slots are 32 bits, so a **mutable raw
    int64 captured by an escaping closure is rejected** (`rbt compiler/IR/ClosureConvert.fs:135-146`); (b) **fsc treats F# `int` as
-   64-bit, and the OS depends on that everywhere** (4,155 `: int` annotations, 843 ptrRead64/ptrWrite64 calls, 71 shifts by 32 or
-   more in os/*.fs). A standard F# front end truncates those values. The front end needs an "fsc dialect" (`int` = native 64-bit),
-   or the OS needs a port to int64/nativeint.
+   64-bit, and the OS depends on that everywhere** (4,153 `: int` annotations, 910 64-bit pointer ops, 142 shifts by 32 or more in
+   os/*.fs; `RC/intcat_files.tsv`). The front end gives standard 32-bit `int`. The user chose a source port over a dialect.
+   The order: R0 (`os/addr.fs`, typed addresses), then P1/P2 by owning tracks, then P3 core files, then P4 (fsc `--int32`).
+   K's `--int32-report` is the per-file gate.
 5. **The intrinsics and MMIO patterns can be expressed** at the HighLang/LowIR level: raw `Load`/`Store` at W8..W64, and CPU
    intrinsics as LanguagePack inline builtins that emit raw bytes. PoC results are in section 6.
 6. **Fragility.** rbt has a documented, tested programme that removes input-depth recursion from every pass
    (`rbt docs/COMPILER-STACK-SAFETY-PLAN.md`, gates at depth 4,096-16,384). It also has a real register allocator with kind-typed
    VRegs. The PoC checks the fsc failure shapes at IR level in section 6. The fsc baseline for the same shapes is in section 7.
-7. **Recommendation: hybrid, mixed-mode migration** (section 8). Adopt rbt's backend through a fsc-dialect front end. Run rbt-compiled
-   procs next to fsc-compiled ones over the existing raw-int IPC, a leaf proc first. Don't switch everything at once. Keep fsc for
-   `--emit-win32` (rbt has no x86-32).
+7. **Recommendation: hybrid, mixed-mode migration** (section 8). Adopt rbt's backend through the standard F# front end, after the
+   int32 port. Run rbt-compiled procs next to fsc-compiled ones over the existing raw-int IPC, a leaf proc first. Don't switch
+   everything at once. Keep fsc for `--emit-win32` (rbt has no x86-32).
 
 ## 1. Lineage and divergence
 
@@ -226,30 +234,106 @@ pointer-chasing structure fits about 1.5-2x more nodes per cache line. The big w
 The fsc baseline for the same shapes (repro sources in `trackRC/repro/`) is in section 7.
 
 ## 5. JS dependency
-- Built `rbt/compiler/FSharp/Compiler.FSharp.fsproj` out of tree (Release, through `b slot`; 0 errors, 43 warnings, 53 s).
-  Output: `Asm.dll`, `Compiler.dll`, `Compiler.FSharp.dll` only. project.assets.json lists only FSharp.Core 10.1.201 and the two
-  Rbt.Compiler projects. **No JS project or assembly.** (Changed in the copy only: rbt pins FSharp.Core 10.1.402, which was not in the local
-  NuGet cache, so the copy overrides that pin, and the build resolved 10.1.201. The private package feed was removed from the copy's
-  NuGet.Config.)
-- `compiler/` has no reflection loading of js/ (grep for Assembly.Load/Type.GetType finds nothing). It keeps JS-*named* code
-  (namespace `Js.*`, QuoteLang `JsHeap`, `JsOp` IR nodes, `IfTaggedBool`), which is dead weight for us but harmless.
-- **Caveat:** an F# program that uses strings, arrays, ResizeArray or printf calls runtime builtins defined in
-  `js/FSharpRuntime/FSharpRuntimeBuiltins.fs` (2,436 lines; `Js.FSharpRuntime.fsproj:19` references `Js.fsproj`). Several are
-  aliases of JS builtins (`registerAliases`, line 2412). An OS needs a freestanding replacement runtime: string/array/format
-  builtins written against the backend primitives. Size that at roughly 1-2k lines, depending on what the merged front end emits.
+Status as of 2026-12-16. rbt master is now 33531810: the front end is merged, then split.
+- **The compiler and the front end build without JS.** The F# front end (`compiler/FSharpFrontend`, merged as e87c2aac) referenced
+  `js/` in only two ways. TypedLower/LayoutIntrinsics used 12 tag constants, `Js.Value.Tagged.jsNull/jsUndefined`. And
+  `SnapshotEntry.fs` uses the JS JIT and snapshot builtin registry. Commit 5b82169a (merged to rbt master as 33531810) moves
+  everything except SnapshotEntry into `compiler/FSharpFrontend/Core/Compiler.FSharpFrontend.Core.fsproj` (package
+  `Rbt.Compiler.FSharpFrontend.Core`). The tag constants now come from `Js.IR.Types.Tag`, which has the same values. The outer
+  package keeps SnapshotEntry and references Core, so it is unchanged for the browser.
+  The Core restore graph is FCS 43.12.204, FSharp.Core 10.1.403, Asm, Compiler and Compiler.FSharp, with no `Js*` project and
+  no `Rbt.Unicode.Core`. It builds against nuget.org alone (417 MB peak, 57 s).
+- `compiler/` keeps JS-*named* code (the `Js.*` namespace, QuoteLang `JsHeap`, `JsOp` IR nodes, `IfTaggedBool`). That code is
+  harmless, and it does not pull in js/.
+- **Still in js/: the F# runtime builtins.** These are `fsharp_*` (36 names: arrays, strings, tuples, lists, printf and so on),
+  in `js/FSharpRuntime/FSharpRuntimeBuiltins.fs`, written in QuoteLang. Scalar code, unions, records, lists and closures need
+  none of them. Arrays and strings do: `acpi_obj.fs` fails with `Invalid primop: LowBuiltin "fsharp_array_alloc_root"`. The
+  bodies are QuoteLang over heap primitives that live in compiler/ (`heap_slots_alloc`, `heap_bytes_alloc`). So the planned
+  fix is a freestanding copy of the ones the OS subset needs (planned rbt change 5), not a new runtime.
+- **The JS JIT hooks now have a native replacement.** Lowered closure calls read `[funcTableBaseAddr + idx*8]`, a table that
+  js/Compile fills. rbt fsc-os commit 8cf59ab9 adds `compiler/Runtime/NativeFuncTable.fs` and
+  `SemispaceRuntime.compileAndRunNative`, which uses the direct native call ABI. The AOT module path still embeds the table
+  base as a literal, so a relocatable table symbol is a separate change. String literals (`allocPermanentString`) have no
+  native hook yet either.
+- **Where it is tested.** Here, only the JS-free parts run: the Core restore-graph check and the new `test-native` project
+  (fsc-os f5a92b15, 8cf59ab9). test-native holds 10 test-cps groups that need only Compiler plus the F# pack, and the
+  front-end-to-native cases; today it reports ALL 11 GROUPS PASSED. The JS/wasm side is built and tested on another machine
+  against the real private Unicode package. The local Unicode shim is deleted.
 
-## 6. Proof of concept: hand-written HighLang/LowIR through rbt (no front end)
-`trackRC/poc/Program.fs` (RbtPoc.fsproj references the copied Compiler.FSharp.fsproj). It installs an "fsc-os" LanguagePack and
-compiles snippets through the full pipeline (Pipeline.compile → Linearity → LowerToLowIR → LowCodeGen). It runs them in
-`SemispaceRuntime.compileAndRun` (1 MiB semispaces, `semispaceCheney`, old space poisoned).
+## 6. Proof of concept
+Two parts. (a) is hand-written HighLang/LowIR, from before the front end was merged. (b) is real F# through the merged front
+end. Sources: `trackRC/poc/` and `trackRC/fepoc/` (`src/*.fs`, logs `run*.log`).
 
-RESULTS_PLACEHOLDER
+### 6a. Hand-written IR through the full pipeline
+`trackRC/poc/Program.fs` installs the F# pack plus an "fsc-os" pack of CPU intrinsics as inline builtins. It runs each snippet
+through Pipeline.compile → Linearity → LowerToLowIR → LowCodeGen, then in `SemispaceRuntime` (1 MiB semispaces, Cheney, old
+space poisoned).
+
+| case | result | notes |
+|---|---|---|
+| mmio-ring (raw W32/W64 load/store into a ring) | PASS: 120 / 24120 / 8, 0x12340f000 | matches fsc r_os_ring (section 7) |
+| intrinsics-run (inline-byte builtins) | PASS: 7 42 99 1 99 | |
+| port-io-compile | PASS | `EE` and `EC 0F B6 C0` present in the code |
+| deep-lets-3000 | PASS 8995 | 12,092 B code, max frame 64 B, lowering 80 ms. fsc: 507 MB / 96 s (section 7) |
+| deep-lets-16384 | PASS 49147 | 65,628 B, 468 ms |
+| store8-chain 1500 / 6000 | PASS 30312 / 30760 | 17 B per store, 64 B frame. fsc's ptrWrite8 chains: about 40 KB frames |
+| while-in-if + elif ladder | mismatch (61032673001 vs 6339306166001) | the hand-written HL is suspect: the same shape from real F# (6b, `wif`) is correct |
+| captured mutable int64 (raw slot) | rejected by ClosureConvert | expected, section 3.2. Through the front end it works (6b, `s2`): FCS boxes it in a ref cell |
+| irverify ref-escape / no-alloc | OK | flags `proc_leaky` / `isr_tick` |
+| native kernel call | OK | head=2, slots [77,78] |
+| AotModule | OK | text 141 B, gcTable 62 B |
+
+### 6b. Real F# through the merged front end, run natively
+`trackRC/fepoc/Program.fs` does the following:
+- `TypedLower.setSourcePaths`, then `buildEntryMain "main" [arg]`;
+- `HighLangOptimize.optimizeModule`, then the pipeline above, lowered under a `NativeFuncTable`;
+- `SemispaceRuntime.compileAndRunNative`;
+- `LowCodeGen.compileProgramToAotModule` (symbolic link).
+
+The entry is looked up by its unqualified name. Before rbt 8cf59ab9, every program with a call crashed natively (stack
+overflow or SIGSEGV) or gave garbage: the functions were compiled for the JS argument area, and the table base was 0.
+
+| program | result | expected | AOT text |
+|---|---|---|---|
+| t1-t5 (recursion, tail calls, closures) | 42, 42, 122, 15, 10 | same | 88-1,049 B |
+| s1: unions, records, lists, `for`, captured mutable int, `0x7FFFFFFF + x` wraps | 1179 | 1179 | 2,521 B |
+| s2: captured mutable int64 | 4 | 4 | 805 B |
+| s3: fsc prelude + `ptrRead32` (stubbed) | 1 | 1 | 88 B |
+| font: fsc prelude + os/font.fs | 2176 | (no fsc run) | 21,538 B |
+| wif: r_while_in_if shape (while in if, elif ladder) | 633548222 | 633548222 | 2,032 B |
+| deep: r_deep_lets (3,000 lets) | 8995 | 8995 | 9,124 B |
+| acpiobj: fsc prelude + os/acpi_obj.fs | front end + lower OK; codegen fails: `fsharp_array_alloc_root` not defined (W3) | | |
+
+Each program's front end takes about 1.7-2.9 s (FCS type checking) at 170-210 MB peak. Lowering and codegen each take under
+0.6 s. deep takes 66 s in the front end at 240-272 MB, almost all of it FCS. fsc needs 96.5 s and 507 MB for the same file.
+The s1 case also confirms standard `int` semantics: F# `int` lowers to `IntValue(W32, Signed)` (`TypedLower.fs:74`), and the
+overflow wraps at 32 bits.
 
 ## 7. fsc baseline for the fragility shapes and the scalar tests
 Reference runs of fsc (artifact `b path fsc` = 5c60d58c…) on `trackRC/repro/*.fsx` and selected `compiler/tests`. Logs are in
 `trackRC/fscout/*.out`.
 
-FSC_PLACEHOLDER
+All 11 runs completed with rc 0 and correct output (fsc in JIT mode on the host; times and peak RSS are the whole
+fsc process, compile plus run):
+
+| Input | Output | Correct? | Time | Peak RSS |
+|---|---|---|---|---|
+| test_nested_if | 50103 | yes | 4.4 s | 211 MB |
+| test_ifelse | Result 2253 | yes (test's own value) | 4.5 s | 211 MB |
+| test_tiny_if | Result 101 | yes | 4.5 s | 210 MB |
+| test_parallel_move | `T4: result=420 idx=43` | yes | 4.6 s | 206 MB |
+| test_shortcircuit_loop | -3 -18 | yes | 4.4 s | 207 MB |
+| test_local_shadow_loop | 3006 | yes | 4.1 s | 211 MB |
+| test_join_regs | PASS join_regs | yes | 4.8 s | 207 MB |
+| r_os_ring (16 descriptors, ptrWrite64/32/16/8, `0x1_2340_0000L \|> int`) | `120 24120 8` / 74560 | yes: fsc keeps the 64-bit value in an `int` | 4.6 s | 207 MB |
+| r_while_in_if (40-arm elif ladder plus while-in-if/elif) | `4306` / `161 5001` | yes | 5.4 s | 210 MB |
+| r_ptrwrite_chain (1,500 ptrWrite8 in one function) | 30312 | yes | **11.5 s** | **389 MB** |
+| r_deep_lets (3,000 sequential lets) | 8995 | yes | **96.5 s** | **507 MB** |
+
+So K's fixes hold for every fragility shape at these sizes: no miscompile and no crash. What remains is
+**compile cost** that grows superlinearly with function size: 3,000 lets take 96 s, and 1,500 stores 11.5 s.
+Section 6 gives rbt's numbers for the same shapes. Under standard F# semantics, r_os_ring's
+`0x1_2340_0000L |> int` truncates to 0x2340_0000; that is exactly the dialect dependency section 2 describes.
 
 ## 8. Mixed mode: rbt-compiled procs next to fsc-compiled procs
 
@@ -344,21 +428,197 @@ effort into the fsc-dialect front end and the OS-side rbt runtime.
 - (5) two runtimes (fsc ctx and rbt ctx) to keep consistent during the transition;
 - (6) rbt is a browser-engine repo with fast churn (1,529 commits): pin a commit and vendor the four projects.
 
-## 9. Blocked on the F# front-end merge: what to do when it lands
-1. Build the merged front end out of tree with the four projects; confirm again that no Js.fsproj is in the graph. **List the
-   runtime builtins its output calls** (the helper closure, not names).
-2. Run its FCS→HighLang on `compiler/tests/*.fsx` (scalar subset first: test_nested_if, test_ifelse, test_tiny_if,
-   test_parallel_move, test_shortcircuit_loop, test_local_shadow_loop, test_join_regs) and on `trackRC/repro/*.fsx`. Compare
-   against `trackRC/fscout/*.out` (section 7).
-3. Measure on the repros: compile time, max frame, and code size against fsc (r_deep_lets 3,000 lets, r_ptrwrite_chain 1,500
-   stores, r_while_in_if, r_os_ring).
-4. Decide the `int` width policy with the user: a dialect switch in the front end, or a source port. r_os_ring's
-   `0x1_2340_0000L |> int` shows the difference (section 7).
-5. Add the fsc-os pack from `poc/Program.fs` (`fscInline`), the ref-escape pass, and `noAllocationPass` wired to `[<NoAlloc>]`.
-6. Compile one OS leaf proc (8.4 step 2) to an AotModule; link it with BootImage; boot mixed.
+## 9. rbt as the OS compiler: work plan (user direction 2026-12-16)
+The user's direction is that the OS switches to rbt as a whole image. There is no mixed period. fsc gets only K's memory fix,
+critical fixes, and `--int32` / `--int32-report` as a migration aid. RC leads and integrates. Each stream works on branch
+`fsc-os-w<N>` and RC merges it into `fsc-os`. The plan file is `scratchpad/handoff/RBT/PLAN.txt`.
+
+| stream | owner | where | content |
+|---|---|---|---|
+| W1 | RC | rbt | AOT front door: `__rbt_functable` data symbol, string-literal pool, module globals as `.data`, exported qualified names (`Kernel.main`), multi-file OS compile, `rbtc` CLI writing `.rbo` |
+| W2 | RB2 | rbt | `[<CompilerIntrinsic>]` → pack builtins (general); machine-intrinsics pack (ptr/port/cpu); `[<Struct>]` overlays + `[<Bits N>]` |
+| W3 | RB3 | rbt + os | freestanding `fsharp_*`; per-proc semispace heaps, `rt_gc`/`rt_oom`; cleaners; ctx/process_switch/call_closure; OS block via an untraced ctx slot; `rt_kernel_start` |
+| W4 | RB4 | rbt (format) + fsc tools/osimg | RBTAOTM1 `.rbo` format; link + PE32+ + UEFI stub (from BootImage.fs); stub calls `rt_kernel_start(bootInfo)` |
+| W5 | RC + tracks | os | int32 port: R0 `os/addr.fs`, P1/P2 by owners, P3 core; per-file gate = `fsc --int32-report` |
+| W6 | RB2 later | rbt | crypto_* builtins (not needed for first boot) |
+| W7 | RC | rbt/scratch | compile every os/*.fs through the front end; per-file unresolved externals and unsupported shapes |
+
+Bring-up gates:
+- S1: core subset boots and prints a banner.
+- S2: proc/IPC with two GC heaps and cleaners.
+- S3: drivers, os-q35/os-gop.
+- S4: ring 3 and SMP, os-kvm-smp1/4.
+- S5: the full files.txt passes the full gate, then flip.
+
+Conventions agreed with the streams:
+- R14 = heap+context base and R12 = allocation pointer (rbt `LowCodeGen.fs:466-480`, the same registers as fsc).
+- rbt's 1568-byte context stays unchanged. OS fields live in a separate block.
+- The image stub does not set R14/R12; `rt_kernel_start` does.
+
+### 9.1 int32 port: core API decisions (binding for all tracks and for RB3's rbt model)
+| topic | decision | where |
+|---|---|---|
+| addresses | KPtr / PAddr / MmioBase / DmaAddr (int64 with units); never `int` | os/addr.fs (R0) |
+| stripping a KPtr for an untyped intrinsic | only `kRaw k` (flips to int64 with the int32 prelude); no `int k` outside addr.fs | RC.2 |
+| objAddr | only via `kptrOfObj` | RC.2 |
+| copies / zeroing / atomics | `kCopy`, `kZero` (exact byte counts), `kXchg64` | RC.2 |
+| split DMA fields | `dmaLo32`, `dmaHi32` | RC.2 |
+| 32-bit registers and descriptor words | `int` holding the raw bits (negative when bit 31 is set); bit tests with `&&&`/`<>`, never `<`/`>`; no full-word `=` against constants of 0x80000000 or above while fsc runs (fsc zero-extends reads but sign-extends literals); `int64 v &&& 0xFFFFFFFFL` for magnitudes | convention |
+| handles | BufH / MsgH / RingH are 31-bit `int`s (gen and idx packed); ring and map slots are 32 bits | M3/M6 |
+| CML results | `sync` returns `int`; Wraps return a small tag, and payloads of 24 bits or more go in a per-index slot | convention |
+| timeouts | `syncUs evt us` (int µs, 0 = none), `syncUntil evt deadline` (int64 TSC, 0L = none); `sync evt 0` unchanged; a non-zero TSC argument to `sync` is deprecated | RC.3 (os/proc.fs) |
+| TSC and time | int64 with `L` literals; small rates such as `tscPerUs` stay `int` but are widened before multiplying | convention |
+
+Addendum to 9.1 (2026-12-16, from S1): `kptrOfObj` is identity only. Never use it on an array or string that is
+used as raw memory (`kptrOfObj arr + 16` bakes in fsc's layout of a 16-byte header and 8-byte slots; under rbt an
+`int[]` has 4-byte elements and objects move), and never as a lock cell or anything else another proc or CPU reads
+by address. Raw memory and shared cells come from pageAllocK or a raw block. Device-side addresses that never
+were KVAs use `dmaOfDevice` (RC.10).
+
+### 9.2 Raw machine-code stubs in os/ (worklist for the image switch)
+The OS has no assembled objects in the image. Every hand-written stub is an F# byte array that is copied into an executable
+page at run time. H's `scripts/hv_stubs.S` is assembled offline by `scripts/hv_stubs.sh` into `hvStubBytes` in F# (the H
+sets). So **osimg links no extra objects**. The coupling is to the *compiler ABI*, in three forms:
+1. **Fake closures**: `[0][codePtr]` called through `callClosure0/1` or `callRaw0` (fsc's closure layout, with the code pointer at
+   +8). Under rbt a closure holds a function-table index, not a code pointer. RB3 provides `callRaw0..3 (code: int64) args`,
+   which calls a raw address (args in RDI/RSI/RDX, result in RAX, callee-saved preserved), and the OS call sites move to it.
+   Sites: proc.fs (8: cpuFlags, cpuid, boot stack), ap.fs (3: panic RBP, debug stubs), ipc.fs (6: GC shim page), gpu_intel.fs
+   (2: CPUID stubs), kernel.fs (1: boot stack), usermode.fs (1: reload closure), H's vmx/hv_cpu (`callClosure1 (stubs + 0x60)`).
+2. **Stubs that enter compiled F# code**: ISR stubs (proc.fs isrStubPage, xhci, net, igc, bdev IRQ pages, i2c_hid, ec),
+   the SYSCALL stub calling the umDispatch closure (usermode.fs, 82 byte arrays), and the process-switch / GC trampolines
+   (proc.fs trampBytes, ipc.fs gcShimPage, base.fs ctxGcTrampoline). These depend on how compiled code is entered (R14,
+   R12, the closure argument, the GC trampoline). RB3 provides the native entry contract and code (`rt_closure_entry` record,
+   closure_thunk_write, root_set/get; scratchpad trackRB3/native-entry-contract.txt). RB2 wrote the per-site migration
+   note (scratchpad trackRB2/native-entry-migration.txt). Device ISR stubs need no change (no indirect calls, no R14/R12);
+   every stub doing `movabs r14, ctx; mov r12,[r14]` must go through rt_closure_entry (R14 = ctx+1568 under rbt); the
+   boot-stack switch moves into rt_kernel_start. Each stub is re-checked against that contract.
+3. **Context-layout pokes** (`ctxRead64`/`ctxWrite64`, `ctxGcTrampoline`, `objAddr`): base.fs (12), ap.fs (19), ipc.fs (13),
+   page.fs (8), kernel.fs (7), usermode.fs (7), pci.fs (6), proc.fs (5), others ≤3. These map onto RB3's host block / OS
+   block table.
+
+gt_intel.fs's byte arrays are GPU command streams, not x86, and are unaffected. Owners port their own stubs (H, the xhci/net/
+igc/bdev/i2c/ec owners). The core-file stubs (proc, ipc, ap, usermode, kernel, base) are P3.
+
+
+### 9.3 Module-level state under rbt (decision 2026-12-16, revised the same day before S2)
+
+The fsc bug (K, J3's GT hooks): module-level mutables are not GC roots of a spawned proc's heap, so a proc that stores
+its own closure or heap object in a global dangles after its next collection. Main pointed out the hole in the first
+version of this section: most shared kernel state lives in module-level ARRAYS (proc table, per-CPU table, vqCtx,
+ring/handle tables, timer heap), and native procs and other CPUs read and write them expecting one copy.
+
+The hard constraint: an rbt heap reference is a 32-bit offset from the *current* heap base (R14). An object in one heap
+cannot be referenced from code running on another heap at all: not from a native proc, an AP (each AP has its own
+heap) or an isolated proc. Under fsc it worked by accident, because refs were absolute and the kernel boot heap never
+moved. So under rbt there are exactly two kinds of module-level state:
+
+1. **Shared state = scalars or raw memory, never F# heap objects.**
+   - Module-level *scalars* (`int`, `int64`, measured addresses, flags, counters, lock words) go in a static,
+     non-moving `.data` area (`__rbt_statics`, absolute addresses, outside every GC). The front-end option is
+     `StaticScalarGlobals`, on in AotFrontDoor and off for JS (owner RB6; RB3 makes copy and GC ignore it).
+   - Shared *tables* (proc table, per-CPU table, vqCtx, rings, handle tables, timer heap) are raw memory: pages from
+     the page allocator, or a static raw block, accessed through typed views (KPtr + `[<RawOverlay>]` records,
+     kRd*/kWr*, RC.md 9.1). They are not module-level F# arrays or records. Porting them is part of the W5 port of
+     each owning file.
+2. **Per-heap state = F# heap values (closures, strings, F# arrays/records/lists).** They are private to the heap that
+   created them, rooted through the module record (ctx `EmbedderModuleRoot`, traced) and the closures that capture it.
+
+Rules that enforce this:
+- **(3) Compile-time error, never a silent copy.** rbtc computes, for each *heap-entry root* (a closure passed to
+  spawn / spawnIsolated, an AP entry, anything given to closure_entry_addr / rt_closure_entry), the module values
+  reachable from it (transitively through the functions it calls). Reaching a module-level F# heap value that is
+  mutable is a compile error naming the binding and the root. Mutable means `let mutable` of a ref type, or any
+  array/record with a mutable field, since arrays are always writable. Two explicit opt-outs:
+  - `[<PerProc>]` on the binding: each heap gets its own private copy (e.g. a per-proc scratch buffer).
+  - `[<Immutable>]` on a module-level array that is filled by its initialiser and never written afterwards: it is
+    copied as a constant (fonts, lookup tables).
+- **(4) Spawn never copies the module record wholesale.** For each heap-entry root the front end emits that root's
+  slot set (the reachable module values). `rt_copy_graph` copies only those slots into the new heap's module record;
+  every other slot is 0 there, and reading one in that heap is a bug the error in (3) prevents. Strings come from the
+  literal area: every heap gets the same blob at heap+8, so they are never copied.
+- Owners: RB6 does the audit, the front-end analysis and the slot sets; RB3 does `rt_copy_graph` with a slot set and
+  the module-record-per-heap init; RB7 (as RB8) and the file owners port shared tables to raw typed views.
+
+**(1) Audit first** (RB6, with the coverage harness): for every files.txt binding, list each module-level heap value
+(kind, mutable or not, where it is written) and the heap-entry roots that reach it. Each one gets classified as one of:
+shared-table (→ raw view), per-proc, immutable or kernel-only. The result goes in docs/handoff/RC/globals_audit.tsv and
+sets the W5 port backlog for shared tables.
+
+**S2 gate cases:**
+- (a) A proc stores its own closure in a `[<PerProc>]` global, collects, then calls it.
+- (b) A proc writes a scalar global and the kernel or another proc reads the new value.
+- (c) A raw-view kernel table mutated by proc A is seen by proc B.
+- (d) Two procs' `[<PerProc>]` globals stay independent.
+- (e) A spawn root that reaches a mutable module-level array without an attribute fails to compile (a test-native
+  negative case).
+- (f) A spawned proc's heap holds only its slot set: its heap usage after spawn is bounded, and checked.
 
 ## 10. Coordination notes
-- Facts about fsc internals come from docs/handoff/K.md and globals-design.md (K's in-flight K3/K4/globals work). Nothing was
-  asked of K to change.
+- Facts about fsc internals come from docs/handoff/K.md and globals-design.md. K was asked for `--int32` and `--int32-report`
+  (granted as a migration aid), plus extra report columns.
+- M owns the ring/msg handle semantics (MsgH via `msgAt`, RingH in M6). RC does the mechanical port after M6.
+- rbt master 33531810 = the front-end split merged (approved). Later fsc-os commits stay on the branch until the user approves.
 - `cpuCmpxchg64` is not in fsc HEAD's prelude (`compiler/Main.fs` has no `cpu_cmpxchg64`). It is in flight; the PoC shows the rbt
   form.
+
+## 2026-12-16 08:25 status (RC)
+- Layer v1 sets queued:
+  - RC.13 units/raw/addr; RC.14 hook ratchet; RC.15 time; RC.16 hw (1216-080741-2757821)
+  - RC.17 OS_TRACKS (rules, layer, hook schedule; 1216-080546-2721111)
+  - RC.18 allowlist rt_boot/dev (1216-080637-2737471); RC.19 dev.fs (1216-081347-2936002)
+  - RC.20 hardening (1216-082137-3202517): kernel.fs TSC hand-over, time panics before calibration, lyr* internals plus lint, #if outside the layer = ADDR64 only
+- rbt fsc-os = 4af7dac5 (adds RB2's d3353c86 AOT closure-call fix and local-closure heap-entry roots; CHANGES #47/#48), test-native 23/23, 336 PASS.
+- Routed:
+  - K KS: overlay int/int16/sbyte fields sign-extend. RB7 has the rbt RawOverlay parity test, --after KS.
+  - K P2b (--int32 semantics) approved, with .NET as the reference.
+  - RB3: rbt checkedDivRem must match .NET (it currently returns 0 on /0 and wraps MIN/-1).
+- Main ruled option (2) for RB7.4 (boot evidence goes in the description; the smp #GP is L's baseline).
+- Next:
+  - bump rbt.pin to 4af7dac5 after RC.12 lands
+  - remind main as hook-predecessor sets land
+  - stubs.fs (RB3) and RB7.10 accessors
+
+## 2026-12-16 09:05 status (RC)
+- Queued:
+  - RC.21 Deadline lint (1216-082547-3252210)
+  - RC.22 int<bytes> flag day (1216-085745-4032832)
+  - RC.24 rbt.pin -> 61177bf7 (1216-085310-3948045)
+  - RC.23 temp-file ratchet + OS_TRACKS (in selftest)
+- rbt fsc-os = 61177bf7 (adds RB7's uom overlays + rbtc --run, and RB2's self tail calls). S2 GATE PASSED (RB2, 17/17).
+- Agent ids: RB8 = a2b735ca8e9e1662e (took over RB7); I = a6c0c3e5402052e6c; WF = a95c861b3c0a6677e; M = ab4c5816c59103eda; K = a15db7bd048501e49.
+- Assignments:
+  - RB8: pci.fs S1-S5, pci_compat.fs, irqWaitAlloc, vectorAlloc in dev.fs, hook install (selfPid first)
+  - M: M8 rt_heap.fs move, then M7a/M7b ipc port
+  - RB3: Raw wrappers, stack guard, RBT rt/stubs bodies, generic ISR stubs (stubs.fs before rt.fs), adopt-on-copy hook
+  - RB2: .NET division semantics (fsc-os-w2d), then NoAllocArg
+  - RB6: virtio-blk device model; V owns the virtio/blk ports
+- Flag-day broadcast sent to A, C, J2, J, T, W, Z; main relayed it to I and WF.
+- 09:05+ queued:
+  - RC.23 temp-file ratchet + OS_TRACKS (1216-090140-4096326)
+  - RC.25 lint literal-only (1216-090139-4096125)
+  - RC.26 negative literals (1216-090233-4131378)
+- Driver tracks retyping on RC.22: A, C, T and W in selftest; J is building.
+
+## Layer length/offset rule (main, 2026-12-16 10:3x; implemented by RC.22 + RC.30)
+
+- Offsets within an object or buffer (`off` of kRd*/kWr*/kAdd, strides): `int<bytes>`.
+- Lengths of kernel bulk operations over KPtr (kCopy, kZero, kEq, kSum64, kFlushRange, crc32*, inetSum):
+  `int<bytes>`. Kernel buffers larger than 2 GB use the explicit L forms, as kAddL does for offsets:
+  kAddL (int64<bytes>), kCopyL / kZeroL (int64<bytes>). One name per width, never two names for one width.
+- Whole-memory quantities (region sizes, BAR sizes, kDiff results) are int64<bytes>.
+- Process-level API (32-bit pointer world, isolated procs): int<bytes> only.
+- Units where they apply: int<pages>, int<sectors>; plain int only inside layer bodies.
+- RC.30 retyped RB5's mem.fs (kCopyB/kZeroB -> kCopyL/kZeroL; other lengths int<bytes>) and made
+  addr.fs kCopy overlap-safe (memmove).
+
+## Host-Raw parity (main's ruling, 12-16, RB6.hb.3/1216-104919-2624833)
+- scripts/check_hw_abstraction.sh runs tools/hostbuild/check_raw_parity.sh. It is enforced even with --report, like the RC-HOOK ratchet.
+- Every public name in os/raw.fs, in any #if branch, must also be defined in tools/hostbuild/layer/Raw.fs.
+- A set that adds to raw.fs adds the host version in the same set: a body over HostMem/HostIrq/VirtualClock, or `unsupported "name"`.
+- When rewriting check_hw_abstraction.sh, keep that block.
+
+## NoAlloc under rbt (12-16)
+- Fixed in rbt 11503d06 (CHANGES #56, pin set RC.33). Small [<NoAlloc>] functions were inlined into unchecked callers. They now stay out of line, so every bare [<NoAlloc>] body is checked. OS code that relied on the hole fails its check once RC.33 is in.
+- putS: rt_str's string index has a throw path under rbt. RB3.12 (after RC.33) reads through str_char_unchecked so putS becomes NoAlloc. Until it lands, panic paths use hw.fs panicPutByte/panicPutHex or rt.fs packed words.
+- Division in NoAlloc code: since rbt #54, `a / b` and `a % b` with a non-literal divisor can throw (DivideByZeroException, or OverflowException for MIN / -1), and the throw path allocates. NoAlloc code divides only by non-zero literals. Decimal printing uses repeated division by 10, or a literal power-of-ten table.
+- `str_char_unchecked s i` (rbt #56): a UTF-16 code-unit read with no bounds check and no throw path. The caller guarantees i < length. Under fsc it is an rbt_prelude stub (RB3.12).

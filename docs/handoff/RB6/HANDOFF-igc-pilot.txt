@@ -1,0 +1,93 @@
+RB6 handoff: igc.fs layer pilot, part (c) (2026-12-16, ~08:45)
+
+GOAL (main): os/igc.fs written only against OS layer v1 runs (1) on the host build against fakenic's
+I226 model and (2) in QEMU via fakenic's harness. Claims:
+  host:  tools/hostbuild/build.sh . <out>  with an igc driver host test PASSING
+  QEMU:  bash fakenic/multi/nic/os_gate.sh  (q35 + pc; needs the TSO/RSS loopback selftest line + ND ALL PASS)
+         env NIC_FAULT=1 harness/multi/multi.sh --mode os --machine q35 nic   (lost=1, TEST FAIL, transfer intact)
+         after I3.4: bash fakenic/multi/nic/os_gate.sh --smp4
+Owner I (a6c0c3e5402052e6c) agreed RB6 ports it, as an RB6 set --after I3.3 (I won't touch igc.fs after I3.3).
+
+STATE OF THE HOST BUILD (set RB6.hb, overlay $S/hb = scratchpad/trackRB6/hb, tools/hostbuild/)
+  build.sh TREE OUT : Layer.Host (HostMem, VirtualClock, OverlayAccess, HostIrq, fakegpu contract,
+    HostPci, HostMachine+COM1, Raw (internal), HostPrelude, layer files [tree os/ if ALL present else
+    standin/], HostPage after addr, HostBoot last) + Tests.Host (+ fakenic Core sources + devices/) +
+    gates: opacity probes, lyr probe, RawProbe, partial-tree compile check.
+  meter.sh TREE OUT : host-clean N/M per non-layer os file; meter/host_clean.tsv, missing_names.tsv.
+  devices/IgcModel.fs : HostDevices.Igc.attach bus dev fn opts -> (IgcModel, HostPciFunction).
+    Bus MSI/MSI-X caps at 0x50/0x70 (where fakenic expects host-built caps), chained to the model's
+    PM(0x40)->PCIe(0xA0); 5 MSI-X vectors in a bus-owned BAR (BAR2); IrqMode from the bus; TX frames in
+    model.Sent, Loopback flag feeds them back to Receive. Tested in tests/IgcModelTests.fs (reset,
+    AUTO_RD, RAL/RAH, MSI-X 'other' cause -> vector, lint-free).
+  Build: B_PRIORITY=rbt tools/build/b slot -- $S/hb/tools/hostbuild/build.sh /home/dave/Dev/fsc $S/cache/hostbuild
+    (local only after 09:00; ~3-15 min queued). Submit: w selftest/submit RB6.hb $S/hb --replace --desc .. --test 'tools/hostbuild/build.sh . .cache/hostbuild-claim'
+
+igc.fs SOURCE: scratchpad/trackI/wave9/os/igc.fs (1259 lines, sha256 483d1a69aad5b616 = I3.3 post-image).
+  Already on addr.fs (1 raw use left). Off-host because of the OS services it calls:
+    pci.fs pciRead*/pciWrite*/pciFindCap/pciIrqRoute/pciEcam*  -> hw.fs/dev.fs (pciRd*/pciCapFind/pciBarOf/
+        barMap/msixOn/msixSetVector, DmaBuf); RB7 ports pci.fs (exports pciFindClass cls sub progif nth,
+        pciFindId vendor device nth, pciEntBdf i)
+    page.fs pageAllocContiguousK/pageMapIdentity4k  -> dev.fs dmaPages/DmaBuf (desc rings, maps)
+    idtSetEntry + igcWriteStub/igcWriteIntxStub (hand-written ISR machine code) -> rt.fs irqWaitAlloc
+        (RB7, after RB3's generic ISR stubs in stubs.fs) + irqWaitMask for INTx
+    WaitFlag qFlag/oFlag -> ipc.fs WaitIrq of IrqWait (M7b)
+    rings/bufs/sync/Choose/Recv/Wrap -> ipc.fs after M's M7a (RingH/MsgH/BufH)
+    nd* (netdev) -> netdev.fs after ipc (N2/M)
+    igcTsc/igcWdTsc -> time.fs (nowUs/Deadline); spawnWith -> rt spawnWith (name cpu heapSize stack root entry)
+  I's notes: igcRxNextGet/Set and igcTsc/igcWdTsc stay driver-private; the ISR stub is class (a) (flag + EOI only).
+
+DEPENDENCY CHAIN (all after RC.22 int<bytes>):
+  RC.16/19/20/22 (hw/dev/time, retype) ; RB7 pci.fs + page.fs (RB7.4) ; RB3 generic ISR stubs -> RB7 irqWaitAlloc ;
+  M: M2 -> M3 -> M6a -> M8 (rt_heap split) -> M7a (ipc handles) -> M7b (CML on Deadlines + WaitIrq) ; netdev after.
+  The igc port can be written as soon as hw/dev/time + irqWait + M7b + netdev are queued; it compiles on the host
+  only when ipc/netdev/pci compile there (meter shows it).
+
+PART (b) (host doubles of ipc/netdev): NOT built, deliberately. M's port changes the API igc uses (rings ->
+  RingH, msgs -> MsgH, bufs -> BufH; CML on Deadlines) within hours, so doubles of the current int-handle API
+  would be deleted before use. If ipc/netdev slip, write minimal doubles of the M7a/M7b API in
+  tools/hostbuild/doubles/ (mark each "delete when ipc.fs/netdev.fs port"), compiled into Tests.Host only.
+
+HOST TEST TO WRITE (tests/IgcDriverTests.fs): HostBoot.boot; HostDevices.Igc.attach 0 8 0 opts (AutoReadNs
+  small, Loopback=true); spawn igc's proc via its boot hook; HostBoot.runProcs; assert link up / ND register,
+  TX a frame -> model.Sent, loopback RX delivered, interrupt counts, model.Device.Passed (no lint).
+  Note: CML sync blocking on the host = baton yield; when all procs wait and the clock has events, the idle
+  loop must advance VirtualClock to the next event (add to lyrRtRun: if runq empty and VirtualClock.nextEvent
+  exists and some proc is blocked-in-sync, advance and re-poll) -- needed once ipc's sync is real.
+
+OTHER OPEN ITEMS: overlay size cross-check vs rbt (RB7 overlay_size_of merged in fsc-os 6a114e06);
+  switch stand-ins to tree files as RC's sets land (automatic once all LAYER_FILES exist in os/).
+
+UPDATE 12-16: the original RB7 agent handed its work to a fresh agent. Its state is in
+/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackRB7/HANDOFF.txt (queued set IDs, the pci.fs
+plan, RB7.11/RB7.13 still in selftest). pci.fs step 1 is RB7.13 (config-space wrappers); irqWaitAlloc comes
+after pci.fs, once RB3 names its generic ISR stub. Ask RC who now owns RB7 before depending on those sets.
+
+UPDATE 12-16 (from I): NEW BASE. There is no I3.3. Its edits are folded into the resubmitted I3.2
+(--after RC.22,I3), which also applies RC.22's retype_offsets.py (int<bytes> offsets; 14 REVIEW sites
+kept as (E * 1<bytes>)). Start from /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackI/wave10/os/igc.fs
+(wave9 + the retype), not the wave9 file named above. Ask I (a6c0c3e5402052e6c) for the new I3.2 set id and chain
+the port --after it.
+
+UPDATE 12-16 (from I): I3.2 submitted as I3.2/1216-104748-2594096 (os/igc.fs = trackI/wave10/os/igc.fs; chain I/1216-104639-2544034, I3/1216-065801-740171). Chain the port --after I3.2.
+
+PORT REQUIREMENT (from I, at main's request): the per-queue next-RX-slot table moves off raw pages.
+- Today igcRxNextAt/igcRxNextGet/igcRxNextSet use raw words at igcRxMap + 2048 + q*8.
+- Replace them with an int[4] that igcProc allocates in its GC heap and passes down as a parameter on these paths:
+  igcSetupRx -> igcSetupRxQueue; igcRxPoll -> igcRxPollQ; igcWorkPending (watchdog); the self-test poll.
+- Do NOT use a module-level array. Under rbt that's a section 9.3 compile error unless it's [<PerProc>], and a
+  proc-allocated array stored in a module mutable breaks the heap rule.
+- igcRxNext (queue 0's copy) can then be removed.
+- Only the igc driver proc uses this table: no ISR, no device access.
+- I will say first if main instead has I do this as I3.3.
+
+COORDINATOR RULING (main, 12-16). This supersedes I's int[4]-parameter note above and widens it:
+- Revert I3.2's igcRxNextQ raw-page words.
+- igcProc allocates a small driver-state record in its own GC heap and passes it down every call path.
+  The record holds rxNextQ as an int[], plus any other per-proc mutable state found in igc.fs.
+- Audit every module-level `let mutable` reached from the igc spawn root.
+- The slot-map page goes back to holding only the buf-handle maps.
+- No module-level mutable arrays reached from the spawn root.
+- Write this pattern into the set description ("driver state record: allocated by the driver proc in its
+  heap, passed down; raw pages only for device-visible memory and buf-handle maps"), so other driver ports
+  follow it.
+- (I, confirming main) Module-level mutables are only for scalars the kernel or ISRs must see; igc* mutables that only the driver proc touches move into the state record. No I3.3: the port does all of this.

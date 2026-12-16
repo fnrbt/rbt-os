@@ -1,0 +1,562 @@
+--- a/fakeusb/harness/run_os_uvc.sh
++++ b/fakeusb/harness/run_os_uvc.sh
+@@ -3,6 +3,7 @@
+ # driver (os/uvc.fs) from its serial log.
+ #
+ #   CAMS="c270:2 b751:8"   profile:usb2-port[:bulk] per camera (default c270:2)
++#   MODEL_ARGS="--verbose ..." extra fakeusb model args for every camera
+ #   EFI=path               prebuilt OS EFI (default: build the tree's OS file list)
+ #   WORKDIR, TIMEOUT (s, default 240), SMP (1), MEMORY (2048),
+ #   QEMU_BIN (default fakegpu/qemu/prefix), UVC_SO (libfakeusb_model.so),
+@@ -36,7 +37,7 @@
+ for c in $CAMS; do
+     IFS=: read -r prof port tr <<<"$c"
+     cp "$UVC_SO" "$W/model$n.so"
+-    a="--profile $prof --transport ${tr:-iso}"
++    a="--profile $prof --transport ${tr:-iso}${MODEL_ARGS:+ $MODEL_ARGS}"
+     DEVS+=(-device "{\"driver\":\"fsc-usb-model\",\"id\":\"cam$n\",\"bus\":\"uhc.0\",\"port\":\"$port\",\"model\":\"$W/model$n.so\",\"log\":\"$W/model$n.log\",\"args\":\"$a\"}")
+     n=$((n + 1)); want=$((want + 1))
+ done
+--- a/os/uvc.fs
++++ b/os/uvc.fs
+@@ -22,6 +22,11 @@
+ // sink process checks each against the fakeusb test pattern (frame counter
+ // bands top/bottom, bit-exact pixels) and the camera reports
+ // "[UVC] TEST PASS" / "[UVC] TEST FAIL".
++//
++// int32 port (os/addr.fs): `int` is 32-bit; buf handles are BufH, buf bytes
++// are reached as KPtr (bufAddrK/bufAtK + kRd*/kWr*), TSC values and the
++// 64-bit USB setup packet are int64. Ring handles and msgs stay int until
++// M6 (RingH/MsgH).
+ // ============================================================================
+ 
+ let UVC_OP_CTRL = 10
+@@ -45,10 +50,10 @@
+ // --- current camera (the uvc process serves one camera at a time) ---
+ let mutable uvcSlot = 0
+ let mutable uvcReq = 0
+-let mutable uvcCfg = 0
++let mutable uvcCfg : BufH = bufH 0
+ let mutable uvcCfgLen = 0
+ let mutable uvcBcd = 0
+-let mutable uvcIo = 0             // 4 KiB buf for control data
++let mutable uvcIo : BufH = bufH 0 // 4 KiB buf for control data
+ let mutable uvcGone = 0
+ 
+ // streaming interfaces of the current camera (up to 4)
+@@ -62,6 +67,10 @@
+ let uvcVsIval : int[] = Array.zeroCreate 4
+ let uvcVsEp : int[] = Array.zeroCreate 4
+ let uvcVsBulk : int[] = Array.zeroCreate 4
++// bcdUVC of the video function the interface belongs to: a multi-function
++// camera (IAD per function, e.g. B751 RGB + IR) has one VC header each, and
++// the probe/commit length follows that function's version
++let uvcVsBcd : int[] = Array.zeroCreate 4
+ let mutable uvcVsN = 0
+ // iso alt settings: interface, alt, bytes per (micro)frame
+ let uvcAltIf : int[] = Array.zeroCreate 32
+@@ -69,8 +78,22 @@
+ let uvcAltEsit : int[] = Array.zeroCreate 32
+ let mutable uvcAltN = 0
+ 
+-let uvcLe16 (a: int) = ptrRead8 a ||| (ptrRead8 (a + 1) <<< 8)
+-let uvcLe32 (a: int) = uvcLe16 a ||| (uvcLe16 (a + 2) <<< 16)
++// Uncompressed format GUIDs (UVC 1.5 Payload_uncompressed 2.2: the first four
++// bytes as a fourcc). 8-bit grey comes as Y800, Y8 or D3DFMT_L8 (IR cameras,
++// e.g. the Chicony B751 IR function; Linux uvcvideo maps all three to GREY);
++// the driver reports them all as Y800.
++let UVC_YUY2 = 0x32595559
++let UVC_Y800 = 0x30303859
++let UVC_Y8 = 0x20203859
++let UVC_L8 = 0x00000032
++let uvcFourccOf (guid4: int) =
++    if guid4 = UVC_Y8 || guid4 = UVC_L8 then UVC_Y800 else guid4
++
++let uvcLe16 (a: KPtr) (off: int) = kRd8 a (off * 1<bytes>) ||| (kRd8 a ((off + 1) * 1<bytes>) <<< 8)
++let uvcLe32 (a: KPtr) (off: int) = uvcLe16 a off ||| (uvcLe16 a (off + 2) <<< 16)
++
++let uvcBufAlloc (n: int) : BufH = bufH (bufAlloc n)
++let uvcBufFree (h: BufH) = if bufRaw h <> 0 then bufRelease (bufRaw h)
+ 
+ let uvcFourccStr (f: int) =
+     putc (f &&& 0xFF)
+@@ -91,15 +114,15 @@
+             tries <- tries + 1
+     ok
+ 
+-let uvcNewReq (op: int) (dci: int) (a16: int) (a24: int) (buf: int) (off: int) (a64: int) =
++let uvcNewReq (op: int) (dci: int) (a16: int64) (a24: int) (buf: BufH) (off: int) (a64: int) =
+     let m = msgAlloc 72
+     if m <> 0 then
+         let p = msgPayload m
+         ptrWrite64 p op
+         ptrWrite64 (p + 8) ((uvcSlot <<< 8) ||| dci)
+-        ptrWrite64 (p + 16) a16
++        kWr64 (kptrOf (int64 p)) 16<bytes> a16
+         ptrWrite64 (p + 24) a24
+-        ptrWrite64 (p + 32) buf
++        ptrWrite64 (p + 32) (bufRaw buf)
+         ptrWrite64 (p + 40) uvcReply
+         ptrWrite64 (p + 48) 0
+         ptrWrite64 (p + 56) off
+@@ -108,7 +131,7 @@
+ 
+ // Wait for one completion (any request); 0 on timeout
+ let uvcWaitAny (ms: int) =
+-    let v = sync (Recv uvcReply) (tscPerUs * 1000 * ms)
++    let v = syncUs (Recv uvcReply) (ms * 1000)
+     if v > 0 then v else 0
+ 
+ // A completion nobody waits for (a stream request back after a timeout:
+@@ -136,7 +159,7 @@
+         st
+ 
+ let uvcCtrl (bm: int) (rq: int) (wv: int) (wi: int) (wl: int) =
+-    let setup = (bm &&& 0xFF) ||| ((rq &&& 0xFF) <<< 8) ||| ((wv &&& 0xFFFF) <<< 16) ||| ((wi &&& 0xFFFF) <<< 32)
++    let setup = int64 (bm &&& 0xFF) ||| (int64 (rq &&& 0xFF) <<< 8) ||| (int64 (wv &&& 0xFFFF) <<< 16) ||| (int64 (wi &&& 0xFFFF) <<< 32)
+     uvcCall (uvcNewReq UVC_OP_CTRL 0 setup wl uvcIo 0 0)
+ 
+ // ---------------------------------------------------------------------------
+@@ -156,11 +179,11 @@
+ let mutable uvcPAlt = 0
+ let mutable uvcPFmtSel = 0      // frames of the chosen format follow
+ 
+-let uvcParseIf (a: int) =
+-    uvcPIf <- ptrRead8 (a + 2)
+-    uvcPAlt <- ptrRead8 (a + 3)
+-    uvcPCls <- ptrRead8 (a + 5)
+-    uvcPSub <- ptrRead8 (a + 6)
++let uvcParseIf (a: KPtr) =
++    uvcPIf <- kRd8 a 2<bytes>
++    uvcPAlt <- kRd8 a 3<bytes>
++    uvcPCls <- kRd8 a 5<bytes>
++    uvcPSub <- kRd8 a 6<bytes>
+     uvcPFmtSel <- 0
+     if uvcPCls = 0x0E && uvcPSub = 2 && uvcPAlt = 0 && uvcVsN < 4 && uvcVsOf uvcPIf < 0 then
+         let v = uvcVsN
+@@ -171,36 +194,37 @@
+         uvcVsH.[v] <- 0
+         uvcVsBulk.[v] <- 0
+         uvcVsEp.[v] <- 0
++        uvcVsBcd.[v] <- uvcBcd
+         uvcVsN <- v + 1
+ 
+ // Class-specific VS descriptors of alt 0
+-let uvcParseVs (a: int) (v: int) =
+-    let st = ptrRead8 (a + 2)
+-    if st = 0x01 then uvcVsEp.[v] <- ptrRead8 (a + 6)
++let uvcParseVs (a: KPtr) (v: int) =
++    let st = kRd8 a 2<bytes>
++    if st = 0x01 then uvcVsEp.[v] <- kRd8 a 6<bytes>
+     elif st = 0x04 then
+         // uncompressed format: take the first one
+         if uvcVsFmt.[v] = 0 then
+-            uvcVsFmt.[v] <- ptrRead8 (a + 3)
+-            uvcVsFourcc.[v] <- uvcLe32 (a + 5)
+-            uvcVsBpp.[v] <- ptrRead8 (a + 21)
++            uvcVsFmt.[v] <- kRd8 a 3<bytes>
++            uvcVsFourcc.[v] <- uvcFourccOf (uvcLe32 a 5)
++            uvcVsBpp.[v] <- kRd8 a 21<bytes>
+             uvcPFmtSel <- 1
+         else uvcPFmtSel <- 0
+     elif st = 0x06 || st = 0x10 then uvcPFmtSel <- 0
+     elif st = 0x05 && uvcPFmtSel = 1 then
+-        let w = uvcLe16 (a + 5)
+-        let h = uvcLe16 (a + 7)
++        let w = uvcLe16 a 5
++        let h = uvcLe16 a 7
+         if uvcVsFrame.[v] = 0 || w * h < uvcVsW.[v] * uvcVsH.[v] then
+-            uvcVsFrame.[v] <- ptrRead8 (a + 3)
++            uvcVsFrame.[v] <- kRd8 a 3<bytes>
+             uvcVsW.[v] <- w
+             uvcVsH.[v] <- h
+-            uvcVsIval.[v] <- uvcLe32 (a + 21)
+-
+-let uvcParseEp (a: int) =
++            uvcVsIval.[v] <- uvcLe32 a 21
++
++let uvcParseEp (a: KPtr) =
+     let v = uvcVsOf uvcPIf
+     if uvcPCls = 0x0E && uvcPSub = 2 && v >= 0 then
+-        let addr = ptrRead8 (a + 2)
+-        let attr = ptrRead8 (a + 3) &&& 3
+-        let mp = uvcLe16 (a + 4)
++        let addr = kRd8 a 2<bytes>
++        let attr = kRd8 a 3<bytes> &&& 3
++        let mp = uvcLe16 a 4
+         if attr = 1 && uvcPAlt > 0 && uvcAltN < 32 then
+             uvcAltIf.[uvcAltN] <- uvcPIf
+             uvcAltNum.[uvcAltN] <- uvcPAlt
+@@ -212,22 +236,22 @@
+             uvcVsEp.[v] <- addr
+ 
+ let uvcParse () =
+-    let b = bufAddr uvcCfg
++    let b = bufAddrK uvcCfg
+     uvcVsN <- 0
+     uvcAltN <- 0
+     uvcBcd <- 0x0100
+     uvcPCls <- 0
+     let mutable pos = 0
+     while pos + 2 <= uvcCfgLen do
+-        let a = b + pos
+-        let dl = ptrRead8 a
+-        let dt = ptrRead8 (a + 1)
++        let a = kAdd b (pos * 1<bytes>)
++        let dl = kRd8 a 0<bytes>
++        let dt = kRd8 a 1<bytes>
+         if dl < 2 then pos <- uvcCfgLen
+         else
+             if dt = 4 && dl >= 9 then uvcParseIf a
+             elif dt = 5 && dl >= 7 then uvcParseEp a
+-            elif dt = 0x24 && uvcPCls = 0x0E && uvcPSub = 1 && ptrRead8 (a + 2) = 1 then
+-                uvcBcd <- uvcLe16 (a + 3)
++            elif dt = 0x24 && uvcPCls = 0x0E && uvcPSub = 1 && kRd8 a 2<bytes> = 1 then
++                uvcBcd <- uvcLe16 a 3
+             elif dt = 0x24 && uvcPCls = 0x0E && uvcPSub = 2 && uvcPAlt = 0 then
+                 let v = uvcVsOf uvcPIf
+                 if v >= 0 then uvcParseVs a v
+@@ -236,7 +260,7 @@
+ // ---------------------------------------------------------------------------
+ // Frame reassembly
+ // ---------------------------------------------------------------------------
+-let mutable uvcFb = 0           // frame buf being filled
++let mutable uvcFb : BufH = bufH 0 // frame buf being filled
+ let mutable uvcFill = 0
+ let mutable uvcFSize = 0
+ let mutable uvcFW = 0
+@@ -252,18 +276,18 @@
+ let mutable uvcPayloads = 0
+ 
+ let uvcFrameStart () =
+-    if uvcFb = 0 then uvcFb <- bufAlloc uvcFSize
++    if bufRaw uvcFb = 0 then uvcFb <- uvcBufAlloc uvcFSize
+     uvcFill <- 0
+     uvcFErr <- 0
+ 
+ let uvcFrameEnd () =
+-    if uvcFill = uvcFSize && uvcFErr = 0 && uvcFb <> 0 then
++    if uvcFill = uvcFSize && uvcFErr = 0 && bufRaw uvcFb <> 0 then
+         let m = msgAlloc 64
+         if m = 0 then uvcSinkFull <- uvcSinkFull + 1
+         else
+             let p = msgPayload m
+-            bufSetLen uvcFb uvcFSize
+-            ptrWrite64 p uvcFb
++            bufSetLen (bufRaw uvcFb) uvcFSize
++            ptrWrite64 p (bufRaw uvcFb)
+             ptrWrite64 (p + 8) uvcFW
+             ptrWrite64 (p + 16) uvcFH
+             ptrWrite64 (p + 24) uvcFFourcc
+@@ -272,7 +296,7 @@
+             ptrWrite64 (p + 48) uvcFStream
+             ptrWrite64 (p + 56) 0
+             if ringTryWriteWake uvcFrameRing m = 1 then
+-                uvcFb <- 0             // the sink owns that reference now
++                uvcFb <- bufH 0        // the sink owns that reference now
+                 uvcFrames <- uvcFrames + 1
+             else
+                 uvcSinkFull <- uvcSinkFull + 1
+@@ -281,12 +305,12 @@
+     uvcFrameStart ()
+ 
+ // One payload: header + image data (the header may be the whole payload)
+-let uvcPayload (buf: int) (off: int) (n: int) =
+-    let a = bufAt buf off n
+-    if a <> 0 && n >= 2 then
++let uvcPayload (buf: BufH) (off: int) (n: int) =
++    let a = bufAtK buf off n
++    if int64 a <> 0L && n >= 2 then
+         uvcPayloads <- uvcPayloads + 1
+-        let hl = ptrRead8 a
+-        let fl = ptrRead8 (a + 1)
++        let hl = kRd8 a 0<bytes>
++        let fl = kRd8 a 1<bytes>
+         if uvcTrace = 1 && uvcPayloads < 40 then
+             putS "[UVC] pl n="
+             putd n
+@@ -304,10 +328,10 @@
+             uvcLastFid <- fid
+             if (fl &&& 0x40) <> 0 then uvcFErr <- 1
+             let dn = n - hl
+-            if dn > 0 && uvcFb <> 0 then
++            if dn > 0 && bufRaw uvcFb <> 0 then
+                 if uvcFill + dn > uvcFSize then uvcFErr <- 1
+                 else
+-                    let _ = bufCopy uvcFb uvcFill buf (off + hl) dn
++                    let _ = bufCopy (bufRaw uvcFb) uvcFill (bufRaw buf) (off + hl) dn
+                     uvcFill <- uvcFill + dn
+             if (fl &&& 2) <> 0 then uvcFrameEnd ()
+ 
+@@ -316,30 +340,34 @@
+ // ---------------------------------------------------------------------------
+ let UVC_K = 5                    // requests in flight (as Linux uvcvideo: 5 URBs
+ let UVC_TDS = 32                 // iso TDs per request         x 32 packets = 20 ms at HS)
+-let uvcDBuf : int[] = Array.zeroCreate 8
++let uvcDBuf : BufH[] = Array.zeroCreate 8
+ let uvcDOff : int[] = Array.zeroCreate 8
+-let uvcRBuf : int[] = Array.zeroCreate 8
++let uvcRBuf : BufH[] = Array.zeroCreate 8
+ let uvcMsg : int[] = Array.zeroCreate 8
+ let uvcBusy : int[] = Array.zeroCreate 8   // request k is with the driver
+ 
+-let uvcProbeLen () =
+-    if uvcBcd >= 0x0150 then 48 elif uvcBcd >= 0x0110 then 34 else 26
++let uvcProbeLen (v: int) =
++    let b = uvcVsBcd.[v]
++    if b >= 0x0150 then 48 elif b >= 0x0110 then 34 else 26
+ 
+ // PROBE (SET_CUR, GET_CUR) then COMMIT; returns dwMaxPayloadTransferSize
+ // (0 on failure)
+ let uvcNegotiate (v: int) =
+-    let len = uvcProbeLen ()
+-    let io = bufAddr uvcIo
+-    memzero io 64
+-    ptrWrite8 io 1                              // bmHint: dwFrameInterval fixed
+-    ptrWrite8 (io + 2) uvcVsFmt.[v]
+-    ptrWrite8 (io + 3) uvcVsFrame.[v]
+-    ptrWrite32 (io + 4) uvcVsIval.[v]
++    let len = uvcProbeLen v
++    let io = bufAddrK uvcIo
++    let mutable z = 0
++    while z < 64 do
++        kWr64 io (z * 1<bytes>) 0L
++        z <- z + 8
++    kWr8 io 0<bytes> 1                                 // bmHint: dwFrameInterval fixed
++    kWr8 io 2<bytes> uvcVsFmt.[v]
++    kWr8 io 3<bytes> uvcVsFrame.[v]
++    kWr32 io 4<bytes> uvcVsIval.[v]
+     let s1 = uvcCtrl 0x21 0x01 0x0100 uvcVsIf.[v] len
+     let s2 = if s1 = 0 then uvcCtrl 0xA1 0x81 0x0100 uvcVsIf.[v] len else s1
+-    let fmtOk = ptrRead8 (io + 2) = uvcVsFmt.[v] && ptrRead8 (io + 3) = uvcVsFrame.[v]
+-    let maxPay = uvcLe32 (io + 22)
+-    let maxFrame = uvcLe32 (io + 18)
++    let fmtOk = kRd8 io 2<bytes> = uvcVsFmt.[v] && kRd8 io 3<bytes> = uvcVsFrame.[v]
++    let maxPay = uvcLe32 io 22
++    let maxFrame = uvcLe32 io 18
+     let s3 = if s2 = 0 && fmtOk then uvcCtrl 0x21 0x01 0x0200 uvcVsIf.[v] len else -1
+     putS "[UVC] if="
+     putd uvcVsIf.[v]
+@@ -380,12 +408,12 @@
+     let p = msgPayload uvcMsg.[k]
+     if st = 0 && bulk = 1 then uvcPayload uvcDBuf.[k] uvcDOff.[k] (ptrRead64 (p + 24))
+     elif st = 0 then
+-        let ra = bufAddr uvcRBuf.[k]
++        let ra = bufAddrK uvcRBuf.[k]
+         let mutable i = 0
+         while i < UVC_TDS do
+-            let r = ptrRead64 (ra + i * 8)
+-            let cc = (r >>> 32) &&& 0xFF
+-            let n = r &&& 0xFFFFF                 // (0xFFFFFFFF would sign-extend in fsc)
++            let r = kRd64 ra ((i * 8) * 1<bytes>)              // actual | cc << 32
++            let cc = int ((r >>> 32) &&& 0xFFL)
++            let n = int (r &&& 0xFFFFFL)          // (0xFFFFFFFF would sign-extend in fsc)
+             if (cc = 1 || cc = 13) && n > 0 then uvcPayload uvcDBuf.[k] (i * 4096) n
+             i <- i + 1
+ 
+@@ -409,9 +437,9 @@
+         ptrWrite64 p UVC_OP_ISO
+         ptrWrite64 (p + 16) UVC_TDS
+         ptrWrite64 (p + 24) 4096
+-        ptrWrite64 (p + 64) uvcRBuf.[k]
++        ptrWrite64 (p + 64) (bufRaw uvcRBuf.[k])
+     ptrWrite64 (p + 8) ((uvcSlot <<< 8) ||| dci)
+-    ptrWrite64 (p + 32) uvcDBuf.[k]
++    ptrWrite64 (p + 32) (bufRaw uvcDBuf.[k])
+     ptrWrite64 (p + 40) uvcReply
+     ptrWrite64 (p + 48) 0
+     ptrWrite64 (p + 56) uvcDOff.[k]
+@@ -419,10 +447,10 @@
+ 
+ // Bulk: a payload must not cross a 64 KiB boundary (one TRB per request)
+ let uvcBulkBuf (k: int) (len: int) =
+-    let h = bufAlloc (len * 2)
++    let h = uvcBufAlloc (len * 2)
+     uvcDBuf.[k] <- h
+-    let a = bufAddr h
+-    let room = 0x10000 - (a &&& 0xFFFF)
++    let a = bufAddrK h
++    let room = 0x10000 - int (int64 a &&& 0xFFFFL)
+     uvcDOff.[k] <- if room >= len then 0 else room
+ 
+ let uvcStreamBufs (bulk: int) (payLen: int) =
+@@ -430,25 +458,25 @@
+     while k < UVC_K do
+         if bulk = 1 then uvcBulkBuf k payLen
+         else
+-            uvcDBuf.[k] <- bufAlloc (UVC_TDS * 4096)
++            uvcDBuf.[k] <- uvcBufAlloc (UVC_TDS * 4096)
+             uvcDOff.[k] <- 0
+-        uvcRBuf.[k] <- bufAlloc 4096
++        uvcRBuf.[k] <- uvcBufAlloc 4096
+         uvcMsg.[k] <- msgAlloc 72
+         k <- k + 1
+ 
+ let uvcStreamFree () =
+     let mutable k = 0
+     while k < UVC_K do
+-        if uvcDBuf.[k] <> 0 then bufRelease uvcDBuf.[k]
+-        if uvcRBuf.[k] <> 0 then bufRelease uvcRBuf.[k]
++        uvcBufFree uvcDBuf.[k]
++        uvcBufFree uvcRBuf.[k]
+         if uvcMsg.[k] <> 0 && uvcBusy.[k] = 0 then msgRelease uvcMsg.[k]
+         uvcBusy.[k] <- 0
+-        uvcDBuf.[k] <- 0
+-        uvcRBuf.[k] <- 0
++        uvcDBuf.[k] <- bufH 0
++        uvcRBuf.[k] <- bufH 0
+         uvcMsg.[k] <- 0
+         k <- k + 1
+-    if uvcFb <> 0 then bufRelease uvcFb
+-    uvcFb <- 0
++    uvcBufFree uvcFb
++    uvcFb <- bufH 0
+ 
+ let mutable uvcDone = 0
+ let uvcProgress () =
+@@ -525,7 +553,7 @@
+         0
+     else
+     let payLen = if pay > 32768 then 32768 else pay
+-    let si = if bulk = 1 then 0 else uvcCall (uvcNewReq UVC_OP_SETIF 0 (uvcVsIf.[v] ||| (uvcAltNum.[ai] <<< 8)) 0 0 0 0)
++    let si = if bulk = 1 then 0 else uvcCall (uvcNewReq UVC_OP_SETIF 0 (int64 (uvcVsIf.[v] ||| (uvcAltNum.[ai] <<< 8))) 0 (bufH 0) 0 0)
+     putS "[UVC] stream if="
+     putd uvcVsIf.[v]
+     putS " "
+@@ -562,13 +590,13 @@
+     uvcPayloads <- 0
+     uvcFrameStart ()
+     uvcStreamBufs bulk payLen
+-    let t0 = cpuRdtsc ()
++    let t0 = nowUs ()
+     uvcPump dci bulk payLen uvcTestFrames
+-    let us = if tscPerUs > 0 then (cpuRdtsc () - t0) / tscPerUs else 0
++    let us = int (int64 (nowUs ()) - int64 t0)
+     if uvcGone = 0 then
+-        let _ = uvcCall (uvcNewReq UVC_OP_STOP dci 0 0 0 0 0)
++        let _ = uvcCall (uvcNewReq UVC_OP_STOP dci 0L 0 (bufH 0) 0 0)
+         if bulk = 0 then
+-            let _ = uvcCall (uvcNewReq UVC_OP_SETIF 0 uvcVsIf.[v] 0 0 0 0)
++            let _ = uvcCall (uvcNewReq UVC_OP_SETIF 0 (int64 uvcVsIf.[v]) 0 (bufH 0) 0 0)
+             ()
+     uvcStreamFree ()
+     putS "[UVC] if="
+@@ -602,7 +630,9 @@
+             msgRelease m
+             0
+         else
+-            let r = sync (Recv uvcVerdictRing) (tscPerUs * 1000 * 20000)
++            // the sink checks every pixel of every frame (cooperatively): a
++            // 640x360 stream can take well over 20 s to judge
++            let r = syncUs (Recv uvcVerdictRing) (120000 * 1000)
+             if r > 0 then
+                 let ok = ptrRead64 (msgPayload r)
+                 msgRelease r
+@@ -612,12 +642,12 @@
+ let uvcAttach (m: int) =
+     let p = msgPayload m
+     uvcSlot <- (ptrRead64 (p + 8) >>> 8) &&& 0x7F
+-    uvcCfg <- ptrRead64 (p + 32)
++    uvcCfg <- bufH (ptrRead64 (p + 32))   // our reference
+     uvcCfgLen <- ptrRead64 (p + 24)
+     uvcReq <- ptrRead64 (p + 40)
+     uvcGone <- 0
+     uvcCams <- uvcCams + 1
+-    if uvcIo = 0 then uvcIo <- bufAlloc 4096
++    if bufRaw uvcIo = 0 then uvcIo <- uvcBufAlloc 4096
+     uvcParse ()
+     putS "[UVC] camera slot="
+     putd uvcSlot
+@@ -670,8 +700,8 @@
+         putc 47
+         putd uvcCams
+         nl ()
+-    bufRelease uvcCfg
+-    uvcCfg <- 0
++    uvcBufFree uvcCfg
++    uvcCfg <- bufH 0
+ 
+ let rec uvcLoop () =
+     let m = sync (Recv uvcClassRing) 0
+@@ -716,14 +746,12 @@
+             let bi = if b0 > 7 then 7 else b0
+             uvcBarY.[bi] ||| (uvcBarCb.[bi] <<< 8) ||| (uvcBarCr.[bi] <<< 16)
+ 
+-let UVC_YUY2 = 0x32595559
+-let UVC_Y800 = 0x30303859
+-
+-let uvcLuma (a: int) (w: int) (fourcc: int) (x: int) (y: int) =
+-    if fourcc = UVC_YUY2 then ptrRead8 (a + y * w * 2 + x * 2) else ptrRead8 (a + y * w + x)
++
++let uvcLuma (a: KPtr) (w: int) (fourcc: int) (x: int) (y: int) =
++    if fourcc = UVC_YUY2 then kRd8 a ((y * w * 2 + x * 2) * 1<bytes>) else kRd8 a ((y * w + x) * 1<bytes>)
+ 
+ // Counter band at y0: 16 cells (bits) + complement rows; -1 if inconsistent
+-let uvcCounter (a: int) (w: int) (fourcc: int) (y0: int) =
++let uvcCounter (a: KPtr) (w: int) (fourcc: int) (y0: int) =
+     let mutable v = 0
+     let mutable ok = 1
+     let mutable cell = 0
+@@ -737,28 +765,28 @@
+     if ok = 1 then v else -1
+ 
+ // Bytes that differ from the pattern of frame `seq`
+-let uvcCompareRow (a: int) (w: int) (h: int) (fourcc: int) (seq: int) (y: int) =
++let uvcCompareRow (a: KPtr) (w: int) (h: int) (fourcc: int) (seq: int) (y: int) =
+     let mutable bad = 0
+     if fourcc = UVC_YUY2 then
+-        let row = a + y * w * 2
++        let row = kAdd a ((y * w * 2) * 1<bytes>)
+         let mutable x = 0
+         while x + 1 < w do
+             let p0 = uvcPat w h seq x y
+             let p1 = uvcPat w h seq (x + 1) y
+-            if ptrRead8 (row + x * 2) <> (p0 &&& 0xFF) then bad <- bad + 1
+-            if ptrRead8 (row + x * 2 + 1) <> ((p0 >>> 8) &&& 0xFF) then bad <- bad + 1
+-            if ptrRead8 (row + x * 2 + 2) <> (p1 &&& 0xFF) then bad <- bad + 1
+-            if ptrRead8 (row + x * 2 + 3) <> ((p0 >>> 16) &&& 0xFF) then bad <- bad + 1
++            if kRd8 row ((x * 2) * 1<bytes>) <> (p0 &&& 0xFF) then bad <- bad + 1
++            if kRd8 row ((x * 2 + 1) * 1<bytes>) <> ((p0 >>> 8) &&& 0xFF) then bad <- bad + 1
++            if kRd8 row ((x * 2 + 2) * 1<bytes>) <> (p1 &&& 0xFF) then bad <- bad + 1
++            if kRd8 row ((x * 2 + 3) * 1<bytes>) <> ((p0 >>> 16) &&& 0xFF) then bad <- bad + 1
+             x <- x + 2
+     else
+-        let row = a + y * w
++        let row = kAdd a ((y * w) * 1<bytes>)
+         let mutable x = 0
+         while x < w do
+-            if ptrRead8 (row + x) <> (uvcPat w h seq x y &&& 0xFF) then bad <- bad + 1
++            if kRd8 row (x * 1<bytes>) <> (uvcPat w h seq x y &&& 0xFF) then bad <- bad + 1
+             x <- x + 1
+     bad
+ 
+-let uvcCompare (a: int) (w: int) (h: int) (fourcc: int) (seq: int) =
++let uvcCompare (a: KPtr) (w: int) (h: int) (fourcc: int) (seq: int) =
+     let mutable bad = 0
+     let mutable y = 0
+     while y < h do
+@@ -779,12 +807,12 @@
+ let mutable uvkFmtBad = 0
+ 
+ let uvcSinkFrame (p: int) =
+-    let h = ptrRead64 p
++    let h = bufH (ptrRead64 p)
+     let w = ptrRead64 (p + 8)
+     let ht = ptrRead64 (p + 16)
+     let fc = ptrRead64 (p + 24)
+-    let a = bufAt h 0 (ptrRead64 (p + 40))
+-    if a = 0 || (fc <> UVC_YUY2 && fc <> UVC_Y800) || w < 64 || ht < 32 then uvkFmtBad <- uvkFmtBad + 1
++    let a = bufAtK h 0 (ptrRead64 (p + 40))
++    if int64 a = 0L || (fc <> UVC_YUY2 && fc <> UVC_Y800) || w < 64 || ht < 32 then uvkFmtBad <- uvkFmtBad + 1
+     else
+         uvkFrames <- uvkFrames + 1
+         let top = uvcCounter a w fc 0
+@@ -801,7 +829,7 @@
+             // counter is the whole sequence number)
+             uvkBad <- uvkBad + uvcCompare a w ht fc top
+             uvkChecked <- uvkChecked + 1
+-    if h <> 0 then bufRelease h
++    uvcBufFree h
+ 
+ let uvcSinkEnd (p: int) =
+     let st = ptrRead64 (p + 48)

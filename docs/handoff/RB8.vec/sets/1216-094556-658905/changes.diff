@@ -1,0 +1,133 @@
+--- a/os/dev.fs
++++ b/os/dev.fs
+@@ -155,6 +155,61 @@
+         kWr64 (lyrDevSlot (int d)) 16<bytes> 0L
+         lyrDevUnlock ()
+         pageFreeP (paddrOfKva k)
++
++// ---- interrupt vectors -------------------------------------------------------
++// vectorAlloc hands out IDT vectors 0x50..0xEF, skipping lyrVectorReserved: the
++// vectors still fixed in code (each line names its owner, who drops it when the
++// driver moves to vectorAlloc / rt.fs irqWaitAlloc). State: the next-vector cursor
++// in slot 0 (+8) of the DMA table page, under lyrDevLock. No vectorFree yet.
++let lyrVectorFirst = 0x50
++let lyrVectorLast = 0xEF
++let lyrVectorReserved (v: int) : bool =
++    v <= 0x1F                        // CPU exceptions                   owner: L (usermode.fs umExc)
++    || v = 0x20                      // vmx guest-side timer reuse       owner: H (vmx.fs hvTimerVector)
++    || v = 0x30                      // LAPIC timer                      owner: M/L (proc.fs, usermode.fs)
++    || v = 0x31 || v = 0x32          // virtio-net MSI-X                 owner: N2/V (net.fs, vnet vnVec)
++    || v = 0x34                      // xHCI MSI-X                       owner: U (xhci.fs)
++    || v = 0x35                      // Intel GPU MSI                    owner: G (gpu_intel.fs intelMsiVector)
++    || v = 0x40                      // host build's first vector        owner: RB6 (hostbuild HostIrq)
++    || v = 0x41                      // PS/2 keyboard (ISA IRQ1)         owner: U (xhci.fs ps2Vector)
++    || v = 0x46                      // i2c-hid touchpad                 owner: T (i2c_hid.fs tpdVector)
++    || v = 0x47                      // embedded controller              owner: T (ec.fs ecVector)
++    || v = 0x4B                      // ACPI SCI                         owner: T (acpi_svc.fs sciVector)
++    || v = 0x58 || v = 0x59          // igc queue / other                owner: RB6/I (igc.fs)
++    || v = 0x5A                      // HD audio                         owner: A (hdaVector)
++    || v = 0x5C || v = 0x5D          // rtl8125, one per device          owner: N2 (rtlVecBase)
++    || (v >= 0x60 && v <= 0x7F)      // bdev IRQ pool (ahci, nvme)       owner: V (bdev.fs bdevIrqAlloc)
++    || v = 0x78                      // iwlwifi, inside the bdev pool    owner: WF (WF1 iwlVector)
++    || v = 0x79                      // mt7922, inside the bdev pool     owner: WF (WF2 mtVector)
++    || v = 0xF0                      // scheduler wake IPI               owner: L (schedKick)
++    || v >= 0xFF                     // LAPIC spurious                   owner: M (proc.fs lapicInit)
++/// A free IDT vector for this boot; panics when none is left.
++let vectorAlloc () : int<vector> =
++    let t = lyrDevBufTabK ()
++    lyrDevLock ()
++    let mutable v = int (kRd64 t 8<bytes>)
++    if v < lyrVectorFirst then v <- lyrVectorFirst
++    while v <= lyrVectorLast && lyrVectorReserved v do
++        v <- v + 1
++    kWr64 t 8<bytes> (int64 (v + 1))
++    lyrDevUnlock ()
++    if v > lyrVectorLast then failwith "vectorAlloc: no free interrupt vector"
++    v * 1<vector>
++/// Program the device's MSI capability (one message) for vector on the CPU whose LAPIC
++/// id is apicId (as msixSetVector) and enable it. false = the device has no MSI capability.
++let msiProgram (b: Bdf) (vector: int<vector>) (apicId: int) : bool =
++    let c = int (pciCapFind b 0x05)
++    if c = 0 then false
++    else
++        let ctl = pciRd16 b ((c + 2) * 1<regoff>)
++        let is64 = ctl &&& 0x80 <> 0
++        pciWr32 b ((c + 4) * 1<regoff>) (sx32 (4276092928L ||| (int64 (apicId &&& 255) <<< 12)))
++        if is64 then pciWr32 b ((c + 8) * 1<regoff>) 0
++        let dataOff = if is64 then c + 12 else c + 8
++        pciWr16 b (dataOff * 1<regoff>) (int vector &&& 255)
++        pciWr16 b ((c + 2) * 1<regoff>) ((ctl &&& ~~~0x70) ||| 1)   // one message + MSI enable
++        true
++
+ let dmaBufKAt (d: DmaBuf) (off: int64<bytes>) : KPtr = kAddL (dmaBufK d) off
+ let dmaBufAt (d: DmaBuf) (off: int64<bytes>) : DmaAddr = dmaOfDevice (int64 (dmaBufDma d) + int64 off)
+ /// A device address stored at index i of an array of 64-bit addresses (xHCI DCBAA, scratchpad arrays).
+--- a/scripts/test_vector_alloc.sh
++++ b/scripts/test_vector_alloc.sh
+@@ -0,0 +1,66 @@
++#!/usr/bin/env bash
++# Claimed test (RB8, dev.fs vectorAlloc): under fsc's JIT, vectorAlloc hands out 0x50..0xEF in order, skipping
++# every lyrVectorReserved vector (the fixed vectors still in drivers), 123 in all, the last 0xEF; no reserved
++# vector is ever returned. Same harness as test_dev.sh (page allocator stubbed over a heap array). msiProgram
++# is type-checked only.
++set -u
++R=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
++FSC=${FSC:-$("$R/tools/build/b" path fsc | tail -1)}
++W=$(mktemp -d -p "${TMPDIR:-$R/.cache}" vectest.XXXXXX) || exit 2
++trap 'rm -rf "$W"' EXIT
++qualify() { sed -E 's/(^|[^.A-Za-z0-9_])(rd8|rd16|rd32|rd64|wr8|wr16|wr32|wr64|in8|in16|in32|out8|out16|out32|sfence|mfence|pause|cli|hlt|rdtsc|structAt|physToKva)([ <])/\1Raw.\2\3/g'; }
++{ sed '1,2d' "$R/os/units.fs"
++  echo "module Raw ="; sed '1d' "$R/os/raw.fs" | sed 's/^/    /'
++  sed '1,2d' "$R/os/addr.fs"
++  sed '1,2d' "$R/os/time.fs" | grep -v '^open Raw$' | qualify
++  sed '1,2d' "$R/os/hw.fs" | grep -v '^open Raw$' | qualify
++  cat <<'FSX'
++// page.fs stand-ins (ring 0 only on the target): pages carved from a heap array, never reused
++let devTestArena : int64[] = Array.zeroCreate 20000
++let mutable devTestNext = ((Raw.objAddr devTestArena + 16L + 4095L) / 4096L) * 4096L
++let mutable devTestFail = false
++let pageAllocContiguousP (count: int) : PAddr =
++    if devTestFail then paddrOf 0L
++    else
++        let p = devTestNext
++        devTestNext <- devTestNext + int64 count * 4096L
++        paddrOf p
++let pageAllocContiguousK (count: int) : KPtr = kvaOfPaddr (pageAllocContiguousP count)
++let mutable devTestFreed = 0
++let pageFreeP (p: PAddr) = devTestFreed <- devTestFreed + 1
++let pageMapIdentityRangeP (p: PAddr) (bytes: int) : int = 0
++FSX
++  sed '1,2d' "$R/os/dev.fs" | grep -v '^open Raw$' | qualify
++  cat <<'FSX'
++let mutable vtBad = 0
++let mutable vtCount = 0
++let mutable vtLast = 0
++let mutable vtFirst12 = 0L
++while vtCount < 123 do
++    let v = int (vectorAlloc ())
++    if lyrVectorReserved v || v < 0x50 || v > 0xEF || v <= vtLast then vtBad <- vtBad + 1
++    if vtCount < 12 then vtFirst12 <- vtFirst12 * 3L + int64 v
++    vtLast <- v
++    vtCount <- vtCount + 1
++printfn "A %d" vtBad
++printfn "B %d" vtLast
++printfn "C %d" vtFirst12
++let mutable vtRes = 0
++let mutable vi = 0x50
++while vi <= 0xEF do
++    if lyrVectorReserved vi then vtRes <- vtRes + 1
++    vi <- vi + 1
++printfn "D %d" vtRes
++printfn "E %d" (if lyrVectorReserved 0x30 && lyrVectorReserved 0x78 && lyrVectorReserved 0xFF && lyrVectorReserved 0 && not (lyrVectorReserved 0x80) then 1 else 0)
++let vecTypeCheckOnly (b: Bdf) = msiProgram b (0x50 * 1<vector>) 0
++printfn "F 1"
++FSX
++} > "$W/vec_test.fsx"
++(cd "$W" && TMPDIR="$W" timeout 600 "$FSC" "$W/vec_test.fsx") > "$W/out.txt" 2>&1
++rc=$?
++got=$(grep -aE '^[A-F] -?[0-9]+$' "$W/out.txt" | tr '\n' ' ')
++want="A 0 B 239 C 21390632 D 37 E 1 F 1 "
++echo "got:  $got"; echo "want: $want"
++if [[ $rc -eq 0 && "$got" == "$want" ]]; then echo "VECTOR PASS"; exit 0; fi
++grep -avE '^\s*\[[0-9]+\] ' "$W/out.txt" | tail -15
++echo "VECTOR FAIL (fsc rc=$rc)"; exit 1

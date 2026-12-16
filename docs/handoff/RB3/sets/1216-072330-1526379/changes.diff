@@ -1,0 +1,73 @@
+--- a/os/rbt_prelude.fs
++++ b/os/rbt_prelude.fs
+@@ -331,3 +331,48 @@
+ /// become U+FFFD). Allocates.
+ [<CompilerIntrinsic("fsharp_string_from_utf8")>] // rbt-only
+ let strFromUtf8 (src: int64) (len: int64) : string = ""
++
++// Native-host runtime (rbt compiler/NativeHost; track RB3). Used only by the #if RBT bodies
++// of os/rt.fs and os/stubs.fs: nothing else may name them.
++/// Code address of rt_proc_entry (first switch into a fresh proc stack).
++[<CompilerIntrinsic("proc_entry_addr")>] // rbt-only
++let procEntryAddr () : int64 = 0L
++/// Code address of rt_closure_entry (native entry: RDI = {ctx; root index}, args RSI/RDX).
++[<CompilerIntrinsic("closure_entry_addr")>] // rbt-only
++let closureEntryAddr () : int64 = 0L
++/// Writes a 28-byte thunk at dst (executable) that enters rt_closure_entry with `record`;
++/// a plain SysV caller passes arg1 in RDI and arg2 in RSI.
++[<CompilerIntrinsic("closure_thunk_write")>] // rbt-only
++let closureThunkWrite (dst: int64) (record: int64) : unit = ()
++/// Calls raw machine code at `code` (SysV, args RDI/RSI/RDX, result RAX). The callee must
++/// not re-enter the calling heap.
++[<CompilerIntrinsic("call_raw1")>] // rbt-only
++let rtCallRaw1 (code: int64) (a: int64) : int64 = 0L
++[<CompilerIntrinsic("call_raw2")>] // rbt-only
++let rtCallRaw2 (code: int64) (a: int64) (b: int64) : int64 = 0L
++[<CompilerIntrinsic("call_raw3")>] // rbt-only
++let rtCallRaw3 (code: int64) (a: int64) (b: int64) (c: int64) : int64 = 0L
++/// Strong root table of the current heap (indices 0 .. roots-1).
++[<CompilerIntrinsic("root_set")>] // rbt-only
++let rtRootSet (index: int64) (value: 'a) : unit = ()
++[<CompilerIntrinsic("root_get")>] // rbt-only
++let rtRootGet (index: int64) : 'a = Unchecked.defaultof<'a>
++/// Registers a cleaner on `owner`; `cookie` lands in the fired list when owner dies.
++/// Returns 1, or 0 when the table is full.
++[<CompilerIntrinsic("cleaner_add")>] // rbt-only
++let rtCleanerAdd (owner: 'a) (cookie: int64) : int64 = 0L
++/// Collects the current heap now; returns the live bytes.
++[<CompilerIntrinsic("gc_collect")>] // rbt-only
++let rtGcCollect () : int64 = 0L
++/// Lays out a heap window [start, start+total) (header, ctx, literals, semispaces, tables)
++/// and returns its ctx address.
++[<CompilerIntrinsic("rt_heap_window_init")>] // rbt-only
++let rtHeapWindowInit (start: int64) (total: int64) (permSrc: int64) (permBytes: int64) (cleanerCap: int64) (roots: int64) : int64 = 0L
++/// Deep-copies `root` (plus the module record restricted to slotSet; moduleRec 0 = the
++/// current one, slotSet 0 = all slots) into the heap of dstCtx; returns the copy's address
++/// there, or 0 when it does not fit.
++[<CompilerIntrinsic("rt_copy_graph")>] // rbt-only
++let rtCopyGraph (root: 'a) (dstCtx: int64) (moduleRec: int64) (slotSet: int64) : int64 = 0L
++/// The module slot-set address the front end passes with a [<HeapEntry>] parameter f.
++[<CompilerIntrinsic("heap_entry_slots")>] // rbt-only
++let heapEntrySlots (f: 'a) : int64 = 0L
+--- a/scripts/test_rbt_prelude.sh
++++ b/scripts/test_rbt_prelude.sh
+@@ -71,6 +71,19 @@
+ let u8len : string -> int64 = strUtf8Length
+ let u8enc : string -> int64 -> int64 -> int64 = strUtf8Encode
+ let u8dec : int64 -> int64 -> string = strFromUtf8
++let pEntry : unit -> int64 = procEntryAddr
++let cEntry : unit -> int64 = closureEntryAddr
++let thunk : int64 -> int64 -> unit = closureThunkWrite
++let raw1 : int64 -> int64 -> int64 = rtCallRaw1
++let raw2 : int64 -> int64 -> int64 -> int64 = rtCallRaw2
++let raw3 : int64 -> int64 -> int64 -> int64 -> int64 = rtCallRaw3
++let rset : int64 -> (int64 -> int64) -> unit = rtRootSet
++let rget : int64 -> (int64 -> int64) = rtRootGet
++let cadd : string -> int64 -> int64 = rtCleanerAdd
++let gcc : unit -> int64 = rtGcCollect
++let hwin : int64 -> int64 -> int64 -> int64 -> int64 -> int64 -> int64 = rtHeapWindowInit
++let copyg : (unit -> unit) -> int64 -> int64 -> int64 -> int64 = rtCopyGraph
++let hslots : (unit -> unit) -> int64 = heapEntrySlots
+ printfn "PROBE OK"
+ EOF
+ if out=$(cd "$W" && dotnet fsi --quiet --nologo "$W/probe.fsx" 2>&1) && echo "$out" | grep -q "PROBE OK"; then

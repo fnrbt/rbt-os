@@ -1,0 +1,11 @@
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackZ/tmp/rb33b/scripts/test_stubs_rbt.sh	2026-12-16 11:44:01.011205131 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackZ/tlbfull/scripts/test_stubs_rbt.sh	2026-12-16 10:08:11.226779660 -0800
+@@ -42,7 +42,7 @@
+     m=re.search(r'let '+name+r' : byte\[\] =\s*\[\|(.*?)\|\]',src,re.S)
+     body=re.sub(r'//[^\n]*','',m.group(1))
+     return [int(t[:-2],0) for t in re.findall(r'0x[0-9A-Fa-f]+uy|\b0uy',body)]
+-checks={'stubWakeTemplate':[3,17],'stubWakeMaskTemplate':[3,17,33],'stubIsrTemplate':[37,53],'stubEnterTemplate':[5]}
++checks={'stubWakeTemplate':[3,17],'stubWakeMaskTemplate':[3,17,33],'stubIsrTemplate':[37,53],'stubEnterTemplate':[5],'stubTlbFlushTemplate':[27,41]}
+ ok=True
+ for n,offs in checks.items():
+     b=tmpl(n)

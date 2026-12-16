@@ -4,13 +4,23 @@
 # resumes after it.  Output: "[deqp] RESULT case Status detail".
 mkdir -p /tmp /run /var/tmp; export HOME=/tmp XDG_RUNTIME_DIR=/tmp MESA_SHADER_CACHE_DISABLE=1
 export EGL_PLATFORM=surfaceless
+# deqp dlopen()s "libEGL.so" for the display but calls eglChooseConfig through
+# the libEGL.so.1 it links: the alias must be the same file (a symlink), or ld.so
+# loads two libEGL instances and the second one does not know the display.
+for l in /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2; do
+    [ -e "$l" ] && ln -sf "$(basename "$l")" "${l%.*}"
+done
 TO=$(sed -n 1p /etc/deqp_params 2>/dev/null); TO=${TO:-1800}
 BATCH=$(sed -n 2p /etc/deqp_params 2>/dev/null); BATCH=${BATCH:-100}
+QPA=$(sed -n 3p /etc/deqp_params 2>/dev/null)
 CASE_TO=300
 start=$(cut -d. -f1 /proc/uptime)
 left() { echo $(( TO - ($(cut -d. -f1 /proc/uptime) - start) )); }
 n=0; while [ ! -e /dev/dri/renderD128 ] && [ $n -lt 30 ]; do sleep 1; n=$((n + 1)); done
 ARGS="--deqp-surface-width=256 --deqp-surface-height=256 --deqp-surface-type=pbuffer --deqp-gl-config-name=rgba8888d24s8ms0 --deqp-visibility=hidden --deqp-log-images=disable --deqp-log-shader-sources=disable --deqp-log-filename=/tmp/deqp.qpa"
+# qpa=1: keep the full deqp logs, images included, for the host (small lists only)
+[ "$QPA" = 1 ] && ARGS=$(echo "$ARGS" | sed 's/--deqp-log-images=disable/--deqp-log-images=enable/')
+: >/tmp/all.qpa
 
 # per module: the cases of that module, in list order
 grep '^dEQP-GLES2\.' /etc/deqp_cases >/tmp/todo.gles2
@@ -44,6 +54,7 @@ for m in gles2 gles3; do
             END { if (cur != "") print "[deqp] RESULT " cur " " (rc == 124 ? "Timeout" : "Crash") " rc=" rc }
         ' /tmp/out >/tmp/res
         cat /tmp/res
+        [ "$QPA" = 1 ] && cat /tmp/deqp.qpa >>/tmp/all.qpa 2>/dev/null
         grep -q '^FATAL\|^ERROR' /tmp/out && grep -m3 '^FATAL\|^ERROR' /tmp/out | sed 's/^/[deqp] log: /'
         # drop the cases with a result (and a crashed one) from the rest
         sed -n 's/^\[deqp\] RESULT \([^ ]*\) .*/\1/p' /tmp/res >/tmp/doneids
@@ -57,6 +68,9 @@ for m in gles2 gles3; do
     done
 done
 echo "[deqp] done"
+if [ "$QPA" = 1 ]; then
+    echo "[deqp] dump-begin qpa"; gzip -c /tmp/all.qpa | base64 | sed 's/^/[deqp-b64] /'; echo "[deqp] dump-end qpa"
+fi
 if [ -x /bin/drm_kms_probe ]; then
     /bin/drm_kms_probe /dev/dri/card0 -1 &
     n=0; while [ ! -e /kms_ready ] && [ "$n" -lt 60 ]; do sleep 1; n=$((n + 1)); done

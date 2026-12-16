@@ -1,0 +1,37 @@
+--- a/fakegpu/harness/check_all.sh
++++ b/fakegpu/harness/check_all.sh
+@@ -15,6 +15,10 @@
+ #   linux          Linux i915 strict verdict, in-QEMU, unseeded
+ #   os-gop         accept_os.sh on seed_gop_1024x768 (OS takeover + golden +
+ #                  Linux reverse check); its EFI is reused by the full tier
++#   os-virtio-desktop  the stock-QEMU desktop milestone: scripts/test_os_desktop.sh
++#                  with DEVICES="virtio bochs" (stock QEMU + OVMF, headless, no fake
++#                  GPU): typed command reaches the console, screen equals the goldens
++#                  fakegpu/harness/reference/os_desktop_{virtio,bochs}.png
+ # full: quick plus, for every fakegpu/harness/reference/seed_*.json,
+ #   os-<seed>      accept_os.sh SEED_STATE=<seed> (sink flags from the seed)
+ #   linux-<seed>   Linux strict verdict seeded with <seed>
+@@ -331,6 +335,15 @@
+     rm -rf "$d"; mkdir -p "$d"
+     SMP=$smp OS_KVM_WHERE=$where WORKDIR="$d" bash "$ROOT/scripts/os_kvm.sh"
+ }
++# The OS as a desktop on stock QEMU devices (virtio-gpu; bochs-display = the
++# GOP fallback): the user's stock-QEMU desktop milestone.  Uses the pinned EFI
++# when b pinned one (same os/files.txt).  No test script yet = SKIP.
++w_os_desktop() {  # dir
++    local d=$1
++    rm -rf "$d"; mkdir -p "$d"
++    [[ -f "$ROOT/scripts/test_os_desktop.sh" ]] || { echo "NOTE=no scripts/test_os_desktop.sh" >"$d.note"; return 77; }
++    DEVICES="virtio bochs" WORKDIR="$d" EFI="${B_PIN_EFI:-}" bash "$ROOT/scripts/test_os_desktop.sh"
++}
+ # long IGT lists (G3's gem BAT: ~240 s of tests + boot) get a longer budget
+ w_multi_linux_long() { TIMEOUT=900 GUEST_TIMEOUT=800 w_multi_linux "$@"; }
+ MULTI_ALL="gpu nvme ahci xhci-kbd nic touchpad"
+@@ -348,6 +361,7 @@
+ run_item fsc-tests   item_fsc_tests
+ run_item os-gop      w_os "$REF/seed_gop_1024x768.json" base
+ run_item multi-quick w_multi q35 "$MULTI_ALL"
++run_item os-virtio-desktop w_os_desktop
+ if [[ "$TIER" = "full" ]]; then
+     wait_all   # os-gop's EFI is reused by the matrix
+     for s in "$REF"/seed_*.json; do

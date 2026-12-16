@@ -1,0 +1,41 @@
+--- a/os/gt_main.fs
++++ b/os/gt_main.fs
+@@ -127,6 +127,19 @@
+         gtsQPollAll ()
+         gtWaitersPoll ()
+ 
++// Assemble the GT ISR handshake (gt_intel.fs gtEmitIsrGt) into its own page.
++let gtIsrBytesBuild () =
++    let pg = pageAlloc ()
++    if pg <> 0 then
++        let save = intelEmitP
++        intelEmitP <- pg
++        gtEmitIsrGt ()
++        let n = intelEmitP - pg
++        intelEmitP <- save
++        if n > 0 && n <= 2048 then
++            intelIsrExtraAddr <- pg
++            intelIsrExtraLen <- n
++
+ // Start the GT owner proc (Intel GPU bound).
+ let gtStart () =
+     if intelBar0 <> 0 && gtProcPid < 0 then
+@@ -140,12 +153,12 @@
+             memzero pg 4096
+             gtIrqFlag <- pg
+             gtIrqFlagPage <- pg
+-            // GT interrupt: our handshake bytes go into J's MSI stub; the
+-            // emitter runs here and now (kernel, at boot, by intelRebuildIsr),
+-            // never in another proc.  Armed by the GT proc after bring-up.
+-            intelIsrEmitExtra <- (fun () -> gtEmitIsrGt ())
+-            gtWantIrq <- intelRebuildIsr ()
+-            intelIsrEmitExtra <- (fun () -> ())
++            // GT interrupt: our handshake bytes (position independent) go
++            // into a page of ours as data; J's stub builder copies them into
++            // the MSI stub (intelIsrExtraAddr/Len, no closure crosses procs).
++            // Armed by the GT proc after bring-up.
++            gtIsrBytesBuild ()
++            gtWantIrq <- if intelIsrExtraLen > 0 then intelRebuildIsr () else 0
+             gtProcPid <- spawnWith 0 0 50 (fun () -> gtProcMain ())
+             putS "[GT] owner proc pid="
+             putd gtProcPid

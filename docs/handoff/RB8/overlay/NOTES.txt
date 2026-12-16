@@ -1,0 +1,41 @@
+RB8 unsubmitted overlays (wind-down 2026-12-16 ~11:45). Each subdir = one overlay, repo-relative paths.
+None of these is in a pending wave set. Description texts and run scripts: ../descs/.
+Landed since they were built (wave e801f8b): RB7, RB7.4, RB7.5, RB7.7, RB7.8, RB7.9. Drop landed tracks from --after.
+
+s2/    pci.fs step 2 (set name RB8.s2): ACPI parsing in pci.fs onto KPtr/PAddr with int<bytes> offsets,
+       acpiFindRsdp via rt_boot bootRsdp () first; acpiRsdpFromBootInfo removed; int acpi* globals kept.
+       State: builds (selftest's EFI-build claim PASSed at 10:41), lint claim PASS (RC-HOOK 21/21);
+       its 2 boot claims (test_boot_pci, SMP=4 test_boot_memmap) were still waiting for a VM when killed at wind-down.
+       NO .wave/base on purpose: pci.fs = baseline + chain (RB7.8, RB7.11, RB7.13, RB8.s5) + this edit
+       (w takes it as based on baseline + chain). Desc must keep the "REMOVES RB7.11: ... REMOVES RB7.13: ..." part
+       (it replaces 4 chain lines in acpiScanMap/acpiParseMcfg). Command: descs/run_s2.sh
+       (--after RB7.11,RB7.13,RB8.s5,RC.26; RC.22 is RC.22/1216-103716-2168102).
+       If RB7.11/RB7.13/RB8.s5 land first, the file may need a re-merge against the new baseline pci.fs.
+
+s3/    pci.fs step 3: MSI-X (msixEnable/msixSetEntry/msixUnmask) out of pci.fs into NEW os/pci_compat.fs, each tagged
+       `// RC-COMPAT: net.fs (N2/V), igc.fs (RB6/I), xhci.fs (U)`; MsixEntry struct removed;
+       scripts/test_raw_overlay_attr.sh drops pci.fs:MsixEntry. STALE: its pci.fs is the OLD s2 minus MSI-X
+       (pre-RB7.8 rebase). Rebuild as: s2/os/pci.fs minus the MSI-X section. Also needs os/files.txt:
+       pci_compat.fs right after dev.fs. Chain --after RB8.s2, RB7.2. Never built or tested.
+
+pb/    RB8.pb: rt.fs procBlock fast path (fsc branch reads ctx[224] = K's KC ProcBlock word, fallback procBlockOf
+       (selfPid ())) + rtCtxBindProc called from proc.fs procMakeCtx (zero + bind before the proc is runnable;
+       fixes the spawnProc post-READY rtProcBlockReset race). kernel.fs spawns rtCheckProc -> "[RT] proc block ok";
+       scripts/test_boot_rt_hooks.sh checks it. rt.fs is rebased on RB3.4 (clean 3-way merge).
+       State: selftest at 11:21 got lint PASS (RC-HOOK 13/13) and built; boot claim was waiting for a VM when killed.
+       First attempt was refused for dropping RB7.9's `if pid > 0L then rtProcBlockReset` line: the desc in
+       descs/pb_desc.txt now carries "REMOVES RB7.9: ...". Command: descs/run_pb.sh
+       (--after KC,RC.22,RB3.4,RB8; KC = KC/1216-104420-2469330, RB3.4 = RB3.4/1216-103828-2201449).
+       RB7.9 has landed, so the REMOVES is now against landed lines (still needed).
+
+irq/   irqWaitAlloc in rt.fs (IrqWait = int<irqwait>; counter at rt area +2048 + 8*vector; vectorAlloc + RB3's
+       isrWakeStub; irqWaitVector/irqWaitMask/irqWaitCount). rt.fs = pb's rt.fs + the IRQ section (after RB3.4's
+       F# entries section). proc.fs = pb's (stubsInit call removed: Z's TLB-shootdown set adds it, 2 pages/8192).
+       NOT built, NOT tested. Still needs os/files.txt: dev.fs moved between page.fs and rt.fs (order page, dev,
+       pci_compat, rt; RC-approved; put the files.txt line in --desc with REMOVES if it drops RC.19's placement).
+       Chain --after RB8.pb, RB3.3, RB3.4, RB8.vec, Z's set (ask Z a095e175d10131411 for its id). Then send WF the id.
+
+rb7kx/ os/rbt_prelude.fs + cpuCmpxchg64 / cpuReadFlags stubs right after cpuXchg64 (RC's exact lines and marking).
+       NOT tested. Claim: bash scripts/test_rbt_prelude.sh. Chain --after KX (K's id; KX was being re-selftested
+       --after KB at wind-down). Base 9e90d4d7d41553a1 is old: RB7 has landed, so rebase onto current baseline first
+       (the only edit is the 6 inserted lines). KX marks the stubs pending-rbt so this order stays green.

@@ -1,0 +1,113 @@
+/// IH (OSSSYS 4.1.0, vega10_ih): the interrupt handler ring.  Engines post
+/// 32-byte IVs; the IH writes them to ring 0 in system memory (MC_SPACE =
+/// physical), DMA-writes the write pointer to its writeback address and
+/// signals MSI/MSI-X/INTx.  The driver returns the read pointer through the
+/// IH doorbell (BIF_IH_DOORBELL_RANGE).  An APU has ring 0 only.
+namespace FakeAmd
+
+open System
+open System.Buffers.Binary
+open FakeAmd.RavenRegs
+
+/// SOC15 IH client ids (include/soc15_ih_clientid.h).
+module IhClient =
+    let IH = 0x00
+    let DCE = 0x04
+    let SDMA0 = 0x08
+    let VCN = 0x10
+    let VMC = 0x12
+    let GRBM_CP = 0x14
+    let DF = 0x17
+    let UTCL2 = 0x1B
+
+[<Struct>]
+type Iv =
+    { Client: int; Src: int; RingId: int; Vmid: int; VmidSrc: int; Pasid: int
+      Data0: uint32; Data1: uint32; Data2: uint32; Data3: uint32 }
+
+module Iv =
+    let make client src ring =
+        { Client = client; Src = src; RingId = ring; Vmid = 0; VmidSrc = 0; Pasid = 0
+          Data0 = 0u; Data1 = 0u; Data2 = 0u; Data3 = 0u }
+
+type Ih4(ctx: Ctx, mem: PhysMem) =
+    inherit IpBlock(ctx, OSSSYS)
+    let r = ctx.Regs
+    let mutable wptr = 0u            // byte offset in the ring
+    let mutable overflow = false
+    let mutable posted = 0L
+    let mutable dropped = 0L
+    let cntl () = r.[Osssys.IH_RB_CNTL]
+    let enabled () = cntl () &&& 1u <> 0u && cntl () &&& (1u <<< 17) <> 0u
+    let ringSize () = 4u <<< int ((cntl () >>> 1) &&& 0x1Fu)        // RB_SIZE = log2(dwords)
+    let ringBase () = (uint64 r.[Osssys.IH_RB_BASE] <<< 8) ||| (uint64 (r.[Osssys.IH_RB_BASE_HI] &&& 0xFFu) <<< 40)
+    let wbAddr () = uint64 (r.[Osssys.IH_RB_WPTR_ADDR_LO] &&& 0xFFFFFFFCu) ||| (uint64 (r.[Osssys.IH_RB_WPTR_ADDR_HI] &&& 0xFFFFu) <<< 32)
+    let rptr () = r.[Osssys.IH_RB_RPTR] &&& 0x3FFFCu
+    let wptrReg () = wptr ||| (if overflow then 1u else 0u)
+    let raise () = ctx.Host.RaiseVector 0
+    let writeback () =
+        if cntl () &&& (1u <<< 8) <> 0u then mem.Write32(wbAddr (), wptrReg ())
+    let entry = Array.zeroCreate<byte> 32
+
+    member _.Posted = posted
+    member _.Dropped = dropped
+
+    /// Post one IV (from any engine).  Dropped while the ring is disabled.
+    member this.Post(iv: Iv) =
+        if not (enabled ()) then dropped <- dropped + 1L
+        else
+            let size = ringSize ()
+            let next = (wptr + 32u) % size
+            if next = rptr () then
+                // ring full: real IH sets RB_OVERFLOW (if WPTR_OVERFLOW_ENABLE) and drops
+                if cntl () &&& (1u <<< 16) <> 0u then overflow <- true
+                dropped <- dropped + 1L
+                writeback ()
+                raise ()
+            else
+                let ts = uint64 (ctx.Clock.NowNs() / 40L)        // 25 MHz GPU timestamp
+                let s = Span(entry)
+                BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(0), uint32 (iv.Client &&& 0xFF) ||| (uint32 (iv.Src &&& 0xFF) <<< 8) ||| (uint32 (iv.RingId &&& 0xFF) <<< 16) ||| (uint32 (iv.Vmid &&& 0xF) <<< 24) ||| (uint32 (iv.VmidSrc &&& 1) <<< 31))
+                BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(4), uint32 ts)
+                BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(8), uint32 (ts >>> 32) &&& 0xFFFFu)
+                BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(12), uint32 (iv.Pasid &&& 0xFFFF))
+                BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(16), iv.Data0)
+                BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(20), iv.Data1)
+                BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(24), iv.Data2)
+                BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(28), iv.Data3)
+                mem.Write(ringBase () + uint64 wptr, entry, 0, 32) |> ignore
+                wptr <- next
+                r.[Osssys.IH_RB_WPTR] <- wptrReg ()
+                posted <- posted + 1L
+                writeback ()
+                raise ()
+
+    /// The PASID the driver bound to (vmid, hub) through IH_VMID_n_LUT[_MM].
+    member _.PasidOf(vmid: int, mmhub: bool) =
+        int (r.[(if mmhub then Osssys.IH_VMID_0_LUT_MM else Osssys.IH_VMID_0_LUT) + vmid] &&& 0xFFFFu)
+
+    /// Doorbell write in the IH range: the new read pointer.
+    member _.DoorbellRptr(v: uint32) =
+        r.[Osssys.IH_RB_RPTR] <- v
+        // RPTR_REARM: fire again while entries remain (MSI edge would be lost otherwise)
+        if enabled () && cntl () &&& (1u <<< 21) <> 0u && (v &&& 0x3FFFCu) <> wptr then raise ()
+
+    override _.Reset() =
+        wptr <- 0u; overflow <- false
+        for a in [ Osssys.IH_RB_BASE; Osssys.IH_RB_BASE_HI; Osssys.IH_RB_WPTR_ADDR_HI; Osssys.IH_RB_WPTR_ADDR_LO
+                   Osssys.IH_DOORBELL_RPTR; Osssys.IH_CNTL; Osssys.IH_STATUS ] do
+            r.Plain(a, 0u)
+        for v in 0 .. 15 do
+            r.Plain(Osssys.IH_VMID_0_LUT + v, 0u)
+            r.Plain(Osssys.IH_VMID_0_LUT_MM + v, 0u)
+        r.Plain(Osssys.IH_RB_CNTL, 0u)
+        r.OnWrite(Osssys.IH_RB_CNTL, fun a v ->
+            if v &&& 0x80000000u <> 0u then
+                overflow <- false
+                r.[Osssys.IH_RB_WPTR] <- wptrReg ()
+            r.[a] <- v)
+        r.Plain(Osssys.IH_RB_RPTR, 0u)
+        r.Plain(Osssys.IH_RB_WPTR, 0u)
+        r.OnRead(Osssys.IH_RB_WPTR, fun _ -> wptrReg ())
+        // software resets the write pointer while the ring is disabled
+        r.OnWrite(Osssys.IH_RB_WPTR, fun a v -> wptr <- v &&& 0x3FFFCu; overflow <- false; r.[a] <- v)

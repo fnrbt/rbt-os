@@ -1,7 +1,8 @@
 /// DP Display Stream Compression + FEC between the source's per-pipe VDSC
 /// engine and a DSC-capable external DP sink (sink knob dsc=1: a DP 1.4
 /// monitor advertising DSC 1.2 and FEC in DPCD 0x060-0x06F / 0x090), or a
-/// DSC eDP panel (--edp-knobs dsc=1: eDP 1.4, DSC 1.2, no FEC: eDP has none).
+/// DSC eDP panel (--edp-knobs dsc=1: eDP 1.4, DSC 1.2, no FEC: eDP has none;
+/// judged on the transcoder that selects DDI A).
 ///
 ///   source  DSS_CTL2(pipe) VDSC0_ENABLE (ICL_PIPE_DSS_CTL2: 0x78204 + 0x200 *
 ///           (pipe - 1)), PPS registers (plain), VIDEO_DIP_CTL VDIP_ENABLE_PPS
@@ -50,6 +51,7 @@ let capByte (k: DpSink) (a: int) : byte option =
         | 0x064 -> Some 0x0Buy        // 1, 2, 4 slices
         | 0x065 -> Some 0x00uy        // line buffer 9 bits
         | 0x066 -> Some 0x01uy        // block prediction
+        | 0x067 when k.IsEdp -> Some 0xC0uy   // eDP: max compressed 12 bpp (u6.4, 0x067/0x068)
         | 0x069 -> Some 0x01uy        // RGB
         | 0x06A -> Some 0x06uy        // 8, 10 bpc
         | 0x06B -> Some 0xEEuy        // peak throughput 1000 MP/s (modes 0, 1)
@@ -66,13 +68,14 @@ let private drivingTrans (g: Gpu) =
         let func = g.U32(I915_TRANS_DDI_FUNC_CTL t)
         func &&& (1u <<< 31) <> 0u && (func >>> 27) &&& 0xFu = g.ExtDdiSelect)
 
-/// TRANSCODER_EDP: TRANS_DDI_FUNC_CTL_EDP, its pipe (EDP_INPUT_SELECT), VIDEO_DIP_CTL.
-let private EDP_FUNC_CTL = 0x6F400
-let private EDP_DIP_CTL = 0x6F200
-let private edpPipe (g: Gpu) =
-    let func = g.U32 EDP_FUNC_CTL
-    if func &&& (1u <<< 31) = 0u then None
-    else match (func >>> 12) &&& 7u with 0u | 4u -> Some 0 | 5u -> Some 1 | 6u -> Some 2 | 7u -> Some 3 | _ -> None
+/// The transcoder driving the eDP panel on DDI A.  TGL+ has no
+/// TRANSCODER_EDP: the panel gets an ordinary transcoder A..D whose
+/// TRANS_DDI_FUNC_CTL port select is DDI A (TGL encoding port + 1 = 1).
+let private edpTrans (g: Gpu) =
+    seq { 0 .. 3 }
+    |> Seq.tryFind (fun t ->
+        let func = g.U32(I915_TRANS_DDI_FUNC_CTL t)
+        func &&& (1u <<< 31) <> 0u && (func >>> 27) &&& 0xFu = 1u)
 
 let private fecOnWire (g: Gpu) (k: DpSink) =
     match drivingTrans g with
@@ -133,5 +136,5 @@ let onVblank (g: Gpu) (pipe: int) =
         | _ -> ()
     | _ -> ()
     let e = g.Edp
-    if e.Knobs.Dsc && edpPipe g = Some pipe && g.U32 0x64000 &&& I915_DDI_BUF_CTL_ENABLE_BIT <> 0u then
-        judge g e pipe EDP_DIP_CTL false
+    if e.Knobs.Dsc && edpTrans g = Some pipe && g.U32 0x64000 &&& I915_DDI_BUF_CTL_ENABLE_BIT <> 0u then
+        judge g e pipe (videoDipCtl pipe) false

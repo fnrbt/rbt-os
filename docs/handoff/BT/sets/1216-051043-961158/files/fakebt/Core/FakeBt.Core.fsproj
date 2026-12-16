@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Emulated Bluetooth controllers (Intel AX211 BT 8087:0033, MediaTek MT7922 BT) on USB, the BT air medium and simulated remote devices. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>FakeBt.Core</AssemblyName>
+    <RootNamespace>FakeBt</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarnOn>3390</WarnOn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Clock.fs" />
+    <Compile Include="Bytes.fs" />
+    <Compile Include="Crypto.fs" />
+    <Compile Include="Hci.fs" />
+    <Compile Include="Air.fs" />
+    <Compile Include="Identity.fs" />
+    <Compile Include="Chips.fs" />
+    <Compile Include="Controller.fs" />
+    <Compile Include="Intel.fs" />
+    <Compile Include="UsbDevice.fs" />
+    <Compile Include="Mtk.fs" />
+    <Compile Include="Profiles/Ax211Bt.gen.fs" />
+    <Compile Include="Profiles/Mt7922Bt.gen.fs" />
+    <Compile Include="Peer.fs" />
+    <Compile Include="Device.fs" />
+  </ItemGroup>
+</Project>

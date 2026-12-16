@@ -1,0 +1,62 @@
+diff -ruN a/os/rbt_prelude.fs b/os/rbt_prelude.fs
+--- a/os/rbt_prelude.fs	2026-12-16 11:09:53.403991429 -0800
++++ b/os/rbt_prelude.fs	2026-12-16 11:09:53.419579227 -0800
+@@ -335,6 +335,11 @@
+ /// become U+FFFD). Allocates.
+ [<CompilerIntrinsic("fsharp_string_from_utf8")>] // rbt-only
+ let strFromUtf8 (src: int64) (len: int64) : string = ""
++/// The UTF-16 code unit of s at i, with no bounds check (0 <= i < s.Length is the caller's duty;
++/// outside it the result is undefined). Non-allocating and non-throwing, so [<NoAlloc>] code may
++/// use it where s.[i] (bounds-checked, may throw) is rejected. (rbt 11503d06, RB2)
++[<CompilerIntrinsic("str_char_unchecked")>] // rbt-only
++let strCharUnchecked (s: string) (i: int) : int = 0
+ 
+ // Native-host runtime (rbt compiler/NativeHost; track RB3). Used only by the #if RBT bodies
+ // of os/rt.fs and os/stubs.fs: nothing else may name them.
+diff -ruN a/os/rt_str.fs b/os/rt_str.fs
+--- a/os/rt_str.fs	2026-12-16 11:09:53.404059468 -0800
++++ b/os/rt_str.fs	2026-12-16 11:09:53.419774207 -0800
+@@ -21,6 +21,8 @@
+ /// points up to byte i: no buffer, no allocation, exact for any text (the same
+ /// bytes as the fsc branch). O(i) per call, so a loop over every byte is
+ /// quadratic: fine for short names and messages; use strCopyBytes for long text.
++/// Reads code units with strCharUnchecked (every index is < s.Length), so it neither throws nor
++/// allocates: base.fs putS on the [<NoAlloc>] console path uses it.
+ let strByteAt (s: string) (i: int) : int =
+     let n = s.Length
+     let mutable pos = 0
+@@ -28,10 +30,10 @@
+     let mutable res = 0
+     let mutable found = false
+     while not found && k < n && i >= 0 do
+-        let mutable c = int s.[k]
++        let mutable c = strCharUnchecked s k
+         let mutable units = 1
+-        if c >= 0xD800 && c < 0xDC00 && k + 1 < n && int s.[k + 1] >= 0xDC00 && int s.[k + 1] < 0xE000 then
+-            c <- 0x10000 + ((c - 0xD800) <<< 10) + (int s.[k + 1] - 0xDC00)
++        if c >= 0xD800 && c < 0xDC00 && k + 1 < n && strCharUnchecked s (k + 1) >= 0xDC00 && strCharUnchecked s (k + 1) < 0xE000 then
++            c <- 0x10000 + ((c - 0xD800) <<< 10) + (strCharUnchecked s (k + 1) - 0xDC00)
+             units <- 2
+         elif c >= 0xD800 && c < 0xE000 then
+             c <- 0xFFFD
+diff -ruN a/scripts/test_base_noalloc_rbt.sh b/scripts/test_base_noalloc_rbt.sh
+--- a/scripts/test_base_noalloc_rbt.sh	2026-12-16 11:09:53.405845422 -0800
++++ b/scripts/test_base_noalloc_rbt.sh	2026-12-16 11:09:53.419986439 -0800
+@@ -3,8 +3,7 @@
+ # stay [<NoAlloc>]-clean. The pinned rbtc (--kernel --define RBT --define ADDR64) compiles the layer
+ # files up to base.fs plus a probe that passes a function calling putc/putd/putx/putx32/putx16/putx8/
+ # nl/putcNow/putFlush to a [<NoAllocArg>] parameter, so rbtc checks that whole call graph for
+-# allocation. putS is not covered yet: rbt string reads are bounds-checked (a possible exception
+-# allocation) until rt_str.fs has an unchecked reader (RB2). Also: base.fs uses no raw intrinsics
++# allocation, putS included (rt_str.fs reads code units with strCharUnchecked). Also: base.fs uses no raw intrinsics
+ # (port/ptr/xchg/objAddr): the layer (hw.fs, addr.fs, rt_str.fs) only.
+ set -u
+ R=$(cd "$(dirname "$0")/.." && pwd)
+@@ -22,6 +21,7 @@
+ [<NoAlloc>]
+ let console (x: int) =
+     putc 65
++    putS "panic: \u00e9\n"
+     putd x
+     putd (-x)
+     putx x

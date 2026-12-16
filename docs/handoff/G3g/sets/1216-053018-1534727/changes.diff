@@ -1,0 +1,69 @@
+--- a/fakegpu/Core/Guc.fs
++++ b/fakegpu/Core/Guc.fs
+@@ -546,11 +546,13 @@
+ 
+ let write (g: Gpu) (reg: int) (v: uint32) : bool =
+     let gs = state g
+-    if reg = GUC_WOPCM_SIZE then
+-        if g.U32 reg &&& 1u = 0u then g.Put(reg, (v &&& 0xFFFFF000u) ||| 1u)       // write-once, locks
+-        true
+-    elif reg = DMA_GUC_WOPCM_OFFSET then
+-        if g.U32 reg &&& 1u = 0u then g.Put(reg, (v &&& 0xFFFFC002u) ||| 1u)       // write-once, valid
++    if reg = GUC_WOPCM_SIZE || reg = DMA_GUC_WOPCM_OFFSET then
++        // Write-once: the first write latches and sets bit 0 (SIZE: locked,
++        // OFFSET: valid); later writes are ignored until a full reset.
++        let old = g.U32 reg
++        let keep = if reg = GUC_WOPCM_SIZE then 0xFFFFF000u else 0xFFFFC002u
++        if old &&& 1u = 0u then g.Put(reg, (v &&& keep) ||| 1u)
++        log g gs ($"WOPCM 0x{reg:x} write 0x{v:x}: 0x{old:x} -> 0x{g.U32 reg:x}")
+         true
+     elif reg = DMA_CTRL then
+         let mask = v >>> 16
+--- a/fakegpu/Core/Tests/Tests.fs
++++ b/fakegpu/Core/Tests/Tests.fs
+@@ -1546,6 +1546,28 @@
+     h2.M.BarRead(2, 0x40UL, b, 0, 1)
+     checkEq "no-aperture plain" 9uy b.[0]
+ 
++let testWopcm () =
++    // GUC_WOPCM_SIZE / DMA_GUC_WOPCM_OFFSET: the first write latches and sets
++    // the lock / valid bit; later writes are ignored. i915 writes the size
++    // without bit 0 and verifies (size | LOCKED) on read-back.
++    let seed = IO.Path.Combine(__SOURCE_DIRECTORY__, "../../harness/reference/seed_laptop_edp1920x1080_tc1dp2560x1440.json")   // GOP-only handoff (display state only)
++    let cases =
++        [ "adl-s", (fun (o: ModelOptions) -> o)
++          "adl-p", (fun _ -> { ModelOptions.parse (Array.append canonicalArgv [| "--platform"; "adl-p" |]) with DisableTimers = true })
++          if IO.File.Exists seed then
++              "seed", (fun _ -> { ModelOptions.parse (Array.append canonicalArgv [| "--seed-state"; seed |]) with DisableTimers = true }) ]
++    for (name, f) in cases do
++        let h = Harness(f)
++        checkEq (name + " wopcm size reset") 0u (h.R32 0xC050)
++        h.W32(0xC050, 0x163000u)
++        checkEq (name + " wopcm size locks") 0x163001u (h.R32 0xC050)
++        h.W32(0xC050, 0x100000u)
++        checkEq (name + " wopcm size write-once") 0x163001u (h.R32 0xC050)
++        h.W32(0xC340, 0x200000u ||| 2u)
++        checkEq (name + " wopcm offset valid") 0x200003u (h.R32 0xC340)
++        h.W32(0xC340, 0x300000u)
++        checkEq (name + " wopcm offset write-once") 0x200003u (h.R32 0xC340)
++
+ let testAdlp () =
+     let adlpArgs extra = Array.concat [ canonicalArgv; [| "--platform"; "adl-p" |]; extra ]
+     let o = ModelOptions.parse (adlpArgs [||])
+@@ -1944,7 +1966,7 @@
+     check "bar32" (h2.M.Bars |> List.forall (fun x -> not x.Is64 && not x.Prefetchable))
+ 
+ let testStolenSeed () =
+-    let seed = "/home/dave/Dev/fsc/fakegpu/harness/reference/seed_gop_1024x768.json"
++    let seed = System.IO.Path.Combine(__SOURCE_DIRECTORY__, "../../harness/reference/seed_gop_1024x768.json")
+     let o = ModelOptions.parse (Array.append canonicalArgv [| "--seed-state"; seed |])
+     checkEq "seed adopts stolen mb" 128 o.StolenMb
+     checkEq "seed adopts stolen base" 0x28000000UL o.StolenBase
+@@ -2169,6 +2191,7 @@
+     testDsc ()
+     testBars ()
+     testAdlp ()
++    testWopcm ()
+     testTc ()
+     testTcHotplug ()
+     testDpt ()

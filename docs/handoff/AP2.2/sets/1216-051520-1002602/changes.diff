@@ -1,0 +1,40 @@
+--- a/fakegpu/harness/check_all.sh
++++ b/fakegpu/harness/check_all.sh
+@@ -28,6 +28,8 @@
+ #                  boots (Linux; IGT kms lists on ADL-S/ADL-P, G3 GEM, G2 PM)
+ #   multi-*        full tier: pc variant, dual-pipe / 4K GPU sets, storage,
+ #                  nic and touchpad alone.  Unbuilt device models are SKIP.
++#   fch-core-tests full tier: fakefch/Core/Tests (AMD FCH GPIO/I2C model unit
++#                  tests; build output under the check dir, not the tree)
+ #   linux-q35, linux-q35-<seed>  the same on MACHINE=q35 + OVMF (BARs above
+ #                  4G) for gop_1024x768, edp1920x1080_dp2560x1440, edp_3840x2160
+ #   os-q35-<seed>  accept_os.sh MACHINE=q35 on those three seeds (golden +
+@@ -166,6 +168,20 @@
+     return $rc
+ }
+ 
++item_fch_core_tests() {
++    local d=$1; mkdir -p "$d"
++    [[ -f fakefch/Core/Tests/FakeFch.Core.Tests.fsproj ]] || { echo "no fakefch tree"; return 77; }
++    if ! tools/build/dn build fakefch/Core/Tests/FakeFch.Core.Tests.fsproj -c Release \
++            --artifacts-path "$d/art" -nodeReuse:false -v q >"$d/build.log" 2>&1; then
++        grep -E "error" "$d/build.log" | head -n 20; echo "fakefch Core tests do not build"; return 1
++    fi
++    local dll; dll=$(find "$d/art" -name FakeFch.Core.Tests.dll -path "*bin*" | head -n 1)
++    dotnet "$dll" 2>&1 | tail -n 40
++    local rc=${PIPESTATUS[0]}
++    rm -rf "$d/art"
++    return $rc
++}
++
+ item_regs_check() {
+     local d=$1; mkdir -p "$d"
+     if [[ -r "${B_PIN_REGSCHECK:-}" ]]; then
+@@ -369,6 +385,7 @@
+     run_item multi-storage  w_multi q35 "nvme ahci xhci-kbd"
+     run_item multi-nic      w_multi q35 "nic"
+     run_item multi-touchpad w_multi q35 "touchpad"
++    run_item fch-core-tests item_fch_core_tests
+     # GPU areas: KMS (ADL-S, ADL-P), GEM (G3's gemtest + IGT gem BAT list), PM (G2)
+     run_item igt-kms-adls   w_multi_linux q35 "igt:kms"
+     run_item igt-kms-adlp   w_multi_linux q35 "igt:kms,platform=adl-p"

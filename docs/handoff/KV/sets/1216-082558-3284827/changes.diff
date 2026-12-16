@@ -1,0 +1,86 @@
+--- a/compiler/Lower.fs
++++ b/compiler/Lower.fs
+@@ -1382,6 +1382,23 @@
+                 | _ -> None
+             else None)
+     match intrinsicName with
++    | Some "overlay_size_of" ->
++        // overlaySizeOf<'T> (): byte span of a [<Struct>] layout record, a
++        // compile-time constant: max over fields of offset + container width
++        // (no tail padding; bitfield containers count as 4 bytes)
++        let tyName =
++            match tyArgs with
++            | [t] ->
++                let rec strip (t: FSharpType) = if t.IsAbbreviation then strip t.AbbreviatedType else t
++                let t = strip t
++                if t.HasTypeDefinition then t.TypeDefinition.DisplayName else t.Format(FSharpDisplayContext.Empty)
++            | _ -> "?"
++        match structLayouts.TryGetValue tyName with
++        | true, fields ->
++            let size = fields |> Seq.fold (fun acc (KeyValue(_, f)) -> max acc (f.Offset + f.Width)) 0
++            Lit(LInt (int64 size))
++        | _ ->
++            failwithf "overlaySizeOf<%s>: not a [<Struct>] layout record (only struct records declared before the call have a layout)" tyName
+     | Some "struct_at" ->
+         match loweredArgs with [a] -> a | _ -> Builtin("struct_at", loweredArgs)
+     | Some builtinName ->
+--- a/compiler/Main.fs
++++ b/compiler/Main.fs
+@@ -243,6 +243,10 @@
+ [<CompilerIntrinsic("cpu_stgi")>]
+ let cpuStgi () : unit = ()
+ 
++/// Byte span of a [<Struct>] layout record (max field offset + width, no tail
++/// padding), a compile-time constant: overlaySizeOf<MyRegs> ()
++[<CompilerIntrinsic("overlay_size_of")>]
++let overlaySizeOf<'T> () : int = 0
+ [<CompilerIntrinsic("struct_at")>]
+ let structAt<'T> (addr: int) : 'T = Unchecked.defaultof<'T>
+ 
+@@ -1224,6 +1228,10 @@
+ let cpuClgi () : unit = ()
+ [<CompilerIntrinsic("cpu_stgi")>]
+ let cpuStgi () : unit = ()
++/// Byte span of a [<Struct>] layout record (max field offset + width, no tail
++/// padding), a compile-time constant: overlaySizeOf<MyRegs> ()
++[<CompilerIntrinsic("overlay_size_of")>]
++let overlaySizeOf<'T> () : int = 0
+ [<CompilerIntrinsic("struct_at")>]
+ let structAt<'T> (addr: int) : 'T = Unchecked.defaultof<'T>
+ 
+--- a/compiler/tests/test_overlay_size_of.fsx
++++ b/compiler/tests/test_overlay_size_of.fsx
+@@ -0,0 +1,33 @@
++// overlaySizeOf<'T> (): byte span of a [<Struct>] layout record, a
++// compile-time constant (max field offset + width, no tail padding; agreed
++// with RC/RB7 as the rbt RawOverlay.layoutSize rule).
++[<Struct>]
++type AB = { A: int; B: int64 }                 // B aligned to 8 -> 16
++[<Struct>]
++type Bits3 = { [<Bits 3>] X: int; [<Bits 5>] Y: int; Z: byte }   // container 0..3, Z at 4 -> 5
++[<Struct>]
++type Tail = { L: int64; S: byte }              // no tail padding -> 9
++[<Struct>]
++type Wide = { [<Bits 30>] P: int; [<Bits 4>] Q: int }            // second container 4..7 -> 8
++[<Struct>]
++type Mixed = { M8: byte; M16: int16; mutable M32: int; M64: int64 }       // 0,2,4,8 -> 16
++type AliasAB = AB
++let mutable fails = 0
++let check (name: string) (got: int) (want: int) =
++    if got <> want then
++        printfn "FAIL %s: got %d want %d" name got want
++        fails <- fails + 1
++check "AB" (overlaySizeOf<AB> ()) 16
++check "Bits3" (overlaySizeOf<Bits3> ()) 5
++check "Tail" (overlaySizeOf<Tail> ()) 9
++check "Wide" (overlaySizeOf<Wide> ()) 8
++check "Mixed" (overlaySizeOf<Mixed> ()) 16
++check "alias" (overlaySizeOf<AliasAB> ()) 16
++// a stride computed from it
++let buf = Array.zeroCreate<int64> 8
++let base0 = objAddr buf + 16
++let stride = overlaySizeOf<Mixed> ()
++let mutable r1 = structAt<Mixed> (base0 + stride)
++r1.M32 <- 0x5A5A
++check "stride" (ptrRead32 (base0 + stride + 4)) 0x5A5A
++if fails = 0 then printfn "overlaySizeOf ok" else failwithf "%d overlaySizeOf check(s) failed" fails

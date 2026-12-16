@@ -1,0 +1,15 @@
+amd_pmc model plan (track AP), Linux v7.0 drivers/platform/x86/amd/pmc + arch/x86/kernel/amd_node.c
+- needs guest CPU X86_FEATURE_ZEN (TCG -cpu EPYC-v4 / KVM -cpu host on AMD host)
+- Q5: -global mch.x-alt-id=1022:1630 (cezanne/renoir) or 1022:15d0 (picasso) -global mch.x-alt-model=fakefch0
+  switch from \_SB._INI via aux I/O port write (model export fakegpu_aux_io_*) -> ext->host_bridge_switch(opaque,1)
+  amd_smn_init: host-bridge class 0600 devfn 0 vendor AMD; reserves config; amd_num_nodes()
+- hostcfg 0x60 index / 0x64 data: SMN 0x13B102E8 -> base lo (bits 31:20 used), 0x13B102EC -> hi (bits 15:0)
+  regbase = base + 0x10000, map 0x1000: msg reg smu_msg (0x538 PCO/RN/CZN), arg 0x9BC, resp 0x980
+  scratch CZN idlemask 0x94 (SMU >= 55.37)
+- ACPI: AMDI0005 (picasso) / AMDI0006 (cezanne) with LPS0 _DSM AMD UUID e3f32452-febc-43ce-9039-932122d37721
+  (+ microsoft uuid?) ; s2idle via echo freeze > /sys/power/state, wake by RTC/GPIO
+- messages: GETSMUVERSION 2 (not PCO), OS_HINT (PCO 0x3 / RN 0x... see pmc.h enum), LOG_GETDRAM_ADDR_HI/LO 4/5,
+  LOG_START 6, LOG_RESET 7, LOG_DUMP_DATA 8, GET_SUP_CONSTRAINTS 9; results 0x1 OK
+- RN/CZN smu metrics table in "DRAM" at addr from msgs 4/5: provide aux MMIO window (struct smu_metrics in pmc.h)
+- debugfs: smu_fw_info, s0ix_stats, amd_pmc_idlemask ; /sys/kernel/debug/amd_pmc/*, /sys/power/suspend_stats
+- verdict: pmc probe ok, SMU version line, s2idle cycle with "Last suspend ... deepest", residency counters advance

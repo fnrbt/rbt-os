@@ -1,0 +1,48 @@
+--- a/fakegpu/Core/Options.fs
++++ b/fakegpu/Core/Options.fs
+@@ -242,6 +242,11 @@
+                 | "--ext-unplugged" -> o <- { o with ExtUnplugged = true }
+                 | _ -> ()
+             i <- i + 1
++        // A seed that is not there is an error, not a cold boot: the seed
++        // helpers below would otherwise quietly fall back to defaults.
++        match o.SeedState with
++        | Some path when not (IO.File.Exists path) -> failwith ("--seed-state " + path + ": file not found")
++        | _ -> ()
+         // A seed carries the firmware's stolen-memory config (its framebuffer
+         // lives there): adopt it unless --stolen-mb was given explicitly.
+         let explicitStolen = argv |> Array.exists (fun a -> a = "--stolen-mb" || a.StartsWith "--stolen-mb=")
+--- a/fakegpu/Core/Tests/Tests.fs
++++ b/fakegpu/Core/Tests/Tests.fs
+@@ -1943,8 +1943,30 @@
+     let h2 = Harness(fun o -> { o with Bar32 = true })
+     check "bar32" (h2.M.Bars |> List.forall (fun x -> not x.Is64 && not x.Prefetchable))
+ 
++/// A file under fakegpu/harness/reference.  A b-built or staged test binary
++/// runs where its compile-time source dir no longer exists, so look in
++/// $FAKEGPU_REF first, then fakegpu/harness/reference under every ancestor of
++/// the cwd and of the test binary (the gate runs from the repo root), and only
++/// then next to this source file.  A missing file is an error naming every
++/// place tried, never a silent skip.
++let referenceFile (name: string) =
++    let rel = System.IO.Path.Combine("fakegpu", "harness", "reference", name)
++    let rec ancestors (d: string) =
++        if isNull d then [] else System.IO.Path.Combine(d, rel) :: ancestors (System.IO.Path.GetDirectoryName d)
++    let cands =
++        [ match System.Environment.GetEnvironmentVariable "FAKEGPU_REF" with
++          | null | "" -> ()
++          | d -> yield System.IO.Path.Combine(d, name)
++          yield! ancestors (System.IO.Path.GetFullPath System.Environment.CurrentDirectory)
++          yield! ancestors (System.IO.Path.GetFullPath System.AppContext.BaseDirectory)
++          yield System.IO.Path.GetFullPath(System.IO.Path.Combine(__SOURCE_DIRECTORY__, "../../harness/reference", name)) ]
++    match cands |> List.tryFind System.IO.File.Exists with
++    | Some f -> f
++    | None -> failwith ("reference file " + name + " not found; set FAKEGPU_REF to fakegpu/harness/reference. Tried: " + String.concat ", " cands)
++
+ let testStolenSeed () =
+-    let seed = System.IO.Path.Combine(__SOURCE_DIRECTORY__, "../../harness/reference/seed_gop_1024x768.json")
++    let seed = referenceFile "seed_gop_1024x768.json"
++    check "missing seed is an error" (try ModelOptions.parse (Array.append canonicalArgv [| "--seed-state"; seed + ".missing" |]) |> ignore; false with e -> e.Message.Contains(seed + ".missing"))
+     let o = ModelOptions.parse (Array.append canonicalArgv [| "--seed-state"; seed |])
+     checkEq "seed adopts stolen mb" 128 o.StolenMb
+     checkEq "seed adopts stolen base" 0x28000000UL o.StolenBase

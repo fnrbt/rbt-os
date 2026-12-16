@@ -645,9 +645,41 @@ static int cmp(const char *refp, const char *testp) {
     return bad ? 1 : 0;
 }
 
+/* every EGL config of the surfaceless display, and what a deqp-style
+   rgba8888d24s8 pbuffer request matches */
+static int configs(void) {
+    EGLDisplay d = EGL_NO_DISPLAY;
+    PFNEGLGETPLATFORMDISPLAYEXTPROC gpd = (void *)eglGetProcAddress("eglGetPlatformDisplayEXT");
+    if (gpd) d = gpd(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+    if (d == EGL_NO_DISPLAY) die("no surfaceless display");
+    EGLint maj, min;
+    if (!eglInitialize(d, &maj, &min)) die("eglInitialize");
+    EGLint n = 0;
+    eglGetConfigs(d, NULL, 0, &n);
+    printf("configs %d\n", n);
+    EGLConfig *all = calloc(n ? n : 1, sizeof *all);
+    eglGetConfigs(d, all, n, &n);
+    static const EGLint at[] = { EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE, EGL_ALPHA_SIZE, EGL_DEPTH_SIZE,
+        EGL_STENCIL_SIZE, EGL_SAMPLES, EGL_SURFACE_TYPE, EGL_RENDERABLE_TYPE, EGL_CONFIG_CAVEAT };
+    static const char *an[] = { "r", "g", "b", "a", "d", "s", "ms", "surf", "api", "caveat" };
+    for (int i = 0; i < n; i++) {
+        printf("cfg %d:", i);
+        for (int k = 0; k < 10; k++) { EGLint v = -1; eglGetConfigAttrib(d, all[i], at[k], &v); printf(" %s=%#x", an[k], v); }
+        printf("\n");
+    }
+    EGLint want[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8,
+        EGL_SAMPLES, 0, EGL_NONE };
+    EGLint m = 0;
+    eglChooseConfig(d, want, NULL, 0, &m);
+    printf("deqp rgba8888d24s8ms0 pbuffer matches %d\n", m);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 3 && !strcmp(argv[1], "render")) return render(argv[2], argc - 3, argv + 3);
     if (argc == 4 && !strcmp(argv[1], "cmp")) return cmp(argv[2], argv[3]);
+    if (argc == 2 && !strcmp(argv[1], "configs")) return configs();
     if (argc == 2 && !strcmp(argv[1], "list")) { for (int i = 0; i < NSCENES; i++) puts(scenes[i].name); return 0; }
     fprintf(stderr, "usage: glprobe render OUT [SCENE...] | cmp REF TEST | list\n");
     return 2;

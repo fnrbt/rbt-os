@@ -1,0 +1,15 @@
+G4 unsubmitted: ov4 = compositor kernels ids 8-12 (bgra_nv12, nv12_half, rrect_mask, blur_h_r8,
+blur_v_r8) on top of G4 (kernels 1-7). Full-file copies, repo-relative.
+
+State: built and tested 2026-12-15/16 on base bb5b678924e39d87 + J3c + G4 (+J3e):
+regen PASS, scripts/test_os_gk.sh adl-s and adl-p 144/144 bit-exact. Not submitted: main's
+instruction was to submit it --after G4,J3e once both LAND (neither has landed).
+
+Before submitting:
+1. w rebase onto the then-current baseline (G4, G4b, J3e landed).
+2. Its scripts/gkpgen/regen.sh is the pre-G4b version: take G4b's (or the combined G4h one).
+3. os/gkp_comp.fs MUST be regenerated (`scripts/gkpgen/regen.sh --write`) with whatever gpu/ is
+   current: the combined-G4h scheduler fix changes kernel code.
+4. Re-run test_os_gk adl-s/adl-p (expect 144/144), regen; selftest; submit --after G4,J3e.
+5. Tell E (bgra_nv12 = GKC 8, nv12_half = 9) and J (rrect_mask 10, blur 11/12) the set id;
+   AG (aa31a36ddb310dcd7) chains its AMD gkagen set --after this one.

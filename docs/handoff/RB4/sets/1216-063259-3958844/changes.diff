@@ -1,0 +1,1574 @@
+--- a/scripts/test_osimg.sh
++++ b/scripts/test_osimg.sh
+@@ -0,0 +1,91 @@
++#!/usr/bin/env bash
++# Claimed test (track RB4, rbt switch W4): tools/osimg links RBTAOTM1 modules
++# into a UEFI PE32+ BOOTX64.EFI that boots under OVMF (q35, TCG, headless).
++#   1. build osimg (through the b build slot), run its in-process selftest
++#   2. image "hello": hand-assembled module using every relocation kind
++#      (CallRel, LeaRel, Abs64 at an Imm64 site, .data Abs64 table slot, an
++#      Align-64 unit). COM1 must show "OSIMG HELLO PASS": rt_kernel_start got
++#      a version-3 boot-info page with the memory map, the entry address in
++#      RSI, a working function-table slot, and the entry ran.
++#   3. image "fib": a module written by rbt's rbtc from F#
++#      (tools/osimg/test/fib.fs, fixture fib.rbo.b64) linked with osimg's
++#      stand-in runtime (gen-minirt). COM1 must show "rbt: fib 6765" and
++#      "OSIMG MINIRT PASS rax=000000000000002a" (<main> returned 42).
++# Env: TIMEOUT (60 s per boot), WORKDIR, QEMU_BIN, OVMF_CODE, KEEP=1,
++#      OSIMG_KVM=1 (boot with -enable-kvm on a b KVM slot instead of TCG).
++set -u
++ROOT=${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
++W=${WORKDIR:-$ROOT/fakegpu/runs/test-osimg-$(date +%m%d-%H%M%S)-$$}
++TIMEOUT=${TIMEOUT:-60}
++rm -rf "$W"; mkdir -p "$W"
++fail() { echo "FAIL: $*"; exit 1; }
++
++# 1. build + selftest
++DN="$ROOT/tools/build/dn"; [[ -x $DN ]] || DN=dotnet
++# Local build slot only (B_REMOTE_BUILD_AFTER): a pool build copies back only
++# into the dirs it shipped, and the candidate tree is read-only.
++DLL=$W/art/bin/osimg/release/osimg.dll
++B_REMOTE_BUILD_AFTER=999999 "$DN" build "$ROOT/tools/osimg/osimg.fsproj" -c Release --artifacts-path "$W/art" \
++    -nodeReuse:false > "$W/build.log" 2>&1 \
++    || { grep -E "error" "$W/build.log" | head -20; echo "EFI BUILD FAILED"; fail "osimg build"; }
++OSIMG=(dotnet "$DLL")
++[[ -f ${OSIMG[1]} ]] || { echo "EFI BUILD FAILED"; fail "osimg.dll missing"; }
++"${OSIMG[@]}" selftest > "$W/selftest.log" 2>&1
++tail -1 "$W/selftest.log"
++grep -q "osimg selftest: PASS" "$W/selftest.log" || { cat "$W/selftest.log"; fail "osimg selftest"; }
++
++# 2-3. images
++mkimg() { # name link-args...
++    local name=$1; shift
++    local efi=$W/$name/esp/EFI/BOOT/BOOTX64.EFI
++    mkdir -p "$(dirname "$efi")"
++    "${OSIMG[@]}" link -o "$efi" --map "$W/$name/image.map" "$@" > "$W/$name/link.log" 2>&1 \
++        || { cat "$W/$name/link.log"; echo "EFI BUILD FAILED"; fail "osimg link ($name)"; }
++    [[ -s $efi ]] || { echo "EFI BUILD FAILED"; fail "no EFI ($name)"; }
++    echo "EFI: $efi sha256=$(sha256sum "$efi" | cut -c1-16) built=$(stat -c %Y "$efi")"
++}
++mkdir -p "$W/hello" "$W/fib"
++"${OSIMG[@]}" gen-hello "$W/hello/hello.rbo" > /dev/null || fail "gen-hello"
++mkimg hello --entry osimg_test.entry "$W/hello/hello.rbo"
++base64 -d "$ROOT/tools/osimg/test/fib.rbo.b64" > "$W/fib/fib.rbo" || fail "fixture"
++"${OSIMG[@]}" dump "$W/fib/fib.rbo" > "$W/fib/fib.dump" || { cat "$W/fib/fib.dump"; fail "rbtc module unreadable"; }
++"${OSIMG[@]}" gen-minirt "$W/fib/minirt.rbo" > /dev/null || fail "gen-minirt"
++mkimg fib "$W/fib/minirt.rbo" "$W/fib/fib.rbo"
++
++# 4. boot both
++QEMU=${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
++[[ -x $QEMU || ! -x $ROOT/tools/build/b ]] || QEMU=$("$ROOT/tools/build/b" path qemu 2>/dev/null | tail -1)
++[[ -x $QEMU ]] || fail "no QEMU ($QEMU)"
++OVMF=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
++[[ -f $OVMF ]] || fail "no OVMF ($OVMF)"
++if [[ -x $ROOT/tools/build/b ]]; then
++    "$ROOT/tools/build/b" vm hold --pid "$BASHPID" --mem 512 --max $((TIMEOUT * 2 + 30)) --tag "test-osimg" \
++        ${OSIMG_KVM:+--kvm} || true
++fi
++ACCEL=(); [[ ${OSIMG_KVM:-} = 1 ]] && ACCEL=(-enable-kvm -cpu host)
++boot() { # name pass-regex fail-regex
++    local name=$1 pass=$2 bad=$3 log=$W/$1/serial.log v=""
++    : > "$log"
++    "$QEMU" "${ACCEL[@]}" -machine q35 -m 256 -smp 1 \
++        -drive "if=pflash,format=raw,readonly=on,file=$OVMF" \
++        -drive "format=raw,file=fat:rw:$W/$name/esp" \
++        -display none -vga none -monitor none -no-reboot -net none \
++        -serial "file:$log" 2> "$W/$name/qemu-stderr.log" &
++    local qp=$! i
++    for ((i = 0; i < TIMEOUT * 2; i++)); do
++        if grep -aqE "$pass" "$log"; then v=PASS; break; fi
++        if grep -aqE "$bad" "$log"; then sleep 0.5; v=FAIL; break; fi
++        kill -0 $qp 2> /dev/null || break
++        sleep 0.5
++    done
++    kill $qp 2> /dev/null; wait $qp 2> /dev/null
++    echo "--- $name COM1:"; grep -a "osimg\|OSIMG\|rbt:" "$log" | tr -d '\r'
++    [[ $v = PASS ]] || { tail -c 400 "$log" | tr -d '\r'; tail -3 "$W/$name/qemu-stderr.log"; fail "$name: no '$pass' on COM1 (${v:-timeout}; $W)"; }
++}
++boot hello "OSIMG HELLO PASS" "OSIMG HELLO FAIL"
++grep -aq "osimg: entry called" "$W/hello/serial.log" || fail "hello: entry not called"
++boot fib "OSIMG MINIRT PASS rax=[0-9a-f]{16}" "OSIMG MINIRT FAIL"
++grep -aq "rbt: fib 6765" "$W/fib/serial.log" || fail "fib: no 'rbt: fib 6765'"
++grep -aq "OSIMG MINIRT PASS rax=000000000000002a" "$W/fib/serial.log" || fail "fib: <main> did not return 42"
++echo "PASS: osimg images boot on OVMF (hand-assembled hello; rbtc F# fib on the stand-in runtime)"
++[[ ${KEEP:-0} = 1 ]] || rm -rf "$W"
+--- a/tools/osimg/AotFile.fs
++++ b/tools/osimg/AotFile.fs
+@@ -0,0 +1,181 @@
++/// Reader/writer for rbt's on-disk AOT module format "RBTAOTM1"
++/// (rbt-compiler compiler/Asm/AotObject.fs writeModule/readModule, branch
++/// fsc-os; version 2 adds a u32 alignment to each symbol record, after the
++/// exported byte). This is an independent implementation so that osimg builds
++/// without rbt; scripts/test_osimg.sh round-trips a module written by rbt.
++module OsImg.AotFile
++
++open System
++open System.IO
++open System.Text
++
++type SiteKind =
++    | ShortBranch
++    | LongBranch
++    | AddressOf
++    | Imm64
++
++type RelocKind =
++    | CallRel
++    | LeaRel
++    | Abs64
++
++/// A relocation inside .text. `Offset` = instruction start, `SitePos` = the
++/// patch position (both relative to the module's .text).
++type TextReloc =
++    { Offset: int
++      SiteKind: SiteKind
++      SitePos: int
++      Kind: RelocKind
++      Symbol: string
++      Addend: int64 }
++
++/// An 8-byte absolute address at `Offset` of `Section` (".rodata" | ".data").
++type DataReloc =
++    { Section: string
++      Offset: int
++      Symbol: string
++      Addend: int64 }
++
++type SymbolDef =
++    { Name: string
++      Section: string
++      Offset: int
++      Size: int
++      IsExported: bool
++      /// 0 or 1 = no requirement, else a power of two (offset within the section).
++      Align: int }
++
++type AotModule =
++    { Arch: int // 0 = x64, 1 = arm64
++      Text: byte[]
++      Rodata: byte[]
++      Data: byte[]
++      /// Section alignments as written (>= every symbol's Align in it).
++      TextAlign: int
++      RodataAlign: int
++      DataAlign: int
++      Symbols: SymbolDef[]
++      Relocations: TextReloc[]
++      DataRelocations: DataReloc[]
++      /// The module's RBTGCTB1 blob, kept verbatim (empty = none).
++      GcTable: byte[] }
++
++let empty =
++    { Arch = 0; Text = [||]; Rodata = [||]; Data = [||]; TextAlign = 16; RodataAlign = 8; DataAlign = 8; Symbols = [||]
++      Relocations = [||]; DataRelocations = [||]; GcTable = [||] }
++
++[<Literal>]
++let Magic = "RBTAOTM1"
++
++[<Literal>]
++let Version = 2u
++
++let private siteCode = function ShortBranch -> 0uy | LongBranch -> 1uy | AddressOf -> 2uy | Imm64 -> 3uy
++let private siteOf = function
++    | 0uy -> ShortBranch | 1uy -> LongBranch | 2uy -> AddressOf | 3uy -> Imm64
++    | b -> failwithf "RBTAOTM1: unknown site kind %d" b
++let private kindCode = function CallRel -> 0uy | LeaRel -> 1uy | Abs64 -> 2uy
++let private kindOf = function
++    | 0uy -> CallRel | 1uy -> LeaRel | 2uy -> Abs64
++    | b -> failwithf "RBTAOTM1: unknown relocation kind %d" b
++
++let write (m: AotModule) : byte[] =
++    use ms = new MemoryStream()
++    use bw = new BinaryWriter(ms, Encoding.UTF8, true)
++    let str (s: string) =
++        let b = Encoding.UTF8.GetBytes s
++        bw.Write(uint32 b.Length)
++        bw.Write b
++    bw.Write(Encoding.ASCII.GetBytes Magic)
++    bw.Write Version
++    bw.Write(uint32 m.Arch)
++    let symAlign sec = m.Symbols |> Array.filter (fun s -> s.Section = sec) |> Array.fold (fun a s -> max a s.Align) 1
++    let sections =
++        [ ".text", uint32 (max m.TextAlign (symAlign ".text")), m.Text
++          ".rodata", uint32 (max m.RodataAlign (symAlign ".rodata")), m.Rodata
++          ".data", uint32 (max m.DataAlign (symAlign ".data")), m.Data ]
++    bw.Write(uint32 sections.Length)
++    for name, align, bytes in sections do
++        str name
++        bw.Write align
++        bw.Write(uint32 bytes.Length)
++        bw.Write bytes
++    bw.Write(uint32 m.Symbols.Length)
++    for s in m.Symbols do
++        str s.Name
++        str s.Section
++        bw.Write s.Offset
++        bw.Write s.Size
++        bw.Write(if s.IsExported then 1uy else 0uy)
++        bw.Write(uint32 s.Align)
++    bw.Write(uint32 m.Relocations.Length)
++    for r in m.Relocations do
++        bw.Write r.Offset
++        bw.Write(siteCode r.SiteKind)
++        bw.Write r.SitePos
++        bw.Write(kindCode r.Kind)
++        str r.Symbol
++        bw.Write r.Addend
++    bw.Write(uint32 m.DataRelocations.Length)
++    for r in m.DataRelocations do
++        str r.Section
++        bw.Write r.Offset
++        str r.Symbol
++        bw.Write r.Addend
++    bw.Write(uint32 m.GcTable.Length)
++    bw.Write m.GcTable
++    bw.Flush()
++    ms.ToArray()
++
++let read (bytes: byte[]) : AotModule =
++    use ms = new MemoryStream(bytes, false)
++    use br = new BinaryReader(ms, Encoding.UTF8, false)
++    let str () = Encoding.UTF8.GetString(br.ReadBytes(int (br.ReadUInt32())))
++    let magic = Encoding.ASCII.GetString(br.ReadBytes 8)
++    if magic <> Magic then failwithf "not an RBTAOTM1 module (magic '%s')" magic
++    let version = br.ReadUInt32()
++    // Version 1 (no symbol alignment) is still read: alignment 0.
++    if version <> Version && version <> 1u then failwithf "RBTAOTM1 version %d unsupported (want %d)" version Version
++    let arch = int (br.ReadUInt32())
++    let mutable text, rodata, data = [||], [||], [||]
++    let mutable ta, ra, da = 16, 8, 8
++    for _ in 1 .. int (br.ReadUInt32()) do
++        let name = str ()
++        let al = max 1 (int (br.ReadUInt32()))
++        if al &&& (al - 1) <> 0 then failwithf "RBTAOTM1: section %s alignment %d is not a power of two" name al
++        let b = br.ReadBytes(int (br.ReadUInt32()))
++        match name with
++        | ".text" -> text <- b; ta <- al
++        | ".rodata" -> rodata <- b; ra <- al
++        | ".data" -> data <- b; da <- al
++        | _ -> ()
++    let symbols =
++        Array.init (int (br.ReadUInt32())) (fun _ ->
++            let n = str ()
++            let s = str ()
++            let o = br.ReadInt32()
++            let z = br.ReadInt32()
++            let ex = br.ReadByte() <> 0uy
++            let al = if version >= 2u then int (br.ReadUInt32()) else 0
++            if al > 1 && al &&& (al - 1) <> 0 then failwithf "RBTAOTM1: symbol %s alignment %d is not a power of two" n al
++            { Name = n; Section = s; Offset = o; Size = z; IsExported = ex; Align = al })
++    let relocs =
++        Array.init (int (br.ReadUInt32())) (fun _ ->
++            let o = br.ReadInt32()
++            let sk = siteOf (br.ReadByte())
++            let sp = br.ReadInt32()
++            let k = kindOf (br.ReadByte())
++            let sym = str ()
++            { Offset = o; SiteKind = sk; SitePos = sp; Kind = k; Symbol = sym; Addend = br.ReadInt64() })
++    let drelocs =
++        Array.init (int (br.ReadUInt32())) (fun _ ->
++            let s = str ()
++            let o = br.ReadInt32()
++            let sym = str ()
++            { Section = s; Offset = o; Symbol = sym; Addend = br.ReadInt64() })
++    let gc = br.ReadBytes(int (br.ReadUInt32()))
++    if ms.Position <> ms.Length then failwithf "RBTAOTM1: %d trailing bytes" (ms.Length - ms.Position)
++    { Arch = arch; Text = text; Rodata = rodata; Data = data
++      TextAlign = ta; RodataAlign = ra; DataAlign = da; Symbols = symbols
++      Relocations = relocs; DataRelocations = drelocs; GcTable = gc }
+--- a/tools/osimg/GcTable.fs
++++ b/tools/osimg/GcTable.fs
+@@ -0,0 +1,70 @@
++/// Merge per-module RBTGCTB1 stack-map tables (rbt AotObject.serializeGcTable)
++/// into one image table, rebasing code offsets to the linked .text.
++module OsImg.GcTable
++
++open System
++open System.IO
++open System.Text
++
++type private Parsed =
++    { Funcs: int[][]      // codeOff codeSize frameSize spStart spCount nameOff nameLen
++      Sps: int[][]        // codeOff frameSize baseOff slotCount flags bmStart bmCount
++      Bitmap: uint64[]
++      Strings: byte[] }
++
++let private parse (b: byte[]) =
++    use br = new BinaryReader(new MemoryStream(b, false))
++    let magic = Encoding.ASCII.GetString(br.ReadBytes 8)
++    if magic <> "RBTGCTB1" then failwithf "bad GC table magic '%s'" magic
++    let ver = br.ReadUInt32()
++    if ver <> 1u then failwithf "GC table version %d unsupported" ver
++    let nf = int (br.ReadUInt32())
++    let ns = int (br.ReadUInt32())
++    let nb = int (br.ReadUInt32())
++    let sl = int (br.ReadUInt32())
++    let row () = Array.init 7 (fun _ -> br.ReadInt32())
++    let funcs = Array.init nf (fun _ -> row ())
++    let sps = Array.init ns (fun _ -> row ())
++    let bm = Array.init nb (fun _ -> br.ReadUInt64())
++    { Funcs = funcs; Sps = sps; Bitmap = bm; Strings = br.ReadBytes sl }
++
++/// `tables`: (blob, delta) where delta = the module's .text offset in the
++/// linked text. Modules must be given in increasing delta order.
++let merge (tables: (byte[] * int) list) : byte[] =
++    let funcs = ResizeArray<int[]>()
++    let sps = ResizeArray<int[]>()
++    let bm = ResizeArray<uint64>()
++    use strs = new MemoryStream()
++    for blob, delta in tables do
++        if blob.Length > 0 then
++            let p = parse blob
++            let spBase, bmBase, strBase = sps.Count, bm.Count, int strs.Length
++            for f in p.Funcs do
++                funcs.Add [| f.[0] + delta; f.[1]; f.[2]; f.[3] + spBase; f.[4]; f.[5] + strBase; f.[6] |]
++            for s in p.Sps do
++                sps.Add [| s.[0] + delta; s.[1]; s.[2]; s.[3]; s.[4]; s.[5] + bmBase; s.[6] |]
++            bm.AddRange p.Bitmap
++            strs.Write(p.Strings, 0, p.Strings.Length)
++    use ms = new MemoryStream()
++    use bw = new BinaryWriter(ms)
++    bw.Write(Encoding.ASCII.GetBytes "RBTGCTB1")
++    bw.Write 1u
++    bw.Write(uint32 funcs.Count)
++    bw.Write(uint32 sps.Count)
++    bw.Write(uint32 bm.Count)
++    bw.Write(uint32 strs.Length)
++    for f in funcs do for x in f do bw.Write x
++    for s in sps do
++        for i in 0 .. 6 do
++            if i = 4 then bw.Write(uint32 s.[i]) else bw.Write s.[i]
++    for w in bm do bw.Write w
++    bw.Write(strs.ToArray())
++    bw.Flush()
++    ms.ToArray()
++
++/// Function names and their [start, end) offsets in a table (for maps/tests).
++let functions (blob: byte[]) : (string * int * int) list =
++    if blob.Length = 0 then []
++    else
++        let p = parse blob
++        [ for f in p.Funcs -> Encoding.UTF8.GetString(p.Strings, f.[5], f.[6]), f.[0], f.[0] + f.[1] ]
+--- a/tools/osimg/Link.fs
++++ b/tools/osimg/Link.fs
+@@ -0,0 +1,269 @@
++/// Static linker for rbt AOT modules into one UEFI PE32+ image.
++///
++/// Layout (RVA 0 = __image_base):
++///   .text  0x1000: UEFI stub, then each module's .text (16-aligned), in
++///          command-line order. __text_base = the first module's text.
++///   .rdata each module's .rodata (16-aligned), linker defaults, then the
++///          merged RBTGCTB1 table between __gctable and __gctable_end.
++///   .data  each module's .data (16-aligned), linker defaults.
++///   .reloc DIR64 entries for every absolute address written.
++/// Modules are kept whole (no dead-code removal: rbt's own
++/// AotObject.linkStatic does that before a module is written).
++/// Symbol lookup for a relocation: the module's own definition, else the
++/// unique exported definition, else the unique definition; anything else is
++/// an error. All unresolved symbols are reported together.
++module OsImg.Link
++
++open System
++open System.Collections.Generic
++open OsImg.AotFile
++
++type Options =
++    { Entry: string
++      Start: string
++      ImageBase: uint64
++      LegacyGop1000: bool
++      /// Boot window the stub allocates for the runtime (bootInfo +0x90/+0x98).
++      BootWindowBytes: int64 }
++
++let defaultOptions =
++    { Entry = "<main>"
++      Start = "rt_kernel_start"
++      ImageBase = 0x140000000UL
++      LegacyGop1000 = true
++      BootWindowBytes = 8L * 1024L * 1024L }
++
++type Placed = { Name: string; Section: string; Rva: int; Size: int; Module: string }
++
++type Image =
++    { Pe: byte[]
++      Symbols: Placed list
++      TextRva: int
++      TextBaseRva: int
++      EntryRva: int
++      StubSize: int
++      AbsRelocs: int }
++
++let private align16 (v: int) = (v + 15) &&& ~~~15
++let private alignUp (a: int) (v: int) = (v + a - 1) / a * a
++
++/// Alignment of a module's section in the image: at least 16, the section
++/// alignment it was written with, and every symbol's Align (each symbol
++/// offset must already be a multiple of its Align within the section).
++let private sectionAlign (name: string) (m: AotModule) (sec: string) =
++    let declared =
++        match sec with
++        | ".text" -> m.TextAlign
++        | ".rodata" -> m.RodataAlign
++        | _ -> m.DataAlign
++    let mutable a = max 16 declared
++    for s in m.Symbols do
++        if s.Section = sec && s.Align > 1 then
++            if s.Offset % s.Align <> 0 then
++                failwithf "%s: symbol %s at %s+0x%x is not %d-aligned within its module" name s.Name sec s.Offset s.Align
++            a <- max a s.Align
++    if a > Pe.SectionAlignment then failwithf "%s: %s alignment %d exceeds the page size" name sec a
++    a
++
++/// Symbols that osimg defines when no module does (and something refers to
++/// them): section, initial bytes.
++let private weakDefaults =
++    [ "__rbt_heap_literals", ".rodata", Array.zeroCreate<byte> 8
++      "__rbt_heap_literals_size", ".rodata", Array.zeroCreate<byte> 8
++      "__rbt_functable", ".data", Array.zeroCreate<byte> 8 ]
++
++let link (opts: Options) (modules: (string * AotModule) list) : Image =
++    if modules.IsEmpty then failwith "no input modules"
++    for name, m in modules do
++        if m.Arch <> 0 then failwithf "%s: arch %d is not x64" name m.Arch
++    // ---- which weak defaults are needed ----
++    let defined = HashSet<string>(modules |> Seq.collect (fun (_, m) -> m.Symbols |> Seq.map (fun s -> s.Name)))
++    let referenced =
++        HashSet<string>(
++            seq {
++                yield opts.Entry
++                yield opts.Start
++                for _, m in modules do
++                    for r in m.Relocations do yield r.Symbol
++                    for r in m.DataRelocations do yield r.Symbol })
++    let defaults =
++        weakDefaults |> List.filter (fun (n, _, _) -> referenced.Contains n && not (defined.Contains n))
++
++    // ---- stub size (its code does not depend on addresses) ----
++    let stubOpts imageSize : UefiStub.Options =
++        { StartSymbol = opts.Start
++          EntrySymbol = opts.Entry
++          TextBaseSymbol = "__text_base"
++          GcTableSymbol = "__gctable"
++          GcTableEndSymbol = "__gctable_end"
++          ImageBaseSymbol = "__image_base"
++          ImageSize = imageSize
++          BootWindowBytes = opts.BootWindowBytes
++          LegacyGop1000 = opts.LegacyGop1000 }
++    let stubSize = (UefiStub.generate (stubOpts 0)).Code.Length
++
++    // ---- layout ----
++    let textRva = Pe.SectionAlignment
++    let textBaseOff = align16 stubSize
++    let modTextOff = Dictionary<string, int>()
++    let mutable t = textBaseOff
++    for name, m in modules do
++        t <- alignUp (sectionAlign name m ".text") t
++        modTextOff.[name] <- t
++        t <- align16 (t + m.Text.Length)
++    let textSize = t
++    let rdataRva = Pe.alignTo Pe.SectionAlignment (textRva + textSize)
++    let modRoOff = Dictionary<string, int>()
++    let mutable r = 0
++    for name, m in modules do
++        r <- alignUp (sectionAlign name m ".rodata") r
++        modRoOff.[name] <- r
++        r <- align16 (r + m.Rodata.Length)
++    let defOff = Dictionary<string, int>()
++    for n, sec, bytes in defaults do
++        if sec = ".rodata" then
++            defOff.[n] <- r
++            r <- align16 (r + bytes.Length)
++    let gcBlob =
++        GcTable.merge [ for name, m in modules -> m.GcTable, modTextOff.[name] - textBaseOff ]
++    let gcOff = r
++    r <- align16 (r + gcBlob.Length)
++    let rdataSize = max 16 r
++    let dataRva = Pe.alignTo Pe.SectionAlignment (rdataRva + rdataSize)
++    let modDataOff = Dictionary<string, int>()
++    let mutable d = 0
++    for name, m in modules do
++        d <- alignUp (sectionAlign name m ".data") d
++        modDataOff.[name] <- d
++        d <- align16 (d + m.Data.Length)
++    for n, sec, bytes in defaults do
++        if sec = ".data" then
++            defOff.[n] <- d
++            d <- align16 (d + bytes.Length)
++    let dataSize = max 16 d
++    let imageEnd = Pe.alignTo Pe.SectionAlignment (dataRva + dataSize)
++
++    // ---- symbols ----
++    let placed = ResizeArray<Placed>()
++    let secRva (modName: string) (section: string) =
++        match section with
++        | ".text" -> textRva + modTextOff.[modName]
++        | ".rodata" -> rdataRva + modRoOff.[modName]
++        | ".data" -> dataRva + modDataOff.[modName]
++        | s -> failwithf "%s: unknown section %s" modName s
++    for name, m in modules do
++        for s in m.Symbols do
++            placed.Add { Name = s.Name; Section = s.Section; Rva = secRva name s.Section + s.Offset; Size = s.Size; Module = name }
++    for n, sec, bytes in defaults do
++        let rva = if sec = ".rodata" then rdataRva + defOff.[n] else dataRva + defOff.[n]
++        placed.Add { Name = n; Section = sec; Rva = rva; Size = bytes.Length; Module = "<osimg>" }
++    let linkerSym n sec rva size = placed.Add { Name = n; Section = sec; Rva = rva; Size = size; Module = "<osimg>" }
++    linkerSym "__image_base" "" 0 0
++    linkerSym "__text_base" ".text" (textRva + textBaseOff) 0
++    linkerSym "__gctable" ".rodata" (rdataRva + gcOff) gcBlob.Length
++    linkerSym "__gctable_end" ".rodata" (rdataRva + gcOff + gcBlob.Length) 0
++    linkerSym "__osimg_stub" ".text" textRva stubSize
++    let byName = placed |> Seq.groupBy (fun p -> p.Name) |> Seq.map (fun (k, v) -> k, List.ofSeq v) |> dict
++    let exported = HashSet<string * string>()
++    for name, m in modules do
++        for s in m.Symbols do
++            if s.IsExported then exported.Add((name, s.Name)) |> ignore
++    let unresolved = SortedSet<string>()
++    let resolve (fromMod: string) (sym: string) : int =
++        match byName.TryGetValue sym with
++        | true, defs ->
++            match defs |> List.filter (fun p -> p.Module = fromMod) with
++            | [ p ] -> p.Rva
++            | _ :: _ :: _ -> failwithf "%s: symbol %s defined more than once in the module" fromMod sym
++            | [] ->
++                match defs |> List.filter (fun p -> exported.Contains((p.Module, p.Name)) || p.Module = "<osimg>") with
++                | [ p ] -> p.Rva
++                | _ :: _ :: _ as ps ->
++                    failwithf "%s: symbol %s is exported by several modules: %s" fromMod sym
++                        (ps |> List.map (fun p -> p.Module) |> String.concat ", ")
++                | [] ->
++                    match defs with
++                    | [ p ] -> p.Rva
++                    | ps ->
++                        failwithf "%s: symbol %s is ambiguous (defined in %s)" fromMod sym
++                            (ps |> List.map (fun p -> p.Module) |> String.concat ", ")
++        | false, _ ->
++            unresolved.Add(sprintf "%s (referenced from %s)" sym fromMod) |> ignore
++            0
++    // Duplicate exported definitions are an error even if unreferenced.
++    for KeyValue(n, defs) in byName do
++        let ex = defs |> List.filter (fun p -> exported.Contains((p.Module, p.Name)))
++        if ex.Length > 1 && not (n.StartsWith "<") then
++            failwithf "symbol %s is exported by several modules: %s" n (ex |> List.map (fun p -> p.Module) |> String.concat ", ")
++
++    // ---- section bytes ----
++    let text = Array.zeroCreate<byte> textSize
++    let rdata = Array.zeroCreate<byte> rdataSize
++    let data = Array.zeroCreate<byte> dataSize
++    for name, m in modules do
++        Array.Copy(m.Text, 0, text, modTextOff.[name], m.Text.Length)
++        Array.Copy(m.Rodata, 0, rdata, modRoOff.[name], m.Rodata.Length)
++        Array.Copy(m.Data, 0, data, modDataOff.[name], m.Data.Length)
++    for n, sec, bytes in defaults do
++        Array.Copy(bytes, 0, (if sec = ".rodata" then rdata else data), defOff.[n], bytes.Length)
++    Array.Copy(gcBlob, 0, rdata, gcOff, gcBlob.Length)
++
++    let absRvas = ResizeArray<int>()
++    let put32 (buf: byte[]) (off: int) (v: int64) =
++        if v < int64 Int32.MinValue || v > int64 Int32.MaxValue then failwithf "rel32 out of range (%d)" v
++        BitConverter.TryWriteBytes(Span<byte>(buf, off, 4), int32 v) |> ignore
++    let put64 (buf: byte[]) (off: int) (v: uint64) =
++        BitConverter.TryWriteBytes(Span<byte>(buf, off, 8), v) |> ignore
++
++    // ---- text relocations ----
++    for name, m in modules do
++        let baseOff = modTextOff.[name]
++        for rl in m.Relocations do
++            let s = resolve name rl.Symbol
++            let site = baseOff + rl.SitePos
++            let siteRva = textRva + site
++            match rl.Kind, rl.SiteKind with
++            | (CallRel | LeaRel), (LongBranch | AddressOf) ->
++                put32 text site (int64 s + rl.Addend - int64 (siteRva + 4))
++            | (CallRel | LeaRel), ShortBranch ->
++                let v = int64 s + rl.Addend - int64 (siteRva + 1)
++                if v < -128L || v > 127L then failwithf "%s: short branch to %s out of range" name rl.Symbol
++                text.[site] <- byte (sbyte v)
++            | Abs64, Imm64 ->
++                put64 text (site + 2) (opts.ImageBase + uint64 (int64 s + rl.Addend))
++                absRvas.Add(siteRva + 2)
++            | k, sk -> failwithf "%s: unsupported relocation %A at site kind %A (%s)" name k sk rl.Symbol
++    // ---- data relocations ----
++    for name, m in modules do
++        for rl in m.DataRelocations do
++            let s = resolve name rl.Symbol
++            let buf, off, rva =
++                match rl.Section with
++                | ".rodata" -> rdata, modRoOff.[name] + rl.Offset, rdataRva + modRoOff.[name] + rl.Offset
++                | ".data" -> data, modDataOff.[name] + rl.Offset, dataRva + modDataOff.[name] + rl.Offset
++                | sec -> failwithf "%s: data relocation in unknown section %s" name sec
++            put64 buf off (opts.ImageBase + uint64 (int64 s + rl.Addend))
++            absRvas.Add rva
++
++    // ---- stub ----
++    let stub = UefiStub.generate (stubOpts imageEnd)
++    if stub.Code.Length <> stubSize then failwith "stub size changed between passes"
++    Array.Copy(stub.Code, 0, text, 0, stub.Code.Length)
++    for off, sym in stub.Fixups do
++        let s = resolve "<osimg>" sym
++        put32 text off (int64 s - int64 (textRva + off + 4))
++    if unresolved.Count > 0 then
++        failwithf "unresolved symbols:\n  %s" (String.concat "\n  " unresolved)
++
++    let sections : Pe.Section list =
++        [ { Name = ".text"; Rva = textRva; Bytes = text; VirtualSize = text.Length; Characteristics = Pe.Scn.text }
++          { Name = ".rdata"; Rva = rdataRva; Bytes = rdata; VirtualSize = rdata.Length; Characteristics = Pe.Scn.rdata }
++          { Name = ".data"; Rva = dataRva; Bytes = data; VirtualSize = data.Length; Characteristics = Pe.Scn.data } ]
++    let pe = Pe.build opts.ImageBase textRva Pe.Subsystem.EfiApplication sections (List.ofSeq absRvas)
++    { Pe = pe
++      Symbols = placed |> Seq.sortBy (fun p -> p.Rva) |> List.ofSeq
++      TextRva = textRva
++      TextBaseRva = textRva + textBaseOff
++      EntryRva = resolve "<osimg>" opts.Entry
++      StubSize = stubSize
++      AbsRelocs = absRvas.Count }
+--- a/tools/osimg/Pe.fs
++++ b/tools/osimg/Pe.fs
+@@ -0,0 +1,156 @@
++/// Generic PE32+ (x64) image writer: N sections, optional DIR64 base
++/// relocations, any subsystem. Generalised from fsc compiler/BootImage.fs
++/// buildPE (which writes one RWX .text section and no relocations). Has no
++/// dependency on the rest of osimg, so it can move to rbt as a general
++/// freestanding-target writer.
++module OsImg.Pe
++
++open System
++open System.Text
++
++[<Literal>]
++let SectionAlignment = 0x1000
++
++[<Literal>]
++let FileAlignment = 0x200
++
++/// Section characteristics.
++module Scn =
++    let Code = 0x00000020u
++    let InitData = 0x00000040u
++    let Discardable = 0x02000000u
++    let Exec = 0x20000000u
++    let Read = 0x40000000u
++    let Write = 0x80000000u
++    let text = Code ||| Exec ||| Read
++    let rdata = InitData ||| Read
++    let data = InitData ||| Read ||| Write
++    let reloc = InitData ||| Read ||| Discardable
++
++type Section =
++    { Name: string
++      /// RVA; must be SectionAlignment-aligned and increasing.
++      Rva: int
++      Bytes: byte[]
++      /// In-memory size (>= Bytes.Length; the tail is zero-filled).
++      VirtualSize: int
++      Characteristics: uint32 }
++
++module Subsystem =
++    let EfiApplication = 10us
++
++let alignTo (a: int) (v: int) = (v + a - 1) / a * a
++
++let private w16 (b: byte[]) o (v: uint16) = BitConverter.TryWriteBytes(Span<byte>(b, o, 2), v) |> ignore
++let private w32 (b: byte[]) o (v: uint32) = BitConverter.TryWriteBytes(Span<byte>(b, o, 4), v) |> ignore
++let private w64 (b: byte[]) o (v: uint64) = BitConverter.TryWriteBytes(Span<byte>(b, o, 8), v) |> ignore
++
++/// Size of all headers for `nSections` (+1 for .reloc), file-aligned. The
++/// first section RVA is SectionAlignment (headers fit in one page).
++let headerSize (nSections: int) =
++    alignTo FileAlignment (128 + 4 + 20 + 240 + 40 * nSections)
++
++/// Encode DIR64 base relocations (IMAGE_REL_BASED_DIR64 = 10) for the given
++/// RVAs as a .reloc section body (blocks per 4 KiB page, each 4-aligned).
++let buildRelocBlocks (rvas: int seq) : byte[] =
++    let out = ResizeArray<byte>()
++    for page, items in rvas |> Seq.distinct |> Seq.sort |> Seq.groupBy (fun r -> r &&& ~~~0xFFF) do
++        let entries = items |> Seq.map (fun r -> uint16 ((10 <<< 12) ||| (r &&& 0xFFF))) |> Seq.toArray
++        let entries = if entries.Length % 2 = 1 then Array.append entries [| 0us |] else entries
++        let size = 8 + 2 * entries.Length
++        out.AddRange(BitConverter.GetBytes(uint32 page))
++        out.AddRange(BitConverter.GetBytes(uint32 size))
++        for e in entries do out.AddRange(BitConverter.GetBytes e)
++    out.ToArray()
++
++/// Build the image. `sections` must not include .reloc: pass `relocRvas` and
++/// a .reloc section is appended (and data directory 5 set) when non-empty.
++let build (imageBase: uint64) (entryRva: int) (subsystem: uint16) (sections: Section list) (relocRvas: int list) : byte[] =
++    let relocBody = buildRelocBlocks relocRvas
++    let lastEnd =
++        sections |> List.fold (fun acc s -> max acc (s.Rva + alignTo SectionAlignment (max 1 s.VirtualSize))) SectionAlignment
++    let sections =
++        if relocBody.Length = 0 then sections
++        else
++            sections
++            @ [ { Name = ".reloc"; Rva = lastEnd; Bytes = relocBody; VirtualSize = relocBody.Length
++                  Characteristics = Scn.reloc } ]
++    let n = sections.Length
++    let hdr = headerSize n
++    if 128 + 4 + 20 + 240 + 40 * n > SectionAlignment then failwith "PE: too many sections"
++    // file layout
++    let mutable filePos = hdr
++    let placed =
++        [ for s in sections ->
++            if s.Rva % SectionAlignment <> 0 then failwithf "PE: section %s RVA 0x%x not aligned" s.Name s.Rva
++            if s.VirtualSize < s.Bytes.Length then failwithf "PE: section %s VirtualSize < raw size" s.Name
++            let raw = alignTo FileAlignment s.Bytes.Length
++            let p = filePos
++            filePos <- filePos + raw
++            s, p, raw ]
++    let imageSize =
++        sections |> List.fold (fun acc s -> max acc (s.Rva + alignTo SectionAlignment (max 1 s.VirtualSize))) SectionAlignment
++    let pe = Array.zeroCreate<byte> filePos
++    // DOS header + stub
++    w16 pe 0 0x5A4Dus
++    w16 pe 2 0x0090us
++    w16 pe 4 0x0003us
++    w16 pe 8 0x0004us
++    w16 pe 12 0xFFFFus
++    w16 pe 16 0x00B8us
++    w16 pe 24 0x0040us
++    w32 pe 60 128u
++    let mutable p = 128
++    pe.[p] <- 0x50uy; pe.[p + 1] <- 0x45uy
++    p <- p + 4
++    // COFF header
++    w16 pe p 0x8664us
++    w16 pe (p + 2) (uint16 n)
++    w16 pe (p + 16) 240us
++    // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE. Never RELOCS_STRIPPED: with it,
++    // EDK2 refuses to load the image anywhere but ImageBase ("Not Found" in
++    // BdsDxe), even when there is nothing to relocate.
++    w16 pe (p + 18) 0x0022us
++    p <- p + 20
++    // Optional header, standard fields
++    let sumBy f = sections |> List.filter f |> List.sumBy (fun s -> alignTo FileAlignment s.Bytes.Length)
++    w16 pe p 0x020Bus
++    pe.[p + 2] <- 14uy
++    w32 pe (p + 4) (uint32 (sumBy (fun s -> s.Characteristics &&& Scn.Code <> 0u)))
++    w32 pe (p + 8) (uint32 (sumBy (fun s -> s.Characteristics &&& Scn.InitData <> 0u)))
++    w32 pe (p + 16) (uint32 entryRva)
++    let firstCode = sections |> List.tryFind (fun s -> s.Characteristics &&& Scn.Code <> 0u)
++    w32 pe (p + 20) (uint32 (match firstCode with Some s -> s.Rva | None -> SectionAlignment))
++    p <- p + 24
++    // Windows-specific fields
++    w64 pe p imageBase
++    w32 pe (p + 8) (uint32 SectionAlignment)
++    w32 pe (p + 12) (uint32 FileAlignment)
++    w32 pe (p + 32) (uint32 imageSize)
++    w32 pe (p + 36) (uint32 hdr)
++    w16 pe (p + 44) subsystem
++    w64 pe (p + 48) 0x100000UL
++    w64 pe (p + 56) 0x1000UL
++    w64 pe (p + 64) 0x100000UL
++    w64 pe (p + 72) 0x1000UL
++    w32 pe (p + 84) 16u
++    p <- p + 88
++    // Data directories: 5 = base relocation table
++    match sections |> List.tryFind (fun s -> s.Name = ".reloc") with
++    | Some r ->
++        w32 pe (p + 5 * 8) (uint32 r.Rva)
++        w32 pe (p + 5 * 8 + 4) (uint32 r.Bytes.Length)
++    | None -> ()
++    p <- p + 128
++    // Section headers + bodies
++    for s, fileOff, raw in placed do
++        let nm = Encoding.ASCII.GetBytes s.Name
++        Array.Copy(nm, 0, pe, p, min 8 nm.Length)
++        w32 pe (p + 8) (uint32 (max 1 s.VirtualSize))
++        w32 pe (p + 12) (uint32 s.Rva)
++        w32 pe (p + 16) (uint32 raw)
++        w32 pe (p + 20) (uint32 (if raw = 0 then 0 else fileOff))
++        w32 pe (p + 36) s.Characteristics
++        Array.Copy(s.Bytes, 0, pe, fileOff, s.Bytes.Length)
++        p <- p + 40
++    pe
+--- a/tools/osimg/Program.fs
++++ b/tools/osimg/Program.fs
+@@ -0,0 +1,140 @@
++/// osimg: link rbt AOT modules (RBTAOTM1 .rbo files) into a UEFI PE32+
++/// BOOTX64.EFI. See Link.fs for the layout and UefiStub.fs for the boot
++/// contract (rt_kernel_start(bootInfo, entry)).
++module OsImg.Program
++
++open System
++open System.IO
++open OsImg.AotFile
++
++let usage () =
++    eprintfn """usage:
++  osimg link -o OUT.efi [--entry SYM] [--start SYM] [--map OUT.map]
++             [--image-base HEX] [--boot-window-mib N (8)] [--no-legacy-gop] IN.rbo...
++      link modules into a UEFI image (default entry <main>, start rt_kernel_start)
++  osimg gen-hello OUT.rbo     write the hand-assembled self-test module
++                              (link it with --entry %s)
++  osimg gen-minirt OUT.rbo    write a stand-in runtime (rt_kernel_start, rt_gc, rt_oom)
++                              that runs an rbt entry-convention <main> on a 64 KiB heap
++  osimg dump IN.rbo           print a module's sections, symbols and relocations
++  osimg selftest              in-process checks (format round trip, link, PE)""" TestModules.helloEntry
++    2
++
++let dump (path: string) =
++    let m = read (File.ReadAllBytes path)
++    printfn "%s: arch=%d text=%d rodata=%d data=%d symbols=%d relocs=%d datarelocs=%d gctable=%dB"
++        path m.Arch m.Text.Length m.Rodata.Length m.Data.Length m.Symbols.Length m.Relocations.Length
++        m.DataRelocations.Length m.GcTable.Length
++    for s in m.Symbols do
++        printfn "  sym %-8s %6x %6x %s%s%s" s.Section s.Offset s.Size s.Name (if s.IsExported then " (exported)" else "")
++            (if s.Align > 1 then sprintf " align %d" s.Align else "")
++    for r in m.Relocations do
++        printfn "  rel .text %6x site %A@%x %A %s%+d" r.Offset r.SiteKind r.SitePos r.Kind r.Symbol r.Addend
++    for r in m.DataRelocations do
++        printfn "  rel %s %6x Abs64 %s%+d" r.Section r.Offset r.Symbol r.Addend
++    for n, s, e in GcTable.functions m.GcTable do
++        printfn "  gc  %6x..%6x %s" s e n
++    0
++
++let writeMap (path: string) (img: Link.Image) (imageBase: uint64) =
++    use w = new StreamWriter(path)
++    fprintfn w "# osimg map: image base 0x%x (preferred; UEFI relocates), text base rva 0x%x, stub %d bytes" imageBase img.TextBaseRva img.StubSize
++    fprintfn w "# rva      size     section  module  name"
++    for p in img.Symbols do
++        fprintfn w "%08x %8x %-8s %s %s" p.Rva p.Size (if p.Section = "" then "-" else p.Section) p.Module p.Name
++
++let linkCmd (args: string list) =
++    let mutable opts = Link.defaultOptions
++    let mutable out = None
++    let mutable map = None
++    let inputs = ResizeArray<string>()
++    let rec go =
++        function
++        | "-o" :: v :: rest -> out <- Some v; go rest
++        | "--entry" :: v :: rest -> opts <- { opts with Entry = v }; go rest
++        | "--start" :: v :: rest -> opts <- { opts with Start = v }; go rest
++        | "--map" :: v :: rest -> map <- Some v; go rest
++        | "--image-base" :: v :: rest ->
++            opts <- { opts with ImageBase = Convert.ToUInt64(v.Replace("0x", ""), 16) }; go rest
++        | "--boot-window-mib" :: v :: rest ->
++            opts <- { opts with BootWindowBytes = int64 (int v) * 1024L * 1024L }; go rest
++        | "--no-legacy-gop" :: rest -> opts <- { opts with LegacyGop1000 = false }; go rest
++        | f :: rest when not (f.StartsWith "-") -> inputs.Add f; go rest
++        | f :: _ -> failwithf "unknown option %s" f
++        | [] -> ()
++    go args
++    match out with
++    | None -> usage ()
++    | Some out ->
++        let mods = [ for f in inputs -> Path.GetFileName f, read (File.ReadAllBytes f) ]
++        let img = Link.link opts mods
++        File.WriteAllBytes(out, img.Pe)
++        map |> Option.iter (fun m -> writeMap m img opts.ImageBase)
++        printfn "osimg: %s: %d bytes, %d module(s), entry %s @rva 0x%x, start %s, %d absolute relocation(s)"
++            out img.Pe.Length mods.Length opts.Entry img.EntryRva opts.Start img.AbsRelocs
++        0
++
++let selftest () =
++    let mutable fails = 0
++    let check name ok =
++        printfn "  %s: %s" (if ok then "PASS" else "FAIL") name
++        if not ok then fails <- fails + 1
++    let m = TestModules.hello ()
++    let b1 = write m
++    let m2 = read b1
++    check "RBTAOTM1 write/read/write byte-identical" (write m2 = b1)
++    check "round trip keeps symbols and relocations"
++        (m2.Symbols = m.Symbols && m2.Relocations = m.Relocations && m2.DataRelocations = m.DataRelocations)
++    let opts = { Link.defaultOptions with Entry = TestModules.helloEntry }
++    let img = Link.link opts [ "hello", m ]
++    let pe = img.Pe
++    let u16 o = int (BitConverter.ToUInt16(pe, o))
++    let u32 o = int (BitConverter.ToUInt32(pe, o))
++    let peOff = u32 60
++    check "PE signature + AMD64 + PE32+ + EFI application"
++        (u32 peOff = 0x4550 && u16 (peOff + 4) = 0x8664 && u16 (peOff + 24) = 0x20B && u16 (peOff + 24 + 68) = 10)
++    check "4 sections (.text .rdata .data .reloc)" (u16 (peOff + 6) = 4)
++    let dd5 = peOff + 24 + 112 + 5 * 8
++    let ft = img.Symbols |> List.find (fun p -> p.Name = "osimg_test.ft_target")
++    check "Align 64 unit lands 64-aligned" (ft.Rva % 64 = 0)
++    check "RBTAOTM1 v2 symbol alignment survives the round trip"
++        ((m2.Symbols |> Array.find (fun s -> s.Name = "osimg_test.ft_target")).Align = 64 && m2.TextAlign = 64)
++    check "base relocation directory present (2 DIR64: Imm64 + .data slot)" (u32 dd5 <> 0 && img.AbsRelocs = 2)
++    // An image with no absolute relocations must still be relocatable (no
++    // IMAGE_FILE_RELOCS_STRIPPED), or EDK2 only loads it at ImageBase.
++    let img2 = Link.link Link.defaultOptions [ "minirt", TestModules.minirt (); "main", { empty with Text = [| 0xC3uy |]; Symbols = [| { Name = "<main>"; Section = ".text"; Offset = 0; Size = 1; IsExported = true; Align = 0 } |] } ]
++    let pe2 = img2.Pe
++    let peOff2 = int (BitConverter.ToUInt32(pe2, 60))
++    check "image without relocations is not RELOCS_STRIPPED" (img2.AbsRelocs = 0 && (int (BitConverter.ToUInt16(pe2, peOff2 + 22)) &&& 1) = 0)
++    let fails0 = fails
++    (try
++        Link.link { opts with Entry = "nope" } [ "hello", m ] |> ignore
++        check "unresolved entry is an error" false
++     with ex -> check "unresolved entry is an error" (ex.Message.Contains "unresolved symbols" && ex.Message.Contains "nope"))
++    (try
++        Link.link opts [ "a", m; "b", m ] |> ignore
++        check "duplicate exported symbol is an error" false
++     with ex -> check "duplicate exported symbol is an error" (ex.Message.Contains "exported by several"))
++    ignore fails0
++    printfn "osimg selftest: %s" (if fails = 0 then "PASS" else sprintf "FAIL (%d)" fails)
++    if fails = 0 then 0 else 1
++
++[<EntryPoint>]
++let main argv =
++    try
++        match List.ofArray argv with
++        | "link" :: rest -> linkCmd rest
++        | [ "gen-hello"; out ] ->
++            File.WriteAllBytes(out, write (TestModules.hello ()))
++            printfn "osimg: wrote %s (link with --entry %s)" out TestModules.helloEntry
++            0
++        | [ "gen-minirt"; out ] ->
++            File.WriteAllBytes(out, write (TestModules.minirt ()))
++            printfn "osimg: wrote %s (stand-in rt_kernel_start: calls <main>(ctx))" out
++            0
++        | [ "dump"; f ] -> dump f
++        | [ "selftest" ] -> selftest ()
++        | _ -> usage ()
++    with ex ->
++        eprintfn "osimg: error: %s" ex.Message
++        1
+--- a/tools/osimg/TestModules.fs
++++ b/tools/osimg/TestModules.fs
+@@ -0,0 +1,267 @@
++/// Hand-assembled RBTAOTM1 modules for osimg's self-test (no rbt needed).
++/// `hello` exercises every relocation kind osimg applies: CallRel and LeaRel
++/// across symbols, an Abs64 Imm64 site (code loads __rbt_functable), a .data
++/// Abs64 slot (function table entry), the boot-info page contract and the
++/// entry handoff. It prints on COM1:
++///   "osimg: hello from rt_kernel_start" ... "OSIMG HELLO PASS" (or ... FAIL <n>)
++module OsImg.TestModules
++
++open System
++open System.Collections.Generic
++open System.Text
++open OsImg.AotFile
++
++type private Asm() =
++    let code = ResizeArray<byte>()
++    let labels = Dictionary<string, int>()
++    let local = ResizeArray<int * int * string>() // pos, width, label
++    let relocs = ResizeArray<TextReloc>()
++    let syms = ResizeArray<string * int>()
++    member _.Pos = code.Count
++    member _.B([<ParamArray>] bs: byte[]) = code.AddRange bs
++    member this.Sym(name: string) = syms.Add((name, this.Pos)); labels.[name] <- this.Pos
++    member this.Label(name: string) = labels.[name] <- this.Pos
++    /// Pad with int3 to a multiple of n.
++    member this.AlignTo(n: int) = while this.Pos % n <> 0 do this.B 0xCCuy
++    /// rel32 to a local label (last 4 bytes of the instruction just started).
++    member this.Rel32Local(label: string) = local.Add((this.Pos, 4, label)); this.B(0uy, 0uy, 0uy, 0uy)
++    member this.Rel8Local(label: string) = local.Add((this.Pos, 1, label)); this.B 0uy
++    member this.Reloc(start: int, kind: RelocKind, site: SiteKind, sitePos: int, sym: string) =
++        relocs.Add { Offset = start; SiteKind = site; SitePos = sitePos; Kind = kind; Symbol = sym; Addend = 0L }
++    /// call sym (E8 rel32)
++    member this.Call(sym: string) =
++        let s = this.Pos
++        this.B 0xE8uy
++        this.Reloc(s, CallRel, LongBranch, this.Pos, sym)
++        this.B(0uy, 0uy, 0uy, 0uy)
++    /// lea rsi, [rip + sym]
++    member this.LeaRsi(sym: string) =
++        let s = this.Pos
++        this.B(0x48uy, 0x8Duy, 0x35uy)
++        this.Reloc(s, LeaRel, AddressOf, this.Pos, sym)
++        this.B(0uy, 0uy, 0uy, 0uy)
++    /// lea rdi, [rip + sym]
++    member this.LeaRdi(sym: string) =
++        let s = this.Pos
++        this.B(0x48uy, 0x8Duy, 0x3Duy)
++        this.Reloc(s, LeaRel, AddressOf, this.Pos, sym)
++        this.B(0uy, 0uy, 0uy, 0uy)
++    /// mov rax, imm64 = address of sym
++    member this.MovRaxAbs(sym: string) =
++        let s = this.Pos
++        this.Reloc(s, Abs64, Imm64, s, sym)
++        this.B(0x48uy, 0xB8uy)
++        this.B(Array.zeroCreate 8)
++    member _.Finish() =
++        let bytes = code.ToArray()
++        for pos, width, label in local do
++            let rel = labels.[label] - (pos + width)
++            if width = 1 then bytes.[pos] <- byte (sbyte rel)
++            else BitConverter.TryWriteBytes(Span<byte>(bytes, pos, 4), rel) |> ignore
++        let names = syms |> Seq.sortBy snd |> Seq.toArray
++        let defs =
++            names |> Array.mapi (fun i (n, off) ->
++                let e = if i + 1 < names.Length then snd names.[i + 1] else bytes.Length
++                n, off, e - off)
++        bytes, defs, relocs.ToArray()
++
++/// Entry symbol of the hello module (pass as --entry).
++let helloEntry = "osimg_test.entry"
++
++let hello () : AotModule =
++    let a = Asm()
++    // ---- rt_kernel_start(rdi = boot info, rsi = entry) ----
++    a.Sym "rt_kernel_start"
++    a.B 0xFAuy                          // cli
++    a.B(0x48uy, 0x89uy, 0xFBuy)         // mov rbx, rdi
++    a.B(0x49uy, 0x89uy, 0xF4uy)         // mov r12, rsi
++    a.LeaRsi "osimg_test.msg_hello"
++    a.Call "osimg_test.puts"
++    // check 1: boot-info page present, version 3
++    a.B(0xB1uy, 1uy)                    // mov cl, 1
++    a.B(0x48uy, 0x85uy, 0xDBuy)         // test rbx, rbx
++    a.B(0x0Fuy, 0x84uy); a.Rel32Local "fail"
++    a.B(0x48uy, 0x83uy, 0x7Buy, 0x38uy, 0x03uy) // cmp qword [rbx+0x38], 3
++    a.B(0x0Fuy, 0x85uy); a.Rel32Local "fail"
++    // check 2: entry argument = boot info +0x68
++    a.B(0xB1uy, 2uy)
++    a.B(0x4Cuy, 0x3Buy, 0x63uy, 0x68uy) // cmp r12, [rbx+0x68]
++    a.B(0x0Fuy, 0x85uy); a.Rel32Local "fail"
++    // check 3: gctable <= gctable_end, image base below the text base
++    a.B(0xB1uy, 3uy)
++    a.B(0x48uy, 0x8Buy, 0x43uy, 0x70uy) // mov rax, [rbx+0x70]
++    a.B(0x48uy, 0x3Buy, 0x43uy, 0x78uy) // cmp rax, [rbx+0x78]
++    a.B(0x0Fuy, 0x87uy); a.Rel32Local "fail" // ja
++    a.B(0x48uy, 0x8Buy, 0x83uy, 0x80uy, 0uy, 0uy, 0uy) // mov rax, [rbx+0x80]
++    a.B(0x48uy, 0x3Buy, 0x43uy, 0x48uy) // cmp rax, [rbx+0x48]
++    a.B(0x0Fuy, 0x83uy); a.Rel32Local "fail" // jae
++    // check 4: function table slot 0 (Abs64 Imm64 + .data Abs64) -> returns 0x4F4B
++    a.B(0xB1uy, 4uy)
++    a.MovRaxAbs "__rbt_functable"
++    a.B(0x51uy)                         // push rcx
++    a.B(0xFFuy, 0x10uy)                 // call [rax]
++    a.B(0x59uy)                         // pop rcx
++    a.B(0x48uy, 0x3Duy, 0x4Buy, 0x4Fuy, 0uy, 0uy) // cmp rax, 0x4F4B
++    a.B(0x0Fuy, 0x85uy); a.Rel32Local "fail"
++    // check 5: memory map present
++    a.B(0xB1uy, 5uy)
++    a.B(0x48uy, 0x83uy, 0x7Buy, 0x58uy, 0x00uy) // cmp qword [rbx+0x58], 0
++    a.B(0x0Fuy, 0x84uy); a.Rel32Local "fail"
++    // check 6: boot window allocated (8 MiB default)
++    a.B(0xB1uy, 6uy)
++    a.B(0x48uy, 0x83uy, 0xBBuy, 0x90uy, 0uy, 0uy, 0uy, 0x00uy) // cmp qword [rbx+0x90], 0
++    a.B(0x0Fuy, 0x84uy); a.Rel32Local "fail"
++    a.B(0x48uy, 0x83uy, 0xBBuy, 0x98uy, 0uy, 0uy, 0uy, 0x00uy) // cmp qword [rbx+0x98], 0
++    a.B(0x0Fuy, 0x84uy); a.Rel32Local "fail"
++    // call the entry, then report
++    a.B(0x41uy, 0xFFuy, 0xD4uy)         // call r12
++    a.LeaRsi "osimg_test.msg_pass"
++    a.Call "osimg_test.puts"
++    a.Label "halt"
++    a.B(0xFAuy, 0xF4uy)                 // cli; hlt
++    a.B 0xEBuy; a.Rel8Local "halt"
++    a.Label "fail"
++    a.B(0x51uy)                         // push rcx (check number)
++    a.LeaRsi "osimg_test.msg_fail"
++    a.Call "osimg_test.puts"
++    a.B(0x58uy)                         // pop rax
++    a.B(0x04uy, 0x30uy)                 // add al, '0'
++    a.B(0xBAuy, 0xF8uy, 0x03uy, 0uy, 0uy) // mov edx, 0x3f8
++    a.B 0xEEuy                          // out dx, al
++    a.B(0xB0uy, 0x0Auy, 0xEEuy)         // mov al, 10; out dx, al
++    a.B 0xEBuy; a.Rel8Local "halt"
++    // ---- puts(rsi = NUL-terminated string) -> COM1 ----
++    a.Sym "osimg_test.puts"
++    a.Label "puts_loop"
++    a.B(0x0Fuy, 0xB6uy, 0x06uy)         // movzx eax, byte [rsi]
++    a.B(0x84uy, 0xC0uy)                 // test al, al
++    a.B 0x74uy; a.Rel8Local "puts_done"
++    a.B(0xBAuy, 0xF8uy, 0x03uy, 0uy, 0uy) // mov edx, 0x3f8
++    a.B 0xEEuy                          // out dx, al
++    a.B(0x48uy, 0xFFuy, 0xC6uy)         // inc rsi
++    a.B 0xEBuy; a.Rel8Local "puts_loop"
++    a.Label "puts_done"
++    a.B 0xC3uy
++    // ---- function table target: returns 0x4F4B (Align 64: tests unit alignment) ----
++    a.AlignTo 64
++    a.Sym "osimg_test.ft_target"
++    a.B(0xB8uy, 0x4Buy, 0x4Fuy, 0uy, 0uy) // mov eax, 0x4F4B
++    a.B 0xC3uy
++    // ---- the kernel entry ----
++    a.Sym helloEntry
++    a.LeaRsi "osimg_test.msg_entry"
++    a.Call "osimg_test.puts"
++    a.B 0xC3uy
++    let text, defs, relocs = a.Finish()
++    // .rodata strings
++    let ro = ResizeArray<byte>()
++    let roSyms = ResizeArray<SymbolDef>()
++    for name, s in [ "osimg_test.msg_hello", "osimg: hello from rt_kernel_start\n"
++                     "osimg_test.msg_entry", "osimg: entry called\n"
++                     "osimg_test.msg_pass", "OSIMG HELLO PASS\n"
++                     "osimg_test.msg_fail", "OSIMG HELLO FAIL " ] do
++        let b = Encoding.ASCII.GetBytes(s + "\000")
++        roSyms.Add { Name = name; Section = ".rodata"; Offset = ro.Count; Size = b.Length; IsExported = false; Align = 0 }
++        ro.AddRange b
++    { empty with
++        Text = text
++        TextAlign = 64
++        Rodata = ro.ToArray()
++        Data = Array.zeroCreate 8
++        Symbols =
++            [| for n, off, size in defs ->
++                 { Name = n; Section = ".text"; Offset = off; Size = size
++                   IsExported = (n = "rt_kernel_start" || n = helloEntry)
++                   Align = (if n = "osimg_test.ft_target" then 64 else 0) }
++               yield! roSyms
++               yield { Name = "__rbt_functable"; Section = ".data"; Offset = 0; Size = 8; IsExported = true; Align = 0 } |]
++        Relocations = relocs
++        DataRelocations = [| { Section = ".data"; Offset = 0; Symbol = "osimg_test.ft_target"; Addend = 0L } |] }
++
++/// rbt's RuntimeContext size (rbt IR/RuntimeContextLayout.fs ContextSize) and
++/// the fields an entry-convention `<main>` loads (JitConvention.fs Context).
++let rbtContextSize = 1568
++let private ctxAllocPtr, ctxAllocEnd, ctxHeapBase = 0, 8, 48
++let minirtHeapBytes = 65536
++
++/// A stand-in for RB3's runtime: rt_kernel_start(bootInfo, entry) puts an rbt
++/// context + a 64 KiB heap in .data, calls the entry-convention `<main>` with
++/// arg0 = ctx and prints "OSIMG MINIRT PASS rax=<n>" (n in hex) when it returns.
++/// rt_gc / rt_oom print "OSIMG MINIRT FAIL" and halt.
++let minirt () : AotModule =
++    let a = Asm()
++    a.Sym "rt_kernel_start"
++    a.B 0xFAuy                          // cli
++    a.B(0x49uy, 0x89uy, 0xF4uy)         // mov r12, rsi (entry)
++    a.B 0x53uy                          // push rbx: RSP = 0 mod 16 for the call below
++    a.LeaRsi "minirt.msg_call"
++    a.Call "minirt.puts"
++    a.LeaRdi "minirt.ctx"
++    // heapBase = ctx + ContextSize; AllocPtr = heapBase + 16 (offset 0 is null)
++    a.B(0x48uy, 0x8Duy, 0x87uy); a.B(BitConverter.GetBytes(int32 rbtContextSize)) // lea rax, [rdi+size]
++    a.B(0x48uy, 0x89uy, 0x47uy, byte ctxHeapBase)                                 // mov [rdi+48], rax
++    a.B(0x48uy, 0x8Duy, 0x48uy, 0x10uy)                                           // lea rcx, [rax+16]
++    a.B(0x48uy, 0x89uy, 0x4Fuy, byte ctxAllocPtr)                                 // mov [rdi+0], rcx
++    a.B(0x48uy, 0x8Duy, 0x88uy); a.B(BitConverter.GetBytes(int32 minirtHeapBytes)) // lea rcx, [rax+heap]
++    a.B(0x48uy, 0x89uy, 0x4Fuy, byte ctxAllocEnd)                                 // mov [rdi+8], rcx
++    a.B(0x41uy, 0xFFuy, 0xD4uy)         // call r12
++    a.B(0x48uy, 0x89uy, 0xC3uy)         // mov rbx, rax
++    a.LeaRsi "minirt.msg_pass"
++    a.Call "minirt.puts"
++    // print rbx in hex (16 digits)
++    a.B(0xB9uy, 16uy, 0uy, 0uy, 0uy)    // mov ecx, 16
++    a.Label "hex"
++    a.B(0x48uy, 0xC1uy, 0xC3uy, 4uy)    // rol rbx, 4
++    a.B(0x89uy, 0xD8uy)                 // mov eax, ebx
++    a.B(0x24uy, 0x0Fuy)                 // and al, 15
++    a.B(0x3Cuy, 10uy)                   // cmp al, 10
++    a.B 0x72uy; a.Rel8Local "digit"     // jb
++    a.B(0x04uy, 39uy)                   // add al, 'a'-'0'-10
++    a.Label "digit"
++    a.B(0x04uy, 0x30uy)                 // add al, '0'
++    a.B(0xBAuy, 0xF8uy, 0x03uy, 0uy, 0uy) // mov edx, 0x3f8
++    a.B 0xEEuy                          // out dx, al
++    a.B(0xFFuy, 0xC9uy)                 // dec ecx
++    a.B 0x75uy; a.Rel8Local "hex"       // jnz
++    a.B(0xB0uy, 0x0Auy, 0xEEuy)         // mov al, 10; out dx, al
++    a.Label "halt"
++    a.B(0xFAuy, 0xF4uy)
++    a.B 0xEBuy; a.Rel8Local "halt"
++    for name in [ "rt_gc"; "rt_oom" ] do
++        a.Sym name
++        a.LeaRsi "minirt.msg_fail"
++        a.Call "minirt.puts"
++        a.B 0xEBuy; a.Rel8Local "halt"
++    a.Sym "minirt.puts"
++    a.Label "puts_loop"
++    a.B(0x0Fuy, 0xB6uy, 0x06uy)
++    a.B(0x84uy, 0xC0uy)
++    a.B 0x74uy; a.Rel8Local "puts_done"
++    a.B(0xBAuy, 0xF8uy, 0x03uy, 0uy, 0uy)
++    a.B 0xEEuy
++    a.B(0x48uy, 0xFFuy, 0xC6uy)
++    a.B 0xEBuy; a.Rel8Local "puts_loop"
++    a.Label "puts_done"
++    a.B 0xC3uy
++    let text, defs, relocs = a.Finish()
++    let ro = ResizeArray<byte>()
++    let roSyms = ResizeArray<SymbolDef>()
++    for name, s in [ "minirt.msg_call", "osimg: minirt calling the entry\n"
++                     "minirt.msg_pass", "OSIMG MINIRT PASS rax="
++                     "minirt.msg_fail", "OSIMG MINIRT FAIL (rt_gc/rt_oom called)\n" ] do
++        let b = Encoding.ASCII.GetBytes(s + "\000")
++        roSyms.Add { Name = name; Section = ".rodata"; Offset = ro.Count; Size = b.Length; IsExported = false; Align = 0 }
++        ro.AddRange b
++    let dataSize = rbtContextSize + minirtHeapBytes
++    { empty with
++        Text = text
++        Rodata = ro.ToArray()
++        Data = Array.zeroCreate dataSize
++        Symbols =
++            [| for n, off, size in defs ->
++                 { Name = n; Section = ".text"; Offset = off; Size = size
++                   IsExported = (n = "rt_kernel_start" || n = "rt_gc" || n = "rt_oom")
++                   Align = 0 }
++               yield! roSyms
++               yield { Name = "minirt.ctx"; Section = ".data"; Offset = 0; Size = dataSize; IsExported = false; Align = 0 } |]
++        Relocations = relocs }
+--- a/tools/osimg/UefiStub.fs
++++ b/tools/osimg/UefiStub.fs
+@@ -0,0 +1,281 @@
++/// UEFI entry stub for a freestanding kernel image. Adapted from fsc's
++/// compiler/BootImage.fs generateUefiStubEx: the same firmware work (GOP query,
++/// boot-info page, legacy GOP copy at phys 0x1000, memory map,
++/// ExitBootServices), but no fsc context: it hands a boot-info page to a
++/// runtime start symbol and leaves R14/R12 alone.
++///
++/// Contract (agreed with RB3/RC, 2026-12-16):
++///   rt_kernel_start(RDI = boot-info page, RSI = kernel entry address), SysV,
++///   RSP = 8 mod 16 at its first instruction, RBP = 0, never returns
++///   (if it does, the stub hlt-loops: boot services are gone).
++/// Boot-info page (4 KiB, zeroed), version 3:
++///   +0x00 u64 GOP FrameBufferBase   +0x08 u64 FrameBufferSize
++///   +0x10 u32 HorizontalResolution  +0x14 u32 VerticalResolution
++///   +0x18 u32 PixelsPerScanLine     +0x1C u32 PixelFormat
++///   +0x20 u32 0x474F5021 "GOP!" when the GOP fields are valid
++///   +0x28 u64 EFI_SYSTEM_TABLE*     +0x30 u64 ImageHandle
++///   +0x38 u64 version = 3           +0x40 u64 symbol table (0 = none)
++///   +0x48 u64 linked .text base (address of linked text offset 0)
++///   +0x50 u64 UEFI memory map base  +0x58 u64 descriptor count
++///   +0x60 u64 descriptor size       +0x68 u64 kernel entry address
++///   +0x70 u64 __gctable             +0x78 u64 __gctable_end
++///   +0x80 u64 __image_base          +0x88 u64 image size (bytes)
++///   +0x90 u64 boot window base      +0x98 u64 boot window size (bytes)
++///         (AllocatePages(AnyPages, LoaderData) before GetMemoryMap, so the
++///         window is LoaderData in the map; base/size 0 if it failed. The
++///         runtime puts the boot heap and kernel stack there.)
++/// If the boot-info allocation fails, RDI = 0.
++module OsImg.UefiStub
++
++open System
++open System.IO
++open Fsc.Asm.Encoding
++open Fsc.Asm.X64Codec
++
++module Off =
++    let Version = 0x38
++    let SymTab = 0x40
++    let TextBase = 0x48
++    let MmapBase = 0x50
++    let MmapCount = 0x58
++    let MmapDescSize = 0x60
++    let Entry = 0x68
++    let GcTable = 0x70
++    let GcTableEnd = 0x78
++    let ImageBase = 0x80
++    let ImageSize = 0x88
++    let WindowBase = 0x90
++    let WindowSize = 0x98
++
++[<Literal>]
++let BootInfoVersion = 3
++
++/// Stub code plus its rel32 fixups: (offset of the 4-byte field, symbol);
++/// the field must hold address(symbol) - (address(field) + 4).
++type Stub = { Code: byte[]; Fixups: (int * string) list }
++
++type Options =
++    { /// Symbol the stub calls (the runtime start).
++      StartSymbol: string
++      /// Symbol whose address is passed in RSI and stored at +0x68.
++      EntrySymbol: string
++      /// Symbols for +0x48 / +0x70 / +0x78 / +0x80.
++      TextBaseSymbol: string
++      GcTableSymbol: string
++      GcTableEndSymbol: string
++      ImageBaseSymbol: string
++      ImageSize: int
++      /// Bytes of boot window to allocate (multiple of 4 KiB; 0 = none).
++      BootWindowBytes: int64
++      /// Also write the GOP fields to physical 0x1000..0x1023 (fsc legacy).
++      LegacyGop1000: bool }
++
++let generate (o: Options) : Stub =
++    use ms = new MemoryStream()
++    let fixups = ResizeArray<int * string>()
++    let w (bs: byte[]) = ms.Write(bs, 0, bs.Length)
++    let pos () = int ms.Position
++    /// lea reg, [rip + symbol]
++    let leaSym (r: Reg) (sym: string) =
++        let ins = leaRipRel32 r 0
++        w ins
++        fixups.Add(pos () - 4, sym)
++    /// Patch a forward jcc/jmp rel32 emitted at `at` to land here.
++    let patchHere (at: int) (mk: int32 -> byte[]) =
++        let len = (mk 0).Length
++        let target = pos ()
++        let bytes = mk (int32 (target - (at + len)))
++        ms.Seek(int64 at, SeekOrigin.Begin) |> ignore
++        ms.Write(bytes, 0, bytes.Length)
++        ms.Seek(int64 target, SeekOrigin.Begin) |> ignore
++
++    // MS ABI entry: RCX = ImageHandle, RDX = SystemTable, RSP = 8 mod 16.
++    for r in [ Reg.RDI; Reg.RSI; Reg.RBX; Reg.R12; Reg.R13; Reg.R15 ] do
++        w (X64.push r)
++    // 6 pushes keep RSP = 8 mod 16; every firmware call below subtracts an
++    // odd multiple of 8 so RSP = 0 mod 16 at the call.
++    w (X64.movRegReg Reg.R13 Reg.RDX) // SystemTable
++    w (X64.movRegReg Reg.R12 Reg.RCX) // ImageHandle
++
++    // --- Boot-info page: AllocatePages(AnyPages, LoaderData, 1, &addr) -> R15 ---
++    w (X64.subImm32 Reg.RSP 40)
++    w (X64.xorRegReg Reg.RAX Reg.RAX)
++    w (movMemDisp32Reg Reg.RSP 32 Reg.RAX)
++    w (X64.xorRegReg Reg.RCX Reg.RCX)
++    w (X64.movImm32 Reg.RDX 2u)
++    w (X64.movImm32 Reg.R8 1u)
++    w (leaRegMemDisp8 Reg.R9 Reg.RSP 32y)
++    w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y)
++    w (callMemDisp32 Reg.RAX 0x28)
++    w (X64.movRegReg Reg.RCX Reg.RAX)
++    w (movRegMemDisp32 Reg.R15 Reg.RSP 32)
++    w (X64.addImm32 Reg.RSP 40)
++    w (X64.testRegReg Reg.RCX Reg.RCX)
++    let jOk = pos ()
++    w (X64.jeRel32 0)
++    w (X64.xorRegReg Reg.R15 Reg.R15) // failed: no boot-info page
++    patchHere jOk X64.jeRel32
++
++    // Zero it and fill the fixed fields (skipped when R15 = 0).
++    w (X64.testRegReg Reg.R15 Reg.R15)
++    let jSkipFill = pos ()
++    w (X64.jeRel32 0)
++    w (X64.movRegReg Reg.RDI Reg.R15)
++    w (X64.xorRegReg Reg.RAX Reg.RAX)
++    w (X64.movImm32 Reg.RCX 512u)
++    w (repStosq ())
++    w (movMemDisp8Reg Reg.R15 0x28y Reg.R13)
++    w (movMemDisp8Reg Reg.R15 0x30y Reg.R12)
++    w (X64.movImm32 Reg.RAX (uint32 BootInfoVersion))
++    w (movMemDisp8Reg Reg.R15 (int8 Off.Version) Reg.RAX)
++    let storeSym (off: int) (sym: string) =
++        leaSym Reg.RAX sym
++        w (movMemDisp32Reg Reg.R15 (int32 off) Reg.RAX)
++    storeSym Off.TextBase o.TextBaseSymbol
++    storeSym Off.Entry o.EntrySymbol
++    storeSym Off.GcTable o.GcTableSymbol
++    storeSym Off.GcTableEnd o.GcTableEndSymbol
++    storeSym Off.ImageBase o.ImageBaseSymbol
++    w (X64.movImm32 Reg.RAX (uint32 o.ImageSize))
++    w (movMemDisp32Reg Reg.R15 (int32 Off.ImageSize) Reg.RAX)
++    patchHere jSkipFill X64.jeRel32
++
++    // Store a GOP field (RAX) into the boot-info page and, in legacy mode,
++    // at physical 0x1000 + off.
++    let storeGop (off: int) (is32: bool) =
++        w (X64.testRegReg Reg.R15 Reg.R15)
++        let st = if is32 then movMemDisp32Reg32 Reg.R15 (int32 off) Reg.RAX else movMemDisp32Reg Reg.R15 (int32 off) Reg.RAX
++        w (X64.jeRel32 (int32 st.Length))
++        w st
++        if o.LegacyGop1000 then
++            w (X64.movImm32 Reg.RCX (uint32 (0x1000 + off)))
++            if is32 then w (movMemReg32 Reg.RCX Reg.RAX) else w (movMemReg Reg.RCX Reg.RAX)
++
++    // --- GOP: LocateProtocol(&guid, NULL, &iface) ---
++    // GUID 9042a9de-23dc-4a38-96fb-7aded080516a on the stack.
++    w (X64.subImm32 Reg.RSP 16)
++    w (X64.movImm64 Reg.RAX 0x4a3823dc9042a9deUL)
++    w (movMemReg Reg.RSP Reg.RAX)
++    w (X64.movImm64 Reg.RAX 0x6a5180d0de7afb96UL)
++    w (movMemDisp8Reg Reg.RSP 8y Reg.RAX)
++    w (X64.subImm32 Reg.RSP 40)
++    w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y)
++    w (leaRegMemDisp8 Reg.RCX Reg.RSP 40y)
++    w (X64.xorRegReg Reg.RDX Reg.RDX)
++    w (leaRegMemDisp8 Reg.R8 Reg.RSP 32y)
++    w (callMemDisp32 Reg.RAX 0x140)
++    w (X64.testRegReg Reg.RAX Reg.RAX)
++    let jNoGop = pos ()
++    w (X64.jneRel32 0)
++    w (movRegMemDisp32 Reg.RSI Reg.RSP 32) // GOP*
++    w (movRegMemDisp8 Reg.RDI Reg.RSI 0x18y) // Mode*
++    w (movRegMemDisp8 Reg.RAX Reg.RDI 0x18y) // FrameBufferBase
++    storeGop 0x00 false
++    w (movRegMemDisp8 Reg.RAX Reg.RDI 0x20y) // FrameBufferSize
++    storeGop 0x08 false
++    w (movRegMemDisp8 Reg.RSI Reg.RDI 0x08y) // Info*
++    w (movReg32MemDisp8 Reg.RAX Reg.RSI 4y)
++    storeGop 0x10 true
++    w (movReg32MemDisp8 Reg.RAX Reg.RSI 8y)
++    storeGop 0x14 true
++    w (movReg32MemDisp8 Reg.RAX Reg.RSI 0x20y)
++    storeGop 0x18 true
++    w (movReg32MemDisp8 Reg.RAX Reg.RSI 0x0Cy)
++    storeGop 0x1C true
++    w (X64.movImm32 Reg.RAX 0x474F5021u)
++    storeGop 0x20 true
++    patchHere jNoGop X64.jneRel32
++    w (X64.addImm32 Reg.RSP 56)
++
++    // --- Boot window: AllocatePages(AnyPages, LoaderData, n, &addr) -> +0x90/+0x98 ---
++    if o.BootWindowBytes > 0L then
++        if o.BootWindowBytes % 4096L <> 0L then failwith "boot window size must be a multiple of 4 KiB"
++        w (X64.subImm32 Reg.RSP 40)
++        w (X64.xorRegReg Reg.RAX Reg.RAX)
++        w (movMemDisp32Reg Reg.RSP 32 Reg.RAX)
++        w (X64.xorRegReg Reg.RCX Reg.RCX)
++        w (X64.movImm32 Reg.RDX 2u)
++        w (X64.movImm32 Reg.R8 (uint32 (o.BootWindowBytes / 4096L)))
++        w (leaRegMemDisp8 Reg.R9 Reg.RSP 32y)
++        w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y)
++        w (callMemDisp32 Reg.RAX 0x28)
++        w (X64.movRegReg Reg.RCX Reg.RAX)          // EFI_STATUS
++        w (movRegMemDisp32 Reg.RDX Reg.RSP 32)     // base
++        w (X64.addImm32 Reg.RSP 40)
++        w (X64.testRegReg Reg.R15 Reg.R15)
++        let jNoInfoW = pos ()
++        w (X64.jeRel32 0)
++        w (X64.testRegReg Reg.RCX Reg.RCX)
++        let jFailW = pos ()
++        w (X64.jneRel32 0)
++        w (movMemDisp32Reg Reg.R15 (int32 Off.WindowBase) Reg.RDX)
++        w (X64.movImm64 Reg.RAX (uint64 o.BootWindowBytes))
++        w (movMemDisp32Reg Reg.R15 (int32 Off.WindowSize) Reg.RAX)
++        patchHere jNoInfoW X64.jeRel32
++        patchHere jFailW X64.jneRel32
++
++    // --- Memory map buffer: AllocatePages(AnyPages, LoaderData, 32, &addr) -> RBX ---
++    let mmapPages = 32
++    w (X64.subImm32 Reg.RSP 40)
++    w (X64.xorRegReg Reg.RAX Reg.RAX)
++    w (movMemDisp32Reg Reg.RSP 32 Reg.RAX)
++    w (X64.xorRegReg Reg.RCX Reg.RCX)
++    w (X64.movImm32 Reg.RDX 2u)
++    w (X64.movImm32 Reg.R8 (uint32 mmapPages))
++    w (leaRegMemDisp8 Reg.R9 Reg.RSP 32y)
++    w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y)
++    w (callMemDisp32 Reg.RAX 0x28)
++    w (movRegMemDisp32 Reg.RBX Reg.RSP 32)
++    w (X64.addImm32 Reg.RSP 40)
++
++    // GetMemoryMap(&size, map, &key, &descSize, &descVersion).
++    // Frame: shadow[0..31] arg5[32] size[40] key[48] descSize[56] descVer[64];
++    // 88 bytes keeps RSP = 0 mod 16 at the call.
++    w (X64.subImm32 Reg.RSP 88)
++    w (X64.movImm64 Reg.RAX (uint64 (mmapPages * 4096)))
++    w (movMemDisp32Reg Reg.RSP 40 Reg.RAX)
++    w (X64.xorRegReg Reg.RAX Reg.RAX)
++    w (movMemDisp32Reg Reg.RSP 48 Reg.RAX)
++    w (movMemDisp32Reg Reg.RSP 56 Reg.RAX)
++    w (movMemDisp32Reg Reg.RSP 64 Reg.RAX)
++    w (leaRegMemDisp8 Reg.RCX Reg.RSP 40y)
++    w (X64.movRegReg Reg.RDX Reg.RBX)
++    w (leaRegMemDisp8 Reg.R8 Reg.RSP 48y)
++    w (leaRegMemDisp8 Reg.R9 Reg.RSP 56y)
++    w (leaRegMemDisp8 Reg.RAX Reg.RSP 64y)
++    w (movMemDisp32Reg Reg.RSP 32 Reg.RAX)
++    w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y)
++    w (callMemDisp32 Reg.RAX 0x38)
++    // Memory map into the boot-info page (if any).
++    w (X64.testRegReg Reg.R15 Reg.R15)
++    let jNoInfo = pos ()
++    w (X64.jeRel32 0)
++    w (movMemDisp32Reg Reg.R15 (int32 Off.MmapBase) Reg.RBX)
++    w (movRegMemDisp8 Reg.RAX Reg.RSP 40y) // size in bytes
++    w (movRegMemDisp8 Reg.RCX Reg.RSP 56y) // descriptor size
++    w (X64.xorRegReg Reg.RDX Reg.RDX)
++    w (idivReg Reg.RCX)
++    w (movMemDisp32Reg Reg.R15 (int32 Off.MmapCount) Reg.RAX)
++    w (movRegMemDisp8 Reg.RAX Reg.RSP 56y)
++    w (movMemDisp32Reg Reg.R15 (int32 Off.MmapDescSize) Reg.RAX)
++    patchHere jNoInfo X64.jeRel32
++    // ExitBootServices(ImageHandle, MapKey). No boot services after this.
++    w (X64.movRegReg Reg.RCX Reg.R12)
++    w (movRegMemDisp8 Reg.RDX Reg.RSP 48y)
++    w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y)
++    w (callMemDisp32 Reg.RAX 0xE8)
++    w (X64.addImm32 Reg.RSP 88)
++
++    // --- rt_kernel_start(bootInfo, entry) with RBP = 0 ---
++    w (X64.movRegReg Reg.RDI Reg.R15)
++    leaSym Reg.RSI o.EntrySymbol
++    w (X64.subImm32 Reg.RSP 8) // RSP = 0 mod 16 at the call
++    w (X64.xorRegReg Reg.RBP Reg.RBP)
++    w (X64.callRel32 0)
++    fixups.Add(pos () - 4, o.StartSymbol)
++    // Not reached: hlt forever.
++    let spin = pos ()
++    w (cli ())
++    w (hlt ())
++    w [| 0xEBuy; byte (sbyte (spin - (pos () + 2))) |]
++    { Code = ms.ToArray(); Fixups = List.ofSeq fixups }
+--- a/tools/osimg/osimg.fsproj
++++ b/tools/osimg/osimg.fsproj
+@@ -0,0 +1,23 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <!-- osimg: links rbt AOT modules (.rbo) into a UEFI BOOTX64.EFI.
++       Build: tools/build/dn build tools/osimg/osimg.fsproj -c Release -->
++  <PropertyGroup>
++    <OutputType>Exe</OutputType>
++    <TargetFramework>net10.0</TargetFramework>
++    <EnableDefaultItems>false</EnableDefaultItems>
++    <NoWarn>NU1605;NU1504</NoWarn>
++  </PropertyGroup>
++  <ItemGroup>
++    <!-- fsc's x64 encoder, shared (the stub is adapted from compiler/BootImage.fs) -->
++    <Compile Include="../../compiler/BinaryWriter.fs" />
++    <Compile Include="../../compiler/Encoding.fs" />
++    <Compile Include="../../compiler/X64Codec.fs" />
++    <Compile Include="AotFile.fs" />
++    <Compile Include="GcTable.fs" />
++    <Compile Include="Pe.fs" />
++    <Compile Include="UefiStub.fs" />
++    <Compile Include="Link.fs" />
++    <Compile Include="TestModules.fs" />
++    <Compile Include="Program.fs" />
++  </ItemGroup>
++</Project>
+--- a/tools/osimg/test/fib.fs
++++ b/tools/osimg/test/fib.fs
+@@ -0,0 +1,37 @@
++namespace OsImgTest
++// Fixture source for scripts/test_osimg.sh. fib.rbo.b64 = base64 of
++//   rbtc -o fib.rbo --entry main fib.fs
++// built by rbt-compiler branch fsc-os at 0ffa9144 (RBTAOTM1 v2). Regenerate when the
++// format or the entry convention changes. Expected COM1 line: "rbt: fib 6765".
++type CompilerIntrinsicAttribute(name: string) =
++    inherit System.Attribute()
++
++[<AutoOpen>]
++module Hello =
++    [<CompilerIntrinsic("port_out8")>]
++    let portOut8 (port: int) (v: int) : unit = ()
++    [<CompilerIntrinsic("port_in8")>]
++    let portIn8 (port: int) : int = 0
++
++    let putc (c: char) =
++        while portIn8 0x3FD &&& 0x20 = 0 do ()
++        portOut8 0x3F8 (int c)
++
++    let rec putDec (n: int) =
++        if n >= 10 then putDec (n / 10)
++        putc (char (48 + n % 10))
++
++    let fib n =
++        let mutable a = 0
++        let mutable b = 1
++        for _ in 1 .. n do
++            let t = a + b
++            a <- b
++            b <- t
++        a
++
++    let main () : int =
++        putc 'r'; putc 'b'; putc 't'; putc ':'; putc ' '; putc 'f'; putc 'i'; putc 'b'; putc ' '
++        putDec (fib 20)
++        putc '\n'
++        42
+--- a/tools/osimg/test/fib.rbo.b64
++++ b/tools/osimg/test/fib.rbo.b64
+@@ -0,0 +1,26 @@
++UkJUQU9UTTECAAAAAAAAAAMAAAAFAAAALnRleHQQAAAAOwMAAFVIieVTQVRBVUFWQVdIg+wITIt3
++MEyLJ0mLhoj6//9IhcBID0TFSYmGiPr//+gsAAAASYnATInASInBTYmm4Pn//0iJyEyLfdhMi3Xg
++TItt6EyLZfBIi134SInsXcNVSInlSIPsMLoDAAAASIlV+EiJVfBIiVXoSIlV4EiJVdhMi0UQSIPs
++ELlyAAAASIkMJOgpAQAASIPEEEmJwUiD7BC5YgAAAEiJDCToEAEAAEiDxBBJicJIg+wQuXQAAABI
++iQwk6PcAAABIg8QQSYnDSIPsELk6AAAASIkMJOjeAAAASIPEEEiJxkiD7BC5IAAAAEiJDCToxQAA
++AEiDxBBIicdIg+wQuWYAAABIiQwk6KwAAABIg8QQSYnFSIPsELlpAAAASIkMJOiTAAAASIPEEEiJ
++RfhIg+wQuWIAAABIiQwk6HkAAABIg8QQSIlF8EiD7BC5IAAAAEiJDCToXwAAAEiDxBBIiUXoSIPs
++ELkUAAAASIkMJOiaAAAASIPEEEiJReBIg+wQSItN4EiJDCTo2AAAAEiDxBBIiUXYSIPsELkKAAAA
++SIkMJOgSAAAASIPEEEiJReC4KgAAAEiJ7F3DVUiJ5UyLRRC6/QMAAOwPtsBJicFMichIY8BBicFB
++g+EgQYP5AA+UwEgPtsBIhcB0AuvVTInASGPASYnBuvgDAABMicjuSDHASYnCuAAAAABIiexdw1VI
++ieVMi0UQuAAAAABJicG4AQAAAEmJwrgBAAAASYnDRTnDD57ASA+2wEiFwHQgRInORAHWRInfg8cB
++TInQSYnBSInwSYnCSIn4SYnD69FMichIiexdw1VIieVMi0UQQYP4Cg+dwEgPtsBJicFMichIhcB0
++TEyJwLkKAAAAg/kAD4QaAAAAg/n/D4UHAAAA99jpDQAAAFKZ9/la6QMAAABIMcBJicJBUEiD7AhM
++idFIiQwk6J////9Ig8QIQVhJicNMicC5CgAAAIP5AA+EHgAAAIP5/w+FCAAAAEgxwOkQAAAAUpn3
+++UiJ0FrpAwAAAEgxwEmJwkSJ0IPAMEhjwEmJwkmB4v//AABIg+wQTInRSIkMJOiS/v//SIPEEEiJ
++xkiJ8EiJ7F3DBwAAAC5yb2RhdGEIAAAAAAAAAAUAAAAuZGF0YQgAAAAAAAAABgAAAAYAAAA8bWFp
++bj4FAAAALnRleHQAAAAAXgAAAAEAAAAAFwAAAE9zSW1nVGVzdF9IZWxsb19tYWluJDExBQAAAC50
++ZXh0XgAAAGABAAAAAAAAABcAAABPc0ltZ1Rlc3RfSGVsbG9fcHV0YyQxMgUAAAAudGV4dL4BAABV
++AAAAAAAAAAAWAAAAT3NJbWdUZXN0X0hlbGxvX2ZpYiQxNAUAAAAudGV4dBMCAABXAAAAAAAAAAAZ
++AAAAT3NJbWdUZXN0X0hlbGxvX3B1dERlYyQxMwUAAAAudGV4dGoCAADRAAAAAAAAAAAPAAAAX19y
++YnRfZnVuY3RhYmxlBQAAAC5kYXRhAAAAAAAAAAABAAAAAAAAAAAAAAAACwEAAFJCVEdDVEIxAQAA
++AAUAAAAAAAAAAAAAAGMAAAAAAAAAXgAAAAgAAAAAAAAAAAAAAAAAAAAGAAAAXgAAAGABAAAwAAAA
++AAAAAAAAAAAGAAAAFwAAAL4BAABVAAAAAAAAAAAAAAAAAAAAHQAAABcAAAATAgAAVwAAAAAAAAAA
++AAAAAAAAADQAAAAWAAAAagIAANEAAAAAAAAAAAAAAAAAAABKAAAAGQAAADxtYWluPk9zSW1nVGVz
++dF9IZWxsb19tYWluJDExT3NJbWdUZXN0X0hlbGxvX3B1dGMkMTJPc0ltZ1Rlc3RfSGVsbG9fZmli
++JDE0T3NJbWdUZXN0X0hlbGxvX3B1dERlYyQxMw==

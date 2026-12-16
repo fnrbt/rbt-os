@@ -1,0 +1,32 @@
+--- /home/dave/Dev/fsc/fakegpu/Core/Cs.fs	2026-12-15 03:12:35.713154833 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackG3/mtree/fakegpu/Core/Cs.fs	2026-12-16 05:22:56.230026705 -0800
+@@ -355,7 +355,7 @@
+         else
+             match op with
+             | 0x12u | 0x13u | 0x26u | 0x28u -> struct (int (dw0 &&& 0x3Fu) + 2, null)
+-            | 0x20u | 0x27u -> struct (int (dw0 &&& 0x3FFu) + 2, null)
++            | 0x20u | 0x23u | 0x27u -> struct (int (dw0 &&& 0x3FFu) + 2, null)
+             | _ -> struct (int (dw0 &&& 0xFFu) + 2, null)
+     | 2u -> if e.Def.CmdFlag = 2 then struct (int (dw0 &&& 0xFFu) + 2, null) else struct (0, null)
+     | 3u ->
+@@ -624,7 +624,19 @@
+                             writeReg r v
+                             i <- i + 2
+                         Next
+-                    | 0x23u -> unsupported dw0 "MI_UPDATE_GTT"; Halt
++                    | 0x23u ->                                                       // MI_UPDATE_GTT
++                        // dw1 = GGTT address of the first entry (bits 31:12), then one
++                        // PTE qword per entry; the length field (bits 9:0) is 2 * entries.
++                        // i915 binds GGTT this way on MTL (gen8_ggtt_bind_ptes on BCS0's
++                        // bind context). Privileged: no effect from a PPGTT batch.
++                        if not (priv ()) then
++                            log g e "MI_UPDATE_GTT in a non-privileged batch dropped"
++                        else
++                            let n = (len - 2) / 2
++                            let ptes = Array.init n (fun i -> uint64 c.[2 + 2 * i] ||| (uint64 c.[3 + 2 * i] <<< 32))
++                            Ggtt.updateEntries g (int (c.[1] >>> 12)) ptes
++                            mem.InvalidateTlb()
++                        Next
+                     | 0x24u ->                                                       // MI_STORE_REGISTER_MEM
+                         if dw0 &&& (1u <<< 21) <> 0u && not (predResult ()) then Next
+                         else

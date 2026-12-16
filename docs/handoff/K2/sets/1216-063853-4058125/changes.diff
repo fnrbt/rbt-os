@@ -1,0 +1,7 @@
+--- a/compiler/tests/test_noalloc.fsx
++++ b/compiler/tests/test_noalloc.fsx
+@@ -1,3 +1,4 @@
++// Gate claim (track K2): run from the repo root as compiler/tests/test_noalloc.fsx (prints 285).
+ // [<NoAlloc>] functions that really don't allocate compile and run: integer
+ // arithmetic, loops, mutable locals that are not captured, array reads and
+ // writes, raw pointer access, struct-free helpers and NoAlloc-clean callees.

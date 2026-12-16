@@ -1,0 +1,164 @@
+NATIVE ENTRY MIGRATION NOTE (RB2, 2026-12-16)
+Against RB3's contract: scratchpad/trackRB3/native-entry-contract.txt (native-host pack, fsc-os-w3).
+Sites are from the fsc tree as of dbab0c3 (os/*.fs).
+
+0. CLASSIFICATION (what is actually coupled to the compiler ABI)
+------------------------------------------------------------------
+A. Fake closures [0][code] called from F# (callClosure0/1, callRaw0)  -> call_raw0..3. Mechanical.
+B. Raw stubs that ENTER compiled F# code                              -> rt_closure_entry + record
+                                                                         + root_set (+ closure_thunk_write).
+C. Device ISR stubs that do NOT enter compiled code                   -> no change (see 3).
+D. Stack tricks that rely on fsc's call sequence                      -> redesign (boot stack, see 1.4).
+
+fsc fake-closure ABI, for the mechanical rewrite: callClosure1 p a == native call of [p+8] with
+RDI = p and RSI = a, result RAX. callClosure0 p == call [p+8] with RDI = p; fsc ALWAYS returns 0.
+So the exact equivalent is:
+    callClosure1 p a   ->  callRaw2 (ptrRead64 (p + 8)) p a
+    callClosure0 p     ->  (callRaw1 (ptrRead64 (p + 8)) p; 0)
+    callRaw0 p         ->  callRaw1 (ptrRead64 (p + 8)) p      (fsc callRaw0 = callClosure0 that returns RAX)
+Most stubs ignore RDI, so drop the [0][code] header and call the code address directly.
+
+1. GROUP A: fake-closure call sites (owners: P3 core unless noted)
+------------------------------------------------------------------
+1.1 proc.fs cpuFlagsInit/cpuReadFlags (pushfq; pop rax; ret)
+    -> machine-x64 intrinsic cpu_read_flags (landed: fsc-os-w2e dbccd510). The stub page goes away.
+       Fallback: callRaw0 (pg + 16).
+1.2 proc.fs cpuidQuery (stub stores EAX..EDX at rdi+16..+28, leaf in ESI)
+    -> machine-x64 intrinsic cpu_cpuid_regs leaf subleaf dst, which writes EAX/EBX/ECX/EDX as 4
+       dwords at dst (landed: fsc-os-w2e dbccd510). Fallback with no stub change: callRaw2 (pg + 64) pg leaf.
+       The stub reads RDI as its result area, so RDI must still be the page.
+1.3 gpu_intel.fs intelDetectClflushopt (2 CPUID stubs, callRaw0 page / callRaw0 (page+64))
+    -> cpu_cpuid_regs 0 0 buf / cpu_cpuid_regs 7 0 buf. Fallback: callRaw0 (page + 16),
+       callRaw0 (page + 80). These stubs ignore RDI, so the [0][code] words can go.
+1.4 proc.fs bootStackPrepare/bootStackEmitStub + kernel.fs:40 callClosure0 bootStackCl
+    DOES NOT PORT. The stub pops its return address, loads RSP := top and jumps back, relying on
+    fsc's caller keeping its locals RBP-relative. call_raw ends with `mov rsp, rbx` (the RSP saved
+    before the call), which silently puts the caller back on the UEFI stack. Options:
+      (a) rt_kernel_start switches to a kernel-owned stack before calling main (RB3/RB4; preferred:
+          the image stub already owns that boundary), with the guard+canary layout kept in os/; or
+      (b) kernel.fs runs the rest of boot as a closure on a fresh stack via process_switch (contract
+          section 3: [top] = procEntryAddr (), RBX = the closure, never returns).
+    bootStackCheck / canary code is unaffected.
+1.5 ap.fs panicReadRbp (stub: mov rax, rbp; ret)
+    -> machine-x64 intrinsic cpu_read_rbp (landed: fsc-os-w2e dbccd510). Under rbt, RBP is the frame pointer of
+       the calling function (Frame.enter), with [rbp] = the caller's RBP and [rbp+8] = the return
+       address, so panic stack walking keeps working. The chain ends at RBP = 0: rt_kernel_start and
+       rt_proc_entry enter with RBP = 0.
+1.6 ap.fs debugCrash 'u' (0F 0B) -> cpuUd2 () (cpu_ud2 already exists).
+    ap.fs debugCrash 'd' (movabs rsp, 2^63; push rax -> #SS -> #DF) -> callRaw0 (pg + 16). The stub
+    never returns, and the [0][code] words can go.
+1.7 ipc.fs gcShimPage +1056 (rbp stub) -> cpu_read_rbp. +1024 (callRaw0 entry B = idle collect)
+    -> needs a "collect now" door; see REVIEW R5. The whole gcShimCode / ctx+72 slow path is
+    replaced by rt_gc (contract section 4); gcAccount* policy moves to safe points reading the host block.
+1.8 ipc.fs gcPin*/gcPinCall*/gcRunAllCleaners (callClosure0/1 on REAL closures kept as absolute
+    addresses in the cleaner table)
+    -> pin with root_set idx f; call with callClosure0/1 (objAddr (root_get idx)) right away (no
+       allocation in between). The absolute address in the table goes stale at the first GC under
+       rbt, so the table must hold root indices, not addresses. gcPinMark entries become root-table
+       slots, and gcUnpin becomes root_set idx 0 (or the OS free-list).
+1.9 usermode.fs usermodeLoadGdt: callClosure0 (umAddr umOff_ReloadCl) (lgdt reload + lretq)
+    -> callRaw0 (code address of the reload stub); the stub ignores RDI. Interrupts off as before.
+    The lretq reloads CS (0x08), and call_raw's save/restore is RSP-based, so it is unaffected.
+1.10 H's vmx/hv_cpu `callClosure1 (stubs + 0x60) x` (not in os/ HEAD; H's branch)
+    -> callRaw2 (ptrRead64 (stubs + 0x68)) (stubs + 0x60) x, or callRaw1 code x if the stub ignores
+       RDI. Exactly what H asked for: arg in RDI, result in RAX, SysV callee-saved preserved.
+       hvStubBytes needs no change unless it reads RDI as "the closure".
+
+2. GROUP B: stubs that enter compiled F# code
+------------------------------------------------------------------
+Common recipe (the contract, section 1):
+    let idx = <OS-chosen root slot>                 // root_set idx f, in the heap that will run it
+    let rec = pageAlloc'd 16 bytes: [+0] = ctxSelfAddr () of that heap, [+8] = idx
+    stub: <its own save>; align RSP to 16; CLD; mov rdi, rec; (rsi, rdx = args); call thunk/rt_closure_entry
+Drop from every stub: `movabs r14, ctx` / `mov r12, [r14]` / `mov rdi, closure` / `call [rdi+8]`.
+Under rbt, R14 = ctx + 1568 and [r14] is NOT the alloc pointer, so a stub that keeps fsc's R14/R12
+setup corrupts the heap. A stub must never set R14/R12 itself; the record's ctx does it.
+
+2.1 usermode.fs SYSCALL stub (umBuildSyscallStub; umInstallDispatch writes objAddr umDispatchClosure
+    to umOff_DispatchClosure, KernelR14/R12 slots)
+    -> root_set kSyscallRoot umDispatchClosure; umOff_DispatchClosure holds a record address; the stub
+       does `mov rdi, [r10+DispatchRec]; call rt_closure_entry` (closure_entry_addr () stored in the
+       ctrl page at install time, or a 22-byte closure_thunk_write thunk in the stub page).
+       Delete umOff_KernelR14/KernelR12 save/restore (rt_closure_entry writes R12 back to [ctx+0]).
+       It still stashes and restores the USER R12/R14 (user code may use them).
+       Alloc rule: umDispatch can interrupt nothing of the kernel heap (ring 3 was running), so
+       allocation is allowed by the contract. Keep it NoAlloc anyway until a kernel-stack switch replaces
+       "stay on the user stack" (an rbt GC never walks the native stack, but the user stack is user-writable).
+2.2 usermode.fs timer preempt (umTimerClosure via umOff_TimerClosure; stub at ~710: EOI, kernel
+    CR3/RSP/R14/R12, call closure)
+    -> same recipe, with a second root slot and record. umTimerPreempt calls processSwitch.
+       The thunk frame is then abandoned on that stack, which is fine: nothing in rt_closure_entry
+       needs to run unless it returns. Interrupt from ring 3 only (CS check), so allocation is allowed.
+2.3 usermode.fs umEmitExcCommon / umExcEmitCall (exception vectors 0-31 -> panicFromException on
+    panicStackTop with panicCtx)
+    -> root_set kPanicRoot (fun () -> panicFromException ()) in the panic heap (panicCtx), with a
+       record {panicCtx, kPanicRoot}. umExcEmitCall becomes: movabs rsp, panicStackTop; xor ebp, ebp;
+       cld; movabs rdi, rec; movabs rax, rt_closure_entry; call rax; cli; hlt; jmp. panicFromException
+       may allocate: panicCtx is a dedicated heap, so nothing of it is live below.
+2.4 ap.fs AP startup: tb+0x258 = objAddr (fun () -> apEntry ()), which the trampoline calls with
+    fsc's closure ABI after setting R14/R12 from its data area
+    -> each AP runs in its OWN heap, so one record per AP: rt_copy_graph (fun () -> apEntry ())
+       apCtx[i] (or create the closure on the AP heap), root_set in that heap, record {apCtx[i], idx}.
+       The trampoline's 64-bit tail does: mov rsp, apStack[i]; xor ebp, ebp; mov rdi, rec[i];
+       call rt_closure_entry. Remove its R14/R12 setup. apEntry never returns.
+       (ap.fs ctxRead64/ctxWrite64 (15 uses) are RB3's host-block table, not this note.)
+2.5 proc.fs procWriteTramp/trampBytes + procPlaceClosure (spawn)
+    -> replaced outright by contract section 3: rt_copy_graph f dstCtx (replaces gcCopyGraph +
+       procPlaceClosure), [top] = procEntryAddr (), [top+8] = 0, save area {RSP = top, RBP = 0,
+       RBX = dstCtx + 1568 + ref}. Delete trampBytes. No rt_closure_entry needed.
+2.6 base.fs ctxGcTrampoline (ctx+72) and ipc.fs gcShimPage -> rt_gc (section 4); delete both.
+
+3. GROUP C: device ISR stubs (no change needed)
+------------------------------------------------------------------
+proc.fs timer (vector 48: EOI + iretq), net.fs vectors 49/50, xhci.fs 52 + ps2Vector, igc.fs (queue/
+other), bdev.fs 0x60.., i2c_hid.fs tpdVector, ec.fs ecVector, gpu_intel.fs intelMsiVector:
+checked, and none contains an indirect call (FF /2) or touches R14/R12. They set a WaitFlag word,
+cmpxchg a waiter's proc state SLEEPING -> READY, EOI and iretq, saving only what they clobber. Every
+address they embed is raw (pageAlloc'd flag pages, proc table), never a heap object. So they are
+compiler-independent. The owners only need to re-check after the int32 port that the flag
+addresses still come from pageAlloc (not from an `int[]` via objAddr, which under rbt is a
+moving heap object).
+If an owner later wants an ISR that runs F#, use the group B recipe: a dedicated driver-proc heap
+for the record (contract (c)), and the closure must be NoAlloc and must not throw (REVIEW R1/R2).
+
+4. REVIEW OF THE CONTRACT (for RB3)
+------------------------------------------------------------------
+R1  Uncaught throw through rt_closure_entry. The JitConvention abort path loads EntryRBP, restores
+    the managed-preserved registers from that frame and returns straight to its native caller,
+    skipping the epilogue code that restores the old EntryRBP from [SP+24]. EntryRBP is then left
+    pointing at a dead frame: later entries see it non-zero and do not set their own, and the next
+    uncaught throw "returns" through a dead frame. The caller also cannot tell that a throw happened
+    (RAX is whatever the throw left). Suggest either:
+      - a catch frame inside rt_closure_entry (link into ExceptionHandlerChain) that restores
+        EntryRBP and returns a defined value, with a flag in the host block; or
+      - contract text: closures entered through rt_closure_entry must not let an exception escape
+        (wrap the body in try/with), and the abort path clears EntryRBP when it returns to a
+        rt_closure_entry frame.
+R2  Same-heap ISR entry when EntryRBP <> 0: a throw inside the ISR closure unwinds into the
+    interrupted code's entry frame. Add "and must not throw" next to the NoAlloc rule for entries
+    that can interrupt code of the same heap.
+R3  Stub-side machine state, to put in the contract text:
+      - DF must be 0 at the call. rbt's copyBytes is `rep movsb`, and an interrupt does not clear DF,
+        so the stub must execute CLD.
+      - XMM registers are clobbered by compiled code (float ops; JitConvention treats every F reg as
+        scratch). An ISR that enters compiled code and can interrupt compiled code must fxsave/xsave
+        around the call, or its closure must use no floats.
+      - RSP: rt_closure_entry aligns RSP itself, so "aligned at the call" is a recommendation, not a
+        requirement. Say which, so stub owners know whether they may skip `and rsp, -16`.
+R4  call_raw re-entry. Raw code called through call_raw must not enter the SAME heap through
+    rt_closure_entry. The caller's live references sit in pushed registers, not in a root frame,
+    so a GC in the nested entry would leave them stale. (Entering another heap is fine.) One line
+    in section 2.
+R5  No "collect now" door. ipc.fs gcIdleCollect (idle-time collect, gcSafePoint's "collect if 1/N
+    allocated") needs a builtin, e.g. gc_collect () -> rt_gc_collect on the current heap at a safe
+    point (with the cleaner pass). The alternative, writing AllocEnd := AllocPtr through ctx_write64
+    to force the next allocation into rt_gc, works but is a hack. Which do you want?
+R6  Root table slots: who allocates the indices, and what is the capacity (RootCount)? Suggest the
+    contract reserve a few fixed indices for the OS (SYSCALL, timer, panic, AP entry) and leave a
+    free-list to the OS, or offer root_alloc f -> idx / root_free idx.
+R7  Two-argument entries: RSI/RDX map to slots (closure, a, b). F# `fun a b -> ...` is curried in
+    FCS. Is the rbt closure for it compiled with arity 2 (one call), or as a closure returning a
+    closure? If the latter, a 2-arg entry gets back a closure reference. Worth one run-time test in
+    test-native (1-arg and 2-arg closures through rt_closure_entry), plus a note in the contract.
+R8  Boot stack (1.4): call_raw cannot switch stacks. If rt_kernel_start owns the stack switch,
+    add it to section 6 (guard page and size given by the OS, or a fixed 1 MiB carved by the stub).

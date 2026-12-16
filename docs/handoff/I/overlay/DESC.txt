@@ -1,0 +1,6 @@
+I3.3 (track I, harness only): a 4-CPU claim for the igc driver. fakenic/multi/nic/os_smp.sh (new): boots the OS EFI at -smp N (default 4) on q35 or pc with the emulated I226, a bulk TCP peer and the driver's TSO/RSS loopback self-test (fw_cfg opt/fsc/igc_selftest). It requires:
+- '[I226] selftest tso ok segs=28 bytes=40000 rxq=4' and 'msix vectors=5 rxq=4';
+- link 2500 full, ping 4/4, driver lost=0, TEST PASS, [ND] ALL PASS;
+- the peer's sha256 matches;
+- no FAIL/warn/PANIC lines and model lint=0.
+It writes result.txt rc=N. fakenic/multi/nic/os_gate.sh --smp4 runs os_smp.sh on q35 and pc at SMP=4 instead of multi.sh (run dir os-gate-smp4-*). This is the -smp 4 regression that caught the sync/Wrap schedLock deadlock (LS).

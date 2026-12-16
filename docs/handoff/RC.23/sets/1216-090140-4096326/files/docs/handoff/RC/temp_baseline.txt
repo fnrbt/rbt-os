@@ -1,0 +1,4 @@
+# Temporary files (track RC): non-blank, non-comment line counts may only go down; all must reach 0 (file deleted) by S5.
+# file	max_lines	owner	folds into / deleted when
+os/rt_heap.fs	900	RB3/RB7(RB8)	folds into rt.fs after M7a (M8 moved it out of ipc.fs verbatim)
+os/pci_compat.fs	150	RB7(RB8)	each RC-COMPAT function deleted when its last caller ports to dev.fs

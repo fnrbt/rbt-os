@@ -5,6 +5,18 @@ open System.IO
 open FakeGpu
 open FakeGpu.Regs
 
+
+/// Scratch directory for files the tests write: $FAKEGPU_TEST_TMP, else
+/// test-scratch next to the test assembly (no machine-specific absolute paths;
+/// works when the suite is offloaded to another host).
+let testScratch =
+    let d =
+        match Environment.GetEnvironmentVariable "FAKEGPU_TEST_TMP" with
+        | null | "" -> Path.Combine(AppContext.BaseDirectory, "test-scratch")
+        | v -> v
+    Directory.CreateDirectory d |> ignore
+    d
+
 let mutable failures = 0
 let mutable passes = 0
 let check name cond =
@@ -333,7 +345,7 @@ let testScanout () =
         check "scanout fmt" (l.StartsWith(sprintf "[vfio-fakegpu] i915 scanout dma-unmap pipe=A plane=1 ggtt=0x302000 size=1024x768 stride=4096 tile=linear fmt=0x4000000 checksum=0x%08x samples=%d" (fst expected) (snd expected)))
     | None -> ()
     check "passed" h.M.Passed
-    let proof = Path.Combine("/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackB", "proof.txt")
+    let proof = Path.Combine(testScratch, "proof.txt")
     let h2 = Harness(fun o -> { o with Proof = Some proof })
     h2.M.Stop()
     check "fail line" (h2.Logs |> Seq.exists (fun l -> l = "[vfio-fakegpu] FAIL saw_flush=False saw_pixels=False checksum=0x00000000 samples=0"))
@@ -909,7 +921,7 @@ let testBlt () =
     check "no hang" (not (h.Logs |> Seq.exists (fun l -> l.Contains "engine hangs" || l.Contains "invalid instruction")))
 
 let testDumpSeed () =
-    let dir = "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackB"
+    let dir = testScratch
     let path = Path.Combine(dir, "state_test.json")
     let h = Harness(fun o -> { o with DumpState = Some path })
     h.W32(0x45404, 0x2u)                         // driver requests PW1
@@ -1080,7 +1092,7 @@ let testLint () =
     checkEq "lint off by default" [] (lintLines d)
 
 let testFrameDump () =
-    let dir = "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackB/frames_test"
+    let dir = Path.Combine(testScratch, "frames_test")
     if Directory.Exists dir then Directory.Delete(dir, true)
     let h = Harness(fun o -> { o with FrameDumpDir = Some dir; FrameDumpMax = 2 })
     let ram = h.Dma.Map(0x40000000UL, 768 * 4096)
@@ -1187,7 +1199,7 @@ let testSinks () =
     checkEq "gmbus stop idle" 0u (hd.R32 0xC5108)
     // HDMI port: AUX on USBC3 times out
     // dump/seed carries the external sink's link state and the sink config
-    let path = "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackB/state_ext_test.json"
+    let path = Path.Combine(testScratch, "state_ext_test.json")
     let ext = Harness(fun o -> { o with ExtSink = Some "dp:1920x1080" })
     let x = ext.Model.State.Ext.Value
     Aux.responseFromG ext.Model.State x [| 0x80uy; 0x01uy; 0x00uy; 0uy; 0x14uy |] |> ignore
@@ -1959,7 +1971,7 @@ let testStolenSeed () =
     let h2 = Harness(fun o -> { o with StolenMb = 128; StolenBase = 0x28000000UL; SeedState = Some seed })
     checkEq "recorded base pte" 0x28000000UL h2.Model.State.Ggtt.[0x602L]
     // dumps record the stolen config
-    let path = "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackB/state_stolen_test.json"
+    let path = Path.Combine(testScratch, "state_stolen_test.json")
     h.M.DumpState path
     checkEq "dump stolen roundtrip" (Some(128, 0x30000000UL)) (ModelOptions.seedStolen path)
 
@@ -2028,6 +2040,100 @@ let testTgl () =
     pcode 1u
     checkEq "tgl fia cold again" 0xFFFFFFFFu (h.R32 0x16F8A0)
 
+/// Raptor Lake: ADL descriptors with their own identity (device ID,
+/// production revid) and DRAM; selected by name, with or without the dash.
+let testRpl () =
+    let mk (plat: string) =
+        let argv = Array.concat [ canonicalArgv; [| "--platform"; plat |] ]
+        Harness(fun _ -> { ModelOptions.parse argv with DisableTimers = true; HwLint = true })
+    let s = mk "rpl-s"
+    checkEq "rpl-s device" 0xA7808086u (s.M.RawConfigRead(0, 4))
+    checkEq "rpl-s revision" 4u (s.M.RawConfigRead(8, 1))
+    check "rpl-s is ADL-S display" (s.Model.State.Desc.DisplayVer = 12 && not s.Model.State.Desc.HasTypeC && not s.Model.State.Desc.Laptop)
+    let p = mk "rplp"
+    checkEq "rpl-p device" 0xA7A08086u (p.M.RawConfigRead(0, 4))
+    checkEq "rpl-p revision" 4u (p.M.RawConfigRead(8, 1))
+    check "rpl-p is ADL-P display" (p.Model.State.Desc.DisplayVer = 13 && p.Model.State.Desc.HasTypeC && p.Model.State.Desc.Laptop)
+    checkEq "rpl-p stolen default" 128 p.Model.State.Opts.StolenMb
+    // pcode MEM_SS global info: RPL-S DDR5 (type 1), 2 channels, 3 QGV points
+    s.W32(0x138128, 0u)
+    s.W32(0x138124, 0x80000000u ||| 0x0Du)
+    checkEq "rpl-s mem info" (1u ||| (2u <<< 4) ||| (3u <<< 8)) (s.R32 0x138128 &&& 0xFFFu)
+    check "bad platform rejected" (try ModelOptions.parse [| "--platform"; "lnl" |] |> ignore; false with _ -> true)
+
+let testMtlDesc () =
+    // MTL descriptor (stage 0: data + shared APIs for G1/G2/G3).
+    let d = Platform.ofName "mtl"
+    checkEq "mtl ids" (0x7D55us, 0x08uy, 1270, 1300, 14) (d.DeviceId, d.PciRevision, d.GraphicsVer, d.MediaVer, d.DisplayVer)
+    check "mtl media gt / mmio mem info / 4 MiB" (d.HasMediaGt && d.MemInfoMmio && d.MmioSize = 0x400000 && d.MaxDc = 4)
+    check "mtl xelpdp wells" (d.PowerWells = Platform.XelpdpWells)
+    checkEq "mtl c10 ports" [| 0; 1 |] (Platform.c10Ports d)
+    checkEq "mtl c20 ports" [| 3; 4; 5; 6 |] (Platform.c20Ports d)
+    checkEq "mtl no dekel tc" 0 (Platform.tcCount d)
+    check "mtl cx0 port" (Platform.isCx0 d 0 && Platform.isCx0 d 6 && not (Platform.isCx0 d 2))
+    checkEq "mtl dram" (2u, 8u, 1) (d.DramType, d.DramChannels, d.QgvPoints.Length)
+    check "older parts keep pcode mem info" (Platform.all |> List.forall (fun p -> p.Name = "mtl" || (not p.MemInfoMmio && not p.HasMediaGt)))
+    checkEq "dg2 max dc" 1 Platform.dg2.MaxDc
+    let o = ModelOptions.parse (Array.append canonicalArgv [| "--platform"; "mtl" |])
+    checkEq "mtl option" ("mtl", 0x7D55us) (o.Platform, o.Device)
+    // Cx0 lane registers, commit hooks and the C10 PLL view.
+    let h = Harness(fun _ -> { ModelOptions.parse (Array.append canonicalArgv [| "--platform"; "mtl" |]) with DisableTimers = true })
+    let g = h.Model.State
+    let seen = ResizeArray<int * int * int * byte>()
+    let hook = fun (_: Gpu) (port: int) (lane: int) (addr: int) (v: byte) -> seen.Add((port, lane, addr, v))
+    Cx0.onLaneCommit.Value <- hook :: Cx0.onLaneCommit.Value
+    check "cx0 no pll" (match Cx0.pllState g 0 with Cx0.NoPll -> true | _ -> false)
+    for i in 0 .. Cx0.C10_PLL_BYTES - 1 do Cx0.commit g 0 0 (Cx0.C10_VDR_PLL0 + i) (byte (i + 1))
+    Cx0.commit g 1 1 0x5 0xABuy
+    Cx0.onLaneCommit.Value <- Cx0.onLaneCommit.Value |> List.filter (fun f -> not (obj.ReferenceEquals(f, hook)))
+    checkEq "cx0 hook calls" 21 seen.Count
+    checkEq "cx0 hook last" (1, 1, 5, 0xABuy) seen.[20]
+    checkEq "cx0 lane reg" (0xABuy, 0uy) (Cx0.laneReg g 1 1 0x5, Cx0.laneReg g 1 0 0x5)
+    check "cx0 c10 pll" (match Cx0.pllState g 0 with Cx0.C10Pll b -> b.Length = 20 && b.[0] = 1uy && b.[19] = 20uy | _ -> false)
+    check "cx0 c20 pll later" (match Cx0.pllState g 3 with Cx0.NoPll -> true | _ -> false)
+    // MI_UPDATE_GTT backend: PTEs through the GSM path.
+    Ggtt.updateEntries g 0x10 [| 0x1234000UL ||| 1UL; 0x5678000UL ||| 1UL |]
+    checkEq "update_gtt ptes" (0x1234000UL, 0x5678000UL) (g.Ggtt.[0x10L], g.Ggtt.[0x11L])
+    checkEq "update_gtt gsm" (0x5678000UL ||| 1UL) (g.Bar0.ReadU64(int64 (Regs.I915_GGTT_BASE + 8 * 0x11)))
+    Ggtt.updateEntries g 0x10 [| 0UL |]
+    check "update_gtt unmap" (not (g.Ggtt.ContainsKey 0x10L))
+    // GMD_ID: graphics 12.70 B0, media 13.00 C0, display 14.00 C0; none on ADL.
+    checkEq "mtl gmd graphics" 0x03118004u (h.R32 0xD8C)
+    checkEq "mtl gmd media" 0x03400008u (h.R32 0x380D8C)
+    checkEq "mtl gmd display" 0x03800008u (h.R32 0x510A0)
+    check "adl no gmd" (List.isEmpty Platform.adlP.GmdIds && List.isEmpty Platform.rplS.GmdIds)
+    // Forcewake: GT domain acks in FORCEWAKE_ACK_GT_MTL; media GT domains behind 0x380000.
+    h.W32(0xA188, 0x00010001u)
+    checkEq "mtl fw gt ack" 1u (h.R32 0xDFC &&& 0xFFFFu)
+    h.W32(0x38A188, 0x00010001u)
+    h.W32(0x38A618, 0x00010001u)
+    checkEq "mtl media fw acks" (1u, 1u) (h.R32 0x380DFC &&& 0xFFFFu, h.R32 0x380DF8 &&& 0xFFFFu)
+    h.W32(0x38A188, 0x00010000u)
+    checkEq "mtl media fw release" 0u (h.R32 0x380DFC &&& 0xFFFFu)
+    // GuC WOPCM pre-locked on both GTs (valid / locked bits set).
+    checkEq "mtl wopcm gt0" (0x100001u, 0x100001u) (h.R32 0xC340, h.R32 0xC050)
+    checkEq "mtl wopcm media" (0x300001u, 0x100001u) (h.R32 0x38C340, h.R32 0x38C050)
+    check "adl wopcm not locked" (List.isEmpty Platform.adlP.GucWopcm)
+    // MCR steering semaphore: read takes it (1), held reads 0, write 1 frees.
+    checkEq "mtl mcr sem take" (1u, 0u) (h.R32 0xFD0, h.R32 0xFD0)
+    checkEq "mtl media mcr sem independent" 1u (h.R32 0x380FD0)
+    h.W32(0xFD0, 1u)
+    checkEq "mtl mcr sem release" 1u (h.R32 0xFD0)
+    // CCS0 and media GSC engine resets handshake (READY_TO_RESET).
+    h.W32(0x1A0D0, 0x00010001u)
+    h.W32(0x11A0D0, 0x00010001u)
+    check "mtl ccs0/gsc reset ready" (h.R32 0x1A0D0 &&& 2u <> 0u && h.R32 0x11A0D0 &&& 2u <> 0u)
+    // Graphics 12.10+ integrated: i915 runs dg1_irq_handler, so the master
+    // enable is DG1_MSTR_TILE_INTR and GFX_MSTR_IRQ is pure status.
+    h.W32(0x190008, 0x80000000u)
+    h.W32(0x190038, 0x80000000u)              // GUC_SG_INTR_ENABLE: GUC2HOST (ENGINE1)
+    h.W32(0x1900E8, 0u)                       // MTL_GUC_MGUC_INTR_MASK
+    let n0 = h.Model.State.IrqCount
+    Guc.raiseGuc h.Model.State
+    checkEq "mtl tile intr level" 0x80000001u (h.R32 0x190008)
+    check "mtl guc irq fires" (h.Model.State.IrqCount = n0 + 1L)
+    checkEq "mtl mstr status only" 0u (h.R32 0x190010 &&& 0x80000000u)
+
 let testPlatformHooks () =
     // Descriptors (Platform.fs) and --platform dg2.
     checkEq "desc adl-s" (false, 12, false, 0x4680us) (let d = Platform.ofName "adl-s" in d.IsDgfx, d.DisplayVer, d.HasTypeC, d.DeviceId)
@@ -2035,8 +2141,10 @@ let testPlatformHooks () =
     checkEq "desc dg2" (true, 1255, 0x400000) (let d = Platform.dg2 in d.IsDgfx, d.GraphicsVer, d.MmioSize)
     let o = ModelOptions.parse (Array.append canonicalArgv [| "--platform"; "dg2" |])
     checkEq "dg2 option" ("dg2", 0x56A5us) (o.Platform, o.Device)
+    // (0x101030: a register no real DG2 unit owns, so Dg2.fs's handler,
+    // registered first, leaves it to this one.)
     let handler (seen: ResizeArray<int * uint32 * uint32>) =
-        { Name = "test"; Owns = (fun r -> r = 0x101010)
+        { Name = "test"; Owns = (fun r -> r = 0x101030)
           Read = (fun _ -> 0xC0DEu); Write = (fun r old v -> seen.Add((r, old, v))) }
     // ADL: LM GGTT PTEs are not mappings, PPGTT bit 11 is not decoded,
     // MMIO handlers are never consulted.
@@ -2045,8 +2153,8 @@ let testPlatformHooks () =
     checkEq "adl desc" "adl-s" ga.Desc.Name
     let seenA = ResizeArray()
     ga.MmioHandlers.Add(handler seenA)
-    a.W32(0x101010, 5u)
-    checkEq "adl: handler ignored (read)" 5u (a.R32 0x101010)
+    a.W32(0x101030, 5u)
+    checkEq "adl: handler ignored (read)" 5u (a.R32 0x101030)
     checkEq "adl: handler ignored (write)" 0 seenA.Count
     a.W64(I915_GGTT_BASE + 0x10 * 8, 0x40000000UL ||| 3UL)
     check "adl: LM ggtt pte not mapped" (not (ga.Ggtt.ContainsKey 0x10L))
@@ -2061,9 +2169,9 @@ let testPlatformHooks () =
     g.LocalMem <- Some(lmem :> IDmaMemory)
     let seen = ResizeArray()
     g.MmioHandlers.Add(handler seen)
-    d.W32(0x101010, 7u)
-    checkEq "dg2: handler read" 0xC0DEu (d.R32 0x101010)
-    checkEq "dg2: handler write" [ (0x101010, 0u, 7u) ] (List.ofSeq seen)
+    d.W32(0x101030, 7u)
+    checkEq "dg2: handler read" 0xC0DEu (d.R32 0x101030)
+    checkEq "dg2: handler write" [ (0x101030, 0u, 7u) ] (List.ofSeq seen)
     d.W32(0x101014, 9u)
     checkEq "dg2: unowned reg built-in" 9u (d.R32 0x101014)
     // GGTT page 0x10 -> LMEM 0x3000, page 0x11 -> system 0x40000000
@@ -2082,23 +2190,78 @@ let testPlatformHooks () =
     Array.blit (BitConverter.GetBytes(0x3000UL ||| 3UL)) 0 lm 0x2000 8
     d.W64(I915_GGTT_BASE + 0x20 * 8, 0x2000UL ||| 3UL)
     checkEq "dg2: dpt read lmem" (Some 0x5Auy) (Dpt.readBytes g true 0x20000L 5L 1 |> Option.map (fun b -> b.[0]))
-    // PPGTT (tables in system memory, leaf PTE with LM) -> LMEM page
-    let pt = d.Dma.Map(0x50000000UL, 4 * 4096)
-    let put (tbl: int) (idx: int) (v: uint64) = Array.blit (BitConverter.GetBytes v) 0 pt (tbl * 4096 + idx * 8) 8
-    put 0 0 (0x50001000UL ||| 3UL)
-    put 1 0 (0x50002000UL ||| 3UL)
-    put 2 0 (0x50003000UL ||| 3UL)
-    put 3 1 (0x3000UL ||| 0x800UL ||| 3UL)                 // va 0x1000 -> LMEM 0x3000
+    // PPGTT on Xe-HP: every table level lives in LMEM (i915 alloc_pt_lmem;
+    // PML4 root and PDEs carry no LM bit); leaves select LMEM with bit 11.
+    let put (off: int) (idx: int) (v: uint64) = Array.blit (BitConverter.GetBytes v) 0 lm (off + idx * 8) 8
+    put 0x10000 0 (0x11000UL ||| 3UL)                       // PML4 @ LMEM 0x10000
+    put 0x11000 0 (0x12000UL ||| 3UL)                       // PDP
+    put 0x12000 0 (0x13000UL ||| 3UL)                       // PD
+    put 0x13000 1 (0x3000UL ||| 0x800UL ||| 3UL)            // va 0x1000 -> LMEM 0x3000
+    put 0x13000 2 (0x40000000UL ||| 3UL)                    // va 0x2000 -> system 0x40000000
     let gm = Ppgtt.GtMem(g)
-    let r = gm.Walk(Ppgtt.Ppgtt 0x50000000UL, 0x1005UL)
+    let r = gm.Walk(Ppgtt.Ppgtt 0x10000UL, 0x1005UL)
     checkEq "dg2: ppgtt LM leaf" (Mem.Local 0x3000UL) (Mem.target r)
     let page = gm.PhysPage r
     check "dg2: ppgtt lmem page" (not (isNull page) && page.[5] = 0x5Auy)
-    // dg2 compact 64K PT bit is bit 6, not bit 11
-    put 2 1 (0x50003000UL ||| 0x40UL ||| 3UL)
-    put 3 16 (0x10000UL ||| 0x800UL ||| 3UL)
+    checkEq "dg2: ppgtt sys leaf" (Mem.Sys 0x40000000UL) (Mem.target (gm.Walk(Ppgtt.Ppgtt 0x10000UL, 0x2000UL)))
+    // GEN12_PDE_64K (PDE bit 6): compact table of 32 64K entries, entry
+    // index = pte index / 16 (gen8_ppgtt.c xehp_ppgtt_insert_huge).
+    put 0x12000 1 (0x14000UL ||| 0x40UL ||| 3UL)           // va 2M..4M: compact PT @ 0x14000
+    put 0x14000 1 (0x20000UL ||| 0x800UL ||| 3UL)          // va 2M+64K -> LMEM 0x20000
     gm.BeginSlice()
-    checkEq "dg2: 64K PT via bit 6" (Mem.Local 0x13000UL) (Mem.target (gm.Walk(Ppgtt.Ppgtt 0x50000000UL, 0x213000UL)))
+    checkEq "dg2: compact 64K PT" (Mem.Local 0x23000UL) (Mem.target (gm.Walk(Ppgtt.Ppgtt 0x10000UL, 0x213000UL)))
+    // Flat CCS: XY_CTRL_SURF_COPY_BLT indirect (CCS of an LMEM surface)
+    // <-> direct (plain memory), 1 block = 256 CCS bytes = 64 KiB of main.
+    let ccsBase = 0x30000UL
+    put 0x13000 0x20 (0x20000UL ||| 0x800UL ||| 3UL)       // va 0x20000.. -> LMEM 0x20000 (16 pages)
+    for i in 1 .. 15 do put 0x13000 (0x20 + i) ((0x20000UL + uint64 i * 0x1000UL) ||| 0x800UL ||| 3UL)
+    put 0x13000 0x40 (0x40000000UL ||| 3UL)                 // va 0x40000 -> system page (direct buffer)
+    gm.BeginSlice()
+    let ccsCmd (srcDirect: bool) (src: uint64) (dstDirect: bool) (dst: uint64) =
+        [| (2u <<< 29) ||| (0x48u <<< 22) ||| 3u ||| (if srcDirect then 1u <<< 21 else 0u) ||| (if dstDirect then 1u <<< 20 else 0u)
+           uint32 src; 0u; uint32 dst; 0u |]
+    Array.fill lm (int ccsBase + 0x20000 / 256) 256 0xC5uy
+    check "dg2: ctrl surf copy out" (match Blt.ctrlSurfCopy gm (Ppgtt.Ppgtt 0x10000UL) ccsBase (ccsCmd false 0x20000UL true 0x40000UL) with Blt.Done _ -> true | _ -> false)
+    let back = Array.zeroCreate<byte> 256
+    check "dg2: ccs bytes copied" (gm.Read(Ppgtt.Ppgtt 0x10000UL, 0x40000UL, back, 0, 256) && back |> Array.forall ((=) 0xC5uy))
+    Array.fill lm (int ccsBase + 0x20000 / 256) 256 0uy
+    check "dg2: ctrl surf copy in" (match Blt.ctrlSurfCopy gm (Ppgtt.Ppgtt 0x10000UL) ccsBase (ccsCmd true 0x40000UL false 0x20000UL) with Blt.Done _ -> true | _ -> false)
+    check "dg2: ccs restored" (lm.[int ccsBase + 0x20000 / 256 + 255] = 0xC5uy)
+    check "dg2: ctrl surf indirect sys refused" (match Blt.ctrlSurfCopy gm (Ppgtt.Ppgtt 0x10000UL) ccsBase (ccsCmd false 0x40000UL true 0x40000UL) with Blt.Unsupported _ -> true | _ -> false)
+    // Display clocking (Dg2Display): CDCLK from DE PLL ratio, CD2X and squash.
+    g.Put(0x46070, 0x80000000u ||| 0x40000000u ||| 34u)       // ratio 34 x 38.4 MHz, locked
+    g.Put(0x46000, 0u)
+    g.Put(0x46008, 0u)
+    checkEq "dg2: cdclk unsquashed" 652800 (Dg2Display.cdclkKHz g)
+    g.Put(0x46008, (1u <<< 31) ||| (0xFu <<< 24) ||| 0x8888u)
+    checkEq "dg2: cdclk squash 4/16" 163200 (Dg2Display.cdclkKHz g)
+    // Pixel clock: TRANS_CLK_SEL -> PHY B, whose MPLLB must be enabled + locked.
+    checkEq "dg2: no clk sel, no clock" false (Dg2Display.pipeClocked g 0)
+    d.W32(0x46140, 2u <<< 28)                                // TGL_TRANS_CLK_SEL_PORT(PHY B)
+    checkEq "dg2: pll off, no clock" false (Dg2Display.pipeClocked g 0)
+    d.W32(0x46014, 0x80000000u)                              // DG2_PLL_ENABLE(B)
+    checkEq "dg2: no force-en, no lock" false (Dg2Display.pipeClocked g 0)
+    d.W32(0x169004, 0x80000000u)                             // MPLLB_DIV(B).FORCE_EN
+    checkEq "dg2: locked, clocked" true (Dg2Display.pipeClocked g 0)
+    checkEq "dg2: lock bit" 0xC0000000u (d.R32 0x46014 &&& 0xC0000000u)
+    checkEq "adl: always clocked" true (Dg2Display.pipeClocked ga 0)
+    // Pipe enabled before its clock: no vblanks meanwhile, and once the
+    // clock comes on the timing generator starts there (no burst of the
+    // frames that never ran).
+    let u = Harness(fun o -> { ModelOptions.parse (Array.append canonicalArgv [| "--platform"; "dg2" |]) with DisableTimers = true })
+    let gu = u.Model.State
+    u.EnablePipeA()
+    u.AdvanceTo(u.Now + 1_000_000_000L)
+    checkEq "dg2: unclocked pipe, no vblanks" 0L gu.Pipes.[0].VblanksDone
+    u.W32(0x46140, 2u <<< 28)
+    u.W32(0x46014, 0x80000000u)
+    u.W32(0x169004, 0x80000000u)
+    let frame = int64 gu.Pipes.[0].FrameNs
+    u.AdvanceTo(u.Now + frame / 2L)
+    checkEq "dg2: no vblank burst at clock-on" 0L gu.Pipes.[0].VblanksDone
+    u.AdvanceTo(u.Now + 3L * frame)
+    let n = gu.Pipes.[0].VblanksDone
+    check ("dg2: ~1 vblank per frame after clock-on (" + string n + ")") (n >= 2L && n <= 4L)
 
 let testClock () =
     let c = ManualClock()
@@ -2133,7 +2296,7 @@ let testEventsSnapshot () =
     let evs = sink.Events |> Seq.map fst |> List.ofSeq
     check "sample ev" (List.contains "sample" evs)
     checkEq "finish last" "finish" (List.last evs)
-    let dir = "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackB/snap_test"
+    let dir = Path.Combine(testScratch, "snap_test")
     h.M.DumpSnapshot dir
     check "snapshot json" (File.Exists(Path.Combine(dir, "snapshot.json")))
     checkEq "scanout len" (4096L * 16L) (FileInfo(Path.Combine(dir, "scanout_A1.bin")).Length)
@@ -2241,5 +2404,7 @@ let main _ =
     testEventsSnapshot ()
     testPlatformHooks ()
     testTgl ()
+    testRpl ()
+    testMtlDesc ()
     printfn "%d passed, %d failed" passes failures
     if failures = 0 then 0 else 1

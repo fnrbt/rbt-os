@@ -1,0 +1,124 @@
+--- a/fakegpu/Core/Execlists.fs
++++ b/fakegpu/Core/Execlists.fs
+@@ -172,12 +172,19 @@
+         let img = e.Lrca + 4096UL
+         for struct (i, r) in e.Slots do
+             let off = r - b
+-            let v =
+-                if off = RING_CTX_TIMESTAMP then uint32 (ctxTimestamp e e.Time)
+-                elif maskedOff.Contains off then (g.U32 r &&& 0xFFFFu) ||| 0xFFFF0000u
+-                elif r >= 0 && int64 r + 4L <= g.Bar0Len && r < Regs.I915_GGTT_BASE then g.U32 r
+-                else 0u
+-            st.Mem.Write32(Ggtt, img + uint64 (4 * (i + 1)), v)
++            // RING_TAIL is not written back: the driver owns the image's tail
++            // (it updates it before every ELSP, possibly while this context is
++            // still running and about to be preempted; i915 asserts
++            // lrc_reg_state[CTX_RING_TAIL] == ring->tail at each submission).
++            // Writing the stale register here dropped requests merged into a
++            // preempted context's resubmission (i915_pm_rps@waitboost hang).
++            if off <> RING_TAIL then
++                let v =
++                    if off = RING_CTX_TIMESTAMP then uint32 (ctxTimestamp e e.Time)
++                    elif maskedOff.Contains off then (g.U32 r &&& 0xFFFFu) ||| 0xFFFF0000u
++                    elif r >= 0 && int64 r + 4L <= g.Bar0Len && r < Regs.I915_GGTT_BASE then g.U32 r
++                    else 0u
++                st.Mem.Write32(Ggtt, img + uint64 (4 * (i + 1)), v)
+         if e.Frames.Count > 0 then
+             let frames = [ for f in e.Frames -> Frame(f.Va, f.Space, f.Priv, f.Limit) ]
+             e.Saved.[e.Lrca] <- { Head = e.Head; Frames = frames; Arb = e.Arb }
+--- a/fakegpu/Core/Tests/Tests.fs
++++ b/fakegpu/Core/Tests/Tests.fs
+@@ -706,6 +706,39 @@
+     r.VaPut 0x1800 MI_BBE
+     r.Run 200_000L
+     checkEq "A done after cond bbe" 0xAu (r.Get 11 0)
++
++    // 5b. Timeslice resubmission with a merged request (i915_pm_rps@waitboost): A is spinning,
++    //     the driver appends a request to A's ring, writes the new tail into A's image and
++    //     submits [B, A].  A is preempted at ARB_CHECK; the save must not write the stale
++    //     RING_TAIL over the driver's tail, so A (restored from port1) runs the merged request.
++    let r = GtRig()
++    let loopVa = 0x1000u
++    let spin = Array.concat [ [| MI_ARB_CHECK |]; Array.create 16 MI_NOOP
++                              [| (0x36u <<< 23) ||| (1u <<< 21) ||| 2u; MI_BBE; 0x1800u; 0u |]
++                              bbStart true loopVa ]
++    spin |> Array.iteri (fun i v -> r.VaPut (int loopVa + 4 * i) v)
++    r.VaPut 0x1800 0xFFFFFFFFu
++    let ringA = Array.concat [ bbStart true loopVa; [| MI_NOOP |]; sdiGgtt (r.Ga 11) 0xAu ]
++    let req2 = Array.concat [ sdiGgtt (r.Ga 11 + 8u) 0xCu; [| MI_NOOP; MI_NOOP |] ]
++    r.Ring 8 (Array.append ringA req2)
++    r.Image 3 8 0 (ringA.Length * 4)
++    let ringB = Array.concat [ sdiGgtt (r.Ga 11 + 4u) 0xBu; [| MI_NOOP; MI_NOOP |] ]
++    r.Ring 9 ringB
++    r.Image 5 9 0 (ringB.Length * 4)
++    let dA = r.Desc 2 1
++    r.Submit 0x2000 dA 0UL
++    r.Run 200_000L
++    checkEq "merge: A spinning" 0u (r.Get 11 0)
++    let newTail = uint32 ((ringA.Length + req2.Length) * 4)
++    r.Put 3 7 newTail                                  // execlists_update_context
++    r.Submit 0x2000 (r.Desc 4 2) dA
++    r.Run 200_000L
++    checkEq "merge: B ran" 0xBu (r.Get 11 1)
++    checkEq "merge: image tail kept across the preemption save" newTail (r.Get 3 7)
++    r.VaPut 0x1800 MI_BBE
++    r.Run 200_000L
++    checkEq "merge: A's first request done" 0xAu (r.Get 11 0)
++    checkEq "merge: merged request ran" 0xCu (r.Get 11 2)
+ 
+     // 6. Invalid instruction -> EIR, CS master error irq, engine hung; GDRST engine reset recovers.
+     let r = GtRig()
+@@ -1944,7 +1977,7 @@
+     check "bar32" (h2.M.Bars |> List.forall (fun x -> not x.Is64 && not x.Prefetchable))
+ 
+ let testStolenSeed () =
+-    let seed = "/home/dave/Dev/fsc/fakegpu/harness/reference/seed_gop_1024x768.json"
++    let seed = System.IO.Path.Combine(__SOURCE_DIRECTORY__, "../../harness/reference/seed_gop_1024x768.json")
+     let o = ModelOptions.parse (Array.append canonicalArgv [| "--seed-state"; seed |])
+     checkEq "seed adopts stolen mb" 128 o.StolenMb
+     checkEq "seed adopts stolen base" 0x28000000UL o.StolenBase
+--- a/fakegpu/multi/gem/igt_sched.txt
++++ b/fakegpu/multi/gem/igt_sched.txt
+@@ -0,0 +1,21 @@
++# G3: two-context scheduling on execlists (ADL-S): timeslicing, preemption,
++# resubmission of preempted contexts with merged requests (the RING_TAIL
++# ownership rule in Execlists.save), plus i915_pm_rps@waitboost (hung on it).
++i915_pm_rps@waitboost
++gem_exec_schedule@fifo
++gem_exec_schedule@in-order
++gem_exec_schedule@out-order
++gem_exec_schedule@promotion
++gem_exec_schedule@timeslicing
++gem_exec_schedule@thriceslice
++gem_exec_schedule@lateslice
++gem_exec_schedule@submit-early-slice
++gem_exec_schedule@submit-golden-slice
++gem_exec_schedule@submit-late-slice
++gem_exec_schedule@fairslice
++gem_exec_schedule@preempt
++gem_exec_schedule@preempt-self
++gem_exec_schedule@preempt-other
++gem_exec_schedule@preempt-queue
++gem_exec_schedule@preempt-contexts
++gem_exec_schedule@semaphore-user
+--- a/fakegpu/multi/gem/igt_waitboost_x16.txt
++++ b/fakegpu/multi/gem/igt_waitboost_x16.txt
+@@ -0,0 +1,18 @@
++# G3: i915_pm_rps@waitboost x16 on ADL-S. Before the Execlists.save RING_TAIL fix about 1 run in 7 hung
++# (request merged into a preempted context's resubmission was lost); 16 repeats catch that ~90% of the time.
++i915_pm_rps@waitboost
++i915_pm_rps@waitboost
++i915_pm_rps@waitboost
++i915_pm_rps@waitboost
++i915_pm_rps@waitboost
++i915_pm_rps@waitboost
++i915_pm_rps@waitboost
++i915_pm_rps@waitboost
++i915_pm_rps@waitboost
++i915_pm_rps@waitboost
++i915_pm_rps@waitboost
++i915_pm_rps@waitboost
++i915_pm_rps@waitboost
++i915_pm_rps@waitboost
++i915_pm_rps@waitboost
++i915_pm_rps@waitboost

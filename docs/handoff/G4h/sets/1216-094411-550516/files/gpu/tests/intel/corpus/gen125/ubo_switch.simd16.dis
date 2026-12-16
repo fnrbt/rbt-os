@@ -1,0 +1,106 @@
+(W)     mov (8)                   r53           r0.1<0>
+        mov (16)                  r54           r1:uw
+(W)     mov (8)                   r63:d         256:d
+        and (16)                  r1            r54               0x00000003      {Compacted,I@2}
+        shl (16)                  r5:d          r54:d             0x00000004
+(W)     sync.nop (1)                            null                              {Compacted,I@3}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.ugm (1)              r3      r63    null:0  0x00000000  0x62108500   {$0}  // wr:1+0, rd:1; load.ugm.d32x1t.a32.bti[0]
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.ugm (16)             r7      r5     null:0  0x00000000  0x64803500   {$1}  // wr:2+0, rd:8; load.ugm.d32x4.a32.bti[0]
+(W)     sync.nop (1)                            null                              {Compacted,$0.dst}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.nop (1)                            null                              {Compacted,$1.src}
+    ERROR: Destination horizontal stride must not be 0.
+        add (16)                  r4:d          r3<0>:d           r1:d            {Compacted,I@2}
+        cmp (16)       (gt)f0.0   null          r4                0x00000002      {I@1}
+(f0.0)  if (16)                               jip:L0              uip:L1
+(W)     sync.nop (1)                            null                              {Compacted,$1.dst}
+    ERROR: Destination horizontal stride must not be 0.
+        math.sqt (16)             r15:f         r7:f              null            {$2}
+(W)     sync.nop (1)                            null                              {Compacted,$2.src}
+    ERROR: Destination horizontal stride must not be 0.
+        cmp (16)       (lt)f0.0   null:f        r7:f              0x00000000:f    {Compacted,I@1}
+        math.sqt (16)             r17:f         r9:f              null            {$3}
+        math.sqt (16)             r19:f         r11:f             null            {$4}
+        math.sqt (16)             r21:f         r13:f             null            {$5}
+(W)     sync.nop (1)                            null                              {Compacted,$2.dst}
+    ERROR: Destination horizontal stride must not be 0.
+(f0.0)  sel (16)                  r56           r7                r15             {Compacted,F@1}
+(W)     sync.nop (1)                            null                              {Compacted,$3.src}
+    ERROR: Destination horizontal stride must not be 0.
+        cmp (16)       (lt)f0.0   null:f        r9:f              0x00000000:f    {Compacted,I@1}
+(W)     sync.nop (1)                            null                              {Compacted,$3.dst}
+    ERROR: Destination horizontal stride must not be 0.
+(f0.0)  sel (16)                  r58           r9                r17             {Compacted,F@1}
+(W)     sync.nop (1)                            null                              {Compacted,$4.src}
+    ERROR: Destination horizontal stride must not be 0.
+        cmp (16)       (lt)f0.0   null:f        r11:f             0x00000000:f    {Compacted,I@1}
+(W)     sync.nop (1)                            null                              {Compacted,$4.dst}
+    ERROR: Destination horizontal stride must not be 0.
+(f0.0)  sel (16)                  r60           r11               r19             {Compacted,F@1}
+(W)     sync.nop (1)                            null                              {Compacted,$5.src}
+    ERROR: Destination horizontal stride must not be 0.
+        cmp (16)       (lt)f0.0   null:f        r13:f             0x00000000:f    {Compacted,I@1}
+(W)     sync.nop (1)                            null                              {Compacted,$5.dst}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.nop (1)                            null                              {Compacted,$0.src}
+    ERROR: Destination horizontal stride must not be 0.
+(f0.0)  sel (16)                  r62           r13               r21             {Compacted,F@1}
+        else (16)                             jip:L1              uip:L1
+
+L0:
+(W)     sync.nop (1)                            null                              {Compacted,$0.src}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     sync.nop (1)                            null                              {Compacted,I@2}
+    ERROR: Destination horizontal stride must not be 0.
+        mov (16)                  r62           r13                               {$1.dst}
+        mov (16)                  r56           r7                                {I@6}
+        mov (16)                  r58           r9                                {I@6}
+        mov (16)                  r60           r11                               {I@6}
+
+L1:
+        endif (16)                            L2
+
+L2:
+        mul (16)                  acc0:f        r56:f             0x40000000:f    {Compacted,I@4}
+        cmp (16)       (eq)f0.0   null:d        r4:d              0:d
+        mul (16)                  acc2:f        r58:f             0x40000000:f    {Compacted,I@4}
+        mul (16)                  r26:f         r60:f             0x40000000:f    {Compacted,I@3}
+        mul (16)                  r30:f         r62:f             0x40000000:f    {Compacted,I@4}
+(W)     mov (1)                   r65:d         1065353216:d
+(W)     shl (8)                   r49:d         r53<0>:d          0x00000004
+(W)     mov (8)                   r127          r0
+(f0.0)  sel (16)                  r22:f         acc0:f            r56:f           {A@3}
+(f0.0)  sel (16)                  r24:f         acc2:f            r58:f
+(f0.0)  sel (16)                  r28           r26               r60             {Compacted,F@1}
+(f0.0)  sel (16)                  r32           r30               r62             {Compacted,F@3}
+(W)     sync.nop (1)                            null                              {Compacted,I@4}
+    ERROR: Destination horizontal stride must not be 0.
+        add (16)                  r50:d         r49<0>:d          r54:d           {Compacted}
+        cmp (16)       (eq)f0.0   null:d        r4:d              1:d
+        shl (16)                  r52:d         r50:d             0x00000004      {I@2}
+(f0.0)  sel (16)                  r34           r32               r22             {Compacted,A@2}
+(f0.0)  sel (16)                  r36           r28               r24             {Compacted,A@1}
+(f0.0)  sel (16)                  r38           r24               r28             {Compacted}
+(f0.0)  sel (16)                  r40           r22               r32             {Compacted}
+        cmp (16)       (eq)f0.1   r42:d         r4:d              2:d
+        cmp (16)       (gt)f0.0   null:f        r34:f             0x3f000000:f    {Compacted,I@1}
+(W)     sync.nop (1)                            null                              {Compacted,F@1}
+    ERROR: Destination horizontal stride must not be 0.
+(f0.0)  sel (16)                  r44           r65<0>            0xbf800000
+        add (16)                  r46:f         r34:f             r44:f           {Compacted,I@1}
+        add (16)                  r48:f         r36:f             r44:f           {Compacted,I@5}
+        add (16)                  acc2:f        r38:f             r44:f           {Compacted,I@4}
+        add (16)                  acc0:f        r40:f             r44:f           {Compacted,I@3}
+        cmp (16)       (ne)f0.0   null:d        r42:d             0:d             {I@2}
+(f0.0)  sel (16)                  r64           r46               r34             {Compacted,F@4}
+(f0.0)  sel (16)                  r66           r48               r36             {Compacted,F@3}
+(f0.0)  sel (16)                  r68:f         acc2:f            r38:f           {A@1}
+(f0.0)  sel (16)                  r70:f         acc0:f            r40:f
+(W)     sync.nop (1)                            null                              {Compacted,A@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.ugm (16)             null    r52    r64:8   0x01000200  0x64003504   {$6}  // wr:2+8, rd:0; store.ugm.d32x4.a32.bti[1]
+(W)     send.gtwy (16)            null    r127   null:0  0x00000000  0x02000000   {EOT,A@1}  // wr:1+0, rd:0; open (16)
+        nop (16)                                                                  {Compacted}

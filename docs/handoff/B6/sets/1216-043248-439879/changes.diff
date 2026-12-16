@@ -1,0 +1,136 @@
+--- a/fakegpu/Core/Options.fs
++++ b/fakegpu/Core/Options.fs
+@@ -58,7 +58,7 @@
+       PsrSink: string
+       TcLanes: int
+       StolenBase: uint64
+-      /// --platform adl-s|adl-p|tgl|dg2: ADL-S desktop (8086:4680, default),
++      /// --platform adl-s|adl-p|tgl|rpl-s|rpl-p|dg2 (Platform.all): ADL-S desktop (8086:4680, default),
+       /// the ADL-P laptop part (8086:46A6, display version 13), TGL-UP3
+       /// (8086:9A49, display 12 with six Type-C ports); dg2: Arc A380
+       /// (8086:56A5, discrete; descriptor + hooks only so far, Platform.fs).
+@@ -228,12 +228,13 @@
+                     | "tbt" -> o <- { o with TcMode = "tbt"; TcLanes = 4 }
+                     | _ -> failwith ("--tc-mode " + v + ": expected dp-alt, dp-alt:2, legacy or tbt")
+                 | "--platform" ->
+-                    match v.ToLowerInvariant() with
+-                    | "adl-s" | "adls" -> o <- { o with Platform = "adl-s" }
+-                    | "adl-p" | "adlp" -> o <- { o with Platform = "adl-p" }
+-                    | "tgl" -> o <- { o with Platform = "tgl" }
+-                    | "dg2" -> o <- { o with Platform = "dg2" }
+-                    | _ -> failwith ("--platform " + v + ": expected adl-s, adl-p, tgl or dg2")
++                    // Any descriptor name (Platform.all); "adls"/"rpls"-style
++                    // spellings without the dash are accepted too.
++                    let w = v.ToLowerInvariant()
++                    let names = Platform.all |> List.map (fun d -> d.Name)
++                    match names |> List.tryFind (fun n -> n = w || n.Replace("-", "") = w) with
++                    | Some n -> o <- { o with Platform = n }
++                    | None -> failwith ("--platform " + v + ": expected " + String.concat ", " names)
+                 | "--lmem-gb" -> o <- { o with LmemGb = int (parseInt v) }
+                 | "--rebar" ->
+                     match v.ToLowerInvariant() with
+--- a/fakegpu/Core/Platform.fs
++++ b/fakegpu/Core/Platform.fs
+@@ -192,16 +192,35 @@
+         MmioSize = 0x400000
+         TcVbt = [||]; TcPllRegs = [] }
+ 
+-let all = [ adlS; adlP; tgl; dg2 ]
++/// Raptor Lake-S (UHD 770 in 13th/14th gen desktop parts, 8086:A780): an
++/// ADL-S subplatform to i915 (raptorlake_s) with the same display and GT.
++/// What differs is identity and policy: revid 0x04 (GT D0, display D0:
++/// adls_rpls_revids / adl_s_rpl_s_steppings) and GuC submission on by
++/// default (intel_uc.c: only non-RPL ADL-S stays HuC-only).
++let rplS =
++    { adlS with
++        Name = "rpl-s"; DeviceId = 0xA780us; PciRevision = 0x04uy
++        // DDR5-5600, 2 channels; QGV DDR5-4000..5600
++        DramType = 1u
++        QgvPoints = [| (120u, 28u, 28u, 14u, 64u); (144u, 34u, 34u, 17u, 77u); (168u, 40u, 40u, 20u, 90u) |] }
++
++/// Raptor Lake-P (Iris Xe in 13th gen P-series laptops, 8086:A7A0): an
++/// ADL-P subplatform (raptorlake_p) with the ADL-P display, CDCLK table and
++/// Type-C; revid 0x04 (GT C0, display E0: adlp_rplp_revids /
++/// adl_p_rpl_pu_steppings).
++let rplP =
++    { adlP with
++        Name = "rpl-p"; DeviceId = 0xA7A0us; PciRevision = 0x04uy
++        BiosName = "RPL-P fake BIOS" }
++
++let all = [ adlS; adlP; tgl; rplS; rplP; dg2 ]
+ 
+ /// Descriptor of an --platform value (adl-s for anything unknown, like the
+ /// option parser's default).
+ let ofName (name: string) =
+-    match name with
+-    | "adl-p" -> adlP
+-    | "tgl" -> tgl
+-    | "dg2" -> dg2
+-    | _ -> adlS
++    match all |> List.tryFind (fun d -> d.Name = name) with
++    | Some d -> d
++    | None -> adlS
+ 
+ /// The PHY behind enum port `port` (NoPort outside A..I).
+ let phyOfPort (d: PlatformDesc) (port: int) = if port >= 0 && port < d.Ports.Length then d.Ports.[port] else NoPort
+--- a/fakegpu/Core/Tests/Tests.fs
++++ b/fakegpu/Core/Tests/Tests.fs
+@@ -1944,7 +1944,7 @@
+     check "bar32" (h2.M.Bars |> List.forall (fun x -> not x.Is64 && not x.Prefetchable))
+ 
+ let testStolenSeed () =
+-    let seed = System.IO.Path.Combine(__SOURCE_DIRECTORY__, "../../harness/reference/seed_gop_1024x768.json")
++    let seed = "/home/dave/Dev/fsc/fakegpu/harness/reference/seed_gop_1024x768.json"
+     let o = ModelOptions.parse (Array.append canonicalArgv [| "--seed-state"; seed |])
+     checkEq "seed adopts stolen mb" 128 o.StolenMb
+     checkEq "seed adopts stolen base" 0x28000000UL o.StolenBase
+@@ -2027,6 +2027,27 @@
+     // unblock: back to cold
+     pcode 1u
+     checkEq "tgl fia cold again" 0xFFFFFFFFu (h.R32 0x16F8A0)
++
++/// Raptor Lake: ADL descriptors with their own identity (device ID,
++/// production revid) and DRAM; selected by name, with or without the dash.
++let testRpl () =
++    let mk (plat: string) =
++        let argv = Array.concat [ canonicalArgv; [| "--platform"; plat |] ]
++        Harness(fun _ -> { ModelOptions.parse argv with DisableTimers = true; HwLint = true })
++    let s = mk "rpl-s"
++    checkEq "rpl-s device" 0xA7808086u (s.M.RawConfigRead(0, 4))
++    checkEq "rpl-s revision" 4u (s.M.RawConfigRead(8, 1))
++    check "rpl-s is ADL-S display" (s.Model.State.Desc.DisplayVer = 12 && not s.Model.State.Desc.HasTypeC && not s.Model.State.Desc.Laptop)
++    let p = mk "rplp"
++    checkEq "rpl-p device" 0xA7A08086u (p.M.RawConfigRead(0, 4))
++    checkEq "rpl-p revision" 4u (p.M.RawConfigRead(8, 1))
++    check "rpl-p is ADL-P display" (p.Model.State.Desc.DisplayVer = 13 && p.Model.State.Desc.HasTypeC && p.Model.State.Desc.Laptop)
++    checkEq "rpl-p stolen default" 128 p.Model.State.Opts.StolenMb
++    // pcode MEM_SS global info: RPL-S DDR5 (type 1), 2 channels, 3 QGV points
++    s.W32(0x138128, 0u)
++    s.W32(0x138124, 0x80000000u ||| 0x0Du)
++    checkEq "rpl-s mem info" (1u ||| (2u <<< 4) ||| (3u <<< 8)) (s.R32 0x138128 &&& 0xFFFu)
++    check "bad platform rejected" (try ModelOptions.parse [| "--platform"; "mtl" |] |> ignore; false with _ -> true)
+ 
+ let testPlatformHooks () =
+     // Descriptors (Platform.fs) and --platform dg2.
+@@ -2298,5 +2319,6 @@
+     testEventsSnapshot ()
+     testPlatformHooks ()
+     testTgl ()
++    testRpl ()
+     printfn "%d passed, %d failed" passes failures
+     if failures = 0 then 0 else 1
+--- a/scripts/probe_linux_gpu_vfio_user.sh
++++ b/scripts/probe_linux_gpu_vfio_user.sh
+@@ -144,10 +144,10 @@
+     seed_stolen_mb=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("stolen", {}).get("mb", ""))' "$SEED_STATE" 2>/dev/null)
+     [[ -n "$seed_stolen_mb" ]] && EXTRA_MODEL_ARGS="$EXTRA_MODEL_ARGS --stolen-mb $seed_stolen_mb"
+ fi
+-# Laptop (ADL-P, TGL) firmware always reserves stolen memory: the model defaults to
++# Laptop (ADL-P, TGL, RPL-P) firmware always reserves stolen memory: the model defaults to
+ # 128 MiB (Core Options.fs).  Make it explicit so the base below follows
+ # this guest's low RAM instead of the model's fixed default (0x20000000).
+-if [[ " $EXTRA_MODEL_ARGS " =~ \ --platform[\ =]+(adl-p|tgl)\  && ! " $EXTRA_MODEL_ARGS " =~ \ --stolen-mb ]]; then
++if [[ " $EXTRA_MODEL_ARGS " =~ \ --platform[\ =]+(adl-p|tgl|rpl-p)\  && ! " $EXTRA_MODEL_ARGS " =~ \ --stolen-mb ]]; then
+     EXTRA_MODEL_ARGS="$EXTRA_MODEL_ARGS --stolen-mb 128"
+ fi
+ if [[ " $EXTRA_MODEL_ARGS " =~ \ --stolen-mb[\ =]+([0-9]+) ]]; then

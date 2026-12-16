@@ -1,0 +1,164 @@
+/// Host commands of the iwlmvm operational firmware (so-a0-gf-a0 89):
+/// initialisation flow, NVM/regulatory, configuration.  Each handler states
+/// the structure it expects (per the CMD_VERSIONS table of the image) and
+/// what the real firmware answers.
+namespace FakeWifi
+
+open System
+open FakeWifi.Air
+
+module Mvm =
+    let status (s: uint32) = Resp(LeWriter().U32(s).ToArray())
+    let ok = status 0u
+
+    /// Register the initialisation and configuration commands.
+    let register (fw: Firmware) (opts: WifiOptions) (mac: byte[]) =
+        let u = fw.Ucode
+        let expectLen (c: HostCmd) (n: int) =
+            if c.Data.Length <> n then fw.Error($"{c.Name}: payload {c.Data.Length} bytes, firmware expects {n}")
+        let mutable mcc = "00"
+
+        // SYSTEM_GROUP INIT_EXTENDED_CFG_CMD: iwl_init_extended_cfg_cmd { init_flags }
+        fw.On(Grp.SYSTEM, 0x03, fun c -> expectLen c 4; ok)
+        // REGULATORY_AND_NVM_GROUP NVM_ACCESS_COMPLETE: { reserved }.  The unified
+        // image then runs its init calibrations and reports INIT_COMPLETE_NOTIF.
+        fw.On(Grp.REG_NVM, 0x00, fun c ->
+            expectLen c 4
+            fw.Trans.Clock.Schedule(fw.Trans.Clock.NowNs() + 2_000_000L, fun () ->
+                fw.Notify(Grp.LEGACY, 0x04, Array.zeroCreate 4)) |> ignore
+            ok)
+        // PHY_CONFIGURATION_CMD (v3: phy_cfg, calib_control{flow,event}, phy_specific_cfg{filter_cfg_chains[4]})
+        fw.On(Grp.LEGACY, 0x6a, fun c ->
+            let v = u.CmdVer(Grp.LEGACY, 0x6a, 1)
+            expectLen c (if v >= 3 then 28 else 12)
+            ok)
+        // NVM_GET_INFO: iwl_nvm_get_info_rsp (v4 with API_REGULATORY_NVM_INFO)
+        fw.On(Grp.REG_NVM, 0x02, fun c ->
+            expectLen c 4
+            if not (u.HasApi 48) then fw.Error("NVM_GET_INFO: only the v4 response (API_REGULATORY_NVM_INFO) is modelled")
+            let w = LeWriter()
+            w.U32(0u).U16(0x0a1d).U8(0).U8(2) |> ignore          // general: flags, nvm_version, board_type, n_hw_addrs
+            // mac sku: 2.4 + 5.2 + 11n + 11ac + 11ax
+            w.U32(0x1Fu) |> ignore
+            w.U32(3u).U32(3u) |> ignore                           // phy sku: tx/rx chains A+B
+            w.U32(1u).U32(uint32 Regd.count) |> ignore            // lar_enabled, n_channels
+            for f in Regd.nvmDefault () do w.U32(f) |> ignore
+            Resp(w.ToArray()))
+        // MCC_UPDATE_CMD (0xc8): iwl_mcc_update_cmd -> response per notif version
+        fw.On(Grp.LEGACY, 0xc8, fun c ->
+            expectLen c 28
+            let req = Le.u16 c.Data 0
+            let src = int c.Data.[2]
+            let s = string (char (req >>> 8)) + string (char (req &&& 0xFF))
+            let newMcc = if s = "ZZ" then "00" else s
+            let same = newMcc = mcc
+            mcc <- newMcc
+            fw.Mcc <- newMcc
+            let code = (int newMcc.[0] <<< 8) ||| int newMcc.[1]
+            let prof = Regd.forMcc newMcc
+            let rv = u.NotifVer(Grp.LONG, 0xc8, 0)
+            // cap: the widths/MCS the regulatory domain allows, in the layout the
+            // driver decodes for this response version (iwl_get_reg_capa): v8+ 80 (bit 4)
+            // + 160 (bit 3), 40 implicit; v6/v7 40 (bit 8) + 80 (4) + 160 (3) + MCS 8/9
+            // (5, 6); older 160 (2) + 80 (3) + MCS 8/9 (4, 5), 40 not forbidden (bit 7
+            // clear). With cap 0, v6/v7 means "no 40 MHz", so the whole 5 GHz band went
+            // 20 MHz/NO-80MHZ and mac80211 kept 5 GHz links at HT (no VHT/HE). The
+            // per-channel width flags of the profile still restrict each channel.
+            let cap =
+                if rv >= 8 then 0x18u
+                elif rv >= 6 then 0x178u
+                else 0x3Cu
+            let w = LeWriter()
+            w.U32(if same then 1u else 0u).U16(code) |> ignore
+            if rv >= 8 then
+                w.U16(0).U32(cap).U16(0).U16(0).U8(src).Zero(3) |> ignore
+            elif u.HasCapa 89 then
+                w.U16(int cap).U16(0).U16(0).U8(src).Zero(3) |> ignore
+            else fw.Error($"MCC_UPDATE response v{rv} not modelled")
+            w.U32(uint32 prof.Length) |> ignore
+            for f in prof do w.U32(f) |> ignore
+            if opts.Verbose then fw.Log 0 ($"MCC '{s}' -> '{newMcc}'")
+            Resp(w.ToArray()))
+        // SYSTEM_GROUP SHARED_MEM_CFG_CMD: iwl_shared_mem_cfg (v4), one LMAC
+        fw.On(Grp.SYSTEM, 0x00, fun c ->
+            let w = LeWriter()
+            w.U32(0x00800000u).U32(0x00030000u)                   // shared mem addr/size
+             .U32(0x00800000u).U32(0x00010000u)                   // sample buff
+             .U32(0x00A00000u).U32(0x00004000u)                   // rxfifo2
+             .U32(0x00A08000u).U32(0x00006000u)                   // page buff
+             .U32(1u) |> ignore                                   // lmac_num
+            for l in 0 .. 2 do
+                if l = 0 then
+                    w.U32(0x00A10000u) |> ignore
+                    for i in 0 .. 14 do w.U32(if i < 8 then 0x5000u else 0u) |> ignore
+                    w.U32(0x00A60000u).U32(0x0000C000u) |> ignore
+                else w.Zero(72) |> ignore
+            w.U32(0x00A6C000u).U32(0x00000400u) |> ignore         // rxfifo2_control
+            Resp(w.ToArray()))
+
+    /// Configuration commands whose effect on the model is "store / no visible
+    /// effect": (group, cmd) -> (name for the log, payload size per the version
+    /// this image declares, or -1 = variable).
+    let configCmds =
+        [ (Grp.LONG, 0xcb), 12       // MARKER_CMD v2: iwl_mvm_marker (dw_len, marker_id, reserved, timestamp, metadata[])
+          (Grp.DEBUG, 0x07), 4       // DBGC_SUSPEND_RESUME: iwl_dbg_suspend_resume_cmd { operation }
+          (Grp.LONG, 0xf6), 8        // LDBG_CONFIG_CMD v7: iwl_ldbg_config_cmd { type, conf }
+          (Grp.LONG, 0x98), 4        // TX_ANT_CONFIGURATION_CMD v1: { valid }
+          (Grp.LONG, 0x9b), 8        // BT_CONFIG v6: iwl_bt_coex_cmd { mode, enabled_modules }
+          (Grp.SYSTEM, 0x01), 8      // SOC_CONFIGURATION_CMD v2: { flags, latency }
+          (Grp.REG_NVM, 0x01), -1    // LARI_CONFIG_CHANGE v8 (BIOS DSM/LARI bits)
+          (Grp.PHY_OPS, 0x04), 20    // TEMP_REPORTING_THRESHOLDS_CMD v1: { num_temps, thresholds[8] }
+          (Grp.LONG, 0x77), 4        // POWER_TABLE_CMD v7: iwl_device_power_cmd { flags, reserved }
+          (Grp.LONG, 0x0c), 12       // SCAN_CFG_CMD v5: iwl_scan_config
+          (Grp.LONG, 0x48), 4        // LEDS_CMD v2: { status }
+          (Grp.LONG, 0xd2), 60       // REPLY_BEACON_FILTERING_CMD v4: iwl_beacon_filter_cmd
+          (Grp.SYSTEM, 0x0d), -1     // SYSTEM_FEATURES_CONTROL_CMD
+          (Grp.PHY_OPS, 0x03), -1    // CTDP_CONFIG_CMD
+          (Grp.PHY_OPS, 0x05), -1    // PER_CHAIN_LIMIT_OFFSET_CMD (SAR GEO)
+          (Grp.PHY_OPS, 0x07), -1    // PER_PLATFORM_ANT_GAIN_CMD (PPAG)
+          (Grp.REG_NVM, 0x03), -1    // TAS_CONFIG
+          (Grp.REG_NVM, 0x04), -1    // SAR_OFFSET_MAPPING_TABLE_CMD
+          (Grp.REG_NVM, 0x05), -1    // MCC_ALLOWED_AP_TYPE_CMD (UATS)
+          (Grp.LONG, 0x9f), -1       // REDUCE_TX_POWER_CMD
+          (Grp.LONG, 0xee), -1       // LTR_CONFIG
+          (Grp.SYSTEM, 0x0b), -1     // RFI_CONFIG_CMD
+          (Grp.LONG, 0xd0), -1       // MCAST_FILTER_CMD
+        ]
+
+    /// Register the queue / RX configuration and misc device commands.
+    let registerConfig (fw: Firmware) =
+        let expect (c: HostCmd) (n: int) =
+            if n >= 0 && c.Data.Length <> n then fw.Error($"{c.Name}: payload {c.Data.Length} bytes, firmware expects {n}")
+        for (k, n) in configCmds do
+            let (g, cmd) = k
+            fw.On(g, cmd, fun c -> expect c n; ok)
+        // ECHO_CMD: echoed back (empty)
+        fw.On(Grp.LONG, 0x03, fun _ -> Resp [||])
+        // RFH_QUEUE_CONFIG_CMD v1: the RSS RX queues
+        fw.On(Grp.DATA_PATH, 0x0d, fun c ->
+            let n = int c.Data.[0]
+            expect c (4 + 32 * n)
+            let q0 = fw.Trans.RxQueue 0
+            for i in 0 .. n - 1 do
+                let o = 4 + 32 * i
+                let qn = int c.Data.[o]
+                // 'enable' (byte 1) is never set by Linux (iwl_configure_rxq); the
+                // firmware configures every listed queue
+                let stts = Le.u64 c.Data (o + 4)
+                let fr = Le.u64 c.Data (o + 12)
+                let ur = Le.u64 c.Data (o + 20)
+                let wid = int (Le.u32 c.Data (o + 28))
+                if qn < 1 || qn > 15 then fw.Error($"RFH_QUEUE_CONFIG: queue {qn} out of range")
+                else
+                    // fr_bd_wid is the driver's idea of the initial free index (always 0 from
+                    // Linux); the driver has already restocked the queue through
+                    // RFH_Q_FRBDCB_WIDX_TRG during rx init, and that register state wins.
+                    let w = (fw.Trans.RxQueue qn).Widx
+                    fw.Trans.ConfigureRxQueue(qn, fr, ur, stts, q0.Size)
+                    (fw.Trans.RxQueue qn).Widx <- (if w <> 0 then w else wid)
+            ok)
+        // RSS_CONFIG_CMD: flags, hash_mask, secret key[10], indirection table[128]
+        fw.On(Grp.LONG, 0xb3, fun c ->
+            expect c 176
+            fw.Rss <- c.Data.[48..175]
+            ok)

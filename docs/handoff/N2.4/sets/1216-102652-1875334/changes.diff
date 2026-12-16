@@ -1,0 +1,36 @@
+--- a/fakenic/rtl8125/harness/run_r8125.sh
++++ b/fakenic/rtl8125/harness/run_r8125.sh
+@@ -5,7 +5,7 @@
+ # then judge with r8169_verdict.py (strict).
+ #
+ # Env:
+-#   NAME        run dir fakenic/runs/<NAME> (default r8125-<pid>)
++#   NAME        run dir fakenic/runs/<NAME>.<pid> (default NAME r8125-<pid>)
+ #   MACHINE     pc (default) | q35 (PCIe: extended caps reachable, ASPM/L1SS)
+ #   SMP         guest CPUs (default 2)
+ #   IRQ         msix (default) | msi (model --no-msix) | intx (pci=nomsi)
+@@ -15,7 +15,8 @@
+ #   BULK_MB     TCP bulk size per direction (default 8)
+ #   MODEL_ARGS  extra model args (e.g. --link-speed 1000); --hw-lint is always on
+ #   MODEL_SO    model library (default fakenic/NativeRtl8125/out/libfakenic_rtl8125.so)
+-#   TIMEOUT     host safety timeout seconds (default 1800)
++#   TIMEOUT     host safety timeout seconds (default 300; 1800 when TESTS has soak).
++#               A normal run takes 40-90 s; a stalled guest must not hold a VM slot long.
+ # Never uses /tmp or a display.  Exit status = verdict (0 = PASS).
+ set -uo pipefail
+ H="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+@@ -34,10 +35,12 @@
+ TESTS="${TESTS:-probe link ethtool net dhcp bulk offload flap rpm suspend stats reload}"
+ SOAK_S="${SOAK_S:-120}"
+ BULK_MB="${BULK_MB:-8}"
+-TIMEOUT="${TIMEOUT:-1800}"
++case " $TESTS " in *" soak "*) TIMEOUT="${TIMEOUT:-1800}" ;; *) TIMEOUT="${TIMEOUT:-300}" ;; esac
+ MODEL_SO="${MODEL_SO:-$ROOT/fakenic/NativeRtl8125/out/libfakenic_rtl8125.so}"
+ QEMU="${QEMU:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
+-W="${WORKDIR:-$ROOT/fakenic/runs/$NAME}"
++# unique per run: concurrent runs with the same NAME (wave gates, selftests)
++# must not share (and wipe) one dir
++W="${WORKDIR:-$ROOT/fakenic/runs/$NAME.$$}"
+ mkdir -p "$W" && find "$W" -mindepth 1 -maxdepth 1 ! -name 'pins.*' -exec rm -rf {} +
+ W="$(cd "$W" && pwd)"
+ LOG="$W/serial.log"

@@ -1,0 +1,24 @@
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackG1/Mmio.fs.orig	2026-12-16 04:12:23.658226616 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackG1/tree3/fakegpu/Core/Mmio.fs	2026-12-16 04:12:23.668764122 -0800
+@@ -98,7 +98,18 @@
+     | ValueNone -> regWriteBuiltin g reg v
+ 
+ /// Read one register dword (live values for counters / status).
++let mutable private lowRun = 0
++let mutable private lowT0 = 0L
+ let regRead (g: Gpu) (reg: int) : uint32 =
+-    match (if g.Desc.IsDgfx then dgfxHandler g reg else ValueNone) with
+-    | ValueSome h -> h.Read reg
+-    | ValueNone -> regReadBuiltin g reg
++    let v =
++        match (if g.Desc.IsDgfx then dgfxHandler g reg else ValueNone) with
++        | ValueSome h -> h.Read reg
++        | ValueNone -> regReadBuiltin g reg
++    if reg = 0xC4000 && g.ExtHotplugBit <> 0u && g.Opts.HwLint then
++        if v &&& g.ExtHotplugBit = 0u then
++            if lowRun = 0 then lowT0 <- g.CurNs
++            lowRun <- lowRun + 1
++        elif lowRun > 0 then
++            g.Log($"[vfio-fakegpu] DIAG sdeisr live low reads {lowRun} over {(g.CurNs - lowT0) / 1000L} us (t={g.CurNs / 1000L} us)")
++            lowRun <- 0
++    v

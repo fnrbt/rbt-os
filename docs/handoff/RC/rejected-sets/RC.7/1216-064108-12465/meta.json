@@ -1,0 +1,33 @@
+{
+ "track": "RC.7",
+ "id": "1216-064108-12465",
+ "desc": "RC.7: bump tools/build/rbt.pin to rbt-compiler fsc-os 51b01f63 (rbtc --kernel: OUT.kernel.rbo stubs incl. rt_kernel_start reading the UEFI boot window, OUT.runtime.rbo with the Cheney collector + F# runtime; native-host pack for obj_addr/ctx_*/process_switch/call_*; intrinsic int-arg widening fix). Claim scripts/test_rbtc_pin.sh now uses --kernel and requires nothing undefined. REMOVES RC.6:the old pin line and the rt_*-only undefined check (superseded).",
+ "tests": [
+  "bash scripts/test_rbtc_pin.sh"
+ ],
+ "base": "2ac89072eefcc0b2",
+ "overlay": "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackRC/r7",
+ "submitted": "2026-12-16 06:41:08",
+ "submitted_ns": 1797432068290093637,
+ "changes": [
+  [
+   "scripts/test_rbtc_pin.sh",
+   "38c83813f14d9b35e84b45fdd11cce7ac7e2c0af4f22c0a02e190b98f666c4f0",
+   "8089fda9890e54c5518f2a3b81aa7d419d65ba7cb5838caf066a5ff88ed24243",
+   true
+  ],
+  [
+   "tools/build/rbt.pin",
+   "c80070d150a7409933046e497d395f6a3b17f3f063caa943ca31137cf633721b",
+   "62862854b4403ef775811e5acb00365909d4bc694bc7088ca698d97cc9bf5660",
+   false
+  ]
+ ],
+ "urgent": false,
+ "after": [
+  "RC.6"
+ ],
+ "xfail": [],
+ "xfail_reason": "",
+ "selftest": false
+}

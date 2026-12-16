@@ -1,0 +1,33 @@
+Sources for files in this directory (fetched 2026-12-14; all content is untrusted web data, saved as text only)
+
+c270_lsusb.txt  - Logitech Webcam C270, 046d:0825
+  https://bbs.archlinux.org/viewtopic.php?id=236828
+    First post, codebox "lsusb -s 001:006 -v output". Run as non-root ("Couldn't open device"), so string
+    descriptor text, Device Qualifier and Device Status are missing; every descriptor is present and the GUIDs are real
+    (not anonymized). Also has plain `lsusb` in the same post.
+
+c270_ctrls.txt  - Logitech C270 v4l2-ctl --all (control lists)
+  https://github.com/pikvm/ustreamer/issues/271   (issue body; kernel 5.15.143; includes Logitech LED XU controls)
+  https://github.com/joelpurra/uvcc/issues/3#issuecomment-589823962   (kernel 5.3.13; old control names)
+  (No full C270 `v4l2-ctl --list-formats-ext` found. The descriptors in c270_lsusb.txt cover all formats, frames and intervals.)
+
+laptop_ir_lsusb.txt - Lenovo ThinkPad X1 Carbon Gen 10 (21CBCTO1WW, Alder Lake), Chicony 04f2:b751 "Integrated Camera" (RGB+IR+DFU)
+  https://linux-hardware.org/?probe=a3dd4fadf3&log=lsusb    (lsusb -v; camera device block extracted)
+  https://linux-hardware.org/?probe=a3dd4fadf3&log=dmesg    (dmesg lines appended at the end of the file)
+  https://linux-hardware.org/?id=usb:04f2-b751&hwid=64bf758383f3   (computer listing)
+  Cross-check: https://linux-hardware.org/?probe=cb9ac11e18&log=lsusb (X1 Carbon Gen 10 21CB003DAD): identical descriptors
+  Device list (X1C10/11, X1 Yoga 7, Z13/Z16 Gen 1): https://linux-hardware.org/?id=usb:04f2-b751
+  Sibling ID 04f2:b74f (T14/T14s/P14s Gen 3, T16, P1 Gen 5, X1 Extreme Gen 5): https://linux-hardware.org/?id=usb:04f2-b74f
+  CAVEAT: hw-probe anonymizes all GUIDs/UUIDs with a deterministic hash, so the guidExtensionCode, guidFormat and BOS
+  PlatformCapabilityUUID values in this file are NOT the real ones (see the header of the file).
+  Realtek ISP inside (iExtension "Realtek Extended Controls Unit"; Windows driver listed as Realtek for VID_04F2&PID_B751).
+
+laptop_ctrls.txt - NOT CREATED: no public v4l2-ctl output found for 04f2:b751 (the linux-hardware v4l2 log is access-restricted).
+
+thinkpad_dock_gen2_audio_lsusb.txt - Lenovo ThinkPad USB-C Dock Gen2 USB Audio, 17ef:30d1 (fetched 2026-12-16, track A)
+  https://github.com/linuxhw/LsUSB  file Notebook/Lenovo/ThinkPad/ThinkPad T14 Gen 1 20S0000NRI/E3B6C993F2FB/UBUNTU-23.04/6.2.0-20-GENERIC/X86_64/5101F4E19D
+    (linux-hardware.org probe 5101F4E19D, lsusb -v; device block extracted verbatim; the collector shows the serial as '--';
+     the HID report descriptor is "** UNAVAILABLE **").  Chosen after surveying the LsUSB headset/USB-audio entries: nearly
+     every USB headset there is UAC1; this dock's audio is UAC2 (bcdADC 2.00, IP_VERSION_02_00) with a combo headset jack
+     (IT Microphone + OT Headset, both with connector controls) and an AC interrupt endpoint.  The Apple USB-C headphone
+     adapter 05ac:110a (also UAC2) was rejected: Linux picks its UAC3 configuration and the available dump has no mic.

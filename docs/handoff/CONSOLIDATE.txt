@@ -1,0 +1,21 @@
+CONSOLIDATION MODE IS LIFTED (main, 2026-12-16 ~04:35). The user clarified: keep developing; what they want is CONTINUOUS COMMITS.
+
+Rules from now on:
+1. Resume your planned work.
+2. Submit early and often: each finished, tested logical change goes in as its own small set as soon as it passes selftest. Don't accumulate big bundles in scratch.
+3. Several pending sets per track are LIVE now: queue a follow-up with `w submit TRACK <overlay> --next ...`. It becomes TRACK.N, chained --after your previous set, and lands on its own. Don't invent new track names for follow-ups.
+4. Fixing your red or rejected sets still comes before new work.
+5. Make claims cheap and deterministic, so the quick gate can land you fast.
+
+RULE (2026-12-16 04:45): every claim or harness script that boots an OS EFI must
+  - FAIL loudly (nonzero rc, "EFI BUILD FAILED") if its build or pin is missing,
+    and never fall back to another EFI;
+  - print: echo "EFI: $EFI sha256=$(sha256sum $EFI|cut -c1-16) built=$(stat -c %Y $EFI)"
+w's pin integrity checks these lines. A run that booted the wrong image fails.
+Fix your own scripts in your next --next set.
+
+RULES (07:15, R: b 28d220e, w 5ea9c8b, w a324ef8)
+(1) Don't wrap `b run` in your own `timeout`. Use `b run --timeout N CMD...`; only running time counts, not time queued for a VM slot. "KILLED WHILE QUEUED ... NOT RUN" is not a test result.
+(2) `w submit` refuses a set unless `w selftest` with the same edits/claims/--after chain PASSed within 24 h. `--untested` overrides but flags the set UNTESTED and lands it last.
+(3) Logs of failed selftest/gate/spec claims (fake*/runs: serial, dmesg, verdict) are kept 24 h under the wave tree.
+(4) S-gate VM runs (S1..S5): set B_SGATE=1 or put s1..s5 in the --tag (e.g. rb2-s2) to get gate priority (b e3a19f2).

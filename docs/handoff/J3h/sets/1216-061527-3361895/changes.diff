@@ -1,0 +1,852 @@
+--- a/fakegpu/multi/gt/host.sh
++++ b/fakegpu/multi/gt/host.sh
+@@ -29,9 +29,28 @@
+     [[ $MODE = os ]] || { echo "linux side is the gem hook"; return 1; }
+     [[ -r "$GPU_MODEL_SO" ]] || { echo "no GPU model .so ($GPU_MODEL_SO)"; return 1; }
+ }
++# GuC/HuC firmware (pinned linux-firmware, tools/fw/fetch.sh) on a FAT32
++# disk image as /firmware/i915/<name>, where the OS firmware service (fwsvc)
++# finds it (the boot ESP is FAT16 vvfat; fwsvc reads FAT32 on AHCI/NVMe).
++gt_fw_names() { if gt_opt adlp; then echo i915/adlp_guc_70.bin i915/tgl_huc.bin; fi; }
++gt_fw_disk() {
++    local d n img="$DEV_DIR/fwdisk.img"
++    d=$(bash "$ROOT/tools/fw/fetch.sh" $(gt_fw_names)) || { echo "gt: firmware fetch failed" >&2; return 1; }
++    # a real FAT32 image (mkfs.fat + mtools): vvfat's FAT32 mode asserts in QEMU
++    rm -f "$img"; truncate -s 40M "$img"
++    mkfs.fat -F 32 -s 1 -n GTFW "$img" >/dev/null || { echo "gt: mkfs.fat failed" >&2; return 1; }
++    MTOOLS_SKIP_CHECK=1 mmd -i "$img" ::/firmware ::/firmware/i915
++    for n in $(gt_fw_names); do MTOOLS_SKIP_CHECK=1 mcopy -i "$img" "$d/$n" "::/firmware/$n"; done
++    if [[ ${MACHINE:-q35} = q35 ]]; then
++        printf '%s\n' -drive "if=none,id=gtfw,format=raw,file=$img" -device ide-hd,drive=gtfw,bus=ide.4
++    else
++        printf '%s\n' -device ahci,id=gtfwahci -drive "if=none,id=gtfw,format=raw,file=$img" -device ide-hd,bus=gtfwahci.0,drive=gtfw
++    fi
++}
+ dev_os_qemu_args() {
+     dev_qemu_args
+     printf '%s\n' -fw_cfg name=opt/fsc/gttest,string=1
++    [[ -z "$(gt_fw_names)" ]] || gt_fw_disk
+ }
+ dev_os_done() { echo '\[GT-T\] done pass=|GT\] init FAILED'; }
+ dev_os_env() { echo OS_TIMEOUT=300; echo POST_READY_MAX=240; }
+@@ -52,7 +71,11 @@
+     (( pass >= ${GT_MIN_PASS:-31} )) || { echo "only $pass checks passed (want >= ${GT_MIN_PASS:-31})"; bad=1; }
+     # the model saw the work: ELSP loads on both engines, blits/walkers, the reset and the fault
+     local m
+-    for m in 'i915 gt bcs0 ELSP load' 'i915 gt rcs0 ELSP load' 'i915 gt page fault' 'i915 gt bcs0 reset'; do
++    local marks=('i915 gt bcs0 ELSP load' 'i915 gt rcs0 ELSP load' 'i915 gt page fault' 'i915 gt bcs0 reset')
++    # ADL-P: GuC submission (the GuC loads the contexts and resets engines)
++    gt_opt adlp && marks=('i915 guc firmware running: submission=True' 'i915 gt page fault' 'bcs0: engine reset')
++    if gt_opt adlp; then grep -q '\[GT-GUC\] GuC running' "$DEV_DIR/gt.txt" || { echo "GuC submission not in use"; bad=1; }; fi
++    for m in "${marks[@]}"; do
+         grep -aq "$m" "$DEV_DIR/backend.log" || { echo "model log: missing /$m/"; bad=1; }
+     done
+     # GT interrupt: armed when the display MSI stub carries our handler; then
+--- a/os/files.txt
++++ b/os/files.txt
+@@ -36,6 +36,8 @@
+ os/intel_hpd.fs
+ # Intel GT: GT owner proc, client lib, compute, self-test (track J3)
+ os/gt_intel.fs
++os/gt_fw.fs
++os/gt_guc.fs
+ os/gt_proc.fs
+ os/gt_comp.fs
+ os/gt_main.fs
+--- a/os/gt_fw.fs
++++ b/os/gt_fw.fs
+@@ -0,0 +1,21 @@
++[<AutoOpen>]
++module GtFw
++// GuC/HuC images through V's firmware service (fwsvc.fs): ESP:/firmware/<name>,
++// replied with a buf this proc owns.  gtFwGet name sizeOut -> buf (0 = none).
++let mutable gtFwReply = 0
++let gtFwTimeoutUs = 5000000
++
++let gtFwGet (name: string) (sizeOut: int[]) =
++    sizeOut.[0] <- 0
++    if gtFwReply = 0 then gtFwReply <- fwClientOpen ()
++    let r = fwLoad gtFwReply name gtFwTimeoutUs
++    if r > 0 then
++        sizeOut.[0] <- bufLen r
++        r
++    else
++        putS "[GT-GUC] firmware "
++        putS name
++        putS ": fwsvc status "
++        putd r
++        nl ()
++        0
+--- a/os/gt_guc.fs
++++ b/os/gt_guc.fs
+@@ -0,0 +1,500 @@
++[<AutoOpen>]
++module GtGuc
++// ============================================================================
++// GuC submission backend (v70 ABI), the way i915 7.0 drives it on Gen12
++// (gt/uc/intel_uc.c __uc_init_hw, intel_guc_fw.c, intel_huc_fw.c,
++// intel_guc_ct.c, intel_guc_submission.c):
++//   WOPCM partition (write-once, intel_wopcm.c layout) -> GuC reset ->
++//   HuC DMA -> boot params -> RSA (UOS_RSA_SCRATCH) -> GuC DMA (UOS_MOVE @8K)
++//   -> GUC_STATUS READY -> CTB over MMIO SELF_CFG + CONTROL_CTB -> HuC auth
++//   -> per context REGISTER_CONTEXT / UPDATE_CONTEXT_POLICIES /
++//   SCHED_CONTEXT_MODE_SET, new work = SCHED_CONTEXT, teardown = mode set
++//   disable -> DEREGISTER_CONTEXT.  G2H: MODE_DONE, DEREGISTER_DONE,
++//   CONTEXT_RESET (the GuC reset the engine: the context is guilty).
++// Same GT engine interface as execlists (gt_intel.fs hooks gtGuc*H); if the
++// firmware is missing or does not boot, the GT keeps execlists.
++// ============================================================================
++
++let gucRegStatus = 0xC000
++let gucRegWopcmSize = 0xC050
++let gucRegShimCtl = 0xC064
++let gucRegScratch (i: int) = 0xC180 + 4 * i
++let gucRegRsa (i: int) = 0xC200 + 4 * i
++let gucRegDma0Lo = 0xC300
++let gucRegDma0Hi = 0xC304
++let gucRegDma1Lo = 0xC308
++let gucRegDma1Hi = 0xC30C
++let gucRegDmaSize = 0xC310
++let gucRegDmaCtrl = 0xC314
++let gucRegWopcmOff = 0xC340
++let gucRegHucInfo = 0xC1DC
++let gucRegPmConfig = 0x13816C
++let gucRegMmio (i: int) = 0x190240 + 4 * i
++let gucRegHostIntr = 0x1901F0
++let gucRegSgEnable = 0x190038
++let gucRegSgMask = 0x1900E8
++let gucGdrstGuc = 1 <<< 3
++
++let gucDmaStart = 1
++let gucUosMove = 1 <<< 4
++let gucHucUkernel = 1 <<< 9
++let gucCssBytes = 128
++let gucWopcmBytes = 2 * 1048576
++let gucCtxRsvd = 36 * 1024
++
++// HXG
++let gucTypeRequest = 0
++let gucTypeEvent = 1
++let gucTypeFast = 2
++let gucTypeFail = 6
++let gucTypeOk = 7
++let gucAcSched = 0x1000
++let gucAcModeSet = 0x1001
++let gucAcModeDone = 0x1002
++let gucAcCtxReset = 0x1008
++let gucAcCtxPolicies = 0x100B
++let gucAcAuthHuc = 0x4000
++let gucAcRegister = 0x4502
++let gucAcDeregister = 0x4503
++let gucAcDeregDone = 0x4600
++let gucAcSelfCfg = 0x0508
++let gucAcControlCtb = 0x4509
++
++// State
++let mutable gucUp = 0
++let mutable gucHuc = 0                 // HuC authenticated
++let mutable gucBlob = 0                // CTB blob CPU address
++let mutable gucBlobGgtt = 0
++let gucH2gDesc = 0
++let gucG2hDesc = 2048
++let gucH2gCmds = 4096
++let gucH2gBytes = 4096
++let gucG2hCmds = 8192
++let gucG2hBytes = 16384
++let mutable gucH2gSent = 0
++let mutable gucG2hSeen = 0
++let mutable gucFails = 0
++let mutable gucCtxResets = 0
++let mutable gucFence = 1
++let gucH : int[] = Array.zeroCreate 1
++let gucSz : int[] = Array.zeroCreate 1
++let gucMsg : int[] = Array.zeroCreate 16
++// firmware objects: [0] ggtt, [1] cpu, [2] upload bytes, [3] rsa offset, [4] rsa bytes
++let gucFwG : int[] = Array.zeroCreate 5
++let gucFwH : int[] = Array.zeroCreate 5
++// per context: 0 not at GuC, 1 registered+enabled, 2 disable sent,
++// 3 deregister sent
++let gucCtxSt : int[] = Array.zeroCreate 64
++let gucCtxSince : int[] = Array.zeroCreate 64
++let gucCtxSeq : int[] = Array.zeroCreate 64
++let gucCtxSubSeq : int[] = Array.zeroCreate 64             // last seqno handed to the GuC
++
++let gucLog (s: string) =
++    putS "[GT-GUC] "
++    putS s
++
++// ---- firmware image: CSS header, ucode, RSA (intel_uc_fw.c layout) ----
++// Copies the image into a GGTT-mapped GT buffer; 1 = ok.
++let gucFwPlace (h: int) (bytes: int) (o: int[]) =
++    let src = bufAddr h
++    let hdrDw = ptrRead32 (src + 4)
++    let sizeDw = ptrRead32 (src + 24)
++    let keyDw = ptrRead32 (src + 28)
++    let ucode = (sizeDw - hdrDw) * 4
++    let up = gucCssBytes + ucode
++    if ptrRead32 (src + 16) <> 0x8086 || ucode <= 0 || up + keyDw * 4 > bytes then 0
++    else
++        let g = gtAllocGgtt bytes gucH
++        if g = 0 then 0
++        else
++            intelMemcpy (bufAddr gucH.[0]) src bytes
++            cpuSfence ()
++            o.[0] <- g
++            o.[1] <- bufAddr gucH.[0]
++            o.[2] <- up
++            o.[3] <- up
++            o.[4] <- keyDw * 4
++            1
++
++let gucFwLoad (name: string) (o: int[]) =
++    let h = gtFwGet name gucSz
++    if h = 0 then 0
++    else
++        let ok = gucFwPlace h gucSz.[0] o
++        bufRelease h
++        ok
++
++// ---- WOPCM (intel_wopcm.c: HuC at 0, GuC above it, HW contexts on top) ----
++let gucWopcmInit () =
++    let sz = gtRd gucRegWopcmSize
++    let off = gtRd gucRegWopcmOff
++    if (sz &&& 1) = 1 && (off &&& 1) = 1 then
++        gtHex "[GT-GUC] WOPCM already locked: base=" (off &&& 0xFFFFC000)
++        gtHex " size=" (sz &&& 0xFFFFF000)
++        nl ()
++        1
++    else
++        let hucUp = if gucFwH.[2] > 0 then gucFwH.[2] else 0
++        let base0 = (hucUp + 16384 + 16383) &&& ~~~16383
++        let lim = gucWopcmBytes - gucCtxRsvd
++        let wbase = if base0 < lim then base0 else lim
++        let size = (lim - wbase) &&& 0xFFFFF000
++        let agent = if hucUp > 0 then 2 else 0
++        gtWr gucRegWopcmSize size
++        gtWr gucRegWopcmOff (wbase ||| agent)
++        let rs = gtRd gucRegWopcmSize
++        let ro = gtRd gucRegWopcmOff
++        gtHex "[GT-GUC] WOPCM base=" wbase
++        gtHex " size=" size
++        nl ()
++        if rs &&& (0xFFFFF000 ||| 1) = (size ||| 1) && ro &&& (0xFFFFC000 ||| 3) = (wbase ||| agent ||| 1) then 1 else 0
++
++// ---- uC DMA (uc_fw_xfer) ----
++let gucDma (o: int[]) (dst: int) (flags: int) =
++    gtWr gucRegDma0Lo (o.[0] &&& gpuM32)
++    gtWr gucRegDma0Hi ((o.[0] >>> 32) &&& 0xFFFF)
++    gtWr gucRegDma1Lo dst
++    gtWr gucRegDma1Hi (7 <<< 16)                            // DMA_ADDRESS_SPACE_WOPCM
++    gtWr gucRegDmaSize o.[2]
++    gtWr gucRegDmaCtrl (gtMasked (flags ||| gucDmaStart))
++    let ok = gtWaitReg gucRegDmaCtrl gucDmaStart 0 100000
++    gtWr gucRegDmaCtrl (gtMaskedOff flags)
++    ok
++
++// __intel_uc_reset_hw: GuC domain reset, then MIA must be in reset.
++let gucSanitize () =
++    gtWr regGdrst gucGdrstGuc
++    let ok = gtWaitReg regGdrst gucGdrstGuc 0 500000
++    if ok = 1 && (gtRd gucRegStatus &&& 1) = 1 then 1 else 0
++
++// guc_prepare_xfer (graphics < 12.55)
++let gucPrepareXfer () =
++    gtWr gucRegShimCtl ((1 <<< 1) ||| (1 <<< 9) ||| (1 <<< 10) ||| (1 <<< 15) ||| 1 ||| (1 <<< 2))
++    gtWr gucRegPmConfig 1                                   // GT_DOORBELL_ENABLE
++
++// guc_init_params / intel_guc_write_params
++let gucWriteParams (ads: int) =
++    let did = pciRead16 gpuPciBus gpuPciDev gpuPciFunc 2
++    let rev = pciRead8 gpuPciBus gpuPciDev gpuPciFunc 8
++    gtWr (gucRegScratch 0) 0
++    gtWr (gucRegScratch 1) 0                                 // LOG: no log buffer
++    gtWr (gucRegScratch 2) ((1 <<< 18) ||| (1 <<< 14) ||| (1 <<< 22))   // WA: POLLCS, PRE_PARSER, TSC_CHECK_ON_RC6
++    gtWr (gucRegScratch 3) 0                                 // FEATURE: scheduler on, no SLPC
++    gtWr (gucRegScratch 4) (1 <<< 6)                         // DEBUG: GUC_LOG_DISABLED
++    gtWr (gucRegScratch 5) ((ads >>> 12) <<< 1)              // ADS
++    gtWr (gucRegScratch 6) ((did <<< 16) ||| rev)            // DEVID
++    let mutable i = 7
++    while i <= 14 do
++        gtWr (gucRegScratch i) 0
++        i <- i + 1
++
++// guc_xfer_rsa_mmio (256-byte key)
++let gucXferRsa () =
++    let mutable i = 0
++    while i < 64 do
++        gtWr (gucRegRsa i) (ptrRead32 (gucFwG.[1] + gucFwG.[3] + 4 * i))
++        i <- i + 1
++
++// guc_wait_ucode: ukernel READY (0xF0); bootrom / ukernel failure codes end it.
++let gucWaitBoot () =
++    let t0 = gtNow ()
++    let mutable st = 0
++    let mutable r = 0
++    while r = 0 do
++        st <- gtRd gucRegStatus
++        let uk = (st >>> 8) &&& 0xFF
++        let br = (st >>> 1) &&& 0x7F
++        if uk = 0xF0 then r <- 1
++        elif br = 0x50 || br = 0x48 || uk = 0x60 then r <- -1
++        elif gtNow () - t0 > gtUs 1000000 then r <- -2
++        else cpuPause ()
++    if r <> 1 then gtHex "[GT-GUC] load failed: GUC_STATUS=" st
++    if r <> 1 then nl ()
++    r
++
++// ---- MMIO H2G (intel_guc_send_mmio) ----
++let gucMmio (d0: int) (d1: int) (d2: int) (d3: int) =
++    gtWr (gucRegMmio 0) d0
++    gtWr (gucRegMmio 1) d1
++    gtWr (gucRegMmio 2) d2
++    gtWr (gucRegMmio 3) d3
++    gtWr gucRegHostIntr 1                                    // GUC_SEND_TRIGGER
++    let ok = gtWaitReg (gucRegMmio 0) (1 <<< 31) (1 <<< 31) 100000
++    let r = gtRd (gucRegMmio 0)
++    if ok = 1 && ((r >>> 28) &&& 7) = gucTypeOk then r &&& 0x0FFFFFFF else -1
++
++let gucSelfCfg (key: int) (len: int) (v: int) =
++    gucMmio gucAcSelfCfg ((key <<< 16) ||| len) (v &&& gpuM32) ((v >>> 32) &&& gpuM32)
++
++// ---- CTB (intel_guc_ct.c, v70 descriptors: head, tail, status) ----
++let gucCtEnable () =
++    let g = gtAllocGgtt (gucG2hCmds + gucG2hBytes) gucH
++    if g = 0 then 0
++    else
++        gucBlob <- bufAddr gucH.[0]
++        gucBlobGgtt <- g
++        let r0 = gucSelfCfg 0x0903 2 (g + gucH2gDesc)
++        let r1 = gucSelfCfg 0x0902 2 (g + gucH2gCmds)
++        let r2 = gucSelfCfg 0x0904 1 gucH2gBytes
++        let r3 = gucSelfCfg 0x0906 2 (g + gucG2hDesc)
++        let r4 = gucSelfCfg 0x0905 2 (g + gucG2hCmds)
++        let r5 = gucSelfCfg 0x0907 1 gucG2hBytes
++        let c = gucMmio gucAcControlCtb 1 0 0
++        if r0 < 0 || r1 < 0 || r2 < 0 || r3 < 0 || r4 < 0 || r5 < 0 || c < 0 then 0 else 1
++
++// Send gucMsg[0..n-1] (HXG) on the H2G ring; 1 = queued.
++let gucCtSend (typ: int) (n: int) =
++    let desc = gucBlob + gucH2gDesc
++    let size = gucH2gBytes / 4
++    let head = ptrRead32 desc
++    let tail = ptrRead32 (desc + 4)
++    let space = (head - tail - 1 + size) % size
++    if space < n + 1 then 0
++    else
++        let cmds = gucBlob + gucH2gCmds
++        gucFence <- (gucFence + 1) &&& 0xFFFF
++        ptrWrite32 (cmds + 4 * tail) ((gucFence <<< 16) ||| n)
++        let mutable t = (tail + 1) % size
++        let mutable i = 0
++        while i < n do
++            let v = if i = 0 then (typ <<< 28) ||| gucMsg.[0] else gucMsg.[i]
++            ptrWrite32 (cmds + 4 * t) v
++            t <- (t + 1) % size
++            i <- i + 1
++        cpuSfence ()
++        ptrWrite32 (desc + 4) t
++        cpuMfence ()
++        gtWr gucRegHostIntr 1
++        gucH2gSent <- gucH2gSent + 1
++        1
++
++let gucSend1 (ac: int) (a: int) =
++    gucMsg.[0] <- ac
++    gucMsg.[1] <- a
++    gucCtSend gucTypeFast 2
++
++let gucSend2 (ac: int) (a: int) (b: int) =
++    gucMsg.[0] <- ac
++    gucMsg.[1] <- a
++    gucMsg.[2] <- b
++    gucCtSend gucTypeFast 3
++
++// ---- contexts ----
++let gucCtxId (c: int) = c + 1
++
++// __guc_action_register_context_v70 (guc_ctxt_registration_info)
++let gucRegister (c: int) =
++    let lrca = gtCtxLrcGgtt.[c] ||| (3 <<< 3) ||| 1 ||| (1 <<< 8)
++    gucMsg.[0] <- gucAcRegister
++    gucMsg.[1] <- 1                                          // CONTEXT_REGISTRATION_FLAG_KMD
++    gucMsg.[2] <- gucCtxId c
++    gucMsg.[3] <- gtEngClass gtCtxEng.[c]
++    gucMsg.[4] <- 1                                          // logical instance mask
++    gucMsg.[5] <- 0
++    gucMsg.[6] <- 0
++    gucMsg.[7] <- 0
++    gucMsg.[8] <- 0
++    gucMsg.[9] <- 0
++    gucMsg.[10] <- lrca &&& gpuM32
++    gucMsg.[11] <- (lrca >>> 32) &&& gpuM32
++    gucCtSend gucTypeFast 12
++
++// guc_context_policy_init_v70: quantum 1 ms, preemption timeout 100 ms,
++// normal priority.
++let gucPolicies (c: int) =
++    gucMsg.[0] <- gucAcCtxPolicies
++    gucMsg.[1] <- gucCtxId c
++    gucMsg.[2] <- (0x2001 <<< 16) ||| 1
++    gucMsg.[3] <- 1000
++    gucMsg.[4] <- (0x2002 <<< 16) ||| 1
++    gucMsg.[5] <- 100000
++    gucMsg.[6] <- (0x2003 <<< 16) ||| 1
++    gucMsg.[7] <- 2                                          // GUC_CLIENT_PRIORITY_NORMAL
++    gucCtSend gucTypeFast 8
++
++// New work for context c: its tail goes into the image, then the GuC is told.
++// A context that had finished everything submitted before was idle: its
++// hang clock starts now, not at the last service pass before the GT proc slept.
++let gucSubmit (c: int) =
++    let tl = gtCtxTl.[c]
++    if fenceSeqGe (fenceTlCurrent tl) gucCtxSubSeq.[c] = 1 then gucCtxSince.[c] <- 0
++    gucCtxSubSeq.[c] <- fenceTlLast tl
++    gtCtxSubTail.[c] <- gtCtxTail.[c]
++    ptrWrite32 (gtCtxRegs c + ctxRingTail * 4) gtCtxTail.[c]
++    cpuSfence ()
++    if gucCtxSt.[c] = 0 then
++        let a = gucRegister c
++        let b = gucPolicies c
++        let d = gucSend2 gucAcModeSet (gucCtxId c) 1
++        if a = 1 && b = 1 && d = 1 then gucCtxSt.[c] <- 1
++        else gtCtxSubTail.[c] <- -1                          // ring full: retry
++    elif gucCtxSt.[c] = 1 then
++        if gucSend1 gucAcSched (gucCtxId c) = 0 then gtCtxSubTail.[c] <- -1
++    gtSubmits <- gtSubmits + 1
++
++let gucKick (e: int) =
++    let mutable c = 0
++    while c < gtCtxMax do
++        if gtCtxEng.[c] = e && gtCtxHasWork c = 1 then gucSubmit c
++        c <- c + 1
++
++// Take a context off the GuC (ban or close): disable, then deregister on
++// MODE_DONE.
++let gucRetire (c: int) =
++    if gucCtxSt.[c] = 1 then
++        if gucSend2 gucAcModeSet (gucCtxId c) 0 = 1 then gucCtxSt.[c] <- 2
++
++
++// ---- G2H (ct_handle_event / ct_handle_response) ----
++let gucOnModeDone (id: int) (en: int) =
++    let c = id - 1
++    if c >= 0 && c < gtCtxMax && en = 0 && gucCtxSt.[c] = 2 then
++        if gucSend1 gucAcDeregister id = 1 then gucCtxSt.[c] <- 3
++
++let gucOnDeregDone (id: int) =
++    let c = id - 1
++    if c >= 0 && c < gtCtxMax then gucCtxSt.[c] <- 0
++
++let gucOnCtxReset (id: int) =
++    let c = id - 1
++    gucCtxResets <- gucCtxResets + 1
++    gtResets <- gtResets + 1
++    putS "[GT-GUC] GuC reset the engine of ctx "
++    putd c
++    nl ()
++    if c >= 0 && c < gtCtxMax then
++        if gtCtxUsed.[c] = 1 then gtCtxBan c "GuC engine reset"
++
++let gucOnMsg (p: int) (n: int) (size: int) (cmds: int) =
++    let rd (k: int) = ptrRead32 (cmds + 4 * ((p + k) % size))
++    let hxg = rd 0
++    let typ = (hxg >>> 28) &&& 7
++    let ac = hxg &&& 0xFFFF
++    gucG2hSeen <- gucG2hSeen + 1
++    if typ = gucTypeFail then
++        gucFails <- gucFails + 1
++        gtHex "[GT-GUC] H2G failed: " hxg
++        nl ()
++    elif typ = gucTypeEvent && ac = gucAcModeDone then gucOnModeDone (rd 1) (rd 2)
++    elif typ = gucTypeEvent && ac = gucAcDeregDone then gucOnDeregDone (rd 1)
++    elif typ = gucTypeEvent && ac = gucAcCtxReset then gucOnCtxReset (rd 1)
++
++let gucG2hPoll () =
++    let desc = gucBlob + gucG2hDesc
++    let cmds = gucBlob + gucG2hCmds
++    let size = gucG2hBytes / 4
++    let tail = ptrRead32 (desc + 4)
++    let mutable head = ptrRead32 desc
++    let mutable guard = 0
++    while head <> tail && guard < 256 do
++        let hdr = ptrRead32 (cmds + 4 * head)
++        let n = hdr &&& 0xFF
++        if n > 0 then gucOnMsg ((head + 1) % size) n size cmds
++        head <- (head + 1 + n) % size
++        guard <- guard + 1
++    ptrWrite32 desc head
++
++// ---- hang check per context (the GuC owns the engines) ----
++let gucHangOne (c: int) =
++    let seq = fenceTlCurrent gtCtxTl.[c]
++    if seq <> gucCtxSeq.[c] || gtJobOldest c < 0 || gucCtxSince.[c] = 0 then
++        gucCtxSeq.[c] <- seq
++        gucCtxSince.[c] <- gtNow ()
++    elif gtNow () - gucCtxSince.[c] > gtUs gtHangUs then
++        gtCtxBan c "hang (no progress)"
++
++// A banned context still enabled at the GuC: take it off.
++let gucCtxCheck (c: int) =
++    if gtCtxBanned.[c] = 0 then gucHangOne c
++    elif gucCtxSt.[c] = 1 then gucRetire c
++
++let gucService () =
++    gucG2hPoll ()
++    let mutable e = 0
++    while e < gtEngCount do
++        gucKick e
++        e <- e + 1
++    let mutable c = 0
++    while c < gtCtxMax do
++        if gtCtxUsed.[c] = 1 then gucCtxCheck c
++        c <- c + 1
++
++// The GT proc's service pass: gt_intel.fs gtService, plus the GuC side.
++let gtSvc () =
++    gtService ()
++    if gtGuc = 1 then gucService ()
++
++// A context on its way off the GuC (disable / deregister sent): the GT proc
++// keeps polling for the G2H that finishes it.
++let gucPending () =
++    let mutable r = 0
++    let mutable c = 0
++    while c < gtCtxMax do
++        if gucCtxSt.[c] >= 2 then r <- 1
++        c <- c + 1
++    r
++
++// gt_proc close path: a context is reusable once the GuC has let it go.
++let gtGucCtxIdle (c: int) =
++    if gtJobOldest c >= 0 then 0
++    elif gucCtxSt.[c] = 1 then
++        gucRetire c
++        0
++    elif gucCtxSt.[c] = 0 then 1
++    else 0
++
++// ---- bring-up (__uc_init_hw) ----
++let gucBoot (ads: int) =
++    if gucSanitize () = 0 then
++        gucLog "GuC reset failed\n"
++        0
++    else
++        let hd = if gucFwH.[2] > 0 then gucDma gucFwH 0 gucHucUkernel else 1
++        gucPrepareXfer ()
++        gucWriteParams ads
++        gucXferRsa ()
++        let gd = gucDma gucFwG 0x2000 gucUosMove
++        if hd = 0 || gd = 0 then
++            gucLog "uC DMA timeout\n"
++            0
++        else gucWaitBoot ()
++
++let gucHucAuth () =
++    if gucFwH.[2] > 0 then
++        gucMsg.[0] <- gucAcAuthHuc
++        gucMsg.[1] <- gucFwH.[0] + gucFwH.[3]
++        let _ = gucCtSend gucTypeRequest 2
++        let ok = gtWaitReg gucRegHucInfo 1 1 50000
++        gucHuc <- ok
++        gucLog (if ok = 1 then "HuC authenticated\n" else "HuC authentication failed\n")
++
++// Called in the GT proc after gtInit (engines idle, nothing submitted yet).
++let gtGucBringUp (gucName: string) (hucName: string) =
++    gtUnpark ()
++    let okG = gucFwLoad gucName gucFwG
++    let okH = if okG = 1 then gucFwLoad hucName gucFwH else 0
++    if okG = 0 then gucLog "no GuC firmware: execlists submission\n"
++    else
++        let ads = gtAllocGgtt 16384 gucH
++        let w = gucWopcmInit ()
++        let b = if w = 1 && ads <> 0 then gucBoot ads else 0
++        let ct = if b = 1 then gucCtEnable () else 0
++        if ct = 0 then
++            gucLog "bring-up failed: execlists submission\n"
++            let _ = gucSanitize ()
++            ()
++        else
++            // gen11_enable_guc_interrupts: GUC2HOST (bit 15 of the GuC's
++            // half) raises GT_INTR_DW0 bit 25; the GT ISR acks it through the
++            // identity register like an engine bit and wakes this proc.
++            gtWr gucRegSgEnable (1 <<< 31)
++            gtWr gucRegSgMask 0x7FFFFFFF
++            gucHucAuth ()
++            gtGuc <- 1
++            gucUp <- 1
++            putS "[GT-GUC] GuC running: submission via GuC (fw "
++            putd gucFwG.[2]
++            putS " B, HuC "
++            putd okH
++            putS ")\n"
++    gtPark ()
+--- a/os/gt_intel.fs
++++ b/os/gt_intel.fs
+@@ -45,7 +45,7 @@
+                    Engines = gtEngsGen12; NEngines = 2; Guc = 0; GucOnly = 0
+                    PpgttLevels = 4; HasLmem = 0; HasLlc = 1; CmdVer = 1200; IdleBases = gtIdleGen12; Wa = gtWaNone }
+ let gtInfoAdlP = { Name = "ADL-P"; DevIds = [| 0x46A6; 0x46A8; 0x46AA; 0x462A; 0x4626; 0x4628; 0x46B0; 0x46B1; 0x46B2; 0x46B3; 0x46C0; 0x46C1; 0x46C2; 0x46C3 |]
+-                   Engines = gtEngsGen12; NEngines = 2; Guc = 0; GucOnly = 0
++                   Engines = gtEngsGen12; NEngines = 2; Guc = 1; GucOnly = 0
+                    PpgttLevels = 4; HasLmem = 0; HasLlc = 1; CmdVer = 1200; IdleBases = gtIdleGen12; Wa = gtWaNone }
+ // DG2 (Xe-HPG, track G6): known, not driven yet (GuC-only, LMEM paging
+ // structures, Xe-HPG LRC/MOCS/PAT): gtInit refuses it until its record is
+@@ -852,8 +852,11 @@
+ 
+ let gtCtxHasWork (c: int) = if gtCtxUsed.[c] = 1 && gtCtxBanned.[c] = 0 && gtCtxTail.[c] <> gtCtxSubTail.[c] then 1 else 0
+ 
++// Under GuC submission (gt_guc.fs) the GT proc's service pass (gtSvc)
++// hands new work to the GuC; nothing to do here.
+ let gtEngKick (e: int) =
+-    if gtEngPending.[e] = 0 then
++    if gtGuc = 1 then ()
++    elif gtEngPending.[e] = 0 then
+         let cur = gtEngInflight.[e] - 1
+         if cur >= 0 then
+             if gtCtxHasWork cur = 1 then gtElspWrite e cur        // lite restore
+@@ -979,6 +982,23 @@
+         e <- e + 1
+     r
+ 
++// Under GuC: the context the engine is executing (EXECLIST_STATUS carries
++// its descriptor, SW id = ctx + 1), else the oldest unretired job's context
++// on that engine.
++let gtFaultCtxGuc (e: int) =
++    let id = ((gtERd e rExecStatusHi) >>> 5) &&& 0x7FF
++    if id > 0 && id <= gtCtxMax then id - 1
++    else
++        let mutable best = -1
++        let mutable bt = 0
++        let mutable j = 0
++        while j < gtJobMax do
++            if gtJobUsed.[j] = 1 && gtCtxEng.[gtJobCtx.[j]] = e && (best < 0 || gtJobStart.[j] < bt) then
++                best <- gtJobCtx.[j]
++                bt <- gtJobStart.[j]
++            j <- j + 1
++        best
++
+ let gtCheckFaults () =
+     let v = gtRd regRingFault
+     if (v &&& 1) <> 0 then
+@@ -997,7 +1017,10 @@
+         putd gtFaultType
+         if (d1 &&& 16) <> 0 then putS " (GGTT)"
+         nl ()
+-        if e >= 0 then
++        if e >= 0 && gtGuc = 1 then
++            let c = gtFaultCtxGuc e
++            if c >= 0 then gtCtxBan c "page fault"
++        elif e >= 0 then
+             let c = if gtEngInflight.[e] > 0 then gtEngInflight.[e] - 1 else gtEngLast.[e] - 1
+             if c >= 0 then
+                 gtCtxBan c "page fault"
+@@ -1025,30 +1048,41 @@
+     if eir <> 0 && gtEngInflight.[e] > 0 then gtEngReset e "CS error"
+ 
+ let gtAnyBusy () =
+-    if gtJobsLive > 0 || gtEngInflight.[0] > 0 || gtEngInflight.[1] > 0 || gtEngPending.[0] > 0 || gtEngPending.[1] > 0 then 1 else 0
++    if gtGuc = 1 then (if gtJobsLive > 0 then 1 else 0)
++    elif gtJobsLive > 0 || gtEngInflight.[0] > 0 || gtEngInflight.[1] > 0 || gtEngPending.[0] > 0 || gtEngPending.[1] > 0 then 1 else 0
+ 
+ // One service pass: CSBs, faults (before retire, so a faulting job is failed),
+ // retire, hangcheck, new submissions, park when idle.
++let gtServiceEl () =
++    let mutable e = 0
++    while e < gtEngCount do
++        gtCsbProcess e
++        e <- e + 1
++    // registers only while unparked (forcewake held)
++    if gtParked = 0 then
++        gtCheckFaults ()
++        e <- 0
++        while e < gtEngCount do
++            gtCheckEir e
++            e <- e + 1
++    gtRetire ()
++    gpuBoReap ()
++    e <- 0
++    while e < gtEngCount do
++        gtHangCheck e
++        gtEngKick e
++        e <- e + 1
++
++// Under GuC: faults and retire here; G2H, hangcheck and new submissions in
++// gt_guc.fs gucService (gtSvc).  The GuC owns ELSP/CSB and engine resets.
++let gtServiceGuc () =
++    if gtParked = 0 then gtCheckFaults ()
++    gtRetire ()
++    gpuBoReap ()
++
+ let gtService () =
+     if gtUp = 1 then
+-        let mutable e = 0
+-        while e < gtEngCount do
+-            gtCsbProcess e
+-            e <- e + 1
+-        // registers only while unparked (forcewake held)
+-        if gtParked = 0 then
+-            gtCheckFaults ()
+-            e <- 0
+-            while e < gtEngCount do
+-                gtCheckEir e
+-                e <- e + 1
+-        gtRetire ()
+-        gpuBoReap ()
+-        e <- 0
+-        while e < gtEngCount do
+-            gtHangCheck e
+-            gtEngKick e
+-            e <- e + 1
++        if gtGuc = 1 then gtServiceGuc () else gtServiceEl ()
+         if gtAnyBusy () = 0 then gtPark ()
+ 
+ // ============================================================================
+--- a/os/gt_main.fs
++++ b/os/gt_main.fs
+@@ -66,7 +66,7 @@
+         r <- gtBlitFill (gtA64 m 0) (gtA m 2 * 1024) (gtA m 3) (gtA m 4) (gtA m 5) (gtA m 6) (gtA m 7) (gtA m 8) (if gtA m 9 = 1 then BO_CACHE_UC else BO_CACHE_WB) 0
+     elif op = GT_WAIT then
+         let f = gtA m 0
+-        gtService ()                        // faults / retire before answering
++        gtSvc ()                        // faults / retire before answering
+         if gpuFenceDone f = 1 then r <- gtFenceStatus f
+         else
+             gtAddWaiter f ring
+@@ -107,6 +107,8 @@
+ let gtProcMain () =
+     gpuDevSetOwner gtDev (getMyPid ())
+     gtInit ()
++    // ADL-P (i915 default: GuC submission): firmware from the ESP
++    if gtUp = 1 && gtInfo.Guc = 1 then gtGucBringUp "i915/adlp_guc_70.bin" "i915/tgl_huc.bin"
+     if gtWantIrq = 1 && gtUp = 1 then gtIrqArm ()
+     putS "[GT-P] started irq="
+     putd gtIrqOn
+@@ -117,14 +119,15 @@
+     while running = 1 do
+         // Without the GT interrupt (or while it is not armed) poll every
+         // 100 us while the GPU has work; block otherwise.
+-        let busy = gtAnyBusy () ||| gtsQBusy ()
++        let busy = gtAnyBusy () ||| gtsQBusy () ||| (if gtGuc = 1 then gucPending () else 0)
+         // With the GT interrupt armed the poll is only a safety net.
+         let tmo = if busy = 1 || gtWaitN > 0 then gtUs (if gtIrqOn = 1 then 2000 else 100) else 0
+         let m = sync (Choose(Recv req, Wrap(WaitFlag flag, fun _ -> 1))) tmo
+         if m > 1 then gtHandle m
+         if m = 1 then gtIrqs <- gtIrqs + 1
+-        gtService ()
++        gtSvc ()
+         gtsQPollAll ()
++        if gtGuc = 1 then gucService ()     // parts queued just now go to the GuC
+         gtWaitersPoll ()
+ 
+ // Assemble the GT ISR handshake (gt_intel.fs gtEmitIsrGt) into its own page.
+--- a/os/gt_proc.fs
++++ b/os/gt_proc.fs
+@@ -63,7 +63,7 @@
+     if op = GPU_OP_COPY then gtDevCopy d a b c
+     elif op = GPU_OP_CLEAR then gtDevClear d a b c
+     else
+-        gtService ()
++        gtSvc ()
+         0
+ 
+ let gtReply (ring: int) (v: int) (v2: int) =
+@@ -158,7 +158,9 @@
+         i <- i + 1
+     r
+ 
+-let gtCtxIdle (c: int) = if gtJobOldest c < 0 && gtEngInflight.[gtCtxEng.[c]] - 1 <> c && gtEngPending.[gtCtxEng.[c]] - 1 <> c then 1 else 0
++let gtCtxIdle (c: int) =
++    if gtGuc = 1 then gtGucCtxIdle c
++    elif gtJobOldest c < 0 && gtEngInflight.[gtCtxEng.[c]] - 1 <> c && gtEngPending.[gtCtxEng.[c]] - 1 <> c then 1 else 0
+ 
+ let gtCliCanClose (cid: int) =
+     if gtCtxIdle gtCliCtx.[cid * 2] = 1 && gtCtxIdle gtCliCtx.[cid * 2 + 1] = 1 then 1 else 0
+--- a/os/gt_test.fs
++++ b/os/gt_test.fs
+@@ -83,14 +83,15 @@
+     bad
+ 
+ // Poll-mode MI_SEMAPHORE_WAIT for *va == 1 (never true): a hang.
++// A batch that jumps to itself with no MI_ARB_CHECK: no arbitration point,
++// so it cannot be preempted (i915's selftest preempt-timeout spinner).  The
++// GuC's preemption timeout, or our hangcheck under execlists, resets the engine.
+ let gttHangBatch (b: int) (va: int) =
+     gttEmitP.[0] <- 0
+-    gttB b ((0x1C <<< 23) ||| (1 <<< 15) ||| (4 <<< 12) ||| 2)
+-    gttB b 1
++    gttB b MI_BB_START_PPGTT
+     gttB b (va &&& gpuM32)
+     gttB b (va >>> 32)
+     gttB b MI_BB_END
+-    gttB b 0
+ 
+ // ---- the tests ----
+ let gttBlits (rr: int) (cid: int) =
+@@ -187,7 +188,12 @@
+     boRelease victim
+     boRelease batch
+ 
+-// A never-satisfied semaphore: hangcheck, engine reset, the job (and the
++let gttWaitResets (r0: int) =
++    let t0 = cpuRdtsc ()
++    while gtResets <= r0 && cpuRdtsc () - t0 < gtUs 2000000 do yield_ ()
++    if gtResets > r0 then 1 else 0
++
++// A batch that never ends: hangcheck, engine reset, the job (and the
+ // jobs queued behind it on that context) fail; other clients keep running;
+ // the timeline stays monotonic.
+ let gttHang (rr: int) (cid1: int) =
+@@ -195,16 +201,17 @@
+     let batch = gttBoNew rr cid3 4096
+     let sem = gttBoNew rr cid3 4096
+     let bva = gttMap rr cid3 batch
+-    let sva = gttMap rr cid3 sem
++    let _ = gttMap rr cid3 sem                          // referenced by the jobs
+     let pb = boCpuMap batch
+-    gttHangBatch pb sva
++    gttHangBatch pb bva
+     let resets0 = gtResets
+     let f1 = gttExec rr cid3 GT_BCS batch bva sem 0
+     let f2 = gttExec rr cid3 GT_BCS batch bva sem 0     // queued behind the hang
+     let refs0 = boRefs sem
+     let r1 = gttWait rr f1
+     let r2 = gttWait rr f2
+-    let reset = if gtResets > resets0 then 1 else 0
++    // under GuC the engine reset follows the ban (preemption timeout)
++    let reset = gttWaitResets resets0
+     gttResult "hang -> engine reset, guilty fences error" (if r1 = -1 && r2 = -1 && reset = 1 then 1 else 0) (r1 * 10 + r2)
+     gttResult "hang: job references released" (if boRefs sem < refs0 then 1 else 0) (boRefs sem)
+     // a later job of the banned context errors at once; seqnos keep growing
+--- a/tools/fw/fetch.sh
++++ b/tools/fw/fetch.sh
+@@ -0,0 +1,30 @@
++#!/bin/bash
++# tools/fw/fetch.sh [NAME...] : GPU firmware from linux-firmware at a pinned
++# tag, sha256-checked, cached in $ROOT/.cache/fw/<tag>/ (never in git).
++# Prints the cache directory.  NAMEs are paths like i915/adlp_guc_70.bin;
++# default: everything in the pin list.
++set -euo pipefail
++ROOT=$(cd "$(dirname "$0")/../.." && pwd)
++FW_TAG=20250109
++URL="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain"
++declare -A PIN=(
++  [i915/adlp_guc_70.bin]=adcc89105d3d586d86edce4e6fe57fdde7e159cf60f87dd7c6bd4a989adde48d
++  [i915/tgl_huc.bin]=dbb1316bac13a76427ffa7827e52b5b9affe8a4cadd23dc22e2a54e35c53bdad
++  [i915/dg2_guc_70.bin]=0cb739956da1933dbfccae085cc5d932e920dc95cec91719df15952ae0c19293
++)
++DIR="$ROOT/.cache/fw/$FW_TAG"
++names=("$@"); [[ ${#names[@]} -gt 0 ]] || names=("${!PIN[@]}")
++for n in "${names[@]}"; do
++    want=${PIN[$n]:-}
++    [[ -n $want ]] || { echo "fetch.sh: $n is not pinned" >&2; exit 2; }
++    f="$DIR/$n"
++    if [[ ! -s $f ]] || [[ $(sha256sum "$f" | cut -d' ' -f1) != "$want" ]]; then
++        mkdir -p "$(dirname "$f")"
++        tmp="$f.part.$$"
++        curl -fsS -m 120 -o "$tmp" "$URL/$n?h=$FW_TAG" || { rm -f "$tmp"; echo "fetch.sh: download of $n failed" >&2; exit 1; }
++        got=$(sha256sum "$tmp" | cut -d' ' -f1)
++        [[ $got = "$want" ]] || { rm -f "$tmp"; echo "fetch.sh: $n sha256 $got != pinned $want" >&2; exit 1; }
++        mv "$tmp" "$f"
++    fi
++done
++echo "$DIR"

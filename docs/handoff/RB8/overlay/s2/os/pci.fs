@@ -1,0 +1,667 @@
+[<AutoOpen>]
+module Pci
+
+// ============================================================================
+// PIC — 8259 Programmable Interrupt Controller
+// ============================================================================
+
+let picDisable () =
+    // Remap first (so spurious IRQs don't hit exception vectors)
+    ioWr8 (ioPortOf 0x20) 0<regoff> 0x11; ioWait ()
+    ioWr8 (ioPortOf 0xA0) 0<regoff> 0x11; ioWait ()
+    ioWr8 (ioPortOf 0x21) 0<regoff> 32;   ioWait ()
+    ioWr8 (ioPortOf 0xA1) 0<regoff> 40;   ioWait ()
+    ioWr8 (ioPortOf 0x21) 0<regoff> 0x04; ioWait ()
+    ioWr8 (ioPortOf 0xA1) 0<regoff> 0x02; ioWait ()
+    ioWr8 (ioPortOf 0x21) 0<regoff> 0x01; ioWait ()
+    ioWr8 (ioPortOf 0xA1) 0<regoff> 0x01; ioWait ()
+    // Mask ALL IRQs on both PICs
+    ioWr8 (ioPortOf 0x21) 0<regoff> 0xFF
+    ioWr8 (ioPortOf 0xA1) 0<regoff> 0xFF
+
+// ============================================================================
+// ACPI discovery (real-hardware bring-up)
+// ============================================================================
+// The UEFI stub hands over only the memory map, not the SystemTable, so the
+// RSDP is found by (1) locating the EFI_SYSTEM_TABLE ("IBI SYST") in
+// RuntimeServicesData and reading its ACPI configuration-table entry, then
+// (2) scanning ACPI reclaim/NVS memory and (3) the legacy E0000-FFFFF window.
+// From the XSDT/RSDT we take the MADT (CPU APIC IDs, LAPIC/IOAPIC bases) and
+// the MCFG (PCIe ECAM base). Everything degrades to the old behaviour
+// (port-I/O PCI config, broadcast SIPI) when a table is missing.
+
+let mutable acpiRsdp = 0
+let mutable acpiRsdpVia = 0       // 4 = boot-info SystemTable, 1 = scanned EFI config table, 2 = ACPI memory scan, 3 = legacy BIOS area
+let mutable acpiMadt = 0
+let mutable acpiMcfg = 0
+let mutable acpiLapicAddr = 0
+let mutable acpiIoapicAddr = 0
+let mutable acpiIoapicCount = 0
+let mutable acpiCpuCount = 0      // enabled CPUs listed in the MADT (BSP included)
+let acpiMaxCpuIds = 64
+let acpiCpuIds : int[] = Array.zeroCreate 64   // their APIC IDs, MADT order
+let mutable acpiFadt = 0
+let mutable acpiHpet = 0          // HPET table (base address GAS at +44)
+let mutable acpiDsdt = 0
+// MADT: first IOAPIC's GSI base; ISA IRQ -> GSI / MPS flags (interrupt
+// source overrides, identity with flags 0 when none)
+let mutable acpiIoapicGsiBase = 0
+let acpiIsoGsi : int[] = [| 0; 1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15 |]
+let acpiIsoFlags : int[] = Array.zeroCreate 16
+// FADT: power management (reboot/poweroff)
+let mutable acpiResetSup = 0      // Flags bit 10
+let mutable acpiResetSpace = 0    // RESET_REG GAS space (0 mem, 1 I/O, 2 PCI cfg)
+let mutable acpiResetAddr = 0
+let mutable acpiResetVal = 0
+let mutable acpiPm1aCnt = 0       // PM1a/b control I/O ports
+let mutable acpiPm1bCnt = 0
+let mutable acpiSmiCmd = 0
+let mutable acpiEnableVal = 0
+let mutable acpiBootArch = -1     // IAPC_BOOT_ARCH (-1 = not in this FADT)
+let mutable acpiSlpTypA = -1      // \_S5 package (from the DSDT), -1 = not found
+let mutable acpiSlpTypB = -1
+let mutable acpiPmTmrPort = 0     // ACPI PM timer (3.579545 MHz) I/O port, 0 = none
+let mutable acpiPmTmr32 = 0       // 1 = 32-bit counter, 0 = 24-bit
+let mutable pciEcamBase = 0       // 0 = no MCFG: use port I/O 0xCF8/0xCFC
+let mutable pciEcamBusEnd = 0
+
+// 32-bit constants >= 0x80000000 must not be written as literals (they
+// sign-extend), so build them from 16-bit halves.
+let acpiU32 (hi: int) (lo: int) = (hi <<< 16) ||| lo
+
+// Firmware tables are physical (PAddr) and read through their kernel mapping
+// (kvaOfPaddr + kRd*). The acpi* address globals above stay int for their
+// users in other files (acpi_scan, ec, proc, ap, ioapic, igc); these two
+// convert at that boundary. int32-port: the globals become PAddr with their users.
+let acpiRaw (p: PAddr) : int = int (int64 p)
+let acpiAt (a: int) : PAddr = paddrOf (int64 a)
+let acpiNone : PAddr = paddrOf 0L
+
+let acpiSum (k: KPtr) (len: int<bytes>) =
+    let mutable s = 0
+    let mutable i = 0<bytes>
+    while i < len do
+        s <- s + kRd8 k i
+        i <- i + 1<bytes>
+    s &&& 0xFF
+
+// "RSD PTR " + valid ACPI 1.0 checksum over the first 20 bytes
+let acpiIsRsdp (k: KPtr) =
+    if kRd32 k 0<bytes> <> 0x20445352 then 0
+    elif kRd32 k 4<bytes> <> 0x20525450 then 0
+    elif acpiSum k 20<bytes> <> 0 then 0
+    else 1
+
+// EFI_SYSTEM_TABLE: "IBI SYST", sane table count, non-null table pointer
+let acpiIsSystemTable (k: KPtr) =
+    if kRd32 k 0<bytes> <> 0x20494249 then 0
+    elif kRd32 k 4<bytes> <> 0x54535953 then 0
+    else
+        let n = kRd64 k 0x68<bytes>
+        if n < 1L || n > 256L || kRd64 k 0x70<bytes> = 0L then 0 else 1
+
+// ACPI 2.0 GUID 8868e871-e4f1-11d3-bc22-0080c73c8881,
+// ACPI 1.0 GUID eb9d2d30-2d88-11d3-9a16-0090273fc14d
+let acpiGuidIs20 (g: KPtr) =
+    if kRd32 g 0<bytes> <> acpiU32 0x8868 0xE871 then 0
+    elif kRd32 g 4<bytes> <> 0x11D3E4F1 then 0
+    else 1
+
+let acpiGuidIs10 (g: KPtr) =
+    if kRd32 g 0<bytes> <> acpiU32 0xEB9D 0x2D30 then 0
+    elif kRd32 g 4<bytes> <> 0x11D32D88 then 0
+    else 1
+
+// 1 if p is a valid RSDP (signature and checksum)
+let acpiRsdpOk (p: PAddr) =
+    if p = acpiNone then 0 else acpiIsRsdp (kvaOfPaddr p)
+
+// RSDP from a system table's configuration table (prefers ACPI 2.0)
+let acpiRsdpFromSystemTable (st: KPtr) : PAddr =
+    let n = kRd64 st 0x68<bytes>
+    let ct = kvaOfPaddr (paddrOf (kRd64 st 0x70<bytes>))
+    let mutable r20 = acpiNone
+    let mutable r10 = acpiNone
+    let mutable i = 0L
+    while i < n do
+        let e = kAddL ct (i * 24L<bytes>)
+        if acpiGuidIs20 e = 1 then r20 <- paddrOf (kRd64 e 16<bytes>)
+        if acpiGuidIs10 e = 1 then r10 <- paddrOf (kRd64 e 16<bytes>)
+        i <- i + 1L
+    if acpiRsdpOk r20 = 1 then r20
+    elif acpiRsdpOk r10 = 1 then r10
+    else acpiNone
+
+let acpiScanForSystemTable (start: PAddr) (bytes: int64<bytes>) : PAddr =
+    let k = kvaOfPaddr start
+    let mutable off = 0L<bytes>
+    let mutable found = acpiNone
+    while off < bytes && found = acpiNone do
+        let a = kAddL k off
+        if acpiIsSystemTable a = 1 then
+            found <- acpiRsdpFromSystemTable a
+        off <- off + 8L<bytes>
+    found
+
+let acpiScanForRsdp (start: PAddr) (bytes: int64<bytes>) : PAddr =
+    let k = kvaOfPaddr start
+    let mutable off = 0L<bytes>
+    let mutable found = acpiNone
+    while off < bytes && found = acpiNone do
+        let a = kAddL k off
+        if acpiIsRsdp a = 1 then found <- paddrOfKva a
+        off <- off + 16L<bytes>
+    found
+
+// Scan every UEFI memory-map region of type typ with the given scanner
+// (0 = system-table scan, 1 = RSDP scan).
+let acpiScanMap (typ: int) (mode: int) : PAddr =
+    let n = bootMemDescCount ()
+    let mutable found = acpiNone
+    let mutable di = 0
+    while di < n && found = acpiNone do
+        if bootMemDescType di = typ then
+            let phys = bootMemDescPhys di
+            let bytes = bootMemDescPages di * 4096L<bytes>
+            if mode = 0 then found <- acpiScanForSystemTable phys bytes
+            else found <- acpiScanForRsdp phys bytes
+        di <- di + 1
+    found
+
+// Boot-info page from the UEFI stub (ctx[64], version >= 1): +0x00..+0x23
+// GOP fields (old phys 0x1000 layout), +0x28 EFI SystemTable, +0x30 image
+// handle, +0x38 version. Cached by acpiInit (other CPUs' contexts lack it).
+let ctxBootInfo = 64
+let mutable bootInfoAddr = 0
+
+let bootInfoInit () =
+    let b = ctxRead64 ctxBootInfo
+    if b <> 0 && ptrRead64 (b + 0x38) >= 1 then bootInfoAddr <- b
+
+// GOP info block (same layout as the legacy phys 0x1000 copy): the boot-info
+// page if valid, else the legacy copy, else 0. gpu_drv's gopReadInfo and the
+// panic screen read through this.
+let bootGopInfo () =
+    if bootInfoAddr <> 0 && ptrRead32 (bootInfoAddr + 0x20) = 0x474F5021 then bootInfoAddr
+    elif ptrRead32 0x1020 = 0x474F5021 then 0x1000
+    else 0
+
+// RSDP: the SystemTable the stub handed over (rt_boot bootRsdp), else scan
+// EfiRuntimeServicesData for the SystemTable, ACPI reclaim/NVS memory for the
+// RSDP, and the legacy E0000-FFFFF window.
+let acpiFindRsdp () : PAddr =
+    let bi = bootRsdp ()
+    let viaBi = if acpiRsdpOk bi = 1 then bi else acpiNone
+    let viaSt = if viaBi <> acpiNone then viaBi else acpiScanMap 6 0   // else scan EfiRuntimeServicesData
+    if viaSt <> acpiNone then
+        let via = if viaBi <> acpiNone then 4 else 1   // 4 = boot-info SystemTable
+        acpiRsdpVia <- via
+        viaSt
+    else
+        let viaReclaim = acpiScanMap 9 1  // EfiACPIReclaimMemory
+        let viaNvs = if viaReclaim = acpiNone then acpiScanMap 10 1 else acpiNone
+        if viaReclaim <> acpiNone then
+            acpiRsdpVia <- 2
+            viaReclaim
+        elif viaNvs <> acpiNone then
+            acpiRsdpVia <- 2
+            viaNvs
+        else
+            let legacy = acpiScanForRsdp (paddrOf 0xE0000L) 0x20000L<bytes>
+            if legacy <> acpiNone then acpiRsdpVia <- 3
+            legacy
+
+// Remember the tables we use from one XSDT/RSDT entry
+let acpiNoteTable (t: PAddr) =
+    if t <> acpiNone then
+        let sigv = kRd32 (kvaOfPaddr t) 0<bytes>
+        if sigv = 0x43495041 then acpiMadt <- acpiRaw t      // "APIC"
+        if sigv = 0x4746434D then acpiMcfg <- acpiRaw t      // "MCFG"
+        if sigv = 0x50434146 then acpiFadt <- acpiRaw t      // "FACP"
+        if sigv = 0x54455048 then acpiHpet <- acpiRaw t      // "HPET"
+
+let acpiWalkSdt (rsdp: PAddr) =
+    let r = kvaOfPaddr rsdp
+    let rev = kRd8 r 15<bytes>
+    let xsdt = if rev >= 2 then kRd64 r 24<bytes> else 0L
+    let sdtRaw = if xsdt <> 0L then xsdt else int64 (kRd32 r 16<bytes>) &&& 0xFFFFFFFFL
+    let esz = if xsdt <> 0L then 8<bytes> else 4<bytes>
+    if sdtRaw <> 0L then
+        let sdt = kvaOfPaddr (paddrOf sdtRaw)
+        let len = kRd32 sdt 4<bytes> * 1<bytes>
+        let count = (len - 36<bytes>) / esz
+        let mutable i = 0
+        while i < count do
+            let off = 36<bytes> + i * esz
+            let t = if esz = 8<bytes> then kRd64 sdt off else int64 (kRd32 sdt off) &&& 0xFFFFFFFFL
+            acpiNoteTable (paddrOf t)
+            i <- i + 1
+
+let acpiMadtCpu (apicId: int) (flags: int) =
+    // bit 0 = enabled; online-capable-but-disabled CPUs are not started
+    if flags &&& 1 = 1 && apicId < 256 then
+        if acpiCpuCount < acpiMaxCpuIds then acpiCpuIds.[acpiCpuCount] <- apicId
+        acpiCpuCount <- acpiCpuCount + 1
+
+// Interrupt source override: bus(+2)=0 ISA, source IRQ(+3), GSI(+4), flags(+8)
+let acpiMadtIso (e: KPtr) =
+    let irq = kRd8 e 3<bytes>
+    if kRd8 e 2<bytes> = 0 && irq < 16 then
+        acpiIsoGsi.[irq] <- kRd32 e 4<bytes>
+        acpiIsoFlags.[irq] <- kRd16 e 8<bytes>
+
+let acpiMadtEntry (e: KPtr) =
+    let typ = kRd8 e 0<bytes>
+    if typ = 0 then acpiMadtCpu (kRd8 e 3<bytes>) (kRd32 e 4<bytes>)
+    if typ = 9 then acpiMadtCpu (kRd32 e 4<bytes>) (kRd32 e 8<bytes>)
+    if typ = 1 then
+        if acpiIoapicCount = 0 then
+            acpiIoapicAddr <- kRd32 e 4<bytes>
+            acpiIoapicGsiBase <- kRd32 e 8<bytes>
+        acpiIoapicCount <- acpiIoapicCount + 1
+    if typ = 2 then acpiMadtIso e
+    if typ = 5 then acpiLapicAddr <- int (kRd64 e 4<bytes>)   // int32-port: LAPIC override is 64-bit
+
+let acpiParseMadt (madt: PAddr) =
+    let m = kvaOfPaddr madt
+    acpiLapicAddr <- kRd32 m 36<bytes>
+    let finish = kRd32 m 4<bytes> * 1<bytes>
+    let mutable off = 44<bytes>
+    let mutable safety = 4096
+    while off + 2<bytes> <= finish && safety > 0 do
+        let e = kAdd m off
+        let len = kRd8 e 1<bytes> * 1<bytes>
+        acpiMadtEntry e
+        let step = if len < 2<bytes> then finish - off else len
+        off <- off + step
+        safety <- safety - 1
+
+// First MCFG allocation for PCI segment 0
+let acpiParseMcfg (mcfg: PAddr) =
+    let m = kvaOfPaddr mcfg
+    let finish = kRd32 m 4<bytes> * 1<bytes>
+    let mutable off = 44<bytes>
+    while off + 16<bytes> <= finish do
+        let e = kAdd m off
+        if pciEcamBase = 0 && kRd16 e 8<bytes> = 0 then
+            let ecam = kRd64 e 0<bytes>
+            pciEcamBase <- int ecam                  // int32-port: igc.fs reads it
+            pciEcamBusEnd <- kRd8 e 11<bytes>
+            hwSetEcam ecam pciEcamBusEnd             // hw.fs pciRd*/pciWr* use ECAM from here on
+        off <- off + 16<bytes>
+
+// FADT: PM timer port (PM_TMR_BLK, else X_PM_TMR_BLK if it is in I/O space)
+// \_S5_ in the DSDT: NameOp "_S5_" PackageOp PkgLength NumElements, then
+// SLP_TYPa, SLP_TYPb as integer constants (BytePrefix 0x0A n, ZeroOp, OneOp)
+let mutable acpiAmlLen = 1<bytes>
+let acpiAmlConst (q: KPtr) =
+    let b = kRd8 q 0<bytes>
+    if b = 0x0A then
+        acpiAmlLen <- 2<bytes>
+        kRd8 q 1<bytes>
+    elif b = 0x0B then
+        acpiAmlLen <- 3<bytes>
+        kRd16 q 1<bytes>
+    else
+        acpiAmlLen <- 1<bytes>
+        if b = 0xFF then 0 else b
+
+let acpiS5At (p: KPtr) =
+    // p -> "_S5_"; p+4 = PackageOp
+    if kRd8 p 4<bytes> = 0x12 then
+        let extra = (kRd8 p 5<bytes> >>> 6) * 1<bytes>
+        let q = kAdd p (6<bytes> + extra + 1<bytes>)      // skip PkgLength and NumElements
+        acpiSlpTypA <- acpiAmlConst q
+        acpiSlpTypB <- acpiAmlConst (kAdd q acpiAmlLen)
+
+let acpiFindS5 (dsdtP: PAddr) =
+    let dsdt = kvaOfPaddr dsdtP
+    if dsdtP <> acpiNone && kRd32 dsdt 0<bytes> = 0x54445344 then   // "DSDT"
+        let finish = kRd32 dsdt 4<bytes> * 1<bytes> - 8<bytes>
+        let mutable off = 36<bytes>
+        while off < finish && acpiSlpTypA < 0 do
+            let p = kAdd dsdt off
+            if kRd32 p 0<bytes> = 0x5F35535F then acpiS5At p    // "_S5_"
+            off <- off + 1<bytes>
+
+let acpiParseFadtPower (f: KPtr) (len: int) =
+    let xd = if len >= 148 then kRd64 f 140<bytes> else 0L
+    let d32 = int64 (kRd32 f 40<bytes>) &&& 0xFFFFFFFFL
+    let d = if xd <> 0L then xd else d32
+    acpiDsdt <- int d                       // int32-port: acpi_scan.fs reads it
+    acpiSmiCmd <- kRd32 f 48<bytes>
+    acpiEnableVal <- kRd8 f 52<bytes>
+    acpiPm1aCnt <- kRd32 f 64<bytes>
+    acpiPm1bCnt <- kRd32 f 68<bytes>
+    if len >= 184 && acpiPm1aCnt = 0 && kRd8 f 172<bytes> = 1 then acpiPm1aCnt <- int (kRd64 f 176<bytes>)
+    if len >= 196 && acpiPm1bCnt = 0 && kRd8 f 184<bytes> = 1 then acpiPm1bCnt <- int (kRd64 f 188<bytes>)
+    if len >= 111 && kRd8 f 8<bytes> >= 2 then acpiBootArch <- kRd16 f 109<bytes>
+    if len >= 129 then
+        acpiResetSup <- (kRd32 f 112<bytes> >>> 10) &&& 1
+        acpiResetSpace <- kRd8 f 116<bytes>
+        acpiResetAddr <- int (kRd64 f 120<bytes>)  // int32-port: GAS address is 64-bit
+        acpiResetVal <- kRd8 f 128<bytes>
+    acpiFindS5 (paddrOf d)
+
+let acpiParseFadt (fadt: PAddr) =
+    let f = kvaOfPaddr fadt
+    let len = kRd32 f 4<bytes>
+    let blk = if len >= 80 then kRd32 f 76<bytes> else 0
+    let xspace = if len >= 220 then kRd8 f 208<bytes> else 0
+    let xaddr = if len >= 220 then kRd64 f 212<bytes> else 0L
+    if blk <> 0 then acpiPmTmrPort <- blk
+    elif xspace = 1 && xaddr > 0L && xaddr < 0x10000L then acpiPmTmrPort <- int xaddr
+    if len >= 116 then acpiPmTmr32 <- (kRd32 f 112<bytes> >>> 8) &&& 1
+    acpiParseFadtPower f len
+
+
+let acpiReport () =
+    putS "[ACPI] rsdp="
+    putx acpiRsdp
+    putS " via="
+    putd acpiRsdpVia
+    putS " bootinfo="
+    putx32 bootInfoAddr
+    putS " madt="
+    putx32 acpiMadt
+    putS " mcfg="
+    putx32 acpiMcfg
+    nl ()
+    putS "[ACPI] cpus="
+    putd acpiCpuCount
+    putS " lapic="
+    putx32 acpiLapicAddr
+    putS " ioapic="
+    putx32 acpiIoapicAddr
+    putS " ecam="
+    putx pciEcamBase
+    putS " buses=0-"
+    putd pciEcamBusEnd
+    putS " pmtmr="
+    putx16 acpiPmTmrPort
+    nl ()
+    putS "[ACPI] irq1->gsi "
+    putd acpiIsoGsi.[1]
+    putS " gsibase="
+    putd acpiIoapicGsiBase
+    putS " hpet="
+    putx32 acpiHpet
+    putS " reset="
+    putd acpiResetSup
+    putS "/"
+    putd acpiResetSpace
+    putS "/"
+    putx16 acpiResetAddr
+    putS "/"
+    putx16 acpiResetVal
+    putS " pm1a="
+    putx16 acpiPm1aCnt
+    putS " pm1b="
+    putx16 acpiPm1bCnt
+    putS " s5="
+    putd acpiSlpTypA
+    putS ","
+    putd acpiSlpTypB
+    putS " bootarch="
+    putd acpiBootArch
+    nl ()
+
+let acpiInit () =
+    bootInfoInit ()
+    let rsdp = acpiFindRsdp ()
+    acpiRsdp <- acpiRaw rsdp
+    if rsdp <> acpiNone then
+        acpiWalkSdt rsdp
+        if acpiMadt <> 0 then acpiParseMadt (acpiAt acpiMadt)
+        if acpiMcfg <> 0 then acpiParseMcfg (acpiAt acpiMcfg)
+        if acpiFadt <> 0 then acpiParseFadt (acpiAt acpiFadt)
+    acpiReport ()
+
+// ============================================================================
+// PCI configuration space access
+// ============================================================================
+
+// Config space by (bus, dev, fn, offset): compat wrappers over hw.fs (pciRd*/pciWr* on a Bdf; ECAM
+// from MCFG via hwSetEcam, else port I/O 0xCF8/0xCFC for the first 256 bytes). New code uses the
+// Bdf API directly; these go once the last (bus, dev, fn) caller is ported (RB8 pci.fs port, S1).
+// Each is a second API: tagged for the hook ratchet (scripts/check_hw_abstraction.sh), count only down.
+// Beyond 256 bytes without ECAM a read gives -1 (all ones), as hw.fs pciRd32.
+let pciCfgOff (offset: int) : int<regoff> = offset * 1<regoff>
+// RC-HOOK: compat (bus,dev,fn) API, deleted when its callers use Bdf (RB8 + driver owners)
+let pciRead32 (bus: int) (dev: int) (func: int) (offset: int) = pciRd32 (bdfOf bus dev func) (pciCfgOff offset)
+// RC-HOOK: compat (bus,dev,fn) API, deleted when its callers use Bdf (RB8 + driver owners)
+let pciWrite32 (bus: int) (dev: int) (func: int) (offset: int) (value: int) = pciWr32 (bdfOf bus dev func) (pciCfgOff offset) value
+// RC-HOOK: compat (bus,dev,fn) API, deleted when its callers use Bdf (RB8 + driver owners)
+let pciRead8 (bus: int) (dev: int) (func: int) (offset: int) = pciRd8 (bdfOf bus dev func) (pciCfgOff offset)
+// RC-HOOK: compat (bus,dev,fn) API, deleted when its callers use Bdf (RB8 + driver owners)
+let pciRead16 (bus: int) (dev: int) (func: int) (offset: int) = pciRd16 (bdfOf bus dev func) (pciCfgOff offset)
+// RC-HOOK: compat (bus,dev,fn) API, deleted when its callers use Bdf (RB8 + driver owners)
+let pciWrite16 (bus: int) (dev: int) (func: int) (offset: int) (value: int) = pciWr16 (bdfOf bus dev func) (pciCfgOff offset) value
+// RC-HOOK: compat (bus,dev,fn) API, deleted when its callers use Bdf (RB8 + driver owners)
+let pciEnableBusMaster (bus: int) (dev: int) (func: int) = pciEnable (bdfOf bus dev func) false false true
+// RC-HOOK: compat (bus,dev,fn) API, deleted when its callers use Bdf (RB8 + driver owners)
+let pciEnableMemoryBusMaster (bus: int) (dev: int) (func: int) = pciEnable (bdfOf bus dev func) true false true
+/// Config-space offset of capability capId, or 0 if not found.
+// RC-HOOK: compat (bus,dev,fn) API, deleted when its callers use Bdf (RB8 + driver owners)
+let pciFindCap (bus: int) (dev: int) (func: int) (capId: int) = int (pciCapFind (bdfOf bus dev func) capId)
+
+// ============================================================================
+// MSI-X support
+// ============================================================================
+
+let mutable msixLastTableBase = 0
+let mutable msixLastTableSize = 0
+
+// Enable MSI-X on a PCI device. Sets msixLastTableBase/Size.
+// Leaves function mask SET — call msixUnmask after configuring entries.
+let msixEnable (bus: int) (dev: int) (func: int) (capOff: int) =
+    let msgCtrl = pciRead16 bus dev func (capOff + 2)
+    msixLastTableSize <- (msgCtrl &&& 0x7FF) + 1
+    let tableOffBir = pciRead32 bus dev func (capOff + 4)
+    let bir = tableOffBir &&& 7
+    let tableOff = tableOffBir &&& ~~~7
+    let barOff = 0x10 + bir * 4
+    let barVal = pciRead32 bus dev func barOff &&& ~~~0xF
+    msixLastTableBase <- barVal + tableOff
+    // Enable MSI-X (bit 15) + function mask (bit 14)
+    pciWrite16 bus dev func (capOff + 2) (msgCtrl ||| 0xC000)
+
+// MSI-X table entry layout (16 bytes)
+[<Struct>]
+type MsixEntry = {
+    mutable msgAddrLo: int
+    mutable msgAddrHi: int
+    mutable msgData: int
+    mutable vectorCtrl: int
+}
+
+// Configure one MSI-X table entry: target LAPIC, given vector, unmasked
+let msixSetEntry (tableBase: int) (index: int) (vector: int) =
+    let mutable e = structAt<MsixEntry> (tableBase + index * 16)
+    e.msgAddrLo <- 0xFEE <<< 20  // 0xFEE00000
+    e.msgAddrHi <- 0
+    e.msgData <- vector
+    e.vectorCtrl <- 0  // unmasked
+
+// Clear function mask to start delivering interrupts
+let msixUnmask (bus: int) (dev: int) (func: int) (capOff: int) =
+    let msgCtrl = pciRead16 bus dev func (capOff + 2)
+    pciWrite16 bus dev func (capOff + 2) ((msgCtrl ||| 0x8000) &&& ~~~0x4000)
+
+// Print one PCI function
+let pciPrintDev (bus: int) (dev: int) (func: int) (id: int) =
+    putS "  "
+    putx16 (id &&& 0xFFFF); putc 58; putx16 ((id >>> 16) &&& 0xFFFF)  // vid:did
+    let classCode = pciRead32 bus dev func 0x08
+    putS " cl="
+    putx8 ((classCode >>> 24) &&& 0xFF); putc 46; putx8 ((classCode >>> 16) &&& 0xFF)
+    putS " dev="
+    putd bus; putc 58; putd dev; putc 46; putd func
+    let bar0 = pciRead32 bus dev func 0x10 &&& ~~~3
+    if bar0 <> 0 then
+        putS " bar0="
+        putx32 bar0
+    nl ()
+
+// 1 if function 0 of bus:dev is multi-function
+let pciIsMultiFunc (bus: int) (dev: int) =
+    ((pciRead32 bus dev 0 0x0C) >>> 23) &&& 1
+
+// Print all functions of one device slot
+let pciScanSlot (bus: int) (dev: int) =
+    let id0 = pciRead32 bus dev 0 0x00
+    if (id0 &&& 0xFFFF) <> 0xFFFF then
+        pciPrintDev bus dev 0 id0
+        let nfunc = if pciIsMultiFunc bus dev = 1 then 8 else 1
+        let mutable func = 1
+        while func < nfunc do
+            let id = pciRead32 bus dev func 0x00
+            if (id &&& 0xFFFF) <> 0xFFFF then pciPrintDev bus dev func id
+            func <- func + 1
+
+let pciScanBus (bus: int) =
+    let mutable dev = 0
+    while dev < 32 do
+        pciScanSlot bus dev
+        dev <- dev + 1
+
+// Bus 0 always; with ECAM every bus the MCFG covers (devices behind PCIe
+// root ports / bridges sit on buses > 0 on real machines).
+let pciScan () =
+    let lastBus = if pciEcamBase <> 0 then pciEcamBusEnd else 0
+    let mutable bus = 0
+    while bus <= lastBus do
+        pciScanBus bus
+        bus <- bus + 1
+
+// ============================================================================
+// QEMU fw_cfg (debug knobs): `-fw_cfg name=opt/fsc/debug,string=<mode>`.
+// Absent on real hardware (signature check fails) -> mode 0.
+// ============================================================================
+let fwcfgSel (key: int) = ioWr16 (ioPortOf 0x510) 0<regoff> key
+let fwcfgByte () = ioRd8 (ioPortOf 0x511) 0<regoff> &&& 0xFF
+
+let fwcfgBE (n: int) =
+    let mutable v = 0
+    let mutable i = 0
+    while i < n do
+        v <- (v <<< 8) ||| fwcfgByte ()
+        i <- i + 1
+    v
+
+let fwcfgPresent () =
+    fwcfgSel 0
+    let sigv = fwcfgBE 4
+    if sigv = 0x51454D55 then 1 else 0   // "QEMU"
+
+// Reads one 56-byte directory name and compares it with str
+let fwcfgNameIs (str: string) =
+    let len = int (strByteLen str)
+    let mutable same = 1
+    let mutable i = 0
+    while i < 56 do
+        let c = fwcfgByte ()
+        let want = if i < len then strByteAt str i else 0
+        if c <> want then same <- 0
+        i <- i + 1
+    same
+
+// Selector key of the named file, or 0
+let fwcfgFind (name: string) =
+    if fwcfgPresent () = 0 then 0
+    else
+        fwcfgSel 0x19
+        let count = fwcfgBE 4
+        let mutable found = 0
+        let mutable i = 0
+        while i < count && i < 4096 do
+            let _ = fwcfgBE 4      // size
+            let sel = fwcfgBE 2
+            let _ = fwcfgBE 2
+            if fwcfgNameIs name = 1 && found = 0 then found <- sel
+            i <- i + 1
+        found
+
+// First byte of opt/fsc/debug (e.g. 'p' = page fault test), 0 if none
+let fwcfgDebugMode () =
+    let key = fwcfgFind "opt/fsc/debug"
+    if key = 0 then 0
+    else
+        fwcfgSel key
+        fwcfgByte ()
+
+// ============================================================================
+// Reboot / power off (ACPI FADT reset register, \_S5 via PM1 control)
+// ============================================================================
+
+// ~n microseconds (port 0x80 reads take about 1 us on PC chipsets)
+let pwrSpin (n: int) =
+    let mutable i = 0
+    while i < n do
+        let _ = ioRd8 (ioPortOf 0x80) 0<regoff>
+        i <- i + 1
+
+let pwrZeroIdtr : int[] = Array.zeroCreate 2
+
+// FADT RESET_REG (I/O, memory or PCI config 0:dev.fn), else 0
+let acpiResetViaReg () =
+    if acpiResetSup = 1 then
+        if acpiResetSpace = 1 then ioWr8 (ioPortOf acpiResetAddr) 0<regoff> acpiResetVal
+        if acpiResetSpace = 0 && acpiResetAddr <> 0 then mmioWr8 (mmioOf (int64 acpiResetAddr)) 0 acpiResetVal
+        if acpiResetSpace = 2 then
+            let dev = (acpiResetAddr >>> 32) &&& 0x1F
+            let fn = (acpiResetAddr >>> 16) &&& 7
+            let off = acpiResetAddr &&& 0xFF
+            let sh = (off &&& 3) * 8
+            let old = pciRead32 0 dev fn (off &&& 0xFC)
+            pciWrite32 0 dev fn (off &&& 0xFC) ((old &&& ~~~(0xFF <<< sh)) ||| (acpiResetVal <<< sh))
+        pwrSpin 500000
+
+// Keyboard-controller pulse of the reset line
+let kbcReset () =
+    let mutable g = 0
+    while (ioRd8 (ioPortOf 0x64) 0<regoff> &&& 2) <> 0 && g < 100000 do
+        g <- g + 1
+    ioWr8 (ioPortOf 0x64) 0<regoff> 0xFE
+    pwrSpin 500000
+
+// Reset: FADT register -> 8042 -> PCI reset port 0xCF9 -> triple fault
+let acpiReboot () =
+    cpuCli ()
+    putS "[PWR] reboot\n"
+    acpiResetViaReg ()
+    kbcReset ()
+    ioWr8 (ioPortOf 0xCF9) 0<regoff> 0x02
+    pwrSpin 10
+    ioWr8 (ioPortOf 0xCF9) 0<regoff> 0x06
+    pwrSpin 500000
+    cpuLidt (objAddr pwrZeroIdtr + 16)   // empty IDT: the next fault triple-faults
+    cpuUd2 ()
+
+// SCI_EN: hand power management to the OS (needed before SLP_EN on some boards)
+let acpiEnterAcpiMode () =
+    if acpiPm1aCnt <> 0 && acpiSmiCmd <> 0 && acpiEnableVal <> 0 then
+        if (ioRd16 (ioPortOf acpiPm1aCnt) 0<regoff> &&& 1) = 0 then
+            ioWr8 (ioPortOf acpiSmiCmd) 0<regoff> acpiEnableVal
+            let mutable g = 0
+            while (ioRd16 (ioPortOf acpiPm1aCnt) 0<regoff> &&& 1) = 0 && g < 3000 do
+                pwrSpin 1000
+                g <- g + 1
+
+let acpiSleepWrite (port: int) (typ: int) =
+    if port <> 0 then
+        let v = ioRd16 (ioPortOf port) 0<regoff> &&& ~~~0x3C00
+        ioWr16 (ioPortOf port) 0<regoff> (v ||| ((typ &&& 7) <<< 10) ||| 0x2000)
+
+// S5 soft-off. Returns only on failure.
+let acpiPoweroff () =
+    putS "[PWR] poweroff s5="
+    putd acpiSlpTypA
+    nl ()
+    if acpiSlpTypA >= 0 && acpiPm1aCnt <> 0 then
+        acpiEnterAcpiMode ()
+        cpuCli ()
+        acpiSleepWrite acpiPm1aCnt acpiSlpTypA
+        acpiSleepWrite acpiPm1bCnt acpiSlpTypB
+        pwrSpin 1000000
+    putS "[PWR] poweroff failed (no \\_S5 / PM1 control)\n"

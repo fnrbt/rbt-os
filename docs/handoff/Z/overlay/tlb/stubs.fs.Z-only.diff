@@ -1,0 +1,36 @@
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackZ/tmp/rb33b/os/stubs.fs	2026-12-16 11:44:01.011107819 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackZ/tlbfull/os/stubs.fs	2026-12-16 10:08:11.224527455 -0800
+@@ -138,6 +138,33 @@
+     Raw.wr32 (int64 c + 27L) value
+     idtSetEntry vector c
+ 
++// isrTlbFlushStub (track Z, the page layer's TLB shootdown): flush this CPU's whole TLB,
++// global entries included, then count the ack and EOI. Branch-free: clearing CR4.PGE and
++// restoring it flushes everything when PGE was set (a no-op write when it was clear), and the
++// CR3 reload flushes the non-global entries in either case. Uses RAX and RCX (saved).
++//   push rax; push rcx; mov rax, cr4; mov rcx, rax; btr rcx, 7; mov cr4, rcx; mov cr4, rax;
++//   mov rax, cr3; mov cr3, rax; mov rax, counter; lock inc qword [rax];
++//   mov rax, eoi; mov dword [rax], 0; pop rcx; pop rax; iretq
++let stubTlbFlushTemplate : byte[] =
++    [| 0x50uy; 0x51uy
++       0x0Fuy; 0x20uy; 0xE0uy                                        // mov rax, cr4
++       0x48uy; 0x89uy; 0xC1uy                                        // mov rcx, rax
++       0x48uy; 0x0Fuy; 0xBAuy; 0xF1uy; 0x07uy                        // btr rcx, 7 (PGE)
++       0x0Fuy; 0x22uy; 0xE1uy                                        // mov cr4, rcx
++       0x0Fuy; 0x22uy; 0xE0uy                                        // mov cr4, rax
++       0x0Fuy; 0x20uy; 0xD8uy                                        // mov rax, cr3
++       0x0Fuy; 0x22uy; 0xD8uy                                        // mov cr3, rax
++       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy      // +27 counter
++       0xF0uy; 0x48uy; 0xFFuy; 0x00uy
++       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy      // +41 eoi
++       0xC7uy; 0x00uy; 0uy; 0uy; 0uy; 0uy
++       0x59uy; 0x58uy; 0x48uy; 0xCFuy |]
++
++/// ISR for vector: full local TLB flush (PGE toggle + CR3 reload), counter += 1 (atomic), EOI.
++let isrTlbFlushStub (vector: int<vector>) (counter: KPtr) : unit =
++    let c = stubInstall "isrTlbFlush" stubTlbFlushTemplate [ (27<bytes>, int64 counter); (41<bytes>, stubEoi) ]
++    idtSetEntry vector c
++
+ // ---- shared: AP entry ----
+ // cpuEnterCode: RDI = perCpuBlock {+0 ctx; +8 save area SP, +16 FP, +24 RBX} prepared by
+ // rt.startCpu. Enters that heap (R14 = heap base, R12 = its allocation pointer) and stack, and

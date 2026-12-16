@@ -1,0 +1,54 @@
+--- a/fakewifi/Mt7922/Core/Firmware.fs
++++ b/fakewifi/Mt7922/Core/Firmware.fs
+@@ -73,6 +73,7 @@
+     /// Generic response: legacy/CE commands answer with EVENT_GENERIC (or EXT for
+     /// extended ones); unified commands with UNI_EVENT_RESULT {cid, status}.
+     let mutable suppressedAcks = 0
++    let mutable legacyUnknown = 0
+     let reply (c: McuCmd) (payload: byte[]) =
+         if c.Uni then
+             if c.Option &&& 1 <> 0 then emit (Mcu.uniResult c 0)
+@@ -239,6 +240,15 @@
+                     onRadioChange ()
+                     setN9Ready true
+                     log 0 "WM firmware running (N9 ready)")
++        | _ when state = Running ->
++            // Not a RAM-firmware command either; the WM answers with a generic event and
++            // does nothing.  Known source: mt7921_mcu_set_ipv6_ns_filter sends its UNI OFFLOAD
++            // (ND, suspend mode) as bare MCU_UNI_CMD_OFFLOAD, i.e. legacy cid 0x06 -- the IPv6
++            // NS offload is therefore NOT enabled for suspend on this chip.
++            let why = if c.Cid = 0x06 then " (mt7921 ipv6_ns_filter: UNI OFFLOAD sent without the UNI flag; ND offload not enabled)" else ""
++            log 1 ($"legacy {Mcu.name c} is not a RAM-firmware command{why}: generic event, no effect")
++            legacyUnknown <- legacyUnknown + 1
++            reply c [||]
+         | _ -> protoErr ($"ROM: unsupported command {Mcu.name c}")
+ 
+     member val OnUni : McuCmd -> bool = (fun _ -> false) with get, set
+@@ -387,4 +397,4 @@
+ 
+     member _.Summary() =
+         let parts = [ for kv in seen -> $"{kv.Key}x{kv.Value}" ]
+-        $"fw={state.ToString()} patch={patchBytes}B ram={ramRegions}regions/{ramBytes}B cmds={cmdCount} unknown={unknownCmds} protoErr={protocolErrors} [{String.Join(' ', parts)}]"
++        $"fw={state.ToString()} patch={patchBytes}B ram={ramRegions}regions/{ramBytes}B cmds={cmdCount} unknown={unknownCmds} legacy_unknown={legacyUnknown} protoErr={protocolErrors} [{String.Join(' ', parts)}]"
+--- a/fakewifi/Mt7922/harness/mt7922_verdict.py
++++ b/fakewifi/Mt7922/harness/mt7922_verdict.py
+@@ -167,7 +167,7 @@
+     lints = re.findall(r"hw-lint: .*", model)
+     if lints:
+         notes.append(f"{len(lints)} hw-lint lines, first: {lints[0]}")
+-    unk = re.findall(r"(unhandled \S+ \S+|unmodelled register 0x[0-9a-f]+|unknown tag \d+)", model)
++    unk = re.findall(r"(unhandled \S+ \S+|unmodelled register 0x[0-9a-f]+|unknown tag \d+|legacy \S+ is not a RAM-firmware command)", model)
+     if unk:
+         notes.append("model unknowns: " + ", ".join(sorted(set(unk))[:20]))
+ 
+--- a/fakewifi/Mt7922/harness/run_mt7922.sh
++++ b/fakewifi/Mt7922/harness/run_mt7922.sh
+@@ -94,6 +94,8 @@
+ echo "[probe] dmesg-begin"
+ dmesg -r
+ echo "[probe] dmesg-end"
++# let the console tty drain first: the kernel's "sysrq: Resetting" line otherwise lands inside the marker
++sleep 1
+ echo b >/proc/sysrq-trigger
+ sleep 30
+ EOF

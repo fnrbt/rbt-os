@@ -1,0 +1,7 @@
+RESUME (user said "continue"): the wind-down is over. Work resumes on this host with the same rules as before (common_brief.txt, wave_protocol.txt).
+
+- Your handoff is your plan. Pick up your next steps in order from docs/handoff/<TRACK>.md on master (the same as scratchpad/handoff/<TRACK>.md). Your unsubmitted code is in docs/handoff/<TRACK>/overlay/. Copy it back into your scratch dir and work there.
+- Don't edit docs/handoff/ in the repo; it's the wind-down record. Integration goes through waves as before. R is restarting the daemon (wave 8, landing order in docs/handoff/README.md: L first) with per-wave commits.
+- Paths changed since you last built: the compiler is in compiler/ (output still at bin/Debug/net10.0/fsc), gpu/ is in-repo, reference captures are .zst (fakegpu/harness/reference/unpack.sh).
+- Builds are shared: 5 slots plus a priority lane reserved for wave and verify work. Expect queueing at first; don't kill other tracks' builds (no broad pkill).
+- Send main a one-line "RESUMED <TRACK>: <first step>", then work. Report milestones briefly, as before.

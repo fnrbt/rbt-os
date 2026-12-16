@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Strict verdict for the fakewifi AX211 Linux run.
+
+Judges (1) the guest's [wifi] test markers, (2) the guest kernel log: any
+WARNING/BUG/oops, and any iwlwifi/iwlmvm/cfg80211/mac80211/wpa line logged
+at KERN_WARNING or worse (or known firmware-error/restart text at any level),
+except the lines real AX211 hardware also prints (allow list below), and
+(3) the model's own log (unmodelled commands, DMA faults, FAIL summary).
+"""
+import json, re, sys, argparse, pathlib
+
+# Lines a real AX211 + linux-firmware prints at warning level or that look
+# alarming but are normal on real hardware (from real-hardware dmesg).
+ALLOW = [
+    r"WFPM_UMAC_PD_NOTIFICATION: 0x20$",
+    r"WFPM_LMAC2_PD_NOTIFICATION: 0x1f$",
+    r"WFPM_AUTH_KEY_0: 0x90$",
+    r"CNVI_SCU_SEQ_DATA_DW9: 0x0$",
+    r"api flags index \d+ larger than supported by driver",
+    r"TLV_FW_FSEQ_VERSION: FSEQ Version",
+    r"RFIm is deactivated, reason = \d+",
+    r"cfg80211: failed to load regulatory.db",
+    r"Direct firmware load for regulatory.db failed",
+    r"Direct firmware load for iwl-debug-yoyo.bin failed",
+    r"iwlwifi .*: WRT: Invalid buffer destination",
+    # rfkill test: Linux reports every kill-line edge at warning level
+    r"RF_KILL bit toggled to (disable|enable) radio\.",
+    r"reporting RF_KILL \(radio (disabled|enabled)\)",
+    # MODPARAMS=swcrypto=1: iwlmvm (ops.c) refuses it at load and keeps HW crypto
+    r"iwlmvm doesn't allow to disable HW crypto, check swcrypto module parameter",
+    # APPEND=pci=nomsi: iwlwifi logs the refused MSI and falls back to INTx
+    r"iwlwifi .*: pci_enable_msi failed - -22",
+]
+BAD_ANY = [r"Microcode SW error", r"FW error", r"firmware crashed", r"Start IWL Error Log Dump",
+           r"Hardware error detected", r"HW error", r"restart", r"Failed to", r"timeout", r"Timeout",
+           r"Error sending", r"Unhandled", r"WARNING:", r"BUG:", r"Call Trace", r"Oops",
+           r"general protection", r"Invalid rxb", r"frame on invalid queue", r"Not valid error log pointer",
+           r"Loaded ucode is not valid", r"SecBoot CPU", r"Couldn't prepare the card", r"HW not ready"]
+SUBSYS = re.compile(r"iwlwifi|iwlmvm|cfg80211|mac80211|wlan|wlp|wlo|phy\d|ieee80211")
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("workdir")
+    ap.add_argument("--tests", default="probe up scan")
+    ap.add_argument("--json")
+    a = ap.parse_args()
+    w = pathlib.Path(a.workdir)
+    serial = (w / "serial.log").read_text(errors="replace") if (w / "serial.log").exists() else ""
+    model = (w / "model.log").read_text(errors="replace") if (w / "model.log").exists() else ""
+    fails, notes = [], []
+    marks = {}
+    for m in re.finditer(r"^\[wifi\] (\S+) (PASS|FAIL)(.*)$", serial, re.M):
+        marks[m.group(1)] = (m.group(2), m.group(3).strip())
+    # connect tests (open/wpa2/wpa3) report sub-steps as <test>-<step>
+    steps = {"open": ["assoc", "dhcp", "ping", "tcp-rx", "tcp-tx"]}
+    for k in ("wpa2", "wpa3"): steps[k] = steps["open"]
+    steps["h2e"] = steps["open"] + ["pwe"]
+    for t in a.tests.split():
+        names = [t] if t not in steps or t in marks else [f"{t}-{s}" for s in steps[t]]
+        for n in names:
+            st = marks.get(n)
+            if st is None: fails.append(f"test {n}: no result")
+            elif st[0] != "PASS": fails.append(f"test {n}: FAIL {st[1]}")
+            else: notes.append(f"test {n}: PASS {st[1]}")
+    dm = re.search(r"\[probe\] dmesg-begin\n(.*?)\[probe\] dmesg-end", serial, re.S)
+    if not dm: fails.append("no guest dmesg (guest did not finish)")
+    lines = dm.group(1).splitlines() if dm else []
+    bad = []
+    for ln in lines:
+        m = re.match(r"<(\d+)>(.*)", ln.strip())
+        lvl, txt = (int(m.group(1)) & 7, m.group(2)) if m else (6, ln)
+        txt = re.sub(r"^\[\s*\d+\.\d+\]\s*", "", txt)
+        if any(re.search(p, txt) for p in ALLOW): continue
+        generic = re.search(r"WARNING:|BUG:|Call Trace|Oops|general protection", txt)
+        ours = SUBSYS.search(txt)
+        if generic or (ours and (lvl <= 4 or any(re.search(p, txt) for p in BAD_ANY))):
+            bad.append(f"<{lvl}>{txt}")
+    for b in bad[:40]: fails.append("dmesg: " + b)
+    if len(bad) > 40: fails.append(f"dmesg: ... {len(bad) - 40} more")
+    for ln in model.splitlines():
+        if re.search(r"FAIL |unmodelled|failed|DMA (read|write)", ln):
+            fails.append("model: " + ln.strip()[:300])
+    info = [l for l in lines if "iwlwifi" in l][:30]
+    verdict = "PASS" if not fails else "FAIL"
+    print(f"VERDICT: {verdict}")
+    for n in notes: print("  ok   " + n)
+    for f in fails[:80]: print("  FAIL " + f)
+    print("iwlwifi log:")
+    for l in info: print("   " + l)
+    if a.json:
+        pathlib.Path(a.json).write_text(json.dumps({"verdict": verdict, "fails": fails, "notes": notes}, indent=1))
+    return 0 if verdict == "PASS" else 1
+
+sys.exit(main())

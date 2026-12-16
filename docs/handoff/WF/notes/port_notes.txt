@@ -1,0 +1,12 @@
+[RB8 IRQ API for the port, layer v1: docs/handoff/RC/layer/v1/hw.fsi, rt.fsi]
+- let w = irqWaitAlloc ()                      (rt.fs; vectorAlloc + counter + RB3 isrWakeStub)
+- msiProgram bdf (irqWaitVector w) cpu         (hw.fs; MSI, not yet implemented -> check RC/RB8 set)
+- sync on WaitIrq w                            (ipc.fs, M7b); no flag pokes
+- irqWaitCount w (count > last seen); irqWaitMask w reg off value (INTx only)
+- drop iwlWriteStub, idtSetEntry, the PCI MSI cap pokes, iwlVector/mtVector (0x78/0x79 reserved until then)
+
+RB8.vec/1216-094556-658905 (--after RC.22): dev.fs vectorAlloc () : int<vector>;
+  msiProgram (b: Bdf) (vector: int<vector>) (apicId: int) : bool  -- takes LAPIC id (like msixSetVector), NOT cpu index as hw.fsi shows.
+  irqWaitAlloc comes in a later RB8 set (after RB3 stubs); id to follow. Port set chains --after RB8.vec + that set.
+  RB8: WF port set itself deletes the two lyrVectorReserved lines (0x78, 0x79, owner WF) in os/dev.fs in the same change that drops iwlVector/mtVector (as a --patch on dev.fs).
+  RC: port set --desc MUST include "REMOVES RB8: lyrVectorReserved 0x78/0x79 (WF's own reservations)" or w submit refuses; chain --after RB8.vec.

@@ -1,0 +1,26 @@
+--- a/os/rbt_prelude.fs
++++ b/os/rbt_prelude.fs
+@@ -319,6 +319,13 @@
+ // (`#if RBT`) until fsc gains the same names.
+ // ============================================================================
+ 
++// Raw overlays (rbt front end, RawOverlay.fs; fsc twin pending with K: when it lands in
++// compiler/Main.fs userPrelude, drop this line's rbt-only marker).
++/// Size in bytes of the [<RawOverlay>] record 'T (end of its last field or bitfield container,
++/// no tail padding): a compile-time constant; a non-overlay 'T is a compile error.
++[<CompilerIntrinsic("overlay_size_of")>] // rbt-only
++let overlaySizeOf<'T> () : int = 0
++
+ // UTF-8 strings (rbt FSharpNativeRuntime stringPack; track RB5).
+ /// UTF-8 byte count of s (a raw int64, not a tagged small int).
+ [<CompilerIntrinsic("fsharp_string_utf8_length")>] // rbt-only
+--- a/scripts/test_rbt_prelude.sh
++++ b/scripts/test_rbt_prelude.sh
+@@ -68,6 +68,7 @@
+ [<Struct>]
+ type ProbeOverlay = { mutable A: int; [<Bits 4>] mutable B: int }
+ let overlay : int64 -> ProbeOverlay = structAt<ProbeOverlay>
++let overlaySize : unit -> int = overlaySizeOf<ProbeOverlay>
+ let u8len : string -> int64 = strUtf8Length
+ let u8enc : string -> int64 -> int64 -> int64 = strUtf8Encode
+ let u8dec : int64 -> int64 -> string = strFromUtf8

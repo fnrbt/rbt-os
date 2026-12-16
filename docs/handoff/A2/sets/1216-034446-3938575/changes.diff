@@ -1,0 +1,1410 @@
+--- a/fakegpu/multi/audio/guest.sh
++++ b/fakegpu/multi/audio/guest.sh
+@@ -88,7 +88,13 @@
+ 
+ play_check() {   # $1 = pcm device number
+     d=$1; st=$C/pcm${d}p/sub0/status
+-    ( aplay -D hw:0,$d -f S16_LE -r 48000 -c 2 -d 3 -t raw /dev/zero >/tmp/aplay.$d 2>&1; echo "rc=$?" >>/tmp/aplay.$d ) &
++    # with a monitor the pcmpat pattern (the codec checks every frame), else silence
++    if [ -x /bin/pcmpat ] && grep -qs 'monitor_present[[:space:]]*1' $C/eld#2.*; then
++        info "hdmi-pattern dev $d frames 144000"
++        ( pcmpat gen 144000 | aplay -D hw:0,$d -f S16_LE -r 48000 -c 2 -t raw >/tmp/aplay.$d 2>&1; echo "rc=$?" >>/tmp/aplay.$d ) &
++    else
++        ( aplay -D hw:0,$d -f S16_LE -r 48000 -c 2 -d 3 -t raw /dev/zero >/tmp/aplay.$d 2>&1; echo "rc=$?" >>/tmp/aplay.$d ) &
++    fi
+     apid=$!
+     sleep 1; h1=$(sed -n 's/^hw_ptr[[:space:]]*:[[:space:]]*//p' $st); s1=$(sed -n 's/^state:[[:space:]]*//p' $st)
+     sleep 1; h2=$(sed -n 's/^hw_ptr[[:space:]]*:[[:space:]]*//p' $st)
+--- a/fakegpu/multi/audio/hdmi_check.py
++++ b/fakegpu/multi/audio/hdmi_check.py
+@@ -0,0 +1,56 @@
++#!/usr/bin/env python3
++"""HDMI/DP playback verdict from the iDisp codec model (hda-intel-hdmi).
++
++usage: hdmi_check.py GUEST_LOG QEMU_STDERR
++
++The guest (Linux, or the fsc OS client) plays the pcmpat pattern to a
++connected monitor and logs how many frames it sent:
++    "MULTI-AUDIO INFO hdmi-pattern dev D frames N"   (Linux guest)
++    "[HDA] hdmi-pattern frames N"                    (fsc OS)
++At stream stop the codec logs
++    "hda-intel-hdmi: playback seq S cvt 0xNN tag T fmt F frames A pattern ok K
++     bad B tail T lead-zero Z sink X pin 0xNN port P ch C infoframe I"
++Pass: one stream with K == N, B == 0, every pattern frame went to a sink
++(X >= A: the route was live: converter DIGEN, pin out enabled and selecting
++the converter, port audio-enabled by the display engine), the drain tail is
++under 1 s, 2 channels, and the audio infoframe was being transmitted.
++"""
++import re
++import sys
++
++LINE = re.compile(r"hda-intel-hdmi: playback seq (\d+) cvt (0x[0-9a-f]+) tag (\d+) fmt (0x[0-9a-f]+) "
++                  r"frames (\d+) pattern ok (\d+) bad (\d+) tail (\d+) lead-zero (\d+) "
++                  r"sink (\d+) pin (0x[0-9a-f]+) port (-?\d+) ch (\d+) infoframe (\d+)")
++WANT = re.compile(r"(?:MULTI-AUDIO INFO hdmi-pattern dev \d+|\[HDA\] hdmi-pattern) frames (\d+)")
++
++
++def main():
++    guest = open(sys.argv[1], errors="replace").read()
++    codec = open(sys.argv[2], errors="replace").read()
++    want = [int(m.group(1)) for m in WANT.finditer(guest)]
++    streams = [m for m in LINE.finditer(codec) if int(m.group(6)) > 0]
++    bad = 0
++
++    def say(ok, msg):
++        nonlocal bad
++        print(("OK " if ok else "FAIL ") + msg)
++        if not ok:
++            bad = 1
++
++    say(len(want) >= 1, f"guest played the pattern {len(want)} time(s)")
++    say(len(streams) == len(want), f"codec saw {len(streams)} pattern stream(s), guest played {len(want)}")
++    for n, m in zip(want, streams):
++        frames, ok, nbad, tail = int(m.group(5)), int(m.group(6)), int(m.group(7)), int(m.group(8))
++        sink, pin, port, ch, ifr = int(m.group(10)), m.group(11), int(m.group(12)), int(m.group(13)), int(m.group(14))
++        tag = f"seq {m.group(1)} cvt {m.group(2)} pin {pin} port {port}"
++        say(ok == n, f"{tag}: pattern ok {ok} of {n} sent")
++        say(nbad == 0, f"{tag}: bad {nbad}")
++        say(tail < 48000, f"{tag}: drain tail {tail} frames")
++        say(sink >= frames and port >= 0, f"{tag}: to sink {sink} of {frames}")
++        say(ch == 2, f"{tag}: converter channels {ch}")
++        say(ifr == 1, f"{tag}: audio infoframe {'sent' if ifr else 'not sent'}")
++    return bad
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+--- a/fakegpu/multi/audio/host.sh
++++ b/fakegpu/multi/audio/host.sh
+@@ -27,6 +27,11 @@
+ #                pattern (checked by the codec / the guest), and toggles the
+ #                combo jack through QMP ("@@audio-jack STATE" console lines,
+ #                relayed as qom-set alc0 jack STATE).
++#     display=1  (OS mode) a display sink with audio is connected (pair with a
++#                GPU seed that lights HDMI/DP, e.g. gpu:edp1024_hdmi1920x1080):
++#                the OS display driver enables audio and sends the ELD, the
++#                OS audio driver plays the pattern to it, the iDisp codec
++#                checks every frame (os_check.py display rules)
+ #     debug=N    codec trace level (QEMU stderr; 1 = streams, 2 = + verbs)
+ # Linux: snd_hda_intel binds and binds the i915 audio component, the codec
+ # probes with the right vendor ID, codec#2 matches a real ADL codec dump,
+@@ -35,7 +40,7 @@
+ DEV_SLOT=1f.3
+ DEV_KSITE='snd_hda|hdaudio|snd-hda|sound/hda'
+ 
+-AUDIO_PLATFORM=adl-s; AUDIO_PLAY=1; AUDIO_HOTPLUG=0; AUDIO_LIGHT=0; AUDIO_DEBUG=0; AUDIO_ANALOG=
++AUDIO_PLATFORM=adl-s; AUDIO_PLAY=1; AUDIO_HOTPLUG=0; AUDIO_LIGHT=0; AUDIO_DEBUG=0; AUDIO_ANALOG=; AUDIO_DISPLAY=0
+ IFS=',' read -r -a _akv <<<"${DEV_ARG:-}"
+ for _x in "${_akv[@]}"; do
+     case $_x in
+@@ -45,6 +50,7 @@
+         light=*) AUDIO_LIGHT=${_x#*=} ;;
+         debug=*) AUDIO_DEBUG=${_x#*=} ;;
+         analog=*) AUDIO_ANALOG=${_x#*=} ;;
++        display=*) AUDIO_DISPLAY=${_x#*=} ;;
+     esac
+ done
+ [[ $AUDIO_HOTPLUG = 1 ]] && AUDIO_LIGHT=1
+@@ -165,6 +171,12 @@
+     fi
+     grep -aEq 'bound 0000:00:02.0 \(ops [a-z0-9_]*audio_component_bind_ops' "$DMESG" \
+         || { echo "dmesg: no i915 audio component binding"; bad=1; }
++    # pattern played to a monitor: every frame reached the sink, with the audio infoframe
++    if grep -aq '^MULTI-AUDIO INFO hdmi-pattern' "$DEV_GUEST_LOG"; then
++        if ! python3 -I "$DEV_HOOK_DIR/hdmi_check.py" "$DEV_GUEST_LOG" "$QEMU_STDERR" >"$DEV_DIR/hdmi-check.txt" 2>&1; then
++            grep -v '^OK ' "$DEV_DIR/hdmi-check.txt"; bad=1
++        fi
++    fi
+     if [[ $AUDIO_ANALOG = alc256 ]]; then
+         if ! python3 -I "$DEV_HOOK_DIR/analog_check.py" "$DEV_GUEST_LOG" "$QEMU_STDERR" "$DMESG" \
+                 "$DEV_DIR/jack.log" >"$DEV_DIR/analog-check.txt" 2>&1; then
+@@ -176,7 +188,7 @@
+ }
+ 
+ # OS mode: os/hda.fs (controller-owner proc) + os/hda_test.fs (test client).
+-# Needs analog=alc256: the client plays/records the pattern on the analog
++# Needs analog=alc256 and/or display=1: the client plays/records the pattern on the analog
+ # codec, the codec model judges what arrived.  The client finishes after
+ # "[fsc] Ready."
+ dev_os_done() { echo '\[HDA\] TEST (PASS|FAIL)'; }
+@@ -185,11 +197,15 @@
+ dev_os_check() {
+     grep -a '\[HDA\]' "$SERIAL_LOG" | tr -d '\r' >"$DEV_DIR/os-hda.log"
+     [[ -s "$DEV_DIR/os-hda.log" ]] || { echo "no fsc OS HDA driver output"; return 1; }
+-    [[ $AUDIO_ANALOG = alc256 ]] || { echo "audio OS check needs analog=alc256"; return 77; }
+-    grep -a 'hda-realtek-alc\|intel-hda' "$QEMU_STDERR" >"$DEV_DIR/backend.log" 2>/dev/null
+-    if ! python3 -I "$DEV_HOOK_DIR/os_check.py" "$SERIAL_LOG" "$QEMU_STDERR" "$DEV_DIR/jack.log" \
++    local what=""
++    [[ $AUDIO_ANALOG = alc256 ]] && what=analog
++    [[ $AUDIO_DISPLAY = 1 ]] && what=${what:+both}; [[ $AUDIO_DISPLAY = 1 && -z $what ]] && what=display
++    [[ -n $what ]] || { echo "audio OS check needs analog=alc256 and/or display=1"; return 77; }
++    grep -a 'hda-realtek-alc\|hda-intel-hdmi\|intel-hda' "$QEMU_STDERR" >"$DEV_DIR/backend.log" 2>/dev/null
++    grep -a '\[AUDIO\]' "$SERIAL_LOG" | tr -d '\r' >>"$DEV_DIR/os-hda.log"
++    if ! python3 -I "$DEV_HOOK_DIR/os_check.py" "$SERIAL_LOG" "$QEMU_STDERR" "$DEV_DIR/jack.log" "$what" \
+             >"$DEV_DIR/os-check.txt" 2>&1; then
+         grep -v '^OK ' "$DEV_DIR/os-check.txt"; echo "audio OS FAIL"; return 1
+     fi
+-    echo "audio OS OK: $(grep -c '^OK' "$DEV_DIR/os-check.txt") checks; $(grep -a 'play spk' "$DEV_DIR/os-hda.log" | head -1 | cut -c7-120)"
+-}
++    echo "audio OS OK ($what): $(grep -c '^OK' "$DEV_DIR/os-check.txt") checks; $(grep -a 'play spk\|play hdmi' "$DEV_DIR/os-hda.log" | head -1 | cut -c7-120)"
++}
+--- a/fakegpu/multi/audio/os_check.py
++++ b/fakegpu/multi/audio/os_check.py
+@@ -1,7 +1,7 @@
+ #!/usr/bin/env python3
+ """Host-side verdict for the audio hook in OS mode (os/hda.fs + os/hda_test.fs).
+ 
+-  os_check.py SERIAL_LOG QEMU_STDERR JACK_LOG
++  os_check.py SERIAL_LOG QEMU_STDERR JACK_LOG [analog|display|both]
+ 
+ The OS prints "[HDA] ..." lines and "@@audio-phase X" markers on the serial
+ console; the codec model (hw/audio/hda-realtek-alc.c) logs one line per
+@@ -17,6 +17,9 @@
+   rec-int    capture from the internal mic (0x12), checked frame by frame
+              in the OS
+   rec-overrun  capture with no empty bufs: the driver counted overruns
++  play-hdmi  (display, both) the pattern to the display sink: the display
++             driver (GPU proc) enabled audio on the output and sent the ELD;
++             the iDisp codec checks the frames (hdmi_check.py rules)
+ Prints one "OK|FAIL ..." line per check; exit 1 on any FAIL.
+ """
+ import re
+@@ -30,8 +33,40 @@
+ FRAMES = 94 * 1024
+ 
+ 
++HDMI = re.compile(r"hda-intel-hdmi: playback seq (\d+) cvt (0x[0-9a-f]+) tag (\d+) fmt (0x[0-9a-f]+) "
++                  r"frames (\d+) pattern ok (\d+) bad (\d+) tail (\d+) lead-zero (\d+) "
++                  r"sink (\d+) pin (0x[0-9a-f]+) port (-?\d+) ch (\d+) infoframe (\d+)")
++
++
++def disp_checks(serial, qerr, res):
++    """Display sink: audio enabled by the GPU proc, ELD at the driver, every
++    pattern frame at the codec through a live route with the infoframe."""
++    on = re.search(r"\[AUDIO\] (.*) audio on, transcoder (\w), (\d+) bytes ELD", serial)
++    res(on is not None, "display driver enabled audio on an output" + (f" ({on.group(1)}, transcoder {on.group(2)}, ELD {on.group(3)} bytes)" if on else ""))
++    port = re.search(r"\[HDA\] display port (\d+) \(pin (0x\w+)\): monitor '([^']*)' eld (\d+) bytes, (\d+) SADs, (\w+)", serial)
++    res(port is not None and int(port.group(4)) >= 20 and int(port.group(5)) >= 1,
++        "audio driver got the ELD by message" + (f": port {port.group(1)} pin {port.group(2)} '{port.group(3)}' {port.group(4)} bytes {port.group(5)} SADs {port.group(6)}" if port else ""))
++    want = re.search(r"\[HDA\] hdmi-pattern frames (\d+)", serial)
++    streams = [m for m in HDMI.finditer(qerr) if int(m.group(6)) > 0]
++    res(want is not None and len(streams) == 1, f"display pattern streams at the codec: {len(streams)} (want 1)")
++    if want and streams:
++        m, n = streams[0], int(want.group(1))
++        frames, ok, nbad, tail = int(m.group(5)), int(m.group(6)), int(m.group(7)), int(m.group(8))
++        sink, pin, cport, ch, ifr = int(m.group(10)), m.group(11), int(m.group(12)), int(m.group(13)), int(m.group(14))
++        res(ok == n and nbad == 0, f"play-hdmi: pattern ok {ok}/{n} bad {nbad} drain-tail {tail}")
++        res(sink >= frames and port is not None and cport == int(port.group(1)) and pin == port.group(2),
++            f"play-hdmi: {sink}/{frames} frames to the sink on pin {pin} port {cport}")
++        res(ch == 2 and ifr == 1, f"play-hdmi: {ch} channels, audio infoframe {'sent' if ifr else 'missing'}")
++    m = re.search(r"\[HDA\] play hdmi: .* underruns (\d+)", serial)
++    res(m is not None and int(m.group(1)) == 0, f"play-hdmi: underruns {m.group(1) if m else '?'}")
++
++
+ def main():
+-    serial, qerr, jacklog = (open(p, errors="replace").read() for p in sys.argv[1:4])
++    import os
++    # the jack log exists only with the analog codec (QMP relay)
++    serial, qerr, jacklog = (open(p, errors="replace").read() if os.path.exists(p) else ""
++                             for p in sys.argv[1:4])
++    mode = sys.argv[4] if len(sys.argv) > 4 else "analog"
+     serial = serial.replace("\r", "")
+     bad = 0
+ 
+@@ -41,13 +76,17 @@
+         bad |= not ok
+ 
+     hda = [l for l in serial.splitlines() if "[HDA]" in l]
+-    res(any("analog 0x10ec0256" in l for l in hda), "OS found the ALC256 (analog codec)")
+     res(any(" display 0x8086" in l for l in hda), "OS found the display codec (HDMI pins)")
+     res(any("driver running, irq msi" in l for l in hda), "controller-owner proc runs on MSI")
+     res(any("TEST PASS" in l for l in hda), "OS test client: TEST PASS")
+     for l in hda:
+         if "FAIL" in l:
+             res(False, l.strip())
++    if mode in ("display", "both"):
++        disp_checks(serial, qerr, res)
++    if mode == "display":
++        return 1 if bad else 0
++    res(any("analog 0x10ec0256" in l for l in hda), "OS found the ALC256 (analog codec)")
+ 
+     m = re.search(r"\[HDA\] play xrun: .* underruns (\d+)", serial)
+     xruns = int(m.group(1)) if m else 0
+@@ -58,7 +97,7 @@
+         if l.startswith("[HDA] gc ") or l.startswith("[HDA] play "):
+             print("INFO " + l)
+     phases = [m.group(1) for m in PHASE.finditer(serial)]
+-    plays = [p[5:] for p in phases if p.startswith("play-")]
++    plays = [p[5:] for p in phases if p.startswith("play-") and p != "play-hdmi"]
+     recs = [p[4:] for p in phases if p.startswith("rec-")]
+     streams = {}
+     for m in PLAY.finditer(qerr):
+--- a/fakegpu/qemu/device/tree/hw/audio/hda-intel-hdmi.c
++++ b/fakegpu/qemu/device/tree/hw/audio/hda-intel-hdmi.c
+@@ -94,6 +94,15 @@
+     bool running;
+     int64_t start_ns;
+     uint64_t bytes_done;
++    /* playback pattern check (fakegpu/multi/audio/pcmpat.c) and routing */
++    uint32_t seq;
++    bool have_phase;
++    uint32_t phase;
++    uint64_t pat_frames, pat_ok, pat_bad, pat_tail, pat_skipped;
++    uint64_t to_sink;          /* frames sent while the route to a sink was live */
++    int32_t sink_pin;          /* last live route: pin index, -1 none */
++    int32_t sink_port;
++    uint8_t sink_ifr;          /* audio infoframe (DIP packet 0) transmitted */
+ } HDMICvt;
+ 
+ struct HDAIntelHDMIState {
+@@ -102,6 +111,7 @@
+     uint8_t afg_power;
+     uint32_t subsystem;
+     uint8_t vendor_param;
++    uint32_t stream_seq;
+     HDMICvt cvt[NUM_CVTS];
+     HDMIPin pin[NUM_PINS];
+ 
+@@ -217,6 +227,97 @@
+     return ch * cont;
+ }
+ 
++/*
++ * Where converter c's samples go: the pin (device entry) that selects it with
++ * its output enabled, on a port whose transcoder has audio output enabled by
++ * the display engine (AUD_PIN_ELD_CP_VLD AUDIO_OUTPUT_ENABLE, the codec's
++ * presence detect).  ELD valid is not needed: i915 conveys the ELD through
++ * the audio component and leaves the hardware ELD invalid.  The converter's
++ * DIGEN bit does not gate it either: Linux (intelhdmi) never sets it on the
++ * iDisp converters and real parts play.  Returns the pin index or -1.
++ */
++static int hdmi_route(HDAIntelHDMIState *s, int c, int *port)
++{
++    int p, d;
++
++    *port = -1;
++    for (p = 0; p < NUM_PINS; p++) {
++        HDMIPin *pin = &s->pin[p];
++        if (!(pin->pinctl & 0x40)) {
++            continue;
++        }
++        for (d = 0; d < NUM_DEVS; d++) {
++            bool pd, eldv;
++            if (pin->dev[d].conn_sel != c) {
++                continue;
++            }
++            hdmi_pin_state(s, p, d, &pd, &eldv, NULL, 0);
++            if (pd) {
++                *port = p;
++                return p;
++            }
++        }
++    }
++    return -1;
++}
++
++static uint16_t pat_l(uint32_t n) { return (uint16_t)(n * 3u + 0x1234u); }
++static uint16_t pat_r(uint32_t n) { return pat_l(n) ^ 0x5a5a; }
++
++static void hdmi_play_check(HDAIntelHDMIState *s, int ci, const uint8_t *buf,
++                            uint32_t len)
++{
++    HDMICvt *c = &s->cvt[ci];
++    uint64_t frames = 0;
++    int port, p;
++
++    if ((c->format & 0x00ff) != 0x0011) {       /* 16-bit, 2 channels */
++        return;
++    }
++    for (uint32_t i = 0; i + 4 <= len; i += 4) {
++        uint16_t l = buf[i] | buf[i + 1] << 8, r = buf[i + 2] | buf[i + 3] << 8;
++        if (!c->have_phase) {
++            if (l == 0 && r == 0) {
++                c->pat_skipped++;
++                continue;
++            }
++            c->phase = (uint16_t)(l - 0x1234u) * 0xaaabu & 0xffff;
++            c->have_phase = true;
++        }
++        c->pat_frames++;
++        if (l == pat_l(c->phase) && r == pat_r(c->phase)) {
++            c->pat_ok++;
++            c->pat_bad += c->pat_tail;
++            c->pat_tail = 0;
++        } else {
++            c->pat_tail++;
++        }
++        c->phase++;
++        frames++;
++    }
++    p = hdmi_route(s, ci, &port);
++    if (p >= 0) {
++        HDMIDev *dev = &s->pin[p].dev[0];
++        c->to_sink += frames;
++        c->sink_pin = p;
++        c->sink_port = port;
++        c->sink_ifr = (dev->dip_xmit[0] & 0xc0) != 0 && dev->dip[0][0] == 0x84;
++    }
++}
++
++static void hdmi_stream_log(HDAIntelHDMIState *s, int ci)
++{
++    HDMICvt *c = &s->cvt[ci];
++
++    fprintf(stderr, "hda-intel-hdmi: playback seq %u cvt 0x%02x tag %u fmt 0x%04x "
++            "frames %" PRIu64 " pattern ok %" PRIu64 " bad %" PRIu64 " tail %" PRIu64
++            " lead-zero %" PRIu64 " sink %" PRIu64 " pin 0x%02x port %d ch %u"
++            " infoframe %u\n", c->seq, cvt_nids[ci], c->stream >> 4, c->format,
++            c->pat_frames, c->pat_ok, c->pat_bad, c->pat_tail, c->pat_skipped,
++            c->to_sink, c->sink_pin >= 0 ? pin_nids[c->sink_pin] : 0,
++            c->sink_port, c->chan_count + 1u, c->sink_ifr);
++}
++
+ static void hdmi_dma_arm(HDAIntelHDMIState *s)
+ {
+     int i;
+@@ -258,8 +359,10 @@
+             if (!hda_codec_xfer(&s->hda, c->stream >> 4, true, buf, n)) {
+                 /* controller stream gone: stop until it restarts */
+                 c->running = false;
++                hdmi_stream_log(s, i);
+                 break;
+             }
++            hdmi_play_check(s, i, buf, n);
+             c->bytes_done += n;
+             left -= n;
+         }
+@@ -274,8 +377,16 @@
+         c->running = true;
+         c->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+         c->bytes_done = 0;
+-    } else if (!running) {
++        c->seq = ++s->stream_seq;
++        c->have_phase = false;
++        c->phase = 0;
++        c->pat_frames = c->pat_ok = c->pat_bad = c->pat_tail = c->pat_skipped = 0;
++        c->to_sink = 0;
++        c->sink_pin = c->sink_port = -1;
++        c->sink_ifr = 0;
++    } else if (!running && c->running) {
+         c->running = false;
++        hdmi_stream_log(s, c - s->cvt);
+     }
+ }
+ 
+@@ -527,7 +638,10 @@
+         cv->stream = payload;
+         if ((old >> 4) != (payload >> 4)) {
+             /* moved to another stream: (re)start pacing on the next start */
+-            cv->running = false;
++            if (cv->running) {
++                cv->running = false;
++                hdmi_stream_log(s, c);
++            }
+             hdmi_dma_arm(s);
+         }
+         return 0;
+@@ -683,7 +797,10 @@
+     if (bus->link_reset && s->afg_power == 3) {
+         dbg(s, 1, "link reset in D3: context kept");
+         for (i = 0; i < NUM_CVTS; i++) {
+-            s->cvt[i].running = false;
++            if (s->cvt[i].running) {
++                s->cvt[i].running = false;
++                hdmi_stream_log(s, i);
++            }
+         }
+         if (s->dma_timer) {
+             timer_del(s->dma_timer);
+@@ -737,6 +854,18 @@
+         VMSTATE_BOOL(running, HDMICvt),
+         VMSTATE_INT64(start_ns, HDMICvt),
+         VMSTATE_UINT64(bytes_done, HDMICvt),
++        VMSTATE_UINT32(seq, HDMICvt),
++        VMSTATE_BOOL(have_phase, HDMICvt),
++        VMSTATE_UINT32(phase, HDMICvt),
++        VMSTATE_UINT64(pat_frames, HDMICvt),
++        VMSTATE_UINT64(pat_ok, HDMICvt),
++        VMSTATE_UINT64(pat_bad, HDMICvt),
++        VMSTATE_UINT64(pat_tail, HDMICvt),
++        VMSTATE_UINT64(pat_skipped, HDMICvt),
++        VMSTATE_UINT64(to_sink, HDMICvt),
++        VMSTATE_INT32(sink_pin, HDMICvt),
++        VMSTATE_INT32(sink_port, HDMICvt),
++        VMSTATE_UINT8(sink_ifr, HDMICvt),
+         VMSTATE_END_OF_LIST()
+     }
+ };
+@@ -748,6 +877,7 @@
+         VMSTATE_UINT8(afg_power, HDAIntelHDMIState),
+         VMSTATE_UINT32(subsystem, HDAIntelHDMIState),
+         VMSTATE_UINT8(vendor_param, HDAIntelHDMIState),
++        VMSTATE_UINT32(stream_seq, HDAIntelHDMIState),
+         VMSTATE_STRUCT_ARRAY(cvt, HDAIntelHDMIState, NUM_CVTS, 1,
+                              vmstate_hdmi_cvt, HDMICvt),
+         VMSTATE_STRUCT_ARRAY(pin, HDAIntelHDMIState, NUM_PINS, 1,
+--- a/fakegpu/qemu/patches/0001-hw-display-add-fsc-intel-gpu.patch
++++ b/fakegpu/qemu/patches/0001-hw-display-add-fsc-intel-gpu.patch
+@@ -230,7 +230,7 @@
+  
+ --- /dev/null
+ +++ b/hw/audio/hda-intel-hdmi.c
+-@@ -0,0 +1,800 @@
++@@ -0,0 +1,930 @@
+ +/*
+ + * Intel display audio codec (iDisp HDMI/DP codec) on the HDA link,
+ + * as found on Alder Lake:  vendor 0x80862815 "Alderlake HDMI" (ADL-S) or
+@@ -327,6 +327,15 @@
+ +    bool running;
+ +    int64_t start_ns;
+ +    uint64_t bytes_done;
+++    /* playback pattern check (fakegpu/multi/audio/pcmpat.c) and routing */
+++    uint32_t seq;
+++    bool have_phase;
+++    uint32_t phase;
+++    uint64_t pat_frames, pat_ok, pat_bad, pat_tail, pat_skipped;
+++    uint64_t to_sink;          /* frames sent while the route to a sink was live */
+++    int32_t sink_pin;          /* last live route: pin index, -1 none */
+++    int32_t sink_port;
+++    uint8_t sink_ifr;          /* audio infoframe (DIP packet 0) transmitted */
+ +} HDMICvt;
+ +
+ +struct HDAIntelHDMIState {
+@@ -335,6 +344,7 @@
+ +    uint8_t afg_power;
+ +    uint32_t subsystem;
+ +    uint8_t vendor_param;
+++    uint32_t stream_seq;
+ +    HDMICvt cvt[NUM_CVTS];
+ +    HDMIPin pin[NUM_PINS];
+ +
+@@ -450,6 +460,97 @@
+ +    return ch * cont;
+ +}
+ +
+++/*
+++ * Where converter c's samples go: the pin (device entry) that selects it with
+++ * its output enabled, on a port whose transcoder has audio output enabled by
+++ * the display engine (AUD_PIN_ELD_CP_VLD AUDIO_OUTPUT_ENABLE, the codec's
+++ * presence detect).  ELD valid is not needed: i915 conveys the ELD through
+++ * the audio component and leaves the hardware ELD invalid.  The converter's
+++ * DIGEN bit does not gate it either: Linux (intelhdmi) never sets it on the
+++ * iDisp converters and real parts play.  Returns the pin index or -1.
+++ */
+++static int hdmi_route(HDAIntelHDMIState *s, int c, int *port)
+++{
+++    int p, d;
+++
+++    *port = -1;
+++    for (p = 0; p < NUM_PINS; p++) {
+++        HDMIPin *pin = &s->pin[p];
+++        if (!(pin->pinctl & 0x40)) {
+++            continue;
+++        }
+++        for (d = 0; d < NUM_DEVS; d++) {
+++            bool pd, eldv;
+++            if (pin->dev[d].conn_sel != c) {
+++                continue;
+++            }
+++            hdmi_pin_state(s, p, d, &pd, &eldv, NULL, 0);
+++            if (pd) {
+++                *port = p;
+++                return p;
+++            }
+++        }
+++    }
+++    return -1;
+++}
+++
+++static uint16_t pat_l(uint32_t n) { return (uint16_t)(n * 3u + 0x1234u); }
+++static uint16_t pat_r(uint32_t n) { return pat_l(n) ^ 0x5a5a; }
+++
+++static void hdmi_play_check(HDAIntelHDMIState *s, int ci, const uint8_t *buf,
+++                            uint32_t len)
+++{
+++    HDMICvt *c = &s->cvt[ci];
+++    uint64_t frames = 0;
+++    int port, p;
+++
+++    if ((c->format & 0x00ff) != 0x0011) {       /* 16-bit, 2 channels */
+++        return;
+++    }
+++    for (uint32_t i = 0; i + 4 <= len; i += 4) {
+++        uint16_t l = buf[i] | buf[i + 1] << 8, r = buf[i + 2] | buf[i + 3] << 8;
+++        if (!c->have_phase) {
+++            if (l == 0 && r == 0) {
+++                c->pat_skipped++;
+++                continue;
+++            }
+++            c->phase = (uint16_t)(l - 0x1234u) * 0xaaabu & 0xffff;
+++            c->have_phase = true;
+++        }
+++        c->pat_frames++;
+++        if (l == pat_l(c->phase) && r == pat_r(c->phase)) {
+++            c->pat_ok++;
+++            c->pat_bad += c->pat_tail;
+++            c->pat_tail = 0;
+++        } else {
+++            c->pat_tail++;
+++        }
+++        c->phase++;
+++        frames++;
+++    }
+++    p = hdmi_route(s, ci, &port);
+++    if (p >= 0) {
+++        HDMIDev *dev = &s->pin[p].dev[0];
+++        c->to_sink += frames;
+++        c->sink_pin = p;
+++        c->sink_port = port;
+++        c->sink_ifr = (dev->dip_xmit[0] & 0xc0) != 0 && dev->dip[0][0] == 0x84;
+++    }
+++}
+++
+++static void hdmi_stream_log(HDAIntelHDMIState *s, int ci)
+++{
+++    HDMICvt *c = &s->cvt[ci];
+++
+++    fprintf(stderr, "hda-intel-hdmi: playback seq %u cvt 0x%02x tag %u fmt 0x%04x "
+++            "frames %" PRIu64 " pattern ok %" PRIu64 " bad %" PRIu64 " tail %" PRIu64
+++            " lead-zero %" PRIu64 " sink %" PRIu64 " pin 0x%02x port %d ch %u"
+++            " infoframe %u\n", c->seq, cvt_nids[ci], c->stream >> 4, c->format,
+++            c->pat_frames, c->pat_ok, c->pat_bad, c->pat_tail, c->pat_skipped,
+++            c->to_sink, c->sink_pin >= 0 ? pin_nids[c->sink_pin] : 0,
+++            c->sink_port, c->chan_count + 1u, c->sink_ifr);
+++}
+++
+ +static void hdmi_dma_arm(HDAIntelHDMIState *s)
+ +{
+ +    int i;
+@@ -491,8 +592,10 @@
+ +            if (!hda_codec_xfer(&s->hda, c->stream >> 4, true, buf, n)) {
+ +                /* controller stream gone: stop until it restarts */
+ +                c->running = false;
+++                hdmi_stream_log(s, i);
+ +                break;
+ +            }
+++            hdmi_play_check(s, i, buf, n);
+ +            c->bytes_done += n;
+ +            left -= n;
+ +        }
+@@ -507,8 +610,16 @@
+ +        c->running = true;
+ +        c->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+ +        c->bytes_done = 0;
+-+    } else if (!running) {
+++        c->seq = ++s->stream_seq;
+++        c->have_phase = false;
+++        c->phase = 0;
+++        c->pat_frames = c->pat_ok = c->pat_bad = c->pat_tail = c->pat_skipped = 0;
+++        c->to_sink = 0;
+++        c->sink_pin = c->sink_port = -1;
+++        c->sink_ifr = 0;
+++    } else if (!running && c->running) {
+ +        c->running = false;
+++        hdmi_stream_log(s, c - s->cvt);
+ +    }
+ +}
+ +
+@@ -760,7 +871,10 @@
+ +        cv->stream = payload;
+ +        if ((old >> 4) != (payload >> 4)) {
+ +            /* moved to another stream: (re)start pacing on the next start */
+-+            cv->running = false;
+++            if (cv->running) {
+++                cv->running = false;
+++                hdmi_stream_log(s, c);
+++            }
+ +            hdmi_dma_arm(s);
+ +        }
+ +        return 0;
+@@ -916,7 +1030,10 @@
+ +    if (bus->link_reset && s->afg_power == 3) {
+ +        dbg(s, 1, "link reset in D3: context kept");
+ +        for (i = 0; i < NUM_CVTS; i++) {
+-+            s->cvt[i].running = false;
+++            if (s->cvt[i].running) {
+++                s->cvt[i].running = false;
+++                hdmi_stream_log(s, i);
+++            }
+ +        }
+ +        if (s->dma_timer) {
+ +            timer_del(s->dma_timer);
+@@ -970,6 +1087,18 @@
+ +        VMSTATE_BOOL(running, HDMICvt),
+ +        VMSTATE_INT64(start_ns, HDMICvt),
+ +        VMSTATE_UINT64(bytes_done, HDMICvt),
+++        VMSTATE_UINT32(seq, HDMICvt),
+++        VMSTATE_BOOL(have_phase, HDMICvt),
+++        VMSTATE_UINT32(phase, HDMICvt),
+++        VMSTATE_UINT64(pat_frames, HDMICvt),
+++        VMSTATE_UINT64(pat_ok, HDMICvt),
+++        VMSTATE_UINT64(pat_bad, HDMICvt),
+++        VMSTATE_UINT64(pat_tail, HDMICvt),
+++        VMSTATE_UINT64(pat_skipped, HDMICvt),
+++        VMSTATE_UINT64(to_sink, HDMICvt),
+++        VMSTATE_INT32(sink_pin, HDMICvt),
+++        VMSTATE_INT32(sink_port, HDMICvt),
+++        VMSTATE_UINT8(sink_ifr, HDMICvt),
+ +        VMSTATE_END_OF_LIST()
+ +    }
+ +};
+@@ -981,6 +1110,7 @@
+ +        VMSTATE_UINT8(afg_power, HDAIntelHDMIState),
+ +        VMSTATE_UINT32(subsystem, HDAIntelHDMIState),
+ +        VMSTATE_UINT8(vendor_param, HDAIntelHDMIState),
+++        VMSTATE_UINT32(stream_seq, HDAIntelHDMIState),
+ +        VMSTATE_STRUCT_ARRAY(cvt, HDAIntelHDMIState, NUM_CVTS, 1,
+ +                             vmstate_hdmi_cvt, HDMICvt),
+ +        VMSTATE_STRUCT_ARRAY(pin, HDAIntelHDMIState, NUM_PINS, 1,
+--- a/os/files.txt
++++ b/os/files.txt
+@@ -31,6 +31,7 @@
+ os/intel_edid.fs
+ os/intel_pll.fs
+ os/intel_dp.fs
++os/intel_audio.fs
+ os/intel_modeset.fs
+ os/intel_hpd.fs
+ # Intel GT: GT owner proc, client lib, compute, self-test (track J3)
+--- a/os/hda.fs
++++ b/os/hda.fs
+@@ -44,6 +44,14 @@
+ //     AS_LPIB_AHEAD, AS_FIFO_ERR   things real hardware never shows
+ //     AS_IRQS, AS_VERB_TIMEOUTS, AS_GC_* (the driver's own GC pauses, us)
+ //   audEvents (driver -> one listener): jack changes, audEvJack ||| plugged
++//   audCmdSink ||| 0/1: playback (stream 0) goes to the analog codec or to
++//            the display codec's pin for the display sink with audio
++//
++// Display audio: the display driver (GPU proc, os/intel_audio.fs) enables
++// audio on an output and sends adEvNotify; this driver asks for the ELD
++// (adGetEld) and powers display audio (adGetPower) over the audDispReq /
++// audDispEv rings.  This is i915's audio component (pin_eld_notify, get_eld,
++// get_power, sync_audio_rate) as messages.
+ // ============================================================================
+ 
+ let hdaMask32 = (1 <<< 32) - 1
+@@ -90,6 +98,7 @@
+ let audCmdDrain = 0x200
+ let audCmdStop = 0x300
+ let audCmdStatus = 0x400
++let audCmdSink = 0x500          // ||| 0 analog, ||| 1 display (the sink with audio)
+ let audEvJack = 0x1000
+ // status record fields (8 bytes each)
+ let AS_OUT = 0
+@@ -112,7 +121,11 @@
+ let AS_GC_P99_US = 17
+ let AS_BEHIND_MAX = 18    // most periods the DMA got ahead of the driver
+ let AS_LATE = 19          // refills that came after the DMA had started on the period
+-let AS_FIELDS = 20
++let AS_DISP_PORT = 20     // DDI port of the display sink with audio, -1 none
++let AS_DISP_ELD = 21      // its ELD size (bytes)
++let AS_DISP_SADS = 22     // short audio descriptors in the ELD
++let AS_SINK = 23          // playback sink: 0 analog, 1 display
++let AS_FIELDS = 24
+ 
+ // ---------------------------------------------------------------- interface
+ // rings (created by hdaBoot, before the driver and any client exist)
+@@ -143,6 +156,20 @@
+ let mutable audHdmiPresent = 0
+ let mutable audHpPlugged = 0
+ let mutable audJackEvents = 0
++// display codec + the display driver's view of its ports (from adEvEld)
++let mutable diCad = -1
++let mutable diCvt = 0
++let mutable diCvtIdx = 0
++let mutable diPort = -1           // port with audio enabled + ELD, -1 none
++let mutable diEldLen = 0
++let mutable diSads = 0
++let mutable diDp = 0              // ELD connection type DisplayPort
++let mutable diCdclk = 0
++let mutable diPower = 0
++let mutable audSink = 0
++// TGL+ DDI port -> iDisp pin (Linux intelhdmi.c probe_i915_tgl_hdmi map)
++let diPinOfPort (port: int) =
++    if port >= 0 && port < 4 then 4 + port * 2 elif port >= 4 && port < 9 then 0x0B + port - 4 else 0
+ 
+ // ---------------------------------------------------------------- device
+ let mutable hdaFound = 0
+@@ -480,6 +507,17 @@
+         w <- w + 1
+     audHdmiPins <- audHdmiPins + pins
+     audHdmiPresent <- audHdmiPresent + present
++    if diCad < 0 then
++        diCad <- cad
++        // first converter (audio output widget); converters are the pins'
++        // mux inputs in NID order (Linux intel_hsw_fixup)
++        let mutable c = (tg (520 + cad))
++        while c < (tg (520 + cad)) + (tg (524 + cad)) && c < 64 do
++            if diCvt = 0 && hdaWType cad c = 0 then diCvt <- c
++            c <- c + 1
++        // intel_haswell_enable_all_pins: vendor widget 0x02, verb 0x781 bit 0
++        let v = hdaVerb cad 2 0xF81 0
++        if v >= 0 && (v &&& 1) = 0 then hdaVerb cad 2 0x781 (v ||| 1) |> ignore
+     putS "[HDA] codec "
+     putd cad
+     putS " display "
+@@ -491,6 +529,76 @@
+     putS " with a sink, "
+     putd eldv
+     putS " eld valid\n"
++
++let diSend (kind: int) (port: int) (arg: int) =
++    if audDispReq <> 0 then
++        let m = msgAlloc 32
++        if m > 0 then
++            msgWriteI32 m 0 kind
++            msgWriteI32 m 4 port
++            msgWriteI32 m 8 (-1)
++            msgWriteI32 m 12 arg
++            if ringTryWriteWake audDispReq m = 0 then msgRelease m
++
++// After probe: power display audio and read every port's ELD (as snd-hda
++// does for each pin once the component binds)
++let diProbe () =
++    if diCad >= 0 then
++        diSend adGetPower 0 0
++        let mutable p = 0
++        while p < 9 do
++            diSend adGetEld p 0
++            p <- p + 1
++
++// ELD (drm layout): monitor name at 20, mnl = eld[4] & 0x1f, SAD count eld[5] >> 4
++let diOnEld (m: int) =
++    let port = msgReadI32 m 4
++    let en = msgReadI32 m 12
++    let len = msgReadI32 m 16
++    let e = m + 8 + 20
++    if en = 1 && len >= 20 then
++        let fresh = if diPort <> port || diEldLen <> len then 1 else 0
++        diPort <- port
++        diEldLen <- len
++        diSads <- (ptrRead8 (e + 5) &&& 0xFF) >>> 4
++        diDp <- if (ptrRead8 (e + 5) &&& 0x0C) = 4 then 1 else 0
++        if fresh = 1 then
++            putS "[HDA] display port "
++            putd port
++            putS " (pin 0x"
++            putx8 (diPinOfPort port)
++            putS "): monitor '"
++            let mnl = ptrRead8 (e + 4) &&& 0x1F
++            let mutable i = 0
++            while i < mnl do
++                putc (ptrRead8 (e + 20 + i) &&& 0xFF)
++                i <- i + 1
++            putS "' eld "
++            putd len
++            putS " bytes, "
++            putd diSads
++            putS " SADs, "
++            if (ptrRead8 (e + 5) &&& 0x0C) = 4 then putS "DP\n" else putS "HDMI\n"
++    elif diPort = port then
++        diPort <- -1
++        diEldLen <- 0
++        diSads <- 0
++        putS "[HDA] display port "
++        putd port
++        putS ": audio off\n"
++
++let diService () =
++    if audDispEv <> 0 then
++        let mutable m = ringTryRead audDispEv
++        while m > 0 do
++            let k = msgReadI32 m 0
++            if k = adEvNotify then diSend adGetEld (msgReadI32 m 4) 0
++            elif k = adEvEld then diOnEld m
++            elif k = adEvPower then
++                diPower <- 1
++                diCdclk <- msgReadI32 m 12
++            msgRelease m
++            m <- ringTryRead audDispEv
+ 
+ let hdaSetupCodecs () =
+     let mutable cad = 0
+@@ -553,9 +661,57 @@
+     else ts (546 + 1) ((tg (546 + 1)) + 1)
+ 
+ // Codec side of a stream: converter format + tag (both DACs for playback)
++// Audio infoframe in the pin's DIP packet 0 (Linux hdmi_pin_setup_infoframe):
++// HDMI 84 01 0a csum CC..; DP 84 1b 44 CC..; 2 channels (CC = 1), CA 0
++let diInfoframe (pin: int) (dp: int) =
++    let cad = diCad
++    hdaVerb cad pin 0x730 0 |> ignore
++    hdaVerb cad pin 0x732 0 |> ignore              // stop transmission
++    let b0 = 0x84
++    let b1 = if dp = 1 then 0x1B else 0x01
++    let b2 = if dp = 1 then 0x44 else 0x0A
++    let b3 = if dp = 1 then 0x01 else (0x100 - ((0x84 + 0x01 + 0x0A + 0x01) &&& 0xFF)) &&& 0xFF
++    let b4 = if dp = 1 then 0 else 0x01
++    hdaVerb cad pin 0x730 0 |> ignore
++    let mutable i = 0
++    while i < 32 do
++        let v = if i = 0 then b0 elif i = 1 then b1 elif i = 2 then b2 elif i = 3 then b3 elif i = 4 then b4 else 0
++        hdaVerb cad pin 0x731 v |> ignore
++        i <- i + 1
++    hdaVerb cad pin 0x730 0 |> ignore
++    hdaVerb cad pin 0x732 0xC0 |> ignore           // best effort
++
++// Display playback path (Linux hdmi_pcm_open + hdmi_setup_stream): pin
++// selects the converter, 2 channels, channel map, infoframe, pin out, then
++// the display side gets the sample rate (sync_audio_rate)
++let diStreamOn (on: int) =
++    let pin = diPinOfPort diPort
++    if diCad >= 0 && diCvt <> 0 && pin <> 0 then
++        let cad = diCad
++        if on = 1 then
++            let n = hdaConnLen cad pin
++            let idx = if n > 0 then hdaFindConn cad pin diCvt else diCvtIdx
++            hdaVerb cad pin 0x701 idx |> ignore
++            hdaVerb cad pin 0x705 0 |> ignore
++            hdaVerb cad diCvt 0x705 0 |> ignore
++            hdaVerb cad diCvt 2 audFmt |> ignore
++            hdaVerb cad diCvt 0x72D 1 |> ignore        // 2 channels
++            hdaVerb cad pin 0x734 0x00 |> ignore       // ASP slot 0 <- channel 0
++            hdaVerb cad pin 0x734 0x11 |> ignore       // ASP slot 1 <- channel 1
++            diInfoframe pin diDp
++            hdaAmpOut cad pin 0
++            hdaVerb cad pin 0x707 0x40 |> ignore       // pin out
++            diSend adSyncRate diPort 48000
++            hdaVerb cad diCvt 0x706 ((stTag 0) <<< 4) |> ignore
++        else
++            hdaVerb cad diCvt 0x706 0 |> ignore
++            let pc = hdaVerb cad pin 0xF07 0
++            if pc >= 0 then hdaVerb cad pin 0x707 (pc &&& ~~~0x40) |> ignore
++
+ let stCodecOn (s: int) (on: int) =
+     let v = if on = 1 then (stTag s) <<< 4 else 0
+-    if s = 0 then
++    if s = 0 && audSink = 1 then diStreamOn on
++    elif s = 0 then
+         if anDacSpk <> 0 then
+             hdaVerb anCad anDacSpk 2 audFmt |> ignore
+             hdaVerb anCad anDacSpk 0x706 v |> ignore
+@@ -647,8 +803,13 @@
+                 stDeliver (h % audPeriods)
+             ts (574 + s) ((tg (574 + s)) + 1)
+         if s = 0 && (tg (566 + 0)) = 1 && (tg (570 + 0)) >= (tg (572 + 0)) then
+-            stStop 0
+-            ringTryWriteWake audAck (audCmdDrain ||| 0) |> ignore
++            // drained once the LINK has sent the last byte: posbuf (DMA)
++            // runs ahead by what still sits in the controller FIFO (pos -
++            // LPIB); stopping on posbuf alone cuts the last FIFO's worth
++            let fifo = (stPos 0 - hdaR32 (stBase 0 + sdLpib) + stRingBytes) % stRingBytes
++            if fifo > stRingBytes / 2 || (tg (570 + 0)) - fifo >= (tg (572 + 0)) then
++                stStop 0
++                ringTryWriteWake audAck (audCmdDrain ||| 0) |> ignore
+ 
+ // ---------------------------------------------------------------- jack
+ let hdaService () =
+@@ -669,6 +830,7 @@
+             if audHpPlugged = 1 then putS "plugged\n" else putS "unplugged\n"
+         i <- i + 1
+     hdaUnsolN <- 0
++    diService ()
+     stService 0
+     stService 1
+ 
+@@ -685,7 +847,8 @@
+                    audJackEvents; (tg (548 + s)); (tg (544 + s)); (tg (546 + s));
+                    (tg (550 + s)); (tg (552 + s)); (tg (554 + s)); hdaIrqs; hdaVerbTimeouts;
+                    gcStatAt ctx gstCount; gcStatAt ctx gstIdle; hdaGcUs (gcStatAt ctx gstMax);
+-                   hdaGcUs (gcPausePct ctx 99); (tg (556 + s)); (tg (558 + s)) |]
++                   hdaGcUs (gcPausePct ctx 99); (tg (556 + s)); (tg (558 + s));
++                   diPort; diEldLen; diSads; audSink |]
+         let mutable i = 0
+         while i < AS_FIELDS do
+             ptrWrite64 (a + i * 8) f.[i]
+@@ -700,6 +863,9 @@
+         if (tg (564 + s)) = 0 then stStart s
+         ringTryWriteWake audAck c |> ignore
+     elif op = audCmdStatus then hdaStatus s
++    elif op = audCmdSink then
++        if (tg (564 + 0)) = 0 then audSink <- (if s = 1 && diPort >= 0 then 1 else 0)
++        ringTryWriteWake audAck (audCmdSink ||| audSink) |> ignore
+     elif op = audCmdDrain then
+         if (tg (564 + 0)) = 1 then ts (566 + 0) (1)
+         else ringTryWriteWake audAck c |> ignore
+@@ -776,6 +942,7 @@
+     stSetup 1
+     hdaSetupIrq ()
+     hdaW32 hdaIntctl 0xC0000000                  // GIE | CIE (RIRB, unsol)
++    diProbe ()
+     1
+ 
+ // The controller-owner proc: interrupt (MSI flag), a client command, or a
+@@ -804,6 +971,8 @@
+ 
+ // Kernel side: only the rings, then the driver proc
+ let hdaBoot () =
++    audDispReq <- ringCreate 32
++    audDispEv <- ringCreate 32
+     audCtl <- ringCreate 16
+     audAck <- ringCreate 16
+     audStat <- ringCreate 16
+--- a/os/hda_test.fs
++++ b/os/hda_test.fs
+@@ -243,25 +243,38 @@
+         atGcPut "driver" (audStatGet h AS_GC_COUNT) (audStatGet h AS_GC_IDLE) (audStatGet h AS_GC_MAX_US) (audStatGet h AS_GC_P99_US)
+         bufRelease h
+ 
+-let hdaTestProc () =
+-    // the driver probes the controller and codecs first
+-    let h = atStatusWait 0 15000
+-    if h = 0 then putS "[HDA] test: no driver answer (no controller?), not run\n"
++// Display sink: wait (5 s) for the display driver's ELD to reach the driver,
++// then play the pattern to it; the iDisp codec model checks every frame.
++let atDisplay () =
++    let mutable port = -1
++    let mutable i = 0
++    while i < 50 && port < 0 do
++        port <- atGet 0 AS_DISP_PORT
++        if port < 0 then atSleep 100
++        i <- i + 1
++    if port < 0 then
++        putS "[HDA] display: no sink with audio\n"
++        0
+     else
+-    let outP = if h = 0 then 0 else audStatGet h AS_OUT
+-    let inP = if h = 0 then 0 else audStatGet h AS_IN
+-    putS "[HDA] test: out "
+-    putd outP
+-    putS " in "
+-    putd inP
+-    putS " hdmi pins "
+-    putd (if h = 0 then 0 else audStatGet h AS_HDMI_PINS)
+-    putS " present "
+-    putd (if h = 0 then 0 else audStatGet h AS_HDMI_PRESENT)
+-    nl ()
+-    if h <> 0 then bufRelease h
+-    if outP <> 1 || inP <> 1 then atFailMsg "no analog endpoints"
+-    else
++    putS "[HDA] display: port "
++    putd port
++    putS " eld "
++    putd (atGet 0 AS_DISP_ELD)
++    putS " bytes, sads "
++    putd (atGet 0 AS_DISP_SADS)
++    nl ()
++    let a = atCmd (audCmdSink ||| 1)
++    if a <> (audCmdSink ||| 1) then atFailMsg "display sink not selected"
++    putS "@@audio-phase play-hdmi\n"
++    atPlay 94 0 0
++    putS "[HDA] hdmi-pattern frames "
++    putd (94 * atFramesPerBuf)
++    nl ()
++    atPlayCheck "hdmi" 94
++    atCmd (audCmdSink ||| 0) |> ignore
++    1
++
++let atAnalog () =
+     // 1. speaker, with GC churn in this client
+     putS "@@audio-phase play-spk\n"
+     atPlay 94 0 1
+@@ -301,6 +314,27 @@
+     putd ov1
+     nl ()
+     if ov1 < 1 then atFailMsg "capture stall without an overrun"
++
++let hdaTestProc () =
++    // the driver probes the controller and codecs first
++    let h = atStatusWait 0 15000
++    if h = 0 then putS "[HDA] test: no driver answer (no controller?), not run\n"
++    else
++    let outP = if h = 0 then 0 else audStatGet h AS_OUT
++    let inP = if h = 0 then 0 else audStatGet h AS_IN
++    putS "[HDA] test: out "
++    putd outP
++    putS " in "
++    putd inP
++    putS " hdmi pins "
++    putd (if h = 0 then 0 else audStatGet h AS_HDMI_PINS)
++    putS " present "
++    putd (if h = 0 then 0 else audStatGet h AS_HDMI_PRESENT)
++    nl ()
++    if h <> 0 then bufRelease h
++    let disp = atDisplay ()
++    if outP = 1 && inP = 1 then atAnalog ()
++    elif disp = 0 then atFailMsg "no analog endpoints and no display sink"
+     putS "@@audio-phase end\n"
+     let vt = atGet 0 AS_VERB_TIMEOUTS
+     putS "[HDA] irqs "
+--- a/os/intel_audio.fs
++++ b/os/intel_audio.fs
+@@ -0,0 +1,342 @@
++[<AutoOpen>]
++module IntelAudio
++
++// ============================================================================
++// Display audio, display side (Intel HSW+ "AUD_*" registers), run by the GPU
++// proc.  This is the display half of what i915 does in intel_audio.c
++// (Linux 7.0); the HD Audio half is os/hda.fs.
++//
++// Codec enable/disable (hsw_audio_codec_enable / _disable):
++//   - mdAudioOn runs at the end of a successful output enable (or an adopted
++//     firmware-lit output) when the sink has audio.
++//   - mdAudioOff runs at the start of an output disable, before the
++//     transcoder goes off.
++// The HDA codec sees the result through the hardware:
++//   - AUDIO_OUTPUT_ENABLE is the codec pin's presence detect.
++//   - The transcoder's DDI select is the codec pin.
++// As in i915, the hardware ELD buffer is left invalid.  The ELD goes to the
++// audio driver as a message, the way i915 hands it over through the audio
++// component (get_eld).
++//
++// i915's audio component becomes two rings.  The kernel creates them
++// (hdaBoot) before either proc exists.  The procs share no state and make
++// no cross-proc calls.
++//   audDispReq  HDA proc -> GPU proc, 32-byte msgs:
++//                 [0] kind  [4] port  [8] transcoder (-1 = SST)  [12] arg
++//     adGetPower   (get_power): audio power well on; the first get restores
++//                  AUD_FREQ_CNTRL and sets AUD_PIN_BUF_ENABLE.  Answered
++//                  adEvPower [12] = CDCLK kHz.
++//     adPutPower   (put_power): refcount only.
++//     adSyncRate   (sync_audio_rate) [12] = sample rate: AUD_CONFIG N for HDMI.
++//     adGetEld     (get_eld): answered adEvEld.
++//   audDispEv   GPU proc -> HDA proc:
++//     adEvNotify   (pin_eld_notify) port, transcoder: audio on that port was
++//                  enabled or disabled.  Ask adGetEld for the new state.
++//     adEvEld      [12] = 1 audio enabled / 0 not, [16] ELD length,
++//                  [20..] ELD bytes (drm_edid_to_eld layout).
++//     adEvPower    [12] = CDCLK kHz.
++// The GPU proc reads audDispReq from its 20 ms output service tick
++// (mdAudioService).
++// ============================================================================
++
++let mutable audDispReq = 0
++let mutable audDispEv = 0
++
++let adGetPower = 1
++let adPutPower = 2
++let adSyncRate = 3
++let adGetEld = 4
++let adEvPower = 0x81
++let adEvEld = 0x84
++let adEvNotify = 0x90
++let adEldMax = 128
++let adMsgBytes = 20 + 128
++
++// registers (intel_audio_regs.h)
++let regAudCfg (t: int) = 0x65000 + t * 0x100
++let regAudMCts (t: int) = 0x65028 + t * 0x100
++let regAudPinEldCpVld = 0x650C0
++let regAudChicken = 0x65F10
++let regAudFreqCntrl = 0x65900
++let regAudPinBufCtl = 0x48414
++let regAudTsCdclkM = 0x65EA0
++let regAudTsCdclkN = 0x65EA4
++let audCfgNValueIndex = 1 <<< 29
++let audCfgNProgEnable = 1 <<< 28
++let audCfgNMask = (0xFF <<< 20) ||| (0xFFF <<< 4)
++let audCfgPixClkMask = 0xF <<< 16
++let audMCtsProgEnable = 1 <<< 20
++let audMCtsValueIndex = 1 <<< 21
++let audFreqGen12 = (2 <<< 14) ||| (1 <<< 4)          // 8T, PULLCLKS 0, BCLK 96 MHz
++let audOutEn (t: int) = 4 <<< (4 * t)
++let audEldValid (t: int) = 1 <<< (4 * t)
++
++// per transcoder (GPU proc state): output slot with audio on, or -1
++let adTrSlot : int[] = [| -1; -1; -1; -1 |]
++let adTrClk : int[] = Array.zeroCreate 4            // pixel clock, kHz
++let adTrTmds : int[] = Array.zeroCreate 4           // HDMI TMDS / port clock, kHz
++let adTrRate : int[] = Array.zeroCreate 4           // sample rate from the audio driver
++let adEld : int[] = Array.zeroCreate (4 * 128)
++let adEldLen : int[] = Array.zeroCreate 4
++let mutable adPowerRefs = 0
++let mutable adInit = 0
++let mutable adNotifies = 0
++
++let adEdid (s: int) (i: int) = mdEdidAt s i
++
++// Byte offset of the first CTA extension block, or -1.
++let adCtaBlock (s: int) =
++    let n = mdEdidLen.[s] / 128
++    let mutable b = -1
++    let mutable k = 1
++    while k < n do
++        if b < 0 && adEdid s (k * 128) = 0x02 then b <- k * 128
++        k <- k + 1
++    b
++
++// drm_detect_monitor_audio: CTA basic audio, or any audio data block.
++let adSinkHasAudio (s: int) =
++    let b = adCtaBlock s
++    if b < 0 then 0
++    elif (adEdid s (b + 3)) &&& 0x40 <> 0 then 1
++    else
++    let d = adEdid s (b + 2)
++    let mutable has = 0
++    let mutable o = b + 4
++    while o < b + d && d >= 4 do
++        let hdr = adEdid s o
++        if hdr >>> 5 = 1 then has <- 1
++        o <- o + 1 + (hdr &&& 0x1F)
++    has
++
++// drm_edid_to_eld into adEld for transcoder t: header, monitor name (0xFC
++// descriptor, up to 13 chars), SADs (at most 15), speaker allocation, AI
++// bit from the HDMI VSDB, connection type.  eld[6] (A/V sync delay) is 0:
++// no latency fields are used.
++let adBuildEld (s: int) (t: int) =
++    let e = t * adEldMax
++    let mutable i = 0
++    while i < adEldMax do
++        adEld.[e + i] <- 0
++        i <- i + 1
++    let mutable mnl = 0
++    let mutable dsc = 54
++    while dsc < 126 do
++        if mnl = 0 && adEdid s dsc = 0 && adEdid s (dsc + 1) = 0 && adEdid s (dsc + 3) = 0xFC then
++            let mutable k = 0
++            let mutable stop = 0
++            while k < 13 && stop = 0 do
++                let c = adEdid s (dsc + 5 + k)
++                if c = 0x0A then stop <- 1
++                else
++                    adEld.[e + 20 + k] <- c
++                    k <- k + 1
++            mnl <- k
++        dsc <- dsc + 18
++    let b = adCtaBlock s
++    let rev = if b >= 0 then adEdid s (b + 1) else 0
++    adEld.[e + 0] <- 2 <<< 3
++    adEld.[e + 4] <- (rev <<< 5) ||| mnl
++    adEld.[e + 16] <- adEdid s 8
++    adEld.[e + 17] <- adEdid s 9
++    adEld.[e + 18] <- adEdid s 10
++    adEld.[e + 19] <- adEdid s 11
++    let mutable sads = 0
++    let mutable ai = 0
++    if b >= 0 then
++        let d = adEdid s (b + 2)
++        let mutable o = b + 4
++        while o < b + d && d >= 4 do
++            let hdr = adEdid s o
++            let tag = hdr >>> 5
++            let len = hdr &&& 0x1F
++            if tag = 1 then
++                let mutable j = 0
++                while j + 3 <= len && sads < 15 do
++                    adEld.[e + 20 + mnl + sads * 3] <- adEdid s (o + 1 + j)
++                    adEld.[e + 21 + mnl + sads * 3] <- adEdid s (o + 2 + j)
++                    adEld.[e + 22 + mnl + sads * 3] <- adEdid s (o + 3 + j)
++                    sads <- sads + 1
++                    j <- j + 3
++            if tag = 4 && len >= 1 then adEld.[e + 7] <- adEdid s (o + 1)
++            if tag = 3 && len >= 6 && adEdid s (o + 1) = 0x03 && adEdid s (o + 2) = 0x0C && adEdid s (o + 3) = 0 then
++                if (adEdid s (o + 6)) &&& 0x80 <> 0 then ai <- 2
++            o <- o + 1 + len
++    let conn = if moIsDp s = 1 then 4 else 0
++    adEld.[e + 5] <- (sads <<< 4) ||| conn ||| ai
++    let baseline = 16 + mnl + sads * 3
++    adEld.[e + 2] <- (baseline + 3) / 4
++    adEldLen.[t] <- 4 + adEld.[e + 2] * 4
++
++// One vblank of pipe p (PIPE_FRMCOUNT), at most 100 ms.
++let adWaitVblank (p: int) =
++    let f0 = intelRd (regPipeFrmCount p)
++    let _ = mdWait (regPipeFrmCount p) (-1) (f0 + 1) 100000
++    ()
++
++// audio_config_hdmi_pixel_clock: index of the pixel clock, else 25.2 MHz.
++let adHdmiClocks : int[] =
++    [| 25175; 25200; 27000; 27027; 54000; 54054; 74176; 74250;
++       148352; 148500; 296703; 297000; 593407; 594000 |]
++let adHdmiClockIdx (clk: int) =
++    let mutable r = 1
++    let mutable i = 0
++    while i < 14 do
++        if adHdmiClocks.[i] = clk then r <- i
++        i <- i + 1
++    r
++
++// audio_config_hdmi_get_n, 24 bpp table: only 297/594 MHz TMDS (and the
++// /1.001 rates) have fixed N; everything else uses automatic N (0).
++let adHdmiN (rate: int) (tmds: int) =
++    if rate = 48000 then
++        if tmds = 296703 then 5824 elif tmds = 297000 then 5120
++        elif tmds = 593407 then 5824 elif tmds = 594000 then 6144 else 0
++    elif rate = 44100 then
++        if tmds = 296703 then 4459 elif tmds = 297000 then 4704
++        elif tmds = 593407 then 8918 elif tmds = 594000 then 9408 else 0
++    elif rate = 32000 then
++        if tmds = 296703 then 5824 elif tmds = 297000 then 3072
++        elif tmds = 593407 then 5824 elif tmds = 594000 then 3072 else 0
++    else 0
++
++// hsw_audio_config_update
++let adConfigUpdate (s: int) (t: int) =
++    if moIsDp s = 1 then
++        // DP: time stamps, hardware Maud/Naud
++        mdRmw (regAudCfg t) (audCfgNValueIndex ||| audCfgPixClkMask ||| audCfgNMask ||| audCfgNProgEnable) audCfgNValueIndex
++    else
++        let mutable v = intelRd (regAudCfg t)
++        v <- v &&& ~~~(audCfgNValueIndex ||| audCfgPixClkMask ||| audCfgNProgEnable)
++        v <- v ||| ((adHdmiClockIdx adTrClk.[t]) <<< 16)
++        let n = adHdmiN adTrRate.[t] adTrTmds.[t]
++        if n <> 0 then
++            v <- (v &&& ~~~audCfgNMask) ||| ((n >>> 12) <<< 20) ||| ((n &&& 0xFFF) <<< 4) ||| audCfgNProgEnable
++        intelWr (regAudCfg t) v
++        mdRmw (regAudMCts t) (audMCtsProgEnable ||| audMCtsValueIndex) 0
++
++let adNotify (port: int) =
++    if audDispEv <> 0 then
++        let m = msgAlloc 32
++        if m > 0 then
++            msgWriteI32 m 0 adEvNotify
++            msgWriteI32 m 4 port
++            msgWriteI32 m 8 (-1)
++            msgWriteI32 m 12 0
++            if ringTryWriteWake audDispEv m = 0 then msgRelease m
++            else adNotifies <- adNotifies + 1
++
++// intel_audio_component_init + cdclk_change_post: AUD_FREQ_CNTRL value to
++// restore at get_power; AUD_TS_CDCLK M/N on display 13+.
++let adInitOnce () =
++    if adInit = 0 then
++        adInit <- 1
++        if (mdI ()).DisplayVer >= 13 && mdCdclk > 0 then
++            intelWr regAudTsCdclkN (mdCdclk * 60 / 24000)
++            intelWr regAudTsCdclkM (60 ||| (1 <<< 31))
++
++// hsw_audio_codec_enable + intel_audio_codec_enable for output slot s on
++// pipe/transcoder p.  clk = pixel clock (kHz).
++let mdAudioOn (s: int) (p: int) (clk: int) =
++    let k = moKind.[s]
++    if p >= 0 && p < 4 && (k = 1 || k = 2) && adTrSlot.[p] < 0 && adSinkHasAudio s = 1 then
++        adInitOnce ()
++        adTrClk.[p] <- clk
++        adTrTmds.[p] <- moRate.[s]
++        mdRmw regAudPinEldCpVld 0 (audOutEn p)
++        adWaitVblank p
++        mdRmw regAudPinEldCpVld (audEldValid p) 0
++        adConfigUpdate s p
++        adBuildEld s p
++        adTrSlot.[p] <- s
++        putS "[AUDIO] "
++        mdPutSlot s
++        putS " audio on, transcoder "
++        putc (65 + p)
++        putS ", "
++        putd adEldLen.[p]
++        putS " bytes ELD\n"
++        adNotify (moPort s)
++
++// hsw_audio_codec_disable + intel_audio_codec_disable.
++let mdAudioOff (s: int) =
++    let mutable t = 0
++    while t < 4 do
++        if adTrSlot.[t] = s then
++            mdRmw (regAudCfg t) (audCfgNValueIndex ||| audCfgNMask)
++                (audCfgNProgEnable ||| (if moIsDp s = 1 then audCfgNValueIndex else 0))
++            mdRmw regAudPinEldCpVld (audEldValid t) 0
++            adWaitVblank t
++            adWaitVblank t
++            mdRmw regAudPinEldCpVld (audOutEn t) 0
++            adTrSlot.[t] <- -1
++            adEldLen.[t] <- 0
++            putS "[AUDIO] "
++            mdPutSlot s
++            putS " audio off\n"
++            adNotify (moPort s)
++        t <- t + 1
++
++// The transcoder whose audio is on for DDI port `port`, or -1.
++let adTrOfPort (port: int) =
++    let mutable r = -1
++    let mutable t = 0
++    while t < 4 do
++        if adTrSlot.[t] >= 0 && moPort adTrSlot.[t] = port then r <- t
++        t <- t + 1
++    r
++
++// Audio power: PW_3 on display 12 (tgl_pwdoms_pw_3), PW_2 on display 13
++// (xelpd_pwdoms_pw_2) hold POWER_DOMAIN_AUDIO_PLAYBACK.
++let adPowerGet () =
++    let idx = if (mdI ()).PowerWells = pwTgl then 2 else 1
++    let _ = mdWellOn regPwrCtl idx
++    let _ = mdWaitFusePg (idx + 1)
++    adInitOnce ()
++    if adPowerRefs = 0 then
++        intelWr regAudFreqCntrl audFreqGen12
++        mdRmw regAudPinBufCtl 0 (1 <<< 31)
++    adPowerRefs <- adPowerRefs + 1
++
++let adReply (kind: int) (port: int) (t: int) (arg: int) =
++    let m = msgAlloc adMsgBytes
++    if m > 0 then
++        msgWriteI32 m 0 kind
++        msgWriteI32 m 4 port
++        msgWriteI32 m 8 t
++        msgWriteI32 m 12 arg
++        msgWriteI32 m 16 0
++        if kind = adEvEld && t >= 0 then
++            msgWriteI32 m 16 adEldLen.[t]
++            let mutable i = 0
++            while i < adEldLen.[t] do
++                ptrWrite8 (m + 8 + 20 + i) adEld.[t * adEldMax + i]
++                i <- i + 1
++        if ringTryWriteWake audDispEv m = 0 then msgRelease m
++
++let adRequest (m: int) =
++    let kind = msgReadI32 m 0
++    let port = msgReadI32 m 4
++    let arg = msgReadI32 m 12
++    if kind = adGetPower then
++        adPowerGet ()
++        adReply adEvPower port (-1) mdCdclk
++    elif kind = adPutPower then
++        if adPowerRefs > 0 then adPowerRefs <- adPowerRefs - 1
++    elif kind = adSyncRate then
++        let t = adTrOfPort port
++        if t >= 0 then
++            adTrRate.[t] <- arg
++            adConfigUpdate adTrSlot.[t] t
++    elif kind = adGetEld then
++        let t = adTrOfPort port
++        adReply adEvEld port t (if t >= 0 then 1 else 0)
++
++// GPU proc: serve the audio driver's requests (called from its service tick).
++let mdAudioService () =
++    if audDispReq <> 0 && audDispEv <> 0 then
++        let mutable m = ringTryRead audDispReq
++        while m > 0 do
++            adRequest m
++            msgRelease m
++            m <- ringTryRead audDispReq
+--- a/os/intel_hpd.fs
++++ b/os/intel_hpd.fs
+@@ -326,6 +326,7 @@
+         putd moLanes.[s]
+     if m < 0 then putS " (mode not in EDID)"
+     nl ()
++    mdAudioOn s p mpClk.[p]
+     1
+ 
+ let mdAdoptFirmware () =
+@@ -587,6 +588,7 @@
+             mdHpdStarted <- 1
+             putS "[HPD] hotplug service started (GPU proc)\n"
+         mdHpdPoll ()
++    mdAudioService ()
+ 
+ // ----------------------------------------------------------------------------
+ // Orderly shutdown (all outputs off, PLLs off) so a later driver (Linux)
+--- a/os/intel_modeset.fs
++++ b/os/intel_modeset.fs
+@@ -651,6 +651,7 @@
+     if ok = 1 then
+         mdPlaneOn p
+         if moKind.[s] = 4 then mdEdpBacklight ()
++        mdAudioOn s p (mdModeClk s m)
+     mdLogEnable s p m ok
+     if ok = 0 then
+         mpSlot.[p] <- -1
+@@ -661,6 +662,7 @@
+ let mdDisable (s: int) =
+     let p = moPipe.[s]
+     if p >= 0 then
++        mdAudioOff s
+         if moKind.[s] = 4 && intelBlc >= 0 then intelPanelPowerOff ()
+         mdPlaneOff p
+         intelWr (regTransConf p) 0

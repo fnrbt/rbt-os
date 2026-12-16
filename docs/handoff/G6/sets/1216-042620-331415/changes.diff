@@ -1,0 +1,1741 @@
+--- a/fakegpu/Core/Blt.fs
++++ b/fakegpu/Core/Blt.fs
+@@ -215,3 +215,62 @@
+                 if w <= 0 || h <= 0 then Done 100L
+                 else Done(fillRect mem sp dst (x1 + xo) (y1 + yo) w h color 0xF0 [| true |])
+     | _ -> Unsupported $"2D opcode 0x{op:x2} (dw0=0x{c.[0]:x8}, {c.Length} dwords)"
++
++/// XY_CTRL_SURF_COPY_BLT (Xe-HP flat CCS, DG2 only; i915 intel_migrate.c
++/// emit_copy_ccs, intel_gpu_commands.h): copy (dw0 17:8)+1 blocks of 256
++/// CCS bytes.  Each side is DIRECT (dw0 bit 21 src / 20 dst = 1: plain
++/// memory at the address) or INDIRECT (0: the CCS metadata of the LMEM main
++/// surface at the address, 1 CCS byte per 256 main bytes).  Addresses: dw1 +
++/// dw2[15:0] (source), dw3 + dw4[15:0] (destination).
++///
++/// Flat CCS lives in LMEM at XEHP_FLAT_CCS_BASE_ADDR (`ccsBase`, LMEM
++/// offset); the model places the CCS byte of LMEM offset p at
++/// ccsBase + p/256.  The real interleaving of that region is not public
++/// (declared gap): it is only reached through this command, so the
++/// mapping is self-consistent.  The model never compresses (main data stays
++/// uncompressed), so CCS bytes only change through this command.
++let ctrlSurfCopy (mem: GtMem) (sp: Space) (ccsBase: uint64) (c: uint32[]) : BltResult =
++    let dw i = if i < c.Length then c.[i] else 0u
++    let bytes = (int ((dw 0 >>> 8) &&& 0x3FFu) + 1) * 256
++    let srcDirect = dw 0 &&& (1u <<< 21) <> 0u
++    let dstDirect = dw 0 &&& (1u <<< 20) <> 0u
++    let src = addr (dw 1) (dw 2 &&& 0xFFFFu)
++    let dst = addr (dw 3) (dw 4 &&& 0xFFFFu)
++    // CCS address (tagged LMEM) of the n-th CCS byte of the main surface at va.
++    let ccsOf (va: uint64) (n: int) =
++        let mainVa = va + uint64 n * 256UL
++        let r = mem.Walk(sp, mainVa &&& ~~~0xFFFUL)
++        if r = UInt64.MaxValue || not (Mem.isLocal r) then None
++        else
++            let p = ((r &&& ~~~1UL) &&& ~~~Mem.LocalTag) + (mainVa &&& 0xFFFUL)
++            Some((ccsBase + p / 256UL) ||| Mem.LocalTag)
++    let buf = Array.zeroCreate<byte> bytes
++    let mutable ok = true
++    if srcDirect then ok <- mem.Read(sp, src, buf, 0, bytes)
++    else
++        // 16 CCS bytes per 4 KiB main page: contiguous within a page.
++        let mutable n = 0
++        while ok && n < bytes do
++            match ccsOf src n with
++            | Some a ->
++                let k = min (bytes - n) 16
++                let page = mem.PhysPage a
++                if isNull page then ok <- false
++                else Buffer.BlockCopy(page, int (a &&& 0xFFFUL), buf, n, k)
++                n <- n + k
++            | None -> ok <- false
++    let kind (d: bool) = if d then "direct" else "indirect"
++    if not ok then Unsupported("XY_CTRL_SURF_COPY_BLT source 0x" + src.ToString("x") + " (" + kind srcDirect + ") not in LMEM / unmapped")
++    else
++        if dstDirect then ok <- mem.Write(sp, dst, buf, 0, bytes)
++        else
++            let mutable n = 0
++            while ok && n < bytes do
++                match ccsOf dst n with
++                | Some a ->
++                    let k = min (bytes - n) 16
++                    mem.PhysWrite(a, buf, n, k)
++                    n <- n + k
++                | None -> ok <- false
++        if ok then Done(costOf (int64 bytes))
++        else Unsupported("XY_CTRL_SURF_COPY_BLT destination 0x" + dst.ToString("x") + " (" + kind dstDirect + ") not in LMEM / unmapped")
+--- a/fakegpu/Core/CmdTableXeHp.fs
++++ b/fakegpu/Core/CmdTableXeHp.fs
+@@ -0,0 +1,249 @@
++/// GENERATED from Mesa src/intel/genxml gen125.xml (Xe-HP / DG2, with its imports),
++/// the same way as CmdTable.fs (gen120): every command-type 2/3 instruction
++/// (dw0 mask, dw0 value, DWord Length mask, length bias, engines: 1 render,
++/// 2 blitter, 4 video, name).  Generator: trackG3/tools/gentab2.py on
++/// gen125.xml (scratch).  Do not edit by hand.
++module FakeGpu.CmdTableXeHp
++
++let cmd3d : struct (uint32 * uint32 * uint32 * int * int * string)[] =
++    [|
++        struct (0xffff0000u, 0x61010000u, 0xffu, 2, 1, "STATE_BASE_ADDRESS")
++        struct (0xffff0000u, 0x61020000u, 0xffu, 2, 1, "STATE_SIP")
++        struct (0xffff0000u, 0x61050000u, 0xffu, 2, 1, "STATE_COMPUTE_MODE")
++        struct (0xffff0000u, 0x61060000u, 0xffu, 2, 1, "3DSTATE_BTD")
++        struct (0xffff0000u, 0x68000000u, 0x3fu, 1, 4, "MFX_WAIT")
++        struct (0xffff0000u, 0x680b0000u, 0x0u, 1, 1, "3DSTATE_VF_STATISTICS")
++        struct (0xffff0000u, 0x69040000u, 0x0u, 1, 1, "PIPELINE_SELECT")
++        struct (0xf8ff0000u, 0x70000000u, 0xfffu, 2, 4, "MFX_VP8_PIC_STATE")
++        struct (0xffff0000u, 0x70000000u, 0xfffu, 2, 4, "MFX_PIPE_MODE_SELECT")
++        struct (0xffff0000u, 0x70010000u, 0xfffu, 2, 4, "MFX_SURFACE_STATE")
++        struct (0xffff0000u, 0x70020000u, 0xfffu, 2, 4, "MFX_PIPE_BUF_ADDR_STATE")
++        struct (0xffff0000u, 0x70030000u, 0xfffu, 2, 4, "MFX_IND_OBJ_BASE_ADDR_STATE")
++        struct (0xffff0000u, 0x70040000u, 0xfffu, 2, 4, "MFX_BSP_BUF_BASE_ADDR_STATE")
++        struct (0xffff0000u, 0x70060000u, 0xfffu, 2, 4, "MFX_STATE_POINTER")
++        struct (0xffff0000u, 0x70070000u, 0xfffu, 2, 4, "MFX_QM_STATE")
++        struct (0xf87f0000u, 0x70080000u, 0xfffu, 2, 4, "VDENC_WEIGHTSOFFSETS_STATE")
++        struct (0xffff0000u, 0x70080000u, 0xfffu, 2, 4, "MFX_FQM_STATE")
++        struct (0xf87f0000u, 0x70090000u, 0xfffu, 2, 4, "VDENC_CMD2")
++        struct (0xffff0000u, 0x70090000u, 0xfffu, 2, 4, "MFX_DBK_OBJECT")
++        struct (0xf87f0000u, 0x700a0000u, 0xfffu, 2, 4, "VD_CONTROL_STATE")
++        struct (0xf87f0000u, 0x700b0000u, 0xfffu, 2, 4, "VDENC_CONTROL_STATE")
++        struct (0xf8ff0000u, 0x70280000u, 0xfffu, 2, 4, "MFD_VP8_BSD_OBJECT")
++        struct (0xffff0000u, 0x70290000u, 0xfffu, 2, 4, "MFD_IT_OBJECT")
++        struct (0xffff0000u, 0x70480000u, 0xfffu, 2, 4, "MFX_PAK_INSERT_OBJECT")
++        struct (0xffff0000u, 0x704a0000u, 0xfffu, 2, 4, "MFX_STITCH_OBJECT")
++        struct (0xffff0000u, 0x70800000u, 0xfffu, 2, 4, "VDENC_PIPE_MODE_SELECT")
++        struct (0xffff0000u, 0x70810000u, 0xfffu, 2, 4, "VDENC_SRC_SURFACE_STATE")
++        struct (0xffff0000u, 0x70820000u, 0xfffu, 2, 4, "VDENC_REF_SURFACE_STATE")
++        struct (0xffff0000u, 0x70830000u, 0xfffu, 2, 4, "VDENC_DS_REF_SURFACE_STATE")
++        struct (0xffff0000u, 0x70840000u, 0xfffu, 2, 4, "VDENC_PIPE_BUF_ADDR_STATE")
++        struct (0xffff0000u, 0x70850000u, 0xfffu, 2, 4, "VDENC_AVC_IMG_STATE")
++        struct (0xffff0000u, 0x70850000u, 0xfffu, 2, 4, "VDENC_IMG_STATE")
++        struct (0xffff0000u, 0x70860000u, 0xfffu, 2, 4, "VDENC_CONST_QPT_STATE")
++        struct (0xffff0000u, 0x70870000u, 0xfffu, 2, 4, "VDENC_WALKER_STATE")
++        struct (0xffff0000u, 0x708a0000u, 0xfffu, 2, 4, "VDENC_CMD1")
++        struct (0xffff0000u, 0x708a0000u, 0xfffu, 2, 4, "VDENC_CMD3")
++        struct (0xffff0000u, 0x708c0000u, 0xfffu, 2, 4, "VDENC_AVC_SLICE_STATE")
++        struct (0xffff0000u, 0x708d0000u, 0xfffu, 2, 4, "VDENC_HEVC_VP9_TILE_SLICE_STATE")
++        struct (0xffff0000u, 0x71000000u, 0xfffu, 2, 4, "MFX_AVC_IMG_STATE")
++        struct (0xffff0000u, 0x71020000u, 0xfffu, 2, 4, "MFX_AVC_DIRECTMODE_STATE")
++        struct (0xffff0000u, 0x71030000u, 0xfffu, 2, 4, "MFX_AVC_SLICE_STATE")
++        struct (0xffff0000u, 0x71040000u, 0xfffu, 2, 4, "MFX_AVC_REF_IDX_STATE")
++        struct (0xffff0000u, 0x71050000u, 0xfffu, 2, 4, "MFX_AVC_WEIGHTOFFSET_STATE")
++        struct (0xffff0000u, 0x71250000u, 0xfffu, 2, 4, "MFD_AVC_PICID_STATE")
++        struct (0xffff0000u, 0x71260000u, 0xfffu, 2, 4, "MFD_AVC_DPB_STATE")
++        struct (0xffff0000u, 0x71270000u, 0xfffu, 2, 4, "MFD_AVC_SLICEADDR")
++        struct (0xffff0000u, 0x71280000u, 0xfffu, 2, 4, "MFD_AVC_BSD_OBJECT")
++        struct (0xffff0000u, 0x71490000u, 0xfffu, 2, 4, "MFC_AVC_PAK_OBJECT")
++        struct (0xffff0000u, 0x71800000u, 0xfffu, 2, 4, "AVP_PIPE_MODE_SELECT")
++        struct (0xffff0000u, 0x71810000u, 0xfffu, 2, 4, "AVP_SURFACE_STATE")
++        struct (0xffff0000u, 0x71820000u, 0xfffu, 2, 4, "AVP_PIPE_BUF_ADDR_STATE")
++        struct (0xffff0000u, 0x71830000u, 0xfffu, 2, 4, "AVP_IND_OBJ_BASE_ADDR_STATE")
++        struct (0xffff0000u, 0x718a0000u, 0xfffu, 2, 4, "AVP_VD_CONTROL_STATE")
++        struct (0xffff0000u, 0x71920000u, 0xfffu, 2, 4, "AVP_INTER_PRED_STATE")
++        struct (0xffff0000u, 0x71950000u, 0xfffu, 2, 4, "AVP_TILE_CODING")
++        struct (0xffff0000u, 0x71a00000u, 0xfffu, 2, 4, "AVP_BSD_OBJECT")
++        struct (0xffff0000u, 0x71a20000u, 0xfffu, 2, 4, "AVP_PAK_INSERT_OBJECT")
++        struct (0xffff0000u, 0x71b00000u, 0xfffu, 2, 4, "AVP_PIC_STATE")
++        struct (0xffff0000u, 0x71b20000u, 0xfffu, 2, 4, "AVP_SEGMENT_STATE")
++        struct (0xffff0000u, 0x71b30000u, 0xfffu, 2, 4, "AVP_INLOOP_FILTER_STATE")
++        struct (0xffff0000u, 0x72000000u, 0xffu, 2, 1, "CFE_STATE")
++        struct (0xffff0000u, 0x72010000u, 0xfffu, 2, 4, "MFX_VC1_PRED_PIPE_STATE")
++        struct (0xffff0000u, 0x72020000u, 0xfffu, 2, 4, "MFX_VC1_DIRECTMODE_STATE")
++        struct (0xffff0000u, 0x72080000u, 0xffu, 2, 1, "COMPUTE_WALKER")
++        struct (0xffff0000u, 0x72200000u, 0xfffu, 2, 4, "MFD_VC1_SHORT_PIC_STATE")
++        struct (0xffff0000u, 0x72210000u, 0xfffu, 2, 4, "MFD_VC1_LONG_PIC_STATE")
++        struct (0xffff0000u, 0x72280000u, 0xfffu, 2, 4, "MFD_VC1_BSD_OBJECT")
++        struct (0xffff0000u, 0x73000000u, 0xfffu, 2, 4, "MFX_MPEG2_PIC_STATE")
++        struct (0xffff0000u, 0x73280000u, 0xfffu, 2, 4, "MFD_MPEG2_BSD_OBJECT")
++        struct (0xffff0000u, 0x73430000u, 0xfffu, 2, 4, "MFC_MPEG2_SLICEGROUP_STATE")
++        struct (0xffff0000u, 0x73490000u, 0xfffu, 2, 4, "MFC_MPEG2_PAK_OBJECT")
++        struct (0xff800000u, 0x73800000u, 0xfffu, 2, 4, "HCP_TILE_STATE")
++        struct (0xffff0000u, 0x73800000u, 0xfffu, 2, 4, "HCP_PIPE_MODE_SELECT")
++        struct (0xffff0000u, 0x73810000u, 0xfffu, 2, 4, "HCP_SURFACE_STATE")
++        struct (0xffff0000u, 0x73820000u, 0xfffu, 2, 4, "HCP_PIPE_BUF_ADDR_STATE")
++        struct (0xffff0000u, 0x73830000u, 0xfffu, 2, 4, "HCP_IND_OBJ_BASE_ADDR_STATE")
++        struct (0xffff0000u, 0x73840000u, 0xfffu, 2, 4, "HCP_QM_STATE")
++        struct (0xffff0000u, 0x73850000u, 0xfffu, 2, 4, "HCP_FQM_STATE")
++        struct (0xffff0000u, 0x73880000u, 0xfffu, 2, 4, "HEVC_VP9_RDOQ_STATE")
++        struct (0xffff0000u, 0x73900000u, 0xfffu, 2, 4, "HCP_PIC_STATE")
++        struct (0xffff0000u, 0x73920000u, 0xfffu, 2, 4, "HCP_REF_IDX_STATE")
++        struct (0xffff0000u, 0x73930000u, 0xfffu, 2, 4, "HCP_WEIGHTOFFSET_STATE")
++        struct (0xffff0000u, 0x73940000u, 0xfffu, 2, 4, "HCP_SLICE_STATE")
++        struct (0xffff0000u, 0x73950000u, 0xfffu, 1, 4, "HCP_TILE_CODING")
++        struct (0xffff0000u, 0x73950000u, 0xfffu, 2, 4, "HCP_RDOQ_STATE")
++        struct (0xffff0000u, 0x73a00000u, 0xfffu, 2, 4, "HCP_BSD_OBJECT")
++        struct (0xffff0000u, 0x73a10000u, 0xfffu, 2, 4, "HCP_PAK_OBJECT")
++        struct (0xffff0000u, 0x73a20000u, 0xfffu, 2, 4, "HCP_PAK_INSERT_OBJECT")
++        struct (0xffff0000u, 0x73b00000u, 0xfffu, 2, 4, "HCP_VP9_PIC_STATE")
++        struct (0xffff0000u, 0x73b20000u, 0xfffu, 2, 4, "HCP_VP9_SEGMENT_STATE")
++        struct (0xffff0000u, 0x73b50000u, 0xfffu, 2, 4, "HCP_VP9_PAK_OBJECT")
++        struct (0xffff0000u, 0x74410000u, 0xfffu, 2, 4, "MFX_VP8_ENCODER_CFG")
++        struct (0xffff0000u, 0x74430000u, 0xfffu, 2, 4, "MFX_VP8_BSP_BUF_BASE_ADDR_STATE")
++        struct (0xffff0000u, 0x74490000u, 0xfffu, 2, 4, "MFX_VP8_PAK_OBJECT")
++        struct (0xffff0000u, 0x75000000u, 0xfffu, 2, 4, "SFC_LOCK")
++        struct (0xffff0000u, 0x75010000u, 0xfffu, 2, 4, "SFC_STATE")
++        struct (0xffff0000u, 0x75020000u, 0xfffu, 2, 4, "SFC_AVS_STATE")
++        struct (0xffff0000u, 0x75030000u, 0xfffu, 2, 4, "SFC_IEF_STATE")
++        struct (0xffff0000u, 0x75040000u, 0xfffu, 2, 4, "SFC_FRAME_START")
++        struct (0xffff0000u, 0x75050000u, 0xfffu, 2, 4, "SFC_AVS_LUMA_COEFF_TABLE")
++        struct (0xffff0000u, 0x75060000u, 0xfffu, 2, 4, "SFC_AVS_CHROMA_COEFF_TABLE")
++        struct (0xffff0000u, 0x75800000u, 0xfffu, 2, 4, "HUC_PIPE_MODE_SELECT")
++        struct (0xffff0000u, 0x75810000u, 0xfffu, 2, 4, "HUC_IMEM_STATE")
++        struct (0xffff0000u, 0x75820000u, 0xfffu, 2, 4, "HUC_DMEM_STATE")
++        struct (0xffff0000u, 0x75830000u, 0xfffu, 2, 4, "HUC_CFG_STATE")
++        struct (0xffff0000u, 0x75840000u, 0xfffu, 2, 4, "HUC_VIRTUAL_ADDR_STATE")
++        struct (0xffff0000u, 0x75850000u, 0xfffu, 2, 4, "HUC_IND_OBJ_BASE_ADDR_STATE")
++        struct (0xffff0000u, 0x75a00000u, 0xfffu, 2, 4, "HUC_STREAM_OBJECT")
++        struct (0xffff0000u, 0x75a10000u, 0xfffu, 2, 4, "HUC_START")
++        struct (0xffff0000u, 0x77000000u, 0xfffu, 2, 4, "MFX_JPEG_PIC_STATE")
++        struct (0xffff0000u, 0x77020000u, 0xfffu, 2, 4, "MFX_JPEG_HUFF_TABLE_STATE")
++        struct (0xffff0000u, 0x77280000u, 0xfffu, 2, 4, "MFD_JPEG_BSD_OBJECT")
++        struct (0xffff0000u, 0x77430000u, 0xfffu, 2, 4, "MFC_JPEG_HUFF_TABLE_STATE")
++        struct (0xffff0000u, 0x77490000u, 0xfffu, 2, 4, "MFC_JPEG_SCAN_OBJECT")
++        struct (0xffff0000u, 0x77800000u, 0xfffu, 2, 4, "VD_PIPELINE_FLUSH")
++        struct (0xffff0000u, 0x78040000u, 0xffu, 2, 1, "3DSTATE_CLEAR_PARAMS")
++        struct (0xffff0000u, 0x78050000u, 0xffu, 2, 1, "3DSTATE_DEPTH_BUFFER")
++        struct (0xffff0000u, 0x78060000u, 0xffu, 2, 1, "3DSTATE_STENCIL_BUFFER")
++        struct (0xffff0000u, 0x78070000u, 0xffu, 2, 1, "3DSTATE_HIER_DEPTH_BUFFER")
++        struct (0xffff0000u, 0x78080000u, 0xffu, 2, 1, "3DSTATE_VERTEX_BUFFERS")
++        struct (0xffff0000u, 0x78090000u, 0xffu, 2, 1, "3DSTATE_VERTEX_ELEMENTS")
++        struct (0xffff0000u, 0x780a0000u, 0xffu, 2, 1, "3DSTATE_INDEX_BUFFER")
++        struct (0xffff0000u, 0x780c0000u, 0xffu, 2, 1, "3DSTATE_VF")
++        struct (0xffff0000u, 0x780d0000u, 0xffu, 2, 1, "3DSTATE_MULTISAMPLE")
++        struct (0xffff0000u, 0x780e0000u, 0xffu, 2, 1, "3DSTATE_CC_STATE_POINTERS")
++        struct (0xffff0000u, 0x780f0000u, 0xffu, 2, 1, "3DSTATE_SCISSOR_STATE_POINTERS")
++        struct (0xffff0000u, 0x78100000u, 0xffu, 2, 1, "3DSTATE_VS")
++        struct (0xffff0000u, 0x78110000u, 0xffu, 2, 1, "3DSTATE_GS")
++        struct (0xffff0000u, 0x78120000u, 0xffu, 2, 1, "3DSTATE_CLIP")
++        struct (0xffff0000u, 0x78130000u, 0xffu, 2, 1, "3DSTATE_SF")
++        struct (0xffff0000u, 0x78140000u, 0xffu, 2, 1, "3DSTATE_WM")
++        struct (0xffff0000u, 0x78150000u, 0xffu, 2, 1, "3DSTATE_CONSTANT_VS")
++        struct (0xffff0000u, 0x78160000u, 0xffu, 2, 1, "3DSTATE_CONSTANT_GS")
++        struct (0xffff0000u, 0x78170000u, 0xffu, 2, 1, "3DSTATE_CONSTANT_PS")
++        struct (0xffff0000u, 0x78180000u, 0xffu, 2, 1, "3DSTATE_SAMPLE_MASK")
++        struct (0xffff0000u, 0x78190000u, 0xffu, 2, 1, "3DSTATE_CONSTANT_HS")
++        struct (0xffff0000u, 0x781a0000u, 0xffu, 2, 1, "3DSTATE_CONSTANT_DS")
++        struct (0xffff0000u, 0x781b0000u, 0xffu, 2, 1, "3DSTATE_HS")
++        struct (0xffff0000u, 0x781c0000u, 0xffu, 2, 1, "3DSTATE_TE")
++        struct (0xffff0000u, 0x781d0000u, 0xffu, 2, 1, "3DSTATE_DS")
++        struct (0xffff0000u, 0x781e0000u, 0xffu, 2, 1, "3DSTATE_STREAMOUT")
++        struct (0xffff0000u, 0x781f0000u, 0xffu, 2, 1, "3DSTATE_SBE")
++        struct (0xffff0000u, 0x78200000u, 0xffu, 2, 1, "3DSTATE_PS")
++        struct (0xffff0000u, 0x78210000u, 0xffu, 2, 1, "3DSTATE_VIEWPORT_STATE_POINTERS_SF_CLIP")
++        struct (0xffff0000u, 0x78220000u, 0xffffu, 2, 1, "3DSTATE_CPS_POINTERS")
++        struct (0xffff0000u, 0x78230000u, 0xffu, 2, 1, "3DSTATE_VIEWPORT_STATE_POINTERS_CC")
++        struct (0xffff0000u, 0x78240000u, 0xffu, 2, 1, "3DSTATE_BLEND_STATE_POINTERS")
++        struct (0xffff0000u, 0x78260000u, 0xffu, 2, 1, "3DSTATE_BINDING_TABLE_POINTERS_VS")
++        struct (0xffff0000u, 0x78270000u, 0xffu, 2, 1, "3DSTATE_BINDING_TABLE_POINTERS_HS")
++        struct (0xffff0000u, 0x78280000u, 0xffu, 2, 1, "3DSTATE_BINDING_TABLE_POINTERS_DS")
++        struct (0xffff0000u, 0x78290000u, 0xffu, 2, 1, "3DSTATE_BINDING_TABLE_POINTERS_GS")
++        struct (0xffff0000u, 0x782a0000u, 0xffu, 2, 1, "3DSTATE_BINDING_TABLE_POINTERS_PS")
++        struct (0xffff0000u, 0x782b0000u, 0xffu, 2, 1, "3DSTATE_SAMPLER_STATE_POINTERS_VS")
++        struct (0xffff0000u, 0x782c0000u, 0xffu, 2, 1, "3DSTATE_SAMPLER_STATE_POINTERS_HS")
++        struct (0xffff0000u, 0x782d0000u, 0xffu, 2, 1, "3DSTATE_SAMPLER_STATE_POINTERS_DS")
++        struct (0xffff0000u, 0x782e0000u, 0xffu, 2, 1, "3DSTATE_SAMPLER_STATE_POINTERS_GS")
++        struct (0xffff0000u, 0x782f0000u, 0xffu, 2, 1, "3DSTATE_SAMPLER_STATE_POINTERS_PS")
++        struct (0xffff0000u, 0x78300000u, 0xffu, 2, 1, "3DSTATE_URB_VS")
++        struct (0xffff0000u, 0x78310000u, 0xffu, 2, 1, "3DSTATE_URB_HS")
++        struct (0xffff0000u, 0x78320000u, 0xffu, 2, 1, "3DSTATE_URB_DS")
++        struct (0xffff0000u, 0x78330000u, 0xffu, 2, 1, "3DSTATE_URB_GS")
++        struct (0xffff0000u, 0x78340000u, 0xffu, 2, 1, "3DSTATE_GATHER_CONSTANT_VS")
++        struct (0xffff0000u, 0x78350000u, 0xffu, 2, 1, "3DSTATE_GATHER_CONSTANT_GS")
++        struct (0xffff0000u, 0x78360000u, 0xffu, 2, 1, "3DSTATE_GATHER_CONSTANT_HS")
++        struct (0xffff0000u, 0x78370000u, 0xffu, 2, 1, "3DSTATE_GATHER_CONSTANT_DS")
++        struct (0xffff0000u, 0x78380000u, 0xffu, 2, 1, "3DSTATE_GATHER_CONSTANT_PS")
++        struct (0xffff0000u, 0x78430000u, 0x1ffu, 2, 1, "3DSTATE_BINDING_TABLE_EDIT_VS")
++        struct (0xffff0000u, 0x78440000u, 0x1ffu, 2, 1, "3DSTATE_BINDING_TABLE_EDIT_GS")
++        struct (0xffff0000u, 0x78450000u, 0x1ffu, 2, 1, "3DSTATE_BINDING_TABLE_EDIT_HS")
++        struct (0xffff0000u, 0x78460000u, 0x1ffu, 2, 1, "3DSTATE_BINDING_TABLE_EDIT_DS")
++        struct (0xffff0000u, 0x78470000u, 0x1ffu, 2, 1, "3DSTATE_BINDING_TABLE_EDIT_PS")
++        struct (0xffff0000u, 0x78490000u, 0xffu, 2, 1, "3DSTATE_VF_INSTANCING")
++        struct (0xffff0000u, 0x784a0000u, 0xffu, 2, 1, "3DSTATE_VF_SGVS")
++        struct (0xffff0000u, 0x784b0000u, 0xffu, 2, 1, "3DSTATE_VF_TOPOLOGY")
++        struct (0xffff0000u, 0x784c0000u, 0xffu, 2, 1, "3DSTATE_WM_CHROMAKEY")
++        struct (0xffff0000u, 0x784d0000u, 0xffu, 2, 1, "3DSTATE_PS_BLEND")
++        struct (0xffff0000u, 0x784e0000u, 0xffu, 2, 1, "3DSTATE_WM_DEPTH_STENCIL")
++        struct (0xffff0000u, 0x784f0000u, 0xffu, 2, 1, "3DSTATE_PS_EXTRA")
++        struct (0xffff0000u, 0x78500000u, 0xffu, 2, 1, "3DSTATE_RASTER")
++        struct (0xffff0000u, 0x78510000u, 0xffu, 2, 1, "3DSTATE_SBE_SWIZ")
++        struct (0xffff0000u, 0x78520000u, 0xffu, 2, 1, "3DSTATE_WM_HZ_OP")
++        struct (0xffff0000u, 0x78540000u, 0xffu, 2, 1, "3DSTATE_RS_CONSTANT_POINTER")
++        struct (0xffff0000u, 0x78550000u, 0xffu, 2, 1, "3DSTATE_VF_COMPONENT_PACKING")
++        struct (0xffff0000u, 0x78560000u, 0xffu, 2, 1, "3DSTATE_VF_SGVS_2")
++        struct (0xffff0000u, 0x78570000u, 0xffu, 2, 1, "3DSTATE_VFG")
++        struct (0xffff0000u, 0x78580000u, 0xffu, 2, 1, "3DSTATE_URB_ALLOC_VS")
++        struct (0xffff0000u, 0x78590000u, 0xffu, 2, 1, "3DSTATE_URB_ALLOC_HS")
++        struct (0xffff0000u, 0x785a0000u, 0xffu, 2, 1, "3DSTATE_URB_ALLOC_DS")
++        struct (0xffff0000u, 0x785b0000u, 0xffu, 2, 1, "3DSTATE_URB_ALLOC_GS")
++        struct (0xffff0000u, 0x78600000u, 0xffu, 2, 1, "3DSTATE_SO_BUFFER_INDEX_0")
++        struct (0xffff0000u, 0x78610000u, 0xffu, 2, 1, "3DSTATE_SO_BUFFER_INDEX_1")
++        struct (0xffff0000u, 0x78620000u, 0xffu, 2, 1, "3DSTATE_SO_BUFFER_INDEX_2")
++        struct (0xffff0000u, 0x78630000u, 0xffu, 2, 1, "3DSTATE_SO_BUFFER_INDEX_3")
++        struct (0xffff0000u, 0x786c0000u, 0xffu, 2, 1, "3DSTATE_PRIMITIVE_REPLICATION")
++        struct (0xffff0000u, 0x786d0000u, 0xffu, 2, 1, "3DSTATE_CONSTANT_ALL")
++        struct (0xffff0000u, 0x786e0000u, 0xffu, 2, 1, "3DSTATE_TBIMR_TILE_PASS_INFO")
++        struct (0xffff0000u, 0x78710000u, 0x0u, 2, 1, "3DSTATE_DEPTH_BOUNDS")
++        struct (0xffff0000u, 0x78770000u, 0xffu, 2, 1, "3DSTATE_MESH_CONTROL")
++        struct (0xffff0000u, 0x78780000u, 0xffu, 2, 1, "3DSTATE_MESH_DISTRIB")
++        struct (0xffff0000u, 0x78790000u, 0xffu, 2, 1, "3DSTATE_TASK_REDISTRIB")
++        struct (0xffff0000u, 0x787a0000u, 0xffu, 2, 1, "3DSTATE_MESH_SHADER")
++        struct (0xffff0000u, 0x787b0000u, 0xffu, 2, 1, "3DSTATE_MESH_SHADER_DATA")
++        struct (0xffff0000u, 0x787c0000u, 0xffu, 2, 1, "3DSTATE_TASK_CONTROL")
++        struct (0xffff0000u, 0x787d0000u, 0xffu, 2, 1, "3DSTATE_TASK_SHADER")
++        struct (0xffff0000u, 0x787e0000u, 0xffu, 2, 1, "3DSTATE_TASK_SHADER_DATA")
++        struct (0xffff0000u, 0x787f0000u, 0xffu, 2, 1, "3DSTATE_URB_ALLOC_MESH")
++        struct (0xffff0000u, 0x78800000u, 0xffu, 2, 1, "3DSTATE_URB_ALLOC_TASK")
++        struct (0xffff0000u, 0x78810000u, 0xffu, 2, 1, "3DSTATE_CLIP_MESH")
++        struct (0xffff0000u, 0x78820000u, 0xffu, 2, 1, "3DSTATE_SBE_MESH")
++        struct (0xffff0000u, 0x78830000u, 0xffu, 2, 1, "3DSTATE_CPSIZE_CONTROL_BUFFER")
++        struct (0xffff0000u, 0x79000000u, 0xffu, 2, 1, "3DSTATE_DRAWING_RECTANGLE")
++        struct (0xffff0000u, 0x79020000u, 0xffu, 2, 1, "3DSTATE_SAMPLER_PALETTE_LOAD0")
++        struct (0xffff0000u, 0x79040000u, 0xffu, 2, 1, "3DSTATE_CHROMA_KEY")
++        struct (0xffff0000u, 0x79060000u, 0xffu, 2, 1, "3DSTATE_POLY_STIPPLE_OFFSET")
++        struct (0xffff0000u, 0x79070000u, 0xffu, 2, 1, "3DSTATE_POLY_STIPPLE_PATTERN")
++        struct (0xffff0000u, 0x79080000u, 0xffu, 2, 1, "3DSTATE_LINE_STIPPLE")
++        struct (0xffff0000u, 0x790a0000u, 0xffu, 2, 1, "3DSTATE_AA_LINE_PARAMETERS")
++        struct (0xffff0000u, 0x790c0000u, 0xffu, 2, 1, "3DSTATE_SAMPLER_PALETTE_LOAD1")
++        struct (0xffff0000u, 0x79110000u, 0xffu, 2, 1, "3DSTATE_MONOFILTER_SIZE")
++        struct (0xffff0000u, 0x79120000u, 0xffu, 2, 1, "3DSTATE_PUSH_CONSTANT_ALLOC_VS")
++        struct (0xffff0000u, 0x79130000u, 0xffu, 2, 1, "3DSTATE_PUSH_CONSTANT_ALLOC_HS")
++        struct (0xffff0000u, 0x79140000u, 0xffu, 2, 1, "3DSTATE_PUSH_CONSTANT_ALLOC_DS")
++        struct (0xffff0000u, 0x79150000u, 0xffu, 2, 1, "3DSTATE_PUSH_CONSTANT_ALLOC_GS")
++        struct (0xffff0000u, 0x79170000u, 0x1ffu, 2, 1, "3DSTATE_SO_DECL_LIST")
++        struct (0xffff0000u, 0x79180000u, 0xffu, 2, 1, "3DSTATE_SO_BUFFER")
++        struct (0xffff0000u, 0x79190000u, 0xffu, 2, 1, "3DSTATE_BINDING_TABLE_POOL_ALLOC")
++        struct (0xffff0000u, 0x791a0000u, 0xffu, 2, 1, "3DSTATE_GATHER_POOL_ALLOC")
++        struct (0xffff0000u, 0x791c0000u, 0xffu, 2, 1, "3DSTATE_SAMPLE_PATTERN")
++        struct (0xffff0000u, 0x791d0000u, 0xffu, 2, 1, "3DSTATE_URB_CLEAR")
++        struct (0xffff0000u, 0x791e0000u, 0xffu, 2, 1, "3DSTATE_3D_MODE")
++        struct (0xffff0000u, 0x791f0000u, 0xffu, 2, 1, "3DSTATE_SUBSLICE_HASH_TABLE")
++        struct (0xffff0000u, 0x79200000u, 0xffu, 2, 1, "3DSTATE_SLICE_TABLE_STATE_POINTERS")
++        struct (0xffff0000u, 0x7a000000u, 0xffu, 2, 1, "PIPE_CONTROL")
++        struct (0xffff0000u, 0x7b000000u, 0xffu, 2, 1, "3DPRIMITIVE")
++        struct (0xffff0000u, 0x7b000000u, 0xffu, 2, 1, "3DPRIMITIVE_EXTENDED")
++        struct (0xffff0000u, 0x7b010000u, 0xffu, 2, 1, "3DMESH_1D")
++        struct (0xffff0000u, 0x7b020000u, 0xffu, 2, 1, "3DMESH_3D")
++        struct (0xffff0000u, 0x7c000000u, 0xffu, 2, 1, "EXECUTE_INDIRECT_DRAW")
++        struct (0xffff0000u, 0x7c010000u, 0xffu, 2, 1, "EXECUTE_INDIRECT_DISPATCH")
++    |]
+--- a/fakegpu/Core/Cs.fs
++++ b/fakegpu/Core/Cs.fs
+@@ -153,6 +153,9 @@
+ type Eng(def: EngineDef, idx: int) =
+     member _.Def = def
+     member _.Idx = idx
++    /// Command set of the engine's GT: Gen12 (gen120.xml) or, on Xe-HP
++    /// (DG2, graphics 12.55), gen125.xml (CmdTableXeHp).
++    member val XeHp = false with get, set
+     // --- execlists ---
+     /// Current element list (ELSP port descriptors) and the running port.
+     member val Ports : uint64[] = [| 0UL; 0UL |] with get, set
+@@ -361,7 +364,7 @@
+     | 3u ->
+         let mutable r = struct (0, null)
+         let mutable i = 0
+-        let t = CmdTable.cmd3d
++        let t = if e.XeHp then CmdTableXeHp.cmd3d else CmdTable.cmd3d
+         while i < t.Length do
+             let struct (mask, value, lmask, bias, engs, name) = t.[i]
+             if dw0 &&& mask = value && engs &&& e.Def.CmdFlag <> 0 then
+@@ -745,7 +748,12 @@
+                     | _ -> invalid dw0 "MI opcode"; Halt
+                 elif typ = 2u then
+                     let cmd = Array.sub c 0 len
+-                    match Blt.exec mem e.Space (g.U32 BCS_SWCTRL) cmd with
++                    let r =
++                        // XY_CTRL_SURF_COPY_BLT: Xe-HP flat CCS (DG2) only.
++                        if g.Desc.IsDgfx && (dw0 >>> 22) &&& 0x7Fu = 0x48u then
++                            Blt.ctrlSurfCopy mem e.Space ((uint64 (g.U32 0x4910) >>> 8) * 0x10000UL) cmd
++                        else Blt.exec mem e.Space (g.U32 BCS_SWCTRL) cmd
++                    match r with
+                     | Blt.Done ns -> e.Time <- e.Time + ns; Next
+                     | Blt.Unsupported what -> unsupported dw0 what; Halt
+                 else
+--- a/fakegpu/Core/Dg2.fs
++++ b/fakegpu/Core/Dg2.fs
+@@ -0,0 +1,502 @@
++/// DG2 (Arc A-series, Xe-HPG) discrete-GPU registers: everything i915 (and
++/// xe) program or read on DG2 that the integrated ADL model has no notion
++/// of.  Registered as a Gpu.MmioHandler (B2 hook: consulted only when
++/// g.Desc.IsDgfx), so the ADL paths never see this file.
++///
++///  * Local-memory bring-up: GU_CNTL.LMEM_INIT (set by the boot firmware
++///    after memory training), XEHP_TILE0_ADDR_RANGE, XEHP_FLAT_CCS_BASE_ADDR,
++///    DSMBASE / GSMBASE / GEN6_STOLEN_RESERVED (layout below).
++///  * PCODE: the dGPU init-status handshake (DG1_PCODE_STATUS) and the
++///    mailbox commands DG2 rejects.
++///  * GT fuses for the SKU (`sku` below), the pre-locked GuC WOPCM and the
++///    HuC-by-GSC fuse, the VEBOX1 forcewake domain.
++///  * Driver-initiated FLR (GU_CNTL.DRIVERFLR): wipes LMEM.
++///
++/// LMEM layout, bottom to top, as on real DG2 ([CI] bat-dg2-8 16 GiB and
++/// bat-dg2-14 6 GiB, both i915 drm.debug):
++///   [0, ccs)            usable LMEM (region local0)
++///   [ccs, gsm)          flat-CCS metadata, total/256
++///   [gsm, dsm)          GSM: the 8 MiB GGTT
++///   [dsm, total)        DSM 24 MiB (stolen-local 20 MiB usable), its top
++///                       4 MiB reserved (GEN6_STOLEN_RESERVED = top-4M | 0x147)
++/// Real values: 6 GiB -> local0 ends 0x17c7fffff, stolen-local
++/// 0x17e800000-0x17fbfffff, STOLEN_RESERVED 0x17fc00147.
++module FakeGpu.Dg2
++
++open System
++open FakeGpu.Regs
++
++let GU_CNTL_PROTECTED = 0x10100C
++let GU_CNTL = 0x101010
++let LMEM_INIT = 1u <<< 7
++let DRIVERFLR = 1u <<< 31
++let GU_DEBUG = 0x101018
++let DRIVERFLR_STATUS = 1u <<< 31
++let GEN6_DSMBASE = 0x1080C0
++let GEN6_GSMBASE = 0x108100
++let GEN6_STOLEN_RESERVED = 0x1082C0
++let XEHP_TILE0_ADDR_RANGE = 0x4900
++let XEHP_FLAT_CCS_BASE_ADDR = 0x4910
++let PCODE_MAILBOX = 0x138124
++let PCODE_DATA = 0x138128
++let PCODE_DATA1 = 0x13812C
++let GUC_WOPCM_SIZE = 0xC050
++let DMA_GUC_WOPCM_OFFSET = 0xC340
++let GUC_SHIM_CONTROL2 = 0xC068
++let GSC_LOADS_HUC = 1u <<< 30
++/// FORCEWAKE_MEDIA_VEBOX_GEN11(1) and its ack (the ADL table has VEBOX0).
++let FORCEWAKE_VEBOX1 = 0xA564
++let FORCEWAKE_ACK_VEBOX1 = 0x0D74
++
++let private MiB = 1024UL * 1024UL
++let private GiB = 1024UL * MiB
++
++/// Per-SKU facts (--dg2-sku).  Sources:
++///  * [CI] real Intel CI DG2 boots with drm.debug (intel-gfx-ci.01.org
++///    tree/drm-tip/CI_DRM_19642: bat-dg2-8 = 56a0 G10, bat-dg2-14 = 56a3
++///    G12): LMEM size, stolen-local placement, GEN6_STOLEN_RESERVED, fuses
++///    (vdbox/vebox enable, CCS fusing, subslice/EU totals), revision
++///    (GuC param[5] = devid << 16 | revid), WOPCM.
++///  * [LSPCI] lspci of a real A380 8086:56a5 rev 05: LTR ext cap at 0x400,
++///    Physical Resizable BAR at 0x420 (BAR 2 256M..8G), BAR0 16M.
++///  * [DERIVED] G11 (A380) fuse masks: no G11 i915 log available; 8 Xe
++///    cores = 8 DSS of 16 EUs (Intel's A380 spec), placed like G12's
++///    cslice layout.
++type Sku =
++    { Revision: byte
++      LmemSize: uint64
++      /// GEN12_GT_GEOMETRY_DSS_ENABLE / COMPUTE_DSS_ENABLE
++      GeometryDss: uint32
++      ComputeDss: uint32
++      /// XEHP_EU_ENABLE
++      EuEnable: uint32
++      /// GEN11_GT_VEBOX_VDBOX_DISABLE (enable semantics on 12.55+)
++      VeboxVdboxDisable: uint32 }
++
++let sku (o: ModelOptions) =
++    let gb, dss, rev =
++        match o.Dg2Sku with
++        // [CI] bat-dg2-8: 16 GiB, 32 DSS, rev 0x08.
++        | "g10" -> 16UL, 0xFFFFFFFFu, 0x08uy
++        // [CI] bat-dg2-14: 6 GiB, 16 DSS in cslices 1-2 (ccs0/ccs3 fused
++        // off, default steering group 2), rev 0x01.
++        | "g12" -> 6UL, 0x00FFFF00u, 0x01uy
++        // [LSPCI] rev 05; [DERIVED] 8 DSS in cslice 1.
++        | _ -> 6UL, 0x0000FF00u, 0x05uy
++    { Revision = rev
++      LmemSize = (if o.LmemGb > 0 then uint64 o.LmemGb else gb) * GiB
++      GeometryDss = dss; ComputeDss = dss
++      // [CI] "EU per subslice: 16": all 8 EU-pair fuse bits.
++      EuEnable = 0xFFu
++      // [CI] "vdbox enable: 0005" (vcs0, vcs2), "vebox enable: 0003".
++      VeboxVdboxDisable = (0x3u <<< 16) ||| 0x5u }
++
++// ----------------------------------------------------------------- LMEM
++
++/// Device-local memory (discrete GPU LMEM).  The host owns the backing when
++/// it can (fakegpu_lmem_attach: a raw pointer to sparse RAM shared with the
++/// LMEM BAR); otherwise the model keeps a sparse store of its own and serves
++/// the LMEM BAR itself.
++type ILmem =
++    abstract Size : uint64
++    abstract Read : off: uint64 * dst: byte[] * dstOff: int * len: int -> unit
++    abstract Write : off: uint64 * src: byte[] * srcOff: int * len: int -> unit
++    /// Zero [off, off+len) without committing host memory where possible.
++    abstract Discard : off: uint64 * len: uint64 -> unit
++
++type SparseLmem(size: uint64) =
++    let m = SparseMem(int64 size)
++    interface ILmem with
++        member _.Size = size
++        member _.Read(off, dst, dstOff, len) = m.Read(int64 off, dst, dstOff, len)
++        member _.Write(off, src, srcOff, len) = m.Write(int64 off, src, srcOff, len)
++        member _.Discard(off, len) =
++            if off = 0UL && len >= size then m.Clear()
++            else
++                let z = Array.zeroCreate<byte> 4096
++                let mutable o = off
++                while o < off + len do
++                    let n = int (min 4096UL (off + len - o))
++                    m.Write(int64 o, z, 0, n)
++                    o <- o + uint64 n
++
++/// Host-owned backing (QEMU RAM region, ABI draft 9).  `discard` drops host
++/// pages (64 KiB aligned) so a wipe reads 0 without committing RAM.
++type PtrLmem(ptr: nativeint, size: uint64, discard: (uint64 -> uint64 -> bool)) =
++    interface ILmem with
++        member _.Size = size
++        member _.Read(off, dst, dstOff, len) =
++            if off + uint64 len <= size then
++                System.Runtime.InteropServices.Marshal.Copy(ptr + nativeint off, dst, dstOff, len)
++            else Array.Clear(dst, dstOff, len)
++        member _.Write(off, src, srcOff, len) =
++            if off + uint64 len <= size then
++                System.Runtime.InteropServices.Marshal.Copy(src, srcOff, ptr + nativeint off, len)
++        member _.Discard(off, len) =
++            let len = min len (size - min size off)
++            // Unaligned edges (and a host without lmem_discard) are zeroed.
++            let a0 = (off + 0xFFFFUL) &&& ~~~0xFFFFUL
++            let a1 = (off + len) &&& ~~~0xFFFFUL
++            let zero (o: uint64) (n: uint64) =
++                if n > 0UL then
++                    let z = Array.zeroCreate<byte> 65536
++                    let mutable p = o
++                    while p < o + n do
++                        let k = int (min 65536UL (o + n - p))
++                        System.Runtime.InteropServices.Marshal.Copy(z, 0, ptr + nativeint p, k)
++                        p <- p + uint64 k
++            if a1 > a0 && discard a0 (a1 - a0) then
++                zero off (a0 - off)
++                zero a1 (off + len - a1)
++            else zero off len
++
++/// The model's view of device memory on a dGPU: addresses tagged with
++/// Mem.LocalTag (GGTT/PPGTT LM entries, MemTarget.fs) go to LMEM, everything
++/// else to the host's DMA interface.  Installed as Gpu.Dma, so every g.Dma
++/// user (not only Mem.read/write) handles LMEM targets.
++type LmRouter(inner: IDmaMemory, g: Gpu) =
++    member _.Inner = inner
++    interface IDmaMemory with
++        member _.Read(a, buf, off, len) =
++            if Mem.isLocal a then Mem.read g a buf off len else inner.Read(a, buf, off, len)
++        member _.Write(a, buf, off, len) =
++            if Mem.isLocal a then Mem.write g a buf off len else inner.Write(a, buf, off, len)
++
++// The backing: model-owned sparse store until the host attaches its RAM
++// (fakegpu_lmem_attach, PtrLmem).  g.LocalMem (B2, MemTarget.fs) is the
++// IDmaMemory view of it.
++
++type private LmemDma(m: ILmem) =
++    interface IDmaMemory with
++        member _.Read(a, buf, off, len) =
++            if a + uint64 len <= m.Size then m.Read(a, buf, off, len); true else false
++        member _.Write(a, buf, off, len) =
++            if a + uint64 len <= m.Size then m.Write(a, buf, off, len); true else false
++
++type private LmemBox() =
++    member val M : ILmem option = None with get, set
++let private lmems = Runtime.CompilerServices.ConditionalWeakTable<Gpu, LmemBox>()
++
++/// Install `m` as the device's local memory.
++let setLmem (g: Gpu) (m: ILmem) =
++    lmems.GetOrCreateValue(g).M <- Some m
++    g.LocalMem <- Some(LmemDma m :> IDmaMemory)
++
++/// The device's local memory (a sparse store is created on first use).
++let lmem (g: Gpu) : ILmem =
++    match lmems.GetOrCreateValue(g).M with
++    | Some m -> m
++    | None ->
++        let m = SparseLmem((sku g.Opts).LmemSize) :> ILmem
++        setLmem g m
++        m
++
++let PRIMARY_SPI_TRIGGER = 0x102040
++let PRIMARY_SPI_ADDRESS = 0x102080
++let PRIMARY_SPI_REGIONID = 0x102084
++let SPI_STATIC_REGIONS = 0x102090
++let OROM_OFFSET = 0x1020C0
++/// [DERIVED] option-ROM region at 64 KiB in flash, region id 2.
++let private OromBase = 0x10000u
++let private OromRegion = 2u
++let private VbtOff = 0x400
++
++/// (flat-CCS base, GSMBASE, DSMBASE, total) of the LMEM layout.
++let layout (g: Gpu) =
++    let total = (sku g.Opts).LmemSize
++    let dsm = total - 24UL * MiB
++    let gsm = dsm - 8UL * MiB
++    let ccs = gsm - total / 256UL
++    struct (ccs, gsm, dsm, total)
++
++/// Registers the boot firmware (IFWI / option ROM) leaves programmed, and
++/// fuse readouts.  Called after the generic defaults on every reset.
++let initRegs (g: Gpu) =
++    let b = g.Bar0
++    let d = sku g.Opts
++    let struct (ccs, gsm, dsm, total) = layout g
++    b.PutU32(GU_CNTL, LMEM_INIT)
++    // GU_CNTL_PROTECTED.DEPRESENT: the display engine is present (fused in).
++    b.PutU32(GU_CNTL_PROTECTED, 1u <<< 9)
++    b.PutU64(GEN6_DSMBASE, dsm ||| 1UL)
++    b.PutU64(GEN6_GSMBASE, gsm ||| 1UL)
++    // [CI] 0x...ffc00147: base top-4M, enable + size/attribute bits.
++    b.PutU64(GEN6_STOLEN_RESERVED, (total - 4UL * MiB) ||| 0x147UL)
++    // TILE0_ADDR_RANGE: size in GiB at 15:8 (tile offset 7:1 = 0).
++    b.PutU32(XEHP_TILE0_ADDR_RANGE, uint32 (total / (1024UL * MiB)) <<< 8)
++    b.PutU32(XEHP_FLAT_CCS_BASE_ADDR, uint32 (ccs / 0x10000UL) <<< 8)
++    b.PutU32(SPI_STATIC_REGIONS, OromRegion)
++    b.PutU32(OROM_OFFSET, OromBase)
++    // SKL_FUSE_STATUS: xe_hpd has the xelpd power wells (PG0..PG5 + PW_A..D).
++    b.PutU32(0x42000, I915_ADLP_FUSE_STATUS)
++    // GT fuses (`sku` for sources).
++    b.PutU32(0x913C, d.GeometryDss)        // GEN12_GT_GEOMETRY_DSS_ENABLE
++    b.PutU32(0x9144, d.ComputeDss)         // GEN12_GT_COMPUTE_DSS_ENABLE
++    b.PutU32(0x9148, 0u)                   // XEHPC_GT_COMPUTE_DSS_ENABLE_EXT
++    b.PutU32(0x9134, d.EuEnable)           // XEHP_EU_ENABLE
++    b.PutU32(0x9140, d.VeboxVdboxDisable)  // GEN11_GT_VEBOX_VDBOX_DISABLE (enable semantics on 12.55+)
++    // GEN10_MIRROR_FUSE3: MEML3_EN (mslices) [DERIVED: one per 8 DSS].
++    let dss = Numerics.BitOperations.PopCount d.GeometryDss
++    b.PutU32(0x9118, (1u <<< max 1 ((dss + 7) / 8)) - 1u)
++    // HSW_PAVP_FUSE1.XEHP_SFC_ENABLE (27:24): an SFC per VDBOX pair.
++    b.PutU32(0x911C, 0x3u <<< 24)
++    // [CI] "GuC WOPCM is already locked [1440K, 544K)": the firmware locks
++    // the GuC WOPCM partition before the OS runs (GuC deprivilege).
++    // [DERIVED] the locked offset carries HUC_LOADING_AGENT_GUC (bit 1):
++    // i915 uc_init_wopcm write-and-verifies it whenever HuC is in use, and
++    // passes on real DG2.
++    b.PutU32(DMA_GUC_WOPCM_OFFSET, (1440u * 1024u) ||| 2u ||| 1u)
++    b.PutU32(GUC_WOPCM_SIZE, (544u * 1024u) ||| 1u)
++    // [CI] "HuC: loaded by GSC = yes": GUC_SHIM_CONTROL2.GSC_LOADS_HUC fuse.
++    b.PutU32(GUC_SHIM_CONTROL2, GSC_LOADS_HUC)
++    // SNPS_PHY_REF_CONTROL (0x168188 + 0x1000*phy): REF_RANGE 3 (100 MHz
++    // reference).  i915 never writes it but compares its readout with the
++    // MPLLB tables (all ref_control = REF_RANGE 3, intel_snps_phy.c), so
++    // this is the PHY's power-on value.  [DERIVED]
++    for phy in [ 0; 1; 2; 3; 5 ] do b.PutU32(0x168188 + 0x1000 * phy, 3u <<< 27)
++
++// ------------------------------------------------------------ PCI config
++
++/// Capability layout.  [LSPCI] (real 56a5): LTR at 0x400, Physical
++/// Resizable BAR at 0x420.  [DERIVED] the rest follows Intel's Gen12 GPU
++/// layout (vendor-specific 0x40, PCI Express 0x70, MSI 0xAC, PM 0xD0); the
++/// host builds MSI at MsiOff and links it ahead of the model's chain.
++let MsiOff = 0xAC
++let CapHead = 0x40
++let RebarOff = 0x420
++
++/// Model-owned capability bytes (0x40..0xFF and the extended space).  The
++/// REBAR header is present only when the host implements the resize
++/// (`rebar`); it then overlays CAP/CTRL at RebarOff+4/+8.
++let initConfig (c: byte[]) (rebar: bool) =
++    let put16 (o: int) (v: int) = c.[o] <- byte v; c.[o + 1] <- byte (v >>> 8)
++    let put32 (o: int) (v: uint32) = for i in 0..3 do c.[o + i] <- byte (v >>> (8 * i))
++    Array.fill c 0x40 (c.Length - 0x40) 0uy
++    // 0x40 vendor-specific (len 0x0C) -> 0x70
++    c.[0x40] <- 0x09uy; c.[0x41] <- 0x70uy; c.[0x42] <- 0x0Cuy
++    // 0x70 PCI Express v2, endpoint -> 0xD0
++    c.[0x70] <- 0x10uy; c.[0x71] <- 0xD0uy
++    put16 0x72 0x0002                      // version 2, type 0 (endpoint)
++    put32 0x74 ((1u <<< 28) ||| (1u <<< 15) ||| 1u) // DevCap: FLR, role-based err, MPS 256
++    put16 0x78 0x2810                      // DevCtl: MRRS 512, ext tag, relaxed ord
++    // LnkCap / LnkSta: the GPU's link to the card's own switch trains at
++    // 2.5 GT/s x1 ([LSPCI] "LnkSta: Speed 2.5GT/s, Width x1").
++    put32 0x7C ((1u <<< 4) ||| 1u)         // LnkCap: speed 1, width x1
++    put16 0x82 ((1 <<< 4) ||| 1)           // LnkSta
++    put32 0x94 (1u <<< 11)                 // DevCap2: LTR supported
++    put32 0x9C (1u <<< 1)                  // LnkCap2: 2.5 GT/s
++    // 0xD0 Power Management v3 -> end
++    c.[0xD0] <- 0x01uy; c.[0xD1] <- 0x00uy
++    put16 0xD2 0x0003
++    put16 0xD4 0x0008                      // PMCSR: D0, No_Soft_Reset
++    // Extended: 0x100 ARI -> 0x400 LTR -> 0x420 REBAR (if any)
++    let ext (o: int) (id: int) (ver: int) (next: int) = put32 o (uint32 id ||| (uint32 ver <<< 16) ||| (uint32 next <<< 20))
++    // GMCH_CTRL (0x50), still present on the dGPU: GGMS = 3 (8 MiB GSM,
++    // [CI] GSM 8M); GMS = 0 (stolen is DSM in LMEM, not host RAM) [DERIVED].
++    put16 0x50 0x00C0
++    ext 0x100 0x000E 1 0x400
++    ext 0x400 0x0018 1 (if rebar then RebarOff else 0)
++    if rebar then ext RebarOff 0x0015 1 0
++
++/// Wipe local memory (driver FLR, PCI FLR): the host drops the pages.
++let wipeLmem (g: Gpu) =
++    let m = lmem g
++    m.Discard(0UL, m.Size)
++
++/// Pending pcode reply: the mailbox stays busy for a moment like the real
++/// PCU (i915 polls READY).
++let private pcode (g: Gpu) (v: uint32) =
++    let cmd = v &&& 0xFFu
++    let p1 = (v >>> 8) &&& 0xFFu
++    let ok (data: uint32 option) =
++        data |> Option.iter (fun x -> g.Put(PCODE_DATA, x))
++        g.Put(PCODE_MAILBOX, v &&& ~~~(0x80000000u ||| 0xFFu))
++    let err (code: uint32) = g.Put(PCODE_MAILBOX, (v &&& ~~~(0x80000000u ||| 0xFFu)) ||| code)
++    match cmd with
++    | 0x7Eu when p1 = 0u -> ok (Some 1u)        // DG1_PCODE_STATUS: init complete
++    | 0x7Cu -> err 0x1u                          // PCODE_POWER_SETUP: [CI] rejected (-ENXIO)
++    | 0x07u -> ok (Some 1u)                      // SKL_PCODE_CDCLK_CONTROL: ready for change
++    | 0x23u -> ok (Some 0u)                      // GEN12_PCODE_READ_SAGV_BLOCK_TIME_US (no SAGV)
++    | 0x0Du | 0x0Eu | 0x21u -> err 0x1u          // QGV / SAGV: DG2 has no SAGV/QGV points
++    | _ -> ok None
++
++let private forcewake (g: Gpu) (v: uint32) =
++    let mask = (v >>> 16) &&& 0xFFFFu
++    let bits = v &&& 0xFFFFu
++    let old = g.U32 FORCEWAKE_ACK_VEBOX1
++    g.Put(FORCEWAKE_VEBOX1, v)
++    g.Put(FORCEWAKE_ACK_VEBOX1, (old &&& ~~~mask) ||| (bits &&& mask))
++
++/// RING_RESET_CTL of the engines DG2 adds to the ADL set (VECS1, CCS0-3):
++/// masked; REQUEST_RESET (bit 0) is acked with READY_TO_RESET (bit 1), as
++/// the ADL engines' (Display.fs).
++let private extraResetCtl = set [ 0x1D80D0; 0x1A0D0; 0x1C0D0; 0x1E0D0; 0x260D0 ]
++let private resetCtl (g: Gpu) (reg: int) (v: uint32) =
++    let mask = (v >>> 16) &&& 0xFFFFu
++    let bits = v &&& 0xFFFFu
++    let old = match g.ResetCtl.TryGetValue reg with | true, x -> x | _ -> 0u
++    let mutable nv = (old &&& ~~~mask) ||| (bits &&& mask)
++    if mask &&& 1u <> 0u then
++        if bits &&& 1u <> 0u then nv <- (nv &&& ~~~1u) ||| 2u
++        else nv <- nv &&& ~~~(1u ||| 2u)
++    g.ResetCtl.[reg] <- nv
++    g.Put(reg, nv)
++
++// ------------------------------------------------------------ SPI flash VBT
++
++/// The board's SPI flash holds the option ROM, and the VBT inside it (dGPUs
++/// have no OpRegion).  i915 reads it 32 bits at a time: PRIMARY_SPI_ADDRESS
++/// = OROM_OFFSET + offset, then PRIMARY_SPI_TRIGGER returns the dword.
++
++/// A VBT for the board, the shape real DG2 add-in cards ship ([CI]
++/// bat-dg2-14 "$VBT DASH G2", BDB 251, four children): port A DP++ (AUX A,
++/// DDC 1), port B HDMI (DDC 2), port C DP++ (AUX C, DDC 3), port H (PORT_D_XELPD, DDI D)
++/// DP++ (AUX D, DDC 4); HDMI level shift 9 on all.
++let private buildVbt () : byte[] =
++    let b = ResizeArray<byte>()
++    let u8 (v: int) = b.Add(byte v)
++    let u16 (v: int) = u8 v; u8 (v >>> 8)
++    let block (id: int) (data: byte[]) = Array.concat [ [| byte id; byte data.Length; byte (data.Length >>> 8) |]; data ]
++    let child (handle: int) (typ: int) (dvo: int) (ddc: int) (aux: int) (hdmi: bool) (dp: bool) =
++        let c = Array.zeroCreate<byte> 39
++        c.[0] <- byte handle; c.[1] <- byte (handle >>> 8)
++        c.[2] <- byte typ; c.[3] <- byte (typ >>> 8)
++        c.[7] <- 9uy                                   // hdmi_level_shifter_value
++        c.[16] <- byte dvo
++        c.[19] <- byte ddc
++        c.[23] <- byte (3 <<< 6)                       // dp_max_lane_count = 4
++        c.[24] <- byte ((if hdmi then 1 else 0) ||| (if dp then 2 else 0) ||| (if hdmi then 4 else 0))
++        c.[25] <- byte aux
++        c.[27] <- 0x20uy                               // integrated_encoder
++        c
++    let gen1 = block 1 [| 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy |]
++    let defs =
++        Array.concat [
++            [| 0uy; 0uy; 0uy; 0uy; 39uy |]
++            child 0x0040 0x60D6 10 1 0x40 true true      // DPA,  DP++
++            child 0x0020 0x60D2 1 2 0x00 true false      // HDMIB
++            child 0x0010 0x60D6 8 3 0x20 true true       // DPC,  DP++
++            child 0x0002 0x60D6 9 4 0x30 true true       // DPD -> PORT_D_XELPD ("H"), DP++
++            Array.zeroCreate (39 * 4) ]
++    let blocks = Array.concat [ gen1; block 2 defs ]
++    let bdbHeader = 22
++    let bdb = ResizeArray<byte>()
++    bdb.AddRange(Text.Encoding.ASCII.GetBytes "BIOS_DATA_BLOCK ")
++    for v in [ 251; bdbHeader; bdbHeader + blocks.Length ] do bdb.Add(byte v); bdb.Add(byte (v >>> 8))
++    bdb.AddRange blocks
++    b.AddRange(Text.Encoding.ASCII.GetBytes "$VBT DASH G2        ")
++    u16 251; u16 0x30; u16 (0x30 + bdb.Count); u8 0; u8 0
++    for v in [ 0x30; 0; 0; 0; 0 ] do (u16 v; u16 0)
++    b.AddRange bdb
++    let a = b.ToArray()
++    a.[0x1A] <- byte ((256 - ((Array.sumBy int a) &&& 0xFF)) &&& 0xFF)
++    a
++
++/// The option ROM image: legacy header (0x55AA, length in 512-byte units),
++/// the VBT at VbtOff, 0xFF fill (erased flash) to 64 KiB.
++let private orom = lazy (
++    let r = Array.create 0x10000 0xFFuy
++    Array.fill r 0 VbtOff 0uy
++    r.[0] <- 0x55uy; r.[1] <- 0xAAuy; r.[2] <- byte (0x10000 / 512)
++    let v = buildVbt ()
++    Array.blit v 0 r VbtOff v.Length
++    r)
++
++let private spiRead (g: Gpu) : uint32 =
++    let a = int64 (g.U32 PRIMARY_SPI_ADDRESS) - int64 OromBase
++    let r = orom.Value
++    if g.U32 PRIMARY_SPI_REGIONID &&& 0xFFu <> OromRegion || a < 0L || a + 4L > int64 r.Length then 0xFFFFFFFFu
++    else BitConverter.ToUInt32(r, int a)
++
++// ---------------------------------------------------------- SNPS PHYs ----
++// XE_HPD has Synopsys PHYs on every port: DDI A..C = phy A..C, DDI D_XELPD
++// = phy D, TC1 = phy F (intel_port_to_phy on display 13; DG2_PHY_MISC
++// offsets TC1 "as if PHY F").  Each PHY's MPLLB is programmed through its
++// block at 0x168000 + 0x1000*phy (intel_snps_phy_regs.h) and enabled
++// through DG2_PLL_ENABLE(phy) (0x46010/14/18/1C for phy A..D; any later
++// phy: MG_PLL_ENABLE(0) 0x46030).  intel_mpllb_enable
++// sets PLL_ENABLE, then MPLLB_DIV.FORCE_EN, then polls PLL_LOCK: the PLL
++// locks once both are set, and drops lock when either is cleared
++// (intel_mpllb_disable clears PLL_ENABLE first and polls for !LOCK).
++// The other MPLLB / TX registers are plain storage; DG2_PHY_MISC
++// (0x64C00 + 4*phy, TC1 0x64C14) DP_TX_ACK bits read 0 = calibrated.
++
++let private pllEnable = Dg2Display.pllEnable
++let private SNPS_PHY_A_BASE = 0x168000
++let private MPLLB_DIV = 0x4
++let private MPLLB_FORCE_EN = 1u <<< 31
++let private PLL_ENABLE = 1u <<< 31
++let private PLL_LOCK = 1u <<< 30
++let private PLL_POWER_ENABLE = 1u <<< 27
++let private PLL_POWER_STATE = 1u <<< 26
++
++let private mpllbDiv (phy: int) = SNPS_PHY_A_BASE + 0x1000 * phy + MPLLB_DIV
++
++let private updateLock (g: Gpu) (phy: int) =
++    let r = snd (pllEnable |> Array.find (fun (p, _) -> p = phy))
++    let en = g.U32 r
++    let locked = en &&& PLL_ENABLE <> 0u && g.U32(mpllbDiv phy) &&& MPLLB_FORCE_EN <> 0u
++    let v = if locked then en ||| PLL_LOCK else en &&& ~~~PLL_LOCK
++    let v = if v &&& PLL_POWER_ENABLE <> 0u then v ||| PLL_POWER_STATE else v &&& ~~~PLL_POWER_STATE
++    g.Put(r, v)
++
++let private isMpllbDiv (reg: int) =
++    let off = reg - SNPS_PHY_A_BASE
++    off >= 0 && off < 0x6000 && off % 0x1000 = MPLLB_DIV && pllEnable |> Array.exists (fun (p, _) -> p = off / 0x1000)
++
++let private isPllEnable (reg: int) = pllEnable |> Array.exists (fun (_, r) -> r = reg)
++
++/// MPLLB enable / divider write.
++let private snpsWrite (g: Gpu) (reg: int) (v: uint32) =
++    match pllEnable |> Array.tryFind (fun (_, r) -> r = reg) with
++    | Some(phy, _) ->
++        // LOCK / POWER_STATE are status bits.
++        g.Put(reg, v &&& ~~~(PLL_LOCK ||| PLL_POWER_STATE))
++        updateLock g phy
++    | None ->
++        g.Put(reg, v)
++        updateLock g ((reg - SNPS_PHY_A_BASE) / 0x1000)
++
++/// Registers this unit owns on a DG2 (writes and reads of everything else
++/// go to the built-in units).
++let private firmwareOwned =
++    set [ PRIMARY_SPI_TRIGGER; SPI_STATIC_REGIONS; OROM_OFFSET; GU_CNTL_PROTECTED; XEHP_TILE0_ADDR_RANGE
++          XEHP_FLAT_CCS_BASE_ADDR; GEN6_DSMBASE; GEN6_DSMBASE + 4; GEN6_GSMBASE; GEN6_GSMBASE + 4
++          GEN6_STOLEN_RESERVED; GEN6_STOLEN_RESERVED + 4; GUC_SHIM_CONTROL2 ]
++
++let owns (reg: int) =
++    reg = GU_CNTL || reg = GU_DEBUG || reg = PCODE_MAILBOX || reg = Irq.DG1_MSTR_TILE_INTR
++    || isPllEnable reg || isMpllbDiv reg || extraResetCtl.Contains reg || reg = FORCEWAKE_VEBOX1
++    || firmwareOwned.Contains reg || (reg >= 0x9114 && reg <= 0x9148)
++
++/// Write to an owned register (`old` = value before the write).
++let write (g: Gpu) (reg: int) (_old: uint32) (v: uint32) =
++    if reg = GU_CNTL then
++        // LMEM_INIT is status (read-only); DRIVERFLR triggers a teardown of
++        // GT + display + a wipe of local and stolen memory, then firmware
++        // re-init (LMEM_INIT again) and GU_DEBUG.DRIVERFLR_STATUS.
++        if v &&& DRIVERFLR <> 0u then
++            g.Log("[vfio-fakegpu] dg2 driver-FLR: wiping LMEM")
++            wipeLmem g
++            g.Put(GU_DEBUG, g.U32 GU_DEBUG ||| DRIVERFLR_STATUS)
++        g.Put(GU_CNTL, (v &&& ~~~(DRIVERFLR ||| LMEM_INIT)) ||| LMEM_INIT)
++    elif reg = GU_DEBUG then
++        g.Put(GU_DEBUG, g.U32 GU_DEBUG &&& ~~~(v &&& DRIVERFLR_STATUS))     // W1C
++    elif reg = PCODE_MAILBOX then
++        if v &&& 0x80000000u <> 0u then pcode g v else g.Put(reg, v)
++    elif reg = Irq.DG1_MSTR_TILE_INTR then Irq.tileWrite g v
++    elif isPllEnable reg || isMpllbDiv reg then snpsWrite g reg v
++    elif extraResetCtl.Contains reg then resetCtl g reg v
++    elif reg = FORCEWAKE_VEBOX1 then forcewake g v
++    // Firmware-owned / fuse registers: writes are dropped.
++    else ()
++
++/// Read of an owned register.
++let read (g: Gpu) (reg: int) : uint32 =
++    if reg = PRIMARY_SPI_TRIGGER then spiRead g
++    elif reg = Irq.DG1_MSTR_TILE_INTR then Irq.tileRead g
++    else g.U32 reg
++
++/// The DG2 unit as a B2 MMIO range handler (State.fs MmioHandler).
++let handler (g: Gpu) : MmioHandler =
++    { Name = "dg2"; Owns = owns; Read = read g; Write = write g }
+--- a/fakegpu/Core/Dg2Display.fs
++++ b/fakegpu/Core/Dg2Display.fs
+@@ -0,0 +1,135 @@
++/// DG2 (XE_HPD) display clocking as the hardware enforces it.  Only reached
++/// when g.Desc.IsDgfx (hooks in Engine.fs); the ADL paths never see it.
++///
++///  * Pixel clock.  A transcoder runs off the PLL of the PHY its
++///    TRANS_CLK_SEL names (display 12+: TGL_TRANS_CLK_SEL_PORT(phy) =
++///    (phy + 1) << 28, 0 = disabled; on DG2 that PHY's MPLLB, enabled
++///    through DG2_PLL_ENABLE / MG_PLL_ENABLE(0), Dg2.fs).  With no clock
++///    selected, or the selected PHY's PLL not enabled and locked, the timing
++///    generator does not run: no vblanks, no frame counter (i915 then sees
++///    vblank waits time out).  TRANS_CLK_SEL naming a PHY other than the
++///    one behind the transcoder's DDI (TRANS_DDI_FUNC_CTL port select) is
++///    flagged by HWLINT trans_clk_sel_mismatch.
++///  * CDCLK.  The effective CDCLK is derived like bxt_get_cdclk: the DE PLL
++///    VCO (BXT_DE_PLL_ENABLE ratio x 38.4 MHz reference on DG2; bypass =
++///    ref/2 when the PLL is not locked), the CD2X divider (CDCLK_CTL
++///    23:22), and the CDCLK_SQUASH_CTL waveform when squashing is enabled
++///    (hweight(waveform) / window size).  The display engine fetches two
++///    pixels per CDCLK, so a pipe whose pixel rate exceeds 2 x CDCLK
++///    underruns: GEN8_PIPE_FIFO_UNDERRUN in its DE pipe IIR, plus HWLINT
++///    cdclk_too_low.
++module FakeGpu.Dg2Display
++
++open System.Collections.Generic
++open System.Runtime.CompilerServices
++open FakeGpu.Regs
++
++let PLL_ENABLE = 1u <<< 31
++let PLL_LOCK = 1u <<< 30
++
++/// (enum phy, PLL enable register): DG2_PLL_ENABLE(phy) for PHY A..D,
++/// MG_PLL_ENABLE(0) for any later PHY (TC1 = PHY F) (intel_mpllb_enable).
++let pllEnable = [| 0, 0x46010; 1, 0x46014; 2, 0x46018; 3, 0x4601C; 5, 0x46030 |]
++
++let pllLocked (g: Gpu) (phy: int) =
++    match pllEnable |> Array.tryFind (fun (p, _) -> p = phy) with
++    | Some(_, r) -> g.U32 r &&& (PLL_ENABLE ||| PLL_LOCK) = (PLL_ENABLE ||| PLL_LOCK)
++    | None -> false
++
++let TRANS_CLK_SEL (trans: int) = 0x46140 + 4 * trans
++
++/// Enum phy whose PLL clocks transcoder `trans`; None = clock disabled.
++let clkSelPhy (g: Gpu) (trans: int) =
++    let v = (g.U32(TRANS_CLK_SEL trans) >>> 28) &&& 0xFu
++    if v = 0u then None else Some(int v - 1)
++
++/// Enum phy behind the DDI transcoder `trans` drives (TGL_TRANS_DDI_SELECT_PORT
++/// = (port + 1) << 27), if it is a SNPS PHY of this platform.
++let private ddiPhy (g: Gpu) (trans: int) =
++    let sel = int ((g.U32(I915_TRANS_DDI_FUNC_CTL trans) >>> 27) &&& 0xFu)
++    if sel = 0 then None
++    else
++        match Platform.phyOfPort g.Desc (sel - 1) with
++        | Platform.Snps phy -> Some phy
++        | _ -> None
++
++let private hasClock (g: Gpu) (pipe: int) =
++    match clkSelPhy g pipe with
++    | Some phy -> Array.contains (Platform.Snps phy) g.Desc.Ports && pllLocked g phy
++    | None -> false
++
++// Clock state last seen per pipe, to catch the clock-on edge.
++let private lastClocked = ConditionalWeakTable<Gpu, bool[]>()
++let private seen (g: Gpu) = lastClocked.GetValue(g, fun _ -> Array.zeroCreate 4)
++
++/// The transcoder of `pipe` (DG2: transcoders A..D = pipes A..D) has a
++/// running pixel clock.  Always true on an iGPU (not modelled there).
++/// When the clock of an enabled pipe comes on (TRANS_CLK_SEL / PLL
++/// programmed after TRANSCONF), the timing generator starts there: the
++/// next vblank is one frame boundary after that instant.  Frames that
++/// elapsed without a clock never happened, so none are replayed.
++let pipeClocked (g: Gpu) (pipe: int) =
++    if not g.Desc.IsDgfx then true
++    else
++        let c = hasClock g pipe
++        let last = seen g
++        if c && not last.[pipe] then
++            let ps = g.Pipes.[pipe]
++            if ps.Enabled then
++                ps.T0 <- g.CurNs - int64 (System.Math.Ceiling(ps.FrameNs * float ps.VblanksDone))
++        last.[pipe] <- c
++        c
++
++/// Effective CDCLK in kHz (bxt_get_cdclk with the DG2 38.4 MHz reference).
++let cdclkKHz (g: Gpu) =
++    let refKHz = 38400
++    let pll = g.U32 I915_CDCLK_PLL_ENABLE
++    if pll &&& PLL_LOCK = 0u then refKHz / 2
++    else
++        let vco = int (pll &&& 0xFFu) * refKHz
++        let div = match (g.U32 0x46000 >>> 22) &&& 3u with 0u -> 2 | 1u -> 3 | 2u -> 4 | _ -> 8
++        let sq = g.U32 0x46008
++        if sq &&& (1u <<< 31) <> 0u then
++            let size = int ((sq >>> 24) &&& 0xFu) + 1
++            let wave = (sq &&& 0xFFFFu) >>> (16 - size)
++            (System.Numerics.BitOperations.PopCount wave * vco + size * div / 2) / (size * div)
++        else (vco + div / 2) / div
++
++// Lint once per pipe enable.
++let private flagged = ConditionalWeakTable<Gpu, HashSet<string>>()
++let private once (g: Gpu) (key: string) = flagged.GetOrCreateValue(g).Add key
++
++/// TRANSCONF enable on a DG2: report a transcoder without a pixel clock.
++let onPipeEnable (g: Gpu) (pipe: int) =
++    if g.Desc.IsDgfx then
++        let set = flagged.GetOrCreateValue g
++        set.RemoveWhere(fun k -> k.EndsWith(":" + string pipe)) |> ignore
++        (seen g).[pipe] <- hasClock g pipe     // Timing.enable just started it now
++        if g.Opts.HwLint then
++            let name = string (char (int 'A' + pipe))
++            match clkSelPhy g pipe with
++            | None ->
++                Lint.report g "pipe_no_pixel_clock" (TRANS_CLK_SEL pipe) $"transcoder {name} enabled with TRANS_CLK_SEL disabled: the pipe gets no pixel clock"
++            | Some phy when not (Array.contains (Platform.Snps phy) g.Desc.Ports) ->
++                Lint.report g "pipe_no_pixel_clock" (TRANS_CLK_SEL pipe) $"transcoder {name} TRANS_CLK_SEL names PHY {char (int 'A' + phy)}, which this platform does not have"
++            | Some phy ->
++                if not (pllLocked g phy) then
++                    Lint.report g "pipe_no_pixel_clock" (TRANS_CLK_SEL pipe) $"transcoder {name} enabled while the PHY {char (int 'A' + phy)} PLL is not enabled and locked"
++                match ddiPhy g pipe with
++                | Some d when d <> phy ->
++                    Lint.report g "trans_clk_sel_mismatch" (TRANS_CLK_SEL pipe)
++                        $"transcoder {name} clocked from PHY {char (int 'A' + phy)} but drives the DDI on PHY {char (int 'A' + d)}"
++                | _ -> ()
++
++/// A vblank on a DG2 pipe: a pixel rate above what CDCLK can fetch underruns.
++let onVblank (g: Gpu) (pipe: int) =
++    if g.Desc.IsDgfx then
++        match Timing.pixelClockKHz g pipe with
++        | Some khz ->
++            let cd = cdclkKHz g
++            if khz > 2.0 * float cd then
++                Irq.pipeEvent g pipe (1u <<< 31) |> ignore           // GEN8_PIPE_FIFO_UNDERRUN
++                if g.Opts.HwLint && once g ("cdclk:" + string pipe) then
++                    Lint.report g "cdclk_too_low" 0x46008
++                        $"pipe {char (int 'A' + pipe)} pixel rate {khz:F0} kHz needs CDCLK >= {khz / 2.0:F0} kHz, effective CDCLK {cd} kHz (PLL 0x{g.U32 I915_CDCLK_PLL_ENABLE:x8}, CDCLK_CTL 0x{g.U32 0x46000:x8}, SQUASH 0x{g.U32 0x46008:x8}): FIFO underrun"
++        | None -> ()
+--- a/fakegpu/Core/Engine.fs
++++ b/fakegpu/Core/Engine.fs
+@@ -207,6 +207,7 @@
+ 
+ let private vblank (g: Gpu) (pipe: int) =
+     let ps = g.Pipes.[pipe]
++    Dg2Display.onVblank g pipe
+     ps.VblanksDone <- ps.VblanksDone + 1L
+     // In PSR link-off (deep sleep) the timing generator is stopped: no frame.
+     if not (Psr.tgStopped g pipe) then ps.FrameCount <- ps.FrameCount + 1u
+@@ -231,7 +232,8 @@
+     let mutable bestPipe = -1
+     for pipe in 0..3 do
+         let ps = g.Pipes.[pipe]
+-        if ps.Enabled && needVblank pipe then
++        // (DG2: no vblanks without a pixel clock, Dg2Display.)
++        if ps.Enabled && needVblank pipe && Dg2Display.pipeClocked g pipe then
+             let t = ps.NextVblankNs
+             if t < best then best <- t; bestPipe <- pipe
+         for id in 0 .. I915_DSB_ID_COUNT - 1 do
+@@ -268,7 +270,7 @@
+     if guard > 100000 then
+         // Far behind (e.g. a stalled clock): skip the missed frames.
+         for ps in g.Pipes do
+-            if ps.Enabled then
++            if ps.Enabled && Dg2Display.pipeClocked g (Array.IndexOf(g.Pipes, ps)) then
+                 while ps.NextVblankNs <= now do
+                     ps.VblanksDone <- ps.VblanksDone + 1L
+                     if not (Psr.tgStopped g (Array.IndexOf(g.Pipes, ps))) then ps.FrameCount <- ps.FrameCount + 1u
+@@ -295,6 +297,7 @@
+         g.Put(reg, v ||| I915_TRANSCONF_STATE_BIT)
+         if not ps.Enabled then
+             Timing.enable g pipe g.CurNs
++            Dg2Display.onPipeEnable g pipe
+             g.ActivePipes.Add pipe |> ignore
+     else
+         if ps.Enabled then Lint.onPipeOff g pipe
+--- a/fakegpu/Core/Execlists.fs
++++ b/fakegpu/Core/Execlists.fs
+@@ -25,7 +25,7 @@
+ 
+ type GtState(g: Gpu) =
+     member val Mem = GtMem(g)
+-    member val Engs = enginesOf g |> Array.mapi (fun i d -> Eng(d, i))
++    member val Engs = enginesOf g |> Array.mapi (fun i d -> Eng(d, i, XeHp = g.Desc.IsDgfx))
+ 
+ let private states = ConditionalWeakTable<Gpu, GtState>()
+ let state (g: Gpu) = states.GetValue(g, fun g -> GtState g)
+--- a/fakegpu/Core/FakeGpu.Core.fsproj
++++ b/fakegpu/Core/FakeGpu.Core.fsproj
+@@ -24,6 +24,7 @@
+     <Compile Include="Lint.fs" />
+     <Compile Include="Timing.fs" />
+     <Compile Include="Irq.fs" />
++    <Compile Include="Dg2Display.fs" />
+     <Compile Include="Hpd.fs" />
+     <Compile Include="Vbt.fs" />
+     <Compile Include="Panel.fs" />
+@@ -36,6 +37,7 @@
+     <Compile Include="Aperture.fs" />
+     <Compile Include="Planes.fs" />
+     <Compile Include="CmdTable.fs" />
++    <Compile Include="CmdTableXeHp.fs" />
+     <Compile Include="Ppgtt.fs" />
+     <Compile Include="Blt.fs" />
+     <Compile Include="Compute.fs" />
+@@ -61,6 +63,7 @@
+     <Compile Include="Crc.fs" />
+     <Compile Include="Gmbus.fs" />
+     <Compile Include="Control.fs" />
++    <Compile Include="Dg2.fs" />
+     <Compile Include="Mmio.fs" />
+     <Compile Include="Scanout.fs" />
+     <Compile Include="FrameDump.fs" />
+--- a/fakegpu/Core/Guc.fs
++++ b/fakegpu/Core/Guc.fs
+@@ -192,10 +192,18 @@
+ // ----------------------------------------------------------- scheduling ----
+ 
+ /// Engines a context may run on: its class, logical instances in Mask.
++/// Engine exists after fusing.  DG2: CCS n exists iff a DSS of compute
++/// slice n (8 DSS each) is enabled (intel_slicemask_from_xehp_dssmask).
++/// (GEN12_GT_COMPUTE_DSS_ENABLE 0x9144, the fuse register Dg2.fs fills.)
++let private enginePresent (g: Gpu) (d: EngineDef) =
++    not (g.Desc.IsDgfx && d.Class = 5) || (g.U32 0x9144 >>> (8 * d.Inst)) &&& 0xFFu <> 0u
++
+ let private runsOn (g: Gpu) (c: Ctx) (e: Eng) =
+-    if e.Def.Class <> c.Class then false
++    if e.Def.Class <> c.Class || not (enginePresent g e.Def) then false
+     else
+-        let logical = enginesOf g |> Array.take e.Idx |> Array.filter (fun d -> d.Class = c.Class) |> Array.length
++        // Logical instance = index among the class's *present* engines
++        // (GuC numbers engines after fusing; DG2 fuses whole CCS cslices).
++        let logical = enginesOf g |> Array.take e.Idx |> Array.filter (fun d -> d.Class = c.Class && enginePresent g d) |> Array.length
+         c.Mask &&& (1u <<< logical) <> 0u
+ 
+ let private kickAll (g: Gpu) =
+@@ -530,9 +538,15 @@
+     let mem = (Execlists.state g).Mem
+     let src = (uint64 (g.U32 DMA_ADDR_0_HIGH &&& 0xFFFFu) <<< 32) ||| uint64 (g.U32 DMA_ADDR_0_LOW)
+     let size = int (g.U32 DMA_COPY_SIZE)
+-    let hdr = Array.init 8 (fun i -> mem.Read32(Ggtt, src + uint64 (4 * i)))
+-    // uc_css_header: header_size_dw 0xA1, header_version, module_id, module_vendor 0x8086, date, size_dw
+-    let valid = hdr.[1] = 0xA1u && hdr.[4] = 0x8086u && size > 4 * 0xA1 && int64 hdr.[6] * 4L >= int64 size - 4096L
++    let hdr = Array.init 10 (fun i -> mem.Read32(Ggtt, src + uint64 (4 * i)))
++    // uc_css_header: module_type, header_size_dw, header_version, module_id,
++    // module_vendor 0x8086, date, size_dw, key_size_dw, modulus_size_dw,
++    // exponent_size_dw.  header_size_dw = 32 (the 128-byte header proper) +
++    // key + modulus + exponent: 0xA1 with 2048-bit RSA (ADL), 0xE1 with
++    // 3072-bit RSA (DG2, whose RSA the boot ROM reads from memory).
++    let hsz = hdr.[1]
++    let valid = hdr.[4] = 0x8086u && hsz >= 0xA1u && hsz - hdr.[7] - hdr.[8] - hdr.[9] = 32u
++                && size > 4 * int hsz && int64 hdr.[6] * 4L >= int64 size - 4096L
+     let what = if flags &&& HUC_UKERNEL <> 0u then "HuC" elif flags &&& UOS_MOVE <> 0u then "GuC" else "?"
+     let verdict = if valid then "ok" else "INVALID"
+     log g gs ($"DMA {what} image 0x{src:x} -> WOPCM+0x{g.U32 DMA_ADDR_1_LOW:x}, {size} bytes, css header {verdict}")
+--- a/fakegpu/Core/IntelModel.fs
++++ b/fakegpu/Core/IntelModel.fs
+@@ -10,6 +10,12 @@
+ /// The Intel i915 fake-GPU device model (Python VfioUserFakeGpu, i915 paths).
+ type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
+     let g = Gpu(opts, log)
++    // DG2-only registers (Dg2.fs) through the dGPU MMIO handler hook.
++    do if g.Desc.IsDgfx then
++        g.MmioHandlers.Add(Dg2.handler g)
++        Dg2.lmem g |> ignore
++    /// DG2: the host owns the LMEM backing and implements the REBAR resize.
++    let mutable lmemHost = false
+ 
+     let raisePending () =
+         // Called after releasing g.Sync.
+@@ -91,6 +97,10 @@
+             c.[PCI_MSI_CAP_OFFSET] <- byte PCI_CAP_ID_MSI
+             c.[PCI_MSI_CAP_OFFSET + 1] <- 0uy
+             put16 (PCI_MSI_CAP_OFFSET + 2) PCI_MSI_FLAGS_64BIT
++        if g.Desc.IsDgfx then
++            put16 0x06 PCI_STATUS_CAP_LIST
++            c.[0x08] <- (Dg2.sku opts).Revision
++            Dg2.initConfig c (lmemHost && opts.Rebar)
+ 
+     let initBar () =
+         let b = g.Bar0
+@@ -131,6 +141,7 @@
+                     b.PutU64(I915_STOLEN_RESERVED, (top - 0x100000UL) ||| 1UL)
+                 if int64 I915_GGC_MMIO + 4L <= b.Length then
+                     b.PutU32(I915_GGC_MMIO, I915_GGC_MMIO_VALUE ||| (uint32 (gmsOfMb opts.StolenMb) <<< 8))
++            if g.Desc.IsDgfx then Dg2.initRegs g
+ 
+     let resetBars () =
+         g.ForcewakeAck.Clear()
+@@ -161,6 +172,8 @@
+         g.Ext |> Option.iter (fun k -> k.Reset())
+         g.IrqLine <- false
+         for b in g.Bars do b |> Option.iter (fun m -> m.Clear())
++        // A device reset (FLR) wipes local memory, as on real DG2.
++        if g.Desc.IsDgfx then Dg2.wipeLmem g
+         initBar ()
+         PowerMgmt.captureReset g
+         opts.SeedState |> Option.iter (DeviceState.load g)
+@@ -208,7 +221,7 @@
+         && ((i = 0 && opts.Bar1Size = 0UL) || (i = 2 && opts.Bar3Size = 0UL))
+ 
+     // BAR2 is the GGTT aperture (GMADR) on the Intel personality.
+-    let aperture = opts.Vendor = 0x8086us && not opts.NoAperture
++    let aperture = opts.Vendor = 0x8086us && not opts.NoAperture && not g.Desc.IsDgfx
+ 
+     // ---------------- BAR access (Python _read_bar_region / _write_bar_region) ----------------
+     let regSpace (region: int) (off: int64) = region = 0 && off < int64 I915_GGTT_BASE
+@@ -402,6 +415,13 @@
+             PowerMgmt.update g
+             if g.Pm.D3 then 10
+             else match g.Pm.Dc with 5 -> 8 | 6 | 9 -> 10 | _ -> 0)
++    /// DG2: the host's LMEM backing (ABI draft 9 fakegpu_lmem_attach).  The
++    /// host then serves the LMEM BAR and the REBAR capability registers.
++    member _.AttachLmem(lm: Dg2.ILmem) =
++        lock g.Sync (fun () ->
++            Dg2.setLmem g lm
++            lmemHost <- true
++            Dg2.initConfig g.Config opts.Rebar)
+     /// The model clock when it is a ManualClock (DisableTimers / tests / replay).
+     member _.ManualClock = match g.DeviceClock with :? ManualClock as c -> Some c | _ -> None
+     /// Advance a manual clock to `t` (ns), running due timers.
+@@ -430,7 +450,7 @@
+         member _.ConfigRead(off, len) =
+             // Frontend owns the standard header (<0x40) and the MSI capability.
+             if off < 0x40 then None
+-            elif opts.PciMsiCap && off >= PCI_MSI_CAP_OFFSET && off < PCI_MSI_CAP_OFFSET + 0x18 then None
++            elif opts.PciMsiCap && not g.Desc.IsDgfx && off >= PCI_MSI_CAP_OFFSET && off < PCI_MSI_CAP_OFFSET + 0x18 then None
+             elif off + len > g.Config.Length then None
+             else
+                 Some(locked (fun () ->
+@@ -450,19 +470,29 @@
+                     rawConfigRead off len))
+         member _.ConfigWrite(off, len, value) = locked (fun () -> configWrite off len value)
+         member _.BarRead(bar, off, buf, bufOff, len) =
+-            if bar = 2 && aperture && off + uint64 len <= opts.Bar2Size then
++            if bar = 2 && g.Desc.IsDgfx then
++                // LMEM BAR served by the model (no host-owned backing).
++                lock g.Sync (fun () ->
++                    let m = Dg2.lmem g
++                    if off + uint64 len <= m.Size then m.Read(off, buf, bufOff, len)
++                    else Array.fill buf bufOff len 0xFFuy)
++            elif bar = 2 && aperture && off + uint64 len <= opts.Bar2Size then
+                 // GMADR: no register side effects, so no time advance needed.
+                 lock g.Sync (fun () -> Aperture.access g false off buf bufOff len)
+             else locked (fun () -> barRead bar off buf bufOff len)
+         member _.BarWrite(bar, off, buf, bufOff, len) =
+-          if bar = 2 && aperture && off + uint64 len <= opts.Bar2Size then
++          if bar = 2 && g.Desc.IsDgfx then
++            lock g.Sync (fun () ->
++                let m = Dg2.lmem g
++                if off + uint64 len <= m.Size then m.Write(off, buf, bufOff, len))
++          elif bar = 2 && aperture && off + uint64 len <= opts.Bar2Size then
+             lock g.Sync (fun () -> Aperture.access g true off buf bufOff len)
+           else
+             let data = Array.sub buf bufOff len
+             locked (fun () -> barWrite bar off data)
+         member _.Attach(dma, irq) =
+             lock g.Sync (fun () ->
+-                g.Dma <- Some dma
++                g.Dma <- Some(if g.Desc.IsDgfx then Dg2.LmRouter(dma, g) :> IDmaMemory else dma)
+                 g.Irq <- Some irq)
+         member _.DmaMapChanged(iova, size, added) =
+             locked (fun () ->
+--- a/fakegpu/Core/Irq.fs
++++ b/fakegpu/Core/Irq.fs
+@@ -34,16 +34,30 @@
+ let gtBanks (g: Gpu) =
+     (if g.U32 0x190018 <> 0u then 1u else 0u) ||| (if g.U32 0x19001C <> 0u then 2u else 0u)
+ 
++/// DG1/DG2 (discrete): the master enable moved up a level to
++/// DG1_MSTR_TILE_INTR (bit 31 = DG1_MSTR_IRQ, bit 0 = tile 0 pending);
++/// GFX_MSTR_IRQ is then a pure status register (i915 dg1_irq_handler acks it
++/// by writing back what it read, dg1_irq_reset writes ~0).
++let DG1_MSTR_TILE_INTR = 0x190008
++let private DG1_MSTR_IRQ = 0x80000000u
++
++let unitPending (g: Gpu) = displayPending g || gtBanks g <> 0u
++
+ let mstrRead (g: Gpu) =
+-    (g.U32 I915_GEN11_GFX_MSTR_IRQ &&& I915_GEN11_MASTER_IRQ_BIT)
++    (if g.Desc.IsDgfx then 0u else g.U32 I915_GEN11_GFX_MSTR_IRQ &&& I915_GEN11_MASTER_IRQ_BIT)
+     ||| (if displayPending g then I915_GEN11_DISPLAY_IRQ_BIT else 0u)
+     ||| gtBanks g
+ 
++/// DG1_MSTR_TILE_INTR read: the enable plus the live tile-0 level.
++let tileRead (g: Gpu) =
++    (g.U32 DG1_MSTR_TILE_INTR &&& DG1_MSTR_IRQ) ||| (if unitPending g then 1u else 0u)
++
+ /// Re-evaluate the interrupt output; fire an MSI on a rising edge.
+ let updateLine (g: Gpu) =
+-    let level =
+-        g.U32 I915_GEN11_GFX_MSTR_IRQ &&& I915_GEN11_MASTER_IRQ_BIT <> 0u
+-        && (displayPending g || gtBanks g <> 0u)
++    let enabled =
++        if g.Desc.IsDgfx then g.U32 DG1_MSTR_TILE_INTR &&& DG1_MSTR_IRQ <> 0u
++        else g.U32 I915_GEN11_GFX_MSTR_IRQ &&& I915_GEN11_MASTER_IRQ_BIT <> 0u
++    let level = enabled && unitPending g
+     if level && not g.IrqLine then
+         g.IrqCount <- g.IrqCount + 1L
+         g.TriggerIrq()
+@@ -69,5 +83,11 @@
+     updateLine g
+ 
+ let mstrWrite (g: Gpu) (v: uint32) =
+-    g.Put(I915_GEN11_GFX_MSTR_IRQ, v &&& I915_GEN11_MASTER_IRQ_BIT)
++    if not g.Desc.IsDgfx then g.Put(I915_GEN11_GFX_MSTR_IRQ, v &&& I915_GEN11_MASTER_IRQ_BIT)
+     updateLine g
++
++/// DG1_MSTR_TILE_INTR write: only the enable is writable (the tile bits are
++/// levels; writing them back is the ack and changes nothing).
++let tileWrite (g: Gpu) (v: uint32) =
++    g.Put(DG1_MSTR_TILE_INTR, v &&& DG1_MSTR_IRQ)
++    updateLine g
+--- a/fakegpu/Core/Options.fs
++++ b/fakegpu/Core/Options.fs
+@@ -74,6 +74,14 @@
+       SinkKnobs: string option
+       /// --edp-knobs k=v,...: the same for the eDP panel link.
+       EdpKnobs: string option
++      /// --lmem-gb N (dg2): device-local memory size in GiB (default per SKU:
++      /// g10 16, g11/g12 6).  0 = SKU default.
++      LmemGb: int
++      /// --rebar on|off (dg2): advertise the Resizable BAR capability on the
++      /// LMEM BAR (on, like real cards) or not (small BAR only).
++      Rebar: bool
++      /// --dg2-sku g10|g11|g12 (dg2): which die (default g11, Arc A380 56A5).
++      Dg2Sku: string
+       /// Not a CLI flag: use a manual clock instead of the wall clock
+       /// (deterministic replay / unit tests).
+       DisableTimers: bool }
+@@ -95,6 +103,7 @@
+           PsrSink = "psr2"
+           EdidMode = None; ExtSink = None; ExtPort = "ddi-b"; TcMode = "dp-alt"; TcLanes = 4; Platform = "adl-s"; OpRegion = None
+           CtlFile = None; ExtUnplugged = false; SinkKnobs = None; EdpKnobs = None
++          LmemGb = 0; Rebar = true; Dg2Sku = "g11"
+           DisableTimers = false }
+ 
+     /// Python `int(text, 0)`: accepts 0x/0o/0b prefixes, underscores, sign.
+@@ -115,7 +124,7 @@
+     let private valueFlags =
+         set [ "--width"; "--height"; "--size"; "--bar1-size"; "--bar2-size"; "--bar3-size"; "--psr-sink"
+               "--bar4-size"; "--bar5-size"; "--vendor"; "--device"; "--proof"; "--ppm"
+-              "--trace-limit"; "--dump-state"; "--seed-state"; "--frame-dump-dir"; "--frame-dump-max"; "--stolen-mb"; "--stolen-base"; "--edid-mode"; "--ext-sink"; "--platform"; "--ext-port"; "--tc-mode"; "--ctl-file"; "--sink-knobs"; "--edp-knobs" ]
++              "--trace-limit"; "--dump-state"; "--seed-state"; "--frame-dump-dir"; "--frame-dump-max"; "--stolen-mb"; "--stolen-base"; "--edid-mode"; "--ext-sink"; "--platform"; "--ext-port"; "--tc-mode"; "--ctl-file"; "--sink-knobs"; "--edp-knobs"; "--lmem-gb"; "--rebar"; "--dg2-sku" ]
+ 
+     /// Parse the model flags out of the full backend argv; unknown flags (and
+     /// their values) are ignored so the frontend can share the same argv.
+@@ -223,6 +232,16 @@
+                     | "adl-p" | "adlp" -> o <- { o with Platform = "adl-p" }
+                     | "dg2" -> o <- { o with Platform = "dg2" }
+                     | _ -> failwith ("--platform " + v + ": expected adl-s, adl-p or dg2")
++                | "--lmem-gb" -> o <- { o with LmemGb = int (parseInt v) }
++                | "--rebar" ->
++                    match v.ToLowerInvariant() with
++                    | "on" -> o <- { o with Rebar = true }
++                    | "off" -> o <- { o with Rebar = false }
++                    | _ -> failwith ("--rebar " + v + ": expected on or off")
++                | "--dg2-sku" ->
++                    match v.ToLowerInvariant() with
++                    | "g10" | "g11" | "g12" as k -> o <- { o with Dg2Sku = k }
++                    | _ -> failwith ("--dg2-sku " + v + ": expected g10, g11 or g12")
+                 | _ -> ()
+             else
+                 match name with
+@@ -274,6 +293,12 @@
+         // HDMI on a Type-C port can only be a native (legacy) connector.
+         if o.ExtPort.StartsWith "tc" && (defaultArg o.ExtSink "").StartsWith "hdmi" then
+             o <- { o with TcMode = "legacy"; TcLanes = 4 }
++        // DG2: a discrete card has no system-memory stolen range and no
++        // OpRegion; its device ID comes from the SKU (Dg2.fs).
++        if o.Platform = "dg2" then
++            let dev = match o.Dg2Sku with "g10" -> 0x56A0us | "g12" -> 0x56A3us | _ -> 0x56A5us
++            if o.Device = 0x4680us then o <- { o with Device = dev }
++            o <- { o with StolenMb = 0; OpRegion = Some false; Bar0Size = 16UL * 1024UL * 1024UL; Bar2Size = 256UL * 1024UL * 1024UL }
+         // The platform's device ID unless another non-ADL-S ID was asked
+         // for; laptop firmware always reserves stolen memory (and the OpRegion).
+         let d = Platform.ofName o.Platform
+--- a/fakegpu/Core/Platform.fs
++++ b/fakegpu/Core/Platform.fs
+@@ -110,13 +110,17 @@
+         DramType = 2u; DramChannels = 4u
+         QgvPoints = [| (64u, 19u, 19u, 10u, 45u); (80u, 24u, 24u, 12u, 56u); (112u, 33u, 33u, 17u, 78u); (144u, 43u, 43u, 22u, 101u) |] }
+ 
+-/// Arc A380 (DG2-G11).  The descriptor and hooks exist; the device itself
+-/// is track G6's (display fields below are XE_HPD as far as they are known
+-/// to the shared code; G6 completes them).
++/// Arc A380 (DG2-G11); the DG2-only units are Dg2.fs (track G6).  XE_HPD
++/// display (xe_hpd_display = XE_LPD features + CDCLK squash): ports A, B,
++/// C, D_XELPD (enum port 7) and TC1 (enum port 3), all Synopsys PHYs;
++/// intel_port_to_phy maps D_XELPD -> PHY D and TC1 -> PHY F.  DBUF slices,
++/// FBC and power wells as XE_LPD (adlP).  External connector: HDMI on DDI B
++/// (SDE DDI-B pin, GMBUS pin 2), as on the Intel CI DG2 board (bat-dg2-14
++/// HDMI-A-2) and in the model's DG2 VBT.
+ let dg2 =
+     { adlP with
+         Name = "dg2"; DeviceId = 0x56A5us; IsDgfx = true; GraphicsVer = 1255; DisplayVer = 13
+-        Ports = Array.create 9 NoPort
++        Ports = [| Snps 0; Snps 1; Snps 2; Snps 5; NoPort; NoPort; NoPort; Snps 3; NoPort |]
+         HasTypeC = false; Laptop = false; Dc6LosesHrrHandler = false
+         MmioSize = 0x400000 }
+ 
+--- a/fakegpu/Core/Ppgtt.fs
++++ b/fakegpu/Core/Ppgtt.fs
+@@ -35,11 +35,6 @@
+     // (space key, va page) -> phys page | read-only flag in bit 0
+     let tlb = Dictionary<struct (uint64 * uint64), uint64>()
+     let mutable faults = 0L
+-    // PD entry "page table holds 64K entries": GEN8_PDE_IPS_64K (bit 11)
+-    // before Xe-HP; GEN12_PDE_64K (bit 6) from 12.50 (bit 11 is then the
+-    // PTE LM bit).  Leaf entries resolve LM via Mem.ppgttAddr (dGPU only);
+-    // i915 writes no LM bit in PDEs, so table addresses stay as they are.
+-    let ps64K = if g.Desc.GraphicsVer >= 1250 then 0x40UL else 0x800UL
+ 
+     /// Guest-physical page (cached for the slice), or null if not readable.
+     member _.PhysPage(pa: uint64) : byte[] =
+@@ -73,6 +68,36 @@
+         pages.Clear()
+         tlb.Clear()
+     member _.InvalidateTlb() = tlb.Clear()
++
++    /// XeHP (DG2) PPGTT walk.  Every paging structure lives in device-local
++    /// memory (i915 alloc_pt_lmem; the PML4 root and PDEs carry no LM bit),
++    /// so table addresses are LMEM offsets.  Leaf entries (PTE, 2M PDE, 1G
++    /// PDPE) select LMEM with GEN12_PPGTT_PTE_LM (bit 11), else system memory.
++    /// GEN12_PDE_64K (PDE bit 6): compact page table, 32 entries of 64 KiB;
++    /// GEN12_PTE_PS64 (PTE bit 8) is a TLB hint over 16 filled 4K entries.
++    member this.WalkXeHp(root: uint64, va: uint64) : uint64 =
++        let idx (shift: int) = (va >>> shift) &&& 0x1FFUL
++        let tbl (e: uint64) = (e &&& ADDR) ||| Mem.LocalTag
++        let leaf (e: uint64) (mask: uint64) (off: uint64) =
++            (Mem.ppgttAddr g e mask + off) ||| (if e &&& 2UL = 0UL then 1UL else 0UL)
++        let pml4e = this.PhysRead64(tbl root + 8UL * idx 39)
++        if pml4e &&& 1UL = 0UL then UInt64.MaxValue
++        else
++        let pdpe = this.PhysRead64(tbl pml4e + 8UL * idx 30)
++        if pdpe &&& 1UL = 0UL then UInt64.MaxValue
++        elif pdpe &&& 0x80UL <> 0UL then leaf pdpe (ADDR &&& ~~~0x3FFF_FFFFUL) (va &&& 0x3FFF_F000UL)
++        else
++        let pde = this.PhysRead64(tbl pdpe + 8UL * idx 21)
++        if pde &&& 1UL = 0UL then UInt64.MaxValue
++        elif pde &&& 0x80UL <> 0UL then leaf pde (ADDR &&& ~~~0x1F_FFFFUL) (va &&& 0x1F_F000UL)
++        elif pde &&& 0x40UL <> 0UL then
++            let pte = this.PhysRead64(tbl pde + 8UL * (idx 12 >>> 4))
++            if pte &&& 1UL = 0UL then UInt64.MaxValue
++            else leaf pte (ADDR &&& ~~~0xFFFFUL) (va &&& 0xF000UL)
++        else
++            let pte = this.PhysRead64(tbl pde + 8UL * idx 12)
++            if pte &&& 1UL = 0UL then UInt64.MaxValue
++            else leaf pte ADDR 0UL
+ 
+     /// Translate a GPU virtual address.  Returns phys | 1 if read-only,
+     /// UInt64.MaxValue if not mapped.
+@@ -90,6 +115,7 @@
+                         match g.Ggtt.TryGetValue(int64 (vpage >>> 12)) with
+                         | true, phys -> phys
+                         | _ -> UInt64.MaxValue
++                | Ppgtt root when g.Desc.IsDgfx -> this.WalkXeHp(root, va)
+                 | Ppgtt root ->
+                     let idx (shift: int) = (va >>> shift) &&& 0x1FFUL
+                     let pml4e = this.PhysRead64((root &&& ADDR) + 8UL * idx 39)
+@@ -106,7 +132,7 @@
+                     elif pde &&& 0x80UL <> 0UL then
+                         (Mem.ppgttAddr g pde (ADDR &&& ~~~0x1F_FFFFUL) + (va &&& 0x1F_F000UL))
+                         ||| (if pde &&& 2UL = 0UL then 1UL else 0UL)
+-                    elif pde &&& ps64K <> 0UL then
++                    elif pde &&& 0x800UL <> 0UL then
+                         // 64K page table: every 16th entry, 64K-aligned target.
+                         let pte = this.PhysRead64((pde &&& ADDR) + 8UL * (idx 12 &&& ~~~0xFUL))
+                         if pte &&& 1UL = 0UL then UInt64.MaxValue
+--- a/fakegpu/Core/Tests/Tests.fs
++++ b/fakegpu/Core/Tests/Tests.fs
+@@ -1970,8 +1970,10 @@
+     checkEq "desc dg2" (true, 1255, 0x400000) (let d = Platform.dg2 in d.IsDgfx, d.GraphicsVer, d.MmioSize)
+     let o = ModelOptions.parse (Array.append canonicalArgv [| "--platform"; "dg2" |])
+     checkEq "dg2 option" ("dg2", 0x56A5us) (o.Platform, o.Device)
++    // (0x101030: a register no real DG2 unit owns, so Dg2.fs's handler,
++    // registered first, leaves it to this one.)
+     let handler (seen: ResizeArray<int * uint32 * uint32>) =
+-        { Name = "test"; Owns = (fun r -> r = 0x101010)
++        { Name = "test"; Owns = (fun r -> r = 0x101030)
+           Read = (fun _ -> 0xC0DEu); Write = (fun r old v -> seen.Add((r, old, v))) }
+     // ADL: LM GGTT PTEs are not mappings, PPGTT bit 11 is not decoded,
+     // MMIO handlers are never consulted.
+@@ -1980,8 +1982,8 @@
+     checkEq "adl desc" "adl-s" ga.Desc.Name
+     let seenA = ResizeArray()
+     ga.MmioHandlers.Add(handler seenA)
+-    a.W32(0x101010, 5u)
+-    checkEq "adl: handler ignored (read)" 5u (a.R32 0x101010)
++    a.W32(0x101030, 5u)
++    checkEq "adl: handler ignored (read)" 5u (a.R32 0x101030)
+     checkEq "adl: handler ignored (write)" 0 seenA.Count
+     a.W64(I915_GGTT_BASE + 0x10 * 8, 0x40000000UL ||| 3UL)
+     check "adl: LM ggtt pte not mapped" (not (ga.Ggtt.ContainsKey 0x10L))
+@@ -1996,9 +1998,9 @@
+     g.LocalMem <- Some(lmem :> IDmaMemory)
+     let seen = ResizeArray()
+     g.MmioHandlers.Add(handler seen)
+-    d.W32(0x101010, 7u)
+-    checkEq "dg2: handler read" 0xC0DEu (d.R32 0x101010)
+-    checkEq "dg2: handler write" [ (0x101010, 0u, 7u) ] (List.ofSeq seen)
++    d.W32(0x101030, 7u)
++    checkEq "dg2: handler read" 0xC0DEu (d.R32 0x101030)
++    checkEq "dg2: handler write" [ (0x101030, 0u, 7u) ] (List.ofSeq seen)
+     d.W32(0x101014, 9u)
+     checkEq "dg2: unowned reg built-in" 9u (d.R32 0x101014)
+     // GGTT page 0x10 -> LMEM 0x3000, page 0x11 -> system 0x40000000
+@@ -2017,23 +2019,78 @@
+     Array.blit (BitConverter.GetBytes(0x3000UL ||| 3UL)) 0 lm 0x2000 8
+     d.W64(I915_GGTT_BASE + 0x20 * 8, 0x2000UL ||| 3UL)
+     checkEq "dg2: dpt read lmem" (Some 0x5Auy) (Dpt.readBytes g true 0x20000L 5L 1 |> Option.map (fun b -> b.[0]))
+-    // PPGTT (tables in system memory, leaf PTE with LM) -> LMEM page
+-    let pt = d.Dma.Map(0x50000000UL, 4 * 4096)
+-    let put (tbl: int) (idx: int) (v: uint64) = Array.blit (BitConverter.GetBytes v) 0 pt (tbl * 4096 + idx * 8) 8
+-    put 0 0 (0x50001000UL ||| 3UL)
+-    put 1 0 (0x50002000UL ||| 3UL)
+-    put 2 0 (0x50003000UL ||| 3UL)
+-    put 3 1 (0x3000UL ||| 0x800UL ||| 3UL)                 // va 0x1000 -> LMEM 0x3000
++    // PPGTT on Xe-HP: every table level lives in LMEM (i915 alloc_pt_lmem;
++    // PML4 root and PDEs carry no LM bit); leaves select LMEM with bit 11.
++    let put (off: int) (idx: int) (v: uint64) = Array.blit (BitConverter.GetBytes v) 0 lm (off + idx * 8) 8
++    put 0x10000 0 (0x11000UL ||| 3UL)                       // PML4 @ LMEM 0x10000
++    put 0x11000 0 (0x12000UL ||| 3UL)                       // PDP
++    put 0x12000 0 (0x13000UL ||| 3UL)                       // PD
++    put 0x13000 1 (0x3000UL ||| 0x800UL ||| 3UL)            // va 0x1000 -> LMEM 0x3000
++    put 0x13000 2 (0x40000000UL ||| 3UL)                    // va 0x2000 -> system 0x40000000
+     let gm = Ppgtt.GtMem(g)
+-    let r = gm.Walk(Ppgtt.Ppgtt 0x50000000UL, 0x1005UL)
++    let r = gm.Walk(Ppgtt.Ppgtt 0x10000UL, 0x1005UL)
+     checkEq "dg2: ppgtt LM leaf" (Mem.Local 0x3000UL) (Mem.target r)
+     let page = gm.PhysPage r
+     check "dg2: ppgtt lmem page" (not (isNull page) && page.[5] = 0x5Auy)
+-    // dg2 compact 64K PT bit is bit 6, not bit 11
+-    put 2 1 (0x50003000UL ||| 0x40UL ||| 3UL)
+-    put 3 16 (0x10000UL ||| 0x800UL ||| 3UL)
++    checkEq "dg2: ppgtt sys leaf" (Mem.Sys 0x40000000UL) (Mem.target (gm.Walk(Ppgtt.Ppgtt 0x10000UL, 0x2000UL)))
++    // GEN12_PDE_64K (PDE bit 6): compact table of 32 64K entries, entry
++    // index = pte index / 16 (gen8_ppgtt.c xehp_ppgtt_insert_huge).
++    put 0x12000 1 (0x14000UL ||| 0x40UL ||| 3UL)           // va 2M..4M: compact PT @ 0x14000
++    put 0x14000 1 (0x20000UL ||| 0x800UL ||| 3UL)          // va 2M+64K -> LMEM 0x20000
+     gm.BeginSlice()
+-    checkEq "dg2: 64K PT via bit 6" (Mem.Local 0x13000UL) (Mem.target (gm.Walk(Ppgtt.Ppgtt 0x50000000UL, 0x213000UL)))
++    checkEq "dg2: compact 64K PT" (Mem.Local 0x23000UL) (Mem.target (gm.Walk(Ppgtt.Ppgtt 0x10000UL, 0x213000UL)))
++    // Flat CCS: XY_CTRL_SURF_COPY_BLT indirect (CCS of an LMEM surface)
++    // <-> direct (plain memory), 1 block = 256 CCS bytes = 64 KiB of main.
++    let ccsBase = 0x30000UL
++    put 0x13000 0x20 (0x20000UL ||| 0x800UL ||| 3UL)       // va 0x20000.. -> LMEM 0x20000 (16 pages)
++    for i in 1 .. 15 do put 0x13000 (0x20 + i) ((0x20000UL + uint64 i * 0x1000UL) ||| 0x800UL ||| 3UL)
++    put 0x13000 0x40 (0x40000000UL ||| 3UL)                 // va 0x40000 -> system page (direct buffer)
++    gm.BeginSlice()
++    let ccsCmd (srcDirect: bool) (src: uint64) (dstDirect: bool) (dst: uint64) =
++        [| (2u <<< 29) ||| (0x48u <<< 22) ||| 3u ||| (if srcDirect then 1u <<< 21 else 0u) ||| (if dstDirect then 1u <<< 20 else 0u)
++           uint32 src; 0u; uint32 dst; 0u |]
++    Array.fill lm (int ccsBase + 0x20000 / 256) 256 0xC5uy
++    check "dg2: ctrl surf copy out" (match Blt.ctrlSurfCopy gm (Ppgtt.Ppgtt 0x10000UL) ccsBase (ccsCmd false 0x20000UL true 0x40000UL) with Blt.Done _ -> true | _ -> false)
++    let back = Array.zeroCreate<byte> 256
++    check "dg2: ccs bytes copied" (gm.Read(Ppgtt.Ppgtt 0x10000UL, 0x40000UL, back, 0, 256) && back |> Array.forall ((=) 0xC5uy))
++    Array.fill lm (int ccsBase + 0x20000 / 256) 256 0uy
++    check "dg2: ctrl surf copy in" (match Blt.ctrlSurfCopy gm (Ppgtt.Ppgtt 0x10000UL) ccsBase (ccsCmd true 0x40000UL false 0x20000UL) with Blt.Done _ -> true | _ -> false)
++    check "dg2: ccs restored" (lm.[int ccsBase + 0x20000 / 256 + 255] = 0xC5uy)
++    check "dg2: ctrl surf indirect sys refused" (match Blt.ctrlSurfCopy gm (Ppgtt.Ppgtt 0x10000UL) ccsBase (ccsCmd false 0x40000UL true 0x40000UL) with Blt.Unsupported _ -> true | _ -> false)
++    // Display clocking (Dg2Display): CDCLK from DE PLL ratio, CD2X and squash.
++    g.Put(0x46070, 0x80000000u ||| 0x40000000u ||| 34u)       // ratio 34 x 38.4 MHz, locked
++    g.Put(0x46000, 0u)
++    g.Put(0x46008, 0u)
++    checkEq "dg2: cdclk unsquashed" 652800 (Dg2Display.cdclkKHz g)
++    g.Put(0x46008, (1u <<< 31) ||| (0xFu <<< 24) ||| 0x8888u)
++    checkEq "dg2: cdclk squash 4/16" 163200 (Dg2Display.cdclkKHz g)
++    // Pixel clock: TRANS_CLK_SEL -> PHY B, whose MPLLB must be enabled + locked.
++    checkEq "dg2: no clk sel, no clock" false (Dg2Display.pipeClocked g 0)
++    d.W32(0x46140, 2u <<< 28)                                // TGL_TRANS_CLK_SEL_PORT(PHY B)
++    checkEq "dg2: pll off, no clock" false (Dg2Display.pipeClocked g 0)
++    d.W32(0x46014, 0x80000000u)                              // DG2_PLL_ENABLE(B)
++    checkEq "dg2: no force-en, no lock" false (Dg2Display.pipeClocked g 0)
++    d.W32(0x169004, 0x80000000u)                             // MPLLB_DIV(B).FORCE_EN
++    checkEq "dg2: locked, clocked" true (Dg2Display.pipeClocked g 0)
++    checkEq "dg2: lock bit" 0xC0000000u (d.R32 0x46014 &&& 0xC0000000u)
++    checkEq "adl: always clocked" true (Dg2Display.pipeClocked ga 0)
++    // Pipe enabled before its clock: no vblanks meanwhile, and once the
++    // clock comes on the timing generator starts there (no burst of the
++    // frames that never ran).
++    let u = Harness(fun o -> { ModelOptions.parse (Array.append canonicalArgv [| "--platform"; "dg2" |]) with DisableTimers = true })
++    let gu = u.Model.State
++    u.EnablePipeA()
++    u.AdvanceTo(u.Now + 1_000_000_000L)
++    checkEq "dg2: unclocked pipe, no vblanks" 0L gu.Pipes.[0].VblanksDone
++    u.W32(0x46140, 2u <<< 28)
++    u.W32(0x46014, 0x80000000u)
++    u.W32(0x169004, 0x80000000u)
++    let frame = int64 gu.Pipes.[0].FrameNs
++    u.AdvanceTo(u.Now + frame / 2L)
++    checkEq "dg2: no vblank burst at clock-on" 0L gu.Pipes.[0].VblanksDone
++    u.AdvanceTo(u.Now + 3L * frame)
++    let n = gu.Pipes.[0].VblanksDone
++    check ("dg2: ~1 vblank per frame after clock-on (" + string n + ")") (n >= 2L && n <= 4L)
+ 
+ let testClock () =
+     let c = ManualClock()
+--- a/fakegpu/Native/Exports.fs
++++ b/fakegpu/Native/Exports.fs
+@@ -93,7 +93,19 @@
+ /// INTA#) plus the model's capabilities from 0xD0 (PCI Power Management).
+ [<UnmanagedCallersOnly(EntryPoint = "fakegpu_pci_caps")>]
+ let pciCaps (m: nativeint) (c: nativeint) : int =
+-    withHost "fakegpu_pci_caps" m 0 (fun _ ->
++    withHost "fakegpu_pci_caps" m 0 (fun h ->
++      if h.IsDgfx then
++        // DG2: host MSI at 0xAC ([LSPCI] 56a5), 64-bit, per-vector mask;
++        // the model's chain (vendor 0x40 -> PCIe 0x70 -> PM 0xD0) follows.
++        Marshal.WriteInt32(c, 4, 1)                 // FSC_CAP_MSI
++        Marshal.WriteByte(c, 8, byte h.MsiCapOff)   // msi_off
++        Marshal.WriteByte(c, 9, 1uy)                // msi_vectors
++        Marshal.WriteByte(c, 10, 1uy)               // msi_64bit
++        Marshal.WriteByte(c, 11, 1uy)               // msi_maskable
++        Marshal.WriteByte(c, 15, byte FakeGpu.Dg2.CapHead)  // model_cap_head
++        Marshal.WriteByte(c, 18, 1uy)               // INTA#
++        1
++      else
+         Marshal.WriteInt32(c, 4, 1)                 // FSC_CAP_MSI
+         Marshal.WriteByte(c, 8, 0x80uy)             // msi_off
+         Marshal.WriteByte(c, 9, 1uy)                // msi_vectors
+@@ -245,3 +257,30 @@
+             match h.Model with
+             | :? FakeGpu.IntelGpuModel as im -> if (im.Control s).StartsWith "ok" then 0 else 1
+             | _ -> 1)
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_attach_host_ext")>]
++let attachHostExt (m: nativeint) (ext: nativeint) : unit =
++    withHost "attach_host_ext" m () (fun h -> if ext <> 0n then h.AttachExt ext)
++
++/// Draft 9: local memory.  fakegpu_lmem_desc { size u32; bar u32;
++/// lmem_size u64; bar_size u64; rebar_sizes u64; rebar_off u16; pad[3] }.
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_lmem_info")>]
++let lmemInfo (m: nativeint) (out: nativeint) : int =
++    withHost "lmem_info" m 0 (fun h ->
++        match h.LmemInfo with
++        | Some(struct (bar, lmem, barSize, sizes, rebarOff)) when out <> 0n && Marshal.ReadInt32(out, 0) >= 40 ->
++            Marshal.WriteInt32(out, 4, bar)
++            Marshal.WriteInt64(out, 8, int64 lmem)
++            Marshal.WriteInt64(out, 16, int64 barSize)
++            Marshal.WriteInt64(out, 24, int64 sizes)
++            Marshal.WriteInt16(out, 32, int16 rebarOff)
++            1
++        | _ -> 0)
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_lmem_attach")>]
++let lmemAttach (m: nativeint) (ptr: nativeint) (size: uint64) : unit =
++    withHost "lmem_attach" m () (fun h -> if ptr <> 0n then h.LmemAttach(ptr, size))
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_lmem_bar_resized")>]
++let lmemBarResized (m: nativeint) (bar: uint32) (size: uint64) : unit =
++    withHost "lmem_bar_resized" m () (fun h -> h.LmemBarResized(int bar, size))
+--- a/fakegpu/Native/Host.fs
++++ b/fakegpu/Native/Host.fs
+@@ -86,6 +86,8 @@
+ type TimerArmFn = delegate of nativeint * int64 -> unit
+ [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+ type ApertureRunFn = delegate of nativeint * uint64 * uint64 * uint64 -> unit
++[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
++type LmemDiscardFn = delegate of nativeint * uint64 * uint64 -> unit
+ 
+ /// The host callbacks, bound once at create (the fakegpu_host struct itself
+ /// does not need to outlive fakegpu_create; `opaque` does).
+@@ -402,7 +404,15 @@
+         opts.Proof |> Option.map (fun p -> if File.Exists p then File.GetLastWriteTimeUtc p else DateTime.MinValue)
+     let bars = model.Bars |> List.filter (fun b -> b.Size > 0UL) |> Array.ofList
+     let barSize i = bars |> Array.tryFind (fun b -> b.Index = i) |> Option.map (fun b -> b.Size) |> Option.defaultValue 0UL
+-    let msiCapOff = 0x80
++    let intel = model :?> IntelGpuModel
++    let isDgfx = intel.State.Desc.IsDgfx
++    /// DG2: MSI at 0xAC as on the real part ([LSPCI] 56a5 "[ac] MSI").
++    let msiCapOff = if isDgfx then Dg2.MsiOff else 0x80
++    /// A discrete part reports its own stepping (Dg2.sku) unless --revision is given.
++    let revision = if isDgfx && not (Array.contains "--revision" argv) then (Dg2.sku opts).Revision else hopts.Revision
++    /// fsc_host_ext (draft 9 lmem_discard) and the host's LMEM backing.
++    let mutable lmemDiscard : LmemDiscardFn = null
++    let mutable extOpaque = 0n
+     let msiCapLen = 0x18
+     // fsc-intel-gpu (QEMU) always places its MSI capability at 0x80..0x97, with
+     // or without --pci-msi-cap, so those reads are never the model's.
+@@ -518,7 +528,7 @@
+             for j in Option.toList jsonl do j.Close()
+ 
+     member _.Model = model
+-    member _.Revision = hopts.Revision
++    member _.Revision = revision
+     member _.BarIsIo(index: int) = index = 4 && hopts.Bar4Io
+     /// GMADR aperture runs for the host's RAM-alias fast path: maximal runs of
+     /// BAR2 pages whose GGTT PTEs are valid system-memory PTEs pointing at
+@@ -566,10 +576,43 @@
+                 fenceScanLogs <- fenceScanLogs + 1
+                 Log.raw ("[vfio-fakegpu] aperture runs: " + string fences.Length + " fence(s) excluded from the RAM fast path")
+         runs.ToArray()
+-    member _.HasAperture = barSize 2 > 0UL && barSize 0 >= uint64 (FakeGpu.Regs.I915_GGTT_BASE + FakeGpu.Regs.I915_GGTT_SIZE)
++    member _.HasAperture = not isDgfx && barSize 2 > 0UL && barSize 0 >= uint64 (FakeGpu.Regs.I915_GGTT_BASE + FakeGpu.Regs.I915_GGTT_SIZE)
+     /// (base, size) of the reported graphics stolen memory; size 0 = none.
+     member _.Stolen = (opts.StolenBase, (if opts.StolenMb > 0 then uint64 opts.StolenMb * 0x100000UL else 0UL))
+     member _.Clock = clock
++    member _.IsDgfx = isDgfx
++    member _.MsiCapOff = msiCapOff
++
++    /// fsc_host_ext: only lmem_discard (v9, offset 72) is used here.
++    member _.AttachExt(p: nativeint) =
++        let size = Marshal.ReadInt32(p, 0)
++        if size >= 80 then
++            extOpaque <- Marshal.ReadIntPtr(p, 32)
++            let f = Marshal.ReadIntPtr(p, 72)
++            if f <> 0n then lmemDiscard <- Marshal.GetDelegateForFunctionPointer<LmemDiscardFn> f
++
++    /// fakegpu_lmem_desc fields: (bar, lmem size, reset BAR size, rebar sizes,
++    /// rebar offset); None without LMEM.
++    member _.LmemInfo =
++        if not isDgfx then None
++        else
++            let lmem = (Dg2.sku opts).LmemSize
++            // REBAR: 256 MiB .. the power of two covering LMEM ([LSPCI]
++            // A380 6 GiB: 256MB..8GB).
++            let mutable top = 28
++            while (1UL <<< top) < lmem do top <- top + 1
++            let sizes = if opts.Rebar then (((1UL <<< (top - 20 + 1)) - 1UL) &&& ~~~((1UL <<< 8) - 1UL)) else 0UL
++            Some(struct (2, lmem, opts.Bar2Size, sizes, Dg2.RebarOff))
++
++    member _.LmemAttach(ptr: nativeint, size: uint64) =
++        let discard (off: uint64) (len: uint64) =
++            if isNull lmemDiscard then false
++            else lmemDiscard.Invoke(extOpaque, off, len); true
++        Log.line ("lmem attach size=" + Log.hex size)
++        intel.AttachLmem(FakeGpu.Dg2.PtrLmem(ptr, size, discard))
++
++    member _.LmemBarResized(bar: int, size: uint64) =
++        Log.line ("lmem bar" + string bar + " resized to " + Log.hex size)
+     member _.Bars = bars
+ 
+     member _.ConfigRead(off: int, len: int) : uint32 voption =
+--- a/fakegpu/README.md
++++ b/fakegpu/README.md
+@@ -90,3 +90,48 @@
+   `""` = QEMU picks) and has no expansion ROM BAR (`romfile=""`).
+ * **Guest kernel.** The guest boots the host's `/boot/vmlinuz-7.0.0-48-generic`
+   (copied once into `runs/.kernel/` with `sudo -n`) with a busybox initrd.
++
++
++## Second GPU: Intel DG2 / Arc (`--platform dg2`)
++
++`--platform dg2` (launcher: `PLATFORM=dg2`) models a discrete Intel Arc
++A-series card. It has local memory (LMEM) behind BAR2, GuC submission,
++GSC/HuC firmware, flat CCS, and an XE_HPD display with Synopsys PHYs. All
++DG2 code is gated on `g.Desc.IsDgfx`. The ADL paths are unchanged. The
++DG2-only units are in `Core/Dg2.fs`, which is registered as an MMIO handler.
++
++**Device ID and SKU.** Pick a SKU with `--dg2-sku g11|g12|g10`.
++| sku | device | part | LMEM | DSS | source |
++|---|---|---|---|---|---|
++| `g11` (default) | 8086:56A5 rev 05 | Arc A380 (DG2-G11) | 6 GiB | 8 | brief target; PCI caps and REBAR from a real A380 `lspci -vvv`; fuse masks are **[DERIVED]** because no G11 i915 log was available |
++| `g12` | 8086:56A3 rev 01 | DG2-G12 | 6 GiB | 16 | Intel i915 CI `bat-dg2-14` boot log (drm-tip CI_DRM_19642) |
++| `g10` | 8086:56A0 rev 08 | DG2-G10 (A770-class) | 16 GiB | 32 | Intel i915 CI `bat-dg2-8` boot log |
++
++The A380 is the target and the default. Development diffs against `g12`
++because its dmesg can be checked line by line against a real Intel CI boot
++with `drm.debug`: LMEM region and stolen-local placement, WOPCM, fuses,
++SPI VBT ports, DMC/GuC versions and the GuC `param[5]` devid/rev. `g11`
++shares that SKU's register model and changes only the IDs, fuses and DSS
++count.
++
++**LMEM.** `--lmem-gb N` overrides the size. Keep it small in sweeps: every
++LMEM page that is touched is real host RAM and counts toward `B_VM_MEM`.
++The QEMU device (ABI draft 9) maps BAR2 to RAM that is shared with the
++model. Without that, the model serves BAR2 from a sparse store.
++`--rebar` exposes the Physical Resizable BAR capability at 0x420, with
++sizes from 256M up to the LMEM size. Without it, BAR2 stays a 256 MiB
++small BAR. Real i915 then logs "Failed to resize BAR2", which is also what
++a real small-BAR system shows.
++
++**Display.** HDMI is on DDI B (SDE bit 17, GMBUS pin 2), as on Intel CI
++`bat-dg2-14`. Pass `--ext-sink hdmi:WxH` to connect a monitor. Clocks are
++enforced (`Core/Dg2Display.fs`):
++- A transcoder gets vblanks only if TRANS_CLK_SEL names a PHY whose MPLLB
++  is enabled and locked. Otherwise HWLINT raises `pipe_no_pixel_clock` or
++  `trans_clk_sel_mismatch`.
++- CDCLK is derived from the DE PLL ratio, the CD2X divider and the squash
++  waveform. A pipe whose pixel clock exceeds 2*cdclk underruns, and HWLINT
++  raises `cdclk_too_low`.
++
++**Known gaps.** Flat-CCS data is stored uncompressed. The CCS state is
++tracked, but the raw compressed encoding is not modelled.

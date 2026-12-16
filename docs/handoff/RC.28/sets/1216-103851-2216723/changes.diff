@@ -1,0 +1,111 @@
+--- a/os/addr.fs
++++ b/os/addr.fs
+@@ -154,6 +154,10 @@
+ // natural element widths, e.g. 4-byte int), and rbt objects move. Raw memory and shared cells come from
+ // pageAllocK / a raw block with kRd*/kWr* or a RawOverlay record. (RC.10)
+ let kptrOfObj (x: 'a) : KPtr = kptrOf (Raw.objAddr x)
++/// Raw zeroed scratch memory where there is no page allocator (layer tests, early boot): n bytes,
++/// page-aligned when n >= 4096 else 16-byte aligned, never freed. kptrNull when the 256 KiB scratch block is
++/// exhausted or the compiler has none. Never derive raw memory from an object's address. (RC.28)
++let kScratch (n: int<bytes>) : KPtr = kptrOf (Raw.scratch (int n))
+ /// Copy n bytes from src to dst (8 bytes at a time, byte tail). Not overlap-safe.
+ let kCopy (dst: KPtr) (src: KPtr) (n: int<bytes>) =
+     let nb = int n
+--- a/os/raw.fs
++++ b/os/raw.fs
+@@ -117,3 +117,24 @@
+ /// The module slot set the front end passes with the [<HeapEntry>] argument f (forwarded by the caller).
+ let heapEntrySlots ([<RcAttrs.HeapEntry>] f: 'a -> unit) : int64 = heapEntrySlots f
+ #endif
++
++// ---- scratch memory (tests and early boot, where no page allocator exists) ----
++// Raw zeroed bytes, never freed; 0 when unavailable. The memory lives in the calling heap and must not move:
++// use it only where that heap never collects (kernel PID 0, the JIT-mode layer tests). Requests of a page or
++// more are page-aligned, smaller ones 16-byte aligned. This is the only code that knows where an array's data
++// starts; everything else asks for scratch through addr.fs kScratch.
++#if RBT
++// rbt: no static raw block yet (track RB3 supplies one from the native-host runtime); 0 = unavailable.
++let scratch (bytes: int) : int64 = 0L
++#else
++// fsc: one fresh array per request, no module-level state (fsc's JIT mode cannot yet use values of a nested
++// module, which is how the layer tests embed this file). Bounded at 256 KiB per request.
++let scratch (bytes: int) : int64 =
++    if bytes <= 0 || bytes > 262144 then 0L
++    else
++        let align = if bytes >= 4096 then 4096L else 16L
++        let words = (bytes + int align + 7) / 8
++        let a : int64[] = Array.zeroCreate words
++        let d = int64 (objAddr a) + 16L                         // fsc: array data at +16
++        (d + align - 1L) / align * align
++#endif
+--- a/scripts/test_addr.sh
++++ b/scripts/test_addr.sh
+@@ -16,8 +16,7 @@
+ [<Struct; RawOverlay>]
+ type AddrTestDesc = { mutable Addr: int64; mutable Len: int; mutable Flags: int16; mutable Status: byte }
+ 
+-let addrTestBuf = (0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)
+-let k0 = kptrOf (int64 (objAddr addrTestBuf + 8))
++let k0 = kScratch 240<bytes>
+ kWr64 k0 0<bytes> 0x1_2340_0000L
+ kWr32 k0 8<bytes> 1500
+ kWr16 k0 12<bytes> 0x8001
+@@ -51,11 +50,12 @@
+ kZero (kAdd k0 56<bytes>) 9<bytes>
+ printfn "Q %d" (int (kRd64 k0 56<bytes>) + kRd8 k0 64<bytes>)
+ printfn "R %d" (kRd8 k0 65<bytes>)
+-printfn "S %d" (int (kDiff k0 (kptrOfObj addrTestBuf)))
++let addrTestObj = (1, 2)
++printfn "S %d" (int (int64 (kRaw (kAdd (kptrOfObj addrTestObj) 8<bytes>)) - Raw.objAddr addrTestObj))
+ printfn "T %d" (kRaw (kAdd k0 8<bytes>) - kRaw k0)
+ printfn "U %d" (int (pagesToBytes 3<pages>) + int (bytesToPagesCeil 4097L<bytes>))
+ printfn "V %d" (sx32 4294967295L + sx32 2147483648L + lsr32 (-1) 28)
+-printfn "W %d" (if isOnes32 (kRd32 (kptrOf (int64 (Raw.objAddr addrTestBuf) + 8L)) 200<bytes>) then 1 else 0)
++printfn "W %d" (if isOnes32 (kRd32 k0 200<bytes>) then 1 else 0)
+ printfn "X %d" (seqDiff (seqAdd 2147483647 3) 2147483647 + (if seqLt 2147483647 (seqAdd 2147483647 1) then 100 else 0))
+ printfn "Y %d" (ip4Octet (ip4Of 192 168 1 77) 0 * 1000 + ip4Octet (ip4Of 192 168 1 77) 3)
+ printfn "Z %d" (int (msToUs 3L<ms>) + int (sectorsToBytes 2L<sectors>) + int (blkToBytes 2L<blk> 4096<bytes/blk>))
+--- a/scripts/test_dev.sh
++++ b/scripts/test_dev.sh
+@@ -15,15 +15,11 @@
+   sed '1,2d' "$R/os/hw.fs" | grep -v '^open Raw$' | qualify
+   cat <<'FSX'
+ // page.fs stand-ins (ring 0 only on the target): pages carved from a heap array, never reused
+-let devTestArena : int64[] = Array.zeroCreate 20000
+-let mutable devTestNext = ((Raw.objAddr devTestArena + 16L + 4095L) / 4096L) * 4096L
+ let mutable devTestFail = false
+ let pageAllocContiguousP (count: int) : PAddr =
+     if devTestFail then paddrOf 0L
+     else
+-        let p = devTestNext
+-        devTestNext <- devTestNext + int64 count * 4096L
+-        paddrOf p
++        paddrOf (int64 (kScratch (count * 4096<bytes>)))
+ let pageAllocContiguousK (count: int) : KPtr = kvaOfPaddr (pageAllocContiguousP count)
+ let mutable devTestFreed = 0
+ let pageFreeP (p: PAddr) = devTestFreed <- devTestFreed + 1
+--- a/scripts/test_hw.sh
++++ b/scripts/test_hw.sh
+@@ -16,8 +16,7 @@
+   sed '1,2d' "$R/os/hw.fs" | grep -v '^open Raw$' | qualify
+   cat <<'FSX'
+ timeSetTscPerUs 1000L
+-let hwTestBuf = (0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)
+-let m = mmioOf (Raw.objAddr hwTestBuf + 8L)
++let m = mmioOf (int64 (kScratch 160<bytes>))
+ regWr32 m 0x10<regoff> 0x12345678
+ printfn "A %d" (regRd32 m 0x10<regoff>)
+ regWr64Halves m 0x20<regoff> 0x1_0000_0002L
+--- a/scripts/test_mem.sh
++++ b/scripts/test_mem.sh
+@@ -15,8 +15,8 @@
+   sed '1,2d' "$R/os/mem.fs"; cat <<'FSX'
+ // ---- mem.fs checks: every function runs on a fresh base address and returns a value; nothing
+ // allocates between a write and its reads (an fsc collection could move the buffer).
+-let memTestBuf : int[] = Array.zeroCreate 1100
+-let mtBase () = kptrOf (Raw.objAddr memTestBuf + 16L)
++let memTestBase = kScratch 8800<bytes>
++let mtBase () = memTestBase
+ let mtPut (k: KPtr) (n: int) (mul: int) (add: int) =
+     let mutable i = 0
+     while i < n do

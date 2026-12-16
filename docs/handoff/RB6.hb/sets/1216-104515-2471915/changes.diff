@@ -1,0 +1,3028 @@
+--- a/tools/hostbuild/README.md
++++ b/tools/hostbuild/README.md
+@@ -0,0 +1,34 @@
++# tools/hostbuild: the host build (layer v1 portability gate, track RB6)
++
++The OS layer (docs/handoff/RC/layer/v1) compiled for .NET and run on a simulated machine, so drivers
++compile and get unit tests without a VM, and a driver that reaches past the layer does not compile.
++
++```sh
++B_PRIORITY=rbt tools/build/b slot -- tools/hostbuild/build.sh .     # build + run the host tests (gates)
++B_PRIORITY=rbt tools/build/b slot -- tools/hostbuild/meter.sh .     # host-clean N/M (after build.sh)
++```
++
++The build goes to `.cache/hostbuild` (or the second argument), never into the tree.
++
++## Pieces
++
++| piece | what |
++|---|---|
++| `layer/HostMem.fs` | the simulated machine. RAM is sparse 4 KiB pages with a guard page after each allocation. The kernel sees RAM at `KvaBase + phys` and devices at `DmaBase + phys`, so a kernel/physical/bus address mix-up faults (`HostFault`). MMIO windows sit behind physical BARs (`addWindow`, `Raw.mmioMap`); port I/O has its own registry. |
++| `layer/VirtualClock.fs` | the only clock. Busy-waits (`Raw.pause`), polls and idle waits advance it, so timeouts are deterministic and take no wall time. Device models schedule events on it. |
++| `layer/Raw.fs` | `module internal Raw`: every val of raw.fsi over HostMem and the clock. Drivers live in another assembly, so `open Raw` there is FS0039 (checked by the RawProbe step). |
++| `layer/OverlayAccess.fs`, `gen/` | the overlay generator. Every `[<RawOverlay>]` record becomes a class over a raw address in a host copy of its file, using rbt's RawOverlay layout (declaration order, natural alignment, `[<Bits N>]` in 32-bit containers). Only the declaration is replaced. `Raw.structAt` / `Raw.overlaySizeOf` build views. Writes `overlays.tsv` with every field's offset. |
++| `layer/HostIrq.fs` | a LAPIC window at 0xFEE00000 (ID, EOI), MSI delivery, a vector table, cli/sti holding interrupts. |
++| `layer/HostPci.fs` | a PCI bus for device models with fakegpu's frozen `IPciDeviceModel` (compiled from `fakegpu/Core/Interfaces.fs`/`Extensions.fs`). The bus owns the header, BAR placement and sizing, MSI (0x80) and MSI-X (0x98: table, mask, PBA). Config space is reached through 0xCF8/0xCFC and ECAM. Device DMA works only through bus addresses with Bus Master on. Model timers run on the virtual clock (`IDeviceClock`). |
++| `meter.sh` | compiles every non-layer file in `os/files.txt` against Layer.Host and writes `meter/host_clean.tsv` (errors per file) and `meter/missing_names.tsv` (what unported code still uses). |
++| `standin/` | layer files RC has not landed yet, written from the .fsi. `os/<f>.fs` is used as soon as it exists. |
++| `tests/` | the host test runner (`Check.fs`) and the layer tests: machine, units, mem, overlays, PCI/MSI-X/DMA, a layer-only driver against a device model. |
++
++Gates in build.sh:
++- RawProbe: `open Raw` outside the layer must not compile.
++- Opaque probes: field syntax on opaque value types (Bdf, Bar, DmaBuf) must not compile; layer internals (lyr*) are `internal` in the host copies and out of driver reach.
++- If the tree has only some layer files, those must compile on the host. The tests switch to the tree's
++  files once all of them exist. A tree without `os/raw.fs` is pre-layer (its addr.fs is the R0 one), so it
++  gets the stand-ins and no tree check.
++
++Still to come: rt/stubs/dma fakes, then a real driver's host test.
+--- a/tools/hostbuild/build.sh
++++ b/tools/hostbuild/build.sh
+@@ -0,0 +1,174 @@
++#!/bin/bash
++# tools/hostbuild/build.sh TREE [OUT]
++# The host build (RC.md layer v1 portability gate): the OS layer compiled for .NET on a simulated machine.
++#   Layer.Host  = host machine (HostMem, VirtualClock) + host module Raw (internal) + the tree's layer files
++#                 (os/<f>.fs if present, else tools/hostbuild/standin/<f>.fs)
++#   Tests.Host  = layer tests (runner, exit code = failures)
++#   RawProbe    = a file that opens Raw outside the layer: it must NOT compile (drivers cannot reach Raw)
++# Builds in OUT (default TREE/.cache/hostbuild), never inside the tree. Heavy: run via tools/build/b slot.
++set -euo pipefail
++TREE=$(cd "$1" && pwd)
++HB=$(cd "$(dirname "$0")" && pwd)
++OUT=${2:-$TREE/.cache/hostbuild}
++mkdir -p "$OUT"/{layer,tests,probe}
++OUT=$(cd "$OUT" && pwd)
++rm -f "$OUT/OK"   # meter.sh needs a passing build.sh run on the same OUT
++LAYER_FILES="rc_attrs units addr time mem hw dev rt rt_boot"
++# host fakes that sit between layer files (HostPage: the page.fs functions dev.fs calls), by position
++host_after() { case $1 in addr) echo "$HB/layer/HostPage.fs";; esac; }
++# The layer tests are written against the v1 .fsi, so they use the tree's layer files only once all of them
++# exist (interim files differ from v1); until then the stand-ins, and the tree's partial layer must still
++# compile on the host against host Raw (Layer.Tree below).
++# rt.fs and rt_boot.fs are the runtime-aware layer files (fsc and RBT bodies, the fsc ones built on
++# page.fs/base.fs and the UEFI ctx). The host is a third runtime: it always uses its own (standin/rt.fs,
++# standin/rt_boot.fs) and only checks below that they define every public name the tree's files define.
++HOST_RT="rt rt_boot"
++TREE_LAYER=1; TREE_PARTIAL=""
++for f in $LAYER_FILES; do
++  case " $HOST_RT " in *" $f "*) continue;; esac
++  if [ -f "$TREE/os/$f.fs" ]; then TREE_PARTIAL="$TREE_PARTIAL $f"; else TREE_LAYER=0; fi
++done
++# os/raw.fs marks a layer-v1 tree (raw.fs is the layer's only hardware door). Without it, same-named files
++# are pre-layer (the R0 addr.fs calls the prelude intrinsics directly): stand-ins only, no tree gate.
++if [ ! -f "$TREE/os/raw.fs" ] && [ -n "$TREE_PARTIAL" ]; then
++  echo "layer: tree has no os/raw.fs, so$TREE_PARTIAL are pre-layer files: tests use the stand-ins, no tree gate"
++  TREE_LAYER=0; TREE_PARTIAL=""
++fi
++# The tests and the host rt are written against the stand-ins' names (the v1 .fsi). Use the tree's layer only
++# once it defines every public name the stand-ins define; until then the stand-ins, and the tree's files go
++# through the compile gate below.
++pubnames() {  # public top-level let/and names (not private/internal, not lyr*)
++  grep -hE "^(let|and) " "$@" | grep -vE "^(let|and) (mutable |rec |inline )*(private|internal) " \
++    | sed -E "s/^(let|and) (mutable |rec |inline )*([A-Za-z_][A-Za-z0-9_']*).*/\3/" | grep -v '^lyr' | sort -u
++}
++if [ $TREE_LAYER = 1 ]; then
++  LF=""; for f in $LAYER_FILES; do case " $HOST_RT " in *" $f "*) ;; *) LF="$LF $f";; esac; done
++  MISSING=$(comm -23 <(for f in $LF; do pubnames "$HB/standin/$f.fs"; done | sort -u) \
++                     <(for f in $LF; do pubnames "$TREE/os/$f.fs"; done | sort -u) | tr '\n' ' ')
++  if [ -n "$MISSING" ]; then
++    echo "layer: the tree's layer files lack $(echo $MISSING | wc -w) stand-in name(s): $MISSING"
++    TREE_LAYER=0
++  fi
++fi
++srcOrig() { case " $HOST_RT " in *" $1 "*) echo "$HB/standin/$1.fs"; return;; esac
++  if [ $TREE_LAYER = 1 ]; then echo "$TREE/os/$1.fs"; else echo "$HB/standin/$1.fs"; fi; }
++# Host copies of the layer files: top-level lyr* definitions (layer internals, RC lint) become `internal`, so
++# driver code (another assembly) cannot reach them; the lyr probe below checks it.
++lyrcopy() {  # source -> echo host copy path
++  local o="$OUT/layer/src/$(basename "$(dirname "$1")")_$(basename "$1")"
++  mkdir -p "$OUT/layer/src"
++  sed -E 's/^let (mutable )?(lyr[A-Za-z0-9_]*)/let \1internal \2/; s/^let (rec )?(lyr[A-Za-z0-9_]*)/let \1internal \2/' "$1" > "$o"
++  echo "$o"
++}
++src() { lyrcopy "$(srcOrig $1)"; }
++host_layer() {  # the host machine and host Raw, ahead of any layer files
++  for f in HostMem VirtualClock OverlayAccess HostIrq; do echo "<Compile Include=\"$HB/layer/$f.fs\" />"; done
++  # device models plug in through fakegpu's frozen contract, compiled from its own files
++  echo "<Compile Include=\"$TREE/fakegpu/Core/Interfaces.fs\" /><Compile Include=\"$TREE/fakegpu/Core/Extensions.fs\" />"
++  for f in HostPci HostMachine Raw HostPrelude; do echo "<Compile Include=\"$HB/layer/$f.fs\" />"; done
++}
++lib_head() {
++  echo '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework>'
++  echo '<DefineConstants>$(DefineConstants);HOST;ADDR64</DefineConstants><WarningsAsErrors>FS0025</WarningsAsErrors>'
++  echo '<NoWarn>FS0064;FS3370</NoWarn><GenerateDocumentationFile>false</GenerateDocumentationFile></PropertyGroup><ItemGroup>'
++}
++# host Raw must offer every public name the tree's os/raw.fs defines (else layer files fail with FS0039 on Raw.x)
++if [ -f "$TREE/os/raw.fs" ]; then
++  RAWMISS=$(comm -23 <(pubnames "$TREE/os/raw.fs") <(pubnames "$HB/layer/Raw.fs") | tr '\n' ' ')
++  [ -z "$RAWMISS" ] || echo "layer: WARN: host layer/Raw.fs lacks os/raw.fs name(s): $RAWMISS(add them to tools/hostbuild/layer/Raw.fs)"
++fi
++if [ $TREE_LAYER = 0 ] && [ -n "$TREE_PARTIAL" ]; then
++  mkdir -p "$OUT/tree"
++  { lib_head; host_layer
++    for f in $TREE_PARTIAL; do
++      echo "<Compile Include=\"$(lyrcopy "$TREE/os/$f.fs")\" />"
++      h=$(host_after $f); [ -z "$h" ] || echo "<Compile Include=\"$h\" />"
++    done
++    echo '</ItemGroup></Project>'; } > "$OUT/tree/Layer.Tree.fsproj"
++  echo "layer: tests use the stand-ins; checking that the tree's layer files compile on the host:$TREE_PARTIAL"
++  if ! dotnet build -c Release -nodeReuse:false -v:q -nologo "$OUT/tree/Layer.Tree.fsproj" > "$OUT/tree/build.log" 2>&1; then
++    grep -E " error " "$OUT/tree/build.log" | sort -u | head -40; echo "FAIL: the tree's layer files do not compile on the host"; exit 1
++  fi
++  echo "PASS: tree layer files compile on the host:$TREE_PARTIAL"
++fi
++{
++  lib_head; host_layer
++  for f in $LAYER_FILES; do
++    echo "<Compile Include=\"$(src $f)\" />"; echo "layer: $f <- $(src $f)" >&2
++    h=$(host_after $f); [ -z "$h" ] || echo "<Compile Include=\"$h\" />"
++  done
++  echo "<Compile Include=\"$HB/layer/HostBoot.fs\" />"     # kernel-boot fake: after the layer files it calls
++  echo '</ItemGroup></Project>'
++} > "$OUT/layer/Layer.Host.fsproj"
++for f in $LAYER_FILES; do srcOrig $f; h=$(host_after $f); [ -z "$h" ] || echo "$h"; done > "$OUT/layer/sources.txt"
++proj() {  # name dir files...
++  local name=$1 dir=$2; shift 2
++  {
++    echo '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework>'
++    echo '<NoWarn>FS0064;FS3370</NoWarn></PropertyGroup><ItemGroup>'
++    for f in "$@"; do echo "<Compile Include=\"$f\" />"; done
++    echo "</ItemGroup><ItemGroup><ProjectReference Include=\"$OUT/layer/Layer.Host.fsproj\" /></ItemGroup></Project>"
++  } > "$OUT/$dir/$name.fsproj"
++}
++# overlay generator (FCS parse-only): rewrites [<RawOverlay>] record declarations into host classes
++dotnet build "$HB/gen/Gen.fsproj" -c Release -nodeReuse:false -v:q -nologo --artifacts-path "$OUT/genart" -o "$OUT/genbin" > "$OUT/gen.build.log" 2>&1 \
++  || { grep " error " "$OUT/gen.build.log" | sort -u | head; echo "FAIL: overlay generator does not build"; exit 1; }
++# the layer files come first: they declare the abbreviations overlay fields use (KPtr, DmaAddr, ...)
++(cd "$HB" && dotnet "$OUT/genbin/Gen.dll" "$OUT/gen" $(for f in $LAYER_FILES; do srcOrig $f; done) tests/OverlaySample.fs tests/DriverTests.fs)
++# device models from their own trees (compiled into the tests, never built in place): fakenic's I226
++FAKENIC_SRC=$(sed -n 's#.*<Compile Include="\([^"]*\)".*#\1#p' "$TREE/fakenic/Core/FakeNic.Core.fsproj" | sed "s#^#$TREE/fakenic/Core/#")
++proj Tests.Host tests "$HB/tests/Check.fs" "$HB/tests/MachineTests.fs" "$HB/tests/MemTests.fs" \
++  "$OUT/gen/tests/OverlaySample.fs" "$HB/tests/OverlayTests.fs" "$HB/tests/PciTests.fs" "$OUT/gen/tests/DriverTests.fs" "$HB/tests/RtTests.fs" \
++  $FAKENIC_SRC "$HB/devices/IgcModel.fs" "$HB/tests/IgcModelTests.fs" "$HB/tests/Program.fs"
++cat > "$OUT/probe/Probe.fs" <<'P'
++module Probe
++open Raw
++[<EntryPoint>]
++let main _ = rd32 0L
++P
++proj RawProbe probe "$OUT/probe/Probe.fs"
++# opaque value types (layer README "OPAQUE VALUE TYPES"): each line must fail on its own
++mkdir -p "$OUT/opaque"
++OPAQUE_CASES=(
++  'let f (b: Bdf) = b.Packed'
++  'let f (b: Bar) = b.Info'
++  'let f (d: DmaBuf) = d.Dma'
++  'let f (h: HeapSize) = h.Roots'
++  'let f (w: IrqWait) = w.Flag'
++  'let f (m: MemDesc) = m.Phys'
++)
++B="dotnet build -c Release -nodeReuse:false -v:q -nologo"
++if ! $B "$OUT/tests/Tests.Host.fsproj" > "$OUT/tests/build.log" 2>&1; then
++  grep -E " error " "$OUT/tests/build.log" | sort -u | head -40; echo "FAIL: host build does not compile"; exit 1
++fi
++for i in "${!OPAQUE_CASES[@]}"; do
++  printf 'module Opaque\n%s\n[<EntryPoint>]\nlet main _ = 0\n' "${OPAQUE_CASES[$i]}" > "$OUT/opaque/Opaque.fs"
++  proj Opaque opaque "$OUT/opaque/Opaque.fs"
++  if $B "$OUT/opaque/Opaque.fsproj" > "$OUT/opaque/build.log" 2>&1; then
++    echo "FAIL: driver code can see an opaque representation: ${OPAQUE_CASES[$i]}"; exit 1
++  elif ! grep -q "accessible\|not defined" "$OUT/opaque/build.log"; then
++    echo "FAIL: opaque probe failed for another reason: ${OPAQUE_CASES[$i]}"; grep " error " "$OUT/opaque/build.log" | head -3; exit 1
++  fi
++done
++echo "PASS: opaque value types: ${#OPAQUE_CASES[@]} representation uses refused"
++# layer internals (lyr*, RC lint): every one the layer defines must be out of driver code's reach
++LYR=$(grep -ohE "^let (mutable |rec )?internal lyr[A-Za-z0-9_]*" "$OUT"/layer/src/*.fs | awk '{print $NF}' | sort -u)
++if [ -n "$LYR" ]; then
++  { echo 'module Lyr'; for n in $LYR; do echo "let use_$n () = box $n"; done; echo '[<EntryPoint>]'; echo 'let main _ = 0'; } > "$OUT/opaque/Lyr.fs"
++  proj Lyr opaque "$OUT/opaque/Lyr.fs"
++  $B "$OUT/opaque/Lyr.fsproj" > "$OUT/opaque/lyr.log" 2>&1 || true
++  n=$(echo "$LYR" | wc -w)
++  for x in $LYR; do
++    grep -q "'$x' is not defined\|$x.*not accessible" "$OUT/opaque/lyr.log" || { echo "FAIL: driver code can reach layer internal $x"; exit 1; }
++  done
++  echo "PASS: layer internals: $n lyr* names out of driver reach"
++fi
++if $B "$OUT/probe/RawProbe.fsproj" > "$OUT/probe/build.log" 2>&1; then
++  echo "FAIL: RawProbe compiled: module Raw is visible outside the layer"; exit 1
++elif grep -q "FS0039\|FS1094\|not accessible\|is not defined" "$OUT/probe/build.log"; then
++  echo "PASS: a file outside the layer cannot open Raw"
++else
++  echo "FAIL: RawProbe failed for another reason:"; grep " error " "$OUT/probe/build.log" | head -5; exit 1
++fi
++dotnet "$OUT/tests/bin/Release/net10.0/Tests.Host.dll"
++touch "$OUT/OK"
+--- a/tools/hostbuild/devices/IgcModel.fs
++++ b/tools/hostbuild/devices/IgcModel.fs
+@@ -0,0 +1,74 @@
++/// Host build: fakenic's I226 model (fakenic/Core, compiled from its own files) on the host PCI bus.
++/// The model leaves 0x50/0x70 for host-built MSI/MSI-X (as under QEMU); the bus puts its capabilities there
++/// and chains them to the model's own (PM at 0x40 -> PCIe at 0xA0 -> extended caps). DMA, interrupts and
++/// the clock are the bus's; frames the driver transmits are captured (and can be looped back).
++module HostDevices.Igc
++
++open System
++open HostLayer
++open FakeNic
++
++/// fakenic's clock contract on the virtual clock.
++type private NicClock() =
++    interface FakeNic.IDeviceClock with
++        member _.NowNs() = VirtualClock.nowNs ()
++        member _.Schedule(dueNs, cb) = VirtualClock.schedule dueNs cb
++
++type IgcModel(opts: NicOptions) =
++    let mutable dev : IgcDevice = Unchecked.defaultof<IgcDevice>
++    let mutable dma = Unchecked.defaultof<FakeGpu.IDmaMemory>
++    let mutable irq = Unchecked.defaultof<FakeGpu.IIrqSink>
++    let sent = Collections.Generic.List<byte[]>()
++    let log = Collections.Generic.List<string>()
++    /// The bus's view of what the driver enabled (0 INTx, 1 MSI, 2 MSI-X); set by `attach`.
++    member val IrqModeOf : unit -> int = (fun () -> 0) with get, set
++    /// Transmitted frames go back to the receiver (link partner = mirror).
++    member val Loopback = false with get, set
++    member _.Device = dev
++    member _.Sent = sent
++    member _.Log = log
++    member this.Host =
++        { new INicHost with
++            member _.DmaRead(a, b, o, l) = dma.Read(a, b, o, l)
++            member _.DmaWrite(a, b, o, l) = dma.Write(a, b, o, l)
++            member _.IrqMode() = this.IrqModeOf ()
++            member _.RaiseVector v = irq.Raise v
++            member _.SetIntx level = if level then irq.Raise 0
++            member _.Log(level, msg) = log.Add(sprintf "[%d] %s" level msg)
++            member _.Send(f, len) =
++                let frame = Array.sub f 0 len
++                sent.Add frame
++                if this.Loopback then dev.Receive(frame, len) |> ignore
++                true
++            member _.RxReady() = ()
++            member _.HasBackend = false
++            member _.BackendLinkUp() = true }
++    interface FakeGpu.IPciDeviceModel with
++        member _.VendorId = uint16 IgcRegs.igcPciVendor
++        member _.DeviceId = uint16 opts.DeviceId
++        member _.ClassCode = uint32 IgcRegs.igcPciClassEthernet
++        member _.Bars = [ { FakeGpu.BarInfo.Index = 0; Size = uint64 IgcRegs.igcBar0Size; Is64 = true; Prefetchable = false } ]
++        member _.ConfigRead(off, len) =
++            if off = 0x34 then Some 0x40u          // the bus's caps chain on to the model's (PM at 0x40)
++            else dev.Pci.Read(off, len)
++        member _.ConfigWrite(off, len, v) = dev.Pci.Write(off, len, v)
++        member _.BarRead(_, off, buf, o, len) =
++            let tmp = Array.zeroCreate<byte> len
++            dev.BarRead(off, tmp, len)
++            Array.blit tmp 0 buf o len
++        member _.BarWrite(_, off, buf, o, len) = dev.BarWrite(off, Array.sub buf o len, len)
++        member this.Attach(d, i) =
++            dma <- d
++            irq <- i
++            dev <- IgcDevice(opts, this.Host, NicClock(), None)
++        member _.DmaMapChanged(_, _, _) = ()
++        member _.Start() = dev.PowerOn()
++        member _.Stop() = ()
++        member _.Passed = dev.Passed
++
++/// Plug an I226 in at bus:dev.fn with 5 MSI-X vectors (4 queues + other, as igc uses).
++let attach (bus: int) (d: int) (fn: int) (opts: NicOptions) : IgcModel * HostPciFunction =
++    let m = IgcModel(opts)
++    let f = HostPci.attachAt bus d fn 5 0x50 0x70 m
++    m.IrqModeOf <- fun () -> f.IrqMode
++    m, f
+--- a/tools/hostbuild/gen/Gen.fs
++++ b/tools/hostbuild/gen/Gen.fs
+@@ -0,0 +1,254 @@
++/// tools/hostbuild/gen: the host build's overlay generator.
++///
++///   gen OUTDIR FILE...
++///
++/// Every `[<RawOverlay>]` record declared in FILE... becomes, in a host copy of its file under OUTDIR (same
++/// relative path), a class over a raw address: each field is a property whose get/set is a load/store at
++/// the field's offset (HostLayer.OverlayAccess), with the layout rules of rbt's RawOverlay (declaration
++/// order, natural alignment, [<Bits N>] packed in 32-bit containers) and a static `Size`. Only the type
++/// DECLARATION text is replaced; code that uses the overlay is untouched. Files without overlays are not
++/// copied. Writes OUTDIR/overlays.tsv (file, type, field, offset, width, bitOffset, bitWidth) and
++/// OUTDIR/rewritten.txt (the files it rewrote). Parse-only: field base types are resolved from
++/// primitive names plus the type abbreviations declared in FILE... (`type KPtr = int64<kva>`).
++module Gen
++
++open System
++open System.IO
++open System.Text
++open FSharp.Compiler.CodeAnalysis
++open FSharp.Compiler.Syntax
++open FSharp.Compiler.Text
++
++let checker = FSharpChecker.Create()
++
++let parse (path: string) =
++    let src = File.ReadAllText path
++    let opts = { FSharpParsingOptions.Default with SourceFiles = [| path |]; ConditionalDefines = [ "HOST" ] }
++    let res = checker.ParseFile(path, SourceText.ofString src, opts) |> Async.RunSynchronously
++    if res.ParseHadErrors then
++        for d in res.Diagnostics do eprintfn "gen: %s: %s" path d.Message
++    src, res.ParseTree
++
++let rec decls (d: SynModuleDecl) : SynModuleDecl list =
++    match d with
++    | SynModuleDecl.NestedModule(decls = ds) -> d :: List.collect decls ds
++    | _ -> [ d ]
++
++let moduleDecls (tree: ParsedInput) =
++    match tree with
++    | ParsedInput.ImplFile(ParsedImplFileInput(contents = modules)) ->
++        modules |> List.collect (fun (SynModuleOrNamespace(decls = ds)) -> List.collect decls ds)
++    | _ -> []
++
++let attrNames (attrs: SynAttributes) =
++    attrs |> List.collect (fun l -> l.Attributes) |> List.map (fun a -> (List.last a.TypeName.LongIdent).idText)
++
++let isOverlayAttr (n: string) = n = "RawOverlay" || n = "RawOverlayAttribute"
++let bitsOf (attrs: SynAttributes) =
++    attrs |> List.collect (fun l -> l.Attributes) |> List.tryPick (fun a ->
++        let n = (List.last a.TypeName.LongIdent).idText
++        if n = "Bits" || n = "BitsAttribute" then
++            match a.ArgExpr with
++            | SynExpr.Paren(SynExpr.Const(SynConst.Int32 v, _), _, _, _)
++            | SynExpr.Const(SynConst.Int32 v, _) -> Some v
++            | _ -> failwithf "gen: [<Bits>] takes one int literal (%A)" a.Range
++        else None)
++
++/// Base primitive of a type: (primitive name, measured?)
++let primitives =
++    dict [ "byte", "byte"; "uint8", "byte"; "sbyte", "sbyte"; "int8", "sbyte"; "bool", "bool"
++           "int16", "int16"; "uint16", "uint16"; "char", "char"; "int", "int32"; "int32", "int32"
++           "uint32", "uint32"; "uint", "uint32"; "int64", "int64"; "uint64", "uint64"; "nativeint", "nativeint"
++           "unativeint", "unativeint"; "float", "float"; "double", "float"
++           "Byte", "byte"; "SByte", "sbyte"; "Boolean", "bool"; "Int16", "int16"; "UInt16", "uint16"; "Char", "char"
++           "Int32", "int32"; "UInt32", "uint32"; "Int64", "int64"; "UInt64", "uint64"; "Double", "float" ]
++
++let rec baseOf (abbrevs: Collections.Generic.IDictionary<string, SynType>) (t: SynType) : string * bool =
++    match t with
++    | SynType.LongIdent(SynLongIdent(id = ids)) ->
++        let n = (List.last ids).idText
++        match primitives.TryGetValue n with
++        | true, p -> p, false
++        | _ ->
++            match abbrevs.TryGetValue n with
++            | true, t' -> baseOf abbrevs t'
++            | _ -> failwithf "gen: overlay field type '%s' is not a primitive or a known abbreviation" n
++    | SynType.App(SynType.LongIdent(SynLongIdent(id = ids)), _, [ _measure ], _, _, _, _) ->
++        let p, _ = baseOf abbrevs (SynType.LongIdent(SynLongIdent(ids, [], [])))
++        p, true
++    | SynType.Paren(t, _) -> baseOf abbrevs t
++    | _ -> failwithf "gen: unsupported overlay field type %A" t
++
++let widthOf = function
++    | "byte" | "sbyte" | "bool" -> 1
++    | "int16" | "uint16" | "char" -> 2
++    | "int32" | "uint32" -> 4
++    | _ -> 8
++
++/// rbt RawOverlay.computeLayout, verbatim rules.
++let layout (fields: (string * int * int option) list) =
++    let alignUp n a = (n + a - 1) / a * a
++    let mutable off = 0
++    let mutable bitAccum = 0
++    [ for name, width, bits in fields do
++        match bits with
++        | Some n ->
++            if n < 1 || n > 32 then failwithf "gen: field '%s' has [<Bits %d>]" name n
++            if bitAccum > 0 && bitAccum + n > 32 then
++                off <- alignUp (off + 4) 4
++                bitAccum <- 0
++            elif bitAccum = 0 then off <- alignUp off 4
++            yield name, off, 4, bitAccum, n
++            bitAccum <- bitAccum + n
++        | None ->
++            if bitAccum > 0 then
++                off <- off + 4
++                bitAccum <- 0
++            let at = alignUp off width
++            yield name, at, width, 0, 0
++            off <- at + width ]
++
++/// Expression converting the raw zero-extended int64 `r` to a value of the field's type.
++let fromRaw (prim: string) (measured: bool) (r: string) =
++    let r = "(" + r + ")"
++    let v =
++        match prim with
++        | "byte" -> sprintf "byte %s" r
++        | "sbyte" -> sprintf "sbyte (int8 %s)" r
++        | "bool" -> sprintf "(%s <> 0L)" r
++        | "int16" -> sprintf "int16 %s" r
++        | "uint16" -> sprintf "uint16 %s" r
++        | "char" -> sprintf "char %s" r
++        | "int32" -> sprintf "int32 %s" r
++        | "uint32" -> sprintf "uint32 %s" r
++        | "int64" -> r
++        | "uint64" -> sprintf "uint64 %s" r
++        | "nativeint" -> sprintf "nativeint %s" r
++        | "unativeint" -> sprintf "unativeint %s" r
++        | "float" -> sprintf "System.BitConverter.Int64BitsToDouble %s" r
++        | p -> failwithf "gen: %s" p
++    if not measured then "(" + v + ")"
++    else
++        match prim with
++        | "int32" -> sprintf "(LanguagePrimitives.Int32WithMeasure (%s))" v
++        | "int64" -> sprintf "(LanguagePrimitives.Int64WithMeasure (%s))" v
++        | "float" -> sprintf "(LanguagePrimitives.FloatWithMeasure (%s))" v
++        | "int16" -> sprintf "(LanguagePrimitives.Int16WithMeasure (%s))" v
++        | "sbyte" -> sprintf "(LanguagePrimitives.SByteWithMeasure (%s))" v
++        | p -> failwithf "gen: a measured %s overlay field is not supported" p
++
++/// Expression converting value `v` of the field's type to int64 (low bits are what gets stored).
++let toRaw (prim: string) (v: string) =
++    match prim with
++    | "bool" -> sprintf "(if %s then 1L else 0L)" v
++    | "float" -> sprintf "System.BitConverter.DoubleToInt64Bits (float %s)" v
++    | "char" -> sprintf "int64 (int %s)" v
++    | _ -> sprintf "int64 %s" v
++
++let generate (indent: string) (name: string) (fields: (string * string * string * bool * bool * int option) list) (tsv: StringBuilder) (file: string) =
++    // fields: name, type text, prim, measured, mutable, bits
++    let lay = layout (fields |> List.map (fun (n, _, p, _, _, b) -> n, widthOf p, b))
++    let size = lay |> List.fold (fun acc (_, off, w, _, _) -> max acc (off + w)) 0
++    let sb = StringBuilder()
++    sb.AppendLine(sprintf "/// HOST BUILD (tools/hostbuild/gen): overlay %s as a class over a raw address; layout = rbt RawOverlay." name) |> ignore
++    sb.AppendLine(sprintf "type %s(__address: int64) =" name) |> ignore
++    sb.AppendLine("    member _.HostAddress = __address") |> ignore
++    for ((fname, tyText, prim, measured, isMut, _), (_, off, w, bo, bw)) in List.zip fields lay do
++        tsv.AppendLine(sprintf "%s\t%s\t%s\t%d\t%d\t%d\t%d" file name fname off w bo bw) |> ignore
++        let read =
++            if bw = 0 then sprintf "HostLayer.OverlayAccess.read __address %d %d" off w
++            else sprintf "HostLayer.OverlayAccess.readBits __address %d %d %d" off bo bw
++        let getter = sprintf "%s : %s = %s" "get ()" tyText (fromRaw prim measured read)
++        if isMut then
++            let write =
++                if bw = 0 then sprintf "HostLayer.OverlayAccess.write __address %d %d (%s)" off w (toRaw prim "__v")
++                else sprintf "HostLayer.OverlayAccess.writeBits __address %d %d %d (%s)" off bo bw (toRaw prim "__v")
++            sb.AppendLine(sprintf "    member _.%s with %s and set (__v: %s) = %s" fname getter tyText write) |> ignore
++        else
++            sb.AppendLine(sprintf "    member _.%s with %s" fname getter) |> ignore
++    sb.AppendLine(sprintf "    static member Size : int = %d" size) |> ignore
++    // the declaration keeps the column of the `type` it replaces (nested modules)
++    sb.ToString().TrimEnd().Split('\n') |> Array.mapi (fun i l -> if i = 0 then l else indent + l) |> String.concat "\n"
++
++let textOfRange (src: string) (lineStarts: int[]) (r: range) =
++    let a = lineStarts[r.StartLine - 1] + r.StartColumn
++    let b = lineStarts[r.EndLine - 1] + r.EndColumn
++    src.Substring(a, b - a)
++
++[<EntryPoint>]
++let main argv =
++    // --tolerant (the meter): a file the generator cannot rewrite is reported and left as it is
++    let tolerant = argv.Length > 0 && argv[0] = "--tolerant"
++    let argv = if tolerant then argv[1..] else argv
++    match List.ofArray argv with
++    | outDir :: (_ :: _ as files) ->
++        let root = Directory.GetCurrentDirectory()
++        let parsed = files |> List.map (fun f -> let p = Path.GetFullPath f in p, parse p)
++        // type abbreviations across all files: type X = T
++        let abbrevs = Collections.Generic.Dictionary<string, SynType>()
++        for (_, (_, tree)) in parsed do
++            for d in moduleDecls tree do
++                match d with
++                | SynModuleDecl.Types(defs, _) ->
++                    for SynTypeDefn(typeInfo = SynComponentInfo(longId = ids); typeRepr = repr) in defs do
++                        match repr with
++                        | SynTypeDefnRepr.Simple(SynTypeDefnSimpleRepr.TypeAbbrev(_, t, _), _) -> abbrevs[(List.last ids).idText] <- t
++                        | _ -> ()
++                | _ -> ()
++        let tsv = StringBuilder("file\ttype\tfield\toffset\twidth\tbitOffset\tbitWidth\n")
++        let rewritten = ResizeArray<string>()
++        for (path, (src, tree)) in parsed do
++            let lineStarts =
++                let l = ResizeArray [ 0 ]
++                src |> String.iteri (fun i c -> if c = '\n' then l.Add(i + 1))
++                l.ToArray()
++            let offset (line: int) (col: int) = lineStarts[line - 1] + col
++            let edits = ResizeArray<int * int * string>()
++            let rel = Path.GetRelativePath(root, path)
++            try
++             for d in moduleDecls tree do
++                match d with
++                | SynModuleDecl.Types(defs, declRange) ->
++                    let overlays =
++                        defs |> List.filter (fun (SynTypeDefn(typeInfo = SynComponentInfo(attributes = attrs))) ->
++                            attrNames attrs |> List.exists isOverlayAttr)
++                    if not overlays.IsEmpty then
++                        if defs.Length > 1 then failwithf "gen: %s(%d): an overlay in a recursive `type .. and ..` group is not supported" rel declRange.StartLine
++                        let def = defs.Head
++                        let (SynTypeDefn(typeInfo = SynComponentInfo(attributes = attrs; longId = ids); typeRepr = repr; range = defRange)) = def
++                        let name = (List.last ids).idText
++                        let fields =
++                            match repr with
++                            | SynTypeDefnRepr.Simple(SynTypeDefnSimpleRepr.Record(_, fs, _), _) ->
++                                fs |> List.map (fun (SynField(attributes = fattrs; idOpt = id; fieldType = ty; isMutable = isMut; range = _)) ->
++                                    let fname = (Option.get id).idText
++                                    let prim, measured = baseOf abbrevs ty
++                                    fname, textOfRange src lineStarts ty.Range, prim, measured, isMut, bitsOf fattrs)
++                            | _ -> failwithf "gen: %s: [<RawOverlay>] %s is not a record" rel name
++                        let indent = String(' ', declRange.StartColumn)
++                        let startPos =
++                            match attrs with
++                            | first :: _ -> min (offset first.Range.StartLine first.Range.StartColumn) (offset declRange.StartLine declRange.StartColumn)
++                            | [] -> offset declRange.StartLine declRange.StartColumn
++                        let endPos = offset defRange.EndLine defRange.EndColumn
++                        edits.Add(startPos, endPos, generate indent name fields tsv rel)
++                | _ -> ()
++            with e when tolerant ->
++                eprintfn "gen: %s: not rewritten: %s" rel e.Message
++                edits.Clear()
++            if edits.Count > 0 then
++                let sb = StringBuilder(src)
++                for (a, b, text) in edits |> Seq.sortByDescending (fun (a, _, _) -> a) do
++                    sb.Remove(a, b - a).Insert(a, text) |> ignore
++                let out = Path.Combine(outDir, rel)
++                Directory.CreateDirectory(Path.GetDirectoryName out) |> ignore
++                File.WriteAllText(out, sb.ToString())
++                rewritten.Add rel
++                eprintfn "gen: %s: %d overlay(s)" rel edits.Count
++        Directory.CreateDirectory outDir |> ignore
++        File.WriteAllText(Path.Combine(outDir, "overlays.tsv"), tsv.ToString())
++        File.WriteAllLines(Path.Combine(outDir, "rewritten.txt"), rewritten)
++        0
++    | _ ->
++        eprintfn "usage: gen OUTDIR FILE..."
++        2
+--- a/tools/hostbuild/gen/Gen.fsproj
++++ b/tools/hostbuild/gen/Gen.fsproj
+@@ -0,0 +1,15 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <PropertyGroup>
++    <OutputType>Exe</OutputType>
++    <TargetFramework>net10.0</TargetFramework>
++    <NoWarn>FS3370</NoWarn>
++    <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
++  </PropertyGroup>
++  <ItemGroup>
++    <Compile Include="Gen.fs" />
++  </ItemGroup>
++  <ItemGroup>
++    <PackageReference Include="FSharp.Compiler.Service" Version="43.12.204" />
++    <PackageReference Include="FSharp.Core" Version="10.1.403" />
++  </ItemGroup>
++</Project>
+--- a/tools/hostbuild/layer/HostBoot.fs
++++ b/tools/hostbuild/layer/HostBoot.fs
+@@ -0,0 +1,19 @@
++/// Host build: what kernel boot does before any driver runs, on the simulated machine. Compiled after the
++/// layer files (it calls them). Test groups start from `boot`.
++module HostBoot
++
++/// A fresh machine with nothing calibrated (time reads panic: COM1 text, then cli/hlt -> HostFault).
++let resetUncalibrated () =
++    lyrRtReset ()              // procs of the previous machine end first
++    HostLayer.HostMachine.reset ()
++    Raw.sti ()                 // interrupts on, as after boot (a previous panic left them off)
++    lyrTimeTscPerUs <- 0L
++    lyrTimeTsc0 <- 0L
++
++/// A fresh machine after kernel boot: the TSC rate handed to time.fs (the host TSC runs at 1000 ticks/us).
++let boot () =
++    resetUncalibrated ()
++    timeSetTscPerUs 1000L
++
++/// The idle loop: run ready procs until none is ready (deterministic round-robin; bounded).
++let runProcs () = lyrRtRun 100000
+--- a/tools/hostbuild/layer/HostIrq.fs
++++ b/tools/hostbuild/layer/HostIrq.fs
+@@ -0,0 +1,64 @@
++/// Host build: the interrupt side of the simulated machine. A local APIC register window at the usual
++/// physical address (ID, EOI), MSI delivery (a device's MSI write to 0xFEExxxxx becomes `deliver vector`)
++/// and the vector table the stubs fake installs handlers in. Interrupts are taken synchronously at
++/// delivery when enabled (one CPU), else held pending until `sti` re-enables them (Raw.sti -> drain).
++namespace HostLayer
++
++open System.Collections.Generic
++
++module HostIrq =
++    let LapicPhys = 0xFEE0_0000L
++    let private handlers = Dictionary<int, unit -> unit>()
++    let private pending = Queue<int>()
++    let private delivered = ResizeArray<int>()
++    let mutable private eois = 0
++    let mutable private enabled = true
++    let mutable private lapicVa = 0L
++
++    /// Every vector delivered so far, in order (tests assert on it).
++    let deliveredVectors () = List.ofSeq delivered
++    let eoiCount () = eois
++
++    /// Install the handler for `vector` (stubs.fs fake: isrWakeStub, isrFsharp, idtSetEntry).
++    let setHandler (vector: int) (h: unit -> unit) = handlers[vector] <- h
++
++    let private take (vector: int) =
++        delivered.Add vector
++        match handlers.TryGetValue vector with
++        | true, h -> h ()
++        | _ -> ()   // no handler: like a spurious interrupt to an empty IDT slot (recorded, ignored)
++
++    /// A device (or IPI) raises `vector`.
++    let deliver (vector: int) =
++        if enabled then take vector else pending.Enqueue vector
++
++    let setEnabled (on: bool) =
++        enabled <- on
++        while enabled && pending.Count > 0 do take (pending.Dequeue())
++
++    /// An MSI/MSI-X message write: address 0xFEE..., data low byte = vector.
++    let msiWrite (address: int64) (data: int) =
++        if (address &&& 0xFFF0_0000L) <> 0xFEE0_0000L then
++            raise (HostFault(sprintf "MSI write to 0x%X is not the LAPIC message window" address))
++        deliver (data &&& 0xFF)
++
++    let private lapic =
++        { new IIoWindow with
++            member _.Read(off, _) =
++                match off with
++                | 0x20L -> 0L          // LAPIC ID 0 (bits 24-31)
++                | 0x30L -> 0x50014L    // version
++                | _ -> 0L
++            member _.Write(off, _, _) =
++                match off with
++                | 0xB0L -> eois <- eois + 1
++                | _ -> () }
++
++    let reset () =
++        handlers.Clear()
++        pending.Clear()
++        delivered.Clear()
++        eois <- 0
++        enabled <- true
++        // the LAPIC is a device window at its architectural physical address
++        lapicVa <- HostMem.addWindowAt LapicPhys 0x1000L lapic
+--- a/tools/hostbuild/layer/HostMachine.fs
++++ b/tools/hostbuild/layer/HostMachine.fs
+@@ -0,0 +1,23 @@
++/// Host build: the whole simulated machine, reset as one (between test groups), and its COM1 console.
++namespace HostLayer
++
++module HostSerial =
++    let private text = System.Text.StringBuilder()
++    /// Everything written to COM1 since the last reset (kernel log, panics).
++    let output () = text.ToString()
++    let private com1 =
++        { new IIoWindow with
++            member _.Read(off, _) = if off = 5L then 0x60L else 0L     // LSR: transmitter empty
++            member _.Write(off, _, v) = if off = 0L then text.Append(char (v &&& 0xFFL)) |> ignore }
++    let reset () =
++        text.Clear() |> ignore
++        HostMem.mapPorts 0x3F8 8 com1
++
++module HostMachine =
++    let reset () =
++        HostPci.reset ()       // stops the models of the previous machine first
++        HostMem.reset ()
++        VirtualClock.reset ()
++        HostIrq.reset ()       // re-adds the LAPIC window
++        HostPci.reset ()       // re-adds the ECAM window and the 0xCF8 ports
++        HostSerial.reset ()
+--- a/tools/hostbuild/layer/HostMem.fs
++++ b/tools/hostbuild/layer/HostMem.fs
+@@ -0,0 +1,169 @@
++/// Host build: the simulated machine the layer runs on. Physical RAM is sparse 4 KiB pages; the kernel sees
++/// it at KvaBase + phys, devices at DmaBase + phys, so a driver that hands a device a kernel address (or reads
++/// through a bus address) touches unmapped memory and fails loudly instead of silently working.
++/// MMIO windows live in their own VA range and dispatch to device models; port I/O has its own registry.
++namespace HostLayer
++
++open System
++open System.Collections.Generic
++
++/// An access the simulated machine cannot satisfy: unmapped address, misaligned window access, or an
++/// operation the host build does not model.
++exception HostFault of string
++
++/// A register window (MMIO BAR, port range): offsets are relative to the window start; width 1/2/4/8.
++type IIoWindow =
++    abstract Read : off: int64 * width: int -> int64
++    abstract Write : off: int64 * width: int * value: int64 -> unit
++
++module HostMem =
++    /// Kernel virtual = KvaBase + phys (high half, like the real kernel's direct map would be).
++    let KvaBase = 0x7F00_0000_0000_0000L
++    /// Device bus address = DmaBase + phys (an IOMMU-style offset; identity on the real machine today).
++    let DmaBase = 0x0000_4000_0000_0000L
++    /// MMIO windows are mapped at MmioBase + n * MmioStride.
++    let MmioBase = 0x7E00_0000_0000_0000L
++    let MmioStride = 0x0000_0100_0000_0000L
++    let PageSize = 4096L
++    /// Physical RAM the host machine hands out starts here (low memory is left unmapped: a null-ish pointer faults).
++    let PhysStart = 0x0010_0000L
++
++    let private pages = Dictionary<int64, byte[]>()
++    let mutable private nextPhys = PhysStart
++    let private windows = ResizeArray<int64 * int64 * IIoWindow>()   // (kva start, size, window)
++    let private ports = ResizeArray<int * int * IIoWindow>()         // (first port, count, window)
++
++    let private fault fmt = Printf.ksprintf (fun s -> raise (HostFault s)) fmt
++
++    /// Allocate `bytes` (rounded up to pages) of zeroed physical RAM; returns the physical address.
++    let allocPhys (bytes: int64) : int64 =
++        if bytes <= 0L then fault "allocPhys: size %d" bytes
++        let n = (bytes + PageSize - 1L) / PageSize
++        let p = nextPhys
++        for i in 0L .. n - 1L do pages[(p / PageSize) + i] <- Array.zeroCreate (int PageSize)
++        // one unmapped guard page between allocations: running off the end faults
++        nextPhys <- p + (n + 1L) * PageSize
++        p
++
++    /// Unmap physical pages (a freed DMA buffer must not stay readable).
++    let freePhys (phys: int64) (bytes: int64) =
++        let n = (bytes + PageSize - 1L) / PageSize
++        for i in 0L .. n - 1L do pages.Remove((phys / PageSize) + i) |> ignore
++
++    let physToKva (p: int64) = p + KvaBase
++    let kvaToPhys (k: int64) =
++        let p = k - KvaBase
++        if p < 0L || p >= 0x0000_1000_0000_0000L then fault "not a kernel virtual address: 0x%X" k
++        p
++    let physToDma (p: int64) = p + DmaBase
++    let dmaToPhys (d: int64) =
++        let p = d - DmaBase
++        if p < 0L || p >= 0x0000_1000_0000_0000L then fault "not a device (DMA) address: 0x%X" d
++        p
++
++    let private windowPhys = ResizeArray<int64 * int64 * int64>()    // (phys start, size, kva start)
++    let mutable private nextBarPhys = 0xE000_0000L
++
++    /// Place a register window in the physical address space (a device BAR); returns its physical base.
++    /// The CPU reaches it only through `mmioMap` (Raw.mmioMap), like an uncached ioremap.
++    let addWindow (size: int64) (w: IIoWindow) : int64 =
++        let size = max PageSize ((size + PageSize - 1L) / PageSize * PageSize)
++        let phys = (nextBarPhys + size - 1L) / size * size              // naturally aligned, like a BAR
++        nextBarPhys <- phys + size
++        let start = MmioBase + int64 windows.Count * MmioStride
++        windows.Add((start, size, w))
++        windowPhys.Add((phys, size, start))
++        phys
++
++    /// Place a register window at a fixed physical address (LAPIC, IOAPIC, ECAM: architectural addresses).
++    let addWindowAt (phys: int64) (size: int64) (w: IIoWindow) : int64 =
++        let start = MmioBase + int64 windows.Count * MmioStride
++        windows.Add((start, size, w))
++        windowPhys.Add((phys, size, start))
++        phys
++
++    /// Raw.mmioMap: the kernel VA of [phys, phys+size) inside one register window.
++    let mmioMap (phys: int64) (size: int64) : int64 =
++        let mutable found = None
++        for (p, n, k) in windowPhys do
++            if phys >= p && phys + size <= p + n then found <- Some(k + (phys - p))
++        match found with
++        | Some k -> k
++        | None -> fault "mmioMap: no device window covers phys 0x%X size 0x%X" phys size
++
++    let mapPorts (first: int) (count: int) (w: IIoWindow) = ports.Add((first, count, w))
++
++    let private windowAt (k: int64) =
++        let mutable found = None
++        for (s, n, w) in windows do
++            if k >= s && k < s + n then found <- Some(w, k - s)
++        found
++
++    let private page (phys: int64) (what: string) (addr: int64) =
++        match pages.TryGetValue(phys / PageSize) with
++        | true, b -> b
++        | _ -> fault "%s: unmapped address 0x%X (phys 0x%X)" what addr phys
++
++    // ---- physical RAM access (little-endian; may cross pages) ----
++    let readPhys (phys: int64) (width: int) (addr: int64) : int64 =
++        let mutable v = 0L
++        for i in 0 .. width - 1 do
++            let p = phys + int64 i
++            let b = page p "read" addr
++            v <- v ||| (int64 b[int (p % PageSize)] <<< (8 * i))
++        v
++    let writePhys (phys: int64) (width: int) (value: int64) (addr: int64) =
++        for i in 0 .. width - 1 do
++            let p = phys + int64 i
++            let b = page p "write" addr
++            b[int (p % PageSize)] <- byte ((value >>> (8 * i)) &&& 0xFFL)
++
++    let private signExtendTo32 (width: int) (v: int64) =
++        match width with
++        | 1 | 2 -> v                        // byte/word reads are zero-extended (rd8/rd16 return 0..255/0..65535)
++        | 4 -> int64 (int32 v)              // 32-bit words are held sign-extended (units.fs sx32 convention)
++        | _ -> v
++
++    /// A CPU load at a kernel virtual address (RAM or MMIO window). 4-byte results are sign-extended.
++    let read (k: int64) (width: int) : int64 =
++        match windowAt k with
++        | Some(w, off) -> signExtendTo32 width (w.Read(off, width))
++        | None -> signExtendTo32 width (readPhys (kvaToPhys k) width k)
++
++    /// A CPU store at a kernel virtual address.
++    let write (k: int64) (width: int) (value: int64) =
++        match windowAt k with
++        | Some(w, off) -> w.Write(off, width, value)
++        | None -> writePhys (kvaToPhys k) width value k
++
++    // ---- device side (DMA): bus addresses only ----
++    let dmaRead (d: int64) (buf: byte[]) (off: int) (len: int) =
++        let p = dmaToPhys d
++        for i in 0 .. len - 1 do buf[off + i] <- byte (readPhys (p + int64 i) 1 d)
++    let dmaWrite (d: int64) (buf: byte[]) (off: int) (len: int) =
++        let p = dmaToPhys d
++        for i in 0 .. len - 1 do writePhys (p + int64 i) 1 (int64 buf[off + i]) d
++
++    // ---- port I/O ----
++    let private portAt (port: int) =
++        let mutable found = None
++        for (f, n, w) in ports do
++            if port >= f && port < f + n then found <- Some(w, port - f)
++        match found with
++        | Some x -> x
++        | None -> fault "port I/O: no device at port 0x%X" port
++    let portIn (port: int) (width: int) : int =
++        let w, off = portAt port
++        int (w.Read(int64 off, width))
++    let portOut (port: int) (width: int) (value: int) =
++        let w, off = portAt port
++        w.Write(int64 off, width, int64 value)
++
++    /// Forget all memory, windows and ports (each test starts from an empty machine).
++    let reset () =
++        pages.Clear()
++        nextPhys <- PhysStart
++        windows.Clear()
++        windowPhys.Clear()
++        nextBarPhys <- 0xE000_0000L
++        ports.Clear()
+--- a/tools/hostbuild/layer/HostPage.fs
++++ b/tools/hostbuild/layer/HostPage.fs
+@@ -0,0 +1,33 @@
++/// Host build: the page.fs functions layer files call (dev.fs: DMA pages, BAR mapping), over HostMem.
++/// page.fs is the kernel's allocator, not part of the layer, so the host fakes it. Compiled after addr.fs.
++[<AutoOpen>]
++module HostPage
++open HostLayer
++
++let private paddr (p: int64) : PAddr = LanguagePrimitives.Int64WithMeasure p
++let private kptr (k: int64) : KPtr = LanguagePrimitives.Int64WithMeasure k
++let private sizes = System.Collections.Generic.Dictionary<int64, int64>()
++
++/// `count` zeroed, contiguous 4 KiB pages (a guard page follows); 0 if count <= 0.
++let pageAllocContiguousP (count: int) : PAddr =
++    if count <= 0 then paddr 0L
++    else
++        let p = HostMem.allocPhys (int64 count * 4096L)
++        sizes[p] <- int64 count * 4096L
++        paddr p
++let pageAllocContiguousK (count: int) : KPtr =
++    let p = pageAllocContiguousP count
++    if int64 p = 0L then kptr 0L else kptr (HostMem.physToKva (int64 p))
++let pageFreeP (p: PAddr) =
++    match sizes.TryGetValue(int64 p) with
++    | true, n -> sizes.Remove(int64 p) |> ignore; HostMem.freePhys (int64 p) n
++    | _ -> raise (HostFault(sprintf "pageFreeP 0x%X: not an allocation start" (int64 p)))
++/// Identity mapping is implicit on the host (RAM is always mapped; BARs are mapped by Raw.mmioMap). Returns 0 = ok.
++let pageMapIdentityRangeP (_: PAddr) (_: int) : int = 0
++/// Write-back variant (RC.29 dev.fs barMapMem); same on the host.
++let pageMapIdentityRangeWbP (_: PAddr) (_: int) : int = 0
++/// Nothing to unmap on the host; nothing is ever reported mapped (RC.29 dev.fs).
++let pageUnmapRangeP (_: PAddr) (_: int) = ()
++let pageAnyMappedP (_: PAddr) (_: int) : int = 0
++/// No TLB on the host (page.fs, M7a).
++let pageTlbFlushAll () = ()
+--- a/tools/hostbuild/layer/HostPci.fs
++++ b/tools/hostbuild/layer/HostPci.fs
+@@ -0,0 +1,280 @@
++/// Host build: a PCI bus for device models with fakegpu's frozen IPciDeviceModel contract
++/// (fakegpu/Core/Interfaces.fs, compiled into Layer.Host from that file). The bus owns what a frontend
++/// owns there: the standard header (0x00-0x3F), BAR placement and sizing, an MSI capability at 0x80 and an
++/// MSI-X capability at 0x98 (table at offset 0 and PBA at 0x800 of a bus-owned BAR). Other config space is
++/// the model's, and every config write is passed on to the model. Config space is reachable through ports
++/// 0xCF8/0xCFC and through an ECAM window at EcamPhys, so OS PCI code runs unchanged. DMA works only while
++/// Bus Master Enable is set and goes through HostMem's bus addresses (a kernel or physical address faults).
++/// Interrupts become MSI writes to the LAPIC (HostIrq). Model timers run on the VirtualClock.
++namespace HostLayer
++
++open System
++open System.Collections.Generic
++open FakeGpu
++
++/// The VirtualClock as fakegpu's IDeviceClock.
++type VirtualDeviceClock() =
++    interface IDeviceClock with
++        member _.NowNs() = VirtualClock.nowNs ()
++        member _.Schedule(dueNs, callback) = VirtualClock.schedule dueNs callback
++
++/// msiCap/msixCap: where the bus puts its MSI and MSI-X capabilities (0x80/0x98 by default; a model that
++/// leaves a hole for host-built capabilities, like fakenic's I226 at 0x50/0x70, gets them there).
++type HostPciFunction(bus: int, dev: int, fn: int, model: IPciDeviceModel, msixEntries: int, msiCap: int, msixCap: int) =
++    let MsiCap = msiCap
++    let MsixCap = msixCap
++    let cfg = Array.zeroCreate<byte> 256              // bus-owned bytes: header and our two capabilities
++    let barPhys = Array.zeroCreate<int64> 6
++    let barSize = Array.zeroCreate<int64> 6
++    let barIs64 = Array.zeroCreate<bool> 6
++    let barPref = Array.zeroCreate<bool> 6
++    let isHigh = Array.zeroCreate<bool> 6             // the upper half of a 64-bit BAR
++    let sizing = HashSet<int>()                       // BARs written all-ones (the next read returns the size mask)
++    let mutable msixBar = -1
++    let msixAddr = Array.zeroCreate<int64> (max 1 msixEntries)
++    let msixData = Array.zeroCreate<int> (max 1 msixEntries)
++    let msixMasked = Array.create (max 1 msixEntries) true
++    let msixPending = Array.zeroCreate<bool> (max 1 msixEntries)
++    let mutable dmaFaults = 0
++    let mutable intx = 0
++    let rd16 (o: int) = int cfg[o] ||| (int cfg[o + 1] <<< 8)
++    let wr16 (o: int) (v: int) = cfg[o] <- byte v; cfg[o + 1] <- byte (v >>> 8)
++    let rd32 (o: int) = rd16 o ||| (rd16 (o + 2) <<< 16)
++    let wr32 (o: int) (v: int) = wr16 o (v &&& 0xFFFF); wr16 (o + 2) ((v >>> 16) &&& 0xFFFF)
++    let busMaster () = rd16 0x04 &&& 4 <> 0
++    let msixCtrl () = rd16 (MsixCap + 2)
++
++    let deliverMsix (e: int) =
++        if msixMasked[e] || msixCtrl () &&& 0x4000 <> 0 then msixPending[e] <- true
++        else
++            msixPending[e] <- false
++            HostIrq.msiWrite msixAddr[e] msixData[e]
++
++    let raiseIrq (v: int) =
++        if msixEntries > 0 && msixCtrl () &&& 0x8000 <> 0 then
++            if v < 0 || v >= msixEntries then raise (HostFault(sprintf "model raised MSI-X entry %d of %d" v msixEntries))
++            deliverMsix v
++        elif rd16 (MsiCap + 2) &&& 1 <> 0 then
++            let addr = (int64 (rd32 (MsiCap + 8)) <<< 32) ||| (int64 (rd32 (MsiCap + 4)) &&& 0xFFFFFFFFL)
++            HostIrq.msiWrite addr (rd16 (MsiCap + 12) + v)
++        elif rd16 0x04 &&& 0x400 = 0 then intx <- intx + 1
++
++    let dmaOp (f: unit -> unit) =
++        if not (busMaster ()) then dmaFaults <- dmaFaults + 1; false
++        else
++            try f (); true
++            with HostFault _ -> dmaFaults <- dmaFaults + 1; false
++    let dma =
++        { new IDmaMemory with
++            member _.Read(iova, buf, off, len) = dmaOp (fun () -> HostMem.dmaRead (int64 iova) buf off len)
++            member _.Write(iova, buf, off, len) = dmaOp (fun () -> HostMem.dmaWrite (int64 iova) buf off len) }
++    let irq = { new IIrqSink with member _.Raise v = raiseIrq v }
++
++    let barWindow (i: int) =
++        { new IIoWindow with
++            member _.Read(off, width) =
++                let b = Array.zeroCreate<byte> 8
++                model.BarRead(i, uint64 off, b, 0, width)
++                BitConverter.ToInt64(b, 0)
++            member _.Write(off, width, v) = model.BarWrite(i, uint64 off, BitConverter.GetBytes v, 0, width) }
++    let msixWindow =
++        { new IIoWindow with
++            member _.Read(off, width) =
++                if off >= 0x800L then
++                    let mutable bits = 0L
++                    for e in 0 .. min 63 (msixEntries - 1) do if msixPending[e] then bits <- bits ||| (1L <<< e)
++                    if width = 8 then bits else bits &&& 0xFFFFFFFFL
++                else
++                    let e = int (off / 16L)
++                    if e >= msixEntries then 0L
++                    else
++                        let lo, hi =
++                            msixAddr[e] &&& 0xFFFFFFFFL, msixAddr[e] >>> 32
++                        let data, ctrl = int64 msixData[e] &&& 0xFFFFFFFFL, (if msixMasked[e] then 1L else 0L)
++                        match off % 16L, width with
++                        | 0L, 8 -> msixAddr[e]
++                        | 0L, _ -> lo
++                        | 4L, _ -> hi
++                        | 8L, 8 -> data ||| (ctrl <<< 32)
++                        | 8L, _ -> data
++                        | _ -> ctrl
++            member _.Write(off, width, v) =
++                let e = int (off / 16L)
++                if off < 0x800L && e < msixEntries then
++                    let setCtrl (c: int64) =
++                        msixMasked[e] <- c &&& 1L <> 0L
++                        if not msixMasked[e] && msixPending[e] then deliverMsix e
++                    match off % 16L, width with
++                    | 0L, 8 -> msixAddr[e] <- v
++                    | 0L, _ -> msixAddr[e] <- (msixAddr[e] &&& ~~~0xFFFFFFFFL) ||| (v &&& 0xFFFFFFFFL)
++                    | 4L, _ -> msixAddr[e] <- (msixAddr[e] &&& 0xFFFFFFFFL) ||| (v <<< 32)
++                    | 8L, 8 -> msixData[e] <- int v; setCtrl (v >>> 32)
++                    | 8L, _ -> msixData[e] <- int v
++                    | 12L, _ -> setCtrl v
++                    | _ -> () }
++
++    do
++        wr16 0x00 (int model.VendorId)
++        wr16 0x02 (int model.DeviceId)
++        wr16 0x06 0x10                                     // status: capability list
++        let cc = int model.ClassCode
++        cfg[0x09] <- byte cc; cfg[0x0A] <- byte (cc >>> 8); cfg[0x0B] <- byte (cc >>> 16)
++        cfg[0x3D] <- 1uy                                   // INTA#
++        for b in model.Bars do
++            if b.Size > 0UL then
++                let i = b.Index
++                barSize[i] <- max 4096L (int64 b.Size)
++                barIs64[i] <- b.Is64
++                barPref[i] <- b.Prefetchable
++                if b.Is64 then isHigh[i + 1] <- true
++                barPhys[i] <- HostMem.addWindow barSize[i] (barWindow i)
++        if msixEntries > 0 then
++            msixBar <- [0 .. 5] |> List.find (fun i -> barSize[i] = 0L && not isHigh[i])
++            barSize[msixBar] <- 4096L
++            barPhys[msixBar] <- HostMem.addWindow 4096L msixWindow
++        // the model's own capability chain (vendor caps) follows ours
++        let modelCaps = match model.ConfigRead(0x34, 1) with Some p -> int p &&& 0xFC | None -> 0
++        cfg[0x34] <- byte MsiCap
++        cfg[MsiCap] <- 0x05uy
++        cfg[MsiCap + 1] <- byte (if msixEntries > 0 then MsixCap else modelCaps)
++        wr16 (MsiCap + 2) 0x80                             // 64-bit address, 1 message
++        if msixEntries > 0 then
++            cfg[MsixCap] <- 0x11uy
++            cfg[MsixCap + 1] <- byte modelCaps
++            wr16 (MsixCap + 2) (msixEntries - 1)
++            wr32 (MsixCap + 4) msixBar                     // table: BIR, offset 0
++            wr32 (MsixCap + 8) (0x800 ||| msixBar)         // PBA: BIR, offset 0x800
++        model.Attach(dma, irq)
++        match model with
++        | :? IPciDeviceModelExt as x -> x.SetClock(VirtualDeviceClock())
++        | _ -> ()
++        model.Start()
++
++    member _.Bus = bus
++    member _.Dev = dev
++    member _.Fn = fn
++    member _.Model = model
++    /// DMA attempts refused (bus mastering off, or not a mapped bus address).
++    member _.DmaFaults = dmaFaults
++    /// Interrupts raised with neither MSI nor MSI-X enabled (and INTx not disabled).
++    member _.IntxRaised = intx
++    member _.BarPhys(i: int) = barPhys[i]
++    member _.MsixBar = msixBar
++    /// What the guest enabled: 0 = INTx, 1 = MSI, 2 = MSI-X.
++    member _.IrqMode =
++        if msixEntries > 0 && msixCtrl () &&& 0x8000 <> 0 then 2
++        elif rd16 (MsiCap + 2) &&& 1 <> 0 then 1
++        else 0
++
++    member private _.BarValue(i: int) : int =
++        if isHigh[i] then int (barPhys[i - 1] >>> 32)
++        elif barSize[i] = 0L then 0
++        else int (barPhys[i] &&& 0xFFFFFFF0L) ||| (if barIs64[i] then 0x4 else 0) ||| (if barPref[i] then 0x8 else 0)
++
++    member private this.Dword(off: int) : int =
++        if off >= 0x10 && off < 0x28 then
++            let i = (off - 0x10) / 4
++            if not (sizing.Contains i) then this.BarValue i
++            elif isHigh[i] then int (~~~(barSize[i - 1] - 1L) >>> 32)
++            elif barSize[i] = 0L then 0
++            else int (~~~(barSize[i] - 1L) &&& 0xFFFFFFF0L) ||| (this.BarValue i &&& 0xF)
++        elif off < 0x40 || (off >= MsiCap && off < MsixCap + 12) then rd32 off
++        else
++            match model.ConfigRead(off, 4) with
++            | Some v -> int v
++            | None -> 0
++
++    member this.ConfigRead(off: int, width: int) : int =
++        let d = this.Dword(off &&& ~~~3)
++        let sh = 8 * (off &&& 3)
++        match width with
++        | 1 -> (d >>> sh) &&& 0xFF
++        | 2 -> (d >>> sh) &&& 0xFFFF
++        | _ -> d
++
++    member this.ConfigWrite(off: int, width: int, value: int) =
++        if off >= 0x10 && off < 0x28 then
++            let i = (off - 0x10) / 4
++            if width = 4 && value = -1 then sizing.Add i |> ignore
++            else
++                sizing.Remove i |> ignore
++                let cur = this.BarValue i
++                if (barSize[i] > 0L || isHigh[i]) && (value &&& ~~~0xF) <> (cur &&& ~~~0xF) then
++                    raise (HostFault(sprintf "PCI %02x:%02x.%x BAR%d: moving a BAR (0x%X -> 0x%X) is not modelled" bus dev fn i cur value))
++        elif off >= 0x04 && off < 0x06 then
++            let v = if width = 1 then (rd16 0x04 &&& 0xFF00) ||| (value &&& 0xFF) else value &&& 0xFFFF
++            wr16 0x04 (v &&& 0x0507)                       // io, mem, bus master, SERR, INTx disable
++        elif off >= MsiCap && off < MsixCap + 12 then
++            let before = msixCtrl ()
++            for b in 0 .. width - 1 do
++                let o = off + b
++                // ids, next pointers, MSI-X table size and table/PBA locations are read-only
++                let ro = o = MsiCap || o = MsiCap + 1 || o = MsiCap + 3 || o = MsixCap || o = MsixCap + 1
++                         || o = MsixCap + 2 || (o >= MsixCap + 4 && o < MsixCap + 12)
++                if not ro then cfg[o] <- byte (value >>> (8 * b))
++            // the function mask going off delivers what it held
++            if before &&& 0x4000 <> 0 && msixCtrl () &&& 0xC000 = 0x8000 then
++                for e in 0 .. msixEntries - 1 do if msixPending[e] then deliverMsix e
++        model.ConfigWrite(off, width, uint32 value)
++
++/// The bus: functions by (bus, dev, fn), the 0xCF8/0xCFC mechanism and the ECAM window.
++module HostPci =
++    let EcamPhys = 0xB000_0000L
++    let EcamBuses = 16
++    let private funcs = Dictionary<struct (int * int * int), HostPciFunction>()
++    let mutable private cf8 = 0
++
++    /// Plug a model in at bus:dev.fn with `msixEntries` MSI-X vectors (0 = MSI only).
++    /// As attach, with the bus capabilities at msiCap/msixCap.
++    let attachAt (bus: int) (dev: int) (fn: int) (msixEntries: int) (msiCap: int) (msixCap: int) (model: IPciDeviceModel) : HostPciFunction =
++        let f = HostPciFunction(bus, dev, fn, model, msixEntries, msiCap, msixCap)
++        funcs[struct (bus, dev, fn)] <- f
++        f
++    let attach (bus: int) (dev: int) (fn: int) (msixEntries: int) (model: IPciDeviceModel) : HostPciFunction =
++        let f = HostPciFunction(bus, dev, fn, model, msixEntries, 0x80, 0x98)
++        funcs[struct (bus, dev, fn)] <- f
++        f
++
++    let tryFind (bus: int) (dev: int) (fn: int) =
++        match funcs.TryGetValue(struct (bus, dev, fn)) with
++        | true, f -> Some f
++        | _ -> None
++
++    /// A config read of an empty slot returns all ones, as on hardware.
++    let configRead (bus: int) (dev: int) (fn: int) (off: int) (width: int) : int =
++        match tryFind bus dev fn with
++        | Some f -> f.ConfigRead(off, width)
++        | None -> match width with 1 -> 0xFF | 2 -> 0xFFFF | _ -> -1
++    let configWrite (bus: int) (dev: int) (fn: int) (off: int) (width: int) (value: int) =
++        match tryFind bus dev fn with
++        | Some f -> f.ConfigWrite(off, width, value)
++        | None -> ()
++
++    let private ecam =
++        { new IIoWindow with
++            member _.Read(off, width) =
++                let o = int off
++                int64 (configRead (o >>> 20) ((o >>> 15) &&& 31) ((o >>> 12) &&& 7) (o &&& 0xFFF) width) &&& 0xFFFFFFFFL
++            member _.Write(off, width, v) =
++                let o = int off
++                configWrite (o >>> 20) ((o >>> 15) &&& 31) ((o >>> 12) &&& 7) (o &&& 0xFFF) width (int v) }
++    let private cfgPorts =
++        { new IIoWindow with
++            member _.Read(off, width) =
++                if off < 4L then int64 cf8 &&& 0xFFFFFFFFL
++                elif cf8 &&& 0x80000000 = 0 then 0xFFFFFFFFL
++                else
++                    let o = (cf8 &&& 0xFC) + int (off - 4L)
++                    int64 (configRead ((cf8 >>> 16) &&& 0xFF) ((cf8 >>> 11) &&& 31) ((cf8 >>> 8) &&& 7) o width) &&& 0xFFFFFFFFL
++            member _.Write(off, width, v) =
++                if off < 4L then (if width = 4 then cf8 <- int v)
++                elif cf8 &&& 0x80000000 <> 0 then
++                    let o = (cf8 &&& 0xFC) + int (off - 4L)
++                    configWrite ((cf8 >>> 16) &&& 0xFF) ((cf8 >>> 11) &&& 31) ((cf8 >>> 8) &&& 7) o width (int v) }
++
++    let reset () =
++        for f in funcs.Values do (try f.Model.Stop() with _ -> ())
++        funcs.Clear()
++        cf8 <- 0
++        HostMem.addWindowAt EcamPhys (int64 EcamBuses <<< 20) ecam |> ignore
++        HostMem.mapPorts 0xCF8 8 cfgPorts
+--- a/tools/hostbuild/layer/HostPrelude.fs
++++ b/tools/hostbuild/layer/HostPrelude.fs
+@@ -0,0 +1,7 @@
++/// Host build: the few declarations the OS gets from its compiler prelude that also matter on .NET.
++/// (BitsAttribute: fsc/rbt preludes. RawOverlayAttribute is the OS's own, in addr.fs.)
++[<AutoOpen>]
++module HostPrelude
++type BitsAttribute(n: int) =
++    inherit System.Attribute()
++    member _.N = n
+--- a/tools/hostbuild/layer/OverlayAccess.fs
++++ b/tools/hostbuild/layer/OverlayAccess.fs
+@@ -0,0 +1,24 @@
++/// Host build: what generated overlay classes (tools/hostbuild/gen) compile to. Public because the generated
++/// classes live in the driver assembly; it is host-build plumbing, not OS API: only generated files use it
++/// (tools/hostbuild/build.sh rejects any other use).
++namespace HostLayer
++
++module OverlayAccess =
++    let private zx (width: int) (v: int64) =
++        match width with
++        | 1 -> v &&& 0xFFL
++        | 2 -> v &&& 0xFFFFL
++        | 4 -> v &&& 0xFFFFFFFFL
++        | _ -> v
++    /// The field at `address + offset`, `width` bytes, zero-extended (the field's type converts it).
++    let read (address: int64) (offset: int) (width: int) : int64 = zx width (HostMem.read (address + int64 offset) width)
++    let write (address: int64) (offset: int) (width: int) (value: int64) = HostMem.write (address + int64 offset) width (zx width value)
++    let private mask (bitWidth: int) = if bitWidth = 32 then 0xFFFFFFFFL else (1L <<< bitWidth) - 1L
++    /// A [<Bits N>] field: N bits at `bitOffset` of the 32-bit container at `address + offset`.
++    let readBits (address: int64) (offset: int) (bitOffset: int) (bitWidth: int) : int64 =
++        (read address offset 4 >>> bitOffset) &&& mask bitWidth
++    /// Read-modify-write of the container: the other bits are kept.
++    let writeBits (address: int64) (offset: int) (bitOffset: int) (bitWidth: int) (value: int64) =
++        let m = mask bitWidth <<< bitOffset
++        let old = read address offset 4
++        write address offset 4 ((old &&& ~~~m) ||| ((value <<< bitOffset) &&& m))
+--- a/tools/hostbuild/layer/Raw.fs
++++ b/tools/hostbuild/layer/Raw.fs
+@@ -0,0 +1,111 @@
++/// Host build: module Raw over the simulated machine (HostMem, VirtualClock). INTERNAL to the layer assembly:
++/// drivers compile in another assembly, so a driver that opens Raw does not compile. Operations the host
++/// does not model (control registers, descriptor tables, MSRs, the runtime's context and process switch)
++/// raise HostFault naming the operation: only rt.fs/stubs.fs use them, and those are host fakes.
++module internal Raw
++
++open HostLayer
++
++let private unsupported (name: string) : 'a = raise (HostFault(sprintf "Raw.%s: not modelled in the host build" name))
++let mutable private interruptsOn = true
++
++let physToKva (p: int64) : int64 = HostMem.physToKva p
++let kvaToPhys (k: int64) : int64 = HostMem.kvaToPhys k
++let physToDma (p: int64) : int64 = HostMem.physToDma p
++let kvaToDma (k: int64) : int64 = HostMem.physToDma (HostMem.kvaToPhys k)
++/// Addresses are int64 on the host, as under the int32 preludes (ADDR64).
++let word (x: int64) : int64 = x
++let mmioMap (phys: int64) (size: int64) : int64 = HostMem.mmioMap phys size
++/// Zeroed scratch bytes, never freed; 0 outside 1..256 KiB (os/raw.fs, RC.28). Page-aligned on the host,
++/// with a guard page after it.
++let scratch (bytes: int) : int64 =
++    if bytes <= 0 || bytes > 262144 then 0L else HostMem.physToKva (HostMem.allocPhys (int64 bytes))
++
++let rd8 (a: int64) : int = int (HostMem.read a 1)
++let rd16 (a: int64) : int = int (HostMem.read a 2)
++let rd32 (a: int64) : int = int (HostMem.read a 4)
++let rd64 (a: int64) : int64 = HostMem.read a 8
++let wr8 (a: int64) (v: int) = HostMem.write a 1 (int64 v)
++let wr16 (a: int64) (v: int) = HostMem.write a 2 (int64 v)
++let wr32 (a: int64) (v: int) = HostMem.write a 4 (int64 v)
++let wr64 (a: int64) (v: int64) = HostMem.write a 8 v
++// one CPU: no other writer can interleave, so plain read-modify-write is atomic here
++let xchg64 (a: int64) (v: int64) : int64 =
++    let old = rd64 a
++    wr64 a v
++    old
++let cmpxchg64 (a: int64) (expected: int64) (v: int64) : int64 =
++    let old = rd64 a
++    if old = expected then wr64 a v
++    old
++
++let in8 (port: int) : int = HostMem.portIn port 1
++let in16 (port: int) : int = HostMem.portIn port 2
++let in32 (port: int) : int = HostMem.portIn port 4
++let out8 (port: int) (v: int) = HostMem.portOut port 1 v
++let out16 (port: int) (v: int) = HostMem.portOut port 2 v
++let out32 (port: int) (v: int) = HostMem.portOut port 4 v
++
++/// The host TSC runs at 1 GHz: one tick per virtual nanosecond.
++let rdtsc () : int64 = VirtualClock.nowNs ()
++let clflush (_: int64) = ()
++let clflushopt (_: int64) = ()
++let sfence () = ()
++let mfence () = ()
++/// A spin-loop iteration: the only way a busy-wait makes time pass on the host.
++let pause () = VirtualClock.advance VirtualClock.PauseNs
++/// hlt with interrupts on waits for the next event; with nothing scheduled it would hang the machine.
++let hlt () =
++    match VirtualClock.nextEvent () with
++    | Some t when interruptsOn -> VirtualClock.advanceTo t
++    | _ -> raise (HostFault "Raw.hlt: halted with no pending event (or interrupts off): the machine would hang")
++let cli () = interruptsOn <- false; HostIrq.setEnabled false
++let sti () = interruptsOn <- true; HostIrq.setEnabled true
++let readFlags () : int64 = if interruptsOn then 0x202L else 0x2L
++
++let readCr3 () : int64 = unsupported "readCr3"
++let writeCr3 (_: int64) : unit = unsupported "writeCr3"
++let invlpg (_: int64) = ()
++let rdmsr (_: int) : int64 = unsupported "rdmsr"
++let wrmsr (_: int) (_: int64) : unit = unsupported "wrmsr"
++[<Struct>] type CpuidRegs = { Eax: int; Ebx: int; Ecx: int; Edx: int }
++/// A plain x86-64 with SSE2 and invariant TSC; leaves the host build does not describe return zeros.
++let cpuid (leaf: int) (_sub: int) : CpuidRegs =
++    match leaf with
++    | 0 -> { Eax = 0x16; Ebx = 0x756E6547; Ecx = 0x6C65746E; Edx = 0x49656E69 }   // "GenuineIntel"
++    | 1 -> { Eax = 0x000906A0; Ebx = 0; Ecx = 0x00000201; Edx = 0x0780FBFF }
++    | _ -> { Eax = 0; Ebx = 0; Ecx = 0; Edx = 0 }
++let readCr0 () : int64 = unsupported "readCr0"
++let writeCr0 (_: int64) : unit = unsupported "writeCr0"
++let readCr4 () : int64 = unsupported "readCr4"
++let writeCr4 (_: int64) : unit = unsupported "writeCr4"
++let lgdt (_: int64) : unit = unsupported "lgdt"
++let lidt (_: int64) : unit = unsupported "lidt"
++let ltr (_: int) : unit = unsupported "ltr"
++let readRbp () : int64 = 0L
++let wbinvd () = ()
++/// `count` 8-byte words from src to dst (forward; overlapping callers choose the direction).
++let copyWords (dst: int64) (src: int64) (count: int) =
++    for i in 0 .. count - 1 do wr64 (dst + 8L * int64 i) (rd64 (src + 8L * int64 i))
++
++/// An overlay view at a raw address: on the host, an instance of the generated class (tools/hostbuild/gen).
++let structAt<'T> (address: int64) : 'T =
++    try System.Activator.CreateInstance(typeof<'T>, [| box address |]) :?> 'T
++    with :? System.MissingMethodException ->
++        raise (HostFault(sprintf "Raw.structAt<%s>: not a generated overlay class (is the type [<RawOverlay>]?)" typeof<'T>.Name))
++/// The overlay's layout size in bytes (the generated class's static Size).
++let overlaySizeOf<'T> () : int =
++    match typeof<'T>.GetProperty("Size") with
++    | null -> raise (HostFault(sprintf "Raw.overlaySizeOf<%s>: not a generated overlay class" typeof<'T>.Name))
++    | p -> p.GetValue(null) :?> int
++let objAddr (_: 'a) : int64 = unsupported "objAddr"
++let ctxBase () : int64 = unsupported "ctxBase"
++let callRaw0 (_: int64) : int64 = unsupported "callRaw0"
++let callRaw1 (_: int64) (_: int64) : int64 = unsupported "callRaw1"
++let processSwitch (_save: int64) (_load: int64) (_ctx: int64) : unit = unsupported "processSwitch"
++let ctxRead64 (_: int) : int64 = unsupported "ctxRead64"
++let ctxWrite64 (_: int) (_: int64) : unit = unsupported "ctxWrite64"
++let procEntryAddr () : int64 = unsupported "procEntryAddr"
++let rtHeapWindowInit (_: int64) (_: int64) (_: int64) (_: int64) (_: int64) (_: int64) : int64 = unsupported "rtHeapWindowInit"
++let rtCopyGraph (_: int64) (_: int64) (_: int64) (_: int64) : int64 = unsupported "rtCopyGraph"
++let gcCollectRaw () : unit = unsupported "gcCollectRaw"
+--- a/tools/hostbuild/layer/VirtualClock.fs
++++ b/tools/hostbuild/layer/VirtualClock.fs
+@@ -0,0 +1,56 @@
++/// Host build: the one clock everything runs on. Nothing advances it but the code under test: busy-waits
++/// (Raw.pause, delayUs, MMIO polls) step it, and an idle scheduler jumps it to the next event. Timeouts are
++/// therefore deterministic and take no wall time. Device models schedule their own events on it.
++namespace HostLayer
++
++open System
++open System.Collections.Generic
++
++module VirtualClock =
++    let mutable private now = 0L                 // ns since boot
++    let mutable private seq = 0L
++    let private events = SortedDictionary<struct (int64 * int64), unit -> unit>()
++    /// Nanoseconds one Raw.pause (spin-loop iteration) takes.
++    let mutable PauseNs = 100L
++
++    let reset () =
++        now <- 0L
++        seq <- 0L
++        events.Clear()
++
++    let nowNs () = now
++
++    /// Run `callback` once the clock reaches `dueNs`. The returned handle cancels it.
++    let schedule (dueNs: int64) (callback: unit -> unit) : IDisposable =
++        seq <- seq + 1L
++        let key = struct (max dueNs now, seq)
++        events[key] <- callback
++        { new IDisposable with member _.Dispose() = events.Remove key |> ignore }
++
++    /// Move the clock forward to `t`, running every event due on the way, in time order.
++    let advanceTo (t: int64) =
++        let mutable go = true
++        while go do
++            if events.Count = 0 then go <- false
++            else
++                let mutable e = events.GetEnumerator()
++                e.MoveNext() |> ignore
++                let kv = e.Current
++                let struct (due, _) = kv.Key
++                if due > t then go <- false
++                else
++                    events.Remove kv.Key |> ignore
++                    now <- max now due
++                    kv.Value ()
++        now <- max now t
++
++    let advance (ns: int64) = advanceTo (now + ns)
++
++    /// Time of the next pending event, if any (an idle scheduler jumps there).
++    let nextEvent () : int64 option =
++        if events.Count = 0 then None
++        else
++            let mutable e = events.GetEnumerator()
++            e.MoveNext() |> ignore
++            let struct (due, _) = e.Current.Key
++            Some due
+--- a/tools/hostbuild/meter.sh
++++ b/tools/hostbuild/meter.sh
+@@ -0,0 +1,74 @@
++#!/bin/bash
++# tools/hostbuild/meter.sh TREE [OUT]   -- host-clean meter (layer v1 port progress)
++# Compiles every non-layer OS file (os/files.txt order) as one .NET project against Layer.Host (the host
++# machine, internal Raw, the layer files). A file is host-clean when it has no compile error of its own:
++# it reaches hardware only through the layer (no prelude intrinsics, no Raw, no raw addresses).
++# Needs build.sh to have run with the same OUT (it builds Layer.Host and the overlay generator).
++# Writes OUT/meter/host_clean.tsv (file, errors, first error) and prints "host-clean N/M".
++set -euo pipefail
++TREE=$(cd "$1" && pwd)
++HB=$(cd "$(dirname "$0")" && pwd)
++OUT=$(cd "${2:-$TREE/.cache/hostbuild}" && pwd)
++[ -f "$OUT/OK" ] && [ -f "$OUT/genbin/Gen.dll" ] || { echo "meter: no passing build.sh run in $OUT: run build.sh TREE $OUT first"; exit 2; }
++M="$OUT/meter"; rm -rf "$M"; mkdir -p "$M"
++# not compiled here: every file build.sh puts in Layer.Host (LAYER_FILES) plus layer files the host replaces
++# or leaves out
++LAYER="rc_attrs units raw addr addr_k time mem hw dev pci_enum rt rt_boot stubs dma"
++# compiled (later files call them) but not counted: on RC's layer allowlist (scripts/check_hw_abstraction.sh),
++# so they may use Raw; rt_heap and pci_compat are temporary allowlist entries (RC.23)
++UNCOUNTED="rt_str page rt_heap pci_compat"
++FILES=(); COUNTED=()
++while read -r f; do
++  f=${f%%#*}; f=$(echo "$f" | xargs); [ -n "$f" ] || continue
++  b=$(basename "$f" .fs)
++  case " $LAYER " in *" $b "*) continue;; esac
++  FILES+=("$f")
++  case " $UNCOUNTED " in *" $b "*) ;; *) COUNTED+=("$f");; esac
++done < "$TREE/os/files.txt"
++# host copies with [<RawOverlay>] records rewritten (paths kept relative to TREE)
++# (the layer sources go first: they declare the abbreviations overlay fields use)
++(cd "$TREE" && dotnet "$OUT/genbin/Gen.dll" --tolerant "$M/src" $(cat "$OUT/layer/sources.txt") "${FILES[@]}") > "$M/gen.log" 2>&1 \
++  || { tail -5 "$M/gen.log"; echo "meter: overlay generator failed"; exit 1; }
++{
++  echo '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><OutputType>Library</OutputType>'
++  echo '<DefineConstants>$(DefineConstants);HOST;ADDR64</DefineConstants><NoWarn>FS0064;FS3370;FS0025;FS0020</NoWarn>'
++  echo '<TreatWarningsAsErrors>false</TreatWarningsAsErrors><OtherFlags>$(OtherFlags) --maxerrors:1000000</OtherFlags></PropertyGroup><ItemGroup>'
++  # the rewritten copy if the file has overlays, else the tree's file
++  for f in "${FILES[@]}"; do if [ -f "$M/src/$f" ]; then echo "<Compile Include=\"$M/src/$f\" />"; else echo "<Compile Include=\"$TREE/$f\" />"; fi; done
++  echo "</ItemGroup><ItemGroup><ProjectReference Include=\"$OUT/layer/Layer.Host.fsproj\" /></ItemGroup></Project>"
++} > "$M/Os.Host.fsproj"
++dotnet build -c Release -nodeReuse:false -v:q -nologo -clp:NoSummary "$M/Os.Host.fsproj" > "$M/build.log" 2>&1 || true
++# errors outside the metered OS files (Layer.Host, the generator's copies of layer files, the project itself)
++# would leave every OS file at 0 errors: refuse instead of reporting a false pass
++if grep -E "error " "$M/build.log" | grep -vE "/os/[^/(]+\.fs\(" | grep -q .; then
++  grep -E "error " "$M/build.log" | grep -vE "/os/[^/(]+\.fs\(" | sort -u | head -10
++  rm -f "$M/host_clean.tsv" "$M/missing_names.tsv"; echo "meter: FAIL: errors outside the OS files (above); no table written"; exit 1
++fi
++python3 - "$M" "${COUNTED[@]}" <<'PY'
++import sys, re, collections
++m, files = sys.argv[1], sys.argv[2:]
++errs = collections.defaultdict(list)
++for line in open(m + '/build.log', errors='replace'):
++    g = re.search(r'(os/[^/(]+\.fs)\((\d+),\d+\): error (FS\d+): (.*?)( \[|$)', line)
++    if g: errs[g.group(1)].append((int(g.group(2)), g.group(3), g.group(4)))
++clean = 0
++with open(m + '/host_clean.tsv', 'w') as t:
++    t.write('file\terrors\tfirst_error\n')
++    for f in files:
++        e = sorted(set(errs.get(f, [])))
++        if not e: clean += 1
++        t.write('%s\t%d\t%s\n' % (f, len(e), ('%d %s %s' % e[0])[:160] if e else ''))
++# what the unported files still reach for (prelude intrinsics, removed names): name, uses, files
++names = collections.defaultdict(lambda: [0, set()])
++for f, es in errs.items():
++    if f not in files: continue
++    for (_, code, msg) in set(es):
++        g = re.match(r"The (?:value, constructor, namespace or type|value or constructor|type|namespace or module) '([^']+)' is not defined", msg)
++        if code == 'FS0039' and g:
++            names[g.group(1)][0] += 1; names[g.group(1)][1].add(f)
++with open(m + '/missing_names.tsv', 'w') as t:
++    t.write('name\tuses\tfiles\n')
++    for n, (c, fs) in sorted(names.items(), key=lambda x: -x[1][0]):
++        t.write('%s\t%d\t%d\n' % (n, c, len(fs)))
++print('host-clean %d/%d  (per file: %s/host_clean.tsv)' % (clean, len(files), m))
++PY
+--- a/tools/hostbuild/standin/README.txt
++++ b/tools/hostbuild/standin/README.txt
+@@ -0,0 +1,2 @@
++Stand-ins for layer files RC has not landed yet, written from docs/handoff/RC/layer/v1/*.fsi. The host build uses
++os/<name>.fs when the tree has it and these only otherwise; delete each one when its real file lands.
+--- a/tools/hostbuild/standin/addr.fs
++++ b/tools/hostbuild/standin/addr.fs
+@@ -0,0 +1,64 @@
++// STAND-IN for os/addr.fs, from layer/v1/addr.fsi. Conversions go through Raw only (agreed with RC).
++[<AutoOpen>]
++module Addr
++open Raw
++/// Marks a [<Struct>] record as a raw-memory overlay (rbt RawOverlay; the host build generates a class).
++type RawOverlayAttribute() =
++    inherit System.Attribute()
++[<Measure>] type paddr
++[<Measure>] type kva
++[<Measure>] type mmio
++[<Measure>] type dma
++[<Measure>] type bufh
++[<Measure>] type msgh
++[<Measure>] type ringh
++[<Measure>] type pid
++type PAddr = int64<paddr>
++type KPtr = int64<kva>
++type MmioBase = int64<mmio>
++type DmaAddr = int64<dma>
++type BufH = int<bufh>
++type MsgH = int<msgh>
++type RingH = int<ringh>
++type Pid = int<pid>
++
++let kptrNull : KPtr = 0L<kva>
++let kAdd (k: KPtr) (b: int<bytes>) : KPtr = k + int64 b * 1L<kva>
++let kAddL (k: KPtr) (b: int64<bytes>) : KPtr = k + int64 b * 1L<kva>
++let kDiff (a: KPtr) (b: KPtr) : int64<bytes> = int64 (a - b) * 1L<bytes>
++let kIsNull (k: KPtr) = k = kptrNull
++let kvaOfPaddr (p: PAddr) : KPtr = physToKva (int64 p) * 1L<kva>
++let paddrOfKva (k: KPtr) : PAddr = kvaToPhys (int64 k) * 1L<paddr>
++let dmaOfPaddr (p: PAddr) : DmaAddr = physToDma (int64 p) * 1L<dma>
++let dmaOfKva (k: KPtr) : DmaAddr = dmaOfPaddr (paddrOfKva k)
++let dmaOfDevice (v: int64) : DmaAddr = v * 1L<dma>
++let dmaAdd (d: DmaAddr) (b: int64<bytes>) : DmaAddr = d + int64 b * 1L<dma>
++let dmaLo32 (d: DmaAddr) : int = int (int32 (int64 d))
++let dmaHi32 (d: DmaAddr) : int = int (int32 (int64 d >>> 32))
++
++let inline private at (k: KPtr) (off: int<bytes>) = int64 k + int64 off
++let kRd8 k off = rd8 (at k off)
++let kRd16 k off = rd16 (at k off)
++let kRd32 k off = rd32 (at k off)
++let kRd64 k off = rd64 (at k off)
++let kWr8 k off v = wr8 (at k off) v
++let kWr16 k off v = wr16 (at k off) v
++let kWr32 k off v = wr32 (at k off) v
++let kWr64 k off (v: int64) = wr64 (at k off) v
++let kRdPtr k off : KPtr = rd64 (at k off) * 1L<kva>
++let kWrPtr k off (p: KPtr) = wr64 (at k off) (int64 p)
++let kRdDma k off : DmaAddr = rd64 (at k off) * 1L<dma>
++let kWrDma k off (d: DmaAddr) = wr64 (at k off) (int64 d)
++let kXchg64 (k: KPtr) (v: int64) = xchg64 (int64 k) v
++let kCas64 (k: KPtr) (expected: int64) (v: int64) = cmpxchg64 (int64 k) expected v = expected
++type SpinLock = KPtr
++let spinLockK (l: SpinLock) = while xchg64 (int64 l) 1L <> 0L do pause ()
++let spinUnlockK (l: SpinLock) = wr64 (int64 l) 0L
++let spinLockIrq (l: SpinLock) : int64 =
++    let f = readFlags ()
++    cli ()
++    spinLockK l
++    f
++let spinUnlockIrq (l: SpinLock) (flags: int64) =
++    spinUnlockK l
++    if flags &&& 0x200L <> 0L then sti ()
+--- a/tools/hostbuild/standin/dev.fs
++++ b/tools/hostbuild/standin/dev.fs
+@@ -0,0 +1,162 @@
++// STAND-IN for os/dev.fs (RC.19: BARs, MSI-X, DMA memory; after page.fs because mapping needs the page
++// tables). Same names and signatures as RC.19; host representations are private (opacity probe).
++// pciFindClass/pciFindId/pciEntBdf (V's pci_enum) and vectorAlloc/lapicEoi/lapicBase (core sets) are not in
++// the layer yet: host-only here so the host tests can enumerate and take interrupts.
++[<AutoOpen>]
++module Dev
++
++// ---- BARs: an opaque handle (the OS: Bar = int<bar>, bdf plus index) ----
++[<Struct>] type private BarInfo = { IsMem: bool; Is64: bool; Phys: PAddr; Bytes: int64<bytes>; Port: IoPort; Prefetch: bool }
++[<Struct>] type private PciEnt = { B: Bdf; Vendor: int; Device: int; Class: int; Bars: BarInfo[] }
++let private noBar = { IsMem = false; Is64 = false; Phys = 0L<paddr>; Bytes = 0L<bytes>; Port = ioPortOf 0; Prefetch = false }
++
++/// Sizes each BAR once with decode off (the enumeration pass; 64-bit pairs handled).
++let private sizeBars (b: Bdf) : BarInfo[] =
++    let cmd = pciRd16 b 4<regoff>
++    pciWr16 b 4<regoff> (cmd &&& ~~~3)
++    let bars = Array.create 6 noBar
++    let mutable i = 0
++    while i < 6 do
++        let r = (0x10 + 4 * i) * 1<regoff>
++        let v = pciRd32 b r
++        pciWr32 b r -1
++        let m = pciRd32 b r
++        pciWr32 b r v
++        if v &&& 1 = 1 then
++            if m <> 0 then
++                let size = (~~~(m &&& ~~~3) + 1) &&& 0xFFFF
++                bars[i] <- { noBar with Port = ioPortOf (v &&& ~~~3); Bytes = int64 size * 1L<bytes> }
++            i <- i + 1
++        elif m = 0 then i <- i + 1
++        else
++            let is64 = v &&& 6 = 4
++            let mutable baseA = u32ToI64 v &&& 0xFFFFFFF0L
++            let mutable mask = (u32ToI64 m &&& 0xFFFFFFF0L) ||| 0xFFFFFFFF00000000L
++            if is64 then
++                let r2 = r + 4<regoff>
++                let hv = pciRd32 b r2
++                pciWr32 b r2 -1
++                let hm = pciRd32 b r2
++                pciWr32 b r2 hv
++                baseA <- baseA ||| (int64 hv <<< 32)
++                mask <- (u32ToI64 m &&& 0xFFFFFFF0L) ||| (int64 hm <<< 32)
++            bars[i] <- { noBar with IsMem = true; Is64 = is64; Phys = baseA * 1L<paddr>; Bytes = (~~~mask + 1L) * 1L<bytes>; Prefetch = v &&& 8 <> 0 }
++            i <- i + (if is64 then 2 else 1)
++    pciWr16 b 4<regoff> cmd
++    bars
++
++let private ents = ResizeArray<PciEnt>()
++let mutable private scanned = false
++let private scan () =
++    if not scanned then
++        scanned <- true
++        for bus in 0 .. 15 do
++            for dev in 0 .. 31 do
++                for fn in 0 .. 7 do
++                    let b = bdfOf bus dev fn
++                    let id = pciRd32 b 0<regoff>
++                    if not (isOnes32 id) && id &&& 0xFFFF <> 0xFFFF then
++                        ents.Add { B = b; Vendor = id &&& 0xFFFF; Device = lsr32 id 16
++                                   Class = lsr32 (pciRd32 b 8<regoff>) 8; Bars = sizeBars b }
++/// Host test hook: forget the scan (a new simulated machine).
++let pciRescan () = scanned <- false; ents.Clear()
++/// Entry index of the n-th function with this 24-bit class code / these ids (-1 if none). (V: pci_enum)
++/// V6's signature (os/pci_enum.fs): class, subclass, prog-if (-1 = any), n-th match.
++let pciFindClass (cls: int) (sub: int) (progif: int) (nth: int) : int =
++    scan ()
++    let ok (c: int) = (c >>> 16) &&& 0xFF = cls && (sub < 0 || (c >>> 8) &&& 0xFF = sub) && (progif < 0 || c &&& 0xFF = progif)
++    let hits = [ for i in 0 .. ents.Count - 1 do if ok ents[i].Class then yield i ]
++    if nth < hits.Length then hits[nth] else -1
++let pciFindId (vendor: int) (device: int) (nth: int) : int =
++    scan ()
++    let hits = [ for i in 0 .. ents.Count - 1 do if ents[i].Vendor = vendor && ents[i].Device = device then yield i ]
++    if nth < hits.Length then hits[nth] else -1
++let pciEntBdf (i: int) : Bdf = ents[i].B
++
++/// Opaque on the host: drivers use pciBarOf and the bar* accessors only.
++[<Struct>] type Bar = private { Info: BarInfo }
++let pciBarOf (b: Bdf) (index: int) : Bar =
++    scan ()
++    match Seq.tryFind (fun (e: PciEnt) -> e.B = b) ents with
++    | Some e -> { Info = e.Bars[index] }
++    | None -> { Info = noBar }
++let barPhys (b: Bar) : PAddr = b.Info.Phys
++let barBytes (b: Bar) : int64<bytes> = b.Info.Bytes
++let barIsMem (b: Bar) = b.Info.IsMem && b.Info.Bytes > 0L<bytes>
++let barIsIo (b: Bar) = not b.Info.IsMem && b.Info.Bytes > 0L<bytes>
++let barPort (b: Bar) : IoPort = b.Info.Port
++let barPrefetch (b: Bar) = b.Info.Prefetch
++let barIs64 (b: Bar) = b.Info.Is64
++let barMap (b: Bar) : MmioBase = Raw.mmioMap (int64 b.Info.Phys) (int64 b.Info.Bytes) * 1L<mmio>
++let barMapMem (b: Bar) : KPtr = Raw.mmioMap (int64 b.Info.Phys) (int64 b.Info.Bytes) * 1L<kva>
++
++// ---- interrupts ----
++let lapicBase : MmioBase = Raw.mmioMap 0xFEE00000L 0x1000L * 1L<mmio>
++let lapicEoi () = regWr32 lapicBase 0xB0<regoff> 0
++let mutable private nextVector = 0x40
++let vectorAlloc () : int<vector> =
++    let v = nextVector
++    nextVector <- nextVector + 1
++    v * 1<vector>
++let private msixTable (b: Bdf) =
++    let cap = pciCapFind b 0x11
++    let t = pciRd32 b (cap + 4<regoff>)
++    regSub (barMap (pciBarOf b (t &&& 7))) ((t &&& ~~~7) * 1<regoff>)
++let msixCount (b: Bdf) =
++    let cap = pciCapFind b 0x11
++    if cap = 0<regoff> then 0 else (pciRd16 b (cap + 2<regoff>) &&& 0x7FF) + 1
++/// MSI-X on: every entry masked, then the function mask cleared. false if the function has no MSI-X.
++let msixOn (b: Bdf) : bool =
++    let cap = pciCapFind b 0x11
++    if cap = 0<regoff> then false
++    else
++        pciWr16 b (cap + 2<regoff>) 0xC000
++        let t = msixTable b
++        for e in 0 .. msixCount b - 1 do regWr32 t ((e * 16 + 12) * 1<regoff>) 1
++        pciWr16 b (cap + 2<regoff>) 0x8000
++        true
++let msixMaskEntry (b: Bdf) (entry: int) (masked: bool) =
++    regWr32 (msixTable b) ((entry * 16 + 12) * 1<regoff>) (if masked then 1 else 0)
++/// Program entry -> vector on the LAPIC `apicId` (an APIC id, not a cpu index), then unmask it.
++let msixSetVector (b: Bdf) (entry: int) (v: int<vector>) (apicId: int) =
++    let t = msixTable b
++    let o = entry * 16
++    regWr32 t (o * 1<regoff>) (0xFEE00000 ||| ((apicId &&& 255) <<< 12))
++    regWr32 t ((o + 4) * 1<regoff>) 0
++    regWr32 t ((o + 8) * 1<regoff>) (int v &&& 255)
++    dmaWmb ()
++    msixMaskEntry b entry false
++
++// ---- DMA memory: opaque DmaBuf (CPU view, device view, size) ----
++[<Struct>] type DmaBuf = private { K: KPtr; Dma: DmaAddr; Bytes: int64<bytes> }
++let private noBuf = { K = 0L<kva>; Dma = 0L<dma>; Bytes = 0L<bytes> }
++let dmaBufValid (d: DmaBuf) = d.Bytes > 0L<bytes>
++let dmaBufK (d: DmaBuf) = d.K
++let dmaBufDma (d: DmaBuf) = d.Dma
++let dmaBufBytes (d: DmaBuf) = d.Bytes
++/// Zeroed, contiguous, page-aligned pages (host: HostMem RAM with a guard page after it).
++let dmaPagesTry (n: int<pages>) : DmaBuf =
++    if n <= 0<pages> then noBuf
++    else
++        let bytes = int64 n * 4096L
++        let p = HostLayer.HostMem.allocPhys bytes * 1L<paddr>
++        { K = kvaOfPaddr p; Dma = dmaOfKva (kvaOfPaddr p); Bytes = bytes * 1L<bytes> }
++let dmaPages (n: int<pages>) : DmaBuf =
++    let d = dmaPagesTry n
++    if not (dmaBufValid d) then failwith "dmaPages: out of memory"
++    d
++let dmaFree (d: DmaBuf) =
++    if dmaBufValid d then HostLayer.HostMem.freePhys (int64 (paddrOfKva d.K)) (int64 d.Bytes)
++let private inside (d: DmaBuf) (off: int64<bytes>) (what: string) =
++    if off < 0L<bytes> || off >= d.Bytes then
++        raise (HostLayer.HostFault(sprintf "%s: offset %d outside a %d-byte DmaBuf" what (int64 off) (int64 d.Bytes)))
++let dmaBufKAt (d: DmaBuf) (off: int64<bytes>) : KPtr = inside d off "dmaBufKAt"; d.K + int64 off * 1L<kva>
++let dmaBufAt (d: DmaBuf) (off: int64<bytes>) : DmaAddr = inside d off "dmaBufAt"; d.Dma + int64 off * 1L<dma>
++/// 64-bit device address at index i (xHCI DCBAA, scratchpad arrays).
++let dmaWrAddrAt (d: DmaBuf) (index: int) (a: DmaAddr) = Raw.wr64 (int64 (dmaBufKAt d (int64 (8 * index) * 1L<bytes>))) (int64 a)
++let ringSlotK (d: DmaBuf) (entryBytes: int<bytes>) (i: int) : KPtr = dmaBufKAt d (int64 entryBytes * int64 i * 1L<bytes>)
++let ringSlotDma (d: DmaBuf) (entryBytes: int<bytes>) (i: int) : DmaAddr = dmaBufAt d (int64 entryBytes * int64 i * 1L<bytes>)
++/// Publish a descriptor: everything else is written; fence; then the ownership word last.
++let ringPublish32 (d: DmaBuf) (entryBytes: int<bytes>) (i: int) (ownOff: int<bytes>) (value: int) =
++    dmaWmb ()
++    Raw.wr32 (int64 (ringSlotK d entryBytes i) + int64 ownOff) value
+--- a/tools/hostbuild/standin/hw.fs
++++ b/tools/hostbuild/standin/hw.fs
+@@ -0,0 +1,162 @@
++// STAND-IN for os/hw.fs: RC.20 (track RC) with one host-only change: Bdf's representation is private
++// (opacity probe). Replaced by the tree's os/hw.fs when the layer lands.
++[<AutoOpen>]
++module Hw
++
++// ============================================================================
++// OS layer v1 (track RC): hardware registers and buses. Drivers NAME registers
++// (int<regoff> offsets or RawOverlay records); they never add integers to a
++// base, never call port/ptr intrinsics, never issue fences themselves.
++// Interface and rules: docs/handoff/RC/layer/v1/hw.fsi, README.txt.
++//
++// Final names: reg* (MMIO, int<regoff>), io* (ports), pci* (config space on an
++// opaque Bdf). addr.fs's older mmioRd*/mmioWr* (plain int offsets) stay as
++// legacy aliases until their callers move; new code uses reg*.
++// Opaque value types (README "OPAQUE VALUE TYPES"): Bdf and the wait result are
++// used only through the functions here.
++// Pieces that need the page tables (BAR mapping, MSI-X tables) live in a later
++// layer file after page.fs; the LAPIC/IOAPIC pieces move here with the core sets.
++// ============================================================================
++
++open Raw
++
++// ---- MMIO registers --------------------------------------------------------
++let lyrRegAddr (m: MmioBase) (off: int<regoff>) : int64 = int64 m + int64 (int off)
++let regRd8 (m: MmioBase) (off: int<regoff>) : int = rd8 (lyrRegAddr m off)
++let regRd16 (m: MmioBase) (off: int<regoff>) : int = rd16 (lyrRegAddr m off)
++let regRd32 (m: MmioBase) (off: int<regoff>) : int = rd32 (lyrRegAddr m off)
++let regRd64 (m: MmioBase) (off: int<regoff>) : int64 = rd64 (lyrRegAddr m off)
++let regWr8 (m: MmioBase) (off: int<regoff>) (v: int) = wr8 (lyrRegAddr m off) v
++let regWr16 (m: MmioBase) (off: int<regoff>) (v: int) = wr16 (lyrRegAddr m off) v
++let regWr32 (m: MmioBase) (off: int<regoff>) (v: int) = wr32 (lyrRegAddr m off) v
++let regWr64 (m: MmioBase) (off: int<regoff>) (v: int64) = wr64 (lyrRegAddr m off) v
++/// 64-bit register as two 32-bit accesses, low dword first (buses without 64-bit MMIO).
++let regRd64Halves (m: MmioBase) (off: int<regoff>) : int64 =
++    let lo = u32ToI64 (regRd32 m off)
++    let hi = u32ToI64 (regRd32 m ((int off + 4) * 1<regoff>))
++    lo ||| (hi <<< 32)
++let regWr64Halves (m: MmioBase) (off: int<regoff>) (v: int64) =
++    regWr32 m off (sx32 v)
++    regWr32 m ((int off + 4) * 1<regoff>) (sx32 (v >>> 32))
++/// A device address register (64-bit), whole or as halves; with low flag bits OR'ed in (xHCI ERDP/CRCR).
++let regWrDma (m: MmioBase) (off: int<regoff>) (d: DmaAddr) = regWr64 m off (int64 d)
++let regWrDmaHalves (m: MmioBase) (off: int<regoff>) (d: DmaAddr) = regWr64Halves m off (int64 d)
++let regWrDmaFlagsHalves (m: MmioBase) (off: int<regoff>) (d: DmaAddr) (lowFlags: int) =
++    regWr64Halves m off (int64 d ||| u32ToI64 lowFlags)
++/// A sub-block (capability window, doorbell array, per-port block) at a computed offset.
++let regSub (m: MmioBase) (off: int<regoff>) : MmioBase = (int64 m + int64 (int off)) * 1L<mmio>
++/// A RawOverlay register-block record at a computed offset or at index*stride.
++let regStruct<'T> (m: MmioBase) : 'T = structAt<'T> (int64 m)
++let regStructAt<'T> (m: MmioBase) (stride: int<regoff>) (index: int) : 'T =
++    structAt<'T> (int64 m + int64 (int stride) * int64 index)
++
++// ---- ordering and spin hints ----------------------------------------------
++/// Make descriptor/ring stores visible to the device before a doorbell or index publish.
++let dmaWmb () = sfence ()
++/// Order reads of device-written completions after the status read that announced them.
++let dmaRmb () = mfence ()
++/// The pause hint for poll loops.
++let cpuRelax () = pause ()
++
++// ---- polling with a deadline -----------------------------------------------
++// Result of regWait32 (opaque: use the predicates).
++[<Measure>] type waitres
++let waitMatchedR : int<waitres> = 0<waitres>
++let waitTimedOutR : int<waitres> = 1<waitres>
++let waitGoneR : int<waitres> = 2<waitres>
++let waitMatched (r: int<waitres>) = int r = 0
++let waitTimedOut (r: int<waitres>) = int r = 1
++/// The device answered all-ones: surprise removal or a dead link. Stop touching it.
++let waitDeviceGone (r: int<waitres>) = int r = 2
++/// Poll (cpuRelax) until (reg & mask) = value, the deadline passes, or the register reads all-ones.
++let regWait32 (m: MmioBase) (off: int<regoff>) (mask: int) (value: int) (dl: Deadline) : int<waitres> =
++    let mutable res = -1
++    while res < 0 do
++        let v = regRd32 m off
++        if isOnes32 v && not (isOnes32 mask && isOnes32 value) then res <- 2
++        elif sx32 (int64 (v &&& mask)) = sx32 (int64 value) then res <- 0
++        elif deadlinePassed dl then res <- 1
++        else cpuRelax ()
++    res * 1<waitres>
++/// xHCI/EHCI-style extended capabilities inside MMIO: dword list, id in bits 7:0, next (in dwords) in 15:8.
++let regFindExtCap (m: MmioBase) (first: int<regoff>) (capId: int) : int<regoff> =
++    let mutable off = int first
++    let mutable found = 0
++    let mutable guard = 256
++    while off <> 0 && found = 0 && guard > 0 do
++        let v = regRd32 m (off * 1<regoff>)
++        if v &&& 255 = capId then found <- off
++        else
++            let next = (v >>> 8) &&& 255
++            off <- if next = 0 then 0 else off + next * 4
++        guard <- guard - 1
++    found * 1<regoff>
++
++// ---- I/O ports ---------------------------------------------------------------
++type IoPort = int<ioport>
++let ioPortOf (raw: int) : IoPort = raw * 1<ioport>
++let ioRd8 (p: IoPort) (off: int<regoff>) : int = in8 (int p + int off)
++let ioRd16 (p: IoPort) (off: int<regoff>) : int = in16 (int p + int off)
++let ioRd32 (p: IoPort) (off: int<regoff>) : int = in32 (int p + int off)
++let ioWr8 (p: IoPort) (off: int<regoff>) (v: int) = out8 (int p + int off) v
++let ioWr16 (p: IoPort) (off: int<regoff>) (v: int) = out16 (int p + int off) v
++let ioWr32 (p: IoPort) (off: int<regoff>) (v: int) = out32 (int p + int off) v
++
++// ---- PCI configuration space ------------------------------------------------
++// Bdf is opaque: (bus << 8) | (dev << 3) | fn behind bdfOf/bdfBus/bdfDev/bdfFn.
++// HOST: the representation is private, so driver code that uses it does not compile (opacity probe).
++[<Struct>] type Bdf = private { Packed: int }
++let bdfOf (bus: int) (dev: int) (fn: int) : Bdf = { Packed = ((bus &&& 255) <<< 8) ||| ((dev &&& 31) <<< 3) ||| (fn &&& 7) }
++let bdfBus (b: Bdf) : int = (b.Packed >>> 8) &&& 255
++let bdfDev (b: Bdf) : int = (b.Packed >>> 3) &&& 31
++let bdfFn (b: Bdf) : int = b.Packed &&& 7
++
++// ECAM (from the ACPI MCFG) when the kernel has handed it over, else ports 0xCF8/0xCFC (first 256 bytes).
++let mutable lyrHwEcamBase = 0L
++let mutable lyrHwEcamBusEnd = -1
++/// Kernel boot (pci.fs, after parsing MCFG): the ECAM window, already mapped.
++let hwSetEcam (ecamBase: int64) (busEnd: int) =
++    lyrHwEcamBase <- ecamBase
++    lyrHwEcamBusEnd <- busEnd
++let lyrHwEcamAddr (b: Bdf) (off: int<regoff>) : int64 =
++    lyrHwEcamBase + (int64 (bdfBus b) <<< 20) + (int64 (bdfDev b) <<< 15) + (int64 (bdfFn b) <<< 12) + int64 (int off &&& 0xFFC)
++let lyrHwCf8 (b: Bdf) (off: int<regoff>) : int =
++    sx32 (2147483648L ||| (int64 (bdfBus b) <<< 16) ||| (int64 (bdfDev b) <<< 11) ||| (int64 (bdfFn b) <<< 8) ||| int64 (int off &&& 0xFC))
++let pciRd32 (b: Bdf) (off: int<regoff>) : int =
++    if lyrHwEcamBase <> 0L && bdfBus b <= lyrHwEcamBusEnd then rd32 (lyrHwEcamAddr b off)
++    elif int off >= 256 then -1
++    else
++        out32 0xCF8 (lyrHwCf8 b off)
++        in32 0xCFC
++let pciWr32 (b: Bdf) (off: int<regoff>) (v: int) =
++    if lyrHwEcamBase <> 0L && bdfBus b <= lyrHwEcamBusEnd then wr32 (lyrHwEcamAddr b off) v
++    elif int off < 256 then
++        out32 0xCF8 (lyrHwCf8 b off)
++        out32 0xCFC v
++let pciRd16 (b: Bdf) (off: int<regoff>) : int = lsr32 (pciRd32 b ((int off &&& 0xFFC) * 1<regoff>)) ((int off &&& 2) * 8) &&& 0xFFFF
++let pciRd8 (b: Bdf) (off: int<regoff>) : int = lsr32 (pciRd32 b ((int off &&& 0xFFC) * 1<regoff>)) ((int off &&& 3) * 8) &&& 255
++let pciWr16 (b: Bdf) (off: int<regoff>) (v: int) =
++    let at = (int off &&& 0xFFC) * 1<regoff>
++    let sh = (int off &&& 2) * 8
++    let old = u32ToI64 (pciRd32 b at)
++    let mask = ~~~(65535L <<< sh)
++    pciWr32 b at (sx32 ((old &&& mask) ||| (int64 (v &&& 0xFFFF) <<< sh)))
++/// Capability offset of capId (0 = absent); pciCapFindFrom continues after a previous hit (repeated ids).
++let pciCapFindFrom (b: Bdf) (capId: int) (after: int<regoff>) : int<regoff> =
++    if pciRd16 b 6<regoff> &&& 0x10 = 0 then 0<regoff>
++    else
++        let mutable ptr = if int after = 0 then pciRd8 b 0x34<regoff> &&& 0xFC else pciRd8 b ((int after + 1) * 1<regoff>) &&& 0xFC
++        let mutable found = 0
++        let mutable guard = 48
++        while ptr <> 0 && found = 0 && guard > 0 do
++            if pciRd8 b (ptr * 1<regoff>) = capId then found <- ptr
++            else ptr <- pciRd8 b ((ptr + 1) * 1<regoff>) &&& 0xFC
++            guard <- guard - 1
++        found * 1<regoff>
++let pciCapFind (b: Bdf) (capId: int) : int<regoff> = pciCapFindFrom b capId 0<regoff>
++/// Command register: memory decode, I/O decode, bus mastering (each only turned on, never off).
++let pciEnable (b: Bdf) (mem: bool) (io: bool) (busMaster: bool) =
++    let cmd = pciRd16 b 4<regoff>
++    let add = (if io then 1 else 0) ||| (if mem then 2 else 0) ||| (if busMaster then 4 else 0)
++    pciWr16 b 4<regoff> (cmd ||| add)
++let pciIntxDisable (b: Bdf) = pciWr16 b 4<regoff> (pciRd16 b 4<regoff> ||| 0x400)
+--- a/tools/hostbuild/standin/mem.fs
++++ b/tools/hostbuild/standin/mem.fs
+@@ -0,0 +1,83 @@
++// STAND-IN for os/mem.fs, from layer/v1/mem.fsi (overlays come with the host overlay generator, step 2).
++[<AutoOpen>]
++module Mem
++open Raw
++let inline private a (k: KPtr) = int64 k
++let kCopy (dst: KPtr) (src: KPtr) (len: int64<bytes>) =
++    let n = int64 len
++    if a dst <= a src || a dst >= a src + n then
++        for i in 0L .. n - 1L do wr8 (a dst + i) (rd8 (a src + i))
++    else
++        for i in n - 1L .. -1L .. 0L do wr8 (a dst + i) (rd8 (a src + i))
++let kZero (k: KPtr) (len: int64<bytes>) = for i in 0L .. int64 len - 1L do wr8 (a k + i) 0
++let kFill32 (k: KPtr) (count: int) (value: int) = for i in 0 .. count - 1 do wr32 (a k + 4L * int64 i) value
++let kCopyRows (dst: KPtr) (dstStride: int<bytes>) (src: KPtr) (srcStride: int<bytes>) (rowBytes: int<bytes>) (rows: int) =
++    for r in 0 .. rows - 1 do
++        let d = a dst + int64 r * int64 dstStride
++        let s = a src + int64 r * int64 srcStride
++        for i in 0L .. 4L .. int64 rowBytes - 1L do wr32 (d + i) (rd32 (s + i))
++let kFlushRange (k: KPtr) (len: int64<bytes>) = for i in 0L .. 64L .. int64 len - 1L do clflush (a k + i)
++let kFlushFence () = sfence ()
++let kSum64 (k: KPtr) (len: int64<bytes>) : int64 =
++    let mutable s = 0L
++    for i in 0L .. 8L .. int64 len - 8L do s <- s + rd64 (a k + i)
++    s
++let kEq (x: KPtr) (y: KPtr) (len: int64<bytes>) =
++    let mutable eq = true
++    let mutable i = 0L
++    while eq && i < int64 len do
++        if rd8 (a x + i) <> rd8 (a y + i) then eq <- false
++        i <- i + 1L
++    eq
++let be16 (k: KPtr) (off: int<bytes>) = let p = a k + int64 off in (rd8 p <<< 8) ||| rd8 (p + 1L)
++let be32 (k: KPtr) (off: int<bytes>) =
++    let p = a k + int64 off
++    int (int32 ((rd8 p <<< 24) ||| (rd8 (p + 1L) <<< 16) ||| (rd8 (p + 2L) <<< 8) ||| rd8 (p + 3L)))
++let be64 (k: KPtr) (off: int<bytes>) : int64 = (u32ToI64 (be32 k off) <<< 32) ||| u32ToI64 (be32 k (off + 4<bytes>))
++let setBe16 (k: KPtr) (off: int<bytes>) (v: int) =
++    let p = a k + int64 off
++    wr8 p ((v >>> 8) &&& 0xFF); wr8 (p + 1L) (v &&& 0xFF)
++let setBe32 (k: KPtr) (off: int<bytes>) (v: int) =
++    let p = a k + int64 off
++    for i in 0 .. 3 do wr8 (p + int64 i) ((v >>> (24 - 8 * i)) &&& 0xFF)
++let setBe64 (k: KPtr) (off: int<bytes>) (v: int64) =
++    setBe32 k off (int (int32 (v >>> 32))); setBe32 k (off + 4<bytes>) (int (int32 v))
++let inetSum (k: KPtr) (len: int<bytes>) (init: int) : int =
++    let mutable s = int64 init
++    let n = int len
++    let mutable i = 0
++    while i + 1 < n do
++        s <- s + int64 (be16 k (i * 1<bytes>))
++        i <- i + 2
++    if i < n then s <- s + int64 (kRd8 k (i * 1<bytes>) <<< 8)
++    while s >>> 16 <> 0L do s <- (s &&& 0xFFFFL) + (s >>> 16)
++    int s
++let private table (poly: uint32) =
++    Array.init 256 (fun n ->
++        let mutable c = uint32 n
++        for _ in 0 .. 7 do c <- if c &&& 1u <> 0u then poly ^^^ (c >>> 1) else c >>> 1
++        c)
++let private t32 = table 0xEDB88320u
++let private t32c = table 0x82F63B78u
++let private update (t: uint32[]) (crc: int) (k: KPtr) (len: int64<bytes>) =
++    let mutable c = uint32 crc
++    for i in 0L .. int64 len - 1L do c <- t[int ((c ^^^ uint32 (rd8 (a k + i))) &&& 0xFFu)] ^^^ (c >>> 8)
++    int c
++let crc32Init : int = ones32
++let crc32Update (crc: int) (k: KPtr) (len: int64<bytes>) = update t32 crc k len
++let crc32Finish (crc: int) = crc ^^^ ones32
++let crc32 (k: KPtr) (len: int64<bytes>) = crc32Finish (crc32Update crc32Init k len)
++let crc32cUpdate (crc: int) (k: KPtr) (len: int64<bytes>) = update t32c crc k len
++let crc32c (k: KPtr) (len: int64<bytes>) = (crc32cUpdate ones32 k len) ^^^ ones32
++let private blocks = System.Collections.Generic.Dictionary<string, KPtr>()
++let kStaticBlock (name: string) (size: int<bytes>) : KPtr =
++    match blocks.TryGetValue name with
++    | true, k -> k
++    | _ ->
++        let k = kvaOfPaddr (HostLayer.HostMem.allocPhys (int64 size) * 1L<paddr>)
++        blocks[name] <- k
++        k
++let overlay<'T> (k: KPtr) : 'T = structAt<'T> (int64 k)
++let overlaySize<'T> : int<bytes> = overlaySizeOf<'T> () * 1<bytes>
++let overlayAt<'T> (k: KPtr) (index: int) : 'T = structAt<'T> (int64 k + int64 index * int64 (overlaySizeOf<'T> ()))
++let overlayStride<'T> (k: KPtr) (stride: int<bytes>) (index: int) : 'T = structAt<'T> (int64 k + int64 index * int64 stride)
+--- a/tools/hostbuild/standin/rc_attrs.fs
++++ b/tools/hostbuild/standin/rc_attrs.fs
+@@ -0,0 +1,9 @@
++// STAND-IN for os/rc_attrs.fs (RC.8)
++[<AutoOpen>]
++module RcAttrs
++type PerProcAttribute() =
++    inherit System.Attribute()
++type ImmutableAttribute() =
++    inherit System.Attribute()
++type HeapEntryAttribute() =
++    inherit System.Attribute()
+--- a/tools/hostbuild/standin/rt.fs
++++ b/tools/hostbuild/standin/rt.fs
+@@ -0,0 +1,238 @@
++// STAND-IN for os/rt.fs on the host (rt.fsi shape, int<bytes> sizes; scalar accessors as in RB7.9).
++// The runtime here is .NET's: processes are baton threads (exactly one runs at a time, switches only at
++// yieldProc/exitProc, the "idle" side is the test thread, so runs are deterministic); heaps are the .NET heap
++// (a spawned entry is not copied); cleaners fire from .NET finalizers into a queue that gcCollect/cleanersDrain
++// run. Kernel-only scheduler pieces (switchFromIdle/switchToIdle/startCpu/spawnIsolated) are not modelled.
++// Opaque value types keep a private representation (README "OPAQUE VALUE TYPES").
++[<AutoOpen>]
++module Rt
++
++open System.Threading
++open System.Collections.Generic
++open HostLayer
++
++let private unsupported what = raise (HostFault(what + ": kernel scheduler piece, not modelled by the host build"))
++
++// ---- processes and heaps ----
++type ProcEntry = unit -> unit
++[<Struct>] type HeapSize = private { WindowBytes: int64<bytes>; Cleaners: int; Roots: int }
++let heapDefaultCleaners = 64
++let heapDefaultRoots = 16
++let heapSize (windowBytes: int64<bytes>) : HeapSize = { WindowBytes = windowBytes; Cleaners = heapDefaultCleaners; Roots = heapDefaultRoots }
++let heapSizeWith (windowBytes: int64<bytes>) (cleaners: int) (roots: int) : HeapSize = { WindowBytes = windowBytes; Cleaners = cleaners; Roots = roots }
++let heapWindowBytes (h: HeapSize) = h.WindowBytes
++let heapCleaners (h: HeapSize) = h.Cleaners
++let heapRoots (h: HeapSize) = h.Roots
++
++exception private ProcKilled
++type private Proc(pid: int, name: string) =
++    member val Go = new SemaphoreSlim(0)
++    member val Dead = false with get, set
++    member val Killed = false with get, set
++    member _.Pid = pid
++    member _.Name = name
++    member val Thread : Thread = null with get, set
++
++let private idleGo = new SemaphoreSlim(0)
++let private procs = Dictionary<int, Proc>()
++let private runq = Queue<Proc>()
++let mutable private current : Proc option = None
++let mutable private nextPid = 1
++let mutable private failure : exn option = None
++
++/// Back to the idle side (the test thread); returns when the scheduler picks this proc again.
++let private toIdle (p: Proc) =
++    idleGo.Release() |> ignore
++    p.Go.Wait()
++    if p.Killed then raise ProcKilled
++
++let spawnProc (name: string) (cpu: int) (hs: HeapSize) (stackBytes: int64<bytes>) (entry: ProcEntry) : Pid =
++    ignore cpu; ignore hs; ignore stackBytes
++    let p = Proc(nextPid, name)
++    nextPid <- nextPid + 1
++    let body () =
++        p.Go.Wait()
++        try
++            try if not p.Killed then entry ()
++            with
++            | ProcKilled -> ()
++            | e -> failure <- Some e
++        finally
++            p.Dead <- true
++            if not p.Killed then idleGo.Release() |> ignore
++    p.Thread <- Thread(body, IsBackground = true, Name = "proc " + name)
++    procs[p.Pid] <- p
++    runq.Enqueue p
++    p.Thread.Start()
++    p.Pid * 1<pid>
++let spawnWith (name: string) (cpu: int) (hs: HeapSize) (stackBytes: int64<bytes>) (root: 'R) (entry: 'R -> unit) : Pid =
++    spawnProc name cpu hs stackBytes (fun () -> entry root)
++let selfPid () : Pid = (match current with Some p -> p.Pid | None -> 0) * 1<pid>
++let yieldProc () : unit =
++    match current with
++    | Some p ->
++        runq.Enqueue p
++        toIdle p
++    | None -> ()          // the kernel/idle side: nothing to give up (HostRt.run drives the procs)
++let exitProc () : 'a =
++    match current with
++    | Some _ -> raise ProcKilled
++    | None -> raise (HostFault "exitProc outside a proc")
++let switchFromIdle (_: int) (_: Pid) : unit = unsupported "switchFromIdle"
++let switchToIdle () : unit = unsupported "switchToIdle"
++let startCpu (_: int) (_: HeapSize) (_: ProcEntry) : unit = unsupported "startCpu"
++let spawnIsolated (_: string) (_: PAddr) (_: int64) (_: int64) : Pid = unsupported "spawnIsolated"
++
++/// The host scheduler (the idle loop): run ready procs round-robin until none is ready. A proc exception
++/// fails the run. `maxSwitches` bounds runaway loops (a proc that yields forever).
++let lyrRtRun (maxSwitches: int) =
++    let mutable n = 0
++    while runq.Count > 0 do
++        if n >= maxSwitches then raise (HostFault(sprintf "host scheduler: still runnable after %d switches" maxSwitches))
++        let p = runq.Dequeue()
++        if not p.Dead then
++            current <- Some p
++            p.Go.Release() |> ignore
++            idleGo.Wait()
++            current <- None
++            n <- n + 1
++            match failure with
++            | Some e -> failure <- None; raise (HostFault(sprintf "proc %s failed: %s" p.Name e.Message))
++            | None -> ()
++let lyrRtProcDead (pid: Pid) = match procs.TryGetValue(int pid) with | true, p -> p.Dead | _ -> true
++
++// ---- per-CPU and per-proc blocks ----
++let cpuIndex () : int = 0
++let perCpuBlock (cpu: int) : KPtr = kStaticBlock (sprintf "rt.percpu.%d" cpu) 256<bytes>
++let procBlockBytes : int<bytes> = 4096<bytes>
++let procBlockOf (pid: Pid) : KPtr = kStaticBlock (sprintf "rt.proc.%d" (int pid)) procBlockBytes
++let procBlock () : KPtr = procBlockOf (selfPid ())
++
++// ---- cleaners (cookie model: finalizers enqueue (kind, token); drained on the proc side) ----
++[<Struct>] type CleanerKind = private { Kind: int }
++let cleanerKindIndex (k: CleanerKind) = k.Kind
++let private kinds = ResizeArray<int64 -> unit>()
++let private fired = System.Collections.Concurrent.ConcurrentQueue<struct (int * int64)>()
++let mutable private live = 0
++let mutable private firedCount = 0
++type private Sentinel(kind: int, token: int64) =
++    override _.Finalize() =
++        Interlocked.Decrement(&live) |> ignore
++        fired.Enqueue(struct (kind, token))
++let private owners = System.Runtime.CompilerServices.ConditionalWeakTable<obj, ResizeArray<Sentinel>>()
++let cleanerKind (f: int64 -> unit) : CleanerKind =
++    kinds.Add f
++    { Kind = kinds.Count - 1 }
++let cleanerAdd (owner: 'a) (k: CleanerKind) (token: int64) : bool =
++    let o = box owner
++    if isNull o || o.GetType().IsValueType then raise (HostFault "cleanerAdd: the owner must be a heap object")
++    owners.GetOrCreateValue(o).Add(Sentinel(k.Kind, token))
++    Interlocked.Increment(&live) |> ignore
++    true
++let cleanersDrain () : int =
++    let mutable n = 0
++    let mutable item = Unchecked.defaultof<struct (int * int64)>
++    while fired.TryDequeue(&item) do
++        let struct (kind, token) = item
++        kinds[kind] token
++        n <- n + 1
++    firedCount <- firedCount + n
++    n
++
++// ---- GC ----
++let mutable private collections = 0
++let gcCollect () : unit =
++    System.GC.Collect()
++    System.GC.WaitForPendingFinalizers()
++    System.GC.Collect()
++    collections <- collections + 1
++    cleanersDrain () |> ignore
++[<Struct>] type GcStats = private { Collections: int; LiveBytes: int64<bytes>; SemispaceBytes: int64<bytes>; UsedBytes: int64<bytes>; CleanersLive: int; CleanersFired: int }
++let gcCollections () = collections
++let gcLiveBytes () : int64<bytes> = System.GC.GetTotalMemory(false) * 1L<bytes>
++let gcSemispaceBytes () : int64<bytes> = 0L<bytes>
++let gcUsedBytes () : int64<bytes> = gcLiveBytes ()
++let gcCleanersLive () = live
++let gcCleanersFired () = firedCount
++let gcStats () : GcStats =
++    { Collections = gcCollections (); LiveBytes = gcLiveBytes (); SemispaceBytes = 0L<bytes>; UsedBytes = gcUsedBytes ()
++      CleanersLive = live; CleanersFired = firedCount }
++let mutable private policy = 0L<bytes>
++let gcPolicy (threshold: int64<bytes>) = policy <- threshold
++let gcSafePoint () = if policy > 0L<bytes> && gcUsedBytes () > policy then gcCollect ()
++
++// ---- strong roots ----
++[<Struct>] type RootSlot<'a> = private { Index: int }
++let rootIndex (s: RootSlot<'a>) = s.Index
++let private roots = Dictionary<int, obj>()
++let mutable private nextRoot = 1
++let rootAlloc<'a> () : RootSlot<'a> =
++    let i = nextRoot
++    nextRoot <- nextRoot + 1
++    roots[i] <- null
++    { Index = i }
++let rootFree (s: RootSlot<'a>) = roots.Remove s.Index |> ignore
++let rootSet (s: RootSlot<'a>) (v: 'a) =
++    if not (roots.ContainsKey s.Index) then raise (HostFault "rootSet on a freed RootSlot")
++    roots[s.Index] <- box v
++let rootGet (s: RootSlot<'a>) : 'a =
++    match roots.TryGetValue s.Index with
++    | true, v when not (isNull v) -> unbox<'a> v
++    | _ -> raise (HostFault "rootGet on an empty or freed RootSlot")
++
++// ---- strings and arrays ----
++let private utf8 = System.Text.Encoding.UTF8
++let strByteLen (s: string) : int<bytes> = utf8.GetByteCount s * 1<bytes>
++let strByteAt (s: string) (i: int) : int = int (utf8.GetBytes s).[i]
++let strCopyBytes (s: string) (dst: KPtr) (max: int<bytes>) : int<bytes> =
++    let b = utf8.GetBytes s
++    let n = min b.Length (int max)
++    for i in 0 .. n - 1 do kWr8 dst (i * 1<bytes>) (int b[i])
++    n * 1<bytes>
++let strFromBytes (k: KPtr) (n: int<bytes>) : string = utf8.GetString(Array.init (int n) (fun i -> byte (kRd8 k (i * 1<bytes>))))
++let bytesCopyIn (a: byte[]) (dst: KPtr) = a |> Array.iteri (fun i b -> kWr8 dst (i * 1<bytes>) (int b))
++let bytesCopyOut (src: KPtr) (n: int<bytes>) : byte[] = Array.init (int n) (fun i -> byte (kRd8 src (i * 1<bytes>)))
++
++// ---- console (COM1, like base.fs) ----
++let putc (c: int) = Raw.out8 0x3F8 (c &&& 0xFF)
++let putS (s: string) = for b in utf8.GetBytes s do putc (int b)
++let putd (v: int) = putS (string v)
++let putdL (v: int64) = putS (string v)
++let putx (v: int64) = putS (sprintf "0x%X" v)
++let putx32 (v: int) = putS (sprintf "0x%08X" v)
++let putxL (v: int64) = putS (sprintf "0x%016X" v)
++let putKPtr (k: KPtr) = putxL (int64 k)
++let nl () = putc 10
++let putFlush () = ()
++
++// ---- IRQ waits ----
++[<Struct>] type IrqWait = private { Vector: int<vector>; Flag: KPtr }
++let irqWaitVector (w: IrqWait) = w.Vector
++let private masks = Dictionary<int, struct (MmioBase * int<regoff> * int)>()
++let mutable private nextWait = 0
++/// vectorAlloc + a counter word + the ISR (host: a HostIrq handler that counts, applies the INTx mask write, EOIs).
++let irqWaitAlloc () : IrqWait =
++    let v = vectorAlloc ()
++    nextWait <- nextWait + 1
++    let flag = kStaticBlock (sprintf "rt.irqwait.%d" nextWait) 8<bytes>
++    HostIrq.setHandler (int v) (fun () ->
++        kWr64 flag 0<bytes> (kRd64 flag 0<bytes> + 1L)
++        match masks.TryGetValue(int v) with
++        | true, struct (m, off, value) -> regWr32 m off value
++        | _ -> ()
++        lapicEoi ())
++    { Vector = v; Flag = flag }
++let irqWaitMask (w: IrqWait) (reg: MmioBase) (off: int<regoff>) (value: int) = masks[int w.Vector] <- struct (reg, off, value)
++let irqWaitCount (w: IrqWait) : int = int (kRd64 w.Flag 0<bytes>)
++
++/// Host boot: forget every proc (threads left blocked are released and end), roots and cleaner kinds.
++let lyrRtReset () =
++    for p in procs.Values do
++        if not p.Dead then
++            p.Killed <- true
++            p.Go.Release() |> ignore
++    procs.Clear(); runq.Clear(); current <- None; nextPid <- 1; failure <- None
++    roots.Clear(); nextRoot <- 1; kinds.Clear(); masks.Clear()
++    let mutable item = Unchecked.defaultof<struct (int * int64)>
++    while fired.TryDequeue(&item) do ()
++    collections <- 0; firedCount <- 0; live <- 0; policy <- 0L<bytes>
+--- a/tools/hostbuild/standin/rt_boot.fs
++++ b/tools/hostbuild/standin/rt_boot.fs
+@@ -0,0 +1,25 @@
++// STAND-IN for os/rt_boot.fs on the host: what the loader handed over, as scalar accessors (RB7.9 names).
++// The host machine: one conventional RAM region, no GOP, no ACPI, one CPU.
++[<AutoOpen>]
++module RtBoot
++
++[<Struct>] type MemDesc = private { Type: int; Phys: PAddr; Pages: int64; Attr: int64 }
++let private map = [| { Type = 7; Phys = 0x100000L<paddr>; Pages = 0x10000L; Attr = 0xFL } |]
++let bootMemDescCount () = map.Length
++let bootMemDescType (i: int) = map[i].Type
++let bootMemDescPhys (i: int) = map[i].Phys
++let bootMemDescPages (i: int) = map[i].Pages
++let bootMemDescAttr (i: int) = map[i].Attr
++let bootMemDesc (i: int) : MemDesc = map[i]
++let bootHeapWindow () : PAddr = 0L<paddr>
++let bootHeapWindowBytes () : int64<bytes> = 0L<bytes>
++let bootImageBase () : PAddr = 0L<paddr>
++let bootImageBytes () : int64<bytes> = 0L<bytes>
++let bootStackLo () : PAddr = 0L<paddr>
++let bootStackHi () : PAddr = 0L<paddr>
++let bootGopFb () : PAddr = 0L<paddr>
++let bootGopStride () : int<bytes> = 0<bytes>
++let bootGopW () : int<px> = 0<px>
++let bootGopH () : int<px> = 0<px>
++let bootRsdp () : PAddr = 0L<paddr>
++let bootCpuCount () = 1
+--- a/tools/hostbuild/standin/time.fs
++++ b/tools/hostbuild/standin/time.fs
+@@ -0,0 +1,74 @@
++// STAND-IN for os/time.fs: RC.20 verbatim (track RC). Replaced by the tree's file when the layer lands.
++[<AutoOpen>]
++module Time
++
++// ============================================================================
++// OS layer v1 (track RC): time. The ONLY file that knows the TSC and its
++// rate; drivers deal in microseconds/milliseconds and Deadlines (64-bit, so
++// waits of minutes fit). Interface: docs/handoff/RC/layer/v1/time.fsi.
++// Sleeping waits (syncUs/syncUntil) live in ipc.fs: they need the scheduler.
++//
++// Calibration: the kernel measures the TSC rate at boot (proc.fs, PM timer or
++// PIT) and kernel.fs hands it over with timeSetTscPerUs right after. Reading
++// time before that is a bug: nowUs/cyclesToNs PANIC (COM1 message, then halt)
++// instead of assuming a rate. Boot code that runs before calibration must not
++// use this file.
++// ============================================================================
++
++open Raw
++
++let mutable lyrTimeTscPerUs = 0L
++let mutable lyrTimeTsc0 = 0L
++
++/// Kernel boot only: the measured TSC rate (ticks per microsecond).
++let timeSetTscPerUs (ticksPerUs: int64) =
++    if ticksPerUs > 0L then
++        lyrTimeTscPerUs <- ticksPerUs
++        if lyrTimeTsc0 = 0L then lyrTimeTsc0 <- rdtsc ()
++
++let lyrTimePanicEmit (emit: int -> unit) =
++    let msg = "\nPANIC [TIME] time read before timeSetTscPerUs\n"
++    let mutable i = 0
++    while i < msg.Length do
++        emit (int msg.[i])
++        i <- i + 1
++
++let lyrTimePanic () =
++    lyrTimePanicEmit (fun c -> out8 1016 c)
++    cli ()
++    while true do hlt ()
++
++let lyrTimeRate () =
++    if lyrTimeTscPerUs <= 0L then lyrTimePanic ()
++    lyrTimeTscPerUs
++
++/// Monotonic microseconds since the rate was set. Panics if called before timeSetTscPerUs.
++let nowUs () : int64<us> = ((rdtsc () - lyrTimeTsc0) / lyrTimeRate ()) * 1L<us>
++let nowMs () : int64<ms> = usToMsFloor (nowUs ())
++
++/// An absolute time in microseconds on the nowUs clock. A measured scalar, not a record: fsc treats
++/// every [<Struct>] record as a memory overlay, and a heap record would allocate in PID 0.
++[<Measure>] type deadline
++type Deadline = int64<deadline>
++
++let deadlineNever : Deadline = 9223372036854775807L * 1L<deadline>
++/// 0 or negative = already passed.
++let deadlineInUs (d: int64<us>) : Deadline = (int64 (nowUs ()) + int64 d) * 1L<deadline>
++let deadlineInMs (d: int64<ms>) : Deadline = deadlineInUs (msToUs d)
++let deadlinePassed (d: Deadline) : bool = int64 d <> 9223372036854775807L && int64 (nowUs ()) >= int64 d
++let remainingUs (d: Deadline) : int64<us> =
++    if int64 d = 9223372036854775807L then 9223372036854775807L * 1L<us>
++    else
++        let r = int64 d - int64 (nowUs ())
++        (if r > 0L then r else 0L) * 1L<us>
++/// Fixed-period ticks without drift: next = d + period (watchdogs).
++let deadlineNext (d: Deadline) (period: int64<us>) : Deadline = (int64 d + int64 period) * 1L<deadline>
++
++/// Busy-wait (pause loop) for sub-millisecond hardware settle times. Longer waits sleep via syncUs.
++let spinUs (d: int64<us>) =
++    let dl = deadlineInUs d
++    while not (deadlinePassed dl) do pause ()
++
++/// Profiling only: the raw cycle counter and its conversion. Not for timeouts.
++let cycles () : int64<tsc> = rdtsc () * 1L<tsc>
++let cyclesToNs (c: int64<tsc>) : int64<ns> = (int64 c * 1000L / lyrTimeRate ()) * 1L<ns>
+--- a/tools/hostbuild/standin/units.fs
++++ b/tools/hostbuild/standin/units.fs
+@@ -0,0 +1,56 @@
++// STAND-IN for os/units.fs, from layer/v1/units.fsi
++[<AutoOpen>]
++module Units
++[<Measure>] type bytes
++[<Measure>] type pages
++[<Measure>] type sectors
++[<Measure>] type blk
++[<Measure>] type px
++[<Measure>] type ns
++[<Measure>] type us
++[<Measure>] type ms
++[<Measure>] type tsc
++[<Measure>] type hz
++[<Measure>] type regoff
++[<Measure>] type ioport
++[<Measure>] type irq
++[<Measure>] type vector
++[<Measure>] type gpuva
++
++let pageBytes : int<bytes> = 4096<bytes>
++let sectorBytes : int<bytes> = 512<bytes>
++let pagesToBytes (p: int<pages>) : int64<bytes> = int64 p * 4096L<bytes>
++let bytesToPagesCeil (b: int64<bytes>) : int<pages> = int ((int64 b + 4095L) / 4096L) * 1<pages>
++let sectorsToBytes (s: int64<sectors>) : int64<bytes> = int64 s * 512L<bytes>
++let bytesToSectorsCeil (b: int64<bytes>) : int64<sectors> = ((int64 b + 511L) / 512L) * 1L<sectors>
++let msToUs (m: int64<ms>) : int64<us> = int64 m * 1000L<us>
++let usToMsFloor (u: int64<us>) : int64<ms> = (int64 u / 1000L) * 1L<ms>
++let nsToUsCeil (n: int64<ns>) : int64<us> = ((int64 n + 999L) / 1000L) * 1L<us>
++let hzPeriodUs (h: int<hz>) : int64<us> = (1_000_000L / int64 h) * 1L<us>
++let blkToBytes (b: int64<blk>) (size: int<bytes/blk>) : int64<bytes> = int64 b * int64 size * 1L<bytes>
++let bytesToBlkCeil (b: int64<bytes>) (size: int<bytes/blk>) : int64<blk> =
++    ((int64 b + int64 size - 1L) / int64 size) * 1L<blk>
++let sectorsToBlk (s: int64<sectors>) (size: int<bytes/blk>) : int64<blk> = (int64 s * 512L / int64 size) * 1L<blk>
++let bytesI64 (b: int<bytes>) : int64<bytes> = int64 b * 1L<bytes>
++let bytesI32 (b: int64<bytes>) : int<bytes> =
++    if int64 b > int64 System.Int32.MaxValue || int64 b < int64 System.Int32.MinValue then failwithf "bytesI32: %d out of range" (int64 b)
++    int b * 1<bytes>
++
++let sx32 (v: int64) : int = int (int32 v)
++let ones32 : int = -1
++let lsr32 (w: int) (n: int) : int = int (uint32 w >>> n)
++let u32ToI64 (w: int) : int64 = int64 (uint32 w)
++/// The all-ones 32-bit word in canonical form (-1).
++let isOnes32 (v: int) : bool = sx32 (int64 v) = -1
++let u32Lt (a: int) (b: int) : bool = uint32 a < uint32 b
++let seqAdd (a: int) (b: int) : int = sx32 (int64 a + int64 b)
++let seqDiff (a: int) (b: int) : int = sx32 (int64 a - int64 b)
++let seqLt (a: int) (b: int) : bool = seqDiff a b < 0
++[<Measure>] type ip4
++let ip4Of (a: int) (b: int) (c: int) (d: int) : int<ip4> = sx32 ((int64 a <<< 24) ||| (int64 b <<< 16) ||| (int64 c <<< 8) ||| int64 d) * 1<ip4>
++let ip4Octet (ip: int<ip4>) (i: int) : int = (int ip >>> (24 - 8 * i)) &&& 0xFF
++type GpuVa = int64<gpuva>
++let gvaOf (v: int64) : GpuVa = v * 1L<gpuva>
++let gvaAdd (g: GpuVa) (b: int64<bytes>) : GpuVa = g + int64 b * 1L<gpuva>
++let gvaLo32 (g: GpuVa) : int = sx32 (int64 g)
++let gvaHi32 (g: GpuVa) : int = sx32 (int64 g >>> 32)
+--- a/tools/hostbuild/tests/Check.fs
++++ b/tools/hostbuild/tests/Check.fs
+@@ -0,0 +1,31 @@
++/// Minimal test runner (no xunit): groups of named checks, a PASS/FAIL line each, exit code = failures.
++module Check
++open System
++open HostLayer
++
++let mutable failures = 0
++let mutable passes = 0
++let check (name: string) (ok: bool) (detail: string) =
++    if ok then passes <- passes + 1
++    else
++        printfn "  FAIL: %s: %s" name detail
++        failures <- failures + 1
++let eq name (expected: 'a) (actual: 'a) = check name (expected = actual) (sprintf "expected %A, got %A" expected actual)
++/// `f` must raise HostFault (an access the simulated machine refuses).
++let faults name (f: unit -> 'a) =
++    try
++        f () |> ignore
++        check name false "no HostFault"
++    with
++    | HostFault _ -> check name true ""
++    | ex -> check name false (sprintf "%s instead of HostFault" (ex.GetType().Name))
++/// Each group runs on a fresh machine.
++let group (title: string) (body: unit -> unit) =
++    HostBoot.boot ()
++    let before = failures
++    printfn "  %s" title
++    try body ()
++    with ex ->
++        printfn "  FAIL: %s crashed: %s" title (ex.ToString())
++        failures <- failures + 1
++    if failures = before then printfn "    ok"
+--- a/tools/hostbuild/tests/DriverTests.fs
++++ b/tools/hostbuild/tests/DriverTests.fs
+@@ -0,0 +1,67 @@
++/// A small driver written only against the layer (hw/time/mem/addr), the way OS drivers will be, run on the
++/// host machine against PciTests.InvertDevice: enumerate, map, enable, MSI-X, DMA buffer, doorbell, wait.
++module DriverTests
++open HostLayer
++open Check
++
++[<Struct; RawOverlay>]
++type InvertRegs = { mutable Addr: DmaAddr; mutable Len: int64; mutable Doorbell: int64; Status: int64; DmaFailures: int64 }
++
++/// The "driver": no Raw, no integers added to bases, no TSC.
++let private invertOnce (buf: DmaBuf) (len: int) (onIrq: int<vector> -> (unit -> unit) -> unit) : int<waitres> * int =
++    let ent = pciFindId 0x1AF4 0x10FF 0
++    let b = pciEntBdf ent
++    let regsBase = barMap (pciBarOf b 0)
++    let mutable regs = regStruct<InvertRegs> regsBase
++    pciEnable b true false true
++    let v = vectorAlloc ()
++    let irqs = ref 0
++    onIrq v (fun () -> irqs.Value <- irqs.Value + 1; lapicEoi ())
++    if msixOn b then
++        msixSetVector b 0 v 0
++    regs.Addr <- dmaBufAt buf 0L<bytes>
++    regs.Len <- int64 len
++    dmaWmb ()
++    regs.Doorbell <- 1L
++    let r = regWait32 regsBase 24<regoff> 1 1 (deadlineInUs 100L<us>)
++    r, irqs.Value
++
++let run () =
++    group "a layer-only driver on the host machine (PCI, MSI-X, DMA, deadlines)" (fun () ->
++        let dev = PciTests.InvertDevice()
++        HostPci.attach 0 5 0 2 dev |> ignore
++        pciRescan ()
++        timeSetTscPerUs 1000L
++        let buf = dmaPages 1<pages>
++        let k = dmaBufK buf
++        let t0 = nowUs ()
++        let res, irqs =
++            // the stubs fake (step 4) will install handlers; here the test does it
++            kWr32 k 0<bytes> 0x00FF00FF
++            invertOnce buf 4 (fun v h -> HostIrq.setHandler (int v) h)
++        check "status matched before the deadline" (waitMatched res) ""
++        eq "buffer inverted by device DMA" 0xFF00FF00 (kRd32 k 0<bytes>)
++        eq "one MSI-X interrupt, EOI'd" (1, 1) (irqs, HostIrq.eoiCount ())
++        check "virtual time advanced by the device latency (5 us)" (nowUs () - t0 >= 5L<us>) ""
++        eq "the device is found by class too" (pciFindId 0x1AF4 0x10FF 0) (pciFindClass 0x01 0x80 -1 0)
++        eq "no second device" -1 (pciFindId 0x1AF4 0x10FF 1)
++        eq "ring slot 3 of 16-byte entries" (dmaBufAt buf 48L<bytes>) (ringSlotDma buf 16<bytes> 3)
++        ringPublish32 buf 16<bytes> 2 12<bytes> 0x8001
++        eq "ringPublish32 writes the ownership word" 0x8001 (kRd32 (ringSlotK buf 16<bytes> 2) 12<bytes>)
++        dmaWrAddrAt buf 10 (dmaBufAt buf 64L<bytes>)
++        eq "dmaWrAddrAt: 64-bit device address at index 10" (int64 (dmaBufAt buf 64L<bytes>)) (kRd64 k 80<bytes>)
++        faults "an offset past the DmaBuf faults" (fun () -> dmaBufKAt buf 4096L<bytes>)
++        check "dmaPagesTry 0 pages: invalid" (not (dmaBufValid (dmaPagesTry 0<pages>))) ""
++        eq "DmaBuf size" 4096L<bytes> (dmaBufBytes buf))
++
++    group "deadlines: a device that never answers times out in virtual time" (fun () ->
++        HostPci.attach 0 6 0 0 (PciTests.InvertDevice()) |> ignore
++        pciRescan ()
++        timeSetTscPerUs 1000L
++        let b = pciEntBdf (pciFindId 0x1AF4 0x10FF 0)
++        let regs = barMap (pciBarOf b 0)
++        let t0 = nowUs ()
++        check "no doorbell: times out" (waitTimedOut (regWait32 regs 24<regoff> 1 1 (deadlineInMs 500L<ms>))) ""
++        check "after 500 ms of virtual time" (nowUs () - t0 >= 500_000L<us>) ""
++        spinUs 30L<us>
++        check "spinUs advances the clock" (nowUs () - t0 >= 500_030L<us>) "")
+--- a/tools/hostbuild/tests/IgcModelTests.fs
++++ b/tools/hostbuild/tests/IgcModelTests.fs
+@@ -0,0 +1,44 @@
++/// fakenic's I226 model on the host bus, driven through the layer (hw/dev/time): the harness a ported
++/// os/igc.fs will run in.
++module IgcModelTests
++open HostLayer
++open Check
++
++let run () =
++    group "fakenic I226 on the host bus: config, BAR, reset, MAC, MSI-X" (fun () ->
++        let opts = { FakeNic.NicOptions.defaults with Mac = Some [| 0x02uy; 0x11uy; 0x22uy; 0x33uy; 0x44uy; 0x55uy |]; AutoReadNs = 10_000L }
++        let model, _ = HostDevices.Igc.attach 0 8 0 opts
++        pciRescan ()
++        let i = pciFindId 0x8086 0x125C 0
++        check "found by vendor/device" (i >= 0) ""
++        let b = pciEntBdf i
++        eq "found by class (Ethernet)" i (pciFindClass 0x02 0x00 -1 0)
++        let bar = pciBarOf b 0
++        check "BAR0: 64-bit memory, 1 MiB" (barIsMem bar && barIs64 bar && barBytes bar = 0x100000L<bytes>) ""
++        check "MSI cap (host-built at 0x50)" (pciCapFind b 0x05 = 0x50<regoff>) ""
++        check "MSI-X cap (host-built at 0x70)" (pciCapFind b 0x11 = 0x70<regoff>) ""
++        check "the model's PM cap is chained after them" (pciCapFind b 0x01 = 0x40<regoff>) ""
++        check "and its PCIe cap" (pciCapFind b 0x10 = 0xA0<regoff>) ""
++        eq "5 MSI-X vectors" 5 (msixCount b)
++        pciEnable b true false true
++        let regs = barMap bar
++        // device reset, then wait for the NVM auto-read (EECD.AUTO_RD) like the driver does
++        regWr32 regs 0x00000<regoff> (regRd32 regs 0x00000<regoff> ||| 0x04000000)
++        let r = regWait32 regs 0x00010<regoff> 0x200 0x200 (deadlineInMs 10L<ms>)
++        check "EECD.AUTO_RD after reset (virtual time)" (waitMatched r) ""
++        eq "RAL0 = MAC low (from NVM)" 0x33221102 (regRd32 regs 0x05400<regoff>)
++        eq "RAH0 = MAC high + AV" 0x80005544 (regRd32 regs 0x05404<regoff>)
++        // MSI-X: 'other' cause (ICS.LSC) -> IVAR_MISC entry 4 -> vector
++        let hits = ResizeArray<int>()
++        let v = vectorAlloc ()
++        HostIrq.setHandler (int v) (fun () -> hits.Add 1; lapicEoi ())
++        check "msixOn" (msixOn b) ""
++        msixSetVector b 4 v 0
++        regWr32 regs 0x01514<regoff> 0x80000010        // GPIE: MSI-X mode, PBA support
++        regWr32 regs 0x01740<regoff> (((4 ||| 0x80) <<< 8))   // IVAR_MISC: other -> entry 4, valid
++        regWr32 regs 0x01524<regoff> (1 <<< 4)          // EIMS: entry 4
++        regWr32 regs 0x01508<regoff> 0x4                // IMS: LSC
++        regWr32 regs 0x01504<regoff> 0x4                // ICS: raise LSC
++        VirtualClock.advance 100_000L
++        eq "one MSI-X interrupt on the programmed vector" 1 hits.Count
++        check "the model saw no programming real hardware would reject" model.Device.Passed (sprintf "lint %d" model.Device.LintCount))
+--- a/tools/hostbuild/tests/MachineTests.fs
++++ b/tools/hostbuild/tests/MachineTests.fs
+@@ -0,0 +1,108 @@
++/// The simulated machine (HostMem, VirtualClock) and the address layer on it (addr.fs).
++module MachineTests
++open HostLayer
++open Check
++
++let private newPage () = kvaOfPaddr (HostMem.allocPhys 4096L * 1L<paddr>)
++
++type private Recorder() =
++    let log = ResizeArray<string>()
++    member _.Log = log
++    interface IIoWindow with
++        member _.Read(off, width) = log.Add(sprintf "r%d@%X" width off); 0xAABBCCDDL
++        member _.Write(off, width, v) = log.Add(sprintf "w%d@%X=%X" width off v)
++
++let run () =
++    group "address spaces: kernel, physical and device addresses differ" (fun () ->
++        let p = HostMem.allocPhys 8192L * 1L<paddr>
++        let k = kvaOfPaddr p
++        kWr32 k 0<bytes> 0x12345678
++        eq "kva round trip" p (paddrOfKva k)
++        check "kva <> phys <> dma" (int64 k <> int64 p && int64 (dmaOfKva k) <> int64 k && int64 (dmaOfKva k) <> int64 p) ""
++        let buf = Array.zeroCreate<byte> 4
++        HostMem.dmaRead (int64 (dmaOfKva k)) buf 0 4
++        eq "device reads what the CPU wrote, through the bus address" [| 0x78uy; 0x56uy; 0x34uy; 0x12uy |] buf
++        faults "CPU load through a bus address faults" (fun () -> kRd32 (int64 (dmaOfKva k) * 1L<kva>) 0<bytes>)
++        faults "CPU load through a physical address faults" (fun () -> kRd32 (int64 p * 1L<kva>) 0<bytes>)
++        faults "device DMA to a kernel address faults" (fun () -> HostMem.dmaRead (int64 k) buf 0 4)
++        faults "running past an allocation hits the guard page" (fun () -> kRd8 k 8192<bytes>)
++        faults "null page is unmapped" (fun () -> kRd64 kptrNull 0<bytes>)
++        HostMem.freePhys (int64 p) 8192L
++        faults "freed memory is unmapped" (fun () -> kRd32 k 0<bytes>))
++
++    group "word widths and sign conventions" (fun () ->
++        let k = newPage ()
++        kWr32 k 0<bytes> -1
++        eq "rd32 of 0xFFFFFFFF is -1 (sx32 form)" -1 (kRd32 k 0<bytes>)
++        eq "rd8 is zero-extended" 255 (kRd8 k 0<bytes>)
++        eq "rd16 is zero-extended" 0xFFFF (kRd16 k 2<bytes>)
++        kWr64 k 8<bytes> 0x0123456789ABCDEFL
++        eq "rd64" 0x0123456789ABCDEFL (kRd64 k 8<bytes>)
++        eq "little endian" 0xEF (kRd8 k 8<bytes>)
++        kWrPtr k 16<bytes> k
++        eq "pointer slot" k (kRdPtr k 16<bytes>)
++        let d = dmaOfKva k
++        kWrDma k 24<bytes> d
++        eq "DMA slot" d (kRdDma k 24<bytes>)
++        eq "dmaLo32/Hi32" (int64 d) ((int64 (dmaHi32 d) <<< 32) ||| (int64 (dmaLo32 d) &&& 0xFFFFFFFFL)))
++
++    group "atomics and spinlocks" (fun () ->
++        let k = newPage ()
++        eq "xchg returns old" 0L (kXchg64 k 5L)
++        check "cas succeeds on match" (kCas64 k 5L 7L) ""
++        check "cas fails on mismatch" (not (kCas64 k 5L 9L)) ""
++        eq "cas result" 7L (kRd64 k 0<bytes>)
++        let l : SpinLock = kAdd k 64<bytes>
++        spinLockK l
++        eq "locked word" 1L (kRd64 l 0<bytes>)
++        spinUnlockK l
++        eq "unlocked word" 0L (kRd64 l 0<bytes>)
++        let f = spinLockIrq l
++        spinUnlockIrq l f
++        eq "lock released" 0L (kRd64 l 0<bytes>))
++
++    group "MMIO windows: mapped through the physical BAR, dispatched to the model" (fun () ->
++        let r = Recorder()
++        let phys = HostMem.addWindow 0x1000L r
++        let va = HostMem.mmioMap (phys + 0x100L) 0x10L
++        HostMem.write va 4 0x55L
++        let v = HostMem.read (va + 4L) 4
++        eq "accesses reach the model at window offsets" [ "w4@100=55"; "r4@104" ] (List.ofSeq r.Log)
++        eq "4-byte MMIO reads are sign-extended" (int64 (int32 0xAABBCCDDu)) v
++        faults "mmioMap outside every window faults" (fun () -> HostMem.mmioMap 0x1000L 4L))
++
++    group "virtual clock" (fun () ->
++        let order = ResizeArray<string>()
++        VirtualClock.schedule 300L (fun () -> order.Add "c") |> ignore
++        VirtualClock.schedule 100L (fun () -> order.Add "a") |> ignore
++        let cancelled = VirtualClock.schedule 150L (fun () -> order.Add "x")
++        VirtualClock.schedule 200L (fun () -> order.Add "b"; VirtualClock.schedule 250L (fun () -> order.Add "b2") |> ignore) |> ignore
++        cancelled.Dispose()
++        eq "next event" (Some 100L) (VirtualClock.nextEvent ())
++        VirtualClock.advanceTo 260L
++        eq "due events ran in time order, cancelled one did not" [ "a"; "b"; "b2" ] (List.ofSeq order)
++        eq "clock" 260L (VirtualClock.nowNs ())
++        VirtualClock.advance 100L
++        eq "later event" [ "a"; "b"; "b2"; "c" ] (List.ofSeq order))
++
++    group "units.fs" (fun () ->
++        eq "sx32" -1 (sx32 0xFFFFFFFFL)
++        eq "lsr32" 0x7FFFFFFF (lsr32 -1 1)
++        eq "u32ToI64" 0xFFFFFFFFL (u32ToI64 -1)
++        check "u32Lt" (u32Lt 1 -1) ""
++        check "seqLt across wrap" (seqLt (sx32 0xFFFFFFF0L) 5) ""
++        eq "seqDiff" 21 (seqDiff 5 (sx32 0xFFFFFFF0L))
++        let ip = ip4Of 192 168 1 20
++        eq "ip4Octet" [ 192; 168; 1; 20 ] [ for i in 0 .. 3 -> ip4Octet ip i ]
++        eq "bytesToPagesCeil" 2<pages> (bytesToPagesCeil 4097L<bytes>)
++        eq "pagesToBytes" 8192L<bytes> (pagesToBytes 2<pages>)
++        eq "hzPeriodUs" 10000L<us> (hzPeriodUs 100<hz>)
++        eq "gva halves" (0x1_2345_6789L) ((int64 (gvaHi32 (gvaOf 0x1_2345_6789L)) <<< 32) ||| u32ToI64 (gvaLo32 (gvaOf 0x1_2345_6789L))))
++
++let runBoot () =
++    group "time read before calibration panics (COM1 text, then halt)" (fun () ->
++        HostBoot.resetUncalibrated ()
++        faults "nowUs before timeSetTscPerUs halts the machine" (fun () -> nowUs ())
++        check "the panic reached COM1" ((HostSerial.output ()).Contains "PANIC [TIME]") (HostSerial.output ())
++        HostBoot.boot ()
++        eq "after boot, time starts at 0" 0L<us> (nowUs ()))
+--- a/tools/hostbuild/tests/MemTests.fs
++++ b/tools/hostbuild/tests/MemTests.fs
+@@ -0,0 +1,65 @@
++/// mem.fs: the layer's hot loops, checked against .NET on the simulated machine.
++module MemTests
++open System.Text
++open HostLayer
++open Check
++
++let private block (n: int) = kvaOfPaddr (HostMem.allocPhys (int64 n) * 1L<paddr>)
++let private put (k: KPtr) (bytes: byte[]) = bytes |> Array.iteri (fun i b -> kWr8 k (i * 1<bytes>) (int b))
++let private get (k: KPtr) (n: int) = Array.init n (fun i -> byte (kRd8 k (i * 1<bytes>)))
++
++let run () =
++    group "copy, zero, fill, rows, compare" (fun () ->
++        let k = block 4096
++        put k [| 1uy .. 16uy |]
++        kCopy (kAdd k 4<bytes>) k 8L<bytes>
++        eq "kCopy forward overlap (dst > src)" [| 1uy; 2uy; 3uy; 4uy; 1uy; 2uy; 3uy; 4uy; 5uy; 6uy; 7uy; 8uy; 13uy; 14uy; 15uy; 16uy |] (get k 16)
++        put k [| 1uy .. 16uy |]
++        kCopy k (kAdd k 4<bytes>) 8L<bytes>
++        eq "kCopy backward overlap (dst < src)" [| 5uy; 6uy; 7uy; 8uy; 9uy; 10uy; 11uy; 12uy; 9uy; 10uy; 11uy; 12uy; 13uy; 14uy; 15uy; 16uy |] (get k 16)
++        kZero (kAdd k 2<bytes>) 4L<bytes>
++        eq "kZero" [| 5uy; 6uy; 0uy; 0uy; 0uy; 0uy; 11uy |] (get k 7)
++        kFill32 (kAdd k 32<bytes>) 3 0x01020304
++        eq "kFill32" [| 4uy; 3uy; 2uy; 1uy; 4uy; 3uy; 2uy; 1uy; 4uy; 3uy; 2uy; 1uy; 0uy |] (get (kAdd k 32<bytes>) 13)
++        check "kEq equal" (kEq (kAdd k 32<bytes>) (kAdd k 36<bytes>) 8L<bytes>) ""
++        check "kEq differs" (not (kEq k (kAdd k 32<bytes>) 4L<bytes>)) ""
++        // 3 rows of 8 bytes from a 16-byte stride into a 32-byte stride
++        let src = block 4096
++        let dst = block 4096
++        put src [| for i in 0 .. 47 -> byte i |]
++        kCopyRows dst 32<bytes> src 16<bytes> 8<bytes> 3
++        eq "kCopyRows row 0" [| 0uy .. 7uy |] (get dst 8)
++        eq "kCopyRows row 2" [| 32uy .. 39uy |] (get (kAdd dst 64<bytes>) 8)
++        eq "kCopyRows leaves the gap" 0 (kRd8 dst 8<bytes>)
++        kWr64 src 0<bytes> 3L
++        kWr64 src 8<bytes> -1L
++        eq "kSum64" 2L (kSum64 src 16L<bytes>))
++
++    group "byte order" (fun () ->
++        let k = block 4096
++        setBe16 k 0<bytes> 0x1234
++        setBe32 k 2<bytes> 0x89ABCDEF
++        setBe64 k 6<bytes> 0x0102030405060708L
++        eq "BE bytes" [| 0x12uy; 0x34uy; 0x89uy; 0xABuy; 0xCDuy; 0xEFuy; 1uy; 2uy; 3uy; 4uy; 5uy; 6uy; 7uy; 8uy |] (get k 14)
++        eq "be16" 0x1234 (be16 k 0<bytes>)
++        eq "be32 (sx32 form)" (int 0x89ABCDEFu) (be32 k 2<bytes>)
++        eq "be64" 0x0102030405060708L (be64 k 6<bytes>))
++
++    group "checksums" (fun () ->
++        let k = block 4096
++        put k (Encoding.ASCII.GetBytes "123456789")
++        eq "crc32 check value" (int 0xCBF43926u) (crc32 k 9L<bytes>)
++        eq "crc32c check value" (int 0xE3069283u) (crc32c k 9L<bytes>)
++        let inc = crc32Finish (crc32Update (crc32Update crc32Init k 4L<bytes>) (kAdd k 4<bytes>) 5L<bytes>)
++        eq "crc32 incremental = whole" (crc32 k 9L<bytes>) inc
++        // RFC 1071 example: 00 01 f2 03 f4 f5 f6 f7 -> one's-complement sum 0xddf2
++        put k [| 0x00uy; 0x01uy; 0xf2uy; 0x03uy; 0xf4uy; 0xf5uy; 0xf6uy; 0xf7uy |]
++        eq "inetSum (RFC 1071)" 0xddf2 (inetSum k 8<bytes> 0)
++        eq "inetSum odd length pads with zero" (inetSum k 8<bytes> 0) (inetSum k 7<bytes> 0xf7))
++
++    group "static blocks" (fun () ->
++        let a = kStaticBlock "test.a" 64<bytes>
++        let b = kStaticBlock "test.b" 64<bytes>
++        check "distinct names, distinct blocks" (a <> b) ""
++        eq "same name, same block" a (kStaticBlock "test.a" 64<bytes>)
++        eq "zeroed" 0L (kRd64 a 56<bytes>))
+--- a/tools/hostbuild/tests/OverlaySample.fs
++++ b/tools/hostbuild/tests/OverlaySample.fs
+@@ -0,0 +1,42 @@
++/// Overlay records as driver files declare them; the host build compiles the generated version
++/// (tools/hostbuild/gen) and OverlayTests checks it against rbt's RawOverlay layout rules.
++module OverlaySample
++
++// virtio 1.x common configuration (offsets from the spec)
++[<Struct; RawOverlay>]
++type VirtioCommonCfg = {
++    mutable deviceFeatureSelect: int    // 0
++    mutable deviceFeature: int          // 4
++    mutable driverFeatureSelect: int    // 8
++    mutable driverFeature: int          // 12
++    mutable msixConfig: int16           // 16
++    mutable numQueues: int16            // 18
++    mutable deviceStatus: byte          // 20
++    mutable configGeneration: byte      // 21
++    mutable queueSelect: int16          // 22
++    mutable queueSize: int16            // 24
++    mutable queueMsixVector: int16      // 26
++    mutable queueEnable: int16          // 28
++    mutable queueNotifyOff: int16       // 30
++    mutable queueDescLo: int            // 32
++    mutable queueDescHi: int            // 36
++    mutable queueDriverLo: int          // 40
++    mutable queueDriverHi: int          // 44
++    mutable queueDeviceLo: int          // 48
++    mutable queueDeviceHi: int          // 52
++}
++
++/// Measured fields, bitfields (shared and split containers), a byte after a container, a read-only field.
++[<Struct; RawOverlay>]
++type Desc =
++    { mutable Addr: DmaAddr          // 0, 8
++      mutable Len: int<bytes>        // 8, 4
++      [<Bits 4>] mutable Kind: int   // 12 bits 0-3
++      [<Bits 1>] mutable Valid: bool // 12 bit 4
++      [<Bits 28>] mutable Rest: int  // 16 bits 0-27 (does not fit the open container)
++      mutable Tail: byte             // 20
++      Owner: KPtr }                  // 24, 8 (get only); size 32
++
++module Inner =
++    [<Struct; RawOverlay>]
++    type Small = { mutable A: int16; mutable B: byte }   // A 0, B 2; size 3
+--- a/tools/hostbuild/tests/OverlayTests.fs
++++ b/tools/hostbuild/tests/OverlayTests.fs
+@@ -0,0 +1,52 @@
++/// Generated overlay classes: rbt RawOverlay layout, field widths, bitfield read-modify-write, units.
++module OverlayTests
++open HostLayer
++open Check
++open OverlaySample
++
++let private page () = kvaOfPaddr (HostMem.allocPhys 4096L * 1L<paddr>)
++
++let run () =
++    group "overlay layout = rbt RawOverlay (sizes, offsets)" (fun () ->
++        eq "VirtioCommonCfg size" 56<bytes> overlaySize<VirtioCommonCfg>
++        eq "Desc size" 32<bytes> overlaySize<Desc>
++        eq "nested-module overlay size" 3<bytes> overlaySize<Inner.Small>
++        let k = page ()
++        let mutable cfg = overlay<VirtioCommonCfg> k
++        cfg.queueDeviceHi <- 7
++        cfg.deviceStatus <- 15uy
++        cfg.numQueues <- 3s
++        eq "queueDeviceHi at 52" 7 (kRd32 k 52<bytes>)
++        eq "deviceStatus at 20 (1 byte)" 15 (kRd8 k 20<bytes>)
++        eq "configGeneration untouched" 0 (kRd8 k 21<bytes>)
++        eq "numQueues at 18 (2 bytes)" 3 (kRd16 k 18<bytes>)
++        kWr16 k 24<bytes> 0x100
++        eq "queueSize reads memory" 256s cfg.queueSize)
++
++    group "bitfields, units, read-only fields, arrays of overlays" (fun () ->
++        let k = page ()
++        let mutable d = overlay<Desc> k
++        d.Kind <- 0xF
++        d.Valid <- true
++        d.Rest <- 0x0ABCDEF
++        d.Tail <- 0xEEuy
++        eq "Kind+Valid share the container at 12" 0x1F (kRd32 k 12<bytes>)
++        eq "Rest starts a new container at 16" 0x0ABCDEF (kRd32 k 16<bytes>)
++        eq "Tail after the container" 0xEE (kRd8 k 20<bytes>)
++        d.Kind <- 2
++        eq "writing Kind keeps Valid" 0x12 (kRd32 k 12<bytes>)
++        d.Kind <- 0x12
++        eq "a too-wide value is masked to the field" 0x12 (kRd32 k 12<bytes>)
++        check "Valid reads as bool" d.Valid ""
++        d.Addr <- dmaOfKva k
++        d.Len <- 512<bytes>
++        eq "measured DMA field" (dmaOfKva k) d.Addr
++        eq "measured length" 512<bytes> d.Len
++        kWrPtr k 24<bytes> k
++        eq "read-only KPtr field" k d.Owner
++        let other = overlay<Desc> k
++        eq "two views of one address see the same memory" 512<bytes> other.Len
++        let mutable second = overlayAt<Desc> k 1
++        second.Len <- 9<bytes>
++        eq "overlayAt index 1 is 32 bytes on" 9 (kRd32 k 40<bytes>)
++        faults "an overlay on unmapped memory faults on access" (fun () -> (overlay<Desc> kptrNull).Len))
+--- a/tools/hostbuild/tests/PciTests.fs
++++ b/tools/hostbuild/tests/PciTests.fs
+@@ -0,0 +1,134 @@
++/// The PCI bus, MSI/MSI-X, DMA and the virtual clock, with a small IPciDeviceModel: a DMA engine
++/// that, 5 us after a doorbell, reads a buffer from bus memory, inverts it, writes it back and raises entry 0.
++module PciTests
++open System
++open HostLayer
++open FakeGpu
++open Check
++
++type InvertDevice() =
++    let regs = Array.zeroCreate<int64> 8         // 0x00 addr, 0x08 len, 0x10 doorbell, 0x18 status, 0x20 dma failures
++    let mutable dma = Unchecked.defaultof<IDmaMemory>
++    let mutable irq = Unchecked.defaultof<IIrqSink>
++    member val Writes = ResizeArray<int * int * uint32>()
++    interface IPciDeviceModel with
++        member _.VendorId = 0x1AF4us
++        member _.DeviceId = 0x10FFus
++        member _.ClassCode = 0x018000u
++        member _.Bars = [ { Index = 0; Size = 4096UL; Is64 = true; Prefetchable = false } ]
++        member _.ConfigRead(off, _) = if off = 0x40 then Some 0xC0FFEEu else None
++        member this.ConfigWrite(off, len, v) = this.Writes.Add((off, len, v))
++        member _.BarRead(_, off, buf, o, len) =
++            let b = BitConverter.GetBytes regs[int off / 8]
++            Array.blit b 0 buf o len
++        member _.BarWrite(_, off, buf, o, len) =
++            let b = Array.zeroCreate<byte> 8
++            Array.blit buf o b 0 len
++            let r = int off / 8
++            regs[r] <- BitConverter.ToInt64(b, 0)
++            if r = 2 then
++                VirtualClock.schedule (VirtualClock.nowNs () + 5000L) (fun () ->
++                    let n = int regs[1]
++                    let data = Array.zeroCreate<byte> n
++                    if dma.Read(uint64 regs[0], data, 0, n) then
++                        dma.Write(uint64 regs[0], Array.map (fun x -> ~~~x) data, 0, n) |> ignore
++                        regs[3] <- 1L
++                    else regs[4] <- regs[4] + 1L
++                    irq.Raise 0) |> ignore
++        member _.Attach(d, i) = dma <- d; irq <- i
++        member _.DmaMapChanged(_, _, _) = ()
++        member _.Start() = ()
++        member _.Stop() = ()
++        member _.Passed = true
++
++let private cfgAddr dev off = 0x80000000 ||| (dev <<< 11) ||| (off &&& 0xFC)
++let private cfgRd dev off = HostMem.portOut 0xCF8 4 (cfgAddr dev off); HostMem.portIn 0xCFC 4
++let private cfgWr dev off v = HostMem.portOut 0xCF8 4 (cfgAddr dev off); HostMem.portOut 0xCFC 4 v
++let private ecam dev off = HostMem.mmioMap HostPci.EcamPhys 0x100000L + int64 ((dev <<< 15) + off)
++
++/// Spin like a driver poll loop: each step is a pause (100 ns of virtual time).
++let private pollUntil (f: unit -> bool) =
++    let mutable n = 0
++    while not (f ()) && n < 1_000_000 do
++        VirtualClock.advance VirtualClock.PauseNs
++        n <- n + 1
++    f ()
++
++let run () =
++    group "PCI config space: 0xCF8/0xCFC, ECAM, BAR sizing, capabilities" (fun () ->
++        let model = InvertDevice()
++        let f = HostPci.attach 0 3 0 4 model
++        eq "empty slot reads all ones" -1 (cfgRd 2 0)
++        eq "vendor/device through the ports" 0x10FF1AF4 (cfgRd 3 0)
++        eq "same through ECAM" 0x10FF1AF4L (HostMem.read (ecam 3 0) 4 &&& 0xFFFFFFFFL)
++        eq "class code" 0x018000 ((cfgRd 3 8) >>> 8)
++        let bar0 = cfgRd 3 0x10
++        eq "BAR0 is 64-bit memory" 0x4 (bar0 &&& 0xF)
++        eq "BAR0 low = placed physical address" (f.BarPhys 0 &&& 0xFFFFFFF0L) (int64 bar0 &&& 0xFFFFFFF0L)
++        cfgWr 3 0x10 -1
++        eq "sizing BAR0 reads the size mask" (0xFFFFF000 ||| 0x4) (cfgRd 3 0x10)
++        cfgWr 3 0x10 bar0
++        eq "restoring BAR0 reads it back" bar0 (cfgRd 3 0x10)
++        faults "moving a BAR is refused (not modelled)" (fun () -> cfgWr 3 0x10 0x1000)
++        eq "capability pointer -> MSI" 0x80 (cfgRd 3 0x34 &&& 0xFF)
++        eq "MSI -> MSI-X" 0x9805 (cfgRd 3 0x80 &&& 0xFFFF)
++        eq "MSI-X: 4 entries" 3 ((cfgRd 3 0x98 >>> 16) &&& 0x7FF)
++        eq "MSI-X table in the first free BAR (BAR2)" 2 (cfgRd 3 0x9C)
++        eq "model-owned config space" 0xC0FFEE (cfgRd 3 0x40)
++        cfgWr 3 0x44 0x1234
++        check "config writes reach the model" (model.Writes.Contains((0x44, 4, 0x1234u))) "")
++
++    group "DMA, MSI-X and virtual time" (fun () ->
++        let model = InvertDevice()
++        let f = HostPci.attach 0 4 0 2 model
++        let regs = HostMem.mmioMap (f.BarPhys 0) 4096L
++        let table = HostMem.mmioMap (f.BarPhys f.MsixBar) 4096L
++        let buf = HostMem.allocPhys 4096L
++        let kva = HostMem.physToKva buf
++        HostMem.write kva 4 0x0F0F0F0FL
++        let hits = ResizeArray<int64>()
++        HostIrq.setHandler 0x41 (fun () -> hits.Add(VirtualClock.nowNs ()))
++        // MSI-X: entry 0 -> vector 0x41, unmasked; enable
++        HostMem.write table 4 0xFEE00000L
++        HostMem.write (table + 8L) 4 0x41L
++        HostMem.write (table + 12L) 4 0L
++        cfgWr 4 0x98 0x80000000
++        // a kernel address is not a bus address: the device's DMA fails
++        cfgWr 4 0x04 0x6
++        HostMem.write regs 8 kva
++        HostMem.write (regs + 8L) 8 4L
++        HostMem.write (regs + 16L) 8 1L
++        check "doorbell completes (interrupt)" (pollUntil (fun () -> hits.Count = 1)) ""
++        eq "DMA to a kernel address fails" 1L (HostMem.read (regs + 32L) 8)
++        eq "memory untouched" 0x0F0F0F0FL (HostMem.read kva 4 &&& 0xFFFFFFFFL)
++        // bus master off: refused
++        cfgWr 4 0x04 0x2
++        HostMem.write regs 8 (HostMem.physToDma buf)
++        HostMem.write (regs + 16L) 8 1L
++        check "second doorbell completes" (pollUntil (fun () -> hits.Count = 2)) ""
++        eq "DMA without bus mastering fails" 2L (HostMem.read (regs + 32L) 8)
++        cfgWr 4 0x04 0x6
++        let t0 = VirtualClock.nowNs ()
++        HostMem.write (regs + 16L) 8 1L
++        check "third doorbell completes" (pollUntil (fun () -> hits.Count = 3)) ""
++        eq "DMA through the bus address inverts the buffer" 0xF0F0F0F0L (HostMem.read kva 4 &&& 0xFFFFFFFFL)
++        eq "status set" 1L (HostMem.read (regs + 24L) 8)
++        eq "the device took exactly 5 us of virtual time" 5000L (hits[2] - t0)
++        // masked entry: held pending (PBA bit), delivered on unmask
++        HostMem.write (table + 12L) 4 1L
++        HostMem.write (regs + 16L) 8 1L
++        VirtualClock.advance 10_000L
++        eq "masked: not delivered" 3 hits.Count
++        eq "masked: PBA bit 0" 1L (HostMem.read (table + 0x800L) 4)
++        HostMem.write (table + 12L) 4 0L
++        eq "unmask delivers" 4 hits.Count
++        eq "PBA clear" 0L (HostMem.read (table + 0x800L) 4)
++        eq "vectors seen" [0x41; 0x41; 0x41; 0x41] (HostIrq.deliveredVectors ())
++        // interrupts disabled (cli): held until sti
++        HostIrq.setEnabled false
++        HostMem.write (regs + 16L) 8 1L
++        VirtualClock.advance 10_000L
++        eq "cli: held" 4 hits.Count
++        HostIrq.setEnabled true
++        eq "sti: taken" 5 hits.Count
++        faults "MSI to a non-LAPIC address faults" (fun () -> HostIrq.msiWrite 0x1000L 0x41))
+--- a/tools/hostbuild/tests/Program.fs
++++ b/tools/hostbuild/tests/Program.fs
+@@ -0,0 +1,15 @@
++module Program
++[<EntryPoint>]
++let main _ =
++    printfn "host build: layer tests"
++    MachineTests.run ()
++    MachineTests.runBoot ()
++    MemTests.run ()
++    OverlayTests.run ()
++    PciTests.run ()
++    DriverTests.run ()
++    RtTests.run ()
++    IgcModelTests.run ()
++    printfn "host build: %d checks passed, %d failed" Check.passes Check.failures
++    if Check.failures = 0 then printfn "host build: ALL PASSED"
++    Check.failures
+--- a/tools/hostbuild/tests/RtTests.fs
++++ b/tools/hostbuild/tests/RtTests.fs
+@@ -0,0 +1,76 @@
++/// rt.fs on the host: baton procs (deterministic interleaving), per-proc blocks, roots, cleaners, strings,
++/// console and IRQ waits.
++module RtTests
++open HostLayer
++open Check
++
++type Owner(n: int) =
++    member _.N = n
++
++/// Registers a cleaner on an owner that is unreachable once this returns (not inlined, so nothing keeps it).
++[<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
++let private addDeadOwner (kind: CleanerKind) (token: int64) = cleanerAdd (Owner 1) kind token |> ignore
++
++let run () =
++    group "procs: spawn, yield, exit, selfPid (deterministic round-robin)" (fun () ->
++        let trace = ResizeArray<string>()
++        let worker (tag: string) () =
++            for i in 1 .. 3 do
++                trace.Add(sprintf "%s%d:%d" tag i (int (selfPid ())))
++                yieldProc ()
++        let a = spawnProc "a" -1 (heapSize 65536L<bytes>) 16384L<bytes> (worker "a")
++        let b = spawnWith "b" -1 (heapSize 65536L<bytes>) 16384L<bytes> "b" (fun tag -> worker tag ())
++        let c = spawnProc "c" -1 (heapSize 65536L<bytes>) 16384L<bytes> (fun () -> trace.Add "c-exit"; exitProc (); trace.Add "never")
++        eq "pids" [ 1; 2; 3 ] [ int a; int b; int c ]
++        check "nothing runs before the scheduler" (trace.Count = 0) ""
++        HostBoot.runProcs ()
++        eq "interleaving" [ "a1:1"; "b1:2"; "c-exit"; "a2:1"; "b2:2"; "a3:1"; "b3:2" ] (List.ofSeq trace)
++        check "procBlocks differ per pid" (procBlockOf a <> procBlockOf b) ""
++        eq "the idle side is pid 0" 0<pid> (selfPid ())
++        let bad = spawnProc "bad" -1 (heapSize 65536L<bytes>) 16384L<bytes> (fun () -> failwith "boom")
++        ignore bad
++        faults "a proc exception fails the run" (fun () -> HostBoot.runProcs ())
++        let spin = spawnProc "spin" -1 (heapSize 65536L<bytes>) 16384L<bytes> (fun () -> while true do yieldProc ())
++        ignore spin
++        faults "a proc that never stops yielding is caught" (fun () -> HostBoot.runProcs ()))
++
++    group "roots, cleaners, strings, console" (fun () ->
++        let r = rootAlloc<int list> ()
++        rootSet r [ 1; 2 ]
++        eq "rootGet" [ 1; 2 ] (rootGet r)
++        rootFree r
++        faults "rootGet after rootFree" (fun () -> rootGet r)
++        let released = ResizeArray<int64>()
++        let kind = cleanerKind (fun t -> released.Add t)
++        addDeadOwner kind 42L
++        eq "one live cleaner" 1 (gcCleanersLive ())
++        gcCollect ()
++        eq "gcCollect ran the fired cookie" [ 42L ] (List.ofSeq released)
++        eq "cleaner counts" (0, 1) (gcCleanersLive (), gcCleanersFired ())
++        let k = kStaticBlock "rt.test" 64<bytes>
++        eq "strCopyBytes (UTF-8)" 4<bytes> (strCopyBytes "hé!" k 64<bytes>)
++        eq "strFromBytes" "hé!" (strFromBytes k 4<bytes>)
++        eq "strByteLen" 4<bytes> (strByteLen "hé!")
++        eq "bytesCopyOut" [| 104uy; 0xC3uy |] (bytesCopyOut k 2<bytes>)
++        putS "hello "; putd 42; nl ()
++        check "console on COM1" ((HostSerial.output ()).EndsWith "hello 42\n") (HostSerial.output ())
++        eq "boot memory map: one RAM region" (1, 7) (bootMemDescCount (), bootMemDescType 0))
++
++    group "IRQ waits: a device interrupt counts, the INTx mask write runs in the ISR" (fun () ->
++        let dev = PciTests.InvertDevice()
++        HostPci.attach 0 7 0 1 dev |> ignore
++        pciRescan ()
++        let b = pciEntBdf (pciFindId 0x1AF4 0x10FF 0)
++        let regs = barMap (pciBarOf b 0)
++        let w = irqWaitAlloc ()
++        irqWaitMask w regs 0x28<regoff> 1
++        pciEnable b true false true
++        msixOn b |> ignore
++        msixSetVector b 0 (irqWaitVector w) 0
++        let buf = dmaPages 1<pages>
++        regWrDma regs 0<regoff> (dmaBufAt buf 0L<bytes>)
++        regWr64 regs 8<regoff> 4L
++        regWr64 regs 16<regoff> 1L
++        VirtualClock.advance 10_000L
++        eq "one interrupt counted" 1 (irqWaitCount w)
++        eq "mask register written by the ISR" 1 (regRd32 regs 0x28<regoff>))

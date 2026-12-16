@@ -1,0 +1,395 @@
+--- a/os/ap.fs
++++ b/os/ap.fs
+@@ -925,6 +925,7 @@
+         else cpuPause ()
+ 
+ let panicReport () =
++    putFlush ()             // this CPU's unfinished line first (track Z)
+     panicActive <- 1
+     putcHookActive <- 0     // no screen-console hook, no line lock: raw serial
+     logRingFlushMine ()
+--- a/os/base.fs
++++ b/os/base.fs
+@@ -235,7 +235,9 @@
+ // gives up after a bounded spin and prints anyway, so a CPU that leaves a
+ // line unfinished (e.g. its proc migrated mid-line) can't stall the others.
+ let mutable putcSmp = 0
+-let putcLineLock : int[] = Array.zeroCreate 2
++// [0] = lock flag, [1] = owner tag, [2] = line-atomic mode: the slot whose
++// unfinished line is on the wire (0 = the wire is at a line start).
++let putcLineLock : int[] = Array.zeroCreate 3
+ 
+ let putcLineAcquire () =
+     let lk = objAddr putcLineLock + 16
+@@ -253,22 +255,156 @@
+         ptrWrite64 (lk + 8) 0
+         ptrWrite64 lk 0
+ 
+-// Serial only (no screen hook), but line-atomic like putc: for the ring-3
+-// putc/drain syscalls, which run on the small SYSCALL kernel stack.
+-let putcSerial (c: int) =
++let putcSerialDirect (c: int) =
+     if putcSmp = 1 then putcLineAcquire ()
+     serialWait ()
+     portOut8 com1 c
+     logRingPut c
+     if putcSmp = 1 && c = 10 then putcLineRelease ()
+ 
+-let putc (c: int) =
++let putcDirect (c: int) =
+     if putcSmp = 1 then putcLineAcquire ()
+     serialWait ()
+     portOut8 com1 c
+     logRingPut c
+     if putcHookActive = 1 then putcRunHook c
+     if putcSmp = 1 && c = 10 then putcLineRelease ()
++
++// ---------------------------------------------------------------------------
++// Line-atomic console (track Z). After putcLineInit, putc/putcSerial do not
++// write the wire: each proc collects its line in its own out-of-heap slot
++// (one per PID for kernel-side output, one per PID for its ring-3 output,
++// one per CPU for PID-0 scheduler/idle/kernel context) and the whole line
++// goes out under the console lock on '\n', when the slot is full
++// (putcLineCap bytes) or on putFlush. The lock is held only while one line
++// is written, never across lines, so a proc that stops mid-line (yields,
++// migrates, sleeps) blocks nobody. A flushed partial line stays "open" on
++// the wire: if another slot writes before it is continued, a line break goes
++// out first, so fragments never glue onto other lines.
++// Unbuffered (immediate) output: before putcLineInit, after a panic
++// (panicActive) and putcNow (exception/ISR paths).
++// No heap: no closures, tuples or mutable locals here (PID 0 / AP idle
++// contexts run these with a frozen kernel heap).
++let putcLineCap = 248                 // line bytes per 256-byte slot (+8: length)
++let putcLinePids = 64                 // = proc.fs maxProcs
++let putcLinePages = (2 * 64 + 256) * 256 / 4096
++let mutable putcLineBufs = 0          // 0 = not up: direct output
++let mutable putcPerCpu = 0            // proc.fs perCpuTable: currentPid at +0, 64 B per LAPIC ID
++
++// The slot of the running context (ring3 = 1: its ring-3 output).
++let putcSlot (ring3: int) =
++    let cpu = ((ptrRead32 ((0xFEE <<< 20) + 0x20)) >>> 24) &&& 255
++    let pid = if putcPerCpu = 0 then 0 else ptrRead64 (putcPerCpu + cpu * 64)
++    if pid > 0 && pid < putcLinePids then putcLineBufs + (pid + ring3 * putcLinePids) * 256
++    else putcLineBufs + (2 * putcLinePids + cpu) * 256
++
++// logRingLock for one whole line (bounded like logRingCommit; recursion,
++// not a mutable counter: no heap in PID-0 contexts).
++let rec logRingTake (lk: int) (spins: int) =
++    if cpuXchg64 lk 1 <> 0 && spins < 50000000 then
++        cpuPause ()
++        logRingTake lk (spins + 1)
++
++let putcWire (c: int) (hook: int) =
++    serialWait ()
++    portOut8 com1 c
++    logRingPutRaw c
++    if hook = 1 && putcHookActive = 1 then putcRunHook c
++
++let rec putcWireFrom (p: int) (e: int) (hook: int) =
++    if p < e then
++        putcWire (ptrRead8 p) hook
++        putcWireFrom (p + 1) e hook
++
++// Under the console lock: break an open line of another slot, write this
++// slot's bytes, remember whether this slot's line is left open.
++let putcEmitLocked (lk: int) (s: int) (n: int) (hook: int) =
++    let rl = objAddr logRingLock + 16
++    if logRingSmp = 1 then logRingTake rl 0
++    let op = ptrRead64 (lk + 16)
++    if op <> 0 && op <> s then
++        putcWire 13 hook
++        putcWire 10 hook
++    putcWireFrom (s + 8) (s + 8 + n) hook
++    if ptrRead8 (s + 7 + n) = 10 then ptrWrite64 (lk + 16) 0
++    else ptrWrite64 (lk + 16) s
++    ptrWrite64 s 0
++    if logRingSmp = 1 then ptrWrite64 rl 0
++
++let putcEmit (s: int) (n: int) (hook: int) =
++    let lk = objAddr putcLineLock + 16
++    let me = putcCpuTag ()
++    if ptrRead64 (lk + 8) = me then putcEmitLocked lk s n hook   // re-entered on this CPU
++    else
++        while cpuXchg64 lk 1 <> 0 && panicActive = 0 do
++            cpuPause ()
++        ptrWrite64 (lk + 8) me
++        putcEmitLocked lk s n hook
++        ptrWrite64 (lk + 8) 0
++        ptrWrite64 lk 0
++
++let putcBuffered (c: int) (ring3: int) =
++    let s = putcSlot ring3
++    let n = ptrRead64 s
++    ptrWrite8 (s + 8 + n) c
++    if c = 10 || n + 1 >= putcLineCap then putcEmit s (n + 1) (1 - ring3)
++    else ptrWrite64 s (n + 1)
++
++let putcFlushSlot (s: int) (hook: int) =
++    let n = ptrRead64 s
++    if n > 0 then putcEmit s n hook
++
++// Push the running context's unfinished line (and its ring-3 one) out now:
++// explicit flush, processExit, panic.
++let putFlush () =
++    if putcLineBufs <> 0 && panicActive = 0 then
++        putcFlushSlot (putcSlot 0) 1
++        let s = putcSlot 1
++        if s <> putcSlot 0 then putcFlushSlot s 0
++
++// proc.fs, when a proc yields or blocks: push its ring-3 output only. For an
++// isolated proc's host that is the end of every ring-3 turn, so partial
++// ring-3 lines (heartbeat dots) stream at least once per turn/sleep. The
++// proc's own kernel-side line stays buffered across the switch, so a line
++// built around a yield still comes out whole.
++let putFlushRing3 () =
++    if putcLineBufs <> 0 && panicActive = 0 then
++        let s = putcSlot 1
++        if s <> putcSlot 0 then putcFlushSlot s 0
++
++// spawn: a reused PID starts with empty slots.
++let putcLineReset (pid: int) =
++    if putcLineBufs <> 0 && pid > 0 && pid < putcLinePids then
++        ptrWrite64 (putcLineBufs + pid * 256) 0
++        ptrWrite64 (putcLineBufs + (pid + putcLinePids) * 256) 0
++
++let rec putcZero (p: int) (e: int) =
++    if p < e then
++        ptrWrite64 p 0
++        putcZero (p + 8) e
++
++// kernel.fs, once the page allocator and the per-CPU table are up:
++// putcLineInit perCpuTable (pageAllocContiguous putcLinePages)
++let putcLineInit (perCpu: int) (bufs: int) =
++    if bufs <> 0 then
++        putcZero bufs (bufs + putcLinePages * 4096)
++        putcPerCpu <- perCpu
++        putcLineBufs <- bufs
++
++// Immediate output for exception/ISR paths: never buffered, never waits.
++let putcNow (c: int) =
++    serialWait ()
++    portOut8 com1 c
++    logRingPut c
++
++// Ring-3 putc/drain syscalls: serial and logRing only (no screen hook).
++let putcSerial (c: int) =
++    if putcLineBufs = 0 || panicActive = 1 then putcSerialDirect c
++    else putcBuffered c 1
++
++let putc (c: int) =
++    if putcLineBufs = 0 || panicActive = 1 then putcDirect c
++    else putcBuffered c 0
+ 
+ let puts (arr: int[]) =
+     let mutable i = 0
+--- a/os/files.txt
++++ b/os/files.txt
+@@ -55,6 +55,8 @@
+ os/vfs.fs
+ os/vmx.fs
+ os/ap.fs
++# line-atomic console test hook (track Z, fw_cfg opt/fsc/linetest)
++os/linetest.fs
+ os/user_blobs.fs
+ os/usermode.fs
+ os/kernel.fs
+--- a/os/kernel.fs
++++ b/os/kernel.fs
+@@ -214,6 +214,7 @@
+ 
+ // --- Init per-CPU state and locks ---
+ perCpuInit ()
++putcLineInit perCpuTable (pageAllocContiguous putcLinePages)   // line-atomic console (track Z)
+ setMyPid 0  // BSP is PID 0
+ putS "[SMP] Per-CPU init\n"
+ 
+@@ -867,6 +868,7 @@
+ // Signal APs they can start scheduling
+ putS "[BSP] setting apReadyFlag\n"
+ apSignalReady ()
++lineTestStart ()   // fw_cfg opt/fsc/linetest: line-atomic console test (track Z)
+ cpuMfence ()
+ putS "[BSP] flag set, entering scheduler\n"
+ 
+--- a/os/linetest.fs
++++ b/os/linetest.fs
+@@ -0,0 +1,71 @@
++[<AutoOpen>]
++module LineTest
++
++// ---------------------------------------------------------------------------
++// Line-atomic console test (track Z; QEMU: -fw_cfg name=opt/fsc/linetest,
++// string=<digit>): spawns 2 x digit procs. Each prints 40 lines built from
++// several putS/putd pieces. Between the pieces even procs busy-wait (~2 ms),
++// so other CPUs' procs print while a line is half built; odd procs yield_,
++// so other procs run on the same CPU mid-line and the proc may resume on
++// another CPU. Every line must arrive whole:
++//   [LT<id>] n=<n> a=<id> b=<id> c=<id> end
++// scripts/test_os_linetest.sh checks that no line holds another's piece.
++// ---------------------------------------------------------------------------
++let lineTestLines = 40
++let mutable lineTestDone = 0
++
++let rec lineTestSpin (until: int) =
++    if cpuRdtsc () < until then
++        cpuPause ()
++        lineTestSpin until
++
++let lineTestGap1 () = lineTestSpin (cpuRdtsc () + tscPerUs * 2000)
++
++let lineTestGap (id: int) =
++    if (id &&& 1) = 1 then yield_ () else lineTestGap1 ()
++
++let lineTestLine (id: int) (n: int) =
++    putS "[LT"
++    putd id
++    putS "] n="
++    putd n
++    lineTestGap id
++    putS " a="
++    putd id
++    lineTestGap id
++    putS " b="
++    putd id
++    lineTestGap id
++    putS " c="
++    putd id
++    putS " end\n"
++
++let rec lineTestLoop (id: int) (n: int) =
++    if n < lineTestLines then
++        lineTestLine id n
++        yield_ ()
++        lineTestLoop id (n + 1)
++
++let lineTestProc (id: int) =
++    lineTestLoop id 0
++    lineTestDone <- lineTestDone + 1
++    putS "[LINETEST] proc "
++    putd id
++    putS " done\n"
++
++let lineTestStart () =
++    let key = fwcfgFind "opt/fsc/linetest"
++    if key <> 0 then
++        fwcfgSel key
++        let d = fwcfgByte () - 0x30
++        if d > 0 && d <= 9 then
++            putS "[LINETEST] procs="
++            putd (d * 2)
++            putS " lines="
++            putd lineTestLines
++            nl ()
++            let mutable i = 0
++            while i < d * 2 do
++                let id = i
++                let _ = spawn (fun () -> lineTestProc id)
++                i <- i + 1
+--- a/os/proc.fs
++++ b/os/proc.fs
+@@ -527,6 +527,7 @@
+ // BSP: acquires schedLock, transfers to scheduler.
+ // AP: no lock needed (DEAD not schedulable, so no race).
+ let processExit () =
++    putFlush ()               // a last unfinished line still goes out (track Z)
+     gcRunAllCleaners ()       // release the bufs this proc still owns
+     let myPid = getMyPid ()
+     let d = procDesc myPid
+@@ -755,6 +756,7 @@
+     if bufTable = 0 then bufInit ()
+     procReapDead ()
+     let pid = procClaimSlot ()
++    putcLineReset pid         // fresh console line slots for this PID (track Z)
+     if pid = -1 then -1
+     else
+         let r = procSpawnInto pid heapBytes stackPages budgetUs f
+@@ -990,6 +992,7 @@
+         processSwitch (d + procSaveRSP) save ctx
+ 
+ let yield_ () =
++    putFlushRing3 ()          // line-atomic console: ring-3 partial lines stream per turn (track Z)
+     procSafePoint ()
+     yieldSwitch ()
+ 
+@@ -1063,6 +1066,7 @@
+     let r = trySync evt
+     if r <> NOT_READY then r
+     else
++    putFlushRing3 ()          // about to block: ring-3 partial lines (dots) go out (track Z)
+     let myPid = getMyPid ()
+     let d = procDesc myPid
+     let mutable result = NOT_READY
+--- a/scripts/run_fake_gpu_vfio_user.sh
++++ b/scripts/run_fake_gpu_vfio_user.sh
+@@ -70,6 +70,7 @@
+ SEED_STATE="${SEED_STATE:-}"
+ DUMP_STATE="${DUMP_STATE:-}"
+ TIMEOUT="${TIMEOUT:-40}"
++SMP="${SMP:-1}"          # guest CPUs (-smp)
+ MEMORY_GIVEN="${MEMORY:-}"
+ # MACHINE=pc (default, i440fx) | q35 (64G 64-bit PCI hole, ECAM); both OVMF.
+ MACHINE="${MACHINE:-pc}"
+@@ -201,6 +202,10 @@
+ fi
+ 
+ QEMU_EXTRA_ARGS=()
++# QEMU_EXTRA="...": extra QEMU arguments (word-split), e.g. -fw_cfg knobs
++if [[ -n "${QEMU_EXTRA:-}" ]]; then
++    QEMU_EXTRA_ARGS+=($QEMU_EXTRA)
++fi
+ if [[ -n "$ICOUNT" ]]; then
+     QEMU_EXTRA_ARGS+=(-icount "$ICOUNT")
+ fi
+@@ -269,7 +274,7 @@
+     -drive if=pflash,format=raw,readonly=on,file="$OVMF"
+     -drive format=raw,file=fat:rw:"$ESP"
+     -device "$DEVICE_JSON"
+-    -smp 1
++    -smp "$SMP"
+     "${QEMU_MEMORY_ARGS[@]}"
+     -vga none
+     -net none
+--- a/scripts/test_os_linetest.sh
++++ b/scripts/test_os_linetest.sh
+@@ -0,0 +1,41 @@
++#!/usr/bin/env bash
++# Claimed test (track Z): line-atomic console on -smp 4. fw_cfg
++# opt/fsc/linetest=N spawns 2N procs that build lines from pieces with busy
++# waits in between (os/linetest.fs) while ring-3 hello prints A/B/C and its
++# heartbeat dots. Every [LT..] line must arrive whole and alone:
++#   [LTi] n=<k> a=i b=i c=i end
++# and no line may hold a piece of another proc's output (an [LT, [SCHED],
++# [LINETEST] tag anywhere but at the line start, or dots/letters glued in
++# front of a tag).
++set -u
++ROOT=${ROOT:-$(pwd)}   # run from the repo root
++N=${N:-3}
++W="$ROOT/fakegpu/runs/test-os-linetest-$$"
++rm -rf "$W"; mkdir -p "$W"
++WORKDIR=$W BACKEND_MODE=inqemu TRACE=0 TIMEOUT=${TIMEOUT:-150} SMP=4 MACHINE=q35 MEMORY=2048 \
++  QEMU_EXTRA="-fw_cfg name=opt/fsc/linetest,string=$N" \
++  SEED_STATE=$ROOT/fakegpu/harness/reference/seed_gop_1024x768.json \
++  bash "$ROOT/scripts/run_fake_gpu_vfio_user.sh" > "$W/run.out" 2>&1 || true
++log=$W/fsc-fakegpu-vfio-qemu.log
++if [ ! -s "$log" ]; then tail -5 "$W/run.out"; echo "FAIL: no OS log"; exit 1; fi
++tr -d '\r' < "$log" | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' > "$W/clean.log"
++c=$W/clean.log
++if grep -aq "KERNEL PANIC" "$c"; then grep -a -A10 "KERNEL PANIC" "$c" | head -12; echo "FAIL: panic"; exit 1; fi
++grep -aq "\[SMP\] 4 CPUs online" "$c" || { echo "FAIL: not 4 CPUs"; exit 1; }
++procs=$((N * 2))
++done_n=$(grep -ac '^\[LINETEST\] proc [0-9]* done$' "$c")
++[ "$done_n" -eq "$procs" ] || { echo "FAIL: $done_n of $procs linetest procs finished"; exit 1; }
++total=$(grep -ac '\[LT[0-9]' "$c")
++good=$(grep -acE '^\[LT([0-9])\] n=[0-9]+ a=\1 b=\1 c=\1 end$' "$c")
++want=$((procs * 40))
++bad=$(grep -aE '\[LT[0-9]' "$c" | grep -avE '^\[LT([0-9])\] n=[0-9]+ a=\1 b=\1 c=\1 end$' | head -5)
++glued=$(grep -aE '.\[(LT[0-9]|SCHED\]|LINETEST\]|SMP\]|HEAP\])' "$c" | head -5)
++echo "linetest: $good whole [LT] lines of $want, $total lines with an [LT tag"
++if [ -n "$bad" ]; then echo "FAIL: broken [LT] lines:"; echo "$bad"; exit 1; fi
++if [ -n "$glued" ]; then echo "FAIL: a tag not at the line start (glued output):"; echo "$glued"; exit 1; fi
++[ "$good" -eq "$want" ] || { echo "FAIL: expected $want whole lines"; exit 1; }
++# ring-3 heartbeat dots (newer ring-3 hello builds print '.' without a
++# newline while sleeping): informational here; the smp4 soak requires them.
++dots=$(grep -a -o '\.\.\.\.\.' "$c" | wc -l)
++echo "ring-3 heartbeat: $dots runs of 5 dots"
++echo "PASS: line-atomic console, $procs procs x 40 lines on smp4"

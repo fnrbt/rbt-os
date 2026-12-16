@@ -1,0 +1,28 @@
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackZ/tlb/os/stubs.fs	2026-12-16 10:06:34.661951690 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackZ/ist/os/stubs.fs	2026-12-16 10:22:07.462029195 -0800
+@@ -165,6 +165,25 @@
+     let c = stubInstall "isrTlbFlush" stubTlbFlushTemplate [ (27<bytes>, int64 counter); (41<bytes>, stubEoi) ]
+     idtSetEntry vector c
+ 
++// ---- interrupt stack table (track Z) ----
++// Fatal CPU exceptions run on per-CPU IST stacks (each with an unmapped guard page below, set up by
++// the TSS owner) so a blown kernel or proc stack still reaches the panic instead of #DF -> triple fault:
++//   IST1: #DF (8), NMI (2), #MC (18)     IST2: #PF (14)     IST3: reserved (#SS)
++// Every installer of exception gates (usermode.fs today, rt.fs excStubsInstall) calls excIstApply after.
++/// Gate byte 4: run `vector` on IST stack `ist` (1..7; 0 = the interrupted stack).
++let idtSetIst (vector: int<vector>) (ist: int) : unit =
++    if stubIdt = 0L then failwith "idtSetIst: stubsInit not called"
++    Raw.wr8 (stubIdt + int64 (int vector) * 16L + 4L) (ist &&& 7)
++/// 64-bit TSS: IST n's stack top lives at +0x24 + 8*(n-1).
++let tssSetIst (tss: KPtr) (ist: int) (top: KPtr) : unit =
++    Raw.wr64 (int64 tss + 28L + 8L * int64 (ist &&& 7)) (int64 top)
++/// The fatal-exception IST assignment above (the gates must already be installed).
++let excIstApply () : unit =
++    idtSetIst 8<vector> 1
++    idtSetIst 2<vector> 1
++    idtSetIst 18<vector> 1
++    idtSetIst 14<vector> 2
++
+ // ---- shared: AP entry ----
+ // cpuEnterCode: RDI = perCpuBlock {+0 ctx; +8 save area SP, +16 FP, +24 RBX} prepared by
+ // rt.startCpu. Enters that heap (R14 = heap base, R12 = its allocation pointer) and stack, and

@@ -1,0 +1,6 @@
+V13 (track V, after RB7.7, U4, E, V6, V10): the storage stack reads string bytes only through RB7's os/rt_str.fs. No objAddr+16 or header length is left in bdev.fs, storage.fs or fat32.fs; these are the sites RB5 listed.
+- bdev.fs: gptNameIs, gptNamePrefix, partFindName and fatLabelIsTest use strByteLen/strByteAt.
+- storage.fs: nameSet and vfsCopyIn use strCopyBytes.
+- fat32.fs: the WORLD.TXT payload is copied with strCopyBytes into the same raw page as its 8.3 name (+64) and written from there; worldLen is the byte count strCopyBytes returns (22).
+Behaviour-neutral: every literal involved is ASCII.
+Claims: test_storage.sh q35-nvme q35-rawfat q35-jfs covers the GPT names, raw-FAT label, 8.3 names and the VFS name. V10's test_vscsi.sh pc q35 covers fat32Proc's WORLD.TXT write over virtio-scsi, checked byte-exact on the host.

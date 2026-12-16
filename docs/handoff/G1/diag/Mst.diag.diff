@@ -1,0 +1,11 @@
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackG1/ov6/fakegpu/Core/Mst.fs	2026-12-15 03:32:18.213715733 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackG1/tree3/fakegpu/Core/Mst.fs	2026-12-16 04:12:23.669619908 -0800
+@@ -515,7 +515,7 @@
+         let b = branchOf k
+         let last = address + payload.Length - 1
+         if g.Opts.HwLint && address <= 0x111 && last >= 0x111 then
+-            log g $"MSTM_CTRL <- 0x{payload.[0x111 - address]:x2} (pending rep {b.RepQueue.Count} chunks, up {b.UpQueue.Count})"
++            log g $"t={g.CurNs / 1000L} us MSTM_CTRL <- 0x{payload.[0x111 - address]:x2} (pending rep {b.RepQueue.Count} chunks, up {b.UpQueue.Count})"
+         if address <= 0x2C0 && last >= 0x2C0 then
+             let v = payload.[0x2C0 - address]
+             if v &&& 1uy <> 0uy then b.TableStatus <- 0uy             // UPDATED (+ ACT_HANDLED) W1C

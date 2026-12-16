@@ -1,0 +1,7 @@
+V11 (track V, int32 port of os/scsi.fs; after V10). Behaviour-neutral under fsc.
+- The request/response page is a KPtr. Descriptors go through V10's vqSetDescD/vqSetDescChainD with DmaAddr, and the CDB is written via vscsiCdbWr.
+- The three-descriptor submit paths are folded into one vscsiSubmitK data len toDev, keeping the virtio rule that readable descriptors come before writable ones. Polling is in vscsiWait and the GOOD check in vscsiRespOk.
+- READ(10)/WRITE(10) take an int64 LBA (scsiRw10). READ CAPACITY is parsed big-endian through scsiBe32.
+- Typed entry points scsiReadK/scsiReadMultiK/scsiWriteK/scsiReadCapacityK. The int-address scsiRead/scsiReadMulti/scsiWrite/scsiReadCapacity stay as wrappers for blk.fs (U4) until blk.fs is ported.
+- int32 report: scsi.fs has 0 certain/likely rows besides the wrappers' intentional int->int64 CONV.
+Claim: V10's test_vscsi.sh (pc, q35), covering queue, capacity, READ(10) of HELLO.TXT, WRITE(10) of WORLD.TXT checked on the host, and fsck.

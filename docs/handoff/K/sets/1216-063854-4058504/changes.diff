@@ -1,0 +1,7 @@
+--- a/compiler/tests/test_partial_app_mutable.fsx
++++ b/compiler/tests/test_partial_app_mutable.fsx
+@@ -1,3 +1,4 @@
++// Gate claim (track K): run from the repo root as compiler/tests/test_partial_app_mutable.fsx.
+ // Track P: partial application of a mutable argument captures its value at
+ // application time; an explicit lambda reads the variable when it runs.
+ let show (k: int) () = k

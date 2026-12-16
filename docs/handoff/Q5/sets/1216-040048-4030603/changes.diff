@@ -1,0 +1,3966 @@
+--- a/fakegpu/qemu/README.md
++++ b/fakegpu/qemu/README.md
+@@ -78,6 +78,7 @@
+ | `express=auto\|on\|off` | PCI Express function (4 KiB config space; 0x100+ goes to the model). `auto` (the default) follows the bus: PCIe on q35, conventional on `pc`/i440fx, which is the original behaviour. The PCIe capability itself is config bytes from the model. |
+ | `netdev=ID`, `mac=MAC` | NIC backend and MAC, for models that export `fakegpu_net_receive` (see below). |
+ | `aux-gsi=N` | auxiliary level interrupt line 0, wired straight to IOAPIC GSI N (16-23), for ACPI `Interrupt()` resources (see below). |
++| `aux-gsi1..3=N` | auxiliary lines 1-3 (draft 10), same rules; distinct GSIs. |
+ | `log=FILE` | per-instance log for lines the model writes through `fsc_host_ext.log` (default stderr, prefixed `[id]`). |
+ | `ctl=CMD` | runtime command channel, settable while running (see below). Not a startup option. |
+ | `aux-gpe=N` | GPE input line 0 into the chipset GPE0 block, bit N (q35 0-63, pc 0-15; not 1-6). See "GPE input lines" below. |
+@@ -652,3 +653,23 @@
+ 
+ `test/find_efi_mmap.py` finds the UEFI memory map that a UEFI OS received
+ in an HMP `pmemsave` dump of guest RAM, and prints it.
++
++## Draft 10: alternate host bridge, BAR RAM alias, stolen pointer
++
++- `-global mch.x-alt-id=1022:1630[:RR[:SSVV:SSID]] -global mch.x-alt-model=ID`
++  (q35): firmware sees the Q35 MCH; the fsc device with `id=ID` calls
++  `fsc_host_ext.host_bridge_switch(opaque, 1)` (e.g. from an aux I/O write
++  in `\_SB._INI`) and 00:00.0 then reads as the alternate identity, with
++  config 0x60-0x6f / 0xb8-0xbf served by `fakegpu_hostcfg_read/_write`
++  (an AMD root complex's SMN index/data for amd_nb / amd_pmc).  Every reset
++  restores Q35.  S3 resume firmware writes PCIEXBAR into the switched window,
++  so this mode is s2idle-only.  The realize-time check fails if `ID` names
++  no fsc device.
++- `fakegpu_bar_ram_alias`: a BAR range that is plain guest RAM (an APU's
++  carve-out through BAR0) is overlaid with a RAM alias; CPU accesses never
++  reach the model.
++- `fakegpu_stolen_attach`: the model gets a host pointer to its stolen
++  range (no dma_read/_write); TCG does not see those writes as code
++  changes.
++- Tested by `MULTI=1 MACHINE=q35` (stub `--hostcfg --stolen-mib 4` on nicA,
++  `aux-gsi1` on nicA).
+--- a/fakegpu/qemu/abi/fakegpu_model.h
++++ b/fakegpu/qemu/abi/fakegpu_model.h
+@@ -36,6 +36,11 @@
+  * *base / *size when the model has one, 0 otherwise.  The host reserves it in
+  * the firmware memory map (E820_RESERVED), as real firmware does. */
+ int      fakegpu_stolen_range(void *m, uint64_t *base, uint64_t *size);
++/* Optional export (ABI 1 addition, resolved with dlsym; absent = 0): the
++ * deepest package C-state the GPU lets the SoC enter right now: 0 = none
++ * (display active), 8 = PC8 (display in DC5), 10 = PC10 (DC6, DC9 or the
++ * device in D3hot).  Call under the device lock from vCPU-synchronous points. */
++int      fakegpu_pkg_cstate_limit(void *m);
+ /* Optional exports (ABI 1 additions, resolved with dlsym; may be absent).
+  * GMADR aperture: offset X of BAR ap_bar is GGTT address X, translated by the
+  * 8-byte PTE at offset pte_off + (X >> 12) * 8 of BAR pte_bar; the guest
+@@ -59,3 +64,17 @@
+ /* Optional export (ABI 1 addition, resolved with dlsym; absent = 1):
+  * PCI revision ID (config 0x08).  i915 derives the stepping from it. */
+ uint8_t  fakegpu_revision(void *m);
++/* Optional export (draft 5; resolve with dlsym): runtime control command,
++ * same syntax as the --ctl-file lines (unplug, plug [KIND:MODE], replug
++ * [KIND:MODE], edid PRESET, irq-hpd, link-loss, knobs k=v.., status).
++ * Call under the device lock, not re-entrantly.  0 = accepted, else rejected. */
++int      fakegpu_control(void *m, const char *cmd);
++
++/* Optional export (resolve with dlsym): display audio of transcoder `trans`
++ * (0..3 = A..D) as the HDA codec's pin sees it.  *flags: bit0 presence
++ * detect, bit1 ELD valid, bit2 audio output enabled, 15:8 ELD length in
++ * dwords, 23:16 DDI port (enum port), 0xff = none.  Copies up to eld_max ELD
++ * bytes into eld; returns the ELD byte count (0 = not valid), -1 = bad trans.
++ * Call under the BQL. */
++int      fakegpu_audio_pin(void *m, int trans, uint32_t *flags, uint8_t *eld, int eld_max);
++
+--- a/fakegpu/qemu/abi/fsc_pci_model.h
++++ b/fakegpu/qemu/abi/fsc_pci_model.h
+@@ -20,6 +20,10 @@
+  * have their own sibling header, fsc_usb_model.h (fsc-usb-model, track W).
+  * Draft 9 adds local memory (fakegpu_lmem_*, LMEM BAR, Resizable BAR;
+  * track G6) and fsc_host_ext v9 = 80 bytes (lmem_discard).
++ * Draft 10 adds aux-gsi1..aux-gsi3 (aux lines 1-3), the alternate host
++ * bridge identity (fsc_host_ext v10 = 88 bytes: host_bridge_switch, and
++ * fakegpu_hostcfg_read/_write; track AP), guest-RAM BAR aliases
++ * (fakegpu_bar_ram_alias) and fakegpu_stolen_attach (track AV).
+  * Record/replay (rules below) adds no ABI.  This is a strict superset of
+  * fakegpu_model.h: a model .so exports the base fakegpu_* entry points
+  * from that header (create/destroy/ids/BARs/config/BAR access/reset/start/
+@@ -161,7 +165,8 @@
+     /* Auxiliary interrupt lines wired straight to the IOAPIC, independent
+      * of the function's MSI/MSI-X/INTx state (e.g. an I2C-HID child whose
+      * ACPI _CRS has Interrupt(){GSI}, as ADL GPIO pads routed to the
+-     * IOxAPIC).  Line 0 = QEMU property aux-gsi.  Level semantics, 1 =
++     * IOxAPIC).  Line 0 = QEMU property aux-gsi, lines 1-3 = aux-gsi1..
++     * aux-gsi3 (draft 10; same rules, distinct GSIs).  Level semantics, 1 =
+      * asserted (like PCI INTx; QEMU's IOAPIC ignores the polarity bit, so
+      * ActiveLow or ActiveHigh in _CRS both work).  No-op when the line is
+      * not configured.  The host deasserts it on device reset. */
+@@ -184,6 +189,22 @@
+     /* v9 (80 bytes): zero LMEM [off, off+len) by dropping host pages
+      * (both 64 KiB aligned); a no-op when the model has no LMEM. */
+     void    (*lmem_discard)(void *opaque, uint64_t off, uint64_t len);
++    /* v10 (88 bytes): switch PCI 00:00.0 between the Q35 MCH identity the
++     * firmware needs and the alternate one in mch.x-alt-id (e.g. an AMD
++     * root complex 1022:1630), for the instance named by mch.x-alt-model
++     * (q35 only: -global mch.x-alt-id=VVVV:DDDD[:RR[:SSVV:SSID]] -global
++     * mch.x-alt-model=<-device id>).  While on, VID/DID/RID (and the
++     * subsystem ids if given) read as the alternate identity, and config
++     * accesses to 0x60-0x6f and 0xb8-0xbf go to fakegpu_hostcfg_read/
++     * _write (absent: read 0, writes dropped); everything else (PAM, SMRAM,
++     * TOLUD, the PCIEXBAR as programmed, MMCONFIG mapped) stays the MCH's.
++     * Switch from a model entry point before the OS enumerates PCI (e.g.
++     * an aux I/O write from \_SB._INI).  Idempotent; every system reset
++     * (S3 wakeup included) restores Q35, so S3 resume firmware sees the
++     * MCH, but its boot script then writes PCIEXBAR at 0x60 into the
++     * switched window: s2idle only in this mode.  Returns 0, or -1 if this
++     * instance is not mch.x-alt-model. */
++    int     (*host_bridge_switch)(void *opaque, int on);
+ } fsc_host_ext;
+ 
+ /* Called once, right after fakegpu_create and before any other call, when
+@@ -412,6 +433,41 @@
+ /* Optional: the guest resized the LMEM BAR (informational). */
+ void     fakegpu_lmem_bar_resized(void *m, uint32_t bar, uint64_t new_size);
+ 
++/* ======================================================= draft 10 (opt.)
++ *
++ * Host bridge config windows (see fsc_host_ext.host_bridge_switch): off is
++ * the absolute config offset (0x60-0x6f, 0xb8-0xbf), len 1, 2 or 4 within
++ * one window (accesses straddling a window edge come byte by byte).
++ * Called under the BQL from vCPU context, like bar_read/_write.
++ */
++uint32_t fakegpu_hostcfg_read(void *m, uint32_t off, int len);
++void     fakegpu_hostcfg_write(void *m, uint32_t off, int len, uint32_t val);
++
++/*
++ * Guest RAM behind a BAR: return 1 and fill *bar_off, *gpa, *len if BAR
++ * `bar` [bar_off, bar_off + len) is plain guest RAM at [gpa, gpa + len),
++ * e.g. an APU's VRAM carve-out (stolen memory) seen through BAR0.  Asked
++ * once per memory BAR at realize, BEFORE fakegpu_stolen_range (decide the
++ * stolen placement in fakegpu_create); static for the device's life.  The host
++ * overlays a RAM alias on the BAR, so CPU accesses there never reach
++ * fakegpu_bar_read/_write.  All 4 KiB aligned; len is clipped to the BAR;
++ * the range must lie in one guest RAM region (else realize fails).
++ */
++int      fakegpu_bar_ram_alias(void *m, int bar, uint64_t *bar_off,
++                               uint64_t *gpa, uint64_t *len);
++
++/*
++ * Direct pointer to the stolen range (fakegpu_stolen_range or the
++ * stolen-base/-size properties), called once after fakegpu_create and
++ * before the first reset/start; valid until fakegpu_destroy.  Access it
++ * only from the model's own entry points (vCPU or main-loop context, never
++ * a thread of its own), so record/replay stays deterministic.  The host
++ * does not track these writes: TCG code in that range would not be
++ * re-translated and dirty-page logging misses them (fine for VRAM, which
++ * holds no CPU code).
++ */
++void     fakegpu_stolen_attach(void *m, void *host_ptr, uint64_t size);
++
+ /* ======================================================= platform device
+  *
+  * `-device fsc-platform-model,model=X.so[,id=..,args=..,log=..,aux-gsi=..,
+--- a/fakegpu/qemu/build.sh
++++ b/fakegpu/qemu/build.sh
+@@ -24,6 +24,7 @@
+ export TMPDIR="${TMPDIR_TRACKQ:-/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackQ}"
+ mkdir -p "$TMPDIR"
+ JOBS="${JOBS:-$(nproc)}"
++[[ "$JOBS" =~ ^[0-9]+$ ]] || { echo "[build.sh] JOBS=$JOBS is not a number" >&2; exit 2; }
+ SRC="$Q/src"
+ BUILD="$Q/build"
+ PREFIX="$Q/prefix"          # symlink -> prefixes/<stamp> (configure --prefix)
+--- a/fakegpu/qemu/device/fsc_intel_gpu.c
++++ b/fakegpu/qemu/device/fsc_intel_gpu.c
+@@ -39,6 +39,11 @@
+ #include "hw/core/irq.h"
+ #include "hw/isa/isa.h"
+ #include "system/replay.h"
++#include "system/cpu-timers.h"
++#include "exec/icount.h"
++#include "system/tcg.h"
++#include "system/reset.h"
++#include "hw/core/cpu.h"
+ #include "system/ramblock.h"
+ #include "chardev/char-fe.h"
+ #include "hw/acpi/acpi.h"
+@@ -51,6 +56,7 @@
+ #include "system/memory.h"
+ #include "system/system.h"
+ #include "hw/i386/e820_memory_layout.h"
++#include "hw/pci-host/q35.h"
+ #include "qom/object.h"
+ 
+ #include <dlfcn.h>
+@@ -128,6 +134,11 @@
+     typeof(fakegpu_lmem_info)     *lmem_info;      /* optional (draft 9) */
+     typeof(fakegpu_lmem_attach)   *lmem_attach;
+     typeof(fakegpu_lmem_bar_resized) *lmem_bar_resized;  /* optional */
++    typeof(fakegpu_pkg_cstate_limit) *pkg_cstate_limit;  /* optional */
++    typeof(fakegpu_hostcfg_read)  *hostcfg_read;   /* optional (draft 10) */
++    typeof(fakegpu_hostcfg_write) *hostcfg_write;
++    typeof(fakegpu_bar_ram_alias) *bar_ram_alias;  /* optional (draft 10) */
++    typeof(fakegpu_stolen_attach) *stolen_attach;  /* optional (draft 10) */
+ } FscModelApi;
+ 
+ typedef struct FscBar {
+@@ -136,6 +147,9 @@
+     MemoryRegion mr;        /* MMIO to the model (the aperture's slow path) */
+     MemoryRegion container; /* aperture / MSI-X BARs: mr + overlays */
+     bool has_container;
++    MemoryRegion ram_alias; /* fakegpu_bar_ram_alias: guest RAM on the BAR */
++    bool has_ram_alias;
++    uint64_t ra_off, ra_gpa, ra_len;
+ } FscBar;
+ 
+ #define FSC_AUX_MMIO_MAX 16
+@@ -222,6 +236,8 @@
+     QEMUTimer *timer;
+     Notifier exit_notifier;
+     bool exit_notifier_added;
++    bool pkg_provider;      /* in fsc_pkg.providers */
++    MCHPCIState *mch_alt;   /* bound as the MCH's x-alt-model */
+     bool started;
+ 
+     /* identity / logging (several instances per VM) */
+@@ -239,9 +255,11 @@
+     QEMUBH *net_flush_bh;
+     bool net_in_send;
+ 
+-    /* auxiliary interrupt line: a GSI driven directly (ACPI Interrupt()) */
+-    uint32_t aux_gsi;               /* property aux-gsi; UINT32_MAX = none */
+-    qemu_irq aux_irq;
++    /* auxiliary interrupt lines: GSIs driven directly (ACPI Interrupt()) */
++#define FSC_AUX_GSI_N 4
++    uint32_t aux_gsi[FSC_AUX_GSI_N]; /* aux-gsi, aux-gsi1..3; UINT32_MAX = none */
++    qemu_irq aux_irq[FSC_AUX_GSI_N];
++    bool aux_irq_any;
+     Notifier machine_done;
+     bool machine_done_added;
+ 
+@@ -540,8 +558,8 @@
+ {
+     FscModel *s = opaque;
+ 
+-    if (line == 0 && s->aux_irq) {
+-        qemu_set_irq(s->aux_irq, level != 0);
++    if (line >= 0 && line < FSC_AUX_GSI_N && s->aux_irq[line]) {
++        qemu_set_irq(s->aux_irq[line], level != 0);
+     }
+ }
+ 
+@@ -577,9 +595,19 @@
+ 
+ typedef struct FscGsiCheck {
+     FscModel *self;
++    uint32_t gsi;
+     bool ich9;
+     GString *users;
+ } FscGsiCheck;
++
++static void fsc_aux_gsi_line_name(char *buf, size_t n, int line)
++{
++    if (line) {
++        snprintf(buf, n, "aux-gsi%d", line);
++    } else {
++        snprintf(buf, n, "aux-gsi");
++    }
++}
+ 
+ static int fsc_gsi_check_one(Object *obj, void *opaque)
+ {
+@@ -588,16 +616,22 @@
+     FscModel *o = fsc_core(obj);
+     int pin;
+ 
+-    if (o && o != c->self && o->dev && o->dev->realized &&
+-        o->aux_gsi == c->self->aux_gsi) {
+-        g_string_append_printf(c->users, " %s (aux-gsi)", FSC_TN(o));
++    if (o && o != c->self && o->dev && o->dev->realized) {
++        for (int i = 0; i < FSC_AUX_GSI_N; i++) {
++            if (o->aux_gsi[i] == c->gsi) {
++                char nm[16];
++
++                fsc_aux_gsi_line_name(nm, sizeof(nm), i);
++                g_string_append_printf(c->users, " %s (%s)", FSC_TN(o), nm);
++            }
++        }
+     }
+     if (!d || !DEVICE(d)->realized) {
+         return 0;
+     }
+     pin = pci_get_byte(d->config + PCI_INTERRUPT_PIN);
+     if (pin >= 1 && pin <= 4 &&
+-        fsc_pci_intx_gsi(d, pin, c->ich9) == (int)c->self->aux_gsi) {
++        fsc_pci_intx_gsi(d, pin, c->ich9) == (int)c->gsi) {
+         g_string_append_printf(c->users, " %02x:%02x.%x %s (INT%c#)",
+                                pci_dev_bus_num(d), PCI_SLOT(d->devfn),
+                                PCI_FUNC(d->devfn),
+@@ -606,11 +640,13 @@
+     return 0;
+ }
+ 
+-/* NULL if aux_gsi is used by nothing else, else a description of users */
+-static char *fsc_aux_gsi_users(FscModel *s)
++/* NULL if gsi is used by nothing else (another fsc device's aux line or a
++ * PCI INTx route), else a description of users */
++static char *fsc_aux_gsi_users(FscModel *s, uint32_t gsi)
+ {
+     FscGsiCheck c = {
+         .self = s,
++        .gsi = gsi,
+         .ich9 = object_resolve_path_type("", "ICH9-LPC", NULL) != NULL,
+         .users = g_string_new(NULL),
+     };
+@@ -858,7 +894,6 @@
+ static void fsc_machine_done(Notifier *n, void *data)
+ {
+     FscModel *s = container_of(n, FscModel, machine_done);
+-    g_autofree char *users = s->aux_irq ? fsc_aux_gsi_users(s) : NULL;
+     g_autofree char *mmio = s->aux_mmio_n ? fsc_aux_mmio_conflicts(s) : NULL;
+     g_autofree char *io = s->aux_io_n ? fsc_aux_io_conflicts(s) : NULL;
+ 
+@@ -872,41 +907,62 @@
+                      FSC_TN(s), mmio);
+         exit(1);
+     }
+-    if (users) {
+-        error_report("%s: aux-gsi %u is also wired to:%s -- an exclusive "
+-                     "level interrupt needs a free GSI (pc: 16-23; q35: see "
+-                     "README)", FSC_TN(s), s->aux_gsi, users);
+-        exit(1);
++    for (int i = 0; i < FSC_AUX_GSI_N; i++) {
++        g_autofree char *users = s->aux_irq[i] ?
++            fsc_aux_gsi_users(s, s->aux_gsi[i]) : NULL;
++
++        if (users) {
++            char nm[16];
++
++            fsc_aux_gsi_line_name(nm, sizeof(nm), i);
++            error_report("%s: %s %u is also wired to:%s -- an exclusive "
++                         "level interrupt needs a free GSI (pc: 16-23; q35: "
++                         "see README)", FSC_TN(s), nm, s->aux_gsi[i], users);
++            exit(1);
++        }
+     }
+ }
+ 
+ static bool fsc_aux_init(FscModel *s, Error **errp)
+ {
+     X86MachineState *x86ms;
+-    g_autofree char *users = NULL;
+-
+-    if (s->aux_gsi == UINT32_MAX) {
+-        return true;
+-    }
+-    x86ms = (X86MachineState *)object_dynamic_cast(qdev_get_machine(),
+-                                                   TYPE_X86_MACHINE);
+-    if (!x86ms || !x86ms->gsi) {
+-        FSC_ERR(errp, s, "aux-gsi needs an x86 machine with an IOAPIC");
+-        return false;
+-    }
+-    if (s->aux_gsi < 16 || s->aux_gsi >= IOAPIC_NUM_PINS) {
+-        FSC_ERR(errp, s, "aux-gsi %u out of range: 16..%d (0-15 are ISA "
+-                "IRQs)", s->aux_gsi, IOAPIC_NUM_PINS - 1);
+-        return false;
+-    }
+-    users = fsc_aux_gsi_users(s);
+-    if (users) {
+-        FSC_ERR(errp, s, "aux-gsi %u is already wired to:%s", s->aux_gsi,
+-                users);
+-        return false;
+-    }
+-    s->aux_irq = x86ms->gsi[s->aux_gsi];
+-    FSC_INFO(s, "aux interrupt line 0 -> GSI %u", s->aux_gsi);
++
++    for (int i = 0; i < FSC_AUX_GSI_N; i++) {
++        g_autofree char *users = NULL;
++        char nm[16];
++
++        if (s->aux_gsi[i] == UINT32_MAX) {
++            continue;
++        }
++        fsc_aux_gsi_line_name(nm, sizeof(nm), i);
++        x86ms = (X86MachineState *)object_dynamic_cast(qdev_get_machine(),
++                                                       TYPE_X86_MACHINE);
++        if (!x86ms || !x86ms->gsi) {
++            FSC_ERR(errp, s, "%s needs an x86 machine with an IOAPIC", nm);
++            return false;
++        }
++        if (s->aux_gsi[i] < 16 || s->aux_gsi[i] >= IOAPIC_NUM_PINS) {
++            FSC_ERR(errp, s, "%s %u out of range: 16..%d (0-15 are ISA "
++                    "IRQs)", nm, s->aux_gsi[i], IOAPIC_NUM_PINS - 1);
++            return false;
++        }
++        for (int j = 0; j < i; j++) {
++            if (s->aux_gsi[j] == s->aux_gsi[i]) {
++                FSC_ERR(errp, s, "%s %u: same GSI as another aux line of "
++                        "this device", nm, s->aux_gsi[i]);
++                return false;
++            }
++        }
++        users = fsc_aux_gsi_users(s, s->aux_gsi[i]);
++        if (users) {
++            FSC_ERR(errp, s, "%s %u is already wired to:%s", nm,
++                    s->aux_gsi[i], users);
++            return false;
++        }
++        s->aux_irq[i] = x86ms->gsi[s->aux_gsi[i]];
++        s->aux_irq_any = true;
++        FSC_INFO(s, "aux interrupt line %d -> GSI %u", i, s->aux_gsi[i]);
++    }
+     return true;
+ }
+ 
+@@ -1856,6 +1912,201 @@
+     FSC_INFO(s, "instance %s: model %s%s", s->instance_id, key,
+              isolate ? " (private copy: same .so already loaded)" : "");
+     return true;
++}
++
++/*
++ * Package C-states (TCG only).  The package enters a PC state only while
++ * every vCPU is halted; how deep is the shallowest limit over the models
++ * that export fakegpu_pkg_cstate_limit (0: PC2, 8: PC8, 10: PC10), as the
++ * SoC's PMC lets the package go only as deep as every IP block allows.
++ * Residency counts in TSC ticks (cpus_get_elapsed_ticks, what TCG's RDTSC
++ * returns), sampled every millisecond of virtual time; the counters are
++ * read through the PKG_Cn_RESIDENCY MSRs (target/i386 calls
++ * fsc_pkg_msr_read for MSRs it does not handle).  PKG_CST_CONFIG_CONTROL
++ * reads as firmware leaves it on ADL: limit PC10 (8), locked (bit 15).
++ * Without such a model the MSRs read 0, as before.
++ */
++#define FSC_PKG_PERIOD_NS   (1 * 1000 * 1000)
++enum { FSC_PC2, FSC_PC8, FSC_PC10, FSC_PC_N };
++
++static struct {
++    GSList *providers;          /* FscModel *, started or not */
++    QEMUTimer *timer;
++    int64_t last_ticks;
++    int state;                  /* since last_ticks: FSC_PCn, or -1 (C0) */
++    uint64_t res[FSC_PC_N];
++    bool reset_added;
++} fsc_pkg = { .state = -1 };
++
++bool fsc_pkg_msr_read(uint32_t msr, uint64_t *val);
++
++static int fsc_pkg_sample_state(void)
++{
++    CPUState *cs;
++    int lim = 10;
++
++    CPU_FOREACH(cs) {
++        if (!qatomic_read(&cs->halted)) {
++            return -1;
++        }
++    }
++    for (GSList *l = fsc_pkg.providers; l; l = l->next) {
++        FscModel *p = l->data;
++
++        if (p->m && p->started) {
++            lim = MIN(lim, p->api.pkg_cstate_limit(p->m));
++        }
++    }
++    return lim >= 10 ? FSC_PC10 : lim >= 8 ? FSC_PC8 : FSC_PC2;
++}
++
++/* bring the counters up to now; then sample the state from now on */
++static void fsc_pkg_accrue(void)
++{
++    int64_t now = cpus_get_elapsed_ticks();
++
++    if (fsc_pkg.state >= 0 && now > fsc_pkg.last_ticks) {
++        fsc_pkg.res[fsc_pkg.state] += now - fsc_pkg.last_ticks;
++    }
++    fsc_pkg.last_ticks = now;
++    fsc_pkg.state = fsc_pkg_sample_state();
++}
++
++static void fsc_pkg_tick(void *opaque)
++{
++    fsc_pkg_accrue();
++    timer_mod(fsc_pkg.timer,
++              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + FSC_PKG_PERIOD_NS);
++}
++
++static void fsc_pkg_reset(void *opaque)
++{
++    memset(fsc_pkg.res, 0, sizeof(fsc_pkg.res));
++    fsc_pkg.state = -1;
++}
++
++bool fsc_pkg_msr_read(uint32_t msr, uint64_t *val)
++{
++    BQL_LOCK_GUARD();
++
++    if (!fsc_pkg.providers) {
++        return false;
++    }
++    /* bring the counters up to the read (the reading vCPU runs: C0 from
++     * here).  Not with icount: RDMSR is no I/O point, so the icount clock
++     * cannot be read mid-TB; the counters then stand as of the last tick. */
++    if (!icount_enabled()) {
++        fsc_pkg_accrue();
++    }
++    switch (msr) {
++    case 0xe2:      /* MSR_PKG_CST_CONFIG_CONTROL */
++        *val = 0x8008;
++        return true;
++    case 0x60d:     /* MSR_PKG_C2_RESIDENCY */
++        *val = fsc_pkg.res[FSC_PC2];
++        return true;
++    case 0x630:     /* MSR_PKG_C8_RESIDENCY */
++        *val = fsc_pkg.res[FSC_PC8];
++        return true;
++    case 0x632:     /* MSR_PKG_C10_RESIDENCY */
++        *val = fsc_pkg.res[FSC_PC10];
++        return true;
++    case 0x3f8:     /* PC3, PC6, PC7, PC9: never entered */
++    case 0x3f9:
++    case 0x3fa:
++    case 0x631:
++        *val = 0;
++        return true;
++    }
++    return false;
++}
++
++static void fsc_pkg_add(FscModel *s)
++{
++    if (!s->api.pkg_cstate_limit || !tcg_enabled() || s->pkg_provider) {
++        return;
++    }
++    if (!fsc_pkg.reset_added) {
++        qemu_register_reset(fsc_pkg_reset, NULL);
++        fsc_pkg.reset_added = true;
++    }
++    fsc_pkg.providers = g_slist_append(fsc_pkg.providers, s);
++    s->pkg_provider = true;
++    if (!fsc_pkg.timer) {
++        fsc_pkg.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, fsc_pkg_tick, NULL);
++        fsc_pkg.last_ticks = cpus_get_elapsed_ticks();
++        fsc_pkg.state = -1;
++        timer_mod(fsc_pkg.timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + FSC_PKG_PERIOD_NS);
++    }
++}
++
++static void fsc_pkg_remove(FscModel *s)
++{
++    if (!s->pkg_provider) {
++        return;
++    }
++    fsc_pkg.providers = g_slist_remove(fsc_pkg.providers, s);
++    s->pkg_provider = false;
++    if (!fsc_pkg.providers && fsc_pkg.timer) {
++        timer_free(fsc_pkg.timer);
++        fsc_pkg.timer = NULL;
++        fsc_pkg.state = -1;
++    }
++}
++
++/*
++ * Alternate host-bridge identity (draft 10): this instance serves 00:00.0
++ * config 0x60-0x6f / 0xb8-0xbf once it switched the MCH (mch.x-alt-id,
++ * mch.x-alt-model = this device's id).
++ */
++static uint32_t fsc_hostcfg_rd(void *opaque, uint32_t off, int len)
++{
++    FscModel *s = opaque;
++
++    return s->m && s->api.hostcfg_read ? s->api.hostcfg_read(s->m, off, len)
++                                       : 0;
++}
++
++static void fsc_hostcfg_wr(void *opaque, uint32_t off, int len, uint32_t val)
++{
++    FscModel *s = opaque;
++
++    if (s->m && s->api.hostcfg_write) {
++        s->api.hostcfg_write(s->m, off, len, val);
++    }
++}
++
++static int fsc_host_bridge_switch(void *opaque, int on)
++{
++    FscModel *s = opaque;
++    int r = s->mch_alt ? mch_alt_switch(s->mch_alt, s, on != 0) : -1;
++
++    FSC_INFO(s, "host bridge identity -> %s%s", on ? "alternate" : "Q35",
++             r ? " refused (not mch.x-alt-model)" : "");
++    return r;
++}
++
++static void fsc_hostcfg_bind(FscModel *s)
++{
++    MCHPCIState *mch = mch_find();
++
++    if (mch && s->dev->id &&
++        mch_alt_bind(mch, s->dev->id, fsc_hostcfg_rd, fsc_hostcfg_wr, s)) {
++        s->mch_alt = mch;
++        FSC_INFO(s, "serves host bridge 00:00.0 as %s", mch->alt_id);
++    }
++}
++
++static void fsc_hostcfg_unbind(FscModel *s)
++{
++    if (s->mch_alt) {
++        mch_alt_switch(s->mch_alt, s, false);
++        s->mch_alt->alt_read = NULL;
++        s->mch_alt->alt_write = NULL;
++        s->mch_alt->alt_opaque = NULL;
++        s->mch_alt = NULL;
++    }
+ }
+ 
+ static bool fsc_load_model(FscModel *s, Error **errp)
+@@ -1925,6 +2176,11 @@
+     *(void **)&s->api.lmem_info = dlsym(s->dl, "fakegpu_lmem_info");
+     *(void **)&s->api.lmem_attach = dlsym(s->dl, "fakegpu_lmem_attach");
+     *(void **)&s->api.lmem_bar_resized = dlsym(s->dl, "fakegpu_lmem_bar_resized");
++    *(void **)&s->api.pkg_cstate_limit = dlsym(s->dl, "fakegpu_pkg_cstate_limit");
++    *(void **)&s->api.hostcfg_read = dlsym(s->dl, "fakegpu_hostcfg_read");
++    *(void **)&s->api.bar_ram_alias = dlsym(s->dl, "fakegpu_bar_ram_alias");
++    *(void **)&s->api.stolen_attach = dlsym(s->dl, "fakegpu_stolen_attach");
++    *(void **)&s->api.hostcfg_write = dlsym(s->dl, "fakegpu_hostcfg_write");
+ 
+     if (s->api.abi_version() != FAKEGPU_ABI_VERSION) {
+         FSC_ERR(errp, s, "%s has ABI version %u, expected %u",
+@@ -1938,6 +2194,8 @@
+ {
+     PCIDevice *pdev = s->pdev;
+ 
++    fsc_pkg_remove(s);
++    fsc_hostcfg_unbind(s);
+     fsc_model_stop(s, "unrealize");
+     if (s->exit_notifier_added) {
+         qemu_remove_exit_notifier(&s->exit_notifier);
+@@ -1963,10 +2221,13 @@
+         qemu_remove_machine_init_done_notifier(&s->machine_done);
+         s->machine_done_added = false;
+     }
+-    if (s->aux_irq) {
+-        qemu_set_irq(s->aux_irq, 0);
+-        s->aux_irq = NULL;
+-    }
++    for (int i = 0; i < FSC_AUX_GSI_N; i++) {
++        if (s->aux_irq[i]) {
++            qemu_set_irq(s->aux_irq[i], 0);
++            s->aux_irq[i] = NULL;
++        }
++    }
++    s->aux_irq_any = false;
+     fsc_aux_mmio_unmap(s);
+     fsc_aux_io_unmap(s);
+     if (s->ctl_chr) {
+@@ -2026,6 +2287,21 @@
+         FSC_ERR(errp, s, "stolen range 0x%" PRIx64 "+0x%" PRIx64
+                    " must be MiB-aligned", base, size);
+         return false;
++    }
++    if (s->api.stolen_attach) {     /* draft 10: the model's direct pointer */
++        int ri;
++
++        if (!fsc_ram_lookup(s, base, size, &ri)) {
++            FSC_ERR(errp, s, "stolen range 0x%" PRIx64 "+0x%" PRIx64
++                       " is not inside one guest RAM region; cannot attach",
++                       base, size);
++            return false;
++        }
++        s->api.stolen_attach(s->m, (uint8_t *)memory_region_get_ram_ptr(
++                                 s->ram_mr[ri]) + (base - s->ram_start[ri]),
++                             size);
++        FSC_INFO(s, "stolen [0x%" PRIx64 ", 0x%" PRIx64 ") attached",
++                 base, base + size);
+     }
+     if (!s->stolen_e820) {
+         FSC_INFO(s, "stolen [0x%" PRIx64 ", 0x%" PRIx64
+@@ -2215,6 +2491,8 @@
+         FSC_ERR(errp, s, "fakegpu_create failed (see stderr)");
+         return false;
+     }
++    fsc_pkg_add(s);
++    fsc_hostcfg_bind(s);
+ 
+     if (s->api.attach_host_ext) {
+         s->host_ext.size = sizeof(s->host_ext);
+@@ -2227,6 +2505,7 @@
+         s->host_ext.aux_irq_set_level = fsc_host_aux_irq_set_level;
+         s->host_ext.gpe_set_level = fsc_host_gpe_set_level;
+         s->host_ext.lmem_discard = fsc_host_lmem_discard;
++        s->host_ext.host_bridge_switch = fsc_host_bridge_switch;
+         s->api.attach_host_ext(s->m, &s->host_ext);
+     }
+     if (!fsc_ctl_replay_init(s, errp) ||
+@@ -2235,7 +2514,7 @@
+         !fsc_aux_io_init(s, errp)) {
+         return false;
+     }
+-    if (s->aux_irq || s->aux_mmio_n || s->aux_io_n || s->gpe_ar) {
++    if (s->aux_irq_any || s->aux_mmio_n || s->aux_io_n || s->gpe_ar) {
+         s->machine_done.notify = fsc_machine_done;
+         qemu_add_machine_init_done_notifier(&s->machine_done);
+         s->machine_done_added = true;
+@@ -2361,7 +2640,31 @@
+         if (bi.prefetch) {
+             type |= PCI_BASE_ADDRESS_MEM_PREFETCH;
+         }
+-        if ((s->ap_enabled && bi.index == s->ap.ap_bar) ||
++        if (s->api.bar_ram_alias &&
++            s->api.bar_ram_alias(s->m, bi.index, &b->ra_off, &b->ra_gpa,
++                                 &b->ra_len) == 1) {
++            int ri;
++
++            if (b->ra_off < bi.size) {
++                b->ra_len = MIN(b->ra_len, bi.size - b->ra_off);
++            }
++            if (b->ra_off >= bi.size || !b->ra_len ||
++                ((b->ra_off | b->ra_gpa | b->ra_len) & (FSC_PAGE - 1)) ||
++                !fsc_ram_lookup(s, b->ra_gpa, b->ra_len, &ri)) {
++                FSC_ERR(errp, s, "BAR %u RAM alias +0x%" PRIx64 " -> 0x%"
++                           PRIx64 "+0x%" PRIx64 ": must be 4 KiB aligned, "
++                           "inside the BAR and inside one guest RAM region",
++                           bi.index, b->ra_off, b->ra_gpa, b->ra_len);
++                goto fail;
++            }
++            g_autofree char *aname = g_strdup_printf("fsc-pci-model.bar%u-ram",
++                                                     bi.index);
++            memory_region_init_alias(&b->ram_alias, OBJECT(s->dev), aname,
++                                     s->ram_mr[ri],
++                                     b->ra_gpa - s->ram_start[ri], b->ra_len);
++            b->has_ram_alias = true;
++        }
++        if (b->has_ram_alias || (s->ap_enabled && bi.index == s->ap.ap_bar) ||
+             ((s->caps.flags & FSC_CAP_MSIX) &&
+              (bi.index == s->caps.msix_table_bar ||
+               bi.index == s->caps.msix_pba_bar))) {
+@@ -2372,6 +2675,13 @@
+             memory_region_init(&b->container, OBJECT(s->dev), cname, bi.size);
+             memory_region_add_subregion_overlap(&b->container, 0, &b->mr, 0);
+             b->has_container = true;
++            if (b->has_ram_alias) {
++                memory_region_add_subregion_overlap(&b->container, b->ra_off,
++                                                    &b->ram_alias, 1);
++                FSC_INFO(s, "BAR %u [0x%" PRIx64 ", 0x%" PRIx64 ") is guest "
++                         "RAM at 0x%" PRIx64, bi.index, b->ra_off,
++                         b->ra_off + b->ra_len, b->ra_gpa);
++            }
+             if (s->ap_enabled && bi.index == s->ap.ap_bar) {
+                 s->ap_size = bi.size;
+             }
+@@ -2446,8 +2756,10 @@
+     FscModel *s = fsc_core(obj);
+ 
+     s->intx_level = false;
+-    if (s->aux_irq) {
+-        qemu_set_irq(s->aux_irq, 0);    /* deassert on reset */
++    for (int i = 0; i < FSC_AUX_GSI_N; i++) {
++        if (s->aux_irq[i]) {
++            qemu_set_irq(s->aux_irq[i], 0);    /* deassert on reset */
++        }
+     }
+     if (s->gpe_ar && s->gpe_level) {
+         s->gpe_level = false;
+@@ -2472,7 +2784,10 @@
+     DEFINE_PROP_BOOL("stolen-tolud", T, core.stolen_tolud, true),           \
+     DEFINE_PROP_ON_OFF_AUTO("isolate", T, core.isolate, ON_OFF_AUTO_AUTO),  \
+     DEFINE_PROP_STRING("log", T, core.log_path),                            \
+-    DEFINE_PROP_UINT32("aux-gsi", T, core.aux_gsi, UINT32_MAX),             \
++    DEFINE_PROP_UINT32("aux-gsi", T, core.aux_gsi[0], UINT32_MAX),          \
++    DEFINE_PROP_UINT32("aux-gsi1", T, core.aux_gsi[1], UINT32_MAX),         \
++    DEFINE_PROP_UINT32("aux-gsi2", T, core.aux_gsi[2], UINT32_MAX),         \
++    DEFINE_PROP_UINT32("aux-gsi3", T, core.aux_gsi[3], UINT32_MAX),         \
+     DEFINE_PROP_UINT32("aux-gpe", T, core.aux_gpe, UINT32_MAX),             \
+     DEFINE_PROP_UINT64("aux-mmio-base", T, core.aux_mmio_base, UINT64_MAX), \
+     DEFINE_NIC_PROPERTIES(T, core.nic_conf)
+--- a/fakegpu/qemu/device/tree/hw/pci-host/q35.c
++++ b/fakegpu/qemu/device/tree/hw/pci-host/q35.c
+@@ -0,0 +1,909 @@
++/*
++ * QEMU MCH/ICH9 PCI Bridge Emulation
++ *
++ * Copyright (c) 2006 Fabrice Bellard
++ * Copyright (c) 2009, 2010, 2011
++ *               Isaku Yamahata <yamahata at valinux co jp>
++ *               VA Linux Systems Japan K.K.
++ * Copyright (C) 2012 Jason Baron <jbaron@redhat.com>
++ *
++ * This is based on piix.c, but heavily modified.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "hw/i386/pc.h"
++#include "hw/pci-host/q35.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "qemu/module.h"
++#include "qemu/error-report.h"
++#include "system/system.h"
++#include "hw/core/boards.h"
++
++/****************************************************************************
++ * Q35 host
++ */
++
++#define Q35_PCI_HOST_HOLE64_SIZE_DEFAULT (1ULL << 35)
++
++static void q35_host_realize(DeviceState *dev, Error **errp)
++{
++    PCIHostState *pci = PCI_HOST_BRIDGE(dev);
++    Q35PCIHost *s = Q35_HOST_DEVICE(dev);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
++
++    memory_region_add_subregion(s->mch.address_space_io,
++                                MCH_HOST_BRIDGE_CONFIG_ADDR, &pci->conf_mem);
++    sysbus_init_ioports(sbd, MCH_HOST_BRIDGE_CONFIG_ADDR, 4);
++
++    memory_region_add_subregion(s->mch.address_space_io,
++                                MCH_HOST_BRIDGE_CONFIG_DATA, &pci->data_mem);
++    sysbus_init_ioports(sbd, MCH_HOST_BRIDGE_CONFIG_DATA, 4);
++
++    /* register q35 0xcf8 port as coalesced pio */
++    memory_region_set_flush_coalesced(&pci->data_mem);
++    memory_region_add_coalescing(&pci->conf_mem, 0, 4);
++
++    pci->bus = pci_root_bus_new(DEVICE(s), "pcie.0",
++                                s->mch.pci_address_space,
++                                s->mch.address_space_io,
++                                0, TYPE_PCIE_BUS);
++
++    qdev_realize(DEVICE(&s->mch), BUS(pci->bus), &error_fatal);
++}
++
++static const char *q35_host_root_bus_path(PCIHostState *host_bridge,
++                                          PCIBus *rootbus)
++{
++    return "0000:00";
++}
++
++static void q35_host_get_pci_hole_start(Object *obj, Visitor *v,
++                                        const char *name, void *opaque,
++                                        Error **errp)
++{
++    Q35PCIHost *s = Q35_HOST_DEVICE(obj);
++    uint64_t val64;
++    uint32_t value;
++
++    val64 = range_is_empty(&s->mch.pci_hole)
++        ? 0 : range_lob(&s->mch.pci_hole);
++    value = val64;
++    assert(value == val64);
++    visit_type_uint32(v, name, &value, errp);
++}
++
++static void q35_host_get_pci_hole_end(Object *obj, Visitor *v,
++                                      const char *name, void *opaque,
++                                      Error **errp)
++{
++    Q35PCIHost *s = Q35_HOST_DEVICE(obj);
++    uint64_t val64;
++    uint32_t value;
++
++    val64 = range_is_empty(&s->mch.pci_hole)
++        ? 0 : range_upb(&s->mch.pci_hole) + 1;
++    value = val64;
++    assert(value == val64);
++    visit_type_uint32(v, name, &value, errp);
++}
++
++/*
++ * The 64bit PCI hole start is set by the Guest firmware
++ * as the address of the first 64bit PCI MEM resource.
++ * If no PCI device has resources on the 64bit area,
++ * the 64bit PCI hole will start after "over 4G RAM" and the
++ * reserved space for memory hotplug if any.
++ */
++static uint64_t q35_host_get_pci_hole64_start_value(Object *obj)
++{
++    PCIHostState *h = PCI_HOST_BRIDGE(obj);
++    Q35PCIHost *s = Q35_HOST_DEVICE(obj);
++    Range w64;
++    uint64_t value;
++
++    pci_bus_get_w64_range(h->bus, &w64);
++    value = range_is_empty(&w64) ? 0 : range_lob(&w64);
++    if (!value && s->pci_hole64_fix) {
++        value = pc_pci_hole64_start();
++    }
++    return value;
++}
++
++static void q35_host_get_pci_hole64_start(Object *obj, Visitor *v,
++                                          const char *name, void *opaque,
++                                          Error **errp)
++{
++    PCIHostState *h = PCI_HOST_BRIDGE(obj);
++    uint64_t hole64_start;
++
++    if (!h->bus) {
++        error_setg(errp, "PCI host bridge not realized");
++        return;
++    }
++    hole64_start = q35_host_get_pci_hole64_start_value(obj);
++    visit_type_uint64(v, name, &hole64_start, errp);
++}
++
++/*
++ * The 64bit PCI hole end is set by the Guest firmware
++ * as the address of the last 64bit PCI MEM resource.
++ * Then it is expanded to the PCI_HOST_PROP_PCI_HOLE64_SIZE
++ * that can be configured by the user.
++ */
++static void q35_host_get_pci_hole64_end(Object *obj, Visitor *v,
++                                        const char *name, void *opaque,
++                                        Error **errp)
++{
++    PCIHostState *h = PCI_HOST_BRIDGE(obj);
++    Q35PCIHost *s = Q35_HOST_DEVICE(obj);
++    uint64_t hole64_start;
++    Range w64;
++    uint64_t value, hole64_end;
++
++    if (!h->bus) {
++        error_setg(errp, "PCI host bridge not realized");
++        return;
++    }
++    hole64_start = q35_host_get_pci_hole64_start_value(obj);
++    pci_bus_get_w64_range(h->bus, &w64);
++    value = range_is_empty(&w64) ? 0 : range_upb(&w64) + 1;
++    hole64_end = ROUND_UP(hole64_start + s->mch.pci_hole64_size, 1ULL << 30);
++    if (s->pci_hole64_fix && value < hole64_end) {
++        value = hole64_end;
++    }
++    visit_type_uint64(v, name, &value, errp);
++}
++
++/*
++ * NOTE: setting defaults for the mch.* fields in this table
++ * doesn't work, because mch is a separate QOM object that is
++ * zeroed by the object_initialize(&s->mch, ...) call inside
++ * q35_host_initfn().  The default values for those
++ * properties need to be initialized manually by
++ * q35_host_initfn() after the object_initialize() call.
++ */
++static const Property q35_host_props[] = {
++    DEFINE_PROP_UINT64(PCIE_HOST_MCFG_BASE, Q35PCIHost, parent_obj.base_addr,
++                        MCH_HOST_BRIDGE_PCIEXBAR_DEFAULT),
++    DEFINE_PROP_SIZE(PCI_HOST_PROP_PCI_HOLE64_SIZE, Q35PCIHost,
++                     mch.pci_hole64_size, Q35_PCI_HOST_HOLE64_SIZE_DEFAULT),
++    DEFINE_PROP_SIZE(PCI_HOST_BELOW_4G_MEM_SIZE, Q35PCIHost,
++                     mch.below_4g_mem_size, 0),
++    DEFINE_PROP_SIZE(PCI_HOST_ABOVE_4G_MEM_SIZE, Q35PCIHost,
++                     mch.above_4g_mem_size, 0),
++    DEFINE_PROP_BOOL(PCI_HOST_PROP_SMM_RANGES, Q35PCIHost,
++                     mch.has_smm_ranges, true),
++    DEFINE_PROP_BOOL("x-pci-hole64-fix", Q35PCIHost, pci_hole64_fix, true),
++};
++
++static void q35_host_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIHostBridgeClass *hc = PCI_HOST_BRIDGE_CLASS(klass);
++
++    hc->root_bus_path = q35_host_root_bus_path;
++    dc->realize = q35_host_realize;
++    device_class_set_props(dc, q35_host_props);
++    /* Reason: needs to be wired up by pc_q35_init */
++    dc->user_creatable = false;
++    dc->fw_name = "pci";
++}
++
++static void q35_host_initfn(Object *obj)
++{
++    Q35PCIHost *s = Q35_HOST_DEVICE(obj);
++    PCIHostState *phb = PCI_HOST_BRIDGE(obj);
++    PCIExpressHost *pehb = PCIE_HOST_BRIDGE(obj);
++
++    memory_region_init_io(&phb->conf_mem, obj, &pci_host_conf_le_ops, phb,
++                          "pci-conf-idx", 4);
++    memory_region_init_io(&phb->data_mem, obj, &pci_host_data_le_ops, phb,
++                          "pci-conf-data", 4);
++
++    object_initialize_child(OBJECT(s), "mch", &s->mch, TYPE_MCH_PCI_DEVICE);
++    qdev_prop_set_int32(DEVICE(&s->mch), "addr", PCI_DEVFN(0, 0));
++    qdev_prop_set_bit(DEVICE(&s->mch), "multifunction", false);
++    /* mch's object_initialize resets the default value, set it again */
++    qdev_prop_set_uint64(DEVICE(s), PCI_HOST_PROP_PCI_HOLE64_SIZE,
++                         Q35_PCI_HOST_HOLE64_SIZE_DEFAULT);
++
++    object_property_add(obj, PCI_HOST_PROP_PCI_HOLE_START, "uint32",
++                        q35_host_get_pci_hole_start,
++                        NULL, NULL, NULL);
++
++    object_property_add(obj, PCI_HOST_PROP_PCI_HOLE_END, "uint32",
++                        q35_host_get_pci_hole_end,
++                        NULL, NULL, NULL);
++
++    object_property_add(obj, PCI_HOST_PROP_PCI_HOLE64_START, "uint64",
++                        q35_host_get_pci_hole64_start,
++                        NULL, NULL, NULL);
++
++    object_property_add(obj, PCI_HOST_PROP_PCI_HOLE64_END, "uint64",
++                        q35_host_get_pci_hole64_end,
++                        NULL, NULL, NULL);
++
++    object_property_add_uint64_ptr(obj, PCIE_HOST_MCFG_SIZE,
++                                   &pehb->size, OBJ_PROP_FLAG_READ);
++
++    object_property_add_link(obj, PCI_HOST_PROP_RAM_MEM, TYPE_MEMORY_REGION,
++                             (Object **) &s->mch.ram_memory,
++                             qdev_prop_allow_set_link_before_realize, 0);
++
++    object_property_add_link(obj, PCI_HOST_PROP_PCI_MEM, TYPE_MEMORY_REGION,
++                             (Object **) &s->mch.pci_address_space,
++                             qdev_prop_allow_set_link_before_realize, 0);
++
++    object_property_add_link(obj, PCI_HOST_PROP_SYSTEM_MEM, TYPE_MEMORY_REGION,
++                             (Object **) &s->mch.system_memory,
++                             qdev_prop_allow_set_link_before_realize, 0);
++
++    object_property_add_link(obj, PCI_HOST_PROP_IO_MEM, TYPE_MEMORY_REGION,
++                             (Object **) &s->mch.address_space_io,
++                             qdev_prop_allow_set_link_before_realize, 0);
++}
++
++static const TypeInfo q35_host_info = {
++    .name       = TYPE_Q35_HOST_DEVICE,
++    .parent     = TYPE_PCIE_HOST_BRIDGE,
++    .instance_size = sizeof(Q35PCIHost),
++    .instance_init = q35_host_initfn,
++    .class_init = q35_host_class_init,
++};
++
++/****************************************************************************
++ * MCH D0:F0
++ */
++
++static uint64_t blackhole_read(void *ptr, hwaddr reg, unsigned size)
++{
++    return 0xffffffff;
++}
++
++static void blackhole_write(void *opaque, hwaddr addr, uint64_t val,
++                            unsigned width)
++{
++    /* nothing */
++}
++
++static const MemoryRegionOps blackhole_ops = {
++    .read = blackhole_read,
++    .write = blackhole_write,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 4,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++/* PCIe MMCFG */
++static void mch_update_pciexbar(MCHPCIState *mch)
++{
++    PCIDevice *pci_dev = PCI_DEVICE(mch);
++    BusState *bus = qdev_get_parent_bus(DEVICE(mch));
++    PCIExpressHost *pehb = PCIE_HOST_BRIDGE(bus->parent);
++
++    uint64_t pciexbar;
++    int enable;
++    uint64_t addr;
++    uint64_t addr_mask;
++    uint32_t length;
++
++    pciexbar = pci_get_quad(pci_dev->config + MCH_HOST_BRIDGE_PCIEXBAR);
++    enable = pciexbar & MCH_HOST_BRIDGE_PCIEXBAREN;
++    addr_mask = MCH_HOST_BRIDGE_PCIEXBAR_ADMSK;
++    switch (pciexbar & MCH_HOST_BRIDGE_PCIEXBAR_LENGTH_MASK) {
++    case MCH_HOST_BRIDGE_PCIEXBAR_LENGTH_256M:
++        length = 256 * 1024 * 1024;
++        break;
++    case MCH_HOST_BRIDGE_PCIEXBAR_LENGTH_128M:
++        length = 128 * 1024 * 1024;
++        addr_mask |= MCH_HOST_BRIDGE_PCIEXBAR_128ADMSK;
++        break;
++    case MCH_HOST_BRIDGE_PCIEXBAR_LENGTH_64M:
++        length = 64 * 1024 * 1024;
++        addr_mask |= MCH_HOST_BRIDGE_PCIEXBAR_64ADMSK |
++            MCH_HOST_BRIDGE_PCIEXBAR_128ADMSK;
++        break;
++    case MCH_HOST_BRIDGE_PCIEXBAR_LENGTH_RVD:
++        qemu_log_mask(LOG_GUEST_ERROR, "Q35: Reserved PCIEXBAR LENGTH\n");
++        return;
++    default:
++        abort();
++    }
++    addr = pciexbar & addr_mask;
++    pcie_host_mmcfg_update(pehb, enable, addr, length);
++}
++
++/* PAM */
++static void mch_update_pam(MCHPCIState *mch)
++{
++    PCIDevice *pd = PCI_DEVICE(mch);
++    int i;
++
++    memory_region_transaction_begin();
++    for (i = 0; i < 13; i++) {
++        pam_update(&mch->pam_regions[i], i,
++                   pd->config[MCH_HOST_BRIDGE_PAM0 + DIV_ROUND_UP(i, 2)]);
++    }
++    memory_region_transaction_commit();
++}
++
++/* SMRAM */
++static void mch_update_smram(MCHPCIState *mch)
++{
++    PCIDevice *pd = PCI_DEVICE(mch);
++    bool h_smrame = (pd->config[MCH_HOST_BRIDGE_ESMRAMC] & MCH_HOST_BRIDGE_ESMRAMC_H_SMRAME);
++    uint32_t tseg_size;
++
++    /* implement SMRAM.D_LCK */
++    if (pd->config[MCH_HOST_BRIDGE_SMRAM] & MCH_HOST_BRIDGE_SMRAM_D_LCK) {
++        pd->config[MCH_HOST_BRIDGE_SMRAM] &= ~MCH_HOST_BRIDGE_SMRAM_D_OPEN;
++        pd->wmask[MCH_HOST_BRIDGE_SMRAM] = MCH_HOST_BRIDGE_SMRAM_WMASK_LCK;
++        pd->wmask[MCH_HOST_BRIDGE_ESMRAMC] = MCH_HOST_BRIDGE_ESMRAMC_WMASK_LCK;
++    }
++
++    memory_region_transaction_begin();
++
++    if (pd->config[MCH_HOST_BRIDGE_SMRAM] & SMRAM_D_OPEN) {
++        /* Hide (!) low SMRAM if H_SMRAME = 1 */
++        memory_region_set_enabled(&mch->smram_region, h_smrame);
++        /* Show high SMRAM if H_SMRAME = 1 */
++        memory_region_set_enabled(&mch->open_high_smram, h_smrame);
++    } else {
++        /* Hide high SMRAM and low SMRAM */
++        memory_region_set_enabled(&mch->smram_region, true);
++        memory_region_set_enabled(&mch->open_high_smram, false);
++    }
++
++    if (pd->config[MCH_HOST_BRIDGE_SMRAM] & SMRAM_G_SMRAME) {
++        memory_region_set_enabled(&mch->low_smram, !h_smrame);
++        memory_region_set_enabled(&mch->high_smram, h_smrame);
++    } else {
++        memory_region_set_enabled(&mch->low_smram, false);
++        memory_region_set_enabled(&mch->high_smram, false);
++    }
++
++    if ((pd->config[MCH_HOST_BRIDGE_ESMRAMC] & MCH_HOST_BRIDGE_ESMRAMC_T_EN) &&
++        (pd->config[MCH_HOST_BRIDGE_SMRAM] & SMRAM_G_SMRAME)) {
++        switch (pd->config[MCH_HOST_BRIDGE_ESMRAMC] &
++                MCH_HOST_BRIDGE_ESMRAMC_TSEG_SZ_MASK) {
++        case MCH_HOST_BRIDGE_ESMRAMC_TSEG_SZ_1MB:
++            tseg_size = 1024 * 1024;
++            break;
++        case MCH_HOST_BRIDGE_ESMRAMC_TSEG_SZ_2MB:
++            tseg_size = 1024 * 1024 * 2;
++            break;
++        case MCH_HOST_BRIDGE_ESMRAMC_TSEG_SZ_8MB:
++            tseg_size = 1024 * 1024 * 8;
++            break;
++        default:
++            tseg_size = 1024 * 1024 * (uint32_t)mch->ext_tseg_mbytes;
++            break;
++        }
++    } else {
++        tseg_size = 0;
++    }
++    memory_region_del_subregion(mch->system_memory, &mch->tseg_blackhole);
++    memory_region_set_enabled(&mch->tseg_blackhole, tseg_size);
++    memory_region_set_size(&mch->tseg_blackhole, tseg_size);
++    memory_region_add_subregion_overlap(mch->system_memory,
++                                        mch->below_4g_mem_size - tseg_size,
++                                        &mch->tseg_blackhole, 1);
++
++    memory_region_set_enabled(&mch->tseg_window, tseg_size);
++    memory_region_set_size(&mch->tseg_window, tseg_size);
++    memory_region_set_address(&mch->tseg_window,
++                              mch->below_4g_mem_size - tseg_size);
++    memory_region_set_alias_offset(&mch->tseg_window,
++                                   mch->below_4g_mem_size - tseg_size);
++
++    memory_region_transaction_commit();
++}
++
++static void mch_update_ext_tseg_mbytes(MCHPCIState *mch)
++{
++    PCIDevice *pd = PCI_DEVICE(mch);
++    uint8_t *reg = pd->config + MCH_HOST_BRIDGE_EXT_TSEG_MBYTES;
++
++    if (mch->ext_tseg_mbytes > 0 &&
++        pci_get_word(reg) == MCH_HOST_BRIDGE_EXT_TSEG_MBYTES_QUERY) {
++        pci_set_word(reg, mch->ext_tseg_mbytes);
++    }
++}
++
++static void mch_update_smbase_smram(MCHPCIState *mch)
++{
++    PCIDevice *pd = PCI_DEVICE(mch);
++    uint8_t *reg = pd->config + MCH_HOST_BRIDGE_F_SMBASE;
++    bool lck;
++
++    if (!mch->has_smram_at_smbase) {
++        return;
++    }
++
++    if (*reg == MCH_HOST_BRIDGE_F_SMBASE_QUERY) {
++        pd->wmask[MCH_HOST_BRIDGE_F_SMBASE] = MCH_HOST_BRIDGE_F_SMBASE_LCK;
++        *reg = MCH_HOST_BRIDGE_F_SMBASE_IN_RAM;
++        return;
++    }
++
++    /*
++     * reg value can come from register write/reset/migration source,
++     * update wmask to be in sync with it regardless of source
++     */
++    if (*reg == MCH_HOST_BRIDGE_F_SMBASE_IN_RAM) {
++        pd->wmask[MCH_HOST_BRIDGE_F_SMBASE] = MCH_HOST_BRIDGE_F_SMBASE_LCK;
++        return;
++    }
++    if (*reg & MCH_HOST_BRIDGE_F_SMBASE_LCK) {
++        /* lock register at 0x2 and disable all writes */
++        pd->wmask[MCH_HOST_BRIDGE_F_SMBASE] = 0;
++        *reg = MCH_HOST_BRIDGE_F_SMBASE_LCK;
++    }
++
++    lck = *reg & MCH_HOST_BRIDGE_F_SMBASE_LCK;
++    memory_region_transaction_begin();
++    memory_region_set_enabled(&mch->smbase_blackhole, lck);
++    memory_region_set_enabled(&mch->smbase_window, lck);
++    memory_region_transaction_commit();
++}
++
++/* ---- alternate identity (x-alt-id / x-alt-model) ---- */
++
++static bool mch_alt_window(uint32_t off)
++{
++    return (off >= 0x60 && off < 0x70) || (off >= 0xb8 && off < 0xc0);
++}
++
++/* access [address, address+len) touches a forwarded window */
++static bool mch_alt_hits(MCHPCIState *mch, uint32_t address, int len)
++{
++    if (!mch->alt_on) {
++        return false;
++    }
++    for (int i = 0; i < len; i++) {
++        if (mch_alt_window(address + i)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void mch_alt_set_ident(MCHPCIState *mch, bool on)
++{
++    PCIDevice *d = PCI_DEVICE(mch);
++
++    memcpy(d->config, mch->q35_ident, sizeof(mch->q35_ident));
++    if (on) {
++        pci_set_word(d->config + PCI_VENDOR_ID, mch->alt_vid);
++        pci_set_word(d->config + PCI_DEVICE_ID, mch->alt_did);
++        pci_set_byte(d->config + PCI_REVISION_ID, mch->alt_rev);
++        if (mch->alt_has_ss) {
++            pci_set_word(d->config + PCI_SUBSYSTEM_VENDOR_ID, mch->alt_ssvid);
++            pci_set_word(d->config + PCI_SUBSYSTEM_ID, mch->alt_ssid);
++        }
++    }
++    /* keep the live command/status bytes */
++    mch->alt_on = on;
++}
++
++static uint32_t mch_read_config(PCIDevice *d, uint32_t address, int len)
++{
++    MCHPCIState *mch = MCH_PCI_DEVICE(d);
++    uint32_t v = 0;
++
++    if (!mch_alt_hits(mch, address, len)) {
++        return pci_default_read_config(d, address, len);
++    }
++    if (mch_alt_window(address) && mch_alt_window(address + len - 1) &&
++        (address & ~0xfu) == ((address + len - 1) & ~0xfu)) {
++        return mch->alt_read ? mch->alt_read(mch->alt_opaque, address, len)
++                             : 0;
++    }
++    for (int i = 0; i < len; i++) {     /* straddles a window edge */
++        uint32_t b = mch_alt_window(address + i)
++            ? (mch->alt_read ? mch->alt_read(mch->alt_opaque, address + i, 1)
++                             : 0)
++            : pci_default_read_config(d, address + i, 1);
++        v |= (b & 0xff) << (8 * i);
++    }
++    return v;
++}
++
++MCHPCIState *mch_find(void)
++{
++    return MCH_PCI_DEVICE(object_resolve_path_type("", TYPE_MCH_PCI_DEVICE,
++                                                   NULL));
++}
++
++bool mch_alt_bind(MCHPCIState *mch, const char *id,
++                  uint32_t (*rd)(void *opaque, uint32_t off, int len),
++                  void (*wr)(void *opaque, uint32_t off, int len, uint32_t val),
++                  void *opaque)
++{
++    if (!mch || !mch->alt_id || !mch->alt_model || !id ||
++        strcmp(mch->alt_model, id) || mch->alt_opaque) {
++        return false;
++    }
++    mch->alt_read = rd;
++    mch->alt_write = wr;
++    mch->alt_opaque = opaque;
++    return true;
++}
++
++int mch_alt_switch(MCHPCIState *mch, void *opaque, bool on)
++{
++    if (!mch || !opaque || mch->alt_opaque != opaque) {
++        return -1;
++    }
++    if (mch->alt_on != on) {
++        uint16_t cmd = pci_get_word(PCI_DEVICE(mch)->config + PCI_COMMAND);
++        uint16_t sts = pci_get_word(PCI_DEVICE(mch)->config + PCI_STATUS);
++
++        mch_alt_set_ident(mch, on);
++        pci_set_word(PCI_DEVICE(mch)->config + PCI_COMMAND, cmd);
++        pci_set_word(PCI_DEVICE(mch)->config + PCI_STATUS, sts);
++    }
++    return 0;
++}
++
++static void mch_alt_machine_done(Notifier *n, void *data)
++{
++    MCHPCIState *mch = mch_find();
++
++    if (mch && mch->alt_id && !mch->alt_opaque) {
++        error_report("mch: x-alt-model '%s' names no fsc model device",
++                     mch->alt_model);
++        exit(1);
++    }
++}
++
++static Notifier mch_alt_done = { .notify = mch_alt_machine_done };
++
++static bool mch_alt_parse(MCHPCIState *mch, Error **errp)
++{
++    unsigned v[5];
++    char tail;
++    int n;
++
++    if (!mch->alt_id && !mch->alt_model) {
++        return true;
++    }
++    if (!mch->alt_id || !mch->alt_model) {
++        error_setg(errp, "mch: x-alt-id and x-alt-model go together");
++        return false;
++    }
++    n = sscanf(mch->alt_id, "%x:%x:%x:%x:%x%c", &v[0], &v[1], &v[2], &v[3],
++               &v[4], &tail);
++    if ((n != 2 && n != 3 && n != 5) || v[0] > 0xffff || v[0] == 0 ||
++        v[1] > 0xffff || (n >= 3 && v[2] > 0xff) ||
++        (n == 5 && (v[3] > 0xffff || v[4] > 0xffff))) {
++        error_setg(errp, "mch: x-alt-id '%s': want VVVV:DDDD[:RR[:SSVV:SSID]] "
++                   "(hex)", mch->alt_id);
++        return false;
++    }
++    mch->alt_vid = v[0];
++    mch->alt_did = v[1];
++    mch->alt_rev = n >= 3 ? v[2] : 0;
++    mch->alt_has_ss = n == 5;
++    mch->alt_ssvid = n == 5 ? v[3] : 0;
++    mch->alt_ssid = n == 5 ? v[4] : 0;
++    qemu_add_machine_init_done_notifier(&mch_alt_done);
++    return true;
++}
++
++static void mch_write_config(PCIDevice *d,
++                              uint32_t address, uint32_t val, int len)
++{
++    MCHPCIState *mch = MCH_PCI_DEVICE(d);
++
++    if (mch_alt_hits(mch, address, len)) {
++        for (int i = 0; i < len; i++) {
++            uint32_t b = (val >> (8 * i)) & 0xff;
++
++            if (!mch_alt_window(address + i)) {
++                mch_write_config(d, address + i, b, 1);
++            } else if (mch->alt_write) {
++                /* whole access inside one window: pass it on as one */
++                if (i == 0 && mch_alt_window(address + len - 1) &&
++                    (address & ~0xfu) == ((address + len - 1) & ~0xfu)) {
++                    mch->alt_write(mch->alt_opaque, address, len, val);
++                    return;
++                }
++                mch->alt_write(mch->alt_opaque, address + i, 1, b);
++            }
++        }
++        return;
++    }
++
++    pci_default_write_config(d, address, val, len);
++
++    if (ranges_overlap(address, len, MCH_HOST_BRIDGE_PAM0,
++                       MCH_HOST_BRIDGE_PAM_SIZE)) {
++        mch_update_pam(mch);
++    }
++
++    if (ranges_overlap(address, len, MCH_HOST_BRIDGE_PCIEXBAR,
++                       MCH_HOST_BRIDGE_PCIEXBAR_SIZE)) {
++        mch_update_pciexbar(mch);
++    }
++
++    if (mch->has_smm_ranges) {
++        if (ranges_overlap(address, len, MCH_HOST_BRIDGE_SMRAM,
++                           MCH_HOST_BRIDGE_SMRAM_SIZE)) {
++            mch_update_smram(mch);
++        }
++
++        if (ranges_overlap(address, len, MCH_HOST_BRIDGE_EXT_TSEG_MBYTES,
++                           MCH_HOST_BRIDGE_EXT_TSEG_MBYTES_SIZE)) {
++            mch_update_ext_tseg_mbytes(mch);
++        }
++
++        if (ranges_overlap(address, len, MCH_HOST_BRIDGE_F_SMBASE, 1)) {
++            mch_update_smbase_smram(mch);
++        }
++    }
++}
++
++static void mch_update(MCHPCIState *mch)
++{
++    mch_update_pciexbar(mch);
++
++    mch_update_pam(mch);
++    if (mch->has_smm_ranges) {
++        mch_update_smram(mch);
++        mch_update_ext_tseg_mbytes(mch);
++        mch_update_smbase_smram(mch);
++    }
++
++    /*
++     * pci hole goes from end-of-low-ram to io-apic.
++     * mmconfig will be excluded by the dsdt builder.
++     */
++    range_set_bounds(&mch->pci_hole,
++                     mch->below_4g_mem_size,
++                     IO_APIC_DEFAULT_ADDRESS - 1);
++}
++
++static int mch_post_load(void *opaque, int version_id)
++{
++    MCHPCIState *mch = opaque;
++    mch_update(mch);
++    return 0;
++}
++
++static const VMStateDescription vmstate_mch = {
++    .name = "mch",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .post_load = mch_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_PCI_DEVICE(parent_obj, MCHPCIState),
++        /* Used to be smm_enabled, which was basically always zero because
++         * SeaBIOS hardly uses SMM.  SMRAM is now handled by CPU code.
++         */
++        VMSTATE_UNUSED(1),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void mch_reset(DeviceState *qdev)
++{
++    PCIDevice *d = PCI_DEVICE(qdev);
++    MCHPCIState *mch = MCH_PCI_DEVICE(d);
++
++    pci_set_quad(d->config + MCH_HOST_BRIDGE_PCIEXBAR,
++                 MCH_HOST_BRIDGE_PCIEXBAR_DEFAULT);
++
++    if (mch->has_smm_ranges) {
++        d->config[MCH_HOST_BRIDGE_SMRAM] = MCH_HOST_BRIDGE_SMRAM_DEFAULT;
++        d->config[MCH_HOST_BRIDGE_ESMRAMC] = MCH_HOST_BRIDGE_ESMRAMC_DEFAULT;
++        d->wmask[MCH_HOST_BRIDGE_SMRAM] = MCH_HOST_BRIDGE_SMRAM_WMASK;
++        d->wmask[MCH_HOST_BRIDGE_ESMRAMC] = MCH_HOST_BRIDGE_ESMRAMC_WMASK;
++
++        if (mch->ext_tseg_mbytes > 0) {
++            pci_set_word(d->config + MCH_HOST_BRIDGE_EXT_TSEG_MBYTES,
++                        MCH_HOST_BRIDGE_EXT_TSEG_MBYTES_QUERY);
++        }
++
++        d->config[MCH_HOST_BRIDGE_F_SMBASE] = 0;
++        d->wmask[MCH_HOST_BRIDGE_F_SMBASE] = 0xff;
++    }
++
++    if (mch->alt_on) {          /* firmware runs again: Q35 */
++        mch_alt_switch(mch, mch->alt_opaque, false);
++    }
++    mch_update(mch);
++}
++
++static void mch_init_smram_regions(MCHPCIState *mch)
++{
++    /* Initialize all the SMRAM specific MemoryRegions */
++    memory_region_init_alias(&mch->open_high_smram, OBJECT(mch), "smram-open-high",
++                             mch->ram_memory, MCH_HOST_BRIDGE_SMRAM_C_BASE,
++                             MCH_HOST_BRIDGE_SMRAM_C_SIZE);
++    memory_region_add_subregion_overlap(mch->system_memory, 0xfeda0000,
++                                        &mch->open_high_smram, 1);
++    memory_region_set_enabled(&mch->open_high_smram, false);
++
++    /* smram, as seen by SMM CPUs */
++    memory_region_init(&mch->smram, OBJECT(mch), "smram", 4 * GiB);
++    memory_region_set_enabled(&mch->smram, true);
++    memory_region_init_alias(&mch->low_smram, OBJECT(mch), "smram-low",
++                             mch->ram_memory, MCH_HOST_BRIDGE_SMRAM_C_BASE,
++                             MCH_HOST_BRIDGE_SMRAM_C_SIZE);
++    memory_region_set_enabled(&mch->low_smram, true);
++    memory_region_add_subregion(&mch->smram, MCH_HOST_BRIDGE_SMRAM_C_BASE,
++                                &mch->low_smram);
++    memory_region_init_alias(&mch->high_smram, OBJECT(mch), "smram-high",
++                             mch->ram_memory, MCH_HOST_BRIDGE_SMRAM_C_BASE,
++                             MCH_HOST_BRIDGE_SMRAM_C_SIZE);
++    memory_region_set_enabled(&mch->high_smram, true);
++    memory_region_add_subregion(&mch->smram, 0xfeda0000, &mch->high_smram);
++
++    memory_region_init_io(&mch->tseg_blackhole, OBJECT(mch),
++                          &blackhole_ops, NULL,
++                          "tseg-blackhole", 0);
++    memory_region_set_enabled(&mch->tseg_blackhole, false);
++    memory_region_add_subregion_overlap(mch->system_memory,
++                                        mch->below_4g_mem_size,
++                                        &mch->tseg_blackhole, 1);
++
++    memory_region_init_alias(&mch->tseg_window, OBJECT(mch), "tseg-window",
++                             mch->ram_memory, mch->below_4g_mem_size, 0);
++    memory_region_set_enabled(&mch->tseg_window, false);
++    memory_region_add_subregion(&mch->smram, mch->below_4g_mem_size,
++                                &mch->tseg_window);
++
++    /*
++     * This is not what hardware does, so it's QEMU specific hack.
++     * See commit message for details.
++     */
++    memory_region_init_io(&mch->smbase_blackhole, OBJECT(mch), &blackhole_ops,
++                          NULL, "smbase-blackhole",
++                          MCH_HOST_BRIDGE_SMBASE_SIZE);
++    memory_region_set_enabled(&mch->smbase_blackhole, false);
++    memory_region_add_subregion_overlap(mch->system_memory,
++                                        MCH_HOST_BRIDGE_SMBASE_ADDR,
++                                        &mch->smbase_blackhole, 1);
++
++    memory_region_init_alias(&mch->smbase_window, OBJECT(mch),
++                             "smbase-window", mch->ram_memory,
++                             MCH_HOST_BRIDGE_SMBASE_ADDR,
++                             MCH_HOST_BRIDGE_SMBASE_SIZE);
++    memory_region_set_enabled(&mch->smbase_window, false);
++    memory_region_add_subregion(&mch->smram, MCH_HOST_BRIDGE_SMBASE_ADDR,
++                                &mch->smbase_window);
++}
++
++static void mch_realize(PCIDevice *d, Error **errp)
++{
++    int i;
++    MCHPCIState *mch = MCH_PCI_DEVICE(d);
++
++    if (!mch_alt_parse(mch, errp)) {
++        return;
++    }
++    memcpy(mch->q35_ident, d->config, sizeof(mch->q35_ident));
++    if (mch->ext_tseg_mbytes > MCH_HOST_BRIDGE_EXT_TSEG_MBYTES_MAX) {
++        error_setg(errp, "invalid extended-tseg-mbytes value: %" PRIu16,
++                   mch->ext_tseg_mbytes);
++        return;
++    }
++
++    /* setup pci memory mapping */
++    pc_pci_as_mapping_init(mch->system_memory, mch->pci_address_space);
++
++    /* PAM */
++    init_pam(&mch->pam_regions[0], OBJECT(mch), mch->ram_memory,
++             mch->system_memory, mch->pci_address_space,
++             PAM_BIOS_BASE, PAM_BIOS_SIZE);
++    for (i = 0; i < ARRAY_SIZE(mch->pam_regions) - 1; ++i) {
++        init_pam(&mch->pam_regions[i + 1], OBJECT(mch), mch->ram_memory,
++                 mch->system_memory, mch->pci_address_space,
++                 PAM_EXPAN_BASE + i * PAM_EXPAN_SIZE, PAM_EXPAN_SIZE);
++    }
++
++    /*
++     * This memory region looks like it's SMM specific, but it is not.
++     * It's an alias that makes the pci_address_space appear in system
++     * memory at the SMRAM_C_BASE address. The alias is enabled when the
++     * CPU should not see SMRAM, and *disabled* when the low SMRAM should be
++     * visible. So for non-SMM configs we need to create the alias, and
++     * leave it permanently enabled.
++     */
++    memory_region_init_alias(&mch->smram_region, OBJECT(mch), "smram-region",
++                             mch->pci_address_space, MCH_HOST_BRIDGE_SMRAM_C_BASE,
++                             MCH_HOST_BRIDGE_SMRAM_C_SIZE);
++    memory_region_add_subregion_overlap(mch->system_memory, MCH_HOST_BRIDGE_SMRAM_C_BASE,
++                                        &mch->smram_region, 1);
++    memory_region_set_enabled(&mch->smram_region, true);
++
++    if (mch->has_smm_ranges) {
++        mch_init_smram_regions(mch);
++        object_property_add_const_link(qdev_get_machine(), "smram",
++                                       OBJECT(&mch->smram));
++    }
++}
++
++static const Property mch_props[] = {
++    DEFINE_PROP_UINT16("extended-tseg-mbytes", MCHPCIState, ext_tseg_mbytes,
++                       64),
++    DEFINE_PROP_BOOL("smbase-smram", MCHPCIState, has_smram_at_smbase, true),
++    DEFINE_PROP_STRING("x-alt-id", MCHPCIState, alt_id),
++    DEFINE_PROP_STRING("x-alt-model", MCHPCIState, alt_model),
++};
++
++static void mch_class_init(ObjectClass *klass, const void *data)
++{
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    k->realize = mch_realize;
++    k->config_write = mch_write_config;
++    k->config_read = mch_read_config;
++    device_class_set_legacy_reset(dc, mch_reset);
++    device_class_set_props(dc, mch_props);
++    set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
++    dc->desc = "Host bridge";
++    dc->vmsd = &vmstate_mch;
++    k->vendor_id = PCI_VENDOR_ID_INTEL;
++    /*
++     * The 'q35' machine type implements an Intel Series 3 chipset,
++     * of which there are several variants. The key difference between
++     * the 82P35 MCH ('p35') and 82Q35 GMCH ('q35') variants is that
++     * the latter has an integrated graphics adapter. QEMU does not
++     * implement integrated graphics, so uses the PCI ID for the 82P35
++     * chipset.
++     */
++    k->device_id = PCI_DEVICE_ID_INTEL_P35_MCH;
++    k->revision = MCH_HOST_BRIDGE_REVISION_DEFAULT;
++    k->class_id = PCI_CLASS_BRIDGE_HOST;
++    /*
++     * PCI-facing part of the host bridge, not usable without the
++     * host-facing part, which can't be device_add'ed, yet.
++     */
++    dc->user_creatable = false;
++}
++
++static const TypeInfo mch_info = {
++    .name = TYPE_MCH_PCI_DEVICE,
++    .parent = TYPE_PCI_DEVICE,
++    .instance_size = sizeof(MCHPCIState),
++    .class_init = mch_class_init,
++    .interfaces = (const InterfaceInfo[]) {
++        { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++        { },
++    },
++};
++
++static void q35_register(void)
++{
++    type_register_static(&mch_info);
++    type_register_static(&q35_host_info);
++}
++
++type_init(q35_register);
+--- a/fakegpu/qemu/device/tree/include/hw/pci-host/q35.h
++++ b/fakegpu/qemu/device/tree/include/hw/pci-host/q35.h
+@@ -0,0 +1,221 @@
++/*
++ * q35.h
++ *
++ * Copyright (c) 2009 Isaku Yamahata <yamahata at valinux co jp>
++ *                    VA Linux Systems Japan K.K.
++ * Copyright (C) 2012 Jason Baron <jbaron@redhat.com>
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, see <http://www.gnu.org/licenses/>
++ */
++
++#ifndef HW_Q35_H
++#define HW_Q35_H
++
++#include "hw/pci/pci_device.h"
++#include "hw/pci/pcie_host.h"
++#include "hw/pci-host/pam.h"
++#include "qemu/units.h"
++#include "qemu/range.h"
++#include "qom/object.h"
++
++#define TYPE_Q35_HOST_DEVICE "q35-pcihost"
++OBJECT_DECLARE_SIMPLE_TYPE(Q35PCIHost, Q35_HOST_DEVICE)
++
++#define TYPE_MCH_PCI_DEVICE "mch"
++OBJECT_DECLARE_SIMPLE_TYPE(MCHPCIState, MCH_PCI_DEVICE)
++
++struct MCHPCIState {
++    /*< private >*/
++    PCIDevice parent_obj;
++    /*< public >*/
++
++    MemoryRegion *ram_memory;
++    MemoryRegion *pci_address_space;
++    MemoryRegion *system_memory;
++    MemoryRegion *address_space_io;
++    PAMMemoryRegion pam_regions[PAM_REGIONS_COUNT];
++    MemoryRegion smram_region, open_high_smram;
++    MemoryRegion smram, low_smram, high_smram;
++    MemoryRegion tseg_blackhole, tseg_window;
++    MemoryRegion smbase_blackhole, smbase_window;
++    bool has_smram_at_smbase;
++    bool has_smm_ranges;
++    Range pci_hole;
++    uint64_t below_4g_mem_size;
++    uint64_t above_4g_mem_size;
++    uint64_t pci_hole64_size;
++    uint16_t ext_tseg_mbytes;
++
++    /*
++     * Alternate host-bridge identity (fsc, for AMD platform models): the
++     * firmware sees the Q35 MCH; a device model switches 00:00.0 to
++     * x-alt-id before the OS enumerates PCI and serves config 0x60-0x6f and
++     * 0xb8-0xbf from then on.  Every reset restores Q35.
++     */
++    char *alt_id;               /* x-alt-id: VVVV:DDDD[:RR[:SSVV:SSID]] */
++    char *alt_model;            /* x-alt-model: -device id= of the server */
++    bool alt_on;
++    bool alt_has_ss;
++    uint16_t alt_vid, alt_did, alt_ssvid, alt_ssid;
++    uint8_t alt_rev;
++    uint8_t q35_ident[0x30];    /* config 0x00-0x2f as realized */
++    uint32_t (*alt_read)(void *opaque, uint32_t off, int len);
++    void (*alt_write)(void *opaque, uint32_t off, int len, uint32_t val);
++    void *alt_opaque;
++};
++
++/*
++ * The MCH (NULL on a machine without one).  mch_alt_bind registers the
++ * config server if id is the MCH's x-alt-model (true), else returns false.
++ * mch_alt_switch: 0, or -1 if opaque is not the bound server.
++ */
++MCHPCIState *mch_find(void);
++bool mch_alt_bind(MCHPCIState *mch, const char *id,
++                  uint32_t (*rd)(void *opaque, uint32_t off, int len),
++                  void (*wr)(void *opaque, uint32_t off, int len, uint32_t val),
++                  void *opaque);
++int mch_alt_switch(MCHPCIState *mch, void *opaque, bool on);
++
++struct Q35PCIHost {
++    /*< private >*/
++    PCIExpressHost parent_obj;
++    /*< public >*/
++
++    bool pci_hole64_fix;
++    MCHPCIState mch;
++};
++
++#define Q35_MASK(bit, ms_bit, ls_bit) \
++((uint##bit##_t)(((1ULL << ((ms_bit) + 1)) - 1) & ~((1ULL << ls_bit) - 1)))
++
++/*
++ * gmch part
++ */
++
++/* PCI configuration */
++#define MCH_HOST_BRIDGE                        "MCH"
++
++#define MCH_HOST_BRIDGE_CONFIG_ADDR            0xcf8
++#define MCH_HOST_BRIDGE_CONFIG_DATA            0xcfc
++
++/* D0:F0 configuration space */
++#define MCH_HOST_BRIDGE_REVISION_DEFAULT       0x0
++
++#define MCH_HOST_BRIDGE_EXT_TSEG_MBYTES        0x50
++#define MCH_HOST_BRIDGE_EXT_TSEG_MBYTES_SIZE   2
++#define MCH_HOST_BRIDGE_EXT_TSEG_MBYTES_QUERY  0xffff
++#define MCH_HOST_BRIDGE_EXT_TSEG_MBYTES_MAX    0xfff
++
++#define MCH_HOST_BRIDGE_SMBASE_SIZE            (128 * KiB)
++#define MCH_HOST_BRIDGE_SMBASE_ADDR            0x30000
++#define MCH_HOST_BRIDGE_F_SMBASE               0x9c
++#define MCH_HOST_BRIDGE_F_SMBASE_QUERY         0xff
++#define MCH_HOST_BRIDGE_F_SMBASE_IN_RAM        0x01
++#define MCH_HOST_BRIDGE_F_SMBASE_LCK           0x02
++
++#define MCH_HOST_BRIDGE_PCIEXBAR               0x60    /* 64bit register */
++#define MCH_HOST_BRIDGE_PCIEXBAR_SIZE          8       /* 64bit register */
++#define MCH_HOST_BRIDGE_PCIEXBAR_DEFAULT       0xb0000000
++#define MCH_HOST_BRIDGE_PCIEXBAR_MAX           (0x10000000) /* 256M */
++#define MCH_HOST_BRIDGE_PCIEXBAR_ADMSK         Q35_MASK(64, 35, 28)
++#define MCH_HOST_BRIDGE_PCIEXBAR_128ADMSK      ((uint64_t)(1 << 27))
++#define MCH_HOST_BRIDGE_PCIEXBAR_64ADMSK       ((uint64_t)(1 << 26))
++#define MCH_HOST_BRIDGE_PCIEXBAR_LENGTH_MASK   ((uint64_t)(0x3 << 1))
++#define MCH_HOST_BRIDGE_PCIEXBAR_LENGTH_256M   ((uint64_t)(0x0 << 1))
++#define MCH_HOST_BRIDGE_PCIEXBAR_LENGTH_128M   ((uint64_t)(0x1 << 1))
++#define MCH_HOST_BRIDGE_PCIEXBAR_LENGTH_64M    ((uint64_t)(0x2 << 1))
++#define MCH_HOST_BRIDGE_PCIEXBAR_LENGTH_RVD    ((uint64_t)(0x3 << 1))
++#define MCH_HOST_BRIDGE_PCIEXBAREN             ((uint64_t)1)
++
++#define MCH_HOST_BRIDGE_PAM_NB                 7
++#define MCH_HOST_BRIDGE_PAM_SIZE               7
++#define MCH_HOST_BRIDGE_PAM0                   0x90
++#define MCH_HOST_BRIDGE_PAM_BIOS_AREA          0xf0000
++#define MCH_HOST_BRIDGE_PAM_AREA_SIZE          0x10000 /* 16KB */
++#define MCH_HOST_BRIDGE_PAM1                   0x91
++#define MCH_HOST_BRIDGE_PAM_EXPAN_AREA         0xc0000
++#define MCH_HOST_BRIDGE_PAM_EXPAN_SIZE         0x04000
++#define MCH_HOST_BRIDGE_PAM2                   0x92
++#define MCH_HOST_BRIDGE_PAM3                   0x93
++#define MCH_HOST_BRIDGE_PAM4                   0x94
++#define MCH_HOST_BRIDGE_PAM_EXBIOS_AREA        0xe0000
++#define MCH_HOST_BRIDGE_PAM_EXBIOS_SIZE        0x04000
++#define MCH_HOST_BRIDGE_PAM5                   0x95
++#define MCH_HOST_BRIDGE_PAM6                   0x96
++#define MCH_HOST_BRIDGE_PAM_WE_HI              ((uint8_t)(0x2 << 4))
++#define MCH_HOST_BRIDGE_PAM_RE_HI              ((uint8_t)(0x1 << 4))
++#define MCH_HOST_BRIDGE_PAM_HI_MASK            ((uint8_t)(0x3 << 4))
++#define MCH_HOST_BRIDGE_PAM_WE_LO              ((uint8_t)0x2)
++#define MCH_HOST_BRIDGE_PAM_RE_LO              ((uint8_t)0x1)
++#define MCH_HOST_BRIDGE_PAM_LO_MASK            ((uint8_t)0x3)
++#define MCH_HOST_BRIDGE_PAM_WE                 ((uint8_t)0x2)
++#define MCH_HOST_BRIDGE_PAM_RE                 ((uint8_t)0x1)
++#define MCH_HOST_BRIDGE_PAM_MASK               ((uint8_t)0x3)
++
++#define MCH_HOST_BRIDGE_SMRAM                  0x9d
++#define MCH_HOST_BRIDGE_SMRAM_SIZE             2
++#define MCH_HOST_BRIDGE_SMRAM_D_OPEN           ((uint8_t)(1 << 6))
++#define MCH_HOST_BRIDGE_SMRAM_D_CLS            ((uint8_t)(1 << 5))
++#define MCH_HOST_BRIDGE_SMRAM_D_LCK            ((uint8_t)(1 << 4))
++#define MCH_HOST_BRIDGE_SMRAM_G_SMRAME         ((uint8_t)(1 << 3))
++#define MCH_HOST_BRIDGE_SMRAM_C_BASE_SEG_MASK  ((uint8_t)0x7)
++#define MCH_HOST_BRIDGE_SMRAM_C_BASE_SEG       ((uint8_t)0x2)  /* hardwired to b010 */
++#define MCH_HOST_BRIDGE_SMRAM_C_BASE           0xa0000
++#define MCH_HOST_BRIDGE_SMRAM_C_END            0xc0000
++#define MCH_HOST_BRIDGE_SMRAM_C_SIZE           0x20000
++#define MCH_HOST_BRIDGE_UPPER_SYSTEM_BIOS_END  0x100000
++#define MCH_HOST_BRIDGE_SMRAM_DEFAULT           \
++    MCH_HOST_BRIDGE_SMRAM_C_BASE_SEG
++#define MCH_HOST_BRIDGE_SMRAM_WMASK             \
++    (MCH_HOST_BRIDGE_SMRAM_D_OPEN |             \
++     MCH_HOST_BRIDGE_SMRAM_D_CLS |              \
++     MCH_HOST_BRIDGE_SMRAM_D_LCK |              \
++     MCH_HOST_BRIDGE_SMRAM_G_SMRAME)
++#define MCH_HOST_BRIDGE_SMRAM_WMASK_LCK         \
++    MCH_HOST_BRIDGE_SMRAM_D_CLS
++
++#define MCH_HOST_BRIDGE_ESMRAMC                0x9e
++#define MCH_HOST_BRIDGE_ESMRAMC_H_SMRAME       ((uint8_t)(1 << 7))
++#define MCH_HOST_BRIDGE_ESMRAMC_E_SMERR        ((uint8_t)(1 << 6))
++#define MCH_HOST_BRIDGE_ESMRAMC_SM_CACHE       ((uint8_t)(1 << 5))
++#define MCH_HOST_BRIDGE_ESMRAMC_SM_L1          ((uint8_t)(1 << 4))
++#define MCH_HOST_BRIDGE_ESMRAMC_SM_L2          ((uint8_t)(1 << 3))
++#define MCH_HOST_BRIDGE_ESMRAMC_TSEG_SZ_MASK   ((uint8_t)(0x3 << 1))
++#define MCH_HOST_BRIDGE_ESMRAMC_TSEG_SZ_1MB    ((uint8_t)(0x0 << 1))
++#define MCH_HOST_BRIDGE_ESMRAMC_TSEG_SZ_2MB    ((uint8_t)(0x1 << 1))
++#define MCH_HOST_BRIDGE_ESMRAMC_TSEG_SZ_8MB    ((uint8_t)(0x2 << 1))
++#define MCH_HOST_BRIDGE_ESMRAMC_T_EN           ((uint8_t)1)
++#define MCH_HOST_BRIDGE_ESMRAMC_DEFAULT \
++    (MCH_HOST_BRIDGE_ESMRAMC_SM_CACHE | \
++     MCH_HOST_BRIDGE_ESMRAMC_SM_L1 |    \
++     MCH_HOST_BRIDGE_ESMRAMC_SM_L2)
++#define MCH_HOST_BRIDGE_ESMRAMC_WMASK               \
++    (MCH_HOST_BRIDGE_ESMRAMC_H_SMRAME |             \
++     MCH_HOST_BRIDGE_ESMRAMC_TSEG_SZ_MASK |         \
++     MCH_HOST_BRIDGE_ESMRAMC_T_EN)
++#define MCH_HOST_BRIDGE_ESMRAMC_WMASK_LCK     0
++
++/* D1:F0 PCIE* port*/
++#define MCH_PCIE_DEV                           1
++#define MCH_PCIE_FUNC                          0
++
++/*
++ * Arbitrary but unique BNF number for IOAPIC device.
++ *
++ * TODO: make sure there would have no conflict with real PCI bus
++ */
++#define Q35_PSEUDO_BUS_PLATFORM         (0xff)
++#define Q35_PSEUDO_DEVFN_IOAPIC         (0x00)
++
++#endif /* HW_Q35_H */
+--- a/fakegpu/qemu/device/tree/target/i386/tcg/system/misc_helper.c
++++ b/fakegpu/qemu/device/tree/target/i386/tcg/system/misc_helper.c
+@@ -0,0 +1,557 @@
++/*
++ *  x86 misc helpers - system code
++ *
++ *  Copyright (c) 2003 Fabrice Bellard
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/main-loop.h"
++#include "cpu.h"
++#include "exec/helper-proto.h"
++#include "accel/tcg/cpu-ldst.h"
++#include "accel/tcg/cpu-loop.h"
++#include "system/address-spaces.h"
++#include "system/memory.h"
++#include "exec/cputlb.h"
++#include "tcg/helper-tcg.h"
++#include "hw/i386/apic.h"
++
++/*
++ * Package C-state MSRs (PKG_CST_CONFIG_CONTROL, PCn residency counters),
++ * served by a device that models the package (hw/display/fsc_intel_gpu.c)
++ * when one is present.  Weak: absent in builds without that device.
++ * Returns false when it does not handle the MSR.
++ */
++bool fsc_pkg_msr_read(uint32_t msr, uint64_t *val) __attribute__((weak));
++
++void helper_outb(CPUX86State *env, uint32_t port, uint32_t data)
++{
++    address_space_stb(&address_space_io, port, data,
++                      cpu_get_mem_attrs(env), NULL);
++}
++
++target_ulong helper_inb(CPUX86State *env, uint32_t port)
++{
++    return address_space_ldub(&address_space_io, port,
++                              cpu_get_mem_attrs(env), NULL);
++}
++
++void helper_outw(CPUX86State *env, uint32_t port, uint32_t data)
++{
++    address_space_stw_le(&address_space_io, port, data,
++                         cpu_get_mem_attrs(env), NULL);
++}
++
++target_ulong helper_inw(CPUX86State *env, uint32_t port)
++{
++    return address_space_lduw_le(&address_space_io, port,
++                                 cpu_get_mem_attrs(env), NULL);
++}
++
++void helper_outl(CPUX86State *env, uint32_t port, uint32_t data)
++{
++    address_space_stl_le(&address_space_io, port, data,
++                         cpu_get_mem_attrs(env), NULL);
++}
++
++target_ulong helper_inl(CPUX86State *env, uint32_t port)
++{
++    return address_space_ldl_le(&address_space_io, port,
++                                cpu_get_mem_attrs(env), NULL);
++}
++
++target_ulong helper_read_cr8(CPUX86State *env)
++{
++    if (!(env->hflags2 & HF2_VINTR_MASK)) {
++        return cpu_get_apic_tpr(env_archcpu(env)->apic_state);
++    } else {
++        return env->int_ctl & V_TPR_MASK;
++    }
++}
++
++void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
++{
++    switch (reg) {
++    case 0:
++        /*
++        * If we reach this point, the CR0 write intercept is disabled.
++        * But we could still exit if the hypervisor has requested the selective
++        * intercept for bits other than TS and MP
++        */
++        if (cpu_svm_has_intercept(env, SVM_EXIT_CR0_SEL_WRITE) &&
++            ((env->cr[0] ^ t0) & ~(CR0_TS_MASK | CR0_MP_MASK))) {
++            cpu_vmexit(env, SVM_EXIT_CR0_SEL_WRITE, 0, GETPC());
++        }
++        cpu_x86_update_cr0(env, t0);
++        break;
++    case 3:
++        if ((env->efer & MSR_EFER_LMA) &&
++                (t0 & ((~0ULL) << env_archcpu(env)->phys_bits))) {
++            cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
++        }
++        if (!(env->efer & MSR_EFER_LMA)) {
++            t0 &= 0xffffffffUL;
++        }
++        cpu_x86_update_cr3(env, t0);
++        break;
++    case 4:
++        if (t0 & cr4_reserved_bits(env)) {
++            cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
++        }
++        if (((t0 ^ env->cr[4]) & CR4_LA57_MASK) &&
++            (env->hflags & HF_CS64_MASK)) {
++            raise_exception_ra(env, EXCP0D_GPF, GETPC());
++        }
++        cpu_x86_update_cr4(env, t0);
++        break;
++    case 8:
++        if (!(env->hflags2 & HF2_VINTR_MASK)) {
++            bql_lock();
++            cpu_set_apic_tpr(env_archcpu(env)->apic_state, t0);
++            bql_unlock();
++        }
++        env->int_ctl = (env->int_ctl & ~V_TPR_MASK) | (t0 & V_TPR_MASK);
++
++        CPUState *cs = env_cpu(env);
++        if (ctl_has_irq(env)) {
++            cpu_interrupt(cs, CPU_INTERRUPT_VIRQ);
++        } else {
++            cpu_reset_interrupt(cs, CPU_INTERRUPT_VIRQ);
++        }
++        break;
++    default:
++        env->cr[reg] = t0;
++        break;
++    }
++}
++
++void helper_wrmsr(CPUX86State *env)
++{
++    uint64_t val;
++    CPUState *cs = env_cpu(env);
++
++    cpu_svm_check_intercept_param(env, SVM_EXIT_MSR, 1, GETPC());
++
++    val = ((uint32_t)env->regs[R_EAX]) |
++        ((uint64_t)((uint32_t)env->regs[R_EDX]) << 32);
++
++    switch ((uint32_t)env->regs[R_ECX]) {
++    case MSR_IA32_SYSENTER_CS:
++        env->sysenter_cs = val & 0xffff;
++        break;
++    case MSR_IA32_SYSENTER_ESP:
++        env->sysenter_esp = val;
++        break;
++    case MSR_IA32_SYSENTER_EIP:
++        env->sysenter_eip = val;
++        break;
++    case MSR_IA32_APICBASE: {
++        int ret;
++
++        if (val & MSR_IA32_APICBASE_RESERVED) {
++            goto error;
++        }
++
++        ret = cpu_set_apic_base(env_archcpu(env)->apic_state, val);
++        if (ret < 0) {
++            goto error;
++        }
++        break;
++    }
++    case MSR_EFER:
++        {
++            uint64_t update_mask;
++
++            update_mask = 0;
++            if (env->features[FEAT_8000_0001_EDX] & CPUID_EXT2_SYSCALL) {
++                update_mask |= MSR_EFER_SCE;
++            }
++            if (env->features[FEAT_8000_0001_EDX] & CPUID_EXT2_LM) {
++                update_mask |= MSR_EFER_LME;
++            }
++            if (env->features[FEAT_8000_0001_EDX] & CPUID_EXT2_FFXSR) {
++                update_mask |= MSR_EFER_FFXSR;
++            }
++            if (env->features[FEAT_8000_0001_EDX] & CPUID_EXT2_NX) {
++                update_mask |= MSR_EFER_NXE;
++            }
++            if (env->features[FEAT_8000_0001_ECX] & CPUID_EXT3_SVM) {
++                update_mask |= MSR_EFER_SVME;
++            }
++            if (env->features[FEAT_8000_0001_EDX] & CPUID_EXT2_FFXSR) {
++                update_mask |= MSR_EFER_FFXSR;
++            }
++            cpu_load_efer(env, (env->efer & ~update_mask) |
++                          (val & update_mask));
++        }
++        break;
++    case MSR_STAR:
++        env->star = val;
++        break;
++    case MSR_PAT:
++        env->pat = val;
++        break;
++    case MSR_IA32_PKRS:
++        if (val & 0xFFFFFFFF00000000ull) {
++            goto error;
++        }
++        env->pkrs = val;
++        tlb_flush(cs);
++        break;
++    case MSR_VM_HSAVE_PA:
++        if (val & (0xfff | ((~0ULL) << env_archcpu(env)->phys_bits))) {
++            goto error;
++        }
++        env->vm_hsave = val;
++        break;
++#ifdef TARGET_X86_64
++    case MSR_LSTAR:
++        env->lstar = val;
++        break;
++    case MSR_CSTAR:
++        env->cstar = val;
++        break;
++    case MSR_FMASK:
++        env->fmask = val;
++        break;
++    case MSR_FSBASE:
++        env->segs[R_FS].base = val;
++        break;
++    case MSR_GSBASE:
++        env->segs[R_GS].base = val;
++        break;
++    case MSR_KERNELGSBASE:
++        env->kernelgsbase = val;
++        break;
++#endif
++    case MSR_MTRRphysBase(0):
++    case MSR_MTRRphysBase(1):
++    case MSR_MTRRphysBase(2):
++    case MSR_MTRRphysBase(3):
++    case MSR_MTRRphysBase(4):
++    case MSR_MTRRphysBase(5):
++    case MSR_MTRRphysBase(6):
++    case MSR_MTRRphysBase(7):
++        env->mtrr_var[((uint32_t)env->regs[R_ECX] -
++                       MSR_MTRRphysBase(0)) / 2].base = val;
++        break;
++    case MSR_MTRRphysMask(0):
++    case MSR_MTRRphysMask(1):
++    case MSR_MTRRphysMask(2):
++    case MSR_MTRRphysMask(3):
++    case MSR_MTRRphysMask(4):
++    case MSR_MTRRphysMask(5):
++    case MSR_MTRRphysMask(6):
++    case MSR_MTRRphysMask(7):
++        env->mtrr_var[((uint32_t)env->regs[R_ECX] -
++                       MSR_MTRRphysMask(0)) / 2].mask = val;
++        break;
++    case MSR_MTRRfix64K_00000:
++        env->mtrr_fixed[(uint32_t)env->regs[R_ECX] -
++                        MSR_MTRRfix64K_00000] = val;
++        break;
++    case MSR_MTRRfix16K_80000:
++    case MSR_MTRRfix16K_A0000:
++        env->mtrr_fixed[(uint32_t)env->regs[R_ECX] -
++                        MSR_MTRRfix16K_80000 + 1] = val;
++        break;
++    case MSR_MTRRfix4K_C0000:
++    case MSR_MTRRfix4K_C8000:
++    case MSR_MTRRfix4K_D0000:
++    case MSR_MTRRfix4K_D8000:
++    case MSR_MTRRfix4K_E0000:
++    case MSR_MTRRfix4K_E8000:
++    case MSR_MTRRfix4K_F0000:
++    case MSR_MTRRfix4K_F8000:
++        env->mtrr_fixed[(uint32_t)env->regs[R_ECX] -
++                        MSR_MTRRfix4K_C0000 + 3] = val;
++        break;
++    case MSR_MTRRdefType:
++        env->mtrr_deftype = val;
++        break;
++    case MSR_MCG_STATUS:
++        env->mcg_status = val;
++        break;
++    case MSR_MCG_CTL:
++        if ((env->mcg_cap & MCG_CTL_P)
++            && (val == 0 || val == ~(uint64_t)0)) {
++            env->mcg_ctl = val;
++        }
++        break;
++    case MSR_TSC_AUX:
++        env->tsc_aux = val;
++        break;
++    case MSR_IA32_MISC_ENABLE:
++        env->msr_ia32_misc_enable = val;
++        break;
++    case MSR_IA32_BNDCFGS:
++        /* FIXME: #GP if reserved bits are set.  */
++        /* FIXME: Extend highest implemented bit of linear address.  */
++        env->msr_bndcfgs = val;
++        cpu_sync_bndcs_hflags(env);
++        break;
++    case MSR_APIC_START ... MSR_APIC_END: {
++        int ret;
++        int index = (uint32_t)env->regs[R_ECX] - MSR_APIC_START;
++
++        bql_lock();
++        ret = apic_msr_write(env_archcpu(env)->apic_state, index, val);
++        bql_unlock();
++        if (ret < 0) {
++            goto error;
++        }
++
++        break;
++    }
++    default:
++        if ((uint32_t)env->regs[R_ECX] >= MSR_MC0_CTL
++            && (uint32_t)env->regs[R_ECX] < MSR_MC0_CTL +
++            (4 * env->mcg_cap & 0xff)) {
++            uint32_t offset = (uint32_t)env->regs[R_ECX] - MSR_MC0_CTL;
++            if ((offset & 0x3) != 0
++                || (val == 0 || val == ~(uint64_t)0)) {
++                env->mce_banks[offset] = val;
++            }
++            break;
++        }
++        /* XXX: exception? */
++        break;
++    }
++    return;
++error:
++    raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
++}
++
++void helper_rdmsr(CPUX86State *env)
++{
++    X86CPU *x86_cpu = env_archcpu(env);
++    uint64_t val;
++
++    cpu_svm_check_intercept_param(env, SVM_EXIT_MSR, 0, GETPC());
++
++    switch ((uint32_t)env->regs[R_ECX]) {
++    case MSR_IA32_SYSENTER_CS:
++        val = env->sysenter_cs;
++        break;
++    case MSR_IA32_SYSENTER_ESP:
++        val = env->sysenter_esp;
++        break;
++    case MSR_IA32_SYSENTER_EIP:
++        val = env->sysenter_eip;
++        break;
++    case MSR_IA32_APICBASE:
++        val = cpu_get_apic_base(env_archcpu(env)->apic_state);
++        break;
++    case MSR_EFER:
++        val = env->efer;
++        break;
++    case MSR_STAR:
++        val = env->star;
++        break;
++    case MSR_PAT:
++        val = env->pat;
++        break;
++    case MSR_IA32_PKRS:
++        val = env->pkrs;
++        break;
++    case MSR_VM_HSAVE_PA:
++        val = env->vm_hsave;
++        break;
++    case MSR_IA32_PERF_STATUS:
++        /* tsc_increment_by_tick */
++        val = 1000ULL;
++        /* CPU multiplier */
++        val |= (((uint64_t)4ULL) << 40);
++        break;
++#ifdef TARGET_X86_64
++    case MSR_LSTAR:
++        val = env->lstar;
++        break;
++    case MSR_CSTAR:
++        val = env->cstar;
++        break;
++    case MSR_FMASK:
++        val = env->fmask;
++        break;
++    case MSR_FSBASE:
++        val = env->segs[R_FS].base;
++        break;
++    case MSR_GSBASE:
++        val = env->segs[R_GS].base;
++        break;
++    case MSR_KERNELGSBASE:
++        val = env->kernelgsbase;
++        break;
++    case MSR_TSC_AUX:
++        val = env->tsc_aux;
++        break;
++#endif
++    case MSR_SMI_COUNT:
++        val = env->msr_smi_count;
++        break;
++    case MSR_MTRRphysBase(0):
++    case MSR_MTRRphysBase(1):
++    case MSR_MTRRphysBase(2):
++    case MSR_MTRRphysBase(3):
++    case MSR_MTRRphysBase(4):
++    case MSR_MTRRphysBase(5):
++    case MSR_MTRRphysBase(6):
++    case MSR_MTRRphysBase(7):
++        val = env->mtrr_var[((uint32_t)env->regs[R_ECX] -
++                             MSR_MTRRphysBase(0)) / 2].base;
++        break;
++    case MSR_MTRRphysMask(0):
++    case MSR_MTRRphysMask(1):
++    case MSR_MTRRphysMask(2):
++    case MSR_MTRRphysMask(3):
++    case MSR_MTRRphysMask(4):
++    case MSR_MTRRphysMask(5):
++    case MSR_MTRRphysMask(6):
++    case MSR_MTRRphysMask(7):
++        val = env->mtrr_var[((uint32_t)env->regs[R_ECX] -
++                             MSR_MTRRphysMask(0)) / 2].mask;
++        break;
++    case MSR_MTRRfix64K_00000:
++        val = env->mtrr_fixed[0];
++        break;
++    case MSR_MTRRfix16K_80000:
++    case MSR_MTRRfix16K_A0000:
++        val = env->mtrr_fixed[(uint32_t)env->regs[R_ECX] -
++                              MSR_MTRRfix16K_80000 + 1];
++        break;
++    case MSR_MTRRfix4K_C0000:
++    case MSR_MTRRfix4K_C8000:
++    case MSR_MTRRfix4K_D0000:
++    case MSR_MTRRfix4K_D8000:
++    case MSR_MTRRfix4K_E0000:
++    case MSR_MTRRfix4K_E8000:
++    case MSR_MTRRfix4K_F0000:
++    case MSR_MTRRfix4K_F8000:
++        val = env->mtrr_fixed[(uint32_t)env->regs[R_ECX] -
++                              MSR_MTRRfix4K_C0000 + 3];
++        break;
++    case MSR_MTRRdefType:
++        val = env->mtrr_deftype;
++        break;
++    case MSR_MTRRcap:
++        if (env->features[FEAT_1_EDX] & CPUID_MTRR) {
++            val = MSR_MTRRcap_VCNT | MSR_MTRRcap_FIXRANGE_SUPPORT |
++                MSR_MTRRcap_WC_SUPPORTED;
++        } else {
++            /* XXX: exception? */
++            val = 0;
++        }
++        break;
++    case MSR_MCG_CAP:
++        val = env->mcg_cap;
++        break;
++    case MSR_MCG_CTL:
++        if (env->mcg_cap & MCG_CTL_P) {
++            val = env->mcg_ctl;
++        } else {
++            val = 0;
++        }
++        break;
++    case MSR_MCG_STATUS:
++        val = env->mcg_status;
++        break;
++    case MSR_IA32_MISC_ENABLE:
++        val = env->msr_ia32_misc_enable;
++        break;
++    case MSR_IA32_BNDCFGS:
++        val = env->msr_bndcfgs;
++        break;
++     case MSR_IA32_UCODE_REV:
++        val = x86_cpu->ucode_rev;
++        break;
++    case MSR_CORE_THREAD_COUNT: {
++        val = cpu_x86_get_msr_core_thread_count(x86_cpu);
++        break;
++    }
++    case MSR_APIC_START ... MSR_APIC_END: {
++        int ret;
++        int index = (uint32_t)env->regs[R_ECX] - MSR_APIC_START;
++
++        bql_lock();
++        ret = apic_msr_read(x86_cpu->apic_state, index, &val);
++        bql_unlock();
++        if (ret < 0) {
++            raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
++        }
++
++        break;
++    }
++    default:
++        if ((uint32_t)env->regs[R_ECX] >= MSR_MC0_CTL
++            && (uint32_t)env->regs[R_ECX] < MSR_MC0_CTL +
++            (4 * env->mcg_cap & 0xff)) {
++            uint32_t offset = (uint32_t)env->regs[R_ECX] - MSR_MC0_CTL;
++            val = env->mce_banks[offset];
++            break;
++        }
++        if (fsc_pkg_msr_read &&
++            fsc_pkg_msr_read((uint32_t)env->regs[R_ECX], &val)) {
++            break;
++        }
++        /* XXX: exception? */
++        val = 0;
++        break;
++    }
++    env->regs[R_EAX] = (uint32_t)(val);
++    env->regs[R_EDX] = (uint32_t)(val >> 32);
++}
++
++void helper_flush_page(CPUX86State *env, target_ulong addr)
++{
++    tlb_flush_page(env_cpu(env), addr);
++}
++
++G_NORETURN void helper_hlt(CPUX86State *env)
++{
++    CPUState *cs = env_cpu(env);
++
++    do_end_instruction(env);
++    cs->halted = 1;
++    cs->exception_index = EXCP_HLT;
++    cpu_loop_exit(cs);
++}
++
++void helper_monitor(CPUX86State *env, target_ulong ptr)
++{
++    if ((uint32_t)env->regs[R_ECX] != 0) {
++        raise_exception_ra(env, EXCP0D_GPF, GETPC());
++    }
++    /* XXX: store address? */
++    cpu_svm_check_intercept_param(env, SVM_EXIT_MONITOR, 0, GETPC());
++}
++
++G_NORETURN void helper_mwait(CPUX86State *env, int next_eip_addend)
++{
++    CPUState *cs = env_cpu(env);
++
++    if ((uint32_t)env->regs[R_ECX] != 0) {
++        raise_exception_ra(env, EXCP0D_GPF, GETPC());
++    }
++    cpu_svm_check_intercept_param(env, SVM_EXIT_MWAIT, 0, GETPC());
++    env->eip += next_eip_addend;
++
++    /* XXX: not complete but not completely erroneous */
++    if (cs->cpu_index != 0 || CPU_NEXT(cs) != NULL) {
++        helper_pause(env);
++    } else {
++        helper_hlt(env);
++    }
++}
+--- a/fakegpu/qemu/mkpatch.sh
++++ b/fakegpu/qemu/mkpatch.sh
+@@ -53,6 +53,14 @@
+ The graphics stolen-memory range (from the optional fakegpu_stolen_range
+ export, or the stolen-base/stolen-size properties) is carved out of E820 RAM
+ and added as E820_RESERVED before etc/e820 is handed to the firmware.
++target/i386 (TCG): package C-state MSRs (PKG_CST_CONFIG_CONTROL and the
++PKG_Cn_RESIDENCY counters) served by the device when a model exports
++fakegpu_pkg_cstate_limit: PC2/PC8/PC10 residency accrues in TSC ticks while
++every vCPU is halted, as deep as the shallowest model limit allows.
++hw/pci-host/q35: optional alternate host-bridge identity (mch.x-alt-id,
++mch.x-alt-model): firmware sees the Q35 MCH; a model switches 00:00.0 to e.g.
++an AMD root complex and serves config 0x60-0x6f / 0xb8-0xbf; reset restores
++Q35.
+ 
+ fakegpu_model.h and fsc_pci_model.h are not part of this patch: build.sh
+ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
+--- a/fakegpu/qemu/patches/0001-hw-display-add-fsc-intel-gpu.patch
++++ b/fakegpu/qemu/patches/0001-hw-display-add-fsc-intel-gpu.patch
+@@ -16,6 +16,14 @@
+ The graphics stolen-memory range (from the optional fakegpu_stolen_range
+ export, or the stolen-base/stolen-size properties) is carved out of E820 RAM
+ and added as E820_RESERVED before etc/e820 is handed to the firmware.
++target/i386 (TCG): package C-state MSRs (PKG_CST_CONFIG_CONTROL and the
++PKG_Cn_RESIDENCY counters) served by the device when a model exports
++fakegpu_pkg_cstate_limit: PC2/PC8/PC10 residency accrues in TSC ticks while
++every vCPU is halted, as deep as the shallowest model limit allows.
++hw/pci-host/q35: optional alternate host-bridge identity (mch.x-alt-id,
++mch.x-alt-model): firmware sees the Q35 MCH; a model switches 00:00.0 to e.g.
++an AMD root complex and serves config 0x60-0x6f / 0xb8-0xbf; reset restores
++Q35.
+ 
+ fakegpu_model.h and fsc_pci_model.h are not part of this patch: build.sh
+ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
+@@ -3169,6 +3177,231 @@
+                                                TYPE_ICH9_SMB_DEVICE);
+          pcms->smbus = I2C_BUS(qdev_get_child_bus(DEVICE(smb), "i2c"));
+  
++--- a/hw/pci-host/q35.c
+++++ b/hw/pci-host/q35.c
++@@ -37,6 +37,9 @@
++ #include "qapi/error.h"
++ #include "qapi/visitor.h"
++ #include "qemu/module.h"
+++#include "qemu/error-report.h"
+++#include "system/system.h"
+++#include "hw/core/boards.h"
++ 
++ /****************************************************************************
++  * Q35 host
++@@ -468,11 +471,174 @@
++     memory_region_transaction_commit();
++ }
++ 
+++/* ---- alternate identity (x-alt-id / x-alt-model) ---- */
+++
+++static bool mch_alt_window(uint32_t off)
+++{
+++    return (off >= 0x60 && off < 0x70) || (off >= 0xb8 && off < 0xc0);
+++}
+++
+++/* access [address, address+len) touches a forwarded window */
+++static bool mch_alt_hits(MCHPCIState *mch, uint32_t address, int len)
+++{
+++    if (!mch->alt_on) {
+++        return false;
+++    }
+++    for (int i = 0; i < len; i++) {
+++        if (mch_alt_window(address + i)) {
+++            return true;
+++        }
+++    }
+++    return false;
+++}
+++
+++static void mch_alt_set_ident(MCHPCIState *mch, bool on)
+++{
+++    PCIDevice *d = PCI_DEVICE(mch);
+++
+++    memcpy(d->config, mch->q35_ident, sizeof(mch->q35_ident));
+++    if (on) {
+++        pci_set_word(d->config + PCI_VENDOR_ID, mch->alt_vid);
+++        pci_set_word(d->config + PCI_DEVICE_ID, mch->alt_did);
+++        pci_set_byte(d->config + PCI_REVISION_ID, mch->alt_rev);
+++        if (mch->alt_has_ss) {
+++            pci_set_word(d->config + PCI_SUBSYSTEM_VENDOR_ID, mch->alt_ssvid);
+++            pci_set_word(d->config + PCI_SUBSYSTEM_ID, mch->alt_ssid);
+++        }
+++    }
+++    /* keep the live command/status bytes */
+++    mch->alt_on = on;
+++}
+++
+++static uint32_t mch_read_config(PCIDevice *d, uint32_t address, int len)
+++{
+++    MCHPCIState *mch = MCH_PCI_DEVICE(d);
+++    uint32_t v = 0;
+++
+++    if (!mch_alt_hits(mch, address, len)) {
+++        return pci_default_read_config(d, address, len);
+++    }
+++    if (mch_alt_window(address) && mch_alt_window(address + len - 1) &&
+++        (address & ~0xfu) == ((address + len - 1) & ~0xfu)) {
+++        return mch->alt_read ? mch->alt_read(mch->alt_opaque, address, len)
+++                             : 0;
+++    }
+++    for (int i = 0; i < len; i++) {     /* straddles a window edge */
+++        uint32_t b = mch_alt_window(address + i)
+++            ? (mch->alt_read ? mch->alt_read(mch->alt_opaque, address + i, 1)
+++                             : 0)
+++            : pci_default_read_config(d, address + i, 1);
+++        v |= (b & 0xff) << (8 * i);
+++    }
+++    return v;
+++}
+++
+++MCHPCIState *mch_find(void)
+++{
+++    return MCH_PCI_DEVICE(object_resolve_path_type("", TYPE_MCH_PCI_DEVICE,
+++                                                   NULL));
+++}
+++
+++bool mch_alt_bind(MCHPCIState *mch, const char *id,
+++                  uint32_t (*rd)(void *opaque, uint32_t off, int len),
+++                  void (*wr)(void *opaque, uint32_t off, int len, uint32_t val),
+++                  void *opaque)
+++{
+++    if (!mch || !mch->alt_id || !mch->alt_model || !id ||
+++        strcmp(mch->alt_model, id) || mch->alt_opaque) {
+++        return false;
+++    }
+++    mch->alt_read = rd;
+++    mch->alt_write = wr;
+++    mch->alt_opaque = opaque;
+++    return true;
+++}
+++
+++int mch_alt_switch(MCHPCIState *mch, void *opaque, bool on)
+++{
+++    if (!mch || !opaque || mch->alt_opaque != opaque) {
+++        return -1;
+++    }
+++    if (mch->alt_on != on) {
+++        uint16_t cmd = pci_get_word(PCI_DEVICE(mch)->config + PCI_COMMAND);
+++        uint16_t sts = pci_get_word(PCI_DEVICE(mch)->config + PCI_STATUS);
+++
+++        mch_alt_set_ident(mch, on);
+++        pci_set_word(PCI_DEVICE(mch)->config + PCI_COMMAND, cmd);
+++        pci_set_word(PCI_DEVICE(mch)->config + PCI_STATUS, sts);
+++    }
+++    return 0;
+++}
+++
+++static void mch_alt_machine_done(Notifier *n, void *data)
+++{
+++    MCHPCIState *mch = mch_find();
+++
+++    if (mch && mch->alt_id && !mch->alt_opaque) {
+++        error_report("mch: x-alt-model '%s' names no fsc model device",
+++                     mch->alt_model);
+++        exit(1);
+++    }
+++}
+++
+++static Notifier mch_alt_done = { .notify = mch_alt_machine_done };
+++
+++static bool mch_alt_parse(MCHPCIState *mch, Error **errp)
+++{
+++    unsigned v[5];
+++    char tail;
+++    int n;
+++
+++    if (!mch->alt_id && !mch->alt_model) {
+++        return true;
+++    }
+++    if (!mch->alt_id || !mch->alt_model) {
+++        error_setg(errp, "mch: x-alt-id and x-alt-model go together");
+++        return false;
+++    }
+++    n = sscanf(mch->alt_id, "%x:%x:%x:%x:%x%c", &v[0], &v[1], &v[2], &v[3],
+++               &v[4], &tail);
+++    if ((n != 2 && n != 3 && n != 5) || v[0] > 0xffff || v[0] == 0 ||
+++        v[1] > 0xffff || (n >= 3 && v[2] > 0xff) ||
+++        (n == 5 && (v[3] > 0xffff || v[4] > 0xffff))) {
+++        error_setg(errp, "mch: x-alt-id '%s': want VVVV:DDDD[:RR[:SSVV:SSID]] "
+++                   "(hex)", mch->alt_id);
+++        return false;
+++    }
+++    mch->alt_vid = v[0];
+++    mch->alt_did = v[1];
+++    mch->alt_rev = n >= 3 ? v[2] : 0;
+++    mch->alt_has_ss = n == 5;
+++    mch->alt_ssvid = n == 5 ? v[3] : 0;
+++    mch->alt_ssid = n == 5 ? v[4] : 0;
+++    qemu_add_machine_init_done_notifier(&mch_alt_done);
+++    return true;
+++}
+++
++ static void mch_write_config(PCIDevice *d,
++                               uint32_t address, uint32_t val, int len)
++ {
++     MCHPCIState *mch = MCH_PCI_DEVICE(d);
++ 
+++    if (mch_alt_hits(mch, address, len)) {
+++        for (int i = 0; i < len; i++) {
+++            uint32_t b = (val >> (8 * i)) & 0xff;
+++
+++            if (!mch_alt_window(address + i)) {
+++                mch_write_config(d, address + i, b, 1);
+++            } else if (mch->alt_write) {
+++                /* whole access inside one window: pass it on as one */
+++                if (i == 0 && mch_alt_window(address + len - 1) &&
+++                    (address & ~0xfu) == ((address + len - 1) & ~0xfu)) {
+++                    mch->alt_write(mch->alt_opaque, address, len, val);
+++                    return;
+++                }
+++                mch->alt_write(mch->alt_opaque, address + i, 1, b);
+++            }
+++        }
+++        return;
+++    }
+++
++     pci_default_write_config(d, address, val, len);
++ 
++     if (ranges_overlap(address, len, MCH_HOST_BRIDGE_PAM0,
++@@ -567,6 +733,9 @@
++         d->wmask[MCH_HOST_BRIDGE_F_SMBASE] = 0xff;
++     }
++ 
+++    if (mch->alt_on) {          /* firmware runs again: Q35 */
+++        mch_alt_switch(mch, mch->alt_opaque, false);
+++    }
++     mch_update(mch);
++ }
++ 
++@@ -635,6 +804,10 @@
++     int i;
++     MCHPCIState *mch = MCH_PCI_DEVICE(d);
++ 
+++    if (!mch_alt_parse(mch, errp)) {
+++        return;
+++    }
+++    memcpy(mch->q35_ident, d->config, sizeof(mch->q35_ident));
++     if (mch->ext_tseg_mbytes > MCH_HOST_BRIDGE_EXT_TSEG_MBYTES_MAX) {
++         error_setg(errp, "invalid extended-tseg-mbytes value: %" PRIu16,
++                    mch->ext_tseg_mbytes);
++@@ -680,6 +853,8 @@
++     DEFINE_PROP_UINT16("extended-tseg-mbytes", MCHPCIState, ext_tseg_mbytes,
++                        64),
++     DEFINE_PROP_BOOL("smbase-smram", MCHPCIState, has_smram_at_smbase, true),
+++    DEFINE_PROP_STRING("x-alt-id", MCHPCIState, alt_id),
+++    DEFINE_PROP_STRING("x-alt-model", MCHPCIState, alt_model),
++ };
++ 
++ static void mch_class_init(ObjectClass *klass, const void *data)
++@@ -689,6 +864,7 @@
++ 
++     k->realize = mch_realize;
++     k->config_write = mch_write_config;
+++    k->config_read = mch_read_config;
++     device_class_set_legacy_reset(dc, mch_reset);
++     device_class_set_props(dc, mch_props);
++     set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
+ --- a/hw/rtc/mc146818rtc.c
+ +++ b/hw/rtc/mc146818rtc.c
+ @@ -23,6 +23,7 @@
+@@ -3291,6 +3524,46 @@
+      bool sata_enabled;
+      bool hpet_enabled;
+      bool i8042_enabled;
++--- a/include/hw/pci-host/q35.h
+++++ b/include/hw/pci-host/q35.h
++@@ -56,8 +56,37 @@
++     uint64_t above_4g_mem_size;
++     uint64_t pci_hole64_size;
++     uint16_t ext_tseg_mbytes;
+++
+++    /*
+++     * Alternate host-bridge identity (fsc, for AMD platform models): the
+++     * firmware sees the Q35 MCH; a device model switches 00:00.0 to
+++     * x-alt-id before the OS enumerates PCI and serves config 0x60-0x6f and
+++     * 0xb8-0xbf from then on.  Every reset restores Q35.
+++     */
+++    char *alt_id;               /* x-alt-id: VVVV:DDDD[:RR[:SSVV:SSID]] */
+++    char *alt_model;            /* x-alt-model: -device id= of the server */
+++    bool alt_on;
+++    bool alt_has_ss;
+++    uint16_t alt_vid, alt_did, alt_ssvid, alt_ssid;
+++    uint8_t alt_rev;
+++    uint8_t q35_ident[0x30];    /* config 0x00-0x2f as realized */
+++    uint32_t (*alt_read)(void *opaque, uint32_t off, int len);
+++    void (*alt_write)(void *opaque, uint32_t off, int len, uint32_t val);
+++    void *alt_opaque;
++ };
++ 
+++/*
+++ * The MCH (NULL on a machine without one).  mch_alt_bind registers the
+++ * config server if id is the MCH's x-alt-model (true), else returns false.
+++ * mch_alt_switch: 0, or -1 if opaque is not the bound server.
+++ */
+++MCHPCIState *mch_find(void);
+++bool mch_alt_bind(MCHPCIState *mch, const char *id,
+++                  uint32_t (*rd)(void *opaque, uint32_t off, int len),
+++                  void (*wr)(void *opaque, uint32_t off, int len, uint32_t val),
+++                  void *opaque);
+++int mch_alt_switch(MCHPCIState *mch, void *opaque, bool on);
+++
++ struct Q35PCIHost {
++     /*< private >*/
++     PCIExpressHost parent_obj;
+ --- a/system/main.c
+ +++ b/system/main.c
+ @@ -66,8 +66,61 @@
+@@ -3355,9 +3628,37 @@
+      qemu_init(argc, argv);
+  
+      /*
++--- a/target/i386/tcg/system/misc_helper.c
+++++ b/target/i386/tcg/system/misc_helper.c
++@@ -29,6 +29,14 @@
++ #include "tcg/helper-tcg.h"
++ #include "hw/i386/apic.h"
++ 
+++/*
+++ * Package C-state MSRs (PKG_CST_CONFIG_CONTROL, PCn residency counters),
+++ * served by a device that models the package (hw/display/fsc_intel_gpu.c)
+++ * when one is present.  Weak: absent in builds without that device.
+++ * Returns false when it does not handle the MSR.
+++ */
+++bool fsc_pkg_msr_read(uint32_t msr, uint64_t *val) __attribute__((weak));
+++
++ void helper_outb(CPUX86State *env, uint32_t port, uint32_t data)
++ {
++     address_space_stb(&address_space_io, port, data,
++@@ -494,6 +502,10 @@
++             val = env->mce_banks[offset];
++             break;
++         }
+++        if (fsc_pkg_msr_read &&
+++            fsc_pkg_msr_read((uint32_t)env->regs[R_ECX], &val)) {
+++            break;
+++        }
++         /* XXX: exception? */
++         val = 0;
++         break;
+ --- /dev/null
+ +++ b/hw/display/fsc_intel_gpu.c
+-@@ -0,0 +1,3303 @@
++@@ -0,0 +1,3618 @@
+ +/*
+ + * fsc-pci-model: a PCI(e) device whose behaviour lives in a dlopen()ed
+ + * device model (e.g. the fsc fake-GPU model, built with NativeAOT).
+@@ -3399,6 +3700,11 @@
+ +#include "hw/core/irq.h"
+ +#include "hw/isa/isa.h"
+ +#include "system/replay.h"
+++#include "system/cpu-timers.h"
+++#include "exec/icount.h"
+++#include "system/tcg.h"
+++#include "system/reset.h"
+++#include "hw/core/cpu.h"
+ +#include "system/ramblock.h"
+ +#include "chardev/char-fe.h"
+ +#include "hw/acpi/acpi.h"
+@@ -3411,6 +3717,7 @@
+ +#include "system/memory.h"
+ +#include "system/system.h"
+ +#include "hw/i386/e820_memory_layout.h"
+++#include "hw/pci-host/q35.h"
+ +#include "qom/object.h"
+ +
+ +#include <dlfcn.h>
+@@ -3488,6 +3795,11 @@
+ +    typeof(fakegpu_lmem_info)     *lmem_info;      /* optional (draft 9) */
+ +    typeof(fakegpu_lmem_attach)   *lmem_attach;
+ +    typeof(fakegpu_lmem_bar_resized) *lmem_bar_resized;  /* optional */
+++    typeof(fakegpu_pkg_cstate_limit) *pkg_cstate_limit;  /* optional */
+++    typeof(fakegpu_hostcfg_read)  *hostcfg_read;   /* optional (draft 10) */
+++    typeof(fakegpu_hostcfg_write) *hostcfg_write;
+++    typeof(fakegpu_bar_ram_alias) *bar_ram_alias;  /* optional (draft 10) */
+++    typeof(fakegpu_stolen_attach) *stolen_attach;  /* optional (draft 10) */
+ +} FscModelApi;
+ +
+ +typedef struct FscBar {
+@@ -3496,6 +3808,9 @@
+ +    MemoryRegion mr;        /* MMIO to the model (the aperture's slow path) */
+ +    MemoryRegion container; /* aperture / MSI-X BARs: mr + overlays */
+ +    bool has_container;
+++    MemoryRegion ram_alias; /* fakegpu_bar_ram_alias: guest RAM on the BAR */
+++    bool has_ram_alias;
+++    uint64_t ra_off, ra_gpa, ra_len;
+ +} FscBar;
+ +
+ +#define FSC_AUX_MMIO_MAX 16
+@@ -3582,6 +3897,8 @@
+ +    QEMUTimer *timer;
+ +    Notifier exit_notifier;
+ +    bool exit_notifier_added;
+++    bool pkg_provider;      /* in fsc_pkg.providers */
+++    MCHPCIState *mch_alt;   /* bound as the MCH's x-alt-model */
+ +    bool started;
+ +
+ +    /* identity / logging (several instances per VM) */
+@@ -3599,9 +3916,11 @@
+ +    QEMUBH *net_flush_bh;
+ +    bool net_in_send;
+ +
+-+    /* auxiliary interrupt line: a GSI driven directly (ACPI Interrupt()) */
+-+    uint32_t aux_gsi;               /* property aux-gsi; UINT32_MAX = none */
+-+    qemu_irq aux_irq;
+++    /* auxiliary interrupt lines: GSIs driven directly (ACPI Interrupt()) */
+++#define FSC_AUX_GSI_N 4
+++    uint32_t aux_gsi[FSC_AUX_GSI_N]; /* aux-gsi, aux-gsi1..3; UINT32_MAX = none */
+++    qemu_irq aux_irq[FSC_AUX_GSI_N];
+++    bool aux_irq_any;
+ +    Notifier machine_done;
+ +    bool machine_done_added;
+ +
+@@ -3900,8 +4219,8 @@
+ +{
+ +    FscModel *s = opaque;
+ +
+-+    if (line == 0 && s->aux_irq) {
+-+        qemu_set_irq(s->aux_irq, level != 0);
+++    if (line >= 0 && line < FSC_AUX_GSI_N && s->aux_irq[line]) {
+++        qemu_set_irq(s->aux_irq[line], level != 0);
+ +    }
+ +}
+ +
+@@ -3937,9 +4256,19 @@
+ +
+ +typedef struct FscGsiCheck {
+ +    FscModel *self;
+++    uint32_t gsi;
+ +    bool ich9;
+ +    GString *users;
+ +} FscGsiCheck;
+++
+++static void fsc_aux_gsi_line_name(char *buf, size_t n, int line)
+++{
+++    if (line) {
+++        snprintf(buf, n, "aux-gsi%d", line);
+++    } else {
+++        snprintf(buf, n, "aux-gsi");
+++    }
+++}
+ +
+ +static int fsc_gsi_check_one(Object *obj, void *opaque)
+ +{
+@@ -3948,16 +4277,22 @@
+ +    FscModel *o = fsc_core(obj);
+ +    int pin;
+ +
+-+    if (o && o != c->self && o->dev && o->dev->realized &&
+-+        o->aux_gsi == c->self->aux_gsi) {
+-+        g_string_append_printf(c->users, " %s (aux-gsi)", FSC_TN(o));
+++    if (o && o != c->self && o->dev && o->dev->realized) {
+++        for (int i = 0; i < FSC_AUX_GSI_N; i++) {
+++            if (o->aux_gsi[i] == c->gsi) {
+++                char nm[16];
+++
+++                fsc_aux_gsi_line_name(nm, sizeof(nm), i);
+++                g_string_append_printf(c->users, " %s (%s)", FSC_TN(o), nm);
+++            }
+++        }
+ +    }
+ +    if (!d || !DEVICE(d)->realized) {
+ +        return 0;
+ +    }
+ +    pin = pci_get_byte(d->config + PCI_INTERRUPT_PIN);
+ +    if (pin >= 1 && pin <= 4 &&
+-+        fsc_pci_intx_gsi(d, pin, c->ich9) == (int)c->self->aux_gsi) {
+++        fsc_pci_intx_gsi(d, pin, c->ich9) == (int)c->gsi) {
+ +        g_string_append_printf(c->users, " %02x:%02x.%x %s (INT%c#)",
+ +                               pci_dev_bus_num(d), PCI_SLOT(d->devfn),
+ +                               PCI_FUNC(d->devfn),
+@@ -3966,11 +4301,13 @@
+ +    return 0;
+ +}
+ +
+-+/* NULL if aux_gsi is used by nothing else, else a description of users */
+-+static char *fsc_aux_gsi_users(FscModel *s)
+++/* NULL if gsi is used by nothing else (another fsc device's aux line or a
+++ * PCI INTx route), else a description of users */
+++static char *fsc_aux_gsi_users(FscModel *s, uint32_t gsi)
+ +{
+ +    FscGsiCheck c = {
+ +        .self = s,
+++        .gsi = gsi,
+ +        .ich9 = object_resolve_path_type("", "ICH9-LPC", NULL) != NULL,
+ +        .users = g_string_new(NULL),
+ +    };
+@@ -4218,7 +4555,6 @@
+ +static void fsc_machine_done(Notifier *n, void *data)
+ +{
+ +    FscModel *s = container_of(n, FscModel, machine_done);
+-+    g_autofree char *users = s->aux_irq ? fsc_aux_gsi_users(s) : NULL;
+ +    g_autofree char *mmio = s->aux_mmio_n ? fsc_aux_mmio_conflicts(s) : NULL;
+ +    g_autofree char *io = s->aux_io_n ? fsc_aux_io_conflicts(s) : NULL;
+ +
+@@ -4232,41 +4568,62 @@
+ +                     FSC_TN(s), mmio);
+ +        exit(1);
+ +    }
+-+    if (users) {
+-+        error_report("%s: aux-gsi %u is also wired to:%s -- an exclusive "
+-+                     "level interrupt needs a free GSI (pc: 16-23; q35: see "
+-+                     "README)", FSC_TN(s), s->aux_gsi, users);
+-+        exit(1);
+++    for (int i = 0; i < FSC_AUX_GSI_N; i++) {
+++        g_autofree char *users = s->aux_irq[i] ?
+++            fsc_aux_gsi_users(s, s->aux_gsi[i]) : NULL;
+++
+++        if (users) {
+++            char nm[16];
+++
+++            fsc_aux_gsi_line_name(nm, sizeof(nm), i);
+++            error_report("%s: %s %u is also wired to:%s -- an exclusive "
+++                         "level interrupt needs a free GSI (pc: 16-23; q35: "
+++                         "see README)", FSC_TN(s), nm, s->aux_gsi[i], users);
+++            exit(1);
+++        }
+ +    }
+ +}
+ +
+ +static bool fsc_aux_init(FscModel *s, Error **errp)
+ +{
+ +    X86MachineState *x86ms;
+-+    g_autofree char *users = NULL;
+-+
+-+    if (s->aux_gsi == UINT32_MAX) {
+-+        return true;
+-+    }
+-+    x86ms = (X86MachineState *)object_dynamic_cast(qdev_get_machine(),
+-+                                                   TYPE_X86_MACHINE);
+-+    if (!x86ms || !x86ms->gsi) {
+-+        FSC_ERR(errp, s, "aux-gsi needs an x86 machine with an IOAPIC");
+-+        return false;
+-+    }
+-+    if (s->aux_gsi < 16 || s->aux_gsi >= IOAPIC_NUM_PINS) {
+-+        FSC_ERR(errp, s, "aux-gsi %u out of range: 16..%d (0-15 are ISA "
+-+                "IRQs)", s->aux_gsi, IOAPIC_NUM_PINS - 1);
+-+        return false;
+-+    }
+-+    users = fsc_aux_gsi_users(s);
+-+    if (users) {
+-+        FSC_ERR(errp, s, "aux-gsi %u is already wired to:%s", s->aux_gsi,
+-+                users);
+-+        return false;
+-+    }
+-+    s->aux_irq = x86ms->gsi[s->aux_gsi];
+-+    FSC_INFO(s, "aux interrupt line 0 -> GSI %u", s->aux_gsi);
+++
+++    for (int i = 0; i < FSC_AUX_GSI_N; i++) {
+++        g_autofree char *users = NULL;
+++        char nm[16];
+++
+++        if (s->aux_gsi[i] == UINT32_MAX) {
+++            continue;
+++        }
+++        fsc_aux_gsi_line_name(nm, sizeof(nm), i);
+++        x86ms = (X86MachineState *)object_dynamic_cast(qdev_get_machine(),
+++                                                       TYPE_X86_MACHINE);
+++        if (!x86ms || !x86ms->gsi) {
+++            FSC_ERR(errp, s, "%s needs an x86 machine with an IOAPIC", nm);
+++            return false;
+++        }
+++        if (s->aux_gsi[i] < 16 || s->aux_gsi[i] >= IOAPIC_NUM_PINS) {
+++            FSC_ERR(errp, s, "%s %u out of range: 16..%d (0-15 are ISA "
+++                    "IRQs)", nm, s->aux_gsi[i], IOAPIC_NUM_PINS - 1);
+++            return false;
+++        }
+++        for (int j = 0; j < i; j++) {
+++            if (s->aux_gsi[j] == s->aux_gsi[i]) {
+++                FSC_ERR(errp, s, "%s %u: same GSI as another aux line of "
+++                        "this device", nm, s->aux_gsi[i]);
+++                return false;
+++            }
+++        }
+++        users = fsc_aux_gsi_users(s, s->aux_gsi[i]);
+++        if (users) {
+++            FSC_ERR(errp, s, "%s %u is already wired to:%s", nm,
+++                    s->aux_gsi[i], users);
+++            return false;
+++        }
+++        s->aux_irq[i] = x86ms->gsi[s->aux_gsi[i]];
+++        s->aux_irq_any = true;
+++        FSC_INFO(s, "aux interrupt line %d -> GSI %u", i, s->aux_gsi[i]);
+++    }
+ +    return true;
+ +}
+ +
+@@ -5216,6 +5573,201 @@
+ +    FSC_INFO(s, "instance %s: model %s%s", s->instance_id, key,
+ +             isolate ? " (private copy: same .so already loaded)" : "");
+ +    return true;
+++}
+++
+++/*
+++ * Package C-states (TCG only).  The package enters a PC state only while
+++ * every vCPU is halted; how deep is the shallowest limit over the models
+++ * that export fakegpu_pkg_cstate_limit (0: PC2, 8: PC8, 10: PC10), as the
+++ * SoC's PMC lets the package go only as deep as every IP block allows.
+++ * Residency counts in TSC ticks (cpus_get_elapsed_ticks, what TCG's RDTSC
+++ * returns), sampled every millisecond of virtual time; the counters are
+++ * read through the PKG_Cn_RESIDENCY MSRs (target/i386 calls
+++ * fsc_pkg_msr_read for MSRs it does not handle).  PKG_CST_CONFIG_CONTROL
+++ * reads as firmware leaves it on ADL: limit PC10 (8), locked (bit 15).
+++ * Without such a model the MSRs read 0, as before.
+++ */
+++#define FSC_PKG_PERIOD_NS   (1 * 1000 * 1000)
+++enum { FSC_PC2, FSC_PC8, FSC_PC10, FSC_PC_N };
+++
+++static struct {
+++    GSList *providers;          /* FscModel *, started or not */
+++    QEMUTimer *timer;
+++    int64_t last_ticks;
+++    int state;                  /* since last_ticks: FSC_PCn, or -1 (C0) */
+++    uint64_t res[FSC_PC_N];
+++    bool reset_added;
+++} fsc_pkg = { .state = -1 };
+++
+++bool fsc_pkg_msr_read(uint32_t msr, uint64_t *val);
+++
+++static int fsc_pkg_sample_state(void)
+++{
+++    CPUState *cs;
+++    int lim = 10;
+++
+++    CPU_FOREACH(cs) {
+++        if (!qatomic_read(&cs->halted)) {
+++            return -1;
+++        }
+++    }
+++    for (GSList *l = fsc_pkg.providers; l; l = l->next) {
+++        FscModel *p = l->data;
+++
+++        if (p->m && p->started) {
+++            lim = MIN(lim, p->api.pkg_cstate_limit(p->m));
+++        }
+++    }
+++    return lim >= 10 ? FSC_PC10 : lim >= 8 ? FSC_PC8 : FSC_PC2;
+++}
+++
+++/* bring the counters up to now; then sample the state from now on */
+++static void fsc_pkg_accrue(void)
+++{
+++    int64_t now = cpus_get_elapsed_ticks();
+++
+++    if (fsc_pkg.state >= 0 && now > fsc_pkg.last_ticks) {
+++        fsc_pkg.res[fsc_pkg.state] += now - fsc_pkg.last_ticks;
+++    }
+++    fsc_pkg.last_ticks = now;
+++    fsc_pkg.state = fsc_pkg_sample_state();
+++}
+++
+++static void fsc_pkg_tick(void *opaque)
+++{
+++    fsc_pkg_accrue();
+++    timer_mod(fsc_pkg.timer,
+++              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + FSC_PKG_PERIOD_NS);
+++}
+++
+++static void fsc_pkg_reset(void *opaque)
+++{
+++    memset(fsc_pkg.res, 0, sizeof(fsc_pkg.res));
+++    fsc_pkg.state = -1;
+++}
+++
+++bool fsc_pkg_msr_read(uint32_t msr, uint64_t *val)
+++{
+++    BQL_LOCK_GUARD();
+++
+++    if (!fsc_pkg.providers) {
+++        return false;
+++    }
+++    /* bring the counters up to the read (the reading vCPU runs: C0 from
+++     * here).  Not with icount: RDMSR is no I/O point, so the icount clock
+++     * cannot be read mid-TB; the counters then stand as of the last tick. */
+++    if (!icount_enabled()) {
+++        fsc_pkg_accrue();
+++    }
+++    switch (msr) {
+++    case 0xe2:      /* MSR_PKG_CST_CONFIG_CONTROL */
+++        *val = 0x8008;
+++        return true;
+++    case 0x60d:     /* MSR_PKG_C2_RESIDENCY */
+++        *val = fsc_pkg.res[FSC_PC2];
+++        return true;
+++    case 0x630:     /* MSR_PKG_C8_RESIDENCY */
+++        *val = fsc_pkg.res[FSC_PC8];
+++        return true;
+++    case 0x632:     /* MSR_PKG_C10_RESIDENCY */
+++        *val = fsc_pkg.res[FSC_PC10];
+++        return true;
+++    case 0x3f8:     /* PC3, PC6, PC7, PC9: never entered */
+++    case 0x3f9:
+++    case 0x3fa:
+++    case 0x631:
+++        *val = 0;
+++        return true;
+++    }
+++    return false;
+++}
+++
+++static void fsc_pkg_add(FscModel *s)
+++{
+++    if (!s->api.pkg_cstate_limit || !tcg_enabled() || s->pkg_provider) {
+++        return;
+++    }
+++    if (!fsc_pkg.reset_added) {
+++        qemu_register_reset(fsc_pkg_reset, NULL);
+++        fsc_pkg.reset_added = true;
+++    }
+++    fsc_pkg.providers = g_slist_append(fsc_pkg.providers, s);
+++    s->pkg_provider = true;
+++    if (!fsc_pkg.timer) {
+++        fsc_pkg.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, fsc_pkg_tick, NULL);
+++        fsc_pkg.last_ticks = cpus_get_elapsed_ticks();
+++        fsc_pkg.state = -1;
+++        timer_mod(fsc_pkg.timer,
+++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + FSC_PKG_PERIOD_NS);
+++    }
+++}
+++
+++static void fsc_pkg_remove(FscModel *s)
+++{
+++    if (!s->pkg_provider) {
+++        return;
+++    }
+++    fsc_pkg.providers = g_slist_remove(fsc_pkg.providers, s);
+++    s->pkg_provider = false;
+++    if (!fsc_pkg.providers && fsc_pkg.timer) {
+++        timer_free(fsc_pkg.timer);
+++        fsc_pkg.timer = NULL;
+++        fsc_pkg.state = -1;
+++    }
+++}
+++
+++/*
+++ * Alternate host-bridge identity (draft 10): this instance serves 00:00.0
+++ * config 0x60-0x6f / 0xb8-0xbf once it switched the MCH (mch.x-alt-id,
+++ * mch.x-alt-model = this device's id).
+++ */
+++static uint32_t fsc_hostcfg_rd(void *opaque, uint32_t off, int len)
+++{
+++    FscModel *s = opaque;
+++
+++    return s->m && s->api.hostcfg_read ? s->api.hostcfg_read(s->m, off, len)
+++                                       : 0;
+++}
+++
+++static void fsc_hostcfg_wr(void *opaque, uint32_t off, int len, uint32_t val)
+++{
+++    FscModel *s = opaque;
+++
+++    if (s->m && s->api.hostcfg_write) {
+++        s->api.hostcfg_write(s->m, off, len, val);
+++    }
+++}
+++
+++static int fsc_host_bridge_switch(void *opaque, int on)
+++{
+++    FscModel *s = opaque;
+++    int r = s->mch_alt ? mch_alt_switch(s->mch_alt, s, on != 0) : -1;
+++
+++    FSC_INFO(s, "host bridge identity -> %s%s", on ? "alternate" : "Q35",
+++             r ? " refused (not mch.x-alt-model)" : "");
+++    return r;
+++}
+++
+++static void fsc_hostcfg_bind(FscModel *s)
+++{
+++    MCHPCIState *mch = mch_find();
+++
+++    if (mch && s->dev->id &&
+++        mch_alt_bind(mch, s->dev->id, fsc_hostcfg_rd, fsc_hostcfg_wr, s)) {
+++        s->mch_alt = mch;
+++        FSC_INFO(s, "serves host bridge 00:00.0 as %s", mch->alt_id);
+++    }
+++}
+++
+++static void fsc_hostcfg_unbind(FscModel *s)
+++{
+++    if (s->mch_alt) {
+++        mch_alt_switch(s->mch_alt, s, false);
+++        s->mch_alt->alt_read = NULL;
+++        s->mch_alt->alt_write = NULL;
+++        s->mch_alt->alt_opaque = NULL;
+++        s->mch_alt = NULL;
+++    }
+ +}
+ +
+ +static bool fsc_load_model(FscModel *s, Error **errp)
+@@ -5285,6 +5837,11 @@
+ +    *(void **)&s->api.lmem_info = dlsym(s->dl, "fakegpu_lmem_info");
+ +    *(void **)&s->api.lmem_attach = dlsym(s->dl, "fakegpu_lmem_attach");
+ +    *(void **)&s->api.lmem_bar_resized = dlsym(s->dl, "fakegpu_lmem_bar_resized");
+++    *(void **)&s->api.pkg_cstate_limit = dlsym(s->dl, "fakegpu_pkg_cstate_limit");
+++    *(void **)&s->api.hostcfg_read = dlsym(s->dl, "fakegpu_hostcfg_read");
+++    *(void **)&s->api.bar_ram_alias = dlsym(s->dl, "fakegpu_bar_ram_alias");
+++    *(void **)&s->api.stolen_attach = dlsym(s->dl, "fakegpu_stolen_attach");
+++    *(void **)&s->api.hostcfg_write = dlsym(s->dl, "fakegpu_hostcfg_write");
+ +
+ +    if (s->api.abi_version() != FAKEGPU_ABI_VERSION) {
+ +        FSC_ERR(errp, s, "%s has ABI version %u, expected %u",
+@@ -5298,6 +5855,8 @@
+ +{
+ +    PCIDevice *pdev = s->pdev;
+ +
+++    fsc_pkg_remove(s);
+++    fsc_hostcfg_unbind(s);
+ +    fsc_model_stop(s, "unrealize");
+ +    if (s->exit_notifier_added) {
+ +        qemu_remove_exit_notifier(&s->exit_notifier);
+@@ -5323,10 +5882,13 @@
+ +        qemu_remove_machine_init_done_notifier(&s->machine_done);
+ +        s->machine_done_added = false;
+ +    }
+-+    if (s->aux_irq) {
+-+        qemu_set_irq(s->aux_irq, 0);
+-+        s->aux_irq = NULL;
+-+    }
+++    for (int i = 0; i < FSC_AUX_GSI_N; i++) {
+++        if (s->aux_irq[i]) {
+++            qemu_set_irq(s->aux_irq[i], 0);
+++            s->aux_irq[i] = NULL;
+++        }
+++    }
+++    s->aux_irq_any = false;
+ +    fsc_aux_mmio_unmap(s);
+ +    fsc_aux_io_unmap(s);
+ +    if (s->ctl_chr) {
+@@ -5386,6 +5948,21 @@
+ +        FSC_ERR(errp, s, "stolen range 0x%" PRIx64 "+0x%" PRIx64
+ +                   " must be MiB-aligned", base, size);
+ +        return false;
+++    }
+++    if (s->api.stolen_attach) {     /* draft 10: the model's direct pointer */
+++        int ri;
+++
+++        if (!fsc_ram_lookup(s, base, size, &ri)) {
+++            FSC_ERR(errp, s, "stolen range 0x%" PRIx64 "+0x%" PRIx64
+++                       " is not inside one guest RAM region; cannot attach",
+++                       base, size);
+++            return false;
+++        }
+++        s->api.stolen_attach(s->m, (uint8_t *)memory_region_get_ram_ptr(
+++                                 s->ram_mr[ri]) + (base - s->ram_start[ri]),
+++                             size);
+++        FSC_INFO(s, "stolen [0x%" PRIx64 ", 0x%" PRIx64 ") attached",
+++                 base, base + size);
+ +    }
+ +    if (!s->stolen_e820) {
+ +        FSC_INFO(s, "stolen [0x%" PRIx64 ", 0x%" PRIx64
+@@ -5575,6 +6152,8 @@
+ +        FSC_ERR(errp, s, "fakegpu_create failed (see stderr)");
+ +        return false;
+ +    }
+++    fsc_pkg_add(s);
+++    fsc_hostcfg_bind(s);
+ +
+ +    if (s->api.attach_host_ext) {
+ +        s->host_ext.size = sizeof(s->host_ext);
+@@ -5587,6 +6166,7 @@
+ +        s->host_ext.aux_irq_set_level = fsc_host_aux_irq_set_level;
+ +        s->host_ext.gpe_set_level = fsc_host_gpe_set_level;
+ +        s->host_ext.lmem_discard = fsc_host_lmem_discard;
+++        s->host_ext.host_bridge_switch = fsc_host_bridge_switch;
+ +        s->api.attach_host_ext(s->m, &s->host_ext);
+ +    }
+ +    if (!fsc_ctl_replay_init(s, errp) ||
+@@ -5595,7 +6175,7 @@
+ +        !fsc_aux_io_init(s, errp)) {
+ +        return false;
+ +    }
+-+    if (s->aux_irq || s->aux_mmio_n || s->aux_io_n || s->gpe_ar) {
+++    if (s->aux_irq_any || s->aux_mmio_n || s->aux_io_n || s->gpe_ar) {
+ +        s->machine_done.notify = fsc_machine_done;
+ +        qemu_add_machine_init_done_notifier(&s->machine_done);
+ +        s->machine_done_added = true;
+@@ -5721,7 +6301,31 @@
+ +        if (bi.prefetch) {
+ +            type |= PCI_BASE_ADDRESS_MEM_PREFETCH;
+ +        }
+-+        if ((s->ap_enabled && bi.index == s->ap.ap_bar) ||
+++        if (s->api.bar_ram_alias &&
+++            s->api.bar_ram_alias(s->m, bi.index, &b->ra_off, &b->ra_gpa,
+++                                 &b->ra_len) == 1) {
+++            int ri;
+++
+++            if (b->ra_off < bi.size) {
+++                b->ra_len = MIN(b->ra_len, bi.size - b->ra_off);
+++            }
+++            if (b->ra_off >= bi.size || !b->ra_len ||
+++                ((b->ra_off | b->ra_gpa | b->ra_len) & (FSC_PAGE - 1)) ||
+++                !fsc_ram_lookup(s, b->ra_gpa, b->ra_len, &ri)) {
+++                FSC_ERR(errp, s, "BAR %u RAM alias +0x%" PRIx64 " -> 0x%"
+++                           PRIx64 "+0x%" PRIx64 ": must be 4 KiB aligned, "
+++                           "inside the BAR and inside one guest RAM region",
+++                           bi.index, b->ra_off, b->ra_gpa, b->ra_len);
+++                goto fail;
+++            }
+++            g_autofree char *aname = g_strdup_printf("fsc-pci-model.bar%u-ram",
+++                                                     bi.index);
+++            memory_region_init_alias(&b->ram_alias, OBJECT(s->dev), aname,
+++                                     s->ram_mr[ri],
+++                                     b->ra_gpa - s->ram_start[ri], b->ra_len);
+++            b->has_ram_alias = true;
+++        }
+++        if (b->has_ram_alias || (s->ap_enabled && bi.index == s->ap.ap_bar) ||
+ +            ((s->caps.flags & FSC_CAP_MSIX) &&
+ +             (bi.index == s->caps.msix_table_bar ||
+ +              bi.index == s->caps.msix_pba_bar))) {
+@@ -5732,6 +6336,13 @@
+ +            memory_region_init(&b->container, OBJECT(s->dev), cname, bi.size);
+ +            memory_region_add_subregion_overlap(&b->container, 0, &b->mr, 0);
+ +            b->has_container = true;
+++            if (b->has_ram_alias) {
+++                memory_region_add_subregion_overlap(&b->container, b->ra_off,
+++                                                    &b->ram_alias, 1);
+++                FSC_INFO(s, "BAR %u [0x%" PRIx64 ", 0x%" PRIx64 ") is guest "
+++                         "RAM at 0x%" PRIx64, bi.index, b->ra_off,
+++                         b->ra_off + b->ra_len, b->ra_gpa);
+++            }
+ +            if (s->ap_enabled && bi.index == s->ap.ap_bar) {
+ +                s->ap_size = bi.size;
+ +            }
+@@ -5806,8 +6417,10 @@
+ +    FscModel *s = fsc_core(obj);
+ +
+ +    s->intx_level = false;
+-+    if (s->aux_irq) {
+-+        qemu_set_irq(s->aux_irq, 0);    /* deassert on reset */
+++    for (int i = 0; i < FSC_AUX_GSI_N; i++) {
+++        if (s->aux_irq[i]) {
+++            qemu_set_irq(s->aux_irq[i], 0);    /* deassert on reset */
+++        }
+ +    }
+ +    if (s->gpe_ar && s->gpe_level) {
+ +        s->gpe_level = false;
+@@ -5832,7 +6445,10 @@
+ +    DEFINE_PROP_BOOL("stolen-tolud", T, core.stolen_tolud, true),           \
+ +    DEFINE_PROP_ON_OFF_AUTO("isolate", T, core.isolate, ON_OFF_AUTO_AUTO),  \
+ +    DEFINE_PROP_STRING("log", T, core.log_path),                            \
+-+    DEFINE_PROP_UINT32("aux-gsi", T, core.aux_gsi, UINT32_MAX),             \
+++    DEFINE_PROP_UINT32("aux-gsi", T, core.aux_gsi[0], UINT32_MAX),          \
+++    DEFINE_PROP_UINT32("aux-gsi1", T, core.aux_gsi[1], UINT32_MAX),         \
+++    DEFINE_PROP_UINT32("aux-gsi2", T, core.aux_gsi[2], UINT32_MAX),         \
+++    DEFINE_PROP_UINT32("aux-gsi3", T, core.aux_gsi[3], UINT32_MAX),         \
+ +    DEFINE_PROP_UINT32("aux-gpe", T, core.aux_gpe, UINT32_MAX),             \
+ +    DEFINE_PROP_UINT64("aux-mmio-base", T, core.aux_mmio_base, UINT64_MAX), \
+ +    DEFINE_NIC_PROPERTIES(T, core.nic_conf)
+--- a/fakegpu/qemu/smoke.sh
++++ b/fakegpu/qemu/smoke.sh
+@@ -68,16 +68,24 @@
+ MULTI="${MULTI:-0}"
+ MACHINE="${MACHINE:-pc}"
+ GPU_ARGS="--bar0-size 0x1000000 --bar2-size 0x10000000 --period-ns 10000000"
+-if [[ "$MACHINE" = q35 ]]; then GSI_A=19; GSI_B=18; else GSI_A=20; GSI_B=21; fi
++if [[ "$MACHINE" = q35 ]]; then GSI_A=19; GSI_B=18; GSI_A1=17; else GSI_A=20; GSI_B=21; GSI_A1=22; fi
+ W="$ROOT/fakegpu/runs/Q-$NAME"
+ MSIX_SO="$QP/lib/fakegpu/stub_msix_model.so"
+ DEVARGS=()
+ if [[ "$MULTI" = "1" ]]; then
+     TMODS="fsc_smoke fsc_msix_smoke"; DEVID=0x4680; NMSIX=2
++    # draft 10 on q35: nicA serves 00:00.0 as an AMD root complex and owns a
++    # 4 MiB stolen range aliased into its BAR0
++    ALTGLOB=()
++    if [[ "$MACHINE" = q35 ]]; then
++        ALTARGS=" --hostcfg --stolen-mib 4"
++        ALTGLOB=(-global mch.x-alt-id=1022:1630:00 -global mch.x-alt-model=nicA)
++    fi
+     DEVARGS=(-device "fsc-intel-gpu,id=gpu0,model=$QP/lib/fakegpu/stub_model.so,args=$GPU_ARGS"
+              -netdev user,id=n0 -netdev user,id=n1
+-             -device "fsc-pci-model,id=nicA,model=$MSIX_SO,netdev=n0,mac=52:54:00:fc:00:01,aux-gsi=$GSI_A,log=$W/model-nicA.log,args=--aux-gsi $GSI_A --aux-mmio 4"
+-             -device "fsc-pci-model,id=nicB,model=$MSIX_SO,netdev=n1,mac=52:54:00:fc:00:02,aux-gsi=$GSI_B,log=$W/model-nicB.log,args=--aux-gsi $GSI_B")
++             -device "fsc-pci-model,id=nicA,model=$MSIX_SO,netdev=n0,mac=52:54:00:fc:00:01,aux-gsi=$GSI_A,aux-gsi1=$GSI_A1,log=$W/model-nicA.log,args=--aux-gsi $GSI_A --aux-gsi1 $GSI_A1 --aux-mmio 4${ALTARGS:-}"
++             -device "fsc-pci-model,id=nicB,model=$MSIX_SO,netdev=n1,mac=52:54:00:fc:00:02,aux-gsi=$GSI_B,log=$W/model-nicB.log,args=--aux-gsi $GSI_B"
++             "${ALTGLOB[@]}")
+ elif [[ "${PLATFORM:-0}" = "1" ]]; then
+     TMODS=fsc_platform_smoke; DEVID=0xnone; NMSIX=0
+     GPE="${GPE:-7}"
+@@ -228,6 +236,14 @@
+     if [[ "$DGPU" = "1" ]]; then
+         grep -q '^\[rebar\] resize ok' "$LOG" && grep -q 'fsc_msix_smoke: lmem ' "$LOG" || ok=0
+     fi
++    if [[ "$ACCEL" = tcg ]]; then   # PKG C-state MSRs (TCG only; KVM skips)
++        grep -q 'fsc_msix_smoke: pkgcst limit 10: ' "$LOG" || { echo "missing: pkgcst"; ok=0; }
++    fi
++    if [[ "$MULTI" = "1" && "$MACHINE" = q35 ]]; then     # draft 10
++        for pat in 'hostbr ok' 'stolen ok' 'aux line 1 GSI'; do
++            grep -q "fsc_msix_smoke: .*$pat" "$LOG" || { echo "missing: $pat"; ok=0; }
++        done
++    fi
+ fi
+ if [[ "$TMODS" = fsc_platform_smoke ]]; then
+     grep -q 'fsc_platform_smoke: RESULT PASS' "$LOG" && grep -q '\[stub-plat\] stop: .*PASS' "$W"/model-ec0.log || ok=0
+--- a/fakegpu/qemu/stub/stub_msix_model.c
++++ b/fakegpu/qemu/stub/stub_msix_model.c
+@@ -28,12 +28,16 @@
+  *            frames at 0x2000 / 0x2800; each received frame raises vector 1
+  *   0x38 R   latched link state (fakegpu_net_link_changed / link_up)
+  *   0x3c R   re-entrancy violations (net_receive inside another model call)
+- *   0x40 W   aux interrupt line 0 level (fsc_host_ext.aux_irq_set_level)
++ *   0x40 W   aux interrupt line level (fsc_host_ext.aux_irq_set_level):
++ *            bit 0 = level, bits 9:8 = line (0..3)
+  *   0x44 R   instances created in THIS copy of the library (isolation: 1)
+- *   0x48 R   --aux-gsi value (0 = none), for the guest test
++ *   0x48 R   --aux-gsi value (0 = none) | --aux-gsi1 value << 8, for the
++ *            guest test
+  *   0x4c R   1 = has a netdev backend; 0x50 R link-change count;
+  *   0x54 R   frames refused (returned 0)
+  *   0x58 R   number of aux MMIO windows (--aux-mmio N)
++ *   0x5c RW  package C-state limit returned by fakegpu_pkg_cstate_limit
++ *            (0, 8 or 10; default 10)
+  *   LMEM (--lmem MiB, draft 9): the host's LMEM BAR is BAR2 (64-bit, so
+  *   BAR2+BAR3), as on DG2; the MSI-X BAR then moves from BAR3 to BAR4:
+  *   0x60 W   select LMEM offset (low 32 bits; 0x64 high 32 bits)
+@@ -41,6 +45,18 @@
+  *   0x6c W   discard 64 KiB at the selected offset (fsc_host_ext.lmem_discard)
+  *   0x70 R   LMEM size in MiB (0 = none); 0x74 R last resized BAR size in MiB
+  *            (fakegpu_lmem_bar_resized), 0x78 R resize count, 0x7c R LMEM BAR
++ * Draft 10:
++ *   0x58 W   fsc_host_ext.host_bridge_switch(v) (alternate 00:00.0
++ *            identity; this device must be mch.x-alt-model); with
++ *            --hostcfg the stub serves config 0x60-0x6f / 0xb8-0xbf as an
++ *            SMN-like pair: 0x60 index (RW), 0x64 data = index ^ 0x5a5a5a5a
++ *            (RO), 0xb8 RW scratch dword, rest 0
++ *   --stolen-mib N: stolen range = the top N MiB of the first RAM region
++ *   (fakegpu_stolen_range), attached by pointer (fakegpu_stolen_attach)
++ *   and aliased as RAM at BAR0 [0x8000, 0x10000) (fakegpu_bar_ram_alias)
++ *   0x80 R   stolen base (low 32), 0x84 R high 32, 0x88 R stolen MiB
++ *   0x8c RW  stolen dword at the offset selected by 0x60/0x64, through the
++ *            model's pointer
+  * Aux MMIO windows (--aux-mmio N, N <= 4): window i at 0xfed50000 + i *
+  *   0x10000, 64 KiB, plain RAM except offset 0 = magic 0x47504930 + i
+  *   (read-only); counts accesses in its log line at stop.
+@@ -49,7 +65,7 @@
+  *   host; the rest of the BAR reads as zero.
+  *
+  * Args: --vid N --did N --class N --rev N --msix-vectors N --aux-gsi N
+- *       --aux-mmio N
++ *       --aux-gsi1 N --aux-mmio N --stolen-mib N --hostcfg
+  *       --lmem MiB [--lmem-bar MiB (reset size, default 256)]
+  *       [--rebar-sizes MASK (bit n = 2^(n+20) B; default: 256M..8G = 0x3f00,
+  *        0 = no Resizable BAR)]  -- REBAR ext cap at 0x420 after DSN
+@@ -67,7 +83,7 @@
+ #define EXPORT __attribute__((visibility("default")))
+ #define BAR0_SIZE 0x10000u
+ #define BAR3_SIZE 0x4000u
+-#define STUB_REGS_END 0x80u  /* BAR0 registers 0x00..0x7c; plain RAM above */
++#define STUB_REGS_END 0x90u  /* BAR0 registers 0x00..0x8c; plain RAM above */
+ #define STUB_LMEM_BAR 2u    /* 64-bit: BAR2+BAR3, as DG2's LMEM BAR */
+ #define CFG_SIZE  0x1000u
+ 
+@@ -88,7 +104,7 @@
+     uint32_t tx_result, rx_len[2], reentry, link, link_changes, refused;
+     int want_rx_ready;
+     int in_call;                /* inside a model entry point */
+-    uint32_t aux_gsi;
++    uint32_t aux_gsi, aux_gsi1;
+     uint32_t instance_no;
+     int aux_mmio;
+     uint8_t aux_ram[4][0x10000];
+@@ -96,7 +112,13 @@
+     /* LMEM */
+     uint64_t lmem_mib, lmem_bar_mib, rebar_sizes, lmem_sel, lmem_size;
+     uint8_t *lmem;
++    uint32_t stolen_mib;    /* --stolen-mib */
++    uint64_t stolen_base;
++    uint8_t *stolen;        /* fakegpu_stolen_attach */
++    int hostcfg;            /* --hostcfg */
++    uint32_t smn_index, cfg_b8;
+     uint32_t resized_mib, resizes;
++    uint32_t pkg_limit;     /* fakegpu_pkg_cstate_limit; reg 0x5c */
+ } stub;
+ 
+ /* the MSI-X table/PBA BAR (64-bit): BAR3, or BAR4 when BAR2+3 hold LMEM */
+@@ -167,6 +189,7 @@
+ EXPORT uint32_t fakegpu_abi_version(void) { return FAKEGPU_ABI_VERSION; }
+ 
+ static unsigned long num(const char *v) { return strtoul(v, NULL, 0); }
++static void stolen_place(stub *s);
+ 
+ EXPORT void *fakegpu_create(const fakegpu_host *host, int argc, const char **argv)
+ {
+@@ -186,6 +209,7 @@
+     for (int i = 0; i < argc; i++) {
+         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
+         if (!strcmp(a, "--verbose")) { s->verbose = 1; continue; }
++        if (!strcmp(a, "--hostcfg")) { s->hostcfg = 1; continue; }
+         if (!v) { logf_("missing value for %s", a); free(s); return NULL; }
+         if (!strcmp(a, "--vid")) s->vid = num(v);
+         else if (!strcmp(a, "--did")) s->did = num(v);
+@@ -193,6 +217,8 @@
+         else if (!strcmp(a, "--rev")) s->rev = num(v);
+         else if (!strcmp(a, "--msix-vectors")) s->msix_vectors = num(v);
+         else if (!strcmp(a, "--aux-gsi")) s->aux_gsi = num(v);
++        else if (!strcmp(a, "--aux-gsi1")) s->aux_gsi1 = num(v);
++        else if (!strcmp(a, "--stolen-mib")) s->stolen_mib = num(v);
+         else if (!strcmp(a, "--aux-mmio")) s->aux_mmio = num(v) > 4 ? 4 : (int)num(v);
+         else if (!strcmp(a, "--lmem")) s->lmem_mib = strtoull(v, NULL, 0);
+         else if (!strcmp(a, "--lmem-bar")) s->lmem_bar_mib = strtoull(v, NULL, 0);
+@@ -208,6 +234,8 @@
+     cfg_init(s);
+     s->instance_no = ++g_instances;
+     s->link = 1;
++    s->pkg_limit = 10;      /* an idle device does not hold the package */
++    stolen_place(s);
+     logf_("created %04x:%04x class %06x rev %u, %u MSI-X vectors",
+           s->vid, s->did, s->class_code, s->rev, s->msix_vectors);
+     return s;
+@@ -254,6 +282,92 @@
+     c->model_cap_head = 0x40;
+     c->intx_pin = 1;
+     return 1;
++}
++
++/* ---- draft 10 ---- */
++/* at create: fakegpu_bar_ram_alias may be asked before fakegpu_stolen_range */
++static void stolen_place(stub *s)
++{
++    if (!s->stolen_mib || s->host.ram_region_count < 1 ||
++        s->host.ram_region_size[0] < ((uint64_t)s->stolen_mib << 20) * 2) {
++        return;
++    }
++    s->stolen_base = s->host.ram_region_start[0] + s->host.ram_region_size[0] -
++                     ((uint64_t)s->stolen_mib << 20);
++    s->stolen_base &= ~((1ull << 20) - 1);
++}
++
++EXPORT int fakegpu_stolen_range(void *m, uint64_t *base, uint64_t *size)
++{
++    stub *s = m;
++
++    if (!s->stolen_base) {
++        return 0;
++    }
++    *base = s->stolen_base;
++    *size = (uint64_t)s->stolen_mib << 20;
++    return 1;
++}
++
++EXPORT void fakegpu_stolen_attach(void *m, void *host_ptr, uint64_t size)
++{
++    stub *s = m;
++
++    s->stolen = size == (uint64_t)s->stolen_mib << 20 ? host_ptr : NULL;
++    slog(s, "stolen attached: %p, %llu MiB", host_ptr,
++         (unsigned long long)(size >> 20));
++}
++
++EXPORT int fakegpu_bar_ram_alias(void *m, int bar, uint64_t *bar_off,
++                                 uint64_t *gpa, uint64_t *len)
++{
++    stub *s = m;
++
++    if (bar != 0 || !s->stolen_mib || !s->stolen_base) {
++        return 0;
++    }
++    *bar_off = BAR0_SIZE / 2;
++    *gpa = s->stolen_base;
++    *len = BAR0_SIZE / 2;
++    return 1;
++}
++
++EXPORT uint32_t fakegpu_hostcfg_read(void *m, uint32_t off, int len)
++{
++    stub *s = m;
++    uint32_t dw = 0, base = off & ~3u;
++
++    if (!s->hostcfg) {
++        return 0;
++    }
++    if (base == 0x60) dw = s->smn_index;
++    else if (base == 0x64) dw = s->smn_index ^ 0x5a5a5a5au;
++    else if (base == 0xb8) dw = s->cfg_b8;
++    dw >>= 8 * (off & 3);
++    return len == 4 ? dw : dw & ((1u << (8 * len)) - 1);
++}
++
++EXPORT void fakegpu_hostcfg_write(void *m, uint32_t off, int len, uint32_t val)
++{
++    stub *s = m;
++    uint32_t *r = NULL, sh = 8 * (off & 3);
++    uint32_t mask = (len == 4 ? 0xffffffffu : (1u << (8 * len)) - 1) << sh;
++
++    if (!s->hostcfg) {
++        return;
++    }
++    if ((off & ~3u) == 0x60) r = &s->smn_index;
++    else if ((off & ~3u) == 0xb8) r = &s->cfg_b8;
++    if (r) {
++        *r = (*r & ~mask) | ((val << sh) & mask);
++    }
++}
++
++/* deepest package C-state this device allows (0, 8 or 10), set by the
++ * guest test through reg 0x5c */
++EXPORT int fakegpu_pkg_cstate_limit(void *m)
++{
++    return (int)((stub *)m)->pkg_limit;
+ }
+ 
+ EXPORT int fakegpu_lmem_info(void *m, fakegpu_lmem_desc *out)
+@@ -355,11 +469,21 @@
+     case 0x38: return s->link;
+     case 0x3c: return s->reentry;
+     case 0x44: return g_instances;
+-    case 0x48: return s->aux_gsi;
++    case 0x48: return s->aux_gsi | s->aux_gsi1 << 8;
+     case 0x4c: return s->net && s->net->has_backend;
+     case 0x50: return s->link_changes;
+     case 0x54: return s->refused;
+     case 0x58: return (uint32_t)s->aux_mmio;
++    case 0x5c: return s->pkg_limit;
++    case 0x80: return (uint32_t)s->stolen_base;
++    case 0x84: return (uint32_t)(s->stolen_base >> 32);
++    case 0x88: return s->stolen ? s->stolen_mib : 0;
++    case 0x8c:
++        v = 0xffffffffu;
++        if (s->stolen && s->lmem_sel + 4 <= (uint64_t)s->stolen_mib << 20) {
++            memcpy(&v, s->stolen + s->lmem_sel, 4);
++        }
++        return v;
+     case 0x68:
+         v = 0xffffffffu;
+         if (s->lmem && s->lmem_sel + 4 <= s->lmem_size) {
+@@ -383,6 +507,21 @@
+ static void reg_write(stub *s, uint32_t off, uint32_t v)
+ {
+     switch (off) {
++    case 0x5c:
++        s->pkg_limit = v;
++        break;
++    case 0x58:
++        if (s->ext && s->ext->size >= 88 && s->ext->host_bridge_switch) {
++            int r = s->ext->host_bridge_switch(s->ext->opaque, (int)v);
++
++            slog(s, "host_bridge_switch(%u) = %d", v, r);
++        }
++        break;
++    case 0x8c:
++        if (s->stolen && s->lmem_sel + 4 <= (uint64_t)s->stolen_mib << 20) {
++            memcpy(s->stolen + s->lmem_sel, &v, 4);
++        }
++        break;
+     case 0x04:
+         s->raises++;
+         if (irq_mode(s) == FSC_IRQ_INTX) {
+@@ -433,7 +572,7 @@
+         break;
+     case 0x40:
+         if (s->ext && s->ext->size >= 64 && s->ext->aux_irq_set_level) {
+-            s->ext->aux_irq_set_level(s->ext->opaque, 0, v != 0);
++            s->ext->aux_irq_set_level(s->ext->opaque, (v >> 8) & 3, v & 1);
+         }
+         break;
+     default:
+--- a/fakegpu/qemu/test/fsc_msix_smoke.c
++++ b/fakegpu/qemu/test/fsc_msix_smoke.c
+@@ -14,6 +14,8 @@
+ #include <linux/io.h>
+ #include <linux/acpi.h>
+ #include <linux/etherdevice.h>
++#include <asm/msr.h>
++#include <asm/tsc.h>
+ 
+ #define VID 0x1b36
+ #define DID 0x00fc
+@@ -28,6 +30,7 @@
+ 	atomic_t cnt[NVEC];
+ 	atomic_t intx;
+ 	atomic_t aux;
++	u32 aux_line;		/* the line test_aux_line drives */
+ };
+ 
+ static int wait_cnt(atomic_t *a, int want);
+@@ -71,14 +74,14 @@
+ {
+ 	struct ctx *c = data;
+ 
+-	iowrite32(0, c->r + 0x40);	/* deassert the aux line */
++	iowrite32(c->aux_line << 8, c->r + 0x40);	/* deassert the aux line */
+ 	atomic_inc(&c->aux);
+ 	return IRQ_HANDLED;
+ }
+ 
+-static void test_aux(struct ctx *c)
+-{
+-	u32 gsi = ioread32(c->r + 0x48);
++/* aux line `line` (stub reg 0x40 bits 9:8) wired to GSI gsi */
++static void test_aux_line(struct ctx *c, u32 gsi, u32 line)
++{
+ 	int irq, err;
+ 
+ 	if (!gsi)
+@@ -88,18 +91,28 @@
+ 	if (irq <= 0)
+ 		return;
+ 	atomic_set(&c->aux, 0);
++	c->aux_line = line;
+ 	err = request_irq(irq, aux_irq, 0, "fsc_msix_smoke-aux", c);	/* not shared */
+ 	CHECK(!err, "aux request_irq %d\n", err);
+ 	if (err)
+ 		return;
+-	iowrite32(1, c->r + 0x40);
++	iowrite32(line << 8 | 1, c->r + 0x40);
+ 	CHECK(wait_cnt(&c->aux, 1) == 1, "aux GSI %u not delivered\n", gsi);
+ 	msleep(20);
+ 	CHECK(atomic_read(&c->aux) == 1, "aux GSI count %d (storm?)\n", atomic_read(&c->aux));
+-	iowrite32(1, c->r + 0x40);
++	iowrite32(line << 8 | 1, c->r + 0x40);
+ 	CHECK(wait_cnt(&c->aux, 2) == 2, "aux GSI second assert not delivered\n");
+-	pr_info("fsc_msix_smoke: %s aux GSI %u (irq %d) level ok\n", pci_name(c->pdev), gsi, irq);
++	pr_info("fsc_msix_smoke: %s aux line %u GSI %u (irq %d) level ok\n", pci_name(c->pdev),
++		line, gsi, irq);
+ 	free_irq(irq, c);
++}
++
++static void test_aux(struct ctx *c)
++{
++	u32 v = ioread32(c->r + 0x48);
++
++	test_aux_line(c, v & 0xff, 0);
++	test_aux_line(c, (v >> 8) & 0xff, 1);
+ }
+ 
+ /* ARP who-has 10.0.2.2 (QEMU user-net gateway) from 10.0.2.15 */
+@@ -359,6 +372,133 @@
+ 	}
+ }
+ 
++/*
++ * Package C-states: the host lets the package go as deep as the shallowest
++ * fakegpu_pkg_cstate_limit allows (stub reg 0x5c; other stub devices stay
++ * at their default 10), only while every vCPU is halted.  While this CPU
++ * sleeps, exactly one PCn residency counter (TSC ticks) must advance, by
++ * at most the TSC delta (+3%: the host samples every millisecond).
++ */
++static void test_pkgcst(struct ctx *c)
++{
++	static const u32 msr[3] = { 0x60d, 0x630, 0x632 };	/* PC2, PC8, PC10 */
++	static const char *const name[3] = { "PC2", "PC8", "PC10" };
++	static const u32 lim[3] = { 0, 8, 10 };
++	u64 cfg = 0, a[3], b[3], t0, t1, v = 0;
++	int i, k;
++
++	if (rdmsrq_safe(0xe2, &cfg)) {
++		pr_info("fsc_msix_smoke: pkgcst: no PKG_CST_CONFIG_CONTROL, skipped\n");
++		return;
++	}
++	CHECK(cfg == 0x8008, "PKG_CST_CONFIG_CONTROL %#llx\n", cfg);
++	for (i = 0x3f8; i <= 0x3fa; i++)
++		CHECK(!rdmsrq_safe(i, &v) && v == 0, "MSR %#x reads %#llx\n", i, v);
++	for (k = 0; k < 3; k++) {
++		iowrite32(lim[k], c->r + 0x5c);
++		CHECK(ioread32(c->r + 0x5c) == lim[k], "reg 0x5c %u\n", ioread32(c->r + 0x5c));
++		msleep(5);	/* a sample with the new limit */
++		for (i = 0; i < 3; i++)
++			CHECK(!rdmsrq_safe(msr[i], &a[i]), "rdmsr %#x\n", msr[i]);
++		t0 = rdtsc();
++		msleep(100);
++		t1 = rdtsc();
++		for (i = 0; i < 3; i++)
++			CHECK(!rdmsrq_safe(msr[i], &b[i]), "rdmsr %#x\n", msr[i]);
++		pr_info("fsc_msix_smoke: pkgcst limit %u: PC2 +%llu PC8 +%llu PC10 +%llu of %llu TSC\n",
++			lim[k], b[0] - a[0], b[1] - a[1], b[2] - a[2], t1 - t0);
++		for (i = 0; i < 3; i++) {
++			if (i == k)
++				CHECK(b[i] - a[i] > (t1 - t0) / 2 &&
++				      b[i] - a[i] <= t1 - t0 + (t1 - t0) / 33,
++				      "limit %u: %s +%llu of %llu TSC\n", lim[k], name[i],
++				      b[i] - a[i], t1 - t0);
++			else
++				CHECK(b[i] == a[i], "limit %u: %s moved +%llu\n", lim[k],
++				      name[i], b[i] - a[i]);
++		}
++	}
++	iowrite32(10, c->r + 0x5c);
++}
++
++/*
++ * Draft 10, stolen range (stub --stolen-mib): the same guest RAM seen three
++ * ways -- BAR0 [0x8000, 0x10000) (host RAM alias), the model's attached
++ * pointer (reg 0x60 select, 0x8c data) and the CPU's own mapping of it.
++ */
++static void test_stolen(struct pci_dev *pdev, void __iomem *r)
++{
++	u32 mib = ioread32(r + 0x88), i;
++	u64 base = ioread32(r + 0x80) | (u64)ioread32(r + 0x84) << 32;
++	u32 *ram;
++
++	if (!mib)
++		return;
++	ram = memremap(base, 0x8000, MEMREMAP_WB);
++	CHECK(ram, "memremap stolen %#llx\n", base);
++	if (!ram)
++		return;
++	for (i = 0; i < 0x8000; i += 0x1004) {
++		iowrite32(0x51000000 | i, r + 0x8000 + i);
++		iowrite32(i, r + 0x60);
++		iowrite32(0, r + 0x64);
++		CHECK(ioread32(r + 0x8c) == (0x51000000 | i), "stolen+%#x: model sees %#x\n",
++		      i, ioread32(r + 0x8c));
++		CHECK(ram[i / 4] == (0x51000000 | i), "stolen+%#x: CPU sees %#x\n", i, ram[i / 4]);
++		iowrite32(0x52000000 | i, r + 0x8c);
++		CHECK(ioread32(r + 0x8000 + i) == (0x52000000 | i),
++		      "BAR0+%#x: %#x after model write\n", 0x8000 + i, ioread32(r + 0x8000 + i));
++	}
++	memunmap(ram);
++	pr_info("fsc_msix_smoke: %s stolen ok: %u MiB at %#llx, BAR0 RAM alias + model pointer\n",
++		pci_name(pdev), mib, base);
++}
++
++/*
++ * Draft 10, alternate host bridge identity: this device is mch.x-alt-model
++ * iff switching changes 00:00.0's vendor (smoke.sh checks the PASS line).
++ */
++static void test_hostbr(struct pci_dev *pdev, void __iomem *r)
++{
++	struct pci_dev *hb = pci_get_domain_bus_and_slot(0, 0, PCI_DEVFN(0, 0));
++	u32 pciexbar = 0, d5c = 0, cls = 0, v = 0;
++	u16 vid = 0, did = 0;
++	u8 b = 0;
++
++	if (!hb)
++		return;
++	pci_read_config_dword(hb, 0x60, &pciexbar);
++	pci_read_config_dword(hb, 0x5c, &d5c);
++	iowrite32(1, r + 0x58);
++	pci_read_config_word(hb, PCI_VENDOR_ID, &vid);
++	if (vid == PCI_VENDOR_ID_INTEL)
++		goto out;	/* not the x-alt-model device */
++	pci_read_config_word(hb, PCI_DEVICE_ID, &did);
++	pci_read_config_dword(hb, PCI_CLASS_REVISION, &cls);
++	CHECK(vid == 0x1022 && did == 0x1630, "alt identity %04x:%04x\n", vid, did);
++	CHECK(cls >> 8 == 0x060000, "alt class %#x\n", cls >> 8);
++	pci_write_config_dword(hb, 0x60, 0x13b102e8);
++	pci_read_config_dword(hb, 0x64, &v);
++	CHECK(v == (0x13b102e8 ^ 0x5a5a5a5a), "SMN data %#x\n", v);
++	pci_read_config_dword(hb, 0x60, &v);
++	CHECK(v == 0x13b102e8, "SMN index %#x\n", v);
++	pci_write_config_byte(hb, 0xb9, 0xa7);
++	pci_read_config_byte(hb, 0xb9, &b);
++	CHECK(b == 0xa7, "0xb9 byte %#x\n", b);
++	pci_read_config_dword(hb, 0x5c, &v);
++	CHECK(v == d5c, "0x5c (not forwarded) %#x, was %#x\n", v, d5c);
++	iowrite32(0, r + 0x58);
++	pci_read_config_word(hb, PCI_VENDOR_ID, &vid);
++	pci_read_config_dword(hb, 0x60, &v);
++	CHECK(vid == PCI_VENDOR_ID_INTEL && v == pciexbar,
++	      "back to Q35: vendor %#x PCIEXBAR %#x (was %#x)\n", vid, v, pciexbar);
++	pr_info("fsc_msix_smoke: %s hostbr ok: 00:00.0 1022:1630 with SMN at 0x60/0x64, back to Q35\n",
++		pci_name(pdev));
++out:
++	iowrite32(0, r + 0x58);
++	pci_dev_put(hb);
++}
++
+ static int fsc_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ {
+ 	struct ctx *c;
+@@ -413,6 +553,9 @@
+ 	test_aux(c);
+ 	test_aux_mmio(pdev, c->r);
+ 	test_lmem(pdev, c->r);
++	test_pkgcst(c);
++	test_stolen(pdev, c->r);
++	test_hostbr(pdev, c->r);
+ 	pr_info("fsc_msix_smoke: %s RESULT %s (%d failure(s))\n", pci_name(pdev),
+ 		fails ? "FAIL" : "PASS", fails);
+ 	return 0;
+--- a/fakegpu/qemu/test/gate_smokes.sh
++++ b/fakegpu/qemu/test/gate_smokes.sh
+@@ -1,7 +1,8 @@
+ #!/usr/bin/env bash
+ # Claimed wave test for QEMU sets (track Q): builds this tree's QEMU through b,
+ # then runs the device smokes serially, each in a b vm slot.
+-#   test/gate_smokes.sh           device smokes (GPU, INTx, MSI-X pc/q35, MULTI, platform+GPE, OVMF aux)
++#   test/gate_smokes.sh           device smokes (GPU, INTx, MSI-X pc/q35, MULTI incl. draft 10 host bridge /
++#                                 stolen / aux-gsi1, MULTI under TCG for the PKG C-state MSRs, platform+GPE, OVMF aux)
+ #   test/gate_smokes.sh rr        record a smoke under FSC_RR=record (pc and q35) and
+ #                                 replay it; fails unless guest output and model logs are IDENTICAL
+ #   test/gate_smokes.sh s2idle    suspend-to-idle with an RTC wake alarm (pc, q35, q35+OVMF,
+@@ -34,7 +35,7 @@
+ S2I='echo s2idle >/sys/power/mem_sleep; echo +3 >/sys/class/rtc/rtc0/wakealarm; echo mem >/sys/power/state; echo "[s2idle] back rc=$?"; dmesg | grep -iE "suspend-to-idle|resume from|PM: suspend exit" | sed "s/^/[s2idle] /"'
+ HDA='d=/sys/bus/pci/devices/0000:00:1f.3; echo "[hda] id $(cat $d/vendor):$(cat $d/device)"; echo 1 >$d/enable; b=$(( $(cut -d" " -f1 $d/resource | head -1) )); r() { devmem $((b+$1)) $2; }; w() { devmem $((b+$1)) $2 $3; }; w 8 32 1; sleep 1; echo "[hda] statests $(r 14 16)"; w 0x68 16 2; w 0x60 32 0x000f0000; w 0x68 16 1; sleep 1; echo "[hda] vendor $(r 0x64 32) icis $(r 0x68 16)"; w 0xc 16 1; w 8 32 0; sleep 1; echo "[hda] reset statests $(r 14 16) wakeen $(r 0xc 16)"'
+ if [ "${1:-}" = s2idle ]; then
+-    for v in "pc|MACHINE=pc" "q35|MACHINE=q35" "q35-ovmf|MACHINE=q35;FW=ovmf" "q35-icount|MACHINE=q35;QEMU_EXTRA=-icount shift=1,sleep=off"; do
++    for v in "pc|MACHINE=pc" "q35|MACHINE=q35" "q35-ovmf|MACHINE=q35;FW=ovmf" "q35-icount|MACHINE=q35;ACCEL=tcg;QEMU_EXTRA=-icount shift=1,sleep=off"; do
+         n=${v%%|*}; IFS=';' read -ra kv <<<"${v#*|}"
+         smoke s2i-$n "${kv[@]}" "GUEST_CMD=$S2I" TIMEOUT=240
+         grep -aq '^\[s2idle\] back rc=0' "$LAST/qemu.log" && grep -aq 'resume from suspend-to-idle\|PM: suspend exit' "$LAST/qemu.log" \
+@@ -66,6 +67,7 @@
+     smoke msix-pc MSIX=1
+     smoke msix-q35 MSIX=1 MACHINE=q35
+     smoke multi-q35 MULTI=1 MACHINE=q35
++    smoke multi-tcg MULTI=1 MACHINE=q35 ACCEL=tcg   # PKG C-state MSRs: TCG only
+     smoke plat-q35 PLATFORM=1 MACHINE=q35 GPE=0x16
+     smoke aux-ovmf MSIX=1 MACHINE=q35 FW=ovmf
+ fi

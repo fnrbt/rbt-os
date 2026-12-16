@@ -1,0 +1,77 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <Nullable>disable</Nullable>
+    <WarningLevel>3</WarningLevel>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <DefaultItemExcludes>$(DefaultItemExcludes);Tests/**;Replay/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Interfaces.fs" />
+    <Compile Include="Extensions.fs" />
+    <Compile Include="Platform.fs" />
+    <Compile Include="Options.fs" />
+    <Compile Include="Regs.fs" />
+    <Compile Include="Edid.fs" />
+    <Compile Include="Mem.fs" />
+    <Compile Include="PmState.fs" />
+    <Compile Include="Clock.fs" />
+    <Compile Include="LinkTypes.fs" />
+    <Compile Include="State.fs" />
+    <Compile Include="MemTarget.fs" />
+    <Compile Include="Dpt.fs" />
+    <Compile Include="Lint.fs" />
+    <Compile Include="Timing.fs" />
+    <Compile Include="Irq.fs" />
+    <Compile Include="Hpd.fs" />
+    <Compile Include="Vbt.fs" />
+    <Compile Include="Panel.fs" />
+    <Compile Include="Dmc.fs" />
+    <Compile Include="Fbc.fs" />
+    <Compile Include="Psr.fs" />
+    <Compile Include="Tc.fs" />
+    <Compile Include="Display.fs" />
+    <Compile Include="Ggtt.fs" />
+    <Compile Include="Aperture.fs" />
+    <Compile Include="Planes.fs" />
+    <Compile Include="CmdTable.fs" />
+    <Compile Include="Ppgtt.fs" />
+    <Compile Include="Blt.fs" />
+    <Compile Include="Compute.fs" />
+    <Compile Include="RenderFormatTable.fs" />
+    <Compile Include="RenderSurf.fs" />
+    <Compile Include="RenderCcs.fs" />
+    <Compile Include="RenderTexc.fs" />
+    <Compile Include="RenderSampler.fs" />
+    <Compile Include="Render.fs" />
+    <Compile Include="Cs.fs" />
+    <Compile Include="Execlists.fs" />
+    <Compile Include="Guc.fs" />
+    <Compile Include="Gt.fs" />
+    <Compile Include="Rc6.fs" />
+    <Compile Include="Freq.fs" />
+    <Compile Include="PowerMgmt.fs" />
+    <Compile Include="Engine.fs" />
+    <Compile Include="Link.fs" />
+    <Compile Include="HdcpCipher.fs" />
+    <Compile Include="Hdcp.fs" />
+    <Compile Include="Audio.fs" />
+    <Compile Include="Dsc.fs" />
+    <Compile Include="Aux.fs" />
+    <Compile Include="Hdmi.fs" />
+    <Compile Include="Crc.fs" />
+    <Compile Include="Gmbus.fs" />
+    <Compile Include="Control.fs" />
+    <Compile Include="Mmio.fs" />
+    <Compile Include="Scanout.fs" />
+    <Compile Include="FrameDump.fs" />
+    <Compile Include="Snapshot.fs" />
+    <Compile Include="DeviceState.fs" />
+    <Compile Include="IntelModel.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Gen12 EU emulator (GPGPU_WALKER, Compute.fs) -->
+    <ProjectReference Include="../../gpu/src/Intel/Gpu.Intel.fsproj" />
+  </ItemGroup>
+</Project>

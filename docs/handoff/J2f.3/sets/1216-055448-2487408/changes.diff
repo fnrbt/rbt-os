@@ -1,0 +1,492 @@
+--- a/os/gpu_intel.fs
++++ b/os/gpu_intel.fs
+@@ -52,7 +52,7 @@
+ let mutable intelGgttBytes = 0     // PTE table size (bytes)
+ let mutable intelGgttSpace = 0     // GGTT address space (bytes)
+ let mutable intelStolenBytes = 0
+-let mutable intelDsmBase = 0
++let mutable intelDsmBase = 0L     // DSM physical base (int64: may sit above 4 GiB)
+ 
+ // --- Active scanout found at boot ---
+ let mutable intelPipe = -1
+@@ -67,8 +67,8 @@
+ let mutable intelOrigOffset = 0
+ 
+ // --- Our double-buffered framebuffers ---
+-let mutable intelFbPhys0 = 0
+-let mutable intelFbPhys1 = 0
++let mutable intelFbPhys0 = 0L     // phys (stolen/RAM) or LMEM offset (dGfx)
++let mutable intelFbPhys1 = 0L
+ let mutable intelFbCpu0 = 0        // CPU address: BAR2 aperture + GGTT (stolen) or the RAM itself
+ let mutable intelFbCpu1 = 0
+ let mutable intelAper = 0          // GMADR (BAR2) base, identity mapped; 0 = none
+@@ -120,6 +120,18 @@
+     putc (65 + pipe)
+ 
+ let intelAlignUp (v: int) (a: int) = ((v + a - 1) / a) * a
++let intelAlignUpL (v: int64) (a: int64) = ((v + a - 1L) / a) * a
++let intelMaxL (a: int64) (b: int64) = if a > b then a else b
++let intelMinL (a: int64) (b: int64) = if a < b then a else b
++// 64-bit hex, same format as putx (0x + 16 digits).
++let intelPutxL (v: int64) =
++    let hex = [| 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 97; 98; 99; 100; 101; 102 |]
++    putc 48
++    putc 120
++    let mutable i = 60
++    while i >= 0 do
++        putc hex.[int ((v >>> i) &&& 0xFL)]
++        i <- i - 4
+ 
+ let intelDelay (cycles: int) =
+     let t0 = cpuRdtsc ()
+@@ -169,13 +181,14 @@
+ 
+ // Display-owned LMEM (until J3's LMEM allocator adopts it as a SCANOUT BO):
+ // plain ints, read by J3's allocator at init to reserve both ranges.
+-let mutable intelLmemFwBase = 0    // firmware fb pages, from the live GGTT PTEs
+-let mutable intelLmemFwEnd = 0
+-let mutable intelLmemDispBase = 0  // our two scanout buffers
+-let mutable intelLmemDispEnd = 0
++// LMEM offsets are int64 (LMEM can exceed 2 GiB).
++let mutable intelLmemFwBase = 0L   // firmware fb pages, from the live GGTT PTEs
++let mutable intelLmemFwEnd = 0L
++let mutable intelLmemDispBase = 0L // our two scanout buffers
++let mutable intelLmemDispEnd = 0L
+ let intelLmemDispMax = 128 * 0x100000   // cap; actual use is intelLmemDispEnd
+ let mutable intelLmemReady = 0     // display range allocator set up
+-let mutable intelLmemBlackPg = 0   // zeroed LMEM block for black planes
++let mutable intelLmemBlackPg = 0L  // zeroed LMEM block for black planes (LMEM offset)
+ 
+ let intelHasFakeMagic () =
+     if mmioRd32 intelMmio fakeGpuRegMagic = fakeGpuMagic then 1 else 0
+@@ -221,9 +234,9 @@
+     if intelGen >= 11 then
+         let lo = pciRead32 gpuPciBus gpuPciDev gpuPciFunc cfgBsmLoGen11
+         let hi = pciRead32 gpuPciBus gpuPciDev gpuPciFunc cfgBsmHiGen11
+-        (lo &&& ~~~0xFFFFF) + hi * (0x10000 * 0x10000)
+-    else
+-        (pciRead32 gpuPciBus gpuPciDev gpuPciFunc cfgBsmGen9) &&& ~~~0xFFFFF
++        (int64 lo &&& 0xFFF00000L) ||| (int64 hi <<< 32)
++    else
++        int64 (pciRead32 gpuPciBus gpuPciDev gpuPciFunc cfgBsmGen9) &&& 0xFFF00000L
+ 
+ let intelReadDsm () =
+     intelDsmBase <- intelReadDsmCfg ()
+@@ -233,9 +246,9 @@
+     putS "[GPU-INTEL] gen="
+     putd intelGen
+     putS " DSM(cfg)="
+-    putx intelDsmBase
++    intelPutxL intelDsmBase
+     putS " DSMBASE(mmio)="
+-    putx (mmioLo * 0x100000 + mmioHi * (0x10000 * 0x10000))
++    intelPutxL (int64 mmioLo * 0x100000L + (int64 mmioHi <<< 32))
+     putS " GGC(mmio)="
+     putx32 (intelRd regGgc)
+     nl ()
+@@ -244,7 +257,7 @@
+ // there, and it must never be handed out as RAM.  Report how the UEFI memory
+ // map types it (it should be reserved), then remove it from the page
+ // allocator whatever the map says.
+-let intelUefiMemType (phys: int) =
++let intelUefiMemType (phys: int64) =
+     let mapBase = gpuBootMapBase
+     let mapCount = gpuBootMapCount
+     let descSize = gpuBootMapDescSize
+@@ -252,21 +265,21 @@
+     let mutable di = 0
+     while di < mapCount && mapBase <> 0 && descSize <> 0 do
+         let desc = mapBase + di * descSize
+-        let b = ptrRead64 (desc + 8)
+-        let pages = ptrRead64 (desc + 24)
+-        if phys >= b && phys < b + pages * 4096 then typ <- ptrRead32 desc
++        let b = int64 (ptrRead64 (desc + 8))
++        let pages = int64 (ptrRead64 (desc + 24))
++        if phys >= b && phys < b + pages * 4096L then typ <- ptrRead32 desc
+         di <- di + 1
+     typ
+ 
+ let intelReserveStolen () =
+-    if intelStolenBytes > 0 && intelDsmBase <> 0 then
++    if intelStolenBytes > 0 && intelDsmBase <> 0L then
+         let typ = intelUefiMemType intelDsmBase
+         let before = freePages
+-        let s = gpuMax 0 ((intelDsmBase - 0x100000) / 4096)
+-        let e = (intelDsmBase + intelStolenBytes - 0x100000 + 4095) / 4096
++        let s = int (intelMaxL 0L ((intelDsmBase - 0x100000L) / 4096L))
++        let e = int ((intelDsmBase + int64 intelStolenBytes - 0x100000L + 4095L) / 4096L)
+         pageReserveIdxRange s e
+         putS "[GPU-INTEL] stolen "
+-        putx intelDsmBase
++        intelPutxL intelDsmBase
+         putS " +"
+         putd (intelStolenBytes / 0x100000)
+         putS "MiB: UEFI memory type "
+@@ -482,60 +495,65 @@
+ // plane whose pages are in stolen, so a later Linux can inherit our screen).
+ // The top 1 MiB of DSM stays reserved.  The page allocator never sees
+ // stolen; when it is too small we fall back to ordinary RAM.
+-let intelPtePhysMask = ((1 <<< 46) - 1) &&& ~~~0xFFF
+-let mutable intelStolenNext = 0
+-let mutable intelStolenEnd = 0
+-
+-let intelInStolen (phys: int) =
+-    if phys >= intelDsmBase && phys < intelDsmBase + intelStolenBytes then 1 else 0
++// GGTT PTEs are 64-bit: phys (or LMEM offset) bits 45:12 | flags | present.
++let intelPtePhysMask = 0x3FFFFFFFF000L
++let intelPteRd (g: int) : int64 = mmioRd64 intelMmio (ggttPteAddr g)
++let intelPteWr (g: int) (pte: int64) = mmioWr64 intelMmio (ggttPteAddr g) pte
++let intelPtePhys (pte: int64) : int64 = pte &&& intelPtePhysMask
++// Allocator cursor: physical (stolen) on iGPU, LMEM offset on dGfx.
++let mutable intelStolenNext = 0L
++let mutable intelStolenEnd = 0L
++
++let intelInStolen (phys: int64) =
++    if phys >= intelDsmBase && phys < intelDsmBase + int64 intelStolenBytes then 1 else 0
+ 
+ // Highest stolen address any firmware GGTT mapping (below intelFwEnd) uses.
+ let intelFwStolenTop () =
+     let mutable hi = intelDsmBase
+     let mutable g = 0
+     while g < intelFwEnd do
+-        let pte = int (mmioRd64 intelMmio (ggttPteAddr g))
+-        let phys = pte &&& intelPtePhysMask
+-        if pte &&& 1 = 1 && intelInStolen phys = 1 then hi <- gpuMax hi (phys + 4096)
++        let pte = intelPteRd g
++        let phys = intelPtePhys pte
++        if pte &&& 1L = 1L && intelInStolen phys = 1 then hi <- intelMaxL hi (phys + 4096L)
+         g <- g + 4096
+     hi
+ 
+ let intelStolenInit () =
+-    intelStolenNext <- 0
+-    intelStolenEnd <- 0
+-    if intelStolenBytes > 0x100000 && intelDsmBase <> 0 then
+-        intelStolenNext <- intelAlignUp (intelFwStolenTop ()) 0x10000
+-        intelStolenEnd <- intelDsmBase + intelStolenBytes - 0x100000
+-
+-let intelMapRange (phys: int) (pages: int) =
++    intelStolenNext <- 0L
++    intelStolenEnd <- 0L
++    if intelStolenBytes > 0x100000 && intelDsmBase <> 0L then
++        intelStolenNext <- intelAlignUpL (intelFwStolenTop ()) 0x10000L
++        intelStolenEnd <- intelDsmBase + int64 intelStolenBytes - 0x100000L
++
++let intelMapRange (phys: int64) (pages: int) =
+     let mutable k = 0
+     while k < pages do
+-        let _ = pageMapIdentity4k (phys + k * 4096)
++        let _ = pageMapIdentity4k (int (phys + int64 (k * 4096)))   // page.fs: int address
+         k <- k + 1
+     cpuWriteCr3 (cpuReadCr3 ())
+ 
+ let intelStolenAlloc (pages: int) =
+-    let bytes = pages * 4096
+-    if intelStolenNext = 0 || intelStolenNext + bytes > intelStolenEnd then 0
++    let bytes = int64 (pages * 4096)
++    if intelStolenNext = 0L || intelStolenNext + bytes > intelStolenEnd then 0L
+     else
+     let phys = intelStolenNext
+-    intelStolenNext <- intelAlignUp (phys + bytes) 0x10000
++    intelStolenNext <- intelAlignUpL (phys + bytes) 0x10000L
+     intelMapRange phys pages
+     phys
+ 
+ // LMEM span the firmware's GGTT mappings (LM bit) use, below intelFwEnd.
+ let intelLmemFwScan () =
+-    let mutable lo = -1
+-    let mutable hi = 0
++    let mutable lo = -1L
++    let mutable hi = 0L
+     let mutable g = 0
+     while g < intelFwEnd do
+-        let pte = int (mmioRd64 intelMmio (ggttPteAddr g))
+-        if pte &&& 3 = 3 then
+-            let off = pte &&& intelPtePhysMask
+-            if lo < 0 || off < lo then lo <- off
+-            if off + 4096 > hi then hi <- off + 4096
++        let pte = intelPteRd g
++        if pte &&& 3L = 3L then
++            let off = intelPtePhys pte
++            if lo < 0L || off < lo then lo <- off
++            if off + 4096L > hi then hi <- off + 4096L
+         g <- g + 4096
+-    intelLmemFwBase <- if lo < 0 then 0 else lo
++    intelLmemFwBase <- if lo < 0L then 0L else lo
+     intelLmemFwEnd <- hi
+ 
+ // Our buffers sit right above the firmware image (never at offset 0, so 0
+@@ -543,15 +561,15 @@
+ // CPU-visible window (BAR2), capped at intelLmemDispMax.
+ let intelLmemInit () =
+     intelLmemFwScan ()
+-    intelLmemDispBase <- intelAlignUp (gpuMax intelLmemFwEnd 0x10000) 0x10000
++    intelLmemDispBase <- intelAlignUpL (intelMaxL intelLmemFwEnd 0x10000L) 0x10000L
+     intelLmemDispEnd <- intelLmemDispBase
+     intelStolenNext <- intelLmemDispBase
+-    intelStolenEnd <- gpuMin intelAperBytes (intelLmemDispBase + intelLmemDispMax)
++    intelStolenEnd <- intelMinL (int64 intelAperBytes) (intelLmemDispBase + int64 intelLmemDispMax)
+     intelLmemReady <- 1
+ 
+ let intelLmemAlloc (pages: int) =
+-    let bytes = intelAlignUp (pages * 4096) 0x10000
+-    if intelStolenNext + bytes > intelStolenEnd then 0
++    let bytes = int64 (intelAlignUp (pages * 4096) 0x10000)
++    if intelStolenNext + bytes > intelStolenEnd then 0L
+     else
+     let off = intelStolenNext
+     intelStolenNext <- off + bytes
+@@ -562,7 +580,7 @@
+     if intelIsDgfx = 1 then intelLmemAlloc pages
+     else
+     let st = intelStolenAlloc pages
+-    if st <> 0 then st else pageAllocContiguous pages
++    if st <> 0L then st else int64 (pageAllocContiguous pages)
+ 
+ // CPU access to stolen goes through the GMADR aperture (BAR2): offset X is
+ // GGTT address X.  Gen12 iGPUs block direct CPU access to DSM.  The aperture
+@@ -571,10 +589,11 @@
+ let intelIsAper (addr: int) =
+     if intelAper <> 0 && addr >= intelAper && addr < intelAper + intelAperBytes then 1 else 0
+ 
+-let intelCpuOf (phys: int) (ggtt: int) (bytes: int) =
+-    if intelIsDgfx = 1 then intelAper + phys
++// (CPU addresses stay int until the framebuffer set moves them to KPtr.)
++let intelCpuOf (phys: int64) (ggtt: int) (bytes: int) =
++    if intelIsDgfx = 1 then intelAper + int phys
+     elif intelInStolen phys = 1 && intelAper <> 0 && ggtt + bytes <= intelAperBytes then intelAper + ggtt
+-    else phys
++    else int phys
+ 
+ // BAR size by the usual all-ones probe (memory decode off meanwhile);
+ // 64-bit BARs use both dwords.
+@@ -679,29 +698,29 @@
+         putS " firmware 1GiB page(s) split\n"
+ 
+ let intelLmemBlack () =
+-    if intelLmemBlackPg = 0 then
++    if intelLmemBlackPg = 0L then
+         if intelAper = 0 then intelAperInit ()
+-        let pg = if intelLmemReady = 1 then intelLmemAlloc 16 else 0x10000
+-        if pg <> 0 && intelAper <> 0 && pg + 0x10000 <= intelAperBytes then
+-            memzero (intelAper + pg) 0x10000
++        let pg = if intelLmemReady = 1 then intelLmemAlloc 16 else 0x10000L
++        if pg <> 0L && intelAper <> 0 && pg + 0x10000L <= int64 intelAperBytes then
++            memzero (intelAper + int pg) 0x10000
+             cpuSfence ()
+             intelLmemBlackPg <- pg
+     intelLmemBlackPg
+ 
+-let intelLogWhere (phys: int) =
+-    putx phys
++let intelLogWhere (phys: int64) =
++    intelPutxL phys
+     if intelIsDgfx = 1 then putS " (lmem)"
+     elif intelInStolen phys = 1 then putS " (stolen)" else putS " (RAM)"
+ 
+ let intelLogLmem () =
+     putS "[GPU-INTEL] lmem: firmware fb "
+-    putx intelLmemFwBase
++    intelPutxL intelLmemFwBase
+     putS ".."
+-    putx intelLmemFwEnd
++    intelPutxL intelLmemFwEnd
+     putS ", display "
+-    putx intelLmemDispBase
++    intelPutxL intelLmemDispBase
+     putS ".."
+-    putx intelLmemDispEnd
++    intelPutxL intelLmemDispEnd
+     putS " (BAR2 window "
+     putd (intelAperBytes / 0x100000)
+     putS "MiB)\n"
+@@ -712,7 +731,7 @@
+     putS " fb1="
+     intelLogWhere intelFbPhys1
+     putS ", "
+-    putd ((gpuMax 0 (intelStolenEnd - intelStolenNext)) / 0x100000)
++    putd (int ((intelMaxL 0L (intelStolenEnd - intelStolenNext)) / 0x100000L))
+     putS " MiB of stolen left\n"
+ 
+ // Drawing goes to a linear RAM shadow; at present the dirty box is copied
+@@ -734,7 +753,7 @@
+     if intelIsDgfx = 1 then intelLmemInit () else intelStolenInit ()
+     intelFbPhys0 <- intelScanoutAlloc intelFbPages
+     intelFbPhys1 <- intelScanoutAlloc intelFbPages
+-    if intelFbPhys0 = 0 || intelFbPhys1 = 0 then 0
++    if intelFbPhys0 = 0L || intelFbPhys1 = 0L then 0
+     else
+     if intelIsDgfx = 1 then intelLogLmem ()
+     intelLogFbs ()
+@@ -749,13 +768,13 @@
+ 
+ // One 64-bit PTE per 4 KiB page: phys | flags | present.  flags: LM (bit 1)
+ // for LMEM pages on dGfx (phys is then the LMEM offset); PAT 0.
+-let intelGgttMapF (gfx: int) (phys: int) (pages: int) (flags: int) =
++let intelGgttMapF (gfx: int) (phys: int64) (pages: int) (flags: int) =
+     let mutable i = 0
+     while i < pages do
+-        mmioWr64 intelMmio (ggttPteAddr (gfx + i * 4096)) (int64 ((phys + i * 4096) ||| flags ||| 1))
++        intelPteWr (gfx + i * 4096) ((phys + int64 (i * 4096)) ||| int64 flags ||| 1L)
+         i <- i + 1
+ 
+-let intelGgttMap (gfx: int) (phys: int) (pages: int) = intelGgttMapF gfx phys pages 0
++let intelGgttMap (gfx: int) (phys: int64) (pages: int) = intelGgttMapF gfx phys pages 0
+ let intelFbPteFlags () = if intelIsDgfx = 1 then ggttPteLm else 0
+ 
+ let intelGgttFlush () =
+@@ -767,7 +786,7 @@
+ let intelLogFb (idx: int) =
+     putS "[GPU-INTEL] fb"
+     putd idx
+-    intelPutHex " phys=" (intelBufPhys idx)
++    intelPutHex " phys=" (int (intelBufPhys idx))     // low 32 bits, as before
+     intelPutHex " ggtt=" (intelBufGgtt idx)
+     putS " cpu="
+     putx (intelBufCpu idx)
+@@ -849,6 +868,13 @@
+         intelE8 (v >>> (8 * i))
+         i <- i + 1
+ 
++// 64-bit immediate (movabs operands: BAR0, kernel addresses).
++let intelEN64 (v: int64) =
++    let mutable i = 0
++    while i < 8 do
++        intelE8 (int ((v >>> (8 * i)) &&& 0xFFL))
++        i <- i + 1
++
+ let intelEBytes (a: int[]) =
+     let mutable i = 0
+     while i < Array.length a do
+@@ -1095,12 +1121,12 @@
+ // page-for-page copy; a tiled image is then de-tiled into the shadow.
+ let mutable intelKeptPages = 0
+ let mutable intelKeptMissing = 0
+-let mutable intelKeptFirstPhys = 0
++let mutable intelKeptFirstPhys = 0L
+ let mutable intelKeptSumSrc = 0
+ 
+ let intelOldPagePhys (k: int) =
+-    let pte = int (mmioRd64 intelMmio (ggttPteAddr (intelOrigSurf + k * 4096)))
+-    if pte &&& 1 = 0 then 0 else pte &&& intelPtePhysMask
++    let pte = intelPteRd (intelOrigSurf + k * 4096)
++    if pte &&& 1L = 0L then 0L else intelPtePhys pte
+ 
+ let intelSum (addr: int) (bytes: int) =
+     let mutable s = 0
+@@ -1114,27 +1140,27 @@
+     let mutable k = if intelIsDgfx = 1 then intelFbPages else 0
+     while k < intelFbPages do
+         let phys = intelOldPagePhys k
+-        if phys <> 0 then
+-            let _ = pageMapIdentity4k phys
++        if phys <> 0L then
++            let _ = pageMapIdentity4k (int phys)   // page.fs: int address
+             ()
+         k <- k + 1
+     cpuWriteCr3 (cpuReadCr3 ())
+ 
+ // The firmware image is read through the aperture at its old GGTT address
+ // when that is inside BAR2, else from its pages directly.
+-let intelOldPageCpu (k: int) (phys: int) =
+-    if intelIsDgfx = 1 then intelAper + phys
++let intelOldPageCpu (k: int) (phys: int64) =
++    if intelIsDgfx = 1 then intelAper + int phys
+     elif intelAper <> 0 && intelOrigSurf + (k + 1) * 4096 <= intelAperBytes then intelAper + intelOrigSurf + k * 4096
+-    else phys
++    else int phys
+ 
+ let mutable intelKeptLastK = 0
+ 
+ let intelCopyOldPage (k: int) =
+     let phys = intelOldPagePhys k
+     // dGfx: only LMEM pages (LM bit) inside the CPU-visible window are readable.
+-    let lm = (int (mmioRd64 intelMmio (ggttPteAddr (intelOrigSurf + k * 4096)))) &&& ggttPteLm
+-    let phys = if intelIsDgfx = 1 && (lm = 0 || phys + 4096 > intelAperBytes) then 0 else phys
+-    if phys = 0 then intelKeptMissing <- intelKeptMissing + 1
++    let lm = intelPteRd (intelOrigSurf + k * 4096) &&& int64 ggttPteLm
++    let phys = if intelIsDgfx = 1 && (lm = 0L || phys + 4096L > int64 intelAperBytes) then 0L else phys
++    if phys = 0L then intelKeptMissing <- intelKeptMissing + 1
+     else
+         if intelKeptPages = 0 then intelKeptFirstPhys <- phys
+         // Sum, then copy: a fused read/write/sum loop is ~30x slower in fsc.
+@@ -1159,7 +1185,7 @@
+     putS " pages via old GGTT PTEs (ggtt "
+     putx intelOrigSurf
+     putS " -> phys "
+-    putx intelKeptFirstPhys
++    intelPutxL intelKeptFirstPhys
+     putS "..), "
+     putd intelKeptMissing
+     putS " unmapped, sum src="
+@@ -1221,7 +1247,7 @@
+ let intelEmitIsrBody () =
+     let iir = regDePipeIir intelPipe
+     intelEBytes [| 0x50; 0x51; 0x52; 0x48; 0xB9 |]        // push rax,rcx,rdx; movabs rcx,
+-    intelEN intelBar0 8
++    intelEN64 (int64 intelMmio)
+     intelEBytes [| 0xC7; 0x81 |]                           // mov dword [rcx+MSTR], 0
+     intelEN regGfxMstrIrq 4
+     intelEN 0 4
+@@ -1230,7 +1256,7 @@
+     intelEBytes [| 0x89; 0x81 |]                           // mov [rcx+IIR], eax  (W1C)
+     intelEN iir 4
+     intelEBytes [| 0x48; 0xBA |]                           // movabs rdx, flag
+-    intelEN intelIrqFlag 8
++    intelEN64 (int64 intelIrqFlag)
+     intelEBytes [| 0xF0; 0x09; 0x02 |]                     // lock or [rdx], eax
+     intelEBytes [| 0xF0; 0x48; 0xFF; 0x42; 0x08 |]         // lock inc qword [rdx+8]
+ 
+@@ -1238,7 +1264,7 @@
+     intelEBytes [| 0xC7; 0x81 |]                           // mov dword [rcx+MSTR], 1<<31
+     intelEN regGfxMstrIrq 4
+     intelEBytes [| 0x00; 0x00; 0x00; 0x80; 0x48; 0xB9 |]  // ...; movabs rcx, EOI
+-    intelEN (lapicBase + 0xB0) 8
++    intelEN64 (int64 lapicBase + 0xB0L)
+     intelEBytes [| 0x31; 0xC0; 0x89; 0x01; 0x5A; 0x59; 0x58; 0x48; 0xCF |]  // EOI; pop; iretq
+ 
+ // Extra ISR code (J3's GT interrupt handshake), copied between the display
+@@ -1592,7 +1618,7 @@
+ // single-buffered and updated in place with the dirty box at every present.
+ // No firmware surface stays on screen once we own the GGTT.
+ // ----------------------------------------------------------------------------
+-let intelSecFb : int[] = Array.zeroCreate 4
++let intelSecFb : int64[] = Array.zeroCreate 4
+ let intelSecCpu : int[] = Array.zeroCreate 4
+ let intelSecGgtt : int[] = Array.zeroCreate 4
+ let intelSecStride : int[] = Array.zeroCreate 4
+@@ -1638,8 +1664,8 @@
+     let h = intelPlaneH p
+     let stride = intelAlignUp (w * 4) 64
+     let pages = (stride * h + 4095) / 4096
+-    let fb = if intelGgttNext + pages * 4096 <= intelGgttLimit () then intelScanoutAlloc pages else 0
+-    if fb = 0 then 0
++    let fb = if intelGgttNext + pages * 4096 <= intelGgttLimit () then intelScanoutAlloc pages else 0L
++    if fb = 0L then 0
+     else
+     intelSecFb.[p] <- fb
+     intelSecW.[p] <- w
+@@ -2171,7 +2197,7 @@
+         intelGgttBytes <- 8 * 0x100000
+         intelGgttSpace <- (intelGgttBytes / ggttPteSize) * ggttPageSize
+         intelStolenBytes <- 0
+-        intelDsmBase <- 0
++        intelDsmBase <- 0L
+         putS "[GPU-INTEL] discrete: LMEM via BAR2, no stolen/GMADR, GGTT "
+         putd (intelGgttSpace / 0x100000)
+         putS "MiB\n"
+--- a/os/intel_modeset.fs
++++ b/os/intel_modeset.fs
+@@ -237,10 +237,10 @@
+         mpGgttOwn.[p] <- 0
+     let g = mpGgtt.[p]
+     // dGfx scans out of LMEM only: one zeroed LMEM page (LM bit) instead.
+-    let pte = if intelIsDgfx = 1 then intelLmemBlack () ||| ggttPteLm ||| 1 else mdZeroPage ||| 1
++    let pte = if intelIsDgfx = 1 then intelLmemBlack () ||| int64 ggttPteLm ||| 1L else int64 mdZeroPage ||| 1L
+     let mutable i = 0
+     while i < pages do
+-        mmioWr64 intelMmio (ggttPteAddr (g + i * 4096)) (int64 pte)
++        intelPteWr (g + i * 4096) pte
+         i <- i + 1
+     intelGgttFlush ()
+ 

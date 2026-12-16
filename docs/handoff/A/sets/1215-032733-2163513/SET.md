@@ -20,6 +20,10 @@ Claims: ADL-S gpu+audio; igt inject-audio+audio; ADL-P gpu+audio:analog=alc256 (
     bash harness/multi/multi.sh --mode linux gpu audio:analog=alc256 | tee /dev/stderr | grep -Eq "^linux +audio:analog=alc256 +PASS"
     bash harness/multi/multi.sh --mode os audio:analog=alc256 | tee /dev/stderr | grep -Eq "^os +audio:analog=alc256 +PASS"
 
+## Selftest of this exact set
+
+(no PASS record for this set's edits + claims + --after chain)
+
 ## Latest selftest of this track (may be for an earlier version of the set)
 
 (none found)

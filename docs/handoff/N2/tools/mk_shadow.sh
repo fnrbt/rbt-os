@@ -3,7 +3,7 @@
 S=/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackN2
 R=/home/dave/Dev/fsc
 O=${OV:-$S/set2}
-X=$S/shadow
+X=${X:-$S/shadow}
 rm -rf $X; mkdir -p $X/fakenic/multi $X/fakenic/NativeRtl8125 $X/fakenic/rtl8125
 for e in $R/* $R/.cache; do n=$(basename $e); [[ $n = fakenic ]] || ln -s $e $X/$n; done
 for e in $R/fakenic/*; do n=$(basename $e); [[ $n = multi || $n = runs || $n = rtl8125 || $n = NativeRtl8125 ]] || ln -s $e $X/fakenic/$n; done

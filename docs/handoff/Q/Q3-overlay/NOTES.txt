@@ -1,0 +1,22 @@
+Q3 overlay (NOT pending any more -- resubmit it first)
+=====================================================
+
+Last submission: Q3/1216-085904-4056412 (--after Q2, Q2 landed). Copy of the overlay at
+subs/Q3/1216-085904-4056412 in .cache/wave too.
+Wave 1216-111229: Q3's own claims PASSED (claim:Q3:0 hda, claim:Q3:1 default) and keep:Q:0
+PASSED, but the batch was REJECTED as "unattributable together: claim:N2:3 claim:RB3:0
+claim:RB7.6:0 host-paths keep:R2:0 keep:RB7:0" -- none of those are Q's. Q3 needs a plain
+resubmit (same overlay, same claims; selftest PASS key a7176b525f797b22397a8780ae752c55 was
+valid 24 h from 12-16 08:59).
+
+Content: A's ALC256 analog codec (hw/audio/hda-realtek-alc.c), intel-hda cAVS resume-well
+WAKEEN/STATESTS + wake-in-reset, gate_smokes.sh hda mode, and test/fsc_smoke.c IRQ handler fix
+(counts only when device CTRL_IRQS advanced; fixes the KVM shared-INTx "handled > raised"
+flake that failed gate_smokes default intx in wave 1216-044307 and keep:Q:0 on the baseline).
+Claims: bash fakegpu/qemu/test/gate_smokes.sh hda ; bash fakegpu/qemu/test/gate_smokes.sh
+Dependents waiting on it: Q4 (after Q3), A, A2..A7, Q5, Q5.2, AP2, AP2.2, T.2 (via chain).
+
+NOTE: intel-hda.c is stored as intel-hda.c.vs-shared-tree.diff (diff against the shared tree's
+fakegpu/qemu/device/tree/hw/audio/intel-hda.c; the full file carries an upstream copyright
+e-mail). The full overlay is also at /home/dave/Dev/fsc/.cache/wave/subs/Q3/1216-085904-4056412
+and in the scratch overlay trackQ/ov-alc.

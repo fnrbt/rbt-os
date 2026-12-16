@@ -1,0 +1,76 @@
+--- a/os/kernel.fs
++++ b/os/kernel.fs
+@@ -215,6 +215,11 @@
+ // --- Init per-CPU state and locks ---
+ perCpuInit ()
+ setMyPid 0  // BSP is PID 0
++procRtHooksInit ()  // rt.fs: selfPid/spawnProc/... forward to proc.fs until they move
++// rt.fs check on the BSP; also sets up rt's area (procBlock) before any AP or proc runs
++putS "[RT] hooks: selfPid="
++putd (int (selfPid ()))
++if int64 (procBlock ()) <> 0L then putS " procBlock ok\n" else putS " procBlock NULL\n"
+ putS "[SMP] Per-CPU init\n"
+ 
+ // --- Init timer queue ---
+--- a/os/proc.fs
++++ b/os/proc.fs
+@@ -993,6 +993,37 @@
+     procSafePoint ()
+     yieldSwitch ()
+ 
++// rt.fs fsc hooks (RB8): rt.fs forwards spawnProc/selfPid/yieldProc/exitProc,
++// gcCollect and gcSafePoint here until their bodies move into rt.fs (RC/main
++// option B). The kernel calls this once on the BSP, after perCpuInit (selfPid
++// reads the per-CPU table) and before the first spawn. Hooks with no fsc body
++// yet stay "not installed" (they panic with their name): switchFromIdle,
++// switchToIdle, gcPolicy, cleanerAdd, cleanersDrain (their rt-proc/rt-gc/
++// rt-cleaners sets), startCpu (ap.fs) and spawnIsolated (usermode.fs), which
++// compile after proc.fs.
++let procRtSpawn (wb: int64) (sb: int64) (f: unit -> unit) : int64 =
++    let pid = spawnWith (int wb) (int (sb / 4096L)) 0 f
++    if pid < 0 then 0L else int64 pid          // rt: Pid 0 = could not spawn
++
++let procRtGcCollect () =
++    if gcShimPage <> 0 then gcIdleCollect ()
++
++let procRtHooksInit () =
++    rtInstallFscHooks
++        (fun _ _ wb sb f -> procRtSpawn wb sb f)
++        (fun () -> int64 (getMyPid ()))
++        (fun () -> yield_ ())
++        (fun () -> processExit ())
++        (fun _ _ -> rtHookMissing "switchFromIdle")
++        (fun () -> rtHookMissing "switchToIdle")
++        (fun _ _ _ -> rtHookMissing "startCpu")
++        (fun _ _ _ _ -> rtHookMissing "spawnIsolated"; 0L)
++        (fun () -> procRtGcCollect ())
++        (fun () -> gcSafePoint 1)
++        (fun _ -> rtHookMissing "gcPolicy")
++        (fun _ _ _ -> rtHookMissing "cleanerAdd"; false)
++        (fun () -> rtHookMissing "cleanersDrain"; 0)
++
+ // ============================================================================
+ // Channel wakeup (ring buffer + process wake)
+ // ============================================================================
+--- a/scripts/test_boot_rt_hooks.sh
++++ b/scripts/test_boot_rt_hooks.sh
+@@ -0,0 +1,19 @@
++#!/bin/bash
++# Claim (RB8, rt.fs hook install): the kernel installs rt.fs's fsc hooks (proc.fs procRtHooksInit)
++# before the first spawn, so rt's selfPid/procBlock work at boot: boots under KVM (scripts/os_kvm.sh)
++# and expects "[RT] hooks: selfPid=0 procBlock ok" and no "[RT] hook not installed" line.
++# The boot's own verdict is informational only (later stages may fail for known, unrelated
++# reasons: baseline L ring-3 #GP, 2026-12-16).
++set -u
++R=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
++W="$R/.cache/boot-rthooks-$$"; mkdir -p "$W"; trap 'rm -rf "$W"' EXIT
++SMP=${SMP:-1} WORKDIR="$W/run" bash "$R/scripts/os_kvm.sh" > "$W/os_kvm.out" 2>&1
++echo "os_kvm rc=$? (informational): $(tail -1 "$W/os_kvm.out" | cut -c1-160)"
++LOG="$W/run/serial.log"
++[ -s "$LOG" ] || { echo "FAIL: no serial log"; tail -5 "$W/os_kvm.out"; exit 1; }
++fail=0
++if tr -d '\r' < "$LOG" | grep -a -q '^\[RT\] hooks: selfPid=0 procBlock ok$'; then echo "PASS: rt hooks live at boot"
++else echo "FAIL: no '[RT] hooks: selfPid=0 procBlock ok'"; grep -a '^\[RT\]' "$LOG" | head -3; fail=1; fi
++if grep -a -q 'hook not installed' "$LOG"; then echo "FAIL: a hook was called before install"; grep -a -A1 'hook not installed' "$LOG" | head -4; fail=1
++else echo "PASS: no uninstalled hook called"; fi
++[ $fail -eq 0 ] && echo "PASS: test_boot_rt_hooks" || { echo "FAIL: test_boot_rt_hooks"; exit 1; }

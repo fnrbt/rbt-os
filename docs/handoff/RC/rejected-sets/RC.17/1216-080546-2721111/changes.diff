@@ -1,0 +1,37 @@
+--- a/docs/handoff/RBT/OS_TRACKS.txt
++++ b/docs/handoff/RBT/OS_TRACKS.txt
+@@ -1,3 +1,34 @@
++OS ARCHITECTURE: THE PORT'S GOVERNING RULES (user, verbatim, 2026-12-16)
++  "we should 1) abstract hardware details, 2) don't assume compiler/runtime knowledge, 3) use f# units"
++  "make sure the port fixes things the right way so we don't have to do big ports/refactors like this in the future"
++These are permanent OS architecture, not port-time instructions. The deliverable is the LAYER below; per-file ports
++only move onto it.
++
++THE LAYER (docs/handoff/RC/layer/v1/: README.txt + one .fsi per module; RC owns the interface, owners per module)
++  rc_attrs  units  raw  addr  time  hw  mem  rt_str   (early, before base.fs)
++  rt (after page.fs)  stubs  dma/dev (after page/ipc: BAR mapping, MSI-X, DMA buffers and rings)
++  - Only layer files (and page.fs) may use module Raw (os/raw.fs, NOT AutoOpen): every intrinsic lives there.
++  - Only rt.fs/rt_str.fs know the runtime (object layout, ctx, heaps, GC, cleaners, closures, the process switch);
++    only stubs.fs knows the native-entry contract; only time.fs knows the TSC; only addr/raw know address spaces.
++  - Units of measure on every dimensioned number (units.fs); conversions are functions, never bare multiplications.
++  - OPAQUE value types: Deadline, Bdf, DmaBuf, MemDesc, IrqWait, ... are used only through constructor/accessor
++    functions, never field syntax or their representation, so moving the representation never touches a driver.
++  - A missing helper is added to the layer (ask RC), never open-coded in a driver.
++  Enforcement: scripts/check_hw_abstraction.sh (raw-use ratchet per file, Raw outside the layer fails, RC-HOOK
++  ratchet); the host build (RB6, tools/hostbuild: drivers compiled on .NET against layer fakes with no Raw, so raw
++  access does not compile; driver unit tests without a VM); reviews reject sets that only widen int -> int64.
++  A file is DONE when: hw lint 0, no Raw, no certain/likely --int32-report rows, registers via hw.fs, DMA via dma,
++  time via time.fs, strings/procs via rt, stubs via stubs.fs, units on dimensioned numbers, host-clean.
++
++TEMPORARY RUNTIME HOOKS (rt.fs, RB7.9; fsc-only, kernel-internal, absent from the rbt build; count must reach 0 by S5)
++  Removal schedule (RC reminds main when each predecessor lands):
++   1-6  spawn, selfPid, yield, exit, switchFromIdle, switchToIdle -> set "rt-proc", after M2, L, LS, LY  (RB8 + M)
++   7    startCpu                                                   -> "rt-ap", after J's ap.fs flip set   (RB8 + J)
++   8    spawnIsolated                                              -> "rt-usermode", after La            (RB8 + L)
++   9-11 gcCollect, gcSafePoint, gcPolicy                           -> "rt-gc", after M2, M3               (RB8 + M)
++   12-13 cleanerAdd, cleanersDrain                                 -> "rt-cleaners", after M3             (RB8 + M)
++  Also open until rt-gc: ipc.fs gcSafePoint/gcPolicy shadow rt's names for later files (rename in rt-gc or earlier).
++
+ FOR ALL OS TRACKS: rbt-compiler switch (2026-12-16 05:40, user: "rc's plan can take precedence over all os work")
+ The OS moves from fsc to ../rbt-compiler; the plan is in docs/handoff/RBT/PLAN.txt (this repo copy is authoritative; the scratch copy is retired). Switch work gets build/VM priority over everything else.
+ 

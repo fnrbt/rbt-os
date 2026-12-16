@@ -1,0 +1,368 @@
+diff -ru a/os/dev.fs b/os/dev.fs
+--- a/os/dev.fs
++++ b/os/dev.fs
+@@ -59,12 +59,31 @@
+     let p = barPhys r
+     pageMapIdentityRangeP p (int (int64 (barBytes r))) |> ignore
+     mmioOf (physToKva (int64 p))
+-/// Map a memory BAR as plain memory (shared RAM such as ivshmem or a VRAM aperture).
++/// Map a memory BAR as plain write-back cacheable memory (shared RAM such as ivshmem). Not for registers,
++/// nor for memory the device reads without snooping (use barMap, or a write-combining map when one exists).
+ let barMapMem (r: Bar) : KPtr =
+     let p = barPhys r
+-    pageMapIdentityRangeP p (int (int64 (barBytes r))) |> ignore
++    pageMapIdentityRangeWbP p (int (int64 (barBytes r))) |> ignore
+     kvaOfPaddr p
+ 
++/// Remove a BAR's mapping (barMap or barMapMem): for a probe that mapped a BAR and found it is not its
++/// device. Every KPtr/MmioBase into the BAR is dead afterwards. (RC.29)
++let barUnmap (r: Bar) = pageUnmapRangeP (barPhys r) (int (int64 (barBytes r)))
++/// Probe a memory BAR: f reads it through a mapping and returns nonzero to keep it. On keep the BAR ends
++/// up mapped as barMapMem (write-back); otherwise the mapping is undone, unless the range was already
++/// mapped before the call (another driver's mapping), which is then left exactly as it was: f only reads
++/// through it. f must not keep the KPtr when it returns 0. Returns f's result. (RC.29)
++let barWithMappingMem (r: Bar) (f: KPtr -> int) : int =
++    let p = barPhys r
++    let n = int (int64 (barBytes r))
++    let before = pageAnyMappedP p n
++    let k = if before = 1 then kvaOfPaddr p else barMapMem r
++    let keep = f k
++    if keep <> 0 then
++        if before = 1 then barMapMem r |> ignore
++    elif before = 0 then barUnmap r
++    keep
++
+ // ---- MSI-X -------------------------------------------------------------------
+ let lyrMsixCap (b: Bdf) : int<regoff> = pciCapFind b 0x11
+ /// Number of table entries (0 = no MSI-X).
+diff -ru a/os/page.fs b/os/page.fs
+--- a/os/page.fs
++++ b/os/page.fs
+@@ -306,50 +306,197 @@
+             kWr64 entry 0<bytes> (int64 page ||| 0x3L)
+             page
+ 
+-/// Identity-map the page holding `a` (1 = mapped or inside a large page,
+-/// 0 = out of page-table memory).
+-let pageMapIdentity4kP (a: PAddr) : int =
++// ---- mapping attributes (RC.29) ----
++// A map call never returns a mapping with other attributes than requested: a present PTE is rewritten, a
++// large page with other caching is split first. Rewriting a present mapping leaves stale TLB entries on
++// other CPUs; once APs are up (pageNoteSmpUp) that needs an all-CPU TLB shootdown, which is data plus layer
++// code (vector, ack counter; track Z), never a registered closure. Until it exists such a change panics.
++let lyrPageCacheBits = 0x18L                      // PWT | PCD (PAT index bits 0-1; PAT bit 2 is left at 0)
++let mutable lyrPageSmpUp = false
++let mutable lyrPageChangedPresent = false
++/// Called once before the first AP starts: from then on attribute changes need a TLB shootdown.
++let pageNoteSmpUp () = lyrPageSmpUp <- true
++/// Flush this CPU's whole TLB, global entries included (UEFI may leave CR4.PGE on and G set in its tables).
++let lyrPageFlushLocal () =
++    let cr4 = int64 (cpuReadCr4 ())
++    if cr4 &&& 0x80L <> 0L then
++        cpuWriteCr4 (rawWord (cr4 &&& ~~~0x80L))
++        cpuWriteCr4 (rawWord cr4)
++    else cpuWriteCr3 (rawWord (int64 (cpuReadCr3 ())))
++let lyrPageNoNx (e: int64) : int64 = e &&& 0x7FFFFFFFFFFFFFFFL
++let lyrPageNx (e: int64) : int64 = e &&& ~~~0x7FFFFFFFFFFFFFFFL
++/// Split the large page at `entry` (span = 1 GiB or 2 MiB) into a table of 512 entries carrying the same
++/// attributes; 1 = split, 0 = out of page-table memory.
++let lyrPageSplit (entry: KPtr) (span: int64) : int =
++    let e = kRd64 entry 0<bytes>
++    let t = pageAllocK ()
++    if int64 t = 0L then 0
++    else
++        let phys = ((lyrPageNoNx e) / span * span) &&& 0x000FFFFFFFFFFFFFL
++        // 1 GiB -> 2 MiB entries keep PS and the large-page PAT bit (12); 2 MiB -> 4K entries move PAT to bit 7.
++        let low =
++            if span = pagePdSpanL then (e &&& 0x1FFFL) ||| lyrPageNx e
++            else
++                let pat = if e &&& 0x1000L <> 0L then 0x80L else 0L
++                ((e &&& 0xFFFL) &&& ~~~0x80L) ||| pat ||| lyrPageNx e
++        let sub = span / 512L
++        let mutable i = 0
++        while i < 512 do
++            kWr64 t ((i * 8) * 1<bytes>) ((phys + int64 i * sub) ||| low)
++            i <- i + 1
++        kWr64 entry 0<bytes> (int64 t ||| (e &&& 0x7L))
++        1                                 // same translations and attributes: no other CPU's TLB goes stale
++
++/// Identity-map the page holding `a` with PTE flags `flags` (1 = mapped, 0 = out of page-table memory).
++let lyrPageMap4k (a: PAddr) (flags: int64) : int =
+     let phys = pageAlignDown (int64 a)
+     let pml4 = kptrOf (int64 (cpuReadCr3 ()) &&& ~~~0xFFFL)
+     let pml4i = int ((phys / pagePdptSpanL) &&& 0x1FFL)
+     let pdpti = int ((phys / pagePdSpanL) &&& 0x1FFL)
+     let pdi = int ((phys / pagePtSpanL) &&& 0x1FFL)
+     let pti = int ((phys / pageSizeL) &&& 0x1FFL)
++    let want = flags &&& lyrPageCacheBits
+ 
+     let pdpt = pageTableEnsureK (kAdd pml4 ((pml4i * 8) * 1<bytes>))
+     if int64 pdpt = 0L then 0
+     else
+-    let pdpte = kRd64 pdpt ((pdpti * 8) * 1<bytes>)
+-    if pdpte &&& 0x80L <> 0L then 1
++    let pdpteK = kAdd pdpt ((pdpti * 8) * 1<bytes>)
++    let pdpte = kRd64 pdpteK 0<bytes>
++    if pdpte &&& 0x81L = 0x81L && (pdpte &&& (lyrPageCacheBits ||| 0x1000L)) = want then 1
++    elif pdpte &&& 0x81L = 0x81L && lyrPageSplit pdpteK pagePdSpanL = 0 then 0
+     else
+-    let pd = pageTableEnsureK (kAdd pdpt ((pdpti * 8) * 1<bytes>))
++    let pd = pageTableEnsureK pdpteK
+     if int64 pd = 0L then 0
+     else
+-    let pde = kRd64 pd ((pdi * 8) * 1<bytes>)
+-    if pde &&& 0x80L <> 0L then 1
++    let pdeK = kAdd pd ((pdi * 8) * 1<bytes>)
++    let pde = kRd64 pdeK 0<bytes>
++    if pde &&& 0x81L = 0x81L && (pde &&& (lyrPageCacheBits ||| 0x1000L)) = want then 1
++    elif pde &&& 0x81L = 0x81L && lyrPageSplit pdeK pagePtSpanL = 0 then 0
+     else
+-    let pt = pageTableEnsureK (kAdd pd ((pdi * 8) * 1<bytes>))
++    let pt = pageTableEnsureK pdeK
+     if int64 pt = 0L then 0
+     else
+-        // Present | writable | cache-disable. Identity VA == PA.
+-        kWr64 pt ((pti * 8) * 1<bytes>) (phys ||| 0x13L)
++        let old = kRd64 pt ((pti * 8) * 1<bytes>)
++        let nw = phys ||| flags
++        if old &&& 1L = 1L && old <> nw then lyrPageChangedPresent <- true
++        kWr64 pt ((pti * 8) * 1<bytes>) nw
+         1
+ 
+-/// Identity-map [p, p+bytes) (1 = mapped, 0 = out of page-table memory).
+-let pageMapIdentityRangeP (p: PAddr) (bytes: int) : int =
++/// Identity-map [p, p+bytes) with PTE flags (1 = mapped, 0 = out of page-table memory); flushes the TLB.
++let lyrPageMapRange (p: PAddr) (bytes: int) (flags: int64) : int =
++    lyrPageChangedPresent <- false
+     let start = pageAlignDown (int64 p)
+     let finish = pageAlignUp (int64 p + int64 bytes)
+     let mutable a = start
+     let mutable ok = 1
+     let wp = pageWpOff ()
+     while a < finish && ok = 1 do
+-        ok <- pageMapIdentity4kP (paddrOf a)
++        ok <- lyrPageMap4k (paddrOf a) flags
+         a <- a + pageSizeL
+     pageWpRestore wp
+-    if ok = 1 then
+-        cpuWriteCr3 (rawWord (int64 (cpuReadCr3 ())))  // reload: flush the TLB
++    lyrPageFlushLocal ()                            // also after a partial map
++    if lyrPageChangedPresent && lyrPageSmpUp then
++        kernelPanic "[PAGE] a present mapping changed attributes with APs up and no TLB shootdown yet"
++    lyrPageChangedPresent <- false
+     ok
+ 
++/// The table under a present, non-large entry; a present large page is split first (same attributes).
++/// kptrNull when the entry is not present or the split ran out of memory.
++let lyrPageTableUnder (entry: KPtr) (span: int64) : KPtr =
++    let e = kRd64 entry 0<bytes>
++    if e &&& 1L = 0L then kptrNull
++    elif e &&& 0x80L <> 0L && lyrPageSplit entry span = 0 then kptrNull
++    else kptrOf ((lyrPageNoNx (kRd64 entry 0<bytes>)) &&& 0x000FFFFFFFFFF000L)
++
++/// Remove the identity mapping of the page holding `a` (nothing to do when it is not mapped).
++let lyrPageUnmap4k (a: PAddr) =
++    let phys = pageAlignDown (int64 a)
++    let pml4 = kptrOf (int64 (cpuReadCr3 ()) &&& ~~~0xFFFL)
++    let pml4i = int ((phys / pagePdptSpanL) &&& 0x1FFL)
++    let pdpti = int ((phys / pagePdSpanL) &&& 0x1FFL)
++    let pdi = int ((phys / pagePtSpanL) &&& 0x1FFL)
++    let pti = int ((phys / pageSizeL) &&& 0x1FFL)
++    let pml4e = kRd64 pml4 ((pml4i * 8) * 1<bytes>)
++    if pml4e &&& 1L = 1L then
++        let pdpt = kptrOf ((lyrPageNoNx pml4e) &&& 0x000FFFFFFFFFF000L)
++        let pd = lyrPageTableUnder (kAdd pdpt ((pdpti * 8) * 1<bytes>)) pagePdSpanL
++        if int64 pd <> 0L then
++            let pt = lyrPageTableUnder (kAdd pd ((pdi * 8) * 1<bytes>)) pagePtSpanL
++            if int64 pt <> 0L then
++                if kRd64 pt ((pti * 8) * 1<bytes>) &&& 1L = 1L then
++                    kWr64 pt ((pti * 8) * 1<bytes>) 0L
++                    lyrPageChangedPresent <- true
++
++/// 1 when the page holding `a` is mapped (a 4K PTE or a large page), else 0. Never allocates or splits.
++let lyrPageIsMapped (a: PAddr) : int =
++    let phys = pageAlignDown (int64 a)
++    let pml4 = kptrOf (int64 (cpuReadCr3 ()) &&& ~~~0xFFFL)
++    let pml4e = kRd64 pml4 ((int ((phys / pagePdptSpanL) &&& 0x1FFL) * 8) * 1<bytes>)
++    if pml4e &&& 1L = 0L then 0
++    else
++    let pdpte = kRd64 (kptrOf ((lyrPageNoNx pml4e) &&& 0x000FFFFFFFFFF000L)) ((int ((phys / pagePdSpanL) &&& 0x1FFL) * 8) * 1<bytes>)
++    if pdpte &&& 1L = 0L then 0
++    elif pdpte &&& 0x80L <> 0L then 1
++    else
++    let pde = kRd64 (kptrOf ((lyrPageNoNx pdpte) &&& 0x000FFFFFFFFFF000L)) ((int ((phys / pagePtSpanL) &&& 0x1FFL) * 8) * 1<bytes>)
++    if pde &&& 1L = 0L then 0
++    elif pde &&& 0x80L <> 0L then 1
++    else
++    let pte = kRd64 (kptrOf ((lyrPageNoNx pde) &&& 0x000FFFFFFFFFF000L)) ((int ((phys / pageSizeL) &&& 0x1FFL) * 8) * 1<bytes>)
++    int (pte &&& 1L)
++
++/// 1 when any page of [p, p+bytes) is mapped. Never allocates or splits. (RC.29)
++let pageAnyMappedP (p: PAddr) (bytes: int) : int =
++    let finish = pageAlignUp (int64 p + int64 bytes)
++    let mutable a = pageAlignDown (int64 p)
++    let mutable hit = 0
++    while a < finish && hit = 0 do
++        hit <- lyrPageIsMapped (paddrOf a)
++        a <- a + pageSizeL
++    hit
++
++/// Remove the identity mapping of [p, p+bytes): PTEs cleared, this CPU flushed; with APs up the same
++/// shootdown rule as a changed mapping applies (panic until the all-CPU shootdown exists). (RC.29)
++let pageUnmapRangeP (p: PAddr) (bytes: int) =
++    lyrPageChangedPresent <- false
++    let finish = pageAlignUp (int64 p + int64 bytes)
++    let mutable a = pageAlignDown (int64 p)
++    let wp = pageWpOff ()
++    while a < finish do
++        lyrPageUnmap4k (paddrOf a)
++        a <- a + pageSizeL
++    pageWpRestore wp
++    lyrPageFlushLocal ()
++    if lyrPageChangedPresent && lyrPageSmpUp then
++        kernelPanic "[PAGE] a present mapping was removed with APs up and no TLB shootdown yet"
++    lyrPageChangedPresent <- false
++
++/// Make the one page at p a stack guard: its PTE is cleared so an overflow into it faults. bytes must be
++/// exactly one page (anything else panics). Unlike pageUnmapRangeP it skips the all-CPU shootdown rule, and
++/// that is correct ONLY because:
++///  (a) the guard frame stays allocated and is never reused until it is remapped (rtProcReap remaps it with
++///      pageMapIdentityRangeWbP before freeing), so no other data can live behind a stale translation;
++///  (b) a stale TLB entry on another CPU only delays detection of an overflow on that CPU; the stack canary
++///      still catches it.
++/// RC-SHOOTDOWN: once Z's TLB shootdown set lands, this routes through the normal shootdown path (Z's set
++/// makes that switch). (RC.29, main 2026-12-16; RB3.6 proc stacks)
++let pageGuardP (p: PAddr) (bytes: int) =
++    if bytes <> int pageSizeL || int64 p &&& (pageSizeL - 1L) <> 0L then
++        kernelPanic "[PAGE] pageGuardP takes exactly one aligned page"
++    let wp = pageWpOff ()
++    lyrPageUnmap4k p
++    pageWpRestore wp
++    lyrPageFlushLocal ()
++    lyrPageChangedPresent <- false
++
++/// Identity-map [p, p+bytes) uncached, for device registers (1 = mapped, 0 = out of page-table memory).
++let pageMapIdentityRangeP (p: PAddr) (bytes: int) : int = lyrPageMapRange p bytes 0x13L
++/// Identity-map the page holding `a` uncached (device registers): present | writable | cache-disable.
++let pageMapIdentity4kP (a: PAddr) : int = lyrPageMapRange a 1 0x13L
++/// Identity-map [p, p+bytes) write-back cacheable, for RAM a device shares with the host or CPU (ivshmem,
++/// a coherent aperture). Never for device registers. (RC.29)
++let pageMapIdentityRangeWbP (p: PAddr) (bytes: int) : int = lyrPageMapRange p bytes 0x3L
++
+ // int32-port: retype when users move (pageTableEnsure, pageMapIdentity4k, pageMapIdentityRange)
+ let pageTableEnsure (entryAddr: int) : int = int (int64 (pageTableEnsureK (kptrOf (int64 entryAddr))))
+ let pageMapIdentity4k (addr: int) : int = pageMapIdentity4kP (paddrOf (int64 addr))
+diff -ru a/scripts/test_dev.sh b/scripts/test_dev.sh
+--- a/scripts/test_dev.sh
++++ b/scripts/test_dev.sh
+@@ -24,6 +24,9 @@
+ let mutable devTestFreed = 0
+ let pageFreeP (p: PAddr) = devTestFreed <- devTestFreed + 1
+ let pageMapIdentityRangeP (p: PAddr) (bytes: int) : int = 0
++let pageMapIdentityRangeWbP (p: PAddr) (bytes: int) : int = 0
++let pageUnmapRangeP (p: PAddr) (bytes: int) = ()
++let pageAnyMappedP (p: PAddr) (bytes: int) : int = 0
+ FSX
+   sed '1,2d' "$R/os/dev.fs" | grep -v '^open Raw$' | qualify
+   cat <<'FSX'
+@@ -52,10 +55,12 @@
+     let r = pciBarOf b 2
+     let m = barMap r
+     let k = barMapMem r
++    let kept = barWithMappingMem r (fun k2 -> kRd32 k2 0<bytes>)
++    barUnmap r
+     if barIsIo r then ioWr8 (barPort r) 0<regoff> 1
+     msixOn b |> ignore
+     msixSetVector b 0 (0x40 * 1<vector>) 0
+-    int (int64 (barBytes r)) + msixCount b + regRd32 m 0<regoff> + kRd32 k 0<bytes> + (if barPrefetch r then 1 else 0) + int (int64 (barPhys r))
++    int (int64 (barBytes r)) + msixCount b + regRd32 m 0<regoff> + kRd32 k 0<bytes> + (if barPrefetch r then 1 else 0) + int (int64 (barPhys r)) + kept
+ printfn "L 1"
+ FSX
+ } > "$W/dev_test.fsx"
+diff -ru a/scripts/test_page_int32.sh b/scripts/test_page_int32.sh
+--- a/scripts/test_page_int32.sh
++++ b/scripts/test_page_int32.sh
+@@ -36,6 +36,7 @@
+ let putS (s: string) = ()
+ let putd (n: int) = ()
+ let putc (c: int) = ()
++let kernelPanic (msg: string) = ()
+ EOF
+ 
+ # Allocator checks; the caller has pointed pageBitmapBase at 128 KiB of zeroes.
+@@ -141,7 +142,8 @@
+ let mutable hostCr0 = 0x80050033L
+ let cpuReadCr0 () : int64 = hostCr0
+ let cpuWriteCr0 (v: int64) : unit = hostCr0 <- v
+-let cpuReadCr3 () : int64 = 0L
++let mutable hostCr3 = 0L
++let cpuReadCr3 () : int64 = hostCr3
+ let cpuWriteCr3 (v: int64) : unit = ()
+ EOF
+ cat > "$W/run.fs" <<'EOF'
+@@ -167,7 +169,8 @@
+     printfn "P2 %d" freePages
+     printfn "P3 %d" (int (int64 pageBitmapBase >>> 12))
+     printfn "P4 %d" (pageAlloc () / 4096)
+-    printfn "P5 %d" (int (int64 (pageAllocContiguousP 1000) >>> 12))
++    let c5 = pageAllocContiguousP 1000
++    printfn "P5 %d" (int (int64 c5 >>> 12))
+     printfn "P6 %d" (int (int64 (pageAllocContiguousK 1015) >>> 12))
+     let hi = pageAllocP ()
+     printfn "P7 %d" (int (int64 hi >>> 12))
+@@ -178,6 +181,33 @@
+     printfn "Q1 %d" (int ((hostCr0 >>> 16) &&& 1L) * 10 + int ((wp >>> 16) &&& 1L))
+     pageWpRestore wp
+     printfn "Q2 %d" (int ((hostCr0 >>> 16) &&& 1L))
++    // (RC.29) Mapping attributes over fake page tables: split, rewrite, unmap, mapped-query.
++    // Every low page is allocated by now (the next free one is at 2 GiB, outside host memory):
++    // give back 16 pages of the P5 block and restart the next-fit search so the fake tables come from low memory.
++    for i in 0 .. 15 do pageFreeP (paddrOf (int64 c5 + int64 i * 4096L))
++    nextFreeHint <- 0
++    let pml4 = pageAllocK ()
++    kZero pml4 (4096 * 1<bytes>)
++    hostCr3 <- int64 pml4
++    let pdpt = pageTableEnsureK pml4
++    let pd = pageTableEnsureK pdpt
++    kWr64 pd (16 * 8 * 1<bytes>) (0x2000000L ||| 0x83L)     // 2 MiB WB large page at 32 MiB
++    kWr64 pd (17 * 8 * 1<bytes>) (0x2200000L ||| 0x83L)
++    let r1 = pageMapIdentityRangeP (paddrOf 0x2001000L) 4096 // UC inside the WB large page: split
++    let pde16 = kRd64 pd (16 * 8 * 1<bytes>)
++    let pt16 = kptrOf (pde16 &&& 0xFFFFF000L)
++    printfn "M1 %d" (r1 * 10 + int ((pde16 >>> 7) &&& 1L))
++    printfn "M2 %d" (int (kRd64 pt16 (8 * 1<bytes>) &&& 0xFFFL))
++    printfn "M3 %d" (int (kRd64 pt16 0<bytes> &&& 0xFFFL))
++    printfn "M4 %d" (int (kRd64 pt16 (8 * 1<bytes>) >>> 12))
++    printfn "M5 %d" (pageAnyMappedP (paddrOf 0x2000000L) 4096 * 10 + pageAnyMappedP (paddrOf 0x3000000L) 4096)
++    let r2 = pageMapIdentityRangeWbP (paddrOf 0x3000000L) 8192
++    pageUnmapRangeP (paddrOf 0x3000000L) 4096
++    printfn "M6 %d" (r2 * 100 + pageAnyMappedP (paddrOf 0x3000000L) 4096 * 10 + pageAnyMappedP (paddrOf 0x3001000L) 4096)
++    let r3 = pageMapIdentityRangeWbP (paddrOf 0x2200000L) 4096 // same caching as the large page: kept
++    printfn "M7 %d" (r3 * 10 + int ((kRd64 pd (17 * 8 * 1<bytes>) >>> 7) &&& 1L))
++    pageMapIdentityRangeWbP (paddrOf 0x2001000L) 4096 |> ignore // present UC PTE rewritten to WB
++    printfn "M8 %d" (int (kRd64 pt16 (8 * 1<bytes>) &&& 0xFFFL))
+     // Reset for the allocator checks.
+     kZero pageBitmapBase (bitmapBytes * 1<bytes>)
+     freePages <- 0
+@@ -188,7 +218,7 @@
+ EOF
+ (cd "$W" && timeout 600 dotnet fsi --quiet --nologo --define:ADDR64 "$W/run.fsx") > "$W/fsi.out" 2>&1
+ check "pageInit + allocator under int32 semantics (dotnet fsi, ADDR64, host prelude)" "$W/fsi.out" \
+-  "P1 11520 P2 2272 P3 13312 P4 13344 P5 13345 P6 14345 P7 524288 P8 255 P9 2559 Q1 1 Q2 1 $want"
++  "P1 11520 P2 2272 P3 13312 P4 13344 P5 13345 P6 14345 P7 524288 P8 255 P9 2559 Q1 1 Q2 1 M1 10 M2 19 M3 3 M4 8193 M5 10 M6 101 M7 11 M8 3 $want"
+ 
+ # 3. rbtc (opt-in until tools/build/rbt.pin moves past rbt fsc-os 99dea2c9: the pinned rbtc
+ #    rejects units of measure in addr.fs, "unsupported scalar conversion UnknownValue").
+diff -ru a/scripts/test_vector_alloc.sh b/scripts/test_vector_alloc.sh
+--- a/scripts/test_vector_alloc.sh
++++ b/scripts/test_vector_alloc.sh
+@@ -29,6 +29,9 @@
+ let mutable devTestFreed = 0
+ let pageFreeP (p: PAddr) = devTestFreed <- devTestFreed + 1
+ let pageMapIdentityRangeP (p: PAddr) (bytes: int) : int = 0
++let pageMapIdentityRangeWbP (p: PAddr) (bytes: int) : int = 0
++let pageUnmapRangeP (p: PAddr) (bytes: int) = ()
++let pageAnyMappedP (p: PAddr) (bytes: int) : int = 0
+ FSX
+   sed '1,2d' "$R/os/dev.fs" | grep -v '^open Raw$' | qualify
+   cat <<'FSX'

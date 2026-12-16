@@ -1,0 +1,191 @@
+--- a/tools/hostbuild/standin/addr.fs
++++ b/tools/hostbuild/standin/addr.fs
+@@ -27,6 +27,16 @@
+ let kAddL (k: KPtr) (b: int64<bytes>) : KPtr = k + int64 b * 1L<kva>
+ let kDiff (a: KPtr) (b: KPtr) : int64<bytes> = int64 (a - b) * 1L<bytes>
+ let kIsNull (k: KPtr) = k = kptrNull
++// lengths (RC.30): int<bytes>; the L forms take int64<bytes> for kernel buffers over 2 GB. kCopy is memmove-safe.
++let kCopyL (dst: KPtr) (src: KPtr) (len: int64<bytes>) =
++    let d, s, n = int64 dst, int64 src, int64 len
++    if d <= s || d >= s + n then
++        for i in 0L .. n - 1L do wr8 (d + i) (rd8 (s + i))
++    else
++        for i in n - 1L .. -1L .. 0L do wr8 (d + i) (rd8 (s + i))
++let kZeroL (k: KPtr) (len: int64<bytes>) = for i in 0L .. int64 len - 1L do wr8 (int64 k + i) 0
++let kCopy (dst: KPtr) (src: KPtr) (len: int<bytes>) = kCopyL dst src (int64 len * 1L<bytes>)
++let kZero (k: KPtr) (len: int<bytes>) = kZeroL k (int64 len * 1L<bytes>)
+ let kvaOfPaddr (p: PAddr) : KPtr = physToKva (int64 p) * 1L<kva>
+ let paddrOfKva (k: KPtr) : PAddr = kvaToPhys (int64 k) * 1L<paddr>
+ let dmaOfPaddr (p: PAddr) : DmaAddr = physToDma (int64 p) * 1L<dma>
+--- a/tools/hostbuild/standin/mem.fs
++++ b/tools/hostbuild/standin/mem.fs
+@@ -3,26 +3,19 @@
+ module Mem
+ open Raw
+ let inline private a (k: KPtr) = int64 k
+-let kCopy (dst: KPtr) (src: KPtr) (len: int64<bytes>) =
+-    let n = int64 len
+-    if a dst <= a src || a dst >= a src + n then
+-        for i in 0L .. n - 1L do wr8 (a dst + i) (rd8 (a src + i))
+-    else
+-        for i in n - 1L .. -1L .. 0L do wr8 (a dst + i) (rd8 (a src + i))
+-let kZero (k: KPtr) (len: int64<bytes>) = for i in 0L .. int64 len - 1L do wr8 (a k + i) 0
+ let kFill32 (k: KPtr) (count: int) (value: int) = for i in 0 .. count - 1 do wr32 (a k + 4L * int64 i) value
+ let kCopyRows (dst: KPtr) (dstStride: int<bytes>) (src: KPtr) (srcStride: int<bytes>) (rowBytes: int<bytes>) (rows: int) =
+     for r in 0 .. rows - 1 do
+         let d = a dst + int64 r * int64 dstStride
+         let s = a src + int64 r * int64 srcStride
+         for i in 0L .. 4L .. int64 rowBytes - 1L do wr32 (d + i) (rd32 (s + i))
+-let kFlushRange (k: KPtr) (len: int64<bytes>) = for i in 0L .. 64L .. int64 len - 1L do clflush (a k + i)
++let kFlushRange (k: KPtr) (len: int<bytes>) = for i in 0L .. 64L .. int64 len - 1L do clflush (a k + i)
+ let kFlushFence () = sfence ()
+-let kSum64 (k: KPtr) (len: int64<bytes>) : int64 =
++let kSum64 (k: KPtr) (len: int<bytes>) : int64 =
+     let mutable s = 0L
+     for i in 0L .. 8L .. int64 len - 8L do s <- s + rd64 (a k + i)
+     s
+-let kEq (x: KPtr) (y: KPtr) (len: int64<bytes>) =
++let kEq (x: KPtr) (y: KPtr) (len: int<bytes>) =
+     let mutable eq = true
+     let mutable i = 0L
+     while eq && i < int64 len do
+@@ -59,16 +52,16 @@
+         c)
+ let private t32 = table 0xEDB88320u
+ let private t32c = table 0x82F63B78u
+-let private update (t: uint32[]) (crc: int) (k: KPtr) (len: int64<bytes>) =
++let private update (t: uint32[]) (crc: int) (k: KPtr) (len: int<bytes>) =
+     let mutable c = uint32 crc
+     for i in 0L .. int64 len - 1L do c <- t[int ((c ^^^ uint32 (rd8 (a k + i))) &&& 0xFFu)] ^^^ (c >>> 8)
+     int c
+ let crc32Init : int = ones32
+-let crc32Update (crc: int) (k: KPtr) (len: int64<bytes>) = update t32 crc k len
++let crc32Update (crc: int) (k: KPtr) (len: int<bytes>) = update t32 crc k len
+ let crc32Finish (crc: int) = crc ^^^ ones32
+-let crc32 (k: KPtr) (len: int64<bytes>) = crc32Finish (crc32Update crc32Init k len)
+-let crc32cUpdate (crc: int) (k: KPtr) (len: int64<bytes>) = update t32c crc k len
+-let crc32c (k: KPtr) (len: int64<bytes>) = (crc32cUpdate ones32 k len) ^^^ ones32
++let crc32 (k: KPtr) (len: int<bytes>) = crc32Finish (crc32Update crc32Init k len)
++let crc32cUpdate (crc: int) (k: KPtr) (len: int<bytes>) = update t32c crc k len
++let crc32c (k: KPtr) (len: int<bytes>) = (crc32cUpdate ones32 k len) ^^^ ones32
+ let private blocks = System.Collections.Generic.Dictionary<string, KPtr>()
+ let kStaticBlock (name: string) (size: int<bytes>) : KPtr =
+     match blocks.TryGetValue name with
+--- a/tools/hostbuild/standin/rt.fs
++++ b/tools/hostbuild/standin/rt.fs
+@@ -123,6 +123,8 @@
+ let cleanerKind (f: int64 -> unit) : CleanerKind =
+     kinds.Add f
+     { Kind = kinds.Count - 1 }
++/// Host procs share one .NET heap: spawn copies no object graph, so adopt never runs here.
++let cleanerKindWithAdopt (f: int64 -> unit) (_adopt: int64 -> Pid -> unit) : CleanerKind = cleanerKind f
+ let cleanerAdd (owner: 'a) (k: CleanerKind) (token: int64) : bool =
+     let o = box owner
+     if isNull o || o.GetType().IsValueType then raise (HostFault "cleanerAdd: the owner must be a heap object")
+@@ -153,13 +155,18 @@
+ let gcSemispaceBytes () : int64<bytes> = 0L<bytes>
+ let gcUsedBytes () : int64<bytes> = gcLiveBytes ()
+ let gcCleanersLive () = live
++/// One heap on the host: every live cleaner is this heap's.
++let gcCleanersLiveAll () = live
+ let gcCleanersFired () = firedCount
+ let gcStats () : GcStats =
+     { Collections = gcCollections (); LiveBytes = gcLiveBytes (); SemispaceBytes = 0L<bytes>; UsedBytes = gcUsedBytes ()
+       CleanersLive = live; CleanersFired = firedCount }
+ let mutable private policy = 0L<bytes>
+ let gcPolicy (threshold: int64<bytes>) = policy <- threshold
+-let gcSafePoint () = if policy > 0L<bytes> && gcUsedBytes () > policy then gcCollect ()
++/// Off-heap bytes pinned by cleaner-held objects: + when taken, - on release; never below 0.
++let mutable private pressure = 0L<bytes>
++let gcPressureAdd (b: int64<bytes>) = pressure <- max 0L<bytes> (pressure + b)
++let gcSafePoint () = if policy > 0L<bytes> && gcUsedBytes () + pressure > policy then gcCollect ()
+ 
+ // ---- strong roots ----
+ [<Struct>] type RootSlot<'a> = private { Index: int }
+@@ -235,4 +242,4 @@
+     roots.Clear(); nextRoot <- 1; kinds.Clear(); masks.Clear()
+     let mutable item = Unchecked.defaultof<struct (int * int64)>
+     while fired.TryDequeue(&item) do ()
+-    collections <- 0; firedCount <- 0; live <- 0; policy <- 0L<bytes>
++    collections <- 0; firedCount <- 0; live <- 0; policy <- 0L<bytes>; pressure <- 0L<bytes>
+--- a/tools/hostbuild/tests/MemTests.fs
++++ b/tools/hostbuild/tests/MemTests.fs
+@@ -12,17 +12,22 @@
+     group "copy, zero, fill, rows, compare" (fun () ->
+         let k = block 4096
+         put k [| 1uy .. 16uy |]
+-        kCopy (kAdd k 4<bytes>) k 8L<bytes>
++        kCopy (kAdd k 4<bytes>) k 8<bytes>
+         eq "kCopy forward overlap (dst > src)" [| 1uy; 2uy; 3uy; 4uy; 1uy; 2uy; 3uy; 4uy; 5uy; 6uy; 7uy; 8uy; 13uy; 14uy; 15uy; 16uy |] (get k 16)
+         put k [| 1uy .. 16uy |]
+-        kCopy k (kAdd k 4<bytes>) 8L<bytes>
++        kCopy k (kAdd k 4<bytes>) 8<bytes>
+         eq "kCopy backward overlap (dst < src)" [| 5uy; 6uy; 7uy; 8uy; 9uy; 10uy; 11uy; 12uy; 9uy; 10uy; 11uy; 12uy; 13uy; 14uy; 15uy; 16uy |] (get k 16)
+-        kZero (kAdd k 2<bytes>) 4L<bytes>
++        kZero (kAdd k 2<bytes>) 4<bytes>
+         eq "kZero" [| 5uy; 6uy; 0uy; 0uy; 0uy; 0uy; 11uy |] (get k 7)
++        put k [| 1uy .. 16uy |]
++        kCopyL (kAdd k 2<bytes>) k 6L<bytes>
++        eq "kCopyL forward overlap" [| 1uy; 2uy; 1uy; 2uy; 3uy; 4uy; 5uy; 6uy; 9uy |] (get k 9)
++        kZeroL k 3L<bytes>
++        eq "kZeroL" [| 0uy; 0uy; 0uy; 2uy |] (get k 4)
+         kFill32 (kAdd k 32<bytes>) 3 0x01020304
+         eq "kFill32" [| 4uy; 3uy; 2uy; 1uy; 4uy; 3uy; 2uy; 1uy; 4uy; 3uy; 2uy; 1uy; 0uy |] (get (kAdd k 32<bytes>) 13)
+-        check "kEq equal" (kEq (kAdd k 32<bytes>) (kAdd k 36<bytes>) 8L<bytes>) ""
+-        check "kEq differs" (not (kEq k (kAdd k 32<bytes>) 4L<bytes>)) ""
++        check "kEq equal" (kEq (kAdd k 32<bytes>) (kAdd k 36<bytes>) 8<bytes>) ""
++        check "kEq differs" (not (kEq k (kAdd k 32<bytes>) 4<bytes>)) ""
+         // 3 rows of 8 bytes from a 16-byte stride into a 32-byte stride
+         let src = block 4096
+         let dst = block 4096
+@@ -33,7 +38,7 @@
+         eq "kCopyRows leaves the gap" 0 (kRd8 dst 8<bytes>)
+         kWr64 src 0<bytes> 3L
+         kWr64 src 8<bytes> -1L
+-        eq "kSum64" 2L (kSum64 src 16L<bytes>))
++        eq "kSum64" 2L (kSum64 src 16<bytes>))
+ 
+     group "byte order" (fun () ->
+         let k = block 4096
+@@ -48,10 +53,10 @@
+     group "checksums" (fun () ->
+         let k = block 4096
+         put k (Encoding.ASCII.GetBytes "123456789")
+-        eq "crc32 check value" (int 0xCBF43926u) (crc32 k 9L<bytes>)
+-        eq "crc32c check value" (int 0xE3069283u) (crc32c k 9L<bytes>)
+-        let inc = crc32Finish (crc32Update (crc32Update crc32Init k 4L<bytes>) (kAdd k 4<bytes>) 5L<bytes>)
+-        eq "crc32 incremental = whole" (crc32 k 9L<bytes>) inc
++        eq "crc32 check value" (int 0xCBF43926u) (crc32 k 9<bytes>)
++        eq "crc32c check value" (int 0xE3069283u) (crc32c k 9<bytes>)
++        let inc = crc32Finish (crc32Update (crc32Update crc32Init k 4<bytes>) (kAdd k 4<bytes>) 5<bytes>)
++        eq "crc32 incremental = whole" (crc32 k 9<bytes>) inc
+         // RFC 1071 example: 00 01 f2 03 f4 f5 f6 f7 -> one's-complement sum 0xddf2
+         put k [| 0x00uy; 0x01uy; 0xf2uy; 0x03uy; 0xf4uy; 0xf5uy; 0xf6uy; 0xf7uy |]
+         eq "inetSum (RFC 1071)" 0xddf2 (inetSum k 8<bytes> 0)
+--- a/tools/hostbuild/tests/RtTests.fs
++++ b/tools/hostbuild/tests/RtTests.fs
+@@ -47,6 +47,24 @@
+         gcCollect ()
+         eq "gcCollect ran the fired cookie" [ 42L ] (List.ofSeq released)
+         eq "cleaner counts" (0, 1) (gcCleanersLive (), gcCleanersFired ())
++        eq "gcCleanersLiveAll (one heap on the host)" (gcCleanersLive ()) (gcCleanersLiveAll ())
++        let adoptKind = cleanerKindWithAdopt (fun t -> released.Add t) (fun _ _ -> ())
++        addDeadOwner adoptKind 7L
++        gcCollect ()
++        eq "cleanerKindWithAdopt releases like cleanerKind" [ 42L; 7L ] (List.ofSeq released)
++        // gcPressureAdd: off-heap bytes count toward the gcSafePoint threshold
++        let c0 = gcCollections ()
++        gcPolicy (gcUsedBytes () + (1L <<< 30) * 1L<bytes>)
++        gcSafePoint ()
++        eq "under the threshold: no collection" c0 (gcCollections ())
++        gcPressureAdd ((2L <<< 30) * 1L<bytes>)
++        gcSafePoint ()
++        eq "pressure over the threshold collects" (c0 + 1) (gcCollections ())
++        gcPressureAdd ((-3L <<< 30) * 1L<bytes>)   // clamps at 0
++        gcPressureAdd ((1L <<< 29) * 1L<bytes>)
++        gcSafePoint ()
++        eq "pressure never goes below 0" (c0 + 1) (gcCollections ())
++        gcPressureAdd ((-1L <<< 29) * 1L<bytes>); gcPolicy 0L<bytes>
+         let k = kStaticBlock "rt.test" 64<bytes>
+         eq "strCopyBytes (UTF-8)" 4<bytes> (strCopyBytes "hé!" k 64<bytes>)
+         eq "strFromBytes" "hé!" (strFromBytes k 4<bytes>)

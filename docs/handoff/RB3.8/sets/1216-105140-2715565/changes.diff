@@ -1,0 +1,99 @@
+--- a/os/kernel.fs
++++ b/os/kernel.fs
+@@ -19,6 +19,7 @@
+ 
+ // --- Init page allocator ---
+ pageInit ()
++rtScratchInit ()
+ putS "[PAGE] "
+ putd freePages
+ putS " free pages\n"
+--- a/os/raw.fs
++++ b/os/raw.fs
+@@ -124,9 +124,41 @@
+ // more are page-aligned, smaller ones 16-byte aligned. This is the only code that knows where an array's data
+ // starts; everything else asks for scratch through addr.fs kScratch.
+ #if RBT
+-// rbt: no static raw block yet (track RB3 supplies one from the native-host runtime); 0 = unavailable.
+-let scratch (bytes: int) : int64 = 0L
++// rbt: one region of its own pages, handed over once at boot (rt.fs rtScratchInit, right after pageInit:
++// 256 KiB from the page allocator); 0 before that and in hosts without it (the JIT-mode layer tests).
++// Zeroed when handed over, bump-allocated, never freed. Its top word is a canary (scratchCanaryOk, checked
++// by rt.fs at every switch) as a backup against a scratch user writing past its block. Statics are shared
++// by all heaps (rbt __rbt_statics), which this single global region needs; not SMP-safe (boot/tests only).
++let scratchCanary = 0x5C2A7C40CA4A2E5L
++let mutable scratchBase = 0L
++let mutable scratchNext = 0L
++let mutable scratchEnd = 0L
++/// Hand the scratch its region (once; later calls are ignored).
++let scratchInit (regionBase: int64) (bytes: int64) : unit =
++    if scratchBase = 0L && regionBase <> 0L && bytes >= 4096L then
++        let mutable i = 0L
++        while i < bytes do
++            wr64 (regionBase + i) 0L
++            i <- i + 8L
++        wr64 (regionBase + bytes - 8L) scratchCanary
++        scratchNext <- regionBase
++        scratchEnd <- regionBase + bytes - 16L
++        scratchBase <- regionBase
++let scratch (bytes: int) : int64 =
++    if scratchBase = 0L || bytes <= 0 then 0L
++    else
++        let align = if bytes >= 4096 then 4096L else 16L
++        let p = (scratchNext + align - 1L) &&& ~~~(align - 1L)
++        if p + int64 bytes > scratchEnd then 0L
++        else
++            scratchNext <- p + int64 bytes
++            p
++/// false when something wrote past the scratch region (its top-word canary is broken).
++let scratchCanaryOk () : bool = scratchBase = 0L || rd64 (scratchEnd + 8L) = scratchCanary
+ #else
++/// fsc: scratch is per-request arrays; nothing to hand over, nothing to overrun.
++let scratchInit (regionBase: int64) (bytes: int64) : unit = ()
++let scratchCanaryOk () : bool = true
+ // fsc: one fresh array per request, no module-level state (fsc's JIT mode cannot yet use values of a nested
+ // module, which is how the layer tests embed this file). Bounded at 256 KiB per request.
+ let scratch (bytes: int) : int64 =
+--- a/os/rt.fs
++++ b/os/rt.fs
+@@ -169,6 +169,10 @@
+ let rtStackCanarySet (floor: KPtr) = if int64 floor <> 0L then kWr64 floor 0<bytes> rtStackCanary
+ /// Check it; on a broken canary panic naming the pid (no return).
+ let rtStackCanaryCheck (floor: KPtr) (pid: Pid) =
++    if not (Raw.scratchCanaryOk ()) then
++        putS "[RT] Raw.scratch overrun (its canary is broken)"
++        nl ()
++        failwith "scratch overrun"
+     if int64 floor <> 0L && kRd64 floor 0<bytes> <> rtStackCanary then
+         putS "[RT] stack overflow: pid="
+         putd (int pid)
+@@ -498,6 +502,17 @@
+ let startCpu (cpu: int) (hs: HeapSize) (entry: ProcEntry) : unit = rtHookStartCpu cpu (int64 hs.WindowBytes) entry
+ let spawnIsolated (name: string) (userPml4: PAddr) (entryVa: int64) (userStackVa: int64) : Pid =
+     int (rtHookSpawnIsolated name (int64 userPml4) entryVa userStackVa) * 1<pid>
++#endif
++
++// ---- boot: Raw.scratch's region ----
++/// Right after pageInit (kernel.fs): rbt gets 256 KiB of its own pages for Raw.scratch (under fsc
++/// scratch is per-request arrays, nothing to do).
++let rtScratchInit () : unit =
++#if RBT
++    let pages = 64
++    Raw.scratchInit (int64 (pageAllocContiguousK pages)) (int64 pages * 4096L)
++#else
++    ()
+ #endif
+ 
+ // ---- per-proc OS block ----
+--- a/tools/hostbuild/layer/Raw.fs
++++ b/tools/hostbuild/layer/Raw.fs
+@@ -20,6 +20,9 @@
+ /// with a guard page after it.
+ let scratch (bytes: int) : int64 =
+     if bytes <= 0 || bytes > 262144 then 0L else HostMem.physToKva (HostMem.allocPhys (int64 bytes))
++/// os/raw.fs scratchInit/scratchCanaryOk (RB3.8): the host scratch needs no region and has guard pages.
++let scratchInit (regionBase: int64) (bytes: int64) : unit = ()
++let scratchCanaryOk () : bool = true
+ 
+ let rd8 (a: int64) : int = int (HostMem.read a 1)
+ let rd16 (a: int64) : int = int (HostMem.read a 2)

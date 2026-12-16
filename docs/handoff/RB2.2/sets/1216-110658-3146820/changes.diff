@@ -1,0 +1,541 @@
+--- a/scripts/rbt_div_trap_main.fs
++++ b/scripts/rbt_div_trap_main.fs
+@@ -0,0 +1,71 @@
++// Claim kernel for scripts/test_rbt_div_trap.sh (track RB2): the real OS exception path under rbt.
++// The layer files (rbt_prelude .. hw, stubs, rt_str, rt_boot, rt) plus the page/console stand-in
++// (scripts/rbt_div_trap_standin.fs) and this main. The kernel: pages, an IDT and an executable
++// stub arena; stubsInit + lidt; excStubsInstall (rt.fs: vectors 0..31 -> onCpuException on this,
++// the kernel's heap). Then two native procs through spawnWith: the control "ctlproc" divides
++// 1000 by 1 and must return its quotient; "divproc" divides 1000 by 0 (both operands read from
++// memory the kernel wrote: nothing to fold). Under the F# front end that throws
++// DivideByZeroException; nothing catches it, the AOT throw path is a ud2, and rt's
++// onCpuException prints "[PANIC] #UD (vector 6) err=... rip=... in proc divproc (pid N)".
++module DivTrapMain
++
++/// A proc's body: x / z from args, the quotient back at +24, +32 = returned.
++let divWorker (args: int64) : unit =
++    let x = int (Raw.rd64 args)
++    let z = int (Raw.rd64 (args + 8L))
++    Raw.wr64 (args + 16L) 1L
++    let q = x / z
++    Raw.wr64 (args + 24L) (int64 q)
++    Raw.wr64 (args + 32L) 1L
++
++let runProc (name: string) (x: int64) (z: int64) : int64 =
++    let args = pageAlloc ()
++    Raw.wr64 args x
++    Raw.wr64 (args + 8L) z
++    let pid = spawnWith name 0 (heapSize 1048576L<bytes>) 0L<bytes> args divWorker
++    if int pid = 0 then
++        putS "[DIVTRAP] FAIL: spawnWith "
++        putS name
++        nl ()
++        Raw.cli ()
++        while true do Raw.hlt ()
++    putS "[DIVTRAP] spawned "
++    putS name
++    putS " (pid "
++    putd (int pid)
++    putS "): x / z with x = "
++    putd (int x)
++    putS ", z = "
++    putd (int z)
++    nl ()
++    switchFromIdle 0 pid
++    args
++
++let main () : int64 =
++    putS "[DIVTRAP] rbt kernel up (layer: stubs.fs excStubsInstall, rt.fs onCpuException)\n"
++    pageInit ()
++    let idt = pageAlloc ()
++    let arena = pageAllocContiguous 4
++    let idtr = pageAlloc ()
++    stubsInit (kptrOf idt) (cpuReadCS ()) (mmioOf 0xFEE000B0L) (kptrOf arena) 16384<bytes>
++    excStubsInstall ()
++    Raw.wr16 idtr (256 * 16 - 1)
++    Raw.wr64 (idtr + 2L) idt
++    Raw.lidt idtr
++    putS "[DIVTRAP] exception stubs installed (vectors 0..31)\n"
++    let c = runProc "ctlproc" 1000L 1L
++    if Raw.rd64 (c + 32L) = 1L then
++        putS "[DIVTRAP] control: ctlproc 1000 / 1 = "
++        putd (int (Raw.rd64 (c + 24L)))
++        nl ()
++    else
++        putS "[DIVTRAP] FAIL: ctlproc did not return its quotient\n"
++    let d = runProc "divproc" 1000L 0L
++    putS "[DIVTRAP] FAIL: x / 0 returned "
++    putd (int (Raw.rd64 (d + 24L)))
++    putS " in divproc (started="
++    putd (int (Raw.rd64 (d + 16L)))
++    putS "): no exception, no trap\n"
++    Raw.cli ()
++    while true do Raw.hlt ()
++    0L
+--- a/scripts/rbt_div_trap_standin.fs
++++ b/scripts/rbt_div_trap_standin.fs
+@@ -0,0 +1,59 @@
++// Test-only stand-in for the five names os/rt.fs takes from os/page.fs and os/base.fs, which are
++// not rbt-clean yet (int32 port in progress); the same names test_rt_rbt.sh stands in, but here
++// they work: a bump page allocator over the UEFI memory map (rt_boot.fs boot info) and a polled
++// COM1 console (hw.fs). Goes when page.fs/base.fs compile under rbt.
++[<AutoOpen>]
++module DivTrapStandin
++
++let mutable standinNext = 0L
++let mutable standinEnd = 0L
++
++let pageInit () =
++    let map = int64 (bootMemMapK ())
++    let dsz = int64 (int (bootMemDescBytes ()))
++    let mutable bestPages = 0L
++    for i in 0 .. bootMemDescCount () - 1 do
++        let d = map + int64 i * dsz
++        let start = Raw.rd64 (d + 8L)
++        let pages = Raw.rd64 (d + 24L)
++        if Raw.rd32 d = 7 && start >= 0x100000L && pages > bestPages then
++            standinNext <- start
++            bestPages <- pages
++    standinEnd <- standinNext + bestPages * 4096L
++
++let pageAllocContiguous (n: int) : int64 =
++    let bytes = int64 n * 4096L
++    if standinNext = 0L || standinNext + bytes > standinEnd then 0L
++    else
++        let p = standinNext
++        standinNext <- standinNext + bytes
++        let mutable i = 0L
++        while i < bytes do
++            Raw.wr64 (p + i) 0L
++            i <- i + 8L
++        p
++let pageAlloc () : int64 = pageAllocContiguous 1
++let pageAllocContiguousK (n: int) : KPtr = kptrOf (pageAllocContiguous n)
++let pageFreeK (k: KPtr) : unit = ()
++
++let putc (c: int) : unit =
++    while not (uartTxReady ()) do ()
++    ioWr8 uartConsole uartThr c
++let putS (s: string) : unit =
++    for i in 0 .. int (strByteLen s) - 1 do putc (strByteAt s i)
++let nl () : unit = putc 10
++let putd (v: int) : unit =
++    if v < 0 then putc 45
++    let n = if v < 0 then -(int64 v) else int64 v
++    let mutable p = 1L
++    while p <= n / 10L do p <- p * 10L
++    while p > 0L do
++        putc (48 + int ((n / p) % 10L))
++        p <- p / 10L
++let putx (v: int) : unit =
++    putS "0x"
++    let mutable sh = 28
++    while sh >= 0 do
++        let d = (v >>> sh) &&& 0xF
++        putc (if d < 10 then 48 + d else 87 + d)
++        sh <- sh - 4
+--- a/scripts/test_rbt_div_trap.sh
++++ b/scripts/test_rbt_div_trap.sh
+@@ -1,16 +1,18 @@
+ #!/usr/bin/env bash
+-# Claimed test (track RB2; TEMPORARY kernel: when RB3's excStubsInstall/onCpuException land, this
+-# claim runs the real OS path, and scripts/rbt_div_trap.fs goes).
++# Claimed test (track RB2): an uncaught F# exception in a native proc is an OS panic, never a
++# silent value, through the real OS exception path under rbt: stubs.fs excStubInstall/excStubsInstall
++# and rt.fs onCpuException (RB3.5/RB3.9), with procs from rt.fs spawnWith.
+ #
+-# An uncaught F# exception in a native proc is a panic, never a silent value. The pinned rbtc
+-# ($RBTC, from tools/build/rbt.pin; needs rbt fsc-os 4191659f+, CHANGES #54) compiles
+-# scripts/rbt_div_trap.fs in kernel mode, and tools/osimg links it. It boots on OVMF (q35, TCG,
+-# headless). COM1 must show, in order:
+-#   - the control proc ctlproc (z = 1) returning "1000 / 1 = 1000", with no panic;
+-#   - "PANIC: #UD (vector 6) rip=... in proc divproc (pid 2) at ud2: uncaught exception" for
+-#     divproc's x / 0.
+-# Fails if the division returned, if any other vector fired, or if anything panics before the
+-# control's quotient. Isolated (ring-3) half: a declared SKIP until S4 (RBT_S4=1 turns it on).
++# The pinned rbtc ($RBTC; rbt fsc-os 4191659f+, CHANGES #54: x / 0 throws, an uncaught AOT throw is
++# ud2) compiles the layer files (rbt_prelude rc_attrs units raw addr time hw stubs rt_str rt_boot
++# rt) + scripts/rbt_div_trap_standin.fs (test-only page allocator and console in place of page.fs
++# and base.fs until those compile under rbt) + scripts/rbt_div_trap_main.fs in kernel mode;
++# tools/osimg links it; it boots on OVMF (q35, TCG, headless). COM1 must show, in order:
++#   - the control proc ctlproc (z = 1) returning "1000 / 1 = 1000", no panic;
++#   - rt's "[PANIC] #UD (vector 6) err=0x... rip=0x... in proc divproc (pid N)" for divproc's x / 0.
++# Fails if the division returned, if anything panics before the control's quotient, if another
++# vector fires or if there is more than one panic. Isolated (ring-3) half: a declared SKIP until
++# S4 (RBT_S4=1 turns it on).
+ # Env: TIMEOUT (60 s), WORKDIR, QEMU_BIN, OVMF_CODE, KEEP=1.
+ set -u
+ ROOT=${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
+@@ -30,7 +32,11 @@
+ OSIMG=(dotnet "$W/art/bin/osimg/release/osimg.dll")
+ [[ -f ${OSIMG[1]} ]] || { echo "EFI BUILD FAILED"; fail "osimg.dll missing"; }
+ 
+-(cd "$W" && "${RUN[@]}" --kernel -o "$W/k.rbo" --entry main "$ROOT/scripts/rbt_div_trap.fs") > "$W/rbtc.log" 2>&1 \
++O=$ROOT/os
++(cd "$W" && "${RUN[@]}" --kernel -o "$W/k.rbo" --entry main --define ADDR64 --define RBT \
++    "$O/rbt_prelude.fs" "$O/rc_attrs.fs" "$O/units.fs" "$O/raw.fs" "$O/addr.fs" "$O/time.fs" "$O/hw.fs" "$O/stubs.fs" \
++    "$O/rt_str.fs" "$O/rt_boot.fs" "$ROOT/scripts/rbt_div_trap_standin.fs" "$O/rt.fs" \
++    "$ROOT/scripts/rbt_div_trap_main.fs") > "$W/rbtc.log" 2>&1 \
+     || { grep -v jit-codegen "$W/rbtc.log" | tail -20; echo "EFI BUILD FAILED"; fail "rbtc --kernel"; }
+ for f in k.rbo k.kernel.rbo k.runtime.rbo; do
+     [[ -s $W/$f ]] || { cat "$W/rbtc.log"; echo "EFI BUILD FAILED"; fail "rbtc wrote no $f"; }
+@@ -57,32 +63,32 @@
+     -serial "file:$LOG" 2> "$W/qemu-stderr.log" &
+ QP=$!
+ for ((i = 0; i < TIMEOUT * 2; i++)); do
+-    grep -aqE "\[DIVTRAP\] (PANIC|FAIL)" "$LOG" && { sleep 1; break; }
++    grep -aqE "\[PANIC\]|\[DIVTRAP\] FAIL" "$LOG" && { sleep 1; break; }
+     kill -0 $QP 2> /dev/null || break
+     sleep 0.5
+ done
+ kill $QP 2> /dev/null; wait $QP 2> /dev/null
+ OUT=$W/com1.txt
+-tr -d '\r' < "$LOG" | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' | grep -a "^\[DIVTRAP\]" > "$OUT"
+-echo "--- COM1 ([DIVTRAP] lines):"; cat "$OUT"
++tr -d '\r' < "$LOG" | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' | grep -aE "^\[(DIVTRAP|PANIC)\]" > "$OUT"
++echo "--- COM1 ([DIVTRAP]/[PANIC] lines):"; cat "$OUT"
+ lineOf() { grep -anE "$1" "$OUT" | head -1 | cut -d: -f1; }
+ CTL=$(lineOf '^\[DIVTRAP\] control: ctlproc 1000 / 1 = 1000$')
+-PAN=$(lineOf '^\[DIVTRAP\] PANIC: ')
+-UD=$(lineOf '^\[DIVTRAP\] PANIC: #UD \(vector 6\) rip=0x[0-9a-f]{16} in proc divproc \(pid 2\) at ud2: uncaught exception$')
++PAN=$(lineOf '^\[PANIC\] ')
++UD=$(lineOf '^\[PANIC\] #UD \(vector 6\) err=0x[0-9a-f]{16} rip=0x[0-9a-f]{16} in proc divproc \(pid [0-9]+\)$')
+ f=0
+ grep -aq "FAIL" "$OUT" && { echo "FAIL: the claim kernel reported a failure"; f=1; }
+ [[ -n $CTL ]] && echo "PASS: control proc (z = 1) returned its quotient, no trap" \
+     || { echo "FAIL: no control quotient line (ctlproc 1000 / 1 = 1000)"; f=1; }
+ [[ -n $CTL && -n $PAN && $PAN -lt $CTL ]] && { echo "FAIL: a panic before the control's quotient"; f=1; }
+-[[ -n $UD ]] && echo "PASS: divproc's x / 0 is a panic naming #UD and the proc (uncaught exception trap)" \
+-    || { echo "FAIL: no '#UD ... in proc divproc (pid 2) at ud2' panic line"; f=1; }
++[[ -n $UD ]] && echo "PASS: divproc's x / 0 is rt's panic naming #UD and the proc (uncaught exception -> ud2 -> excStub -> onCpuException)" \
++    || { echo "FAIL: no '[PANIC] #UD (vector 6) ... in proc divproc (pid N)' line from rt.fs onCpuException"; f=1; }
+ [[ -n $PAN && -n $UD && $PAN -ne $UD ]] && { echo "FAIL: another panic came first"; f=1; }
+-[[ $(grep -ac "PANIC" "$OUT") -le 1 ]] || { echo "FAIL: more than one panic line"; f=1; }
++[[ $(grep -ac "^\[PANIC\]" "$OUT") -le 1 ]] || { echo "FAIL: more than one panic line"; f=1; }
+ if [[ ${RBT_S4:-0} = 1 ]]; then
+     echo "FAIL: RBT_S4=1 but the isolated-proc half is not written yet (kill + scheduler continues)"; f=1
+ else
+     echo "SKIP (declared): isolated (ring-3) proc x / 0 -> proc killed, kernel and scheduler go on. Missing under rbt (S4):" \
+-         "ring-3 entry (usermode.fs port), SYSCALL stub, TSS/IST, and RB3's onCpuException kill path. RBT_S4=1 turns it on."
++         "ring-3 entry (usermode.fs port), SYSCALL stub, TSS/IST, and onCpuException's kill-and-reschedule path. RBT_S4=1 turns it on."
+ fi
+ [[ $f = 0 ]] || { tail -3 "$W/qemu-stderr.log"; fail "rbt div-trap boot ($W)"; }
+ echo "PASS: test_rbt_div_trap"
+--- a/scripts/rbt_div_trap.fs
++++ /dev/null
+@@ -1,315 +0,0 @@
+-// TEMPORARY claim kernel: when RB3's excStubsInstall/onCpuException (layer v1 stubs.fsi/rt.fsi)
+-// land, this claim runs the real OS path, and rbt_div_trap.fs goes.
+-//
+-// Claim kernel for scripts/test_rbt_div_trap.sh (track RB2), built by the pinned rbtc --kernel and
+-// linked by tools/osimg. Self-contained: it declares the intrinsics it uses, so it does not
+-// follow the OS layer files while they are being ported.
+-//
+-// The kernel (proc 0, the boot heap) installs exception handlers for vectors 0..31. Each one is
+-// a small raw stub. The stub records the faulting R14 (the heap base of whatever was running),
+-// then enters an F# handler on the kernel heap through a closure thunk (closure_thunk_write ->
+-// rt_closure_entry) with (vector, frame). The handler names the vector and the RIP, and finds
+-// the proc by its heap base. It checks that RIP is at a ud2 and halts.
+-//
+-// The kernel then spawns native procs on their own heaps (rt_heap_window_init + rt_copy_graph +
+-// process_switch, as in the S2 gate). Each computes x / z, with x and z read from memory the
+-// kernel wrote, so nothing can fold them. First the control, proc 1 "ctlproc", with z = 1: it
+-// must switch back with the quotient, which the kernel prints. Then proc 2 "divproc", with z = 0. Under the F# front
+-// end that throws DivideByZeroException. No catch frame takes it, so the AOT throw path
+-// traps (ud2). If the division returned a value instead, divproc switches back and the kernel
+-// prints a FAIL line.
+-[<AutoOpen>]
+-module DivTrap
+-
+-type CompilerIntrinsicAttribute(name: string) =
+-    inherit System.Attribute()
+-type HeapEntryAttribute() =
+-    inherit System.Attribute()
+-
+-[<CompilerIntrinsic("ptr_read64")>]
+-let ptrRead64 (addr: int64) : int64 = 0L
+-[<CompilerIntrinsic("ptr_write64")>]
+-let ptrWrite64 (addr: int64) (value: int64) : unit = ()
+-[<CompilerIntrinsic("ptr_read8")>]
+-let ptrRead8 (addr: int64) : int = 0
+-[<CompilerIntrinsic("ptr_write8")>]
+-let ptrWrite8 (addr: int64) (value: int) : unit = ()
+-[<CompilerIntrinsic("ptr_read32")>]
+-let ptrRead32 (addr: int64) : int = 0
+-[<CompilerIntrinsic("port_in8")>]
+-let portIn8 (port: int) : int = 0
+-[<CompilerIntrinsic("port_out8")>]
+-let portOut8 (port: int) (value: int) : unit = ()
+-[<CompilerIntrinsic("cpu_hlt")>]
+-let cpuHlt () : unit = ()
+-[<CompilerIntrinsic("cpu_cli")>]
+-let cpuCli () : unit = ()
+-[<CompilerIntrinsic("cpu_lidt")>]
+-let cpuLidt (addr: int64) : unit = ()
+-[<CompilerIntrinsic("cpu_read_cs")>]
+-let cpuReadCS () : int = 0
+-[<CompilerIntrinsic("ctx_self_addr")>]
+-let ctxSelfAddr () : int64 = 0L
+-[<CompilerIntrinsic("ctx_read64")>]
+-let ctxRead64 (offset: int) : int64 = 0L
+-[<CompilerIntrinsic("process_switch")>]
+-let processSwitch (saveArea: int64) (loadArea: int64) (newCtx: int64) : unit = ()
+-[<CompilerIntrinsic("proc_entry_addr")>]
+-let procEntryAddr () : int64 = 0L
+-[<CompilerIntrinsic("rt_heap_window_init")>]
+-let rtHeapWindowInit (start: int64) (total: int64) (permSrc: int64) (permBytes: int64) (cleanerCap: int64) (rootCount: int64) : int64 = 0L
+-[<CompilerIntrinsic("rt_copy_graph")>]
+-let rtCopyGraph (f: unit -> unit) (dstCtx: int64) (moduleRec: int64) (slotSet: int64) : int64 = 0L
+-[<CompilerIntrinsic("heap_entry_slots")>]
+-let heapEntrySlots (f: unit -> unit) : int64 = 0L
+-[<CompilerIntrinsic("root_set")>]
+-let rootSetHandler (index: int64) (f: int64 -> int64 -> int64) : unit = ()
+-[<CompilerIntrinsic("closure_thunk_write")>]
+-let closureThunkWrite (dst: int64) (record: int64) : unit = ()
+-
+-// Native host block (NativeHostLayout.NativeHost), relative to a context.
+-let hostPermStart = -96
+-let hostPermEnd = -104
+-let hostBootInfo = -120
+-
+-/// The heap base (R14) of the heap whose RuntimeContext is at `ctx`. TEST-ONLY: this mirrors
+-/// the runtime's private layout (R14 = ctx + RuntimeContext size, 1568). The OS gets it from
+-/// rt (procOfContext); this is the only place the claim kernel uses the offset.
+-let heapBaseOfCtx (ctx: int64) = ctx + 1568L
+-
+-// ---- COM1 ---------------------------------------------------------------------
+-let putc (c: int) =
+-    while (portIn8 0x3FD &&& 0x20) = 0 do ()
+-    portOut8 0x3F8 c
+-
+-let putS (s: string) =
+-    for i in 0 .. s.Length - 1 do putc (int s.[i])
+-
+-let nl () = putc 10
+-
+-let putx (v: int64) =
+-    putS "0x"
+-    for i in 0 .. 15 do
+-        let d = int ((v >>> (60 - i * 4)) &&& 0xFL)
+-        putc (if d < 10 then 48 + d else 87 + d)
+-
+-let putd (v: int) =
+-    if v = 0 then putc 48
+-    else
+-        let mutable p = 1
+-        while p <= v / 10 do p <- p * 10
+-        let mutable r = v
+-        while p > 0 do
+-            putc (48 + r / p)
+-            r <- r % p
+-            p <- p / 10
+-
+-let halt () =
+-    cpuCli ()
+-    while true do cpuHlt ()
+-
+-// ---- pages from the UEFI memory map (boot info +0x50 map, +0x58 count, +0x60 descriptor size)
+-let mutable freeNext = 0L
+-let mutable freeEnd = 0L
+-
+-let memInit () =
+-    let bi = ctxRead64 hostBootInfo
+-    let map = ptrRead64 (bi + 0x50L)
+-    let count = int (ptrRead64 (bi + 0x58L))
+-    let dsz = int (ptrRead64 (bi + 0x60L))
+-    let mutable bestPages = 0L
+-    for i in 0 .. count - 1 do
+-        let d = map + int64 (i * dsz)
+-        let start = ptrRead64 (d + 8L)
+-        let pages = ptrRead64 (d + 24L)
+-        if ptrRead32 d = 7 && start >= 0x100000L && pages > bestPages then
+-            freeNext <- start
+-            bestPages <- pages
+-    freeEnd <- freeNext + bestPages * 4096L
+-
+-let pagesAlloc (n: int) : int64 =
+-    let bytes = int64 n * 4096L
+-    if freeNext = 0L || freeNext + bytes > freeEnd then
+-        putS "[DIVTRAP] FAIL: out of pages\n"
+-        halt ()
+-    let p = freeNext
+-    freeNext <- freeNext + bytes
+-    for i in 0 .. n * 512 - 1 do ptrWrite64 (p + int64 i * 8L) 0L
+-    p
+-
+-// ---- the proc table (the kernel's: heap base -> name) ----------------------------
+-let procHeap : int64[] = Array.zeroCreate 4
+-let procName : string[] = [| "kernel"; "ctlproc"; "divproc"; "" |]
+-
+-// ---- exception handlers -----------------------------------------------------------
+-/// The faulting R14, written by every stub before it enters the handler.
+-let mutable faultR14Addr = 0L
+-
+-let excName (v: int64) =
+-    match v with
+-    | 0L -> "#DE"
+-    | 6L -> "#UD"
+-    | 8L -> "#DF"
+-    | 13L -> "#GP"
+-    | 14L -> "#PF"
+-    | _ -> "#EXC"
+-
+-let hasErrorCode (v: int64) =
+-    v = 8L || (v >= 10L && v <= 14L) || v = 17L || v = 21L || v = 29L || v = 30L
+-
+-/// The F# side of every exception stub. A native proc that faults is a kernel panic: report
+-/// and halt.
+-let onFault (vector: int64) (frame: int64) : int64 =
+-    let rip = ptrRead64 (if hasErrorCode vector then frame + 8L else frame)
+-    let r14 = ptrRead64 faultR14Addr
+-    putS "[DIVTRAP] PANIC: "
+-    putS (excName vector)
+-    putS " (vector "
+-    putd (int vector)
+-    putS ") rip="
+-    putx rip
+-    let mutable pid = -1
+-    for i in 0 .. procHeap.Length - 1 do
+-        if procHeap.[i] <> 0L && procHeap.[i] = r14 then pid <- i
+-    if pid >= 0 then
+-        putS " in proc "
+-        putS procName.[pid]
+-        putS " (pid "
+-        putd pid
+-        putS ")"
+-    else
+-        putS " in an unknown proc (heap base "
+-        putx r14
+-        putS ")"
+-    if ptrRead8 rip = 0x0F && ptrRead8 (rip + 1L) = 0x0B then putS " at ud2: uncaught exception"
+-    nl ()
+-    halt ()
+-    0L
+-
+-// Per-vector stub (64-byte slots):
+-//   48 B8 <faultR14Addr>   mov rax, imm64        +0
+-//   4C 89 30               mov [rax], r14        +10
+-//   BF <vector32>          mov edi, imm32        +13
+-//   48 89 E6               mov rsi, rsp          +18
+-//   48 83 E4 F0            and rsp, -16          +21
+-//   FC                     cld                   +25
+-//   48 B8 <thunk>          mov rax, imm64        +26
+-//   FF D0                  call rax              +36
+-//   FA F4 EB FD            cli; hlt; jmp hlt     +38
+-let stubBytes : int[] =
+-    [| 0x48; 0xB8; 0; 0; 0; 0; 0; 0; 0; 0
+-       0x4C; 0x89; 0x30
+-       0xBF; 0; 0; 0; 0
+-       0x48; 0x89; 0xE6
+-       0x48; 0x83; 0xE4; 0xF0
+-       0xFC
+-       0x48; 0xB8; 0; 0; 0; 0; 0; 0; 0; 0
+-       0xFF; 0xD0
+-       0xFA; 0xF4; 0xEB; 0xFD |]
+-
+-let installHandlers () =
+-    let code = pagesAlloc 1          // 32 stubs x 64 bytes, then the thunk at +2048
+-    let idt = pagesAlloc 1
+-    let data = pagesAlloc 1          // +0 entry record, +64 IDTR, +128 faulting R14
+-    faultR14Addr <- data + 128L
+-    let h : int64 -> int64 -> int64 = onFault
+-    rootSetHandler 0L h
+-    ptrWrite64 data (ctxSelfAddr ())
+-    ptrWrite64 (data + 8L) 0L
+-    let thunk = code + 2048L
+-    closureThunkWrite thunk data
+-    let cs = int64 (cpuReadCS ())
+-    for v in 0 .. 31 do
+-        let s = code + int64 (v * 64)
+-        for i in 0 .. stubBytes.Length - 1 do ptrWrite8 (s + int64 i) stubBytes.[i]
+-        ptrWrite64 (s + 2L) faultR14Addr
+-        ptrWrite8 (s + 14L) v
+-        ptrWrite64 (s + 28L) thunk
+-        let e = idt + int64 (v * 16)
+-        ptrWrite64 e ((s &&& 0xFFFFL) ||| (cs <<< 16) ||| (0x8E00L <<< 32) ||| (((s >>> 16) &&& 0xFFFFL) <<< 48))
+-        ptrWrite64 (e + 8L) (s >>> 32)
+-    let idtr = data + 64L
+-    ptrWrite8 idtr 0xFF                // limit 32 * 16 - 1 = 0x1FF
+-    ptrWrite8 (idtr + 1L) 0x01
+-    ptrWrite64 (idtr + 2L) idt
+-    cpuLidt idtr
+-
+-// ---- the procs ----------------------------------------------------------------------------
+-/// A proc's body. x and z come from memory the kernel wrote: nothing to fold. After the
+-/// division it reports the quotient and switches back to the kernel.
+-let divWorker (args: int64) (areaA: int64) (areaB: int64) (ctxA: int64) () =
+-    let x = int (ptrRead64 args)
+-    let z = int (ptrRead64 (args + 8L))
+-    ptrWrite64 (args + 16L) 1L
+-    let q = x / z
+-    ptrWrite64 (args + 24L) (int64 q)
+-    ptrWrite64 (args + 32L) 1L
+-    while true do processSwitch areaB areaA ctxA
+-
+-let copyInto (ctxB: int64) ([<HeapEntry>] f: unit -> unit) : int64 =
+-    rtCopyGraph f ctxB 0L (heapEntrySlots f)
+-
+-/// Spawn proc `pid` computing x / z and run it until it switches back (or faults).
+-/// args: [0] x, [8] z, [16] started, [24] quotient, [32] returned.
+-let runProc (pid: int) (x: int64) (z: int64) : int64 =
+-    let ctxA = ctxSelfAddr ()
+-    let stackB = pagesAlloc 64
+-    let windowB = pagesAlloc 256
+-    let areas = pagesAlloc 1          // process_switch save areas: kernel at +0, proc at +32
+-    let args = pagesAlloc 1
+-    ptrWrite64 args x
+-    ptrWrite64 (args + 8L) z
+-    let permStart = ctxRead64 hostPermStart
+-    let ctxB = rtHeapWindowInit windowB (256L * 4096L) permStart (ctxRead64 hostPermEnd - permStart) 64L 16L
+-    if ctxB = 0L then
+-        putS "[DIVTRAP] FAIL: rt_heap_window_init\n"
+-        halt ()
+-    procHeap.[pid] <- heapBaseOfCtx ctxB
+-    let areaA = areas
+-    let areaB = areas + 32L
+-    let wref = copyInto ctxB (divWorker args areaA areaB ctxA)
+-    if wref = 0L then
+-        putS "[DIVTRAP] FAIL: rt_copy_graph\n"
+-        halt ()
+-    let top = stackB + 64L * 4096L - 64L
+-    ptrWrite64 top (procEntryAddr ())
+-    ptrWrite64 (top + 8L) 0L
+-    ptrWrite64 areaB top
+-    ptrWrite64 (areaB + 8L) 0L
+-    ptrWrite64 (areaB + 16L) (heapBaseOfCtx ctxB + wref)
+-    putS "[DIVTRAP] spawned "
+-    putS procName.[pid]
+-    putS " (pid "
+-    putd pid
+-    putS "): x / z with x = "
+-    putd (int x)
+-    putS ", z = "
+-    putd (int z)
+-    nl ()
+-    processSwitch areaA areaB ctxB
+-    args
+-
+-let main () : int64 =
+-    putS "[DIVTRAP] rbt kernel up\n"
+-    memInit ()
+-    installHandlers ()
+-    putS "[DIVTRAP] exception handlers installed (vectors 0..31)\n"
+-    procHeap.[0] <- heapBaseOfCtx (ctxSelfAddr ())
+-    // Control: z = 1 must return the quotient (and must not trap).
+-    let c = runProc 1 1000L 1L
+-    if ptrRead64 (c + 32L) = 1L then
+-        putS "[DIVTRAP] control: ctlproc 1000 / 1 = "
+-        putd (int (ptrRead64 (c + 24L)))
+-        nl ()
+-    else
+-        putS "[DIVTRAP] FAIL: ctlproc did not return its quotient\n"
+-        halt ()
+-    let d = runProc 2 1000L 0L
+-    // Only reached if divproc switched back: its division returned.
+-    putS "[DIVTRAP] FAIL: x / 0 returned "
+-    putd (int (ptrRead64 (d + 24L)))
+-    putS " in divproc (started="
+-    putd (int (ptrRead64 (d + 16L)))
+-    putS "): no exception, no trap\n"
+-    halt ()
+-    0L

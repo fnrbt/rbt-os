@@ -1,20 +1,40 @@
-G5 overlay: Gen12 render follow-up set (not submitted).
-Paths are repo-relative. Apply on top of the shared tree that contains wave 1215-014613
-(G3/1215-011004 + G5/1215-011537 landed). Equivalent unified diff: ../render_set.patch
-(diff -ruN against shared c4a08e3 copies of Render.fs / RenderSampler.fs / FakeGpu.Core.fsproj; the rest are new files).
+G5 unsubmitted work, wind-down 2026-12-16 ~11:45.
 
-State:
-- Core changes (RenderCcs.fs new, Render.fs, RenderSampler.fs, fsproj) COMPILED with coretests
-  (b path coretests, key 8379d4e2..., on the pre-c4a08e3 baseline). The lint hook-up
-  (gt_unimplemented_state in Render.fs) was added after that build and has NOT been compiled.
-  The rebuild on the new baseline was queued and then killed at wind-down.
-- NOT VM-tested: the CCS model, the gap lint, RT-LOD fix. RT-LOD fix + BT-pool fix were tested
-  earlier in the debug tree: Mesa iris 17/17 scenes PASS (runs multi-1215-011924-939640 16/17 +
-  multi-1215-015601-990816 tex-mip/linear/clear PASS after the fix), strict verdict PASS, HWLINT 0.
-  With CCS now modelled the iris scenes MUST be re-run (iris uses CCS_E on nearly every RT).
-- multi/mesa hook: tested (above). multi/deqp hook: runs, but every case fails with
-  "surfaceless couldn't find any config" (see ../../G5.md open bugs). guest.sh now dumps an
-  EGL_LOG_LEVEL=debug probe when the renderer is not Intel - untested.
-- harness/linux_verdict_allow_hang_test.sh: in-repo version of G5's verdict claim (the landed
-  claim used a scratchpad script, so it cannot be kept as keep:G5:n). Passes against the
-  landed linux_verdict.py when run by hand earlier.
+overlay/ is the full state of G5's working tree (whole files, repo-relative paths).
+It is the pending chain G5h -> G5 -> G5.2, plus all of the unsubmitted work below.
+The pending sets are exported separately by R (docs/handoff/G5/sets/).
+- Baseline: the shared tree of 2026-12-16 morning (G5.2 was submitted against baseline a26be21a6c7911b1).
+- Leave out fakegpu/multi/_fgpu.sh: G5's copy was stale and is deliberately NOT included.
+- The per-draw [DBG] log lines were removed from Render.fs.
+
+Contents beyond the pending chain:
+  a) G5.3: deqp skip list + ratchet
+     Files: multi/deqp/{expand.py, expand_test.sh, host.sh, lists/skip.txt, lists/skip.cases}.
+     Ready-to-submit copy: ../unsubmitted/G5.3-skip-ratchet/
+  b) G5.4: model gaps lint and complete the command instead of hanging the engine
+     Files: Render.fs, RENDER_GAPS.md (intro + MSAA row).
+     Ready-to-submit copy, made on top of the G5.2 Render.fs: ../unsubmitted/G5.4-gap-completes/
+  c) ASTC LDR 2D decoder
+     Files: RenderAstc.fs (new), RenderTexc.fs, FakeGpu.Core.fsproj, RenderFormatTable.fs (28 ASTC rows),
+     RenderSurf.fs (format table 512 -> 1024), Tests/Tests.fs (ASTC known-answer tests; testTexc moved first in main).
+     Ready-to-submit copy (Core files only, --after G5): ../unsubmitted/G5.5-astc/
+     Its RENDER_GAPS text is only in overlay/fakegpu/RENDER_GAPS.md.
+  d) Stream output (stream 0), only in overlay/Render.fs
+     Covers 3DSTATE_STREAMOUT, SO_DECL_LIST, SO_BUFFER_INDEX_n, offset write-back, and the
+     SO_NUM_PRIMS_WRITTEN0 / SO_PRIM_STORAGE_NEEDED0 statistics.
+     RENDER_GAPS "Stream output" row is in overlay/fakegpu/RENDER_GAPS.md.
+     No split copy exists: it shares Render.fs with G5.2/G5.4.
+
+Build / test state:
+  - Tree with a+b+c+d (+ DBG lines): coretests built OK (b coretests ceb63c064fbf8fe9346e, 11:24).
+  - The DBG-stripped Render.fs here was not rebuilt. Only two standalone statements were removed.
+  - Unit tests (tree with c+d, before b): all pass except 3 testStolenSeed FAILs.
+    Those FAILs are environmental: the dll was built remotely, so __SOURCE_DIRECTORY__ is missing.
+    The ASTC and texc tests pass.
+  - Mesa iris vs llvmpipe on tree with c+d (+ lines): 17/17 PASS, strict verdict PASS
+    (multi-1216-085039-3815384).
+  - a: expand_test.sh passes locally (also with DEQP_DIR set against the real case lists).
+    The w selftest never ran: it was queued at the cap and killed at wind-down.
+  - b: compiled (in the tree), NOT VM-tested.
+  - c and d: NOT verified with deqp.
+    The v4 run that would have verified them was killed at wind-down after it had queued for 1h35m.

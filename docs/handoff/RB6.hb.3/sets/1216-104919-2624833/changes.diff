@@ -1,0 +1,62 @@
+--- a/scripts/check_hw_abstraction.sh
++++ b/scripts/check_hw_abstraction.sh
+@@ -73,5 +73,11 @@
+   echo "temporary $tf: $tn lines (max $tmax)"
+   [ "$tn" -le "$tmax" ] || { echo "FAIL: temporary $tf grew to $tn lines > $tmax (may only shrink; RC owns the baseline)"; hookfail=1; }
+ done < <(cat docs/handoff/RC/temp_baseline.txt 2>/dev/null)
++# Host-build parity (RB6, main 12-16): every public name in os/raw.fs needs a host version in
++# tools/hostbuild/layer/Raw.fs, added in the same set, or the host build stops compiling the layer.
++# Enforced even with --report.
++if [ -f tools/hostbuild/check_raw_parity.sh ]; then
++  bash tools/hostbuild/check_raw_parity.sh os/raw.fs tools/hostbuild/layer/Raw.fs || hookfail=1
++fi
+ [ "${hookfail:-0}" -eq 0 ] || exit 1
+ if [ $fail -eq 0 ]; then echo "PASS: no file above its baseline"; elif [ "${1:-}" = "--report" ]; then echo "REPORT: files above baseline (not enforced yet)"; else exit 1; fi
+--- a/tools/hostbuild/check_raw_parity.sh
++++ b/tools/hostbuild/check_raw_parity.sh
+@@ -0,0 +1,24 @@
++#!/bin/bash
++# tools/hostbuild/check_raw_parity.sh [RAW_FS] [HOST_RAW_FS]
++# Host-build parity for module Raw (RB6; main 12-16): every public top-level name os/raw.fs defines (any
++# #if branch) must also be defined by the host build's Raw (tools/hostbuild/layer/Raw.fs), or layer files
++# that call it stop compiling on the host. Run from the repo root by scripts/check_hw_abstraction.sh,
++# so a set that adds a raw.fs function without its host stub fails its own selftest.
++# Exit 0 = parity (or no os/raw.fs yet), 1 = names missing (listed, with the fix).
++set -euo pipefail
++RAW=${1:-os/raw.fs}; HOST=${2:-tools/hostbuild/layer/Raw.fs}
++[ -f "$RAW" ] || { echo "raw parity: no $RAW (pre-layer tree): skipped"; exit 0; }
++[ -f "$HOST" ] || { echo "FAIL raw parity: $HOST is missing"; exit 1; }
++# public = a top-level let/and that is not private/internal; lyr* names are layer internals (also public here)
++pubnames() {
++  grep -hE "^(let|and) " "$1" | grep -vE "^(let|and) (mutable |rec |inline )*(private|internal) " \
++    | sed -E "s/^(let|and) (mutable |rec |inline )*([A-Za-z_][A-Za-z0-9_']*).*/\3/" | sort -u
++}
++miss=$(comm -23 <(pubnames "$RAW") <(pubnames "$HOST") | tr '\n' ' ')
++if [ -n "$miss" ]; then
++  echo "FAIL raw parity: $HOST lacks $RAW name(s): $miss"
++  echo "  fix: add a host version of each to $HOST (over HostMem/HostIrq/VirtualClock, or raise HostFault"
++  echo "  via 'unsupported' if the host does not model it), in the same set that adds it to $RAW"
++  exit 1
++fi
++echo "raw parity: $(pubnames "$RAW" | wc -l) os/raw.fs name(s), all in $HOST"
+--- a/tools/hostbuild/layer/Raw.fs
++++ b/tools/hostbuild/layer/Raw.fs
+@@ -108,4 +108,18 @@
+ let procEntryAddr () : int64 = unsupported "procEntryAddr"
+ let rtHeapWindowInit (_: int64) (_: int64) (_: int64) (_: int64) (_: int64) (_: int64) : int64 = unsupported "rtHeapWindowInit"
+ let rtCopyGraph (_: int64) (_: int64) (_: int64) (_: int64) : int64 = unsupported "rtCopyGraph"
++// rbt native-host runtime (os/raw.fs #if RBT; rt.fs/stubs.fs only, which the host replaces): not modelled
++let closureEntryAddr () : int64 = unsupported "closureEntryAddr"
++let closureThunkWrite (_dst: int64) (_record: int64) : unit = unsupported "closureThunkWrite"
++let callRaw2 (_: int64) (_: int64) (_: int64) : int64 = unsupported "callRaw2"
++let callRaw3 (_: int64) (_: int64) (_: int64) (_: int64) : int64 = unsupported "callRaw3"
++let rootSet (_index: int64) (_: 'a) : unit = unsupported "rootSet"
++let rootClear (_index: int64) : unit = unsupported "rootClear"
++let rootGet<'a> (_index: int64) : 'a = unsupported "rootGet"
++let cleanerAdd (_owner: 'a) (_cookie: int64) : int64 = unsupported "cleanerAdd"
++let gcCollect () : int64 = unsupported "gcCollect"
++let heapWindowInit (_start: int64) (_total: int64) (_permSrc: int64) (_permBytes: int64) (_cleanerCap: int64) (_roots: int64) : int64 =
++    unsupported "heapWindowInit"
++let copyGraph (_root: 'a) (_dstCtx: int64) (_slotSet: int64) : int64 = unsupported "copyGraph"
++let heapEntrySlots (_f: 'a -> unit) : int64 = unsupported "heapEntrySlots"
+ let gcCollectRaw () : unit = unsupported "gcCollectRaw"

@@ -1,0 +1,105 @@
+--- a/fakewifi/Mt7922/Core/Data.fs
++++ b/fakewifi/Mt7922/Core/Data.fs
+@@ -28,6 +28,7 @@
+     let txPn = Dictionary<struct (int * int), uint64>()
+     let mutable rxDecrypted = 0L
+     let mutable rxMicErr = 0L
++    let mutable rxDecMgmt = 0L
+     let mutable txEncrypted = 0L
+     let mutable onActivity : bool -> unit = ignore
+     let mutable traceLeft = 60
+@@ -410,6 +411,7 @@
+         | Some (-1, _, _, _) -> Some [||]                    // ICV/MIC error: dropped by the hardware
+         | Some (cipher, kid, pn, pt) ->
+             rxDecrypted <- rxDecrypted + 1L
++            if ftype = 0 then rxDecMgmt <- rxDecMgmt + 1L
+             let plainFrame = Array.append frame.[.. hl - 1] pt
+             let sec = secModeOf cipher
+             match wtblByIdx (int wcid) with
+@@ -448,4 +450,4 @@
+         peers.Clear(); Array.Clear(txSeq, 0, txSeq.Length)
+         keys.Clear(); txKeyId.Clear(); txPn.Clear(); connType.Clear(); peerNss.Clear()
+     member _.Summary() =
+-        $"data tx={txPkts} tx_bad={txBad} tx_enc={txEncrypted} txs={txs} tx_free={frees} rx_8023={rxTrans} rx_dec={rxDecrypted} rx_micerr={rxMicErr}"
++        $"data tx={txPkts} tx_bad={txBad} tx_enc={txEncrypted} txs={txs} tx_free={frees} rx_8023={rxTrans} rx_dec={rxDecrypted} rx_micerr={rxMicErr} rx_dec_mgmt={rxDecMgmt}"
+--- a/fakewifi/Mt7922/harness/mt7922_guest.sh
++++ b/fakewifi/Mt7922/harness/mt7922_guest.sh
+@@ -305,6 +305,50 @@
+     killall wpa_supplicant 2>/dev/null; sleep 1
+ fi
+ 
++# AP-initiated deauthentication / disassociation (open, and WPA3 where the frame is a
++# CCMP-protected robust management frame): the STA must accept it, report the AP's reason
++# (not locally generated) and reconnect. $1 = deauth|disassoc
++ap_kick_test() {
++    kind=$1; reason=$2
++    for t in open wpa3; do
++        ip link set $IF up
++        if [ $t = open ]; then
++            start_supp 'network={
++	ssid="fsc-open"
++	key_mgmt=NONE
++	scan_ssid=1
++}'
++        else
++            start_supp 'sae_pwe=2
++network={
++	ssid="fsc-wpa3"
++	sae_password="fsc-sae-password"
++	key_mgmt=SAE
++	ieee80211w=2
++	scan_ssid=1
++}'
++        fi
++        if ! wait_state COMPLETED 60; then say "ap$kind FAIL $t: no initial connection state=$(wpa_state)"; continue; fi
++        b=$(bssid_now)
++        ctl "ap $b $kind $reason"
++        i=0
++        while [ $i -lt 20 ] && ! grep -q "CTRL-EVENT-DISCONNECTED bssid=$b reason=$reason" /tmp/wpa.log; do sleep 1; i=$((i + 1)); done
++        ev=$(grep -o "CTRL-EVENT-DISCONNECTED bssid=$b reason=[0-9]*[a-z_= 0-9]*" /tmp/wpa.log | head -1)
++        if [ -z "$ev" ]; then say "ap$kind FAIL $t: no disconnect event"; continue; fi
++        case "$ev" in *locally_generated=1*) say "ap$kind FAIL $t: disconnect was local ($ev)"; continue;; esac
++        case "$ev" in *"reason=$reason"*) ;; *) say "ap$kind FAIL $t: wrong reason ($ev)"; continue;; esac
++        if wait_state COMPLETED 60; then
++            say "ap$kind OK $t: $ev, reconnected to $(bssid_now)"
++        else
++            say "ap$kind FAIL $t: no reconnect after $ev state=$(wpa_state)"
++        fi
++    done
++    ctl status
++    killall wpa_supplicant 2>/dev/null; sleep 1
++}
++has apdeauth && ap_kick_test deauth 2
++has apdisassoc && ap_kick_test disassoc 8
++
+ if has reload; then
+     killall wpa_supplicant 2>/dev/null
+     ip link set $IF down 2>/dev/null
+--- a/fakewifi/Mt7922/harness/mt7922_verdict.py
++++ b/fakewifi/Mt7922/harness/mt7922_verdict.py
+@@ -104,7 +104,7 @@
+     t = {}
+     for m in re.finditer(r"^\[t\] (\S+) (\S+)(.*)$", serial, re.M):
+         t.setdefault(m.group(1), []).append((m.group(2), m.group(3).strip()))
+-    for name in ["probe", "up", "scan", "scan6g", "psc", "connect", "dhcp", "ping", "wpa2", "wpa3", "roam", "ps", "rfkill", "reload", "rmmod"]:
++    for name in ["probe", "up", "scan", "scan6g", "psc", "connect", "dhcp", "ping", "wpa2", "wpa3", "roam", "ps", "rfkill", "apdeauth", "apdisassoc", "reload", "rmmod"]:
+         key = name
+         if name == "rmmod":
+             if "reload" not in tests:
+@@ -143,6 +143,16 @@
+             res["psc"] = {"verdict": "FAIL", "detail": "; ".join(why)}
+         else:
+             res["psc"]["detail"] += f" [fw 6 GHz probes={m.group(1)} (PSC only), passive non-PSC visits={m.group(2)}]"
++    for kick in ("apdeauth", "apdisassoc"):
++        if kick in tests and res.get(kick, {}).get("verdict") == "PASS":
++            # the WPA3 run's frame is a CCMP-protected robust management frame: the hardware
++            # decrypts it (mt76 then checks its PN in the management PN space)
++            st = [l for l in model.splitlines() if "status: " in l and "rx_dec_mgmt=" in l]
++            m = re.search(r"rx_dec_mgmt=(\d+)", st[-1]) if st else None
++            if not m or int(m.group(1)) == 0:
++                res[kick] = {"verdict": "FAIL", "detail": "no protected management frame decrypted by the firmware/hardware"}
++            else:
++                res[kick]["detail"] += f" [hw-decrypted mgmt frames={m.group(1)}]"
+     if "ps" in tests and res.get("ps", {}).get("verdict") == "PASS":
+         st = [l for l in model.splitlines() if "status: " in l and "ps dozes=" in l]
+         kv = {}

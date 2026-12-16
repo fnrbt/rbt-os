@@ -1,0 +1,23 @@
+(W)     mov (8)                   r11           r0.1<0>
+        mov (8)                   r12           r1:uw
+(W)     mov (8)                   r127          r0
+(W)     shl (8)                   r0:d          r11<0>:d          0x00000004      {I@3}
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        add (8)                   r1:d          r0<0>:d           r12:d           {Compacted}
+        shl (8)                   r2:d          r1:d              0x00000001      {I@1}
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.ugm (8)              r4      r2     null:0  0x00000000  0x62100B00   {$0}  // wr:1+0, rd:1; load.ugm.d16u32.a32.bti[0]
+        mov (8)                   r3:uw         r4<2>:uw                          {$0.dst}
+        mov (8)                   r5:hf         -(abs)r3:hf                       {I@1}
+        mul (8)                   r6:hf         r3:hf             0x3e00:hf
+        add (8)                   r7:hf         r3:hf             0x4400:hf
+        add (8)                   r9:hf         r6:hf             0x3400:hf       {F@2}
+        math.inv (8)              r8:hf         r7:hf             null            {@2,$1}
+        mad (8)                   r10:hf        r9:hf             r8:hf             r5<1>:hf {@1,$1.dst}
+        mov (8)                   r13           r10:uw                            {F@1}
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.ugm (8)              null    r2     r13:1   0x02000040  0x62000B04   {$2}  // wr:1+1, rd:0; store.ugm.d16u32.a32.bti[2]
+(W)     send.gtwy (8)             null    r127   null:0  0x00000000  0x02000000   {EOT,A@1}  // wr:1+0, rd:0; open (8)

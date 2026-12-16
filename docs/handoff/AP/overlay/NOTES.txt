@@ -1,0 +1,38 @@
+AP overlay: AP2.3 (amd_pmc / SMU / uPEP s2idle on the fakefch model). NOT SUBMITTED.
+
+What this is
+  fakefch/ as it stands with AP2.3 on top: the WHOLE fakefch tree (AP2 + AP2.2 files plus
+  the AP2.3 edits), at repo-relative paths. The base of the overlay is in BASE.txt
+  (shared-tree baseline bb5b678924e39d87, the .wave/base of the overlay it was cut from).
+  Submit it with --after AP2.2 (chain: Q5 -> AP2 -> AP2.2 -> AP2.3). `w submit AP2 <overlay> --next`
+  computes the overlay's own edits vs its base and 3-way merges them onto baseline + chain.
+
+Files AP2.3 adds or changes (vs AP2/AP2.2):
+  new:      fakefch/Core/AmdPmc.fs, fakefch/harness/test_fch_pmc.sh
+  changed:  fakefch/Core/Model.fs, fakefch/Core/FakeFch.Core.fsproj, fakefch/Core/Tests/Tests.fs,
+            fakefch/Native/FchHost.fs, fakefch/Native/FchExports.fs,
+            fakefch/harness/gen_ssdt_fch.py, fakefch/harness/verdict_fch.py,
+            fakefch/harness/test_fch_linux.sh (comment only),
+            fakefch/multi/amdfch/host.sh, fakefch/multi/amdfch/guest.sh, fakefch/DERIVED.md
+
+State
+  - Builds: Core + Native (NativeAOT) build; Core unit tests PASS (0 failures) incl. the PMC
+    tests for both profiles. SSDT (gen_ssdt_fch.py --pmc ...) compiles with iasl.
+  - Linux-tested: selftest-AP2.3-1216-084035 (QEMU Q5 3fe27acef1d67f9f9988, native .so
+    eede3e3f2766af8af456) FAILED only pmc-residency on both claims; every other check PASSED
+    (pmc-root/bind/version/s2idle/sequence/stb, gpio/i2c/hid/gestures, dmesg, model; Cezanne on pc
+    PASS). Two causes, both fixed in this overlay but the fixes are NOT yet selftested:
+      (a) harness: multi.sh runs -icount shift=1,sleep=off and the RTC ran on the host clock,
+          so the +5 s wakealarm woke the guest 47-88 s of guest time later. host.sh now adds
+          `-rtc base=utc,clock=vm` when PMC is on and ICOUNT is set (same bug BT fixed).
+      (b) QEMU FADT has no LOW_POWER_S0, so Linux hides /sys/power/suspend_stats/*_hw_sleep.
+          guest.sh prints "absent"; the verdict checks last_hw_sleep only when present, and
+          bounds residency by the guest's own suspend time (uptime across the cycle).
+    Re-running the fixed verdict on the selftest-084035 logs (with synthetic uptime lines)
+    gives VERDICT PASS for Picasso and Cezanne.
+  - Selftest 4 (with both fixes) was queued, never ran; killed at wind-down.
+
+Claims for the selftest/submit
+  --test "bash fakefch/harness/test_fch_pmc.sh"    (cezanne,i2c=2,pmc on q35)
+  --test "bash fakefch/harness/test_fch_linux.sh"  (picasso on q35 with PMC auto-on + cezanne on pc)
+  Rule from main: submit only after `w selftest AP2.3 <overlay> --after AP2.2 <claims>` passes.

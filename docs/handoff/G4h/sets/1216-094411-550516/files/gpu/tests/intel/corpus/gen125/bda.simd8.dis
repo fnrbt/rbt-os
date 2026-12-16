@@ -1,0 +1,66 @@
+(W)     mov (8)                   r18           r0.1<0>
+        mov (8)                   r19           r1:uw
+(W)     shl (8)                   r1:d          r18<0>:d          0x00000004      {I@2}
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        add (8)                   r2:d          r1<0>:d           r19:d           {Compacted}
+        cmp (8)        (lt)f0.0   null          r2                r3.6<0>         {I@1}
+(f0.0)  if (8)                                jip:L1              uip:L1
+        shl (8)                   r4:d          r2:d              0x00000002
+        asr (8)                   r6:d          r2:d              0x0000001e
+        add (8)                   r12:d         r3<0>:d           r4:d            {Compacted,I@2}
+        add (8)                   r11:d         r3.2<0>:d         r4:d            {Compacted}
+        cmp (8)        (lt)f0.1   r7            r12               r3<0>           {I@2}
+        mov (8)                   r9<2>         r12
+        cmp (8)        (lt)f0.1   r5            r11               r3.2<0>         {I@3}
+        mov (8)                   r14<2>        r11
+        add3 (8)                  r8:d          r3.1<0>:d         r6:d              -r7<1>:d {I@4}
+        add3 (8)                  r13:d         r3.3<0>:d         r6:d              -r5<1>:d {I@3}
+        mov (8)                   r9.1<2>       r8                                {I@2}
+        mov (8)                   r14.1<2>      r13                               {I@2}
+(W)     sync.nop (1)                            null                              {Compacted,I@2}
+    ERROR: Destination horizontal stride must not be 0.
+        send.ugm (8)              r10     r9     null:0  0x00000000  0x04100580   {$0}  // wr:2+0, rd:1; load.ugm.d32.a64
+        mul (8)                   acc0:f        r10:f             0x40000000:f    {Compacted,$0.dst}
+        add (8)                   r21:f         acc0:f            0x3f800000:f    {F@1}
+(W)     sync.nop (1)                            null                              {Compacted,A@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.ugm (8)              null    r14    r21:1   0x00000040  0x04000584   {$1}  // wr:2+1, rd:0; store.ugm.d32.a64
+(W)     mov (1)                   r24           mask0<0>                          {Compacted,A@1}
+(W)     and (1)                   r24           r24<0>            0xffffffff      {A@1}
+(W)     mov (1)                   r25           sr0.2<0>                          {Compacted,A@1}
+(W)     and (1)                   r25           r25<0>            0xffffffff      {A@1}
+(W)     and (1)                   r25           r24<0>            r25<0>          {Compacted,I@1}
+(W)     mov (1)                   r20           r25<0>                            {I@1}
+(W)     sync.nop (1)                            null                              {Compacted,$1.src}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     cbit (8)                  r15           r20<0>                            {I@1}
+(W)     mov (1)                   r26           mask0<0>                          {Compacted,A@1}
+(W)     and (1)                   r26           r26<0>            0xffffffff      {A@1}
+(W)     fbl (1)                   r16           r26<0>                            {I@1}
+(W)     mov (8)                   r17:uw        0x76543210:v
+(W)     mov (8)                   r17           r17:uw                            {I@1}
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        cmp (8)        (eq)f0.0   null:d        r17:d             r16<0>:d
+(f0.0)  if (8)                                jip:L0              uip:L0
+        mov (8)                   r22.1<2>:d    r3.5<0>:d
+        mov (8)                   r22<2>:d      r3.4<0>:d                         {I@1}
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.ugm (8)              null    r22    r15:1   0x00000040  0x0404058C   {$2}  // wr:2+1, rd:0; atomic_add.ugm.d32.a64.uc.wb
+
+L0:
+        endif (8)                             L1
+
+L1:
+        endif (8)                             L2
+
+L2:
+(W)     mov (8)                   r127          r0
+(W)     sync.nop (1)                            null                              {Compacted,$2.src}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.ugm (1)              r23     r0     null:0  0x00000000  0x0210651F   {$3}  // wr:1+0, rd:1; fence.ugm.tile.none_6
+(W)     sync.nop (1)                            null                              {Compacted,$3.dst}
+    ERROR: Destination horizontal stride must not be 0.
+(W)     send.gtwy (8)             null    r127   null:0  0x00000000  0x02000000   {EOT,A@1}  // wr:1+0, rd:0; open (8)

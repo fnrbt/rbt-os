@@ -1,8 +1,32 @@
-G4 overlay: the NV12 follow-up (kernel id 8, bgra_nv12), to submit --after G4/1215-033110-2223184.
-This is a full-file overlay with repo-relative paths. It is a superset of the pending set G4/1215-033110 (ids 1-7) plus id 8.
-State:
-- Host generator (scripts/gkpgen): id 8 compiles SIMD16 without spills (1112 instructions, 18112 bytes). Bit-exact on the Gen12 emulator, 60 random cases (Y and UV planes compared).
-- os/gkp_comp.fs: regenerated with 8 kernels, gpu fingerprint 64fc5cb5964f1768ce135fa18c056abc88f4a6883f98e345d64f1e00a49c6691.
-- os/gk_ref.fs / os/gk_test.fs: id 8 CPU reference and self-test (12 cases/kernel; 96 expected passes). NOT yet compiled by fsc: the OS compile check was killed at wind-down. Not yet OS-run.
-- os/files.txt and os/kernel.fs: the same as the pending set; rebased onto baseline d4a6c70faeebf9d6 + J3c. Rebase again (w rebase) on the new host.
-Next: fsc compile; scripts/test_os_gk.sh adl-s and adl-p (GK_MIN_PASS=96); scripts/gkpgen/regen.sh; then submit as G4 --after G4/1215-033110.
+G4 unsubmitted: "combined G4h" = DG2 (Gfx12.5) emulator + scheduler fixes + backend + GKP v2.
+Delta ON TOP OF pending set G4h/1216-094411-550516 (R exports that set). Apply: start from
+baseline + J3c -> G4 -> G4b -> G4h, then overwrite these files (full-file copies, repo-relative).
+
+State: builds; tested in the dev tree (dotnet build gpu/src/Gpu.fsproj; `Gpu.dll test gen12`
+= 513/513 pass). A w selftest of the full combined set (claims below) passed test_intel (513)
+and regen on 2026-12-16 10:46 (selftest-G4h-1216-104626); its two OS claims were still queued
+for VMs at wind-down and were killed, so NOT submitted.
+
+Intended submit (desc text in descC.txt next to this file):
+  w submit G4h <overlay = pending G4h content + these files> --after G4b --replace
+    --test gpu/tools/intel/test_intel.sh --test scripts/gkpgen/regen.sh
+    --test 'scripts/test_os_gk.sh adl-s' --test 'scripts/test_os_gk.sh adl-p'
+
+Contents:
+- gpu/src/Intel/Gen12Emu.fs, Gen12Decode.fs, Gen12Payload.fs: Gfx12.5 execution (LSC, gateway EOT,
+  per-pipe strict SWSB, COMPUTE_WALKER payload)  [was G4i, withdrawn: conflicted with G4h under w's 3-way]
+- gpu/src/Intel/Gen12Swsb.fs: scheduleFor dev (per-pipe) + two Gfx12.0 soundness fixes
+  (busy-SBID set resolves only for NoMask setters; waits carried by masked insts retire nothing)
+- gpu/src/IntelBackend.fs: compileKernelFor dev opts k (gfx125: LSC, HDC1 images, 12.5 barrier,
+  gateway EOT, r0.2 thread index, GKP v2). Options record UNCHANGED (adding a field broke gkpgen).
+- gpu/src/Intel/Gen12Package.fs + gpu/tests/intel/gkp/gkp_format.{fs,h}: GKP v2 (VERSION 2 iff
+  GFX_VERSION>=1250, DEVICE_ID 0x56A5, XEHP_DISPATCH dw30). v1 layout byte-identical.
+- gpu/tests/intel/gkp/GkpSamples.fs, gkp_samples.h: sample packages re-scheduled (checksums only).
+  The 3 binary .gkp samples were NOT copied: regenerate with `dotnet Gpu.dll pack gpu/tests/intel/gkp`.
+- gpu/src/IntelTests.fs, IntelBackendTests.fs: gen125_emu_*, gen125_backend_*, rescheduled-Mesa-corpus tests.
+- gpu/tests/intel/corpus/gen125/*.json: brwc JSON with generate_local_id/walk_order (bins unchanged).
+- gpu/tools/intel/brwc.cpp (emits those fields), test_intel.sh (fresh per-run artifacts, local build).
+- gpu/docs/intel_isa.md, gkp.md.
+- os/gkp_comp.fs: kernels 1-7 regenerated with the scheduler fix (+3-8% size, 40/40 bit-exact each).
+  Fingerprint line is informational; regen.sh compares kernels only.
+- scripts/gkpgen/regen.sh: per-run WORK dir + B_REMOTE_BUILD=off (G4b's version shares .cache).

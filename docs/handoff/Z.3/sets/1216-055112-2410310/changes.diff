@@ -1,0 +1,232 @@
+--- a/os/base.fs
++++ b/os/base.fs
+@@ -92,6 +92,8 @@
+ // ============================================================================
+ 
+ let com1 = 0x3F8
++// Local APIC register window (xAPIC MMIO; the LAPIC ID is at +0x20).
++let lapicMmio : MmioBase = mmioOf 0xFEE00000L
+ 
+ let uartInit () =
+     // Disable interrupts
+@@ -287,21 +289,26 @@
+ // contexts run these with a frozen kernel heap).
+ let putcLineCap = 248                 // line bytes per 256-byte slot (+8: length)
+ let putcLinePids = 64                 // = proc.fs maxProcs
+-let putcLinePages = (2 * 64 + 256) * 256 / 4096
+-let mutable putcLineBufs = 0          // 0 = not up: direct output
+-let mutable putcPerCpu = 0            // proc.fs perCpuTable: currentPid at +0, 64 B per LAPIC ID
++let putcLineSlots = 2 * 64 + 256      // kernel-side + ring-3 slot per PID, one per LAPIC ID
++let putcLinePages = putcLineSlots * 256 / 4096
++let mutable putcLineBufs : KPtr = kptrNull   // null = not up: direct output
++let mutable putcPerCpu : KPtr = kptrNull     // proc.fs perCpuTable: currentPid at +0, 64 B per LAPIC ID
++
++// Slot number s (an index) lives at putcLineBufs + s * 256: 64-bit length at +0,
++// line bytes from +8.
++let putcSlotPtr (slot: int) : KPtr = kAdd putcLineBufs (slot * 256)
+ 
+ // The slot of the running context (ring3 = 1: its ring-3 output).
+-let putcSlot (ring3: int) =
+-    let cpu = ((ptrRead32 ((0xFEE <<< 20) + 0x20)) >>> 24) &&& 255
+-    let pid = if putcPerCpu = 0 then 0 else ptrRead64 (putcPerCpu + cpu * 64)
+-    if pid > 0 && pid < putcLinePids then putcLineBufs + (pid + ring3 * putcLinePids) * 256
+-    else putcLineBufs + (2 * putcLinePids + cpu) * 256
++let putcSlot (ring3: int) : int =
++    let cpu = ((mmioRd32 lapicMmio 0x20) >>> 24) &&& 255
++    let pid = if putcPerCpu = kptrNull then 0 else int (kRd64 putcPerCpu (cpu * 64))
++    if pid > 0 && pid < putcLinePids then pid + ring3 * putcLinePids
++    else 2 * putcLinePids + cpu
+ 
+ // logRingLock for one whole line (bounded like logRingCommit; recursion,
+ // not a mutable counter: no heap in PID-0 contexts).
+-let rec logRingTake (lk: int) (spins: int) =
+-    if cpuXchg64 lk 1 <> 0 && spins < 50000000 then
++let rec logRingTake (lk: KPtr) (spins: int) =
++    if kXchg64 lk 0 1L <> 0L && spins < 50000000 then
+         cpuPause ()
+         logRingTake lk (spins + 1)
+ 
+@@ -311,56 +318,60 @@
+     logRingPutRaw c
+     if hook = 1 && putcHookActive = 1 then putcRunHook c
+ 
+-let rec putcWireFrom (p: int) (e: int) (hook: int) =
+-    if p < e then
+-        putcWire (ptrRead8 p) hook
+-        putcWireFrom (p + 1) e hook
+-
+-// Under the console lock: break an open line of another slot, write this
+-// slot's bytes, remember whether this slot's line is left open.
+-let putcEmitLocked (lk: int) (s: int) (n: int) (hook: int) =
+-    let rl = objAddr logRingLock + 16
++let rec putcWireFrom (p: KPtr) (i: int) (len: int) (hook: int) =
++    if i < len then
++        putcWire (kRd8 p i) hook
++        putcWireFrom p (i + 1) len hook
++
++// Under the console lock (lk: [0] flag, [8] owner tag, [16] slot index + 1
++// whose unfinished line is on the wire, 0 = the wire is at a line start):
++// break another slot's open line, write this slot's bytes, remember whether
++// this slot's line is left open.
++let putcEmitLocked (lk: KPtr) (slot: int) (len: int) (hook: int) =
++    let rl = kAdd (kptrOfObj logRingLock) 16
+     if logRingSmp = 1 then logRingTake rl 0
+-    let op = ptrRead64 (lk + 16)
+-    if op <> 0 && op <> s then
++    let p = putcSlotPtr slot
++    let op = int (kRd64 lk 16)
++    if op <> 0 && op <> slot + 1 then
+         putcWire 13 hook
+         putcWire 10 hook
+-    putcWireFrom (s + 8) (s + 8 + n) hook
+-    if ptrRead8 (s + 7 + n) = 10 then ptrWrite64 (lk + 16) 0
+-    else ptrWrite64 (lk + 16) s
+-    ptrWrite64 s 0
+-    if logRingSmp = 1 then ptrWrite64 rl 0
+-
+-let putcEmit (s: int) (n: int) (hook: int) =
+-    let lk = objAddr putcLineLock + 16
+-    let me = putcCpuTag ()
+-    if ptrRead64 (lk + 8) = me then putcEmitLocked lk s n hook   // re-entered on this CPU
++    putcWireFrom (kAdd p 8) 0 len hook
++    if kRd8 p (7 + len) = 10 then kWr64 lk 16 0L
++    else kWr64 lk 16 (int64 (slot + 1))
++    kWr64 p 0 0L
++    if logRingSmp = 1 then kWr64 rl 0 0L
++
++let putcEmit (slot: int) (len: int) (hook: int) =
++    let lk = kAdd (kptrOfObj putcLineLock) 16
++    let me = int64 (putcCpuTag ())
++    if kRd64 lk 8 = me then putcEmitLocked lk slot len hook   // re-entered on this CPU
+     else
+-        while cpuXchg64 lk 1 <> 0 && panicActive = 0 do
++        while kXchg64 lk 0 1L <> 0L && panicActive = 0 do
+             cpuPause ()
+-        ptrWrite64 (lk + 8) me
+-        putcEmitLocked lk s n hook
+-        ptrWrite64 (lk + 8) 0
+-        ptrWrite64 lk 0
++        kWr64 lk 8 me
++        putcEmitLocked lk slot len hook
++        kWr64 lk 8 0L
++        kWr64 lk 0 0L
+ 
+ let putcBuffered (c: int) (ring3: int) =
+-    let s = putcSlot ring3
+-    let n = ptrRead64 s
+-    ptrWrite8 (s + 8 + n) c
+-    if c = 10 || n + 1 >= putcLineCap then putcEmit s (n + 1) (1 - ring3)
+-    else ptrWrite64 s (n + 1)
+-
+-let putcFlushSlot (s: int) (hook: int) =
+-    let n = ptrRead64 s
+-    if n > 0 then putcEmit s n hook
++    let slot = putcSlot ring3
++    let p = putcSlotPtr slot
++    let len = int (kRd64 p 0)
++    kWr8 p (8 + len) c
++    if c = 10 || len + 1 >= putcLineCap then putcEmit slot (len + 1) (1 - ring3)
++    else kWr64 p 0 (int64 (len + 1))
++
++let putcFlushSlot (slot: int) (hook: int) =
++    let len = int (kRd64 (putcSlotPtr slot) 0)
++    if len > 0 then putcEmit slot len hook
+ 
+ // Push the running context's unfinished line (and its ring-3 one) out now:
+ // explicit flush, processExit, panic.
+ let putFlush () =
+-    if putcLineBufs <> 0 && panicActive = 0 then
++    if putcLineBufs <> kptrNull && panicActive = 0 then
+         putcFlushSlot (putcSlot 0) 1
+-        let s = putcSlot 1
+-        if s <> putcSlot 0 then putcFlushSlot s 0
++        let slot = putcSlot 1
++        if slot <> putcSlot 0 then putcFlushSlot slot 0
+ 
+ // proc.fs, when a proc yields or blocks: push its ring-3 output only. For an
+ // isolated proc's host that is the end of every ring-3 turn, so partial
+@@ -368,26 +379,26 @@
+ // proc's own kernel-side line stays buffered across the switch, so a line
+ // built around a yield still comes out whole.
+ let putFlushRing3 () =
+-    if putcLineBufs <> 0 && panicActive = 0 then
+-        let s = putcSlot 1
+-        if s <> putcSlot 0 then putcFlushSlot s 0
++    if putcLineBufs <> kptrNull && panicActive = 0 then
++        let slot = putcSlot 1
++        if slot <> putcSlot 0 then putcFlushSlot slot 0
+ 
+ // spawn: a reused PID starts with empty slots.
+ let putcLineReset (pid: int) =
+-    if putcLineBufs <> 0 && pid > 0 && pid < putcLinePids then
+-        ptrWrite64 (putcLineBufs + pid * 256) 0
+-        ptrWrite64 (putcLineBufs + (pid + putcLinePids) * 256) 0
+-
+-let rec putcZero (p: int) (e: int) =
+-    if p < e then
+-        ptrWrite64 p 0
+-        putcZero (p + 8) e
++    if putcLineBufs <> kptrNull && pid > 0 && pid < putcLinePids then
++        kWr64 (putcSlotPtr pid) 0 0L
++        kWr64 (putcSlotPtr (pid + putcLinePids)) 0 0L
++
++let rec putcZero (p: KPtr) (off: int) (len: int) =
++    if off < len then
++        kWr64 p off 0L
++        putcZero p (off + 8) len
+ 
+ // kernel.fs, once the page allocator and the per-CPU table are up:
+-// putcLineInit perCpuTable (pageAllocContiguous putcLinePages)
+-let putcLineInit (perCpu: int) (bufs: int) =
+-    if bufs <> 0 then
+-        putcZero bufs (bufs + putcLinePages * 4096)
++// putcLineInit (kptrOf (int64 perCpuTable)) (pageAllocContiguousK putcLinePages)
++let putcLineInit (perCpu: KPtr) (bufs: KPtr) =
++    if bufs <> kptrNull then
++        putcZero bufs 0 (putcLinePages * 4096)
+         putcPerCpu <- perCpu
+         putcLineBufs <- bufs
+ 
+@@ -399,11 +410,11 @@
+ 
+ // Ring-3 putc/drain syscalls: serial and logRing only (no screen hook).
+ let putcSerial (c: int) =
+-    if putcLineBufs = 0 || panicActive = 1 then putcSerialDirect c
++    if putcLineBufs = kptrNull || panicActive = 1 then putcSerialDirect c
+     else putcBuffered c 1
+ 
+ let putc (c: int) =
+-    if putcLineBufs = 0 || panicActive = 1 then putcDirect c
++    if putcLineBufs = kptrNull || panicActive = 1 then putcDirect c
+     else putcBuffered c 0
+ 
+ let puts (arr: int[]) =
+--- a/os/kernel.fs
++++ b/os/kernel.fs
+@@ -214,7 +214,7 @@
+ 
+ // --- Init per-CPU state and locks ---
+ perCpuInit ()
+-putcLineInit perCpuTable (pageAllocContiguous putcLinePages)   // line-atomic console (track Z)
++putcLineInit (kptrOf (int64 perCpuTable)) (pageAllocContiguousK putcLinePages)   // line-atomic console (track Z)
+ setMyPid 0  // BSP is PID 0
+ putS "[SMP] Per-CPU init\n"
+ 
+--- a/os/linetest.fs
++++ b/os/linetest.fs
+@@ -14,12 +14,12 @@
+ let lineTestLines = 40
+ let mutable lineTestDone = 0
+ 
+-let rec lineTestSpin (until: int) =
+-    if cpuRdtsc () < until then
++let rec lineTestSpin (until: int64) =
++    if int64 (cpuRdtsc ()) < until then
+         cpuPause ()
+         lineTestSpin until
+ 
+-let lineTestGap1 () = lineTestSpin (cpuRdtsc () + tscPerUs * 2000)
++let lineTestGap1 () = lineTestSpin (int64 (cpuRdtsc ()) + int64 tscPerUs * 2000L)   // TSC: int64
+ 
+ let lineTestGap (id: int) =
+     if (id &&& 1) = 1 then yield_ () else lineTestGap1 ()

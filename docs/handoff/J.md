@@ -1,129 +1,113 @@
-# Track J: OS display / GPU driver (Intel takeover) / compositor
+# Track J: display / GPU proc / compositor (and their int32 rbt port)
 
 ## What J owns
-- os/: gpu_drv.fs, gpu_intel.fs, gfx.fs, font.fs (+ gen_font.py), intel_vbt.fs, gpu_virtio.fs, gpu_amd.fs;
-  set B adds gpu_disp.fs, gpu_comp.fs, gpu_main.fs, comp_proto.fs, os/run-desktop.sh.
-- scripts/: run_fake_gpu_vfio_user.sh, test_compositor.sh; set B adds test_os_desktop.sh,
-  qmp_drive.py, screen_text.py.
-- fakegpu/harness/: accept_os.sh, scanout_png.py, seeds/goldens in fakegpu/harness/reference/
-  (os_compositor_*, os_desktop_*). The rest of fakegpu/ belongs to B/G*.
-- Subsystems: Intel display takeover (GOP / firmware-lit pipes, double-buffered dirty-rect present,
-  MSI flip-done ISR, Type-C, tiled modes); virtio-gpu 2D; GOP/BGA fallback; the GPU proc
-  (compositor, console as a surface, client protocol); the milestone "usable desktop under stock QEMU".
-- Not J's: intel_* modeset/hpd and gpu_out.fs (J2), GT/BO (J3), kernels (G4), kernel.fs/ap.fs/base.fs/proc.fs (L;
-  J edits only the GPU lines, with L's approval), ipc.fs bufs (M), input.fs (T).
+- os/: font.fs (+ gen_font.py), gfx.fs, gpu_drv.fs, gpu_virtio.fs, gpu_disp.fs, gpu_amd.fs, gpu_comp.fs,
+  gpu_main.fs, comp_proto.fs (+ gen_comp_proto.py), ps2_mouse.fs (C1), os/run-desktop.sh.
+- scripts/: test_compositor.sh, test_os_desktop.sh, test_os_windows.sh (C1), qmp_drive.py, screen_text.py,
+  run_fake_gpu_vfio_user.sh, run_fake_gpu_ivshmem.sh, test_ivshmem_roles.sh (new, set 3).
+- fakegpu/harness/: accept_os.sh, scanout_png.py, goldens os_compositor_*, os_desktop_*, os_windows_*.
+  The rest of fakegpu/ belongs to other tracks.
+- Split agreed 12-16 with J2: J2 owns intel_*, gpu_out.fs, gpu_intel.fs (incl. the DG2 bind). gpu_bo/gt_* are J3.
+  kernel.fs/ap.fs/base.fs/proc.fs are L/RB7: J edits only GPU lines there, and only with the owner's OK.
 
-## Landed
-- Earlier waves: TC takeover, compositor set 1, set 2 (see older wave reports).
-- J/1214-213611-2444705 (wave 1214-221238-reland).
-- J/1214-231639-3808800 = set A (wave 1214-233440): MSI-stub extra hook for J3, GGTT top-256 MiB
-  reserve, GPU-proc wake flag + 20 ms output-service tick.
+## Landed today
+Nothing of J's landed on 12-16. (Earlier: J/1214-213611-2444705, J/1214-231639-3808800 = set A.)
 
-## Pending sets
-None in the queue. Set B is NOT submitted; it is in handoff/J/overlay/ (see overlay/NOTES.txt).
+## Pending sets (R exports them)
+- J/1215-212436-2682354  J-proto: os/comp_proto.fs protocol v1. 1 claim.
+- JB/1216-060025-2822743  set B, the GPU proc owns the display. --after L,J2,J2b,J2c,J2d,J. 7 claims.
+  Resubmitted 06:00 with the short QMP socket fix. It owns known baseline failure keep:J:0: the old test
+  hard-codes `[BUF] live=2`, which is now 12 because of other procs' bufs; JB's relaxed check fixes it.
+  Renew with `w known renew keep:J:0` if JB takes more than 48 h.
+- Ji/1216-060748-3104391  int32 port set 1 (gpu_virtio, gpu_amd). --after RC,JB. STALE: it will not
+  compile after RC.22 (the int<bytes> flag day). Replace it with overlay set 1 (below).
 
-## Unsubmitted work (handoff/J/overlay/)
-Set B: the GPU proc owns the display. It runs detect + bind itself, holds no closures in globals,
-and dispatches through direct calls (gpu_disp.fs). putc only appends to logRing, and the GPU proc
-tails it into the console surface. Per-pid client rings. GPU_SET_BRIGHTNESS. J3's gtBoot moves
-into the GPU proc. Also comp_proto.fs (protocol v1), the stock-QEMU desktop script, and its gate test.
-- Submit with: `w checkout` a fresh overlay, copy the files, then `--after L,J2,J2b`. As of 03:30
-  that meant L/1215-032756-2171213, J2/1215-015747-1303026 and J2b/1215-020643-1418019; use the
-  current ids.
-  Desc must include "REMOVES J3:gtBoot line in kernel.fs (moved into the GPU proc)". Tests: test_compositor.sh,
-  test_os_desktop.sh. Hand R the check_all entry "os-virtio-desktop" (DEVICES virtio and bochs).
-- Merge with J2 set 2 when it lands: in intel_hpd.fs mdBind, delete the assignments
-  `gpuDoOutService/Enable/Disable/Retrain <- ...`, `gpuOutQuiesce <- ...` and
-  `gpuOutModeCountHook/AtHook <- ...`, plus the closure decls in gpu_out.fs. Call directly instead:
-  `mdHpdService ()` in gpuOutServiceMaybe (gpu_comp.fs), `mdShutdown ()` for quiesce,
-  `mdOutModeCount o` / `mdOutModeAt o m f`, and `intelOutEnable/Disable/Retrain`. J2 agreed to all of this.
-- J2b only swaps one line in mdBind (`mdInfoInit gpuPciDid`). It should 3-way-merge cleanly.
+## Unsubmitted work: handoff/J/overlay/ (see overlay/NOTES.txt for state, chain and how to submit each)
+1. Ji --replace = int32 port sets 1+2 + gfx rt_str switch, retyped for RC.22. Builds. Selftest killed at
+   wind-down (compositor claim MATCHed; desktop claim stalled). --after RC.22,JB.
+2. Ji.3 (gpu_comp/gpu_main int32 port). Builds with 1. --next after 1.
+3. Jv ivshmem probe fix (coordinator ruling). Builds against the RC.29 draft. New claim test_ivshmem_roles.sh,
+   not yet run. --after RC.29,Ji.
+4. C1 (protocol v1, windows, PS/2 mouse, E's capture API). Tested PASS on an old chain. --after JB,L,LU,M3,P,T.
+   Blocked on L's new LU id.
+5. C1's int32 port of gpu_comp/gpu_main (not yet retyped for RC.22).
+6. gpuFb flip (pre-RC.22, waits on J2's J2f.5 replacement).
+7. comp_proto RawOverlay attributes (after C1 and RC.4).
 
-## Open bugs / findings (with evidence)
-1. GPU-proc starvation without L's scheduler set. The ring-3 quantum is 20 ms, so every GPU-proc
-   yield (T's ~1 ms rule) costs 20 ms. The first console drain then takes more than 300 s under
-   fakegpu icount. Evidence: fakegpu/runs/J-b-comp4 (debug: stuck in conDrainQueued, n=576 preempts).
-   With L's diff: J-b-comp6/7 PASS, worst latency 13 ms. Hence B must go --after L.
-2. "WOPCM / GT wedged" in the Linux reverse check (J-b-tc1c, comp3, comp4, comp6). Every failing
-   run loaded the STALE published libfakegpu_model.so (fakegpu/Native/.../publish, Dec 14 20:49):
-   - tc1c through the published pin p9937c78;
-   - comp3/4/6 because the overlay script ran with ROOT=$PWD (shared legacy path). See
-     linux/backend.log "instance ... model <path>".
-   On the source .so (1fd2861f), J-base-lap and J-b-comp7 PASS. Fixes: run overlay scripts as
-   `b run bash -c 'ROOT=$PWD bash <overlay script>'` (the shadow root) with B_SO=source. G3 was
-   replaying comp4. A clean check of "OS without GT init + source .so" is still open; a state
-   without GT init is in fakegpu/runs/J-b-tc1c/fsc_state.json.
-3. USB HID input was dead: nothing called usbKbdPoll/usbMousePoll/inputPtrPush. L's set LU fixes it.
-   PS/2 works (QMP keys, typing echoes).
-4. Storage lines (bdev/nvme/ahci/storage + storageInit) were deleted from shared by J3b's stale
-   overlay. V3 restores them. Do not re-add them in B; the overlay files.txt/kernel.fs follow shared bb5b678.
+## Open bugs / findings
+1. Selftest queue times past 1 h. Claims were killed at the 1 h claim limit while still queued
+   (seen by J2, reported to R); R moved claims to `b run --timeout 3600`, which counts only running time.
+   Never wrap VM runs in an outer wall-clock `timeout` (coordinator rule). Never kill only a `timeout`
+   wrapper of a harness-run shell: the harness takes down the whole process group (I lost a selftest that way).
+2. QMP UNIX socket path limit (107 bytes) under pin/selftest roots: fixed in JB/C1 scripts by moving to
+   $HOME/.cache/fsc-qmp when the path is too long. R's central fix: B_SOCK_DIR / `sock_dir DIR` in
+   scripts/hostfiles.sh (set R5/1216-101850-1629375). TODO: switch test_os_desktop.sh and test_os_windows.sh
+   to `"$(sock_dir "$W")"/qmp.sock` in a set --after R5, and drop the fallback.
+3. Struct int fields load zero-extended under fsc: the C1 client saw 4294967294 for -2, and CAPTEST failed.
+   Fixed in C1 with gpuS32 (inputS32) on m.X/m.Y, p.Rc and cr.Cid. Watch for the same in any new
+   [<Struct>] int field that can be negative.
+4. The ivshmem fake-GPU probe used to map every 1AF4:1110 BAR2 uncached and leave it mapped (E's encoder BAR
+   among them). Fixed by set 3. E's encoder region carries magic "FSCQENC1" (u32 0x51435346 at offset 0);
+   the fake GPU's is "FSGP" (0x46534750). QEMU 10.2.1 has no x-pci-sub-vendor-id on ivshmem-plain.
+5. Older findings (from the 12-15 handoff, still true): GPU-proc starvation without L's scheduler set is
+   why B goes --after L; "WOPCM/GT wedged" in Linux reverse checks came from the stale published
+   libfakegpu_model.so (use B_SO=source).
 
 ## Next steps, in order
-1. Rebase the overlay onto the current baseline: 3-way merge kernel.fs/ap.fs/files.txt. Rebuild:
-   `tools/build/b path efi --files <files.txt with os/ -> overlay>`.
-2. Test on top of L's pending diff (apply L's os/*.fs hunks locally):
-   - test_compositor.sh, accept_os laptop, laptop+TC1, 4K xtiled, dual ytiled;
-   - test_os_desktop.sh with UPDATE_GOLDEN=1 once, then compare.
-   Use B_SO=source and the shadow ROOT.
-3. Submit set B (see above). Send the B id to J2, J3 and L, and the check_all entry to R. J3 then
-   switches gtStart to intelIsrExtraAddr/Len (drops the closure).
-4. Line-atomic logging (coordinator + L approved, --after L). In base.fs, give each pid a
-   256-byte line slot (pid 0 / AP idle: one slot per CPU). putc appends; on '\n' or 248 bytes it
-   writes the whole line under one global lock to COM1 + logRing. putcFlushMine () runs in
-   yield_/syncBlock/processExit (proc.fs, as L has them). Panic paths and putcSerial stay raw.
-   Delete putcHook*. Ring-3 putc goes through the host proc's slot. L's umOff_MidLine can then go.
-5. C1 (CPU compositor + new API), per the coordinator's 4 rules:
-   - scanout fbs become GPU-proc BOs by handle (no physical addresses);
-   - hostile-input validation;
-   - premultiplied BGRA everywhere, and swBlend with G4's exact div255 math (specs/G4_KERNEL_ABI.txt);
-   - fence wait with a per-frame timeout.
-   Then:
-   - implement protocol v1 (specs/COMP_CLIENT_API.txt = os/comp_proto.fs; typed msgs checked
-     with compMsgOk);
-   - window management: stacking, click-to-focus+raise, title-bar drag, bottom-right resize grip
-     (CONFIGURE rate-limited to 1/frame), close box + Super+F4, decorations;
-   - input routing: the GPU proc subscribes to T's input.fs rings in gpuStart (before producers
-     start) and routes to the focused surface's owner as COMP_EV_*. KEY codes from T are HID usages,
-     so translate them to evdev; pointer is surface-relative 24.8; no key-ups on focus out
-     (the client synthesizes them);
-   - cursor (HIDE_POINTER flag);
-   - 2-window translucent demo + frame-time stat;
-   - E's capture (specs/CAPTURE_PROTO.txt; rows already in comp_proto): CompGrant only on the
-     kernel req ring, a copy of the composed draw buffer after present, VFR.
-   Claims: a 2-window translucent demo on ADL-S/ADL-P (golden + Linux reverse check), the same on
-   virtio-gpu, and a frame-time stat.
-6. C2 (GT path): --after J3c (J3/1215-022604-1568734, gt_client.fs gtcOpenT/gtcAlloc/gtcGgtt/gtb*)
-   and G4/1215-033110-2223184 (kernels 1-7). Decorations via G4's ids 10/11/12 (rrect_mask,
-   blur_h/v_r8, squared-tent weights, refs in os/gk_ref.fs). Scanout BOs over 2 MiB are chunked,
-   so fill them by GT only. At most 4 queued batches per client.
-7. Linux-desktop-in-a-window (user goal, with H): H's VM display proc is a comp_proto v1 client.
-   CONFIGURE maps to a virtio-gpu re-mode, CLOSE to the ACPI power button. H composites the guest
-   cursor itself and sets HIDE_POINTER. H pools 3 BOs per surface (write only at bufRefs=1). Frames
-   over 2 MiB need M to raise bufOrders to 13 (H asked M); the fallback is a chunked present
-   (Fmt bit 8, J3's boOChunks layout).
-8. Later: DG2 bind (agreed with J3):
-   - gpuDetect accepts 8086:56A0-56A6 and sets intelIsDgfx=1;
-   - no GMADR/stolen path on dGfx, since BAR2 belongs to J3 (LMEM);
-   - the fb is a J3 LMEM BO (GT_BO_ALLOC LMEM|SCANOUT + GT_BO_GGTT);
-   - add intelGgttMapF gfx phys pages flags (LM = bit 1);
-   - the GOP fb in LMEM is adopted via J3's GT blit (G6 adds a DG2 GOP seed).
-   Also: P's QUIESCE ring (acpiQuiesceRegister on a separate ring, mdShutdown, acpiQuiesceAck); and
-   switch gpuFenceSignaled to gpuFenceDone (gpu_bo.fs now precedes gpu_drv.fs).
-9. Milestone "usable desktop under stock QEMU": items 1-3 and 6 are done in B. Still open:
-   4 (mouse + visible cursor) and 5 (typing into a compositor window), both C1 after L's USB HID (LU)
-   and T's input rings.
+1. Rerun the selftest of overlay set 1 (Ji --replace, --after RC.22,JB, claims test_os_desktop + test_compositor).
+   If test_os_desktop stalls again, look at its claim log under .cache/wave/waves/selftest-Ji-*/selftest/.
+   Submit with --replace from a FRESH copy of the overlay dir (a dir that a selftest used records a base).
+   Send the id to J2 (J2's J2f.5 replacement chains --after ...,Ji).
+2. Selftest set 2 (Ji.3) under another track name with --after Ji, then `w submit Ji <dir> --next`.
+3. When RC.29 is queued: selftest set 3 with claim test_ivshmem_roles.sh --after RC.29,Ji; submit; tell E.
+4. Stride units follow-up (main ruling: the `(expr * 1<bytes>)` call-site casts are flag-day only).
+   Agreed with J2 (option A): J types `gpuFbStride : int<bytes>` at the source, including gpu_intel.fs:1973
+   `gpuFbStride <- intelDrawStride () * 1<bytes>`, makes span/blit offset and stride params int<bytes>,
+   and removes the casts. J2's units set after it types intelDrawStride and the intel strides.
+5. gpuBootMap* drop: after J2's J2f.5 replacement (it carries J2's switch of intelUefiMemType to
+   RB7.9's bootMemDescCount/Type/Phys/Pages), delete gpuBootMapBase/Count/DescSize (gpu_drv.fs) and
+   their setter (gpu_main.fs). J2 sends the id.
+6. C1: when L delivers the new LU id, rebase 4-C1 (3-way, see NOTES), apply 5's port + RC.22 retype, selftest,
+   submit --after JB,L,LU,M3,P,T. Claims test_os_windows.sh + test_compositor.sh. Tell E the id.
+7. Flip set (6): rebase onto 1+2, retype, --after J2f.5 replacement. The ap.fs:833 hunk was agreed with RB7.
+8. RawOverlay comp_proto (7): --after C1, RC.4.
+9. QMP sockets to sock_dir (bug 2).
+10. Later: line-atomic logging belongs to Z now; DG2 bind belongs to J2 (launcher diff handed over).
+
+## Rulings to keep
+- Port DONE = hw lint 0 + no certain/likely --int32-report rows + register blocks/DMA/time via the layer +
+  no runtime knowledge outside rt.fs/stubs.fs + units on every dimensioned number.
+  An int->int64 widening alone is rejected. Don't invent local helpers (LAYER_NOTICE); ask RC instead.
+- Layer value types (KPtr, PAddr, MmioBase, Bar, Bdf, DmaBuf, BufH) are opaque: use only their functions,
+  and never +/- on unit values (kAdd/kAddL/kDiff).
+- String text only through rt_str (strByteLen/strByteAt/strCopyBytes), never objAddr+16 or the header.
+- Boot memory map only through rt_boot (bootMemDescCount/Type/Phys/Pages/Attr), never ctxRead64 ctxMemoryMap*.
+  Interim `int (ctxRead64 ..) // RC-RT` in gpu_main.fs until step 5.
+- ivshmem roles are identified by the magic at offset 0 of BAR2, never by size. Map through
+  barWithMappingMem (released on mismatch). No PTE bits by hand.
+- ARCHITECTURE: processes interact only by messages on rings plus refcounted buf handles. No calls into
+  another process's closures. No proc-heap pointers in module mutables.
+- Heap: GC heaps hold data structures only. Bulk data goes in out-of-heap refcounted bufs; avoid per-call
+  array literals (hoist them to module level).
+- Build only via tools/build/b (b path efi / b slot / b run); no bare dotnet. VM runs via `b run --timeout N`,
+  never an outer wall-clock timeout. QEMU headless only, never DISPLAY=:1. Never /tmp.
+- Wave: --replace to swap a pending set; --next for a follow-up; selftest a follow-up under another track name;
+  submit needs a PASSing selftest of the same set; deleting other tracks' lines needs "REMOVES <track>:..."
+  in --desc.
 
 ## External inputs
-- No firmware or downloads of J's own. Tests use stock /usr/bin/qemu-system-x86_64 + OVMF_CODE_4M.fd
-  (desktop gate), and the fakegpu model .so / QEMU pinned by tools/build/b. Use B_SO=source until
-  the published .so is refreshed.
-- Linux reverse check: the harness default i915 args load GuC (adlp_guc_70.bin 70.49.4,
-  tgl_huc.bin 7.9.3, adlp_dmc.bin v2.20) from the host's linux-firmware, via the harness.
-- No remote-host usage by J.
+- None of J's own: no firmware or downloads. Tests use stock qemu-system-x86_64 (10.2.1 here) + OVMF_CODE_4M.fd
+  via scripts/hostfiles.sh, and the fakegpu model .so pinned by tools/build/b (B_SO=source).
+- Linux reverse check (fakegpu harness): GuC/HuC/DMC from the host linux-firmware via the harness.
+- rbt meter: tools/rbtcov/runall.sh pin . OUT --prelude os/rbt_prelude.fs --define ADDR64 (from RB6). Run it in
+  a scratch tree with B_RBT_DIR=<path to ../rbt-compiler> (it git-archives the pinned commit from there)
+  inside `b slot`.
+- No rbt-compiler commits by J (nothing to record).
 
 ## Handoff files (handoff/J/)
-- overlay/: set B + comp_proto.fs, repo-relative paths, with NOTES.txt.
-- specs/: COMP_CLIENT_API.txt (protocol v1, = comp_proto.fs), CAPTURE_PROTO.txt (E),
-  GT_COMP_API.txt (J3 v2), G4_KERNEL_ABI.txt.
-- tools/: gen_comp_proto.py (writes os/comp_proto.fs: `python3 -I gen_comp_proto.py os/comp_proto.fs`),
-  jsync.sh/jrun.sh/jcomp.sh (J's local overlay/test helpers; paths are this host's).
+- overlay/: the 7 unsubmitted sets (repo-relative), NOTES.txt, DESC.txt for sets 1 and 3.
+- specs/: COMP_CLIENT_API.txt (protocol v1 = comp_proto.fs), CAPTURE_PROTO.txt (E), GT_COMP_API.txt (J3),
+  G4_KERNEL_ABI.txt.
+- tools/: gen_comp_proto.py; compose_chain.py (baseline + pending chain -> tree; `DEST AFTER,.. PREFIX..`,
+  sets exec bits); mk_c1_overlay.sh (C1 3-way rebase); qemu-kvm.sh (QEMU wrapper adding -enable-kvm -cpu host,
+  for B_KVM=1 local runs); jsync/jrun/jcomp (older helpers). Paths in them are this host's.

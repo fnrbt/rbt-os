@@ -1,0 +1,9 @@
+probe PASS H264-EncSliceLP-profiles=3 VAProfileH264Main:rc=0x1496 VAProfileH264High:rc=0x1496 VAProfileH264ConstrainedBaseline:rc=0x1496
+cqp-i26 FAIL bytes=15969 frames=3 decoded=3 slices=3 qp=[26] types=III psnr_floor=33.1 psnr_y_min=26.69 psnr_y_avg=42.19 entropy=cabac profile_idc=100 :: PSNR-Y min 26.69 dB < floor 33.1 (QP 26)
+cqp-ip26 PASS bytes=25092 frames=10 decoded=10 slices=10 qp=[26] types=IPPPPPPPPP psnr_floor=33.1 psnr_y_min=44.24 psnr_y_avg=45.06 entropy=cabac profile_idc=100
+cqp-ip18 FAIL bytes=25535 frames=6 decoded=6 slices=6 qp=[18] types=IPPPPP psnr_floor=38.3 psnr_y_min=27.33 psnr_y_avg=48.76 entropy=cabac profile_idc=100 :: PSNR-Y min 27.33 dB < floor 38.3 (QP 18)
+cqp-ip40 PASS bytes=5117 frames=6 decoded=6 slices=6 qp=[40] types=IPPPPP psnr_floor=24.0 psnr_y_min=27.07 psnr_y_avg=32.3 entropy=cabac profile_idc=100
+cqp-cavlc PASS bytes=15200 frames=6 decoded=6 slices=6 qp=[28] types=IPPPPP psnr_floor=31.8 psnr_y_min=42.85 psnr_y_avg=43.74 entropy=cavlc profile_idc=100
+cqp-cbp PASS bytes=15172 frames=6 decoded=6 slices=6 qp=[28] types=IPPPPP psnr_floor=31.8 psnr_y_min=42.85 psnr_y_avg=43.74 entropy=cavlc profile_idc=66
+cqp-high FAIL bytes=13784 frames=6 decoded=6 slices=6 qp=[28] types=IPPPPP psnr_floor=31.8 psnr_y_min=27.38 psnr_y_avg=41.41 entropy=cabac profile_idc=100 :: PSNR-Y min 27.38 dB < floor 31.8 (QP 28)
+cqp-gop4 PASS bytes=23721 frames=9 decoded=9 slices=9 qp=[30] types=IPPPIPPPI psnr_floor=30.5 psnr_y_min=41.34 psnr_y_avg=42.25 entropy=cabac profile_idc=100

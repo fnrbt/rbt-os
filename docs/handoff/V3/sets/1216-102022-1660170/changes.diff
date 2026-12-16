@@ -1,0 +1,59 @@
+--- a/os/ahci.fs
++++ b/os/ahci.fs
+@@ -474,6 +474,10 @@
+     nl ()
+     while 1 = 1 do
+         ahciDrain h
++        // Single-message MSI: a port completing while another port's PxIS/IS
++        // bit is still set may not raise a new message. Acks happen inside the
++        // pass, so a second pass re-reads PxCI/PxIS on every port after them.
++        let _ = ahciPass h
+         let busy = ahciPass h
+         if busy > 0 then
+             let r = bdevSyncFor (Choose(Wrap(Recv ring, fun x -> x), Wrap(WaitFlag flag, fun _ -> 0))) (pollUs * bdevTscPerUs ())
+--- a/os/files.txt
++++ b/os/files.txt
+@@ -53,10 +53,16 @@
+ os/i2c_hid.fs
+ os/ec.fs
+ os/xhci.fs
++# block layer + NVMe/AHCI drivers (track V)
++os/bdev.fs
++os/nvme.fs
++os/ahci.fs
+ os/blk.fs
+ os/fat32.fs
+ os/jfs.fs
+ os/vfs.fs
++# storage manager: GPT/FAT32 on NVMe/AHCI, self-test (track V)
++os/storage.fs
+ os/vmx.fs
+ os/ap.fs
+ os/user_blobs.fs
+--- a/os/kernel.fs
++++ b/os/kernel.fs
+@@ -760,6 +760,8 @@
+ // --- Spawn the ring-3 isolated proc (run by a native host proc) ---
+ let umHostPid = usermodeStartIsolated ()
+ 
++// --- NVMe / AHCI storage (track V): drivers + manager proc, only if disks found ---
++let _ = storageInit ()
+ // --- Boot APs ---
+ bootAPs ()
+ 
+--- a/os/nvme.fs
++++ b/os/nvme.fs
+@@ -582,7 +582,12 @@
+     nl ()
+     while 1 = 1 do
+         nvmeDrain c
+-        let _ = nvmeReap c
++        // Edge-triggered MSI-X: an entry posted while we reap (before the CQ
++        // head doorbell write) may not raise a new message, so re-check the
++        // phase bit after every doorbell write until the CQ is empty.
++        let mutable more = nvmeReap c
++        while more > 0 do
++            more <- nvmeReap c
+         if ncGet c NC_INFL > 0 then
+             nvmeCheckTimeouts c
+             let full = if ncGet c NC_INFL >= ncGet c NC_QD - 1 then 1 else 0

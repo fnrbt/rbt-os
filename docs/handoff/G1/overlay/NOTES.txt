@@ -1,30 +1,35 @@
-G1 unsubmitted overlay ("ov6"). Full-file overlay, repo-relative paths.
-Baseline: bb5b678924e39d87 (wave 1215-014613). It is a SUPERSET of the pending
-set G1/1215-025800-1853539 (MST, submitted from base c8747ce/d4a6c70): land
-G1 first, then this; the shared MST/Hpd/Control/Edid/Tests hunks are identical.
+G1 unsubmitted overlay (repo-relative paths), state 2026-12-16 11:45.
 
-Contents beyond the pending G1 set:
- 1. MST dock state in dump/seed (DeviceState.fs aux_ext.mst; Mst.writeState/seedState,
-    recursive over hubs).  Core tests testMstSeed: PASS (894/894 run at 03:18,
-    before items 3-4 were added).
- 2. Nested MST branches (hub daisy-chained behind a dock port):
-    spec mst:A+[B+C]+- (Edid.mstPorts/mstHub); LCT>1 routing by RAD, replies
-    echo LCT/RAD, path ALLOCATE_PAYLOAD on every hop, per-hop PBN headroom,
-    hub GUIDs, CSN broadcast with the hub GUID, ctl mst-plug/mst-unplug with dotted
-    paths (2.1) and hubs ([A+B]), judge follows VCPI through hubs.
-    Core testMstNested PASS (same 894/894 run).
-    VM (Linux, strict): ADL-S kms:mst,sink=mst:2560x1440+[1920x1080+1920x1080],mstport=2,swap=back
-      PASS 7/7 modesets (hub pulled: 2 connectors gone, replug: back);
-    ADL-P tc1 same sink, mstport=2.2: PASS 6/6.
-    kms hook: new keys mstport= and swap=back.
- 3. eDP DSC (--edp-knobs dsc=1: eDP rev 1.4, DSC caps, no FEC; judge on
-    TRANSCODER_EDP's pipe) + testDscEdp.  NOT BUILT/TESTED (build was killed by
-    the wind-down).  Known gap: eDP needs DSC max bits-per-pixel in DPCD
-    0x067/0x068 (drm_edp_dsc_sink_output_bpp) or i915 will not use DSC on eDP:
-    add e.g. 0x067=0xC0 (12 bpp) for eDP in Dsc.capByte.
- 4. DSC over MST (dsc=1 on an mst sink: DP 1.4 DSC+FEC monitors behind the dock
-    over REMOTE_DPCD_READ, dock DSC passthrough 0x060=3; Mst judge checks
-    DSC_ENABLE on the monitor, PPS SDP, FEC on the dock link, FEC_READY, and
-    uses PPS_1 compressed bpp for slot need) + testMstDsc.  NOT BUILT/TESTED.
- 5. sink_roundtrip.sh cases mst / mstn: dump PASS, seed FAIL (see G1.md open bugs:
-    test design, not yet resolved; don't gate on them).
+WHAT: superset of pending G1 + G1.2, plus the not-yet-submitted G1.3 work:
+  - nested MST hubs (Mst.fs Port/Branch tree, LCT/RAD routing, per-hop
+    ALLOCATE_PAYLOAD/headroom, hub CSN, judge through hubs; Edid.fs mstPorts/mstHub;
+    Control.fs mst-unplug/mst-plug with dotted paths)
+  - MST dump/seed (DeviceState.fs aux_ext.mst, Mst.writeState/seedState);
+    sink_roundtrip.sh cases mst / mstn (dump with I915_ARGS=enable_dp_mst=0)
+  - DSC over MST (Mst.fs portDpcd DSC caps behind a dsc=1 dock, judge checks)
+  - kms hook keys mstport= (dotted) and swap=back
+  - also contains (already pending as G1 / G1.2, identical code): MST model, Type-C
+    IRQ_HPD fix, eDP DSC (Dsc.fs/Aux.fs), DP -audio sinks + audio laptop seed.
+
+BASE: bb5b678924e39d87 (BASE.txt). The pending G1 was later rebased to 2493676
+(G1/1216-101632-1488284) and G1.2 (G1.2/1216-053051-1571404) is chained after it.
+To submit the rest as G1.3: after G1 and G1.2 land (or with `w submit G1 ... --next`),
+`w rebase` a copy of this overlay to the then-current baseline, or better build a
+--patch against baseline+G1+G1.2 (3-way rebases of full copies conflicted on
+Edid.fs/Tests.fs because adjacent hunks overlap; the --patch route worked for G1.2).
+
+BUILD/TEST STATUS:
+  - Builds; Core tests 945/945 (on bb5b678 + this overlay).
+  - Superset selftest (11 claims, list in ../g1n.tests, desc ../g1n.desc): 10/11 PASS.
+    FAIL (intermittent): claim 3, nested ADL-S
+      kms:mst,sink=mst:2560x1440+[1920x1080+1920x1080],mstport=2,swap=back
+    i915 tears the MST topology down right after the hub replug (see ../../G1.md, open bug 1).
+    Rate about 1 in 6 without guest debug; 0 in 31 runs with drm.debug (0x104 or 0x4).
+  - All other claims PASS: nested ADL-P tc1 mstport=2.2, roundtrip mst mstn,
+    DSC over MST (2x 4K on HBR2 dock, i915 compresses both), kms_dsc DP + eDP
+    (non-joiner list), audio seed boot, MST audio.
+
+DIAG (../diag/*.diff): model-only instrumentation used for the flake (not for landing):
+  Hpd: live-low duration + IRQ_HPD-during-dip; Aux: logs reads of 0x111/0x200/0x2002/0x000
+  and AUX timeouts; Mmio: SDEISR reads that saw TC3 low (run length + duration);
+  Mst: timestamps on MSTM_CTRL writes. Loop script ../nhloop.sh + ../m.sh (private tree).

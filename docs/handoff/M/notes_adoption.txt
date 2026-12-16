@@ -14,3 +14,19 @@ L (kernel.fs, proc.fs, ap.fs, base.fs, xhci.fs):
 - kernel.fs: (gcHeapInit/bufInit run lazily in the first spawn); mprocHook () after the shell prompt (bench only).
 - latency-critical procs: conPid = spawnWith 16384 0 50 (fun () -> conProc ()) (50 us budget, idle GC).
 - xhci.fs conExec: "heap" -> procHeapDump (); bufStatsPrint ().
+All tracks: what M7a (ipc.fs on layer v1 + fsc rt cleaners) changes for callers
+- Rings are handles ((gen<<16)|idx, never an address). Don't read ring memory; use ringCapacity / ringUsed /
+  ringTryWrite / ringTryWrite4 / ringTryRead and, for waiter words, ringWaiter / ringSetWaiterWord. A stale or forged
+  handle logs [RINGCAP]: reads return -1, writes return 0.
+- Removed int forms: msgAt, bufAt, bufChunkAddr, bufPageAddr, bufPteAddr and memCopy. Use msgAtK, bufAtPtr,
+  bufChunkPtr, bufPagePtr, bufPtePtr and kCopy (int<bytes>).
+- msgPayload and bufAddr still return int and carry an `int32-port` tag naming their callers. When you port a caller,
+  switch it to msgPayloadK / bufAddrPtr. The set that ports the last caller deletes the int form.
+- bufMapUser / bufUnmapUser now take (root: KPtr) (va: int64).
+- A proc's identity (spawn serial) and its capability counters live in IpcProc, the first 64 bytes of the rt proc
+  block. Read them with ipcSerialOfPid / ipcCapStrictOf / ipcCapImplicitOf / ipcCapDeniedOf. No code outside rt.fs
+  may read the ctx gst block for them.
+- Cleaners (rt.fsi): cleanerKind / cleanerKindWithAdopt must be made by module-level code (fsc runs a kind from any
+  proc, so kinds live in a boot-heap table and are refused after procRtHooksInit). Then call cleanerAdd owner kind
+  token, and gcPressureAdd (+bytes on take, -bytes on release) for anything big held outside the heap.
+  gcCleanersLiveAll () counts every cleaner in every heap, which is what leak checks need.

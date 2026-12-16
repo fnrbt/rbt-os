@@ -1,0 +1,44 @@
+--- a/fakewifi/Mt7922/Core/Radio.fs
++++ b/fakewifi/Mt7922/Core/Radio.fs
+@@ -128,6 +128,11 @@
+     let powerLimit = Dictionary<struct (Band * int), int>()     // half-dBm, OFDM
+     let mutable rxFilter = 0u
+     let edca = Array.init 4 (fun _ -> (15, 1023, 0, 2))           // cw_min cw_max txop aifs per ACI
++    // HE MU EDCA (802.11ax 26.2.7): ECWmin ECWmax AIFSN MU-EDCA-timer per ACI; replaces the EDCA set
++    // for the timer after the STA answers a Trigger frame (HE TB PPDU). Nothing in this model's
++    // environment sends Triggers, so the set is kept for that case only.
++    let muEdca = Array.init 4 (fun _ -> (0, 0, 0, 0))
++    let mutable muEdcaSets = 0
+     let mutable rxvSeq = 0
+     let mutable rxFrames = 0L
+     let mutable rxDropFilter = 0L
+@@ -395,6 +400,18 @@
+                     let o = aci * 10
+                     edca.[aci] <- (int (Le.u16 p o), int (Le.u16 p (o + 2)), int (Le.u16 p (o + 4)), int (Le.u16 p (o + 6)))
+                 if opts.Verbose then log 0 ("EDCA bss " + string p.[40] + " qos " + string p.[41] + ": " + String.Join(" ", edca |> Array.mapi (fun i (cmin, cmax, txop, aifs) -> $"ac{i} cw {cmin}-{cmax} aifs {aifs} txop {txop}")))
++            fw.Reply(c, [||]); true
++        | 0xb0 ->   // SET_MU_EDCA_PARMS {ver, pad, len le16, bss_idx, qos, wmm_idx, pad, {cw_min, cw_max, aifsn, acm, timer, pad[3]} * 4, pad[32]}
++            if p.Length < 40 then fw.ProtoErr "SET_MU_EDCA_PARMS too short"
++            else
++                for aci in 0 .. 3 do
++                    let o = 8 + aci * 8
++                    if p.[o] > 15uy || p.[o + 1] > 15uy then lint ($"MU EDCA ac{aci}: ECW {p.[o]}/{p.[o + 1]} out of range (4-bit exponents)")
++                    muEdca.[aci] <- (int p.[o], int p.[o + 1], int p.[o + 2], int p.[o + 4])
++                muEdcaSets <- muEdcaSets + 1
++                if opts.Verbose then
++                    let acs = String.Join(" ", muEdca |> Array.mapi (fun i (emin, emax, aifsn, tmr) -> $"ac{i} ecw {emin}-{emax} aifsn {aifsn} timer {tmr * 8} TU"))
++                    log 0 ($"MU EDCA bss {p.[4]} qos {p.[5]} wmm {p.[6]}: {acs} (applies after a Trigger frame; none in this environment)")
+             fw.Reply(c, [||]); true
+         | _ -> false
+ 
+@@ -462,8 +479,9 @@
+     member _.Reset() =
+         opChan <- None; rocChan <- None; scanChan <- None
+         domain.Clear(); powerLimit.Clear(); rxFilter <- 0u; rfcrDrop <- 0u; beaconCrc.Clear()
++        for i in 0 .. 3 do (edca.[i] <- (15, 1023, 0, 2); muEdca.[i] <- (0, 0, 0, 0))
+         this.Scanning <- false
+         retune ()
+ 
+     member _.Summary() =
+-        "radio tuned=" + (match tuned with Some c -> string c | None -> "off") + $" domain='{alpha2}'/{domain.Count}ch rx={rxFrames} rx_filtered={rxDropFilter} rx_off={rxDropOff} tx={txFrames}"
++        "radio tuned=" + (match tuned with Some c -> string c | None -> "off") + $" domain='{alpha2}'/{domain.Count}ch rx={rxFrames} rx_filtered={rxDropFilter} mu_edca_sets={muEdcaSets} rx_off={rxDropOff} tx={txFrames}"

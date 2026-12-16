@@ -42,6 +42,8 @@
     <Compile Include="RenderFormatTable.fs" />
     <Compile Include="RenderSurf.fs" />
     <Compile Include="RenderCcs.fs" />
+    <Compile Include="RenderAstc.fs" />
+    <Compile Include="RenderTexc.fs" />
     <Compile Include="RenderSampler.fs" />
     <Compile Include="Render.fs" />
     <Compile Include="Cs.fs" />

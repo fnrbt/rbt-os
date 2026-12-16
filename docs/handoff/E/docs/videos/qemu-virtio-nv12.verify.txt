@@ -1,0 +1,1 @@
+verify_rec: PASS frames=150 PSNR-Y avg=42.28 min=41.27 dB, PSNR-UV min=42.13 dB (source frames by seq)

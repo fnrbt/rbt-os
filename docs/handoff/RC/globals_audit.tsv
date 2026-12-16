@@ -1,0 +1,313 @@
+# RB6 globals audit (RC.md 9.3), fsc master os/files.txt, 2026-12-16. Generated: tools/rbtcov Program.fs --no-lower --audit (scratch copy; lands with tools/rbtcov).
+# Heap values = module-level non-scalar bindings. Roots (29): closure arg of spawn/spawnWith/procSpawnInto, objAddr of a function value (AP entry, um dispatch/timer/exception closures), gcPin0. Reach = top-level bindings referenced, closed over function bodies (over-approximate: no call-graph pruning by argument).
+# writers = functions that assign/store into it; escapes_to = functions it is passed to (objAddr = raw address taken). kernel_reaches = boot/init code outside root lambdas reaches it.
+# class: kernel-only (no root reaches it) | immutable (no write after init, or writers unreachable) | per-proc (written+read only under one root) | shared-table (raw address escapes, or written by kernel init and read by roots, or written/read across roots).
+# root: spawnWith@gfx.fs:519 in gfxCompDemoStart reaches 186 bindings
+# root: spawn@intel_hpd.fs:348 in mdBind reaches 710 bindings
+# root: spawnWith@gt_proc.fs:356 in gtStart reaches 604 bindings
+# root: spawnWith@gt_test.fs:451 in gtBoot reaches 312 bindings
+# root: spawn@igc_test.fs:711 in igcBoot reaches 289 bindings
+# root: spawnWith@igc_test.fs:710 in igcBoot reaches 492 bindings
+# root: spawnWith@i2c_hid.fs:881 in tpdStart reaches 165 bindings
+# root: spawnWith@i2c_hid.fs:878 in tpdStart reaches 466 bindings
+# root: spawnWith@ec.fs:480 in ecStart reaches 247 bindings
+# root: objAddr@ap.fs:387 in bootAPs reaches 91 bindings
+# root: objAddr@usermode.fs:416 in umInstallDispatch (arg not a lambda) reaches 1 bindings
+# root: objAddr@usermode.fs:411 in umInstallDispatch (arg not a lambda) reaches 1 bindings
+# root: objAddr@usermode.fs:1414 in umInstallExcHandlers reaches 164 bindings
+# root: objAddr@usermode.fs:1543 in umHostDispatchOnce (arg not a lambda) reaches 1 bindings
+# root: objAddr@usermode.fs:1542 in umHostDispatchOnce (arg not a lambda) reaches 1 bindings
+# root: spawn@usermode.fs:1568 in usermodeStartIsolated reaches 168 bindings
+# root: spawn@kernel.fs:436 in pid1 reaches 6 bindings
+# root: spawn@kernel.fs:485 in pid2 reaches 142 bindings
+# root: spawn@kernel.fs:782 in conPid reaches 187 bindings
+# root: spawn@kernel.fs:502 in init(kernel.fs) reaches 165 bindings
+# root: spawn@kernel.fs:501 in init(kernel.fs) reaches 185 bindings
+# root: spawn@kernel.fs:541 in init(kernel.fs) reaches 152 bindings
+# root: spawn@kernel.fs:532 in init(kernel.fs) reaches 162 bindings
+# root: spawn@kernel.fs:525 in init(kernel.fs) reaches 196 bindings
+# root: spawn@kernel.fs:515 in init(kernel.fs) reaches 196 bindings
+# root: spawn@kernel.fs:744 in init(kernel.fs) reaches 237 bindings
+# root: spawn@kernel.fs:752 in init(kernel.fs) reaches 229 bindings
+# root: spawn@kernel.fs:769 in init(kernel.fs) reaches 120 bindings
+# root: spawn@kernel.fs:799 in init(kernel.fs) reaches 132 bindings
+file	line	binding	kind	mutable	writers	escapes_to	roots_reaching	kernel_reaches	class	evidence
+os/base.fs	123	putcHook	closure	yes	gfxLogMirrorOn		spawnWith@gfx.fs:519 in gfxCompDemoStart,spawn@intel_hpd.fs:348 in mdBind,spawnWith@gt_proc.fs:356 in gtStart,spawnWith@gt_test.fs:451 in gtBoot,spawn@igc_test.fs:711 in igcBoot,spawnWith@igc_test.fs:710 in igcBoot,spawnWith@i2c_hid.fs:881 in tpdStart,spawnWith@i2c_hid.fs:878 in tpdStart,spawnWith@ec.fs:480 in ecStart,objAddr@ap.fs:387 in bootAPs,objAddr@usermode.fs:1414 in umInstallExcHandlers,spawn@usermode.fs:1568 in usermodeStartIsolated,...(+12)	yes	shared-table	written only by kernel init/boot code, read by 24 root(s): set-before-spawn table (candidate [<Immutable>] after init)
+os/base.fs	133	logRingStatic	array	yes		objAddr	spawnWith@gfx.fs:519 in gfxCompDemoStart,spawn@intel_hpd.fs:348 in mdBind,spawnWith@gt_proc.fs:356 in gtStart,spawnWith@gt_test.fs:451 in gtBoot,spawn@igc_test.fs:711 in igcBoot,spawnWith@igc_test.fs:710 in igcBoot,spawnWith@i2c_hid.fs:881 in tpdStart,spawnWith@i2c_hid.fs:878 in tpdStart,spawnWith@ec.fs:480 in ecStart,objAddr@ap.fs:387 in bootAPs,objAddr@usermode.fs:1414 in umInstallExcHandlers,spawn@usermode.fs:1568 in usermodeStartIsolated,...(+12)	yes	shared-table	its address escapes (objAddr): raw shared memory (lock/ring cell), must stay one copy
+os/base.fs	150	logLineBuf	array	yes		objAddr	spawnWith@gfx.fs:519 in gfxCompDemoStart,spawn@intel_hpd.fs:348 in mdBind,spawnWith@gt_proc.fs:356 in gtStart,spawnWith@gt_test.fs:451 in gtBoot,spawn@igc_test.fs:711 in igcBoot,spawnWith@igc_test.fs:710 in igcBoot,spawnWith@i2c_hid.fs:881 in tpdStart,spawnWith@i2c_hid.fs:878 in tpdStart,spawnWith@ec.fs:480 in ecStart,objAddr@ap.fs:387 in bootAPs,objAddr@usermode.fs:1414 in umInstallExcHandlers,spawn@usermode.fs:1568 in usermodeStartIsolated,...(+12)	yes	shared-table	its address escapes (objAddr): raw shared memory (lock/ring cell), must stay one copy
+os/base.fs	151	logLineLen	array	yes		objAddr	spawnWith@gfx.fs:519 in gfxCompDemoStart,spawn@intel_hpd.fs:348 in mdBind,spawnWith@gt_proc.fs:356 in gtStart,spawnWith@gt_test.fs:451 in gtBoot,spawn@igc_test.fs:711 in igcBoot,spawnWith@igc_test.fs:710 in igcBoot,spawnWith@i2c_hid.fs:881 in tpdStart,spawnWith@i2c_hid.fs:878 in tpdStart,spawnWith@ec.fs:480 in ecStart,objAddr@ap.fs:387 in bootAPs,objAddr@usermode.fs:1414 in umInstallExcHandlers,spawn@usermode.fs:1568 in usermodeStartIsolated,...(+12)	yes	shared-table	its address escapes (objAddr): raw shared memory (lock/ring cell), must stay one copy
+os/base.fs	152	logRingLock	array	yes		objAddr	spawnWith@gfx.fs:519 in gfxCompDemoStart,spawn@intel_hpd.fs:348 in mdBind,spawnWith@gt_proc.fs:356 in gtStart,spawnWith@gt_test.fs:451 in gtBoot,spawn@igc_test.fs:711 in igcBoot,spawnWith@igc_test.fs:710 in igcBoot,spawnWith@i2c_hid.fs:881 in tpdStart,spawnWith@i2c_hid.fs:878 in tpdStart,spawnWith@ec.fs:480 in ecStart,objAddr@ap.fs:387 in bootAPs,objAddr@usermode.fs:1414 in umInstallExcHandlers,spawn@usermode.fs:1568 in usermodeStartIsolated,...(+12)	yes	shared-table	its address escapes (objAddr): raw shared memory (lock/ring cell), must stay one copy
+os/base.fs	193	panicHook	closure	yes	panicInit		spawn@usermode.fs:1568 in usermodeStartIsolated,spawn@kernel.fs:485 in pid2,spawn@kernel.fs:799 in init(kernel.fs)	yes	shared-table	written only by kernel init/boot code, read by 3 root(s): set-before-spawn table (candidate [<Immutable>] after init)
+os/base.fs	213	putcHookLock	array	yes		objAddr	spawnWith@gfx.fs:519 in gfxCompDemoStart,spawn@intel_hpd.fs:348 in mdBind,spawnWith@gt_proc.fs:356 in gtStart,spawnWith@gt_test.fs:451 in gtBoot,spawn@igc_test.fs:711 in igcBoot,spawnWith@igc_test.fs:710 in igcBoot,spawnWith@i2c_hid.fs:881 in tpdStart,spawnWith@i2c_hid.fs:878 in tpdStart,spawnWith@ec.fs:480 in ecStart,objAddr@ap.fs:387 in bootAPs,objAddr@usermode.fs:1414 in umInstallExcHandlers,spawn@usermode.fs:1568 in usermodeStartIsolated,...(+12)	yes	shared-table	its address escapes (objAddr): raw shared memory (lock/ring cell), must stay one copy
+os/base.fs	238	putcLineLock	array	yes		objAddr	spawnWith@gfx.fs:519 in gfxCompDemoStart,spawn@intel_hpd.fs:348 in mdBind,spawnWith@gt_proc.fs:356 in gtStart,spawnWith@gt_test.fs:451 in gtBoot,spawn@igc_test.fs:711 in igcBoot,spawnWith@igc_test.fs:710 in igcBoot,spawnWith@i2c_hid.fs:881 in tpdStart,spawnWith@i2c_hid.fs:878 in tpdStart,spawnWith@ec.fs:480 in ecStart,objAddr@ap.fs:387 in bootAPs,objAddr@usermode.fs:1414 in umInstallExcHandlers,spawn@usermode.fs:1568 in usermodeStartIsolated,...(+12)	yes	shared-table	its address escapes (objAddr): raw shared memory (lock/ring cell), must stay one copy
+os/base.fs	362	inputQueue	array	yes	inputKeyPush		spawn@kernel.fs:782 in conPid	no	per-proc	written and read only under spawn@kernel.fs:782 in conPid
+os/base.fs	363	inputLock	array	yes		objAddr	spawn@kernel.fs:782 in conPid	no	shared-table	its address escapes (objAddr): raw shared memory (lock/ring cell), must stay one copy
+os/pci.fs	42	acpiCpuIds	array	yes	acpiMadtCpu			yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/pci.fs	49	acpiIsoGsi	array	yes	acpiMadtIso		spawnWith@ec.fs:480 in ecStart,objAddr@usermode.fs:1414 in umInstallExcHandlers	yes	shared-table	written only by kernel init/boot code, read by 2 root(s): set-before-spawn table (candidate [<Immutable>] after init)
+os/pci.fs	50	acpiIsoFlags	array	yes	acpiMadtIso		spawnWith@ec.fs:480 in ecStart	yes	shared-table	written only by kernel init/boot code, read by 1 root(s): set-before-spawn table (candidate [<Immutable>] after init)
+os/pci.fs	625	pwrZeroIdtr	array	yes		objAddr	objAddr@usermode.fs:1414 in umInstallExcHandlers,spawn@kernel.fs:782 in conPid	yes	shared-table	its address escapes (objAddr): raw shared memory (lock/ring cell), must stay one copy
+os/page.fs	21	pageBitmap	array	yes		objAddr	spawnWith@gfx.fs:519 in gfxCompDemoStart,spawn@intel_hpd.fs:348 in mdBind,spawnWith@gt_proc.fs:356 in gtStart,spawnWith@gt_test.fs:451 in gtBoot,spawn@igc_test.fs:711 in igcBoot,spawnWith@igc_test.fs:710 in igcBoot,spawnWith@i2c_hid.fs:881 in tpdStart,spawnWith@i2c_hid.fs:878 in tpdStart,spawnWith@ec.fs:480 in ecStart,spawn@usermode.fs:1568 in usermodeStartIsolated,spawn@kernel.fs:485 in pid2,spawn@kernel.fs:782 in conPid,...(+10)	yes	shared-table	its address escapes (objAddr): raw shared memory (lock/ring cell), must stay one copy
+os/ipc.fs	58	msgFreeLists	array	yes	msgAlloc,msgReleaseSmall		spawnWith@gfx.fs:519 in gfxCompDemoStart,spawnWith@gt_proc.fs:356 in gtStart,spawnWith@gt_test.fs:451 in gtBoot,spawnWith@igc_test.fs:710 in igcBoot,spawnWith@ec.fs:480 in ecStart,spawn@kernel.fs:502 in init(kernel.fs),spawn@kernel.fs:501 in init(kernel.fs),spawn@kernel.fs:541 in init(kernel.fs),spawn@kernel.fs:532 in init(kernel.fs),spawn@kernel.fs:525 in init(kernel.fs),spawn@kernel.fs:515 in init(kernel.fs),spawn@kernel.fs:744 in init(kernel.fs),...(+1)	yes	shared-table	written under 13 root(s) + kernel init, read under 13: cross-proc state
+os/ipc.fs	799	mprocHook	closure	yes				no	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/ipc.fs	801	gcShimCode	array	yes				no	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/proc.fs	298	cpuidStubBytes	array	yes				yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gpu_bo.fs	99	gdKind	array	yes	gpuDevRegister			yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gpu_bo.fs	100	gdFlags	array	yes	gpuDevRegister,gpuDevSetLmem		spawnWith@gt_proc.fs:356 in gtStart,spawnWith@gt_test.fs:451 in gtBoot	yes	shared-table	written only by kernel init/boot code, read by 2 root(s): set-before-spawn table (candidate [<Immutable>] after init)
+os/gpu_bo.fs	101	gdLmemSize	array	yes	gpuDevSetLmem		spawnWith@gt_proc.fs:356 in gtStart	yes	shared-table	written only by kernel init/boot code, read by 1 root(s): set-before-spawn table (candidate [<Immutable>] after init)
+os/gpu_bo.fs	102	gdLmemDpa	array	yes	gpuDevSetLmem		spawnWith@gt_proc.fs:356 in gtStart	yes	shared-table	written only by kernel init/boot code, read by 1 root(s): set-before-spawn table (candidate [<Immutable>] after init)
+os/gpu_bo.fs	103	gdBarPhys	array	yes	gpuDevSetLmem			yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gpu_bo.fs	104	gdBarSize	array	yes	gpuDevSetLmem		spawnWith@gt_proc.fs:356 in gtStart,spawnWith@gt_test.fs:451 in gtBoot	yes	shared-table	written only by kernel init/boot code, read by 2 root(s): set-before-spawn table (candidate [<Immutable>] after init)
+os/gpu_bo.fs	105	gdBarVa	array	yes	gpuDevSetLmem		spawnWith@gt_proc.fs:356 in gtStart,spawnWith@gt_test.fs:451 in gtBoot	yes	shared-table	written only by kernel init/boot code, read by 2 root(s): set-before-spawn table (candidate [<Immutable>] after init)
+os/gpu_bo.fs	106	gdLmemMap	array	yes	gpuDevSetLmem		spawnWith@gt_proc.fs:356 in gtStart,spawnWith@gt_test.fs:451 in gtBoot	yes	shared-table	written only by kernel init/boot code, read by 2 root(s): set-before-spawn table (candidate [<Immutable>] after init)
+os/gpu_bo.fs	107	gdLmemFree	array	yes	gpuDevSetLmem,gpuLmemAlloc,gpuLmemFree		spawnWith@gt_proc.fs:356 in gtStart,spawnWith@gt_test.fs:451 in gtBoot	yes	shared-table	written under 2 root(s) + kernel init, read under 2: cross-proc state
+os/gpu_bo.fs	108	gdCopyKind	array	yes	gtStart,gttLmSetup		spawnWith@gt_proc.fs:356 in gtStart	yes	shared-table	written only by kernel init/boot code, read by 1 root(s): set-before-spawn table (candidate [<Immutable>] after init)
+os/gpu_bo.fs	109	gdOwner	array	yes	gpuDevSetOwner		spawnWith@gt_proc.fs:356 in gtStart	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/gpu_bo.fs	553	rpKind	array	yes	gpuBoReap,gpuBoDefer		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gpu_bo.fs	554	rpDev	array	yes	gpuBoReap,gpuBoDefer		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gpu_bo.fs	555	rpVal	array	yes	gpuBoReap,gpuBoDefer		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gpu_bo.fs	556	rpSize	array	yes	gpuBoReap,gpuBoDefer		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gpu_bo.fs	557	rpFence	array	yes	gpuBoReap,gpuBoDefer		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/acpi_client.fs	58	acpiReplyRings	array	yes	acpiCall,acpiCallTmo		spawnWith@igc_test.fs:710 in igcBoot	no	per-proc	written and read only under spawnWith@igc_test.fs:710 in igcBoot
+os/input.fs	56	inputDevInfo	array	yes	inputDevRegister		spawnWith@i2c_hid.fs:878 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:878 in tpdStart
+os/input.fs	61	inputSubRing	array	yes	inputSubscribe		spawnWith@i2c_hid.fs:881 in tpdStart,spawnWith@i2c_hid.fs:878 in tpdStart	yes	shared-table	written only by kernel init/boot code, read by 2 root(s): set-before-spawn table (candidate [<Immutable>] after init)
+os/input.fs	62	inputSubMask	array	yes	inputSubscribe		spawnWith@i2c_hid.fs:878 in tpdStart	yes	shared-table	written only by kernel init/boot code, read by 1 root(s): set-before-spawn table (candidate [<Immutable>] after init)
+os/input.fs	63	inputSubDrops	array	yes	inputSubscribe,inputPost		spawnWith@i2c_hid.fs:881 in tpdStart,spawnWith@i2c_hid.fs:878 in tpdStart	yes	shared-table	written under 1 root(s) + kernel init, read under 2: cross-proc state
+os/input.fs	65	inputLockCell	array	yes		objAddr	spawnWith@i2c_hid.fs:878 in tpdStart	yes	shared-table	its address escapes (objAddr): raw shared memory (lock/ring cell), must stay one copy
+os/gpu_drv.fs	32	gpuDoInit	closure	yes				no	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gpu_drv.fs	33	gpuDoSetMode	closure	yes	fakeGpuTryBind,fakeGpuTryBindShared,virtioGpuBind,intelPublish		spawn@kernel.fs:744 in init(kernel.fs)	yes	shared-table	written only by kernel init/boot code, read by 1 root(s): set-before-spawn table (candidate [<Immutable>] after init)
+os/gpu_drv.fs	34	gpuDoFlip	closure	yes	intelPublish		spawn@kernel.fs:744 in init(kernel.fs)	yes	shared-table	written only by kernel init/boot code, read by 1 root(s): set-before-spawn table (candidate [<Immutable>] after init)
+os/gpu_drv.fs	35	gpuDoFlush	closure	yes	fakeGpuTryBind,fakeGpuTryBindShared,virtioGpuBind,intelPublish		objAddr@usermode.fs:1414 in umInstallExcHandlers,spawn@kernel.fs:744 in init(kernel.fs)	yes	shared-table	written only by kernel init/boot code, read by 2 root(s): set-before-spawn table (candidate [<Immutable>] after init)
+os/gpu_drv.fs	37	gpuDoSetBrightness	closure	yes	intelPublish			yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gpu_drv.fs	195	gpuDoFillRect	closure	yes			spawn@kernel.fs:744 in init(kernel.fs)	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/gpu_drv.fs	196	gpuDoBlit	closure	yes			spawn@kernel.fs:744 in init(kernel.fs)	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/gpu_drv.fs	396	gpuBindVirtio	closure	yes				yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gpu_drv.fs	397	gpuBindIntel	closure	yes				yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gpu_drv.fs	398	gpuBindAmd	closure	yes				yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gpu_drv.fs	399	gpuBindSw	closure	yes				yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gpu_drv.fs	573	gpuFenceSignaled	closure	yes				no	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gpu_drv.fs	576	gpuDoOutEnable	closure	yes				no	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gpu_drv.fs	577	gpuDoOutDisable	closure	yes				no	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gpu_drv.fs	578	gpuDoOutRetrain	closure	yes				no	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gpu_drv.fs	581	gpuDoOutService	closure	yes			spawn@kernel.fs:744 in init(kernel.fs)	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/font.fs	9	fontGlyphs	array	yes			objAddr@usermode.fs:1414 in umInstallExcHandlers	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/gpu_intel.fs	1145	intelIsrEmitExtra	closure	yes	gtStart			yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gpu_intel.fs	1453	intelSecFb	array	yes	intelSecAlloc		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/gpu_intel.fs	1454	intelSecCpu	array	yes	intelSecAlloc		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/gpu_intel.fs	1455	intelSecGgtt	array	yes	intelSecAlloc		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/gpu_intel.fs	1456	intelSecStride	array	yes	intelSecAlloc		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/gpu_intel.fs	1457	intelSecW	array	yes	intelSecAlloc		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/gpu_intel.fs	1458	intelSecH	array	yes	intelSecAlloc		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_disp.fs	116	mdPhyBases	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_disp.fs	195	mdIclCdclk19	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_disp.fs	196	mdIclCdclk24	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_disp.fs	197	mdIclCdclk38	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_disp.fs	198	mdAdlpCdclk19	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_disp.fs	199	mdAdlpCdclk24	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_disp.fs	200	mdAdlpCdclk38	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_dpaux.fs	20	mdTx	array	yes	mdAuxHdr,mdDpcdWrite1,mdI2cAddrOnly,mdI2cWrite1,mdWritePattern,mdWriteLaneSet,mdLinkConfig		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dpaux.fs	21	mdRx	array	yes	mdAuxRaw		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dpaux.fs	33	mdAuxIo	array	yes	tcConnect,tcDisconnect		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dpaux.fs	115	mdEdid	array	yes	mdAuxEdidBlock,mdGmbusRead128		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dpaux.fs	116	mdEdidLen	array	yes	mdReadEdid,mdDetect		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_tc.fs	49	tcMode	array	yes	tcConnect,tcDisconnect		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_tc.fs	50	tcLanes	array	yes	tcConnect		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_tc.fs	51	tcPinAsg	array	yes	tcConnect		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_tc.fs	319	tcTransDpHbr	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_tc.fs	322	tcTransDpHbr2	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_tc.fs	325	tcTransHdmi	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_edid.fs	27	mdModes	array	yes	mdModeSet		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_edid.fs	28	mdModeCount	array	yes	mdModeAdd,mdParseEdid,mdDetect		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_edid.fs	29	mdSinkHdmi	array	yes	mdParseVsdb,mdParseEdid		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_edid.fs	30	mdSinkMaxTmds	array	yes	mdParseVsdb,mdParseEdid		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_edid.fs	31	mdSinkScdc	array	yes	mdParseVsdb,mdParseEdid		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_edid.fs	32	mdSinkCta	array	yes	mdParseCta,mdParseEdid		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_edid.fs	33	mdSinkYcc	array	yes	mdParseCta,mdParseEdid		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_edid.fs	94	mdVicTable	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_pll.fs	14	mdPllEnRegs	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_pll.fs	15	mdPllCfg0Regs	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_pll.fs	16	mdPllCfg1Regs	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_pll.fs	19	mdPllUsers	array	yes	mdPllAlloc,mdPllRelease		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_pll.fs	20	mdPllCfg0	array	yes	mdPllAlloc		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_pll.fs	21	mdPllCfg1	array	yes	mdPllAlloc		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_pll.fs	41	mdDpPll24	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_pll.fs	50	mdDpPll19	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_pll.fs	77	mdWrpllDividers	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_pll.fs	202	mdClkOffBits	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_pll.fs	220	mdTransTglDpHbr	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_pll.fs	224	mdTransAdlsDpHbr2	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_pll.fs	228	mdTransAdlpDpHbr	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_pll.fs	232	mdTransAdlpDpHbr2	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_pll.fs	236	mdTransHdmi	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_dp.fs	18	moPortS	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_dp.fs	19	moPortP	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_dp.fs	32	moKind	array	yes	mdDetect		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dp.fs	33	moPipe	array	yes	mdEnableOn,mdEnable,mdDisable		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dp.fs	34	moPll	array	yes	mdClocksOnTc,mdClocksOn,mdClocksOff		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dp.fs	35	moMode	array	yes	mdEnableOn		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dp.fs	36	moRate	array	yes	mdPickLink,mdDpFallback,mdEnableOn		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dp.fs	37	moLanes	array	yes	mdPickLink		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dp.fs	38	moLimited	array	yes	mdEnableOn		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dp.fs	39	moVic	array	yes	mdEnableOn		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dp.fs	40	moScramble	array	yes	mdEnableOn		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dp.fs	42	moDpcdRev	array	yes	mdReadDpcd		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dp.fs	43	moMaxRate	array	yes	mdReadDpcd		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dp.fs	44	moMaxLanes	array	yes	mdReadDpcd		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dp.fs	45	moTps3	array	yes	mdReadDpcd		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dp.fs	46	moTps4	array	yes	mdReadDpcd		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dp.fs	47	moAuxRdInt	array	yes	mdReadDpcd		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dp.fs	48	moRateSel	array	yes	mdReadEdpRates		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dp.fs	49	moEdpRates	array	yes	mdReadEdpRates		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dp.fs	50	moTrainFails	array	yes	mdEnableDp		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_dp.fs	69	mdRates	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_dp.fs	185	mdSt	array	yes	mdReadStatus		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_modeset.fs	12	mpSlot	array	yes	mdEnableOn,mdEnable,mdDisable		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_modeset.fs	13	mpW	array	yes	mdEnableOn		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_modeset.fs	14	mpH	array	yes	mdEnableOn		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_modeset.fs	15	mpClk	array	yes	mdEnableOn		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_modeset.fs	106	mdTglSlices	array	yes			spawn@intel_hpd.fs:348 in mdBind	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/intel_modeset.fs	126	mdDdbStart	array	yes	mdDdbCalc		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_modeset.fs	127	mdDdbEnd	array	yes	mdDdbCalc		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_modeset.fs	205	mpGgtt	array	yes	mdMapBlack		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_modeset.fs	206	mpGgttPages	array	yes	mdMapBlack		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_modeset.fs	207	mpGgttOwn	array	yes	mdMapBlack		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/intel_modeset.fs	473	mdAviByte	array	yes	mdAviBuild		spawn@intel_hpd.fs:348 in mdBind	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/gt_intel.fs	27	gtEngsGen12	array	yes				yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gt_intel.fs	33	gtWaNone	array	yes				yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gt_intel.fs	43	gtIdleGen12	array	yes				yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gt_intel.fs	44	gtInfoAdlS	record	no				yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gt_intel.fs	47	gtInfoAdlP	record	no				yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gt_intel.fs	53	gtInfoDg2	record	no				yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/gt_intel.fs	56	gtInfos	array	yes			spawnWith@gt_proc.fs:356 in gtStart	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/gt_intel.fs	57	gtInfo	record	yes	gtInfoSelect		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	140	gtMocsCtl	array	yes			spawnWith@gt_proc.fs:356 in gtStart	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/gt_intel.fs	141	gtMocsL3cc	array	yes			spawnWith@gt_proc.fs:356 in gtStart	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/gt_intel.fs	191	gtFwReq	array	yes			spawnWith@gt_proc.fs:356 in gtStart	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/gt_intel.fs	192	gtFwAck	array	yes			spawnWith@gt_proc.fs:356 in gtStart	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/gt_intel.fs	296	gtVmPml4	array	yes	gtVmNew		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	297	gtVmPts	array	yes	gtVmNew		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	298	gtVmPtN	array	yes	gtVmNew,gtVmTable		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	299	gtVmVaNext	array	yes	gtVmNew,gtVmAllocVa		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	300	gtVmUsed	array	yes	gtVmNew,gtVmFree		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	301	gtVmMapped	array	yes	gtVmNew,gtVmMapPhys,gtVmUnmapRange		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	513	gtEngHwsp	array	yes	gtEngInit		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	514	gtEngHwspGgtt	array	yes	gtEngInit		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	515	gtEngCsbRead	array	yes	gtResetCsb,gtCsbProcess		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	516	gtEngInflight	array	yes	gtResetCsb,gtCsbProcess		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	517	gtEngPending	array	yes	gtResetCsb,gtElspWrite,gtCsbProcess		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	518	gtEngRr	array	yes	gtEngKick		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	519	gtEngBusySince	array	yes	gtEngKick,gtEngReset,gtHangCheck		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	520	gtEngLastSeq	array	yes	gtHangCheck		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	521	gtEngResets	array	yes	gtEngReset		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	522	gtEngLast	array	yes	gtCsbProcess		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	523	gtTmpH	array	yes		gtAllocGgtt	spawnWith@gt_proc.fs:356 in gtStart	no	immutable	its writers are reached by no root and no init code
+os/gt_intel.fs	563	gtCtxEng	array	yes	gtCtxNew		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	564	gtCtxUsed	array	yes	gtCtxNew,gtCtxFree		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	565	gtCtxLrcH	array	yes	gtCtxNew		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	566	gtCtxLrc	array	yes	gtCtxNew		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	567	gtCtxLrcGgtt	array	yes	gtCtxNew		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	568	gtCtxLrcPages	array	yes	gtCtxNew		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	569	gtCtxRingH	array	yes	gtCtxNew		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	570	gtCtxRing	array	yes	gtCtxNew		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	571	gtCtxRingGgtt	array	yes	gtCtxNew		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	572	gtCtxTail	array	yes	gtCtxInitRegs,gtEmit		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	573	gtCtxSubTail	array	yes	gtCtxInitRegs,gtElspWrite,gtEngReset		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	574	gtCtxVm	array	yes	gtCtxNew		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	575	gtCtxTl	array	yes	gtCtxNew		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	576	gtCtxForce	array	yes	gtCtxInitRegs,gtElspWrite,gtEngReset		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	577	gtCtxBanned	array	yes	gtCtxNew,gtCtxBan		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	578	gtCtxOwner	array	yes	gtCtxNew		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	589	gtXcsOffsets	array	yes			spawnWith@gt_proc.fs:356 in gtStart	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/gt_intel.fs	590	gtRcsOffsets	array	yes			spawnWith@gt_proc.fs:356 in gtStart	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/gt_intel.fs	763	gtJobUsed	array	yes	gtJobNew,gtJobRelease		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	764	gtJobCtx	array	yes	gtJobNew		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	765	gtJobFence	array	yes	gtJobNew,gtJobClose		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	766	gtJobStart	array	yes	gtJobNew		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	767	gtJobBoN	array	yes	gtJobNew,gtJobHold,gtJobRelease		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	768	gtJobBo	array	yes	gtJobHold		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	769	gtJobKva	array	yes	gtJobHold		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	770	gtJobKpages	array	yes	gtJobHold		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_intel.fs	771	gtJobErr	array	yes	gtJobNew		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_proc.fs	46	gtCliUsed	array	yes	gtCliOpen,gtCliClose		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_proc.fs	47	gtCliVm	array	yes	gtCliOpen		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_proc.fs	48	gtCliCtx	array	yes	gtCliOpen		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_proc.fs	50	gtMapBo	array	yes	gtCliOpen,gtCliMap,gtCliUnmapSlot		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_proc.fs	51	gtMapVa	array	yes	gtCliMap		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_proc.fs	52	gtMapPages	array	yes	gtCliMap		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_proc.fs	56	gtWaitFence	array	yes	gtAddWaiter,gtWaitersPoll		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_proc.fs	57	gtWaitRing	array	yes	gtAddWaiter,gtWaitersPoll		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_proc.fs	173	gtCloseCid	array	yes	gtWaitersPoll,gtHandle		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_proc.fs	174	gtCloseRing	array	yes	gtHandle		spawnWith@gt_proc.fs:356 in gtStart	no	per-proc	written and read only under spawnWith@gt_proc.fs:356 in gtStart
+os/gt_client.fs	8	gttArgs	array	yes	gttA0,gttBoNew,gttMap,gttWait,gttFill,gttCopy,gttExec,gttClose,gtcDispatch,gttBoNewOn,gttMigrate,gttLmMigrate	gtcCall,gtcCall2	spawnWith@gt_test.fs:451 in gtBoot	no	per-proc	written and read only under spawnWith@gt_test.fs:451 in gtBoot
+os/gt_client.fs	9	gttHi	array	yes		gtcCall2	spawnWith@gt_test.fs:451 in gtBoot	no	immutable	its writers are reached by no root and no init code
+os/gkp_samples.fs	6	gkp_fill_i32	array	yes		gttCompRun	spawnWith@gt_test.fs:451 in gtBoot	no	immutable	its writers are reached by no root and no init code
+os/gkp_samples.fs	7	gkp_vadd_i32	array	yes		gttCompRun	spawnWith@gt_test.fs:451 in gtBoot	no	immutable	its writers are reached by no root and no init code
+os/gkp_samples.fs	8	gkp_saxpy_i32	array	yes		gttCompRun	spawnWith@gt_test.fs:451 in gtBoot	no	immutable	its writers are reached by no root and no init code
+os/gt_compute.fs	92	gtcEmitP	array	yes	gtcE,gtcBuildBatch		spawnWith@gt_test.fs:451 in gtBoot	no	per-proc	written and read only under spawnWith@gt_test.fs:451 in gtBoot
+os/gt_test.fs	59	gttEmitP	array	yes	gttB,gttStoreBatch,gttHangBatch		spawnWith@gt_test.fs:451 in gtBoot	no	per-proc	written and read only under spawnWith@gt_test.fs:451 in gtBoot
+os/net.fs	448	udpHandlers	array	yes	udpListen		spawn@kernel.fs:752 in init(kernel.fs)	no	immutable	its writers are reached by no root and no init code
+os/net.fs	449	udpOwners	array	yes	udpListen		spawn@kernel.fs:752 in init(kernel.fs)	no	immutable	its writers are reached by no root and no init code
+os/net.fs	450	udpPorts	array	yes	udpListen		spawn@kernel.fs:752 in init(kernel.fs)	no	immutable	its writers are reached by no root and no init code
+os/net.fs	477	tcpHandlers	array	yes	tcpRegister,tcpUnregister		spawn@kernel.fs:752 in init(kernel.fs)	no	immutable	its writers are reached by no root and no init code
+os/net.fs	478	tcpOwners	array	yes	tcpRegister,tcpUnregister		spawn@kernel.fs:752 in init(kernel.fs)	no	immutable	its writers are reached by no root and no init code
+os/net.fs	479	tcpLocalPorts	array	yes	tcpRegister,tcpUnregister		spawn@kernel.fs:752 in init(kernel.fs)	no	immutable	its writers are reached by no root and no init code
+os/net.fs	480	tcpRemotePorts	array	yes	tcpRegister,tcpUnregister		spawn@kernel.fs:752 in init(kernel.fs)	no	immutable	its writers are reached by no root and no init code
+os/net.fs	481	tcpRemoteIps	array	yes	tcpRegister,tcpUnregister		spawn@kernel.fs:752 in init(kernel.fs)	no	immutable	its writers are reached by no root and no init code
+os/tcp.fs	105	retransmitClosures	array	yes	retransmitAdd,retransmitRemove			no	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/tcp.fs	106	retransmitOwners	array	yes	retransmitAdd,retransmitRemove			no	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/tcp.fs	107	retransmitDeadlines	array	yes	retransmitAdd,retransmitRemove,checkRetransmitTimers			no	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/tcp.fs	108	retransmitIntervals	array	yes	retransmitAdd,retransmitRemove,checkRetransmitTimers			no	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/tcp.fs	109	retransmitPorts	array	yes	retransmitAdd,retransmitRemove			no	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/acpi_scan.fs	13	tpdTables	array	yes	tpdAddTable		spawnWith@i2c_hid.fs:878 in tpdStart	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/acpi_scan.fs	41	pnp0c50	array	yes		amlMatch	spawnWith@i2c_hid.fs:878 in tpdStart	no	immutable	its writers are reached by no root and no init code
+os/lpss_i2c.fs	60	lpssI2cIds	array	yes			spawnWith@i2c_hid.fs:878 in tpdStart	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/lpss_i2c.fs	153	i2cWBuf	array	yes	hidRegRead,hidCommand,hidSetFeature,hidGetFeature,tpdSetPtpMode		spawnWith@i2c_hid.fs:878 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:878 in tpdStart
+os/pch_gpio.fs	18	gpioWin	array	yes	gpioScanResource		spawnWith@i2c_hid.fs:878 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:878 in tpdStart
+os/pch_gpio.fs	26	gpGrpComm	array	yes			spawnWith@i2c_hid.fs:878 in tpdStart	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/pch_gpio.fs	27	gpGrpReg	array	yes			spawnWith@i2c_hid.fs:878 in tpdStart	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/pch_gpio.fs	28	gpGrpSize	array	yes			spawnWith@i2c_hid.fs:878 in tpdStart	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/pch_gpio.fs	29	gpGrpBase	array	yes			spawnWith@i2c_hid.fs:878 in tpdStart	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/pch_gpio.fs	41	intc1055	array	yes		amlMatch	spawnWith@i2c_hid.fs:878 in tpdStart	no	immutable	its writers are reached by no root and no init code
+os/pch_gpio.fs	42	int34c5	array	yes		amlMatch	spawnWith@i2c_hid.fs:878 in tpdStart	no	immutable	its writers are reached by no root and no init code
+os/i2c_hid.fs	194	tpdProbeAddrs	array	yes			spawnWith@i2c_hid.fs:878 in tpdStart	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/i2c_hid.fs	195	tpdProbeRegs	array	yes			spawnWith@i2c_hid.fs:878 in tpdStart	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/i2c_hid.fs	252	fTipOff	array	yes	pInputField		spawnWith@i2c_hid.fs:878 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:878 in tpdStart
+os/i2c_hid.fs	253	fConfOff	array	yes	pInputField		spawnWith@i2c_hid.fs:878 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:878 in tpdStart
+os/i2c_hid.fs	254	fIdOff	array	yes	pInputField		spawnWith@i2c_hid.fs:878 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:878 in tpdStart
+os/i2c_hid.fs	255	fIdSize	array	yes	pInputField		spawnWith@i2c_hid.fs:878 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:878 in tpdStart
+os/i2c_hid.fs	256	fXOff	array	yes	pInputField		spawnWith@i2c_hid.fs:878 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:878 in tpdStart
+os/i2c_hid.fs	257	fXSize	array	yes	pInputField		spawnWith@i2c_hid.fs:878 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:878 in tpdStart
+os/i2c_hid.fs	258	fYOff	array	yes	pInputField		spawnWith@i2c_hid.fs:878 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:878 in tpdStart
+os/i2c_hid.fs	259	fYSize	array	yes	pInputField		spawnWith@i2c_hid.fs:878 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:878 in tpdStart
+os/i2c_hid.fs	287	usages	array	yes	pLocal		spawnWith@i2c_hid.fs:878 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:878 in tpdStart
+os/i2c_hid.fs	291	inBits	array	yes	pInput		spawnWith@i2c_hid.fs:878 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:878 in tpdStart
+os/i2c_hid.fs	292	featBits	array	yes	pFeature		spawnWith@i2c_hid.fs:878 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:878 in tpdStart
+os/i2c_hid.fs	570	tpdSlotKey	array	yes	tpdSlotFor,tpdContact		spawnWith@i2c_hid.fs:878 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:878 in tpdStart
+os/i2c_hid.fs	790	monX	array	yes	monAbs		spawnWith@i2c_hid.fs:881 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:881 in tpdStart
+os/i2c_hid.fs	791	monY	array	yes	monAbs		spawnWith@i2c_hid.fs:881 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:881 in tpdStart
+os/i2c_hid.fs	792	monTip	array	yes	monAbs		spawnWith@i2c_hid.fs:881 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:881 in tpdStart
+os/i2c_hid.fs	793	monCid	array	yes	monAbs		spawnWith@i2c_hid.fs:881 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:881 in tpdStart
+os/i2c_hid.fs	823	monSlotCid	array	yes	monAbs		spawnWith@i2c_hid.fs:881 in tpdStart	no	per-proc	written and read only under spawnWith@i2c_hid.fs:881 in tpdStart
+os/ec.fs	72	ecQPend	array	yes	ecQueueQuery		spawnWith@ec.fs:480 in ecStart	no	per-proc	written and read only under spawnWith@ec.fs:480 in ecStart
+os/ec.fs	108	ecHidEisa	array	yes		amlMatch		yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/ec.fs	110	ecHidStr	array	yes		amlMatch		yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/ec.fs	111	ecGpeName	array	yes		amlMatch		yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/xhci.fs	174	xhciOutCtx	array	yes	xhciAddressDevice			yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/xhci.fs	175	xhciInCtx	array	yes	xhciAddressDevice			yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/xhci.fs	178	xhciTrBase	array	yes	xhciAllocTrRing		spawn@kernel.fs:515 in init(kernel.fs)	yes	shared-table	written only by kernel init/boot code, read by 1 root(s): set-before-spawn table (candidate [<Immutable>] after init)
+os/xhci.fs	179	xhciTrIdx	array	yes	xhciAllocTrRing,xhciTrPut		spawn@kernel.fs:515 in init(kernel.fs)	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/xhci.fs	180	xhciTrCycle	array	yes	xhciAllocTrRing,xhciTrPut		spawn@kernel.fs:515 in init(kernel.fs)	yes	shared-table	written under 1 root(s) + kernel init, read under 1: cross-proc state
+os/xhci.fs	183	xhciSlotPort	array	yes	xhciAddressDevice			yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/xhci.fs	184	xhciSlotSpeed	array	yes	xhciAddressDevice			yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/xhci.fs	1165	usbKbdPrev	array	yes	usbKbdReportToInput			no	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/xhci.fs	1211	ps2Set1Hid	array	yes			spawn@kernel.fs:782 in conPid	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/xhci.fs	1222	ps2Set1E0Hid	array	yes			spawn@kernel.fs:782 in conPid	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/xhci.fs	1233	ps2Set2To1	array	yes			spawn@kernel.fs:782 in conPid	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/xhci.fs	1244	hidAscii	array	yes			spawn@kernel.fs:782 in conPid	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/xhci.fs	1251	hidAsciiShift	array	yes			spawn@kernel.fs:782 in conPid	no	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/xhci.fs	1447	conLine	array	yes	conKeyDown		spawn@kernel.fs:782 in conPid	no	per-proc	written and read only under spawn@kernel.fs:782 in conPid
+os/ap.fs	31	apCpuSetupHook	closure	yes	usermodeRegisterFaultHandlers		objAddr@ap.fs:387 in bootAPs	yes	shared-table	written only by kernel init/boot code, read by 1 root(s): set-before-spawn table (candidate [<Immutable>] after init)
+os/ap.fs	422	panicMsg	string	yes	panicSoftware	panicDrawText,putS	objAddr@usermode.fs:1414 in umInstallExcHandlers	yes	shared-table	written only by kernel init/boot code, read by 1 root(s): set-before-spawn table (candidate [<Immutable>] after init)
+os/ap.fs	512	panicExcNames	array	yes			objAddr@usermode.fs:1414 in umInstallExcHandlers	yes	immutable	no write after its initialiser found (candidate [<Immutable>])
+os/user_blobs.fs	7	helloElf	array	yes		umMaterializeElf		yes	kernel-only	no spawn/objAddr/gcPin0 root reaches it
+os/usermode.fs	308	umDispatchClosure	closure	yes	umInstallDispatch	objAddr	objAddr@usermode.fs:416 in umInstallDispatch (arg not a lambda),objAddr@usermode.fs:1542 in umHostDispatchOnce (arg not a lambda),spawn@usermode.fs:1568 in usermodeStartIsolated	yes	shared-table	its address escapes (objAddr): raw shared memory (lock/ring cell), must stay one copy
+os/usermode.fs	403	umTimerClosure	closure	yes	umInstallDispatch	objAddr	objAddr@usermode.fs:411 in umInstallDispatch (arg not a lambda),objAddr@usermode.fs:1543 in umHostDispatchOnce (arg not a lambda),spawn@usermode.fs:1568 in usermodeStartIsolated	yes	shared-table	its address escapes (objAddr): raw shared memory (lock/ring cell), must stay one copy

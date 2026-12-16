@@ -1,0 +1,30 @@
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackZ/tlb/os/ap.fs	2026-12-16 10:07:58.049440179 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackZ/ist/os/ap.fs	2026-12-16 10:23:15.596384204 -0800
+@@ -409,6 +409,19 @@
+         if ok1 + ok2 = 2 && acks = want && cpus > 1 then putS " PASS\n" else putS " FAIL\n"
+         pageFreeP p
+ 
++// fw_cfg opt/fsc/stackovf (track Z): a native proc recurses until it runs off its stack. The
++// guard page below the stack faults (#PF on IST2); the boot must end in the [PANIC] line, not a reset.
++let rec stackOvfDeep (n: int) : int =
++    if n = 0 then 0 else 1 + stackOvfDeep (n - 1) + n % 3
++let stackOvfTest () =
++    if fwcfgFind "opt/fsc/stackovf" <> 0 then
++        putS "[IST] stack overflow test: recursing a native proc past its stack\n"
++        spawn (fun () ->
++            let r = stackOvfDeep 100000000
++            putS "[IST] stack overflow test: recursion returned "
++            putd r
++            putS " (no fault)\n") |> ignore
++
+ let bootAPs () =
+     let want = apWantCpus () - 1
+     let tb = apPickTrampoline ()
+@@ -455,6 +468,7 @@
+         putd sent
+         putS ")\n"
+         tlbShootdownTest (ready + 1)
++        stackOvfTest ()
+ 
+ // ============================================================================
+ // Kernel panic: serial report + crash screen drawn straight into the

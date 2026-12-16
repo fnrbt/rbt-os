@@ -1,0 +1,29 @@
+--- a/os/rt.fs
++++ b/os/rt.fs
+@@ -798,14 +798,19 @@
+         k <- k + 1
+ 
+ let rtPanicPutHex (v: int64) : unit = panicPutHex v
++// Literal divisors only: under rbt a variable divisor has a DivideByZeroException path (an
++// allocation), which the NoAlloc exception path may not reach.
++let rec rtPanicPutDecU (n: int64) : unit =
++    if n >= 10L then rtPanicPutDecU (n / 10L)
++    rtPanicPutc (48 + int (n % 10L))
+ let rtPanicPutDec (v: int) : unit =
+-    if v < 0 then rtPanicPutc 45
+-    let n = if v < 0 then -(int64 v) else int64 v
+-    let mutable div = 1L
+-    while div <= n / 10L do div <- div * 10L
+-    while div > 0L do
+-        rtPanicPutc (48 + int ((n / div) % 10L))
+-        div <- div / 10L
++    if v < 0 then
++        rtPanicPutc 45
++        let n = int64 v
++        let q = -(n / 10L)
++        if q > 0L then rtPanicPutDecU q
++        rtPanicPutc (48 + int (-(n % 10L)))
++    else rtPanicPutDecU (int64 v)
+ 
+ /// The exception's mnemonic, packed for rtPanicPutW.
+ let rtExcName (v: int) : int64 =

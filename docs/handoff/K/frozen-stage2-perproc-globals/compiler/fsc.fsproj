@@ -1,0 +1,60 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <NoWarn>NU1605;NU1504</NoWarn>
+    <!-- Compile items are explicit; default globs would walk the whole repo -->
+    <EnableDefaultItems>false</EnableDefaultItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Types.fs" />
+    <Compile Include="IR.fs" />
+    <Compile Include="Lower.fs" />
+    <Compile Include="Flatten.fs" />
+    <Compile Include="Globals.fs" />
+    <Compile Include="LIR.fs" />
+    <Compile Include="LowerData.fs" />
+    <Compile Include="ClosureConvert.fs" />
+    <Compile Include="NoAllocCheck.fs" />
+    <Compile Include="STX.fs" />
+    <Compile Include="LIRToSTX.fs" />
+    <Compile Include="CfgIR.fs" />
+    <Compile Include="Dominators.fs" />
+    <Compile Include="SSA.fs" />
+    <Compile Include="CPS.fs" />
+    <Compile Include="CpsEmit.fs" />
+    <Compile Include="Linearize.fs" />
+    <Compile Include="LowIR.fs" />
+    <Compile Include="LowerToLowIR.fs" />
+    <Compile Include="BinaryWriter.fs" />
+    <Compile Include="Encoding.fs" />
+    <Compile Include="BackendInterface.fs" />
+    <Compile Include="X64Codec.fs" />
+    <Compile Include="StructuredAsm.fs" />
+    <Compile Include="X64Backend.fs" />
+    <Compile Include="CryptoAsm.fs" />
+    <Compile Include="CryptoHash.fs" />
+    <Compile Include="CryptoAes.fs" />
+    <Compile Include="CryptoChacha.fs" />
+    <Compile Include="CryptoEc.fs" />
+    <Compile Include="Crypto.fs" />
+    <Compile Include="ObjectLayout.fs" />
+    <Compile Include="RtContext.fs" />
+    <Compile Include="RtHeap.fs" />
+    <Compile Include="RtGc.fs" />
+    <Compile Include="CodeGen.fs" />
+    <Compile Include="Compiler.fs" />
+    <Compile Include="Runner.fs" />
+    <Compile Include="BootImage.fs" />
+    <Compile Include="Win32PE.fs" />
+    <Compile Include="Main.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="FSharp.Compiler.Service" Version="43.10.103" />
+    <PackageReference Include="FSharp.Core" Version="10.0.103" />
+  </ItemGroup>
+
+</Project>

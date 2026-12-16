@@ -1,0 +1,5 @@
+# G3h: the igt_gem_bat hangman tests (IGT spinners on every engine + engine resets);
+# the spinner-heavy tail of bat that used to run into the 900 s wall-clock limit.
+i915_hangman@error-state-basic allow_hang
+i915_hangman@detector allow_hang
+i915_hangman@engine-engine-hang allow_hang

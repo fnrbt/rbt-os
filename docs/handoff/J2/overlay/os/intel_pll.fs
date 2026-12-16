@@ -11,8 +11,11 @@ module IntelPll
 
 // ADL-S: DPLL0..3 (DPLL2 uses the DPLL4 CFGCR registers).  ADL-P: DPLL0/1
 // feed the combo PHYs (TC PLLs are separate).
+[<Immutable>]   // RC.md 9.3: filled by its initialiser, never written
 let mdPllEnRegs : int[] = [| 0x46010; 0x46014; 0x46018; 0x46030 |]
+[<Immutable>]   // RC.md 9.3: filled by its initialiser, never written
 let mdPllCfg0Regs : int[] = [| 0x164284; 0x16428C; 0x164294; 0x1642C0 |]
+[<Immutable>]   // RC.md 9.3: filled by its initialiser, never written
 let mdPllCfg1Regs : int[] = [| 0x164288; 0x164290; 0x164298; 0x1642C4 |]
 let mdPllCount () = (mdI ()).PllCount
 
@@ -38,6 +41,7 @@ let mdFrac (f: int) = if mdRefKHz = 38400 then (f + 1) / 2 else f
 
 // DP: fixed table per link rate (icl_dp_combo_pll_{24MHz,19_2MHz}_values):
 // rate kHz; integer; fraction; pdiv; kdiv; qmode; qratio.
+[<Immutable>]   // RC.md 9.3: filled by its initialiser, never written
 let mdDpPll24 : int[] =
     [| 540000; 0x151; 0x4000; 2; 1; 0; 0
        270000; 0x151; 0x4000; 2; 2; 0; 0
@@ -47,6 +51,7 @@ let mdDpPll24 : int[] =
        432000; 0x168; 0x0000; 1; 2; 0; 0
        648000; 0x195; 0x0000; 2; 1; 0; 0
        810000; 0x151; 0x4000; 1; 1; 0; 0 |]
+[<Immutable>]   // RC.md 9.3: filled by its initialiser, never written
 let mdDpPll19 : int[] =
     [| 540000; 0x1A5; 0x7000; 2; 1; 0; 0
        270000; 0x1A5; 0x7000; 2; 2; 0; 0
@@ -74,6 +79,7 @@ let mdCalcDpPll (rate: int) =
 
 // HDMI: icl_calc_wrpll.  afe = 5 x port clock; the divider putting the DCO
 // closest to the middle of [7998, 10000] MHz wins.
+[<Immutable>]   // RC.md 9.3: filled by its initialiser, never written
 let mdWrpllDividers : int[] =
     [| 2; 4; 6; 8; 10; 12; 14; 16; 18; 20; 24; 28; 30; 32; 36; 40
        42; 44; 48; 50; 52; 54; 56; 60; 64; 66; 68; 70; 72; 76; 78; 80
@@ -123,7 +129,7 @@ let mdCalcWrpll (portClock: int) =
     let mid = (dcoMin + dcoMax) / 2
     let mutable bestDiv = 0
     let mutable bestDco = 0
-    let mutable bestCent = 1 <<< 40
+    let mutable bestCent = 0x7FFFFFFF   // > any |dco - mid| (was 1 <<< 40: 256 under int32)
     let mutable i = 0
     while i < mdWrpllDividers.Length do
         let dco = afe * mdWrpllDividers.[i]
@@ -199,6 +205,7 @@ let mdPllRelease (slot: int) (pll: int) =
 // 0x1642BC for D, E), select at (phy % 3) * 2.  ADL-P: ICL_DPCLKA_CFGCR0,
 // select at phy * 2.  Clock-off bits (both): A 10, B 11, C 24, D 4, E 5.
 // ----------------------------------------------------------------------------
+[<Immutable>]   // RC.md 9.3: filled by its initialiser, never written
 let mdClkOffBits : int[] = [| 10; 11; 24; 4; 5 |]
 let mdDpclkaReg (phy: int) = if phy >= (mdI ()).DpclkaHiPhy then 0x1642BC else 0x164280
 let mdDpclkaShift (phy: int) = (phy % (mdI ()).DpclkaMod) * 2

@@ -1,0 +1,81 @@
+--- a/fakewifi/Core/Mvm.fs
++++ b/fakewifi/Core/Mvm.fs
+@@ -57,12 +57,23 @@
+             let code = (int newMcc.[0] <<< 8) ||| int newMcc.[1]
+             let prof = Regd.forMcc newMcc
+             let rv = u.NotifVer(Grp.LONG, 0xc8, 0)
++            // cap: the widths/MCS the regulatory domain allows, in the layout the
++            // driver decodes for this response version (iwl_get_reg_capa): v8+ 80 (bit 4)
++            // + 160 (bit 3), 40 implicit; v6/v7 40 (bit 8) + 80 (4) + 160 (3) + MCS 8/9
++            // (5, 6); older 160 (2) + 80 (3) + MCS 8/9 (4, 5), 40 not forbidden (bit 7
++            // clear). With cap 0, v6/v7 means "no 40 MHz", so the whole 5 GHz band went
++            // 20 MHz/NO-80MHZ and mac80211 kept 5 GHz links at HT (no VHT/HE). The
++            // per-channel width flags of the profile still restrict each channel.
++            let cap =
++                if rv >= 8 then 0x18u
++                elif rv >= 6 then 0x178u
++                else 0x3Cu
+             let w = LeWriter()
+             w.U32(if same then 1u else 0u).U16(code) |> ignore
+             if rv >= 8 then
+-                w.U16(0).U32(0u).U16(0).U16(0).U8(src).Zero(3) |> ignore
++                w.U16(0).U32(cap).U16(0).U16(0).U8(src).Zero(3) |> ignore
+             elif u.HasCapa 89 then
+-                w.U16(0).U16(0).U16(0).U8(src).Zero(3) |> ignore
++                w.U16(int cap).U16(0).U16(0).U8(src).Zero(3) |> ignore
+             else fw.Error($"MCC_UPDATE response v{rv} not modelled")
+             w.U32(uint32 prof.Length) |> ignore
+             for f in prof do w.U32(f) |> ignore
+--- a/fakewifi/DERIVED.md
++++ b/fakewifi/DERIVED.md
+@@ -24,6 +24,7 @@
+ | IML → ALIVE | 20 ms (ALIVE about 45 ms after CPU_INIT_RUN) | real trace, AX200: ALIVE 45.6 ms after CPU_INIT_RUN |
+ | PNVM_INIT_COMPLETE after the PNVM doorbell | 2 ms | estimate |
+ | INIT_COMPLETE_NOTIF after NVM_ACCESS_COMPLETE | 2 ms | estimate |
++| MCC_UPDATE response `cap` | 40/80/160 MHz allowed (+ MCS 8/9 where the version has those bits) for every MCC, encoded per response version | cfg80211's world and EU/US rules allow 80/160 MHz on 5 GHz; the per-channel width flags of the profile still apply. A real AX211 MCC dump would settle per-country values |
+ 
+ During the IML wait the driver spins on HW_INT_CAUSES and LTR_LAST_MSG.
+ The loop is bounded by time, so the number of reads scales with the IML
+--- a/fakewifi/harness/claim_he.sh
++++ b/fakewifi/harness/claim_he.sh
+@@ -0,0 +1,17 @@
++#!/usr/bin/env bash
++# Wave claim: HE on 5 GHz. WPA2 association on ch 36 must come up as wifi generation 6
++# with HE-MCS in both directions (RX: AP HE data; TX: firmware rate scaling via
++# TLC_MNG_UPDATE_NOTIF). Needs VHT on the AP and the MCC_UPDATE width capability.
++# Strict dmesg + model-log verdict. Run from the repo root.
++set -u
++ROOT="$(pwd)"
++H="$ROOT/fakewifi/harness"
++NAME="claim-he-$$"
++W="${TMPDIR:-$ROOT/fakewifi/runs}/$NAME"
++mkdir -p "$W"
++FSC_ROOT="$ROOT" NAME="$NAME" WORKDIR="$W" TESTS="probe up he" TIMEOUT="${TIMEOUT:-900}" bash "$H/run_iwl.sh"
++rc=$?
++cat "$W/verdict.txt" 2>/dev/null | tail -24
++grep -q "^VERDICT: PASS" "$W/verdict.txt" 2>/dev/null || rc=1
++[ $rc -eq 0 ] && find "$W" -type f ! -name 'verdict*' ! -name result.txt -delete
++exit $rc
+--- a/fakewifi/harness/iwl_guest.sh
++++ b/fakewifi/harness/iwl_guest.sh
+@@ -111,6 +111,20 @@
+ case " $TESTS " in *" open "*) [ -n "$IF" ] && connect open fsc-open NONE "" ;; esac
+ case " $TESTS " in *" wpa2 "*) [ -n "$IF" ] && connect wpa2 fsc-wpa2 WPA-PSK fsc-passphrase ;; esac
+ case " $TESTS " in *" wpa3 "*) [ -n "$IF" ] && connect wpa3 fsc-wpa3 SAE fsc-sae-password "  ieee80211w=2" ;; esac
++# HE on 5 GHz: WPA2 BSS on ch 36 (HT + VHT + HE elements); both directions must run
++# HE-MCS: RX = the AP's HE data, TX = the rate firmware rate scaling reports
++case " $TESTS " in *" he "*) [ -n "$IF" ] && {
++    if assoc he fsc-wpa2 WPA-PSK fsc-passphrase && dhcp he; then
++        gwping 5 >/dev/null
++        l=$(iw dev "$IF" link 2>&1)
++        echo "$l" | grep -E "freq|bitrate" | sed 's/^/[he-link] /'
++        g=$(wpa_cli -i "$IF" status 2>/dev/null | sed -n 's/^wifi_generation=//p')
++        if echo "$l" | grep -q "rx bitrate:.*HE-MCS" && echo "$l" | grep -q "tx bitrate:.*HE-MCS" && [ "$g" = 6 ]; then
++            t "he PASS wifi_generation=$g, rx+tx HE-MCS"
++        else t "he FAIL wifi_generation=${g:-?}, $(echo "$l" | grep -c HE-MCS) HE-MCS lines"; fi
++    else t "he FAIL association"; fi
++}; ;; esac
++
+ # WPA3-SAE hash-to-element only (sae_pwe=1) on the 6 GHz BSS, PMF required
+ case " $TESTS " in *" h2e "*) [ -n "$IF" ] && {
+     if SAE_PWE=1 connect h2e fsc-6g SAE fsc-sae-password "  ieee80211w=2"; then

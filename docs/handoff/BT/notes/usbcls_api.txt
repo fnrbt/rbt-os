@@ -1,0 +1,12 @@
+W's usbCls protocol (from W, 2026-12-16; lands as W.4 -- renumbered from "W.5" -- after W.3/1216-102557-1860294) -- BT driver contract
+Register: usbClassRegisterIf 0xE0 0x01 0x01 btRing  (before xhciPciScan, like uvc.fs); -1 = any; most specific wins.
+ATTACH (kind 1): +8 slot<<8, +16 speed, +24 cfgLen, +32 cfg desc buf (own ref), +40 per-slot req ring, +48 root port,
+                 +56 matched iface num, +64 cls|sub<<8|proto<<16.  Whole device is ours (incl. SCO iface 1). DETACH on unplug;
+                 re-enumeration = DETACH + ATTACH.
+Requests (72-byte msg on per-slot ring): CTRL 10 (setup packet 64-bit at +16), SET_IF 11, BULK_IN 12, INTR_IN 13, ISO_IN 14,
+                 EP_STOP 15, BULK_OUT 16.
+BULK_OUT/IN/INTR layout: +0 op, +8 slot<<8|dci (dci = ep*2 OUT, ep*2+1 IN), +16 len (OUT 1..256KiB chained; IN no 64K crossing),
+                 +32 buf handle (driver takes own ref), +40 reply ring, +56 byte offset, +64 flags bit0 ZLP (not for ACL).
+Completion on +40 ring: +48 status (0, -32 stall, -19 gone, -22 bad, -11 queue full, -71 proto, -125 cancelled), +24 bytes.
+Limits: <=16 req/endpoint, <=240 TRBs/ep ring; 8 x 64KiB in flight OK for .sfi.  ISO_OUT on request.
+Reference client: os/uvc.fs (5 in flight, resubmit on completion).

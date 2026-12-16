@@ -1,0 +1,81 @@
+--- a/os/rt.fs
++++ b/os/rt.fs
+@@ -256,7 +256,8 @@
+ 
+ // Per-heap rt state, raw (module scalars are shared statics under rbt, and the kernel heap must
+ // not allocate for it): one page at the heap's embedder word (ctx-112), made on first use.
+-//   +0 root-slot bitmap (bits 0, 1 = the cleaner-kind arrays), +8 kind count, +16 gc threshold
++//   +0 root-slot bitmap (bits 0, 1 = the cleaner-kind arrays), +8 kind count, +16 gc threshold,
++//   +24 off-heap pressure bytes (gcPressureAdd)
+ let rtHeapBlock () : int64 =
+     let b = Raw.ctxRead64 rtHostEmbedder
+     if b <> 0L then b
+@@ -517,6 +518,25 @@
+     { Collections = gcCollections (); LiveBytes = gcLiveBytes (); SemispaceBytes = gcSemispaceBytes ()
+       UsedBytes = gcUsedBytes (); CleanersLive = gcCleanersLive (); CleanersFired = gcCleanersFired () }
+ let rtGcPolicy (threshold: int64<bytes>) : unit = Raw.wr64 (rtHeapBlock () + 16L) (int64 threshold)
++/// Off-heap bytes this heap's cleaner-owned objects pin (a buf's pages): added when the resource is
++/// taken, subtracted (negative) by its release. Counts toward the gcSafePoint threshold, so a small
++/// heap holding big bufs still collects and releases them.
++let gcPressureAdd (b: int64<bytes>) : unit =
++    let a = rtHeapBlock () + 24L
++    Raw.wr64 a (max 0L (Raw.rd64 a + int64 b))
++let rtGcPressure () : int64 = Raw.rd64 (rtHeapBlock () + 24L)
++/// Every live cleaner in the system: each proc heap's table count, plus this heap's when it is not a
++/// proc's (PID 0). A statistic (no lock): other heaps may change meanwhile.
++let gcCleanersLiveAll () : int =
++    let mutable n = 0
++    let mutable i = 1
++    while i < rtMaxPids do
++        let r = rtProcRec i
++        let st = Raw.rd64 r
++        let ctx = Raw.rd64 (r + 8L)
++        if st <> rtProcFree && st <> rtProcDead && ctx <> 0L then n <- n + int (Raw.rd64 (ctx + int64 rtHostCleanerCount))
++        i <- i + 1
++    if int (selfPid ()) = 0 then n + gcCleanersLive () else n
+ #else
+ // fsc context (compiler/BootImage.fs, os/base.fs ctx* names): +0 alloc ptr, +16 young
+ // from-space base, +32 semispace size, +200/+208 cleaner table base/count; the proc GC
+@@ -536,6 +556,9 @@
+       UsedBytes = gcUsedBytes (); CleanersLive = gcCleanersLive (); CleanersFired = gcCleanersFired () }
+ let rtGcSafePoint () : unit = rtHookGcSafePoint ()
+ let rtGcPolicy (threshold: int64<bytes>) : unit = rtHookGcPolicy (int64 threshold)
++/// fsc: M.rtc fills these two with the fsc cleaner machinery it moves into this branch.
++let gcPressureAdd (b: int64<bytes>) : unit = ()
++let gcCleanersLiveAll () : int = failwith "M.rtc: gcCleanersLiveAll"
+ #endif
+ 
+ // ============================================================================
+@@ -656,10 +679,10 @@
+ let gcCollect () : unit =
+     Raw.gcCollect () |> ignore
+     cleanersDrain () |> ignore
+-/// Collect when the policy threshold (rtGcPolicy; 0 = never) of used bytes is passed.
++/// Collect when used bytes plus off-heap pressure pass the policy threshold (rtGcPolicy; 0 = never).
+ let rtGcSafePoint () : unit =
+     let t = Raw.rd64 (rtHeapBlock () + 16L)
+-    if t > 0L && int64 (gcUsedBytes ()) > t then gcCollect ()
++    if t > 0L && int64 (gcUsedBytes ()) + rtGcPressure () > t then gcCollect ()
+ #else
+ /// fsc: adoption is gcCopyOne's (M.rtc moves it onto these names); until then no adopt.
+ let cleanerKindWithAdopt (release: int64 -> unit) (adopt: int64 -> Pid -> unit) : CleanerKind =
+--- a/scripts/test_rt_rbt.sh
++++ b/scripts/test_rt_rbt.sh
+@@ -36,6 +36,8 @@
+     gcCollect ()
+     rtGcSafePoint ()
+     rtGcPolicy 4096L<bytes>
++    gcPressureAdd 65536L<bytes>
++    gcPressureAdd -65536L<bytes>
+     rootFree s
+     yieldProc ()
+ [<NoAlloc>]
+@@ -57,7 +59,7 @@
+     if x > 3000L then startCpu 1 (heapSize 262144L<bytes>) (fun () -> worker 2L)
+     let st = gcStats ()
+     int64 pid + int64 pid2 + int64 st.Collections + int64 (cleanersDrain ()) + int64 (bootGopW ()) + int64 (bootRsdp ())
+-    + (if rtProcRunnable pid then 1L else 0L) + int64 (gcUsedBytes ()) + stubsProbe x
++    + int64 (gcCleanersLiveAll ()) + (if rtProcRunnable pid then 1L else 0L) + int64 (gcUsedBytes ()) + stubsProbe x
+ FS
+ O="$R/os"
+ if (cd "$W" && "${RUN[@]}" -o "$W/k.rbo" --kernel --define ADDR64 --define RBT \

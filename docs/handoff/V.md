@@ -1,125 +1,152 @@
-# Track V (storage) handoff
+# Track V (storage) handoff -- 2026-12-16 wind-down
 
 ## What V owns
 - `os/bdev.fs`: block layer.
-  - REQ msg protocol: OP/UNIT/LBA/CNT/BUF/BOFF/REPLY/STATUS (8×i64), with buf handle + offset.
+  - REQ msg protocol: OP/UNIT/LBA/CNT/BUF/BOFF/REPLY/STATUS, carrying a buf handle plus an offset.
   - Device and partition registry; GPT/MBR/raw-FAT32 scan; 512e emulation.
-  - Shared MSI/MSI-X ISR stub, which wakes with lock cmpxchg SLEEPING→READY.
-  - Legacy 4-ring blk adapter (`bdevLegacyCtl`/`bdevLegacyProc`), to be deleted after U4.
-  - Write gate: writes are allowed only to GPT partitions named FSCTEST-* and, after V5, FSCVM-*.
-- `os/nvme.fs`: NVMe driver.
-  - CAP.TO reset, admin and I/O queues, PRP lists.
-  - MSI-X with a polling fallback; multiple controllers and namespaces; TSC timeouts.
-- `os/ahci.fs`: AHCI driver.
-  - HBA reset, IDENTIFY, READ/WRITE DMA EXT, FLUSH, MSI.
-  - Every wait is time-bounded.
-- `os/storage.fs`: storage manager proc.
-  - Scans disks; reads the ESP boot image.
-  - FAT32 reader/writer (multi-proc safe, fsck-clean).
+  - Shared MSI/MSI-X ISR stub.
+  - Write gate: writes go only to GPT partitions named FSCTEST-* and FSCVM-* (FSCVM-* after V5).
+  - Legacy 4-ring adapter `bdevLegacyCtl`/`bdevLegacyProc`: delete after U4.
+- `os/nvme.fs`, `os/ahci.fs`: the NVMe and AHCI drivers.
+- `os/storage.fs`: storage manager.
+  - FAT32 r/w, fsck-clean.
   - Self-tests: FAT workers, raw stress, JFS+VFS on FSCTEST-JFS.
-- `scripts/storage/*`: QEMU oracle test.
-  - `test_storage.sh` (the claimed test), `run_qemu.sh`, `mkimg.sh`, `gptmake.py`.
-  - `verify.py` checks: host files read by the OS; OS-written files read back by mtools; `fsck.fat -n`; protected regions unchanged.
-- `os/files.txt` + `scripts/os_files.sh` + `scripts/check_os_files.sh`: the single OS source list (set V).
-- kernel.fs hook: `let _ = storageInit ()` before "// --- Boot APs ---" (approved by L).
+- `os/fwsvc.fs` (V7) and `os/fwclient.fs` (V7b): the firmware service for J3, WF and BT. The agreed API is below.
+- Since 12-16, int32-port ownership of the storage stack:
+  - jfs, vfs, fat32, scsi, blk (blk only after U4);
+  - virtio.fs core, coordinated with N2 (net) and J (gpu_virtio);
+  - nvme, ahci, bdev, storage, fwsvc, fwclient.
+- `os/pci_enum.fs` (V6): the boot PCI table plus the find API for all buses.
+- `scripts/storage/*`:
+  - `test_storage.sh`: the main claim.
+  - `test_vscsi.sh`: the virtio-scsi oracle, new in V10.
+  - `run_qemu.sh`, `mkimg.sh`, `gptmake.py`, `verify.py`.
+  - `os/files.txt` is the single OS source list.
 
 ## Landed
-- **V/1214-224653-3296701:** os/files.txt as the single source of truth, plus consumers.
-- **V2/1214-231142-3732167:** bdev, nvme, ahci, storage, scripts/storage, files.txt entries, kernel hook.
-  - Later partially REVERTED by J3b/1215-004644-548803: its stale overlay deleted the files.txt entries and the hook.
-  - On baseline d4a6c70f / bb5b6789 the storage stack is **not compiled**. V3 restores it.
+- No V set landed on 12-16.
+- Earlier landings: V/1214-224653, and V2/1214-231142, which was partly reverted by J3b. V3 restores it.
 
-## Pending (wave queue)
-- **V3/1215-020347-1389550** (urgent, no --after; base d4a6c70f).
-  - Restores V2's files.txt entries and the kernel hook.
-  - Fixes the MSI ack races: NVMe re-reaps after every CQ doorbell write; AHCI does a second port pass after acks.
-  - Claim: `bash scripts/storage/test_storage.sh`. Selftest PASS.
-- **V4/1215-021234-1459109** --after M2,V3.
-  - Lost-interrupt watchdog in NVMe and AHCI (I's pattern): only the IRQ wake reaps; a 100 ms deadline tick; two ticks of visible work with no ISR count change counts as lost.
-  - Prints `[STOR] lost-interrupts=N`; verify.py fails on N > 0.
-  - Fault knob: fw_cfg `opt/fsc/stor_fault=1` drops the 20th IRQ. With it on, both NVMe and AHCI give lost=1 and FAIL with I/O recovered, which proves the gate catches it.
-  - bdevComplete replies only to a live ring owner (M2's `ringOwnerAlive`); otherwise it frees the request.
-  - Claim: test_storage.sh. Selftest PASS.
-  - Matrix on f1ec+M2+V3+V4: q35-nvme-smp4, q35-ahci-smp4, pc-nvme, pc-ahci all PASS with lost=0.
-  - Status conflict: LU/1215-032842 conflicts with V4, J2c and U4 on os/blk.fs. V4 itself doesn't touch blk.fs, so the conflict is between LU and the others.
-- **Related sets by other tracks:**
-  - M2/1215-015142-1221337 (ringOwnerAlive).
-  - U4/1215-031741-1983637 (M: SCSI/USB serve the bdev REQ protocol; the legacy adapter is unused afterwards). Chained --after M2,V3,V4.
+## Pending sets (R exports these to docs/handoff/V/sets/)
+| set | after | claims | state |
+|---|---|---|---|
+| V3/1216-102022-1660170 | - | test_storage.sh | Fresh selftest PASS 12-16 (selftest-V3-1216-084559). Restores the files.txt storage entries and the kernel storageInit hook, plus the NVMe/AHCI MSI re-reap fix. **Master does not compile the storage stack without it.** |
+| V4/1216-102300-1708973 | M2,V3 | test_storage.sh | Fresh selftest PASS (selftest-V4-1216-084847). Lost-interrupt watchdog; `[STOR] lost-interrupts=N`. Desc says REMOVES V3: the reap loop moved into a helper. |
+| V5/1215-212214-2661031 | V4 | test_storage.sh | Writable FSCVM-* VM disks for H; partFindName; partScanDone. Base 30 h old; may need rebase plus a fresh selftest. |
+| V7/1216-034938-3969131 | V5,Kdoc | test_storage.sh | fwsvc: ESP:/firmware/<path> to bufs over rings. |
+| V7b/1216-060932-3133688 | V7 | test_storage.sh | fwclient.fs split, placed early in files.txt (after proc.fs). |
+| V9/1216-043549-529935 | - | test_storage.sh q35-nvme | test_storage.sh: no EFI fallback. |
+| V6a/1216-040850-64510 | P,V6 | harness/acpi/os_test.sh q35 pc; scripts/test_os_pci_bridge.sh | acpi_svc.fs uses pci_enum. **Its dependency V6 was rejected.** |
+| V10/1216-101005-1196937 | RC.4,V6,RB7.2,U4 | test_vscsi.sh pc q35 | virtio.fs int32 port (typed KPtr/DmaAddr/MmioBase) plus kernel.fs `vqCtxInit ()`. Selftest PASS (selftest-V10-1216-082657). **Depends on the rejected V6.** RB8 chains its kernel.fs port after V10. |
 
-## Unsubmitted work → handoff/V/overlay (see overlay/NOTES.txt)
-- **V5:** writable VM disks for H's VMM.
-  - GPT name prefix "FSCVM-" → PART_VM, writable.
-  - `partFindName "FSCVM-x"`, plus the `partScanDone` ready flag.
-  - FSCVM-selftest partition in test images; verify checks it's registered and untouched.
-  - Selftest PASS (--after V4) on d4a6c70f. Not submitted.
-  - H's blk backend is to chain --after V5.
-- **fwsvc (firmware service):** os/fwsvc.fs plus hook, files.txt entry, doc row, and test harness changes. **Written, never compiled or run.**
+## REJECTED and not pending: V6
+- V6/1216-043551-530184 was rejected in wave 1216-111229 as "unattributable together".
+- The group verdict was claim:N2:3, claim:RB3:0, claim:RB7.6:0, host-paths; 20 sets were rejected together. V6 itself had a selftest PASS.
+- Its diff and meta are saved in handoff/V/overlay/V6-rejected/. **Resubmit it first:** V6a, V10, V11, V13 and V8 all chain on it.
 
-## API agreements (keep them)
-- **fwsvc, agreed with J3, WF and BT:**
-  - `fwClientOpen ()` once per proc; `fwLoad reply "vendor/name.bin" timeoutUs`.
-  - Returns a buf the client owns (bufLen = size, bufRelease when done) or a negative status:
-    - ENOENT -2
-    - ENOESP -19
-    - EINVAL -22
-    - ETOOBIG -27 (>2 MiB)
-    - ETIMEDOUT -110
-    - EIO -5
-    - ENOMEM -12
-  - Names are relative to ESP:/firmware/, matched LFN case-insensitive; allowed chars are `[A-Za-z0-9._+-/]`; no `..`; at most 128 bytes.
-  - Kinds 0x0F01 (FwReq) and 0x0F80 (FwResp); range 0x0F00-0x0FFF claimed for V (0x0E is WF).
-  - Reads FAT32 volumes on NVMe and AHCI only: GPT ESP, then MBR FAT32, then whole-disk FAT32.
-  - Harness disks must be FAT32 on AHCI or NVMe (e.g. `file=fat:32:rw:DIR` on ICH9 AHCI). Plain `fat:rw:` on pc is PIIX IDE + FAT16, which is unsupported.
-  - J3 attaches its own fat:32 disk on AHCI.
-  - Files clients will request:
-    - J3: i915/*guc*, *huc*.
-    - WF: intel/iwlwifi/iwlwifi-so-a0-gf-a0-89.ucode, .pnvm; mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin, WIFI_RAM_CODE_MT7922_1.bin.
-    - BT: intel/ibt-0040-0041.sfi/.ddc; mediatek/BT_RAM_CODE_MT7922_1_1_hdr.bin.
-    - All are under 2 MiB.
-  - When M3 lands, switch the reply buf to bufGiveTo/bufTake inside fwLoad; the client API is unchanged.
-- **H (VMM virtio-blk):**
-  - GPT partition "FSCVM-<name>" on a 512 B-LBA QEMU NVMe drive (cache=writeback).
-  - Wait for `partScanDone`, then `partFindName` + `bdevOpen` from the proc that will do the I/O; use one handle per worker.
-  - Advertise BLK_SIZE = hBs h. FLUSH maps to BDEV_FLUSH (a real NVMe Flush / ATA FLUSH CACHE EXT). FUA = write + flush.
-- **E (recorder):** may add `storageInitOut out`, which hands the JFS vReq/vResp to a launcher ring. In E's own set, chained --after V5 and U4. It must replace, not duplicate, the storageInit line.
+## Unsubmitted work: handoff/V/overlay/ (details in NOTES.txt)
+- **V6-rejected/:** resubmit as V6.
+- **V11/:** scsi.fs int32 port.
+  - Built, not tested.
+  - After V10; claim test_vscsi.sh pc q35.
+  - Also holds a better test_vscsi.sh with failure diagnostics.
+- **V13/:** rt_str string sites in bdev, storage and fat32.
+  - Built, not tested.
+  - After RB7.7,U4,E,V6,V10.
+  - Claims: test_storage q35-nvme q35-rawfat q35-jfs, and test_vscsi pc q35.
+- **V8/:** bdevSyncFor delegates to RC.3 syncUntil.
+  - smp4 FAIL, open bug below.
+- **V12-draft/:** partial bdev int32 port.
+  - On hold: it uses local helpers, which is forbidden. Reference only.
 
-## Open bugs / known issues
-- **Ring-3 quantum starvation:** the ring-3 isolated proc's quantum (umTimerQuantum) starves native procs under smp1. FAT workers take ~80 s on smp1 versus ~2 s on smp4. Reported to L; not V's code.
-- **Per-proc globals:** when K's per-proc-globals flip lands, V's module-level mutables become per-proc. These need `[<Shared>]` (scalars) or a move into pages: partTab, partCount, partNames, partScanDone, bdevTab/bdevCount, nvmeCtrls/ahciHbas arrays, fwRing.
-  - The arrays (nvmeCtrls, ahciHbas) are GC objects and are NOT allowed as shared; convert them to page tables.
-- **fsc output nondeterminism** (K): ~370 bytes differ between identical builds. check_os_files.sh tolerates it.
-- **AHCI:** one command per port (no NCQ); extra handles don't add throughput.
-- **512e on 4Kn:** unaligned writes use read-modify-write through the handle bounce buffer, which is not atomic across handles. Clients should align.
-- **ESP visibility:** an ESP on PIIX IDE, virtio-blk, SCSI or USB is invisible to storage/fwsvc (U4 makes SCSI/USB speak REQ, but storageScanAll scans only NVMe/AHCI kinds).
+## Open bugs
+1. **V8, q35-nvme-smp4 gives "no [STOR] DONE" with the syncUntil-based bdevSyncFor.**
+   - Same selftest: q35-nvme and pc-ahci PASS.
+   - The older V8 (bdev's own copy of the sleep path) passed smp4.
+   - The only behavioural difference is that `sync` (inside syncUntil) runs `procSafePoint ()`, a GC idle collect, before every block. The NVMe poll loop calls bdevSyncFor on every pollUs tick, so it now GCs at each poll on SMP.
+   - Suspects:
+     - a raw heap pointer held across the poll in nvme/bdev;
+     - GC cost under smp4 pushing the run past the test timeout.
+   - No serial log: the selftest's "kept" tree was empty (a w bug, reported in my last report).
+   - Next: boot q35-nvme-smp4 with V8 versus the baseline (scratch/v8inv.sh does exactly this) and read the serial log.
+   - If it is GC at every poll: use trySync plus a deadline loop for short polls, or ask RC for a syncUntil variant that skips the safe point. Do NOT copy proc internals into bdev again.
+2. **Fixed by U4, not by V: master's fat32Proc (the virtio-scsi FAT path) never updates FSInfo.**
+   - After it writes WORLD.TXT, `fsck.fat -n` exits 1 ("Free cluster summary wrong").
+   - U4's fat32.fs adds fat32FsInfoInvalidate. That is why V10 chains --after U4.
+   - Reproduced on the host by writing a cluster, FAT entry and dirent without touching FSInfo.
+3. **Vector collision.** bdevIrqAlloc's pool 0x60-0x7F overlaps WF's iwl 0x78 and mt 0x79.
+   - RB8.vec/1216-094556 adds dev.fs vectorAlloc plus the lyrVectorReserved table, which lists V's pool with V as owner.
+   - When bdev moves to vectorAlloc/irqWaitAlloc, delete that reserved line.
+4. Still true from 12-15:
+   - Ring-3 quantum starvation of native procs on smp1 (L).
+   - Per-proc-globals: V's module mutables need [<Shared>] or a move into pages.
+   - AHCI has no NCQ.
+   - 512e RMW is not atomic across handles.
+   - storageScanAll scans only NVMe/AHCI kinds.
 
 ## Next steps, in order
-1. Watch V3 and V4 land. If V3 is rejected again, check that no other set deleted the files.txt entries or the hook (J3b did it before).
-2. Submit **V5** from handoff/V/v5-overlay (`w rebase` first):
-   `w submit V5 <ovl> --after V4 --test 'bash scripts/storage/test_storage.sh'`.
-   Tell H the set id.
-3. **fwsvc:**
-   - Build the overlay on baseline+M2+V3+V4+V5+Kdoc and fix compile errors. Watch for fsc quirks: no while-loops inside if-branches; keep functions small.
-   - Run test_storage.sh: it must show `[FW] known file size=307277 crc=...` matching the host file, and `[FW] self-test PASS` (absent → -2, `../` → -22).
-   - Also test a disk with no firmware dir (SKIP line) and a run with no disks (ENOESP).
-   - Submit `--after V5,Kdoc`, then send the set id to J3, WF and BT.
-4. **bdev cleanup after U4 lands:**
-   - Delete bdevLegacyCtl and bdevLegacyProc (nothing calls them after U4).
-   - Then convert buf sites to M3's bufTake/bufShare/bufGiveTo when M3 lands, and call bufCapStrict() in the V procs.
-5. Per-proc globals migration (see open issues) together with M's OS migration set.
-6. Optional:
-   - NCQ for AHCI.
-   - More NVMe I/O queues (per-CPU).
-   - An address-list zero-copy op for H.
-   - PIIX IDE, if harnesses keep pc + `fat:rw`.
+1. Resubmit V6 from overlay/V6-rejected (rebase, `w selftest V6 ...`, then `w submit`, same claims).
+2. Watch V3, then V4, then V5, V7, V7b land. V5 has a 30 h-old base: rebase it and run a fresh selftest if R or the gate asks.
+3. Make sure V10 (after V6) lands, then submit V11 (selftest first) and V13 (both claims).
+4. Fix V8 (open bug 1) and submit it --after RC.3,U4,V6.
+5. Port the storage stack onto **layer v1**, which landed 12-16: RC.13 units, RC.15 time, RC.16 hw, RC.19 dev, RC.20, plus RB7.9 rt.fs and RB7.7 rt_str.
+   - Order: bdev, nvme, ahci, storage, fwsvc, fwclient; then fat32, jfs, vfs; then blk (after U4).
+   - Redo virtio.fs and scsi.fs on the layer per RB6's checklist:
+     - modern virtio-pci only; drop the legacy 0x1001 I/O-port path (virtioBlkFind/virtioBlkInitQueue);
+     - replace raw ptrRead/Write, portIn/Out, structAt, cpuMfence and cpuPause with layer calls;
+     - RB6 is building a host modern virtio-blk model, so use tools/hostbuild/meter.sh to get a VM-free host test.
+6. After U4: delete bdevLegacyCtl/Proc. After M3: convert bufs to bufTake/bufShare/bufGiveTo plus bufCapStrict.
+
+## Rulings to keep (from main / RC / the user)
+- **Port DONE** means all of:
+  - hw lint 0;
+  - no certain/likely rows in `--int32-report`;
+  - register blocks, DMA and time go through the layer;
+  - no runtime knowledge outside rt.fs/stubs.fs;
+  - F# units on every dimensioned number.
+- "An int->int64 widening alone is rejected in review."
+- Do NOT invent local helpers; missing layer API goes to RC.
+- User principles: (1) abstract hardware details, (2) assume no compiler/runtime knowledge, (3) use F# units.
+- **Architecture:**
+  - Procs interact only through ring messages and refcounted bufs; no cross-proc closures.
+  - ISRs only set a WaitFlag or wake a waiter.
+  - No proc-heap pointers in module mutables.
+  - GC heaps hold data structures only; bulk data lives in bufs.
+- **rbt freeze:** no new fsc intrinsics or prelude changes, no proc/GC/ctx model changes, no new fake-closure stubs.
+- **Tests:**
+  - Never fall back to another EFI.
+  - Print `EFI: <path> sha256=<16> built=<mtime>`.
+  - `w submit` needs a PASSing `w selftest` of the same set; never use --untested.
+  - Replacing a pending set needs `--replace`.
+  - Removing other tracks' lines needs `REMOVES <track>:<why>` in the desc.
+- **Process:**
+  - Never use /tmp; never use DISPLAY=:1.
+  - No direct shared-tree edits; no git state changes.
+  - Don't edit os/gpu_*.fs, gfx.fs or font.fs.
+  - Kill only by PID, only your own processes.
+  - At most 3 queued b slot commands per track.
+
+## Agreed APIs (unchanged)
+- **fwsvc** (J3/WF/BT):
+  - `fwClientOpen ()`, then `fwLoad reply "vendor/name.bin" timeoutUs`. Returns a buf, or ENOENT -2 / ENOESP -19 / EINVAL -22 / ETOOBIG -27 (>2 MiB) / ETIMEDOUT -110 / EIO -5 / ENOMEM -12.
+  - Names are under ESP:/firmware/.
+  - Kinds 0x0F01/0x0F80; V owns 0x0F00-0x0FFF.
+  - Only FAT32 on NVMe or AHCI is supported.
+- **H VMM:**
+  - Uses GPT "FSCVM-<name>" partitions; waits for partScanDone, then partFindName + bdevOpen.
+  - FLUSH maps to BDEV_FLUSH.
+- **RB8:** chains its kernel.fs port --after V10. V10 keeps these int wrappers until their callers port: vqCtxGet/Set, vqSetDesc(Chain), virtioBlkRead, virtioPciFindCfg, virtioModernInit*, vqInitQueueModern, vqNotifyModern, bgaFbAddr.
+
+## Tools (handoff/V/scratch/)
+- `chaintree.py DEST TRACK[,..]`: materializes the shared tree plus those pending sets and their --after chains, the way w selftest composes them. Good for diffing and building patches against the chain.
+- `bld.sh TREE OUT.efi`: OS compile through `b slot --pe`.
+- `rep.sh TREE FILES`: K's `--int32-report` compiler (trackK/int32rep-fsc/fsc.dll) run on a tree.
+- `rep-ct1.tsv`: the int32 report before the port. Certain+likely rows per file:
+  - jfs 548, bdev 283, vfs 169, storage 162, nvme 137, fwsvc 135, fat32 133, ahci 183, fwclient 43, blk 34;
+  - virtio and scsi are clean after V10/V11.
+- `chainV.sh`, `chainV4.sh`: selftest-then-submit chains (examples). `v8inv.sh`: the V8 smp4 A/B check.
+- `*.desc`: descriptions of V3, V4 and V10.
+- Older dev scripts: build.sh, run.sh, matrix.sh, tfcatch.sh, tools/, repro/.
 
 ## External inputs
-- None. All tests use QEMU NVMe/AHCI with images generated by scripts/storage/mkimg.sh (mtools, mkfs.fat, fsck.fat, python3).
-
-## Files in handoff/V/
-- `overlay/`: V5 + fwsvc, unsubmitted (NOTES.txt explains).
-- `v5-overlay/`: V5 alone.
-- `scratch/`: my dev scripts.
-  - build.sh, run.sh, matrix.sh: they hard-code scratch paths; matrix configs include smp4 and fault-knob runs.
-  - tfcatch.sh: catches triple faults via `-no-shutdown` + `info registers`.
-  - tools/: mkimg/gptmake/verify/mon.py.
-  - repro/: fsc bug repros (op_name_collision.fsx and r3.fsx).
+- None. Tests use QEMU NVMe/AHCI/virtio-scsi and images made with mkfs.fat/mtools/fsck.fat/python3 (scripts/storage/mkimg.sh).

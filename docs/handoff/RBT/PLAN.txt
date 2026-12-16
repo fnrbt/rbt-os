@@ -1,12 +1,11 @@
 RBT SWITCH PLAN (RC, 2026-12-16 ~05:30; approved by main; user direction: "should switch to rbt-compiler")
 Goal: the full OS image built by ../rbt-compiler boots and passes the OS gate (os-gop, os-q35-*, os-kvm-smp1/4, multi-*). Then flip. A whole-image switch with no mixed period; bring-up in subsets via os/files-rbt.txt.
-Status 2026-12-16: S1 PASSED; S2 in progress. Detail and decisions: docs/handoff/RC.md section 9 (9.1 port API, 9.2 raw stubs, 9.3 module-level state).
 Streams:
  W1 rbt AOT front door (RC): relocatable func table, native string literals, multi-file/multi-entry, module mutable globals as data, rbtc CLI.
  W2 intrinsics (agent RB2): (a) [<CompilerIntrinsic>] -> pack builtin mechanism; (b) "os" pack: ptr_*, port_*, cpu_* (~45), mem_copy_words, obj_addr, struct_at; (c) [<Struct>] overlay records + [<Bits N>] bitfields. Then W6 crypto pack.
  W3 runtime + OS execution model (agent RB3): freestanding fsharp_* builtins (~36 the OS uses), per-proc semispace heaps, GC trampoline/heap-exhausted symbols, R14 ctx layout = proc.fs, cleaner scan after Cheney, ctx_*/process_switch/call_closure*, kernel under [<NoAlloc>]. CRITICAL PATH.
  W4 image emission (agent RB4): tools/osimg in the fsc tree, reusing compiler/BootImage.fs: link N AotModules, fill the func table, UEFI PE, boot stub. First test: a LowIR hello-serial -> BOOTX64.EFI -> OVMF headless -> COM1.
- W5 OS source int32-correct: addr.fs/addr_k.fs (RC sets RC..RC.5), owners per docs/handoff/RC/owners.txt, core files by RB7 (as RB8). K keeps fsc --int32-report + --int32 as a migration aid only.
+ W5 OS source int32-correct: R0 addr.fs (RC, queued), P1/P2 by owning tracks, P3 core by RC. K keeps fsc --int32-report + --int32 as a migration aid only.
  W7 nightly front-end coverage over os/*.fs (RC).
 Gates: S1 kernel core boots (W1+W2+W4) -> S2 procs+GC (W3) -> S3 drivers -> S4 ring3+SMP -> S5 full gate, then flip.
 Full message from RC: see main's transcript; RC holds the detail and gives each agent a brief.

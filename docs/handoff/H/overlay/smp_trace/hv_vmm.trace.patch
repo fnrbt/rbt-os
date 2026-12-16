@@ -1,0 +1,128 @@
+--- trackH/ov/os/hv_vmm.fs	2026-12-16 04:02:04.293434062 -0800
++++ trackH/ov_trace/os/hv_vmm.fs	2026-12-16 05:36:49.796850460 -0800
+@@ -1394,6 +1394,48 @@
+     let _ = hvVcpuLoad v
+     ()
+ 
++let vcStateDump (vs: int) (v: int) (la: int) (i: int) =
++    let hz = ptrRead64 (vs + VM_TSCHZ)
++    let dl = ptrRead64 (la + LA_DEADLINE)
++    putS "[HV] vcpu "
++    putd i
++    putS " st: run="
++    putd (ptrRead64 (v + VX_RUNSTATE))
++    putS " halted="
++    putd (ptrRead64 (v + VX_HALTED))
++    putS " if="
++    putd ((hvRflags v >>> 9) &&& 1)
++    putS " irr="
++    putx (bm256High (la + LA_IRR))
++    putS " isr="
++    putx (bm256High (la + LA_ISR))
++    putS " tpr="
++    putx (ptrRead64 (la + LA_TPR))
++    putS " lvtt="
++    putx (ptrRead64 (vLapicLvt la LVT_TIMER))
++    putS " dl_ms="
++    putd (if dl = 0 then -1 else (dl - cpuRdtsc ()) / (hz / 1000))
++    putS " rip="
++    putx (hvRip v)
++    putS " irqwin="
++    putd (ptrRead64 (v + VC_IRQWIN))
++    putS " evinj="
++    putd (hvEventPending v)
++    putS " exits+="
++    putd (ptrRead64 (v + VC_EXITS) - ptrRead64 (vs + 0x7FC8))
++    ptrWrite64 (vs + 0x7FC8) (ptrRead64 (v + VC_EXITS))
++    putS " last="
++    putd (ptrRead64 (v + VC_EXIT))
++    putS " raw="
++    putx (ptrRead64 (v + VC_RAW))
++    putS " q1="
++    putx (ptrRead64 (v + VC_Q1))
++    putS " intr="
++    putx (ptrRead64 (vcVmcb v + 0x60))
++    putS " shadow="
++    putx (ptrRead64 (vcVmcb v + 0x68))
++    nl ()
++
+ // Run until the VMM parks this vCPU (or tells it to exit)
+ let vcLoop (vs: int) (v: int) =
+     let i = ptrRead64 (v + VC_ID)
+@@ -1416,6 +1458,9 @@
+             putd ((top - prevTop) / (hz / 1000))
+             putS " ms\n"
+         prevTop <- top
++        if top - ptrRead64 (vs + 0x7FD0) > hz * 10 then
++            ptrWrite64 (vs + 0x7FD0) top
++            vcStateDump vs v la i
+         let mutable x = ringTryRead down
+         while x <> -1 do
+             hvVcpuOnMsg vs v x
+@@ -1539,6 +1584,7 @@
+     let isW = msgReadI64 m 32
+     let rip = msgReadI64 m 48
+     let mutable r = hvSizeMask size
++    let tr = if kind = HVR_PIO && addr >= 0x3F8 && addr <= 0x3FF then 1 else 0
+     if kind = HVR_PIO then
+         if isW = 1 then hvIoWrite vm addr size value else r <- hvIoRead vm addr size
+     elif kind = HVR_MMIO then
+@@ -1548,6 +1594,13 @@
+         vUartUpdateIrq vm
+     elif kind = HVR_STATS then ptrWrite64 (vm + VM_EXITS) (ptrRead64 (vm + VM_EXITS) + value)
+     vmUartSync vm
++    if tr = 1 then
++        let ix = ptrRead64 (vm + 0x7FF8)
++        let vv = if isW = 1 then value else r
++        let e = (addr - 0x3F8) ||| (isW <<< 4) ||| ((vv &&& 0xFF) <<< 8) ||| ((ptrRead64 (vm + VM_UART) &&& 15) <<< 16) ||| ((ptrRead64 (vm + VM_UART + 56) &&& 1) <<< 24) ||| ((ptrRead64 (vm + VM_UART + 72) &&& 1) <<< 28) ||| ((cpuRdtsc () >>> 20) <<< 32)
++        ptrWrite64 (vm + 0x8000 + (ix &&& 63) * 8) e
++        ptrWrite64 (vm + 0x7FF8) (ix + 1)
++        ptrWrite64 (vm + 0x7FE8) (cpuRdtsc ())
+     if isW = 1 then msgRelease m
+     else
+         msgWriteI64 m 56 r
+@@ -1654,6 +1707,31 @@
+ 
+ // One guest run: START every vCPU, serve until the guest stops (power off,
+ // reset, crash), then PARK them all
++let vmUartTraceDump (vm: int) =
++    let ix = ptrRead64 (vm + 0x7FF8)
++    let hz = ptrRead64 (vm + VM_TSCHZ)
++    putS "[HV] uart trace, newest last, n="
++    putd ix
++    nl ()
++    let mutable k = if ix > 32 then ix - 32 else 0
++    while k < ix do
++        let e = ptrRead64 (vm + 0x8000 + (k &&& 63) * 8)
++        putS "[HV] ut "
++        putS (if (e >>> 4) &&& 1 = 1 then "W" else "R")
++        putd (e &&& 7)
++        putS " v="
++        putx ((e >>> 8) &&& 0xFF)
++        putS " ier="
++        putd ((e >>> 16) &&& 15)
++        putS " thre="
++        putd ((e >>> 24) &&& 1)
++        putS " lvl="
++        putd ((e >>> 28) &&& 1)
++        putS " ago_ms="
++        putd (((cpuRdtsc () >>> 20) - (e >>> 32)) * 1048576 / (hz / 1000))
++        nl ()
++        k <- k + 1
++
+ let vmRun (vm: int) (mode: int) =
+     let n = ptrRead64 (vm + VM_NVCPU)
+     let all = (1 <<< n) - 1
+@@ -1668,6 +1746,12 @@
+         let _ = vmDrainUp vm
+         vmTick vm
+         vmUartSync vm
++        let tnow = cpuRdtsc ()
++        if tnow - ptrRead64 (vm + 0x7FF0) > hz * 10 then
++            ptrWrite64 (vm + 0x7FF0) tnow
++            if tnow - ptrRead64 (vm + 0x7FE8) > hz * 3 && ptrRead64 (vm + 0x7FE0) <> ptrRead64 (vm + 0x7FF8) then
++                ptrWrite64 (vm + 0x7FE0) (ptrRead64 (vm + 0x7FF8))
++                vmUartTraceDump vm
+         if ptrRead64 (vm + VM_STATE) = 0 && ptrRead64 (vm + VM_POWEROFF) = all then
+             hvConsoleLineFlush vm
+             putS "[HV] guest halted with interrupts off (power off)\n"

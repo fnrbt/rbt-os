@@ -1,0 +1,131 @@
+TRACK E STATE (2026-12-16 ~06:10) -- screen recording / H.264 encoder backends
+Scratch: /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackE  (= $E below)
+
+SETS
+- E   = E/1216-041119-144557, SUBMITTED. Recorder + CPU encoder + MP4 + cap_stub; --after J,V5,U4.
+        Selftest PASS (enc_host.sh; test_record.sh virtio). Held in the queue behind M2/V5 (M2 waits on LX).
+        Overlay: $E/set
+- E2  = encoder backend interface v2 (caps/rate negotiation, CQP/CBR/VBR, per-backend selection,
+        enc_svc.fs -> enc_sw.fs, ENC_BACKEND_QEMU=4 const). Overlay: $E/set2 (.wave/delete = os/enc_svc.fs).
+        Selftest RUNNING (log $E/selftest2.out; build has waited >1 h for slots):
+          w selftest E2 $E/set2 --after E --desc "REMOVES E: ..." --test enc_host.sh
+            --test 'test_record.sh virtio cqp' --test 'test_record.sh virtio cbr'
+        On PASS: tools/wave/w submit E $E/set2 --next --desc "<same, with REMOVES E: line>" (same 3 tests).
+- set 3 = qemu paravirtual encoder backend. Overlay: $E/set3:
+          os/enc_qemu.fs, harness/rec/qemuenc.py, os/files.txt (+enc_qemu after enc_sw),
+          os/recorder.fs (recBoot spawns encQemuProc when encQemuFind finds the region),
+          scripts/h264/test_record.sh (BACKEND=4: creates region, runs daemon --until-pid + EXIT trap,
+          adds -object memory-backend-file ... -device ivshmem-plain).
+        NOT yet selftested. Next: selftest --after E2, tests: enc_host.sh, 'test_record.sh virtio cqp',
+        'BACKEND=4 test_record.sh virtio cqp'. Then submit E --next. Q (aeadc555a7b6288ca) offered to run it on its QEMU vs stock.
+        Daemon fixes in it (verified by loopback): -flush_packets 1; no -fflags nobuffer, -framerate (not -r) on input;
+        no sliced-threads override; AU split at AUD + idle flush (select 20 ms). Each AU returns for its own frame in ~35 ms.
+
+VIDEOS (scratchpad/showcase/)
+- sw-virtio/screen.mp4, sw-bochs/screen.mp4: J's C1 desktop, SW (CPU stand-in) encoder, KVM on the borrowed host,
+  1280x800, 150 frames, ~195 s VFR (encoder ~1.3 s/frame). PSNR vs screendump (desktop area): ~43.7 dB Y. Sent to main.
+- qemu-virtio-nv12/screen.mp4: backend=qemu, 150 frames, verify_rec PASS PSNR-Y avg 42.28 min 41.27 dB
+  (harness psnr_seq.py: decoded vs host-kept source by seq). Not real-time: NV12 capture did the CPU CSC in the
+  temporary capture hook (~1.2 s/frame). Sent to main.
+- BGRA run (should be real-time): record_desktop.sh mode 3 (full BGRA; ffmpeg converts on the host).
+  EFI .cache/E-show/q/BOOTX64.EFI (efi 97ea241ddbc53e080bf3, has "[REC] desktop mode=.. infmt=.." trace line).
+  Running as background job; out: showcase/qemu/virtio.out, run dir showcase/qemu/virtio/. Waiting for a VM slot since 05:35.
+  When it finishes: check "[REC] desktop mode=3 infmt=0", "[CAP] start ... fmt=2", REC F pts spacing ~100 ms,
+  psnr_seq line in virtio.out; move to showcase/qemu-virtio-bgra/ (drop src/source-1.raw); send main path + line.
+  Then a bochs run the same way (QENC=1 EFI=... bash rd.sh bochs DIR 3 15 10).
+- Showcase tree: /home/dave/Dev/fsc/.cache/E-show (J's C1 copy + my temporary capture hook in gpu_comp.fs,
+  rec_desktop.fs). NOT for submission: J implements capture in C1 (API agreed with J: CompGrant, CompCaptureStart
+  0x0409, CompEvCaptureFrame, CompCaptureStop 0x040A, bufGive/bufTake, Flags bit0 first frame).
+- Scripts: $E/show/record_desktop.sh (QENC=1 for the qemu backend, NOB=1/NOX=1 for runs off the b vm queue);
+  harness: $E/v2/harness/rec/{qemuenc.py,psnr_seq.py}, $E/v2/harness/h264/sink_extract.py.
+
+SW ENCODER PROFILE (KVM, 1280x800): 0.25 ms/MB total (target 0.1). us/MB: static-test 66, intra 68, search 58,
+  resid 36, syntax 8, intradec 3. Cheap win (not submitted): word-compare static test in $E/v2/os/h264enc.fs
+  (mbStaticFast). No other speed work (user direction).
+
+INT32 PORT (per handoff/RBT/OS_TRACKS.txt + LAYER_NOTICE.txt)
+- Mechanical pass done in $E/p1/os: mp4mux, recorder, enc_proto (+generator $E/p1/scripts/h264/gen_enc_proto.py:
+  32-bit handle fields, int64 Hdr, RawOverlay on structs -> needs --after RC.4), enc_sw, enc_qemu, cap_stub,
+  h264enc (h264enc.k.fs, made by $E/tools/kport.py from h264enc.src.fs + hand fixes).
+- Typecheck tree /home/dave/Dev/fsc/.cache/E-p1 (E-dev2 + RC/RC.2 addr files + p1 files; files.list there);
+  first compile running (out .cache/E-p1/efi.out). RC.3/RC.4 (addr_k.fs / addr.fs) not yet applied there:
+  $E/rc/RC.3.diff, RC.4.diff.
+- STOPPED before helper/units work: LAYER_NOTICE forbids local helpers. Mine to be replaced by v1 layer:
+  kRdI/kWrI (int in 64-bit slots), h264Tsc/csTsc (TSC), recTicks/qeTicks (sync timeouts), recTag/-2-m (2-ring
+  Choose tag), recPutL (int64 print), recPay/csPay/qePay/encPay (msg payload), qeBar2 (BAR2 read).
+- Asked RC (a03f98aecb829e11b): time API (nowUs/syncUs/cycles), 2-ring Choose, int64 print, KPtr fields in
+  RawOverlay records (plan: encoder context as a typed overlay record), ivshmem BAR-as-memory mapping in hw.fs,
+  unit types (us, bytes, px). Awaiting answer. Port sets go --after RC (R0) / RC.4, chained --next after E3.
+
+AGENTS: main; J aafb588f0f6a59392 (compositor/capture); RC a03f98aecb829e11b; Q aeadc555a7b6288ca.
+
+RC ANSWERS (06:15)
+1 time.fs nowUs/syncUs/Deadline; profile in us (cycles() int64<tsc> only on request).
+2 2-ring Choose: DU tags via Wrap (A m / B m) if sync carries values; else per-proc slot + kind tag (N2 convention). RC confirming with RB3.
+3 putdL coming in base.  4 KPtr fields in RawOverlay records: OK, preferred.
+5 hw.fs barMapMem bdf bar : KPtr (prefetchable BAR as memory) -> use for ivshmem.
+6 units: us ms ns bytes pages sectors px hz regoff.
+
+06:25 BGRA full-res run FAILED by design: 1280x800x4 = 4 MiB > 2 MiB buf cap (hook replied -4; needs M3 16 MiB bufs).
+  Rerunning mode 2 (640x400 BGRA, half-scale) via qemu backend -> showcase/qemu/ (bg job).
+  Recorder still printed "started rc=0" on Rc -4: fsc BUG, struct int fields read zero-extended (ptr_read32 =
+  mov eax). Reported to K (a15db7bd048501e49) with a repro. Affects Rc/Sid/Len -1 checks in my protocol and J's.
+
+2 MiB BUF CAP (full-res real-time): fix = M3/1216-023816-3186827 (owner M, ab4c5816c59103eda): bufOrders 13 ->
+  one contiguous buf handle up to 16 MiB (4 MB 1280x800 frame fits), scatter bufChunk* above. Capture shape agreed
+  in J's API (one buf per CompEvCaptureFrame). No local helper. ETA: asked M (M3 held in queue) and J (is C1 --after M3?),
+  answers pending. My consumers (enc_sw, enc_qemu) must walk bufChunks for > 16 MiB frames (port work).
+  J (06:35): C1 is --after JB,L,LU,M3,P,T, built on M3's ipc.fs; one buf per CompEvCaptureFrame (bufAlloc stride*H,
+  chunk-aware copy); -4 only for > 1 GiB; a frame without a buf is skipped (no event), capture continues.
+  CAPTEST passes on virtio + bochs. C1 blocked on L's LU id; J will send the set id. => full-res real-time =
+  C1 + M3 landed + my recorder/qemu backend (no change needed in shape). Owner/ETA: M (M3) + J (C1), ETA pending.
+  M (06:40): M2 rebased standalone (--after M), M3 rebased on it; M2 lands first batch after the rbt wave, M3 the
+  batch after (no clock ETA). Chain my full-res work --after M3 (track name).
+  CORRECTION: a 4 MB buf may be scattered (2x2 MiB chunks) after fragmentation: bufAddr=0, bufIsContig=0.
+  => Consumers must walk bufChunks/bufChunkAddr/bufChunkBytes whenever bufIsContig = 0, not only > 16 MiB.
+  Affects: enc_sw (h264 reads input planes linearly -> copy/convert via chunks into its own contiguous NV12 scratch,
+  allocated once per session), enc_qemu (row copy into the ivshmem slot -> chunk-aware copy), recorder (no pixels).
+  Session-lifetime pools for encoder scratch (allocate once, keep): M's advice.
+  TODO (owner E, set --after M3, cannot build before M3 lands: bufIsContig/bufChunk* are M3 API, not in master):
+  enc_qemu.fs:230/237 and enc_sw.fs:267 read input frames by bufAddr -> if bufIsContig=0, copy per chunk
+  (bufChunks/bufChunkAddr/bufChunkBytes) into the slot / the session NV12 scratch. Pools allocated once per session.
+  Status 08:15: E2 selftest, set3, E-p1 compile, 640x400 qemu run all queued behind the rbt gate (no slots).
+  K: struct int/int16/sbyte sign-extension bug FIXED in set KS (after KU,KV; in selftest). Repro: compiler/tests/test_struct_signed.fsx.
+  No workaround added to E code (only showcase hit it, rc=-4 read as positive); recorder rc checks are correct once KS lands.
+  E-p1 compile #1 (08:37): 1 typecheck error (h264enc 1482 KPtr <> 0 -> <> kptrNull), fixed in p1 + tree; recompiling.
+  E-p1 compile #2 (08:41): rc=0, full tree builds (efi 62d5763179c7e3997297). --int32-report not in the current fsc
+  (K's, not landed); my files are not in RC's int32_report_by_file.tsv (not in master yet). Next: swap local helpers
+  for v1 layer when it lands, then report run, then --next sets after RC/RC.4.
+  09:58 qemu-backend 640x400 BGRA video: showcase/qemu-virtio-bgra640/screen.mp4, verify_rec PASS Y avg 42.88 min 41.78
+  UV min 47.00; NOT real-time: ~1.25 s/frame host wall (frames-1.tsv). Sent to main.
+  Slowness analysis: copy is qword memCopy (not bytes); ivshmem BAR mapped PCD (pageMapIdentityRange 0x13). Fix: map via
+  layer hw.barMapMem (v1, J2 page.fs caching attrs) -- asked RC for the landing set; no hand-rolled PTE bits.
+  Traced profile run queued (task b06p3oqul): E-show + [CAPT]/[QET] traces, out showcase/prof/.
+  RC (10:05): chain enc_qemu --after RC.29 (barMapMem -> pageMapIdentityRangeWbP, PTE 0x3; WB only, mapWc later).
+  Use `barMapMem (pciBarOf bdf 2)` + kRd/kWr/kCopy. Caveat: existing mapping wins -- and gpu_drv fakeGpuTryBindShared
+  already maps every ivshmem BAR UC (bar2=0x38_0000_0000) before magic check; asked RC to rewrite present PTEs or fix probe.
+  RC (10:10): RC.29 overwrites present 4K PTEs (0x13 -> 0x3) + CR3 reload, so barMapMem after the fakegpu probe gives WB
+  for the whole 16 MiB. No probe change needed (optional identity-check cleanup belongs to J). Chain enc_qemu --after RC.29.
+  RC (10:15, main ruled): fakegpu probe fix REQUIRED, owner J (aafb588f0f6a59392): identify own device via PCI config,
+  map only its BAR -> my BAR never pre-mapped. RC.29 remaps present PTEs (this-CPU TLB flush; shootdown needed once APs
+  flagged up -- assigned by main). My plan unchanged: enc_qemu --after RC.29 (consider also --after J's probe set).
+  J (10:25, coordinator rule): ivshmem role = magic at BAR2 offset 0, NOT size. Mine: "FSCQENC1" (u32 0x51435346 "FSCQ")
+  vs fakeGpuMagic 0x46534750 -- distinct. J's probe set: prefilter 1AF4:1110, map via layer, check magic, unmap on
+  mismatch (RC adding layer unmap). enc_qemu rework (set3): for each 1AF4:1110 -> k = barMapMem (pciBarOf bdf 2)
+  [RC.19 dev.fs], check magic, else layer unmap; region access via kRd/kWr/kCopy on KPtr. Chain --after RC.29, RC unmap
+  set, J probe set (ids pending).
+  RC (10:30): unmap is in RC.29 (no separate set): dev.fs `barWithMappingMem (r: Bar) (f: KPtr -> int) : int` -- maps WB,
+  f checks magic, nonzero keeps mapping, else unmaps (unless pre-mapped); `barUnmap r` also exists.
+  enc_qemu find = barWithMappingMem (pciBarOf bdf 2) (fun k -> if kRd32 k 0 = FSCQ then 1 else 0). Chain --after RC.29, J probe.
+  10:35 E2 selftest #2 FAILED at build: OS compile waited for memory 05:40-10:10, never ran (no compile error) -> rerun
+  (out trackE/selftest2.out; old in selftest2.fail1.out). RC: layer offsets are int<bytes>: `kRd32 k 0<bytes>`.
+  10:45 E2 selftest: earlier FAILs/rc147 were R's sweep + SIGSTOP script (R confirmed, fixed). Relaunched detached
+  (setsid, pid 1783784, queue shell 1783789), out trackE/selftest2.out; queued for a general slot.
+  10:55 E2 selftest #3 BUILD FAILED for real: next_rebase 3-way-merged os/files.txt wrongly (overlay base afd6c2c lacks
+  E's block -> merge kept os/enc_svc.fs AND appended enc_sw after recorder; .wave/delete removed enc_svc.fs -> b key
+  FileNotFound). Fix: overlay $E/set2p (= set2 minus files.txt) + --patch $E/files_enc_sw.patch (enc_svc -> enc_sw,
+  applied to the chain's files.txt). Selftest #4 queued (pid 2637786). Submit must use the same --patch.
+  (w quirk worth telling R: an overlay derived from an unlanded --after chain gets a base without the chain, so its
+  files.txt edit is a whole-block insert that git merges as "both added", silently keeping the chain's line.)
+  R (11:00): files.txt mis-merge fixed in w 0cd1803 (+ compose refuses files.txt naming a missing file). --patch
+  workaround still valid; keep it for this selftest/submit.

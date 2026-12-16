@@ -1,9 +1,25 @@
-G3 overlay, baseline bb5b678924e39d87. Files are baseline copies plus G3 hunks:
-- fakegpu/Core/Ppgtt.fs: GtMem.BeginCommand() (page-content cache per command, not per slice) + header comment
-- fakegpu/Core/Cs.fs: mem.BeginCommand() at the top of each command in Cs.run
-- fakegpu/Core/Guc.fs: one log line per WOPCM register write (write-once logic unchanged)
-- fakegpu/Core/Tests/Tests.fs: testWopcm (ADL-S, ADL-P, GOP-only laptop seed)
-State:
-- On the pre-bb5b678 tree these hunks built, passed 769/769 coretests and passed the waitboost/accept_linux runs.
-- NOT yet built on bb5b678.
-Claims and context: ../../G3.md. Diagnostics (not for landing): ../diag/.
+G3 unsubmitted work (2026-12-16 wind-down). Context: ../../G3.md.
+
+1. fakegpu/Core/Ppgtt.fs + fakegpu/Core/Cs.fs  (= set G3f, WITHDRAWN; description in G3f-desc.txt)
+   Full files at baseline bb5b678924e39d87. Change: GtMem.BeginCommand() clears the
+   page-content cache before every command in Cs.run (was: per slice).
+   State: builds; core tests passed 757/0; selftest passed (coretests + gem).
+   WITHDRAWN on purpose: it re-copies a 4 KiB page on every command fetch, which
+   multiplies wall time for spinner-heavy IGT (the igt_gem_bat timeout, see G3.md).
+   Under icount TCG (the gates) guest RAM cannot change during a model call, so it
+   buys nothing there. Do NOT resubmit as is. Redesign first (e.g. re-read only the
+   dwords of MI_COND_BATCH_BUFFER_END / MI_SEMAPHORE_WAIT / BB_START targets, or
+   invalidate at BB_START), and only if a non-icount (KVM) run shows a real miss.
+
+2. mtl/Cs.fs.diff + mtl/Tests.fs.diff  (MTL block 8: MI_UPDATE_GTT; not submitted)
+   Cs.fs.diff is against baseline Cs.fs (bb5b678); B5/B6/B7 do not touch Cs.fs.
+   Tests.fs.diff is against B's MTL overlay Tests.fs (trackB sets/mtl, = B7 pending set).
+   Change: MI_UPDATE_GTT (MI opcode 0x23, 10-bit length = 2 * entries, dw1 = GGTT
+   address of the first entry, then PTE qwords) -> Ggtt.updateEntries (B7 API),
+   then mem.InvalidateTlb(); dropped (logged) from a non-privileged batch.
+   Source: i915 intel_ggtt.c gen8_ggtt_bind_ptes (MTL binds GGTT on BCS0's bind context).
+   Test testUpdateGtt: entries + GSM copy, writes through the new entries, earlier
+   write not redirected, PPGTT-batch MI_UPDATE_GTT has no effect, no engine error.
+   State: NOT BUILT. B's MTL overlay also needs G6's DG2 files (Dg2Display, ctrlSurfCopy),
+   so the tree did not compile. Build after G6 + B5 + B6 + B7 land; submit --after B7
+   (or plain if B7 has landed). Claims: core tests; gem.

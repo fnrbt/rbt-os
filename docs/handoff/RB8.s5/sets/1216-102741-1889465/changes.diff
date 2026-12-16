@@ -1,0 +1,108 @@
+--- a/os/pci.fs
++++ b/os/pci.fs
+@@ -7,17 +7,17 @@
+ 
+ let picDisable () =
+     // Remap first (so spurious IRQs don't hit exception vectors)
+-    portOut8 0x20 0x11; ioWait ()
+-    portOut8 0xA0 0x11; ioWait ()
+-    portOut8 0x21 32;   ioWait ()
+-    portOut8 0xA1 40;   ioWait ()
+-    portOut8 0x21 0x04; ioWait ()
+-    portOut8 0xA1 0x02; ioWait ()
+-    portOut8 0x21 0x01; ioWait ()
+-    portOut8 0xA1 0x01; ioWait ()
++    ioWr8 (ioPortOf 0x20) 0<regoff> 0x11; ioWait ()
++    ioWr8 (ioPortOf 0xA0) 0<regoff> 0x11; ioWait ()
++    ioWr8 (ioPortOf 0x21) 0<regoff> 32;   ioWait ()
++    ioWr8 (ioPortOf 0xA1) 0<regoff> 40;   ioWait ()
++    ioWr8 (ioPortOf 0x21) 0<regoff> 0x04; ioWait ()
++    ioWr8 (ioPortOf 0xA1) 0<regoff> 0x02; ioWait ()
++    ioWr8 (ioPortOf 0x21) 0<regoff> 0x01; ioWait ()
++    ioWr8 (ioPortOf 0xA1) 0<regoff> 0x01; ioWait ()
+     // Mask ALL IRQs on both PICs
+-    portOut8 0x21 0xFF
+-    portOut8 0xA1 0xFF
++    ioWr8 (ioPortOf 0x21) 0<regoff> 0xFF
++    ioWr8 (ioPortOf 0xA1) 0<regoff> 0xFF
+ 
+ // ============================================================================
+ // ACPI discovery (real-hardware bring-up)
+@@ -518,8 +518,8 @@
+ // QEMU fw_cfg (debug knobs): `-fw_cfg name=opt/fsc/debug,string=<mode>`.
+ // Absent on real hardware (signature check fails) -> mode 0.
+ // ============================================================================
+-let fwcfgSel (key: int) = portOut16 0x510 key
+-let fwcfgByte () = portIn8 0x511 &&& 0xFF
++let fwcfgSel (key: int) = ioWr16 (ioPortOf 0x510) 0<regoff> key
++let fwcfgByte () = ioRd8 (ioPortOf 0x511) 0<regoff> &&& 0xFF
+ 
+ let fwcfgBE (n: int) =
+     let mutable v = 0
+@@ -578,7 +578,7 @@
+ let pwrSpin (n: int) =
+     let mutable i = 0
+     while i < n do
+-        let _ = portIn8 0x80
++        let _ = ioRd8 (ioPortOf 0x80) 0<regoff>
+         i <- i + 1
+ 
+ let pwrZeroIdtr : int[] = Array.zeroCreate 2
+@@ -586,8 +586,8 @@
+ // FADT RESET_REG (I/O, memory or PCI config 0:dev.fn), else 0
+ let acpiResetViaReg () =
+     if acpiResetSup = 1 then
+-        if acpiResetSpace = 1 then portOut8 acpiResetAddr acpiResetVal
+-        if acpiResetSpace = 0 && acpiResetAddr <> 0 then ptrWrite8 acpiResetAddr acpiResetVal
++        if acpiResetSpace = 1 then ioWr8 (ioPortOf acpiResetAddr) 0<regoff> acpiResetVal
++        if acpiResetSpace = 0 && acpiResetAddr <> 0 then mmioWr8 (mmioOf (int64 acpiResetAddr)) 0 acpiResetVal
+         if acpiResetSpace = 2 then
+             let dev = (acpiResetAddr >>> 32) &&& 0x1F
+             let fn = (acpiResetAddr >>> 16) &&& 7
+@@ -600,9 +600,9 @@
+ // Keyboard-controller pulse of the reset line
+ let kbcReset () =
+     let mutable g = 0
+-    while (portIn8 0x64 &&& 2) <> 0 && g < 100000 do
++    while (ioRd8 (ioPortOf 0x64) 0<regoff> &&& 2) <> 0 && g < 100000 do
+         g <- g + 1
+-    portOut8 0x64 0xFE
++    ioWr8 (ioPortOf 0x64) 0<regoff> 0xFE
+     pwrSpin 500000
+ 
+ // Reset: FADT register -> 8042 -> PCI reset port 0xCF9 -> triple fault
+@@ -611,9 +611,9 @@
+     putS "[PWR] reboot\n"
+     acpiResetViaReg ()
+     kbcReset ()
+-    portOut8 0xCF9 0x02
++    ioWr8 (ioPortOf 0xCF9) 0<regoff> 0x02
+     pwrSpin 10
+-    portOut8 0xCF9 0x06
++    ioWr8 (ioPortOf 0xCF9) 0<regoff> 0x06
+     pwrSpin 500000
+     cpuLidt (objAddr pwrZeroIdtr + 16)   // empty IDT: the next fault triple-faults
+     cpuUd2 ()
+@@ -621,17 +621,17 @@
+ // SCI_EN: hand power management to the OS (needed before SLP_EN on some boards)
+ let acpiEnterAcpiMode () =
+     if acpiPm1aCnt <> 0 && acpiSmiCmd <> 0 && acpiEnableVal <> 0 then
+-        if (portIn16 acpiPm1aCnt &&& 1) = 0 then
+-            portOut8 acpiSmiCmd acpiEnableVal
++        if (ioRd16 (ioPortOf acpiPm1aCnt) 0<regoff> &&& 1) = 0 then
++            ioWr8 (ioPortOf acpiSmiCmd) 0<regoff> acpiEnableVal
+             let mutable g = 0
+-            while (portIn16 acpiPm1aCnt &&& 1) = 0 && g < 3000 do
++            while (ioRd16 (ioPortOf acpiPm1aCnt) 0<regoff> &&& 1) = 0 && g < 3000 do
+                 pwrSpin 1000
+                 g <- g + 1
+ 
+ let acpiSleepWrite (port: int) (typ: int) =
+     if port <> 0 then
+-        let v = portIn16 port &&& ~~~0x3C00
+-        portOut16 port (v ||| ((typ &&& 7) <<< 10) ||| 0x2000)
++        let v = ioRd16 (ioPortOf port) 0<regoff> &&& ~~~0x3C00
++        ioWr16 (ioPortOf port) 0<regoff> (v ||| ((typ &&& 7) <<< 10) ||| 0x2000)
+ 
+ // S5 soft-off. Returns only on failure.
+ let acpiPoweroff () =

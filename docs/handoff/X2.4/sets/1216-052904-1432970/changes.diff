@@ -1,0 +1,180 @@
+--- a/fakewifi/Mt7922/Core/Scan.fs
++++ b/fakewifi/Mt7922/Core/Scan.fs
+@@ -37,6 +37,8 @@
+     let mutable seqCtl = 0
+     let mutable scans = 0
+     let mutable probesSent = 0
++    let mutable probes6g = 0          // probe requests sent on 6 GHz (PSC only)
++    let mutable passive6g = 0         // non-PSC 6 GHz channel visits (passive)
+     // scheduled scan
+     let mutable schedReq : ScanReq option = None
+     let mutable schedMatch : byte[] list = []
+@@ -147,19 +149,29 @@
+                 let chan = Channel.make band ch
+                 radio.SetScanChannel(Some chan)
+                 let flags = radio.ChanFlags(band, ch)
+-                let passive = not req.Active || flags &&& 2u <> 0u || flags &&& 8u <> 0u
+-                let dwell = if req.DwellMs > 0 then req.DwellMs elif passive then 110 else 40
++                // 6 GHz (802.11ax-2021 26.17.2.3): probe requests only on preferred scanning
++                // channels, and only after the probe delay (20 TU) in which unsolicited probe
++                // responses / FILS discovery may arrive; other 6 GHz channels are scanned passively
++                // (mt7921 passes no RNR-derived BSSID list that would allow a directed probe).
++                let is6g = band = Band.B6G
++                let psc = is6g && ch % 16 = 5
++                if is6g && not psc then passive6g <- passive6g + 1
++                let passive = not req.Active || flags &&& 2u <> 0u || flags &&& 8u <> 0u || (is6g && not psc)
++                let dwell = if req.DwellMs > 0 then req.DwellMs elif passive then 110 else (if is6g then 60 else 40)
+                 if not passive then
+                     let ssids = if req.Ssids.IsEmpty then [ [||] ] else req.Ssids
+                     let n = max 1 req.ProbeNum
+-                    clock.Schedule(clock.NowNs() + 2_000_000L, fun () ->
++                    let probeDelayNs = if is6g then 20_480_000L else 2_000_000L
++                    clock.Schedule(clock.NowNs() + probeDelayNs, fun () ->
+                         if cur.IsSome && radio.Tuned = Some chan then
+                             for s in ssids do
+                                 for _ in 1 .. n do
+                                     let f = probeReq req band ch s
+                                     let rate = if band = Band.B2G4 then Legacy 1000 else Legacy 6000
+                                     match radio.Transmit(f, rate, true, 1) with
+-                                    | Some _ -> probesSent <- probesSent + 1
++                                    | Some _ ->
++                                        probesSent <- probesSent + 1
++                                        if is6g then probes6g <- probes6g + 1
+                                     | None -> ()) |> ignore
+                 completed <- completed + 1
+                 timer <- clock.Schedule(clock.NowNs() + int64 dwell * 1_000_000L, fun () -> timer <- null; visit ())
+@@ -177,6 +189,10 @@
+         radio.Scanning <- true
+         radio.ScanAddr <- (match req.RandomMac with Some m -> m | None -> null)
+         log 0 ($"""{(if req.Sched then "sched " else "")}scan {req.SeqNum}: {(if req.Active then "active" else "passive")} {chans.Length} channels, ssids [{String.Join(",", req.Ssids |> List.map Text.Encoding.UTF8.GetString)}], ies {req.Ies.Length}B{(if req.RandomMac.IsSome then ", random MAC" else "")}""")
++        let six = chans |> List.filter (fun (b, _) -> b = Band.B6G) |> List.map snd
++        if not six.IsEmpty then
++            let npsc = six |> List.filter (fun c -> c % 16 = 5) |> List.length
++            log 0 ($"scan {req.SeqNum}: 6 GHz channels [{String.Join(',', six)}] ({npsc} PSC, {six.Length - npsc} non-PSC)")
+         // the firmware starts after it has processed the command
+         timer <- clock.Schedule(clock.NowNs() + 1_000_000L, fun () -> timer <- null; visit ())
+ 
+@@ -294,4 +310,4 @@
+         cur <- None; schedOn <- false; schedReq <- None
+         radio.Scanning <- false
+ 
+-    member _.Summary() = $"scans={scans}"
++    member _.Summary() = $"scans={scans} probes6g={probes6g} passive6g={passive6g}"
+--- a/fakewifi/Mt7922/harness/mt7922_guest.sh
++++ b/fakewifi/Mt7922/harness/mt7922_guest.sh
+@@ -3,6 +3,8 @@
+ # result lines that mt7922_verdict.py parses.  TESTS = space list.
+ has() { case " $TESTS " in *" $1 "*) return 0;; esac; return 1; }
+ say() { echo "[t] $*"; }
++# model control through the host bridge (mt7922_ctl.py follows the serial log)
++ctl() { echo "[ctl] $*"; sleep 3; }
+ 
+ load_stack() {
+     for m in ccm cmac libarc4 cfg80211 mac80211 mt76 mt76-connac-lib mt792x-lib mt7921-common; do
+@@ -83,6 +85,39 @@
+     fi
+ fi
+ 
++# ---- 6 GHz preferred scanning channels. mt792x sets WIPHY_FLAG_SPLIT_SCAN_6GHZ, so cfg80211
++# scans 6 GHz in a separate request; with this kernel that request holds only PSC channels
++# (plus RNR-reported ones) whether or not the co-located flag is set; a non-PSC channel is only
++# scanned when asked for by frequency. fsc-6g sits on PSC 37 (6135 MHz), fsc-6g-np on non-PSC
++# 9 (5995 MHz). (The idle radio parks on 6 GHz ch 1, so the non-PSC AP must not be there.)
++if has psc; then
++    ip link set $IF up
++    iw reg get | grep -q 'country US' || { iw reg set US; i=0; while [ $i -lt 20 ] && ! iw reg get | grep -q 'country US'; do sleep 1; i=$((i + 1)); done; sleep 2; }
++    psc_scan() {  # $1 = out file, rest = scan arguments; retries while the scan is busy
++        out=$1; shift
++        n=0
++        while [ $n -lt 3 ]; do
++            iw dev $IF scan "$@" >$out 2>&1 && break
++            sleep 2; n=$((n + 1))
++        done
++    }
++    has_f() { grep -q "freq: $2\(\.0\)\?\$" $1; }
++    psc_scan /tmp/scanc flush coloc
++    psc_scan /tmp/scanp flush
++    psc_scan /tmp/scanq flush freq 5995
++    c37=0; c9=0; p37=0; p9=0; q9=0
++    has_f /tmp/scanc 6135 && c37=1; has_f /tmp/scanc 5995 && c9=1
++    has_f /tmp/scanp 6135 && p37=1; has_f /tmp/scanp 5995 && p9=1
++    has_f /tmp/scanq 5995 && q9=1
++    ctl status
++    if [ $c37 = 1 ] && [ $c9 = 0 ] && [ $p37 = 1 ] && [ $p9 = 0 ] && [ $q9 = 1 ]; then
++        say "psc OK coloc + plain scan: PSC 6135 found, non-PSC 5995 not scanned; freq 5995 scan: found"
++    else
++        say "psc FAIL coloc 6135=$c37 5995=$c9 (want 1/0), plain 6135=$p37 5995=$p9 (want 1/0), freq-5995 scan $q9 (want 1)"
++        grep -E '^BSS |freq:|SSID:' /tmp/scanc /tmp/scanp /tmp/scanq | head -30
++    fi
++fi
++
+ # ---- association (wpa_supplicant) + DHCP + ping
+ cat >/bin/udhcpc.sh <<'EOS'
+ #!/bin/sh
+@@ -169,7 +204,6 @@
+ 	scan_ssid=1
+ }'
+ 
+-ctl() { echo "[ctl] $*"; sleep 3; }
+ bssid_now() { wpa_cli -i $IF status 2>/dev/null | sed -n 's/^bssid=//p'; }
+ ping_gw() {  # $1 = count; prints received count
+     gw=$(ip route | sed -n 's/^default via \([0-9.]*\).*/\1/p')
+--- a/fakewifi/Mt7922/harness/mt7922_verdict.py
++++ b/fakewifi/Mt7922/harness/mt7922_verdict.py
+@@ -104,7 +104,7 @@
+     t = {}
+     for m in re.finditer(r"^\[t\] (\S+) (\S+)(.*)$", serial, re.M):
+         t.setdefault(m.group(1), []).append((m.group(2), m.group(3).strip()))
+-    for name in ["probe", "up", "scan", "scan6g", "connect", "dhcp", "ping", "wpa2", "wpa3", "roam", "ps", "rfkill", "reload", "rmmod"]:
++    for name in ["probe", "up", "scan", "scan6g", "psc", "connect", "dhcp", "ping", "wpa2", "wpa3", "roam", "ps", "rfkill", "reload", "rmmod"]:
+         key = name
+         if name == "rmmod":
+             if "reload" not in tests:
+@@ -124,6 +124,25 @@
+         if not re.search(r"\[t\] scan6g OK .*freq: ?6135", serial):
+             res["scan6g"] = {"verdict": "FAIL", "detail": "6 GHz AP (6g:37, 6135 MHz) not in the scan"}
+ 
++    if "psc" in tests and res.get("psc", {}).get("verdict") == "PASS":
++        # the firmware must have been handed PSC-only 6 GHz lists (co-located / plain scan) and a
++        # non-PSC channel only on request, which it scanned passively (no probe requests there)
++        six = re.findall(r"scan \d+: 6 GHz channels \[[^\]]*\] \((\d+) PSC, (\d+) non-PSC\)", model)
++        psc_only = any(int(a) > 0 and int(b) == 0 for a, b in six)
++        nonpsc = any(int(b) > 0 for a, b in six)
++        st = [l for l in model.splitlines() if "status: " in l and "passive6g=" in l]
++        m = re.search(r"probes6g=(\d+) passive6g=(\d+)", st[-1]) if st else None
++        why = []
++        if not psc_only:
++            why.append("no PSC-only 6 GHz scan request reached the firmware")
++        if not nonpsc:
++            why.append("the requested non-PSC channel never reached the firmware")
++        if not m or int(m.group(2)) == 0:
++            why.append("no passive non-PSC 6 GHz channel visit")
++        if why:
++            res["psc"] = {"verdict": "FAIL", "detail": "; ".join(why)}
++        else:
++            res["psc"]["detail"] += f" [fw 6 GHz probes={m.group(1)} (PSC only), passive non-PSC visits={m.group(2)}]"
+     if "ps" in tests and res.get("ps", {}).get("verdict") == "PASS":
+         st = [l for l in model.splitlines() if "status: " in l and "ps dozes=" in l]
+         kv = {}
+--- a/fakewifi/Mt7922/harness/run_mt7922.sh
++++ b/fakewifi/Mt7922/harness/run_mt7922.sh
+@@ -40,9 +40,16 @@
+ LOG="$W/serial.log"
+ MAC="${MAC:-00:0a:f5:79:22:01}"
+ ENV_SPEC="${ENV_SPEC:-}"
+-# roam needs two APs of one ESS: the default environment plus fsc-roam on ch 1 (strong) and ch 44 (weaker)
+-if [[ -z "$ENV_SPEC" && " $TESTS " == *" roam "* ]]; then
+-    ENV_SPEC="ssid=fsc-open,ch=6,sec=open,bssid=02:f5:c0:00:00:01;ssid=fsc-wpa2,ch=36,sec=wpa2:fsc-passphrase,bssid=02:f5:c0:00:00:02;ssid=fsc-wpa3,ch=149,sec=wpa3:fsc-sae-password,bssid=02:f5:c0:00:00:03;ssid=fsc-6g,ch=6g:37,sec=wpa3:fsc-sae-password,bssid=02:f5:c0:00:00:04,pwe=1;ssid=fsc-roam,ch=1,sec=wpa2:fsc-passphrase,bssid=02:f5:c0:00:01:01,power=20;ssid=fsc-roam,ch=44,sec=wpa2:fsc-passphrase,bssid=02:f5:c0:00:01:02,power=12"
++# The default environment (Air DefaultSpec: open/wpa2/wpa3 + a 6 GHz AP on PSC channel 37),
++# extended per test: roam needs two APs of one ESS (fsc-roam on ch 1 strong, ch 44 weaker);
++# psc needs a 6 GHz AP on a non-PSC channel: ch 9 (5995 MHz), not ch 1, where the idle radio
++# parks (mac80211's default chandef) and would hear its beacons outside any scan.
++BASE_ENV="ssid=fsc-open,ch=6,sec=open,bssid=02:f5:c0:00:00:01;ssid=fsc-wpa2,ch=36,sec=wpa2:fsc-passphrase,bssid=02:f5:c0:00:00:02;ssid=fsc-wpa3,ch=149,sec=wpa3:fsc-sae-password,bssid=02:f5:c0:00:00:03;ssid=fsc-6g,ch=6g:37,sec=wpa3:fsc-sae-password,bssid=02:f5:c0:00:00:04,pwe=1"
++if [[ -z "$ENV_SPEC" ]]; then
++    EXTRA=""
++    [[ " $TESTS " == *" roam "* ]] && EXTRA="$EXTRA;ssid=fsc-roam,ch=1,sec=wpa2:fsc-passphrase,bssid=02:f5:c0:00:01:01,power=20;ssid=fsc-roam,ch=44,sec=wpa2:fsc-passphrase,bssid=02:f5:c0:00:01:02,power=12"
++    [[ " $TESTS " == *" psc "* ]] && EXTRA="$EXTRA;ssid=fsc-6g-np,ch=6g:9,sec=wpa3:fsc-sae-password,bssid=02:f5:c0:00:00:05,pwe=1"
++    [[ -n "$EXTRA" ]] && ENV_SPEC="$BASE_ENV$EXTRA"
+ fi
+ 
+ KC="$REPO/fakegpu/runs/.kernel/vmlinuz-$KVER"

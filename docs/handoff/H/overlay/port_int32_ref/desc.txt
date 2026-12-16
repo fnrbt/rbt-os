@@ -1,0 +1,11 @@
+Hypervisor int32 port (track H, RBT brief): vmx.fs, hv_dev.fs, hv_virtio.fs and hv_vmm.fs move to RC's addr.fs types. VM, vCPU, LAPIC, slot, queue and guest-RAM host pointers are KPtr (kAdd/kRd*/kWr*). Host-physical addresses are PAddr (NPT/EPT, VMCB/VMCS, VMXON). Guest-physical and linear addresses, register images, TSC, MSR values, ICR, RTEs, MMIO/port values and virtio features are int64. Rings and msgs stay int; their 64-bit fields go through hvMsgRdL/hvMsgWrL. Behaviour is unchanged under fsc. It also fixes the int32 hazards the port exposed:
+- fw_cfg sel|size<<16 packing (now int64);
+- boot page-table and GDT constants;
+- tscPerUs*1e6;
+- CPUID results with bit 31 set (now zero-extended);
+- MSR >>> on 0xC001xxxx / >= 0x80000000 (now masked);
+- -1 "not local" sentinels vs all-ones reads;
+- unsigned initrd_addr_max;
+- the MMIO decode packing (opsize moved to bits 20..23).
+It also fixes a use-after-free of VM_TSCHZ after vmTeardown in hvVmmProc. There are no new intrinsics and no new stub call sites; the existing callClosure1/callRaw0 sites are wrapped in hvCall1/hvCall0, ready for RB3's callRaw*. Tested on the nested-SVM pool (KVM) under fsc: Linux to a shell (HVSHELL-42), powered off, teardown free pages OK; the test guest PASS.
+REMOVES H: H's own hypervisor lines in these 4 files, rewritten for int32 (ptrRead/ptrWrite on int addresses -> kRd/kWr on KPtr, int -> int64/PAddr).

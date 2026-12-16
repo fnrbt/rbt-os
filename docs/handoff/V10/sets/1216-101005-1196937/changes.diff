@@ -1,0 +1,717 @@
+--- a/os/kernel.fs
++++ b/os/kernel.fs
+@@ -131,10 +131,7 @@
+     putS "[BLK] Not found\n"
+ 
+ // --- Init generalized virtqueue context (needed before SCSI/NET init) ---
+-if vqCtxBase = 0 then
+-    vqCtxBase <- pageAllocContiguous 1
+-    if vqCtxBase <> 0 then
+-        memzero vqCtxBase 4096
++vqCtxInit ()
+ 
+ // --- Find and init virtio-scsi ---
+ virtioScsiFind ()
+--- a/os/virtio.fs
++++ b/os/virtio.fs
+@@ -4,9 +4,16 @@
+ // ============================================================================
+ // Virtio-blk PCI discovery + initialization
+ // ============================================================================
++// int32 port (track V, RC.md 9.1): every address here is typed (os/addr.fs).
++// Ring memory and the per-queue context table are KPtr raw pages; descriptor
++// addresses are DmaAddr; modern-transport registers are MmioBase. The int-
++// address entry points (vqSetDesc, vqSetDescChain, virtioBlkRead,
++// virtioPciFindCfg, virtioModernInit*, vqInitQueueModern, vqNotifyModern,
++// vqCtxGet/vqCtxSet, bgaFbAddr) stay as thin wrappers for callers that are
++// not yet ported (net, gpu, vmx, kernel); new code uses the typed twins.
+ 
+ // Virtio PCI vendor ID = 0x1AF4, block device ID = 0x1001
+-let mutable vblkBar0 = 0
++let mutable vblkBar0 = 0          // legacy I/O port base
+ let mutable vblkBus = 0
+ let mutable vblkDev = 0
+ let mutable vblkFunc = 0
+@@ -21,11 +28,21 @@
+         vblkFunc <- pciFnOf i
+         vblkFound <- 1
+ 
++// Page count -> contiguous zeroed pages (KPtr; kptrNull when out of memory).
++// (addr_k.fs's pageAllocContiguousK comes later in files.txt.)
++let vqAllocPages (pages: int) : KPtr =
++    let mem = kptrOf (int64 (pageAllocContiguous pages))
++    if mem <> kptrNull then kZero mem (pages * 4096)
++    mem
++
++// Page frame number of a ring page, for the legacy QUEUE_PFN register.
++let vqPfn (k: KPtr) : int = int (dmaRaw (dmaOfKva k) >>> 12)
++
+ // Virtqueue layout for a single queue (queue 0, size 128)
+ // We allocate contiguous pages for descriptors + avail + used rings.
+-let mutable vqDescBase = 0     // descriptor table base address
+-let mutable vqAvailBase = 0    // available ring base
+-let mutable vqUsedBase = 0     // used ring base
++let mutable vqDescBase : KPtr = kptrNull     // descriptor table base address
++let mutable vqAvailBase : KPtr = kptrNull    // available ring base
++let mutable vqUsedBase : KPtr = kptrNull     // used ring base
+ let mutable vqSize = 0         // queue size
+ let mutable vqFreeHead = 0     // head of free descriptor list
+ let mutable vqAvailIdx = 0     // next available ring index
+@@ -34,6 +51,10 @@
+ // Descriptor: 16 bytes each: addr(8) + len(4) + flags(2) + next(2)
+ // Available ring: flags(2) + idx(2) + ring[size](2 each) + used_event(2)
+ // Used ring: flags(2) + idx(2) + ring[size](elem=id(4)+len(4)) + avail_event(2)
++
++// Byte offset of the used ring: after desc + avail, rounded up to 4096.
++let vqUsedOff (size: int) = (16 * size + 6 + 2 * size + 4095) &&& ~~~4095
++let vqPages (size: int) = (16 * size + 6 + 2 * size + 6 + 8 * size + 4096 + 4095) / 4096
+ 
+ let virtioBlkInitQueue () =
+     let nb = vblkBar0
+@@ -42,40 +63,25 @@
+     vqSize <- portIn16 (nb + 0x0C) &&& 0xFFFF
+     if vqSize = 0 then ()
+     else
+-        // Allocate aligned memory for virtqueue
+-        // Desc table: 16 * size, Avail ring: 6 + 2*size, Used ring: 6 + 8*size
+-        let descBytes = 16 * vqSize
+-        let availBytes = 6 + 2 * vqSize
+-        let usedBytes = 6 + 8 * vqSize
+-        let totalBytes = descBytes + availBytes + usedBytes + 4096  // extra padding
+-        let pages = (totalBytes + 4095) / 4096
+-        let mem = pageAllocContiguous pages
+-        if mem <> 0 then
+-            // Zero the memory
+-            let mutable off = 0
+-            while off < pages * 4096 do
+-                ptrWrite64 (mem + off) 0
+-                off <- off + 8
+-
++        let mem = vqAllocPages (vqPages vqSize)
++        if mem <> kptrNull then
+             vqDescBase <- mem
+-            vqAvailBase <- mem + descBytes
+-            vqUsedBase <- vqAvailBase + availBytes
+-            // Align used ring to 4096
+-            vqUsedBase <- (vqUsedBase + 4095) &&& ~~~4095
++            vqAvailBase <- kAdd mem (16 * vqSize)
++            vqUsedBase <- kAdd mem (vqUsedOff vqSize)
+ 
+             // Initialize free list: each descriptor's next points to i+1
+             let mutable i = 0
+             while i < vqSize - 1 do
+                 // next field at offset 14 in each 16-byte descriptor
+-                ptrWrite16 (vqDescBase + i * 16 + 14) (i + 1)
++                kWr16 vqDescBase (i * 16 + 14) (i + 1)
+                 i <- i + 1
+-            ptrWrite16 (vqDescBase + (vqSize - 1) * 16 + 14) 0xFFFF  // end of list
++            kWr16 vqDescBase ((vqSize - 1) * 16 + 14) 0xFFFF  // end of list
+             vqFreeHead <- 0
+             vqAvailIdx <- 0
+             vqLastUsed <- 0
+ 
+             // Tell device the queue address (page-aligned PFN)
+-            portOut32 (nb + 0x08) (mem / 4096)
++            portOut32 (nb + 0x08) (vqPfn mem)
+ 
+ // ============================================================================
+ // Virtio-blk I/O
+@@ -89,30 +95,38 @@
+     if vqFreeHead = 0xFFFF then -1
+     else
+         let idx = vqFreeHead
+-        vqFreeHead <- ptrRead16 (vqDescBase + idx * 16 + 14) &&& 0xFFFF
++        vqFreeHead <- kRd16 vqDescBase (idx * 16 + 14) &&& 0xFFFF
+         idx
+ 
+ // Free a descriptor back to free list
+ let vqFreeDesc (idx: int) =
+-    ptrWrite16 (vqDescBase + idx * 16 + 14) vqFreeHead
++    kWr16 vqDescBase (idx * 16 + 14) vqFreeHead
+     vqFreeHead <- idx
++
++// One 16-byte descriptor in table `tbl`.
++let vqWriteDesc (tbl: KPtr) (idx: int) (a: DmaAddr) (len: int) (flags: int) (next: int) =
++    let d = kAdd tbl (idx * 16)
++    kWr64 d 0 (dmaRaw a)
++    kWr32 d 8 len
++    kWr16 d 12 flags
++    kWr16 d 14 next
+ 
+ // Submit a read request for one 512-byte sector
+ // Returns 1 on success, 0 on failure
+-let mutable blkReqBuf = 0   // 16 bytes for request header
+-let mutable blkStatusBuf = 0 // 1 byte for status
+-
+-let virtioBlkRead (sector: int) (dataBuf: int) =
+-    if blkReqBuf = 0 then
+-        blkReqBuf <- pageAlloc ()
+-        blkStatusBuf <- blkReqBuf + 512  // reuse same page
++let mutable blkReqBuf : KPtr = kptrNull   // 16 bytes for request header
++let mutable blkStatusBuf : KPtr = kptrNull // 1 byte for status
++
++let virtioBlkReadK (sector: int64) (dataBuf: KPtr) =
++    if blkReqBuf = kptrNull then
++        blkReqBuf <- kptrOf (int64 (pageAlloc ()))
++        blkStatusBuf <- kAdd blkReqBuf 512  // reuse same page
+     // Write request header: type=0 (read), reserved=0, sector
+-    ptrWrite32 blkReqBuf 0          // type = VIRTIO_BLK_T_IN (read)
+-    ptrWrite32 (blkReqBuf + 4) 0    // reserved
+-    ptrWrite64 (blkReqBuf + 8) sector  // sector number
++    kWr32 blkReqBuf 0 0          // type = VIRTIO_BLK_T_IN (read)
++    kWr32 blkReqBuf 4 0          // reserved
++    kWr64 blkReqBuf 8 sector     // sector number
+ 
+     // Write status byte = 0xFF (will be overwritten by device)
+-    ptrWrite8 blkStatusBuf 0xFF
++    kWr8 blkStatusBuf 0 0xFF
+ 
+     // Allocate 3 descriptors
+     let d0 = vqAllocDesc ()
+@@ -120,30 +134,17 @@
+     let d2 = vqAllocDesc ()
+     if d0 < 0 || d1 < 0 || d2 < 0 then 0
+     else
+-        // Descriptor 0: request header (device-readable)
+-        ptrWrite64 (vqDescBase + d0 * 16) blkReqBuf      // addr
+-        ptrWrite32 (vqDescBase + d0 * 16 + 8) 16          // len
+-        ptrWrite16 (vqDescBase + d0 * 16 + 12) 1          // flags: NEXT
+-        ptrWrite16 (vqDescBase + d0 * 16 + 14) d1         // next
+-
+-        // Descriptor 1: data buffer (device-writable)
+-        ptrWrite64 (vqDescBase + d1 * 16) dataBuf          // addr
+-        ptrWrite32 (vqDescBase + d1 * 16 + 8) 512          // len
+-        ptrWrite16 (vqDescBase + d1 * 16 + 12) 3           // flags: NEXT | WRITE
+-        ptrWrite16 (vqDescBase + d1 * 16 + 14) d2          // next
+-
+-        // Descriptor 2: status byte (device-writable)
+-        ptrWrite64 (vqDescBase + d2 * 16) blkStatusBuf     // addr
+-        ptrWrite32 (vqDescBase + d2 * 16 + 8) 1            // len
+-        ptrWrite16 (vqDescBase + d2 * 16 + 12) 2           // flags: WRITE (no NEXT)
+-        ptrWrite16 (vqDescBase + d2 * 16 + 14) 0           // next (unused)
++        // header (device-readable) -> data (NEXT | WRITE) -> status (WRITE)
++        vqWriteDesc vqDescBase d0 (dmaOfKva blkReqBuf) 16 1 d1
++        vqWriteDesc vqDescBase d1 (dmaOfKva dataBuf) 512 3 d2
++        vqWriteDesc vqDescBase d2 (dmaOfKva blkStatusBuf) 1 2 0
+ 
+         // Add to available ring
+         let availRingOff = 4 + (vqAvailIdx &&& (vqSize - 1)) * 2
+-        ptrWrite16 (vqAvailBase + availRingOff) d0
++        kWr16 vqAvailBase availRingOff d0
+         cpuMfence ()
+         vqAvailIdx <- vqAvailIdx + 1
+-        ptrWrite16 (vqAvailBase + 2) vqAvailIdx  // update avail idx
++        kWr16 vqAvailBase 2 vqAvailIdx  // update avail idx
+         cpuMfence ()
+ 
+         // Notify device (queue 0)
+@@ -154,7 +155,7 @@
+         let mutable timeout = 1000000
+         while done_ = 0 && timeout > 0 do
+             cpuMfence ()
+-            let usedIdx = ptrRead16 (vqUsedBase + 2) &&& 0xFFFF
++            let usedIdx = kRd16 vqUsedBase 2 &&& 0xFFFF
+             if usedIdx <> vqLastUsed then
+                 done_ <- 1
+             else
+@@ -168,7 +169,7 @@
+             vqFreeDesc d1
+             vqFreeDesc d0
+             // Check status
+-            let status = ptrRead8 blkStatusBuf
++            let status = kRd8 blkStatusBuf 0
+             if status = 0 then 1 else 0
+         else
+             vqFreeDesc d2
+@@ -176,19 +177,21 @@
+             vqFreeDesc d0
+             0
+ 
++// Unported callers (kernel.fs, vmx.fs): int sector, int buffer address.
++let virtioBlkRead (sector: int) (dataBuf: int) =
++    virtioBlkReadK (int64 sector) (kptrOf (int64 dataBuf))
++
+ 
+ // ============================================================================
+ // Generalized virtqueue (multi-queue support)
+ // ============================================================================
+ 
+-// Per-queue context stored in raw memory, 64 bytes each:
+-// [+0]  descBase(i64) [+8]  availBase(i64) [+16] usedBase(i64)
+-// [+24] size(i64) [+32] freeHead(i64) [+40] availIdx(i64) [+48] lastUsed(i64)
++// Per-queue context: one raw page (shared kernel table, RC.md 9.3), 64 bytes
++// per queue, every field a 64-bit word:
++// [+0]  descBase(KPtr) [+8]  availBase(KPtr) [+16] usedBase(KPtr)
++// [+24] size [+32] freeHead [+40] availIdx [+48] lastUsed [+56] last used len
+ let vqCtxStride = 64
+-let mutable vqCtxBase = 0
+-
+-let vqCtxGet (qi: int) (field: int) = ptrRead64 (vqCtxBase + qi * vqCtxStride + field)
+-let vqCtxSet (qi: int) (field: int) (v: int) = ptrWrite64 (vqCtxBase + qi * vqCtxStride + field) v
++let mutable vqCtxBase : KPtr = kptrNull
+ 
+ let vqfDescBase = 0
+ let vqfAvailBase = 8
+@@ -197,6 +200,44 @@
+ let vqfFreeHead = 32
+ let vqfAvailIdx = 40
+ let vqfLastUsed = 48
++let vqfLastLen = 56
++
++// Allocate the table once (kernel init, before any vqInitQueue*).
++let vqCtxInit () =
++    if vqCtxBase = kptrNull then
++        vqCtxBase <- vqAllocPages 1
++
++let vqCtxK (qi: int) : KPtr = kAdd vqCtxBase (qi * vqCtxStride)
++let vqGetK (qi: int) (field: int) : KPtr = kRdPtr (vqCtxK qi) field
++let vqGetI (qi: int) (field: int) : int = int (kRd64 (vqCtxK qi) field)
++let vqSetI (qi: int) (field: int) (v: int) = kWr64 (vqCtxK qi) field (int64 v)
++
++// Unported callers (N2's net.fs): raw int view of a field. Ring bases read
++// back as plain addresses; prefer vqGetK / vqGetI.
++let vqCtxGet (qi: int) (field: int) = int (kRd64 (vqCtxK qi) field)
++let vqCtxSet (qi: int) (field: int) (v: int) = kWr64 (vqCtxK qi) field (int64 v)
++
++// Ring memory for queue qi of `size` entries; returns the KPtr (kptrNull = no
++// memory). Shared by the legacy and the modern transport.
++let vqSetupRing (qi: int) (size: int) : KPtr =
++    let mem = vqAllocPages (vqPages size)
++    if mem <> kptrNull then
++        let c = vqCtxK qi
++        vqSetI qi vqfSize size
++        kWrPtr c vqfDescBase mem
++        kWrPtr c vqfAvailBase (kAdd mem (16 * size))
++        kWrPtr c vqfUsedBase (kAdd mem (vqUsedOff size))
++        // Init free list: each descriptor next points to i+1
++        let mutable i = 0
++        while i < size - 1 do
++            kWr16 mem (i * 16 + 14) (i + 1)
++            i <- i + 1
++        kWr16 mem ((size - 1) * 16 + 14) 0xFFFF
++        vqSetI qi vqfFreeHead 0
++        vqSetI qi vqfAvailIdx 0
++        vqSetI qi vqfLastUsed 0
++        vqSetI qi vqfLastLen 0
++    mem
+ 
+ // Initialize a virtqueue for a device. Returns queue size or 0.
+ let vqInitQueue (qi: int) (bar0: int) (queueIdx: int) =
+@@ -204,98 +245,87 @@
+     let size = portIn16 (bar0 + 0x0C) &&& 0xFFFF
+     if size = 0 then 0
+     else
+-        vqCtxSet qi vqfSize size
+-        let descBytes = 16 * size
+-        let availBytes = 6 + 2 * size
+-        let usedBytes = 6 + 8 * size
+-        let totalBytes = descBytes + availBytes + usedBytes + 4096
+-        let pages = (totalBytes + 4095) / 4096
+-        let mem = pageAllocContiguous pages
+-        if mem = 0 then 0
++        let mem = vqSetupRing qi size
++        if mem = kptrNull then 0
+         else
+-            memzero mem (pages * 4096)
+-            vqCtxSet qi vqfDescBase mem
+-            vqCtxSet qi vqfAvailBase (mem + descBytes)
+-            let usedBase = ((mem + descBytes + availBytes) + 4095) &&& ~~~4095
+-            vqCtxSet qi vqfUsedBase usedBase
+-            // Init free list: each descriptor next points to i+1
+-            let mutable i = 0
+-            while i < size - 1 do
+-                ptrWrite16 (mem + i * 16 + 14) (i + 1)
+-                i <- i + 1
+-            ptrWrite16 (mem + (size - 1) * 16 + 14) 0xFFFF
+-            vqCtxSet qi vqfFreeHead 0
+-            vqCtxSet qi vqfAvailIdx 0
+-            vqCtxSet qi vqfLastUsed 0
+             // Tell device the queue PFN
+-            portOut32 (bar0 + 0x08) (mem / 4096)
++            portOut32 (bar0 + 0x08) (vqPfn mem)
+             size
+ 
+ let vqAllocDescQ (qi: int) =
+-    let freeHead = vqCtxGet qi vqfFreeHead
++    let freeHead = vqGetI qi vqfFreeHead
+     if freeHead = 0xFFFF then -1
+     else
+-        let descBase = vqCtxGet qi vqfDescBase
+-        let next = ptrRead16 (descBase + freeHead * 16 + 14) &&& 0xFFFF
+-        vqCtxSet qi vqfFreeHead next
++        let next = kRd16 (vqGetK qi vqfDescBase) (freeHead * 16 + 14) &&& 0xFFFF
++        vqSetI qi vqfFreeHead next
+         freeHead
+ 
+ let vqFreeDescQ (qi: int) (idx: int) =
+-    let descBase = vqCtxGet qi vqfDescBase
+-    let freeHead = vqCtxGet qi vqfFreeHead
+-    ptrWrite16 (descBase + idx * 16 + 14) freeHead
+-    vqCtxSet qi vqfFreeHead idx
+-
++    kWr16 (vqGetK qi vqfDescBase) (idx * 16 + 14) (vqGetI qi vqfFreeHead)
++    vqSetI qi vqfFreeHead idx
++
++// Typed descriptor writers (device address).
++let vqSetDescD (qi: int) (idx: int) (a: DmaAddr) (len: int) (flags: int) =
++    vqWriteDesc (vqGetK qi vqfDescBase) idx a len flags 0  // next (no chaining)
++
++let vqSetDescChainD (qi: int) (idx: int) (a: DmaAddr) (len: int) (flags: int) (next: int) =
++    vqWriteDesc (vqGetK qi vqfDescBase) idx a len (flags ||| 1) next  // NEXT flag
++
++// Unported callers (net, gpu): int buffer address.
+ let vqSetDesc (qi: int) (idx: int) (addr: int) (len: int) (flags: int) =
+-    let descBase = vqCtxGet qi vqfDescBase
+-    let d = descBase + idx * 16
+-    ptrWrite64 d addr
+-    ptrWrite32 (d + 8) len
+-    ptrWrite16 (d + 12) flags
+-    ptrWrite16 (d + 14) 0  // next (no chaining)
++    vqSetDescD qi idx (dmaOfKva (kptrOf (int64 addr))) len flags
+ 
+ let vqSetDescChain (qi: int) (idx: int) (addr: int) (len: int) (flags: int) (next: int) =
+-    let descBase = vqCtxGet qi vqfDescBase
+-    let d = descBase + idx * 16
+-    ptrWrite64 d addr
+-    ptrWrite32 (d + 8) len
+-    ptrWrite16 (d + 12) (flags ||| 1)  // NEXT flag
+-    ptrWrite16 (d + 14) next
++    vqSetDescChainD qi idx (dmaOfKva (kptrOf (int64 addr))) len flags next
+ 
+ let vqPushAvail (qi: int) (descIdx: int) =
+-    let availBase = vqCtxGet qi vqfAvailBase
+-    let size = vqCtxGet qi vqfSize
+-    let idx = vqCtxGet qi vqfAvailIdx
++    let availBase = vqGetK qi vqfAvailBase
++    let size = vqGetI qi vqfSize
++    let idx = vqGetI qi vqfAvailIdx
+     let ringOff = 4 + (idx &&& (size - 1)) * 2
+-    ptrWrite16 (availBase + ringOff) descIdx
++    kWr16 availBase ringOff descIdx
+     cpuMfence ()
+     let newIdx = idx + 1
+-    vqCtxSet qi vqfAvailIdx newIdx
+-    ptrWrite16 (availBase + 2) newIdx
++    vqSetI qi vqfAvailIdx newIdx
++    kWr16 availBase 2 newIdx
+     cpuMfence ()
+ 
+-// Last polled used ring entry length (set by vqPollUsed)
++// Last polled used ring entry length (set by vqPollUsed). Global, kept for
++// unported callers; vqUsedLenQ qi is the per-queue copy.
+ let mutable vqLastUsedLen = 0
+ 
+-// Poll used ring. Returns descriptor index or -1. Sets vqLastUsedLen.
++// 1 when queue qi has a used entry not yet consumed.
++let vqUsedPending (qi: int) =
++    let usedIdx = kRd16 (vqGetK qi vqfUsedBase) 2 &&& 0xFFFF
++    if usedIdx <> (vqGetI qi vqfLastUsed &&& 0xFFFF) then 1 else 0
++
++// Length of the entry the last vqPollUsed on queue qi returned.
++let vqUsedLenQ (qi: int) = vqGetI qi vqfLastLen
++
++// Poll used ring. Returns descriptor index or -1. Sets vqLastUsedLen and the
++// queue's own last-length slot (vqUsedLenQ).
+ let vqPollUsed (qi: int) =
+-    let usedBase = vqCtxGet qi vqfUsedBase
+-    let lastUsed = vqCtxGet qi vqfLastUsed
++    let usedBase = vqGetK qi vqfUsedBase
++    let lastUsed = vqGetI qi vqfLastUsed
+     cpuMfence ()
+-    let usedIdx = ptrRead16 (usedBase + 2) &&& 0xFFFF
++    let usedIdx = kRd16 usedBase 2 &&& 0xFFFF
+     if usedIdx = (lastUsed &&& 0xFFFF) then -1
+     else
+-        let size = vqCtxGet qi vqfSize
++        let size = vqGetI qi vqfSize
+         let ringOff = 4 + (lastUsed &&& (size - 1)) * 8
+-        let descIdx = ptrRead32 (usedBase + ringOff)
+-        vqLastUsedLen <- ptrRead32 (usedBase + ringOff + 4)
+-        vqCtxSet qi vqfLastUsed (lastUsed + 1)
++        let descIdx = kRd32 usedBase ringOff
++        let len = kRd32 usedBase (ringOff + 4)
++        vqLastUsedLen <- len
++        vqSetI qi vqfLastLen len
++        vqSetI qi vqfLastUsed (lastUsed + 1)
+         descIdx
+ 
+ // ============================================================================
+ // BGA (Bochs Graphics Adapter) framebuffer
+ // ============================================================================
+ 
++let mutable bgaFb : MmioBase = mmioOf 0L
++// Raw copy of bgaFb for unported readers (kernel.fs, gpu_virtio.fs).
+ let mutable bgaFbAddr = 0
+ let mutable bgaFbWidth = 0
+ let mutable bgaFbHeight = 0
+@@ -305,24 +335,29 @@
+     portOut16 0x01CE index
+     portOut16 0x01CF value
+ 
+-let bgaSetMode (fb: int) (w: int) (h: int) =
++let bgaSetModeM (fb: MmioBase) (w: int) (h: int) =
+     bgaWriteReg 0x04 0x00    // disable
+     bgaWriteReg 0x01 w       // xres
+     bgaWriteReg 0x02 h       // yres
+     bgaWriteReg 0x03 32      // bpp
+     bgaWriteReg 0x04 0x41    // enable + LFB + no clear
+-    bgaFbAddr <- fb
++    bgaFb <- fb
++    bgaFbAddr <- int (int64 fb)
+     bgaFbWidth <- w
+     bgaFbHeight <- h
++
++let bgaSetMode (fb: int) (w: int) (h: int) = bgaSetModeM (mmioOf (int64 fb)) w h
+ 
+ let bgaFind () =
+     let i = pciFindId 0x1234 0x1111 0
+     if bgaFound = 0 && i >= 0 then
+-        bgaFbAddr <- pciEntRead32 i 0x10 &&& ~~~0xF
++        // 32-bit prefetchable BAR: bits 31:4 are the base (zero-extended)
++        bgaFb <- mmioOf (int64 (pciEntRead32 i 0x10) &&& 0xFFFFFFF0L)
++        bgaFbAddr <- int (int64 bgaFb)
+         bgaFound <- 1
+ 
+ let bgaDrawTestBars () =
+-    if bgaFbAddr = 0 then ()
++    if bgaFb = mmioOf 0L then ()
+     else
+     let w = bgaFbWidth
+     let h = bgaFbHeight
+@@ -335,7 +370,7 @@
+         while x < w do
+             let barIdx = x / barW
+             let ci = if barIdx < 8 then barIdx else 7
+-            ptrWrite32 (bgaFbAddr + (y * w + x) * 4) colors.[ci]
++            mmioWr32 bgaFb ((y * w + x) * 4) colors.[ci]
+             x <- x + 1
+         y <- y + 1
+ 
+@@ -343,37 +378,42 @@
+ // Modern virtio PCI transport (for modern-only devices)
+ // ============================================================================
+ 
+-let virtioPciFindCfg (bus: int) (dev: int) (func: int) (cfgType: int) =
++// Base of the BAR a capability points at (32- or 64-bit memory BAR, or I/O).
++let virtioBarBase (bus: int) (dev: int) (func: int) (barIdx: int) : int64 =
++    let barReg = 0x10 + barIdx * 4
++    let barVal = pciRead32 bus dev func barReg
++    if barVal &&& 1 = 0 then
++        let lo = int64 barVal &&& 0xFFFFFFF0L
++        if (barVal >>> 1) &&& 3 = 2 then
++            let hi = int64 (pciRead32 bus dev func (barReg + 4)) &&& 0xFFFFFFFFL
++            lo ||| (hi <<< 32)
++        else lo
++    else int64 barVal &&& 0xFFFFFFFCL
++
++// Address of the virtio capability of type cfgType (1 common, 2 notify,
++// 3 ISR, 4 device); mmioOf 0L when absent.
++let virtioPciFindCfgM (bus: int) (dev: int) (func: int) (cfgType: int) : MmioBase =
+     let status = pciRead16 bus dev func 0x06
+-    if status &&& 0x10 = 0 then 0
++    if status &&& 0x10 = 0 then mmioOf 0L
+     else
+         let mutable ptr = pciRead8 bus dev func 0x34 &&& 0xFC
+-        let mutable result = 0
++        let mutable result = 0L
+         let mutable safety = 48
+-        while ptr <> 0 && result = 0 && safety > 0 do
++        while ptr <> 0 && result = 0L && safety > 0 do
+             let capId = pciRead8 bus dev func ptr
+             if capId = 0x09 then
+                 let ct = pciRead8 bus dev func (ptr + 3)
+                 if ct = cfgType then
+                     let barIdx = pciRead8 bus dev func (ptr + 4)
+-                    let offset = pciRead32 bus dev func (ptr + 8)
+-                    let barReg = 0x10 + barIdx * 4
+-                    let barVal = pciRead32 bus dev func barReg
+-                    let barBase =
+-                        if barVal &&& 1 = 0 then
+-                            let typ = (barVal >>> 1) &&& 3
+-                            if typ = 2 then
+-                                let lo = barVal &&& ~~~0xF
+-                                let hi = pciRead32 bus dev func (barReg + 4)
+-                                lo ||| (hi <<< 32)
+-                            else
+-                                barVal &&& ~~~0xF
+-                        else
+-                            barVal &&& ~~~3
+-                    result <- barBase + offset
++                    let offset = int64 (pciRead32 bus dev func (ptr + 8)) &&& 0xFFFFFFFFL
++                    result <- virtioBarBase bus dev func barIdx + offset
+             ptr <- pciRead8 bus dev func (ptr + 1) &&& 0xFC
+             safety <- safety - 1
+-        result
++        mmioOf result
++
++// Unported callers (gpu): raw int.
++let virtioPciFindCfg (bus: int) (dev: int) (func: int) (cfgType: int) =
++    int (int64 (virtioPciFindCfgM bus dev func cfgType))
+ 
+ let virtioNotifyMul (bus: int) (dev: int) (func: int) =
+     let status = pciRead16 bus dev func 0x06
+@@ -416,28 +456,14 @@
+     mutable queueDeviceHi: int          // offset 52
+ }
+ 
+-let virtioModernInit (commonBase: int) =
+-    let mutable cfg = structAt<VirtioCommonCfg> commonBase
+-    cfg.deviceStatus <- 0uy             // reset
+-    cfg.deviceStatus <- 1uy             // ACKNOWLEDGE
+-    cfg.deviceStatus <- 3uy             // DRIVER
+-    cfg.deviceFeatureSelect <- 0
+-    let _ = cfg.deviceFeature
+-    cfg.driverFeatureSelect <- 0
+-    cfg.driverFeature <- 0
+-    cfg.deviceStatus <- 11uy            // FEATURES_OK
+-    let st = cfg.deviceStatus
+-    if st &&& 8uy = 0uy then ()
+-    cfg.deviceStatus <- 15uy            // DRIVER_OK
+-
+ // Feature-aware init. Caller passes the bits it wants in the low (0-31) and
+ // high (32-63) feature words; the function ANDs against device-advertised
+ // features and writes the intersection back. Returns the accepted low word so
+ // the driver can inspect which optional features (e.g. VIRGL) ended up on.
+ // driverFeatHi should at minimum include bit 0 (= VIRTIO_F_VERSION_1) for
+ // modern devices.
+-let virtioModernInitWithFeatures (commonBase: int) (driverFeatLo: int) (driverFeatHi: int) : int =
+-    let mutable cfg = structAt<VirtioCommonCfg> commonBase
++let virtioModernInitWithFeaturesM (common: MmioBase) (driverFeatLo: int) (driverFeatHi: int) : int =
++    let mutable cfg = mmioStruct<VirtioCommonCfg> common
+     cfg.deviceStatus <- 0uy             // reset
+     cfg.deviceStatus <- 1uy             // ACKNOWLEDGE
+     cfg.deviceStatus <- 3uy             // DRIVER
+@@ -457,45 +483,44 @@
+     cfg.deviceStatus <- 15uy            // DRIVER_OK
+     acceptedLo
+ 
+-let vqInitQueueModern (qi: int) (commonBase: int) (queueIdx: int) =
+-    let mutable cfg = structAt<VirtioCommonCfg> commonBase
++// No optional features.
++let virtioModernInitM (common: MmioBase) =
++    virtioModernInitWithFeaturesM common 0 0 |> ignore
++
++// Unported callers (gpu): raw int common-config address.
++let virtioModernInit (commonBase: int) = virtioModernInitM (mmioOf (int64 commonBase))
++let virtioModernInitWithFeatures (commonBase: int) (driverFeatLo: int) (driverFeatHi: int) : int =
++    virtioModernInitWithFeaturesM (mmioOf (int64 commonBase)) driverFeatLo driverFeatHi
++
++let vqInitQueueModernM (qi: int) (common: MmioBase) (queueIdx: int) =
++    let mutable cfg = mmioStruct<VirtioCommonCfg> common
+     cfg.queueSelect <- int16 queueIdx
+     let size = int cfg.queueSize &&& 0xFFFF
+     if size = 0 then 0
+     else
+-        vqCtxSet qi vqfSize size
+-        let descBytes = 16 * size
+-        let availBytes = 6 + 2 * size
+-        let usedBytes = 6 + 8 * size
+-        let totalBytes = descBytes + availBytes + usedBytes + 4096
+-        let pages = (totalBytes + 4095) / 4096
+-        let mem = pageAllocContiguous pages
+-        if mem = 0 then 0
++        let mem = vqSetupRing qi size
++        if mem = kptrNull then 0
+         else
+-            memzero mem (pages * 4096)
+-            vqCtxSet qi vqfDescBase mem
+-            vqCtxSet qi vqfAvailBase (mem + descBytes)
+-            let usedBase = ((mem + descBytes + availBytes) + 4095) &&& ~~~4095
+-            vqCtxSet qi vqfUsedBase usedBase
+-            let mutable i = 0
+-            while i < size - 1 do
+-                ptrWrite16 (mem + i * 16 + 14) (i + 1)
+-                i <- i + 1
+-            ptrWrite16 (mem + (size - 1) * 16 + 14) 0xFFFF
+-            vqCtxSet qi vqfFreeHead 0
+-            vqCtxSet qi vqfAvailIdx 0
+-            vqCtxSet qi vqfLastUsed 0
+-            cfg.queueDescLo <- mem
+-            cfg.queueDescHi <- 0
+-            cfg.queueDriverLo <- mem + descBytes
+-            cfg.queueDriverHi <- 0
+-            cfg.queueDeviceLo <- usedBase
+-            cfg.queueDeviceHi <- 0
++            let desc = dmaOfKva mem
++            let avail = dmaOfKva (vqGetK qi vqfAvailBase)
++            let used = dmaOfKva (vqGetK qi vqfUsedBase)
++            cfg.queueDescLo <- dmaLo32 desc
++            cfg.queueDescHi <- dmaHi32 desc
++            cfg.queueDriverLo <- dmaLo32 avail
++            cfg.queueDriverHi <- dmaHi32 avail
++            cfg.queueDeviceLo <- dmaLo32 used
++            cfg.queueDeviceHi <- dmaHi32 used
+             cfg.queueEnable <- 1s
+             size
+ 
+-let vqNotifyModern (commonBase: int) (notifyBase: int) (notifyMul: int) (queueIdx: int) =
+-    let mutable cfg = structAt<VirtioCommonCfg> commonBase
++let vqNotifyModernM (common: MmioBase) (notify: MmioBase) (notifyMul: int) (queueIdx: int) =
++    let mutable cfg = mmioStruct<VirtioCommonCfg> common
+     cfg.queueSelect <- int16 queueIdx
+     let notifyOff = int cfg.queueNotifyOff &&& 0xFFFF
+-    ptrWrite16 (notifyBase + notifyOff * notifyMul) queueIdx
++    mmioWr16 notify (notifyOff * notifyMul) queueIdx
++
++// Unported callers (gpu): raw int addresses.
++let vqInitQueueModern (qi: int) (commonBase: int) (queueIdx: int) =
++    vqInitQueueModernM qi (mmioOf (int64 commonBase)) queueIdx
++let vqNotifyModern (commonBase: int) (notifyBase: int) (notifyMul: int) (queueIdx: int) =
++    vqNotifyModernM (mmioOf (int64 commonBase)) (mmioOf (int64 notifyBase)) notifyMul queueIdx
+--- a/scripts/storage/test_vscsi.sh
++++ b/scripts/storage/test_vscsi.sh
+@@ -0,0 +1,54 @@
++#!/usr/bin/env bash
++# Virtio-SCSI oracle test (track V): scsi.fs + the virtio.fs legacy queue.
++# usage: scripts/storage/test_vscsi.sh [pc|q35 ...]   (default: pc q35)
++# Boots the OS EFI (B_PIN_EFI, else `tools/build/b path efi`; never another
++# image) with one virtio-scsi disk: a FAT32 volume holding HELLO.TXT. Checks:
++#   - the driver set up its request queue ([SCSI] Q=n, n > 0);
++#   - READ CAPACITY gave the image's size ([SCSI-BLK] N blocks x 512B);
++#   - the FS proc read HELLO.TXT over SCSI with the host's content;
++#   - the FS proc's WORLD.TXT (SCSI WRITE(10)) is on the disk afterwards,
++#     with the content the OS read back, and fsck.fat -n is clean.
++set -uo pipefail
++ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
++S="$ROOT/scripts/storage"
++WORK="${WORKDIR:-$ROOT/.cache/storage-test}/vscsi.$$"
++mkdir -p "$WORK"
++if [[ -n "${B_PIN_EFI:-}" ]]; then
++  EFI="$B_PIN_EFI"
++  [[ -s "$EFI" ]] || { echo "FAIL: EFI BUILD FAILED (B_PIN_EFI=$EFI missing or empty)"; exit 2; }
++else
++  EFI="$("$ROOT/tools/build/b" path efi | tail -1)" || EFI=""
++  [[ -s "$EFI" ]] || { echo "FAIL: EFI BUILD FAILED (tools/build/b path efi)"; exit 2; }
++fi
++echo "EFI: $EFI sha256=$(sha256sum < "$EFI" | cut -c1-16) built=$(date -r "$EFI" '+%F %T')"
++cp "$EFI" "$WORK/os.efi"; EFI="$WORK/os.efi"
++MACHS=("$@"); ((${#MACHS[@]})) || MACHS=(pc q35)
++HELLO="hello from scsi $$"
++one() {
++  local m=$1 R="$WORK/$1"; mkdir -p "$R"
++  local img="$R/d.img" blocks=$((34 * 2048))
++  truncate -s $((blocks * 512)) "$img"
++  mkfs.fat -F 32 -s 1 -n FSCTEST "$img" >/dev/null || { echo "$m: FAIL (mkfs)"; return 1; }
++  printf '%s\n' "$HELLO" | mcopy -i "$img" - ::HELLO.TXT || { echo "$m: FAIL (mcopy)"; return 1; }
++  MACH=$m STOP="SCSI WORLD.TXT (" \
++    EXTRA="-device virtio-scsi-pci,id=vs0 -drive file=$img,if=none,id=sc0,format=raw -device scsi-hd,drive=sc0,bus=vs0.0" \
++    bash "$S/run_qemu.sh" "$EFI" "$R" 300 > "$R/run.log" 2>&1
++  local t="$R/serial.txt" f=0
++  bad() { echo "$m: FAIL ($1; see $t)"; f=1; }
++  grep -aqE '^\[SCSI\] Q=[1-9]' "$t" || bad "no virtqueue"
++  grep -aqF "[SCSI-BLK] $blocks blocks x 512B" "$t" || bad "capacity != $blocks x 512"
++  grep -aqF "[FAT32] SCSI HELLO.TXT (" "$t" && grep -aqF "$HELLO" "$t" || bad "HELLO.TXT not read over SCSI"
++  grep -aqF "[FAT32] SCSI created WORLD.TXT" "$t" || bad "WORLD.TXT not written"
++  local w; w=$(mtype -i "$img" ::WORLD.TXT 2>/dev/null) || w=""
++  [[ -n "$w" ]] || bad "WORLD.TXT not on the disk"
++  [[ -n "$w" ]] && { grep -aF "[FAT32] SCSI WORLD.TXT (" "$t" | grep -aqF "${w%%$'\n'*}" || bad "WORLD.TXT on disk differs from the OS read-back"; }
++  fsck.fat -n "$img" > "$R/fsck.txt" 2>&1 || bad "fsck.fat -n"
++  ((f == 0)) && { echo "$m: PASS"; rm -f "$img"; }
++  return $f
++}
++rc=0; pids=()
++for m in "${MACHS[@]}"; do one "$m" > "$WORK/$m.result" 2>&1 & pids+=($!); done
++for p in "${pids[@]}"; do wait $p || rc=1; done
++cat "$WORK"/*.result
++if ((rc == 0)); then echo PASS; else echo "FAIL (work dir $WORK)"; fi
++exit $rc

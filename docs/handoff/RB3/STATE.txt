@@ -1,0 +1,184 @@
+RB3 (W3: runtime and OS execution model) -- handoff state, 2026-12-16
+=====================================================================
+
+BRANCH / COMMITS
+- rbt worktree /home/dave/Dev/rbt-compiler-wt/w3, branch fsc-os-w3. HEAD 4c555033, which equals fsc-os at the
+  time of writing (RC merged everything). Clean tree, nothing uncommitted.
+- GO received: fsc-os was rebased onto master f4c09c08 (linear). fsc-os-w3 = fsc-os = 5c512101, clean, test-native
+  22/22. Old heads are tagged pre-rebase-1216/*. The commit hashes below are pre-rebase; use the tags to look
+  them up.
+- My commits (CHANGES-fsc-os.md sections): 9b7fd280 host layout (24), 5be2b707 native-host pack + stubs (25),
+  405f2cde rt_kernel_start from bootInfo + Align 0, c7b7855a runtime pack / collector (30), 4ca0ebe0 slot sets
+  (38), f296db34 call_closure kind (39), 4fe5492b + 4c555033 NoAlloc check (40).
+- Build and test: from /home/dave/Dev/fsc, run
+    tools/build/b slot --remote-ok --tag rb3 -- bash \
+      /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackRC/scripts/rbt_native.sh \
+      /home/dave/Dev/rbt-compiler-wt/w3 nocore
+  Wrapper with the output filter: scratchpad/trackRB3/go.sh. Last result: test-native ALL 22 GROUPS PASSED
+  (320 PASS lines), rbtc --kernel nothing undefined. rbt_native.sh leaves test-native.out, build-native.log and
+  build-rbtc.log in the tree; delete them before committing.
+
+FILES (rbt)
+- compiler/Runtime/NativeHostLayout.fs: host block offsets, PermanentAreaOffset = 8, NativeHeapWindow layout.
+- compiler/NativeHost/: NativeHostPack.fs (pack "native-host": inline builtins, facts, CoreLowering),
+  NativeHostStubs.fs (rt_proc_entry, rt_closure_entry, rt_gc glue, rt_oom, rt_kernel_start, runtimeModule),
+  NativeHostRuntime.fs (QuoteLang pack: rt_gc_collect, gc_collect, rt_heap_window_init, rt_copy_graph;
+  aotModule), NativeHeapHost.fs (in-process host for tests).
+- compiler/Native/AotFrontDoor.fs: builtinEffects + verifyNoAlloc (mine). The rest of the file is RC's.
+- test-native/NativeHostTests.fs: group NativeHostTests (context, closure entry incl. throw, runtimeModule,
+  runtime aotModule, S2, S2 9.3 a/d/f, NoAlloc AOT, process_switch).
+- Native entry contract text: scratchpad/trackRB3/native-entry-contract.txt (RC forwarded it to the stub owners).
+
+LAYOUT
+- Registers: R14 = heap base. ctx = R14-1568 (RuntimeContext): AllocPtr +0, AllocEnd +8, HeapBase +48,
+  YoungFrom +64, YoungTo +72, YoungSize +80, EntryRBP +168, ExceptionValue +192, YoungLimit +384,
+  GcRootSpillBase +392, EmbedderStateRoot +1472, EmbedderModuleRoot +1480 (the module record per heap).
+  R12 = allocation pointer. Refs are 32-bit offsets from R14.
+- Host block = the 256 bytes below the ctx. Offsets are relative to ctx; use ctxRead64/ctxWrite64:
+  Magic -8 ("RBTNHB01"), GcActive -16, GcCount -24, LiveBytes -32, CleanerBase -40, CleanerCount -48,
+  CleanerCap -56, FiredBase -64, FiredCount -72, RootBase -80, RootCount -88, PermStart -96, PermEnd -104,
+  EmbedderBlock -112 (the OS block pointer), BootInfo -120, GcFree -128, OomReason -136, OomAux -144,
+  CopyDst -152, CopyCap -160, EntryThrew -168, CopyModule -176, CopySlots -184.
+- Heap window: [start: host block | ctx (heap base = start+4096)] [null word] [literal area at heap+8]
+  [semi A][semi B] ... [tables: cleaners cap*16, fired list cap*8, roots n*8]. rt_kernel_start additionally
+  reserves the last 1 MiB of the window as the kernel stack.
+- Boot: the UEFI stub (RB4) allocates the window with AllocateAnyPages and publishes it at bootInfo +0x90
+  (base) and +0x98 (bytes). rt_kernel_start: cli, cld; lay out the window; copy __rbt_heap_literals
+  ([__rbt_heap_literals_size] bytes) to heap+8; RSP := window end; call <main>(ctx). With no window: one COM1
+  line, then halt.
+
+API (all x64)
+- Builtins: ctx_self_addr, ctx_read64/ctx_write64 (offset relative to ctx), reload_alloc_ptr, gc_slot_bytes,
+  obj_addr, call_raw0..3 code a b c (SysV), call_closure0/1 (real closures; result stated Int),
+  process_switch save load ctx (save area: SP 0, FP 8, RBX 16; a fresh stack is [top]=procEntryAddr(),
+  [top+8]=0, RBX = absolute address of the closure), proc_entry_addr, root_set/root_get, cleaner_add obj cookie
+  (1 = ok, 0 = full), closure_entry_addr, closure_thunk_write dst record.
+- Runtime: gc_collect () (safepoint; returns live bytes); rt_heap_window_init start total permSrc permBytes
+  cap roots -> ctx (start 4 KiB aligned); rt_copy_graph root dstCtx moduleRec slotSet -> ref in dst, or 0 when
+  it does not fit.
+  * moduleRec 0 = the current ctx EmbedderModuleRoot (RB6 makes the AOT front door publish env.Globals there).
+  * slotSet 0 = every slot; otherwise the address of {u64 wordCount; u64 bits[]}, where bit i = module field i is
+    copied. Slots outside the set are zeroed before the scan. The copy becomes dst's EmbedderModuleRoot.
+  * Only refs into the current from-space are copied or collected. The literal area, __rbt_statics and raw
+    memory are never touched, so shared scalars stay shared.
+  * RB6 is implementing the [<HeapEntry>] hidden argument and heap_entry_slots f (OS: rtCopyGraph wrapper
+    dst 0 (heapEntrySlots f)). The root-table / -1 idea was dropped.
+- Cleaners: weak entries; after each collection the cookies of dead objects are appended to the fired list.
+  The OS drains it at safe points (bufRelease each cookie, then FiredCount := 0). No code runs inside the GC.
+- Closure entry (rt_closure_entry): RDI = record {+0 ctx, +8 root index}, RSI/RDX = args, result in RAX.
+  It links a catch frame: an uncaught throw returns 0 and sets EntryThrew = 1. Rules: CLD; XMM registers are
+  clobbered; no allocation and no throw when entering the SAME heap from an interrupt or from call_raw.
+- NoAlloc: RB2's TypedLower.isNoAllocLabel marks functions; AotFrontDoor.verifyNoAlloc runs
+  IrVerify.noAllocationPass. Effects: a runtime builtin uses its definition's effect; an inline builtin is
+  MaySafepoint when Allocates, else NoSafepoint. LIMIT: HL inlining can absorb a small non-recursive marked
+  function into an unmarked caller, which hides it from the check. Kernel entry points are called indirectly,
+  so they stay checked. A possible fix is to keep NoAlloc functions out of line in the optimiser, or to fail
+  when a marked name has no LowIR root.
+- Modules: Stubs.runtimeModule KernelWindow.standard (Some "rt_gc_collect") plus Runtime.aotModule opts;
+  rbtc --kernel does this (RC).
+
+OS GLUE PLAN (fsc repo, merge queue only, `#if RBT` (the AOT front door always defines RBT); fsc path unchanged
+until the flip)
+Split with RB7 (ad66d16338346f71f, acting as RB8): RB7 owns the shared-table raw views and the int32 port. I own
+the RBT blocks below, each as my own set chained --after RB7's set for that file. RB7 tells me which functions
+they touched before each set; a tiny block inside a function they are rewriting goes to them as a patch.
+Order (RB7's): page.fs (in flight, RB7.4) -> base.fs -> ipc.fs and proc.fs (after M2/M3/M6) -> ap.fs,
+usermode.fs -> kernel.fs.
+ 1. base.fs: ctx mapping (fsc offsets -> rbt ctx/host block); OS block (gst etc., ~2 KiB untraced) allocated
+    from pages and hung off EmbedderBlock -112. Write the mapping table to docs/handoff/RC/ctx_mapping.md.
+    Sources: M's inventory scratchpad/trackRB3/ctx_inventory.txt (GC shim at ctx+72, bufPend 0x950,
+    `mov r12,[r14]` at ap.fs:164 and usermode.fs, ctx 40..64 = boot info, ctx[160] GcActive read by the panic
+    handler at ap.fs:534).
+ 2. ipc.fs: GC shim, gcShimPage and ctx+72 go away; gcSafePoint/gcIdleCollect call gcCollect (); stats come
+    from ctxRead64 -24/-32; BufRef registration = cleanerAdd bufRef handle; bufDrainReleases reads the fired
+    list.
+ 3. proc.fs procSpawnInto: rtHeapWindowInit on pages, then rtCopyGraph wrapper dstCtx 0 (heapEntrySlots f),
+    replacing gcCopyGraph; the fresh-stack layout as above.
+ 4. ap.fs/usermode.fs: the raw `mov r12,[r14]` sites become ctx-relative ([r14-1568]); per-AP heaps via
+    rt_heap_window_init.
+
+OPEN
+- (done) RC's GO received; branch re-synced at 5c512101.
+- Booted S2: RB2 (a9be55c2981e44e8e) writes s2_main.fs and boots it. My part: API answers and runtime fixes.
+  Already answered: window sizes, rt_heap_window_init args, statics sharing, the 4-arg rt_copy_graph.
+- OS glue 1-4 above, gated on RB7's sets.
+- Heap growth (needs a VA remap; fixed-size windows for now). M2 heap-sizing semantics are not ported.
+- Agents: RC a03f98aecb829e11b, RB2 a9be55c2981e44e8e, RB4 a07f8746fd93fc249, RB5 a70d2980df4b6ba01,
+  RB6 a5d1a78167975ff4c, RB7/RB8 ad66d16338346f71f, M ab4c5816c59103eda.
+
+UPDATE (RC, user direction): the OS port's deliverable is now an abstraction layer v1. ALL the OS-side glue
+above goes into ONE module, os/rt.fs, the only runtime-aware file. It holds proc/heap/GC/roots/cleaners/ctx/native
+entry as plain F# functions, each with a `#if RBT` (this runtime) and an fsc implementation. base/proc/ipc/ap call
+rt.fs instead of touching ctx offsets or stubs. Owners: RB3 + RB7. os/stubs.fs (the native entry contract as an
+API) is RB3's too. RC sends an interface draft for review (~3 h). Glue items 1-4 above become rt.fs functions
+(e.g. rtCollect, rtStats, rtCleanerAdd, rtDrainFired, rtHeapCreate, rtSpawnCopy, rtProcSwitch, rtClosureEntry)
+plus call-site changes in base/proc/ipc/ap. (GO received: commits allowed again.)
+
+LAYER v1 (RC draft at /home/dave/Dev/fsc/docs/handoff/RC/layer/v1/): I reviewed rt.fsi + stubs.fsi; edits in
+scratchpad/handoff/RB3/layer-v1-review.txt (sent to RC). Pending on my side once RC folds them in:
+- rbt: change closure_thunk_write to shift the args (mov rdx,rsi; mov rsi,rdi; mov rdi,record; jmp entry), so
+  fsharpEntry code is plain SysV with RDI = arg1. Update the thunk-size constant and the tests.
+- Write the #if RBT bodies of os/rt.fs + os/stubs.fs (spawn/startCpu/gc/roots/cleaner kinds/procBlock/bootInfo/
+  fsharpEntry/isrFsharp/callCode), chained after RB7's base.fs set.
+- Ask RB2 for a front-end check that a NoAlloc-required parameter (isrFsharp handler) receives a [<NoAlloc>]
+  function.
+fsc-os is now 64398a91 (it includes RB6's heap_entry_slots).
+
+== 2026-12-16 07:35 update ==
+- rbt fsc-os-w3 = 323502bb (ff to fsc-os 64398a91 + thunk arg-shift: 28-byte thunk, CHANGES 43). test-native ALL 23 GROUPS PASSED.
+- fsc: set RB3/1216-072330 (os/rbt_prelude.fs rbt-only runtime intrinsics, --after RB7.5) submitted, selftest PASS.
+- Agreed with RB7: shared types top, one `#if RBT failwith "RB3: rt <name>" #else fsc #endif` per .fsi section; RB3 replaces RBT branches in a set --after RB7's rt.fs skeleton set (id pending).
+- Draft RBT branches: trackRB3/layer/rt_rbt_draft.fs. Asked RB7 for procOf/procCreate/heapFree/cpuIdleSave/cpuIdleCtx shared hooks + startCpu/cpuEnterCode plan.
+- 07:40: RC merged: fsc-os = 323502bb. cpuEnterCode added to stubs.fsi (byte sketch at end of rt_rbt_draft.fs). files.txt order: rt.fs right after page.fs; rt_str.fs (RB7) after mem.fs.
+- RB7 agreed hooks: procOf pid {Ctx; Save(24B SP/FP/RBX); Block; stack}, procCreate name cpu ctx hs stackBytes start, rtSetBlock/rtStackPrepare (RBT bodies mine), heapFree, cpuIdleSave, cpuIdleCtx. spawnProc/spawnWith/switchFromIdle/switchToIdle = whole #if RBT blocks.
+- NEXT: when RB7 sends the rt.fs/stubs.fs skeleton set id, fill RBT branches from the draft, rbtc --kernel compile check, w selftest, w submit RB3 --next --after <skeleton>.
+- Still open: booted S2 cleaner-not-firing (awaiting RB2's -48/-72 numbers); NoAllocArg (RB2, after S2).
+
+== 2026-12-16 09:25 ==
+- rbt fsc-os-w3 = 6ff3880a (on fsc-os bf0ec15f): CHANGES 53 rt_copy_graph cleaner adoption. RC ff'd fsc-os; pin bump RC.27 pending.
+- fsc sets: RB3 (prelude, queued), RB3.2/1216-085645 (raw.fs wrappers, queued). RB3.3 stubs.fs (selftest running: scratch trackRB3/stubs/rb3-stubs.patch, --after RB3.2,RC.16, claims test_stubs_rbt.sh + b path efi).
+- RB3.4 rt bodies ready: trackRB3/rtset/rb3-rt.patch (3-way merged on RC.22's rt.fs/rt_boot.fs; + rc_attrs NoAllocArg; claim test_rt_rbt.sh), submit --after RB3.3,RC.22,RB7.9 once RB3.3 is pending. RB8 chains irqWaitAlloc after RB3.4.
+- Design: rbt proc table in rtProcArea (2 pages, 96B recs), per-heap rt block at host EmbedderBlock(-112) {root bitmap, kind count, gc threshold}; root slots 0/1 = cleaner release/adopt arrays; spawn copies kinds via the run closure (rtInstallKinds) and calls rtAdoptAll in parent; stacks: +1 guard page below, canary at floor checked at switches.
+- fsharpEntry*/isrFsharp live in rt.fs (stubs.fs precedes rt.fs). M writes fsc cleaner bodies (M.rtc). RB8 fsc bodies for callCode*/fsharpEntry*.
+- Open: guard page unmapping (needs page.fs large-page split), spawnIsolated RBT, rt_heap.fs (M8) ownership with RB8.
+
+== update (after 10:12) ==
+- RB3.4 selftest relaunched with --desc "REMOVES RC.22/RB7.9: RB3 placeholders" (desc in trackRB3/rb34.desc; log trackRB3/st_rb34.log). On PASS: w submit RB3.4 with the same args + --desc "$(cat rb34.desc)".
+- RB3.5 (CPU exception stubs; RC/RB2/main ask): patch trackRB3/exc/rb3-exc.patch (a = RB3.4 b2 + RB3.3 stubs). Local test_rt_rbt + test_stubs_rbt PASS. Submit --after RB3.4 with tests test_rt_rbt.sh, test_stubs_rbt.sh, b path efi.
+  Open: IST for #DF/#PF (TSS owner), isolated-proc kill (S4), real base.fs put* NoAlloc under rbt.
+- Raw.scratch RBT body: still waiting for the RC.28 id.
+- Coordinator: the IST/#DF gap goes to Z (a095e175d10131411), chained after RB3.5. When RB3.5 is queued, send Z its id (Z already has the patch path and design notes).
+- RB3.5: onCpuException frame is now KPtr (RC adjustment). Patch regenerated; local PASS.
+- RB3.6 guard unmap (the coordinator moved it up): patch trackRB3/guard/rb3-guard.patch, --after RB3.5,RC.29; local PASS with stand-ins. Open question to RC: pageUnmapRangeP panics with APs up, so I proposed pageGuardP.
+- Order told to Z: RB3.4, RB3.5, RB3.6, then Z's IST set.
+- NEW owner duty: base.fs port to the layer; console put* must stay NoAlloc-clean under rbt, plus a claim enforcing it. Comes after RB3.5/RB3.6; coordinate with Z's base.fs lock cells (asked Z for set ids).
+- Z's reply: their IST set goes --after RB3.6 (send them both ids); it adds stubs.fs idtSetIst plus IST1 for #DF/NMI/#MC and IST2 for #PF, re-applied after excStubsInstall.
+  The base.fs port chains --after Z.7 (Z sends the replaced ids). Z console sets: Z/1216-051710-1035662, Z.3 (KPtr port, being replaced), Z.6 (putx no array), Z.7 (hook removed).
+  Left for me: move the putcLineLock/logRingLock int[] cells into the baseRaw block (RB2's pattern), and make puts/putS/putd's mutable loops NoAlloc-clean; then a claim enforcing NoAlloc on put*.
+- RB3.6 now uses pageGuardP (in RC.29). RC.27 (1216-101700-1500297) moved rbt.pin to 4191659f. RC.30 (queued) adds SpinLock = KPtr with spinLockK/spinUnlockK; use them for the base.fs lock words.
+- RB3.7 (gcPressureAdd, gcCleanersLiveAll; fsc side via rtInstallFscCleanerHooks, installed by M): patch trackRB3/press/rb3-press.patch, --after RB3.6, local PASS. rt.fsi draft edited (RC informed).
+- RB3.7 revised: no fsc hook. fsc gcPressureAdd is a no-op and gcCleanersLiveAll a failwith, both filled by M.rtc (chained after RB3.7). Local PASS. RC rule: docs/handoff/RC/ is RC's; send RC the lines, don't edit.
+- Z console ids: Z/1216-051710-1035662, Z.6/1216-070311-1053054, Z.7 (being replaced). base.fs port goes --after Z.7 (by label). The fsc proc.fs guard page stays in Z's IST set.
+- 10:34 RB3.4 selftest PASSED (claims 0, 1), but submit was refused because RC.22 no longer composes (test_page_int32.sh vs RB7.4). Asked RC for the re-chained RC.22 id; then rerun the selftest + submit.
+- 10:38 RB3.4 SUBMITTED: RB3.4/1216-103828-2201449 (ids sent to RC, RB8).
+- Reordered so RC.29 doesn't block the pressure set: RB3.7 (pressure; trackRB3/press2/rb3-press.patch) goes --after RB3.5. RB3.6 (guard; trackRB3/guard2/rb3-guard.patch) goes --after RB3.7,RC.29 once RC.29 is submitted. Labels unchanged: Z chains on RB3.6, M on RB3.7.
+- Background pipeline: RB3.5 selftest+submit, then RB3.7 (logs trackRB3/st_rb35.log, st_rb37.log; script runset.sh).
+- 10:41 RB3.5's first selftest FAILED the fsc efi build: NoAlloc reached base putx (array) and putc's hook. Fix: rt.fs has its own panic writer (polled COM1 via hw io*, text as packed int64 words, since rbt string reads can throw). Patches regenerated (exc, press2, guard2); the RB3.5 then RB3.7 pipeline is rerunning (task b7q5vq7az).
+- RB3.8 Raw.scratch rbt body + canary check in rtStackCanaryCheck: trackRB3/scr/rb3-scratch.patch, --after RC.28,RB3.7. Queue after RB3.7 lands.
+- 10:45 SUBMITTED: RB3.5/1216-104456-2486264 (id sent to Z) and RB3.7/1216-104537-2509315 (id sent to M).
+- Coordinator changes: (1) the panic writer moves into hw.fs as RB3.9 (trackRB3/uart/rb3-uart.patch, --after RB3.7). (2) RB3.8 scratch now gets its own pages from rtScratchInit after pageInit, plus the host Raw names (trackRB3/scr2/rb3-scratch.patch, --after RC.28,RB3.9,RB6.hb). Pipeline: task bqex3t59n, logs st_rb39.log, st_rb38.log.
+- Composed tree from probe selftest: trackRB3/compose (with the old scratch patch applied); base0 = composed minus my old scratch patch. ctest = local test tree.
+- Z: the base.fs port folds in putc/serialWait -> uartConsole/uartTxReady (Z drops their follow-up).
+- RB3.6 guard: rebase guard-only.patch onto the latest rt.fs when RC.29 lands.
+- 10:52 SUBMITTED: RB3.9/1216-105101-2696002 and RB3.8/1216-105140-2715565 (ids sent to RC; RB3.9 also to Z). Next: RB3.6 once RC.29 lands, then the base.fs port --after Z.7,RB3.9 (plus RC.30 SpinLock).
+- 11:1x base.fs port = RB3.10: trackRB3/baseport/rb3-base.patch (base.fs vs Z's replacement z7base; files.txt rt_str ahead of base; stubs comment nit; new claim scripts/test_base_noalloc_rbt.sh, negative-tested). Waiter wait310.sh (task bol5yx7q1) runs selftest+submit when the replacement Z.7 is pending, --after Z.7,RB3.9,RB3.8; claims: noalloc, test_os_linetest, b path efi.
+- RB3.6 waiter wait36.sh (task btdzgyu4z) fires when RC.29 is pending.
+- putS is excluded from the rbt NoAlloc claim (rbt string index throw path); asked RB2 for an unchecked char intrinsic or a checker rule.
+- rbt NoAlloc is only enforced through [<NoAllocArg>] sites (a bare [<NoAlloc>] attribute is not checked); the claim uses one.
+- RB2 will add rbt intrinsic str_char_unchecked (prelude stub: [<CompilerIntrinsic("str_char_unchecked")>] let strCharUnchecked (s: string) (i: int) : int = 0) after RB2.2. When RC bumps the pin: follow-up set = rbt_prelude stub (coordinate with RB7/RB8, prelude owner; fsc parity needs the K pending-rbt tag) + rt_str rbt strByteAt using it + putS added to test_base_noalloc_rbt.
+- rbt #54 (pin RC.27, 4191659f): a variable divisor has a DivideByZero exception path, so NoAlloc rejects it. Fixes: RB3.11 (rt rtPanicPutDec, trackRB3/dec/rb3-dec.patch, --after RB3.8, task byessfkfr) and base putd folded into RB3.10. Local pinned rbtc: path in trackRB3/rbtc_pin.txt (RC's rbtm checkout, read-only).
+- The bare-[<NoAlloc>] non-check is reproduced with the pinned rbtc (probe5); sent the exact case to RB2.
+- 11:05 SUBMITTED RB3.11/1216-110454-3019675 (id sent to RB2).
+- RB3.12 (strCharUnchecked prelude stub, rt_str strByteAt, putS in the NoAlloc claim): trackRB3/strun/rb3-strun.patch. Waiter wait312.sh (task bi9bzzv2y) needs RB3.10 pending and the pin-bump set label written to trackRB3/pinlabel.txt (asked RC). Local PASS with rbtc 11503d06 (RB2's w2 build, read-only). The bare NoAlloc gap is fixed by 11503d06.
+- RC.33/1216-111325-3506896 = pin 11503d06; pinlabel.txt written.
+- RB3.10 now chains --after Z.7,RB3.9,RB3.8,RC.33 (RC request); waiter restarted (also waits for RC.33 pending).

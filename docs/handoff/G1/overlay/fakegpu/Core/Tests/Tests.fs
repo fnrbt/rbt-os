@@ -1447,7 +1447,7 @@ let testDsc () =
     check "dsc picture" (h.Logs |> Seq.exists (fun l -> l.Contains "dp sink: picture dsc=True fec=True"))
 
 /// A DSC eDP panel (--edp-knobs dsc=1): eDP 1.4, DSC caps, no FEC; judged
-/// on TRANSCODER_EDP's pipe.
+/// on the transcoder that selects DDI A.
 let testDscEdp () =
     let h = Harness(fun o -> { o with EdpKnobs = Some "dsc=1"; HwLint = true })
     let st = h.Model.State
@@ -1460,15 +1460,34 @@ let testDscEdp () =
     let plain = Harness(fun o -> o)
     checkEq "plain edp rev 1.1" 0x01uy ((Aux.responseFromG plain.Model.State plain.Model.State.Edp [| 0x90uy; 0x07uy; 0x00uy; 0uy |]).[1])
     h.EnablePipeA()
-    h.W32(0x6F400, (1u <<< 31))                                       // TRANS_DDI_FUNC_CTL_EDP, pipe A
+    h.W32(I915_TRANS_DDI_FUNC_CTL 0, (1u <<< 31) ||| (1u <<< 27))     // transcoder A -> DDI A (TGL+: no TRANSCODER_EDP)
     h.W32(0x64000, 1u <<< 31)
     h.W32(Dsc.dssCtl2 0, 1u <<< 31)
-    h.W32(0x6F200, 1u <<< 24)                                         // PPS SDP on TRANSCODER_EDP
+    h.W32(0x60200, 1u <<< 24)                                         // PPS SDP on transcoder A
     for _ in 1 .. 4 do h.NextVblank() |> ignore
     check "edp dsc mismatch lint" (h.Logs |> Seq.exists (fun l -> l.Contains "DSC edp panel shows no picture"))
     wr 0x160 1uy
     for _ in 1 .. 2 do h.NextVblank() |> ignore
     check "edp dsc picture" (h.Logs |> Seq.exists (fun l -> l.Contains "edp panel: picture dsc=True"))
+
+/// DP monitor with speakers (MODE-audio): base + CTA extension with basic
+/// audio, ADB and SADB; no HDMI VSDB.  Works for MST dock ports too.
+let testDpAudioEdid () =
+    let s = Edid.external "dp:2560x1440-audio"
+    checkEq "dp audio name" "2560x1440-audio" s.Name
+    checkEq "dp audio edid len" 256 s.Edid.Length
+    checkEq "dp audio ext count" 1uy s.Edid.[126]
+    checkEq "dp audio base csum" 0 (Array.sumBy int s.Edid.[0..127] % 256)
+    checkEq "dp audio ext csum" 0 (Array.sumBy int s.Edid.[128..255] % 256)
+    checkEq "dp audio cta tag" 0x02uy s.Edid.[128]
+    check "dp audio basic audio" (s.Edid.[131] &&& 0x40uy <> 0uy)
+    checkEq "dp audio adb" Edid.audioBlocks s.Edid.[132 .. 132 + Edid.audioBlocks.Length - 1]
+    check "dp audio no hdmi vsdb" (not (s.Edid.[132 .. 160] |> Array.windowed 3 |> Array.exists (fun w -> w = [| 0x03uy; 0x0Cuy; 0x00uy |])))
+    checkEq "dp audio digital DP input" 0xA5uy s.Edid.[20]
+    checkEq "dp no audio stays 128" 128 (Edid.external "dp:2560x1440").Edid.Length
+    let m = Edid.external "mst:2560x1440-audio+1920x1080"
+    checkEq "mst audio port spec" "2560x1440-audio+1920x1080" m.Name
+    check "bad suffix rejected" (try Edid.external "dp:2560x1440-speakers" |> ignore; false with _ -> true)
 
 /// MST dock state survives dump -> seed (a laptop booting with the dock on).
 let testMstSeed () =
@@ -2472,6 +2491,7 @@ let main _ =
     testAudio ()
     testDsc ()
     testDscEdp ()
+    testDpAudioEdid ()
     testMst ()
     testMstSeed ()
     testMstNested ()

@@ -1,0 +1,18 @@
+# G3: i915_pm_rps@waitboost x16 on ADL-S. Before the Execlists.save RING_TAIL fix about 1 run in 7 hung
+# (request merged into a preempted context's resubmission was lost); 16 repeats catch that ~90% of the time.
+i915_pm_rps@waitboost
+i915_pm_rps@waitboost
+i915_pm_rps@waitboost
+i915_pm_rps@waitboost
+i915_pm_rps@waitboost
+i915_pm_rps@waitboost
+i915_pm_rps@waitboost
+i915_pm_rps@waitboost
+i915_pm_rps@waitboost
+i915_pm_rps@waitboost
+i915_pm_rps@waitboost
+i915_pm_rps@waitboost
+i915_pm_rps@waitboost
+i915_pm_rps@waitboost
+i915_pm_rps@waitboost
+i915_pm_rps@waitboost

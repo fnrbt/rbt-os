@@ -1,0 +1,277 @@
+--- a/os/rt.fs
++++ b/os/rt.fs
+@@ -294,7 +294,8 @@
+ 
+ // Proc table (raw, 2 pages, shared by every CPU): +0 lock, +64 + cpu*8 current pid per CPU,
+ // +256 + pid*96 records: +0 state, +8 ctx, +16 save area (SP, FP, RBX), +40 stack floor (the
+-// guard page is the page below it), +48 stack pages incl. the guard, +56 window base, +64 window pages, +72 cpu.
++// guard page is the page below it), +48 stack pages incl. the guard, +56 window base, +64 window pages, +72 cpu,
++// +80 name (15 bytes + 0).
+ let rtProcFree = 0L
+ let rtProcReady = 1L
+ let rtProcRunning = 2L
+@@ -359,7 +360,7 @@
+         kZero (kptrOf r) (int rtProcRecBytes * 1<bytes>)
+ 
+ /// Spawn: a pid slot, a heap with `run` copied in (only `slots` of the module record), a stack.
+-let rtSpawn (cpu: int) (hs: HeapSize) (stackBytes: int64<bytes>) (slots: int64) (run: unit -> unit) : Pid =
++let rtSpawn (name: string) (cpu: int) (hs: HeapSize) (stackBytes: int64<bytes>) (slots: int64) (run: unit -> unit) : Pid =
+     let a = kptrOf (rtProcAreaGet ())
+     rtLock a
+     let mutable pid = 0
+@@ -394,6 +395,8 @@
+             Raw.wr64 (r + 56L) win
+             Raw.wr64 (r + 64L) (int64 (rtPagesOf (int64 hs.WindowBytes)))
+             Raw.wr64 (r + 72L) (int64 cpu)
++            let nlen = min 15 (int (strByteLen name))
++            for i in 0 .. 15 do Raw.wr8 (r + 80L + int64 i) (if i < nlen then strByteAt name i else 0)
+             rtStackPrepare (r + 16L) (stack + 4096L) (int64 (spages - 1) * 4096L) ctx cref
+             rtAdoptAll ctx (pid * 1<pid>)
+             Raw.wr64 r rtProcReady
+@@ -431,13 +434,13 @@
+     let n = rtKindCount ()
+     let rels = rtKindRels ()
+     let adps = rtKindAdps ()
+-    rtSpawn cpu hs stackBytes slots (fun () -> rtInstallKinds rels adps n; entry (); exitProc ())
++    rtSpawn name cpu hs stackBytes slots (fun () -> rtInstallKinds rels adps n; entry (); exitProc ())
+ let spawnWith (name: string) (cpu: int) (hs: HeapSize) (stackBytes: int64<bytes>) (root: 'R) ([<HeapEntry>] entry: 'R -> unit) : Pid =
+     let slots = Raw.heapEntrySlots entry
+     let n = rtKindCount ()
+     let rels = rtKindRels ()
+     let adps = rtKindAdps ()
+-    rtSpawn cpu hs stackBytes slots (fun () -> rtInstallKinds rels adps n; entry root; exitProc ())
++    rtSpawn name cpu hs stackBytes slots (fun () -> rtInstallKinds rels adps n; entry root; exitProc ())
+ #else
+ /// fsc: name and cpu are advisory (the fsc scheduler has no affinity yet); the window
+ /// size is per-semispace room (proc.fs spawnWith), 0 = default.
+@@ -718,3 +721,133 @@
+ /// allocation, no throw).
+ let isrFsharp (vector: int<vector>) ([<NoAllocArg>] handler: unit -> unit) : unit =
+     isrEntryStub vector (rtFsharpEntryUnit "isr" handler)
++
++// ============================================================================
++// CPU exceptions (stubs.fs excStubInstall): an uncaught F# exception in a native proc ends in
++// ud2 (#UD) and a CPU fault anywhere lands here; both become an OS panic naming the vector, RIP and
++// the proc. Runs on the kernel heap, possibly while the faulting heap is mid-operation: no
++// allocation, no throw. Isolated (ring-3) procs: kill and reschedule comes with S4; today a panic too.
++// ============================================================================
++#if RBT
++/// The proc whose heap context is ctx (0 = the kernel or not a proc's heap).
++let procOfContext (ctx: int64) : Pid =
++    let mutable found = 0
++    let mutable i = 1
++    while found = 0 && i < rtMaxPids do
++        let r = rtProcRec i
++        if Raw.rd64 r <> rtProcFree && Raw.rd64 (r + 8L) = ctx then found <- i
++        i <- i + 1
++    found * 1<pid>
++/// The heap context the faulting code ran on, from its R14 (the frame's +0).
++let rtCtxOfR14 (r14: int64) : int64 = r14 - rtCtxBytes
++let rtProcNameAt (pid: int) (i: int) : int = Raw.rd8 (rtProcRec pid + 80L + int64 i)
++#else
++let procOfContext (ctx: int64) : Pid = 0<pid>                   // fsc: RB8 (fsc procs keep R14 = ctx)
++let rtCtxOfR14 (r14: int64) : int64 = r14
++let rtProcNameAt (pid: int) (i: int) : int = 0
++#endif
++
++// The panic writer: raw polled COM1 (the boot console, base.fs com1), no lock, no hook, no
++// allocation, so it works from a fault taken anywhere, even inside putc holding the line lock.
++let rtPanicUart : IoPort = ioPortOf 0x3F8
++let rtPanicPutc (c: int) : unit =
++    let mutable spins = 100000
++    while spins > 0 && (ioRd8 rtPanicUart 5<regoff> &&& 0x20) = 0 do spins <- spins - 1
++    ioWr8 rtPanicUart 0<regoff> c
++/// Up to 8 ASCII bytes packed little-endian in a word (stops at a 0 byte): panic text without
++/// strings, whose reads may throw (and so allocate) under rbt.
++let rtPanicPutW (w: int64) : unit =
++    let mutable v = w
++    let mutable k = 0
++    while k < 8 && (v &&& 0xFFL) <> 0L do
++        rtPanicPutc (int (v &&& 0xFFL))
++        v <- v >>> 8
++        k <- k + 1
++
++let rtPanicHexDigit (d: int) : int = if d < 10 then 48 + d else 87 + d
++let rtPanicPutHex (v: int64) : unit =
++    rtPanicPutc 48
++    rtPanicPutc 120
++    let mutable sh = 60
++    while sh >= 0 do
++        rtPanicPutc (rtPanicHexDigit (int ((v >>> sh) &&& 0xFL)))
++        sh <- sh - 4
++let rtPanicPutDec (v: int) : unit =
++    if v < 0 then rtPanicPutc 45
++    let n = if v < 0 then -(int64 v) else int64 v
++    let mutable div = 1L
++    while div <= n / 10L do div <- div * 10L
++    while div > 0L do
++        rtPanicPutc (48 + int ((n / div) % 10L))
++        div <- div / 10L
++
++/// The exception's mnemonic, packed for rtPanicPutW.
++let rtExcName (v: int) : int64 =
++    if v = 0 then 0x454423L   // #DE
++    elif v = 1 then 0x424423L   // #DB
++    elif v = 2 then 0x494D4EL   // NMI
++    elif v = 3 then 0x504223L   // #BP
++    elif v = 4 then 0x464F23L   // #OF
++    elif v = 5 then 0x524223L   // #BR
++    elif v = 6 then 0x445523L   // #UD
++    elif v = 7 then 0x4D4E23L   // #NM
++    elif v = 8 then 0x464423L   // #DF
++    elif v = 10 then 0x535423L   // #TS
++    elif v = 11 then 0x504E23L   // #NP
++    elif v = 12 then 0x535323L   // #SS
++    elif v = 13 then 0x504723L   // #GP
++    elif v = 14 then 0x465023L   // #PF
++    elif v = 16 then 0x464D23L   // #MF
++    elif v = 17 then 0x434123L   // #AC
++    elif v = 18 then 0x434D23L   // #MC
++    elif v = 19 then 0x4D5823L   // #XM
++    elif v = 20 then 0x455623L   // #VE
++    elif v = 21 then 0x504323L   // #CP
++    else 0x43584523L
++
++/// A CPU exception (ctx 0 / an unknown ctx = the kernel): "[PANIC] #UD (vector 6) err=.. rip=.. in proc NAME (pid N)", then this CPU
++/// halts with interrupts off. frame = the CPU's interrupt frame (+0 RIP, +8 CS, +16 RFLAGS, +24 RSP,
++/// +32 SS); ctx = the faulting code's heap context (procOfContext's argument).
++[<NoAlloc>]
++let onCpuException (vector: int) (err: int64) (frame: KPtr) (ctx: int64) : unit =
++    let pid = int (procOfContext ctx)
++    rtPanicPutW 0x43494E41505B0A0DL   // "\r\n[PANIC"
++    rtPanicPutW 0x205DL   // "] "
++    rtPanicPutW (rtExcName vector)
++    rtPanicPutW 0x726F746365762820L   // " (vector"
++    rtPanicPutW 0x20L   // " "
++    rtPanicPutDec vector
++    rtPanicPutW 0x3D7272652029L   // ") err="
++    rtPanicPutHex err
++    rtPanicPutW 0x3D70697220L   // " rip="
++    rtPanicPutHex (kRd64 frame 0<bytes>)
++    if pid = 0 then
++        rtPanicPutW 0x20656874206E6920L   // " in the "
++        rtPanicPutW 0x6C656E72656BL   // "kernel"
++    else
++        rtPanicPutW 0x636F7270206E6920L   // " in proc"
++        rtPanicPutW 0x20L   // " "
++        let mutable i = 0
++        while i < 15 && rtProcNameAt pid i <> 0 do
++            rtPanicPutc (rtProcNameAt pid i)
++            i <- i + 1
++        rtPanicPutW 0x206469702820L   // " (pid "
++        rtPanicPutDec pid
++        rtPanicPutW 0x29L   // ")"
++    if (kRd64 frame 8<bytes> &&& 3L) = 3L then
++        rtPanicPutW 0x3320676E69725B20L   // " [ring 3"
++        rtPanicPutW 0x5DL   // "]"
++    rtPanicPutW 0xA0DL   // "\r\n"
++    Raw.cli ()
++    while true do Raw.hlt ()
++
++/// The stub's entry: (vector, stub frame: +0 faulting R14, +8 error code or 0, +16 the CPU frame).
++[<NoAlloc>]
++let rtExcEntry (vector: int64) (sf: int64) : int64 =
++    onCpuException (int vector) (Raw.rd64 (sf + 8L)) (kptrOf (sf + 16L)) (rtCtxOfR14 (Raw.rd64 sf))
++    0L
++
++/// Install the exception stubs for vectors 0..31 (proc.fs idtInit, after stubsInit).
++let excStubsInstall () : unit =
++    let entry = fsharpEntry2 "cpuException" rtExcEntry
++    for v in 0 .. 31 do excStubInstall (v * 1<vector>) entry
+--- a/os/stubs.fs
++++ b/os/stubs.fs
+@@ -206,3 +206,44 @@
+ let isrEntryStub (vector: int<vector>) (entry: CodePtr) : unit =
+     let c = stubInstall "isrFsharp" stubIsrTemplate [ (37<bytes>, int64 entry); (53<bytes>, stubEoi) ]
+     idtSetEntry vector c
++
++// ---- shared: CPU exception stubs (vectors 0..31) ----
++// Each stub gives its entry a uniform frame and never EOIs or returns:
++//   [push 0 when the CPU pushed no error code]; push r14; mov edi, vector; mov rsi, rsp;
++//   and rsp, -16; cld; mov rax, entry; call rax; hlt; jmp hlt
++// Frame (RSI): +0 faulting R14, +8 error code (0 if none), +16 RIP, +24 CS, +32 RFLAGS,
++// +40 RSP, +48 SS. Patch slots: +1 or +3 the vector (imm32), then the entry (imm64).
++let stubExcTemplate : byte[] =
++    [| 0x41uy; 0x56uy                                             // push r14
++       0xBFuy; 0uy; 0uy; 0uy; 0uy                                 // +3 mov edi, imm32 vector
++       0x48uy; 0x89uy; 0xE6uy                                     // mov rsi, rsp
++       0x48uy; 0x83uy; 0xE4uy; 0xF0uy                             // and rsp, -16
++       0xFCuy                                                     // cld
++       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy     // +17 mov rax, entry
++       0xFFuy; 0xD0uy                                             // call rax
++       0xF4uy; 0xEBuy; 0xFDuy |]                                  // hlt; jmp hlt
++let stubExcNoErrTemplate : byte[] =
++    [| 0x6Auy; 0x00uy                                             // push 0 (no error code)
++       0x41uy; 0x56uy                                             // push r14
++       0xBFuy; 0uy; 0uy; 0uy; 0uy                                 // +5 mov edi, imm32 vector
++       0x48uy; 0x89uy; 0xE6uy                                     // mov rsi, rsp
++       0x48uy; 0x83uy; 0xE4uy; 0xF0uy                             // and rsp, -16
++       0xFCuy                                                     // cld
++       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy     // +19 mov rax, entry
++       0xFFuy; 0xD0uy                                             // call rax
++       0xF4uy; 0xEBuy; 0xFDuy |]                                  // hlt; jmp hlt
++/// The CPU pushes an error code for #DF(8), #TS(10), #NP(11), #SS(12), #GP(13), #PF(14),
++/// #AC(17), #CP(21) and the VMM/security vectors 29, 30.
++let excHasErrorCode (vector: int) : bool =
++    vector = 8 || (vector >= 10 && vector <= 14) || vector = 17 || vector = 21 || vector = 29 || vector = 30
++/// Install the exception stub for vector (0..31), entering `entry` (a 2-argument F# entry:
++/// vector, frame) on the creator's heap.
++let excStubInstall (vector: int<vector>) (entry: CodePtr) : unit =
++    let v = int vector
++    let c =
++        if excHasErrorCode v then
++            stubInstall "exc" stubExcTemplate [ (17<bytes>, int64 entry) ]
++        else
++            stubInstall "exc" stubExcNoErrTemplate [ (19<bytes>, int64 entry) ]
++    Raw.wr32 (int64 c + (if excHasErrorCode v then 3L else 5L)) v
++    idtSetEntry vector c
+--- a/scripts/test_rt_rbt.sh
++++ b/scripts/test_rt_rbt.sh
+@@ -22,6 +22,7 @@
+ let putS (s: string) : unit = ()
+ let putd (x: int) : unit = ()
+ let putx (x: int) : unit = ()
++let putc (x: int) : unit = ()
+ let nl () : unit = ()
+ FS
+ cat > "$W/probe.fs" <<'FS'
+@@ -45,8 +46,10 @@
+     let e2 = if x > 1000L then fsharpEntry2 "e2" (fun a b -> a + b) else codeOf 0L
+     let r = if x > 1000L then callCode1 e 3L + callCode2 e2 1L 2L else 0L
+     if x > 1000L then fsharpEntryFree e
++    if x > 1000L then excStubsInstall ()
++    let po = int64 (procOfContext x)
+     let k = cleanerKindWithAdopt (fun t -> ()) (fun t c -> ())
+-    r + int64 (cleanerKindIndex k)
++    r + po + int64 (cleanerKindIndex k)
+ let main (x: int64) : int64 =
+     let pid = if x > 1000L then spawnProc "w" 0 (heapSize 262144L<bytes>) 0L<bytes> (fun () -> worker 1L) else 0<pid>
+     let pid2 = if x > 1000L then spawnWith "w2" 0 (heapSize 262144L<bytes>) 0L<bytes> 5L worker else 0<pid>
+--- a/scripts/test_stubs_rbt.sh
++++ b/scripts/test_stubs_rbt.sh
+@@ -18,6 +18,8 @@
+         isrWakeStub 40<vector> (kptrOf x)
+         isrWakeMaskStub 41<vector> (kptrOf x) (mmioOf x) 0xD8<regoff> 1
+         isrEntryStub 42<vector> (codeOf x)
++        excStubInstall 6<vector> (codeOf x)
++        excStubInstall 13<vector> (codeOf x)
+         stubPatch64 (codeOf x) 8<bytes> 1L
+         stubFree (codeOf x)
+     let r = if x > 1000L then callCode1 (codeOf x) 3L + callCode2 (codeOf x) 1L 2L + callCode3 (codeOf x) 1L 2L 3L + callCode0 (codeOf x) else 0L
+@@ -42,13 +44,15 @@
+     m=re.search(r'let '+name+r' : byte\[\] =\s*\[\|(.*?)\|\]',src,re.S)
+     body=re.sub(r'//[^\n]*','',m.group(1))
+     return [int(t[:-2],0) for t in re.findall(r'0x[0-9A-Fa-f]+uy|\b0uy',body)]
+-checks={'stubWakeTemplate':[3,17],'stubWakeMaskTemplate':[3,17,33],'stubIsrTemplate':[37,53],'stubEnterTemplate':[5]}
++checks={'stubWakeTemplate':[3,17],'stubWakeMaskTemplate':[3,17,33],'stubIsrTemplate':[37,53],'stubEnterTemplate':[5],'stubExcTemplate':[17],'stubExcNoErrTemplate':[19]}
+ ok=True
+ for n,offs in checks.items():
+     b=tmpl(n)
+     for o in offs:
+         if b[o-1] not in (0xB8,0xB9,0xBE) or b[o-2] not in (0x48,0x49):
+             print("FAIL: %s slot +%d is not a mov r64, imm64 (bytes %s)"%(n,o,[hex(x) for x in b[o-2:o]])); ok=False
++for n,o in (('stubExcTemplate',2),('stubExcNoErrTemplate',4)):
++    if tmpl(n)[o]!=0xBF: print("FAIL: %s +%d is not the mov edi, imm32 vector"%(n,o)); ok=False
+ mask=tmpl('stubWakeMaskTemplate')
+ if mask[25:27]!=[0xC7,0x00]: print("FAIL: stubWakeMaskTemplate +27 is not the mov dword [rax], imm32 value"); ok=False
+ print("PASS: template patch slots" if ok else "FAIL: template patch slots")

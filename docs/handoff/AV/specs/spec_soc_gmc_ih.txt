@@ -1,0 +1,879 @@
+AMD RAVEN / PICASSO APU (PCI 1002:15dd / 1002:15d8) - SOC / NBIO / GMC / IH register spec
+=========================================================================================
+Source: Linux v7.0, drivers/gpu/drm/amd/ (all paths below are relative to that dir unless
+absolute). "amdgpu/x.c:N" = file:line in the v7.0 tree at
+  /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackAV/linux/drivers/gpu/drm/amd/
+Extra headers fetched from v7.0 (curl) live in trackAV/extra/hdr/ ; firmware blobs decoded
+from /lib/firmware/amdgpu are copied to trackAV/extra/fw/.
+Offset helper used: scratchpad/socgmc_ih_tools/sreg.py (vega10 bases, see section 0.2).
+
+Ordering: sections follow driver execution order (probe -> amdgpu_device_init -> ip_early_init
+-> ip_init (sw_init + COMMON/GMC hw_init) -> hw_init phase1 (IH) -> ... -> late_init ->
+runtime paths). Every register access says R, W, RMW (read-modify-write) or POLL.
+
+Markers:  [MUST]  = Linux fails / hangs / WARNs if wrong.
+          [UNCERTAIN] = not provable from source; best inference given.
+          [REAL-HW] = value from memory of real Raven boards, not from source.
+
+-----------------------------------------------------------------------------------------
+0. CONVENTIONS
+-----------------------------------------------------------------------------------------
+0.1 Register addressing (SOC15)
+  abs_dword = adev->reg_offset[IP][inst][BASE_IDX] + reg_offset_from_header
+  byte offset in BAR5 (rmmio) = abs_dword * 4.
+  amdgpu_device_rreg/wreg (amdgpu/amdgpu_device.c:850-1060): if (reg*4 < rmmio_size)
+  readl/writel(rmmio + reg*4) else adev->pcie_rreg(reg*4) (indirect, see 2.4).
+  So every register below whose byte offset < BAR5 size is a plain MMIO access.
+
+0.2 Segment bases (include/vega10_ip_offset.h; vega10_reg_base_init is what CHIP_RAVEN uses,
+    amdgpu/amdgpu_discovery.c:2747; amdgpu/vega10_reg_init.c)
+   IP           seg0      seg1     seg2     seg3
+   NBIO/NBIF    0x0000    0x0014   0x0D20   0x10400
+   DCE (DCN)    0x0012    0x00C0   0x34C0
+   ATHUB        0x0C20
+   HDP          0x0F20
+   OSSSYS       0x10A0
+   SDMA0        0x1260    SDMA1 0x1460
+   GC           0x2000    0xA000
+   DF           0x7000
+   UVD/VCN      0x7800    0x7E00
+   UMC          0x14000
+   MP0/MP1      0x16000   (MP1 seg0 also 0x16000; mp_10_0 headers)
+   THM 0x16600  SMUIO 0x16800  PWR 0x16A00  CLK 0x16C00  FUSE 0x17400
+   MMHUB        0x1A000
+  Highest abs dword touched by the paths in this spec: MMHUB 0x1A833 (byte 0x6A0CC)
+  -> BAR5 must be >= 0x80000 bytes (512 KiB) so all of it is direct MMIO and so the
+  HDP-flush remap hole at byte 0x7F000 is inside the BAR. [MUST]
+
+0.3 Doorbell index convention: adev->doorbell_index.* are 64-bit-doorbell units; the
+  dword index used for WDOORBELL32 / register fields is (index << 1); byte offset in BAR2
+  = dword_index * 4.
+
+-----------------------------------------------------------------------------------------
+1. PCI PROBE (amdgpu/amdgpu_drv.c)
+-----------------------------------------------------------------------------------------
+1.1 ID table: amdgpu/amdgpu_drv.c:2099-2100
+     {0x1002, 0x15dd, ..., CHIP_RAVEN|AMD_IS_APU}   (Raven / Raven2)
+     {0x1002, 0x15d8, ..., CHIP_RAVEN|AMD_IS_APU}   (Picasso)
+    Class: real HW is 0x030000 (VGA) [REAL-HW]. If class is VGA/other-display and the
+    kernel runs with drm firmware-only + modeset=-1 -> -EINVAL (amdgpu_drv.c:2396-2400);
+    irrelevant for normal boots.
+1.2 amdgpu_pci_probe (amdgpu_drv.c:2387): rejects CHIP_RAVEN if SME/memory encryption is
+    active (amdgpu_drv.c:2424-2429: "SME is not compatible with RAVEN") -> guest must not
+    run with mem_encrypt. pci_enable_device, then amdgpu_driver_load_kms -> amdgpu_device_init.
+1.3 BARs (consumed by amdgpu_device_init and later):
+    BAR0 (+BAR1 upper)  64-bit prefetchable memory, "FB aperture". Used for: VBIOS-from-VRAM
+                       read (amdgpu_bios.c:102-142, first 256 KiB), and as the CPU VRAM
+                       aperture ONLY in passthrough mode (see 3.1/7.3). [REAL-HW] 256 MiB.
+                       Must be non-zero length or BIOS-from-VRAM is skipped (bios.c:113).
+    BAR2 (+BAR3)       64-bit prefetchable memory, doorbells. Must NOT be IORESOURCE_UNSET or
+                       amdgpu_doorbell_init returns -EINVAL (amdgpu_doorbell_mgr.c:203-204).
+                       [REAL-HW] 2 MiB (minimum needed by Linux: 0x2000 bytes covers
+                       num_kernel_doorbells; see 4.1).
+    BAR4               I/O, [REAL-HW] 256 bytes. Driver maps it (rio_mem) but nothing in this
+                       scope uses it. [UNCERTAIN whether required; harmless to provide]
+    BAR5               32-bit memory, register MMIO (rmmio). amdgpu_device.c:4548-4549
+                       (asic_type >= CHIP_BONAIRE -> BAR5). [REAL-HW] 512 KiB = 0x80000. [MUST
+                       be >= 0x80000, see 0.2]
+    Expansion ROM BAR: optional (VBIOS fallback, see 3.3).
+    MSI and/or MSI-X capability: see 8.1.
+    PCIe capability: needed for amdgpu_device_get_pcie_info (amdgpu_device.c:4579) —
+    APUs still query link caps; provide a sane PCIe cap (Gen3 x16 typical). [UNCERTAIN on
+    exact consumers on APU; absence only degrades speed reporting]
+
+-----------------------------------------------------------------------------------------
+2. amdgpu_device_init, part 1 (amdgpu/amdgpu_device.c:4440-4700)
+-----------------------------------------------------------------------------------------
+2.1 amdgpu_device_init_apu_flags (amdgpu_device.c:2195-2207, called at 4477):
+     dev 0x15dd -> apu_flags = AMD_APU_IS_RAVEN ; dev 0x15d8 -> AMD_APU_IS_PICASSO.
+     (RAVEN2 is added later from rev_id, see 3.2.)
+2.2 rmmio = ioremap(BAR5) (4548-4558).
+2.3 amdgpu_virt_init (4577) -> amdgpu_virt_init_detect_asic (amdgpu_virt.c:823-860):
+     CHIP_RAVEN not in the SR-IOV list -> NO register read (RCC_IOV_FUNC_IDENTIFIER is not
+     read on Raven). BUT: if is_virtual_machine() (x86 CPUID.1:ECX bit31 "hypervisor")
+     and not Xen dom0 -> virt.caps |= AMDGPU_PASSTHROUGH_MODE.
+     !!! Under QEMU/KVM the hypervisor bit is set by default => Linux treats the GPU as
+     "passthrough". Consequences relevant to this spec (all verified):
+       a) gmc_v9_0_mc_init keeps aper_base = BAR0 instead of MC_VM_FB_OFFSET<<24
+          (gmc_v9_0.c:1711-1720) -> CPU VRAM access goes through BAR0.
+       b) amdgpu_device_flush_hdp / invalidate_hdp are NOT skipped (amdgpu_device.c:7320,
+          7343) -> HDP flush/invalidate register traffic happens (sections 7.6, 10.1).
+       c) soc15_need_reset_on_init: passthrough && APU -> false (soc15.c:852-878), no MP0 read.
+       d) amdgpu_device_need_post: passthrough branch only matters for FIJI.
+     On bare metal (hypervisor bit clear) a) and b) are the opposite: VRAM accessed
+     directly at system-physical MC_VM_FB_OFFSET<<24 (must be RAM reserved in e820/EFI map),
+     no HDP flush register writes from the CPU path.
+     RECOMMENDATION: either boot the guest with -cpu ...,hypervisor=off (true bare-metal
+     behavior) or support BOTH: BAR0 that aliases the carve-out, and the HDP regs.
+2.4 Indirect register access (installed by soc15_common_early_init, soc15.c:965-981):
+     pcie_rreg/wreg = amdgpu_device_indirect_rreg/wreg (amdgpu_device.c:~1087+):
+        W  PCIE_INDEX2 (NBIO dword 0x0E, byte 0x38) = address (byte address in SMN space)
+        R  PCIE_INDEX2 (read-back, posting)
+        R/W PCIE_DATA2 (NBIO dword 0x0F, byte 0x3C)
+     64-bit variants: index=addr, data lo; index=addr+4, data hi.
+     get_pcie_index_offset/get_pcie_data_offset (nbio_v7_0.c:248-257) return PCIE_INDEX2 /
+     PCIE_DATA2. RREG32_PCIE(smn) is used for SMN registers (sec 9.2). Must behave as a
+     classic index/data pair into an SMN address space; unknown SMN addresses should read 0.
+     Legacy MM_INDEX (dword 0x0) / MM_DATA (0x1) / MM_INDEX_HI (0x6) are used only by
+     amdgpu_device_mm_access (amdgpu_device.c:708-739: MM_INDEX = pos|0x80000000,
+     MM_INDEX_HI = pos>>31) for VRAM access via debugfs / fallback when the aperture can't
+     be used. Implement as VRAM (carve-out) window for robustness.
+2.5 amdgpu_device_ip_early_init (amdgpu_device.c:2624) -> amdgpu_discovery_set_ip_blocks
+    -> CHIP_RAVEN branch (amdgpu_discovery.c:2740-2790):
+     - amdgpu_discovery_init(): loads FILE amdgpu/raven_ip_discovery.bin
+       (picasso_/raven2_ variants) via request_firmware; failure is non-fatal ("only needed
+       for sysfs"). No MMIO read on this path (the VRAM path that reads
+       MP0_SMN_C2PMSG_33 / RCC_CONFIG_MEMSIZE is not used for Raven). Decoded copies:
+       trackAV/extra/fw/raven_ip_discovery.bin (628 B, signature 0x28211407 "IPDS").
+     - vega10_reg_base_init -> bases of 0.2.
+     - sdma.num_instances=1, vcn 1, gmc.num_umc=2, xcc_mask=1.
+     - Hard-coded IP versions (Raven1 table; apu_flags has no RAVEN2 yet at this point, so
+       a Raven2 part ALSO gets this table — RAVEN2 is set only later in 3.2):
+         GC 9.1.0, MMHUB 9.1.0, ATHUB 9.1.0, OSSSYS 4.1.0, HDP 4.1.0, SDMA0 4.1.0,
+         DF 2.1.0, NBIO 7.0.0, UMC 7.0.0, MP0 10.0.0, MP1 10.0.0, THM 10.0.0,
+         SMUIO 10.0.0, UVD/VCN 1.0.0, DCE(DCN) 1.0.0, ISP 2.0.0.
+     - Function tables chosen: nbio_v7_0_funcs, hdp_v4_0_funcs, df_v1_7_funcs (DF 2.1.0 ->
+       df_v1_7, discovery.c:3146), smuio_v9_0, mmhub_v1_0, gfxhub_v1_0, IH = vega10_ih
+       (OSSSYS 4.1.0, discovery.c:2077-2083), common = vega10_common_ip_block (soc15.c),
+       GMC = gmc_v9_0, PSP = psp_v10_0 (discovery.c:2128-2130), SMU = pp_smu (powerplay
+       smu10, discovery.c:2197-2203), plus DM/DCN, gfx_v9_0, sdma_v4_0, vcn_v1_0, jpeg_v1_0.
+     - IP block order (and therefore hw_init order): COMMON, GMC, IH, PSP, SMU, DCE/DM,
+       GFX, SDMA, VCN/JPEG.
+     - asic_type CHIP_RAVEN, family AMDGPU_FAMILY_RV.
+     - Firmware load type: amdgpu_ucode_get_load_type default branch -> PSP unless
+       amdgpu.fw_load_type=0 (amdgpu_ucode.c:592-597). (PSP itself is outside this spec.)
+2.6 Then per-block early_init in block order (amdgpu_device.c:2735-2800):
+     COMMON early_init (section 3) ; immediately after it: gpu_info fw + VBIOS (3.3/3.4).
+     GMC early_init (gmc_v9_0.c:1553-1605): no register access. Sets
+       shared_aperture 0x2000000000000000..+4GiB-1, private_aperture
+       0x1000000000000000..+4GiB-1, noretry_flags=TF.
+     IH early_init: no register access.
+
+-----------------------------------------------------------------------------------------
+3. COMMON (soc15) EARLY INIT, gpu_info, VBIOS, POST decision
+-----------------------------------------------------------------------------------------
+3.1 soc15_common_early_init (amdgpu/soc15.c:959-1230)
+  a) nbio_v7_0_set_reg_remap (nbio_v7_0.c:290-300): bare metal and PAGE_SIZE<=4096 ->
+       rmmio_remap.reg_offset = 0x80000 - 0x1000 = 0x7F000 (byte offset in BAR5),
+       rmmio_remap.bus_addr  = BAR5_base + 0x7F000 (this page is later mmapped to userspace
+       via AMDGPU_PL_MMIO_REMAP / KFD).
+  b) rev_id = nbio_v7_0_get_rev_id (nbio_v7_0.c:43-51):
+       R  RCC_DEV0_EPF0_STRAP0  NBIO idx2 0x0F (abs dword 0xD2F, byte 0x34BC)
+          rev_id = bits[27:24] (STRAP_ATI_REV_ID_DEV0_F0).
+       This is the FIRST MMIO read in the driver.
+  c) Raven case (soc15.c:1059-1130):
+       if rev_id >= 8 -> apu_flags |= AMD_APU_IS_RAVEN2
+       external_rev_id = RAVEN2 ? rev_id+0x79 : PICASSO ? rev_id+0x41 :
+                          rev_id==1 ? 0x21 : rev_id+0x01
+       cg_flags:
+         Raven1 : GFX_MGCG|GFX_MGLS|GFX_RLC_LS|GFX_CP_LS|GFX_3D_CGLS|GFX_CGCG|GFX_CGLS|
+                  BIF_MGCG|BIF_LS|HDP_MGCG|HDP_LS|DRM_MGCG|DRM_LS|MC_MGCG|MC_LS|
+                  SDMA_MGCG|SDMA_LS|VCN_MGCG
+         Picasso: GFX_MGCG|GFX_MGLS|GFX_CP_LS|GFX_3D_CGLS|GFX_CGCG|GFX_CGLS|BIF_LS|HDP_LS|
+                  MC_MGCG|MC_LS|SDMA_MGCG|SDMA_LS|VCN_MGCG
+         Raven2 : like Picasso + GFX_3D_CGCG
+       pg_flags: SDMA|VCN (all three). (No AMD_PG_SUPPORT_MMHUB -> mmhub PG never runs.)
+     Choosing rev_id [UNCERTAIN for real Raven1 silicon, likely 0x0 or 0x1; Picasso
+     [REAL-HW] PCI rev 0xC2/0xC1..]: rev_id also selects the VM page-table layout (6.2)
+     and the MMHUB semaphore rule does not depend on it. Recommend rev_id = 0 or 1 for
+     "Raven1" (4-level VM, simplest), or PCI 15d8 for Picasso.
+  d) asic_funcs = soc15_asic_funcs.
+
+3.2 Note: GC IP version stays 9.1.0 even when RAVEN2 gets set (2.5) — all GC-version
+    switches in GMC treat it as 9.1.0; only apu_flags-based checks see RAVEN2.
+
+3.3 gpu_info firmware (amdgpu_device_parse_gpu_info_fw, amdgpu_device.c:2479; called at
+    2759 right after COMMON early_init). MANDATORY for CHIP_RAVEN:
+      raven_gpu_info.bin / picasso_gpu_info.bin / raven2_gpu_info.bin chosen by apu_flags.
+    No MMIO. Decoded real /lib/firmware/amdgpu/raven_gpu_info.bin (316 B):
+      common_firmware_header: size 0x13c, header_size 0x24, header ver 1.0, ip 9.0,
+      ucode_version 1, ucode_size 0x3c, array_offset 0x100, crc 0x09f31aee; version 1.0.
+      payload (gpu_info_firmware_v1_0): num_se=1, num_cu_per_sh=11, num_sh_per_se=1,
+      num_rb_per_se=2, num_tccs=4, num_gprs=256, max_gs_threads=32, gs_table_depth=32,
+      gsprim_buff_depth=0x700, parameter_cache_depth=0x400, double_offchip_lds_buffer=1,
+      wave_size=64, max_waves_per_simd=10, max_scratch_slots_per_cu=32, lds_size=64.
+      picasso_gpu_info.bin: same header layout (copies in trackAV/extra/fw/).
+    The device model must be consistent with these numbers in GC registers (GC spec, not
+    here) — e.g. CC_GC_SHADER_ARRAY_CONFIG / harvesting must expose 11 CUs, 2 RBs.
+
+3.4 VBIOS (amdgpu_device.c:2763-2790; amdgpu_bios.c:437-464 amdgpu_get_bios_apu). MANDATORY
+    (vbios flags for Raven = 0 -> !amdgpu_get_bios => -EINVAL, amdgpu_device.c:2769-2770).
+    Search order on APU:
+      1) ACPI VFCT table whose entry matches PCI bus/dev/fn + vendor/device (preferred for
+         an emulator: OVMF/ACPI can publish it).
+      2) BAR0 first 256 KiB (amdgpu_bios.c:102-142; on APU no need_post pre-check).
+      3) PCI expansion ROM BAR.  4) platform ROM (0xC0000 shadow).
+      (amdgpu_soc15_read_bios_from_rom -> soc15_read_disabled_bios returns false on APU.)
+    Image check (check_atom_bios): bytes 0x55 0xAA at 0, 16-bit pointer at 0x48 -> ATOM ROM
+    header; "ATOM" (or "MOTA") at header+4. is_atom_fw = true (asic >= VEGA10) ->
+    atomfirmware (v2_1 master table) parsing.
+    amdgpu_atombios_init (atombios.c:1915-1930) -> amdgpu_atomfirmware_scratch_regs_init
+    (amdgpu_atomfirmware.c:88-102): bios_scratch_reg_offset =
+    firmwareinfo(v3_1).bios_scratch_reg_startaddr (DWORD offset). Expected value on Raven
+    = NBIO mmBIOS_SCRATCH_0 = seg1(0x14)+0x38 = 0x4C (byte 0x130). [UNCERTAIN: taken from
+    nbio_7_0_offset.h; must match whatever the supplied VBIOS says]. If firmwareinfo is
+    missing the offset stays 0 and SCRATCH_7 reads dword 7 — avoid.
+    Tables the rest of the driver reads from this VBIOS (contents, not registers):
+      firmwareinfo (scratch addr, clocks via atomfirmware_get_clock_info,
+      amdgpu_device.c:4711), integratedsysteminfo (vram width/type, 6.1),
+      vram_usagebyfirmware (stolen fw size), DCN tables (display).
+      firmware_capability must NOT have ATOM_FIRMWARE_CAP_GPU_VIRTUALIZATION (only matters
+      under SR-IOV, amdgpu_device.c:4082-4096).
+
+3.5 Doorbell init (amdgpu_doorbell_init, amdgpu_doorbell_mgr.c:193-226; called at
+    amdgpu_device.c:4655). No MMIO. vega10 doorbell layout (amdgpu/vega10_reg_init.c /
+    amdgpu_doorbell.h:242-317):
+      KIQ 0x00, MEC rings 0x03..0x0A, userqueue 0x0B..0x8A, GFX ring 0x8B,
+      sDMA engine0 0xF0, engine1 0xF2, IH 0xF4, IH ring1 0xF5, ring2 0xF6, VCN0_1 0xF8,
+      max_assignment 0xFF<<1 = 0x1FE ; sdma_doorbell_range = 4.
+    num_kernel_doorbells = min(BAR2_len/4, 0x1FF) + 0x400 (dwords).
+    Dword index / BAR2 byte offset of the ones used in this spec:
+      IH ring0      0xF4<<1 = 0x1E8 -> BAR2 byte 0x7A0
+      SDMA0 ring    0xF0<<1 = 0x1E0 -> BAR2 byte 0x780
+    HW routing rule the driver relies on (soc15.c:1300-1305): doorbell writes outside the
+    SDMA/IH/MM(VCN) ranges programmed in BIF_*_DOORBELL_RANGE go to the CP.
+
+3.6 amdgpu_reset_init: MP1 10.0.0 not listed -> nothing (amdgpu_reset.c:179-201).
+3.7 Reset on init (amdgpu_device.c:4672-4690): amdgpu_asic_need_reset_on_init =
+    soc15_need_reset_on_init (soc15.c:852-878): gmc_v9_0_need_reset_on_init -> nbio 7.0 has
+    no is_nps_switch_requested -> false; amdgpu_psp_tos_reload_needed -> APU -> false;
+    !passthrough -> false; APU -> false. => NO reset, NO MP0_SMN_C2PMSG_81 read.
+    (If a reset were ever requested, soc15_asic_reset returns 0 for RAVEN/RAVEN2 flags,
+    soc15.c:617-633; method for MP1 10.0.0 = MODE2 via SMU.)
+3.8 POST decision (amdgpu_device_need_post, amdgpu_device.c:1909-1960, called at 4694):
+      R  BIOS_SCRATCH_7 = dword (bios_scratch_reg_offset+7) = 0x53 (byte 0x14C) expected
+      need_post = !(value & ATOM_S7_ASIC_INIT_COMPLETE_MASK (0x200))
+      (amdgpu_atombios.c:1622-1630).
+    [MUST for a simple model] return bit 9 set (as left by the system BIOS on real HW),
+    otherwise Linux executes the VBIOS AsicInit command table through the ATOM interpreter
+    (amdgpu_device_asic_init -> amdgpu_atomfirmware_asic_init), which performs arbitrary
+    register traffic defined by the VBIOS.
+    Other scratch accesses by atom code: scratch+2, +6 (S2/S6 bits for display/accel,
+    atombios.c:1559-1620), scratch+4 read in vram info (vendor bits[3:0]) — model the 16
+    BIOS_SCRATCH_0..15 regs (dwords 0x4C..0x5B) as plain R/W storage.
+3.9 amdgpu_atomfirmware_get_clock_info: table reads only.
+
+-----------------------------------------------------------------------------------------
+4. amdgpu_device_ip_init: COMMON sw_init + COMMON hw_init  (amdgpu_device.c:2997-3080)
+-----------------------------------------------------------------------------------------
+Order in ip_init: for each block: sw_init; if COMMON -> hw_init immediately; if GMC ->
+mem_scratch_init, hw_init, wb_init immediately. Other blocks' hw_init happen later
+(phase1: IH; fw loading; phase2: rest).
+
+4.1 soc15_common_sw_init (soc15.c:1246-1258): df_v1_7_sw_init -> only sets
+    hash_status flags; NO register access.
+4.2 soc15_common_hw_init (soc15.c:1284-1311), in order:
+  a) soc15_program_aspm -> nbio_v7_0 has no program_aspm -> nothing.
+  b) nbio_v7_0_init_registers (nbio_v7_0.c:276-288): only NBIO 2.5.0 does anything -> nothing.
+  c) nbio_v7_0_remap_hdp_registers (nbio_v7_0.c:35-41):
+       W  REMAP_HDP_MEM_FLUSH_CNTL  NBIO idx2 0x12D (dword 0xE4D, byte 0x3934) = 0x0007F000
+       W  REMAP_HDP_REG_FLUSH_CNTL  NBIO idx2 0x12E (dword 0xE4E, byte 0x3938) = 0x0007F004
+     Side effect to model: after this, a CPU write to BAR5 byte 0x7F000 (dword 0x1FC00)
+     triggers an HDP memory (write-combining/read cache) flush, and BAR5 byte 0x7F004
+     an HDP register flush. (KFD_MMIO_REMAP_HDP_MEM_FLUSH_CNTL = 0,
+     _HDP_REG_FLUSH_CNTL = 4: include/uapi/linux/kfd_ioctl.h:744, copy in
+     trackAV/extra/hdr/kfd_ioctl.h.) The same page is also mmapped to user space by KFD.
+  d) nbio_v7_0_enable_doorbell_aperture(true) (nbio_v7_0.c:104-108):
+       RMW RCC_DOORBELL_APER_EN  (dword 0xDE0, byte 0x3780) bit0 BIF_DOORBELL_APER_EN = 1
+     Model: until bit0=1 doorbell writes may be dropped; after, BAR2 decodes doorbells.
+  e) soc15_sdma_doorbell_range_init (soc15.c:1270-1282) for instance 0 only:
+     nbio_v7_0_sdma_doorbell_range(inst 0, use_doorbell, index 0x1E0, size 4)
+       (nbio_v7_0.c:67-81):
+       RMW BIF_SDMA0_DOORBELL_RANGE (dword 0xEF0, byte 0x3BC0):
+           OFFSET field bits[11:2] = 0x1E0 (dword index), SIZE bits[20:16] = 4
+           -> value 0x00040780 assuming reset value 0.
+     Model: doorbell dword indices [0x1E0, 0x1E0+4) route to SDMA0.
+
+-----------------------------------------------------------------------------------------
+5. (reserved: PSP/SMU/GFX/SDMA/DCN are other specs)
+-----------------------------------------------------------------------------------------
+
+-----------------------------------------------------------------------------------------
+6. GMC v9 sw_init (amdgpu/gmc_v9_0.c:1834-2041)
+-----------------------------------------------------------------------------------------
+6.1 Hub init (no MMIO): gfxhub_v1_0_init (gfxhub_v1_0.c:415+) / mmhub_v1_0_init
+    (mmhub_v1_0.c:467+) record absolute offsets (ctx_distance=1, ctx_addr_distance=2,
+    eng_distance=1, eng_addr_distance=2) — offsets in 6.6.
+    VRAM type/width (gmc_v9_0.c:1848-1884): with BIOS -> amdgpu_atomfirmware_get_vram_info
+    (amdgpu_atomfirmware.c:377-470): APU -> integratedsysteminfo table, frev 1 crev 11/12
+    or frev 2 crev 1..3: width = umachannelnumber(0->1) * 64 (32 if LPDDR5), type from
+    memorytype. If width ends up 0 (unsupported table rev) -> DF fallback:
+       R  DF_CS_AON0_DramBaseAddress0  DF 0x44 (abs 0x7044, byte 0x1C110)
+          IntLvNumChan = bits[7:4] -> channels {1,2,0,4,0,8,0,16,2}[n] * 64
+       (df_v1_7.c:57-77). With a correct VBIOS (Raven uses integratedsysteminfo v1.11
+       [UNCERTAIN]) the DF register is NOT read.
+6.2 VM layout (gmc_v9_0.c:1885-1899), GC 9.1.0, vmhubs = GFXHUB0 + MMHUB0:
+     rev_id 0 or 1: amdgpu_vm_adjust_size(256*1024 GB, 9, 3, 48) -> 48-bit VA,
+        num_level=3 (root = PDB2), block_size=9, translate_further=false.
+        => 4-level walk: PDB2[47:39] -> PDB1[38:30] -> PDB0[29:21] -> PTB[20:12].
+        VM_CONTEXT1..15_CNTL.PAGE_TABLE_DEPTH = 3, PAGE_TABLE_BLOCK_SIZE = 0 (6.8).
+     rev_id >= 2: adjust_size(128*1024+512 GB, 9, 2, 48) -> num_level=2 (root PDB1),
+        translate_further=true. Programmed DEPTH = num_level-1 = 1, BLOCK_SIZE = 9.
+        PDE semantics then (gmc_v9_0_get_vm_pde, gmc_v9_0.c:1054-1078): PDB1 entries get
+        BFS=9 (bits 63:59); PDB0 entries pointing to a PTB get bit56 (TF "translate
+        further"); PDB0 entries used as a 2 MiB PTE have PDE_PTE(bit54) CLEARED and, if
+        not VALID, bit12 of the address set.
+     max_pfn = 2^36 (48-bit/4K) in both cases (VM_CONTEXTn END = max_pfn-1).
+6.3 IRQ sources registered (gmc_v9_0.c:1944-1971):
+     client SOC15_IH_CLIENTID_VMC  (0x12) src VMC_1_0__SRCID__VM_FAULT (0)   -> vm_fault
+     client SOC15_IH_CLIENTID_UTCL2(0x1B) src UTCL2_1_0__SRCID__FAULT (0)    -> vm_fault
+     client SOC15_IH_CLIENTID_DF   (0x17) src 0                             -> ecc_irq
+       (ecc_irq is never enabled on Raven: only amdgpu_umc via RAS calls irq_get, and RAS
+        is unsupported for CHIP_RAVEN, amdgpu_ras.c:3975-4008).
+     mc_mask = 0xFFFFFFFFFFFF (48-bit MC); DMA mask 44 bits (gmc_v9_0.c:1977-1987) ->
+     every DMA address the device must handle (IH ring, GART pages, dummy page) is
+     < 2^44.
+6.4 gmc_v9_0_mc_init (gmc_v9_0.c:1675-1754):
+     R  RCC_CONFIG_MEMSIZE  NBIO idx2 0xC3 (dword 0xDE3, byte 0x378C)
+        mc_vram_size = value * 1 MiB (full 32-bit value = MiB of carve-out). [MUST be
+        nonzero; real Raven: 64..2048 typical, BIOS-configurable UMA size]
+     APU: no BAR resize. aper_base = BAR0 start, aper_size = BAR0 len.
+     If APU && !passthrough (x86_64): aper_base = MC_VM_FB_OFFSET<<24, aper_size =
+        real_vram_size:
+       R  GC MC_VM_FB_OFFSET  (abs 0x296B, byte 0xA5AC) via gfxhub_v1_0_get_mc_fb_offset
+          (gfxhub_v1_0.c:34-37): system physical address of the carve-out >> 24.
+     visible_vram_size = aper_size. gart_size = 1024 MiB (GC 9.1.0, gmc_v9_0.c:1739-1743)
+       + pm.smu_prv_buffer_size.
+     gmc_v9_0_vram_gtt_location (gmc_v9_0.c:1641-1673):
+       R  MMHUB MC_VM_FB_LOCATION_BASE (abs 0x1A82C, byte 0x6A0B0)
+       R  MMHUB MC_VM_FB_LOCATION_TOP  (abs 0x1A82D, byte 0x6A0B4)
+          fb_start = (BASE & 0xFFFFFF)<<24, fb_end = (TOP & 0xFFFFFF)<<24
+          (mmhub_v1_0.c:37-52). NOTE fb_end is taken literally (TOP<<24, not |0xFFFFFF).
+       vram_start = fb_start ; vram_end = vram_start + mc_vram_size - 1
+       (amdgpu_gmc_vram_location). AGP defaults: agp_start=0xFFFFFFFFFFFF, agp_end=0,
+       agp_size=0; AGP location only if amdgpu.agp=1 (default -1) -> AGP disabled.
+       GART BEST_FIT (amdgpu_gmc.c:293-332): with fb at e.g. 0xF4_0000_0000 -> gart_start
+       = 0, gart_end = 0x3FFFFFFF. [REAL-HW] typical Raven dmesg: "VRAM: 2048M
+       0x000000F400000000 - 0x000000F47FFFFFFF", "GART: 1024M 0x0000000000000000 -
+       0x000000003FFFFFFF".
+       Consistency requirement: FB_LOCATION_TOP >= BASE + (memsize-1)>>24 ; FB_OFFSET points
+       at the carve-out ; GC copies of FB_LOCATION_BASE/TOP (0x2980/0x2981) should hold the
+       same values (written by SBIOS on real HW; Linux only writes them under SR-IOV).
+       R  (again) GC MC_VM_FB_OFFSET -> vm_manager.vram_base_offset = FB_OFFSET<<24.
+6.5 amdgpu_gmc_get_vbios_allocations (amdgpu_gmc.c ~923+): Raven -> keep_stolen_vga_memory.
+     gmc_v9_0_get_vbios_fb_size (gmc_v9_0.c:1312-1352):
+       R  DCE D1VGA_CONTROL (DCE seg1 0x0C?: abs dword 0xCC, byte 0x330); if bit0
+          D1VGA_MODE_ENABLE -> size = 9 MiB (AMDGPU_VBIOS_VGA_ALLOCATION)
+       else R  HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION (DCE idx2 0x55D -> abs 0x3A1D,
+          byte 0xE874): width bits[13:0], height bits[29:16]; size = w*h*4.
+       (D1VGA_CONTROL = DCE seg1 0x0C (dcn_1_0_offset.h:408 agrees); HUBP0 and
+        DCHUBBUB_SDPIF are defined locally in gmc_v9_0.c:68-76 as idx2 0x55D / 0x49D.)
+6.6 amdgpu_bo_init -> on x86 arch_io_reserve_memtype_wc(aper_base, aper_size) +
+     ioremap_wc(aper_base, visible size) (amdgpu_ttm.c:2056-2068, amdgpu_object.c:1061-1072).
+     So: in passthrough mode BAR0 must be fully backed by the carve-out (VRAM offset 0 at
+     BAR0 offset 0); on bare metal the system-physical range FB_OFFSET<<24 .. +size must be
+     RAM-like and coherent with what the GPU model sees.
+6.7 gmc_v9_0_gart_init (gmc_v9_0.c:1756-1796): dummy page DMA-mapped; table_size =
+     (gart_size/4K)*8 bytes (= 2 MiB for 1 GiB); gart_pte_flags = MTYPE_UC(3<<57)|EXE(bit4);
+     real_vram_size != 0 -> GART table allocated in VRAM (carve-out).
+     amdgpu_vm_manager_init: first_kfd_vmid = 8.
+6.8 gmc_v9_0_save_registers (gmc_v9_0.c:1806-1811): DCE 1.0.0 ->
+       R  DCHUBBUB_SDPIF_MMIO_CNTRL_0 (abs 0x395D, byte 0xE574) saved; restored on resume /
+          soc15_pre_asic_init: W same value then R and WARN_ON if different
+          (gmc_v9_0.c:2102-2110). -> must be plain R/W storage.
+
+6.9 Hub register map (all R/W storage unless noted; absolute dwords; byte = x4)
+   GC (gfxhub_v1_0, gc_9_0_offset.h, GC seg0 0x2000):
+     VM_L2_CNTL 0x2840   VM_L2_CNTL2 0x2841   VM_L2_CNTL3 0x2842   VM_L2_STATUS 0x2843
+     VM_DUMMY_PAGE_FAULT_CNTL 0x2844   VM_L2_PROTECTION_FAULT_CNTL 0x2847
+     VM_L2_PROTECTION_FAULT_CNTL2 0x2848   VM_L2_PROTECTION_FAULT_STATUS 0x284B
+     VM_L2_PROTECTION_FAULT_ADDR_LO32 0x284C  _HI32 0x284D
+     VM_L2_PROTECTION_FAULT_DEFAULT_ADDR_LO32 0x284E  _HI32 0x284F
+     VM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_LO32 0x2851  _LOW_HI32 0x2852
+       _HIGH_ADDR_LO32 0x2853  _HIGH_HI32 0x2854
+     VM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_LO32 0x2855  _HI32 0x2856
+     VM_L2_CNTL4 0x2857
+     VM_CONTEXT0_CNTL 0x2880 ... VM_CONTEXT15_CNTL 0x288F (CONTEXTn = 0x2880+n)
+     VM_CONTEXTS_DISABLE 0x2890
+     VM_INVALIDATE_ENG0_SEM 0x2891 ... ENG17_SEM 0x28A2   (ENGn_SEM = 0x2891+n)
+     VM_INVALIDATE_ENG0_REQ 0x28A3 ... ENG17_REQ 0x28B4   (0x28A3+n)
+     VM_INVALIDATE_ENG0_ACK 0x28B5 ... ENG17_ACK 0x28C6   (0x28B5+n)
+     VM_INVALIDATE_ENG0_ADDR_RANGE_LO32 0x28C7, _HI32 0x28C8 (ENGn = 0x28C7+2n)
+     VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 0x28EB, _HI32 0x28EC (CTXn = 0x28EB+2n)
+     VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 0x290B, _HI32 0x290C (+2n)
+     VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 0x292B, _HI32 0x292C (+2n)
+     MC_VM_FB_OFFSET 0x296B
+     MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_LSB 0x296C  _MSB 0x296D
+     MC_VM_FB_LOCATION_BASE 0x2980  MC_VM_FB_LOCATION_TOP 0x2981
+     MC_VM_AGP_TOP 0x2982  MC_VM_AGP_BOT 0x2983  MC_VM_AGP_BASE 0x2984
+     MC_VM_SYSTEM_APERTURE_LOW_ADDR 0x2985  _HIGH_ADDR 0x2986
+     MC_VM_MX_L1_TLB_CNTL 0x2987
+   MMHUB (mmhub_v1_0, mmhub_1_0_offset.h, seg0 0x1A000):
+     DAGB0_CNTL_MISC2 0x1A063 (Vega name; Raven uses _RV below)
+     DAGB0_CNTL_MISC2_RV 0x1A08F (define at mmhub_v1_0.c:34)
+     VM_L2_SAW_CNTL4 0x1A603  VM_L2_SAW_CONTEXT0_CNTL 0x1A604
+     VM_L2_SAW_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 0x1A606  _HI32 0x1A607
+     VM_L2_SAW_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 0x1A608  _HI32 0x1A609
+     VM_L2_SAW_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 0x1A60A  _HI32 0x1A60B
+     VM_L2_SAW_CONTEXTS_DISABLE 0x1A60C
+     ATC_L2_MISC_CG 0x1A64A
+     VM_L2_CNTL 0x1A680  CNTL2 0x1A681  CNTL3 0x1A682  STATUS 0x1A683
+     VM_L2_PROTECTION_FAULT_CNTL 0x1A687  CNTL2 0x1A688  STATUS 0x1A68B
+     FAULT_ADDR_LO32 0x1A68C  HI32 0x1A68D  DEFAULT_ADDR_LO32 0x1A68E  HI32 0x1A68F
+     IDENTITY_APERTURE_LOW_LO32 0x1A691 LOW_HI32 0x1A692 HIGH_LO32 0x1A693 HIGH_HI32 0x1A694
+     IDENTITY_PHYSICAL_OFFSET_LO32 0x1A695  HI32 0x1A696   VM_L2_CNTL4 0x1A697
+     VM_CONTEXT0_CNTL 0x1A6C0 (+n)       VM_CONTEXTS_DISABLE 0x1A6D0
+     VM_INVALIDATE_ENG0_SEM 0x1A6D1 (+n)  ENG0_REQ 0x1A6E3 (+n)  ENG0_ACK 0x1A6F5 (+n)
+     ENG0_ADDR_RANGE_LO32 0x1A707 (+2n)
+     VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 0x1A72B (+2n)
+     VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 0x1A74B (+2n)
+     VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 0x1A76B (+2n)
+     MC_VM_FB_OFFSET 0x1A817  SYSTEM_APERTURE_DEFAULT_ADDR_LSB 0x1A818 MSB 0x1A819
+     MC_VM_FB_LOCATION_BASE 0x1A82C  TOP 0x1A82D
+     MC_VM_AGP_TOP 0x1A82E  BOT 0x1A82F  BASE 0x1A830
+     MC_VM_SYSTEM_APERTURE_LOW_ADDR 0x1A831  HIGH 0x1A832  MC_VM_MX_L1_TLB_CNTL 0x1A833
+   Reset defaults the driver RMWs on top of (gc_9_0_default.h / mmhub_1_0_default.h):
+     VM_L2_CNTL 0x00080602, VM_L2_CNTL3 0x80100007 (used as a literal),
+     VM_L2_CNTL4 0x000000C1 (used as a literal), VM_L2_PROTECTION_FAULT_CNTL 0x3FFFFFFC,
+     VM_L2_PROTECTION_FAULT_CNTL2 0x000A0000, VM_CONTEXT0/1_CNTL 0x007FFE80,
+     MC_VM_MX_L1_TLB_CNTL 0x00002501. Reset these regs to those values.
+
+-----------------------------------------------------------------------------------------
+7. GMC v9 hw_init (gmc_v9_0.c:2152-2214)   [runs inside ip_init right after GMC sw_init]
+-----------------------------------------------------------------------------------------
+Pre: amdgpu_device_mem_scratch_init allocates a VRAM page (mem_scratch, used as system
+aperture default page).
+7.1 gmc_v9_0_init_golden_registers (gmc_v9_0.c:2068-2093): MMHUB 9.1.0 -> athub only
+    (soc15_program_register_sequence semantics soc15.c:471-501: RMW
+     tmp = (R & ~and) | (or & and)):
+       RMW ATHUB RPB_ARB_CNTL  (ATHUB 0xD2 -> abs 0xCF2, byte 0x33C8): and 0x0000FF00 or 0x00000800
+       RMW ATHUB RPB_ARB_CNTL2 (ATHUB 0xD3 -> abs 0xCF3, byte 0x33CC): and 0x00FF00FF or 0x00080008
+7.2 If DM has CRTCs (num_crtc != 0; set by DM early init) (gmc_v9_0.c:2172-2177):
+       RMW DCE VGA_HDP_CONTROL   (abs 0xCA, byte 0x328) VGA_MEMORY_DISABLE (bit4) = 1
+       RMW DCE VGA_RENDER_CONTROL(abs 0xC0, byte 0x300) VGA_VSTATUS_CNTL (bits17:16) = 0
+7.3 mmhub update_power_gating: only with AMD_PG_SUPPORT_MMHUB -> not set -> nothing.
+7.4 hdp_v4_0_init_registers (hdp_v4_0.c:137-155):
+       RMW HDP_MISC_CNTL (HDP 0xD3 -> abs 0xFF3, byte 0x3FCC) FLUSH_INVALIDATE_CACHE bit0 = 1
+       W   HDP_NONSURFACE_BASE    (abs 0xF60, byte 0x3D80) = vram_start >> 8
+       W   HDP_NONSURFACE_BASE_HI (abs 0xF62, byte 0x3D88) = vram_start >> 40
+     (HDP_MMHUB_CNTL only for HDP 4.2.1 — not Raven.)
+7.5 amdgpu_device_flush_hdp(adev, NULL) (amdgpu_device.c:7317-7338):
+     bare metal APU: returns immediately (no access).
+     passthrough:  amdgpu_hdp_generic_flush (amdgpu_hdp.c:51-67):
+       W  BAR5 byte 0x7F000 (dword 0x1FC00) = 0   (remapped HDP_MEM_FLUSH_CNTL)
+       R  RCC_CONFIG_MEMSIZE (dword 0xDE3)       (read-back to post the write)
+7.6 set_fault_enable_default(true) on gfxhub then mmhub (gfxhub_v1_0.c:376-413,
+    mmhub_v1_0.c:425-465): RMW VM_L2_PROTECTION_FAULT_CNTL setting
+    RANGE/PDE0/PDE1/PDE2/TRANSLATE_FURTHER/NACK/DUMMY_PAGE/VALID/READ/WRITE/EXECUTE
+    _PROTECTION_FAULT_ENABLE_DEFAULT (bits 2..12) = 1 (default already 0x3FFFFFFC).
+    (amdgpu.vm_fault_stop=2 would clear them and set CRASH_ON_*.)
+7.7 Initial TLB flush, vmid 0, each hub: gmc_v9_0_flush_gpu_tlb(adev, 0, hub, 0)
+    (gmc_v9_0.c:811-925) — KIQ not ready yet -> MMIO path:
+     eng = 17; inv_req = PER_VMID_INVALIDATE_REQ (bits15:0) = 1<<vmid |
+       FLUSH_TYPE (bits17:16) | INVALIDATE_L2_PTES b18 | L2_PDE0 b19 | L2_PDE1 b20 |
+       L2_PDE2 b21 | L1_PTES b22 ; CLEAR_PROTECTION_FAULT_STATUS_ADDR b23 = 0.
+       vmid0/type0 -> 0x007C0001.
+     use_semaphore (gmc_v9_0.c:768-780): true for MMHUB when NOT (Picasso && !Raven2),
+       i.e. Raven1 and Raven2: yes ; Picasso: no. Never for GFXHUB.
+     Sequence:
+       [sem]  POLL R  ENG17_SEM (MMHUB 0x1A6E2) until bit0 == 1, up to usec_timeout
+              (100000 us) — "a read returning 1 means the semaphore was acquired".
+              Timeout -> DRM_ERROR only.
+       W  ENG17_REQ (GC 0x28B4 / MMHUB 0x1A6F4) = inv_req
+       GFXHUB only: R ENG17_REQ (dummy read, posting) (gmc_v9_0.c:893-895)
+       POLL R ENG17_ACK (GC 0x28C6 / MMHUB 0x1A706) until bit(vmid) set; timeout ->
+              "Timeout waiting for VM flush ACK!".
+       [sem]  W ENG17_SEM = 0 (release).
+     Device model: SEM read -> return 1 (and mark owned); SEM write 0 -> release.
+     REQ write -> invalidate the hub's TLB/L2 for the VMIDs in bits15:0 then set
+     ACK[15:0] |= those bits. [UNCERTAIN] ACK clear semantics: HW clears the requested
+     bits at REQ write and sets them on completion; driver only ever waits for the bit to
+     be 1, so "clear on REQ write, set immediately" is safe. VM_INVALIDATE_ENG0_ACK bit16
+     = SEMAPHORE (status) — not read by Linux.
+7.8 umc init_registers: UMC 7.0 has no umc funcs (gmc_v9_0.c:1384+) -> nothing.
+7.9 gmc_v9_0_gart_enable (gmc_v9_0.c:2117-2150): requires gart.bo (VRAM). pdb0 not used
+    (amdgpu_gmc_is_pdb0_enabled false). gfxhub_v1_0_gart_enable then mmhub_v1_0_gart_enable.
+    pt_base = amdgpu_gmc_pd_addr(gart.bo) (amdgpu_gmc.c:134-148) =
+              (vram_base_offset + bo_offset_in_vram) | VALID(1)  — i.e. a PHYSICAL address
+              (FB_OFFSET-based), NOT an MC address, with bit0 set.
+   A) GFXHUB (gfxhub_v1_0.c:323-339) in order:
+     a) init_gart_aperture_regs (54-89):
+        W CTX0_PAGE_TABLE_BASE_ADDR_LO32 0x28EB = lo(pt_base); HI32 0x28EC = hi(pt_base)
+        W CTX0_PAGE_TABLE_START_ADDR_LO32 0x290B = gart_start>>12 ; HI 0x290C = gart_start>>44
+        W CTX0_PAGE_TABLE_END_ADDR_LO32 0x292B = gart_end>>12 ; HI 0x292C = gart_end>>44
+     b) init_system_aperture_regs (91-152):
+        W MC_VM_AGP_BASE 0x2984 = 0 ; AGP_BOT 0x2983 = agp_start>>24 (0xFFFFFF) ;
+          AGP_TOP 0x2982 = agp_end>>24 (0)          [WREG32_SOC15_RLC = plain MMIO here]
+        W MC_VM_SYSTEM_APERTURE_LOW_ADDR 0x2985 = min(fb_start,agp_start)>>18
+        W MC_VM_SYSTEM_APERTURE_HIGH_ADDR 0x2986 = max(fb_end,agp_end)>>18
+             (RAVEN2 flag: max((fb_end>>18)+1, agp_end>>18))
+        W MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_LSB 0x296C = mc2pa(mem_scratch)>>12 ; MSB 0x296D = >>44
+        W VM_L2_PROTECTION_FAULT_DEFAULT_ADDR_LO32 0x284E = dummy_page_dma>>12 ; HI 0x284F = >>44
+        RMW VM_L2_PROTECTION_FAULT_CNTL2 0x2848 ACTIVE_PAGE_MIGRATION_PTE_READ_RETRY (bit18)=1
+     c) init_tlb_regs (154-172): RMW MC_VM_MX_L1_TLB_CNTL 0x2987: ENABLE_L1_TLB b0=1,
+        SYSTEM_ACCESS_MODE b4:3=3, ENABLE_ADVANCED_DRIVER_MODEL b6=1,
+        SYSTEM_APERTURE_UNMAPPED_ACCESS b5=0, MTYPE b12:11=3 (UC), ATC_EN b13=1.
+        From default 0x2501 -> 0x3D59 (fields verified in gc_9_0_sh_mask.h; ECO_BITS b10:7
+        keep their default).
+     d) init_cache_regs (174-216):
+        RMW VM_L2_CNTL 0x2840: ENABLE_L2_CACHE b0=1, ENABLE_L2_FRAGMENT_PROCESSING b1=1,
+            L2_PDE0_CACHE_TAG_GENERATION_MODE b8=0, PDE_FAULT_CLASSIFICATION b18=0,
+            CONTEXT1_IDENTITY_ACCESS_MODE b20:19=1, IDENTITY_MODE_FRAGMENT_SIZE b25:21=0
+        RMW VM_L2_CNTL2 0x2841: INVALIDATE_ALL_L1_TLBS b0=1, INVALIDATE_L2_CACHE b1=1
+            (action bits: model = invalidate everything; may read back as written)
+        W   VM_L2_CNTL3 0x2842 = 0x80100007 with BANK_SELECT b5:0 = 9 and
+            L2_CACHE_BIGK_FRAGMENT_SIZE b19:15 = 6   (translate_further: 12 / 9)
+        W   VM_L2_CNTL4 0x2857 = 0xC1 with VMC_TAP_PDE/PTE_REQUEST_PHYSICAL b6,b7 = 0 -> 0x01
+     e) enable_system_domain (218-231): RMW VM_CONTEXT0_CNTL 0x2880: ENABLE_CONTEXT b0=1,
+        PAGE_TABLE_DEPTH b2:1=0, PAGE_TABLE_BLOCK_SIZE b6:3=0,
+        RETRY_PERMISSION_OR_INVALID_PAGE_FAULT b7=0.
+     f) disable_identity_aperture (233-248): W 0x2851=0xFFFFFFFF, 0x2852=0xF, 0x2853=0,
+        0x2854=0, 0x2855=0, 0x2856=0.
+     g) setup_vmid_config (250-308) for i=0..14 (contexts 1..15):
+        RMW VM_CONTEXT(1+i)_CNTL 0x2881+i: ENABLE_CONTEXT=1, PAGE_TABLE_DEPTH=num_level
+            (3, or 1 if translate_further), RANGE/DUMMY_PAGE/PDE0/VALID/READ/WRITE/EXECUTE
+            _PROTECTION_FAULT_ENABLE_DEFAULT (bits 10,12,14,16,18,20,22) = 1,
+            PAGE_TABLE_BLOCK_SIZE b6:3 = block_size-9 (0) or 9 if translate_further,
+            RETRY_PERMISSION_OR_INVALID_PAGE_FAULT b7 = !noretry = 1 (GC 9.1.0 is not in the
+            noretry_default list, amdgpu_gmc.c:991-1008 -> noretry=0 unless amdgpu.noretry=1)
+        W CTX(1+i) PAGE_TABLE_START_LO32/HI32 (0x290D+2i / 0x290E+2i) = 0, 0
+        W CTX(1+i) PAGE_TABLE_END_LO32/HI32 (0x292D+2i / 0x292E+2i) = 0xFFFFFFFF, 0xF
+     h) program_invalidation (310-321): for eng 0..17: W ENGn_ADDR_RANGE_LO32 = 0xFFFFFFFF,
+        ENGn_ADDR_RANGE_HI32 = 0x1F.
+   B) MMHUB (mmhub_v1_0.c:362-388): same sequence on MMHUB offsets (0x1A72B/0x1A74B/
+      0x1A76B, 0x1A830/2F/2E, 0x1A831/32, 0x1A818/19, 0x1A68E/8F, 0x1A688, 0x1A833,
+      0x1A680/81/82/97, 0x1A6C0, 0x1A691..96, 0x1A6C1.., 0x1A707..) with differences:
+        - CONTEXT0: sets ENABLE, DEPTH=0, RETRY=0 only (no BLOCK_SIZE write).
+        - CNTL4 always clears the two PHYSICAL bits.
+        - after vmid config, because ISP_HWIP version != 0 (2.0.0), mmhub_v1_0_init_saw
+          (mmhub_v1_0.c:232-276):
+            W SAW_CTX0_PTB_LO32 0x1A606 = lo(pt_base>>12)  (NOTE: >>12, unlike normal PTB)
+            W SAW_CTX0_PTB_HI32 0x1A607 = hi(pt_base>>12)
+            W SAW_START_LO/HI 0x1A608/09 = gart_start>>12 / >>44
+            W SAW_END_LO/HI   0x1A60A/0B = gart_end>>12 / >>44
+            RMW SAW_CONTEXT0_CNTL 0x1A604: |= bit0 (ENABLE), &= ~bits2:1 (DEPTH)
+            W SAW_CONTEXTS_DISABLE 0x1A60C = 0xFFFE
+            RMW SAW_CNTL4 0x1A603 |= bit8 (VMC_TAP_PDE_REQUEST_SNOOP) | bit11 (PTE_SNOOP)
+          (SAW = secure/ISP aperture walker; storage only is enough unless ISP is modeled.)
+   gart_disable (hw_fini/suspend, gfxhub 341-374, mmhub 390-423): CONTEXT0..15_CNTL = 0;
+   L1_TLB_CNTL clear ENABLE_L1_TLB & ADVANCED_DRIVER_MODEL; VM_L2_CNTL clear ENABLE_L2_CACHE;
+   VM_L2_CNTL3 = 0.
+7.10 After GMC hw_init: amdgpu_device_wb_init (system memory writeback page), seq64,
+    IB pool, ucode bo — no register access in this scope.
+
+7.11 TRANSLATION MODEL the hubs must implement (both GFXHUB and MMHUB):
+    Input: 48-bit MC/VM address + VMID.
+    VMID 0 (system context, DEPTH 0, BLOCK_SIZE 0):
+      if addr in [PT_START<<12, (PT_END<<12)+0xFFF] (GART range 0..1 GiB): flat page
+         table at PTB address (bits 47:12 of CTX0_PAGE_TABLE_BASE, bit0=VALID); PTE index =
+         (addr - start)>>12, 8-byte PTEs. PTE -> physical (system) address.
+      else if addr in system aperture [LOW<<18, (HIGH<<18)|0x3FFFF] and in FB
+         [FB_BASE<<24, (FB_TOP<<24)|0xFFFFFF]: phys = addr - (FB_BASE<<24) + (FB_OFFSET<<24)
+      else if in AGP [AGP_BOT<<24, AGP_TOP<<24 | 0xFFFFFF]: phys = addr - bot + AGP_BASE
+         (disabled: BOT > TOP)
+      else: unmapped system aperture access -> DEFAULT_ADDR page (SYSTEM_APERTURE_UNMAPPED_
+         ACCESS=0 => redirect to default page) — [UNCERTAIN exact HW behavior].
+    VMID 1..15: multi-level walk from CTXn_PAGE_TABLE_BASE (PDE format) per 6.2;
+      range check against CTXn START/END; faults per 10.3.
+    PTE (gmc_v9_0.c:1010-1052; amdgpu_vm.h:57-140):
+      b0 VALID, b1 SYSTEM, b2 SNOOPED, b3 TMZ, b4 EXECUTABLE, b5 READABLE, b6 WRITEABLE,
+      b11:7 FRAGMENT (2^(12+frag) contiguous), b47:12 PA, b51 PRT, b52 T, b53 SW, b54 P/PDE_PTE,
+      b55 L/LOG, b56 F/TF, b58:57 MTYPE (0 NC, 1 RW/WC, 2 CC, 3 UC), b63:59 reserved.
+    PDE: b0 VALID, b1 SYSTEM, b2 C, b47:6 base of next level, b54 P (entry is a PTE: huge
+      page), b63:59 BLOCK_FRAGMENT_SIZE. get_vm_pde BUGs if addr & 0xFFFF00000000003F.
+    On an APU, SYSTEM=0 entries (VRAM) carry vram_base_offset-based (= system physical)
+    addresses, SYSTEM=1 entries carry DMA addresses — for the emulator both are guest
+    physical addresses; SNOOPED/MTYPE only affect coherency (treat all as coherent).
+    GART PTEs written by Linux: (dma_addr & 0xFFFFFFFFF000) | VALID|SYSTEM|SNOOPED(if
+    cached)|READABLE|WRITEABLE|EXE|MTYPE_UC (amdgpu_ttm.c:1403-1446, amdgpu_gart.c:347-368).
+    Unbound GART slots point at dummy page with flags 0 (amdgpu_gart.c:308-326).
+    VRAM PTE default MTYPE NC.
+
+-----------------------------------------------------------------------------------------
+8. IH (vega10_ih, OSSSYS 4.1.0)
+-----------------------------------------------------------------------------------------
+8.1 sw_init (vega10_ih.c:483-525):
+     irq_add_id(client IH 0x00, src 0, self_irq)
+     ring0: amdgpu_ih_ring_init(IH_RING_SIZE=256 KiB, use_bus_addr=true)
+       (amdgpu_ih.c:45-100): dma_alloc_coherent(ring_size + 8): ring in SYSTEM memory,
+       gpu_addr = DMA (bus) address; wptr writeback at gpu_addr + 0x40000, rptr shadow at
+       +0x40004. ptr_mask = 0x3FFFF.
+     use_doorbell = true, doorbell_index = 0xF4<<1 = 0x1E8.
+     APU -> NO ring1 / ring2 (vega10_ih.c:497-512).
+     ih_soft (16 KiB, software only, no registers).
+     amdgpu_irq_init (amdgpu_irq.c:300-363): pci_alloc_irq_vectors(pdev, 1, 1,
+       PCI_IRQ_ALL_TYPES) when amdgpu_msi_ok (default amdgpu.msi=-1 -> yes) -> kernel prefers
+       MSI-X, then MSI, then INTx; msi_enabled = (MSI or MSI-X got). Single vector,
+       IRQF_SHARED. Provide MSI (and optionally MSI-X with >=1 vector) capability.
+8.2 hw_init = vega10_ih_irq_init (vega10_ih.c:261-314) — runs in hw_init phase1 (after
+    COMMON+GMC, before PSP). OSSSYS absolute dwords (osssys_4_0_offset.h, seg0 0x10A0):
+       IH_RB_CNTL 0x1120 (byte 0x4480)   IH_RB_BASE 0x1121   IH_RB_BASE_HI 0x1122
+       IH_RB_RPTR 0x1123   IH_RB_WPTR 0x1124   IH_RB_WPTR_ADDR_HI 0x1125
+       IH_RB_WPTR_ADDR_LO 0x1126   IH_DOORBELL_RPTR 0x1127   (ring1 block from 0x1128)
+       IH_CNTL 0x1160  IH_STATUS 0x1162  IH_VERSION 0x1138  IH_CLK_CTRL 0x117B (untouched)
+       IH_VMID_0_LUT 0x10A0 (+vmid)  IH_VMID_0_LUT_MM 0x10B0 (+vmid)
+    Sequence:
+     a) toggle_interrupts(false) (96-139):
+          RMW IH_RB_CNTL: RB_ENABLE b0=0, RB_GPU_TS_ENABLE b7=1, ENABLE_INTR b17=0
+          W IH_RB_RPTR = 0 ; W IH_RB_WPTR = 0
+     b) nbio_v7_0_ih_control (nbio_v7_0.c:222-236):
+          W  INTERRUPT_CNTL2 (dword 0xE12, byte 0x3848) = dummy_page_dma >> 8
+          RMW INTERRUPT_CNTL (dword 0xE11, byte 0x3844): IH_DUMMY_RD_OVERRIDE b0 = 0,
+              IH_REQ_NONSNOOP_EN b3 = 0
+     c) enable_ring(ring0) (208-259):
+          W IH_RB_BASE    = gpu_addr >> 8      (ring is >=4 KiB aligned)
+          W IH_RB_BASE_HI = (gpu_addr >> 40) & 0xFF
+          RMW IH_RB_CNTL: MC_SPACE b30:28 = 1 (bus/physical address — no GPUVM),
+              WPTR_OVERFLOW_CLEAR b31 = 1, WPTR_OVERFLOW_ENABLE b16 = 1,
+              RB_SIZE b5:1 = log2(ring_size/4) = 16, WPTR_WRITEBACK_ENABLE b8 = 1,
+              MC_SNOOP b20 = 1, MC_RO b22 = 0, MC_VMID b27:24 = 0,
+              RPTR_REARM b21 = msi_enabled
+          W IH_RB_WPTR_ADDR_LO = lower32(gpu_addr + 0x40000)   (field mask 0xFFFFFFFC)
+          W IH_RB_WPTR_ADDR_HI = upper32(...) & 0xFFFF
+          W IH_RB_WPTR = 0 ; W IH_RB_RPTR = 0
+          W IH_DOORBELL_RPTR = OFFSET b25:0 = 0x1E8 | ENABLE b28 = 0x100001E8
+     d) nbio_v7_0_ih_doorbell_range (nbio_v7_0.c:116-128):
+          RMW BIF_IH_DOORBELL_RANGE (dword 0xEF2, byte 0x3BC8): OFFSET b11:2 = 0x1E8,
+              SIZE b20:16 = 2  -> 0x000207A0 from reset 0.
+     e) pci_set_master.
+     f) toggle_interrupts(true): RMW IH_RB_CNTL RB_ENABLE=1, RB_GPU_TS_ENABLE=1,
+        ENABLE_INTR=1.  -> from here the IH may deliver.
+    Final IH_RB_CNTL (assuming reset value 0 except as written) =
+        0x80000000|0x10000000|0x00100000|0x00010000|0x00020000|0x100|0x80|(16<<1)|1
+        |(msi?0x00200000:0) = 0x901301A1 without MSI, 0x903301A1 with MSI. [computed]
+8.3 Device behavior required by the driver:
+     - Write each IV (32 bytes, 8 dwords) at ring[wptr], wptr += 32 (mod 0x40000), then
+       DMA-write the new wptr (byte offset, field OFFSET bits17:2, i.e. plain byte offset) to
+       the writeback address, then raise the interrupt (MSI/MSI-X/INTx).
+     - Overflow: if wptr would reach rptr, set IH_RB_WPTR bit0 RB_OVERFLOW (in both the
+       register and writeback value) and drop/overwrite; driver (vega10_ih_get_wptr,
+       vega10_ih.c:335-383) then reads IH_RB_WPTR, sets rptr=(wptr+32)&mask, and writes
+       IH_RB_CNTL with WPTR_OVERFLOW_CLEAR=1 then =0: model must clear RB_OVERFLOW on the
+       1-write. Other IH_RB_WPTR bits: b18 RB_LEFT_NONE, b19 RB_MAY_OVERFLOW (unused).
+     - rptr update: vega10_ih_set_rptr (vega10_ih.c:418-436): CPU writes *rptr_cpu (shadow
+       at +0x40004, informational) and WDOORBELL32(0x1E8, rptr) -> BAR2 byte 0x7A0. Model:
+       doorbell write in IH range -> IH_RB_RPTR = value (byte offset). (Rearm loop only under
+       SR-IOV.) With RPTR_REARM=1 (MSI) the IH should re-fire if wptr != rptr after the
+       rptr update (that is the purpose of rearm) [UNCERTAIN exact HW semantics; safe model:
+       after rptr doorbell, if rptr != wptr raise interrupt again].
+     - amdgpu_ih_process (amdgpu_ih.c:~260-317) loops until rptr == wptr, re-reads wptr after
+       set_rptr; so the writeback wptr must be up to date before the MSI.
+     - IH_RB_CNTL.ENABLE_INTR=0 or RB_ENABLE=0: no delivery.
+8.4 IV format (amdgpu_ih.c amdgpu_ih_decode_iv_helper ~180-230):
+     dw0: client_id b7:0, src_id b15:8, ring_id b23:16, vmid b27:24, vmid_src b31
+          (0 = GFXHUB, 1 = MMHUB)
+     dw1: timestamp[31:0]
+     dw2: timestamp[47:32] in b15:0, timestamp_src b31
+     dw3: pasid b15:0, node_id b23:16
+     dw4..dw7: src_data[0..3]
+    Dispatch (amdgpu_irq.c:470-533): client_id < SOC15_IH_CLIENTID_MAX(0x20),
+    src_id < 0x100, else "Invalid src_id". Unregistered (client,src) -> forwarded to KFD,
+    harmless.
+8.5 IRQ sources registered on Raven (client id hex / src id dec) and when enabled:
+     IH       0x00 / 0      self_irq (ring1/2 wptr) — unused on APU
+     GRBM_CP  0x14 / 181    CP_EOP_INTERRUPT (gfx_v9_0.c:2279). Enabled per ring by
+                            amdgpu_fence_driver_hw_init -> irq_get (amdgpu_fence.c:652)
+                            via GC regs CP_INT_CNTL_RING0 / CP_ME1_PIPEn_INT_CNTL (GC spec).
+                            ring_id: b1:0 pipe, b3:2 me (0 gfx, 1/2 MEC), b6:4 queue
+                            (gfx_v9_0.c:6216-6254).
+              0x14 / 183    CP_BAD_OPCODE_ERROR  (irq_get in gfx late_init, gfx_v9_0.c:4869)
+              0x14 / 184    CP_PRIV_REG_FAULT    (gfx_v9_0.c:4861)
+              0x14 / 185    CP_PRIV_INSTR_FAULT  (gfx_v9_0.c:4865)
+              0x14 / 197    CP_ECC_ERROR, 0x14 / 201 CP_FUE_ERROR (RAS only; not enabled)
+     SDMA0    0x08 / 224    SDMA_TRAP (ring_id 0 = gfx ring, 3 = page queue (if fw
+                            supports paging queue), sdma_v4_0.c:2074-2104)
+              0x08 / 228 SRAM_ECC, 242 VM_HOLE, 244 DOORBELL_INVALID, 246 POLL_TIMEOUT,
+              247 SRBMWRITE (sdma_v4_0.c:1803-1845)
+     VCN      0x10 / 124    UVD_SYSTEM_MESSAGE_INTERRUPT (vcn_v1_0.c:136)
+              0x10 / 119,120 ENC general purpose / low latency (vcn_v1_0.c:143)
+              0x10 / 126    JPEG decode (jpeg_v1_0.c:491)
+     VMC      0x12 / 0      MMHUB VM fault  (enabled in GMC late init, 9.2)
+     UTCL2    0x1B / 0      GFXHUB VM fault
+     DF       0x17 / 0      ecc (never enabled on Raven)
+     DCE      0x04 / ...    display (DM; other spec)
+     Powerplay smu10 registers NO irq handlers (smu9_register_irq_handlers is only used by
+     vega10/12/20 hwmgr; pm/powerplay/hwmgr/*.c). PSP v10 registers none.
+     Client id table: include/soc15_ih_clientid.h:33-77 (VCN=UVD=0x10, VMC1=0x06 unused).
+
+-----------------------------------------------------------------------------------------
+9. LATE INIT  (amdgpu_device_ip_late_init; after all hw_init)
+-----------------------------------------------------------------------------------------
+9.1 soc15_common_late_init (soc15.c:1231-1244): enable_doorbell_selfring_aperture -> empty
+    for NBIO 7.0 (nbio_v7_0.c:110-114). No access.
+9.2 gmc_v9_0_late_init (gmc_v9_0.c:1607-1640):
+     amdgpu_gmc_allocate_vm_inv_eng (amdgpu_gmc.c:639-700): per hub bitmap 0x1FFF3
+       (engines 0,1,4..16; 2,3 firmware, 5 reserved for fw too, 17 = GART flush) assigned to
+       rings; no MMIO.
+     UMC 6.0 workaround / RAS reset: not applicable (no RAS on Raven) -> no access.
+     amdgpu_irq_get(vm_fault) -> gmc_v9_0_vm_fault_interrupt_state(ENABLE)
+       (gmc_v9_0.c:463-541): for each hub, for i=0..15:
+       RMW VM_CONTEXTi_CNTL (GC 0x2880+i, MMHUB 0x1A6C0+i) |= 0x002AA200
+         (RANGE b9, DUMMY_PAGE b11, PDE0 b13, VALID b15, READ b17, WRITE b19, EXECUTE b21
+          _PROTECTION_FAULT_ENABLE_INTERRUPT).
+9.3 Clock gating (amdgpu_device_set_cg_state, late init, GATE):
+   COMMON soc15_common_set_clockgating_state (soc15.c:1412-1462), NBIO 7.0.0 branch:
+     a) nbio_v7_0_update_medium_grain_clock_gating (nbio_v7_0.c:147-184):
+        RMW (PCIE indirect, 2.4) smnNBIF_MGCG_CTRL_LCLK 0x1013A05C bit0 = BIF_MGCG?1:0
+        RMW via SYSHUB_INDEX (NBIO dword 0x08, byte 0x20) / SYSHUB_DATA (dword 0x09, byte
+            0x24): ix 0x10310 (SYSHUB_MGCG_CTRL_SOCCLK) bit0, ix 0x11040 (SHUBCLK) bit0
+            (write only if value changed)
+     b) nbio_v7_0_update_medium_grain_light_sleep (186-204):
+        RMW smnPCIE_CNTL2 0x11180070 bits 16,18,19 (SLV/MST/REPLAY_MEM_LS_EN) = BIF_LS
+     c) hdp_v4_0_update_clock_gating (hdp_v4_0.c:83-118): RMW HDP_MEM_POWER_LS (abs 0xFF4,
+        byte 0x3FD0) LS_ENABLE bit0 = HDP_LS
+     d) soc15_update_drm_clock_gating (soc15.c:1368-1395): RMW MP0_MISC_CGTT_CTRL0
+        (MP0 0x1B9 -> abs 0x161B9, byte 0x586E4) bits31:24 cleared if DRM_MGCG (Raven1)
+        else set.
+     e) soc15_update_drm_light_sleep (1397-1410): RMW MP0_MISC_LIGHT_SLEEP_CTRL (abs 0x161BA,
+        byte 0x586E8) bit0 = DRM_LS.
+     (NBIO 7.0.0 branch does NOT call smuio rom CG or DF MGCG.)
+   GMC gmc_v9_0_set_clockgating_state (gmc_v9_0.c:2310-2320):
+     f) mmhub_v1_0_set_clockgating (mmhub_v1_0.c:498-600), CHIP_RAVEN:
+        R ATC_L2_MISC_CG (0x1A64A), R DAGB0_CNTL_MISC2_RV (0x1A08F),
+        MC_MGCG: ATC_L2_MISC_CG ENABLE b18 = 1; DAGB0 DISABLE_{WRREQ,WRRET,RDREQ,RDRET,
+          TLBWR,TLBRD}_CG bits cleared; W ATC_L2_MISC_CG if changed; W DAGB0_CNTL_MISC2_RV
+          (0x1A08F) if changed. MC_LS: RMW ATC_L2_MISC_CG MEM_LS_ENABLE b19.
+        (verified mmhub_v1_0.c:504-510: on CHIP_RAVEN both the read and the write use
+         DAGB0_CNTL_MISC2_RV 0x1A08F; get_clockgating (601+) reads DAGB0_CNTL_MISC2 0x1A063.)
+     g) athub_v1_0_set_clockgating (athub_v1_0.c:65-84), ATHUB 9.1.0:
+        RMW ATHUB_MISC_CNTL (ATHUB 0x0A -> abs 0xC2A, byte 0x30A8): CG_ENABLE b18 = MC_MGCG;
+            CG_MEM_LS_ENABLE b19 = MC_LS && HDP_LS.
+   get_clockgating_state (debugfs/sysfs only): R smnCPM_CONTROL 0x11180460, smnPCIE_CNTL2,
+   HDP_MEM_POWER_LS, ATC_L2_MISC_CG, DAGB0, ATHUB_MISC_CNTL, MP0 CGTT.
+   Ungate (UNGATE) happens at suspend/fini with the inverse values.
+
+-----------------------------------------------------------------------------------------
+10. RUNTIME PATHS
+-----------------------------------------------------------------------------------------
+10.1 HDP flush/invalidate (only when passthrough on APU, 2.3b):
+     CPU flush: 7.5 (W byte 0x7F000 =0; R RCC_CONFIG_MEMSIZE).
+     Ring flush: amdgpu_hdp_generic_flush with ring -> emit_wreg(dword 0x1FC00, 0) in the
+       ring (CP/SDMA must perform an MMIO write to BAR5 byte 0x7F000 — the remap hole must
+       be reachable by engine register writes too). GFX9/SDMA4 rings mostly use
+       emit_hdp_flush = WAIT_REG_MEM write/wait on NBIO GPU_HDP_FLUSH_REQ (dword 0xE26,
+       byte 0x3898) / GPU_HDP_FLUSH_DONE (dword 0xE27, byte 0x389C) with ref/mask = per-
+       client bit (CP0..CP9 bits0-9, SDMA0 bit10, SDMA1 bit11) (nbio_v7_0.c:238-246):
+       model: writing bit n to REQ sets bit n in DONE (immediately, after flushing).
+     invalidate: hdp_v4_0_invalidate_hdp (hdp_v4_0.c:39-54): no ring ->
+       W HDP_READ_CACHE_INVALIDATE (abs 0xFF1, byte 0x3FC4) = 1, then R same reg;
+       ring -> emit_wreg of that reg.
+10.2 Runtime TLB flushes: once KIQ ring is ready (GFX hw_init), flushes go through
+     amdgpu_gmc_fw_reg_write_reg_wait (amdgpu_gmc.c:862-912) = KIQ packet doing
+     W REQ / WAIT ACK (same semantics as 7.7, performed by the CP); per-VMID flushes in
+     rings via gmc_v9_0_emit_flush_gpu_tlb (gmc_v9_0.c:955-1002):
+       [MMHUB & semaphore] WAIT_REG_MEM SEM ==1/mask1 ; W CTXn_PTB_LO/HI = pd_addr ;
+       write REQ then wait ACK bit vmid ; [sem] W SEM = 0.
+     emit_pasid_mapping (gmc_v9_0.c:1004-1018): W IH_VMID_0_LUT+vmid (GFXHUB rings) or
+       IH_VMID_0_LUT_MM+vmid (MMHUB rings) = pasid -> IH must put this PASID into dw3 of IVs
+       carrying that vmid (and vmid_src) [UNCERTAIN in HW, but Linux uses entry->pasid for
+       fault reporting].
+     flush_gpu_tlb_pasid (gmc_v9_0.c:927-953; used only when KIQ path not usable,
+       flush_pasid_uses_kiq=true by default): R ATHUB ATC_VMID0_PASID_MAPPING+vmid
+       (abs 0xC2C+vmid, byte 0x30B0): PASID b15:0, NO_INVALIDATION b30, VALID b31.
+     KFD (amdgpu_amdkfd_gfx_v9.c:101-153) maps pasid<->vmid: W ATC_VMID0_PASID_MAPPING+vmid
+       (0xC2C+v), POLL ATC_VMID_PASID_MAPPING_UPDATE_STATUS (abs 0xC2B, byte 0x30AC) bit vmid
+       then W 1<<vmid to clear; W IH_VMID_0_LUT+vmid; same for ATC_VMID16_PASID_MAPPING+vmid
+       (abs 0xC5D+v, byte 0x3174) with status bit vmid+16; W IH_VMID_0_LUT_MM+vmid.
+       Model: write to a mapping reg sets the corresponding UPDATE_STATUS bit; write-1-clear.
+10.3 VM fault reporting (device -> driver), gmc_v9_0_process_interrupt (gmc_v9_0.c:543-727):
+     Raise an IV with client VMC (0x12, MMHUB) or UTCL2 (0x1B, GFXHUB), src 0, vmid,
+       vmid_src (0 GFXHUB / 1 MMHUB), pasid (from IH_VMID LUT),
+       src_data[0] = fault_addr[43:12], src_data[1] b3:0 = fault_addr[47:44],
+       src_data[1] flags: 0x80 RETRY, 0x40 READ, 0x20 WRITE, 0x10 EXE
+       (AMDGPU_GMC9_FAULT_SOURCE_DATA_*); retry -> src_data[2] b9:0 = CAM index.
+     Only fires if the VM_CONTEXTn_CNTL *_ENABLE_INTERRUPT bit for that fault class is set
+       (9.2). Latch: VM_L2_PROTECTION_FAULT_STATUS / ADDR_LO32/HI32 (first fault; set
+       MORE_FAULTS b0 for subsequent).
+     Driver: for vmid_src==GFXHUB, a dummy R of STATUS first; then R STATUS:
+       MORE_FAULTS b0, WALKER_ERROR b3:1, PERMISSION_FAULTS b7:4, MAPPING_ERROR b8,
+       CID b17:9, RW b18, ATOMIC b19, VMID b23:20, VF b24, VFID b28:25, UCE b29, FED b30.
+       If STATUS != 0: WREG32_P(PROTECTION_FAULT_CNTL, 1, ~1) i.e. RMW set bit0
+       CLEAR_PROTECTION_FAULT_STATUS_ADDR -> model clears STATUS and ADDR (the bit stays 1 in
+       the register; Linux never writes it back to 0 [UNCERTAIN whether HW self-clears;
+       treat as a write-1 pulse]).
+     Faulted access with retry disabled: read returns from DEFAULT_ADDR (dummy) page,
+       writes dropped (PROTECTION_FAULT_DEFAULT_ADDR).
+10.4 ECC interrupt state (gmc_v9_0.c:412-461): only invoked if ecc_irq enabled — never on
+     Raven. (Would RMW UMC MCUMC_CTRL addrs at 0x143c0+... list gmc_v9_0.c:342-410.)
+
+-----------------------------------------------------------------------------------------
+11. DF / UMC / ATHUB summary
+-----------------------------------------------------------------------------------------
+  DF 2.1.0 (df_v1_7_funcs, df_v1_7.c): on Raven bare metal NOTHING is accessed in the
+    paths above (sw_init no regs; clockgating not in the NBIO 7.0.0 CG branch;
+    ecc_force_par_wr_rmw only for UMC 6.0.0). Only possible access: 6.1 fallback
+    R DF_CS_AON0_DramBaseAddress0 (abs 0x7044) when the VBIOS gives vram width 0.
+    Provide storage for: DF_CS_AON0_DramBaseAddress0 0x7044 (AddrRngVal b0, LgcyMmioHoleEn
+    b1, IntLvNumChan b7:4 -> e.g. 1 = 2 channels, IntLvAddrSel b10:8, DramBaseAddr b31:12),
+    DF_PIE_AON0_DfGlobalClkGater 0x70FC, FabricConfigAccessControl 0x7410,
+    DF_CS_AON0_CoherentSlaveModeCtrlA0 0x7214. PMU (amdgpu_pmu.c) uses df pmc funcs which
+    df_v1_7 does not implement.
+  UMC 7.0.0: no umc funcs, no RAS -> no access. (num_umc=2 informational.)
+  ATHUB 9.1.0: RPB_ARB_CNTL 0xCF2, RPB_ARB_CNTL2 0xCF3 (golden, 7.1), ATHUB_MISC_CNTL 0xC2A
+    (CG, 9.3g), ATC_VMID0_PASID_MAPPING 0xC2C..0xC3B, ATC_VMID16_PASID_MAPPING 0xC5D..,
+    ATC_VMID_PASID_MAPPING_UPDATE_STATUS 0xC2B (10.2).
+
+-----------------------------------------------------------------------------------------
+12. REGISTER QUICK TABLE (abs dword / BAR5 byte), sorted
+-----------------------------------------------------------------------------------------
+  0x0000/0x0000  MM_INDEX            W  VRAM indirect index (|0x80000000)
+  0x0001/0x0004  MM_DATA             RW VRAM indirect data
+  0x0006/0x0018  MM_INDEX_HI         W
+  0x0008/0x0020  SYSHUB_INDEX        W  (CG, 9.3a)
+  0x0009/0x0024  SYSHUB_DATA         RW
+  0x000E/0x0038  PCIE_INDEX2         RW SMN index (read-back)
+  0x000F/0x003C  PCIE_DATA2          RW SMN data
+  0x004C-0x005B  BIOS_SCRATCH_0..15  RW storage; SCRATCH_7 (0x53/0x14C) bit9 must be 1
+  0x00C0/0x0300  VGA_RENDER_CONTROL  RMW
+  0x00CA/0x0328  VGA_HDP_CONTROL     RMW
+  0x00CC/0x0330  D1VGA_CONTROL       R
+  0x0C2A/0x30A8  ATHUB_MISC_CNTL     RMW
+  0x0C2B/0x30AC  ATC_VMID_PASID_MAPPING_UPDATE_STATUS  R / W1C
+  0x0C2C+v       ATC_VMID{v}_PASID_MAPPING  RW
+  0x0C5D+v       ATC_VMID{16+v}_PASID_MAPPING RW
+  0x0CF2/0x33C8  RPB_ARB_CNTL        RMW golden
+  0x0CF3/0x33CC  RPB_ARB_CNTL2       RMW golden
+  0x0D2F/0x34BC  RCC_DEV0_EPF0_STRAP0 R  rev_id b27:24
+  0x0DE0/0x3780  RCC_DOORBELL_APER_EN RMW b0
+  0x0DE3/0x378C  RCC_CONFIG_MEMSIZE  R  VRAM MiB (also HDP-flush readback)
+  0x0DE5/0x3794  RCC_IOV_FUNC_IDENTIFIER R (not read on Raven; return 0)
+  0x0E11/0x3844  INTERRUPT_CNTL      RMW
+  0x0E12/0x3848  INTERRUPT_CNTL2     W  dummy page >> 8
+  0x0E26/0x3898  GPU_HDP_FLUSH_REQ   W (engines)
+  0x0E27/0x389C  GPU_HDP_FLUSH_DONE  R (engines poll)
+  0x0E4D/0x3934  REMAP_HDP_MEM_FLUSH_CNTL W 0x7F000
+  0x0E4E/0x3938  REMAP_HDP_REG_FLUSH_CNTL W 0x7F004
+  0x0EF0/0x3BC0  BIF_SDMA0_DOORBELL_RANGE RMW 0x00040780
+  0x0EF1/0x3BC4  BIF_SDMA1_DOORBELL_RANGE (unused, 1 SDMA)
+  0x0EF2/0x3BC8  BIF_IH_DOORBELL_RANGE   RMW 0x000207A0
+  0x0EF3/0x3BCC  BIF_MMSCH0_DOORBELL_RANGE (VCN, size 8, via vcn_doorbell_range)
+  0x0F60/0x3D80  HDP_NONSURFACE_BASE W
+  0x0F62/0x3D88  HDP_NONSURFACE_BASE_HI W
+  0x0FF1/0x3FC4  HDP_READ_CACHE_INVALIDATE W1 + R
+  0x0FF3/0x3FCC  HDP_MISC_CNTL       RMW b0
+  0x0FF4/0x3FD0  HDP_MEM_POWER_LS    RMW b0
+  0x10A0+v       IH_VMID_{v}_LUT     W
+  0x10B0+v       IH_VMID_{v}_LUT_MM  W
+  0x1120..0x1127 IH ring0 regs (8.2)
+  0x2840..0x2987 GFXHUB (6.9)
+  0x395D/0xE574  DCHUBBUB_SDPIF_MMIO_CNTRL_0 RW storage
+  0x3A1D/0xE874  HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION R
+  0x7044         DF_CS_AON0_DramBaseAddress0 R (fallback only)
+  0x16061        MP0_SMN_C2PMSG_33 (not used on Raven path)
+  0x16091        MP0_SMN_C2PMSG_81 (not read: APU)
+  0x161B9/0x586E4 MP0_MISC_CGTT_CTRL0 RMW
+  0x161BA/0x586E8 MP0_MISC_LIGHT_SLEEP_CTRL RMW
+  0x1A063 / 0x1A08F DAGB0_CNTL_MISC2 / _RV  RMW
+  0x1A603..0x1A833 MMHUB (6.9)
+  0x1FC00/0x7F000 HDP MEM flush hole  W (any value -> flush)
+  0x1FC01/0x7F004 HDP REG flush hole  W
+  SMN (via PCIE_INDEX2/DATA2): 0x1013A05C NBIF_MGCG_CTRL_LCLK, 0x11180070 PCIE_CNTL2,
+    0x11180460 CPM_CONTROL. SYSHUB indirect: 0x10310, 0x11040.
+  BAR2 doorbells: byte 0x7A0 IH rptr ; 0x780.. SDMA0 ; others -> CP.
+
+-----------------------------------------------------------------------------------------
+13. OPEN ITEMS / UNCERTAINTIES (summary)
+-----------------------------------------------------------------------------------------
+ 1. Passthrough vs bare metal (2.3): decide hypervisor CPUID bit; changes VRAM CPU path
+    (BAR0 vs FB_OFFSET system-physical) and HDP flush traffic.
+ 2. rev_id value for Raven1 silicon (3.1c) — selects 4-level vs 2-level+TF page tables.
+ 3. bios_scratch_reg_startaddr in VBIOS firmwareinfo assumed 0x4C (3.4).
+ 4. BAR sizes (1.3) are [REAL-HW] recollection: BAR0 256M, BAR2 2M, BAR4 256B, BAR5 512K.
+ 5. Invalidate ACK clear semantics (7.7), fault-CNTL bit0 self-clear (10.3), IH rearm
+    semantics with RPTR_REARM (8.3), PASID LUT -> IV pasid (10.2): inferred.
+ 6. VBIOS integratedsysteminfo revision (6.1) — must be 1.11/1.12/2.1-2.3 to avoid the DF
+    fallback read.
+ 7. (resolved) DCN offsets in 6.5/6.8 verified against dcn_1_0_offset.h / gmc_v9_0.c:68-76.
+ 8. MC_VM_MX_L1_TLB_CNTL final value 0x3D59 and IH_RB_CNTL final value were computed by
+    hand from field positions — re-derive with the sh_mask headers if the model checks
+    exact values (Linux itself never checks them).

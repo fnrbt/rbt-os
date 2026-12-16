@@ -1,0 +1,23 @@
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackG1/Aux.fs.orig	2026-12-16 04:02:09.556337202 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackG1/tree3/fakegpu/Core/Aux.fs	2026-12-16 04:02:09.567421683 -0800
+@@ -89,7 +89,11 @@
+         let address = ((int tx.[0] &&& 0x0F) <<< 16) ||| (int tx.[1] <<< 8) ||| int tx.[2]
+         let size = if tx.Length >= 4 then min 16 (int tx.[3] + 1) else 0
+         let payload = if tx.Length > 4 then tx.[4 .. min (tx.Length - 1) (4 + size - 1)] else [||]
+-        if request = DP_AUX_NATIVE_READ then Array.append [| 0uy |] (Array.init size (fun i -> dpcdByte g k (address + i)))
++        if request = DP_AUX_NATIVE_READ then
++            let d = Array.init size (fun i -> dpcdByte g k (address + i))
++            for (a, i) in [ (0x111, 0x111 - address); (0x200, 0x200 - address); (0x2002, 0x2002 - address); (0x000, -address) ] do
++                if i >= 0 && i < size && g.Opts.HwLint && Mst.isMst k then g.Log($"[vfio-fakegpu] DIAG aux read 0x{a:x} = 0x{d.[i]:x2} (len {size})")
++            Array.append [| 0uy |] d
+         elif request = DP_AUX_NATIVE_WRITE then
+             dpcdWrite g k address payload
+             [| 0uy |]
+@@ -131,6 +135,7 @@
+         | _ -> false
+     if v &&& DP_AUX_CH_CTL_SEND_BUSY <> 0u && noSink then
+         // Nothing speaks AUX on an HDMI port: the transaction times out.
++        if g.Opts.HwLint then g.Log("[vfio-fakegpu] DIAG aux timeout (no sink)")
+         let fields = v &&& ~~~(DP_AUX_CH_CTL_SEND_BUSY ||| statusBits ||| DP_AUX_CH_CTL_MESSAGE_SIZE_MASK)
+         g.Put(ctlOff, fields ||| kept ||| DP_AUX_CH_CTL_DONE ||| DP_AUX_CH_CTL_TIME_OUT_ERROR)
+     elif v &&& DP_AUX_CH_CTL_SEND_BUSY <> 0u then

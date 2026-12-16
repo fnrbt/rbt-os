@@ -1,0 +1,596 @@
+--- a/os/rc_attrs.fs
++++ b/os/rc_attrs.fs
+@@ -20,3 +20,9 @@
+ 
+ type HeapEntryAttribute() =
+     inherit System.Attribute()
++
++/// [<NoAllocArg>] on a function-typed parameter (rt.fs isrFsharp, fsharpEntry1/2): the argument
++/// must be a lambda or a [<NoAlloc>] function; rbt checks it transitively (fsc ignores it).
++[<System.AttributeUsage(System.AttributeTargets.Parameter)>]
++type NoAllocArgAttribute() =
++    inherit System.Attribute()
+--- a/os/rt.fs
++++ b/os/rt.fs
+@@ -1,5 +1,7 @@
+ [<AutoOpen>]
+ module Rt
++
++open RcAttrs
+ 
+ // ============================================================================
+ // OS layer v1: the runtime layer (tracks RB7/RB8 for fsc, RB3 for rbt).
+@@ -232,17 +234,210 @@
+     rtHookCleanersDrain <- cleanersDrainF
+ #endif
+ 
++#if RBT
++// ============================================================================
++// rbt only: runtime facts (rbt compiler/Runtime/NativeHostLayout.fs). The host
++// block sits below the RuntimeContext; offsets are from the context.
++// ============================================================================
++let rtHostGcCount = -24
++let rtHostLiveBytes = -32
++let rtHostCleanerCount = -48
++let rtHostFiredBase = -64
++let rtHostFiredCount = -72
++let rtHostRootCount = -88
++let rtHostPermStart = -96
++let rtHostPermEnd = -104
++let rtHostEmbedder = -112
++let rtHostBootInfo = -120
++let rtCtxAllocPtr = 0
++let rtCtxYoungFrom = 64
++let rtCtxYoungSize = 80
++let rtCtxBytes = 1568L                  // RuntimeContext size: heap base = ctx + rtCtxBytes
++
++// Per-heap rt state, raw (module scalars are shared statics under rbt, and the kernel heap must
++// not allocate for it): one page at the heap's embedder word (ctx-112), made on first use.
++//   +0 root-slot bitmap (bits 0, 1 = the cleaner-kind arrays), +8 kind count, +16 gc threshold
++let rtHeapBlock () : int64 =
++    let b = Raw.ctxRead64 rtHostEmbedder
++    if b <> 0L then b
++    else
++        let nb = kptrOf (int64 (pageAlloc ()))
++        if int64 nb = 0L then failwith "rt: no page for the heap block"
++        kZero nb 4096<bytes>
++        Raw.ctxWrite64 rtHostEmbedder (int64 nb)
++        int64 nb
++
++// Cleaner kinds (see "cleaners"): release functions in root slot 0, adopt functions in slot 1,
++// count in the heap block.
++let rtKindCount () : int = int (Raw.rd64 (rtHeapBlock () + 8L))
++let rtKindRels () : (int64 -> unit)[] = if rtKindCount () = 0 then [||] else Raw.rootGet 0L
++let rtKindAdps () : (int64 -> Pid -> unit)[] = if rtKindCount () = 0 then [||] else Raw.rootGet 1L
++/// In a new heap, before its entry: the parent's kinds (copied with the entry) at the same indices.
++let rtInstallKinds (rels: (int64 -> unit)[]) (adps: (int64 -> Pid -> unit)[]) (n: int) : unit =
++    if n > 0 then
++        Raw.rootSet 0L rels
++        Raw.rootSet 1L adps
++        Raw.wr64 (rtHeapBlock () + 8L) (int64 n)
++/// In the parent, after the copy into ctx: adopt every cleaner entry the copy gave the child.
++let rtAdoptAll (ctx: int64) (child: Pid) : unit =
++    let n = int (Raw.rd64 (rtHeapBlock () + 8L))
++    if n > 0 then
++        let adps : (int64 -> Pid -> unit)[] = Raw.rootGet 1L
++        let table = Raw.rd64 (ctx - 40L)
++        let count = Raw.rd64 (ctx + int64 rtHostCleanerCount)
++        let mutable i = 0L
++        while i < count do
++            let cookie = Raw.rd64 (table + i * 16L + 8L)
++            let kind = int (cookie >>> 48)
++            if kind < n then adps.[kind] (cookie &&& 0xFFFFFFFFFFFFL) child
++            i <- i + 1L
++
++// Proc table (raw, 2 pages, shared by every CPU): +0 lock, +64 + cpu*8 current pid per CPU,
++// +256 + pid*96 records: +0 state, +8 ctx, +16 save area (SP, FP, RBX), +40 stack floor (the
++// guard page is the page below it), +48 stack pages incl. the guard, +56 window base, +64 window pages, +72 cpu.
++let rtProcFree = 0L
++let rtProcReady = 1L
++let rtProcRunning = 2L
++let rtProcDead = 3L
++let rtProcRecBytes = 96L
++let mutable rtProcArea = 0L
++let rtProcAreaGet () : int64 =
++    if rtProcArea = 0L then
++        let a = kptrOf (int64 (pageAllocContiguous 2))
++        kZero a 8192<bytes>
++        rtProcArea <- int64 a
++    rtProcArea
++let rtProcRec (pid: int) : int64 = rtProcAreaGet () + 256L + int64 pid * rtProcRecBytes
++let rtCurPidAddr (cpu: int) : int64 = rtProcAreaGet () + 64L + int64 cpu * 8L
++/// Scheduler view (proc.fs): a pid that switchFromIdle may run.
++let rtProcRunnable (pid: Pid) : bool =
++    let p = int pid
++    p > 0 && p < rtMaxPids && Raw.rd64 (rtProcRec p) = rtProcReady
++let rtProcCpu (pid: Pid) : int = int (Raw.rd64 (rtProcRec (int pid) + 72L))
++
++let rtPagesOf (bytes: int64) : int = int ((bytes + 4095L) / 4096L)
++let rtFreePages (first: int64) (count: int64) =
++    let mutable i = 0L
++    while first <> 0L && i < count do
++        pageFreeK (kptrOf (first + i * 4096L))
++        i <- i + 1L
++
++/// A new heap window, laid out by the runtime, with this heap's literal area and boot info.
++/// Returns (ctx, window base); ctx 0 when no pages.
++let rtHeapNew (hs: HeapSize) : struct (int64 * int64) =
++    let bytes = int64 hs.WindowBytes
++    let win = int64 (pageAllocContiguousK (rtPagesOf bytes))
++    if win = 0L then struct (0L, 0L)
++    else
++        let permSrc = Raw.ctxRead64 rtHostPermStart
++        let permBytes = Raw.ctxRead64 rtHostPermEnd - permSrc
++        let ctx = Raw.heapWindowInit win bytes permSrc permBytes (int64 hs.Cleaners) (int64 hs.Roots)
++        if ctx = 0L then
++            rtFreePages win (int64 (rtPagesOf bytes))
++            struct (0L, 0L)
++        else
++            Raw.wr64 (ctx + int64 rtHostBootInfo) (Raw.ctxRead64 rtHostBootInfo)
++            struct (ctx, win)
++
++/// A fresh stack for process_switch: [rt_proc_entry][r15 = 0] at its top, canary at its floor;
++/// the save area resumes there with RBX = the closure (absolute), which rt_proc_entry calls.
++let rtStackPrepare (save: int64) (floor: int64) (bytes: int64) (ctx: int64) (closureRef: int64) =
++    rtStackCanarySet (kptrOf floor)
++    let top = floor + bytes - 16L
++    Raw.wr64 top (Raw.procEntryAddr ())
++    Raw.wr64 (top + 8L) 0L
++    Raw.wr64 save top
++    Raw.wr64 (save + 8L) 0L
++    Raw.wr64 (save + 16L) (ctx + rtCtxBytes + closureRef)
++
++/// Reclaim a dead proc's window and stack (it no longer runs: called from another context).
++let rtProcReap (pid: int) =
++    let r = rtProcRec pid
++    if Raw.rd64 r = rtProcDead then
++        rtFreePages (Raw.rd64 (r + 40L) - 4096L) (Raw.rd64 (r + 48L))
++        rtFreePages (Raw.rd64 (r + 56L)) (Raw.rd64 (r + 64L))
++        kZero (kptrOf r) (int rtProcRecBytes * 1<bytes>)
++
++/// Spawn: a pid slot, a heap with `run` copied in (only `slots` of the module record), a stack.
++let rtSpawn (cpu: int) (hs: HeapSize) (stackBytes: int64<bytes>) (slots: int64) (run: unit -> unit) : Pid =
++    let a = kptrOf (rtProcAreaGet ())
++    rtLock a
++    let mutable pid = 0
++    let mutable i = 1
++    while pid = 0 && i < rtMaxPids do
++        rtProcReap i
++        if Raw.rd64 (rtProcRec i) = rtProcFree then
++            pid <- i
++            Raw.wr64 (rtProcRec i) rtProcDead     // reserved; Ready once complete
++        i <- i + 1
++    rtUnlock a
++    if pid = 0 then 0<pid>
++    else
++        let r = rtProcRec pid
++        let struct (ctx, win) = rtHeapNew hs
++        let cref = if ctx = 0L then 0L else Raw.copyGraph run ctx slots
++        let sbytes = int64 (rtStackBytesOr stackBytes)
++        // one extra page below the stack: the guard page (unmapped once rt owns the page
++        // tables; until then the canary at the floor above it catches an overflow)
++        let spages = rtPagesOf sbytes + 1
++        let stack = if cref = 0L then 0L else int64 (pageAllocContiguousK spages)
++        if stack = 0L then
++            if win <> 0L then rtFreePages win (int64 (rtPagesOf (int64 hs.WindowBytes)))
++            Raw.wr64 r rtProcFree
++            0<pid>
++        else
++            rtProcBlockReset (pid * 1<pid>)
++            Raw.wr64 (ctx + int64 rtHostEmbedder) 0L
++            Raw.wr64 (r + 8L) ctx
++            Raw.wr64 (r + 40L) (stack + 4096L)
++            Raw.wr64 (r + 48L) (int64 spages)
++            Raw.wr64 (r + 56L) win
++            Raw.wr64 (r + 64L) (int64 (rtPagesOf (int64 hs.WindowBytes)))
++            Raw.wr64 (r + 72L) (int64 cpu)
++            rtStackPrepare (r + 16L) (stack + 4096L) (int64 (spages - 1) * 4096L) ctx cref
++            rtAdoptAll ctx (pid * 1<pid>)
++            Raw.wr64 r rtProcReady
++            pid * 1<pid>
++#endif
++
+ // ============================================================================
+ // processes
+ // ============================================================================
+ #if RBT
+-let spawnProc (name: string) (cpu: int) (hs: HeapSize) (stackBytes: int64<bytes>) (entry: ProcEntry) : Pid =
+-    failwith "RB3: rt spawnProc"
+-let spawnWith (name: string) (cpu: int) (hs: HeapSize) (stackBytes: int64<bytes>) (root: 'R) (entry: 'R -> unit) : Pid =
+-    failwith "RB3: rt spawnWith"
+-let selfPid () : Pid = failwith "RB3: rt selfPid"
+-let yieldProc () : unit = failwith "RB3: rt yieldProc"
+-let exitProc () : 'a = failwith "RB3: rt exitProc"
++let selfPid () : Pid = int (Raw.rd64 (rtCurPidAddr (cpuIndex ()))) * 1<pid>
++/// From a proc to its CPU's idle context (the scheduler), checking the proc's stack canary.
++let switchToIdle () : unit =
++    let cpu = cpuIndex ()
++    let pid = int (Raw.rd64 (rtCurPidAddr cpu))
++    let r = rtProcRec pid
++    rtStackCanaryCheck (kptrOf (Raw.rd64 (r + 40L))) (pid * 1<pid>)
++    let blk = int64 (perCpuBlock cpu)
++    Raw.processSwitch (r + 16L) (blk + 8L) (Raw.rd64 blk)
++let yieldProc () : unit =
++    let r = rtProcRec (int (selfPid ()))
++    Raw.wr64 r rtProcReady
++    switchToIdle ()
++let exitProc () : 'a =
++    let r = rtProcRec (int (selfPid ()))
++    Raw.wr64 r rtProcDead
++    switchToIdle ()
++    failwith "exitProc returned"
++/// spawn copies `fun () -> entry (); exitProc ()` (and the entry's module slot set only) into
++/// the new heap, with the parent's cleaner kinds; cleaner-owned objects in the copy are adopted
++/// (rtAdoptAll) before the child first runs. name is advisory; cpu is the affinity (rtProcCpu) the scheduler honours.
++/// Pid 0 when no pid slot, window, copy room or stack.
++let spawnProc (name: string) (cpu: int) (hs: HeapSize) (stackBytes: int64<bytes>) ([<HeapEntry>] entry: ProcEntry) : Pid =
++    let slots = Raw.heapEntrySlots entry
++    let n = rtKindCount ()
++    let rels = rtKindRels ()
++    let adps = rtKindAdps ()
++    rtSpawn cpu hs stackBytes slots (fun () -> rtInstallKinds rels adps n; entry (); exitProc ())
++let spawnWith (name: string) (cpu: int) (hs: HeapSize) (stackBytes: int64<bytes>) (root: 'R) ([<HeapEntry>] entry: 'R -> unit) : Pid =
++    let slots = Raw.heapEntrySlots entry
++    let n = rtKindCount ()
++    let rels = rtKindRels ()
++    let adps = rtKindAdps ()
++    rtSpawn cpu hs stackBytes slots (fun () -> rtInstallKinds rels adps n; entry root; exitProc ())
+ #else
+ /// fsc: name and cpu are advisory (the fsc scheduler has no affinity yet); the window
+ /// size is per-semispace room (proc.fs spawnWith), 0 = default.
+@@ -261,8 +456,18 @@
+ 
+ // ---- scheduler switches ----
+ #if RBT
+-let switchFromIdle (cpu: int) (pid: Pid) : unit = failwith "RB3: rt switchFromIdle"
+-let switchToIdle () : unit = failwith "RB3: rt switchToIdle"
++/// From this CPU's idle context (its scheduler loop, on the CPU's own heap) into pid, until
++/// it yields, blocks or exits. [<NoAlloc>] path: the switch changes the current heap.
++let switchFromIdle (cpu: int) (pid: Pid) : unit =
++    let p = int pid
++    let r = rtProcRec p
++    let blk = int64 (perCpuBlock cpu)
++    Raw.wr64 blk (Raw.ctxBase ())
++    Raw.wr64 (rtCurPidAddr cpu) (int64 p)
++    Raw.wr64 r rtProcRunning
++    Raw.processSwitch (blk + 8L) (r + 16L) (Raw.rd64 (r + 8L))
++    Raw.wr64 (rtCurPidAddr cpu) 0L
++    rtStackCanaryCheck (kptrOf (Raw.rd64 (r + 40L))) pid
+ #else
+ let switchFromIdle (cpu: int) (pid: Pid) : unit = rtHookSwitchFromIdle cpu (int64 pid)
+ let switchToIdle () : unit = rtHookSwitchToIdle ()
+@@ -270,7 +475,19 @@
+ 
+ // ---- CPUs and isolated procs ----
+ #if RBT
+-let startCpu (cpu: int) (hs: HeapSize) (entry: ProcEntry) : unit = failwith "RB3: rt startCpu"
++/// On the BSP: build CPU cpu's own heap with entry copied in and a fresh stack, into its
++/// per-CPU block {+0 ctx; +8 save area}; the AP trampoline then jumps to cpuEnterCode with
++/// RDI = perCpuBlock cpu. The entry is that CPU's idle context (its scheduler loop).
++let startCpu (cpu: int) (hs: HeapSize) ([<HeapEntry>] entry: ProcEntry) : unit =
++    let slots = Raw.heapEntrySlots entry
++    let struct (ctx, _) = rtHeapNew hs
++    let cref = if ctx = 0L then 0L else Raw.copyGraph (fun () -> entry (); while true do Raw.hlt ()) ctx slots
++    let sbytes = int64 rtDefaultStackBytes
++    let stack = if cref = 0L then 0L else int64 (pageAllocContiguousK (rtPagesOf sbytes))
++    if stack = 0L then failwith "startCpu: no room for the CPU's heap or stack"
++    let blk = int64 (perCpuBlock cpu)
++    Raw.wr64 blk ctx
++    rtStackPrepare (blk + 8L) stack sbytes ctx cref
+ let spawnIsolated (name: string) (userPml4: PAddr) (entryVa: int64) (userStackVa: int64) : Pid =
+     failwith "RB3: rt spawnIsolated"
+ #else
+@@ -286,16 +503,17 @@
+ // GC
+ // ============================================================================
+ #if RBT
+-let gcCollect () : unit = failwith "RB3: rt gcCollect"
+-let gcStats () : GcStats = failwith "RB3: rt gcStats"
+-let rtGcSafePoint () : unit = failwith "RB3: rt gcSafePoint"
+-let rtGcPolicy (threshold: int64<bytes>) : unit = failwith "RB3: rt gcPolicy"
+-let gcCollections () : int = (gcStats ()).Collections
+-let gcLiveBytes () : int64<bytes> = (gcStats ()).LiveBytes
+-let gcSemispaceBytes () : int64<bytes> = (gcStats ()).SemispaceBytes
+-let gcUsedBytes () : int64<bytes> = (gcStats ()).UsedBytes
+-let gcCleanersLive () : int = (gcStats ()).CleanersLive
+-let gcCleanersFired () : int = (gcStats ()).CleanersFired
++// Scalar accessors read the host block (no record: safe in PID 0).
++let gcCollections () : int = int (Raw.ctxRead64 rtHostGcCount)
++let gcLiveBytes () : int64<bytes> = Raw.ctxRead64 rtHostLiveBytes * 1L<bytes>
++let gcSemispaceBytes () : int64<bytes> = Raw.ctxRead64 rtCtxYoungSize * 1L<bytes>
++let gcUsedBytes () : int64<bytes> = (Raw.ctxRead64 rtCtxAllocPtr - Raw.ctxRead64 rtCtxYoungFrom) * 1L<bytes>
++let gcCleanersLive () : int = int (Raw.ctxRead64 rtHostCleanerCount)
++let gcCleanersFired () : int = int (Raw.ctxRead64 rtHostFiredCount)
++let gcStats () : GcStats =
++    { Collections = gcCollections (); LiveBytes = gcLiveBytes (); SemispaceBytes = gcSemispaceBytes ()
++      UsedBytes = gcUsedBytes (); CleanersLive = gcCleanersLive (); CleanersFired = gcCleanersFired () }
++let rtGcPolicy (threshold: int64<bytes>) : unit = Raw.wr64 (rtHeapBlock () + 16L) (int64 threshold)
+ #else
+ // fsc context (compiler/BootImage.fs, os/base.fs ctx* names): +0 alloc ptr, +16 young
+ // from-space base, +32 semispace size, +200/+208 cleaner table base/count; the proc GC
+@@ -321,10 +539,23 @@
+ // roots
+ // ============================================================================
+ #if RBT
+-let rootAlloc<'a> () : RootSlot<'a> = failwith "RB3: rt rootAlloc"
+-let rootFree (s: RootSlot<'a>) : unit = failwith "RB3: rt rootFree"
+-let rootSet (s: RootSlot<'a>) (v: 'a) : unit = failwith "RB3: rt rootSet"
+-let rootGet (s: RootSlot<'a>) : 'a = failwith "RB3: rt rootGet"
++// The heap's strong root table (HeapSize.Roots slots, at most 64); slot 0 holds the cleaner
++// kinds' release functions, slot 1 their adopt functions. One allocator for OS roots and
++// fsharpEntry.
++let rtRootBitmap () : int64 = Raw.rd64 (rtHeapBlock ()) ||| 3L
++let rootAlloc<'a> () : RootSlot<'a> =
++    let n = min 64 (int (Raw.ctxRead64 rtHostRootCount))
++    let used = rtRootBitmap ()
++    let mutable i = 2
++    while i < n && (used &&& (1L <<< i)) <> 0L do i <- i + 1
++    if i >= n then failwith "rootAlloc: root table full"
++    Raw.wr64 (rtHeapBlock ()) (used ||| (1L <<< i))
++    { Index = i }
++let rootFree (s: RootSlot<'a>) : unit =
++    Raw.rootClear (int64 s.Index)
++    Raw.wr64 (rtHeapBlock ()) (rtRootBitmap () &&& ~~~(1L <<< s.Index))
++let rootSet (s: RootSlot<'a>) (v: 'a) : unit = Raw.rootSet (int64 s.Index) v
++let rootGet (s: RootSlot<'a>) : 'a = Raw.rootGet<'a> (int64 s.Index)
+ #else
+ // fsc: a root is a pin in the proc's cleaner table: entries are (owner, value), 16 bytes;
+ // pins sit at [0, pins) with owner = 8 (out-of-heap mark, never dies), and the collector
+@@ -374,10 +605,64 @@
+ // cleaners
+ // ============================================================================
+ #if RBT
+-let cleanerKind (f: int64 -> unit) : CleanerKind = failwith "RB3: rt cleanerKind"
+-let cleanerAdd (owner: 'a) (k: CleanerKind) (token: int64) : bool = failwith "RB3: rt cleanerAdd"
+-let cleanersDrain () : int = failwith "RB3: rt cleanersDrain"
++// Cookie = kind <<< 48 | 48-bit token. The collector moves a dead owner's cookie to the fired
++// list (nothing runs inside the GC); cleanersDrain runs kind.f token newest first, so a release
++// function that allocates (and collects) only appends to what is left. The kinds are arrays
++// in root slots 0 (release) and 1 (adopt), so they live in the proc's own heap; a spawn copies
++// them into the child at the same indices.
++let rtGrow (old: 'T[]) (n: int) (fill: 'T) : 'T[] =
++    if n < old.Length then old
++    else
++        let bigger : 'T[] = Array.create (max 8 (2 * n)) fill
++        for i in 0 .. n - 1 do bigger.[i] <- old.[i]
++        bigger
++let rtNoAdopt (token: int64) (child: Pid) : unit = ()
++/// A kind whose resources are adopted when a spawn copies an owner: adopt token child runs in
++/// the parent, before the child first runs (the child gets a cleaner for the copy, same kind).
++let cleanerKindWithAdopt (release: int64 -> unit) (adopt: int64 -> Pid -> unit) : CleanerKind =
++    let hb = rtHeapBlock ()
++    let n = int (Raw.rd64 (hb + 8L))
++    let rels : (int64 -> unit)[] = if n = 0 then [||] else Raw.rootGet 0L
++    let adps : (int64 -> Pid -> unit)[] = if n = 0 then [||] else Raw.rootGet 1L
++    let rels2 = rtGrow rels n release
++    let adps2 = rtGrow adps n adopt
++    rels2.[n] <- release
++    adps2.[n] <- adopt
++    Raw.rootSet 0L rels2
++    Raw.rootSet 1L adps2
++    Raw.wr64 (hb + 8L) (int64 (n + 1))
++    { Kind = n }
++let cleanerKind (f: int64 -> unit) : CleanerKind = cleanerKindWithAdopt f rtNoAdopt
++let cleanerAdd (owner: 'a) (k: CleanerKind) (token: int64) : bool =
++    Raw.cleanerAdd owner ((int64 k.Kind <<< 48) ||| (token &&& 0xFFFFFFFFFFFFL)) = 1L
++let cleanersDrain () : int =
++    let fired = Raw.ctxRead64 rtHostFiredBase
++    let mutable n = 0
++    while Raw.ctxRead64 rtHostFiredCount > 0L do
++        let last = Raw.ctxRead64 rtHostFiredCount - 1L
++        let cookie = Raw.rd64 (fired + last * 8L)
++        Raw.ctxWrite64 rtHostFiredCount last
++        let kind = int (cookie >>> 48)
++        let count = int (Raw.rd64 (rtHeapBlock () + 8L))
++        if kind < count then
++            let rels : (int64 -> unit)[] = Raw.rootGet 0L
++            rels.[kind] (cookie &&& 0xFFFFFFFFFFFFL)
++        n <- n + 1
++    n
++/// Collect now, then run the fired cleaners.
++let gcCollect () : unit =
++    Raw.gcCollect () |> ignore
++    cleanersDrain () |> ignore
++/// Collect when the policy threshold (rtGcPolicy; 0 = never) of used bytes is passed.
++let rtGcSafePoint () : unit =
++    let t = Raw.rd64 (rtHeapBlock () + 16L)
++    if t > 0L && int64 (gcUsedBytes ()) > t then gcCollect ()
+ #else
++/// fsc: adoption is gcCopyOne's (M.rtc moves it onto these names); until then no adopt.
++let cleanerKindWithAdopt (release: int64 -> unit) (adopt: int64 -> Pid -> unit) : CleanerKind =
++    let s = rootAlloc<int64 -> unit> ()
++    rootSet s release
++    { Kind = s.Index }
+ /// fsc: a kind is a root holding the release function, so it lives in the proc's own heap.
+ let cleanerKind (f: int64 -> unit) : CleanerKind =
+     let s = rootAlloc<int64 -> unit> ()
+@@ -387,3 +672,49 @@
+     rtHookCleanerAdd (Raw.objAddr owner) (token &&& 0xFFFFFFFFFFFFL) (rootGet<int64 -> unit> { Index = k.Kind })
+ let cleanersDrain () : int = rtHookCleanersDrain ()
+ #endif
++
++// ============================================================================
++// F# entries (stubs.fsi's native-entry contract; here because they need the root table)
++// SysV; args RDI, RSI; result RAX; DF clear; XMM clobbered; f runs on its creator's heap,
++// pinned in a root slot; an uncaught throw returns 0. If the entry can interrupt or re-enter its
++// own heap, f must be [<NoAlloc>] and must not throw.
++// ============================================================================
++#if RBT
++// A 48-byte stub block: [thunk 28][pad][record: ctx @32, root index @40]. The thunk shifts the
++// caller's args (rbt closure_thunk_write), so a stub calls it like any SysV function.
++let rtEntryNew (index: int) : CodePtr =
++    let c = stubInstall "fsharpEntry" (Array.zeroCreate 48) []
++    let k = int64 c
++    Raw.wr64 (k + 32L) (Raw.ctxBase ())
++    Raw.wr64 (k + 40L) (int64 index)
++    Raw.closureThunkWrite k (k + 32L)
++    c
++let fsharpEntry1 (name: string) ([<NoAllocArg>] f: int64 -> int64) : CodePtr =
++    let s = rootAlloc<int64 -> int64> ()
++    rootSet s f
++    rtEntryNew s.Index
++let fsharpEntry2 (name: string) ([<NoAllocArg>] f: int64 -> int64 -> int64) : CodePtr =
++    let s = rootAlloc<int64 -> int64 -> int64> ()
++    rootSet s f
++    rtEntryNew s.Index
++/// A unit handler as an entry (ISRs): rt_closure_entry passes RDI as its unit argument; RAX is
++/// whatever the handler leaves.
++let rtFsharpEntryUnit (name: string) ([<NoAllocArg>] f: unit -> unit) : CodePtr =
++    let s = rootAlloc<unit -> unit> ()
++    rootSet s f
++    rtEntryNew s.Index
++let fsharpEntryFree (c: CodePtr) : unit =
++    let index = int (Raw.rd64 (int64 c + 40L))
++    rootFree ({ Index = index } : RootSlot<int64>)
++    stubFree c
++#else
++let fsharpEntry1 (name: string) ([<NoAllocArg>] f: int64 -> int64) : CodePtr = failwith "RB8: rt fsharpEntry1 (fsc)"
++let fsharpEntry2 (name: string) ([<NoAllocArg>] f: int64 -> int64 -> int64) : CodePtr = failwith "RB8: rt fsharpEntry2 (fsc)"
++let rtFsharpEntryUnit (name: string) ([<NoAllocArg>] f: unit -> unit) : CodePtr = failwith "RB8: rt fsharpEntry (fsc)"
++let fsharpEntryFree (c: CodePtr) : unit = failwith "RB8: rt fsharpEntryFree (fsc)"
++#endif
++
++/// ISR that runs an F# handler: a NAMED [<NoAlloc>] function (it may interrupt its own heap: no
++/// allocation, no throw).
++let isrFsharp (vector: int<vector>) ([<NoAllocArg>] handler: unit -> unit) : unit =
++    isrEntryStub vector (rtFsharpEntryUnit "isr" handler)
+--- a/os/rt_boot.fs
++++ b/os/rt_boot.fs
+@@ -35,21 +35,31 @@
+ type MemDesc = { Type: int; Phys: PAddr; Pages: int64; Attr: int64 }
+ 
+ #if RBT
+-let bootMemMapK () : KPtr = failwith "RB3: rt_boot memory map"
+-let bootMemDescCount () : int = failwith "RB3: rt_boot memory map"
+-let bootMemDescBytes () : int<bytes> = failwith "RB3: rt_boot memory map"
+-let bootHeapWindow () : PAddr = failwith "RB3: rt_boot bootInfo"
+-let bootHeapWindowBytes () : int64<bytes> = failwith "RB3: rt_boot bootInfo"
+-let bootImageBase () : PAddr = failwith "RB3: rt_boot bootInfo"
+-let bootImageBytes () : int64<bytes> = failwith "RB3: rt_boot bootInfo"
+-let bootStackLo () : PAddr = failwith "RB3: rt_boot bootInfo"
+-let bootStackHi () : PAddr = failwith "RB3: rt_boot bootInfo"
+-let bootGopFb () : PAddr = failwith "RB3: rt_boot bootInfo"
+-let bootGopStride () : int<bytes> = failwith "RB3: rt_boot bootInfo"
+-let bootGopW () : int<px> = failwith "RB3: rt_boot bootInfo"
+-let bootGopH () : int<px> = failwith "RB3: rt_boot bootInfo"
+-let bootRsdp () : PAddr = failwith "RB3: rt_boot bootInfo"
+-let bootCpuCount () : int = failwith "RB3: rt_boot bootInfo"
++// rbt: rt_kernel_start stores the boot-info page (osimg UefiStub, version 3) in the kernel
++// heap's host block (BootInfo, ctx-120); spawned heaps inherit it. Page: +0x00 GOP fb,
++// +0x10/+0x14 width/height, +0x18 pixels per scan line, +0x20 "GOP!", +0x28
++// EFI_SYSTEM_TABLE*, +0x50/+0x58/+0x60 memory map base/count/descriptor size, +0x80/+0x88
++// image base/size, +0x90/+0x98 boot heap window (its last 1 MiB is the boot stack).
++let rtBootPage () : int64 = Raw.ctxRead64 -120
++let rtBootRd (off: int64) : int64 = let bi = rtBootPage () in if bi = 0L then 0L else Raw.rd64 (bi + off)
++let rtBootStackBytes = 1048576L
++let rtGopOk () : bool =
++    let bi = rtBootPage ()
++    bi <> 0L && Raw.rd32 (bi + 0x20L) = 0x474F5021
++let bootMemMapK () : KPtr = kptrOf (rtBootRd 0x50L)
++let bootMemDescCount () : int = if rtBootRd 0x50L = 0L then 0 else int (rtBootRd 0x58L)
++let bootMemDescBytes () : int<bytes> = int (rtBootRd 0x60L) * 1<bytes>
++let bootHeapWindow () : PAddr = paddrOf (rtBootRd 0x90L)
++let bootHeapWindowBytes () : int64<bytes> = rtBootRd 0x98L * 1L<bytes>
++let bootImageBase () : PAddr = paddrOf (rtBootRd 0x80L)
++let bootImageBytes () : int64<bytes> = rtBootRd 0x88L * 1L<bytes>
++let bootStackHi () : PAddr = paddrOf (if rtBootRd 0x90L = 0L then 0L else rtBootRd 0x90L + rtBootRd 0x98L)
++let bootStackLo () : PAddr = paddrOf (if rtBootRd 0x90L = 0L then 0L else rtBootRd 0x90L + rtBootRd 0x98L - rtBootStackBytes)
++let bootGopFb () : PAddr = paddrOf (if rtGopOk () then Raw.rd64 (rtBootPage ()) else 0L)
++let bootGopStride () : int<bytes> = (if rtGopOk () then Raw.rd32 (rtBootPage () + 0x18L) * 4 else 0) * 1<bytes>
++let bootGopW () : int<px> = (if rtGopOk () then Raw.rd32 (rtBootPage () + 0x10L) else 0) * 1<px>
++let bootGopH () : int<px> = (if rtGopOk () then Raw.rd32 (rtBootPage () + 0x14L) else 0) * 1<px>
++let bootCpuCount () : int = 0                          // 0 = unknown (ap.fs counts the MADT)
+ #else
+ // fsc: the UEFI stub (compiler/BootImage.fs) leaves the memory map in ctx +40/+48/+56,
+ // the boot heap in ctx +16/+24/+32, the code base in ctx +192 and the boot-info page
+@@ -85,6 +95,10 @@
+ let bootGopW () : int<px> = (if rtGopOk () then Raw.rd32 (rtBootPage () + 0x10L) else 0) * 1<px>
+ let bootGopH () : int<px> = (if rtGopOk () then Raw.rd32 (rtBootPage () + 0x14L) else 0) * 1<px>
+ 
++let bootCpuCount () : int = 0                          // 0 = unknown (fsc; ap.fs counts the MADT)
++#endif
++
++// ---- shared: RSDP (both boot-info pages keep EFI_SYSTEM_TABLE* at +0x28) ----
+ let rtGuidIs (g: int64) (a: int) (b: int) (c: int) (d: int) =
+     Raw.rd32 g = a && Raw.rd32 (g + 4L) = b && Raw.rd32 (g + 8L) = c && Raw.rd32 (g + 12L) = d
+ let rtIsRsdp (p: int64) = p <> 0L && Raw.rd32 p = 0x20445352 && Raw.rd32 (p + 4L) = 0x20525450   // "RSD PTR "
+@@ -105,8 +119,6 @@
+             if rtGuidIs e 0xEB9D2D30 0x11D32D88 0x9000169A 0x4DC13F27 then r10 <- Raw.rd64 (e + 16L)
+             i <- i + 1L
+         paddrOf (if rtIsRsdp r20 then r20 elif rtIsRsdp r10 then r10 else 0L)
+-let bootCpuCount () : int = 0                          // 0 = unknown (fsc; ap.fs counts the MADT)
+-#endif
+ 
+ // ---- shared: memory map entries (scalars; no record) ----
+ let rtMemDescAt (i: int) : KPtr = kAdd (bootMemMapK ()) ((i * int (bootMemDescBytes ())) * 1<bytes>)
+--- a/scripts/test_rt_rbt.sh
++++ b/scripts/test_rt_rbt.sh
+@@ -0,0 +1,68 @@
++#!/usr/bin/env bash
++# Claimed test (track RB3): the `#if RBT` bodies of os/rt.fs and os/rt_boot.fs type-check and lower
++# with the pinned rbtc (--kernel --define RBT --define ADDR64): rbt_prelude + the layer files up to
++# rt.fs + a probe main that calls spawnProc/spawnWith (HeapEntry pass-through), switchFromIdle,
++# startCpu, roots, cleaner kinds (with adopt), gcCollect/gcStats/policy, boot info, fsharpEntry1/2,
++# isrFsharp with a [<NoAlloc>]-checked handler ([<NoAllocArg>]). Nothing undefined.
++# page.fs and base.fs are not rbt-clean yet (int32 port in progress): a check-only stand-in provides
++# the five names rt.fs uses from them (pageAlloc, pageAllocContiguous(K), pageFreeK, put*).
++set -u
++R=$(cd "$(dirname "$0")/.." && pwd)
++if [ -z "${RBTC:-}" ] || [ ! -f "$RBTC" ]; then echo "FAIL: RBTC not set or missing (pinned rbtc required)"; exit 1; fi
++case "$RBTC" in *.dll) RUN=(dotnet "$RBTC") ;; *) RUN=("$RBTC") ;; esac
++W=$(mktemp -d -p "${TMPDIR:-$R/.cache}" rtrbt.XXXXXX) || exit 2
++trap 'rm -rf "$W"' EXIT
++cat > "$W/standin.fs" <<'FS'
++[<AutoOpen>]
++module Standin
++let pageAlloc () : int64 = 0L
++let pageAllocContiguous (n: int) : int64 = 0L
++let pageAllocContiguousK (n: int) : KPtr = kptrOf 0L
++let pageFreeK (k: KPtr) : unit = ()
++let putS (s: string) : unit = ()
++let putd (x: int) : unit = ()
++let putx (x: int) : unit = ()
++let nl () : unit = ()
++FS
++cat > "$W/probe.fs" <<'FS'
++module RtProbe
++open RcAttrs
++let worker (n: int64) : unit =
++    let s = rootAlloc<int64 list> ()
++    rootSet s [ n ]
++    let k = cleanerKind (fun t -> ())
++    cleanerAdd [ n; 2L ] k 7L |> ignore
++    gcCollect ()
++    rtGcSafePoint ()
++    rtGcPolicy 4096L<bytes>
++    rootFree s
++    yieldProc ()
++[<NoAlloc>]
++let isrHandler () = ()
++let stubsProbe (x: int64) : int64 =
++    if x > 1000L then isrFsharp 42<vector> isrHandler
++    let e = if x > 1000L then fsharpEntry1 "e" (fun a -> a + 1L) else codeOf 0L
++    let e2 = if x > 1000L then fsharpEntry2 "e2" (fun a b -> a + b) else codeOf 0L
++    let r = if x > 1000L then callCode1 e 3L + callCode2 e2 1L 2L else 0L
++    if x > 1000L then fsharpEntryFree e
++    let k = cleanerKindWithAdopt (fun t -> ()) (fun t c -> ())
++    r + int64 (cleanerKindIndex k)
++let main (x: int64) : int64 =
++    let pid = if x > 1000L then spawnProc "w" 0 (heapSize 262144L<bytes>) 0L<bytes> (fun () -> worker 1L) else 0<pid>
++    let pid2 = if x > 1000L then spawnWith "w2" 0 (heapSize 262144L<bytes>) 0L<bytes> 5L worker else 0<pid>
++    if x > 2000L then switchFromIdle 0 pid
++    if x > 3000L then startCpu 1 (heapSize 262144L<bytes>) (fun () -> worker 2L)
++    let st = gcStats ()
++    int64 pid + int64 pid2 + int64 st.Collections + int64 (cleanersDrain ()) + int64 (bootGopW ()) + int64 (bootRsdp ())
++    + (if rtProcRunnable pid then 1L else 0L) + int64 (gcUsedBytes ()) + stubsProbe x
++FS
++O="$R/os"
++if (cd "$W" && "${RUN[@]}" -o "$W/k.rbo" --kernel --define ADDR64 --define RBT \
++      "$O/rbt_prelude.fs" "$O/rc_attrs.fs" "$O/units.fs" "$O/raw.fs" "$O/addr.fs" "$O/time.fs" "$O/hw.fs" "$O/stubs.fs" \
++      "$W/standin.fs" "$O/rt_str.fs" "$O/rt_boot.fs" "$O/rt.fs" "$W/probe.fs") > "$W/out.txt" 2>&1 \
++   && grep -q '^undefined:' "$W/out.txt" && [ -s "$W/k.rbo" ] \
++   && ! awk '/^undefined:/{f=1;next} f&&NF&&!/^\[/' "$W/out.txt" | grep -q .; then
++  echo "PASS: rbtc compiles rt.fs/rt_boot.fs RBT bodies (nothing undefined)"
++else
++  grep -v jit-codegen "$W/out.txt" | tail -15; echo "FAIL: test_rt_rbt"; exit 1
++fi

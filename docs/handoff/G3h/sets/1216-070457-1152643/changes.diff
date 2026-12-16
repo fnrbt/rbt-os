@@ -1,0 +1,105 @@
+--- a/fakegpu/Core/Cs.fs
++++ b/fakegpu/Core/Cs.fs
+@@ -394,6 +394,15 @@
+     let mutable stop = Budget
+     let mutable go = true
+     let mutable guard = 0
++    // Pure-loop fast-forward (IGT spinners: ARB_CHECK, NOOPs, COND_BBE, BB_START back
++    // to the start).  Within one run guest memory and the engine's inputs do not
++    // change, so every iteration of a loop that only re-reads memory and does not
++    // arbitrate is identical: skip whole iterations up to the deadline.
++    let mutable loopVa = UInt64.MaxValue
++    let mutable loopDepth = -1
++    let mutable loopT0 = 0L
++    let mutable loopC0 = 0L
++    let mutable loopPure = false
+     // Error: invalid instruction (RING_EIR) -> CS master error interrupt, engine halts.
+     let invalid (dw0: uint32) (why: string) =
+         log g e ($"invalid instruction 0x{dw0:x8} at 0x{acthd e:x} ({why}); engine halted")
+@@ -509,6 +518,7 @@
+             c.[0] <- dw0
+             for i in 1 .. len - 1 do c.[i] <- fetch i
+             let start = acthd e
++            let depth0 = e.Frames.Count
+             advance len
+             e.Time <- e.Time + CMD_NS + int64 len
+             e.Cmds <- e.Cmds + 1L
+@@ -793,6 +803,23 @@
+                                 unsupported dw0 n; Halt
+                             else Next
+                         | _ -> Next                                              // state: no effect yet
++            let pureCmd =
++                act = Next && typ = 0u && not predicated && e.SetPred = 0u
++                && (miOp = 0x05u || miOp = 0x31u || (miOp = 0x36u && e.Frames.Count = depth0))
++            if not pureCmd then loopPure <- false
++            elif miOp = 0x31u && e.Frames.Count > 0 then
++                let f = e.Frames.Peek()
++                if loopPure && f.Va = loopVa && e.Frames.Count = loopDepth && e.Time > loopT0 then
++                    let dt = e.Time - loopT0
++                    let n = (deadline - e.Time) / dt - 1L
++                    if n > 0L then
++                        e.Time <- e.Time + n * dt
++                        e.Cmds <- e.Cmds + n * (e.Cmds - loopC0)
++                loopVa <- f.Va
++                loopDepth <- e.Frames.Count
++                loopT0 <- e.Time
++                loopC0 <- e.Cmds
++                loopPure <- true
+             match act with
+             | Next -> ()
+             | Block -> stop <- Blocked; go <- false
+--- a/fakegpu/Core/Tests/Tests.fs
++++ b/fakegpu/Core/Tests/Tests.fs
+@@ -556,6 +556,36 @@
+ let sdiGgtt (a: uint32) (v: uint32) = [| (0x20u <<< 23) ||| (1u <<< 22) ||| 2u; a; 0u; v |]
+ let sdiPp (a: uint32) (v: uint32) = [| (0x20u <<< 23) ||| 2u; a; 0u; v |]
+ let bbStart (ppgtt: bool) (a: uint32) = [| (0x31u <<< 23) ||| (if ppgtt then 1u <<< 8 else 0u) ||| 1u; a; 0u |]
++
++let testSpinnerFastForward () =
++    // An IGT-style spinner (ARB_CHECK, NOOPs, COND_BBE on a CPU-written dword,
++    // BB_START back to itself) for 2 s of engine time: whole iterations are
++    // skipped, so the result must equal per-iteration execution (3 counted
++    // commands per 84 ns iteration: ARB 21 + 16 NOOPs 16 + COND_BBE 24 +
++    // BB_START 23), and the spinner still ends when the CPU writes BBE.
++    let r = GtRig()
++    let loopVa = 0x1000u
++    let spin = Array.concat [ [| MI_ARB_CHECK |]; Array.create 16 MI_NOOP
++                              [| (0x36u <<< 23) ||| (1u <<< 21) ||| 2u; MI_BBE; 0x1800u; 0u |]
++                              bbStart true loopVa ]
++    spin |> Array.iteri (fun i v -> r.VaPut (int loopVa + 4 * i) v)
++    r.VaPut 0x1800 0xFFFFFFFFu
++    let ring = Array.concat [ bbStart true loopVa; [| MI_NOOP |]; sdiGgtt (r.Ga 11) 0xAu ]
++    r.Ring 8 ring
++    r.Image 3 8 0 (ring.Length * 4)
++    r.Submit 0x2000 (r.Desc 2 1) 0UL
++    r.Run 1_000L
++    let e = (Execlists.state r.H.Model.State).Engs.[0]
++    let c0 = e.Cmds
++    let sw = Diagnostics.Stopwatch.StartNew()
++    r.Run 2_000_000_000L
++    let iters = (e.Cmds - c0) / 3L
++    check "spin ff: still spinning" (r.Get 11 0 = 0u && e.Active)
++    check ($"spin ff: iterations {iters} ~ 2 s / 84 ns") (abs (iters - 2_000_000_000L / 84L) < 2_000_000_000L / 84L / 100L)
++    check ($"spin ff: fast ({sw.ElapsedMilliseconds} ms)") (sw.ElapsedMilliseconds < 20_000L)
++    r.VaPut 0x1800 MI_BBE
++    r.Run 1_000_000L
++    checkEq "spin ff: ends on the CPU's BBE" 0xAu (r.Get 11 0)
+ 
+ let testGt () =
+     // 1. Ring with SDI + PIPE_CONTROL + USER_INTERRUPT; promote/complete CSB; IIR selector handshake.
+@@ -2150,6 +2180,7 @@
+     testThreads ()
+     testClock ()
+     testGt ()
++    testSpinnerFastForward ()
+     testBlt ()
+     testTlbInv ()
+     testCompute ()
+--- a/fakegpu/multi/gem/igt_hangman.txt
++++ b/fakegpu/multi/gem/igt_hangman.txt
+@@ -0,0 +1,5 @@
++# G3h: the igt_gem_bat hangman tests (IGT spinners on every engine + engine resets);
++# the spinner-heavy tail of bat that used to run into the 900 s wall-clock limit.
++i915_hangman@error-state-basic allow_hang
++i915_hangman@detector allow_hang
++i915_hangman@engine-engine-hang allow_hang

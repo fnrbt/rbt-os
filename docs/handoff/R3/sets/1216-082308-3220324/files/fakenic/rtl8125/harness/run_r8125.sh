@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# Linux oracle for the fakenic RTL8125B model: boot a busybox initrd guest with
+# the host's r8169.ko (+ realtek.ko PHY driver, phylink.ko, rtl8125b-2.fw) on
+# Q's fsc-pci-model device (+ QEMU user-net), run the acceptance sequence,
+# then judge with r8169_verdict.py (strict).
+#
+# Env:
+#   NAME        run dir fakenic/runs/<NAME> (default r8125-<pid>)
+#   MACHINE     pc (default) | q35 (PCIe: extended caps reachable, ASPM/L1SS)
+#   SMP         guest CPUs (default 2)
+#   IRQ         msix (default) | msi (model --no-msix) | intx (pci=nomsi)
+#   ICOUNT      default shift=1,sleep=off (deterministic guest time); off = none
+#   TESTS       default "probe link ethtool net dhcp bulk offload flap rpm suspend stats reload"
+#   SOAK_S      soak seconds of guest time (default 120)
+#   BULK_MB     TCP bulk size per direction (default 8)
+#   MODEL_ARGS  extra model args (e.g. --link-speed 1000); --hw-lint is always on
+#   MODEL_SO    model library (default fakenic/NativeRtl8125/out/libfakenic_rtl8125.so)
+#   TIMEOUT     host safety timeout seconds (default 1800)
+# Never uses /tmp or a display.  Exit status = verdict (0 = PASS).
+set -uo pipefail
+H="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$H/../../.." && pwd)"
+[[ -n "${FSC_ROOT:-}" ]] && ROOT="$FSC_ROOT"
+export TMPDIR="${TMPDIR:-$ROOT/fakenic/runs/.tmp}"
+mkdir -p "$TMPDIR"
+unset DISPLAY WAYLAND_DISPLAY
+
+KVER="${KVER:-7.0.0-48-generic}"
+NAME="${NAME:-r8125-$$}"
+MACHINE="${MACHINE:-pc}"
+SMP="${SMP:-2}"
+IRQ="${IRQ:-msix}"
+ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
+TESTS="${TESTS:-probe link ethtool net dhcp bulk offload flap rpm suspend stats reload}"
+SOAK_S="${SOAK_S:-120}"
+BULK_MB="${BULK_MB:-8}"
+TIMEOUT="${TIMEOUT:-1800}"
+source "$(dirname "${BASH_SOURCE[0]}")/../../../scripts/timescale.sh" && ts_scale TIMEOUT   # load factor (b run B_TIME_SCALE)
+MODEL_SO="${MODEL_SO:-$ROOT/fakenic/NativeRtl8125/out/libfakenic_rtl8125.so}"
+QEMU="${QEMU:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
+W="${WORKDIR:-$ROOT/fakenic/runs/$NAME}"
+mkdir -p "$W" && find "$W" -mindepth 1 -maxdepth 1 ! -name 'pins.*' -exec rm -rf {} +
+W="$(cd "$W" && pwd)"
+LOG="$W/serial.log"
+MAC="${MAC:-52:54:00:81:25:01}"
+KM="/lib/modules/$KVER/kernel/drivers/net"
+
+KC="$ROOT/fakegpu/runs/.kernel/vmlinuz-$KVER"
+if [[ ! -r "$KC" ]]; then
+    mkdir -p "$(dirname "$KC")"
+    sudo -n cp "/boot/vmlinuz-$KVER" "$KC" && sudo -n chown "$(id -u):$(id -g)" "$KC" || {
+        echo "cannot copy /boot/vmlinuz-$KVER" >&2; exit 3; }
+fi
+[[ -r "$MODEL_SO" ]] || { echo "model .so missing: $MODEL_SO" >&2; exit 3; }
+cp "$MODEL_SO" "$W/model.so"
+
+# ---- TCP peer on the host (QEMU user-net maps 10.0.2.2 -> 127.0.0.1)
+PORT=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
+python3 -I "$ROOT/fakenic/harness/bulk_peer.py" "$PORT" "$W/bulk_peer.log" &
+PEER=$!
+: >"$LOG"
+python3 -I "$H/hostctl.py" "$LOG" "$W/qmp.sock" n0 "$W/hostctl.log" &
+CTL=$!
+trap 'kill $PEER $CTL 2>/dev/null' EXIT
+
+# ---- initrd: busybox + ethtool (+libs) + phylink/realtek/r8169 + firmware
+I="$W/initrd"
+mkdir -p "$I"/{bin,dev,proc,sys,tmp,mods,lib64,lib/x86_64-linux-gnu,lib/firmware/rtl_nic,etc}
+cp /usr/bin/busybox "$I/bin/"
+ln -s busybox "$I/bin/sh"
+cp /usr/sbin/ethtool "$I/bin/ethtool"
+for lib in $(ldd /usr/sbin/ethtool | awk '/=>/ {print $3} /ld-linux/ {print $1}'); do
+    mkdir -p "$I$(dirname "$lib")"; cp -L "$lib" "$I$lib"
+done
+for m in phy/phylink phy/realtek/realtek ethernet/realtek/r8169; do
+    zstd -q -d -c "$KM/$m.ko.zst" >"$I/mods/$(basename $m).ko"
+done
+# 802.1Q for the VLAN offload check (dependency order: llc stp garp mrp 8021q)
+KN="/lib/modules/$KVER/kernel/net"
+for m in llc/llc 802/stp 802/garp 802/mrp 8021q/8021q; do
+    zstd -q -d -c "$KN/$m.ko.zst" >"$I/mods/$(basename $m).ko" 2>/dev/null || rm -f "$I/mods/$(basename $m).ko"
+done
+# the firmware exactly as the distro ships it (zstd; FW_LOADER_COMPRESS_ZSTD=y)
+cp /lib/firmware/rtl_nic/rtl8125b-2.fw.zst "$I/lib/firmware/rtl_nic/"
+cp "$H/r8125_guest.sh" "$I/bin/r8125_guest.sh"
+cp "$H/udhcpc.script" "$I/bin/udhcpc.script"
+cat >"$I/init" <<EOF2
+#!/bin/sh
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mount -t tmpfs tmpfs /tmp
+echo "[r8125] start \$(uname -r)"
+insmod /mods/phylink.ko
+insmod /mods/realtek.ko
+insmod /mods/r8169.ko
+for m in llc stp garp mrp 8021q; do [ -e /mods/\$m.ko ] && insmod /mods/\$m.ko; done
+sleep 2
+TESTS="$TESTS" SOAK_S=$SOAK_S BULK_MB=$BULK_MB PORT=$PORT HOSTCTL=1 R8169_KO=/mods/r8169.ko sh /bin/r8125_guest.sh
+echo "[probe] dmesg-begin"
+dmesg -r
+echo "[probe] dmesg-end"
+sleep 2   # let the UART drain: the sysrq printk would cut into the marker
+echo b >/proc/sysrq-trigger
+sleep 30
+EOF2
+chmod +x "$I/init"
+(cd "$I" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -1 >"$W/initrd.cpio.gz")
+rm -rf "$I"
+
+DEVPROPS="model=$W/model.so,netdev=n0,mac=$MAC,log=$W/model.log,addr=03.0"
+ARGS="--hw-lint ${MODEL_ARGS:-}"
+EXTRA_APPEND=""
+case "$IRQ" in
+    msi) ARGS="$ARGS --no-msix" ;;
+    intx) EXTRA_APPEND="pci=nomsi" ;;
+esac
+FW=()
+if [[ "$MACHINE" = q35 ]]; then
+    FW=(-bios "${OVMF_FD:-/usr/share/ovmf/OVMF.fd}")
+    DEVPROPS="${DEVPROPS/addr=03.0/addr=07.0}"
+fi
+ICARGS=(); [[ -n "$ICOUNT" ]] && ICARGS=(-icount "$ICOUNT")
+CMD=("$QEMU" -machine "$MACHINE" -accel tcg "${ICARGS[@]}" "${FW[@]}" -kernel "$KC" -initrd "$W/initrd.cpio.gz"
+     -append "console=ttyS0 loglevel=7 panic=-1 rdinit=/init $EXTRA_APPEND ${APPEND:-}"
+     -netdev user,id=n0
+     -device "fsc-pci-model,$DEVPROPS,args=$ARGS"
+     -qmp "unix:$W/qmp.sock,server=on,wait=off"
+     -smp "$SMP" -m 1024 -vga none -display none -monitor none -serial "file:$LOG" -no-reboot)
+printf '%q ' "${CMD[@]}" >"$W/cmdline.txt"; echo >>"$W/cmdline.txt"
+if [[ -x "$ROOT/tools/build/b" ]]; then "$ROOT/tools/build/b" vm hold --pid "$BASHPID" --max "$TIMEOUT" --tag "fakenic run_r8125 $W" || true; fi
+start=$(date +%s.%N)
+timeout "${TIMEOUT}s" "${CMD[@]}" </dev/null >"$W/qemu.stdout" 2>"$W/qemu.stderr"
+qrc=$?
+end=$(date +%s.%N)
+elapsed=$(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.1f", b-a}')
+kill $PEER $CTL 2>/dev/null; wait $PEER $CTL 2>/dev/null
+echo "workdir=$W machine=$MACHINE smp=$SMP irq=$IRQ icount=${ICOUNT:-off} qemu_rc=$qrc elapsed=${elapsed}s"
+python3 -I "$H/r8169_verdict.py" "$W" --tests "$TESTS" --irq "$IRQ" --machine "$MACHINE" --json "$W/verdict.json" | tee "$W/verdict.txt"
+rc=${PIPESTATUS[0]}
+echo "RESULT: $([[ $rc -eq 0 ]] && echo PASS || echo FAIL) ($NAME, ${elapsed}s)"
+echo "rc=$rc elapsed=$elapsed" >"$W/result.txt"
+rm -f "$W/initrd.cpio.gz" "$W/model.so" "$W/qmp.sock"
+exit $rc

@@ -45,7 +45,7 @@ printf '%s\n' "${files[@]}" > "$W/files.txt"
 FSC=${FSC:-$(tools/build/b path fsc 2>/dev/null | tail -1)}
 [ -x "$FSC" ] || { echo "acpi os_test: no fsc"; exit 1; }
 mkdir -p "$W/tmp"
-if ! TMPDIR="$W/tmp" tools/build/b slot -- "$FSC" --emit-pe "$W/BOOTX64.EFI" "${files[@]}" > "$W/efi-build.log" 2>&1 \
+if ! TMPDIR="$W/tmp" tools/build/b slot --pe -- "$FSC" --emit-pe "$W/BOOTX64.EFI" "${files[@]}" > "$W/efi-build.log" 2>&1 \
    || [ ! -s "$W/BOOTX64.EFI" ]; then
     echo "acpi os_test: EFI build failed (see $W/efi-build.log)"; tail -5 "$W/efi-build.log"; exit 1
 fi

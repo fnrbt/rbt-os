@@ -1,21 +1,35 @@
-J2d (DG2 display in the OS) -- UNSUBMITTED overlay, full-file copies at repo-relative paths.
+J2 unsubmitted overlay, 2026-12-16 11:50 (wind-down)
 
-Base: these files are the composed chain  baseline + J2 (set 2, 1215-015747) + J2b (1215-020643)
-+ J2c (1215-030701)  plus the DG2 edits.  Files that exist in the shared tree (intel_hpd, intel_modeset,
-intel_pll, intel_disp, intel_dp, intel_tc) keep every chain-added line verbatim, so the wave tool's
-chain_rebase does not trigger its (buggy, duplicating) 3-way merge.  The only dropped chain lines are in
-intel_platforms.fs (new in J2b, no merge): mdPlatforms gains mdDg2Info, mdPlatformOf maps 0x56xx -> DG2.
+WHAT: "folded J2f.5": J2 int32 port sets 4 + 6 + 7 + 10 in one overlay, retyped for the RC.22 flag day
+(KPtr offsets are int<bytes>). It is meant to REPLACE the pending J2f.5/1216-075916-2269975 (set 4 alone,
+pre-RC.22, which no longer compiles on top of RC.22).
+  os/gpu_intel.fs os/intel_hpd.fs os/intel_disp.fs os/intel_platforms.fs os/intel_tc.fs os/intel_edid.fs
+  os/intel_pll.fs os/intel_dp.fs os/intel_modeset.fs os/intel_snps.fs os/intel_vbt.fs
+  fakegpu/harness/accept_modeset.sh   (pipefail/SIGPIPE fix + "EFI: <path> sha256=.. built=.." line; "EFI BUILD FAILED")
+Description to submit with: ../J2f5_desc.txt (lists every change, set by set). Claims: ../J2f5_claims.txt (4 rows;
+s-dp1080 has TIMEOUT=150 because the 60 s default times out under host load).
 
-New file: os/intel_snps.fs.  files.txt.patch adds it after os/intel_disp.fs.
+NOT part of it: fakegpu/harness/reference/j2/hp-tgl.ctl = TGL TC6 hotplug ctl for the parked TGL-goldens set ("set 5").
 
-Submit (after G6's DG2 display set lands, and after J2c):
-  w submit J2d <this overlay> --after J2c[,G6] --patch files.txt.patch \
-    --desc "... REMOVES J2b:mdPlatforms/mdPlatformOf extended with DG2 ..." --test ... (see ../J2d_claims.txt)
-  Add DG2 rows once G6 lands: --platform dg2 --ext-sink hdmi:1920x1080 (HDMI on DDI B, GMBUS pin 2).
+STATE:
+- BUILDS: yes. EFI d527cce6623c426b467e (b path efi) in a private tree = chain.py J2X J2f.4,RC.22,RB7.9 (baseline 929207ef4a891bca)
+  + these files + J's Ji.2 files (trackJ/ovi2s: gpu_drv, gpu_disp, gfx, gpu_virtio, gpu_amd) retyped LOCALLY with retype_offsets.py.
+  J's files are NOT part of this overlay: J resubmits them as `Ji --replace --after RC.22` (Ji.2 folded into Ji).
+- ADDR64 FCS type check (tools/addr64_typecheck.sh: rbt_prelude + --define:ADDR64): gpu_intel.fs 14 own errors, all known
+  (CPUID stub page, ISR extra copy, intelSplit1G/intelMapWc2M page tables -> v1 stubs.fs stubInstall / page.fs mapWc);
+  every other J2 file 0 own errors (the rest are core-file cascades).
+- TESTED: NOT VM-tested in this form. Its parts were selftested before RC.22: set 4 4/4 (= J2f.5), set 7 built only,
+  set 6 0/4 only on w's old 1 h wall-clock limit (OS phase passed, goldens MATCH), set 10 never.
+- RC.22 retype: 48 call sites bridged as (expr * 1<bytes>) by retype_offsets.py (list: ../tools/retype_review_lines.txt),
+  + 3 hand fixes for kDiff returning int64<bytes> (tools/e_r22fix.py, e_r22fixv.py). The casts are allowed for the flag day
+  ONLY (main); follow-up = units at source (see J2.md).
 
-State:
-- Compiles: an earlier variant (same logic, before the keep-chain-lines restructure) built in the private
-  tree (b path efi, 40 inputs).  The restructured copy here has NOT been compiled yet.
-- ADL regression of the earlier variant (private tree, so NOT a valid verdict -- R's audit): s-dp1080,
-  p-b-hdmi4k, p-tc4-4k, laptop seed adopt all PASS hwlint 0.  Must be redone via w selftest.
-- DG2 itself: untested (needs G6's model).
+HOW TO SUBMIT (after J's new Ji is queued):
+  w selftest J2f.5 <this overlay> --after RC,J2f.4,RC.22,RB7.9,Ji --desc "$(cat J2f5_desc.txt)" --test <each line of J2f5_claims.txt>
+  w submit   J2f.5 <this overlay> --replace --after RC,J2f.4,RC.22,RB7.9,Ji  (identical args)
+  (tools/sFwait.sh does exactly this.) If w refuses the overlay for "no known base / drops lines", materialize it with
+  tools/chain.py (writes .wave/base) and copy these files over it.
+  Then tell J the id: J's gpuFb storage flip and gpuBootMap* drop chain --after it.
+
+NEXT on top: intelBar0 drop = tools/e_dropbar0.py on this gpu_intel.fs (+ intel_disp.fs:17 comment), --next --after J3j
+(J3j moves gt_* to intelMmio; J3j itself must be redone for RC.22 by J3). tools/s9wait2.sh shows the exact commands.

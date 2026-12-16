@@ -1,22 +1,43 @@
-Track L unsubmitted work: the full L + LU + LX + LM chain plus sets 2 and 3 of multi-proc ring 3, as full files (repo-relative paths).
-Base: os/*.fs were derived from baseline d4a6c70 plus the pending L/LU/LX/LM files; the pending sets have since been rebased onto bb5b678.
-Rebase this onto whatever lands. It is easiest to re-apply ../scripts/set2_patch.py, set3h_patch.py and set3r_patch.py (exact-string patchers, each run as `python3 X.py <overlay-root>`) on top of the landed LM usermode.fs, then regenerate the user_blobs tail with scripts/gen_r3_blobs.py.
+Track L unsubmitted / not-landed work (2026-12-16 wind-down). Each subdir is an overlay with
+repo-relative paths (os/..., scripts/...). WAVE_BASE.txt = the overlay's .wave/base (manifest id).
+Wave baseline at wind-down: 57ea37a775fdf1c4 (wave 1216-103245, which LANDED La = L/1216-052705-1238971).
 
-What is in it beyond the pending sets:
- - set 2: ring-3 fault kill + reclaim
-   - The exception common stub sees CS==0x23, records vector/err/rip/cr2 in the ICB, then enters the ICB's timer stub. NMI, #DF and #MC still panic.
-   - The host proc frees every page (user pages + page tables, XSAVE area, kstack + guard, tramp page, ICB) and returns, so spawn's wrapper calls processExit.
-   - PML4[0] in the user PML4 is copied with U/S cleared.
-   - Test: scripts/test_os_r3_fault.sh (fw_cfg opt/fsc/r3fault=<rounds>).
- - hardening (set3h)
-   - EFER.NXE, plus CR4.SMEP/SMAP when CPUID says so.
-   - ELF p_flags are honoured: W only if W, NX unless X, W+X refused. User stack and IPC page are NX.
-   - fault kinds 7 (write own code) and 8 (exec stack) were added.
-   - knob opt/fsc/nohardening.
- - set 3 (set3r): umSpawnElf elfBuf len h0 h1 spawns from an ELF in a page buffer (the buffer is adopted) with ring handles in the ICB (slots 1200..1263).
-   - Syscalls: 0x62 ring write (rdi = h | v<<8), 0x63 ring read (-1 if empty or bad handle).
-   - Echo test: scripts/test_os_r3_ring.sh (fw_cfg opt/fsc/r3ring).
-State:
- - The set 2, hardening and set 3 code has NEVER COMPILED successfully. The first set-2 build failed on definition order (umIcbList/umListCount); that is fixed in set2_patch.py, but the rebuild was cancelled.
- - Nothing here past LM has been booted.
- - The LM part (multi-proc ring 3) was tested and passed its claims in a selftest.
+LS/   sync/Wrap deadlock fix + spinlock self-deadlock detector (was set LS/1216-035554-4002183,
+      --after L). Builds; its claim scripts/test_os_sync_wrap.sh PASSED in selftest; negative control
+      panicked as expected. Wave REJECTED it "unattributable together" (claims N2:3 RB3:0 RB7.6:0 failed
+      in the batch, not LS's own claim). Resubmit standalone --after nothing (L landed) after a rebase.
+      Note: LU's base.fs was merged with LS (LS's spinlock version kept) - submit LS before LU.
+
+LU/   USB HID through T's input rings (input.fs) + console commands merged with P (acpiSvcReboot) +
+      4-deep interrupt-IN queue (usbHidDepth=4, xhciHidArmAt/ArmFrom/Done) + injector fix in
+      scripts/test_os_usb_input.sh (waits while the run is alive: run.done marker).
+      Builds. Selftest --after L,LS,P,T,LY FAILED (selftest-LU-1216-103401): keyboard now fine, mouse
+      delivered nothing. The 4-deep queue is NOT a root-cause fix; see L.md "Open bug #1: HID endpoint
+      stall". Old LU set 1216-054257 was REJECTED (kernel.fs conflict); this overlay supersedes it.
+      WAVE_BASE is old (bb5b678): `w rebase` onto current baseline first (P, T, L have landed).
+
+LY/   sync fairness (yield after 64 immediate sync returns). STILL PENDING in the wave as
+      LY/1216-063829-4051722 (--after L); copy here only for reference. Selftest PASS + negative control.
+
+LZ/   xhci.fs conLineIs on RB7.7's rt_str (strByteLen/strByteAt). --after LU,RB7.7. Never got a clean
+      selftest (first: injector timeout, now fixed in LU's script; second killed at wind-down).
+      Trivial 3-line change; redo on top of the final LU.
+
+Lb/   HELD draft: La + umQuantumCut=1, schedIdleHalt=1, cli-before-arm, duesleep hook, tight LAT claim.
+      Not tested in this form. Late-wake root cause not found (latdbg runs dropped). Low priority.
+
+xhci-port-draft/  int32/layer port DRAFT of os/xhci.fs (helper agent): xhciTab raw block + ~40 accessors,
+      W-compat wrappers. Never submitted, predates RC layer v1. Redo on RC's layer following REDO_NOTES.txt,
+      --after W's bulk-OUT set (W.4) and RC.8. port.py = the mechanical rewriter used.
+
+dbg-hidstall/  debug tooling for the HID stall (L.md open bug #1):
+      xdbg_patch.py <xhci.fs> <depth>  adds [XDBG] logging (each HID completion, unmatched transfer
+        events, sync waits taking foreign transfer events, 3 s watchdog: EP ctx state/deq, TR idx/cycle,
+        IMAN, ERDP) and turns on the [HID] client trace; depth 1 = old single-TD behaviour.
+      os/xhci.candidate.fs = xhci.fs of the LU selftest candidate tree (L+LS+P+T+LY+LU) it was applied to.
+      build.sh / run.sh = scratch build (b slot --pe, fsc 80a64087912284ac9b3b) and run (PRE_EFI, QEMU
+        traces hid_kbd_queue_full, usb_xhci_xfer_*, usb_xhci_ep_kick, usb_xhci_queue_event; ICOUNT=off for
+        the A/B). Paths inside point at trackL scratch; adjust. Images were built but NEVER RAN (VM queue).
+
+LM-chain-1215/  yesterday's handoff overlay (L+LU+LX+LM + multi-proc ring-3 sets 2/3); see its own NOTES.txt.
+      Partly superseded: La landed; LX withdrawn (freeze f); LM/sets 2-3 wait for RB8's usermode port.

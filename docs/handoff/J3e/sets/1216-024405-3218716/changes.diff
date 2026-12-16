@@ -1,0 +1,12 @@
+--- a/os/gt_comp.fs
++++ b/os/gt_comp.fs
+@@ -305,7 +305,8 @@
+     let mutable ok = 1
+     let mutable i = 0
+     while i < n do
+-        if gtsSurfOk cid (a + gtOpKSurf + 28 * i) (if i = 0 then 1 else 0) = 0 then ok <- 0
++        // ABI v0.2: any format (1-4) on any kernel surface (R8 destinations too)
++        if gtsSurfOk cid (a + gtOpKSurf + 28 * i) 0 = 0 then ok <- 0
+         i <- i + 1
+     ok
+ 

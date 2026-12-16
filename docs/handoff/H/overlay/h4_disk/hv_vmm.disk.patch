@@ -1,0 +1,71 @@
+--- trackH/ov/os/hv_vmm.fs	2026-12-16 04:02:04.293434062 -0800
++++ trackH/ov_disk/os/hv_vmm.fs	2026-12-16 04:02:04.307054117 -0800
+@@ -1179,6 +1179,35 @@
+ 
+ // virtio backends: each its own proc, reached only through rings
+ let HV_BLK_SECTORS = 16384     // 8 MiB RAM disk
++let VM_DISKPI = 0x2BB0          // guest disk: bdev partition index + 1 (0 = RAM disk)
++
++// fw_cfg opt/fsc/hv/disk = GPT name of a FSCVM-* partition: the guest's disk
++let vmDiskLookup (vm: int) =
++    let f = hvFwcfgFile "opt/fsc/hv/disk"
++    if f <> 0 then
++        let n = f >>> 16
++        let tmp = pageAlloc ()
++        if tmp <> 0 && n > 0 && n < 64 then
++            fwcfgSel (f &&& 0xFFFF)
++            let mutable k = 0
++            let mutable len = 0
++            while k < n do
++                let c = fwcfgByte ()
++                // stop at NUL / newline (a file with a trailing newline)
++                if len = k && c > 32 then
++                    ptrWrite8 (tmp + k) c
++                    len <- len + 1
++                k <- k + 1
++            let pi = hvDiskFind tmp len 10000
++            if pi < 0 then
++                putS "[HV] guest disk: no FSCVM partition named "
++                let mutable i = 0
++                while i < len do
++                    putc (ptrRead8 (tmp + i))
++                    i <- i + 1
++                putS "; using the RAM disk\n"
++            else ptrWrite64 (vm + VM_DISKPI) (pi + 1)
++        if tmp <> 0 then pageFree tmp
+ let vmAddDevices (vm: int) =
+     let id = ptrRead64 (vm + VM_ID)
+     let conRing = ringCreate HV_RING_CAP
+@@ -1188,11 +1217,17 @@
+     vmAddUp vm conUp
+     let blkRing = ringCreate HV_RING_CAP
+     let blkUp = ringCreate HV_RING_CAP
+-    let blkPid = spawnWith 262144 0 0 (fun () -> hvBlkProc blkRing blkUp 1 HV_BLK_SECTORS)
+-    // VIRTIO_BLK_F_FLUSH (9); config: capacity in 512-byte sectors
+-    vioAdd vm 1 2 6 1 (1 <<< 9) blkRing blkUp
++    let dpi = ptrRead64 (vm + VM_DISKPI) - 1
++    let blkPid =
++        if dpi >= 0 then spawnWith 262144 0 0 (fun () -> hvBlkDevProc blkRing blkUp 1 dpi)
++        else spawnWith 262144 0 0 (fun () -> hvBlkProc blkRing blkUp 1 HV_BLK_SECTORS)
++    // VIRTIO_BLK_F_FLUSH (9), VIRTIO_BLK_F_BLK_SIZE (6) on a disk;
++    // config: capacity in 512-byte sectors (+0), blk_size (+20)
++    let bs = if dpi >= 0 then hvDiskBs dpi else 512
++    vioAdd vm 1 2 6 1 ((1 <<< 9) ||| (if dpi >= 0 then 1 <<< 6 else 0)) blkRing blkUp
+     vmAddUp vm blkUp
+-    ptrWrite64 (vioSlot vm 1 + VIO_CFG) HV_BLK_SECTORS
++    ptrWrite64 (vioSlot vm 1 + VIO_CFG) (if dpi >= 0 then hvDiskSectors dpi else HV_BLK_SECTORS)
++    ptrWrite32 (vioSlot vm 1 + VIO_CFG + 20) bs
+     let netRing = ringCreate HV_RING_CAP
+     let netUp = ringCreate HV_RING_CAP
+     let netPid = spawnWith 262144 0 0 (fun () -> hvNetProc netRing netUp 2)
+@@ -1793,7 +1828,9 @@
+                 putd pid
+                 nl ()
+                 i <- i + 1
+-            if mode = 2 then vmAddDevices vm
++            if mode = 2 then
++                vmDiskLookup vm
++                vmAddDevices vm
+             let nb = vmNumBackends vm
+             let all = (1 <<< ncpu) - 1
+             let ready = vmWaitFor vm VM_PARKED all 5000

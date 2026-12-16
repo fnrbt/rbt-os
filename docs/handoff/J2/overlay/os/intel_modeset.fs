@@ -13,7 +13,7 @@ let mpSlot : int[] = [| -1; -1; -1; -1 |]
 let mpW : int[] = Array.zeroCreate 4
 let mpH : int[] = Array.zeroCreate 4
 let mpClk : int[] = Array.zeroCreate 4
-let mutable mdZeroPage = 0
+let mutable mdZeroPage : KPtr = kptrNull
 let mdFbGgtt (p: int) = 0x1000000 + p * 0x4000000
 
 let mdActiveMask () =
@@ -104,6 +104,7 @@ let mdPickMode (s: int) =
 // TGL dbuf slice map (tgl_allowed_dbufs): per active-pipe mask, slices of
 // pipe p in nibble p.  ADL-P (adlp_allowed_dbufs, MBUS not joined): A and D
 // on S1|S2, B and C on S3|S4.
+[<Immutable>]   // RC.md 9.3: filled by its initialiser, never written
 let mdTglSlices : int[] =
     [| 0; 0x3; 0x30; 0x12; 0x300; 0x201; 0x210; 0x211
        0x3000; 0x2001; 0x2010; 0x2011; 0x2100; 0x2201; 0x2210; 0x2211 |]
@@ -219,9 +220,12 @@ let mpGgttPages : int[] = Array.zeroCreate 4
 let mpGgttOwn : int[] = Array.zeroCreate 4
 
 let mdMapBlack (p: int) =
-    if mdZeroPage = 0 then
-        mdZeroPage <- pageAlloc ()
-        memzero mdZeroPage 4096
+    if int64 mdZeroPage = 0L then
+        mdZeroPage <- pageAllocK ()
+        let mutable i = 0
+        while i < 4096 do
+            kWr64 mdZeroPage (i * 1<bytes>) 0L
+            i <- i + 8
     let pages = (mpW.[p] * 4 * mpH.[p] + 4095) / 4096
     // Before gpu_intel.fs owns the GGTT: fixed per-pipe ranges.  After its
     // takeover (hotplug): carve from its allocator, so its buffers stay
@@ -236,9 +240,11 @@ let mdMapBlack (p: int) =
         mpGgtt.[p] <- mdFbGgtt p
         mpGgttOwn.[p] <- 0
     let g = mpGgtt.[p]
+    // dGfx scans out of LMEM only: one zeroed LMEM page (LM bit) instead.
+    let pte = if intelIsDgfx = 1 then intelLmemBlack () ||| int64 ggttPteLm ||| 1L else int64 (paddrOfKva mdZeroPage) ||| 1L
     let mutable i = 0
     while i < pages do
-        ptrWrite64 (intelBar0 + ggttPteAddr (g + i * 4096)) (mdZeroPage ||| 1)
+        intelPteWr (g + i * 4096) pte
         i <- i + 1
     intelGgttFlush ()
 

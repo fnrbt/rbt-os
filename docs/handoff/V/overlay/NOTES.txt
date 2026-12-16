@@ -1,30 +1,35 @@
-Track V unsubmitted work (repo-relative paths). Full files, not diffs.
+Track V unsubmitted work (2026-12-16 wind-down). One subdirectory per set; inside it, repo-relative
+file copies (full files) plus the patch/desc that `w selftest/submit TRACK - --patch P` would use.
+Pending sets (V3, V4, V5, V6a, V7, V7b, V9, V10) are NOT here: R exports them to docs/handoff/V/sets/.
 
-Layering: shared baseline + pending M2 + V3 + V4 (all queued, see ../../V.md),
-then these files on top. Apply as a wave overlay chained --after V4 (and Kdoc
-for docs/globals-design.md).
+V6-rejected/  changes.diff + meta.json of V6/1216-043551-530184 (PCI device table for all buses,
+              new os/pci_enum.fs, drivers use pciFind*). It had a selftest PASS (selftest-V6-1216-030015)
+              but was REJECTED in wave 1216-111229 as part of a mass "unattributable together" bisect
+              (claim:N2:3 claim:RB3:0 claim:RB7.6:0 host-paths) -- not attributed to V6 itself.
+              It is no longer pending, yet V6a, V10, V11, V13 and V8 chain --after V6.
+              FIRST THING: resubmit it (rebase, selftest, submit) under the same track name V6,
+              claims from meta.json (bash scripts/test_os_pci_bridge.sh ...). REMOVES gpu_drv note is in its desc.
 
-overlay/ = V5 + fwsvc combined:
-  V5 (PART_VM / FSCVM-* writable VM disks, partFindName, partScanDone flag,
-      storage VM-disk check, FSCVM-selftest partition in test images):
-      os/bdev.fs, os/storage.fs, scripts/storage/mkimg.sh, scripts/storage/verify.py
-      STATE: `w selftest V5 <ovl> --after V4` PASSED on baseline d4a6c70f
-      (selftest-V5-1215-031000). A local run meant to confirm the new
-      verify.py FSCVM checks actually fired was killed by the wind-down, so
-      those 2 checks are unconfirmed (the claim passed, so they did not fail).
-  fwsvc (firmware service, NEW, NOT BUILT, NOT RUN):
-      os/fwsvc.fs (new), os/files.txt (+os/fwsvc.fs after os/storage.fs),
-      os/kernel.fs (+`let _ = fwsvcInit ()` after `let _ = storageInit ()`),
-      docs/globals-design.md (Kdoc's file + row 0x0F00-0x0FFF V),
-      scripts/storage/mkimg.sh (ESP gets firmware/fsc-test/Known-Firmware_Long.Name.bin),
-      scripts/storage/verify.py (checks [FW] known file size/crc + self-test PASS),
-      scripts/storage/run_qemu.sh (STOP waits for "[STOR] DONE|[FW] self-test").
-  os/nvme.fs, os/ahci.fs here = V4 content (identical to the pending V4 set);
-  included only so the overlay builds standalone on baseline+M2+V3.
+V11/          int32 port of os/scsi.fs (typed KPtr req/resp bufs, one vscsiSubmitK for all 4 old paths,
+              int64 LBA scsiRw10, int wrappers kept for blk.fs). Patch base: master + V6 + RC.4 + RB7.2 + V10.
+              BUILDS (fsc --emit-pe, built 07:08 as tmp/v11.efi). NOT TESTED: its selftest
+              (--after V10, claim `bash scripts/storage/test_vscsi.sh pc q35`) was queued and killed at wind-down.
+              Also contains an improved scripts/storage/test_vscsi.sh (on failure it prints fsck.fat output
+              and the [SCSI]/[FAT32] serial lines) -- the pending V10 has the earlier version; fold this in.
+              Must be redone against layer v1 (see V.md) before or instead of submitting.
 
-v5-overlay/ = V5 alone (the 4 files above), selftest-PASSED.
+V13/          rt_str sites in bdev.fs (gptNameIs/gptNamePrefix/partFindName/fatLabelIsTest -> strByteLen/strByteAt),
+              storage.fs (nameSet, vfsCopyIn -> strCopyBytes) and fat32.fs (worldData -> strCopyBytes).
+              No objAddr left in those files. Chain: --after RB7.7,U4,E,V6,V10.
+              Claims: `bash scripts/storage/test_storage.sh q35-nvme q35-rawfat q35-jfs` and
+                      `bash scripts/storage/test_vscsi.sh pc q35` (the fat32 change is only exercised by vscsi).
+              BUILT inside its selftest (selftest-V13-1216-104658: EFI built OK); claims never ran (VM queue);
+              killed at wind-down. NOT TESTED.
 
-os/files.txt and os/kernel.fs in overlay/ are based on V3's versions
-(V3 restores the bdev/nvme/ahci/storage entries and the storageInit hook that
-J3b's stale overlay deleted). Re-derive them with `w rebase` if the baseline
-moved; do NOT copy them over a newer shared file.
+V8/           bdevSyncFor -> RC.3 syncUntil (fixes the bdev copy of the scheduler sleep path; L's self-deadlock).
+              Chain --after RC.3,U4,V6. Claim test_storage.sh q35-nvme pc-ahci q35-nvme-smp4.
+              Selftest selftest-V8-1216-071406: q35-nvme PASS, pc-ahci PASS, q35-nvme-smp4 FAIL ("no [STOR] DONE").
+              Serial log was lost (w's kept tree was empty). Open bug, see V.md.
+
+V12-draft/    PARTIAL int32 port of bdev.fs with local helpers (reqK/reqGet/u32Mask/bdevTsc...). ON HOLD by
+              coordinator ruling: "no local helpers" -- redo against layer v1 (units/time/hw/dev/rt). Reference only.

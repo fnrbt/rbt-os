@@ -1,0 +1,3435 @@
+--- a/harness/h264/check_stream.py
++++ b/harness/h264/check_stream.py
+@@ -0,0 +1,58 @@
++# Parse enc_host output (S/B/L/R/M lines), write the Annex-B stream, decode it
++# with ffmpeg and check: clean decode, frame count, recon bit-exact, PSNR.
++import sys, subprocess, math, os
++out, wd, W, H = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
++PSNR_MIN = float(os.environ.get('PSNR_MIN', '30'))
++src, bs, lens, rh, stats = {}, {}, {}, {}, {}
++def unpack(nums):
++    b = bytearray()
++    for v in nums:
++        v = int(v)
++        for j in range(7): b.append((v >> (8*j)) & 255)
++    return b
++done = False
++for line in open(out, errors='replace'):
++    p = line.split()
++    if not p: continue
++    t = p[0]
++    if t == 'S': src.setdefault(int(p[1]), bytearray()).extend(unpack(p[2:]))
++    elif t == 'B': bs.setdefault(int(p[1]), bytearray()).extend(unpack(p[2:]))
++    elif t == 'L': lens[int(p[1])] = int(p[2])
++    elif t == 'R': rh[int(p[1])] = int(p[2])
++    elif t == 'M': stats[int(p[1])] = p[2:]
++    elif t == 'DONE': done = True; print(line.strip())
++if not done: print('FAIL: encoder did not finish'); sys.exit(1)
++n = len(lens); fs = W*H*3//2
++stream = bytearray()
++for i in range(n):
++    if lens[i] < 0: print(f'FAIL: frame {i} overflow'); sys.exit(1)
++    stream += bs.get(i, bytearray())[:lens[i]]
++open(f'{wd}/out.h264','wb').write(stream)
++srcraw = bytearray()
++for i in range(n): srcraw += src[i][:fs]
++r = subprocess.run(['ffmpeg','-v','error','-xerror','-err_detect','explode','-i',f'{wd}/out.h264','-f','rawvideo','-pix_fmt','nv12','-y',f'{wd}/dec.nv12'], capture_output=True, text=True)
++if r.returncode != 0 or r.stderr.strip():
++    print('FAIL: ffmpeg decode:', r.stderr.strip()[:2000]); sys.exit(1)
++dec = open(f'{wd}/dec.nv12','rb').read()
++nd = len(dec)//fs
++ok = True
++if nd != n: print(f'FAIL: decoded {nd} frames, encoded {n}'); ok = False
++def h(b):
++    x = 0
++    for v in b: x = (x*31 + v) & 0xffffffff
++    return x
++worst = 99.0
++for i in range(min(n, nd)):
++    d = dec[i*fs:(i+1)*fs]
++    if h(d) != rh[i]:
++        print(f'FAIL: frame {i}: decoder output != encoder recon (drift)'); ok = False
++    s = src[i][:fs]
++    se = sum((a-b)*(a-b) for a, b in zip(d[:W*H], s[:W*H])) / (W*H)
++    ps = 99.0 if se == 0 else 10*math.log10(255*255/se)
++    sc = sum((a-b)*(a-b) for a, b in zip(d[W*H:fs], s[W*H:fs])) / (W*H//2)
++    pc = 99.0 if sc == 0 else 10*math.log10(255*255/sc)
++    worst = min(worst, ps, pc)
++    print(f'frame {i}: {lens[i]} bytes  psnrY {ps:.2f}  psnrUV {pc:.2f}  mbs i/p/skip {" ".join(stats.get(i, []))}')
++if worst < PSNR_MIN: print(f'FAIL: worst PSNR {worst:.2f} < {PSNR_MIN}'); ok = False
++print(('PASS' if ok else 'FAIL') + f': {n} frames, {len(stream)} bytes, worst PSNR (Y/UV) {worst:.2f} dB')
++sys.exit(0 if ok else 1)
+--- a/harness/h264/enc_host.sh
++++ b/harness/h264/enc_host.sh
+@@ -0,0 +1,15 @@
++#!/usr/bin/env bash
++# Software H.264 encoder (os/h264enc.fs) on the host through fsc, checked by
++# ffmpeg: the stream decodes without errors, the frame count matches, the
++# decoder's output equals the encoder's recon bit-exactly (no drift), and the
++# PSNR against the source is above a threshold.
++# usage: harness/h264/enc_host.sh [WORKDIR]
++set -euo pipefail
++R=$(cd "$(dirname "$0")/../.." && pwd)
++cd "$R"
++W=${1:-${WORKDIR:-$R/.cache/h264-host}}
++mkdir -p "$W"
++{ tail -n +3 os/h264enc.fs; cat harness/h264/enc_host_main.fsx; } > "$W/enc_host.fsx"
++FSC=${FSC:-$(tools/build/b path fsc | tail -1)}
++tools/build/b slot -- "$FSC" "$W/enc_host.fsx" > "$W/out.txt" 2> "$W/fsc.err" || { tail -20 "$W/fsc.err"; echo "FAIL: fsc"; exit 1; }
++python3 -I harness/h264/check_stream.py "$W/out.txt" "$W" 176 144
+--- a/harness/h264/enc_host_main.fsx
++++ b/harness/h264/enc_host_main.fsx
+@@ -0,0 +1,128 @@
++// Host driver for os/h264enc.fs (appended to the encoder source by
++// harness/h264/enc_host.sh).  Renders a scripted screen-like BGRA scene,
++// converts it to NV12 (CPU reference CSC), encodes, and prints:
++//   S <frame> <w0> <w1> ...   source NV12 (visible), 7 bytes per number
++//   B <frame> <w0> ...        bitstream bytes, 7 bytes per number; then "L <frame> <len>"
++//   R <frame> <hash>          hash of the encoder's recon (visible area)
++//   M <frame> <intra> <inter> <skip>
++let W = 176
++let H = 144
++let NF = 24
++let GOP = 12
++let QP = 26
++let cw = h264CodedW W
++let ch = h264CodedH H
++let offCtx = 0
++let offMbi = offCtx + ENC_CTXBYTES
++let offRec0 = offMbi + h264MbInfoBytes W H
++let offRec1 = offRec0 + h264FrameBytes W H
++let offBgra = offRec1 + h264FrameBytes W H
++let offNv = offBgra + W * H * 4
++let offOut = offNv + W * H * 3 / 2
++let total = offOut + h264OutBytes W H
++let mem : int[] = Array.zeroCreate (total / 8 + 64)
++let baseOf () = ((objAddr mem + 16) + 63) &&& ~~~63
++
++// scene: gradient desktop, a "window" that moves, a text-like block that scrolls
++let px (b: int) (x: int) (y: int) (v: int) = ptrWrite32 (b + offBgra + (y * W + x) * 4) v
++let render (b: int) (f: int) =
++    let mutable y = 0
++    while y < H do
++        let mutable x = 0
++        while x < W do
++            let r = 30 + (x * 60) / W
++            let g = 40 + (y * 80) / H
++            let bl = 120
++            px b x y ((255 <<< 24) ||| (r <<< 16) ||| (g <<< 8) ||| bl)
++            x <- x + 1
++        y <- y + 1
++    // window: moves 3 px right / 1 px down per frame
++    let wx = 10 + f * 3
++    let wy = 20 + f
++    y <- 0
++    while y < 60 do
++        let mutable x = 0
++        while x < 80 do
++            let xx = wx + x
++            let yy = wy + y
++            if xx < W && yy < H then
++                let c = if y < 10 then 0xFF3050C0 elif (x / 4 + y / 6) % 5 = 0 then 0xFF202020 else 0xFFF0F0F0
++                px b xx yy c
++            x <- x + 1
++        y <- y + 1
++    // "text": scrolling pseudo-random glyph block (2 px per frame)
++    y <- 0
++    while y < 32 do
++        let mutable x = 0
++        while x < 64 do
++            let sy = y + f * 2
++            let bit = ((x * 7 + sy * 13 + (x / 6) * (sy / 9) * 3) % 11)
++            let c = if bit < 3 then 0xFF000000 else 0xFFFFFFFF
++            px b (100 + x) (100 + y) c
++            x <- x + 1
++        y <- y + 1
++
++let dump (tag: string) (f: int) (a: int) (n: int) =
++    let mutable i = 0
++    while i < n do
++        let mutable line = 0
++        let mutable k = 0
++        let mutable acc = 0
++        printf "%s %d" tag f
++        while k < 16 && i < n do
++            acc <- 0
++            let mutable j = 0
++            while j < 7 do
++                let v = if i + j < n then ptrRead8 (a + i + j) else 0
++                acc <- acc ||| (v <<< (8 * j))
++                j <- j + 1
++            printf " %d" acc
++            i <- i + 7
++            k <- k + 1
++        printfn ""
++
++let reconHash (b: int) =
++    let e = b + offCtx
++    let ry = eGet e ENC_REFY
++    let ruv = eGet e ENC_REFUV
++    let mutable h = 0
++    let mutable y = 0
++    while y < H do
++        let mutable x = 0
++        while x < W do
++            h <- ((h * 31) + ptrRead8 (ry + y * cw + x)) &&& ((1 <<< 32) - 1)
++            x <- x + 1
++        y <- y + 1
++    y <- 0
++    while y < H / 2 do
++        let mutable x = 0
++        while x < W do
++            h <- ((h * 31) + ptrRead8 (ruv + y * cw + x)) &&& ((1 <<< 32) - 1)
++            x <- x + 1
++        y <- y + 1
++    h
++
++let b0 = baseOf ()
++h264Init (b0 + offCtx) W H QP GOP 10 1
++let mutable fr = 0
++let mutable bytes = 0
++while fr < NF do
++    let b = baseOf ()
++    let e = b + offCtx
++    h264Bind e (b + offMbi) (b + offRec0 + (if fr % 2 = 0 then 0 else h264FrameBytes W H)) (b + offRec0 + (if fr % 2 = 0 then h264FrameBytes W H else 0))
++    render b fr
++    bgraToNv12 (b + offBgra) (W * 4) (b + offNv) (b + offNv + W * H) W W H
++    let n = h264EncodeFrame e (b + offNv) (b + offNv + W * H) W (b + offOut) (h264OutBytes W H)
++    let rh = reconHash b
++    let ni = h264LastIntraMbs e
++    let np = h264LastInterMbs e
++    let ns = h264LastSkipMbs e
++    let b2 = baseOf ()
++    dump "S" fr (b2 + offNv) (W * H * 3 / 2)
++    dump "B" fr (b2 + offOut) n
++    printfn "L %d %d" fr n
++    printfn "R %d %d" fr rh
++    printfn "M %d %d %d %d" fr ni np ns
++    bytes <- bytes + n
++    fr <- fr + 1
++printfn "DONE frames=%d bytes=%d" NF bytes
+--- a/harness/h264/jfs_extract.py
++++ b/harness/h264/jfs_extract.py
+@@ -0,0 +1,56 @@
++# Extract a file from our JFS (os/jfs.fs) inside a GPT disk image.
++# usage: jfs_extract.py IMG PARTNAME FILENAME OUT
++# JFS: 512-byte blocks; inode table at sector 1036 (128-byte inodes; type u16
++# @0, size u32 @8, direct[12] u32 @32, indirect @80, double indirect @84);
++# data block n = sector 2060 + n; dir entries 64 bytes (ino u32, type u16,
++# nameLen u16, name @8); root = inode 1.  Metadata is checkpointed on commit.
++import sys, struct
++img, part, name, out = sys.argv[1], sys.argv[2], sys.argv[3].encode(), sys.argv[4]
++f = open(img, 'rb')
++def rd(off, n): f.seek(off); return f.read(n)
++hdr = rd(512, 92)
++assert hdr[:8] == b'EFI PART', 'no GPT'
++elba, nent, esz = struct.unpack_from('<QII', hdr, 72)
++base = None
++for i in range(nent):
++    e = rd(elba * 512 + i * esz, esz)
++    nm = e[56:128].decode('utf-16-le').rstrip('\x00')
++    if nm == part: base = struct.unpack_from('<Q', e, 32)[0] * 512
++assert base is not None, f'partition {part} not found'
++sec = lambda s: rd(base + s * 512, 512)
++assert struct.unpack_from('<I', sec(0), 0)[0] == 0x4A465331, 'no JFS superblock'
++def inode(i):
++    return sec(1036 + i // 4)[(i % 4) * 128:(i % 4) * 128 + 128]
++def blocks(ino):
++    d = list(struct.unpack_from('<12I', ino, 32))
++    ind, dbl = struct.unpack_from('<II', ino, 80)
++    for b in d: yield b
++    if ind:
++        for b in struct.unpack_from('<128I', sec(2060 + ind)): yield b
++    if dbl:
++        for l1 in struct.unpack_from('<128I', sec(2060 + dbl)):
++            if l1:
++                for b in struct.unpack_from('<128I', sec(2060 + l1)): yield b
++            else:
++                for _ in range(128): yield 0
++def read(i):
++    ino = inode(i); size = struct.unpack_from('<I', ino, 8)[0]
++    data = bytearray()
++    for b in blocks(ino):
++        if len(data) >= size: break
++        data += sec(2060 + b) if b else bytes(512)
++    return bytes(data[:size])
++# directory: every allocated block (the root's first block is block 0)
++ri = inode(1)
++rd_ = list(struct.unpack_from('<12I', ri, 32))
++root = bytearray(sec(2060 + rd_[0]))
++for b in rd_[1:]:
++    if b: root += sec(2060 + b)
++found = None
++for o in range(0, len(root), 64):
++    ino, typ, nl = struct.unpack_from('<IHH', root, o)
++    if ino and root[o + 8:o + 8 + nl] == name: found = ino
++assert found, f'{name!r} not in root'
++data = read(found)
++open(out, 'wb').write(data)
++print(f'extracted {name.decode()} ino={found} {len(data)} bytes')
+--- a/harness/h264/scene.py
++++ b/harness/h264/scene.py
+@@ -0,0 +1,45 @@
++# Golden reference for the capture stub's scripted scene (os/cap_stub.fs,
++# capSceneRender) and the CPU colour conversion (os/h264enc.fs, bgraToNv12):
++# same integer arithmetic, so the NV12 frames here are exactly what the OS
++# fed the encoder.
++def bg(x, y, w, h):
++    return (255 << 24) | ((30 + (x * 60) // w) << 16) | ((40 + (y * 80) // h) << 8) | 120
++def win(x, y):
++    if y < 10: return 0xFF3050C0
++    if (x // 4 + y // 6) % 5 == 0: return 0xFF202020
++    return 0xFFF0F0F0
++def text(x, sy):
++    return 0xFF000000 if (x * 7 + sy * 13 + (x // 6) * (sy // 9) * 3) % 11 < 3 else 0xFFFFFFFF
++def render(w, h, f):
++    px = [[bg(x, y, w, h) for x in range(w)] for y in range(h)]
++    ww, wh = w // 2, h // 2
++    wx, wy = (10 + f * 3) % w, (20 + f) % h
++    for y in range(wh):
++        yy = wy + y
++        if yy < h:
++            row = px[yy]
++            for x in range(ww):
++                xx = wx + x
++                if xx < w: row[xx] = win(x, y)
++    tx, ty = w - w // 3, h - h // 3
++    for y in range(h // 4):
++        row = px[ty + y]
++        for x in range(w // 4):
++            row[tx + x] = text(x, y + f * 2)
++    return px
++def asr(v, s): return v >> s   # python >> on negatives is arithmetic, as in fsc
++def nv12(px, w, h):
++    Y = bytearray(w * h); UV = bytearray(w * h // 2)
++    for y in range(0, h, 2):
++        for x in range(0, w, 2):
++            rs = gs = bs = 0
++            for dy in (0, 1):
++                for dx in (0, 1):
++                    p = px[y + dy][x + dx]
++                    b, g, r = p & 255, (p >> 8) & 255, (p >> 16) & 255
++                    Y[(y + dy) * w + x + dx] = asr(47 * r + 157 * g + 16 * b + 128, 8) + 16
++                    rs += r; gs += g; bs += b
++            r, g, b = (rs + 2) >> 2, (gs + 2) >> 2, (bs + 2) >> 2
++            UV[(y // 2) * w + x] = asr(-26 * r - 87 * g + 112 * b + 128, 8) + 128
++            UV[(y // 2) * w + x + 1] = asr(112 * r - 102 * g - 10 * b + 128, 8) + 128
++    return bytes(Y + UV)
+--- a/harness/h264/verify_rec.py
++++ b/harness/h264/verify_rec.py
+@@ -0,0 +1,58 @@
++# Verify a recording made by the OS (track E): usage
++#   verify_rec.py FILE.h264 SERIAL.txt W H FPS MIN_FRAMES [PSNR_MIN]
++# - ffmpeg decodes it cleanly (-xerror, explode on any error, no messages);
++# - stream properties: H.264 Constrained Baseline, W x H, BT.709 tv range;
++# - decoded frame count == frames the recorder reported (serial "[REC] F")
++#   == "[REC] DONE frames=", and >= MIN_FRAMES;
++# - each frame's PSNR-Y (and PSNR-UV) against the golden scene frame for its
++#   PTS (harness/h264/scene.py = the stub's scene + the reference CSC) is at
++#   least PSNR_MIN.
++import sys, os, re, subprocess, math, json
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import scene
++fn, serial, W, H, FPS, MINF = sys.argv[1], sys.argv[2], *map(int, sys.argv[3:7])
++PSNR_MIN = float(sys.argv[7]) if len(sys.argv) > 7 else 32.0
++fails = []
++ser = open(serial, errors='replace').read()
++frames = [(int(m[1]), int(m[2]), int(m[3]), int(m[4])) for m in re.finditer(r'\[REC\] F (\d+) pts=(\d+) len=(\d+) type=(\d+)', ser)]
++dm = re.search(r'\[REC\] DONE rc=(-?\d+) frames=(\d+) idr=(\d+) bytes=(\d+) dropped=(\d+) backend=(\w+)', ser)
++if not dm: print('FAIL: no [REC] DONE line'); sys.exit(1)
++rc, nrec, nidr, nbytes, ndrop, backend = int(dm[1]), int(dm[2]), int(dm[3]), int(dm[4]), int(dm[5]), dm[6]
++print(f'recorder: rc={rc} frames={nrec} idr={nidr} bytes={nbytes} dropped={ndrop} backend={backend}')
++if rc != 0: fails.append(f'recorder rc={rc}')
++size = os.path.getsize(fn)
++if size != nbytes: fails.append(f'file has {size} bytes, recorder wrote {nbytes}')
++pr = subprocess.run(['ffprobe', '-v', 'error', '-show_streams', '-select_streams', 'v:0', '-of', 'json', fn], capture_output=True, text=True)
++st = json.loads(pr.stdout or '{}').get('streams', [{}])[0]
++print('stream:', {k: st.get(k) for k in ('codec_name', 'profile', 'width', 'height', 'pix_fmt', 'color_range', 'color_space', 'color_primaries', 'color_transfer')})
++want = {'codec_name': 'h264', 'profile': 'Constrained Baseline', 'width': W, 'height': H, 'pix_fmt': 'yuv420p',
++        'color_range': 'tv', 'color_space': 'bt709', 'color_primaries': 'bt709', 'color_transfer': 'bt709'}
++for k, v in want.items():
++    if st.get(k) != v: fails.append(f'stream {k}={st.get(k)!r}, want {v!r}')
++out = fn + '.nv12'
++r = subprocess.run(['ffmpeg', '-v', 'error', '-xerror', '-err_detect', 'explode', '-i', fn, '-f', 'rawvideo', '-pix_fmt', 'nv12', '-y', out], capture_output=True, text=True)
++if r.returncode != 0 or r.stderr.strip(): fails.append('ffmpeg decode: ' + r.stderr.strip()[:500])
++dec = open(out, 'rb').read() if os.path.exists(out) else b''
++fs = W * H * 3 // 2
++nd = len(dec) // fs
++print(f'decoded {nd} frames; recorder reported {len(frames)} F lines, DONE frames={nrec}')
++if not (nd == len(frames) == nrec): fails.append(f'frame count mismatch: decoded {nd}, F lines {len(frames)}, DONE {nrec}')
++if nd < MINF: fails.append(f'only {nd} frames, want >= {MINF}')
++usf = 1000000 // FPS
++worst = 99.0
++cache = {}
++def psnr(a, b):
++    se = sum((x - y) * (x - y) for x, y in zip(a, b)) / max(1, len(a))
++    return 99.0 if se == 0 else 10 * math.log10(255 * 255 / se)
++for i in range(min(nd, len(frames))):
++    idx, pts, ln, typ = frames[i]
++    seq = pts // usf
++    ref = scene.nv12(scene.render(W, H, seq), W, H)
++    d = dec[i * fs:(i + 1) * fs]
++    py, pc = psnr(d[:W * H], ref[:W * H]), psnr(d[W * H:], ref[W * H:])
++    worst = min(worst, py, pc)
++    print(f'frame {i}: seq {seq} {"IDR" if typ == 1 else "P  "} {ln:6d} B  PSNR Y {py:6.2f} UV {pc:6.2f}')
++if worst < PSNR_MIN: fails.append(f'worst PSNR {worst:.2f} < {PSNR_MIN}')
++for f_ in fails: print('FAIL:', f_)
++print(('PASS' if not fails else 'FAIL') + f': {nd} frames, {size} bytes, worst PSNR {worst:.2f} dB, backend {backend}')
++sys.exit(0 if not fails else 1)
+--- a/os/cap_stub.fs
++++ b/os/cap_stub.fs
+@@ -0,0 +1,266 @@
++[<AutoOpen>]
++module CapStub
++
++// ============================================================================
++// Capture source stub (track E): the compositor side of J's capture protocol
++// (comp_proto.fs: CompGrant / CompCaptureStart / CompCaptureStop /
++// CompEvCaptureFrame / CompEvCaptureEnd), driven by a scripted scene instead
++// of composed output.  It stands in for the GPU proc until J's C1 implements
++// capture, and stays as the deterministic source for the record test: the
++// host renders the same scene (harness/h264/scene.py) as the golden frames.
++//
++// One proc; its control ring is given only to the launcher (CompGrant is
++// accepted there and nowhere else).  Frames are BGRA premultiplied
++// (COMP_FMT_ARGB8888PM, alpha 255), full region per buf, pool of Depth bufs;
++// a buf is reused only when the client released it (bufRefs = 1).
++// Scripted timing: frame f has PtsUs = f * 1e6 / FpsCap and shows scene
++// frame f, so the recording is reproducible.  Wall-clock pacing follows the
++// TSC; when the client is behind, frames are dropped and counted.
++// ============================================================================
++
++// --- scene (keep in sync with harness/h264/scene.py) -----------------------
++let capSceneBg (x: int) (y: int) (w: int) (h: int) =
++    let r = 30 + (x * 60) / w
++    let g = 40 + (y * 80) / h
++    (255 <<< 24) ||| (r <<< 16) ||| (g <<< 8) ||| 120
++
++let capSceneWin (x: int) (y: int) =
++    if y < 10 then 0xFF3050C0
++    elif (x / 4 + y / 6) % 5 = 0 then 0xFF202020
++    else 0xFFF0F0F0
++
++let capSceneText (x: int) (sy: int) =
++    if (x * 7 + sy * 13 + (x / 6) * (sy / 9) * 3) % 11 < 3 then 0xFF000000 else 0xFFFFFFFF
++
++// render scene frame f (w x h) into BGRA memory at a (stride bytes)
++let capSceneRender (a: int) (stride: int) (w: int) (h: int) (f: int) =
++    let mutable y = 0
++    while y < h do
++        let row = a + y * stride
++        let mutable x = 0
++        while x < w do
++            ptrWrite32 (row + x * 4) (capSceneBg x y w h)
++            x <- x + 1
++        y <- y + 1
++    // a "window" (w/2 x h/2) moving 3 px right, 1 px down per frame (wraps)
++    let ww = w / 2
++    let wh = h / 2
++    let wx = (10 + f * 3) % w
++    let wy = (20 + f) % h
++    y <- 0
++    while y < wh do
++        let yy = wy + y
++        if yy < h then
++            let row = a + yy * stride
++            let mutable x = 0
++            while x < ww do
++                let xx = wx + x
++                if xx < w then ptrWrite32 (row + xx * 4) (capSceneWin x y)
++                x <- x + 1
++        y <- y + 1
++    // scrolling "text" block, 2 px per frame
++    let tx = w - w / 3
++    let ty = h - h / 3
++    y <- 0
++    while y < h / 4 do
++        let row = a + (ty + y) * stride
++        let mutable x = 0
++        while x < w / 4 do
++            ptrWrite32 (row + (tx + x) * 4) (capSceneText x (y + f * 2))
++            x <- x + 1
++        y <- y + 1
++
++// --- stub proc ----------------------------------------------------------------
++// state words (in a small state page, not the heap)
++let CS_REQ = 0
++let CS_RESP = 8
++let CS_EV = 16
++let CS_CAPS = 24
++let CS_ON = 32       // capture running
++let CS_W = 40
++let CS_H = 48
++let CS_FPS = 56
++let CS_DEPTH = 64
++let CS_SEQ = 72      // next scene frame
++let CS_T0 = 80       // TSC at start
++let CS_DROP = 88     // dropped since the last delivered frame
++let CS_DROPT = 96    // dropped in total
++let CS_SENT = 104
++let CS_POOL = 128    // Depth buf handles (max 4)
++
++let csG (s: int) (o: int) = ptrRead64 (s + o)
++let csS (s: int) (o: int) (v: int) = ptrWrite64 (s + o) v
++
++let capReply (s: int) (rc: int) =
++    let r = msgAlloc COMP_REPLY_SIZE
++    if r > 0 then
++        let p = compMsgInit (msgPayload r) COMP_REPLY_HDR
++        let mutable m = structAt<CompReply> p
++        m.Rc <- rc
++        let _ = ringTryWriteWake (csG s CS_RESP) r
++        ()
++
++let capPoolFree (s: int) =
++    let mutable i = 0
++    while i < 4 do
++        let h = csG s (CS_POOL + i * 8)
++        if h <> 0 then bufRelease h
++        csS s (CS_POOL + i * 8) 0
++        i <- i + 1
++
++let capEnd (s: int) (reason: int) =
++    if csG s CS_ON = 1 then
++        csS s CS_ON 0
++        let r = msgAlloc COMP_EV_CAPTURE_END_SIZE
++        if r > 0 then
++            let p = compMsgInit (msgPayload r) COMP_EV_CAPTURE_END_HDR
++            let mutable m = structAt<CompEvCaptureEnd> p
++            m.Cap <- 0
++            m.Reason <- reason
++            m.Frames <- csG s CS_SENT
++            m.Dropped <- csG s CS_DROPT
++            let _ = ringTryWriteWake (csG s CS_EV) r
++            ()
++        // the pool goes away as the client releases its references
++        capPoolFree s
++
++let capStart (s: int) (msg: int) =
++    let p = msgPayload msg
++    let mutable q = structAt<CompCaptureStart> p
++    let w = q.W
++    let h = q.H
++    let fps = q.FpsCap
++    let depth = q.Depth
++    let fmt = q.Fmt
++    if (csG s CS_CAPS &&& COMP_CAP_CAPTURE) = 0 then capReply s (-2)
++    elif csG s CS_ON = 1 then capReply s (-3)
++    elif w < 16 || h < 16 || (w &&& 1) <> 0 || (h &&& 1) <> 0 || fps < 1 || fps > 120 || depth < 2 || depth > 4
++         || (fmt <> COMP_FMT_ARGB8888PM && fmt <> COMP_FMT_XRGB8888) then capReply s (-1)
++    elif w * h * 4 > 2097152 then capReply s (-4)
++    else
++        let mutable ok = 1
++        let mutable i = 0
++        while i < depth do
++            let b = bufAlloc (w * h * 4)
++            if b = 0 then ok <- 0
++            else bufSetLen b (w * h * 4)
++            csS s (CS_POOL + i * 8) b
++            i <- i + 1
++        if ok = 0 then
++            capPoolFree s
++            capReply s (-4)
++        else
++            csS s CS_W w
++            csS s CS_H h
++            csS s CS_FPS fps
++            csS s CS_DEPTH depth
++            csS s CS_SEQ 0
++            csS s CS_DROP 0
++            csS s CS_DROPT 0
++            csS s CS_SENT 0
++            csS s CS_T0 (cpuRdtsc ())
++            csS s CS_ON 1
++            capReply s 0
++
++// a pool buf only we hold, or 0
++let capFreeBuf (s: int) =
++    let mutable r = 0
++    let mutable i = 0
++    while i < csG s CS_DEPTH && r = 0 do
++        let b = csG s (CS_POOL + i * 8)
++        if b <> 0 && bufRefs b = 1 then r <- b
++        i <- i + 1
++    r
++
++let capUsPerFrame (s: int) = 1000000 / csG s CS_FPS
++
++// emit scene frame CS_SEQ (or drop it)
++let capFrame (s: int) =
++    let f = csG s CS_SEQ
++    let w = csG s CS_W
++    let h = csG s CS_H
++    let b = capFreeBuf s
++    if b = 0 then
++        csS s CS_DROP (csG s CS_DROP + 1)
++        csS s CS_DROPT (csG s CS_DROPT + 1)
++    else
++        capSceneRender (bufAddr b) (w * 4) w h f
++        let r = msgAlloc COMP_EV_CAPTURE_FRAME_SIZE
++        if r > 0 then
++            bufRetain b
++            let p = compMsgInit (msgPayload r) COMP_EV_CAPTURE_FRAME_HDR
++            let mutable m = structAt<CompEvCaptureFrame> p
++            m.Cap <- 0
++            m.Seq <- f
++            m.Buf <- int64 (b)
++            m.Tsc <- int64 (cpuRdtsc ())
++            m.PtsUs <- int64 (f * capUsPerFrame s)
++            m.W <- w
++            m.H <- h
++            m.Stride <- w * 4
++            m.Fmt <- COMP_FMT_ARGB8888PM
++            m.Dx <- 0
++            m.Dy <- 0
++            m.Dw <- w
++            m.Dh <- h
++            m.Dropped <- csG s CS_DROP
++            m.Flags <- (if csG s CS_SENT = 0 then 1 else 0)
++            if ringTryWriteWake (csG s CS_EV) r = 1 then
++                csS s CS_DROP 0
++                csS s CS_SENT (csG s CS_SENT + 1)
++            else
++                bufRelease b
++                msgRelease r
++                csS s CS_DROP (csG s CS_DROP + 1)
++                csS s CS_DROPT (csG s CS_DROPT + 1)
++    csS s CS_SEQ (f + 1)
++
++let capGrant (s: int) (msg: int) =
++    let mutable g = structAt<CompGrant> (msgPayload msg)
++    if g.Caps = 0 && (int g.Req) = csG s CS_REQ then
++        capEnd s 2
++        csS s CS_CAPS 0
++    elif csG s CS_REQ = 0 then
++        csS s CS_REQ (int g.Req)
++        csS s CS_RESP (int g.Resp)
++        csS s CS_EV (int g.Ev)
++        csS s CS_CAPS g.Caps
++        let r = msgAlloc COMP_CONNECT_REPLY_SIZE
++        if r > 0 then
++            let p = compMsgInit (msgPayload r) COMP_CONNECT_REPLY_HDR
++            let mutable m = structAt<CompConnectReply> p
++            m.Cid <- 0
++            m.Lease <- int64 (0)
++            let _ = ringTryWriteWake (csG s CS_RESP) r
++            ()
++
++let capHandleReq (s: int) (msg: int) =
++    if compMsgOk (msgPayload msg) COMP_CAPTURE_START_HDR = 1 then capStart s msg
++    elif compMsgOk (msgPayload msg) COMP_CAPTURE_STOP_HDR = 1 then
++        capReply s (if csG s CS_ON = 1 then 1 else 0)
++        capEnd s 0
++    else capReply s (-1)
++    msgRelease msg
++
++let capStubProc (ctl: int) =
++    let s = pageAlloc ()
++    memzero s 4096
++    putS "[CAPSTUB] up\n"
++    let mutable run = 1
++    while run = 1 do
++        let tick =
++            if csG s CS_ON = 1 then
++                let due = csG s CS_T0 + csG s CS_SEQ * capUsPerFrame s * tscPerUs
++                let now = cpuRdtsc ()
++                if due > now then due - now else 1
++            else 0
++        let req = csG s CS_REQ
++        let v =
++            if req <> 0 then sync (Choose(Recv ctl, Wrap(Recv req, fun m -> m ||| (1 <<< 40)))) tick
++            else sync (Recv ctl) tick
++        if v = NOT_READY then
++            if csG s CS_ON = 1 then capFrame s
++        elif (v >>> 40) = 1 then capHandleReq s (v &&& ((1 <<< 40) - 1))
++        elif v > 0 then
++            if compMsgOk (msgPayload v) COMP_GRANT_HDR = 1 then capGrant s v
++            msgRelease v
+--- a/os/enc_proto.fs
++++ b/os/enc_proto.fs
+@@ -0,0 +1,148 @@
++[<AutoOpen>]
++module EncProto
++
++// ============================================================================
++// Encoder service + recorder protocol v1 (track E; kinds 0x0D00-0x0DFF).
++// GENERATED by scripts/h264/gen_enc_proto.py; do not edit by hand.
++// Header and hash as in comp_proto.fs (K3 header mirrored by hand):
++//   Hdr:int64 = kind | size << 16 | FNV-1a-32 layout hash << 32.
++// Kinds: 0x0D01.. requests, 0x0D10.. replies, 0x0D40.. events, 0x0D60..
++// recorder events.  Messages live at msgPayload of a msgAlloc'd msg.
++// Rules: bufs travel as handles, one reference handed over; no addresses
++// except the ring triple in EncOpen (connect convention, as CompConnect).
++// The service validates sizes against its own copies (W, H, Stride vs
++// bufCap) and never trusts client memory for layout.
++// ============================================================================
++
++let ENC_BACKEND_AUTO = 0
++let ENC_BACKEND_SW = 1
++let ENC_BACKEND_VDENC = 2
++
++let ENC_FMT_NV12 = 3        // Y plane then interleaved UV, both at Stride
++let ENC_FMT_BGRA = 2        // COMP_FMT_ARGB8888PM / XRGB8888 (alpha ignored)
++
++let ENC_FL_IDR = 1          // EncFrame Flags: force an IDR
++
++let encHdr (kind: int) (size: int) (hash: int) = kind ||| (size <<< 16) ||| (hash <<< 32)
++let encMsgKind (m: int) = ptrRead64 (msgPayload m) &&& 0xFFFF
++// 1 = msg m carries exactly this kind / size / layout
++let encMsgOk (m: int) (hdr: int) = if m > 0 && ptrRead64 (msgPayload m) = hdr then 1 else 0
++// allocate a msg for a message of this header; returns the msg (0 = no memory)
++let encMsgNew (hdr: int) =
++    let m = msgAlloc ((hdr >>> 16) &&& 0xFFFF)
++    if m > 0 then ptrWrite64 (msgPayload m) hdr
++    m
++
++// EncOpen: client -> service connect ring: open a session on the client rings; reply EncOpenReply on Resp
++[<Struct>]
++type EncOpen = {
++    mutable Hdr: int64
++    mutable Pid: int
++    mutable Flags: int
++    mutable Req: int64
++    mutable Resp: int64
++    mutable Ev: int64
++    mutable W: int
++    mutable H: int
++    mutable FpsN: int
++    mutable FpsD: int
++    mutable Qp: int
++    mutable Gop: int
++    mutable Backend: int
++    mutable InFmt: int
++}
++let ENC_OPEN_KIND = 0x0D01
++let ENC_OPEN_SIZE = 72
++let ENC_OPEN_HDR = encHdr 0x0D01 72 0x86CD94FF
++
++// EncFrame: one input frame: Buf = one reference handed over (NV12 or BGRA); output arrives as EncEvBits
++[<Struct>]
++type EncFrame = {
++    mutable Hdr: int64
++    mutable Sid: int
++    mutable Fmt: int
++    mutable Buf: int64
++    mutable PtsUs: int64
++    mutable W: int
++    mutable H: int
++    mutable Stride: int
++    mutable Flags: int
++    mutable Dx: int
++    mutable Dy: int
++    mutable Dw: int
++    mutable Dh: int
++}
++let ENC_FRAME_KIND = 0x0D02
++let ENC_FRAME_SIZE = 64
++let ENC_FRAME_HDR = encHdr 0x0D02 64 0xA3B4E670
++
++// EncClose: drain and close; EncEvEnd follows
++[<Struct>]
++type EncClose = {
++    mutable Hdr: int64
++    mutable Sid: int
++    mutable Pad: int
++}
++let ENC_CLOSE_KIND = 0x0D03
++let ENC_CLOSE_SIZE = 16
++let ENC_CLOSE_HDR = encHdr 0x0D03 16 0xA39D975B
++
++// EncOpenReply: Sid >= 0, or -1 bad args / -2 no backend / -3 busy; Backend = chosen backend
++[<Struct>]
++type EncOpenReply = {
++    mutable Hdr: int64
++    mutable Sid: int
++    mutable Backend: int
++    mutable Depth: int
++    mutable Pad: int
++}
++let ENC_OPEN_REPLY_KIND = 0x0D10
++let ENC_OPEN_REPLY_SIZE = 24
++let ENC_OPEN_REPLY_HDR = encHdr 0x0D10 24 0xB4F2EDEF
++
++// EncEvBits: Annex-B access unit in Buf (one reference handed over), Len bytes; Type 1 IDR 2 P
++[<Struct>]
++type EncEvBits = {
++    mutable Hdr: int64
++    mutable Sid: int
++    mutable Seq: int
++    mutable Buf: int64
++    mutable PtsUs: int64
++    mutable Len: int
++    mutable Type: int
++    mutable Intra: int
++    mutable Inter: int
++    mutable Skip: int
++    mutable Pad: int
++}
++let ENC_EV_BITS_KIND = 0x0D40
++let ENC_EV_BITS_SIZE = 56
++let ENC_EV_BITS_HDR = encHdr 0x0D40 56 0x29178497
++
++// EncEvEnd: session closed: frames coded, total bytes, Reason 0 closed / <0 error
++[<Struct>]
++type EncEvEnd = {
++    mutable Hdr: int64
++    mutable Sid: int
++    mutable Frames: int
++    mutable Bytes: int64
++    mutable Reason: int
++    mutable Pad: int
++}
++let ENC_EV_END_KIND = 0x0D41
++let ENC_EV_END_SIZE = 32
++let ENC_EV_END_HDR = encHdr 0x0D41 32 0xA97C7D32
++
++// RecEvDone: recorder -> launcher: Rc 0 ok; frames written, file bytes, dropped frames
++[<Struct>]
++type RecEvDone = {
++    mutable Hdr: int64
++    mutable Rc: int
++    mutable Frames: int
++    mutable Bytes: int64
++    mutable Dropped: int
++    mutable Backend: int
++}
++let REC_EV_DONE_KIND = 0x0D60
++let REC_EV_DONE_SIZE = 32
++let REC_EV_DONE_HDR = encHdr 0x0D60 32 0x9A086325
+--- a/os/enc_svc.fs
++++ b/os/enc_svc.fs
+@@ -0,0 +1,214 @@
++[<AutoOpen>]
++module EncSvc
++
++// ============================================================================
++// Video encoder service (track E): one proc owns the encode backends and
++// serves sessions over rings (enc_proto.fs, kinds 0x0D..).
++//   - Clients send EncOpen on the service's connect ring (their own Req /
++//     Resp / Ev rings inside, the CompConnect convention), then EncFrame
++//     messages carrying one buf reference each, and EncClose.
++//   - The service answers each frame with EncEvBits: an Annex-B access unit
++//     in a fresh buf (one reference handed over), and EncEvEnd on close.
++// Backends: ENC_BACKEND_SW = os/h264enc.fs (Constrained Baseline CAVLC,
++// every device; the correctness reference), ENC_BACKEND_VDENC = Intel
++// media engine through the GT service (enc_vdenc.fs, once J3d + G7 land).
++// AUTO picks VDEnc when the GT service offers vcs0, else SW.
++// Bulk data (frames, recon, bitstream) lives in bufs; the proc heap holds
++// only a few words of session state.  Input bufs are validated against the
++// session's own W / H / Stride and bufCap before any pixel is read.
++// ============================================================================
++
++let ES_MAXSESS = 1
++// session state page (one per session)
++let SS_USED = 0
++let SS_REQ = 8
++let SS_RESP = 16
++let SS_EV = 24
++let SS_W = 32
++let SS_H = 40
++let SS_BACKEND = 48
++let SS_CTXB = 56      // buf: encoder context + MB info
++let SS_RECB = 64      // buf: two recon frames
++let SS_NVB = 72       // buf: NV12 conversion scratch
++let SS_FRAMES = 80
++let SS_BYTES = 88
++let SS_PID = 96
++let SS_OUTCAP = 104
++
++let esG (s: int) (o: int) = ptrRead64 (s + o)
++let esS (s: int) (o: int) (v: int) = ptrWrite64 (s + o) v
++
++let encSend (ring: int) (m: int) =
++    if m > 0 then
++        if ringTryWriteWake ring m = 0 then msgRelease m
++
++let encOpenReply (resp: int) (sid: int) (backend: int) =
++    let m = encMsgNew ENC_OPEN_REPLY_HDR
++    if m > 0 then
++        let mutable r = structAt<EncOpenReply> (msgPayload m)
++        r.Sid <- sid
++        r.Backend <- backend
++        r.Depth <- 2
++        r.Pad <- 0
++    encSend resp m
++
++let encFreeSession (s: int) =
++    let b1 = esG s SS_CTXB
++    let b2 = esG s SS_RECB
++    let b3 = esG s SS_NVB
++    if b1 <> 0 then bufRelease b1
++    if b2 <> 0 then bufRelease b2
++    if b3 <> 0 then bufRelease b3
++    memzero s 4096
++
++// output buf size: a frame's worst case at our QP range, capped at the
++// largest buf; overflow is reported per frame (Len -1)
++let encOutCap (w: int) (h: int) =
++    let n = h264OutBytes w h
++    if n > 2097152 then 2097152 else n
++
++let encOpen (s: int) (msg: int) =
++    let mutable o = structAt<EncOpen> (msgPayload msg)
++    let w = o.W
++    let h = o.H
++    let resp = (int o.Resp)
++    let backend = if o.Backend = ENC_BACKEND_AUTO then ENC_BACKEND_SW else o.Backend
++    if esG s SS_USED = 1 then encOpenReply resp (-3) 0
++    elif w < 16 || h < 16 || w > 4096 || h > 2304 || (w &&& 1) <> 0 || (h &&& 1) <> 0 || (int o.Req) = 0 || (int o.Ev) = 0 then
++        encOpenReply resp (-1) 0
++    elif backend <> ENC_BACKEND_SW then encOpenReply resp (-2) 0
++    else
++        let ctxBytes = ENC_CTXBYTES + h264MbInfoBytes w h
++        let cb = bufAlloc ctxBytes
++        let rb = bufAlloc (2 * h264FrameBytes w h)
++        let nb = bufAlloc (w * h * 3 / 2)
++        if cb = 0 || rb = 0 || nb = 0 then
++            if cb <> 0 then bufRelease cb
++            if rb <> 0 then bufRelease rb
++            if nb <> 0 then bufRelease nb
++            encOpenReply resp (-2) 0
++        else
++            bufFill cb 0 ctxBytes 0
++            bufFill rb 0 (2 * h264FrameBytes w h) 0
++            let e = bufAddr cb
++            h264Init e w h o.Qp o.Gop o.FpsN o.FpsD
++            h264Bind e (e + ENC_CTXBYTES) (bufAddr rb) (bufAddr rb + h264FrameBytes w h)
++            esS s SS_USED 1
++            esS s SS_REQ (int o.Req)
++            esS s SS_RESP resp
++            esS s SS_EV (int o.Ev)
++            esS s SS_W w
++            esS s SS_H h
++            esS s SS_BACKEND backend
++            esS s SS_CTXB cb
++            esS s SS_RECB rb
++            esS s SS_NVB nb
++            esS s SS_FRAMES 0
++            esS s SS_BYTES 0
++            esS s SS_PID o.Pid
++            esS s SS_OUTCAP (encOutCap w h)
++            putS "[ENC] open "
++            putd w
++            putc 120
++            putd h
++            putS " qp="
++            putd o.Qp
++            putS " backend=sw\n"
++            encOpenReply resp 0 backend
++
++// frame: validate, convert, encode, reply
++let encFrame (s: int) (msg: int) =
++    let mutable f = structAt<EncFrame> (msgPayload msg)
++    let buf = (int f.Buf)
++    let w = esG s SS_W
++    let h = esG s SS_H
++    let stride = f.Stride
++    let fmt = f.Fmt
++    let pts = (int f.PtsUs)
++    let flags = f.Flags
++    let need = if fmt = ENC_FMT_NV12 then stride * h * 3 / 2 else stride * h
++    let minStride = if fmt = ENC_FMT_NV12 then w else w * 4
++    let okFmt = if fmt = ENC_FMT_NV12 || fmt = ENC_FMT_BGRA then 1 else 0
++    let mutable len = -1
++    let mutable typ = 0
++    let mutable ob = 0
++    let e = bufAddr (esG s SS_CTXB)
++    if f.Sid = 0 && f.W = w && f.H = h && okFmt = 1 && stride >= minStride && bufValid buf = 1 && bufCap buf >= need then
++        let src = bufAddr buf
++        let nv = bufAddr (esG s SS_NVB)
++        let mutable iy = nv
++        let mutable iuv = nv + w * h
++        let mutable istr = w
++        if fmt = ENC_FMT_BGRA then bgraToNv12 src stride nv (nv + w * h) w w h
++        else
++            iy <- src
++            iuv <- src + stride * h
++            istr <- stride
++        if (flags &&& ENC_FL_IDR) <> 0 then h264ForceIdr e
++        typ <- (if eGet e ENC_SINCE = 0 then 1 else 2)
++        ob <- bufAlloc (esG s SS_OUTCAP)
++        if ob <> 0 then
++            len <- h264EncodeFrame e iy iuv istr (bufAddr ob) (bufCap ob)
++            if len >= 0 then bufSetLen ob len
++    if buf <> 0 && bufValid buf = 1 then bufRelease buf
++    if len < 0 && ob <> 0 then
++        bufRelease ob
++        ob <- 0
++    let m = encMsgNew ENC_EV_BITS_HDR
++    if m > 0 then
++        let mutable r = structAt<EncEvBits> (msgPayload m)
++        r.Sid <- 0
++        r.Seq <- esG s SS_FRAMES
++        r.Buf <- int64 ((if len >= 0 then ob else 0))
++        r.PtsUs <- int64 (pts)
++        r.Len <- len
++        r.Type <- typ
++        r.Intra <- (if len >= 0 then h264LastIntraMbs e else 0)
++        r.Inter <- (if len >= 0 then h264LastInterMbs e else 0)
++        r.Skip <- (if len >= 0 then h264LastSkipMbs e else 0)
++        r.Pad <- 0
++        if ringTryWriteWake (esG s SS_EV) m = 0 then
++            msgRelease m
++            if ob <> 0 then bufRelease ob
++    elif ob <> 0 then bufRelease ob
++    esS s SS_FRAMES (esG s SS_FRAMES + 1)
++    if len > 0 then esS s SS_BYTES (esG s SS_BYTES + len)
++
++let encClose (s: int) (reason: int) =
++    let m = encMsgNew ENC_EV_END_HDR
++    if m > 0 then
++        let mutable r = structAt<EncEvEnd> (msgPayload m)
++        r.Sid <- 0
++        r.Frames <- esG s SS_FRAMES
++        r.Bytes <- int64 (esG s SS_BYTES)
++        r.Reason <- reason
++        r.Pad <- 0
++    encSend (esG s SS_EV) m
++    putS "[ENC] close frames="
++    putd (esG s SS_FRAMES)
++    putS " bytes="
++    putd (esG s SS_BYTES)
++    nl ()
++    encFreeSession s
++
++let encHandle (s: int) (msg: int) =
++    if encMsgOk msg ENC_FRAME_HDR = 1 then encFrame s msg
++    elif encMsgOk msg ENC_CLOSE_HDR = 1 then encClose s 0
++    msgRelease msg
++
++// The service proc.  conn: connect ring (EncOpen), given by the launcher.
++let encSvcProc (conn: int) =
++    let s = pageAlloc ()
++    memzero s 4096
++    putS "[ENC] service up (backends: sw)\n"
++    let mutable run = 1
++    while run = 1 do
++        let req = esG s SS_REQ
++        let v =
++            if esG s SS_USED = 1 then sync (Choose(Recv conn, Wrap(Recv req, fun m -> m ||| (1 <<< 40)))) 0
++            else sync (Recv conn) 0
++        if v <> NOT_READY then
++            if (v >>> 40) = 1 then encHandle s (v &&& ((1 <<< 40) - 1))
++            elif v > 0 then
++                if encMsgOk v ENC_OPEN_HDR = 1 then encOpen s v
++                msgRelease v
+--- a/os/files.txt
++++ b/os/files.txt
+@@ -60,6 +60,13 @@
+ os/vfs.fs
+ # storage manager: GPT/FAT32 on NVMe/AHCI, self-test (track V)
+ os/storage.fs
++# screen recording (track E): encoder protocol, SW H.264, capture stub, encoder service, MP4, recorder
++os/enc_proto.fs
++os/h264enc.fs
++os/cap_stub.fs
++os/enc_svc.fs
++os/mp4mux.fs
++os/recorder.fs
+ os/vmx.fs
+ os/ap.fs
+ os/user_blobs.fs
+--- a/os/h264enc.fs
++++ b/os/h264enc.fs
+@@ -0,0 +1,1387 @@
++[<AutoOpen>]
++module H264Enc
++
++// ============================================================================
++// Software H.264 encoder (track E): Constrained Baseline, CAVLC, I + P frames.
++// ============================================================================
++// The CPU backend of the encoder service, and the correctness reference for
++// the VDEnc path.  Pure computation on raw memory: the caller owns every
++// region (bufs in the encoder proc; a scratch array in the host test), so no
++// GC allocation happens per frame.  Bulk data never lives in a GC heap.
++//
++// Coding tools (all decodable by any H.264 decoder):
++//  - SPS/PPS/slices: profile 66 + constraint_set0/1 (Constrained Baseline),
++//    POC type 2, one reference frame, one slice per picture, deblocking off
++//    (disable_deblocking_filter_idc 1), VUI: BT.709 limited range + timing.
++//  - I MBs: Intra16x16 (V/H/DC, chosen by SAD), chroma DC prediction.
++//  - P MBs: P_L0_16x16 with full-pel motion (diamond search), P_Skip,
++//    or Intra16x16 when cheaper.  Chroma motion is bilinear (1/8 pel).
++//  - Residual: 4x4 integer transform, Intra16x16 DC Hadamard, chroma DC
++//    2x2, flat quantisation, CAVLC (tables from H.264 9-5, 9-7..9-10).
++// Reconstruction follows the decoding process exactly (8.5.12, 8.4.2.2.2),
++// so the encoder's reference frames equal the decoder's: no drift.
++//
++// Input: NV12 (Y plane + interleaved UV), W and H multiples of 2; frames are
++// coded at the size rounded up to 16 (edge pixels replicated), with SPS
++// cropping back to W x H.
++// ============================================================================
++
++// GENERATED by trackE/gen/cavlc_tables.py from x264 common/tables.c (H.264 Tables 9-5, 9-7..9-10).
++// Each entry = code * 32 + length (0 = no code).
++let h264CoeffTok : int[] = [| 33; 0; 0; 0; 166; 34; 0; 0; 232; 134; 35; 0; 233; 200; 167; 101; 234; 201; 168; 102; 235; 202; 169; 135; 493; 203; 170; 136; 365; 461; 171; 137; 269; 333; 429; 138; 494; 462; 301; 139; 366; 334; 430; 397; 495; 463; 302; 398; 367; 335; 431; 270; 496; 47; 303; 399; 368; 464; 432; 271; 240; 336; 304; 400; 144; 208; 176; 272; 98; 0; 0; 0; 358; 66; 0; 0; 230; 229; 99; 0; 231; 326; 294; 164; 232; 198; 166; 132; 136; 199; 167; 197; 233; 200; 168; 262; 491; 201; 169; 134; 363; 459; 427; 135; 492; 331; 299; 137; 364; 460; 428; 395; 268; 332; 300; 267; 493; 461; 429; 396; 365; 333; 301; 397; 237; 366; 205; 269; 302; 270; 334; 45; 238; 206; 174; 142; 484; 0; 0; 0; 486; 452; 0; 0; 358; 485; 420; 0; 262; 389; 453; 388; 487; 325; 357; 356; 359; 261; 293; 324; 295; 454; 422; 292; 263; 326; 294; 260; 488; 455; 423; 421; 360; 456; 327; 390; 489; 328; 424; 391; 361; 457; 296; 392; 265; 329; 425; 264; 426; 233; 297; 393; 298; 394; 362; 330; 170; 266; 234; 202; 42; 138; 106; 74; 102; 0; 0; 0; 6; 38; 0; 0; 134; 166; 198; 0; 262; 294; 326; 358; 390; 422; 454; 486; 518; 550; 582; 614; 646; 678; 710; 742; 774; 806; 838; 870; 902; 934; 966; 998; 1030; 1062; 1094; 1126; 1158; 1190; 1222; 1254; 1286; 1318; 1350; 1382; 1414; 1446; 1478; 1510; 1542; 1574; 1606; 1638; 1670; 1702; 1734; 1766; 1798; 1830; 1862; 1894; 1926; 1958; 1990; 2022; 34; 0; 0; 0; 230; 33; 0; 0; 134; 198; 35; 0; 102; 103; 71; 166; 70; 104; 72; 7; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0 |]
++let h264TotZeros : int[] = [| 33; 99; 67; 100; 68; 101; 69; 102; 70; 103; 71; 104; 72; 105; 73; 41; 227; 195; 163; 131; 99; 164; 132; 100; 68; 101; 69; 102; 70; 38; 6; 0; 164; 227; 195; 163; 132; 100; 131; 99; 68; 101; 69; 38; 37; 6; 0; 0; 101; 227; 164; 132; 195; 163; 131; 100; 99; 68; 69; 37; 5; 0; 0; 0; 164; 132; 100; 227; 195; 163; 131; 99; 68; 37; 36; 5; 0; 0; 0; 0; 38; 37; 227; 195; 163; 131; 99; 67; 36; 35; 6; 0; 0; 0; 0; 0; 38; 37; 163; 131; 99; 98; 67; 36; 35; 6; 0; 0; 0; 0; 0; 0; 38; 36; 37; 99; 98; 66; 67; 35; 6; 0; 0; 0; 0; 0; 0; 0; 38; 6; 36; 98; 66; 35; 34; 37; 0; 0; 0; 0; 0; 0; 0; 0; 37; 5; 35; 98; 66; 34; 36; 0; 0; 0; 0; 0; 0; 0; 0; 0; 4; 36; 35; 67; 33; 99; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 4; 36; 34; 33; 35; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 3; 35; 33; 34; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 2; 34; 33; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 1; 33; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0 |]
++let h264TotZerosDc : int[] = [| 33; 34; 35; 3; 33; 34; 2; 0; 33; 1; 0; 0 |]
++let h264RunBefore : int[] = [| 33; 1; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 33; 34; 2; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 98; 66; 34; 2; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 98; 66; 34; 35; 3; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 98; 66; 99; 67; 35; 3; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 98; 3; 35; 99; 67; 163; 131; 0; 0; 0; 0; 0; 0; 0; 0; 0; 227; 195; 163; 131; 99; 67; 35; 36; 37; 38; 39; 40; 41; 42; 43; 0 |]
++
++// Inter coded_block_pattern -> codeNum (Table 9-4, ChromaArrayType 1)
++let h264CbpInter : int[] = [| 0; 2; 3; 7; 4; 8; 17; 13; 5; 18; 9; 14; 10; 15; 16; 11; 1; 32; 33; 36; 34; 37; 44; 40; 35; 45; 38; 41; 39; 42; 43; 19; 6; 24; 25; 20; 26; 21; 46; 28; 27; 47; 22; 29; 23; 30; 31; 12 |]
++// 4x4 frame zig-zag: scan index -> raster position
++let h264Zz : int[] = [| 0; 1; 4; 8; 5; 2; 3; 6; 9; 12; 13; 10; 7; 11; 14; 15 |]
++// QP'c for qPI 30..51 (Table 8-15)
++let h264QpcTab : int[] = [| 29; 30; 31; 32; 32; 33; 34; 34; 35; 35; 36; 36; 37; 37; 37; 38; 38; 38; 39; 39; 39; 39 |]
++// quantisation multipliers / dequant scales by qp % 6: [a positions, b, c]
++let h264Mf : int[] = [| 13107; 5243; 8066; 11916; 4660; 7490; 10082; 4194; 6554; 9362; 3647; 5825; 8192; 3355; 5243; 7282; 2893; 4559 |]
++let h264Vs : int[] = [| 10; 16; 13; 11; 18; 14; 13; 20; 16; 14; 23; 18; 16; 25; 20; 18; 29; 23 |]
++
++// ---------------------------------------------------------------------------
++// Context layout (bytes from the context base e; the caller gives 16 KiB)
++// ---------------------------------------------------------------------------
++let ENC_W = 0          // coded width (multiple of 16)
++let ENC_H = 8
++let ENC_MBW = 16
++let ENC_MBH = 24
++let ENC_QP = 32
++let ENC_FNUM = 40      // frame_num (mod 16)
++let ENC_IDRID = 48
++let ENC_GOP = 56       // IDR interval (frames)
++let ENC_SINCE = 64     // frames since the last IDR
++let ENC_INY = 72       // input planes (set per frame)
++let ENC_INUV = 80
++let ENC_INSTR = 88     // input stride (bytes, both planes)
++let ENC_REFY = 96      // reference (previous recon)
++let ENC_REFUV = 104
++let ENC_CURY = 112     // recon of the frame being coded
++let ENC_CURUV = 120
++let ENC_MBI = 128      // per-MB info, 32 bytes each
++let ENC_OUT = 136      // output bytes
++let ENC_OPOS = 144
++let ENC_OCAP = 152
++let ENC_ACC = 160      // bit accumulator (MSB first)
++let ENC_NACC = 168     // bits in the accumulator
++let ENC_ZEROS = 176    // consecutive zero bytes written (emulation prevention)
++let ENC_SKIP = 184     // pending mb_skip_run
++let ENC_ISP = 192      // 1 = P slice
++let ENC_FPSN = 200
++let ENC_FPSD = 208
++let ENC_VW = 216       // visible (cropped) size
++let ENC_VH = 224
++let ENC_OVF = 232      // output overflow flag
++let ENC_MBX = 240
++let ENC_MBY = 248
++let ENC_STATI = 256    // stats: intra MBs, P MBs, skips, bits
++let ENC_STATP = 264
++let ENC_STATS = 272
++let ENC_QPC = 280      // chroma qp
++let ENC_MVX = 288      // chosen motion vector (quarter pel)
++let ENC_MVY = 296
++let ENC_LMODE = 304    // chosen intra16 luma mode
++let ENC_CBPL = 312
++let ENC_CBPC = 320
++let ENC_DIRTY = 328    // per-frame: 1 = any MB coded with residual
++let ENC_DAMX0 = 336    // damage rect in MBs (x0 y0 x1 y1), all MBs if x1 = 0
++let ENC_DAMY0 = 344
++let ENC_DAMX1 = 352
++let ENC_DAMY1 = 360
++// scratch areas (int64 slots)
++let ENC_PY = 1024      // prediction luma 16x16
++let ENC_PU = 3072      // prediction Cb 8x8
++let ENC_PV = 3584
++let ENC_CL = 4096      // luma coefficients 16 blocks x 16 (raster in block)
++let ENC_LL = 6144      // luma levels (same layout)
++let ENC_DC = 8192      // luma DC levels (raster 4x4 of blocks)
++let ENC_CC = 8320      // chroma coefficients 2 x 4 x 16
++let ENC_CLV = 9344     // chroma levels
++let ENC_CDC = 10368    // chroma DC levels 2 x 4
++let ENC_T0 = 10432     // temp 16
++let ENC_T1 = 10560     // temp 16
++let ENC_SCAN = 10688   // scan-ordered block for CAVLC (16)
++let ENC_RES = 10816    // residual block / recon temp (16)
++let ENC_CTXBYTES = 16384
++
++let eGet (e: int) (o: int) = ptrRead64 (e + o)
++let eSet (e: int) (o: int) (v: int) = ptrWrite64 (e + o) v
++let eSlot (e: int) (o: int) (i: int) = e + o + i * 8
++let eRd (e: int) (o: int) (i: int) = ptrRead64 (e + o + i * 8)
++let eWr (e: int) (o: int) (i: int) (v: int) = ptrWrite64 (e + o + i * 8) v
++
++let h264Abs (x: int) = if x < 0 then 0 - x else x
++let h264Clip (lo: int) (hi: int) (x: int) = if x < lo then lo elif x > hi then hi else x
++let h264Clip8 (x: int) = if x < 0 then 0 elif x > 255 then 255 else x
++let h264Med (a: int) (b: int) (c: int) =
++    let mx = if a > b then a else b
++    let mn = if a > b then b else a
++    if c > mx then mx elif c < mn then mn else c
++
++// Sizes of the caller-provided regions for a W x H stream.
++let h264CodedW (w: int) = (w + 15) &&& ~~~15
++let h264CodedH (h: int) = (h + 15) &&& ~~~15
++let h264FrameBytes (w: int) (h: int) = h264CodedW w * h264CodedH h * 3 / 2
++let h264MbInfoBytes (w: int) (h: int) = (h264CodedW w / 16) * (h264CodedH h / 16) * 32
++// Output room for one frame (worst case at qp >= 20 is far below this).
++let h264OutBytes (w: int) (h: int) = h264CodedW w * h264CodedH h * 2 + 4096
++
++// ---------------------------------------------------------------------------
++// Bit writer with on-the-fly emulation prevention
++// ---------------------------------------------------------------------------
++let bsByteRaw (e: int) (b: int) =
++    let p = eGet e ENC_OPOS
++    if p < eGet e ENC_OCAP then
++        ptrWrite8 (eGet e ENC_OUT + p) b
++        eSet e ENC_OPOS (p + 1)
++    else eSet e ENC_OVF 1
++
++// NAL payload byte: insert 0x03 after two zeros when the next byte is <= 3
++let bsByte (e: int) (b: int) =
++    let z = eGet e ENC_ZEROS
++    if z >= 2 && b <= 3 then
++        bsByteRaw e 3
++        eSet e ENC_ZEROS 0
++    bsByteRaw e b
++    if b = 0 then eSet e ENC_ZEROS (eGet e ENC_ZEROS + 1) else eSet e ENC_ZEROS 0
++
++// write n (<= 24) bits of v, MSB first
++let bsBits (e: int) (n: int) (v: int) =
++    if n > 0 then
++        let mutable acc = (eGet e ENC_ACC <<< n) ||| (v &&& ((1 <<< n) - 1))
++        let mutable k = eGet e ENC_NACC + n
++        while k >= 8 do
++            k <- k - 8
++            bsByte e ((acc >>> k) &&& 255)
++        acc <- acc &&& ((1 <<< k) - 1)
++        eSet e ENC_ACC acc
++        eSet e ENC_NACC k
++
++let bsBit (e: int) (v: int) = bsBits e 1 v
++
++let bsUe (e: int) (v: int) =
++    let x = v + 1
++    let mutable len = 0
++    let mutable t = x
++    while t > 0 do
++        len <- len + 1
++        t <- t >>> 1
++    if len - 1 > 0 then bsBits e (len - 1) 0
++    if len > 24 then
++        bsBits e (len - 24) (x >>> 24)
++        bsBits e 24 x
++    else bsBits e len x
++
++let bsSe (e: int) (v: int) =
++    if v > 0 then bsUe e (2 * v - 1) else bsUe e (0 - 2 * v)
++
++// VLC entry from a table: code * 32 + length
++let bsVlc (e: int) (ent: int) = bsBits e (ent &&& 31) (ent >>> 5)
++
++let bsTrailing (e: int) =
++    bsBit e 1
++    let k = eGet e ENC_NACC
++    if k > 0 then bsBits e (8 - k) 0
++
++// start a NAL: start code (raw) + header
++let bsNalStart (e: int) (refIdc: int) (typ: int) =
++    eSet e ENC_ACC 0
++    eSet e ENC_NACC 0
++    bsByteRaw e 0
++    bsByteRaw e 0
++    bsByteRaw e 0
++    bsByteRaw e 1
++    bsByteRaw e ((refIdc <<< 5) ||| typ)
++    eSet e ENC_ZEROS 0
++
++// ---------------------------------------------------------------------------
++// Parameter sets
++// ---------------------------------------------------------------------------
++let h264WriteSps (e: int) =
++    bsNalStart e 3 7
++    bsBits e 8 66            // profile_idc: Baseline
++    bsBits e 8 0xC0          // constraint_set0 + set1 (Constrained Baseline)
++    let mbs = eGet e ENC_MBW * eGet e ENC_MBH
++    bsBits e 8 (if mbs <= 396 then 21 elif mbs <= 1620 then 31 elif mbs <= 8192 then 40 else 51)
++    bsUe e 0                 // seq_parameter_set_id
++    bsUe e 0                 // log2_max_frame_num_minus4
++    bsUe e 2                 // pic_order_cnt_type
++    bsUe e 1                 // max_num_ref_frames
++    bsBit e 0                // gaps_in_frame_num_value_allowed_flag
++    bsUe e (eGet e ENC_MBW - 1)
++    bsUe e (eGet e ENC_MBH - 1)
++    bsBit e 1                // frame_mbs_only_flag
++    bsBit e 1                // direct_8x8_inference_flag
++    let cr = (eGet e ENC_W - eGet e ENC_VW) / 2
++    let cb = (eGet e ENC_H - eGet e ENC_VH) / 2
++    if cr > 0 || cb > 0 then
++        bsBit e 1
++        bsUe e 0
++        bsUe e cr
++        bsUe e 0
++        bsUe e cb
++    else bsBit e 0
++    bsBit e 1                // vui_parameters_present_flag
++    bsBit e 0                // aspect_ratio_info_present_flag
++    bsBit e 0                // overscan_info_present_flag
++    bsBit e 1                // video_signal_type_present_flag
++    bsBits e 3 5             // video_format: unspecified
++    bsBit e 0                // video_full_range_flag: limited
++    bsBit e 1                // colour_description_present_flag
++    bsBits e 8 1             // BT.709 primaries
++    bsBits e 8 1             // BT.709 transfer
++    bsBits e 8 1             // BT.709 matrix
++    bsBit e 0                // chroma_loc_info_present_flag
++    bsBit e 1                // timing_info_present_flag
++    let n = eGet e ENC_FPSD
++    let ts = eGet e ENC_FPSN * 2
++    bsBits e 16 (n >>> 16)
++    bsBits e 16 n
++    bsBits e 16 (ts >>> 16)
++    bsBits e 16 ts
++    bsBit e 0                // fixed_frame_rate_flag (VFR capture)
++    bsBit e 0                // nal_hrd_parameters_present_flag
++    bsBit e 0                // vcl_hrd_parameters_present_flag
++    bsBit e 0                // pic_struct_present_flag
++    bsBit e 0                // bitstream_restriction_flag
++    bsTrailing e
++
++let h264WritePps (e: int) =
++    bsNalStart e 3 8
++    bsUe e 0                 // pic_parameter_set_id
++    bsUe e 0                 // seq_parameter_set_id
++    bsBit e 0                // entropy_coding_mode_flag: CAVLC
++    bsBit e 0                // bottom_field_pic_order_in_frame_present_flag
++    bsUe e 0                 // num_slice_groups_minus1
++    bsUe e 0                 // num_ref_idx_l0_default_active_minus1
++    bsUe e 0                 // num_ref_idx_l1_default_active_minus1
++    bsBit e 0                // weighted_pred_flag
++    bsBits e 2 0             // weighted_bipred_idc
++    bsSe e (eGet e ENC_QP - 26)
++    bsSe e 0                 // pic_init_qs_minus26
++    bsSe e 0                 // chroma_qp_index_offset
++    bsBit e 1                // deblocking_filter_control_present_flag
++    bsBit e 0                // constrained_intra_pred_flag
++    bsBit e 0                // redundant_pic_cnt_present_flag
++    bsTrailing e
++
++let h264WriteSliceHeader (e: int) (idr: int) =
++    bsNalStart e 3 (if idr = 1 then 5 else 1)
++    bsUe e 0                                 // first_mb_in_slice
++    bsUe e (if eGet e ENC_ISP = 1 then 5 else 7)
++    bsUe e 0                                 // pic_parameter_set_id
++    bsBits e 4 (eGet e ENC_FNUM)             // frame_num (log2_max 4)
++    if idr = 1 then bsUe e (eGet e ENC_IDRID)
++    if eGet e ENC_ISP = 1 then
++        bsBit e 0                            // num_ref_idx_active_override_flag
++        bsBit e 0                            // ref_pic_list_modification_flag_l0
++    if idr = 1 then
++        bsBit e 0                            // no_output_of_prior_pics_flag
++        bsBit e 0                            // long_term_reference_flag
++    else bsBit e 0                           // adaptive_ref_pic_marking_mode_flag
++    bsSe e 0                                 // slice_qp_delta
++    bsUe e 1                                 // disable_deblocking_filter_idc
++
++// ---------------------------------------------------------------------------
++// Per-MB info: [0..15] luma nnz (blkIdx), [16..19] Cb, [20..23] Cr nnz,
++// [24] kind (0 unavailable/not coded, 1 intra, 2 inter), [26] mvx, [28] mvy
++// ---------------------------------------------------------------------------
++let mbInfo (e: int) (mx: int) (my: int) = eGet e ENC_MBI + (my * eGet e ENC_MBW + mx) * 32
++let mbKind (e: int) (mx: int) (my: int) =
++    if mx < 0 || my < 0 || mx >= eGet e ENC_MBW then 0 else ptrRead8 (mbInfo e mx my + 24)
++let sx16 (v: int) = if v >= 32768 then v - 65536 else v
++let mbMvx (e: int) (mx: int) (my: int) = sx16 (ptrRead16 (mbInfo e mx my + 26))
++let mbMvy (e: int) (mx: int) (my: int) = sx16 (ptrRead16 (mbInfo e mx my + 28))
++
++// blkIdx -> x, y in 4x4 units inside the MB
++let blkX (b: int) = (b &&& 1) + ((b >>> 2) &&& 1) * 2
++let blkY (b: int) = ((b >>> 1) &&& 1) + ((b >>> 3) &&& 1) * 2
++let blkOf (x: int) (y: int) = (x &&& 1) + (y &&& 1) * 2 + (x >>> 1) * 4 + (y >>> 1) * 8
++
++// nnz of the luma 4x4 block at (bx, by) in 4x4 units relative to the current MB
++// (may reach into the left / top neighbour); -1 = unavailable
++let nnzLuma (e: int) (bx: int) (by: int) =
++    let mx = eGet e ENC_MBX + (if bx < 0 then -1 else 0)
++    let my = eGet e ENC_MBY + (if by < 0 then -1 else 0)
++    if mbKind e mx my = 0 then -1
++    else ptrRead8 (mbInfo e mx my + blkOf (bx &&& 3) (by &&& 3))
++
++let nnzChroma (e: int) (c: int) (bx: int) (by: int) =
++    let mx = eGet e ENC_MBX + (if bx < 0 then -1 else 0)
++    let my = eGet e ENC_MBY + (if by < 0 then -1 else 0)
++    if mbKind e mx my = 0 then -1
++    else ptrRead8 (mbInfo e mx my + 16 + c * 4 + (bx &&& 1) + (by &&& 1) * 2)
++
++let nCFrom (na: int) (nb: int) =
++    if na >= 0 && nb >= 0 then (na + nb + 1) >>> 1
++    elif na >= 0 then na
++    elif nb >= 0 then nb
++    else 0
++
++let nCLuma (e: int) (b: int) = nCFrom (nnzLuma e (blkX b - 1) (blkY b)) (nnzLuma e (blkX b) (blkY b - 1))
++let nCChroma (e: int) (c: int) (b: int) =
++    nCFrom (nnzChroma e c ((b &&& 1) - 1) (b >>> 1)) (nnzChroma e c (b &&& 1) ((b >>> 1) - 1))
++
++// ---------------------------------------------------------------------------
++// CAVLC residual_block: n coefficients in scan order at ENC_SCAN.
++// nC = -1 for chroma DC.  Returns TotalCoeff.
++// ---------------------------------------------------------------------------
++let cavlcLevel (e: int) (lev: int) (sl: int) (adj: int) =
++    let a = h264Abs lev
++    let code0 = if lev > 0 then 2 * lev - 2 else 0 - 2 * lev - 1
++    let code = code0 - adj
++    if sl = 0 then
++        if code < 14 then
++            bsBits e (code + 1) 1
++        elif code < 30 then
++            bsBits e 15 1
++            bsBits e 4 (code - 14)
++        else
++            bsBits e 16 1
++            bsBits e 12 (code - 30)
++    else
++        if code < (15 <<< sl) then
++            bsBits e ((code >>> sl) + 1) 1
++            bsBits e sl (code &&& ((1 <<< sl) - 1))
++        else
++            bsBits e 16 1
++            bsBits e 12 (code - (15 <<< sl))
++    let s1 = if sl = 0 then 1 else sl
++    if a > (3 <<< (s1 - 1)) && s1 < 6 then s1 + 1 else s1
++
++let cavlcBlock (e: int) (n: int) (nC: int) =
++    let mutable total = 0
++    let mutable last = -1
++    let mutable i = 0
++    while i < n do
++        if eRd e ENC_SCAN i <> 0 then
++            total <- total + 1
++            last <- i
++        i <- i + 1
++    let tab = if nC < 0 then 4 elif nC < 2 then 0 elif nC < 4 then 1 elif nC < 8 then 2 else 3
++    if total = 0 then
++        bsVlc e h264CoeffTok.[tab * 68]
++        0
++    else
++        // trailing ones (from the highest frequency down, at most 3)
++        let mutable t1 = 0
++        let mutable signs = 0
++        let mutable stop = 0
++        let mutable seen = 0
++        i <- last
++        while i >= 0 && stop = 0 do
++            let v = eRd e ENC_SCAN i
++            if v <> 0 then
++                if (v = 1 || v = -1) && t1 < 3 && seen = t1 then
++                    t1 <- t1 + 1
++                    signs <- (signs <<< 1) ||| (if v < 0 then 1 else 0)
++                else stop <- 1
++                seen <- seen + 1
++            i <- i - 1
++        bsVlc e h264CoeffTok.[tab * 68 + total * 4 + t1]
++        if t1 > 0 then bsBits e t1 signs
++        // remaining levels, highest frequency first
++        let mutable sl = if total > 10 && t1 < 3 then 1 else 0
++        let mutable k = 0
++        i <- last
++        while i >= 0 do
++            let v = eRd e ENC_SCAN i
++            if v <> 0 then
++                if k >= t1 then
++                    sl <- cavlcLevel e v sl (if k = t1 && t1 < 3 then 2 else 0)
++                k <- k + 1
++            i <- i - 1
++        let tz = last + 1 - total
++        if total < n then
++            if nC < 0 then bsVlc e h264TotZerosDc.[(total - 1) * 4 + tz]
++            else bsVlc e h264TotZeros.[(total - 1) * 16 + tz]
++        // run_before
++        let mutable zl = tz
++        let mutable left = total
++        i <- last
++        while i >= 0 && zl > 0 && left > 1 do
++            if eRd e ENC_SCAN i <> 0 then
++                let mutable run = 0
++                let mutable j = i - 1
++                while j >= 0 && eRd e ENC_SCAN j = 0 do
++                    run <- run + 1
++                    j <- j - 1
++                let r = if zl > 7 then 6 else zl - 1
++                bsVlc e h264RunBefore.[r * 16 + run]
++                zl <- zl - run
++                left <- left - 1
++            i <- i - 1
++        total
++
++// Load a 4x4 level block (raster, 16 slots at src) into ENC_SCAN in zig-zag
++// order starting at scan index `start` (1 for AC blocks); returns count.
++let scanLoad (e: int) (src: int) (start: int) =
++    let mutable i = start
++    while i < 16 do
++        eWr e ENC_SCAN (i - start) (ptrRead64 (src + h264Zz.[i] * 8))
++        i <- i + 1
++    16 - start
++
++let nnzCount (e: int) (n: int) =
++    let mutable c = 0
++    let mutable i = 0
++    while i < n do
++        if eRd e ENC_SCAN i <> 0 then c <- c + 1
++        i <- i + 1
++    c
++
++// ---------------------------------------------------------------------------
++// Transforms and quantisation
++// ---------------------------------------------------------------------------
++// class of a raster position: 0 = (even,even), 1 = (odd,odd), 2 = other
++let posClass (p: int) =
++    let x = p &&& 3
++    let y = p >>> 2
++    if (x &&& 1) = 0 && (y &&& 1) = 0 then 0
++    elif (x &&& 1) = 1 && (y &&& 1) = 1 then 1
++    else 2
++
++// forward core transform of 16 values at a (in place)
++let fdct4 (a: int) =
++    let mutable i = 0
++    while i < 4 do
++        let r = a + i * 32
++        let x0 = ptrRead64 r
++        let x1 = ptrRead64 (r + 8)
++        let x2 = ptrRead64 (r + 16)
++        let x3 = ptrRead64 (r + 24)
++        let s0 = x0 + x3
++        let s1 = x1 + x2
++        let d0 = x0 - x3
++        let d1 = x1 - x2
++        ptrWrite64 r (s0 + s1)
++        ptrWrite64 (r + 8) (2 * d0 + d1)
++        ptrWrite64 (r + 16) (s0 - s1)
++        ptrWrite64 (r + 24) (d0 - 2 * d1)
++        i <- i + 1
++    i <- 0
++    while i < 4 do
++        let c = a + i * 8
++        let x0 = ptrRead64 c
++        let x1 = ptrRead64 (c + 32)
++        let x2 = ptrRead64 (c + 64)
++        let x3 = ptrRead64 (c + 96)
++        let s0 = x0 + x3
++        let s1 = x1 + x2
++        let d0 = x0 - x3
++        let d1 = x1 - x2
++        ptrWrite64 c (s0 + s1)
++        ptrWrite64 (c + 32) (2 * d0 + d1)
++        ptrWrite64 (c + 64) (s0 - s1)
++        ptrWrite64 (c + 96) (d0 - 2 * d1)
++        i <- i + 1
++
++// inverse core transform (8.5.12.2) of 16 dequantised values at a, in place,
++// result = (x + 32) >> 6
++let idct4 (a: int) =
++    let mutable i = 0
++    while i < 4 do
++        let r = a + i * 32
++        let d0 = ptrRead64 r
++        let d1 = ptrRead64 (r + 8)
++        let d2 = ptrRead64 (r + 16)
++        let d3 = ptrRead64 (r + 24)
++        let ee = d0 + d2
++        let f = d0 - d2
++        let g = (d1 >>> 1) - d3
++        let h = d1 + (d3 >>> 1)
++        ptrWrite64 r (ee + h)
++        ptrWrite64 (r + 8) (f + g)
++        ptrWrite64 (r + 16) (f - g)
++        ptrWrite64 (r + 24) (ee - h)
++        i <- i + 1
++    i <- 0
++    while i < 4 do
++        let c = a + i * 8
++        let d0 = ptrRead64 c
++        let d1 = ptrRead64 (c + 32)
++        let d2 = ptrRead64 (c + 64)
++        let d3 = ptrRead64 (c + 96)
++        let ee = d0 + d2
++        let f = d0 - d2
++        let g = (d1 >>> 1) - d3
++        let h = d1 + (d3 >>> 1)
++        ptrWrite64 c ((ee + h + 32) >>> 6)
++        ptrWrite64 (c + 32) ((f + g + 32) >>> 6)
++        ptrWrite64 (c + 64) ((f - g + 32) >>> 6)
++        ptrWrite64 (c + 96) ((ee - h + 32) >>> 6)
++        i <- i + 1
++
++// 4x4 Hadamard (luma DC), in place, no scaling
++let hadamard4 (a: int) =
++    let mutable i = 0
++    while i < 4 do
++        let r = a + i * 32
++        let x0 = ptrRead64 r
++        let x1 = ptrRead64 (r + 8)
++        let x2 = ptrRead64 (r + 16)
++        let x3 = ptrRead64 (r + 24)
++        ptrWrite64 r (x0 + x1 + x2 + x3)
++        ptrWrite64 (r + 8) (x0 + x1 - x2 - x3)
++        ptrWrite64 (r + 16) (x0 - x1 - x2 + x3)
++        ptrWrite64 (r + 24) (x0 - x1 + x2 - x3)
++        i <- i + 1
++    i <- 0
++    while i < 4 do
++        let c = a + i * 8
++        let x0 = ptrRead64 c
++        let x1 = ptrRead64 (c + 32)
++        let x2 = ptrRead64 (c + 64)
++        let x3 = ptrRead64 (c + 96)
++        ptrWrite64 c (x0 + x1 + x2 + x3)
++        ptrWrite64 (c + 32) (x0 + x1 - x2 - x3)
++        ptrWrite64 (c + 64) (x0 - x1 - x2 + x3)
++        ptrWrite64 (c + 96) (x0 - x1 + x2 - x3)
++        i <- i + 1
++
++let quantOne (w: int) (mf: int) (qbits: int) (f: int) =
++    if w >= 0 then (w * mf + f) >>> qbits
++    else 0 - (((0 - w) * mf + f) >>> qbits)
++
++// quantise AC (or all, start = 0) of a 4x4 block: coef at src -> levels at dst
++let quant4 (src: int) (dst: int) (qp: int) (intra: int) (start: int) =
++    let qm = (qp % 6) * 3
++    let qbits = 15 + qp / 6
++    let f = if intra = 1 then (1 <<< qbits) / 3 else (1 <<< qbits) / 6
++    ptrWrite64 dst 0
++    let mutable p = start
++    while p < 16 do
++        ptrWrite64 (dst + p * 8) (quantOne (ptrRead64 (src + p * 8)) h264Mf.[qm + posClass p] qbits f)
++        p <- p + 1
++
++// dequantise levels (raster) into dst; AC only when start = 1 (dst[0] kept)
++let dequant4 (src: int) (dst: int) (qp: int) (start: int) =
++    let qm = (qp % 6) * 3
++    let sh = qp / 6
++    let mutable p = start
++    while p < 16 do
++        ptrWrite64 (dst + p * 8) ((ptrRead64 (src + p * 8) * h264Vs.[qm + posClass p]) <<< sh)
++        p <- p + 1
++
++let qpChroma (qp: int) = if qp < 30 then qp else h264QpcTab.[qp - 30]
++
++// ---------------------------------------------------------------------------
++// Pixel access
++// ---------------------------------------------------------------------------
++let inY (e: int) (x: int) (y: int) =
++    let w = eGet e ENC_VW
++    let h = eGet e ENC_VH
++    let xx = if x >= w then w - 1 else x
++    let yy = if y >= h then h - 1 else y
++    ptrRead8 (eGet e ENC_INY + yy * eGet e ENC_INSTR + xx)
++// c = 0 Cb, 1 Cr; chroma coords
++let inC (e: int) (c: int) (x: int) (y: int) =
++    let w = eGet e ENC_VW / 2
++    let h = eGet e ENC_VH / 2
++    let xx = if x >= w then w - 1 else x
++    let yy = if y >= h then h - 1 else y
++    ptrRead8 (eGet e ENC_INUV + yy * eGet e ENC_INSTR + xx * 2 + c)
++let recY (e: int) (x: int) (y: int) = ptrRead8 (eGet e ENC_CURY + y * eGet e ENC_W + x)
++let recC (e: int) (c: int) (x: int) (y: int) = ptrRead8 (eGet e ENC_CURUV + y * eGet e ENC_W + x * 2 + c)
++let refY (e: int) (x: int) (y: int) =
++    let xx = h264Clip 0 (eGet e ENC_W - 1) x
++    let yy = h264Clip 0 (eGet e ENC_H - 1) y
++    ptrRead8 (eGet e ENC_REFY + yy * eGet e ENC_W + xx)
++let refC (e: int) (c: int) (x: int) (y: int) =
++    let xx = h264Clip 0 (eGet e ENC_W / 2 - 1) x
++    let yy = h264Clip 0 (eGet e ENC_H / 2 - 1) y
++    ptrRead8 (eGet e ENC_REFUV + yy * eGet e ENC_W + xx * 2 + c)
++
++// ---------------------------------------------------------------------------
++// Intra prediction (into ENC_PY / ENC_PU / ENC_PV)
++// ---------------------------------------------------------------------------
++// mode 0 V, 1 H, 2 DC
++let predLuma16 (e: int) (mode: int) =
++    let x0 = eGet e ENC_MBX * 16
++    let y0 = eGet e ENC_MBY * 16
++    let hasT = if y0 > 0 then 1 else 0
++    let hasL = if x0 > 0 then 1 else 0
++    let mutable dc = 128
++    if mode = 2 then
++        let mutable st = 0
++        let mutable sl = 0
++        let mutable i = 0
++        while i < 16 do
++            if hasT = 1 then st <- st + recY e (x0 + i) (y0 - 1)
++            if hasL = 1 then sl <- sl + recY e (x0 - 1) (y0 + i)
++            i <- i + 1
++        dc <- (if hasT = 1 && hasL = 1 then (st + sl + 16) >>> 5
++               elif hasT = 1 then (st + 8) >>> 4
++               elif hasL = 1 then (sl + 8) >>> 4
++               else 128)
++    let mutable y = 0
++    while y < 16 do
++        let mutable x = 0
++        while x < 16 do
++            let v = if mode = 0 then recY e (x0 + x) (y0 - 1) elif mode = 1 then recY e (x0 - 1) (y0 + y) else dc
++            eWr e ENC_PY (y * 16 + x) v
++            x <- x + 1
++        y <- y + 1
++
++let chromaDcBlk (e: int) (c: int) (bx: int) (by: int) =
++    // neighbours are the MB's top row / left column (8.3.4.1-3), not the
++    // samples next to the 4x4 block inside the MB
++    let mx0 = eGet e ENC_MBX * 8
++    let my0 = eGet e ENC_MBY * 8
++    let hasT = if my0 > 0 then 1 else 0
++    let hasL = if mx0 > 0 then 1 else 0
++    let mutable st = 0
++    let mutable sl = 0
++    let mutable i = 0
++    while i < 4 do
++        if hasT = 1 then st <- st + recC e c (mx0 + bx * 4 + i) (my0 - 1)
++        if hasL = 1 then sl <- sl + recC e c (mx0 - 1) (my0 + by * 4 + i)
++        i <- i + 1
++    if (bx = 0 && by = 0) || (bx = 1 && by = 1) then
++        if hasT = 1 && hasL = 1 then (st + sl + 4) >>> 3
++        elif hasL = 1 then (sl + 2) >>> 2
++        elif hasT = 1 then (st + 2) >>> 2
++        else 128
++    elif by = 0 then
++        if hasT = 1 then (st + 2) >>> 2
++        elif hasL = 1 then (sl + 2) >>> 2
++        else 128
++    else
++        if hasL = 1 then (sl + 2) >>> 2
++        elif hasT = 1 then (st + 2) >>> 2
++        else 128
++
++let predChromaDc (e: int) =
++    let mutable c = 0
++    while c < 2 do
++        let po = if c = 0 then ENC_PU else ENC_PV
++        let mutable b = 0
++        while b < 4 do
++            let bx = b &&& 1
++            let by = b >>> 1
++            let dc = chromaDcBlk e c bx by
++            let mutable y = 0
++            while y < 4 do
++                let mutable x = 0
++                while x < 4 do
++                    eWr e po ((by * 4 + y) * 8 + bx * 4 + x) dc
++                    x <- x + 1
++                y <- y + 1
++            b <- b + 1
++        c <- c + 1
++
++// SAD of the source MB against ENC_PY
++let sadPredY (e: int) =
++    let x0 = eGet e ENC_MBX * 16
++    let y0 = eGet e ENC_MBY * 16
++    let mutable s = 0
++    let mutable y = 0
++    while y < 16 do
++        let mutable x = 0
++        while x < 16 do
++            s <- s + h264Abs (inY e (x0 + x) (y0 + y) - eRd e ENC_PY (y * 16 + x))
++            x <- x + 1
++        y <- y + 1
++    s
++
++// best intra16 mode by SAD; leaves its prediction in ENC_PY; returns SAD
++let pickIntra16 (e: int) =
++    let hasT = if eGet e ENC_MBY > 0 then 1 else 0
++    let hasL = if eGet e ENC_MBX > 0 then 1 else 0
++    let mutable best = 2
++    predLuma16 e 2
++    let mutable bs = sadPredY e
++    if hasT = 1 then
++        predLuma16 e 0
++        let s = sadPredY e
++        if s < bs then
++            bs <- s
++            best <- 0
++    if hasL = 1 then
++        predLuma16 e 1
++        let s = sadPredY e
++        if s < bs then
++            bs <- s
++            best <- 1
++    if best <> 1 || hasL = 0 then predLuma16 e best
++    eSet e ENC_LMODE best
++    bs
++
++// ---------------------------------------------------------------------------
++// Motion compensation (full-pel luma, 1/8-pel bilinear chroma)
++// mvx, mvy in quarter-pel units, multiples of 4
++// ---------------------------------------------------------------------------
++let mcPredict (e: int) (mvx: int) (mvy: int) =
++    let x0 = eGet e ENC_MBX * 16 + (mvx >>> 2)
++    let y0 = eGet e ENC_MBY * 16 + (mvy >>> 2)
++    let mutable y = 0
++    while y < 16 do
++        let mutable x = 0
++        while x < 16 do
++            eWr e ENC_PY (y * 16 + x) (refY e (x0 + x) (y0 + y))
++            x <- x + 1
++        y <- y + 1
++    let cx0 = eGet e ENC_MBX * 8 + (mvx >>> 3)
++    let cy0 = eGet e ENC_MBY * 8 + (mvy >>> 3)
++    let fx = mvx &&& 7
++    let fy = mvy &&& 7
++    let mutable c = 0
++    while c < 2 do
++        let po = if c = 0 then ENC_PU else ENC_PV
++        y <- 0
++        while y < 8 do
++            let mutable x = 0
++            while x < 8 do
++                let a = refC e c (cx0 + x) (cy0 + y)
++                let b = refC e c (cx0 + x + 1) (cy0 + y)
++                let cc = refC e c (cx0 + x) (cy0 + y + 1)
++                let d = refC e c (cx0 + x + 1) (cy0 + y + 1)
++                let v = ((8 - fx) * (8 - fy) * a + fx * (8 - fy) * b + (8 - fx) * fy * cc + fx * fy * d + 32) >>> 6
++                eWr e po (y * 8 + x) v
++                x <- x + 1
++            y <- y + 1
++        c <- c + 1
++
++// luma SAD of the source MB against the reference at full-pel offset (dx, dy)
++// stops early once above `limit`
++let sadRef (e: int) (dx: int) (dy: int) (limit: int) =
++    let x0 = eGet e ENC_MBX * 16
++    let y0 = eGet e ENC_MBY * 16
++    let mutable s = 0
++    let mutable y = 0
++    while y < 16 && s <= limit do
++        let mutable x = 0
++        while x < 16 do
++            s <- s + h264Abs (inY e (x0 + x) (y0 + y) - refY e (x0 + x + dx) (y0 + y + dy))
++            x <- x + 1
++        y <- y + 1
++    s
++
++// ---------------------------------------------------------------------------
++// MV prediction (8.4.1.3) for a 16x16 partition, ref 0
++// neighbour: returns 1 if available; writes its mv/ref into ENC_T1[0..2]
++// ---------------------------------------------------------------------------
++let nbLoad (e: int) (mx: int) (my: int) (slot: int) =
++    let k = mbKind e mx my
++    if mx < 0 || my < 0 || mx >= eGet e ENC_MBW || k = 0 then
++        eWr e ENC_T1 (slot * 3) 0
++        eWr e ENC_T1 (slot * 3 + 1) 0
++        eWr e ENC_T1 (slot * 3 + 2) (-1)
++        0
++    elif k = 1 then
++        eWr e ENC_T1 (slot * 3) 0
++        eWr e ENC_T1 (slot * 3 + 1) 0
++        eWr e ENC_T1 (slot * 3 + 2) (-1)
++        1
++    else
++        eWr e ENC_T1 (slot * 3) (mbMvx e mx my)
++        eWr e ENC_T1 (slot * 3 + 1) (mbMvy e mx my)
++        eWr e ENC_T1 (slot * 3 + 2) 0
++        1
++
++// fills ENC_T1 slots 0 (A), 1 (B), 2 (C or D); returns availability bits A|B<<1|C<<2
++let nbAll (e: int) =
++    let mx = eGet e ENC_MBX
++    let my = eGet e ENC_MBY
++    let a = nbLoad e (mx - 1) my 0
++    let b = nbLoad e mx (my - 1) 1
++    let mutable c = nbLoad e (mx + 1) (my - 1) 2
++    if c = 0 then c <- nbLoad e (mx - 1) (my - 1) 2
++    a ||| (b <<< 1) ||| (c <<< 2)
++
++// predicted mv component comp (0 x, 1 y) after nbAll
++let mvPred (e: int) (av: int) (comp: int) =
++    let ra = eRd e ENC_T1 2
++    let rb = eRd e ENC_T1 5
++    let rc = eRd e ENC_T1 8
++    if (av &&& 6) = 0 && (av &&& 1) = 1 then eRd e ENC_T1 comp
++    else
++        let na = if ra = 0 then 1 else 0
++        let nb = if rb = 0 then 1 else 0
++        let nc = if rc = 0 then 1 else 0
++        if na + nb + nc = 1 then
++            if na = 1 then eRd e ENC_T1 comp
++            elif nb = 1 then eRd e ENC_T1 (3 + comp)
++            else eRd e ENC_T1 (6 + comp)
++        else h264Med (eRd e ENC_T1 comp) (eRd e ENC_T1 (3 + comp)) (eRd e ENC_T1 (6 + comp))
++
++// P_Skip mv (8.4.1.1): writes ENC_T0[0..1]
++let skipMv (e: int) =
++    let av = nbAll e
++    let zeroA = if eRd e ENC_T1 2 = 0 && eRd e ENC_T1 0 = 0 && eRd e ENC_T1 1 = 0 then 1 else 0
++    let zeroB = if eRd e ENC_T1 5 = 0 && eRd e ENC_T1 3 = 0 && eRd e ENC_T1 4 = 0 then 1 else 0
++    if (av &&& 1) = 0 || (av &&& 2) = 0 || zeroA = 1 || zeroB = 1 then
++        eWr e ENC_T0 0 0
++        eWr e ENC_T0 1 0
++    else
++        eWr e ENC_T0 0 (mvPred e av 0)
++        eWr e ENC_T0 1 (mvPred e av 1)
++
++// ---------------------------------------------------------------------------
++// Residual: luma (16 blocks), chroma; transform + quant + recon
++// ---------------------------------------------------------------------------
++// residual of luma block b (source - ENC_PY) into coefficients ENC_CL + b*128, transformed
++let lumaFwd (e: int) (b: int) =
++    let bx = blkX b * 4
++    let by = blkY b * 4
++    let x0 = eGet e ENC_MBX * 16 + bx
++    let y0 = eGet e ENC_MBY * 16 + by
++    let dst = e + ENC_CL + b * 128
++    let mutable y = 0
++    while y < 4 do
++        let mutable x = 0
++        while x < 4 do
++            ptrWrite64 (dst + (y * 4 + x) * 8) (inY e (x0 + x) (y0 + y) - eRd e ENC_PY ((by + y) * 16 + bx + x))
++            x <- x + 1
++        y <- y + 1
++    fdct4 dst
++
++// write recon of luma block b: dequantised coefficients at ENC_RES (already with DC) + prediction
++let lumaRecon (e: int) (b: int) =
++    let bx = blkX b * 4
++    let by = blkY b * 4
++    let x0 = eGet e ENC_MBX * 16 + bx
++    let y0 = eGet e ENC_MBY * 16 + by
++    let r = e + ENC_RES
++    idct4 r
++    let w = eGet e ENC_W
++    let cur = eGet e ENC_CURY
++    let mutable y = 0
++    while y < 4 do
++        let mutable x = 0
++        while x < 4 do
++            let v = h264Clip8 (eRd e ENC_PY ((by + y) * 16 + bx + x) + ptrRead64 (r + (y * 4 + x) * 8))
++            ptrWrite8 (cur + (y0 + y) * w + x0 + x) v
++            x <- x + 1
++        y <- y + 1
++
++// count of nonzero levels in luma block b's AC (start 1) or all (start 0)
++let lumaNz (e: int) (b: int) (start: int) =
++    let src = e + ENC_LL + b * 128
++    let mutable c = 0
++    let mutable p = start
++    while p < 16 do
++        if ptrRead64 (src + p * 8) <> 0 then c <- c + 1
++        p <- p + 1
++    c
++
++// Intra16x16 luma: DC Hadamard + AC; sets per-block levels and the DC levels.
++// returns cbp luma (0 or 15)
++let lumaIntra16 (e: int) =
++    let qp = eGet e ENC_QP
++    let mutable b = 0
++    while b < 16 do
++        lumaFwd e b
++        quant4 (e + ENC_CL + b * 128) (e + ENC_LL + b * 128) qp 1 1
++        b <- b + 1
++    // DC: gather (raster of blocks), Hadamard, /2, quantise
++    let mutable i = 0
++    while i < 16 do
++        let bb = blkOf (i &&& 3) (i >>> 2)
++        eWr e ENC_T0 i (ptrRead64 (e + ENC_CL + bb * 128))
++        i <- i + 1
++    hadamard4 (e + ENC_T0)
++    let qm = (qp % 6) * 3
++    let qbits = 16 + qp / 6
++    let f = (1 <<< qbits) / 3
++    i <- 0
++    while i < 16 do
++        eWr e ENC_DC i (quantOne (eRd e ENC_T0 i >>> 1) h264Mf.[qm] qbits f)
++        i <- i + 1
++    let mutable ac = 0
++    b <- 0
++    while b < 16 do
++        if lumaNz e b 1 > 0 then ac <- 1
++        b <- b + 1
++    // recon: inverse DC
++    i <- 0
++    while i < 16 do
++        eWr e ENC_T0 i (eRd e ENC_DC i)
++        i <- i + 1
++    hadamard4 (e + ENC_T0)
++    let ls = h264Vs.[qm] * 16
++    i <- 0
++    while i < 16 do
++        let c = eRd e ENC_T0 i
++        let d = if qp >= 36 then (c * ls) <<< (qp / 6 - 6) else (c * ls + (1 <<< (5 - qp / 6))) >>> (6 - qp / 6)
++        eWr e ENC_T0 i d
++        i <- i + 1
++    b <- 0
++    while b < 16 do
++        let r = e + ENC_RES
++        if ac = 0 then
++            let mutable p = 1
++            while p < 16 do
++                ptrWrite64 (r + p * 8) 0
++                p <- p + 1
++        else dequant4 (e + ENC_LL + b * 128) r qp 1
++        ptrWrite64 r (eRd e ENC_T0 (blkX b + blkY b * 4))
++        lumaRecon e b
++        b <- b + 1
++    if ac = 1 then 15 else 0
++
++// Inter luma: 4x4 blocks with their DC; returns cbp luma bits (per 8x8)
++let lumaInter (e: int) =
++    let qp = eGet e ENC_QP
++    let mutable cbp = 0
++    let mutable b = 0
++    while b < 16 do
++        lumaFwd e b
++        quant4 (e + ENC_CL + b * 128) (e + ENC_LL + b * 128) qp 0 0
++        if lumaNz e b 0 > 0 then cbp <- cbp ||| (1 <<< (b >>> 2))
++        b <- b + 1
++    b <- 0
++    while b < 16 do
++        let r = e + ENC_RES
++        if (cbp &&& (1 <<< (b >>> 2))) = 0 then
++            let mutable p = 0
++            while p < 16 do
++                ptrWrite64 (e + ENC_LL + b * 128 + p * 8) 0
++                ptrWrite64 (r + p * 8) 0
++                p <- p + 1
++        else dequant4 (e + ENC_LL + b * 128) r qp 0
++        lumaRecon e b
++        b <- b + 1
++    cbp
++
++// chroma comp c (0 Cb, 1 Cr), intra flag for rounding; returns 2 if AC, 1 if DC only, 0 none
++let chromaFwd (e: int) (c: int) (intra: int) =
++    let po = if c = 0 then ENC_PU else ENC_PV
++    let qpc = eGet e ENC_QPC
++    let cx0 = eGet e ENC_MBX * 8
++    let cy0 = eGet e ENC_MBY * 8
++    let mutable b = 0
++    let mutable ac = 0
++    while b < 4 do
++        let bx = (b &&& 1) * 4
++        let by = (b >>> 1) * 4
++        let dst = e + ENC_CC + (c * 4 + b) * 128
++        let mutable y = 0
++        while y < 4 do
++            let mutable x = 0
++            while x < 4 do
++                ptrWrite64 (dst + (y * 4 + x) * 8) (inC e c (cx0 + bx + x) (cy0 + by + y) - eRd e po ((by + y) * 8 + bx + x))
++                x <- x + 1
++            y <- y + 1
++        fdct4 dst
++        let lv = e + ENC_CLV + (c * 4 + b) * 128
++        quant4 dst lv qpc intra 1
++        let mutable p = 1
++        while p < 16 do
++            if ptrRead64 (lv + p * 8) <> 0 then ac <- 1
++            p <- p + 1
++        b <- b + 1
++    // DC 2x2
++    let d0 = ptrRead64 (e + ENC_CC + (c * 4) * 128)
++    let d1 = ptrRead64 (e + ENC_CC + (c * 4 + 1) * 128)
++    let d2 = ptrRead64 (e + ENC_CC + (c * 4 + 2) * 128)
++    let d3 = ptrRead64 (e + ENC_CC + (c * 4 + 3) * 128)
++    let qm = (qpc % 6) * 3
++    let qbits = 16 + qpc / 6
++    let f = if intra = 1 then (1 <<< qbits) / 3 else (1 <<< qbits) / 6
++    eWr e ENC_CDC (c * 4) (quantOne (d0 + d1 + d2 + d3) h264Mf.[qm] qbits f)
++    eWr e ENC_CDC (c * 4 + 1) (quantOne (d0 - d1 + d2 - d3) h264Mf.[qm] qbits f)
++    eWr e ENC_CDC (c * 4 + 2) (quantOne (d0 + d1 - d2 - d3) h264Mf.[qm] qbits f)
++    eWr e ENC_CDC (c * 4 + 3) (quantOne (d0 - d1 - d2 + d3) h264Mf.[qm] qbits f)
++    let mutable dc = 0
++    let mutable i = 0
++    while i < 4 do
++        if eRd e ENC_CDC (c * 4 + i) <> 0 then dc <- 1
++        i <- i + 1
++    if ac = 1 then 2 elif dc = 1 then 1 else 0
++
++// chroma recon given cbp chroma (applies to both components)
++let chromaRecon (e: int) (c: int) (cbpc: int) =
++    let po = if c = 0 then ENC_PU else ENC_PV
++    let qpc = eGet e ENC_QPC
++    let qm = (qpc % 6) * 3
++    let c0 = if cbpc > 0 then eRd e ENC_CDC (c * 4) else 0
++    let c1 = if cbpc > 0 then eRd e ENC_CDC (c * 4 + 1) else 0
++    let c2 = if cbpc > 0 then eRd e ENC_CDC (c * 4 + 2) else 0
++    let c3 = if cbpc > 0 then eRd e ENC_CDC (c * 4 + 3) else 0
++    let ls = h264Vs.[qm] * 16
++    let sh = qpc / 6
++    eWr e ENC_T0 0 ((((c0 + c1 + c2 + c3) * ls) <<< sh) >>> 5)
++    eWr e ENC_T0 1 ((((c0 - c1 + c2 - c3) * ls) <<< sh) >>> 5)
++    eWr e ENC_T0 2 ((((c0 + c1 - c2 - c3) * ls) <<< sh) >>> 5)
++    eWr e ENC_T0 3 ((((c0 - c1 - c2 + c3) * ls) <<< sh) >>> 5)
++    let w = eGet e ENC_W
++    let cur = eGet e ENC_CURUV
++    let cx0 = eGet e ENC_MBX * 8
++    let cy0 = eGet e ENC_MBY * 8
++    let mutable b = 0
++    while b < 4 do
++        let lv = e + ENC_CLV + (c * 4 + b) * 128
++        let r = e + ENC_RES
++        if cbpc = 2 then dequant4 lv r qpc 1
++        else
++            let mutable p = 1
++            while p < 16 do
++                ptrWrite64 (lv + p * 8) 0
++                ptrWrite64 (r + p * 8) 0
++                p <- p + 1
++        ptrWrite64 r (eRd e ENC_T0 b)
++        idct4 r
++        let bx = (b &&& 1) * 4
++        let by = (b >>> 1) * 4
++        let mutable y = 0
++        while y < 4 do
++            let mutable x = 0
++            while x < 4 do
++                let v = h264Clip8 (eRd e po ((by + y) * 8 + bx + x) + ptrRead64 (r + (y * 4 + x) * 8))
++                ptrWrite8 (cur + (cy0 + by + y) * w + (cx0 + bx + x) * 2 + c) v
++                x <- x + 1
++            y <- y + 1
++        b <- b + 1
++
++// copy the prediction straight to recon (skip / no residual)
++let reconFromPred (e: int) =
++    let w = eGet e ENC_W
++    let x0 = eGet e ENC_MBX * 16
++    let y0 = eGet e ENC_MBY * 16
++    let cur = eGet e ENC_CURY
++    let mutable y = 0
++    while y < 16 do
++        let mutable x = 0
++        while x < 16 do
++            ptrWrite8 (cur + (y0 + y) * w + x0 + x) (eRd e ENC_PY (y * 16 + x))
++            x <- x + 1
++        y <- y + 1
++    let cuv = eGet e ENC_CURUV
++    y <- 0
++    while y < 8 do
++        let mutable x = 0
++        while x < 8 do
++            ptrWrite8 (cuv + (y0 / 2 + y) * w + (x0 / 2 + x) * 2) (eRd e ENC_PU (y * 8 + x))
++            ptrWrite8 (cuv + (y0 / 2 + y) * w + (x0 / 2 + x) * 2 + 1) (eRd e ENC_PV (y * 8 + x))
++            x <- x + 1
++        y <- y + 1
++
++// ---------------------------------------------------------------------------
++// MB syntax
++// ---------------------------------------------------------------------------
++let mbClearNnz (e: int) =
++    let mi = mbInfo e (eGet e ENC_MBX) (eGet e ENC_MBY)
++    let mutable i = 0
++    while i < 24 do
++        ptrWrite8 (mi + i) 0
++        i <- i + 1
++
++let mbSetKind (e: int) (k: int) (mvx: int) (mvy: int) =
++    let mi = mbInfo e (eGet e ENC_MBX) (eGet e ENC_MBY)
++    ptrWrite8 (mi + 24) k
++    ptrWrite16 (mi + 26) (mvx &&& 0xFFFF)
++    ptrWrite16 (mi + 28) (mvy &&& 0xFFFF)
++
++let flushSkip (e: int) =
++    if eGet e ENC_ISP = 1 then
++        bsUe e (eGet e ENC_SKIP)
++        eSet e ENC_SKIP 0
++
++// chroma residual syntax (DC both, then AC both when cbpc = 2)
++let writeChroma (e: int) (cbpc: int) =
++    let mi = mbInfo e (eGet e ENC_MBX) (eGet e ENC_MBY)
++    if cbpc > 0 then
++        let mutable c = 0
++        while c < 2 do
++            let mutable i = 0
++            while i < 4 do
++                eWr e ENC_SCAN i (eRd e ENC_CDC (c * 4 + i))
++                i <- i + 1
++            cavlcBlock e 4 (-1) |> ignore
++            c <- c + 1
++    if cbpc = 2 then
++        let mutable c = 0
++        while c < 2 do
++            let mutable b = 0
++            while b < 4 do
++                let nC = nCChroma e c b
++                scanLoad e (e + ENC_CLV + (c * 4 + b) * 128) 1 |> ignore
++                let t = cavlcBlock e 15 nC
++                ptrWrite8 (mi + 16 + c * 4 + b) t
++                b <- b + 1
++            c <- c + 1
++
++let writeIntra16 (e: int) (cbpl: int) (cbpc: int) =
++    flushSkip e
++    let mi = mbInfo e (eGet e ENC_MBX) (eGet e ENC_MBY)
++    let mt = 1 + eGet e ENC_LMODE + 4 * cbpc + (if cbpl = 15 then 12 else 0)
++    bsUe e (if eGet e ENC_ISP = 1 then mt + 5 else mt)
++    bsUe e 0                 // intra_chroma_pred_mode: DC
++    bsSe e 0                 // mb_qp_delta
++    // DC (nC of block 0)
++    let mutable i = 0
++    while i < 16 do
++        eWr e ENC_SCAN i (eRd e ENC_DC (h264Zz.[i]))
++        i <- i + 1
++    cavlcBlock e 16 (nCLuma e 0) |> ignore
++    if cbpl = 15 then
++        let mutable b = 0
++        while b < 16 do
++            let nC = nCLuma e b
++            scanLoad e (e + ENC_LL + b * 128) 1 |> ignore
++            let t = cavlcBlock e 15 nC
++            ptrWrite8 (mi + b) t
++            b <- b + 1
++    writeChroma e cbpc
++
++let writeInter (e: int) (mvdx: int) (mvdy: int) (cbpl: int) (cbpc: int) =
++    flushSkip e
++    let mi = mbInfo e (eGet e ENC_MBX) (eGet e ENC_MBY)
++    bsUe e 0                 // P_L0_16x16
++    bsSe e mvdx
++    bsSe e mvdy
++    let cbp = cbpl ||| (cbpc <<< 4)
++    bsUe e h264CbpInter.[cbp]
++    if cbp <> 0 then
++        bsSe e 0             // mb_qp_delta
++        let mutable b = 0
++        while b < 16 do
++            if (cbpl &&& (1 <<< (b >>> 2))) <> 0 then
++                let nC = nCLuma e b
++                scanLoad e (e + ENC_LL + b * 128) 0 |> ignore
++                let t = cavlcBlock e 16 nC
++                ptrWrite8 (mi + b) t
++            b <- b + 1
++        writeChroma e cbpc
++
++// ---------------------------------------------------------------------------
++// MB coding
++// ---------------------------------------------------------------------------
++let codeIntraMb (e: int) =
++    mbClearNnz e
++    mbSetKind e 1 0 0
++    pickIntra16 e |> ignore
++    let cbpl = lumaIntra16 e
++    predChromaDc e
++    let a = chromaFwd e 0 1
++    let b = chromaFwd e 1 1
++    let cbpc = if a > b then a else b
++    chromaRecon e 0 cbpc
++    chromaRecon e 1 cbpc
++    writeIntra16 e cbpl cbpc
++    eSet e ENC_STATI (eGet e ENC_STATI + 1)
++
++// diamond search around (cx, cy) full-pel; returns best SAD, mv in ENC_T0[2..3] (full pel)
++let motionSearch (e: int) (sx: int) (sy: int) (start: int) =
++    let mutable bx = sx
++    let mutable by = sy
++    let mutable bs = start
++    let mutable iter = 0
++    let mutable moved = 1
++    let rng = 24
++    while moved = 1 && iter < 24 do
++        moved <- 0
++        iter <- iter + 1
++        let mutable k = 0
++        let cx = bx
++        let cy = by
++        while k < 4 do
++            let dx = cx + (if k = 0 then 1 elif k = 1 then -1 else 0)
++            let dy = cy + (if k = 2 then 1 elif k = 3 then -1 else 0)
++            if h264Abs dx <= rng && h264Abs dy <= rng then
++                let s = sadRef e dx dy bs
++                if s < bs then
++                    bs <- s
++                    bx <- dx
++                    by <- dy
++                    moved <- 1
++            k <- k + 1
++    eWr e ENC_T0 2 bx
++    eWr e ENC_T0 3 by
++    bs
++
++let codeInterMb (e: int) =
++    let mx = eGet e ENC_MBX
++    let my = eGet e ENC_MBY
++    mbClearNnz e
++    // P_Skip candidate
++    skipMv e
++    let smx = eRd e ENC_T0 0
++    let smy = eRd e ENC_T0 1
++    let sSad = if (smx &&& 3) = 0 && (smy &&& 3) = 0 then sadRef e (smx >>> 2) (smy >>> 2) 0x7FFFFFFF else 0x7FFFFFFF
++    let z = sadRef e 0 0 0x7FFFFFFF
++    // start from the better of 0 and the skip mv
++    let mutable stx = 0
++    let mutable sty = 0
++    let mutable st = z
++    if sSad < z then
++        stx <- smx >>> 2
++        sty <- smy >>> 2
++        st <- sSad
++    let inter = if st = 0 then 0 else motionSearch e stx sty st
++    let mvx = (if st = 0 then stx else eRd e ENC_T0 2) * 4
++    let mvy = (if st = 0 then sty else eRd e ENC_T0 3) * 4
++    // intra check for large residuals
++    let mutable useIntra = 0
++    if inter > 2048 then
++        let isad = pickIntra16 e
++        if isad + 512 < inter then useIntra <- 1
++    if useIntra = 1 then
++        codeIntraMb e
++    else
++        mbSetKind e 2 mvx mvy
++        mcPredict e mvx mvy
++        let cbpl = lumaInter e
++        let a = chromaFwd e 0 0
++        let b = chromaFwd e 1 0
++        let cbpc = if a > b then a else b
++        chromaRecon e 0 cbpc
++        chromaRecon e 1 cbpc
++        if cbpl = 0 && cbpc = 0 && mvx = smx && mvy = smy then
++            eSet e ENC_SKIP (eGet e ENC_SKIP + 1)
++            eSet e ENC_STATS (eGet e ENC_STATS + 1)
++        else
++            let av = nbAll e
++            let px = mvPred e av 0
++            let py = mvPred e av 1
++            writeInter e (mvx - px) (mvy - py) cbpl cbpc
++            eSet e ENC_STATP (eGet e ENC_STATP + 1)
++
++// ---------------------------------------------------------------------------
++// Public API
++// ---------------------------------------------------------------------------
++// Initialise a context at e (ENC_CTXBYTES zeroed by the caller).  mbi = per-MB
++// info region (h264MbInfoBytes), recon0/recon1 = two NV12 frames of
++// h264FrameBytes each (coded size, stride = coded width).
++let h264Init (e: int) (w: int) (h: int) (qp: int) (gop: int) (fpsN: int) (fpsD: int) =
++    eSet e ENC_VW w
++    eSet e ENC_VH h
++    eSet e ENC_W (h264CodedW w)
++    eSet e ENC_H (h264CodedH h)
++    eSet e ENC_MBW (h264CodedW w / 16)
++    eSet e ENC_MBH (h264CodedH h / 16)
++    eSet e ENC_QP (h264Clip 10 51 qp)
++    eSet e ENC_QPC (qpChroma (h264Clip 10 51 qp))
++    eSet e ENC_GOP (if gop < 1 then 1 else gop)
++    eSet e ENC_SINCE 0
++    eSet e ENC_FPSN (if fpsN < 1 then 30 else fpsN)
++    eSet e ENC_FPSD (if fpsD < 1 then 1 else fpsD)
++    eSet e ENC_IDRID 0
++    eSet e ENC_FNUM 0
++
++// (Re)bind the memory regions (the host test moves them; the OS sets them once).
++let h264Bind (e: int) (mbi: int) (rec0: int) (rec1: int) =
++    eSet e ENC_MBI mbi
++    eSet e ENC_REFY rec0
++    eSet e ENC_REFUV (rec0 + eGet e ENC_W * eGet e ENC_H)
++    eSet e ENC_CURY rec1
++    eSet e ENC_CURUV (rec1 + eGet e ENC_W * eGet e ENC_H)
++
++let h264ForceIdr (e: int) = eSet e ENC_SINCE 0
++
++// Which frame (0/1 = the rec0 / rec1 region given to h264Bind) holds the
++// latest recon (the next reference): after an encode, the regions swap.
++let h264SwapRefs (e: int) =
++    let y = eGet e ENC_REFY
++    let uv = eGet e ENC_REFUV
++    eSet e ENC_REFY (eGet e ENC_CURY)
++    eSet e ENC_REFUV (eGet e ENC_CURUV)
++    eSet e ENC_CURY y
++    eSet e ENC_CURUV uv
++
++// Encode one NV12 frame.  inY / inUV: plane addresses, stride in bytes (the
++// visible size given to h264Init).  out / cap: output room.  Returns the byte
++// count (Annex-B NALs: SPS + PPS before every IDR), or -1 on output overflow.
++// After the call the recon of this frame is the reference (ENC_REFY/UV).
++let h264EncodeFrame (e: int) (inYp: int) (inUVp: int) (stride: int) (out: int) (cap: int) =
++    eSet e ENC_INY inYp
++    eSet e ENC_INUV inUVp
++    eSet e ENC_INSTR stride
++    eSet e ENC_OUT out
++    eSet e ENC_OPOS 0
++    eSet e ENC_OCAP cap
++    eSet e ENC_OVF 0
++    eSet e ENC_SKIP 0
++    eSet e ENC_STATI 0
++    eSet e ENC_STATP 0
++    eSet e ENC_STATS 0
++    let idr = if eGet e ENC_SINCE = 0 then 1 else 0
++    if idr = 1 then
++        eSet e ENC_FNUM 0
++        h264WriteSps e
++        h264WritePps e
++    eSet e ENC_ISP (1 - idr)
++    h264WriteSliceHeader e idr
++    // MB info: mark everything unavailable, then fill in raster order
++    let nmb = eGet e ENC_MBW * eGet e ENC_MBH
++    let mutable i = 0
++    while i < nmb do
++        ptrWrite8 (eGet e ENC_MBI + i * 32 + 24) 0
++        i <- i + 1
++    let mutable my = 0
++    while my < eGet e ENC_MBH do
++        let mutable mx = 0
++        while mx < eGet e ENC_MBW do
++            eSet e ENC_MBX mx
++            eSet e ENC_MBY my
++            if idr = 1 then codeIntraMb e else codeInterMb e
++            mx <- mx + 1
++        my <- my + 1
++    if eGet e ENC_ISP = 1 && eGet e ENC_SKIP > 0 then flushSkip e
++    bsTrailing e
++    h264SwapRefs e
++    // next frame
++    let since = eGet e ENC_SINCE + 1
++    eSet e ENC_SINCE (if since >= eGet e ENC_GOP then 0 else since)
++    if idr = 1 then eSet e ENC_IDRID ((eGet e ENC_IDRID + 1) &&& 0xFFFF)
++    eSet e ENC_FNUM ((eGet e ENC_FNUM + 1) &&& 15)
++    if eGet e ENC_OVF = 1 then -1 else eGet e ENC_OPOS
++
++let h264LastIntraMbs (e: int) = eGet e ENC_STATI
++let h264LastInterMbs (e: int) = eGet e ENC_STATP
++let h264LastSkipMbs (e: int) = eGet e ENC_STATS
++
++// ---------------------------------------------------------------------------
++// Colour conversion (CPU reference = G4's bgra_nv12 GPU kernel, bit-exact):
++// BGRA8888 (premultiplied; alpha ignored) -> NV12, BT.709 limited range.
++// w, h even.  srcStride / dstStride in bytes.
++// ---------------------------------------------------------------------------
++let cscY (r: int) (g: int) (b: int) = ((47 * r + 157 * g + 16 * b + 128) >>> 8) + 16
++let cscU (r: int) (g: int) (b: int) = ((0 - 26 * r - 87 * g + 112 * b + 128) >>> 8) + 128
++let cscV (r: int) (g: int) (b: int) = ((112 * r - 102 * g - 10 * b + 128) >>> 8) + 128
++
++let bgraToNv12Rows (src: int) (sStride: int) (dY: int) (dUV: int) (dStride: int) (w: int) (y0: int) (y1: int) =
++    let mutable y = y0
++    while y < y1 do
++        let s0 = src + y * sStride
++        let s1 = s0 + sStride
++        let o0 = dY + y * dStride
++        let o1 = o0 + dStride
++        let ouv = dUV + (y >>> 1) * dStride
++        let mutable x = 0
++        while x < w do
++            let p00 = ptrRead32 (s0 + x * 4)
++            let p01 = ptrRead32 (s0 + x * 4 + 4)
++            let p10 = ptrRead32 (s1 + x * 4)
++            let p11 = ptrRead32 (s1 + x * 4 + 4)
++            let b00 = p00 &&& 255
++            let g00 = (p00 >>> 8) &&& 255
++            let r00 = (p00 >>> 16) &&& 255
++            let b01 = p01 &&& 255
++            let g01 = (p01 >>> 8) &&& 255
++            let r01 = (p01 >>> 16) &&& 255
++            let b10 = p10 &&& 255
++            let g10 = (p10 >>> 8) &&& 255
++            let r10 = (p10 >>> 16) &&& 255
++            let b11 = p11 &&& 255
++            let g11 = (p11 >>> 8) &&& 255
++            let r11 = (p11 >>> 16) &&& 255
++            ptrWrite8 (o0 + x) (cscY r00 g00 b00)
++            ptrWrite8 (o0 + x + 1) (cscY r01 g01 b01)
++            ptrWrite8 (o1 + x) (cscY r10 g10 b10)
++            ptrWrite8 (o1 + x + 1) (cscY r11 g11 b11)
++            let r = (r00 + r01 + r10 + r11 + 2) >>> 2
++            let g = (g00 + g01 + g10 + g11 + 2) >>> 2
++            let b = (b00 + b01 + b10 + b11 + 2) >>> 2
++            ptrWrite8 (ouv + x) (cscU r g b)
++            ptrWrite8 (ouv + x + 1) (cscV r g b)
++            x <- x + 2
++        y <- y + 2
++
++let bgraToNv12 (src: int) (sStride: int) (dY: int) (dUV: int) (dStride: int) (w: int) (h: int) =
++    bgraToNv12Rows src sStride dY dUV dStride w 0 h
+--- a/os/kernel.fs
++++ b/os/kernel.fs
+@@ -759,7 +759,11 @@
+ umLatStart ()
+ 
+ // --- NVMe / AHCI storage (track V): drivers + manager proc, only if disks found ---
+-let _ = storageInit ()
++// The ring gets the test JFS stack's VFS ring pair (track E's recorder).
++let recVfsRing = ringCreate 4
++let _ = storageInitOut recVfsRing
++// --- Screen recorder test (track E; fw_cfg opt/fsc/record) ---
++recBoot recVfsRing
+ // --- Boot APs ---
+ bootAPs ()
+ 
+--- a/os/mp4mux.fs
++++ b/os/mp4mux.fs
+@@ -0,0 +1,349 @@
++[<AutoOpen>]
++module Mp4Mux
++
++// ============================================================================
++// MP4 (ISO BMFF) muxer for one H.264 video track (track E's recorder).
++// Pure byte building on caller memory (bufs); no GC allocation.
++// Layout written by the recorder:
++//   ftyp | mdat (samples, AVCC: 4-byte NAL lengths, SPS/PPS taken out) | moov
++// The mdat size is patched at the end (a VFS write at its offset).  One
++// chunk holds all samples, so stco has one entry; stts carries the real
++// (variable) frame durations from the capture timestamps; stss lists IDRs;
++// avcC holds the first SPS/PPS seen.
++// State region st (MP4_STATE + 16 bytes per sample):
++// ============================================================================
++
++let MP4_W = 0
++let MP4_H = 8
++let MP4_N = 16          // samples
++let MP4_CAP = 24        // sample table capacity
++let MP4_DATA = 32       // mdat payload bytes so far
++let MP4_SPSLEN = 40
++let MP4_PPSLEN = 48
++let MP4_FPS = 56
++let MP4_POS = 64        // box builder: write position
++let MP4_BUF = 72        // box builder: base address
++let MP4_SPS = 256       // up to 256 bytes
++let MP4_PPS = 512       // up to 256 bytes
++let MP4_STATE = 1024    // sample table: pts (8) | size (4) | sync (4)
++let MP4_TIMESCALE = 90000
++
++let mpG (st: int) (o: int) = ptrRead64 (st + o)
++let mpS (st: int) (o: int) (v: int) = ptrWrite64 (st + o) v
++
++let mp4StateBytes (maxSamples: int) = MP4_STATE + maxSamples * 16
++
++let mp4Init (st: int) (w: int) (h: int) (fps: int) (maxSamples: int) =
++    mpS st MP4_W w
++    mpS st MP4_H h
++    mpS st MP4_N 0
++    mpS st MP4_CAP maxSamples
++    mpS st MP4_DATA 0
++    mpS st MP4_SPSLEN 0
++    mpS st MP4_PPSLEN 0
++    mpS st MP4_FPS (if fps > 0 then fps else 30)
++
++// --- Annex-B -> AVCC --------------------------------------------------------
++// start of the next start code (00 00 01) at or after i, or n
++let mp4NextSc (a: int) (n: int) (i0: int) =
++    let mutable i = i0
++    let mutable r = n
++    while i + 2 < n && r = n do
++        if ptrRead8 (a + i) = 0 && ptrRead8 (a + i + 1) = 0 && ptrRead8 (a + i + 2) = 1 then r <- i
++        else i <- i + 1
++    r
++
++let mp4KeepPs (st: int) (off: int) (lenOff: int) (nal: int) (len: int) =
++    if mpG st lenOff = 0 && len > 0 && len <= 256 then
++        memCopy (st + off) nal len
++        mpS st lenOff len
++
++// Convert one access unit; returns AVCC bytes written at dst (SPS/PPS are
++// kept in the state for avcC and left out of the sample).
++let mp4FromAnnexB (st: int) (src: int) (n: int) (dst: int) =
++    let mutable o = 0
++    let mutable i = mp4NextSc src n 0
++    while i < n do
++        let s = i + 3
++        let nx = mp4NextSc src n s
++        // trailing zero bytes belong to the next start code (00 00 00 01)
++        let mutable e = nx
++        while e > s && nx < n && ptrRead8 (src + e - 1) = 0 do
++            e <- e - 1
++        let len = e - s
++        if len > 0 then
++            let typ = ptrRead8 (src + s) &&& 31
++            if typ = 7 then mp4KeepPs st MP4_SPS MP4_SPSLEN (src + s) len
++            elif typ = 8 then mp4KeepPs st MP4_PPS MP4_PPSLEN (src + s) len
++            else
++                ptrWrite8 (dst + o) ((len >>> 24) &&& 255)
++                ptrWrite8 (dst + o + 1) ((len >>> 16) &&& 255)
++                ptrWrite8 (dst + o + 2) ((len >>> 8) &&& 255)
++                ptrWrite8 (dst + o + 3) (len &&& 255)
++                memCopy (dst + o + 4) (src + s) len
++                o <- o + 4 + len
++        i <- nx
++    o
++
++let mp4AddSample (st: int) (size: int) (ptsUs: int) (sync: int) =
++    let n = mpG st MP4_N
++    if n < mpG st MP4_CAP then
++        let e = st + MP4_STATE + n * 16
++        ptrWrite64 e ptsUs
++        ptrWrite32 (e + 8) size
++        ptrWrite32 (e + 12) sync
++        mpS st MP4_N (n + 1)
++        mpS st MP4_DATA (mpG st MP4_DATA + size)
++
++let mp4Pts (st: int) (i: int) = ptrRead64 (st + MP4_STATE + i * 16)
++let mp4Size (st: int) (i: int) = ptrRead32 (st + MP4_STATE + i * 16 + 8)
++let mp4Sync (st: int) (i: int) = ptrRead32 (st + MP4_STATE + i * 16 + 12)
++// duration of sample i in MP4_TIMESCALE units (last: the nominal frame time)
++let mp4Dur (st: int) (i: int) =
++    if i + 1 < mpG st MP4_N then ((mp4Pts st (i + 1) - mp4Pts st i) * 9) / 100
++    else MP4_TIMESCALE / mpG st MP4_FPS
++
++// --- box builder ----------------------------------------------------------------
++let bw8 (st: int) (v: int) =
++    let p = mpG st MP4_POS
++    ptrWrite8 (mpG st MP4_BUF + p) (v &&& 255)
++    mpS st MP4_POS (p + 1)
++let bw16 (st: int) (v: int) =
++    bw8 st (v >>> 8)
++    bw8 st v
++let bw32 (st: int) (v: int) =
++    bw16 st (v >>> 16)
++    bw16 st v
++let bwZero (st: int) (n: int) =
++    let mutable i = 0
++    while i < n do
++        bw8 st 0
++        i <- i + 1
++let bwTag (st: int) (s: string) =
++    let a = objAddr s + 16
++    bw8 st (ptrRead8 a)
++    bw8 st (ptrRead8 (a + 1))
++    bw8 st (ptrRead8 (a + 2))
++    bw8 st (ptrRead8 (a + 3))
++let bwBytes (st: int) (a: int) (n: int) =
++    let mutable i = 0
++    while i < n do
++        bw8 st (ptrRead8 (a + i))
++        i <- i + 1
++// open a box: returns its start (size patched by boxEnd)
++let boxBegin (st: int) (tag: string) =
++    let p = mpG st MP4_POS
++    bw32 st 0
++    bwTag st tag
++    p
++let boxFull (st: int) (tag: string) (ver: int) (flags: int) =
++    let p = boxBegin st tag
++    bw32 st ((ver <<< 24) ||| flags)
++    p
++let boxEnd (st: int) (p: int) =
++    let n = mpG st MP4_POS - p
++    let a = mpG st MP4_BUF + p
++    ptrWrite8 a ((n >>> 24) &&& 255)
++    ptrWrite8 (a + 1) ((n >>> 16) &&& 255)
++    ptrWrite8 (a + 2) ((n >>> 8) &&& 255)
++    ptrWrite8 (a + 3) (n &&& 255)
++
++let bwMatrix (st: int) =
++    bw32 st 0x10000
++    bw32 st 0
++    bw32 st 0
++    bw32 st 0
++    bw32 st 0x10000
++    bw32 st 0
++    bw32 st 0
++    bw32 st 0
++    bw32 st 0x40000000
++
++// ftyp + mdat header at dst; returns bytes (32).  The mdat size word sits at
++// offset 24 (patch it with mp4MdatSize after the last sample).
++let mp4Head (st: int) (dst: int) =
++    mpS st MP4_BUF dst
++    mpS st MP4_POS 0
++    let f = boxBegin st "ftyp"
++    bwTag st "isom"
++    bw32 st 512
++    bwTag st "isom"
++    bwTag st "iso2"
++    bwTag st "avc1"
++    bwTag st "mp41"
++    boxEnd st f
++    bw32 st 8
++    bwTag st "mdat"
++    mpG st MP4_POS
++
++let MP4_MDAT_OFF = 32     // ftyp (8 + 8 + 4 brands) then the mdat size word
++let mp4MdatSize (st: int) = 8 + mpG st MP4_DATA
++
++let mp4TotalDur (st: int) =
++    let mutable d = 0
++    let mutable i = 0
++    while i < mpG st MP4_N do
++        d <- d + mp4Dur st i
++        i <- i + 1
++    d
++
++let mp4Stbl (st: int) (dataOff: int) =
++    let stbl = boxBegin st "stbl"
++    let stsd = boxFull st "stsd" 0 0
++    bw32 st 1
++    let avc1 = boxBegin st "avc1"
++    bwZero st 6
++    bw16 st 1
++    bwZero st 16
++    bw16 st (mpG st MP4_W)
++    bw16 st (mpG st MP4_H)
++    bw32 st 0x480000
++    bw32 st 0x480000
++    bw32 st 0
++    bw16 st 1
++    bwZero st 32
++    bw16 st 0x18
++    bw16 st 0xFFFF
++    let avcc = boxBegin st "avcC"
++    bw8 st 1
++    bw8 st (ptrRead8 (st + MP4_SPS + 1))
++    bw8 st (ptrRead8 (st + MP4_SPS + 2))
++    bw8 st (ptrRead8 (st + MP4_SPS + 3))
++    bw8 st 0xFF
++    bw8 st 0xE1
++    bw16 st (mpG st MP4_SPSLEN)
++    bwBytes st (st + MP4_SPS) (mpG st MP4_SPSLEN)
++    bw8 st 1
++    bw16 st (mpG st MP4_PPSLEN)
++    bwBytes st (st + MP4_PPS) (mpG st MP4_PPSLEN)
++    boxEnd st avcc
++    boxEnd st avc1
++    boxEnd st stsd
++    // stts: runs of equal durations
++    let stts = boxFull st "stts" 0 0
++    let cntPos = mpG st MP4_POS
++    bw32 st 0
++    let n = mpG st MP4_N
++    let mutable runs = 0
++    let mutable i = 0
++    while i < n do
++        let d = mp4Dur st i
++        let mutable j = i + 1
++        while j < n && mp4Dur st j = d do
++            j <- j + 1
++        bw32 st (j - i)
++        bw32 st d
++        runs <- runs + 1
++        i <- j
++    let save = mpG st MP4_POS
++    mpS st MP4_POS cntPos
++    bw32 st runs
++    mpS st MP4_POS save
++    boxEnd st stts
++    // stss
++    let stss = boxFull st "stss" 0 0
++    let cp2 = mpG st MP4_POS
++    bw32 st 0
++    let mutable ns = 0
++    i <- 0
++    while i < n do
++        if mp4Sync st i = 1 then
++            bw32 st (i + 1)
++            ns <- ns + 1
++        i <- i + 1
++    let save2 = mpG st MP4_POS
++    mpS st MP4_POS cp2
++    bw32 st ns
++    mpS st MP4_POS save2
++    boxEnd st stss
++    let stsc = boxFull st "stsc" 0 0
++    bw32 st 1
++    bw32 st 1
++    bw32 st n
++    bw32 st 1
++    boxEnd st stsc
++    let stsz = boxFull st "stsz" 0 0
++    bw32 st 0
++    bw32 st n
++    i <- 0
++    while i < n do
++        bw32 st (mp4Size st i)
++        i <- i + 1
++    boxEnd st stsz
++    let stco = boxFull st "stco" 0 0
++    bw32 st 1
++    bw32 st dataOff
++    boxEnd st stco
++    boxEnd st stbl
++
++// moov at dst; dataOff = file offset of the first sample byte.  Returns bytes.
++let mp4Moov (st: int) (dst: int) (dataOff: int) =
++    mpS st MP4_BUF dst
++    mpS st MP4_POS 0
++    let durMs = (mp4TotalDur st * 1000) / MP4_TIMESCALE
++    let moov = boxBegin st "moov"
++    let mvhd = boxFull st "mvhd" 0 0
++    bw32 st 0
++    bw32 st 0
++    bw32 st 1000
++    bw32 st durMs
++    bw32 st 0x10000
++    bw16 st 0x100
++    bwZero st 10
++    bwMatrix st
++    bwZero st 24
++    bw32 st 2
++    boxEnd st mvhd
++    let trak = boxBegin st "trak"
++    let tkhd = boxFull st "tkhd" 0 3
++    bw32 st 0
++    bw32 st 0
++    bw32 st 1
++    bw32 st 0
++    bw32 st durMs
++    bwZero st 8
++    bw16 st 0
++    bw16 st 0
++    bw16 st 0
++    bw16 st 0
++    bwMatrix st
++    bw32 st (mpG st MP4_W <<< 16)
++    bw32 st (mpG st MP4_H <<< 16)
++    boxEnd st tkhd
++    let mdia = boxBegin st "mdia"
++    let mdhd = boxFull st "mdhd" 0 0
++    bw32 st 0
++    bw32 st 0
++    bw32 st MP4_TIMESCALE
++    bw32 st (mp4TotalDur st)
++    bw16 st 0x55C4
++    bw16 st 0
++    boxEnd st mdhd
++    let hdlr = boxFull st "hdlr" 0 0
++    bw32 st 0
++    bwTag st "vide"
++    bwZero st 12
++    bwTag st "Vide"
++    bw8 st 111
++    bw8 st 0
++    boxEnd st hdlr
++    let minf = boxBegin st "minf"
++    let vmhd = boxFull st "vmhd" 0 1
++    bwZero st 8
++    boxEnd st vmhd
++    let dinf = boxBegin st "dinf"
++    let dref = boxFull st "dref" 0 0
++    bw32 st 1
++    let url = boxFull st "url " 0 1
++    boxEnd st url
++    boxEnd st dref
++    boxEnd st dinf
++    mp4Stbl st dataOff
++    boxEnd st minf
++    boxEnd st mdia
++    boxEnd st trak
++    boxEnd st moov
++    mpG st MP4_POS
++
++// upper bound for the moov size
++let mp4MoovBytes (st: int) = 2048 + mpG st MP4_N * 16 + mpG st MP4_SPSLEN + mpG st MP4_PPSLEN
+--- a/os/recorder.fs
++++ b/os/recorder.fs
+@@ -0,0 +1,415 @@
++[<AutoOpen>]
++module Recorder
++
++// ============================================================================
++// Screen recorder proc (track E).
++//   compositor (capture grant) --CompEvCaptureFrame(buf)--> recorder
++//   recorder --EncFrame(buf)--> encoder service --EncEvBits(buf)--> recorder
++//   recorder --VFS_WRITE--> VFS/JFS (file "screen.h264", Annex-B)
++// The recorder holds no pixels: a frame buf's reference goes from the
++// compositor straight to the encoder; bitstream bufs are written out and
++// released.  At most RC_INFLIGHT frames wait in the encoder; beyond that a
++// frame is dropped (counted) instead of queueing without bound.
++// Everything it talks to comes by spawn argument from the launcher: the
++// granted compositor rings, the encoder connect ring, and a ring on which
++// storage hands over the VFS ring pair (storageInitOut).
++// ============================================================================
++
++let RC_INFLIGHT = 3
++// state page
++let RS_VREQ = 0
++let RS_VRESP = 8
++let RS_INO = 16
++let RS_FOFF = 24      // file bytes written
++let RS_FRAMES = 32    // bitstream frames written
++let RS_SENT = 40      // frames sent to the encoder
++let RS_DROP = 48      // dropped by the recorder
++let RS_CDROP = 56     // dropped by the source (reported)
++let RS_ENCREQ = 64
++let RS_ENCRESP = 72
++let RS_ENCEV = 80
++let RS_ERR = 88
++let RS_IDR = 96
++let RS_ENDED = 104
++let RS_W = 112
++let RS_H = 120
++let RS_INO2 = 128     // screen.mp4
++let RS_FOFF2 = 136
++let RS_MP4ST = 144    // buf: mp4 sample table
++let RS_MP4TMP = 152   // buf: AVCC / moov scratch
++let RS_MP4DATA = 160  // file offset of the first sample
++
++let rsG (s: int) (o: int) = ptrRead64 (s + o)
++let rsS (s: int) (o: int) (v: int) = ptrWrite64 (s + o) v
++
++let recVfsCall (s: int) (m: int) =
++    let _ = ringTryWriteWake (rsG s RS_VREQ) m
++    sync (Recv (rsG s RS_VRESP)) 0
++
++// VFS_CREATE (op 4) of a file in the root (ino 1) of mount 0; returns ino or 0
++let recCreate (s: int) (name: string) (n: int) =
++    let m = msgAlloc (20 + n)
++    if m = 0 then 0
++    else
++        msgWriteI32 m 0 4
++        msgWriteI32 m 4 0
++        msgWriteI32 m 8 1
++        msgWriteI32 m 12 n
++        msgWriteI32 m 16 1
++        memCopy (msgPayload m + 20) (objAddr name + 16) n
++        let r = recVfsCall s m
++        let ino = if r > 0 && msgReadI32 r 0 = 1 then msgReadI32 r 4 else 0
++        if r > 0 then msgRelease r
++        ino
++
++// write n bytes at addr to file ino at offset off (VFS_WRITE op 3, 16 KiB per request)
++let recWrite (s: int) (ino: int) (off0: int) (addr: int) (n: int) =
++    let mutable off = 0
++    while off < n && rsG s RS_ERR = 0 do
++        let k = if n - off > 16384 then 16384 else n - off
++        let m = msgAlloc (20 + k)
++        if m = 0 then rsS s RS_ERR 1
++        else
++            msgWriteI32 m 0 3
++            msgWriteI32 m 4 0
++            msgWriteI32 m 8 ino
++            msgWriteI32 m 12 (off0 + off)
++            msgWriteI32 m 16 k
++            memCopy (msgPayload m + 20) (addr + off) k
++            let r = recVfsCall s m
++            let wr = if r > 0 && msgReadI32 r 0 = 1 then msgReadI32 r 4 else -1
++            if r > 0 then msgRelease r
++            if wr <> k then rsS s RS_ERR 2
++        off <- off + k
++
++// append to screen.h264
++let recAppend (s: int) (addr: int) (n: int) =
++    recWrite s (rsG s RS_INO) (rsG s RS_FOFF) addr n
++    if rsG s RS_ERR = 0 then rsS s RS_FOFF (rsG s RS_FOFF + n)
++
++// MP4 side: sample (AVCC) appended to screen.mp4's mdat
++let recMp4Sample (s: int) (addr: int) (n: int) (pts: int) (idr: int) =
++    let st = bufAddr (rsG s RS_MP4ST)
++    let tmp = rsG s RS_MP4TMP
++    if st <> 0 && bufCap tmp >= n + 64 then
++        let k = mp4FromAnnexB st addr n (bufAddr tmp)
++        recWrite s (rsG s RS_INO2) (rsG s RS_FOFF2) (bufAddr tmp) k
++        if rsG s RS_ERR = 0 then
++            rsS s RS_FOFF2 (rsG s RS_FOFF2 + k)
++            mp4AddSample st k pts idr
++
++let recMp4Begin (s: int) (w: int) (h: int) (fps: int) =
++    let sb = bufAlloc (mp4StateBytes 16384)
++    let tb = bufAlloc 2097152
++    rsS s RS_MP4ST sb
++    rsS s RS_MP4TMP tb
++    if sb <> 0 && tb <> 0 then
++        mp4Init (bufAddr sb) w h fps 16384
++        let n = mp4Head (bufAddr sb) (bufAddr tb)
++        recWrite s (rsG s RS_INO2) 0 (bufAddr tb) n
++        rsS s RS_FOFF2 n
++        rsS s RS_MP4DATA n
++    else rsS s RS_ERR 4
++
++let recMp4End (s: int) =
++    let sb = rsG s RS_MP4ST
++    let tb = rsG s RS_MP4TMP
++    if sb <> 0 && tb <> 0 && rsG s RS_ERR = 0 then
++        let st = bufAddr sb
++        let t = bufAddr tb
++        if mp4MoovBytes st <= bufCap tb then
++            let n = mp4Moov st t (rsG s RS_MP4DATA)
++            recWrite s (rsG s RS_INO2) (rsG s RS_FOFF2) t n
++            rsS s RS_FOFF2 (rsG s RS_FOFF2 + n)
++            // patch the mdat size
++            let ms = mp4MdatSize st
++            ptrWrite8 t ((ms >>> 24) &&& 255)
++            ptrWrite8 (t + 1) ((ms >>> 16) &&& 255)
++            ptrWrite8 (t + 2) ((ms >>> 8) &&& 255)
++            ptrWrite8 (t + 3) (ms &&& 255)
++            recWrite s (rsG s RS_INO2) MP4_MDAT_OFF t 4
++        else rsS s RS_ERR 5
++    if sb <> 0 then bufRelease sb
++    if tb <> 0 then bufRelease tb
++    rsS s RS_MP4ST 0
++    rsS s RS_MP4TMP 0
++
++let recBits (s: int) (m: int) =
++    if encMsgOk m ENC_EV_BITS_HDR = 1 then
++        let mutable b = structAt<EncEvBits> (msgPayload m)
++        let buf = (int b.Buf)
++        let len = b.Len
++        if b.Type = 1 then rsS s RS_IDR (rsG s RS_IDR + 1)
++        if len > 0 && bufValid buf = 1 && bufLen buf >= len then
++            recAppend s (bufAddr buf) len
++            recMp4Sample s (bufAddr buf) len (int b.PtsUs) (if b.Type = 1 then 1 else 0)
++            putS "[REC] F "
++            putd (rsG s RS_FRAMES)
++            putS " pts="
++            putd (int b.PtsUs)
++            putS " len="
++            putd len
++            putS " type="
++            putd b.Type
++            putS " mbs="
++            putd b.Intra
++            putc 47
++            putd b.Inter
++            putc 47
++            putd b.Skip
++            nl ()
++            rsS s RS_FRAMES (rsG s RS_FRAMES + 1)
++        else rsS s RS_ERR 3
++        if buf <> 0 && bufValid buf = 1 then bufRelease buf
++    elif encMsgOk m ENC_EV_END_HDR = 1 then rsS s RS_ENDED 1
++    msgRelease m
++
++let recFrame (s: int) (m: int) =
++    if compMsgOk (msgPayload m) COMP_EV_CAPTURE_FRAME_HDR = 1 then
++        let mutable f = structAt<CompEvCaptureFrame> (msgPayload m)
++        let buf = (int f.Buf)
++        rsS s RS_CDROP (rsG s RS_CDROP + f.Dropped)
++        if rsG s RS_SENT - rsG s RS_FRAMES >= RC_INFLIGHT || f.W <> rsG s RS_W || f.H <> rsG s RS_H then
++            if bufValid buf = 1 then bufRelease buf
++            rsS s RS_DROP (rsG s RS_DROP + 1)
++        else
++            let e = encMsgNew ENC_FRAME_HDR
++            if e = 0 then
++                if bufValid buf = 1 then bufRelease buf
++                rsS s RS_DROP (rsG s RS_DROP + 1)
++            else
++                let mutable q = structAt<EncFrame> (msgPayload e)
++                q.Sid <- 0
++                q.Fmt <- ENC_FMT_BGRA
++                q.Buf <- int64 (buf)
++                q.PtsUs <- int64 ((int f.PtsUs))
++                q.W <- f.W
++                q.H <- f.H
++                q.Stride <- f.Stride
++                q.Flags <- 0
++                q.Dx <- f.Dx
++                q.Dy <- f.Dy
++                q.Dw <- f.Dw
++                q.Dh <- f.Dh
++                if ringTryWriteWake (rsG s RS_ENCREQ) e = 1 then rsS s RS_SENT (rsG s RS_SENT + 1)
++                else
++                    msgRelease e
++                    if bufValid buf = 1 then bufRelease buf
++                    rsS s RS_DROP (rsG s RS_DROP + 1)
++    msgRelease m
++
++// wait for one msg on ring (long timeout); 0 on timeout
++let recWait (ring: int) (us: int) =
++    let v = sync (Recv ring) (us * (if tscPerUs > 0 then tscPerUs else 3000))
++    if v = NOT_READY then 0 else v
++
++let recSay (what: string) (v: int) =
++    putS "[REC] "
++    putS what
++    putd v
++    nl ()
++
++// Launch config (a page the launcher fills; read once at start):
++// comp*: the granted compositor rings; encConn: encoder connect ring;
++// vfsOut: storage hands vReq, vResp on it; done: RecEvDone goes here (0 none);
++// record `frames` frames of w x h at fps.
++let RC_COMPREQ = 0
++let RC_COMPRESP = 8
++let RC_COMPEV = 16
++let RC_ENCCONN = 24
++let RC_VFSOUT = 32
++let RC_DONE = 40
++let RC_W = 48
++let RC_H = 56
++let RC_FPS = 64
++let RC_FRAMES = 72
++
++let recorderProc (cfg: int) =
++    let compReq = ptrRead64 (cfg + RC_COMPREQ)
++    let compResp = ptrRead64 (cfg + RC_COMPRESP)
++    let compEv = ptrRead64 (cfg + RC_COMPEV)
++    let encConn = ptrRead64 (cfg + RC_ENCCONN)
++    let vfsOut = ptrRead64 (cfg + RC_VFSOUT)
++    let doneRing = ptrRead64 (cfg + RC_DONE)
++    let w = ptrRead64 (cfg + RC_W)
++    let h = ptrRead64 (cfg + RC_H)
++    let fps = ptrRead64 (cfg + RC_FPS)
++    let frames = ptrRead64 (cfg + RC_FRAMES)
++    let s = pageAlloc ()
++    memzero s 4096
++    rsS s RS_W w
++    rsS s RS_H h
++    let mutable rc = 0
++    // 1. storage (may take long: the storage self-test runs first)
++    let vq = recWait vfsOut 600000000
++    let vr = if vq <> 0 then recWait vfsOut 1000000 else 0
++    rsS s RS_VREQ vq
++    rsS s RS_VRESP vr
++    if vq = 0 || vr = 0 then rc <- -1
++    if rc = 0 then
++        rsS s RS_INO (recCreate s "screen.h264" 11)
++        rsS s RS_INO2 (recCreate s "screen.mp4" 10)
++        if rsG s RS_INO = 0 || rsG s RS_INO2 = 0 then rc <- -2
++        else recMp4Begin s w h fps
++    recSay "file ino=" (rsG s RS_INO)
++    // 2. compositor connection (CompGrant reply) and encoder session
++    if rc = 0 then
++        let cr = recWait compResp 30000000
++        if cr = 0 || compMsgOk (msgPayload cr) COMP_CONNECT_REPLY_HDR = 0 then rc <- -3
++        if cr <> 0 then msgRelease cr
++    if rc = 0 then
++        rsS s RS_ENCREQ (ringCreate 16)
++        rsS s RS_ENCRESP (ringCreate 16)
++        rsS s RS_ENCEV (ringCreate 16)
++        let m = encMsgNew ENC_OPEN_HDR
++        if m = 0 then rc <- -4
++        else
++            let mutable o = structAt<EncOpen> (msgPayload m)
++            o.Pid <- getMyPid ()
++            o.Flags <- 0
++            o.Req <- int64 (rsG s RS_ENCREQ)
++            o.Resp <- int64 (rsG s RS_ENCRESP)
++            o.Ev <- int64 (rsG s RS_ENCEV)
++            o.W <- w
++            o.H <- h
++            o.FpsN <- fps
++            o.FpsD <- 1
++            o.Qp <- 26
++            o.Gop <- fps * 2
++            o.Backend <- ENC_BACKEND_AUTO
++            o.InFmt <- ENC_FMT_BGRA
++            let _ = ringTryWriteWake encConn m
++            let r = recWait (rsG s RS_ENCRESP) 30000000
++            if r = 0 || encMsgOk r ENC_OPEN_REPLY_HDR = 0 then rc <- -4
++            else
++                let mutable q = structAt<EncOpenReply> (msgPayload r)
++                if q.Sid < 0 then rc <- -5
++            if r <> 0 then msgRelease r
++    // 3. start capture
++    if rc = 0 then
++        let m = msgAlloc COMP_CAPTURE_START_SIZE
++        let p = compMsgInit (msgPayload m) COMP_CAPTURE_START_HDR
++        let mutable q = structAt<CompCaptureStart> p
++        q.Out <- 0
++        q.FpsCap <- fps
++        q.X <- 0
++        q.Y <- 0
++        q.W <- w
++        q.H <- h
++        q.Fmt <- COMP_FMT_ARGB8888PM
++        q.Depth <- 3
++        let _ = ringTryWriteWake compReq m
++        let r = recWait compResp 30000000
++        if r = 0 then rc <- -6
++        else
++            let mutable a = structAt<CompReply> (msgPayload r)
++            if a.Rc < 0 then rc <- -7
++            msgRelease r
++    recSay "started rc=" rc
++    // 4. record
++    // Target = frames encoded.  Frames that arrive while the encoder is
++    // behind are dropped (real-time capture), so a slow backend (SW under
++    // TCG) records the same frame count over a longer wall time.
++    let encEv = rsG s RS_ENCEV
++    while rc = 0 && rsG s RS_FRAMES < frames && rsG s RS_ERR = 0 do
++        let v = sync (Choose(Recv compEv, Wrap(Recv encEv, fun m -> m ||| (1 <<< 40)))) 0
++        if v <> NOT_READY then
++            if (v >>> 40) = 1 then recBits s (v &&& ((1 <<< 40) - 1))
++            elif v > 0 then
++                if rsG s RS_SENT < frames then recFrame s v
++                else
++                    // past the target: release the frame
++                    if compMsgOk (msgPayload v) COMP_EV_CAPTURE_FRAME_HDR = 1 then
++                        let mutable f = structAt<CompEvCaptureFrame> (msgPayload v)
++                        let b = (int f.Buf)
++                        if bufValid b = 1 then bufRelease b
++                    msgRelease v
++    // 5. stop capture, drain the encoder
++    if rc = 0 then
++        let m = msgAlloc COMP_CAPTURE_STOP_SIZE
++        let p = compMsgInit (msgPayload m) COMP_CAPTURE_STOP_HDR
++        let mutable q = structAt<CompCaptureStop> p
++        q.Cap <- 0
++        let _ = ringTryWriteWake compReq m
++        let c = encMsgNew ENC_CLOSE_HDR
++        let _ = ringTryWriteWake (rsG s RS_ENCREQ) c
++        while rsG s RS_ENDED = 0 do
++            let v = recWait encEv 60000000
++            if v = 0 then rsS s RS_ENDED 1
++            else recBits s v
++        recMp4End s
++        if rsG s RS_ERR <> 0 then rc <- -10 - rsG s RS_ERR
++    // drain anything the compositor still sent (releases buf refs)
++    let mutable dm = ringTryRead compEv
++    while dm <> NOT_READY do
++        if dm > 0 then
++            if compMsgOk (msgPayload dm) COMP_EV_CAPTURE_FRAME_HDR = 1 then
++                let mutable f = structAt<CompEvCaptureFrame> (msgPayload dm)
++                let b = (int f.Buf)
++                if bufValid b = 1 then bufRelease b
++            msgRelease dm
++        dm <- ringTryRead compEv
++    putS "[REC] DONE rc="
++    putd rc
++    putS " frames="
++    putd (rsG s RS_FRAMES)
++    putS " idr="
++    putd (rsG s RS_IDR)
++    putS " bytes="
++    putd (rsG s RS_FOFF)
++    putS " dropped="
++    putd (rsG s RS_DROP + rsG s RS_CDROP)
++    putS " backend=sw mp4="
++    putd (rsG s RS_FOFF2)
++    putS " file=screen.h264\n"
++    let d = encMsgNew REC_EV_DONE_HDR
++    if d > 0 then
++        let mutable r = structAt<RecEvDone> (msgPayload d)
++        r.Rc <- rc
++        r.Frames <- rsG s RS_FRAMES
++        r.Bytes <- int64 (rsG s RS_FOFF)
++        r.Dropped <- rsG s RS_DROP + rsG s RS_CDROP
++        r.Backend <- ENC_BACKEND_SW
++        if doneRing = 0 || ringTryWriteWake doneRing d = 0 then msgRelease d
++
++// Launcher (kernel.fs, PID 0): fw_cfg opt/fsc/record = record test.
++// vfsOut is the ring given to storageInitOut.
++let recBoot (vfsOut: int) =
++    if fwcfgFind "opt/fsc/record" <> 0 then
++        let capCtl = ringCreate 16
++        let cReq = ringCreate 16
++        let cResp = ringCreate 16
++        let cEv = ringCreate 64
++        let encConn = ringCreate 16
++        let capPid = spawn (fun () -> capStubProc capCtl)
++        let encPid = spawn (fun () -> encSvcProc encConn)
++        let cfg = pageAlloc ()
++        memzero cfg 4096
++        ptrWrite64 (cfg + RC_COMPREQ) cReq
++        ptrWrite64 (cfg + RC_COMPRESP) cResp
++        ptrWrite64 (cfg + RC_COMPEV) cEv
++        ptrWrite64 (cfg + RC_ENCCONN) encConn
++        ptrWrite64 (cfg + RC_VFSOUT) vfsOut
++        ptrWrite64 (cfg + RC_DONE) 0
++        ptrWrite64 (cfg + RC_W) 320
++        ptrWrite64 (cfg + RC_H) 240
++        ptrWrite64 (cfg + RC_FPS) 10
++        ptrWrite64 (cfg + RC_FRAMES) 30
++        let recPid = spawn (fun () -> recorderProc cfg)
++        // grant capture to the recorder (control ring: only we hold it)
++        let g = msgAlloc COMP_GRANT_SIZE
++        let p = compMsgInit (msgPayload g) COMP_GRANT_HDR
++        let mutable q = structAt<CompGrant> p
++        q.Pid <- recPid
++        q.Caps <- COMP_CAP_CAPTURE
++        q.Req <- int64 (cReq)
++        q.Resp <- int64 (cResp)
++        q.Ev <- int64 (cEv)
++        let _ = ringTryWriteWake capCtl g
++        putS "[REC] boot cap="
++        putd capPid
++        putS " enc="
++        putd encPid
++        putS " rec="
++        putd recPid
++        nl ()
+--- a/os/storage.fs
++++ b/os/storage.fs
+@@ -796,7 +796,15 @@
+     putSel (errs = 0) " bytes OK\n" " bytes FAIL\n"
+     errs
+ 
+-let storageStartJfs (pi: int) =
++// Hand the VFS ring pair to the launcher's ring `out` (track E's recorder):
++// vReq then vResp once the self-test passed, else 0 0; nothing when out = 0.
++let storageVfsOut (out: int) (vReq: int) (vResp: int) =
++    if out <> 0 then
++        let _ = ringTryWriteWake out vReq
++        let _ = ringTryWriteWake out vResp
++        ()
++
++let storageStartJfs (pi: int) (out: int) =
+     // jfsProc opens its own handle on partition pi (sent as pi + 1)
+     let partR = ringCreate 4
+     let _ = ringTryWrite partR (pi + 1)
+@@ -817,8 +825,13 @@
+     putc 32
+     putd p3
+     nl ()
+-    if p2 < 0 || p3 < 0 then 1
+-    else storageVfsTest vReq vResp 40
++    if p2 < 0 || p3 < 0 then
++        storageVfsOut out 0 0
++        1
++    else
++        let e = storageVfsTest vReq vResp 40
++        if e = 0 then storageVfsOut out vReq vResp else storageVfsOut out 0 0
++        e
+ 
+ // ---------------------------------------------------------------------------
+ // Manager process
+@@ -842,7 +855,7 @@
+     let r = partFind PART_RAW_FAT 0
+     if r >= 0 && partWritable r = 1 then r else -1
+ 
+-let storageRunTests () =
++let storageRunTests (out: int) =
+     let fatPi0 = partFind PART_TEST_FAT 0
+     let fatPi = if fatPi0 >= 0 then fatPi0 else storRawFatPi ()
+     let rawPi = partFind PART_TEST_RAW 0
+@@ -867,7 +880,8 @@
+             let r = sync (Recv storDoneRing) 0
+             errs <- errs + r - 1
+             got <- got + 1
+-    if jfsPi >= 0 then errs <- errs + storageStartJfs jfsPi
++    if jfsPi >= 0 then errs <- errs + storageStartJfs jfsPi out
++    else storageVfsOut out 0 0
+     if fatPi >= 0 || rawPi >= 0 || jfsPi >= 0 then
+         putS "[STOR] self-test "
+         putSel (errs = 0) "PASS\n" "FAIL\n"
+@@ -909,20 +923,22 @@
+             nl ()
+         else putS "[STOR] vm-disk FSCVM-selftest lookup FAILED\n"
+ 
+-let storageMain () =
++let storageMain (out: int) =
+     storageScanAll ()
+     cpuMfence ()
+     partScanDone <- 1
+     storageVmCheck ()
+     storageEspAll ()
+-    storageRunTests ()
++    storageRunTests out
+     putS "[STOR] lost-interrupts="
+     putd (nvmeLostTotal () + ahciLostTotal ())
+     nl ()
+     putS "[STOR] DONE\n"
+ 
+ // Kernel entry: probe, start drivers, start the manager. 1 if any disk.
+-let storageInit () =
++// out: 0, or a ring that gets the VFS ring pair of the test JFS stack
++// (storageVfsOut; track E's recorder).
++let storageInitOut (out: int) =
+     let nn = nvmeProbeAll ()
+     let na = ahciProbeAll ()
+     putS "[STOR] nvme="
+@@ -936,9 +952,13 @@
+         let _ = nvmeStartDrivers ()
+         let _ = ahciStartDrivers ()
+         let pid = spawn (fun () ->
+-            storageMain ())
++            storageMain out)
+         putS "[STOR] manager pid="
+         putd pid
+         nl ()
+         1
+-    else 0
++    else
++        storageVfsOut out 0 0
++        0
++
++let storageInit () = storageInitOut 0
+--- a/scripts/h264/gen_enc_proto.py
++++ b/scripts/h264/gen_enc_proto.py
+@@ -0,0 +1,79 @@
++# Generates os/enc_proto.fs: encoder service + recorder messages (track E,
++# kinds 0x0D00-0x0DFF in K's registry) as [<Struct>] records with the K3
++# message header mirrored by hand (same scheme as J's comp_proto.fs).
++import sys
++TY={'int':('System.Int32',4),'int64':('System.Int64',8)}
++def fnv(s):
++    h=0x811c9dc5
++    for b in s.encode():
++        h^=b; h=(h*0x01000193)&0xffffffff
++    return h
++msgs=[
++ ('EncOpen',0x0D01,'client -> service connect ring: open a session on the client rings; reply EncOpenReply on Resp',
++   [('Pid','int'),('Flags','int'),('Req','int64'),('Resp','int64'),('Ev','int64'),('W','int'),('H','int'),('FpsN','int'),('FpsD','int'),
++    ('Qp','int'),('Gop','int'),('Backend','int'),('InFmt','int')]),
++ ('EncFrame',0x0D02,'one input frame: Buf = one reference handed over (NV12 or BGRA); output arrives as EncEvBits',
++   [('Sid','int'),('Fmt','int'),('Buf','int64'),('PtsUs','int64'),('W','int'),('H','int'),('Stride','int'),('Flags','int'),
++    ('Dx','int'),('Dy','int'),('Dw','int'),('Dh','int')]),
++ ('EncClose',0x0D03,'drain and close; EncEvEnd follows',[('Sid','int'),('Pad','int')]),
++ ('EncOpenReply',0x0D10,'Sid >= 0, or -1 bad args / -2 no backend / -3 busy; Backend = chosen backend',
++   [('Sid','int'),('Backend','int'),('Depth','int'),('Pad','int')]),
++ ('EncEvBits',0x0D40,'Annex-B access unit in Buf (one reference handed over), Len bytes; Type 1 IDR 2 P',
++   [('Sid','int'),('Seq','int'),('Buf','int64'),('PtsUs','int64'),('Len','int'),('Type','int'),('Intra','int'),('Inter','int'),('Skip','int'),('Pad','int')]),
++ ('EncEvEnd',0x0D41,'session closed: frames coded, total bytes, Reason 0 closed / <0 error',
++   [('Sid','int'),('Frames','int'),('Bytes','int64'),('Reason','int'),('Pad','int')]),
++ ('RecEvDone',0x0D60,'recorder -> launcher: Rc 0 ok; frames written, file bytes, dropped frames',
++   [('Rc','int'),('Frames','int'),('Bytes','int64'),('Dropped','int'),('Backend','int')]),
++]
++out=[]
++for name,kind,cmt,fields in msgs:
++    off=8; canon=f"{kind}|"; lay=[]
++    for fn,ft in fields:
++        tn,w=TY[ft]
++        off=(off+w-1)//w*w
++        canon+=f"{fn}:{tn}:{off}:{w}:0:0;"
++        lay.append((fn,ft,off)); off+=w
++    size=(off+7)//8*8
++    out.append((name,kind,cmt,fields,size,fnv(canon)))
++L=[]
++A=L.append
++A("[<AutoOpen>]\nmodule EncProto\n")
++A("// ============================================================================")
++A("// Encoder service + recorder protocol v1 (track E; kinds 0x0D00-0x0DFF).")
++A("// GENERATED by scripts/h264/gen_enc_proto.py; do not edit by hand.")
++A("// Header and hash as in comp_proto.fs (K3 header mirrored by hand):")
++A("//   Hdr:int64 = kind | size << 16 | FNV-1a-32 layout hash << 32.")
++A("// Kinds: 0x0D01.. requests, 0x0D10.. replies, 0x0D40.. events, 0x0D60..")
++A("// recorder events.  Messages live at msgPayload of a msgAlloc'd msg.")
++A("// Rules: bufs travel as handles, one reference handed over; no addresses")
++A("// except the ring triple in EncOpen (connect convention, as CompConnect).")
++A("// The service validates sizes against its own copies (W, H, Stride vs")
++A("// bufCap) and never trusts client memory for layout.")
++A("// ============================================================================\n")
++A("let ENC_BACKEND_AUTO = 0")
++A("let ENC_BACKEND_SW = 1")
++A("let ENC_BACKEND_VDENC = 2\n")
++A("let ENC_FMT_NV12 = 3        // Y plane then interleaved UV, both at Stride")
++A("let ENC_FMT_BGRA = 2        // COMP_FMT_ARGB8888PM / XRGB8888 (alpha ignored)\n")
++A("let ENC_FL_IDR = 1          // EncFrame Flags: force an IDR\n")
++A("let encHdr (kind: int) (size: int) (hash: int) = kind ||| (size <<< 16) ||| (hash <<< 32)")
++A("let encMsgKind (m: int) = ptrRead64 (msgPayload m) &&& 0xFFFF")
++A("// 1 = msg m carries exactly this kind / size / layout")
++A("let encMsgOk (m: int) (hdr: int) = if m > 0 && ptrRead64 (msgPayload m) = hdr then 1 else 0")
++A("// allocate a msg for a message of this header; returns the msg (0 = no memory)")
++A("let encMsgNew (hdr: int) =")
++A("    let m = msgAlloc ((hdr >>> 16) &&& 0xFFFF)")
++A("    if m > 0 then ptrWrite64 (msgPayload m) hdr")
++A("    m\n")
++for name,kind,cmt,fields,size,h in out:
++    up=''.join('_'+c if c.isupper() else c.upper() for c in name).lstrip('_')
++    A(f"// {name}: {cmt}" if cmt else f"// {name}")
++    A("[<Struct>]")
++    A(f"type {name} = {{")
++    A("    mutable Hdr: int64")
++    for fn,ft in fields: A(f"    mutable {fn}: {ft}")
++    A("}")
++    A(f"let {up}_KIND = 0x{kind:04X}")
++    A(f"let {up}_SIZE = {size}")
++    A(f"let {up}_HDR = encHdr 0x{kind:04X} {size} 0x{h:08X}\n")
++open(sys.argv[1],'w').write('\n'.join(L))
+--- a/scripts/h264/test_record.sh
++++ b/scripts/h264/test_record.sh
+@@ -0,0 +1,48 @@
++#!/usr/bin/env bash
++# Screen recording end to end (track E): the OS records 3 s (30 frames at
++# 10 fps, 320x240) of the scripted capture scene through the encoder service
++# (software H.264 backend) and writes screen.h264 to the FSCTEST-JFS
++# partition via VFS/JFS on NVMe; the host extracts the file from the disk
++# image and verifies it with ffmpeg (harness/h264/verify_rec.py: clean
++# decode, Constrained Baseline 320x240 BT.709, frame count, PSNR vs golden
++# frames).
++# usage: scripts/h264/test_record.sh [virtio|std]   (display device; default virtio = virtio-gpu)
++# env: B_PIN_EFI / EFI (else tools/build/b path efi), WORKDIR, TIMEOUT (s), SMP, MIN_FRAMES, PSNR_MIN
++set -uo pipefail
++ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
++DEV=${1:-virtio}
++W="${WORKDIR:-$ROOT/.cache/h264-rec}/rec-$DEV.$$"
++mkdir -p "$W"
++EFI="${EFI:-${B_PIN_EFI:-}}"
++[[ -s "$EFI" ]] || EFI="$("$ROOT/tools/build/b" path efi | tail -1)"
++[[ -s "$EFI" ]] || { echo "FAIL: no EFI"; exit 1; }
++cp "$EFI" "$W/os.efi"
++bash "$ROOT/scripts/storage/mkimg.sh" "$W/d.img" 512 jfs "$W/os.efi" > /dev/null || { echo "FAIL: image"; exit 1; }
++case $DEV in
++  virtio) GPU="-device virtio-gpu-pci" ;;
++  std) GPU="-device VGA" ;;
++  *) echo "usage: $0 [virtio|std]"; exit 2 ;;
++esac
++EXTRA="$GPU -fw_cfg name=opt/fsc/record,string=1" STOP="[REC] DONE" SMP=${SMP:-2} MEM=1024 NVME="$W/d.img" \
++  bash "$ROOT/scripts/storage/run_qemu.sh" "$W/os.efi" "$W/run" "${TIMEOUT:-1500}" > "$W/run.log" 2>&1
++grep -a '\[REC\]\|\[ENC\]\|\[CAPSTUB\]\|\[STOR\] self-test' "$W/run/serial.txt" | grep -v '\[REC\] F ' | tail -12
++grep -aq '\[REC\] DONE' "$W/run/serial.txt" || { echo "FAIL: no [REC] DONE (see $W/run/serial.txt)"; exit 1; }
++python3 -I "$ROOT/harness/h264/jfs_extract.py" "$W/d.img" FSCTEST-JFS screen.h264 "$W/screen.h264" || { echo "FAIL: extract"; exit 1; }
++if python3 -I "$ROOT/harness/h264/verify_rec.py" "$W/screen.h264" "$W/run/serial.txt" 320 240 10 "${MIN_FRAMES:-30}" "${PSNR_MIN:-32}" > "$W/verify.txt"; then
++  tail -1 "$W/verify.txt"
++  # MP4: same pictures as the elementary stream, sane container
++  python3 -I "$ROOT/harness/h264/jfs_extract.py" "$W/d.img" FSCTEST-JFS screen.mp4 "$W/screen.mp4" > /dev/null || { echo "FAIL: extract mp4"; echo "rc=1" > "$W/result.txt"; exit 1; }
++  NF=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "$W/screen.mp4")
++  NE=$(grep -ao '\[REC\] DONE rc=0 frames=[0-9]*' "$W/run/serial.txt" | tail -1 | sed 's/.*=//')
++  H1=$(ffmpeg -v error -xerror -i "$W/screen.h264" -fps_mode passthrough -f rawvideo -pix_fmt nv12 - | md5sum | cut -c1-32)
++  H2=$(ffmpeg -v error -xerror -i "$W/screen.mp4" -fps_mode passthrough -f rawvideo -pix_fmt nv12 - | md5sum | cut -c1-32)
++  # sample times: the MP4's packet pts == the recorder's [REC] F pts (us)
++  P1=$(ffprobe -v error -select_streams v:0 -show_entries packet=pts_time -of csv=p=0 "$W/screen.mp4" | awk '{printf "%d ", $1*1000000+0.5}')
++  P2=$(grep -ao '\[REC\] F [0-9]* pts=[0-9]*' "$W/run/serial.txt" | sed 's/.*pts=//' | tr '\n' ' ')
++  [[ "$P1" == "$P2" ]] || { echo "FAIL: mp4 pts [$P1] != recorder pts [$P2]"; echo "rc=1" > "$W/result.txt"; exit 1; }
++  if [[ "$NF" != "$NE" || "$H1" != "$H2" ]]; then echo "FAIL: mp4 frames=$NF (want $NE) h264=$H1 mp4=$H2"; echo "rc=1" > "$W/result.txt"; exit 1; fi
++  echo "PASS: mp4 frames=$NF, decode identical to screen.h264"
++  echo "rc=0" > "$W/result.txt"; rm -f "$W/d.img" "$W/screen.h264.nv12"; exit 0
++else
++  grep -v '^frame ' "$W/verify.txt"; echo "rc=1" > "$W/result.txt"; echo "FAIL (work dir $W)"; exit 1
++fi

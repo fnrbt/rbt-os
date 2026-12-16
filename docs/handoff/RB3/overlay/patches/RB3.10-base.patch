@@ -1,0 +1,493 @@
+diff -ruN a/os/base.fs b/os/base.fs
+--- a/os/base.fs	2026-12-16 10:58:46.271131158 -0800
++++ b/os/base.fs	2026-12-16 11:03:39.155038399 -0800
+@@ -63,7 +63,7 @@
+ let memzero (addr: int) (bytes: int) =
+     let mutable i = 0
+     while i < bytes do
+-        ptrWrite64 (addr + i) 0
++        kWr64 (kptrOf (int64 (addr + i))) 0<bytes> 0L
+         i <- i + 8
+ 
+ // ============================================================================
+@@ -77,108 +77,132 @@
+ 
+ let spinLock (lockAddr: int) =
+     if lockAddr <> 0 then
+-        let mutable old = 1
+-        while old <> 0 do
+-            old <- cpuXchg64 lockAddr 1
+-            if old <> 0 then cpuPause ()
++        while kXchg64 (kptrOf (int64 lockAddr)) 0<bytes> 1L <> 0L do
++            cpuPause ()
+ 
+ let spinUnlock (lockAddr: int) =
+     if lockAddr <> 0 then
+-        ptrWrite64 lockAddr 0
++        kWr64 (kptrOf (int64 lockAddr)) 0<bytes> 0L
+         cpuMfence ()
+ 
+ // ============================================================================
+-// UART serial driver (COM1 at 0x3F8)
++// Raw base block: the console/log lock words, the SMP log line buffers, the
++// first log ring and the keyboard queue. fsc kept these in static int[] arrays
++// reached through objAddr + 16, which is fsc's array layout (rbt arrays differ,
++// and a heap array belongs to one heap). They live in raw pages instead, carved
++// from the block kernel.fs hands putcLineInit (after the page allocator, before
++// the APs start). Until then baseRaw = kptrNull: only the BSP runs, so the locks
++// are skipped, log bytes are not kept (the serial line still has them) and key
++// events are dropped.
++// ============================================================================
++let baseRawOffLogRingLock = 0         // 8 bytes
++let baseRawOffPutcLineLock = 128      // [0] flag, [8] owner tag, [16] open slot + 1
++let baseRawOffInputLock = 192         // 8 bytes
++let baseRawOffInputQueue = 1024       // 256 x 8 bytes
++let baseRawOffLogLineLen = 4096       // 256 CPUs x 8
++let baseRawOffLogLineBuf = 8192       // 256 CPUs x 256 bytes
++let baseRawOffLogRing = 73728         // the first log ring, 8 KiB (page.fs may move it)
++let baseRawPages = 20
++let mutable baseRaw = kptrNull
++let baseRawAt (off: int) : KPtr = if baseRaw = kptrNull then kptrNull else kAdd baseRaw (off * 1<bytes>)
++
++// ============================================================================
++// UART serial driver: the console UART is hw.fs uartConsole (a 16550); its
++// register offsets other than THR/LSR (hw.fs) are here.
+ // ============================================================================
+ 
+-let com1 = 0x3F8
++let uartIer = 1<regoff>
++let uartFcr = 2<regoff>
++let uartLcr = 3<regoff>
++let uartMcr = 4<regoff>
++let uartDll = 0<regoff>
++let uartDlm = 1<regoff>
+ // Local APIC register window (xAPIC MMIO; the LAPIC ID is at +0x20).
+ let lapicMmio : MmioBase = mmioOf 0xFEE00000L
+ 
+ let uartInit () =
+     // Disable interrupts
+-    portOut8 (com1 + 1) 0x00
++    ioWr8 uartConsole uartIer 0x00
+     // Enable DLAB (set baud rate divisor)
+-    portOut8 (com1 + 3) 0x80
++    ioWr8 uartConsole uartLcr 0x80
+     // Set divisor = 1 (115200 baud): low byte, high byte
+-    portOut8 com1 0x01
+-    portOut8 (com1 + 1) 0x00
++    ioWr8 uartConsole uartDll 0x01
++    ioWr8 uartConsole uartDlm 0x00
+     // 8 bits, no parity, one stop bit (8N1), disable DLAB
+-    portOut8 (com1 + 3) 0x03
++    ioWr8 uartConsole uartLcr 0x03
+     // Enable FIFO, clear, 14-byte threshold
+-    portOut8 (com1 + 2) 0xC7
++    ioWr8 uartConsole uartFcr 0xC7
+     // Set RTS/DSR
+-    portOut8 (com1 + 4) 0x03
++    ioWr8 uartConsole uartMcr 0x03
+ 
+ let serialWait () =
+     let mutable spins = 1024
+-    let mutable ready = 0
+-    while ready = 0 && spins > 0 do
+-        ready <- portIn8 (com1 + 5) &&& 0x20
++    while spins > 0 && not (uartTxReady ()) do
+         spins <- spins - 1
+ 
++/// One byte on the console UART (after serialWait).
++let serialOut (c: int) = ioWr8 uartConsole uartThr c
++
+ // ---------------------------------------------------------------------------
+ // Log ring: every byte putc emits is also kept in memory, for the panic
+ // screen (last lines) and, once page.fs moves it into a fixed reserved
+-// region, for the next boot after a warm reset. Starts in this static 8 KiB
+-// array (sizes are powers of two). No locks, no allocation.
++// region, for the next boot after a warm reset. Starts in the raw base block's
++// 8 KiB (sizes are powers of two). No locks, no allocation.
+ // ---------------------------------------------------------------------------
+-let logRingStatic : int[] = Array.zeroCreate 1024
+-let mutable logRingBase = 0      // data address; 0 = not set up yet (static)
++let mutable logRingBase = 0      // data address; 0 = not set up yet (bytes not kept)
+ let mutable logRingSize = 8192
+ let mutable logRingPos = 0       // total bytes ever written (monotonic)
+ let mutable logRingPosSlot = 0   // persistent copy of logRingPos (0 = none)
+ 
+ let logRingPutRaw (c: int) =
+-    if logRingBase = 0 then logRingBase <- objAddr logRingStatic + 16
+-    ptrWrite8 (logRingBase + (logRingPos &&& (logRingSize - 1))) c
+-    logRingPos <- logRingPos + 1
+-    if logRingPosSlot <> 0 then ptrWrite64 logRingPosSlot logRingPos
++    if logRingBase <> 0 then
++        kWr8 (kptrOf (int64 logRingBase)) ((logRingPos &&& (logRingSize - 1)) * 1<bytes>) c
++        logRingPos <- logRingPos + 1
++        if logRingPosSlot <> 0 then kWr64 (kptrOf (int64 logRingPosSlot)) 0<bytes> (int64 logRingPos)
+ 
+ // SMP: each CPU collects its bytes in its own 256-byte line buffer and
+ // appends the whole line to the ring under logRingLock at '\n' (or when the
+ // buffer fills), so ring lines never interleave even if the console line
+ // lock times out. Single-CPU (logRingSmp = 0): bytes go straight in.
++// (Line buffers and the lock: the raw base block.)
+ let mutable logRingSmp = 0
+-let logLineBuf : int[] = Array.zeroCreate (256 * 32)   // 256 CPUs x 256 bytes
+-let logLineLen : int[] = Array.zeroCreate 256
+-let logRingLock : int[] = Array.zeroCreate 1
+ 
+-let logRingCommit (b: int) (n: int) =
+-    let lk = objAddr logRingLock + 16
++let logRingCommit (b: KPtr) (n: int) =
++    let lk = baseRawAt baseRawOffLogRingLock
+     let mutable spins = 0
+-    while cpuXchg64 lk 1 <> 0 && spins < 50000000 do
++    while kXchg64 lk 0<bytes> 1L <> 0L && spins < 50000000 do
+         cpuPause ()
+         spins <- spins + 1
+     let mutable i = 0
+     while i < n do
+-        logRingPutRaw (ptrRead8 (b + i))
++        logRingPutRaw (kRd8 b (i * 1<bytes>))
+         i <- i + 1
+-    ptrWrite64 lk 0
++    kWr64 lk 0<bytes> 0L
+ 
+-let logLineCpu () = (((ptrRead32 ((0xFEE <<< 20) + 0x20)) >>> 24) &&& 255)
++let logLineCpu () = ((mmioRd32 lapicMmio 0x20) >>> 24) &&& 255
+ 
+ // Push this CPU's unfinished line (panic path, before going single-CPU).
+ let logRingFlushMine () =
+-    let cpu = logLineCpu ()
+-    let lenA = objAddr logLineLen + 16 + cpu * 8
+-    let n = ptrRead64 lenA
+-    if n > 0 then
+-        logRingCommit (objAddr logLineBuf + 16 + cpu * 256) n
+-        ptrWrite64 lenA 0
++    if baseRaw <> kptrNull then
++        let cpu = logLineCpu ()
++        let lenA = baseRawAt (baseRawOffLogLineLen + cpu * 8)
++        let n = int (kRd64 lenA 0<bytes>)
++        if n > 0 then
++            logRingCommit (baseRawAt (baseRawOffLogLineBuf + cpu * 256)) n
++            kWr64 lenA 0<bytes> 0L
+ 
+ let logRingPut (c: int) =
+-    if logRingSmp = 0 then logRingPutRaw c
++    if logRingSmp = 0 || baseRaw = kptrNull then logRingPutRaw c
+     else
+         let cpu = logLineCpu ()
+-        let b = objAddr logLineBuf + 16 + cpu * 256
+-        let lenA = objAddr logLineLen + 16 + cpu * 8
+-        let n = ptrRead64 lenA
+-        ptrWrite8 (b + n) c
++        let b = baseRawAt (baseRawOffLogLineBuf + cpu * 256)
++        let lenA = baseRawAt (baseRawOffLogLineLen + cpu * 8)
++        let n = int (kRd64 lenA 0<bytes>)
++        kWr8 b (n * 1<bytes>) c
+         if c = 10 || n + 1 >= 256 then
+             logRingCommit b (n + 1)
+-            ptrWrite64 lenA 0
+-        else ptrWrite64 lenA (n + 1)
++            kWr64 lenA 0<bytes> 0L
++        else kWr64 lenA 0<bytes> (int64 (n + 1))
+ 
+ // Kernel panic entry for software-detected failures (asserts, stack
+ // canaries). ap.fs installs the real handler (serial report + crash screen,
+@@ -208,37 +232,36 @@
+ // gives up after a bounded spin and prints anyway, so a CPU that leaves a
+ // line unfinished (e.g. its proc migrated mid-line) can't stall the others.
+ let mutable putcSmp = 0
+-// [0] = lock flag, [1] = owner tag, [2] = line-atomic mode: the slot whose
+-// unfinished line is on the wire (0 = the wire is at a line start).
+-let putcLineLock : int[] = Array.zeroCreate 3
+-
++// The line lock (raw base block): [0] = lock flag, [8] = owner tag, [16] =
++// line-atomic mode: the slot whose unfinished line is on the wire (0 = the wire
++// is at a line start). putcSmp is only set after baseRaw is up.
+ let putcLineAcquire () =
+-    let lk = objAddr putcLineLock + 16
+-    let me = putcCpuTag ()
+-    if ptrRead64 (lk + 8) <> me then
++    let lk = baseRawAt baseRawOffPutcLineLock
++    let me = int64 (putcCpuTag ())
++    if lk <> kptrNull && kRd64 lk 8<bytes> <> me then
+         let mutable spins = 0
+-        while cpuXchg64 lk 1 <> 0 && spins < 20000000 do
++        while kXchg64 lk 0<bytes> 1L <> 0L && spins < 20000000 do
+             cpuPause ()
+             spins <- spins + 1
+-        ptrWrite64 (lk + 8) me
++        kWr64 lk 8<bytes> me
+ 
+ let putcLineRelease () =
+-    let lk = objAddr putcLineLock + 16
+-    if ptrRead64 (lk + 8) = putcCpuTag () then
+-        ptrWrite64 (lk + 8) 0
+-        ptrWrite64 lk 0
++    let lk = baseRawAt baseRawOffPutcLineLock
++    if lk <> kptrNull && kRd64 lk 8<bytes> = int64 (putcCpuTag ()) then
++        kWr64 lk 8<bytes> 0L
++        kWr64 lk 0<bytes> 0L
+ 
+ let putcSerialDirect (c: int) =
+     if putcSmp = 1 then putcLineAcquire ()
+     serialWait ()
+-    portOut8 com1 c
++    serialOut c
+     logRingPut c
+     if putcSmp = 1 && c = 10 then putcLineRelease ()
+ 
+ let putcDirect (c: int) =
+     if putcSmp = 1 then putcLineAcquire ()
+     serialWait ()
+-    portOut8 com1 c
++    serialOut c
+     logRingPut c
+     if putcSmp = 1 && c = 10 then putcLineRelease ()
+ 
+@@ -260,7 +283,7 @@
+ let putcLineCap = 248                 // line bytes per 256-byte slot (+8: length)
+ let putcLinePids = 64                 // = proc.fs maxProcs
+ let putcLineSlots = 2 * 64 + 256      // kernel-side + ring-3 slot per PID, one per LAPIC ID
+-let putcLinePages = putcLineSlots * 256 / 4096
++let putcLinePages = putcLineSlots * 256 / 4096 + baseRawPages   // + the raw base block
+ let mutable putcLineBufs : KPtr = kptrNull   // null = not up: direct output
+ let mutable putcPerCpu : KPtr = kptrNull     // proc.fs perCpuTable: currentPid at +0, 64 B per LAPIC ID
+ 
+@@ -284,7 +307,7 @@
+ 
+ let putcWire (c: int) =
+     serialWait ()
+-    portOut8 com1 c
++    serialOut c
+     logRingPutRaw c
+ 
+ let rec putcWireFrom (p: KPtr) (i: int) (len: int) =
+@@ -297,7 +320,7 @@
+ // break another slot's open line, write this slot's bytes, remember whether
+ // this slot's line is left open.
+ let putcEmitLocked (lk: KPtr) (slot: int) (len: int) =
+-    let rl = kAdd (kptrOfObj logRingLock) 16<bytes>
++    let rl = baseRawAt baseRawOffLogRingLock
+     if logRingSmp = 1 then logRingTake rl 0
+     let p = putcSlotPtr slot
+     let op = int (kRd64 lk 16<bytes>)
+@@ -311,7 +334,7 @@
+     if logRingSmp = 1 then kWr64 rl 0<bytes> 0L
+ 
+ let putcEmit (slot: int) (len: int) =
+-    let lk = kAdd (kptrOfObj putcLineLock) 16<bytes>
++    let lk = baseRawAt baseRawOffPutcLineLock
+     let me = int64 (putcCpuTag ())
+     if kRd64 lk 8<bytes> = me then putcEmitLocked lk slot len   // re-entered on this CPU
+     else
+@@ -364,17 +387,23 @@
+         putcZero p (off + 8) len
+ 
+ // kernel.fs, once the page allocator and the per-CPU table are up:
+-// putcLineInit (kptrOf (int64 perCpuTable)) (pageAllocContiguousK putcLinePages)
++// putcLineInit (kptrOf (int64 perCpuTable)) (pageAllocContiguousK putcLinePages).
++// The block's last baseRawPages pages become the raw base block (and its log
++// ring takes over unless page.fs already moved the ring).
+ let putcLineInit (perCpu: KPtr) (bufs: KPtr) =
+     if bufs <> kptrNull then
+         putcZero bufs 0 (putcLinePages * 4096)
++        baseRaw <- kAdd bufs ((putcLineSlots * 256) * 1<bytes>)
++        if logRingBase = 0 then
++            logRingSize <- 8192
++            logRingBase <- int (int64 (baseRawAt baseRawOffLogRing))
+         putcPerCpu <- perCpu
+         putcLineBufs <- bufs
+ 
+ // Immediate output for exception/ISR paths: never buffered, never waits.
+ let putcNow (c: int) =
+     serialWait ()
+-    portOut8 com1 c
++    serialOut c
+     logRingPut c
+ 
+ // Ring-3 putc/drain syscalls: their own slot (see putFlushRing3).
+@@ -394,43 +423,32 @@
+         putc c
+         i <- i + 1
+ 
++// The text through rt_str.fs (the only reader of string storage).
+ let putS (str: string) =
+-    let s = objAddr str
+-    let hdr = ptrRead64 s
+-    let byteLen = (hdr >>> 16) &&& 0xFFFF
++    let byteLen = int (strByteLen str)
+     let mutable i = 0
+     while i < byteLen do
+-        let c = ptrRead8 (s + 16 + i)
++        let c = strByteAt str i
+         if c = 10 then putc 13
+         putc c
+         i <- i + 1
+ 
+-// Decimal output without heap allocation; this is used in early boot paths.
++// Decimal output without heap allocation; this is used in early and panic paths.
++// Literal divisors only: under rbt a variable divisor has a DivideByZeroException
++// path (an allocation), which [<NoAlloc>] callers may not reach.
++let rec putdU (n: int64) =
++    if n >= 10L then putdU (n / 10L)
++    putc (48 + int (n % 10L))
++
+ let putd (v: int) =
+-    if v = 0 then
+-        putc 48
+-    else if v < 0 then
++    if v < 0 then
+         putc 45
+-        // Keep the value negative so the most-negative integer is printable.
+-        let mutable n = v
+-        let mutable div = -1
+-        while div >= n / 10 do
+-            div <- div * 10
+-        while div < 0 do
+-            let digit = n / div
+-            putc (48 + digit)
+-            n <- n - digit * div
+-            div <- div / 10
+-    else
+-        let mutable n = v
+-        let mutable div = 1
+-        while div <= n / 10 do
+-            div <- div * 10
+-        while div > 0 do
+-            let digit = n / div
+-            putc (48 + digit)
+-            n <- n - digit * div
+-            div <- div / 10
++        // Split off the last digit first so the most-negative value is printable.
++        let n = int64 v
++        let q = -(n / 10L)
++        if q > 0L then putdU q
++        putc (48 + int (-(n % 10L)))
++    else putdU (int64 v)
+ 
+ // Hex output. No per-call digit table: PID 0's heap never collects, so an
+ // array literal here leaked 16 words on every call. putxFrom recurses
+@@ -460,7 +478,7 @@
+ 
+ // Helper to avoid the printfn-no-args bug
+ let ioWait () =
+-    portIn8 0x80 |> ignore
++    ioRd8 (ioPortOf 0x80) 0<regoff> |> ignore
+ 
+ // ============================================================================
+ // Keyboard input queue: one path for every keyboard (PS/2 in xhci.fs, USB
+@@ -468,24 +486,25 @@
+ // pressed). Single consumer (the console proc); producers run in procs, so
+ // pushes are serialized by a small lock.
+ // ============================================================================
+-let inputQueue : int[] = Array.zeroCreate 256
+-let inputLock : int[] = Array.zeroCreate 1
++// The queue (256 x 8 bytes) and its lock are in the raw base block; before it
++// is up there is no keyboard producer (events are dropped).
+ let mutable inputHead = 0     // next write
+ let mutable inputTail = 0     // next read
+ 
+ let inputKeyPush (usage: int) (pressed: int) =
+-    let lk = objAddr inputLock + 16
+-    while cpuXchg64 lk 1 <> 0 do
+-        cpuPause ()
+-    if inputHead - inputTail < 256 then
+-        inputQueue.[inputHead &&& 255] <- (usage &&& 0xFF) ||| ((pressed &&& 1) <<< 8)
+-        inputHead <- inputHead + 1
+-    ptrWrite64 lk 0
++    let lk = baseRawAt baseRawOffInputLock
++    if lk <> kptrNull then
++        while kXchg64 lk 0<bytes> 1L <> 0L do
++            cpuPause ()
++        if inputHead - inputTail < 256 then
++            kWr64 (baseRawAt baseRawOffInputQueue) ((inputHead &&& 255) * 8<bytes>) (int64 ((usage &&& 0xFF) ||| ((pressed &&& 1) <<< 8)))
++            inputHead <- inputHead + 1
++        kWr64 lk 0<bytes> 0L
+ 
+ let inputKeyPop () =
+-    if inputTail = inputHead then -1
++    if inputTail = inputHead || baseRaw = kptrNull then -1
+     else
+-        let ev = inputQueue.[inputTail &&& 255]
++        let ev = int (kRd64 (baseRawAt baseRawOffInputQueue) ((inputTail &&& 255) * 8<bytes>))
+         inputTail <- inputTail + 1
+         ev
+ 
+diff -ruN a/os/files.txt b/os/files.txt
+--- a/os/files.txt
++++ b/os/files.txt
+@@ -4,10 +4,10 @@
+ os/stubs.fs
+ # Bulk memory, byte order, checksums (OS layer v1 mem.fs; track RB5): after addr.fs
+ os/mem.fs
+-os/base.fs
+-# Runtime layer, strings (RB7/RB8, layer v1): the only reader of string storage. Moves ahead of
+-# base.fs with the base.fs port (its putS uses it).
++# Runtime layer, strings (RB7/RB8, layer v1): the only reader of string storage. Ahead of
++# base.fs (its putS reads string text through it).
+ os/rt_str.fs
++os/base.fs
+ # Runtime layer, boot facts (RB7/RB8, layer v1): memory map + boot info, before pci/page
+ os/rt_boot.fs
+ os/pci.fs
+diff -ruN a/os/stubs.fs b/os/stubs.fs
+--- a/os/stubs.fs	2026-12-16 11:00:54.238158929 -0800
++++ b/os/stubs.fs	2026-12-16 11:00:58.432479085 -0800
+@@ -212,7 +212,8 @@
+ //   [push 0 when the CPU pushed no error code]; push r14; mov edi, vector; mov rsi, rsp;
+ //   and rsp, -16; cld; mov rax, entry; call rax; hlt; jmp hlt
+ // Frame (RSI): +0 faulting R14, +8 error code (0 if none), +16 RIP, +24 CS, +32 RFLAGS,
+-// +40 RSP, +48 SS. Patch slots: +1 or +3 the vector (imm32), then the entry (imm64).
++// +40 RSP, +48 SS. Patch slots: +3 (error-code template) or +5 (push-0 template) the vector (imm32),
++// then the entry (imm64) at +17 / +19.
+ let stubExcTemplate : byte[] =
+     [| 0x41uy; 0x56uy                                             // push r14
+        0xBFuy; 0uy; 0uy; 0uy; 0uy                                 // +3 mov edi, imm32 vector
+diff -ruN a/scripts/test_base_noalloc_rbt.sh b/scripts/test_base_noalloc_rbt.sh
+--- a/scripts/test_base_noalloc_rbt.sh	1969-12-31 16:00:00.000000000 -0800
++++ b/scripts/test_base_noalloc_rbt.sh	2026-12-16 11:00:16.085431266 -0800
+@@ -0,0 +1,46 @@
++#!/usr/bin/env bash
++# Claimed test (track RB3, base.fs port): the console output is the panic path, so under rbt it must
++# stay [<NoAlloc>]-clean. The pinned rbtc (--kernel --define RBT --define ADDR64) compiles the layer
++# files up to base.fs plus a probe that passes a function calling putc/putd/putx/putx32/putx16/putx8/
++# nl/putcNow/putFlush to a [<NoAllocArg>] parameter, so rbtc checks that whole call graph for
++# allocation. putS is not covered yet: rbt string reads are bounds-checked (a possible exception
++# allocation) until rt_str.fs has an unchecked reader (RB2). Also: base.fs uses no raw intrinsics
++# (port/ptr/xchg/objAddr): the layer (hw.fs, addr.fs, rt_str.fs) only.
++set -u
++R=$(cd "$(dirname "$0")/.." && pwd)
++fail=0
++if grep -nE '\b(portOut8|portIn8|portOut16|portIn16|portOut32|portIn32|ptrRead(8|16|32|64)|ptrWrite(8|16|32|64)|cpuXchg64|objAddr)\b' "$R/os/base.fs" | grep -v '^\s*[0-9]*:\s*//' | grep -v '://'; then
++  echo "FAIL: base.fs uses raw intrinsics (use hw.fs / addr.fs / rt_str.fs)"; fail=1
++fi
++if [ -z "${RBTC:-}" ] || [ ! -f "$RBTC" ]; then echo "FAIL: RBTC not set or missing (pinned rbtc required)"; exit 1; fi
++case "$RBTC" in *.dll) RUN=(dotnet "$RBTC") ;; *) RUN=("$RBTC") ;; esac
++W=$(mktemp -d -p "${TMPDIR:-$R/.cache}" basenoalloc.XXXXXX) || exit 2
++trap 'rm -rf "$W"' EXIT
++cat > "$W/probe.fs" <<'FS'
++module BaseNoAllocProbe
++let take ([<RcAttrs.NoAllocArg>] f: int -> unit) = f 1
++[<NoAlloc>]
++let console (x: int) =
++    putc 65
++    putd x
++    putd (-x)
++    putx x
++    putx32 x
++    putx16 x
++    putx8 x
++    nl ()
++    putcNow 10
++    putFlush ()
++let main (x: int64) : int64 = take console; 0L
++FS
++O="$R/os"
++if (cd "$W" && "${RUN[@]}" -o "$W/k.rbo" --kernel --define ADDR64 --define RBT \
++      "$O/rbt_prelude.fs" "$O/rc_attrs.fs" "$O/units.fs" "$O/raw.fs" "$O/addr.fs" "$O/time.fs" "$O/hw.fs" \
++      "$O/stubs.fs" "$O/mem.fs" "$O/rt_str.fs" "$O/base.fs" "$W/probe.fs") > "$W/out.txt" 2>&1 \
++   && grep -q '^undefined:' "$W/out.txt" && [ -s "$W/k.rbo" ] \
++   && ! awk '/^undefined:/{f=1;next} f&&NF&&!/^\[/' "$W/out.txt" | grep -q .; then
++  echo "PASS: base.fs console output compiles under rbt and is [<NoAlloc>]-clean"
++else
++  grep -v jit-codegen "$W/out.txt" | tail -15; echo "FAIL: base.fs console under rbt"; fail=1
++fi
++[ $fail -eq 0 ] && echo "PASS: test_base_noalloc_rbt" || { echo "FAIL: test_base_noalloc_rbt"; exit 1; }

@@ -1,0 +1,154 @@
+(W)     mov (8)                   r57           r0.1<0>
+        mov (16)                  r96           r1:uw
+        mov (16|M16)              r58           r2:uw
+(W)     mov (1)                   f0            0x00000000
+(W)     shl (8)                   r10:d         r57<0>:d          0x00000006      {I@4}
+(W)     mov (8)                   r67:uw        0x76543210:v
+(W)     sync.nop (1)                            null                              {Compacted,I@2}
+    ERROR: Destination horizontal stride must not be 0.
+        add (16)                  r72:d         r10<0>:d          r96:d           {Compacted}
+        add (16|M16)              r11:d         r10<0>:d          r58:d           {Compacted,I@5}
+(W)     add (8)                   r67.8:uw      r67:uw            8:uw            {Compacted,I@3}
+        shl (16)                  r74:d         r72:d             0x00000002      {I@3}
+        shl (16|M16)              r13:d         r11:d             0x00000002      {I@3}
+(W)     add (16)                  r68:uw        r67:uw            16:uw           {Compacted,I@3}
+        mov (16)                  r76           r67:uw
+(W)     sync.nop (1)                            null                              {Compacted,I@4}
+    ERROR: Destination horizontal stride must not be 0.
+        send.ugm (16)             r17     r74    null:0  0x00000000  0x64200500   {$0}  // wr:2+0, rd:2; load.ugm.d32.a32.bti[0]
+(W)     sync.nop (1)                            null                              {Compacted,I@3}
+    ERROR: Destination horizontal stride must not be 0.
+        send.ugm (16|M16)         r19     r13    null:0  0x00000000  0x64200500   {$1}  // wr:2+0, rd:2; load.ugm.d32.a32.bti[0]
+(W)     add.sat (32)              r65:uw        r67:uw            -1:w            {I@2}
+        mov (16|M16)              r27           r68:uw
+        add (16)                  r78:d         r76:d             1:d             {Compacted,I@3}
+        add (16|M16)              r29:d         r27:d             1:d             {Compacted,I@2}
+        mul (8)                   acc0          r78               65535:uw        {I@2}
+        mach (8)                  r80           r78               0x07ffffff      {AccWrEn}
+        mul (8|M8)                acc0          r79               65535:uw        {I@4}
+        mach (8|M8)               r81           r79               0x07ffffff      {AccWrEn}
+        mul (8|M16)               acc0          r29               65535:uw        {I@5}
+        shl (16)                  r82:d         r80:d             0x00000005      {I@2}
+        mach (8|M16)              r31           r29               0x07ffffff      {AccWrEn}
+        add (16)                  r84:d         r78:d             -r82:d          {Compacted,I@2}
+        mul (8|M24)               acc0          r30               65535:uw        {I@7}
+        add (16)                  r86:d         r84:d             -32:d           {Compacted,I@2}
+        mach (8|M24)              r32           r30               0x07ffffff      {AccWrEn}
+        shl (16|M16)              r33:d         r31:d             0x00000005      {I@1}
+        add (16|M16)              r35:d         r29:d             -r33:d          {Compacted,I@1}
+        add (16|M16)              r37:d         r35:d             -32:d           {Compacted,I@1}
+        and (16)       (ne)f0.0   r75           r17               0x00000001      {Compacted,$0.dst}
+(W)     mov (16)                  r97:d         0:d
+        mov (16)                  r97:d         r17:d
+(W)     mov (16)                  r61:d         0:d
+        mov (16)                  r61:d         r17:d
+(W)     mov (16)                  r99           0x00000000
+        mov (16)                  r99           r17
+(W)     mov (16|M16)              r68           0x00000000                        {$1.dst}
+        mov (16|M16)              r68           r19
+(W)     mov (16|M16)              r59:d         0:d
+        mov (16|M16)              r59:d         r19:d
+(W)     mov (16|M16)              r63:d         0:d
+        mov (16|M16)              r63:d         r19:d
+        and (16|M16)   (ne)f0.0   r93           r19               0x00000001
+(W)     add (8)                   r97.1<2>:d    r97<2>:d          r97.1<2>:d      {I@7}
+(W)     sel (8)        (ge)f0.0   r99.1<2>      r99<2>            r99.1<2>        {I@6}
+(W)     sel (8)        (ge)f0.0   r68.1<2>      r68<2>            r68.1<2>        {I@6}
+(W)     add (8)                   r59.1<2>:d    r59<2>:d          r59.1<2>:d      {I@6}
+(W)     mov (16)                  a0:uw         1952:uw                           {I@6}
+(W)     shl (16)                  a0:uw         r65:uw            2:uw
+(W)     add (16)                  a0:uw         a0:uw             1952:uw         {A@1}
+(W)     mov (16)                  r21           r[a0.0]<VxH;1,0>                  {Compacted,A@1}
+(W)     mov (16|M16)              a0:uw         1952:uw
+(W)     shl (16|M16)              a0:uw         r66:uw            2:uw
+(W)     add (16|M16)              a0:uw         a0:uw             1952:uw         {A@1}
+(W)     mov (16|M16)              r23           r[a0.0]<VxH;1,0>                  {Compacted,A@1}
+(W)     add (4)                   r97.2<4>:d    r97.1<4>:d        r97.2<4>:d      {I@5}
+(W)     sel (4)        (ge)f0.0   r99.2<4>      r99.1<4>          r99.2<4>        {I@5}
+(W)     sel (4)        (ge)f0.0   r68.2<4>      r68.1<4>          r68.2<4>        {I@5}
+(W)     add (4)                   r59.2<4>:d    r59.1<4>:d        r59.2<4>:d      {I@5}
+(W)     mov (1)                   r21:d         0:d                               {I@5}
+(W)     add (8)                   r23.1<2>:d    r23<2>:d          r23.1<2>:d      {I@6}
+(W)     mov (8)                   r94           f0<0>                             {Compacted}
+(W)     add (4)                   r97.3<4>:d    r97.1<4>:d        r97.3<4>:d      {I@7}
+(W)     sel (4)        (ge)f0.0   r99.3<4>      r99.1<4>          r99.3<4>        {I@7}
+(W)     sel (4)        (ge)f0.0   r68.3<4>      r68.1<4>          r68.3<4>        {I@7}
+(W)     add (4)                   r59.3<4>:d    r59.1<4>:d        r59.3<4>:d      {I@7}
+(W)     add (8)                   r21.1<2>:d    r21<2>:d          r21.1<2>:d      {I@7}
+(W)     add (4)                   r23.2<4>:d    r23.1<4>:d        r23.2<4>:d      {I@7}
+        cmp (16)       (ge)f0.0   null          r84               0x00000020
+        cmp (16|M16)   (ge)f0.0   null          r35               0x00000020
+(W)     add (4)                   r97.4:d       r97.3<0>:d        r97.4:d         {I@7}
+(W)     add (4)                   r98.4:d       r98.3<0>:d        r98.4:d         {I@7}
+(W)     sel (4)        (ge)f0.0   r99.4         r99.3<0>          r99.4           {I@7}
+(W)     sel (4)        (ge)f0.0   r100.4        r100.3<0>         r100.4          {I@7}
+(W)     sel (4)        (ge)f0.0   r68.4         r68.3<0>          r68.4           {I@7}
+(W)     sel (4)        (ge)f0.0   r69.4         r69.3<0>          r69.4
+(W)     add (4)                   r59.4:d       r59.3<0>:d        r59.4:d
+(W)     add (4)                   r60.4:d       r60.3<0>:d        r60.4:d
+(W)     add (4)                   r21.2<4>:d    r21.1<4>:d        r21.2<4>:d
+(W)     add (4)                   r23.3<4>:d    r23.1<4>:d        r23.3<4>:d
+(f0.0)  sel (16)                  r88           r86               r84             {Compacted}
+(f0.0)  sel (16|M16)              r39           r37               r35
+(W)     add (8)                   r98:d         r97.7<0>:d        r98:d           {Compacted}
+(W)     sel (8)        (ge)f0.0   r100          r99.7<0>          r100            {I@7}
+(W)     sel (8)        (ge)f0.0   r69           r68.7<0>          r69             {I@7}
+(W)     add (8)                   r60:d         r59.7<0>:d        r60:d           {Compacted,I@7}
+(W)     add (4)                   r21.3<4>:d    r21.1<4>:d        r21.3<4>:d      {I@7}
+(W)     add (4)                   r23.4:d       r23.3<0>:d        r23.4:d         {I@7}
+(W)     add (4)                   r24.4:d       r24.3<0>:d        r24.4:d         {I@7}
+        add (16)                  r90:d         r88:d             -32:d           {Compacted,I@7}
+        cmp (16)       (ge)f0.0   null          r88               0x00000020
+        add (16|M16)              r41:d         r39:d             -32:d           {Compacted,I@7}
+        cmp (16|M16)   (ge)f0.0   null          r39               0x00000020
+(W)     sel (16)       (ge)f0.0   r68           r100.7<0>         r68             {Compacted,I@7}
+(W)     add (16)                  r59:d         r98.7<0>:d        r59:d           {Compacted,I@7}
+(W)     add (4)                   r21.4:d       r21.3<0>:d        r21.4:d         {I@7}
+(W)     add (4)                   r22.4:d       r22.3<0>:d        r22.4:d         {I@7}
+(W)     add (8)                   r24:d         r23.7<0>:d        r24:d           {Compacted,I@7}
+(f0.0)  sel (16)                  r43           r90               r88             {Compacted,I@7}
+(f0.0)  sel (16|M16)              r45           r41               r39             {I@7}
+(W)     add (8)                   r22:d         r21.7<0>:d        r22:d           {Compacted,I@4}
+(W)     mov (16)                  a0:uw         544:uw                            {I@2}
+        shl (16)                  a0:uw         r43<2>:w          2:uw
+        add (16)                  a0:uw         a0:uw             544:uw          {A@1}
+        mov (16)                  r47           r[a0.0]<VxH;1,0>                  {Compacted,A@1}
+(W)     mov (16|M16)              a0:uw         544:uw
+        shl (16|M16)              a0:uw         r45<2>:w          2:uw
+        add (16|M16)              a0:uw         a0:uw             544:uw          {A@1}
+        mov (16|M16)              r49           r[a0.0]<VxH;1,0>                  {Compacted,A@1}
+(W)     add (16)                  r23:d         r22.7<0>:d        r23:d           {Compacted,I@2}
+(W)     mov (1)                   r101          mask0<0>                          {Compacted,A@1}
+(W)     and (1)                   r101          r101<0>           0xffffffff      {A@1}
+(W)     cbit (8)                  r52           r94<0>
+        and (16)                  r25           r0.2<0>           0x000000ff      {Compacted}
+        and (16|M16)              r54           r0.2<0>           0x000000ff      {Compacted}
+        shl (16)                  r95:d         r72:d             0x00000004
+        shl (16|M16)              r56:d         r11:d             0x00000004
+        mov (16|M16)              r9            r60.7<0>
+        mov (16)                  r1            r60.7<0>
+        mov (16)                  r3            r21
+(W)     mov (8)                   r127          r0
+(W)     fbl (1)                   r70           r101<0>                           {I@7}
+(W)     add (8)                   r53:d         r94<0>:d          r52<0>:d        {Compacted,I@7}
+        mov (16|M16)              r11           r23
+(W)     shl (1)                   a0            r70<0>            0x00000002      {I@3}
+(W)     add (1)                   a0            a0<0>             0x00000200      {A@1}
+(W)     mov (1)                   r71           r[a0.0 + 32]<0>                   {A@1}
+(W)     sync.nop (1)                            null                              {Compacted,I@3}
+    ERROR: Destination horizontal stride must not be 0.
+        mov (16|M16)              r13           r53<0>
+        mov (16)                  r5            r53<0>
+(W)     sync.nop (1)                            null                              {Compacted,I@3}
+    ERROR: Destination horizontal stride must not be 0.
+        xor (16)                  r91           r69.7<0>          r71<0>          {Compacted}
+        xor (16|M16)              r51           r69.7<0>          r71<0>          {Compacted}
+        add3 (16)                 r7:d          r47:d             r91:d             r25<1>:d {I@2}
+        add3 (16|M16)             r15:d         r49:d             r51:d             r54<1>:d {I@2}
+(W)     sync.nop (1)                            null                              {Compacted,I@2}
+    ERROR: Destination horizontal stride must not be 0.
+        send.ugm (16)             null    r95    r1:8    0x01000200  0x64003504   {$2}  // wr:2+8, rd:0; store.ugm.d32x4.a32.bti[1]
+(W)     sync.nop (1)                            null                              {Compacted,I@1}
+    ERROR: Destination horizontal stride must not be 0.
+        send.ugm (16|M16)         null    r56    r9:8    0x01000200  0x64003504   {$3}  // wr:2+8, rd:0; store.ugm.d32x4.a32.bti[1]
+(W)     send.gtwy (32)            null    r127   null:0  0x00000000  0x02000000   {EOT,A@1}  // wr:1+0, rd:0; open (32)

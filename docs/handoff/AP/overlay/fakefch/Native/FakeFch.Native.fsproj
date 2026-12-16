@@ -1,0 +1,52 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    NativeAOT shared library exporting the C ABI in fakegpu/qemu/abi/fsc_pci_model.h.
+    Build:  dotnet publish -c Release -r linux-x64
+    Output: bin/Release/net10.0/linux-x64/publish/libfakefch_model.so
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>libfakefch_model</AssemblyName>
+    <RootNamespace>FakeFch.Native</RootNamespace>
+    <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <SelfContained>true</SelfContained>
+    <Nullable>disable</Nullable>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <!-- 9 = unverifiable IL (NativePtr) at the ABI boundary.
+         202 = "attribute unsupported by the F# compiler" for UnmanagedCallersOnly:
+         fsc emits the attribute unchanged and ILC exports the methods; fsc just
+         doesn't validate the UCO rules (blittable args, static, no generics). -->
+    <NoWarn>$(NoWarn);9;202</NoWarn>
+
+    <!-- runtime footprint inside QEMU -->
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <!-- no background GC thread in the QEMU process -->
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!-- keep exception stack traces readable in the stderr log -->
+    <IlcGenerateStackTraceData>true</IlcGenerateStackTraceData>
+    <!-- surface every trim/AOT warning per assembly instead of one summary line -->
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+  <PropertyGroup>
+    <FakeFchCoreProject Condition="'$(FakeFchCoreProject)' == ''">../Core/FakeFch.Core.fsproj</FakeFchCoreProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../fakehid/Native/Host.fs" />
+    <Compile Include="FchHost.fs" />
+    <Compile Include="FchExports.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- bind write(2) at link time (no dlopen("libc") at runtime) -->
+    <DirectPInvoke Include="libc" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- overridable for testing against another Core checkout: -p:FakeFchCoreProject=... -->
+    <ProjectReference Include="$(FakeFchCoreProject)" />
+  </ItemGroup>
+</Project>

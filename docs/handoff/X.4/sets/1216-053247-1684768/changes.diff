@@ -1,0 +1,88 @@
+--- a/fakewifi/Core/Sta.fs
++++ b/fakewifi/Core/Sta.fs
+@@ -124,7 +124,8 @@
+         let keys = List<FwKey>()
+         let mutable nextQueue = 1
+         let txQueueStaMask = Dictionary<int, uint32 * int>()      // queue -> sta mask, tid
+-        fw.StopHooks.Add(fun () -> links.Clear(); keys.Clear(); txQueueStaMask.Clear())
++        let tlcRate = Dictionary<int, PhyRate>()                   // sta id -> TLC data rate
++        fw.StopHooks.Add(fun () -> links.Clear(); keys.Clear(); txQueueStaMask.Clear(); tlcRate.Clear())
+         let rxPn = Dictionary<struct (int * int), uint64>()
+         let mutable txFrames = 0L
+         let mutable txAcked = 0L
+@@ -211,6 +212,7 @@
+             let id = int (Le.u32 c.Data 0)
+             if not (stas.Remove id) then fw.Error($"STA_REMOVE: unknown station {id}")
+             bcnSeen.Remove id |> ignore
++            tlcRate.Remove id |> ignore
+             keys.RemoveAll(fun k -> k.StaMask = (1u <<< id)) |> ignore
+             ok)
+         // STA_DISABLE_TX_CMD: sta_id, disable
+@@ -320,8 +322,52 @@
+                 ok
+             | op -> fw.Error($"SCD_QUEUE_CONFIG: operation {op}"); ok)
+ 
+-        // TLC_MNG_CONFIG_CMD v4: rate scaling for a station -> the firmware reports its rate
+-        fw.On(Grp.DATA_PATH, 0x0f, fun c -> ok)
++        // TLC_MNG_CONFIG_CMD v4 (firmware rate scaling): { u8 sta_id, pad[3], max_ch_width,
++        // mode (non-HT 0, HT 1, VHT 2, HE 3), chains, sgi_ch_width_supp, le16 flags,
++        // le16 non_ht_rates, le16 ht_rates[nss 2][bw 3] (MCS bitmaps), le16 max_mpdu_len,
++        // le16 max_tx_op }. The firmware picks its data rate within that set and
++        // reports it with TLC_MNG_UPDATE_NOTIF (rates v2 format). The model's link
++        // is clean, so it settles on the top rate at once (no probing ramp).
++        fw.On(Grp.DATA_PATH, 0x0f, fun c ->
++            expect c 28
++            let sta = int c.Data.[0]
++            let width = int c.Data.[4]
++            let mode = int c.Data.[5]
++            let chains = int c.Data.[6]
++            let nonHt = int (Le.u16 c.Data 10)
++            let htMap nss = int (Le.u16 c.Data (12 + nss * 6))     // <=80 MHz bitmap
++            let top (m: int) = if m = 0 then -1 else 31 - System.Numerics.BitOperations.LeadingZeroCount(uint32 m)
++            let nss = if chains &&& 3 = 3 && htMap 1 <> 0 then 2 else 1
++            let mcs = top (htMap (nss - 1))
++            let bw = match width with 1 -> 40 | 2 -> 80 | 3 -> 160 | _ -> 20
++            let rate =
++                match mode with
++                | 3 when mcs >= 0 -> Some (He(mcs, nss, bw, 0))
++                | 2 when mcs >= 0 -> Some (Vht(mcs, nss, bw, false))
++                | 1 when mcs >= 0 -> Some (Ht(mcs + 8 * (nss - 1), bw, false))
++                | 0 ->
++                    // non_ht_rates: bits 0-3 CCK 1/2/5.5/11, bits 4-11 OFDM 6..54
++                    let kb = [| 1000; 2000; 5500; 11000; 6000; 9000; 12000; 18000; 24000; 36000; 48000; 54000 |]
++                    let t = top (nonHt &&& 0xFFF)
++                    if t >= 0 then Some (Legacy kb.[t]) else None
++                | _ -> None
++            match rate with
++            | None -> fw.Error($"TLC_MNG_CONFIG: sta {sta} mode {mode} with no usable rate (ht 0x{htMap 0:x} non-ht 0x{nonHt:x})")
++            | Some r ->
++                tlcRate.[sta] <- r
++                if trans.Opts.Verbose then
++                    let d =
++                        match r with
++                        | He (m, n, b, _) -> $"HE-MCS {m} {n}SS {b} MHz"
++                        | Vht (m, n, b, _) -> $"VHT-MCS {m} {n}SS {b} MHz"
++                        | Ht (m, b, _) -> $"HT-MCS {m} {b} MHz"
++                        | Legacy k -> $"{k} kbps"
++                    fw.Log 0 ($"tlc sta {sta}: mode {mode} width {width} chains {chains} -> {d}")
++                let w = LeWriter()
++                w.U8(sta).Zero(3).U32(1u)                         // IWL_TLC_NOTIF_FLAG_RATE
++                 .U32(RxDesc.rateNFlags r).U32(0u).U32(0u) |> ignore
++                fw.Notify(Grp.DATA_PATH, 0xf7, w.ToArray())
++            ok)
+         // MAC_PM_POWER_TABLE, REPLY_SF_CFG_CMD, TIME_EVENT-less power management
+         fw.On(Grp.LONG, 0xa9, fun _ -> ok)
+         fw.On(Grp.LONG, 0xd1, fun _ -> ok)
+@@ -441,7 +487,11 @@
+             let fc0 = hdr.[0]
+             let isMgmt = (int fc0 >>> 2) &&& 3 = 0
+             let band = match radio.Home with Some c -> c.Band | None -> Band.B2G4
+-            let rate = if isMgmt || group then (if band = Band.B2G4 then Legacy 1000 else Legacy 6000) else Ht(7, 20, false)
++            let rate =
++                if isMgmt || group then (if band = Band.B2G4 then Legacy 1000 else Legacy 6000)
++                else match tlcRate.TryGetValue staId with
++                     | true, r -> r
++                     | _ -> if band = Band.B2G4 then Legacy 1000 else Legacy 6000   // before TLC config: lowest rate
+             let res =
+                 match frame with
+                 | Some f -> radio.Transmit(f, rate, group)

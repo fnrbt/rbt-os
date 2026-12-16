@@ -1,0 +1,1654 @@
+--- a/fakefch/Core/AmdGpio.fs
++++ b/fakefch/Core/AmdGpio.fs
+@@ -0,0 +1,266 @@
++namespace FakeFch
++
++open System
++open FakeHid
++
++/// AMD FCH GPIO controller ("GPIO bank" at FCH ACPI MMIO + 0x1500, ACPI
++/// AMDI0030 / AMD0030), as driven by Linux pinctrl-amd and described in the
++/// Family 17h PPRs (Raven/Picasso, Renoir/Cezanne).
++///
++/// One 32-bit register per pin at pin * 4 (window 0x400 = 256 slots; Linux
++/// uses 0..183 minus 63).  Pin register bits:
++///    3:0  DebounceTmrOut          4  DebounceTmrOutUnit (0: 61 us, 1: 244 us)
++///    6:5  DebounceCntrl (0 none, 1 preserve low glitch, 2 preserve high
++///         glitch, 3 remove glitch)   7  DebounceTmrLarge (61 us -> 15.6 ms,
++///         244 us -> 62.5 ms)
++///      8  LevelTrig (0 edge, 1 level)     10:9  ActiveLevel (0 high/rising,
++///         1 low/falling, 2 both edges)
++///     11  InterruptEnable (detection)       12  InterruptMask (1 = deliver)
++///  15:13  WakeCntrl S0i3 / S3 / S4          16  PinSts (pad level, RO)
++///  18:17  DrvStrengthSel   20 PullUpEnable   21 PullDownEnable
++///     22  OutputValue      23 OutputEnable
++///     24  SwCntrlIn        25 SwCntrlEn      27 WakeCntrlZ
++///     28  InterruptSts (W1C)                 29 WakeSts (W1C)
++/// Slot 63 (0xfc) is WAKE_INT_MASTER: bit 29 EOI (write 1, reads 0),
++/// bit 15 internal GPIO0 debounce, other bits plain storage.
++/// 0x2f8/0x2fc WAKE_INT_STATUS 0/1 (RO): bit k = any of pins 4k..4k+3 has
++/// InterruptSts & InterruptMask, or WakeSts.
++///
++/// The controller's interrupt output (IRQ 7 on real boards; here the
++/// platform model's aux line) is a level: asserted while any WAKE_INT_STATUS
++/// bit is set.  An EOI write drops it for one evaluation, so a source still
++/// pending re-asserts it (a new edge on the IOAPIC).
++///
++/// Edge detection latches InterruptSts on the configured edge of the
++/// debounced level.  Level detection sets InterruptSts while the level is
++/// active; a W1C while still active re-latches at once.
++module AmdGpioBits =
++    let DB_TMR_OUT_MASK = 0xfu
++    let DB_TMR_OUT_UNIT = 1u <<< 4
++    let DB_CNTRL_SHIFT = 5
++    let DB_TMR_LARGE = 1u <<< 7
++    let LEVEL_TRIG = 1u <<< 8
++    let ACTIVE_LEVEL_SHIFT = 9
++    let INTERRUPT_ENABLE = 1u <<< 11
++    let INTERRUPT_MASK = 1u <<< 12
++    let WAKE_S0I3 = 1u <<< 13
++    let WAKE_S3 = 1u <<< 14
++    let WAKE_S4 = 1u <<< 15
++    let PIN_STS = 1u <<< 16
++    let OUTPUT_VALUE = 1u <<< 22
++    let OUTPUT_ENABLE = 1u <<< 23
++    let SW_CNTRL_IN = 1u <<< 24
++    let SW_CNTRL_EN = 1u <<< 25
++    let INTERRUPT_STS = 1u <<< 28
++    let WAKE_STS = 1u <<< 29
++    let W1C = INTERRUPT_STS ||| WAKE_STS
++    /// Bits a write can change: everything except PinSts, the W1C status
++    /// bits and the reserved 19, 26, 30, 31.
++    let RW = 0x0bfbffffu &&& ~~~PIN_STS
++    let MASTER = 0xfc
++    let EOI = 1u <<< 29
++    let STATUS0 = 0x2f8
++    let STATUS1 = 0x2fc
++
++type AmdGpioStats =
++    { mutable Events: int
++      mutable Interrupts: int
++      mutable Eois: int
++      mutable Lint: int }
++
++/// `pins`: number of register slots (window size / 4).  `irq`: the
++/// controller's shared interrupt output.
++type AmdGpio(pins: int, clock: IClock, irq: IIrqLine, log: Logger) =
++    let regs = Array.zeroCreate<uint32> pins
++    let defaults = Array.zeroCreate<uint32> pins
++    let external = Array.create pins true          // pad level driven from outside (pull-up idle high)
++    let level = Array.create pins true             // debounced level seen by the detector (PinSts)
++    let pendingDb : IDisposable[] = Array.zeroCreate pins
++    let mutable master = 0u
++    let mutable irqOut = false
++    let stats = { Events = 0; Interrupts = 0; Eois = 0; Lint = 0 }
++    let lint (msg: string) =
++        stats.Lint <- stats.Lint + 1
++        log ("HWLINT amd-gpio: " + msg)
++    let isPinSlot i = i <> 63 && i <> AmdGpioBits.STATUS0 / 4 && i <> AmdGpioBits.STATUS1 / 4
++
++    /// Pad level: the output driver wins when enabled, else the external source.
++    let padLevel i =
++        let r = regs.[i]
++        if r &&& AmdGpioBits.OUTPUT_ENABLE <> 0u then r &&& AmdGpioBits.OUTPUT_VALUE <> 0u
++        else external.[i]
++
++    let pending i =
++        let r = regs.[i]
++        (r &&& AmdGpioBits.INTERRUPT_STS <> 0u && r &&& AmdGpioBits.INTERRUPT_MASK <> 0u)
++        || r &&& AmdGpioBits.WAKE_STS <> 0u
++
++    let statusWord (half: int) =
++        let mutable v = 0u
++        for b in 0 .. 31 do
++            let k = half * 32 + b
++            let mutable any = false
++            for j in 0 .. 3 do
++                let p = 4 * k + j
++                if p < pins && isPinSlot p && pending p then any <- true
++            if any then v <- v ||| (1u <<< b)
++        v
++
++    let update () =
++        let want = statusWord 0 <> 0u || statusWord 1 <> 0u
++        if want <> irqOut then
++            irqOut <- want
++            if want then stats.Interrupts <- stats.Interrupts + 1
++            irq.Set want
++
++    let activeLevel i = (regs.[i] >>> AmdGpioBits.ACTIVE_LEVEL_SHIFT) &&& 3u
++
++    /// Level-triggered sources keep InterruptSts set while active.
++    let relatchLevel i =
++        let r = regs.[i]
++        if r &&& AmdGpioBits.INTERRUPT_ENABLE <> 0u && r &&& AmdGpioBits.LEVEL_TRIG <> 0u then
++            let active =
++                match activeLevel i with
++                | 0u -> level.[i]
++                | 1u -> not level.[i]
++                | _ -> false
++            if active && r &&& AmdGpioBits.INTERRUPT_STS = 0u then
++                regs.[i] <- r ||| AmdGpioBits.INTERRUPT_STS
++                stats.Events <- stats.Events + 1
++
++    /// The debounced level changed from `old` to `now`.
++    let detect i (old: bool) (now: bool) =
++        let r = regs.[i]
++        if r &&& AmdGpioBits.INTERRUPT_ENABLE <> 0u then
++            if r &&& AmdGpioBits.LEVEL_TRIG = 0u then
++                let fire =
++                    match activeLevel i with
++                    | 0u -> now && not old
++                    | 1u -> old && not now
++                    | 2u -> true
++                    | _ -> false
++                if fire then
++                    regs.[i] <- regs.[i] ||| AmdGpioBits.INTERRUPT_STS
++                    stats.Events <- stats.Events + 1
++            else relatchLevel i
++
++    let debounceNs i (rising: bool) =
++        let r = regs.[i]
++        let n = int64 (r &&& AmdGpioBits.DB_TMR_OUT_MASK)
++        let cntrl = (r >>> AmdGpioBits.DB_CNTRL_SHIFT) &&& 3u
++        // which transitions are filtered: 1 preserve low glitch -> filter rising
++        // (a short high pulse is removed), 2 preserve high glitch -> filter falling,
++        // 3 remove glitch -> both.  (pinctrl-amd: 1 = "preserve low glitch".)
++        let filtered =
++            match cntrl with
++            | 1u -> rising
++            | 2u -> not rising
++            | 3u -> true
++            | _ -> false
++        if not filtered || n = 0L then 0L
++        else
++            let unitNs =
++                match r &&& AmdGpioBits.DB_TMR_LARGE <> 0u, r &&& AmdGpioBits.DB_TMR_OUT_UNIT <> 0u with
++                | false, false -> 61_000L
++                | false, true -> 244_000L
++                | true, false -> 15_600_000L
++                | true, true -> 62_500_000L
++            n * unitNs
++
++    let setPinSts i =
++        regs.[i] <- if level.[i] then regs.[i] ||| AmdGpioBits.PIN_STS else regs.[i] &&& ~~~AmdGpioBits.PIN_STS
++
++    /// Re-evaluate pin i's pad level through its debounce filter.
++    let rec sample i =
++        let now = padLevel i
++        if now <> level.[i] then
++            let d = debounceNs i now
++            if d = 0L then
++                if not (isNull pendingDb.[i]) then
++                    pendingDb.[i].Dispose()
++                    pendingDb.[i] <- null
++                let old = level.[i]
++                level.[i] <- now
++                setPinSts i
++                detect i old now
++                update ()
++            elif isNull pendingDb.[i] then
++                pendingDb.[i] <-
++                    clock.Schedule(clock.NowNs() + d, fun () ->
++                        pendingDb.[i] <- null
++                        // stable for the whole debounce time?
++                        if padLevel i <> level.[i] then
++                            let old = level.[i]
++                            level.[i] <- not old
++                            setPinSts i
++                            detect i old level.[i]
++                            update ())
++        else
++            // a glitch shorter than the debounce time is dropped
++            if not (isNull pendingDb.[i]) then
++                pendingDb.[i].Dispose()
++                pendingDb.[i] <- null
++
++    member _.Stats = stats
++    member _.Level = irqOut
++    member _.Pins = pins
++
++    /// Firmware's pad setup (applied at reset), e.g. a touchpad interrupt pad.
++    member _.SetDefault(pin: int, v: uint32) = defaults.[pin] <- v &&& (AmdGpioBits.RW)
++
++    /// Drive pin `pin` from an external source: `high` = electrical level.
++    member _.SetInput(pin: int, high: bool) =
++        if pin >= 0 && pin < pins && external.[pin] <> high then
++            external.[pin] <- high
++            sample pin
++
++    /// An interrupt wire from a device into `pin`: asserted = active.
++    member this.PadLine(pin: int, activeLow: bool) =
++        IrqLine.ofFn (fun asserted -> this.SetInput(pin, (asserted <> activeLow)))
++
++    member _.PinReg(pin: int) = regs.[pin]
++
++    member _.Reset() =
++        for i in 0 .. pins - 1 do
++            if not (isNull pendingDb.[i]) then
++                pendingDb.[i].Dispose()
++                pendingDb.[i] <- null
++            regs.[i] <- if isPinSlot i then defaults.[i] else 0u
++            level.[i] <- padLevel i
++            setPinSts i
++        master <- 0u
++        irqOut <- false
++        irq.Set false
++
++    member _.Read(off: int) : uint32 =
++        if off &&& 3 <> 0 || off < 0 || off >= pins * 4 then
++            lint $"read at 0x{off:x}"
++            0u
++        elif off = AmdGpioBits.MASTER then master
++        elif off = AmdGpioBits.STATUS0 then statusWord 0
++        elif off = AmdGpioBits.STATUS1 then statusWord 1
++        else regs.[off / 4]
++
++    member _.Write(off: int, v: uint32) =
++        if off &&& 3 <> 0 || off < 0 || off >= pins * 4 then lint $"write at 0x{off:x}"
++        elif off = AmdGpioBits.MASTER then
++            master <- v &&& ~~~AmdGpioBits.EOI
++            if v &&& AmdGpioBits.EOI <> 0u then
++                stats.Eois <- stats.Eois + 1
++                // EOI: the output drops, and comes back if anything is still pending
++                if irqOut then
++                    irqOut <- false
++                    irq.Set false
++                update ()
++        elif off = AmdGpioBits.STATUS0 || off = AmdGpioBits.STATUS1 then
++            lint $"write 0x{v:x8} to read-only WAKE_INT_STATUS 0x{off:x}"
++        else
++            let i = off / 4
++            let old = regs.[i]
++            let cleared = old &&& ~~~(v &&& AmdGpioBits.W1C)
++            regs.[i] <- (cleared &&& (AmdGpioBits.W1C ||| AmdGpioBits.PIN_STS)) ||| (v &&& AmdGpioBits.RW)
++            // detection newly enabled with the level already active (level type)
++            relatchLevel i
++            // output enable / value changes move the pad
++            if (old ^^^ regs.[i]) &&& (AmdGpioBits.OUTPUT_ENABLE ||| AmdGpioBits.OUTPUT_VALUE) <> 0u then sample i
++            update ()
+--- a/fakefch/Core/FakeFch.Core.fsproj
++++ b/fakefch/Core/FakeFch.Core.fsproj
+@@ -0,0 +1,20 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <!-- AMD FCH platform model (track AP).  Reuses fakehid/Core for the
++       DesignWare I2C controller, the I2C bus and the I2C-HID touchpad. -->
++  <PropertyGroup>
++    <TargetFramework>net10.0</TargetFramework>
++    <OutputType>Library</OutputType>
++    <Nullable>disable</Nullable>
++    <WarningLevel>3</WarningLevel>
++    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
++    <IsAotCompatible>true</IsAotCompatible>
++    <DefaultItemExcludes>$(DefaultItemExcludes);Tests/**</DefaultItemExcludes>
++  </PropertyGroup>
++  <ItemGroup>
++    <Compile Include="AmdGpio.fs" />
++    <Compile Include="Model.fs" />
++  </ItemGroup>
++  <ItemGroup>
++    <ProjectReference Include="../../fakehid/Core/FakeHid.Core.fsproj" />
++  </ItemGroup>
++</Project>
+--- a/fakefch/Core/Model.fs
++++ b/fakefch/Core/Model.fs
+@@ -0,0 +1,248 @@
++/// AMD FCH platform composition for a Ryzen laptop (Raven/Picasso and
++/// Renoir/Cezanne FCH): the GPIO controller (AMDI0030), DesignWare I2C
++/// controllers (AMDI0010) and an I2C-HID precision touchpad whose interrupt
++/// is an AMD GPIO pad, the way laptop firmware wires it.  Hosted by QEMU's
++/// `fsc-platform-model` (no PCI function); every register block is a fixed
++/// MMIO window at its FCH address.
++///
++///   --gpio-base 0xfed81500   GPIO bank (window 0x400 = 256 pin slots)
++///   --i2c-base 0xfedc2000    I2C controller 0; controller k at base + k * 0x1000
++///   --i2c-count 2            number of AMDI0010 controllers (1..4)
++///   --tp-bus 1               controller the touchpad sits on (-1 = none)
++///   --tp-pin 9               GPIO pin of the touchpad interrupt (level, active low)
++///   --hid-addr 0x2c --hid-ids 06cb:7e7e:0100 --max-contacts 5 --reset-ms 15
++///   --gesture FILE           gesture script (fakehid Gesture.fs format)
++///   --irq-lines separate|shared   separate (default, as real boards): GPIO
++///                            line 0, I2C k line k+1 (aux-gsiN, at most 3 I2C);
++///                            shared: debug stopgap, every block wire-ORed on line 0
++///   --dw-fifo 32 --dw-clock 150000000 --dw-version 0x3132302a
++///
++/// Facts and choices: the 150 MHz I2C input clock is what Linux's acpi_apd
++/// registers for AMDI0010 (drivers/acpi/acpi_apd.c wt_i2c_desc).  The FIFO
++/// depth (32) and IC_COMP_VERSION are not documented publicly for the FCH
++/// [unverified]; Linux reads both from the registers and has no AMDI0010
++/// override.  No DMA handshake on the FCH I2C (HAS_DMA = 0) [unverified].
++namespace FakeFch
++
++open System
++open System.IO
++open FakeHid
++
++type FchOptions =
++    { GpioBase: uint64
++      I2cBase: uint64
++      I2cCount: int
++      TpBus: int
++      TpPin: int
++      HidAddr: int
++      HidVendor: uint16
++      HidProduct: uint16
++      HidVersion: uint16
++      MaxContacts: int
++      ResetMs: float
++      GestureFile: string option
++      RdescFile: string option
++      SeparateIrqs: bool
++      DwFifo: int
++      DwClock: int64
++      DwVersion: uint32 }
++
++module FchOptions =
++    let defaults =
++        { GpioBase = 0xfed81500UL
++          I2cBase = 0xfedc2000UL
++          I2cCount = 2
++          TpBus = 1
++          TpPin = 9
++          HidAddr = 0x2c
++          HidVendor = 0x06cbus
++          HidProduct = 0x7e7eus
++          HidVersion = 0x0100us
++          MaxContacts = 5
++          ResetMs = 15.0
++          GestureFile = None
++          RdescFile = None
++          SeparateIrqs = true
++          DwFifo = 32
++          DwClock = 150_000_000L
++          DwVersion = 0x3132302Au }
++
++    let private num (s: string) =
++        if s.StartsWith "0x" then Convert.ToInt64(s.Substring 2, 16) else int64 s
++
++    let parse (argv: string[]) =
++        let mutable o = defaults
++        let mutable i = 0
++        let next () =
++            i <- i + 1
++            if i >= argv.Length then failwith ("missing value for " + argv.[i - 1])
++            argv.[i]
++        while i < argv.Length do
++            match argv.[i] with
++            | "--gpio-base" -> o <- { o with GpioBase = uint64 (num (next ())) }
++            | "--i2c-base" -> o <- { o with I2cBase = uint64 (num (next ())) }
++            | "--i2c-count" ->
++                let n = int (num (next ()))
++                if n < 1 || n > 4 then failwith "--i2c-count takes 1..4"
++                o <- { o with I2cCount = n }
++            | "--tp-bus" -> o <- { o with TpBus = int (num (next ())) }
++            | "--tp-pin" -> o <- { o with TpPin = int (num (next ())) }
++            | "--hid-addr" -> o <- { o with HidAddr = int (num (next ())) }
++            | "--hid-ids" ->
++                let p = (next ()).Split(':') |> Array.map (fun s -> Convert.ToUInt16(s, 16))
++                o <- { o with HidVendor = p.[0]; HidProduct = p.[1]; HidVersion = (if p.Length > 2 then p.[2] else o.HidVersion) }
++            | "--max-contacts" -> o <- { o with MaxContacts = int (num (next ())) }
++            | "--reset-ms" -> o <- { o with ResetMs = float (next ()) }
++            | "--gesture" -> o <- { o with GestureFile = Some(next ()) }
++            | "--rdesc" -> o <- { o with RdescFile = Some(next ()) }
++            | "--irq-lines" ->
++                match next () with
++                | "shared" -> o <- { o with SeparateIrqs = false }
++                | "separate" -> o <- { o with SeparateIrqs = true }
++                | _ -> failwith "--irq-lines takes shared or separate"
++            | "--dw-fifo" -> o <- { o with DwFifo = int (num (next ())) }
++            | "--dw-clock" -> o <- { o with DwClock = num (next ()) }
++            | "--dw-version" -> o <- { o with DwVersion = uint32 (num (next ())) }
++            | a -> failwith ("unknown model flag " + a)
++            i <- i + 1
++        if o.TpBus >= o.I2cCount then failwith "--tp-bus must be below --i2c-count (or -1)"
++        if o.SeparateIrqs && o.I2cCount > 3 then failwith "--irq-lines separate has 4 aux lines: at most 3 I2C controllers"
++        o
++
++/// IC_COMP_PARAM_1 for a 32-bit APB DW_apb_i2c with encoded parameters,
++/// interrupt per source, fast-mode-plus max speed, no DMA.
++module AmdDw =
++    let compParam1 (fifo: int) =
++        let d = uint32 (fifo - 1) &&& 0xffu
++        (d <<< 16) ||| (d <<< 8) ||| 0x80u (* ADD_ENCODED_PARAMS *) ||| 0x20u (* INTR_IO *)
++        ||| (2u <<< 2) (* MAX_SPEED_MODE fast *) ||| 2u (* APB 32-bit *)
++
++/// `line k` = aux interrupt line k of the platform device.
++type FchModel(opts: FchOptions, clock: IClock, line: int -> IIrqLine, log: Logger) =
++    let pins = 0x400 / 4
++    // Wire-OR of every block that shares a line: a line is asserted while any
++    // of its sources is.
++    let lineState = Collections.Generic.Dictionary<int, bool[]>()
++    let source (ln: int) (slot: int) (nslots: int) =
++        let out = line ln
++        if not (lineState.ContainsKey ln) then lineState.[ln] <- Array.zeroCreate nslots
++        IrqLine.ofFn (fun l ->
++            let s = lineState.[ln]
++            let before = Array.exists id s
++            s.[slot] <- l
++            let after = Array.exists id s
++            if before <> after then out.Set after)
++    let nsrc = 1 + opts.I2cCount
++    let gpioIrq = if opts.SeparateIrqs then source 0 0 1 else source 0 0 nsrc
++    let gpio = AmdGpio(pins, clock, gpioIrq, (fun s -> log s))
++    do
++        // Firmware's touchpad pad: GPIO input, pull-up, detection left to the
++        // OS (pinctrl-amd programs trigger type and enable from GpioInt).
++        if opts.TpBus >= 0 then gpio.SetDefault(opts.TpPin, 1u <<< 20)
++    let dwCfg =
++        { FifoDepth = opts.DwFifo; ClockHz = opts.DwClock; CompVersion = opts.DwVersion
++          CompParam1 = AmdDw.compParam1 opts.DwFifo }
++    let buses = Array.init opts.I2cCount (fun _ -> I2cBus())
++    let i2c =
++        Array.init opts.I2cCount (fun k ->
++            let irq = if opts.SeparateIrqs then source (k + 1) 0 1 else source 0 (k + 1) nsrc
++            DwI2c(dwCfg, buses.[k], clock, irq, (fun s -> log ($"i2c{k}: " + s))))
++    let script = opts.GestureFile |> Option.map Gesture.load
++    let ptp, hid =
++        if opts.TpBus < 0 then None, None
++        else
++            let rdesc =
++                match opts.RdescFile with
++                | Some f -> HidDesc.ofHex (File.ReadAllText f)
++                | None -> HidDesc.ofHex PtpData.xps9360Rdesc
++            let ptp =
++                PtpTouchpad(
++                    { Rdesc = rdesc; VendorId = opts.HidVendor; ProductId = opts.HidProduct; VersionId = opts.HidVersion
++                      MaxContacts = opts.MaxContacts; PadType = 0; Blob = HidDesc.ofHex PtpData.thqaBlob; Script = script },
++                    clock, (fun s -> log ("ptp: " + s)))
++            let hid =
++                I2cHidDevice(
++                    { Address = opts.HidAddr; Name = $"i2c-hid@{opts.HidAddr:x2}"
++                      Regs = { HidDesc = 0x20us; ReportDesc = 0x21us; Input = 0x24us; Output = 0x25us; Command = 0x22us; Data = 0x23us }
++                      ResetDelayNs = int64 (opts.ResetMs * 1e6); QueueDepth = 16 },
++                    ptp, clock, gpio.PadLine(opts.TpPin, true), log)
++            buses.[opts.TpBus].Attach hid
++            Some ptp, Some hid
++    do
++        let irqMode = if opts.SeparateIrqs then "separate" else "shared"
++        let tp = if opts.TpBus >= 0 then $"i2c{opts.TpBus}@0x{opts.HidAddr:x2} gpio{opts.TpPin}" else "none"
++        log ($"fakefch: AMD GPIO @0x{opts.GpioBase:x} ({pins} slots), {opts.I2cCount} x AMDI0010 @0x{opts.I2cBase:x} "
++             + $"fifo={opts.DwFifo} clk={opts.DwClock} irq-lines={irqMode} touchpad={tp}")
++
++    member _.Gpio = gpio
++    member _.I2c = i2c
++    member _.Hid = hid
++    member _.Ptp = ptp
++
++    /// Window 0 = GPIO bank, windows 1.. = I2C controllers.
++    member _.AuxMmio =
++        Array.append
++            [| opts.GpioBase, 0x400UL |]
++            (Array.init opts.I2cCount (fun k -> opts.I2cBase + uint64 k * 0x1000UL, 0x1000UL))
++
++    member private _.Reg32Read(i: int, a: int) =
++        if i = 0 then gpio.Read a
++        elif a < 0x100 then i2c.[i - 1].Read a
++        else 0u   // rest of the 4 KiB controller window: reserved
++
++    member private _.Reg32Write(i: int, a: int, v: uint32) =
++        if i = 0 then gpio.Write(a, v)
++        elif a < 0x100 then i2c.[i - 1].Write(a, v)
++        else log ($"HWLINT fch: write 0x{v:x8} to reserved i2c{i - 1}+0x{a:x}")
++
++    member this.AuxRead(i: int, off: uint64, buf: byte[]) =
++        let a = int off &&& ~~~3
++        if (int off &&& 3) + buf.Length > 4 then
++            log ($"HWLINT fch: {buf.Length}-byte read crossing a register at window {i}+0x{off:x}")
++        let v = this.Reg32Read(i, a)
++        for k in 0 .. buf.Length - 1 do buf.[k] <- byte (v >>> (8 * ((int off - a + k) &&& 3)))
++
++    member this.AuxWrite(i: int, off: uint64, buf: byte[]) =
++        let a = int off &&& ~~~3
++        let k0 = int off - a
++        let mutable v = 0u
++        if k0 <> 0 || buf.Length <> 4 then
++            log ($"HWLINT fch: {buf.Length}-byte write at window {i}+0x{off:x} (registers are 32-bit)")
++            v <- this.Reg32Read(i, a)
++        for k in 0 .. min (buf.Length - 1) (3 - k0) do
++            let sh = 8 * (k0 + k)
++            v <- (v &&& ~~~(0xffu <<< sh)) ||| (uint32 buf.[k] <<< sh)
++        this.Reg32Write(i, a, v)
++
++    member _.Reset() =
++        gpio.Reset()
++        for d in i2c do d.Reset()
++        match hid with
++        | Some h -> h.PowerOn()
++        | None -> ()
++
++    member _.Lint = gpio.Stats.Lint + (i2c |> Array.sumBy (fun d -> d.Stats.Lint))
++
++    member this.Summary() =
++        let g = gpio.Stats
++        let dws =
++            i2c |> Array.mapi (fun k d -> $" i2c{k}: transactions={d.Stats.Transactions} bytes={d.Stats.Bytes} aborts={d.Stats.Aborts}")
++            |> String.concat ""
++        let hs =
++            match hid with
++            | Some h ->
++                let s = h.Stats
++                $" hid: resets={s.Resets} input_reads={s.InputReads} queued={s.ReportsQueued} dropped={s.ReportsDropped} power_on={s.SetPowerOn} power_sleep={s.SetPowerSleep} errors={s.Errors}"
++            | None -> ""
++        let ps =
++            match ptp with
++            | Some p -> $" ptp: input_mode={p.InputMode} frames_sent={p.FramesSent}"
++            | None -> ""
++        $"gpio: events={g.Events} interrupts={g.Interrupts} eois={g.Eois} irq={gpio.Level}{dws}{hs}{ps} lint={this.Lint}"
++
++    member this.Passed =
++        let scriptOk =
++            match script, ptp with
++            | Some s, Some p -> p.FramesSent = s.Frames.Length
++            | _ -> true
++        this.Lint = 0 && scriptOk && (match hid with Some h -> h.Stats.Errors = 0 | None -> true)
+--- a/fakefch/Core/Tests/FakeFch.Core.Tests.fsproj
++++ b/fakefch/Core/Tests/FakeFch.Core.Tests.fsproj
+@@ -0,0 +1,12 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <PropertyGroup>
++    <OutputType>Exe</OutputType>
++    <TargetFramework>net10.0</TargetFramework>
++  </PropertyGroup>
++  <ItemGroup>
++    <Compile Include="Tests.fs" />
++  </ItemGroup>
++  <ItemGroup>
++    <ProjectReference Include="../FakeFch.Core.fsproj" />
++  </ItemGroup>
++</Project>
+--- a/fakefch/Core/Tests/Tests.fs
++++ b/fakefch/Core/Tests/Tests.fs
+@@ -0,0 +1,223 @@
++/// Host-side tests for the AMD FCH model: GPIO register semantics as
++/// pinctrl-amd drives them (trigger types, W1C status, EOI, WAKE_INT_STATUS,
++/// debounce), the wire-OR of the shared interrupt line, and an i2c-hid probe
++/// through the AMDI0010 window with the touchpad interrupt on a GPIO pad.
++module FakeFch.Tests
++
++open System
++open System.Collections.Generic
++open FakeHid
++open FakeFch
++
++type FakeClock() =
++    let mutable now = 0L
++    let mutable seq = 0L
++    let q = SortedDictionary<struct (int64 * int64), (unit -> unit)>()
++    member _.Now = now
++    member this.RunUntil(t: int64) =
++        let mutable go = true
++        while go do
++            if q.Count = 0 then go <- false
++            else
++                let first = Seq.head q
++                let struct (due, _) = first.Key
++                if due > t then go <- false
++                else
++                    q.Remove first.Key |> ignore
++                    now <- max now due
++                    first.Value ()
++        now <- max now t
++    member this.Advance(ns: int64) = this.RunUntil(now + ns)
++    interface IClock with
++        member _.NowNs() = now
++        member _.Schedule(due, cb) =
++            seq <- seq + 1L
++            let key = struct (due, seq)
++            q.[key] <- cb
++            { new IDisposable with member _.Dispose() = q.Remove key |> ignore }
++
++let mutable failures = 0
++let check name cond =
++    if cond then printfn "  ok   %s" name
++    else
++        failures <- failures + 1
++        printfn "  FAIL %s" name
++
++let B = AmdGpioBits.INTERRUPT_ENABLE ||| AmdGpioBits.INTERRUPT_MASK
++
++let gpioTests () =
++    printfn "AMD GPIO"
++    let clk = FakeClock()
++    let mutable line = false
++    let mutable edges = 0
++    let irq = IrqLine.ofFn (fun l -> (if l && not line then edges <- edges + 1); line <- l)
++    let g = AmdGpio(256, clk, irq, ignore)
++    g.Reset()
++    let rd o = g.Read o
++    let wr o v = g.Write(o, v)
++    check "pin 5 idle: PinSts reflects pulled-up pad" (rd (5 * 4) &&& AmdGpioBits.PIN_STS <> 0u)
++    // output drives the pad
++    wr (5 * 4) (AmdGpioBits.OUTPUT_ENABLE)
++    check "output low clears PinSts" (rd (5 * 4) &&& AmdGpioBits.PIN_STS = 0u)
++    wr (5 * 4) (AmdGpioBits.OUTPUT_ENABLE ||| AmdGpioBits.OUTPUT_VALUE)
++    check "output high sets PinSts" (rd (5 * 4) &&& AmdGpioBits.PIN_STS <> 0u)
++    wr (5 * 4) 0u
++    // edge, active low (falling)
++    wr (9 * 4) (B ||| (1u <<< AmdGpioBits.ACTIVE_LEVEL_SHIFT))
++    check "no status before an edge" (rd (9 * 4) &&& AmdGpioBits.INTERRUPT_STS = 0u && not line)
++    g.SetInput(9, false)
++    check "falling edge latches InterruptSts" (rd (9 * 4) &&& AmdGpioBits.INTERRUPT_STS <> 0u)
++    check "controller line asserted" line
++    check "WAKE_INT_STATUS0 bit 2 (pins 8..11)" (rd 0x2f8 = (1u <<< 2))
++    g.SetInput(9, true)
++    check "rising edge does not clear the latch" (rd (9 * 4) &&& AmdGpioBits.INTERRUPT_STS <> 0u)
++    // handler: write the pin back (W1C), then EOI
++    wr (9 * 4) (rd (9 * 4))
++    check "W1C clears InterruptSts" (rd (9 * 4) &&& AmdGpioBits.INTERRUPT_STS = 0u)
++    wr 0xfc (rd 0xfc ||| AmdGpioBits.EOI)
++    check "EOI with nothing pending drops the line" (not line)
++    check "EOI bit reads back 0" (rd 0xfc &&& AmdGpioBits.EOI = 0u)
++    // masked: status latches, no delivery
++    wr (9 * 4) (AmdGpioBits.INTERRUPT_ENABLE ||| (1u <<< AmdGpioBits.ACTIVE_LEVEL_SHIFT))
++    g.SetInput(9, false)
++    check "masked pin latches status" (rd (9 * 4) &&& AmdGpioBits.INTERRUPT_STS <> 0u)
++    check "masked pin does not assert the line" (not line && rd 0x2f8 = 0u)
++    wr (9 * 4) (rd (9 * 4))
++    g.SetInput(9, true)
++    // level, active low
++    let e0 = edges
++    wr (9 * 4) (B ||| AmdGpioBits.LEVEL_TRIG ||| (1u <<< AmdGpioBits.ACTIVE_LEVEL_SHIFT))
++    g.SetInput(9, false)
++    check "level low asserts" (line && rd (9 * 4) &&& AmdGpioBits.INTERRUPT_STS <> 0u)
++    wr (9 * 4) (rd (9 * 4))
++    check "W1C while still low re-latches" (rd (9 * 4) &&& AmdGpioBits.INTERRUPT_STS <> 0u)
++    wr 0xfc AmdGpioBits.EOI
++    check "EOI while pending re-asserts (new edge)" (line && edges = e0 + 2)
++    g.SetInput(9, true)
++    wr (9 * 4) (rd (9 * 4))
++    wr 0xfc AmdGpioBits.EOI
++    check "level released + W1C + EOI: line low" (not line)
++    // both edges
++    wr (20 * 4) (B ||| (2u <<< AmdGpioBits.ACTIVE_LEVEL_SHIFT))
++    g.SetInput(20, false)
++    let s1 = rd (20 * 4) &&& AmdGpioBits.INTERRUPT_STS <> 0u
++    wr (20 * 4) (rd (20 * 4))
++    g.SetInput(20, true)
++    check "both-edge: falling and rising each latch" (s1 && rd (20 * 4) &&& AmdGpioBits.INTERRUPT_STS <> 0u)
++    check "WAKE_INT_STATUS0 bit 5 (pins 20..23)" (rd 0x2f8 = (1u <<< 5))
++    wr (20 * 4) 0u
++    check "write 0 keeps status (W1C needs 1)" (rd (20 * 4) &&& AmdGpioBits.INTERRUPT_STS <> 0u)
++    wr (20 * 4) AmdGpioBits.INTERRUPT_STS
++    wr 0xfc AmdGpioBits.EOI
++    check "pin 20 cleared" (rd (20 * 4) &&& AmdGpioBits.INTERRUPT_STS = 0u && not line)
++    // debounce: remove glitch, 2 x 61 us
++    wr (30 * 4) (B ||| (1u <<< AmdGpioBits.ACTIVE_LEVEL_SHIFT) ||| 2u ||| (3u <<< AmdGpioBits.DB_CNTRL_SHIFT))
++    g.SetInput(30, false)
++    clk.Advance 50_000L
++    g.SetInput(30, true)
++    clk.Advance 500_000L
++    check "glitch shorter than debounce is dropped" (rd (30 * 4) &&& AmdGpioBits.INTERRUPT_STS = 0u)
++    g.SetInput(30, false)
++    clk.Advance 100_000L
++    check "not yet stable: no event" (rd (30 * 4) &&& AmdGpioBits.INTERRUPT_STS = 0u)
++    clk.Advance 50_000L
++    check "stable for 122 us: event" (rd (30 * 4) &&& AmdGpioBits.INTERRUPT_STS <> 0u && rd (30 * 4) &&& AmdGpioBits.PIN_STS = 0u)
++    check "PinSts is read-only" (wr (30 * 4) (rd (30 * 4) ||| AmdGpioBits.PIN_STS); rd (30 * 4) &&& AmdGpioBits.PIN_STS = 0u)
++    let l0 = g.Stats.Lint
++    wr 0x2f8 1u
++    check "write to WAKE_INT_STATUS is a lint" (g.Stats.Lint = l0 + 1)
++
++/// Linux i2c-designware polling transfer through the FCH window.
++let xfer (clk: FakeClock) (m: FchModel) (win: int) (addr: int) (wbuf: byte[]) (rlen: int) =
++    let rd (o: int) =
++        let b = Array.zeroCreate<byte> 4
++        m.AuxRead(win, uint64 o, b)
++        BitConverter.ToUInt32(b, 0)
++    let wr (o: int) (v: uint32) = m.AuxWrite(win, uint64 o, BitConverter.GetBytes v)
++    wr DwReg.ENABLE 0u
++    while rd DwReg.ENABLE_STATUS &&& 1u <> 0u do clk.Advance 25_000L
++    // i2c_dw_configure_master: master, 7-bit, restart, slave disabled, fast mode
++    wr DwReg.CON 0x65u
++    wr DwReg.TAR (uint32 addr)
++    wr DwReg.INTR_MASK 0u
++    wr DwReg.ENABLE 1u
++    rd DwReg.CLR_INTR |> ignore
++    let cmds = ResizeArray<uint32>()
++    for k in 0 .. wbuf.Length - 1 do cmds.Add(uint32 wbuf.[k])
++    for k in 0 .. rlen - 1 do cmds.Add(0x100u ||| (if k = 0 && wbuf.Length > 0 then 0x400u else 0u))
++    cmds.[cmds.Count - 1] <- cmds.[cmds.Count - 1] ||| 0x200u
++    let out = ResizeArray<byte>()
++    let mutable ci = 0
++    let mutable fin = None
++    let deadline = clk.Now + 200_000_000L
++    while fin.IsNone && clk.Now < deadline do
++        let raw = rd DwReg.RAW_INTR_STAT
++        if raw &&& DwIntr.TX_ABRT <> 0u then
++            let src = rd DwReg.TX_ABRT_SOURCE
++            rd DwReg.CLR_TX_ABRT |> ignore
++            fin <- Some(Error src)
++        else
++            let mutable rx = int (rd DwReg.RXFLR)
++            while rx > 0 do
++                out.Add(byte (rd DwReg.DATA_CMD))
++                rx <- rx - 1
++            let mutable space = 32 - int (rd DwReg.TXFLR)
++            while ci < cmds.Count && space > 0 && (out.Count + 32 > ci - wbuf.Length) do
++                wr DwReg.DATA_CMD cmds.[ci]
++                ci <- ci + 1
++                space <- space - 1
++            if raw &&& DwIntr.STOP_DET <> 0u && ci = cmds.Count && out.Count = rlen then
++                rd DwReg.CLR_STOP_DET |> ignore
++                fin <- Some(Ok(out.ToArray()))
++            else clk.Advance 20_000L
++    wr DwReg.ENABLE 0u
++    defaultArg fin (Error 0xdeadu)
++
++let fchTests () =
++    printfn "FCH composition"
++    let clk = FakeClock()
++    let lines = Array.zeroCreate<bool> 4
++    let line k = IrqLine.ofFn (fun l -> lines.[k] <- l)
++    let logs = ResizeArray<string>()
++    let m = FchModel(FchOptions.parse [||], clk, line, (fun s -> logs.Add s))
++    m.Reset()
++    check "windows: GPIO + 2 I2C" (m.AuxMmio = [| (0xfed81500UL, 0x400UL); (0xfedc2000UL, 0x1000UL); (0xfedc3000UL, 0x1000UL) |])
++    let rd w o =
++        let b = Array.zeroCreate<byte> 4
++        m.AuxRead(w, uint64 o, b)
++        BitConverter.ToUInt32(b, 0)
++    check "IC_COMP_TYPE = DesignWare" (rd 1 DwReg.COMP_TYPE = 0x44570140u)
++    check "IC_COMP_PARAM_1 fifo 32, no DMA" (rd 2 DwReg.COMP_PARAM_1 = AmdDw.compParam1 32 && (rd 2 DwReg.COMP_PARAM_1 >>> 16) &&& 0xffu = 31u
++                                              && rd 2 DwReg.COMP_PARAM_1 &&& 0x40u = 0u)
++    check "touchpad pad 9 has pull-up from firmware" (rd 0 (9 * 4) &&& (1u <<< 20) <> 0u)
++    // OS programs pad 9 for GpioInt(Level, ActiveLow)
++    m.AuxWrite(0, uint64 (9 * 4), BitConverter.GetBytes(rd 0 (9 * 4) ||| B ||| AmdGpioBits.LEVEL_TRIG ||| (1u <<< AmdGpioBits.ACTIVE_LEVEL_SHIFT)))
++    // i2c-hid probe: read the HID descriptor (register 0x0020) on I2CB @0x2c
++    match xfer clk m 2 0x2c [| 0x20uy; 0x00uy |] 30 with
++    | Ok d -> check "HID descriptor read via AMDI0010 #1 (wHIDDescLength=30, bcdVersion 1.00)" (d.[0] = 30uy && d.[2] = 0uy && d.[3] = 1uy)
++    | Error e -> check (sprintf "HID descriptor read (abort 0x%x)" e) false
++    match xfer clk m 1 0x2c [| 0x20uy; 0x00uy |] 2 with
++    | Ok _ -> check "touchpad is not on I2CA" false
++    | Error e -> check "I2CA: address NACK abort" (e &&& 1u <> 0u)
++    // RESET command -> device raises its interrupt -> GPIO pad 9 low -> line 0
++    match xfer clk m 2 0x2c [| 0x22uy; 0x00uy; 0x00uy; 0x01uy |] 0 with
++    | Ok _ ->
++        clk.Advance 50_000_000L
++        check "reset-complete interrupt reaches GPIO pin 9 status" (rd 0 (9 * 4) &&& AmdGpioBits.INTERRUPT_STS <> 0u)
++        check "shared aux line 0 asserted" lines.[0]
++        match xfer clk m 2 0x2c [| |] 2 with
++        | Ok d -> check "input register read returns the reset sentinel (length 0)" (d.[0] = 0uy && d.[1] = 0uy)
++        | Error e -> check (sprintf "input read (abort 0x%x)" e) false
++        m.AuxWrite(0, uint64 (9 * 4), BitConverter.GetBytes(rd 0 (9 * 4)))
++        m.AuxWrite(0, 0xfcUL, BitConverter.GetBytes AmdGpioBits.EOI)
++        check "after the read, W1C and EOI: line released" (not lines.[0])
++    | Error e -> check (sprintf "RESET command (abort 0x%x)" e) false
++    check "no model lint" (m.Lint = 0)
++    for l in logs do if l.Contains "HWLINT" then printfn "    %s" l
++
++[<EntryPoint>]
++let main _ =
++    gpioTests ()
++    fchTests ()
++    printfn "%s (%d failures)" (if failures = 0 then "PASS" else "FAIL") failures
++    if failures = 0 then 0 else 1
+--- a/fakefch/DERIVED.md
++++ b/fakefch/DERIVED.md
+@@ -0,0 +1,55 @@
++# fakefch: derived and unverified behaviour
++
++This file lists what the AMD FCH model (AMD GPIO AMDI0030, DesignWare I2C AMDI0010,
++touchpad wiring) takes from sources other than Linux's acceptance of it.
++**[unverified]** marks behaviour that Linux does not observe, so the verdict
++can't catch it if it is wrong.
++
++## Firmware description (SSDT, `harness/gen_ssdt_fch.py`)
++
++| Item | Model | Source |
++|---|---|---|
++| GPIO `_CRS` interrupt flags | Level, ActiveLow, Shared | coreboot `src/soc/amd/picasso/acpi/mmio.asl` and `src/soc/amd/cezanne/acpi/mmio.asl`. A shipping OEM DSDT (Launchpad bug 2034477, comment 103) has `Interrupt (ResourceConsumer, Level, ActiveLow, Shared) {7}` for AMDI0030. |
++| I2C `_CRS` interrupt flags | Edge, ActiveHigh, Exclusive | coreboot picasso and cezanne `mmio.asl`, all AMDI0010 instances |
++| GPIO MMIO | 0xFED81500, 0x400 | coreboot `ACPIMMIO_GPIO0_BASE`; pinctrl-amd |
++| I2C instances, picasso | I2C2 and I2C3 (`_UID` 2 and 3) at 0xFEDC4000 and 0xFEDC5000. On Picasso, I2C0 and I2C1 are AMDI0011 (MP2), not modelled. | coreboot `src/soc/amd/picasso/include/soc/iomap.h`, `mmio.asl` |
++| I2C instances, cezanne | I2C0..I2C3 (`_UID` 0..3) at 0xFEDC2000 + n*0x1000 | coreboot cezanne `mmio.asl` |
++| Real IRQ numbers | not used on QEMU (see below) | coreboot google/zork (Picasso): GPIO 7, I2C2 10, I2C3 11. coreboot google/guybrush (Cezanne): GPIO 11, I2C0 10, I2C1 7, I2C2 6, I2C3 5. They are board-specific, routed by the FCH IRQ map. |
++
++**GSI numbers (deviation).** On QEMU the model's interrupts use the free IO-APIC
++inputs: 17-19 on q35, 20-23 on pc. Real boards use legacy IRQs 5-11. On QEMU
++those clash with QEMU's MADT overrides (5, 9, 10 and 11 are declared level/high
++for the PCI links), and the ICH9 PIRQ router drives the same pins. Linux sees
++the same resource types and flags, so only the pin numbers differ.
++
++**`separate` vs `shared`.**
++- `separate` (DEV_ARG `separate`) gives every block its own line with the real
++  flags above. It needs `fsc-platform-model` aux-gsi1..3 (QEMU ABI draft 10).
++- `shared` is a stopgap for one aux line: every block is on one GSI and
++  declared Level, ActiveHigh, Shared. An IO-APIC pin has only one trigger mode
++  and polarity. When GPIO (ActiveLow) and I2C (ActiveHigh) were declared on the
++  same pin, Linux failed the i2c_designware probe with -EINVAL (run multi1,
++  2026-12-16). Once draft 10 lands, `separate` becomes the default.
++- **[unverified]** QEMU's IO-APIC ignores the polarity bit, so ActiveLow and
++  ActiveHigh are not distinguishable here.
++
++## GPIO (`Core/AmdGpio.fs`)
++
++- Register layout, W1C status, WAKE_INT_MASTER EOI and the WAKE_INT_STATUS
++  words come from Linux `pinctrl-amd.h` / `pinctrl-amd.c`. Linux exercises them
++  (interrupt delivery, EOI, status scan). The unit tests check them directly.
++- **[unverified]** Debounce timer units (61 us, 244 us, 15.6 ms, 62.5 ms) and
++  the remove-glitch filtering direction follow pinctrl-amd's
++  `amd_gpio_set_debounce` encoding. Linux programs them only when firmware asks
++  for debounce, and nothing in the verdict times them.
++- **[unverified]** The reset value of the touchpad pad (pull-up, bit 20) is
++  board firmware's choice. A real BIOS programs it.
++
++## DesignWare I2C
++
++- COMP_TYPE 0x44570140 and COMP_VERSION 0x3132302a: Linux checks both.
++- **[unverified]** FIFO depth 32 (COMP_PARAM_1). AMD does not publish it.
++  Track T and this track both believe it is 32. Linux sizes its transfers from
++  this register, so any depth works for acceptance.
++- The 150 MHz input clock comes from Linux `acpi_apd` (`wt_i2c_desc`), not from
++  the model. SSCN/FMCN are not provided, as on real AMD firmware.
+--- a/fakefch/Native/FakeFch.Native.fsproj
++++ b/fakefch/Native/FakeFch.Native.fsproj
+@@ -0,0 +1,52 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <!--
++    NativeAOT shared library exporting the C ABI in fakegpu/qemu/abi/fsc_pci_model.h.
++    Build:  dotnet publish -c Release -r linux-x64
++    Output: bin/Release/net10.0/linux-x64/publish/libfakefch_model.so
++  -->
++  <PropertyGroup>
++    <TargetFramework>net10.0</TargetFramework>
++    <OutputType>Library</OutputType>
++    <AssemblyName>libfakefch_model</AssemblyName>
++    <RootNamespace>FakeFch.Native</RootNamespace>
++    <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
++    <PublishAot>true</PublishAot>
++    <NativeLib>Shared</NativeLib>
++    <SelfContained>true</SelfContained>
++    <Nullable>disable</Nullable>
++    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
++    <!-- 9 = unverifiable IL (NativePtr) at the ABI boundary.
++         202 = "attribute unsupported by the F# compiler" for UnmanagedCallersOnly:
++         fsc emits the attribute unchanged and ILC exports the methods; fsc just
++         doesn't validate the UCO rules (blittable args, static, no generics). -->
++    <NoWarn>$(NoWarn);9;202</NoWarn>
++
++    <!-- runtime footprint inside QEMU -->
++    <InvariantGlobalization>true</InvariantGlobalization>
++    <ServerGarbageCollection>false</ServerGarbageCollection>
++    <!-- no background GC thread in the QEMU process -->
++    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
++    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
++    <!-- keep exception stack traces readable in the stderr log -->
++    <IlcGenerateStackTraceData>true</IlcGenerateStackTraceData>
++    <!-- surface every trim/AOT warning per assembly instead of one summary line -->
++    <TrimmerSingleWarn>false</TrimmerSingleWarn>
++    <IsAotCompatible>true</IsAotCompatible>
++  </PropertyGroup>
++  <PropertyGroup>
++    <FakeFchCoreProject Condition="'$(FakeFchCoreProject)' == ''">../Core/FakeFch.Core.fsproj</FakeFchCoreProject>
++  </PropertyGroup>
++  <ItemGroup>
++    <Compile Include="../../fakehid/Native/Host.fs" />
++    <Compile Include="FchHost.fs" />
++    <Compile Include="FchExports.fs" />
++  </ItemGroup>
++  <ItemGroup>
++    <!-- bind write(2) at link time (no dlopen("libc") at runtime) -->
++    <DirectPInvoke Include="libc" />
++  </ItemGroup>
++  <ItemGroup>
++    <!-- overridable for testing against another Core checkout: -p:FakeFchCoreProject=... -->
++    <ProjectReference Include="$(FakeFchCoreProject)" />
++  </ItemGroup>
++</Project>
+--- a/fakefch/Native/FchExports.fs
++++ b/fakefch/Native/FchExports.fs
+@@ -0,0 +1,116 @@
++/// C ABI of the AMD FCH model (fakegpu/qemu/abi/fsc_pci_model.h, draft 6:
++/// fsc-platform-model).  Every entry point catches all exceptions.
++module FakeFch.Native.FchExports
++
++#nowarn "9"
++
++open System
++open System.Runtime.InteropServices
++open Microsoft.FSharp.NativeInterop
++open FakeHid.Native
++
++let private host (m: nativeint) : FchHost =
++    if m = 0n then null
++    else
++        match GCHandle.FromIntPtr(m).Target with
++        | :? FchHost as h -> h
++        | _ -> null
++
++let inline private guard (name: string) (fallback: 'a) (f: unit -> 'a) : 'a =
++    try f ()
++    with ex ->
++        Log.line (name + " failed: " + ex.ToString())
++        fallback
++
++let inline private withHost (name: string) (m: nativeint) (fallback: 'a) (f: FchHost -> 'a) : 'a =
++    guard name fallback (fun () ->
++        let h = host m
++        if isNull h then fallback else f h)
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_abi_version")>]
++let abiVersion () : uint32 = 1u
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_create")>]
++let create (hostPtr: nativeint) (argc: int) (argv: nativeint) : nativeint =
++    guard "fakegpu_create" 0n (fun () ->
++        if hostPtr = 0n then failwith "host is NULL"
++        let hs = NativePtr.read (NativePtr.ofNativeInt<HostStruct> hostPtr)
++        let args =
++            [| for i in 0 .. argc - 1 ->
++                 let p = Marshal.ReadIntPtr(argv, i * IntPtr.Size)
++                 if p = 0n then "" else Marshal.PtrToStringUTF8 p |]
++        let h = FchHost(hs, args)
++        GCHandle.ToIntPtr(GCHandle.Alloc(h)))
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_destroy")>]
++let destroy (m: nativeint) : unit =
++    guard "fakegpu_destroy" () (fun () ->
++        if m <> 0n then
++            let gh = GCHandle.FromIntPtr m
++            try
++                match gh.Target with
++                | :? FchHost as h -> h.Finish()
++                | _ -> ()
++            finally gh.Free())
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_attach_host_ext")>]
++let attachHostExt (m: nativeint) (ext: nativeint) : unit =
++    withHost "fakegpu_attach_host_ext" m () (fun h -> h.AttachExt ext)
++
++// PCI identity: unused by fsc-platform-model; neutral values in case a
++// PCI host loads this model (the fallback in the draft-6 discussion).
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_vendor_id")>]
++let vendorId (_m: nativeint) : uint16 = 0x1b36us
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_device_id")>]
++let deviceId (_m: nativeint) : uint16 = 0x0fecus
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_class_code")>]
++let classCode (_m: nativeint) : uint32 = 0xff0000u
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_bar_count")>]
++let barCount (_m: nativeint) : int = 0
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_bar_info")>]
++let barInfo (_m: nativeint) (_i: int) (_out: nativeint) : unit = ()
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_bar_read")>]
++let barRead (_m: nativeint) (_bar: int) (_off: uint64) (buf: nativeint) (len: uint32) : unit =
++    if buf <> 0n then for i in 0 .. int len - 1 do Marshal.WriteByte(buf, i, 0xffuy)
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_bar_write")>]
++let barWrite (_m: nativeint) (_bar: int) (_off: uint64) (_buf: nativeint) (_len: uint32) : unit = ()
++
++// fixed-address MMIO windows (GPIO bank, I2C controllers)
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_aux_mmio_count")>]
++let auxMmioCount (m: nativeint) : int = withHost "fakegpu_aux_mmio_count" m 0 (fun h -> h.AuxMmioCount)
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_aux_mmio_info")>]
++let auxMmioInfo (m: nativeint) (i: int) (gpa: nativeint) (size: nativeint) : unit =
++    withHost "fakegpu_aux_mmio_info" m () (fun h ->
++        let (g, s) = h.AuxMmioInfo i
++        if gpa <> 0n then Marshal.WriteInt64(gpa, int64 g)
++        if size <> 0n then Marshal.WriteInt64(size, int64 s))
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_aux_mmio_read")>]
++let auxMmioRead (m: nativeint) (i: int) (off: uint64) (buf: nativeint) (len: uint32) : unit =
++    withHost "fakegpu_aux_mmio_read" m () (fun h -> if buf <> 0n && len > 0u then h.AuxRead(i, off, buf, int len))
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_aux_mmio_write")>]
++let auxMmioWrite (m: nativeint) (i: int) (off: uint64) (buf: nativeint) (len: uint32) : unit =
++    withHost "fakegpu_aux_mmio_write" m () (fun h -> if buf <> 0n && len > 0u then h.AuxWrite(i, off, buf, int len))
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_reset")>]
++let reset (m: nativeint) : unit = withHost "fakegpu_reset" m () (fun h -> h.Reset())
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_start")>]
++let start (m: nativeint) : unit = withHost "fakegpu_start" m () (fun h -> h.Start())
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_stop")>]
++let stop (m: nativeint) : unit = withHost "fakegpu_stop" m () (fun h -> h.Finish())
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_on_timer")>]
++let onTimer (m: nativeint) : unit = withHost "fakegpu_on_timer" m () (fun h -> h.OnTimer())
++
++[<UnmanagedCallersOnly(EntryPoint = "fakegpu_passed")>]
++let passed (m: nativeint) : int = withHost "fakegpu_passed" m 0 (fun h -> if h.Passed then 1 else 0)
+--- a/fakefch/Native/FchHost.fs
++++ b/fakefch/Native/FchHost.fs
+@@ -0,0 +1,81 @@
++/// Host glue for the AMD FCH model in QEMU's `fsc-platform-model` (no PCI
++/// function): fixed MMIO windows (GPIO bank, I2C controllers), aux interrupt
++/// lines 0..3 (aux-gsi, aux-gsi1..3) through fsc_host_ext.aux_irq_set_level,
++/// and the shared timer/log plumbing from fakehid/Native/Host.fs.
++namespace FakeFch.Native
++
++#nowarn "9"
++
++open System
++open System.Runtime.InteropServices
++open FakeHid
++open FakeHid.Native
++open FakeFch
++
++[<AllowNullLiteral>]
++type FchHost(h: HostStruct, argv: string[]) =
++    do
++        if h.ClockNowNs = 0n then failwith "fakegpu_host.clock_now_ns is NULL"
++        if h.TimerArm = 0n then failwith "fakegpu_host.timer_arm is NULL"
++    let opaque = h.Opaque
++    let clockNow = Marshal.GetDelegateForFunctionPointer<ClockNowFn> h.ClockNowNs
++    let timerArm = Marshal.GetDelegateForFunctionPointer<TimerArmFn> h.TimerArm
++    let clock = HostClock((fun () -> clockNow.Invoke opaque), (fun d -> timerArm.Invoke(opaque, d)))
++    let mutable extOpaque = 0n
++    let mutable aux : AuxIrqFn = null
++    let warned = Array.zeroCreate<bool> 4
++    let line (n: int) =
++        IrqLine.ofFn (fun l ->
++            if not (isNull aux) then aux.Invoke(extOpaque, n, (if l then 1 else 0))
++            elif l && not warned.[n] then
++                warned.[n] <- true
++                Log.line ("HWLINT host: fakefch aux line " + string n + " asserted but the host has no aux_irq_set_level; interrupt lost"))
++    let opts = FchOptions.parse argv
++    let model = FchModel(opts, clock, line, Log.line)
++    let mutable started = false
++    let mutable finished = false
++    member _.Model = model
++    member _.AttachExt(ext: nativeint) =
++        if ext <> 0n then
++            let size = Marshal.ReadInt32(ext, 0)
++            extOpaque <- Marshal.ReadIntPtr(ext, 32)
++            if size >= 56 then
++                let lp = Marshal.ReadIntPtr(ext, 40)
++                if lp <> 0n then
++                    let lf = Marshal.GetDelegateForFunctionPointer<LogFn> lp
++                    let op = extOpaque
++                    Log.setSink (fun level msg ->
++                        let b = Text.Encoding.UTF8.GetBytes(msg + "\000")
++                        let gh = GCHandle.Alloc(b, GCHandleType.Pinned)
++                        try lf.Invoke(op, level, gh.AddrOfPinnedObject()) finally gh.Free())
++            if size >= 64 then
++                let ap = Marshal.ReadIntPtr(ext, 56)
++                if ap <> 0n then aux <- Marshal.GetDelegateForFunctionPointer<AuxIrqFn> ap
++            Log.line ("fakefch: host ext size=" + string size + " aux-irq=" + string (not (isNull aux)))
++    member _.AuxMmioCount = model.AuxMmio.Length
++    member _.AuxMmioInfo(i: int) = if i >= 0 && i < model.AuxMmio.Length then model.AuxMmio.[i] else (0UL, 0UL)
++    member _.AuxRead(i: int, off: uint64, buf: nativeint, len: int) =
++        let b = Array.zeroCreate<byte> len
++        let (_, size) = (if i >= 0 && i < model.AuxMmio.Length then model.AuxMmio.[i] else (0UL, 0UL))
++        if off + uint64 len <= size then model.AuxRead(i, off, b) else Array.fill b 0 len 0xffuy
++        Marshal.Copy(b, 0, buf, len)
++    member _.AuxWrite(i: int, off: uint64, buf: nativeint, len: int) =
++        let (_, size) = (if i >= 0 && i < model.AuxMmio.Length then model.AuxMmio.[i] else (0UL, 0UL))
++        if off + uint64 len <= size then
++            let b = Array.zeroCreate<byte> len
++            Marshal.Copy(buf, b, 0, len)
++            model.AuxWrite(i, off, b)
++    member _.Reset() =
++        clock.Clear()
++        model.Reset()
++        Log.line "fakefch: device reset"
++    member _.Start() =
++        if not started then
++            started <- true
++            model.Reset()
++    member _.OnTimer() = clock.OnTimer()
++    member _.Passed = model.Passed
++    member _.Finish() =
++        if not finished then
++            finished <- true
++            Log.line ("fakefch: " + (if model.Passed then "PASS " else "FAIL ") + model.Summary())
+--- a/fakefch/harness/gen_ssdt_fch.py
++++ b/fakefch/harness/gen_ssdt_fch.py
+@@ -0,0 +1,172 @@
++#!/usr/bin/env python3
++r"""Generate (and compile) the SSDT that describes the AMD FCH blocks of the
++fakefch model the way Ryzen firmware does in its DSDT (resource types and
++flags from coreboot's AMD SoC ASL, see fakefch/DERIVED.md):
++
++  \_SB.GPIO  _HID "AMDI0030" (pinctrl-amd)
++             _CRS Interrupt(Level, ActiveLow, Shared){GSI} + Memory32Fixed(0xFED81500, 0x400)
++  \_SB.I2Cn  _HID "AMDI0010", _UID n (i2c-designware-platform; 150 MHz from acpi_apd)
++             _CRS Interrupt(Edge, ActiveHigh, Exclusive){GSI} + Memory32Fixed(I2Cn base, 0x1000)
++  \_SB.I2Cn.TPD0  _HID "SYNA7E7E", _CID "PNP0C50", _DSM HID descriptor register,
++             _CRS I2cSerialBusV2(addr, 400 kHz, "\_SB.I2Cn")
++                  GpioInt(Level, ActiveLow, ExclusiveAndWake, PullUp, ..., "\_SB.GPIO"){pin}
++
++Profiles (controller instances, bases and _UIDs as on the real SoC):
++  picasso  I2C2, I2C3 (AMDI0010) at 0xFEDC4000/0xFEDC5000 (Raven/Picasso/Dali:
++           I2C0/1 belong to the MP2 sensor hub as AMDI0011)
++  cezanne  I2C0..I2C3 (AMDI0010) at 0xFEDC2000 + n*0x1000 (Renoir/Cezanne)
++
++Usage: gen_ssdt_fch.py --gsi G0[,G1,G2..] --out DIR [--profile picasso]
++       [--i2c-count N] [--tp-bus K] [--tp-pin 9] [--i2c-addr 0x2c] [--hid SYNA7E7E]
++--gsi with 1 + i2c-count values gives every block its own line with the
++real flags.  A single value is the stopgap for hosts with one aux interrupt
++line (fsc-platform-model before ABI draft 10): every block shares that GSI,
++and since an IO-APIC pin can only have one trigger mode and polarity
++(Linux refuses a second consumer with other flags: i2c_designware probe
++-EINVAL), all of them are declared Level, ActiveHigh, Shared there.
++--tp-bus is the index of the controller (0-based, in profile order).
++Writes DIR/fakefch-ssdt.asl and DIR/fakefch-ssdt.aml (with iasl).
++"""
++import argparse
++import os
++import shutil
++import subprocess
++import sys
++
++
++# (uid, base) of every AMDI0010 instance, from coreboot src/soc/amd/{picasso,cezanne}
++PROFILES = {
++    "picasso": [(2, 0xFEDC4000), (3, 0xFEDC5000)],
++    "cezanne": [(0, 0xFEDC2000), (1, 0xFEDC3000), (2, 0xFEDC4000), (3, 0xFEDC5000)],
++}
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--gsi", required=True, help="comma list: GPIO line, then one per I2C controller (or one shared)")
++    ap.add_argument("--gpio-base", default="0xfed81500")
++    ap.add_argument("--profile", choices=sorted(PROFILES), default="picasso")
++    ap.add_argument("--i2c-count", type=int, default=0, help="controllers to describe (default: all of the profile)")
++    ap.add_argument("--tp-bus", type=int, default=1)
++    ap.add_argument("--tp-pin", type=int, default=9)
++    ap.add_argument("--i2c-addr", default="0x2c")
++    ap.add_argument("--hid", default="SYNA7E7E")
++    ap.add_argument("--desc-reg", default="0x20")
++    ap.add_argument("--speed", type=int, default=400000)
++    ap.add_argument("--out", required=True)
++    ap.add_argument("--iasl", default=os.environ.get("IASL", ""))
++    a = ap.parse_args()
++
++    ctls = PROFILES[a.profile][: a.i2c_count or None]
++    a.i2c_count = len(ctls)
++    gsis = [int(x) for x in a.gsi.split(",")]
++    shared = len(gsis) == 1
++    if not shared and len(gsis) != 1 + a.i2c_count:
++        print("gen_ssdt_fch: --gsi needs 1 or 1 + i2c-count values", file=sys.stderr)
++        return 2
++    names = ["I2C%d" % uid for uid, _ in ctls]
++    gbase = int(a.gpio_base, 0)
++    i2c_addr = int(a.i2c_addr, 0)
++    desc = int(a.desc_reg, 0)
++    bs = chr(92)
++
++    devs = []
++    for k, n in enumerate(names):
++        gsi = gsis[0] if shared else gsis[1 + k]
++        flags = "Level, ActiveHigh, Shared" if shared else "Edge, ActiveHigh, Exclusive"
++        uid, base = ctls[k]
++        tpd = ""
++        if k == a.tp_bus:
++            tpd = f"""
++            Device (TPD0)
++            {{
++                Name (_HID, "{a.hid}")
++                Name (_CID, "PNP0C50")
++                Name (_UID, One)
++                Name (_S0W, 0x03)
++                Method (_STA, 0, NotSerialized) {{ Return (0x0F) }}
++                Method (_DSM, 4, Serialized)
++                {{
++                    If ((Arg0 == ToUUID ("3cdff6f7-4267-4555-ad05-b30a3d8938de")))
++                    {{
++                        If ((Arg2 == Zero))
++                        {{
++                            If ((Arg1 == One)) {{ Return (Buffer (One) {{ 0x03 }}) }}
++                            Return (Buffer (One) {{ 0x00 }})
++                        }}
++                        If ((Arg2 == One)) {{ Return ({desc:#06x}) }}
++                    }}
++                    Return (Buffer (One) {{ 0x00 }})
++                }}
++                Method (_CRS, 0, NotSerialized)
++                {{
++                    Return (ResourceTemplate ()
++                    {{
++                        I2cSerialBusV2 ({i2c_addr:#06x}, ControllerInitiated, {a.speed},
++                            AddressingMode7Bit, "{bs * 2}_SB.{n}",
++                            0x00, ResourceConsumer, , Exclusive, )
++                        GpioInt (Level, ActiveLow, ExclusiveAndWake, PullUp, 0x0000,
++                            "{bs * 2}_SB.GPIO", 0x00, ResourceConsumer, , )
++                        {{
++                            {a.tp_pin:#06x}
++                        }}
++                    }})
++                }}
++            }}"""
++        devs.append(f"""
++        Device ({n})
++        {{
++            Name (_HID, "AMDI0010")
++            Name (_UID, {uid})
++            Method (_STA, 0, NotSerialized) {{ Return (0x0F) }}
++            Name (_CRS, ResourceTemplate ()
++            {{
++                Interrupt (ResourceConsumer, {flags}, , , ) {{ {gsi} }}
++                Memory32Fixed (ReadWrite, {base:#010x}, 0x00001000, )
++            }}){tpd}
++        }}""")
++
++    gflags = "Level, ActiveHigh, Shared" if shared else "Level, ActiveLow, Shared"
++    asl = f"""/*
++ * fakefch: AMD FCH GPIO (AMDI0030) + {a.i2c_count} x DesignWare I2C (AMDI0010), profile {a.profile}
++ * (generated by fakefch/harness/gen_ssdt_fch.py; GSIs {a.gsi}{" shared: one-line stopgap" if shared else ""})
++ */
++DefinitionBlock ("", "SSDT", 2, "FSCAMD", "FAKEFCH", 0x00000001)
++{{
++    Scope (\\_SB)
++    {{
++        Device (GPIO)
++        {{
++            Name (_HID, "AMDI0030")
++            Name (_CID, "AMDI0030")
++            Name (_UID, Zero)
++            Method (_STA, 0, NotSerialized) {{ Return (0x0F) }}
++            Name (_CRS, ResourceTemplate ()
++            {{
++                Interrupt (ResourceConsumer, {gflags}, , , ) {{ {gsis[0]} }}
++                Memory32Fixed (ReadWrite, {gbase:#010x}, 0x00000400, )
++            }})
++        }}
++{"".join(devs)}
++    }}
++}}
++"""
++    os.makedirs(a.out, exist_ok=True)
++    asl_path = os.path.join(a.out, "fakefch-ssdt.asl")
++    with open(asl_path, "w") as f:
++        f.write(asl)
++    iasl = a.iasl or shutil.which("iasl")
++    if not iasl:
++        print("gen_ssdt_fch: iasl not found (set IASL=)", file=sys.stderr)
++        return 2
++    r = subprocess.run([iasl, "-p", os.path.join(a.out, "fakefch-ssdt"), "-vs", "-ve", asl_path],
++                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
++    if r.returncode != 0 or not os.path.exists(os.path.join(a.out, "fakefch-ssdt.aml")):
++        print(r.stdout, file=sys.stderr)
++        return 1
++    print(os.path.join(a.out, "fakefch-ssdt.aml"))
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+--- a/fakefch/harness/test_fch_linux.sh
++++ b/fakefch/harness/test_fch_linux.sh
+@@ -0,0 +1,21 @@
++#!/usr/bin/env bash
++# Claimed test (track AP): AMD FCH model judged by Linux, real DSDT interrupt
++# layout ("separate": GPIO Level/ActiveLow, each AMDI0010 Edge/ActiveHigh on
++# its own line).  Picasso profile (I2C2/I2C3) on q35, Cezanne profile
++# (I2C0..2) on pc.  Each run: pinctrl-amd + i2c_designware + i2c-hid bound,
++# per-device IRQ lines with the right trigger, 146 gesture frames reproduced,
++# two controller unbind/bind cycles, clean dmesg, no model HWLINT.
++set -u
++ROOT=${ROOT:-$(pwd)}
++rc=0
++for run in picasso:q35 cezanne:pc; do
++    prof=${run%%:*}; mach=${run##*:}
++    W="$ROOT/fakegpu/runs/test-fch-$prof-$mach-$$"
++    WORKDIR=$W bash "$ROOT/harness/multi/multi.sh" --mode linux --machine "$mach" "amdfch:$prof" > "$W.out" 2>&1
++    r=$?
++    echo "== $prof on $mach: $(grep -E 'amdfch' "$W.out" | grep -E 'PASS|FAIL|SKIP' | tail -1)"
++    [ -f "$W/linux/amdfch/verdict.txt" ] && grep -E '^[a-z0-9-]+ +FAIL' "$W/linux/amdfch/verdict.txt" | cut -c1-300
++    if [ $r != 0 ]; then rc=1; tail -5 "$W.out"; else rm -rf "$W" "$W.out"; fi
++done
++[ $rc = 0 ] && echo "PASS: fakefch AMD FCH (picasso q35 + cezanne pc, separate IRQ lines)"
++exit $rc
+--- a/fakefch/harness/verdict_fch.py
++++ b/fakefch/harness/verdict_fch.py
+@@ -0,0 +1,196 @@
++#!/usr/bin/env python3
++"""Strict Linux verdict for the fakefch AMD FCH run (multi hook amdfch).
++
++Usage: verdict_fch.py --guest-log FILE --dmesg FILE --model-log FILE [--json OUT]
++
++Checks (all must pass):
++  gpio        AMDI0030:00 bound to amd_gpio (pinctrl-amd), a gpiochip with
++              256 lines labelled AMDI0030:00
++  i2c         every AMDI0010 controller bound to i2c_designware, one
++              "Synopsys DesignWare I2C adapter" per controller
++  i2c-client  the ACPI touchpad child (PNP0C50) bound to i2c_hid_acpi
++  hid         hid-multitouch bound the HID device (I2C HID v1.00)
++  input       a "<name> Touchpad" evdev node with POINTER + BUTTONPAD and the
++              descriptor's ABS_MT ranges
++  irq         the touchpad interrupt is amd_gpio pin 9 and fired; the
++              controller's line (pinctrl_amd) is an IO-APIC line and fired
++  rebind      two unbind/bind cycles of the touchpad's controller: the
++              HID device goes away and comes back on hid-multitouch, and a
++              new Touchpad evdev node appears each time
++  dmesg       no pinctrl-amd / i2c-designware / i2c-hid / hid-multitouch errors,
++              no IRQ storms, no ACPI errors, no splats naming these drivers
++  model       no HWLINT findings from the device model, model PASS line
++  gestures    every scripted frame was sent by the device and reproduced in the
++              evdev stream (same checks as fakehid/harness/verdict.py)
++"""
++import argparse
++import json
++import os
++import re
++import sys
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, os.path.join(HERE, "..", "..", "fakehid", "harness"))
++from verdict import parse_frames, evdev_frames, read  # noqa: E402  (track T's helpers)
++
++BAD = [
++    (r"(pinctrl.amd|amd_gpio|AMDI0030).*(fail|error|Failed|Couldn't|invalid)", "pinctrl-amd error"),
++    (r"(i2c_designware|AMDI0010).*(timed out|timeout|error|lost arbitration|abort|terminated early|spurious|controller active|Unknown Synopsys|unsupported|too old|fail)", "i2c-designware error"),
++    (r"i2c_hid(_acpi)?.*(failed|error|did not ack|incomplete|instead of|unexpected|weird|Could not register|doesn't have)", "i2c-hid error"),
++    (r"hid-multitouch.*(failed|error|did not match|out of range)", "hid-multitouch error"),
++    (r"irq \d+: nobody cared|Disabling IRQ #", "irq storm"),
++    (r"WARNING:|BUG:|Oops|Call Trace|general protection", "kernel splat"),
++    (r"ACPI (BIOS )?Error|ACPI Exception", "ACPI error"),
++]
++MINE = re.compile(r"pinctrl.amd|amd_gpio|AMDI00[13]0|i2c.designware|i2c_dw|i2c.hid|hid.multitouch|SYNA7E7E|TPD0|I2C[AB]")
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--guest-log", required=True)
++    ap.add_argument("--dmesg", required=True)
++    ap.add_argument("--model-log", required=True)
++    ap.add_argument("--json")
++    ap.add_argument("--i2c-count", type=int, default=2)
++    ap.add_argument("--tp-pin", type=int, default=9)
++    ap.add_argument("--lines", choices=["shared", "separate"], default="shared")
++    a = ap.parse_args()
++    guest, dmesg, model = read(a.guest_log), read(a.dmesg), read(a.model_log)
++    checks = []
++
++    def check(name, ok, detail):
++        checks.append(dict(name=name, ok=bool(ok), detail=detail))
++
++    acpi = dict(re.findall(r"\[fakefch\] acpi (\S+) status=\S* driver=(\S*)", guest))
++    chips = re.findall(r"\[fakefch\] gpiochip (\S+) label=(\S*) ngpio=(\d*) dev=(\S*)", guest)
++    amdchip = [c for c in chips if c[1] == "AMDI0030:00"]
++    check("gpio", acpi.get("AMDI0030:00") == "amd_gpio" and amdchip and amdchip[0][2] == "256",
++          "AMDI0030:00->%s chip=%s" % (acpi.get("AMDI0030:00", "absent"),
++                                         ("%s ngpio=%s" % (amdchip[0][0], amdchip[0][2])) if amdchip else "none"))
++
++    want = ["AMDI0010:%02d" % k for k in range(a.i2c_count)]
++    adapters = re.findall(r"\[fakefch\] i2c (i2c-\d+) name=Synopsys DesignWare I2C adapter", guest)
++    bound = [w for w in want if acpi.get(w) == "i2c_designware"]
++    check("i2c", len(bound) == len(want) and len(adapters) >= len(want),
++          "bound %s of %s; %d DesignWare adapters" % (",".join(bound) or "none", ",".join(want), len(adapters)))
++
++    cl = re.findall(r"\[fakefch\] i2c (i2c-[A-Z0-9]+:\d+) name=(\S+) driver=(\S*)", guest)
++    hidcl = [c for c in cl if c[2] == "i2c_hid_acpi"]
++    check("i2c-client", hidcl, "; ".join("%s(%s)->%s" % c for c in cl) or "no I2C clients")
++    hidd = re.findall(r"\[fakefch\] hid (\S+) driver=(\S*)", guest)
++    mt = re.search(r"hid-multitouch \S+: input,hidraw\d+: I2C HID v1\.00 \S+ \[([^\]]+)\] on (\S+)", dmesg)
++    check("hid", any(dv == "hid-multitouch" for _, dv in hidd) and mt,
++          ("%s on %s" % (mt.group(1), mt.group(2)) if mt else "no hid-multitouch line") +
++          "; " + ", ".join("%s->%s" % h for h in hidd))
++
++    devs = re.findall(r'EVCAP dev (\S+) name="([^"]*)" .*? props=(\S*) ev=', guest)
++    tp = [dv for dv in devs if dv[1].endswith("Touchpad")]
++    detail, ok = "no Touchpad evdev node", False
++    if tp:
++        path, name, props = tp[0]
++        absr = {int(c): (int(mn), int(mx), int(res)) for (p, c, mn, mx, res) in
++                re.findall(r"EVCAP abs (\S+) code=(\d+) min=(-?\d+) max=(-?\d+) fuzz=\S+ flat=\S+ res=(\d+)", guest)
++                if p == path}
++        pr = set(int(x) for x in props.split(",") if x)
++        wantabs = {53: (0, 1216, 12), 54: (0, 680, 12), 47: (0, 4, 0)}
++        bad = ["abs %d=%s want %s" % (c, absr.get(c), w) for c, w in wantabs.items() if absr.get(c) != w]
++        if not {0, 2} <= pr:
++            bad.append("props=%s want POINTER(0)+BUTTONPAD(2)" % sorted(pr))
++        ok = not bad
++        detail = '%s "%s" props=%s X=%s Y=%s%s' % (path, name, sorted(pr), absr.get(53), absr.get(54),
++                                                  ("; " + "; ".join(bad)) if bad else "")
++    check("input", ok, detail)
++
++    def irq_line(rx):
++        for line in guest.splitlines():
++            m = re.match(r"\s*(\d+):((?:\s+\d+)+)\s+(.*)$", line)
++            if m and re.search(rx, m.group(3)):
++                return int(m.group(1)), sum(int(x) for x in m.group(2).split()), m.group(3).strip()
++        return None
++    tpl = irq_line(r"SYNA7E7E|i2c_hid|TPD0")
++    ctl = irq_line(r"pinctrl_amd")
++    ok = (tpl is not None and re.search(r"amd_gpio\s+%d\b" % a.tp_pin, tpl[2]) is not None and tpl[1] > 0
++          and ctl is not None and "IO-APIC" in ctl[2] and ctl[1] > 0)
++    extra = ""
++    if a.lines == "separate":
++        # real DSDT flags: GPIO level (fasteoi) on its own line, each I2C
++        # controller edge-triggered on its own line, the touchpad's controller fired
++        i2cl = [irq_line(r"AMDI0010:%02d\b" % k) for k in range(a.i2c_count)]
++        bad = []
++        if ctl and ("fasteoi" not in ctl[2] or "AMDI0010" in ctl[2]):
++            bad.append("pinctrl_amd not alone on a level line [%s]" % ctl[2])
++        for k, l in enumerate(i2cl):
++            if l is None or "edge" not in l[2] or "pinctrl_amd" in l[2]:
++                bad.append("AMDI0010:%02d %s" % (k, ("[%s]" % l[2]) if l else "no line"))
++        if len({l[0] for l in i2cl if l} | ({ctl[0]} if ctl else set())) != a.i2c_count + 1:
++            bad.append("lines not distinct")
++        if not any(l and l[1] > 0 for l in i2cl):
++            bad.append("no I2C controller interrupt fired")
++        ok = ok and not bad
++        extra = "; i2c " + ", ".join(("irq %d count %d" % l[:2]) if l else "-" for l in i2cl) + \
++                ("; " + "; ".join(bad) if bad else "")
++    check("irq", ok, "touchpad %s; controller %s%s" % (
++        ("irq %d count %d [%s]" % tpl) if tpl else "no /proc/interrupts line",
++        ("irq %d count %d [%s]" % ctl) if ctl else "no pinctrl_amd line", extra))
++
++    rb = re.findall(r"\[fakefch\] rebind (\d+) ctl=(\S*) driver=(\S*) hid-while-unbound=(\d+) hid=(\S*)", guest)
++    tps = [dv for dv in devs if dv[1].endswith("Touchpad")]
++    bad = ["cycle %s: %s driver=%s unbound-hid=%s hid=%s" % r for r in rb
++           if r[2] != "i2c_designware" or r[3] != "0" or "hid-multitouch" not in r[4]]
++    check("rebind", len(rb) == 2 and not bad and len(tps) >= 2,
++          ("%d unbind/bind cycles of %s, Touchpad evdev nodes seen %d" % (len(rb), rb[0][1] if rb else "?", len(tps)))
++          + ("; " + "; ".join(bad) if bad else ""))
++
++    hits = []
++    for line in dmesg.splitlines():
++        for pat, what in BAD:
++            if what == "kernel splat" and not MINE.search(line):
++                continue
++            if re.search(pat, line):
++                hits.append("%s: %s" % (what, line.strip()))
++                break
++    check("dmesg", dmesg and not hits, ("%d lines clean" % len(dmesg.splitlines())) if not hits else " | ".join(hits[:6]))
++
++    runs = model.split("fakefch: host ext size=")
++    if len(runs) > 2:
++        model = "fakefch: host ext size=" + runs[-1]
++    lint = [l for l in model.splitlines() if "HWLINT" in l]
++    passed = None
++    for passed in re.finditer(r"fakefch: (PASS|FAIL) (.*)", model):
++        pass
++    check("model", not lint and passed and passed.group(1) == "PASS",
++          (passed.group(0) if passed else "no PASS/FAIL line") + ("; " + " | ".join(lint[:4]) if lint else ""))
++
++    script, sent = parse_frames(model)
++    ev = evdev_frames(guest)
++    if not script:
++        check("gestures", False, "no gesture script in model log")
++    else:
++        problems = []
++        if len(sent) != len(script):
++            problems.append("device sent %d of %d scripted frames" % (len(sent), len(script)))
++        if len(ev) != len(sent):
++            problems.append("evdev has %d frames for %d sent reports" % (len(ev), len(sent)))
++        mism = 0
++        for f, e in zip(sent, ev):
++            want = sorted((x, y) for (_, tip, x, y) in f["c"] if tip)
++            if e["active"] != want or e["left"] != f["btn"] or e["touch"] != (1 if want else 0):
++                mism += 1
++                if mism <= 3:
++                    problems.append("frame %d (%s): evdev active=%s left=%d, device sent %s btn=%d" %
++                                    (f["n"], f["g"], e["active"], e["left"], want, f["btn"]))
++        check("gestures", not problems, ("%d frames reproduced exactly" % len(ev)) if not problems else "; ".join(problems))
++
++    width = max(len(c["name"]) for c in checks)
++    for c in checks:
++        print("%-*s  %s  %s" % (width, c["name"], "PASS" if c["ok"] else "FAIL", c["detail"]))
++    ok = all(c["ok"] for c in checks)
++    print("VERDICT: %s" % ("PASS" if ok else "FAIL"))
++    if a.json:
++        with open(a.json, "w") as f:
++            json.dump(dict(pass_=ok, checks=checks), f, indent=1)
++    return 0 if ok else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+--- a/fakefch/multi/amdfch/guest.sh
++++ b/fakefch/multi/amdfch/guest.sh
+@@ -0,0 +1,58 @@
++# fakefch guest side (busybox sh). Prints the lines verdict_fch.py reads.
++echo "[fakefch] irqlines=$(case ",$DEV_ARG," in *,separate,*) echo separate;; *) echo shared;; esac)"
++for a in /sys/bus/acpi/devices/AMDI0030:* /sys/bus/acpi/devices/AMDI0010:*; do
++    [ -e "$a" ] || continue
++    pd=$a/physical_node
++    drv=$(basename "$(readlink $pd/driver 2>/dev/null)" 2>/dev/null)
++    echo "[fakefch] acpi $(basename $a) status=$(cat $a/status 2>/dev/null) driver=$drv"
++done
++i=0
++while [ $i -lt 20 ]; do
++    ls /sys/bus/hid/devices/*/driver >/dev/null 2>&1 && break
++    sleep 1; i=$((i + 1))
++done
++for g in /sys/class/gpio/gpiochip* /sys/bus/gpio/devices/gpiochip*; do
++    [ -e "$g" ] || continue
++    echo "[fakefch] gpiochip $(basename $g) label=$(cat $g/label 2>/dev/null) ngpio=$(cat $g/ngpio 2>/dev/null) dev=$(basename "$(dirname "$(readlink -f $g)")")"
++done
++for d in /sys/bus/i2c/devices/*; do
++    drv=$(basename "$(readlink "$d/driver" 2>/dev/null)" 2>/dev/null)
++    echo "[fakefch] i2c $(basename $d) name=$(cat $d/name 2>/dev/null) driver=$drv parent=$(basename "$(dirname "$(readlink -f $d)")")"
++done
++for d in /sys/bus/hid/devices/*; do
++    drv=$(basename "$(readlink "$d/driver" 2>/dev/null)" 2>/dev/null)
++    echo "[fakefch] hid $(basename $d) driver=$drv"
++done
++/bin/evcap list
++/bin/evcap capture Touchpad trigger 2000 120
++echo "[fakefch] interrupts:"; grep -E "amd_gpio|pinctrl_amd|AMDI|i2c|SYNA|CPU" /proc/interrupts
++[ -r /sys/kernel/debug/gpio ] && { echo "[fakefch] debugfs-gpio:"; grep -E "pin9 |#9|GPIO_9|pin 9" /sys/kernel/debug/gpio | head -5; }
++# Unbind/rebind cycles of the touchpad's DesignWare controller: the driver
++# re-probes the controller (reset, COMP_PARAM/COMP_TYPE checks, FIFO sizing)
++# and i2c-hid re-runs its probe (HID descriptor, RESET, report descriptor)
++# against the model each time.  verdict_fch.py "rebind" checks both re-bind.
++tpctl=""
++for c in /sys/bus/i2c/devices/i2c-SYNA*; do
++    [ -e "$c" ] || continue
++    tpctl=$(basename "$(dirname "$(dirname "$(readlink -f "$c")")")")
++done
++k=1
++while [ -n "$tpctl" ] && [ $k -le 2 ]; do
++    echo "$tpctl" > /sys/bus/platform/drivers/i2c_designware/unbind 2>/dev/null
++    sleep 1
++    gone=$(ls /sys/bus/hid/devices 2>/dev/null | wc -l)
++    echo "$tpctl" > /sys/bus/platform/drivers/i2c_designware/bind 2>/dev/null
++    i=0
++    while [ $i -lt 20 ]; do
++        ls /sys/bus/hid/devices/*/driver >/dev/null 2>&1 && break
++        sleep 1; i=$((i + 1))
++    done
++    ctl=$(basename "$(readlink /sys/bus/platform/devices/$tpctl/driver 2>/dev/null)" 2>/dev/null)
++    hd=""
++    for d in /sys/bus/hid/devices/*; do
++        [ -e "$d/driver" ] && hd="$hd$(basename "$(readlink "$d/driver")"),"
++    done
++    echo "[fakefch] rebind $k ctl=$tpctl driver=$ctl hid-while-unbound=$gone hid=$hd"
++    k=$((k + 1))
++done
++/bin/evcap list
+--- a/fakefch/multi/amdfch/host.sh
++++ b/fakefch/multi/amdfch/host.sh
+@@ -0,0 +1,92 @@
++# fakefch AMD FCH hook for harness/multi (track AP).
++# fsc-platform-model (no PCI function) with the AMD GPIO controller
++# (AMDI0030 @0xfed81500), the SoC's DesignWare I2C controllers (AMDI0010;
++# picasso: I2C2/I2C3 @0xfedc4000, cezanne: I2C0..3 @0xfedc2000) and an I2C-HID
++# precision touchpad on the second controller whose interrupt is AMD GPIO
++# pin 9, all described by a per-run SSDT (\_SB.GPIO, \_SB.I2Cn, \_SB.I2Cn.TPD0).
++# Interrupts: "separate" gives every block its own aux line with the real
++# DSDT flags (needs fsc-platform-model aux-gsi1..3, ABI draft 10); "shared"
++# is a labelled debug stopgap (all Level/ActiveHigh on one GSI), never the default.
++DEV_SLOT=""   # platform device: no PCI slot
++DEV_KSITE='pinctrl.amd|amd_gpio|AMDI0030|AMDI0010|i2c.designware|i2c_designware|i2c.hid|i2c_hid|hid.multitouch|hid-generic'
++FCH_SO="${FAKEFCH_SO:-$ROOT/fakefch/Native/bin/Release/net10.0/linux-x64/publish/libfakefch_model.so}"
++FCH_H="$ROOT/fakefch/harness"
++HID_H="$ROOT/fakehid/harness"
++# DEV_ARG words: separate|shared (interrupt lines, default separate = real
++# DSDT flags; shared = one-line debug stopgap, not the default),
++# picasso|cezanne (SoC profile, default picasso) and a gesture name
++# (fakehid/harness/gestures/NAME.gesture) or path.
++FCH_LINES=separate; FCH_GESTURE=basic; FCH_PROFILE=picasso
++for w in ${DEV_ARG//,/ }; do
++    case "$w" in shared|separate) FCH_LINES=$w ;; picasso|cezanne) FCH_PROFILE=$w ;; *) FCH_GESTURE=$w ;; esac
++done
++case $FCH_PROFILE in
++    picasso) FCH_I2C_BASE=0xfedc4000; FCH_I2C_COUNT=2 ;;
++    cezanne) FCH_I2C_BASE=0xfedc2000; FCH_I2C_COUNT=3 ;;   # I2C3 is often the PSP-shared AMDI0019
++esac
++FCH_TP_BUS=1
++[[ $FCH_GESTURE = */* ]] || FCH_GESTURE="$HID_H/gestures/$FCH_GESTURE.gesture"
++
++# GPIO line first, then one per I2C controller.  q35: 19 (17, 18, ...);
++# pc: 20 (21, 22, 23).  q35 has only 17-19 free, so cezanne's three
++# controllers (4 lines) run on pc; on q35 they skip in separate mode.
++fch_gsis() {
++    if [[ $FCH_LINES = separate ]]; then
++        local l; [[ $MACHINE = q35 ]] && l="19,17,18" || l="20,21,22,23"
++        echo "$l" | cut -d, -f1-$((1 + FCH_I2C_COUNT))
++    else
++        [[ $MACHINE = q35 ]] && echo 19 || echo 20
++    fi
++}
++
++dev_check_available() {
++    [[ -r $FCH_SO ]] || { echo "no $FCH_SO (tools/build/b path native:fakefch/Native)"; return 1; }
++    [[ -r $FCH_GESTURE ]] || { echo "no gesture script $FCH_GESTURE"; return 1; }
++}
++
++dev_prepare() {
++    command -v iasl >/dev/null || { echo "iasl not installed"; return 77; }
++    local g; g=$(fch_gsis)
++    if [[ $FCH_LINES = separate && $(echo "$g" | tr , '\n' | wc -l) -ne $((1 + FCH_I2C_COUNT)) ]]; then
++        echo "separate lines: $FCH_PROFILE needs $((1 + FCH_I2C_COUNT)) free GSIs ($MACHINE has $g)"; return 77
++    fi
++    python3 -I "$FCH_H/gen_ssdt_fch.py" --gsi "$g" --profile "$FCH_PROFILE" --i2c-count "$FCH_I2C_COUNT" \
++        --tp-bus "$FCH_TP_BUS" --out "$DEV_DIR" || return 1
++    gcc -O2 -Wall -static -o "$DEV_DIR/evcap" "$HID_H/evcap.c" || return 1
++    if [[ $MODE = os ]]; then sed 's/^start host\b/start ptp/' "$FCH_GESTURE" >"$DEV_DIR/gesture.txt"
++    else cp "$FCH_GESTURE" "$DEV_DIR/gesture.txt"; fi
++}
++
++dev_qemu_args() {
++    printf '%s\n' -acpitable "file=$DEV_DIR/fakefch-ssdt.aml" -device
++    python3 -I -c 'import json,sys
++g=[int(x) for x in sys.argv[3].split(",")]
++d={"driver":"fsc-platform-model","model":sys.argv[1],"id":"fakefch0","log":sys.argv[4],
++   "args":"--gesture " + sys.argv[2] + " --irq-lines " + sys.argv[5] + " " + sys.argv[6],"aux-gsi":g[0]}
++for i,v in enumerate(g[1:]): d["aux-gsi%d"%(i+1)]=v
++print(json.dumps(d))' "$FCH_SO" "$DEV_DIR/gesture.txt" "$(fch_gsis)" "$DEV_DIR/model.log" "$FCH_LINES" \
++        "--i2c-base $FCH_I2C_BASE --i2c-count $FCH_I2C_COUNT --tp-bus $FCH_TP_BUS"
++}
++
++dev_kmods() { printf '%s\n' hid hid-multitouch i2c-hid i2c-hid-acpi; }
++
++dev_files() { echo "$DEV_DIR/evcap bin/evcap"; }
++
++dev_linux_check() {
++    python3 -I "$FCH_H/verdict_fch.py" --guest-log "$DEV_GUEST_LOG" --dmesg "$DMESG" \
++        --model-log "$DEV_DIR/model.log" --json "$DEV_DIR/verdict.json" \
++        --i2c-count "$FCH_I2C_COUNT" --lines "$FCH_LINES" >"$DEV_DIR/verdict.txt"
++    local rc=$?
++    cat "$DEV_DIR/verdict.txt"
++    local s; s=$(sed -n 's/^gestures *\(PASS\|FAIL\) *//p' "$DEV_DIR/verdict.txt")
++    if [[ $rc = 0 ]]; then echo "amdfch ($FCH_PROFILE, $FCH_LINES irq): amd_gpio + i2c_designware(AMDI0010) + i2c-hid bound, $s"
++    else echo "amdfch FAIL: $(grep -E '^[a-z0-9-]+ +FAIL' "$DEV_DIR/verdict.txt" | awk '{print $1}' | paste -sd, -)"; fi
++    return $rc
++}
++
++# No OS driver for the AMD FCH blocks yet (track AP adds os/amd_gpio.fs + an
++# MMIO variant of the DW I2C driver next).
++dev_os_check() {
++    grep -aq '\[AMDFCH\]' "$SERIAL_LOG" || { echo "OS has no AMD FCH driver in this EFI (no [AMDFCH] lines)"; return 77; }
++    echo "amdfch OS: driver present, no verdict yet"; return 77
++}

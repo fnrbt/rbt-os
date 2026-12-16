@@ -25,25 +25,25 @@ let moHpdBit (s: int) = (mdPt s).SdeBit
 let moPin (s: int) = (mdPt s).GmbusPin
 
 // Per-slot state.
-let moKind : int[] = Array.zeroCreate 6        // 0 none, 1 DP, 2 HDMI, 3 DVI, 4 eDP
-let moPipe : int[] = [| -1; -1; -1; -1; -1; -1 |]
-let moPll : int[] = [| -1; -1; -1; -1; -1; -1 |]
-let moMode : int[] = [| -1; -1; -1; -1; -1; -1 |]
-let moRate : int[] = Array.zeroCreate 6         // DP link rate / HDMI TMDS clock, kHz
-let moLanes : int[] = Array.zeroCreate 6
-let moLimited : int[] = Array.zeroCreate 6      // RGB limited range (CEA mode)
-let moVic : int[] = Array.zeroCreate 6
-let moScramble : int[] = Array.zeroCreate 6
+let moKind : int[] = Array.zeroCreate 8        // 0 none, 1 DP, 2 HDMI, 3 DVI, 4 eDP
+let moPipe : int[] = [| -1; -1; -1; -1; -1; -1; -1; -1 |]
+let moPll : int[] = [| -1; -1; -1; -1; -1; -1; -1; -1 |]
+let moMode : int[] = [| -1; -1; -1; -1; -1; -1; -1; -1 |]
+let moRate : int[] = Array.zeroCreate 8         // DP link rate / HDMI TMDS clock, kHz
+let moLanes : int[] = Array.zeroCreate 8
+let moLimited : int[] = Array.zeroCreate 8      // RGB limited range (CEA mode)
+let moVic : int[] = Array.zeroCreate 8
+let moScramble : int[] = Array.zeroCreate 8
 // DPCD caps.
-let moDpcdRev : int[] = Array.zeroCreate 6
-let moMaxRate : int[] = Array.zeroCreate 6
-let moMaxLanes : int[] = Array.zeroCreate 6
-let moTps3 : int[] = Array.zeroCreate 6
-let moTps4 : int[] = Array.zeroCreate 6
-let moAuxRdInt : int[] = Array.zeroCreate 6
-let moRateSel : int[] = [| -1; -1; -1; -1; -1; -1 |]   // eDP 1.4 rate table index
-let moEdpRates : int[] = Array.zeroCreate (6 * 8)
-let moTrainFails : int[] = Array.zeroCreate 6
+let moDpcdRev : int[] = Array.zeroCreate 8
+let moMaxRate : int[] = Array.zeroCreate 8
+let moMaxLanes : int[] = Array.zeroCreate 8
+let moTps3 : int[] = Array.zeroCreate 8
+let moTps4 : int[] = Array.zeroCreate 8
+let moAuxRdInt : int[] = Array.zeroCreate 8
+let moRateSel : int[] = [| -1; -1; -1; -1; -1; -1; -1; -1 |]   // eDP 1.4 rate table index
+let moEdpRates : int[] = Array.zeroCreate (8 * 8)
+let moTrainFails : int[] = Array.zeroCreate 8
 
 let moIsDp (s: int) = if moKind.[s] = 1 || moKind.[s] = 4 then 1 else 0
 
@@ -59,6 +59,7 @@ let mdPutSlot (s: int) =
 // ----------------------------------------------------------------------------
 // DPCD caps (DP_DPCD_REV .. DP_TRAINING_AUX_RD_INTERVAL) and eDP rate table.
 // ----------------------------------------------------------------------------
+[<Immutable>]   // RC.md 9.3: filled by its initialiser, never written
 let mdRates : int[] = [| 162000; 216000; 243000; 270000; 324000; 432000; 540000; 810000 |]
 let mdRateOk (r: int) = if r = 162000 || r = 270000 || r = 540000 || r = 810000 then 1 else 0
 

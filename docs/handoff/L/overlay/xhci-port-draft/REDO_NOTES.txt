@@ -1,0 +1,17 @@
+xhci.fs layer redo (after RC.8 + hw/dma):
+- shared tables: kStaticBlock "xhci" size (kernel-shared) / dmaPages (DCBAA, rings, ctxs); one [<Struct; RawOverlay>] per entry via overlayAt/overlayStride; drop xhciTab + ~40 accessors, xMmioAdd, xDmaOf/xNoDma, pciReadBar64.
+- hw.fs: int<regoff>, mmioSub, pciBar+barMap, pciFindCap, mmioStructAt stride (PORTSC), mmioFindExtCap (RC adding), lapicBase: MmioBase.
+- interim kRaw (// int32-port) for idtSetEntry/isrEmitWakeStub/WaitFlag/spinLock/pageFree; no local wrappers.
+- real [<Immutable>]/[<PerProc>] from RC.8 rc_attrs.fs.
+- W: ~20 usbCls* index exprs -> accessors OK (W agreed). usbClsCtrl: read setup packet at request+16 as int64 (W.3 writes it with kWr64, wIndex bits 32-47).
+- conLineIs handled by LZ (rt_str).
+- asked RC: mmioWr64Halves(DmaAddr+flags), TRB overlay+dmaWmb, DmaAddr arrays, runtime ctx stride (CSZ), runtime regoff, PAGESIZE/dmaPages, MSI-X API, Deadline.
+RC answers (docs/handoff/RC/layer/v1):
+- mmioWrDmaFlagsHalves m off dma lowFlags (ERDP EHB/DESI, CRCR RCS); mmioWrDmaHalves (DCBAAP, ERSTBA)
+- TRB = 16-byte RawOverlay with DmaAddr, via ringSlot; ringPublish32 ring i ownOff value (fields, dmaWmb, cycle word last); doorbell plain mmioWr32; no fences in driver
+- dmaWrAddrAt buf i dma (DCBAA, scratchpad array)
+- overlayStride<'T> k stride i (runtime CSZ); mmioSub/mmioStructAt runtime offsets
+- dmaPages 4 KiB; assert PAGESIZE bit 0
+- MSI-X: hw.fs msixEnable/msixCount/msixProgram/msixMask (drop driver table code)
+- busy-wait: time.fs Deadline or hw.fs mmioWait32 -> WaitResult (DeviceGone); sleeps: syncUs
+W.5 (now named W.4 in the wave, after W.3/1216-102557) changes to absorb: usbClassRing -> usbClsM* match table + usbClassRegisterIf/usbClsMatch (usbClassRegister wrapper); per-slot usbClsRing[]/usbClsIf[]; usbClsCls = cls|sub<<8|proto<<16; xhciEnumerateDevice clsHit -> usbClsMatch + usbClsRing.[slot] <- 0; xhciTrPut Link TRB copies chain bit (||| (ctrl &&& 0x10)) - keep it; usbClsBulkOut + usbCeQn[] + op 16; new leaf os/usbclstest.fs. Redo port --after that set (W.4 in the wave).

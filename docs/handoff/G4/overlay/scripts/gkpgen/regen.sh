@@ -15,18 +15,20 @@ OUT="$ROOT/os/gkp_comp.fs"
 WORK="$ROOT/.cache/gkpgen"
 WRITE=0; [[ "${1:-}" == "--write" ]] && WRITE=1
 mkdir -p "$WORK"
+# a fresh work dir per run, removed on exit: concurrent runs (other trees'
+# selftests) must not share build output or the generated file
+WORK="$(mktemp -d "$WORK/run.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
 
 [[ -f "$GPU/src/Gpu.fsproj" ]] || { echo "regen: FAIL: no gpu/ sources at $GPU"; exit 1; }
 read -r head fp < <(scripts/gpu_pin.sh "$GPU")
-if [[ $WRITE == 0 ]]; then
-    want_fp=$(sed -n 's|^// gpu-fingerprint: ||p' "$OUT")
-    if [[ "$fp" != "$want_fp" ]]; then
-        echo "regen: FAIL: gpu/ is not at the pinned state of os/gkp_comp.fs"
-        echo "  pinned: fingerprint $want_fp"
-        echo "  found:  fingerprint $fp"
-        echo "  (regenerate with scripts/gkpgen/regen.sh --write after checking the kernels)"
-        exit 1
-    fi
+# The pin records which gpu/ state the kernels were generated from.  gpu/
+# changes that do not alter the kernels (other backends, docs, tests) must not
+# fail this check, so a fingerprint mismatch is only reported; the verdict is
+# whether the regenerated kernels (everything but the pin line) are identical.
+want_fp=$(sed -n 's|^// gpu-fingerprint: ||p' "$OUT")
+if [[ $WRITE == 0 && "$fp" != "$want_fp" ]]; then
+    echo "regen: note: gpu/ fingerprint $fp differs from the pin $want_fp; comparing kernels"
 fi
 # gpu/ files outside bin/obj, and our own (Debug) build output dirs inside it
 list_gpu() { (cd "$GPU" && find . -path ./.git -prune -o -type f -printf '%p %T@ %s\n' |
@@ -40,7 +42,7 @@ if snap=$(tools/build/b gpu-pin --snapshot 2>/dev/null) && [[ -n "$snap" ]]; the
     if [[ "$sfp" == "$fp" && -d "$sdir/src" ]]; then SRC="$sdir"; fi
 fi
 echo "regen: gpu/ head $head fingerprint $fp (building from $SRC)"
-tools/build/dn build scripts/gkpgen/GkpGen.fsproj -c Debug --artifacts-path "$WORK/art" \
+B_REMOTE_BUILD=off tools/build/dn build scripts/gkpgen/GkpGen.fsproj -c Debug --artifacts-path "$WORK/art" \
     -p:GpuRoot="$SRC" -nodeReuse:false -v:q -nologo > "$WORK/build.log" 2>&1 \
     || { tail -40 "$WORK/build.log"; echo "regen: FAIL: build failed: gkpgen"; exit 1; }
 dotnet "$WORK/art/bin/GkpGen/debug/GkpGen.dll" "$WORK/gkp_comp.fs" "$fp" "${GKPGEN_CASES:-40}"
@@ -53,9 +55,10 @@ fi
 if [[ $WRITE == 1 ]]; then
     cp "$WORK/gkp_comp.fs" "$OUT.tmp" && mv "$OUT.tmp" "$OUT"
     echo "regen: wrote $OUT"
-elif ! diff -q "$WORK/gkp_comp.fs" "$OUT" >/dev/null; then
-    diff "$WORK/gkp_comp.fs" "$OUT" | head -5 | cut -c1-200
-    echo "regen: FAIL: os/gkp_comp.fs differs from the regenerated kernels"; exit 1
+elif ! diff -q <(grep -v '^// gpu-fingerprint: ' "$WORK/gkp_comp.fs") <(grep -v '^// gpu-fingerprint: ' "$OUT") >/dev/null; then
+    diff <(grep -v '^// gpu-fingerprint: ' "$WORK/gkp_comp.fs") <(grep -v '^// gpu-fingerprint: ' "$OUT") | head -5 | cut -c1-200
+    echo "regen: FAIL: os/gkp_comp.fs differs from the kernels regenerated from gpu/ ($fp)"
+    echo "  (if the gpu/ change is intended: scripts/gkpgen/regen.sh --write, re-run test_os_gk.sh)"; exit 1
 else
     echo "regen: PASS: os/gkp_comp.fs is reproducible from gpu/ $head ($fp)"
 fi

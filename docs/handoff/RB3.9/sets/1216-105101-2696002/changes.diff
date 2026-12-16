@@ -1,0 +1,69 @@
+--- a/os/hw.fs
++++ b/os/hw.fs
+@@ -100,6 +100,32 @@
+ let ioWr16 (p: IoPort) (off: int<regoff>) (v: int) = out16 (int p + int off) v
+ let ioWr32 (p: IoPort) (off: int<regoff>) (v: int) = out32 (int p + int off) v
+ 
++// ---- the console UART: the one place that names the console device --------
++// A 16550-compatible UART at COM1. base.fs putc and the panic writers use these names; to move the
++// console elsewhere change uartConsole (and uartTxReady for a different UART).
++let uartConsole : IoPort = ioPortOf 0x3F8
++let uartLsr = 5<regoff>
++let uartThr = 0<regoff>
++/// The transmit holding register is empty (a byte may be written).
++let uartTxReady () : bool = (ioRd8 uartConsole uartLsr &&& 0x20) <> 0
++/// Panic output: one byte, polled with a bounded spin, no lock and no hook, so it works from a fault
++/// taken anywhere (even inside putc holding the line lock).
++[<NoAlloc>]
++let panicPutByte (c: int) : unit =
++    let mutable spins = 100000
++    while spins > 0 && not (uartTxReady ()) do spins <- spins - 1
++    ioWr8 uartConsole uartThr c
++/// Panic output: "0x" and 16 hex digits.
++[<NoAlloc>]
++let panicPutHex (v: int64) : unit =
++    panicPutByte 48
++    panicPutByte 120
++    let mutable sh = 60
++    while sh >= 0 do
++        let d = int ((v >>> sh) &&& 0xFL)
++        panicPutByte (if d < 10 then 48 + d else 87 + d)
++        sh <- sh - 4
++
+ // ---- PCI configuration space ------------------------------------------------
+ // Bdf is opaque: (bus << 8) | (dev << 3) | fn behind bdfOf/bdfBus/bdfDev/bdfFn.
+ [<Measure>] type bdf
+--- a/os/rt.fs
++++ b/os/rt.fs
+@@ -770,13 +770,8 @@
+ let rtProcNameAt (pid: int) (i: int) : int = 0
+ #endif
+ 
+-// The panic writer: raw polled COM1 (the boot console, base.fs com1), no lock, no hook, no
+-// allocation, so it works from a fault taken anywhere, even inside putc holding the line lock.
+-let rtPanicUart : IoPort = ioPortOf 0x3F8
+-let rtPanicPutc (c: int) : unit =
+-    let mutable spins = 100000
+-    while spins > 0 && (ioRd8 rtPanicUart 5<regoff> &&& 0x20) = 0 do spins <- spins - 1
+-    ioWr8 rtPanicUart 0<regoff> c
++// The panic writer: hw.fs panicPutByte/panicPutHex (the console UART, polled, no lock, no hook).
++let rtPanicPutc (c: int) : unit = panicPutByte c
+ /// Up to 8 ASCII bytes packed little-endian in a word (stops at a 0 byte): panic text without
+ /// strings, whose reads may throw (and so allocate) under rbt.
+ let rtPanicPutW (w: int64) : unit =
+@@ -787,14 +782,7 @@
+         v <- v >>> 8
+         k <- k + 1
+ 
+-let rtPanicHexDigit (d: int) : int = if d < 10 then 48 + d else 87 + d
+-let rtPanicPutHex (v: int64) : unit =
+-    rtPanicPutc 48
+-    rtPanicPutc 120
+-    let mutable sh = 60
+-    while sh >= 0 do
+-        rtPanicPutc (rtPanicHexDigit (int ((v >>> sh) &&& 0xFL)))
+-        sh <- sh - 4
++let rtPanicPutHex (v: int64) : unit = panicPutHex v
+ let rtPanicPutDec (v: int) : unit =
+     if v < 0 then rtPanicPutc 45
+     let n = if v < 0 then -(int64 v) else int64 v

@@ -1,0 +1,52 @@
+--- a/compiler/BootImage.fs
++++ b/compiler/BootImage.fs
+@@ -66,9 +66,9 @@
+     let numFuncs = funcTable.Length
+     let funcTableBytes = numFuncs * 8
+     let funcTableAligned = alignTo 16 funcTableBytes
+-    let contextSize = 224
++    let contextSize = Fsc.RtContext.CtxOff.ContextSize
+     let stackCtxOffset = 0x20  // context starts at rsp+0x20 (after shadow space)
+-    let stackFuncTableOffset = stackCtxOffset + contextSize  // rsp+0x100
++    let stackFuncTableOffset = stackCtxOffset + contextSize  // rsp+0x108
+     let totalStack = alignTo 16 (0x20 + contextSize + funcTableAligned)
+ 
+     use ms = new MemoryStream()
+--- a/compiler/RtContext.fs
++++ b/compiler/RtContext.fs
+@@ -37,7 +37,9 @@
+     let CleanerTableBase = 200  // [200:8] pointer to native (obj, callback) pair array
+     let CleanerTableCount = 208 // [208:8] current number of entries
+     let CleanerTableCap = 216   // [216:8] max capacity
+-    let ContextSize = 224
++    let ProcBlock = 224         // [224:8] OS per-proc block pointer (os/rt.fs caches it;
++                                //         0 at boot, never touched by generated code)
++    let ContextSize = 232
+ 
+ // ============================================================================
+ // Per-heap context handle
+--- a/compiler/RtHeap.fs
++++ b/compiler/RtHeap.fs
+@@ -1,5 +1,5 @@
+ /// Two-space copying collector heap
+-/// Memory layout: [Context:224][YoungFrom:N][YoungTo:N][OldGen:M]
++/// Memory layout: [Context:232][YoungFrom:N][YoungTo:N][OldGen:M]
+ module Fsc.RtHeap
+ 
+ open System
+--- a/compiler/tests/test_ctx_procblock.fsx
++++ b/compiler/tests/test_ctx_procblock.fsx
+@@ -0,0 +1,13 @@
++// The runtime context has a ProcBlock word at offset 224 (os/rt.fs caches its
++// per-proc block pointer there): zero at start, owned by the program, never
++// touched by the GC or generated code.
++let before = ctxRead64 224
++ctxWrite64 224 0x12345678
++let mutable keep = []
++for i in 0 .. 200000 do
++    keep <- [i]                      // allocate through several collections
++    if i % 1000 = 0 then keep <- i :: keep
++let after = ctxRead64 224
++if before <> 0 then failwithf "ctx[224] not zero at start: %d" before
++if after <> 0x12345678 then failwithf "ctx[224] clobbered: %d" after
++printfn "ctx procblock ok"

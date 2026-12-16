@@ -1,0 +1,52 @@
+Track Z unsubmitted work (wind-down 2026-12-16 ~11:45). Nothing here is in a pending wave set.
+None of it is committed. Paths are repo-relative under each sub-dir.
+
+== tlb/  (all-CPU TLB shootdown set, assigned by main; NOT submitted) ==
+Intended chain: --after RC.29,RB8.vec(1216-094556-658905),RB3.3(1216-095424-808975)
+  (RC.29 was not yet submitted at wind-down; RC.30 / RB3.x may also need adding).
+Claims: bash scripts/test_os_tlb_shootdown.sh (smp4, fw_cfg opt/fsc/tlbtest), bash scripts/test_stubs_rbt.sh,
+  plus RC.29's claims.
+Contents (full files, as composed in scratch tree trackZ/tlbfull = Z.3 selftest tree + RB8.vec + RB3.3 +
+RC.29 page.fs/dev.fs (RC's n29 copy of 10:17) + Z edits):
+  os/hw.fs         + LAPIC block: lyrLapicMmio, lyrLapicIcrLo, lapicIcrIdle, lapicIpiOthers (ICR 0xC4000|v, regWait32 1 ms)
+  os/stubs.fs      + stubTlbFlushTemplate + isrTlbFlushStub (PGE toggle + CR3 reload + lock inc ack + EOI; 59 bytes,
+                     patch slots +27 counter, +41 eoi). Z-only diff vs RB3.3: stubs.fs.Z-only.diff
+  os/page.fs       + "all-CPU TLB shootdown (track Z)" block (pageSetTlbShootdown, lyrPageTlbLock/Wait, lyrPageShootdown:
+                     100 ms deadline, panic naming missing CPUs); lyrPageMapRange, pageUnmapRangeP AND pageGuardP now call
+                     lyrPageShootdown when lyrPageChangedPresent && lyrPageSmpUp (RC contracts 2+3). Exact Z-only diff vs
+                     RC.29: page.fs.Z-only.diff (base copy page.fs.RC29-base).
+  os/proc.fs       + idtInit: stubArenaPage (2 pages) + stubsInit call (RB8's exact code). Other diff noise in
+                     proc.fs.vs-landed.diff comes from other pending sets.
+  os/ap.fs         + tlbAckBlock, tlbShootdownInit (before first SIPI; vectorAlloc + isrTlbFlushStub + pageNoteSmpUp),
+                     pageSetTlbShootdown after apWaitReady, tlbShootdownTest (fw_cfg). CONTAINS DEBUG "[TLBDBG]" prints
+                     in tlbShootdownInit/tlbShootdownTest: REMOVE before submitting.
+  os/dev.fs        RC.29 copy (unchanged by Z). os/files.txt: stubs.fs inserted after hw.fs by hand (RB3.3's hunk failed).
+  scripts/test_os_tlb_shootdown.sh (new), scripts/test_stubs_rbt.sh (+ 'stubTlbFlushTemplate':[27,41]).
+State: `b path efi` builds (fsc). The smp4 boot FAILS: on the first shootdown IPI, AP cpu=1 takes
+  "*** KERNEL PANIC: #UD invalid opcode vector=6 ... RIP=0x18d3210" = the first byte of the first stub in the arena
+  (arena+0x200 block, +16 header). See ../Z.md "Open bugs". The debug build that would dump the gate and the stub
+  bytes never got a VM slot.
+Test-script fix done: vector line regex accepts putx8 output (it prints "vector=50", not 0x..).
+
+== ist/  (IST stacks set, assigned by main; NOT submitted, NOT built) ==
+Built on top of tlb/ (scratch trackZ/ist = trackZ/tlb + these edits). Intended chain: --after <TLB set>,RB3.5(1216-104456-2486264),RB3.6
+  (RB3.6 id not yet issued; it waits for RC.29). Contract with RC/RB3: #DF/NMI/#MC on IST1, #PF on IST2, IST3 reserved.
+  os/stubs.fs      + idtSetIst, tssSetIst, excIstApply (layer pieces)        (stubs.fs.IST-only.diff)
+  os/usermode.fs   umDfStackTop replaced by umIstStack/umTssIstInit: 16-page stacks over an unmapped guard (pageGuardP);
+                   BSP TSS and every AP TSS get IST1+IST2; excIstApply after the gates. (usermode.fs.IST-only.diff)
+                   RB8 owns the usermode.fs port: tell RB8.
+  os/proc.fs       fsc native proc stacks get a guard page: alloc sp+1, pageGuardP lowest, reap remaps WB then frees
+                   (RB3 agreed Z owns this; matches RB3.6 rbt pattern).  (proc.fs.IST-only.diff)
+  os/ap.fs         stackOvfTest (fw_cfg opt/fsc/stackovf) after tlbShootdownTest.      (ap.fs.IST-only.diff)
+  scripts/test_os_stack_overflow.sh (new claim: [PANIC] #PF/#DF line, no reset).
+TODO: excIstApply must ALSO run after RB3.5's excStubsInstall (rt.fs) — not yet wired, since RB3.4-3.6 were not in the
+  scratch tree. Under fsc the [PANIC] line comes from RB3.5 onCpuException only if excStubsInstall runs after usermode's
+  stubs; check the order once composed (fsc's own path prints "*** KERNEL PANIC", which the claim also greps loosely).
+
+== r22/  (RC.22 flag-day retypes of pending Z.3, Z.5, Z.7; NOT submitted) ==
+Z.{3,5,7}.new.diff = pending diffs run through scripts/retype_offsets.py (+ hand strides). run.sh does
+selftest + `w submit --replace` in order: Z.3 --after Z.2,RC.2,RC.22 ; Z.5 --after P,RC.3,Z.4,RC.22 ; Z.7 --after JB,Z.6,RC.22.
+Z.3's selftest PASSED once (09:00 run, linetest claim) but the submit was refused because the old RC.22 did not compose;
+RC.22 was resubmitted as 1216-103716-2168102 (RC confirmed the retype stands). The rerun was killed at wind-down while
+queued for a VM. RB3 chains its base.fs port --after Z.7 (label) and uses z7base/.
+== z7base/ ==  os/base.fs + os/ap.fs as they look after retyped Z.3 + Z.6 + retyped Z.7 (for RB3's base.fs port).

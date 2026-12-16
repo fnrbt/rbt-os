@@ -22,10 +22,11 @@ for name,c in ins.items():
         if f.get('default') is not None and f.get('name') not in ('DWord Length',):
             # only opcode-ish fields
             n=f.get('name')
-            if any(s in n for s in ('Opcode','Command Type','SubType','Subtype','Pipeline','Client','Opcode')):
+            if any(s in n.lower() for s in ('opcode','command type','subtype','pipeline','client')):
                 mask|=m; val|=int(f.get('default'),0)<<lo
                 if n=='Command Type': ct=int(f.get('default'),0)
     if ct not in (2,3): continue
+    if name=='3DSTATE_DEPTH_BOUNDS' and lmask==0: lmask=0xff  # gen120.xml omits its DWord Length field
     eng=c.get('engine') or ''
     ef=(1 if 'render' in eng else 0)|(2 if 'blitter' in eng else 0)|(4 if 'video' in eng else 0)
     if ef==0: ef=7

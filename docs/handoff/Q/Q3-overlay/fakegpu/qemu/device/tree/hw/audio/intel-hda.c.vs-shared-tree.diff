@@ -1,0 +1,79 @@
+--- a/intel-hda.c
++++ b/intel-hda.c
+@@ -377,6 +377,33 @@
+     }
+ }
+ 
++/*
++ * A codec that sees a status change (jack) while the link is in reset can't
++ * send an unsolicited response: it signals a wake on its SDI line instead.
++ * HDA 1.0a 4.5.1.8 STATESTS / 4.5.1.7 WAKEEN: the SDIN bit is set; if WAKEEN
++ * enables it the controller raises PME (PCI PM: PME_Status, only when PME_En)
++ * and the interrupt.  Linux (cavs PCI): the IRQ is ignored while runtime
++ * suspended, the PME is picked up by the PCI PME poll, and resume reads
++ * STATESTS to re-check that codec's jacks.
++ */
++static void intel_hda_codec_wake(IntelHDAState *d, uint32_t cad)
++{
++    uint8_t *conf = d->pci.config;
++
++    d->state_sts |= 1 << cad;
++    if (d->cavs && (d->wake_en & (1 << cad))) {
++        uint16_t pmcsr = pci_get_word(conf + 0x50 + PCI_PM_CTRL);
++        if (pmcsr & PCI_PM_CTRL_PME_ENABLE) {
++            pci_set_word(conf + 0x50 + PCI_PM_CTRL, pmcsr | PCI_PM_CTRL_PME_STATUS);
++        }
++    }
++    /* rare (one per jack change while suspended): always logged */
++    fprintf(stderr, "intel-hda: codec %u wake while link in reset: statests 0x%x"
++            " wakeen 0x%x pme_status %d\n", cad, d->state_sts, d->wake_en,
++            !!(pci_get_word(conf + 0x50 + PCI_PM_CTRL) & PCI_PM_CTRL_PME_STATUS));
++    intel_hda_update_irq(d);
++}
++
+ static void intel_hda_response(HDACodecDevice *dev, bool solicited, uint32_t response)
+ {
+     const MemTxAttrs attrs = { .memory = true };
+@@ -386,6 +413,11 @@
+     uint32_t wp, ex;
+     MemTxResult res = MEMTX_OK;
+ 
++    if (!solicited && !(d->g_ctl & ICH6_GCTL_RESET)) {
++        intel_hda_codec_wake(d, dev->cad);
++        return;
++    }
++
+     if (d->ics & ICH6_IRS_BUSY) {
+         dprint(d, 2, "%s: [irr] response 0x%x, cad 0x%x\n",
+                __func__, response, dev->cad);
+@@ -684,10 +716,30 @@
+ 
+ static void intel_hda_set_g_ctl(IntelHDAState *d, const IntelHDAReg *reg, uint32_t old)
+ {
++    BusChild *kid;
++
+     if ((d->g_ctl & ICH6_GCTL_RESET) == 0) {
++        /*
++         * WAKEEN and STATESTS are in the resume well: CRST# doesn't clear
++         * them (HDA 1.0a 4.5.1.7/4.5.1.8; Linux sets WAKEEN right before
++         * entering link reset for runtime suspend and reads STATESTS on
++         * resume, before the controller reset).
++         */
++        uint32_t wake_en = d->wake_en, state_sts = d->state_sts;
+         d->codecs.link_reset = true;
+         device_cold_reset(DEVICE(d));
+         d->codecs.link_reset = false;
++        if (d->cavs) {
++            d->wake_en = wake_en;
++            d->state_sts = state_sts;
++            intel_hda_update_irq(d);
++        }
++    } else if (d->cavs && !(old & ICH6_GCTL_RESET)) {
++        /* leaving link reset: each codec signals its presence (STATESTS) */
++        QTAILQ_FOREACH(kid, &d->codecs.qbus.children, sibling) {
++            d->state_sts |= 1 << HDA_CODEC_DEVICE(kid->child)->cad;
++        }
++        intel_hda_update_irq(d);
+     }
+ }
+ 

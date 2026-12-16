@@ -1,0 +1,62 @@
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackZ/tlb/os/usermode.fs	2026-12-16 09:00:13.000000000 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackZ/ist/os/usermode.fs	2026-12-16 10:22:07.462780646 -0800
+@@ -1403,12 +1403,26 @@
+     ptrWrite32 (jnzPos + 2) (p - (jnzPos + 6))
+     umExcEmitPark p
+ 
+-let mutable umDfStackTop = 0
++// IST stacks (track Z; layout in stubs.fs excIstApply): umIstPages usable pages above one guard
++// page that is unmapped (pageGuardP), so even an overflow of the IST stack itself faults cleanly.
++let umIstPages = 16
++
++let umIstStack () : KPtr =
++    let blk = pageAllocContiguousK (umIstPages + 1)
++    if blk = kptrNull then kptrNull
++    else
++        pageGuardP (paddrOfKva blk) 4096
++        kAdd blk (((umIstPages + 1) * 4096) * 1<bytes>)
++
++// This CPU's TSS gets IST1 and IST2 stacks (BSP: the umOff_Tss TSS; APs: their own copy).
++let umTssIstInit (tss: KPtr) =
++    let ist1 = umIstStack ()
++    let ist2 = umIstStack ()
++    if ist1 <> kptrNull then tssSetIst tss 1 ist1
++    if ist2 <> kptrNull then tssSetIst tss 2 ist2
+ 
+ let umInstallExcHandlers () =
+     umExcPage <- pageAllocContiguous 1
+-    let df = pageAllocContiguous 16
+-    if df <> 0 then umDfStackTop <- df + 16 * 4096
+     if umExcPage <> 0 && panicArea <> 0 && panicCtx <> 0 then
+         memzero umExcPage 4096
+         umEmitExcCommon (objAddr (fun () -> panicFromException ()))
+@@ -1417,24 +1431,23 @@
+             umEmitExcVector (umExcPage + v * 16) v
+             idtSetEntry v (umExcPage + v * 16)
+             v <- v + 1
+-        ptrWrite8 (idtPage + 8 * 16 + 4) 1              // #DF on IST1
+-        ptrWrite64 (umAddr umOff_Tss + 36) umDfStackTop  // BSP TSS.IST1
++        umTssIstInit (kptrOf (int64 (umAddr umOff_Tss)))   // BSP TSS: IST1/IST2
++        excIstApply ()                                     // #DF/NMI/#MC on IST1, #PF on IST2
+         umEmit (umExcPage + 4080) [| 0x48; 0xCF |]  // iretq (spurious: no EOI)
+         idtSetEntry 0xFF (umExcPage + 4080)
+ 
+-// Each AP gets its own GDT copy + TSS (so IST1 works there too; the
++// Each AP gets its own GDT copy + TSS (so the IST stacks work there too; the
+ // trampoline GDT has no TSS). Called on the AP from apEntry.
+ let umApCpuSetup () =
+     let pg = pageAllocContiguous 1
+-    let df = pageAllocContiguous 16
+-    if pg <> 0 && df <> 0 then
++    if pg <> 0 then
+         memzero pg 4096
+         let mutable i = 0
+         while i < 64 do
+             ptrWrite64 (pg + i) (ptrRead64 (umAddr umOff_Gdt + i))
+             i <- i + 8
+         let tss = pg + 256
+-        ptrWrite64 (tss + 36) (df + 16 * 4096)      // IST1
++        umTssIstInit (kptrOf (int64 tss))           // IST1/IST2 (guard-paged)
+         ptrWrite16 (tss + 102) 104                  // no I/O bitmap
+         ptrWrite16 (pg + 42) (tss &&& 0xFFFF)
+         ptrWrite8 (pg + 44) ((tss >>> 16) &&& 0xFF)

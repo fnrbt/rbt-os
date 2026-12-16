@@ -1,0 +1,1034 @@
+--- a/os/ap.fs
++++ b/os/ap.fs
+@@ -29,11 +29,14 @@
+ let mutable apReadyFlag = 0
+ 
+ // Per-CPU descriptor setup run on each AP (usermode.fs: own GDT + TSS)
+-let mutable apCpuSetupHook : unit -> unit = fun () -> ()
++// (raw address of a capture-free boot-heap closure; 0 = none)
++let mutable apCpuSetupCode = 0
+ 
+ let apEntry () =
+     lapicInit ()
+-    apCpuSetupHook ()
++    if apCpuSetupCode <> 0 then
++        let _ = callClosure0 apCpuSetupCode
++        ()
+     let cpuId = getLapicId ()
+     setMyPid 0
+     // Store AP's context pointer in per-CPU table
+@@ -1011,7 +1014,8 @@
+         if real <> 0 && real <> panicGcStub then gcRealCollector <- real
+         ctxWrite64 72 panicGcStub
+         if panicCtx <> 0 then ptrWrite64 (panicCtx + 72) panicGcStub
+-    panicHook <- fun m -> panicSoftware m
++    let h = fun (m: string) -> panicSoftware m
++    panicHookCode <- objAddr h
+ 
+ // ============================================================================
+ // Crash tests (QEMU: -fw_cfg name=opt/fsc/debug,string=<m>). Lower case =
+--- a/os/base.fs
++++ b/os/base.fs
+@@ -55,6 +55,14 @@
+ let ctxCleanerTableCount = 208
+ [<Literal>]
+ let ctxCleanerTableCap = 216
++
++// PID 0 (the kernel) never collects: it keeps heap addresses in raw memory.
++// GcActive (ctx+160) = 1 from the first line of the image on: FSC_GC_TORTURE
++// pre-collections are skipped while it is set (track K), and a real
++// collection on the kernel ctx is refused. Spawned procs get a zeroed ctx.
++[<Literal>]
++let ctxGcActiveOff = 160
++ctxWrite64 ctxGcActiveOff 1
+ 
+ // ============================================================================
+ // Utility
+@@ -191,7 +199,10 @@
+ // Kernel panic entry for software-detected failures (asserts, stack
+ // canaries). ap.fs installs the real handler (serial report + crash screen,
+ // never returns); before that this just halts.
+-let mutable panicHook : string -> unit = fun _ -> ()
++// Raw address of the panic handler closure (a capture-free kernel boot-heap
++// closure, set by ap.fs panicInit; 0 = none yet). An int, not a closure-typed
++// global: globals are per-proc by default and closures never cross procs.
++let mutable panicHookCode = 0
+ let mutable panicActive = 0
+ 
+ // The image's real collector (K's $rt_cheneyCollect, the kernel ctx[72] as
+@@ -204,7 +215,9 @@
+ let mutable kernelHeapFrozen = 0
+ 
+ let kernelPanic (msg: string) =
+-    panicHook msg
++    if panicHookCode <> 0 then
++        let _ = callClosure1 panicHookCode (objAddr msg)
++        ()
+     cpuCli ()
+     while 1 = 1 do
+         cpuHlt ()
+--- a/os/ipc.fs
++++ b/os/ipc.fs
+@@ -5,18 +5,33 @@
+ // Ring buffer (physical memory, lock-free SPSC)
+ // ============================================================================
+ 
++let ringSerialMagic = (0x5E41 <<< 16) ||| 0x1A15
++
++// Layout: head@0 tail@4 cap@8 waiter@12, cap x 32-bit entries @16, then
++// the creator's identity @16+cap*4: ctx page, spawn serial (ctx+2048+544).
++// ringOwnerAlive (proc.fs) uses it so a server can tell whether the proc
++// that created a reply ring is still alive before writing to it.
+ let ringCreate (cap: int) =
+     let mutable result = 0
+     if cap > 1 && (cap &&& (cap - 1)) = 0 then
+-        let pages = ((16 + cap * 4) + 4095) / 4096
++        let pages = ((32 + cap * 4) + 4095) / 4096
+         let addr = pageAllocContiguous pages
+         if addr <> 0 then
+             ptrWrite32 addr 0
+             ptrWrite32Off addr 4 0
+             ptrWrite32Off addr 8 cap
+             ptrWrite32Off addr 12 0
++            let ctx = ctxSelfAddr ()
++            ptrWrite64 (addr + 16 + cap * 4) ctx
++            // serial only from a spawned proc's ctx (magic set by spawn);
++            // kernel/AP ctx pages may hold anything there -> 0 = kernel
++            let ser = if ptrRead64 (ctx + 2600) = ringSerialMagic then ptrRead64 (ctx + 2592) else 0
++            ptrWrite64 (addr + 24 + cap * 4) ser
+             result <- addr
+     result
++
++let ringOwnerCtx (rb: int) : int = ptrRead64 (rb + 16 + ptrRead32Off rb 8 * 4)
++let ringOwnerSerial (rb: int) : int = ptrRead64 (rb + 24 + ptrRead32Off rb 8 * 4)
+ 
+ let ringTryWrite (rb: int) (value: int) =
+     let head = ptrRead32 rb
+@@ -221,6 +236,7 @@
+ //   bufAddr h  (trusted native code / DMA), bufLen, bufCap, bufSetLen
+ //   bufRd8/32/64, bufWr8/32/64         bounds-checked accessors
+ //   bufCopy dst doff src soff n        counted (bufCopiedBytes) bulk copy
++//   bufMetaGet h k / bufMetaSet h k v  two metadata words (k = 0..1)
+ //   bufHold h -> BufRef                GC'd owner: a cleaner releases h when
+ //                                      the BufRef dies or its proc exits
+ // Passing through a ring transfers one reference (the sender does not
+@@ -230,7 +246,7 @@
+ [<Literal>]
+ let bufMax = 4096
+ [<Literal>]
+-let bufEntry = 32
++let bufEntry = 48           // +32/+40: two metadata words (bufMetaGet/Set)
+ [<Literal>]
+ let bufOrders = 10          // 1 .. 512 pages
+ let mutable bufTable = 0
+@@ -252,7 +268,16 @@
+ 
+ let bufE (idx: int) = bufTable + idx * bufEntry
+ 
++// SMP: one-time setup of shared runtime state (buf table, cleaner-cell stub,
++// GC shim, RFLAGS stub, spawn lock) runs under ipcInitLock and re-checks its
++// guard inside, so two CPUs can't both initialise (the second would replace
++// a live table). The locks live in the per-CPU lock page (perCpuInit); before
++// that, spinLock on 0 is a no-op and boot is single-threaded.
++let mutable ipcInitLock = 0
++let mutable gcCopyLock = 0     // spawn-copy scratch (gcCopyTable/Count/ChildCtx)
++
+ let bufInit () =
++    spinLock ipcInitLock
+     if bufTable = 0 then
+         let t = pageAllocContiguous (bufMax * bufEntry / 4096)
+         let pl = pageAllocContiguous 1
+@@ -262,6 +287,7 @@
+             bufLock <- pl + 2048
+             bufPool <- pl
+             bufTable <- t
++    spinUnlock ipcInitLock
+ 
+ let bufOrderOf (pages: int) =
+     let mutable o = 0
+@@ -325,18 +351,45 @@
+                 ptrWrite32 (e + 12) 1
+                 ptrWrite32 (e + 16) bytes
+                 ptrWrite32 (e + 20) gen
++                ptrWrite64 (e + 32) 0
++                ptrWrite64 (e + 40) 0
+                 bufLive <- bufLive + 1
+                 if bufLive > bufPeak then bufPeak <- bufLive
+                 bufPagesLive <- bufPagesLive + (1 <<< o)
+                 bufAllocs <- bufAllocs + 1
+                 (gen <<< 16) ||| idx
+ 
+-let bufAlloc (bytes: int) : int =
++// Buf memory pressure -> GC. A BufRef that dies only gives its pages back
++// when its proc next collects; a small heap that allocates little may not
++// collect for a long time (the classic finalizer problem). So:
++//  * every proc counts the bytes of bufs it put under cleaners since its
++//    last collection (ctx gstBufPress, see bufHold) and collects at its next
++//    safe point once that reaches bufPressBytes;
++//  * when free pages fall below bufLowWaterPages (or an allocation fails),
++//    bufGcEpoch is bumped: every proc collects at its next safe point;
++//  * a failing bufAlloc in a GC'd proc collects right away (bufGcNow) and
++//    retries once.
++// The normal path should still release explicitly (hand-off / bufRelease);
++// cleaners are the safety net for error paths and proc death.
++let mutable bufPressBytes = 1048576
++let mutable bufLowWaterPages = 2048     // 8 MiB
++let mutable bufGcEpoch = 0
++let mutable bufGcNow : unit -> int = fun () -> 0   // set by gcHeapInit
++let mutable bufPressGcs = 0
++
++let bufAllocTry (bytes: int) : int =
+     if bufTable = 0 then bufInit ()
+     spinLock bufLock
+     let h = bufAllocLocked bytes
+     spinUnlock bufLock
++    if h = 0 || freePages < bufLowWaterPages then bufGcEpoch <- bufGcEpoch + 1
+     h
++
++let bufAlloc (bytes: int) : int =
++    let h = bufAllocTry bytes
++    if h <> 0 then h
++    elif bufGcNow () = 1 then bufAllocTry bytes
++    else 0
+ 
+ // Entry address for a live handle, 0 for a stale/forged one.
+ let bufCheck (h: int) : int =
+@@ -365,6 +418,17 @@
+     bufPagesLive <- bufPagesLive - (1 <<< o)
+     ptrWrite32 (e + 24) bufFreeIdx
+     bufFreeIdx <- (e - bufTable) / bufEntry + 1
++
++// Two 64-bit metadata words per buf (k = 0..1), e.g. GPU tiling/stride/
++// format. Any proc can read them for a live handle; zero on allocation.
++// Generation-checked: stale handle -> get returns 0, set does nothing.
++let bufMetaGet (h: int) (k: int) : int =
++    let e = bufCheck h
++    if e = 0 || k < 0 || k > 1 then 0 else ptrRead64 (e + 32 + k * 8)
++
++let bufMetaSet (h: int) (k: int) (v: int) =
++    let e = bufCheck h
++    if e <> 0 && k >= 0 && k <= 1 then ptrWrite64 (e + 32 + k * 8) v
+ 
+ let bufRelease (h: int) =
+     spinLock bufLock
+@@ -485,7 +549,16 @@
+ 
+ // stub: mov rax,[r14+bufPendOff]; mov [rdi+16],rax; mov [r14+bufPendOff],rdi;
+ //       xor eax,eax; ret
++// The one BufRef construction site. The compiler can give the same record
++// type different type ids at different construction sites (seen: 1402 in
++// bufHold vs 1404 in bufCellInit), and gcCopyOne recognises BufRefs by type
++// id to adopt them into a spawned child: with a mismatch no child ever took
++// its own reference, and the buf died with the parent's BufRef.
++let bufRefMake (h: int) : BufRef = { BufH = h }
++let mutable bufRefTypeIdFixups = 0
++
+ let bufCellInit () =
++    spinLock ipcInitLock
+     if bufCellCode = 0 then
+         let pg = pageAlloc ()
+         if pg <> 0 then
+@@ -497,9 +570,10 @@
+             while i < Array.length code do
+                 ptrWrite8 (pg + i) code.[i]
+                 i <- i + 1
+-            let r = { BufH = 0 }
++            let r = bufRefMake 0
+             bufRefTypeId <- ptrRead16 (objAddr r + 5)
+             bufCellCode <- pg
++    spinUnlock ipcInitLock
+ 
+ // Release every handle whose BufRef died (or whose proc is exiting).
+ let bufDrainReleases () =
+@@ -558,9 +632,18 @@
+ // the reference cannot be tracked: count it (bufHoldFails) so leaks show.
+ let bufHold (h: int) : BufRef =
+     if bufCellCode = 0 then bufCellInit ()
+-    let r = { BufH = h }
+-    if bufCleanerAdd (ctxSelfAddr ()) (objAddr r) h = 0 then
++    let r = bufRefMake h
++    // belt and braces: adopt this site's type id if it differs (counted)
++    let tid = ptrRead16 (objAddr r + 5)
++    if tid <> bufRefTypeId then
++        bufRefTypeIdFixups <- bufRefTypeIdFixups + 1
++        bufRefTypeId <- tid
++    let ctx = ctxSelfAddr ()
++    if bufCleanerAdd ctx (objAddr r) h = 0 then
+         bufHoldFails <- bufHoldFails + 1
++    else
++        // GC pressure from cleaner-tracked buf bytes (ctx+2048+480 = gstBufPress)
++        ptrWrite64 (ctx + 2528) (ptrRead64 (ctx + 2528) + bufCap h)
+     r
+ 
+ let bufOwn (bytes: int) : BufRef =
+@@ -751,7 +834,7 @@
+ [<Literal>]
+ let gstLiveWarn = 232    // live set exceeded what the budget allows (count)
+ [<Literal>]
+-let gstIdleDiv = 240     // idle-collect when used > size / gstIdleDiv
++let gstIdleDiv = 240     // idle-collect threshold: heap occupancy in percent (name kept)
+ [<Literal>]
+ let gstStackPages = 248  // (proc.fs)
+ [<Literal>]
+@@ -778,6 +861,26 @@
+ let gstRetN = 392        // shim: retired regions queued (addr, bytes) x 4 at gstRetQ
+ [<Literal>]
+ let gstRetQ = 400
++[<Literal>]
++let gstIdleFreed = 464   // bytes freed by idle collections (sum)
++[<Literal>]
++let gstIdleSkip = 472    // safe points that did not collect (below threshold)
++[<Literal>]
++let gstBufPress = 480    // cleaner-tracked buf bytes since the last collection
++[<Literal>]
++let gstGcEpoch = 488     // bufGcEpoch seen at the last collection
++[<Literal>]
++let gstPressGcs = 496    // collections forced by buf pressure
++[<Literal>]
++let gstBoundGcs = 504    // collections at gcBoundary hints
++[<Literal>]
++let gstBoundLive = 512   // sum of live bytes found at boundary collections
++[<Literal>]
++let gstBoundSkip = 520   // boundary hints that did not collect
++[<Literal>]
++let gstBoundPct = 528    // boundary threshold: heap occupancy in percent
++[<Literal>]
++let gstSerial = 544      // spawn serial of this proc (0 = kernel); ringCreate reads ctx+2592
+ [<Literal>]
+ let gstSamples = 1024    // 128 x 8 bytes
+ [<Literal>]
+@@ -788,15 +891,17 @@
+ // Default semispace for spawn (0 = this). 256 KiB until the compiler stops
+ // scanning stale caller-frame slots (K); then 16 KiB (small heaps grow on
+ // demand: see gcPolicy). spawnWith takes an explicit size.
+-let mutable gcMinHeapBytes = 262144
++let mutable gcMinHeapBytes = 16384          // default semispace for spawn (grows on demand)
+ let mutable gcMaxHeapBytes = 16 * 1048576   // growth cap per semispace
+ let mutable gcReserveMax = 1048576          // keep a reserve pair up to this semispace size
+ let mutable gcBigLimit = 4096               // "bulk data in a GC heap" detector (0 = off)
+ let mutable gcShimPage = 0
+ let mutable gcCheneyAddr = 0
++// Track M demo/benchmark entry hook (the kernel calls it once after spawning
++// the drivers; no-op unless something sets it).
++let mutable mprocHook : unit -> unit = fun () -> ()
+ // Track M demo/benchmark entry (os/mbench.fs sets it when linked; the kernel
+ // calls it once after spawning the drivers).
+-let mutable mprocHook : unit -> unit = fun () -> ()
+ 
+ let gcShimCode = [| 0x49; 0xC7; 0x86; 0x08; 0x09; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0xE9; 0x1E; 0x00; 0x00; 0x00; 0x49; 0xC7; 0x86; 0x08; 0x09; 0x00; 0x00; 0x01; 0x00; 0x00; 0x00; 0x48; 0xC7; 0xC7; 0xFF; 0xFF; 0xFF; 0xFF; 0x49; 0x8B; 0xB6; 0x38; 0x08; 0x00; 0x00; 0xE9; 0x00; 0x00; 0x00; 0x00; 0x53; 0x41; 0x55; 0x41; 0x57; 0x48; 0x89; 0xFB; 0x49; 0x89; 0xF5; 0x49; 0x83; 0xBE; 0x08; 0x09; 0x00; 0x00; 0x00; 0x0F; 0x85; 0xD1; 0x00; 0x00; 0x00; 0x49; 0x83; 0xBE; 0x10; 0x09; 0x00; 0x00; 0x00; 0x0F; 0x84; 0xC3; 0x00; 0x00; 0x00; 0x49; 0x8B; 0x86; 0x00; 0x00; 0x00; 0x00; 0x49; 0x3B; 0x86; 0x40; 0x08; 0x00; 0x00; 0x0F; 0x85; 0xAF; 0x00; 0x00; 0x00; 0x49; 0x83; 0xBE; 0x80; 0x08; 0x00; 0x00; 0x00; 0x0F; 0x85; 0xA1; 0x00; 0x00; 0x00; 0x49; 0x83; 0xBE; 0x28; 0x09; 0x00; 0x00; 0x00; 0x0F; 0x84; 0x9C; 0x01; 0x00; 0x00; 0x49; 0x83; 0xBE; 0x88; 0x09; 0x00; 0x00; 0x02; 0x0F; 0x8F; 0x8E; 0x01; 0x00; 0x00; 0x49; 0x8B; 0x8E; 0x18; 0x00; 0x00; 0x00; 0x49; 0x8B; 0x86; 0x20; 0x00; 0x00; 0x00; 0x49; 0x89; 0x86; 0x90; 0x08; 0x00; 0x00; 0x49; 0x8B; 0x96; 0x88; 0x09; 0x00; 0x00; 0x48; 0xC1; 0xE2; 0x04; 0x49; 0x89; 0x8C; 0x16; 0x90; 0x09; 0x00; 0x00; 0x49; 0x89; 0x84; 0x16; 0x98; 0x09; 0x00; 0x00; 0x49; 0xFF; 0x86; 0x88; 0x09; 0x00; 0x00; 0x49; 0x8B; 0x86; 0x28; 0x09; 0x00; 0x00; 0x49; 0x89; 0x86; 0x18; 0x00; 0x00; 0x00; 0x49; 0x89; 0x86; 0x80; 0x08; 0x00; 0x00; 0x49; 0x8B; 0x8E; 0x30; 0x09; 0x00; 0x00; 0x49; 0x89; 0x8E; 0x88; 0x08; 0x00; 0x00; 0x49; 0x8B; 0x8E; 0x38; 0x09; 0x00; 0x00; 0x49; 0x89; 0x8E; 0x20; 0x00; 0x00; 0x00; 0x49; 0xC7; 0x86; 0x28; 0x09; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x49; 0xC7; 0x86; 0x30; 0x09; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x49; 0xFF; 0x86; 0x40; 0x09; 0x00; 0x00; 0x49; 0x83; 0x06; 0x10; 0x0F; 0x31; 0x48; 0xC1; 0xE2; 0x20; 0x48; 0x09; 0xD0; 0x49; 0x89; 0xC7; 0x48; 0x89; 0xDF; 0x4C; 0x89; 0xEE; 0x48; 0xB8; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0xFF; 0xD0; 0x48; 0x89; 0xC3; 0x0F; 0x31; 0x48; 0xC1; 0xE2; 0x20; 0x48; 0x09; 0xD0; 0x4C; 0x29; 0xF8; 0x49; 0x89; 0xC7; 0x49; 0x8B; 0x86; 0x80; 0x08; 0x00; 0x00; 0x48; 0x85; 0xC0; 0x0F; 0x84; 0x5E; 0x00; 0x00; 0x00; 0x49; 0x3B; 0x46; 0x10; 0x0F; 0x85; 0x54; 0x00; 0x00; 0x00; 0x49; 0x8B; 0x8E; 0x18; 0x00; 0x00; 0x00; 0x49; 0x8B; 0x86; 0x90; 0x08; 0x00; 0x00; 0x49; 0x8B; 0x96; 0x88; 0x09; 0x00; 0x00; 0x48; 0xC1; 0xE2; 0x04; 0x49; 0x89; 0x8C; 0x16; 0x90; 0x09; 0x00; 0x00; 0x49; 0x89; 0x84; 0x16; 0x98; 0x09; 0x00; 0x00; 0x49; 0xFF; 0x86; 0x88; 0x09; 0x00; 0x00; 0x49; 0x8B; 0x8E; 0x88; 0x08; 0x00; 0x00; 0x49; 0x89; 0x8E; 0x18; 0x00; 0x00; 0x00; 0x49; 0xC7; 0x86; 0x80; 0x08; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x49; 0xC7; 0x86; 0x88; 0x08; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x49; 0x8B; 0x86; 0x10; 0x00; 0x00; 0x00; 0x49; 0x03; 0x46; 0x20; 0x48; 0x83; 0xE8; 0x10; 0x49; 0x89; 0x86; 0x08; 0x00; 0x00; 0x00; 0x49; 0x8B; 0x86; 0x00; 0x00; 0x00; 0x00; 0x49; 0x89; 0x86; 0x40; 0x08; 0x00; 0x00; 0x44; 0x89; 0xF8; 0x48; 0x89; 0xD9; 0x48; 0xC1; 0xE1; 0x20; 0x48; 0x09; 0xC8; 0x49; 0x8B; 0x8E; 0x08; 0x09; 0x00; 0x00; 0x48; 0xC1; 0xE1; 0x3F; 0x48; 0x09; 0xC8; 0x49; 0x8B; 0x96; 0x10; 0x09; 0x00; 0x00; 0x48; 0x89; 0xD1; 0x81; 0xE1; 0x7F; 0x00; 0x00; 0x00; 0x49; 0x89; 0x84; 0xCE; 0x00; 0x0C; 0x00; 0x00; 0x48; 0xFF; 0xC2; 0x49; 0x89; 0x96; 0x10; 0x09; 0x00; 0x00; 0x41; 0x5F; 0x41; 0x5D; 0x5B; 0xC3; 0x49; 0xC7; 0x86; 0xA0; 0x00; 0x00; 0x00; 0x01; 0x00; 0x00; 0x00; 0x0F; 0x0B |]
+ 
+@@ -818,6 +923,7 @@
+ // closure [0][entry B] for callRaw0, +1056 fake closure [0][rbp stub],
+ // +1088 rbp stub (mov rax, rbp; ret).
+ let gcHeapInit () =
++    spinLock ipcInitLock
+     gcCheneyAddr <- if gcRealCollector <> 0 then gcRealCollector else ctxRead64 ctxGcTrampoline
+     if gcCheneyAddr <> 0 && gcShimPage = 0 then
+         let pg = pageAllocContiguous 1
+@@ -836,6 +942,7 @@
+             ptrWrite8 (pg + 1090) 0xE8
+             ptrWrite8 (pg + 1091) 0xC3
+             gcShimPage <- pg
++    spinUnlock ipcInitLock
+ 
+ // --- accounting (F#, at safe points) ----------------------------------------
+ 
+@@ -978,6 +1085,12 @@
+                 gcStatSetAt ctx gstPendB b
+                 gcStatSetAt ctx gstPendA a
+                 1
++
++// Size of the current from-space. While a resize is pending (gstPendA set)
++// ctxYoungSize already holds the NEW size (to-space), but from-space is still
++// the old one (gstOldSize): ranges over from-space must use this.
++let gcFromSize (ctx: int) : int =
++    if gcStatAt ctx gstPendA <> 0 then gcStatAt ctx gstOldSize else ptrRead64 (ctx + ctxYoungSize)
+ 
+ let gcPolicy (ctx: int) =
+     gcAccount ctx
+@@ -1029,14 +1142,35 @@
+     gcStatSetAt ctx gstRbp rbp
+     gcIdleShrink ctx
+     if gcStatAt ctx gstPid = gcDebugPid then gcDebugLine ctx 71
++    let before = ptrRead64 (ctx + ctxAllocPtr) - ptrRead64 (ctx + ctxYoungFromBase)
+     let _ = callRaw0 (gcShimPage + 1024)
+     bufDrainReleases ()
+     gcPolicy ctx
++    let freed = before - gcStatAt ctx gstLastLive
++    if freed > 0 then gcStatAddAt ctx gstIdleFreed freed
++    gcStatSetAt ctx gstBufPress 0
++    gcStatSetAt ctx gstGcEpoch bufGcEpoch
+     gcBigScan ctx
+ 
++// Percent of the free room left after the last collection (semispace minus
++// survivors) that has been allocated since. Thresholds use this, not raw
++// occupancy: with a live set above the threshold, raw occupancy would ask
++// for a collection at every safe point and each would free almost nothing.
++let gcAllocPct (ctx: int) : int =
++    let size = gcFromSize ctx
++    let ap = ptrRead64 (ctx + ctxAllocPtr)
++    let from = ptrRead64 (ctx + ctxYoungFromBase)
++    let post0 = gcStatAt ctx gstPostAp
++    let post = if post0 >= from && post0 <= ap then post0 else from
++    let room = size - (post - from)
++    if room <= 0 then 100 else ((ap - post) * 100) / room
++
+ // Safe point (sync, yield): account, run the growth policy, and collect now
+-// if a 1/gstIdleDiv share of the semispace was allocated since the last
+-// collection, so the next burst of work starts with an empty nursery.
++// only when it is worth it: at least gstIdleDiv percent of the room left
++// after the last collection has been allocated since (gcAllocPct). Then the next
++// burst of work starts with an empty nursery; below the threshold a block
++// or wake costs no collection (a proc with a tiny live set and a little
++// allocation per wake used to collect on almost every block).
+ let gcSafePoint (idleOk: int) =
+     if gcShimPage <> 0 then
+         let ctx = ctxSelfAddr ()
+@@ -1044,15 +1178,88 @@
+             bufDrainReleases ()
+             gcPolicy ctx
+             if idleOk = 1 then
+-                let used = ptrRead64 (ctx + ctxAllocPtr) - gcStatAt ctx gstPostAp
+-                if used * gcStatAt ctx gstIdleDiv > ptrRead64 (ctx + ctxYoungSize) then gcIdleCollect ()
++                let press = gcStatAt ctx gstBufPress
++                let bufWants = if press > 0 && (press >= bufPressBytes || gcStatAt ctx gstGcEpoch <> bufGcEpoch) then 1 else 0
++                if bufWants = 1 then
++                    gcStatAddAt ctx gstPressGcs 1
++                    bufPressGcs <- bufPressGcs + 1
++                    gcIdleCollect ()
++                elif gcAllocPct ctx >= gcStatAt ctx gstIdleDiv then gcIdleCollect ()
++                else gcStatAddAt ctx gstIdleSkip 1
+ 
+ let gcIdleMaybe () = gcSafePoint 1
++
++// bufAlloc failed: collect now if this is a GC'd proc (its dead BufRefs
++// give their pages back), so bufAlloc can retry. 1 = collected.
++// Boundary hint. A pipeline stage calls gcBoundary () at its natural
++// quiescent point: after finishing a request/packet, before blocking for the
++// next one. Its live set is smallest there (only persistent state), so a
++// copying collection is nearly free and dropped BufRefs are released
++// promptly. A hint, not a forced collection: it collects when >= gstBoundPct
++// percent of the free room has been allocated (default 25, vs 50 at ordinary safe
++// points), or when buf pressure asks for a collection. Boundaries then absorb
++// most collections; allocation-triggered ones mid-request become rare.
++let gcBoundaryWants (ctx: int) : int =
++    let press = gcStatAt ctx gstBufPress
++    let full = if gcAllocPct ctx >= gcStatAt ctx gstBoundPct then 1 else 0
++    let pr = if press > 0 && (press >= bufPressBytes || gcStatAt ctx gstGcEpoch <> bufGcEpoch) then 1 else 0
++    full ||| pr
++
++let gcBoundary () =
++    if gcShimPage <> 0 then
++        let ctx = ctxSelfAddr ()
++        if gcStatAt ctx gstHookOn = 1 then
++            bufDrainReleases ()
++            gcPolicy ctx
++            if gcBoundaryWants ctx = 1 then
++                gcIdleCollect ()
++                gcStatAddAt ctx gstBoundGcs 1
++                gcStatAddAt ctx gstBoundLive (gcStatAt ctx gstLastLive)
++            else gcStatAddAt ctx gstBoundSkip 1
++
++// Extra [HEAP] fields: idle-GC usefulness and boundary-vs-other live bytes.
++//   idle=<n> idlefreed=<avg bytes freed per idle GC> idleskip=<safe points
++//   that did not collect> press=<buf-pressure GCs> bnd=<boundary GCs>/<skips>
++//   bndlive=<avg live at boundary GCs> otherlive=<avg live at other GCs>
++let gcHeapLineExtra (ctx: int) =
++    let idle = gcStatAt ctx gstIdle
++    let bn = gcStatAt ctx gstBoundGcs
++    let other = gcStatAt ctx gstCount - bn
++    putS " idlefreed="
++    putd (if idle > 0 then gcStatAt ctx gstIdleFreed / idle else 0)
++    putS " idleskip="
++    putd (gcStatAt ctx gstIdleSkip)
++    putS " press="
++    putd (gcStatAt ctx gstPressGcs)
++    putS " bnd="
++    putd bn
++    putS "/"
++    putd (gcStatAt ctx gstBoundSkip)
++    putS " bndlive="
++    putd (if bn > 0 then gcStatAt ctx gstBoundLive / bn else 0)
++    putS " otherlive="
++    putd (if other > 0 then (gcStatAt ctx gstLiveSum - gcStatAt ctx gstBoundLive) / other else 0)
++    putS " gctime="
++    putd (gcStatAt ctx gstTotal)
++
++let bufGcNowImpl () : int =
++    if gcShimPage = 0 then 0
++    else
++        let ctx = ctxSelfAddr ()
++        if gcStatAt ctx gstHookOn <> 1 then 0
++        else
++            gcStatAddAt ctx gstPressGcs 1
++            bufPressGcs <- bufPressGcs + 1
++            gcIdleCollect ()
++            1
++
++bufGcNow <- fun () -> bufGcNowImpl ()
+ 
+ // Called by spawn for a fresh ctx page (zeroed, heap fields set).
+ let gcHeapSetup (ctx: int) (pid: int) (fromBase: int) (size: int) =
+     if gcRealCollector <> 0 then ptrWrite64 (ctx + ctxGcTrampoline) gcRealCollector
+-    ptrWrite64 (ctx + gstBase + gstIdleDiv) 4
++    ptrWrite64 (ctx + gstBase + gstIdleDiv) 50   // idle-collect at >= 50% full
++    ptrWrite64 (ctx + gstBase + gstBoundPct) 25  // gcBoundary at >= 25% full
+     ptrWrite64 (ctx + gstBase + gstPid) pid
+     ptrWrite64 (ctx + gstBase + gstMaxSize) size
+     ptrWrite64 (ctx + gstBase + gstStartSize) size
+@@ -1078,12 +1285,13 @@
+     gcDropReserve ctx
+ 
+ // Pause budget for a proc (microseconds; 0 = none). Latency-critical procs
+-// collect at every safe point with anything allocated (gstIdleDiv 64), so
+-// collections rarely land on their hot path.
++// idle-collect earlier (>= 25% full), leaving 3/4 of the semispace for the
++// work between two blocks, so collections rarely land on their hot path.
+ let gcSetBudgetUs (ctx: int) (us: int) (tscPerUs: int) =
+     let t = if tscPerUs > 0 then tscPerUs else 1000
+     ptrWrite64 (ctx + gstBase + gstBudget) (us * t)
+-    if us > 0 then ptrWrite64 (ctx + gstBase + gstIdleDiv) 64
++    if us > 0 then ptrWrite64 (ctx + gstBase + gstIdleDiv) 25
++    if us > 0 then ptrWrite64 (ctx + gstBase + gstBoundPct) 10
+ 
+ // Percentile (0..100) of a proc's recorded pauses (last <= 128), by counting.
+ let gcSampleDt (ctx: int) (i: int) = ptrRead64 (ctx + gstBase + gstSamples + i * 8) &&& ((1 <<< 32) - 1)
+--- a/os/mbench.fs
++++ b/os/mbench.fs
+@@ -10,6 +10,8 @@
+ //   3. pause budgets: a latency-critical proc collects at idle
+ //   4. zero-copy pipeline (blk -> fs -> net) vs a copying one
+ //   5. churn: spawn/exit waves holding/dropping bufs -> counts back to baseline
++//   6. map-user  7. dropped BufRefs vs buf pool  8. gcBoundary hints
++//   9. cross-heap pointer check (xheapCheck)
+ // Every worker prints its own [HEAP] line (pause p50/p99/max in TSC ticks).
+ // ============================================================================
+ 
+@@ -344,6 +346,14 @@
+         let _ = chainMake 200 CNil
+         j <- j + 1
+     let ok = if bufValid pr.BufH = 1 && bufRd64 pr.BufH 0 = 777 then 1 else 0
++    if ok = 0 then
++        putS "[MB] churn child "
++        putd k
++        putS " captured buf h="
++        putx pr.BufH
++        putS " valid="
++        putd (bufValid pr.BufH)
++        nl ()
+     mbSendSpin dn ok
+ 
+ let mbChurnWave (n: int) : int =
+@@ -441,6 +451,118 @@
+     bufUnmapUser pml4 va n
+     bufRelease h
+ 
++
++// 7. finalizer pressure: a proc drops BufRefs without releasing them and
++// allocates almost nothing else. 4096 x 256 KiB = 1 GiB of bufs (more than
++// the machine has): only buf-pressure GCs (gstBufPress / bufGcEpoch /
++// bufAlloc retry) keep the pool from running dry.
++let mutable mbDropFails = 0
++let mutable mbDropMaxPages = 0
++let mbDropper (n: int) (dn: int) =
++    let mutable i = 0
++    while i < n do
++        let r = bufOwn 262144
++        if r.BufH = 0 then mbDropFails <- mbDropFails + 1
++        else bufWr64 r.BufH 0 i
++        if bufPagesLive > mbDropMaxPages then mbDropMaxPages <- bufPagesLive
++        yield_ ()
++        i <- i + 1
++    mbSendSpin dn 1
++
++let mbPhase7 () =
++    putS "[MB] phase 7: dropped BufRefs, little heap (finalizer pressure)\n"
++    procReapDead ()
++    let dn = mbOutR 13
++    let g0 = bufPressGcs
++    let p = spawnWith 0 0 0 (fun () -> mbDropper 4096 dn)
++    if p > 0 then
++        let _ = sync (Recv dn) 0
++        ()
++    mbWaitExit p
++    procReapDead ()
++    putS "[MB] drop allocs=4096x256K fails="
++    putd mbDropFails
++    putS " max-live-pages="
++    putd mbDropMaxPages
++    putS " press-gcs="
++    putd (bufPressGcs - g0)
++    putS " bufs-live-after="
++    putd bufLive
++    putS (if mbDropFails = 0 then " OK\n" else " POOL-EXHAUSTED\n")
++
++
++// 8. boundary hints: a request-processing stage (small persistent state, an
++// ~8 KiB working set per request, one mid-request safe point standing in
++// for a sub-request to another proc) with and without gcBoundary () after
++// each reply. Same 64 KiB heap; compare gcs, pauses, live per collection
++// (bndlive vs otherlive) and total GC time (gctime).
++let mbReqStage (steps: int) (inRing: int) (outRing: int) (useBoundary: int) (tag: string) =
++    let state = chainMake 32 CNil
++    let mutable i = 0
++    while i < steps do
++        let _ = sync (Recv inRing) 0
++        let work = chainMake 256 CNil
++        yield_ ()
++        let s = chainSum work 0 + chainSum state 0
++        mbSendSpin outRing ((s &&& 0xFFFF) + 1)
++        if useBoundary = 1 then gcBoundary ()
++        i <- i + 1
++    mbReport tag
++
++// (a helper, like mbSpawnStruct: a lambda capturing ints next to an int
++// and a string literal got the string where the out ring belonged)
++let mbSpawnReq (i: int) (steps: int) (useBoundary: int) (tag: string) =
++    let ir = mbInR i
++    let orr = mbOutR i
++    spawnWith 65536 64 0 (fun () -> mbReqStage steps ir orr useBoundary tag)
++
++let mbPhase8 () =
++    putS "[MB] phase 8: request stage with vs without gcBoundary hints\n"
++    let steps = 256
++    let i0 = mbInR 0
++    let o0 = mbOutR 0
++    let i1 = mbInR 1
++    let o1 = mbOutR 1
++    let pa = mbSpawnReq 0 steps 0 "req-noboundary"
++    let pb = mbSpawnReq 1 steps 1 "req-boundary"
++    mbPump 2 steps
++    mbWaitExit pa
++    mbWaitExit pb
++    procReapDead ()
++
++
++// 9. no cross-proc calls: storing a proc-heap closure in shared state and a
++// proc calling a kernel boot-heap closure are reported; a buf handle, a
++// kernel page and calling its own closure are not.
++let mutable mbXSlot = 0
++let mutable mbKernelFn : int -> int = fun (x: int) -> x + 1   // made at boot: kernel heap
++let mbXChild (dn: int) =
++    let k = getMyPid ()
++    let f = fun (x: int) -> x + k
++    let e0 = xheapErrors
++    xheapCheck (objAddr f) "mbench.mbXSlot(proc closure)"
++    let h = bufAlloc 4096
++    xheapCheck h "mbench(buf handle)"
++    bufRelease h
++    xheapCheck mbIn "mbench(kernel page)"
++    xheapCheckCall (objAddr f) "mbench(own closure)"
++    xheapCheckCall (objAddr mbKernelFn) "mbench(kernel closure from a proc)"
++    mbXSlot <- xheapErrors - e0
++    mbSendSpin dn 1
++
++let mbPhase9 () =
++    putS "[MB] phase 9: cross-heap pointer check\n"
++    let dn = mbOutR 14
++    let p = spawnWith 0 0 0 (fun () -> mbXChild dn)
++    if p > 0 then
++        let _ = sync (Recv dn) 0
++        ()
++    mbWaitExit p
++    procReapDead ()
++    putS "[MB] xheap reports="
++    putd mbXSlot
++    putS (if mbXSlot = 2 then " OK (2 expected: proc closure stored, kernel closure called)\n" else " WRONG (2 expected)\n")
++
+ let mbMain () =
+     mbRingsInit ()
+     putS "[MB] start tscPerUs="
+@@ -455,6 +577,9 @@
+     mbPhase4 ()
+     mbPhase5 ()
+     mbPhase6 ()
++    mbPhase7 ()
++    mbPhase8 ()
++    mbPhase9 ()
+     bufStatsPrint ()
+     procHeapDump ()
+     putS "[MB] done\n"
+@@ -466,4 +591,3 @@
+         putd p
+         nl ()
+ 
+-mprocHook <- fun () -> mbRunIfAsked ()
+--- a/os/proc.fs
++++ b/os/proc.fs
+@@ -134,7 +134,8 @@
+ let mutable cpuFlagsClosure = 0
+ 
+ let cpuFlagsInit () =
+-    let pg = pageAllocContiguous 1
++    spinLock ipcInitLock
++    let pg = if cpuFlagsClosure = 0 then pageAllocContiguous 1 else 0
+     if pg <> 0 then
+         ptrWrite64 pg 0
+         ptrWrite64 (pg + 8) (pg + 16)
+@@ -142,6 +143,7 @@
+         ptrWrite8 (pg + 17) 0x58   // pop rax
+         ptrWrite8 (pg + 18) 0xC3   // ret
+         cpuFlagsClosure <- pg
++    spinUnlock ipcInitLock
+ 
+ // Current RFLAGS (0 before the page allocator is up).
+ let cpuReadFlags () : int =
+@@ -552,6 +554,8 @@
+ let mutable bspLapicId = 0
+ let onBsp () = if getLapicId () = bspLapicId then 1 else 0
+ 
++let mutable procSpawnLock = 0     // perCpuInit (lock page + 192)
++
+ let perCpuInit () =
+     bspLapicId <- getLapicId ()
+     perCpuTable <- pageAllocContiguous (perCpuTableBytes / 4096)
+@@ -564,6 +568,12 @@
+         schedLock <- lockPage
+         pageAllocLock <- lockPage + 64
+         msgAllocLock <- lockPage + 128
++        procSpawnLock <- lockPage + 192
++        ipcInitLock <- lockPage + 256
++        gcCopyLock <- lockPage + 320
++    // shared runtime state set up while boot is still single-threaded
++    bufInit ()
++    cpuFlagsInit ()
+ 
+ // ============================================================================
+ // Process table
+@@ -709,7 +719,6 @@
+ let PROC_SPAWNING = 6
+ let procCleanerPages = 2
+ let procExitMagic = (0xDEAD <<< 20) ||| 0xDEAD
+-let mutable procSpawnLock = 0
+ let mutable procSpawned = 0
+ let mutable procReaped = 0
+ let mutable procCopiedBytes = 0
+@@ -739,11 +748,6 @@
+     spinUnlock schedLock
+ 
+ let procClaimSlot () : int =
+-    if procSpawnLock = 0 then
+-        let pg = pageAllocContiguous 1
+-        if pg <> 0 then
+-            memzero pg 4096
+-            procSpawnLock <- pg
+     spinLock procSpawnLock
+     let pid = procFindFree ()
+     if pid <> -1 then ptrWrite64 (procDesc pid + procState) PROC_SPAWNING
+@@ -804,19 +808,27 @@
+ // the child's from-space. Returns the closure address for the child, 0 = fail.
+ let procPlaceClosure (ctx: int) (closureAddr: int) : int =
+     let lo = ctxRead64 ctxYoungFromBase
+-    let hi = lo + ctxRead64 ctxYoungSize
++    // from-space only: during a pending resize ctxYoungSize is the new size,
++    // and a shrink then left objects above lo + size uncopied (the child ran
++    // on the parent's closure graph: shared objects, no BufRef adoption)
++    let hi = lo + gcFromSize (ctxSelfAddr ())
+     if getMyPid () = 0 || closureAddr < lo || closureAddr >= hi then closureAddr
+     else
+         let fromBase = ptrRead64 (ctx + ctxYoungFromBase)
+         let size = ptrRead64 (ctx + ctxYoungSize)
+         let freeCell = ctx + gstBase + gstSmId     // scratch until the first GC
++        // gcCopyTable/Count/ChildCtx are shared scratch: one spawn copy at a time
++        spinLock gcCopyLock
+         gcCopyChildCtx <- ctx
+         let r = gcCopyGraph closureAddr lo hi fromBase (fromBase + size - gcGap) freeCell
++        spinUnlock gcCopyLock
+         let used = ptrRead64 freeCell
+         ptrWrite64 (ctx + ctxAllocPtr) used
+         ptrWrite64 (ctx + gstBase + gstPostAp) used
+         procCopiedBytes <- procCopiedBytes + (used - fromBase)
+         r
++
++let mutable procSerial = 0
+ 
+ let procSpawnInto (pid: int) (heapBytes: int) (stackPages: int) (budgetUs: int) (f: unit -> unit) : int =
+     let d = procDesc pid
+@@ -825,6 +837,11 @@
+     let ctx = procMakeCtx pid heapSize
+     if ctx = 0 then -1
+     else
++    spinLock procSpawnLock
++    procSerial <- procSerial + 1
++    ptrWrite64 (ctx + gstBase + gstSerial) procSerial
++    ptrWrite64 (ctx + gstBase + gstSerial + 8) ringSerialMagic
++    spinUnlock procSpawnLock
+     gcSetBudgetUs ctx budgetUs tscPerUs
+     let sp = if stackPages <= 0 then procStackPages else stackPages
+     let stackBase = pageAllocContiguous sp
+@@ -872,6 +889,90 @@
+         r
+ 
+ let spawn (f: unit -> unit) : int = spawnWith 0 0 0 f
++
++// Is the proc that created ring rb still alive (the same incarnation: ctx
++// page and spawn serial match)? Kernel-created rings are always alive. For
++// servers: write a reply to a dead client's ring and the message leaks (or
++// lands in a reused ring); check first and msgRelease instead.
++let ringOwnerAlive (rb: int) : int =
++    let octx = ringOwnerCtx rb
++    let ser = ringOwnerSerial rb
++    let mutable alive = if ser = 0 then 1 else 0
++    let mutable i = 1
++    while alive = 0 && i < maxProcs do
++        let d = procDesc i
++        let st = ptrRead64 (d + procState)
++        let ctx = ptrRead64 (d + procCtxPtr)
++        if ctx = octx && st <> PROC_FREE && st <> PROC_DEAD then
++            if ptrRead64 (ctx + gstBase + gstSerial) = ser then alive <- 1
++        i <- i + 1
++    alive
++
++// ============================================================================
++// No callbacks between processes (enforcement). Procs interact only through
++// rings and buf handles; no proc ever runs a closure belonging to another
++// proc (or to the kernel). Two checks:
++//  * xheapCheckCall (objAddr f) site -- before calling a stored closure:
++//    the closure must lie in the caller's own GC heap (a kernel boot-heap
++//    closure belongs to pid 0). Otherwise: [XHEAP] cross-proc call.
++//  * xheapCheck v site -- at a store into shared state (global, table,
++//    ring): a pointer into a proc's GC heap there dangles after that proc's
++//    next collection and is how a cross-proc call starts. Kernel boot-heap
++//    values (never move), buf handles and plain ints pass.
++// xheapPanic = 1 halts at the first violation. Compiler-emitted store checks
++// for module-level mutables (debug builds) are requested from track K.
++// ============================================================================
++let mutable xheapOn = 1
++let mutable xheapPanic = 0
++let mutable xheapErrors = 0
++
++let xheapInHeap (ctx: int) (v: int) : int =
++    let sz = ptrRead64 (ctx + ctxYoungSize)
++    let a = ptrRead64 (ctx + ctxYoungFromBase)
++    let b = ptrRead64 (ctx + ctxYoungToBase)
++    let inA = if v >= a && v < a + gcFromSize ctx then 1 else 0
++    let inB = if v >= b && v < b + sz then 1 else 0
++    inA ||| inB
++
++// pid whose GC heap holds v: 0 = kernel boot heap, -1 = no GC heap
++let xheapOwner (v: int) : int =
++    let mutable owner = -1
++    let mutable i = 0
++    while i < maxProcs do
++        let st = ptrRead64 (procDesc i + procState)
++        let ctx = ptrRead64 (procDesc i + procCtxPtr)
++        let live = if (i = 0 || (st <> PROC_FREE && st <> PROC_DEAD)) && ctx <> 0 then 1 else 0
++        if live = 1 && owner < 0 then
++            if xheapInHeap ctx v = 1 then owner <- i
++        i <- i + 1
++    owner
++
++let xheapReport (what: string) (v: int) (site: string) (owner: int) =
++    xheapErrors <- xheapErrors + 1
++    putS "[XHEAP] "
++    putS what
++    putS " at "
++    putS site
++    putS " value="
++    putx v
++    putS " owner pid "
++    putd owner
++    putS " current pid "
++    putd (getMyPid ())
++    putS " -- procs talk only through rings and buf handles\n"
++    if xheapPanic = 1 then
++        cpuCli ()
++        while true do cpuHlt ()
++
++let xheapCheck (v: int) (site: string) =
++    if xheapOn = 1 then
++        let o = xheapOwner v
++        if o > 0 then xheapReport "proc-heap pointer stored in shared state" v site o
++
++let xheapCheckCall (cl: int) (site: string) =
++    if xheapOn = 1 then
++        let o = xheapOwner cl
++        if o >= 0 && o <> getMyPid () then xheapReport "cross-proc call" cl site o
+ 
+ // One line of heap/GC stats for a live proc (ctx from its descriptor).
+ let procHeapLine (pid: int) =
+@@ -914,6 +1015,7 @@
+         putd (gcStatAt ctx gstNoProg)
+         putS " shrink="
+         putd (gcStatAt ctx gstShrinks)
++        gcHeapLineExtra ctx
+         nl ()
+ 
+ let procHeapDump () =
+--- a/os/usermode.fs
++++ b/os/usermode.fs
+@@ -1531,7 +1531,8 @@
+ 
+ let usermodeRegisterFaultHandlers () =
+     umInstallExcHandlers ()
+-    apCpuSetupHook <- fun () -> umApCpuSetup ()
++    let h = fun () -> umApCpuSetup ()
++    apCpuSetupCode <- objAddr h
+     idtSetEntry 48 (umAddr umOff_TimerStub)
+     umLog "[UM] exception + #PF + timer handlers wired\n"
+ 
+@@ -1656,8 +1657,8 @@
+     let before = ptrRead64 (umAddr umOff_PreemptCount)
+     // The SYSCALL stub and the timer ISR run F# with this ctx (the host's).
+     ptrWrite64 (umAddr umOff_KernelR14) (ctxSelfAddr ())
+-    ptrWrite64 (umAddr umOff_DispatchClosure) (objAddr umDispatchClosure)
+-    ptrWrite64 (umAddr umOff_TimerClosure) (objAddr umTimerClosure)
++    // (the dispatch and timer closure slots were written once at boot by
++    // umInstallDispatch: boot-heap closures, never moved; no re-publish here)
+     let q = umQuantumCount ()
+     if q > 0 then
+         schedRing3Cpu <- getLapicId ()
+--- a/os/xhci.fs
++++ b/os/xhci.fs
+@@ -175,9 +175,18 @@
+ let mutable xhciInCtx = Array.zeroCreate<int> 128
+ 
+ // Transfer rings: indexed by slot*32+dci
+-let mutable xhciTrBase = Array.zeroCreate<int> 4096
+-let mutable xhciTrIdx = Array.zeroCreate<int> 4096
+-let mutable xhciTrCycle = Array.zeroCreate<int> 4096
++// Transfer-ring state per (slot * 32 + dci): base, write index, cycle, in a
++// pageAlloc table (24 B per entry). Kernel boot enumeration and usbBlkProc
++// both use it, so it must not be a GC array (per-proc globals, moving heaps).
++let mutable xhciTrTab = 0
++let xhciTrTabInit () =
++    if xhciTrTab = 0 then
++        let t = pageAllocContiguous 24
++        if t <> 0 then
++            memzero t (24 * 4096)
++            xhciTrTab <- t
++let xhciTrGet (idx: int) (k: int) : int = ptrRead64 (xhciTrTab + idx * 24 + k * 8)
++let xhciTrSet (idx: int) (k: int) (v: int) = ptrWrite64 (xhciTrTab + idx * 24 + k * 8) v
+ 
+ // Device info per slot
+ let mutable xhciSlotPort = Array.zeroCreate<int> 128
+@@ -255,19 +264,20 @@
+ 
+ let xhciAllocTrRing (slot: int) (dci: int) =
+     let idx = slot * 32 + dci
+-    let page = pageAlloc ()
++    xhciTrTabInit ()
++    let page = if xhciTrTab = 0 then 0 else pageAlloc ()
+     if page <> 0 then
+         memzero page 4096
+-        xhciTrBase.[idx] <- page
+-        xhciTrIdx.[idx] <- 0
+-        xhciTrCycle.[idx] <- 1
++        xhciTrSet idx 0 page
++        xhciTrSet idx 1 0
++        xhciTrSet idx 2 1
+     page
+ 
+ let xhciTrPut (slot: int) (dci: int) (plo: int) (phi: int) (st: int) (ctrl: int) =
+     let idx = slot * 32 + dci
+-    let ring = xhciTrBase.[idx]
+-    let wi = xhciTrIdx.[idx]
+-    let cyc = xhciTrCycle.[idx]
++    let ring = xhciTrGet idx 0
++    let wi = xhciTrGet idx 1
++    let cyc = xhciTrGet idx 2
+     let off = ring + wi * 16
+     let mutable t = structAt<Trb> off
+     t.paramLo <- plo
+@@ -285,10 +295,10 @@
+         lt.status <- 0
+         cpuMfence ()
+         lt.control <- cyc ||| (TRB_LINK <<< 10) ||| (1 <<< 1)
+-        xhciTrCycle.[idx] <- cyc ^^^ 1
+-        xhciTrIdx.[idx] <- 0
+-    else
+-        xhciTrIdx.[idx] <- nextWi
++        xhciTrSet idx 2 (cyc ^^^ 1)
++        xhciTrSet idx 1 0
++    else
++        xhciTrSet idx 1 nextWi
+ 
+ let xhciRingDoorbell (slot: int) (dci: int) =
+     cpuMfence ()
+@@ -702,7 +712,7 @@
+     xhciInputCtrlCtx inCtx addFlags 0
+     xhciWriteSlotCtx inCtx spd 0 maxDci port
+ 
+-    let ep0Ring = xhciTrBase.[slot * 32 + 1]
++    let ep0Ring = xhciTrGet (slot * 32 + 1) 0
+     let ep0MaxPkt = xhciEp0MaxPacket spd
+     xhciWriteEpCtx inCtx 1 EP_CONTROL ep0MaxPkt 0 0 ep0Ring 1
+ 
+--- a/scripts/mbench_check.sh
++++ b/scripts/mbench_check.sh
+@@ -0,0 +1,75 @@
++#!/usr/bin/env bash
++# Process-model benchmark as a regression test (track M).
++# Builds the OS with os/mbench.fs (before kernel.fs) and a kernel hook that
++# runs it when QEMU passes -fw_cfg opt/fsc/mbench, boots headless q35 -smp 1
++# and checks:
++#   phase 2   48 concurrent small-heap procs complete all round-trips
++#   phase 4   the zero-copy pipeline copies 0 bytes
++#   phase 5   churn: every child sees its captured buf; LEAKS=0
++#   phase 7   dropped BufRefs never exhaust the buf pool (OK)
++#   phase 8   gcBoundary: boundary collections find less live data than
++#             mid-request ones and cost less GC time
++#   phase 9   cross-proc reference checks report exactly the 2 planted cases
++#   no PANIC, and "[MB] done" within MBC_TMO seconds of the VM starting.
++# Env: MBC_ROOT (repo), MBC_OS (os/ source dir), MBC_DIR (work dir), MBC_TMO
++# (1800), FSC, QEMU.
++set -uo pipefail
++R=${MBC_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}
++TMO=${MBC_TMO:-1800}
++W=${MBC_DIR:-$R/.cache/mbench_check/$$}
++rm -rf "$W"; mkdir -p "$W/os" "$W/tmp" "$W/esp/EFI/BOOT"
++trap 'rm -rf "$W/os" "$W/tmp" "$W/esp"' EXIT
++export TMPDIR=$W/tmp
++cp "${MBC_OS:-$R/os}"/*.fs "$W/os/"
++python3 -I - "$W/os/kernel.fs" <<'PY'
++import sys; p=sys.argv[1]; s=open(p).read()
++k='putS " (type help + Enter)\\n"\n'
++assert k in s, "anchor (type help + Enter) missing"
++s=s.replace(k, k + "mbRunIfAsked ()\n", 1); open(p,'w').write(s)
++PY
++FSC=${FSC:-$("$R/tools/build/b" path fsc | tail -1)}
++if [ -f "$R/scripts/os_files.sh" ]; then
++    mapfile -t FILES < <(cd "$R" && bash "$R/scripts/os_files.sh")
++elif [ -f "$R/os/files.txt" ]; then
++    mapfile -t FILES < <(grep -vE '^\s*(#|$)' "$R/os/files.txt")
++else
++    mapfile -t FILES < <(sed -n '/^OS_FILES=(/,/^)/p' "$R/scripts/run_fake_gpu_vfio_user.sh" | grep -v '^OS_FILES=(\|^)' | tr ' ' '\n' | grep '\.fs$')
++fi
++(( ${#FILES[@]} > 0 )) || { echo "MBC FAIL no OS file list"; exit 1; }
++ARGS=()
++for f in "${FILES[@]}"; do
++    [ "$f" = os/kernel.fs ] && ARGS+=("$W/os/mbench.fs")
++    case $f in os/*) ARGS+=("$W/$f");; *) ARGS+=("$R/$f");; esac
++done
++"$R/tools/build/b" slot -- "$FSC" --emit-pe "$W/esp/EFI/BOOT/BOOTX64.EFI" "${ARGS[@]}" > "$W/build.log" 2>&1 \
++    || { tail -20 "$W/build.log"; echo "MBC FAIL build"; exit 1; }
++Q=${QEMU:-$("$R/tools/build/b" path qemu | tail -1)}
++L=$W/serial.log
++: > "$L"
++rm -f "$W/vm.started"
++"$R/tools/build/b" vm --weight 1 --max $((TMO + 120)) -- bash -c 'echo "$B_VM_STARTED" > "$0"; exec "$@"' "$W/vm.started" \
++    "$Q" -machine q35 -m 1024 -smp 1 -vga none -net none -display none -serial "file:$L" -no-reboot \
++    -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
++    -drive if=none,id=esp,format=raw,file=fat:rw:$W/esp -device ide-hd,drive=esp,bus=ide.5 \
++    -fw_cfg name=opt/fsc/mbench,string=1 2>"$W/qemu.stderr" & QP=$!
++until [ -s "$W/vm.started" ] || ! kill -0 $QP 2>/dev/null; do sleep 2; done
++t0=$SECONDS
++until grep -aq '\[MB\] done\|PANIC:' "$L" || ! kill -0 $QP 2>/dev/null || (( SECONDS - t0 > TMO )); do sleep 5; done
++sleep 2; kill $QP 2>/dev/null; wait $QP 2>/dev/null
++fail() { echo "MBC FAIL $* (log $L)"; exit 1; }
++grep -aq 'PANIC:' "$L" && { grep -a -A12 'KERNEL PANIC' "$L" | cut -c1-160; fail "kernel panic"; }
++grep -aq '\[MB\] done' "$L" || fail "no [MB] done within ${TMO}s"
++mb() { grep -a "$1" "$L" | sed 's/.*\[MB\]/[MB]/' | head -1; }
++num() { grep -oE "$1=[0-9]+" <<<"$2" | head -1 | cut -d= -f2; }
++p2=$(mb 'phase 2 round-trips=');  [ -n "$p2" ] || fail "phase 2 did not finish"
++p4=$(mb 'pipeline zero-copy');    [ "$(num copied-bytes "$p4")" = 0 ] || fail "zero-copy pipeline copied bytes: $p4"
++p5=$(mb 'churn procs=')
++[ "$(num procs "$p5")" = "$(num captured-buf-ok "$p5")" ] || fail "churn captured bufs: $p5"
++grep -q 'LEAKS=0' <<<"$p5" || fail "churn leaks: $p5"
++p7=$(mb 'drop allocs=');          grep -q ' OK' <<<"$p7" || fail "finalizer pressure: $p7"
++nb=$(mb 'req-noboundary');        bd=$(mb 'req-boundary')
++bl=$(num bndlive "$bd"); ol=$(num otherlive "$nb"); gb=$(num gctime "$bd"); gn=$(num gctime "$nb")
++[ -n "$bl" ] && [ -n "$ol" ] && (( bl < ol )) || fail "boundary live $bl !< other $ol"
++(( gb < gn )) || fail "boundary gctime $gb !< $gn"
++p9=$(mb 'xheap reports=');        grep -q ' OK' <<<"$p9" || fail "xheap check: $p9"
++echo "MBC PASS $p2 | zero-copy copied=0 | churn $(num captured-buf-ok "$p5")/$(num procs "$p5") LEAKS=0 | drop OK | boundary live $bl vs $ol, gctime $gb vs $gn | xheap OK"

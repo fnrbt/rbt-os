@@ -1,0 +1,449 @@
+--- a/fakefch/harness/test_fch_os.sh
++++ b/fakefch/harness/test_fch_os.sh
+@@ -0,0 +1,26 @@
++#!/usr/bin/env bash
++# Claimed test (track T): the fsc OS touchpad path on the AMD FCH model
++# (os/amd_fch.fs: AMDI0010 DesignWare I2C as an ACPI platform device +
++# AMDI0030 GPIO interrupt; lpss_i2c.fs DW core; i2c_hid.fs PTP).  OS mode of
++# the amdfch hook: picasso (touchpad on I2C3) on q35, cezanne (I2C1) on pc,
++# real DSDT interrupt layout; every gesture frame through the OS input rings,
++# no model HWLINT.  Run outputs under fakehid/runs.
++set -u
++ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
++cd "$ROOT"
++G=fakehid/runs/test-fch-os-$$
++mkdir -p "$G"
++EFI=$(fakehid/osdev/build_efi.sh | tail -n 1)
++[[ -r "$EFI" ]] || { echo "FAIL: OS EFI build"; exit 1; }
++rc=0
++for run in picasso:q35 cezanne:pc; do
++    prof=${run%%:*}; mach=${run##*:}
++    W="$ROOT/$G/os-$prof-$mach"
++    OS_EFI="$EFI" WORKDIR="$W" bash harness/multi/multi.sh --mode os --machine "$mach" "amdfch:$prof" >"$W.out" 2>&1
++    r=$?
++    echo "== $prof on $mach: $(grep -E '^os +amdfch|amdfch OS' "$W.out" | tail -1)"
++    [[ -f "$W/os/amdfch/os-verdict.txt" ]] && grep -E '^[a-z0-9-]+ +FAIL' "$W/os/amdfch/os-verdict.txt" | cut -c1-300
++    [[ $r = 0 ]] || { rc=1; tail -5 "$W.out"; }
++done
++[[ $rc = 0 ]] && echo "PASS: fsc OS touchpad on AMD FCH (picasso q35 + cezanne pc)"
++exit $rc
+--- a/fakefch/multi/amdfch/host.sh
++++ b/fakefch/multi/amdfch/host.sh
+@@ -84,9 +84,31 @@
+     return $rc
+ }
+ 
+-# No OS driver for the AMD FCH blocks yet (track AP adds os/amd_gpio.fs + an
+-# MMIO variant of the DW I2C driver next).
++# OS mode (track T's drivers): os/amd_fch.fs finds the AMDI0010 controller the
++# touchpad's I2cSerialBus names and the AMDI0030 GPIO from the ACPI tables,
++# lpss_i2c.fs drives the DW core, i2c_hid.fs the HID-over-I2C PTP; judged
++# like the Intel touchpad (fakehid/harness/os_verdict.py: every gesture frame
++# through the OS input rings) plus the AMD-specific lines.  The fsc OS idles
++# without HLT (no icount time), as in fakehid/multi/touchpad.
++dev_os_env() { printf '%s\n' ICOUNT=off POST_READY_MAX=60; }
++
++dev_os_done() { echo '\[TPD\] (status:|touchpad driver not started|no HID|report descriptor read failed)'; }
++
+ dev_os_check() {
+-    grep -aq '\[AMDFCH\]' "$SERIAL_LOG" || { echo "OS has no AMD FCH driver in this EFI (no [AMDFCH] lines)"; return 77; }
+-    echo "amdfch OS: driver present, no verdict yet"; return 77
++    grep -aq '\[TPD\]' "$SERIAL_LOG" || { echo "OS has no touchpad driver in this EFI (no [TPD] lines)"; return 77; }
++    python3 -I "$HID_H/os_verdict.py" "$SERIAL_LOG" "$DEV_DIR/model.log" --json "$DEV_DIR/os-verdict.json" >"$DEV_DIR/os-verdict.txt"
++    local rc=$?
++    # the touchpad's controller (_UID = profile's first + tp-bus) and its GPIO pin
++    local uid0; [[ $FCH_PROFILE = picasso ]] && uid0=2 || uid0=0
++    local want="I2C$((uid0 + FCH_TP_BUS))" amd=PASS
++    grep -aqE "\[I2C\] AMD AMDI0010 $want mmio=0x$(printf %08x $((FCH_I2C_BASE + FCH_TP_BUS * 0x1000)))" "$SERIAL_LOG" || amd=FAIL
++    grep -aqE '\[AGPIO\] ACPI: AMDI0030 mmio=0xfed81500 gsi=[0-9]+ pin=9\b' "$SERIAL_LOG" || amd=FAIL
++    grep -aqE '\[TPD\] irq: .* level .*\(AMD GPIO controller, touchpad on its pin\) routed' "$SERIAL_LOG" || amd=FAIL
++    printf '%-9s %s  %s\n' amd $amd "$want at the touchpad's I2cSerialBus, AMDI0030 pin 9 level on the GPIO line" >>"$DEV_DIR/os-verdict.txt"
++    [[ $amd = PASS ]] || rc=1
++    cat "$DEV_DIR/os-verdict.txt"
++    local s; s=$(sed -n 's/^gestures *\(PASS\|FAIL\) *//p' "$DEV_DIR/os-verdict.txt")
++    if [[ $rc = 0 ]]; then echo "amdfch OS ($FCH_PROFILE, $FCH_LINES irq): $want + AMD GPIO pin 9, $s"
++    else echo "amdfch OS FAIL: $(grep -E '^[a-z0-9-]+ +FAIL' "$DEV_DIR/os-verdict.txt" | awk '{print $1}' | paste -sd, -)"; fi
++    return $rc
+ }
+--- a/fakehid/harness/os_verdict.py
++++ b/fakehid/harness/os_verdict.py
+@@ -38,8 +38,9 @@
+     acpi = re.search(r"\[TPD\] ACPI: (.*)", serial)
+     want = "(ELAN protocol)" if a.pad == "elan" else "PNP0C50"
+     check("discover", acpi and "i2c=0x" in acpi.group(1) and want in acpi.group(1), acpi.group(1) if acpi else "no [TPD] ACPI line")
+-    i2c = re.search(r"\[I2C\] (LPSS .*)", serial)
+-    check("lpss", i2c, i2c.group(1) if i2c else "no [I2C] LPSS line: " +
++    # the controller: Intel LPSS (PCI) or AMD AMDI0010 (ACPI platform device)
++    i2c = re.search(r"\[I2C\] ((?:LPSS|AMD AMDI0010) .*)", serial)
++    check("lpss", i2c, i2c.group(1) if i2c else "no [I2C] LPSS/AMD controller line: " +
+           "; ".join(re.findall(r"\[I2C\] (.*)", serial)[:2]))
+     if a.pad == "elan":
+         rs = re.search(r"\[ELAN\] reset: (.*)", serial)
+@@ -62,7 +63,8 @@
+     check("irq", irq and "routed" in irq.group(1) and "NOT" not in irq.group(1), irq.group(1) if irq else "no [TPD] irq line")
+     lint = [l for l in model.splitlines() if "HWLINT" in l]
+     passed = None
+-    for passed in re.finditer(r"\[fakehid\] (PASS|FAIL) (.*)", model):
++    # fakehid's own end line, or the fakefch model's (same fakehid devices inside)
++    for passed in re.finditer(r"(?:\[fakehid\]|fakefch:) (PASS|FAIL) (.*)", model):
+         pass
+     check("model", not lint and passed and passed.group(1) == "PASS",
+           (passed.group(0) if passed else "no PASS/FAIL line (model still running?)") + ("; " + " | ".join(lint[:4]) if lint else ""))
+--- a/os/amd_fch.fs
++++ b/os/amd_fch.fs
+@@ -0,0 +1,212 @@
++[<AutoOpen>]
++module AmdFch
++
++// ============================================================================
++// AMD FCH blocks for the touchpad path (Ryzen laptops: Raven/Picasso,
++// Renoir/Cezanne), found by a static scan of the ACPI tables like the Intel
++// LPSS/PCH ones (acpi_scan.fs):
++//
++// AMDI0010: DesignWare I2C as an ACPI platform device (no PCI function, no
++//   LPSS private space). The controller is the one the touchpad's
++//   I2cSerialBus resource source names (\_SB.I2Cn); its MMIO base is the
++//   Memory32Fixed in that device's _CRS. Input clock 150 MHz (Linux
++//   acpi_apd wt_i2c_desc). The DW core is driven by lpss_i2c.fs (polled
++//   transfers, INTR_MASK 0, so the controller's own Interrupt() is unused).
++// AMDI0030: the GPIO controller (Linux pinctrl-amd). One register per pin
++//   at base + pin * 4: LEVEL_TRIG bit 8, ACTIVE_LEVEL 10:9 (1 = low),
++//   INTERRUPT_ENABLE bit 11, INTERRUPT_MASK (deliver) bit 12,
++//   INTERRUPT_STS bit 28 and WAKE_STS bit 29 (both W1C). WAKE_INT_MASTER at
++//   0xfc: EOI bit 29. All pins share the controller's Interrupt() GSI.
++//
++// int32-clean (os/addr.fs): AML bytes are KPtr, register windows MmioBase,
++// _CRS bases PAddr. The not-yet-ported int APIs (acpi_scan.fs tables and
++// device extent, lpss_i2c.fs i2cBar, page.fs identity map) are crossed only
++// in the helpers marked LEGACY, which go when those files are ported.
++// ============================================================================
++
++let amdi0010 : int[] = [| 0x41; 0x4D; 0x44; 0x49; 0x30; 0x30; 0x31; 0x30; 0x00 |]
++let amdi0030 : int[] = [| 0x41; 0x4D; 0x44; 0x49; 0x30; 0x30; 0x33; 0x30; 0x00 |]
++
++// LEGACY crossings to int-typed APIs (acpi_scan.fs, page.fs, lpss_i2c.fs)
++let amdTable (i: int) : KPtr = kptrOf (int64 tpdTables.[i])
++let amdDevStart () : KPtr = kptrOf (int64 devStart)
++let amdDevEnd () : KPtr = kptrOf (int64 devEnd)
++let amdEnclosing (t: KPtr) (p: KPtr) = amlEnclosingDevice (int t) (int p)
++let amdMatch (p: KPtr) (pat: int[]) = amlMatch (int p) pat
++let amdMapMmio (p: PAddr) (bytes: int) : MmioBase =
++    let _ = pageMapIdentityRange (int p) bytes
++    mmioOf (int64 p)
++let amdUseI2cBar (m: MmioBase) = i2cBar <- int m
++
++// a NUL-terminated "AMDI00x0" string at p (AML String prefix 0x0D)
++let amdHidAt (p: KPtr) (pat: int[]) = if kRd8 p 0 = 0x0D && amdMatch (kAdd p 1) pat = 1 then 1 else 0
++
++// first Memory32Fixed (86 09 00 rw base len) in the current device body
++let amdMem32 () : PAddr =
++    let e = amdDevEnd ()
++    let mutable b = 0L
++    let mutable p = amdDevStart ()
++    while b = 0L && kDiff e p > 0L do
++        if kRd8 p 0 = 0x86 && kRd16 p 1 = 9 then b <- int64 (kRd32 p 4) &&& 0xFFFFFFFFL
++        p <- kAdd p 1
++    paddrOf b
++
++// NameSeg of the device found by amlEnclosingDevice (DeviceOp PkgLength NameSeg)
++let amdDevName () = kRd32 (amdDevStart ()) (2 + amlPkgBytes)
++
++// --- AMDI0010 I2C controller -------------------------------------------------
++let mutable amdI2cName = 0         // NameSeg as a little-endian int
++let mutable amdI2cBase = paddrOf 0L
++
++// the AMDI0010 device whose NameSeg is `want`
++let amdI2cScanTable (t: KPtr) (want: int) =
++    let e = kAdd t (kRd32 t 4 - 10)
++    let mutable p = kAdd t 36
++    while int64 amdI2cBase = 0L && kDiff e p > 0L do
++        if amdHidAt p amdi0010 = 1 then
++            amdEnclosing t p
++            if devStart <> 0 && amdDevName () = want then
++                amdI2cName <- want
++                amdI2cBase <- amdMem32 ()
++        p <- kAdd p 1
++
++let amdPutSeg (v: int) =
++    let mutable k = 0
++    while k < 4 do
++        putc ((v >>> (8 * k)) &&& 0xFF)
++        k <- k + 1
++
++let amdI2cReport (m: MmioBase) =
++    putS "[I2C] AMD AMDI0010 "
++    amdPutSeg amdI2cName
++    putS " mmio="
++    putx32 (int (int64 amdI2cBase &&& 0xFFFFFFFFL))
++    putS " comp="
++    putx32 (mmioRd32 m DW_COMP_VERSION)
++    putS " fifo="
++    putd i2cFifo
++    putS " clk=150MHz fs-hcnt="
++    putd i2cFsHcnt
++    putS " fs-lcnt="
++    putd i2cFsLcnt
++    putS " sda-hold="
++    putx32 i2cSdaHold
++    nl ()
++
++// Fast mode counts for 150 MHz as Linux i2c_dw_scl_hcnt/lcnt computes them
++// (tHIGH 600 + tf 300 ns, tLOW 1300 + tf 300 ns); SDA hold as
++// i2c_dw_set_sda_hold: keep the reset value, add an RX hold of 1 on cores
++// >= 1.11a. Then the common DW init.
++let amdI2cInit (m: MmioBase) =
++    i2cFsHcnt <- 132
++    i2cFsLcnt <- 239
++    let mutable hold = mmioRd32 m DW_SDA_HOLD
++    if mmioRd32 m DW_COMP_VERSION >= 0x3131312A && (hold &&& 0xFF0000) = 0 then hold <- hold ||| 0x10000
++    i2cSdaHold <- hold
++    i2cRBuf <- pageAllocContiguous 2
++    i2cInit ()
++    amdI2cReport m
++
++// Bring up the AMDI0010 controller named by the touchpad's resource source
++// (srcEnd = its terminating NUL). 0 = not an AMD platform controller (quiet:
++// the LPSS path is tried next), 1 = ready.
++let amdI2cStart (srcEnd: KPtr) =
++    if int64 srcEnd = 0L then 0
++    else
++        if tpdTableCount = 0 then tpdCollectTables ()
++        let want = kRd32 srcEnd (-4)
++        let mutable i = 0
++        while int64 amdI2cBase = 0L && i < tpdTableCount do
++            amdI2cScanTable (amdTable i) want
++            i <- i + 1
++        if int64 amdI2cBase = 0L then 0
++        else
++            let m = amdMapMmio amdI2cBase 0x1000
++            if mmioRd32 m DW_COMP_TYPE <> 0x44570140 then
++                putS "[I2C] AMD AMDI0010 does not answer (COMP_TYPE)\n"
++                0
++            else
++                amdUseI2cBar m
++                amdI2cInit m
++                1
++
++// --- AMDI0030 GPIO -------------------------------------------------------------
++let mutable agPhys = paddrOf 0L
++let mutable agMmio = mmioOf 0L
++let mutable agGsi = -1
++let mutable agLevel = 1
++let mutable agLow = 1
++let mutable agPinOff = 0           // register offset of the touchpad's pin
++let mutable agOn = 0               // 1 = the touchpad's pin is set up here
++
++let agScanIrq () =
++    let e = amdDevEnd ()
++    let mutable p = amdDevStart ()
++    while agGsi < 0 && kDiff e p > 0L do
++        if kRd8 p 0 = 0x89 && kRd16 p 1 >= 6 then
++            let fl = kRd8 p 3
++            agLevel <- if (fl &&& 2) <> 0 then 0 else 1
++            agLow <- if (fl &&& 4) <> 0 then 1 else 0
++            agGsi <- kRd32 p 5
++        p <- kAdd p 1
++
++let agScanTable (t: KPtr) =
++    let e = kAdd t (kRd32 t 4 - 10)
++    let mutable p = kAdd t 36
++    while int64 agPhys = 0L && kDiff e p > 0L do
++        if amdHidAt p amdi0030 = 1 then
++            amdEnclosing t p
++            if devStart <> 0 then
++                agPhys <- amdMem32 ()
++                agScanIrq ()
++        p <- kAdd p 1
++
++// Pin as a level/edge, active-low/high interrupt, enabled and delivered,
++// stale status cleared (pinctrl-amd irq_set_type + irq_enable/unmask).
++let agConfigPin (level: int) (low: int) =
++    let old = mmioRd32 agMmio agPinOff
++    let mutable v = old &&& ~~~(0x1F <<< 8) &&& ~~~(1 <<< 29)
++    if level = 1 then v <- v ||| (1 <<< 8)
++    if low = 1 then v <- v ||| (1 <<< 9)
++    v <- v ||| (1 <<< 11) ||| (1 <<< 12) ||| (1 <<< 28)
++    mmioWr32 agMmio agPinOff v
++    putS "[AGPIO] pin reg "
++    putx32 old
++    putS " -> "
++    putx32 (mmioRd32 agMmio agPinOff)
++    nl ()
++
++// 1 = the pin's interrupt reaches agGsi; 0 = no AMDI0030 controller (quiet)
++// or an unusable pin.
++let agSetup (pin: int) (level: int) (low: int) =
++    if tpdTableCount = 0 then tpdCollectTables ()
++    let mutable i = 0
++    while int64 agPhys = 0L && i < tpdTableCount do
++        agScanTable (amdTable i)
++        i <- i + 1
++    if int64 agPhys = 0L then 0
++    else
++        putS "[AGPIO] ACPI: AMDI0030 mmio="
++        putx32 (int (int64 agPhys &&& 0xFFFFFFFFL))
++        putS " gsi="
++        putd agGsi
++        putS " pin="
++        putd pin
++        nl ()
++        // pin registers below WAKE_INT_MASTER (0xfc) and from 0x100 up to the
++        // WAKE_INT_STATUS words (0x2f8)
++        if pin < 0 || pin = 63 || pin * 4 >= 0x2F0 || agGsi < 0 then
++            putS "[AGPIO] pin unusable\n"
++            0
++        else
++            agMmio <- amdMapMmio agPhys 0x400
++            agPinOff <- pin * 4
++            agConfigPin level low
++            agOn <- 1
++            1
++
++// After the device was drained: clear the pin's status (W1C; a level pin
++// that is still asserted latches again), then EOI the controller.
++let agAck () =
++    mmioWr32 agMmio agPinOff (mmioRd32 agMmio agPinOff)
++    mmioWr32 agMmio 0xFC (mmioRd32 agMmio 0xFC ||| (1 <<< 29))
+--- a/os/elan_i2c.fs
++++ b/os/elan_i2c.fs
+@@ -227,6 +227,7 @@
+     let mutable more = 1
+     let mutable g = 0
+     while more = 1 && g < 16 do
++        inputBackoff ()
+         more <- elanReadReport ()
+         g <- g + 1
+     tpdIrqDone ()
+--- a/os/files.txt
++++ b/os/files.txt
+@@ -65,6 +65,7 @@
+ os/acpi_scan.fs
+ os/lpss_i2c.fs
+ os/pch_gpio.fs
++os/amd_fch.fs
+ os/i2c_hid.fs
+ os/elan_i2c.fs
+ os/touchpad.fs
+--- a/os/i2c_hid.fs
++++ b/os/i2c_hid.fs
+@@ -35,6 +35,7 @@
+ let mutable tpdIrqLow = 1         // 1 active low
+ let mutable tpdGpioPin = -1
+ let mutable tpdCtrlDevfn = -1     // controller devfn from the resource source (QEMU \_SB.PCI0.Sxx)
++let mutable tpdCtrlSrcEnd = 0     // AML address of the resource source's NUL (AMD: \_SB.I2Cn)
+ let mutable tpdAcpiVia = 0        // 0 not found, 1 string _HID/_CID, 2 EISAID
+ let mutable tpdAcpiTable = 0
+ 
+@@ -49,6 +50,7 @@
+     let mutable e = s
+     while ptrRead8 e <> 0 && e < s + 64 do
+         e <- e + 1
++    if e - s >= 4 && ptrRead8 e = 0 then tpdCtrlSrcEnd <- e
+     if e - s >= 4 && ptrRead8 (e - 3) = 0x53 && ptrRead8 (e - 4) = 0x2E then
+         let hexv (c: int) = if c >= 0x41 then c - 0x41 + 10 else c - 0x30
+         tpdCtrlDevfn <- (hexv (ptrRead8 (e - 2)) <<< 4) ||| hexv (ptrRead8 (e - 1))
+@@ -467,6 +469,9 @@
+ let le32 (v: int) (k: int) = (v >>> (8 * k)) &&& 0xFF
+ 
+ // push rax; push rcx; [flag] = 1; IOAPIC[sel] |= MASK; [EOI] = 0; pop; iretq
++// The IOAPIC index register (IOREGSEL) is saved and restored around the mask:
++// the interrupt can land between another ioapicWrite's index and data writes,
++// which would otherwise write that value into this entry (1-CPU stalls).
+ let tpdBuildIsr (pg: int) (flag: int) (sel: int) =
+     let eoi = (0xFEE <<< 20) + 0xB0
+     let io = ioapicBase
+@@ -483,10 +488,12 @@
+                   0xB9; 0x01; 0x00; 0x00; 0x00             // mov ecx, PROC_READY
+                   0xF0; 0x0F; 0xB1; 0x0A                   // lock cmpxchg [rdx], ecx
+                   0xB9; le32 io 0; le32 io 1; le32 io 2; le32 io 3
++                  0x8B; 0x11                               // mov edx, [rcx]: save IOREGSEL
+                   0xC7; 0x01; le32 sel 0; le32 sel 1; le32 sel 2; le32 sel 3
+                   0x8B; 0x41; 0x10
+                   0x0D; 0x00; 0x00; 0x01; 0x00
+                   0x89; 0x41; 0x10
++                  0x89; 0x11                               // mov [rcx], edx: restore it
+                   0xB9; le32 eoi 0; le32 eoi 1; le32 eoi 2; le32 eoi 3
+                   0x31; 0xC0
+                   0x89; 0x01
+@@ -530,20 +537,22 @@
+     putx8 tpdVector
+     if level = 1 then putS " level" else putS " edge"
+     if low = 1 then putS " active-low" else putS " active-high"
+-    if tpdIrqKind = 2 then putS " (PCH GPIO controller, touchpad on its pad)"
++    if tpdIrqKind = 2 && agOn = 1 then putS " (AMD GPIO controller, touchpad on its pin)"
++    if tpdIrqKind = 2 && agOn = 0 then putS " (PCH GPIO controller, touchpad on its pad)"
+     if tpdIrqOn = 1 then putS " routed\n" else putS " NOT routed (polling)\n"
+ 
+ let tpdIrqSetup () =
+     if tpdIrqKind = 1 then tpdRouteGsi tpdGsi tpdIrqLevel tpdIrqLow
+     if tpdIrqKind = 2 then
+-        if gpioSetup tpdGpioPin tpdIrqLevel tpdIrqLow = 1 then tpdRouteGsi gpioGsi gpioIrqLevel gpioIrqLow
++        if agSetup tpdGpioPin tpdIrqLevel tpdIrqLow = 1 then tpdRouteGsi agGsi agLevel agLow
++        elif gpioSetup tpdGpioPin tpdIrqLevel tpdIrqLow = 1 then tpdRouteGsi gpioGsi gpioIrqLevel gpioIrqLow
+         else putS "[TPD] irq: GpioInt pin unusable, polling\n"
+ 
+ // After the device was drained: GPIO mode acks the pad (level: re-latches if
+ // the device still asserts), then the IOAPIC entry is unmasked.
+ let tpdIrqDone () =
+     if tpdIrqKind = 2 then
+-        gpioAck ()
++        if agOn = 1 then agAck () else gpioAck ()
+         gpEvents <- gpEvents + 1
+     tpdUnmask ()
+ 
+@@ -653,6 +662,7 @@
+     let mutable more = 1
+     let mutable g = 0
+     while more = 1 && g < 64 do
++        inputBackoff ()
+         more <- tpdReadInput ()
+         g <- g + 1
+     tpdIrqDone ()
+@@ -751,7 +761,9 @@
+ let tpdInit () =
+     tpdDiscover ()
+     lpssWantDevfn <- tpdCtrlDevfn
+-    if lpssI2cStart () = 0 then 0
++    // an AMDI0010 platform controller named by the resource source, else LPSS
++    let ctl = if amdI2cStart (kptrOf (int64 tpdCtrlSrcEnd)) = 1 then 1 else lpssI2cStart ()
++    if ctl = 0 then 0
+     elif tpdAcpiVia = 3 then 2      // ELAN native protocol: elan_i2c.fs takes over
+     else
+         hidInBuf <- i2cRBuf
+--- a/os/input.fs
++++ b/os/input.fs
+@@ -162,6 +162,34 @@
+             ptrWrite64 (procDesc waiter + procState) PROC_READY
+         spinUnlock schedLock
+ 
++// Producer backpressure: a burst producer (a touchpad draining a backlog of
++// reports) yields while some frame consumer's ring (subscribed to SYN) has
++// room for less than about two frames (32 events, or half of a small
++// ring), so the consumer runs before events have to be dropped.  No yields in
++// the steady state; rings that never see SYN (key/switch-only consumers) are
++// not looked at.  Bounded: a stalled consumer delays the producer by at most
++// 32 yields per call, after which events drop (and are counted) as before.
++let inputLowRoom = 128            // ring words (32 events)
++
++let inputTight () =
++    let mutable tight = 0
++    let mutable i = 0
++    while i < inputSubCount do
++        if (inputSubMask.[i] &&& (1 <<< INPUT_SYN)) <> 0 then
++            let rb = inputSubRing.[i]
++            let cap = ptrRead32 (rb + 8)
++            let used = (ptrRead32 rb - ptrRead32 (rb + 4)) &&& (cap - 1)
++            let low = if cap / 2 < inputLowRoom then cap / 2 else inputLowRoom
++            if cap - 1 - used < low then tight <- 1
++        i <- i + 1
++    tight
++
++let inputBackoff () =
++    let mutable g = 0
++    while g < 32 && inputTight () = 1 do
++        yield_ ()
++        g <- g + 1
++
+ let inputPost (kind: int) (dev: int) (code: int) (value: int) =
+     let w0 = ((kind &&& 0xFF) <<< 24) ||| ((dev &&& 0xFF) <<< 16) ||| (code &&& 0xFFFF)
+     let tsc = cpuRdtsc ()

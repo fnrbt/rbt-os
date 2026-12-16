@@ -1,0 +1,49 @@
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackG3/mtlbase/Tests.fs	2026-12-16 11:42:55.136896014 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackG3/mtree/fakegpu/Core/Tests/Tests.fs	2026-12-16 05:23:16.560976758 -0800
+@@ -557,6 +557,38 @@
+ let sdiPp (a: uint32) (v: uint32) = [| (0x20u <<< 23) ||| 2u; a; 0u; v |]
+ let bbStart (ppgtt: bool) (a: uint32) = [| (0x31u <<< 23) ||| (if ppgtt then 1u <<< 8 else 0u) ||| 1u; a; 0u |]
+ 
++let testUpdateGtt () =
++    // MI_UPDATE_GTT (i915 gen8_ggtt_bind_ptes, MTL): dw0 length = 2 * entries, dw1 = GGTT
++    // address of the first entry, then PTE qwords.  The SDI after it goes through the
++    // new entries (no stale TLB).  From a PPGTT batch it is privileged: no effect.
++    let r = GtRig()
++    let h = r.H
++    let pte (p: int) = 0x20000000UL + uint64 (p * 4096) ||| 1UL
++    let upd (idx: int) (ps: int list) =
++        [| yield (0x23u <<< 23) ||| uint32 (2 * ps.Length); yield uint32 idx <<< 12
++           for p in ps do yield uint32 (pte p); yield uint32 (pte p >>> 32) |]
++    // The batch (PPGTT va 0x1000) tries to map index 0x300.
++    Array.concat [ upd 0x300 [ 42 ]; [| MI_BBE |] ] |> Array.iteri (fun i v -> r.VaPut (0x1000 + 4 * i) v)
++    let ring = Array.concat [ sdiGgtt 0x200000u 0x1111u      // index 0x200: not mapped yet
++                              upd 0x200 [ 40; 41 ]
++                              sdiGgtt 0x201004u 0x2222u
++                              sdiGgtt 0x200008u 0x3333u
++                              bbStart true 0x1000u
++                              [| MI_NOOP |] ]
++    r.Ring 8 ring
++    r.Image 3 8 0 (ring.Length * 4)
++    r.Submit 0x2000 (r.Desc 2 5) 0UL
++    r.Run 100_000L
++    let gg = h.Model.State.Ggtt
++    checkEq "update_gtt entries" (0x20000000UL + 40UL * 4096UL, 0x20000000UL + 41UL * 4096UL) (gg.[0x200L], gg.[0x201L])
++    checkEq "update_gtt gsm copy" (uint32 (pte 41)) (h.R32(I915_GGTT_BASE + 0x201 * 8))
++    checkEq "update_gtt write via new entry" 0x2222u (r.Get 41 1)
++    checkEq "update_gtt write via new entry 2" 0x3333u (r.Get 40 2)
++    checkEq "update_gtt earlier write not redirected" 0u (r.Get 40 0)
++    check "update_gtt from ppgtt batch dropped" (not (gg.ContainsKey 0x300L))
++    checkEq "update_gtt ring done" (h.R32 0x2030) (h.R32 0x2034)
++    checkEq "update_gtt no engine error" 0u (h.R32 0x20B0)
++
+ let testGt () =
+     // 1. Ring with SDI + PIPE_CONTROL + USER_INTERRUPT; promote/complete CSB; IIR selector handshake.
+     let r = GtRig()
+@@ -2330,6 +2362,7 @@
+     testThreads ()
+     testClock ()
+     testGt ()
++    testUpdateGtt ()
+     testBlt ()
+     testTlbInv ()
+     testCompute ()

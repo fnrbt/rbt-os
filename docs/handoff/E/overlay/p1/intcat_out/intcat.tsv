@@ -1,0 +1,751 @@
+file	line	kind	name	cat	conf	why
+cap_stub.fs	22	ann:param	x	i32	med	name~i32
+cap_stub.fs	22	ann:param	y	i32	med	name~i32
+cap_stub.fs	22	ann:param	w	i32	med	name~i32
+cap_stub.fs	22	ann:param	h	i32	high	buf handle (gen<<16|idx)
+cap_stub.fs	27	ann:param	x	i32	med	name~i32
+cap_stub.fs	27	ann:param	y	i32	med	name~i32
+cap_stub.fs	32	ann:param	x	i32	med	name~i32
+cap_stub.fs	32	ann:param	sy	i32	low	default
+cap_stub.fs	36	ann:param	a	i32	med	name~i32
+cap_stub.fs	36	ann:param	stride	i32	low	default
+cap_stub.fs	36	ann:param	w	i32	med	name~i32
+cap_stub.fs	36	ann:param	h	i32	high	buf handle (gen<<16|idx)
+cap_stub.fs	36	ann:param	f	i32	low	default
+cap_stub.fs	91	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+cap_stub.fs	91	ann:param	o	i32	low	default
+cap_stub.fs	91	ptrread64	s	addr?	low	target s
+cap_stub.fs	92	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+cap_stub.fs	92	ann:param	o	i32	low	default
+cap_stub.fs	92	ann:param	v	wide	low	shift>=32,name~i32
+cap_stub.fs	92	ptrwrite64	s	addr?	low	target s
+cap_stub.fs	94	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+cap_stub.fs	94	ann:param	rc	i32	med	name~i32
+cap_stub.fs	103	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+cap_stub.fs	111	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+cap_stub.fs	111	ann:param	reason	i32	low	default
+cap_stub.fs	127	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+cap_stub.fs	127	ann:param	msg	addr	med	name~addr
+cap_stub.fs	166	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+cap_stub.fs	175	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+cap_stub.fs	178	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+cap_stub.fs	218	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+cap_stub.fs	218	ann:param	msg	addr	med	name~addr
+cap_stub.fs	237	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+cap_stub.fs	237	ann:param	msg	addr	med	name~addr
+cap_stub.fs	245	ann:param	ctl	i32	low	default
+cap_stub.fs	259	shift40	<<< 40	wide	med	packed/64-bit value
+cap_stub.fs	263	shift40	>>> 40	wide	med	packed/64-bit value
+cap_stub.fs	263	shift40	<<< 40	wide	med	packed/64-bit value
+enc_proto.fs	43	ann:param	kind	i32	med	name~i32
+enc_proto.fs	43	ann:param	size	i32	med	name~i32
+enc_proto.fs	43	ann:param	hash	wide	high	shift>=32,name~wide,name~i32
+enc_proto.fs	43	shift32	<<< 32	wide	med	packed/64-bit value
+enc_proto.fs	44	ann:param	m	addr	high	from-addr-src,name~addr
+enc_proto.fs	44	ptrread64	msgPayload	addr?	low	target msgPayload
+enc_proto.fs	46	ann:param	m	addr	high	from-addr-src,name~addr
+enc_proto.fs	46	ann:param	hdr	addr	low	name~addr,name~i32
+enc_proto.fs	46	ptrread64	msgPayload	addr?	low	target msgPayload
+enc_proto.fs	48	ann:param	hdr	addr	low	name~addr,name~i32
+enc_proto.fs	50	ptrwrite64	msgPayload	addr?	low	target msgPayload
+enc_proto.fs	58	ann:field	Pid	i32	med	name~i32
+enc_proto.fs	59	ann:field	Pad	i32	low	default
+enc_proto.fs	69	ann:field	Pid	i32	med	name~i32
+enc_proto.fs	70	ann:field	Flags	i32	med	name~i32
+enc_proto.fs	74	ann:field	W	i32	med	name~i32
+enc_proto.fs	75	ann:field	H	i32	med	name~i32
+enc_proto.fs	76	ann:field	FpsN	i32	low	default
+enc_proto.fs	77	ann:field	FpsD	i32	low	default
+enc_proto.fs	78	ann:field	Qp	addr	med	name~addr
+enc_proto.fs	79	ann:field	Gop	i32	med	name~i32
+enc_proto.fs	80	ann:field	Profile	i32	low	default
+enc_proto.fs	81	ann:field	InFmt	i32	low	default
+enc_proto.fs	82	ann:field	RcMode	i32	med	name~i32
+enc_proto.fs	83	ann:field	BitrateKbps	i32	med	name~i32
+enc_proto.fs	84	ann:field	MaxKbps	i32	low	default
+enc_proto.fs	85	ann:field	Pad	i32	low	default
+enc_proto.fs	95	ann:field	Sid	i32	med	name~i32
+enc_proto.fs	96	ann:field	Fmt	i32	low	default
+enc_proto.fs	99	ann:field	W	i32	med	name~i32
+enc_proto.fs	100	ann:field	H	i32	med	name~i32
+enc_proto.fs	101	ann:field	Stride	i32	low	default
+enc_proto.fs	102	ann:field	Flags	i32	med	name~i32
+enc_proto.fs	103	ann:field	Dx	i32	med	name~i32
+enc_proto.fs	104	ann:field	Dy	i32	med	name~i32
+enc_proto.fs	105	ann:field	Dw	i32	low	default
+enc_proto.fs	106	ann:field	Dh	i32	low	default
+enc_proto.fs	116	ann:field	Sid	i32	med	name~i32
+enc_proto.fs	117	ann:field	Pad	i32	low	default
+enc_proto.fs	127	ann:field	Sid	i32	med	name~i32
+enc_proto.fs	128	ann:field	RcMode	i32	med	name~i32
+enc_proto.fs	129	ann:field	BitrateKbps	i32	med	name~i32
+enc_proto.fs	130	ann:field	MaxKbps	i32	low	default
+enc_proto.fs	131	ann:field	Qp	addr	med	name~addr
+enc_proto.fs	132	ann:field	Pad	i32	low	default
+enc_proto.fs	142	ann:field	Backend	i32	low	default
+enc_proto.fs	143	ann:field	Hw	i32	med	name~i32
+enc_proto.fs	144	ann:field	Profiles	i32	low	default
+enc_proto.fs	145	ann:field	InFmts	i32	low	default
+enc_proto.fs	146	ann:field	RcModes	i32	med	name~i32
+enc_proto.fs	147	ann:field	MaxW	i32	low	default
+enc_proto.fs	148	ann:field	MaxH	i32	low	default
+enc_proto.fs	149	ann:field	MaxFps	i32	low	default
+enc_proto.fs	150	ann:field	MinQp	i32	low	default
+enc_proto.fs	151	ann:field	MaxQp	i32	low	default
+enc_proto.fs	152	ann:field	Depth	i32	med	name~i32
+enc_proto.fs	153	ann:field	MaxSess	i32	low	default
+enc_proto.fs	163	ann:field	Sid	i32	med	name~i32
+enc_proto.fs	164	ann:field	Backend	i32	low	default
+enc_proto.fs	165	ann:field	Depth	i32	med	name~i32
+enc_proto.fs	166	ann:field	Profile	i32	low	default
+enc_proto.fs	167	ann:field	RcMode	i32	med	name~i32
+enc_proto.fs	168	ann:field	BitrateKbps	i32	med	name~i32
+enc_proto.fs	169	ann:field	Qp	addr	med	name~addr
+enc_proto.fs	170	ann:field	Pad	i32	low	default
+enc_proto.fs	180	ann:field	Sid	i32	med	name~i32
+enc_proto.fs	181	ann:field	Seq	i32	low	default
+enc_proto.fs	184	ann:field	Len	i32	med	name~i32
+enc_proto.fs	185	ann:field	Type	i32	low	default
+enc_proto.fs	186	ann:field	Intra	i32	low	default
+enc_proto.fs	187	ann:field	Inter	i32	low	default
+enc_proto.fs	188	ann:field	Skip	i32	low	default
+enc_proto.fs	189	ann:field	Qp	addr	med	name~addr
+enc_proto.fs	199	ann:field	Sid	i32	med	name~i32
+enc_proto.fs	200	ann:field	Frames	addr	med	name~addr
+enc_proto.fs	202	ann:field	Reason	i32	low	default
+enc_proto.fs	203	ann:field	Pad	i32	low	default
+enc_proto.fs	213	ann:field	Rc	i32	med	name~i32
+enc_proto.fs	214	ann:field	Frames	addr	med	name~addr
+enc_proto.fs	216	ann:field	Dropped	i32	low	default
+enc_proto.fs	217	ann:field	Backend	i32	low	default
+enc_qemu.fs	55	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_qemu.fs	55	ann:param	o	addr	high	from-addr-src
+enc_qemu.fs	55	ptrread64	s	addr?	low	target s
+enc_qemu.fs	56	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_qemu.fs	56	ann:param	o	addr	high	from-addr-src
+enc_qemu.fs	56	ann:param	v	wide	low	shift>=32,name~i32
+enc_qemu.fs	56	ptrwrite64	s	addr?	low	target s
+enc_qemu.fs	57	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_qemu.fs	57	ann:param	o	addr	high	from-addr-src
+enc_qemu.fs	57	shift32	<<< 32	addr	med	64-bit split/pack
+enc_qemu.fs	58	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_qemu.fs	58	ann:param	o	addr	high	from-addr-src
+enc_qemu.fs	58	ann:param	v	wide	low	shift>=32,name~i32
+enc_qemu.fs	59	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_qemu.fs	59	ann:param	o	addr	high	from-addr-src
+enc_qemu.fs	59	ptrread64	qsG	addr?	low	target qsG
+enc_qemu.fs	60	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_qemu.fs	60	ann:param	o	addr	high	from-addr-src
+enc_qemu.fs	60	ann:param	v	wide	low	shift>=32,name~i32
+enc_qemu.fs	60	ptrwrite64	qsG	addr?	low	target qsG
+enc_qemu.fs	64	shift32	<<< 32	wide	med	packed/64-bit value
+enc_qemu.fs	64	shift40	<<< 40	wide	med	packed/64-bit value
+enc_qemu.fs	64	shift48	<<< 48	wide	med	packed/64-bit value
+enc_qemu.fs	64	shift56	<<< 56	wide	med	packed/64-bit value
+enc_qemu.fs	78	ptrread64	bar	addr?	low	target bar
+enc_qemu.fs	79	ptrread64	bar	addr?	low	target bar
+enc_qemu.fs	84	ann:param	ring	addr	med	name~addr
+enc_qemu.fs	84	ann:param	m	addr	med	name~addr
+enc_qemu.fs	88	ann:param	resp	i32	low	default
+enc_qemu.fs	88	ann:param	sid	i32	med	name~i32
+enc_qemu.fs	88	ann:param	rc	i32	med	name~i32
+enc_qemu.fs	88	ann:param	kbps	i32	low	default
+enc_qemu.fs	88	ann:param	qp	addr	med	name~addr
+enc_qemu.fs	88	ann:param	prof	i32	low	default
+enc_qemu.fs	102	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_qemu.fs	102	ann:param	msg	addr	med	name~addr
+enc_qemu.fs	125	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_qemu.fs	125	ann:param	want	i32	low	default
+enc_qemu.fs	125	ann:param	us	wide	med	name~wide
+enc_qemu.fs	133	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_qemu.fs	133	ann:param	msg	addr	med	name~addr
+enc_qemu.fs	199	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_qemu.fs	199	ann:param	pts	addr	high	from-addr-src
+enc_qemu.fs	215	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_qemu.fs	215	ann:param	msg	addr	med	name~addr
+enc_qemu.fs	233	ptrwrite64	dst	addr?	low	target dst
+enc_qemu.fs	234	ptrwrite64	dst	addr?	low	target dst
+enc_qemu.fs	249	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_qemu.fs	257	shift32	<<< 32	wide	med	packed/64-bit value
+enc_qemu.fs	258	shift32	<<< 32	wide	med	packed/64-bit value
+enc_qemu.fs	263	ptrread64	p	addr?	low	target p
+enc_qemu.fs	296	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_qemu.fs	296	ann:param	reason	i32	low	default
+enc_qemu.fs	317	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_qemu.fs	328	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_qemu.fs	328	ann:param	msg	addr	med	name~addr
+enc_qemu.fs	341	ann:param	conn	i32	low	default
+enc_qemu.fs	341	ann:param	bar	addr	high	ptr-arg,name~addr
+enc_qemu.fs	341	ann:param	nap	i32	med	name~i32
+enc_qemu.fs	355	shift40	<<< 40	wide	med	packed/64-bit value
+enc_qemu.fs	358	shift40	>>> 40	wide	med	packed/64-bit value
+enc_qemu.fs	358	shift40	<<< 40	wide	med	packed/64-bit value
+enc_sw.fs	53	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_sw.fs	53	ann:param	o	addr	high	from-addr-src
+enc_sw.fs	53	ptrread64	s	addr?	low	target s
+enc_sw.fs	54	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_sw.fs	54	ann:param	o	addr	high	from-addr-src
+enc_sw.fs	54	ann:param	v	wide	low	shift>=32,name~i32
+enc_sw.fs	54	ptrwrite64	s	addr?	low	target s
+enc_sw.fs	56	ann:param	ring	addr	med	name~addr
+enc_sw.fs	56	ann:param	m	addr	med	name~addr
+enc_sw.fs	60	ann:param	resp	i32	low	default
+enc_sw.fs	60	ann:param	sid	i32	med	name~i32
+enc_sw.fs	60	ann:param	rc	i32	med	name~i32
+enc_sw.fs	60	ann:param	kbps	i32	low	default
+enc_sw.fs	60	ann:param	qp	addr	med	name~addr
+enc_sw.fs	78	ann:param	msg	addr	med	name~addr
+enc_sw.fs	100	ann:param	kbps	i32	low	default
+enc_sw.fs	100	ann:param	w	i32	med	name~i32
+enc_sw.fs	100	ann:param	h	i32	med	name~i32
+enc_sw.fs	100	ann:param	fpsN	i32	low	default
+enc_sw.fs	100	ann:param	fpsD	i32	low	default
+enc_sw.fs	113	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_sw.fs	128	ann:param	w	i32	med	name~i32
+enc_sw.fs	128	ann:param	h	i32	med	name~i32
+enc_sw.fs	132	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_sw.fs	132	ann:param	msg	addr	med	name~addr
+enc_sw.fs	215	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_sw.fs	215	ann:param	e	addr	high	from-addr-src,name~addr
+enc_sw.fs	215	ann:param	bits	i32	med	name~i32
+enc_sw.fs	215	ann:param	pts	i32	low	default
+enc_sw.fs	235	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_sw.fs	235	ann:param	msg	addr	med	name~addr
+enc_sw.fs	249	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_sw.fs	249	ann:param	msg	addr	med	name~addr
+enc_sw.fs	315	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_sw.fs	340	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_sw.fs	340	ann:param	reason	i32	low	default
+enc_sw.fs	358	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+enc_sw.fs	358	ann:param	msg	addr	med	name~addr
+enc_sw.fs	366	ann:param	conn	i32	low	default
+enc_sw.fs	374	shift40	<<< 40	wide	med	packed/64-bit value
+enc_sw.fs	377	shift40	>>> 40	wide	med	packed/64-bit value
+enc_sw.fs	377	shift40	<<< 40	wide	med	packed/64-bit value
+h264enc.fs	31	ann:let	h264CoeffTok	i32	low	default
+h264enc.fs	32	ann:let	h264TotZeros	i32	low	default
+h264enc.fs	33	ann:let	h264TotZerosDc	i32	low	default
+h264enc.fs	34	ann:let	h264RunBefore	i32	low	default
+h264enc.fs	37	ann:let	h264CbpInter	i32	low	default
+h264enc.fs	39	ann:let	h264Zz	i32	low	default
+h264enc.fs	41	ann:let	h264QpcTab	i32	low	default
+h264enc.fs	43	ann:let	h264Mf	i32	low	default
+h264enc.fs	44	ann:let	h264Vs	i32	low	default
+h264enc.fs	121	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	121	ann:param	o	i32	low	default
+h264enc.fs	121	ptrread64	e	addr?	low	target e
+h264enc.fs	122	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	122	ann:param	o	i32	low	default
+h264enc.fs	122	ann:param	v	addr	med	from-addr-src,name~i32
+h264enc.fs	122	ptrwrite64	e	addr?	low	target e
+h264enc.fs	123	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	123	ann:param	o	i32	low	default
+h264enc.fs	123	ann:param	i	i32	med	name~i32
+h264enc.fs	124	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	124	ann:param	o	i32	low	default
+h264enc.fs	124	ann:param	i	i32	med	name~i32
+h264enc.fs	124	ptrread64	e	addr?	low	target e
+h264enc.fs	125	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	125	ann:param	o	i32	low	default
+h264enc.fs	125	ann:param	i	i32	med	name~i32
+h264enc.fs	125	ann:param	v	addr	med	from-addr-src,name~i32
+h264enc.fs	125	ptrwrite64	e	addr?	low	target e
+h264enc.fs	127	ann:param	x	i32	med	name~i32
+h264enc.fs	128	ann:param	lo	wide	med	name~wide
+h264enc.fs	128	ann:param	hi	wide	low	name~wide,name~i32
+h264enc.fs	128	ann:param	x	i32	med	name~i32
+h264enc.fs	129	ann:param	x	i32	med	name~i32
+h264enc.fs	130	ann:param	a	addr	med	ptr-arg,name~i32
+h264enc.fs	130	ann:param	b	addr	med	ptr-arg,name~i32
+h264enc.fs	130	ann:param	c	addr	med	ptr-arg,name~i32
+h264enc.fs	136	ann:param	w	i32	med	name~i32
+h264enc.fs	137	ann:param	h	i32	med	name~i32
+h264enc.fs	138	ann:param	w	i32	med	name~i32
+h264enc.fs	138	ann:param	h	i32	med	name~i32
+h264enc.fs	139	ann:param	w	i32	med	name~i32
+h264enc.fs	139	ann:param	h	i32	med	name~i32
+h264enc.fs	141	ann:param	w	i32	med	name~i32
+h264enc.fs	141	ann:param	h	i32	med	name~i32
+h264enc.fs	146	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	146	ann:param	b	addr	med	ptr-arg,name~i32
+h264enc.fs	154	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	154	ann:param	b	addr	med	ptr-arg,name~i32
+h264enc.fs	163	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	163	ann:param	n	i32	med	name~i32
+h264enc.fs	163	ann:param	v	addr	med	from-addr-src,name~i32
+h264enc.fs	174	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	174	ann:param	v	addr	med	from-addr-src,name~i32
+h264enc.fs	176	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	176	ann:param	v	addr	med	from-addr-src,name~i32
+h264enc.fs	189	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	189	ann:param	v	addr	med	from-addr-src,name~i32
+h264enc.fs	193	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	193	ann:param	ent	i32	low	default
+h264enc.fs	195	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	201	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	201	ann:param	refIdc	i32	low	default
+h264enc.fs	201	ann:param	typ	i32	low	default
+h264enc.fs	214	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	263	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	283	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	283	ann:param	idr	i32	low	default
+h264enc.fs	304	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	304	ann:param	mx	i32	low	default
+h264enc.fs	304	ann:param	my	i32	low	default
+h264enc.fs	305	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	305	ann:param	mx	i32	low	default
+h264enc.fs	305	ann:param	my	i32	low	default
+h264enc.fs	307	ann:param	v	addr	med	from-addr-src,name~i32
+h264enc.fs	308	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	308	ann:param	mx	i32	low	default
+h264enc.fs	308	ann:param	my	i32	low	default
+h264enc.fs	309	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	309	ann:param	mx	i32	low	default
+h264enc.fs	309	ann:param	my	i32	low	default
+h264enc.fs	312	ann:param	b	addr	med	ptr-arg,name~i32
+h264enc.fs	313	ann:param	b	addr	med	ptr-arg,name~i32
+h264enc.fs	314	ann:param	x	i32	med	name~i32
+h264enc.fs	314	ann:param	y	i32	med	name~i32
+h264enc.fs	318	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	318	ann:param	bx	i32	low	default
+h264enc.fs	318	ann:param	by	i32	low	default
+h264enc.fs	324	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	324	ann:param	c	addr	med	ptr-arg,name~i32
+h264enc.fs	324	ann:param	bx	i32	low	default
+h264enc.fs	324	ann:param	by	i32	low	default
+h264enc.fs	330	ann:param	na	i32	med	name~i32
+h264enc.fs	330	ann:param	nb	i32	med	name~i32
+h264enc.fs	336	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	336	ann:param	b	addr	med	ptr-arg,name~i32
+h264enc.fs	337	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	337	ann:param	c	addr	med	ptr-arg,name~i32
+h264enc.fs	337	ann:param	b	addr	med	ptr-arg,name~i32
+h264enc.fs	344	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	344	ann:param	lev	i32	low	default
+h264enc.fs	344	ann:param	sl	i32	low	default
+h264enc.fs	344	ann:param	adj	i32	low	default
+h264enc.fs	367	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	367	ann:param	n	i32	med	name~i32
+h264enc.fs	367	ann:param	nC	i32	med	name~i32
+h264enc.fs	433	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	433	ann:param	src	addr	high	ptr-arg,name~addr
+h264enc.fs	433	ann:param	start	i32	low	default
+h264enc.fs	436	ptrread64	src	addr?	low	target src
+h264enc.fs	440	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	440	ann:param	n	i32	med	name~i32
+h264enc.fs	452	ann:param	p	addr	med	name~addr
+h264enc.fs	460	ann:param	a	addr	med	ptr-arg,name~i32
+h264enc.fs	464	ptrread64	r	addr?	low	target r
+h264enc.fs	465	ptrread64	r	addr?	low	target r
+h264enc.fs	466	ptrread64	r	addr?	low	target r
+h264enc.fs	467	ptrread64	r	addr?	low	target r
+h264enc.fs	472	ptrwrite64	r	addr?	low	target r
+h264enc.fs	473	ptrwrite64	r	addr?	low	target r
+h264enc.fs	474	ptrwrite64	r	addr?	low	target r
+h264enc.fs	475	ptrwrite64	r	addr?	low	target r
+h264enc.fs	480	ptrread64	c	addr?	low	target c
+h264enc.fs	481	ptrread64	c	addr?	low	target c
+h264enc.fs	482	ptrread64	c	addr?	low	target c
+h264enc.fs	483	ptrread64	c	addr?	low	target c
+h264enc.fs	488	ptrwrite64	c	addr?	low	target c
+h264enc.fs	489	ptrwrite64	c	addr?	low	target c
+h264enc.fs	490	ptrwrite64	c	addr?	low	target c
+h264enc.fs	491	ptrwrite64	c	addr?	low	target c
+h264enc.fs	496	ann:param	a	addr	med	ptr-arg,name~i32
+h264enc.fs	500	ptrread64	r	addr?	low	target r
+h264enc.fs	501	ptrread64	r	addr?	low	target r
+h264enc.fs	502	ptrread64	r	addr?	low	target r
+h264enc.fs	503	ptrread64	r	addr?	low	target r
+h264enc.fs	508	ptrwrite64	r	addr?	low	target r
+h264enc.fs	509	ptrwrite64	r	addr?	low	target r
+h264enc.fs	510	ptrwrite64	r	addr?	low	target r
+h264enc.fs	511	ptrwrite64	r	addr?	low	target r
+h264enc.fs	516	ptrread64	c	addr?	low	target c
+h264enc.fs	517	ptrread64	c	addr?	low	target c
+h264enc.fs	518	ptrread64	c	addr?	low	target c
+h264enc.fs	519	ptrread64	c	addr?	low	target c
+h264enc.fs	524	ptrwrite64	c	addr?	low	target c
+h264enc.fs	525	ptrwrite64	c	addr?	low	target c
+h264enc.fs	526	ptrwrite64	c	addr?	low	target c
+h264enc.fs	527	ptrwrite64	c	addr?	low	target c
+h264enc.fs	531	ann:param	a	addr	med	ptr-arg,name~i32
+h264enc.fs	535	ptrread64	r	addr?	low	target r
+h264enc.fs	536	ptrread64	r	addr?	low	target r
+h264enc.fs	537	ptrread64	r	addr?	low	target r
+h264enc.fs	538	ptrread64	r	addr?	low	target r
+h264enc.fs	539	ptrwrite64	r	addr?	low	target r
+h264enc.fs	540	ptrwrite64	r	addr?	low	target r
+h264enc.fs	541	ptrwrite64	r	addr?	low	target r
+h264enc.fs	542	ptrwrite64	r	addr?	low	target r
+h264enc.fs	547	ptrread64	c	addr?	low	target c
+h264enc.fs	548	ptrread64	c	addr?	low	target c
+h264enc.fs	549	ptrread64	c	addr?	low	target c
+h264enc.fs	550	ptrread64	c	addr?	low	target c
+h264enc.fs	551	ptrwrite64	c	addr?	low	target c
+h264enc.fs	552	ptrwrite64	c	addr?	low	target c
+h264enc.fs	553	ptrwrite64	c	addr?	low	target c
+h264enc.fs	554	ptrwrite64	c	addr?	low	target c
+h264enc.fs	557	ann:param	w	i32	med	name~i32
+h264enc.fs	557	ann:param	mf	i32	low	default
+h264enc.fs	557	ann:param	qbits	addr	low	name~addr,name~i32
+h264enc.fs	557	ann:param	f	i32	low	default
+h264enc.fs	562	ann:param	src	addr	high	ptr-arg,name~addr
+h264enc.fs	562	ann:param	dst	addr	high	ptr-arg,name~addr
+h264enc.fs	562	ann:param	qp	addr	med	name~addr
+h264enc.fs	562	ann:param	intra	i32	low	default
+h264enc.fs	562	ann:param	start	i32	low	default
+h264enc.fs	566	ptrwrite64	dst	addr?	low	target dst
+h264enc.fs	569	ptrwrite64	dst	addr?	low	target dst
+h264enc.fs	569	ptrread64	src	addr?	low	target src
+h264enc.fs	573	ann:param	src	addr	high	ptr-arg,name~addr
+h264enc.fs	573	ann:param	dst	addr	high	ptr-arg,name~addr
+h264enc.fs	573	ann:param	qp	addr	med	name~addr
+h264enc.fs	573	ann:param	start	i32	low	default
+h264enc.fs	578	ptrwrite64	dst	addr?	low	target dst
+h264enc.fs	578	ptrread64	src	addr?	low	target src
+h264enc.fs	581	ann:param	qp	addr	med	name~addr
+h264enc.fs	586	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	586	ann:param	x	i32	med	name~i32
+h264enc.fs	586	ann:param	y	i32	med	name~i32
+h264enc.fs	593	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	593	ann:param	c	addr	med	ptr-arg,name~i32
+h264enc.fs	593	ann:param	x	i32	med	name~i32
+h264enc.fs	593	ann:param	y	i32	med	name~i32
+h264enc.fs	599	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	599	ann:param	x	i32	med	name~i32
+h264enc.fs	599	ann:param	y	i32	med	name~i32
+h264enc.fs	600	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	600	ann:param	c	addr	med	ptr-arg,name~i32
+h264enc.fs	600	ann:param	x	i32	med	name~i32
+h264enc.fs	600	ann:param	y	i32	med	name~i32
+h264enc.fs	601	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	601	ann:param	x	i32	med	name~i32
+h264enc.fs	601	ann:param	y	i32	med	name~i32
+h264enc.fs	605	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	605	ann:param	c	addr	med	ptr-arg,name~i32
+h264enc.fs	605	ann:param	x	i32	med	name~i32
+h264enc.fs	605	ann:param	y	i32	med	name~i32
+h264enc.fs	614	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	614	ann:param	mode	i32	med	name~i32
+h264enc.fs	641	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	641	ann:param	c	addr	med	ptr-arg,name~i32
+h264enc.fs	641	ann:param	bx	i32	low	default
+h264enc.fs	641	ann:param	by	i32	low	default
+h264enc.fs	669	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	689	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	703	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	729	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	729	ann:param	mvx	i32	low	default
+h264enc.fs	729	ann:param	mvy	i32	low	default
+h264enc.fs	762	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	762	ann:param	dx	i32	med	name~i32
+h264enc.fs	762	ann:param	dy	i32	med	name~i32
+h264enc.fs	762	ann:param	limit	i32	low	default
+h264enc.fs	779	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	779	ann:param	mx	i32	low	default
+h264enc.fs	779	ann:param	my	i32	low	default
+h264enc.fs	779	ann:param	slot	addr	low	name~addr,name~i32
+h264enc.fs	798	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	808	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	808	ann:param	av	i32	low	default
+h264enc.fs	808	ann:param	comp	i32	low	default
+h264enc.fs	824	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	839	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	839	ann:param	b	addr	med	ptr-arg,name~i32
+h264enc.fs	849	ptrwrite64	dst	addr?	low	target dst
+h264enc.fs	855	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	855	ann:param	b	addr	med	ptr-arg,name~i32
+h264enc.fs	868	ptrread64	r	addr?	low	target r
+h264enc.fs	874	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	874	ann:param	b	addr	med	ptr-arg,name~i32
+h264enc.fs	874	ann:param	start	i32	low	default
+h264enc.fs	879	ptrread64	src	addr?	low	target src
+h264enc.fs	885	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	896	ptrread64	e	addr?	low	target e
+h264enc.fs	930	ptrwrite64	r	addr?	low	target r
+h264enc.fs	933	ptrwrite64	r	addr?	low	target r
+h264enc.fs	939	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	954	ptrwrite64	e	addr?	low	target e
+h264enc.fs	955	ptrwrite64	r	addr?	low	target r
+h264enc.fs	963	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	963	ann:param	c	addr	med	ptr-arg,name~i32
+h264enc.fs	963	ann:param	intra	i32	low	default
+h264enc.fs	978	ptrwrite64	dst	addr?	low	target dst
+h264enc.fs	986	ptrread64	lv	addr?	low	target lv
+h264enc.fs	990	ptrread64	e	addr?	low	target e
+h264enc.fs	991	ptrread64	e	addr?	low	target e
+h264enc.fs	992	ptrread64	e	addr?	low	target e
+h264enc.fs	993	ptrread64	e	addr?	low	target e
+h264enc.fs	1009	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1009	ann:param	c	addr	med	ptr-arg,name~i32
+h264enc.fs	1009	ann:param	cbpc	i32	low	default
+h264enc.fs	1035	ptrwrite64	lv	addr?	low	target lv
+h264enc.fs	1036	ptrwrite64	r	addr?	low	target r
+h264enc.fs	1038	ptrwrite64	r	addr?	low	target r
+h264enc.fs	1046	ptrread64	r	addr?	low	target r
+h264enc.fs	1053	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1078	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1085	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1085	ann:param	k	i32	med	name~i32
+h264enc.fs	1085	ann:param	mvx	i32	low	default
+h264enc.fs	1085	ann:param	mvy	i32	low	default
+h264enc.fs	1091	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1097	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1097	ann:param	cbpc	i32	low	default
+h264enc.fs	1120	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1120	ann:param	cbpl	i32	low	default
+h264enc.fs	1120	ann:param	cbpc	i32	low	default
+h264enc.fs	1143	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1143	ann:param	mvdx	i32	low	default
+h264enc.fs	1143	ann:param	mvdy	i32	low	default
+h264enc.fs	1143	ann:param	cbpl	i32	low	default
+h264enc.fs	1143	ann:param	cbpc	i32	low	default
+h264enc.fs	1166	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1181	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1181	ann:param	sx	i32	low	default
+h264enc.fs	1181	ann:param	sy	i32	low	default
+h264enc.fs	1181	ann:param	start	i32	low	default
+h264enc.fs	1209	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1209	ann:param	k	i32	med	name~i32
+h264enc.fs	1209	ann:param	t0	wide	high	from-wide-src,name~wide
+h264enc.fs	1214	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1271	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1271	ann:param	x0	addr	high	from-addr-src
+h264enc.fs	1271	ann:param	y0	i32	low	default
+h264enc.fs	1283	ptrread64	a	addr?	low	target a
+h264enc.fs	1283	ptrread64	b	addr?	low	target b
+h264enc.fs	1283	ptrread64	a	addr?	low	target a
+h264enc.fs	1283	ptrread64	b	addr?	low	target b
+h264enc.fs	1289	ptrread64	a	addr?	low	target a
+h264enc.fs	1289	ptrread64	b	addr?	low	target b
+h264enc.fs	1289	ptrread64	a	addr?	low	target a
+h264enc.fs	1289	ptrread64	b	addr?	low	target b
+h264enc.fs	1293	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1321	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1350	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1370	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1370	ann:param	w	i32	med	name~i32
+h264enc.fs	1370	ann:param	h	i32	med	name~i32
+h264enc.fs	1370	ann:param	qp	addr	med	name~addr
+h264enc.fs	1370	ann:param	gop	i32	med	name~i32
+h264enc.fs	1370	ann:param	fpsN	i32	low	default
+h264enc.fs	1370	ann:param	fpsD	i32	low	default
+h264enc.fs	1387	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1387	ann:param	mbi	i32	low	default
+h264enc.fs	1387	ann:param	rec0	i32	low	default
+h264enc.fs	1387	ann:param	rec1	i32	low	default
+h264enc.fs	1394	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1398	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1398	ann:param	prev	i32	low	default
+h264enc.fs	1402	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1403	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1403	ann:param	k	i32	med	name~i32
+h264enc.fs	1404	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1404	ann:param	k	i32	med	name~i32
+h264enc.fs	1404	ann:param	cyc	i32	low	default
+h264enc.fs	1408	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1408	ann:param	qp	addr	med	name~addr
+h264enc.fs	1411	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1415	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1427	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1427	ann:param	inYp	i32	low	default
+h264enc.fs	1427	ann:param	inUVp	i32	low	default
+h264enc.fs	1427	ann:param	stride	i32	low	default
+h264enc.fs	1427	ann:param	out	i32	low	default
+h264enc.fs	1427	ann:param	cap	i32	med	name~i32
+h264enc.fs	1483	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1484	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1485	ann:param	e	addr	high	ptr-arg,name~addr
+h264enc.fs	1492	ann:param	r	addr	high	ptr-arg,name~addr
+h264enc.fs	1492	ann:param	g	i32	low	default
+h264enc.fs	1492	ann:param	b	addr	med	ptr-arg,name~i32
+h264enc.fs	1493	ann:param	r	addr	high	ptr-arg,name~addr
+h264enc.fs	1493	ann:param	g	i32	low	default
+h264enc.fs	1493	ann:param	b	addr	med	ptr-arg,name~i32
+h264enc.fs	1494	ann:param	r	addr	high	ptr-arg,name~addr
+h264enc.fs	1494	ann:param	g	i32	low	default
+h264enc.fs	1494	ann:param	b	addr	med	ptr-arg,name~i32
+h264enc.fs	1496	ann:param	src	addr	high	ptr-arg,name~addr
+h264enc.fs	1496	ann:param	sStride	i32	low	default
+h264enc.fs	1496	ann:param	dY	i32	med	name~i32
+h264enc.fs	1496	ann:param	dUV	i32	low	default
+h264enc.fs	1496	ann:param	dStride	i32	low	default
+h264enc.fs	1496	ann:param	w	i32	med	name~i32
+h264enc.fs	1496	ann:param	y0	i32	low	default
+h264enc.fs	1496	ann:param	y1	i32	low	default
+h264enc.fs	1534	ann:param	src	addr	high	ptr-arg,name~addr
+h264enc.fs	1534	ann:param	sStride	i32	low	default
+h264enc.fs	1534	ann:param	dY	i32	med	name~i32
+h264enc.fs	1534	ann:param	dUV	i32	low	default
+h264enc.fs	1534	ann:param	dStride	i32	low	default
+h264enc.fs	1534	ann:param	w	i32	med	name~i32
+h264enc.fs	1534	ann:param	h	i32	med	name~i32
+mp4mux.fs	31	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	31	ann:param	o	i32	low	default
+mp4mux.fs	31	ptrread64	st	addr?	low	target st
+mp4mux.fs	32	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	32	ann:param	o	i32	low	default
+mp4mux.fs	32	ann:param	v	i32	med	name~i32
+mp4mux.fs	32	ptrwrite64	st	addr?	low	target st
+mp4mux.fs	34	ann:param	maxSamples	i32	low	default
+mp4mux.fs	36	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	36	ann:param	w	i32	med	name~i32
+mp4mux.fs	36	ann:param	h	i32	med	name~i32
+mp4mux.fs	36	ann:param	fps	i32	low	default
+mp4mux.fs	36	ann:param	maxSamples	i32	low	default
+mp4mux.fs	48	ann:param	a	addr	high	ptr-arg,from-addr-src,name~i32
+mp4mux.fs	48	ann:param	n	i32	med	name~i32
+mp4mux.fs	48	ann:param	i0	i32	med	name~i32
+mp4mux.fs	56	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	56	ann:param	off	i32	med	name~i32
+mp4mux.fs	56	ann:param	lenOff	i32	med	name~i32
+mp4mux.fs	56	ann:param	nal	i32	med	name~i32
+mp4mux.fs	56	ann:param	len	i32	med	name~i32
+mp4mux.fs	63	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	63	ann:param	src	addr	high	ptr-arg,name~addr
+mp4mux.fs	63	ann:param	n	i32	med	name~i32
+mp4mux.fs	63	ann:param	dst	addr	high	ptr-arg,name~addr
+mp4mux.fs	88	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	88	ann:param	size	i32	med	name~i32
+mp4mux.fs	88	ann:param	ptsUs	wide	med	name~wide
+mp4mux.fs	88	ann:param	sync	i32	low	default
+mp4mux.fs	92	ptrwrite64	e	addr?	low	target e
+mp4mux.fs	98	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	98	ann:param	i	i32	med	name~i32
+mp4mux.fs	98	ptrread64	st	addr?	low	target st
+mp4mux.fs	99	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	99	ann:param	i	i32	med	name~i32
+mp4mux.fs	100	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	100	ann:param	i	i32	med	name~i32
+mp4mux.fs	102	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	102	ann:param	i	i32	med	name~i32
+mp4mux.fs	107	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	107	ann:param	v	i32	med	name~i32
+mp4mux.fs	111	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	111	ann:param	v	i32	med	name~i32
+mp4mux.fs	114	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	114	ann:param	v	i32	med	name~i32
+mp4mux.fs	117	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	117	ann:param	n	i32	med	name~i32
+mp4mux.fs	122	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	128	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	128	ann:param	a	addr	high	ptr-arg,from-addr-src,name~i32
+mp4mux.fs	128	ann:param	n	i32	med	name~i32
+mp4mux.fs	134	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	139	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	139	ann:param	ver	i32	low	default
+mp4mux.fs	139	ann:param	flags	i32	med	name~i32
+mp4mux.fs	143	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	143	ann:param	p	addr	med	name~addr
+mp4mux.fs	151	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	164	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	164	ann:param	dst	addr	high	ptr-arg,name~addr
+mp4mux.fs	180	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	182	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	190	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	190	ann:param	dataOff	i32	low	default
+mp4mux.fs	280	ann:param	st	addr	med	ptr-arg,name~i32
+mp4mux.fs	280	ann:param	dst	addr	high	ptr-arg,name~addr
+mp4mux.fs	280	ann:param	dataOff	i32	low	default
+mp4mux.fs	349	ann:param	st	addr	med	ptr-arg,name~i32
+recorder.fs	51	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+recorder.fs	51	ann:param	o	addr	high	from-addr-src
+recorder.fs	51	ptrread64	s	addr?	low	target s
+recorder.fs	52	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+recorder.fs	52	ann:param	o	addr	high	from-addr-src
+recorder.fs	52	ann:param	v	wide	high	from-wide-src,shift>=32,name~i32
+recorder.fs	52	ptrwrite64	s	addr?	low	target s
+recorder.fs	59	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+recorder.fs	59	ann:param	v	wide	high	from-wide-src,shift>=32,name~i32
+recorder.fs	60	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+recorder.fs	60	ann:param	v	wide	high	from-wide-src,shift>=32,name~i32
+recorder.fs	65	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+recorder.fs	65	ann:param	op	i32	med	name~i32
+recorder.fs	65	ann:param	ino	i32	low	default
+recorder.fs	65	ann:param	off	i32	med	name~i32
+recorder.fs	65	ann:param	addr	addr	high	ptr-arg,name~addr
+recorder.fs	65	ann:param	n	addr	med	from-addr-src,name~i32
+recorder.fs	79	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+recorder.fs	79	ann:param	m	addr	high	from-addr-src,name~addr
+recorder.fs	84	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+recorder.fs	84	ann:param	n	addr	med	from-addr-src,name~i32
+recorder.fs	105	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+recorder.fs	105	ann:param	ino	i32	low	default
+recorder.fs	105	ann:param	off0	i32	low	default
+recorder.fs	105	ann:param	addr	addr	high	ptr-arg,name~addr
+recorder.fs	105	ann:param	n	addr	med	from-addr-src,name~i32
+recorder.fs	126	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+recorder.fs	126	ann:param	addr	addr	high	ptr-arg,name~addr
+recorder.fs	126	ann:param	n	addr	med	from-addr-src,name~i32
+recorder.fs	131	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+recorder.fs	131	ann:param	addr	addr	high	ptr-arg,name~addr
+recorder.fs	131	ann:param	n	addr	med	from-addr-src,name~i32
+recorder.fs	131	ann:param	pts	i32	low	default
+recorder.fs	131	ann:param	idr	i32	low	default
+recorder.fs	141	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+recorder.fs	141	ann:param	w	addr	med	from-addr-src,name~i32
+recorder.fs	141	ann:param	h	addr	med	from-addr-src,name~i32
+recorder.fs	141	ann:param	fps	addr	high	from-addr-src
+recorder.fs	154	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+recorder.fs	177	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+recorder.fs	177	ann:param	m	addr	high	from-addr-src,name~addr
+recorder.fs	209	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+recorder.fs	209	ann:param	m	addr	high	from-addr-src,name~addr
+recorder.fs	244	ann:param	ring	addr	med	name~addr
+recorder.fs	244	ann:param	us	wide	med	name~wide
+recorder.fs	248	ann:param	v	wide	high	from-wide-src,shift>=32,name~i32
+recorder.fs	278	ann:param	b	i32	high	buf handle (gen<<16|idx)
+recorder.fs	284	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+recorder.fs	284	ann:param	conn	addr	high	from-addr-src
+recorder.fs	284	ann:param	w	addr	med	from-addr-src,name~i32
+recorder.fs	284	ann:param	h	addr	med	from-addr-src,name~i32
+recorder.fs	284	ann:param	fps	addr	high	from-addr-src
+recorder.fs	284	ann:param	pref	addr	high	from-addr-src
+recorder.fs	284	ann:param	rcm	addr	high	from-addr-src
+recorder.fs	284	ann:param	fmtBit	i32	low	default
+recorder.fs	314	ann:param	s	addr	high	ptr-arg,from-addr-src,name~addr
+recorder.fs	314	ann:param	cfg	addr	high	ptr-arg,from-addr-src,name~addr
+recorder.fs	314	ann:param	w	addr	med	from-addr-src,name~i32
+recorder.fs	314	ann:param	h	addr	med	from-addr-src,name~i32
+recorder.fs	314	ann:param	fps	addr	high	from-addr-src
+recorder.fs	315	ptrread64	cfg	addr?	low	target cfg
+recorder.fs	316	ptrread64	cfg	addr?	low	target cfg
+recorder.fs	317	ptrread64	cfg	addr?	low	target cfg
+recorder.fs	322	ptrread64	cfg	addr?	low	target cfg
+recorder.fs	323	ptrread64	cfg	addr?	low	target cfg
+recorder.fs	333	ann:param	cfg	addr	high	ptr-arg,from-addr-src,name~addr
+recorder.fs	334	ptrread64	cfg	addr?	low	target cfg
+recorder.fs	335	ptrread64	cfg	addr?	low	target cfg
+recorder.fs	336	ptrread64	cfg	addr?	low	target cfg
+recorder.fs	337	ptrread64	cfg	addr?	low	target cfg
+recorder.fs	338	ptrread64	cfg	addr	med	value is address
+recorder.fs	339	ptrread64	cfg	addr?	low	target cfg
+recorder.fs	340	ptrread64	cfg	addr?	low	target cfg
+recorder.fs	341	ptrread64	cfg	addr?	low	target cfg
+recorder.fs	342	ptrread64	cfg	addr?	low	target cfg
+recorder.fs	347	ptrread64	cfg	addr?	low	target cfg
+recorder.fs	363	ptrread64	cfg	addr?	low	target cfg
+recorder.fs	388	ptrread64	cfg	addr?	low	target cfg
+recorder.fs	389	ptrread64	cfg	addr?	low	target cfg
+recorder.fs	390	ptrread64	cfg	addr?	low	target cfg
+recorder.fs	421	ptrread64	cfg	addr?	low	target cfg
+recorder.fs	437	shift40	<<< 40	wide	med	packed/64-bit value
+recorder.fs	439	shift40	>>> 40	wide	med	packed/64-bit value
+recorder.fs	439	shift40	<<< 40	wide	med	packed/64-bit value
+recorder.fs	502	ann:param	key	i32	med	name~i32
+recorder.fs	502	ann:param	cfg	addr	high	ptr-arg,from-addr-src,name~addr
+recorder.fs	519	ptrwrite64	cfg	addr?	low	target cfg
+recorder.fs	520	ptrwrite64	cfg	addr?	low	target cfg
+recorder.fs	521	ptrwrite64	cfg	addr?	low	target cfg
+recorder.fs	528	ann:param	vfsOut	addr	high	from-addr-src
+recorder.fs	540	ptrwrite64	cfg	addr?	low	target cfg
+recorder.fs	541	ptrwrite64	cfg	addr?	low	target cfg
+recorder.fs	543	ptrwrite64	cfg	addr?	low	target cfg
+recorder.fs	544	ptrwrite64	cfg	addr?	low	target cfg
+recorder.fs	545	ptrwrite64	cfg	addr?	low	target cfg
+recorder.fs	546	ptrwrite64	cfg	addr?	low	target cfg
+recorder.fs	547	ptrwrite64	cfg	addr?	low	target cfg
+recorder.fs	548	ptrwrite64	cfg	addr?	low	target cfg
+recorder.fs	549	ptrwrite64	cfg	addr?	low	target cfg
+recorder.fs	550	ptrwrite64	cfg	addr?	low	target cfg
+recorder.fs	551	ptrwrite64	cfg	addr?	low	target cfg

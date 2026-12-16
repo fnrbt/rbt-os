@@ -1,0 +1,13 @@
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -237,6 +237,10 @@
+     pm->pcihp_io_len =
+         object_property_get_uint(obj, ACPI_PCIHP_IO_LEN_PROP, NULL);
+ 
++    if (PC_MACHINE(machine)->fadt_lps0) {
++        pm->fadt.flags |= 1 << ACPI_FADT_F_LOW_POWER_S0_IDLE_CAPABLE;
++    }
++
+     /* Fill in optional s3/s4 related properties */
+     o = object_property_get_qobject(obj, ACPI_PM_PROP_S3_DISABLED, NULL);
+     if (o) {

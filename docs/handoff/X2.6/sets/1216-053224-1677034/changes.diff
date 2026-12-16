@@ -1,0 +1,962 @@
+--- a/fakewifi/Mt7922/Core/Data.fs
++++ b/fakewifi/Mt7922/Core/Data.fs
+@@ -363,6 +363,55 @@
+                             if wantTxs && pid > 0 then pushTxs wcid pid false rate tid seq 1 fixRate 0 20
+                             pushFree wcid token false 1) |> ignore
+ 
++    /// Group-addressed RX key: the GTK lives in the WTBL entry of the transmitting BSS's
++    /// broadcast/multicast wcid (BSS_INFO BASIC bmc_wcid; mt7921 STA installs it on
++    /// mvif->sta.wcid = that entry), else on a wcid set up as CONNECTION_INFRA_BC.
++    let groupKey (frame: byte[]) (kid: int) : (int * byte[]) option =
++        let ta = frame.[10..15]
++        let viaBss =
++            fw.Bss |> Array.tryPick (fun b ->
++                if b.Active && b.BmcWlanIdx > 0 && Mac.eq b.Bssid ta then
++                    match keys.TryGetValue(struct (b.BmcWlanIdx, kid)) with
++                    | true, v -> Some v
++                    | _ -> None
++                else None)
++        match viaBss with
++        | Some v -> Some v
++        | None ->
++            keys |> Seq.tryFind (fun kv ->
++                let struct (wi, k) = kv.Key
++                k = kid && (match connType.TryGetValue wi with | true, ct -> ct &&& 0x20u <> 0u | _ -> false))
++            |> Option.map (fun kv -> kv.Value)
++
++    /// Plaintext of a received frame as the hardware decryptor sees it (WoWLAN pattern / magic
++    /// matching in the firmware): Some frame (unprotected as is, protected decrypted with the
++    /// protected bit cleared), None when it cannot be decrypted (no key, MIC failure).
++    let plainOf (frame: byte[]) (wcid: uint32) (addrType: uint32) : byte[] option =
++        let ftype = if frame.Length >= 24 then (int frame.[0] >>> 2) &&& 3 else 1
++        let prot = ftype <> 1 && frame.Length >= 24 && (int frame.[1] &&& 0x40) <> 0
++        if not prot then Some frame
++        else
++            let hl = Rxd.hdrLenOf frame
++            if frame.Length < hl + 8 then None
++            else
++                let kid = int (frame.[hl + 3] >>> 6) &&& 3
++                let entry =
++                    if addrType >= 2u then
++                        groupKey frame kid
++                    else
++                        match keys.TryGetValue(struct (int wcid, kid)) with
++                        | true, v -> Some v
++                        | _ -> None
++                match entry with
++                | None -> None
++                | Some (cipher, key) ->
++                    match openBody cipher frame.[.. hl - 1] frame.[hl ..] key with
++                    | Some (true, _, pt) ->
++                        let h = frame.[.. hl - 1]
++                        h.[1] <- h.[1] &&& 0xBFuy
++                        Some (Array.append h pt)
++                    | _ -> None
++
+     // ------------------------------------------------------------------ RX
+     // Header translation (WTBL HDR_TRANS) applies to individually addressed data only: the host
+     // reports group-addressed frames against the vif's BC wcid, which has no station, and mac80211
+@@ -388,10 +437,7 @@
+                 let group = addrType >= 2u
+                 let entry =
+                     if group then
+-                        keys |> Seq.tryFind (fun kv ->
+-                            let struct (wi, k) = kv.Key
+-                            k = kid && (match connType.TryGetValue wi with | true, ct -> ct &&& 0x20u <> 0u | _ -> false))
+-                        |> Option.map (fun kv -> kv.Value)
++                        groupKey frame kid
+                     else
+                         match keys.TryGetValue(struct (int wcid, kid)) with
+                         | true, v -> Some v
+@@ -438,6 +484,23 @@
+         else transmit pkt
+ 
+     member _.RxData = rxData
++    member _.Plain(frame: byte[], wcid: uint32, addrType: uint32) = plainOf frame wcid addrType
++    /// Firmware-originated frame (offload responder) to the peer of `wcid`: protected with that
++    /// peer's pairwise TX key when one is installed, else returned as is.
++    member _.Protect(f: byte[], wcid: uint32) : byte[] =
++        let wi = int wcid
++        match txKeyId.TryGetValue wi with
++        | true, kid when keys.ContainsKey(struct (wi, kid)) ->
++            let cipher, key = keys.[struct (wi, kid)]
++            let hl = Rxd.hdrLenOf f
++            let hdr = f.[.. hl - 1]
++            hdr.[1] <- hdr.[1] ||| 0x40uy
++            let pn = txPn.[struct (wi, kid)] + 1UL
++            txPn.[struct (wi, kid)] <- pn
++            match seal cipher hdr f.[hl ..] key pn kid with
++            | Some body -> txEncrypted <- txEncrypted + 1L; Array.append hdr body
++            | None -> lint ($"firmware TX with {cipherName cipher}: not modelled, sent in the clear"); f
++        | _ -> f
+     member _.OnActivity with get () = onActivity and set v = onActivity <- v
+ 
+     member _.OnUni(c: McuCmd) : bool =
+--- a/fakewifi/Mt7922/Core/Device.fs
++++ b/fakewifi/Mt7922/Core/Device.fs
+@@ -85,6 +85,7 @@
+     let mutable wiredArpReplies = 0
+     let mutable wiredPingSent = 0
+     let mutable wiredPingReplies = 0
++    let mutable wiredMagicSent = 0
+     let noteWiredReply (eth: byte[]) =
+         if eth.Length >= 42 && Mac.eq eth.[0..5] gwMac then
+             let et = (int eth.[12] <<< 8) ||| int eth.[13]
+@@ -109,16 +110,27 @@
+     let scanner = Scanner(opts, clock, fw, radio, mac, log, lint)
+     let data = DataPath(opts, clock, wfdma, dmaPort, fw, radio, log, lint)
+     let pm = StaPm(opts, clock, fw, radio, mac, log, lint)
++    let wow =
++        WowCtl(opts, fw, data, pm, mac,
++               (fun reason ->
++                    let asserted = pci.AssertPme()
++                    if asserted then log 0 ($"PME# asserted (wake: {reason}), PMCSR D{pci.PowerState}")
++                    asserted),
++               log, lint)
+     do
+         radio.Attach env
+         radio.OnRxFrame <- (fun f i -> scanner.OnRx f i)
+         fw.OnRadioChange <- (fun () -> radio.Retune())
+         fw.OnCe <- (fun c -> radio.OnCe c || scanner.OnCe c || pm.OnCe c)
+         radio.OnBeacon <- (fun f i -> pm.OnBeacon f i)
+-        radio.RxIntercept <- (fun f -> pm.RxIntercept f)
++        // the firmware's offload responders see frames after the hardware decryptor (a protected
++        // group ARP is decrypted with the installed GTK); undecryptable frames are not intercepted
++        radio.RxIntercept <- (fun f w a -> match data.Plain(f, w, a) with Some p -> pm.RxIntercept(p, (fun r -> data.Protect(r, w))) | None -> false)
+         data.OnActivity <- (fun tx -> pm.Activity tx)
+         fw.OnExt <- (fun c -> radio.OnExt c)
+-        fw.OnUni <- (fun c -> radio.OnUni c || data.OnUni c || pm.OnUni c)
++        fw.OnUni <- (fun c -> radio.OnUni c || data.OnUni c || pm.OnUni c || wow.OnUni c)
++        radio.WowRx <- (fun f w a -> wow.OnRx f w a)
++        pm.OnLoss <- (fun i -> wow.OnBeaconLoss i)
+         radio.RxData <- data.RxData
+         dataTx <- data.OnTx
+ 
+@@ -172,7 +184,7 @@
+             log 0 "WFSYS reset asserted"
+             wfsysRst <- 0u
+             if not (isNull wfsysTimer) then (wfsysTimer.Dispose(); wfsysTimer <- null)
+-            scanner.Reset(); fw.WfsysReset false; radio.Reset(); data.Reset(); pm.Reset()
++            scanner.Reset(); fw.WfsysReset false; radio.Reset(); data.Reset(); pm.Reset(); wow.Reset()
+             wfdma.DropPending()
+         elif not wasOut && nowOut then
+             wfsysRst <- Regs.wfsysRstB
+@@ -338,6 +350,36 @@
+                 0
+             | _ -> log 1 ($"wired ping: bad MAC '{m}'"); 1
+ 
++    member _.WiredArp(ip: string, delayMs: int64) : int =
++        match parseIp ip with
++        | None -> log 1 ($"wired arp: bad address '{ip}'"); 1
++        | Some tip ->
++            // broadcast who-has from the wired host
++            let send () =
++                let arp = Array.concat [ [| 0uy; 1uy; 8uy; 0uy; 6uy; 4uy; 0uy; 1uy |]; gwMac; gwIp; Array.zeroCreate 6; tip ]
++                let eth = Array.concat [ Mac.broadcast; gwMac; [| 0x08uy; 0x06uy |]; arp; Array.zeroCreate 18 ]
++                wiredArpSent <- wiredArpSent + 1
++                log 0 ($"wired: who-has {ip} tell 10.0.2.2")
++                env.UplinkReceive eth
++            if delayMs = 0L then send ()
++            else clock.Schedule(clock.NowNs() + delayMs * 1_000_000L, fun () -> send ()) |> ignore
++            0
++
++    /// Wake-on-LAN magic packet (EtherType 0x0842: 6 x 0xFF + 16 x MAC) from the wired host.
++    member _.WiredMagic(m: string, delayMs: int64) : int =
++        match (try Some (Mac.parse m) with _ -> None) with
++        | Some d when d.Length = 6 ->
++            let send () =
++                let payload = Array.append (Array.create 6 0xFFuy) (Array.concat (List.replicate 16 d))
++                let eth = Array.concat [ d; gwMac; [| 0x08uy; 0x42uy |]; payload ]
++                wiredMagicSent <- wiredMagicSent + 1
++                log 0 ($"wired: magic packet for {m}")
++                env.UplinkReceive eth
++            if delayMs = 0L then send ()
++            else clock.Schedule(clock.NowNs() + delayMs * 1_000_000L, fun () -> send ()) |> ignore
++            0
++        | _ -> log 1 ($"wired magic: bad MAC '{m}'"); 1
++
+     member this.Control(cmd: string) : int =
+         let parts = cmd.Trim().Split([| ' ' |], StringSplitOptions.RemoveEmptyEntries)
+         match parts with
+@@ -346,17 +388,22 @@
+         | [| "status" |] ->
+             try log 0 ("status: " + this.Summary()); log 0 (wfdma.Describe()); 0
+             with ex -> log 2 ("status failed: " + ex.ToString()); 1
+-        | [| "wired"; "arp"; ip |] ->
+-            match parseIp ip with
+-            | None -> log 1 ($"wired arp: bad address '{ip}'"); 1
+-            | Some tip ->
+-                // broadcast who-has from the wired host
+-                let arp = Array.concat [ [| 0uy; 1uy; 8uy; 0uy; 6uy; 4uy; 0uy; 1uy |]; gwMac; gwIp; Array.zeroCreate 6; tip ]
+-                let eth = Array.concat [ Mac.broadcast; gwMac; [| 0x08uy; 0x06uy |]; arp; Array.zeroCreate 18 ]
+-                wiredArpSent <- wiredArpSent + 1
+-                log 0 ($"wired: who-has {ip} tell 10.0.2.2")
+-                env.UplinkReceive eth
++        | [| "wired"; "arp"; ip |] -> this.WiredArp(ip, 0L)
++        | [| "wired"; "magic"; m |] -> this.WiredMagic(m, 0L)
++        | [| "wired"; "wow-arm"; m; ip |] ->
++            // handshake now (an echo request the guest can count), then traffic while the
++            // host sleeps: who-has (ARP offload), a unicast echo (no trigger: held back), a magic packet
++            match this.WiredPing(m, ip, 0L) with
++            | 0 ->
++                wow.OnHifSuspend <- (fun () ->
++                    wow.OnHifSuspend <- ignore
++                    log 0 "wired: host suspended, sending ARP / echo / magic packet"
++                    this.WiredArp(ip, 300L) |> ignore
++                    this.WiredPing(m, ip, 600L) |> ignore
++                    this.WiredMagic(m, 900L) |> ignore)
++                log 0 ($"wired: armed for the next host suspend ({m} {ip})")
+                 0
++            | r -> r
+         | [| "wired"; "ping"; m; ip |] -> this.WiredPing(m, ip, 0L)
+         | [| "wired"; "ping"; m; ip; delayMs |] ->
+             // delay in model (virtual) time, so a burst of control commands still
+@@ -372,4 +419,4 @@
+ 
+     member _.Passed = fw.ProtocolErrors = 0 && wfdma.DmaErrors = 0
+     member _.Summary() =
+-        $"{fw.Summary()} {radio.Summary()} {scanner.Summary()} {data.Summary()} {pm.Summary()} wired arp={wiredArpSent}/{wiredArpReplies} ping={wiredPingSent}/{wiredPingReplies} irqs={irqCount} own_transitions={ownTransitions} fw_own_mmio={fwOwnMmio} lint={lintCount} dma_err={wfdma.DmaErrors} rx_pkts={wfdma.RxPackets} tx_pkts={wfdma.TxPackets} rx_drops={wfdma.RxDrops}"
++        $"{fw.Summary()} {radio.Summary()} {scanner.Summary()} {data.Summary()} {pm.Summary()} {wow.Summary()} wired arp={wiredArpSent}/{wiredArpReplies} ping={wiredPingSent}/{wiredPingReplies} magic={wiredMagicSent} irqs={irqCount} own_transitions={ownTransitions} fw_own_mmio={fwOwnMmio} lint={lintCount} dma_err={wfdma.DmaErrors} rx_pkts={wfdma.RxPackets} tx_pkts={wfdma.TxPackets} rx_drops={wfdma.RxDrops}"
+--- a/fakewifi/Mt7922/Core/FakeWifi.Mt7922.fsproj
++++ b/fakewifi/Mt7922/Core/FakeWifi.Mt7922.fsproj
+@@ -25,6 +25,7 @@
+     <Compile Include="Scan.fs" />
+     <Compile Include="Data.fs" />
+     <Compile Include="Pm.fs" />
++    <Compile Include="Wow.fs" />
+     <Compile Include="Device.fs" />
+   </ItemGroup>
+   <ItemGroup>
+--- a/fakewifi/Mt7922/Core/Firmware.fs
++++ b/fakewifi/Mt7922/Core/Firmware.fs
+@@ -38,7 +38,13 @@
+     let mutable bootTimer : IDisposable = null
+     let mutable fwLogCtrl = 0
+     let mutable deepSleep = false
+-    let mutable radioOn = false
++    let mutable radioOn = false       // MAC/RF enabled (EXT MAC_INIT_CTRL)
++    let mutable ledState = 0          // EXT RADIO_ON_OFF_CTRL: 1 LED ctrl enable, 2 radio-on LED, 3 radio-off LED
++    // UNI HIF_CTRL suspend: the host interface is asleep; unsolicited events wait in the
++    // firmware until the host resumes it (command responses still go out: the driver waits
++    // for the HIF_CTRL result itself)
++    let mutable hifSuspended = false
++    let pendingEvents = System.Collections.Generic.Queue<byte[]>()
+     let mutable rfSwitchOn = opts.RfkillSwitchOn
+     let mutable clcCount = 0
+     let mutable unknownCmds = 0
+@@ -272,8 +278,18 @@
+         and set v = (rfSwitchOn <- v; onRadioChange ())
+ 
+     /// Emit an event now (+latency) on the current event ring.
+-    member _.Emit(ev: byte[]) = emit ev
+-    member _.EmitAt(delayNs: int64, ev: byte[]) = emitAt delayNs ev
++    member _.Emit(ev: byte[]) =
++        if hifSuspended then pendingEvents.Enqueue ev else emit ev
++    member _.EmitAt(delayNs: int64, ev: byte[]) =
++        if hifSuspended then pendingEvents.Enqueue ev else emitAt delayNs ev
++    member _.LedState = ledState
++    member _.HifSuspended = hifSuspended
++    /// HIF_CTRL suspend/resume, applied after the command's own response was queued.
++    member _.SetHifSuspended(v: bool) =
++        if hifSuspended && not v then
++            if pendingEvents.Count > 0 then log 0 ($"HIF resumed: delivering {pendingEvents.Count} held event(s)")
++            while pendingEvents.Count > 0 do emit (pendingEvents.Dequeue())
++        hifSuspended <- v
+     member _.ProtoErr(msg: string) = protoErr msg
+     /// Radio power / RF switch / firmware state changed (the radio retunes).
+     member _.OnRadioChange with get () = onRadioChange and set v = onRadioChange <- v
+@@ -294,6 +310,9 @@
+             ramBytes <- 0
+             dl <- None
+             radioOn <- false
++            ledState <- 0
++            hifSuspended <- false
++            pendingEvents.Clear()
+             // firmware RAM is gone: own MACs, BSS and WTBL state with it
+             for o in owns do o.Active <- false
+             for i in 0 .. bss.Length - 1 do bss.[i] <- Lmac.newBss i
+@@ -354,11 +373,21 @@
+                     reply c r; true
+                 | 0x21 -> reply c [| 0uy; 0uy; 0uy; 0uy |]; true          // EFUSE_BUFFER_MODE
+                 | 0x3e -> reply c [||]; true                              // PROTECT_CTRL (RTS)
+-                | 0x46 -> reply c [||]; true                              // MAC_INIT_CTRL
+-                | 0x05 ->                                                 // RADIO_ON_OFF_CTRL
++                | 0x46 ->                                                 // MAC_INIT_CTRL {enable, band}
++                    if p.Length < 2 then protoErr "MAC_INIT_CTRL too short"
++                    else
++                        if p.[1] <> 0uy then lint ($"MAC_INIT_CTRL band {p.[1]} (MT7922 has band 0 only)")
++                        radioOn <- p.[0] <> 0uy
++                        if opts.Verbose then log 0 ("MAC " + (if radioOn then "enabled" else "disabled"))
++                        onRadioChange ()
++                    reply c [||]; true
++                | 0x05 ->                                                 // RADIO_ON_OFF_CTRL {ctrlid}: radio LED
++                    // mt7921: 1 LED control enable, 2 radio-on LED, 3 radio-off LED (sent at
++                    // stop and at PCI suspend, where WoWLAN keeps the MAC running); the MAC
++                    // itself is switched by MAC_INIT_CTRL
+                     let v = if p.Length > 0 then int p.[0] else 0
+-                    if v = 2 then radioOn <- true elif v = 3 then radioOn <- false
+-                    onRadioChange ()
++                    if v >= 1 && v <= 3 then ledState <- v
++                    else log 1 ($"RADIO_ON_OFF_CTRL: unknown ctrlid {v}")
+                     reply c [||]; true
+                 | 0x2c ->                                                 // THERMAL_CTRL (query: temperature)
+                     let r = Array.zeroCreate<byte> 8
+--- a/fakewifi/Mt7922/Core/PciConfig.fs
++++ b/fakewifi/Mt7922/Core/PciConfig.fs
+@@ -77,6 +77,14 @@
+     static member MsiEnd = 0xF8
+     member _.Reset() = init ()
+     member _.PowerState = get16 0xFC &&& 3
++    /// PMCSR.PME_En (bit 8), set by the host when it allows this function to wake the system.
++    member _.PmeEnabled = get16 0xFC &&& 0x100 <> 0
++    /// Wake event: PMCSR.PME_Status (bit 15, RW1C) is set when PME_En allows it; true = PME# asserted.
++    member _.AssertPme() =
++        if get16 0xFC &&& 0x100 <> 0 then
++            put16 0xFC (get16 0xFC ||| 0x8000)
++            true
++        else false
+     member _.ModelCapHead = 0x80
+ 
+     member _.Read(off: int, len: int) : uint32 option =
+--- a/fakewifi/Mt7922/Core/Pm.fs
++++ b/fakewifi/Mt7922/Core/Pm.fs
+@@ -41,6 +41,17 @@
+     // ARP/NS offload tables per BSS (UNI OFFLOAD): IPv4 / IPv6 addresses of the host
+     let arpIps = Array.init 4 (fun _ -> ResizeArray<byte[]>())
+     let nsIps = Array.init 4 (fun _ -> ResizeArray<byte[]>())
++    // offload modes (arpns tlv): 2 = address list update (option 1: answer at runtime while
++    // dozing), 1 = enabled for suspend (WoWLAN), 0 = suspend offload off
++    let arpRuntime = Array.zeroCreate<bool> 4
++    let arpSuspend = Array.zeroCreate<bool> 4
++    let nsSuspend = Array.zeroCreate<bool> 4
++    // GTK rekey offload (tlv tag 2): KEK/KCK/replay counter from the supplicant, armed at suspend
++    let gtkData = Array.zeroCreate<bool> 4
++    let gtkArmed = Array.zeroCreate<bool> 4
++    let mutable hostAsleep = false     // WoWLAN: the host is suspended, the firmware keeps the link
++    let mutable arpWow = 0
++    let mutable onLoss : int -> unit = ignore
+     let mutable nullSeq = 0
+     let idleNs = 100_000_000L          // doze after 100 ms without traffic
+     let lossBeacons = 10               // beacon loss after 10 missed beacons
+@@ -50,7 +61,7 @@
+         if b.OmacIdx < fw.Owns.Length && fw.Owns.[b.OmacIdx].Active then fw.Owns.[b.OmacIdx].Addr else mac
+ 
+     let psEnabled (s: PmBss) =
+-        s.Connected && (match bssOf s.Idx with Some b -> b.Active && b.Ps | None -> false)
++        s.Connected && (match bssOf s.Idx with Some b -> b.Active && (b.Ps || hostAsleep) | None -> false)
+ 
+     /// Null data frame to the AP with the PM bit (the firmware's own frame).
+     let sendNull (s: PmBss) (pm: bool) =
+@@ -123,6 +134,7 @@
+                         losses <- losses + 1
+                         log 0 ($"beacon loss on bss {s.Idx} ({Le.mac b.Bssid 0}): no beacon for {(now - s.LastBeaconNs) / 1_000_000L} ms")
+                         fw.Emit(Mcu.event Mcu.EV_BSS_BEACON_LOSS 0 0 0 [| byte s.Idx; 0uy; 0uy; 0uy |])
++                        onLoss s.Idx
+                     // power save: doze when idle
+                     if psEnabled s && not s.Doze && not radio.Scanning && now - s.LastActivityNs > idleNs then
+                         if sendNull s true then
+@@ -199,10 +211,15 @@
+                 else s.LastActivityNs <- clock.NowNs()
+ 
+     member _.Dozing = st |> Array.exists (fun s -> s.Doze)
++    member _.HostAsleep with get () = hostAsleep and set v = hostAsleep <- v
++    member _.OnLoss with get () = onLoss and set v = onLoss <- v
++    member _.ArpSuspend(i: int) = i >= 0 && i < 4 && arpSuspend.[i]
++    member _.GtkArmed(i: int) = i >= 0 && i < 4 && gtkArmed.[i]
++    member _.Connected = st |> Array.exists (fun s -> s.Connected)
+ 
+     /// Firmware ARP responder: while the station dozes, an unprotected broadcast ARP request
+     /// for an offloaded IPv4 address is answered by the firmware and not handed to the host.
+-    member _.RxIntercept (frame: byte[]) : bool =
++    member _.RxIntercept (frame: byte[], protect: byte[] -> byte[]) : bool =
+         if frame.Length < 24 + 8 + 28 || (int frame.[0] &&& 0x0c) <> 0x08 || (int frame.[1] &&& 0x40) <> 0 then false
+         else
+             let hl = (if (int frame.[0] &&& 0x80) <> 0 then 26 else 24)
+@@ -212,8 +229,15 @@
+             if not isArp then false
+             else
+                 let target = frame.[o + 24 .. o + 27]
+-                match st |> Array.tryFind (fun s -> s.Doze && s.Idx < arpIps.Length && arpIps.[s.Idx] |> Seq.exists (fun ip -> ip = target)) with
+-                | None -> false
++                let answering (s: PmBss) =
++                    s.Idx < arpIps.Length && ((s.Doze && arpRuntime.[s.Idx]) || (hostAsleep && arpSuspend.[s.Idx]))
++                match st |> Array.tryFind (fun s -> answering s && arpIps.[s.Idx] |> Seq.exists (fun ip -> ip = target)) with
++                | None ->
++                    if opts.Verbose && hostAsleep then
++                        let tip = $"{target.[0]}.{target.[1]}.{target.[2]}.{target.[3]}"
++                        let tbl = st |> Array.map (fun s -> $"bss{s.Idx} doze={s.Doze} rt={arpRuntime.[s.Idx]} sus={arpSuspend.[s.Idx]} n={arpIps.[s.Idx].Count}") |> String.concat ", "
++                        log 0 ($"ps: ARP for {tip} not offloaded ({tbl})")
++                    false
+                 | Some s ->
+                     match bssOf s.Idx with
+                     | Some b when Mac.eq frame.[10..15] b.Bssid ->
+@@ -227,8 +251,9 @@
+                         nullSeq <- (nullSeq + 1) &&& 0xFFF
+                         Le.w16 f 22 (uint32 (nullSeq <<< 4))
+                         let rate = match radio.Tuned with Some c when c.Band = Band.B2G4 -> Legacy 1000 | _ -> Legacy 6000
+-                        radio.Transmit(f, rate, false, 7) |> ignore
++                        radio.Transmit(protect f, rate, false, 7) |> ignore
+                         arpReplies <- arpReplies + 1
++                        if hostAsleep then arpWow <- arpWow + 1
+                         if opts.Verbose then log 0 ($"ps: firmware answered ARP for {target.[0]}.{target.[1]}.{target.[2]}.{target.[3]}")
+                         true
+                     | _ -> false
+@@ -245,14 +270,42 @@
+                 match tag with
+                 | 0 | 1 when bi < arpIps.Length ->
+                     let w = if tag = 0 then 4 else 16
++                    let mode = int p.[8]
++                    let option = int p.[10]
++                    let kind = if tag = 0 then "ARP" else "NS"
+                     if 12 + n * w > p.Length then fw.ProtoErr ($"OFFLOAD tag {tag}: {n} addresses in {p.Length} bytes")
+                     else
+-                        let tbl = if tag = 0 then arpIps.[bi] else nsIps.[bi]
+-                        tbl.Clear()
+-                        for i in 0 .. n - 1 do tbl.Add(p.[12 + i * w .. 12 + i * w + w - 1])
+-                        let kind = if tag = 0 then "ARP" else "NS"
+-                        log 0 ($"OFFLOAD bss {bi}: {kind} {n} address(es)")
+-                | 2 | 3 -> log 0 ($"OFFLOAD bss {bi}: tag {tag} (rekey / BMC replay) noted")
++                        match mode with
++                        | 2 ->
++                            let tbl = if tag = 0 then arpIps.[bi] else nsIps.[bi]
++                            tbl.Clear()
++                            for i in 0 .. n - 1 do tbl.Add(p.[12 + i * w .. 12 + i * w + w - 1])
++                            if tag = 0 then arpRuntime.[bi] <- option <> 0
++                            log 0 ($"OFFLOAD bss {bi}: {kind} {n} address(es)")
++                        | 0 | 1 ->
++                            if tag = 0 then arpSuspend.[bi] <- (mode = 1) else nsSuspend.[bi] <- (mode = 1)
++                            let what = if mode = 1 then "on (suspend)" else "off (resume)"
++                            log 0 ($"OFFLOAD bss {bi}: {kind} offload {what}")
++                        | m -> fw.ProtoErr ($"OFFLOAD {kind}: unknown mode {m}")
++                | 2 when bi < gtkData.Length ->
++                    // gtk_rekey_tlv: kek[16] kck[16] replay_ctr[8] at 8, rekey_mode at 48
++                    // (0 offload on, 1 off, 2 update data), keyid 49, option 50
++                    if p.Length < 4 + 72 then fw.ProtoErr ($"OFFLOAD GTK_REKEY: {p.Length} bytes")
++                    else
++                        match int p.[48] with
++                        | 2 ->
++                            gtkData.[bi] <- p.[8 .. 39] |> Array.exists (fun x -> x <> 0uy)
++                            let what = if gtkData.[bi] then "stored" else "empty"
++                            log 0 ($"OFFLOAD bss {bi}: GTK rekey data (KEK/KCK/replay counter) {what}")
++                        | 0 ->
++                            gtkArmed.[bi] <- true
++                            let what = if gtkData.[bi] then "" else " (no rekey data)"
++                            log 0 ($"OFFLOAD bss {bi}: GTK rekey offload on{what}")
++                        | 1 ->
++                            gtkArmed.[bi] <- false
++                            log 0 ($"OFFLOAD bss {bi}: GTK rekey offload off")
++                        | m -> fw.ProtoErr ($"OFFLOAD GTK_REKEY: unknown rekey_mode {m}")
++                | 3 -> log 0 ($"OFFLOAD bss {bi}: BMC replay detection noted")
+                 | _ -> log 1 ($"OFFLOAD: unknown tag {tag}")
+             fw.Reply(c, [||]); true
+         | _ -> false
+@@ -303,4 +356,4 @@
+             s.Connected <- false; s.Doze <- false; s.RssiOn <- false; s.LossReported <- false
+         if not (isNull timer) then (timer.Dispose(); timer <- null)
+ 
+-    member _.Summary() = $"ps dozes={dozes} wakes={wakes} tim_wakes={timWakes} dtim_listens={dtimListens} beacon_losses={losses} fw_arp={arpReplies}"
++    member _.Summary() = $"ps dozes={dozes} wakes={wakes} tim_wakes={timWakes} dtim_listens={dtimListens} beacon_losses={losses} fw_arp={arpReplies} fw_arp_wow={arpWow}"
+--- a/fakewifi/Mt7922/Core/Radio.fs
++++ b/fakewifi/Mt7922/Core/Radio.fs
+@@ -136,6 +136,7 @@
+     let mutable rxvSeq = 0
+     let mutable rxFrames = 0L
+     let mutable rxDropFilter = 0L
++    let mutable rxWow = 0L
+     let mutable rxDropOff = 0L
+     let mutable txFrames = 0L
+     let mutable lastTxNs = 0L
+@@ -194,10 +195,12 @@
+     /// Every beacon heard on the tuned channel, before RX filtering.
+     member val OnBeacon : byte[] -> RxInfo -> unit = (fun _ _ -> ()) with get, set
+     /// Firmware offloads that consume a frame before it reaches the host.
+-    member val RxIntercept : byte[] -> bool = (fun _ -> false) with get, set
++    member val RxIntercept : byte[] -> uint32 -> uint32 -> bool = (fun _ _ _ -> false) with get, set
+     /// Data-path RX (header translation / hardware decryption): frame, info,
+     /// wlan idx, addr type, rxv seq -> Some RX packet, or None for the plain 802.11 RXD.
+     member val RxData : byte[] -> RxInfo -> uint32 -> uint32 -> int -> byte[] option = (fun _ _ _ _ _ -> None) with get, set
++    /// Frames received while the host interface is suspended (WoWLAN filter).
++    member val WowRx : byte[] -> uint32 -> uint32 -> unit = (fun _ _ _ -> ()) with get, set
+ 
+     /// Beacon content hash without timestamp (body 0..7) and TIM element.
+     member _.BeaconCrc(frame: byte[]) =
+@@ -324,19 +327,25 @@
+                 else
+                     rxFrames <- rxFrames + 1L
+                     this.OnRxFrame frame info
+-                    if not (this.RxIntercept frame) then
+-                        let ta = if frame.Length >= 16 then frame.[10..15] else Array.zeroCreate 6
+-                        let wcid = wcidOf ta
++                    let ta = if frame.Length >= 16 then frame.[10..15] else Array.zeroCreate 6
++                    let wcid = wcidOf ta
++                    if not (this.RxIntercept frame wcid addrType) then
+                         let isBeacon = frame.[0] = 0x80uy
+                         rxvSeq <- (rxvSeq + 1) &&& 0xFF
+                         let tid =
+                             if (int frame.[0] &&& 0x8c) = 0x88 && frame.Length >= 26 then int frame.[24] &&& 0xF else 0
+-                        match this.RxData frame info wcid addrType rxvSeq with
+-                        | Some pkt when pkt.Length = 0 -> rxDropFilter <- rxDropFilter + 1L   // dropped by the data path (MIC failure)
+-                        | Some pkt -> wfdma.PushRx(Regs.rxRingData, pkt)
+-                        | None ->
+-                            let pkt = Rxd.build frame info wcid addrType rxvSeq 0u 0u None tid isBeacon
+-                            wfdma.PushRx(Regs.rxRingData, pkt)
++                        if fw.HifSuspended then
++                            // WoWLAN: the host interface sleeps; the firmware matches wake
++                            // triggers and nothing is DMA'd to the host
++                            rxWow <- rxWow + 1L
++                            this.WowRx frame wcid addrType
++                        else
++                            match this.RxData frame info wcid addrType rxvSeq with
++                            | Some pkt when pkt.Length = 0 -> rxDropFilter <- rxDropFilter + 1L   // dropped by the data path (MIC failure)
++                            | Some pkt -> wfdma.PushRx(Regs.rxRingData, pkt)
++                            | None ->
++                                let pkt = Rxd.build frame info wcid addrType rxvSeq 0u 0u None tid isBeacon
++                                wfdma.PushRx(Regs.rxRingData, pkt)
+ 
+     // ------------------------------------------------------------------ commands
+     member _.OnCe(c: McuCmd) : bool =
+@@ -484,4 +493,4 @@
+         retune ()
+ 
+     member _.Summary() =
+-        "radio tuned=" + (match tuned with Some c -> string c | None -> "off") + $" domain='{alpha2}'/{domain.Count}ch rx={rxFrames} rx_filtered={rxDropFilter} mu_edca_sets={muEdcaSets} rx_off={rxDropOff} tx={txFrames}"
++        "radio tuned=" + (match tuned with Some c -> string c | None -> "off") + $" domain='{alpha2}'/{domain.Count}ch rx={rxFrames} rx_filtered={rxDropFilter} rx_wow={rxWow} mu_edca_sets={muEdcaSets} rx_off={rxDropOff} tx={txFrames}"
+--- a/fakewifi/Mt7922/Core/Wow.fs
++++ b/fakewifi/Mt7922/Core/Wow.fs
+@@ -0,0 +1,226 @@
++namespace FakeWifi.Mt7922
++
++open System
++open System.Collections.Generic
++open FakeWifi.Air
++
++/// WoWLAN in the WM firmware (UNI SUSPEND / HIF_CTRL), as mt76_connac drives it:
++///
++///   mac80211 suspend (wowlan set, no drv_stop):
++///     OFFLOAD ND/ARP mode 1, GTK_REKEY rekey_mode 0, SUSPEND MODE_SETTING {enable 1, mdtim 1,
++///     wow_suspend 1}, WOW_PATTERN per pattern, SUSPEND WOW_CTRL {cmd 1, trigger, wakeup_hif 2}
++///     + WOW_GPIO_PARAM {pin 0xff}
++///   PCI suspend: RADIO_ON_OFF_CTRL radio-off LED, HIF_CTRL {hif_type 2, suspend 1},
++///     CHIP_CONFIG "KeepFullPwr 0", WFDMA off, firmware own, D3hot (PME_En set by the PCI core)
++///   PCI resume: driver own, HIF_CTRL suspend 0, radio-on LED; mac80211 resume: the same
++///     commands with suspend = 0 (WOW_CTRL cmd 2).
++///
++/// While the host interface is suspended the firmware keeps the link (power save with the
++/// AP, ARP offload, beacon tracking), DMAs nothing to the host, and checks every received
++/// frame against the armed triggers; a match asserts PME# (PMCSR.PME_Status when PME_En).
++type WowCtl(opts: MtOptions, fw: Firmware, data: DataPath, pm: StaPm, mac: byte[],
++            assertPme: string -> bool, log: int -> string -> unit, lint: string -> unit) =
++    // UNI_WOW_DETECT_TYPE_*
++    static let MAGIC = 0x01
++    static let ANY = 0x02
++    static let DISCONNECT = 0x04
++    static let GTK_FAIL = 0x08
++    static let BCN_LOST = 0x10
++    static let SCHED_SCAN = 0x20
++    static let BITMAP = 0x40
++
++    let mutable suspendMode = false
++    let mutable mdtim = 0
++    let mutable active = false
++    let mutable triggers = 0
++    let mutable wakeupHif = -1
++    let patterns = Dictionary<int, byte[] * byte[] * int>()      // index -> (mask, pattern, length)
++    let mutable woke = false
++    let mutable starts = 0
++    let mutable stops = 0
++    let mutable hifSuspends = 0
++    let mutable hifResumes = 0
++    let mutable wakes = 0
++    let mutable pmeAsserted = 0
++    let mutable lastWake = "none"
++    let mutable dropped = 0
++    let mutable onHifSuspend : unit -> unit = ignore
++
++    let trigStr (t: int) =
++        let names =
++            [ MAGIC, "magic"; ANY, "any"; DISCONNECT, "disconnect"; GTK_FAIL, "gtk-rekey-fail"
++              BCN_LOST, "beacon-lost"; SCHED_SCAN, "net-detect"; BITMAP, "pattern" ]
++        let set = names |> List.filter (fun (b, _) -> t &&& b <> 0) |> List.map snd
++        if set.IsEmpty then "none" else String.Join(",", set)
++
++    let wake (reason: string) =
++        if not woke then
++            woke <- true
++            wakes <- wakes + 1
++            lastWake <- reason.Replace(' ', '-')
++            let asserted = assertPme reason
++            if asserted then pmeAsserted <- pmeAsserted + 1
++            let pmeText = if asserted then "PME# asserted" else "PME_En clear: the host did not allow a wake"
++            log 0 ($"WoW wake: {reason}; {pmeText}")
++
++    let hostAsleep () = active && fw.HifSuspended
++
++    /// cfg80211 packet patterns match the 802.3 frame (DA SA type payload); mask bit i covers byte i.
++    let patternHit (eth: byte[]) =
++        patterns |> Seq.tryPick (fun kv ->
++            let (mask, pat, len) = kv.Value
++            let mutable ok = len > 0 && eth.Length >= len
++            let mutable i = 0
++            while ok && i < len do
++                if (int mask.[i / 8] >>> (i % 8)) &&& 1 = 1 && eth.[i] <> pat.[i] then ok <- false
++                i <- i + 1
++            if ok then Some kv.Key else None)
++
++    let isMagic (payload: byte[]) =
++        // 6 x 0xFF followed by 16 repetitions of the station address, anywhere in the payload
++        let need = 6 + 16 * 6
++        let mutable hit = false
++        let mutable o = 0
++        while not hit && o + need <= payload.Length do
++            let mutable ok = true
++            for i in 0 .. 5 do if payload.[o + i] <> 0xFFuy then ok <- false
++            if ok then
++                for r in 0 .. 15 do
++                    for i in 0 .. 5 do
++                        if payload.[o + 6 + r * 6 + i] <> mac.[i] then ok <- false
++            if ok then hit <- true
++            o <- o + 1
++        hit
++
++    let onSuspendCmd (c: McuCmd) =
++        let p = c.Payload
++        if p.Length < 8 then fw.ProtoErr "UNI SUSPEND too short"
++        else
++            for (tag, o, len) in Mcu.tlvs p 4 do
++                match tag with
++                | 0 when len >= 8 ->                       // MODE_SETTING {enable, mdtim, wow_suspend}
++                    suspendMode <- p.[o + 4] <> 0uy
++                    mdtim <- int p.[o + 5]
++                    let ws = int p.[o + 6]
++                    log 0 ($"SUSPEND mode {(if suspendMode then 1 else 0)} mdtim {mdtim} wow_suspend {ws}")
++                | 1 when len >= 8 ->                       // WOW_CTRL {cmd, trigger, wakeup_hif}
++                    let cmd = int p.[o + 4]
++                    match cmd with
++                    | 1 ->
++                        active <- true
++                        triggers <- int p.[o + 5]
++                        wakeupHif <- int p.[o + 6]
++                        starts <- starts + 1
++                        woke <- false
++                        if wakeupHif <> 2 then lint ($"WOW_CTRL wakeup_hif {wakeupHif} on a PCIe device (expected 2)")
++                        if triggers &&& (GTK_FAIL ||| SCHED_SCAN) <> 0 then
++                            log 1 ($"WOW_CTRL: triggers 0x{triggers:x} include ones this firmware model does not raise (gtk-rekey-fail / net-detect)")
++                        let ts = trigStr triggers
++                        log 0 ($"WoW start: triggers 0x{triggers:x} ({ts}), wakeup via HIF {wakeupHif}, {patterns.Count} pattern(s)")
++                    | 2 ->
++                        if active then stops <- stops + 1
++                        active <- false
++                        log 0 "WoW stop"
++                    | 3 ->
++                        patterns.Clear(); triggers <- 0
++                        log 0 "WoW parameters cleared"
++                    | n -> fw.ProtoErr ($"WOW_CTRL: unknown cmd {n}")
++                | 2 when len >= 8 ->                       // WOW_GPIO_PARAM {gpio_pin, trigger_lvl}
++                    if p.[o + 4] <> 0xFFuy then log 0 ($"WoW GPIO pin {p.[o + 4]} (PCIe wakes by PME#)")
++                | 4 when len >= 8 + 16 ->                  // WOW_PATTERN {index, enable, data_len, pad, mask[16], pattern[128]}
++                    let idx = int p.[o + 4]
++                    let en = p.[o + 5] <> 0uy
++                    let dl = int p.[o + 6]
++                    if dl > 128 || o + 24 + dl > p.Length then fw.ProtoErr ($"WOW_PATTERN {idx}: length {dl}")
++                    elif en then
++                        patterns.[idx] <- (p.[o + 8 .. o + 23], p.[o + 24 .. o + 24 + dl - 1], dl)
++                        log 0 ($"WoW pattern {idx}: {dl} bytes")
++                    else patterns.Remove idx |> ignore
++                | t -> log 1 ($"UNI SUSPEND: unknown tag {t} (len {len})")
++        fw.Reply(c, [||])
++
++    let onHifCtrl (c: McuCmd) =
++        let p = c.Payload
++        if p.Length < 4 + 5 then
++            fw.ProtoErr "UNI HIF_CTRL too short"
++            fw.Reply(c, [||])
++        else
++            let hifType = int p.[0]
++            if hifType <> 2 then lint ($"HIF_CTRL hif_type {hifType} on PCIe (expected 2)")
++            let tag = int (Le.u16 p 4)
++            if tag <> 0 then
++                log 1 ($"HIF_CTRL: unknown tag {tag}")
++                fw.Reply(c, [||])
++            else
++                let suspend = p.[8] <> 0uy
++                // the result goes out before the host interface sleeps
++                fw.Reply(c, [||])
++                fw.SetHifSuspended suspend
++                if suspend then
++                    hifSuspends <- hifSuspends + 1
++                    woke <- false
++                    pm.HostAsleep <- active
++                    let what = if active then $"WoW armed ({trigStr triggers})" else "no WoW (host stops the MAC)"
++                    log 0 ($"HIF suspended: {what}")
++                    onHifSuspend ()
++                else
++                    hifResumes <- hifResumes + 1
++                    pm.HostAsleep <- false
++                    log 0 ($"HIF resumed (WoW wake this suspend: {lastWake}, frames held back: {dropped})")
++
++    member _.OnUni(c: McuCmd) : bool =
++        match c.Cid with
++        | 0x05 -> onSuspendCmd c; true
++        | 0x07 -> onHifCtrl c; true
++        | _ -> false
++
++    /// A frame received while the host interface is suspended.
++    member _.OnRx (frame: byte[]) (wcid: uint32) (addrType: uint32) =
++        dropped <- dropped + 1
++        if opts.Verbose && frame.Length >= 24 then
++            let plain = data.Plain(frame, wcid, addrType)
++            let pl = match plain with Some f -> $"plain {f.Length}B" | None -> "undecryptable"
++            log 0 ($"wow: held fc 0x{int frame.[0]:x2}{int frame.[1]:x2} a1 {Mac.str frame.[4..9]} a3 {Mac.str frame.[16..21]} wcid {wcid} at {addrType} {frame.Length}B {pl}")
++        if hostAsleep () && not woke && frame.Length >= 24 then
++            let fc0 = int frame.[0]
++            let ftype = (fc0 >>> 2) &&& 3
++            let toUs = Mac.eq frame.[4..9] mac || Mac.isGroup frame.[4..9]
++            if triggers &&& ANY <> 0 && toUs then wake "any frame"
++            elif ftype = 0 && (fc0 = 0xC0 || fc0 = 0xA0) && Mac.eq frame.[4..9] mac then
++                match data.Plain(frame, wcid, addrType) with
++                | Some f when triggers &&& DISCONNECT <> 0 ->
++                    let reason = if f.Length >= 26 then int (Le.u16 f 24) else -1
++                    let kind = if fc0 = 0xC0 then "deauthentication" else "disassociation"
++                    wake ($"disconnect ({kind}, reason {reason})")
++                | Some _ -> ()
++                | None -> log 0 "WoW: undecryptable deauth/disassoc ignored"
++            elif ftype = 2 && (fc0 &&& 0x40) = 0 && toUs then
++                match data.Plain(frame, wcid, addrType) with
++                | None -> ()
++                | Some f ->
++                    let hl = Rxd.hdrLenOf f
++                    let body = if f.Length > hl then f.[hl ..] else [||]
++                    if triggers &&& MAGIC <> 0 && isMagic body then wake "magic packet"
++                    elif triggers &&& BITMAP <> 0 && body.Length >= 8 then
++                        // 802.3 view: DA/SA from the addresses (FromDS: a1 = DA, a3 = SA), type from LLC/SNAP
++                        let fromDs = (int f.[1] &&& 3) = 2
++                        let da = f.[4..9]
++                        let sa = if fromDs then f.[16..21] else f.[10..15]
++                        let eth = Array.concat [ da; sa; body.[6..7]; body.[8..] ]
++                        match patternHit eth with
++                        | Some i -> wake ($"pattern {i}")
++                        | None -> ()
++
++    /// Firmware beacon loss on a BSS.
++    member _.OnBeaconLoss(_idx: int) =
++        if hostAsleep () && triggers &&& BCN_LOST <> 0 then wake "beacon lost"
++
++    member _.OnHifSuspend with get () = onHifSuspend and set v = onHifSuspend <- v
++    member _.Active = active
++
++    member _.Reset() =
++        suspendMode <- false; active <- false; triggers <- 0; patterns.Clear(); woke <- false
++        pm.HostAsleep <- false
++
++    member _.Summary() =
++        $"wow starts={starts} stops={stops} hif_suspends={hifSuspends} hif_resumes={hifResumes} triggers=0x{triggers:x} patterns={patterns.Count} wakes={wakes} pme={pmeAsserted} last_wake={lastWake} rx_held={dropped}"
+--- a/fakewifi/Mt7922/harness/mt7922_ctl.py
++++ b/fakewifi/Mt7922/harness/mt7922_ctl.py
+@@ -1,17 +1,23 @@
+ #!/usr/bin/env python3
+ """Guest -> model control bridge for the MT7922 harness.
+ 
+-  mt7922_ctl.py SERIAL_LOG MONITOR_SOCK DEVID CTL_LOG
++  mt7922_ctl.py SERIAL_LOG MONITOR_SOCK DEVID CTL_LOG [MODEL_LOG]
+ 
+ Follows the guest serial log; each line "[ctl] <cmd>" is handed to the model
+ through the HMP monitor (qom-set /machine/peripheral/DEVID ctl "<cmd>", which
+ calls the model's fakegpu_control export).  Every command and its outcome go to
+ CTL_LOG.  Exits when the serial log stops growing after QEMU is gone (the
+ harness kills it).
++
++"[ctl] pme-relay on" is for the bridge itself: the next "PME# asserted" line in
++MODEL_LOG is relayed as a keyboard event (HMP sendkey; the guest enables the
++i8042 wakeup).  QEMU's pc machine has no PME# -> GPE route, so this stands in for
++the platform's wake path (as fakenic's hostctl does for WoL).
+ """
+ import os, re, socket, sys, time
+ 
+ serial, mon, devid, out = sys.argv[1:5]
++model_log = sys.argv[5] if len(sys.argv) > 5 else None
+ 
+ 
+ def connect():
+@@ -48,7 +54,41 @@
+ log = open(out, "a", buffering=1)
+ pos = 0
+ pat = re.compile(r"^\[ctl\] (.+?)\r?$")
++relay_from = None          # model.log offset while a PME relay is armed
++
++
++def model_size():
++    try:
++        return os.path.getsize(model_log)
++    except (OSError, TypeError):
++        return 0
++
++
++def check_relay():
++    global relay_from
++    if relay_from is None:
++        return
++    size = model_size()
++    if size <= relay_from:
++        return
++    with open(model_log, "rb") as f:
++        f.seek(relay_from)
++        chunk = f.read(size - relay_from)
++    nl = chunk.rfind(b"\n")
++    if nl < 0:
++        return
++    relay_from += nl + 1
++    for line in chunk[: nl + 1].decode("utf-8", "replace").splitlines():
++        if "PME# asserted" in line:
++            s.sendall(b"sendkey shift\n")
++            drain(s)
++            log.write(f"{time.strftime('%H:%M:%S')} PME relay: {line.strip()} -> sendkey shift\n")
++            relay_from = None
++            return
++
++
+ while True:
++    check_relay()
+     try:
+         size = os.path.getsize(serial)
+     except OSError:
+@@ -67,6 +107,10 @@
+             if not m:
+                 continue
+             cmd = m.group(1).replace('"', "")
++            if cmd == "pme-relay on":
++                relay_from = model_size()
++                log.write(f"{time.strftime('%H:%M:%S')} pme-relay armed at model.log offset {relay_from}\n")
++                continue
+             s.sendall(f'qom-set /machine/peripheral/{devid} ctl "{cmd}"\n'.encode())
+             raw = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", drain(s))
+             reply = " | ".join(l.strip() for l in raw.splitlines()
+--- a/fakewifi/Mt7922/harness/mt7922_guest.sh
++++ b/fakewifi/Mt7922/harness/mt7922_guest.sh
+@@ -305,6 +305,63 @@
+     killall wpa_supplicant 2>/dev/null; sleep 1
+ fi
+ 
++# WoWLAN across s2idle: armed for magic packet + disconnect, the host suspends with the link
++# up; while it sleeps a wired host sends who-has (firmware ARP offload must answer), a unicast
++# echo (no trigger: held back) and a magic packet (wake: PME#).  The PME# is relayed as a
++# keyboard event by the ctl bridge (no PME -> GPE route in QEMU pc); an RTC alarm is the
++# fallback.  After resume the association must still be the same one (no reconnect).
++icmp_in_echos() { awk '/^Icmp:/ { if (!h) { for (i = 1; i <= NF; i++) if ($i == "InEchos") c = i; h = 1 } else print $c }' /proc/net/snmp; }
++if has wowlan; then
++    ip link set $IF up
++    start_supp 'network={
++	ssid="fsc-wpa2"
++	psk="fsc-passphrase"
++	key_mgmt=WPA-PSK
++	scan_ssid=1
++}'
++    if wait_state COMPLETED 60 && udhcpc -i $IF -n -q -t 6 -T 3 -s /bin/udhcpc.sh >/dev/null 2>&1; then
++        b0=$(bssid_now)
++        PHY=$(basename $(readlink /sys/class/net/$IF/phy80211))
++        D=$(readlink -f /sys/class/net/$IF/device)
++        myip=$(ip -4 addr show $IF | sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -1)
++        mymac=$(cat /sys/class/net/$IF/address)
++        iw phy $PHY wowlan enable magic-packet disconnect
++        echo "[wowlan] $(iw phy $PHY wowlan show | tr '\n' ' ')"
++        wk=$(cat $D/power/wakeup 2>/dev/null)
++        # bridge first (it handles commands in order), then the model; the model's immediate
++        # echo request tells us both are in place
++        e0=$(icmp_in_echos)
++        ctl "pme-relay on"
++        ctl "wired wow-arm $mymac ${myip:-10.0.2.15}"
++        i=0; while [ $i -lt 60 ] && [ "$(icmp_in_echos)" -le "${e0:-0}" ]; do sleep 1; i=$((i + 1)); done
++        armed=$([ "$(icmp_in_echos)" -gt "${e0:-0}" ] && echo yes || echo no)
++        K=/sys/devices/platform/i8042/serio0/power/wakeup
++        [ -e $K ] && echo enabled > $K
++        A=/sys/class/rtc/rtc0/wakealarm
++        echo 0 > $A 2>/dev/null; echo +120 > $A
++        nl0=$(wc -l </tmp/wpa.log)
++        echo "[wowlan] suspending (armed=$armed device wakeup=$wk)"
++        if echo freeze > /sys/power/state; then rc=ok; else rc=fail; fi
++        wirq=$(cat /sys/power/pm_wakeup_irq 2>/dev/null)
++        echo 0 > $A 2>/dev/null
++        echo "[wowlan] resumed rc=$rc wakeup_irq=${wirq:-?}"
++        sleep 2
++        b1=$(bssid_now); st=$(wpa_state)
++        reassoc=$(tail -n +$((nl0 + 1)) /tmp/wpa.log | grep -c 'Trying to associate\|CTRL-EVENT-DISCONNECTED')
++        n=$(ping_gw 3)
++        iw phy $PHY wowlan disable
++        ctl status
++        if [ $rc = ok ] && [ "$armed" = yes ] && [ "$st" = COMPLETED ] && [ "$b1" = "$b0" ] && [ "$reassoc" = 0 ] && [ "${n:-0}" -ge 2 ] && [ "$wk" = enabled ]; then
++            say "wowlan OK suspend/resume with link kept ($b0), wakeup_irq=${wirq:-?}, ping $n/3"
++        else
++            say "wowlan FAIL rc=$rc armed=$armed wakeup=$wk state=$st bssid $b0 -> $b1 reassoc=$reassoc ping ${n:-0}/3 wakeup_irq=${wirq:-?}"
++        fi
++    else
++        say "wowlan FAIL connect state=$(wpa_state)"
++    fi
++    killall wpa_supplicant 2>/dev/null; sleep 1
++fi
++
+ # AP-initiated deauthentication / disassociation (open, and WPA3 where the frame is a
+ # CCMP-protected robust management frame): the STA must accept it, report the AP's reason
+ # (not locally generated) and reconnect. $1 = deauth|disassoc
+--- a/fakewifi/Mt7922/harness/mt7922_verdict.py
++++ b/fakewifi/Mt7922/harness/mt7922_verdict.py
+@@ -104,7 +104,7 @@
+     t = {}
+     for m in re.finditer(r"^\[t\] (\S+) (\S+)(.*)$", serial, re.M):
+         t.setdefault(m.group(1), []).append((m.group(2), m.group(3).strip()))
+-    for name in ["probe", "up", "scan", "scan6g", "psc", "connect", "dhcp", "ping", "wpa2", "wpa3", "roam", "ps", "rfkill", "apdeauth", "apdisassoc", "reload", "rmmod"]:
++    for name in ["probe", "up", "scan", "scan6g", "psc", "connect", "dhcp", "ping", "wpa2", "wpa3", "roam", "ps", "rfkill", "wowlan", "apdeauth", "apdisassoc", "reload", "rmmod"]:
+         key = name
+         if name == "rmmod":
+             if "reload" not in tests:
+@@ -143,6 +143,41 @@
+             res["psc"] = {"verdict": "FAIL", "detail": "; ".join(why)}
+         else:
+             res["psc"]["detail"] += f" [fw 6 GHz probes={m.group(1)} (PSC only), passive non-PSC visits={m.group(2)}]"
++    if "wowlan" in tests and res.get("wowlan", {}).get("verdict") == "PASS":
++        # the firmware side of WoWLAN, from the model log, in order
++        ctl = read(os.path.join(a.rundir, "ctl.log"))
++        steps = [
++            (r"WoW start: triggers 0x[0-9a-f]+ \([^)]*magic[^)]*disconnect[^)]*\), wakeup via HIF 2", "WoW armed for magic+disconnect over PCIe"),
++            (r"OFFLOAD bss \d+: ARP offload on \(suspend\)", "ARP offload enabled for suspend"),
++            (r"HIF suspended: WoW armed", "host interface suspended with WoW armed"),
++            (r"WoW wake: magic packet; PME# asserted", "magic packet woke the host (PME#)"),
++            (r"HIF resumed", "host interface resumed"),
++            (r"WoW stop", "WoW stopped after resume"),
++            (r"OFFLOAD bss \d+: ARP offload off \(resume\)", "ARP offload back to runtime"),
++        ]
++        pos, missing = 0, []
++        for pat, what in steps:
++            m = re.compile(pat).search(model, pos)
++            if not m:
++                missing.append(what)
++            else:
++                pos = m.end()
++        if "PME relay" not in ctl:
++            missing.append("PME# was not relayed to the platform")
++        st = [l for l in model.splitlines() if "status: " in l and "wow starts=" in l]
++        held = re.search(r"rx_held=(\d+)", st[-1]) if st else None
++        arpw = re.search(r"fw_arp_wow=(\d+)", st[-1]) if st else None
++        if not arpw or int(arpw.group(1)) == 0:
++            missing.append("the firmware did not answer ARP while the host slept")
++        if not held or int(held.group(1)) == 0:
++            missing.append("no frame was held back by the firmware during suspend")
++        wirq = re.search(r"\[wowlan\] resumed rc=\w+ wakeup_irq=(\S+)", serial)
++        if wirq and wirq.group(1) not in ("1", "?"):
++            missing.append(f"the system woke from IRQ {wirq.group(1)}, not the relayed PME# (i8042 IRQ 1)")
++        if missing:
++            res["wowlan"] = {"verdict": "FAIL", "detail": "; ".join(missing)}
++        else:
++            res["wowlan"]["detail"] += f" [fw: magic-packet wake with PME#, ARP offload in suspend, {held.group(1)} frame(s) held back]"
+     for kick in ("apdeauth", "apdisassoc"):
+         if kick in tests and res.get(kick, {}).get("verdict") == "PASS":
+             # the WPA3 run's frame is a CCMP-protected robust management frame: the hardware
+--- a/fakewifi/Mt7922/harness/run_mt7922.sh
++++ b/fakewifi/Mt7922/harness/run_mt7922.sh
+@@ -129,7 +129,7 @@
+ start=$(date +%s.%N)
+ if [[ -x "$REPO/tools/build/b" ]]; then "$REPO/tools/build/b" vm hold --pid "$BASHPID" --max "$TIMEOUT" --tag "fakewifi mt7922 $W" || true; fi
+ : >"$LOG"
+-python3 -I "$H/mt7922_ctl.py" "$LOG" "$W/monitor.sock" wifi0 "$W/ctl.log" 2>>"$W/ctl.log" &
++python3 -I "$H/mt7922_ctl.py" "$LOG" "$W/monitor.sock" wifi0 "$W/ctl.log" "$W/model.log" 2>>"$W/ctl.log" &
+ ctlpid=$!
+ timeout "${TIMEOUT}s" "${CMD[@]}" </dev/null >"$LOG" 2>"$W/qemu.stderr"
+ qrc=$?

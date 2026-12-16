@@ -1,0 +1,50 @@
+diff -ruN a/harness/multi/devices/rtc/guest.sh b/harness/multi/devices/rtc/guest.sh
+--- a/harness/multi/devices/rtc/guest.sh	1969-12-31 16:00:00.000000000 -0800
++++ b/harness/multi/devices/rtc/guest.sh	2026-12-16 10:45:20.653653770 -0800
+@@ -0,0 +1,14 @@
++#!/bin/sh
++# rtc (guest): +5 s RTC alarm, waited for without suspending; elapsed guest time.
++[ -e /dev/rtc0 ] || { echo "MULTI-RTC FAIL no /dev/rtc0"; exit 1; }
++command -v rtcwake >/dev/null 2>&1 || { echo "MULTI-RTC FAIL no rtcwake in the guest"; exit 1; }
++t0=$(monotonic)
++rtcwake -d rtc0 -m on -s 5 >/tmp/rtcwake.out 2>&1; rc=$?
++t1=$(monotonic)
++dt=$((t1 - t0))
++cat /tmp/rtcwake.out
++if [ $rc -eq 0 ] && [ $dt -ge 4 ] && [ $dt -lt 10 ]; then
++    echo "MULTI-RTC PASS +5 s alarm fired after ${dt} s guest time"
++else
++    echo "MULTI-RTC FAIL +5 s alarm: rtcwake rc=$rc after ${dt} s guest time (want 4..9)"
++fi
+diff -ruN a/harness/multi/devices/rtc/host.sh b/harness/multi/devices/rtc/host.sh
+--- a/harness/multi/devices/rtc/host.sh	1969-12-31 16:00:00.000000000 -0800
++++ b/harness/multi/devices/rtc/host.sh	2026-12-16 10:45:20.650653707 -0800
+@@ -0,0 +1,13 @@
++# shellcheck shell=bash
++# rtc: no extra device -- checks the machine's own CMOS RTC alarm against guest
++# time.  Linux: `rtcwake -m on -s 5` (arm +5 s, poll /dev/rtc0 until it fires,
++# no suspend) must return within 10 s of guest CLOCK_MONOTONIC.  Under icount
++# this holds only with -rtc clock=vm (multi.sh qemu_base).  OS: not judged.
++DEV_SLOT=
++dev_linux_check() {
++    local l; l=$(grep '^MULTI-RTC ' "$DEV_GUEST_LOG" 2>/dev/null | tail -n 1)
++    [[ -n "$l" ]] || { echo "no MULTI-RTC line from the guest"; return 1; }
++    echo "${l#MULTI-RTC }"
++    [[ "$l" == "MULTI-RTC PASS"* ]]
++}
++dev_os_check() { echo "rtc: Linux-only check"; return 77; }
+diff -ruN a/harness/multi/multi.sh b/harness/multi/multi.sh
+--- a/harness/multi/multi.sh	2026-12-16 10:45:20.636996283 -0800
++++ b/harness/multi/multi.sh	2026-12-16 10:45:20.647467728 -0800
+@@ -236,7 +236,10 @@
+ # ------------------------------------------------------------ common QEMU
+ qemu_base() {  # mode -> QEMU_ARGS
+     QEMU_ARGS=("$QEMU_BIN")
+-    [[ -n "$ICOUNT" ]] && QEMU_ARGS+=(-icount "$ICOUNT")
++    # icount sleep=off runs the guest clocks off instruction count; the RTC must follow
++    # them (clock=vm) or guest RTC alarms fire late in guest time (12-16: AP saw +5 s
++    # alarms wake after 47-88 s, BT's suspend hung).  Claim: devices/rtc.
++    [[ -n "$ICOUNT" ]] && QEMU_ARGS+=(-icount "$ICOUNT" -rtc "base=utc,clock=vm")
+     if [[ $MACHINE = q35 ]]; then
+         QEMU_ARGS+=(-machine q35 -global q35-pcihost.pci-hole64-size=64G)
+     fi

@@ -1,0 +1,484 @@
+--- a/fakenic/multi/nic2/host.sh
++++ b/fakenic/multi/nic2/host.sh
+@@ -50,6 +50,8 @@
+     [[ -n "${ND_SMP:-}" ]] && printf '%s\n' -smp "$ND_SMP"
+     [[ "${ND_KVM:-0}" = 1 ]] && printf '%s\n' -accel kvm -cpu host
+     printf '%s\n' -fw_cfg "name=opt/fsc/nd_port_rtl8125,string=$(cat "$DEV_DIR/port")"
++    # offload perf pass (KiB each way, offloads off then on); NIC2_PERF_KB=0 skips
++    [[ "${NIC2_FAULT:-0}" = 1 ]] || printf '%s\n' -fw_cfg "name=opt/fsc/nd_perf_kb,string=${NIC2_PERF_KB:-1024}"
+     # NIC2_FAULT=1: the driver drops one IMR re-enable; its lost-interrupt
+     # watchdog must catch it (the OS check then expects lost=1 + TEST FAIL)
+     [[ "${NIC2_FAULT:-0}" = 1 ]] && printf '%s\n' -fw_cfg "name=opt/fsc/rtl_fault,string=1"
+@@ -114,6 +116,18 @@
+         echo "FAIL: no tcp bulk result"; fail=1
+     fi
+     grep -a 'HWLINT' "$DEV_DIR/model.log" && { echo "FAIL: model HWLINT under the OS driver"; fail=1; }
++    local perf=""
++    if [[ "${NIC2_PERF_KB:-1024}" != 0 ]]; then
++        grep -qE '\[ND[0-9]+:rtl8125\] perf offload=off .* ok=1$' "$L" || { echo "FAIL: no offload=off perf run"; fail=1; }
++        grep -qE '\[ND[0-9]+:rtl8125\] perf offload=on .* ok=1$' "$L" || { echo "FAIL: no offload=on perf run"; fail=1; }
++        # the hardware paths really ran: TSO segments and RX checksum verdicts from the chip
++        local tso rxc
++        tso=$(grep -oP '\[ND\d+:rtl8125\] offload stats tso_segs=\K\d+' "$L" | tail -1)
++        rxc=$(grep -oP '\[ND\d+:rtl8125\] offload stats .*rx_csum_ok=\K\d+' "$L" | tail -1)
++        (( ${tso:-0} > 0 )) || { echo "FAIL: TSO never used (tso_segs=${tso:-none})"; fail=1; }
++        (( ${rxc:-0} > 0 )) || { echo "FAIL: no RX checksum verdicts (rx_csum_ok=${rxc:-none})"; fail=1; }
++        perf=", $(grep -oP 'perf offload=off .*?tx_mbps=\d+ rx_mbps=\d+' "$L" | head -1 | sed 's/ features=0x[0-9a-f]*//') / $(grep -oP 'perf offload=on .*?tx_mbps=\d+ rx_mbps=\d+' "$L" | head -1 | sed 's/ features=0x[0-9a-f]*//'), tso_segs=${tso:-0}"
++    fi
+     (( fail == 0 )) || { echo "OS rtl8125: FAIL"; return 1; }
+-    echo "OS rtl8125: $(grep -oh 'link up.*' "$L" | head -1), lease, ping, tcp ${n}B each way verified"
++    echo "OS rtl8125: $(grep -oh 'link up.*' "$L" | head -1), lease, ping, tcp ${n}B each way verified${perf}"
+ }
+--- a/os/ndtest.fs
++++ b/os/ndtest.fs
+@@ -50,6 +50,9 @@
+ let mutable ntRexmit = 0
+ let mutable ntOoo = 0
+ let mutable ntCloseStatus = 0
++let mutable ntDataT0 = 0           // tsc when the data phase started
++let mutable ntTxDoneT = 0          // tsc when all our data was acked / all echo received
++let mutable ntRxDoneT = 0
+ let mutable ntBulk = 256 * 1024
+ let mutable ntStreamLen = 16 + ntBulk
+ 
+@@ -302,6 +305,9 @@
+     else
+     // stream out with at most 48 segments in flight; echo checked as it comes
+     let mutable sent = 0
++    ntDataT0 <- cpuRdtsc ()
++    ntTxDoneT <- 0
++    ntRxDoneT <- 0
+     let limitTsc = cpuRdtsc () + ntMs 60000
+     while (ntAcked < ntStreamLen || ntRcvd < ntBulk) && (ntTcpState = 2 || ntTcpState = 3) && cpuRdtsc () < limitTsc do
+         let mutable go = 1
+@@ -310,6 +316,8 @@
+             let n = if n0 > tcMss then tcMss else n0
+             if ntSendChunk sent n = 1 then sent <- sent + n else go <- 0
+         ntPump 10
++        if ntTxDoneT = 0 && ntAcked >= ntStreamLen then ntTxDoneT <- cpuRdtsc ()
++        if ntRxDoneT = 0 && ntRcvd >= ntBulk then ntRxDoneT <- cpuRdtsc ()
+     // close: the stack sends our FIN once everything is acked, waits for the peer's
+     ntPost nmTcpClose 0 0 0 0 |> ignore
+     let edl = cpuRdtsc () + ntMs 7000
+@@ -400,6 +408,53 @@
+         nl ()
+         ntField nmStats 6
+ 
++// ---------------------------------------------------------------- offload perf
++// fw_cfg opt/fsc/nd_perf_kb = KiB each way: one bulk with every offload off,
++// one with all the device's offloads on; per-direction Mbps, then the offload
++// counters proving the hardware path ran (TSO segments, RX csum verified).
++let ntMbps (bytes: int) (t1: int) =
++    if t1 = 0 || tscPerUs <= 0 then 0
++    else
++        let us = (t1 - ntDataT0) / tscPerUs
++        if us <= 0 then 0 else (bytes * 8) / us
++
++let ntPerfOne (on: int) (kb: int) =
++    let ok0 = ntCall nmFeatures ntNd 0 0 (if on = 1 then 0xFFFFFF else 0) 1000
++    let fe = ntField nmFeatures 6
++    ntTcpReset (kb * 1024)
++    let r = ntTcpTest ()
++    ntTag ()
++    putS "perf offload="
++    if on = 1 then putS "on" else putS "off"
++    putS " features="
++    putx fe
++    putS " tx_mbps="
++    putd (ntMbps (ntBulk + 16) ntTxDoneT)
++    putS " rx_mbps="
++    putd (ntMbps ntBulk ntRxDoneT)
++    putS " ok="
++    putd (r &&& ok0)
++    nl ()
++    r &&& ok0
++
++let ntPerf (kb: int) =
++    let a = ntPerfOne 0 kb
++    let b = ntPerfOne 1 kb
++    let q = ntCall nmFeatures ntNd 0 0 -1 1000
++    ntTag ()
++    putS "offload stats tso_segs="
++    putd (ntField nmFeatures 4)
++    putS " rx_csum_ok="
++    putd (ntField nmFeatures 5)
++    putS " rx_hashed="
++    putd (ntField nmFeatures 2)
++    putS " stack_tso_frames="
++    putd (ntField nmFeatures 3)
++    putS " stack_sw_rx_csum="
++    putd (ntField nmFeatures 7)
++    nl ()
++    a &&& b &&& q
++
+ let ntTestNic () =
+     let mutable ok = 1
+     ntTag ()
+@@ -425,6 +480,8 @@
+     if ok = 1 then
+         ntTcpReset (256 * 1024)
+         ok <- ntTcpTest ()
++    let perfKb = ntReadCfgNum "opt/fsc/nd_perf_kb"
++    if ok = 1 && perfKb > 0 then ok <- ntPerf perfKb
+     let soak = ntReadCfgNum "opt/fsc/nd_soak"
+     if ok = 1 && soak > 0 then ok <- ntSoak soak
+     let lost = ntStats ()
+@@ -530,7 +587,7 @@
+     // its rings are freed: wait (on the client's ring, not tx) until the
+     // client has seen the slot gone; on >1 CPU re-registering at once would
+     // refill the slot before the client looks
+-    sync (Recv goRing) (netMs 5000) |> ignore
++    sync (Recv goRing) (netMs 60000) |> ignore
+     let tx2 = ringCreate 16
+     let rx2 = ringCreate 16
+     let ctl2 = ringCreate 16
+--- a/os/net.fs
++++ b/os/net.fs
+@@ -110,6 +110,8 @@
+ let nmTcpClosed = 11    // stack -> app {sock status arg=retransmits arg2=out-of-order}
+ let nmTcpAbort = 12     // app -> stack {sock}: RST
+ let nmRoute = 13        // {ip} -> {ip nd (-1 unreachable) arg=next hop}
++let nmFeatures = 15     // {nd arg=cap mask (-1 = query)} -> after the driver's STATS:
++                        //   {nd arg=tsoSegs arg2=rxCsumOk arg3=features ip=rxHashed port=stack TSO frames len=stack sw-checked rx}
+ let nmArp = 14          // {nd ip} -> {nd ip arg=mac bytes 0-1 arg2=mac bytes 2-5 status 0 / -1 asked}
+ 
+ // Message bufs
+@@ -233,6 +235,24 @@
+     s
+ 
+ let mutable netTxDrops = 0
++let mutable netTsoFrames = 0
++
++// A TSO super-frame buf for frameBytes (<= ndTsoBufBytes - headroom; physically
++// contiguous pages), header zeroed.  Sized tight: 43 MSS + headers stays in 16 pages.
++let netTsoBufAlloc (frameBytes: int) =
++    let h = bufAlloc (ndHeadroom + frameBytes)
++    if h > 0 then
++        bufWr32 h ndOffFlags 0
++        bufWr32 h ndOffAux 0
++        bufWr32 h ndOffHdrs 0
++        bufSetLen h 0
++    h
++
++// TSO usable on nd now: the device has it on, with both TX checksum offloads
++let netTsoOk (nd: int) =
++    let fe = ndFeatures.[nd] &&& ndCaps.[nd]
++    let need = ndCapTso4 ||| ndCapTxIpCsum ||| ndCapTxL4Csum
++    if (fe &&& need) = need then 1 else 0
+ 
+ // Send a built frame: flags = ndfTx* checksum requests.  Devices without the
+ // offload get the checksums done here.
+--- a/os/netsvc.fs
++++ b/os/netsvc.fs
+@@ -13,6 +13,7 @@
+ let netStatsSess : int[] = Array.zeroCreate ndMax   // session + 1 waiting for STATS
+ let netStatsGen0 : int[] = Array.zeroCreate ndMax
+ let netStatsAt : int[] = Array.zeroCreate ndMax
++let netStatsOp : int[] = Array.zeroCreate ndMax     // reply op: nmStats or nmFeatures
+ let mutable netRxBad = 0
+ 
+ // ---------------------------------------------------------------- frames in
+@@ -95,8 +96,19 @@
+ let netStatsReply (nd: int) =
+     let s = netStatsSess.[nd] - 1
+     netStatsSess.[nd] <- 0
+-    let h = netMsgAlloc nmStats
+-    if h > 0 then
++    let op = if netStatsOp.[nd] = nmFeatures then nmFeatures else nmStats
++    let h = netMsgAlloc op
++    if h > 0 && op = nmFeatures then
++        let mutable m = netMsgOf h
++        m.nd <- int64 nd
++        m.arg <- int64 ndTsoSegs.[nd]
++        m.arg2 <- int64 ndRxCsumOk.[nd]
++        m.arg3 <- int64 ndFeatures.[nd]
++        m.ip <- int64 ndRxHashed.[nd]
++        m.port <- int64 netTsoFrames
++        m.len <- int64 netRxSwChecked
++        netReply s h |> ignore
++    elif h > 0 then
+         let mutable m = netMsgOf h
+         m.nd <- int64 nd
+         m.ip <- int64 ndRxFrames.[nd]
+@@ -112,9 +124,22 @@
+     if ndLive nd = 0 then netReplyMsg s nmStats 0 nd 0 0 -1
+     else
+         netStatsSess.[nd] <- s + 1
++        netStatsOp.[nd] <- nmStats
+         netStatsGen0.[nd] <- ndStatsGen.[nd]
+         netStatsAt.[nd] <- cpuRdtsc ()
+         ndControl nd ndCtlStats 0 |> ignore
++
++// Offload features (like ethtool -K): the driver applies the mask and answers
++// STATS with the mask in effect (ndFeatures); mask -1 only asks
++let netReqFeatures (s: int) (nd: int) (mask: int) =
++    if ndLive nd = 0 then netReplyMsg s nmFeatures 0 nd 0 0 -1
++    else
++        netStatsSess.[nd] <- s + 1
++        netStatsOp.[nd] <- nmFeatures
++        netStatsGen0.[nd] <- ndStatsGen.[nd]
++        netStatsAt.[nd] <- cpuRdtsc ()
++        if mask < 0 then ndControl nd ndCtlStats 0 |> ignore
++        else ndControl nd ndCtlFeatures (mask &&& ndCaps.[nd]) |> ignore
+ 
+ let netReqRoute (s: int) (ip: int) =
+     let r = netRoute ip
+@@ -156,6 +181,7 @@
+     if op = nmTcpAbort then tcAbort s sock
+     if op = nmRoute then netReqRoute s ip
+     if op = nmArp then netReqArp s nd ip
++    if op = nmFeatures then netReqFeatures s nd (int m.arg)
+     bufRelease h
+ 
+ let netOnReq (s: int) (h: int) =
+@@ -271,6 +297,7 @@
+             let h = ringTryRead netAppRing
+             if h > 0 then netOnOpen h |> ignore else more <- 0
+         netDrain ()
++        tcFlush ()
+         netTick ()
+ 
+ // kernel.fs hook: the app ring, then the stack proc (after ndInit)
+--- a/os/rtl8125.fs
++++ b/os/rtl8125.fs
+@@ -56,6 +56,11 @@
+ let rtlTxCount : int[] = Array.zeroCreate rtlMaxDevs
+ let rtlRxDrops : int[] = Array.zeroCreate rtlMaxDevs
+ let rtlIrqs : int[] = Array.zeroCreate rtlMaxDevs
++// offloads: caps in effect (ndCtlFeatures), TSO segments produced, RX csum-verified frames
++let rtlCaps = ndCapTxIpCsum ||| ndCapTxL4Csum ||| ndCapTso4 ||| ndCapRxCsum ||| ndCapVlanTx ||| ndCapVlanRx
++let rtlFeat : int[] = Array.zeroCreate rtlMaxDevs
++let rtlTsoSegs : int[] = Array.zeroCreate rtlMaxDevs
++let rtlRxCsumOk : int[] = Array.zeroCreate rtlMaxDevs
+ // lost-interrupt watchdog: work seen pending at a tick, irq count then, lost
+ let rtlIrqPend : int[] = Array.zeroCreate rtlMaxDevs
+ let rtlWdPend : int[] = Array.zeroCreate rtlMaxDevs
+@@ -353,11 +358,21 @@
+                 ptrWrite64 (rtlTxMap.[d] + i * 8) 0
+             rtlTxClean.[d] <- (i + 1) % rtlRingSize
+ 
++// TSO (r8169 rtl8169_tso_csum_v2): opts1 GTSENV4 + transport offset, opts2
++// MSS; the chip cuts the payload into MSS segments and fixes lengths/ids and
++// checksums per segment.  0 when the buf is not a TSO request.
++let rtlIsTso (d: int) (h: int) =
++    if ndFlags h &&& ndfTxTso <> 0 && rtlFeat.[d] &&& ndCapTso4 <> 0 && ndL4Off h > 0 && (ndAux h &&& 0xFFFF) > 0 then 1 else 0
++
++let rtlTxOpts1Tso (h: int) = txGtsenV4 ||| ((ndL4Off h &&& txGttcphoMask) <<< txGttcphoShift)
++
+ // opts2 for the netdev TX flags: checksum v2 bits with the transport offset
+-let rtlTxOpts2 (h: int) =
++let rtlTxOpts2 (d: int) (h: int) =
+     let f = ndFlags h
+     let mutable o2 = 0
+-    if f &&& (ndfTxIpCsum ||| ndfTxL4Csum) <> 0 then
++    if rtlIsTso d h = 1 then
++        o2 <- ((ndAux h &&& 0xFFFF) &&& txMssMask) <<< txMssShift
++    elif f &&& (ndfTxIpCsum ||| ndfTxL4Csum) <> 0 then
+         let fr = ndFrame h
+         let l3 = 14
+         let ihl = (ptrRead8 (fr + l3) &&& 15) * 4
+@@ -381,16 +396,28 @@
+         let len = ndLen h
+         ptrWrite64 (rtlTxMap.[d] + i * 8) h
+         ptrWrite64 (desc + 8) (ndFrame h)
+-        ptrWrite32 (desc + 4) (rtlTxOpts2 h)
++        ptrWrite32 (desc + 4) (rtlTxOpts2 d h)
+         let eor = if i = rtlRingSize - 1 then descEor else 0
++        let tso = rtlIsTso d h
++        let o1x = if tso = 1 then rtlTxOpts1Tso h else 0
++        if tso = 1 then
++            let mss = ndAux h &&& 0xFFFF
++            let pay = len - ndL4Off h - ((ptrRead8 (ndFrame h + ndL4Off h + 12) >>> 4) * 4)
++            rtlTsoSegs.[d] <- rtlTsoSegs.[d] + (if pay <= 0 then 1 else (pay + mss - 1) / mss)
+         cpuMfence ()
+-        ptrWrite32 desc (rtlOwn ||| eor ||| descFirstFrag ||| descLastFrag ||| len)
++        ptrWrite32 desc (rtlOwn ||| eor ||| descFirstFrag ||| descLastFrag ||| o1x ||| len)
+         rtlTxHead.[d] <- (i + 1) % rtlRingSize
+         rtlTxCount.[d] <- rtlTxCount.[d] + 1
+         1
+ 
+ let rtlTxSendOrDrop (d: int) (h: int) =
+-    if rtlLink.[d] = 1 then
++    // a TSO super-frame while TSO is off (raced a feature change): never put it on the wire
++    let badTso = if ndFlags h &&& ndfTxTso <> 0 && rtlIsTso d h = 0 then 1 else 0
++    if badTso = 1 then
++        rtlTxDrops.[d] <- rtlTxDrops.[d] + 1
++        bufRelease h
++        0
++    elif rtlLink.[d] = 1 then
+         if rtlTxOne d h = 0 then
+             rtlTxPending.[d] <- h
+             0
+@@ -440,7 +467,11 @@
+     let len = (o1 &&& rxLenMask) - 4
+     if whole && (o1 &&& rxRes) = 0 && h <> 0 && len >= 14 then
+         ndSetLen h len
+-        ndSetFlags h (rtlRxFlags o1 o2)
++        let rf0 = rtlRxFlags o1 o2
++        // RX checksum reporting off (ndCtlFeatures): report nothing, like Linux with rx-checksumming off
++        let rf = if rtlFeat.[d] &&& ndCapRxCsum = 0 then rf0 &&& ~~~(ndfRxIpOk ||| ndfRxL4Ok ||| ndfRxIpBad ||| ndfRxL4Bad) else rf0
++        if rf &&& ndfRxL4Ok <> 0 then rtlRxCsumOk.[d] <- rtlRxCsumOk.[d] + 1
++        ndSetFlags h rf
+         let tci = o2 &&& 0xFFFF
+         ndSetAux h ((((tci &&& 0xFF) <<< 8) ||| ((tci >>> 8) &&& 0xFF)) <<< 16)
+         rtlRxCount.[d] <- rtlRxCount.[d] + 1
+@@ -624,7 +655,8 @@
+             putS " rings "
+             putd rtlRingSize
+             nl ()
+-            let caps = ndCapTxIpCsum ||| ndCapTxL4Csum ||| ndCapRxCsum ||| ndCapVlanTx ||| ndCapVlanRx
++            let caps = rtlCaps
++            rtlFeat.[d] <- caps
+             ndDrvRegister ndKindRtl8125 caps 1500 bdf (rtlMacLo d) (rtlMacHi d) rtlTxRing.[d] rtlRxRing.[d] rtlCtlRing.[d] rtlEvtRing.[d]
+ 
+ // Every RTL8125B found (runs in rtlProc).  Returns the count.
+@@ -640,7 +672,8 @@
+ // The driver process: one for all RTL8125B devices
+ // ============================================================================
+ let rtlSendStats (d: int) =
+-    ndDrvStats rtlEvtRing.[d] rtlRxCount.[d] rtlTxCount.[d] rtlRxDrops.[d] rtlTxDrops.[d] rtlIrqs.[d] rtlLost.[d] |> ignore
++    ndDrvStatsX rtlEvtRing.[d] rtlRxCount.[d] rtlTxCount.[d] rtlRxDrops.[d] rtlTxDrops.[d] rtlIrqs.[d] rtlLost.[d]
++                rtlTsoSegs.[d] 0 rtlRxCsumOk.[d] rtlFeat.[d] |> ignore
+ 
+ let rtlControl (d: int) (c: int) =
+     let op = (c >>> 24) &&& 0xFF
+@@ -649,6 +682,11 @@
+         if c &&& 1 <> 0 then rtlW32 d rtlRxConfig (rc ||| rxAcceptAllPhys)
+         else rtlW32 d rtlRxConfig (rc &&& ~~~rxAcceptAllPhys)
+     if op = ndCtlStats then rtlSendStats d
++    // like ethtool -K: TX offloads gate what the driver honours, RX csum
++    // gates reporting; answered with STATS carrying the mask in effect
++    if op = ndCtlFeatures then
++        rtlFeat.[d] <- (c &&& 0xFFFFFF) &&& rtlCaps
++        rtlSendStats d
+     // ndCtlMcAdd: the hash filter is all-ones already; ndCtlMtu: 1500 only
+ 
+ // MSI/MSI-X fire on a rising edge of (IntrStatus & IntrMask): an event that
+--- a/os/tcp.fs
++++ b/os/tcp.fs
+@@ -45,6 +45,7 @@
+ let tcQHead : int[] = Array.zeroCreate tcMax     // oldest unacked entry
+ let tcQTail : int[] = Array.zeroCreate tcMax     // next free entry
+ let tcQNext : int[] = Array.zeroCreate tcMax     // next entry to send
++let tcDirty : int[] = Array.zeroCreate tcMax     // queued data not pushed yet (TSO batching)
+ let mutable tcNextPort = 49152
+ let mutable tcNextIss = 0x4E320000
+ 
+@@ -76,6 +77,42 @@
+             if len > 0 then netCopy (t + 20) data len
+             writeBE16 (t + 16) (netPseudo (netIp nd) tcRip.[c] 6 l4)
+             netTx nd h (14 + 20 + l4) (ndfTxIpCsum ||| ndfTxL4Csum)
++
++// One TSO super-frame: queue entries [first, first+count) = bytes of stream
++// from offset off.  The NIC cuts it into MSS segments (PSH only on the last).
++// L4 checksum field = pseudo-header sum WITHOUT the length (netdev TSO rule).
++let tcTsoMax = 43 * tcMss
++let tcSegTso (c: int) (first: int) (count: int) (off: int) (bytes: int) =
++    let nd = tcNd.[c]
++    let ai = netNextHopMac nd tcHop.[c]
++    if ai >= 0 then
++        let h = netTsoBufAlloc (14 + 20 + 20 + bytes)
++        if h > 0 then
++            let f = ndFrame h
++            let l4 = 20 + bytes
++            netEthTo f nd ai 0x0800
++            netIpHdr f (netIp nd) tcRip.[c] 6 l4
++            let t = f + 34
++            writeBE16 t tcLport.[c]
++            writeBE16 (t + 2) tcRport.[c]
++            writeBE32 (t + 4) (tcSeqOf c off)
++            writeBE32 (t + 8) (tcAckOf c)
++            ptrWrite8 (t + 12) 0x50
++            ptrWrite8 (t + 13) 0x18
++            writeBE16 (t + 14) 65535
++            writeBE16 (t + 18) 0
++            let mutable pos = t + 20
++            let mutable k = 0
++            while k < count do
++                let q = tcQi c (first + k)
++                netCopy pos (netData tcQBuf.[q]) tcQLen.[q]
++                pos <- pos + tcQLen.[q]
++                k <- k + 1
++            writeBE16 (t + 16) (netPseudo (netIp nd) tcRip.[c] 6 0)
++            ndSetAux h tcMss
++            ndSetHdrs h 14 34
++            netTsoFrames <- netTsoFrames + 1
++            netTx nd h (14 + 20 + l4) (ndfTxTso ||| ndfTxIpCsum ||| ndfTxL4Csum)
+ 
+ let tcAckNow (c: int) =
+     tcSeg c 0x10 tcSndNxt.[c] 0 0
+@@ -145,9 +182,26 @@
+ 
+ // ---------------------------------------------------------------- sending
+ // Send queued segments the window allows
++// How many queue entries from tcQNext fit one TSO frame within the window
++// limit (0/1 = no point).  Sets tcBatchBytes.
++let mutable tcBatchBytes = 0
++let tcBatch (c: int) (limit: int) =
++    let mutable n = 0
++    let mutable bytes = 0
++    let mutable go = 1
++    while go = 1 && tcQNext.[c] + n <> tcQTail.[c] && n < tcQMax do
++        let q = tcQi c (tcQNext.[c] + n)
++        if bytes + tcQLen.[q] > tcTsoMax || tcQOff.[q] + tcQLen.[q] - tcSndUna.[c] > limit then go <- 0
++        else
++            bytes <- bytes + tcQLen.[q]
++            n <- n + 1
++    tcBatchBytes <- bytes
++    n
++
+ let tcPush (c: int) =
+     let win = if tcPeerWin.[c] < tcMss then tcMss else tcPeerWin.[c]
+-    let limit = if win > 32 * tcMss then 32 * tcMss else win
++    let limit = if win > 44 * tcMss then 44 * tcMss else win
++    let tso = netTsoOk tcNd.[c]
+     let mutable go = 1
+     while go = 1 && tcQNext.[c] <> tcQTail.[c] do
+         let q = tcQi c tcQNext.[c]
+@@ -155,9 +209,16 @@
+         if off + tcQLen.[q] - tcSndUna.[c] > limit then go <- 0
+         else
+             if tcSndUna.[c] = tcSndNxt.[c] then tcProgress.[c] <- cpuRdtsc ()
+-            tcSeg c 0x18 off (netData tcQBuf.[q]) tcQLen.[q]
+-            tcSndNxt.[c] <- off + tcQLen.[q]
+-            tcQNext.[c] <- tcQNext.[c] + 1
++            let n = if tso = 1 then tcBatch c limit else 1
++            if n >= 2 then
++                let bytes = tcBatchBytes
++                tcSegTso c tcQNext.[c] n off bytes
++                tcSndNxt.[c] <- off + bytes
++                tcQNext.[c] <- tcQNext.[c] + n
++            else
++                tcSeg c 0x18 off (netData tcQBuf.[q]) tcQLen.[q]
++                tcSndNxt.[c] <- off + tcQLen.[q]
++                tcQNext.[c] <- tcQNext.[c] + 1
+     // all data out and the app asked to close: FIN
+     if go = 1 && tcCloseReq.[c] = 1 && tcFinSent.[c] = 0 && tcQNext.[c] = tcQTail.[c] then
+         tcSeg c 0x11 tcQEnd.[c] 0 0
+@@ -178,7 +239,9 @@
+         tcQLen.[q] <- n
+         tcQEnd.[c] <- tcQEnd.[c] + n
+         tcQTail.[c] <- tcQTail.[c] + 1
+-        tcPush c
++        // TSO devices: batch everything the app queued in this round; the
++        // stack proc pushes once after draining its requests (tcFlush)
++        if netTsoOk tcNd.[c] = 1 then tcDirty.[c] <- 1 else tcPush c
+         1
+ 
+ // Peer acked up to stream offset a: drop acked entries, credit the app
+@@ -320,6 +383,15 @@
+             if finAcked = 1 && tcPeerFin.[c] = 1 then tcClosedReply c 0
+             elif now - tcCloseAt.[c] > netMs 5000 then tcClosedReply c (if finAcked = 1 then 0 else -6)
+ 
++// Push connections with batched data (after the stack drained its requests)
++let tcFlush () =
++    let mutable c = 0
++    while c < tcMax do
++        if tcUsed.[c] = 1 && tcDirty.[c] = 1 then
++            tcDirty.[c] <- 0
++            tcPush c
++        c <- c + 1
++
+ let tcTick () =
+     let mutable c = 0
+     while c < tcMax do

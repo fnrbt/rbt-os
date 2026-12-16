@@ -1,21 +1,32 @@
-Track T unsubmitted work: ELAN (native elan_i2c) second touchpad, model side.
-Baseline: shared tree at wave 1215-0057xx (d4a6c70f) plus later landings; these files apply on current master.
+Track T unsubmitted overlays (2026-12-16 wind-down). One subdirectory per set; files inside keep repo-relative paths.
+BASE.txt (if present) = the overlay's .wave/base. Materialize with scripts/mktree.py <root> <overlay> <out>
+(non-overlay files are symlinks; never cp into a materialized tree). Descs in ../descs/.
 
-Files (repo-relative):
-  fakehid/Core/ElanI2c.fs        NEW  ELAN I2C target (II2cTarget): 16-bit LE register protocol, reset ack 00 00,
-                                      30-byte device desc (0x0001), 158-byte report desc (0x0002), ID regs
-                                      (pattern 1, IC type 0x0D, product 0x0074 -> no QUICK_WAKEUP / ASUS quirks),
-                                      STAND reset/wake/sleep, SET mode, POWER (0x0307), 34-byte 0x5D reports
-                                      (5 fingers, slot = finger index, y flipped), irq pulsed per report (level+edge
-                                      hosts), pressure alternates per report so evdev never drops a frame,
-                                      gesture start: `start ptp` = on abs mode; `start host` = after a
-                                      sleep/power-off + resume (suspend/resume is the Linux trigger).
-  fakehid/Core/Model.fs          --pad ptp|elan, --elan-addr 0x15; attaches ElanTouchpad; Summary/Passed include it.
-  fakehid/Core/FakeHid.Core.fsproj  Compile ElanI2c.fs after Ptp.fs.
-  fakehid/Core/Tests/Tests.fs    ELAN section: probe byte, reset ack + irq, descriptors, ID regs, abs mode,
-                                      power off/on + reset (resume), all frames delivered, decode of finger 0, 2-finger frame.
-  fakehid/harness/gen_ssdt.py    --pad elan: _HID ELAN0634, no _CID/_DSM, addr 0x15, Edge on apic / Level on gpio.
-                                      PTP output verified byte-identical to the old generator; both elan variants compile with iasl.
+T.2d/  Rebase of pending T.2/1216-070331-1081387 (AMD FCH touchpad: os/amd_fch.fs, i2c_hid.fs AMD path + IOREGSEL
+       save/restore, os/files.txt (+os/amd_fch.fs after os/pch_gpio.fs), os_verdict.py, test_fch_os.sh, amdfch host.sh)
+       onto RC.22's int<bytes> offsets (retype_offsets.py run + hand fixes: kRd32 srcEnd (-4<bytes>), kDiff e p > 0L<bytes>;
+       4 REVIEW lines left as (E * 1<bytes>)).
+       BUILDS: yes (EFI built in selftest-T.2-1216-085955, 2132 s).
+       TESTED: touchpad OS claim PASS (1465 s), EC claim PASS (1460 s), fch claim: picasso/q35 PASS, cezanne/pc never ran
+       (VM queue; killed at wind-down). So no recorded selftest PASS.
+       Composed files.txt order was checked: correct (all fallback-placed hunks keep their sets' neighbours, no dups).
+       Chain used: --replace --after Tb,AP2,RC.22. T and Tb have since LANDED (wave 1216-103245), so the next run is
+       --after AP2,RC.22 (or whatever of those is still pending). Desc: ../descs/T2ddesc.txt.
+       Tests: 'bash fakefch/harness/test_fch_os.sh' 'fakehid/osdev/wave_test.sh' 'fakehid/multi/ec/wave_test.sh'.
+       os/files.txt here is master's (pre-chain) list + amd_fch; w 3-way merges the chain's lines in.
 
-State: an earlier revision (before the per-report irq pulse, alternating pressure and the `start host`-after-resume trigger) BUILT and passed Core tests (ALL OK, ELAN section all ok). The final files here are not rebuilt yet.
-First thing to do: rebuild + rerun fakehid/Core/Tests (tools/build/dn run -c Release in a private copy).
+T.3/   int32/rbt port, part 1 (acpi_scan tpdTab raw page + KPtr, lpss_i2c MmioBase, pch_gpio int64 gpioWin,
+       [<PerProc>]/[<Immutable>] markers, amd_fch LEGACY removal, ec.fs/i2c_hid.fs crossings). Pre-RC.22: needs
+       retype_offsets.py + REVIEW fixes, then --after T.2,V6,RC.5,RC.8,RC.22. Built in an earlier selftest; every leg that
+       finished passed (attempt timed out in VM queue). Desc ../descs/T3desc.txt (has REMOVES text).
+T.4/   i2c_hid.fs fully KPtr-ported, [<PerProc>] on 19 audit arrays, sext int32-safe; elan_i2c.fs port; ec.fs crossing.
+       On top of T.3. Compile-checked only in the combined tree (wtAll); not selftested. Pre-RC.22 offsets.
+T.5/   input.fs table moved to a raw page (lock +0, dev registry +8, rings +400, masks +464, drops +528), lazy
+       inputTabInit, kXchg64 lock, int64 TSC, inputReadUs; i2c_hid monitor uses inputReadUs. On top of T.4. Not selftested.
+       Ring pokes stay raw: M7a (ring handles) owns that conversion.
+T.6/   ec.fs port (KPtr/int64/syncUs/pageAllocContiguousK), acpi_scan legacy int helpers removed, acpi_buttons.fs port.
+       On top of T.5. Not selftested.
+       T.3-T.6 contain local helpers (inputTabInit/tpdTabInit, ecNow/ecTscMs, btnPayK, tpdPtr32) that should be replaced
+       by RC's HW/runtime layer v1 equivalents (units/raw/hw/dma/time/rt) now that it is landing.
+Tdbg/  Debug-only, NOT for submission: L's lu2.r overlay + a dbgProc in kernel.fs dumping console/input state every 15 s,
+       and L's fixed scripts/test_os_usb_input.sh. Used to find L's USB key-loss bug (see T.md).

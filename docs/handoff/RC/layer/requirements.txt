@@ -1,0 +1,29 @@
+Layer v1 requirements collected from owners (2026-12-16)
+T: rawBlock bytes : KPtr (static shared raw block) + spinlock on a KPtr word; time: tscNow/tscMs/tscUs + deadline check;
+   msg payload KPtr view (until MsgH); KPtr forms of WaitFlag flag addr, idtSetEntry handler page, acpiFadt/Rsdp/Dsdt;
+   LAPIC base as MmioBase.
+J3: GPU-VA unit (gpuva: GGTT 4 GiB, PPGTT 48-bit; gvaOf/gvaRaw/gvaAdd/gvaLo32/gvaHi32) shared intel+amd; dmaOfDevice (RC.10)
+   incl. flag bits (LMEM bit 60); dmaOfPaddr; typed BAR handle + mmioWr64; time: now + us->ticks, int64 deltas;
+   msg args: int64 from two i32 words / msgReadI64 at 4-aligned offset; hex print of int64; raw table helper
+   (bufAllocTable rows rowBytes -> KPtr, typed row views).
+RB5: strByteLen / strByteAt / strCopyBytes s (dst: KPtr) n (string runtime API) -> rt.fs (or str in runtime layer).
+J2: framebuffer spans (RC-HOT once per run), kCopy/kZero.
+Z/RB2: baseRawInit raw block for locks + SMP line buffers.
+RB3 (rt.fs surface, each with fsc twin): gcCollect/GC stats (GcCount, LiveBytes); heap create (rt_heap_window_init);
+   spawn copy with slot set (rt_copy_graph); process switch + fresh stack (process_switch, proc_entry_addr); strong roots
+   (root_set/get); cleaners (cleaner_add, drain fired list); per-proc OS block (EmbedderBlock); boot info; closure entry
+   (closure_entry_addr, closure_thunk_write); raw calls (call_raw0..3).
+C: crypto*K wrappers stay in crypto.fs (crypto_* are compiler routines, not stubs); lengths int<bytes>; selftest timing via nowUs.
+N2: canonical sx32 (low 32 bits sign-extended, same on fsc int64 and int32) + wrap-around seq math (seqDiff); time: tscNow,
+   ms/us -> Deadline, deadline compare, syncUntil/syncUs; hw: int<regoff> offsets, 64-bit BAR read, MSI-X table map, legacy
+   port I/O (virtio); dma: descriptor rings + buf maps (pageAllocContiguousK + kWr32 slots), dmaLo32/dmaHi32;
+   byte order BE16/BE32 read/write at KPtr+off; ISR wake stubs (isrEmitWakeStub, rtl INTx mask stub) -> stubs.fs API;
+   sync tag/payload convention (per-proc arrays rtlEvVal/ndTagVal) - rt.fs or CML convention?
+J2: kCopyRows (tile/Y-tile), kFlushRange (clflush/opt + fence), kSum32; kStaticBlock size + overlayAt<T> k idx for intelSec* tables.
+E: time nowUs/Deadline (5..600 s waits; profiling in us, maybe cycles); Choose over two rings with tag (int64 tag doesn't fit
+   int32) -> layer form; putdL int64 decimal; RawOverlay record with KPtr-typed fields (state pages ~50 slots); barMapMem
+   (prefetchable 64-bit BAR as RAM -> KPtr, ivshmem); units us, bytes, px.
+V: zeroed DMA pages (alloc n pages -> DmaBuf {kptr,dma}); bufAtK/bufDmaK final names?; msg payload KPtr; time Deadline/expired/
+   syncUntil/syncUs + periodic watchdog deadline; putdL; u32 ops (lsr32, ones32, CRC tables, 0xFFFFFFFF compare) same on both
+   compilers; register blocks NVMe/AHCI/virtio modern/MSI-X incl 64-bit regs as two 32-bit halves (mmioWr64Split);
+   byte arrays to raw memory (ISR stub bytes) -> stubs.fs; strByteLen/strByteAt/strCopyBytes final?

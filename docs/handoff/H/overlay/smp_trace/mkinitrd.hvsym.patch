@@ -1,0 +1,10 @@
+--- trackH/ov/harness/hv/mkinitrd.sh	2026-12-15 02:21:47.098754397 -0800
++++ trackH/ov_dbg/harness/hv/mkinitrd.sh	2026-12-16 05:34:06.382854699 -0800
+@@ -16,6 +16,7 @@
+ mount -t proc proc /proc
+ mount -t sysfs sys /sys
+ mount -t devtmpfs dev /dev 2>/dev/null
++for p in ffffffff82000 ffffffff827562 ffffffff827561 ffffffff82743 ffffffff813f9 ffffffff815a4 ffffffff813b0; do grep "^$p" /proc/kallsyms | sed "s/^/HVSYM /"; done
+ echo HVLINUX-INIT-OK
+ echo "HV-UNAME $(uname -r) cpus=$(grep -c ^processor /proc/cpuinfo)"
+ [ -x /hvtest.sh ] && /hvtest.sh

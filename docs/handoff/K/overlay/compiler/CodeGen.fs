@@ -1757,6 +1757,19 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                     freeAtoms ctx args
                     // loadAtom only touches RAX and RCX is never allocated, so no save is needed
                     SA.seqList [loadVal; loadAddr; SA.Instr(movMemReg Reg.RAX Reg.RCX); SA.Instr(X64.xorRegReg Reg.RAX Reg.RAX)]
+                | "sx32" | "sx16" | "sx8" | "zx32" | "zx16" | "zx8" ->
+                    // fsc --int32 normalization of a narrow integer value in RAX
+                    let loadArg = loadAtom ctx args.[0]
+                    freeAtoms ctx args
+                    let bytes =
+                        match builtinName with
+                        | "sx32" -> [| 0x48uy; 0x63uy; 0xC0uy |]          // movsxd rax, eax
+                        | "sx16" -> [| 0x48uy; 0x0Fuy; 0xBFuy; 0xC0uy |]  // movsx rax, ax
+                        | "sx8" -> [| 0x48uy; 0x0Fuy; 0xBEuy; 0xC0uy |]   // movsx rax, al
+                        | "zx32" -> [| 0x89uy; 0xC0uy |]                  // mov eax, eax
+                        | "zx16" -> [| 0x0Fuy; 0xB7uy; 0xC0uy |]          // movzx eax, ax
+                        | _ -> [| 0x0Fuy; 0xB6uy; 0xC0uy |]               // movzx eax, al
+                    SA.seqList [loadArg; SA.Instr bytes]
                 | "ptr_read8" ->
                     // movzx rax, byte [rax]  — load byte, zero-extend
                     let loadAddr = loadAtom ctx args.[0]
@@ -1976,6 +1989,23 @@ let rec private gen (ctx: AllocCtx) (e: Low.Expr) : SA.S =
                                 loadAddr; SA.Instr(X64.movRegReg Reg.RCX Reg.RAX);  // RCX = addr
                                 SA.Instr(X64.pop Reg.RAX);  // RAX = value
                                 SA.Instr(xchgRcxMemRax())]  // XCHG [RCX], RAX → old in RAX
+                | "cpu_cmpxchg64" ->
+                    // args: [addr, expected, desired] -> lock cmpxchg [rdx], rcx;
+                    // RAX = old value (= expected on success). RDX/RCX are scratch.
+                    if not arch.Is64 then failwith "cpuCmpxchg64: x64 only"
+                    let loadAddr = loadAtom ctx args.[0]
+                    let loadExp = loadAtom ctx args.[1]
+                    let loadDes = loadAtom ctx args.[2]
+                    freeAtoms ctx args
+                    SA.seqList [loadDes; SA.Instr(X64.push Reg.RAX)
+                                loadExp; SA.Instr(X64.push Reg.RAX)
+                                loadAddr; SA.Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                                SA.Instr(X64.pop Reg.RAX); SA.Instr(X64.pop Reg.RCX)
+                                SA.Instr [| 0xF0uy; 0x48uy; 0x0Fuy; 0xB1uy; 0x0Auy |]]  // lock cmpxchg [rdx], rcx
+                | "cpu_read_flags" ->
+                    // pushfq; pop rax
+                    freeAtoms ctx args
+                    SA.Instr [| 0x9Cuy; 0x58uy |]
                 | "cpu_read_cr3" ->
                     freeAtoms ctx args
                     SA.Instr(readCR3())

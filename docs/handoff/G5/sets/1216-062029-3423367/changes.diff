@@ -1,0 +1,964 @@
+--- a/fakegpu/Core/FakeGpu.Core.fsproj
++++ b/fakegpu/Core/FakeGpu.Core.fsproj
+@@ -41,6 +41,8 @@
+     <Compile Include="Compute.fs" />
+     <Compile Include="RenderFormatTable.fs" />
+     <Compile Include="RenderSurf.fs" />
++    <Compile Include="RenderCcs.fs" />
++    <Compile Include="RenderTexc.fs" />
+     <Compile Include="RenderSampler.fs" />
+     <Compile Include="Render.fs" />
+     <Compile Include="Cs.fs" />
+--- a/fakegpu/Core/Render.fs
++++ b/fakegpu/Core/Render.fs
+@@ -44,6 +44,10 @@
+     member val Draws = 0L with get, set
+     member val Prims = 0L with get, set
+     member val Pixels = 0L with get, set
++    /// Unmodelled state the current draw uses (gap name -> first detail).
++    member val DrawGaps = System.Collections.Generic.Dictionary<string, string>()
++    /// Draws that used each gap.
++    member val GapDraws = System.Collections.Generic.Dictionary<string, int64>()
+     member val PsThreads = 0L with get, set
+     member val VsThreads = 0L with get, set
+     member val LogCount = 0 with get, set
+@@ -127,7 +131,9 @@
+       Mem: GtMem
+       Space: Space
+       Log: string -> unit
+-      Tm: TexMem }
++      Tm: TexMem
++      /// AUX-TT / CCS of this engine's address space.
++      Ccs: RenderCcs.Ccs }
+ 
+ let private pkt (d: Draw) (name: string) (i: int) =
+     let p = d.St.Pkt name
+@@ -135,6 +141,10 @@
+ 
+ /// Binding table base for a stage (binding table pointer from
+ /// 3DSTATE_BINDING_TABLE_POINTERS_*).
++/// Note that the current draw uses state the model does not implement.
++let private gap (d: Draw) (name: string) (detail: string) =
++    if not (d.St.DrawGaps.ContainsKey name) then d.St.DrawGaps.[name] <- detail
++
+ /// Binding table offset from a 3DSTATE_BINDING_TABLE_POINTERS_* dword 1.
+ /// With the binding table pool enabled (Gfx11-12.0), bits 20:5 hold the
+ /// offset from the pool base shifted right by 3; without the pool, bits
+@@ -337,7 +347,7 @@
+     let sctx : RenderSampler.SamplerCtx =
+         { Mem = d.Mem; Space = d.Space; SurfaceStateBase = d.Cs.SurfaceStateBase; DynamicStateBase = d.Cs.DynamicStateBase
+           BindlessSurfaceStateBase = d.Cs.BindlessSurfaceStateBase; BindlessSamplerStateBase = d.Cs.BindlessSamplerStateBase
+-          BindingTable = bindingTableVa d btPtr; SamplerStatePointer = sampPtr }
++          BindingTable = bindingTableVa d btPtr; SamplerStatePointer = sampPtr; Note = (fun n -> gap d n ""); Ccs = d.Ccs }
+     es.SharedFunctions <-
+         { new IEuSharedFunctions with
+             member _.Send req =
+@@ -516,7 +526,9 @@
+       Stencil: Surf option
+       StencilWrite: bool
+       Lod: int
+-      MinArray: int }
++      MinArray: int
++      /// HiZ buffer when 3DSTATE_DEPTH_BUFFER enables it: base, pitch, QPitch (HiZ rows).
++      Hiz: (uint64 * int * int) option }
+ 
+ let private depthSurf (d: Draw) : DepthBuf =
+     let db = d.St.Pkt "3DSTATE_DEPTH_BUFFER"
+@@ -544,9 +556,15 @@
+     let ss, swr =
+         if isNull sb || sb.Length < 8 || bits sb.[1] 31 29 = 7u then None, false
+         else Some (mk sb 0x140 1 16 8 0x1FFFFu 6), bit sb.[1] 28
+-    { Surf = ds; Fmt = fmt; Write = wr; Stencil = ss; StencilWrite = swr; Lod = lod; MinArray = minA }
+-
+-let private readDepth (d: Draw) (db: DepthBuf) (s: Surf) (x: int) (y: int) (slice: int) =
++    { Surf = ds; Fmt = fmt; Write = wr; Stencil = ss; StencilWrite = swr; Lod = lod; MinArray = minA
++      Hiz =
++        let h = d.St.Pkt "3DSTATE_HIER_DEPTH_BUFFER"
++        if ds.IsNone || not (bit db.[1] 22) || isNull h || h.Length < 5 then None
++        else
++            let hb = addr64 h.[2] h.[3]
++            if hb = 0UL then None else Some (hb, int (h.[1] &&& 0x1FFFFu) + 1, int (bits h.[4] 14 0)) }
++
++let private readDepthRaw (d: Draw) (db: DepthBuf) (s: Surf) (x: int) (y: int) (slice: int) =
+     let va = elementVa s x y (slice + db.MinArray) db.Lod
+     let b = d.Tm.ReadElem(va, if db.Fmt = 5 then 2 else 4)
+     match db.Fmt with
+@@ -554,7 +572,7 @@
+     | 3 -> float32 (float (BitConverter.ToUInt32(b, 0) &&& 0xFFFFFFu) / 16777215.0)
+     | _ -> float32 (float (BitConverter.ToUInt16(b, 0)) / 65535.0)
+ 
+-let private writeDepth (d: Draw) (db: DepthBuf) (s: Surf) (x: int) (y: int) (slice: int) (z: float32) =
++let private writeDepthRaw (d: Draw) (db: DepthBuf) (s: Surf) (x: int) (y: int) (slice: int) (z: float32) =
+     let va = elementVa s x y (slice + db.MinArray) db.Lod
+     let z = if Single.IsNaN z then 0.0f else z
+     match db.Fmt with
+@@ -566,6 +584,62 @@
+     | _ ->
+         let v = uint16 (Math.Round(float (max 0.0f (min 1.0f z)) * 65535.0))
+         d.Tm.WriteElem(va, BitConverter.GetBytes v, 2)
++
++// ------------------------------------------------------------------ HiZ --
++//
++// The HiZ buffer holds one 16-byte element per 8x4 pixel block of the depth
++// surface (Mesa isl: ISL_FORMAT_HIZ, Y-tiled; array slices QPitch rows
++// apart).  The model keeps just the state the guest can observe: whether a
++// block is fast-cleared.  A cleared block reads as the *current*
++// 3DSTATE_CLEAR_PARAMS depth value (iris changes the clear value without a
++// new WM_HZ_OP when the slice is already cleared, iris_clear.c
++// fast_clear_depth); depth writes, depth resolves and partial clears fill
++// it into the depth surface first.  Intel's HiZ encoding is undocumented: a
++// cleared block carries the model's marker in its first dword, anything else
++// means "the depth surface holds the data".
++
++let private HizClear = 0x5A49484Du
++
++let private hizVa (db: DepthBuf) (s: Surf) (x: int) (y: int) (slice: int) =
++    match db.Hiz with
++    | None -> 0UL
++    | Some (hb, hp, hq) ->
++        let ox, oy = lodOffset s db.Lod
++        let bx = (x + ox) / 8
++        let by = (y + oy) / 4 + (slice + db.MinArray) * hq
++        hb + uint64 (tiledOffset Tile.Y hp (int64 bx * 16L) (int64 by))
++
++let private hizIsClear (d: Draw) (va: uint64) = va <> 0UL && d.Mem.Read32(d.Space, va) = HizClear
++
++let private hizMark (d: Draw) (va: uint64) (clear: bool) =
++    if va <> 0UL then d.Mem.Write(d.Space, va, BitConverter.GetBytes(if clear then HizClear else 0u), 0, 4) |> ignore
++
++let private clearDepthValue (d: Draw) = fbits (pkt d "3DSTATE_CLEAR_PARAMS" 1)
++
++/// Fill the cleared 8x4 block holding (x, y) with the clear depth and unmark it.
++let private hizMaterialize (d: Draw) (db: DepthBuf) (s: Surf) (x: int) (y: int) (slice: int) (va: uint64) =
++    let w, h, _ = lodSize s db.Lod
++    let cv = clearDepthValue d
++    let x0, y0 = x / 8 * 8, y / 4 * 4
++    for yy in y0 .. min (h - 1) (y0 + 3) do
++        for xx in x0 .. min (w - 1) (x0 + 7) do writeDepthRaw d db s xx yy slice cv
++    hizMark d va false
++
++let private readDepth (d: Draw) (db: DepthBuf) (s: Surf) (x: int) (y: int) (slice: int) =
++    if db.Hiz.IsSome && hizIsClear d (hizVa db s x y slice) then
++        // as the depth surface would hold it
++        let cv = clearDepthValue d
++        match db.Fmt with
++        | 1 -> cv
++        | 3 -> float32 (Math.Round(float (max 0.0f (min 1.0f cv)) * 16777215.0) / 16777215.0)
++        | _ -> float32 (Math.Round(float (max 0.0f (min 1.0f cv)) * 65535.0) / 65535.0)
++    else readDepthRaw d db s x y slice
++
++let private writeDepth (d: Draw) (db: DepthBuf) (s: Surf) (x: int) (y: int) (slice: int) (z: float32) =
++    if db.Hiz.IsSome then
++        let va = hizVa db s x y slice
++        if hizIsClear d va then hizMaterialize d db s x y slice va
++    writeDepthRaw d db s x y slice z
+ 
+ /// Depth bounds / stencil / depth test for one pixel; applies stencil and
+ /// depth writes.  Returns true if the pixel passes.
+@@ -723,14 +797,22 @@
+             let alphaFunc = int (bits bs0 26 24)
+             let alphaRef = fbits (d.Mem.Read32(d.Space, ccVa + 4UL))
+             let a2one = bit bs0 29
+-            // fast clear: the PS output is replaced by the surface clear colour
++            // fast clear / resolve ops: 3DSTATE_PS dw6 Fast Clear Enable (8),
++            // Render Target Resolve Type (7:6).  Mesa: fast clear = enable;
++            // ambiguate = enable + FAST_CLEAR_0; partial / full resolve.
+             let ps = d.St.Pkt "3DSTATE_PS"
+-            let fastClear = not (isNull ps) && bit ps.[6] 8
+-            let resolve = not (isNull ps) && bits ps.[6] 7 6 <> 0u
+-            let clearColor =
+-                if fastClear && rt.ClearValueAddrEnable then
+-                    Array.init 4 (fun i -> d.Mem.Read32(d.Space, rt.ClearValueAddr + 4UL * uint64 i))
+-                else null
++            let fcEn = not (isNull ps) && bit ps.[6] 8
++            let rType = if isNull ps then 0 else int (bits ps.[6] 7 6)
++            // 0 draw, 1 fast clear, 2 ambiguate, 3 partial resolve, 4 full resolve
++            let op = if fcEn && rType = 2 then 2 elif fcEn then 1 elif rType = 1 then 3 elif rType = 3 then 4 else 0
++            let fastClear = op = 1
++            let resolve = op >= 2
++            let ccsOn = RenderCcs.usesCcs rt.AuxMode && d.Ccs.Enabled
++            let clearRaw =
++                if rt.ClearValueAddrEnable then Array.init 4 (fun i -> d.Mem.Read32(d.Space, rt.ClearValueAddr + 4UL * uint64 i))
++                else Array.zeroCreate 4
++            // without a CCS a fast clear can only write the colour itself
++            let clearColor = if fastClear && not ccsOn then clearRaw else null
+             let clampF (x: float32) =
+                 match clampRange with
+                 | 0 -> max 0.0f (min 1.0f x)
+@@ -743,12 +825,50 @@
+             let outv = Array.zeroCreate<uint32> 4
+             let cpp = f.Cpp
+             let ebuf = Array.zeroCreate<byte> 16
+-            if not resolve then
++            // a render target's "MIP Count / LOD" field is the LOD rendered to
++            let rtLod = rt.MipCount
++            if rt.AuxMode <> 0 && not (RenderCcs.usesCcs rt.AuxMode) then gap d ("rt_aux" + string rt.AuxMode) ""
++            if RenderCcs.usesCcs rt.AuxMode && not d.Ccs.Enabled then gap d "rt_ccs_without_aux_table" ""
++            if fastClear && not ccsOn then gap d "rt_fast_clear_without_ccs" ""
++            let rtW, rtH = max 1 (rt.Width >>> rtLod), max 1 (rt.Height >>> rtLod)
++            // the clear colour in the surface format (sRGB-encoded for sRGB formats)
++            let clearNative () = RenderCcs.clearBytes d.Mem d.Space rt
++            // a CLEAR block becomes real data: fill its 256 B with the clear colour
++            let materialize (va: uint64) =
++                let nb = clearNative ()
++                let blk = Array.zeroCreate<byte> 256
++                let mutable o = 0
++                while o + cpp <= 256 do
++                    Array.blit nb 0 blk o cpp
++                    o <- o + cpp
++                d.Mem.Write(d.Space, va &&& ~~~255UL, blk, 0, 256) |> ignore
++            if fastClear && ccsOn && rt.ClearValueAddrEnable && cpp <= 8 then
++                // the hardware stores the converted (surface format) clear value at +16
++                d.Mem.Write(d.Space, rt.ClearValueAddr + 16UL, clearNative (), 0, 8) |> ignore
++            if (fastClear && ccsOn) || resolve then
+                 for i in 0 .. lanes - 1 do
+                     if bit mask i then
+                         let pl = laneBase + i
+                         let x, y = th.Px.[pl], th.Py.[pl]
+-                        if x >= 0 && y >= 0 && x < rt.Width && y < rt.Height then
++                        if ccsOn && x >= 0 && y >= 0 && x < rtW && y < rtH then
++                            let va = elementVa rt x y rt.MinArray rtLod
++                            let st0 = d.Ccs.State va
++                            match op with
++                            | 1 -> if st0 <> RenderCcs.Clear then d.Ccs.SetState(va, RenderCcs.Clear)
++                            | 2 -> if st0 <> RenderCcs.Uncompressed then d.Ccs.SetState(va, RenderCcs.Uncompressed)
++                            | 3 ->
++                                if st0 = RenderCcs.Clear then
++                                    materialize va
++                                    d.Ccs.SetState(va, RenderCcs.Uncompressed)
++                            | _ ->
++                                if st0 = RenderCcs.Clear then materialize va
++                                if st0 <> RenderCcs.Uncompressed then d.Ccs.SetState(va, RenderCcs.Uncompressed)
++            else
++                for i in 0 .. lanes - 1 do
++                    if bit mask i then
++                        let pl = laneBase + i
++                        let x, y = th.Px.[pl], th.Py.[pl]
++                        if x >= 0 && y >= 0 && x < rtW && y < rtH then
+                             let raw = Array.init 4 (fun c -> if not (isNull clearColor) then clearColor.[c] else chan colReg c i)
+                             let mutable keep = true
+                             if alphaTest && not isInt then
+@@ -756,7 +876,9 @@
+                                 if not (compare alphaFunc a alphaRef) then keep <- false
+                             if keep then
+                                 let slice = rt.MinArray
+-                                let va = elementVa rt x y slice 0
++                                let va = elementVa rt x y slice rtLod
++                                let st0 = if ccsOn then d.Ccs.State va else RenderCcs.Uncompressed
++                                if st0 = RenderCcs.Clear then materialize va
+                                 let cur = d.Tm.ReadElem(va, cpp)
+                                 Array.blit cur 0 ebuf 0 cpp
+                                 if isInt || (not blendOn && not logicOn) then
+@@ -800,6 +922,7 @@
+                                         for c in 0 .. 2 do outv.[c] <- ubits (linearToSrgb (fbits outv.[c]))
+                                     encode f outv writeMask ebuf 0
+                                 d.Tm.WriteElem(va, ebuf, cpp)
++                                if ccsOn && st0 <> RenderCcs.Compressed then d.Ccs.SetState(va, RenderCcs.Compressed)
+     null
+ 
+ /// Rasterize and shade.  `setup` = the 3 vertices whose attributes define
+@@ -1048,7 +1171,7 @@
+         let sctx : RenderSampler.SamplerCtx =
+             { Mem = d.Mem; Space = d.Space; SurfaceStateBase = d.Cs.SurfaceStateBase; DynamicStateBase = d.Cs.DynamicStateBase
+               BindlessSurfaceStateBase = d.Cs.BindlessSurfaceStateBase; BindlessSamplerStateBase = d.Cs.BindlessSamplerStateBase
+-              BindingTable = r.BtVa; SamplerStatePointer = r.Es.SamplerStatePointer }
++              BindingTable = r.BtVa; SamplerStatePointer = r.Es.SamplerStatePointer; Note = (fun n -> gap d n ""); Ccs = d.Ccs }
+         r.Es.SharedFunctions <-
+             { new IEuSharedFunctions with
+                 member _.Send req =
+@@ -1178,8 +1301,10 @@
+     let db = depthSurf d
+     let wds1 = pkt d "3DSTATE_WM_DEPTH_STENCIL" 1
+     let dbp = d.St.Pkt "3DSTATE_DEPTH_BOUNDS"
++    // depth writes happen with the depth test disabled too (the test then
++    // passes): blorp's slow depth clear relies on it (test off, write on)
+     let dsActive =
+-        (bit wds1 1 && db.Surf.IsSome) || (bit wds1 3 && db.Stencil.IsSome)
++        ((bit wds1 1 || (bit wds1 0 && db.Write)) && db.Surf.IsSome) || (bit wds1 3 && db.Stencil.IsSome)
+         || (not (isNull dbp) && dbp.Length >= 2 && bit dbp.[1] 0 && db.Surf.IsSome)
+     if (db.Surf.IsSome && db.Surf.Value.Trm <> 0) then unsupported "Yf/Ys tiled depth buffer"
+     let psOn = psValid && (bit (pkt d "3DSTATE_PS_BLEND" 1) 30 || bit e1 31)
+@@ -1275,6 +1400,15 @@
+     let linePv = int (bits sf3 28 27)
+     let fanPv = int (bits sf3 26 25)
+     let r = psSetup d
++    // state the model does not implement (counted per draw; see RENDER_GAPS.md)
++    let sm = d.St.Pkt "3DSTATE_SAMPLE_MASK"
++    if not (isNull sm) && sm.Length > 1 && sm.[1] &&& 1u = 0u then gap d "sample_mask" ($"0x{sm.[1]:x}")
++    let vcp = d.St.Pkt "3DSTATE_VF_COMPONENT_PACKING"
++    if not (isNull vcp) && vcp |> Array.skip 1 |> Array.exists (fun v -> v <> 0u) then gap d "vf_component_packing" ""
++    let wm1 = pkt d "3DSTATE_WM" 1
++    if bit wm1 4 then gap d "polygon_stipple" ""
++    if bit wm1 3 then gap d "line_stipple" ""
++    if bits (pkt d "3DSTATE_PRIMITIVE_REPLICATION" 1) 3 0 <> 0u then gap d "primitive_replication" ""
+     let mutable totalInstrs = 0L
+     let mutable prims = 0L
+     let mutable verts = 0L
+@@ -1418,6 +1552,19 @@
+                 if lines.Count > 0 || points.Count > 0 then unsupported "line / point rasterization"
+                 totalInstrs <- totalInstrs + rr.Instrs
+                 rr.Instrs <- 0L
++    for kv in d.St.DrawGaps do
++        let n = match d.St.GapDraws.TryGetValue kv.Key with | true, v -> v | _ -> 0L
++        if n = 0L then
++            d.Log ($"render gap {kv.Key} first used by draw {d.St.Draws} {kv.Value}")
++            // a state the model does not implement must not pass by luck
++            let key = kv.Key |> Seq.fold (fun h ch -> (h ^^^ int ch) * 16777619) (int 0x811C9DC5u)
++            Lint.report d.G "gt_unimplemented_state" (key &&& 0x7FFFFFFF)
++                ($"3D: {kv.Key} {kv.Value} first used by draw {d.St.Draws} (not modelled; results would not match hardware)")
++        d.St.GapDraws.[kv.Key] <- n + 1L
++    d.St.DrawGaps.Clear()
++    if d.St.Draws % 500L = 0L && d.St.GapDraws.Count > 0 then
++        let parts = d.St.GapDraws |> Seq.map (fun kv -> kv.Key + "=" + string kv.Value)
++        d.Log ($"render gaps after {d.St.Draws} draws: " + String.Join(" ", parts))
+     // statistics (3DSTATE_VF_STATISTICS gates the IA counters)
+     let g = d.G
+     if bit (pkt d "3DSTATE_VF_STATISTICS" 0) 0 then
+@@ -1446,7 +1593,7 @@
+         let x0, y0 = int (bits c.[2] 15 0), int (bits c.[2] 31 16)
+         let x1, y1 = int (bits c.[3] 15 0), int (bits c.[3] 31 16)
+         let full = bit w1 25
+-        let clearVal = fbits (pkt d "3DSTATE_CLEAR_PARAMS" 1)
++        let clearVal = clearDepthValue d
+         let sval = byte (bits w1 23 16)
+         let slices (s: Surf) = max 1 (s.RtvExtent + 1)
+         if depthClear && db.Surf.IsSome then
+@@ -1454,8 +1601,20 @@
+             let w, h, _ = lodSize s db.Lod
+             let x0, y0, x1, y1 = if full then 0, 0, w, h else x0, y0, min x1 w, min y1 h
+             for sl in 0 .. slices s - 1 do
+-                for y in y0 .. y1 - 1 do
+-                    for x in x0 .. x1 - 1 do writeDepth d db s x y sl clearVal
++                if db.Hiz.IsSome then
++                    // whole 8x4 blocks (or blocks cut by the surface edge) become
++                    // fast-cleared; the covered pixels of partial blocks are written
++                    for by in y0 / 4 .. (y1 - 1) / 4 do
++                        for bx in x0 / 8 .. (x1 - 1) / 8 do
++                            let bxa, bya = bx * 8, by * 4
++                            let whole = bxa >= x0 && bya >= y0 && (bxa + 8 <= x1 || x1 >= w) && (bya + 4 <= y1 || y1 >= h)
++                            if whole then hizMark d (hizVa db s bxa bya sl) true
++                            else
++                                for y in max y0 bya .. min (y1 - 1) (bya + 3) do
++                                    for x in max x0 bxa .. min (x1 - 1) (bxa + 7) do writeDepth d db s x y sl clearVal
++                else
++                    for y in y0 .. y1 - 1 do
++                        for x in x0 .. x1 - 1 do writeDepth d db s x y sl clearVal
+         if stencilClear && db.Stencil.IsSome then
+             let s = db.Stencil.Value
+             let w, h, _ = lodSize s db.Lod
+@@ -1464,6 +1623,22 @@
+                 for y in y0 .. y1 - 1 do
+                     for x in x0 .. x1 - 1 do
+                         d.Tm.WriteElem(elementVa s x y (sl + db.MinArray) db.Lod, [| sval |], 1)
++    elif bit w1 28 || bit w1 27 then
++        // depth resolve (28): cleared blocks are written into the depth
++        // surface; HiZ resolve / ambiguate (27): the depth surface already
++        // holds the data, HiZ forgets the clears
++        let db = depthSurf d
++        if db.Surf.IsSome && db.Hiz.IsSome then
++            let s = db.Surf.Value
++            let w, h, _ = lodSize s db.Lod
++            let resolve = bit w1 28
++            for sl in 0 .. max 1 (s.RtvExtent + 1) - 1 do
++                for by in 0 .. (h - 1) / 4 do
++                    for bx in 0 .. (w - 1) / 8 do
++                        let va = hizVa db s (bx * 8) (by * 4) sl
++                        if hizIsClear d va then
++                            if resolve then hizMaterialize d db s (bx * 8) (by * 4) sl va
++                            else hizMark d va false
+ 
+ // ------------------------------------------------------------ the entry ----
+ 
+@@ -1536,13 +1711,13 @@
+         Compute.Done 0L
+     | "3DSTATE_WM_HZ_OP" ->
+         st.Pkts.[name] <- cmd
+-        let d = { G = g; St = st; Cs = cs; Mem = mem; Space = space; Log = log; Tm = TexMem(mem, space) }
++        let d = { G = g; St = st; Cs = cs; Mem = mem; Space = space; Log = log; Tm = TexMem(mem, space); Ccs = RenderCcs.Ccs(mem, space, readReg) }
+         (try hzOp d cmd; Compute.Done 1000L
+          with RenderUnsupported m -> Compute.Unsupported m)
+     | "3DPRIMITIVE" | "3DPRIMITIVE_EXTENDED" ->
+         if bit c.[0] 8 && not pred then Compute.Done 0L
+         else
+-            let d = { G = g; St = st; Cs = cs; Mem = mem; Space = space; Log = log; Tm = TexMem(mem, space) }
++            let d = { G = g; St = st; Cs = cs; Mem = mem; Space = space; Log = log; Tm = TexMem(mem, space); Ccs = RenderCcs.Ccs(mem, space, readReg) }
+             // the guest may have rewritten shaders since the last draw
+             invalidateICache ()
+             st.Draws <- st.Draws + 1L
+--- a/fakegpu/Core/RenderCcs.fs
++++ b/fakegpu/Core/RenderCcs.fs
+@@ -0,0 +1,90 @@
++/// Gen12 (TGL/ADL) lossless render compression: the CCS reached through the
++/// AUX translation table (AUX-TT), as the 3D pipeline and the sampler use it.
++///
++/// AUX-TT (BSpec 44930; Mesa intel_aux_map.c): GFX_AUX_TABLE_BASE_ADDR
++/// (render engine 0x4200/0x4204) points to the L3 table.  A 48-bit main
++/// surface VA is split 47:36 (L3 index) / 35:24 (L2) / 23:16 (L1) / 15:0.
++/// L3 entry: bit 0 valid, bits 47:15 the L2 table; L2 entry: bit 0 valid,
++/// bits 47:13 the L1 table; L1 entry: bit 0 valid, bits 47:8 the CCS data
++/// for that 64 KiB of main surface, 1 CCS byte per 256 B (ratio 1:256).
++///
++/// CCS byte values: 0 = uncompressed (the main surface holds the data; this
++/// is the documented value, Mesa blorp_ccs_ambiguate).  Intel does not
++/// document its compressed / clear encodings and no software decodes them
++/// (Mesa and IGT only test "zero or not"), so the model uses its own:
++/// CLEAR (the block reads as the surface's clear colour; main is stale) and
++/// COMPRESSED (the block was written while compressed; the model keeps the
++/// data in the main surface unchanged, i.e. an identity "compression").
++module FakeGpu.RenderCcs
++
++open FakeGpu.Ppgtt
++
++let [<Literal>] Uncompressed = 0uy
++let [<Literal>] Compressed = 0x11uy
++let [<Literal>] Clear = 0xCCuy
++
++/// GFX_AUX_TABLE_BASE_ADDR of the render engine.
++let [<Literal>] AUX_TABLE_RCS = 0x4200
++
++/// AUX-TT walker for one engine's address space.  `reg` reads an MMIO
++/// register.  Lookups are cached per 64 KiB of main surface for the life
++/// of the object (one draw / one sampler message batch).
++type Ccs(mem: GtMem, space: Space, reg: int -> uint32) =
++    let tableBase = ((uint64 (reg (AUX_TABLE_RCS + 4)) <<< 32) ||| uint64 (reg AUX_TABLE_RCS)) &&& 0xFFFF_FFFF_8000UL
++    let cache = System.Collections.Generic.Dictionary<uint64, uint64>()
++    let mutable lastFault = ""
++    member _.Enabled = tableBase <> 0UL
++    /// The last translation failure ("" when none): an invalid AUX-TT entry
++    /// for a surface the guest marked compressed.
++    member _.LastFault = lastFault
++    /// VA of the CCS byte for main surface VA `va`, or 0 when the AUX-TT has
++    /// no valid entry.
++    member _.ByteVa(va: uint64) : uint64 =
++        if tableBase = 0UL then 0UL
++        else
++        let page = va >>> 16
++        let aux =
++            match cache.TryGetValue page with
++            | true, a -> a
++            | _ ->
++                let l3 = mem.Read64(space, tableBase + 8UL * ((va >>> 36) &&& 0xFFFUL))
++                let a =
++                    if l3 &&& 1UL = 0UL then (lastFault <- $"L3 entry for 0x{va:x} invalid"; 0UL)
++                    else
++                    let l2 = mem.Read64(space, (l3 &&& 0xFFFF_FFFF_8000UL) + 8UL * ((va >>> 24) &&& 0xFFFUL))
++                    if l2 &&& 1UL = 0UL then (lastFault <- $"L2 entry for 0x{va:x} invalid"; 0UL)
++                    else
++                    let l1 = mem.Read64(space, (l2 &&& 0xFFFF_FFFF_E000UL) + 8UL * ((va >>> 16) &&& 0xFFUL))
++                    if l1 &&& 1UL = 0UL then (lastFault <- $"L1 entry for 0x{va:x} invalid"; 0UL)
++                    else l1 &&& 0xFFFF_FFFF_FF00UL
++                cache.[page] <- a
++                a
++        if aux = 0UL then 0UL else aux + ((va &&& 0xFFFFUL) >>> 8)
++    /// CCS state of the 256 B block holding `va` (Uncompressed when untranslatable).
++    member this.State(va: uint64) : byte =
++        let b = this.ByteVa va
++        if b = 0UL then Uncompressed
++        else
++            let buf = Array.zeroCreate<byte> 1
++            mem.Read(space, b, buf, 0, 1) |> ignore
++            buf.[0]
++    member this.SetState(va: uint64, v: byte) =
++        let b = this.ByteVa va
++        if b <> 0UL then mem.Write(space, b, [| v |], 0, 1) |> ignore
++
++/// Aux modes that use the CCS on Gen12 (AUX_CCS_D = 1, AUX_CCS_E = 5).
++let usesCcs (auxMode: int) = auxMode = 1 || auxMode = 5
++
++/// The surface's clear colour in its own format (the bytes a CLEAR block
++/// stands for): the raw CLEAR_COLOR dwords at ClearValueAddr, sRGB-encoded
++/// for sRGB formats, then packed.  Zero when the surface has no clear address.
++let clearBytes (mem: GtMem) (space: Space) (s: RenderSurf.Surf) : byte[] =
++    let f = s.Fmt
++    let b = Array.zeroCreate<byte> 16
++    if not (isNull f) && s.ClearValueAddrEnable then
++        let cv = Array.init 4 (fun i -> mem.Read32(space, s.ClearValueAddr + 4UL * uint64 i))
++        if f.Srgb && not f.IsInt then
++            for c in 0 .. 2 do
++                cv.[c] <- System.BitConverter.SingleToUInt32Bits(RenderSurf.linearToSrgb (System.BitConverter.UInt32BitsToSingle cv.[c]))
++        RenderSurf.encode f cv 0xF b 0
++    b
+--- a/fakegpu/Core/RenderSampler.fs
++++ b/fakegpu/Core/RenderSampler.fs
+@@ -30,7 +30,11 @@
+       /// GPU VA of the stage's binding table.
+       BindingTable: uint64
+       /// Sampler state pointer (offset from DynamicStateBase) of the stage.
+-      SamplerStatePointer: uint32 }
++      SamplerStatePointer: uint32
++      /// Reports a modelled-state gap the message hit (aux surface, anisotropic filter).
++      Note: string -> unit
++      /// AUX-TT / CCS walker of the address space (compressed textures).
++      Ccs: RenderCcs.Ccs }
+ 
+ module Msg =
+     let [<Literal>] Sample = 0
+@@ -90,6 +94,8 @@
+ /// Decoded SAMPLER_STATE (16 bytes).
+ type SamplerState =
+     { Disable: bool
++      /// Cube Surface Control Mode = OVERRIDE (seamless cube filtering).
++      CubeSeamless: bool
+       MinFilter: int
+       MagFilter: int
+       MipFilter: int
+@@ -110,6 +116,7 @@
+     let d i = BitConverter.ToUInt32(b, 4 * i)
+     let s48 (v: uint32) (bits: int) = float32 ((int (v <<< (32 - bits))) >>> (32 - bits)) / 256.0f
+     { Disable = d 0 &&& 0x8000_0000u <> 0u
++      CubeSeamless = d 1 &&& 1u <> 0u
+       MinFilter = int ((d 0 >>> 14) &&& 7u)
+       MagFilter = int ((d 0 >>> 17) &&& 7u)
+       MipFilter = int ((d 0 >>> 20) &&& 3u)
+@@ -183,8 +190,14 @@
+ /// channel values, with channel select / sRGB applied by the caller.
+ let private fetch (tm: TexMem) (s: Surf) (x: int) (y: int) (slice: int) (lod: int) (out: uint32[]) =
+     let f = s.Fmt
+-    if isNull f || f.Compressed then
++    if isNull f then
+         out.[0] <- 0u; out.[1] <- 0u; out.[2] <- 0u; out.[3] <- 0u
++    elif f.Compressed then
++        // block-compressed: fetch the block holding the texel and decode it
++        let va = elementVa s (x / f.Bw) (y / f.Bh) slice lod
++        let b = tm.ReadElem(va, f.Cpp)
++        if not (RenderTexc.decodeTexel f.Name b (x % f.Bw) (y % f.Bh) out) then
++            out.[0] <- 0u; out.[1] <- 0u; out.[2] <- 0u; out.[3] <- 0u
+     else
+         let va =
+             if s.Type = SurfType.Buffer then s.Base + uint64 (int64 x * int64 f.Cpp)
+@@ -287,6 +300,24 @@
+             if req.Header && hdr 3 &&& ~~~0x1Fu <> 0u then uint64 (hdr 3 &&& ~~~0x1Fu)
+             else uint64 ctx.SamplerStatePointer
+         readSampler ctx.Mem ctx.Space (ctx.DynamicStateBase + ptr + 16UL * uint64 samplerIdx)
++    if surf.AuxMode <> 0 && not (RenderCcs.usesCcs surf.AuxMode) then ctx.Note ("tex_aux" + string surf.AuxMode)
++    // CCS: a block in the CLEAR state reads as the surface's clear colour
++    let ccsOn = RenderCcs.usesCcs surf.AuxMode && ctx.Ccs.Enabled && surf.Type <> SurfType.Buffer
++    if RenderCcs.usesCcs surf.AuxMode && not ctx.Ccs.Enabled then ctx.Note "tex_ccs_without_aux_table"
++    let clearTexel =
++        lazy (
++            let o = Array.zeroCreate<uint32> 4
++            if not (isNull surf.Fmt) then decode surf.Fmt (RenderCcs.clearBytes ctx.Mem ctx.Space surf) 0 o
++            o)
++    if not (isNull surf.Fmt) && surf.Fmt.Compressed && not (RenderTexc.supported surf.Fmt.Name) then
++        ctx.Note ("tex_format_" + surf.Fmt.Name)
++    if isNull surf.Fmt && surf.Type <> SurfType.Null then ctx.Note ($"tex_format_0x{surf.FormatId:x}")
++    let fetch (tm: TexMem) (s: Surf) (x: int) (y: int) (slice: int) (lod: int) (out: uint32[]) =
++        if ccsOn && not (isNull s.Fmt) && not s.Fmt.Compressed
++           && ctx.Ccs.State(elementVa s x y slice lod) = RenderCcs.Clear then
++            Array.blit clearTexel.Value 0 out 0 4
++        else fetch tm s x y slice lod out
++    if samp.MinFilter = 2 || samp.MagFilter = 2 then ctx.Note "sampler_aniso"
+     let fmt = surf.Fmt
+     let isInt = not (isNull fmt) && fmt.IsInt
+     let srgb = not (isNull fmt) && fmt.Srgb && not samp.SrgbDecodeSkip
+@@ -304,8 +335,27 @@
+     let isCube = surf.Type = SurfType.Cube
+     let is1D = surf.Type = SurfType.S1D
+     // fetch a texel with wrap / border handling for level lv
++    let seamless = surf.Type = SurfType.Cube && samp.CubeSeamless
+     let texel (x: int) (y: int) (z: int) (slice: int) (lv: int) (out: uint32[]) =
+         let w, h, d = lodSize surf lv
++        // seamless cube: a texel off the face edge is the neighbouring face's
++        // texel in that direction (the texel centre's direction re-projected)
++        let x, y, slice =
++            if seamless && (x < 0 || y < 0 || x >= w || y >= h) then
++                let sc = 2.0f * (float32 x + 0.5f) / float32 w - 1.0f
++                let tc = 2.0f * (float32 y + 0.5f) / float32 h - 1.0f
++                let face = slice % 6
++                let dx, dy, dz =
++                    match face with
++                    | 0 -> 1.0f, -tc, -sc
++                    | 1 -> -1.0f, -tc, sc
++                    | 2 -> sc, 1.0f, tc
++                    | 3 -> sc, -1.0f, -tc
++                    | 4 -> sc, -tc, 1.0f
++                    | _ -> -sc, -tc, -1.0f
++                let f2, s2, t2 = cubeFace dx dy dz
++                max 0 (min (w - 1) (int (floor (s2 * float32 w)))), max 0 (min (h - 1) (int (floor (t2 * float32 h)))), slice - face + f2
++            else x, y, slice
+         let xi = wrapIdx samp.Wrap.[0] x w
+         let yi = if is1D then 0 else wrapIdx samp.Wrap.[1] y h
+         let zi = if is3D then wrapIdx samp.Wrap.[2] z d else 0
+@@ -468,7 +518,8 @@
+                     elif not is3D then
+                         slice <- int (Math.Round(float x.R))
+                         if not surf.IsArray then slice <- 0
+-                    let slice = max 0 (min (surf.Depth - 1) slice)
++                    // a cube surface's Depth counts cubes (6 faces each), not faces
++                    let slice = max 0 (min ((if isCube then 6 * surf.Depth else surf.Depth) - 1) slice)
+                     let lam = lodOf l
+                     let gather = mt = Msg.Gather4 || mt = Msg.Gather4C || mt = Msg.Gather4Po || mt = Msg.Gather4PoC
+                     if gather then
+--- a/fakegpu/Core/RenderTexc.fs
++++ b/fakegpu/Core/RenderTexc.fs
+@@ -0,0 +1,253 @@
++/// Gen12 sampler decode of block-compressed texture formats: ETC1, ETC2
++/// (RGB8, punch-through alpha, EAC RGBA8), EAC R11 / RG11 (unsigned and
++/// signed), BC1-BC5 (S3TC / RGTC).  ADL samples all of these natively
++/// (Mesa isl_format.c: ETC/EAC from gfx8, BC1-5 always).  BC6H, BC7 and FXT1
++/// are not decoded yet: `decodeTexel` returns false for them and the sampler
++/// reports a render gap.
++///
++/// Block layouts and decode rules follow the Khronos Data Format
++/// Specification (ETC1/ETC2/EAC: big-endian 64-bit blocks; S3TC/RGTC:
++/// little-endian).  Channel values come out as `RenderSurf.decode` returns
++/// them: float bits, normalized from the format's precision (8-bit for
++/// ETC/BC1-3 colour, 11-bit for EAC R11, 8-bit for BC4/5).  sRGB formats
++/// return the encoded values; the sampler linearizes as for other formats.
++module FakeGpu.RenderTexc
++
++open System
++
++let inline private f2u (x: float32) = BitConverter.SingleToUInt32Bits x
++let inline private clampi lo hi (v: int) = if v < lo then lo elif v > hi then hi else v
++let private unorm8 (v: int) = f2u (float32 v / 255.0f)
++
++// ------------------------------------------------------------------ ETC ---
++
++let private etcMod =
++    [| [| 2; 8 |]; [| 5; 17 |]; [| 9; 29 |]; [| 13; 42 |]; [| 18; 60 |]; [| 24; 80 |]; [| 33; 106 |]; [| 47; 183 |] |]
++let private etcDist = [| 3; 6; 11; 16; 23; 32; 41; 64 |]
++
++let inline private ext4 (v: int) = (v <<< 4) ||| v
++let inline private ext5 (v: int) = (v <<< 3) ||| (v >>> 2)
++let inline private ext6 (v: int) = (v <<< 2) ||| (v >>> 4)
++let inline private ext7 (v: int) = (v <<< 1) ||| (v >>> 6)
++let inline private sext3 (v: int) = if v &&& 4 <> 0 then v - 8 else v
++
++/// ETC1 / ETC2 RGB block at b[o..o+7], texel (x, y): RGBA 8-bit into rgba.
++/// `etc2` enables the T / H / planar modes; `pta` is ETC2 punch-through alpha
++/// (bit 33 is then the opaque flag and there is no individual mode).
++let private etcRgb (b: byte[]) (o: int) (x: int) (y: int) (etc2: bool) (pta: bool) (rgba: int[]) =
++    let b0, b1, b2, b3 = int b.[o], int b.[o + 1], int b.[o + 2], int b.[o + 3]
++    let b4, b5, b6, b7 = int b.[o + 4], int b.[o + 5], int b.[o + 6], int b.[o + 7]
++    let diffBit = b3 &&& 2 <> 0
++    let opaque = if pta then diffBit else true
++    let diff = if pta then true else diffBit
++    let flip = b3 &&& 1 <> 0
++    // pixel index: column-major, LSBs in bits 15..0, MSBs in bits 31..16
++    let i = x * 4 + y
++    let lsbs = (b6 <<< 8) ||| b7
++    let msbs = (b4 <<< 8) ||| b5
++    let idx = (((msbs >>> i) &&& 1) <<< 1) ||| ((lsbs >>> i) &&& 1)
++    let set r g bl a = rgba.[0] <- clampi 0 255 r; rgba.[1] <- clampi 0 255 g; rgba.[2] <- clampi 0 255 bl; rgba.[3] <- a
++    let r5 = b0 >>> 3
++    let g5 = b1 >>> 3
++    let bb5 = b2 >>> 3
++    let rOv = let v = r5 + sext3 (b0 &&& 7) in v < 0 || v > 31
++    let gOv = let v = g5 + sext3 (b1 &&& 7) in v < 0 || v > 31
++    let bOv = let v = bb5 + sext3 (b2 &&& 7) in v < 0 || v > 31
++    if etc2 && diff && rOv then
++        // T mode
++        let c1 = [| ext4 ((((b0 >>> 3) &&& 3) <<< 2) ||| (b0 &&& 3)); ext4 (b1 >>> 4); ext4 (b1 &&& 15) |]
++        let c2 = [| ext4 (b2 >>> 4); ext4 (b2 &&& 15); ext4 (b3 >>> 4) |]
++        let d = etcDist.[(((b3 >>> 2) &&& 3) <<< 1) ||| (b3 &&& 1)]
++        if not opaque && idx = 2 then set 0 0 0 0
++        else
++            match idx with
++            | 0 -> set c1.[0] c1.[1] c1.[2] 255
++            | 1 -> set (c2.[0] + d) (c2.[1] + d) (c2.[2] + d) 255
++            | 2 -> set c2.[0] c2.[1] c2.[2] 255
++            | _ -> set (c2.[0] - d) (c2.[1] - d) (c2.[2] - d) 255
++    elif etc2 && diff && gOv then
++        // H mode
++        let r1 = ext4 ((b0 >>> 3) &&& 15)
++        let g1 = ext4 (((b0 &&& 7) <<< 1) ||| ((b1 >>> 4) &&& 1))
++        let bl1 = ext4 ((b1 &&& 8) ||| ((b1 &&& 3) <<< 1) ||| (b2 >>> 7))
++        let r2 = ext4 ((b2 >>> 3) &&& 15)
++        let g2 = ext4 (((b2 &&& 7) <<< 1) ||| (b3 >>> 7))
++        let bl2 = ext4 ((b3 >>> 3) &&& 15)
++        let v1 = (r1 <<< 16) ||| (g1 <<< 8) ||| bl1
++        let v2 = (r2 <<< 16) ||| (g2 <<< 8) ||| bl2
++        let d = etcDist.[(b3 &&& 4) ||| ((b3 &&& 1) <<< 1) ||| (if v1 >= v2 then 1 else 0)]
++        if not opaque && idx = 2 then set 0 0 0 0
++        else
++            match idx with
++            | 0 -> set (r1 + d) (g1 + d) (bl1 + d) 255
++            | 1 -> set (r1 - d) (g1 - d) (bl1 - d) 255
++            | 2 -> set (r2 + d) (g2 + d) (bl2 + d) 255
++            | _ -> set (r2 - d) (g2 - d) (bl2 - d) 255
++    elif etc2 && diff && bOv then
++        // planar mode (always opaque)
++        let ro = ext6 ((b0 >>> 1) &&& 0x3F)
++        let go = ext7 (((b0 &&& 1) <<< 6) ||| ((b1 >>> 1) &&& 0x3F))
++        let bo = ext6 (((b1 &&& 1) <<< 5) ||| (b2 &&& 0x18) ||| ((b2 &&& 3) <<< 1) ||| (b3 >>> 7))
++        let rh = ext6 ((((b3 >>> 2) &&& 0x1F) <<< 1) ||| (b3 &&& 1))
++        let gh = ext7 (b4 >>> 1)
++        let bh = ext6 (((b4 &&& 1) <<< 5) ||| (b5 >>> 3))
++        let rv = ext6 (((b5 &&& 7) <<< 3) ||| (b6 >>> 5))
++        let gv = ext7 (((b6 &&& 0x1F) <<< 2) ||| (b7 >>> 6))
++        let bv = ext6 (b7 &&& 0x3F)
++        let p o h v = (x * (h - o) + y * (v - o) + 4 * o + 2) >>> 2
++        set (p ro rh rv) (p go gh gv) (p bo bh bv) 255
++    else
++        let sub2 = if flip then y >= 2 else x >= 2
++        let r, g, bl =
++            if diff then
++                let r1, g1, bl1 = r5, g5, bb5
++                if sub2 then ext5 (r1 + sext3 (b0 &&& 7)), ext5 (g1 + sext3 (b1 &&& 7)), ext5 (bl1 + sext3 (b2 &&& 7))
++                else ext5 r1, ext5 g1, ext5 bl1
++            else
++                if sub2 then ext4 (b0 &&& 15), ext4 (b1 &&& 15), ext4 (b2 &&& 15)
++                else ext4 (b0 >>> 4), ext4 (b1 >>> 4), ext4 (b2 >>> 4)
++        let cw = if sub2 then (b3 >>> 2) &&& 7 else b3 >>> 5
++        let a, bm = etcMod.[cw].[0], etcMod.[cw].[1]
++        if not opaque && idx = 2 then set 0 0 0 0
++        else
++            let m =
++                match idx with
++                | 0 -> if opaque then a else 0
++                | 1 -> bm
++                | 2 -> -a
++                | _ -> -bm
++            set (r + m) (g + m) (bl + m) 255
++
++// ------------------------------------------------------------------ EAC ---
++
++let private eacTab =
++    [| [| -3; -6; -9; -15; 2; 5; 8; 14 |]; [| -3; -7; -10; -13; 2; 6; 9; 12 |]
++       [| -2; -5; -8; -13; 1; 4; 7; 12 |]; [| -2; -4; -6; -13; 1; 3; 5; 12 |]
++       [| -3; -6; -8; -12; 2; 5; 7; 11 |]; [| -3; -7; -9; -11; 2; 6; 8; 10 |]
++       [| -4; -7; -8; -11; 3; 6; 7; 10 |]; [| -3; -5; -8; -11; 2; 4; 7; 10 |]
++       [| -2; -6; -8; -10; 1; 5; 7; 9 |]; [| -2; -5; -8; -10; 1; 4; 7; 9 |]
++       [| -2; -4; -8; -10; 1; 3; 7; 9 |]; [| -2; -5; -7; -10; 1; 4; 6; 9 |]
++       [| -3; -4; -7; -10; 2; 3; 6; 9 |]; [| -1; -2; -3; -10; 0; 1; 2; 9 |]
++       [| -4; -6; -8; -9; 3; 5; 7; 8 |]; [| -3; -5; -7; -9; 2; 4; 6; 8 |] |]
++
++/// The table modifier, multiplier and base of an EAC block for texel (x, y).
++let private eacParts (b: byte[]) (o: int) (x: int) (y: int) =
++    let mutable bits48 = 0UL
++    for k in 2 .. 7 do bits48 <- (bits48 <<< 8) ||| uint64 b.[o + k]
++    let i = x * 4 + y
++    let ix = int ((bits48 >>> (45 - 3 * i)) &&& 7UL)
++    let mult = int b.[o + 1] >>> 4
++    eacTab.[int b.[o + 1] &&& 15].[ix], mult, int b.[o]
++
++/// ETC2 EAC alpha (8 bit).
++let private eacA8 (b: byte[]) (o: int) (x: int) (y: int) =
++    let t, mult, baseV = eacParts b o x y
++    clampi 0 255 (baseV + t * mult)
++
++/// EAC R11 as a float (unsigned [0,1] or signed [-1,1]).
++let private eacR11 (b: byte[]) (o: int) (x: int) (y: int) (signed: bool) =
++    let t, mult, baseU = eacParts b o x y
++    if signed then
++        let bs = let v = int (sbyte (byte baseU)) in if v = -128 then -127 else v
++        let v = if mult <> 0 then bs * 8 + t * mult * 8 else bs * 8 + t
++        float32 (clampi -1023 1023 v) / 1023.0f
++    else
++        let v = if mult <> 0 then baseU * 8 + 4 + t * mult * 8 else baseU * 8 + 4 + t
++        float32 (clampi 0 2047 v) / 2047.0f
++
++// ------------------------------------------------------------------- BC ---
++
++let inline private le16 (b: byte[]) (o: int) = int b.[o] ||| (int b.[o + 1] <<< 8)
++
++/// BC1-style colour block at b[o..o+7]: RGBA as floats 0..1.  `fourColor`
++/// forces the 4-colour mode (BC2 / BC3 colour blocks).
++let private bcColor (b: byte[]) (o: int) (x: int) (y: int) (fourColor: bool) (out: float32[]) =
++    let c0, c1 = le16 b o, le16 b (o + 2)
++    let rgb (c: int) = float32 (ext5 (c >>> 11)) / 255.0f, float32 (ext6 ((c >>> 5) &&& 63)) / 255.0f, float32 (ext5 (c &&& 31)) / 255.0f
++    let r0, g0, b0 = rgb c0
++    let r1, g1, b1 = rgb c1
++    let idx = int ((uint32 (le16 b (o + 4)) ||| (uint32 (le16 b (o + 6)) <<< 16)) >>> (2 * (y * 4 + x))) &&& 3
++    let mix (a: float32) (c: float32) (wa: float32) (wc: float32) (den: float32) = (wa * a + wc * c) / den
++    out.[3] <- 1.0f
++    match idx with
++    | 0 -> out.[0] <- r0; out.[1] <- g0; out.[2] <- b0
++    | 1 -> out.[0] <- r1; out.[1] <- g1; out.[2] <- b1
++    | 2 ->
++        if fourColor || c0 > c1 then
++            out.[0] <- mix r0 r1 2.0f 1.0f 3.0f; out.[1] <- mix g0 g1 2.0f 1.0f 3.0f; out.[2] <- mix b0 b1 2.0f 1.0f 3.0f
++        else
++            out.[0] <- mix r0 r1 1.0f 1.0f 2.0f; out.[1] <- mix g0 g1 1.0f 1.0f 2.0f; out.[2] <- mix b0 b1 1.0f 1.0f 2.0f
++    | _ ->
++        if fourColor || c0 > c1 then
++            out.[0] <- mix r0 r1 1.0f 2.0f 3.0f; out.[1] <- mix g0 g1 1.0f 2.0f 3.0f; out.[2] <- mix b0 b1 1.0f 2.0f 3.0f
++        else
++            out.[0] <- 0.0f; out.[1] <- 0.0f; out.[2] <- 0.0f; out.[3] <- 0.0f
++
++/// BC4-style single-channel block at b[o..o+7].
++let private bc4 (b: byte[]) (o: int) (x: int) (y: int) (signed: bool) =
++    let mutable bits48 = 0UL
++    for k in 7 .. -1 .. 2 do bits48 <- (bits48 <<< 8) ||| uint64 b.[o + k]
++    let ix = int ((bits48 >>> (3 * (y * 4 + x))) &&& 7UL)
++    let e (v: byte) =
++        if signed then (let s = float32 (sbyte v) in if s < -127.0f then -1.0f else s / 127.0f)
++        else float32 v / 255.0f
++    let r0, r1 = e b.[o], e b.[o + 1]
++    let gt = if signed then sbyte b.[o] > sbyte b.[o + 1] else b.[o] > b.[o + 1]
++    match ix with
++    | 0 -> r0
++    | 1 -> r1
++    | k when gt -> (float32 (8 - k) * r0 + float32 (k - 1) * r1) / 7.0f
++    | 6 -> if signed then -1.0f else 0.0f
++    | 7 -> 1.0f
++    | k -> (float32 (6 - k) * r0 + float32 (k - 1) * r1) / 5.0f
++
++// ---------------------------------------------------------------- entry ---
++
++/// Decode texel (x, y) (inside the block) of the block at b[0..]: RGBA
++/// channel values into out (float bits).  False when the format is not
++/// decoded by the model.
++let decodeTexel (name: string) (b: byte[]) (x: int) (y: int) (out: uint32[]) : bool =
++    let rgba = Array.zeroCreate<int> 4
++    let ok8 () = for c in 0 .. 3 do out.[c] <- unorm8 rgba.[c]
++    let fl (v: float32[]) = for c in 0 .. 3 do out.[c] <- f2u v.[c]
++    match name with
++    | "ETC1_RGB8" -> etcRgb b 0 x y false false rgba; ok8 (); true
++    | "ETC2_RGB8" | "ETC2_SRGB8" -> etcRgb b 0 x y true false rgba; ok8 (); true
++    | "ETC2_RGB8_PTA" | "ETC2_SRGB8_PTA" -> etcRgb b 0 x y true true rgba; ok8 (); true
++    | "ETC2_EAC_RGBA8" | "ETC2_EAC_SRGB8_A8" ->
++        etcRgb b 8 x y true false rgba
++        rgba.[3] <- eacA8 b 0 x y
++        ok8 (); true
++    | "EAC_R11" | "EAC_SIGNED_R11" ->
++        out.[0] <- f2u (eacR11 b 0 x y (name = "EAC_SIGNED_R11"))
++        out.[1] <- 0u; out.[2] <- 0u; out.[3] <- f2u 1.0f; true
++    | "EAC_RG11" | "EAC_SIGNED_RG11" ->
++        let s = name = "EAC_SIGNED_RG11"
++        out.[0] <- f2u (eacR11 b 0 x y s); out.[1] <- f2u (eacR11 b 8 x y s)
++        out.[2] <- 0u; out.[3] <- f2u 1.0f; true
++    | "BC1_UNORM" | "BC1_UNORM_SRGB" ->
++        let v = Array.zeroCreate<float32> 4 in bcColor b 0 x y false v; fl v; true
++    | "DXT1_RGB" | "DXT1_RGB_SRGB" ->
++        let v = Array.zeroCreate<float32> 4 in bcColor b 0 x y false v; v.[3] <- 1.0f; fl v; true
++    | "BC2_UNORM" | "BC2_UNORM_SRGB" ->
++        let v = Array.zeroCreate<float32> 4
++        bcColor b 8 x y true v
++        let i = y * 4 + x
++        let a4 = (int b.[i / 2] >>> (4 * (i % 2))) &&& 15
++        v.[3] <- float32 (ext4 a4) / 255.0f
++        fl v; true
++    | "BC3_UNORM" | "BC3_UNORM_SRGB" ->
++        let v = Array.zeroCreate<float32> 4
++        bcColor b 8 x y true v
++        v.[3] <- bc4 b 0 x y false
++        fl v; true
++    | "BC4_UNORM" | "BC4_SNORM" ->
++        out.[0] <- f2u (bc4 b 0 x y (name = "BC4_SNORM")); out.[1] <- 0u; out.[2] <- 0u; out.[3] <- f2u 1.0f; true
++    | "BC5_UNORM" | "BC5_SNORM" ->
++        let s = name = "BC5_SNORM"
++        out.[0] <- f2u (bc4 b 0 x y s); out.[1] <- f2u (bc4 b 8 x y s); out.[2] <- 0u; out.[3] <- f2u 1.0f; true
++    | _ -> false
++
++/// Formats `decodeTexel` handles.
++let supported (name: string) =
++    decodeTexel name (Array.zeroCreate 16) 0 0 (Array.zeroCreate 4)
+--- a/fakegpu/Core/Tests/Tests.fs
++++ b/fakegpu/Core/Tests/Tests.fs
+@@ -2135,6 +2135,24 @@
+     slpc 6 [| 21u; 1u |]                                       // GUCRC_NO_RC6
+     checkEq "slpc gucrc override" 1 g.Pm.Gt.GucRcOverride
+ 
++/// Block-compressed texel decode (RenderTexc), known answers from the
++/// Khronos Data Format Specification block rules.
++let testTexc () =
++    let px (name: string) (b: byte[]) x y =
++        let o = Array.zeroCreate<uint32> 4
++        let ok = FakeGpu.RenderTexc.decodeTexel name b x y o
++        ok, o |> Array.map (fun u -> int (Math.Round(float (BitConverter.UInt32BitsToSingle u) * 255.0)))
++    // ETC1 individual mode: base 0x88/0/0, table 0 (+-2, +-8)
++    let etc = [| 0x88uy; 0uy; 0uy; 0uy; 0uy; 0x10uy; 0uy; 0x01uy |]
++    checkEq "etc1 (0,0) +8" (true, [| 144; 8; 8; 255 |]) (px "ETC1_RGB8" etc 0 0)
++    checkEq "etc1 (1,0) -2" (true, [| 134; 0; 0; 255 |]) (px "ETC1_RGB8" etc 1 0)
++    checkEq "etc1 (0,1) +2" (true, [| 138; 2; 2; 255 |]) (px "ETC1_RGB8" etc 0 1)
++    // BC1 four-colour mode: c0 red, c1 blue
++    let bc1 = [| 0x00uy; 0xF8uy; 0x1Fuy; 0x00uy; 0x04uy; 0uy; 0uy; 0uy |]
++    checkEq "bc1 c0" (true, [| 255; 0; 0; 255 |]) (px "BC1_UNORM" bc1 0 0)
++    checkEq "bc1 c1" (true, [| 0; 0; 255; 255 |]) (px "BC1_UNORM" bc1 1 0)
++    check "bc7 not decoded" (not (fst (px "BC7_UNORM" bc1 0 0)))
++
+ [<EntryPoint>]
+ let main _ =
+     testOptions ()
+@@ -2175,5 +2193,6 @@
+     testGtFreq ()
+     testEventsSnapshot ()
+     testPlatformHooks ()
++    testTexc ()
+     printfn "%d passed, %d failed" passes failures
+     if failures = 0 then 0 else 1
+--- a/fakegpu/RENDER_GAPS.md
++++ b/fakegpu/RENDER_GAPS.md
+@@ -0,0 +1,80 @@
++# fakegpu Gen12 3D pipeline: gaps
++
++What the render model (`Core/Render*.fs`, track G5) does *not* yet do like an
++ADL (Gen12.0 / Xe-LP) GPU. Read this before building a renderer on the model
++(an OS-side Mesa-like driver, G4/J3). A gap either raises
++`Compute.Unsupported` (the CS reports `gt_unimplemented_cmd` and halts the
++context, so it is visible), or, where noted as **lint**, it is ignored but
++reported the first time a draw enables it: a `render gap NAME first used by
++draw N` backend log line plus `HWLINT gt_unimplemented_state`, which fails a
++strict Linux verdict. A test that depends on the state then fails loudly
++instead of matching by luck. The backend also logs `render gaps after N
++draws: name=count ...` every 500 draws, so a long run shows how often each one
++is hit. Where noted as **silent**, the state is ignored without a report.
++Every remaining silent entry is something iris never emits.
++
++Verified against hardware behaviour so far:
++- IGT `gem_render_linear_blits`, `gem_render_tiled_blits`, `gem_render_copy`
++  (linear/x/y; strict i915 verdict).
++- Mesa iris 26.0.8 (GLES 3.0, EGL surfaceless) vs llvmpipe: 17 scenes in
++  `multi/mesa` (clear, triangle, smooth, perspective, flat, uniform,
++  tex-nearest/linear/mip, blend, depth, stencil, cull, fan-scissor, discard,
++  clip, viewport).
++
++## Pipeline stages
++
++| Area | State | Notes |
++|---|---|---|
++| HS / TE / DS (tessellation) | Unsupported | `3DSTATE_HS` enable, `3DSTATE_TE` enable |
++| GS | Unsupported | `3DSTATE_GS` enable |
++| Stream output | Unsupported | `3DSTATE_STREAMOUT` SO enable; `SO_BUFFER*`, `SO_DECL_LIST` not parsed. Rendering Disable is honoured. |
++| Lines, points | Unsupported | all line/point topologies; `AA_LINE_PARAMETERS`, `LINE_STIPPLE` unread |
++| Patch lists, line/tri adjacency | Unsupported | topology error |
++| MSAA (NumSamples > 1) | Unsupported | `3DSTATE_MULTISAMPLE` count > 1. `SAMPLE_PATTERN` unread. |
++| `3DSTATE_SAMPLE_MASK` | **lint** `sample_mask` | treated as all-ones; a mask with bit 0 clear (single-sample `glSampleMaski`/coverage) is reported |
++| `3DSTATE_VF_COMPONENT_PACKING` | **lint** `vf_component_packing` | packing not applied; any nonzero enable dword is reported (iris emits all-zero) |
++| `3DSTATE_POLY_STIPPLE_*`, line stipple | **lint** `polygon_stipple` / `line_stipple` | stipple not applied; reported when `3DSTATE_WM` enables it (GL compat only) |
++| `3DSTATE_PRIMITIVE_REPLICATION` | **lint** `primitive_replication` | multiview replication not done; reported when the replica count is nonzero |
++| `3DSTATE_CHROMA_KEY`, `WM_CHROMAKEY` | **silent** | (D3D9 only) |
++| `3DSTATE_CPS_POINTERS` (coarse pixel shading) | **silent** | Gen12.0 has no CPS; ignored |
++| Hierarchical Z (`HIER_DEPTH_BUFFER`) | implemented (clear state only) | The HiZ buffer (16 B per 8x4 block, Y-tiled, QPitch rows per slice) records which blocks are fast-cleared, using the model's own marker in the block's first dword (Intel's HiZ encoding is undocumented). A WM_HZ_OP depth clear marks whole blocks and writes the covered pixels of partial blocks. A cleared block reads as the *current* `3DSTATE_CLEAR_PARAMS` depth: iris changes the clear value without a new WM_HZ_OP when a slice is already cleared. Depth writes and depth resolves (WM_HZ_OP bit 28) fill a cleared block first. HiZ resolve / ambiguate (bit 27) drops the marks. Gaps: mip levels > 0 use the depth surface's LOD offsets scaled to blocks, not the HiZ surface's own alignment. The sampler does not look at HiZ: a depth texture with aux mode HIZ is reported as `tex_aux3`. HiZ itself is never used to reject pixels early (no visible effect). |
++| Yf/Ys (Tiled Resource) depth | Unsupported | |
++| `URB_*` for HS/DS/GS, `PUSH_CONSTANT_ALLOC_*` | **silent** | allocation is not checked against VS/PS use |
++| Gather constants / `GATHER_POOL_ALLOC`, `BINDING_TABLE_EDIT_*` | **silent** | not used by iris |
++| `RS_CONSTANT_POINTER`, `SAMPLER_PALETTE_LOAD*`, `MONOFILTER_SIZE` | **silent** | |
++| Pipeline statistics | partial | IA vertices/primitives and VS/PS invocation counters; clipper/HS/DS/GS/SO counters not updated |
++
++## Render targets and compression
++
++| Area | State | Notes |
++|---|---|---|
++| CCS_D / CCS_E via AUX-TT (`0x4200` GFX_AUX_TABLE_BASE_ADDR) | implemented (identity compression) | `Core/RenderCcs.fs`. The AUX-TT is walked as BSpec 44930 / Mesa `intel_aux_map.c` describe: L3 47:36, L2 35:24, L1 23:16, 1 CCS byte per 256 B. CCS byte 0 means uncompressed (documented). Intel does not document its compressed/clear encodings, so the model uses its own: `0x11` compressed (data kept verbatim in the main surface) and `0xCC` clear. RT writes mark blocks compressed. A fast clear (PS dw6 bit 8) marks blocks clear and writes the converted clear value at clear address +16. Ambiguate (bit 8 + FAST_CLEAR_0) zeroes CCS. Partial/full resolve (dw6 7:6) fill clear blocks with the clear colour and zero CCS. The sampler returns the clear colour for clear blocks, and RT read-modify-write (blend/logic op/masked writes) materializes the block first. Gaps: depth/stencil CCS (HiZ-CCS) is not modelled. Readers outside the 3D pipeline (blitter, display, CPU) see compressed blocks as resolved data, which is only right because the encoding is identity; a test that checks the main surface is *different* while compressed (IGT `gem_ccs` 'nothing was compressed' style) sees no compression. Without a programmed AUX table, CCS use raises render gap `rt_ccs_without_aux_table` / `tex_ccs_without_aux_table`. |
++| MCS (MSAA) / APPEND aux | **gap** | No MSAA model. Reported as `rt_aux<N>` / `tex_aux<N>` render gaps. |
++| Indirect clear colour | partial | read from the surface's Clear Value Address; the hardware-converted "native" clear colour at +16 is not written back |
++| Render target array index / LOD | yes | `MIP Count / LOD` selects the LOD rendered to; Minimum Array Element is honoured |
++| Dual-source blend, logic ops, sRGB, write masks | yes | |
++| Alpha test, alpha-to-one | yes | alpha-to-coverage needs MSAA (unsupported) |
++| oMask | single-sample bit 0 only | |
++
++## Shader / EU (G4's `Gen12Emu`)
++
++| Area | State | Notes |
++|---|---|---|
++| VS | SIMD8 only | SIMD4x2 (dual-object) VS is Unsupported |
++| PS | SIMD8/16/32 dispatch | 32 via two 16-lane RT write halves |
++| Block-compressed formats | ETC1, ETC2 RGB8 / PTA / EAC RGBA8 (+sRGB), EAC R11 / RG11 (unsigned, signed), BC1-BC5 decoded (`Core/RenderTexc.fs`, Khronos Data Format Spec rules) | BC6H, BC7, FXT1 are **lint** `tex_format_<NAME>` (texels read as 0). BC1-3 interpolation is exact float (2/3, 1/3), not the hardware's fixed-point rounding (within deqp thresholds). ASTC is not in the format table (ADL samples ASTC LDR natively, so iris may expose it): any sampled surface whose format the table lacks is **lint** `tex_format_0x<id>`. |
++| Cube maps | face select per the GL major-axis rule; slices = 6 x cubes; seamless filtering when SAMPLER_STATE Cube Surface Control Mode = OVERRIDE | Seamless: a filter tap off a face edge takes the texel whose centre direction re-projects onto the neighbouring face. At a corner this picks one of the three adjacent texels; hardware may average them. gather4 on cubes clamps at the face edge. |
++| Sampler messages | sample, _b, _l, _c, _d, _lz, _c_lz, ld, ld_lz, lod, resinfo, sampleinfo, gather4(_c,_po,_po_c), ld_mcs, ld2dms_w | SIMD4x2 / SIMD8D sampler messages are Unsupported. Anisotropic filtering is treated as linear (**lint** `sampler_aniso`). Border colour: the first 16 bytes of SAMPLER_BORDER_COLOR_STATE as 32-bit RGBA (no per-format border variants). Min/max reduction and shadow compare are implemented. |
++| Data port (untyped/typed/atomics/SLM) from PS/VS | via `Gen12Emu` shared functions | the render path only routes Sampler, RenderCache (RT write) and URB; other SFIDs from VS/PS are Unsupported |
++| MATH | PRM-bounded precision | INV/SQRT 1 ULP, RSQ/EXP 3 ULP, LOG 2^-21, SIN/COS 0.0008 abs (G4) |
++
++## Binding / addressing rules implemented (easy to get wrong)
++
++- Binding table pointers: with `3DSTATE_BINDING_TABLE_POOL_ALLOC` enabled
++  (Gfx11-12.0), bits 20:5 hold the offset from the pool base shifted right by
++  3. Without the pool, bits 15:5 are a plain offset from Surface State Base.
++- Push constant buffer 0 is relative to Dynamic State Base unless
++  `CS_DEBUG_MODE2` (0x20D8) bit 4 is set; buffers 1-3 are absolute.
++- `3DSTATE_DEPTH_BOUNDS` / `3DSTATE_WM_DEPTH_STENCIL` modify-disable bits
++  keep the previous value of each field group.
++- Non-privileged batches may LRI only non-privileged registers (G3's Cs rule).

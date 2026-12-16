@@ -1,0 +1,8 @@
+file	total	addr	addr?	wide	i32
+h264enc.fs	358	134	84	3	137
+recorder.fs	101	48	35	8	10
+enc_proto.fs	81	10	3	2	66
+mp4mux.fs	68	33	4	1	30
+enc_qemu.fs	62	31	9	13	9
+enc_sw.fs	42	21	2	4	15
+cap_stub.fs	38	14	2	4	18

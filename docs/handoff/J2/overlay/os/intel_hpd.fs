@@ -149,8 +149,9 @@ let mdHpdSetup () =
     intelWr regHotplugTc tc
     if mdHas featNorthTcHpd = 1 then
         // Type-C DP-alt / TBT: north GEN11_TC/TBT_HOTPLUG_CTL + DE HPD IMR.
-        intelWr regTcHotplug (tc &&& 0x8888)
-        intelWr regTbtHotplug (tc &&& 0x8888)
+        // (nibble per TC port: TC1..TC4 on ADL-P, TC1..TC6 on TGL)
+        intelWr regTcHotplug (tc &&& 0x888888)
+        intelWr regTbtHotplug (tc &&& 0x888888)
         intelWr regDeHpdImr ((intelRd regDeHpdImr) &&& ~~~mdDeHpdMask)
     mdHpdOn <- 1
 
@@ -358,7 +359,7 @@ let mdAdoptFirmware () =
 // ----------------------------------------------------------------------------
 // Hand pipes lit after the takeover to gpu_intel.fs (mirror of the primary).
 // ----------------------------------------------------------------------------
-let mdTakenOver () = if intelPipe >= 0 && intelFbCpu0 <> 0 then 1 else 0
+let mdTakenOver () = if intelPipe >= 0 && int64 intelFbCpu0 <> 0L then 1 else 0
 
 let mdAdopt (p: int) =
     if mdTakenOver () = 1 && p <> intelPipe then
@@ -487,7 +488,7 @@ let mdOnShort (s: int) =
         else mdPutHpdEnd s " link OK"
 
 // ----------------------------------------------------------------------------
-// Entry points for the GPU proc (gpuDoOutEnable / Disable / Retrain).
+// Entry points for the GPU proc (called directly from its loop).
 // ----------------------------------------------------------------------------
 // Light output o at mode m (-1 = preferred / largest that fits).  1/0.
 let intelOutEnable (o: int) (m: int) =
@@ -607,22 +608,16 @@ let mdShutdown () =
 
 let mdBind () =
     if intelBound = 0 then
-        intelBar0 <- gpuPciBar0
+        intelSetBar0P gpuPciBar0P
         pciEnableMemoryBusMaster gpuPciBus gpuPciDev gpuPciFunc
-        let mapped = if intelBar0 = 0 then 0 else pageMapIdentityRange intelBar0 intelBar0Bytes
+        let mapped = if int64 intelMmio = 0L then 0 else pageMapIdentityRange (int (int64 intelMmio)) intelBar0Bytes   // page.fs: int address
         if mapped = 1 then
+            intelIsDgfx <- intelIsDgfxId gpuPciDid
             mdInfoInit gpuPciDid
+            tcInitTgl ()
             if mdFirmwareLit () = 0 then mdColdStart () else mdAdoptFirmware ()
     if intelBound = 0 && mdCoreUp = 1 then
-        gpuOutModeCountHook <- fun o -> mdOutModeCount o
-        gpuOutModeAtHook <- fun o m f -> mdOutModeAt o m f
         mdOutPublishAll ()
     intelGpuBind ()
-    // Hotplug + shutdown run in the GPU proc (gpu_out.fs dispatch entries).
-    gpuDoOutService <- fun () -> mdHpdService ()
-    gpuDoOutEnable <- fun o m -> intelOutEnable o m
-    gpuDoOutDisable <- fun o -> intelOutDisable o
-    gpuDoOutRetrain <- fun o -> intelOutRetrain o
-    gpuOutQuiesce <- fun () -> mdShutdown ()
-
-gpuBindIntel <- fun () -> mdBind ()
+    // Hotplug + shutdown run in the GPU proc, called directly from its loop
+    // (gpu_comp.fs gpuOutServiceMaybe -> mdHpdService; mdShutdown on QUIESCE).

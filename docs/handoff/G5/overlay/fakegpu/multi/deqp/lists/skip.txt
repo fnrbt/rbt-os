@@ -1,0 +1,12 @@
+# deqp cases the fakegpu hook does not run, one glob per line, each with the
+# reason.  Only for model gaps that hang the render engine: the model reports
+# HWLINT gt_unimplemented_cmd and stops the ring, and with i915.reset=0 the GPU
+# is then wedged, so every later case fails.  Each entry is a gap listed in
+# fakegpu/RENDER_GAPS.md.  Real ADL + iris runs all of these.
+#
+# MSAA (3DSTATE_MULTISAMPLE NumSamples > 1): RENDER_GAPS "MSAA" row
+dEQP-GLES3.functional.multisample.*
+dEQP-GLES3.functional.fbo.msaa.*
+dEQP-GLES3.functional.fbo.invalidate.*.unbind_blit_msaa_*
+dEQP-GLES3.functional.shaders.derivate.*.fbo_msaa*
+dEQP-GLES3.functional.rasterization.fbo.rbo_multisample*

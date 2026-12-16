@@ -1,0 +1,414 @@
+--- a/fakegpu/Core/Dmc.fs
++++ b/fakegpu/Core/Dmc.fs
+@@ -51,7 +51,16 @@
+         || (reg >= 0x59000 && reg < 0x5B000) || (reg >= 0x5F000 && reg < 0x60000)
+     else reg >= 0x90000 && reg < 0x98000
+ 
+-let isDebugCounter (reg: int) = reg = DMC_DEBUG_DC5_COUNT || reg = DMC_DEBUG_DC6_COUNT || reg = DMC_DEBUG3
++/// Display 14+ and discrete parts keep the DMC debug counters in the DG1
++/// block (intel_dmc.c intel_dmc_debugfs_status_show): DG1_DMC_DEBUG_DC5_COUNT
++/// 0x134154, DG1_DMC_DEBUG3 (DC3CO count) 0x13415C; there is no DC6 counter.
++let DG1_DMC_DEBUG_DC5_COUNT = 0x134154
++let DG1_DMC_DEBUG3 = 0x13415C
++let private dg1Counters (g: Gpu) = g.Desc.DisplayVer >= 14 || g.Desc.IsDgfx
++
++let isDebugCounter (g: Gpu) (reg: int) =
++    if dg1Counters g then reg = DG1_DMC_DEBUG_DC5_COUNT || reg = DG1_DMC_DEBUG3
++    else reg = DMC_DEBUG_DC5_COUNT || reg = DMC_DEBUG_DC6_COUNT || reg = DMC_DEBUG3
+ 
+ /// One of the event handler control registers (8 per DMC).
+ let private isEvtCtl (g: Gpu) (reg: int) =
+@@ -66,7 +75,7 @@
+ 
+ /// Register write in the DMC storage.  Returns false if `reg` is not DMC.
+ let write (g: Gpu) (reg: int) (old: uint32) (v: uint32) : bool =
+-    if isDebugCounter reg then true             // firmware variables: not host-writable
++    if isDebugCounter g reg then true             // firmware variables: not host-writable
+     elif isMain reg || isPipeDmc g reg then
+         let v = if isEvtCtl g reg then v ||| (old &&& EVT_CTL_ENABLE) else v
+         g.Put(reg, v)
+@@ -79,7 +88,11 @@
+ 
+ /// Live read of DMC registers (debug counters).
+ let read (g: Gpu) (reg: int) : uint32 option =
+-    if reg = DMC_DEBUG_DC5_COUNT then Some g.Pm.Dc5Count
++    if dg1Counters g then
++        if reg = DG1_DMC_DEBUG_DC5_COUNT then Some g.Pm.Dc5Count
++        elif reg = DG1_DMC_DEBUG3 then Some 0u
++        else None
++    elif reg = DMC_DEBUG_DC5_COUNT then Some g.Pm.Dc5Count
+     elif reg = DMC_DEBUG_DC6_COUNT then Some g.Pm.Dc6Count
+     elif reg = DMC_DEBUG3 then Some 0u
+     else None
+--- a/fakegpu/Core/IntelModel.fs
++++ b/fakegpu/Core/IntelModel.fs
+@@ -118,7 +118,7 @@
+                 if int64 off + 4L <= b.Length then b.PutU32(off, v)
+             if int64 I915_GGC_MMIO + 4L <= b.Length then b.PutU32(I915_GGC_MMIO, I915_GGC_MMIO_VALUE)
+             // SKL_FUSE_STATUS: xelpd also reports PG6..PG9 (PW_A..PW_D).
+-            if g.Desc.PowerWells = Platform.XelpdWells then b.PutU32(0x42000, I915_ADLP_FUSE_STATUS)
++            if g.Desc.PowerWells = Platform.XelpdWells || g.Desc.PowerWells = Platform.XelpdpWells then b.PutU32(0x42000, I915_ADLP_FUSE_STATUS)
+             if g.Desc.Laptop then
+                 // Laptop BIOS programs the panel PWM from the VBT (200 Hz on
+                 // the 19.2 MHz PCH raw clock) at its default level, output off
+--- a/fakegpu/Core/Lint.fs
++++ b/fakegpu/Core/Lint.fs
+@@ -43,7 +43,7 @@
+         // Power: MMIO to a powered-down well is dropped by hardware (reads
+         // return 0).  i915 only touches these blocks under the matching power
+         // domain reference (intel_display_power_get / *_if_enabled).
+-        let adlp = g.Desc.PowerWells = Platform.XelpdWells
++        let adlp = g.Desc.PowerWells = Platform.XelpdWells || g.Desc.PowerWells = Platform.XelpdpWells
+         match (if adlp && reg >= 0x70000 && reg < 0x71000 then Some 0 else wellOfPipeReg reg) with
+         | Some pipe when adlp ->
+             // ADL-P xelpd_power_wells_main: PW_A..PW_D (XELPD_PW_CTL_IDX_PW_A = 5)
+--- a/fakegpu/Core/Platform.fs
++++ b/fakegpu/Core/Platform.fs
+@@ -111,6 +111,12 @@
+       /// Memory info and QGV points are MMIO (MTL_MEM_SS_INFO_GLOBAL 0x45700,
+       /// MTL_MEM_SS_INFO_QGV_POINT 0x45710 + 8n), not pcode MEM_SS_INFO.
+       MemInfoMmio: bool
++      /// Display memory latencies (us) of watermark levels 0..5 served in
++      /// MTL_LATENCY_LP0_LP1..LP4_LP5 (0x45780..0x45788, display 14+); empty =
++      /// none (older parts answer the pcode GEN9_PCODE_READ_MEM_LATENCY path).
++      /// A level with latency 0 disables itself and every level above it
++      /// (skl_watermark.c), so real parts report nonzero values.
++      WmLatencyUs: int[]
+       /// Deepest DC state i915 allows (get_allowed_dc_mask: 4 = DC5, DC6 and
+       /// DC3CO on display 12+; DG2 1 = DC5 only).
+       MaxDc: int
+@@ -144,7 +150,7 @@
+       // dual-channel DDR4-3200, QGV DDR4-2133..3200
+       DramType = 0u; DramChannels = 2u
+       QgvPoints = [| (64u, 15u, 15u, 8u, 35u); (80u, 19u, 19u, 10u, 43u); (88u, 21u, 21u, 11u, 47u); (96u, 22u, 22u, 12u, 52u) |]
+-      MemInfoMmio = false; MaxDc = 4
++      MemInfoMmio = false; WmLatencyUs = [||]; MaxDc = 4
+       MmioSize = 0x200000
+       // 0x0C: ADL-S GT D0 / display C0, ADL-P display D0 ("rev 0c" in lspci)
+       PciRevision = 0x0Cuy
+@@ -257,6 +263,11 @@
+         DramType = 2u; DramChannels = 8u
+         QgvPoints = [| (192u, 58u, 58u, 29u, 134u) |]
+         MemInfoMmio = true; MaxDc = 4
++        // No MTL capture of i915_wm_latency was available: these are the
++        // Gen12-class LP latencies seen in public i915 logs ("Gen9 Plane WM1
++        // latency 19", "WM5 latency 77", drm/intel#2853), not MTL-measured.
++        // Replace them with values from a real MTL dump when one exists.
++        WmLatencyUs = [| 2; 19; 28; 32; 63; 77 |]
+         MmioSize = 0x400000
+         PciRevision = 0x08uy
+         TcVbt = [||]; TcPllRegs = []
+--- a/fakegpu/Core/PmState.fs
++++ b/fakegpu/Core/PmState.fs
+@@ -107,6 +107,8 @@
+     /// Memory subsystem QGV / PSF GV points currently masked by the display
+     /// (pcode ICL_PCODE_SAGV_DE_MEM_SS_CONFIG).
+     member val QgvMask = 0u with get, set
++    /// Display 14 PM Demand requests acknowledged by the Punit.
++    member val PmDemandCount = 0 with get, set
+     /// Power-on (reset) values of the display registers, captured before
+     /// any seed state is applied; restored when a power rail loses context.
+     member val ResetImage = Dictionary<int, uint32>()
+@@ -129,6 +131,7 @@
+         this.FbcCleanFrames.[0] <- 0
+         this.FbcCleanFrames.[1] <- 0
+         this.QgvMask <- 0u
++        this.PmDemandCount <- 0
+         this.WellState <- 0u
+         this.Reported.Clear()
+         this.Gt.Reset()
+--- a/fakegpu/Core/PowerMgmt.fs
++++ b/fakegpu/Core/PowerMgmt.fs
+@@ -30,6 +30,11 @@
+ let private DC_ENTRY_NS = 200_000L         // DMC idle detection + PG1 save
+ let private pwState (g: Gpu) (idx: int) = g.U32 0x45404 &&& (1u <<< (2 * idx)) <> 0u
+ 
++/// xelpd (ADL-P) and xelpdp (MTL) share the PWR_WELL_CTL layout: PW_1,
++/// PW_2, PW_A..PW_D at idx 5..8 holding pipes A..D (intel_display_power_map.c).
++let xelpdLayout (g: Gpu) =
++    g.Desc.PowerWells = Platform.XelpdWells || g.Desc.PowerWells = Platform.XelpdpWells
++
+ let private log (g: Gpu) (s: string) =
+     let p = g.Pm
+     if p.LogCount < 400 then
+@@ -49,7 +54,7 @@
+     let en = g.U32 Dmc.DC_STATE_EN
+     let allow = en &&& 3u
+     allow <> 0u && en &&& Dmc.DC_STATE_EN_DC9 = 0u && Dmc.mainLoaded g
+-    && (if g.Desc.PowerWells = Platform.XelpdWells then not (pwState g 1) else not (pwState g 2 || pwState g 3 || pwState g 4))
++    && (if xelpdLayout g then not (pwState g 1) else not (pwState g 2 || pwState g 3 || pwState g 4))
+     && Seq.forall (fun p -> not g.Pipes.[p].Enabled || Psr.deep g p) [ 0..3 ]
+ 
+ // ------------------------------------------------- context loss
+@@ -145,7 +150,7 @@
+ /// PW_3/4/5 (idx 2..4) = pipes B..D; pipe A is in PW_1 (lost only in DC9).
+ /// ADL-P (xelpd): PW_A..PW_D (idx 5..8) = pipes A..D.
+ let private pipesOfWell (g: Gpu) (idx: int) =
+-    if g.Desc.PowerWells = Platform.XelpdWells then (if idx >= 5 && idx <= 8 then [ idx - 5 ] else [])
++    if xelpdLayout g then (if idx >= 5 && idx <= 8 then [ idx - 5 ] else [])
+     elif idx >= 2 && idx <= 4 then [ idx - 1 ]
+     else []
+ 
+@@ -298,11 +303,101 @@
+             pcodeDone g v 0u
+         true
+ 
++// ------------------------------------------------- display 14 (MTL)
++
++/// Memory subsystem info over MMIO (display 14+; it replaces the pcode
++/// ICL_PCODE_MEM_SUBSYSYSTEM_INFO query, intel_dram.c xelpdp_get_dram_info,
++/// intel_bw.c mtl_read_qgv_point_info).  Read-only, filled by the memory
++/// controller firmware at boot:
++///   MTL_MEM_SS_INFO_GLOBAL 0x45700: DDR type 3:0, populated channels 7:4,
++///     enabled QGV points 11:8 (no PSF GV points on display 14).
++///   MTL_MEM_SS_INFO_QGV_POINT_LOW(n) 0x45710 + 8n: tRCD 31:24, tRP 23:16,
++///     DCLK 15:0 (16.667 MHz units); _HIGH(n) +4: tRAS 16:8, tRDPRE 7:0.
++/// One enabled point means SAGV is not controlled (intel_bw.c): i915 then
++/// sends no SAGV / QGV-restrict requests.
++let MTL_MEM_SS_INFO_GLOBAL = 0x45700
++let MTL_MEM_SS_INFO_QGV_POINT = 0x45710
++
++let private memInfoRead (g: Gpu) (reg: int) : uint32 option =
++    if not g.Desc.MemInfoMmio then None
++    else
++        let pts = g.Desc.QgvPoints
++        if reg = MTL_MEM_SS_INFO_GLOBAL then
++            Some ((g.Desc.DramType &&& 0xFu) ||| ((g.Desc.DramChannels &&& 0xFu) <<< 4) ||| ((uint32 pts.Length &&& 0xFu) <<< 8))
++        elif reg >= MTL_MEM_SS_INFO_QGV_POINT && reg < MTL_MEM_SS_INFO_QGV_POINT + 8 * 8 && reg &&& 3 = 0 then   // I915_NUM_QGV_POINTS = 8
++            let n = (reg - MTL_MEM_SS_INFO_QGV_POINT) / 8
++            if n >= pts.Length then Some 0u
++            else
++                let (dclk, trp, trcd, trdpre, tras) = pts.[n]
++                if (reg - MTL_MEM_SS_INFO_QGV_POINT) % 8 = 0 then Some ((dclk &&& 0xFFFFu) ||| ((trp &&& 0xFFu) <<< 16) ||| ((trcd &&& 0xFFu) <<< 24))
++                else Some ((trdpre &&& 0xFFu) ||| ((tras &&& 0x1FFu) <<< 8))
++        elif reg >= 0x45780 && reg <= 0x45788 && reg &&& 3 = 0 && g.Desc.WmLatencyUs.Length > 0 then
++            // MTL_LATENCY_LPx_LPy: even level 12:0, odd level 28:16 (us).
++            let lat i = if i < g.Desc.WmLatencyUs.Length then uint32 g.Desc.WmLatencyUs.[i] &&& 0x1FFFu else 0u
++            let l = 2 * ((reg - 0x45780) / 4)
++            if reg = 0x45780 && g.Pm.Reported.Add "wm_latency_served" then
++                // gpupm check.py compares i915_pri_wm_latency against this line.
++                g.Log("[vfio-fakegpu] i915 wm latency served (us): " + String.concat " " (g.Desc.WmLatencyUs |> Array.map string))
++            Some (lat l ||| (lat (l + 1) <<< 16))
++        else None
++
++/// PM Demand (display 14+, intel_pmdemand.c): the display tells the Punit
++/// what it needs (QGV point / bandwidth, voltage index, active pipes, DBUF
++/// slices and PHYs in XELPDP_INITIATE_PMDEMAND_REQUEST(0) 0x45230; CDCLK,
++/// max DDI clock, scalers and PLLs in REQUEST(1) 0x45234) and sets
++/// REQ_ENABLE (REQUEST(1) bit 31).  The Punit applies the request, clears
++/// REQ_ENABLE (and the in-flight status, GEN12_DCPR_STATUS_1 bit 26) and
++/// answers with DE_MISC IIR bit 3 XELPDP_PMDEMAND_RSP.  i915 waits 10 ms
++/// for both (drm_WARN in check_prev_transaction, drm_err "timed out waiting
++/// for Punit PM Demand Response").  The Punit has no reason to refuse or
++/// time out here (RSPTOUT_ERR, bit 27, and RM_TIMEOUT, bit 29, are never
++/// raised); the request completes at once.
++let XELPDP_PMDEMAND_REQUEST0 = 0x45230
++let XELPDP_PMDEMAND_REQUEST1 = 0x45234
++let XELPDP_PMDEMAND_REQ_ENABLE = 1u <<< 31
++let GEN12_DCPR_STATUS_1 = 0x46440
++let XELPDP_PMDEMAND_INFLIGHT = 1u <<< 26
++let XELPDP_PMDEMAND_RSP = 1u <<< 3
++let private DE_MISC_IMR = 0x44464
++
++let private pmDemandWrite (g: Gpu) (v: uint32) =
++    g.Put(XELPDP_PMDEMAND_REQUEST1, v &&& ~~~XELPDP_PMDEMAND_REQ_ENABLE)
++    if v &&& XELPDP_PMDEMAND_REQ_ENABLE <> 0u then
++        let r0 = g.U32 XELPDP_PMDEMAND_REQUEST0
++        let qgv = int ((r0 >>> 8) &&& 0xFu)
++        if g.Opts.HwLint && qgv >= max 1 g.Desc.QgvPoints.Length then
++            Lint.report g "pmdemand_qgv_index" XELPDP_PMDEMAND_REQUEST0
++                ("PM Demand QCLK_GV_INDEX " + string qgv + " but only " + string g.Desc.QgvPoints.Length + " QGV point(s) are enabled")
++        g.Pm.PmDemandCount <- g.Pm.PmDemandCount + 1
++        if g.Pm.LogCount < 400 then
++            log g ("PM Demand request 0x" + r0.ToString("x8") + " 0x" + v.ToString("x8") + " -> Punit ack (#" + string g.Pm.PmDemandCount + ")")
++        g.Put(GEN12_DCPR_STATUS_1, g.U32 GEN12_DCPR_STATUS_1 &&& ~~~XELPDP_PMDEMAND_INFLIGHT)
++        if g.U32 DE_MISC_IMR &&& XELPDP_PMDEMAND_RSP = 0u then
++            g.Put(I915_DE_MISC_IIR, g.U32 I915_DE_MISC_IIR ||| XELPDP_PMDEMAND_RSP)
++        Irq.updateLine g
++
++/// AUX power wells on xelpdp (intel_display_power_well.c xelpdp_aux_power_well_*):
++/// no PWR_WELL_CTL_AUX; the request is XELPDP_DP_AUX_CH_CTL bit 19
++/// (POWER_REQUEST) of the channel itself and the state is bit 18
++/// (POWER_STATUS, read-only), which follows the request (i915 sleeps a fixed
++/// 600 us and then checks it: "power well ... state mismatch" otherwise).
++/// AUX A, B, USBC1..4 (intel_dp_aux_regs.h).
++let private xelpdpAuxCtl = set [ 0x64010; 0x64110; 0x16F210; 0x16F410; 0x16F610; 0x16F810 ]
++let private AUX_POWER_REQUEST = 1u <<< 19
++let private AUX_POWER_STATUS = 1u <<< 18
++
++let private auxPowerMirror (g: Gpu) (reg: int) =
++    let v = g.U32 reg
++    let st = if v &&& AUX_POWER_REQUEST <> 0u then AUX_POWER_STATUS else 0u
++    if v &&& AUX_POWER_STATUS <> st then g.Put(reg, (v &&& ~~~AUX_POWER_STATUS) ||| st)
++
+ /// Register write owned by the power-management models.
+ let write (g: Gpu) (reg: int) (old: uint32) (v: uint32) : bool =
+     Rc6.beforeWrite g reg
+     if reg = Dmc.DC_STATE_EN then dcStateWrite g old v; true
+     elif reg = I915_PCU_MAILBOX && pcode g v then true
++    elif reg = XELPDP_PMDEMAND_REQUEST1 && g.Desc.DisplayVer >= 14 then pmDemandWrite g v; true
++    elif g.Desc.MemInfoMmio && memInfoRead g reg |> Option.isSome then true    // read-only
+     elif Freq.write g reg v then true
+     elif Fbc.write g reg then true
+     elif Dmc.write g reg old v then true
+@@ -319,6 +414,9 @@
+     | None ->
+     match Freq.read g reg with
+     | Some v -> Some v
++    | None ->
++    match memInfoRead g reg with
++    | Some v -> Some v
+     | None -> Psr.read g reg
+ 
+ /// Side effects of a write handled elsewhere (PSR exit triggers).
+@@ -327,6 +425,7 @@
+     Psr.afterWrite g reg old v
+     Fbc.afterWrite g reg old v
+     if reg >= 0x45400 && reg < 0x45410 then wellsChanged g
++    if g.Desc.PowerWells = Platform.XelpdpWells && xelpdpAuxCtl.Contains reg then auxPowerMirror g reg
+     if reg = 0x45404 || reg = 0x45400 || (reg >= 0x70000 && reg < 0x74000) then update g
+ 
+ // ------------------------------------------------- PCI power state
+--- a/fakegpu/Core/Tests/Tests.fs
++++ b/fakegpu/Core/Tests/Tests.fs
+@@ -2049,6 +2049,53 @@
+     checkEq "rpl-s mem info" (1u ||| (2u <<< 4) ||| (3u <<< 8)) (s.R32 0x138128 &&& 0xFFFu)
+     check "bad platform rejected" (try ModelOptions.parse [| "--platform"; "lnl" |] |> ignore; false with _ -> true)
+ 
++let testMtlPm () =
++    // MTL (display 14) power management: memory info over MMIO, PM Demand,
++    // the AUX power-well mirror, DMC counters, xelpd-style wells.
++    let h = Harness(fun _ -> { ModelOptions.parse (Array.append canonicalArgv [| "--platform"; "mtl" |]) with DisableTimers = true })
++    let g = h.Model.State
++    checkEq "mtl mem ss info" (2u ||| (8u <<< 4) ||| (1u <<< 8)) (h.R32 0x45700)
++    checkEq "mtl qgv low" (192u ||| (58u <<< 16) ||| (58u <<< 24)) (h.R32 0x45710)
++    checkEq "mtl qgv high" (29u ||| (134u <<< 8)) (h.R32 0x45714)
++    checkEq "mtl wm latency lp0/lp1" (2u ||| (19u <<< 16)) (h.R32 0x45780)
++    checkEq "mtl wm latency lp4/lp5" (63u ||| (77u <<< 16)) (h.R32 0x45788)
++    h.W32(0x45700, 0u)
++    checkEq "mtl mem ss info read-only" (2u ||| (8u <<< 4) ||| (1u <<< 8)) (h.R32 0x45700)
++    // PM Demand: REQ_ENABLE clears at once, DE_MISC bit 3 latches when unmasked.
++    h.W32(0x44464, ~~~(1u <<< 3))                                 // DE_MISC_IMR
++    h.W32(0x4446C, 1u <<< 3)                                      // DE_MISC_IER
++    h.W32(0x45230, (1u <<< 6) ||| (1u <<< 4) ||| 1u)              // 1 pipe, 1 dbuf, 1 phy, QGV 0
++    h.W32(0x45234, (1u <<< 31) ||| (307u <<< 20) ||| (1u <<< 4) ||| 1u)
++    checkEq "pmdemand req_enable cleared" (307u <<< 20) (h.R32 0x45234 &&& ~~~0xFFu)
++    checkEq "pmdemand fields kept" ((307u <<< 20) ||| (1u <<< 4) ||| 1u) (h.R32 0x45234)
++    check "pmdemand rsp latched" (h.R32 0x44468 &&& (1u <<< 3) <> 0u)
++    checkEq "pmdemand inflight clear" 0u (h.R32 0x46440 &&& (1u <<< 26))
++    checkEq "pmdemand count" 1 g.Pm.PmDemandCount
++    h.W32(0x44468, 1u <<< 3)
++    checkEq "pmdemand rsp w1c" 0u (h.R32 0x44468 &&& (1u <<< 3))
++    // Masked: completes, nothing latched.
++    h.W32(0x44464, 0xFFFFFFFFu)
++    h.W32(0x45234, 1u <<< 31)
++    checkEq "pmdemand masked completes" 0u (h.R32 0x45234 &&& (1u <<< 31))
++    checkEq "pmdemand masked no iir" 0u (h.R32 0x44468 &&& (1u <<< 3))
++    // AUX power: POWER_REQUEST (19) -> POWER_STATUS (18), on DDI A and USBC1.
++    for reg in [ 0x64010; 0x16F210 ] do
++        h.W32(reg, h.R32 reg ||| (1u <<< 19))
++        check (sprintf "aux 0x%x power status on" reg) (h.R32 reg &&& (1u <<< 18) <> 0u)
++        h.W32(reg, (h.R32 reg &&& ~~~(1u <<< 19)) ||| (1u <<< 18))    // status is read-only
++        checkEq (sprintf "aux 0x%x power status off" reg) 0u (h.R32 reg &&& (1u <<< 18))
++    // DMC debug counters live in the DG1 block on display 14.
++    g.Pm.Dc5Count <- 3u
++    checkEq "mtl dmc dc5 count" 3u (h.R32 0x134154)
++    checkEq "mtl no tgl dc5 counter" 0u (h.R32 0x101084)
++    // Pipes A..D sit in PW_A..PW_D (idx 5..8), as on ADL-P.
++    check "mtl xelpd wells" (PowerMgmt.xelpdLayout g)
++    // Older parts: no PM Demand handshake (plain register), no MMIO mem info.
++    let s = Harness(fun _ -> { ModelOptions.parse canonicalArgv with DisableTimers = true })
++    s.W32(0x45234, 1u <<< 31)
++    checkEq "adl-s no pmdemand" (1u <<< 31) (s.R32 0x45234)
++    checkEq "adl-s no mmio mem info" 0u (s.R32 0x45700)
++
+ let testMtlDesc () =
+     // MTL descriptor (stage 0: data + shared APIs for G1/G2/G3).
+     let d = Platform.ofName "mtl"
+@@ -2358,5 +2405,6 @@
+     testTgl ()
+     testRpl ()
+     testMtlDesc ()
++    testMtlPm ()
+     printfn "%d passed, %d failed" passes failures
+     if failures = 0 then 0 else 1
+--- a/fakegpu/DERIVED.md
++++ b/fakegpu/DERIVED.md
+@@ -0,0 +1,17 @@
++# fakegpu: values not taken from real hardware
++
++Values the model serves that do not come from a real-hardware capture of
++the part, or from a firmware image or driver source that fixes them. Each
++entry names its source and what would confirm it. When one is confirmed,
++replace the value and move the entry to "Confirmed".
++
++## Power management (track G2)
++
++| Value | Where | Status | Source | What would confirm it |
++|---|---|---|---|---|
++| MTL display memory latencies, levels 0..5 = 2, 19, 28, 32, 63, 77 us (MTL_LATENCY_LP0_LP1..LP4_LP5, 0x45780..0x45788) | `Core/Platform.fs` `mtl.WmLatencyUs`, served by `Core/PowerMgmt.fs` | **Unverified, from earlier Gen12 parts** | Gen12-class LP latencies in public i915 logs ("Gen9 Plane WM1 latency 19", "WM5 latency 77", drm/intel#2853). No MTL capture was reachable. | An MTL `i915_pri_wm_latency` debugfs dump (or a drm.debug boot log with the "WMn latency" lines), or an `intel_reg read 0x45780 0x45784 0x45788 0x4578c` capture on MTL. The gpupm hook already checks that `i915_pri_wm_latency` reads back exactly what the model serves, so swapping in real values is a data-only change. |
++| MTL_LATENCY_SAGV (0x4578C) = 0 | `Core/PowerMgmt.fs` (not served: reads 0) | Unverified | With one QGV point, SAGV is not controlled (intel_bw.c), so i915 does not use it for watermarks. | Same capture as above. |
++| ADL-S / ADL-P display memory latencies through pcode GEN9_PCODE_READ_MEM_LATENCY = 0 (i915 then adds the 3 us read latency to level 0 only and disables levels 1+) | `Core/Display.fs` pcode handler | **Known gap**: real parts report nonzero levels | Model default, not hardware. | An ADL `i915_pri_wm_latency` dump; then answer pcode command 0x06 with those values. |
++| PM Demand: the Punit acks a request at once (REQ_ENABLE and DCPR_STATUS_1 INFLIGHT clear on the write, DE_MISC bit 3) | `Core/PowerMgmt.fs` | Derived | i915 intel_pmdemand.c only bounds it (10 ms). Real ack latency is unknown. | A trace of REQUEST(1) bit 31 polling on MTL. |
++| xelpdp AUX power: POWER_STATUS (bit 18) follows POWER_REQUEST (bit 19) at once | `Core/PowerMgmt.fs` | Derived | i915 sleeps a fixed 600 us and then reads the status (intel_display_power_well.c). Any latency below that is invisible to the driver. | An MTL register trace around an AUX power request. |
++| DC5/DC6 entry 200 us after the idle conditions hold | `Core/PowerMgmt.fs` DC_ENTRY_NS | Estimate | DMC idle detection plus PG1 save. i915 does not time it. | DMC debug counters sampled at a known idle start on real ADL. |
+--- a/fakegpu/multi/gpupm/check.py
++++ b/fakegpu/multi/gpupm/check.py
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env python3
+ """gpupm check: the [g2] lines of fakegpu/multi/gpupm/guest.sh (DMC, DC states, PSR, runtime PM).
+-   check.py GUEST_LOG [psr1|psr2|none|auto]"""
++   check.py GUEST_LOG [psr1|psr2|none|auto] [QEMU_STDERR_LOG]"""
+ import re, sys
+ txt = open(sys.argv[1], errors="replace").read()
+ expect_psr = sys.argv[2] if len(sys.argv) > 2 else "auto"   # psr1|psr2|none|auto
+@@ -37,6 +37,27 @@
+     check("runtime resumed (%s)" % tag, "status=active" in l, l)
+ end = dc("end")
+ check("DC9 reset the DMC counters", bool(end and t2 and (end[0] < t2[0] or t2[0] == 0)), "t2=%s end=%s" % (t2, end))
++# Display memory latencies: on parts that serve them over MMIO (MTL_LATENCY_*,
++# display 14) the model logs what it served; i915_pri_wm_latency must show
++# exactly that after i915's own sanitising (skl_watermark.c adjust_wm_latency:
++# a 0 level disables the levels above it, levels made monotonic, +6 us read
++# latency on every valid level when level 0 is 0).
++model = open(sys.argv[3], errors="replace").read() if len(sys.argv) > 3 else ""
++mw = re.search(r"i915 wm latency served \(us\): ([\d ]+)", model)
++if mw:
++    wm = [int(x) for x in mw.group(1).split()]
++    for i in range(1, len(wm)):
++        if wm[i] == 0:
++            wm[i + 1:] = [0] * (len(wm) - i - 1)
++            break
++    for i in range(1, len(wm)):
++        if wm[i] == 0:
++            break
++        wm[i] = max(wm[i], wm[i - 1])
++    if wm[0] == 0:
++        wm = [wm[0] + 6] + [v + 6 if v else 0 for v in wm[1:]]
++    seen = [int(m.group(2)) for m in (re.match(r"WM(\d+) (\d+) \(", l) for l in g) if m]
++    check("i915_pri_wm_latency = served latencies", seen == wm, "debugfs=%s expected=%s" % (seen, wm))
+ check("kms after resume", "flip=delivered" in (line("kms again:") or ""))
+ bad = [r for r in res if not r[1]]
+ for n, ok, d in res:
+--- a/fakegpu/multi/gpupm/guest.sh
++++ b/fakegpu/multi/gpupm/guest.sh
+@@ -18,7 +18,7 @@
+ dc() { grep "count" $D/i915_dmc_info | tr '\n' ' ' | sed "s/^/[g2] dc $1: /"; echo; }
+ psr() { echo "[g2] psr $1: $(grep -h 'status:' $D/i915_edp_psr_status 2>&1 | head -1)"; }
+ dmesg -n 1
+-rpm start; dbg i915_dmc_info i915_edp_psr_status
++rpm start; dbg i915_dmc_info i915_edp_psr_status i915_pri_wm_latency
+ dc t0; sleep 2; dc t2; psr idle
+ echo "[g2] --- release the display (kill kms probe) -> fbcon"
+ kill $KMS_PID 2>/dev/null; sleep 2
+--- a/fakegpu/multi/gpupm/host.sh
++++ b/fakegpu/multi/gpupm/host.sh
+@@ -42,7 +42,7 @@
+ dev_linux_check() {
+     local bad=0
+     fgpu_verdict >"$DEV_DIR/verdict.txt" 2>&1 || { grep -m1 VERDICT "$DEV_DIR/verdict.txt"; bad=1; }
+-    python3 -I "$DEV_HOOK_DIR/check.py" "$DEV_GUEST_LOG" "$GPUPM_PSR" >"$DEV_DIR/check.txt" 2>&1 || bad=1
++    python3 -I "$DEV_HOOK_DIR/check.py" "$DEV_GUEST_LOG" "$GPUPM_PSR" "${QEMU_STDERR:-$DEV_DIR/../qemu-stderr.log}" >"$DEV_DIR/check.txt" 2>&1 || bad=1
+     grep '^FAIL' "$DEV_DIR/check.txt" | head -5
+     tail -n 1 "$DEV_DIR/check.txt"
+     return $bad

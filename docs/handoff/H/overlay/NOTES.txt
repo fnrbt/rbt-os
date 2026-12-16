@@ -1,40 +1,36 @@
-Track H overlay. Repo-relative paths. Baseline: shared tree bb5b6789 (wave 1215-014613), on top of
-H's pending set 1 (H/1215-022617-1571547).
+Track H unsubmitted work (wind-down 2026-12-16). Paths inside each subdir are repo-relative.
+Pending chain this builds on: L -> H/1216-103345-2081766 -> H.2/1216-094115-508487 (both pending; R exports them).
 
-overlay/          = set 2 + set 3 work-in-progress. Superset of overlay_set2.
-  Contents:
-    - per-vCPU procs
-    - chunked guest RAM (2 MiB chunks, RAM above 4G, opt/fsc/hv/mem)
-    - virtio-gpu 2D (hv_gpu.fs)
-    - virtio-input (hv_input.fs)
-    - ACPI (hv_acpi.fs, apply_acpi.py already applied)
-    - gpu wiring block (src/gpu_block.fs already spliced into hv_vmm.fs)
-    - netdev vmnet backend (hv_vnetnd.fs)
-    - harness: mkdistro.sh, hv_desktop.sh
-  State: DOES NOT BUILD YET.
-    - The last build failed on typecheck errors; those errors are fixed but the
-      rebuild was killed at wind-down.
-    - Never booted.
-  Requirements:
-    - os/files.txt lists os/comp_proto.fs (J's set B provides it). It is not
-      included here. Regenerate it with J's gen_comp_proto.py if needed.
-    - hv_vnetnd.fs is NOT in files.txt. It needs N2's set 5 netdev.fs
-      (ndDrvUnregister / ndDrvAwaitUnregAck / ndDrvFreeRings) and is not yet
-      wired into vmAddDevices (still the local responder hvNetProc).
-    - hv_desktop.sh uses fw_cfg opt/fsc/hv/disk and opt/fsc/hv/keys, which the
-      OS side does not implement yet.
+h3_strings/   os/hv_virtio.fs, os/hv_vmm.fs  = H.2's files + the 3 string sites moved to rt_str
+              (vmPutStrAtRaw -> strCopyBytes/strByteLen, mpPutStr -> strCopyBytes + space pad,
+              GET_ID "fsc-hvbk" -> strByteAt). Script that made it: ../src/strsites.py (applies to H.2 files).
+              State: NOT BUILT, NOT TESTED (its selftest was still queued at wind-down and was killed).
+              Submit as: w submit H <ov> --next --after H.2,RB7.7 (RB7.7/1216-075109-1932900 = os/rt_str.fs),
+              desc says "REMOVES H: the three objAddr-based string copies";
+              tests: HV_REMOTE=local bash harness/hv/hv_claim.sh test / ... linux.
 
-overlay_set2/     = set 2 only: per-vCPU procs, backend up-rings, teardown + leak check, soak harness.
-  State: BUILDS UNTESTED.
-    - The first build caught a duplicate vmServe, now fixed (removed the copy).
-    - The rebuild was killed before finishing.
-    - Never booted.
-  Contains os/usermode.fs? No (excluded). vmx.fs is generated: src/mkvmx.sh = vmx_head + stubs + vmx_body.
+h4_disk/      Guest virtio-blk backed by a GPT partition "FSCVM-<name>" on V's bdev (fw_cfg opt/fsc/hv/disk).
+              os/hv_blkdev.fs (new, fsc int style), hv_vmm.disk.patch (vmDiskLookup + vmAddDevices changes,
+              diff against H's hv_vmm.fs, NOT against H.2's), subd.files.patch (files.txt: hv_blkdev.fs after
+              hv_virtio.fs), harness hv_claim.sh/hv_run.sh with DISK=1 (16 MiB GPT image with FSCVM-hvtest on
+              NVMe; guest writes a marker via /dev/vda; host finds it at LBA 2048), desc.txt.
+              State: built and PASSED once (DISK=1 linux) on the remote pool on 12-16 before the int32 work, on
+              top of H set content + V5. Never selftested (withdrawn while queued).
+              To do: rebase onto H.2(+H.3): re-apply the hv_vmm patch by hand (the fwcfg packing changed in
+              H.2: hvFwcfgFile returns int64 -> use int (f >>> 16) / int (f &&& 0xFFFFL));
+              GET_ID "fsc-hvbd" -> strByteAt; chain --after H.3,V5 (V5/1215-212214-2661031 -> V4 -> M2,V3).
 
-CAUTION: os/kernel.fs and os/files.txt in both overlays are copies of an OLDER shared tree; for example they lack
-the os/crypto.fs line and cryptoSelfTest. Do not copy them over. Re-apply the deltas instead:
-  kernel.fs:  replace the "Hypervisor init (Intel VMX or AMD SVM)" block (hvLinuxTestReady/hvInit/hvTestHlt)
-              with `hvBoot ()`. This is what pending set H/1215-022617-1571547 does.
-  files.txt:  after os/vmx.fs add os/hv_dev.fs, os/hv_virtio.fs, [os/hv_acpi.fs, os/comp_proto.fs,
-              os/hv_gpu.fs, os/hv_input.fs,] os/hv_vmm.fs  (bracketed = overlay/ only).
-overlay_set2/os also carries hv_acpi/hv_gpu/hv_input.fs. They are not in its files.txt; ignore them there.
+port_int32_ref/  The WITHDRAWN full int32 port (KPtr/PAddr/int64; local helpers hvRdI/hvWrI/hvCall*/...),
+              plus the disk backend ported. Built (2704 functions) and PASSED linux + test on the pool before
+              withdrawal. Main ruled it out (layer-first: no local helpers). Reference only for the v1-layer
+              port: every int32 hazard it fixed is listed in desc.txt; types/signature choices are reusable.
+
+next_features/   Older WIP (12-15): virtio-gpu 2D backend + stub compositor (hv_gpu.fs, J's comp_proto v1),
+              virtio-input kbd/tablet (hv_input.fs), ACPI tables + PM1 power button (hv_acpi.fs), vmnet
+              backend on N2's netdev (hv_vnetnd.fs, not wired), chunked guest RAM above 4G, mkdistro.sh,
+              hv_desktop.sh. Based on the set-2 era files (before RDQ fix/UART shadow); typecheck errors fixed,
+              never built to completion, never booted. Needs a rebase onto H.2 by hand.
+
+smp_trace/    Debug-only patches used to diagnose the 2-vCPU stall: hv_vmm.trace.patch (per-vCPU state dump
+              every 10 s + VMM UART event ring), mkinitrd.hvsym.patch (prints kallsyms for given addresses).
+              Not for submission.

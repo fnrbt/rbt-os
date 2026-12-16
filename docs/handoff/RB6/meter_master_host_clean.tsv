@@ -1,0 +1,55 @@
+file	errors	first_error
+os/base.fs	61	66 FS0039 The value or constructor 'ptrWrite64' is not defined.
+os/pci.fs	118	10 FS0039 The value or constructor 'portOut8' is not defined.
+os/ioapic.fs	4	15 FS0039 The value or constructor 'ptrWrite32' is not defined. Maybe you want one of the following:   pciWrite32
+os/virtio.fs	68	50 FS0039 The value or constructor 'portOut16' is not defined.
+os/scsi.fs	63	44 FS0039 The value or constructor 'portOut8' is not defined.
+os/ipc.fs	204	14 FS0039 The value or constructor 'ptrWrite32' is not defined. Maybe you want one of the following:   pciWrite32
+os/proc.fs	181	27 FS0039 The value or constructor 'cpuReadMsr' is not defined. Maybe you want one of the following:   cpuRelax
+os/gpu_bo.fs	104	161 FS0039 The value or constructor 'ptrRead8' is not defined. Maybe you want one of the following:   PROC_READY   pciRead8
+os/crypto.fs	33	31 FS0039 The value or constructor 'cryptoCpuFeatures' is not defined. Maybe you want one of the following:   CRYPTO_FEAT_RDSEED   CRYPTO_FEAT_AES   CRYPTO_F
+os/acpi_client.fs	30	34 FS0039 The value or constructor 'ptrWrite32' is not defined. Maybe you want one of the following:   pciWrite32
+os/input.fs	19	66 FS0039 The value or constructor 'objAddr' is not defined. Maybe you want one of the following:   obj
+os/gpu_drv.fs	52	50 FS0039 The value or constructor 'objAddr' is not defined. Maybe you want one of the following:   obj
+fakegpu/regs/intel_regs.fs	0	
+os/font.fs	0	
+os/gfx.fs	10	63 FS0039 The value or constructor 'ptrWrite32' is not defined. Maybe you want one of the following:   pciWrite32
+os/gpu_virtio.fs	43	22 FS0039 The value or constructor 'ptrWrite32' is not defined. Maybe you want one of the following:   pciWrite32
+os/intel_vbt.fs	4	37 FS0039 The value or constructor 'ptrRead8' is not defined. Maybe you want one of the following:   PROC_READY   pciRead8
+os/gpu_intel.fs	115	96 FS0039 The value or constructor 'ptrRead32' is not defined. Maybe you want one of the following:   pciRead32
+os/intel_disp.fs	0	
+os/intel_dpaux.fs	0	
+os/intel_tc.fs	0	
+os/intel_edid.fs	0	
+os/intel_pll.fs	0	
+os/intel_dp.fs	0	
+os/intel_modeset.fs	1	229 FS0039 The value or constructor 'ptrWrite64' is not defined.
+os/intel_hpd.fs	1	208 FS0039 The value or constructor 'cpuSfence' is not defined. Maybe you want one of the following:   cpuIfEnabled   rpFence
+os/gt_intel.fs	32	170 FS0039 The value or constructor 'cpuRdtsc' is not defined. Maybe you want one of the following:   cpuidStub
+os/gt_proc.fs	0	
+os/gt_client.fs	0	
+os/gkp_samples.fs	0	
+os/gt_compute.fs	13	71 FS0039 The value or constructor 'ptrWrite32' is not defined. Maybe you want one of the following:   pciWrite32
+os/gt_test.fs	14	35 FS0039 The value or constructor 'ptrRead32' is not defined. Maybe you want one of the following:   pciRead32
+os/gpu_amd.fs	0	
+os/net.fs	103	40 FS0039 The value or constructor 'ptrWrite8' is not defined.
+os/udp.fs	150	14 FS0039 The value or constructor 'ptrWrite8' is not defined.
+os/tcp.fs	26	37 FS0039 The value or constructor 'ptrRead8' is not defined. Maybe you want one of the following:   PROC_READY   pciRead8
+fakenic/regs/igc_regs.fs	0	
+os/igc.fs	36	49 FS0039 The value or constructor 'ptrRead32' is not defined. Maybe you want one of the following:   pciRead32
+os/igc_test.fs	74	55 FS0039 The value or constructor 'ptrRead8' is not defined. Maybe you want one of the following:   PROC_READY   pciRead8
+os/acpi_scan.fs	11	22 FS0039 The value or constructor 'ptrRead32' is not defined. Maybe you want one of the following:   pciRead32
+os/lpss_i2c.fs	6	56 FS0039 The value or constructor 'ptrRead32' is not defined. Maybe you want one of the following:   pciRead32
+os/pch_gpio.fs	21	45 FS0039 The value or constructor 'ptrRead8' is not defined. Maybe you want one of the following:   PROC_READY   pciRead8
+os/i2c_hid.fs	38	43 FS0039 The value or constructor 'ptrRead32' is not defined. Maybe you want one of the following:   pciRead32
+os/ec.fs	43	83 FS0039 The value or constructor 'ptrWrite32' is not defined. Maybe you want one of the following:   pciWrite32
+os/xhci.fs	144	12 FS0039 The value or constructor 'ptrWrite8' is not defined. Maybe you want one of the following:   itPeerWin
+os/blk.fs	14	19 FS0039 The value or constructor 'ptrWrite32' is not defined. Maybe you want one of the following:   pciWrite32
+os/fat32.fs	58	14 FS0039 The value or constructor 'ptrRead32' is not defined. Maybe you want one of the following:   pciRead32
+os/jfs.fs	238	54 FS0039 The value or constructor 'ptrRead32' is not defined. Maybe you want one of the following:   pciRead32
+os/vfs.fs	55	65 FS0039 The value or constructor 'ptrWrite8' is not defined. Maybe you want one of the following:   itPeerWin
+os/vmx.fs	291	251 FS0039 The value or constructor 'ptrRead16' is not defined. Maybe you want one of the following:   pciRead16
+os/ap.fs	165	12 FS0039 The value or constructor 'ptrRead64' is not defined.
+os/user_blobs.fs	0	
+os/usermode.fs	217	141 FS0039 The value or constructor 'ptrWrite64' is not defined.
+os/kernel.fs	47	40 FS0039 The value or constructor 'callClosure0' is not defined.

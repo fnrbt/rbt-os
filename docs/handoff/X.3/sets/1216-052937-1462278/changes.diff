@@ -1,0 +1,86 @@
+--- a/fakewifi/Core/Sta.fs
++++ b/fakewifi/Core/Sta.fs
+@@ -222,6 +222,22 @@
+             ok)
+ 
+         // SESSION_PROTECTION_CMD v2: id_and_color (link), action, conf_id, duration_tu, repetition_count, interval
++        // AP_TX_POWER_CONSTRAINTS_CMD v1 (6 GHz VLP/LPI/SP limits, from the AP's TPE):
++        // { le16 link_id, le16 ap_type (LPI 0, SP 1, VLP 2), s8 eirp[5], s8 psd[16], pad[3] }.
++        // The firmware keeps the limits for the link; the model records them.
++        let tpe = Dictionary<int, int * sbyte[] * sbyte[]>()
++        fw.StopHooks.Add(fun () -> tpe.Clear())
++        fw.On(Grp.PHY_OPS, 0x0c, fun c ->
++            expect c 28
++            let link = int (Le.u16 c.Data 0)
++            let apType = int (Le.u16 c.Data 2)
++            if not (links.ContainsKey link) then fw.Error($"AP_TX_POWER_CONSTRAINTS: unknown link {link}")
++            elif apType > 2 then fw.Error($"AP_TX_POWER_CONSTRAINTS: ap_type {apType}")
++            else
++                tpe.[link] <- (apType, Array.init 5 (fun i -> sbyte c.Data.[4 + i]), Array.init 16 (fun i -> sbyte c.Data.[9 + i]))
++                if trans.Opts.Verbose then fw.Log 0 ($"link {link}: 6 GHz AP type {apType}, EIRP {sbyte c.Data.[4]}/2 dBm")
++            ok)
++
+         let sessions = Dictionary<uint32, IDisposable * IDisposable>()
+         fw.StopHooks.Add(fun () -> (for KeyValue(_, (a, b)) in sessions do a.Dispose(); b.Dispose()); sessions.Clear())
+         fw.On(Grp.MAC_CONF, 0x05, fun c ->
+--- a/fakewifi/harness/claim_h2e.sh
++++ b/fakewifi/harness/claim_h2e.sh
+@@ -0,0 +1,18 @@
++#!/usr/bin/env bash
++# Wave claim: WPA3-SAE hash-to-element only (sae_pwe=1) with PMF required on the
++# 6 GHz BSS (HE mandatory: needs a valid HE capability element and the AP TX
++# power constraints command), DHCP, ping, 4 MB down / 2 MB up TCP; passes only
++# when wpa_supplicant derives the keys with H2E=1 at >= 5925 MHz. Strict dmesg +
++# model-log verdict. Run from the repo root.
++set -u
++ROOT="$(pwd)"
++H="$ROOT/fakewifi/harness"
++NAME="claim-h2e-$$"
++W="${TMPDIR:-$ROOT/fakewifi/runs}/$NAME"
++mkdir -p "$W"
++FSC_ROOT="$ROOT" NAME="$NAME" WORKDIR="$W" TESTS="probe up h2e" TIMEOUT="${TIMEOUT:-900}" bash "$H/run_iwl.sh"
++rc=$?
++cat "$W/verdict.txt" 2>/dev/null | tail -24
++grep -q "^VERDICT: PASS" "$W/verdict.txt" 2>/dev/null || rc=1
++[ $rc -eq 0 ] && find "$W" -type f ! -name 'verdict*' ! -name result.txt -delete
++exit $rc
+--- a/fakewifi/harness/iwl_guest.sh
++++ b/fakewifi/harness/iwl_guest.sh
+@@ -46,8 +46,10 @@
+ assoc() {   # name ssid keymgmt psk [extra network lines]
+     name=$1; ssid=$2; km=$3; psk=$4; extra=$5
+     killall wpa_supplicant 2>/dev/null; sleep 1
++    rm -f /tmp/wpa.log      # -f appends: keep each association's log separate
+     {
+         echo "ctrl_interface=/var/run/wpa_supplicant"
++        [ -n "${SAE_PWE:-}" ] && echo "sae_pwe=$SAE_PWE"
+         echo "network={"
+         echo "  ssid=\"$ssid\""
+         echo "  key_mgmt=$km"
+@@ -109,6 +111,16 @@
+ case " $TESTS " in *" open "*) [ -n "$IF" ] && connect open fsc-open NONE "" ;; esac
+ case " $TESTS " in *" wpa2 "*) [ -n "$IF" ] && connect wpa2 fsc-wpa2 WPA-PSK fsc-passphrase ;; esac
+ case " $TESTS " in *" wpa3 "*) [ -n "$IF" ] && connect wpa3 fsc-wpa3 SAE fsc-sae-password "  ieee80211w=2" ;; esac
++# WPA3-SAE hash-to-element only (sae_pwe=1) on the 6 GHz BSS, PMF required
++case " $TESTS " in *" h2e "*) [ -n "$IF" ] && {
++    if SAE_PWE=1 connect h2e fsc-6g SAE fsc-sae-password "  ieee80211w=2"; then
++        f=$(wpa_cli -i "$IF" status 2>/dev/null | sed -n 's/^freq=//p')
++        if grep -q "Derive keys - H2E=1" /tmp/wpa.log && [ "${f:-0}" -ge 5925 ]; then
++            t "h2e-pwe PASS (hash-to-element, 6 GHz)"
++        else t "h2e-pwe FAIL no H2E / 6 GHz evidence"; fi
++        grep -E "H2E|SAE: .*group" /tmp/wpa.log | head -4 | sed 's/^/[h2e-log] /'
++    fi
++}; ;; esac
+ killall wpa_supplicant 2>/dev/null
+ 
+ # ---- (e) roam: two fsc-roam APs (2.4 GHz strong, 5 GHz weak); the strong one goes
+--- a/fakewifi/harness/iwl_verdict.py
++++ b/fakewifi/harness/iwl_verdict.py
+@@ -54,6 +54,7 @@
+     # connect tests (open/wpa2/wpa3) report sub-steps as <test>-<step>
+     steps = {"open": ["assoc", "dhcp", "ping", "tcp-rx", "tcp-tx"]}
+     for k in ("wpa2", "wpa3"): steps[k] = steps["open"]
++    steps["h2e"] = steps["open"] + ["pwe"]
+     for t in a.tests.split():
+         names = [t] if t not in steps or t in marks else [f"{t}-{s}" for s in steps[t]]
+         for n in names:

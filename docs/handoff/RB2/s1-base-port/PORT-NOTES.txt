@@ -1,0 +1,30 @@
+base.fs port for rbt (S1 seed for RB8). Files: s1/os/{addr.fs (RC.4 verbatim), base.fs, s1_main.fs}
+Base: trackZ/pt/os/base.fs (master + Z + Z.3 console). Defines: -d ADDR64 -d RBT (RBT = compiled by rbt).
+Every construct changed, and why:
+
+1. Static int[] used as raw memory via `objAddr arr + 16` (logLineBuf, logLineLen, logRingLock,
+   putcHookLock, putcLineLock, inputLock; Z.3's kptrOfObj(..)+16 too).
+   Why: fsc's array layout (16-byte header, 8-byte elements) is baked in. Under rbt an int[] has 4-byte
+   elements and a different header, so the +16 / *8 offsets are wrong and xchg64 on a 4-byte slot
+   is wrong too.
+   Change: a raw "base block" (baseRaw, baseRawInit, baseRawAt off) that kernel.fs hands over after
+   pageAlloc (baseRawPages = 18). Before that, baseRaw = kptrNull and the lock and line-buffer users
+   skip (BSP only: putcSmp = logRingSmp = 0, no hook producers). Needs a kernel.fs call:
+   baseRawInit (pageAllocContiguousK baseRawPages).
+   General rule for RB8: never take the address of a heap array. Raw memory comes from pageAlloc,
+   or from a byte[] used only by index.
+2. logRingStatic int[] + objAddr: now a byte[] 8192 written by index while logRingBase = kptrNull;
+   once page.fs moves the ring, logRingBase is a KPtr. logRingPosSlot is a KPtr.
+3. Addresses int -> KPtr: memzero (addr: KPtr), spinLock/spinUnlock (KPtr; pageAllocLock/schedLock are
+   mutable KPtr). Callers in page.fs/proc.fs etc. must pass KPtr (P3).
+4. LAPIC ID reads `ptrRead32 ((0xFEE <<< 20) + 0x20)` -> mmioRd32 lapicMmio 0x20 (Z.3's lapicMmio).
+5. gcRealCollector: int -> int64 (a raw code address; meaningless under rbt, where rt_gc is linked).
+6. putS: fsc reads the string object header (byte length at hdr>>>16, UTF-8 at +16). That is
+   meaningless under rbt (UTF-16 objects). `#if RBT`: str.Length / str.[i] (non-ASCII -> '?').
+   `#else`: the fsc header path via kptrOfObj.
+7. putx/putx32/16/8: the per-call `let hex = [| ... |]` table ALLOCATES on every call. PID 0's heap
+   never collects, so console output would leak the kernel heap. Now hexDigit n (arithmetic).
+   putx prints a 64-bit word, so it takes int64 (int32 `v >>> 60` is a shift mod 32: garbage).
+   Callers that print addresses pass int64 / KPtr-stripped values.
+8. Kept as is (meaning changes under rbt; P3 decides): the ctx* offset literals (fsc RtContext;
+   rbt's ctx + host block are RB3's NativeHostLayout), and the putcHook closure (fine: a kernel-heap closure).

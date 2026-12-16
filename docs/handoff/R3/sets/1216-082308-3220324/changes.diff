@@ -1,0 +1,192 @@
+--- a/fakegpu/Native/run_linux_probe.sh
++++ b/fakegpu/Native/run_linux_probe.sh
+@@ -35,6 +35,7 @@
+ MODEL="${MODEL:-$N/bin/Release/net10.0/linux-x64/publish/libfakegpu_model.so}"
+ QEMU="${QEMU:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
+ TIMEOUT="${TIMEOUT:-900}"
++source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/timescale.sh" && ts_scale TIMEOUT   # load factor (b run B_TIME_SCALE)
+ VERDICT="${VERDICT:-strict}"
+ HOLD_WAIT="${HOLD_WAIT:-600}"
+ if [[ -z "${ACCEL:-}" ]]; then
+--- a/fakegpu/Vfu/smoke.sh
++++ b/fakegpu/Vfu/smoke.sh
+@@ -15,6 +15,7 @@
+ KVER="${KVER:-$(uname -r)}"
+ SHARED="${SHARED:-1}"
+ TIMEOUT="${TIMEOUT:-60}"
++source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/timescale.sh" && ts_scale TIMEOUT   # load factor (b run B_TIME_SCALE)
+ NAME="A-smoke"; [[ "$SHARED" = "1" ]] || NAME="A-smoke-noshare"
+ RUN="$ROOT/fakegpu/runs/$NAME"
+ SOCK="$RUN/vfu.sock"
+--- a/fakegpu/harness/accept_modeset.sh
++++ b/fakegpu/harness/accept_modeset.sh
+@@ -19,6 +19,7 @@
+ export STOLEN_MB="${STOLEN_MB:-128}"
+ export EXTRA_MODEL_ARGS="${EXTRA_MODEL_ARGS:-}"
+ export TIMEOUT="${TIMEOUT:-60}"
++source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/timescale.sh" && ts_scale TIMEOUT   # load factor (b run B_TIME_SCALE)
+ export DONE_RE="${DONE_RE-\[fsc\] Ready\.|KERNEL PANIC|\*\*\* system halted}"
+ [[ -n "${CTL_SCRIPT:-}" ]] && export DONE_RE="${DONE_RE_CTL:-\[HPD\] script done|KERNEL PANIC|\*\*\* system halted}"
+ export DUMP_STATE="$WORKDIR/fsc_state.json" DMA_SNAPSHOT_DIR="$WORKDIR/dma"
+--- a/fakegpu/harness/accept_os.sh
++++ b/fakegpu/harness/accept_os.sh
+@@ -82,6 +82,7 @@
+ print(" ".join(a))' "$SEED_STATE")
+ export EXTRA_MODEL_ARGS="${EXTRA_MODEL_ARGS:+$EXTRA_MODEL_ARGS }$SINK_ARGS"
+ export TIMEOUT="${TIMEOUT:-40}"
++source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/timescale.sh" && ts_scale TIMEOUT   # load factor (b run B_TIME_SCALE)
+ # Stop the OS boot once the OS has finished init (or panicked) instead of
+ # waiting out TIMEOUT; DONE_RE="" waits it out.
+ export DONE_RE="${DONE_RE-\[fsc\] Ready\.|KERNEL PANIC|\*\*\* system halted}"
+--- a/fakegpu/harness/run_linux_probe.sh
++++ b/fakegpu/harness/run_linux_probe.sh
+@@ -53,6 +53,7 @@
+ mkdir -p "$WORKDIR"
+ WORKDIR="$(cd "$WORKDIR" && pwd)"
+ export TIMEOUT="${TIMEOUT:-400}"
++source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/timescale.sh" && ts_scale TIMEOUT   # load factor (b run B_TIME_SCALE)
+ export HOLD_DISPLAY="${HOLD_DISPLAY:-1}"
+ export DUMP_DMESG_END="${DUMP_DMESG_END:-1}"
+ VERDICT="${VERDICT:-strict}"
+--- a/fakegpu/qemu/smoke.sh
++++ b/fakegpu/qemu/smoke.sh
+@@ -74,6 +74,7 @@
+     DEVARGS=(-device "fsc-intel-gpu,model=$MODEL,args=${ARGS:-$GPU_ARGS}")
+ fi
+ TIMEOUT="${TIMEOUT:-180}"
++source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/timescale.sh" && ts_scale TIMEOUT   # load factor (b run B_TIME_SCALE)
+ NOMOD="${NOMOD:-0}"   # 1: don't load the test module (e.g. for a real model); no PASS check
+ QEMU="$QP/bin/qemu-system-x86_64"
+ if [[ -z "${ACCEL:-}" ]]; then
+--- a/fakehid/harness/run_linux.sh
++++ b/fakehid/harness/run_linux.sh
+@@ -33,6 +33,7 @@
+ IRQ_MODE="${IRQ_MODE:-apic}"
+ ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
+ TIMEOUT="${TIMEOUT:-600}"
++source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/timescale.sh" && ts_scale TIMEOUT   # load factor (b run B_TIME_SCALE)
+ QEMU_BIN="${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
+ source "$ROOT/scripts/hostfiles.sh"   # pinned OVMF / firmware / modules (b run)
+ WORKDIR="${WORKDIR:-$ROOT/fakehid/runs/linux-$(date +%m%d-%H%M%S)-$$}"
+--- a/fakenic/harness/run_igc.sh
++++ b/fakenic/harness/run_igc.sh
+@@ -38,6 +38,7 @@
+ SOAK_S="${SOAK_S:-120}"
+ BULK_MB="${BULK_MB:-8}"
+ TIMEOUT="${TIMEOUT:-1500}"
++source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/timescale.sh" && ts_scale TIMEOUT   # load factor (b run B_TIME_SCALE)
+ MODEL_SO="${MODEL_SO:-$ROOT/fakenic/Native/out/libfakenic_igc.so}"
+ QEMU="$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64"
+ W="${WORKDIR:-$ROOT/fakenic/runs/$NAME}"
+--- a/fakenic/rtl8125/harness/run_r8125.sh
++++ b/fakenic/rtl8125/harness/run_r8125.sh
+@@ -35,6 +35,7 @@
+ SOAK_S="${SOAK_S:-120}"
+ BULK_MB="${BULK_MB:-8}"
+ TIMEOUT="${TIMEOUT:-1800}"
++source "$(dirname "${BASH_SOURCE[0]}")/../../../scripts/timescale.sh" && ts_scale TIMEOUT   # load factor (b run B_TIME_SCALE)
+ MODEL_SO="${MODEL_SO:-$ROOT/fakenic/NativeRtl8125/out/libfakenic_rtl8125.so}"
+ QEMU="${QEMU:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
+ W="${WORKDIR:-$ROOT/fakenic/runs/$NAME}"
+--- a/fakeusb/harness/run_uvc.sh
++++ b/fakeusb/harness/run_uvc.sh
+@@ -36,6 +36,7 @@
+ ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
+ ACCEL="${ACCEL:-tcg}"
+ TIMEOUT="${TIMEOUT:-2400}"
++source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/timescale.sh" && ts_scale TIMEOUT   # load factor (b run B_TIME_SCALE)
+ MODEL_SO="${MODEL_SO:-$ROOT/fakeusb/Native/out/libfakeusb_model.so}"
+ QEMU="${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
+ if [[ -z "${PORT:-}" ]]; then [[ $PROFILE = b751 ]] && PORT=8 || PORT=2; fi
+--- a/fakewifi/Mt7922/harness/run_mt7922.sh
++++ b/fakewifi/Mt7922/harness/run_mt7922.sh
+@@ -31,6 +31,7 @@
+ ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
+ TESTS="${TESTS:-probe up reload}"
+ TIMEOUT="${TIMEOUT:-900}"
++source "$(dirname "${BASH_SOURCE[0]}")/../../../scripts/timescale.sh" && ts_scale TIMEOUT   # load factor (b run B_TIME_SCALE)
+ MODEL_SO="${MODEL_SO:-$ROOT/fakewifi/NativeMt7922/out/libfakewifi_mt7922.so}"
+ QEMU="${QEMU_BIN:-$REPO/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
+ W="${WORKDIR:-$ROOT/fakewifi/Mt7922/runs/$NAME}"
+--- a/fakewifi/harness/run_iwl.sh
++++ b/fakewifi/harness/run_iwl.sh
+@@ -35,6 +35,7 @@
+ ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
+ TESTS="${TESTS:-probe up scan}"
+ TIMEOUT="${TIMEOUT:-900}"
++source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/timescale.sh" && ts_scale TIMEOUT   # load factor (b run B_TIME_SCALE)
+ MODEL_SO="${MODEL_SO:-$H/../Native/out/libfakewifi_iwl.so}"
+ QEMU="${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
+ W="${WORKDIR:-$H/../runs/$NAME}"
+--- a/harness/multi/multi.sh
++++ b/harness/multi/multi.sh
+@@ -119,6 +119,7 @@
+ TIMEOUT="${TIMEOUT:-300}"
+ OS_TIMEOUT="${OS_TIMEOUT:-90}"
+ GUEST_TIMEOUT="${GUEST_TIMEOUT:-150}"
++source "$ROOT/scripts/timescale.sh" && ts_scale TIMEOUT OS_TIMEOUT GUEST_TIMEOUT   # load factor (b run B_TIME_SCALE)
+ OS_EARLY_STOP="${OS_EARLY_STOP:-1}"
+ OS_READY_RE="${OS_READY_RE:-\[fsc\] Ready\.}"
+ STOP_NOW_RE="${STOP_NOW_RE:-KERNEL PANIC|\*\*\* system halted}"
+--- a/scripts/probe_linux_gpu_vfio_user.sh
++++ b/scripts/probe_linux_gpu_vfio_user.sh
+@@ -19,6 +19,7 @@
+ IRQ_MSI_COUNT="${IRQ_MSI_COUNT:-0}"
+ TRACE_LIMIT="${TRACE_LIMIT:-1024}"
+ TIMEOUT="${TIMEOUT:-35}"
++source "$(dirname "${BASH_SOURCE[0]}")/../scripts/timescale.sh" && ts_scale TIMEOUT   # load factor (b run B_TIME_SCALE)
+ MEMORY="${MEMORY:-768}"
+ SHARED_MEMORY="${SHARED_MEMORY:-0}"
+ WRITE_FB0="${WRITE_FB0:-0}"
+--- a/scripts/run_fake_gpu_vfio_user.sh
++++ b/scripts/run_fake_gpu_vfio_user.sh
+@@ -71,6 +71,7 @@
+ SEED_STATE="${SEED_STATE:-}"
+ DUMP_STATE="${DUMP_STATE:-}"
+ TIMEOUT="${TIMEOUT:-40}"
++source "$(dirname "${BASH_SOURCE[0]}")/../scripts/timescale.sh" && ts_scale TIMEOUT   # load factor (b run B_TIME_SCALE)
+ MEMORY_GIVEN="${MEMORY:-}"
+ # MACHINE=pc (default, i440fx) | q35 (64G 64-bit PCI hole, ECAM); both OVMF.
+ MACHINE="${MACHINE:-pc}"
+--- a/scripts/run_linux_amdgpu_probe.sh
++++ b/scripts/run_linux_amdgpu_probe.sh
+@@ -34,6 +34,7 @@
+ export IRQ_MSI_COUNT="${IRQ_MSI_COUNT:-1}"
+ export TRACE_LIMIT="${TRACE_LIMIT:-0}"
+ export TIMEOUT="${TIMEOUT:-75}"
++source "$(dirname "${BASH_SOURCE[0]}")/../scripts/timescale.sh" && ts_scale TIMEOUT   # load factor (b run B_TIME_SCALE)
+ # Userspace ioctl probe — set 0 to skip
+ export AMDGPU_PROBE="${AMDGPU_PROBE:-1}"
+ # Worktree-isolated /tmp paths so parallel agents in sibling worktrees don't
+--- a/scripts/test_compositor.sh
++++ b/scripts/test_compositor.sh
+@@ -15,6 +15,7 @@
+ export DONE_RE='compositor client done|KERNEL PANIC|\*\*\* system halted'
+ export DONE_GRACE="${DONE_GRACE:-3}"
+ export TIMEOUT="${TIMEOUT:-120}"
++source "$(dirname "${BASH_SOURCE[0]}")/../scripts/timescale.sh" && ts_scale TIMEOUT   # load factor (b run B_TIME_SCALE)
+ "$ROOT/fakegpu/harness/accept_os.sh"
+ rc=$?
+ LOG="$WORKDIR/fsc-fakegpu-vfio-qemu.log"
+--- a/scripts/timescale.sh
++++ b/scripts/timescale.sh
+@@ -0,0 +1,19 @@
++# scripts/timescale.sh -- source it, then `ts_scale VAR...`: multiplies each numeric
++# VAR (host-side timeouts, seconds) by B_TIME_SCALE, the load factor `b run` exports
++# (1-min load / CPUs, 1.0..4.0), so a loaded host stretches the deadline instead of
++# failing a slow-but-correct run.  Each value is scaled once across nested harnesses
++# (B_TS_DONE_<VAR> remembers the scaled value).  Guest-side timeouts are not touched.
++ts_scale() {
++    local s="${B_TIME_SCALE:-1}" v n m
++    [[ "$s" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 0
++    for v in "$@"; do
++        n="${!v:-}"
++        [[ "$n" =~ ^[0-9]+$ ]] || continue
++        m="B_TS_DONE_$v"
++        [[ "${!m:-}" == "$n" ]] && continue
++        n=$(awk -v t="$n" -v s="$s" 'BEGIN { printf "%d", t * s + 0.5 }')
++        printf -v "$v" '%s' "$n"
++        export "$m=$n"
++    done
++    return 0
++}

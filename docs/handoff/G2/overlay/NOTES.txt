@@ -1,29 +1,3 @@
-G2 unsubmitted overlay (full files, repo-relative paths), based on baseline bb5b678924e39d87.
-State: syntax-checked (bash -n), NOT yet tested end to end. The one selftest
-(selftest-G2-1215-033125) was killed by the wind-down before it got a VM slot.
-
-Files:
-- harness/multi/multi.sh: the initrd also gets the modules as a kmod tree:
-  /lib/modules/$KVER/kernel/multi/*.ko* (hardlinks of /mods), modules.builtin*,
-  modules.order, depmod -b indexes, and etc/modprobe.d/multi.conf with the insmod
-  args. This lets libkmod reload drivers by name (IGT igt_i915_driver_load:
-  i915_suspend@basic-s2idle-without-i915 and basic-s3-without-i915 failed on reload with ENOENT).
-- fakegpu/multi/igt/host.sh: new key sleep=s2idle|deep. It adds
-  dev_kernel_append "mem_sleep_default=<v>" and dev_qemu_args "-rtc clock=vm".
-  Tell R about the key.
-- fakegpu/multi/igt/lists/pm_s2idle_adlp.txt: ADL-P s2idle list (new).
-- fakegpu/harness/check_all.sh: new gate item igt-pm-adlp ->
-  "igt:pm_s2idle_adlp,platform=adl-p,seed=laptop_edp_1920x1080,sleep=s2idle,timeout=240"
-
-Verified separately, with raw env instead of the key (KERNEL_APPEND=mem_sleep_default=s2idle,
-EXTRA_QEMU_ARGS="-rtc clock=vm") on bb5b678: the first 6 list entries pass under the strict
-verdict (run multi-1215-032901-2186807). The two without-i915 entries are untested with
-the multi.sh fix.
-
-Not yet in the overlay (next step): fakegpu/multi/igt/guest.sh line 9 exports
-IGT_NO_FORCEWAKE=1. That makes i915_suspend@forcewake fail (igt_open_forcewake_handle
-returns -1, stale errno 2). Intel CI does not set it. Remove it, re-check the
-kms/gem/rc6 lists (intel_mmio users will then hold forcewake as on CI), then add
-i915_suspend@forcewake to the list.
-
-Submit as: w submit G2 <overlay> --test '<the igt-pm-adlp item command>'
+G2 overlay (wind-down 2026-12-16): EMPTY on purpose. All G2 work is in pending wave sets
+(G2/1215-212636-2718308, G2.2/1216-042508-301202, G2.3/1216-043321-459722); R exports them
+into docs/handoff/G2/sets/. No local edits are outside those sets.

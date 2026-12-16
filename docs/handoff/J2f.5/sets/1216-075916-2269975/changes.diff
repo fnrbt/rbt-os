@@ -1,0 +1,271 @@
+--- a/os/intel_pll.fs
++++ b/os/intel_pll.fs
+@@ -123,7 +123,7 @@
+     let mid = (dcoMin + dcoMax) / 2
+     let mutable bestDiv = 0
+     let mutable bestDco = 0
+-    let mutable bestCent = 1 <<< 40
++    let mutable bestCent = 0x7FFFFFFF   // > any |dco - mid| (was 1 <<< 40: 256 under int32)
+     let mutable i = 0
+     while i < mdWrpllDividers.Length do
+         let dco = afe * mdWrpllDividers.[i]
+--- a/os/intel_snps.fs
++++ b/os/intel_snps.fs
+@@ -251,10 +251,10 @@
+         putS "[INTEL-VBT] SPI VBT incomplete\n"
+         0
+     else
+-    let buf = pageAllocContiguous ((size + 4095) / 4096)
++    let buf = pageAllocContiguousK ((size + 4095) / 4096)
+     let mutable j = 0
+     while j < size do
+-        ptrWrite32 (buf + j) (snpsSpiRead32 (off + j))
++        kWr32 buf j (snpsSpiRead32 (off + j))
+         j <- j + 4
+     vbtAddr <- buf
+     putS "[INTEL-VBT] VBT in SPI flash at "
+@@ -267,6 +267,6 @@
+         0
+     else
+     putS " ok\n"
+-    vbtBdb <- buf + vbtU32 (buf + 0x1C)
++    vbtBdb <- kAdd buf (vbtU32 buf 0x1C)
+     vbtParse ()
+     1
+--- a/os/intel_vbt.fs
++++ b/os/intel_vbt.fs
+@@ -18,9 +18,11 @@
+ // 43 (LFP backlight).  All values stay 0 / -1 when absent.
+ // ============================================================================
+ 
+-let mutable vbtOpRegion = 0
+-let mutable vbtAddr = 0
+-let mutable vbtBdb = 0
++// Firmware tables in RAM, identity mapped: kernel pointers (os/addr.fs).
++// BDB blocks are addressed by their byte offset inside the BDB (0 = absent).
++let mutable vbtOpRegion : KPtr = kptrNull
++let mutable vbtAddr : KPtr = kptrNull
++let mutable vbtBdb : KPtr = kptrNull
+ let mutable vbtPanelType = -1
+ let mutable vbtHavePps = 0
+ let mutable vbtT1T3 = 0          // 100 us units
+@@ -34,32 +36,45 @@
+ let mutable vbtBlcController = 0
+ let mutable vbtChildren = 0
+ 
+-let vbtU8 (a: int) = ptrRead8 a
+-let vbtU16 (a: int) = ptrRead16 a
+-let vbtU32 (a: int) = ptrRead32 a
+-
+-let vbtOpRegionSigOk (a: int) =
+-    if vbtU32 a = 0x65746e49 && vbtU32 (a + 4) = 0x6172476c && vbtU32 (a + 8) = 0x63696870 && vbtU32 (a + 12) = 0x6d654d73 then 1
++let vbtU8 (a: KPtr) (off: int) = kRd8 a off
++let vbtU16 (a: KPtr) (off: int) = kRd16 a off
++let vbtU32 (a: KPtr) (off: int) = kRd32 a off
++// 64-bit hex, same format as putx.
++let vbtPutxK (k: KPtr) =
++    let v = int64 k
++    putc 48
++    putc 120
++    let mutable i = 60
++    while i >= 0 do
++        let n = int ((v >>> i) &&& 0xFL)
++        putc (if n < 10 then 48 + n else 87 + n)   // no per-call digit table: PID 0 never collects
++        i <- i - 4
++// BDB-relative reads.
++let vbtB8 (off: int) = kRd8 vbtBdb off
++let vbtB16 (off: int) = kRd16 vbtBdb off
++
++let vbtOpRegionSigOk (a: KPtr) =
++    if vbtU32 a 0 = 0x65746e49 && vbtU32 a 4 = 0x6172476c && vbtU32 a 8 = 0x63696870 && vbtU32 a 12 = 0x6d654d73 then 1
+     else 0
+ 
+ // "$VBT" at a, and its BDB ("BIOS") inside.
+-let vbtCheck (a: int) =
+-    if a = 0 then 0
+-    elif vbtU32 a <> 0x54425624 then 0
+-    elif vbtU32 (a + (vbtU32 (a + 0x1C))) <> 0x534f4942 then 0
++let vbtCheck (a: KPtr) =
++    if int64 a = 0L then 0
++    elif vbtU32 a 0 <> 0x54425624 then 0
++    elif vbtU32 a (vbtU32 a 0x1C) <> 0x534f4942 then 0
+     else 1
+ 
+-// Data address of BDB block `id` (0 if absent); size in vbtBlockSize.
++// BDB offset of block `id`'s data (0 if absent); size in vbtBlockSize.
+ let mutable vbtBlockSize = 0
+ 
+ let vbtFindBlock (id: int) =
+-    let hdr = vbtU16 (vbtBdb + 0x12)
+-    let e = vbtBdb + vbtU16 (vbtBdb + 0x14)
+-    let mutable p = vbtBdb + hdr
++    let hdr = vbtB16 0x12
++    let e = vbtB16 0x14
++    let mutable p = hdr
+     let mutable found = 0
+     while found = 0 && p + 3 <= e do
+-        let sz = vbtU16 (p + 1)
+-        if vbtU8 p = id then
++        let sz = vbtB16 (p + 1)
++        if vbtB8 p = id then
+             found <- p + 3
+             vbtBlockSize <- sz
+         p <- p + 3 + sz
+@@ -76,27 +91,27 @@
+     putS "[INTEL-VBT] child "
+     putd i
+     putS ": handle=0x"
+-    putx16 (vbtU16 c)
++    putx16 (vbtB16 c)
+     putS " type=0x"
+-    putx16 (vbtU16 (c + 2))
++    putx16 (vbtB16 (c + 2))
+     putS " dvo_port="
+-    putd (vbtU8 (c + 16))
++    putd (vbtB8 (c + 16))
+     putS " ddc_pin="
+-    putd (vbtU8 (c + 19))
++    putd (vbtB8 (c + 19))
+     putS " aux=0x"
+-    putx16 (vbtU8 (c + 25))
++    putx16 (vbtB8 (c + 25))
+     nl ()
+ 
+ // Block 2: child devices (non-empty slots).
+ let vbtParseChildren () =
+     let d = vbtFindBlock 2
+     if d <> 0 && vbtBlockSize > 5 then
+-        let csize = vbtU8 (d + 4)
++        let csize = vbtB8 (d + 4)
+         let n = if csize > 0 then (vbtBlockSize - 5) / csize else 0
+         let mutable i = 0
+         while i < n do
+             let c = d + 5 + i * csize
+-            if vbtU16 (c + 2) <> 0 then
++            if vbtB16 (c + 2) <> 0 then
+                 vbtLogChild vbtChildren c
+                 vbtChildren <- vbtChildren + 1
+             i <- i + 1
+@@ -106,11 +121,11 @@
+     let d = vbtFindBlock 27
+     if d <> 0 && vbtPanelType >= 0 && vbtBlockSize >= (vbtPanelType + 1) * 10 then
+         let s = d + vbtPanelType * 10
+-        vbtT1T3 <- vbtU16 s
+-        vbtT8 <- vbtU16 (s + 2)
+-        vbtT9 <- vbtU16 (s + 4)
+-        vbtT10 <- vbtU16 (s + 6)
+-        vbtT11T12 <- vbtU16 (s + 8)
++        vbtT1T3 <- vbtB16 s
++        vbtT8 <- vbtB16 (s + 2)
++        vbtT9 <- vbtB16 (s + 4)
++        vbtT10 <- vbtB16 (s + 6)
++        vbtT11T12 <- vbtB16 (s + 8)
+         vbtHavePps <- 1
+         putS "[INTEL-VBT] eDP power sequence:"
+         vbtPut100us " T1+T3=" vbtT1T3
+@@ -125,14 +140,14 @@
+ let vbtParseBacklight () =
+     let d = vbtFindBlock 43
+     if d <> 0 && vbtPanelType >= 0 then
+-        let es = vbtU8 d
++        let es = vbtB8 d
+         let ent = d + 1 + vbtPanelType * es
+         let ctl = d + 1 + 16 * es + 16 + vbtPanelType
+         if es >= 3 && vbtBlockSize >= 1 + 16 * es then
+-            vbtBlcType <- (vbtU8 ent) &&& 3
+-            vbtBlcActiveLow <- ((vbtU8 ent) >>> 2) &&& 1
+-            vbtBlcHz <- vbtU16 (ent + 1)
+-        if ctl < d + vbtBlockSize then vbtBlcController <- ((vbtU8 ctl) >>> 4) &&& 0xF
++            vbtBlcType <- (vbtB8 ent) &&& 3
++            vbtBlcActiveLow <- ((vbtB8 ent) >>> 2) &&& 1
++            vbtBlcHz <- vbtB16 (ent + 1)
++        if ctl < d + vbtBlockSize then vbtBlcController <- ((vbtB8 ctl) >>> 4) &&& 0xF
+         putS "[INTEL-VBT] backlight: type="
+         putd vbtBlcType
+         putS " PWM "
+@@ -143,9 +158,9 @@
+ 
+ let vbtParse () =
+     let pt = vbtFindBlock 40
+-    vbtPanelType <- if pt <> 0 then vbtU8 pt else -1
++    vbtPanelType <- if pt <> 0 then vbtB8 pt else -1
+     putS "[INTEL-VBT] BDB version "
+-    putd (vbtU16 (vbtBdb + 0x10))
++    putd (vbtB16 0x10)
+     putS ", panel_type="
+     putd vbtPanelType
+     nl ()
+@@ -154,42 +169,44 @@
+     vbtParseBacklight ()
+ 
+ // VBT location inside an OpRegion: RVDA/RVDS (mailbox 3) or mailbox 4.
+-let vbtLocate (opr: int) =
+-    let major = vbtU8 (opr + 0x17)
+-    let minor = vbtU8 (opr + 0x16)
+-    let rvda = ptrRead64 (opr + 0x3BA)
+-    let rvds = vbtU32 (opr + 0x3C2)
+-    if rvda <> 0 && rvds <> 0 then
+-        let a = if major > 2 || (major = 2 && minor >= 1) then opr + rvda else rvda
+-        let _ = pageMapIdentityRange a rvds
++// RVDA is a u64 (relative to the OpRegion from v2.1 on); RVDS a u32 size.
++let vbtLocate (opr: KPtr) =
++    let major = vbtU8 opr 0x17
++    let minor = vbtU8 opr 0x16
++    let rvda = kRd64 opr 0x3BA
++    let rvds = vbtU32 opr 0x3C2
++    if rvda <> 0L && rvds <> 0 then
++        let a = if major > 2 || (major = 2 && minor >= 1) then kAddL opr rvda else kptrOf rvda
++        let _ = pageMapIdentityRange (int (int64 a)) rvds   // page.fs: int address
+         a
+-    else opr + 0x400
+-
+-let vbtLogOpRegion (asls: int) =
++    else kAdd opr 0x400
++
++let vbtLogOpRegion (asls: KPtr) =
+     putS "[INTEL-VBT] OpRegion ASLS="
+-    putx asls
++    vbtPutxK asls
+     putS " v"
+-    putd (vbtU8 (asls + 0x17))
++    putd (vbtU8 asls 0x17)
+     putc 46
+-    putd (vbtU8 (asls + 0x16))
++    putd (vbtU8 asls 0x16)
+     putS " mboxes=0x"
+-    putx16 (vbtU32 (asls + 0x58))
++    putx16 (vbtU32 asls 0x58)
+     putS " VBT at "
+-    putx vbtAddr
+-    if vbtAddr = asls + 0x400 then putS " (mailbox 4)" else putS " (RVDA)"
++    vbtPutxK vbtAddr
++    if kDiff vbtAddr asls = 0x400L then putS " (mailbox 4)" else putS " (RVDA)"
+     if vbtCheck vbtAddr = 1 then putS " ok\n" else putS " INVALID\n"
+ 
+ // ASLS (config 0xFC) -> OpRegion -> VBT.  1 when a VBT was parsed.
+ let vbtInit (bus: int) (dev: int) (func: int) =
+-    let asls = pciRead32 bus dev func 0xFC
+-    if asls = 0 then
++    // ASLS is a 32-bit physical address (may be >= 2 GiB: zero-extend).
++    let asls = kptrOf (int64 (pciRead32 bus dev func 0xFC) &&& 0xFFFFFFFFL)
++    if int64 asls = 0L then
+         putS "[INTEL-VBT] no OpRegion (ASLS=0)\n"
+         0
+     else
+-    let _ = pageMapIdentityRange asls 0x2000
++    let _ = pageMapIdentityRange (int (int64 asls)) 0x2000   // page.fs: int address
+     if vbtOpRegionSigOk asls = 0 then
+         putS "[INTEL-VBT] ASLS "
+-        putx asls
++        vbtPutxK asls
+         putS ": no IntelGraphicsMem signature\n"
+         0
+     else
+@@ -198,6 +215,6 @@
+     vbtLogOpRegion asls
+     if vbtCheck vbtAddr = 0 then 0
+     else
+-    vbtBdb <- vbtAddr + vbtU32 (vbtAddr + 0x1C)
++    vbtBdb <- kAdd vbtAddr (vbtU32 vbtAddr 0x1C)
+     vbtParse ()
+     1

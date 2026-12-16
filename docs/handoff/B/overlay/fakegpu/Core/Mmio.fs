@@ -20,6 +20,7 @@ let private regWriteBuiltin (g: Gpu) (reg: int) (v: uint32) =
     if opts.I915AckForcewake && I915_W1C_IIRS.Contains reg then Irq.iirWrite g reg v
     elif opts.I915AckForcewake && reg = I915_GEN11_DISPLAY_INT_CTL then Irq.intCtlWrite g v
     elif opts.I915AckForcewake && reg = I915_GEN11_GFX_MSTR_IRQ then Irq.mstrWrite g v
+    elif opts.I915AckForcewake && reg = Irq.DG1_MSTR_TILE_INTR && Irq.masterUnit g then Irq.tileWrite g v
     elif opts.I915AckForcewake && (pipeImr.ContainsKey reg || interruptEnables.Contains reg) then
         // IMR gates future latching only; IER changes what propagates now.
         g.Put(reg, v)
@@ -45,7 +46,9 @@ let private regReadBuiltin (g: Gpu) (reg: int) : uint32 =
         match PowerMgmt.read g reg with
         | Some v -> v
         | None ->
-        if reg = I915_GEN11_GFX_MSTR_IRQ then Irq.mstrRead g
+        if Display.isMcrSemaphore g reg then Display.mcrSemaphoreRead g reg
+        elif reg = Irq.DG1_MSTR_TILE_INTR && Irq.masterUnit g then Irq.tileRead g
+        elif reg = I915_GEN11_GFX_MSTR_IRQ then Irq.mstrRead g
         elif reg = I915_GEN11_DISPLAY_INT_CTL then Irq.intCtlRead g
         elif reg >= 0x70000 && reg < 0x74000 && (reg &&& 0xFFF) <= 0x44 then
             let pipe = (reg - 0x70000) / 0x1000

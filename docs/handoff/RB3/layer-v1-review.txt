@@ -1,0 +1,124 @@
+RB3 review of layer v1 rt.fsi + stubs.fsi (2026-12-16). Concrete edits; "why" follows each one.
+
+==================================================================== rt.fsi
+R1. Spawn: say what is copied, mark the heap-entry parameters, and make the size a window size.
+    val spawnProc : name: string -> heap: HeapSize -> stackBytes: int64<bytes> -> [<HeapEntry>] entry: ProcEntry -> Pid
+    val spawnWith<'R> : name: string -> heap: HeapSize -> stackBytes: int64<bytes> -> root: 'R
+                        -> [<HeapEntry>] entry: ('R -> unit) -> Pid
+    [<Struct>] type HeapSize = { WindowBytes: int64<bytes>; Cleaners: int; Roots: int }
+    val heapSize : int64<bytes> -> HeapSize          // defaults: 64 cleaners, 16 roots
+    Doc: "entry (and root) are COPIED into the child heap: their graph is copied, restricted to the module slots the
+    entry reaches (RC.md 9.3, rt_copy_graph with heap_entry_slots entry). The child never sees later writes the
+    parent makes to `root`. A root holding raw memory or handles (KPtr, BufH, MsgH) shares them; heap values are
+    private copies. Fails (returns Pid 0) when the copy does not fit the child heap."
+    Why: under rbt `heapBytes` is the whole window: two semispaces, the tables and the 4 KiB header. A semispace
+    size invites off-by-2x. The attribute lets the front end supply the slot set (RB6's 64398a91). spawnWith's
+    implementation builds `fun () -> entry root` in the parent and copies that one closure.
+
+R2. Spawning on another CPU, and per-AP heaps: add
+    val startCpu : cpu: int -> heap: HeapSize -> stackBytes: int64<bytes> -> [<HeapEntry>] entry: ProcEntry -> unit
+    Why: ap.fs creates a heap per AP (each AP runs on its own heap: RC.md 9.3). Without this it would reach for
+    rt_heap_window_init/ctx itself.
+
+R3. GC: gcCollect also runs the cleaner pass; stats name what they measure.
+    [<Struct>] type GcStats = { Collections: int; LiveBytes: int64<bytes>; SemispaceBytes: int64<bytes>; UsedBytes: int64<bytes> }
+    Doc on gcCollect: "a safepoint; afterwards the dead owners' tokens are pending for cleanersRun."
+    (rbt: gc_collect + host GcCount/LiveBytes/YoungSize, AllocPtr-YoungFrom. fsc: gcHook stats.)
+
+R4. Roots: make slots typed handles the OS allocates, not bare ints shared by convention.
+    type RootSlot = int<rootslot>
+    val rootAlloc : unit -> RootSlot           // per proc, 0..Roots-1; fails loudly when full
+    val rootFree : RootSlot -> unit
+    val rootSet : RootSlot -> 'a -> unit
+    val rootGet<'a> : RootSlot -> 'a
+    Why: fsharpEntry (S1) and the OS both take slots. Bare ints collide.
+
+R5. Cleaners: the fired list carries only a token (nothing runs inside the GC, and an F# closure cannot be stored
+    in the weak table). The release function must therefore be a per-proc registered kind, not one closure per
+    owner.
+    type CleanerKind = int<cleanerkind>
+    val cleanerKind : (int64 -> unit) -> CleanerKind   // per proc, once at init; kept in a root slot
+    val cleanerAdd : owner: 'a -> kind: CleanerKind -> token: int64 -> bool   // false: table full (caller must
+                                                                            //  release now / not create the owner)
+    val cleanersRun : unit -> int                      // at safe points: sync, yield, exit (bufDrainReleases)
+    Token: 48 bits; kind goes in the high 16 bits of the cookie.
+    Why: today's shape (`Cleaner` per call) would need a heap closure per owner, kept alive outside the owner:
+    that is a second heap object per BufRef, and it cannot be reached from the fired cookie. The bool is needed:
+    the rbt table is fixed-size (HeapSize.Cleaners).
+
+R6. procBlock: OK. Doc: "raw memory, outside every heap; rbt: host EmbedderBlock (ctx-112), fsc: ctx+2048".
+    procBlockOf Pid: OK if the proc table keeps each proc's ctx. Add `val procBlockBytes : int<bytes>` (the
+    reserved size, at least 2 KiB, so the OS RawOverlay can assert it fits).
+
+R7. switchTo: add a doc rule: "scheduler-only; the caller and everything it calls must be [<NoAlloc>] (checked);
+    interrupts as the scheduler's lock protocol requires (L's notes)". Under rbt the switch changes R14 (heap),
+    and an allocation between the lock and the switch would land in the wrong heap.
+
+R8. syncUs/syncUntil: no rbt obstacle. They are plain F# over the scheduler and timer heap, and must stay
+    NoAlloc on the wait path. Keep them here.
+
+R9. E's question: can CML sync return a value (a DU) under rbt?
+    - Within one proc: YES. Events, wrap functions and the values they build live in the syncing proc's own heap,
+      so `sync : Event<'a> -> 'a` works under rbt exactly as under fsc.
+    - Across procs (channel send from proc A, receive in proc B): NO heap values. A's ref means nothing in B's
+      heap (a 32-bit offset from B's R14). The payload must be scalars, handles (BufH/MsgH/KPtr) or a tag.
+      (rbt could deep-copy into the blocked receiver's heap with rt_copy_graph, since its heap is idle while it
+      waits. That is a later feature, not v1.)
+    - From ISRs and wake stubs: tags only. No F# runs there.
+    Proposed v1 shape:
+      `sync : Event<'a> -> 'a` (local wraps may build DUs);
+      `chanSend/chanRecv` restricted to an unmanaged payload type (int64 / struct of int64 / handles; the front
+      end can check that the type is unmanaged);
+      syncUs/syncUntil return `'a voption` (ValueNone = timeout) instead of a magic timeout tag.
+    If N2's per-proc payload slots stay for now, keep them inside rt.fs/the CML layer, not in drivers.
+
+R10. Strings (RB5's): OK. strFromBytes allocates (MaySafepoint); the others don't allocate. Say so in the docs, so
+     NoAlloc code knows which ones it can call.
+
+R11. bootInfo: OK. Under rbt it comes from the host BootInfo (ctx-120) page. Add `MemMapDescCount`/`MemMapDescSize`
+     (the page allocator needs them) and `ImageBase`/`ImageBytes` (so the allocator reserves the image).
+
+==================================================================== stubs.fsi
+S1. fsharpEntry: fix the register contract and the lifetime, and add arities.
+    val fsharpEntry1 : name: string -> f: (int64 -> int64) -> CodePtr
+    val fsharpEntry2 : name: string -> f: (int64 -> int64 -> int64) -> CodePtr   // SYSCALL dispatch, VM exits
+    val fsharpEntryFree : CodePtr -> unit
+    Doc (the native entry contract, rbt):
+    "The returned code is SysV-callable: RDI = arg1, RSI = arg2, result in RAX. Callee-saved registers are
+    preserved; RAX, RCX, RDX, RSI, RDI, R8-R11 and all XMM registers are clobbered. The caller must have run
+    CLD. RSP alignment at the call is recommended but not required. f runs on the heap of the proc that created
+    the entry. f is pinned in a root slot until fsharpEntryFree. An exception f does not catch returns 0 to the
+    raw caller (the rbt host flag EntryThrew is set). If the entry can interrupt code running on the SAME heap
+    (an ISR) or is reached by callCode from that heap, f must be [<NoAlloc>] and must not throw."
+    rbt side: I change closure_thunk_write so the thunk shifts the args (mov rdx,rsi; mov rsi,rdi;
+    mov rdi,record; jmp rt_closure_entry). Raw callers then use plain SysV (RDI = first arg), as written above.
+    (My current thunk takes its args in RSI/RDX; I'll land the shift with the rt.fs set.)
+
+S2. callCode0..3: OK (rbt: call_raw0..3). Doc: "SysV; the callee must preserve the callee-saved registers and
+    must not enter the CALLING heap through an fsharpEntry (its live refs are only in registers)."
+
+S3. isrFsharp: keep it, but specify it.
+    "Installs a stub at `vector` that saves all general registers and FXSAVEs the XMM state, does CLD, aligns RSP,
+    calls handler's fsharpEntry, sends EOI and IRETQs. handler must be a [<NoAlloc>] function (not a lambda), so
+    the AOT check covers it, and must not throw. It runs on the heap of the proc that installed it, possibly
+    while that heap's own code is interrupted."
+    Request to RB2: a front-end check that a [<NoAllocArg>] parameter receives a [<NoAlloc>]-marked function.
+    Otherwise this rule is documentation only.
+
+S4. Missing: the entry used by the SYSCALL stub and the process trampoline. The process trampoline is internal
+    to rt.fs (spawn); it is not in stubs. SYSCALL dispatch = fsharpEntry2 (S1). VM exit = fsharpEntry1.
+    Nothing else should need ctx/R14 knowledge outside stubs.fs/rt.fs.
+
+S5. stubInstall/stubPatch64/idtSetEntry: OK. Add `val stubFree : CodePtr -> unit` and say whether templates may
+    contain RIP-relative references (they should not; patches are absolute 64-bit slots).
+
+Implementation ownership (rbt side, RB3): every `#if RBT` body in rt.fs and stubs.fs. The rbt builtins already exist:
+  spawn: rt_heap_window_init, rt_copy_graph + heap_entry_slots, process_switch, proc_entry_addr
+  GC: gc_collect, host GcCount/LiveBytes
+  roots: root_set/root_get
+  cleaners: cleaner_add, host fired list
+  entries: closure_entry_addr, closure_thunk_write (with the arg shift above)
+  raw calls: call_raw0..3
+  procBlock: EmbedderBlock
+  bootInfo: host BootInfo
+fsc bodies: RB7.

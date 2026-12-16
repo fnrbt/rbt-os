@@ -1,0 +1,56 @@
+--- a/os/rbt_prelude.fs
++++ b/os/rbt_prelude.fs
+@@ -319,11 +319,11 @@
+ // (`#if RBT`) until fsc gains the same names.
+ // ============================================================================
+ 
+-// Raw overlays (rbt front end, RawOverlay.fs; fsc twin pending with K: when it lands in
+-// compiler/Main.fs userPrelude, drop this line's rbt-only marker).
++// Raw overlays (rbt front end, RawOverlay.fs; fsc twin in compiler/Main.fs userPrelude, K's KV):
++// in both preludes, so not rbt-only.
+ /// Size in bytes of the [<RawOverlay>] record 'T (end of its last field or bitfield container,
+ /// no tail padding): a compile-time constant; a non-overlay 'T is a compile error.
+-[<CompilerIntrinsic("overlay_size_of")>] // rbt-only
++[<CompilerIntrinsic("overlay_size_of")>]
+ let overlaySizeOf<'T> () : int = 0
+ 
+ // UTF-8 strings (rbt FSharpNativeRuntime stringPack; track RB5).
+--- a/scripts/test_rbt_prelude.sh
++++ b/scripts/test_rbt_prelude.sh
+@@ -6,7 +6,9 @@
+ #     carries the `// rbt-only` marker (builtins only rbt has).
+ #  2. It type-checks as F# (dotnet fsi) and its stubs have the int32-port signatures (a probe
+ #     binds each rule's representative stubs to explicitly typed values).
+-#  3. If $RBTC names a built rbtc.dll, rbtc compiles the prelude plus a probe that calls
++#  3. If $RBTC_LAYER names an rbtc new enough for this prelude (rbt fsc-os 4af7dac5+: units,
++#     UTF-8 string stubs, overlay_size_of; the pinned $RBTC that b exports is older until
++#     RC bumps tools/build/rbt.pin), rbtc compiles the prelude plus a probe that calls
+ #     machine intrinsics (with --define ADDR64). Otherwise this part prints SKIP.
+ set -u
+ R=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+@@ -94,7 +96,8 @@
+ fi
+ 
+ # 3. rbtc (optional until the gate pins an rbtc build).
+-if [ -n "${RBTC:-}" ]; then
++if [ -n "${RBTC_LAYER:-}" ]; then
++  case "$RBTC_LAYER" in *.dll) RB=(dotnet "$RBTC_LAYER") ;; *) RB=("$RBTC_LAYER") ;; esac
+   cat > "$W/probe.fs" <<'EOF'
+ module RbtPreludeProbe
+ let main (x: int) : int =
+@@ -105,13 +108,13 @@
+         cpuPause ()
+     x + ptrRead8 a * 0
+ EOF
+-  if dotnet "$RBTC" -o "$W/probe.rbo" --define ADDR64 "$P" "$W/probe.fs" > "$W/rbtc.out" 2>&1; then
++  if "${RB[@]}" -o "$W/probe.rbo" --define ADDR64 "$P" "$W/probe.fs" > "$W/rbtc.out" 2>&1; then
+     echo "PASS: rbtc compiles rbt_prelude.fs + a machine-intrinsics probe"
+   else
+     tail -15 "$W/rbtc.out"; echo "FAIL: rbtc"; fail=1
+   fi
+ else
+-  echo "SKIP: rbtc part (set RBTC=path/to/rbtc.dll)"
++  echo "SKIP: rbtc part (set RBTC_LAYER=path/to/rbtc, rbt fsc-os 4af7dac5+)"
+ fi
+ 
+ if [ $fail -ne 0 ]; then echo "FAIL: test_rbt_prelude"; exit 1; fi

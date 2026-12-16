@@ -1,0 +1,42 @@
+--- a/scripts/retype_offsets.py
++++ b/scripts/retype_offsets.py
+@@ -5,7 +5,8 @@
+   kAddL                                                          offset : int64<bytes>  (2nd argument)
+   kZero k n / kCopy dst src n                                    n      : int<bytes>    (last argument)
+ Usage: scripts/retype_offsets.py [--check|--lint] FILE...
+-  --lint (used by check_hw_abstraction.sh): report every untyped offset (PLAIN/REVIEW), skip MANUAL.
++  --lint (used by check_hw_abstraction.sh): report only certain cases, untyped integer LITERAL offsets (PLAIN).
++  An expression may already carry <bytes> (the script can't see types), so it is never a lint finding; FCS checks it.
+   rewrites in place (--check: only report). A literal becomes 12<bytes>; an expression E becomes (E * 1<bytes>)
+   and is LISTED for review: if E already carries <bytes>, the compiler rejects it (int<bytes^2>) -- drop the
+   "* 1<bytes>" then; better still, give E's variables the <bytes> unit at their source. Calls whose arguments
+@@ -109,7 +110,8 @@
+                 new += line[pos:st] + rep
+                 pos = en
+                 if flag:
+-                    report.append(f'{path}:{ln}: REVIEW {fn}: {arg.strip()} -> {rep}')
++                    if not LINT:
++                        report.append(f'{path}:{ln}: REVIEW {fn}: {arg.strip()} -> {rep}')
+                 elif LINT:
+                     report.append(f'{path}:{ln}: PLAIN {fn}: {arg.strip()} -> {rep}')
+         new += line[pos:]
+--- a/scripts/test_retype_offsets.sh
++++ b/scripts/test_retype_offsets.sh
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env bash
+-# Claimed test (track RC, RC.22): retype_offsets.py rewrites plain-int KPtr offsets to int<bytes>, lists
+-# expressions for review, is idempotent, and --lint reports untyped offsets only.
++# Claimed test (track RC, RC.22, RC.25): retype_offsets.py rewrites plain-int KPtr offsets to int<bytes>, lists
++# expressions for review, is idempotent, and --lint reports untyped literal offsets only (typed expressions are not false positives).
+ set -u
+ R=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+ W=$(mktemp -d -p "${TMPDIR:-$R/.cache}" rotest.XXXXXX) || exit 2
+@@ -29,7 +29,7 @@
+ cp "$W/a.fs" "$W/b.fs"; python3 "$R/scripts/retype_offsets.py" "$W/b.fs" >/dev/null
+ cmp -s "$W/a.fs" "$W/b.fs" || { echo "RETYPE FAIL: not idempotent"; exit 1; }
+ python3 "$R/scripts/retype_offsets.py" --lint "$W/b.fs" >/dev/null || { echo "RETYPE FAIL: lint flags typed file"; exit 1; }
+-printf 'let a = kRd32 k 4\nlet r = kRd32\n' > "$W/c.fs"
++printf 'let a = kRd32 k 4\nlet r = kRd32\nlet t = kAdd x (i * periodBytes)\nkZero k ringBytes\n' > "$W/c.fs"
+ m=$(python3 "$R/scripts/retype_offsets.py" --lint "$W/c.fs" | wc -l)
+ echo "review=$n (want 3) lint=$m (want 1)"
+ [ "$n" = 3 ] && [ "$m" = 1 ] && { echo "RETYPE PASS"; exit 0; }

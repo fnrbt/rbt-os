@@ -1,9 +1,32 @@
-fakebt/ (new top-level dir; nothing of it is in the repo or in any wave set).
-State: UNBUILT, UNTESTED. Written against the tree as of 2026-12-15 ~03:30 (baseline = git HEAD 89dcf4b + landed waves).
-No .fsproj yet. Intended compile order: Clock.fs Bytes.fs Crypto.fs Hci.fs Air.fs Identity.fs Controller.fs
-  (+ Profiles/Ax211Bt.gen.fs, then the not-yet-written files listed in handoff/BT.md).
-Controller.fs is incomplete and will NOT compile as is: it references members still to be written
-  (Conn.PendingName, Conn.LocalRand, LeDispatch, OnLlPdu, OnIncomingLeConn, StopScan, ResumeAdvAfterConn).
-refs/ax211_bt_lsusb.txt: verbatim USB descriptors of 8087:0033 (Intel AX211 BT), from linux-hardware.org probes
-  a3dd4fadf3 and cb9ac11e18 (identical). Contains no MAC/serial (iSerial 0).
-harness/lsusb2fs.py regenerates Core/Profiles/Ax211Bt.gen.fs from it (byte-exact; checks bLength/wTotalLength).
+Track BT unsubmitted overlay (2026-12-16 wind-down)
+
+Base: the pending wave set BT.2 (BT.2/1216-080959-2794799), which is chained --after BT (BT/1216-051043-961158).
+These 5 files are complete copies (repo-relative paths) of the working tree. delta-vs-BT.2.patch is the same
+change as a unified diff against the BT.2 versions. Submit as `w submit BT <overlay> --next` (it becomes BT.3, after BT.2).
+
+Files:
+  fakebt/Core/Mtk.fs            0xfd98 ISO-over-interrupt setting answered with status 0 (btmtk_usb_isointf_init sends it
+                                after btusb claims the ISO interface; the model used to return Unknown Command, which gave
+                                "Failed to apply iso setting (-56)" in dmesg). New field isoOverIntr.
+  fakebt/DERIVED.md             + row for the 0xfd98 reply (assumed; confirm with btmon of a real MT7922).
+  fakebt/harness/bt_verdict.py  ALLOW list: for mt7922, ignore "HCI Enhanced Setup Synchronous Connection command is
+                                advertised, but not supported." (btusb sets HCI_QUIRK_BROKEN_ENHANCED_SETUP_SYNC_CONN for every
+                                BTUSB_MEDIATEK device, and hci_sync prints the whole quirk table unconditionally, so real hardware
+                                logs it too). New "deadlines" check that reads watchdog.txt and fails the overrunning step.
+  fakebt/harness/bt_guest.sh    `btmgmt ssp on / le on / bondable on` after vendor setup (what bluetoothd does; without it the
+                                kernel pairs with legacy PIN and rejects LE discovery, status 0x0b).
+                                New tests scan lescan pair l2ping rfkill suspend ctl (bluetoothctl via private dbus + bluetoothd).
+                                Each step prints "[bt] STEP <name> <deadline-s>".
+  fakebt/harness/run_bt.sh      Initrd gets l2ping rfkill rtcwake (+ dbus-daemon bluetoothd bluetoothctl and configs when TESTS
+                                has ctl). QEMU: -rtc base=utc,clock=vm (the default host-clock RTC never woke the icount guest
+                                from s2idle) and no_console_suspend. Host-side watchdog: per-step deadline from the STEP lines,
+                                boot deadline 300 s, starts only after `b vm hold` returns; on overrun it sends `quit` to the
+                                monitor, then kills, and writes watchdog.txt.
+
+State:
+  - The F# change (Mtk.fs) builds: the NativeAOT .so was published at 09:51 with it. Not yet run under Linux.
+  - The harness changes are syntax-checked (sh -n / bash -n / py_compile). The watchdog was tested against a fake hanging
+    guest (DEADLINE step=suspend after 4s). They have NOT been run end-to-end: ax211-5 and mt7922-3 were queued but killed
+    by the wind-down before getting a VM.
+  - Unit tests (fakebt/harness/wave_test.sh) are unaffected by these files (no Core change except Mtk.fs, which they compile).
+  - Known cosmetic: run_bt.sh takes `start` before `b vm hold`, so RESULT elapsed includes the queue wait. Move it after.

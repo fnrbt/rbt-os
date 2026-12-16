@@ -1,0 +1,367 @@
+--- a/os/addr.fs
++++ b/os/addr.fs
+@@ -142,6 +142,14 @@
+ let kRaw (k: KPtr) = Raw.word (int64 k)
+ /// Atomic exchange of the 64-bit word at k+off; returns the old value.
+ let kXchg64 (k: KPtr) (off: int<bytes>) (v: int64) : int64 = Raw.xchg64 (lyrKAt k off) v
++/// True for kptrNull. (RC.30)
++let kIsNull (k: KPtr) : bool = int64 k = 0L
++/// A spin lock is one zeroed 64-bit word in raw memory (kStaticBlock/kScratch/a page; never an object's
++/// slot). 0 = free, 1 = held. Not re-entrant; interrupts untouched (spinLockIrq waits for fsc's flags read).
++type SpinLock = KPtr
++let spinLockK (l: SpinLock) =
++    while Raw.xchg64 (int64 l) 1L <> 0L do Raw.pause ()
++let spinUnlockK (l: SpinLock) = Raw.xchg64 (int64 l) 0L |> ignore
+ /// Low and high 32 bits of a device address, for split descriptor fields.
+ let dmaLo32 (d: DmaAddr) : int = int (dmaRaw d &&& 0xFFFFFFFFL)
+ let dmaHi32 (d: DmaAddr) : int = int (dmaRaw d >>> 32)
+@@ -158,17 +166,26 @@
+ /// page-aligned when n >= 4096 else 16-byte aligned, never freed. kptrNull when the 256 KiB scratch block is
+ /// exhausted or the compiler has none. Never derive raw memory from an object's address. (RC.28)
+ let kScratch (n: int<bytes>) : KPtr = kptrOf (Raw.scratch (int n))
+-/// Copy n bytes from src to dst (8 bytes at a time, byte tail). Not overlap-safe.
++/// Copy n bytes from src to dst; overlapping ranges are copied as if through a temporary (memmove).
++/// Kernel buffers over 2 GB: mem.fs kCopyL. (RC.30: was not overlap-safe)
+ let kCopy (dst: KPtr) (src: KPtr) (n: int<bytes>) =
+     let nb = int n
+-    let n8 = nb &&& ~~~7
+-    let mutable i = 0
+-    while i < n8 do
+-        Raw.wr64 (int64 dst + int64 i) (Raw.rd64 (int64 src + int64 i))
+-        i <- i + 8
+-    while i < nb do
+-        Raw.wr8 (int64 dst + int64 i) (Raw.rd8 (int64 src + int64 i))
+-        i <- i + 1
++    let d = int64 dst
++    let s = int64 src
++    if d > s && d < s + int64 nb then
++        let mutable i = nb - 1
++        while i >= 0 do
++            Raw.wr8 (d + int64 i) (Raw.rd8 (s + int64 i))
++            i <- i - 1
++    else
++        let n8 = nb &&& ~~~7
++        let mutable i = 0
++        while i < n8 do
++            Raw.wr64 (d + int64 i) (Raw.rd64 (s + int64 i))
++            i <- i + 8
++        while i < nb do
++            Raw.wr8 (d + int64 i) (Raw.rd8 (s + int64 i))
++            i <- i + 1
+ /// Zero exactly n bytes at k (8 bytes at a time, byte tail).
+ let kZero (k: KPtr) (n: int<bytes>) =
+     let nb = int n
+--- a/os/mem.fs
++++ b/os/mem.fs
+@@ -9,9 +9,10 @@
+ // same under fsc (64-bit int) and the int32 preludes (fsc --int32, rbt).
+ // 32-bit results are in canonical form (sx32: low 32 bits, sign-extended).
+ //
+-// Interim names: addr.fs still has kCopy/kZero with int byte counts; the
+-// int64<bytes> versions are kCopyB/kZeroB until RC's rename migration.
+-// Not here yet: kStaticBlock and the overlays (RC).
++// Lengths (RC.30, main 2026-12-16): int<bytes>, like addr.fs kCopy/kZero. Kernel buffers over 2 GB use
++// the L forms, kCopyL/kZeroL (int64<bytes>), as kAddL does for offsets.
++// Overlays: overlay/overlayStride here; overlayAt/overlaySize wait for fsc's overlaySizeOf (K).
++// Not here yet: kStaticBlock (RB2).
+ // ============================================================================
+ 
+ open Raw
+@@ -39,7 +40,7 @@
+         wr64 (d + i) (rd64 (s + i))
+ 
+ /// Copy len bytes from src to dst. Overlapping ranges are copied as if through a temporary (memmove).
+-let kCopyB (dst: KPtr) (src: KPtr) (len: int64<bytes>) =
++let kCopyL (dst: KPtr) (src: KPtr) (len: int64<bytes>) =
+     let d = int64 dst
+     let s = int64 src
+     let n = int64 len
+@@ -47,7 +48,7 @@
+     if d > s && d < s + n then memCopyBack d s n else memCopyFwd d s n
+ 
+ /// Zero len bytes at k (8-byte words, byte tail).
+-let kZeroB (k: KPtr) (len: int64<bytes>) =   // RC-HOT
++let kZeroL (k: KPtr) (len: int64<bytes>) =   // RC-HOT
+     let a = int64 k
+     let n = int64 len
+     let n8 = (n >>> 3) <<< 3
+@@ -112,9 +113,9 @@
+ 
+ /// Write back and invalidate every 64-byte cache line of [k, k + len). No fence: flush all spans, then call
+ /// kFlushFence once.
+-let kFlushRange (k: KPtr) (len: int64<bytes>) =
+-    let a = int64 k
+-    let e = a + int64 len
++let kFlushRange (k: KPtr) (len: int<bytes>) =
++    let a = int64 k
++    let e = a + int64 (int len)
+     let first = (a >>> 6) <<< 6
+     if memHasClflushopt () then memFlushLinesOpt first e else memFlushLines first e
+ 
+@@ -124,9 +125,9 @@
+ // ---- sums and compares ----
+ 
+ /// Sum (wrapping) of the 64-bit words of [k, k + len); a partial last word is ignored.
+-let kSum64 (k: KPtr) (len: int64<bytes>) : int64 =   // RC-HOT
+-    let a = int64 k
+-    let n8 = (int64 len >>> 3) <<< 3
++let kSum64 (k: KPtr) (len: int<bytes>) : int64 =   // RC-HOT
++    let a = int64 k
++    let n8 = (int64 (int len) >>> 3) <<< 3
+     let mutable sum = 0L
+     let mutable i = 0L
+     while i < n8 do
+@@ -135,10 +136,10 @@
+     sum
+ 
+ /// True when the len bytes at x and y are equal.
+-let kEq (x: KPtr) (y: KPtr) (len: int64<bytes>) : bool =   // RC-HOT
++let kEq (x: KPtr) (y: KPtr) (len: int<bytes>) : bool =   // RC-HOT
+     let a = int64 x
+     let b = int64 y
+-    let n = int64 len
++    let n = int64 (int len)
+     let n8 = (n >>> 3) <<< 3
+     let mutable same = true
+     let mutable i = 0L
+@@ -227,14 +228,24 @@
+ 
+ /// CRC32 incrementally: crc32Finish (crc32Update (crc32Update crc32Init k1 n1) k2 n2).
+ let crc32Init : int = ones32
+-let crc32Update (crc: int) (k: KPtr) (len: int64<bytes>) : int =
+-    sx32 (memCrcUpdate memCrc32Poly (u32ToI64 crc) (int64 k) (int64 len))
++let crc32Update (crc: int) (k: KPtr) (len: int<bytes>) : int =
++    sx32 (memCrcUpdate memCrc32Poly (u32ToI64 crc) (int64 k) (int64 (int len)))
+ let crc32Finish (crc: int) : int = sx32 (u32ToI64 crc ^^^ 4294967295L)
+ /// CRC32 (IEEE) of [k, k + len): check value of "123456789" is 0xCBF43926.
+-let crc32 (k: KPtr) (len: int64<bytes>) : int = crc32Finish (crc32Update crc32Init k len)
++let crc32 (k: KPtr) (len: int<bytes>) : int = crc32Finish (crc32Update crc32Init k len)
+ 
+ /// CRC32C incrementally, with the same init (crc32Init) and finish (crc32Finish) as crc32.
+-let crc32cUpdate (crc: int) (k: KPtr) (len: int64<bytes>) : int =
+-    sx32 (memCrcUpdate memCrc32cPoly (u32ToI64 crc) (int64 k) (int64 len))
++let crc32cUpdate (crc: int) (k: KPtr) (len: int<bytes>) : int =
++    sx32 (memCrcUpdate memCrc32cPoly (u32ToI64 crc) (int64 k) (int64 (int len)))
+ /// CRC32C (Castagnoli) of [k, k + len): check value of "123456789" is 0xE3069283.
+-let crc32c (k: KPtr) (len: int64<bytes>) : int = crc32Finish (crc32cUpdate crc32Init k len)
++let crc32c (k: KPtr) (len: int<bytes>) : int = crc32Finish (crc32cUpdate crc32Init k len)
++
++// ---- typed overlays (RC.30) ----
++
++/// The [<Struct; RawOverlay>] record 'T viewed at k: field reads/writes go to memory (the record type IS
++/// the layout). Replaces kStruct, which stays as an alias until its callers move.
++let overlay<'T> (k: KPtr) : 'T = Raw.structAt<'T> (int64 k)
++/// Element index of an array of 'T laid out with an explicit stride (on-disk/variable strides, GPT; or any
++/// array until overlayAt exists).
++let overlayStride<'T> (k: KPtr) (stride: int<bytes>) (index: int) : 'T =
++    Raw.structAt<'T> (int64 k + int64 (int stride) * int64 index)
+--- a/scripts/test_mem.sh
++++ b/scripts/test_mem.sh
+@@ -29,52 +29,80 @@
+         s <- s + kRd8 k (i * 1<bytes>) * (i + 1)
+         i <- i + 1
+     s
++// (RC.30) addr.fs kCopy (int<bytes>) is overlap-safe like kCopyL; kIsNull; spin lock word; overlays.
++[<Struct; RawOverlay>]
++type MtRec = { mutable A: int; mutable B: int }
++let mtP1 () =
++    let k = mtBase ()
++    mtPut k 16 1 1
++    kCopy (kAdd k 4<bytes>) k 8<bytes>
++    be64 k 0<bytes>
++let mtP2 () =
++    let k = mtBase ()
++    mtPut k 16 1 1
++    kCopy k (kAdd k 4<bytes>) 8<bytes>
++    be64 k 0<bytes>
++let mtP3 () = (if kIsNull kptrNull then 10 else 0) + (if kIsNull (mtBase ()) then 1 else 0)
++let mtP4 () =
++    let k = mtBase ()
++    kWr64 k 0<bytes> 0L
++    spinLockK k
++    let held = int (kRd64 k 0<bytes>)
++    spinUnlockK k
++    held * 10 + int (kRd64 k 0<bytes>)
++let mtP5 () =
++    let k = mtBase ()
++    kZeroL k 64L<bytes>
++    let mutable r = overlayStride<MtRec> k 8<bytes> 2
++    r.B <- 77
++    let r2 = overlay<MtRec> (kAdd k 16<bytes>)
++    kRd32 k 20<bytes> * 100 + r2.B
+ let mtA1 () =
+     let k = mtBase ()
+     mtPut k 16 1 1
+-    kCopyB (kAdd k 4<bytes>) k 8L<bytes>
++    kCopyL (kAdd k 4<bytes>) k 8L<bytes>
+     be64 k 0<bytes>
+ let mtA2 () =
+     let k = mtBase ()
+     mtPut k 16 1 1
+-    kCopyB (kAdd k 4<bytes>) k 8L<bytes>
++    kCopyL (kAdd k 4<bytes>) k 8L<bytes>
+     be64 k 8<bytes>
+ let mtB1 () =
+     let k = mtBase ()
+     mtPut k 16 1 1
+-    kCopyB k (kAdd k 4<bytes>) 8L<bytes>
++    kCopyL k (kAdd k 4<bytes>) 8L<bytes>
+     be64 k 0<bytes>
+ let mtB2 () =
+     let k = mtBase ()
+     mtPut k 16 1 1
+-    kCopyB k (kAdd k 4<bytes>) 8L<bytes>
++    kCopyL k (kAdd k 4<bytes>) 8L<bytes>
+     be64 k 8<bytes>
+ let mtC () =
+     let k = mtBase ()
+-    kZeroB k 8800L<bytes>
++    kZeroL k 8800L<bytes>
+     mtPut (kAdd k 3<bytes>) 1000 7 5
+-    kCopyB (kAdd k 2053<bytes>) (kAdd k 3<bytes>) 1000L<bytes>
+-    (if kEq (kAdd k 2053<bytes>) (kAdd k 3<bytes>) 1000L<bytes> then 1 else 0) * 10
+-    + (if kEq (kAdd k 2053<bytes>) (kAdd k 3<bytes>) 1001L<bytes> then 1 else 0)
++    kCopyL (kAdd k 2053<bytes>) (kAdd k 3<bytes>) 1000L<bytes>
++    (if kEq (kAdd k 2053<bytes>) (kAdd k 3<bytes>) 1000<bytes> then 1 else 0) * 10
++    + (if kEq (kAdd k 2053<bytes>) (kAdd k 3<bytes>) 1001<bytes> then 1 else 0)
+ let mtD () =
+     let k = mtBase ()
+-    kZeroB k 8800L<bytes>
++    kZeroL k 8800L<bytes>
+     mtPut k 1013 1 0
+-    kCopyB (kAdd k 13<bytes>) k 1000L<bytes>
+-    crc32 k 1013L<bytes>
++    kCopyL (kAdd k 13<bytes>) k 1000L<bytes>
++    crc32 k 1013<bytes>
+ let mtD2 () =
+     let k = mtBase ()
+-    kZeroB k 8800L<bytes>
++    kZeroL k 8800L<bytes>
+     mtPut k 1013 3 1
+-    kCopyB k (kAdd k 13<bytes>) 1000L<bytes>
+-    crc32 k 1013L<bytes>
++    kCopyL k (kAdd k 13<bytes>) 1000L<bytes>
++    crc32 k 1013<bytes>
+ let mtE () =
+     let k = mtBase ()
+     let mutable i = 0
+     while i < 32 do
+         kWr8 k (i * 1<bytes>) 255
+         i <- i + 1
+-    kZeroB (kAdd k 3<bytes>) 21L<bytes>
++    kZeroL (kAdd k 3<bytes>) 21L<bytes>
+     let mutable z = 0
+     let mutable j = 0
+     while j < 32 do
+@@ -83,24 +111,24 @@
+     z * 10000 + kRd8 k 2<bytes> * 10 + (if kRd8 k 24<bytes> = 255 then 1 else 0)
+ let mtF () =
+     let k = mtBase ()
+-    kZeroB k 64L<bytes>
++    kZeroL k 64L<bytes>
+     kFill32 (kAdd k 4<bytes>) 5 0x01020304
+     be32 k 4<bytes> + kRd32 k 20<bytes> + kRd32 k 24<bytes> + kRd32 k 0<bytes>
+ let mtG () =
+     let k = mtBase ()
+-    kZeroB k 8800L<bytes>
++    kZeroL k 8800L<bytes>
+     mtPut k 128 1 0
+     kCopyRows (kAdd k 1024<bytes>) 32<bytes> k 16<bytes> 12<bytes> 3
+-    crc32 (kAdd k 1024<bytes>) 96L<bytes>
++    crc32 (kAdd k 1024<bytes>) 96<bytes>
+ let mtG2 () =
+     let k = mtBase ()
+-    kZeroB k 8800L<bytes>
++    kZeroL k 8800L<bytes>
+     mtPut k 256 5 3
+     kCopyRows (kAdd k 1024<bytes>) 16<bytes> k 64<bytes> 16<bytes> 4
+-    crc32 (kAdd k 1024<bytes>) 80L<bytes>
++    crc32 (kAdd k 1024<bytes>) 80<bytes>
+ let mtH () =
+     let k = mtBase ()
+-    kFlushRange (kAdd k 5<bytes>) 4000L<bytes>
++    kFlushRange (kAdd k 5<bytes>) 4000<bytes>
+     kFlushFence ()
+     1
+ let mtI () =
+@@ -109,19 +137,19 @@
+     kWr64 k 8<bytes> -1L
+     kWr64 k 16<bytes> 0x7000000000000000L
+     kWr64 k 24<bytes> 0x7000000000000000L
+-    kSum64 k 31L<bytes>
++    kSum64 k 31<bytes>
+ let mtJ () =
+     let k = mtBase ()
+     mtPut k 64 1 0
+     mtPut (kAdd k 100<bytes>) 64 1 0
+-    let e1 = if kEq k (kAdd k 100<bytes>) 64L<bytes> then 1 else 0
++    let e1 = if kEq k (kAdd k 100<bytes>) 64<bytes> then 1 else 0
+     kWr8 k 62<bytes> 9
+-    let e2 = if kEq k (kAdd k 100<bytes>) 64L<bytes> then 1 else 0
+-    let e3 = if kEq k (kAdd k 100<bytes>) 62L<bytes> then 1 else 0
++    let e2 = if kEq k (kAdd k 100<bytes>) 64<bytes> then 1 else 0
++    let e3 = if kEq k (kAdd k 100<bytes>) 62<bytes> then 1 else 0
+     e1 * 100 + e2 * 10 + e3
+ let mtK1 () =
+     let k = mtBase ()
+-    kZeroB k 32L<bytes>
++    kZeroL k 32L<bytes>
+     setBe16 k 0<bytes> 0x1234
+     setBe32 k 2<bytes> 0x89ABCDEF
+     setBe64 k 6<bytes> 0x0102030405060708L
+@@ -143,17 +171,17 @@
+ let mtL1 () =
+     let k = mtBase ()
+     mtPut k 9 1 49
+-    crc32 k 9L<bytes>
++    crc32 k 9<bytes>
+ let mtL2 () =
+     let k = mtBase ()
+     mtPut k 9 1 49
+-    crc32c k 9L<bytes>
++    crc32c k 9<bytes>
+ let mtL3 () =
+     let k = mtBase ()
+     mtPut k 9 1 49
+-    let inc = crc32Finish (crc32Update (crc32Update crc32Init k 4L<bytes>) (kAdd k 4<bytes>) 5L<bytes>)
+-    let incC = crc32Finish (crc32cUpdate (crc32cUpdate crc32Init k 2L<bytes>) (kAdd k 2<bytes>) 7L<bytes>)
+-    (if inc = crc32 k 9L<bytes> then 10 else 0) + (if incC = crc32c k 9L<bytes> then 1 else 0)
++    let inc = crc32Finish (crc32Update (crc32Update crc32Init k 4<bytes>) (kAdd k 4<bytes>) 5<bytes>)
++    let incC = crc32Finish (crc32cUpdate (crc32cUpdate crc32Init k 2<bytes>) (kAdd k 2<bytes>) 7<bytes>)
++    (if inc = crc32 k 9<bytes> then 10 else 0) + (if incC = crc32c k 9<bytes> then 1 else 0)
+ let mtM1 () =
+     let k = mtBase ()
+     kWr8 k 0<bytes> 0x00
+@@ -179,11 +207,11 @@
+ let mtN () =
+     let k = mtBase ()
+     mtPut k 1000 7 5
+-    crc32 k 1000L<bytes>
++    crc32 k 1000<bytes>
+ let mtN2 () =
+     let k = mtBase ()
+     mtPut k 1000 7 5
+-    crc32c k 1000L<bytes>
++    crc32c k 1000<bytes>
+ printfn "A1 %d" (mtA1 ())
+ printfn "A2 %d" (mtA2 ())
+ printfn "B1 %d" (mtB1 ())
+@@ -209,12 +237,17 @@
+ printfn "M2 %d" (mtM2 ())
+ printfn "N %d" (mtN ())
+ printfn "N2 %d" (mtN2 ())
++printfn "P1 %d" (mtP1 ())
++printfn "P2 %d" (mtP2 ())
++printfn "P3 %d" (mtP3 ())
++printfn "P4 %d" (mtP4 ())
++printfn "P5 %d" (mtP5 ())
+ FSX
+ } > "$W/mem_test.fsx"
+ (cd "$W" && TMPDIR="$W" timeout 600 "$FSC" "$W/mem_test.fsx") > "$W/out.txt" 2>&1
+ rc=$?
+ got=$(grep -aE '^[A-Z][0-9]? -?[0-9]+$' "$W/out.txt" | tr '\n' ' ')
+-want="A1 72623859723010820 A2 361984551210061584 B1 361984551142689548 B2 651345242494996240 C 11 D -1204329076 D2 -1117414443 E 212551 F 84215045 G 243509853 G2 -1914996302 H 1 I 8070450532247928834 J 101 K1 4096 K2 -1985224669 K3 -3 K4 72623859790382856 L1 -873187034 L2 -486108541 L3 11 M1 56818 M2 5681861953 N -911595160 N2 -2034177482 "
++want="A1 72623859723010820 A2 361984551210061584 B1 361984551142689548 B2 651345242494996240 C 11 D -1204329076 D2 -1117414443 E 212551 F 84215045 G 243509853 G2 -1914996302 H 1 I 8070450532247928834 J 101 K1 4096 K2 -1985224669 K3 -3 K4 72623859790382856 L1 -873187034 L2 -486108541 L3 11 M1 56818 M2 5681861953 N -911595160 N2 -2034177482 P1 72623859723010820 P2 361984551142689548 P3 10 P4 10 P5 7777 "
+ echo "got:  $got"
+ echo "want: $want"
+ if [[ $rc -eq 0 && "$got" == "$want" ]]; then echo "MEM PASS"; exit 0; fi

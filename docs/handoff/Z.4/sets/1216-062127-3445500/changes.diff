@@ -1,0 +1,68 @@
+--- a/os/ioapic.fs
++++ b/os/ioapic.fs
+@@ -8,23 +8,39 @@
+ // GSI/polarity/trigger from the ACPI _PRT (pciIrqRoute, os/acpi_client.fs).
+ // Needs only pci.fs (acpiIoapicAddr, acpiIoapicGsiBase, acpiIso*).
+ // ============================================================================
++// The IOAPIC register window; mmioOf 0L = none. ioapicBase is the legacy raw
++// mirror for other files (acpi_svc, ec, i2c_hid, xhci) until they move.
++let mutable ioapicMmio : MmioBase = mmioOf 0L
++let ioapicBaseM () : MmioBase = ioapicMmio
++// int32-port: retype when users move (ioapicBase)
+ let mutable ioapicBase = 0
+ let mutable ioapicMaxRedir = 0
+ 
++// IOREGSEL at +0x00, IOWIN at +0x10
+ let ioapicRead (reg: int) =
+-    ptrWrite32 ioapicBase reg
+-    ptrRead32 (ioapicBase + 0x10)
++    let m = ioapicBaseM ()
++    mmioWr32 m 0 reg
++    mmioRd32 m 0x10
+ 
+ let ioapicWrite (reg: int) (v: int) =
+-    ptrWrite32 ioapicBase reg
+-    ptrWrite32 (ioapicBase + 0x10) v
++    let m = ioapicBaseM ()
++    mmioWr32 m 0 reg
++    mmioWr32 m 0x10 v
++
++// An absent IOAPIC reads all ones (bit tests: no 32-bit constant compares).
++let ioapicAbsent (ver: int) =
++    (ver &&& 0xFFFF) = 0xFFFF && ((ver >>> 16) &&& 0xFFFF) = 0xFFFF
+ 
+ let ioapicInit () =
+-    if ioapicBase = 0 then
+-        let b = if acpiIoapicAddr <> 0 then acpiIoapicAddr else (0xFEC <<< 20)
+-        ioapicBase <- b
++    if ioapicMmio = mmioOf 0L then
++        // MADT address (32-bit field), else the architectural default 0xFEC00000
++        let b = if acpiIoapicAddr <> 0 then int64 acpiIoapicAddr &&& 0xFFFFFFFFL else 0xFEC00000L
++        ioapicMmio <- mmioOf b
++        ioapicBase <- int b
+         let ver = ioapicRead 1
+-        if ver = acpiU32 0xFFFF 0xFFFF then ioapicBase <- 0
++        if ioapicAbsent ver then
++            ioapicMmio <- mmioOf 0L
++            ioapicBase <- 0
+         else ioapicMaxRedir <- (ver >>> 16) &&& 0xFF
+ 
+ // Route ISA IRQ (with its interrupt source override) to vector on cpu dest.
+@@ -33,7 +49,7 @@
+     let gsi = acpiIsoGsi.[irq]
+     let flags = acpiIsoFlags.[irq]
+     let idx = gsi - acpiIoapicGsiBase
+-    if ioapicBase <> 0 && idx >= 0 && idx <= ioapicMaxRedir then
++    if ioapicMmio <> mmioOf 0L && idx >= 0 && idx <= ioapicMaxRedir then
+         let pol = if (flags &&& 3) = 3 then 1 <<< 13 else 0
+         let trig = if ((flags >>> 2) &&& 3) = 3 then 1 <<< 15 else 0
+         ioapicWrite (0x10 + idx * 2) (1 <<< 16)                 // mask while editing
+@@ -47,7 +63,7 @@
+ let ioapicRouteGsi (gsi: int) (vector: int) (dest: int) (activeLow: int) (level: int) =
+     ioapicInit ()
+     let idx = gsi - acpiIoapicGsiBase
+-    if ioapicBase <> 0 && idx >= 0 && idx <= ioapicMaxRedir then
++    if ioapicMmio <> mmioOf 0L && idx >= 0 && idx <= ioapicMaxRedir then
+         let pol = if activeLow = 1 then 1 <<< 13 else 0
+         let trig = if level = 1 then 1 <<< 15 else 0
+         ioapicWrite (0x10 + idx * 2) (1 <<< 16)                 // mask while editing

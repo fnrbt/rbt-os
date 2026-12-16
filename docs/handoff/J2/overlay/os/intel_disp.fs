@@ -116,6 +116,7 @@ let mdPipeWellOn (pipe: int) =
 // Combo PHYs (icl_combo_phys_init).  ADL-S: A..E, PHY_MISC only on A,
 // masters A and D.  ADL-P: A, B, PHY_MISC on both, master A.
 // ----------------------------------------------------------------------------
+[<Immutable>]   // RC.md 9.3: filled by its initialiser, never written
 let mdPhyBases : int[] = [| 0x162000; 0x6C000; 0x160000; 0x161000; 0x16B000 |]
 let mdPhyBase (phy: int) = mdPhyBases.[phy]
 let mdPhyCount () = (mdI ()).ComboPhys

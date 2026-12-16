@@ -1,0 +1,2 @@
+2026-12-16: user said no mdai (remote pool) use after 09:00 without asking -> no --remote-ok
+L's LU lesson: one INTR_IN in flight loses HCI-equivalent reports under load; keep >=4 INTR_IN + BULK_IN queued, each own buf, requeue in completion order

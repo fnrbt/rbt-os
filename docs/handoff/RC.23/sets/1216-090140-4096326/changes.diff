@@ -1,0 +1,56 @@
+--- a/docs/handoff/RBT/OS_TRACKS.txt
++++ b/docs/handoff/RBT/OS_TRACKS.txt
+@@ -28,6 +28,20 @@
+    9-11 gcCollect, gcSafePoint, gcPolicy                           -> "rt-gc", after M2, M3               (RB8 + M)
+    12-13 cleanerAdd, cleanersDrain                                 -> "rt-cleaners", after M3             (RB8 + M)
+   Also open until rt-gc: ipc.fs gcSafePoint/gcPolicy shadow rt's names for later files (rename in rt-gc or earlier).
++
++TEMPORARY FILES (RC.23; line ratchet in docs/handoff/RC/temp_baseline.txt, enforced by check_hw_abstraction.sh; gone by S5)
++  os/rt_heap.fs     runtime moved verbatim out of ipc.fs by M8 (heap policy/resize, GC shim, spawn graph copy, cleaner scan).
++                    Owner RB3 + RB8 (rt). Folds into rt.fs after M7a (it depends on the buf API until then).
++  os/pci_compat.fs  MSI-X compat (old msixEnable/msixSetEntry/msixUnmask) right after dev.fs. Owner RB8. Every function is
++                    tagged `// RC-COMPAT: <caller tracks>` and deleted when its last caller moves to dev.fs msixOn/msixSetVector.
++
++LAYER CONVENTIONS ADDED 2026-12-16 (RC.20-RC.22)
++  - KPtr offsets/lengths are int<bytes> (kAddL/kDiff int64<bytes>) in every signature; plain int only inside layer bodies.
++    Driver call sites: run scripts/retype_offsets.py FILE, then fix the REVIEW lines (give the variable <bytes> at its source).
++  - Layer internals are named lyr*; using one outside the layer fails the lint.
++  - Outside the layer, #if/#elif may test ADDR64 only (no RBT/FSC_INT32/compiler defines).
++  - Deadline is opaque outside time.fs: only pass it to/return it from time.fs functions (no int64 d, arithmetic, compares).
++  - time.fs panics if read before kernel.fs hands over the TSC calibration (timeSetTscPerUs).
+ 
+ FOR ALL OS TRACKS: rbt-compiler switch (2026-12-16 05:40, user: "rc's plan can take precedence over all os work")
+ The OS moves from fsc to ../rbt-compiler; the plan is in docs/handoff/RBT/PLAN.txt (this repo copy is authoritative; the scratch copy is retired). Switch work gets build/VM priority over everything else.
+--- a/docs/handoff/RC/temp_baseline.txt
++++ b/docs/handoff/RC/temp_baseline.txt
+@@ -0,0 +1,4 @@
++# Temporary files (track RC): non-blank, non-comment line counts may only go down; all must reach 0 (file deleted) by S5.
++# file	max_lines	owner	folds into / deleted when
++os/rt_heap.fs	900	RB3/RB7(RB8)	folds into rt.fs after M7a (M8 moved it out of ipc.fs verbatim)
++os/pci_compat.fs	150	RB7(RB8)	each RC-COMPAT function deleted when its last caller ports to dev.fs
+--- a/scripts/check_hw_abstraction.sh
++++ b/scripts/check_hw_abstraction.sh
+@@ -14,7 +14,7 @@
+ cd "${HW_ROOT:-$(dirname "$0")/..}"
+ BASE=${HW_BASELINE:-docs/handoff/RC/hw_baseline.tsv}
+ # Layer files (OS layer v1, docs/handoff/RC/layer/v1/README.txt) plus the page allocator.
+-ALLOW='^os/(rc_attrs|units|raw|addr|addr_k|time|mem|hw|rt_str|rt_boot|rt|stubs|dma|dev|page)\.fs$'
++ALLOW='^os/(rc_attrs|units|raw|addr|addr_k|time|mem|hw|rt_str|rt_boot|rt|rt_heap|stubs|dma|dev|pci_compat|page)\.fs$'
+ PAT='\b(ptrRead(8|16|32|64)|ptrWrite(8|16|32|64)|objAddr|cpuRdtsc|structAt)\b'
+ count() { grep -v '^\s*//' "$1" | grep -oE "$PAT" | wc -l; }
+ mapfile -t F < <(grep -v '^\s*#' os/files.txt | grep -v '^\s*$' | grep '^os/')
+@@ -64,5 +64,14 @@
+ hb=$(grep -oE '^[0-9]+' docs/handoff/RC/hook_baseline.txt 2>/dev/null | head -1); hb=${hb:-0}
+ echo "RC-HOOK lines: $hooks (baseline $hb)"
+ [ "$hooks" -le "$hb" ] || { echo "FAIL: RC-HOOK lines $hooks > baseline $hb (hooks may only go down; enforced even with --report)"; hookfail=1; }
++# Temporary files (rt_heap.fs: runtime moved out of ipc.fs by M8; pci_compat.fs: MSI-X compat): line ratchet in
++# docs/handoff/RC/temp_baseline.txt, enforced even with --report; each must be gone by S5.
++while IFS=$'\t' read -r tf tmax _; do
++  case "$tf" in ''|\#*) continue;; esac
++  [ -f "$tf" ] || continue
++  tn=$(grep -vE '^\s*(//|$)' "$tf" | wc -l)
++  echo "temporary $tf: $tn lines (max $tmax)"
++  [ "$tn" -le "$tmax" ] || { echo "FAIL: temporary $tf grew to $tn lines > $tmax (may only shrink; RC owns the baseline)"; hookfail=1; }
++done < <(cat docs/handoff/RC/temp_baseline.txt 2>/dev/null)
+ [ "${hookfail:-0}" -eq 0 ] || exit 1
+ if [ $fail -eq 0 ]; then echo "PASS: no file above its baseline"; elif [ "${1:-}" = "--report" ]; then echo "REPORT: files above baseline (not enforced yet)"; else exit 1; fi

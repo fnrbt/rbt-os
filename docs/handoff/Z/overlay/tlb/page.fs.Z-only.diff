@@ -1,0 +1,121 @@
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackZ/page.fs.rc29b	2026-12-16 10:19:36.216253702 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackZ/tlbfull/os/page.fs	2026-12-16 10:19:41.471464539 -0800
+@@ -310,7 +310,7 @@
+ // A map call never returns a mapping with other attributes than requested: a present PTE is rewritten, a
+ // large page with other caching is split first. Rewriting a present mapping leaves stale TLB entries on
+ // other CPUs; once APs are up (pageNoteSmpUp) that needs an all-CPU TLB shootdown, which is data plus layer
+-// code (vector, ack counter; track Z), never a registered closure. Until it exists such a change panics.
++// code (vector, ack counter; track Z: lyrPageShootdown below), never a registered closure.
+ let lyrPageCacheBits = 0x18L                      // PWT | PCD (PAT index bits 0-1; PAT bit 2 is left at 0)
+ let mutable lyrPageSmpUp = false
+ let mutable lyrPageChangedPresent = false
+@@ -382,6 +382,54 @@
+         kWr64 pt ((pti * 8) * 1<bytes>) nw
+         1
+ 
++// ---- all-CPU TLB shootdown (track Z) ----
++// Data plus layer code, no registered closure (any proc may map; the user's rule: no proc calls
++// another's closures). ap.fs registers, before the first SIPI: an IDT vector whose ISR (stubs.fs
++// isrTlbFlushStub) flushes that CPU's whole TLB (PGE toggle + CR3 reload) and increments the ack
++// counter, the counter block, and the CPU count (1 until the APs have checked in; then all of them).
++// Ack block (raw, one page from ap.fs): +0 ack counter (ISRs: lock inc), +8 shootdown lock.
++// The lock is spun with interrupts as the caller has them (normally on), so a CPU waiting for it
++// still acks the holder's IPI; a CPU spinning with interrupts off cannot ack, and after 100 ms the
++// sender panics naming how many CPUs are missing.
++let mutable lyrPageTlbVector = 0<vector>
++let mutable lyrPageTlbAck : KPtr = kptrNull
++let mutable lyrPageTlbCpus = 1
++/// Register the shootdown: vector (its ISR installed), ack block, online CPUs (including this one).
++let pageSetTlbShootdown (v: int<vector>) (ack: KPtr) (cpus: int) =
++    lyrPageTlbVector <- v
++    lyrPageTlbAck <- ack
++    lyrPageTlbCpus <- cpus
++let rec lyrPageTlbLock (ack: KPtr) =
++    if kXchg64 ack 8<bytes> 1L <> 0L then
++        cpuRelax ()
++        lyrPageTlbLock ack
++/// Spin until the counter reaches `target` (0 = all acked) or the deadline passes (missing acks).
++let rec lyrPageTlbWait (ack: KPtr) (target: int64) (dl: Deadline) : int64 =
++    let missing = target - kRd64 ack 0<bytes>
++    if missing <= 0L then 0L
++    elif deadlinePassed dl then missing
++    else
++        cpuRelax ()
++        lyrPageTlbWait ack target dl
++/// Make every other online CPU flush its TLB; returns once all have acked (this CPU already flushed).
++let lyrPageShootdown () =
++    let ack = lyrPageTlbAck
++    if ack = kptrNull then
++        kernelPanic "[PAGE] a present mapping changed attributes with APs up and no TLB shootdown registered"
++    elif lyrPageTlbCpus > 1 then
++        lyrPageTlbLock ack
++        let target = kRd64 ack 0<bytes> + int64 (lyrPageTlbCpus - 1)
++        let sent = lapicIpiOthers lyrPageTlbVector
++        let missing = if sent then lyrPageTlbWait ack target (deadlineInMs 100L<ms>) else int64 (lyrPageTlbCpus - 1)
++        kWr64 ack 8<bytes> 0L
++        if missing > 0L then
++            putS "[PAGE] TLB shootdown: "
++            putd (int missing)
++            putS " of "
++            putd (lyrPageTlbCpus - 1)
++            putS " CPUs did not ack within 100 ms (interrupts off?)\n"
++            kernelPanic "[PAGE] TLB shootdown not acked"
++
+ /// Identity-map [p, p+bytes) with PTE flags (1 = mapped, 0 = out of page-table memory); flushes the TLB.
+ let lyrPageMapRange (p: PAddr) (bytes: int) (flags: int64) : int =
+     lyrPageChangedPresent <- false
+@@ -395,8 +443,7 @@
+         a <- a + pageSizeL
+     pageWpRestore wp
+     lyrPageFlushLocal ()                            // also after a partial map
+-    if lyrPageChangedPresent && lyrPageSmpUp then
+-        kernelPanic "[PAGE] a present mapping changed attributes with APs up and no TLB shootdown yet"
++    if lyrPageChangedPresent && lyrPageSmpUp then lyrPageShootdown ()
+     lyrPageChangedPresent <- false
+     ok
+ 
+@@ -455,8 +502,8 @@
+         a <- a + pageSizeL
+     hit
+ 
+-/// Remove the identity mapping of [p, p+bytes): PTEs cleared, this CPU flushed; with APs up the same
+-/// shootdown rule as a changed mapping applies (panic until the all-CPU shootdown exists). (RC.29)
++/// Remove the identity mapping of [p, p+bytes): PTEs cleared, this CPU flushed; with APs up every other
++/// CPU too (lyrPageShootdown), like a changed mapping. (RC.29; shootdown: track Z)
+ let pageUnmapRangeP (p: PAddr) (bytes: int) =
+     lyrPageChangedPresent <- false
+     let finish = pageAlignUp (int64 p + int64 bytes)
+@@ -467,26 +514,23 @@
+         a <- a + pageSizeL
+     pageWpRestore wp
+     lyrPageFlushLocal ()
+-    if lyrPageChangedPresent && lyrPageSmpUp then
+-        kernelPanic "[PAGE] a present mapping was removed with APs up and no TLB shootdown yet"
++    if lyrPageChangedPresent && lyrPageSmpUp then lyrPageShootdown ()
+     lyrPageChangedPresent <- false
+ 
+ /// Make the one page at p a stack guard: its PTE is cleared so an overflow into it faults. bytes must be
+-/// exactly one page (anything else panics). Unlike pageUnmapRangeP it skips the all-CPU shootdown rule, and
+-/// that is correct ONLY because:
+-///  (a) the guard frame stays allocated and is never reused until it is remapped (rtProcReap remaps it with
+-///      pageMapIdentityRangeWbP before freeing), so no other data can live behind a stale translation;
+-///  (b) a stale TLB entry on another CPU only delays detection of an overflow on that CPU; the stack canary
+-///      still catches it.
+-/// RC-SHOOTDOWN: once Z's TLB shootdown set lands, this routes through the normal shootdown path (Z's set
+-/// makes that switch). (RC.29, main 2026-12-16; RB3.6 proc stacks)
++/// exactly one page (anything else panics). With APs up every other CPU is flushed too (lyrPageShootdown,
++/// the same path as pageUnmapRangeP), so an overflow into the guard faults on every CPU at once. The guard
++/// frame stays allocated until rtProcReap remaps it (pageMapIdentityRangeWbP) before freeing.
++/// (RC.29, main 2026-12-16; RB3.6 proc stacks; shootdown: track Z)
+ let pageGuardP (p: PAddr) (bytes: int) =
+     if bytes <> int pageSizeL || int64 p &&& (pageSizeL - 1L) <> 0L then
+         kernelPanic "[PAGE] pageGuardP takes exactly one aligned page"
++    lyrPageChangedPresent <- false
+     let wp = pageWpOff ()
+     lyrPageUnmap4k p
+     pageWpRestore wp
+     lyrPageFlushLocal ()
++    if lyrPageChangedPresent && lyrPageSmpUp then lyrPageShootdown ()
+     lyrPageChangedPresent <- false
+ 
+ /// Identity-map [p, p+bytes) uncached, for device registers (1 = mapped, 0 = out of page-table memory).

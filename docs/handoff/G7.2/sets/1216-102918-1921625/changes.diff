@@ -1,0 +1,741 @@
+--- a/fakegpu/Core/Cs.fs
++++ b/fakegpu/Core/Cs.fs
+@@ -443,8 +443,11 @@
+     let spaceOf (ggttBit: bool) = if ggttBit && priv () then Ggtt else e.Space
+     let pphwsp () = e.Lrca
+     let hwsp () = uint64 (g.U32(e.Reg RING_HWS_PGA) &&& 0xFFFFF000u)
++    // CS-relative (MMIO remap / "add CS MMIO start offset", DW0 bit 19): the
++    // offset is relative to the engine's 16 KiB MMIO range, which on the video
++    // engines includes the HuC block (vcs0 HUC_STATUS2 = 0x1C0000 + 0x23B0).
+     let regAddr (dw: uint32) (csRel: bool) =
+-        if csRel then base' + int (dw &&& 0xFFCu) else int (dw &&& 0x7FFFFCu)
++        if csRel then base' + int (dw &&& 0x3FFCu) else int (dw &&& 0x7FFFFCu)
+     let readReg (r: int) = if regOk g r then g.ReadReg r else 0u
+     let writeReg (r: int) (v: uint32) =
+         if not (regOk g r) then ()
+--- a/fakegpu/Core/FakeGpu.Core.fsproj
++++ b/fakegpu/Core/FakeGpu.Core.fsproj
+@@ -42,6 +42,8 @@
+     <Compile Include="Media/AvcTables.fs" />
+     <Compile Include="Media/AvcBits.fs" />
+     <Compile Include="Media/AvcEnc.fs" />
++    <Compile Include="Media/AvcHdr.fs" />
++    <Compile Include="Media/Huc.fs" />
+     <Compile Include="Media/Vdbox.fs" />
+     <Compile Include="RenderFormatTable.fs" />
+     <Compile Include="RenderSurf.fs" />
+--- a/fakegpu/Core/Media/AvcHdr.fs
++++ b/fakegpu/Core/Media/AvcHdr.fs
+@@ -0,0 +1,223 @@
++/// AVC parameter-set and slice-header parsing for the VDBox PAK: the
++/// slice-header insert (MFX_PAK_INSERT_OBJECT with SliceHeaderIndicator) is
++/// rewritten with the first_mb_in_slice and slice_qp_delta the PAK actually
++/// codes, which in VDEnc mode the driver cannot know (iHD packs 0 for
++/// first_mb_in_slice; with HuC BRC the frame QP is chosen by the firmware
++/// after the header was packed).  ITU-T H.264 7.3.2.1, 7.3.2.2, 7.3.3.
++module FakeGpu.Media.AvcHdr
++
++open FakeGpu.Media.AvcBits
++
++/// MSB-first bit reader over bytes [startBit, endBit).
++type BitReader(d: byte[], startBit: int, endBit: int) =
++    let mutable pos = startBit
++    member _.Pos = pos
++    member _.Left = endBit - pos
++    member _.Bit() =
++        let b = if pos < endBit then int (d.[pos >>> 3] >>> (7 - (pos &&& 7))) &&& 1 else 0
++        pos <- pos + 1
++        b
++    member this.U(n: int) =
++        let mutable v = 0
++        for _ in 1 .. n do v <- (v <<< 1) ||| this.Bit()
++        v
++    member this.Ue() =
++        let mutable z = 0
++        while this.Bit() = 0 && z < 32 do z <- z + 1
++        let mutable v = 0
++        for _ in 1 .. z do v <- (v <<< 1) ||| this.Bit()
++        (1 <<< z) - 1 + v
++    member this.Se() =
++        let k = this.Ue()
++        if k &&& 1 = 1 then (k + 1) / 2 else -(k / 2)
++
++/// RBSP of a NAL unit payload: emulation_prevention_three_byte removed.
++let unescape (d: byte[]) =
++    let o = ResizeArray<byte>(d.Length)
++    let mutable zeros = 0
++    for b in d do
++        if zeros >= 2 && b = 3uy then zeros <- 0
++        else
++            o.Add b
++            zeros <- if b = 0uy then zeros + 1 else 0
++    o.ToArray()
++
++type Sps =
++    { Id: int
++      ChromaFormat: int
++      SeparateColourPlane: bool
++      Log2MaxFrameNum: int
++      PocType: int
++      Log2MaxPocLsb: int
++      DeltaPicOrderAlwaysZero: bool
++      FrameMbsOnly: bool }
++
++type Pps =
++    { Id: int
++      SpsId: int
++      Cabac: bool
++      BottomFieldPicOrder: bool
++      NumRefIdxL0Default: int
++      NumRefIdxL1Default: int
++      WeightedPred: bool
++      WeightedBipred: int
++      PicInitQp: int
++      DeblockCtl: bool
++      RedundantPicCnt: bool }
++
++let private skipScalingList (r: BitReader) (size: int) =
++    let mutable last = 8
++    let mutable next = 8
++    for _ in 1 .. size do
++        if next <> 0 then
++            let delta = r.Se()
++            next <- (last + delta + 256) % 256
++        if next <> 0 then last <- next
++
++/// seq_parameter_set_rbsp (the RBSP after the NAL header byte).
++let parseSps (rbsp: byte[]) : Sps option =
++    try
++        let r = BitReader(rbsp, 0, 8 * rbsp.Length)
++        let profile = r.U 8
++        r.U 8 |> ignore                                   // constraint flags + reserved
++        r.U 8 |> ignore                                   // level_idc
++        let id = r.Ue()
++        let mutable chroma = 1
++        let mutable sep = false
++        if List.contains profile [100; 110; 122; 244; 44; 83; 86; 118; 128; 138; 139; 134; 135] then
++            chroma <- r.Ue()
++            if chroma = 3 then sep <- r.Bit() = 1
++            r.Ue() |> ignore                              // bit_depth_luma_minus8
++            r.Ue() |> ignore                              // bit_depth_chroma_minus8
++            r.Bit() |> ignore                             // qpprime_y_zero_transform_bypass
++            if r.Bit() = 1 then                           // seq_scaling_matrix_present
++                for i in 0 .. (if chroma <> 3 then 7 else 11) do
++                    if r.Bit() = 1 then skipScalingList r (if i < 6 then 16 else 64)
++        let log2Fn = r.Ue() + 4
++        let pocType = r.Ue()
++        let mutable log2Poc = 0
++        let mutable dpoaz = false
++        if pocType = 0 then log2Poc <- r.Ue() + 4
++        elif pocType = 1 then
++            dpoaz <- r.Bit() = 1
++            r.Se() |> ignore
++            r.Se() |> ignore
++            let n = r.Ue()
++            for _ in 1 .. n do r.Se() |> ignore
++        r.Ue() |> ignore                                  // max_num_ref_frames
++        r.Bit() |> ignore                                 // gaps_in_frame_num_allowed
++        r.Ue() |> ignore
++        r.Ue() |> ignore
++        let fmo = r.Bit() = 1
++        Some { Id = id; ChromaFormat = chroma; SeparateColourPlane = sep; Log2MaxFrameNum = log2Fn
++               PocType = pocType; Log2MaxPocLsb = log2Poc; DeltaPicOrderAlwaysZero = dpoaz; FrameMbsOnly = fmo }
++    with _ -> None
++
++/// pic_parameter_set_rbsp, up to pic_init_qp (slice groups unsupported).
++let parsePps (rbsp: byte[]) : Pps option =
++    try
++        let r = BitReader(rbsp, 0, 8 * rbsp.Length)
++        let id = r.Ue()
++        let spsId = r.Ue()
++        let cabac = r.Bit() = 1
++        let bfpo = r.Bit() = 1
++        if r.Ue() <> 0 then None                          // num_slice_groups_minus1 (FMO)
++        else
++        let l0 = r.Ue() + 1
++        let l1 = r.Ue() + 1
++        let wp = r.Bit() = 1
++        let wbp = r.U 2
++        let qp = 26 + r.Se()
++        r.Se() |> ignore                                  // pic_init_qs
++        r.Se() |> ignore                                  // chroma_qp_index_offset
++        let dfc = r.Bit() = 1                             // deblocking_filter_control_present
++        r.Bit() |> ignore                                 // constrained_intra_pred
++        let rpc = r.Bit() = 1
++        Some { Id = id; SpsId = spsId; Cabac = cabac; BottomFieldPicOrder = bfpo; NumRefIdxL0Default = l0
++               NumRefIdxL1Default = l1; WeightedPred = wp; WeightedBipred = wbp; PicInitQp = qp; DeblockCtl = dfc; RedundantPicCnt = rpc }
++    with _ -> None
++
++/// Bit positions (relative to the slice header start, i.e. after the NAL
++/// header byte) of first_mb_in_slice's end, slice_qp_delta's extent and the
++/// header's end (anything after it in a packed header is alignment).
++type SliceHdrPos = { FirstMbEnd: int; QpStart: int; QpEnd: int; HdrEnd: int; PpsId: int }
++
++/// Walk slice_header() of a NAL with nal_unit_type `nalType` and nal_ref_idc
++/// `refIdc` up to slice_qp_delta (7.3.3).  Frame pictures only.
++let locateQp (d: byte[]) (startBit: int) (endBit: int) (nalType: int) (refIdc: int)
++             (spsOf: int -> Sps option) (ppsOf: int -> Pps option) : SliceHdrPos option =
++    try
++        let r = BitReader(d, startBit, endBit)
++        r.Ue() |> ignore                                  // first_mb_in_slice
++        let firstMbEnd = r.Pos - startBit
++        let st = r.Ue() % 5
++        let ppsId = r.Ue()
++        match ppsOf ppsId with
++        | None -> None
++        | Some pps ->
++        match spsOf pps.SpsId with
++        | None -> None
++        | Some sps ->
++        if not sps.FrameMbsOnly then None else
++        if sps.SeparateColourPlane then r.U 2 |> ignore
++        r.U sps.Log2MaxFrameNum |> ignore                 // frame_num
++        if nalType = 5 then r.Ue() |> ignore              // idr_pic_id
++        if sps.PocType = 0 then
++            r.U sps.Log2MaxPocLsb |> ignore
++            if pps.BottomFieldPicOrder then r.Se() |> ignore
++        elif sps.PocType = 1 && not sps.DeltaPicOrderAlwaysZero then
++            r.Se() |> ignore
++            if pps.BottomFieldPicOrder then r.Se() |> ignore
++        if pps.RedundantPicCnt then r.Ue() |> ignore
++        let isB = st = 1
++        let isP = st = 0 || st = 3
++        if isB then r.Bit() |> ignore                     // direct_spatial_mv_pred
++        let mutable nL0 = pps.NumRefIdxL0Default
++        let mutable nL1 = pps.NumRefIdxL1Default
++        if isP || isB then
++            if r.Bit() = 1 then
++                nL0 <- r.Ue() + 1
++                if isB then nL1 <- r.Ue() + 1
++        // ref_pic_list_modification (nal_unit_type 20/21 not handled)
++        let rplm () =
++            if r.Bit() = 1 then
++                let mutable idc = r.Ue()
++                while idc <> 3 do
++                    r.Ue() |> ignore
++                    idc <- r.Ue()
++        if st <> 2 && st <> 4 then rplm ()
++        if isB then rplm ()
++        // pred_weight_table
++        if (pps.WeightedPred && isP) || (pps.WeightedBipred = 1 && isB) then
++            r.Ue() |> ignore
++            let chroma = sps.ChromaFormat <> 0 && not sps.SeparateColourPlane
++            if chroma then r.Ue() |> ignore
++            let lists = if isB then [ nL0; nL1 ] else [ nL0 ]
++            for n in lists do
++                for _ in 1 .. n do
++                    if r.Bit() = 1 then (r.Se() |> ignore; r.Se() |> ignore)
++                    if chroma && r.Bit() = 1 then
++                        for _ in 1 .. 2 do (r.Se() |> ignore; r.Se() |> ignore)
++        // dec_ref_pic_marking
++        if refIdc <> 0 then
++            if nalType = 5 then (r.Bit() |> ignore; r.Bit() |> ignore)
++            elif r.Bit() = 1 then
++                let mutable op = r.Ue()
++                while op <> 0 do
++                    if op = 1 || op = 3 then r.Ue() |> ignore
++                    if op = 2 then r.Ue() |> ignore
++                    if op = 3 || op = 6 then r.Ue() |> ignore
++                    if op = 4 then r.Ue() |> ignore
++                    op <- r.Ue()
++        if pps.Cabac && st <> 2 && st <> 4 then r.Ue() |> ignore   // cabac_init_idc
++        let qs = r.Pos - startBit
++        r.Se() |> ignore
++        let qe = r.Pos - startBit
++        if st = 3 || st = 4 then
++            if st = 3 then r.Bit() |> ignore              // sp_for_switch_flag
++            r.Se() |> ignore                              // slice_qs_delta
++        if pps.DeblockCtl then
++            if r.Ue() <> 1 then (r.Se() |> ignore; r.Se() |> ignore)
++        if r.Left < 0 then None
++        else Some { FirstMbEnd = firstMbEnd; QpStart = qs; QpEnd = qe; HdrEnd = r.Pos - startBit; PpsId = ppsId }
++    with _ -> None
+--- a/fakegpu/Core/Media/DERIVED.md
++++ b/fakegpu/Core/Media/DERIVED.md
+@@ -51,10 +51,47 @@
+ | MFC_IMAGE_STATUS_CTRL 0x8B8, MFX_ERROR_FLAG 0x800 | 0: no panic, one pass, no errors. |
+ | MFX_MB_COUNT 0x868 | MBs coded so far. |
+ 
++## Slice header rewrite (VDEnc PAK)
++
++A slice-header insert (MFX_PAK_INSERT_OBJECT, SliceHeaderIndicator, VDEnc
++mode) is re-emitted by the PAK, not copied:
++
++| Field | Value coded | Why |
++|---|---|---|
++| first_mb_in_slice | the slice state's start MB | iHD packs 0 for VDEnc (codechal_encode_avc_base.cpp PackSliceHeader). |
++| slice_qp_delta | coded QP - (26 + pic_init_qp_minus26) | With HuC BRC the frame QP is chosen after the header was packed. |
++| trailing bits | dropped; cabac_alignment_one_bits re-emitted by the PAK | ffmpeg's packed headers end with the alignment ones, which would be wrong once slice_qp_delta changes length. |
++
++The coded QP in VDEnc mode is VDENC_IMG_STATE DW14 QpPrimeY (the value VDEnc
++codes the macroblocks with; HuC BRC rewrites it per frame), else the slice
++state's SliceQuantizationParameter.  The SPS / PPS needed to walk the header
++(7.3.3) come from the parameter-set inserts of the stream.  With CQP the
++rewrite reproduces the driver's header exactly.
++
++## HuC (HUC_* commands, AVC VDEnc BRC)
++
++| Item | Model | Source |
++|---|---|---|
++| HUC_STATUS2 (engine + 0x23B0) bit 6 | Set by HUC_IMEM_STATE when the HuC is authenticated (GEN11_HUC_KERNEL_LOAD_INFO bit 0), cleared by HUC_START with LastStreamObject. | iHD AvcVdencStoreHuCStatus2Register comment. |
++| HUC_STATUS (engine + 0x2000) | 0 after a kernel run (bit 31 re-encode never set: one PAK pass); bit 29 if the kernel could not run. | codechal_vdenc_avc.h REENCODE / ERROR masks. |
++| Kernel descriptor 4 (BRC init/reset) | Reads BrcInitDmem (rate, max rate, VBV size and initial fullness, frame rate, GOP P count, QP range, initial QP) into a private state in the history buffer (region 0). Reset keeps the rate history. | codechal_vdenc_avc_g12.cpp BrcInitDmem. |
++| Kernel descriptor 5 (BRC update) | Accounts the previous frame (DMEM FrameByteCount) against the VBV model, picks the frame QP, and copies the image-state batch (region 3, UPD_SLBB_Size bytes) to the second-level batch (region 6) with VDENC_IMG_STATE QpPrimeY set. | BrcUpdateDmem; HuCBrcUpdate regions 0/3/6. |
++| Rate controller | bits(QP) = C * 2^(-(QP-12)/6) with C tracked per picture type; GOP bit budget split I:P by the complexity ratio; frame target scaled by the VBV deviation from its initial fullness (x0.5..x1.5); QP step limited to +-6 per type, clamped to [MinQP, MaxQP]. | Derived: the firmware's algorithm is not public. Judged by bitrate within +-15% of the target (check.py). |
++| Other regions (VDEnc / PAK statistics, constant data) | Not read. | |
++
++The HuC firmware is a signed binary; the model does not execute it.
++
++## CS-relative register offsets
++
++MI_LOAD/STORE_REGISTER_* with DW0 bit 19 address the executing engine's
++16 KiB MMIO range: engine base + (offset & 0x3FFC).  iHD's IsRelativeMMIO
++masks with M_MMIO_MAX_RELATIVE_OFFSET 0x3FFF (mhw_mmio_g12.h), and its HuC
++status reads use relative 0x23B0 (vcs0 HUC_STATUS2 = 0x1C23B0).
++
+ ## Not modelled (reported as gt_unimplemented_cmd + engine hang)
+ 
+ - B slices.
+-- Non-AVC standards, decode (MFD), HuC (HUC_START) and SFC.
++- Non-AVC standards, decode (MFD), SFC; HuC kernels other than AVC BRC init/update.
+ 
+ ## Completion counter and GPRs
+ 
+--- a/fakegpu/Core/Media/Huc.fs
++++ b/fakegpu/Core/Media/Huc.fs
+@@ -0,0 +1,218 @@
++/// Gen12 VDBox HuC: the HUC_* commands of the video command streamer, the
++/// engine-relative HUC_STATUS / HUC_STATUS2 registers, and high-level
++/// emulation of the AVC VDEnc bitrate-control firmware kernels that
++/// intel-media-driver runs on it (kernel descriptor 4 = BRC init/reset,
++/// 5 = BRC update; codechal_vdenc_avc.cpp HuCBrcInitReset / HuCBrcUpdate,
++/// DMEM layouts in codechal_vdenc_avc_g12.cpp).
++///
++/// The firmware itself is a signed Intel binary; the model does not run it.
++/// It reproduces the interface: DMEM in, the per-region buffers, the
++/// second-level image-state batch out, the status registers, with its own
++/// rate controller (see DERIVED.md).
++module FakeGpu.Media.Huc
++
++open System
++open FakeGpu
++open FakeGpu.Ppgtt
++
++/// Engine-relative HuC registers (mhw_mmio_g12.h: vcs0 0x1C2000 / 0x1C23B0).
++let HUC_STATUS = 0x2000
++let HUC_STATUS2 = 0x23B0
++/// HUC_STATUS2 bit 6: VALID IMEM LOADED, set by HUC_IMEM_STATE, cleared by
++/// the hardware at the end of the workload (HUC_START with LastStreamObject).
++let HUC_STATUS2_IMEM_LOADED = 1u <<< 6
++/// GEN11_HUC_KERNEL_LOAD_INFO: bit 0 = HuC authenticated (Guc.fs).
++let private HUC_KERNEL_LOAD_INFO = 0xC1DC
++
++let KERNEL_BRC_INIT = 4u
++let KERNEL_BRC_UPDATE = 5u
++
++type HState() =
++    member val Desc = 0u with get, set
++    member val DmemVa = 0UL with get, set
++    member val DmemLen = 0 with get, set
++    member val Regions : uint64[] = Array.zeroCreate 16 with get, set
++    member val Runs = 0L with get, set
++
++let private addr48 (lo: uint32) (hi: uint32) = ((uint64 (hi &&& 0xFFFFu) <<< 32) ||| uint64 lo) &&& ~~~0x3FUL
++
++let private readBytes (mem: GtMem) (space: Space) (va: uint64) (n: int) =
++    let b = Array.zeroCreate<byte> n
++    mem.Read(space, va, b, 0, n) |> ignore
++    b
++
++// ----------------------------------------------------------- BRC model ----
++
++/// History buffer (region 0) layout of the model's BRC: firmware-private
++/// state, opaque to the driver, kept in the driver's buffer so it follows the
++/// encode context like the firmware's does.
++module private Hist =
++    let MAGIC = 0x43524246u                                   // "FBRC"
++    let Magic, Flags, Rate, MaxRate, BufSize, Fullness = 0, 1, 2, 3, 4, 5
++    let FrM, FrD, MinQp, MaxQp, InitQp, GopP = 6, 7, 8, 9, 10, 11
++    let Count, PrevType, PrevQp, CI, CP, LastQpI, LastQpP = 12, 13, 14, 15, 16, 17, 18
++    let InitFull = 19
++    let N = 20
++
++let private u32 (b: byte[]) (o: int) = BitConverter.ToUInt32(b, o)
++let private u16 (b: byte[]) (o: int) = int (BitConverter.ToUInt16(b, o))
++let private f32 (v: uint32) = BitConverter.Int32BitsToSingle(int v) |> float
++let private bitsOf (f: float) = uint32 (BitConverter.SingleToInt32Bits(float32 f))
++
++/// BrcInitDmem (codechal_vdenc_avc_g12.cpp) -> history.
++let private brcInit (mem: GtMem) (space: Space) (h: HState) (dmem: byte[]) (log: string -> unit) =
++    let hist = h.Regions.[0]
++    let s = Array.zeroCreate<uint32> Hist.N
++    s.[Hist.Magic] <- Hist.MAGIC
++    s.[Hist.Flags] <- uint32 (u16 dmem 4)
++    s.[Hist.Rate] <- u32 dmem 12
++    s.[Hist.MaxRate] <- u32 dmem 20
++    s.[Hist.BufSize] <- u32 dmem 24
++    s.[Hist.Fullness] <- u32 dmem 28
++    s.[Hist.InitFull] <- u32 dmem 28
++    s.[Hist.FrM] <- max 1u (u32 dmem 36)
++    s.[Hist.FrD] <- max 1u (u32 dmem 40)
++    s.[Hist.GopP] <- uint32 (u16 dmem 44)
++    s.[Hist.MinQp] <- uint32 (max 1 (u16 dmem 48))
++    s.[Hist.MaxQp] <- uint32 (min 51 (max 1 (u16 dmem 50)))
++    s.[Hist.InitQp] <- uint32 dmem.[76]
++    s.[Hist.LastQpI] <- 0u
++    s.[Hist.LastQpP] <- 0u
++    // BRC reset (BRCFunc 2) keeps the rate history of the stream
++    if dmem.[0] = 2uy then
++        let old = readBytes mem space hist (4 * Hist.N)
++        if u32 old 0 = Hist.MAGIC then
++            for i in [ Hist.Count; Hist.CI; Hist.CP; Hist.LastQpI; Hist.LastQpP; Hist.PrevType; Hist.PrevQp ] do
++                s.[i] <- u32 old (4 * i)
++    for i in 0 .. Hist.N - 1 do mem.Write32(space, hist + uint64 (4 * i), s.[i])
++    log ($"huc: brc init func={dmem.[0]} flags=0x{s.[Hist.Flags]:x} rate={s.[Hist.Rate]} max={s.[Hist.MaxRate]} buf={s.[Hist.BufSize]} full={s.[Hist.Fullness]} fps={s.[Hist.FrM]}/{s.[Hist.FrD]} gopP={s.[Hist.GopP]} qp=[{s.[Hist.MinQp]},{s.[Hist.MaxQp]}] init={s.[Hist.InitQp]}")
++
++/// Rate model: bits(qp) = C * 2^(-(qp - 12) / 6), C tracked per picture type.
++let private qpFor (c: float) (target: float) = 12.0 + 6.0 * Math.Log2(c / target)
++
++/// BrcUpdateDmem -> the frame QP; the image-state batch (region 3, one SLBB)
++/// is copied to region 6 with VDENC_IMG_STATE QpPrimeY set to it.
++let private brcUpdate (mem: GtMem) (space: Space) (h: HState) (dmem: byte[]) (log: string -> unit) =
++    let hist = h.Regions.[0]
++    let hb = readBytes mem space hist (4 * Hist.N)
++    if u32 hb 0 <> Hist.MAGIC then
++        log "huc: brc update without a brc init (history buffer not initialised)"
++        false
++    else
++    let s = Array.init Hist.N (fun i -> u32 hb (4 * i))
++    let frameBytes = u32 dmem 20                               // FrameByteCount (PAK output, previous frame)
++    let curType = int dmem.[331]                               // UPD_CurrFrameType_U8: 2 I, 0 P, 1/3 B
++    let pass = int dmem.[350]                                  // UPD_PAKPassNum_U8
++    let slbbSize = u16 dmem 376                                 // UPD_SLBB_Size_U16
++    let bpf = float s.[Hist.Rate] * float s.[Hist.FrD] / float s.[Hist.FrM]
++    let bufSize = max 1.0 (float s.[Hist.BufSize])
++    let mutable full = float (int s.[Hist.Fullness])
++    let mutable cI = f32 s.[Hist.CI]
++    let mutable cP = f32 s.[Hist.CP]
++    // account the previous frame (first pass only: a re-encode repeats it)
++    if pass = 0 && s.[Hist.Count] > 0u && s.[Hist.PrevType] <> 0u then
++        let actual = float frameBytes * 8.0
++        full <- min bufSize (full + bpf - actual)
++        let c = actual * Math.Pow(2.0, (float (int s.[Hist.PrevQp]) - 12.0) / 6.0)
++        if s.[Hist.PrevType] = 1u then cI <- (if cI > 0.0 then 0.5 * cI + 0.5 * c else c)
++        else cP <- (if cP > 0.0 then 0.5 * cP + 0.5 * c else c)
++    let isI = curType = 2
++    let gopP = float s.[Hist.GopP]
++    let ratio = if cI > 0.0 && cP > 0.0 then Math.Clamp(cI / cP, 1.5, 20.0) else 4.0
++    let target0 =
++        if gopP <= 0.0 then bpf
++        elif isI then bpf * (gopP + 1.0) * ratio / (ratio + gopP)
++        else bpf * (gopP + 1.0) / (ratio + gopP)
++    // steer the buffer back to its initial fullness (the HRD operating point
++    // the stream was configured with): over a run the average rate is the target
++    let dev = (full - float s.[Hist.InitFull]) / bufSize
++    let target = max (bpf / 8.0) (target0 * Math.Clamp(1.0 + dev, 0.5, 1.5))
++    let c = if isI then (if cI > 0.0 then cI elif cP > 0.0 then cP * 4.0 else 0.0)
++            else (if cP > 0.0 then cP elif cI > 0.0 then cI / 4.0 else 0.0)
++    let minQp, maxQp = int s.[Hist.MinQp], int s.[Hist.MaxQp]
++    let last = int (if isI then s.[Hist.LastQpI] else s.[Hist.LastQpP])
++    let qp0 =
++        if c > 0.0 then int (Math.Round(qpFor c target))
++        elif s.[Hist.InitQp] > 0u then int s.[Hist.InitQp]
++        else 26
++    let qp0 = if last > 0 then Math.Clamp(qp0, last - 6, last + 6) else qp0
++    let qp = Math.Clamp(qp0, minQp, maxQp)
++    // second-level image-state batch: region 3 (input) -> region 6 (output)
++    let src, dst = h.Regions.[3], h.Regions.[6]
++    if src = 0UL || dst = 0UL || slbbSize <= 0 then
++        log "huc: brc update without image-state regions"
++    else
++        let b = readBytes mem space src slbbSize
++        let mutable o = 0
++        let mutable fin = false
++        while not fin && o + 4 <= slbbSize do
++            let dw0 = u32 b o
++            if dw0 = 0u then o <- o + 4                        // MI_NOOP
++            elif dw0 >>> 23 = 0x0Au then fin <- true           // MI_BATCH_BUFFER_END
++            else
++                let len = 4 * (int (dw0 &&& 0xFFFu) + 2)
++                if dw0 >>> 16 = 0x7085u && o + 4 * 15 <= slbbSize then
++                    // VDENC_IMG_STATE DW14[7:0] QpPrimeY
++                    let v = (u32 b (o + 56) &&& ~~~0xFFu) ||| uint32 qp
++                    Buffer.BlockCopy(BitConverter.GetBytes v, 0, b, o + 56, 4)
++                o <- o + len
++        mem.Write(space, dst, b, 0, slbbSize) |> ignore
++    if pass = 0 then
++        s.[Hist.Count] <- s.[Hist.Count] + 1u
++        s.[Hist.PrevType] <- (if isI then 1u else 2u)
++        s.[Hist.PrevQp] <- uint32 qp
++        if isI then s.[Hist.LastQpI] <- uint32 qp else s.[Hist.LastQpP] <- uint32 qp
++        s.[Hist.Fullness] <- uint32 (int (Math.Round full))
++        s.[Hist.CI] <- bitsOf cI
++        s.[Hist.CP] <- bitsOf cP
++        for i in 0 .. Hist.N - 1 do mem.Write32(space, hist + uint64 (4 * i), s.[i])
++    log ($"huc: brc update frame={s.[Hist.Count]} type={curType} pass={pass} prevBytes={frameBytes} full={int full}/{int bufSize} target={int target} qp={qp}")
++    true
++
++// ------------------------------------------------------------ commands ----
++
++/// Apply one HUC_* command (opcode dw0[31:16] = 0x758x / 0x75Ax).
++let exec (g: Gpu) (h: HState) (mem: GtMem) (space: Space) (base': int) (c: uint32[]) (len: int)
++         (log: string -> unit) : FakeGpu.Compute.Outcome =
++    let at (i: int) = if i < len then c.[i] else 0u
++    match c.[0] >>> 16 with
++    | 0x7580u -> FakeGpu.Compute.Done 0L                      // HUC_PIPE_MODE_SELECT
++    | 0x7581u ->                                              // HUC_IMEM_STATE
++        h.Desc <- at 4 &&& 0xFFu
++        let st2 = g.U32(base' + HUC_STATUS2)
++        // the kernel only loads into an authenticated HuC
++        if g.U32 HUC_KERNEL_LOAD_INFO &&& 1u <> 0u && h.Desc <> 0u then
++            g.Put(base' + HUC_STATUS2, st2 ||| HUC_STATUS2_IMEM_LOADED)
++        else
++            g.Put(base' + HUC_STATUS2, st2 &&& ~~~HUC_STATUS2_IMEM_LOADED)
++            log ($"huc: HUC_IMEM_STATE descriptor {h.Desc} not loaded (HuC not authenticated)")
++        FakeGpu.Compute.Done 0L
++    | 0x7582u ->                                              // HUC_DMEM_STATE
++        h.DmemVa <- addr48 (at 1) (at 2)
++        h.DmemLen <- int (at 5 &&& 0x1FFC0u)
++        FakeGpu.Compute.Done 0L
++    | 0x7583u -> FakeGpu.Compute.Done 0L                      // HUC_IND_OBJ_BASE_ADDR_STATE
++    | 0x7584u ->                                              // HUC_VIRTUAL_ADDR_STATE: 16 x (lo, hi, attr)
++        h.Regions <- Array.init 16 (fun i -> addr48 (at (1 + 3 * i)) (at (2 + 3 * i)))
++        FakeGpu.Compute.Done 0L
++    | 0x75A0u -> FakeGpu.Compute.Done (int64 len)             // HUC_STREAM_OBJECT (BRC: dummy stream object)
++    | 0x75A1u ->                                              // HUC_START
++        let lastObj = at 1 &&& 1u <> 0u
++        let st2 = g.U32(base' + HUC_STATUS2)
++        let ok =
++            if st2 &&& HUC_STATUS2_IMEM_LOADED = 0u then
++                log "huc: HUC_START without a loaded kernel"
++                false
++            else
++                let dmem = readBytes mem space h.DmemVa (max 512 h.DmemLen)
++                h.Runs <- h.Runs + 1L
++                match h.Desc with
++                | d when d = KERNEL_BRC_INIT -> brcInit mem space h dmem log; true
++                | d when d = KERNEL_BRC_UPDATE -> brcUpdate mem space h dmem log
++                | d -> log ($"huc: kernel descriptor {d} not modelled"); false
++        // HUC_STATUS: bit 31 = re-encode needed (never: single pass), error bits clear
++        g.Put(base' + HUC_STATUS, if ok then 0u else (1u <<< 29))
++        if lastObj then g.Put(base' + HUC_STATUS2, g.U32(base' + HUC_STATUS2) &&& ~~~HUC_STATUS2_IMEM_LOADED)
++        // a BRC kernel run is ~100 us on the HuC
++        FakeGpu.Compute.Done 100_000L
++    | op -> FakeGpu.Compute.Unsupported ($"HuC command 0x{op:x4}")
+--- a/fakegpu/Core/Media/Vdbox.fs
++++ b/fakegpu/Core/Media/Vdbox.fs
+@@ -15,6 +15,7 @@
+ open FakeGpu.Ppgtt
+ open FakeGpu.Media.AvcBits
+ open FakeGpu.Media.AvcEnc
++open FakeGpu.Media.AvcHdr
+ 
+ // ------------------------------------------------------------------ trace ----
+ 
+@@ -160,6 +161,11 @@
+     member val Frame : obj = null with get, set
+     member val Frames = 0L with get, set
+     member val SlicesDone = 0L with get, set
++    /// VDENC_IMG_STATE QpPrimeY of the current picture (-1: none latched)
++    member val VImgQp = -1 with get, set
++    member val Sps = System.Collections.Generic.Dictionary<int, Sps>()
++    member val Pps = System.Collections.Generic.Dictionary<int, Pps>()
++    member val Huc = FakeGpu.Media.Huc.HState()
+ 
+ /// Result for the CS.
+ type Outcome = FakeGpu.Compute.Outcome
+@@ -192,26 +198,20 @@
+         b.Clear()
+ 
+ /// Exp-Golomb read helper over a byte array at a bit position.
+-type private BitReader(d: byte[], startBit: int, endBit: int) =
+-    let mutable pos = startBit
+-    member _.Pos = pos
+-    member _.Left = endBit - pos
+-    member _.Bit() =
+-        let b = if pos < endBit then int (d.[pos >>> 3] >>> (7 - (pos &&& 7))) &&& 1 else 0
+-        pos <- pos + 1
+-        b
+-    member this.Ue() =
+-        let mutable z = 0
+-        while this.Bit() = 0 && z < 32 do z <- z + 1
+-        let mutable v = 0
+-        for _ in 1 .. z do v <- (v <<< 1) ||| this.Bit()
+-        (1 <<< z) - 1 + v
++/// The QP the PAK codes the picture with: in VDEnc mode VDEnc decides the
++/// macroblock QP from VDENC_IMG_STATE QpPrimeY (which HuC BRC rewrites per
++/// frame); in MFX-only mode the slice state's SliceQuantizationParameter.
++let private codedQp (st: VState) =
++    if st.VdencMode <> 0u && st.VImgQp >= 0 then st.VImgQp
++    else int ((st.Slice.[3] >>> 16) &&& 0x3Fu)
+ 
+ /// MFX_PAK_INSERT_OBJECT: append the inline data (DataBitsInLastDW bits of
+ /// the last dword) to the bitstream, emulation-prevented from byte
+-/// SkipEmulByteCount on when EmulationFlag is set.  A slice-header insert
+-/// (SliceHeaderIndicator, VDEnc mode) gets first_mb_in_slice patched to the
+-/// slice start the slice state programs: iHD packs 0 there for VDEnc.
++/// SkipEmulByteCount on when EmulationFlag is set.  SPS / PPS inserts are
++/// parsed and kept.  A slice-header insert (SliceHeaderIndicator, VDEnc mode)
++/// is re-emitted with the hardware's first_mb_in_slice (the slice state's
++/// start; iHD packs 0 for VDEnc) and slice_qp_delta (the QP the PAK codes,
++/// which HuC BRC chooses after the driver packed the header).
+ let private insert (st: VState) (mem: GtMem) (space: Space) (c: uint32[]) (len: int) (log: string -> unit) =
+     let f = c.[1]
+     if f &&& 1u <> 0u then
+@@ -236,31 +236,59 @@
+     let w = st.Out
+     w.Ep <- emul
+     w.EpSkip <- if emul then skip else 0
+-    let isSliceHdr = f &&& (1u <<< 14) <> 0u && st.VdencMode <> 0u
++    let copy (a: int) (b: int) = for i in a .. b - 1 do w.Bit(int (data.[i >>> 3] >>> (7 - (i &&& 7))) &&& 1)
++    // locate the NAL header after a start code (none: raw payload)
++    let r = BitReader(data, startBit, totalBits)
++    let mutable zeros = 0
++    let mutable found = false
++    while not found && r.Left >= 8 do
++        let b = r.U 8
++        if b = 1 && zeros >= 2 then found <- true
++        zeros <- (if b = 0 then zeros + 1 else 0)
++    let nalPos = r.Pos
++    let nal = if found && r.Left >= 8 then r.U 8 else -1
++    let nalType, refIdc = nal &&& 0x1F, (nal >>> 5) &&& 3
++    let hdrEnd = nalPos + 8
++    // parameter sets (every NAL of the insert): remembered for slice-header parsing
++    let byteAt (bit: int) = BitReader(data, bit, bit + 8).U 8
++    let nBytes = (totalBits - startBit) / 8
++    let starts =
++        [ for k in 2 .. nBytes - 2 do
++            if byteAt (startBit + 8 * k) = 1 && byteAt (startBit + 8 * (k - 1)) = 0 && byteAt (startBit + 8 * (k - 2)) = 0 then
++                yield k + 1 ]                                // byte index of the NAL header
++    starts |> List.iteri (fun idx k ->
++        let t = byteAt (startBit + 8 * k) &&& 0x1F
++        if t = 7 || t = 8 then
++            let stop = if idx + 1 < starts.Length then starts.[idx + 1] - 3 else nBytes
++            let raw = Array.init (max 0 (stop - k - 1)) (fun m -> byte (byteAt (startBit + 8 * (k + 1 + m))))
++            let rbsp = if emul then raw else unescape raw
++            if t = 7 then (match parseSps rbsp with Some x -> st.Sps.[x.Id] <- x | None -> log "media: SPS insert not parsed")
++            else (match parsePps rbsp with Some x -> st.Pps.[x.Id] <- x | None -> log "media: PPS insert not parsed"))
++    let isSliceHdr = f &&& (1u <<< 14) <> 0u && st.VdencMode <> 0u && nal >= 0 && (nalType = 1 || nalType = 5)
+     if isSliceHdr then
+-        // start code + nal header, then ue(first_mb_in_slice)
+-        let r = BitReader(data, startBit, totalBits)
+-        let mutable zeros = 0
+-        let mutable found = false
+-        while not found && r.Left >= 8 do
+-            let mutable b = 0
+-            for _ in 1 .. 8 do b <- (b <<< 1) ||| r.Bit()
+-            if b = 1 && zeros >= 2 then found <- true
+-            zeros <- (if b = 0 then zeros + 1 else 0)
+-        if not found then
+-            log "media: slice header insert without a start code"
+-            for i in startBit .. totalBits - 1 do w.Bit(int (data.[i >>> 3] >>> (7 - (i &&& 7))) &&& 1)
+-        else
+-            let hdrEnd = r.Pos + 8                           // nal_unit_header
+-            for i in startBit .. hdrEnd - 1 do w.Bit(int (data.[i >>> 3] >>> (7 - (i &&& 7))) &&& 1)
++        // VDEnc PAK: first_mb_in_slice and slice_qp_delta are the hardware's
++        let first = int (st.Slice.[4] &&& 0x7FFFu)
++        let first = if first = 0 then int ((st.Slice.[4] >>> 24) &&& 0xFFu) * int ((st.Img.[2] &&& 0xFFu) + 1u) + int ((st.Slice.[4] >>> 16) &&& 0xFFu) else first
++        let spsOf k = match st.Sps.TryGetValue k with | true, v -> Some v | _ -> None
++        let ppsOf k = match st.Pps.TryGetValue k with | true, v -> Some v | _ -> None
++        copy startBit hdrEnd
++        match locateQp data hdrEnd totalBits nalType refIdc spsOf ppsOf with
++        | Some pos ->
++            let pps = (ppsOf pos.PpsId).Value
++            w.Ue first
++            copy (hdrEnd + pos.FirstMbEnd) (hdrEnd + pos.QpStart)
++            w.Se (codedQp st - pps.PicInitQp)
++            // the rest of the header; a packed header's trailing bits are its
++            // cabac_alignment_one_bits, which the PAK re-emits after the header
++            copy (hdrEnd + pos.QpEnd) (hdrEnd + pos.HdrEnd)
++            if not pps.Cabac then copy (hdrEnd + pos.HdrEnd) totalBits
++        | None ->
++            log "media: slice header not parsed (no SPS/PPS seen); only first_mb_in_slice patched"
+             let r2 = BitReader(data, hdrEnd, totalBits)
+             r2.Ue() |> ignore
+-            let first = int (st.Slice.[4] &&& 0x7FFFu)
+-            let first = if first = 0 then int ((st.Slice.[4] >>> 24) &&& 0xFFu) * int ((st.Img.[2] &&& 0xFFu) + 1u) + int ((st.Slice.[4] >>> 16) &&& 0xFFu) else first
+             w.Ue first
+-            for i in r2.Pos .. totalBits - 1 do w.Bit(int (data.[i >>> 3] >>> (7 - (i &&& 7))) &&& 1)
+-    else
+-        for i in startBit .. totalBits - 1 do w.Bit(int (data.[i >>> 3] >>> (7 - (i &&& 7))) &&& 1)
++            copy r2.Pos totalBits
++    else copy startBit totalBits
+     w.EpSkip <- 0
+     if w.ByteAligned then flushOut st mem space
+ 
+@@ -279,7 +307,7 @@
+     match kind with
+     | None -> Compute.Unsupported ($"AVC encode slice_type {sliceType} (B slices)")
+     | Some kind ->
+-    let qp = int ((sl.[3] >>> 16) &&& 0x3Fu)
++    let qp = codedQp st
+     let first = int ((sl.[4] >>> 24) &&& 0xFFu) * wMb + int ((sl.[4] >>> 16) &&& 0xFFu)
+     let next = int ((sl.[5] >>> 16) &&& 0x1FFu) * wMb + int (sl.[5] &&& 0x1FFu)
+     let last = sl.[6] &&& (1u <<< 19) <> 0u
+@@ -402,6 +430,7 @@
+         | 0x7082u -> "VDENC_REF_SURFACE_STATE"
+         | 0x7084u -> "VDENC_PIPE_BUF_ADDR_STATE"
+         | 0x7087u -> "VDENC_WALKER_STATE"
++        | 0x7085u -> "VDENC_IMG_STATE"
+         | _ -> name
+     match name with
+     | "MFX_PIPE_MODE_SELECT" ->
+@@ -415,6 +444,7 @@
+             st.SeBits <- 0L
+             st.QpSum <- 0
+             st.Frame <- null
++            st.VImgQp <- -1
+             Compute.Done 0L
+     | "MFX_SURFACE_STATE" ->
+         let id = int (c.[1] &&& 0xFu)
+@@ -436,5 +466,10 @@
+     | "VDENC_REF_SURFACE_STATE" -> st.VRef <- vdencSurf c 2; Compute.Done 0L
+     | "VDENC_PIPE_BUF_ADDR_STATE" -> st.VPipeBuf <- Array.sub c 0 len; Compute.Done 0L
+     | "VDENC_WALKER_STATE" -> encodeSlice g st mem space base' log
++    | "VDENC_IMG_STATE" ->
++        if len > 14 then st.VImgQp <- int (c.[14] &&& 0xFFu)
++        Compute.Done 0L
++    | _ when c.[0] >>> 16 >= 0x7580u && c.[0] >>> 16 <= 0x75AFu ->
++        FakeGpu.Media.Huc.exec g st.Huc mem space base' c len log
+     | n when n.EndsWith "OBJECT" || n = "HUC_START" || n = "SFC_FRAME_START" -> Compute.Unsupported n
+     | _ -> Compute.Done 0L                                     // other state: latched by HW, no model effect
+--- a/fakegpu/Core/Tests/Tests.fs
++++ b/fakegpu/Core/Tests/Tests.fs
+@@ -761,7 +761,10 @@
+     let lri (reg: uint32) (v: uint32) = [| (0x22u <<< 23) ||| 1u; reg; v |]
+     let lriRemap (reg: uint32) (v: uint32) = [| (0x22u <<< 23) ||| (1u <<< 19) ||| 1u; reg; v |]
+     h.W32(vcs + 0x80, 0x104000u)
++    h.W32(vcs + 0x23B0, 0x40u)                                // HUC_STATUS2 (engine-relative 0x23B0)
++    let srmRemap (reg: uint32) (va: uint32) = [| (0x24u <<< 23) ||| (1u <<< 19) ||| 2u; reg; va; 0u |]
+     let bb = Array.concat [ lri (uint32 vcs + 0x600u) 0x1234u
++                            srmRemap 0x23B0u 0x300u
+                             lriRemap 0x620u 0x5678u
+                             lri (uint32 vcs + 0x34u) 0x40u
+                             [| MI_BBE |] ]
+@@ -774,6 +777,8 @@
+     checkEq "vcs nonpriv gpr0 written" 0x1234u (h.R32 (vcs + 0x600))
+     checkEq "vcs nonpriv gpr4 written (remap)" 0x5678u (h.R32 (vcs + 0x620))
+     check "vcs nonpriv RING_TAIL dropped" (h.R32 (vcs + 0x34) <> 0x40u)
++    // CS-relative offsets cover the engine's 16 KiB range (HuC block at +0x2000)
++    checkEq "vcs srm remap HUC_STATUS2" 0x40u (r.VaGet 0x300)
+ 
+ /// ../gpu backend kernel q_global_id (IntelBackendTests): c[i] = a[i] * 3 + workgroupX,
+ /// local size 64 (4 SIMD16 threads), bindings a = BTI 0, c = BTI 1; per-thread CURBE
+--- a/fakegpu/multi/media/host.sh
++++ b/fakegpu/multi/media/host.sh
+@@ -47,6 +47,7 @@
+     esac
+ }
+ MEDIA_ALL="cqp-i26+cqp-ip26+cqp-ip18+cqp-ip40+cqp-cavlc+cqp-cbp+cqp-high+cqp-gop4"
++MEDIA_RC="cbr+vbr"
+ 
+ dev_check_available() {
+     fgpu_available || return 1
+@@ -58,6 +59,7 @@
+     [[ $MODE = linux ]] || { echo "media: Linux only"; return 77; }
+     local c list=$MEDIA_CASES
+     [[ $list = all ]] && list=$MEDIA_ALL
++    [[ $list = rc ]] && list=$MEDIA_RC
+     : >"$DEV_DIR/cases"
+     for c in ${list//+/ }; do
+         [[ $c = probe ]] && continue

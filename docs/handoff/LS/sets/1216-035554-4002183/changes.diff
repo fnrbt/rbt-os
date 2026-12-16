@@ -1,0 +1,239 @@
+--- a/os/ap.fs
++++ b/os/ap.fs
+@@ -873,6 +873,9 @@
+     if v = 255 then
+         putS ": "
+         putS panicMsg
++    if v = 255 && spinDeadlockAddr <> 0 then
++        putS " lock="
++        putx spinDeadlockAddr
+     putS " vector="
+     putd v
+     putS " err="
+@@ -1012,6 +1015,7 @@
+         ctxWrite64 72 panicGcStub
+         if panicCtx <> 0 then ptrWrite64 (panicCtx + 72) panicGcStub
+     panicHook <- fun m -> panicSoftware m
++    spinDeadlockHook <- fun m -> panicSoftware m
+ 
+ // ============================================================================
+ // Crash tests (QEMU: -fw_cfg name=opt/fsc/debug,string=<m>). Lower case =
+@@ -1180,3 +1184,73 @@
+             putS " yield pid="
+             putd pid
+             nl ()
++
++// ---------------------------------------------------------------------------
++// sync + waking Wrap (QEMU: -fw_cfg name=opt/fsc/syncwrap,string=<1..4>):
++// <digit> pairs of producer -> consumer -> sink. The consumer blocks in
++// sync on Wrap(Recv a, fun v -> ringTryWriteWake b v), so the Wrap function
++// takes schedLock whenever the sink sleeps on b; the producer writes a in
++// bursts with jitter, so a often fills while the consumer is between its
++// first trySync and the double-check. That double-check used to run trySync
++// (and the Wrap) under schedLock: self-deadlock, all CPUs stuck (I/N2).
++// Pair 0's sink prints "[SYNCWRAP] t=<s>s fwd=<n>" about every 10 s.
++// ---------------------------------------------------------------------------
++let mutable swFwd = 0
++let mutable swT0 = 0
++
++let rec swSpin (n: int) =
++    if n > 0 then
++        cpuPause ()
++        swSpin (n - 1)
++
++let rec swProducer (a: int) (n: int) =
++    let _ = ringTryWriteWake a n
++    swSpin ((n * 37) &&& 255)
++    if (n &&& 7) = 0 then
++        let _ = sync Never (tscPerUs * (50 + (n &&& 127)))
++        ()
++    swProducer a (n + 1)
++
++let rec swConsumer (a: int) (b: int) =
++    let fwd = fun v ->
++        let _ = ringTryWriteWake b v
++        v
++    let _ = sync (Wrap(Recv a, fwd)) (tscPerUs * 10000)
++    swConsumer a b
++
++let rec swSink (id: int) (b: int) (lastBeat: int) =
++    let r = sync (Recv b) (tscPerUs * 10000)
++    if r <> NOT_READY then swFwd <- swFwd + 1
++    let now = cpuRdtsc ()
++    if id = 0 && now - lastBeat > tscPerUs * 10000000 then
++        putS "[SYNCWRAP] t="
++        putd ((now - swT0) / (tscPerUs * 1000000))
++        putS "s fwd="
++        putd swFwd
++        nl ()
++        swSink id b now
++    else swSink id b lastBeat
++
++let swStartPair (id: int) =
++    let a = ringCreate 64
++    let b = ringCreate 64
++    if a <> 0 && b <> 0 then
++        let _ = spawn (fun () -> swSink id b (cpuRdtsc ()))
++        let _ = spawn (fun () -> swConsumer a b)
++        let _ = spawn (fun () -> swProducer a 1)
++        ()
++
++let syncWrapStart () =
++    let key = fwcfgFind "opt/fsc/syncwrap"
++    if key <> 0 then
++        fwcfgSel key
++        let d = fwcfgByte () - 0x30
++        if d > 0 && d <= 4 then
++            swT0 <- cpuRdtsc ()
++            let mutable i = 0
++            while i < d do
++                swStartPair i
++                i <- i + 1
++            putS "[SYNCWRAP] pairs="
++            putd d
++            nl ()
+--- a/os/base.fs
++++ b/os/base.fs
+@@ -77,14 +77,51 @@
+ 
+ // Allocation-free (no `let mutable`: fsc boxes mutable locals on the heap,
+ // and kernel/AP scheduler contexts have no collector).
++//
++// Self-deadlock detection: each CPU records the locks it holds (spinHeld, 8
++// slots per LAPIC ID). A CPU that has to wait for a lock it already holds
++// would spin forever (the locks are not reentrant), and the other CPUs then
++// pile up behind it: instead it panics at once, naming the lock (the report
++// shows the call chain). A lock is taken and released on the same CPU (the
++// scheduler lock hand-over stays on one CPU), so the record stays exact.
++let spinHeld : int[] = Array.zeroCreate 2048
++let mutable spinDeadlockAddr = 0
++let spinCpuBase () = (((ptrRead32 ((0xFEE <<< 20) + 0x20)) >>> 24) &&& 255) * 8
++
++let rec spinHeldFind (b: int) (v: int) (i: int) =
++    if i >= 8 then -1
++    elif spinHeld.[b + i] = v then i
++    else spinHeldFind b v (i + 1)
++
++let spinHeldAdd (lockAddr: int) =
++    let b = spinCpuBase ()
++    let i = spinHeldFind b 0 0
++    if i >= 0 then spinHeld.[b + i] <- lockAddr
++
++let spinHeldDel (lockAddr: int) =
++    let b = spinCpuBase ()
++    let i = spinHeldFind b lockAddr 0
++    if i >= 0 then spinHeld.[b + i] <- 0
++
++// kernelPanic is defined below: the wait path calls it through this hook
++let mutable spinDeadlockHook : string -> unit = fun _ -> ()
++
++let spinLockWait (lockAddr: int) =
++    if spinHeldFind (spinCpuBase ()) lockAddr 0 >= 0 then
++        spinDeadlockAddr <- lockAddr
++        spinDeadlockHook "spinlock self-deadlock: this CPU already holds the lock"
++    while cpuXchg64 lockAddr 1 <> 0 do
++        cpuPause ()
++
+ let spinLock (lockAddr: int) =
+     if lockAddr <> 0 then
+-        while cpuXchg64 lockAddr 1 <> 0 do
+-            cpuPause ()
++        if cpuXchg64 lockAddr 1 <> 0 then spinLockWait lockAddr
++        spinHeldAdd lockAddr
+ 
+ 
+ let spinUnlock (lockAddr: int) =
+     if lockAddr <> 0 then
++        spinHeldDel lockAddr
+         ptrWrite64 lockAddr 0
+         cpuMfence ()
+ 
+--- a/os/kernel.fs
++++ b/os/kernel.fs
+@@ -869,6 +869,7 @@
+ putS " guard="
+ putd schedAllocGuard
+ nl ()
++syncWrapStart ()
+ putS "[BSP] setting apReadyFlag\n"
+ apSignalReady ()
+ cpuMfence ()
+--- a/os/proc.fs
++++ b/os/proc.fs
+@@ -1405,6 +1405,20 @@
+     | Never -> ()
+     | WaitFlag addr -> ptrWrite32 (addr + 4) 0
+ 
++let evtSendReady (rb: int) =
++    let cap = ptrRead32Off rb 8
++    if ((ptrRead32 rb + 1) &&& (cap - 1)) <> ptrRead32Off rb 4 then 1 else 0
++
++let rec evtReady (evt: Event) : int =
++    match evt with
++    | Always _ -> 1
++    | Never -> 0
++    | Recv rb -> if ptrRead32 rb <> ptrRead32Off rb 4 then 1 else 0
++    | Send(rb, _) -> evtSendReady rb
++    | Choose(a, b) -> if evtReady a = 1 then 1 else evtReady b
++    | Wrap(inner, _) -> evtReady inner
++    | WaitFlag addr -> if ptrRead32 addr <> 0 then 1 else 0
++
+ // Blocking sync: tries event, if not ready, sleeps until woken
+ // Uses double-check pattern for ISR safety (WaitFlag)
+ // BSP: acquires schedLock, transfers to scheduler.
+@@ -1424,13 +1438,15 @@
+         spinLock schedLock
+         ptrWrite64 (d + procState) PROC_SLEEPING
+         registerWaiters evt myPid
+-        // Double-check: event may have become ready between trySync and registerWaiters
+-        let r2 = trySync evt
+-        if r2 <> NOT_READY then
++        // Double-check: event may have become ready between trySync and
++        // registerWaiters. Under schedLock only the pure probe; the real
++        // trySync (Wrap functions) runs after the unlock, and NOT_READY
++        // (another consumer won) just goes round again.
++        if evtReady evt = 1 then
+             clearWaiters evt
+             ptrWrite64 (d + procState) PROC_RUNNING
+             spinUnlock schedLock
+-            result <- r2
++            result <- trySync evt
+         else
+             if timeoutTsc > 0 then
+                 ptrWrite64 (d + procWakeDeadline) deadline
+--- a/scripts/test_os_sync_wrap.sh
++++ b/scripts/test_os_sync_wrap.sh
+@@ -0,0 +1,33 @@
++#!/usr/bin/env bash
++# Claimed test (track L): sync with a waking Wrap at -smp 4. fw_cfg
++# opt/fsc/syncwrap=2: two producer -> consumer -> sink chains; the consumer
++# blocks in sync on Wrap(Recv a, fun v -> ringTryWriteWake b v). syncBlock's
++# double-check used to run trySync (so the Wrap, which takes schedLock to
++# wake the sink) under schedLock: the CPU deadlocked on itself and all others
++# piled up behind it. Now the double-check is a pure probe (evtReady), and a
++# CPU re-taking a spinlock it holds panics ("spinlock self-deadlock") instead
++# of hanging. Requires the [SYNCWRAP] heartbeat to reach SW_S/2 seconds with
++# forwarded messages, and no panic.
++set -u
++ROOT=${ROOT:-$(pwd)}   # run from the repo root
++SW_S=${SW_S:-90}
++W="$ROOT/fakegpu/runs/test-os-sync-wrap-$$"
++rm -rf "$W"; mkdir -p "$W"
++WORKDIR=$W BACKEND_MODE=inqemu TRACE=0 TIMEOUT=$((SW_S + 60)) SMP=4 MACHINE=q35 MEMORY=2048 \
++  FW_CFG="name=opt/fsc/syncwrap,string=2" \
++  SEED_STATE=$ROOT/fakegpu/harness/reference/seed_gop_1024x768.json \
++  bash "$ROOT/scripts/run_fake_gpu_vfio_user.sh" > "$W/run.out" 2>&1 || true
++log=$W/fsc-fakegpu-vfio-qemu.log
++if [ ! -s "$log" ]; then tail -5 "$W/run.out"; echo "FAIL: no OS log"; exit 1; fi
++clean() { tr -d '\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g'; }
++if grep -aq "KERNEL PANIC" "$log"; then grep -a -A10 "KERNEL PANIC" "$log" | clean | head -12; echo "FAIL: panic"; exit 1; fi
++grep -aq "\[SMP\] 4 CPUs online" "$log" || { echo "FAIL: missing [SMP] 4 CPUs online"; exit 1; }
++grep -aq "\[SYNCWRAP\] pairs=2" "$log" || { echo "FAIL: syncwrap hook not started"; exit 1; }
++last=$(grep -a "\[SYNCWRAP\] t=" "$log" | clean | tail -1)
++echo "$last"
++t=$(echo "$last" | sed -n 's/.*t=\([0-9]*\)s.*/\1/p')
++f=$(echo "$last" | sed -n 's/.*fwd=\([0-9]*\).*/\1/p')
++if [ -z "$t" ] || [ "$t" -lt $((SW_S / 2)) ]; then echo "FAIL: heartbeat stopped (last t=${t:-none})"; exit 1; fi
++if [ -z "$f" ] || [ "$f" -lt 1000 ]; then echo "FAIL: too few forwarded messages (fwd=${f:-none})"; exit 1; fi
++echo "PASS: smp4 sync+waking Wrap ${t}s fwd=$f"
++rm -rf "$W"

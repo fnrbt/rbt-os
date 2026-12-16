@@ -1,0 +1,83 @@
+--- a/os/raw.fs
++++ b/os/raw.fs
+@@ -83,3 +83,37 @@
+ // ---- runtime (rt.fs and stubs.fs only) ----
+ let objAddr (x: 'a) : int64 = int64 (objAddr x)
+ let processSwitch (save: int64) (load: int64) (ctx: int64) = processSwitch (word save) (word load) (word ctx)
++let ctxBase () : int64 = int64 (ctxSelfAddr ())
++let ctxRead64 (off: int) : int64 = int64 (ctxRead64 off)
++let ctxWrite64 (off: int) (v: int64) = ctxWrite64 off (word v)
++
++#if RBT
++// ---- rbt native-host runtime (rt.fs and stubs.fs only; track RB3) ----
++// rbt-only intrinsics (os/rbt_prelude.fs, `// rbt-only`); fsc has no counterpart, so the fsc
++// bodies of rt.fs/stubs.fs never name these.
++/// rt_proc_entry / rt_closure_entry code addresses.
++let procEntryAddr () : int64 = procEntryAddr ()
++let closureEntryAddr () : int64 = closureEntryAddr ()
++/// A 28-byte arg-shifting thunk at dst entering rt_closure_entry with record {ctx; root index}.
++let closureThunkWrite (dst: int64) (record: int64) = closureThunkWrite dst record
++/// Raw machine code at `code`, SysV (RDI, RSI, RDX -> RAX). Must not re-enter the calling heap.
++let callRaw1 (code: int64) (a: int64) : int64 = rtCallRaw1 code a
++let callRaw2 (code: int64) (a: int64) (b: int64) : int64 = rtCallRaw2 code a b
++let callRaw3 (code: int64) (a: int64) (b: int64) (c: int64) : int64 = rtCallRaw3 code a b c
++/// The current heap's strong root table.
++let rootSet (index: int64) (v: 'a) = rtRootSet index v
++let rootClear (index: int64) = rtRootSet index 0L
++let rootGet<'a> (index: int64) : 'a = rtRootGet index
++/// Cleaner on owner (cookie into the fired list when it dies); 1, or 0 when the table is full.
++let cleanerAdd (owner: 'a) (cookie: int64) : int64 = rtCleanerAdd owner cookie
++/// Collect the current heap now; returns the live bytes.
++let gcCollect () : int64 = rtGcCollect ()
++/// Lay out a heap window; returns its ctx.
++let heapWindowInit (start: int64) (total: int64) (permSrc: int64) (permBytes: int64) (cleanerCap: int64) (roots: int64) : int64 =
++    rtHeapWindowInit start total permSrc permBytes cleanerCap roots
++/// Copy root (+ the module record restricted to slotSet; 0 = all) into the heap of dstCtx; the
++/// copy's ref there, 0 when it does not fit.
++let copyGraph (root: 'a) (dstCtx: int64) (slotSet: int64) : int64 = rtCopyGraph root dstCtx 0L slotSet
++/// The module slot set the front end passes with the [<HeapEntry>] argument f (forwarded by the caller).
++let heapEntrySlots ([<RcAttrs.HeapEntry>] f: 'a -> unit) : int64 = heapEntrySlots f
++#endif
+--- a/scripts/test_raw_rbt.sh
++++ b/scripts/test_raw_rbt.sh
+@@ -0,0 +1,40 @@
++#!/usr/bin/env bash
++# Claimed test (track RB3): os/raw.fs's `#if RBT` native-host wrappers (procEntryAddr, closureThunkWrite,
++# callRaw1..3, rootSet/rootGet/rootClear, cleanerAdd, gcCollect, heapWindowInit, copyGraph,
++# heapEntrySlots) compile with the pinned rbtc: rbt_prelude + rc_attrs + units + raw + a probe that calls
++# every wrapper through Raw (incl. a [<HeapEntry>] pass-through to Raw.heapEntrySlots for unit -> unit and
++# 'R -> unit entries), --kernel --define RBT --define ADDR64, nothing undefined.
++set -u
++R=$(cd "$(dirname "$0")/.." && pwd)
++if [ -z "${RBTC:-}" ] || [ ! -f "$RBTC" ]; then echo "FAIL: RBTC not set or missing (pinned rbtc required)"; exit 1; fi
++case "$RBTC" in *.dll) RUN=(dotnet "$RBTC") ;; *) RUN=("$RBTC") ;; esac
++W=$(mktemp -d -p "${TMPDIR:-$R/.cache}" rawrbt.XXXXXX) || exit 2
++trap 'rm -rf "$W"' EXIT
++cat > "$W/probe.fs" <<'FS'
++module RawRbtProbe
++open RcAttrs
++let spawnLike (dst: int64) ([<HeapEntry>] entry: unit -> unit) : int64 =
++    let run () = entry (); Raw.cli ()
++    Raw.copyGraph run dst (Raw.heapEntrySlots entry)
++let spawnWithLike (dst: int64) (root: 'R) ([<HeapEntry>] entry: 'R -> unit) : int64 =
++    let run () = entry root
++    Raw.copyGraph run dst (Raw.heapEntrySlots entry)
++let mutable counter = 0L
++let main (x: int64) : int64 =
++    let f (a: int64) = a + x
++    Raw.rootSet 3L f
++    let g : int64 -> int64 = Raw.rootGet 3L
++    let n = Raw.cleanerAdd [ 1; 2 ] 0x51L
++    let live = Raw.gcCollect ()
++    Raw.rootClear 3L
++    let t = if x > 1000L then (Raw.closureThunkWrite x x; Raw.callRaw1 x 1L + Raw.callRaw2 x 1L 2L + Raw.callRaw3 x 1L 2L 3L) else 0L
++    let c = if x > 1000L then spawnLike x (fun () -> counter <- counter + 1L) + spawnWithLike x 5L (fun v -> counter <- counter + v) + Raw.heapWindowInit x x x x x x else 0L
++    g 1L + n + (if live > 0L then 1L else 0L) + t + c + Raw.procEntryAddr () * 0L + Raw.closureEntryAddr () * 0L + Raw.ctxRead64 -24 * 0L + Raw.ctxBase () * 0L
++FS
++if (cd "$W" && "${RUN[@]}" -o "$W/p.rbo" --kernel --define ADDR64 --define RBT \
++      "$R/os/rbt_prelude.fs" "$R/os/rc_attrs.fs" "$R/os/units.fs" "$R/os/raw.fs" "$W/probe.fs") > "$W/out.txt" 2>&1 \
++   && grep -q '^undefined:' "$W/out.txt" && [ -s "$W/p.rbo" ]    && ! awk '/^undefined:/{f=1;next} f&&NF&&!/^\[/' "$W/out.txt" | grep -q .; then
++  echo "PASS: rbtc compiles raw.fs's RBT wrappers (nothing undefined)"
++else
++  grep -v jit-codegen "$W/out.txt" | tail -15; echo "FAIL: test_raw_rbt"; exit 1
++fi

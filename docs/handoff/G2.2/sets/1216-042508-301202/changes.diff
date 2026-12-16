@@ -1,0 +1,46 @@
+--- a/fakegpu/harness/check_all.sh
++++ b/fakegpu/harness/check_all.sh
+@@ -24,7 +24,7 @@
+ #                  device: gpu nvme ahci xhci-kbd nic touchpad (quick tier)
+ #   os-kvm-smp1/smp4/mdai-smp4  full tier: OS boot under real KVM (-cpu host;
+ #                  local nested KVM and the mdai pool): console + ring-3 heartbeat
+-#   igt-kms-adls/adlp, gem, igt-gem-bat, gpupm, igt-pm-adlp/adls   full tier: GPU-area regression
++#   igt-kms-adls/adlp, gem, igt-gem-bat, gpupm, igt-pm-adlp/adls, igt-rps-adls, igt-freq-adlp   full tier: GPU-area regression
+ #                  boots (Linux; IGT kms lists on ADL-S/ADL-P, G3 GEM, G2 PM)
+ #   multi-*        full tier: pc variant, dual-pipe / 4K GPU sets, storage,
+ #                  nic and touchpad alone.  Unbuilt device models are SKIP.
+@@ -377,6 +377,8 @@
+     run_item gpupm          w_multi_linux q35 "gpupm"
+     run_item igt-pm-adlp    w_multi_linux q35 "igt:pm_s2idle_adlp,platform=adl-p,seed=laptop_edp_1920x1080,sleep=s2idle,timeout=240"
+     run_item igt-pm-adls    w_multi_linux q35 "igt:pm_s3_adls,sleep=deep,timeout=240"
++    run_item igt-rps-adls   w_multi_linux q35 "igt:pm_rps_adls,timeout=240"
++    run_item igt-freq-adlp  w_multi_linux q35 "igt:pm_freq_adlp,platform=adl-p,seed=laptop_edp_1920x1080,timeout=240"
+     # OS under real KVM (L owns the ring-3 #GP under -cpu host: registered known failure)
+     run_item os-kvm-smp1      w_os_kvm 1 local
+     run_item os-kvm-smp4      w_os_kvm 4 local
+--- a/fakegpu/multi/igt/lists/pm_freq_adlp.txt
++++ b/fakegpu/multi/igt/lists/pm_freq_adlp.txt
+@@ -0,0 +1,9 @@
++# ADL-P GT frequency under GuC SLPC and RC6 under GuC control (GUCRC), i915
++# at its defaults.  *reset entries force GPU resets (igt_force_gpu_reset): allow_hang.  Owner: G2.
++i915_pm_freq_api@freq-basic-api
++i915_pm_freq_api@freq-reset allow_hang
++i915_pm_freq_api@freq-reset-multiple allow_hang
++i915_pm_rps@waitboost
++i915_pm_rps@reset allow_hang
++i915_pm_rc6_residency@rc6-accuracy
++i915_pm_rc6_residency@rc6-fence
+--- a/fakegpu/multi/igt/lists/pm_rps_adls.txt
++++ b/fakegpu/multi/igt/lists/pm_rps_adls.txt
+@@ -0,0 +1,11 @@
++# ADL-S GT frequency (host RPS) and RC6 with i915 at its defaults.  Owner: G2.
++# Not here until G3's spinner-retire race is fixed (hangs ~50%):
++#   i915_pm_rps@waitboost, i915_pm_rps@thresholds*
++i915_pm_rps@basic-api
++i915_pm_rps@min-max-config-idle
++i915_pm_rps@min-max-config-loaded
++i915_pm_rc6_residency@rc6-accuracy
++i915_pm_rc6_residency@rc6-fence
++# 512 MiB objects: the guest OOMs at 2 GiB.
++i915_pm_rps@fence-order mem=4096
++i915_pm_rps@engine-order mem=4096

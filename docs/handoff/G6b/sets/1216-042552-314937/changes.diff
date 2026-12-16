@@ -1,0 +1,44 @@
+--- a/fakegpu/Core/DeviceState.fs
++++ b/fakegpu/Core/DeviceState.fs
+@@ -337,7 +337,7 @@
+             // DSM in use (the base follows the guest's top of low RAM).
+             let size = uint64 mb * 0x100000UL
+             s.Ggtt |> Array.map (fun (page, phys) ->
+-                if phys >= recorded && phys < recorded + size then page, g.Opts.StolenBase + (phys - recorded)
++                if not (Mem.isLocal phys) && phys >= recorded && phys < recorded + size then page, g.Opts.StolenBase + (phys - recorded)
+                 else page, phys)
+         | _ when g.Opts.StolenMb > 0 && int64 s.Ggtt.Length <= stolenPages ->
+             s.Ggtt |> Array.sortBy fst |> Array.mapi (fun i (page, _) -> page, g.Opts.StolenBase + uint64 i * 4096UL)
+@@ -345,7 +345,12 @@
+     for (page, phys) in ggttPages do
+         g.Ggtt.[page] <- phys
+         let pte = int64 I915_GGTT_BASE + page * int64 I915_GGTT_PTE_SIZE
+-        if pte + 8L <= g.Bar0Len then g.Bar0.PutU64(int pte, phys ||| I915_GGTT_PTE_VALID)
++        // g.Ggtt holds resolved addresses (Mem.LocalTag for LMEM); the PTE is
++        // what the driver wrote: LMEM offset | GEN12_GGTT_PTE_LM | valid.
++        let raw =
++            if Mem.isLocal phys then (phys &&& ~~~Mem.LocalTag) ||| I915_GGTT_PTE_LM ||| I915_GGTT_PTE_VALID
++            else phys ||| I915_GGTT_PTE_VALID
++        if pte + 8L <= g.Bar0Len then g.Bar0.PutU64(int pte, raw)
+     for (a, b) in s.Dpcd do if a < g.Dpcd.Length then g.Dpcd.[a] <- b
+     g.DpcdTrained <- s.LinkTrained
+     match s.Ext, g.Ext with
+--- a/fakegpu/Core/Tests/Tests.fs
++++ b/fakegpu/Core/Tests/Tests.fs
+@@ -2091,6 +2091,16 @@
+     u.AdvanceTo(u.Now + 3L * frame)
+     let n = gu.Pipes.[0].VblanksDone
+     check ("dg2: ~1 vblank per frame after clock-on (" + string n + ")") (n >= 2L && n <= 4L)
++    // An LMEM GGTT mapping survives dump -> seed as the PTE the driver wrote
++    // (offset | GEN12_GGTT_PTE_LM | valid), not the model's tagged address.
++    let ptOff = 0x800000 + 0x2000 * 8
++    u.W64(ptOff, 0x810003UL)
++    checkEq "dg2: lm ggtt resolved" (Mem.Local 0x810000UL) (Mem.target gu.Ggtt.[0x2000L])
++    let v = Harness(fun o -> { ModelOptions.parse (Array.append canonicalArgv [| "--platform"; "dg2" |]) with DisableTimers = true })
++    DeviceState.apply v.Model.State (DeviceState.parse (DeviceState.write gu "test"))
++    let rd = Array.zeroCreate<byte> 8
++    v.M.BarRead(0, uint64 ptOff, rd, 0, 8)
++    checkEq "dg2: seeded lm ggtt pte" 0x810003UL (BitConverter.ToUInt64(rd, 0))
+ 
+ let testClock () =
+     let c = ManualClock()

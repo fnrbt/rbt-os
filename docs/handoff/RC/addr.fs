@@ -79,9 +79,11 @@ let bufH (raw: int) : BufH = raw * 1<bufh>
 let bufRaw (h: BufH) : int = int h
 
 // ---- offsets ----------------------------------------------------------------
-let kAdd (k: KPtr) (off: int) : KPtr = k + int64 off * 1L<kva>
-let kAddL (k: KPtr) (off: int64) : KPtr = k + off * 1L<kva>
-let kDiff (a: KPtr) (b: KPtr) : int64 = int64 (a - b)
+// fsc note: arithmetic operators directly on unit-typed values (k + x<kva>, a - b)
+// crash fsc-compiled code today, so strip the unit, compute in int64, re-tag.
+let kAdd (k: KPtr) (off: int) : KPtr = kptrOf (int64 k + int64 off)
+let kAddL (k: KPtr) (off: int64) : KPtr = kptrOf (int64 k + off)
+let kDiff (a: KPtr) (b: KPtr) : int64 = int64 a - int64 b
 
 // ---- raw memory (KPtr) --------------------------------------------------------
 let kRd8 (k: KPtr) (off: int) : int = ptrRead8 (int (kAdd k off))

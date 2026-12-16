@@ -1,0 +1,133 @@
+--- a/fakegpu/Core/Display.fs
++++ b/fakegpu/Core/Display.fs
+@@ -7,7 +7,10 @@
+ open System.Collections.Generic
+ open FakeGpu.Regs
+ 
+-let private forcewakeAck = dict I915_FORCEWAKE_REQ_ACK
++let private forcewakeGen12 = dict I915_FORCEWAKE_REQ_ACK
++let private forcewakeMtl = dict I915_FORCEWAKE_REQ_ACK_MTL
++/// Forcewake request -> ack registers of this platform's fw domains.
++let private forcewakeAckOf (g: Gpu) = if g.Desc.GraphicsVer >= 1270 then forcewakeMtl else forcewakeGen12
+ let private resetRegs = HashSet I915_RESET_CTL_REGS
+ let private selfClear = HashSet I915_SELF_CLEAR_REGS
+ let private wellFamily =
+@@ -21,7 +24,7 @@
+ 
+ /// Masked-write (upper 16 bits select) forcewake request -> ack register.
+ let private forcewake (g: Gpu) (reg: int) (v: uint32) =
+-    let ackOff = forcewakeAck.[reg]
++    let ackOff = (forcewakeAckOf g).[reg]
+     let mask = (v >>> 16) &&& 0xFFFFu
+     let bits = v &&& 0xFFFFu
+     let old = match g.ForcewakeAck.TryGetValue ackOff with | true, a -> a | _ -> 0u
+@@ -121,7 +124,7 @@
+ /// Handle a write to one of the handshake registers.  Returns false if `reg`
+ /// is not one of them.
+ let write (g: Gpu) (reg: int) (v: uint32) : bool =
+-    if forcewakeAck.ContainsKey reg then forcewake g reg v; true
++    if (forcewakeAckOf g).ContainsKey reg then forcewake g reg v; true
+     elif resetRegs.Contains reg then resetCtl g reg v; true
+     elif selfClear.Contains reg then g.Put(reg, 0u); true
+     elif wellFamily.ContainsKey reg then powerWell g reg v; true
+--- a/fakegpu/Core/IntelModel.fs
++++ b/fakegpu/Core/IntelModel.fs
+@@ -119,6 +119,8 @@
+             if int64 I915_GGC_MMIO + 4L <= b.Length then b.PutU32(I915_GGC_MMIO, I915_GGC_MMIO_VALUE)
+             // SKL_FUSE_STATUS: xelpd also reports PG6..PG9 (PW_A..PW_D).
+             if g.Desc.PowerWells = Platform.XelpdWells then b.PutU32(0x42000, I915_ADLP_FUSE_STATUS)
++            // GMD_ID: IP versions and steppings (always-on, read-only).
++            for (off, v) in g.Desc.GmdIds do b.PutU32(off, v)
+             if g.Desc.Laptop then
+                 // Laptop BIOS programs the panel PWM from the VBT (200 Hz on
+                 // the 19.2 MHz PCH raw clock) at its default level, output off
+--- a/fakegpu/Core/Platform.fs
++++ b/fakegpu/Core/Platform.fs
+@@ -114,6 +114,12 @@
+       /// Deepest DC state i915 allows (get_allowed_dc_mask: 4 = DC5, DC6 and
+       /// DC3CO on display 12+; DG2 1 = DC5 only).
+       MaxDc: int
++      /// GMD_ID registers (graphics 12.70+ / display 14+): (offset, value),
++      /// value = arch << 22 | release << 14 | step (step 0 = A0, 4 = B0,
++      /// 8 = C0).  i915 reads them through pci_iomap before uncore exists
++      /// to learn the IP versions and steppings (intel_ipver_early_init,
++      /// probe_gmdid_display).  Empty on older parts (no GMD_ID).
++      GmdIds: (int * uint32) list
+       /// MMIO register space i915 maps from BAR0 (2 MiB iGPU, 4 MiB dGPU).
+       MmioSize: int
+       /// PCI revision ID of the production part (i915 maps it to the GT /
+@@ -130,6 +136,10 @@
+       VbtSignature: string
+       BiosName: string }
+ 
++/// A GMD_ID register value (GMD_ID_ARCH_MASK 31:22, GMD_ID_RELEASE_MASK
++/// 21:14, GMD_ID_STEP 5:0).
++let gmdId (arch: int) (release: int) (step: int) = (uint32 arch <<< 22) ||| (uint32 release <<< 14) ||| uint32 step
++
+ /// Combo PHY MMIO base per enum phy (A, B, C, D, E) (_ICL_COMBOPHY).
+ let comboPhyBase = [| 0x162000; 0x6C000; 0x160000; 0x161000; 0x16B000 |]
+ 
+@@ -144,7 +154,7 @@
+       // dual-channel DDR4-3200, QGV DDR4-2133..3200
+       DramType = 0u; DramChannels = 2u
+       QgvPoints = [| (64u, 15u, 15u, 8u, 35u); (80u, 19u, 19u, 10u, 43u); (88u, 21u, 21u, 11u, 47u); (96u, 22u, 22u, 12u, 52u) |]
+-      MemInfoMmio = false; MaxDc = 4
++      MemInfoMmio = false; MaxDc = 4; GmdIds = []
+       MmioSize = 0x200000
+       // 0x0C: ADL-S GT D0 / display C0, ADL-P display D0 ("rev 0c" in lspci)
+       PciRevision = 0x0Cuy
+@@ -257,6 +267,11 @@
+         DramType = 2u; DramChannels = 8u
+         QgvPoints = [| (192u, 58u, 58u, 29u, 134u) |]
+         MemInfoMmio = true; MaxDc = 4
++        // GMD_ID_GRAPHICS 12.70 B0, GMD_ID_MEDIA (media GSI 0x380000) 13.00
++        // C0, GMD_ID_DISPLAY 14.00 C0: production steppings, past the
++        // A0..B0/C0 workaround windows (intel_gt_mcr.c, intel_rc6.c,
++        // i915_perf.c, intel_display_wa.c).
++        GmdIds = [ (0xD8C, gmdId 12 70 4); (0x380D8C, gmdId 13 0 8); (0x510A0, gmdId 14 0 8) ]
+         MmioSize = 0x400000
+         PciRevision = 0x08uy
+         TcVbt = [||]; TcPllRegs = []
+--- a/fakegpu/Core/Regs.fs
++++ b/fakegpu/Core/Regs.fs
+@@ -35,6 +35,18 @@
+       0xA540, 0x0D50
+       0xA548, 0x0D58
+       0xA560, 0x0D70 ]
++/// Graphics 12.70+ (MTL, intel_uncore.c fw domains): primary GT = GT
++/// (FORCEWAKE_GT_GEN9 -> FORCEWAKE_ACK_GT_MTL 0xDFC) and RENDER; the media
++/// GT's domains sit behind its GSI offset 0x380000: GT, VDBOX0, VDBOX2,
++/// VEBOX0 and GSC (FORCEWAKE_REQ_GSC 0xA618 -> FORCEWAKE_ACK_GSC 0xDF8).
++let I915_FORCEWAKE_REQ_ACK_MTL =
++    [ 0xA188, 0x0DFC
++      0xA278, 0x0D84
++      0x38A188, 0x380DFC
++      0x38A540, 0x380D50
++      0x38A548, 0x380D58
++      0x38A560, 0x380D70
++      0x38A618, 0x380DF8 ]
+ let I915_RESET_CTL_REGS = [ 0x20D0; 0x220D0; 0x1C00D0; 0x1D00D0; 0x1C80D0 ]
+ let I915_SELF_CLEAR_REGS = [ 0x941C ]
+ /// Reset values (ADL-S).  IMRs reset to all-masked; GUC_STATUS reports the
+--- a/fakegpu/Core/Tests/Tests.fs
++++ b/fakegpu/Core/Tests/Tests.fs
+@@ -2085,6 +2085,19 @@
+     checkEq "update_gtt gsm" (0x5678000UL ||| 1UL) (g.Bar0.ReadU64(int64 (Regs.I915_GGTT_BASE + 8 * 0x11)))
+     Ggtt.updateEntries g 0x10 [| 0UL |]
+     check "update_gtt unmap" (not (g.Ggtt.ContainsKey 0x10L))
++    // GMD_ID: graphics 12.70 B0, media 13.00 C0, display 14.00 C0; none on ADL.
++    checkEq "mtl gmd graphics" 0x03118004u (h.R32 0xD8C)
++    checkEq "mtl gmd media" 0x03400008u (h.R32 0x380D8C)
++    checkEq "mtl gmd display" 0x03800008u (h.R32 0x510A0)
++    check "adl no gmd" (List.isEmpty Platform.adlP.GmdIds && List.isEmpty Platform.rplS.GmdIds)
++    // Forcewake: GT domain acks in FORCEWAKE_ACK_GT_MTL; media GT domains behind 0x380000.
++    h.W32(0xA188, 0x00010001u)
++    checkEq "mtl fw gt ack" 1u (h.R32 0xDFC &&& 0xFFFFu)
++    h.W32(0x38A188, 0x00010001u)
++    h.W32(0x38A618, 0x00010001u)
++    checkEq "mtl media fw acks" (1u, 1u) (h.R32 0x380DFC &&& 0xFFFFu, h.R32 0x380DF8 &&& 0xFFFFu)
++    h.W32(0x38A188, 0x00010000u)
++    checkEq "mtl media fw release" 0u (h.R32 0x380DFC &&& 0xFFFFu)
+ 
+ let testPlatformHooks () =
+     // Descriptors (Platform.fs) and --platform dg2.

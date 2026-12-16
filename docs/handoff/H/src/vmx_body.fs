@@ -196,7 +196,7 @@ let hvSvmSegOff (seg: int) =
 
 let hvMsrPermClear (map: int) (msr: int) =
     let lo = msr &&& 0x1FFF
-    let hi = msr >>> 13
+    let hi = (msr >>> 13) &&& 0x7FFFF
     let baseByte = if hi = 0 then 0 elif hi = 0x60000 then 0x800 else 0x1000
     let bit = lo * 2
     let a = map + baseByte + bit / 8

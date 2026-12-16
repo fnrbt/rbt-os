@@ -1,0 +1,26 @@
+--- /home/dave/Dev/fsc/os/hw.fs	2026-12-16 11:12:22.757163019 -0800
++++ /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackZ/tlbfull/os/hw.fs	2026-12-16 10:08:11.217872354 -0800
+@@ -90,6 +90,23 @@
+         guard <- guard - 1
+     found * 1<regoff>
+ 
++// ---- LAPIC (track Z, for RB8's core move) ------------------------------------
++// xAPIC MMIO (proc.fs keeps the LAPIC in xAPIC mode). Interrupt command register,
++// low dword: vector 7:0, delivery 10:8 (0 = fixed), delivery status 12 (1 = send
++// pending), level 14 (1 = assert), destination shorthand 19:18 (3 = all excluding self).
++let lyrLapicMmio : MmioBase = mmioOf 0xFEE00000L
++let lyrLapicIcrLo = 0x300<regoff>
++/// The previous IPI has left this LAPIC (delivery status clear).
++let lapicIcrIdle () : bool = regRd32 lyrLapicMmio lyrLapicIcrLo &&& 0x1000 = 0
++/// Fixed, edge IPI with `v` to every other CPU (all-excluding-self shorthand). Waits up
++/// to 1 ms for a previous IPI to leave first; true = sent, false = the ICR stayed busy.
++let lapicIpiOthers (v: int<vector>) : bool =
++    let r = regWait32 lyrLapicMmio lyrLapicIcrLo 0x1000 0 (deadlineInUs 1000L<us>)
++    if waitMatched r then
++        regWr32 lyrLapicMmio lyrLapicIcrLo (0xC4000 ||| (int v &&& 0xFF))
++        true
++    else false
++
+ // ---- I/O ports ---------------------------------------------------------------
+ type IoPort = int<ioport>
+ let ioPortOf (raw: int) : IoPort = raw * 1<ioport>

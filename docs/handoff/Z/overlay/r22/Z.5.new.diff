@@ -1,0 +1,163 @@
+--- a/os/acpi_client.fs
++++ b/os/acpi_client.fs
+@@ -18,6 +18,9 @@
+ let mutable acpiEcBound = 0
+ 
+ let mutable acpiEcReply = 0      // the ACPI proc's EC reply ring
++
++// A msg's payload as raw memory (msg/ring handles stay ints until M6).
++let acpiPayloadK (m: int) : KPtr = kptrOf (int64 (msgPayload m))
+ // one EC access from the ACPI proc; status -1 if the EC is gone
+ let acpiEcRw (addr: int) (bits: int) (write: int) (v: int64) (st: int[]) : int64 =
+     if acpiEcRing = 0 || acpiEcBound = 0 then
+@@ -30,14 +33,14 @@
+             st.[0] <- -1
+             0L
+         else
+-            let p = msgPayload m
+-            ptrWrite32 p 20
+-            ptrWrite32 (p + 4) -1
+-            ptrWrite64 (p + 8) acpiEcReply
+-            ptrWrite32 (p + 16) addr
+-            ptrWrite32 (p + 20) bits
+-            ptrWrite32 (p + 24) write
+-            ptrWrite64 (p + 32) (int v)
++            let p = acpiPayloadK m
++            kWr32 p 0<bytes> 20
++            kWr32 p 4<bytes> -1
++            kWr64 p 8<bytes> (int64 acpiEcReply)
++            kWr32 p 16<bytes> addr
++            kWr32 p 20<bytes> bits
++            kWr32 p 24<bytes> write
++            kWr64 p 32<bytes> v
+             let mutable sent = 0
+             while sent = 0 && acpiEcRing <> 0 do
+                 sent <- ringTryWriteWake acpiEcRing m
+@@ -48,9 +51,9 @@
+                 0L
+             else
+                 let r = sync (Recv acpiEcReply) 0
+-                let rp = msgPayload r
+-                st.[0] <- ptrRead32 (rp + 4)
+-                let out = int64 (ptrRead64 (rp + 32))
++                let rp = acpiPayloadK r
++                st.[0] <- kRd32 rp 4<bytes>
++                let out = kRd64 rp 32<bytes>
+                 msgRelease r
+                 out
+ 
+@@ -60,14 +63,14 @@
+     let pid = getMyPid () &&& 255
+     if acpiReplyRings.[pid] = 0 then acpiReplyRings.[pid] <- ringCreate 2
+     let reply = acpiReplyRings.[pid]
+-    ptrWrite64 (msgPayload m + 8) reply
++    kWr64 (acpiPayloadK m) 8<bytes> (int64 reply)
+     let mutable sent = 0
+     while sent = 0 && acpiReqRing <> 0 do
+         sent <- ringTryWriteWake acpiReqRing m
+         if sent = 0 then yield_ ()
+     // no service (withdrawn): status -1 in the request itself
+     if sent = 0 then
+-        ptrWrite32 (msgPayload m + 4) -1
++        kWr32 (acpiPayloadK m) 4<bytes> -1
+         m
+     else sync (Recv reply) 0
+ 
+@@ -80,14 +83,14 @@
+         let m = if acpiSvcUp = 0 then 0 else msgAlloc 256
+         if m = 0 then -1
+         else
+-            let p = msgPayload m
+-            ptrWrite32 p 10
+-            ptrWrite32 (p + 16) bus
+-            ptrWrite32 (p + 20) dev
+-            ptrWrite32 (p + 24) pin
++            let p = acpiPayloadK m
++            kWr32 p 0<bytes> 10
++            kWr32 p 16<bytes> bus
++            kWr32 p 20<bytes> dev
++            kWr32 p 24<bytes> pin
+             acpiCall m |> ignore
+-            let st = ptrRead32 (p + 4)
+-            let v = if st = 0 then ptrRead32 (p + 16) else -1
++            let st = kRd32 p 4<bytes>
++            let v = if st = 0 then kRd32 p 16<bytes> else -1
+             msgRelease m
+             v
+ 
+@@ -98,23 +101,23 @@
+         let m = msgAlloc 256
+         if m = 0 then -1
+         else
+-            ptrWrite32 (msgPayload m) kind
++            kWr32 (acpiPayloadK m) 0<bytes> kind
+             acpiCall m |> ignore
+-            let st = ptrRead32 (msgPayload m + 4)
++            let st = kRd32 (acpiPayloadK m) 4<bytes>
+             msgRelease m
+             st
+ 
+-// request with a deadline: NOT_READY (-1) if no reply in time
+-let acpiCallTmo (m: int) (tmoTsc: int) : int =
++// request with a deadline (microseconds): NOT_READY (-1) if no reply in time
++let acpiCallTmo (m: int) (tmoUs: int) : int =
+     let pid = getMyPid () &&& 255
+     if acpiReplyRings.[pid] = 0 then acpiReplyRings.[pid] <- ringCreate 2
+     let reply = acpiReplyRings.[pid]
+-    ptrWrite64 (msgPayload m + 8) reply
++    kWr64 (acpiPayloadK m) 8<bytes> (int64 reply)
+     let mutable sent = 0
+     while sent = 0 && acpiReqRing <> 0 do
+         sent <- ringTryWriteWake acpiReqRing m
+         if sent = 0 then yield_ ()
+-    if sent = 0 then -1 else sync (Recv reply) tmoTsc
++    if sent = 0 then -1 else syncUs (Recv reply) tmoUs
+ 
+ // Orderly poweroff / reboot (track P): the ACPI service quiesces every
+ // driver that registered (kind 14), runs _TTS/_PTS/_SST like Linux, then
+@@ -126,8 +129,8 @@
+     if acpiReqRing <> 0 && acpiSvcUp <> 0 then
+         let m = msgAlloc 256
+         if m <> 0 then
+-            ptrWrite32 (msgPayload m) kind
+-            let r = acpiCallTmo m (30000000 * (if tscPerUs > 0 then tscPerUs else 3000))
++            kWr32 (acpiPayloadK m) 0<bytes> kind
++            let r = acpiCallTmo m 30000000          // 30 s
+             if r > 0 then msgRelease r
+ let acpiSvcPoweroff () =
+     acpiSvcPower 11
+@@ -149,23 +152,23 @@
+         let m = if acpiSvcUp = 0 then 0 else msgAlloc 256
+         if m = 0 then -1
+         else
+-            let p = msgPayload m
+-            ptrWrite32 p 14
+-            ptrWrite64 (p + 16) ring
+-            ptrWrite32 (p + 24) timeoutMs
+-            ptrWrite32 (p + 28) order
++            let p = acpiPayloadK m
++            kWr32 p 0<bytes> 14
++            kWr64 p 16<bytes> (int64 ring)
++            kWr32 p 24<bytes> timeoutMs
++            kWr32 p 28<bytes> order
+             let n = if name.Length < 63 then name.Length else 63
+             let mutable i = 0
+             while i < n do
+-                ptrWrite8 (p + 32 + i) (int name.[i])
++                kWr8 p ((32 + i) * 1<bytes>) (int name.[i])
+                 i <- i + 1
+-            ptrWrite8 (p + 32 + n) 0
++            kWr8 p ((32 + n) * 1<bytes>) 0
+             acpiCall m |> ignore
+-            let st = ptrRead32 (p + 4)
++            let st = kRd32 p 4<bytes>
+             msgRelease m
+             st
+ let acpiQuiesceAck (m: int) =
+-    let p = msgPayload m
+-    ptrWrite32 p 16
+-    let back = ptrRead64 (p + 8)
++    let p = acpiPayloadK m
++    kWr32 p 0<bytes> 16
++    let back = int (kRd64 p 8<bytes>)
+     if back = 0 || ringTryWriteWake back m = 0 then msgRelease m

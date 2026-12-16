@@ -1,0 +1,150 @@
+/// The embedded firmware's host-visible behaviour (what iwlwifi-so-a0-gf-a0
+/// does on the device's CPUs), judged by iwlmvm: ALIVE, PNVM, the host
+/// commands and their responses, notifications.  Versions come from the
+/// loaded image's CMD_VERSIONS table (Ucode); anything the model does not
+/// implement is an error in the verdict (a real firmware would assert).
+namespace FakeWifi
+
+open System
+open System.Collections.Generic
+open FakeWifi.Air
+
+module Grp =
+    let LEGACY = 0
+    let LONG = 1
+    let SYSTEM = 2
+    let MAC_CONF = 3
+    let PHY_OPS = 4
+    let DATA_PATH = 5
+    let SCAN = 6
+    let LOCATION = 8
+    let BT_COEX = 9
+    let PROT_OFFLOAD = 0xb
+    let REG_NVM = 0xc
+    let DEBUG = 0xf
+    let STATISTICS = 0x10
+
+/// A host command as the firmware sees it.
+type HostCmd =
+    { Group: int
+      Cmd: int
+      /// version byte of the wide header (0 = default)
+      Ver: int
+      Seq: int
+      Data: byte[] }
+    member c.Name = CmdNames.name c.Group c.Cmd
+
+/// Outcome of a handler: the response payload (None = no response packet).
+type CmdResult =
+    | Resp of byte[]
+    | NoResp
+
+type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> string -> unit) =
+    let handlers = Dictionary<int * int, HostCmd -> CmdResult>()
+    let unknown = HashSet<string>()
+    let errors = List<string>()
+    let warns = List<string>()
+    let mutable alive = false
+    let mutable pnvmLoaded = false
+    let mutable cmdCount = 0
+    let status0 () = (let b = Array.zeroCreate<byte> 4 in b)
+
+    /// RSS indirection table (128 entries; RX queue numbers) from RSS_CONFIG_CMD
+    member val Rss : byte[] = Array.zeroCreate 128 with get, set
+    /// current regulatory domain (MCC) the LAR engine applied
+    member val Mcc = "00" with get, set
+    member _.Errors = errors
+    member _.Warns = warns
+    member _.Ucode = ucode
+    member _.Trans = trans
+    member _.Alive = alive
+    member _.CmdCount = cmdCount
+    member _.Log = log
+    member _.Error(msg: string) = errors.Add msg; log 2 msg
+    member _.Warn(msg: string) = warns.Add msg; log 1 msg
+
+    /// Register a handler for (group, cmd); LONG_GROUP aliases LEGACY.
+    member _.On(group: int, cmd: int, h: HostCmd -> CmdResult) =
+        handlers.[(group, cmd)] <- h
+        if group = Grp.LEGACY then handlers.[(Grp.LONG, cmd)] <- h
+
+    /// Firmware-originated notification (SEQ_RX_FRAME) on RX queue q.
+    member _.Notify(group: int, cmd: int, payload: byte[], ?queue: int) =
+        let q = defaultArg queue 0
+        if opts.TraceCmds then log 0 ($"notif {CmdNames.name group cmd} len {payload.Length} q{q}")
+        trans.PostRx(q, group, cmd, 0x8000, payload)
+
+    member this.Start() =
+        alive <- true
+        pnvmLoaded <- false
+        // UCODE_ALIVE_NTFY (iwl_alive_ntf_v7, notif version from CMD_VERSIONS: 6)
+        let ver = ucode.NotifVer(Grp.LEGACY, 1, 6)
+        if ver <> 6 then this.Error($"ALIVE notification version {ver} not modelled")
+        let w = LeWriter()
+        w.U16(0xCAFE).U16(0) |> ignore                       // status OK, flags
+        // LMAC1: version + the debug pointers this image declares (LMAC_DEBUG_ADDRS TLV);
+        // LMAC2 absent on SO/GF (no CDB): all zero.
+        w.U32(ucode.Major).U32(ucode.Minor)
+         .U8(0).U8(1).U8(0).U8(0)                              // ver_subtype, ver_type, mac, opt
+         .U32(0u)                                              // timestamp
+         .Bytes(ucode.LmacDbg) |> ignore
+        w.Zero(48) |> ignore
+        // UMAC: version + UMAC_DEBUG_ADDRS
+        w.U32(ucode.Major).U32(ucode.Minor).Bytes(ucode.UmacDbg) |> ignore
+        // sku_id: matches the PNVM SKU table of this part
+        w.U32(0x610d1u).U32(0u).U32(0u) |> ignore
+        // imr: disabled
+        w.U64(0UL).U32(0u).U32(0u) |> ignore
+        trans.RaiseHw Csr.HW_ALIVE
+        this.Notify(Grp.LEGACY, 1, w.ToArray())
+
+    /// Run when the firmware stops (device reset / power down): its RAM state is gone.
+    member val StopHooks = System.Collections.Generic.List<unit -> unit>()
+    member this.Stop() =
+        alive <- false
+        for h in this.StopHooks do h ()
+
+    member this.Doorbell(v: uint32) =
+        if v &&& Prph.DOORBELL_PNVM <> 0u then
+            // PNVM: the host put the payloads for our SKU in DRAM and pointed
+            // prph_scratch.pnvm_cfg at them.
+            let sc = trans.DmaRead(trans.PrphScratch, 32)
+            let base' = Le.u64 sc 16
+            let size = Le.u32 sc 24
+            if base' = 0UL || size = 0u then this.Error("PNVM doorbell without PNVM data in prph_scratch")
+            else pnvmLoaded <- true
+            if opts.Verbose then log 0 ($"PNVM: {size} bytes at 0x{base':x}")
+            trans.Clock.Schedule(trans.Clock.NowNs() + 2_000_000L, fun () ->
+                let b = Array.zeroCreate<byte> 4
+                this.Notify(Grp.REG_NVM, 0xFE, b)) |> ignore
+        elif v = 1u then
+            // NMI: the firmware asserts (as on HW, NMI_INTERRUPT_UMAC/LMAC) and
+            // reports it through the SW error interrupt.
+            this.Warn("NMI from host: firmware asserts")
+            trans.Clock.Schedule(trans.Clock.NowNs() + 100_000L, fun () ->
+                alive <- false
+                trans.RaiseHw Csr.HW_SW_ERR) |> ignore
+        elif v &&& Prph.DOORBELL_RESET_HANDSHAKE = Prph.DOORBELL_RESET_HANDSHAKE then
+            // firmware acknowledges the reset handshake and stops
+            trans.Clock.Schedule(trans.Clock.NowNs() + 1_000_000L, fun () ->
+                trans.RaiseHw Csr.HW_RESET_DONE) |> ignore
+        else this.Warn($"doorbell 0x{v:x} not modelled")
+
+    member this.HostCommand (group: int) (cmd: int) (ver: int) (seq: int) (data: byte[]) =
+        cmdCount <- cmdCount + 1
+        let c = { Group = group; Cmd = cmd; Ver = ver; Seq = seq; Data = data }
+        if opts.TraceCmds then log 0 ($"cmd {c.Name} ({group:x}.{cmd:x2}) v{ver} seq 0x{seq:x4} len {data.Length}")
+        let res =
+            match handlers.TryGetValue((group, cmd)) with
+            | true, h ->
+                try h c
+                with ex ->
+                    this.Error($"handler {c.Name} failed: {ex.Message}")
+                    Resp(status0 ())
+            | _ ->
+                let key = $"{c.Name} ({group:x}.{cmd:x2}) v{ver} len {data.Length}"
+                if unknown.Add key then this.Error("unmodelled host command " + key)
+                Resp(status0 ())
+        match res with
+        | Resp p -> trans.PostRx(0, group, cmd, seq, p)
+        | NoResp -> ()

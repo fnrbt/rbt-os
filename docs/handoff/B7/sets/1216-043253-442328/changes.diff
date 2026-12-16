@@ -1,0 +1,299 @@
+--- a/fakegpu/Core/Cx0.fs
++++ b/fakegpu/Core/Cx0.fs
+@@ -0,0 +1,50 @@
++/// Cx0 PHYs (display 14, MTL): C10 on ports A/B, C20 on the Type-C ports.
++/// i915 reaches every PHY register through the per-port message bus
++/// (XELPDP_PORT_M2P_MSGBUS_CTL(port, lane), intel_cx0_phy.c): a register
++/// write is a bus transaction that lands in the lane's register file when
++/// i915 commits it.
++///
++/// This module is the shared state + API (agreed with G1, who builds the
++/// link model on it): the lane register file, commit hooks and the PLL
++/// state view.  The MMIO message-bus front end (M2P/P2M handshakes,
++/// XELPDP_PORT_BUF_CTL1..2 power-state handshakes, PORT_CLOCK_CTL) lands
++/// with the MTL display stage; until then `commit` is the only writer.
++module FakeGpu.Cx0
++
++/// PLL programming of one port's PHY as i915 left it.
++type Cx0Pll =
++    /// C10: the 20 PLL bytes PHY_C10_VDR_PLL(0..19) (lane 0, 0xC00..0xC13).
++    | C10Pll of byte[]
++    /// C20: the active context's SRAM words (TX, CMN, MPLLA/MPLLB).
++    | C20Ctx of uint16[]
++    | NoPll
++
++/// Lane register file key: port (0..8), lane (0..1), 16-bit PHY address.
++let key (port: int) (lane: int) (addr: int) = (port <<< 20) ||| ((lane &&& 0xF) <<< 16) ||| (addr &&& 0xFFFF)
++
++/// Fired after every committed PHY register write: g port lane addr value.
++let onLaneCommit : (Gpu -> int -> int -> int -> byte -> unit) list ref = ref []
++
++/// Current value of a PHY register (0 if never written).
++let laneReg (g: Gpu) (port: int) (lane: int) (addr: int) : byte =
++    match g.Cx0.TryGetValue(key port lane addr) with
++    | true, v -> v
++    | _ -> 0uy
++
++/// Commit a PHY register write (message-bus write transaction) and run the hooks.
++let commit (g: Gpu) (port: int) (lane: int) (addr: int) (v: byte) =
++    g.Cx0.[key port lane addr] <- v
++    for h in onLaneCommit.Value do h g port lane addr v
++
++/// PHY_C10_VDR_PLL(0) and the PLL byte count.
++let C10_VDR_PLL0 = 0xC00
++let C10_PLL_BYTES = 20
++
++/// The PLL programming of `port`'s PHY.  C20 contexts arrive with the C20
++/// SRAM model (indirect PHY_C20_WR/RD_ADDRESS/DATA); until then NoPll.
++let pllState (g: Gpu) (port: int) : Cx0Pll =
++    match Platform.phyOfPort g.Desc port with
++    | Platform.C10 _ ->
++        let b = Array.init C10_PLL_BYTES (fun i -> laneReg g port 0 (C10_VDR_PLL0 + i))
++        if Array.forall ((=) 0uy) b then NoPll else C10Pll b
++    | _ -> NoPll
+--- a/fakegpu/Core/FakeGpu.Core.fsproj
++++ b/fakegpu/Core/FakeGpu.Core.fsproj
+@@ -32,6 +32,8 @@
+     <Compile Include="Fbc.fs" />
+     <Compile Include="Psr.fs" />
+     <Compile Include="Tc.fs" />
++    <Compile Include="Cx0.fs" />
++    <Compile Include="Pica.fs" />
+     <Compile Include="Display.fs" />
+     <Compile Include="Ggtt.fs" />
+     <Compile Include="Aperture.fs" />
+--- a/fakegpu/Core/Ggtt.fs
++++ b/fakegpu/Core/Ggtt.fs
+@@ -25,6 +25,18 @@
+                     g.Log($"[vfio-fakegpu] i915 ggtt-pte page=0x{page:x} pte=0x{pte:x16}")
+                     g.GgttLogCount <- g.GgttLogCount + 1
+             pteOff <- pteOff + ps
++
++/// Store GGTT PTEs `firstIdx..` as if written through the GSM (BAR0
++/// I915_GGTT_BASE + 8 * idx) and update the page tracking: the CS side of
++/// MI_UPDATE_GTT (MTL under a hypervisor binds through the ring).
++let updateEntries (g: Gpu) (firstIdx: int) (ptes: uint64[]) =
++    let off = int64 I915_GGTT_BASE + int64 firstIdx * int64 I915_GGTT_PTE_SIZE
++    let len = int64 ptes.Length * int64 I915_GGTT_PTE_SIZE
++    if firstIdx >= 0 && off + len <= int64 (I915_GGTT_BASE + I915_GGTT_SIZE) && off + len <= g.Bar0Len then
++        let data = Array.zeroCreate<byte> (int len)
++        ptes |> Array.iteri (fun i pte -> System.Buffer.BlockCopy(System.BitConverter.GetBytes pte, 0, data, 8 * i, 8))
++        g.Bar0.Write(off, data, 0, data.Length)
++        ggttWrite g off data
+ 
+ /// Python _i915_ggtt_read: None on a missing PTE or unmapped DMA.
+ let ggttRead (g: Gpu) (address: int64) (count: int) : byte[] option =
+--- a/fakegpu/Core/Pica.fs
++++ b/fakegpu/Core/Pica.fs
+@@ -0,0 +1,7 @@
++/// PICA (MTL Type-C/AUX front end, 0x16FE50..0x16FE5C): track G1 owns this
++/// module.  Stub from B's MTL descriptor set so the AUX path can call into
++/// it before G1's implementation lands.
++module FakeGpu.Pica
++
++/// An AUX transaction on Type-C port `tc` (0-based) completed.
++let auxDone (g: Gpu) (tc: int) = ignore g; ignore tc
+--- a/fakegpu/Core/Platform.fs
++++ b/fakegpu/Core/Platform.fs
+@@ -17,6 +17,11 @@
+     | TypeC of tc: int
+     /// Synopsys PHY by enum phy (DG2 XE_HPD: ports A, B, C, D_XELPD, TC1).
+     | Snps of snps: int
++    /// Cx0 C10 PHY by enum phy (MTL ports A, B): message-bus lanes behind
++    /// XELPDP_PORT_M2P_MSGBUS_CTL, PLL state in the PHY registers (Cx0.fs).
++    | C10 of c10: int
++    /// Cx0 C20 PHY on Type-C port TCn (MTL TC1..TC4), behind the TCSS/PICA.
++    | C20 of c20: int
+ 
+ /// Display power-well layout (intel_display_power_map.c).
+ type PowerWellMap =
+@@ -24,6 +29,10 @@
+     | TglWells
+     /// xelpd_power_wells_main: PW_1, PW_2, PW_A..PW_D (idx 5..8) = pipes A..D.
+     | XelpdWells
++    /// xelpdp_power_wells_main (MTL): PW_1, PW_2, PW_A..PW_D, AUX A/B and
++    /// AUX USBC1..4 / TBT1..4 in XELPDP_DP_AUX_CH_CTL POWER_REQUEST, PICA
++    /// TC power in XELPDP_TCSS_POWER_REQUEST.
++    | XelpdpWells
+ 
+ /// The board's external DP/HDMI connector when it is not on a Type-C port:
+ /// the port and its south (SDE) hotplug pin and GMBUS pin.
+@@ -59,7 +68,7 @@
+ 
+ [<NoComparison; NoEquality>]
+ type PlatformDesc =
+-    { /// --platform name: adl-s | adl-p | dg2
++    { /// --platform name (one of Platform.all)
+       Name: string
+       /// Default PCI device ID.
+       DeviceId: uint16
+@@ -67,7 +76,13 @@
+       IsDgfx: bool
+       /// Graphics IP version * 100 + release (1200 = Xe-LP, 1255 = Xe-HPG).
+       GraphicsVer: int
+-      /// Display IP version (12 = ADL-S XE_D, 13 = ADL-P XE_LPD / DG2 XE_HPD).
++      /// Media IP version (0 = media in the primary GT; 1300 = MTL Xe-LPM+,
++      /// a standalone media GT at MMIO +0x380000 with its own GuC).
++      MediaVer: int
++      /// A separate media GT exists (MediaVer >= 1300).
++      HasMediaGt: bool
++      /// Display IP version (12 = ADL-S XE_D, 13 = ADL-P XE_LPD / DG2 XE_HPD,
++      /// 14 = MTL XE_LPDP: GMD_ID registers, Cx0 PHYs, PICA, PM Demand).
+       /// 13+: TRANS_SET_CONTEXT_LATENCY vblank start, DPT for tiled planes.
+       DisplayVer: int
+       /// PHY per enum port A..I.
+@@ -93,6 +108,12 @@
+       DramType: uint32
+       DramChannels: uint32
+       QgvPoints: QgvPoint[]
++      /// Memory info and QGV points are MMIO (MTL_MEM_SS_INFO_GLOBAL 0x45700,
++      /// MTL_MEM_SS_INFO_QGV_POINT 0x45710 + 8n), not pcode MEM_SS_INFO.
++      MemInfoMmio: bool
++      /// Deepest DC state i915 allows (get_allowed_dc_mask: 4 = DC5, DC6 and
++      /// DC3CO on display 12+; DG2 1 = DC5 only).
++      MaxDc: int
+       /// MMIO register space i915 maps from BAR0 (2 MiB iGPU, 4 MiB dGPU).
+       MmioSize: int
+       /// PCI revision ID of the production part (i915 maps it to the GT /
+@@ -114,7 +135,7 @@
+ 
+ /// ADL-S: port A = PHY A, ports D..G (TC1..TC4 naming) = combo PHYs B..E.
+ let adlS =
+-    { Name = "adl-s"; DeviceId = 0x4680us; IsDgfx = false; GraphicsVer = 1200; DisplayVer = 12
++    { Name = "adl-s"; DeviceId = 0x4680us; IsDgfx = false; GraphicsVer = 1200; MediaVer = 0; HasMediaGt = false; DisplayVer = 12
+       Ports = [| Combo 0; NoPort; NoPort; Combo 1; Combo 2; Combo 3; Combo 4; NoPort; NoPort |]
+       HasTypeC = false; HasPch = true; PowerWells = TglWells; DbufSlices = 2; FbcInstances = 1
+       Laptop = false
+@@ -123,6 +144,7 @@
+       // dual-channel DDR4-3200, QGV DDR4-2133..3200
+       DramType = 0u; DramChannels = 2u
+       QgvPoints = [| (64u, 15u, 15u, 8u, 35u); (80u, 19u, 19u, 10u, 43u); (88u, 21u, 21u, 11u, 47u); (96u, 22u, 22u, 12u, 52u) |]
++      MemInfoMmio = false; MaxDc = 4
+       MmioSize = 0x200000
+       // 0x0C: ADL-S GT D0 / display C0, ADL-P display D0 ("rev 0c" in lspci)
+       PciRevision = 0x0Cuy
+@@ -189,7 +211,7 @@
+         Name = "dg2"; DeviceId = 0x56A5us; IsDgfx = true; GraphicsVer = 1255; DisplayVer = 13
+         Ports = [| Snps 0; Snps 1; Snps 2; Snps 5; NoPort; NoPort; NoPort; Snps 3; NoPort |]
+         HasTypeC = false; Laptop = false; Dc6LosesHrrHandler = false
+-        MmioSize = 0x400000
++        MmioSize = 0x400000; MaxDc = 1
+         TcVbt = [||]; TcPllRegs = [] }
+ 
+ /// Raptor Lake-S (UHD 770 in 13th/14th gen desktop parts, 8086:A780): an
+@@ -213,7 +235,34 @@
+         Name = "rpl-p"; DeviceId = 0xA7A0us; PciRevision = 0x04uy
+         BiosName = "RPL-P fake BIOS" }
+ 
+-let all = [ adlS; adlP; tgl; rplS; rplP; dg2 ]
++/// Meteor Lake-P (Core Ultra 1xxH/U "Arc Graphics", 8086:7D55, the first
++/// post-Gen12 part): graphics 12.70 (Xe-LPG) with media 13.00 (Xe-LPM+) as a
++/// standalone media GT, display 14 (XE_LPDP).  Ports A, B on C10 PHYs (eDP
++/// on A), TC1..TC4 (enum ports D..G) on C20 PHYs behind the PICA;
++/// xelpdp power wells, 4 DBUF slices, FBC A/B, max DC4 (DC5/DC6/DC3CO);
++/// memory info over MMIO (LPDDR5x x8, one QGV point: SAGV not controlled);
++/// 4 MiB register map (12.70+, intel_uncore.c).  Steppings come from the
++/// GMD_ID registers, not the PCI revision (rev 0x08 on production parts).
++/// Descriptor first: the model implements MTL in stages (docs: B's MTL
++/// scope), so i915 does not probe this platform yet.
++let mtl =
++    { adlP with
++        Name = "mtl"; DeviceId = 0x7D55us; GraphicsVer = 1270; MediaVer = 1300; HasMediaGt = true; DisplayVer = 14
++        Ports = [| C10 0; C10 1; NoPort; C20 0; C20 1; C20 2; C20 3; NoPort; NoPort |]
++        // Type-C on MTL is the C20/PICA path (xelpdp_tc_phy_ops), not the
++        // Dekel/FIA model in Tc.fs: off until that stage lands.
++        HasTypeC = false
++        PowerWells = XelpdpWells; DbufSlices = 4; FbcInstances = 2
++        // LPDDR5x-6400, 8 channels (x16), a single QGV point
++        DramType = 2u; DramChannels = 8u
++        QgvPoints = [| (192u, 58u, 58u, 29u, 134u) |]
++        MemInfoMmio = true; MaxDc = 4
++        MmioSize = 0x400000
++        PciRevision = 0x08uy
++        TcVbt = [||]; TcPllRegs = []
++        VbtSignature = "$VBT METEORLAKE     "; BiosName = "MTL fake BIOS" }
++
++let all = [ adlS; adlP; tgl; rplS; rplP; mtl; dg2 ]
+ 
+ /// Descriptor of an --platform value (adl-s for anything unknown, like the
+ /// option parser's default).
+@@ -225,8 +274,12 @@
+ /// The PHY behind enum port `port` (NoPort outside A..I).
+ let phyOfPort (d: PlatformDesc) (port: int) = if port >= 0 && port < d.Ports.Length then d.Ports.[port] else NoPort
+ let hasPort (d: PlatformDesc) (port: int) = phyOfPort d port <> NoPort
+-/// Type-C ports (TC1..TCn).
++/// Type-C ports on the Dekel/FIA model (TC1..TCn); C20 ports are not counted.
+ let tcCount (d: PlatformDesc) = d.Ports |> Array.sumBy (function TypeC _ -> 1 | _ -> 0)
+ /// MMIO bases of the combo PHYs present, by enum phy.
+ let comboPhys (d: PlatformDesc) =
+     d.Ports |> Array.choose (function Combo p -> Some p | _ -> None) |> Array.sort |> Array.map (fun p -> comboPhyBase.[p]) |> List.ofArray
++/// Ports by PHY family.
++let c10Ports (d: PlatformDesc) = d.Ports |> Array.indexed |> Array.choose (fun (p, phy) -> match phy with C10 _ -> Some p | _ -> None)
++let c20Ports (d: PlatformDesc) = d.Ports |> Array.indexed |> Array.choose (fun (p, phy) -> match phy with C20 _ -> Some p | _ -> None)
++let isCx0 (d: PlatformDesc) (port: int) = match phyOfPort d port with C10 _ | C20 _ -> true | _ -> false
+--- a/fakegpu/Core/State.fs
++++ b/fakegpu/Core/State.fs
+@@ -137,6 +137,8 @@
+     /// TGL: TC-cold blocked through pcode (TGL_PCODE_TCCOLD block request,
+     /// i915's TC_cold_off power well), Tc.fs.
+     member val TcColdBlocked = false with get, set
++    /// Cx0 (C10/C20) PHY lane registers, key Cx0.key port lane addr (Cx0.fs).
++    member val Cx0 = Dictionary<int, byte>()
+     member val Sync = obj ()
+     member _.Log(line: string) = log line
+     member _.Bars = bars
+--- a/fakegpu/Core/Tests/Tests.fs
++++ b/fakegpu/Core/Tests/Tests.fs
+@@ -2047,7 +2047,44 @@
+     s.W32(0x138128, 0u)
+     s.W32(0x138124, 0x80000000u ||| 0x0Du)
+     checkEq "rpl-s mem info" (1u ||| (2u <<< 4) ||| (3u <<< 8)) (s.R32 0x138128 &&& 0xFFFu)
+-    check "bad platform rejected" (try ModelOptions.parse [| "--platform"; "mtl" |] |> ignore; false with _ -> true)
++    check "bad platform rejected" (try ModelOptions.parse [| "--platform"; "lnl" |] |> ignore; false with _ -> true)
++
++let testMtlDesc () =
++    // MTL descriptor (stage 0: data + shared APIs for G1/G2/G3).
++    let d = Platform.ofName "mtl"
++    checkEq "mtl ids" (0x7D55us, 0x08uy, 1270, 1300, 14) (d.DeviceId, d.PciRevision, d.GraphicsVer, d.MediaVer, d.DisplayVer)
++    check "mtl media gt / mmio mem info / 4 MiB" (d.HasMediaGt && d.MemInfoMmio && d.MmioSize = 0x400000 && d.MaxDc = 4)
++    check "mtl xelpdp wells" (d.PowerWells = Platform.XelpdpWells)
++    checkEq "mtl c10 ports" [| 0; 1 |] (Platform.c10Ports d)
++    checkEq "mtl c20 ports" [| 3; 4; 5; 6 |] (Platform.c20Ports d)
++    checkEq "mtl no dekel tc" 0 (Platform.tcCount d)
++    check "mtl cx0 port" (Platform.isCx0 d 0 && Platform.isCx0 d 6 && not (Platform.isCx0 d 2))
++    checkEq "mtl dram" (2u, 8u, 1) (d.DramType, d.DramChannels, d.QgvPoints.Length)
++    check "older parts keep pcode mem info" (Platform.all |> List.forall (fun p -> p.Name = "mtl" || (not p.MemInfoMmio && not p.HasMediaGt)))
++    checkEq "dg2 max dc" 1 Platform.dg2.MaxDc
++    let o = ModelOptions.parse (Array.append canonicalArgv [| "--platform"; "mtl" |])
++    checkEq "mtl option" ("mtl", 0x7D55us) (o.Platform, o.Device)
++    // Cx0 lane registers, commit hooks and the C10 PLL view.
++    let h = Harness(fun _ -> { ModelOptions.parse (Array.append canonicalArgv [| "--platform"; "mtl" |]) with DisableTimers = true })
++    let g = h.Model.State
++    let seen = ResizeArray<int * int * int * byte>()
++    let hook = fun (_: Gpu) (port: int) (lane: int) (addr: int) (v: byte) -> seen.Add((port, lane, addr, v))
++    Cx0.onLaneCommit.Value <- hook :: Cx0.onLaneCommit.Value
++    check "cx0 no pll" (match Cx0.pllState g 0 with Cx0.NoPll -> true | _ -> false)
++    for i in 0 .. Cx0.C10_PLL_BYTES - 1 do Cx0.commit g 0 0 (Cx0.C10_VDR_PLL0 + i) (byte (i + 1))
++    Cx0.commit g 1 1 0x5 0xABuy
++    Cx0.onLaneCommit.Value <- Cx0.onLaneCommit.Value |> List.filter (fun f -> not (obj.ReferenceEquals(f, hook)))
++    checkEq "cx0 hook calls" 21 seen.Count
++    checkEq "cx0 hook last" (1, 1, 5, 0xABuy) seen.[20]
++    checkEq "cx0 lane reg" (0xABuy, 0uy) (Cx0.laneReg g 1 1 0x5, Cx0.laneReg g 1 0 0x5)
++    check "cx0 c10 pll" (match Cx0.pllState g 0 with Cx0.C10Pll b -> b.Length = 20 && b.[0] = 1uy && b.[19] = 20uy | _ -> false)
++    check "cx0 c20 pll later" (match Cx0.pllState g 3 with Cx0.NoPll -> true | _ -> false)
++    // MI_UPDATE_GTT backend: PTEs through the GSM path.
++    Ggtt.updateEntries g 0x10 [| 0x1234000UL ||| 1UL; 0x5678000UL ||| 1UL |]
++    checkEq "update_gtt ptes" (0x1234000UL, 0x5678000UL) (g.Ggtt.[0x10L], g.Ggtt.[0x11L])
++    checkEq "update_gtt gsm" (0x5678000UL ||| 1UL) (g.Bar0.ReadU64(int64 (Regs.I915_GGTT_BASE + 8 * 0x11)))
++    Ggtt.updateEntries g 0x10 [| 0UL |]
++    check "update_gtt unmap" (not (g.Ggtt.ContainsKey 0x10L))
+ 
+ let testPlatformHooks () =
+     // Descriptors (Platform.fs) and --platform dg2.
+@@ -2320,5 +2357,6 @@
+     testPlatformHooks ()
+     testTgl ()
+     testRpl ()
++    testMtlDesc ()
+     printfn "%d passed, %d failed" passes failures
+     if failures = 0 then 0 else 1

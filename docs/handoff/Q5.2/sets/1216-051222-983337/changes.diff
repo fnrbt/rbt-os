@@ -1,0 +1,19 @@
+--- a/fakegpu/qemu/smoke.sh
++++ b/fakegpu/qemu/smoke.sh
+@@ -225,7 +225,9 @@
+ end=$(date +%s.%N)
+ echo "qemu rc=$rc accel=$ACCEL end=$END memfd=$MEMFD elapsed=$(awk -v a=$start -v b=$end 'BEGIN{printf "%.1f", b-a}')s log=$LOG" | tee "$W/result.txt"
+ grep -E '^\[(smoke|dmesg|interrupts|lspci|lspci-all|acpi|e820|iomem|rebar)\]|stub-model|stub-msix|stub-plat|fsc-intel-gpu|fsc-pci-model' "$LOG" | grep -v "^\[stub-model\] ctrl write" >"$W/summary.txt" || true
+-if [[ "$NOMOD" = "1" ]]; then grep -q '^\[smoke\] done' "$LOG"; exit; fi
++# verdict for b's run retention (b prune slims PASS runs, keeps FAIL runs whole)
++verdict() { echo "CHECK: $([[ $1 = 0 ]] && echo PASS || echo FAIL)" >>"$W/summary.txt"; exit "$1"; }
++if [[ "$NOMOD" = "1" ]]; then grep -q '^\[smoke\] done' "$LOG"; verdict $?; fi
+ cat "$W"/model-*.log >>"$W/summary.txt" 2>/dev/null || true
+ ok=1
+ if [[ "$NMSIX" -gt 0 ]]; then
+@@ -251,4 +253,4 @@
+ if [[ "$TMODS" == *fsc_smoke* && "$TMODS" != fsc_msix_smoke && "$TMODS" != fsc_platform_smoke ]]; then
+     grep -q 'fsc_smoke: RESULT PASS' "$LOG" && grep -q '\[stub-model\] PASS' "$LOG" || ok=0
+ fi
+-[[ "$ok" = 1 ]]
++[[ "$ok" = 1 ]]; verdict $?

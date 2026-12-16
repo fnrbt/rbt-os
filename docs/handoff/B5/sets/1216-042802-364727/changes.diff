@@ -1,0 +1,799 @@
+--- a/fakegpu/Core/Aux.fs
++++ b/fakegpu/Core/Aux.fs
+@@ -6,9 +6,14 @@
+ open FakeGpu.Regs
+ 
+ let private auxPairs =
+-    dict (I915_DP_AUX_CTL_REGS @ [ 0x64110, 0x64114 ])
+-/// AUX B (0x64110) exists only with a DDI B (ADL-P; ADL-S has none).
+-let isAuxCtl (g: Gpu) (reg: int) = auxPairs.ContainsKey reg && (reg <> 0x64110 || Platform.hasPort g.Desc 1)
++    dict (I915_DP_AUX_CTL_REGS @ [ 0x64110, 0x64114; 0x64710, 0x64714; 0x64810, 0x64814 ])
++/// AUX B (0x64110) exists only with a DDI B (ADL-P, TGL; ADL-S has none),
++/// AUX H / I (0x64710 / 0x64810) only with ports H / I (TGL TC5 / TC6).
++let isAuxCtl (g: Gpu) (reg: int) =
++    auxPairs.ContainsKey reg
++    && (match reg with
++        | 0x64110 | 0x64710 | 0x64810 -> Platform.hasPort g.Desc ((reg - 0x64010) / 0x100)
++        | _ -> true)
+ 
+ /// DPCD registers the source may write (and read back).
+ let private writable (a: int) =
+--- a/fakegpu/Core/Display.fs
++++ b/fakegpu/Core/Display.fs
+@@ -15,7 +15,6 @@
+ let private dbufRegs = HashSet I915_DBUF_CTL_REGS
+ let private pllRegs = HashSet I915_PLL_LOCK_REGS
+ let private adlpDbuf = HashSet I915_ADLP_DBUF_CTL_EXTRA
+-let private adlpPll = HashSet I915_ADLP_PLL_EXTRA
+ let private ddiBufRegs = HashSet I915_DDI_BUF_CTL_REGS
+ let private dpTp = dict I915_DP_TP_PAIRS
+ let private pps = dict I915_PP_PAIRS
+@@ -60,7 +59,13 @@
+ let private pcu (g: Gpu) (v: uint32) =
+     if v &&& I915_PCU_READY <> 0u then
+         // The memory/SAGV commands (0x0D/0x0E/0x23) are answered before this
+-        // by PowerMgmt.write; any other command just completes.
++        // by PowerMgmt.write; TGL_PCODE_TCCOLD blocks / unblocks TC-cold
++        // (data 0 = block; the answer, data 0 with EXIT_FAILED clear, is
++        // success); any other command just completes.
++        if g.Desc.TcFlavor = Platform.TcTgl && v &&& 0xFFu = Tc.PCODE_TCCOLD then
++            let block = g.U32 I915_PCU_DATA &&& 1u = 0u
++            Tc.coldRequest g block
++            if block then g.Put(I915_PCU_DATA, 0u)
+         g.Put(I915_PCU_MAILBOX, v &&& ~~~(I915_PCU_READY ||| I915_PCU_ERROR_MASK))
+     else g.Put(I915_PCU_MAILBOX, v)
+ 
+@@ -122,9 +127,11 @@
+     elif wellFamily.ContainsKey reg then powerWell g reg v; true
+     elif dbufRegs.Contains reg || (g.Desc.DbufSlices > 2 && adlpDbuf.Contains reg) then dbuf g reg v; true
+     elif reg = I915_PCU_MAILBOX then pcu g v; true
+-    elif pllRegs.Contains reg || (g.Desc.HasTypeC && adlpPll.Contains reg) then pll g reg v; true
+-    elif ddiBufRegs.Contains reg || (Platform.hasPort g.Desc 1 && reg = 0x64100) then ddiBuf g reg v; true
+-    elif g.Desc.HasTypeC && Tc.owns reg then Tc.write g reg v; true
++    elif pllRegs.Contains reg || List.contains reg g.Desc.TcPllRegs then pll g reg v; true
++    elif ddiBufRegs.Contains reg
++         || ((reg = 0x64100 || reg = 0x64700 || reg = 0x64800) && Platform.hasPort g.Desc ((reg - 0x64000) / 0x100)) then
++        ddiBuf g reg v; true
++    elif g.Desc.HasTypeC && Tc.owns g reg then Tc.write g reg v; true
+     elif dpTp.ContainsKey reg then dpTpCtl g reg v; true
+     elif pps.ContainsKey reg then
+         match Panel.ppsOfControl reg with
+--- a/fakegpu/Core/IntelModel.fs
++++ b/fakegpu/Core/IntelModel.fs
+@@ -64,7 +64,7 @@
+         put16 0x02 (int opts.Device)
+         put16 0x04 0x0006
+         put16 0x06 (if opts.PciMsiCap then PCI_STATUS_CAP_LIST else 0)
+-        c.[0x08] <- 1uy
++        c.[0x08] <- g.Desc.PciRevision
+         c.[0x09] <- 0uy
+         c.[0x0A] <- 0uy
+         c.[0x0B] <- 0x03uy
+@@ -458,7 +458,7 @@
+                     // OpRegion behind ASLS (written by DMA, which needs bus
+                     // mastering; i915 sets it before intel_opregion_setup).
+                     if off <= 0xFC && 0xFC < off + len && ModelOptions.hasOpRegion opts && not g.OpRegionWritten then
+-                        let data = Vbt.opRegion g.Edp.Spec (g.Ext |> Option.map (fun k -> k.Spec)) { Tc = g.BootExtTc; Mode = g.BootTcMode }
++                        let data = Vbt.opRegion g.Desc g.Edp.Spec (g.Ext |> Option.map (fun k -> k.Spec)) { Tc = g.BootExtTc; Mode = g.BootTcMode }
+                                    |> (if g.Opts.PsrSink <> "none" then PsrVbt.apply Vbt.PanelType else id)
+                         match g.Dma with
+                         | Some d when d.Write(ModelOptions.opRegionAddr opts, data, 0, data.Length) ->
+--- a/fakegpu/Core/Link.fs
++++ b/fakegpu/Core/Link.fs
+@@ -76,6 +76,8 @@
+       t "adlp_edp_hbr2" [ [|0x4; 0x50; 0x38; 0x00; 0x07|]; [|0x4; 0x58; 0x35; 0x00; 0x0A|]; [|0x4; 0x60; 0x34; 0x00; 0x0B|]; [|0x4; 0x6A; 0x32; 0x00; 0x0D|]; [|0x4; 0x5E; 0x38; 0x00; 0x07|]; [|0x4; 0x61; 0x36; 0x00; 0x09|]; [|0x4; 0x6B; 0x34; 0x00; 0x0B|]; [|0x4; 0x69; 0x39; 0x00; 0x06|]; [|0x4; 0x73; 0x37; 0x00; 0x08|]; [|0x4; 0x7A; 0x38; 0x00; 0x07|] ]
+       t "icl_dp_hbr2_edp_hbr3" [ [|0xA; 0x35; 0x3F; 0x00; 0x00|]; [|0xA; 0x4F; 0x37; 0x00; 0x08|]; [|0xC; 0x71; 0x2F; 0x00; 0x10|]; [|0x6; 0x7F; 0x2B; 0x00; 0x14|]; [|0xA; 0x4C; 0x3F; 0x00; 0x00|]; [|0xC; 0x73; 0x34; 0x00; 0x0B|]; [|0x6; 0x7F; 0x2F; 0x00; 0x10|]; [|0xC; 0x6C; 0x3C; 0x00; 0x03|]; [|0x6; 0x7F; 0x35; 0x00; 0x0A|]; [|0x6; 0x7F; 0x3F; 0x00; 0x00|] ]
+       t "icl_edp_hbr2" [ [|0x0; 0x7F; 0x3F; 0x00; 0x00|]; [|0x8; 0x7F; 0x38; 0x00; 0x07|]; [|0x1; 0x7F; 0x33; 0x00; 0x0C|]; [|0x9; 0x7F; 0x31; 0x00; 0x0E|]; [|0x8; 0x7F; 0x3F; 0x00; 0x00|]; [|0x1; 0x7F; 0x38; 0x00; 0x07|]; [|0x9; 0x7F; 0x35; 0x00; 0x0A|]; [|0x1; 0x7F; 0x3F; 0x00; 0x00|]; [|0x9; 0x7F; 0x38; 0x00; 0x07|]; [|0x9; 0x7F; 0x3F; 0x00; 0x00|] ]
++      // TGL-UP3/UP4 (tigerlake_uy) DP above 2.7 GHz
++      t "tgl_uy_dp_hbr2" [ [|0xA; 0x35; 0x3F; 0x00; 0x00|]; [|0xA; 0x4F; 0x36; 0x00; 0x09|]; [|0xC; 0x60; 0x32; 0x00; 0x0D|]; [|0xC; 0x7F; 0x2D; 0x00; 0x12|]; [|0xC; 0x47; 0x3F; 0x00; 0x00|]; [|0xC; 0x6F; 0x36; 0x00; 0x09|]; [|0x6; 0x7D; 0x32; 0x00; 0x0D|]; [|0x6; 0x60; 0x3C; 0x00; 0x03|]; [|0x6; 0x7F; 0x34; 0x00; 0x0B|]; [|0x6; 0x7F; 0x3F; 0x00; 0x00|] ]
+       // HOBL (eDP high-efficiency mode): one fixed drive for every level.
+       t "tgl_edp_hbr2_hobl" [ for _ in 0..9 -> [|0x6; 0x7F; 0x3F; 0x00; 0x00|] ] ]
+ 
+--- a/fakegpu/Core/Mmio.fs
++++ b/fakegpu/Core/Mmio.fs
+@@ -63,7 +63,7 @@
+         elif reg = Gmbus.GMBUS3 && g.Opts.I915VirtualEdp then Gmbus.readData g
+         elif Hdcp.isHdcpReg reg then Hdcp.read g reg
+         elif Audio.isAudioReg reg then Audio.read g reg
+-        elif g.Desc.HasTypeC && Tc.owns reg then Tc.read g reg
++        elif g.Desc.HasTypeC && Tc.owns g reg then Tc.read g reg
+         else
+           match Gt.read g reg with
+           | Some v -> v
+--- a/fakegpu/Core/Options.fs
++++ b/fakegpu/Core/Options.fs
+@@ -45,7 +45,7 @@
+       EdidMode: string option
+       /// --ext-sink dp:WxH[@60]: external DP monitor on DDI TC3.
+       ExtSink: string option
+-      /// --ext-port ddi-b|tc1..tc4 (ADL-P): the port the external sink is on
++      /// --ext-port ddi-b|tc1..tcN (ADL-P tc1..tc4, TGL tc1..tc6): the port the external sink is on
+       /// (default ddi-b; ADL-S always uses TC3, a combo PHY there).
+       ExtPort: string
+       /// --tc-mode dp-alt|dp-alt:2|legacy|tbt: how an external sink on an
+@@ -58,8 +58,9 @@
+       PsrSink: string
+       TcLanes: int
+       StolenBase: uint64
+-      /// --platform adl-s|adl-p|dg2: ADL-S desktop (8086:4680, default) or the
+-      /// ADL-P laptop part (8086:46A6, display version 13); dg2: Arc A380
++      /// --platform adl-s|adl-p|tgl|dg2: ADL-S desktop (8086:4680, default),
++      /// the ADL-P laptop part (8086:46A6, display version 13), TGL-UP3
++      /// (8086:9A49, display 12 with six Type-C ports); dg2: Arc A380
+       /// (8086:56A5, discrete; descriptor + hooks only so far, Platform.fs).
+       Platform: string
+       /// --opregion / --no-opregion: firmware OpRegion + VBT at ASLS (default:
+@@ -217,8 +218,8 @@
+                 | "--edp-knobs" -> o <- { o with EdpKnobs = Some v }
+                 | "--ext-port" ->
+                     match v.ToLowerInvariant() with
+-                    | "ddi-b" | "b" | "tc1" | "tc2" | "tc3" | "tc4" as p -> o <- { o with ExtPort = (if p = "b" then "ddi-b" else p) }
+-                    | _ -> failwith ("--ext-port " + v + ": expected ddi-b or tc1..tc4")
++                    | "ddi-b" | "b" | "tc1" | "tc2" | "tc3" | "tc4" | "tc5" | "tc6" as p -> o <- { o with ExtPort = (if p = "b" then "ddi-b" else p) }
++                    | _ -> failwith ("--ext-port " + v + ": expected ddi-b or tc1..tc6")
+                 | "--tc-mode" ->
+                     match v.ToLowerInvariant() with
+                     | "dp-alt" | "dp-alt:4" -> o <- { o with TcMode = "dp-alt"; TcLanes = 4 }
+@@ -230,8 +231,9 @@
+                     match v.ToLowerInvariant() with
+                     | "adl-s" | "adls" -> o <- { o with Platform = "adl-s" }
+                     | "adl-p" | "adlp" -> o <- { o with Platform = "adl-p" }
++                    | "tgl" -> o <- { o with Platform = "tgl" }
+                     | "dg2" -> o <- { o with Platform = "dg2" }
+-                    | _ -> failwith ("--platform " + v + ": expected adl-s, adl-p or dg2")
++                    | _ -> failwith ("--platform " + v + ": expected adl-s, adl-p, tgl or dg2")
+                 | "--lmem-gb" -> o <- { o with LmemGb = int (parseInt v) }
+                 | "--rebar" ->
+                     match v.ToLowerInvariant() with
+@@ -304,6 +306,8 @@
+         let d = Platform.ofName o.Platform
+         if o.Device = 0x4680us then o <- { o with Device = d.DeviceId }
+         if d.Laptop && o.StolenMb = 0 then o <- { o with StolenMb = 128 }
++        if d.HasTypeC && o.ExtPort.StartsWith "tc" && int o.ExtPort.[2] - int '0' > Platform.tcCount d then
++            failwith ("--ext-port " + o.ExtPort + ": " + d.Name + " has " + string (Platform.tcCount d) + " Type-C ports")
+         o
+ 
+     let barSize (o: ModelOptions) (index: int) =
+--- a/fakegpu/Core/Platform.fs
++++ b/fakegpu/Core/Platform.fs
+@@ -38,6 +38,21 @@
+       HpdName: string
+       /// GMBUS pin pair (DDC)
+       GmbusPin: uint32 }
++
++/// Type-C PHY flavour: how i915 drives the TCSS (intel_tc.c phy ops).
++type TcFlavor =
++    /// tgl_tc_phy_ops: display takes PHY ownership in the FIA
++    /// (PORT_TX_DFLEXDPCSSS DP_PHY_MODE_STATUS_NOT_SAFE), blocks TC-cold
++    /// through pcode (TGL_PCODE_TCCOLD) and reads live status from the FIA.
++    | TcTgl
++    /// adlp_tc_phy_ops: ownership in DDI_BUF_CTL (TC_PHY_OWNERSHIP), TC-cold
++    /// blocked by the AUX USBC/TBT power wells, IOM state in TCSS_DDI_STATUS.
++    | TcAdlp
++
++/// How this platform's VBT describes a Type-C port's child device: DVO port
++/// for DP and HDMI, AUX channel (DP_AUX_x) and DDC pin (intel_bios.c
++/// port/aux/ddc maps).
++type TcVbt = { DvoDp: int; DvoHdmi: int; Aux: int; DdcPin: int }
+ 
+ /// One QGV point: (dclk in 16.667 MHz units, tRP, tRCD, tRDPRE, tRAS) in dclk.
+ type QgvPoint = uint32 * uint32 * uint32 * uint32 * uint32
+@@ -79,7 +94,20 @@
+       DramChannels: uint32
+       QgvPoints: QgvPoint[]
+       /// MMIO register space i915 maps from BAR0 (2 MiB iGPU, 4 MiB dGPU).
+-      MmioSize: int }
++      MmioSize: int
++      /// PCI revision ID of the production part (i915 maps it to the GT /
++      /// display stepping, intel_step.c / intel_display_device.c).
++      PciRevision: byte
++      /// Type-C PHY flavour and the VBT child conventions per TC port.
++      TcFlavor: TcFlavor
++      TcVbt: TcVbt[]
++      /// PLL enable registers besides DPLL0/1 / the CDCLK PLL: TBT_PLL_ENABLE
++      /// and the per-TC-port PLL enables (ADL-P ADLP_PORTTC_PLL_ENABLE,
++      /// TGL MG_PLL_ENABLE).
++      TcPllRegs: int list
++      /// VBT header signature (20 bytes) and the OpRegion BIOS version string.
++      VbtSignature: string
++      BiosName: string }
+ 
+ /// Combo PHY MMIO base per enum phy (A, B, C, D, E) (_ICL_COMBOPHY).
+ let comboPhyBase = [| 0x162000; 0x6C000; 0x160000; 0x161000; 0x16B000 |]
+@@ -95,7 +123,11 @@
+       // dual-channel DDR4-3200, QGV DDR4-2133..3200
+       DramType = 0u; DramChannels = 2u
+       QgvPoints = [| (64u, 15u, 15u, 8u, 35u); (80u, 19u, 19u, 10u, 43u); (88u, 21u, 21u, 11u, 47u); (96u, 22u, 22u, 12u, 52u) |]
+-      MmioSize = 0x200000 }
++      MmioSize = 0x200000
++      // 0x0C: ADL-S GT D0 / display C0, ADL-P display D0 ("rev 0c" in lspci)
++      PciRevision = 0x0Cuy
++      TcFlavor = TcAdlp; TcVbt = [||]; TcPllRegs = []
++      VbtSignature = "$VBT ALDERLAKE-P    "; BiosName = "ADL-P fake BIOS" }
+ 
+ /// ADL-P: ports A, B = combo PHYs A, B; ports D..G = Type-C TC1..TC4.
+ let adlP =
+@@ -108,7 +140,42 @@
+         Dc6LosesHrrHandler = false
+         // LPDDR5-4800, 4 channels (x16 subchannels)
+         DramType = 2u; DramChannels = 4u
+-        QgvPoints = [| (64u, 19u, 19u, 10u, 45u); (80u, 24u, 24u, 12u, 56u); (112u, 33u, 33u, 17u, 78u); (144u, 43u, 43u, 22u, 101u) |] }
++        QgvPoints = [| (64u, 19u, 19u, 10u, 45u); (80u, 24u, 24u, 12u, 56u); (112u, 33u, 33u, 17u, 78u); (144u, 43u, 43u, 22u, 101u) |]
++        // xelpd_port_mapping DVO_PORT_DPF..DPI / HDMIF..I, adlp_aux_ch_map
++        // DP_AUX_F..I, adlp_ddc_pin_map: VBT ADLP_DDC_BUS_PORT_TC1..4 (3..6)
++        // -> GMBUS pins 9..12
++        TcVbt = [| for tc in 1..4 -> { DvoDp = 11 + 2 * tc; DvoHdmi = 12 + 2 * tc; Aux = 0x50 + 0x10 * tc; DdcPin = 2 + tc } |]
++        // TBT_PLL_ENABLE, ADLP_PORTTC_PLL_ENABLE(tc) = 0x46038 + 8 * tc
++        TcPllRegs = [ 0x46020; 0x46038; 0x46040; 0x46048; 0x46050 ] }
++
++/// TGL-UP3 (Tiger Lake GT2, 8086:9A49, the "tigerlake uy" subplatform):
++/// display 12 with combo PHYs A, B on ports A, B (no DDI C: i915's port_mask
++/// leaves it out) and six Type-C ports TC1..TC6 (ports D..I, Dekel PHYs,
++/// FIA1..3), PCH_TGP south display, the TGL power-well map, laptop
++/// (eDP + OpRegion).  PCI revision 1 ("rev 01" on i5/i7-11x5G7): GT B0,
++/// display C0 (tgl_uy_revids / tgl_uy_steppings).
++let tgl =
++    { adlP with
++        Name = "tgl"; DeviceId = 0x9A49us; DisplayVer = 12
++        Ports = [| Combo 0; Combo 1; NoPort; TypeC 0; TypeC 1; TypeC 2; TypeC 3; TypeC 4; TypeC 5 |]
++        PowerWells = TglWells; DbufSlices = 2; FbcInstances = 1
++        // LPDDR4x-4267, 4 channels
++        DramType = 3u; DramChannels = 4u
++        PciRevision = 0x01uy
++        TcFlavor = TcTgl
++        // default port_mapping DVO_PORT_DPD..DPI / HDMID..I, direct_aux_ch_map
++        // DP_AUX_D..I, icp_ddc_pin_map: VBT ICL_DDC_BUS_PORT_1..TGL_DDC_BUS_PORT_6
++        // (4..9) -> GMBUS pins 9..14
++        TcVbt =
++            [| { DvoDp = 9; DvoHdmi = 3; Aux = 0x30; DdcPin = 4 }
++               { DvoDp = 11; DvoHdmi = 12; Aux = 0x50; DdcPin = 5 }
++               { DvoDp = 13; DvoHdmi = 14; Aux = 0x60; DdcPin = 6 }
++               { DvoDp = 15; DvoHdmi = 16; Aux = 0x70; DdcPin = 7 }
++               { DvoDp = 17; DvoHdmi = 18; Aux = 0x80; DdcPin = 8 }
++               { DvoDp = 19; DvoHdmi = 20; Aux = 0x90; DdcPin = 9 } |]
++        // TBT_PLL_ENABLE, MG_PLL_ENABLE(tc) = 0x46030 + 4 * tc
++        TcPllRegs = 0x46020 :: [ for tc in 0..5 -> 0x46030 + 4 * tc ]
++        VbtSignature = "$VBT TIGERLAKE      "; BiosName = "TGL fake BIOS" }
+ 
+ /// Arc A380 (DG2-G11); the DG2-only units are Dg2.fs (track G6).  XE_HPD
+ /// display (xe_hpd_display = XE_LPD features + CDCLK squash): ports A, B,
+@@ -122,21 +189,25 @@
+         Name = "dg2"; DeviceId = 0x56A5us; IsDgfx = true; GraphicsVer = 1255; DisplayVer = 13
+         Ports = [| Snps 0; Snps 1; Snps 2; Snps 5; NoPort; NoPort; NoPort; Snps 3; NoPort |]
+         HasTypeC = false; Laptop = false; Dc6LosesHrrHandler = false
+-        MmioSize = 0x400000 }
+-
+-let all = [ adlS; adlP; dg2 ]
++        MmioSize = 0x400000
++        TcVbt = [||]; TcPllRegs = [] }
++
++let all = [ adlS; adlP; tgl; dg2 ]
+ 
+ /// Descriptor of an --platform value (adl-s for anything unknown, like the
+ /// option parser's default).
+ let ofName (name: string) =
+     match name with
+     | "adl-p" -> adlP
++    | "tgl" -> tgl
+     | "dg2" -> dg2
+     | _ -> adlS
+ 
+ /// The PHY behind enum port `port` (NoPort outside A..I).
+ let phyOfPort (d: PlatformDesc) (port: int) = if port >= 0 && port < d.Ports.Length then d.Ports.[port] else NoPort
+ let hasPort (d: PlatformDesc) (port: int) = phyOfPort d port <> NoPort
++/// Type-C ports (TC1..TCn).
++let tcCount (d: PlatformDesc) = d.Ports |> Array.sumBy (function TypeC _ -> 1 | _ -> 0)
+ /// MMIO bases of the combo PHYs present, by enum phy.
+ let comboPhys (d: PlatformDesc) =
+     d.Ports |> Array.choose (function Combo p -> Some p | _ -> None) |> Array.sort |> Array.map (fun p -> comboPhyBase.[p]) |> List.ofArray
+--- a/fakegpu/Core/Regs.fs
++++ b/fakegpu/Core/Regs.fs
+@@ -149,7 +149,6 @@
+ let I915_ADLP_DBUF_CTL_EXTRA = [ 0x44300; 0x44304 ]
+ /// ADL-P PLLs besides DPLL0/1: TBT_PLL_ENABLE and the four Type-C (Dekel)
+ /// PLLs, ADLP_PORTTC_PLL_ENABLE(tc) = 0x46038 + 8 * tc (intel_tc_pll_enable_reg).
+-let I915_ADLP_PLL_EXTRA = [ 0x46020; 0x46038; 0x46040; 0x46048; 0x46050 ]
+ /// SKL_FUSE_STATUS on ADL-P: also PG6..PG9 (PW_A..PW_D, hsw.idx 5..8 ->
+ /// pw_idx_to_pg = idx + 1, bit 27 - pg).
+ let I915_ADLP_FUSE_STATUS = 0x8FFC0000u
+--- a/fakegpu/Core/State.fs
++++ b/fakegpu/Core/State.fs
+@@ -134,6 +134,9 @@
+     /// Dekel PHY register banks (tc 0..3, bank, offset) -> value: each PHY
+     /// is a 4 KiB MMIO window selected by HIP_INDEX_REG (intel_dkl_phy.c).
+     member val Dkl = SortedDictionary<int, uint32>()
++    /// TGL: TC-cold blocked through pcode (TGL_PCODE_TCCOLD block request,
++    /// i915's TC_cold_off power well), Tc.fs.
++    member val TcColdBlocked = false with get, set
+     member val Sync = obj ()
+     member _.Log(line: string) = log line
+     member _.Bars = bars
+--- a/fakegpu/Core/Tc.fs
++++ b/fakegpu/Core/Tc.fs
+@@ -1,17 +1,26 @@
+-/// ADL-P Type-C subsystem (TCSS) as i915's adlp_tc_phy_ops sees it
+-/// (intel_tc.c, intel_dkl_phy.c, Linux v7.0):
++/// The Type-C subsystem (TCSS) of display 12/13 parts as i915 sees it
++/// (intel_tc.c, intel_dkl_phy.c, Linux v7.0), for N Type-C ports
++/// (Platform.tcCount: ADL-P TC1..TC4 = ports D..G, TGL TC1..TC6 = D..I):
+ ///
+-/// - four Type-C ports TC1..TC4 (enum port D..G), each with a Dekel (DKL)
+-///   PHY behind a 4 KiB MMIO window at 0x168000 + 0x1000 * tc whose bank is
+-///   picked by HIP_INDEX_REG (one byte per port);
+-/// - the modular FIA (FIA1 for TC1/2, FIA2 for TC3/4) reporting the lane and
+-///   pin assignment the IOM firmware negotiated for DP-alt mode;
+-/// - TCSS_DDI_STATUS (IOM ready + live status) and the north GEN11_DE_HPD_ISR
+-///   live status (DP-alt / TBT); legacy ports report hot-plug in SDEISR;
+-/// - PHY ownership through DDI_BUF_CTL bit 6 (DDI_BUF_CTL_TC_PHY_OWNERSHIP);
+-/// - TC-cold: with no AUX USBC/TBT power well requested the TCSS is power
+-///   gated, FIA and DKL registers read all-ones and writes are dropped (i915
+-///   blocks TC-cold through the port's AUX power domain before touching them).
++/// - each port has a Dekel (DKL) PHY behind a 4 KiB MMIO window at
++///   0x168000 + 0x1000 * tc whose bank is picked by HIP_INDEX_REG (one byte
++///   per port, REG0 for TC1..4, REG1 for TC5/6);
++/// - the modular FIAs (FIAn serves TC(2n-1)/TC(2n)) report the lane and pin
++///   assignment the IOM firmware negotiated for DP-alt mode, the TC/TBT live
++///   state and DP_PHY_MODE_STATUS_COMPLETED;
++/// - legacy ports report hot-plug in SDEISR, DP-alt / TBT in the north
++///   GEN11_DE_HPD_ISR (and, on ADL-P, TCSS_DDI_STATUS);
++/// - two PHY flavours (Platform.TcFlavor):
++///   * ADL-P (adlp_tc_phy_ops): TCSS_DDI_STATUS holds IOM ready + live
++///     status; display owns the PHY through DDI_BUF_CTL bit 6
++///     (DDI_BUF_CTL_TC_PHY_OWNERSHIP); TC-cold is blocked by any AUX
++///     USBC/TBT power well;
++///   * TGL (tgl_tc_phy_ops): no TCSS_DDI_STATUS; display owns the PHY
++///     through the FIA (PORT_TX_DFLEXDPCSSS DP_PHY_MODE_STATUS_NOT_SAFE);
++///     TC-cold is blocked by a pcode request (TGL_PCODE_TCCOLD, i915's
++///     TC_cold_off power well);
++/// - TC-cold: unless blocked, the TCSS is power gated: FIA and DKL registers
++///   read all-ones and writes are dropped.
+ ///
+ /// The external sink may sit on one TC port in DP-alt (4 or 2 lanes), legacy
+ /// (native connector wired to the PHY) or Thunderbolt-tunnel mode.
+@@ -29,7 +38,7 @@
+ let DKL_BASE = 0x168000
+ let HIP_INDEX_REG0 = 0x1010A0
+ let HIP_INDEX_REG1 = 0x1010A4
+-let FIA_BASES = [| 0x163000; 0x16E000 |]
++let FIA_BASES = [| 0x163000; 0x16E000; 0x16F000 |]
+ let DFLEXPA1 = 0x880
+ let DFLEXDPPMS = 0x890
+ let DFLEXDPCSSS = 0x894
+@@ -38,6 +47,8 @@
+ let TCSS_DDI_STATUS (tc: int) = 0x161500 + 4 * tc     // tc 0-based
+ let DDI_BUF_CTL (tc: int) = 0x64300 + 0x100 * tc      // PORT_TC1 = PORT_D
+ let TC_PHY_OWNERSHIP = 1u <<< 6
++/// TGL_PCODE_TCCOLD: block (data 0) / unblock (data bit 0) TC-cold.
++let PCODE_TCCOLD = 0x26u
+ let DP_AUX_CH_CTL_TBT_IO = 1u <<< 11
+ /// DKL_CMN_UC_DW_27 (bank 2, 0x36C): UC_HEALTH, polled after the AUX USBC
+ /// power well comes up (icl_tc_phy_aux_power_well_enable).
+@@ -48,12 +59,26 @@
+ let private h32 (v: uint32) = "0x" + v.ToString("x8")
+ let private hreg (r: int) = "0x" + r.ToString("x6")
+ 
+-/// TCSS out of TC-cold: some AUX USBC1..4 (idx 3..6) or TBT1..4 (idx 9..12)
+-/// power well is up (ICL_PWR_WELL_CTL_AUX state bits).
++let private tgl (g: Gpu) = g.Desc.TcFlavor = Platform.TcTgl
++/// Number of Type-C ports.
++let count (g: Gpu) = Platform.tcCount g.Desc
++
++/// TCSS out of TC-cold.  ADL-P: some AUX USBCn (idx 3..) or TBTn (idx 9..)
++/// power well is up (ICL_PWR_WELL_CTL_AUX state bits).  TGL: pcode was
++/// asked to block TC-cold.
+ let awake (g: Gpu) =
+-    let st = g.U32 0x45444
+-    let on idx = st &&& (1u <<< (2 * idx)) <> 0u
+-    on 3 || on 4 || on 5 || on 6 || on 9 || on 10 || on 11 || on 12
++    if tgl g then g.TcColdBlocked
++    else
++        let st = g.U32 0x45444
++        let on idx = st &&& (1u <<< (2 * idx)) <> 0u
++        Seq.exists (fun tc -> on (3 + tc) || on (9 + tc)) (seq { 0 .. count g - 1 })
++
++/// pcode TGL_PCODE_TCCOLD request (Display.fs): `block` = data bit 0 clear.
++/// The answer (data 0, EXIT_FAILED clear) is always success.
++let coldRequest (g: Gpu) (block: bool) =
++    if block <> g.TcColdBlocked then
++        g.Log("[vfio-fakegpu] i915 tc-cold " + (if block then "blocked" else "unblocked") + " (pcode)")
++    g.TcColdBlocked <- block
+ 
+ /// The mode the external sink's port on TC port `tc` (0-based) is wired /
+ /// cabled for, plugged in or not.
+@@ -73,23 +98,32 @@
+     | Some "legacy" -> Some "legacy"
+     | _ -> extMode g tc
+ 
+-let private isFia (reg: int) =
+-    FIA_BASES |> Array.exists (fun b -> reg >= b && reg < b + 0x1000
+-                                        && (let o = reg - b in o = DFLEXPA1 || o = DFLEXDPPMS || o = DFLEXDPCSSS || o = DFLEXDPSP || o = DFLEXDPMLE1))
+-
+-/// Registers this module serves (ADL-P only).
+-let owns (reg: int) =
+-    (reg >= DKL_BASE && reg < DKL_BASE + 0x4000)
++/// FIAs present: one per two Type-C ports.
++let private fias (g: Gpu) = (count g + 1) / 2
++
++let private isFia (g: Gpu) (reg: int) =
++    FIA_BASES |> Array.truncate (fias g)
++    |> Array.exists (fun b -> reg >= b && reg < b + 0x1000
++                              && (let o = reg - b in o = DFLEXPA1 || o = DFLEXDPPMS || o = DFLEXDPCSSS || o = DFLEXDPSP || o = DFLEXDPMLE1))
++
++/// ADL-P TCSS_DDI_STATUS(tc) (none on TGL).
++let private isDdiStatus (g: Gpu) (reg: int) =
++    not (tgl g) && reg >= 0x161500 && reg < 0x161500 + 4 * count g
++
++/// Registers this module serves (platforms with Type-C ports).
++let owns (g: Gpu) (reg: int) =
++    (reg >= DKL_BASE && reg < DKL_BASE + 0x1000 * count g)
+     || reg = HIP_INDEX_REG0 || reg = HIP_INDEX_REG1
+-    || (reg >= 0x161500 && reg < 0x161510)
+-    || isFia reg
++    || isDdiStatus g reg
++    || isFia g reg
+ 
+ let private bankOf (g: Gpu) (tc: int) =
+     int ((g.U32(if tc < 4 then HIP_INDEX_REG0 else HIP_INDEX_REG1) >>> (8 * (tc % 4))) &&& 0xFu)
+ 
+ let private coldAccess (g: Gpu) (reg: int) (what: string) =
++    let why = if tgl g then "TC-cold not blocked through pcode" else "no AUX USBC/TBT power well up"
+     Lint.report g "tc_cold_access" reg
+-        (what + " " + hreg reg + " while the TCSS is in TC-cold (no AUX USBC/TBT power well up): reads 0xffffffff, writes dropped")
++        (what + " " + hreg reg + " while the TCSS is in TC-cold (" + why + "): reads 0xffffffff, writes dropped")
+ 
+ /// Lane assignment (DP_LANE_ASSIGNMENT, PHY lanes 0..3) and pin assignment
+ /// the IOM gives the port: DP-alt 4 lanes = pin C, 2 lanes = pin D.
+@@ -99,9 +133,23 @@
+     | Some "legacy" -> 0xFu, 0u
+     | _ -> 0u, 0u
+ 
++let private logOwnership (g: Gpu) (tc: int) (display: bool) =
++    g.Log("[vfio-fakegpu] i915 tc" + string (tc + 1) + " phy ownership="
++          + (if display then "display" else "released")
++          + " mode=" + defaultArg (extAttached g tc) "none"
++          + (match g.Ext with
++             | Some k when not k.Connected && extAttached g tc <> None -> " (unplugged)"
++             | _ -> ""))
++
++/// Does display own TC port `tc`'s PHY?  `ddiBuf` = the DDI_BUF_CTL value
++/// being written (ADL-P keeps ownership there; TGL in the FIA).
++let private displayOwns (g: Gpu) (tc: int) (ddiBuf: uint32) =
++    if tgl g then g.U32(FIA_BASES.[tc / 2] + DFLEXDPCSSS) &&& (1u <<< (tc % 2)) <> 0u
++    else ddiBuf &&& TC_PHY_OWNERSHIP <> 0u
++
+ let private fiaRead (g: Gpu) (b: int) (o: int) =
+     let fia = Array.findIndex ((=) b) FIA_BASES
+-    let ports = [ 0; 1 ] |> List.map (fun idx -> idx, fia * 2 + idx)
++    let ports = [ 0; 1 ] |> List.map (fun idx -> idx, fia * 2 + idx) |> List.filter (fun (_, tc) -> tc < count g)
+     match o with
+     | o when o = DFLEXDPSP ->
+         ports |> List.fold (fun acc (idx, tc) ->
+@@ -125,7 +173,7 @@
+ /// MMIO read of a TCSS register.
+ let read (g: Gpu) (reg: int) : uint32 =
+     if reg = HIP_INDEX_REG0 || reg = HIP_INDEX_REG1 then g.U32 reg
+-    elif reg >= 0x161500 && reg < 0x161510 then
++    elif isDdiStatus g reg then
+         // TCSS_DDI_STATUS: the IOM is up (READY) whatever is connected
+         // (adlp_tc_phy_is_ready); HPD live status for DP-alt / TBT.
+         let tc = (reg - 0x161500) / 4
+@@ -138,7 +186,7 @@
+     elif not (awake g) then
+         coldAccess g reg "read"
+         0xFFFFFFFFu
+-    elif reg >= DKL_BASE && reg < DKL_BASE + 0x4000 then
++    elif reg >= DKL_BASE && reg < DKL_BASE + 0x1000 * count g then
+         let tc = (reg - DKL_BASE) / 0x1000
+         let off = reg &&& 0xFFF
+         let bank = bankOf g tc
+@@ -151,9 +199,9 @@
+ /// MMIO write of a TCSS register.
+ let write (g: Gpu) (reg: int) (v: uint32) =
+     if reg = HIP_INDEX_REG0 || reg = HIP_INDEX_REG1 then g.Put(reg, v)
+-    elif reg >= 0x161500 && reg < 0x161510 then ()           // read-only status
++    elif isDdiStatus g reg then ()                           // read-only status
+     elif not (awake g) then coldAccess g reg ("write " + h32 v + " to")
+-    elif reg >= DKL_BASE && reg < DKL_BASE + 0x4000 then
++    elif reg >= DKL_BASE && reg < DKL_BASE + 0x1000 * count g then
+         let tc = (reg - DKL_BASE) / 0x1000
+         g.Dkl.[dklKey tc (bankOf g tc) (reg &&& 0xFFF)] <- v
+     else
+@@ -164,7 +212,7 @@
+             // they must be lanes the IOM assigned to DP (intel_tc_port_set_fia_lane_count
+             // picks them from the port's max lane count).
+             let fia = Array.findIndex ((=) b) FIA_BASES
+-            for idx in 0..1 do
++            for idx in 0 .. (min 2 (count g - fia * 2)) - 1 do
+                 let tc = fia * 2 + idx
+                 let mle = (v >>> (4 * idx)) &&& 0xFu
+                 match extMode g tc with
+@@ -174,30 +222,33 @@
+                          + " outside the DP-alt lane assignment 0x" + (fst (lanesOf g tc)).ToString("x"))
+                 | _ -> ()
+             g.Put(reg, v)
+-        elif o = DFLEXDPCSSS then g.Put(reg, v)
++        elif o = DFLEXDPCSSS then
++            // TGL: DP_PHY_MODE_STATUS_NOT_SAFE(idx) = display owns the PHY.
++            if tgl g then
++                let fia = Array.findIndex ((=) b) FIA_BASES
++                let old = g.U32 reg
++                for idx in 0 .. (min 2 (count g - fia * 2)) - 1 do
++                    if (old ^^^ v) &&& (1u <<< idx) <> 0u then logOwnership g (fia * 2 + idx) (v &&& (1u <<< idx) <> 0u)
++            g.Put(reg, v)
+         else ()                                                // DFLEXDPSP / PA1 / PPMS: read-only
+ 
+ /// DDI_BUF_CTL write on a TC port (`v` = value about to be stored): log PHY
+ /// ownership changes and check the enable against the port's mode.
+ let ddiBufWrite (g: Gpu) (reg: int) (old: uint32) (v: uint32) =
+     let tc = (reg - 0x64300) / 0x100
+-    if tc >= 0 && tc < 4 && (reg - 0x64300) % 0x100 = 0 then
+-        if (old ^^^ v) &&& TC_PHY_OWNERSHIP <> 0u then
+-            g.Log("[vfio-fakegpu] i915 tc" + string (tc + 1) + " phy ownership="
+-                  + (if v &&& TC_PHY_OWNERSHIP <> 0u then "display" else "released")
+-                  + " mode=" + defaultArg (extAttached g tc) "none"
+-                  + (match g.Ext with
+-                     | Some k when not k.Connected && extAttached g tc <> None -> " (unplugged)"
+-                     | _ -> ""))
++    if tc >= 0 && tc < count g && (reg - 0x64300) % 0x100 = 0 then
++        if not (tgl g) && (old ^^^ v) &&& TC_PHY_OWNERSHIP <> 0u then
++            logOwnership g tc (v &&& TC_PHY_OWNERSHIP <> 0u)
++        let owned = displayOwns g tc v
+         if v &&& I915_DDI_BUF_CTL_ENABLE_BIT <> 0u && old &&& I915_DDI_BUF_CTL_ENABLE_BIT = 0u then
+             match extAttached g tc with
+             | _ when g.Ext.IsSome && extMode g tc = None && extAttached g tc <> Some "legacy" -> ()
+                 // A hot-plug race (cable pulled, i915 not yet told): harmless.
+-            | Some "tbt" when v &&& TC_PHY_OWNERSHIP <> 0u ->
++            | Some "tbt" when owned ->
+                 // TBT-alt: the PHY belongs to the TBT subsystem.
+                 Lint.report g "tc_phy_owned_in_tbt" reg $"DDI_BUF_CTL TC{tc + 1} {h32 v}: enabled with PHY ownership in TBT-alt mode"
+-            | Some m when m <> "tbt" && v &&& TC_PHY_OWNERSHIP = 0u ->
+-                // DP-alt / legacy: display must own the PHY (adlp_tc_phy_connect).
++            | Some m when m <> "tbt" && not owned ->
++                // DP-alt / legacy: display must own the PHY (adlp/icl_tc_phy_connect).
+                 Lint.report g "tc_phy_not_owned" reg $"DDI_BUF_CTL TC{tc + 1} {h32 v}: enabled in {m} mode without PHY ownership"
+             | None ->
+                 Lint.report g "tc_port_disconnected" reg $"DDI_BUF_CTL TC{tc + 1} {h32 v}: enabled with nothing connected"
+@@ -240,7 +291,7 @@
+ //   replug port=tcN [...]     (4 lanes, pin C), dp-alt:2 (pin D) or tbt
+ //                             (a Thunderbolt dock)
+ //
+-// Rules (what the machine allows): ADL-P only; the VBT is fixed at power-on,
++// Rules (what the machine allows): Type-C platforms only; the VBT is fixed at power-on,
+ // so the sink can move only to ports it lists as USB-C (every TC port the
+ // sink did not boot on in legacy mode) or back to DDI B if it booted there;
+ // a legacy port is a native connector (no move, no tc-mode); a plugged cable
+@@ -281,10 +332,12 @@
+ let checkPortSel (g: Gpu) (cmd: string) (sel: PortSel) =
+     match g.Ext with
+     | Some k when sel.Port.IsSome || sel.Mode.IsSome ->
+-        if not g.Desc.HasTypeC then failwith "port= / tc-mode= address ADL-P ports (--platform adl-p)"
++        if not g.Desc.HasTypeC then failwith "port= / tc-mode= address Type-C ports (--platform adl-p or tgl)"
++        let n = count g
++        let isTc (p: string) = p.Length = 3 && p.StartsWith "tc" && p.[2] >= '1' && int p.[2] - int '0' <= n
+         match sel.Port with
+-        | Some p when not (p = "ddi-b" || p = "tc1" || p = "tc2" || p = "tc3" || p = "tc4") ->
+-            failwith ("unknown port " + p + " (tc1..tc4, ddi-b)")
++        | Some p when not (p = "ddi-b" || isTc p) ->
++            failwith ("unknown port " + p + " (tc1..tc" + string n + ", ddi-b)")
+         | _ -> ()
+         let cur = g.Opts.ExtPort
+         if cmd = "plug" || cmd = "replug" then
+--- a/fakegpu/Core/Tests/Tests.fs
++++ b/fakegpu/Core/Tests/Tests.fs
+@@ -1563,7 +1563,7 @@
+     checkEq "tbt pll lock" 0xC0000000u (h.R32 0x46020)
+     // VBT
+     let panel = h.Model.State.Edp.Spec
+-    let vbt = Vbt.build panel None Vbt.onDdiB
++    let vbt = Vbt.build Platform.adlP panel None Vbt.onDdiB
+     checkEq "vbt sig" "$VBT" (System.Text.Encoding.ASCII.GetString(vbt, 0, 4))
+     checkEq "vbt checksum" 0 ((vbt |> Array.sumBy int) &&& 0xFF)
+     checkEq "vbt size" (int (BitConverter.ToUInt16(vbt, 24))) vbt.Length
+@@ -1622,7 +1622,7 @@
+     let (ed, _) = blocks.[27]
+     checkEq "edp t1t3" 2000 (int (BitConverter.ToUInt16(vbt, ed + 10 * Vbt.PanelType)))
+     // external HDMI on DDI B gets an EFP1 child
+-    let vbt2 = Vbt.build panel (Some(Edid.external "hdmi:1920x1080")) Vbt.onDdiB
++    let vbt2 = Vbt.build Platform.adlP panel (Some(Edid.external "hdmi:1920x1080")) Vbt.onDdiB
+     checkEq "efp child hdmi" 0x60D2 (int (BitConverter.ToUInt16(vbt2, 0x30 + 22 + 10 + 3 + 5 + 39 + 2)))
+     // OpRegion written to guest memory at ASLS on first read of ASLS
+     let addr = ModelOptions.opRegionAddr h.Model.State.Opts
+@@ -1962,6 +1962,71 @@
+     let path = "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackB/state_stolen_test.json"
+     h.M.DumpState path
+     checkEq "dump stolen roundtrip" (Some(128, 0x30000000UL)) (ModelOptions.seedStolen path)
++
++/// TGL-UP3 as a third platform: descriptor data (device, revision, VBT),
++/// six Type-C ports on three FIAs, TC-cold through pcode, PHY ownership in
++/// the FIA (tgl_tc_phy_ops), MG PLLs, AUX H/I.
++let testTgl () =
++    let mk (extra: string[]) =
++        let argv = Array.concat [ canonicalArgv; [| "--platform"; "tgl" |]; extra ]
++        Harness(fun _ -> { ModelOptions.parse argv with DisableTimers = true; HwLint = true })
++    let h = mk [| "--ext-sink"; "dp:1920x1080"; "--ext-port"; "tc5" |]
++    checkEq "tgl device" 0x9A498086u (h.M.RawConfigRead(0, 4))
++    checkEq "tgl revision" 1u (h.M.RawConfigRead(8, 1))
++    checkEq "tgl tc count" 6 (Platform.tcCount h.Model.State.Desc)
++    checkEq "tgl ext port = TC5 = PORT_H" 7 h.Model.State.ExtPortIdx
++    // VBT: TIGERLAKE signature; TC5 child = DVO_PORT_DPH (17), DP_AUX_H (0x80), DDC TGL_DDC_BUS_PORT_5 (8)
++    let vbt = Vbt.build h.Model.State.Desc h.Model.State.Edp.Spec None { Tc = 5; Mode = "dp-alt" }
++    checkEq "tgl vbt sig" "$VBT TIGERLAKE" (System.Text.Encoding.ASCII.GetString(vbt, 0, 14))
++    checkEq "tgl vbt checksum" 0 ((vbt |> Array.sumBy int) &&& 0xFF)
++    let hasChild (dvo: int) (aux: int) (ddc: int) =
++        let mutable found = false
++        for i in 0 .. vbt.Length - Vbt.ChildSize do
++            if int vbt.[i + 16] = dvo && int vbt.[i + 25] = aux && int vbt.[i + 19] = ddc && vbt.[i + 2] = 0xC6uy then found <- true
++        found
++    check "tgl vbt tc1 child" (hasChild 9 0x30 4)
++    check "tgl vbt tc6 child" (hasChild 19 0x90 9)
++    // TC-cold: FIA all-ones until pcode blocks it
++    checkEq "tgl fia cold" 0xFFFFFFFFu (h.R32 0x1638A0)
++    check "tgl cold lint" (hasLint h "tc_cold_access")
++    let pcode (data: uint32) =
++        h.W32(0x138128, data)
++        h.W32(0x138124, 0x80000000u ||| 0x26u)
++        checkEq "tgl pcode done" 0u (h.R32 0x138124 &&& 0x80000000u)
++    pcode 0u
++    check "tgl tc-cold blocked" h.Model.State.TcColdBlocked
++    checkEq "tgl pcode block ok" 0u (h.R32 0x138128 &&& 1u)
++    // FIA3 (0x16F000) serves TC5/TC6: modular, TC5 (idx 0) live in DP-alt, 4 lanes, pin C
++    checkEq "tgl fia3 dpsp" (0x10u ||| 0x20u ||| 0xFu) (h.R32 0x16F8A0)
++    checkEq "tgl fia3 pin C" 3u (h.R32 0x16F880 &&& 0xFu)
++    checkEq "tgl fia3 ppms" 1u (h.R32 0x16F890 &&& 1u)
++    checkEq "tgl fia1 nothing" 0x10u (h.R32 0x1638A0)
++    check "tgl no tcss ddi status" (not (Tc.owns h.Model.State 0x161500))
++    // Ownership via DFLEXDPCSSS NOT_SAFE: DDI_BUF enable without it is a lint
++    h.W32(0x64700, 0x80000000u)
++    check "tgl not owned lint" (hasLint h "tc_phy_not_owned")
++    h.W32(0x64700, 0u)
++    h.W32(0x16F894, 1u)
++    check "tgl ownership logged" (h.Logs |> Seq.exists (fun l -> l.Contains "i915 tc5 phy ownership=display mode=dp-alt"))
++    let before = (lintLines h).Length
++    h.W32(0x64700, 0x80000000u)
++    checkEq "tgl owned: no new lint" before (lintLines h).Length
++    // MG_PLL_ENABLE(TC6) locks, AUX I exists
++    h.W32(0x46044, 0x80000000u)
++    checkEq "tgl mg pll6 lock" 0xC0000000u (h.R32 0x46044)
++    check "tgl aux i" (Aux.isAuxCtl h.Model.State 0x64810)
++    check "tgl no aux c" (not (Aux.isAuxCtl h.Model.State 0x64210))
++    // ctl: tc6 is a port, tc7 is not
++    let ok (cmd: string) = let r = h.Model.Control cmd in check ("tgl ctl ok: " + cmd + " -> " + r) (r.StartsWith "ok")
++    let err (cmd: string) = let r = h.Model.Control cmd in check ("tgl ctl error: " + cmd + " -> " + r) (r.StartsWith "error")
++    err "plug port=tc7"
++    ok "unplug"
++    ok "plug port=tc6"
++    checkEq "tgl ext moved to PORT_I" 8 h.Model.State.ExtPortIdx
++    checkEq "tgl fia3 tc6 live" (0x10u ||| (0x20u <<< 8) ||| (0xFu <<< 8)) (h.R32 0x16F8A0)
++    // unblock: back to cold
++    pcode 1u
++    checkEq "tgl fia cold again" 0xFFFFFFFFu (h.R32 0x16F8A0)
+ 
+ let testPlatformHooks () =
+     // Descriptors (Platform.fs) and --platform dg2.
+@@ -2232,5 +2297,6 @@
+     testGtFreq ()
+     testEventsSnapshot ()
+     testPlatformHooks ()
++    testTgl ()
+     printfn "%d passed, %d failed" passes failures
+     if failures = 0 then 0 else 1
+--- a/fakegpu/Core/Vbt.fs
++++ b/fakegpu/Core/Vbt.fs
+@@ -84,7 +84,7 @@
+ /// (xelpd_port_mapping: DVO_PORT_DPF..DPI, aux DP_AUX_F..I, adlp_ddc_pin_map
+ /// GMBUS pins 9..12).  A port the external sink uses in legacy mode is a
+ /// native DP++ / HDMI connector (no Type-C / TBT flags).
+-let private generalDefinitions (edpLanes: int) (ext: Edid.SinkSpec option) (at: ExtAttach) =
++let private generalDefinitions (desc: Platform.PlatformDesc) (edpLanes: int) (ext: Edid.SinkSpec option) (at: ExtAttach) =
+     let d = Buf()
+     d.U8 0          // crt_ddc_gmbus_pin: none
+     d.U8 0          // dpms bits
+@@ -107,9 +107,10 @@
+         d.Bytes(child 0x0004 0x60D6 7 2 0x10 k.MaxLanes true true)
+     | None -> ()
+     if ext.IsSome && at.Tc = 0 then used <- used + 1
+-    for tc in 1..4 do
+-        let dpPort, hdmiPort, aux, pin = 11 + 2 * tc, 12 + 2 * tc, 0x50 + 0x10 * tc, 8 + tc
+-        let handle = efpHandles.[tc - 1]
++    for tc in 1..desc.TcVbt.Length do
++        let p = desc.TcVbt.[tc - 1]
++        let dpPort, hdmiPort, aux, pin = p.DvoDp, p.DvoHdmi, p.Aux, p.DdcPin
++        let handle = efpHandles.[(tc - 1) % efpHandles.Length]
+         match ext with
+         | Some k when at.Tc = tc && at.Mode = "legacy" && k.Kind = "hdmi" ->
+             d.Bytes(child handle 0x60D2 hdmiPort pin aux 4 true false)
+@@ -276,9 +277,9 @@
+ let private lfpPower () = block 44 (Array.zeroCreate 78)
+ 
+ /// The VBT ($VBT header + BDB).
+-let build (panel: Edid.SinkSpec) (ext: Edid.SinkSpec option) (at: ExtAttach) : byte[] =
++let build (desc: Platform.PlatformDesc) (panel: Edid.SinkSpec) (ext: Edid.SinkSpec option) (at: ExtAttach) : byte[] =
+     let bdbHeaderSize = 22
+-    let before = Array.concat [ generalFeatures (); generalDefinitions panel.MaxLanes ext at; driverFeatures ()
++    let before = Array.concat [ generalFeatures (); generalDefinitions desc panel.MaxLanes ext at; driverFeatures ()
+                                 edp panel; lfpOptions () ]
+     let ptrsLen = (lfpDataPtrs 0).Length
+     // Block 42's data begins after its own 3-byte header, behind block 41.
+@@ -293,7 +294,7 @@
+     bdb.Bytes blocks
+     let bdbBytes = bdb.ToArray()
+     let vbt = Buf()
+-    vbt.Bytes(Encoding.ASCII.GetBytes "$VBT ALDERLAKE-P    ")
++    vbt.Bytes(Encoding.ASCII.GetBytes desc.VbtSignature)
+     vbt.U16 251                           // VBT version
+     vbt.U16 0x30                          // header_size
+     vbt.U16(0x30 + bdbBytes.Length)       // vbt_size
+@@ -313,14 +314,14 @@
+ 
+ /// The 8 KiB IGD OpRegion (version 2.1): header, mailbox 1 (public ACPI),
+ /// 3 (ASLE), 4 (VBT at 0x400) and 5 (ASLE ext, the panel EDID).  No SWSCI.
+-let opRegion (panel: Edid.SinkSpec) (ext: Edid.SinkSpec option) (at: ExtAttach) : byte[] =
++let opRegion (desc: Platform.PlatformDesc) (panel: Edid.SinkSpec) (ext: Edid.SinkSpec option) (at: ExtAttach) : byte[] =
+     let r = Array.zeroCreate<byte> OpRegionSize
+     let put (off: int) (bytes: byte[]) = Buffer.BlockCopy(bytes, 0, r, off, bytes.Length)
+     let u32 (off: int) (v: uint32) = put off (BitConverter.GetBytes v)
+     put 0 (Encoding.ASCII.GetBytes "IntelGraphicsMem")
+     u32 0x10 8u                           // size in KiB
+     r.[0x14] <- 0uy; r.[0x15] <- 0uy; r.[0x16] <- 1uy; r.[0x17] <- 2uy   // over: 2.1.0
+-    put 0x18 (Encoding.ASCII.GetBytes "ADL-P fake BIOS")
++    put 0x18 (Encoding.ASCII.GetBytes desc.BiosName)
+     put 0x38 (Encoding.ASCII.GetBytes "fsc GOP 1.0")
+     u32 0x58 0x15u                        // mboxes: ACPI | ASLE | ASLE_EXT
+     // Mailbox 1 (0x100): CLID (0x1AC) = lid open, CDCK = undocked.
+@@ -333,7 +334,7 @@
+         put (0x31C + 2 * i) (BitConverter.GetBytes v)
+     // PFMB (0x3A2): PWM frequency / min brightness not provided.
+     // Mailbox 4 (0x400): the VBT (fits in the 6 KiB mailbox).
+-    let vbt = build panel ext at
++    let vbt = build desc panel ext at
+     if vbt.Length > 0x1800 then failwith "VBT too big for OpRegion mailbox 4"
+     put 0x400 vbt
+     // Mailbox 5 (0x1C00): ASLE ext: PHED = number of valid 128-byte EDID
+--- a/fakegpu/Native/Host.fs
++++ b/fakegpu/Native/Host.fs
+@@ -137,16 +137,14 @@
+       Bar4Io: bool }
+ 
+ module HostOptions =
+-    /// ADL-S revid 0x0C = GT D0 / display C0 (i915 intel_step.c adls_revids),
+-    /// the production stepping lspci shows on real UHD 770 ("rev 0c").
+-    [<Literal>]
+-    let DefaultRevision = 0x0Cuy
++    // The default revision is the platform's production revid
++    // (PlatformDesc.PciRevision: ADL-S/ADL-P 0x0C, TGL 0x01).
+     let private valueFlags =
+         set [ "--socket"; "--size"; "--bar1-size"; "--bar2-size"; "--bar3-size"; "--bar4-size"; "--bar5-size"
+               "--timeout"; "--proof"; "--vendor"; "--device"; "--max-message"; "--max-xfer"; "--max-fds"
+               "--trace-limit"; "--irq-intx-count"; "--irq-msi-count"; "--model"
+               "--trace-jsonl"; "--trace-jsonl-hash-over"; "--dma-snapshot-dir"; "--dma-snapshot-max-pages"
+-              "--ppm"; "--vfu-dma-layout"; "--width"; "--height"; "--amdgpu-vram-mb"; "--revision" ]
++              "--ppm"; "--vfu-dma-layout"; "--width"; "--height"; "--amdgpu-vram-mb"; "--revision"; "--platform" ]
+ 
+     let parse (argv: string[]) : HostOptions =
+         let values = Dictionary<string, string>()
+@@ -166,7 +164,9 @@
+         { TraceJsonl = get "--trace-jsonl"
+           TraceJsonlHashOver = get "--trace-jsonl-hash-over" |> Option.map (ModelOptions.parseInt >> int) |> Option.defaultValue -1
+           DmaSnapshotDir = get "--dma-snapshot-dir"
+-          Revision = get "--revision" |> Option.map (ModelOptions.parseInt >> byte) |> Option.defaultValue DefaultRevision
++          Revision =
++            get "--revision" |> Option.map (ModelOptions.parseInt >> byte)
++            |> Option.defaultValue (Platform.ofName (ModelOptions.parse argv).Platform).PciRevision
+           Bar4Io = argv |> Array.contains "--bar4-io" }
+ 
+ // ---------------------------------------------------------------- JSONL trace
+--- a/scripts/probe_linux_gpu_vfio_user.sh
++++ b/scripts/probe_linux_gpu_vfio_user.sh
+@@ -144,10 +144,10 @@
+     seed_stolen_mb=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("stolen", {}).get("mb", ""))' "$SEED_STATE" 2>/dev/null)
+     [[ -n "$seed_stolen_mb" ]] && EXTRA_MODEL_ARGS="$EXTRA_MODEL_ARGS --stolen-mb $seed_stolen_mb"
+ fi
+-# ADL-P laptop firmware always reserves stolen memory: the model defaults to
++# Laptop (ADL-P, TGL) firmware always reserves stolen memory: the model defaults to
+ # 128 MiB (Core Options.fs).  Make it explicit so the base below follows
+ # this guest's low RAM instead of the model's fixed default (0x20000000).
+-if [[ " $EXTRA_MODEL_ARGS " =~ \ --platform[\ =]+adl-p\  && ! " $EXTRA_MODEL_ARGS " =~ \ --stolen-mb ]]; then
++if [[ " $EXTRA_MODEL_ARGS " =~ \ --platform[\ =]+(adl-p|tgl)\  && ! " $EXTRA_MODEL_ARGS " =~ \ --stolen-mb ]]; then
+     EXTRA_MODEL_ARGS="$EXTRA_MODEL_ARGS --stolen-mb 128"
+ fi
+ if [[ " $EXTRA_MODEL_ARGS " =~ \ --stolen-mb[\ =]+([0-9]+) ]]; then

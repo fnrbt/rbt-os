@@ -1,0 +1,143 @@
+--- a/compiler/tests/struct_signed_parity.fs
++++ b/compiler/tests/struct_signed_parity.fs
+@@ -0,0 +1,86 @@
++module StructSignedParity
++// Overlay field sign rules, run unchanged under fsc and rbt (scripts/test_struct_sign_parity.sh).
++// Same cases as compiler/tests/test_struct_signed.fsx (K, KS), written as a scalar program: no
++// printfn, lists or arrays, so rbt runs it natively without the F# runtime. int, int16 and sbyte
++// fields (and int<sid>) sign-extend on read; byte, uint16, uint32 and [<Bits>] fields stay
++// zero-extended. Raw ptrRead32 returns the int of the prelude (64-bit under fsc's default prelude,
++// int32 under rbt), so its check masks to the 32 bits. main writes each readback to word 8+i of the
++// buffer at addr and returns the number of failed checks.
++
++type RawOverlayAttribute() =
++    inherit System.Attribute()
++
++[<Measure>] type sid
++
++#if ADDR64
++let pw (x: int64) = x
++#else
++let pw (x: int64) = int x
++#endif
++
++[<Struct; RawOverlay>]
++type T = { mutable Hdr: int64; mutable Rc: int; mutable S16: int16; mutable S8: sbyte
++           mutable U8: byte; mutable U16: uint16; mutable U32: uint32; mutable Sid: int<sid>
++           [<Bits 4>] mutable B4: int }
++
++// A full-width bitfield: signed types sign-extend (as a plain int would), uint32 stays positive.
++[<Struct; RawOverlay>]
++type U = { [<Bits 32>] mutable SW: int; [<Bits 32>] mutable UW: uint32 }
++
++let mutable fails = 0
++let mutable slot = 0
++let mutable outBase = 0L
++
++let check (got: int64) (want: int64) =
++    ptrWrite64 (pw (outBase + 64L + int64 slot * 8L)) (pw got)
++    slot <- slot + 1
++    if got <> want then fails <- fails + 1
++
++let main (addr: int64) : int =
++    outBase <- addr
++    let mutable t = structAt<T> (pw addr)
++    t.Rc <- -4
++    t.S16 <- -2s
++    t.S8 <- -3y
++    t.U8 <- 0xFEuy
++    t.U16 <- 0xFFFEus
++    t.U32 <- 0xFFFFFFFEu
++    t.Sid <- -7<sid>
++    t.B4 <- 15
++    check (int64 t.Rc) -4L
++    check (if t.Rc < 0 then 1L else 0L) 1L
++    check (int64 t.S16) -2L
++    check (int64 t.S8) -3L
++    check (int64 t.U8) 254L
++    check (int64 t.U16) 65534L
++    check (int64 t.U32) 4294967294L
++    check (int64 (int t.Sid)) -7L
++    check (int64 t.B4) 15L
++    t.Rc <- 0x7FFFFFFF
++    check (int64 t.Rc) 2147483647L
++    t.Rc <- -2147483648
++    check (int64 t.Rc) -2147483648L
++    t.Rc <- -1
++    check (int64 t.Rc) -1L
++    t.Rc <- -2
++    check (int64 t.Rc) -2L
++    t.S16 <- -1s
++    check (int64 t.S16) -1L
++    t.S16 <- 0x7FFFs
++    check (int64 t.S16) 32767L
++    t.S8 <- -1y
++    check (int64 t.S8) -1L
++    t.S8 <- 0x7Fy
++    check (int64 t.S8) 127L
++    t.U32 <- 0xFFFFFFFFu
++    t.U8 <- 0xFFuy
++    check (int64 t.U32) 4294967295L
++    check (int64 t.U8) 255L
++    t.Rc <- -1
++    check (int64 (ptrRead32 (pw (addr + 8L))) &&& 0xFFFFFFFFL) 4294967295L   // raw read: the bits, either int width
++    let mutable u = structAt<U> (pw (addr + 32L))
++    u.SW <- -5
++    u.UW <- 0xFFFFFFFBu
++    check (int64 u.SW) -5L
++    check (int64 u.UW) 4294967291L
++    fails
+--- a/scripts/test_struct_sign_parity.sh
++++ b/scripts/test_struct_sign_parity.sh
+@@ -0,0 +1,51 @@
++#!/bin/bash
++# Claim (RB7/RB8 for RC/main): [<Struct>]/[<RawOverlay>] field reads follow the same rules under fsc
++# and rbt. ONE source, compiler/tests/struct_signed_parity.fs (the cases of K's
++# compiler/tests/test_struct_signed.fsx as a scalar program), runs under:
++#   1. fsc (JIT): the source plus a driver that passes a buffer and prints the result and words.
++#   2. rbt: `rbtc --run` (rbt fsc-os, ## 50) with os/rbt_prelude.fs, -d ADDR64. Uses $RBTC_RUN, else
++#      $RBTC when it has --run (the pin after RC bumps it past that commit); SKIP otherwise.
++# Both must print the expected readbacks (words 8..29: int/int16/sbyte/int<sid> sign-extend,
++# byte/uint16/uint32/[<Bits>] stay zero-extended, a signed [<Bits 32>] sign-extends) and, when both ran, identical raw words 0..7
++# (the same layout: int<sid> is 4 bytes).
++set -u
++R=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
++SRC="$R/compiler/tests/struct_signed_parity.fs"
++FSC=${FSC:-$("$R/tools/build/b" path fsc | tail -1)}
++W=$(mktemp -d -p "${TMPDIR:-$R/.cache}" signpar.XXXXXX) || exit 2
++trap 'rm -rf "$W"' EXIT
++want="result 0 w0 0 w1 -36169534507319297 w2 -4294901762 w3 68719476729 w4 -17179869189 w5 0 w6 0 w7 0 w8 -4 w9 1 w10 -2 w11 -3 w12 254 w13 65534 w14 4294967294 w15 -7 w16 15 w17 2147483647 w18 -2147483648 w19 -1 w20 -2 w21 -1 w22 32767 w23 -1 w24 127 w25 4294967295 w26 255 w27 4294967295 w28 -5 w29 4294967291"
++fail=0
++norm() { grep -E '^(result|w[0-9]+) -?[0-9]+$' "$1" | tr '\n' ' ' | sed 's/ $//'; }
++
++# 1. fsc
++{ sed '1d' "$SRC"; cat <<'FSX'
++
++let parityBuf = Array.zeroCreate<int64> 64
++let parityRes = main (int64 (objAddr parityBuf + 16))
++printfn "result %d" parityRes
++let mutable parityI = 0
++while parityI < 30 do
++    printfn "w%d %d" parityI (ptrRead64 (objAddr parityBuf + 16 + parityI * 8))
++    parityI <- parityI + 1
++FSX
++} > "$W/fsc_drv.fsx"
++(cd "$W" && TMPDIR="$W" timeout 600 "$FSC" "$W/fsc_drv.fsx") > "$W/fsc.out" 2>&1
++got=$(norm "$W/fsc.out")
++if [ "$got" = "$want" ]; then echo "PASS: fsc"; else
++  echo "FAIL: fsc"; echo "  want: $want"; echo "  got:  $got"; tail -5 "$W/fsc.out"; fail=1; fi
++
++# 2. rbt
++RB="${RBTC_RUN:-}"
++if [ -z "$RB" ] && [ -n "${RBTC:-}" ] && "$RBTC" 2>&1 | grep -q -- '--run'; then RB="$RBTC"; fi
++if [ -n "$RB" ]; then
++  case "$RB" in *.dll) RBC=(dotnet "$RB") ;; *) RBC=("$RB") ;; esac
++  (cd "$W" && timeout 600 "${RBC[@]}" --run --buffer 512 --dump 30 -d ADDR64 "$R/os/rbt_prelude.fs" "$SRC") > "$W/rbt.out" 2>&1
++  rgot=$(norm "$W/rbt.out")
++  if [ "$rgot" = "$want" ]; then echo "PASS: rbt"; else
++    echo "FAIL: rbt"; echo "  want: $want"; echo "  got:  $rgot"; tail -5 "$W/rbt.out"; fail=1; fi
++  [ "$rgot" = "$got" ] && echo "PASS: fsc and rbt print the same words" || { echo "FAIL: fsc and rbt differ"; fail=1; }
++else
++  echo "SKIP: rbt part (no rbtc with --run: set RBTC_RUN, or wait for the rbt.pin bump)"
++fi
++[ $fail -eq 0 ] && echo "PASS: test_struct_sign_parity" || { echo "FAIL: test_struct_sign_parity"; exit 1; }

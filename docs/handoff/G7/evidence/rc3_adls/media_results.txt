@@ -1,0 +1,5 @@
+probe PASS H264-EncSliceLP-profiles=3 VAProfileH264Main:rc=0x1496 VAProfileH264High:rc=0x1496 VAProfileH264ConstrainedBaseline:rc=0x1496
+cqp-ip26 PASS bytes=25092 frames=10 decoded=10 slices=10 qp=[26] types=IPPPPPPPPP psnr_floor=33.1 psnr_y_min=44.24 psnr_y_avg=45.06 entropy=cabac profile_idc=100
+cqp-cavlc PASS bytes=15200 frames=6 decoded=6 slices=6 qp=[28] types=IPPPPP psnr_floor=31.8 psnr_y_min=42.85 psnr_y_avg=43.74 entropy=cavlc profile_idc=100
+cbr PASS bytes=51660 frames=30 decoded=30 slices=30 qp=[24, 25, 28, 30, 31, 32] types=IPPPPPPPPPPPPPPPPPPPPPPPPPPPPP bitrate=413280 psnr_y_min=39.84 psnr_y_avg=41.4 entropy=cabac profile_idc=100
+vbr PASS bytes=53266 frames=30 decoded=30 slices=30 qp=[24, 27, 29, 30, 31] types=IPPPPPPPPPPPPPPPPPPPPPPPPPPPPP bitrate=426128 psnr_y_min=40.3 psnr_y_avg=41.75 entropy=cabac profile_idc=100

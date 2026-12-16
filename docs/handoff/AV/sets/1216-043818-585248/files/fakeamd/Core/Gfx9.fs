@@ -1,0 +1,556 @@
+/// GC 9.1.0 (gfx902) on Raven/Picasso: RLC and the command processor (gfx
+/// ME/PFP on ring 0, MEC1/MEC2 hardware queue descriptors with the KIQ),
+/// modelled at the interface amdgpu drives: registers, MQDs, doorbells and
+/// PM4.  The micro-engines' firmware is HLE: it is "present" once the PSP has
+/// loaded it (or the driver streamed it through the direct-load ports), and
+/// the CP then executes PM4 the way the shipped firmware does.
+/// Sources: amdgpu/gfx_v9_0.c, soc15d.h, include/v9_structs.h,
+/// spec_gfx_sdma_vcn.txt section A.
+namespace FakeAmd
+
+open System
+open System.Collections.Generic
+open FakeAmd.RavenRegs
+
+type private Pm4Step =
+    | Ok of int
+    | Wait
+    | Partial
+    | Ib of addr: uint64 * sizeDw: int * vmid: int * len: int
+
+/// One hardware queue: gfx ring 0 (Me = 0) or a MEC HQD (Me 1/2).
+type CpQueue(me: int, pipe: int, queue: int) =
+    member _.Me = me
+    member _.Pipe = pipe
+    member _.Queue = queue
+    member val Rptr = 0UL with get, set          // dwords, mod size
+    member val Wptr = 0UL with get, set          // dwords, monotonic (64-bit)
+    member val WptrPollAddr = 0UL with get, set
+    member val Ibs : (uint32[] * int * int) list = [] with get, set
+    member _.Name = if me = 0 then "gfx" else $"""comp_{me}.{pipe}.{queue}"""
+    member _.RingId = ((queue &&& 7) <<< 4) ||| ((me &&& 3) <<< 2) ||| (pipe &&& 3)
+
+module private Hqd =
+    let first = Gc.CP_MQD_BASE_ADDR                  // 0x3245 = MQD dword 128
+    let last = Gc.CP_HQD_PQ_WPTR_HI                  // 0x327C = MQD dword 183
+    let count = last - first + 1
+    let idx (reg: int) = reg - first
+    let key me pipe queue = (me <<< 6) ||| (pipe <<< 3) ||| queue
+
+type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
+    inherit IpBlock(ctx, HwIp.GC)
+    let r = ctx.Regs
+    let views = Array.init 16 (fun v -> VmView(gmc.Gfx, gmc.Mem, v))
+    let fwMe = FwSlot "CP_ME"
+    let fwPfp = FwSlot "CP_PFP"
+    let fwCe = FwSlot "CP_CE"
+    let fwMec = FwSlot "CP_MEC"
+    let fwRlc = FwSlot "RLC_G"
+    let gfxQ = CpQueue(0, 0, 0)
+    let banks = Dictionary<int, uint32[]>()
+    let queues = Dictionary<int, CpQueue>()
+    let shMemConfig : uint32[] = Array.zeroCreate 16
+    let shMemBases : uint32[] = Array.zeroCreate 16
+    let unknownOps = HashSet<uint32>()
+    let mutable packets = 0L
+    let mutable eops = 0L
+    let mutable runner : Runner = Unchecked.defaultof<_>
+
+    let mc (lo: uint32) (hi: uint32) = uint64 lo ||| (uint64 hi <<< 32)
+    let sel () =
+        let g = r.[Gc.GRBM_GFX_CNTL]
+        int ((g >>> 2) &&& 3u), int (g &&& 3u), int ((g >>> 8) &&& 7u), int ((g >>> 4) &&& 0xFu)
+    let bank me pipe queue =
+        let k = Hqd.key me pipe queue
+        match banks.TryGetValue k with
+        | true, b -> b
+        | _ ->
+            let b = Array.zeroCreate<uint32> Hqd.count
+            banks.[k] <- b
+            b
+    let queueOf me pipe queue =
+        let k = Hqd.key me pipe queue
+        match queues.TryGetValue k with
+        | true, q -> q
+        | _ ->
+            let q = CpQueue(me, pipe, queue)
+            queues.[k] <- q
+            q
+    let hqd (q: CpQueue) (reg: int) = (bank q.Me q.Pipe q.Queue).[Hqd.idx reg]
+    let setHqd (q: CpQueue) (reg: int) v = (bank q.Me q.Pipe q.Queue).[Hqd.idx reg] <- v
+    let active (q: CpQueue) =
+        if q.Me = 0 then true else hqd q Gc.CP_HQD_ACTIVE &&& 1u <> 0u
+
+    // ---- queue geometry
+    let baseOf (q: CpQueue) =
+        if q.Me = 0 then (uint64 r.[Gc.CP_RB0_BASE] <<< 8) ||| (uint64 r.[Gc.CP_RB0_BASE_HI] <<< 40)
+        else (uint64 (hqd q Gc.CP_HQD_PQ_BASE) <<< 8) ||| (uint64 (hqd q Gc.CP_HQD_PQ_BASE_HI) <<< 40)
+    let sizeDwOf (q: CpQueue) =
+        if q.Me = 0 then 2UL <<< int (r.[Gc.CP_RB0_CNTL] &&& 0x3Fu)
+        else 2UL <<< int (hqd q Gc.CP_HQD_PQ_CONTROL &&& 0x3Fu)
+    let vmidOf (q: CpQueue) =
+        if q.Me = 0 then int (r.[Gc.CP_RB_VMID] &&& 0xFu) else int (hqd q Gc.CP_HQD_VMID &&& 0xFu)
+    let reportRptr (q: CpQueue) =
+        let rp = uint32 q.Rptr
+        if q.Me = 0 then
+            r.[Gc.CP_RB0_RPTR] <- rp
+            let a = mc (r.[Gc.CP_RB0_RPTR_ADDR] &&& 0xFFFFFFFCu) r.[Gc.CP_RB0_RPTR_ADDR_HI]
+            if a <> 0UL then views.[0].Write32(a, rp)
+        else
+            setHqd q Gc.CP_HQD_PQ_RPTR rp
+            let a = mc (hqd q Gc.CP_HQD_PQ_RPTR_REPORT_ADDR &&& 0xFFFFFFFCu) (hqd q Gc.CP_HQD_PQ_RPTR_REPORT_ADDR_HI)
+            if a <> 0UL then views.[vmidOf q].Write32(a, rp)
+    let fwReady (q: CpQueue) =
+        if q.Me = 0 then fwMe.Present && fwPfp.Present else fwMec.Present
+    let halted (q: CpQueue) =
+        match q.Me with
+        | 0 -> r.[Gc.CP_ME_CNTL] &&& ((1u <<< 24) ||| (1u <<< 26) ||| (1u <<< 28)) <> 0u
+        | 1 -> r.[Gc.CP_MEC_CNTL] &&& (1u <<< 30) <> 0u
+        | _ -> r.[Gc.CP_MEC_CNTL] &&& (1u <<< 28) <> 0u
+    let doorbellOf (q: CpQueue) =
+        let c = if q.Me = 0 then r.[Gc.CP_RB_DOORBELL_CONTROL] else hqd q Gc.CP_HQD_PQ_DOORBELL_CONTROL
+        if c &&& (1u <<< 30) <> 0u then int ((c >>> 2) &&& 0x3FFFFFFu) else -1
+
+    let raiseEop (q: CpQueue) =
+        let en =
+            match q.Me with
+            | 0 -> r.[Gc.CP_INT_CNTL_RING0]
+            | 1 -> r.[Gc.CP_ME1_PIPE0_INT_CNTL + q.Pipe]
+            | _ -> r.[Gc.CP_ME2_PIPE0_INT_CNTL + q.Pipe]
+        if en &&& (1u <<< 26) <> 0u then
+            eops <- eops + 1L
+            ih.Post(Iv.make IhClient.GRBM_CP 181 q.RingId)
+
+    let gpuClock () = uint64 (ctx.Clock.NowNs() / 10L)       // 100 MHz reference
+
+    // ---- KIQ: queue mapping
+    let mapQueue (view: VmView) (me: int) (pipe: int) (queue: int) (doorbell: int) (mqd: uint64) (wptrAddr: uint64) =
+        let b = bank me pipe queue
+        let raw = Array.zeroCreate<byte> (Hqd.count * 4)
+        view.ReadBytes(mqd + 128UL * 4UL, raw, 0, raw.Length) |> ignore
+        Buffer.BlockCopy(raw, 0, b, 0, raw.Length)
+        b.[Hqd.idx Gc.CP_HQD_PQ_DOORBELL_CONTROL] <- (b.[Hqd.idx Gc.CP_HQD_PQ_DOORBELL_CONTROL] &&& ~~~0x0FFFFFFCu) ||| (uint32 doorbell <<< 2) ||| (1u <<< 30)
+        b.[Hqd.idx Gc.CP_HQD_ACTIVE] <- 1u
+        let q = queueOf me pipe queue
+        q.Rptr <- uint64 b.[Hqd.idx Gc.CP_HQD_PQ_RPTR]
+        q.WptrPollAddr <- wptrAddr
+        q.Wptr <- (if wptrAddr <> 0UL then view.Read64 wptrAddr else mc b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_LO] b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_HI])
+        q.Ibs <- []
+        ctx.Log($"""CP: MAP_QUEUES {q.Name} doorbell 0x{doorbell:x} ring 0x{baseOf q:x} ({sizeDwOf q} dw)""")
+        runner.Kick()
+    let unmapQueue (q: CpQueue) =
+        setHqd q Gc.CP_HQD_ACTIVE 0u
+        setHqd q Gc.CP_HQD_PQ_RPTR (uint32 q.Rptr)
+        setHqd q Gc.CP_HQD_PQ_WPTR_LO (uint32 q.Wptr)
+        setHqd q Gc.CP_HQD_PQ_WPTR_HI (uint32 (q.Wptr >>> 32))
+        q.Ibs <- []
+        // the MQD gets the queue's state back (dw138 rptr, dw182/183 wptr)
+        let mqd = mc (hqd q Gc.CP_MQD_BASE_ADDR) (hqd q Gc.CP_MQD_BASE_ADDR_HI)
+        if mqd <> 0UL then
+            views.[0].Write32(mqd + 138UL * 4UL, uint32 q.Rptr)
+            views.[0].Write64(mqd + 182UL * 4UL, q.Wptr)
+    let computeQueues () = queues.Values |> Seq.filter (fun q -> q.Me <> 0) |> Seq.toList
+    let isKiq (q: CpQueue) =
+        let s = r.[Gc.RLC_CP_SCHEDULERS]
+        q.Me = int ((s >>> 5) &&& 3u) && q.Pipe = int ((s >>> 3) &&& 3u) && q.Queue = int (s &&& 7u)
+
+    // ---- PM4
+    let writeMem (view: VmView) (a: uint64) (data: uint32[]) (oneAddr: bool) =
+        if oneAddr then (for d in data do view.Write32(a, d))
+        else
+            let b = Array.zeroCreate<byte> (data.Length * 4)
+            Buffer.BlockCopy(data, 0, b, 0, b.Length)
+            view.WriteBytes(a, b, 0, b.Length) |> ignore
+
+    /// A type-3 packet with `cnt` = header count (body dwords - 1), complete in buf.
+    let exec3 (q: CpQueue) (view: VmView) (buf: uint32[]) (p: int) (n: int) (h: uint32) (cnt: int) (op: uint32) (len: int) : Pm4Step =
+        let dw i = buf.[p + i]
+        match op with
+        | 0x10u -> Ok len                                              // NOP
+        | 0x79u | 0x68u | 0x69u | 0x76u ->                            // SET_{UCONFIG,CONFIG,CONTEXT,SH}_REG
+            let baseReg = match op with 0x79u -> 0xC000 | 0x68u -> 0x2000 | 0x69u -> 0xA000 | _ -> 0x2C00
+            let reg = baseReg + int (dw 1 &&& 0xFFFFu)
+            for i in 0 .. cnt - 1 do
+                if op = 0x79u || op = 0x68u then r.Write(reg + i, dw (2 + i))
+                else r.[reg + i] <- dw (2 + i)                         // context/SH state: latched for draws/dispatches
+            Ok len
+        | 0x37u ->                                                     // WRITE_DATA
+            let ctl = dw 1
+            let dst = (ctl >>> 8) &&& 0xFu
+            let oneAddr = ctl &&& (1u <<< 16) <> 0u
+            let data = Array.sub buf (p + 4) (cnt - 2)
+            match dst with
+            | 0u ->
+                let reg = int (dw 2 &&& 0x3FFFFu)
+                data |> Array.iteri (fun i d -> r.Write((if oneAddr then reg else reg + i), d))
+            | 1u | 2u | 5u | 8u -> writeMem view (mc (dw 2 &&& 0xFFFFFFFCu) (dw 3)) data oneAddr
+            | d -> ctx.Lint("pm4_write_data_dst", string d, $"""CP {q.Name}: WRITE_DATA DST_SEL {d} not modelled""")
+            Ok len
+        | 0x3Cu ->                                                     // WAIT_REG_MEM
+            let ctl = dw 1
+            let func = ctl &&& 7u
+            let memSpace = (ctl >>> 4) &&& 1u
+            let op1 = (ctl >>> 6) &&& 3u
+            let refv, mask = dw 4, dw 5
+            if op1 = 1u && memSpace = 0u then r.Write(int (dw 2 &&& 0x3FFFFu), refv)
+            let v =
+                if memSpace = 1u then view.Read32(mc (dw 2 &&& 0xFFFFFFFCu) (dw 3))
+                elif op1 = 1u then r.Read(int (dw 3 &&& 0x3FFFFu))
+                else r.Read(int (dw 2 &&& 0x3FFFFu))
+            // the reference is masked too (write-then-wait passes the whole
+            // invalidate request as reference with mask = 1 << vmid)
+            if Cmp.test func (v &&& mask) (refv &&& mask) then Ok len else Wait
+        | 0x40u ->                                                     // COPY_DATA
+            let ctl = dw 1
+            let srcSel = ctl &&& 0xFu
+            let dstSel = (ctl >>> 8) &&& 0xFu
+            let is64 = ctl &&& (1u <<< 16) <> 0u
+            let value =
+                match srcSel with
+                | 0u -> if is64 then mc (r.Read(int (dw 2 &&& 0x3FFFFu))) (r.Read(int (dw 2 &&& 0x3FFFFu) + 1)) else uint64 (r.Read(int (dw 2 &&& 0x3FFFFu)))
+                | 1u | 2u -> let a = mc (dw 2 &&& 0xFFFFFFFCu) (dw 3) in if is64 then view.Read64 a else uint64 (view.Read32 a)
+                | 5u -> if is64 then mc (dw 2) (dw 3) else uint64 (dw 2)
+                | 9u -> gpuClock ()
+                | s -> ctx.Lint("pm4_copy_data_src", string s, $"""CP {q.Name}: COPY_DATA SRC_SEL {s} not modelled"""); 0UL
+            match dstSel with
+            | 0u ->
+                r.Write(int (dw 4 &&& 0x3FFFFu), uint32 value)
+                if is64 then r.Write(int (dw 4 &&& 0x3FFFFu) + 1, uint32 (value >>> 32))
+            | 1u | 2u | 5u ->
+                let a = mc (dw 4 &&& 0xFFFFFFFCu) (dw 5)
+                if is64 then view.Write64(a, value) else view.Write32(a, uint32 value)
+            | d -> ctx.Lint("pm4_copy_data_dst", string d, $"""CP {q.Name}: COPY_DATA DST_SEL {d} not modelled""")
+            Ok len
+        | 0x49u ->                                                     // RELEASE_MEM
+            let sel2 = dw 2
+            let dataSel = (sel2 >>> 29) &&& 7u
+            let intSel = (sel2 >>> 24) &&& 7u
+            let a = mc (dw 3 &&& 0xFFFFFFFCu) (dw 4)
+            match dataSel with
+            | 1u -> view.Write32(a, dw 5)
+            | 2u -> view.Write64(a, mc (dw 5) (dw 6))
+            | 3u -> view.Write64(a, gpuClock ())
+            | _ -> ()
+            if intSel <> 0u then raiseEop q
+            Ok len
+        | 0x47u ->                                                     // EVENT_WRITE_EOP
+            let a = mc (dw 2 &&& 0xFFFFFFFCu) (dw 3 &&& 0xFFFFu)
+            let dataSel = (dw 3 >>> 29) &&& 7u
+            let intSel = (dw 3 >>> 24) &&& 3u
+            (match dataSel with
+             | 1u -> view.Write32(a, dw 4)
+             | 2u -> view.Write64(a, mc (dw 4) (dw 5))
+             | 3u -> view.Write64(a, gpuClock ())
+             | _ -> ())
+            if intSel <> 0u then raiseEop q
+            Ok len
+        | 0x3Fu | 0x33u ->                                             // INDIRECT_BUFFER(_CONST)
+            Ib(mc (dw 1 &&& 0xFFFFFFFCu) (dw 2 &&& 0xFFFFu), int (dw 3 &&& 0xFFFFFu), int ((dw 3 >>> 24) &&& 0xFu), len)
+        | 0x22u ->                                                     // COND_EXEC
+            let v = view.Read32(mc (dw 1 &&& 0xFFFFFFFCu) (dw 2))
+            let skip = int (dw 4 &&& 0x3FFFu)
+            if v <> 0u then Ok len
+            elif len + skip > n then Partial
+            else Ok (len + skip)
+        | 0x50u ->                                                     // DMA_DATA
+            let ctl = dw 1
+            let srcSel = (ctl >>> 29) &&& 3u
+            let dstSel = (ctl >>> 20) &&& 3u
+            let bytes = int (dw 6 &&& 0x1FFFFFu)
+            let dst = mc (dw 4) (dw 5)
+            if dstSel = 0u && bytes > 0 then
+                let b = Array.zeroCreate<byte> bytes
+                (match srcSel with
+                 | 2u -> let pat = BitConverter.GetBytes(dw 2) in (for i in 0 .. bytes - 1 do b.[i] <- pat.[i &&& 3])
+                 | 0u | 3u -> view.ReadBytes(mc (dw 2) (dw 3), b, 0, bytes) |> ignore
+                 | s -> ctx.Lint("pm4_dma_data_src", string s, $"""CP {q.Name}: DMA_DATA SRC_SEL {s} not modelled"""))
+                view.WriteBytes(dst, b, 0, bytes) |> ignore
+            elif dstSel <> 0u then
+                ctx.Lint("pm4_dma_data_dst", string dstSel, $"""CP {q.Name}: DMA_DATA DST_SEL {dstSel} not modelled""")
+            Ok len
+        | 0xA2u ->                                                     // MAP_QUEUES (KIQ)
+            let c = dw 1
+            let queue = int ((c >>> 13) &&& 7u)
+            let pipe = int ((c >>> 16) &&& 3u)
+            let me = 1 + int ((c >>> 18) &&& 3u)
+            let numQ = int ((c >>> 29) &&& 7u)
+            if numQ <> 1 then ctx.Lint("kiq_map_queues", string numQ, $"""KIQ: MAP_QUEUES NUM_QUEUES={numQ} (only 1 modelled)""")
+            mapQueue view me pipe queue (int ((dw 2 >>> 2) &&& 0x3FFFFFFu)) (mc (dw 3) (dw 4)) (mc (dw 5) (dw 6))
+            Ok len
+        | 0xA3u ->                                                     // UNMAP_QUEUES (KIQ)
+            let c = dw 1
+            let action = c &&& 3u
+            let queueSel = (c >>> 4) &&& 3u
+            let numQ = int ((c >>> 29) &&& 7u)
+            let offsets =
+                [ yield int ((dw 2 >>> 2) &&& 0x3FFFFFFu)
+                  if numQ > 1 && action <> 3u then yield int ((dw 3 >>> 2) &&& 0x3FFFFFFu)
+                  if numQ > 2 then yield int ((dw 4 >>> 2) &&& 0x3FFFFFFu)
+                  if numQ > 3 then yield int ((dw 5 >>> 2) &&& 0x3FFFFFFu) ]
+            for cq in computeQueues () do
+                if active cq && not (isKiq cq) then
+                    let hit = if queueSel >= 2u then true else List.contains (doorbellOf cq) offsets
+                    if hit && action <> 3u then unmapQueue cq
+            Ok len
+        | 0xA4u ->                                                     // QUERY_STATUS (KIQ)
+            let a = mc (dw 3 &&& 0xFFFFFFFCu) (dw 4)
+            if a <> 0UL then view.Write64(a, mc (dw 5) (dw 6))
+            Ok len
+        | 0x15u | 0x16u ->
+            ctx.Lint("pm4_dispatch", q.Name, $"""CP {q.Name}: DISPATCH_{if op = 0x15u then "DIRECT" else "INDIRECT"} not yet connected to the shader engine""")
+            Ok len
+        // Known packets with no effect the driver can observe here (state
+        // setup, cache/sync events: execution is in order and coherent).
+        | 0x11u | 0x12u | 0x28u | 0x42u | 0x43u | 0x46u | 0x4Au | 0x58u | 0x8Bu | 0x90u
+        | 0xD7u | 0x98u | 0xA0u | 0x80u | 0x81u | 0x83u | 0x84u | 0x85u | 0x86u | 0x88u -> Ok len
+        | _ ->
+            if unknownOps.Add op then
+                ctx.Lint("pm4_opcode", op.ToString("x"), $"""CP {q.Name}: PM4 opcode 0x{op:x2} (header 0x{h:x8}) not modelled; skipped by count""")
+            Ok len
+
+    let exec (q: CpQueue) (view: VmView) (buf: uint32[]) (p: int) (n: int) : Pm4Step =
+        let h = buf.[p]
+        match h >>> 30 with
+        | 2u -> Ok 1
+        | 0u ->
+            let cnt = int ((h >>> 16) &&& 0x3FFFu) + 1
+            if 1 + cnt > n then Partial
+            else
+                let reg = int (h &&& 0xFFFFu)
+                for i in 0 .. cnt - 1 do r.Write(reg + i, buf.[p + 1 + i])
+                Ok (1 + cnt)
+        | 1u ->
+            ctx.Lint("pm4_type1", q.Name, $"""CP {q.Name}: type-1 PM4 header 0x{h:x8} (reserved)""")
+            Ok 1
+        | _ ->
+            let cnt = int ((h >>> 16) &&& 0x3FFFu)
+            let op = (h >>> 8) &&& 0xFFu
+            if op = 0x10u && cnt = 0x3FFF then Ok 1                     // one-dword NOP
+            elif cnt + 2 > n then Partial
+            else exec3 q view buf p n h cnt op (cnt + 2)
+
+    let loadIb (addr: uint64) (size: int) (vmid: int) =
+        let b = Array.zeroCreate<byte> (size * 4)
+        views.[vmid].ReadBytes(addr, b, 0, b.Length) |> ignore
+        let d = Array.zeroCreate<uint32> size
+        Buffer.BlockCopy(b, 0, d, 0, b.Length)
+        d
+
+    /// Continue the queue's IB chain; false when blocked.
+    let rec runIbs (q: CpQueue) =
+        match q.Ibs with
+        | [] -> true
+        | (buf, pos, vmid) :: rest ->
+            let mutable p = pos
+            let mutable blocked = false
+            let mutable nested = None
+            while not blocked && nested.IsNone && p < buf.Length do
+                match exec q views.[vmid] buf p (buf.Length - p) with
+                | Ok k -> p <- p + k; packets <- packets + 1L
+                | Wait -> blocked <- true
+                | Partial -> p <- buf.Length
+                | Ib (a, sz, v, len) -> p <- p + len; nested <- Some (loadIb a sz v, v)
+            if blocked then
+                q.Ibs <- (buf, p, vmid) :: rest
+                false
+            else
+                match nested with
+                | Some (nb, nv) when rest.Length < 3 ->
+                    q.Ibs <- (nb, 0, nv) :: (buf, p, vmid) :: rest
+                    runIbs q
+                | Some _ ->
+                    ctx.Lint("pm4_ib_depth", q.Name, $"""CP {q.Name}: IB nesting deeper than the CP supports""")
+                    q.Ibs <- (buf, p, vmid) :: rest
+                    runIbs q
+                | None ->
+                    q.Ibs <- rest
+                    runIbs q
+
+    let runQueue (q: CpQueue) : RunResult =
+        if not (active q) || halted q then Idle
+        elif not (fwReady q) then
+            let slot = if q.Me = 0 then (if fwMe.Present then fwPfp else fwMe) else fwMec
+            if q.Wptr <> q.Rptr && slot.ReportMissing() then
+                ctx.Lint("engine_without_firmware", slot.Name, $"""CP {q.Name} kicked but {slot.Name} firmware was never loaded""")
+            Idle
+        elif not (runIbs q) then Waiting 2000L
+        else
+            let size = sizeDwOf q
+            let rp = q.Rptr % size
+            let avail = int ((q.Wptr % size + size - rp) % size)
+            if avail = 0 then Idle
+            else
+                let view = views.[vmidOf q]
+                let baseA = baseOf q
+                let raw = Array.zeroCreate<byte> (avail * 4)
+                let first = min avail (int (size - rp))
+                view.ReadBytes(baseA + rp * 4UL, raw, 0, first * 4) |> ignore
+                if avail > first then view.ReadBytes(baseA, raw, first * 4, (avail - first) * 4) |> ignore
+                let buf = Array.zeroCreate<uint32> avail
+                Buffer.BlockCopy(raw, 0, buf, 0, raw.Length)
+                let mutable p = 0
+                let mutable result = Idle
+                let mutable stop = false
+                while not stop && p < avail do
+                    match exec q view buf p (avail - p) with
+                    | Ok k -> p <- p + k; packets <- packets + 1L
+                    | Wait -> result <- Waiting 2000L; stop <- true
+                    | Partial -> stop <- true
+                    | Ib (a, sz, v, len) ->
+                        p <- p + len
+                        q.Ibs <- [ (loadIb a sz v, 0, v) ]
+                        if not (runIbs q) then
+                            result <- Waiting 2000L
+                            stop <- true
+                q.Rptr <- (rp + uint64 (min p avail)) % size
+                reportRptr q
+                result
+
+    let run () =
+        let mutable res = Idle
+        let merge r2 =
+            res <-
+                match res, r2 with
+                | Busy, _ | _, Busy -> Busy
+                | Waiting a, Waiting b -> Waiting (min a b)
+                | Waiting a, Idle | Idle, Waiting a -> Waiting a
+                | _ -> Idle
+        merge (runQueue gfxQ)
+        for q in computeQueues () do merge (runQueue q)
+        res
+
+    do runner <- Runner(ctx.Clock, run)
+
+    member _.Firmware = [ PspFw.CP_ME, fwMe; PspFw.CP_PFP, fwPfp; PspFw.CP_CE, fwCe; PspFw.CP_MEC, fwMec; PspFw.RLC_G, fwRlc ]
+    member _.Packets = packets
+    member _.Eops = eops
+    member _.ShMemConfig(vmid: int) = shMemConfig.[vmid]
+    member _.ShMemBases(vmid: int) = shMemBases.[vmid]
+
+    /// A CP doorbell (any dword outside the SDMA/IH/VCN ranges).  Returns
+    /// false when no gfx ring or mapped HQD owns it.
+    member _.Doorbell(index: int, value: uint64) : bool =
+        if doorbellOf gfxQ = index then
+            gfxQ.Wptr <- value
+            runner.Kick()
+            true
+        else
+            match computeQueues () |> List.tryFind (fun q -> active q && doorbellOf q = index) with
+            | Some q ->
+                q.Wptr <- value
+                setHqd q Gc.CP_HQD_PQ_WPTR_LO (uint32 value)
+                setHqd q Gc.CP_HQD_PQ_WPTR_HI (uint32 (value >>> 32))
+                runner.Kick()
+                true
+            | None -> false
+
+    override _.Reset() =
+        runner.Cancel()
+        banks.Clear(); queues.Clear()
+        gfxQ.Rptr <- 0UL; gfxQ.Wptr <- 0UL; gfxQ.Ibs <- []
+        System.Array.Clear shMemConfig; System.Array.Clear shMemBases
+        for f in [ fwMe; fwPfp; fwCe; fwMec; fwRlc ] do f.Clear()
+        // --- identity / config (gfx_v9_0 golden: RAVEN_GB_ADDR_CONFIG_GOLDEN)
+        r.Plain(Gc.GB_ADDR_CONFIG, 0x24000042u)
+        r.Plain(Gc.GB_ADDR_CONFIG_READ, 0x24000042u)
+        for a in [ Gc.GRBM_CNTL; Gc.GRBM_GFX_INDEX; Gc.CC_RB_BACKEND_DISABLE; Gc.GC_USER_RB_BACKEND_DISABLE
+                   Gc.CC_GC_SHADER_ARRAY_CONFIG; Gc.GC_USER_SHADER_ARRAY_CONFIG; Gc.DB_DEBUG2; Gc.GB_GPU_ID
+                   Gc.CB_HW_CONTROL; Gc.CB_HW_CONTROL_3; Gc.CPC_UTCL1_CNTL; Gc.CPF_UTCL1_CNTL; Gc.CPG_UTCL1_CNTL
+                   Gc.IA_UTCL1_CNTL; Gc.PA_SC_BINNER_EVENT_CNTL_3; Gc.PA_SC_ENHANCE; Gc.PA_SC_ENHANCE_1
+                   Gc.PA_SC_LINE_STIPPLE_STATE; Gc.PA_SC_MODE_CNTL_1; Gc.RMI_UTCL1_CNTL2; Gc.TD_CNTL; Gc.TA_CNTL_AUX
+                   Gc.TCP_CHAN_STEER_HI; Gc.TCP_CHAN_STEER_LO; Gc.VGT_CACHE_INVALIDATION; Gc.VGT_GS_MAX_WAVE_ID
+                   Gc.WD_UTCL1_CNTL; Gc.CP_MEC1_F32_INT_DIS; Gc.CP_MEC2_F32_INT_DIS; Gc.CP_DEBUG; Gc.CP_SD_CNTL
+                   Gc.GRBM_CAM_INDEX; Gc.GRBM_CAM_DATA; Gc.RLC_GPM_UTCL1_CNTL_0; Gc.RLC_GPM_UTCL1_CNTL_1
+                   Gc.RLC_GPM_UTCL1_CNTL_2; Gc.RLC_PREWALKER_UTCL1_CNTL; Gc.RLC_SPM_UTCL1_CNTL
+                   Gc.SCRATCH_REG0; Gc.SCRATCH_REG1; Gc.SCRATCH_REG2; Gc.SCRATCH_REG3; Gc.VGT_INDEX_TYPE
+                   Gc.CP_COHER_CNTL; Gc.SPI_WCL_PIPE_PERCENT_GFX; Gc.SPI_WCL_PIPE_PERCENT_CS0
+                   Gc.SPI_WCL_PIPE_PERCENT_CS1; Gc.SPI_WCL_PIPE_PERCENT_CS2; Gc.SPI_WCL_PIPE_PERCENT_CS3
+                   Gc.SPI_GDBG_TRAP_CONFIG; Gc.SPI_GDBG_TRAP_MASK; Gc.SPI_GDBG_TRAP_DATA0; Gc.SPI_GDBG_TRAP_DATA1
+                   Gc.GDS_COMPUTE_MAX_WAVE_ID; Gc.CP_MEM_SLP_CNTL; Gc.CPC_INT_CNTL; Gc.CPC_INT_STATUS ] do
+            r.Claim a
+        for v in 0 .. 15 do
+            for a in [ Gc.GDS_VMID0_BASE + 2 * v; Gc.GDS_VMID0_SIZE + 2 * v; Gc.GDS_GWS_VMID0 + v; Gc.GDS_OA_VMID0 + v ] do r.Claim a
+        // GRBM status: idle unless a queue has work pending
+        let busy () =
+            gfxQ.Rptr <> gfxQ.Wptr % max 1UL (sizeDwOf gfxQ) || not gfxQ.Ibs.IsEmpty
+            || computeQueues () |> List.exists (fun q -> active q && (q.Rptr <> q.Wptr % max 1UL (sizeDwOf q) || not q.Ibs.IsEmpty))
+        r.OnRead(Gc.GRBM_STATUS, fun _ -> if busy () then 0xA0003028u else 0x00003028u)
+        for a in [ Gc.GRBM_STATUS2; Gc.GRBM_STATUS_SE0; Gc.GRBM_STATUS_SE1; Gc.CP_STAT; Gc.CP_BUSY_STAT
+                   Gc.CP_CPF_STATUS; Gc.CP_CPC_STATUS; Gc.RLC_STAT; Gc.RLC_GPM_STAT; Gc.GRBM_SOFT_RESET ] do r.Plain(a, 0u)
+        r.Plain(Gc.GRBM_GFX_CNTL, 0u)
+        // --- RLC
+        r.Plain(Gc.RLC_CNTL, 0u)
+        r.Plain(Gc.RLC_SAFE_MODE, 0u)
+        r.OnWrite(Gc.RLC_SAFE_MODE, fun a v -> r.[a] <- v &&& ~~~1u)     // CMD acknowledged at once
+        r.Plain(Gc.RLC_SERDES_CU_MASTER_BUSY, 0u)
+        r.Plain(Gc.RLC_SERDES_NONCU_MASTER_BUSY, 0u)
+        r.OnWrite(Gc.RLC_CAPTURE_GPU_CLOCK_COUNT, fun a v ->
+            r.[a] <- v
+            let c = gpuClock ()
+            r.[Gc.RLC_GPU_CLOCK_COUNT_LSB] <- uint32 c
+            r.[Gc.RLC_GPU_CLOCK_COUNT_MSB] <- uint32 (c >>> 32))
+        r.Claim Gc.RLC_GPU_CLOCK_COUNT_LSB
+        r.Claim Gc.RLC_GPU_CLOCK_COUNT_MSB
+        for a in Gc.RLC_CNTL .. Gc.RLC_CNTL + 0xCF do
+            if a <> Gc.RLC_SAFE_MODE && a <> Gc.RLC_CAPTURE_GPU_CLOCK_COUNT then r.Claim a   // RLC state: storage
+        r.OnWrite(Gc.RLC_GPM_UCODE_DATA, fun a v -> r.[a] <- v; fwRlc.Load())
+        r.Claim Gc.RLC_GPM_UCODE_ADDR
+        // --- CP direct-load ports (fw_load_type=0)
+        r.OnWrite(Gc.CP_PFP_UCODE_DATA, fun a v -> r.[a] <- v; fwPfp.Load())
+        r.OnWrite(Gc.CP_ME_RAM_DATA, fun a v -> r.[a] <- v; fwMe.Load())
+        r.OnWrite(Gc.CP_CE_UCODE_DATA, fun a v -> r.[a] <- v; fwCe.Load())
+        r.OnWrite(Gc.CP_MEC_ME1_UCODE_DATA, fun a v -> r.[a] <- v; fwMec.Load())
+        r.OnWrite(Gc.CP_MEC_ME2_UCODE_DATA, fun a v -> r.[a] <- v)
+        for a in [ Gc.CP_PFP_UCODE_ADDR; Gc.CP_ME_RAM_WADDR; Gc.CP_CE_UCODE_ADDR; Gc.CP_MEC_ME1_UCODE_ADDR
+                   Gc.CP_MEC_ME2_UCODE_ADDR; Gc.CP_CPC_IC_BASE_LO; Gc.CP_CPC_IC_BASE_HI; Gc.CP_CPC_IC_BASE_CNTL ] do r.Claim a
+        // --- CP gfx ring 0
+        r.Plain(Gc.CP_ME_CNTL, (1u <<< 24) ||| (1u <<< 26) ||| (1u <<< 28))
+        r.OnWrite(Gc.CP_ME_CNTL, fun a v -> r.[a] <- v; runner.Kick())
+        r.Plain(Gc.CP_MEC_CNTL, (1u <<< 28) ||| (1u <<< 30))
+        r.OnWrite(Gc.CP_MEC_CNTL, fun a v -> r.[a] <- v; runner.Kick())
+        r.OnWrite(Gc.CP_RB0_BASE, fun a v -> r.[a] <- v; gfxQ.Rptr <- 0UL; gfxQ.Ibs <- [])
+        r.OnRead(Gc.CP_RB0_RPTR, fun _ -> uint32 gfxQ.Rptr)
+        r.OnWrite(Gc.CP_RB0_WPTR, fun a v ->
+            r.[a] <- v
+            gfxQ.Wptr <- (gfxQ.Wptr &&& 0xFFFFFFFF00000000UL) ||| uint64 v
+            runner.Kick())
+        r.OnWrite(Gc.CP_RB0_WPTR_HI, fun a v -> r.[a] <- v; gfxQ.Wptr <- (gfxQ.Wptr &&& 0xFFFFFFFFUL) ||| (uint64 v <<< 32))
+        for a in [ Gc.CP_RB0_BASE_HI; Gc.CP_RB0_CNTL; Gc.CP_RB0_RPTR_ADDR; Gc.CP_RB0_RPTR_ADDR_HI
+                   Gc.CP_RB_WPTR_POLL_ADDR_LO; Gc.CP_RB_WPTR_POLL_ADDR_HI; Gc.CP_RB_WPTR_POLL_CNTL; Gc.CP_RB_WPTR_DELAY
+                   Gc.CP_RB_VMID; Gc.CP_RB_DOORBELL_CONTROL; Gc.CP_RB_DOORBELL_RANGE_LOWER; Gc.CP_RB_DOORBELL_RANGE_UPPER
+                   Gc.CP_MEC_DOORBELL_RANGE_LOWER; Gc.CP_MEC_DOORBELL_RANGE_UPPER; Gc.CP_MAX_CONTEXT; Gc.CP_DEVICE_ID
+                   Gc.CP_INT_CNTL_RING0; Gc.CP_INT_STATUS_RING0; Gc.CP_PQ_WPTR_POLL_CNTL; Gc.CP_PQ_STATUS
+                   Gc.CP_VMID_PREEMPT; Gc.RLC_CP_SCHEDULERS; Gc.SPI_COMPUTE_QUEUE_RESET ] do r.Claim a
+        for p in 0 .. 3 do
+            r.Claim(Gc.CP_ME1_PIPE0_INT_CNTL + p)
+            r.Claim(Gc.CP_ME2_PIPE0_INT_CNTL + p)
+        // --- HQD registers, banked by GRBM_GFX_CNTL (me, pipe, queue)
+        for a in Hqd.first .. Hqd.last do
+            r.OnRead(a, fun a ->
+                let me, pipe, queue, _ = sel ()
+                (bank me pipe queue).[Hqd.idx a])
+            r.OnWrite(a, fun a v ->
+                let me, pipe, queue, _ = sel ()
+                let b = bank me pipe queue
+                let q = queueOf me pipe queue
+                b.[Hqd.idx a] <- v
+                if a = Gc.CP_HQD_ACTIVE && v &&& 1u <> 0u then
+                    q.Rptr <- uint64 b.[Hqd.idx Gc.CP_HQD_PQ_RPTR]
+                    q.Wptr <- mc b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_LO] b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_HI]
+                    q.Ibs <- []
+                    ctx.Log($"""CP: HQD {q.Name} activated by MMIO, ring 0x{baseOf q:x} ({sizeDwOf q} dw) doorbell 0x{doorbellOf q:x}""")
+                    runner.Kick()
+                elif a = Gc.CP_HQD_DEQUEUE_REQUEST && v &&& 7u <> 0u && b.[Hqd.idx Gc.CP_HQD_ACTIVE] &&& 1u <> 0u then
+                    unmapQueue q
+                elif a = Gc.CP_HQD_PQ_RPTR then q.Rptr <- uint64 v
+                elif a = Gc.CP_HQD_PQ_WPTR_LO then q.Wptr <- (q.Wptr &&& 0xFFFFFFFF00000000UL) ||| uint64 v
+                elif a = Gc.CP_HQD_PQ_WPTR_HI then q.Wptr <- (q.Wptr &&& 0xFFFFFFFFUL) ||| (uint64 v <<< 32))
+        r.OnRead(Gc.CP_HQD_PQ_RPTR, fun _ ->
+            let me, pipe, queue, _ = sel ()
+            let q = queueOf me pipe queue
+            if active q then uint32 q.Rptr else (bank me pipe queue).[Hqd.idx Gc.CP_HQD_PQ_RPTR])
+        // --- SH_MEM apertures, banked by GRBM_GFX_CNTL.VMID
+        r.OnRead(Gc.SH_MEM_CONFIG, fun _ -> let _, _, _, v = sel () in shMemConfig.[v])
+        r.OnWrite(Gc.SH_MEM_CONFIG, fun _ x -> let _, _, _, v = sel () in shMemConfig.[v] <- x)
+        r.OnRead(Gc.SH_MEM_BASES, fun _ -> let _, _, _, v = sel () in shMemBases.[v])
+        r.OnWrite(Gc.SH_MEM_BASES, fun _ x -> let _, _, _, v = sel () in shMemBases.[v] <- x)

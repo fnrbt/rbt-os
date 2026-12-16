@@ -1,74 +1,63 @@
-# Track K handoff: fsc compiler
+# Track K handoff: fsc compiler owner (wind-down 2026-12-16)
 
-## Owns
-- The compiler, everything under compiler/: *.fs, fsc.fsproj and compiler/tests/test_*.fsx. Before Z's move (commit 55b199b) this lived at the repo root.
-- harness/fsc/: repro.sh, plus duptype.sh and xheap.sh (pending).
-- The globals and message-struct design: docs/globals-design.md.
-- Not owned: os/, fakegpu/, scripts/.
+## Ownership
+- compiler/*.fs, compiler/fsc.fsproj, compiler/tests/test_*.fsx, compiler/tests/int32/*, harness/fsc/*.
+- NOT os/, fakegpu/, scripts/, docs/handoff/ (exception: docs/handoff/RBT/OS_TRACKS.txt, now replaced by RC.9).
+- fsc is being retired in favour of rbt-compiler (../rbt-compiler, fsc-os branches). Time-box compiler work; check with main if a task grows.
 
-## Landed
-- K/1214-225525-3457517: reproducible builds (os.efi and win32 byte-identical across directory and cwd) and the partial-application fix (test_partial_app_mutable). Landed in wave 1214-233440.
-- K2/1214-232808-3928605: the NoAlloc checker (NoAllocCheck.fs, test_noalloc, harness/noalloc). Landed in the same wave.
-- Earlier rounds: value names made distinct as name@Module across files; GC stale-slot fix.
+## Landed today (2026-12-16)
+- Kdoc, K3, K4 (wave 1216-080639): type abbrevs, option members, GC torture guard, typeIdOf, xheap check.
+- KU (units of measure: measured primitives/abbreviations -> base ints, *WithMeasure identity, int compare; measured int struct field = 4 B)
+  and KM (Linearize per-function use counts: OS compile 16 GB -> ~0.7 GB) - wave 1216-095328, commit 31c8b3b.
 
-## Pending wave sets
-- Kdoc/1215-032717-2162364: docs/globals-design.md only. No --after.
-  - Claim: `grep -q "Message kind registry" docs/globals-design.md`.
-  - The registry has ranges for J3 0x03xx, J 0x04xx, E 0x0Dxx and WF 0x0Exx. Tracks add rows in their own sets.
+## Pending sets (R exports them to docs/handoff/K/sets/)
+| set | id | --after | claim |
+|---|---|---|---|
+| KV overlaySizeOf<'T> intrinsic | KV/1216-082558-3284827 | KU (landed) | test_overlay_size_of.fsx -> "overlaySizeOf ok" |
+| KS signed struct fields (+ signed Bits 32) | KS/1216-082836-3360084 | KV | test_struct_signed.fsx -> "struct signed ok" (checks raw layout too) |
+| KP --int32-report analysis | KP/1216-071500-1371899 | - | harness/fsc/int32_report.sh |
+| KQ (P2a) --int32 prelude (Int32Prelude.fs, ADDR64) | KQ/1216-083122-3473358 | KP,KV | harness/fsc/int32_prelude.sh |
+| KB (P2b) --int32 semantics (sx/zx normalization, shift &31, MIN/-1 throws) | KB/1216-111852-3646127 (rebased 11:18) | KS,KQ | int32_corpus.sh + test_int32_prelude --int32 |
+| KD drop rbt-known-diff tags in divrem.fsx | KD/1216-112043-3685448 | RC.27,KB | int32_corpus.sh |
+| KC ctx ProcBlock=224, ContextSize 232 (for RB8 rt.fs) | KC/1216-104420-2469330 | - | test_ctx_procblock.fsx |
+| KN nested-module values in scripts (Flatten splice) | KN/1216-105136-2714131 (urgent) | - | test_nested_module_state.fsx |
+| K claim path fixes (test_partial_app_mutable moved to compiler/tests) | K/1216-063854-4058504 | - | keep:K:1 fails on baseline until K lands |
+| K2 | K2/1216-063853-4058125 | - | (noalloc claims) |
 
-## Unsubmitted work (handoff/K/, see NOTES.txt there)
-1. **K3** (handoff/K/stage-K3, and also inside overlay/). Lower.fs and CodeGen.fs:
-   - stripAbbr: strip FCS type abbreviations before type tests. This fixes `i * 2` lowering to a missing op_Multiply in C's churn repro. Test: test_type_abbrev.
-   - Option/list members: IsSome, IsNone, Value, list Length. Also, FCS's `Application(propertyGetter, [unit])` lowers to the getter itself, for property getters only. Test: test_option_members.
-   - The DUPTYPE compile error for the same type name in two modules. Test: harness/fsc/duptype.sh.
-   - GC torture guard: no torture collection while ctx[160] GcActive != 0. Test: test_gc_torture_guard, run with FSC_GC_TORTURE=1.
-   - VMX/SVM codegen fixes for H:
-     - setbe status in vmxon, vmptrld, vmclear, vmwrite and invept;
-     - vmwrite operand order;
-     - vmrun_regs loads the full register set;
-     - spill caller-save registers before VMRUN.
-2. **K4** (overlay/ = K3 + K4). Lower, CodeGen, ObjectLayout and Main:
-   - FSC_XHEAP=1 check on stores of reference values into module globals. It calls the user's `xheapCheck addr name`, or executes UD2 if there is none.
-   - Per-type typedesc ids, so every object of a record type gets the same typeId.
-   - The `typeIdOf<'T> ()` intrinsic, which M needs for the BufRef spawn copy.
-   - **The ICmpU fix.** CodeGen's genBinOp had no case for unsigned compares and fell through to a silent `int3`. Found with gdb. It now uses setb/setbe/seta/setae.
-   - Tests: harness/fsc/xheap.sh and test_type_id_of.
-3. **Follow-ups (a), (b), (c)** (handoff/K/stage-followups, UNTESTED, approved by the coordinator):
-   - (a) genBinOp's catch-all is now a compile error. A call to an unknown function now prints a warning (it still compiles to int3).
-   - (b) Unsigned compares, min/max and `>>>` for byte/uint16/uint32/uint64 use the unsigned ops. uint32/uint16/byte conversions of ints mask the value.
-   - (c) test_unsigned.fsx covers:
-     - typed literals 0xFF111111u and 0xFF111111UL zero-extended;
-     - int32 hex sign-extended, as F# defines it;
-     - ptrRead32 zero-extended;
-     - compares across 2^31 and 2^63;
-     - shifts and narrowing.
-4. **Types (a)**: rename duplicate type names to Name@Module. It's a prototype patch only (types-a-rename-prototype.patch on the old root layout) with test_dup_type_names.fsx.
+## URGENT open issue (gate will hit it)
+RB7 landed os/rbt_prelude.fs, which contains `typeIdOf` (K4). compiler/Int32Prelude.fs (KQ) does not, so the
+int32_prelude.sh parity check fails (seen in KX's selftest). This affects the KQ and KB claims (and KX).
+Fix: add `[<CompilerIntrinsic("type_id_of")>] let typeIdOf<'T> () : int = 0` to Int32Prelude.fs at rbt's position
+(and check overlaySizeOf's position matches), as KQ.2 (--next) or inside KX. Details: handoff/K/NOTES.txt.
 
-## Open bugs and evidence
-- **uint arithmetic is not truncated to its width.** Codegen ignores the width on IAdd/ISub/IMul and similar ops, so 0xFFFFFFFFu + 1u = 0x100000000. IDivU and IRemU are never emitted, so unsigned division is signed. Not fixed; it needs width-aware masking or 32-bit ops.
-- **Old "fragile codegen" notes in memory** (nested if/elif, while inside an if branch): never reduced to a repro. The coordinator asked for minimal tests and a real fix. Ruled out: they are *not* the ICmpU cause, which was only my own XHEAP emission.
-- **XHEAP check in host programs.** In a single-heap program every store of a young object into a global counts as a hit, so FSC_XHEAP=1 is only meaningful for OS procs with GcActive set correctly. PID 0 must set ctx[160]=1, which is in M2.
+## Unsubmitted work (handoff/K/)
+- overlay/ = KX (cpuCmpxchg64, cpuReadFlags; RC + RB8 waiting on its id). Builds, tests pass locally; selftest failed
+  only on the typeIdOf parity issue above. RB8 adds the 2 stubs to rbt_prelude.fs in a set --after KX,RB7.
+- frozen-stage2-perproc-globals/ (frozen by main; collides with KC's ctx offsets), stage-followups/ (untested), types-a prototype.
+
+## Open bugs (pre-existing fsc, independent of --int32; RC ruling: fix only if OS code hits one before the S5 flip)
+- try/with around `a / 0` crashes the compiler (Dominators.computeDominators map lookup).
+- printfn of an indexed byte-array literal element segfaults at runtime.
+- printf %b -> 1/0, %f -> no decimals, %c -> number.
+- test_ptr32_uefi rc 139 (known, both before and after KM).
+- Ruled out: KM touchpad failure = T's input-ring overflow (fixed by Tb), not a miscompile.
 
 ## Next steps, in order
-1. Rebuild with handoff/K/overlay on the current tree. Run:
-   - compiler/tests/*;
-   - the OS build (also with FSC_XHEAP=1, to list hits);
-   - harness/fsc/repro.sh;
-   - the fuzz gate.
-   Then submit K3 (stage-K3) and K4 (the rest) --after K3. If you prefer, submit them as one set.
-   Claims:
-   - each new test gives `Result: 0`;
-   - `FSC_GC_TORTURE=1 ... test_gc_torture_guard.fsx`;
-   - `bash harness/fsc/duptype.sh`;
-   - `bash harness/fsc/xheap.sh`.
-2. When K4 lands:
-   - tell M that typeIdOf is in;
-   - tell R about the full-tier gate item: build the OS with FSC_XHEAP=1 and boot smp1, smp4, desktop/console, net and storage, routing hits to the owning tracks.
-3. Test the follow-ups (a)(b)(c). Build, then run test_unsigned, the full suite and the OS build. Watch for the new compile error and the "unknown function" warnings in OS code. Then submit.
-4. Globals stages 1+2 (docs/globals-design.md): [<Shared>]; a per-proc block at ctx+1024 with $rt_globalsSize, PtrMap, Seed and InitRefs, and a cheneyCollect root scan. Behind FSC_PERPROC_GLOBALS=1; Win32 keeps the old lowering. M is waiting for $rt_globalsSeed and $rt_globalsInitRefs to wire into procSpawnInto.
-5. Types (a): port the prototype patch.
-6. The remaining stages: [<Unsafe>]/[<NoRef>], [<Message(kind)>] with tails, the immutable-array lint, then the default-on flip as a coordinated wave with M.
-7. Reduce the fragile-codegen notes to minimal tests and fix them. Also fix uint width truncation and unsigned division.
+1. Fix the Int32Prelude typeIdOf parity (above); submit as KQ.2 --next or fold into KX; then submit KX --after KB
+   (claim in NOTES.txt); send the KX id to RC (a03f98aecb829e11b) and RB8 (a2b735ca8e9e1662e).
+2. Watch KV/KS/KP/KQ/KB/KD/KC/KN/K/K2 through gates; tell RC when KV/KQ/KB land.
+3. When RC asks: anything else for the v1 layer. Run the corpus against rbt with INT32_CORPUS_RBT=<cmd that runs an .fsx> (NOT $RBTC: the gate sets that to raw rbtc).
+4. P3 (per-file --int32 mode) only if cheap.
+
+## Rulings to keep
+- Wave protocol: w selftest then w submit; overlays only changed files at repo paths; never land yourself; use `w checkout` overlays (a .wave/base) - copies from old trees get refused or mis-merged.
+- Builds only via tools/build/dn (B_REMOTE_BUILD=force) or b slot; no bare dotnet build; QEMU only via launchers.
+- Never /tmp; TMPDIR in scratch. Never DISPLAY=:1. Kill only own PIDs (no pkill -f patterns).
+- User rules: no compiler/runtime knowledge in OS code; F# units everywhere; only define ADDR64 for OS sources (RBT reserved for layer rt/stubs).
+- int32 semantics: dotnet fsi is the reference; fsc/rbt divergences are bugs in the deviating compiler; rbt-known-diff tags only for agreed cases.
+- Struct overlay rules (RC-confirmed): int/int16/sbyte/measured-int fields sign-extend; byte/uint16/uint32 and Bits N<32 zero-extend; a [<Bits 32>] int field sign-extends; measured int field is 4 bytes.
+- Names: module-level values defined in >1 module are lowered as name@<module path> (setTopLevelDecls/memberName); never a silent shadow.
+- Heap rule: no proc-heap pointers in module mutables.
 
 ## External inputs
-None. No firmware, mdai or external versions involved.
+None for track K (no firmware/Linux/Mesa versions). rbt pin moves come from RC (RC.27 -> rbt 4191659f).

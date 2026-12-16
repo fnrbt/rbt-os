@@ -1,0 +1,148 @@
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackBT/set2/fakebt/DERIVED.md	2026-12-16 05:25:57.890563994 -0800
++++ fakebt/DERIVED.md	2026-12-16 09:03:43.823265806 -0800
+@@ -39,6 +39,7 @@
+ | FUNC_CTRL reply status 0x0404 (on) / 0x0400 (off), big-endian | usbmon (btmtk_usb_func_query path) |
+ | SEMAPHORE reply flag 1 = done, 2 = not done | btmtk only checks `== 2`; usbmon |
+ | uhw MTK_BT_SUBSYS_RST always reads with RST_DONE (0x100) set | usbmon during a reset (only exercised on error recovery) |
++| ISO setting 0xfd98 {08 01} answered with plain Command Complete status 0 (no extra bytes) | btmon of a real MT7922 init (btmtk_usb_isointf_init only checks for an error) |
+ | HCI commands sent before FUNC_CTRL on are dropped with no reply (logged as HWLINT) | real chip behaviour unknown; usbmon of a misbehaving host |
+ | zero-length reply to the WMT poll when no event is pending | btmtk comment says so; usbmon timing |
+ | MSFT features 0x3F, no event prefix | btmon of `MSFT Read Supported Features` |
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackBT/set2/fakebt/harness/run_bt.sh	2026-12-16 07:06:34.143632631 -0800
++++ fakebt/harness/run_bt.sh	2026-12-16 10:44:23.288067894 -0800
+@@ -141,14 +141,37 @@
+ MON="$W/mon.sock"
+ ICARGS=(); [[ -n "$ICOUNT" && $ACCEL = tcg ]] && ICARGS=(-icount "$ICOUNT")
+ CMD=("$QEMU" -machine q35 -accel "$ACCEL" "${ICARGS[@]}" -kernel "$KC" -initrd "$W/initrd.cpio.gz"
+-     -append "console=ttyS0 loglevel=7 panic=-1 rdinit=/init ${APPEND:-}"
++     -append "console=ttyS0 loglevel=7 panic=-1 no_console_suspend rdinit=/init ${APPEND:-}"
++     -rtc base=utc,clock=vm
+      -device "qemu-xhci,id=hc0,p2=10,p3=4,addr=14.0"
+      -device "{\"driver\":\"fsc-usb-model\",\"id\":\"bt0\",\"bus\":\"hc0.0\",\"port\":\"$PORT\",\"model\":\"$W/model.so\",\"log\":\"$W/model.log\",\"args\":\"$ARGS\",\"pcap\":\"$W/usb.pcap\"}"
+      -smp "${SMP:-2}" -m 1024 -vga none -display none -net none -monitor "unix:$MON,server,nowait" -serial stdio -no-reboot)
+ printf '%q ' "${CMD[@]}" >"$W/cmdline.txt"; echo >>"$W/cmdline.txt"
+ start=$(date +%s.%N)
+ if [[ -x "$FSC/tools/build/b" ]]; then "$FSC/tools/build/b" vm hold --pid "$BASHPID" --max "$TIMEOUT" --tag "fakebt run_bt $W" || true; fi
+-timeout "${TIMEOUT}s" "${CMD[@]}" </dev/null >"$LOG" 2>"$W/qemu.stderr"
++timeout "${TIMEOUT}s" "${CMD[@]}" </dev/null >"$LOG" 2>"$W/qemu.stderr" &
++QPID=$!
++# Watchdog: each guest step announces "[bt] STEP <name> <deadline-s>"; a step
++# that overruns (or a boot that never reaches the first step) ends the VM
++# through the monitor so the slot is freed and the model still logs its end.
++BOOT_DEADLINE=${BOOT_DEADLINE:-300}
++cur="boot"; dl=$BOOT_DEADLINE; since=$(date +%s)
++while kill -0 $QPID 2>/dev/null; do
++    sleep 2
++    last=$(grep -a -o '\[bt\] STEP [a-z0-9]* [0-9]*' "$LOG" 2>/dev/null | tail -n 1)
++    if [[ -n "$last" ]]; then
++        set -- $last; n="$3 #$(grep -a -c '\[bt\] STEP ' "$LOG")"
++        if [[ "$n" != "$cur" ]]; then cur="$n"; dl=$4; since=$(date +%s); fi
++    fi
++    if (( $(date +%s) - since > dl )); then
++        echo "DEADLINE step=${cur%% *} after ${dl}s" >"$W/watchdog.txt"
++        python3 -I -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"quit\n")' "$MON" 2>/dev/null
++        for _ in 1 2 3 4 5; do kill -0 $QPID 2>/dev/null || break; sleep 2; done
++        kill $QPID 2>/dev/null
++        break
++    fi
++done
++wait $QPID
+ qrc=$?
+ end=$(date +%s.%N)
+ elapsed=$(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.1f", b-a}')
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackBT/set2/fakebt/harness/bt_verdict.py	2026-12-15 21:10:07.189898033 -0800
++++ fakebt/harness/bt_verdict.py	2026-12-16 10:44:23.288186408 -0800
+@@ -21,6 +21,12 @@
+     (r"xhci_hcd.*(ERROR|WARN|error|Transfer error|Babble|underrun|overrun)", "xhci"),
+     (r"(BUG|WARNING|Oops|general protection|Call Trace|kernel panic|RIP:|hung_task)", "kernel splat"),
+ ]
++# Warnings real hardware also produces: the driver itself sets the quirk and
++# hci_sync prints the whole quirk table unconditionally.
++ALLOW = {
++    # btusb.c: every BTUSB_MEDIATEK device gets HCI_QUIRK_BROKEN_ENHANCED_SETUP_SYNC_CONN
++    "mt7922": [r"Bluetooth: hci0: HCI Enhanced Setup Synchronous Connection command is advertised, but not supported\."],
++}
+ EXPECT = {
+     "ax211": [r"Bluetooth: hci0: Bootloader timestamp 2019\.40 buildtype 1 build 38",
+               r"Bluetooth: hci0: Found device firmware: intel/ibt-0040-0041\.sfi",
+@@ -45,7 +51,10 @@
+     items = []
+     add = lambda n, ok, d: items.append({"check": n, "ok": bool(ok), "detail": d})
+     probs = []
++    allow = [re.compile(p) for p in ALLOW.get(a.profile, [])]
+     for ln in dm.splitlines():
++        if any(p.search(ln) for p in allow):
++            continue
+         mm = re.match(r"<(\d+)>\[\s*[\d.]+\]\s?(.*)", ln)
+         lvl, txt = (int(mm.group(1)) & 7, mm.group(2)) if mm else (None, ln.strip())
+         if lvl is not None and lvl <= 4 and re.search(r"Bluetooth|btusb|btintel|btmtk|usb \d|xhci", txt):
+@@ -57,7 +66,15 @@
+     miss = [p for p in EXPECT.get(a.profile, []) if not re.search(p, dm)]
+     bound = re.search(r"usbcore: registered new interface driver btusb", dm)
+     add("probe", bound and not miss, "missing: " + "; ".join(miss) if miss else "vendor setup complete")
++    try:
++        wd = open(f"{a.rundir}/watchdog.txt").read().strip()
++    except OSError:
++        wd = ""
++    wstep = re.search(r"step=(\S+)", wd).group(1) if wd else None
++    add("deadlines", not wd, wd or "every step within its deadline")
+     for t in a.tests.split():
++        if t == wstep:
++            add(t, False, wd); continue
+         ok = re.search(rf"\[bt\] OK {t}\b", serial)
+         fail = re.findall(rf"\[bt\] FAIL {t}\b.*", serial)
+         add(t, ok and not fail, fail[0] if fail else ("ok" if ok else "no result"))
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackBT/set2/fakebt/harness/bt_guest.sh	2026-12-16 07:06:34.144466342 -0800
++++ fakebt/harness/bt_guest.sh	2026-12-16 10:44:23.287925774 -0800
+@@ -14,10 +14,24 @@
+ power_on() { powered || btmgmt --index 0 power on >/dev/null 2>&1; until_ok 20 powered; }
+ powered() { btmgmt --index 0 info 2>/dev/null | grep -q 'current settings:.*powered'; }
+ 
++# Per-step deadlines (host wall seconds): before each step the guest prints
++# "[bt] STEP <name> <seconds>"; run_bt.sh's watchdog ends the VM when a step
++# overruns (a hung suspend cannot police itself).
++deadline() { case $1 in probe) echo 240 ;; scan|lescan|l2ping) echo 90 ;; pair) echo 90 ;;
++             suspend) echo 60 ;; ctl) echo 240 ;; done) echo 60 ;; *) echo 60 ;; esac; }
++step() { echo "[bt] STEP $1 $(deadline $1)"; }
++step probe
+ until_ok 120 have_hci || { say "FAIL setup: no hci0"; ls /sys/class/bluetooth; exit 1; }
+ say "hci0 present: $(readlink -f /sys/class/bluetooth/hci0)"
+ until_ok 120 setup_done || say "FAIL setup: vendor setup did not finish"
++# What bluetoothd does at startup (the kernel leaves SSP and LE off until
++# mgmt Set SSP / Set LE): without it pairing falls back to legacy PIN and LE
++# discovery is rejected.
++for st in "ssp on" "le on" "bondable on"; do
++  btmgmt --index 0 $st 2>&1 | sed 's/^/[bt] mgmt: /'
++done
+ for t in $TESTS; do
++step $t
+ case $t in
+ setup)
+   if setup_done; then say "OK setup"; fi ;;
+@@ -85,3 +99,4 @@
+ *) say "FAIL $t: unknown test" ;;
+ esac
+ done
++step done
+--- /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackBT/set2/fakebt/Core/Mtk.fs	2026-12-15 21:23:02.009073424 -0800
++++ fakebt/Core/Mtk.fs	2026-12-16 09:03:35.317489230 -0800
+@@ -39,6 +39,7 @@
+     let mutable sectionLeft = -1
+     let mutable expectFlag = -1
+     let mutable funcOn = false
++    let mutable isoOverIntr = false
+     let mutable lint = 0
+     let hw (msg: string) =
+         lint <- lint + 1
+@@ -164,6 +165,11 @@
+                 Some (Array.concat [ [| 0uy; 0x10uy; 1uy |]; Le.b16 0; [| 0x10uy; 1uy; 0x10uy; 0uy |]; Le.b16 0x0100
+                                      Le.b16 0; [| 0uy; 0uy; 0uy |]; Le.b32 0u; [| 1uy |]; Le.b32 0u ])
+             | 0xfc7a -> Some [| 0uy |]
++            // ISO-over-interrupt setting (btmtk_usb_isointf_init: 0xfd98 {08 01}),
++            // sent after btusb claims the ISO interface; plain status reply.
++            | 0xfd98 ->
++                isoOverIntr <- p.Length >= 2 && p.[0] = 8uy && p.[1] = 1uy
++                Some [| 0uy |]
+             | o when (o >>> 10) = 0x3F ->
+                 log 0 ($"mtk: unhandled vendor command {o:x4}")
+                 Some [| Status.UnknownCommand |]

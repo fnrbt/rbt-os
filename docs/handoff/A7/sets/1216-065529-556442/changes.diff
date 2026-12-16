@@ -1,0 +1,86 @@
+--- a/os/hda.fs
++++ b/os/hda.fs
+@@ -939,8 +939,7 @@
+     putx16 (int (int64 hdaBar &&& 0xFFFFL))
+     nl ()
+     pciEnableMemoryBusMaster hdaBus hdaDev hdaFunc
+-    pageMapIdentity4k (int hdaBar) |> ignore
+-    pageMapIdentity4k (int (int64 hdaBar + 4096L)) |> ignore
++    mmioMapRange hdaBar 8192 |> ignore
+     let gcap = hdaR16 hdaGcap
+     hdaIss <- (gcap >>> 8) &&& 0xF
+     hdaOss <- (gcap >>> 12) &&& 0xF
+@@ -974,7 +973,7 @@
+ 
+ // The controller-owner proc: interrupt (MSI flag), a client command, or a
+ // 5 ms tick (covers a lost interrupt; position is read from posbuf anyway)
+-let hdaTick () = if tscPerUs > 0 then 5000 * tscPerUs else 5000000
++let hdaTickUs = 5000
+ 
+ // The driver proc probes and initialises the controller itself and owns all
+ // hda*/an*/st* state; without a controller it exits (clients' status
+@@ -994,7 +993,7 @@
+     if hdaMsi = 1 then putS "msi\n" else putS "poll\n"
+     let mutable running = 1
+     while running = 1 do
+-        let r = sync evt (hdaTick ())
++        let r = syncUs evt hdaTickUs
+         if r = 1 then hdaIrqs <- hdaIrqs + 1
+         if r >= audCmdStart then hdaCommand r
+         let sts = hdaR32 hdaIntsts
+--- a/os/hda_test.fs
++++ b/os/hda_test.fs
+@@ -25,8 +25,9 @@
+ let mutable atPhase = 0          // pattern frame counter (playback)
+ let mutable atGarbage = 0
+ 
+-let atMs (ms: int) = if tscPerUs > 0 then ms * 1000 * tscPerUs else ms * 1000000
+-let atSleep (ms: int) = sync Never (atMs ms) |> ignore
++// timed waits in microseconds (a TSC tick count overflows int32 within ~1 s)
++let atWait (evt: Event) (ms: int) = syncUs evt (ms * 1000)
++let atSleep (ms: int) = atWait Never ms |> ignore
+ 
+ let atFailMsg (m: string) =
+     putS "[HDA] FAIL: "
+@@ -58,12 +59,12 @@
+ 
+ let atCmd (c: int) =
+     ringTryWriteWake audCtl c |> ignore
+-    sync (Recv audAck) (atMs 3000)
++    atWait (Recv audAck) 3000
+ 
+ // Status of stream s (a buf from the driver; 0 if it did not answer)
+ let atStatusWait (s: int) (ms: int) =
+     ringTryWriteWake audCtl (audCmdStatus ||| s) |> ignore
+-    let h = sync (Recv audStat) (atMs ms)
++    let h = atWait (Recv audStat) ms
+     if h > 0 then
+         bufTake h |> ignore
+         h
+@@ -91,7 +92,7 @@
+     atCmd (audCmdStart ||| 0) |> ignore
+     while sent < periods do
+         // a buf comes back once its data is in the DMA ring: refill, resend
+-        let b = sync (Recv (audDoneRing 0)) (atMs 1000)
++        let b = atWait (Recv (audDoneRing 0)) 1000
+         if b <= 0 then
+             atFailMsg "playback: no buf back from the driver in 1 s"
+             sent <- periods
+@@ -176,7 +177,7 @@
+     atCmd (audCmdStart ||| 1) |> ignore
+     let mutable got = 0
+     while got < periods do
+-        let b = sync (Recv (audDoneRing 1)) (atMs 1000)
++        let b = atWait (Recv (audDoneRing 1)) 1000
+         if b <= 0 then
+             atFailMsg "capture: no data in 1 s"
+             got <- periods
+@@ -202,7 +203,7 @@
+     let mutable got = -1
+     let mutable i = 0
+     while i < 10 && got <> want do
+-        let e = sync (Recv audEvents) (atMs 500)
++        let e = atWait (Recv audEvents) 500
+         if e >= audEvJack then got <- e &&& 1
+         i <- i + 1
+     putS "[HDA] jack "
