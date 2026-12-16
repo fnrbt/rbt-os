@@ -3959,6 +3959,29 @@ REMOTE_MISSING_RE = re.compile(r"No such file or directory|could not be found|do
 REMOTE_MISSING = []
 
 
+_UNRET = re.compile(r"(?:^|/)(?:\.cache|\.git|runs|obj)(?:/|$)")
+
+
+def remote_slot_unreturned(argv, dirs):
+    """Paths a pool slot command may write that the copy-back does not return:
+    anything under .cache/.git/runs/obj (never shipped or copied back), and the
+    value of an output option (-o, --output, --artifacts-path, OutputPath=,
+    BaseOutputPath=, ...) outside the shipped dirs.  Non-empty -> build locally."""
+    txt = " ".join(map(str, argv))
+    out = []
+    if re.search(r"(?:^|[\s=:'\"/])\.cache(?:/|\b)", txt):
+        out.append(".cache")
+    vals = re.findall(r"(?:\s-o|--output|--artifacts-path)[\s=]+['\"]?([^\s'\";]+)", " " + txt)
+    vals += re.findall(r"(?:OutputPath|OutDir|ArtifactsPath|IntermediateOutputPath|BaseIntermediateOutputPath|PublishDir)"
+                       r"\s*=\s*['\"]?([^\s'\";]+)", txt)
+    cwd = os.getcwd()
+    for v in vals:
+        p = os.path.realpath(os.path.join(cwd, os.path.expandvars(v)))
+        if "$" in v or _UNRET.search(p) or not any(p == d or p.startswith(d + "/") for d in dirs):
+            out.append(v)
+    return out
+
+
 def remote_slot_exec(host, argv, ships):
     """Run a `b slot --remote-ok` command on the pool host: ship the dirs it
     reads (remote_slot_ship_dirs; .git/.cache/runs/obj/bulk excluded, < 64 MiB a
@@ -3970,6 +3993,10 @@ def remote_slot_exec(host, argv, ships):
     dirs = remote_slot_ship_dirs(argv, ships)
     if dirs is None:
         log(f"remote {host}: command reads a too-broad dir (home / repo parent): not offloaded")
+        return 75
+    bad = remote_slot_unreturned(argv, dirs)
+    if bad:      # G4 12-16: outputs under .cache were never copied back -> claims ran stale DLLs
+        log(f"remote {host}: output path(s) the copy-back would not return ({' '.join(bad[:3])}): not offloaded")
         return 75
     try:                  # shipping several GB per job costs more than it saves: build here
         ex = [f"--exclude={e.strip('/')}" for e in SHIP_EXCLUDES]
