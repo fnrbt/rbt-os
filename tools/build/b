@@ -600,15 +600,14 @@ def slot_pe(args, tag, remote_ok, ships, pe_mark):
       --remote-ok: run here if a token is free right now, else on the remote
                    pool as soon as it has room (preferred: frees this host);
       --pe:        wait here for a token (for runs that must be local);
-      neither:     refused (rc 64), so no OS compile goes unaccounted."""
+      neither:     treated as --pe (logged; the remote pool needs the caller's
+                   promise that the command only uses cwd / --ship paths)."""
     what = tag or " ".join(args)[:120]
     host = remote_policy_host() if remote_ok else None
-    if not (pe_mark or remote_ok):
-        print("b slot: REFUSED: this command runs an OS compile (fsc --emit-pe, 4-13 GiB, no swap here). "
-              "Use `b slot --remote-ok [--ship DIR] -- ...` (runs on the remote pool when the 2 local "
-              "OS-compile tokens are busy) or `b slot --pe -- ...` (waits for a local token). "
-              "Building the OS EFI itself? `b path efi` already does all of this.", file=sys.stderr)
-        sys.exit(64)
+    if not (pe_mark or remote_ok):     # existing claim scripts: never refuse, gate it locally (as --pe)
+        log("b slot: note: OS compile (fsc --emit-pe) without --pe/--remote-ok: memory-gated here as --pe "
+            "(deprecated: mark it --pe, or --remote-ok if it only uses cwd/--ship paths)")
+        pe_mark = True
     res = pe_reserve(args)
     hold = {}
 
@@ -1194,6 +1193,9 @@ def cmd_vm(args):
         if want_print:
             print(f"export B_VM_STARTED={time.time():.0f} B_VM_WAITED=0")
         return 0
+    if not build_prio() and os.environ.get("B_VM_PRIO", "0") in ("", "0") \
+            and os.environ.get("B_STRICT", "0") in ("", "0"):
+        free_floor_wait(f"vm {tag[:60]}")          # gates are never held by the disk floor
     try:
         mem = vm_mem_of(["-m", opt["--mem"]] if opt["--mem"] else cmd)
         fds, rec, waited = vm_acquire(weight, pid, tag, mem)
@@ -1794,19 +1796,22 @@ def ensure(comp, ctx):
             return bool(h)
         t_slot = time.time()
         try:
-            if rhost and comp == "efi" and os.environ.get("B_REMOTE_BUILD") != "force" \
-                    and pe_reserve(efi_files(ctx)) >= PE_RESERVE_BIG:
+            if rhost and comp == "efi" and os.environ.get("B_REMOTE_BUILD") != "force":
+                # every efi: the pool first (2-3x faster than here under load, byte-identical);
+                # here only when it has no room right now -- except a non-gate full tree, which waits for it
                 gate = build_prio() or os.environ.get("B_STRICT", "0") not in ("", "0")
+                big = pe_reserve(efi_files(ctx)) >= PE_RESERVE_BIG
                 try:
-                    rhold["h"] = remote_acquire(rhost, PE_RESERVE_BIG, f"build {comp} {key}", cpus=2, wait=not gate)
+                    rhold["h"] = remote_acquire(rhost, PE_RESERVE_BIG if big else PE_RESERVE, f"build {comp} {key}",
+                                                cpus=2, wait=big and not gate)
                 except Exception as e:
                     log(f"efi {key}: pool unavailable ({e})")
                     rhold["h"] = None
                 if rhold["h"]:
-                    log(f"efi {key}: full-tree OS compile (~17 GB): on the pool")
+                    log(f"efi {key}: OS compile on the pool")
                     slot = None
                 else:
-                    log(f"efi {key}: full-tree OS compile: no pool room right now; building here")
+                    log(f"efi {key}: OS compile: no pool room right now; building here")
                     slot = acquire_slot(f"{comp} {key}", None)
             elif rhost and os.environ.get("B_REMOTE_BUILD") == "force":     # tests: always remote
                 rhold["h"] = remote_acquire(rhost, PE_RESERVE_BIG if comp == "efi" else REMOTE_BUILD_MEM,
@@ -3761,6 +3766,162 @@ def cmd_lease(args):
             lf.unlink(missing_ok=True)
 
 
+FREE_FLOOR_GB = float(os.environ.get("B_FREE_FLOOR_GB") or 40)    # below: no new wave / selftest / VM start
+LRU_CAP_GB = float(os.environ.get("B_LRU_CAP_GB") or 8)            # STORE/builds total
+KEEP_TEXT = (".log", ".txt", ".json", ".csv", ".md", ".sh", ".status", ".out", ".err", ".tsv", ".env", ".diff")
+
+
+def _age_h(d, now):
+    try:
+        return (now - max([d.stat().st_mtime] + [f.stat().st_mtime for f in d.iterdir() if f.is_file()])) / 3600
+    except OSError:
+        return 0.0
+
+
+def _strip_to_logs(d, dry=False):
+    """Delete every regular file >= 256 KiB in d that is not a text log/verdict."""
+    freed = 0
+    for dp, dns, fns in os.walk(d):
+        for f in fns:
+            p_ = os.path.join(dp, f)
+            try:
+                st = os.lstat(p_)
+            except OSError:
+                continue
+            if os.path.islink(p_) or st.st_size < 256 << 10 or f.lower().endswith(KEEP_TEXT):
+                continue
+            freed += st.st_size
+            if not dry:
+                try:
+                    os.unlink(p_)
+                except OSError:
+                    pass
+    return freed
+
+
+def autoprune(dry=False):
+    """One pass of the disk policy (coordinator 12-16): in fake*/runs and pinned
+    run roots, b's own work dirs and the wave trees --
+      bulk (images, qcow, .efi copies, raw dumps, frames) of any run older than 1 h;
+      PASS runs older than 2 h: only the text logs/verdicts stay;
+      FAIL/unknown runs older than 24 h: deleted;
+      wave/selftest candidate trees: passing ones older than 2 h, failed ones (kept
+      for their logs) after 24 h;
+      .cache/storage-test work dirs: as runs;
+      STORE/builds: LRU down to LRU_CAP_GB (never current or live-pinned builds).
+    Leased (.inuse.PID), .keep and busy dirs are left alone.  Only fsc's own dirs."""
+    now, busy, freed, gone = time.time(), busy_paths(), 0, 0
+    free0 = shutil.disk_usage(ROOT).free
+    freed += trim(1.0, dry)
+    bases = sorted(ROOT.glob(RUN_BASES)) + [ROOT / ".cache" / "storage-test"] \
+        + sorted((STORE / "pins").glob("*/root/fake*/runs"))
+    for base in bases:
+        if not base.is_dir() or base.is_symlink():
+            continue
+        for d in sorted(base.iterdir()):
+            if d.name.startswith(".") or not d.is_dir() or d.is_symlink() or (d / ".keep").exists():
+                continue
+            age = _age_h(d, now)
+            if age < 2 or run_dir_in_use(d, busy, 2.0, now):
+                continue
+            v = run_verdict(d)
+            if v is not True and age >= 24:
+                gone += 1
+                if not dry:
+                    rmtree_force(d)
+                continue
+            if v is True:
+                freed += _strip_to_logs(d, dry)
+            elif (d / "summary.txt").exists():   # failed check: its passing items
+                for st in d.glob("*.status"):
+                    try:
+                        if st.read_text().split()[0] == "0" and (d / st.name[:-7]).is_dir():
+                            freed += _strip_to_logs(d / st.name[:-7], dry)
+                    except (OSError, IndexError):
+                        pass
+    # wave / selftest / spec candidate trees
+    for t in sorted((ROOT / ".cache" / "wave" / "waves").glob("*/*/tree")):
+        try:
+            age = (now - t.stat().st_mtime) / 3600
+        except OSError:
+            continue
+        failed = (t.parent / "failed.txt").exists()
+        if (age >= 2 and not failed) or age >= 24:
+            if run_dir_in_use(t, busy, 2.0, now) or (ROOT / ".cache/wave/current-wave").exists() \
+                    and t.parent.parent.name == (ROOT / ".cache/wave/current-wave").read_text().strip():
+                continue
+            gone += 1
+            if not dry:
+                rmtree_force(t)
+    # builds LRU
+    live = set()
+    for pj in (STORE / "pins").glob("*/pins.json") if (STORE / "pins").is_dir() else []:
+        try:
+            j = json.loads(pj.read_text())
+            if pid_alive(j.get("pid", 0)) or now - j.get("started", 0) < 6 * 3600:
+                live |= {(cname(c), v[0]) for c, v in j.get("pins", {}).items()}
+        except Exception:
+            pass
+    ents = []
+    for cd in (STORE / "builds").iterdir() if (STORE / "builds").is_dir() else []:
+        cur = os.readlink(cd / "current") if (cd / "current").is_symlink() else None
+        for kd in cd.iterdir():
+            if kd.name.startswith(".") or kd.is_symlink() or not kd.is_dir() or kd.name == cur \
+                    or (cd.name, kd.name) in live:
+                continue
+            try:
+                sz = int(subprocess.run(["du", "-sb", str(kd)], capture_output=True, text=True).stdout.split()[0])
+                ents.append((max(kd.stat().st_mtime, kd.stat().st_atime), sz, kd))
+            except (OSError, ValueError, IndexError):
+                pass
+    total = sum(e[1] for e in ents)
+    for t_, sz, kd in sorted(ents):
+        if total <= LRU_CAP_GB * 2**30:
+            break
+        if now - t_ < 3600:
+            continue
+        total -= sz
+        freed += sz
+        if not dry:
+            rmtree_force(kd)
+    free1 = shutil.disk_usage(ROOT).free
+    log(f"autoprune: {'would free' if dry else 'freed'} ~{freed >> 20} MiB + {gone} dir(s) deleted; "
+        f"free {free0 / 2**30:.1f} -> {free1 / 2**30:.1f} GiB (floor {FREE_FLOOR_GB:g})")
+    return free1 / 2**30
+
+
+def cmd_autoprune(args):
+    """b autoprune [--dry-run] [--loop SEC]: the disk policy pass (see autoprune);
+    --loop runs it every SEC (default 900) and whenever free space is under the floor."""
+    if "--loop" in args:
+        iv = int(args[args.index("--loop") + 1]) if args.index("--loop") + 1 < len(args) else 900
+        while True:
+            try:
+                autoprune()
+            except Exception as e:
+                log(f"autoprune: {type(e).__name__}: {e}")
+            t_end = time.time() + iv
+            while time.time() < t_end:
+                time.sleep(30)
+                if shutil.disk_usage(ROOT).free / 2**30 < FREE_FLOOR_GB:
+                    break
+    return 0 if autoprune("--dry-run" in args) >= FREE_FLOOR_GB else 1
+
+
+def free_floor_wait(what):
+    """New waves, selftests and VM starts wait (pruning) while free space is under
+    FREE_FLOOR_GB; gates already running are not stopped (8 GiB disk_guard)."""
+    said = False
+    while shutil.disk_usage(ROOT).free / 2**30 < FREE_FLOOR_GB:
+        if not said:
+            log(f"{what}: disk {shutil.disk_usage(ROOT).free / 2**30:.1f} GiB free < floor {FREE_FLOOR_GB:g} GiB: "
+                f"pruning, then waiting for space")
+            said = True
+            autoprune()
+            continue
+        time.sleep(60)
+
+
 def disk_guard():
     need = float(os.environ.get("B_MIN_FREE_GB", "8"))
     free = shutil.disk_usage(ROOT).free / 2**30
@@ -4249,6 +4410,11 @@ def main():
             return cmd_vm(args)
         elif cmd == "remote":
             return cmd_remote(args)
+        elif cmd == "autoprune":
+            return cmd_autoprune(args)
+        elif cmd == "floor-wait":
+            free_floor_wait(" ".join(args) or "start")
+            return 0
         elif cmd == "remote-clean":
             return cmd_remote(["check" if "--check" in args else "clean"] + [a for a in args if a != "--check"])
         elif cmd == "status":

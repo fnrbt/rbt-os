@@ -1524,6 +1524,7 @@ def run_wave(tier="full", land=True, batch=None, only=None):
         return 0
     for c in (["gc"], ["prune", "--trim"]):   # retention before every wave: b gc + 2 h bulk trim of fake*/runs
         subprocess.run([str(BTOOL), *c], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run([str(BTOOL), "floor-wait", "wave"], stdout=subprocess.DEVNULL)   # disk floor (prunes, waits)
     wid = time.strftime("%m%d-%H%M%S")
     W = Wave(wid, tier, max(2, NPROC // 2))
     (STATE / "current-wave").write_text(wid + "\n")
@@ -2520,6 +2521,7 @@ def cmd_selftest(args):
         meta = cmd_submit(args, enqueue=False)
     if not meta.get("tests"):
         sys.exit("selftest: the set claims no tests (--test CMD)")
+    subprocess.run([str(BTOOL), "floor-wait", f"selftest {meta['track']}"])    # disk floor (prunes, waits)
     S_id, S = snapshot()
     W = Wave(f"selftest-{meta['track']}-{time.strftime('%m%d-%H%M%S')}", "quick", 3)
     W.base_id = S_id
