@@ -1345,6 +1345,51 @@ def build_results(log):
     return built, failed
 
 
+_EFI_SHA = {}
+
+
+def efi_boot_check(txt, built, warns):
+    """A run must boot the candidate's EFI or one compiled during the run, never
+    a stale image (V 12-16: a failed build silently booted the baseline EFI).
+    Evidence: the pinned QEMU's EFI-BOOT log (b's wrapper: sha, mtime, time,
+    path) and scripts' own "EFI: <path> sha256=<16>" lines."""
+    key = built.get("efi")
+    cand = None
+    if key:
+        f = ROOT / ".cache/b/builds/efi" / key / "BOOTX64.EFI"
+        if key not in _EFI_SHA:
+            try:
+                _EFI_SHA[key] = hashlib.sha256(f.read_bytes()).hexdigest()[:16]
+            except OSError:
+                _EFI_SHA[key] = None
+        cand = _EFI_SHA[key]
+    for rid in set(re.findall(r"pinned run (\S+) \(", txt)):
+        pd = STORE_PINS / rid
+        try:
+            started = json.loads((pd / "pins.json").read_text()).get("started", 0)
+            lines = (pd / "efi-boots.txt").read_text().splitlines()
+        except (OSError, ValueError):
+            continue
+        for l in lines:
+            f_ = l.split(None, 4)
+            if len(f_) < 5 or f_[0] != "EFI-BOOT":
+                continue
+            sha, mt, path = f_[1], float(f_[2]), f_[4]
+            if cand and sha == cand:
+                continue
+            m = re.search(r"/builds/efi/([0-9a-f]{12,})/", os.path.realpath(path))
+            if m and key and not (m.group(1).startswith(key) or key.startswith(m.group(1))):
+                return f"booted EFI build {m.group(1)}, not this tree's {key} ({path})"
+            if started and mt < started - 5:      # warn only for now: scripts may cache their own variants
+                warns.append(f"EFI-BOOT WARN: booted {path} (sha {sha}), built {(started - mt) / 60:.0f} min "
+                                 f"before this run and not the candidate's EFI ({cand or '?'}): stale image?")
+    for path, sha in re.findall(r"EFI: (\S+) sha256=([0-9a-f]{16})", txt):
+        m = re.search(r"/builds/efi/([0-9a-f]{12,})/", path)
+        if m and key and not (m.group(1).startswith(key) or key.startswith(m.group(1))) and sha != cand:
+            return f"booted EFI build {m.group(1)}, not this tree's {key} ({path})"
+    return None
+
+
 def pin_integrity(log, built, failed):
     """Reason string if a run log shows it used a build other than this tree's
     (fallback to a cached/published artifact, a failed build, a key mismatch)."""
@@ -1365,6 +1410,16 @@ def pin_integrity(log, built, failed):
     if m:
         c = m.group(1)
         return f"build failed: {c}" if c in failed else f"fallback pin: {c} not built from this tree"
+    warns = []
+    bad = efi_boot_check(txt, built, warns)
+    if warns:
+        try:
+            with open(log, "a") as f:
+                f.write("\n[wave] " + "\n[wave] ".join(dict.fromkeys(warns)) + "\n")
+        except OSError:
+            pass
+    if bad:
+        return bad
     for pm in _PIN_LINE.finditer(txt):
         for c, k in _PIN_KV.findall(pm.group(1)):
             if c in failed:
