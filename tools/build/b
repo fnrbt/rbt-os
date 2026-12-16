@@ -1220,6 +1220,9 @@ def vm_track_gate(track, prio, rec):
         time.sleep(1)
 
 
+VM_ST_CAP = int(os.environ.get("B_VM_ST_CAP") or 3)     # concurrent selftest VMs of one track (12-16)
+
+
 def vm_acquire(weight, pid, tag, mem=1024):
     """Block until `weight` slots are held; return the slot fds (inheritable).
     Waiters form a priority queue (B_VM_PRIO, higher first, e.g. wave gates;
@@ -1241,6 +1244,8 @@ def vm_acquire(weight, pid, tag, mem=1024):
     track = vm_track(pid, tag)
     rec = {"owner": me, "owner_start": proc_start(me), "pid": pid, "weight": weight,
            "tag": tag[:200], "since": time.time(), "prio": prio, "track": track, "mem": mem}
+    if prio < 1 and os.environ.get("B_SELFTEST_TRACK"):
+        rec["st"] = os.environ["B_SELFTEST_TRACK"]      # capped: VM_ST_CAP selftest VMs per track at once
     if track and not prio:
         wf = vm_track_gate(track, prio, rec)
         rec["since"] = time.time()
@@ -1271,8 +1276,19 @@ def vm_acquire(weight, pid, tag, mem=1024):
     try:
         while True:
             cap, auto = vm_capacity()
-            ws = vm_records("waiters")
-            head = min(ws, key=lambda w: (-w.get("prio", 0), w["since"], w["owner"])) if ws else rec
+            if rec.get("st"):
+                n_st = sum(h.get("weight", 1) for h in vm_records("holders") if h.get("st") == rec["st"])
+                capped = n_st + weight > VM_ST_CAP
+                if capped != bool(rec.get("capped")):
+                    rec["capped"] = capped
+                    vm_record("waiters", rec)
+                    if capped and said != "st":
+                        log(f"vm slot: HELD BACK: track {rec['st']} has {n_st} selftest VM(s) running "
+                            f"(cap {VM_ST_CAP}); others go first")
+                        said = "st"
+            ws = [w for w in vm_records("waiters") if not w.get("capped")]
+            head = min(ws, key=lambda w: (-w.get("prio", 0), w["since"], w["owner"])) if ws else \
+                ({"owner": None} if rec.get("capped") else rec)
             if head["owner"] == me:
                 used = vm_used()
                 hs = vm_records("holders")

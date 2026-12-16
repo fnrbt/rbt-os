@@ -1431,6 +1431,8 @@ class Wave:
         # VM queue: the landing gate strictly first (2), then spec gates (1), then selftests (0.8,
         # still ahead of rbt-class 0.5 and ad-hoc runs); failed source builds are fatal
         vprio = "0.8" if self.id.startswith("selftest-") else "1" if self.id.startswith(("spec-", "master-")) else "2"
+        if self.id.startswith("selftest-"):     # b caps one track's concurrent selftest VMs
+            env["B_SELFTEST_TRACK"] = re.sub(r"[a-z]*$", "", re.sub(r"\.\d+$", "", self.id[9:].rsplit("-", 2)[0]))
         env.update(B_VM_PRIO=vprio, B_STRICT="1",
                    B_ROOT=str(tree), B_SO="source", B_NATIVE="source", B_QEMU=qemu, USE_BUILD_SERVICE="1",
                    JOBS=str(jobs or self.jobs),
