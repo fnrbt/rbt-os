@@ -1332,6 +1332,50 @@ def vm_track_gate(track, prio, rec):
 VM_ST_CAP = int(os.environ.get("B_VM_ST_CAP") or 3)     # concurrent selftest VMs of one track (12-16)
 
 
+# 12-16 (coordinator): ~100 queued VM waiters were ~100 Python interpreters (~30 MB each).
+# A waiter far from the queue head parks: it execs (same pid, so its queue record and
+# place stay valid) into a ~3 MB bash sleeper that re-execs b after a while to re-check.
+VM_PARK = os.environ.get("B_VM_PARK", "1") not in ("", "0")
+VM_PARK_RANK = int(os.environ.get("B_VM_PARK_RANK") or 6)
+_VM_PARK_SH = r"""
+secs=$1; waitpid=$2; wf=$3; t0=$4; tag=$5; marks=$6; pins=$7; shift 8
+cleanup() {
+  for m in $marks; do rm -f "$m"; done
+  rm -f "$wf"
+}
+on_sig() {
+  w=$(( ( $(date +%s) - ${t0%.*} ) / 60 ))
+  echo "[b] ==== KILLED WHILE QUEUED for a VM slot (waited $w min, signal $1): NOT RUN -- this is no test result. Use 'b run --timeout N' (counts from slot acquisition), not an outer 'timeout' ====" >&2
+  for d in $pins; do [ -d "$d" ] && echo "waited $w min ($tag)" > "$d/killed-queued"; done
+  cleanup
+  exit $((128 + $1))
+}
+trap 'on_sig 15' TERM; trap 'on_sig 1' HUP; trap 'on_sig 2' INT
+end=$(( $(date +%s) + secs ))
+while [ "$(date +%s)" -lt "$end" ]; do
+  if [ "$waitpid" -gt 0 ] && ! kill -0 "$waitpid" 2>/dev/null; then
+    echo "[b $(date +%T)] vm slot: the run this waits for (pid $waitpid) is gone; leaving the queue" >&2
+    cleanup; exit 0
+  fi
+  sleep 5 & wait $!
+done
+exec "$@"
+"""
+
+
+def vm_park(rec, t0, wf, qmark, pid, tag, rank):
+    secs = int(min(60, 15 + rank))
+    env_resume = json.dumps({"since": rec["since"], "t0": t0})
+    os.environ["B_VM_RESUME"] = env_resume
+    marks = " ".join(str(m) for m in (qmark.paths if qmark else []))
+    pins = " ".join(str(d) for d in pin_dirs())
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execvp("bash", ["bash", "-c", _VM_PARK_SH, "b-vm-park", str(secs), str(pid if pid and pid != os.getpid() else 0),
+                       str(wf), f"{t0:.0f}", tag[:100].replace("\n", " "), marks, pins, "--",
+                       sys.executable, "-I", os.path.realpath(__file__)] + sys.argv[1:])
+
+
 def vm_acquire(weight, pid, tag, mem=1024):
     """Block until `weight` slots are held; return the slot fds (inheritable).
     Waiters form a priority queue (B_VM_PRIO, higher first, e.g. wave gates;
@@ -1352,19 +1396,36 @@ def vm_acquire(weight, pid, tag, mem=1024):
                      or SGATE_RE.search(tag) and (rbt_class() or re.search(r"(?i)\brb(?:t|\d)", tag))):
         prio = 2.0                 # rbt S-gates (S1..S5; coordinator 12-16): landing-gate level
     track = vm_track(pid, tag)
+    try:
+        resume = json.loads(os.environ.pop("B_VM_RESUME", "") or "null")
+    except ValueError:
+        resume = None
     rec = {"owner": me, "owner_start": proc_start(me), "pid": pid, "weight": weight,
            "tag": tag[:200], "since": time.time(), "prio": prio, "track": track, "mem": mem}
     if prio < 1 and os.environ.get("B_SELFTEST_TRACK"):
         rec["st"] = os.environ["B_SELFTEST_TRACK"]      # capped: VM_ST_CAP selftest VMs per track at once
-    if track and not prio:
+    if resume:                     # back from a parked wait (same pid, same queue place)
+        rec["since"] = resume["since"]
+        try:                       # keep external bumps of the record (coordinator / aging)
+            old_ = json.loads((VMDIR / "waiters" / f"{me}.json").read_text())
+            for k in ("prio", "prio0", "st", "capped"):
+                if k in old_:
+                    rec[k] = old_[k]
+                elif k in ("st", "capped"):
+                    rec.pop(k, None)
+        except (OSError, ValueError):
+            pass
+        wf = vm_record("waiters", rec)
+    elif track and not prio:
         wf = vm_track_gate(track, prio, rec)
         rec["since"] = time.time()
         wf = vm_record("waiters", rec)
     else:
         wf = vm_record("waiters", rec)
-    t0 = time.time()
+    t0 = resume["t0"] if resume else time.time()
+    t_proc = time.time()
     fds = []
-    said = False
+    said = bool(resume)
     stamp = VMDIR / "last-admit"
     pin = Path(os.environ["B_PIN_DIR"]) if os.environ.get("B_PIN_DIR") else None
     qmark = mark_all(f"vm-waiting.{me}", f"{tag[:100]}\n")      # b run --timeout does not count queued time
@@ -1471,6 +1532,8 @@ def vm_acquire(weight, pid, tag, mem=1024):
                 time.sleep(0.5)
             else:
                 rank = sorted(ws, key=key_).index(next((w for w in ws if w["owner"] == me), ws[-1]))
+                if rank >= VM_PARK_RANK and time.time() - t_proc > 15 and VM_PARK:
+                    vm_park(rec, t0, wf, qmark, pid, tag, rank)      # does not return
                 time.sleep(0.5 if rank < 4 else min(6.0, 1.0 + 0.1 * rank))
     finally:
         wf.unlink(missing_ok=True)
