@@ -754,7 +754,7 @@ def cmd_submit(args, enqueue=True):
         if src is None:
             sys.exit("submit: nothing to submit (overlay '-' and no --patch)")
         if dep_sets and dep_man is not None and ov is not None and not prefix and not patches:
-            src, why = next_rebase(ov, track, dep_man, why, desc)
+            src, why = next_rebase(ov, track, dep_man, why, desc, S)
         # Stale full copies are caught by content, not mtime: the deletion guard below
         # refuses any overlay that lacks lines another track landed (hint: w rebase).
     ov = src
@@ -770,6 +770,20 @@ def cmd_submit(args, enqueue=True):
         if (STATE / "staging") in ov.parents:
             shutil.rmtree(ov, ignore_errors=True)
         sys.exit(f"{args[1]}: no changes against baseline {bid}")
+    fin = dict(base_man)
+    for rel, b, n, x in changes:
+        if n is None:
+            fin.pop(rel, None)
+        else:
+            fin[rel] = [n, x]
+    gone = sorted(files_txt_missing(fin) - files_txt_missing(base_man))
+    if gone:
+        if (STATE / "staging") in ov.parents:
+            shutil.rmtree(ov, ignore_errors=True)
+        sys.exit(f"submit: REFUSED: after this set {FILES_TXT} names {' '.join(gone)}, which the tree does "
+                 "not hold (the set deletes it, or never adds it); the OS build would fail.\n"
+                 "  If the overlay was copied from a tree with its --after sets applied, check its "
+                 f"{FILES_TXT} against theirs (or pass that file as a --patch).")
     # deletion guard at the door: a stale full copy (files.txt, kernel.fs, ...) silently drops
     # other tracks' landed lines; refuse unless the description acknowledges it
     probe = dict(track=track, desc=desc)
@@ -834,7 +848,43 @@ def cmd_submit(args, enqueue=True):
           + (f"; tests: {tests}" if tests else ""))
 
 
-def next_rebase(ov, track, dep_man, why, desc):
+def _sig(l):
+    return len(l.strip()) >= 4 and re.search(r"\w", l)
+
+
+def chain_derived(o, cur, sh, mine_lines):
+    """The chain's own added lines (cur vs the shared tree's version sh, else vs o) that the
+    overlay's recorded base o lacks: (added, present-in-overlay).  Most of them present means
+    the overlay was copied from a tree with the --after sets applied (E2 12-16)."""
+    ol, cl = set(_blob_lines(o) or []), _blob_lines(cur) or []
+    ref = set(_blob_lines(sh) or []) if sh else ol
+    added = {l for l in cl if _sig(l) and l not in ref and l not in ol}
+    return added, {l for l in added if l in mine_lines}
+
+
+def rebase_chain_file(rel, o, cur, sh, mine, deleted, desc, tmpd):
+    """Rebase one overlay file whose content already holds the --after chain's lines although
+    its recorded base o does not: its real base is o + the chain's edits, so 3-way merge with
+    that base.  -> (merged bytes, None) or (None, why refused)."""
+    if sh is None or sh == o:
+        eb = cur
+    else:                               # o + the chain: the chain's version with the shared tree's newer edits undone
+        eb, _ = merge3(rel, cur, sh, o, tmpd)
+        if eb is None:
+            return None, "cannot rebuild its base (its base + the --after chain) to merge against"
+    m, text = merge3(rel, cur, eb, mine, tmpd)
+    if m is None:
+        return None, "conflicts with baseline + the --after chain even against its real base"
+    ml = set(text.decode(errors="replace").splitlines())
+    added, _ = chain_derived(o, cur, sh, set())
+    dropped = sorted(l for l in added if l not in ml and not (set(l.split()) & deleted))
+    if dropped and "REMOVES" not in desc:
+        return None, (f"would drop {len(dropped)} line(s) the --after chain added, e.g. {dropped[0][:100]!r} "
+                      "(say REMOVES <track>:<what> in --desc if meant)")
+    return text, None
+
+
+def next_rebase(ov, track, dep_man, why, desc, shared=None):
     """--after / --next: the overlay's edits are its files vs ITS OWN base (.wave/base,
     else the base of the last set submitted from it), 3-way merged onto baseline +
     the --after chain -- never "overlay vs today's tree", which silently reverts
@@ -867,8 +917,10 @@ def next_rebase(ov, track, dep_man, why, desc):
         return ov, why
     B = load_baseline(ob)
     st.mkdir(parents=True)
-    conflicts, n = [], 0
+    conflicts, n, merged_rels = [], 0, []
     tmpd = STATE / "tmp"
+    dl0 = ov / ".wave/delete"
+    deleted = set(dl0.read_text().split()) if dl0.exists() else set()
     for rel0, p in sorted(overlay_files(ov).items()):
         rel = map_compiler(rel0) if compiler_flipped() else rel0
         if not in_scope(rel) or not file_tracked(rel, p):
@@ -884,6 +936,27 @@ def next_rebase(ov, track, dep_man, why, desc):
         if cur is None or o is None or cur == o:
             shutil.copyfile(p, dst)               # new file, or nothing newer upstream: the overlay's file
         else:
+            sh = (shared or {}).get(rel, [None])[0]
+            try:
+                ml = set(p.read_text(errors="replace").splitlines())
+            except OSError:
+                ml = set()
+            added, present = chain_derived(o, cur, sh, ml)
+            if added and 2 * len(present) >= len(added):
+                # E2 12-16: copied from a tree with the --after sets applied while its recorded base
+                # lacks them -> a plain merge sees the chain's lines as the overlay's own insertion
+                text, err = rebase_chain_file(rel, o, cur, sh, mine, deleted, desc, tmpd)
+                if err:
+                    conflicts.append(f"{rel} (the overlay holds {len(present)}/{len(added)} of the --after chain's "
+                                     f"added lines, which its base {ob} lacks; {err})")
+                    continue
+                print(f"(--after: {rel}: the overlay holds {len(present)}/{len(added)} of the chain's added lines: "
+                      f"merged against its base + the chain)")
+                dst.write_bytes(text)
+                merged_rels.append(rel)
+                os.chmod(dst, 0o755 if exe else 0o644)
+                n += 1
+                continue
             merged, text = merge3(rel, cur, o, mine, tmpd)
             if merged is None:
                 # a chain-derived overlay (copied from baseline + the --after chain, J2 12-16) still
@@ -901,12 +974,25 @@ def next_rebase(ov, track, dep_man, why, desc):
                 conflicts.append(rel)
                 continue
             dst.write_bytes(text)
+            merged_rels.append(rel)
         os.chmod(dst, 0o755 if exe else 0o644)
         n += 1
     dl = ov / ".wave/delete"
     if dl.exists():
         (st / ".wave").mkdir(exist_ok=True)
         shutil.copyfile(dl, st / ".wave/delete")
+        # a clean 3-way merge can still be wrong when the overlay's base lacks the chain: the
+        # overlay's edit then looks like a separate insertion and the chain's line survives (E2
+        # 12-16: files.txt kept os/enc_svc.fs, which the overlay deletes). A merged file that
+        # still names a path the set deletes is refused, not built.
+        gone = set(dl.read_text().split())
+        for rel in merged_rels:
+            try:
+                toks = set((st / rel).read_text(errors="replace").split())
+            except OSError:
+                continue
+            for d in sorted(gone & toks):
+                conflicts.append(f"{rel} (the merge still names {d}, which the set deletes)")
     if conflicts:
         shutil.rmtree(st, ignore_errors=True)
         sys.exit(f"submit: REFUSED: the overlay's edits (vs its base {ob}, {how}) conflict with baseline + the "
@@ -1331,7 +1417,29 @@ def apply_set(man, sub, tmpd):
                         f"(hunks placed heuristically next to other sets' edits): check the placement")
                 sub.setdefault("_merge_notes", []).append(note)
                 print(f"[w] NOTE: {note}", file=sys.stderr, flush=True)
+    if not conflicts:
+        gone = sorted(files_txt_missing(out) - files_txt_missing(man))
+        if gone:
+            conflicts.append((FILES_TXT, f"names {' '.join(gone[:6])}, not in the tree after this set "
+                              "(deleted by it, or never added): the build would fail", b""))
     return (man if conflicts else out), conflicts
+
+
+FILES_TXT = "os/files.txt"
+
+
+def files_txt_missing(man):
+    """Paths os/files.txt names that the manifest does not hold (E2 12-16: a merge kept a
+    file the set deletes; b then died in compute_key on the missing file)."""
+    e = man.get(FILES_TXT)
+    if not e:
+        return set()
+    out = set()
+    for l in _blob_lines(e[0]) or []:
+        t = l.split("#", 1)[0].strip()
+        if t and t not in man:
+            out.add(t)
+    return out
 
 
 def put_exe_variant(sha, exe):
@@ -3416,6 +3524,52 @@ def cmd_unittest(args):
         run("overlay identical to the chain + own appended line", base, chain, chain + "let own = 1\n",
             expect=chain + "let own = 1\n"),
     ]
+
+    def e2(name, overlay, deleted, expect=None, refuse=False, desc=""):
+        # E2 12-16: overlay copied from a tree with pending set E applied, recorded base without E
+        o = put("os/addr.fs\nos/kernel_a.fs\nos/vmx.fs\nos/ap.fs\n")
+        cur = put("os/addr.fs\nos/kernel_a.fs\nos/enc_svc.fs\nos/mp4mux.fs\nos/recorder.fs\nos/vmx.fs\nos/ap.fs\n")
+        mine = put(overlay)
+        man = {"os/files.txt": [mine, False]}
+        added, present = chain_derived(o, cur, o, set(overlay.splitlines()))
+        ok = bool(added) and 2 * len(present) >= len(added)
+        why = "" if ok else f"not detected as chain-derived ({len(present)}/{len(added)})"
+        if ok:
+            text, err = rebase_chain_file("os/files.txt", o, cur, o, mine, deleted, desc, tmp)
+            if refuse:
+                ok, why = err is not None, f"expected a refusal, got:\n{text}"
+            else:
+                got = text.decode() if text else None
+                ok = err is None and got == expect
+                why = err or f"got:\n{got}"
+                if ok:      # the composed tree's files.txt names only files it holds
+                    m = {l: [o, False] for l in got.split()}
+                    m["os/files.txt"] = [put(got), False]
+                    for d in deleted:
+                        m.pop(d, None)
+                    ok, why = not files_txt_missing(m), f"files.txt names missing {files_txt_missing(m)}"
+        print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n{why}"))
+        return ok
+
+    ov_e2 = "os/addr.fs\nos/kernel_a.fs\nos/mp4mux.fs\nos/recorder.fs\nos/enc_sw.fs\nos/vmx.fs\nos/ap.fs\n"
+    # the plain merge against the recorded base (the old behaviour) keeps enc_svc.fs: reproduce it
+    pm, ptext = merge3("os/files.txt", put("os/addr.fs\nos/kernel_a.fs\nos/enc_svc.fs\nos/mp4mux.fs\nos/recorder.fs\nos/vmx.fs\nos/ap.fs\n"),
+                       put("os/addr.fs\nos/kernel_a.fs\nos/vmx.fs\nos/ap.fs\n"), put(ov_e2), tmp)
+    bad = pm is not None and "os/enc_svc.fs" in ptext.decode()
+    bm = {l: [pm, False] for l in ptext.decode().split() if l != "os/enc_svc.fs"} if pm else {}
+    if pm:
+        bm["os/files.txt"] = [pm, False]
+    caught = files_txt_missing(bm) == {"os/enc_svc.fs"}
+    print(f"{'ok  ' if bad and caught else 'FAIL'} E2: plain merge keeps the deleted os/enc_svc.fs; files.txt check names it"
+          + ("" if bad and caught else f"\n{ptext.decode()}"))
+    res.append(bad and caught)
+    res.append(e2("E2: overlay over E (enc_svc -> enc_sw, enc_svc.fs deleted) rebased on base + chain",
+                  ov_e2, {"os/enc_svc.fs"}, expect=ov_e2))
+    res.append(e2("E2: same, but enc_svc.fs not deleted -> dropping the chain's line refused",
+                  ov_e2, set(), refuse=True))
+    res.append(e2("E2: overlay over E adds its own line only",
+                  ov_e2.replace("os/enc_sw.fs", "os/enc_svc.fs") + "os/own.fs\n", set(),
+                  expect=ov_e2.replace("os/enc_sw.fs", "os/enc_svc.fs") + "os/own.fs\n"))
     shutil.rmtree(tmp, ignore_errors=True)
     print(f"{sum(res)}/{len(res)} passed")
     return 0 if all(res) else 1
