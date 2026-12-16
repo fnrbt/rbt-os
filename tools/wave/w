@@ -488,7 +488,31 @@ def stage_overlay(ov, prefix, patches, sid, src_man=None):
                 t.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(ROOT / rel, t)
                 os.chmod(t, os.stat(t).st_mode | 0o200)
-        r = subprocess.run(["patch", "-p1", "-s", "-N", "--no-backup-if-mismatch", "-r", "-",
+        # placement check first (12-16: a fuzzed hunk landed inside the wrong kernel.fs lambda):
+        # OS sources and files.txt take no fuzz; offsets there are reported
+        dr = subprocess.run(["patch", "-p1", "-N", "--dry-run", "-r", "-", "-d", str(st), "-i", str(Path(pf).resolve())],
+                            capture_output=True, text=True)
+        cur_f, fuzzy, offs = None, [], []
+        for ln in dr.stdout.splitlines():
+            m = re.match(r"(?:patching|checking) file '?([^']+?)'?$", ln)
+            if m:
+                cur_f = m.group(1)
+                continue
+            m = re.match(r"Hunk #(\d+) succeeded at (\d+)(?: with fuzz (\d+))?(?: \(offset (-?\d+) lines?\))?", ln)
+            if m and cur_f and placement_strict(cur_f):
+                if m.group(3):
+                    fuzzy.append(f"{cur_f} hunk #{m.group(1)} at line {m.group(2)} (fuzz {m.group(3)})")
+                elif m.group(4):
+                    offs.append(f"{cur_f} hunk #{m.group(1)} at line {m.group(2)} (offset {m.group(4)})")
+        if fuzzy:
+            shutil.rmtree(st, ignore_errors=True)
+            sys.exit(f"submit: REFUSED: {pf}: hunks in OS sources / files.txt only apply with fuzz -- "
+                     f"they may land in the wrong place:\n  " + "\n  ".join(fuzzy)
+                     + "\nRegenerate the patch against the current shared tree (or submit the overlay files).")
+        for o in offs:
+            print(f"NOTE: {pf}: {o}: check the placement", file=sys.stderr)
+        r = subprocess.run(["patch", "-p1", "-s", "-N", "-F", "0" if any(placement_strict(x) for x in patch_paths(pf)) else "2",
+                            "--no-backup-if-mismatch", "-r", "-",
                             "-d", str(st), "-i", str(Path(pf).resolve())],
                            capture_output=True, text=True)
         if r.returncode:
@@ -829,8 +853,18 @@ def merge_adjacent(base, a, b, union_inserts=False):
     return "".join(out).encode()
 
 
+def placement_strict(rel):
+    """Files where a misplaced hunk is silent breakage: OS sources and the OS file list."""
+    return bool(re.fullmatch(r"os/(?:.*/)?[^/]+\.fs|(?:.*/)?files\.txt", rel))
+
+
+MERGE_MODE = threading.local()
+
+
 def merge3(rel, cur, base, new, tmpd):
-    """git merge-file on blobs -> (new_sha|None on conflict, merged bytes)."""
+    """git merge-file on blobs -> (new_sha|None on conflict, merged bytes).
+    MERGE_MODE.last: 'exact' | 'histogram' | 'adjacent' (the fallbacks place hunks heuristically)."""
+    MERGE_MODE.last = "exact"
     tmpd.mkdir(parents=True, exist_ok=True)
     fs = []
     for tag, s in (("cur", cur), ("base", base), ("new", new)):
@@ -844,6 +878,7 @@ def merge3(rel, cur, base, new, tmpd):
                              "-L", "candidate", "-L", "base", "-L", "set", *map(str, fs)], capture_output=True)
         if r2.returncode == 0:
             r = r2
+            MERGE_MODE.last = "histogram"
         else:
             try:
                 txt = [f.read_bytes().decode() for f in (fs[1], fs[0], fs[2])]
@@ -852,6 +887,7 @@ def merge3(rel, cur, base, new, tmpd):
                 m = None
             if m is not None:
                 r = subprocess.CompletedProcess(r.args, 0, m, b"")
+                MERGE_MODE.last = "adjacent"
     for f in fs:
         f.unlink(missing_ok=True)
     if r.returncode != 0:
@@ -1069,6 +1105,12 @@ def apply_set(man, sub, tmpd):
         else:
             out[rel] = [merged, exe or cur[1]]
             put_exe_variant(merged, exe or cur[1])
+            mode = getattr(MERGE_MODE, "last", "exact")
+            if mode != "exact" and placement_strict(rel):
+                note = (f"{sub['track']}/{sub['id']}: {rel} merged by the {mode} fallback "
+                        f"(hunks placed heuristically next to other sets' edits): check the placement")
+                sub.setdefault("_merge_notes", []).append(note)
+                print(f"[w] NOTE: {note}", file=sys.stderr, flush=True)
     return (man if conflicts else out), conflicts
 
 
