@@ -876,6 +876,9 @@ RBT_TRACK_RE = re.compile(os.environ.get("B_RBT_TRACKS") or r"(?:RC|RB\d*|K\d*|K
 _RBT = []
 
 
+SGATE_RE = re.compile(r"(?i)(?:^|[^a-z0-9])s[1-5](?:[-_]?boot\w*)?(?:$|[^a-z0-9])")
+
+
 def rbt_class():
     """This job is rbt priority work: B_PRIORITY=rbt, or its track (B_TRACK, a
     scratchpad trackX dir in the cwd chain, or W_TRACK from w) is an rbt track."""
@@ -1232,6 +1235,9 @@ def vm_acquire(weight, pid, tag, mem=1024):
         prio = 0
     if prio < 1 and rbt_class():
         prio = 0.9                 # rbt (user: before all other OS work): gate 2 > spec 1 > rbt 0.9 > selftests 0.8 > ad-hoc
+    if prio < 2 and (os.environ.get("B_SGATE", "") not in ("", "0")
+                     or SGATE_RE.search(tag) and (rbt_class() or re.search(r"(?i)\brb(?:t|\d)", tag))):
+        prio = 2.0                 # rbt S-gates (S1..S5; coordinator 12-16): landing-gate level
     track = vm_track(pid, tag)
     rec = {"owner": me, "owner_start": proc_start(me), "pid": pid, "weight": weight,
            "tag": tag[:200], "since": time.time(), "prio": prio, "track": track, "mem": mem}
