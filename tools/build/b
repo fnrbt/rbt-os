@@ -778,6 +778,37 @@ def build_prio():
     return bool(pids & set(_ancestors(os.getpid())))
 
 
+# user priority 12-16: the rbt compiler switch (tracks RC, RB*, K*) goes before all other
+# non-gate work -- build slots, OS-compile tokens, VM slots -- behind only landing gates
+RBT_TRACK_RE = re.compile(os.environ.get("B_RBT_TRACKS") or r"(?:RC|RB\d*|K\d*|Kdoc)(?:\.\d+)?")
+_RBT = []
+
+
+def rbt_class():
+    """This job is rbt priority work: B_PRIORITY=rbt, or its track (B_TRACK, a
+    scratchpad trackX dir in the cwd chain, or W_TRACK from w) is an rbt track."""
+    if _RBT:
+        return _RBT[0]
+    v = os.environ.get("B_PRIORITY", "").strip().lower() == "rbt"
+    if not v:
+        t = os.environ.get("W_TRACK") or vm_track(os.getpid(), " ".join(sys.argv)[:400]) or ""
+        v = bool(RBT_TRACK_RE.fullmatch(t))
+    _RBT.append(v)
+    return v
+
+
+def rbt_waiting(d, pat="wait.*"):
+    """A live rbt waiter (other than us) is queued."""
+    for f in d.glob(pat):
+        try:
+            if "[RBT]" in f.read_text() and pid_alive(int(f.name.split(".")[1])) \
+                    and int(f.name.split(".")[1]) != os.getpid():
+                return True
+        except (OSError, ValueError, IndexError):
+            pass
+    return False
+
+
 def prio_waiting(d):
     """A live priority waiter (other than us) is queued."""
     for f in d.glob("wait.*"):
@@ -800,7 +831,7 @@ def acquire_slot(what, escape=None, track=None):
     lane = build_prio()
     wf = d / f"wait.{os.getpid()}.{threading.get_ident()}"
     try:
-        wf.write_text(f"{'[PRIO] ' if lane else ''}{what}{f' track={track}' if track else ''} since {time.time():.0f}\n")
+        wf.write_text(f"{'[PRIO] ' if lane else '[RBT] ' if rbt_class() else ''}{what}{f' track={track}' if track else ''} since {time.time():.0f}\n")
     except OSError:
         pass
     try:
@@ -852,11 +883,14 @@ def _acquire_slot(d, what, prio, said, lane=False, escape=None):
             names.append("slot.prio")      # reserved for the priority lane
         elif prio_waiting(d):
             names, new = [], "prio"        # priority work is queued: let it go first
+        elif not rbt_class() and not LIGHT[0] and rbt_waiting(d):
+            names, new = [], "rbt"         # rbt (user priority) work is queued: it goes next
         elif not prio and mem_available() < BUILD_MEM_FLOOR:
             names, new = [], "lowmem"      # host nearly out of memory: only priority work starts
         if new != state and not (state is None and new == "slots"):
             if True:
                 log(f"{what}: " + {"prio": "priority work is queued: it goes first; waiting",
+                                   "rbt": "rbt (user-priority) work is queued: it goes first; waiting",
                                    "lowmem": f"MemAvailable {mem_available()} MiB < {BUILD_MEM_FLOOR} (MemAvailable, "
                                              f"nothing subtracted): only priority work starts; waiting",
                                    "slots": f"MemAvailable {mem_available()} MiB again / no priority work: "
@@ -1026,7 +1060,7 @@ def gate_active():
     """A wave gate is running: the wave's marker, or any gate (B_VM_PRIO) VM held or queued."""
     if (HERE.parent.parent / ".cache/wave/current-wave").exists():
         return True
-    return any(r.get("prio") for r in vm_records("holders") + vm_records("waiters"))
+    return any((r.get("prio") or 0) >= 1 for r in vm_records("holders") + vm_records("waiters"))
 
 
 def track_cap(gate=None):
@@ -1101,9 +1135,11 @@ def vm_acquire(weight, pid, tag, mem=1024):
     VMDIR.mkdir(parents=True, exist_ok=True)
     me = os.getpid()
     try:
-        prio = int(os.environ.get("B_VM_PRIO") or 0)
+        prio = float(os.environ.get("B_VM_PRIO") or 0)
     except ValueError:
         prio = 0
+    if not prio and rbt_class():
+        prio = 0.5                 # rbt: ahead of all non-gate VMs, behind gates (1)
     track = vm_track(pid, tag)
     rec = {"owner": me, "owner_start": proc_start(me), "pid": pid, "weight": weight,
            "tag": tag[:200], "since": time.time(), "prio": prio, "track": track, "mem": mem}
@@ -1136,9 +1172,9 @@ def vm_acquire(weight, pid, tag, mem=1024):
                     ok = os.getloadavg()[0] < VM_TARGET and time.time() - last >= VM_STEP
                 elif not ok and not auto:
                     ok = used + weight <= cap
-                if ok and not prio and gate_active():
+                if ok and prio < 1 and gate_active():
                     lim = nonprio_limit(cap, auto)
-                    np_used = sum(h.get("weight", 1) for h in hs if not h.get("prio") and h["owner"] != me)
+                    np_used = sum(h.get("weight", 1) for h in hs if (h.get("prio") or 0) < 1 and h["owner"] != me)
                     if np_used + weight > lim:
                         ok = False
                         if said != "gate":
@@ -1606,7 +1642,7 @@ def pe_admit(reserve, what, escape=None, nowait=False):
     wmark = d / f"pe-wait.{os.getpid()}.{threading.get_ident()}"
     if prio:
         pmark.write_text(what[:100] + "\n")     # gates go first: others wait while this exists
-    wmark.write_text(f"{what[:100]}{' [PRIO]' if prio else ''} since {time.time():.0f}\n")   # for b status
+    wmark.write_text(f"{what[:100]}{' [PRIO]' if prio else ' [RBT]' if rbt_class() else ''} since {time.time():.0f}\n")   # for b status
     try:
         return _pe_admit(reserve, what, escape, nowait, prio, said, d)
     finally:
@@ -1619,6 +1655,8 @@ def _pe_admit(reserve, what, escape, nowait, prio, said, d):
         why = f"{PE_PAR} OS compiles (fsc --emit-pe) already running here"
         gate_waiting = not prio and any(pid_alive(int(f.name.split(".")[1])) for f in d.glob("pe-prio.*")
                                         if f.name.split(".")[1].isdigit())
+        if not prio and not gate_waiting and not rbt_class() and rbt_waiting(d, "pe-wait.*"):
+            gate_waiting = True            # rbt OS compiles go before other non-gate ones
         order = range(1) if reserve >= PE_RESERVE_BIG else reversed(range(PE_PAR))  # big: token 0 only
         for i in ([] if gate_waiting else order):
             fd = os.open(d / f"pe-par.{i}", os.O_RDWR | os.O_CREAT, 0o644)
