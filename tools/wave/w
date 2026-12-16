@@ -519,17 +519,12 @@ def dep_chain(track, after):
         return []
     ps = [m for m in pending() if m["track"] != track]
     me = {"track": track, "id": "-", "after": after}
-    missing = [t for t in after if t not in {m["track"] for m in ps}]
-    if missing:
-        landed = {t for _, t, _ in landed_history()}
-        gone = withdrawn_unlanded_tracks()
-        never = [t for t in missing if t not in landed or t in gone]
-        if never:
-            sys.exit(f"submit: REFUSED: --after {','.join(never)}: no pending set and "
-                     f"{'none landed (or the last one was withdrawn)' if len(never) == 1 else 'none of them landed'}"
-                     f" -- submit the dependency first (or drop it from --after if not needed)")
-        print(f"(--after {','.join(missing)}: no pending set; landed before, so met)")
-    return order_by_deps(deps_of(me, ps + [me]))
+    chain = order_by_deps(deps_of(me, ps + [me]))
+    unmet = unmet_dependencies(chain + [me])
+    if unmet:
+        sys.exit(f"submit: REFUSED: --after {','.join(sorted(unmet))}: no pending set and "
+                 "latest revision rejected, withdrawn or never landed -- submit the dependency first")
+    return chain
 
 
 def chain_rebase(changes, S, dep_man, dep_sets, desc):
@@ -2048,34 +2043,34 @@ def defer_unmet(W, rep, sets, gone, why):
     return keep
 
 
-def withdrawn_unlanded_tracks():
-    """Tracks whose latest withdrawal is newer than their latest landing: an
-    --after on them is unmet (not "assumed landed")."""
-    wd, ld = {}, {}
-    for k in withdrawn_ids():
-        t, i = k.split("/", 1)
-        wd[t] = max(wd.get(t, ""), i)
-    for _, t, i in landed_history():
-        ld[t] = max(ld.get(t, ""), i)
-    return {t for t, i in wd.items() if i > ld.get(t, "")}
+def unmet_dependencies(subs):
+    """A queued replacement wins. Otherwise only the last disposition counts:
+    a rejected follow-up must not fall back to an earlier landing of the track."""
+    missing = {t for x in subs for t in x.get("after") or []} - {x["track"] for x in subs}
+    if not missing:
+        return set()
+    latest = {}
+    for report in sorted((STATE / "waves").glob("*/report.txt")):
+        for status, track, sid in re.findall(r"^(LANDED|REJECTED)\s+(\S+?)/(\S+)", report.read_text(errors="replace"), re.M):
+            if track in missing:
+                latest[track] = (sid, status)
+    for key in withdrawn_ids():
+        track, sid = key.split("/", 1)
+        if track in latest and sid >= latest[track][0]:
+            del latest[track]
+    return missing - {t for t, (_, status) in latest.items() if status == "LANDED"}
 
 
-def defer_withdrawn_deps(W, rep, subs):
-    """Defer sets whose --after track is not queued because it was withdrawn
-    (and has not landed since) or never landed at all, and, transitively, sets
-    that depend on them."""
-    queued = {x["track"] for x in subs}
-    landed = {t for _, t, _ in landed_history()}
-    gone_tracks = withdrawn_unlanded_tracks() - queued
-    never = {t for x in subs for t in x.get("after") or [] if t not in queued and t not in landed}
-    gone_tracks |= never                        # never submitted / never landed: unmet, not assumed
+def defer_unavailable_deps(W, rep, subs):
+    """Defer unavailable dependencies and their transitive dependents."""
+    gone_tracks = unmet_dependencies(subs)
     keep, deferred = [], set()
     for x in subs:                              # subs is in dependency order
         bad = [t for t in x.get("after") or [] if t in gone_tracks or t in deferred]
         if bad:
             deferred.add(x["track"])
-            rep["deferred"].append((x, f"--after {', '.join(bad)}, which was withdrawn / never landed / is deferred"))
-            W.note(f"deferred: {x['track']} (--after {', '.join(bad)}, withdrawn or deferred; not assumed landed)")
+            rep["deferred"].append((x, f"--after {', '.join(bad)} unavailable or deferred"))
+            W.note(f"deferred: {x['track']} (--after {', '.join(bad)} unavailable or deferred)")
         else:
             keep.append(x)
     return keep
@@ -2165,7 +2160,7 @@ def run_wave(tier="full", land=True, batch=None, only=None):
         W.note(f"wave {wid}: baseline {S_id}, {len(subs)} set(s): "
                + ", ".join(f"{s['track']}/{s['id']}" for s in subs))
         subs = order_by_deps(subs)
-        subs = defer_withdrawn_deps(W, rep, subs)
+        subs = defer_unavailable_deps(W, rep, subs)
         subs = batch_select(W, subs, batch, only)
         cand, ok, rej = compose(S, subs, tmpd)
         (W.dir / "sets.json").write_text(json.dumps([x["id"] for x in ok]))   # in flight, for `w spec`
@@ -2943,12 +2938,6 @@ def finish(W, rep, S_id, new_id, subs):
             commit_wave(W, rep["landed"])
         except Exception as e:
             W.note(f"wave commit failed: {e}")
-    # dequeue: landed and rejected sets leave the queue unless resubmitted meanwhile
-    done = [s for s in rep["landed"]] + [s for s, _ in rep["rejected"]] + [s for s, *_ in rep["conflicts"]]
-    for s in done:
-        p = STATE / "pending" / s["track"]
-        if p.is_symlink() and Path(os.readlink(p)).name == s["id"]:
-            p.unlink()
     secs = time.time() - W.t0
     L = [f"wave {W.id}   {time.strftime('%F %T')}   {secs / 60:.1f} min   baseline {S_id} -> {new_id or S_id}",
          f"tier {W.tier}; candidate trees and logs: {W.dir}", ""]
@@ -2980,7 +2969,17 @@ def finish(W, rep, S_id, new_id, subs):
     L += ["", "timeline:"] + ["  " + e for e in W.events]
     if new_id:
         L += ["", f"NEW BASELINE {new_id}: every track runs `tools/wave/w rebase <overlay>`"]
-    (W.dir / "report.txt").write_text("\n".join(L) + "\n")
+    # Publish dispositions before dropping pending links: readers must never
+    # resolve a just-rejected track to its previous landing.
+    report = W.dir / "report.txt"
+    tmp_report = report.with_suffix(".tmp")
+    tmp_report.write_text("\n".join(L) + "\n")
+    tmp_report.replace(report)
+    done = rep["landed"] + [s for s, _ in rep["rejected"]] + [s for s, *_ in rep["conflicts"]]
+    for s in done:
+        p = STATE / "pending" / s["track"]
+        if p.is_symlink() and Path(os.readlink(p)).name == s["id"]:
+            p.unlink()
     inbox = STATE / "inbox"
     inbox.mkdir(exist_ok=True)
     for s in subs:
@@ -3370,7 +3369,10 @@ def cmd_selftest(args):
         sys.exit("selftest: the set claims no tests (--test CMD)")
     # dedupe (12-16): an identical selftest (same key: edits, claims, --after chain) already
     # running -> wait for it and reuse its verdict instead of a second set of VM runs
-    key = meta.get("selftest_key") or set_key(meta, dep_chain(meta["track"], meta.get("after")))
+    # The dedupe key, candidate and PASS record must describe the same revisions,
+    # even if a dependency is replaced while waiting for a build or VM.
+    chain = dep_chain(meta["track"], meta.get("after"))
+    key = set_key(meta, chain)
     rd = STATE / "selftest-running"
     rd.mkdir(parents=True, exist_ok=True)
     lk = open(rd / f"{key}.lock", "a+")
@@ -3399,7 +3401,7 @@ def cmd_selftest(args):
     S_id, S = snapshot()
     W = Wave(f"selftest-{meta['track']}-{time.strftime('%m%d-%H%M%S')}", "quick", 3)
     W.base_id = S_id
-    man, ok, rej = compose(S, dep_chain(meta["track"], meta.get("after")) + [meta], W.dir / "tmp")
+    man, ok, rej = compose(S, chain + [meta], W.dir / "tmp")
     if rej:
         sys.exit(f"selftest: does not compose on the current shared tree: "
                  + "; ".join(f"{x['track']}: {' '.join(r for r, _, _ in c)}" for x, c in rej))
@@ -3418,16 +3420,11 @@ def cmd_selftest(args):
     hard_bad = bool(bf.exists()) or any(not ok_ for k, (ok_, _) in res.items() if int(k.split(":")[2]) not in xf)
     if not hard_bad and len(res) == len(meta["tests"]):
         SELFTEST_OK.mkdir(parents=True, exist_ok=True)
-        key = meta.get("selftest_key") or set_key(meta, dep_chain(meta["track"], meta.get("after")))
-        try:
-            _st_chain = dep_chain(meta["track"], meta.get("after"))
-        except SystemExit:
-            _st_chain = []
         (SELFTEST_OK / f"{key}.json").write_text(json.dumps(dict(
             t=time.time(), when=time.strftime("%F %T"), track=meta["track"], wave=W.id, base=S_id,
             tests=meta["tests"], files=[c[0] for c in meta["changes"]],
-            own=set_key(meta, []), chain=[f"{c['track']}/{c['id']}" for c in _st_chain],
-            chain_keys={f"{c['track']}/{c['id']}": edit_key(c["changes"]) for c in _st_chain},
+            own=set_key(meta, []), chain=[f"{c['track']}/{c['id']}" for c in chain],
+            chain_keys={f"{c['track']}/{c['id']}": edit_key(c["changes"]) for c in chain},
             logs={k: str(lg) for k, (_, lg) in res.items()})))
         print(f"selftest PASS recorded ({key}): `w submit` with the same edits, claims and --after chain "
               f"is accepted for {SELFTEST_TTL / 3600:.0f} h")
@@ -3457,15 +3454,18 @@ def cmd_reland(args):
     rpt = (STATE / "waves" / wid / "report.txt").read_text()
     S_id = re.search(r"baseline (\S+) ->", rpt).group(1)
     ids = re.findall(r"^REQUEUED\s+(\S+)/(\S+)", rpt, re.M)
-    pend = {(m["track"], m["id"]): m for m in pending()}
-    sets = [pend[k] for k in ids if k in pend]
-    gone = [f"{t}/{i}" for t, i in ids if (t, i) not in pend]
-    if gone:
-        print(f"not pending any more (resubmitted or withdrawn), skipped: {' '.join(gone)}")
-    if not sets:
-        sys.exit("nothing to reland")
     lf = open(STATE / "wave.lock", "a+")
     fcntl.flock(lf, fcntl.LOCK_EX)
+    pend = {(m["track"], m["id"]): m for m in pending()}
+    gone = [f"{t}/{i}" for t, i in ids if (t, i) not in pend]
+    if gone:
+        sys.exit(f"reland: tested sets no longer pending: {' '.join(gone)}; run a fresh wave")
+    sets = [pend[k] for k in ids]
+    if not sets:
+        sys.exit("nothing to reland")
+    unmet = unmet_dependencies(sets)
+    if unmet:
+        sys.exit(f"reland: unavailable dependencies: {', '.join(sorted(unmet))}; run a fresh wave")
     global _edit_lock
     _edit_lock = take_edit_lock()
     W = Wave(f"{wid}-reland", "reland", 1)
@@ -3570,9 +3570,45 @@ def cmd_unittest(args):
     res.append(e2("E2: overlay over E adds its own line only",
                   ov_e2.replace("os/enc_sw.fs", "os/enc_svc.fs") + "os/own.fs\n", set(),
                   expect=ov_e2.replace("os/enc_sw.fs", "os/enc_svc.fs") + "os/own.fs\n"))
+    res.append(test_dependency_revisions(tmp / "queue"))
     shutil.rmtree(tmp, ignore_errors=True)
     print(f"{sum(res)}/{len(res)} passed")
     return 0 if all(res) else 1
+
+
+def test_dependency_revisions(root):
+    """An old landing cannot satisfy a dependency on a rejected follow-up."""
+    global STATE
+    original, STATE = STATE, root
+    try:
+        class Quiet:
+            def note(self, message):
+                pass
+
+        def report(wave, text):
+            d = root / "waves" / wave
+            d.mkdir(parents=True)
+            (d / "report.txt").write_text(text)
+
+        a = dict(track="A", id="03")
+        b = dict(track="B", id="04", after=["A"])
+        c = dict(track="C", id="05", after=["B"])
+        d = dict(track="D", id="06")
+        report("01", "LANDED    A/01\n")
+        report("02", "REJECTED  A/02  conflict\n")
+        selected = defer_unavailable_deps(Quiet(), {"deferred": []}, [b, c, d])
+        assert selected == [d]
+        assert not batch_select(Quiet(), selected, only=["C"])
+        assert not unmet_dependencies([a, b, c])
+        assert order_by_deps([c, b, a]) == [a, b, c]
+        report("03", "LANDED    A/03\n")
+        assert not unmet_dependencies([b, c])
+        (root / "withdrawn.txt").write_text("A/04\twithdrawn\n")
+        assert unmet_dependencies([b, c]) == {"A"}
+        print("ok   rejected follow-up blocks dependents until replacement or landing")
+        return True
+    finally:
+        STATE = original
 
 
 def cmd_hold(args):
@@ -3669,13 +3705,13 @@ def cmd_spec(args):
                 inflight = set(json.loads(sf.read_text()))
                 ps = pending()
                 inf = [m for m in ps if m["id"] in inflight]
-                rest = [m for m in ps if m["id"] not in inflight]
                 W = Wave("spec-" + time.strftime("%m%d-%H%M%S"), "quick", max(2, NPROC // 4))
                 rep = {"deferred": []}
                 tmpd = W.dir / "tmp"
                 S_id, S = snapshot()
                 W.base_id = S_id
-                nxt = batch_select(W, defer_withdrawn_deps(W, rep, order_by_deps(rest)), batch, only)
+                eligible = defer_unavailable_deps(W, rep, order_by_deps(ps))
+                nxt = batch_select(W, [m for m in eligible if m["id"] not in inflight], batch, only)
                 cand, ok, rej = compose(S, order_by_deps(inf + nxt), tmpd) if nxt else (None, [], [])
                 if rej:
                     ok = [x for x in ok if x["id"] in {m["id"] for m in inf} or not any(
