@@ -1453,13 +1453,18 @@ def vm_acquire(weight, pid, tag, mem=1024):
                     qmark.unlink(missing_ok=True)
                 wf.unlink(missing_ok=True)
                 sys.exit(0)
-            if rec.get("st"):
-                n_st = sum(h.get("weight", 1) for h in vm_records("holders") if h.get("st") == rec["st"])
-                capped = n_st + weight > VM_ST_CAP
+            big = (rec.get("prio0", prio) or 0) < 1 and weight > nonprio_limit(cap, auto) and gate_active()
+            if rec.get("st") or big or rec.get("capped"):
+                # 12-16 09:4x: a weight-4 non-gate waiter at the head while a gate ran could never
+                # pass the non-gate limit (3) and blocked every waiter behind it: step aside (capped)
+                n_st = sum(h.get("weight", 1) for h in vm_records("holders") if h.get("st") == rec["st"]) if rec.get("st") else 0
+                capped = big or (bool(rec.get("st")) and n_st + weight > VM_ST_CAP)
+                if big and capped != bool(rec.get("capped")):
+                    log(f"vm slot: HELD BACK: {weight} slots exceed the non-gate limit while a wave gate runs; others go first")
                 if capped != bool(rec.get("capped")):
                     rec["capped"] = capped
                     vm_record("waiters", rec)
-                    if capped and said != "st":
+                    if capped and not big and said != "st":
                         log(f"vm slot: HELD BACK: track {rec['st']} has {n_st} selftest VM(s) running "
                             f"(cap {VM_ST_CAP}); others go first")
                         said = "st"
