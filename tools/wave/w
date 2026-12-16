@@ -934,7 +934,7 @@ def cmd_prio(args):
     return 0
 
 
-RBT_TRACK_RE = re.compile(os.environ.get("B_RBT_TRACKS") or r"(?:RC|RB\d*|K\d*|Kdoc)(?:\.\d+)?")
+RBT_TRACK_RE = re.compile(os.environ.get("B_RBT_TRACKS") or r"(?:RC|RB\d*|K[A-Z]?\d*|Kdoc)(?:\.\w+)?")
 
 
 def cmd_withdraw(args):
@@ -3506,8 +3506,8 @@ SELFTEST_MAX = int(os.environ.get("W_SELFTEST_MAX") or 12)     # general selftes
 SELFTEST_RBT = int(os.environ.get("W_SELFTEST_RBT") or 4)      # extra slots only rbt (user priority) may use
 _ST_GATE = r"""
 d=$1; n=$2; r=$3; shift 3
-names=""; i=0; while [ $i -lt $n ]; do names="$names slot.$i"; i=$((i+1)); done
-i=0; while [ $i -lt $r ]; do names="$names rbt.$i"; i=$((i+1)); done
+names=""; i=0; while [ $i -lt $r ]; do names="$names rbt.$i"; i=$((i+1)); done
+i=0; while [ $i -lt $n ]; do names="$names slot.$i"; i=$((i+1)); done
 said=""
 pf=${B_BUILD_SLOT_DIR:-$HOME/.cache/fsc-b/buildslots}/prio
 prio_lane() {   # this queue shell (or an ancestor) is in `b prio`: the coordinator's lane skips the cap
@@ -3526,7 +3526,9 @@ while :; do
   fi
   live=$(pgrep -fc '^[^ ]*python3 .*wave/w selftest ' 2>/dev/null || echo 0)
   for s in $names; do
-    [ "$live" -ge $((n + r)) ] && break      # selftests started before the cap count too
+    # general slots: selftests started before the cap count too; the rbt slots (user
+    # priority, coordinator 12-16 10:1x) are counted only by their own locks
+    case $s in slot.*) [ "$live" -ge "$n" ] && continue;; esac
     exec 9>>"$d/$s"
     if flock -n 9; then
       echo "$$ $(date +%T) $*" > "$d/$s.who"
