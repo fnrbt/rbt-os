@@ -966,11 +966,27 @@ BUILD_MEM_FLOOR = int(os.environ.get("B_BUILD_MEM_FLOOR") or 3072)   # MiB MemAv
                                                                          # non-priority builds wait (OOM guard)
 
 
+BUILD_LOAD_FLOOR = int(os.environ.get("B_BUILD_LOAD_FLOOR") or 4)       # build slots always usable
+BUILD_LOAD_MAX = float(os.environ.get("B_BUILD_LOAD_MAX") or NPROC * 1.25)   # above it: only the floor
+
+
+def time_scale():
+    """B_TIME_SCALE for harness timeouts: 1-min load over the CPU count, 1.0..4.0 (12-16:
+    accept_modeset's 60 s ran out under load 40 with the OS half booted)."""
+    try:
+        return f"{min(4.0, max(1.0, round(os.getloadavg()[0] / NPROC, 1))):.1f}"
+    except OSError:
+        return "1.0"
+
+
 def _acquire_slot(d, what, prio, said, lane=False, escape=None):
     state = None        # why we wait; every change is logged (a stale "low memory" line misled callers)
     wf = d / f"wait.{os.getpid()}.{threading.get_ident()}"
     while True:
-        names = [f"slot.{i}" for i in range(build_slots())]
+        nb = build_slots()
+        if not prio and nb > BUILD_LOAD_FLOOR and os.getloadavg()[0] > BUILD_LOAD_MAX:
+            nb = BUILD_LOAD_FLOOR          # host overloaded: the slots above the floor wait (gates exempt)
+        names = [f"slot.{i}" for i in range(nb)]
         new = "slots"
         if LIGHT[0]:
             names = [f"light.{i}" for i in range(light_slots())]
@@ -1026,7 +1042,7 @@ VMDIR = Path(os.environ.get("B_VM_DIR") or os.path.expanduser("~/.cache/fsc-b/vm
 VM_DEFAULT = 8
 
 
-VM_MIN = int(os.environ.get("B_VM_MIN") or 8)
+VM_MIN = int(os.environ.get("B_VM_MIN") or 6)    # 12-16: 8 VMs + 8 builds put load at 40 on 18 CPUs (timeouts measured contention)
 VM_MAX = int(os.environ.get("B_VM_MAX") or 16)
 VM_TARGET = float(os.environ.get("B_VM_TARGET_LOAD") or NPROC)   # 1-min load the admission aims at
 VM_STEP = 15                    # s between admissions above VM_MIN (load average lags)
@@ -2870,6 +2886,9 @@ def cmd_run(argv):
         with open(env["B_PROVENANCE"], "a") as f:
             f.write(f"host       {os.uname().nodename} (local)\n")
     start_load_watch(P, pins, rid, env)
+    env.setdefault("B_TIME_SCALE", time_scale())      # harness timeouts multiply by it (load factor)
+    with open(P / "pins.txt", "a") as f:
+        f.write(f"# B_TIME_SCALE {env['B_TIME_SCALE']} (1-min load / {NPROC} CPUs at start)\n")
     cmd = mem_scope(cmd, SCOPE_RUN_MB, f"run {rid}")
     if run_timeout:
         sys.exit(run_with_timeout(cmd, env, P, run_timeout))
