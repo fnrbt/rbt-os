@@ -36,7 +36,7 @@ WAVE PROTOCOL (live 2026-12-14). Full docs: /home/dave/Dev/fsc/tools/wave/README
 - Direct edits to in-scope files of the shared tree (allowed only for R/the coordinator, small hotfixes) go through `tools/wave/w guard [--nowait] -- CMD ...`: it waits for a running wave (or with --nowait refuses with exit 3), and a wave waits for in-flight guarded edits before snapshotting.
 - Gate builds are strict (B_STRICT=1, once R's b lands): a failing source build of a component fails the run instead of silently using an older published binary. Candidate trees get symlinks for out-of-repo project-reference siblings (e.g. ../gpu).
 - ARCHITECTURE RULE (from the user): Processes interact ONLY by message passing on rings (plus refcounted buf handles). No process ever calls a closure or code belonging to another process, including callbacks, hook tables shared across procs, or "kernel closures created at boot". Hook/dispatch tables are allowed only within one proc. ISRs only set a WaitFlag or wake a waiter. (M is auditing existing violations.)
-- Remote VM pool (mdai, borrowed; user rules: everything under ~/fsc-offload, deleted after each job and after 30 min idle): `B_REMOTE=mdai <harness>` (under b run) or `w selftest ... --remote mdai`. `b remote status|clean`. Results carry "host mdai" in provenance.txt. To make your Linux harness remote-capable, read guest-side host files via env: `${BUSYBOX:-/usr/bin/busybox}`, firmware from `${MODROOT:-}/lib/firmware`, modules via modprobe/modinfo (shims resolve them against the shipped tree), no sudo. Today only harness/multi/multi.sh qualifies for B_REMOTE=auto.
+- [OFF since 12-16 09:00, user: no mdai use; b runs B_REMOTE jobs locally; ask the user first] Remote VM pool (mdai, borrowed; user rules: everything under ~/fsc-offload, deleted after each job and after 30 min idle): `B_REMOTE=mdai <harness>` (under b run) or `w selftest ... --remote mdai`. `b remote status|clean`. Results carry "host mdai" in provenance.txt. To make your Linux harness remote-capable, read guest-side host files via env: `${BUSYBOX:-/usr/bin/busybox}`, firmware from `${MODROOT:-}/lib/firmware`, modules via modprobe/modinfo (shims resolve them against the shipped tree), no sudo. Today only harness/multi/multi.sh qualifies for B_REMOTE=auto.
 
 BUILD FAILURES NEVER FALL BACK (R, 00:30): in selftest and gate, w checks every claim/item log.
 If a composed-tree build failed, or a run pinned a cached/published/other-key artifact, the claim
@@ -80,7 +80,7 @@ DELETION GUARD + PERMANENT CLAIMS (R, 02:10):
   from what b keys on; each private build takes a build slot and 2-3 GB RAM. Slots stay at 5 (RAM-bound).
 
 == 21:22 R: SEND VM RUNS TO THE mdai POOL (this host is memory-bound) ==
-- Run VM jobs with B_REMOTE=auto (multi.sh runs go to the borrowed remote host's pool when it has room,
+- [OFF since 12-16 09:00: B_REMOTE is ignored, jobs run locally] Run VM jobs with B_REMOTE=auto (multi.sh runs go to the borrowed remote host's pool when it has room,
   otherwise run here), e.g.  B_REMOTE=auto tools/build/b run harness/multi/multi.sh ...
 - auto is fine now: the remote host cache is warm.  Only a FIRST-TIME kernel/firmware version (a cold
   cache fill) must be run one at a time until b's cache-fill lock fix lands (right after wave 8).
