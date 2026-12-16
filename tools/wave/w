@@ -5,7 +5,8 @@ culprits, and lands the passing sets atomically.  See tools/wave/README.md.
 
     w checkout <overlay> [PATH...]          start an overlay at the current baseline
 -> [--prefix REL] [--patch F] [--desc D] [--test CMD]...|-> [--prefix REL] [--patch F] [--desc D] [--test CMD]...
-             [--after TRACK[,TRACK]] [--urgent] [--force]           (re)submit the track's set
+             [--after TRACK[,TRACK]] [--urgent] [--force] [--next]  (re)submit the track's set;
+                                             --next: a follow-up set queued as TRACK.N --after the previous
     w withdraw <track>                       drop the track's pending set
     w run [--tier quick|full] [--no-land] [--batch N | --sets T,T..]   run a wave now (one at a time);
                                              --batch: only the first N sets (dependency order), --sets: these + deps
@@ -505,7 +506,7 @@ def cmd_submit(args, enqueue=True):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", track):
         sys.exit("track: letters, digits, _ . - only")
     desc, tests, patches, prefix, force, urgent, after, it = "", [], [], "", False, False, [], iter(args[2:])
-    xfail, xreason = [], ""
+    xfail, xreason, nxt = [], "", False
     for a in it:
         if a == "--desc":
             desc = next(it)
@@ -526,14 +527,31 @@ def cmd_submit(args, enqueue=True):
             urgent = True
         elif a == "--after":
             after += [t for t in re.split(r"[ ,]+", next(it)) if t]
+        elif a == "--next":
+            nxt = True
         else:
             sys.exit(f"submit: unknown arg {a}")
+    if nxt:     # a follow-up set while the track's set is still queued: pseudo-track TRACK.N, --after the last one
+        if re.search(r"\.\d+$", track):
+            sys.exit("submit --next: give the base track name (e.g. X2, not X2.2)")
+        chain = [t for t in [track] + [f"{track}.{n}" for n in range(2, 100)]
+                 if (STATE / "pending" / t).is_symlink()]
+        if not chain:
+            sys.exit(f"submit --next: {track} has no pending set; submit normally")
+        n = 2
+        while (STATE / "pending" / f"{track}.{n}").is_symlink():
+            n += 1
+        prev = chain[-1]
+        track = f"{track}.{n}"
+        if prev not in after:
+            after.append(prev)
+        print(f"(--next: queued as {track}, --after {prev}; it lands on its own, after {prev})")
     if ov is not None and not ov.is_dir():
         sys.exit(f"submit: {ov} is not a directory")
     if xfail:
         if not re.match(r"^\S+:\s*\S", xreason):
             sys.exit('submit: --xfail-test needs --xfail-reason "OWNER: why" (e.g. "K: nondeterministic EFI")')
-        if not xfail_approved(track, xreason):
+        if not xfail_approved(re.sub(r"\.\d+$", "", track), xreason):
             sys.exit(f"submit: expected-fail claims need the coordinator's approval: ask for an entry "
                      f"'{track}<TAB>{xreason}' in {STATE / 'xfail-approvals.txt'}")
     if not after:   # a resubmit keeps the pending set's --after unless given again
@@ -2129,7 +2147,7 @@ def finish(W, rep, S_id, new_id, subs):
         st = ("landed" if s in rep["landed"] else "rejected" if s in [x for x, _ in rep["rejected"]]
               or s in [x for x, *_ in rep["conflicts"]] else "requeued" if s in rep["requeued"]
               else "deferred" if s in [x for x, _ in rep.get("deferred", [])] else "queued")
-        with open(inbox / f"{s['track']}.log", "a") as f:
+        with open(inbox / f"{re.sub(r'[.]\d+$', '', s['track'])}.log", "a") as f:
             f.write(f"{time.strftime('%F %T')} wave {W.id}: {s['id']} {st}; baseline {new_id or S_id}; "
                     f"report {W.dir}/report.txt\n")
     (STATE / "last-wave").write_text(W.id + "\n")
