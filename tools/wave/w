@@ -2321,7 +2321,7 @@ def preflight(quiet=False):
     if not subs:
         return []
     S_id, S = snapshot()
-    tmpd = STATE / "tmp-preflight"
+    tmpd = STATE / f"tmp-preflight-{os.getpid()}"     # per run: concurrent preflights deleted each other's
     try:
         cand, ok, rej = compose(S, subs, tmpd)
         L = [f"preflight {time.strftime('%F %T')} on shared tree {S_id}: {len(ok)} of {len(subs)} set(s) compose cleanly"]
