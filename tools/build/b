@@ -2898,6 +2898,34 @@ def run_with_timeout(cmd, env, P, limit):
     return pr.returncode if pr.returncode >= 0 else 128 - pr.returncode
 
 
+def sock_dir(rid):
+    """12-16 (A): claims in wave/selftest trees put UNIX sockets under 130+ byte paths (limit 108)
+    and QEMU refused to start.  Every pinned run gets a short private dir for sockets,
+    B_SOCK_DIR=$XDG_RUNTIME_DIR/b/<run id> (~36 bytes), removed when the run's b exits;
+    dirs of dead runs are swept by the next run."""
+    base = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    if not base.is_dir():
+        base = Path.home() / ".cache/fsc-b"
+    base = base / "b"
+    try:
+        base.mkdir(mode=0o700, exist_ok=True)
+        for o in base.glob("*/owner"):
+            try:
+                pid_, st_ = o.read_text().split()
+                if proc_start(int(pid_)) != st_:
+                    shutil.rmtree(o.parent, ignore_errors=True)
+            except (OSError, ValueError):
+                pass
+        d = base / rid
+        d.mkdir(mode=0o700, exist_ok=True)
+        (d / "owner").write_text(f"{os.getpid()} {proc_start(os.getpid())}\n")
+    except OSError:
+        return None
+    import atexit
+    atexit.register(shutil.rmtree, d, True)
+    return str(d)
+
+
 def cmd_run(argv):
     run_timeout = None
     if argv[:1] == ["--timeout"] and len(argv) > 1:
@@ -2974,6 +3002,9 @@ def cmd_run(argv):
         env = dict(os.environ)
         env.update(B_PINNED="1", B_PIN_DIR=str(P), B_PIN_ID=rid,
                    B_PIN_DIRS=":".join([d for d in (os.environ.get("B_PIN_DIRS") or os.environ.get("B_PIN_DIR") or "").split(":") if d] + [str(P)]))
+        sd = sock_dir(rid)
+        if sd:
+            env["B_SOCK_DIR"] = sd
         try:
             hk, hd = host_env(env)
             pin_host_line = f"host       {hk:20} pinned    {hd}"
