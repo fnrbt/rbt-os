@@ -1064,6 +1064,53 @@ def scrubbed_env(vd):
     return env
 
 
+STORE_PINS = ROOT / ".cache" / "b" / "pins"
+KEEP_FAILED_H = 24        # failed variants keep their tree's .cache (run work dirs, serial logs) this long
+
+
+def drop_tree(t):
+    """Remove a candidate tree.  If its variant failed anything (failed.txt),
+    keep tree/.cache -- pinned runs write their work dirs there (serial logs of
+    failed claims; paths in the claim logs resolve through it) -- minus bulk
+    images, for KEEP_FAILED_H hours (purged by purge_kept_trees)."""
+    t = Path(t)
+    if not (t.parent / "failed.txt").exists():
+        shutil.rmtree(t, ignore_errors=True)
+        return
+    for c in list(t.iterdir()) if t.is_dir() else []:
+        if c.name == ".cache" and c.is_dir() and not c.is_symlink():
+            for dp, dns, fns in os.walk(c):
+                for f in fns:
+                    p_ = os.path.join(dp, f)
+                    try:
+                        if f.lower().endswith((".img", ".qcow2", ".raw", ".efi", ".so", ".cpio", ".gz", ".zst")) \
+                                and os.lstat(p_).st_size >= 1 << 20:
+                            os.unlink(p_)
+                    except OSError:
+                        pass
+            continue
+        if c.is_dir() and not c.is_symlink():
+            shutil.rmtree(c, ignore_errors=True)
+        else:
+            try:
+                c.unlink()
+            except OSError:
+                pass
+    (t.parent / "failed.txt").write_text((t.parent / "failed.txt").read_text() +
+                                         f"kept {t}/.cache until {time.strftime('%F %T', time.localtime(time.time() + KEEP_FAILED_H * 3600))}\n")
+
+
+def purge_kept_trees():
+    now = time.time()
+    for f in (STATE / "waves").glob("*/*/failed.txt"):
+        t = f.parent / "tree"
+        try:
+            if t.exists() and now - f.stat().st_mtime > KEEP_FAILED_H * 3600:
+                shutil.rmtree(t, ignore_errors=True)
+        except OSError:
+            pass
+
+
 class Wave:
     def __init__(self, wid, tier, jobs):
         self.id, self.tier, self.jobs = wid, tier, jobs
@@ -1243,11 +1290,18 @@ class Wave:
                 self.xfails[name] = (st, xfails[name], str(lf))
                 rc = 0
             results[name] = (rc == 0, str(lf))
+            if rc != 0:
+                with open(lf, "a") as f:
+                    f.write(f"\n[wave] FAILED rc={rc}: this log {lf}; the run's work dirs (serial logs) are kept "
+                            f"{KEEP_FAILED_H} h under {tree}/.cache and {STORE_PINS}/<run id>/root\n")
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1 + max(1, min(12, len(claim_items)))) as ex:
             futs = [ex.submit(run_check)] + [ex.submit(run_claim, c) for c in claim_items if c in claims]
             for f in futs:
                 f.result()
+        bad = sorted(k for k, (ok_, _) in results.items() if not ok_)
+        if bad:
+            (vd / "failed.txt").write_text("failed: " + " ".join(bad) + "\n")
         return results
 
 
@@ -1551,8 +1605,8 @@ def run_wave(tier="full", land=True, batch=None, only=None):
     finally:
         (STATE / "current-wave").unlink(missing_ok=True)
         shutil.rmtree(tmpd, ignore_errors=True)
-        for t in W.dir.glob("*/tree"):    # links only; logs stay in the variant dirs and fake*/runs
-            shutil.rmtree(t, ignore_errors=True)
+        for t in W.dir.glob("*/tree"):    # failed variants keep tree/.cache (run work dirs) 24 h
+            drop_tree(t)
 
 
 KNOWN_FAIL = STATE / "known-fail.json"     # {baseline id: {item: failure signature}}
@@ -2458,7 +2512,7 @@ def cmd_selftest(args):
     try:
         res = W.variant("selftest", man, [meta], [f"claim:{meta['track']}:{n}" for n in range(len(meta["tests"]))])
     finally:
-        shutil.rmtree(W.dir / "selftest" / "tree", ignore_errors=True)
+        drop_tree(W.dir / "selftest" / "tree")
         shutil.rmtree(W.dir / "tmp", ignore_errors=True)
     bad = 0
     bf = W.dir / "selftest" / "build-failed.txt"
@@ -2467,7 +2521,8 @@ def cmd_selftest(args):
         print(f"{bar}\n!! {bf.read_text().splitlines()[0]}\n{bar}")
         bad += 1
     for k, (ok_, lg) in sorted(res.items()):
-        print(f"{'PASS' if ok_ else 'FAIL'}  {k}  {meta['tests'][int(k.split(':')[2])][:100]}  log {lg}")
+        print(f"{'PASS' if ok_ else 'FAIL'}  {k}  {meta['tests'][int(k.split(':')[2])][:100]}  log {lg}"
+              + ("" if ok_ else f"  (work dirs kept {KEEP_FAILED_H} h: {W.dir / 'selftest' / 'tree' / '.cache'})"))
         bad += not ok_
     return 1 if bad else 0
 
@@ -2666,7 +2721,7 @@ def cmd_spec(args):
                     res = W.variant("all", cand, ok)
                     fails = sorted(k for k, (p, _) in res.items() if not p and not k.startswith("report-"))
                     W.note(f"spec: {len(res) - len(fails)}/{len(res)} pass" + (f"; failing: {' '.join(fails)}" if fails else ""))
-                    shutil.rmtree(W.dir / "all" / "tree", ignore_errors=True)
+                    drop_tree(W.dir / "all" / "tree")
                     shutil.rmtree(tmpd, ignore_errors=True)
                 else:
                     shutil.rmtree(W.dir, ignore_errors=True)
@@ -2704,6 +2759,9 @@ def cmd_daemon(args):
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                   stderr=open(STATE / "preflight.err", "a"))
         now = time.time()
+        if now - globals().get("_last_purge", 0) > 3600:
+            globals()["_last_purge"] = now
+            purge_kept_trees()
         due = p and now >= t_start and (now - last >= gap or any(m.get("urgent") for m in p)
                                         or (batch0 and (last_landed or q != last_q)))
         if (STATE / "hold").exists():      # `w hold [REASON]` / `w resume`: no new wave starts
