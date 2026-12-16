@@ -390,7 +390,14 @@ def dep_chain(track, after):
     me = {"track": track, "id": "-", "after": after}
     missing = [t for t in after if t not in {m["track"] for m in ps}]
     if missing:
-        print(f"(--after {','.join(missing)}: no pending set; assumed landed)")
+        landed = {t for _, t, _ in landed_history()}
+        gone = withdrawn_unlanded_tracks()
+        never = [t for t in missing if t not in landed or t in gone]
+        if never:
+            sys.exit(f"submit: REFUSED: --after {','.join(never)}: no pending set and "
+                     f"{'none landed (or the last one was withdrawn)' if len(never) == 1 else 'none of them landed'}"
+                     f" -- submit the dependency first (or drop it from --after if not needed)")
+        print(f"(--after {','.join(missing)}: no pending set; landed before, so met)")
     return order_by_deps(deps_of(me, ps + [me]))
 
 
@@ -1307,14 +1314,19 @@ def withdrawn_unlanded_tracks():
 
 def defer_withdrawn_deps(W, rep, subs):
     """Defer sets whose --after track is not queued because it was withdrawn
-    (and has not landed since), and, transitively, sets that depend on them."""
-    gone_tracks = withdrawn_unlanded_tracks() - {x["track"] for x in subs}
+    (and has not landed since) or never landed at all, and, transitively, sets
+    that depend on them."""
+    queued = {x["track"] for x in subs}
+    landed = {t for _, t, _ in landed_history()}
+    gone_tracks = withdrawn_unlanded_tracks() - queued
+    never = {t for x in subs for t in x.get("after") or [] if t not in queued and t not in landed}
+    gone_tracks |= never                        # never submitted / never landed: unmet, not assumed
     keep, deferred = [], set()
     for x in subs:                              # subs is in dependency order
         bad = [t for t in x.get("after") or [] if t in gone_tracks or t in deferred]
         if bad:
             deferred.add(x["track"])
-            rep["deferred"].append((x, f"--after {', '.join(bad)}, which was withdrawn / is deferred"))
+            rep["deferred"].append((x, f"--after {', '.join(bad)}, which was withdrawn / never landed / is deferred"))
             W.note(f"deferred: {x['track']} (--after {', '.join(bad)}, withdrawn or deferred; not assumed landed)")
         else:
             keep.append(x)
