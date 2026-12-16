@@ -1203,7 +1203,7 @@ class Wave:
                    B_ROOT=str(tree), B_SO="source", B_NATIVE="source", B_QEMU=qemu, USE_BUILD_SERVICE="1",
                    JOBS=str(jobs or self.jobs),
                    B_BUILD_PRIO="0" if self.id.startswith(("selftest-", "master-", "spec-")) else "1")
-        if self.id.startswith("spec-"):
+        if self.id.startswith(("spec-", "selftest-")):     # not the landing gate: builds may use the pool
             env["B_REMOTE_STRICT_OK"] = "1"      # spec builds may go to the pool (byte-identical outputs)   # waves: priority build lane
         for k in ("FSC", "MODEL_SO", "QEMU_BIN", "BUILD_FSC", "ONLY", "B_PINS", "B_SALT"):
             env.pop(k, None)
