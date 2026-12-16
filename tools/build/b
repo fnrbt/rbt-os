@@ -5262,6 +5262,66 @@ def cmd_build(args):
 JOBS_DIR = STORE / "jobs"
 
 
+# 12-16 (coordinator): every b command left two waiting Python interpreters (~30 MB each:
+# the attached caller and _jobwrap); with ~100 queued claims that was 6 GB.  Both are now
+# small shell scripts (B_JOB_SHELL=0: the Python versions).
+_JOBWRAP_SH = r"""
+jd=$1; caller=$2; anc=$3; shift 4
+trap ':' TERM                      # outlive the group's SIGTERM to write rc (children get default TERM)
+"$@" &
+child=$!
+cancelled=""
+while kill -0 "$child" 2>/dev/null; do
+  sleep 2
+  if [ -z "$cancelled" ] && ! kill -0 "$caller" 2>/dev/null; then
+    sleep 2
+    for a in ${anc//,/ }; do
+      if [ "$a" -gt 1 ] 2>/dev/null && kill -0 "$a" 2>/dev/null && kill -0 "$child" 2>/dev/null; then
+        cancelled=1
+        echo "[b $(date +%T)] job ${jd##*/}: its caller $caller was killed (its parent/grandparent lives): cancelling" >&2
+        kill -TERM -- -$$ 2>/dev/null
+        break
+      fi
+    done
+  fi
+done
+wait "$child"; rc=$?
+echo "$rc" > "$jd/rc.tmp" && mv -f "$jd/rc.tmp" "$jd/rc"
+exit "$rc"
+"""
+_ATTACH_SH = r"""
+jd=$1; ppid0=$2; store=$3
+wp=$(cat "$jd/pid" 2>/dev/null)
+on_sig() {
+  sleep 1
+  pp=$(ps -o ppid= -p $$ 2>/dev/null | tr -d ' ')
+  if [ "$pp" = "$ppid0" ] && kill -0 "$ppid0" 2>/dev/null; then
+    rid=$(grep -o 'pinned run [^ ]*' "$jd/err.log" 2>/dev/null | tail -1 | cut -d' ' -f3)
+    pd="$store/pins/$rid"
+    if [ -n "$rid" ] && ls "$pd"/vm-waiting.* >/dev/null 2>&1 && [ ! -e "$pd/vm-started" ]; then
+      w=$(( ( $(date +%s) - $(stat -c %Y "$jd/cmd.json") ) / 60 ))
+      echo "[b] ==== KILLED WHILE QUEUED for a VM slot (waited $w min): NOT RUN -- no test result. Use \`b run --timeout N\` (counts from slot acquisition) instead of an outer timeout ====" >&2
+    fi
+    kill -TERM -- -"$wp" 2>/dev/null; sleep 3; kill -KILL -- -"$wp" 2>/dev/null
+  fi
+  kill $t1 $t2 2>/dev/null
+  exit $((128 + $1))
+}
+trap 'on_sig 15' TERM; trap 'on_sig 2' INT; trap 'on_sig 1' HUP
+tail -c +1 -F --pid="$wp" "$jd/out.log" 2>/dev/null &
+t1=$!
+tail -c +1 -F --pid="$wp" "$jd/err.log" >&2 2>/dev/null &
+t2=$!
+while kill -0 "$wp" 2>/dev/null; do sleep 1 & wait $!; done
+wait $t1 $t2 2>/dev/null
+[ -e "$jd/rc" ] || sleep 0.5
+rc=$(cat "$jd/rc" 2>/dev/null)
+case "$rc" in -*) rc=$((128 - rc));; "") rc=1;; esac
+exit "$rc"
+"""
+JOB_SHELL = os.environ.get("B_JOB_SHELL", "1") not in ("", "0")
+
+
 def job_detach(argv):
     jid = time.strftime("%m%d-%H%M%S") + f"-{os.getpid()}"
     jd = JOBS_DIR / jid
@@ -5272,7 +5332,8 @@ def job_detach(argv):
     out, err = open(jd / "out.log", "wb"), open(jd / "err.log", "wb")
     me = os.path.realpath(__file__)
     anc = [x for x in _ancestors(os.getppid())[:2] if x > 1]     # caller's parent + grandparent
-    p = subprocess.Popen([sys.executable, "-I", me, "_jobwrap", str(jd), str(os.getpid()), ",".join(map(str, anc)) or "0",
+    wrap = (["bash", "-c", _JOBWRAP_SH, "b-jobwrap"] if JOB_SHELL else [sys.executable, "-I", me, "_jobwrap"])
+    p = subprocess.Popen(wrap + [str(jd), str(os.getpid()), ",".join(map(str, anc)) or "0",
                           "--", sys.executable, "-I", me, *argv],
                          stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env,
                          start_new_session=True, cwd=os.getcwd())
@@ -5477,6 +5538,10 @@ def main():
         jid = job_detach(sys.argv[1:])
         if os.environ.get("B_DETACH_QUIET", "1") in ("", "0"):
             print(f"[b] job {jid} (reattach: tools/build/b attach {jid})", file=sys.stderr)
+        if JOB_SHELL:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.execvp("bash", ["bash", "-c", _ATTACH_SH, "b-attach", str(JOBS_DIR / jid), str(os.getppid()), str(STORE)])
         return job_attach(jid)
     STORE.mkdir(parents=True, exist_ok=True)
     gi = STORE.parent / ".gitignore"
