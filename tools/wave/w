@@ -844,8 +844,55 @@ def pending():
     except OSError:
         rank = {}
     # user priority 12-16: the rbt switch's tracks (RC, RB*, K*) go first, then order.txt
-    return sorted(out, key=lambda m: (1 if m.get("untested") else 0, 0 if RBT_TRACK_RE.fullmatch(m["track"]) else 1,
+    pr = prio_sets()
+    return sorted(out, key=lambda m: (pr.get((m["track"], m["id"]), pr.get((m["track"], None), len(pr) + 1)),
+                                      1 if m.get("untested") else 0, 0 if RBT_TRACK_RE.fullmatch(m["track"]) else 1,
                                       rank.get(m["track"], len(rank)), m.get("submitted_ns") or 0))
+
+
+PRIO_FILE = STATE / "prio.txt"     # `w prio`: sets that go first in the next batch (coordinator)
+
+
+def prio_sets():
+    """{(track, id or None): rank} from prio.txt ("TRACK[/ID]" per line, in order)."""
+    try:
+        ls = [l.split()[0] for l in PRIO_FILE.read_text().splitlines() if l.strip() and not l.startswith("#")]
+    except OSError:
+        return {}
+    out = {}
+    for i, l in enumerate(ls):
+        t, _, i_ = l.partition("/")
+        out.setdefault((t, i_ or None), i)
+    return out
+
+
+def cmd_prio(args):
+    """w prio TRACK[/ID] ...   put sets first in the next batch (ahead of rbt/FIFO order; still
+    gated, and their --after chain comes along).  w prio --list | --clear | --drop TRACK"""
+    cur = [l for l in (PRIO_FILE.read_text().splitlines() if PRIO_FILE.exists() else []) if l.strip()]
+    if not args or args[0] == "--list":
+        print("\n".join(cur) or "(no prioritized sets)")
+        return 0
+    if args[0] == "--clear":
+        PRIO_FILE.unlink(missing_ok=True)
+        print("cleared")
+        return 0
+    if args[0] == "--drop":
+        cur = [l for l in cur if l.split("/")[0] not in args[1:] and l not in args[1:]]
+    else:
+        pend = {m["track"]: m["id"] for m in pending()}
+        for a in args:
+            t = a.split("/")[0]
+            if t not in pend:
+                sys.exit(f"prio: {t} has no pending set")
+            if "/" in a and a.split("/", 1)[1] != pend[t]:
+                sys.exit(f"prio: {t}'s pending set is {pend[t]}, not {a.split('/', 1)[1]}")
+            cur = [l for l in cur if l.split("/")[0] != t] + [f"{t}/{pend[t]}"]
+    tmp = PRIO_FILE.with_suffix(f".{os.getpid()}")
+    tmp.write_text("".join(l + "\n" for l in cur))
+    os.replace(tmp, PRIO_FILE)
+    print("prioritized (next batch, in this order): " + (" ".join(cur) or "none"))
+    return 0
 
 
 RBT_TRACK_RE = re.compile(os.environ.get("B_RBT_TRACKS") or r"(?:RC|RB\d*|K\d*|Kdoc)(?:\.\d+)?")
@@ -3346,7 +3393,7 @@ def main():
         batch = int(args[args.index("--batch") + 1]) if "--batch" in args else None
         only = re.split(r"[ ,]+", args[args.index("--sets") + 1]) if "--sets" in args else None
         return run_wave(tier, land="--no-land" not in args, batch=batch, only=only)
-    fn = dict(known=cmd_known, checkout=cmd_checkout, submit=cmd_submit, withdraw=cmd_withdraw, diff=cmd_diff, rebase=cmd_rebase,
+    fn = dict(prio=cmd_prio, known=cmd_known, checkout=cmd_checkout, submit=cmd_submit, withdraw=cmd_withdraw, diff=cmd_diff, rebase=cmd_rebase,
               status=cmd_status, daemon=cmd_daemon, preflight=cmd_preflight, hold=cmd_hold, resume=cmd_resume, unittest=cmd_unittest,
               **{"land-hold": cmd_land_hold, "land-release": cmd_land_release}, remap=cmd_remap,
               selftest=cmd_selftest, provenance=cmd_provenance, **{"check-master": cmd_check_master}, spec=cmd_spec, guard=cmd_guard, reland=cmd_reland).get(cmd)
