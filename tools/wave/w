@@ -2549,7 +2549,7 @@ def cmd_daemon(args):
         lt = time.localtime()
         t_start = time.mktime(lt[:3] + (hh, mm, 0) + lt[6:])
     last = 0.0
-    last_landed = False
+    last_landed, last_q = False, None
     seen_q = None
     pf = None       # the background preflight (it can take many minutes on a long queue)
     while True:
@@ -2563,11 +2563,11 @@ def cmd_daemon(args):
                                   stderr=open(STATE / "preflight.err", "a"))
         now = time.time()
         due = p and now >= t_start and (now - last >= gap or any(m.get("urgent") for m in p)
-                                        or (batch0 and last_landed))
+                                        or (batch0 and (last_landed or q != last_q)))
         if (STATE / "hold").exists():      # `w hold [REASON]` / `w resume`: no new wave starts
             due = False
         if due and not (STATE / "current-wave").exists():
-            last = now
+            last, last_q = now, q
             subprocess.run([sys.executable, "-I", os.path.realpath(__file__), "run", "--tier", tier]
                            + (["--batch", str(batch)] if batch else []))
             lw = STATE / "last-wave"
@@ -2576,10 +2576,11 @@ def cmd_daemon(args):
                     rt = (STATE / "waves" / lw.read_text().strip() / "report.txt").read_text()
                 except OSError:
                     rt = ""
-                last_landed = "\nLANDED " in rt
-                batch = batch0 if last_landed else max(1, batch // 2)
-                if not last_landed and batch == 1:
-                    last_landed = True      # single sets: keep going (each one is its own verdict)
+                landed = "\nLANDED " in rt
+                batch = batch0 if landed else max(1, batch // 2)
+                # next wave at once while the queue moves (landed or rejected sets); a wave that
+                # selected nothing (all held/deferred) waits for --min-gap / a queue change
+                last_landed = landed or "\nREJECTED " in rt
                 with open(STATE / "daemon.log", "a") as f:
                     f.write(f"{time.strftime('%F %T')} batch mode: next batch {batch}\n")
             with open(STATE / "daemon.log", "a") as f:
