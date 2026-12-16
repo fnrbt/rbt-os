@@ -3293,12 +3293,12 @@ def cmd_build(args):
 # Ctrl-C, kill of that pid), the job is cancelled too; if the caller's parent is
 # gone (session loss), the job keeps running.  Reattach: `b attach ID`;
 # list: `b jobs`.  B_DETACH=0: old in-process behaviour.
-JOBS = STORE / "jobs"
+JOBS_DIR = STORE / "jobs"
 
 
 def job_detach(argv):
     jid = time.strftime("%m%d-%H%M%S") + f"-{os.getpid()}"
-    jd = JOBS / jid
+    jd = JOBS_DIR / jid
     jd.mkdir(parents=True)
     (jd / "cmd.json").write_text(json.dumps(dict(argv=argv, cwd=os.getcwd(), started=time.time(),
                                                  caller=os.getpid(), ppid=os.getppid())))
@@ -3355,7 +3355,7 @@ def job_cancel(jd):
 
 def job_attach(jid, from_start=True):
     """Relay a job's stdout/stderr until it ends; returns its rc."""
-    jd = JOBS / jid
+    jd = JOBS_DIR / jid
     if not jd.is_dir():
         sys.exit(f"b attach: no job {jid}")
     ppid0 = os.getppid()
@@ -3398,7 +3398,7 @@ def job_attach(jid, from_start=True):
 
 
 def cmd_jobs(args):
-    for jd in sorted(JOBS.glob("*"))[-50:]:
+    for jd in sorted(JOBS_DIR.glob("*"))[-50:]:
         try:
             c = json.loads((jd / "cmd.json").read_text())
         except (OSError, ValueError):
@@ -3413,7 +3413,7 @@ def cmd_jobs(args):
 
 
 def jobs_gc(days=2.0):
-    for jd in JOBS.glob("*"):
+    for jd in JOBS_DIR.glob("*"):
         try:
             if (jd / "rc").exists() and time.time() - jd.stat().st_mtime > days * 86400:
                 rmtree_force(jd)
