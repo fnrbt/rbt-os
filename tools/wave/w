@@ -18,6 +18,7 @@ culprits, and lands the passing sets atomically.  See tools/wave/README.md.
     w land-hold [REASON] / w land-release     a running wave gates but waits before landing (git/tree work)
     w provenance [DIR] [--out F]             which tree DIR is: candidate (baseline + sets) or tree id + diff vs baseline
     w status                                 baseline, queue, current/last wave
+    w check-master [--tier full]             the gate on the shared tree alone (hourly loop): GREEN/RED + commits since green
     w rebase <overlay>                       3-way update of an overlay to the current baseline
     w diff <track>                           show the track's pending diff
 """
@@ -1093,7 +1094,7 @@ class Wave:
         env.update(B_VM_PRIO="1", B_STRICT="1",   # gate VMs first in the slot queue; failed source builds are fatal
                    B_ROOT=str(tree), B_SO="source", B_NATIVE="source", B_QEMU=qemu, USE_BUILD_SERVICE="1",
                    JOBS=str(jobs or self.jobs),
-                   B_BUILD_PRIO="0" if self.id.startswith("selftest-") else "1")   # waves: priority build lane
+                   B_BUILD_PRIO="0" if self.id.startswith(("selftest-", "master-")) else "1")   # waves: priority build lane
         for k in ("FSC", "MODEL_SO", "QEMU_BIN", "BUILD_FSC", "ONLY", "B_PINS", "B_SALT"):
             env.pop(k, None)
         results = {}
@@ -2533,6 +2534,49 @@ def cmd_preflight(args):
     preflight()
 
 
+def cmd_check_master(args):
+    """w check-master [--tier full]: the gate on the current shared tree with no
+    sets (claims of landed sets included), in STATE/waves/master-<time>.  GREEN
+    records HEAD in STATE/master-green.txt; RED lists the failing items (known
+    owner failures excluded) and the commits since the last green run, into
+    STATE/inbox/R-master.log and the report."""
+    tier = args[args.index("--tier") + 1] if "--tier" in args else "full"
+    head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True,
+                          text=True).stdout.strip()
+    S_id, S = snapshot()
+    W = Wave("master-" + time.strftime("%m%d-%H%M%S"), tier, max(2, NPROC // 2))
+    W.base_id = S_id
+    W.note(f"check-master ({tier}) on HEAD {head}, tree {S_id}")
+    res = W.variant("all", S, [])
+    res = {k: v for k, v in res.items() if not k.startswith("report-")}
+    known = owned_fails()
+    fails = sorted(k for k, (p, _) in res.items() if not p and k not in known)
+    kf = sorted(k for k, (p, _) in res.items() if not p and k in known)
+    gf = STATE / "master-green.txt"
+    last = gf.read_text().split()[0] if gf.exists() and gf.read_text().strip() else None
+    L = [f"check-master {W.id}  HEAD {head}  tree {S_id}  tier {tier}  {(time.time() - W.t0) / 60:.0f} min",
+         f"items {len(res)}: {'GREEN' if not fails else 'RED'}; known-owner failures (not counted): {' '.join(kf) or '-'}"]
+    if fails:
+        L.append("failing: " + " ".join(fails))
+        for f in fails:
+            L.append(f"  {f:34} {res[f][1]}")
+        if last:
+            lg = subprocess.run(["git", "-C", str(ROOT), "log", "--oneline", f"{last}..{head}"],
+                                capture_output=True, text=True).stdout.strip()
+            L += [f"commits since the last green run ({last}):"] + ["  " + l for l in lg.splitlines()]
+        else:
+            L.append("no green run recorded yet: nothing to bisect against")
+    else:
+        gf.write_text(f"{head} {W.id} {time.strftime('%F %T')}\n")
+    L += ["", "timeline:"] + ["  " + e for e in W.events]
+    (W.dir / "report.txt").write_text("\n".join(L) + "\n")
+    (STATE / "inbox").mkdir(exist_ok=True)
+    with open(STATE / "inbox" / "R-master.log", "a") as f:
+        f.write(f"{time.strftime('%F %T')} {L[1]} HEAD {head}; report {W.dir}/report.txt\n")
+    print("\n".join(L))
+    return 1 if fails else 0
+
+
 def cmd_daemon(args):
     """w daemon [--tier full] [--start HH:MM] [--min-gap SEC] [--interval SEC]:
     run a wave whenever the queue is non-empty, not before --start, and at most
@@ -2604,7 +2648,7 @@ def main():
     fn = dict(checkout=cmd_checkout, submit=cmd_submit, withdraw=cmd_withdraw, diff=cmd_diff, rebase=cmd_rebase,
               status=cmd_status, daemon=cmd_daemon, preflight=cmd_preflight, hold=cmd_hold, resume=cmd_resume, unittest=cmd_unittest,
               **{"land-hold": cmd_land_hold, "land-release": cmd_land_release}, remap=cmd_remap,
-              selftest=cmd_selftest, provenance=cmd_provenance, guard=cmd_guard, reland=cmd_reland).get(cmd)
+              selftest=cmd_selftest, provenance=cmd_provenance, **{"check-master": cmd_check_master}, guard=cmd_guard, reland=cmd_reland).get(cmd)
     if not fn:
         sys.exit(f"unknown command {cmd}\n{__doc__}")
     return fn(args) or 0
