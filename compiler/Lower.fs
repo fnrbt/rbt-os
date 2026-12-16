@@ -23,10 +23,34 @@ type NameGen() =
 // Type lowering: FSharpType → Ty
 // ============================================================================
 
+/// Units of measure are erased: a measure-annotated primitive (int<pid>,
+/// int64<kva>, float<m>; FCS entity `Microsoft.FSharp.Core.int64`1`) is the
+/// primitive itself for every type test.
+let measuredPrimName (n: string) =
+    match n with
+    | "Microsoft.FSharp.Core.int`1" | "Microsoft.FSharp.Core.int32`1" -> "System.Int32"
+    | "Microsoft.FSharp.Core.int64`1" -> "System.Int64"
+    | "Microsoft.FSharp.Core.int16`1" -> "System.Int16"
+    | "Microsoft.FSharp.Core.sbyte`1" -> "System.SByte"
+    | "Microsoft.FSharp.Core.byte`1" -> "System.Byte"
+    | "Microsoft.FSharp.Core.uint`1" | "Microsoft.FSharp.Core.uint32`1" -> "System.UInt32"
+    | "Microsoft.FSharp.Core.uint64`1" -> "System.UInt64"
+    | "Microsoft.FSharp.Core.uint16`1" -> "System.UInt16"
+    | "Microsoft.FSharp.Core.nativeint`1" -> "System.IntPtr"
+    | "Microsoft.FSharp.Core.unativeint`1" -> "System.UIntPtr"
+    | "Microsoft.FSharp.Core.float`1" -> "System.Double"
+    | "Microsoft.FSharp.Core.float32`1" -> "System.Single"
+    | "Microsoft.FSharp.Core.decimal`1" -> "System.Decimal"
+    | n -> n
+
 /// Safe FullName that doesn't throw for built-in types like 'bool'
-let private safeFullName (e: FSharpEntity) =
+let rec private safeFullName (e: FSharpEntity) =
+    // see through abbreviations (type KPtr = int64<kva>) to the real type
+    if e.IsFSharpAbbreviation && e.AbbreviatedType.HasTypeDefinition then
+        safeFullName e.AbbreviatedType.TypeDefinition
+    else
     match e.TryGetFullName() with
-    | Some n -> n
+    | Some n -> measuredPrimName n
     | None -> e.DisplayName
 
 /// See through type abbreviations: FCS keeps them in expression types (a
@@ -110,9 +134,7 @@ let private getTypeName (t: FSharpType) =
 let private getFullTypeName (t: FSharpType) =
     let t = stripAbbr t
     if t.HasTypeDefinition then
-        match t.TypeDefinition.TryGetFullName() with
-        | Some n -> n
-        | None -> t.TypeDefinition.DisplayName
+        safeFullName t.TypeDefinition
     else t.Format(FSharpDisplayContext.Empty)
 
 /// Names of local values are made unique by their declaration position:
@@ -395,6 +417,9 @@ let private tryLowerOperator (gen: NameGen) (v: FSharpMemberOrFunctionOrValue) (
         if isFloat then Some(If(Op(FCmp Gt, [a; b]), a, b))
         elif isInt then Some(If(Op(ICmp(width(), Gt), [a; b]), a, b))
         else None
+    // LanguagePrimitives.Int64WithMeasure etc.: units are erased, identity
+    | n, [a] when n.EndsWith "WithMeasure" && v.DeclaringEntity.IsSome
+                  && v.DeclaringEntity.Value.DisplayName = "LanguagePrimitives" -> Some a
     // Type conversion functions
     | ("ToInt" | "ToInt32"), [a] ->
         if argIsFloat() then Some(Builtin("float_to_int", [a]))
@@ -923,6 +948,9 @@ and private tryLowerOperatorWithArgTypes (v: FSharpMemberOrFunctionOrValue) (raw
         | "Abs", [a] -> Some(If(Op(ICmp(w, Lt), [a; Lit(LInt 0L)]), Op(INeg w, [a]), a))
         | "Min", [a; b] -> Some(If(Op(ICmp(w, Lt), [a; b]), a, b))
         | "Max", [a; b] -> Some(If(Op(ICmp(w, Gt), [a; b]), a, b))
+        | "Compare", [a; b] ->
+            Some(If(Op(ICmp(w, Lt), [a; b]), Lit(LInt -1L),
+                    If(Op(ICmp(w, Gt), [a; b]), Lit(LInt 1L), Lit(LInt 0L))))
         // Int-to-float conversions
         | ("ToDouble" | "ToFloat" | "ToSingle" | "ToFloat32"), [a] ->
             Some(Builtin("int_to_float", [a]))

@@ -64,8 +64,13 @@ and LFunDef = {
 // Use counting
 // ============================================================================
 
-/// Count uses of each variable in a CPS expression
-let countUses (e: C.Expr) : Map<string, int> =
+/// Count uses of each variable in one function scope: the expression and its
+/// continuation bodies, but NOT nested LetRec function bodies (those are closed
+/// after closure conversion and get their own counts). Counting over the whole
+/// program keyed by name made every common parameter name ("i", "p", "ip", ...)
+/// get one LLetDup per use anywhere in the program: quadratic code size, stack
+/// frames and compiler memory (16 GB / 81 MB image for the OS).
+let countUsesLocal (e: C.Expr) : System.Collections.Generic.Dictionary<string, int> =
     let counts = System.Collections.Generic.Dictionary<string, int>()
     let inline addUse (var: string) =
         match counts.TryGetValue(var) with
@@ -90,7 +95,7 @@ let countUses (e: C.Expr) : Map<string, int> =
         | C.LetNewObj(_, _, args, body) -> countValues args; loop body
         | C.LetMakeClosure(_, _, env, body) -> countValues env; loop body
         | C.LetCont(_, _, contBody, body) -> loop contBody; loop body
-        | C.LetRec(funs, body) -> funs |> List.iter (fun f -> loop f.Body); loop body
+        | C.LetRec(_, body) -> loop body
         | C.AppCont(_, args) -> countValues args
         | C.If(cond, thn, els) -> countValue cond; loop thn; loop els
         | C.Halt v -> countValue v
@@ -98,7 +103,7 @@ let countUses (e: C.Expr) : Map<string, int> =
         | C.Throw v -> countValue v
 
     loop e
-    counts |> Seq.fold (fun m kv -> Map.add kv.Key kv.Value m) Map.empty
+    counts
 
 // ============================================================================
 // Linearization
@@ -172,13 +177,13 @@ let rec private createCopies (ctx: LinearCtx) (var: string) (uses: int) : string
         copies, ctx, wrapper
 
 /// Linearize a CPS expression
-let rec private linearize (ctx: LinearCtx) (useCounts: Map<string, int>) (e: C.Expr) : LExpr =
+let rec private linearize (ctx: LinearCtx) (useCounts: System.Collections.Generic.Dictionary<string, int>) (e: C.Expr) : LExpr =
     let rec loop (ctx: LinearCtx) (e: C.Expr) (stack: (LinearCtx * (LExpr -> LExpr)) list) : LExpr =
         match e with
         // Sequential binding cases — push frame and continue with body
         | C.LetVal(var, value, body) ->
             let lv, ctx' = linearizeValue ctx value
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+            let uses = match useCounts.TryGetValue var with | true, n -> n | _ -> 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LLetVal(var, lv, wrapper result)
@@ -186,7 +191,7 @@ let rec private linearize (ctx: LinearCtx) (useCounts: Map<string, int>) (e: C.E
 
         | C.LetPrim(var, op, args, body) ->
             let largs, ctx' = linearizeValues ctx args
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+            let uses = match useCounts.TryGetValue var with | true, n -> n | _ -> 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LLetPrim(var, op, largs, wrapper result)
@@ -195,7 +200,7 @@ let rec private linearize (ctx: LinearCtx) (useCounts: Map<string, int>) (e: C.E
         | C.LetCall(var, target, funcName, typeArgs, retTy, args, body) ->
             let ltarget, ctx' = linearizeOptValue ctx target
             let largs, ctx'' = linearizeValues ctx' args
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+            let uses = match useCounts.TryGetValue var with | true, n -> n | _ -> 0
             let copies, ctx''', wrapper = createCopies ctx'' var uses
             let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
             let frame = fun result -> LLetCall(var, ltarget, funcName, typeArgs, retTy, largs, wrapper result)
@@ -204,7 +209,7 @@ let rec private linearize (ctx: LinearCtx) (useCounts: Map<string, int>) (e: C.E
         | C.LetClosureCall(var, closure, args, retTy, body) ->
             let lclosure, ctx' = linearizeValue ctx closure
             let largs, ctx'' = linearizeValues ctx' args
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+            let uses = match useCounts.TryGetValue var with | true, n -> n | _ -> 0
             let copies, ctx''', wrapper = createCopies ctx'' var uses
             let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
             let frame = fun result -> LLetClosureCall(var, lclosure, largs, retTy, wrapper result)
@@ -212,7 +217,7 @@ let rec private linearize (ctx: LinearCtx) (useCounts: Map<string, int>) (e: C.E
 
         | C.LetBuiltin(var, builtinName, args, retTy, body) ->
             let largs, ctx' = linearizeValues ctx args
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+            let uses = match useCounts.TryGetValue var with | true, n -> n | _ -> 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LLetBuiltin(var, builtinName, largs, retTy, wrapper result)
@@ -220,7 +225,7 @@ let rec private linearize (ctx: LinearCtx) (useCounts: Map<string, int>) (e: C.E
 
         | C.LetAlloc(var, typeName, tag, fields, body) ->
             let lfields, ctx' = linearizeValues ctx fields
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+            let uses = match useCounts.TryGetValue var with | true, n -> n | _ -> 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LLetAlloc(var, typeName, tag, lfields, wrapper result)
@@ -228,7 +233,7 @@ let rec private linearize (ctx: LinearCtx) (useCounts: Map<string, int>) (e: C.E
 
         | C.LetField(var, obj, idx, body) ->
             let lobj, ctx' = linearizeValue ctx obj
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+            let uses = match useCounts.TryGetValue var with | true, n -> n | _ -> 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LLetField(var, lobj, idx, wrapper result)
@@ -236,7 +241,7 @@ let rec private linearize (ctx: LinearCtx) (useCounts: Map<string, int>) (e: C.E
 
         | C.LetTag(var, obj, body) ->
             let lobj, ctx' = linearizeValue ctx obj
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+            let uses = match useCounts.TryGetValue var with | true, n -> n | _ -> 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LLetTag(var, lobj, wrapper result)
@@ -244,7 +249,7 @@ let rec private linearize (ctx: LinearCtx) (useCounts: Map<string, int>) (e: C.E
 
         | C.LetNewArray(var, ty, elems, body) ->
             let lelems, ctx' = linearizeValues ctx elems
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+            let uses = match useCounts.TryGetValue var with | true, n -> n | _ -> 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LLetNewArray(var, ty, lelems, wrapper result)
@@ -252,7 +257,7 @@ let rec private linearize (ctx: LinearCtx) (useCounts: Map<string, int>) (e: C.E
 
         | C.LetNewObj(var, ty, args, body) ->
             let largs, ctx' = linearizeValues ctx args
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+            let uses = match useCounts.TryGetValue var with | true, n -> n | _ -> 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LLetNewObj(var, ty, largs, wrapper result)
@@ -260,7 +265,7 @@ let rec private linearize (ctx: LinearCtx) (useCounts: Map<string, int>) (e: C.E
 
         | C.LetMakeClosure(var, funcName, env, body) ->
             let lenv, ctx' = linearizeValues ctx env
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+            let uses = match useCounts.TryGetValue var with | true, n -> n | _ -> 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LLetMakeClosure(var, funcName, lenv, wrapper result)
@@ -276,7 +281,7 @@ let rec private linearize (ctx: LinearCtx) (useCounts: Map<string, int>) (e: C.E
         | C.LetRec(funs, body) ->
             let lfuns = funs |> List.map (fun f ->
                 let funCtx = { ctx with Copies = Map.empty }
-                { Name = f.Name; Params = f.Params; Body = linearize funCtx useCounts f.Body })
+                { Name = f.Name; Params = f.Params; Body = linearize funCtx (countUsesLocal f.Body) f.Body })
             let lbody = linearize ctx useCounts body
             applyStack (LLetRec(lfuns, lbody)) stack
 
@@ -319,8 +324,7 @@ let rec private linearize (ctx: LinearCtx) (useCounts: Map<string, int>) (e: C.E
 let linearizeExpr (e: C.Expr) : LExpr =
     let fresh = FreshGen()
     let ctx = { Fresh = fresh; Copies = Map.empty }
-    let useCounts = countUses e
-    linearize ctx useCounts e
+    linearize ctx (countUsesLocal e) e
 
 // ============================================================================
 // Pretty printing
