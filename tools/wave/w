@@ -331,10 +331,18 @@ def cmd_checkout(args):
     print(f"{ov}: {n} files at baseline {bid}")
 
 
+JUNK_RE = re.compile(r"(\.orig|\.rej|~|\.sw[a-p]|\.bak|\.BACKUP\.\d+.*|\.LOCAL\.\d+.*|\.REMOTE\.\d+.*|\.BASE\.\d+.*)$|(^|/)\.#[^/]*$|(^|/)#[^/]*#$")
+
+
 def overlay_changes(ov, base_man):
     """[(rel, base_sha|None, new_sha|None, exe)] for the overlay vs its base."""
     changes, skipped = [], []
     flip = compiler_flipped()
+    junk = sorted(r for r in overlay_files(ov) if JUNK_RE.search(r))
+    if junk and os.environ.get("W_ALLOW_JUNK") != "1":
+        # 12-16 (RB8): an overlay nearly submitted scripts/test_rbt_prelude.sh.orig
+        sys.exit("refused: the overlay holds merge/editor leftovers (delete them, or W_ALLOW_JUNK=1 if "
+                 "one is really meant to land): " + " ".join(junk))
     for rel0, p in sorted(overlay_files(ov).items()):
         rel = map_compiler(rel0) if flip else rel0      # old-layout overlays keep working after the flip
         if rel != rel0:
