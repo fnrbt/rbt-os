@@ -1355,7 +1355,24 @@ def report_only(W, res):
 def batch_select(W, subs, batch=None, only=None):
     """Small waves: `only` = these tracks + their pending --after deps; else the
     first `batch` sets of the dependency order (a prefix of it is closed under
-    --after).  The rest stay queued, untouched."""
+    --after).  The rest stay queued, untouched.  Tracks in STATE/mq-hold.txt
+    (first word per line; coordinator holds) and sets depending on them are
+    skipped by --batch."""
+    try:
+        held = {l.split()[0] for l in (STATE / "mq-hold.txt").read_text().splitlines()
+                if l.strip() and not l.startswith("#")}
+    except OSError:
+        held = set()
+    if held and not only:
+        out, skip = [], set(held)
+        for x in subs:                  # dependency order: deps decided first
+            if x["track"] in skip or any(d in skip for d in x.get("after") or []):
+                skip.add(x["track"])
+            else:
+                out.append(x)
+        if len(out) != len(subs):
+            W.note(f"held (mq-hold.txt): {', '.join(x['track'] for x in subs if x['track'] in skip)}")
+        subs = out
     if only:
         by = {x["track"]: x for x in subs}
         want, todo = set(), [t for t in only if t in by]
