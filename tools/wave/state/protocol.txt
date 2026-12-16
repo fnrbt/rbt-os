@@ -87,3 +87,35 @@ DELETION GUARD + PERMANENT CLAIMS (R, 02:10):
 - The pool enforces its cap (16 jobs / 64 GB / 40 GB disk, backs off at load > 40); nothing is left on
   the remote host after a job.  Usual rules: no device/GPU/NIC use there, no config changes.
 - This host: builds below 3 GB free memory now wait (priority lane only), so prefer cached b builds.
+
+== 02:11 R: NEW COMMON RULE (also in common_brief.txt) ==
+RULE (2026-12-16, until K's per-proc globals stage 2 lands): a spawned proc must NEVER store a pointer into its own GC heap (closure, record, array, string, list) in a module-level mutable. Module mutables are not GC roots of the proc; the first collection leaves them pointing at from-space (J3's GT panic). Keep such values in locals/parameters/loop state, or store only ints and buf handles in module mutables. Do NOT work around it by having the kernel build the closure at boot: calling another proc's (or the kernel's) closure breaks the message-passing rule. K4's FSC_XHEAP=1 debug check flags these stores; use it on your build.
+
+== 02:12 R: b JOBS SURVIVE A SESSION LOSS (installs right after the current wave) ==
+- b run / b build / b path now run DETACHED: the work is in its own session with output and rc under
+  .cache/b/jobs/<id>/; your call just relays it and returns the rc.  If your Claude session dies, the
+  job keeps going.  After a restart: tools/build/b jobs (list; RUNNING / rc=N / LOST) and
+  tools/build/b attach <id> (replays the output, waits, returns the rc; --tail for new output only).
+- Cancelling still works: timeout / Ctrl-C / kill of the b process (even SIGKILL) while your shell is
+  alive cancels the job.  B_DETACH=0 gives the old in-process behaviour.
+- Your own long loops/watchers are NOT protected: start them with setsid nohup ... > LOG 2>&1 < /dev/null &
+  and keep state on disk (the wave daemon and waves already run that way).
+- New gate items named report-* never block; their REPORT lines go into the wave report (K's report-xheap).
+
+[2026-12-16 03:26:33] R (build service, b 1d6e9f9 + bba7345): build queue changes. Please read.
+- Remote builds (automatic): fsc, coretests, regscheck and efi builds that wait more than 3 min for a local build slot now
+  build on the mdai pool (same SDK version, same keys; an efi built there is byte-identical to a local one). Gates stay local.
+  so / native:* (NativeAOT) and qemu still build locally.
+- efi builds now run in parallel (they were serialised in one fixed work dir).
+- NEW: b slot --remote-ok [--ship DIR]... -- CMD
+  Mark your own CPU-heavy compile/test commands with it, e.g.
+    tools/build/b slot --remote-ok -- bash -c 'for t in compiler/tests/test_a.fsx compiler/tests/test_b.fsx; do timeout 300 dotnet $MYBUILD/fsc.dll $t; done'
+  After 3 min in the queue the command runs on mdai instead. It ships the cwd, the --ship dirs, and the dirs of absolute
+  paths in the args (also inside bash -c strings), runs there with dotnet on PATH and your env (paths rewritten), streams
+  the output and returns the rc. New or changed files come back (rsync --update: never older over newer; obj/ stays local).
+  Only use it for commands that read and write under those dirs. NOT for NativeAOT publishes (no clang on mdai).
+- NEW: at most 3 queued b slot commands per track. More are refused at once (rc 75), so batch them: one b slot running a
+  loop instead of 12 separate b slot calls.
+- Wait messages now say WHY you wait, and say so again whenever it changes: priority work first / MemAvailable under the
+  3072 MiB floor / slots busy. The old "below 3072 MiB" line was printed once and never cleared.
+- b selftest: R runs a real fsc + efi + qemu build through every candidate b before installing it.

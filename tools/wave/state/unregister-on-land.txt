@@ -1,0 +1,3 @@
+# WHEN<TAB>ITEM<TAB>note: when a set of track WHEN (or WHEN = TRACK/SET-ID) lands, ITEM leaves known-owner.txt (coordinator rules)
+L	os-kvm-smp4	coordinator 12-16: L's STAR fix removes the ring-3 #GP under KVM -cpu host
+L	os-kvm-mdai-smp4	coordinator 12-16: same
