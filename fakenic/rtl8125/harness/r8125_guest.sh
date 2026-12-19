@@ -109,6 +109,24 @@ if has role; then
         fi
     done
 fi
+if has forced; then
+    # Compare the Linux PHY driver's link report with the MAC's
+    # RTL8125 PHYstatus word (0x6c), including the negotiated pause bits.
+    forced_status() {
+        ethtool $IF | sed -n "s/^[[:space:]]*\\(Speed: .*\\|Duplex: .*\\|Auto-negotiation: .*\\|Link detected: .*\\)$/[forced-$1] \\1/p"
+    }
+    rate=100
+    [ "$(cat /sys/class/net/$IF/speed)" = 10 ] && rate=10
+    for duplex in half full; do
+        if ethtool -s $IF speed "$rate" duplex "$duplex" autoneg off && down_wait 20 && up_wait 100; then
+            forced_status "$duplex"
+            ethtool -d $IF raw on | od -An -tx2 -j 108 -N 2 | sed "s/^[[:space:]]*/[forced-$duplex] PHYstatus: /"
+        fi
+    done
+    if ethtool -s $IF autoneg on && down_wait 20 && up_wait 100; then
+        forced_status restored
+    fi
+fi
 if has flap; then
     # PHY-side: restart autonegotiation; MAC-side: cable pulls (host QMP set_link)
     ethtool -r $IF && say "autoneg restart"

@@ -186,6 +186,31 @@ let masterSlave () =
         t.Clock.Advance 4_000_000_000L
         check $"preferred master at {speed}" (role () = resolved)
 
+/// ethtool -s ... autoneg off: local duplex follows BMCR, not the partner.
+let forcedDuplex () =
+    let t = Dut [||]
+    let flow = uint32 (phyStsRxFlow ||| phyStsTxFlow)
+    t.Clock.Advance 4_000_000_000L
+    let adv = t.PhyR phyOcpAnar
+    t.PhyW phyOcpAnar (adv &&& ~~~miiAnarPause)
+    check "pending advertisement preserves live pause" (t.R16 rtlPhyStatus &&& flow = flow)
+    t.PhyW phyOcpAnar adv
+    for rate, bmcr, status in [ 100, miiBmcrSpeed100, phySts100; 10, 0, phySts10 ] do
+        for full in [ false; true ] do
+            t.PhyW phyOcpBmcr (bmcr ||| (if full then miiBmcrFullDuplex else 0))
+            t.Clock.Advance 4_000_000_000L
+            let phy = t.PhyR phyOcpPhysr
+            let mac = t.R16 rtlPhyStatus
+            check $"forced {rate} full={full} PHY and MAC duplex"
+                (phy &&& physrLink <> 0 && (phy &&& physrDuplex <> 0) = full
+                 && mac &&& uint32 (phyStsLink ||| status) = uint32 (phyStsLink ||| status)
+                 && (mac &&& uint32 phyStsFullDup <> 0u) = full)
+            check $"forced {rate} full={full} no negotiation or pause"
+                (mac &&& flow = 0u && t.PhyR phyOcpBmsr &&& miiBmsrAnComplete = 0 && t.PhyR phyOcpAnlpar = 0)
+    t.PhyW phyOcpBmcr (miiBmcrAnEnable ||| miiBmcrAnRestart)
+    t.Clock.Advance 4_000_000_000L
+    check "autoneg restores pause" (t.R16 rtlPhyStatus &&& flow = flow)
+
 let setupRings (t: Dut) (nrx: int) =
     let m = t.Host.Mem
     Array.fill m txRing 0x2000 0uy
@@ -277,6 +302,7 @@ let main _ =
     link 1 |> ignore
     eee ()
     masterSlave ()
+    forcedDuplex ()
     datapath ()
     Console.WriteLine(if failures = 0 then "ALL PASS" else $"""{failures} FAILED""")
     if failures = 0 then 0 else 1

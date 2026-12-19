@@ -86,7 +86,7 @@ def judge(guest, dmesg, peer, model, hostctl, tests, speed, irq, machine, bdf=No
     dev_rx = re.escape(bdf) if bdf else r"0000:00:0[37]\.0"
     is_ours = lambda msg: re.search(r"\br8169\b|r8169-|RTL8125|NBASE-T|rtl_nic|eth\d|enp\d|" + dev_rx, msg)
     standalone = bdf is None
-    expect_down = has("role") or has("flap") or has("rpm") or has("suspend") or has("reload")
+    expect_down = has("role") or has("forced") or has("flap") or has("rpm") or has("suspend") or has("reload")
 
     # ---- probe
     probe = [m for _, m in lines if re.search(r"r8169 \S+ (eth\d+|enp\S+): RTL8125B, ([0-9a-f:]{17}), XID 641, IRQ \d+", m)]
@@ -248,6 +248,24 @@ def judge(guest, dmesg, peer, model, hostctl, tests, speed, irq, machine, bdf=No
     else:
         v.add("master-slave", None, "not run")
 
+    if has("forced"):
+        rate = min(speed, 100)
+        notes = []
+        for mode in ("half", "full", "restored"):
+            fields = dict(re.findall(rf"\[forced-{mode}\] ([^:\r\n]+): ([^\r\n]+)", guest))
+            restored = mode == "restored"
+            expected = {"Speed": f"{speed if restored else rate}Mb/s", "Link detected": "yes",
+                        "Duplex": "Half" if mode == "half" else "Full", "Auto-negotiation": "on" if restored else "off"}
+            if not restored:
+                # PHYstatus: speed, link and duplex, without negotiated pause.
+                status = (0x08 if rate == 100 else 0x04) | 0x02 | (mode == "full")
+                expected["PHYstatus"] = f"{status:04x}"
+            if fields != expected:
+                notes.append(f"{mode}: {fields}, want {expected}")
+        v.add("forced-duplex", not notes, "; ".join(notes) or f"{rate}Mb/s half/full, restored {speed}Mb/s")
+    else:
+        v.add("forced-duplex", None, "not run")
+
     # ---- link flaps
     if has("flap"):
         notes = []
@@ -352,7 +370,7 @@ def judge(guest, dmesg, peer, model, hostctl, tests, speed, irq, machine, bdf=No
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("rundir", nargs="?")
-    ap.add_argument("--tests", default="probe link ethtool net dhcp bulk offload role flap rpm suspend stats reload")
+    ap.add_argument("--tests", default="probe link ethtool net dhcp bulk offload role forced flap rpm suspend stats reload")
     ap.add_argument("--irq", default="msix")
     ap.add_argument("--machine", default="pc")
     ap.add_argument("--json")

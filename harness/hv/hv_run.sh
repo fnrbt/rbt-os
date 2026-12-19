@@ -10,6 +10,7 @@
 # DISK_BOUNDS=1 (MODE=test) sends raw virtio-blk requests across the partition end.
 # DEBUG_CONTEXT=1 (MODE=test, GUEST_SMP=2, HOST_SMP=1) checks debug register isolation and AP INIT.
 # CPU_HOTPLUG=1 (MODE=linux, GUEST_SMP>=2) offlines and restarts an AP with direct block I/O.
+# With DISK=1, verify a new sector across each AP restart and the following guest reboot.
 # HV_PCI=1 (MODE=linux) checks virtio-PCI binding, interrupts, and bus mastering.
 # PCI_TEST=flat|bridge (MODE=linux) checks the PCI root and xHCI BAR routing.
 # MSI_TEST=1 (MODE=linux) checks virtio-blk MSI-X masking and delivery.
@@ -438,6 +439,8 @@ for index, entry in enumerate(start):
         if hotplug == "1":
             for state in ("OFFLINE", "ONLINE"):
                 marker = g + f"HV-HOTPLUG-{state} cpu={cpus - 1} direct-read=ok"
+                if image:
+                    marker += f" disk-boot={boot}"
                 require(len(matches(marker, text)) == 1, f"boot {boot}: expected one AP {state} I/O check")
                 markers.append(marker)
         if final and soak:
@@ -504,6 +507,11 @@ if image:
         f.seek((2048 + 8) * 512)  # GPT partition start + guest marker sector
         require(f.read(512) == b"fsc-persistent-disk-regression\n".ljust(512, b"\0"),
                 "persistent marker missing or corrupt in host image")
+        if hotplug == "1":
+            for boot in range(1, boots + 1):
+                require(f.read(512) == f"fsc-hotplug boot={boot}\n".encode().ljust(512, b"\0"),
+                        f"boot {boot}: AP restart record missing or corrupt in host image")
+            print(f"host: all {boots} AP restart records intact in image")
     print("host: persistent marker present in image")
 PY
 fi

@@ -28,6 +28,7 @@ type RtlPhy(clock: IDeviceClock, opts: RtlOptions, log: string -> unit,
     let mutable speed = 0
     let mutable fullDuplex = false
     let mutable master = false
+    let mutable pauseResolved = false
     let mutable linkUps = 0
     let mutable resetUntil = 0L
     // PHY MCU patch state
@@ -113,6 +114,7 @@ type RtlPhy(clock: IDeviceClock, opts: RtlOptions, log: string -> unit,
                 bmsrLinkLatch <- false
                 speed <- 0
                 master <- false
+                pauseResolved <- false
             else linkUps <- linkUps + 1
             if opts.Verbose then log ($"""phy: link {(if up then "up" else "down")} {speed} Mb/s {(if fullDuplex then "FD" else "HD")}""")
             onLinkChange ()
@@ -133,15 +135,17 @@ type RtlPhy(clock: IDeviceClock, opts: RtlOptions, log: string -> unit,
                 let gbcr = int (get phyOcpGbcr)
                 let roleBit = if gbcr &&& miiGbcrForceRole <> 0 then miiGbcrAsMaster else miiGbcrPreferMaster
                 master <- s >= 1000 && gbcr &&& roleBit <> 0
+                pauseResolved <- fd && opts.LinkPartnerPause && int (get phyOcpAnar) &&& miiAnarPause <> 0
                 anDone <- true
                 setLink true
             | None -> anDone <- true
         else
             let sp = if bmcr () &&& miiBmcrSpeed1000 <> 0 then 1000 elif bmcr () &&& miiBmcrSpeed100 <> 0 then 100 else 10
-            // forced mode links only at 10/100 against an autonegotiating partner (parallel detection, half duplex)
+            // Only the autonegotiating partner falls back to half duplex
+            // via parallel detection. Our local duplex is forced by BMCR.
             if sp <= 100 && sp <= opts.LinkPartnerMbps then
                 speed <- sp
-                fullDuplex <- false
+                fullDuplex <- bmcr () &&& miiBmcrFullDuplex <> 0
                 setLink true)
 
     let restartLink () =
@@ -299,8 +303,8 @@ type RtlPhy(clock: IDeviceClock, opts: RtlOptions, log: string -> unit,
     member _.PatchCount = patchCount
     member _.Loopback = loopback ()
     member _.PowerDown = powerDown ()
-    /// Pause resolved with the partner (symmetric pause on both sides).
-    member _.PauseResolved = link && fullDuplex && opts.LinkPartnerPause && (int (get phyOcpAnar) &&& miiAnarPause <> 0)
+    /// Symmetric pause is resolved only at successful autonegotiation.
+    member _.PauseResolved = pauseResolved
 
     /// Power-on: defaults (patch lost: it lives in volatile RAM), then AN starts.
     member _.PowerOn() =

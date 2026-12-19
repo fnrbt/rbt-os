@@ -10,7 +10,7 @@
 #   SMP         guest CPUs (default 2)
 #   IRQ         msix (default) | msi (model --no-msix) | intx (pci=nomsi)
 #   ICOUNT      default shift=1,sleep=off (deterministic guest time); off = none
-#   TESTS       default "probe link ethtool net dhcp bulk offload role flap rpm suspend stats reload"
+#   TESTS       default "probe link ethtool net dhcp bulk offload role forced flap rpm suspend stats reload"
 #   SOAK_S      soak seconds of guest time (default 120)
 #   BULK_MB     TCP bulk size per direction (default 8)
 #   MODEL_ARGS  extra model args (e.g. --link-speed 1000); --hw-lint is always on
@@ -33,7 +33,7 @@ MACHINE="${MACHINE:-pc}"
 SMP="${SMP:-2}"
 IRQ="${IRQ:-msix}"
 ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
-TESTS="${TESTS:-probe link ethtool net dhcp bulk offload role flap rpm suspend stats reload}"
+TESTS="${TESTS:-probe link ethtool net dhcp bulk offload role forced flap rpm suspend stats reload}"
 SOAK_S="${SOAK_S:-120}"
 BULK_MB="${BULK_MB:-8}"
 case " $TESTS " in *" soak "*) TIMEOUT="${TIMEOUT:-1800}" ;; *) TIMEOUT="${TIMEOUT:-300}" ;; esac

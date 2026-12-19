@@ -173,20 +173,34 @@ class Windows(Drive):
         self.key('delete')
         self.key('backspace')
 
+    def empty_clipboard(self, i, original, name):
+        # Paste before a known line. Only the following Return can move that
+        # line down intact, so a pre-dispatch blank frame cannot pass.
+        self.chord('ctrl', 'home')
+        self.chord('ctrl', 'v')
+        self.key('ret')
+        self.witness(name, lambda image:
+                     blank_ink(self.editor_text(image, i).point(INK)) and
+                     same_ink(self.editor_text(image, i, 1).point(INK), original))
+        self.key('backspace')
+
+    def clipboard_line(self, i, original, name, *, seed):
+        if seed:
+            self.chord('ctrl', 'home')
+            self.chord('shift', 'end')
+            self.chord('ctrl', 'c')
+        self.edit_blank_line(i, name + '-before')
+        self.chord('ctrl', 'v')
+        self.witness(name, lambda image:
+                     same_ink(self.editor_text(image, i).point(INK), original) and
+                     same_ink(self.editor_text(image, i, 1).point(INK), original))
+        self.remove_last_line()
+
     def peer_clipboard(self, original):
         self.focus(1)
-        self.edit_blank_line(1, 'notepad-peer-before-paste')
-        self.chord('ctrl', 'v')
-        end = time.monotonic() + .8
-
-        def blocked(image):
-            if (not blank_ink(self.editor_text(image, 1, 1).point(INK)) or
-                    not same_ink(self.editor_text(image, 1).point(INK), original)):
-                image.save('notepad-peer-leak.png')
-                raise RuntimeError('peer editor pasted with only the left clipboard populated')
-            return time.monotonic() >= end
-
-        self.witness('notepad-peer-blocked', blocked, 3)
+        self.editor_ink(1, 'notepad-peer-before-paste', lambda im: same_ink(im, original))
+        self.empty_clipboard(1, original, 'notepad-peer-blocked')
+        self.edit_blank_line(1, 'notepad-peer-before-copy')
         # Positive control in the very same peer EDIT: Ctrl+V wasn't ignored.
         expected = self.write(1, 'peer only', 'notepad-peer-local-source', 1).point(INK)
         self.chord('shift', 'home')
@@ -495,6 +509,11 @@ class Windows(Drive):
             self.pause(.7)
             self.capture().save('exited.png')
             self.calculator(texts[1].point(INK))
+        # Give both instances distinct, proven clipboard contents regardless
+        # of which optional apps ran. F12 must retire only its own clipboard.
+        for i in (0, 1):
+            self.focus(i)
+            self.clipboard_line(i, texts[i].point(INK), f'clipboard-seeded-{i}', seed=True)
         if self.linux:
             self.terminal('term', b'[G0] HV-DESKTOP-TERM')
             self.capture().save('three.png')
@@ -510,12 +529,18 @@ class Windows(Drive):
             self.focus(i)
             self.observe(i, f'empty-{i}', lambda im: sum(im.histogram()[:125]) < 40)
             texts[i] = self.write(i, ('left restarted', 'right restarted')[i], f'restarted-{i}')
+            original = texts[i].point(INK)
+            self.empty_clipboard(i, original, f'clipboard-reset-{i}')
+            # Positive control in the new instance; also seed the next survivor.
+            self.clipboard_line(i, original, f'clipboard-reseeded-{i}', seed=True)
             self.focus(other)
             self.observe(other, f'survived-{other}', lambda im: sum(ImageChops.difference(im, texts[other]).histogram()[64:]) < 60)
+            self.clipboard_line(other, texts[other].point(INK), f'clipboard-survived-{other}', seed=False)
             self.key('end')
             self.key('ret')
             self.write(other, 'still running', f'live-{other}', 1)
-            print(f'Desktop {i} restarted, desktop {other} retained editor pixels and took input', flush=True)
+            print(f'Desktop {i} restarted with an empty clipboard, desktop {other} retained '
+                  'editor pixels and clipboard and took input', flush=True)
         self.pause(1.2)
         if self.linux:
             if os.getenv('WINAPPS') == '1':

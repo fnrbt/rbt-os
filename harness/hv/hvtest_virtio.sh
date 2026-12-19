@@ -105,17 +105,24 @@ virtio_checks() {
 
 # The first sector still holds the random per-boot block test data. Check it
 # from the BSP with the AP offline, then from a task bound to the restarted AP.
+hotplug_io() {
+  taskset "$1" dd if=/dev/vda of=/tmp/r bs=512 count=1 iflag=direct status=none &&
+    cmp -s /tmp/w /tmp/r || return 1
+  disk=
+  if [ -x /hvtest-disk.sh ]; then
+    taskset "$1" /hvtest-disk.sh "$HV_BOOT" "$2" || return 1
+    disk=" disk-boot=$HV_BOOT"
+  fi
+  echo "HV-HOTPLUG-$2 cpu=$cpu direct-read=ok$disk"
+}
+
 cpu_hotplug() (
   cpu=$1
   online=/sys/devices/system/cpu/cpu$cpu/online
   echo 0 >"$online" && [ "$(cat "$online")" = 0 ] &&
-    taskset 1 dd if=/dev/vda of=/tmp/r bs=512 count=1 iflag=direct status=none &&
-    cmp -s /tmp/w /tmp/r || return 1
-  echo "HV-HOTPLUG-OFFLINE cpu=$cpu direct-read=ok"
+    hotplug_io 1 OFFLINE || return 1
   echo 1 >"$online" && [ "$(cat "$online")" = 1 ] &&
-    taskset "$(printf '%x' "$((1 << cpu))")" dd if=/dev/vda of=/tmp/r bs=512 count=1 iflag=direct status=none &&
-    cmp -s /tmp/w /tmp/r || return 1
-  echo "HV-HOTPLUG-ONLINE cpu=$cpu direct-read=ok"
+    hotplug_io "$(printf '%x' "$((1 << cpu))")" ONLINE
 )
 
 uptime_cs() {
