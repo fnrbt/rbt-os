@@ -51,18 +51,25 @@ grep -Fxq "${display%%,*}" <<< "$backends" || fail "$QEMU lacks display backend 
 
 extra=()
 probe="name=opt/fsc/render-probe,string=$mode"
-if [[ -n ${BROWSER_SOCKET:-} ]]; then
-    [[ $mode = software && -z ${RENDER_BOX:-}${WISP_UNIT:-} && ${NATIVE_APPS:-0} != 1 ]] || fail "BROWSER_SOCKET requires GL=0 and a dedicated desktop"
-    mode=browser
-    probe="name=opt/fsc/browser,string=1"
-    extra=(-serial "unix:${BROWSER_SOCKET//,/,,}")
-elif [[ -n ${WISP_UNIT:-} ]]; then
-    [[ $mode = software && -z ${RENDER_BOX:-} && ${NATIVE_APPS:-0} != 1 ]] || fail "WISP_UNIT requires GL=0 and a dedicated desktop"
-    mode=wisp
-    probe="name=opt/fsc/wisp,string=1"
-    extra=(-fw_cfg "name=opt/fsc/dinah,file=${WISP_UNIT//,/,,}/dinah.elf"
-           -fw_cfg "name=opt/fsc/dinah-unit,file=${WISP_UNIT//,/,,}/counters.dnu"
-           -fw_cfg "name=opt/fsc/caps-box,file=${WISP_UNIT//,/,,}/blend.rbx")
+if [[ -n ${BROWSER_SOCKET:-}${WISP_UNIT:-} ]]; then
+    [[ $mode = software && -z ${RENDER_BOX:-} && ${NATIVE_APPS:-0} != 1 ]] || fail "Browser and Wisp require GL=0 without RENDER_BOX or NATIVE_APPS"
+    if [[ -n ${WISP_UNIT:-} ]]; then
+        mode=wisp
+        probe="name=opt/fsc/wisp,string=1"
+        extra=(-fw_cfg "name=opt/fsc/dinah,file=${WISP_UNIT//,/,,}/dinah.elf"
+               -fw_cfg "name=opt/fsc/dinah-unit,file=${WISP_UNIT//,/,,}/counters.dnu"
+               -fw_cfg "name=opt/fsc/caps-box,file=${WISP_UNIT//,/,,}/blend.rbx")
+    fi
+    if [[ -n ${BROWSER_SOCKET:-} ]]; then
+        if [[ $mode = wisp ]]; then
+            extra+=(-fw_cfg "$probe")
+            mode=combined
+        else
+            mode=browser
+        fi
+        probe="name=opt/fsc/browser,string=1"
+        extra+=(-serial "unix:${BROWSER_SOCKET//,/,,}")
+    fi
 elif [[ ${NATIVE_APPS:-0} = 1 ]]; then
     [[ $mode = software && -z ${RENDER_BOX:-} ]] || fail "NATIVE_APPS requires GL=0 without RENDER_BOX"
     mode=apps

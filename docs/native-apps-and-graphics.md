@@ -30,6 +30,8 @@ With the sibling browser's Debug app and engine snapshot built, start `python3 u
 
 The browser VM runs **on the host**. The guest sends Space through a dedicated second serial port and paints the resulting `VmWire` display lists into its own window. This tests live JS-driven repaint, not a guest browser runtime. Only opaque fill colors and integer rectangles are accepted; unsupported frames are never presented.
 
+Set `WISP_UNIT` as well to run the Dinah checkbox beside the browser. The probe switches focus between windows, checks that Space changes only the focused client, then closes the browser and exercises the surviving checkbox.
+
 ## Native desktop and Dinah
 
 Build the Dinah unit with `sh user/dinah/build.sh .cache/unit`. Run `GL=0 WISP_UNIT=$PWD/.cache/unit bash scripts/test_render_probe.sh` with a pinned EFI for a dedicated desktop. The Dinah client discovers `wisp` and controls a checkbox using `show` and `next`. Only the F# provider holds a compositor port. The probe clicks the box, toggles it back with Space and exits with Escape. The headless run gets no display authority.

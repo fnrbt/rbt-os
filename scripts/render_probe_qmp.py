@@ -60,7 +60,10 @@ SIZE = (1024, 768)
 class SerialProof:
     def __init__(self, stream, mode):
         self.stream = stream
-        if mode == "browser":
+        if mode == "combined":
+            self.required = (b"[WEB] ready", b"[WISP] configured")
+            self.opposite = (b"[WEB] FAIL", b"[FOREIGN] fault")
+        elif mode == "browser":
             self.required = (b"[WEB] ready",)
             self.opposite = (b"[WEB] FAIL",)
         elif mode == "wisp":
@@ -268,25 +271,41 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
             if down:
                 go(px + dx, py + dy)
 
-    if mode == "browser":
-        bg, mint, orange = (20, 35, 56), (57, 213, 176), (255, 144, 72)
-        def tiles(im, left, right):
-            return (im.getpixel((176, 196)) == left and im.getpixel((336, 196)) == right
-                    and im.getpixel((256, 196)) == bg)
-        witness("browser", lambda im: tiles(im, mint, bg))
-        key("spc")
-        witness("browser-moved", lambda im: tiles(im, bg, orange))
-        key("spc")
-        witness("browser-restored", lambda im: tiles(im, mint, bg))
-        key("esc")
-        witness("browser-closed", lambda im: im.getpixel((176, 196)) != mint)
-        print("WEB: live VM frames, Space round trip and close PASS", flush=True)
-        return
+    def frame(im, enabled):
+        return (im.getpixel((200, 99)) == ((92, 154, 232) if enabled else (82, 97, 116))
+                and im.getpixel((128, 164)) == ((248, 250, 253) if enabled else (44, 46, 52)))
 
-    if mode == "wisp":
-        def frame(im, enabled):
-            return (im.getpixel((200, 99)) == ((92, 154, 232) if enabled else (82, 97, 116))
-                    and im.getpixel((128, 164)) == ((248, 250, 253) if enabled else (44, 46, 52)))
+    if mode in ("browser", "combined"):
+        combined = mode == "combined"
+        offset = 360 if combined else 0
+        bg, mint, orange = (20, 35, 56), (57, 213, 176), (255, 144, 72)
+
+        def tiles(im, left, right):
+            return (im.getpixel((offset + 176, 196)) == left and im.getpixel((offset + 336, 196)) == right
+                    and im.getpixel((offset + 256, 196)) == bg)
+
+        witness("browser", lambda im: tiles(im, mint, bg) and (not combined or frame(im, False)))
+        if combined:
+            drag(600, 130)
+        key("spc")
+        witness("browser-moved", lambda im: tiles(im, bg, orange) and (not combined or frame(im, False)))
+        if combined:
+            drag(230, 130)
+            key("spc")
+            witness("dinah-focused", lambda im: tiles(im, bg, orange) and frame(im, True))
+            drag(600, 130)
+        key("spc")
+        witness("browser-restored", lambda im: tiles(im, mint, bg) and (not combined or frame(im, True)))
+        key("esc")
+        witness("browser-closed", lambda im: im.getpixel((offset + 176, 196)) != mint
+                and (not combined or frame(im, True)))
+        print("WEB: live VM frames, Space round trip and close PASS", flush=True)
+        if not combined:
+            return
+        drag(230, 130)
+        key("spc")
+
+    if mode in ("wisp", "combined"):
         witness("dinah", lambda im: frame(im, False))
         drag(128, 164)
         go(500, 300)
@@ -356,7 +375,7 @@ def probe(qmp, vm, proof, work, mode, capture, deadline):
             raise RuntimeError(f"missing serial proofs: {missing}")
         time.sleep(0.1)
 
-    if mode in ("apps", "wisp", "browser"):
+    if mode in ("apps", "wisp", "browser", "combined"):
         exercise_apps(qmp, vm, proof, work, deadline, mode)
         qmp.command("quit")
         if vm.wait(timeout=5) != 0:
