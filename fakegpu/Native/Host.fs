@@ -86,6 +86,8 @@ type ClockNowFn = delegate of nativeint -> int64
 type TimerArmFn = delegate of nativeint * int64 -> unit
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type ApertureRunFn = delegate of nativeint * uint64 * uint64 * uint64 -> unit
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type LmemDiscardFn = delegate of nativeint * uint64 * uint64 -> unit
 
 /// The host callbacks, bound once at create (the fakegpu_host struct itself
 /// does not need to outlive fakegpu_create; `opaque` does).
@@ -135,16 +137,14 @@ type HostOptions =
       Bar4Io: bool }
 
 module HostOptions =
-    /// ADL-S revid 0x0C = GT D0 / display C0 (i915 intel_step.c adls_revids),
-    /// the production stepping lspci shows on real UHD 770 ("rev 0c").
-    [<Literal>]
-    let DefaultRevision = 0x0Cuy
+    // The default revision is the platform's production revid
+    // (PlatformDesc.PciRevision: ADL-S/ADL-P 0x0C, TGL 0x01).
     let private valueFlags =
         set [ "--socket"; "--size"; "--bar1-size"; "--bar2-size"; "--bar3-size"; "--bar4-size"; "--bar5-size"
               "--timeout"; "--proof"; "--vendor"; "--device"; "--max-message"; "--max-xfer"; "--max-fds"
               "--trace-limit"; "--irq-intx-count"; "--irq-msi-count"; "--model"
               "--trace-jsonl"; "--trace-jsonl-hash-over"; "--dma-snapshot-dir"; "--dma-snapshot-max-pages"
-              "--ppm"; "--vfu-dma-layout"; "--width"; "--height"; "--amdgpu-vram-mb"; "--revision" ]
+              "--ppm"; "--vfu-dma-layout"; "--width"; "--height"; "--amdgpu-vram-mb"; "--revision"; "--platform" ]
 
     let parse (argv: string[]) : HostOptions =
         let values = Dictionary<string, string>()
@@ -164,7 +164,9 @@ module HostOptions =
         { TraceJsonl = get "--trace-jsonl"
           TraceJsonlHashOver = get "--trace-jsonl-hash-over" |> Option.map (ModelOptions.parseInt >> int) |> Option.defaultValue -1
           DmaSnapshotDir = get "--dma-snapshot-dir"
-          Revision = get "--revision" |> Option.map (ModelOptions.parseInt >> byte) |> Option.defaultValue DefaultRevision
+          Revision =
+            get "--revision" |> Option.map (ModelOptions.parseInt >> byte)
+            |> Option.defaultValue (Platform.ofName (ModelOptions.parse argv).Platform).PciRevision
           Bar4Io = argv |> Array.contains "--bar4-io" }
 
 // ---------------------------------------------------------------- JSONL trace
@@ -402,7 +404,15 @@ type NativeHost(fns: HostFns, argv: string[]) =
         opts.Proof |> Option.map (fun p -> if File.Exists p then File.GetLastWriteTimeUtc p else DateTime.MinValue)
     let bars = model.Bars |> List.filter (fun b -> b.Size > 0UL) |> Array.ofList
     let barSize i = bars |> Array.tryFind (fun b -> b.Index = i) |> Option.map (fun b -> b.Size) |> Option.defaultValue 0UL
-    let msiCapOff = 0x80
+    let intel = model :?> IntelGpuModel
+    let isDgfx = intel.State.Desc.IsDgfx
+    /// DG2: MSI at 0xAC as on the real part ([LSPCI] 56a5 "[ac] MSI").
+    let msiCapOff = if isDgfx then Dg2.MsiOff else 0x80
+    /// A discrete part reports its own stepping (Dg2.sku) unless --revision is given.
+    let revision = if isDgfx && not (Array.contains "--revision" argv) then (Dg2.sku opts).Revision else hopts.Revision
+    /// fsc_host_ext (draft 9 lmem_discard) and the host's LMEM backing.
+    let mutable lmemDiscard : LmemDiscardFn = null
+    let mutable extOpaque = 0n
     let msiCapLen = 0x18
     // fsc-intel-gpu (QEMU) always places its MSI capability at 0x80..0x97, with
     // or without --pci-msi-cap, so those reads are never the model's.
@@ -518,7 +528,7 @@ type NativeHost(fns: HostFns, argv: string[]) =
             for j in Option.toList jsonl do j.Close()
 
     member _.Model = model
-    member _.Revision = hopts.Revision
+    member _.Revision = revision
     member _.BarIsIo(index: int) = index = 4 && hopts.Bar4Io
     /// GMADR aperture runs for the host's RAM-alias fast path: maximal runs of
     /// BAR2 pages whose GGTT PTEs are valid system-memory PTEs pointing at
@@ -529,7 +539,14 @@ type NativeHost(fns: HostFns, argv: string[]) =
         let apSize = barSize 2
         let pages = int (min (apSize / 4096UL) (uint64 FakeGpu.Regs.I915_GGTT_SIZE / 8UL))
         let runs = System.Collections.Generic.List<struct (uint64 * uint64 * uint64)>()
-        if pages > 0 && barSize 0 >= uint64 (FakeGpu.Regs.I915_GGTT_BASE + FakeGpu.Regs.I915_GGTT_SIZE) then
+        if intel.State.Desc.HasMediaGt then
+            // MTL's BAR2 is not a GGTT aperture: a single fixed DSM alias.
+            // Using GGTT runs here would overwrite unrelated GT0 CT buffers
+            // when i915 copies the GSC image into stolen-local memory.
+            let start = FakeGpu.Mem.dsmOffset
+            if apSize > start && opts.StolenMb > 0 then
+                runs.Add(struct (start, opts.StolenBase, min (apSize - start) (FakeGpu.Mem.dsmSize opts)))
+        elif pages > 0 && barSize 0 >= uint64 (FakeGpu.Regs.I915_GGTT_BASE + FakeGpu.Regs.I915_GGTT_SIZE) then
             let buf = Array.zeroCreate<byte> (pages * 8)
             model.BarRead(0, uint64 FakeGpu.Regs.I915_GGTT_BASE, buf, 0, buf.Length)
             let fences =
@@ -566,10 +583,43 @@ type NativeHost(fns: HostFns, argv: string[]) =
                 fenceScanLogs <- fenceScanLogs + 1
                 Log.raw ("[vfio-fakegpu] aperture runs: " + string fences.Length + " fence(s) excluded from the RAM fast path")
         runs.ToArray()
-    member _.HasAperture = barSize 2 > 0UL && barSize 0 >= uint64 (FakeGpu.Regs.I915_GGTT_BASE + FakeGpu.Regs.I915_GGTT_SIZE)
+    member _.HasAperture = not isDgfx && barSize 2 > 0UL && barSize 0 >= uint64 (FakeGpu.Regs.I915_GGTT_BASE + FakeGpu.Regs.I915_GGTT_SIZE)
     /// (base, size) of the reported graphics stolen memory; size 0 = none.
-    member _.Stolen = (opts.StolenBase, (if opts.StolenMb > 0 then uint64 opts.StolenMb * 0x100000UL else 0UL))
+    member _.Stolen = (opts.StolenBase, FakeGpu.Mem.dsmSize opts)
     member _.Clock = clock
+    member _.IsDgfx = isDgfx
+    member _.MsiCapOff = msiCapOff
+
+    /// fsc_host_ext: only lmem_discard (v9, offset 72) is used here.
+    member _.AttachExt(p: nativeint) =
+        let size = Marshal.ReadInt32(p, 0)
+        if size >= 80 then
+            extOpaque <- Marshal.ReadIntPtr(p, 32)
+            let f = Marshal.ReadIntPtr(p, 72)
+            if f <> 0n then lmemDiscard <- Marshal.GetDelegateForFunctionPointer<LmemDiscardFn> f
+
+    /// fakegpu_lmem_desc fields: (bar, lmem size, reset BAR size, rebar sizes,
+    /// rebar offset); None without LMEM.
+    member _.LmemInfo =
+        if not isDgfx then None
+        else
+            let lmem = (Dg2.sku opts).LmemSize
+            // REBAR: 256 MiB .. the power of two covering LMEM ([LSPCI]
+            // A380 6 GiB: 256MB..8GB).
+            let mutable top = 28
+            while (1UL <<< top) < lmem do top <- top + 1
+            let sizes = if opts.Rebar then (((1UL <<< (top - 20 + 1)) - 1UL) &&& ~~~((1UL <<< 8) - 1UL)) else 0UL
+            Some(struct (2, lmem, opts.Bar2Size, sizes, Dg2.RebarOff))
+
+    member _.LmemAttach(ptr: nativeint, size: uint64) =
+        let discard (off: uint64) (len: uint64) =
+            if isNull lmemDiscard then false
+            else lmemDiscard.Invoke(extOpaque, off, len); true
+        Log.line ("lmem attach size=" + Log.hex size)
+        intel.AttachLmem(FakeGpu.Dg2.PtrLmem(ptr, size, discard))
+
+    member _.LmemBarResized(bar: int, size: uint64) =
+        Log.line ("lmem bar" + string bar + " resized to " + Log.hex size)
     member _.Bars = bars
 
     member _.ConfigRead(off: int, len: int) : uint32 voption =

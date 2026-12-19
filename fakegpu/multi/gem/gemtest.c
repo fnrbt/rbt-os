@@ -223,7 +223,7 @@ static void t_fence(void) {
     bo_free(&bb); bo_free(&bb2); bo_free(&data);
 }
 
-/* gem_blits-style: XY_SRC_COPY + XY_FAST_COPY (linear/X/Y) + XY_COLOR on bcs vs a CPU reference */
+/* GEM blits: XY_SRC_COPY, XY_FAST_COPY (linear/X/Y), XY_COLOR and XY_FAST_COLOR, checked on the CPU. */
 static uint64_t tile_off(int tiling, int pitch, int xb, int y) {
     if (tiling == 1) return (uint64_t)(y / 8) * pitch * 8 + (xb / 512) * 4096 + (y % 8) * 512 + xb % 512;
     if (tiling == 2) return (uint64_t)(y / 32) * pitch * 32 + (xb / 128) * 4096 + (xb % 128 / 16) * 512 + (y % 32) * 16 + xb % 16;
@@ -252,22 +252,32 @@ static void t_blit(void) {
     b[k++] = (2u << 29) | (0x50u << 22) | (3u << 20) | 5;
     b[k++] = (3u << 24) | (0xF0u << 16) | P; b[k++] = (20u << 16) | 10; b[k++] = (40u << 16) | 30;
     b[k++] = (uint32_t)A_DST; b[k++] = 0; b[k++] = 0x13579BDFu;
+    /* 5. Gen12 fast fill in a different, non-aligned rect (same packet as native BCS). */
+    b[k++] = (2u << 29) | (0x44u << 22) | (2u << 19) | 9;
+    b[k++] = (P - 1) | (4u << 21);
+    b[k++] = (43u << 16) | 17; b[k++] = (62u << 16) | 48;
+    b[k++] = (uint32_t)A_DST; b[k++] = 0; b[k++] = 0;
+    b[k++] = 0x24468ACEu; b[k++] = 0; b[k++] = 0; b[k++] = 0;
     b[k++] = MI_FLUSH_DW | 2; b[k++] = 0; b[k++] = 0; b[k++] = 0;
     b[k++] = MI_BBE;
     struct bo *o[] = { &src, &tmp, &tmp2, &dst, &bb };
     int r = exec(o, 5, I915_EXEC_BLT, 0, NULL);
     int w = r ? r : wait_bo(&bb, 5000000000ll);
-    long ybad = 0, xbad = 0, dbad = 0;
+    long ybad = 0, xbad = 0, dbad = 0, cbad = 0;
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
         uint32_t v = src.map[y * P / 4 + x];
         int in = x >= 10 && x < 30 && y >= 20 && y < 40;
+        int fast = x >= 17 && x < 48 && y >= 43 && y < 62;
         if (tmp.map[tile_off(2, P, 4 * x, y) / 4] != v) ybad++;
         if (tmp2.map[tile_off(1, P, 4 * x, y) / 4] != v) xbad++;
-        if (dst.map[y * P / 4 + x] != (in ? 0x13579BDFu : v)) dbad++;
+        if (fast) {
+            if (dst.map[y * P / 4 + x] != 0x24468ACEu) cbad++;
+        } else if (dst.map[y * P / 4 + x] != (in ? 0x13579BDFu : v)) dbad++;
     }
     result("blit-fast-copy-linear-to-y@bcs0", !r && !w && ybad == 0, "exec=%d wait=%d bad=%ld", r, w, ybad);
     result("blit-fast-copy-y-to-x@bcs0", !r && !w && xbad == 0, "bad=%ld", xbad);
     result("blit-src-copy-x-to-linear+color@bcs0", !r && !w && dbad == 0, "bad=%ld", dbad);
+    result("blit-fast-color-linear@bcs0", !r && !w && cbad == 0, "bad=%ld", cbad);
     bo_free(&bb); bo_free(&src); bo_free(&tmp); bo_free(&tmp2); bo_free(&dst);
 }
 

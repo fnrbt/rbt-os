@@ -3,7 +3,8 @@
 ///   unit pending = IIR & IER            (IER gates propagation)
 ///   DISPLAY_INT_CTL status bits = pending units (live, read-only)
 ///   GFX_MSTR_IRQ.DISPLAY = INT_CTL.ENABLE && any unit pending (live)
-///   interrupt output = MSTR.MASTER_IRQ && MSTR.DISPLAY; MSI on 0->1.
+///   interrupt output = master enable && (display pending || GT pending);
+///   MSI on 0->1.
 module FakeGpu.Irq
 
 open FakeGpu.Regs
@@ -34,16 +35,30 @@ let displayPending (g: Gpu) =
 let gtBanks (g: Gpu) =
     (if g.U32 0x190018 <> 0u then 1u else 0u) ||| (if g.U32 0x19001C <> 0u then 2u else 0u)
 
+/// DG1_MSTR_TILE_INTR: bit 31 is the master enable, bit 0 is tile 0 pending.
+let DG1_MSTR_TILE_INTR = 0x190008
+let private DG1_MSTR_IRQ = 0x80000000u
+
+/// i915 uses dg1_irq_handler on graphics 12.10+, including integrated MTL.
+let masterUnit (g: Gpu) = g.Desc.IsDgfx || g.Desc.GraphicsVer >= 1210
+
+let unitPending (g: Gpu) = displayPending g || gtBanks g <> 0u
+
 let mstrRead (g: Gpu) =
-    (g.U32 I915_GEN11_GFX_MSTR_IRQ &&& I915_GEN11_MASTER_IRQ_BIT)
+    (if masterUnit g then 0u else g.U32 I915_GEN11_GFX_MSTR_IRQ &&& I915_GEN11_MASTER_IRQ_BIT)
     ||| (if displayPending g then I915_GEN11_DISPLAY_IRQ_BIT else 0u)
     ||| gtBanks g
 
+/// DG1_MSTR_TILE_INTR read: the enable plus the live tile-0 level.
+let tileRead (g: Gpu) =
+    (g.U32 DG1_MSTR_TILE_INTR &&& DG1_MSTR_IRQ) ||| (if unitPending g then 1u else 0u)
+
 /// Re-evaluate the interrupt output; fire an MSI on a rising edge.
 let updateLine (g: Gpu) =
-    let level =
-        g.U32 I915_GEN11_GFX_MSTR_IRQ &&& I915_GEN11_MASTER_IRQ_BIT <> 0u
-        && (displayPending g || gtBanks g <> 0u)
+    let enabled =
+        if masterUnit g then g.U32 DG1_MSTR_TILE_INTR &&& DG1_MSTR_IRQ <> 0u
+        else g.U32 I915_GEN11_GFX_MSTR_IRQ &&& I915_GEN11_MASTER_IRQ_BIT <> 0u
+    let level = enabled && unitPending g
     if level && not g.IrqLine then
         g.IrqCount <- g.IrqCount + 1L
         g.TriggerIrq()
@@ -69,5 +84,13 @@ let intCtlWrite (g: Gpu) (v: uint32) =
     updateLine g
 
 let mstrWrite (g: Gpu) (v: uint32) =
-    g.Put(I915_GEN11_GFX_MSTR_IRQ, v &&& I915_GEN11_MASTER_IRQ_BIT)
+    // On master-unit platforms i915 writes back status here to ack the unit;
+    // pending levels come from the subordinate units, not this write.
+    if not (masterUnit g) then g.Put(I915_GEN11_GFX_MSTR_IRQ, v &&& I915_GEN11_MASTER_IRQ_BIT)
+    updateLine g
+
+/// DG1_MSTR_TILE_INTR write: only the enable is writable (the tile bits are
+/// levels; writing them back is the ack and changes nothing).
+let tileWrite (g: Gpu) (v: uint32) =
+    g.Put(DG1_MSTR_TILE_INTR, v &&& DG1_MSTR_IRQ)
     updateLine g

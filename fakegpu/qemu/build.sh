@@ -24,6 +24,7 @@ source "$Q/qemu-version.sh"
 export TMPDIR="${TMPDIR_TRACKQ:-/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackQ}"
 mkdir -p "$TMPDIR"
 JOBS="${JOBS:-$(nproc)}"
+[[ "$JOBS" =~ ^[0-9]+$ ]] || { echo "[build.sh] JOBS=$JOBS is not a number" >&2; exit 2; }
 SRC="$Q/src"
 BUILD="$Q/build"
 PREFIX="$Q/prefix"          # symlink -> prefixes/<stamp> (configure --prefix)

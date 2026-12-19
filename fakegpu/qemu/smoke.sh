@@ -26,6 +26,12 @@
 #                GPE line aux-gpe=$GPE (default 7) handled by a per-run SSDT
 #                \_GPE._Lxx (-acpitable), fsc_platform_smoke module
 #   DEVOPTS=...  extra fsc-pci-model properties in MSIX mode (e.g. addr=05.0)
+#   DGPU=1       MSIX mode + local memory (ABI draft 9): stub with --lmem
+#                LMEM_MIB (512) behind a pcie-root-port on q35 (RP=0: on the
+#                root bus); before the module loads, the guest resizes BAR2
+#                through sysfs resourceN_resize to REBAR_TO (10 = 1 GiB; 13 =
+#                8 GiB), then fsc_msix_smoke checks BAR2 <-> model pointer,
+#                discard and the all-ones tail
 #   FW=ovmf      boot through OVMF (edk2 from the prefix) instead of SeaBIOS
 #   MACHINE=q35  machine type (default pc); on q35 the device is PCIe
 #                (express=auto), so 0x100+ extended config is reachable
@@ -44,19 +50,42 @@ SUFFIX=""; [[ "$MEMFD" = "1" ]] && SUFFIX="-memfd"
 NAME="${NAME:-smoke-$END$SUFFIX}"
 QP="${QPREFIX:-$Q/prefix}"   # QPREFIX: e.g. a b-built prefix (tools/build/b path qemu)
 MSIX="${MSIX:-0}"
+DGPU="${DGPU:-0}"
+RPARGS=()
+if [[ "$DGPU" = "1" ]]; then
+    MSIX=1; MACHINE="${MACHINE:-q35}"
+    REBAR_TO="${REBAR_TO:-10}"
+    MODPARAMS="lmem_bar_mib=$((1 << (REBAR_TO)))"
+    if [[ "${RP:-1}" = "1" ]]; then
+        DEVOPTS="bus=rp0${DEVOPTS:+,$DEVOPTS}"
+        RPARGS=(-device pcie-root-port,id=rp0,chassis=1,slot=1,pref64-reserve=16G
+                -global q35-pcihost.pci-hole64-size=64G)
+    fi
+    # sysfs resize needs the device without a driver: before insmod
+    LB=${LMEM_BAR:-2}; LL=$((LB + 1))     # the stub's LMEM BAR (64-bit: BAR2+3, as DG2)
+    GUEST_PRE='for d in $(grep -l 0x00fc /sys/bus/pci/devices/*/device); do D=$(dirname $d); echo "[rebar] $(basename $D) sizes=$(cat $D/resource'$LB'_resize) before: $(sed -n '$LL'p $D/resource)"; if echo '"$REBAR_TO"' >$D/resource'$LB'_resize; then echo "[rebar] resize ok"; else echo "[rebar] resize FAILED"; fi; echo "[rebar] after: $(sed -n '$LL'p $D/resource)"; done'
+fi
 MULTI="${MULTI:-0}"
 MACHINE="${MACHINE:-pc}"
 GPU_ARGS="--bar0-size 0x1000000 --bar2-size 0x10000000 --period-ns 10000000"
-if [[ "$MACHINE" = q35 ]]; then GSI_A=19; GSI_B=18; else GSI_A=20; GSI_B=21; fi
+if [[ "$MACHINE" = q35 ]]; then GSI_A=19; GSI_B=18; GSI_A1=17; else GSI_A=20; GSI_B=21; GSI_A1=22; fi
 W="$ROOT/fakegpu/runs/Q-$NAME"
 MSIX_SO="$QP/lib/fakegpu/stub_msix_model.so"
 DEVARGS=()
 if [[ "$MULTI" = "1" ]]; then
     TMODS="fsc_smoke fsc_msix_smoke"; DEVID=0x4680; NMSIX=2
+    # draft 10 on q35: nicA serves 00:00.0 as an AMD root complex and owns a
+    # 4 MiB stolen range aliased into its BAR0
+    ALTGLOB=()
+    if [[ "$MACHINE" = q35 ]]; then
+        ALTARGS=" --hostcfg --stolen-mib 4"
+        ALTGLOB=(-global mch.x-alt-id=1022:1630:00 -global mch.x-alt-model=nicA)
+    fi
     DEVARGS=(-device "fsc-intel-gpu,id=gpu0,model=$QP/lib/fakegpu/stub_model.so,args=$GPU_ARGS"
              -netdev user,id=n0 -netdev user,id=n1
-             -device "fsc-pci-model,id=nicA,model=$MSIX_SO,netdev=n0,mac=52:54:00:fc:00:01,aux-gsi=$GSI_A,log=$W/model-nicA.log,args=--aux-gsi $GSI_A --aux-mmio 4"
-             -device "fsc-pci-model,id=nicB,model=$MSIX_SO,netdev=n1,mac=52:54:00:fc:00:02,aux-gsi=$GSI_B,log=$W/model-nicB.log,args=--aux-gsi $GSI_B")
+             -device "fsc-pci-model,id=nicA,model=$MSIX_SO,netdev=n0,mac=52:54:00:fc:00:01,aux-gsi=$GSI_A,aux-gsi1=$GSI_A1,log=$W/model-nicA.log,args=--aux-gsi $GSI_A --aux-gsi1 $GSI_A1 --aux-mmio 4${ALTARGS:-}"
+             -device "fsc-pci-model,id=nicB,model=$MSIX_SO,netdev=n1,mac=52:54:00:fc:00:02,aux-gsi=$GSI_B,log=$W/model-nicB.log,args=--aux-gsi $GSI_B"
+             "${ALTGLOB[@]}")
 elif [[ "${PLATFORM:-0}" = "1" ]]; then
     TMODS=fsc_platform_smoke; DEVID=0xnone; NMSIX=0
     GPE="${GPE:-7}"
@@ -66,14 +95,17 @@ elif [[ "${PLATFORM:-0}" = "1" ]]; then
 elif [[ "$MSIX" = "1" ]]; then
     TMODS=fsc_msix_smoke; DEVID=0x00fc; NMSIX=1
     MODEL="${MODEL:-$MSIX_SO}"
-    DEVARGS=(-netdev user,id=n0
-             -device "fsc-pci-model,model=$MODEL,netdev=n0,aux-gsi=$GSI_A${DEVOPTS:+,$DEVOPTS},args=${ARGS:---aux-gsi $GSI_A --aux-mmio 4}")
+    LMARGS=""; [[ "$DGPU" = "1" ]] && LMARGS=" --lmem ${LMEM_MIB:-512}"
+    DEVARGS=("${RPARGS[@]}" -netdev user,id=n0
+             -device "fsc-pci-model,model=$MODEL,netdev=n0,aux-gsi=$GSI_A${DEVOPTS:+,$DEVOPTS},args=${ARGS:---aux-gsi $GSI_A --aux-mmio 4$LMARGS}")
 else
     TMODS=fsc_smoke; DEVID=0x4680; NMSIX=0
     MODEL="${MODEL:-$QP/lib/fakegpu/stub_model.so}"
     DEVARGS=(-device "fsc-intel-gpu,model=$MODEL,args=${ARGS:-$GPU_ARGS}")
 fi
 TIMEOUT="${TIMEOUT:-180}"
+source "$ROOT/scripts/timescale.sh"
+ts_scale TIMEOUT
 NOMOD="${NOMOD:-0}"   # 1: don't load the test module (e.g. for a real model); no PASS check
 QEMU="$QP/bin/qemu-system-x86_64"
 if [[ -z "${ACCEL:-}" ]]; then
@@ -138,6 +170,7 @@ devmem \$((B0 + 0x4000)) 32 0x600dcafe
 echo "[smoke] devmem readback \$(devmem \$((B0 + 0x4000)) 32) magic=\$(devmem \$B0 32)"
 fi
 /bin/lspci.real -nn | sed 's/^/[lspci-all] /'
+${GUEST_PRE:-true}
 for t in $TMODS; do [ "$NOMOD" = "1" ] || insmod /mods/\$t.ko ${MODPARAMS:-}; done
 for t in $TMODS; do dmesg | grep -E "\$t" | sed 's/^/[dmesg] /'; grep \$t /proc/interrupts | sed 's/^/[interrupts] /'; done
 dmesg | grep -iE "ACPI.*(SSDT|GPE|error|warn)|_GPE" | sed 's/^/[acpi] /'
@@ -193,8 +226,10 @@ fi
 set +e; wait $QPID; rc=$?; set -e
 end=$(date +%s.%N)
 echo "qemu rc=$rc accel=$ACCEL end=$END memfd=$MEMFD elapsed=$(awk -v a=$start -v b=$end 'BEGIN{printf "%.1f", b-a}')s log=$LOG" | tee "$W/result.txt"
-grep -E '^\[(smoke|dmesg|interrupts|lspci|lspci-all|acpi|e820|iomem)\]|stub-model|stub-msix|stub-plat|fsc-intel-gpu|fsc-pci-model' "$LOG" | grep -v "^\[stub-model\] ctrl write" >"$W/summary.txt" || true
-if [[ "$NOMOD" = "1" ]]; then grep -q '^\[smoke\] done' "$LOG"; exit; fi
+grep -E '^\[(smoke|dmesg|interrupts|lspci|lspci-all|acpi|e820|iomem|rebar)\]|stub-model|stub-msix|stub-plat|fsc-intel-gpu|fsc-pci-model' "$LOG" | grep -v "^\[stub-model\] ctrl write" >"$W/summary.txt" || true
+# verdict for b's run retention (b prune slims PASS runs, keeps FAIL runs whole)
+verdict() { echo "CHECK: $([[ $1 = 0 ]] && echo PASS || echo FAIL)" >>"$W/summary.txt"; exit "$1"; }
+if [[ "$NOMOD" = "1" ]]; then grep -q '^\[smoke\] done' "$LOG"; verdict $?; fi
 cat "$W"/model-*.log >>"$W/summary.txt" 2>/dev/null || true
 ok=1
 if [[ "$NMSIX" -gt 0 ]]; then
@@ -202,6 +237,17 @@ if [[ "$NMSIX" -gt 0 ]]; then
     ns=$(cat "$LOG" "$W"/model-*.log 2>/dev/null | grep -c '\[stub-msix\] stop: .*PASS' || true)
     [[ "$np" = "$NMSIX" && "$ns" = "$NMSIX" ]] || ok=0
     ! grep -q 'fsc_msix_smoke: .*FAIL' "$LOG" || ok=0
+    if [[ "$DGPU" = "1" ]]; then
+        grep -q '^\[rebar\] resize ok' "$LOG" && grep -q 'fsc_msix_smoke: lmem ' "$LOG" || ok=0
+    fi
+    if [[ "$ACCEL" = tcg ]]; then   # PKG C-state MSRs (TCG only; KVM skips)
+        grep -q 'fsc_msix_smoke: pkgcst limit 10: ' "$LOG" || { echo "missing: pkgcst"; ok=0; }
+    fi
+    if [[ "$MULTI" = "1" && "$MACHINE" = q35 ]]; then     # draft 10
+        for pat in 'hostbr ok' 'stolen ok' 'aux line 1 GSI'; do
+            grep -q "fsc_msix_smoke: .*$pat" "$LOG" || { echo "missing: $pat"; ok=0; }
+        done
+    fi
 fi
 if [[ "$TMODS" = fsc_platform_smoke ]]; then
     grep -q 'fsc_platform_smoke: RESULT PASS' "$LOG" && grep -q '\[stub-plat\] stop: .*PASS' "$W"/model-ec0.log || ok=0
@@ -209,4 +255,4 @@ fi
 if [[ "$TMODS" == *fsc_smoke* && "$TMODS" != fsc_msix_smoke && "$TMODS" != fsc_platform_smoke ]]; then
     grep -q 'fsc_smoke: RESULT PASS' "$LOG" && grep -q '\[stub-model\] PASS' "$LOG" || ok=0
 fi
-[[ "$ok" = 1 ]]
+[[ "$ok" = 1 ]]; verdict $?

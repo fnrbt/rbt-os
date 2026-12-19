@@ -51,7 +51,16 @@ let isPipeDmc (g: Gpu) (reg: int) =
         || (reg >= 0x59000 && reg < 0x5B000) || (reg >= 0x5F000 && reg < 0x60000)
     else reg >= 0x90000 && reg < 0x98000
 
-let isDebugCounter (reg: int) = reg = DMC_DEBUG_DC5_COUNT || reg = DMC_DEBUG_DC6_COUNT || reg = DMC_DEBUG3
+/// Display 14+ and discrete parts keep the DMC debug counters in the DG1
+/// block (intel_dmc.c intel_dmc_debugfs_status_show): DG1_DMC_DEBUG_DC5_COUNT
+/// 0x134154, DG1_DMC_DEBUG3 (DC3CO count) 0x13415C; there is no DC6 counter.
+let DG1_DMC_DEBUG_DC5_COUNT = 0x134154
+let DG1_DMC_DEBUG3 = 0x13415C
+let private dg1Counters (g: Gpu) = g.Desc.DisplayVer >= 14 || g.Desc.IsDgfx
+
+let isDebugCounter (g: Gpu) (reg: int) =
+    if dg1Counters g then reg = DG1_DMC_DEBUG_DC5_COUNT || reg = DG1_DMC_DEBUG3
+    else reg = DMC_DEBUG_DC5_COUNT || reg = DMC_DEBUG_DC6_COUNT || reg = DMC_DEBUG3
 
 /// One of the event handler control registers (8 per DMC).
 let private isEvtCtl (g: Gpu) (reg: int) =
@@ -66,7 +75,7 @@ let private log (g: Gpu) (s: string) = g.Log("[vfio-fakegpu] i915 dmc " + s)
 
 /// Register write in the DMC storage.  Returns false if `reg` is not DMC.
 let write (g: Gpu) (reg: int) (old: uint32) (v: uint32) : bool =
-    if isDebugCounter reg then true             // firmware variables: not host-writable
+    if isDebugCounter g reg then true             // firmware variables: not host-writable
     elif isMain reg || isPipeDmc g reg then
         let v = if isEvtCtl g reg then v ||| (old &&& EVT_CTL_ENABLE) else v
         g.Put(reg, v)
@@ -79,7 +88,11 @@ let write (g: Gpu) (reg: int) (old: uint32) (v: uint32) : bool =
 
 /// Live read of DMC registers (debug counters).
 let read (g: Gpu) (reg: int) : uint32 option =
-    if reg = DMC_DEBUG_DC5_COUNT then Some g.Pm.Dc5Count
+    if dg1Counters g then
+        if reg = DG1_DMC_DEBUG_DC5_COUNT then Some g.Pm.Dc5Count
+        elif reg = DG1_DMC_DEBUG3 then Some 0u
+        else None
+    elif reg = DMC_DEBUG_DC5_COUNT then Some g.Pm.Dc5Count
     elif reg = DMC_DEBUG_DC6_COUNT then Some g.Pm.Dc6Count
     elif reg = DMC_DEBUG3 then Some 0u
     else None

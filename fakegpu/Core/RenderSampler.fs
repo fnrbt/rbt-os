@@ -30,7 +30,11 @@ type SamplerCtx =
       /// GPU VA of the stage's binding table.
       BindingTable: uint64
       /// Sampler state pointer (offset from DynamicStateBase) of the stage.
-      SamplerStatePointer: uint32 }
+      SamplerStatePointer: uint32
+      /// Reports a modelled-state gap the message hit (aux surface, anisotropic filter).
+      Note: string -> unit
+      /// AUX-TT / CCS walker of the address space (compressed textures).
+      Ccs: RenderCcs.Ccs }
 
 module Msg =
     let [<Literal>] Sample = 0
@@ -90,6 +94,8 @@ let private layout (mt: int) : P[] =
 /// Decoded SAMPLER_STATE (16 bytes).
 type SamplerState =
     { Disable: bool
+      /// Cube Surface Control Mode = OVERRIDE (seamless cube filtering).
+      CubeSeamless: bool
       MinFilter: int
       MagFilter: int
       MipFilter: int
@@ -110,6 +116,7 @@ let readSampler (mem: GtMem) (space: Space) (va: uint64) : SamplerState =
     let d i = BitConverter.ToUInt32(b, 4 * i)
     let s48 (v: uint32) (bits: int) = float32 ((int (v <<< (32 - bits))) >>> (32 - bits)) / 256.0f
     { Disable = d 0 &&& 0x8000_0000u <> 0u
+      CubeSeamless = d 1 &&& 1u <> 0u
       MinFilter = int ((d 0 >>> 14) &&& 7u)
       MagFilter = int ((d 0 >>> 17) &&& 7u)
       MipFilter = int ((d 0 >>> 20) &&& 3u)
@@ -183,8 +190,14 @@ let private newLane () =
 /// channel values, with channel select / sRGB applied by the caller.
 let private fetch (tm: TexMem) (s: Surf) (x: int) (y: int) (slice: int) (lod: int) (out: uint32[]) =
     let f = s.Fmt
-    if isNull f || f.Compressed then
+    if isNull f then
         out.[0] <- 0u; out.[1] <- 0u; out.[2] <- 0u; out.[3] <- 0u
+    elif f.Compressed then
+        // block-compressed: fetch the block holding the texel and decode it
+        let va = elementVa s (x / f.Bw) (y / f.Bh) slice lod
+        let b = tm.ReadElem(va, f.Cpp)
+        if not (RenderTexc.decodeTexel f.Name b (x % f.Bw) (y % f.Bh) out) then
+            out.[0] <- 0u; out.[1] <- 0u; out.[2] <- 0u; out.[3] <- 0u
     else
         let va =
             if s.Type = SurfType.Buffer then s.Base + uint64 (int64 x * int64 f.Cpp)
@@ -287,6 +300,24 @@ let send (ctx: SamplerCtx) (req: EuSharedSend) : byte[] =
             if req.Header && hdr 3 &&& ~~~0x1Fu <> 0u then uint64 (hdr 3 &&& ~~~0x1Fu)
             else uint64 ctx.SamplerStatePointer
         readSampler ctx.Mem ctx.Space (ctx.DynamicStateBase + ptr + 16UL * uint64 samplerIdx)
+    if surf.AuxMode <> 0 && not (RenderCcs.usesCcs surf.AuxMode) then ctx.Note ("tex_aux" + string surf.AuxMode)
+    // CCS: a block in the CLEAR state reads as the surface's clear colour
+    let ccsOn = RenderCcs.usesCcs surf.AuxMode && ctx.Ccs.Enabled && surf.Type <> SurfType.Buffer
+    if RenderCcs.usesCcs surf.AuxMode && not ctx.Ccs.Enabled then ctx.Note "tex_ccs_without_aux_table"
+    let clearTexel =
+        lazy (
+            let o = Array.zeroCreate<uint32> 4
+            if not (isNull surf.Fmt) then decode surf.Fmt (RenderCcs.clearBytes ctx.Mem ctx.Space surf) 0 o
+            o)
+    if not (isNull surf.Fmt) && surf.Fmt.Compressed && not (RenderTexc.supported surf.Fmt.Name) then
+        ctx.Note ("tex_format_" + surf.Fmt.Name)
+    if isNull surf.Fmt && surf.Type <> SurfType.Null then ctx.Note ($"tex_format_0x{surf.FormatId:x}")
+    let fetch (tm: TexMem) (s: Surf) (x: int) (y: int) (slice: int) (lod: int) (out: uint32[]) =
+        if ccsOn && not (isNull s.Fmt) && not s.Fmt.Compressed
+           && ctx.Ccs.State(elementVa s x y slice lod) = RenderCcs.Clear then
+            Array.blit clearTexel.Value 0 out 0 4
+        else fetch tm s x y slice lod out
+    if samp.MinFilter = 2 || samp.MagFilter = 2 then ctx.Note "sampler_aniso"
     let fmt = surf.Fmt
     let isInt = not (isNull fmt) && fmt.IsInt
     let srgb = not (isNull fmt) && fmt.Srgb && not samp.SrgbDecodeSkip
@@ -304,8 +335,27 @@ let send (ctx: SamplerCtx) (req: EuSharedSend) : byte[] =
     let isCube = surf.Type = SurfType.Cube
     let is1D = surf.Type = SurfType.S1D
     // fetch a texel with wrap / border handling for level lv
+    let seamless = surf.Type = SurfType.Cube && samp.CubeSeamless
     let texel (x: int) (y: int) (z: int) (slice: int) (lv: int) (out: uint32[]) =
         let w, h, d = lodSize surf lv
+        // seamless cube: a texel off the face edge is the neighbouring face's
+        // texel in that direction (the texel centre's direction re-projected)
+        let x, y, slice =
+            if seamless && (x < 0 || y < 0 || x >= w || y >= h) then
+                let sc = 2.0f * (float32 x + 0.5f) / float32 w - 1.0f
+                let tc = 2.0f * (float32 y + 0.5f) / float32 h - 1.0f
+                let face = slice % 6
+                let dx, dy, dz =
+                    match face with
+                    | 0 -> 1.0f, -tc, -sc
+                    | 1 -> -1.0f, -tc, sc
+                    | 2 -> sc, 1.0f, tc
+                    | 3 -> sc, -1.0f, -tc
+                    | 4 -> sc, -tc, 1.0f
+                    | _ -> -sc, -tc, -1.0f
+                let f2, s2, t2 = cubeFace dx dy dz
+                max 0 (min (w - 1) (int (floor (s2 * float32 w)))), max 0 (min (h - 1) (int (floor (t2 * float32 h)))), slice - face + f2
+            else x, y, slice
         let xi = wrapIdx samp.Wrap.[0] x w
         let yi = if is1D then 0 else wrapIdx samp.Wrap.[1] y h
         let zi = if is3D then wrapIdx samp.Wrap.[2] z d else 0
@@ -468,7 +518,8 @@ let send (ctx: SamplerCtx) (req: EuSharedSend) : byte[] =
                     elif not is3D then
                         slice <- int (Math.Round(float x.R))
                         if not surf.IsArray then slice <- 0
-                    let slice = max 0 (min (surf.Depth - 1) slice)
+                    // a cube surface's Depth counts cubes (6 faces each), not faces
+                    let slice = max 0 (min ((if isCube then 6 * surf.Depth else surf.Depth) - 1) slice)
                     let lam = lodOf l
                     let gather = mt = Msg.Gather4 || mt = Msg.Gather4C || mt = Msg.Gather4Po || mt = Msg.Gather4PoC
                     if gather then

@@ -35,6 +35,8 @@ mkdir -p "$WORKDIR"; WORKDIR="$(cd "$WORKDIR" && pwd)"
 MODEL="${MODEL:-$N/bin/Release/net10.0/linux-x64/publish/libfakegpu_model.so}"
 QEMU="${QEMU:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
 TIMEOUT="${TIMEOUT:-900}"
+source "$ROOT/scripts/timescale.sh"
+ts_scale TIMEOUT
 VERDICT="${VERDICT:-strict}"
 HOLD_WAIT="${HOLD_WAIT:-600}"
 if [[ -z "${ACCEL:-}" ]]; then
@@ -125,7 +127,7 @@ mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
 if [ -d /sys/kernel/debug/dri/0 ]; then
     echo "[probe] dri debugfs files:"
     ls /sys/kernel/debug/dri/0 2>/dev/null || true
-    for f in /sys/kernel/debug/dri/0/state /sys/kernel/debug/dri/0/i915_display_info /sys/kernel/debug/dri/0/i915_gem_framebuffer /sys/kernel/debug/dri/0/framebuffer /sys/kernel/debug/dri/0/i915_gem_objects /sys/kernel/debug/dri/0/i915_gem_gtt; do
+    for f in /sys/kernel/debug/dri/0/i915_pri_wm_latency /sys/kernel/debug/dri/0/i915_sseu_status /sys/kernel/debug/dri/0/state /sys/kernel/debug/dri/0/i915_display_info /sys/kernel/debug/dri/0/i915_gem_framebuffer /sys/kernel/debug/dri/0/framebuffer /sys/kernel/debug/dri/0/i915_gem_objects /sys/kernel/debug/dri/0/i915_gem_gtt; do
         if [ -r "\$f" ]; then echo "[probe] debug \$(basename "\$f"):"; head -n 120 "\$f" 2>/dev/null || true; fi
     done
 fi

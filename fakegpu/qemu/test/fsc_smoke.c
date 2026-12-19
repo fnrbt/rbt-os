@@ -35,8 +35,19 @@ static int failures;
 	else { failures++; pr_info("fsc_smoke: FAIL " fmt "\n", ##__VA_ARGS__); } \
 } while (0)
 
+static void __iomem *irq_bar0;  /* CTRL_IRQS: tells our interrupts from a shared line's */
+static u32 irq_seen;
+
 static irqreturn_t fsc_irq(int irq, void *dev)
 {
+	/* The INTx line can be shared (pci=nomsi; under KVM other devices'
+	 * interrupts arrive here too).  Count only calls where the device's
+	 * raised counter moved, so "handled <= raised" holds. */
+	u32 n = ioread32(irq_bar0 + CTRL_IRQS);
+
+	if (n == irq_seen)
+		return IRQ_NONE;
+	irq_seen = n;
 	atomic_inc(&irq_count);
 	return IRQ_HANDLED;
 }
@@ -100,6 +111,8 @@ static int fsc_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	CHECK(nvec == 1, "pci_alloc_irq_vectors(MSI|INTX) = %d (msi=%d)", nvec, pdev->msi_enabled);
 	if (nvec < 1)
 		return -ENODEV;
+	irq_bar0 = bar0;
+	irq_seen = ioread32(bar0 + CTRL_IRQS);
 	rc = request_irq(pci_irq_vector(pdev, 0), fsc_irq, IRQF_SHARED, "fsc_smoke", pdev);
 	CHECK(rc == 0, "request_irq(%d) rc=%d", pci_irq_vector(pdev, 0), rc);
 	pci_read_config_word(pdev, pdev->msi_cap + PCI_MSI_FLAGS, &msi_ctl);

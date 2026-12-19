@@ -44,6 +44,10 @@ type RState() =
     member val Draws = 0L with get, set
     member val Prims = 0L with get, set
     member val Pixels = 0L with get, set
+    /// Unmodelled state the current draw uses (gap name -> first detail).
+    member val DrawGaps = System.Collections.Generic.Dictionary<string, string>()
+    /// Draws that used each gap.
+    member val GapDraws = System.Collections.Generic.Dictionary<string, int64>()
     member val PsThreads = 0L with get, set
     member val VsThreads = 0L with get, set
     member val LogCount = 0 with get, set
@@ -99,9 +103,12 @@ type Vtx =
       mutable Y: float32
       mutable Z: float32
       /// 1/w (perspective) of the clip-space position.
-      mutable InvW: float32 }
+      mutable InvW: float32
+      /// Point sprite texture coordinate at this (point corner) vertex.
+      mutable S: float32
+      mutable T: float32 }
 
-let private vtxOf (vue: uint32[]) = { Vue = vue; X = 0.0f; Y = 0.0f; Z = 0.0f; InvW = 1.0f }
+let private vtxOf (vue: uint32[]) = { Vue = vue; X = 0.0f; Y = 0.0f; Z = 0.0f; InvW = 1.0f; S = 0.0f; T = 0.0f }
 
 // ---------------------------------------------------------- draw context --
 
@@ -127,7 +134,9 @@ type private Draw =
       Mem: GtMem
       Space: Space
       Log: string -> unit
-      Tm: TexMem }
+      Tm: TexMem
+      /// AUX-TT / CCS of this engine's address space.
+      Ccs: RenderCcs.Ccs }
 
 let private pkt (d: Draw) (name: string) (i: int) =
     let p = d.St.Pkt name
@@ -135,6 +144,10 @@ let private pkt (d: Draw) (name: string) (i: int) =
 
 /// Binding table base for a stage (binding table pointer from
 /// 3DSTATE_BINDING_TABLE_POINTERS_*).
+/// Note that the current draw uses state the model does not implement.
+let private gap (d: Draw) (name: string) (detail: string) =
+    if not (d.St.DrawGaps.ContainsKey name) then d.St.DrawGaps.[name] <- detail
+
 /// Binding table offset from a 3DSTATE_BINDING_TABLE_POINTERS_* dword 1.
 /// With the binding table pool enabled (Gfx11-12.0), bits 20:5 hold the
 /// offset from the pool base shifted right by 3; without the pool, bits
@@ -337,7 +350,7 @@ let private runVs (d: Draw) (vues: ResizeArray<uint32[]>) : int64 =
     let sctx : RenderSampler.SamplerCtx =
         { Mem = d.Mem; Space = d.Space; SurfaceStateBase = d.Cs.SurfaceStateBase; DynamicStateBase = d.Cs.DynamicStateBase
           BindlessSurfaceStateBase = d.Cs.BindlessSurfaceStateBase; BindlessSamplerStateBase = d.Cs.BindlessSamplerStateBase
-          BindingTable = bindingTableVa d btPtr; SamplerStatePointer = sampPtr }
+          BindingTable = bindingTableVa d btPtr; SamplerStatePointer = sampPtr; Note = (fun n -> gap d n ""); Ccs = d.Ccs }
     es.SharedFunctions <-
         { new IEuSharedFunctions with
             member _.Send req =
@@ -421,6 +434,28 @@ let private clipPoly (poly: uint32[] list) (planes: (float32 * float32 * float32
                     out.Add nv
             cur <- List.ofSeq out
     cur
+
+/// Clip a line segment (clip-space VUEs) against the planes; None if it is
+/// entirely outside.
+let private clipSeg (a: uint32[]) (b: uint32[]) (planes: (float32 * float32 * float32 * float32) list) =
+    let mutable t0, t1 = 0.0f, 1.0f
+    let mutable keep = true
+    for (pa, pb, pc, pe) in planes do
+        if keep then
+            let dist (v: uint32[]) = pa * fbits v.[4] + pb * fbits v.[5] + pc * fbits v.[6] + pe * fbits v.[7]
+            let da, db = dist a, dist b
+            if da < 0.0f && db < 0.0f then keep <- false
+            elif da < 0.0f then t0 <- max t0 (da / (da - db))
+            elif db < 0.0f then t1 <- min t1 (da / (da - db))
+    if not keep || t0 > t1 then None
+    else
+        let at (t: float32) =
+            if t = 0.0f then a elif t = 1.0f then b
+            else
+                let nv = Array.init a.Length (fun k -> ubits (fbits a.[k] + t * (fbits b.[k] - fbits a.[k])))
+                for k in 0 .. 3 do nv.[k] <- a.[k]
+                nv
+        Some (at t0, at t1)
 
 // ---------------------------------------------------------- output merger --
 
@@ -516,7 +551,9 @@ type private DepthBuf =
       Stencil: Surf option
       StencilWrite: bool
       Lod: int
-      MinArray: int }
+      MinArray: int
+      /// HiZ buffer when 3DSTATE_DEPTH_BUFFER enables it: base, pitch, QPitch (HiZ rows).
+      Hiz: (uint64 * int * int) option }
 
 let private depthSurf (d: Draw) : DepthBuf =
     let db = d.St.Pkt "3DSTATE_DEPTH_BUFFER"
@@ -544,9 +581,15 @@ let private depthSurf (d: Draw) : DepthBuf =
     let ss, swr =
         if isNull sb || sb.Length < 8 || bits sb.[1] 31 29 = 7u then None, false
         else Some (mk sb 0x140 1 16 8 0x1FFFFu 6), bit sb.[1] 28
-    { Surf = ds; Fmt = fmt; Write = wr; Stencil = ss; StencilWrite = swr; Lod = lod; MinArray = minA }
+    { Surf = ds; Fmt = fmt; Write = wr; Stencil = ss; StencilWrite = swr; Lod = lod; MinArray = minA
+      Hiz =
+        let h = d.St.Pkt "3DSTATE_HIER_DEPTH_BUFFER"
+        if ds.IsNone || not (bit db.[1] 22) || isNull h || h.Length < 5 then None
+        else
+            let hb = addr64 h.[2] h.[3]
+            if hb = 0UL then None else Some (hb, int (h.[1] &&& 0x1FFFFu) + 1, int (bits h.[4] 14 0)) }
 
-let private readDepth (d: Draw) (db: DepthBuf) (s: Surf) (x: int) (y: int) (slice: int) =
+let private readDepthRaw (d: Draw) (db: DepthBuf) (s: Surf) (x: int) (y: int) (slice: int) =
     let va = elementVa s x y (slice + db.MinArray) db.Lod
     let b = d.Tm.ReadElem(va, if db.Fmt = 5 then 2 else 4)
     match db.Fmt with
@@ -554,7 +597,7 @@ let private readDepth (d: Draw) (db: DepthBuf) (s: Surf) (x: int) (y: int) (slic
     | 3 -> float32 (float (BitConverter.ToUInt32(b, 0) &&& 0xFFFFFFu) / 16777215.0)
     | _ -> float32 (float (BitConverter.ToUInt16(b, 0)) / 65535.0)
 
-let private writeDepth (d: Draw) (db: DepthBuf) (s: Surf) (x: int) (y: int) (slice: int) (z: float32) =
+let private writeDepthRaw (d: Draw) (db: DepthBuf) (s: Surf) (x: int) (y: int) (slice: int) (z: float32) =
     let va = elementVa s x y (slice + db.MinArray) db.Lod
     let z = if Single.IsNaN z then 0.0f else z
     match db.Fmt with
@@ -566,6 +609,62 @@ let private writeDepth (d: Draw) (db: DepthBuf) (s: Surf) (x: int) (y: int) (sli
     | _ ->
         let v = uint16 (Math.Round(float (max 0.0f (min 1.0f z)) * 65535.0))
         d.Tm.WriteElem(va, BitConverter.GetBytes v, 2)
+
+// ------------------------------------------------------------------ HiZ --
+//
+// The HiZ buffer holds one 16-byte element per 8x4 pixel block of the depth
+// surface (Mesa isl: ISL_FORMAT_HIZ, Y-tiled; array slices QPitch rows
+// apart).  The model keeps just the state the guest can observe: whether a
+// block is fast-cleared.  A cleared block reads as the *current*
+// 3DSTATE_CLEAR_PARAMS depth value (iris changes the clear value without a
+// new WM_HZ_OP when the slice is already cleared, iris_clear.c
+// fast_clear_depth); depth writes, depth resolves and partial clears fill
+// it into the depth surface first.  Intel's HiZ encoding is undocumented: a
+// cleared block carries the model's marker in its first dword, anything else
+// means "the depth surface holds the data".
+
+let private HizClear = 0x5A49484Du
+
+let private hizVa (db: DepthBuf) (s: Surf) (x: int) (y: int) (slice: int) =
+    match db.Hiz with
+    | None -> 0UL
+    | Some (hb, hp, hq) ->
+        let ox, oy = lodOffset s db.Lod
+        let bx = (x + ox) / 8
+        let by = (y + oy) / 4 + (slice + db.MinArray) * hq
+        hb + uint64 (tiledOffset Tile.Y hp (int64 bx * 16L) (int64 by))
+
+let private hizIsClear (d: Draw) (va: uint64) = va <> 0UL && d.Mem.Read32(d.Space, va) = HizClear
+
+let private hizMark (d: Draw) (va: uint64) (clear: bool) =
+    if va <> 0UL then d.Mem.Write(d.Space, va, BitConverter.GetBytes(if clear then HizClear else 0u), 0, 4) |> ignore
+
+let private clearDepthValue (d: Draw) = fbits (pkt d "3DSTATE_CLEAR_PARAMS" 1)
+
+/// Fill the cleared 8x4 block holding (x, y) with the clear depth and unmark it.
+let private hizMaterialize (d: Draw) (db: DepthBuf) (s: Surf) (x: int) (y: int) (slice: int) (va: uint64) =
+    let w, h, _ = lodSize s db.Lod
+    let cv = clearDepthValue d
+    let x0, y0 = x / 8 * 8, y / 4 * 4
+    for yy in y0 .. min (h - 1) (y0 + 3) do
+        for xx in x0 .. min (w - 1) (x0 + 7) do writeDepthRaw d db s xx yy slice cv
+    hizMark d va false
+
+let private readDepth (d: Draw) (db: DepthBuf) (s: Surf) (x: int) (y: int) (slice: int) =
+    if db.Hiz.IsSome && hizIsClear d (hizVa db s x y slice) then
+        // as the depth surface would hold it
+        let cv = clearDepthValue d
+        match db.Fmt with
+        | 1 -> cv
+        | 3 -> float32 (Math.Round(float (max 0.0f (min 1.0f cv)) * 16777215.0) / 16777215.0)
+        | _ -> float32 (Math.Round(float (max 0.0f (min 1.0f cv)) * 65535.0) / 65535.0)
+    else readDepthRaw d db s x y slice
+
+let private writeDepth (d: Draw) (db: DepthBuf) (s: Surf) (x: int) (y: int) (slice: int) (z: float32) =
+    if db.Hiz.IsSome then
+        let va = hizVa db s x y slice
+        if hizIsClear d va then hizMaterialize d db s x y slice va
+    writeDepthRaw d db s x y slice z
 
 /// Depth bounds / stencil / depth test for one pixel; applies stencil and
 /// depth writes.  Returns true if the pixel passes.
@@ -723,14 +822,22 @@ let private rtWrite (d: Draw) (btVa: uint64) (th: PsThread) (db: DepthBuf) (late
             let alphaFunc = int (bits bs0 26 24)
             let alphaRef = fbits (d.Mem.Read32(d.Space, ccVa + 4UL))
             let a2one = bit bs0 29
-            // fast clear: the PS output is replaced by the surface clear colour
+            // fast clear / resolve ops: 3DSTATE_PS dw6 Fast Clear Enable (8),
+            // Render Target Resolve Type (7:6).  Mesa: fast clear = enable;
+            // ambiguate = enable + FAST_CLEAR_0; partial / full resolve.
             let ps = d.St.Pkt "3DSTATE_PS"
-            let fastClear = not (isNull ps) && bit ps.[6] 8
-            let resolve = not (isNull ps) && bits ps.[6] 7 6 <> 0u
-            let clearColor =
-                if fastClear && rt.ClearValueAddrEnable then
-                    Array.init 4 (fun i -> d.Mem.Read32(d.Space, rt.ClearValueAddr + 4UL * uint64 i))
-                else null
+            let fcEn = not (isNull ps) && bit ps.[6] 8
+            let rType = if isNull ps then 0 else int (bits ps.[6] 7 6)
+            // 0 draw, 1 fast clear, 2 ambiguate, 3 partial resolve, 4 full resolve
+            let op = if fcEn && rType = 2 then 2 elif fcEn then 1 elif rType = 1 then 3 elif rType = 3 then 4 else 0
+            let fastClear = op = 1
+            let resolve = op >= 2
+            let ccsOn = RenderCcs.usesCcs rt.AuxMode && d.Ccs.Enabled
+            let clearRaw =
+                if rt.ClearValueAddrEnable then Array.init 4 (fun i -> d.Mem.Read32(d.Space, rt.ClearValueAddr + 4UL * uint64 i))
+                else Array.zeroCreate 4
+            // without a CCS a fast clear can only write the colour itself
+            let clearColor = if fastClear && not ccsOn then clearRaw else null
             let clampF (x: float32) =
                 match clampRange with
                 | 0 -> max 0.0f (min 1.0f x)
@@ -743,12 +850,50 @@ let private rtWrite (d: Draw) (btVa: uint64) (th: PsThread) (db: DepthBuf) (late
             let outv = Array.zeroCreate<uint32> 4
             let cpp = f.Cpp
             let ebuf = Array.zeroCreate<byte> 16
-            if not resolve then
+            // a render target's "MIP Count / LOD" field is the LOD rendered to
+            let rtLod = rt.MipCount
+            if rt.AuxMode <> 0 && not (RenderCcs.usesCcs rt.AuxMode) then gap d ("rt_aux" + string rt.AuxMode) ""
+            if RenderCcs.usesCcs rt.AuxMode && not d.Ccs.Enabled then gap d "rt_ccs_without_aux_table" ""
+            if fastClear && not ccsOn then gap d "rt_fast_clear_without_ccs" ""
+            let rtW, rtH = max 1 (rt.Width >>> rtLod), max 1 (rt.Height >>> rtLod)
+            // the clear colour in the surface format (sRGB-encoded for sRGB formats)
+            let clearNative () = RenderCcs.clearBytes d.Mem d.Space rt
+            // a CLEAR block becomes real data: fill its 256 B with the clear colour
+            let materialize (va: uint64) =
+                let nb = clearNative ()
+                let blk = Array.zeroCreate<byte> 256
+                let mutable o = 0
+                while o + cpp <= 256 do
+                    Array.blit nb 0 blk o cpp
+                    o <- o + cpp
+                d.Mem.Write(d.Space, va &&& ~~~255UL, blk, 0, 256) |> ignore
+            if fastClear && ccsOn && rt.ClearValueAddrEnable && cpp <= 8 then
+                // the hardware stores the converted (surface format) clear value at +16
+                d.Mem.Write(d.Space, rt.ClearValueAddr + 16UL, clearNative (), 0, 8) |> ignore
+            if (fastClear && ccsOn) || resolve then
                 for i in 0 .. lanes - 1 do
                     if bit mask i then
                         let pl = laneBase + i
                         let x, y = th.Px.[pl], th.Py.[pl]
-                        if x >= 0 && y >= 0 && x < rt.Width && y < rt.Height then
+                        if ccsOn && x >= 0 && y >= 0 && x < rtW && y < rtH then
+                            let va = elementVa rt x y rt.MinArray rtLod
+                            let st0 = d.Ccs.State va
+                            match op with
+                            | 1 -> if st0 <> RenderCcs.Clear then d.Ccs.SetState(va, RenderCcs.Clear)
+                            | 2 -> if st0 <> RenderCcs.Uncompressed then d.Ccs.SetState(va, RenderCcs.Uncompressed)
+                            | 3 ->
+                                if st0 = RenderCcs.Clear then
+                                    materialize va
+                                    d.Ccs.SetState(va, RenderCcs.Uncompressed)
+                            | _ ->
+                                if st0 = RenderCcs.Clear then materialize va
+                                if st0 <> RenderCcs.Uncompressed then d.Ccs.SetState(va, RenderCcs.Uncompressed)
+            else
+                for i in 0 .. lanes - 1 do
+                    if bit mask i then
+                        let pl = laneBase + i
+                        let x, y = th.Px.[pl], th.Py.[pl]
+                        if x >= 0 && y >= 0 && x < rtW && y < rtH then
                             let raw = Array.init 4 (fun c -> if not (isNull clearColor) then clearColor.[c] else chan colReg c i)
                             let mutable keep = true
                             if alphaTest && not isInt then
@@ -756,7 +901,9 @@ let private rtWrite (d: Draw) (btVa: uint64) (th: PsThread) (db: DepthBuf) (late
                                 if not (compare alphaFunc a alphaRef) then keep <- false
                             if keep then
                                 let slice = rt.MinArray
-                                let va = elementVa rt x y slice 0
+                                let va = elementVa rt x y slice rtLod
+                                let st0 = if ccsOn then d.Ccs.State va else RenderCcs.Uncompressed
+                                if st0 = RenderCcs.Clear then materialize va
                                 let cur = d.Tm.ReadElem(va, cpp)
                                 Array.blit cur 0 ebuf 0 cpp
                                 if isInt || (not blendOn && not logicOn) then
@@ -800,6 +947,7 @@ let private rtWrite (d: Draw) (btVa: uint64) (th: PsThread) (db: DepthBuf) (late
                                         for c in 0 .. 2 do outv.[c] <- ubits (linearToSrgb (fbits outv.[c]))
                                     encode f outv writeMask ebuf 0
                                 d.Tm.WriteElem(va, ebuf, cpp)
+                                if ccsOn && st0 <> RenderCcs.Compressed then d.Ccs.SetState(va, RenderCcs.Compressed)
     null
 
 /// Rasterize and shade.  `setup` = the 3 vertices whose attributes define
@@ -831,6 +979,13 @@ type private Raster =
       DsActive: bool
       PsOn: bool
       Clip: int * int * int * int
+      /// Viewport extents of the current primitive's viewport (SF_CLIP_VIEWPORT
+      /// X/Y Min/Max ViewPort, inclusive, screen space): with guardband
+      /// clipping the rasterizer discards pixels outside them.
+      mutable VpClip: int * int * int * int
+      /// Attributes replaced by the point sprite coordinate (3DSTATE_SBE dw2)
+      /// while a point is rasterized; 0 otherwise.
+      mutable Sprite: uint32
       Origin: int * int
       PixelOffset: float32
       Stats: bool
@@ -863,7 +1018,10 @@ let private rasterize (r: Raster) (setup: Vtx[]) (cover: (float32 * float32)[]) 
     let maxX = pts |> Array.map fst |> Array.max
     let minY = pts |> Array.map snd |> Array.min
     let maxY = pts |> Array.map snd |> Array.max
-    let (cx0, cy0, cx1, cy1) = r.Clip
+    let (cx0, cy0, cx1, cy1) =
+        let (a0, b0, a1, b1) = r.Clip
+        let (v0, w0, v1, w1) = r.VpClip
+        max a0 v0, max b0 w0, min a1 v1, min b1 w1
     let off = int64 (r.PixelOffset * 256.0f)
     let px0 = max cx0 (int ((minX - off) >>> 8) - 1)
     let px1 = min cx1 (int ((maxX - off) >>> 8) + 1)
@@ -897,9 +1055,10 @@ let private rasterize (r: Raster) (setup: Vtx[]) (cover: (float32 * float32)[]) 
     let setupData = Array.zeroCreate<byte> (r.NumAttrs * 64)
     for a in 0 .. r.NumAttrs - 1 do
         let flat = bit r.Flat a
-        let a0 = r.Attrs.[a] v0.Vue v0 front
-        let a1 = r.Attrs.[a] v1.Vue v1 front
-        let a2 = r.Attrs.[a] v2.Vue v2 front
+        let attr (v: Vtx) =
+            if (r.Sprite >>> a) &&& 1u <> 0u then [| ubits v.S; ubits v.T; 0u; ubits 1.0f |]
+            else r.Attrs.[a] v.Vue v front
+        let a0, a1, a2 = attr v0, attr v1, attr v2
         for c in 0 .. 3 do
             let o = a * 64 + c * 16
             let put k (v: float32) = BitConverter.TryWriteBytes(Span<byte>(setupData, o + 4 * k, 4), v) |> ignore
@@ -1048,7 +1207,7 @@ let private rasterize (r: Raster) (setup: Vtx[]) (cover: (float32 * float32)[]) 
         let sctx : RenderSampler.SamplerCtx =
             { Mem = d.Mem; Space = d.Space; SurfaceStateBase = d.Cs.SurfaceStateBase; DynamicStateBase = d.Cs.DynamicStateBase
               BindlessSurfaceStateBase = d.Cs.BindlessSurfaceStateBase; BindlessSamplerStateBase = d.Cs.BindlessSamplerStateBase
-              BindingTable = r.BtVa; SamplerStatePointer = r.Es.SamplerStatePointer }
+              BindingTable = r.BtVa; SamplerStatePointer = r.Es.SamplerStatePointer; Note = (fun n -> gap d n ""); Ccs = d.Ccs }
         r.Es.SharedFunctions <-
             { new IEuSharedFunctions with
                 member _.Send req =
@@ -1178,8 +1337,10 @@ let private psSetup (d: Draw) : Raster option =
     let db = depthSurf d
     let wds1 = pkt d "3DSTATE_WM_DEPTH_STENCIL" 1
     let dbp = d.St.Pkt "3DSTATE_DEPTH_BOUNDS"
+    // depth writes happen with the depth test disabled too (the test then
+    // passes): blorp's slow depth clear relies on it (test off, write on)
     let dsActive =
-        (bit wds1 1 && db.Surf.IsSome) || (bit wds1 3 && db.Stencil.IsSome)
+        ((bit wds1 1 || (bit wds1 0 && db.Write)) && db.Surf.IsSome) || (bit wds1 3 && db.Stencil.IsSome)
         || (not (isNull dbp) && dbp.Length >= 2 && bit dbp.[1] 0 && db.Surf.IsSome)
     if (db.Surf.IsSome && db.Surf.Value.Trm <> 0) then unsupported "Yf/Ys tiled depth buffer"
     let psOn = psValid && (bit (pkt d "3DSTATE_PS_BLEND" 1) 30 || bit e1 31)
@@ -1191,7 +1352,7 @@ let private psSetup (d: Draw) : Raster option =
           PosOffset = bits p6 4 3 <> 0u; SampleMask = bits e1 1 0 <> 0u
           VectorMask = not (isNull ps) && bit ps.[3] 30
           EarlyZ = early; LateZ = not early; DsActive = dsActive; PsOn = psOn
-          Clip = (cx0, cy0, cx1, cy1); Origin = (ox, oy); PixelOffset = pixOff
+          Clip = (cx0, cy0, cx1, cy1); VpClip = (Int32.MinValue, Int32.MinValue, Int32.MaxValue, Int32.MaxValue); Sprite = 0u; Origin = (ox, oy); PixelOffset = pixOff
           Stats = bit w1 31; Instrs = 0L }
 
 /// Statistics register (64-bit) increment.
@@ -1275,6 +1436,15 @@ let private draw (d: Draw) (c: uint32[]) (len: int) (readReg: int -> uint32) : i
     let linePv = int (bits sf3 28 27)
     let fanPv = int (bits sf3 26 25)
     let r = psSetup d
+    // state the model does not implement (counted per draw; see RENDER_GAPS.md)
+    let sm = d.St.Pkt "3DSTATE_SAMPLE_MASK"
+    if not (isNull sm) && sm.Length > 1 && sm.[1] &&& 1u = 0u then gap d "sample_mask" ($"0x{sm.[1]:x}")
+    let vcp = d.St.Pkt "3DSTATE_VF_COMPONENT_PACKING"
+    if not (isNull vcp) && vcp |> Array.skip 1 |> Array.exists (fun v -> v <> 0u) then gap d "vf_component_packing" ""
+    let wm1 = pkt d "3DSTATE_WM" 1
+    if bit wm1 4 then gap d "polygon_stipple" ""
+    if bit wm1 3 then gap d "line_stipple" ""
+    if bits (pkt d "3DSTATE_PRIMITIVE_REPLICATION" 1) 3 0 <> 0u then gap d "primitive_replication" ""
     let mutable totalInstrs = 0L
     let mutable prims = 0L
     let mutable verts = 0L
@@ -1359,35 +1529,50 @@ let private draw (d: Draw) (c: uint32[]) (len: int) (readReg: int -> uint32) : i
                     | 3 -> not front
                     | _ -> false
                 let ox, oy = rr.Origin
+                // viewport extents test (SF_CLIP_VIEWPORT dw12-15), for the
+                // provoking vertex's viewport; only with the viewport transform
+                // (blorp's RECTLISTs run with it disabled)
+                let setVp (pvVue: uint32[]) =
+                    rr.VpClip <-
+                        if not vpEnable then (Int32.MinValue, Int32.MinValue, Int32.MaxValue, Int32.MaxValue)
+                        else
+                            let i = if maxVp > 0 then min maxVp (int pvVue.[2]) else 0
+                            let va = d.Cs.DynamicStateBase + uint64 (pkt d "3DSTATE_VIEWPORT_STATE_POINTERS_SF_CLIP" 1 &&& ~~~0x3Fu) + 64UL * uint64 i
+                            let m k = fbits (d.Mem.Read32(d.Space, va + 4UL * uint64 k))
+                            let fl (f: float32) = int (Math.Floor(float f))
+                            fl (m 12) + ox, fl (m 14) + oy, fl (m 13) + ox, fl (m 15) + oy
                 let shade (sv: Vtx[]) (front: bool) =
                     let cover = sv |> Array.map (fun v -> v.X + float32 ox, v.Y + float32 oy)
                     let setup = sv |> Array.map (fun v -> { v with X = v.X + float32 ox; Y = v.Y + float32 oy })
                     rasterize rr setup cover front
                 // rectangles: v0 lower right, v1 lower left, v2 upper left; v3 = v0 + v2 - v1
                 for struct (a, b, cc) in rects do
+                    setVp vtx.[a].Vue
                     let va, vb, vc = toScreen (vtxOf vtx.[a].Vue), toScreen (vtxOf vtx.[b].Vue), toScreen (vtxOf vtx.[cc].Vue)
                     let setup = [| va; vb; vc |] |> Array.map (fun v -> { v with X = v.X + float32 ox; Y = v.Y + float32 oy })
                     let x3, y3 = va.X + vc.X - vb.X, va.Y + vc.Y - vb.Y
                     let cover = [| va.X, va.Y; vb.X, vb.Y; vc.X, vc.Y; x3, y3 |] |> Array.map (fun (x, y) -> x + float32 ox, y + float32 oy)
                     rasterize rr setup cover true
+                // clip planes (guardband x/y, near/far z, w > 0) in clip space
+                let clipPlanes () =
+                    let gb = d.Cs.DynamicStateBase + uint64 (pkt d "3DSTATE_VIEWPORT_STATE_POINTERS_SF_CLIP" 1 &&& ~~~0x3Fu)
+                    let gm i = fbits (d.Mem.Read32(d.Space, gb + 4UL * uint64 i))
+                    let gxmin, gxmax, gymin, gymax = gm 8, gm 9, gm 10, gm 11
+                    let gxmin, gxmax = (if gxmin = 0.0f && gxmax = 0.0f then -1.0f, 1.0f else gxmin, gxmax)
+                    let gymin, gymax = (if gymin = 0.0f && gymax = 0.0f then -1.0f, 1.0f else gymin, gymax)
+                    [ yield (1.0f, 0.0f, 0.0f, -gxmin)
+                      yield (-1.0f, 0.0f, 0.0f, gxmax)
+                      yield (0.0f, 1.0f, 0.0f, -gymin)
+                      yield (0.0f, -1.0f, 0.0f, gymax)
+                      if zNearClip then yield (if apiD3D then (0.0f, 0.0f, 1.0f, 0.0f) else (0.0f, 0.0f, 1.0f, 1.0f))
+                      if zFarClip then yield (0.0f, 0.0f, -1.0f, 1.0f)
+                      yield (0.0f, 0.0f, 0.0f, 1.0f) ]
                 for struct (a, b, cc, pv) in tris do
                     let tri = [| vtx.[a]; vtx.[b]; vtx.[cc] |]
                     let polys =
                         if clipEnable && clipMode = 3 then []
                         elif clipEnable && clipMode <> 4 then
-                            let gb = d.Cs.DynamicStateBase + uint64 (pkt d "3DSTATE_VIEWPORT_STATE_POINTERS_SF_CLIP" 1 &&& ~~~0x3Fu)
-                            let gm i = fbits (d.Mem.Read32(d.Space, gb + 4UL * uint64 i))
-                            let gxmin, gxmax, gymin, gymax = gm 8, gm 9, gm 10, gm 11
-                            let gxmin, gxmax = (if gxmin = 0.0f && gxmax = 0.0f then -1.0f, 1.0f else gxmin, gxmax)
-                            let gymin, gymax = (if gymin = 0.0f && gymax = 0.0f then -1.0f, 1.0f else gymin, gymax)
-                            let planes =
-                                [ yield (1.0f, 0.0f, 0.0f, -gxmin)
-                                  yield (-1.0f, 0.0f, 0.0f, gxmax)
-                                  yield (0.0f, 1.0f, 0.0f, -gymin)
-                                  yield (0.0f, -1.0f, 0.0f, gymax)
-                                  if zNearClip then yield (if apiD3D then (0.0f, 0.0f, 1.0f, 0.0f) else (0.0f, 0.0f, 1.0f, 1.0f))
-                                  if zFarClip then yield (0.0f, 0.0f, -1.0f, 1.0f)
-                                  yield (0.0f, 0.0f, 0.0f, 1.0f) ]
+                            let planes = clipPlanes ()
                             // trivially accept when inside everything
                             let inside (v: uint32[]) =
                                 planes |> List.forall (fun (pa, pb, pc, pe) -> pa * fbits v.[4] + pb * fbits v.[5] + pc * fbits v.[6] + pe * fbits v.[7] >= 0.0f)
@@ -1398,6 +1583,7 @@ let private draw (d: Draw) (c: uint32[]) (len: int) (readReg: int -> uint32) : i
                         else [ tri |> Array.map (fun v -> v.Vue) |> List.ofArray ]
                     // provoking vertex's VUE is used for flat attributes on every clipped piece
                     let pvVue = tri.[pv].Vue
+                    setVp pvVue
                     for poly in polys do
                         let sv = poly |> List.map (fun vue -> toScreen (vtxOf vue)) |> List.toArray
                         if sv.Length >= 3 then
@@ -1415,9 +1601,75 @@ let private draw (d: Draw) (c: uint32[]) (len: int) (readReg: int -> uint32) : i
                                         let t0 = { t.[0] with Vue = Array.init t.[0].Vue.Length (fun i -> if bit rr.Flat ((i / 4) - (int (bits (pkt d "3DSTATE_SBE" 1) 10 5)) * 2) then pvVue.[i] else t.[0].Vue.[i]) }
                                         ignore flatV
                                         shade [| t0; t.[1]; t.[2] |] front
-                if lines.Count > 0 || points.Count > 0 then unsupported "line / point rasterization"
+                // non-antialiased lines: GL-style parallelograms, the line
+                // widened by its width along the minor axis
+                // (3DSTATE_SF Line Width u11.7, 0 = thinnest line); attributes
+                // vary along the line only, flat ones come from the provoking vertex
+                if lines.Count > 0 || points.Count > 0 then
+                    if bit raster1 2 then gap d "antialiased_lines" ""
+                    if bit sf3 13 then gap d "smooth_points" ""
+                let lineW = max 1.0f (float32 (bits sf1 29 12) / 128.0f)
+                let clipOn = clipEnable && clipMode <> 4 && clipMode <> 3
+                for struct (a, b) in lines do
+                    let seg =
+                        if clipEnable && clipMode = 3 then None
+                        elif clipOn then clipSeg vtx.[a].Vue vtx.[b].Vue (clipPlanes ())
+                        else Some (vtx.[a].Vue, vtx.[b].Vue)
+                    match seg with
+                    | None -> ()
+                    | Some (ua, ub) ->
+                        let pvFirst = linePv = 0
+                        setVp (if pvFirst then vtx.[a].Vue else vtx.[b].Vue)
+                        let va, vb = toScreen (vtxOf ua), toScreen (vtxOf ub)
+                        let dx, dy = vb.X - va.X, vb.Y - va.Y
+                        let hx, hy = if abs dx >= abs dy then 0.0f, lineW / 2.0f else lineW / 2.0f, 0.0f
+                        let mv (v: Vtx) (sx: float32) = { v with X = v.X + sx * hx + float32 ox; Y = v.Y + sx * hy + float32 oy }
+                        let a0, a1, b0, b1 = mv va -1.0f, mv va 1.0f, mv vb -1.0f, mv vb 1.0f
+                        let setup = if pvFirst then [| a0; b0; a1 |] else [| b0; a0; b1 |]
+                        rasterize rr setup [| a0.X, a0.Y; b0.X, b0.Y; b1.X, b1.Y; a1.X, a1.Y |] true
+                // points: squares of the point width (3DSTATE_SF dw3: state or
+                // the VUE header's point width), sprite coordinates per SBE
+                let sbeP = d.St.Pkt "3DSTATE_SBE"
+                let spriteMask = if isNull sbeP || sbeP.Length < 3 then 0u else sbeP.[2]
+                let spriteLowerLeft = not (isNull sbeP) && bit sbeP.[1] 20
+                for p in points do
+                    let vue = vtx.[p].Vue
+                    let w = fbits vue.[7]
+                    let inside =
+                        if not clipOn then true
+                        else clipPlanes () |> List.forall (fun (pa, pb, pc, pe) ->
+                                pa * fbits vue.[4] + pb * fbits vue.[5] + pc * fbits vue.[6] + pe * w >= 0.0f)
+                    if inside && not (clipEnable && clipMode = 3) then
+                        setVp vue
+                        let v = toScreen (vtxOf vue)
+                        // the SF clamps the width to the U8.3 range [0.125, 255.875]
+                        let size = if bit sf3 11 then float32 (bits sf3 10 0) / 8.0f else fbits vue.[3]
+                        let size = if Single.IsNaN size then 0.125f else max 0.125f (min 255.875f size)
+                        let h = size / 2.0f
+                        let corner (sx: float32) (sy: float32) =
+                            let c = { v with X = v.X + sx * h + float32 ox; Y = v.Y + sy * h + float32 oy }
+                            c.S <- (sx + 1.0f) / 2.0f
+                            c.T <- if spriteLowerLeft then (1.0f - sy) / 2.0f else (sy + 1.0f) / 2.0f
+                            c
+                        let c0, c1, c2, c3 = corner -1.0f -1.0f, corner 1.0f -1.0f, corner 1.0f 1.0f, corner -1.0f 1.0f
+                        rr.Sprite <- spriteMask
+                        rasterize rr [| c0; c1; c3 |] [| c0.X, c0.Y; c1.X, c1.Y; c2.X, c2.Y; c3.X, c3.Y |] true
+                        rr.Sprite <- 0u
                 totalInstrs <- totalInstrs + rr.Instrs
                 rr.Instrs <- 0L
+    for kv in d.St.DrawGaps do
+        let n = match d.St.GapDraws.TryGetValue kv.Key with | true, v -> v | _ -> 0L
+        if n = 0L then
+            d.Log ($"render gap {kv.Key} first used by draw {d.St.Draws} {kv.Value}")
+            // a state the model does not implement must not pass by luck
+            let key = kv.Key |> Seq.fold (fun h ch -> (h ^^^ int ch) * 16777619) (int 0x811C9DC5u)
+            Lint.report d.G "gt_unimplemented_state" (key &&& 0x7FFFFFFF)
+                ($"3D: {kv.Key} {kv.Value} first used by draw {d.St.Draws} (not modelled; results would not match hardware)")
+        d.St.GapDraws.[kv.Key] <- n + 1L
+    d.St.DrawGaps.Clear()
+    if d.St.Draws % 500L = 0L && d.St.GapDraws.Count > 0 then
+        let parts = d.St.GapDraws |> Seq.map (fun kv -> kv.Key + "=" + string kv.Value)
+        d.Log ($"render gaps after {d.St.Draws} draws: " + String.Join(" ", parts))
     // statistics (3DSTATE_VF_STATISTICS gates the IA counters)
     let g = d.G
     if bit (pkt d "3DSTATE_VF_STATISTICS" 0) 0 then
@@ -1446,7 +1698,7 @@ let private hzOp (d: Draw) (c: uint32[]) =
         let x0, y0 = int (bits c.[2] 15 0), int (bits c.[2] 31 16)
         let x1, y1 = int (bits c.[3] 15 0), int (bits c.[3] 31 16)
         let full = bit w1 25
-        let clearVal = fbits (pkt d "3DSTATE_CLEAR_PARAMS" 1)
+        let clearVal = clearDepthValue d
         let sval = byte (bits w1 23 16)
         let slices (s: Surf) = max 1 (s.RtvExtent + 1)
         if depthClear && db.Surf.IsSome then
@@ -1454,8 +1706,20 @@ let private hzOp (d: Draw) (c: uint32[]) =
             let w, h, _ = lodSize s db.Lod
             let x0, y0, x1, y1 = if full then 0, 0, w, h else x0, y0, min x1 w, min y1 h
             for sl in 0 .. slices s - 1 do
-                for y in y0 .. y1 - 1 do
-                    for x in x0 .. x1 - 1 do writeDepth d db s x y sl clearVal
+                if db.Hiz.IsSome then
+                    // whole 8x4 blocks (or blocks cut by the surface edge) become
+                    // fast-cleared; the covered pixels of partial blocks are written
+                    for by in y0 / 4 .. (y1 - 1) / 4 do
+                        for bx in x0 / 8 .. (x1 - 1) / 8 do
+                            let bxa, bya = bx * 8, by * 4
+                            let whole = bxa >= x0 && bya >= y0 && (bxa + 8 <= x1 || x1 >= w) && (bya + 4 <= y1 || y1 >= h)
+                            if whole then hizMark d (hizVa db s bxa bya sl) true
+                            else
+                                for y in max y0 bya .. min (y1 - 1) (bya + 3) do
+                                    for x in max x0 bxa .. min (x1 - 1) (bxa + 7) do writeDepth d db s x y sl clearVal
+                else
+                    for y in y0 .. y1 - 1 do
+                        for x in x0 .. x1 - 1 do writeDepth d db s x y sl clearVal
         if stencilClear && db.Stencil.IsSome then
             let s = db.Stencil.Value
             let w, h, _ = lodSize s db.Lod
@@ -1464,6 +1728,22 @@ let private hzOp (d: Draw) (c: uint32[]) =
                 for y in y0 .. y1 - 1 do
                     for x in x0 .. x1 - 1 do
                         d.Tm.WriteElem(elementVa s x y (sl + db.MinArray) db.Lod, [| sval |], 1)
+    elif bit w1 28 || bit w1 27 then
+        // depth resolve (28): cleared blocks are written into the depth
+        // surface; HiZ resolve / ambiguate (27): the depth surface already
+        // holds the data, HiZ forgets the clears
+        let db = depthSurf d
+        if db.Surf.IsSome && db.Hiz.IsSome then
+            let s = db.Surf.Value
+            let w, h, _ = lodSize s db.Lod
+            let resolve = bit w1 28
+            for sl in 0 .. max 1 (s.RtvExtent + 1) - 1 do
+                for by in 0 .. (h - 1) / 4 do
+                    for bx in 0 .. (w - 1) / 8 do
+                        let va = hizVa db s (bx * 8) (by * 4) sl
+                        if hizIsClear d va then
+                            if resolve then hizMaterialize d db s (bx * 8) (by * 4) sl va
+                            else hizMark d va false
 
 // ------------------------------------------------------------ the entry ----
 
@@ -1536,13 +1816,13 @@ let exec (g: Gpu) (st: RState) (cs: Compute.CsState) (mem: GtMem) (space: Space)
         Compute.Done 0L
     | "3DSTATE_WM_HZ_OP" ->
         st.Pkts.[name] <- cmd
-        let d = { G = g; St = st; Cs = cs; Mem = mem; Space = space; Log = log; Tm = TexMem(mem, space) }
+        let d = { G = g; St = st; Cs = cs; Mem = mem; Space = space; Log = log; Tm = TexMem(mem, space); Ccs = RenderCcs.Ccs(mem, space, readReg) }
         (try hzOp d cmd; Compute.Done 1000L
          with RenderUnsupported m -> Compute.Unsupported m)
     | "3DPRIMITIVE" | "3DPRIMITIVE_EXTENDED" ->
         if bit c.[0] 8 && not pred then Compute.Done 0L
         else
-            let d = { G = g; St = st; Cs = cs; Mem = mem; Space = space; Log = log; Tm = TexMem(mem, space) }
+            let d = { G = g; St = st; Cs = cs; Mem = mem; Space = space; Log = log; Tm = TexMem(mem, space); Ccs = RenderCcs.Ccs(mem, space, readReg) }
             // the guest may have rewritten shaders since the last draw
             invalidateICache ()
             st.Draws <- st.Draws + 1L

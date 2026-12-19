@@ -30,6 +30,11 @@ open FakeGpu.Regs
 let private DC_ENTRY_NS = 200_000L         // DMC idle detection + PG1 save
 let private pwState (g: Gpu) (idx: int) = g.U32 0x45404 &&& (1u <<< (2 * idx)) <> 0u
 
+/// xelpd (ADL-P) and xelpdp (MTL) share the PWR_WELL_CTL layout: PW_1,
+/// PW_2, PW_A..PW_D at idx 5..8 holding pipes A..D (intel_display_power_map.c).
+let xelpdLayout (g: Gpu) =
+    g.Desc.PowerWells = Platform.XelpdWells || g.Desc.PowerWells = Platform.XelpdpWells
+
 let private log (g: Gpu) (s: string) =
     let p = g.Pm
     if p.LogCount < 400 then
@@ -49,7 +54,7 @@ let eligible (g: Gpu) =
     let en = g.U32 Dmc.DC_STATE_EN
     let allow = en &&& 3u
     allow <> 0u && en &&& Dmc.DC_STATE_EN_DC9 = 0u && Dmc.mainLoaded g
-    && (if g.Desc.PowerWells = Platform.XelpdWells then not (pwState g 1) else not (pwState g 2 || pwState g 3 || pwState g 4))
+    && (if xelpdLayout g then not (pwState g 1) else not (pwState g 2 || pwState g 3 || pwState g 4))
     && Seq.forall (fun p -> not g.Pipes.[p].Enabled || Psr.deep g p) [ 0..3 ]
 
 // ------------------------------------------------- context loss
@@ -145,7 +150,7 @@ let private losePipe (g: Gpu) (pipe: int) =
 /// PW_3/4/5 (idx 2..4) = pipes B..D; pipe A is in PW_1 (lost only in DC9).
 /// ADL-P (xelpd): PW_A..PW_D (idx 5..8) = pipes A..D.
 let private pipesOfWell (g: Gpu) (idx: int) =
-    if g.Desc.PowerWells = Platform.XelpdWells then (if idx >= 5 && idx <= 8 then [ idx - 5 ] else [])
+    if xelpdLayout g then (if idx >= 5 && idx <= 8 then [ idx - 5 ] else [])
     elif idx >= 2 && idx <= 4 then [ idx - 1 ]
     else []
 
@@ -244,11 +249,31 @@ let access (g: Gpu) (reg: int) =
 /// QGV point: (dclk in 16.667 MHz units, tRP, tRCD, tRDPRE, tRAS) in dclk.
 let private qgvPoints (g: Gpu) = g.Desc.QgvPoints
 let private psfPoints = [| 0x20u; 0x30u; 0x40u |]
-/// SAGV block time (GEN12_PCODE_READ_SAGV_BLOCK_TIME_US).
-let SagvBlockUs = 20u
+
+let private reportWmLatency (g: Gpu) =
+    if g.Pm.Reported.Add "wm_latency_served" then
+        let values = String.concat " " (g.Desc.WmLatencyUs |> Array.map string)
+        g.Log($"[vfio-fakegpu] i915 wm latency served (us): {values} platform={g.Desc.Name}")
 
 let private pcodeDone (g: Gpu) (mbox: uint32) (err: uint32) =
     g.Put(I915_PCU_MAILBOX, (mbox &&& ~~~(I915_PCU_READY ||| 0xFFu)) ||| err)
+
+/// GEN9_PCODE_READ_MEM_LATENCY (skl_read_wm_latency): DATA, not the
+/// mailbox parameters, selects the four-byte group. i915 always requests
+/// both groups, even on six-level parts. Return zero for unused levels.
+let internal readWmLatency (g: Gpu) (v: uint32) =
+    let group = g.U32 I915_PCU_DATA
+    if g.Desc.MemInfoMmio then pcodeDone g v 0xFFu // GEN6_PCODE_UNIMPLEMENTED_CMD
+    elif group > 1u then pcodeDone g v 3u          // GEN7_PCODE_ILLEGAL_DATA
+    else
+        let wm = g.Desc.WmLatencyUs
+        let first = int group * 4
+        let mutable data = 0u
+        for i in first .. min (first + 3) (wm.Length - 1) do
+            data <- data ||| (uint32 wm.[i] <<< (8 * (i - first)))
+        g.Put(I915_PCU_DATA, data)
+        pcodeDone g v 0u
+        reportWmLatency g
 
 /// pcode commands of the memory subsystem / SAGV; other commands are left
 /// to Display (returns false).
@@ -256,7 +281,9 @@ let private pcode (g: Gpu) (v: uint32) : bool =
     let cmd = v &&& 0xFFu
     let p1 = (v >>> 8) &&& 0xFFu
     let p2 = (v >>> 16) &&& 0xFFu
-    if v &&& I915_PCU_READY = 0u || not (cmd = 0x0Du || cmd = 0x0Eu || cmd = 0x23u) then false
+    if v &&& I915_PCU_READY = 0u then false
+    elif cmd = 0x06u then readWmLatency g v; true
+    elif not (cmd = 0x0Du || cmd = 0x0Eu || cmd = 0x23u) then false
     else
         let pts = qgvPoints g
         match cmd with
@@ -294,15 +321,102 @@ let private pcode (g: Gpu) (v: uint32) : bool =
             g.Put(I915_PCU_DATA, rej)
             pcodeDone g v 0u
         | _ ->
-            g.Put(I915_PCU_DATA, SagvBlockUs)
+            g.Put(I915_PCU_DATA, g.Desc.SagvBlockUs)
             pcodeDone g v 0u
         true
+
+// ------------------------------------------------- display 14 (MTL)
+
+/// Memory subsystem info over MMIO (display 14+; it replaces the pcode
+/// ICL_PCODE_MEM_SUBSYSYSTEM_INFO query, intel_dram.c xelpdp_get_dram_info,
+/// intel_bw.c mtl_read_qgv_point_info).  Read-only, filled by the memory
+/// controller firmware at boot:
+///   MTL_MEM_SS_INFO_GLOBAL 0x45700: DDR type 3:0, populated channels 7:4,
+///     enabled QGV points 11:8 (no PSF GV points on display 14).
+///   MTL_MEM_SS_INFO_QGV_POINT_LOW(n) 0x45710 + 8n: tRCD 31:24, tRP 23:16,
+///     DCLK 15:0 (16.667 MHz units); _HIGH(n) +4: tRAS 16:8, tRDPRE 7:0.
+/// One enabled point means SAGV is not controlled (intel_bw.c): i915 then
+/// sends no SAGV / QGV-restrict requests.
+let MTL_MEM_SS_INFO_GLOBAL = 0x45700
+let MTL_MEM_SS_INFO_QGV_POINT = 0x45710
+
+let private memInfoRead (g: Gpu) (reg: int) : uint32 option =
+    if not g.Desc.MemInfoMmio then None
+    else
+        let pts = g.Desc.QgvPoints
+        if reg = MTL_MEM_SS_INFO_GLOBAL then
+            Some ((g.Desc.DramType &&& 0xFu) ||| ((g.Desc.DramChannels &&& 0xFu) <<< 4) ||| ((uint32 pts.Length &&& 0xFu) <<< 8))
+        elif reg >= MTL_MEM_SS_INFO_QGV_POINT && reg < MTL_MEM_SS_INFO_QGV_POINT + 8 * 8 && reg &&& 3 = 0 then   // I915_NUM_QGV_POINTS = 8
+            let n = (reg - MTL_MEM_SS_INFO_QGV_POINT) / 8
+            if n >= pts.Length then Some 0u
+            else
+                let (dclk, trp, trcd, trdpre, tras) = pts.[n]
+                if (reg - MTL_MEM_SS_INFO_QGV_POINT) % 8 = 0 then Some ((dclk &&& 0xFFFFu) ||| ((trp &&& 0xFFu) <<< 16) ||| ((trcd &&& 0xFFu) <<< 24))
+                else Some ((trdpre &&& 0xFFu) ||| ((tras &&& 0x1FFu) <<< 8))
+        elif reg = 0x4578C then Some g.Desc.SagvBlockUs // MTL_LATENCY_QCLK_SAGV 12:0
+        elif reg >= 0x45780 && reg <= 0x45788 && reg &&& 3 = 0 then
+            // MTL_LATENCY_LPx_LPy: even level 12:0, odd level 28:16 (us).
+            let lat i = uint32 g.Desc.WmLatencyUs.[i] &&& 0x1FFFu
+            let l = 2 * ((reg - 0x45780) / 4)
+            if l = 0 then reportWmLatency g
+            Some (lat l ||| (lat (l + 1) <<< 16))
+        else None
+
+/// PM Demand (display 14+, intel_pmdemand.c): the display tells the Punit
+/// what it needs (QGV point / bandwidth, voltage index, active pipes, DBUF
+/// slices and PHYs in XELPDP_INITIATE_PMDEMAND_REQUEST(0) 0x45230; CDCLK,
+/// max DDI clock, scalers and PLLs in REQUEST(1) 0x45234) and sets
+/// REQ_ENABLE (REQUEST(1) bit 31).  The Punit applies the request, clears
+/// REQ_ENABLE (and the in-flight status, GEN12_DCPR_STATUS_1 bit 26) and
+/// answers with DE_MISC IIR bit 3 XELPDP_PMDEMAND_RSP.  i915 waits 10 ms
+/// for both (drm_WARN in check_prev_transaction, drm_err "timed out waiting
+/// for Punit PM Demand Response").  The Punit has no reason to refuse or
+/// time out here (RSPTOUT_ERR, bit 27, and RM_TIMEOUT, bit 29, are never
+/// raised); the request completes at once.
+let XELPDP_PMDEMAND_REQUEST0 = 0x45230
+let XELPDP_PMDEMAND_REQUEST1 = 0x45234
+let XELPDP_PMDEMAND_REQ_ENABLE = 1u <<< 31
+let GEN12_DCPR_STATUS_1 = 0x46440
+let XELPDP_PMDEMAND_INFLIGHT = 1u <<< 26
+let XELPDP_PMDEMAND_RSP = 1u <<< 3
+let private DE_MISC_IMR = 0x44464
+
+let private pmDemandWrite (g: Gpu) (v: uint32) =
+    g.Put(XELPDP_PMDEMAND_REQUEST1, v &&& ~~~XELPDP_PMDEMAND_REQ_ENABLE)
+    if v &&& XELPDP_PMDEMAND_REQ_ENABLE <> 0u then
+        let r0 = g.U32 XELPDP_PMDEMAND_REQUEST0
+        let qgv = int ((r0 >>> 8) &&& 0xFu)
+        if g.Opts.HwLint && qgv >= max 1 g.Desc.QgvPoints.Length then
+            Lint.report g "pmdemand_qgv_index" XELPDP_PMDEMAND_REQUEST0
+                ("PM Demand QCLK_GV_INDEX " + string qgv + " but only " + string g.Desc.QgvPoints.Length + " QGV point(s) are enabled")
+        g.Pm.PmDemandCount <- g.Pm.PmDemandCount + 1
+        if g.Pm.LogCount < 400 then
+            log g ("PM Demand request 0x" + r0.ToString("x8") + " 0x" + v.ToString("x8") + " -> Punit ack (#" + string g.Pm.PmDemandCount + ")")
+        g.Put(GEN12_DCPR_STATUS_1, g.U32 GEN12_DCPR_STATUS_1 &&& ~~~XELPDP_PMDEMAND_INFLIGHT)
+        if g.U32 DE_MISC_IMR &&& XELPDP_PMDEMAND_RSP = 0u then
+            g.Put(I915_DE_MISC_IIR, g.U32 I915_DE_MISC_IIR ||| XELPDP_PMDEMAND_RSP)
+        Irq.updateLine g
+
+/// AUX power wells on xelpdp (intel_display_power_well.c xelpdp_aux_power_well_*):
+/// no PWR_WELL_CTL_AUX; the request is XELPDP_DP_AUX_CH_CTL bit 19
+/// (POWER_REQUEST) of the channel itself and the state is bit 18
+/// (POWER_STATUS, read-only), which follows the request (i915 sleeps a fixed
+/// 600 us and then checks it: "power well ... state mismatch" otherwise).
+let private AUX_POWER_REQUEST = 1u <<< 19
+let private AUX_POWER_STATUS = 1u <<< 18
+
+let private auxPowerMirror (g: Gpu) (reg: int) =
+    let v = g.U32 reg
+    let st = if v &&& AUX_POWER_REQUEST <> 0u then AUX_POWER_STATUS else 0u
+    if v &&& AUX_POWER_STATUS <> st then g.Put(reg, (v &&& ~~~AUX_POWER_STATUS) ||| st)
 
 /// Register write owned by the power-management models.
 let write (g: Gpu) (reg: int) (old: uint32) (v: uint32) : bool =
     Rc6.beforeWrite g reg
     if reg = Dmc.DC_STATE_EN then dcStateWrite g old v; true
     elif reg = I915_PCU_MAILBOX && pcode g v then true
+    elif reg = XELPDP_PMDEMAND_REQUEST1 && g.Desc.DisplayVer >= 14 then pmDemandWrite g v; true
+    elif g.Desc.MemInfoMmio && memInfoRead g reg |> Option.isSome then true    // read-only
     elif Freq.write g reg v then true
     elif Fbc.write g reg then true
     elif Dmc.write g reg old v then true
@@ -319,6 +433,9 @@ let read (g: Gpu) (reg: int) : uint32 option =
     | None ->
     match Freq.read g reg with
     | Some v -> Some v
+    | None ->
+    match memInfoRead g reg with
+    | Some v -> Some v
     | None -> Psr.read g reg
 
 /// Side effects of a write handled elsewhere (PSR exit triggers).
@@ -327,6 +444,7 @@ let afterWrite (g: Gpu) (reg: int) (old: uint32) (v: uint32) =
     Psr.afterWrite g reg old v
     Fbc.afterWrite g reg old v
     if reg >= 0x45400 && reg < 0x45410 then wellsChanged g
+    if g.Desc.PowerWells = Platform.XelpdpWells && Pica.isXelpdpAuxCtl reg then auxPowerMirror g reg
     if reg = 0x45404 || reg = 0x45400 || (reg >= 0x70000 && reg < 0x74000) then update g
 
 // ------------------------------------------------- PCI power state

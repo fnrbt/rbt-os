@@ -18,7 +18,7 @@ rpm() { echo "[g2] rpm $1: status=$(cat $P/runtime_status) suspended_ms=$(cat $P
 dc() { grep "count" $D/i915_dmc_info | tr '\n' ' ' | sed "s/^/[g2] dc $1: /"; echo; }
 psr() { echo "[g2] psr $1: $(grep -h 'status:' $D/i915_edp_psr_status 2>&1 | head -1)"; }
 dmesg -n 1
-rpm start; dbg i915_dmc_info i915_edp_psr_status
+rpm start; dbg i915_dmc_info i915_edp_psr_status i915_pri_wm_latency
 dc t0; sleep 2; dc t2; psr idle
 echo "[g2] --- release the display (kill kms probe) -> fbcon"
 kill $KMS_PID 2>/dev/null; sleep 2

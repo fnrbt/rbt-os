@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Visual acceptance test for the fsc OS Intel display driver (track J).
+# Visual acceptance test for the OS Intel display driver (track J).
 #
 # 1. Builds the OS and boots it (OVMF) against the emulated Intel GPU, seeded
 #    with a GOP firmware handoff (pipe A 1024x768 running).  The OS takes the
@@ -19,7 +19,7 @@
 #                 (tiled seeds of a mode share its golden: same pixels).
 #                 Other active pipes (clones): os_demo_<stem>_pipe<P>.png.
 #   BLESS=1       copy this run's scanout.png over GOLDEN (look at it first!)
-#   SKIP_BUILD=1  reuse WORKDIR's EFI;  FSC=/path/to/fsc  prebuilt compiler
+#   SKIP_BUILD=1  reuse WORKDIR's EFI
 #   SKIP_LINUX=1  skip the reverse Linux check
 #   TIMEOUT       OS boot time budget in seconds (default 40)
 #   ICOUNT, QEMU_RTC  passed through (inqemu default ICOUNT=shift=1,sleep=off;
@@ -82,9 +82,11 @@ if s.get("ext_sink"): a += ["--ext-sink", s["ext_sink"]]
 print(" ".join(a))' "$SEED_STATE")
 export EXTRA_MODEL_ARGS="${EXTRA_MODEL_ARGS:+$EXTRA_MODEL_ARGS }$SINK_ARGS"
 export TIMEOUT="${TIMEOUT:-40}"
-# Stop the OS boot once the OS has finished init (or panicked) instead of
-# waiting out TIMEOUT; DONE_RE="" waits it out.
-export DONE_RE="${DONE_RE-\[fsc\] Ready\.|KERNEL PANIC|\*\*\* system halted}"
+# Stop the OS boot once the GPU proc has finished the demo (or the OS
+# panicked) instead of waiting out TIMEOUT; DONE_RE="" waits it out. Not
+# the boot marker: detect, takeover and the demo run in the GPU proc after it.
+# "kernel log mirrored" comes after the frames and the brightness demo.
+export DONE_RE="${DONE_RE-\[GFX\] kernel log mirrored|KERNEL PANIC|\*\*\* system halted}"
 export DUMP_STATE="$WORKDIR/fsc_state.json"
 export DMA_SNAPSHOT_DIR="$WORKDIR/dma"
 export TRACE="${TRACE:-0}"
@@ -100,8 +102,13 @@ os_end=$(date +%s.%N)
 QLOG="$WORKDIR/fsc-fakegpu-vfio-qemu.log"
 BLOG="$WORKDIR/fsc-fakegpu-vfio-backend.log"
 echo "workdir=$WORKDIR variant=$VARIANT backend=$BACKEND_MODE seed=$(basename "$SEED_STATE") model_args='$EXTRA_MODEL_ARGS' os_rc=$os_rc"
+if (( os_rc != 0 )); then
+    tail -n 30 "$WORKDIR/os-run.out"
+    fails+=("OS runner failed (rc=$os_rc; see os-run.out)")
+fi
 
 # --- 1. OS log ---
+grep -aqE 'KERNEL PANIC|\[PANIC\]|\*\*\* system halted' "$QLOG" && fails+=("os-log: kernel fault")
 for pat in '\[GPU-INTEL\] active pipe ' '\[GPU-INTEL\] takeover OK: ' \
            '\[GFX\] demo scene presented' '\[GFX\] frame 5 ' \
            '\[GFX\] kernel log mirrored'; do

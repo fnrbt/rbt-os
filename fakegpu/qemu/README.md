@@ -78,6 +78,7 @@ python3-venv libslirp-dev ninja-build flex bison pkg-config`.
 | `express=auto\|on\|off` | PCI Express function (4 KiB config space; 0x100+ goes to the model). `auto` (the default) follows the bus: PCIe on q35, conventional on `pc`/i440fx, which is the original behaviour. The PCIe capability itself is config bytes from the model. |
 | `netdev=ID`, `mac=MAC` | NIC backend and MAC, for models that export `fakegpu_net_receive` (see below). |
 | `aux-gsi=N` | auxiliary level interrupt line 0, wired straight to IOAPIC GSI N (16-23), for ACPI `Interrupt()` resources (see below). |
+| `aux-gsi1..3=N` | auxiliary lines 1-3 (draft 10), same rules; distinct GSIs. |
 | `log=FILE` | per-instance log for lines the model writes through `fsc_host_ext.log` (default stderr, prefixed `[id]`). |
 | `ctl=CMD` | runtime command channel, settable while running (see below). Not a startup option. |
 | `aux-gpe=N` | GPE input line 0 into the chipset GPE0 block, bit N (q35 0-63, pc 0-15; not 1-6). See "GPE input lines" below. |
@@ -652,3 +653,23 @@ QEMU_EXTRA="-drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CO
 
 `test/find_efi_mmap.py` finds the UEFI memory map that a UEFI OS received
 in an HMP `pmemsave` dump of guest RAM, and prints it.
+
+## Draft 10: alternate host bridge, BAR RAM alias, stolen pointer
+
+- `-global mch.x-alt-id=1022:1630[:RR[:SSVV:SSID]] -global mch.x-alt-model=ID`
+  (q35): firmware sees the Q35 MCH; the fsc device with `id=ID` calls
+  `fsc_host_ext.host_bridge_switch(opaque, 1)` (e.g. from an aux I/O write
+  in `\_SB._INI`) and 00:00.0 then reads as the alternate identity, with
+  config 0x60-0x6f / 0xb8-0xbf served by `fakegpu_hostcfg_read/_write`
+  (an AMD root complex's SMN index/data for amd_nb / amd_pmc).  Every reset
+  restores Q35.  S3 resume firmware writes PCIEXBAR into the switched window,
+  so this mode is s2idle-only.  The realize-time check fails if `ID` names
+  no fsc device.
+- `fakegpu_bar_ram_alias`: a BAR range that is plain guest RAM (an APU's
+  carve-out through BAR0) is overlaid with a RAM alias; CPU accesses never
+  reach the model.
+- `fakegpu_stolen_attach`: the model gets a host pointer to its stolen
+  range (no dma_read/_write); TCG does not see those writes as code
+  changes.
+- Tested by `MULTI=1 MACHINE=q35` (stub `--hostcfg --stolen-mib 4` on nicA,
+  `aux-gsi1` on nicA).

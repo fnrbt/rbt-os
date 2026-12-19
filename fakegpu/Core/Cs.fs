@@ -21,7 +21,7 @@ type EngineDef =
       EnableReg: int; EnableShift: int; MaskReg: int; MaskShift: int
       /// GEN6_GDRST domain bit (GEN11_GRDOM_*).
       ResetBit: uint32
-      /// CmdTable engine flag: 1 render, 2 blitter, 4 video.
+      /// CmdTable engine flag: 1 render, 2 blitter, 4 video, 0 MI/GSC only.
       CmdFlag: int
       /// GEN12_*_AUX_INV register (self-clearing AUX table invalidate).
       AuxInv: int }
@@ -63,9 +63,23 @@ let dg2Engines =
              ResetBit = 1u <<< 14; CmdFlag = 4; AuxInv = 0x4238 }
            ccs 0; ccs 1; ccs 2; ccs 3 |]
 
+/// MTL adds CCS0 to the primary GT and GSCCS to the standalone media GT.
+/// The latter reports OTHER class, instance 6, via the CSME interrupt.
+let mtlEngines =
+    Array.append adlEngines
+        [| dg2Engines |> Array.find (fun d -> d.Class = 5 && d.Inst = 0)
+           { Name = "gsc0"; Base = 0x11A000; Bank = 0; Bit = 31; Class = 4; Inst = 6
+             EnableReg = 0x190044; EnableShift = 0; MaskReg = 0x1900F4; MaskShift = 0
+             ResetBit = 1u <<< 21; CmdFlag = 0; AuxInv = -1 } |]
+
+let mediaEngine (d: EngineDef) = d.Class = 1 || d.Class = 2 || d.Class = 4
+
 /// The engine table of this device's platform (indices are engine slots:
 /// Execlists Eng.Idx, Gpu.GtPending).
-let enginesOf (g: Gpu) = if g.Opts.Platform = "dg2" then dg2Engines else adlEngines
+let enginesOf (g: Gpu) =
+    if g.Desc.IsDgfx then dg2Engines
+    elif g.Desc.HasMediaGt then mtlEngines
+    else adlEngines
 
 // GT engine interrupt bits (intel_gt_regs.h)
 let GT_RENDER_USER_INTERRUPT = 1u
@@ -153,6 +167,9 @@ type Stop =
 type Eng(def: EngineDef, idx: int) =
     member _.Def = def
     member _.Idx = idx
+    /// Command set of the engine's GT: Gen12 (gen120.xml) or, on Xe-HP
+    /// and Xe-LPG (DG2/MTL), gen125.xml (CmdTableXeHp).
+    member val XeHp = false with get, set
     // --- execlists ---
     /// Current element list (ELSP port descriptors) and the running port.
     member val Ports : uint64[] = [| 0UL; 0UL |] with get, set
@@ -195,6 +212,8 @@ type Eng(def: EngineDef, idx: int) =
     member val GucOwned = false with get, set
     /// GPGPU front-end state (render engine).
     member val Compute = Compute.CsState()
+    /// VDBox (MFX + VDEnc) state (video engines).
+    member val Media = FakeGpu.Media.Vdbox.VState()
     member val Render = Render.RState()
     member this.Reg(off: int) = def.Base + off
     member this.Idle = not this.Active
@@ -268,6 +287,11 @@ let private privileged (g: Gpu) (e: Eng) (r: int) =
     // Blitter tiling select stays user-accessible on the copy engine (IGT
     // gem_blits writes it from unprivileged batches for Y-tiled XY_SRC_COPY).
     && not (e.Def.Class = 3 && r = BCS_SWCTRL)
+    // The CS general purpose registers (engine base + 0x600..0x67F) of every
+    // engine are user state, also on the media engines above 0x130000: iHD
+    // runs MI_MATH / MI_ATOMIC status sequences on GPR0/GPR4 of vcs from its
+    // non-privileged encode batches (CodechalEncoderState status counter).
+    && not (enginesOf g |> Array.exists (fun d -> r >= d.Base + 0x600 && r < d.Base + 0x680))
 
 let private forcedNonpriv (g: Gpu) (e: Eng) (r: int) =
     let b = e.Def.Base
@@ -355,13 +379,17 @@ let cmdLength (e: Eng) (dw0: uint32) : struct (int * string) =
         else
             match op with
             | 0x12u | 0x13u | 0x26u | 0x28u -> struct (int (dw0 &&& 0x3Fu) + 2, null)
-            | 0x20u | 0x27u -> struct (int (dw0 &&& 0x3FFu) + 2, null)
+            | 0x20u | 0x23u | 0x27u -> struct (int (dw0 &&& 0x3FFu) + 2, null)
             | _ -> struct (int (dw0 &&& 0xFFu) + 2, null)
+    | 2u when e.Def.Class = 4 ->
+        if dw0 = Gsc.FW_LOAD then struct (4, "GSC_FW_LOAD")
+        elif dw0 = Gsc.HECI_CMD_PKT then struct (8, "GSC_HECI_CMD_PKT")
+        else struct (0, null)
     | 2u -> if e.Def.CmdFlag = 2 then struct (int (dw0 &&& 0xFFu) + 2, null) else struct (0, null)
     | 3u ->
         let mutable r = struct (0, null)
         let mutable i = 0
-        let t = CmdTable.cmd3d
+        let t = if e.XeHp then CmdTableXeHp.cmd3d else CmdTable.cmd3d
         while i < t.Length do
             let struct (mask, value, lmask, bias, engs, name) = t.[i]
             if dw0 &&& mask = value && engs &&& e.Def.CmdFlag <> 0 then
@@ -394,6 +422,17 @@ let run (g: Gpu) (mem: GtMem) (e: Eng) (deadline: int64) (pending: unit -> bool)
     let mutable stop = Budget
     let mutable go = true
     let mutable guard = 0
+    // Pure-loop fast-forward (IGT spinners: ARB_CHECK, NOOPs, COND_BBE, BB_START back
+    // to the start).  Within one run guest memory and the engine's inputs do not
+    // change, so every iteration of a loop that only re-reads memory and does not
+    // arbitrate is identical: skip whole iterations up to the deadline.
+    let mutable loopVa = UInt64.MaxValue
+    let mutable loopSpace = Ggtt
+    let mutable loopPriv = false
+    let mutable loopDepth = -1
+    let mutable loopT0 = 0L
+    let mutable loopC0 = 0L
+    let mutable loopPure = false
     // Error: invalid instruction (RING_EIR) -> CS master error interrupt, engine halts.
     let invalid (dw0: uint32) (why: string) =
         log g e ($"invalid instruction 0x{dw0:x8} at 0x{acthd e:x} ({why}); engine halted")
@@ -436,8 +475,11 @@ let run (g: Gpu) (mem: GtMem) (e: Eng) (deadline: int64) (pending: unit -> bool)
     let spaceOf (ggttBit: bool) = if ggttBit && priv () then Ggtt else e.Space
     let pphwsp () = e.Lrca
     let hwsp () = uint64 (g.U32(e.Reg RING_HWS_PGA) &&& 0xFFFFF000u)
+    // CS-relative (MMIO remap / "add CS MMIO start offset", DW0 bit 19): the
+    // offset is relative to the engine's 16 KiB MMIO range, which on the video
+    // engines includes the HuC block (vcs0 HUC_STATUS2 = 0x1C0000 + 0x23B0).
     let regAddr (dw: uint32) (csRel: bool) =
-        if csRel then base' + int (dw &&& 0xFFCu) else int (dw &&& 0x7FFFFCu)
+        if csRel then base' + int (dw &&& 0x3FFCu) else int (dw &&& 0x7FFFFCu)
     let readReg (r: int) = if regOk g r then g.ReadReg r else 0u
     let writeReg (r: int) (v: uint32) =
         if not (regOk g r) then ()
@@ -509,9 +551,12 @@ let run (g: Gpu) (mem: GtMem) (e: Eng) (deadline: int64) (pending: unit -> bool)
             c.[0] <- dw0
             for i in 1 .. len - 1 do c.[i] <- fetch i
             let start = acthd e
+            let depth0 = e.Frames.Count
             advance len
             e.Time <- e.Time + CMD_NS + int64 len
             e.Cmds <- e.Cmds + 1L
+            if e.Def.CmdFlag = 4 && FakeGpu.Media.Vdbox.Trace.enabled then
+                FakeGpu.Media.Vdbox.Trace.cmd e.Def.Name (if e.Frames.Count > 0 then "bb" else "ring") start name3d c len
             let typ = dw0 >>> 29
             let miOp = (dw0 >>> 23) &&& 0x3Fu
             // MI_SET_PREDICATE: NOOP commands while the selected predicate holds.
@@ -624,7 +669,17 @@ let run (g: Gpu) (mem: GtMem) (e: Eng) (deadline: int64) (pending: unit -> bool)
                             writeReg r v
                             i <- i + 2
                         Next
-                    | 0x23u -> unsupported dw0 "MI_UPDATE_GTT"; Halt
+                    | 0x23u ->                                                       // MI_UPDATE_GTT
+                        // i915 intel_ggtt.c: the MTL binder submits up to 511
+                        // PTEs via BCS. DW1 is a GGTT byte address, not a GSM offset.
+                        if not (priv ()) then invalid dw0 "non-privileged MI_UPDATE_GTT"; Halt
+                        elif len < 4 || len % 2 <> 0 then invalid dw0 "invalid MI_UPDATE_GTT length"; Halt
+                        else
+                            let ptes = Runtime.InteropServices.MemoryMarshal.Cast<uint32, uint64>(ReadOnlySpan<uint32>(c, 2, len - 2))
+                            if Ggtt.updateEntries g (int (c.[1] >>> 12)) ptes then
+                                mem.InvalidateTlb()
+                                Next
+                            else invalid dw0 "MI_UPDATE_GTT outside GSM"; Halt
                     | 0x24u ->                                                       // MI_STORE_REGISTER_MEM
                         if dw0 &&& (1u <<< 21) <> 0u && not (predResult ()) then Next
                         else
@@ -743,9 +798,17 @@ let run (g: Gpu) (mem: GtMem) (e: Eng) (deadline: int64) (pending: unit -> bool)
                             else e.Frames.Clear()
                         Next
                     | _ -> invalid dw0 "MI opcode"; Halt
+                elif typ = 2u && e.Def.Class = 4 then
+                    if priv () then Gsc.execute g mem c; Next
+                    else invalid dw0 "privileged GSCCS packet"; Halt
                 elif typ = 2u then
                     let cmd = Array.sub c 0 len
-                    match Blt.exec mem e.Space (g.U32 BCS_SWCTRL) cmd with
+                    let r =
+                        // XY_CTRL_SURF_COPY_BLT: Xe-HP flat CCS (DG2) only.
+                        if g.Desc.IsDgfx && (dw0 >>> 22) &&& 0x7Fu = 0x48u then
+                            Blt.ctrlSurfCopy mem e.Space ((uint64 (g.U32 0x4910) >>> 8) * 0x10000UL) cmd
+                        else Blt.exec mem e.Space (g.U32 BCS_SWCTRL) cmd
+                    match r with
                     | Blt.Done ns -> e.Time <- e.Time + ns; Next
                     | Blt.Unsupported what -> unsupported dw0 what; Halt
                 else
@@ -789,10 +852,40 @@ let run (g: Gpu) (mem: GtMem) (e: Eng) (deadline: int64) (pending: unit -> bool)
                             unsupported dw0 name3d; Halt
                         | n when n.StartsWith "MF" || n.StartsWith "HCP_" || n.StartsWith "HUC_" || n.StartsWith "AVP_"
                                  || n.StartsWith "VDENC_" || n.StartsWith "SFC_" || n.StartsWith "VD_" ->
-                            if n.EndsWith "OBJECT" || n = "HUC_START" || n = "SFC_FRAME_START" || n = "VDENC_WALKER_STATE" then
+                            if e.Def.CmdFlag = 4 then
+                                compute (FakeGpu.Media.Vdbox.exec g e.Media mem e.Space e.Def.Base n c len (fun m -> log g e m))
+                            elif n.EndsWith "OBJECT" || n = "HUC_START" || n = "SFC_FRAME_START" || n = "VDENC_WALKER_STATE" then
                                 unsupported dw0 n; Halt
                             else Next
                         | _ -> Next                                              // state: no effect yet
+            if e.Def.CmdFlag = 4 && FakeGpu.Media.Vdbox.Trace.enabled && typ = 0u && not predicated then
+                match miOp with
+                | 0x24u | 0x29u ->
+                    let r = regAddr c.[1] (dw0 &&& (1u <<< 19) <> 0u)
+                    FakeGpu.Media.Vdbox.Trace.line ($"  -> reg 0x{r:x} = 0x{readReg r:x8}")
+                | 0x2Fu ->
+                    let a = addr48 (c.[1] &&& ~~~3u) c.[2]
+                    FakeGpu.Media.Vdbox.Trace.line ($"  -> mem 0x{a:x} = 0x{mem.Read32(spaceOf (dw0 &&& (1u <<< 22) <> 0u), a):x8} gpr0=0x{gpr g e 0:x}")
+                | _ -> ()
+            let pureCmd =
+                act = Next && typ = 0u && not predicated && e.SetPred = 0u
+                && (miOp = 0x05u || miOp = 0x31u || (miOp = 0x36u && e.Frames.Count = depth0))
+            if not pureCmd then loopPure <- false
+            elif miOp = 0x31u && e.Frames.Count > 0 then
+                let f = e.Frames.Peek()
+                if loopPure && f.Va = loopVa && f.Space = loopSpace && f.Priv = loopPriv && e.Frames.Count = loopDepth && e.Time > loopT0 then
+                    let dt = e.Time - loopT0
+                    let n = (deadline - e.Time) / dt - 1L
+                    if n > 0L then
+                        e.Time <- e.Time + n * dt
+                        e.Cmds <- e.Cmds + n * (e.Cmds - loopC0)
+                loopVa <- f.Va
+                loopSpace <- f.Space
+                loopPriv <- f.Priv
+                loopDepth <- e.Frames.Count
+                loopT0 <- e.Time
+                loopC0 <- e.Cmds
+                loopPure <- true
             match act with
             | Next -> ()
             | Block -> stop <- Blocked; go <- false

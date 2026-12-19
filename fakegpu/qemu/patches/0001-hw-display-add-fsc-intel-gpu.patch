@@ -16,6 +16,14 @@ computed over the whole GPE0 block, not only GPE byte 0.
 The graphics stolen-memory range (from the optional fakegpu_stolen_range
 export, or the stolen-base/stolen-size properties) is carved out of E820 RAM
 and added as E820_RESERVED before etc/e820 is handed to the firmware.
+target/i386 (TCG): package C-state MSRs (PKG_CST_CONFIG_CONTROL and the
+PKG_Cn_RESIDENCY counters) served by the device when a model exports
+fakegpu_pkg_cstate_limit: PC2/PC8/PC10 residency accrues in TSC ticks while
+every vCPU is halted, as deep as the shallowest model limit allows.
+hw/pci-host/q35: optional alternate host-bridge identity (mch.x-alt-id,
+mch.x-alt-model): firmware sees the Q35 MCH; a model switches 00:00.0 to e.g.
+an AMD root complex and serves config 0x60-0x6f / 0xb8-0xbf; reset restores
+Q35.
 
 fakegpu_model.h and fsc_pci_model.h are not part of this patch: build.sh
 copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
@@ -166,7 +174,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
  
      /*
       * Register wake-up support in QMP query-current-machine API
-@@ -669,12 +688,34 @@
+@@ -669,14 +688,36 @@
       */
      ar->gpe.sts = g_malloc0(len);
      ar->gpe.en = g_malloc0(len);
@@ -181,8 +189,8 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +    for (int i = 0; ar->gpe.level && i < ar->gpe.len / 2; i++) {
 +        ar->gpe.sts[i] |= ar->gpe.level[i];
 +    }
-+}
-+
+ }
+ 
 +void acpi_gpe_set_input(ACPIREGS *ar, qemu_irq irq, unsigned bit, bool level)
 +{
 +    unsigned byte = bit / 8;
@@ -198,9 +206,11 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +        ar->gpe.level[byte] &= ~mask;
 +    }
 +    acpi_update_sci(ar, irq);
- }
- 
++}
++
  static uint8_t *acpi_gpe_ioport_get_ptr(ACPIREGS *ar, uint32_t addr)
+ {
+     uint8_t *cur = NULL;
 @@ -699,8 +740,8 @@
      cur = acpi_gpe_ioport_get_ptr(ar, addr);
      if (addr < ar->gpe.len / 2) {
@@ -230,7 +240,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
  
 --- /dev/null
 +++ b/hw/audio/hda-intel-hdmi.c
-@@ -0,0 +1,800 @@
+@@ -0,0 +1,930 @@
 +/*
 + * Intel display audio codec (iDisp HDMI/DP codec) on the HDA link,
 + * as found on Alder Lake:  vendor 0x80862815 "Alderlake HDMI" (ADL-S) or
@@ -327,6 +337,15 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +    bool running;
 +    int64_t start_ns;
 +    uint64_t bytes_done;
++    /* playback pattern check (fakegpu/multi/audio/pcmpat.c) and routing */
++    uint32_t seq;
++    bool have_phase;
++    uint32_t phase;
++    uint64_t pat_frames, pat_ok, pat_bad, pat_tail, pat_skipped;
++    uint64_t to_sink;          /* frames sent while the route to a sink was live */
++    int32_t sink_pin;          /* last live route: pin index, -1 none */
++    int32_t sink_port;
++    uint8_t sink_ifr;          /* audio infoframe (DIP packet 0) transmitted */
 +} HDMICvt;
 +
 +struct HDAIntelHDMIState {
@@ -335,6 +354,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +    uint8_t afg_power;
 +    uint32_t subsystem;
 +    uint8_t vendor_param;
++    uint32_t stream_seq;
 +    HDMICvt cvt[NUM_CVTS];
 +    HDMIPin pin[NUM_PINS];
 +
@@ -450,6 +470,97 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +    return ch * cont;
 +}
 +
++/*
++ * Where converter c's samples go: the pin (device entry) that selects it with
++ * its output enabled, on a port whose transcoder has audio output enabled by
++ * the display engine (AUD_PIN_ELD_CP_VLD AUDIO_OUTPUT_ENABLE, the codec's
++ * presence detect).  ELD valid is not needed: i915 conveys the ELD through
++ * the audio component and leaves the hardware ELD invalid.  The converter's
++ * DIGEN bit does not gate it either: Linux (intelhdmi) never sets it on the
++ * iDisp converters and real parts play.  Returns the pin index or -1.
++ */
++static int hdmi_route(HDAIntelHDMIState *s, int c, int *port)
++{
++    int p, d;
++
++    *port = -1;
++    for (p = 0; p < NUM_PINS; p++) {
++        HDMIPin *pin = &s->pin[p];
++        if (!(pin->pinctl & 0x40)) {
++            continue;
++        }
++        for (d = 0; d < NUM_DEVS; d++) {
++            bool pd, eldv;
++            if (pin->dev[d].conn_sel != c) {
++                continue;
++            }
++            hdmi_pin_state(s, p, d, &pd, &eldv, NULL, 0);
++            if (pd) {
++                *port = p;
++                return p;
++            }
++        }
++    }
++    return -1;
++}
++
++static uint16_t pat_l(uint32_t n) { return (uint16_t)(n * 3u + 0x1234u); }
++static uint16_t pat_r(uint32_t n) { return pat_l(n) ^ 0x5a5a; }
++
++static void hdmi_play_check(HDAIntelHDMIState *s, int ci, const uint8_t *buf,
++                            uint32_t len)
++{
++    HDMICvt *c = &s->cvt[ci];
++    uint64_t frames = 0;
++    int port, p;
++
++    if ((c->format & 0x00ff) != 0x0011) {       /* 16-bit, 2 channels */
++        return;
++    }
++    for (uint32_t i = 0; i + 4 <= len; i += 4) {
++        uint16_t l = buf[i] | buf[i + 1] << 8, r = buf[i + 2] | buf[i + 3] << 8;
++        if (!c->have_phase) {
++            if (l == 0 && r == 0) {
++                c->pat_skipped++;
++                continue;
++            }
++            c->phase = (uint16_t)(l - 0x1234u) * 0xaaabu & 0xffff;
++            c->have_phase = true;
++        }
++        c->pat_frames++;
++        if (l == pat_l(c->phase) && r == pat_r(c->phase)) {
++            c->pat_ok++;
++            c->pat_bad += c->pat_tail;
++            c->pat_tail = 0;
++        } else {
++            c->pat_tail++;
++        }
++        c->phase++;
++        frames++;
++    }
++    p = hdmi_route(s, ci, &port);
++    if (p >= 0) {
++        HDMIDev *dev = &s->pin[p].dev[0];
++        c->to_sink += frames;
++        c->sink_pin = p;
++        c->sink_port = port;
++        c->sink_ifr = (dev->dip_xmit[0] & 0xc0) != 0 && dev->dip[0][0] == 0x84;
++    }
++}
++
++static void hdmi_stream_log(HDAIntelHDMIState *s, int ci)
++{
++    HDMICvt *c = &s->cvt[ci];
++
++    fprintf(stderr, "hda-intel-hdmi: playback seq %u cvt 0x%02x tag %u fmt 0x%04x "
++            "frames %" PRIu64 " pattern ok %" PRIu64 " bad %" PRIu64 " tail %" PRIu64
++            " lead-zero %" PRIu64 " sink %" PRIu64 " pin 0x%02x port %d ch %u"
++            " infoframe %u\n", c->seq, cvt_nids[ci], c->stream >> 4, c->format,
++            c->pat_frames, c->pat_ok, c->pat_bad, c->pat_tail, c->pat_skipped,
++            c->to_sink, c->sink_pin >= 0 ? pin_nids[c->sink_pin] : 0,
++            c->sink_port, c->chan_count + 1u, c->sink_ifr);
++}
++
 +static void hdmi_dma_arm(HDAIntelHDMIState *s)
 +{
 +    int i;
@@ -491,8 +602,10 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +            if (!hda_codec_xfer(&s->hda, c->stream >> 4, true, buf, n)) {
 +                /* controller stream gone: stop until it restarts */
 +                c->running = false;
++                hdmi_stream_log(s, i);
 +                break;
 +            }
++            hdmi_play_check(s, i, buf, n);
 +            c->bytes_done += n;
 +            left -= n;
 +        }
@@ -507,8 +620,16 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +        c->running = true;
 +        c->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 +        c->bytes_done = 0;
-+    } else if (!running) {
++        c->seq = ++s->stream_seq;
++        c->have_phase = false;
++        c->phase = 0;
++        c->pat_frames = c->pat_ok = c->pat_bad = c->pat_tail = c->pat_skipped = 0;
++        c->to_sink = 0;
++        c->sink_pin = c->sink_port = -1;
++        c->sink_ifr = 0;
++    } else if (!running && c->running) {
 +        c->running = false;
++        hdmi_stream_log(s, c - s->cvt);
 +    }
 +}
 +
@@ -760,7 +881,10 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +        cv->stream = payload;
 +        if ((old >> 4) != (payload >> 4)) {
 +            /* moved to another stream: (re)start pacing on the next start */
-+            cv->running = false;
++            if (cv->running) {
++                cv->running = false;
++                hdmi_stream_log(s, c);
++            }
 +            hdmi_dma_arm(s);
 +        }
 +        return 0;
@@ -916,7 +1040,10 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +    if (bus->link_reset && s->afg_power == 3) {
 +        dbg(s, 1, "link reset in D3: context kept");
 +        for (i = 0; i < NUM_CVTS; i++) {
-+            s->cvt[i].running = false;
++            if (s->cvt[i].running) {
++                s->cvt[i].running = false;
++                hdmi_stream_log(s, i);
++            }
 +        }
 +        if (s->dma_timer) {
 +            timer_del(s->dma_timer);
@@ -970,6 +1097,18 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +        VMSTATE_BOOL(running, HDMICvt),
 +        VMSTATE_INT64(start_ns, HDMICvt),
 +        VMSTATE_UINT64(bytes_done, HDMICvt),
++        VMSTATE_UINT32(seq, HDMICvt),
++        VMSTATE_BOOL(have_phase, HDMICvt),
++        VMSTATE_UINT32(phase, HDMICvt),
++        VMSTATE_UINT64(pat_frames, HDMICvt),
++        VMSTATE_UINT64(pat_ok, HDMICvt),
++        VMSTATE_UINT64(pat_bad, HDMICvt),
++        VMSTATE_UINT64(pat_tail, HDMICvt),
++        VMSTATE_UINT64(pat_skipped, HDMICvt),
++        VMSTATE_UINT64(to_sink, HDMICvt),
++        VMSTATE_INT32(sink_pin, HDMICvt),
++        VMSTATE_INT32(sink_port, HDMICvt),
++        VMSTATE_UINT8(sink_ifr, HDMICvt),
 +        VMSTATE_END_OF_LIST()
 +    }
 +};
@@ -981,6 +1120,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +        VMSTATE_UINT8(afg_power, HDAIntelHDMIState),
 +        VMSTATE_UINT32(subsystem, HDAIntelHDMIState),
 +        VMSTATE_UINT8(vendor_param, HDAIntelHDMIState),
++        VMSTATE_UINT32(stream_seq, HDAIntelHDMIState),
 +        VMSTATE_STRUCT_ARRAY(cvt, HDAIntelHDMIState, NUM_CVTS, 1,
 +                             vmstate_hdmi_cvt, HDMICvt),
 +        VMSTATE_STRUCT_ARRAY(pin, HDAIntelHDMIState, NUM_PINS, 1,
@@ -1031,6 +1171,1125 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +}
 +
 +type_init(hdmi_register_types)
+--- /dev/null
++++ b/hw/audio/hda-realtek-alc.c
+@@ -0,0 +1,1116 @@
++/*
++ * Realtek ALC256 analog HDA codec, as on the System76 Darter Pro darp8
++ * (Clevo NS50PU, Alder Lake-P): codec address 0, vendor 0x10ec0256,
++ * revision 0x100002, subsystem 0x15587716.
++ *
++ * Sources (real hardware; see also the coefficient table below):
++ *  [NUC11] alsa-info of an Intel NUC11PAHi5, ALC256 rev 0x100002:
++ *          https://gist.github.com/snj33v/c851bb87df395a415b73740fffb93493
++ *          -> node list, widget caps, amp caps, pin caps, connection
++ *             lists, PCM caps, power states, GPIO count, processing caps
++ *  [DELL]  ALC256 rev 0x100002 codec dump (Dell 1028:0798):
++ *          https://gist.github.com/Nihhaar/505b363ce11e80d23182d2e7f664230f
++ *          -> cross-check of the node graph (pin 0x14 connects 0x02 only)
++ *  [DARP8] System76 firmware-open models/darp8/coreboot-collector.txt and
++ *          coreboot src/mainboard/system76/adl/variants/darp8/hda_verb.c
++ *          -> vendor/revision/subsystem, pin configuration defaults (what
++ *             the firmware programs; this model powers up in that state,
++ *             since our firmware does not run coreboot's verb table)
++ *
++ * Topology: 0x02/0x03 DACs, 0x06 S/PDIF out converter, 0x07/0x08/0x09
++ * ADCs, 0x12 internal (digital) mic, 0x13 unused mic, 0x14 speaker,
++ * 0x18 0x19 0x1a 0x1b analog jacks (0x19 = the combo-jack headset mic on
++ * darp8), 0x1d PC beep / "ass" config pin, 0x1e S/PDIF out pin, 0x21
++ * headphone jack, 0x22/0x23 input mixers, 0x24 selector, 0x20 the Realtek
++ * vendor processing-coefficient widget.  NIDs 0x53/0x57 are hidden
++ * (outside the AFG node range) but answer coefficient verbs: Linux
++ * alc256_init / alc_headset_mode_* write them.
++ *
++ * Jack: property "jack" = none | headphone | headset (CTIA) | headset-omtp,
++ * changeable at run time (qom-set).  Pin 0x21 senses presence and sends an
++ * unsolicited response when enabled.  The headset type is what Linux reads
++ * back in coefficient 0x46 bits 6:4 while it biases the jack through
++ * coefficient 0x45 (realtek.c alc_determine_headset_type).
++ *
++ * Streams (QEMU virtual clock, no audio backend, replay-safe):
++ *  - playback: a DAC with a running stream consumes the controller DMA at
++ *    its format's rate and checks the samples against the pcmpat test
++ *    pattern (fakegpu/multi/audio/pcmpat.c); at stream stop it logs
++ *    "hda-realtek-alc: playback ..." with the pattern result and how many
++ *    frames reached the speaker / headphone (pin enabled, unmuted, EAPD,
++ *    selected, jack plugged).
++ *  - capture: an ADC with a running stream produces the pcmpat pattern when
++ *    its input path reaches a live source (internal mic 0x12 always, the
++ *    headset mic 0x19 with a headset plugged), with the ADC and pin boost
++ *    gains applied, and zeros otherwise.
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License version 2 or later.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/timer.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "hw/core/qdev-properties.h"
++#include "intel-hda.h"
++#include "intel-hda-defs.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++#include <math.h>
++
++#define TYPE_HDA_REALTEK_ALC "hda-realtek-alc"
++OBJECT_DECLARE_SIMPLE_TYPE(HDARealtekState, HDA_REALTEK_ALC)
++
++#define NID_FIRST   0x02
++#define NID_LAST    0x24
++#define NUM_NODES   (NID_LAST - NID_FIRST + 1)
++#define MAX_CONN    6
++#define NUM_COEF    0x80          /* per coefficient node (0x20 has 91 [NUC11]) */
++#define COEF_NODES  3             /* 0x20, 0x53, 0x57 */
++
++/* widget types (wcaps 23:20) */
++#define WT_OUT   0x0
++#define WT_IN    0x1
++#define WT_MIX   0x2
++#define WT_SEL   0x3
++#define WT_PIN   0x4
++#define WT_VEND  0xf
++
++typedef struct ALCNodeInfo {
++    uint8_t  nid;
++    uint32_t wcaps;
++    uint32_t pincap;
++    uint32_t amp_in_caps;
++    uint32_t amp_out_caps;
++    uint32_t pcm;            /* param 0x0a; formats param 0x0b = 1 (PCM) */
++    uint32_t config;         /* pin config default after firmware [DARP8] */
++    uint8_t  nconn;
++    uint8_t  conn[MAX_CONN];
++    uint8_t  amp_in_reset;   /* reset value of each amp-in (L=R) */
++    uint8_t  amp_out_reset;
++} ALCNodeInfo;
++
++/*
++ * [NUC11] values, pin configs from [DARP8].  Amp reset values: the unused
++ * widgets in [NUC11] show the power-on values (DAC 0x03 [0x57 0x57], ADCs
++ * 0x08/0x09 [0x97 0x97], mixer inputs [0x80 0x80], pin amp-out [0x80],
++ * pin boost [0x00]).
++ */
++static const ALCNodeInfo alc256_nodes[] = {
++    { 0x02, 0x00041d, 0, 0, 0x00025757, 0x000e0060, 0, 0, {0}, 0, 0x57 },
++    { 0x03, 0x00041d, 0, 0, 0x00025757, 0x000e0060, 0, 0, {0}, 0, 0x57 },
++    { 0x04, 0xf00000 },
++    { 0x05, 0xf00000 },
++    { 0x06, 0x000611, 0, 0, 0, 0x000e05e0, 0, 0, {0}, 0, 0 },
++    { 0x07, 0x10051b, 0, 0x80023f17, 0, 0x000e0560, 0, 1, {0x24}, 0x97, 0 },
++    { 0x08, 0x10051b, 0, 0x80023f17, 0, 0x000e0560, 0, 1, {0x23}, 0x97, 0 },
++    { 0x09, 0x10051b, 0, 0x80023f17, 0, 0x000e0560, 0, 1, {0x22}, 0x97, 0 },
++    { 0x0a, 0xf00000 }, { 0x0b, 0xf00000 }, { 0x0c, 0xf00000 },
++    { 0x0d, 0xf00000 }, { 0x0e, 0xf00000 }, { 0x0f, 0xf00000 },
++    { 0x10, 0xf00000 }, { 0x11, 0xf00000 },
++    { 0x12, 0x40040b, 0x00000020, 0x00270300, 0, 0, 0x90a60130, 0, {0}, 0, 0 },
++    { 0x13, 0x40040b, 0x00000020, 0x00270300, 0, 0, 0x40000000, 0, {0}, 0, 0 },
++    { 0x14, 0x40058d, 0x00010014, 0, 0x80000000, 0, 0x90170110, 1, {0x02}, 0, 0x80 },
++    { 0x15, 0xf00000 }, { 0x16, 0xf00000 }, { 0x17, 0xf00000 },
++    { 0x18, 0x40048b, 0x00003724, 0x00270300, 0, 0, 0x411111f0, 0, {0}, 0, 0 },
++    { 0x19, 0x40048b, 0x00003724, 0x00270300, 0, 0, 0x411111f0, 0, {0}, 0, 0 },
++    { 0x1a, 0x40048b, 0x00003724, 0x00270300, 0, 0, 0x411111f0, 0, {0}, 0, 0 },
++    { 0x1b, 0x40058f, 0x00013734, 0x00270300, 0x80000000, 0, 0x411111f0, 2,
++      {0x02, 0x03}, 0, 0x80 },
++    { 0x1c, 0xf00000 },
++    { 0x1d, 0x400400, 0x00000020, 0, 0, 0, 0x41700001, 0, {0}, 0, 0 },
++    { 0x1e, 0x400781, 0x00000014, 0, 0, 0, 0x411111f0, 1, {0x06}, 0, 0 },
++    { 0x1f, 0xf00000 },
++    { 0x20, 0xf00040 },
++    { 0x21, 0x40058d, 0x0001001c, 0, 0x80000000, 0, 0x02211020, 2,
++      {0x02, 0x03}, 0, 0x80 },
++    { 0x22, 0x20010b, 0, 0x80000000, 0, 0, 0, 5,
++      {0x18, 0x19, 0x1a, 0x1b, 0x1d}, 0x80, 0 },
++    { 0x23, 0x20010b, 0, 0x80000000, 0, 0, 0, 6,
++      {0x18, 0x19, 0x1a, 0x1b, 0x1d, 0x12}, 0x80, 0 },
++    { 0x24, 0x300101, 0, 0, 0, 0, 0, 2, {0x12, 0x13}, 0, 0 },
++};
++
++/*
++ * Processing coefficients: reset values with a real source.  Every other
++ * index reads 0 until written and is logged once ("no known reset value")
++ * so a reliance on an unknown value is visible.
++ *   0x20/0x36 = 0x3717  Documentation/sound/hd-audio/realtek-pc-beep.rst:
++ *                       documented power-on value on ALC256 (PC beep on
++ *                       1Ah to headphone and speaker; reset after S3)
++ *   0x20/0x10 = 0x1d20  read back on an ALC256 rev 0x100002 (ASUS
++ *                       PM3406CHA) under Linux, bit 9 already cleared by
++ *                       alc_fill_eapd_coef: https://github.com/omacom/omarchy/issues/11660
++ *                       (reset value of bit 9 unknown; taken as read)
++ * Coefficient 0x46 bits 6:4 are the jack-type sense (see alc_coef_read).
++ */
++typedef struct ALCCoefReset {
++    uint8_t nid, idx;
++    uint16_t val;
++} ALCCoefReset;
++
++static const ALCCoefReset alc256_coef_reset[] = {
++    { 0x20, 0x36, 0x3717 },
++    { 0x20, 0x10, 0x1d20 },
++};
++
++static const uint8_t coef_nids[COEF_NODES] = { 0x20, 0x53, 0x57 };
++
++enum { JACK_NONE, JACK_HP, JACK_CTIA, JACK_OMTP };
++static const char *const jack_names[] = {
++    "none", "headphone", "headset", "headset-omtp"
++};
++
++typedef struct ALCNode {
++    uint8_t  pinctl;
++    uint8_t  conn_sel;
++    uint8_t  eapd;
++    uint8_t  unsol;
++    uint8_t  power;
++    uint8_t  amp_in[MAX_CONN][2];
++    uint8_t  amp_out[2];
++    uint32_t config;
++    /* converters */
++    uint16_t format;
++    uint8_t  stream;           /* tag << 4 | channel */
++    uint8_t  dig1, dig2, dig3;
++    bool     running;
++    int64_t  start_ns;
++    uint64_t frames_done;
++    /* playback pattern check / capture pattern generator */
++    bool     have_phase;
++    uint32_t phase;
++    uint64_t pat_frames, pat_ok, pat_bad, pat_skipped;
++    uint64_t pat_tail;         /* mismatches after the last good frame (drain tail) */
++    uint64_t to_speaker, to_headphone;
++    uint32_t seq;              /* stream start number (log grouping) */
++} ALCNode;
++
++struct HDARealtekState {
++    HDACodecDevice hda;
++
++    ALCNode node[NUM_NODES];
++    uint8_t afg_power;
++    uint32_t subsystem;
++    uint8_t gpio_data, gpio_mask, gpio_dir, gpio_wake, gpio_unsol, gpio_sticky;
++    uint8_t beep;
++    uint16_t coef[COEF_NODES][NUM_COEF];
++    uint8_t coef_idx[COEF_NODES];
++    uint8_t coef_logged[COEF_NODES][NUM_COEF / 8];
++    uint8_t jack;              /* JACK_* */
++    uint32_t stream_seq;
++
++    QEMUTimer *dma_timer;
++
++    /* properties */
++    uint32_t vendor_id;
++    uint32_t subsystem_prop;
++    uint32_t dma_us;
++    uint32_t debug;
++};
++
++#define dbg(s, lvl, fmt, ...) do { \
++        if ((s)->debug >= (lvl)) { \
++            fprintf(stderr, "hda-realtek-alc: " fmt "\n", ## __VA_ARGS__); \
++        } \
++    } while (0)
++
++static const ALCNodeInfo *ninfo(uint32_t nid)
++{
++    if (nid < NID_FIRST || nid > NID_LAST) {
++        return NULL;
++    }
++    return &alc256_nodes[nid - NID_FIRST];
++}
++
++static ALCNode *nstate(HDARealtekState *s, uint32_t nid)
++{
++    return &s->node[nid - NID_FIRST];
++}
++
++static int wtype(const ALCNodeInfo *ni)
++{
++    return (ni->wcaps >> 20) & 0xf;
++}
++
++/* ------------------------------------------------------------------ */
++/* test pattern (fakegpu/multi/audio/pcmpat.c)                          */
++
++static uint16_t pat_l(uint32_t n) { return (uint16_t)(n * 3u + 0x1234u); }
++static uint16_t pat_r(uint32_t n) { return pat_l(n) ^ 0x5a5a; }
++
++/* ------------------------------------------------------------------ */
++/* coefficients                                                         */
++
++static int coef_slot(uint32_t nid)
++{
++    for (int i = 0; i < COEF_NODES; i++) {
++        if (coef_nids[i] == nid) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++static void coef_reset(HDARealtekState *s)
++{
++    memset(s->coef, 0, sizeof(s->coef));
++    memset(s->coef_idx, 0, sizeof(s->coef_idx));
++    for (size_t i = 0; i < ARRAY_SIZE(alc256_coef_reset); i++) {
++        const ALCCoefReset *r = &alc256_coef_reset[i];
++        s->coef[coef_slot(r->nid)][r->idx] = r->val;
++    }
++}
++
++static bool coef_known(uint8_t nid, uint8_t idx)
++{
++    for (size_t i = 0; i < ARRAY_SIZE(alc256_coef_reset); i++) {
++        if (alc256_coef_reset[i].nid == nid && alc256_coef_reset[i].idx == idx) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/*
++ * Jack-type sense in coefficient 0x46 bits 6:4.  Linux biases the combo
++ * jack with coefficient 0x45 (0xd089: CTIA test, 0xe089: OMTP test) and
++ * reads 0x46; (val & 0x70) == 0x70 means the plugged headset matches
++ * (realtek.c alc_determine_headset_type, ALC256 case).
++ * The comparator only reports while a test bias is applied (0x45 bit 10
++ * clear: x089); with a mode latched (c489/d489/e489, bit 10 set) it reads 0.
++ * Assumption, no datasheet: Linux only reads the sense right after writing
++ * a x089 bias, and other 0x46 accesses (alc256_init's 3k pull-low update)
++ * are read-modify-writes of bits 13:12 that must not see a stale "match".
++ */
++static uint16_t coef_jack_sense(HDARealtekState *s)
++{
++    uint16_t bias = s->coef[0][0x45] & 0xf000;
++
++    if (s->coef[0][0x45] & 0x0400) {
++        return 0;
++    }
++
++    if ((s->jack == JACK_CTIA && bias == 0xd000) ||
++        (s->jack == JACK_OMTP && bias == 0xe000)) {
++        return 0x70;
++    }
++    return 0;
++}
++
++static uint16_t alc_coef_read(HDARealtekState *s, int slot, uint8_t idx)
++{
++    uint8_t nid = coef_nids[slot];
++    uint16_t v;
++
++    if (idx >= NUM_COEF) {
++        return 0;
++    }
++    v = s->coef[slot][idx];
++    if (nid == 0x20 && idx == 0x46) {
++        v = (v & ~0x70) | coef_jack_sense(s);
++    } else if (!coef_known(nid, idx) &&
++               !(s->coef_logged[slot][idx / 8] & (1 << (idx % 8)))) {
++        s->coef_logged[slot][idx / 8] |= 1 << (idx % 8);
++        /* always reported: a guest relying on an unknown value must show */
++        fprintf(stderr, "hda-realtek-alc: coef nid 0x%02x idx 0x%02x read, "
++                "no known reset value (returns 0x%04x)\n", nid, idx, v);
++    }
++    return v;
++}
++
++/* ------------------------------------------------------------------ */
++/* routing                                                              */
++
++static bool pin_plugged(HDARealtekState *s, uint32_t nid)
++{
++    switch (nid) {
++    case 0x21: return s->jack != JACK_NONE;
++    case 0x19: return s->jack == JACK_CTIA || s->jack == JACK_OMTP;
++    default:   return false;
++    }
++}
++
++static bool pin_out_live(HDARealtekState *s, uint32_t pin, uint32_t dac)
++{
++    const ALCNodeInfo *ni = ninfo(pin);
++    ALCNode *n = nstate(s, pin);
++
++    if (!(n->pinctl & 0x40) || n->power != 0) {
++        return false;
++    }
++    if ((n->amp_out[0] & 0x80) && (n->amp_out[1] & 0x80)) {
++        return false;
++    }
++    if ((ni->pincap & (1 << 16)) && !(n->eapd & 0x02)) {
++        return false;
++    }
++    if (ni->nconn == 0 || ni->conn[MIN(n->conn_sel, ni->nconn - 1)] != dac) {
++        return false;
++    }
++    return pin == 0x14 || pin_plugged(s, pin);
++}
++
++/* gain of an amp step in dB: (step - ofs) * (stepsize + 1) / 4 */
++static double amp_db(uint32_t caps, uint8_t val)
++{
++    int ofs = caps & 0x7f;
++    int stepsize = (caps >> 16) & 0x7f;
++    return ((int)(val & 0x7f) - ofs) * (stepsize + 1) / 4.0;
++}
++
++/*
++ * The live source pin of an ADC's input path and the total gain (dB);
++ * 0 if no unmuted path reaches a live source.  The internal mic is always
++ * live; the headset mic only with a headset plugged.
++ */
++static uint32_t adc_source(HDARealtekState *s, uint32_t adc, double *gain_db,
++                           bool *muted)
++{
++    const ALCNodeInfo *ai = ninfo(adc);
++    ALCNode *an = nstate(s, adc);
++    uint32_t mid = ai->conn[0];
++    const ALCNodeInfo *mi = ninfo(mid);
++    ALCNode *mn = nstate(s, mid);
++    uint32_t pin = 0;
++
++    *muted = (an->amp_in[0][0] & 0x80) && (an->amp_in[0][1] & 0x80);
++    *gain_db = amp_db(ai->amp_in_caps, an->amp_in[0][0]);
++    if (wtype(mi) == WT_SEL) {
++        pin = mi->conn[MIN(mn->conn_sel, mi->nconn - 1)];
++    } else {
++        for (int i = 0; i < mi->nconn; i++) {
++            uint32_t p = mi->conn[i];
++            if (!(mn->amp_in[i][0] & 0x80) &&
++                ((p == 0x12) || pin_plugged(s, p))) {
++                pin = p;
++                break;
++            }
++        }
++    }
++    if (!pin) {
++        return 0;
++    }
++    if (!(nstate(s, pin)->pinctl & 0x20)) {
++        return 0;
++    }
++    if (pin != 0x12 && !pin_plugged(s, pin)) {
++        return 0;
++    }
++    *gain_db += amp_db(ninfo(pin)->amp_in_caps, nstate(s, pin)->amp_in[0][0]);
++    return pin;
++}
++
++/* ------------------------------------------------------------------ */
++/* streams                                                              */
++
++static uint32_t fmt_rate(uint16_t fmt)
++{
++    uint32_t base = (fmt & (1 << 14)) ? 44100 : 48000;
++    return base * (((fmt >> 11) & 7) + 1) / (((fmt >> 8) & 7) + 1);
++}
++
++static uint32_t fmt_frame_bytes(uint16_t fmt)
++{
++    uint32_t bits = (fmt >> 4) & 7;
++    return ((fmt & 0xf) + 1) * (bits == 0 ? 1 : bits == 1 ? 2 : 4);
++}
++
++static bool fmt_is_pattern(uint16_t fmt)
++{
++    return (fmt & 0x00ff) == 0x0011;     /* 16-bit, 2 channels */
++}
++
++static void play_check(HDARealtekState *s, uint32_t nid, ALCNode *c,
++                       const uint8_t *buf, uint32_t len)
++{
++    uint64_t frames = 0;
++
++    if (!fmt_is_pattern(c->format)) {
++        return;
++    }
++    for (uint32_t i = 0; i + 4 <= len; i += 4) {
++        uint16_t l = buf[i] | buf[i + 1] << 8, r = buf[i + 2] | buf[i + 3] << 8;
++        if (!c->have_phase) {
++            if (l == 0 && r == 0) {
++                c->pat_skipped++;
++                continue;
++            }
++            c->phase = (uint16_t)(l - 0x1234u) * 0xaaabu & 0xffff;
++            c->have_phase = true;
++        }
++        c->pat_frames++;
++        if (l == pat_l(c->phase) && r == pat_r(c->phase)) {
++            c->pat_ok++;
++            c->pat_bad += c->pat_tail;   /* mismatches followed by good data */
++            c->pat_tail = 0;
++        } else {
++            c->pat_tail++;
++        }
++        c->phase++;
++        frames++;
++    }
++    if (pin_out_live(s, 0x14, nid)) {
++        c->to_speaker += frames;
++    }
++    if (pin_out_live(s, 0x21, nid)) {
++        c->to_headphone += frames;
++    }
++}
++
++static void capture_fill(HDARealtekState *s, uint32_t nid, ALCNode *c,
++                         uint8_t *buf, uint32_t len)
++{
++    double gain_db;
++    bool muted;
++    uint32_t src = adc_source(s, nid, &gain_db, &muted);
++    double g = pow(10.0, gain_db / 20.0);
++
++    memset(buf, 0, len);
++    if (!fmt_is_pattern(c->format)) {
++        return;
++    }
++    for (uint32_t i = 0; i + 4 <= len; i += 4) {
++        uint16_t l = 0, r = 0;
++        if (src && !muted) {
++            l = pat_l(c->phase);
++            r = pat_r(c->phase);
++            if (fabs(gain_db) > 0.001) {
++                l = (uint16_t)(int16_t)lrint(MAX(-32768.0, MIN(32767.0, (int16_t)l * g)));
++                r = (uint16_t)(int16_t)lrint(MAX(-32768.0, MIN(32767.0, (int16_t)r * g)));
++            }
++            c->pat_ok++;
++        }
++        c->phase++;
++        c->pat_frames++;
++        buf[i] = l; buf[i + 1] = l >> 8; buf[i + 2] = r; buf[i + 3] = r >> 8;
++    }
++    c->to_speaker = src;       /* capture: remember the source for the log */
++}
++
++static void stream_log(HDARealtekState *s, uint32_t nid, ALCNode *c)
++{
++    const ALCNodeInfo *ni = ninfo(nid);
++
++    if (wtype(ni) == WT_OUT) {
++        fprintf(stderr, "hda-realtek-alc: playback seq %u cvt 0x%02x tag %u fmt 0x%04x "
++                "frames %" PRIu64 " pattern ok %" PRIu64 " bad %" PRIu64
++                " tail %" PRIu64 " lead-zero %" PRIu64 " speaker %" PRIu64 " headphone %" PRIu64
++                " jack %s\n", c->seq, nid, c->stream >> 4, c->format, c->pat_frames,
++                c->pat_ok, c->pat_bad, c->pat_tail, c->pat_skipped, c->to_speaker,
++                c->to_headphone, jack_names[s->jack]);
++    } else {
++        fprintf(stderr, "hda-realtek-alc: capture seq %u cvt 0x%02x tag %u fmt 0x%04x "
++                "frames %" PRIu64 " pattern %" PRIu64 " source 0x%02x jack %s\n",
++                c->seq, nid, c->stream >> 4, c->format, c->pat_frames, c->pat_ok,
++                (unsigned)c->to_speaker, jack_names[s->jack]);
++    }
++}
++
++static void alc_dma_arm(HDARealtekState *s)
++{
++    for (int i = 0; i < NUM_NODES; i++) {
++        if (s->node[i].running) {
++            timer_mod(s->dma_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                      (int64_t)s->dma_us * 1000);
++            return;
++        }
++    }
++    timer_del(s->dma_timer);
++}
++
++static void alc_dma_tick(void *opaque)
++{
++    HDARealtekState *s = opaque;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    uint8_t buf[4096];
++
++    for (int i = 0; i < NUM_NODES; i++) {
++        uint32_t nid = NID_FIRST + i;
++        ALCNode *c = &s->node[i];
++        const ALCNodeInfo *ni = ninfo(nid);
++        bool output = wtype(ni) == WT_OUT;
++        uint8_t tag = c->stream >> 4;
++        bool lead = true;
++        uint64_t due;
++        uint32_t fb;
++
++        if (!c->running) {
++            continue;
++        }
++        /*
++         * Converters bound to the same stream tag all receive the same link
++         * samples (Linux runs the speaker and headphone DACs on one stream):
++         * the first running converter on a tag paces the single transfer
++         * and every converter on the tag sees the data.
++         */
++        if (output) {
++            for (int k = 0; k < i; k++) {
++                if (s->node[k].running && (s->node[k].stream >> 4) == tag &&
++                    wtype(ninfo(NID_FIRST + k)) == WT_OUT) {
++                    lead = false;
++                    break;
++                }
++            }
++            if (!lead) {
++                continue;
++            }
++        }
++        fb = fmt_frame_bytes(c->format);
++        due = muldiv64(now - c->start_ns, fmt_rate(c->format),
++                       NANOSECONDS_PER_SECOND);
++        while (c->running && c->frames_done < due) {
++            uint32_t frames = MIN(due - c->frames_done, sizeof(buf) / fb);
++            uint32_t n = frames * fb;
++            if (!output) {
++                capture_fill(s, nid, c, buf, n);
++            }
++            if (!hda_codec_xfer(&s->hda, tag, output, buf, n)) {
++                for (int k = i; k < NUM_NODES; k++) {
++                    ALCNode *o = &s->node[k];
++                    if (o->running && (o->stream >> 4) == tag &&
++                        wtype(ninfo(NID_FIRST + k)) == wtype(ni)) {
++                        o->running = false;
++                        stream_log(s, NID_FIRST + k, o);
++                    }
++                }
++                break;
++            }
++            if (output) {
++                for (int k = i; k < NUM_NODES; k++) {
++                    ALCNode *o = &s->node[k];
++                    if (o->running && (o->stream >> 4) == tag &&
++                        wtype(ninfo(NID_FIRST + k)) == WT_OUT) {
++                        play_check(s, NID_FIRST + k, o, buf, n);
++                        o->frames_done += frames;
++                    }
++                }
++            } else {
++                c->frames_done += frames;
++            }
++        }
++    }
++    alc_dma_arm(s);
++}
++
++static void alc_stream(HDACodecDevice *hda, uint32_t stnr, bool running,
++                       bool output)
++{
++    HDARealtekState *s = HDA_REALTEK_ALC(hda);
++
++    if (running) {
++        s->stream_seq++;
++    }
++    for (int i = 0; i < NUM_NODES; i++) {
++        uint32_t nid = NID_FIRST + i;
++        const ALCNodeInfo *ni = ninfo(nid);
++        ALCNode *c = &s->node[i];
++        int t = wtype(ni);
++
++        if (!((output && t == WT_OUT) || (!output && t == WT_IN)) ||
++            stnr == 0 || (c->stream >> 4) != stnr) {
++            continue;
++        }
++        if (running && !c->running) {
++            c->running = true;
++            c->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++            c->frames_done = 0;
++            c->have_phase = false;
++            c->phase = 0;
++            c->pat_frames = c->pat_ok = c->pat_bad = c->pat_skipped = 0;
++            c->pat_tail = 0;
++            c->to_speaker = c->to_headphone = 0;
++            c->seq = s->stream_seq;
++            dbg(s, 1, "cvt 0x%02x stream %u start fmt 0x%04x", nid, stnr, c->format);
++        } else if (!running && c->running) {
++            c->running = false;
++            stream_log(s, nid, c);
++        }
++    }
++    alc_dma_arm(s);
++}
++
++/* ------------------------------------------------------------------ */
++/* jack                                                                 */
++
++static void alc_jack_event(HDARealtekState *s)
++{
++    ALCNode *hp = nstate(s, 0x21);
++
++    /*
++     * Presence detect works in every power state (pin sense is powered from
++     * the AFG; EPSS keeps D3 context).  With the link up the codec sends the
++     * unsolicited response in any state; with the link in reset the bus turns
++     * it into an SDI wake (intel-hda: STATESTS + PME).
++     */
++    if (hp->unsol & 0x80) {
++        /* tag in 31:26; Realtek sets nothing else for a presence change */
++        hda_codec_response(&s->hda, false, (uint32_t)(hp->unsol & 0x3f) << 26);
++    }
++}
++
++static char *alc_get_jack(Object *obj, Error **errp)
++{
++    return g_strdup(jack_names[HDA_REALTEK_ALC(obj)->jack]);
++}
++
++static void alc_set_jack(Object *obj, const char *val, Error **errp)
++{
++    HDARealtekState *s = HDA_REALTEK_ALC(obj);
++
++    for (int i = 0; i < (int)ARRAY_SIZE(jack_names); i++) {
++        if (!strcmp(val, jack_names[i])) {
++            bool presence_changed = (s->jack == JACK_NONE) != (i == JACK_NONE);
++            s->jack = i;
++            dbg(s, 1, "jack %s", val);
++            if (presence_changed) {
++                alc_jack_event(s);
++            }
++            return;
++        }
++    }
++    error_setg(errp, "jack must be none, headphone, headset or headset-omtp");
++}
++
++/* ------------------------------------------------------------------ */
++/* verbs                                                                */
++
++static uint32_t alc_param(HDARealtekState *s, uint32_t nid, uint32_t par)
++{
++    const ALCNodeInfo *ni;
++
++    if (nid == 0) {
++        switch (par) {
++        case 0x00: return s->vendor_id;
++        case 0x02: return 0x00100002;                /* revision [DARP8] */
++        case 0x04: return 0x00010001;                /* AFG at 1 */
++        }
++        return 0;
++    }
++    if (nid == 1) {
++        switch (par) {
++        case 0x04: return (NID_FIRST << 16) | NUM_NODES;
++        case 0x05: return 0x00000101;                /* AFG, unsol capable [NUC11] */
++        case 0x08: return 0x00000808;                /* AFG caps: delays (guess) */
++        case 0x0a: return 0x000e0560;                /* default PCM [NUC11] */
++        case 0x0b: return 0x00000001;
++        case 0x0f: return 0xc000001f;                /* D0-D3 D3cold CLKSTOP EPSS */
++        case 0x11: return 0x40000003;                /* 3 GPIOs, unsol [NUC11] */
++        }
++        return 0;
++    }
++    ni = ninfo(nid);
++    if (!ni) {
++        return 0;
++    }
++    switch (par) {
++    case 0x09: return ni->wcaps;
++    case 0x0a: return (wtype(ni) == WT_OUT || wtype(ni) == WT_IN) ? ni->pcm : 0;
++    case 0x0b: return (wtype(ni) == WT_OUT || wtype(ni) == WT_IN) ? 1 : 0;
++    case 0x0c: return ni->pincap;
++    case 0x0d: return ni->amp_in_caps;
++    case 0x0e: return ni->nconn;
++    case 0x0f: return wtype(ni) == WT_VEND ? 0 : 0x8000000f; /* D0-D3 EPSS */
++    case 0x10: return nid == 0x20 ? 0x00005b00 : 0;          /* ncoeff 91 */
++    case 0x12: return ni->amp_out_caps;
++    case 0x13: return 0;
++    }
++    return 0;
++}
++
++static void node_reset(HDARealtekState *s, uint32_t nid, bool keep_config)
++{
++    const ALCNodeInfo *ni = ninfo(nid);
++    ALCNode *n = nstate(s, nid);
++    uint32_t config = n->config;
++
++    memset(n, 0, sizeof(*n));
++    for (int i = 0; i < MAX_CONN; i++) {
++        n->amp_in[i][0] = n->amp_in[i][1] = ni->amp_in_reset;
++    }
++    n->amp_out[0] = n->amp_out[1] = ni->amp_out_reset;
++    if (ni->pincap & (1 << 16)) {
++        n->eapd = 0x02;                              /* EAPD 0x2 [NUC11] */
++    }
++    n->config = keep_config ? config : ni->config;
++}
++
++/* full power-on reset */
++static void alc_reset_state(HDARealtekState *s, bool keep_config)
++{
++    for (uint32_t nid = NID_FIRST; nid <= NID_LAST; nid++) {
++        node_reset(s, nid, keep_config);
++    }
++    s->afg_power = 0;
++    if (!keep_config) {
++        s->subsystem = s->subsystem_prop;
++    }
++    s->gpio_data = s->gpio_mask = s->gpio_dir = 0;
++    s->gpio_wake = s->gpio_unsol = s->gpio_sticky = 0;
++    s->beep = 0;
++    if (s->dma_timer) {
++        timer_del(s->dma_timer);
++    }
++}
++
++static uint32_t amp_get(ALCNode *n, const ALCNodeInfo *ni, uint32_t payload)
++{
++    bool out = payload & 0x8000;
++    int ch = (payload & 0x2000) ? 0 : 1;
++    int idx = payload & 0xf;
++
++    if (out) {
++        return ni->amp_out_caps ? n->amp_out[ch] : 0;
++    }
++    if (!ni->amp_in_caps || idx >= MAX_CONN) {
++        return 0;
++    }
++    return n->amp_in[idx][ch];
++}
++
++static void amp_set(ALCNode *n, const ALCNodeInfo *ni, uint32_t payload)
++{
++    int idx = (payload >> 8) & 0xf;
++    uint8_t v = payload & 0xff;
++
++    if ((payload & 0x8000) && ni->amp_out_caps) {
++        if (payload & 0x2000) {
++            n->amp_out[0] = v;
++        }
++        if (payload & 0x1000) {
++            n->amp_out[1] = v;
++        }
++    }
++    if ((payload & 0x4000) && ni->amp_in_caps && idx < MAX_CONN) {
++        if (payload & 0x2000) {
++            n->amp_in[idx][0] = v;
++        }
++        if (payload & 0x1000) {
++            n->amp_in[idx][1] = v;
++        }
++    }
++}
++
++static uint32_t conn_list(const ALCNodeInfo *ni, uint32_t off)
++{
++    uint32_t r = 0;
++
++    for (int i = 0; i < 4 && off + i < ni->nconn; i++) {
++        r |= (uint32_t)ni->conn[off + i] << (8 * i);
++    }
++    return r;
++}
++
++static uint32_t coef_verb(HDARealtekState *s, int slot, uint32_t verb,
++                          uint32_t payload, bool *handled)
++{
++    uint32_t r = 0;
++
++    *handled = true;
++    switch (verb) {
++    case 0x5:                                         /* set coef index */
++        s->coef_idx[slot] = payload & 0xff;
++        break;
++    case 0xd:                                         /* get coef index */
++        r = s->coef_idx[slot];
++        break;
++    case 0x4:                                         /* set proc coef */
++        if (s->coef_idx[slot] < NUM_COEF) {
++            s->coef[slot][s->coef_idx[slot]] = payload;
++        }
++        s->coef_idx[slot]++;
++        break;
++    case 0xc:                                         /* get proc coef */
++        r = alc_coef_read(s, slot, s->coef_idx[slot]);
++        s->coef_idx[slot]++;
++        break;
++    default:
++        *handled = false;
++    }
++    return r;
++}
++
++static void alc_command(HDACodecDevice *hda, uint32_t nid, uint32_t data)
++{
++    HDARealtekState *s = HDA_REALTEK_ALC(hda);
++    const ALCNodeInfo *ni;
++    ALCNode *n;
++    uint32_t verb, payload, resp = 0;
++    uint32_t v4 = (data >> 16) & 0xf;
++    int slot = coef_slot(nid);
++    bool handled = false;
++
++    /* 4-bit verbs with a 16-bit payload: 2/A format, 3/B amp, 4/C 5/D coef */
++    if (v4 == 0x2 || v4 == 0xa || v4 == 0x3 || v4 == 0xb ||
++        v4 == 0x4 || v4 == 0xc || v4 == 0x5 || v4 == 0xd) {
++        verb = v4;
++        payload = data & 0xffff;
++    } else {
++        verb = (data >> 8) & 0xfff;
++        payload = data & 0xff;
++    }
++
++    if (slot >= 0 && verb < 0x10) {
++        resp = coef_verb(s, slot, verb, payload, &handled);
++        if (handled) {
++            goto done;
++        }
++    }
++    if (verb == 0xf00) {
++        resp = alc_param(s, nid, payload);
++        goto done;
++    }
++    if (nid == 1) {
++        switch (verb) {
++        case 0xf05:
++            resp = (s->afg_power << 4) | s->afg_power | (1 << 9);  /* CLK_STOP_OK */
++            break;
++        case 0x705: s->afg_power = payload & 0xf; break;
++        case 0xf20: resp = s->subsystem; break;
++        case 0x720: case 0x721: case 0x722: case 0x723: {
++            int sh = (verb - 0x720) * 8;
++            s->subsystem = (s->subsystem & ~(0xffu << sh)) | (payload << sh);
++            break;
++        }
++        case 0xf15: resp = s->gpio_data; break;
++        case 0x715: s->gpio_data = payload & 7; break;
++        case 0xf16: resp = s->gpio_mask; break;
++        case 0x716: s->gpio_mask = payload & 7; break;
++        case 0xf17: resp = s->gpio_dir; break;
++        case 0x717: s->gpio_dir = payload & 7; break;
++        case 0xf18: resp = s->gpio_wake; break;
++        case 0x718: s->gpio_wake = payload & 7; break;
++        case 0xf19: resp = s->gpio_unsol; break;
++        case 0x719: s->gpio_unsol = payload & 7; break;
++        case 0xf1a: resp = s->gpio_sticky; break;
++        case 0x71a: s->gpio_sticky = payload & 7; break;
++        case 0xf0a: resp = s->beep; break;
++        case 0x70a: s->beep = payload; break;
++        case 0x7ff:                                    /* function reset */
++            /* pin configs and the subsystem ID are what the firmware
++             * programmed and survive a function group reset */
++            alc_reset_state(s, true);
++            break;
++        default:
++            qemu_log_mask(LOG_UNIMP, "hda-realtek-alc: AFG verb 0x%03x\n", verb);
++        }
++        goto done;
++    }
++    ni = ninfo(nid);
++    if (!ni || wtype(ni) == WT_VEND) {
++        if (slot < 0) {
++            qemu_log_mask(LOG_GUEST_ERROR, "hda-realtek-alc: verb 0x%x to "
++                          "nid 0x%x\n", verb, nid);
++        }
++        goto done;
++    }
++    n = nstate(s, nid);
++    switch (verb) {
++    case 0xa: resp = n->format; break;
++    case 0x2: n->format = payload; break;
++    case 0xb: resp = amp_get(n, ni, payload); break;
++    case 0x3: amp_set(n, ni, payload); break;
++    case 0xf01: resp = n->conn_sel; break;
++    case 0x701:
++        if (payload < ni->nconn) {
++            n->conn_sel = payload;
++        }
++        break;
++    case 0xf02: resp = conn_list(ni, payload); break;
++    case 0xf05: resp = (n->power << 4) | n->power; break;
++    case 0x705: n->power = payload & 0xf; break;
++    case 0xf06: resp = n->stream; break;
++    case 0x706: n->stream = payload; break;
++    case 0xf07: resp = n->pinctl; break;
++    case 0x707: n->pinctl = payload; break;
++    case 0xf08: resp = n->unsol; break;
++    case 0x708: n->unsol = payload & 0xbf; break;
++    case 0xf09:
++        resp = (wtype(ni) == WT_PIN && (ni->pincap & 0x4) && pin_plugged(s, nid))
++               ? 0x80000000 : 0;
++        break;
++    case 0x709: break;                                  /* execute sense */
++    case 0xf0c: resp = n->eapd; break;
++    case 0x70c: n->eapd = payload & 0x07; break;
++    case 0xf0d: resp = n->dig1 | (n->dig2 << 8) | (n->dig3 << 16); break;
++    case 0x70d: n->dig1 = payload; break;
++    case 0x70e: n->dig2 = payload; break;
++    case 0x73e: n->dig3 = payload; break;
++    case 0xf1c: resp = n->config; break;
++    case 0x71c: case 0x71d: case 0x71e: case 0x71f: {
++        int sh = (verb - 0x71c) * 8;
++        n->config = (n->config & ~(0xffu << sh)) | (payload << sh);
++        break;
++    }
++    case 0xf2d: resp = 0; break;                        /* converter channel count */
++    case 0x72d: break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "hda-realtek-alc: nid 0x%02x verb 0x%03x\n",
++                      nid, verb);
++    }
++done:
++    dbg(s, 2, "nid 0x%02x verb 0x%03x payload 0x%04x -> 0x%08x", nid, verb,
++        payload, resp);
++    hda_codec_response(hda, true, resp);
++}
++
++/* ------------------------------------------------------------------ */
++
++static void alc_init(HDACodecDevice *hda, Error **errp)
++{
++    HDARealtekState *s = HDA_REALTEK_ALC(hda);
++
++    if (!s->dma_us) {
++        s->dma_us = 1000;
++    }
++    s->dma_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, alc_dma_tick, s);
++    coef_reset(s);
++    alc_reset_state(s, false);
++}
++
++static void alc_exit(HDACodecDevice *hda)
++{
++    HDARealtekState *s = HDA_REALTEK_ALC(hda);
++
++    timer_free(s->dma_timer);
++    s->dma_timer = NULL;
++}
++
++static void alc_reset(DeviceState *dev)
++{
++    HDARealtekState *s = HDA_REALTEK_ALC(dev);
++    HDACodecBus *bus = HDA_BUS(qdev_get_parent_bus(dev));
++
++    /*
++     * A link reset keeps the codec's context when the AFG is in D3 (the
++     * AFG reports EPSS); the controller's DMA engines are reset, so no
++     * stream runs.  The firmware-programmed pin configs, subsystem ID and
++     * coefficients survive any link reset.  Power-on: full reset.
++     */
++    if (bus->link_reset) {
++        for (int i = 0; i < NUM_NODES; i++) {
++            if (s->node[i].running) {
++                s->node[i].running = false;
++                stream_log(s, NID_FIRST + i, &s->node[i]);
++            }
++        }
++        if (s->dma_timer) {
++            timer_del(s->dma_timer);
++        }
++        if (s->afg_power == 3) {
++            dbg(s, 1, "link reset in D3: context kept");
++            return;
++        }
++        alc_reset_state(s, true);
++        return;
++    }
++    coef_reset(s);
++    alc_reset_state(s, false);
++}
++
++static const VMStateDescription vmstate_alc_node = {
++    .name = "hda-realtek-alc-node",
++    .version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT8(pinctl, ALCNode),
++        VMSTATE_UINT8(conn_sel, ALCNode),
++        VMSTATE_UINT8(eapd, ALCNode),
++        VMSTATE_UINT8(unsol, ALCNode),
++        VMSTATE_UINT8(power, ALCNode),
++        VMSTATE_UINT8_2DARRAY(amp_in, ALCNode, MAX_CONN, 2),
++        VMSTATE_UINT8_ARRAY(amp_out, ALCNode, 2),
++        VMSTATE_UINT32(config, ALCNode),
++        VMSTATE_UINT16(format, ALCNode),
++        VMSTATE_UINT8(stream, ALCNode),
++        VMSTATE_UINT8(dig1, ALCNode),
++        VMSTATE_UINT8(dig2, ALCNode),
++        VMSTATE_UINT8(dig3, ALCNode),
++        VMSTATE_BOOL(running, ALCNode),
++        VMSTATE_INT64(start_ns, ALCNode),
++        VMSTATE_UINT64(frames_done, ALCNode),
++        VMSTATE_BOOL(have_phase, ALCNode),
++        VMSTATE_UINT32(phase, ALCNode),
++        VMSTATE_UINT64(pat_frames, ALCNode),
++        VMSTATE_UINT64(pat_ok, ALCNode),
++        VMSTATE_UINT64(pat_bad, ALCNode),
++        VMSTATE_UINT64(pat_tail, ALCNode),
++        VMSTATE_UINT64(pat_skipped, ALCNode),
++        VMSTATE_UINT64(to_speaker, ALCNode),
++        VMSTATE_UINT64(to_headphone, ALCNode),
++        VMSTATE_UINT32(seq, ALCNode),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static int alc_post_load(void *opaque, int version)
++{
++    alc_dma_arm(opaque);
++    return 0;
++}
++
++static const VMStateDescription vmstate_alc = {
++    .name = "hda-realtek-alc",
++    .version_id = 1,
++    .post_load = alc_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_STRUCT_ARRAY(node, HDARealtekState, NUM_NODES, 0,
++                             vmstate_alc_node, ALCNode),
++        VMSTATE_UINT8(afg_power, HDARealtekState),
++        VMSTATE_UINT32(subsystem, HDARealtekState),
++        VMSTATE_UINT8(gpio_data, HDARealtekState),
++        VMSTATE_UINT8(gpio_mask, HDARealtekState),
++        VMSTATE_UINT8(gpio_dir, HDARealtekState),
++        VMSTATE_UINT8(gpio_wake, HDARealtekState),
++        VMSTATE_UINT8(gpio_unsol, HDARealtekState),
++        VMSTATE_UINT8(gpio_sticky, HDARealtekState),
++        VMSTATE_UINT8(beep, HDARealtekState),
++        VMSTATE_UINT16_2DARRAY(coef, HDARealtekState, COEF_NODES, NUM_COEF),
++        VMSTATE_UINT8_ARRAY(coef_idx, HDARealtekState, COEF_NODES),
++        VMSTATE_UINT8(jack, HDARealtekState),
++        VMSTATE_UINT32(stream_seq, HDARealtekState),
++        VMSTATE_TIMER_PTR(dma_timer, HDARealtekState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property alc_properties[] = {
++    DEFINE_PROP_UINT32("vendor-id", HDARealtekState, vendor_id, 0x10ec0256),
++    DEFINE_PROP_UINT32("subsystem-id", HDARealtekState, subsystem_prop,
++                       0x15587716),
++    DEFINE_PROP_UINT32("dma-us", HDARealtekState, dma_us, 1000),
++    DEFINE_PROP_UINT32("debug", HDARealtekState, debug, 0),
++};
++
++static void alc_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    HDACodecDeviceClass *k = HDA_CODEC_DEVICE_CLASS(klass);
++
++    k->init = alc_init;
++    k->exit = alc_exit;
++    k->command = alc_command;
++    k->stream = alc_stream;
++    set_bit(DEVICE_CATEGORY_SOUND, dc->categories);
++    dc->desc = "Realtek ALC256 HDA codec (System76 darp8 configuration)";
++    device_class_set_legacy_reset(dc, alc_reset);
++    dc->vmsd = &vmstate_alc;
++    device_class_set_props(dc, alc_properties);
++    object_class_property_add_str(klass, "jack", alc_get_jack, alc_set_jack);
++}
++
++static const TypeInfo alc_info = {
++    .name          = TYPE_HDA_REALTEK_ALC,
++    .parent        = TYPE_HDA_CODEC_DEVICE,
++    .instance_size = sizeof(HDARealtekState),
++    .class_init    = alc_class_init,
++};
++
++static void alc_register_types(void)
++{
++    type_register_static(&alc_info);
++}
++
++type_init(alc_register_types)
 --- a/hw/audio/intel-hda.c
 +++ b/hw/audio/intel-hda.c
 @@ -34,6 +34,10 @@
@@ -1126,7 +2385,53 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
          /* buffer completion interrupt */
          if (d->st[i].ctl & (1 << 26)) {
              sts |= (1 << i);
-@@ -393,6 +431,130 @@
+@@ -339,6 +377,33 @@
+     }
+ }
+ 
++/*
++ * A codec that sees a status change (jack) while the link is in reset can't
++ * send an unsolicited response: it signals a wake on its SDI line instead.
++ * HDA 1.0a 4.5.1.8 STATESTS / 4.5.1.7 WAKEEN: the SDIN bit is set; if WAKEEN
++ * enables it the controller raises PME (PCI PM: PME_Status, only when PME_En)
++ * and the interrupt.  Linux (cavs PCI): the IRQ is ignored while runtime
++ * suspended, the PME is picked up by the PCI PME poll, and resume reads
++ * STATESTS to re-check that codec's jacks.
++ */
++static void intel_hda_codec_wake(IntelHDAState *d, uint32_t cad)
++{
++    uint8_t *conf = d->pci.config;
++
++    d->state_sts |= 1 << cad;
++    if (d->cavs && (d->wake_en & (1 << cad))) {
++        uint16_t pmcsr = pci_get_word(conf + 0x50 + PCI_PM_CTRL);
++        if (pmcsr & PCI_PM_CTRL_PME_ENABLE) {
++            pci_set_word(conf + 0x50 + PCI_PM_CTRL, pmcsr | PCI_PM_CTRL_PME_STATUS);
++        }
++    }
++    /* rare (one per jack change while suspended): always logged */
++    fprintf(stderr, "intel-hda: codec %u wake while link in reset: statests 0x%x"
++            " wakeen 0x%x pme_status %d\n", cad, d->state_sts, d->wake_en,
++            !!(pci_get_word(conf + 0x50 + PCI_PM_CTRL) & PCI_PM_CTRL_PME_STATUS));
++    intel_hda_update_irq(d);
++}
++
+ static void intel_hda_response(HDACodecDevice *dev, bool solicited, uint32_t response)
+ {
+     const MemTxAttrs attrs = { .memory = true };
+@@ -348,6 +413,11 @@
+     uint32_t wp, ex;
+     MemTxResult res = MEMTX_OK;
+ 
++    if (!solicited && !(d->g_ctl & ICH6_GCTL_RESET)) {
++        intel_hda_codec_wake(d, dev->cad);
++        return;
++    }
++
+     if (d->ics & ICH6_IRS_BUSY) {
+         dprint(d, 2, "%s: [irr] response 0x%x, cad 0x%x\n",
+                __func__, response, dev->cad);
+@@ -393,6 +463,130 @@
      }
  }
  
@@ -1257,7 +2562,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
  static bool intel_hda_xfer(HDACodecDevice *dev, uint32_t stnr, bool output,
                             uint8_t *buf, uint32_t len)
  {
-@@ -404,19 +566,26 @@
+@@ -404,19 +598,26 @@
      IntelHDAStream *st;
      bool irq = false;
  
@@ -1275,14 +2580,14 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +                st = st + s;
 +                break;
 +            }
-+        }
+         }
 +        if (s == n) {
 +            return false;
-         }
--    }
++        }
+     }
 -    if (s == 4) {
 -        return false;
-     }
+-    }
      if (st->bpl == NULL) {
          return false;
      }
@@ -1292,7 +2597,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
  
      left = len;
      s = st->bentries;
-@@ -490,6 +659,8 @@
+@@ -490,6 +691,8 @@
      st->lpib  = 0;
      st->be    = 0;
      st->bp    = 0;
@@ -1301,17 +2606,38 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
  }
  
  static void intel_hda_notify_codecs(IntelHDAState *d, uint32_t stream, bool running, bool output)
-@@ -514,7 +685,9 @@
+@@ -513,8 +716,30 @@
+ 
  static void intel_hda_set_g_ctl(IntelHDAState *d, const IntelHDAReg *reg, uint32_t old)
  {
++    BusChild *kid;
++
      if ((d->g_ctl & ICH6_GCTL_RESET) == 0) {
++        /*
++         * WAKEEN and STATESTS are in the resume well: CRST# doesn't clear
++         * them (HDA 1.0a 4.5.1.7/4.5.1.8; Linux sets WAKEEN right before
++         * entering link reset for runtime suspend and reads STATESTS on
++         * resume, before the controller reset).
++         */
++        uint32_t wake_en = d->wake_en, state_sts = d->state_sts;
 +        d->codecs.link_reset = true;
          device_cold_reset(DEVICE(d));
 +        d->codecs.link_reset = false;
++        if (d->cavs) {
++            d->wake_en = wake_en;
++            d->state_sts = state_sts;
++            intel_hda_update_irq(d);
++        }
++    } else if (d->cavs && !(old & ICH6_GCTL_RESET)) {
++        /* leaving link reset: each codec signals its presence (STATESTS) */
++        QTAILQ_FOREACH(kid, &d->codecs.qbus.children, sibling) {
++            d->state_sts |= 1 << HDA_CODEC_DEVICE(kid->child)->cad;
++        }
++        intel_hda_update_irq(d);
      }
  }
  
-@@ -576,9 +749,17 @@
+@@ -576,9 +801,17 @@
      }
  }
  
@@ -1330,7 +2656,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
      IntelHDAStream *st = d->st + reg->stream;
  
      if (st->ctl & 0x01) {
-@@ -594,6 +775,11 @@
+@@ -594,6 +827,11 @@
              dprint(d, 1, "st #%d: start %d (ring buf %d bytes)\n",
                     reg->stream, stnr, st->cbl);
              intel_hda_parse_bdl(d, st);
@@ -1342,20 +2668,21 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
              intel_hda_notify_codecs(d, stnr, true, output);
          } else {
              /* stop */
-@@ -614,6 +800,12 @@
+@@ -614,7 +852,13 @@
          .name     = "GCAP",
          .size     = 2,
          .reset    = 0x4401,
 +        .offset   = offsetof(IntelHDAState, gcap),
-+    },
+     },
 +    [ 0x14 ] = {
 +        .name     = "LLCH",
 +        .size     = 2,
 +        .offset   = offsetof(IntelHDAState, llch),
-     },
++    },
      [ ICH6_REG_VMIN ] = {
          .name     = "VMIN",
-@@ -860,6 +1052,7 @@
+         .size     = 1,
+@@ -860,6 +1104,7 @@
          .name     = _t stringify(_i) " FIFOS",                        \
          .size     = 2,                                                \
          .reset    = HDA_BUFFER_SIZE,                                  \
@@ -1363,7 +2690,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
      },                                                                \
      [ ST_REG(_i, ICH6_REG_SD_FORMAT) ] = {                            \
          .stream   = _i,                                               \
-@@ -867,6 +1060,7 @@
+@@ -867,6 +1112,7 @@
          .size     = 2,                                                \
          .wmask    = 0x7f7f,                                           \
          .offset   = offsetof(IntelHDAState, st[_i].fmt),              \
@@ -1371,7 +2698,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
      },                                                                \
      [ ST_REG(_i, ICH6_REG_SD_BDLPL) ] = {                             \
          .stream   = _i,                                               \
-@@ -893,6 +1087,16 @@
+@@ -893,6 +1139,16 @@
      HDA_STREAM("OUT", 6)
      HDA_STREAM("OUT", 7)
  
@@ -1388,7 +2715,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
  };
  
  static const IntelHDAReg *intel_hda_reg_find(IntelHDAState *d, hwaddr addr)
-@@ -906,6 +1110,12 @@
+@@ -906,6 +1162,12 @@
      if (reg->name == NULL) {
          goto noreg;
      }
@@ -1401,7 +2728,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
      return reg;
  
  noreg:
-@@ -1042,21 +1252,144 @@
+@@ -1042,21 +1304,144 @@
  }
  
  /* --------------------------------------------------------------------- */
@@ -1429,7 +2756,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +#define HDA_LCTL_SPA (1u << 16)
 +#define HDA_LCTL_CPA (1u << 23)
 +#define HDA_LCTL_SCF 0xfu
-+
+ 
 +static uint32_t hda_x_get(IntelHDAState *d, uint32_t off)
 +{
 +    return ldl_le_p(d->ext + off - INTEL_HDA_EXT_BASE);
@@ -1519,7 +2846,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +}
 +
 +/* --------------------------------------------------------------------- */
- 
++
  static void intel_hda_mmio_write(void *opaque, hwaddr addr, uint64_t val,
                                   unsigned size)
  {
@@ -1548,7 +2875,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
      return intel_hda_reg_read(d, reg, MAKE_64BIT_MASK(0, size * 8));
  }
  
-@@ -1079,6 +1412,7 @@
+@@ -1079,6 +1464,7 @@
      HDACodecDevice *cdev;
  
      intel_hda_regs_reset(d);
@@ -1556,7 +2883,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
      d->wall_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
  
      QTAILQ_FOREACH(kid, &d->codecs.qbus.children, sibling) {
-@@ -1089,6 +1423,26 @@
+@@ -1089,6 +1475,26 @@
      intel_hda_update_irq(d);
  }
  
@@ -1583,7 +2910,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
  static void intel_hda_realize(PCIDevice *pci, Error **errp)
  {
      IntelHDAState *d = INTEL_HDA(pci);
-@@ -1098,11 +1452,50 @@
+@@ -1098,11 +1504,50 @@
  
      d->name = object_get_typename(OBJECT(d));
  
@@ -1634,7 +2961,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
      if (d->msi != ON_OFF_AUTO_OFF) {
          ret = msi_init(&d->pci, d->old_msi_addr ? 0x50 : 0x60,
                         1, true, false, &err);
-@@ -1121,6 +1514,19 @@
+@@ -1121,6 +1566,19 @@
          error_free(err);
      }
  
@@ -1654,7 +2981,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
      memory_region_init(&d->container, OBJECT(d),
                         "intel-hda-container", 0x4000);
      memory_region_init_io(&d->mmio, OBJECT(d), &intel_hda_mmio_ops, d,
-@@ -1129,7 +1535,15 @@
+@@ -1129,7 +1587,15 @@
      memory_region_init_alias(&d->alias, OBJECT(d), "intel-hda-alias",
                               &d->mmio, 0, 0x2000);
      memory_region_add_subregion(&d->container, 0x2000, &d->alias);
@@ -1671,7 +2998,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
  
      hda_codec_bus_init(DEVICE(pci), &d->codecs, sizeof(d->codecs),
                         intel_hda_response, intel_hda_xfer);
-@@ -1172,10 +1586,46 @@
+@@ -1172,10 +1638,46 @@
      }
  };
  
@@ -1718,7 +3045,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
      .fields = (const VMStateField[]) {
          VMSTATE_PCI_DEVICE(pci, IntelHDAState),
  
-@@ -1205,7 +1655,7 @@
+@@ -1205,7 +1707,7 @@
          VMSTATE_UINT32(icw, IntelHDAState),
          VMSTATE_UINT32(irr, IntelHDAState),
          VMSTATE_UINT32(ics, IntelHDAState),
@@ -1727,7 +3054,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
                               vmstate_intel_hda_stream,
                               IntelHDAStream),
  
-@@ -1221,6 +1671,18 @@
+@@ -1221,8 +1723,20 @@
      DEFINE_PROP_UINT32("debug", IntelHDAState, debug, 0),
      DEFINE_PROP_ON_OFF_AUTO("msi", IntelHDAState, msi, ON_OFF_AUTO_AUTO),
      DEFINE_PROP_BOOL("old_msi_addr", IntelHDAState, old_msi_addr, false),
@@ -1738,15 +3065,17 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +    DEFINE_PROP_UINT32("class-code", IntelHDAState, prop_class, 0),
 +    DEFINE_PROP_UINT32("subsystem-vendor-id", IntelHDAState, prop_ssvid, 0),
 +    DEFINE_PROP_UINT32("subsystem-id", IntelHDAState, prop_ssid, 0),
-+};
-+
+ };
+ 
 +static const Property intel_hda_adl_properties[] = {
 +    /* "s" = ADL-S PCH (8086:7ad0 rev 0x11), "p" = ADL-P PCH (8086:51c8 rev 0x01) */
 +    DEFINE_PROP_STRING("pch", IntelHDAState, pch),
- };
- 
++};
++
  static void intel_hda_class_init(ObjectClass *klass, const void *data)
-@@ -1283,6 +1745,50 @@
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+@@ -1283,6 +1797,50 @@
      .class_init    = intel_hda_class_init_ich9,
  };
  
@@ -1797,7 +3126,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
  static void hda_codec_device_class_init(ObjectClass *klass, const void *data)
  {
      DeviceClass *k = DEVICE_CLASS(klass);
-@@ -1328,6 +1834,7 @@
+@@ -1328,6 +1886,7 @@
      type_register_static(&intel_hda_info);
      type_register_static(&intel_hda_info_ich6);
      type_register_static(&intel_hda_info_ich9);
@@ -1819,11 +3148,12 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
  struct HDACodecDeviceClass {
 --- a/hw/audio/meson.build
 +++ b/hw/audio/meson.build
-@@ -15,3 +15,4 @@
+@@ -15,3 +15,5 @@
  system_ss.add(when: 'CONFIG_WM8750', if_true: files('wm8750.c'))
  system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO'], if_true: files('virtio-snd.c'))
  system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO', 'CONFIG_VIRTIO_PCI'], if_true: files('virtio-snd-pci.c'))
 +system_ss.add(when: ['CONFIG_HDA', 'CONFIG_FSC_INTEL_GPU'], if_true: files('hda-intel-hdmi.c'))
++system_ss.add(when: 'CONFIG_HDA', if_true: files('hda-realtek-alc.c'))
 --- a/hw/i386/pc.c
 +++ b/hw/i386/pc.c
 @@ -1628,6 +1628,14 @@
@@ -1852,6 +3182,231 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
                                                TYPE_ICH9_SMB_DEVICE);
          pcms->smbus = I2C_BUS(qdev_get_child_bus(DEVICE(smb), "i2c"));
  
+--- a/hw/pci-host/q35.c
++++ b/hw/pci-host/q35.c
+@@ -37,6 +37,9 @@
+ #include "qapi/error.h"
+ #include "qapi/visitor.h"
+ #include "qemu/module.h"
++#include "qemu/error-report.h"
++#include "system/system.h"
++#include "hw/core/boards.h"
+ 
+ /****************************************************************************
+  * Q35 host
+@@ -468,11 +471,174 @@
+     memory_region_transaction_commit();
+ }
+ 
++/* ---- alternate identity (x-alt-id / x-alt-model) ---- */
++
++static bool mch_alt_window(uint32_t off)
++{
++    return (off >= 0x60 && off < 0x70) || (off >= 0xb8 && off < 0xc0);
++}
++
++/* access [address, address+len) touches a forwarded window */
++static bool mch_alt_hits(MCHPCIState *mch, uint32_t address, int len)
++{
++    if (!mch->alt_on) {
++        return false;
++    }
++    for (int i = 0; i < len; i++) {
++        if (mch_alt_window(address + i)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void mch_alt_set_ident(MCHPCIState *mch, bool on)
++{
++    PCIDevice *d = PCI_DEVICE(mch);
++
++    memcpy(d->config, mch->q35_ident, sizeof(mch->q35_ident));
++    if (on) {
++        pci_set_word(d->config + PCI_VENDOR_ID, mch->alt_vid);
++        pci_set_word(d->config + PCI_DEVICE_ID, mch->alt_did);
++        pci_set_byte(d->config + PCI_REVISION_ID, mch->alt_rev);
++        if (mch->alt_has_ss) {
++            pci_set_word(d->config + PCI_SUBSYSTEM_VENDOR_ID, mch->alt_ssvid);
++            pci_set_word(d->config + PCI_SUBSYSTEM_ID, mch->alt_ssid);
++        }
++    }
++    /* keep the live command/status bytes */
++    mch->alt_on = on;
++}
++
++static uint32_t mch_read_config(PCIDevice *d, uint32_t address, int len)
++{
++    MCHPCIState *mch = MCH_PCI_DEVICE(d);
++    uint32_t v = 0;
++
++    if (!mch_alt_hits(mch, address, len)) {
++        return pci_default_read_config(d, address, len);
++    }
++    if (mch_alt_window(address) && mch_alt_window(address + len - 1) &&
++        (address & ~0xfu) == ((address + len - 1) & ~0xfu)) {
++        return mch->alt_read ? mch->alt_read(mch->alt_opaque, address, len)
++                             : 0;
++    }
++    for (int i = 0; i < len; i++) {     /* straddles a window edge */
++        uint32_t b = mch_alt_window(address + i)
++            ? (mch->alt_read ? mch->alt_read(mch->alt_opaque, address + i, 1)
++                             : 0)
++            : pci_default_read_config(d, address + i, 1);
++        v |= (b & 0xff) << (8 * i);
++    }
++    return v;
++}
++
++MCHPCIState *mch_find(void)
++{
++    return MCH_PCI_DEVICE(object_resolve_path_type("", TYPE_MCH_PCI_DEVICE,
++                                                   NULL));
++}
++
++bool mch_alt_bind(MCHPCIState *mch, const char *id,
++                  uint32_t (*rd)(void *opaque, uint32_t off, int len),
++                  void (*wr)(void *opaque, uint32_t off, int len, uint32_t val),
++                  void *opaque)
++{
++    if (!mch || !mch->alt_id || !mch->alt_model || !id ||
++        strcmp(mch->alt_model, id) || mch->alt_opaque) {
++        return false;
++    }
++    mch->alt_read = rd;
++    mch->alt_write = wr;
++    mch->alt_opaque = opaque;
++    return true;
++}
++
++int mch_alt_switch(MCHPCIState *mch, void *opaque, bool on)
++{
++    if (!mch || !opaque || mch->alt_opaque != opaque) {
++        return -1;
++    }
++    if (mch->alt_on != on) {
++        uint16_t cmd = pci_get_word(PCI_DEVICE(mch)->config + PCI_COMMAND);
++        uint16_t sts = pci_get_word(PCI_DEVICE(mch)->config + PCI_STATUS);
++
++        mch_alt_set_ident(mch, on);
++        pci_set_word(PCI_DEVICE(mch)->config + PCI_COMMAND, cmd);
++        pci_set_word(PCI_DEVICE(mch)->config + PCI_STATUS, sts);
++    }
++    return 0;
++}
++
++static void mch_alt_machine_done(Notifier *n, void *data)
++{
++    MCHPCIState *mch = mch_find();
++
++    if (mch && mch->alt_id && !mch->alt_opaque) {
++        error_report("mch: x-alt-model '%s' names no fsc model device",
++                     mch->alt_model);
++        exit(1);
++    }
++}
++
++static Notifier mch_alt_done = { .notify = mch_alt_machine_done };
++
++static bool mch_alt_parse(MCHPCIState *mch, Error **errp)
++{
++    unsigned v[5];
++    char tail;
++    int n;
++
++    if (!mch->alt_id && !mch->alt_model) {
++        return true;
++    }
++    if (!mch->alt_id || !mch->alt_model) {
++        error_setg(errp, "mch: x-alt-id and x-alt-model go together");
++        return false;
++    }
++    n = sscanf(mch->alt_id, "%x:%x:%x:%x:%x%c", &v[0], &v[1], &v[2], &v[3],
++               &v[4], &tail);
++    if ((n != 2 && n != 3 && n != 5) || v[0] > 0xffff || v[0] == 0 ||
++        v[1] > 0xffff || (n >= 3 && v[2] > 0xff) ||
++        (n == 5 && (v[3] > 0xffff || v[4] > 0xffff))) {
++        error_setg(errp, "mch: x-alt-id '%s': want VVVV:DDDD[:RR[:SSVV:SSID]] "
++                   "(hex)", mch->alt_id);
++        return false;
++    }
++    mch->alt_vid = v[0];
++    mch->alt_did = v[1];
++    mch->alt_rev = n >= 3 ? v[2] : 0;
++    mch->alt_has_ss = n == 5;
++    mch->alt_ssvid = n == 5 ? v[3] : 0;
++    mch->alt_ssid = n == 5 ? v[4] : 0;
++    qemu_add_machine_init_done_notifier(&mch_alt_done);
++    return true;
++}
++
+ static void mch_write_config(PCIDevice *d,
+                               uint32_t address, uint32_t val, int len)
+ {
+     MCHPCIState *mch = MCH_PCI_DEVICE(d);
+ 
++    if (mch_alt_hits(mch, address, len)) {
++        for (int i = 0; i < len; i++) {
++            uint32_t b = (val >> (8 * i)) & 0xff;
++
++            if (!mch_alt_window(address + i)) {
++                mch_write_config(d, address + i, b, 1);
++            } else if (mch->alt_write) {
++                /* whole access inside one window: pass it on as one */
++                if (i == 0 && mch_alt_window(address + len - 1) &&
++                    (address & ~0xfu) == ((address + len - 1) & ~0xfu)) {
++                    mch->alt_write(mch->alt_opaque, address, len, val);
++                    return;
++                }
++                mch->alt_write(mch->alt_opaque, address + i, 1, b);
++            }
++        }
++        return;
++    }
++
+     pci_default_write_config(d, address, val, len);
+ 
+     if (ranges_overlap(address, len, MCH_HOST_BRIDGE_PAM0,
+@@ -567,6 +733,9 @@
+         d->wmask[MCH_HOST_BRIDGE_F_SMBASE] = 0xff;
+     }
+ 
++    if (mch->alt_on) {          /* firmware runs again: Q35 */
++        mch_alt_switch(mch, mch->alt_opaque, false);
++    }
+     mch_update(mch);
+ }
+ 
+@@ -635,6 +804,10 @@
+     int i;
+     MCHPCIState *mch = MCH_PCI_DEVICE(d);
+ 
++    if (!mch_alt_parse(mch, errp)) {
++        return;
++    }
++    memcpy(mch->q35_ident, d->config, sizeof(mch->q35_ident));
+     if (mch->ext_tseg_mbytes > MCH_HOST_BRIDGE_EXT_TSEG_MBYTES_MAX) {
+         error_setg(errp, "invalid extended-tseg-mbytes value: %" PRIu16,
+                    mch->ext_tseg_mbytes);
+@@ -680,6 +853,8 @@
+     DEFINE_PROP_UINT16("extended-tseg-mbytes", MCHPCIState, ext_tseg_mbytes,
+                        64),
+     DEFINE_PROP_BOOL("smbase-smram", MCHPCIState, has_smram_at_smbase, true),
++    DEFINE_PROP_STRING("x-alt-id", MCHPCIState, alt_id),
++    DEFINE_PROP_STRING("x-alt-model", MCHPCIState, alt_model),
+ };
+ 
+ static void mch_class_init(ObjectClass *klass, const void *data)
+@@ -689,6 +864,7 @@
+ 
+     k->realize = mch_realize;
+     k->config_write = mch_write_config;
++    k->config_read = mch_read_config;
+     device_class_set_legacy_reset(dc, mch_reset);
+     device_class_set_props(dc, mch_props);
+     set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
 --- a/hw/rtc/mc146818rtc.c
 +++ b/hw/rtc/mc146818rtc.c
 @@ -23,6 +23,7 @@
@@ -1895,6 +3450,35 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
          killed += xhci_ep_nuke_one_xfer(xfer, report);
          if (killed) {
              report = 0; /* Only report once */
+@@ -2752,6 +2765,10 @@
+         xhci->intr[i].erdp_low = 0;
+         xhci->intr[i].erdp_high = 0;
+ 
++        /* An ERDP write while the guest disposes of its old event ring
++         * must not raise EHB against the previous producer position. */
++        xhci->intr[i].er_start = 0;
++        xhci->intr[i].er_size = 0;
+         xhci->intr[i].er_ep_idx = 0;
+         xhci->intr[i].er_pcs = 1;
+         xhci->intr[i].ev_buffer_put = 0;
+@@ -3394,8 +3411,16 @@
+         DPRINTF("%s: oops, no slot for dev %d\n", __func__, ep->dev->addr);
+         return;
+     }
++    /* Device readiness can retry an active transfer, but it is not a
++     * guest doorbell. In particular, a status change between Stop Endpoint
++     * and Set TR Dequeue Pointer must leave the endpoint stopped. */
++    int epid = xhci_find_epid(ep);
++    XHCIEPContext *epctx = xhci->slots[slotid - 1].eps[epid - 1];
++    if (!epctx || epctx->state != EP_RUNNING) {
++        return;
++    }
+     prev_engaged = xhci_engage_reentrancy_guard(xhci);
+-    xhci_kick_ep(xhci, slotid, xhci_find_epid(ep), stream);
++    xhci_kick_ep(xhci, slotid, epid, stream);
+     xhci_restore_reentrancy_guard(xhci, prev_engaged);
+ }
+ 
 --- a/include/hw/acpi/acpi.h
 +++ b/include/hw/acpi/acpi.h
 @@ -138,6 +138,7 @@
@@ -1974,6 +3558,46 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
      bool sata_enabled;
      bool hpet_enabled;
      bool i8042_enabled;
+--- a/include/hw/pci-host/q35.h
++++ b/include/hw/pci-host/q35.h
+@@ -56,8 +56,37 @@
+     uint64_t above_4g_mem_size;
+     uint64_t pci_hole64_size;
+     uint16_t ext_tseg_mbytes;
++
++    /*
++     * Alternate host-bridge identity (fsc, for AMD platform models): the
++     * firmware sees the Q35 MCH; a device model switches 00:00.0 to
++     * x-alt-id before the OS enumerates PCI and serves config 0x60-0x6f and
++     * 0xb8-0xbf from then on.  Every reset restores Q35.
++     */
++    char *alt_id;               /* x-alt-id: VVVV:DDDD[:RR[:SSVV:SSID]] */
++    char *alt_model;            /* x-alt-model: -device id= of the server */
++    bool alt_on;
++    bool alt_has_ss;
++    uint16_t alt_vid, alt_did, alt_ssvid, alt_ssid;
++    uint8_t alt_rev;
++    uint8_t q35_ident[0x30];    /* config 0x00-0x2f as realized */
++    uint32_t (*alt_read)(void *opaque, uint32_t off, int len);
++    void (*alt_write)(void *opaque, uint32_t off, int len, uint32_t val);
++    void *alt_opaque;
+ };
+ 
++/*
++ * The MCH (NULL on a machine without one).  mch_alt_bind registers the
++ * config server if id is the MCH's x-alt-model (true), else returns false.
++ * mch_alt_switch: 0, or -1 if opaque is not the bound server.
++ */
++MCHPCIState *mch_find(void);
++bool mch_alt_bind(MCHPCIState *mch, const char *id,
++                  uint32_t (*rd)(void *opaque, uint32_t off, int len),
++                  void (*wr)(void *opaque, uint32_t off, int len, uint32_t val),
++                  void *opaque);
++int mch_alt_switch(MCHPCIState *mch, void *opaque, bool on);
++
+ struct Q35PCIHost {
+     /*< private >*/
+     PCIExpressHost parent_obj;
 --- a/system/main.c
 +++ b/system/main.c
 @@ -66,8 +66,61 @@
@@ -2038,9 +3662,37 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
      qemu_init(argc, argv);
  
      /*
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -29,6 +29,14 @@
+ #include "tcg/helper-tcg.h"
+ #include "hw/i386/apic.h"
+ 
++/*
++ * Package C-state MSRs (PKG_CST_CONFIG_CONTROL, PCn residency counters),
++ * served by a device that models the package (hw/display/fsc_intel_gpu.c)
++ * when one is present.  Weak: absent in builds without that device.
++ * Returns false when it does not handle the MSR.
++ */
++bool fsc_pkg_msr_read(uint32_t msr, uint64_t *val) __attribute__((weak));
++
+ void helper_outb(CPUX86State *env, uint32_t port, uint32_t data)
+ {
+     address_space_stb(&address_space_io, port, data,
+@@ -494,6 +502,10 @@
+             val = env->mce_banks[offset];
+             break;
+         }
++        if (fsc_pkg_msr_read &&
++            fsc_pkg_msr_read((uint32_t)env->regs[R_ECX], &val)) {
++            break;
++        }
+         /* XXX: exception? */
+         val = 0;
+         break;
 --- /dev/null
 +++ b/hw/display/fsc_intel_gpu.c
-@@ -0,0 +1,3020 @@
+@@ -0,0 +1,3618 @@
 +/*
 + * fsc-pci-model: a PCI(e) device whose behaviour lives in a dlopen()ed
 + * device model (e.g. the fsc fake-GPU model, built with NativeAOT).
@@ -2082,6 +3734,12 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +#include "hw/core/irq.h"
 +#include "hw/isa/isa.h"
 +#include "system/replay.h"
++#include "system/cpu-timers.h"
++#include "exec/icount.h"
++#include "system/tcg.h"
++#include "system/reset.h"
++#include "hw/core/cpu.h"
++#include "system/ramblock.h"
 +#include "chardev/char-fe.h"
 +#include "hw/acpi/acpi.h"
 +#include "hw/acpi/piix4.h"
@@ -2093,6 +3751,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +#include "system/memory.h"
 +#include "system/system.h"
 +#include "hw/i386/e820_memory_layout.h"
++#include "hw/pci-host/q35.h"
 +#include "qom/object.h"
 +
 +#include <dlfcn.h>
@@ -2167,6 +3826,14 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +    typeof(fakegpu_aux_mmio_info)  *aux_mmio_info;
 +    typeof(fakegpu_aux_mmio_read)  *aux_mmio_read;
 +    typeof(fakegpu_aux_mmio_write) *aux_mmio_write;
++    typeof(fakegpu_lmem_info)     *lmem_info;      /* optional (draft 9) */
++    typeof(fakegpu_lmem_attach)   *lmem_attach;
++    typeof(fakegpu_lmem_bar_resized) *lmem_bar_resized;  /* optional */
++    typeof(fakegpu_pkg_cstate_limit) *pkg_cstate_limit;  /* optional */
++    typeof(fakegpu_hostcfg_read)  *hostcfg_read;   /* optional (draft 10) */
++    typeof(fakegpu_hostcfg_write) *hostcfg_write;
++    typeof(fakegpu_bar_ram_alias) *bar_ram_alias;  /* optional (draft 10) */
++    typeof(fakegpu_stolen_attach) *stolen_attach;  /* optional (draft 10) */
 +} FscModelApi;
 +
 +typedef struct FscBar {
@@ -2175,6 +3842,9 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +    MemoryRegion mr;        /* MMIO to the model (the aperture's slow path) */
 +    MemoryRegion container; /* aperture / MSI-X BARs: mr + overlays */
 +    bool has_container;
++    MemoryRegion ram_alias; /* fakegpu_bar_ram_alias: guest RAM on the BAR */
++    bool has_ram_alias;
++    uint64_t ra_off, ra_gpa, ra_len;
 +} FscBar;
 +
 +#define FSC_AUX_MMIO_MAX 16
@@ -2246,9 +3916,23 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +    const char **argv;
 +
 +    FscBar bars[PCI_NUM_REGIONS - 1];
++
++    /* local memory (dGPU LMEM, draft 9; see fsc_lmem_*) */
++    bool lmem_on;
++    fakegpu_lmem_desc lmem;
++    MemoryRegion lmem_ram;          /* the backing (RAM_NORESERVE) */
++    uint8_t *lmem_ptr;
++    MemoryRegion lmem_bar;          /* container registered as BAR lmem.bar */
++    MemoryRegion lmem_alias;        /* LMEM[0, min(bar, lmem)) */
++    MemoryRegion lmem_pad;          /* BAR past LMEM: all-ones, writes dropped */
++    uint64_t lmem_bar_size;         /* current BAR size */
++    bool lmem_pad_on;
++
 +    QEMUTimer *timer;
 +    Notifier exit_notifier;
 +    bool exit_notifier_added;
++    bool pkg_provider;      /* in fsc_pkg.providers */
++    MCHPCIState *mch_alt;   /* bound as the MCH's x-alt-model */
 +    bool started;
 +
 +    /* identity / logging (several instances per VM) */
@@ -2266,9 +3950,11 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +    QEMUBH *net_flush_bh;
 +    bool net_in_send;
 +
-+    /* auxiliary interrupt line: a GSI driven directly (ACPI Interrupt()) */
-+    uint32_t aux_gsi;               /* property aux-gsi; UINT32_MAX = none */
-+    qemu_irq aux_irq;
++    /* auxiliary interrupt lines: GSIs driven directly (ACPI Interrupt()) */
++#define FSC_AUX_GSI_N 4
++    uint32_t aux_gsi[FSC_AUX_GSI_N]; /* aux-gsi, aux-gsi1..3; UINT32_MAX = none */
++    qemu_irq aux_irq[FSC_AUX_GSI_N];
++    bool aux_irq_any;
 +    Notifier machine_done;
 +    bool machine_done_added;
 +
@@ -2567,8 +4253,8 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +{
 +    FscModel *s = opaque;
 +
-+    if (line == 0 && s->aux_irq) {
-+        qemu_set_irq(s->aux_irq, level != 0);
++    if (line >= 0 && line < FSC_AUX_GSI_N && s->aux_irq[line]) {
++        qemu_set_irq(s->aux_irq[line], level != 0);
 +    }
 +}
 +
@@ -2604,9 +4290,19 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +
 +typedef struct FscGsiCheck {
 +    FscModel *self;
++    uint32_t gsi;
 +    bool ich9;
 +    GString *users;
 +} FscGsiCheck;
++
++static void fsc_aux_gsi_line_name(char *buf, size_t n, int line)
++{
++    if (line) {
++        snprintf(buf, n, "aux-gsi%d", line);
++    } else {
++        snprintf(buf, n, "aux-gsi");
++    }
++}
 +
 +static int fsc_gsi_check_one(Object *obj, void *opaque)
 +{
@@ -2615,16 +4311,22 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +    FscModel *o = fsc_core(obj);
 +    int pin;
 +
-+    if (o && o != c->self && o->dev && o->dev->realized &&
-+        o->aux_gsi == c->self->aux_gsi) {
-+        g_string_append_printf(c->users, " %s (aux-gsi)", FSC_TN(o));
++    if (o && o != c->self && o->dev && o->dev->realized) {
++        for (int i = 0; i < FSC_AUX_GSI_N; i++) {
++            if (o->aux_gsi[i] == c->gsi) {
++                char nm[16];
++
++                fsc_aux_gsi_line_name(nm, sizeof(nm), i);
++                g_string_append_printf(c->users, " %s (%s)", FSC_TN(o), nm);
++            }
++        }
 +    }
 +    if (!d || !DEVICE(d)->realized) {
 +        return 0;
 +    }
 +    pin = pci_get_byte(d->config + PCI_INTERRUPT_PIN);
 +    if (pin >= 1 && pin <= 4 &&
-+        fsc_pci_intx_gsi(d, pin, c->ich9) == (int)c->self->aux_gsi) {
++        fsc_pci_intx_gsi(d, pin, c->ich9) == (int)c->gsi) {
 +        g_string_append_printf(c->users, " %02x:%02x.%x %s (INT%c#)",
 +                               pci_dev_bus_num(d), PCI_SLOT(d->devfn),
 +                               PCI_FUNC(d->devfn),
@@ -2633,11 +4335,13 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +    return 0;
 +}
 +
-+/* NULL if aux_gsi is used by nothing else, else a description of users */
-+static char *fsc_aux_gsi_users(FscModel *s)
++/* NULL if gsi is used by nothing else (another fsc device's aux line or a
++ * PCI INTx route), else a description of users */
++static char *fsc_aux_gsi_users(FscModel *s, uint32_t gsi)
 +{
 +    FscGsiCheck c = {
 +        .self = s,
++        .gsi = gsi,
 +        .ich9 = object_resolve_path_type("", "ICH9-LPC", NULL) != NULL,
 +        .users = g_string_new(NULL),
 +    };
@@ -2885,7 +4589,6 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +static void fsc_machine_done(Notifier *n, void *data)
 +{
 +    FscModel *s = container_of(n, FscModel, machine_done);
-+    g_autofree char *users = s->aux_irq ? fsc_aux_gsi_users(s) : NULL;
 +    g_autofree char *mmio = s->aux_mmio_n ? fsc_aux_mmio_conflicts(s) : NULL;
 +    g_autofree char *io = s->aux_io_n ? fsc_aux_io_conflicts(s) : NULL;
 +
@@ -2899,41 +4602,62 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +                     FSC_TN(s), mmio);
 +        exit(1);
 +    }
-+    if (users) {
-+        error_report("%s: aux-gsi %u is also wired to:%s -- an exclusive "
-+                     "level interrupt needs a free GSI (pc: 16-23; q35: see "
-+                     "README)", FSC_TN(s), s->aux_gsi, users);
-+        exit(1);
++    for (int i = 0; i < FSC_AUX_GSI_N; i++) {
++        g_autofree char *users = s->aux_irq[i] ?
++            fsc_aux_gsi_users(s, s->aux_gsi[i]) : NULL;
++
++        if (users) {
++            char nm[16];
++
++            fsc_aux_gsi_line_name(nm, sizeof(nm), i);
++            error_report("%s: %s %u is also wired to:%s -- an exclusive "
++                         "level interrupt needs a free GSI (pc: 16-23; q35: "
++                         "see README)", FSC_TN(s), nm, s->aux_gsi[i], users);
++            exit(1);
++        }
 +    }
 +}
 +
 +static bool fsc_aux_init(FscModel *s, Error **errp)
 +{
 +    X86MachineState *x86ms;
-+    g_autofree char *users = NULL;
 +
-+    if (s->aux_gsi == UINT32_MAX) {
-+        return true;
++    for (int i = 0; i < FSC_AUX_GSI_N; i++) {
++        g_autofree char *users = NULL;
++        char nm[16];
++
++        if (s->aux_gsi[i] == UINT32_MAX) {
++            continue;
++        }
++        fsc_aux_gsi_line_name(nm, sizeof(nm), i);
++        x86ms = (X86MachineState *)object_dynamic_cast(qdev_get_machine(),
++                                                       TYPE_X86_MACHINE);
++        if (!x86ms || !x86ms->gsi) {
++            FSC_ERR(errp, s, "%s needs an x86 machine with an IOAPIC", nm);
++            return false;
++        }
++        if (s->aux_gsi[i] < 16 || s->aux_gsi[i] >= IOAPIC_NUM_PINS) {
++            FSC_ERR(errp, s, "%s %u out of range: 16..%d (0-15 are ISA "
++                    "IRQs)", nm, s->aux_gsi[i], IOAPIC_NUM_PINS - 1);
++            return false;
++        }
++        for (int j = 0; j < i; j++) {
++            if (s->aux_gsi[j] == s->aux_gsi[i]) {
++                FSC_ERR(errp, s, "%s %u: same GSI as another aux line of "
++                        "this device", nm, s->aux_gsi[i]);
++                return false;
++            }
++        }
++        users = fsc_aux_gsi_users(s, s->aux_gsi[i]);
++        if (users) {
++            FSC_ERR(errp, s, "%s %u is already wired to:%s", nm,
++                    s->aux_gsi[i], users);
++            return false;
++        }
++        s->aux_irq[i] = x86ms->gsi[s->aux_gsi[i]];
++        s->aux_irq_any = true;
++        FSC_INFO(s, "aux interrupt line %d -> GSI %u", i, s->aux_gsi[i]);
 +    }
-+    x86ms = (X86MachineState *)object_dynamic_cast(qdev_get_machine(),
-+                                                   TYPE_X86_MACHINE);
-+    if (!x86ms || !x86ms->gsi) {
-+        FSC_ERR(errp, s, "aux-gsi needs an x86 machine with an IOAPIC");
-+        return false;
-+    }
-+    if (s->aux_gsi < 16 || s->aux_gsi >= IOAPIC_NUM_PINS) {
-+        FSC_ERR(errp, s, "aux-gsi %u out of range: 16..%d (0-15 are ISA "
-+                "IRQs)", s->aux_gsi, IOAPIC_NUM_PINS - 1);
-+        return false;
-+    }
-+    users = fsc_aux_gsi_users(s);
-+    if (users) {
-+        FSC_ERR(errp, s, "aux-gsi %u is already wired to:%s", s->aux_gsi,
-+                users);
-+        return false;
-+    }
-+    s->aux_irq = x86ms->gsi[s->aux_gsi];
-+    FSC_INFO(s, "aux interrupt line 0 -> GSI %u", s->aux_gsi);
 +    return true;
 +}
 +
@@ -3153,6 +4877,231 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +    g_string_free(c.users, true);
 +    FSC_INFO(s, "aux gpe line 0 -> GPE0 bit %u (%s)", s->aux_gpe, s->gpe_chip);
 +    return true;
++}
++
++/* ------------------------------------------------- local memory (draft 9)
++ *
++ * The LMEM backing is one RAM region owned by the device (RAM_NORESERVE:
++ * host pages are committed on first touch).  The LMEM BAR is a container:
++ * an alias of LMEM[0, min(bar, lmem)) plus, when the BAR is larger than
++ * LMEM, an all-ones pad.  Resizable BAR: the model's config image holds the
++ * REBAR header; the host owns CAP (+4) and CTRL (+8) (fsc_qemu_owned).
++ */
++static void fsc_host_lmem_discard(void *opaque, uint64_t off, uint64_t len)
++{
++    FscModel *s = opaque;
++
++    if (!s->lmem_on || off >= s->lmem.lmem_size || !len) {
++        return;
++    }
++    len = MIN(len, s->lmem.lmem_size - off);
++    if (ram_block_discard_range(s->lmem_ram.ram_block, off, len) < 0) {
++        memset(s->lmem_ptr + off, 0, len);     /* e.g. discard disabled */
++    }
++}
++
++static uint64_t fsc_lmem_pad_read(void *opaque, hwaddr addr, unsigned size)
++{
++    return ~0ull;
++}
++
++static void fsc_lmem_pad_write(void *opaque, hwaddr addr, uint64_t v,
++                               unsigned size)
++{
++}
++
++static const MemoryRegionOps fsc_lmem_pad_ops = {
++    .read = fsc_lmem_pad_read,
++    .write = fsc_lmem_pad_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
++    .impl = { .min_access_size = 1, .max_access_size = 8 },
++};
++
++/* (re)build the container contents for s->lmem_bar_size */
++static void fsc_lmem_bar_layout(FscModel *s)
++{
++    uint64_t bar = s->lmem_bar_size;
++    uint64_t win = MIN(bar, s->lmem.lmem_size);
++
++    memory_region_transaction_begin();
++    if (memory_region_is_mapped(&s->lmem_alias)) {
++        memory_region_del_subregion(&s->lmem_bar, &s->lmem_alias);
++        object_unparent(OBJECT(&s->lmem_alias));
++    }
++    if (s->lmem_pad_on) {
++        memory_region_del_subregion(&s->lmem_bar, &s->lmem_pad);
++        object_unparent(OBJECT(&s->lmem_pad));
++        s->lmem_pad_on = false;
++    }
++    memory_region_set_size(&s->lmem_bar, bar);
++    memory_region_init_alias(&s->lmem_alias, OBJECT(s->dev), "fsc-lmem-window",
++                             &s->lmem_ram, 0, win);
++    memory_region_add_subregion(&s->lmem_bar, 0, &s->lmem_alias);
++    if (bar > win) {
++        memory_region_init_io(&s->lmem_pad, OBJECT(s->dev), &fsc_lmem_pad_ops,
++                              s, "fsc-lmem-pad", bar - win);
++        memory_region_add_subregion(&s->lmem_bar, win, &s->lmem_pad);
++        s->lmem_pad_on = true;
++    }
++    memory_region_transaction_commit();
++}
++
++static int fsc_rebar_index(uint64_t size)   /* size = 2^(n+20) -> n */
++{
++    return ctz64(size) - 20;
++}
++
++/* Query the model and allocate the backing (before the BAR loop). */
++static bool fsc_lmem_init(FscModel *s, Error **errp)
++{
++    fakegpu_lmem_desc *d = &s->lmem;
++    PCIDevice *pdev = s->pdev;
++
++    memset(d, 0, sizeof *d);
++    d->size = sizeof *d;
++    if (!s->api.lmem_info || s->api.lmem_info(s->m, d) != 1) {
++        return true;
++    }
++    if (!s->api.lmem_attach) {
++        FSC_ERR(errp, s, "fakegpu_lmem_info without fakegpu_lmem_attach");
++        return false;
++    }
++    if (d->bar >= PCI_ROM_SLOT - 1 || !d->lmem_size ||
++        (d->lmem_size & 0xffff) || d->bar_size < (1ull << 20) ||
++        (d->bar_size & (d->bar_size - 1)) || fsc_rebar_index(d->bar_size) > 43) {
++        FSC_ERR(errp, s, "fakegpu_lmem_info: bad bar %u / lmem 0x%" PRIx64
++                   " / bar_size 0x%" PRIx64, d->bar, d->lmem_size, d->bar_size);
++        return false;
++    }
++    if (d->rebar_sizes) {
++        if (!pci_is_express(pdev)) {
++            FSC_ERR(errp, s, "Resizable BAR needs a PCIe function (express=on, "
++                       "or a PCIe bus)");
++            return false;
++        }
++        if (d->rebar_off < PCI_CONFIG_SPACE_SIZE || (d->rebar_off & 3) ||
++            d->rebar_off + 12 > PCIE_CONFIG_SPACE_SIZE ||
++            !(d->rebar_sizes & (1ull << fsc_rebar_index(d->bar_size))) ||
++            (d->rebar_sizes >> 44)) {
++            FSC_ERR(errp, s, "fakegpu_lmem_info: bad REBAR off 0x%x / sizes "
++                       "0x%" PRIx64 " (reset size must be one of them)",
++                       d->rebar_off, d->rebar_sizes);
++            return false;
++        }
++    }
++    memory_region_init_ram_flags_nomigrate(&s->lmem_ram, OBJECT(s->dev),
++                                           "fsc-lmem", d->lmem_size,
++                                           RAM_NORESERVE, errp);
++    if (*errp) {
++        return false;
++    }
++    vmstate_register_ram(&s->lmem_ram, s->dev);
++    s->lmem_ptr = memory_region_get_ram_ptr(&s->lmem_ram);
++    s->lmem_on = true;
++    s->api.lmem_attach(s->m, s->lmem_ptr, d->lmem_size);
++    FSC_INFO(s, "local memory: %" PRIu64 " MiB (sparse), BAR%u %" PRIu64
++                " MiB%s", d->lmem_size >> 20, d->bar, d->bar_size >> 20,
++             d->rebar_sizes ? ", resizable" : "");
++    return true;
++}
++
++/* Register the LMEM BAR and the REBAR registers (after the BAR loop). */
++static void fsc_lmem_register(FscModel *s)
++{
++    PCIDevice *pdev = s->pdev;
++    fakegpu_lmem_desc *d = &s->lmem;
++
++    s->lmem_bar_size = d->bar_size;
++    memory_region_init(&s->lmem_bar, OBJECT(s->dev), "fsc-lmem-bar",
++                       d->bar_size);
++    fsc_lmem_bar_layout(s);
++    pci_register_bar(pdev, d->bar, PCI_BASE_ADDRESS_SPACE_MEMORY |
++                     PCI_BASE_ADDRESS_MEM_TYPE_64 | PCI_BASE_ADDRESS_MEM_PREFETCH,
++                     &s->lmem_bar);
++    if (d->rebar_sizes) {
++        uint32_t off = d->rebar_off;
++        uint32_t cap = (uint32_t)(d->rebar_sizes << 4);
++        uint32_t ctrl = d->bar | (1 << PCI_REBAR_CTRL_NBAR_SHIFT) |
++                        (fsc_rebar_index(d->bar_size) << PCI_REBAR_CTRL_BAR_SHIFT);
++
++        pci_set_long(pdev->config + off + PCI_REBAR_CAP, cap);
++        pci_set_long(pdev->config + off + PCI_REBAR_CTRL, ctrl);
++        pci_set_long(pdev->wmask + off + PCI_REBAR_CAP, 0);
++        pci_set_long(pdev->wmask + off + PCI_REBAR_CTRL, PCI_REBAR_CTRL_BAR_SIZE);
++        if (d->rebar_sizes >> 28) {     /* sizes > 128 TiB: CTRL bits 31:16 */
++            pci_set_word(pdev->config + off + PCI_REBAR_CTRL + 2,
++                         (uint16_t)(d->rebar_sizes >> 28));
++        }
++    }
++}
++
++static bool fsc_rebar_owned(FscModel *s, uint32_t off)
++{
++    return s->lmem_on && s->lmem.rebar_sizes &&
++           off >= s->lmem.rebar_off + PCI_REBAR_CAP &&
++           off < s->lmem.rebar_off + PCI_REBAR_CTRL + 4;
++}
++
++static void fsc_lmem_set_bar_size(FscModel *s, uint64_t size)
++{
++    PCIDevice *pdev = s->pdev;
++    uint32_t bar_off = PCI_BASE_ADDRESS_0 + 4 * s->lmem.bar;
++    PCIIORegion *r = &pdev->io_regions[s->lmem.bar];
++
++    /* clear the address: pci_default_write_config unmaps the old window */
++    pci_default_write_config(pdev, bar_off, r->type, 4);
++    pci_default_write_config(pdev, bar_off + 4, 0, 4);
++    r->size = size;
++    pci_set_quad(pdev->wmask + bar_off, ~(size - 1));
++    s->lmem_bar_size = size;
++    fsc_lmem_bar_layout(s);
++}
++
++/* device reset: REBAR CTRL and the BAR go back to the reset size */
++static void fsc_lmem_reset(FscModel *s)
++{
++    uint32_t off = s->lmem.rebar_off + PCI_REBAR_CTRL;
++
++    if (!s->lmem_on || !s->lmem.rebar_sizes) {
++        return;
++    }
++    pci_set_long(s->pdev->config + off,
++                 (pci_get_long(s->pdev->config + off) & ~PCI_REBAR_CTRL_BAR_SIZE) |
++                 (fsc_rebar_index(s->lmem.bar_size) << PCI_REBAR_CTRL_BAR_SHIFT));
++    if (s->lmem_bar_size != s->lmem.bar_size) {
++        fsc_lmem_set_bar_size(s, s->lmem.bar_size);
++    }
++}
++
++/*
++ * CTRL written (pci_default_write_config already stored the size field):
++ * resize like hardware -- the BAR loses its address (the guest reassigns
++ * it, Linux's pci_resize_resource does with decode off) and its sizing mask
++ * follows the new size.  Unsupported sizes are ignored.
++ */
++static void fsc_rebar_ctrl_written(FscModel *s, uint32_t old_ctrl)
++{
++    PCIDevice *pdev = s->pdev;
++    uint32_t off = s->lmem.rebar_off + PCI_REBAR_CTRL;
++    uint32_t ctrl = pci_get_long(pdev->config + off);
++    int n = (ctrl & PCI_REBAR_CTRL_BAR_SIZE) >> PCI_REBAR_CTRL_BAR_SHIFT;
++    uint64_t size = 1ull << (n + 20);
++
++    if (!(s->lmem.rebar_sizes & (1ull << n))) {
++        pci_set_long(pdev->config + off, old_ctrl);
++        FSC_WARN(s, "REBAR: unsupported BAR%u size 0x%" PRIx64 " ignored",
++                 s->lmem.bar, size);
++        return;
++    }
++    if (size != s->lmem_bar_size) {
++        fsc_lmem_set_bar_size(s, size);
++        FSC_INFO(s, "REBAR: BAR%u resized to %" PRIu64 " MiB (address cleared)",
++                 s->lmem.bar, size >> 20);
++        if (s->m && s->api.lmem_bar_resized) {
++            s->api.lmem_bar_resized(s->m, s->lmem.bar, size);
++        }
++    }
 +}
 +
 +static void fsc_host_gpe_set_level(void *opaque, int line, int level)
@@ -3503,7 +5452,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +{
 +    PCIDevice *pdev = s->pdev;
 +
-+    return off < PCI_CONFIG_HEADER_SIZE ||
++    return off < PCI_CONFIG_HEADER_SIZE || fsc_rebar_owned(s, off) ||
 +           (msi_present(pdev) && off >= pdev->msi_cap &&
 +            off < pdev->msi_cap + s->msi_len) ||
 +           (msix_present(pdev) && off >= pdev->msix_cap &&
@@ -3540,8 +5489,15 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +{
 +    FscModel *s = fsc_core(OBJECT(pdev));
 +    int pos = 0;
++    bool rebar = s->lmem_on && s->lmem.rebar_sizes &&
++                 ranges_overlap(addr, len, s->lmem.rebar_off + PCI_REBAR_CTRL, 4);
++    uint32_t old_ctrl = rebar ? pci_get_long(pdev->config + s->lmem.rebar_off +
++                                             PCI_REBAR_CTRL) : 0;
 +
 +    pci_default_write_config(pdev, addr, val, len);
++    if (rebar) {
++        fsc_rebar_ctrl_written(s, old_ctrl);
++    }
 +    if (!s->m) {
 +        return;
 +    }
@@ -3653,6 +5609,201 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +    return true;
 +}
 +
++/*
++ * Package C-states (TCG only).  The package enters a PC state only while
++ * every vCPU is halted; how deep is the shallowest limit over the models
++ * that export fakegpu_pkg_cstate_limit (0: PC2, 8: PC8, 10: PC10), as the
++ * SoC's PMC lets the package go only as deep as every IP block allows.
++ * Residency counts in TSC ticks (cpus_get_elapsed_ticks, what TCG's RDTSC
++ * returns), sampled every millisecond of virtual time; the counters are
++ * read through the PKG_Cn_RESIDENCY MSRs (target/i386 calls
++ * fsc_pkg_msr_read for MSRs it does not handle).  PKG_CST_CONFIG_CONTROL
++ * reads as firmware leaves it on ADL: limit PC10 (8), locked (bit 15).
++ * Without such a model the MSRs read 0, as before.
++ */
++#define FSC_PKG_PERIOD_NS   (1 * 1000 * 1000)
++enum { FSC_PC2, FSC_PC8, FSC_PC10, FSC_PC_N };
++
++static struct {
++    GSList *providers;          /* FscModel *, started or not */
++    QEMUTimer *timer;
++    int64_t last_ticks;
++    int state;                  /* since last_ticks: FSC_PCn, or -1 (C0) */
++    uint64_t res[FSC_PC_N];
++    bool reset_added;
++} fsc_pkg = { .state = -1 };
++
++bool fsc_pkg_msr_read(uint32_t msr, uint64_t *val);
++
++static int fsc_pkg_sample_state(void)
++{
++    CPUState *cs;
++    int lim = 10;
++
++    CPU_FOREACH(cs) {
++        if (!qatomic_read(&cs->halted)) {
++            return -1;
++        }
++    }
++    for (GSList *l = fsc_pkg.providers; l; l = l->next) {
++        FscModel *p = l->data;
++
++        if (p->m && p->started) {
++            lim = MIN(lim, p->api.pkg_cstate_limit(p->m));
++        }
++    }
++    return lim >= 10 ? FSC_PC10 : lim >= 8 ? FSC_PC8 : FSC_PC2;
++}
++
++/* bring the counters up to now; then sample the state from now on */
++static void fsc_pkg_accrue(void)
++{
++    int64_t now = cpus_get_elapsed_ticks();
++
++    if (fsc_pkg.state >= 0 && now > fsc_pkg.last_ticks) {
++        fsc_pkg.res[fsc_pkg.state] += now - fsc_pkg.last_ticks;
++    }
++    fsc_pkg.last_ticks = now;
++    fsc_pkg.state = fsc_pkg_sample_state();
++}
++
++static void fsc_pkg_tick(void *opaque)
++{
++    fsc_pkg_accrue();
++    timer_mod(fsc_pkg.timer,
++              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + FSC_PKG_PERIOD_NS);
++}
++
++static void fsc_pkg_reset(void *opaque)
++{
++    memset(fsc_pkg.res, 0, sizeof(fsc_pkg.res));
++    fsc_pkg.state = -1;
++}
++
++bool fsc_pkg_msr_read(uint32_t msr, uint64_t *val)
++{
++    BQL_LOCK_GUARD();
++
++    if (!fsc_pkg.providers) {
++        return false;
++    }
++    /* bring the counters up to the read (the reading vCPU runs: C0 from
++     * here).  Not with icount: RDMSR is no I/O point, so the icount clock
++     * cannot be read mid-TB; the counters then stand as of the last tick. */
++    if (!icount_enabled()) {
++        fsc_pkg_accrue();
++    }
++    switch (msr) {
++    case 0xe2:      /* MSR_PKG_CST_CONFIG_CONTROL */
++        *val = 0x8008;
++        return true;
++    case 0x60d:     /* MSR_PKG_C2_RESIDENCY */
++        *val = fsc_pkg.res[FSC_PC2];
++        return true;
++    case 0x630:     /* MSR_PKG_C8_RESIDENCY */
++        *val = fsc_pkg.res[FSC_PC8];
++        return true;
++    case 0x632:     /* MSR_PKG_C10_RESIDENCY */
++        *val = fsc_pkg.res[FSC_PC10];
++        return true;
++    case 0x3f8:     /* PC3, PC6, PC7, PC9: never entered */
++    case 0x3f9:
++    case 0x3fa:
++    case 0x631:
++        *val = 0;
++        return true;
++    }
++    return false;
++}
++
++static void fsc_pkg_add(FscModel *s)
++{
++    if (!s->api.pkg_cstate_limit || !tcg_enabled() || s->pkg_provider) {
++        return;
++    }
++    if (!fsc_pkg.reset_added) {
++        qemu_register_reset(fsc_pkg_reset, NULL);
++        fsc_pkg.reset_added = true;
++    }
++    fsc_pkg.providers = g_slist_append(fsc_pkg.providers, s);
++    s->pkg_provider = true;
++    if (!fsc_pkg.timer) {
++        fsc_pkg.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, fsc_pkg_tick, NULL);
++        fsc_pkg.last_ticks = cpus_get_elapsed_ticks();
++        fsc_pkg.state = -1;
++        timer_mod(fsc_pkg.timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + FSC_PKG_PERIOD_NS);
++    }
++}
++
++static void fsc_pkg_remove(FscModel *s)
++{
++    if (!s->pkg_provider) {
++        return;
++    }
++    fsc_pkg.providers = g_slist_remove(fsc_pkg.providers, s);
++    s->pkg_provider = false;
++    if (!fsc_pkg.providers && fsc_pkg.timer) {
++        timer_free(fsc_pkg.timer);
++        fsc_pkg.timer = NULL;
++        fsc_pkg.state = -1;
++    }
++}
++
++/*
++ * Alternate host-bridge identity (draft 10): this instance serves 00:00.0
++ * config 0x60-0x6f / 0xb8-0xbf once it switched the MCH (mch.x-alt-id,
++ * mch.x-alt-model = this device's id).
++ */
++static uint32_t fsc_hostcfg_rd(void *opaque, uint32_t off, int len)
++{
++    FscModel *s = opaque;
++
++    return s->m && s->api.hostcfg_read ? s->api.hostcfg_read(s->m, off, len)
++                                       : 0;
++}
++
++static void fsc_hostcfg_wr(void *opaque, uint32_t off, int len, uint32_t val)
++{
++    FscModel *s = opaque;
++
++    if (s->m && s->api.hostcfg_write) {
++        s->api.hostcfg_write(s->m, off, len, val);
++    }
++}
++
++static int fsc_host_bridge_switch(void *opaque, int on)
++{
++    FscModel *s = opaque;
++    int r = s->mch_alt ? mch_alt_switch(s->mch_alt, s, on != 0) : -1;
++
++    FSC_INFO(s, "host bridge identity -> %s%s", on ? "alternate" : "Q35",
++             r ? " refused (not mch.x-alt-model)" : "");
++    return r;
++}
++
++static void fsc_hostcfg_bind(FscModel *s)
++{
++    MCHPCIState *mch = mch_find();
++
++    if (mch && s->dev->id &&
++        mch_alt_bind(mch, s->dev->id, fsc_hostcfg_rd, fsc_hostcfg_wr, s)) {
++        s->mch_alt = mch;
++        FSC_INFO(s, "serves host bridge 00:00.0 as %s", mch->alt_id);
++    }
++}
++
++static void fsc_hostcfg_unbind(FscModel *s)
++{
++    if (s->mch_alt) {
++        mch_alt_switch(s->mch_alt, s, false);
++        s->mch_alt->alt_read = NULL;
++        s->mch_alt->alt_write = NULL;
++        s->mch_alt->alt_opaque = NULL;
++        s->mch_alt = NULL;
++    }
++}
++
 +static bool fsc_load_model(FscModel *s, Error **errp)
 +{
 +    if (!s->model_path || !*s->model_path) {
@@ -3717,6 +5868,14 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +    *(void **)&s->api.aux_mmio_write = dlsym(s->dl, "fakegpu_aux_mmio_write");
 +    *(void **)&s->api.attach_host_ext = dlsym(s->dl,
 +                                              "fakegpu_attach_host_ext");
++    *(void **)&s->api.lmem_info = dlsym(s->dl, "fakegpu_lmem_info");
++    *(void **)&s->api.lmem_attach = dlsym(s->dl, "fakegpu_lmem_attach");
++    *(void **)&s->api.lmem_bar_resized = dlsym(s->dl, "fakegpu_lmem_bar_resized");
++    *(void **)&s->api.pkg_cstate_limit = dlsym(s->dl, "fakegpu_pkg_cstate_limit");
++    *(void **)&s->api.hostcfg_read = dlsym(s->dl, "fakegpu_hostcfg_read");
++    *(void **)&s->api.bar_ram_alias = dlsym(s->dl, "fakegpu_bar_ram_alias");
++    *(void **)&s->api.stolen_attach = dlsym(s->dl, "fakegpu_stolen_attach");
++    *(void **)&s->api.hostcfg_write = dlsym(s->dl, "fakegpu_hostcfg_write");
 +
 +    if (s->api.abi_version() != FAKEGPU_ABI_VERSION) {
 +        FSC_ERR(errp, s, "%s has ABI version %u, expected %u",
@@ -3730,6 +5889,8 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +{
 +    PCIDevice *pdev = s->pdev;
 +
++    fsc_pkg_remove(s);
++    fsc_hostcfg_unbind(s);
 +    fsc_model_stop(s, "unrealize");
 +    if (s->exit_notifier_added) {
 +        qemu_remove_exit_notifier(&s->exit_notifier);
@@ -3755,10 +5916,13 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +        qemu_remove_machine_init_done_notifier(&s->machine_done);
 +        s->machine_done_added = false;
 +    }
-+    if (s->aux_irq) {
-+        qemu_set_irq(s->aux_irq, 0);
-+        s->aux_irq = NULL;
++    for (int i = 0; i < FSC_AUX_GSI_N; i++) {
++        if (s->aux_irq[i]) {
++            qemu_set_irq(s->aux_irq[i], 0);
++            s->aux_irq[i] = NULL;
++        }
 +    }
++    s->aux_irq_any = false;
 +    fsc_aux_mmio_unmap(s);
 +    fsc_aux_io_unmap(s);
 +    if (s->ctl_chr) {
@@ -3818,6 +5982,21 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +        FSC_ERR(errp, s, "stolen range 0x%" PRIx64 "+0x%" PRIx64
 +                   " must be MiB-aligned", base, size);
 +        return false;
++    }
++    if (s->api.stolen_attach) {     /* draft 10: the model's direct pointer */
++        int ri;
++
++        if (!fsc_ram_lookup(s, base, size, &ri)) {
++            FSC_ERR(errp, s, "stolen range 0x%" PRIx64 "+0x%" PRIx64
++                       " is not inside one guest RAM region; cannot attach",
++                       base, size);
++            return false;
++        }
++        s->api.stolen_attach(s->m, (uint8_t *)memory_region_get_ram_ptr(
++                                 s->ram_mr[ri]) + (base - s->ram_start[ri]),
++                             size);
++        FSC_INFO(s, "stolen [0x%" PRIx64 ", 0x%" PRIx64 ") attached",
++                 base, base + size);
 +    }
 +    if (!s->stolen_e820) {
 +        FSC_INFO(s, "stolen [0x%" PRIx64 ", 0x%" PRIx64
@@ -4007,6 +6186,8 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +        FSC_ERR(errp, s, "fakegpu_create failed (see stderr)");
 +        return false;
 +    }
++    fsc_pkg_add(s);
++    fsc_hostcfg_bind(s);
 +
 +    if (s->api.attach_host_ext) {
 +        s->host_ext.size = sizeof(s->host_ext);
@@ -4018,6 +6199,8 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +        s->host_ext.instance_id = s->instance_id;
 +        s->host_ext.aux_irq_set_level = fsc_host_aux_irq_set_level;
 +        s->host_ext.gpe_set_level = fsc_host_gpe_set_level;
++        s->host_ext.lmem_discard = fsc_host_lmem_discard;
++        s->host_ext.host_bridge_switch = fsc_host_bridge_switch;
 +        s->api.attach_host_ext(s->m, &s->host_ext);
 +    }
 +    if (!fsc_ctl_replay_init(s, errp) ||
@@ -4026,7 +6209,7 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +        !fsc_aux_io_init(s, errp)) {
 +        return false;
 +    }
-+    if (s->aux_irq || s->aux_mmio_n || s->aux_io_n || s->gpe_ar) {
++    if (s->aux_irq_any || s->aux_mmio_n || s->aux_io_n || s->gpe_ar) {
 +        s->machine_done.notify = fsc_machine_done;
 +        qemu_add_machine_init_done_notifier(&s->machine_done);
 +        s->machine_done_added = true;
@@ -4093,6 +6276,17 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +                    s->ap.ap_bar < PCI_ROM_SLOT && s->ap.pte_bar < PCI_ROM_SLOT &&
 +                    s->ap.flush_bar < PCI_ROM_SLOT;
 +
++    if (!fsc_lmem_init(s, errp)) {
++        goto fail;
++    }
++
++    /*
++     * BAR register slots in use (a 64-bit BAR takes its own and the next
++     * one): two BARs sharing a slot would alias each other's address
++     * register, so the guest could never size or place one of them.
++     */
++    unsigned slots = s->lmem_on ? 3u << s->lmem.bar : 0;
++
 +    nbars = s->api.bar_count(s->m);
 +    for (int i = 0; i < nbars; i++) {
 +        fakegpu_bar bi = { 0 };
@@ -4111,11 +6305,20 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +                       "size 0x%" PRIx64, i, bi.index, bi.size);
 +            goto fail;
 +        }
-+        b = &s->bars[bi.index];
-+        if (b->s) {
-+            FSC_ERR(errp, s, "BAR %u declared twice", bi.index);
++        if (s->lmem_on && bi.index == s->lmem.bar) {
++            continue;       /* the host owns the LMEM BAR (ABI: ignored) */
++        }
++        unsigned need = (bi.is64 ? 3u : 1u) << bi.index;
++        if (slots & need) {
++            FSC_ERR(errp, s, "model BAR %u%s overlaps %s (BAR register "
++                       "slots %#x in use; a 64-bit BAR takes two)", bi.index,
++                       bi.is64 ? " (64-bit)" : "",
++                       s->lmem_on && (need & (3u << s->lmem.bar)) ?
++                       "the LMEM BAR" : "another BAR", slots);
 +            goto fail;
 +        }
++        slots |= need;
++        b = &s->bars[bi.index];
 +        b->s = s;
 +        b->index = bi.index;
 +        name = g_strdup_printf("fsc-pci-model.bar%u", bi.index);
@@ -4132,7 +6335,31 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +        if (bi.prefetch) {
 +            type |= PCI_BASE_ADDRESS_MEM_PREFETCH;
 +        }
-+        if ((s->ap_enabled && bi.index == s->ap.ap_bar) ||
++        if (s->api.bar_ram_alias &&
++            s->api.bar_ram_alias(s->m, bi.index, &b->ra_off, &b->ra_gpa,
++                                 &b->ra_len) == 1) {
++            int ri;
++
++            if (b->ra_off < bi.size) {
++                b->ra_len = MIN(b->ra_len, bi.size - b->ra_off);
++            }
++            if (b->ra_off >= bi.size || !b->ra_len ||
++                ((b->ra_off | b->ra_gpa | b->ra_len) & (FSC_PAGE - 1)) ||
++                !fsc_ram_lookup(s, b->ra_gpa, b->ra_len, &ri)) {
++                FSC_ERR(errp, s, "BAR %u RAM alias +0x%" PRIx64 " -> 0x%"
++                           PRIx64 "+0x%" PRIx64 ": must be 4 KiB aligned, "
++                           "inside the BAR and inside one guest RAM region",
++                           bi.index, b->ra_off, b->ra_gpa, b->ra_len);
++                goto fail;
++            }
++            g_autofree char *aname = g_strdup_printf("fsc-pci-model.bar%u-ram",
++                                                     bi.index);
++            memory_region_init_alias(&b->ram_alias, OBJECT(s->dev), aname,
++                                     s->ram_mr[ri],
++                                     b->ra_gpa - s->ram_start[ri], b->ra_len);
++            b->has_ram_alias = true;
++        }
++        if (b->has_ram_alias || (s->ap_enabled && bi.index == s->ap.ap_bar) ||
 +            ((s->caps.flags & FSC_CAP_MSIX) &&
 +             (bi.index == s->caps.msix_table_bar ||
 +              bi.index == s->caps.msix_pba_bar))) {
@@ -4143,6 +6370,13 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +            memory_region_init(&b->container, OBJECT(s->dev), cname, bi.size);
 +            memory_region_add_subregion_overlap(&b->container, 0, &b->mr, 0);
 +            b->has_container = true;
++            if (b->has_ram_alias) {
++                memory_region_add_subregion_overlap(&b->container, b->ra_off,
++                                                    &b->ram_alias, 1);
++                FSC_INFO(s, "BAR %u [0x%" PRIx64 ", 0x%" PRIx64 ") is guest "
++                         "RAM at 0x%" PRIx64, bi.index, b->ra_off,
++                         b->ra_off + b->ra_len, b->ra_gpa);
++            }
 +            if (s->ap_enabled && bi.index == s->ap.ap_bar) {
 +                s->ap_size = bi.size;
 +            }
@@ -4150,6 +6384,14 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +        } else {
 +            pci_register_bar(pdev, bi.index, type, &b->mr);
 +        }
++    }
++    if (s->lmem_on) {
++        if (s->ap_enabled && (s->ap.ap_bar == s->lmem.bar ||
++                              s->ap.pte_bar == s->lmem.bar)) {
++            FSC_WARN(s, "aperture BAR is the LMEM BAR; fast path off");
++            s->ap_enabled = false;
++        }
++        fsc_lmem_register(s);
 +    }
 +    if (s->ap_enabled) {
 +        if (!s->bars[s->ap.ap_bar].s || !s->bars[s->ap.pte_bar].s) {
@@ -4209,12 +6451,17 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +    FscModel *s = fsc_core(obj);
 +
 +    s->intx_level = false;
-+    if (s->aux_irq) {
-+        qemu_set_irq(s->aux_irq, 0);    /* deassert on reset */
++    for (int i = 0; i < FSC_AUX_GSI_N; i++) {
++        if (s->aux_irq[i]) {
++            qemu_set_irq(s->aux_irq[i], 0);    /* deassert on reset */
++        }
 +    }
 +    if (s->gpe_ar && s->gpe_level) {
 +        s->gpe_level = false;
 +        acpi_gpe_set_input(s->gpe_ar, *s->gpe_sci, s->aux_gpe, false);
++    }
++    if (s->pdev) {
++        fsc_lmem_reset(s);
 +    }
 +    if (s->m) {
 +        s->api.reset(s->m);
@@ -4232,7 +6479,10 @@ copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).
 +    DEFINE_PROP_BOOL("stolen-tolud", T, core.stolen_tolud, true),           \
 +    DEFINE_PROP_ON_OFF_AUTO("isolate", T, core.isolate, ON_OFF_AUTO_AUTO),  \
 +    DEFINE_PROP_STRING("log", T, core.log_path),                            \
-+    DEFINE_PROP_UINT32("aux-gsi", T, core.aux_gsi, UINT32_MAX),             \
++    DEFINE_PROP_UINT32("aux-gsi", T, core.aux_gsi[0], UINT32_MAX),          \
++    DEFINE_PROP_UINT32("aux-gsi1", T, core.aux_gsi[1], UINT32_MAX),         \
++    DEFINE_PROP_UINT32("aux-gsi2", T, core.aux_gsi[2], UINT32_MAX),         \
++    DEFINE_PROP_UINT32("aux-gsi3", T, core.aux_gsi[3], UINT32_MAX),         \
 +    DEFINE_PROP_UINT32("aux-gpe", T, core.aux_gpe, UINT32_MAX),             \
 +    DEFINE_PROP_UINT64("aux-mmio-base", T, core.aux_mmio_base, UINT64_MAX), \
 +    DEFINE_NIC_PROPERTIES(T, core.nic_conf)

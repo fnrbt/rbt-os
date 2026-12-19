@@ -84,7 +84,7 @@ let private typeC (c: byte[]) = c.[33] <- 0x03uy; c
 /// (xelpd_port_mapping: DVO_PORT_DPF..DPI, aux DP_AUX_F..I, adlp_ddc_pin_map
 /// GMBUS pins 9..12).  A port the external sink uses in legacy mode is a
 /// native DP++ / HDMI connector (no Type-C / TBT flags).
-let private generalDefinitions (edpLanes: int) (ext: Edid.SinkSpec option) (at: ExtAttach) =
+let private generalDefinitions (desc: Platform.PlatformDesc) (edpLanes: int) (ext: Edid.SinkSpec option) (at: ExtAttach) =
     let d = Buf()
     d.U8 0          // crt_ddc_gmbus_pin: none
     d.U8 0          // dpms bits
@@ -107,9 +107,10 @@ let private generalDefinitions (edpLanes: int) (ext: Edid.SinkSpec option) (at: 
         d.Bytes(child 0x0004 0x60D6 7 2 0x10 k.MaxLanes true true)
     | None -> ()
     if ext.IsSome && at.Tc = 0 then used <- used + 1
-    for tc in 1..4 do
-        let dpPort, hdmiPort, aux, pin = 11 + 2 * tc, 12 + 2 * tc, 0x50 + 0x10 * tc, 8 + tc
-        let handle = efpHandles.[tc - 1]
+    for tc in 1..desc.TcVbt.Length do
+        let p = desc.TcVbt.[tc - 1]
+        let dpPort, hdmiPort, aux, pin = p.DvoDp, p.DvoHdmi, p.Aux, p.DdcPin
+        let handle = efpHandles.[(tc - 1) % efpHandles.Length]
         match ext with
         | Some k when at.Tc = tc && at.Mode = "legacy" && k.Kind = "hdmi" ->
             d.Bytes(child handle 0x60D2 hdmiPort pin aux 4 true false)
@@ -276,9 +277,9 @@ let private lfpBacklight () =
 let private lfpPower () = block 44 (Array.zeroCreate 78)
 
 /// The VBT ($VBT header + BDB).
-let build (panel: Edid.SinkSpec) (ext: Edid.SinkSpec option) (at: ExtAttach) : byte[] =
+let build (desc: Platform.PlatformDesc) (panel: Edid.SinkSpec) (ext: Edid.SinkSpec option) (at: ExtAttach) : byte[] =
     let bdbHeaderSize = 22
-    let before = Array.concat [ generalFeatures (); generalDefinitions panel.MaxLanes ext at; driverFeatures ()
+    let before = Array.concat [ generalFeatures (); generalDefinitions desc panel.MaxLanes ext at; driverFeatures ()
                                 edp panel; lfpOptions () ]
     let ptrsLen = (lfpDataPtrs 0).Length
     // Block 42's data begins after its own 3-byte header, behind block 41.
@@ -293,7 +294,7 @@ let build (panel: Edid.SinkSpec) (ext: Edid.SinkSpec option) (at: ExtAttach) : b
     bdb.Bytes blocks
     let bdbBytes = bdb.ToArray()
     let vbt = Buf()
-    vbt.Bytes(Encoding.ASCII.GetBytes "$VBT ALDERLAKE-P    ")
+    vbt.Bytes(Encoding.ASCII.GetBytes desc.VbtSignature)
     vbt.U16 251                           // VBT version
     vbt.U16 0x30                          // header_size
     vbt.U16(0x30 + bdbBytes.Length)       // vbt_size
@@ -313,14 +314,14 @@ let OpRegionSize = 8192
 
 /// The 8 KiB IGD OpRegion (version 2.1): header, mailbox 1 (public ACPI),
 /// 3 (ASLE), 4 (VBT at 0x400) and 5 (ASLE ext, the panel EDID).  No SWSCI.
-let opRegion (panel: Edid.SinkSpec) (ext: Edid.SinkSpec option) (at: ExtAttach) : byte[] =
+let opRegion (desc: Platform.PlatformDesc) (panel: Edid.SinkSpec) (ext: Edid.SinkSpec option) (at: ExtAttach) : byte[] =
     let r = Array.zeroCreate<byte> OpRegionSize
     let put (off: int) (bytes: byte[]) = Buffer.BlockCopy(bytes, 0, r, off, bytes.Length)
     let u32 (off: int) (v: uint32) = put off (BitConverter.GetBytes v)
     put 0 (Encoding.ASCII.GetBytes "IntelGraphicsMem")
     u32 0x10 8u                           // size in KiB
     r.[0x14] <- 0uy; r.[0x15] <- 0uy; r.[0x16] <- 1uy; r.[0x17] <- 2uy   // over: 2.1.0
-    put 0x18 (Encoding.ASCII.GetBytes "ADL-P fake BIOS")
+    put 0x18 (Encoding.ASCII.GetBytes desc.BiosName)
     put 0x38 (Encoding.ASCII.GetBytes "fsc GOP 1.0")
     u32 0x58 0x15u                        // mboxes: ACPI | ASLE | ASLE_EXT
     // Mailbox 1 (0x100): CLID (0x1AC) = lid open, CDCK = undocked.
@@ -333,7 +334,7 @@ let opRegion (panel: Edid.SinkSpec) (ext: Edid.SinkSpec option) (at: ExtAttach) 
         put (0x31C + 2 * i) (BitConverter.GetBytes v)
     // PFMB (0x3A2): PWM frequency / min brightness not provided.
     // Mailbox 4 (0x400): the VBT (fits in the 6 KiB mailbox).
-    let vbt = build panel ext at
+    let vbt = build desc panel ext at
     if vbt.Length > 0x1800 then failwith "VBT too big for OpRegion mailbox 4"
     put 0x400 vbt
     // Mailbox 5 (0x1C00): ASLE ext: PHED = number of valid 128-byte EDID

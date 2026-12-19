@@ -53,6 +53,14 @@ computed over the whole GPE0 block, not only GPE byte 0.
 The graphics stolen-memory range (from the optional fakegpu_stolen_range
 export, or the stolen-base/stolen-size properties) is carved out of E820 RAM
 and added as E820_RESERVED before etc/e820 is handed to the firmware.
+target/i386 (TCG): package C-state MSRs (PKG_CST_CONFIG_CONTROL and the
+PKG_Cn_RESIDENCY counters) served by the device when a model exports
+fakegpu_pkg_cstate_limit: PC2/PC8/PC10 residency accrues in TSC ticks while
+every vCPU is halted, as deep as the shallowest model limit allows.
+hw/pci-host/q35: optional alternate host-bridge identity (mch.x-alt-id,
+mch.x-alt-model): firmware sees the Q35 MCH; a model switches 00:00.0 to e.g.
+an AMD root complex and serves config 0x60-0x6f / 0xb8-0xbf; reset restores
+Q35.
 
 fakegpu_model.h and fsc_pci_model.h are not part of this patch: build.sh
 copies them into hw/display/ (fakegpu/Native, fakegpu/qemu/abi).

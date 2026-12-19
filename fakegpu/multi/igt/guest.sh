@@ -6,7 +6,9 @@ mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
 # (setsid), and stray INT/TERM/HUP here are caught, not fatal.  A handler
 # (not '' = ignore) so the tests themselves keep default dispositions.
 trap ':' INT TERM HUP QUIT
-mkdir -p /tmp /run /var/tmp; export IGT_NO_FORCEWAKE=1 HOME=/tmp
+# No IGT_NO_FORCEWAKE: as on Intel CI, intel_mmio users hold the user forcewake
+# (debugfs i915_forcewake_user) and i915_suspend@forcewake can open it.
+mkdir -p /tmp /run /var/tmp; export HOME=/tmp
 TO=$(cat /etc/igt_timeout 2>/dev/null || echo 120)
 # Guest time budget (the harness kills this script at GUEST_TIMEOUT): keep
 # RESERVE s for the end-of-list display probe and the dmesg dump, cap each

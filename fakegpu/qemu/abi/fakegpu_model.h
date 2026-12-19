@@ -36,6 +36,11 @@ int      fakegpu_passed(void *m);
  * *base / *size when the model has one, 0 otherwise.  The host reserves it in
  * the firmware memory map (E820_RESERVED), as real firmware does. */
 int      fakegpu_stolen_range(void *m, uint64_t *base, uint64_t *size);
+/* Optional export (ABI 1 addition, resolved with dlsym; absent = 0): the
+ * deepest package C-state the GPU lets the SoC enter right now: 0 = none
+ * (display active), 8 = PC8 (display in DC5), 10 = PC10 (DC6, DC9 or the
+ * device in D3hot).  Call under the device lock from vCPU-synchronous points. */
+int      fakegpu_pkg_cstate_limit(void *m);
 /* Optional exports (ABI 1 additions, resolved with dlsym; may be absent).
  * GMADR aperture: offset X of BAR ap_bar is GGTT address X, translated by the
  * 8-byte PTE at offset pte_off + (X >> 12) * 8 of BAR pte_bar; the guest
@@ -59,3 +64,17 @@ int      fakegpu_aperture_watch(void *m, fakegpu_aperture_watch_range *out);
 /* Optional export (ABI 1 addition, resolved with dlsym; absent = 1):
  * PCI revision ID (config 0x08).  i915 derives the stepping from it. */
 uint8_t  fakegpu_revision(void *m);
+/* Optional export (draft 5; resolve with dlsym): runtime control command,
+ * same syntax as the --ctl-file lines (unplug, plug [KIND:MODE], replug
+ * [KIND:MODE], edid PRESET, irq-hpd, link-loss, knobs k=v.., status).
+ * Call under the device lock, not re-entrantly.  0 = accepted, else rejected. */
+int      fakegpu_control(void *m, const char *cmd);
+
+/* Optional export (resolve with dlsym): display audio of transcoder `trans`
+ * (0..3 = A..D) as the HDA codec's pin sees it.  *flags: bit0 presence
+ * detect, bit1 ELD valid, bit2 audio output enabled, 15:8 ELD length in
+ * dwords, 23:16 DDI port (enum port), 0xff = none.  Copies up to eld_max ELD
+ * bytes into eld; returns the ELD byte count (0 = not valid), -1 = bad trans.
+ * Call under the BQL. */
+int      fakegpu_audio_pin(void *m, int trans, uint32_t *flags, uint8_t *eld, int eld_max);
+

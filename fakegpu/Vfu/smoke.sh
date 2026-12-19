@@ -15,6 +15,8 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 KVER="${KVER:-$(uname -r)}"
 SHARED="${SHARED:-1}"
 TIMEOUT="${TIMEOUT:-60}"
+source "$ROOT/scripts/timescale.sh"
+ts_scale TIMEOUT
 NAME="A-smoke"; [[ "$SHARED" = "1" ]] || NAME="A-smoke-noshare"
 RUN="$ROOT/fakegpu/runs/$NAME"
 SOCK="$RUN/vfu.sock"

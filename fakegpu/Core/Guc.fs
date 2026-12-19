@@ -28,6 +28,7 @@ open System
 open System.Collections.Generic
 open System.Runtime.CompilerServices
 open FakeGpu.Ppgtt
+open FakeGpu.Regs
 open FakeGpu.Cs
 open FakeGpu.Execlists
 
@@ -43,6 +44,9 @@ let DMA_GUC_WOPCM_OFFSET = 0xC340
 let HUC_KERNEL_LOAD_INFO = 0xC1DC
 let GEN11_SOFT_SCRATCH0 = 0x190240
 let GEN11_GUC_HOST_INTERRUPT = 0x1901F0
+// Doorbells and CT scratch are outside the replicated GSI register window.
+let MEDIA_SOFT_SCRATCH0 = 0x190310
+let MEDIA_GUC_HOST_INTERRUPT = 0x190304
 let GUC_SG_INTR_ENABLE = 0x190038
 let GUC_SG_INTR_MASK = 0x1900E8
 let GUC_INTR_GUC2HOST = 1u <<< 15
@@ -50,6 +54,8 @@ let GRDOM_GUC = 1u <<< 3
 /// GtPending slot and GT_INTR_DW0 bit of the GuC interrupt.
 let PENDING_IDX = 15
 let INTR_BIT = 25
+let MEDIA_PENDING_IDX = 14
+let MEDIA_INTR_BIT = 24
 
 let private START_DMA = 1u
 let private UOS_MOVE = 1u <<< 4
@@ -82,6 +88,8 @@ let private A_DEREGISTER = 0x4503u
 let private A_DEREGISTER_DONE = 0x4600u
 let private A_SLPC = 0x3003u
 let private A_AUTH_HUC = 0x4000u
+let private A_TLB_INVALIDATION = 0x7000u
+let private A_TLB_INVALIDATION_DONE = 0x7001u
 
 /// Latency of MMIO H2G replies, CT processing and the DMA / boot steps.
 let private MMIO_NS = 2_000L
@@ -103,7 +111,12 @@ type Ctx(id: uint32, lrca: uint64, cls: int, mask: uint32) =
     member val DisableReq = false with get, set
     member val DeregReq = false with get, set
 
-type GucState(nEngines: int) =
+type GucState(nEngines: int, media: bool) =
+    member _.Media = media
+    member _.Gsi = if media then MTL_MEDIA_GSI else 0
+    member _.Scratch = if media then MEDIA_SOFT_SCRATCH0 else GEN11_SOFT_SCRATCH0
+    member _.PendingIdx = if media then MEDIA_PENDING_IDX else PENDING_IDX
+    member _.IntrBit = if media then MEDIA_INTR_BIT else INTR_BIT
     member val Status = GS_MIA_IN_RESET with get, set
     member val Running = false with get, set
     member val Submission = false with get, set
@@ -131,25 +144,35 @@ type GucState(nEngines: int) =
     member val H2g = 0L with get, set
     member val G2h = 0L with get, set
 
-let private states = ConditionalWeakTable<Gpu, GucState>()
-let state (g: Gpu) = states.GetValue(g, fun g -> GucState((enginesOf g).Length))
+// The two controllers share the GGTT but have independent firmware, CT
+// rings, event queues and context namespaces (including duplicate IDs).
+let private states = ConditionalWeakTable<Gpu, GucState[]>()
+let private controllers (g: Gpu) =
+    states.GetValue(g, fun g ->
+        let n = (enginesOf g).Length
+        if g.Desc.HasMediaGt then [| GucState(n, false); GucState(n, true) |]
+        else [| GucState(n, false) |])
+let private controller g media = (controllers g).[if media then 1 else 0]
+let state g = controller g false
+let private onMediaGt (g: Gpu) (e: Eng) = g.Desc.HasMediaGt && mediaEngine e.Def
 
 let private log (g: Gpu) (gs: GucState) (msg: string) =
     if gs.LogCount < (if gs.Trace then 100000 else 80) then
         gs.LogCount <- gs.LogCount + 1
-        g.Log("[vfio-fakegpu] i915 guc " + msg)
+        g.Log((if gs.Media then "[vfio-fakegpu] i915 media guc " else "[vfio-fakegpu] i915 guc ") + msg)
 
 let private at (g: Gpu) (gs: GucState) (delay: int64) (f: unit -> unit) = gs.Events.Add(struct (g.CurNs + delay, f))
 
 // ----------------------------------------------------------- interrupt ----
 
-let raiseGuc (g: Gpu) =
+let private raiseGuc (g: Gpu) (gs: GucState) =
+    // Common enable, per-GT mask (gen11_gt_irq_postinstall).
     let enabled = (g.U32 GUC_SG_INTR_ENABLE >>> 16) &&& 0xFFFFu
-    let masked = (g.U32 GUC_SG_INTR_MASK >>> 16) &&& 0xFFFFu
+    let masked = (g.U32 GUC_SG_INTR_MASK >>> (if gs.Media then 0 else 16)) &&& 0xFFFFu
     let b = GUC_INTR_GUC2HOST &&& enabled &&& ~~~masked
     if b <> 0u then
-        g.GtPending.[PENDING_IDX] <- g.GtPending.[PENDING_IDX] ||| b
-        g.Put(0x190018, g.U32 0x190018 ||| (1u <<< INTR_BIT))
+        g.GtPending.[gs.PendingIdx] <- g.GtPending.[gs.PendingIdx] ||| b
+        g.Put(0x190018, g.U32 0x190018 ||| (1u <<< gs.IntrBit))
         Irq.updateLine g
 
 // ------------------------------------------------------------------ CT ----
@@ -179,7 +202,7 @@ let private flushOutbox (g: Gpu) (gs: GucState) =
             mem.Write32(Ggtt, desc + 4UL, uint32 t)
             gs.G2h <- gs.G2h + 1L
             wrote <- true
-    if wrote then raiseGuc g
+    if wrote then raiseGuc g gs
 
 let private g2h (g: Gpu) (gs: GucState) (fence: uint32) (hxg: uint32[]) =
     let hdr = (fence <<< 16) ||| uint32 hxg.Length
@@ -192,22 +215,30 @@ let private event (g: Gpu) (gs: GucState) (action: uint32) (payload: uint32[]) =
 // ----------------------------------------------------------- scheduling ----
 
 /// Engines a context may run on: its class, logical instances in Mask.
+/// Engine exists after fusing.  DG2: CCS n exists iff a DSS of compute
+/// slice n (8 DSS each) is enabled (intel_slicemask_from_xehp_dssmask).
+/// (GEN12_GT_COMPUTE_DSS_ENABLE 0x9144, the fuse register Dg2.fs fills.)
+let private enginePresent (g: Gpu) (d: EngineDef) =
+    not (g.Desc.IsDgfx && d.Class = 5) || (g.U32 0x9144 >>> (8 * d.Inst)) &&& 0xFFu <> 0u
+
 let private runsOn (g: Gpu) (c: Ctx) (e: Eng) =
-    if e.Def.Class <> c.Class then false
+    if e.Def.Class <> c.Class || not (enginePresent g e.Def) then false
     else
-        let logical = enginesOf g |> Array.take e.Idx |> Array.filter (fun d -> d.Class = c.Class) |> Array.length
+        // Logical instance = index among the class's *present* engines
+        // (GuC numbers engines after fusing; DG2 fuses whole CCS cslices).
+        let logical = enginesOf g |> Array.take e.Idx |> Array.filter (fun d -> d.Class = c.Class && enginePresent g d) |> Array.length
         c.Mask &&& (1u <<< logical) <> 0u
 
-let private kickAll (g: Gpu) =
+let private kickAll (g: Gpu) (gs: GucState) =
     let st = Execlists.state g
     for e in st.Engs do
-        if e.GucOwned then e.NextDue <- min e.NextDue g.CurNs
+        if e.GucOwned && onMediaGt g e = gs.Media then e.NextDue <- min e.NextDue g.CurNs
 
 let private enqueue (g: Gpu) (gs: GucState) (c: Ctx) =
     if not c.Queued && gs.Cur |> Array.forall (fun x -> not (obj.ReferenceEquals(x, c))) then
         c.Queued <- true
         gs.RunQ.Add c
-    kickAll g
+    kickAll g gs
 
 let private descOf (c: Ctx) = c.Lrca ||| 1UL ||| (3UL <<< 3) ||| 4UL ||| (uint64 (c.Id &&& 0x7FFu) <<< 37)
 
@@ -246,7 +277,7 @@ let private engineReset (g: Gpu) (gs: GucState) (st: GtState) (e: Eng) (why: str
         switchedOut g gs c
 
 let private service (g: Gpu) (st: GtState) (e: Eng) (now: int64) =
-    let gs = state g
+    let gs = controller g (onMediaGt g e)
     e.NextDue <- Int64.MaxValue
     let mutable go = gs.Running
     let mutable guard = 0
@@ -308,9 +339,22 @@ let private handle (g: Gpu) (gs: GucState) (action: uint32) (d: uint32[]) : Resu
     let ctx id = match gs.Ctxs.TryGetValue id with | true, c -> Some c | _ -> None
     if gs.Trace then log g gs ($"H2G 0x{action:x4} {arg 0} {arg 1}")
     match action with
+    | a when a = A_TLB_INVALIDATION ->
+        // guc_send_invalidate_tlb sends a fast request. Completion is an
+        // async G2H event carrying the caller's seqno, not the CT fence.
+        // Engine and GuC translations share GtMem in this model.
+        let target = arg 1 &&& 0xFFu
+        let mode = (arg 1 >>> 8) &&& 0xFu
+        if d.Length <> 2 || (target <> 0u && target <> 3u) || mode > 1u then Error 0x30u
+        else
+            mem.InvalidateTlb()
+            event g gs A_TLB_INVALIDATION_DONE [| arg 0 |]
+            Ok 0u
     | a when a = A_REGISTER ->
         let lrca = (uint64 (arg 10) <<< 32) ||| uint64 (arg 9)
-        let c = Ctx(arg 1, lrca &&& ~~~0xFFFUL, (match int (arg 2) with 4 -> 5 | k -> k), arg 3)   // GUC_COMPUTE_CLASS 4 = i915 COMPUTE_CLASS 5
+        // GuC numbers COMPUTE and GSC_OTHER in the reverse of i915.
+        let cls = match int (arg 2) with 4 -> 5 | 5 -> 4 | k -> k
+        let c = Ctx(arg 1, lrca &&& ~~~0xFFFUL, cls, arg 3)
         if gs.Ctxs.ContainsKey c.Id then log g gs ($"REGISTER_CONTEXT {c.Id}: already registered")
         gs.Ctxs.[c.Id] <- c
         Ok 0u
@@ -320,7 +364,7 @@ let private handle (g: Gpu) (gs: GucState) (action: uint32) (d: uint32[]) : Resu
             c.Enabled <- false
             gs.RunQ.Remove c |> ignore
             c.Queued <- false
-            if gs.Cur |> Array.exists (fun x -> obj.ReferenceEquals(x, c)) then c.DeregReq <- true; kickAll g
+            if gs.Cur |> Array.exists (fun x -> obj.ReferenceEquals(x, c)) then c.DeregReq <- true; kickAll g gs
             else
                 gs.Ctxs.Remove c.Id |> ignore
                 event g gs A_DEREGISTER_DONE [| c.Id |]
@@ -338,7 +382,7 @@ let private handle (g: Gpu) (gs: GucState) (action: uint32) (d: uint32[]) : Resu
             c.Enabled <- false
             gs.RunQ.Remove c |> ignore
             c.Queued <- false
-            if gs.Cur |> Array.exists (fun x -> obj.ReferenceEquals(x, c)) then c.DisableReq <- true; kickAll g
+            if gs.Cur |> Array.exists (fun x -> obj.ReferenceEquals(x, c)) then c.DisableReq <- true; kickAll g gs
             else event g gs A_MODE_DONE [| c.Id; 0u |]
             Ok 0u
         | None -> Error 0x30u
@@ -401,7 +445,8 @@ let private handle (g: Gpu) (gs: GucState) (action: uint32) (d: uint32[]) : Resu
         Ok 0u
     | a when a = A_AUTH_HUC ->
         if gs.HucLoaded then
-            g.Put(HUC_KERNEL_LOAD_INFO, g.U32 HUC_KERNEL_LOAD_INFO ||| 1u)
+            let reg = gs.Gsi + HUC_KERNEL_LOAD_INFO
+            g.Put(reg, g.U32 reg ||| 1u)
             Ok 0u
         else Error 0x40u
     | _ ->
@@ -454,7 +499,7 @@ let private hwconfig =
 
 /// MMIO H2G request in GEN11_SOFT_SCRATCH(0..3).
 let private processMmio (g: Gpu) (gs: GucState) =
-    let r i = g.U32(GEN11_SOFT_SCRATCH0 + 4 * i)
+    let r i = g.U32(gs.Scratch + 4 * i)
     let dw0 = r 0
     // dw0 = 0: nothing was written to SOFT_SCRATCH0 (the doorbell is for the CT).
     if gs.Running && dw0 <> 0u && dw0 >>> 31 = 0u && (dw0 >>> 28) &&& 7u = TYPE_REQUEST then
@@ -489,12 +534,11 @@ let private processMmio (g: Gpu) (gs: GucState) =
                 match handle g gs action [| r 1; r 2; r 3 |] with
                 | Ok data0 -> success data0
                 | Error e -> failure 0u e
-        g.Put(GEN11_SOFT_SCRATCH0, resp)
+        g.Put(gs.Scratch, resp)
 
 // ------------------------------------------------------- reset / boot ----
 
-let reset (g: Gpu) =
-    let gs = state g
+let private resetGt (g: Gpu) (gs: GucState) =
     gs.Status <- GS_MIA_IN_RESET
     gs.Running <- false
     gs.Submission <- false
@@ -509,11 +553,19 @@ let reset (g: Gpu) =
     for i in 0 .. gs.Cur.Length - 1 do
         gs.Cur.[i] <- null
         gs.PreemptAt.[i] <- Int64.MaxValue
-    g.GtPending.[PENDING_IDX] <- 0u
-    for e in (Execlists.state g).Engs do e.GucOwned <- false
+    g.Put(gs.Gsi + DMA_CTRL, 0u)
+    g.GtPending.[gs.PendingIdx] <- 0u
+    g.Put(0x190018, g.U32 0x190018 &&& ~~~(1u <<< gs.IntrBit))
+    for e in (Execlists.state g).Engs do
+        if onMediaGt g e = gs.Media then e.GucOwned <- false
+
+let reset (g: Gpu) =
+    for gs in controllers g do
+        gs.HucLoaded <- false
+        resetGt g gs
 
 let private boot (g: Gpu) (gs: GucState) =
-    for i in 0 .. 13 do gs.Params.[i] <- g.U32(SOFT_SCRATCH0 + 4 * (i + 1))
+    for i in 0 .. 13 do gs.Params.[i] <- g.U32(gs.Gsi + SOFT_SCRATCH0 + 4 * (i + 1))
     gs.Submission <- gs.Params.[2] &&& (1u <<< 14) = 0u
     gs.Slpc <- gs.Params.[2] &&& (1u <<< 2) <> 0u
     gs.Running <- true
@@ -522,20 +574,27 @@ let private boot (g: Gpu) (gs: GucState) =
     if gs.Submission then
         let st = Execlists.state g
         for e in st.Engs do
-            if e.Active then Execlists.save g st e
-            e.GucOwned <- true
+            if onMediaGt g e = gs.Media then
+                if e.Active then Execlists.save g st e
+                e.GucOwned <- true
 
 /// uC DMA: copy a CSS-headed image (HuC: HUC_UKERNEL, GuC: UOS_MOVE).
 let private dma (g: Gpu) (gs: GucState) (flags: uint32) =
     let mem = (Execlists.state g).Mem
-    let src = (uint64 (g.U32 DMA_ADDR_0_HIGH &&& 0xFFFFu) <<< 32) ||| uint64 (g.U32 DMA_ADDR_0_LOW)
-    let size = int (g.U32 DMA_COPY_SIZE)
-    let hdr = Array.init 8 (fun i -> mem.Read32(Ggtt, src + uint64 (4 * i)))
-    // uc_css_header: header_size_dw 0xA1, header_version, module_id, module_vendor 0x8086, date, size_dw
-    let valid = hdr.[1] = 0xA1u && hdr.[4] = 0x8086u && size > 4 * 0xA1 && int64 hdr.[6] * 4L >= int64 size - 4096L
+    let src = (uint64 (g.U32(gs.Gsi + DMA_ADDR_0_HIGH) &&& 0xFFFFu) <<< 32) ||| uint64 (g.U32(gs.Gsi + DMA_ADDR_0_LOW))
+    let size = int (g.U32(gs.Gsi + DMA_COPY_SIZE))
+    let hdr = Array.init 10 (fun i -> mem.Read32(Ggtt, src + uint64 (4 * i)))
+    // uc_css_header: module_type, header_size_dw, header_version, module_id,
+    // module_vendor 0x8086, date, size_dw, key_size_dw, modulus_size_dw,
+    // exponent_size_dw.  header_size_dw = 32 (the 128-byte header proper) +
+    // key + modulus + exponent: 0xA1 with 2048-bit RSA (ADL), 0xE1 with
+    // 3072-bit RSA (DG2, whose RSA the boot ROM reads from memory).
+    let hsz = hdr.[1]
+    let valid = hdr.[4] = 0x8086u && hsz >= 0xA1u && hsz - hdr.[7] - hdr.[8] - hdr.[9] = 32u
+                && size > 4 * int hsz && int64 hdr.[6] * 4L >= int64 size - 4096L
     let what = if flags &&& HUC_UKERNEL <> 0u then "HuC" elif flags &&& UOS_MOVE <> 0u then "GuC" else "?"
     let verdict = if valid then "ok" else "INVALID"
-    log g gs ($"DMA {what} image 0x{src:x} -> WOPCM+0x{g.U32 DMA_ADDR_1_LOW:x}, {size} bytes, css header {verdict}")
+    log g gs ($"DMA {what} image 0x{src:x} -> WOPCM+0x{g.U32(gs.Gsi + DMA_ADDR_1_LOW):x}, {size} bytes, css header {verdict}")
     if flags &&& HUC_UKERNEL <> 0u then gs.HucLoaded <- valid
     if flags &&& UOS_MOVE <> 0u then
         gs.GucImage <- valid
@@ -545,14 +604,19 @@ let private dma (g: Gpu) (gs: GucState) (flags: uint32) =
 // ----------------------------------------------------------- MMIO glue ----
 
 let write (g: Gpu) (reg: int) (v: uint32) : bool =
-    let gs = state g
-    if reg = GUC_WOPCM_SIZE then
-        if g.U32 reg &&& 1u = 0u then g.Put(reg, (v &&& 0xFFFFF000u) ||| 1u)       // write-once, locks
+    let media = g.Desc.HasMediaGt && reg >= MTL_MEDIA_GSI
+    let local = if media then reg - MTL_MEDIA_GSI else reg
+    if local = GUC_WOPCM_SIZE || local = DMA_GUC_WOPCM_OFFSET then
+        let gs = controller g media
+        // Write-once: the first write latches and sets bit 0 (SIZE: locked,
+        // OFFSET: valid); later writes are ignored until a full reset.
+        let old = g.U32 reg
+        let keep = if local = GUC_WOPCM_SIZE then 0xFFFFF000u else 0xFFFFC002u
+        if old &&& 1u = 0u then g.Put(reg, (v &&& keep) ||| 1u)
+        log g gs ($"WOPCM 0x{reg:x} write 0x{v:x}: 0x{old:x} -> 0x{g.U32 reg:x}")
         true
-    elif reg = DMA_GUC_WOPCM_OFFSET then
-        if g.U32 reg &&& 1u = 0u then g.Put(reg, (v &&& 0xFFFFC002u) ||| 1u)       // write-once, valid
-        true
-    elif reg = DMA_CTRL then
+    elif local = DMA_CTRL then
+        let gs = controller g media
         let mask = v >>> 16
         let nv = ((g.U32 reg &&& ~~~mask) ||| (v &&& mask)) &&& 0xFFFFu
         g.Put(reg, nv)
@@ -561,36 +625,49 @@ let write (g: Gpu) (reg: int) (v: uint32) : bool =
                 dma g gs (g.U32 reg)
                 g.Put(reg, g.U32 reg &&& ~~~START_DMA))
         true
-    elif reg = GEN11_GUC_HOST_INTERRUPT then
+    elif reg = GEN11_GUC_HOST_INTERRUPT || (g.Desc.HasMediaGt && reg = MEDIA_GUC_HOST_INTERRUPT) then
         if v &&& 1u <> 0u then
+            let gs = controller g (reg = MEDIA_GUC_HOST_INTERRUPT)
             at g gs MMIO_NS (fun () -> processMmio g gs)
             at g gs CT_NS (fun () -> processCt g gs)
         true
-    elif reg = GUC_STATUS then true
+    elif local = GUC_STATUS then true
     else false
 
 let read (g: Gpu) (reg: int) : uint32 option =
-    if reg = GUC_STATUS then Some (state g).Status else None
+    if reg = GUC_STATUS then Some (state g).Status
+    elif g.Desc.HasMediaGt && reg = MTL_MEDIA_GSI + GUC_STATUS then Some (controller g true).Status
+    else None
 
 /// GDRST: the GuC domain (or a full GT reset) resets the microcontroller.
-let onGdrst (g: Gpu) (mask: uint32) = if mask &&& (GRDOM_GUC ||| 1u) <> 0u then reset g
+let onGdrst (g: Gpu) (media: bool) (mask: uint32) =
+    if mask &&& (GRDOM_GUC ||| 1u) <> 0u then
+        let gs = controller g media
+        if mask &&& 1u <> 0u then
+            gs.HucLoaded <- false
+            g.Put(gs.Gsi + HUC_KERNEL_LOAD_INFO, 0u)
+        resetGt g gs
+        Irq.updateLine g
 
 let nextDue (g: Gpu) =
     match states.TryGetValue g with
-    | true, gs ->
+    | true, units ->
         let mutable m = Int64.MaxValue
-        for struct (t, _) in gs.Events do m <- min m t
-        if gs.Outbox.Count > 0 then m <- min m (g.CurNs + 50_000L)
+        for gs in units do
+            for struct (t, _) in gs.Events do m <- min m t
+            if gs.Outbox.Count > 0 then m <- min m (g.CurNs + 50_000L)
         m
     | _ -> Int64.MaxValue
 
 let poll (g: Gpu) =
     match states.TryGetValue g with
-    | true, gs ->
-        let due = gs.Events |> Seq.filter (fun (struct (t, _)) -> t <= g.CurNs) |> Seq.toArray
-        gs.Events.RemoveAll(fun (struct (t, _)) -> t <= g.CurNs) |> ignore
-        for struct (_, f) in due |> Array.sortBy (fun (struct (t, _)) -> t) do f ()
-        if gs.Outbox.Count > 0 then flushOutbox g gs
+    | true, units ->
+        for gs in units do
+            if gs.Events.Count > 0 then
+                let due = gs.Events |> Seq.filter (fun (struct (t, _)) -> t <= g.CurNs) |> Seq.toArray
+                gs.Events.RemoveAll(fun (struct (t, _)) -> t <= g.CurNs) |> ignore
+                for struct (_, f) in due |> Array.sortBy (fun (struct (t, _)) -> t) do f ()
+            if gs.Outbox.Count > 0 then flushOutbox g gs
     | _ -> ()
 
 do Execlists.gucService <- service

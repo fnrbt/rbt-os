@@ -45,7 +45,7 @@ type ModelOptions =
       EdidMode: string option
       /// --ext-sink dp:WxH[@60]: external DP monitor on DDI TC3.
       ExtSink: string option
-      /// --ext-port ddi-b|tc1..tc4 (ADL-P): the port the external sink is on
+      /// --ext-port ddi-b|tc1..tcN (ADL-P tc1..tc4, TGL tc1..tc6): the port the external sink is on
       /// (default ddi-b; ADL-S always uses TC3, a combo PHY there).
       ExtPort: string
       /// --tc-mode dp-alt|dp-alt:2|legacy|tbt: how an external sink on an
@@ -58,8 +58,9 @@ type ModelOptions =
       PsrSink: string
       TcLanes: int
       StolenBase: uint64
-      /// --platform adl-s|adl-p|dg2: ADL-S desktop (8086:4680, default) or the
-      /// ADL-P laptop part (8086:46A6, display version 13); dg2: Arc A380
+      /// --platform adl-s|adl-p|tgl|rpl-s|rpl-p|dg2 (Platform.all): ADL-S desktop (8086:4680, default),
+      /// the ADL-P laptop part (8086:46A6, display version 13), TGL-UP3
+      /// (8086:9A49, display 12 with six Type-C ports); dg2: Arc A380
       /// (8086:56A5, discrete; descriptor + hooks only so far, Platform.fs).
       Platform: string
       /// --opregion / --no-opregion: firmware OpRegion + VBT at ASLS (default:
@@ -74,6 +75,14 @@ type ModelOptions =
       SinkKnobs: string option
       /// --edp-knobs k=v,...: the same for the eDP panel link.
       EdpKnobs: string option
+      /// --lmem-gb N (dg2): device-local memory size in GiB (default per SKU:
+      /// g10 16, g11/g12 6).  0 = SKU default.
+      LmemGb: int
+      /// --rebar on|off (dg2): advertise the Resizable BAR capability on the
+      /// LMEM BAR (on, like real cards) or not (small BAR only).
+      Rebar: bool
+      /// --dg2-sku g10|g11|g12 (dg2): which die (default g11, Arc A380 56A5).
+      Dg2Sku: string
       /// Not a CLI flag: use a manual clock instead of the wall clock
       /// (deterministic replay / unit tests).
       DisableTimers: bool }
@@ -95,6 +104,7 @@ module ModelOptions =
           PsrSink = "psr2"
           EdidMode = None; ExtSink = None; ExtPort = "ddi-b"; TcMode = "dp-alt"; TcLanes = 4; Platform = "adl-s"; OpRegion = None
           CtlFile = None; ExtUnplugged = false; SinkKnobs = None; EdpKnobs = None
+          LmemGb = 0; Rebar = true; Dg2Sku = "g11"
           DisableTimers = false }
 
     /// Python `int(text, 0)`: accepts 0x/0o/0b prefixes, underscores, sign.
@@ -115,7 +125,7 @@ module ModelOptions =
     let private valueFlags =
         set [ "--width"; "--height"; "--size"; "--bar1-size"; "--bar2-size"; "--bar3-size"; "--psr-sink"
               "--bar4-size"; "--bar5-size"; "--vendor"; "--device"; "--proof"; "--ppm"
-              "--trace-limit"; "--dump-state"; "--seed-state"; "--frame-dump-dir"; "--frame-dump-max"; "--stolen-mb"; "--stolen-base"; "--edid-mode"; "--ext-sink"; "--platform"; "--ext-port"; "--tc-mode"; "--ctl-file"; "--sink-knobs"; "--edp-knobs" ]
+              "--trace-limit"; "--dump-state"; "--seed-state"; "--frame-dump-dir"; "--frame-dump-max"; "--stolen-mb"; "--stolen-base"; "--edid-mode"; "--ext-sink"; "--platform"; "--ext-port"; "--tc-mode"; "--ctl-file"; "--sink-knobs"; "--edp-knobs"; "--lmem-gb"; "--rebar"; "--dg2-sku" ]
 
     /// Parse the model flags out of the full backend argv; unknown flags (and
     /// their values) are ignored so the frontend can share the same argv.
@@ -208,8 +218,8 @@ module ModelOptions =
                 | "--edp-knobs" -> o <- { o with EdpKnobs = Some v }
                 | "--ext-port" ->
                     match v.ToLowerInvariant() with
-                    | "ddi-b" | "b" | "tc1" | "tc2" | "tc3" | "tc4" as p -> o <- { o with ExtPort = (if p = "b" then "ddi-b" else p) }
-                    | _ -> failwith ("--ext-port " + v + ": expected ddi-b or tc1..tc4")
+                    | "ddi-b" | "b" | "tc1" | "tc2" | "tc3" | "tc4" | "tc5" | "tc6" as p -> o <- { o with ExtPort = (if p = "b" then "ddi-b" else p) }
+                    | _ -> failwith ("--ext-port " + v + ": expected ddi-b or tc1..tc6")
                 | "--tc-mode" ->
                     match v.ToLowerInvariant() with
                     | "dp-alt" | "dp-alt:4" -> o <- { o with TcMode = "dp-alt"; TcLanes = 4 }
@@ -218,11 +228,23 @@ module ModelOptions =
                     | "tbt" -> o <- { o with TcMode = "tbt"; TcLanes = 4 }
                     | _ -> failwith ("--tc-mode " + v + ": expected dp-alt, dp-alt:2, legacy or tbt")
                 | "--platform" ->
+                    // Any descriptor name (Platform.all); "adls"/"rpls"-style
+                    // spellings without the dash are accepted too.
+                    let w = v.ToLowerInvariant()
+                    let names = Platform.all |> List.map (fun d -> d.Name)
+                    match names |> List.tryFind (fun n -> n = w || n.Replace("-", "") = w) with
+                    | Some n -> o <- { o with Platform = n }
+                    | None -> failwith ("--platform " + v + ": expected " + String.concat ", " names)
+                | "--lmem-gb" -> o <- { o with LmemGb = int (parseInt v) }
+                | "--rebar" ->
                     match v.ToLowerInvariant() with
-                    | "adl-s" | "adls" -> o <- { o with Platform = "adl-s" }
-                    | "adl-p" | "adlp" -> o <- { o with Platform = "adl-p" }
-                    | "dg2" -> o <- { o with Platform = "dg2" }
-                    | _ -> failwith ("--platform " + v + ": expected adl-s, adl-p or dg2")
+                    | "on" -> o <- { o with Rebar = true }
+                    | "off" -> o <- { o with Rebar = false }
+                    | _ -> failwith ("--rebar " + v + ": expected on or off")
+                | "--dg2-sku" ->
+                    match v.ToLowerInvariant() with
+                    | "g10" | "g11" | "g12" as k -> o <- { o with Dg2Sku = k }
+                    | _ -> failwith ("--dg2-sku " + v + ": expected g10, g11 or g12")
                 | _ -> ()
             else
                 match name with
@@ -242,6 +264,11 @@ module ModelOptions =
                 | "--ext-unplugged" -> o <- { o with ExtUnplugged = true }
                 | _ -> ()
             i <- i + 1
+        // A seed that is not there is an error, not a cold boot: the seed
+        // helpers below would otherwise quietly fall back to defaults.
+        match o.SeedState with
+        | Some path when not (IO.File.Exists path) -> failwith ("--seed-state " + path + ": file not found")
+        | _ -> ()
         // A seed carries the firmware's stolen-memory config (its framebuffer
         // lives there): adopt it unless --stolen-mb was given explicitly.
         let explicitStolen = argv |> Array.exists (fun a -> a = "--stolen-mb" || a.StartsWith "--stolen-mb=")
@@ -274,11 +301,19 @@ module ModelOptions =
         // HDMI on a Type-C port can only be a native (legacy) connector.
         if o.ExtPort.StartsWith "tc" && (defaultArg o.ExtSink "").StartsWith "hdmi" then
             o <- { o with TcMode = "legacy"; TcLanes = 4 }
+        // DG2: a discrete card has no system-memory stolen range and no
+        // OpRegion; its device ID comes from the SKU (Dg2.fs).
+        if o.Platform = "dg2" then
+            let dev = match o.Dg2Sku with "g10" -> 0x56A0us | "g12" -> 0x56A3us | _ -> 0x56A5us
+            if o.Device = 0x4680us then o <- { o with Device = dev }
+            o <- { o with StolenMb = 0; OpRegion = Some false; Bar0Size = 16UL * 1024UL * 1024UL; Bar2Size = 256UL * 1024UL * 1024UL }
         // The platform's device ID unless another non-ADL-S ID was asked
         // for; laptop firmware always reserves stolen memory (and the OpRegion).
         let d = Platform.ofName o.Platform
         if o.Device = 0x4680us then o <- { o with Device = d.DeviceId }
         if d.Laptop && o.StolenMb = 0 then o <- { o with StolenMb = 128 }
+        if d.HasTypeC && o.ExtPort.StartsWith "tc" && int o.ExtPort.[2] - int '0' > Platform.tcCount d then
+            failwith ("--ext-port " + o.ExtPort + ": " + d.Name + " has " + string (Platform.tcCount d) + " Type-C ports")
         o
 
     let barSize (o: ModelOptions) (index: int) =

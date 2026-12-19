@@ -1,29 +1,43 @@
 #!/bin/sh
 # audio guest check (busybox sh).  Result lines: MULTI-AUDIO OK|FAIL|INFO ...
+failed=0
 ok()   { echo "MULTI-AUDIO OK $*"; }
-fail() { echo "MULTI-AUDIO FAIL $*"; }
+fail() { echo "MULTI-AUDIO FAIL $*"; failed=1; }
 info() { echo "MULTI-AUDIO INFO $*"; }
-PLAY=1; HOTPLUG=0; LIGHT=0; LINK=0
+PLAY=1; HOTPLUG=0; LIGHT=0; LINK=0; ANALOG=
 [ -r /etc/audio_opts ] && eval "$(cat /etc/audio_opts)"
 P=/sys/bus/pci/devices/$DEV_PCI
-C=/proc/asound/card0
 
 # PCI identity and driver
 info "pci $(cat $P/vendor):$(cat $P/device) rev $(cat $P/revision) class $(cat $P/class) subsys $(cat $P/subsystem_vendor):$(cat $P/subsystem_device)"
 # i915 must be bound first; the controller probe completes after it
-i=0; while [ $i -lt 120 ] && [ ! -e $C/codec#2 ]; do sleep 1; i=$((i+1)); done
+i=0
+C=
+while [ $i -lt 120 ] && [ -z "$C" ]; do
+    for sc in "$P"/sound/card[0-9]*; do
+        card=${sc##*/}
+        if [ -e "/proc/asound/$card/codec#2" ]; then
+            CARD=${card#card}
+            C=/proc/asound/$card
+            break
+        fi
+    done
+    [ -n "$C" ] || { sleep 1; i=$((i+1)); }
+done
 drv=$(basename "$(readlink $P/driver 2>/dev/null)")
 [ "$drv" = snd_hda_intel ] && ok "driver snd_hda_intel" || fail "driver '$drv'"
-[ -e $C/codec#2 ] && ok "codec#2 after ${i}s" || { fail "no $C/codec#2 after ${i}s"; cat /proc/asound/cards; echo "MULTI-AUDIO OK done"; exit 0; }
+[ -n "$C" ] && ok "codec#2 after ${i}s" || { fail "no codec#2 on $DEV_PCI after ${i}s"; cat /proc/asound/cards; exit 1; }
 cat /proc/asound/cards | sed 's/^/MULTI-AUDIO INFO cards: /'
-ls $C | tr '\n' ' ' | sed 's/^/MULTI-AUDIO INFO card0: /'; echo
+ls "$C" | tr '\n' ' ' | sed "s/^/MULTI-AUDIO INFO card$CARD: /"; echo
 vid=$(sed -n 's/^Vendor Id: //p' $C/codec#2)
 name=$(sed -n 's/^Codec: //p' $C/codec#2)
 info "codec#2 '$name' $vid"
 case "$name" in *HDMI*) ok "codec name $name";; *) fail "codec name '$name' (generic fallback?)";; esac
 # the HDMI driver binding (snd_hda_codec_intelhdmi), not generic
-cdrv=$(basename "$(readlink /sys/bus/hdaudio/devices/hdaudioC0D2/driver 2>/dev/null)")
-info "hdaudioC0D2 driver '$cdrv'"
+codec_id="C${CARD}D2"
+HW2="/dev/snd/hw$codec_id"
+cdrv=$(basename "$(readlink "/sys/bus/hdaudio/devices/hdaudio$codec_id/driver" 2>/dev/null)")
+info "hdaudio$codec_id driver '$cdrv'"
 echo "@@codec-begin"; cat $C/codec#2; echo "@@codec-end"
 
 info "opts play=$PLAY hotplug=$HOTPLUG light=$LIGHT model-link=$LINK"
@@ -57,8 +71,8 @@ done
 # invalidates ELD_VALID (the ELD goes over the component, not the hardware ELD
 # buffer), so: PD == monitor_present; if the codec does report ELDV its ELD
 # monitor name must match.
-if [ -x /bin/hda_pins ] && [ -e /dev/snd/hwC0D2 ]; then
-    hda_pins >/tmp/pins 2>&1
+if [ -x /bin/hda_pins ] && [ -e "$HW2" ]; then
+    hda_pins "$HW2" >/tmp/pins 2>&1
     sed 's/^/MULTI-AUDIO INFO codec /' /tmp/pins
     mism=0; i=0
     while read -r w1 nid pd eldv name rest; do
@@ -78,42 +92,55 @@ if [ -x /bin/hda_pins ] && [ -e /dev/snd/hwC0D2 ]; then
     done </tmp/pins
     [ $mism = 0 ] && [ "$LINK" = 1 ] && ok "codec pin sense agrees with i915 ($(grep -c 'pd=1' /tmp/pins) present, $(grep -c 'eldv=1' /tmp/pins) with hw ELD)"
 else
-    fail "no hda_pins or /dev/snd/hwC0D2"
+    fail "no hda_pins or $HW2"
 fi
 
 # HDMI PCM devices: 9 pins x 4 devices -> dynamic PCMs, first is device 3
-pcms=$(grep -c 'HDMI' /proc/asound/pcm)
+pcms=$(grep -c "^0*$CARD-[0-9]*: HDMI" /proc/asound/pcm)
 info "hdmi pcms $pcms"
 [ "$pcms" -ge 4 ] && ok "hdmi pcms $pcms" || fail "hdmi pcms $pcms"
 
 play_check() {   # $1 = pcm device number
     d=$1; st=$C/pcm${d}p/sub0/status
-    ( aplay -D hw:0,$d -f S16_LE -r 48000 -c 2 -d 3 -t raw /dev/zero >/tmp/aplay.$d 2>&1; echo "rc=$?" >>/tmp/aplay.$d ) &
+    # With a monitor the codec checks every frame of the pattern.
+    if grep -qs 'monitor_present[[:space:]]*1' "$C"/eld#2.*; then
+        info "hdmi-pattern dev $d frames 144000"
+        pcmpat gen 144000 | /usr/bin/aplay -D "hw:$CARD,$d" -f S16_LE -r 48000 -c 2 -t raw >"/tmp/aplay.$d" 2>&1 &
+    else
+        /usr/bin/aplay -D "hw:$CARD,$d" -f S16_LE -r 48000 -c 2 -d 3 -t raw /dev/zero >"/tmp/aplay.$d" 2>&1 &
+    fi
     apid=$!
-    sleep 1; h1=$(sed -n 's/^hw_ptr[[:space:]]*:[[:space:]]*//p' $st); s1=$(sed -n 's/^state:[[:space:]]*//p' $st)
-    sleep 1; h2=$(sed -n 's/^hw_ptr[[:space:]]*:[[:space:]]*//p' $st)
-    wait $apid
-    out=$(cat /tmp/aplay.$d | tr '\n' ' ')
-    info "aplay hw:0,$d state=$s1 hw_ptr $h1 -> $h2; $out"
-    if [ "$s1" = RUNNING ] && [ -n "$h1" ] && [ -n "$h2" ] && [ "$h2" -gt "$h1" ] && \
-       ! echo "$out" | grep -qi 'underrun\|xrun\|error' && echo "$out" | grep -q 'rc=0'; then
+    sleep 1; h1=$(sed -n 's/^hw_ptr[[:space:]]*:[[:space:]]*//p' "$st"); s1=$(sed -n 's/^state:[[:space:]]*//p' "$st")
+    sleep 1; h2=$(sed -n 's/^hw_ptr[[:space:]]*:[[:space:]]*//p' "$st")
+    rc=0; wait "$apid" || rc=$?
+    out=$(tr '\n' ' ' <"/tmp/aplay.$d")
+    info "aplay hw:$CARD,$d rc=$rc state=$s1 hw_ptr $h1 -> $h2; $out"
+    if [ "$rc" = 0 ] && [ "$s1" = RUNNING ] && [ -n "$h1" ] && [ -n "$h2" ] && [ "$h2" -gt "$h1" ] && \
+       ! printf '%s\n' "$out" | grep -qi 'underrun\|xrun\|error'; then
         # 1 s of 48 kHz: the position should move by ~48000 frames
         dl=$((h2 - h1))
-        if [ $dl -gt 40000 ] && [ $dl -lt 56000 ]; then ok "playback hw:0,$d hw_ptr +$dl/1s"
-        else fail "playback hw:0,$d hw_ptr +$dl in 1s (want ~48000)"; fi
+        if [ $dl -gt 40000 ] && [ $dl -lt 56000 ]; then ok "playback hw:$CARD,$d hw_ptr +$dl/1s"
+        else fail "playback hw:$CARD,$d hw_ptr +$dl in 1s (want ~48000)"; fi
     else
-        fail "playback hw:0,$d state=$s1 hw_ptr $h1 -> $h2; $out"
+        fail "playback hw:$CARD,$d rc=$rc state=$s1 hw_ptr $h1 -> $h2; $out"
     fi
 }
 
-if [ "$PLAY" = 1 ] && [ -x /usr/bin/aplay ]; then
-    # a PCM bound to a connected monitor if there is one, else the first HDMI PCM
-    dev=$(sed -n 's/^.*-\([0-9][0-9]*\): HDMI.*/\1/p' /proc/asound/pcm | head -1)
-    [ -n "$dev" ] && play_check $(expr "$dev" + 0) || fail "no HDMI pcm to play"
+if [ "$PLAY" = 1 ]; then
+    if [ ! -x /usr/bin/aplay ]; then
+        fail "playback requested but /usr/bin/aplay is missing or not executable"
+    else
+        dev=$(sed -n "s/^0*$CARD-\([0-9][0-9]*\): HDMI.*/\1/p" /proc/asound/pcm | head -1)
+        if [ -n "$dev" ]; then
+            play_check "$(expr "$dev" + 0)"
+        else
+            fail "no HDMI pcm to play"
+        fi
+    fi
 fi
 
 if [ "$HOTPLUG" = 1 ]; then
-    pdsnap() { hda_pins 2>/dev/null | grep -c 'pd=1'; }
+    pdsnap() { hda_pins "$HW2" 2>/dev/null | grep -c 'pd=1'; }
     snap() { for e in $C/eld#2.*; do printf '%s ' "$(sed -n 's/^monitor_present[[:space:]]*//p' $e)"; done; }
     s0=$(snap)
     p0=$(pdsnap)
@@ -133,6 +160,10 @@ if [ "$HOTPLUG" = 1 ]; then
     *) fail "hotplug: no monitor before unplug (sink EDID without audio?)" ;;
     esac
 fi
+if [ -n "$ANALOG" ] && [ -r /lib/audio_analog.sh ]; then
+    . /lib/audio_analog.sh
+fi
 [ -n "${LIGHT_PID:-}" ] && { kill $LIGHT_PID 2>/dev/null; wait $LIGHT_PID 2>/dev/null; }
 info "runtime pm: controller $(cat $P/power/runtime_status) codec $(cat /sys/bus/hdaudio/devices/hdaudioC0D2/power/runtime_status 2>/dev/null)"
-ok done
+[ "$failed" = 0 ] && ok done
+exit "$failed"

@@ -18,6 +18,12 @@
  * fakegpu_aperture_watch export (fakegpu_model.h: fence registers whose
  * writes invalidate the aperture fast path, track G3).  USB device models
  * have their own sibling header, fsc_usb_model.h (fsc-usb-model, track W).
+ * Draft 9 adds local memory (fakegpu_lmem_*, LMEM BAR, Resizable BAR;
+ * track G6) and fsc_host_ext v9 = 80 bytes (lmem_discard).
+ * Draft 10 adds aux-gsi1..aux-gsi3 (aux lines 1-3), the alternate host
+ * bridge identity (fsc_host_ext v10 = 88 bytes: host_bridge_switch, and
+ * fakegpu_hostcfg_read/_write; track AP), guest-RAM BAR aliases
+ * (fakegpu_bar_ram_alias) and fakegpu_stolen_attach (track AV).
  * Record/replay (rules below) adds no ABI.  This is a strict superset of
  * fakegpu_model.h: a model .so exports the base fakegpu_* entry points
  * from that header (create/destroy/ids/BARs/config/BAR access/reset/start/
@@ -50,7 +56,7 @@
 #include <stdint.h>
 #include "fakegpu_model.h"
 
-#define FSC_PCI_MODEL_ABI_DRAFT 8
+#define FSC_PCI_MODEL_ABI_DRAFT 9
 
 /* ======================================================= identity (opt.) */
 
@@ -159,7 +165,8 @@ typedef struct fsc_host_ext {
     /* Auxiliary interrupt lines wired straight to the IOAPIC, independent
      * of the function's MSI/MSI-X/INTx state (e.g. an I2C-HID child whose
      * ACPI _CRS has Interrupt(){GSI}, as ADL GPIO pads routed to the
-     * IOxAPIC).  Line 0 = QEMU property aux-gsi.  Level semantics, 1 =
+     * IOxAPIC).  Line 0 = QEMU property aux-gsi, lines 1-3 = aux-gsi1..
+     * aux-gsi3 (draft 10; same rules, distinct GSIs).  Level semantics, 1 =
      * asserted (like PCI INTx; QEMU's IOAPIC ignores the polarity bit, so
      * ActiveLow or ActiveHigh in _CRS both work).  No-op when the line is
      * not configured.  The host deasserts it on device reset. */
@@ -179,6 +186,25 @@ typedef struct fsc_host_ext {
      * 6 power-down), or N used by another fsc device.  No-op when the line
      * is not configured.  The host deasserts it on device reset. */
     void    (*gpe_set_level)(void *opaque, int line, int level);
+    /* v9 (80 bytes): zero LMEM [off, off+len) by dropping host pages
+     * (both 64 KiB aligned); a no-op when the model has no LMEM. */
+    void    (*lmem_discard)(void *opaque, uint64_t off, uint64_t len);
+    /* v10 (88 bytes): switch PCI 00:00.0 between the Q35 MCH identity the
+     * firmware needs and the alternate one in mch.x-alt-id (e.g. an AMD
+     * root complex 1022:1630), for the instance named by mch.x-alt-model
+     * (q35 only: -global mch.x-alt-id=VVVV:DDDD[:RR[:SSVV:SSID]] -global
+     * mch.x-alt-model=<-device id>).  While on, VID/DID/RID (and the
+     * subsystem ids if given) read as the alternate identity, and config
+     * accesses to 0x60-0x6f and 0xb8-0xbf go to fakegpu_hostcfg_read/
+     * _write (absent: read 0, writes dropped); everything else (PAM, SMRAM,
+     * TOLUD, the PCIEXBAR as programmed, MMCONFIG mapped) stays the MCH's.
+     * Switch from a model entry point before the OS enumerates PCI (e.g.
+     * an aux I/O write from \_SB._INI).  Idempotent; every system reset
+     * (S3 wakeup included) restores Q35, so S3 resume firmware sees the
+     * MCH, but its boot script then writes PCIEXBAR at 0x60 into the
+     * switched window: s2idle only in this mode.  Returns 0, or -1 if this
+     * instance is not mch.x-alt-model. */
+    int     (*host_bridge_switch)(void *opaque, int on);
 } fsc_host_ext;
 
 /* Called once, right after fakegpu_create and before any other call, when
@@ -348,6 +374,99 @@ void     fakegpu_aux_io_write(void *m, int i, uint16_t off, const void *buf, uin
  */
 int      fakegpu_audio_pin(void *m, int trans, uint32_t *flags,
                            uint8_t *eld, int eld_max);
+
+/* ======================================================= local memory (opt.)
+ *
+ * Draft 9 (track G6, DG2): device-local memory (LMEM) of a discrete GPU.
+ *
+ * The HOST owns the backing: one RAM region of lmem_size bytes, allocated
+ * RAM_NORESERVE (only touched pages cost host RAM) and migrated as RAM.
+ * fakegpu_lmem_info is called at realize (after the BAR exports); then
+ * fakegpu_lmem_attach once, before the first reset/start.  The model may
+ * read/write [ptr, ptr+lmem_size) only from inside its own entry points or
+ * timer/bh callbacks (BQL held, the same rule as DMA), which keeps it
+ * deterministic under record/replay.  The pointer stays valid until
+ * fakegpu_destroy.
+ *
+ * To zero LMEM (driver FLR, PCI FLR), call fakegpu_host_ext.lmem_discard
+ * (fsc_host_ext v9: ext->size >= 80) instead of memset: it drops the host pages, which then
+ * read 0, so a wipe does not commit the whole LMEM in host RAM.
+ *
+ * LMEM BAR: `bar` is a 64-bit prefetchable memory BAR owned by the host
+ * (fakegpu_bar_size for it is ignored; bar_read/_write are never called
+ * for it).  It maps LMEM[0, min(bar_size, lmem_size)) as plain RAM (guest
+ * CPU accesses never reach the model); any part of the BAR past LMEM reads
+ * all-ones and drops writes.  A 64-bit BAR takes two BAR register slots
+ * (bar, bar+1): no model BAR may use either, nor be a 64-bit BAR at bar-1
+ * (its upper half is slot bar); realize fails on such an overlap (as on any
+ * overlap between model BARs).  DG2 puts LMEM at BAR2 (BAR0 = MMIO).
+ *
+ * Resizable BAR (rebar_sizes != 0, needs a PCIe function, express=on/auto):
+ * the model's config image holds the REBAR extended-capability HEADER (ID
+ * 0x0015, version 1, next pointer: the model's chain) at rebar_off.  The
+ * host overlays the two registers after it: CAP (+4) = rebar_sizes bits
+ * (bit n of rebar_sizes = 2^(n+20) bytes, i.e. CAP bits 4.. ) and CTRL (+8):
+ * BAR index = bar, NBAR = 1, BAR size field (bits 13:8) = current size.
+ * Writing a supported size to CTRL resizes the BAR, as on hardware: the
+ * BAR's address is cleared to 0 and its sizing mask changes, so the guest
+ * must reassign it (Linux pci_resize_resource does, with decode off).  An
+ * unsupported size is ignored.  Afterwards fakegpu_lmem_bar_resized (if
+ * exported) is called.  rebar_sizes == 0: no capability, fixed BAR.
+ *
+ * No fakegpu_lmem_info export (or it returns 0): nothing changes.
+ */
+typedef struct fakegpu_lmem_desc {
+    uint32_t size;          /* in: sizeof(fakegpu_lmem_desc) as the host knows it */
+    uint32_t bar;           /* LMEM BAR index (DG2: 2); 64-bit prefetchable */
+    uint64_t lmem_size;     /* bytes of local memory, multiple of 64 KiB */
+    uint64_t bar_size;      /* BAR size at reset: power of two >= 1 MiB */
+    uint64_t rebar_sizes;   /* supported sizes, bit n = 2^(n+20) B; 0 = no REBAR */
+    uint16_t rebar_off;     /* REBAR ext-cap offset (>= 0x100, dword aligned) */
+    uint16_t pad[3];
+} fakegpu_lmem_desc;
+
+/* Fill *out (the host zeroes it and sets out->size); return 1 if the model
+ * has local memory. */
+int      fakegpu_lmem_info(void *m, fakegpu_lmem_desc *out);
+/* The backing; called once before the first reset/start. */
+void     fakegpu_lmem_attach(void *m, void *host_ptr, uint64_t lmem_size);
+/* Optional: the guest resized the LMEM BAR (informational). */
+void     fakegpu_lmem_bar_resized(void *m, uint32_t bar, uint64_t new_size);
+
+/* ======================================================= draft 10 (opt.)
+ *
+ * Host bridge config windows (see fsc_host_ext.host_bridge_switch): off is
+ * the absolute config offset (0x60-0x6f, 0xb8-0xbf), len 1, 2 or 4 within
+ * one window (accesses straddling a window edge come byte by byte).
+ * Called under the BQL from vCPU context, like bar_read/_write.
+ */
+uint32_t fakegpu_hostcfg_read(void *m, uint32_t off, int len);
+void     fakegpu_hostcfg_write(void *m, uint32_t off, int len, uint32_t val);
+
+/*
+ * Guest RAM behind a BAR: return 1 and fill *bar_off, *gpa, *len if BAR
+ * `bar` [bar_off, bar_off + len) is plain guest RAM at [gpa, gpa + len),
+ * e.g. an APU's VRAM carve-out (stolen memory) seen through BAR0.  Asked
+ * once per memory BAR at realize, BEFORE fakegpu_stolen_range (decide the
+ * stolen placement in fakegpu_create); static for the device's life.  The host
+ * overlays a RAM alias on the BAR, so CPU accesses there never reach
+ * fakegpu_bar_read/_write.  All 4 KiB aligned; len is clipped to the BAR;
+ * the range must lie in one guest RAM region (else realize fails).
+ */
+int      fakegpu_bar_ram_alias(void *m, int bar, uint64_t *bar_off,
+                               uint64_t *gpa, uint64_t *len);
+
+/*
+ * Direct pointer to the stolen range (fakegpu_stolen_range or the
+ * stolen-base/-size properties), called once after fakegpu_create and
+ * before the first reset/start; valid until fakegpu_destroy.  Access it
+ * only from the model's own entry points (vCPU or main-loop context, never
+ * a thread of its own), so record/replay stays deterministic.  The host
+ * does not track these writes: TCG code in that range would not be
+ * re-translated and dirty-page logging misses them (fine for VRAM, which
+ * holds no CPU code).
+ */
+void     fakegpu_stolen_attach(void *m, void *host_ptr, uint64_t size);
 
 /* ======================================================= platform device
  *

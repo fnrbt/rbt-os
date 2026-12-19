@@ -86,37 +86,46 @@ let filterNs (g: Gpu) =
     | 0x1D9u -> 500_000L
     | _ -> 250_000L
 
-let private later (g: Gpu) (dt: int64) (f: unit -> unit) = g.Deferred.Add((g.CurNs + dt, f))
-
-/// Called when a monitor is unplugged (its receiver state, e.g. HDCP, is lost).
-let mutable onUnplug : DpSink -> unit = ignore
+let private later (g: Gpu) (k: DpSink) (dt: int64) (f: unit -> unit) =
+    let epoch = k.HpdEpoch
+    g.Deferred.Add((g.CurNs + dt, fun () -> if k.HpdEpoch = epoch then f ()))
 
 /// Cable out: the line drops now; a long pulse once the filter expires.
 let unplug (g: Gpu) (k: DpSink) =
-    onUnplug k
+    k.Connected <- false
+    k.Reset()
+    g.OnSinkUnplug k
     match extPin g with
     | Some pin ->
-        k.Connected <- false
         setLive g pin false
-        later g (filterNs g) (fun () -> latch g pin true)
-    | None -> k.Connected <- false
+        later g k (filterNs g) (fun () -> latch g pin true)
+    | None -> ()
 
 /// Cable in: the line rises now; a long pulse after a 2 ms debounce.
 let plug (g: Gpu) (k: DpSink) =
+    k.HpdEpoch <- k.HpdEpoch + 1
+    k.Connected <- true
     match extPin g with
     | Some pin ->
-        k.Connected <- true
         setLive g pin true
-        later g 2_000_000L (fun () -> latch g pin true)
-    | None -> k.Connected <- true
+        later g k 2_000_000L (fun () -> latch g pin true)
+    | None -> ()
 
-/// DP IRQ_HPD: a 1 ms low pulse on a connected sink.
-let irqHpd (g: Gpu) (k: DpSink) =
+// On a real HPD wire (native DDI, legacy Type-C) live status reads low for
+// the pulse. DP-alt/TBT carries HPD_State separately from the pulse, so
+// the IOM leaves the reported live state high.
+let private pulse (g: Gpu) (k: DpSink) isLong durationNs =
     match extPin g with
     | Some pin when k.Connected ->
-        setLive g pin false
-        later g 1_000_000L (fun () ->
-            if k.Connected then
-                setLive g pin true
-                latch g pin false)
+        let viaIom = g.ExtTc > 0 && g.Opts.TcMode <> "legacy"
+        if not viaIom then setLive g pin false
+        later g k durationNs (fun () ->
+            setLive g pin true
+            latch g pin isLong)
     | _ -> ()
+
+/// DP IRQ_HPD: 0.5–1 ms low.
+let irqHpd (g: Gpu) (k: DpSink) = pulse g k false 1_000_000L
+
+/// A sink can request re-detection without an intervening cable removal.
+let longHpd (g: Gpu) (k: DpSink) = pulse g k true 3_000_000L

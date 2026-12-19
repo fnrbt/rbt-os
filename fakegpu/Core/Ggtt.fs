@@ -3,8 +3,8 @@ module FakeGpu.Ggtt
 
 open FakeGpu.Regs
 
-let ggttWrite (g: Gpu) (off: int64) (data: byte[]) =
-    let endp = off + int64 data.Length
+let ggttWrite (g: Gpu) (off: int64) (length: int) =
+    let endp = off + int64 length
     let tableStart = int64 I915_GGTT_BASE
     let tableEnd = int64 (I915_GGTT_BASE + I915_GGTT_SIZE)
     if not (endp <= tableStart || off >= tableEnd) then
@@ -14,7 +14,7 @@ let ggttWrite (g: Gpu) (off: int64) (data: byte[]) =
         let mutable pteOff = tableStart + ((first - tableStart) / ps) * ps
         while pteOff < last do
             if pteOff + ps <= g.Bar0Len then
-                let pte = g.Bar0.GetU64(int pteOff)
+                let pte = g.Bar0.ReadU64 pteOff
                 let page = (pteOff - tableStart) / ps
                 Lint.onPte g page pte
                 // System page, or (dGPU) LMEM page tagged by Mem.LocalTag.
@@ -25,6 +25,19 @@ let ggttWrite (g: Gpu) (off: int64) (data: byte[]) =
                     g.Log($"[vfio-fakegpu] i915 ggtt-pte page=0x{page:x} pte=0x{pte:x16}")
                     g.GgttLogCount <- g.GgttLogCount + 1
             pteOff <- pteOff + ps
+
+/// Store GGTT PTEs `firstIdx..` as if written through the GSM (BAR0
+/// I915_GGTT_BASE + 8 * idx) and update the page tracking: the CS side of
+/// MI_UPDATE_GTT (MTL under a hypervisor binds through the ring).
+let updateEntries (g: Gpu) (firstIdx: int) (ptes: System.ReadOnlySpan<uint64>) =
+    let off = int64 I915_GGTT_BASE + int64 firstIdx * int64 I915_GGTT_PTE_SIZE
+    let data = System.Runtime.InteropServices.MemoryMarshal.AsBytes ptes
+    let last = off + int64 data.Length
+    if firstIdx < 0 || last > int64 (I915_GGTT_BASE + I915_GGTT_SIZE) || last > g.Bar0Len then false
+    else
+        g.Bar0.Write(off, data)
+        ggttWrite g off data.Length
+        true
 
 /// Python _i915_ggtt_read: None on a missing PTE or unmapped DMA.
 let ggttRead (g: Gpu) (address: int64) (count: int) : byte[] option =

@@ -10,6 +10,12 @@ open FakeGpu.Regs
 /// The Intel i915 fake-GPU device model (Python VfioUserFakeGpu, i915 paths).
 type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
     let g = Gpu(opts, log)
+    // DG2-only registers (Dg2.fs) through the dGPU MMIO handler hook.
+    do if g.Desc.IsDgfx then
+        g.MmioHandlers.Add(Dg2.handler g)
+        Dg2.lmem g |> ignore
+    /// DG2: the host owns the LMEM backing and implements the REBAR resize.
+    let mutable lmemHost = false
 
     let raisePending () =
         // Called after releasing g.Sync.
@@ -58,7 +64,7 @@ type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
         put16 0x02 (int opts.Device)
         put16 0x04 0x0006
         put16 0x06 (if opts.PciMsiCap then PCI_STATUS_CAP_LIST else 0)
-        c.[0x08] <- 1uy
+        c.[0x08] <- g.Desc.PciRevision
         c.[0x09] <- 0uy
         c.[0x0A] <- 0uy
         c.[0x0B] <- 0x03uy
@@ -91,6 +97,10 @@ type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
             c.[PCI_MSI_CAP_OFFSET] <- byte PCI_CAP_ID_MSI
             c.[PCI_MSI_CAP_OFFSET + 1] <- 0uy
             put16 (PCI_MSI_CAP_OFFSET + 2) PCI_MSI_FLAGS_64BIT
+        if g.Desc.IsDgfx then
+            put16 0x06 PCI_STATUS_CAP_LIST
+            c.[0x08] <- (Dg2.sku opts).Revision
+            Dg2.initConfig c (lmemHost && opts.Rebar)
 
     let initBar () =
         let b = g.Bar0
@@ -108,7 +118,33 @@ type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
                 if int64 off + 4L <= b.Length then b.PutU32(off, v)
             if int64 I915_GGC_MMIO + 4L <= b.Length then b.PutU32(I915_GGC_MMIO, I915_GGC_MMIO_VALUE)
             // SKL_FUSE_STATUS: xelpd also reports PG6..PG9 (PW_A..PW_D).
-            if g.Desc.PowerWells = Platform.XelpdWells then b.PutU32(0x42000, I915_ADLP_FUSE_STATUS)
+            if g.Desc.PowerWells = Platform.XelpdWells || g.Desc.PowerWells = Platform.XelpdpWells then b.PutU32(0x42000, I915_ADLP_FUSE_STATUS)
+            // gen12_sseu_info_init: one slice, one bit per enabled DSS,
+            // GEN11_EU_DISABLE = 0 (all eight EU pairs enabled per DSS).
+            // icl_wa_init_mcr steers to the first set bit in this mask.
+            if g.Desc.GraphicsVer = 1200 && b.Length >= 0x9140L then
+                b.PutU32(0x913C, g.Desc.XeLpDssMask)
+            // icl_readout_refclk: every entry in mtl_cdclk_table uses 38.4 MHz.
+            if g.Desc.DisplayVer = 14 then
+                b.PutU32(SKL_DSSM, 2u <<< 29)
+                b.PutU32(Pica.IMR, 0xFFFFFFFFu)
+                Cx0.reset g
+            if g.Desc.HasMediaGt then
+                // Intel CI bat-mtlp-8 (7d55): Xe-LPG uses enable polarity for
+                // EU pairs and media engines. GT1 exposes the high DSS octet.
+                b.PutU32(GU_CNTL_PROTECTED, 1u <<< 9) // DEPRESENT
+                for gt, dss in [ 0, 0xFFu; MTL_MEDIA_GSI, 0xFF00u ] do
+                    b.PutU32(gt + 0x9134, 0xFFu) // XEHP_EU_ENABLE
+                    b.PutU32(gt + 0x913C, dss)   // geometry
+                    b.PutU32(gt + 0x9144, dss)   // compute
+                b.PutU32(MTL_MEDIA_GSI + 0x9140, 0x10005u) // VCS0/2, VECS0
+                b.PutU32(MTL_MEDIA_GSI + 0x911C, 3u <<< 24) // SFC per VDBOX pair
+            for off, v in g.Desc.GmdIds do b.PutU32(off, v)
+            for gt, baseK, sizeK in g.Desc.GucWopcm do
+                // intel_uc.c: the GT with HuC uses HUC_LOADING_AGENT_GUC.
+                let agent = if gt = MTL_MEDIA_GSI then 2u else 0u
+                b.PutU32(gt + Guc.DMA_GUC_WOPCM_OFFSET, (baseK * 1024u) ||| agent ||| 1u)
+                b.PutU32(gt + Guc.GUC_WOPCM_SIZE, (sizeK * 1024u) ||| 1u)
             if g.Desc.Laptop then
                 // Laptop BIOS programs the panel PWM from the VBT (200 Hz on
                 // the 19.2 MHz PCH raw clock) at its default level, output off
@@ -131,6 +167,7 @@ type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
                     b.PutU64(I915_STOLEN_RESERVED, (top - 0x100000UL) ||| 1UL)
                 if int64 I915_GGC_MMIO + 4L <= b.Length then
                     b.PutU32(I915_GGC_MMIO, I915_GGC_MMIO_VALUE ||| (uint32 (gmsOfMb opts.StolenMb) <<< 8))
+            if g.Desc.IsDgfx then Dg2.initRegs g
 
     let resetBars () =
         g.ForcewakeAck.Clear()
@@ -161,6 +198,8 @@ type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
         g.Ext |> Option.iter (fun k -> k.Reset())
         g.IrqLine <- false
         for b in g.Bars do b |> Option.iter (fun m -> m.Clear())
+        // A device reset (FLR) wipes local memory, as on real DG2.
+        if g.Desc.IsDgfx then Dg2.wipeLmem g
         initBar ()
         PowerMgmt.captureReset g
         opts.SeedState |> Option.iter (DeviceState.load g)
@@ -181,8 +220,8 @@ type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
                 let due = g.CurNs + max 1L (int64 (g.Pipes.[p].FrameNs / 4.0))
                 g.Deferred.Add((due, fun () -> FrameDump.dump g p pl false))
         g.ReadReg <- Mmio.regRead g
-        g.OnVblank <- fun p -> Hdmi.onVblank g p; Dsc.onVblank g p; Crc.onVblank g p
-        Hpd.onUnplug <- Hdcp.resetSink
+        g.OnVblank <- fun p -> Hdmi.onVblank g p; Dsc.onVblank g p; Mst.onVblank g p; Crc.onVblank g p
+        g.OnSinkUnplug <- fun k -> Hdcp.resetSink k; Mst.reset k
         g.VblankWanted <- Crc.wanted g
         initConfig ()
         // Sink / cable knobs and the initial cable state (Link.fs, Hpd.fs).
@@ -207,8 +246,8 @@ type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
         not opts.Bar32 && opts.Vendor = 0x8086us
         && ((i = 0 && opts.Bar1Size = 0UL) || (i = 2 && opts.Bar3Size = 0UL))
 
-    // BAR2 is the GGTT aperture (GMADR) on the Intel personality.
-    let aperture = opts.Vendor = 0x8086us && not opts.NoAperture
+    // ADL uses GMADR; MTL exposes stolen memory directly through LMEMBAR.
+    let aperture = opts.Vendor = 0x8086us && not opts.NoAperture && not g.Desc.IsDgfx && not g.Desc.HasMediaGt
 
     // ---------------- BAR access (Python _read_bar_region / _write_bar_region) ----------------
     let regSpace (region: int) (off: int64) = region = 0 && off < int64 I915_GGTT_BASE
@@ -254,7 +293,7 @@ type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
             else
                 bar.Write(off, data, 0, data.Length)
             if region = 0 then
-                if opts.I915ScanoutSniff then Ggtt.ggttWrite g off data
+                if opts.I915ScanoutSniff then Ggtt.ggttWrite g off data.Length
                 if off <= int64 REG_FLUSH_CMD && int64 REG_FLUSH_CMD < endp then
                     g.FlushCount <- g.FlushCount + 1
                     g.SawFlush <- true
@@ -402,6 +441,13 @@ type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
             PowerMgmt.update g
             if g.Pm.D3 then 10
             else match g.Pm.Dc with 5 -> 8 | 6 | 9 -> 10 | _ -> 0)
+    /// DG2: the host's LMEM backing (ABI draft 9 fakegpu_lmem_attach).  The
+    /// host then serves the LMEM BAR and the REBAR capability registers.
+    member _.AttachLmem(lm: Dg2.ILmem) =
+        lock g.Sync (fun () ->
+            Dg2.setLmem g lm
+            lmemHost <- true
+            Dg2.initConfig g.Config opts.Rebar)
     /// The model clock when it is a ManualClock (DisableTimers / tests / replay).
     member _.ManualClock = match g.DeviceClock with :? ManualClock as c -> Some c | _ -> None
     /// Advance a manual clock to `t` (ns), running due timers.
@@ -430,7 +476,7 @@ type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
         member _.ConfigRead(off, len) =
             // Frontend owns the standard header (<0x40) and the MSI capability.
             if off < 0x40 then None
-            elif opts.PciMsiCap && off >= PCI_MSI_CAP_OFFSET && off < PCI_MSI_CAP_OFFSET + 0x18 then None
+            elif opts.PciMsiCap && not g.Desc.IsDgfx && off >= PCI_MSI_CAP_OFFSET && off < PCI_MSI_CAP_OFFSET + 0x18 then None
             elif off + len > g.Config.Length then None
             else
                 Some(locked (fun () ->
@@ -438,7 +484,7 @@ type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
                     // OpRegion behind ASLS (written by DMA, which needs bus
                     // mastering; i915 sets it before intel_opregion_setup).
                     if off <= 0xFC && 0xFC < off + len && ModelOptions.hasOpRegion opts && not g.OpRegionWritten then
-                        let data = Vbt.opRegion g.Edp.Spec (g.Ext |> Option.map (fun k -> k.Spec)) { Tc = g.BootExtTc; Mode = g.BootTcMode }
+                        let data = Vbt.opRegion g.Desc g.Edp.Spec (g.Ext |> Option.map (fun k -> k.Spec)) { Tc = g.BootExtTc; Mode = g.BootTcMode }
                                    |> (if g.Opts.PsrSink <> "none" then PsrVbt.apply Vbt.PanelType else id)
                         match g.Dma with
                         | Some d when d.Write(ModelOptions.opRegionAddr opts, data, 0, data.Length) ->
@@ -450,19 +496,36 @@ type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
                     rawConfigRead off len))
         member _.ConfigWrite(off, len, value) = locked (fun () -> configWrite off len value)
         member _.BarRead(bar, off, buf, bufOff, len) =
-            if bar = 2 && aperture && off + uint64 len <= opts.Bar2Size then
+            if bar = 2 && g.Desc.IsDgfx then
+                // LMEM BAR served by the model (no host-owned backing).
+                lock g.Sync (fun () ->
+                    let m = Dg2.lmem g
+                    if off + uint64 len <= m.Size then m.Read(off, buf, bufOff, len)
+                    else Array.fill buf bufOff len 0xFFuy)
+            elif bar = 2 && g.Desc.HasMediaGt then
+                lock g.Sync (fun () ->
+                    if off + uint64 len > opts.Bar2Size || not (Mem.read g (Mem.LocalTag ||| off) buf bufOff len) then
+                        Array.fill buf bufOff len 0xFFuy)
+            elif bar = 2 && aperture && off + uint64 len <= opts.Bar2Size then
                 // GMADR: no register side effects, so no time advance needed.
                 lock g.Sync (fun () -> Aperture.access g false off buf bufOff len)
             else locked (fun () -> barRead bar off buf bufOff len)
         member _.BarWrite(bar, off, buf, bufOff, len) =
-          if bar = 2 && aperture && off + uint64 len <= opts.Bar2Size then
+          if bar = 2 && g.Desc.IsDgfx then
+            lock g.Sync (fun () ->
+                let m = Dg2.lmem g
+                if off + uint64 len <= m.Size then m.Write(off, buf, bufOff, len))
+          elif bar = 2 && g.Desc.HasMediaGt then
+            lock g.Sync (fun () ->
+                if off + uint64 len <= opts.Bar2Size then Mem.write g (Mem.LocalTag ||| off) buf bufOff len |> ignore)
+          elif bar = 2 && aperture && off + uint64 len <= opts.Bar2Size then
             lock g.Sync (fun () -> Aperture.access g true off buf bufOff len)
           else
             let data = Array.sub buf bufOff len
             locked (fun () -> barWrite bar off data)
         member _.Attach(dma, irq) =
             lock g.Sync (fun () ->
-                g.Dma <- Some dma
+                g.Dma <- Some(if g.Desc.IsDgfx then Dg2.LmRouter(dma, g) :> IDmaMemory else dma)
                 g.Irq <- Some irq)
         member _.DmaMapChanged(iova, size, added) =
             locked (fun () ->

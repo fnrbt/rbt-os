@@ -304,18 +304,18 @@ let seedable (reg: int) =
         || (reg >= 0x44200 && reg < 0x44204)                  // DISPLAY_INT_CTL
         || (reg >= 0x44400 && reg < 0x44500)                  // DE pipe/port/misc/hpd/pcu/gu_misc ISR/IMR/IIR/IER
         || (reg >= 0xC4000 && reg < 0xC4010)                  // SDE ISR/IMR/IIR/IER
+        || (reg >= 0x16FE50 && reg < 0x16FE60)                // PICA ISR/IMR/IIR/IER
         || (reg >= 0x60800 && reg < 0x64000 && (reg &&& 0xFF0) = 0x810)   // TRANS_PSR_IMR/IIR
     let dsb = reg >= I915_DSB_BASE && reg < I915_DSB_BASE + 4 * I915_DSB_PIPE_STRIDE && (reg - I915_DSB_BASE) % I915_DSB_PIPE_STRIDE < I915_DSB_ID_COUNT * I915_DSB_ID_STRIDE
     display && not irq && not dsb
 
 /// Apply a seed (caller holds the lock; registers already at reset values).
 let apply (g: Gpu) (s: Seed) =
-    let auxCtl = set [ for (c, _) in I915_DP_AUX_CTL_REGS -> c ]
     let auxStatus = DP_AUX_CH_CTL_SEND_BUSY ||| DP_AUX_CH_CTL_DONE ||| DP_AUX_CH_CTL_TIME_OUT_ERROR ||| DP_AUX_CH_CTL_RECEIVE_ERROR
     let mutable n = 0
     for (reg, v) in s.Registers do
-        if seedable reg && int64 reg + 4L <= g.Bar0Len then
-            let v = if auxCtl.Contains reg then v &&& ~~~auxStatus else v
+        if seedable reg && int64 reg + 4L <= g.Bar0Len && not (g.Desc.DisplayVer = 14 && reg = SKL_DSSM) then
+            let v = if Aux.isAuxCtl g reg then v &&& ~~~auxStatus else v
             g.Put(reg, v)
             n <- n + 1
     for (k, v) in s.Dkl do g.Dkl.[k] <- v
@@ -337,7 +337,7 @@ let apply (g: Gpu) (s: Seed) =
             // DSM in use (the base follows the guest's top of low RAM).
             let size = uint64 mb * 0x100000UL
             s.Ggtt |> Array.map (fun (page, phys) ->
-                if phys >= recorded && phys < recorded + size then page, g.Opts.StolenBase + (phys - recorded)
+                if not (Mem.isLocal phys) && phys >= recorded && phys < recorded + size then page, g.Opts.StolenBase + (phys - recorded)
                 else page, phys)
         | _ when g.Opts.StolenMb > 0 && int64 s.Ggtt.Length <= stolenPages ->
             s.Ggtt |> Array.sortBy fst |> Array.mapi (fun i (page, _) -> page, g.Opts.StolenBase + uint64 i * 4096UL)
@@ -345,7 +345,12 @@ let apply (g: Gpu) (s: Seed) =
     for (page, phys) in ggttPages do
         g.Ggtt.[page] <- phys
         let pte = int64 I915_GGTT_BASE + page * int64 I915_GGTT_PTE_SIZE
-        if pte + 8L <= g.Bar0Len then g.Bar0.PutU64(int pte, phys ||| I915_GGTT_PTE_VALID)
+        // g.Ggtt holds resolved addresses (Mem.LocalTag for LMEM); the PTE is
+        // what the driver wrote: LMEM offset | GEN12_GGTT_PTE_LM | valid.
+        let raw =
+            if Mem.isLocal phys then (phys &&& ~~~Mem.LocalTag) ||| I915_GGTT_PTE_LM ||| I915_GGTT_PTE_VALID
+            else phys ||| I915_GGTT_PTE_VALID
+        if pte + 8L <= g.Bar0Len then g.Bar0.PutU64(int pte, raw)
     for (a, b) in s.Dpcd do if a < g.Dpcd.Length then g.Dpcd.[a] <- b
     g.DpcdTrained <- s.LinkTrained
     match s.Ext, g.Ext with

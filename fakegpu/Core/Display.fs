@@ -7,22 +7,21 @@ module FakeGpu.Display
 open System.Collections.Generic
 open FakeGpu.Regs
 
-let private forcewakeAck = dict I915_FORCEWAKE_REQ_ACK
-let private resetRegs = HashSet I915_RESET_CTL_REGS
-let private selfClear = HashSet I915_SELF_CLEAR_REGS
+let private forcewakeGen12 = dict I915_FORCEWAKE_REQ_ACK
+let private forcewakeMtl = dict I915_FORCEWAKE_REQ_ACK_MTL
+let private resetGen12 = HashSet I915_RESET_CTL_REGS
+let private resetMtl = HashSet I915_RESET_CTL_REGS_MTL
 let private wellFamily =
     dict [ for fam in I915_POWER_WELL_FAMILIES do for r in fam -> r, fam ]
 let private dbufRegs = HashSet I915_DBUF_CTL_REGS
 let private pllRegs = HashSet I915_PLL_LOCK_REGS
 let private adlpDbuf = HashSet I915_ADLP_DBUF_CTL_EXTRA
-let private adlpPll = HashSet I915_ADLP_PLL_EXTRA
 let private ddiBufRegs = HashSet I915_DDI_BUF_CTL_REGS
 let private dpTp = dict I915_DP_TP_PAIRS
 let private pps = dict I915_PP_PAIRS
 
 /// Masked-write (upper 16 bits select) forcewake request -> ack register.
-let private forcewake (g: Gpu) (reg: int) (v: uint32) =
-    let ackOff = forcewakeAck.[reg]
+let private forcewake (g: Gpu) (reg: int) (ackOff: int) (v: uint32) =
     let mask = (v >>> 16) &&& 0xFFFFu
     let bits = v &&& 0xFFFFu
     let old = match g.ForcewakeAck.TryGetValue ackOff with | true, a -> a | _ -> 0u
@@ -57,23 +56,16 @@ let private dbuf (g: Gpu) (reg: int) (v: uint32) =
     let v = if v &&& I915_DBUF_CTL_REQUEST <> 0u then v ||| I915_DBUF_CTL_STATE else v &&& ~~~I915_DBUF_CTL_STATE
     g.Put(reg, v)
 
-let private pcuDispatch (g: Gpu) (mbox: uint32) =
-    let command = mbox &&& 0xFFu
-    let param1 = (mbox >>> 8) &&& 0xFFu
-    if command = 0x0Du then
-        if param1 = 0x00u then g.Put(I915_PCU_DATA, (1u <<< 8) ||| (2u <<< 4) ||| 0u)
-        elif param1 = 0x01u then
-            g.Put(I915_PCU_DATA, 0x14140060u)
-            g.Put(I915_PCU_DATA1, 0x0000280Au)
-        elif param1 = 0x02u then g.Put(I915_PCU_DATA, 0u)
-    elif command = 0x0Eu then
-        let cur = g.U32 I915_PCU_DATA
-        g.Put(I915_PCU_DATA, cur &&& ~~~0xFu)
-
 let private pcu (g: Gpu) (v: uint32) =
     if v &&& I915_PCU_READY <> 0u then
-        g.Put(I915_PCU_MAILBOX, v)
-        pcuDispatch g v
+        // The memory/SAGV commands (0x06/0x0D/0x0E/0x23) are answered before this
+        // by PowerMgmt.write; TGL_PCODE_TCCOLD blocks / unblocks TC-cold
+        // (data 0 = block; the answer, data 0 with EXIT_FAILED clear, is
+        // success); any other command just completes.
+        if g.Desc.TcFlavor = Platform.TcTgl && v &&& 0xFFu = Tc.PCODE_TCCOLD then
+            let block = g.U32 I915_PCU_DATA &&& 1u = 0u
+            Tc.coldRequest g block
+            if block then g.Put(I915_PCU_DATA, 0u)
         g.Put(I915_PCU_MAILBOX, v &&& ~~~(I915_PCU_READY ||| I915_PCU_ERROR_MASK))
     else g.Put(I915_PCU_MAILBOX, v)
 
@@ -89,6 +81,7 @@ let private pll (g: Gpu) (reg: int) (v: uint32) =
     g.Put(reg, v)
 
 let private ddiBuf (g: Gpu) (reg: int) (v: uint32) =
+    if g.Desc.DisplayVer = 14 then Cx0.ddiEnable g ((reg - 0x64000) / 0x100) (v &&& I915_DDI_BUF_CTL_ENABLE_BIT <> 0u)
     if g.Desc.HasTypeC then Tc.ddiBufWrite g reg (g.U32 reg) v
     let v =
         if v &&& I915_DDI_BUF_CTL_ENABLE_BIT <> 0u then v &&& ~~~I915_DDI_BUF_CTL_IS_IDLE_BIT
@@ -126,18 +119,35 @@ let private comboPhyGroup (g: Gpu) (reg: int) (v: uint32) =
         true
     | None -> false
 
+/// MTL_STEER_SEMAPHORE on the primary and media GTs.
+let isMcrSemaphore (g: Gpu) (reg: int) =
+    (reg = 0xFD0 || reg = 0x380FD0) && g.Desc.GraphicsVer >= 1270
+
+/// Reading takes the lock (returns 1) only if it was free.
+let mcrSemaphoreRead (g: Gpu) (reg: int) =
+    if g.U32 reg = 0u then g.Put(reg, 1u); 1u else 0u
+
 /// Handle a write to one of the handshake registers.  Returns false if `reg`
 /// is not one of them.
 let write (g: Gpu) (reg: int) (v: uint32) : bool =
-    if forcewakeAck.ContainsKey reg then forcewake g reg v; true
-    elif resetRegs.Contains reg then resetCtl g reg v; true
-    elif selfClear.Contains reg then g.Put(reg, 0u); true
+    let fw = if g.Desc.GraphicsVer >= 1270 then forcewakeMtl else forcewakeGen12
+    let reset = if g.Desc.GraphicsVer >= 1270 then resetMtl else resetGen12
+    let found, ack = fw.TryGetValue reg
+    if found then forcewake g reg ack v; true
+    elif reset.Contains reg then resetCtl g reg v; true
+    elif isMcrSemaphore g reg then
+        if v &&& 1u <> 0u then g.Put(reg, 0u)
+        true
+    elif reg = SKL_DSSM && g.Desc.DisplayVer = 14 then true
+    elif g.Desc.DisplayVer = 14 && Cx0.write g reg v then true
     elif wellFamily.ContainsKey reg then powerWell g reg v; true
     elif dbufRegs.Contains reg || (g.Desc.DbufSlices > 2 && adlpDbuf.Contains reg) then dbuf g reg v; true
     elif reg = I915_PCU_MAILBOX then pcu g v; true
-    elif pllRegs.Contains reg || (g.Desc.HasTypeC && adlpPll.Contains reg) then pll g reg v; true
-    elif ddiBufRegs.Contains reg || (Platform.hasPort g.Desc 1 && reg = 0x64100) then ddiBuf g reg v; true
-    elif g.Desc.HasTypeC && Tc.owns reg then Tc.write g reg v; true
+    elif pllRegs.Contains reg || List.contains reg g.Desc.TcPllRegs then pll g reg v; true
+    elif ddiBufRegs.Contains reg
+         || ((reg = 0x64100 || reg = 0x64700 || reg = 0x64800) && Platform.hasPort g.Desc ((reg - 0x64000) / 0x100)) then
+        ddiBuf g reg v; true
+    elif g.Desc.HasTypeC && Tc.owns g reg then Tc.write g reg v; true
     elif dpTp.ContainsKey reg then dpTpCtl g reg v; true
     elif pps.ContainsKey reg then
         match Panel.ppsOfControl reg with

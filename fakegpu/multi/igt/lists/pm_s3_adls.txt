@@ -1,0 +1,11 @@
+# ADL-S desktop system suspend: real S3 (deep) cycles with i915 at its
+# defaults.  Run with sleep=deep (check_all: igt-pm-adls).  Each S3 wakes on a
+# host-clock RTC alarm (clock=vm cannot be used: in S3 virtual time stops), so
+# tests that loop over many suspends (kms_flip@flip-vs-suspend: ~30 cycles)
+# are in the s2idle list (pm_s2idle_adlp) instead.  Owner: G2.
+i915_suspend@debugfs-reader
+i915_suspend@sysfs-reader
+i915_suspend@fence-restore-untiled
+i915_suspend@forcewake
+# Last: unloads i915, suspends without it and reloads it by name (libkmod).
+i915_suspend@basic-s3-without-i915

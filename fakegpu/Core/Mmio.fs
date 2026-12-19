@@ -11,6 +11,23 @@ let private interruptEnables =
     HashSet [ yield! [ for p in 0..3 -> I915_GEN8_DE_PIPE_IER p ]
               yield I915_DE_PORT_IER; yield I915_DE_MISC_IER; yield I915_DE_HPD_IER; yield 0xC400C ]
 
+// A receiver loses lock at the transmitter edge, even if the guest never
+// polls AUX before bringing the same current rate and lane count back.
+let private dg2LinkWrite (g: Gpu) (reg: int) (old: uint32) (v: uint32) =
+    if old &&& I915_DDI_BUF_CTL_ENABLE_BIT <> 0u then
+        let port = g.ExtPortIdx
+        let ddi = reg = Link.ddiBufCtl port
+        let disabled = v &&& I915_DDI_BUF_CTL_ENABLE_BIT = 0u
+        let stopped =
+            if ddi then disabled || Link.ddiLanes old <> Link.ddiLanes v
+            else
+                disabled && reg >= Link.dpTpCtl 0 && reg <= Link.dpTpCtl 3 && (reg &&& 0xFFF) = 0x540
+                && ((g.U32(I915_TRANS_DDI_FUNC_CTL ((reg - Link.dpTpCtl 0) / 0x1000)) >>> 27) &&& 0xFu) = uint32 (port + 1)
+        if stopped then
+            match g.Ext with
+            | Some k when k.Spec.Kind <> "hdmi" -> Link.invalidate k
+            | _ -> ()
+
 /// Write one register dword (`v` = full new value as written by the source).
 let private regWriteBuiltin (g: Gpu) (reg: int) (v: uint32) =
     let old = g.U32 reg
@@ -20,17 +37,22 @@ let private regWriteBuiltin (g: Gpu) (reg: int) (v: uint32) =
     if opts.I915AckForcewake && I915_W1C_IIRS.Contains reg then Irq.iirWrite g reg v
     elif opts.I915AckForcewake && reg = I915_GEN11_DISPLAY_INT_CTL then Irq.intCtlWrite g v
     elif opts.I915AckForcewake && reg = I915_GEN11_GFX_MSTR_IRQ then Irq.mstrWrite g v
+    elif opts.I915AckForcewake && reg = Irq.DG1_MSTR_TILE_INTR && Irq.masterUnit g then Irq.tileWrite g v
     elif opts.I915AckForcewake && (pipeImr.ContainsKey reg || interruptEnables.Contains reg) then
         // IMR gates future latching only; IER changes what propagates now.
         g.Put(reg, v)
         Irq.updateLine g
+    elif opts.I915AckForcewake && g.Desc.DisplayVer = 14 && Pica.write g reg v then ()
     elif opts.I915AckForcewake && Hpd.isHotplugCtl reg then Hpd.ctlWrite g reg v
     elif opts.I915AckForcewake && Hdcp.isHdcpReg reg then Hdcp.write g reg v
     elif opts.I915AckForcewake && Audio.isAudioReg reg then Audio.write g reg v
     elif opts.I915AckForcewake && transconf.ContainsKey reg then Engine.transconfWrite g reg transconf.[reg] v
     elif opts.I915AckForcewake && PowerMgmt.write g reg old v then ()
     elif opts.I915AckForcewake && Gt.write g reg v then ()
-    elif opts.I915AckForcewake && Display.write g reg v then ()
+    elif opts.I915AckForcewake && Mst.isFuncCtl reg then Mst.funcCtlWrite g reg old v
+    elif opts.I915AckForcewake && Mst.isDpTpStatus reg then Mst.dpTpStatusWrite g reg v
+    elif opts.I915AckForcewake && Display.write g reg v then
+        if g.Desc.IsDgfx then dg2LinkWrite g reg old v
     elif opts.I915ScanoutSniff && Planes.isPlaneReg reg then Planes.write g reg v
     elif opts.I915ScanoutSniff && (Engine.dsbOf reg).IsSome then Engine.dsbWrite g reg old v
     elif opts.I915VirtualEdp && Aux.isAuxCtl g reg then Aux.write g reg old v
@@ -46,6 +68,8 @@ let private regReadBuiltin (g: Gpu) (reg: int) : uint32 =
         | Some v -> v
         | None ->
         if reg = I915_GEN11_GFX_MSTR_IRQ then Irq.mstrRead g
+        elif reg = Irq.DG1_MSTR_TILE_INTR && Irq.masterUnit g then Irq.tileRead g
+        elif Display.isMcrSemaphore g reg then Display.mcrSemaphoreRead g reg
         elif reg = I915_GEN11_DISPLAY_INT_CTL then Irq.intCtlRead g
         elif reg >= 0x70000 && reg < 0x74000 && (reg &&& 0xFFF) <= 0x44 then
             let pipe = (reg - 0x70000) / 0x1000
@@ -63,7 +87,7 @@ let private regReadBuiltin (g: Gpu) (reg: int) : uint32 =
         elif reg = Gmbus.GMBUS3 && g.Opts.I915VirtualEdp then Gmbus.readData g
         elif Hdcp.isHdcpReg reg then Hdcp.read g reg
         elif Audio.isAudioReg reg then Audio.read g reg
-        elif g.Desc.HasTypeC && Tc.owns reg then Tc.read g reg
+        elif g.Desc.HasTypeC && Tc.owns g reg then Tc.read g reg
         else
           match Gt.read g reg with
           | Some v -> v

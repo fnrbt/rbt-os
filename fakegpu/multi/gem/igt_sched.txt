@@ -1,0 +1,21 @@
+# G3: two-context scheduling on execlists (ADL-S): timeslicing, preemption,
+# resubmission of preempted contexts with merged requests (the RING_TAIL
+# ownership rule in Execlists.save), plus i915_pm_rps@waitboost (hung on it).
+i915_pm_rps@waitboost
+gem_exec_schedule@fifo
+gem_exec_schedule@in-order
+gem_exec_schedule@out-order
+gem_exec_schedule@promotion
+gem_exec_schedule@timeslicing
+gem_exec_schedule@thriceslice
+gem_exec_schedule@lateslice
+gem_exec_schedule@submit-early-slice
+gem_exec_schedule@submit-golden-slice
+gem_exec_schedule@submit-late-slice
+gem_exec_schedule@fairslice
+gem_exec_schedule@preempt
+gem_exec_schedule@preempt-self
+gem_exec_schedule@preempt-other
+gem_exec_schedule@preempt-queue
+gem_exec_schedule@preempt-contexts
+gem_exec_schedule@semaphore-user

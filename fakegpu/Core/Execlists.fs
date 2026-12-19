@@ -25,7 +25,7 @@ open FakeGpu.Cs
 
 type GtState(g: Gpu) =
     member val Mem = GtMem(g)
-    member val Engs = enginesOf g |> Array.mapi (fun i d -> Eng(d, i))
+    member val Engs = enginesOf g |> Array.mapi (fun i d -> Eng(d, i, XeHp = (g.Desc.GraphicsVer >= 1255)))
 
 let private states = ConditionalWeakTable<Gpu, GtState>()
 let state (g: Gpu) = states.GetValue(g, fun g -> GtState g)
@@ -172,12 +172,19 @@ let save (g: Gpu) (st: GtState) (e: Eng) =
         let img = e.Lrca + 4096UL
         for struct (i, r) in e.Slots do
             let off = r - b
-            let v =
-                if off = RING_CTX_TIMESTAMP then uint32 (ctxTimestamp e e.Time)
-                elif maskedOff.Contains off then (g.U32 r &&& 0xFFFFu) ||| 0xFFFF0000u
-                elif r >= 0 && int64 r + 4L <= g.Bar0Len && r < Regs.I915_GGTT_BASE then g.U32 r
-                else 0u
-            st.Mem.Write32(Ggtt, img + uint64 (4 * (i + 1)), v)
+            // RING_TAIL is not written back: the driver owns the image's tail
+            // (it updates it before every ELSP, possibly while this context is
+            // still running and about to be preempted; i915 asserts
+            // lrc_reg_state[CTX_RING_TAIL] == ring->tail at each submission).
+            // Writing the stale register here dropped requests merged into a
+            // preempted context's resubmission (i915_pm_rps@waitboost hang).
+            if off <> RING_TAIL then
+                let v =
+                    if off = RING_CTX_TIMESTAMP then uint32 (ctxTimestamp e e.Time)
+                    elif maskedOff.Contains off then (g.U32 r &&& 0xFFFFu) ||| 0xFFFF0000u
+                    elif r >= 0 && int64 r + 4L <= g.Bar0Len && r < Regs.I915_GGTT_BASE then g.U32 r
+                    else 0u
+                st.Mem.Write32(Ggtt, img + uint64 (4 * (i + 1)), v)
         if e.Frames.Count > 0 then
             let frames = [ for f in e.Frames -> Frame(f.Va, f.Space, f.Priv, f.Limit) ]
             e.Saved.[e.Lrca] <- { Head = e.Head; Frames = frames; Arb = e.Arb }

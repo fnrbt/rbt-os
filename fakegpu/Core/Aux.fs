@@ -5,17 +5,25 @@ module FakeGpu.Aux
 open System.Collections.Generic
 open FakeGpu.Regs
 
-let private auxPairs =
-    dict (I915_DP_AUX_CTL_REGS @ [ 0x64110, 0x64114 ])
-/// AUX B (0x64110) exists only with a DDI B (ADL-P; ADL-S has none).
-let isAuxCtl (g: Gpu) (reg: int) = auxPairs.ContainsKey reg && (reg <> 0x64110 || Platform.hasPort g.Desc 1)
+let private auxControls = HashSet(I915_DP_AUX_CTL_REGS |> List.map fst)
+/// AUX B (0x64110) exists only with a DDI B (ADL-P, TGL; ADL-S has none),
+/// AUX H / I (0x64710 / 0x64810) only with ports H / I (TGL TC5 / TC6).
+let isAuxCtl (g: Gpu) (reg: int) =
+    if g.Desc.DisplayVer = 14 then Pica.isXelpdpAuxCtl reg
+    else
+        match reg with
+        | 0x64110 | 0x64710 | 0x64810 -> Platform.hasPort g.Desc ((reg - 0x64010) / 0x100)
+        | _ -> auxControls.Contains reg
 
 /// DPCD registers the source may write (and read back).
 let private writable (a: int) =
     (a >= 0x100 && a <= 0x1FF) || a = DP_SET_POWER || (a >= 0x700 && a <= 0x7FF && a <> DP_EDP_DPCD_REV)
 
 let private dpcdByte (g: Gpu) (k: DpSink) (a: int) =
-    match (match Dsc.capByte k a with Some v -> Some v | None -> Link.capByte k a) with
+    if Mst.isSideband a then Mst.sidebandRead k a else
+    match (match Mst.dpcdRead k a with
+           | Some v -> Some v
+           | None -> match Dsc.capByte k a with Some v -> Some v | None -> Link.capByte k a) with
     | Some v -> v
     | None ->
     match a with
@@ -33,13 +41,16 @@ let private dpcdByte (g: Gpu) (k: DpSink) (a: int) =
         Link.statusByte k (a - 0x200C + 0x202)
     | a when Hdcp.isDpcd a && not k.IsEdp -> Hdcp.dpcdRead g k a   // HDCP 1.3 receiver (DP)
     | a when a = Dsc.FEC_STATUS && k.Knobs.Dsc && not k.IsEdp -> Dsc.fecStatusRead g k
-    | a when a = DP_EDP_DPCD_REV -> if k.IsEdp then 0x01uy else 0uy
+    | a when a = DP_EDP_DPCD_REV ->                          // eDP 1.1; a DSC panel is eDP 1.4 (i915 reads eDP DSC caps from 1.4 on)
+        if not k.IsEdp then 0uy elif k.Knobs.Dsc then 0x03uy else 0x01uy
     | a when (k.DpcdHook a).IsSome -> (k.DpcdHook a).Value   // PSR / ALPM sink registers (Psr.fs)
     | a when a = DP_SET_POWER && k.Dpcd.[a] = 0uy -> 0x01uy  // D0 until told otherwise
     | a when a < k.Dpcd.Length && writable a -> k.Dpcd.[a]
     | _ -> 0uy
 
 let private dpcdWrite (g: Gpu) (k: DpSink) (address: int) (payload: byte[]) =
+  if Mst.isSideband address then Mst.sidebandWrite g k address payload
+  else
     for i in 0 .. payload.Length - 1 do
         let a = address + i
         if a = 0x201 || a = 0x2003 then k.Link.DevIrq <- k.Link.DevIrq &&& ~~~payload.[i]    // W1C
@@ -49,6 +60,10 @@ let private dpcdWrite (g: Gpu) (k: DpSink) (address: int) (payload: byte[]) =
         elif a < k.Dpcd.Length && writable a then
             k.Dpcd.[a] <- payload.[i]
             Link.onDpcdWrite g k a payload.[i]
+    if not k.IsEdp then
+        Mst.dpcdWrite g k address payload
+        if address <= 0x2003 && address + payload.Length > 0x2003 || address <= 0x201 && address + payload.Length > 0x201 then
+            Mst.onIrqAck g k
 
 let private i2cWrite (k: DpSink) (address: int) (payload: byte[]) =
     if address = 0x30 && payload.Length > 0 then k.EdidSegment <- int payload.[0]
@@ -83,12 +98,17 @@ let responseFromG (g: Gpu) (k: DpSink) (tx: byte[]) : byte[] =
         elif request = DP_AUX_NATIVE_WRITE then
             dpcdWrite g k address payload
             [| 0uy |]
-        elif requestBase = DP_AUX_I2C_READ then
-            // Address-only transactions (no length byte) carry no data.
-            if tx.Length >= 4 then Array.append [| 0uy |] (i2cRead k address size) else [| 0uy |]
-        elif requestBase = DP_AUX_I2C_WRITE || requestBase = DP_AUX_I2C_WRITE_STATUS_UPDATE then
-            if tx.Length >= 4 then i2cWrite k address payload
-            [| 0uy |]
+        elif requestBase = DP_AUX_I2C_READ || requestBase = DP_AUX_I2C_WRITE || requestBase = DP_AUX_I2C_WRITE_STATUS_UPDATE then
+            let rx =
+                if tx.Length < 4 then [| 0uy |]       // address-only transaction
+                elif requestBase = DP_AUX_I2C_READ then Array.append [| 0uy |] (i2cRead k address size)
+                else
+                    i2cWrite k address payload
+                    [| 0uy |]
+            // E-DDC's segment pointer survives repeated starts, not a STOP.
+            // Linux omits the segment write when probing EDID blocks 0 and 1.
+            if request &&& DP_AUX_I2C_MOT = 0 then k.EdidSegment <- 0
+            rx
         else [| 0uy |]
 
 /// Reply of the eDP sink (AUX A).
@@ -111,16 +131,17 @@ let private statusBits = DP_AUX_CH_CTL_DONE ||| DP_AUX_CH_CTL_TIME_OUT_ERROR |||
 /// other fields are R/W.  SEND_BUSY starts a transaction that completes
 /// instantly: reply in DATA1..5, its length in MESSAGE_SIZE, DONE set.
 let write (g: Gpu) (ctlOff: int) (old: uint32) (v: uint32) =
-    let dataOff = auxPairs.[ctlOff]
+    let dataOff = ctlOff + 4
+    let pica = Pica.isAuxCtl ctlOff
     let kept = old &&& statusBits &&& ~~~v
     let noSink =
         match g.Ext with
         | Some k when ctlOff = g.ExtAuxCtl ->
             k.Spec.Kind = "hdmi" || not k.Connected
             || (g.ExtTc > 0 && v &&& DP_AUX_CH_CTL_SEND_BUSY <> 0u && not (Tc.auxReachable g ctlOff v))
-        | _ -> false
+        | _ -> pica // No TC sink wired: never answer from the embedded panel.
     if v &&& DP_AUX_CH_CTL_SEND_BUSY <> 0u && noSink then
-        // Nothing speaks AUX on an HDMI port: the transaction times out.
+        // No AUX responder on HDMI or a disconnected Type-C port.
         let fields = v &&& ~~~(DP_AUX_CH_CTL_SEND_BUSY ||| statusBits ||| DP_AUX_CH_CTL_MESSAGE_SIZE_MASK)
         g.Put(ctlOff, fields ||| kept ||| DP_AUX_CH_CTL_DONE ||| DP_AUX_CH_CTL_TIME_OUT_ERROR)
     elif v &&& DP_AUX_CH_CTL_SEND_BUSY <> 0u then
@@ -147,3 +168,5 @@ let write (g: Gpu) (ctlOff: int) (old: uint32) (v: uint32) =
                       ||| ((uint32 rx.Length <<< DP_AUX_CH_CTL_MESSAGE_SIZE_SHIFT) &&& DP_AUX_CH_CTL_MESSAGE_SIZE_MASK))
     else
         g.Put(ctlOff, (v &&& ~~~(DP_AUX_CH_CTL_SEND_BUSY ||| statusBits)) ||| kept)
+    if pica && v &&& DP_AUX_CH_CTL_SEND_BUSY <> 0u && v &&& (1u <<< 29) <> 0u then
+        Pica.auxDone g ctlOff

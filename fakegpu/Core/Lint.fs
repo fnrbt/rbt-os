@@ -43,7 +43,7 @@ let onWrite (g: Gpu) (reg: int) (old: uint32) (v: uint32) =
         // Power: MMIO to a powered-down well is dropped by hardware (reads
         // return 0).  i915 only touches these blocks under the matching power
         // domain reference (intel_display_power_get / *_if_enabled).
-        let adlp = g.Desc.PowerWells = Platform.XelpdWells
+        let adlp = g.Desc.PowerWells = Platform.XelpdWells || g.Desc.PowerWells = Platform.XelpdpWells
         match (if adlp && reg >= 0x70000 && reg < 0x71000 then Some 0 else wellOfPipeReg reg) with
         | Some pipe when adlp ->
             // ADL-P xelpd_power_wells_main: PW_A..PW_D (XELPD_PW_CTL_IDX_PW_A = 5)
@@ -91,7 +91,9 @@ let onWrite (g: Gpu) (reg: int) (old: uint32) (v: uint32) =
 /// are reserved for GGTT on display 12 (PAT bits 53:52 are MTL+ only).
 let onPte (g: Gpu) (page: int64) (pte: uint64) =
     if g.Opts.HwLint && pte &&& 1UL <> 0UL then
-        if pte &&& 0xFFCUL <> 0UL || (pte >>> 46) <> 0UL then
+        let hi = pte >>> 46
+        let reservedHi = if g.Desc.GraphicsVer >= 1270 then hi &&& ~~~0xC0UL else hi
+        if pte &&& 0xFFCUL <> 0UL || reservedHi <> 0UL then
             report g "ggtt_pte_reserved_bits" (int page)
                 ("GGTT PTE page 0x" + page.ToString("x") + " = 0x" + pte.ToString("x16") + ": reserved bits set")
 

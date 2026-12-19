@@ -29,7 +29,8 @@ type SparseMem(size: int64) =
             | _ -> Array.Clear(dst, dstOff + done', n)
             done' <- done' + n
 
-    member _.Write(off: int64, src: byte[], srcOff: int, len: int) =
+    member _.Write(off: int64, src: ReadOnlySpan<byte>) =
+        let len = src.Length
         let mutable done' = 0
         while done' < len do
             let a = off + int64 done'
@@ -43,8 +44,11 @@ type SparseMem(size: int64) =
                     let p = Array.zeroCreate PageSize
                     pages.[page] <- p
                     p
-            Buffer.BlockCopy(src, srcOff + done', p, po, n)
+            src.Slice(done', n).CopyTo(p.AsSpan(po, n))
             done' <- done' + n
+
+    member this.Write(off: int64, src: byte[], srcOff: int, len: int) =
+        this.Write(off, ReadOnlySpan<byte>(src, srcOff, len))
 
     member this.ReadBytes(off: int64, len: int) =
         let b = Array.zeroCreate len

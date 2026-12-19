@@ -207,6 +207,7 @@ let dsbWrite (g: Gpu) (reg: int) (old: uint32) (v: uint32) =
 
 let private vblank (g: Gpu) (pipe: int) =
     let ps = g.Pipes.[pipe]
+    Dg2Display.onVblank g pipe
     ps.VblanksDone <- ps.VblanksDone + 1L
     // In PSR link-off (deep sleep) the timing generator is stopped: no frame.
     if not (Psr.tgStopped g pipe) then ps.FrameCount <- ps.FrameCount + 1u
@@ -231,7 +232,8 @@ let private nextEvent (g: Gpu) (needVblank: int -> bool) =
     let mutable bestPipe = -1
     for pipe in 0..3 do
         let ps = g.Pipes.[pipe]
-        if ps.Enabled && needVblank pipe then
+        // (DG2: no vblanks without a pixel clock, Dg2Display.)
+        if ps.Enabled && needVblank pipe && Dg2Display.pipeClocked g pipe then
             let t = ps.NextVblankNs
             if t < best then best <- t; bestPipe <- pipe
         for id in 0 .. I915_DSB_ID_COUNT - 1 do
@@ -268,7 +270,7 @@ let advance (g: Gpu) (now: int64) =
     if guard > 100000 then
         // Far behind (e.g. a stalled clock): skip the missed frames.
         for ps in g.Pipes do
-            if ps.Enabled then
+            if ps.Enabled && Dg2Display.pipeClocked g (Array.IndexOf(g.Pipes, ps)) then
                 while ps.NextVblankNs <= now do
                     ps.VblanksDone <- ps.VblanksDone + 1L
                     if not (Psr.tgStopped g (Array.IndexOf(g.Pipes, ps))) then ps.FrameCount <- ps.FrameCount + 1u
@@ -295,6 +297,7 @@ let transconfWrite (g: Gpu) (reg: int) (pipe: int) (v: uint32) =
         g.Put(reg, v ||| I915_TRANSCONF_STATE_BIT)
         if not ps.Enabled then
             Timing.enable g pipe g.CurNs
+            Dg2Display.onPipeEnable g pipe
             g.ActivePipes.Add pipe |> ignore
     else
         if ps.Enabled then Lint.onPipeOff g pipe

@@ -9,10 +9,13 @@
 ///   plug [KIND:MODE]             cable in, optionally another monitor of the same kind
 ///   replug [KIND:MODE]           unplug, 100 ms, plug
 ///   edid PRESET | edid-file PATH change the EDID silently (no pulse)
+///   long-hpd                     pulse HPD without unplugging the sink
 ///   irq-hpd [dev=0xNN]           DP IRQ_HPD short pulse (+DEVICE_SERVICE_IRQ_VECTOR)
 ///   link-loss                    sink drops lock, LINK_STATUS_UPDATED, IRQ_HPD
 ///   knobs k=v ...                sink/cable knobs (see LinkTypes.fs)
 ///   status                       log the sink state
+///   mst-unplug N                 MST dock: monitor out of downstream port N (CSN up request)
+///   mst-plug N [MODE]            MST dock: monitor into port N (MODE, else the last one there)
 ///   # NOTE                       a marker: only acknowledged (harnesses use
 ///                                it to tag the model log with guest steps)
 /// A trailing "sink=edp" targets the eDP panel (knobs/status/link-loss only).
@@ -29,12 +32,10 @@ let private ok (g: Gpu) (n: int) (cmd: string) (detail: string) =
 let private err (g: Gpu) (n: int) (cmd: string) (detail: string) =
     g.Log($"[vfio-fakegpu] ctl #{n} {cmd} -> error {detail}")
 
-let mutable private ctlSeq = 0
-
 /// Execute one command (caller holds the model lock).  Returns the ack line.
 let exec (g: Gpu) (line: string) =
-    ctlSeq <- ctlSeq + 1
-    let n = ctlSeq
+    g.ControlSequence <- g.ControlSequence + 1
+    let n = g.ControlSequence
     // "CMD # note": the note is only echoed in the ack (harness markers)
     let cmd = line.Trim()
     let body = match cmd.IndexOf '#' with -1 -> cmd | i -> cmd.Substring(0, i).Trim()
@@ -74,17 +75,13 @@ let exec (g: Gpu) (line: string) =
             else
                 Hpd.unplug g k
                 okr "cable out"
+        | [ "plug" ], Some k when k.Connected -> okr ("already plugged: " + k.Spec.Kind + ":" + k.Spec.Name)
         | "plug" :: rest, Some k ->
-            (match rest with [ spec ] -> swap k spec | _ -> ())
-            if k.Connected then okr ("already plugged: " + k.Spec.Kind + ":" + k.Spec.Name)
-            else
-                k.Link.Clear()
-                k.Link.Lost <- false
-                k.Trained <- false
-                System.Array.Fill(k.Scdc, 0uy)
-                Tc.applyPortSel g tcSel
-                Hpd.plug g k
-                okr ("cable in: " + k.Spec.Kind + ":" + k.Spec.Name + (if g.Desc.HasTypeC then " on " + Tc.describe g else ""))
+            if k.Connected then failwith "unplug or replug to replace the connected monitor"
+            (match rest with [ spec ] -> swap k spec | [] -> () | _ -> failwith "usage: plug [KIND:MODE]")
+            Tc.applyPortSel g tcSel
+            Hpd.plug g k
+            okr ("cable in: " + k.Spec.Kind + ":" + k.Spec.Name + (if g.Desc.HasTypeC then " on " + Tc.describe g else ""))
         | "replug" :: rest, Some k ->
             // Validate the new monitor now (as plug does), not in the deferred step.
             let spec =
@@ -99,10 +96,6 @@ let exec (g: Gpu) (line: string) =
             g.Deferred.Add((g.CurNs + 100_000_000L, fun () ->
                 try
                     (match spec with Some sp -> swap k sp | None -> ())
-                    k.Link.Clear()
-                    k.Link.Lost <- false
-                    k.Trained <- false
-                    System.Array.Fill(k.Scdc, 0uy)
                     Tc.applyPortSel g tcSel
                     Hpd.plug g k
                 with e -> err g n cmd ("deferred plug failed: " + e.Message)))
@@ -115,6 +108,29 @@ let exec (g: Gpu) (line: string) =
             if data.Length < 128 || data.Length % 128 <> 0 then failwith "EDID must be a multiple of 128 bytes"
             k.Spec <- { k.Spec with Edid = data; Name = "file:" + Path.GetFileName path }
             okr $"edid from {path} ({data.Length} bytes, no pulse)"
+        | [ "mst-unplug"; n ], Some k when Mst.isMst k ->
+            Mst.setPort g k (int n) None |> ignore
+            okr $"port {n} unplugged"
+        | "mst-plug" :: n :: rest, Some k when Mst.isMst k ->
+            let b = Mst.branchOf k
+            let spec =
+                match rest with
+                | [ m ] -> Edid.external ("dp:" + m)
+                | [] ->
+                    match b.Ports |> Array.tryFind (fun p -> p.Num = int n) with
+                    | Some p when p.Last.IsSome -> p.Last.Value
+                    | Some _ -> failwith ("port " + n + " never had a monitor: give a MODE")
+                    | None -> failwith ("no port " + n)
+                | _ -> failwith "usage: mst-plug N [MODE]"
+            Mst.setPort g k (int n) (Some spec) |> ignore
+            okr $"port {n} plugged {spec.Name}"
+        | ("mst-plug" | "mst-unplug") :: _, Some _ -> errr "no MST dock on the port (--ext-sink mst:...)"
+        | [ "long-hpd" ], Some k ->
+            if not k.Connected then errr "sink unplugged"
+            else
+                Hpd.longHpd g k
+                okr "long pulse"
+        | "irq-hpd" :: _, Some k when not k.Connected -> errr "sink unplugged"
         | "irq-hpd" :: rest, Some k ->
             if k.Spec.Kind = "hdmi" then failwith "IRQ_HPD is a DisplayPort signal"
             for r in rest do
@@ -122,10 +138,8 @@ let exec (g: Gpu) (line: string) =
                 | [| "dev"; v |] -> k.Link.DevIrq <- k.Link.DevIrq ||| byte (ModelOptions.parseInt v)
                 | [| "link"; v |] -> k.Link.LinkIrq <- k.Link.LinkIrq ||| byte (ModelOptions.parseInt v)
                 | _ -> failwith ("bad irq-hpd argument " + r)
-            if not k.Connected then errr "sink unplugged"
-            else
-                Hpd.irqHpd g k
-                okr $"short pulse (dev_irq=0x{k.Link.DevIrq:x2} link_irq=0x{k.Link.LinkIrq:x2})"
+            Hpd.irqHpd g k
+            okr $"short pulse (dev_irq=0x{k.Link.DevIrq:x2} link_irq=0x{k.Link.LinkIrq:x2})"
         | _ -> errr "unknown command"
     with ex -> errr ex.Message
     reply.Value

@@ -2765,6 +2765,10 @@ static void xhci_reset(DeviceState *dev)
         xhci->intr[i].erdp_low = 0;
         xhci->intr[i].erdp_high = 0;
 
+        /* An ERDP write while the guest disposes of its old event ring
+         * must not raise EHB against the previous producer position. */
+        xhci->intr[i].er_start = 0;
+        xhci->intr[i].er_size = 0;
         xhci->intr[i].er_ep_idx = 0;
         xhci->intr[i].er_pcs = 1;
         xhci->intr[i].ev_buffer_put = 0;
@@ -3407,8 +3411,16 @@ static void xhci_wakeup_endpoint(USBBus *bus, USBEndpoint *ep,
         DPRINTF("%s: oops, no slot for dev %d\n", __func__, ep->dev->addr);
         return;
     }
+    /* Device readiness can retry an active transfer, but it is not a
+     * guest doorbell. In particular, a status change between Stop Endpoint
+     * and Set TR Dequeue Pointer must leave the endpoint stopped. */
+    int epid = xhci_find_epid(ep);
+    XHCIEPContext *epctx = xhci->slots[slotid - 1].eps[epid - 1];
+    if (!epctx || epctx->state != EP_RUNNING) {
+        return;
+    }
     prev_engaged = xhci_engage_reentrancy_guard(xhci);
-    xhci_kick_ep(xhci, slotid, xhci_find_epid(ep), stream);
+    xhci_kick_ep(xhci, slotid, epid, stream);
     xhci_restore_reentrancy_guard(xhci, prev_engaged);
 }
 

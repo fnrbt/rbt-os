@@ -1,0 +1,9 @@
+# ADL-P GT frequency under GuC SLPC and RC6 under GuC control (GUCRC), i915
+# at its defaults.  *reset entries force GPU resets (igt_force_gpu_reset): allow_hang.  Owner: G2.
+i915_pm_freq_api@freq-basic-api
+i915_pm_freq_api@freq-reset allow_hang
+i915_pm_freq_api@freq-reset-multiple allow_hang
+i915_pm_rps@waitboost
+i915_pm_rps@reset allow_hang
+i915_pm_rc6_residency@rc6-accuracy
+i915_pm_rc6_residency@rc6-fence

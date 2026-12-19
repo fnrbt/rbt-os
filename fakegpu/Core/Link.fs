@@ -7,8 +7,9 @@
 ///   the training pattern on the wire (TPS1/2/3/4, idle, normal);
 /// - the analog drive actually programmed into the PHY lanes: combo PHY
 ///   PORT_TX_DW2/DW4/DW7 (swing select, cursor coefficients, N scalar) or
-///   Dekel DKL_TX_DPCNTL0/1 (vswing, de-emphasis, preshoot), decoded back to
-///   (voltage swing, pre-emphasis) levels via the buffer translation tables
+///   Dekel DKL_TX_DPCNTL0/1 (vswing, de-emphasis, preshoot) or Synopsys
+///   SNPS_PHY_TX_EQ (main, pre, post), decoded back to (voltage swing,
+///   pre-emphasis) levels via the buffer translation tables
 ///   of the platform (intel_ddi_buf_trans.c).  Anything else is noise to the
 ///   receiver: no clock recovery.
 ///
@@ -41,8 +42,13 @@ let ddiLanes (v: uint32) =
     | 0u -> 1 | 1u -> 2 | 3u -> 4 | 4u -> 3 | _ -> 0
 
 /// The transcoder driving `port` (TRANS_DDI_FUNC_CTL port select, TGL: port+1).
+/// MST: several transcoders select the port; the primary one (whose DP_TP_CTL
+/// is enabled) runs the link.
 let transcoderOf (g: Gpu) (port: int) =
-    [ 0..3 ] |> List.tryFind (fun t -> (g.U32(I915_TRANS_DDI_FUNC_CTL t) >>> 27) &&& 0xFu = uint32 (port + 1))
+    let on = [ 0..3 ] |> List.filter (fun t -> (g.U32(I915_TRANS_DDI_FUNC_CTL t) >>> 27) &&& 0xFu = uint32 (port + 1))
+    match on |> List.tryFind (fun t -> g.U32(0x60540 + 0x1000 * t) &&& (1u <<< 31) <> 0u) with
+    | Some t -> Some t
+    | None -> List.tryHead on
 
 /// DP_TP_CTL (TGL+: per transcoder).
 let dpTpCtl (t: int) = 0x60540 + 0x1000 * t
@@ -55,7 +61,9 @@ let sourcePattern (g: Gpu) (port: int) =
         if v &&& (1u <<< 31) = 0u then None
         else
             match (v >>> 8) &&& 7u with
-            | 0u -> Some 1 | 1u -> Some 2 | 4u -> Some 3 | 5u -> Some 4 | _ -> Some 0
+            | 0u -> Some 1 | 1u -> Some 2 | 4u -> Some 3 | 5u -> Some 4
+            | 2u | 3u -> Some 0
+            | _ -> None
     | None -> None
 
 // ------------------------------------------------ PHY drive decoding ----
@@ -76,6 +84,8 @@ let private comboTables : (string * int[][]) list =
       t "adlp_edp_hbr2" [ [|0x4; 0x50; 0x38; 0x00; 0x07|]; [|0x4; 0x58; 0x35; 0x00; 0x0A|]; [|0x4; 0x60; 0x34; 0x00; 0x0B|]; [|0x4; 0x6A; 0x32; 0x00; 0x0D|]; [|0x4; 0x5E; 0x38; 0x00; 0x07|]; [|0x4; 0x61; 0x36; 0x00; 0x09|]; [|0x4; 0x6B; 0x34; 0x00; 0x0B|]; [|0x4; 0x69; 0x39; 0x00; 0x06|]; [|0x4; 0x73; 0x37; 0x00; 0x08|]; [|0x4; 0x7A; 0x38; 0x00; 0x07|] ]
       t "icl_dp_hbr2_edp_hbr3" [ [|0xA; 0x35; 0x3F; 0x00; 0x00|]; [|0xA; 0x4F; 0x37; 0x00; 0x08|]; [|0xC; 0x71; 0x2F; 0x00; 0x10|]; [|0x6; 0x7F; 0x2B; 0x00; 0x14|]; [|0xA; 0x4C; 0x3F; 0x00; 0x00|]; [|0xC; 0x73; 0x34; 0x00; 0x0B|]; [|0x6; 0x7F; 0x2F; 0x00; 0x10|]; [|0xC; 0x6C; 0x3C; 0x00; 0x03|]; [|0x6; 0x7F; 0x35; 0x00; 0x0A|]; [|0x6; 0x7F; 0x3F; 0x00; 0x00|] ]
       t "icl_edp_hbr2" [ [|0x0; 0x7F; 0x3F; 0x00; 0x00|]; [|0x8; 0x7F; 0x38; 0x00; 0x07|]; [|0x1; 0x7F; 0x33; 0x00; 0x0C|]; [|0x9; 0x7F; 0x31; 0x00; 0x0E|]; [|0x8; 0x7F; 0x3F; 0x00; 0x00|]; [|0x1; 0x7F; 0x38; 0x00; 0x07|]; [|0x9; 0x7F; 0x35; 0x00; 0x0A|]; [|0x1; 0x7F; 0x3F; 0x00; 0x00|]; [|0x9; 0x7F; 0x38; 0x00; 0x07|]; [|0x9; 0x7F; 0x3F; 0x00; 0x00|] ]
+      // TGL-UP3/UP4 (tigerlake_uy) DP above 2.7 GHz
+      t "tgl_uy_dp_hbr2" [ [|0xA; 0x35; 0x3F; 0x00; 0x00|]; [|0xA; 0x4F; 0x36; 0x00; 0x09|]; [|0xC; 0x60; 0x32; 0x00; 0x0D|]; [|0xC; 0x7F; 0x2D; 0x00; 0x12|]; [|0xC; 0x47; 0x3F; 0x00; 0x00|]; [|0xC; 0x6F; 0x36; 0x00; 0x09|]; [|0x6; 0x7D; 0x32; 0x00; 0x0D|]; [|0x6; 0x60; 0x3C; 0x00; 0x03|]; [|0x6; 0x7F; 0x34; 0x00; 0x0B|]; [|0x6; 0x7F; 0x3F; 0x00; 0x00|] ]
       // HOBL (eDP high-efficiency mode): one fixed drive for every level.
       t "tgl_edp_hbr2_hobl" [ for _ in 0..9 -> [|0x6; 0x7F; 0x3F; 0x00; 0x00|] ] ]
 
@@ -90,14 +100,9 @@ let private dklTables : (string * int[][]) list =
 /// Combo PHY MMIO base per enum phy (A, B, C, D, E).
 let private comboPhyBase = [| 0x162000; 0x6C000; 0x160000; 0x161000; 0x16B000 |]
 
-/// The PHY behind a port: Choice1Of2 combo base / Choice2Of2 TC index (0-based).
-let phyOf (g: Gpu) (port: int) =
-    // ADL-S: port A = PHY A, TC1..TC4 (ports D..G) = PHY B..E; ADL-P:
-    // ports A, B = PHY A, B, ports D..G = Type-C TC1..TC4 (Platform.fs).
-    match Platform.phyOfPort g.Desc port with
-    | Platform.Combo phy -> Some(Choice1Of2 comboPhyBase.[phy])
-    | Platform.TypeC tc -> Some(Choice2Of2 tc)
-    | Platform.Snps _ | Platform.NoPort -> None      // SNPS PHY link model: G6 (DG2)
+/// dg2_snps_trans (i915): TX_EQ main and post fields in DP level order.
+let private snpsCoefficients =
+    [| 25, 0; 32, 6; 35, 10; 43, 17; 35, 0; 45, 8; 48, 14; 47, 0; 55, 7; 62, 0 |]
 
 let private find (tables: (string * int[][]) list) (row: int[]) =
     tables |> List.tryPick (fun (_, rows) -> rows |> Array.tryFindIndex (fun r -> r = row))
@@ -112,17 +117,17 @@ let tbtTunnel (g: Gpu) (port: int) =
 /// (vswing, pre-emphasis) levels the receiver sees on `lane`, None = not a
 /// valid drive setting (unprogrammed / garbage PHY registers).
 let driveLevel (g: Gpu) (port: int) (lane: int) : (int * int) option =
-    match phyOf g port with
-    | Some(Choice2Of2 _) when tbtTunnel g port -> Some(0, 0)
-    | Some(Choice1Of2 b) ->
-        let ln = b + 0x880 + lane * 0x100
+    match Platform.phyOfPort g.Desc port with
+    | Platform.TypeC _ when tbtTunnel g port -> Some(0, 0)
+    | Platform.Combo phy ->
+        let ln = comboPhyBase.[phy] + 0x880 + lane * 0x100
         let dw2 = g.U32(ln + 8)
         let dw4 = g.U32(ln + 16)
         let dw7 = g.U32(ln + 28)
         let swing = int (((dw2 >>> 15) &&& 1u) <<< 3 ||| ((dw2 >>> 11) &&& 7u))
         let row = [| swing; int ((dw7 >>> 24) &&& 0x7Fu); int (dw4 &&& 0x3Fu); int ((dw4 >>> 6) &&& 0x3Fu); int ((dw4 >>> 12) &&& 0x3Fu) |]
         find comboTables row |> Option.map (fun i -> levelOf.[i])
-    | Some(Choice2Of2 tc) ->
+    | Platform.TypeC tc ->
         // Two TX per lane pair: DKL_TX_DPCNTL0 (TX1 = lane 2ln) / DPCNTL1 (TX2 = lane 2ln+1), bank = ln.
         let bank = lane / 2
         let off = if lane % 2 = 0 then 0x2C0 else 0x2C4
@@ -131,7 +136,16 @@ let driveLevel (g: Gpu) (port: int) (lane: int) : (int * int) option =
             let row = [| int (v &&& 7u); int ((v >>> 13) &&& 0x1Fu); int ((v >>> 8) &&& 0x1Fu) |]
             find dklTables row |> Option.map (fun i -> levelOf.[i])
         | _ -> None
-    | None -> None
+    | Platform.Snps phy ->
+        let eq = g.U32(0x168300 + 0x1000 * phy + 0x10 * lane)
+        if eq &&& (0x3Fu <<< 2) <> 0u then None       // DP 8b/10b table has zero pre-cursor
+        else
+            let main = int ((eq >>> 18) &&& 0x3Fu)
+            let post = int ((eq >>> 10) &&& 0x3Fu)
+            snpsCoefficients
+            |> Array.tryFindIndex (fun (m, p) -> m = main && p = post)
+            |> Option.map (fun i -> levelOf.[i])
+    | _ -> None
 
 // ----------------------------------------------------- receiver caps ----
 
@@ -175,10 +189,11 @@ let private log (g: Gpu) (k: DpSink) (msg: string) =
         k.Link.LastLog <- line
         g.Log line
 
-let private dropLock (k: DpSink) =
-    let l = k.Link
-    for i in 0..3 do l.Cr.[i] <- false; l.Eq.[i] <- false
-    l.Aligned <- false
+/// A restarted transmitter or new link configuration needs fresh CR/EQ.
+let invalidate (k: DpSink) =
+    k.Trained <- false
+    k.Link.Clear()
+    k.Link.LastPattern <- 0
 
 /// Re-evaluate the receiver's lock state (on every status read and on
 /// training-pattern / lane-set writes).
@@ -190,19 +205,24 @@ let evaluate (g: Gpu) (k: DpSink) =
     let tps = int (k.Dpcd.[0x102] &&& 0x0Fuy)
     let configOk =
         validRate bw && bw <= maxRate k && (lanes = 1 || lanes = 2 || lanes = 4) && lanes <= maxLanes k
+    let phy = Platform.phyOfPort g.Desc s.Port
+    let phyOk =
+        match phy with
+        | Platform.Snps p -> configOk && s.Lanes = lanes && Dg2Display.dpClockKHz g p = int bw * 27000
+        | _ -> s.Lanes >= lanes
     let crCable = not ((k.Knobs.FailRate > 0uy && bw >= k.Knobs.FailRate)
                        || (k.Knobs.FailLanesAbove > 0 && lanes > k.Knobs.FailLanesAbove))
-    if not k.Connected || not s.Driving || not configOk || l.Lost || s.Lanes < lanes then
-        dropLock k
-        if k.Trained && (not s.Driving || not k.Connected) then k.Trained <- false
+    if not k.Connected || not s.Driving || not configOk || not phyOk || l.Lost || s.Pattern.IsNone then
+        invalidate k
     elif tps = 0 then
         // Normal operation: the lock from training holds while the source
         // keeps the link up (trained rate / lanes, DDI buffer on).
-        let ok = k.Trained
+        let ok = k.Trained && s.Pattern = Some 0
         for i in 0..3 do
             l.Cr.[i] <- ok && i < lanes
             l.Eq.[i] <- ok && i < lanes
         l.Aligned <- ok
+        l.LastPattern <- 0
     else
         let level i = driveLevel g s.Port i
         let swingOk i =
@@ -237,13 +257,15 @@ let evaluate (g: Gpu) (k: DpSink) =
         else
             // Channel equalisation: TPS2 / TPS3 / TPS4 (DPCD value 7).
             let want = match tps with 2 -> 2 | 3 -> 3 | 7 -> 4 | _ -> -1
+            let snps = match phy with Platform.Snps _ -> true | _ -> false
             let patOk =
                 want > 0 && srcPattern = want
                 && (want <> 3 || tps3 k) && (want <> 4 || tps4 k)
+                && (not snps || bw < 0x1Euy || want = 4)
             let eqCable = not (k.Knobs.FailEqRate > 0uy && bw >= k.Knobs.FailEqRate)
             let needPe = if bw >= k.Knobs.PreEmphFromRate then k.Knobs.MinPreEmph else 0
             for i in 0..3 do
-                let cr = i < lanes && swingOk i
+                let cr = i < lanes && (not snps || l.Cr.[i]) && swingOk i
                 l.Cr.[i] <- cr
                 let eq =
                     cr && patOk && eqCable
@@ -265,10 +287,11 @@ let evaluate (g: Gpu) (k: DpSink) =
                 let khz = int bw * 27000
                 log g k $"trained rate=0x{bw:x2} ({khz} kHz) lanes={lanes} tps{want} levels={lvs}"
             elif not all then
+                k.Trained <- false
                 let note = if eqCable then "" else " (cable fails EQ at this rate)"
                 let t3, t4 = tps3 k, tps4 k
                 log g k $"EQ not done: rate=0x{bw:x2} lanes={lanes} dpcd_tps={tps} src_pattern={srcPattern} tps3={t3} tps4={t4} min_preemph={needPe}{note}"
-    l.LastPattern <- tps
+        l.LastPattern <- tps
 
 /// DPCD link status block 0x202..0x207 (after evaluate).
 let statusByte (k: DpSink) (a: int) =
@@ -289,9 +312,7 @@ let onDpcdWrite (g: Gpu) (k: DpSink) (a: int) (v: byte) =
     match a with
     | 0x100 | 0x101 ->
         // LINK_BW_SET / LANE_COUNT_SET: a new link configuration.
-        k.Trained <- false
-        k.Link.Lost <- false
-        dropLock k
+        invalidate k
     | 0x102 ->
         if v &&& 0x0Fuy = 1uy then k.Link.Lost <- false     // a new training clears a forced loss
         evaluate g k
@@ -302,8 +323,7 @@ let onDpcdWrite (g: Gpu) (k: DpSink) (a: int) (v: byte) =
 let loseLink (g: Gpu) (k: DpSink) =
     k.Link.Lost <- true
     k.Link.StatusUpdated <- true
-    k.Trained <- false
-    dropLock k
+    invalidate k
     log g k "link lost (forced)"
 
 let describe (g: Gpu) (k: DpSink) =

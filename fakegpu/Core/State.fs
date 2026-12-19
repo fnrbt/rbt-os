@@ -67,18 +67,26 @@ type DpSink(spec: Edid.SinkSpec, isEdp: bool) =
     member val EdidOffset = 0 with get, set
     /// Cable plugged in (HPD live status; see Hpd.fs / Control.fs).
     member val Connected = true with get, set
+    /// Invalidates pending pin transitions across a cable change or reset.
+    member val HpdEpoch = 0 with get, set
     /// Sink side of the DP main link (Link.fs) and cable/sink knobs.
     member val Link = LinkState()
     member val Knobs = SinkKnobs()
     /// HDMI 2.0 SCDC registers (I2C 0x54 on DDC).
     member val Scdc : byte[] = Array.zeroCreate 256
     member this.Reset() =
+        this.HpdEpoch <- this.HpdEpoch + 1
         Array.fill this.Dpcd 0 this.Dpcd.Length 0uy
         this.Trained <- false
         this.EdidSegment <- 0
         this.EdidOffset <- 0
         this.Link.Clear()
         this.Link.Lost <- false
+        this.Link.StatusUpdated <- false
+        this.Link.DevIrq <- 0uy
+        this.Link.LinkIrq <- 0uy
+        this.Link.LastPattern <- 0
+        this.Link.LastLog <- ""
         Array.fill this.Scdc 0 this.Scdc.Length 0uy
 
 /// All mutable model state (Python: attributes of VfioUserFakeGpu).  Every
@@ -134,8 +142,15 @@ type Gpu(opts: ModelOptions, log: string -> unit) =
     /// Dekel PHY register banks (tc 0..3, bank, offset) -> value: each PHY
     /// is a 4 KiB MMIO window selected by HIP_INDEX_REG (intel_dkl_phy.c).
     member val Dkl = SortedDictionary<int, uint32>()
+    /// TGL: TC-cold blocked through pcode (TGL_PCODE_TCCOLD block request,
+    /// i915's TC_cold_off power well), Tc.fs.
+    member val TcColdBlocked = false with get, set
+    /// Cx0 (C10/C20) PHY lane registers, key Cx0.key port lane addr (Cx0.fs).
+    member val Cx0 = Dictionary<int, byte>()
     member val Sync = obj ()
     member _.Log(line: string) = log line
+    member val ControlSequence = 0 with get, set
+    member val OnSinkUnplug : DpSink -> unit = ignore with get, set
     member _.Bars = bars
     member _.Bar0 : SparseMem = bars.[0].Value
     member val Config : byte[] = Array.zeroCreate 4096

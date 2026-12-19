@@ -134,18 +134,19 @@ let testShims () =
     // QGV point 0 of the ADL-S DDR4 board (PowerMgmt.qgvPoints): DDR4-2133, tRP=tRCD=15
     checkEq "pcu qgv" 0x0F0F0040u (h.R32 0x138128)
 
-let auxXferH (h: Harness) (tx: byte[]) =
+let private auxXferAt (h: Harness) (reg: int) (tx: byte[]) =
     let padded = Array.append tx (Array.zeroCreate (20 - tx.Length))
     for i in 0..4 do
         let v = (uint32 padded.[i*4] <<< 24) ||| (uint32 padded.[i*4+1] <<< 16) ||| (uint32 padded.[i*4+2] <<< 8) ||| uint32 padded.[i*4+3]
-        h.W32(0x64014 + i * 4, v)
-    h.W32(0x64010, (1u <<< 31) ||| (uint32 tx.Length <<< 20))
-    let ctl = h.R32 0x64010
+        h.W32(reg + 4 + i * 4, v)
+    h.W32(reg, (1u <<< 31) ||| (uint32 tx.Length <<< 20))
+    let ctl = h.R32 reg
     let n = int ((ctl >>> 20) &&& 0x1Fu)
     let raw = [| for i in 0..4 do
-                   let v = h.R32(0x64014 + i * 4)
+                   let v = h.R32(reg + 4 + i * 4)
                    yield! [| byte (v >>> 24); byte (v >>> 16); byte (v >>> 8); byte v |] |]
     ctl, raw.[0 .. n - 1]
+let auxXferH h tx = auxXferAt h 0x64010 tx
 let auxXfer h tx = auxXferH h tx
 
 let testIrqChain () =
@@ -305,6 +306,141 @@ let testAux () =
     h.W32(0x64314, (uint32 padded.[0] <<< 24) ||| (uint32 padded.[3]))
     h.W32(0x64310, (1u <<< 31) ||| (4u <<< 20))
     check "aux tc1 done" (h.R32 0x64310 &&& (1u <<< 30) <> 0u)
+
+let private testDg2Dp () =
+    let argv = Array.append canonicalArgv [| "--platform"; "dg2"; "--ext-sink"; "dp:1280x720" |]
+    let h = Harness(fun _ -> { ModelOptions.parse argv with DisableTimers = true })
+    let aux tx = auxXferAt h 0x64110 tx |> snd     // AUX B, not the eDP sink
+    let train pattern = aux [| 0x80uy; 0x01uy; 0x02uy; 0uy; pattern |] |> ignore
+    let status () = aux [| 0x90uy; 0x02uy; 0x02uy; 2uy |]
+    let pll div div2 =
+        h.W32(0x46014, 0u)
+        h.W32(0x169004, div)
+        h.W32(0x16901C, div2)
+        h.W32(0x169008, 0x40000001u)
+        h.W32(0x46014, 1u <<< 31)
+        h.W32(0x169004, div ||| (1u <<< 31))
+    let width lanes =
+        h.W32(0x60400, (2u <<< 27) ||| (2u <<< 24) ||| (uint32 (lanes - 1) <<< 1))
+        h.W32(0x64100, (1u <<< 31) ||| (uint32 (lanes - 1) <<< 1))
+    let source pat = h.W32(0x60540, (1u <<< 31) ||| (pat <<< 8))
+    let config bw lanes = aux [| 0x80uy; 0x01uy; 0x00uy; 1uy; bw; 0x80uy ||| lanes |] |> ignore
+    width 2
+    source 0u                                                   // TPS1
+    h.W32(0x169300, 25u <<< 18)
+    h.W32(0x169310, 25u <<< 18)
+    config 0x0Auy 2uy
+    pll 0x2B000000u 0x20B8u                                      // HBR2 is not the announced HBR
+    train 0x21uy
+    checkEq "DG2 DP rejects the wrong MPLLB rate" [| 0uy; 0uy; 0uy; 0uy |] (status ())
+    pll 0x2B000020u 0x20B8u                                      // HBR
+    width 4
+    checkEq "DG2 DP rejects a width mismatch" [| 0uy; 0uy; 0uy; 0uy |] (status ())
+    width 2
+    h.W32(0x169310, 25u <<< 2)                                    // right number, wrong TX_EQ field
+    checkEq "DG2 DP only locks a correctly programmed lane" [| 0uy; 1uy; 0uy; 0uy |] (status ())
+    h.W32(0x169310, 25u <<< 18)
+    checkEq "DG2 DP recovers both lanes" [| 0uy; 0x11uy; 0uy; 0uy |] (status ())
+    source 1u                                                   // TPS2
+    train 0x22uy
+    source 3u                                                   // normal stream
+    train 0uy
+    checkEq "DG2 DP is aligned after exiting training" [| 0uy; 0x77uy; 0uy; 1uy |] (status ())
+    h.W32(0x64100, 0u)
+    width 2
+    checkEq "DG2 DP cannot regain lock just by restarting DDI B" [| 0uy; 0uy; 0uy; 0uy |] (status ())
+    let hbrTrain () =
+        source 0u
+        train 0x21uy
+        source 1u
+        train 0x22uy
+        source 3u
+        train 0uy
+        checkEq "DG2 DP regains lock after CR and EQ" [| 0uy; 0x77uy; 0uy; 1uy |] (status ())
+    hbrTrain ()
+    h.W32(0x60540, 0u)
+    source 3u
+    checkEq "DG2 DP must retrain after the pattern generator stops" [| 0uy; 0uy; 0uy; 0uy |] (status ())
+    hbrTrain ()
+    pll 0x2B000020u 0x20B8u
+    checkEq "DG2 DP loses lock across a PLL stop and restart without AUX reads" [| 0uy; 0uy; 0uy; 0uy |] (status ())
+
+    // HBR2 x2 uses TPS3; HBR3 x1 uses TPS4 and must meet the sink's EQ request.
+    for (bw, lanes, div, div2, pat, dpcdPat, lockBits) in
+        [ (0x14uy, 2uy, 0x2B000000u, 0x20B8u, 4u, 0x23uy, 0x77uy)
+          (0x1Euy, 1uy, 0x28000000u, 0x2124u, 5u, 0x07uy, 0x07uy) ] do
+        h.Model.Control "knobs max-rate=0x1e min-preemph=1" |> ignore
+        width (int lanes)
+        pll div div2
+        h.W32(0x169300, 25u <<< 18)
+        h.W32(0x169310, 25u <<< 18)
+        config bw lanes
+        source pat
+        train dpcdPat
+        checkEq "DG2 DP cannot enter EQ without clock recovery" 0uy (status ()).[1]
+        source 0u
+        train 0x21uy
+        source 1u                                               // wrong EQ pattern
+        train dpcdPat
+        checkEq "DG2 DP wrong EQ pattern cannot align" 0uy (status ()).[3]
+        source pat
+        checkEq "DG2 DP insufficient pre-emphasis cannot align" 0uy (status ()).[3]
+        h.W32(0x169300, (32u <<< 18) ||| (6u <<< 10))
+        h.W32(0x169310, (32u <<< 18) ||| (6u <<< 10))
+        source 1u
+        checkEq "DG2 DP good drive cannot substitute the pattern" 0uy (status ()).[3]
+        if bw = 0x1Euy then
+            source 4u
+            train 0x23uy
+            checkEq "DG2 HBR3 rejects TPS3 even with matching source and sink" 0uy (status ()).[3]
+        source pat
+        train dpcdPat
+        checkEq "DG2 DP equalized at the advertised rate and width" [| 0uy; lockBits; 0uy; 1uy |] (status ())
+        source 3u
+        train 0uy
+        checkEq "DG2 DP holds normal stream lock" [| 0uy; lockBits; 0uy; 1uy |] (status ())
+
+    // DDI-B has a south HPD wire. A short pulse begun on the old cable
+    // must not finish on the new one, or carry the old receiver's DPCD/IRQ state.
+    let pin = 1u <<< 17
+    h.W32(0xC4030, 8u <<< 4)
+    h.W32(0xC4004, ~~~pin)
+    h.Model.Control "irq-hpd dev=0x4" |> ignore
+    checkEq "DG2 DDI-B live low during IRQ" 0u (h.R32 0xC4000 &&& pin)
+    h.Model.Control "unplug" |> ignore
+    let ctl, _ = auxXferAt h 0x64110 [| 0x90uy; 0uy; 0uy; 0uy |]
+    check "DG2 cable out breaks AUX connectivity" (ctl &&& DP_AUX_CH_CTL_TIME_OUT_ERROR <> 0u)
+    h.Model.Control "irq-hpd dev=0x4" |> ignore
+    h.Model.Control "plug dp:1920x1080" |> ignore
+    h.AdvanceTo(h.Now + 5_000_000L)
+    checkEq "DG2 cable in reasserts HPD" pin (h.R32 0xC4000 &&& pin)
+    checkEq "DG2 new cable only has a long pulse" 0x20u (h.R32 0xC4030 &&& 0x30u)
+    checkEq "DG2 DDI-B pulse is routed to SDE" pin (h.R32 0xC4008 &&& pin)
+    checkEq "DG2 new cable has no old service IRQ" [| 0uy; 0uy |] (aux [| 0x90uy; 2uy; 1uy; 0uy |])
+    checkEq "DG2 new cable has no inherited link config" [| 0uy; 0uy; 0uy |] (aux [| 0x90uy; 1uy; 0uy; 1uy |])
+    checkEq "DG2 new cable does not inherit receiver lock" [| 0uy; 0uy; 0uy; 0uy |] (status ())
+    let edidData offset =
+        aux [| 0x40uy; 0uy; 0x50uy; 0uy; offset |] |> ignore
+        let data = aux [| 0x50uy; 0uy; 0x50uy; 0uy |]
+        aux [| 0x10uy; 0uy; 0x50uy |] |> ignore
+        data
+    checkEq "DG2 new monitor exposes the EDID for 1920 pixels" [| 0uy; 0x80uy |] (edidData 56uy)
+    h.W32(0xC4030, 0xA0u)                                      // keep B enabled, W1C B long
+    h.W32(0xC4008, pin)
+    h.Model.Control "edid 1024x768" |> ignore
+    checkEq "DG2 EDID write alone does not signal HPD" 0u (h.R32 0xC4008 &&& pin)
+    h.Model.Control "long-hpd" |> ignore
+    h.AdvanceTo(h.Now + 5_000_000L)
+    checkEq "DG2 connected display-change pulse leaves HPD high" pin (h.R32 0xC4000 &&& pin)
+    checkEq "DG2 connected display-change pulse requests re-detection" 0x20u (h.R32 0xC4030 &&& 0x30u)
+    checkEq "DG2 new EDID has the 1024-pixel DTD" [| 0uy; 0x41uy |] (edidData 58uy)
+
+    let sink = h.Model.State.Ext.Value
+    let edid = sink.Spec.Edid
+    sink.Spec <- { sink.Spec with Edid = Array.concat [ edid; Array.zeroCreate 128; Array.create 128 0x5Auy ] }
+    aux [| 0x40uy; 0uy; 0x30uy; 0uy; 1uy |] |> ignore
+    checkEq "DG2 EDID reads the selected E-DDC segment before STOP" [| 0uy; 0x5Auy |] (edidData 0uy)
+    checkEq "DG2 next EDID probe reads the base block after STOP" [| 0uy; 0xFFuy |] (edidData 1uy)
 
 /// Fill guest RAM at `ram` with a gradient fb, map it in GGTT at ggttPage.
 let setupFb (h: Harness) (ram: byte[]) (ramBase: uint64) (ggttPage: int) (pages: int) =
@@ -490,8 +626,8 @@ let testThreads () =
 ///   0 rcs HWSP, 1 bcs HWSP, 2-3 ctx A (PPHWSP, state), 4-5 ctx B, 6 ctx C(bcs),
 ///   7 ctx C state, 8 ring A, 9 ring B, 10 ring C, 11 scratch,
 ///   12 PML4, 13 PDP, 14 PD, 15 PT, 32.. PPGTT pages (VA 0 = page 32).
-type GtRig() =
-    let h = Harness()
+type GtRig(?platform: string) =
+    let h = Harness(fun o -> { o with Platform = defaultArg platform o.Platform })
     let ramBase = 0x20000000UL
     let pages = 128
     let ram = h.Dma.Map(ramBase, pages * 4096)
@@ -556,6 +692,36 @@ let MI_USER_INT = 0x02u <<< 23
 let sdiGgtt (a: uint32) (v: uint32) = [| (0x20u <<< 23) ||| (1u <<< 22) ||| 2u; a; 0u; v |]
 let sdiPp (a: uint32) (v: uint32) = [| (0x20u <<< 23) ||| 2u; a; 0u; v |]
 let bbStart (ppgtt: bool) (a: uint32) = [| (0x31u <<< 23) ||| (if ppgtt then 1u <<< 8 else 0u) ||| 1u; a; 0u |]
+
+let testSpinnerFastForward () =
+    // An IGT-style spinner (ARB_CHECK, NOOPs, COND_BBE on a CPU-written dword,
+    // BB_START back to itself) for 2 s of engine time: whole iterations are
+    // skipped, so the result must equal per-iteration execution (3 counted
+    // commands per 84 ns iteration: ARB 21 + 16 NOOPs 16 + COND_BBE 24 +
+    // BB_START 23), and the spinner still ends when the CPU writes BBE.
+    let r = GtRig()
+    let loopVa = 0x1000u
+    let spin = Array.concat [ [| MI_ARB_CHECK |]; Array.create 16 MI_NOOP
+                              [| (0x36u <<< 23) ||| (1u <<< 21) ||| 2u; MI_BBE; 0x1800u; 0u |]
+                              bbStart true loopVa ]
+    spin |> Array.iteri (fun i v -> r.VaPut (int loopVa + 4 * i) v)
+    r.VaPut 0x1800 0xFFFFFFFFu
+    let ring = Array.concat [ bbStart true loopVa; [| MI_NOOP |]; sdiGgtt (r.Ga 11) 0xAu ]
+    r.Ring 8 ring
+    r.Image 3 8 0 (ring.Length * 4)
+    r.Submit 0x2000 (r.Desc 2 1) 0UL
+    r.Run 1_000L
+    let e = (Execlists.state r.H.Model.State).Engs.[0]
+    let c0 = e.Cmds
+    let sw = Diagnostics.Stopwatch.StartNew()
+    r.Run 2_000_000_000L
+    let iters = (e.Cmds - c0) / 3L
+    check "spin ff: still spinning" (r.Get 11 0 = 0u && e.Active)
+    check ($"spin ff: iterations {iters} ~ 2 s / 84 ns") (abs (iters - 2_000_000_000L / 84L) < 2_000_000_000L / 84L / 100L)
+    check ($"spin ff: fast ({sw.ElapsedMilliseconds} ms)") (sw.ElapsedMilliseconds < 20_000L)
+    r.VaPut 0x1800 MI_BBE
+    r.Run 1_000_000L
+    checkEq "spin ff: ends on the CPU's BBE" 0xAu (r.Get 11 0)
 
 let testGt () =
     // 1. Ring with SDI + PIPE_CONTROL + USER_INTERRUPT; promote/complete CSB; IIR selector handshake.
@@ -707,6 +873,39 @@ let testGt () =
     r.Run 200_000L
     checkEq "A done after cond bbe" 0xAu (r.Get 11 0)
 
+    // 5b. Timeslice resubmission with a merged request (i915_pm_rps@waitboost): A is spinning,
+    //     the driver appends a request to A's ring, writes the new tail into A's image and
+    //     submits [B, A].  A is preempted at ARB_CHECK; the save must not write the stale
+    //     RING_TAIL over the driver's tail, so A (restored from port1) runs the merged request.
+    let r = GtRig()
+    let loopVa = 0x1000u
+    let spin = Array.concat [ [| MI_ARB_CHECK |]; Array.create 16 MI_NOOP
+                              [| (0x36u <<< 23) ||| (1u <<< 21) ||| 2u; MI_BBE; 0x1800u; 0u |]
+                              bbStart true loopVa ]
+    spin |> Array.iteri (fun i v -> r.VaPut (int loopVa + 4 * i) v)
+    r.VaPut 0x1800 0xFFFFFFFFu
+    let ringA = Array.concat [ bbStart true loopVa; [| MI_NOOP |]; sdiGgtt (r.Ga 11) 0xAu ]
+    let req2 = Array.concat [ sdiGgtt (r.Ga 11 + 8u) 0xCu; [| MI_NOOP; MI_NOOP |] ]
+    r.Ring 8 (Array.append ringA req2)
+    r.Image 3 8 0 (ringA.Length * 4)
+    let ringB = Array.concat [ sdiGgtt (r.Ga 11 + 4u) 0xBu; [| MI_NOOP; MI_NOOP |] ]
+    r.Ring 9 ringB
+    r.Image 5 9 0 (ringB.Length * 4)
+    let dA = r.Desc 2 1
+    r.Submit 0x2000 dA 0UL
+    r.Run 200_000L
+    checkEq "merge: A spinning" 0u (r.Get 11 0)
+    let newTail = uint32 ((ringA.Length + req2.Length) * 4)
+    r.Put 3 7 newTail                                  // execlists_update_context
+    r.Submit 0x2000 (r.Desc 4 2) dA
+    r.Run 200_000L
+    checkEq "merge: B ran" 0xBu (r.Get 11 1)
+    checkEq "merge: image tail kept across the preemption save" newTail (r.Get 3 7)
+    r.VaPut 0x1800 MI_BBE
+    r.Run 200_000L
+    checkEq "merge: A's first request done" 0xAu (r.Get 11 0)
+    checkEq "merge: merged request ran" 0xCu (r.Get 11 2)
+
     // 6. Invalid instruction -> EIR, CS master error irq, engine hung; GDRST engine reset recovers.
     let r = GtRig()
     let h = r.H
@@ -750,6 +949,35 @@ let testTlbInv () =
     checkEq "tlb gfx done" 0u (h.R32 0xCED8)
     checkEq "tlb blt done" 0u (h.R32 0xCEE4)
     checkEq "tlb vd done" 0u (h.R32 0xCEDC)
+
+let testVcsGprNonpriv () =
+    // Unprivileged (PPGTT) batch on vcs0: the CS GPRs at engine base + 0x600 are
+    // user state (iHD's encode status counter runs MI_MATH on them), both by
+    // absolute address and through the MMIO remap bit; RING_TAIL stays privileged.
+    let r = GtRig()
+    let h = r.H
+    let vcs = 0x1C0000
+    let lri (reg: uint32) (v: uint32) = [| (0x22u <<< 23) ||| 1u; reg; v |]
+    let lriRemap (reg: uint32) (v: uint32) = [| (0x22u <<< 23) ||| (1u <<< 19) ||| 1u; reg; v |]
+    h.W32(vcs + 0x80, 0x104000u)
+    h.W32(vcs + 0x23B0, 0x40u)                                // HUC_STATUS2 (engine-relative 0x23B0)
+    let srmRemap (reg: uint32) (va: uint32) = [| (0x24u <<< 23) ||| (1u <<< 19) ||| 2u; reg; va; 0u |]
+    let bb = Array.concat [ lri (uint32 vcs + 0x600u) 0x1234u
+                            srmRemap 0x23B0u 0x300u
+                            lriRemap 0x620u 0x5678u
+                            lri (uint32 vcs + 0x34u) 0x40u
+                            [| MI_BBE |] ]
+    bb |> Array.iteri (fun i v -> r.VaPut (0x1000 + 4 * i) v)
+    let ring = Array.append (bbStart true 0x1000u) [| MI_NOOP |]
+    r.Ring 8 ring
+    r.Image 3 8 0 16
+    r.Submit vcs (r.Desc 2 6) 0UL
+    r.Run 100_000L
+    checkEq "vcs nonpriv gpr0 written" 0x1234u (h.R32 (vcs + 0x600))
+    checkEq "vcs nonpriv gpr4 written (remap)" 0x5678u (h.R32 (vcs + 0x620))
+    check "vcs nonpriv RING_TAIL dropped" (h.R32 (vcs + 0x34) <> 0x40u)
+    // CS-relative offsets cover the engine's 16 KiB range (HuC block at +0x2000)
+    checkEq "vcs srm remap HUC_STATUS2" 0x40u (r.VaGet 0x300)
 
 /// ../gpu backend kernel q_global_id (IntelBackendTests): c[i] = a[i] * 3 + workgroupX,
 /// local size 64 (4 SIMD16 threads), bindings a = BTI 0, c = BTI 1; per-thread CURBE
@@ -989,6 +1217,323 @@ let testGucMmio () =
     checkEq "mmio CLIENT_SOFT_RESET: success" 0xF0000000u (r &&& 0xF0000000u)
     let r = send 0x7777u
     check "mmio unknown action: GuC failure reply" (r >>> 31 = 1u && (r >>> 28) &&& 7u <> 7u)
+
+let testMtlStolen () =
+    let baseAddr = 0x28000000UL
+    let h = Harness(fun o -> { o with Platform = "mtl"; StolenMb = 128; StolenBase = baseAddr })
+    let local = h.Dma.Map(baseAddr + 0x20000UL, 4096)
+    let sys = h.Dma.Map(0x12340000UL, 4096)
+    // i915/mtl: BAR2+0x820000 is stolen+0x20000, even if a CT ring
+    // occupies that GGTT VA. A different GGTT VA maps those stolen bytes.
+    h.W64(I915_GGTT_BASE + 8 * 0x820, 0x12340001UL)
+    h.W64(I915_GGTT_BASE + 8 * 0x133F, 0x0020000000820003UL)
+    let bytes = [| 0x55uy; 0xAAuy; 0xBBuy; 0xCCuy |]
+    h.M.BarWrite(2, 0x820010UL, bytes, 0, 4)
+    let mem = (Execlists.state h.Model.State).Mem
+    checkEq "MTL LMEMBAR reaches DSM, never the aliased system GGTT buffer" (0x55uy, 0uy, 0xCCBBAA55u)
+        (local.[16], sys.[16], mem.Read32(Ppgtt.Ggtt, 0x133F010UL))
+    mem.Write32(Ppgtt.Ggtt, 0x133F010UL, 0xCAFEF00Du)
+    h.M.BarRead(2, 0x820010UL, bytes, 0, 4)
+    checkEq "MTL local GGTT writes visible through BAR2" 0xCAFEF00Du (BitConverter.ToUInt32(bytes, 0))
+    h.W64(I915_GGTT_BASE + 8 * 0x1340, 0x8800003UL)
+    h.W64(I915_GGTT_BASE + 8 * 0x1341, 0x7FF003UL)
+    checkEq "MTL LM PTE outside DSM rejected" (false, false)
+        (h.Model.State.Ggtt.ContainsKey 0x1340L, h.Model.State.Ggtt.ContainsKey 0x1341L)
+
+let testMtlMediaGuC () =
+    // gen12_emit_aux_table_inv. All media contexts wait on GSI-relative
+    // registers; native engine addresses remain in the shared MMIO range.
+    for engine, aux in [ 0x1C0000, 0x384218u; 0x1D0000, 0x384298u; 0x1C8000, 0x384238u ] do
+        let media = GtRig("mtl")
+        let inv = [| 0x11020001u; aux; 1u; 0x0E01C003u; 0u; aux; 0u; 0u |]
+        let ring = Array.append inv (sdiGgtt (media.Ga 11) aux)
+        media.Ring 8 ring
+        media.Image 3 8 0 (ring.Length * 4)
+        media.Submit engine (media.Desc 2 1) 0UL
+        media.Run 100_000L
+        checkEq $"MTL AUX invalidation releases engine 0x{engine:x}" aux (media.Get 11 0)
+    let r = GtRig("mtl")
+    let h = r.H
+    // A CSS header at the HuC partition offset observed in mtl_huc_gsc.bin.
+    let css = [| 6u; 0xE1u; 0x10000u; 0u; 0x8086u; 0u; 0x4C1u; 96u; 96u; 1u |]
+    css |> Array.iteri (fun i v -> r.Put 20 (0x5C0 / 4 + i) v)
+    r.Ring 22 css
+    let dma gt src flags =
+        h.W32(gt + 0xC300, src)
+        h.W32(gt + 0xC308, if flags = 0x11u then 0x2000u else 0u)
+        h.W32(gt + 0xC30C, 0x70000u)
+        h.W32(gt + 0xC310, 4096u)
+        h.W32(gt + 0xC314, (flags <<< 16) ||| flags)
+    let media = 0x380000
+    dma media (r.Ga 20 + 0x5C0u) 0x201u
+    dma 0 (r.Ga 22) 0x11u
+    checkEq "MTL simultaneous HuC/GuC uploads" (0x201u, 0x11u) (h.R32 0x38C314, h.R32 0xC314)
+    r.Run 100_000L
+    checkEq "MTL uploads clear START_DMA only" (0x200u, 0x10u) (h.R32 0x38C314, h.R32 0xC314)
+    h.W32(0x38C314, 0x02000000u)
+    dma media (r.Ga 23) 0x11u
+    r.Run 4_000_000L
+    let ready = 0x8001F0ECu
+    checkEq "MTL bad media CSS does not derail primary boot" (0xA0u, ready) (h.R32 0x38C000, h.R32 0xC000)
+    dma media (r.Ga 22) 0x11u
+    r.Run 4_000_000L
+    checkEq "MTL both GuCs ready" (ready, ready) (h.R32 0x38C000, h.R32 0xC000)
+    let ring () =
+        h.W32(0x190304, 1u)
+        r.Run 10_000L
+    h.W32(0x190240, 0x7777u)
+    h.W32(0x190310, 0x4000u)
+    ring ()
+    checkEq "MTL media HuC action and response stay on GT1" (1u, 0u, 0xF0000000u, 0x7777u)
+        (h.R32 0x38C1DC, h.R32 0xC1DC, h.R32 0x190310, h.R32 0x190240)
+    for key, value in
+        [ 0x0902u, r.Ga 25; 0x0903u, r.Ga 24; 0x0904u, 0x100u
+          0x0905u, r.Ga 27; 0x0906u, r.Ga 26; 0x0907u, 0x100u ] do
+        h.W32(0x190310, 0x0508u)
+        h.W32(0x190314, (key <<< 16) ||| 1u)
+        h.W32(0x190318, value)
+        ring ()
+    h.W32(0x190310, 0x4509u)
+    h.W32(0x190314, 1u)
+    ring ()
+    h.W32(0x190038, 0x80000000u)
+    h.W32(0x1900E8, 0x8000u)
+    r.Ring 25 [| 0x11220001u; 0x550Au; 0x33440001u; 0x550Au |]
+    r.Put 24 1 2u
+    ring ()
+    checkEq "MTL masked media CT advances without asserting IRQ" (0x11220001u, 0u) (r.Get 27 0, h.R32 0x190018)
+    h.W32(0x1900E8, 0x80000000u)
+    r.Put 24 1 4u
+    ring ()
+    h.W32(0x190018, 0x01000000u)
+    checkEq "MTL unclaimed media IRQ relatches" (0x33440001u, 0x01000000u) (r.Get 27 2, h.R32 0x190018)
+    h.W32(0x190070, 0x01000000u)
+    checkEq "MTL MGUC identifies as OTHER instance 16" 0x81048000u (h.R32 0x190060)
+    h.W32(0x190060, 1u <<< 31)
+    h.W32(0x190018, 0x01000000u)
+    // Linux submits GSC firmware + HECI via its pinned OTHER context.
+    // boot1 = page 17, BPDT entry points at the RBEP directory on page 18.
+    r.Put 16 8 4096u
+    r.Put 16 9 8192u
+    r.Ring 17 [| 0x55AAu; 1u; 0u; 0u; 0u; 0u; 1u; 4096u; 4096u |]
+    r.Ring 18 [| 0x44504324u; 1u; 0x140102u; 0x50454252u; 0u |]
+    r.Ring 20 [| 0x44504324u; 1u; 0x140102u; 0x50435548u; 0u; 0x5F637568u; 0x7766u; 0u; 0x5C0u; 4096u; 0u |]
+    r.Ring 28 [| 0xA578875Au; 0x10007u; 0u; 0u; 0u; 0u; 40u; 0u; 0u; 0x4230u |]
+    r.Ring 30 [| 0xA578875Au; 0x10011u; 0u; 0u; 0u; 0u; 64u; 0u; 0u
+                 0x40003u; 0x3Fu; 0u; 12u; r.Ga 20; 0u; 8192u |]
+    h.W32(0x190044, 1u)
+    h.W32(0x1900F4, 0xFFFFFFFEu)
+    let cmds =
+        [| 0x40400002u; r.Ga 16; 0u; 0x80000002u // truncated firmware region
+           0x40000006u; r.Ga 28; 0u; 40u; r.Ga 9; 0u; 4096u; 0u
+           0x40400002u; r.Ga 16; 0u; 0x80000003u
+           0x40000006u; r.Ga 28; 0u; 40u; r.Ga 10; 0u; 52u; 0u // undersized reply
+           0x40000006u; r.Ga 28; 0u; 40u; r.Ga 29; 0u; 4096u; 0u
+           0x40000006u; r.Ga 30; 0u; 64u; r.Ga 31; 0u; 4096u; 0u
+           0x01000000u; MI_NOOP |]
+    r.Ring 8 cmds
+    r.Image 3 8 0 (4 * cmds.Length)
+    let submit =
+        [| 12u; 0x20004502u; 1u; 4099u; 5u; 1u; 0u; 0u; 0u; 0u; 0u; r.Ga 2; 0u
+           3u; 0x20001001u; 4099u; 1u |]
+    submit |> Array.iteri (fun i v -> r.Put 25 (4 + i) v)
+    r.Put 24 1 (4u + uint32 submit.Length)
+    ring ()
+    r.Run 100_000L
+    checkEq "MTL GSC rejects truncated image and short output" (0u, 0u) (r.Get 9 0, r.Get 10 0)
+    checkEq "MTL GSC boot and MKHI cv1.0 over media CT" (0x200u, 0xA578875Au, 56u, 0xC230u, 0x10000u)
+        (h.R32 0x116C40, r.Get 29 0, r.Get 29 6, r.Get 29 9, r.Get 29 10)
+    checkEq "MTL GSC HuC response and completion" (0x80000u, 52u, 0x3Fu, 0u)
+        (h.R32 0x116C68, r.Get 31 6, r.Get 31 10, r.Get 31 11)
+    h.W32(0x190070, 1u <<< 31)
+    checkEq "MTL GSCCS OTHER instance 6 interrupt" 0x80640001u (h.R32 0x190060)
+    dma media (r.Ga 22) 0x11u
+    h.W32(0x38941C, 1u)
+    r.Run 4_000_000L
+    checkEq "MTL full GT1 reset cancels pending DMA and drops HuC, keeps GT0" (1u, 0u, 0u, ready)
+        (h.R32 0x38C000, h.R32 0x38C314, h.R32 0x38C1DC, h.R32 0xC000)
+
+let testMtlGuC () =
+    testMtlStolen ()
+    testMtlMediaGuC ()
+    let h = Harness(fun o -> { o with Platform = "mtl"; HwLint = true })
+    checkEq "MTL GMD_ID graphics/media/display" (0x03118004u, 0x03400008u, 0x03800008u)
+        (h.R32 0xD8C, h.R32 0x380D8C, h.R32 0x510A0)
+    h.W32(0xA188, 0x00010001u)
+    h.W32(0x38A188, 0x00010001u)
+    h.W32(0x38A618, 0x00010001u)
+    checkEq "MTL forcewake on both GTs" (1u, 1u, 1u) (h.R32 0xDFC, h.R32 0x380DFC, h.R32 0x380DF8)
+    h.W32(0x38A188, 0x00010000u)
+    checkEq "MTL media forcewake release" (1u, 0u) (h.R32 0xDFC, h.R32 0x380DFC)
+    h.W32(0x10100C, 0u)
+    h.W32(0x389140, 0u)
+    h.W32(0x913C, 0u)
+    checkEq "MTL display present" (1u <<< 9) (h.R32 0x10100C)
+    h.W32(0x51004, 0u)
+    checkEq "MTL CDCLK PLL strapped to 38.4 MHz" 2u (h.R32 0x51004 >>> 29)
+    checkEq "MTL VCS0/2 + VECS0 only on media GT" (0u, 0x10005u) (h.R32 0x9140, h.R32 0x389140)
+    checkEq "MTL geometry, compute, EU pairs GT0" (0xFFu, 0xFFu, 0xFFu)
+        (h.R32 0x913C, h.R32 0x9144, h.R32 0x9134)
+    checkEq "MTL geometry, compute, EU pairs GT1" (0xFF00u, 0xFF00u, 0xFFu)
+        (h.R32 0x38913C, h.R32 0x389144, h.R32 0x389134)
+    checkEq "MTL media timestamp clock" 0xEu (h.R32 0x380D00)
+    h.W32(0x38C340, 0u)
+    h.W32(0x38C050, 0u)
+    checkEq "MTL WOPCM pre-locked on both GTs" (0x200001u, 0xD0001u, 0x104003u, 0xD0001u)
+        (h.R32 0xC340, h.R32 0xC050, h.R32 0x38C340, h.R32 0x38C050)
+    checkEq "MTL MCR semaphore independent per GT" (1u, 0u, 1u) (h.R32 0xFD0, h.R32 0xFD0, h.R32 0x380FD0)
+    h.W32(0xFD0, 1u)
+    checkEq "MTL MCR releases only the addressed GT" (1u, 0u) (h.R32 0xFD0, h.R32 0x380FD0)
+    h.W32(0x1A0D0, 0x00010001u)
+    h.W32(0x11A0D0, 0x00010001u)
+    checkEq "MTL CCS0/GSC ready to reset" (2u, 2u) (h.R32 0x1A0D0, h.R32 0x11A0D0)
+    // i915 gen6_hw_domain_reset polls the GSI-relative GDRST, not RESET_CTL.
+    h.W32(0x2030, 8u)
+    h.W32(0x1A030, 32u)
+    h.W32(0x1C0030, 16u)
+    h.W32(0x1D0030, 24u)
+    h.W32(0x38941C, 1u <<< 5)
+    checkEq "MTL VCS0 reset leaves VCS2 running" (0u, 0u, 24u)
+        (h.R32 0x38941C, h.R32 0x1C0030, h.R32 0x1D0030)
+    (Guc.state h.Model.State).Running <- true
+    h.W32(0x38941C, 1u)
+    checkEq "MTL full GT1 reset preserves GT0 ring and GuC" (0u, 0u, 8u, true)
+        (h.R32 0x38941C, h.R32 0x1D0030, h.R32 0x2030, (Guc.state h.Model.State).Running)
+    h.W32(0x1C0030, 16u)
+    h.W32(0x941C, 1u)
+    checkEq "MTL reset clears CCS0 with render" 0u (h.R32 0x1A030)
+    checkEq "MTL full GT0 reset preserves GT1 ring" (0u, 0u, 16u, false)
+        (h.R32 0x941C, h.R32 0x2030, h.R32 0x1C0030, (Guc.state h.Model.State).Running)
+    let adl = Harness()
+    adl.W32(0x38941C, 1u)
+    checkEq "ADL has no second GT reset" 1u (adl.R32 0x38941C)
+    adl.W32(0x1C0030, 16u)
+    adl.W32(0x941C, 1u)
+    checkEq "ADL full reset includes media" 0u (adl.R32 0x1C0030)
+    h.W32(0x38CEDC, 0x00040004u)
+    h.W32(0x38CEE0, 0x00010001u)
+    h.W32(0x38CF04, 2u)
+    checkEq "MTL GT1 VD/VE masked requests, unmasked GSC ignored" (4u, 1u, 0u)
+        (h.R32 0x38CEDC, h.R32 0x38CEE0, h.R32 0x38CF04)
+    h.W32(0x38CF04, 0x00020002u)
+    h.W32(0xCF04, 0x00010001u)
+    checkEq "MTL GSC and compute invalidations independent" (2u, 1u) (h.R32 0x38CF04, h.R32 0xCF04)
+    h.AdvanceTo(h.Now + Gt.TLB_INV_NS)
+    checkEq "MTL GT1 invalidations complete" (0u, 0u, 0u)
+        (h.R32 0x38CEDC, h.R32 0x38CEE0, h.R32 0x38CF04)
+
+    // Host configures both CT rings through the GuC doorbell, then sends the
+    // blocking SET_ENG_UTIL_BUFF request that i915 needs during MTL probe.
+    let ramBase = 0x20000000UL
+    let ram = h.Dma.Map(ramBase, 4096)
+    let ggtt = 0x100000u
+    h.W64(I915_GGTT_BASE + int (ggtt >>> 12) * 8, ramBase ||| (3UL <<< 52) ||| 1UL)
+    let put off (v: uint32) = BitConverter.TryWriteBytes(ram.AsSpan(off, 4), v) |> ignore
+    let get off = BitConverter.ToUInt32(ram, off)
+    let scratch = Guc.GEN11_SOFT_SCRATCH0
+    let ringDoorbell () =
+        h.W32(Guc.GEN11_GUC_HOST_INTERRUPT, 1u)
+        h.AdvanceTo(h.Now + 10_000L)
+    (Guc.state h.Model.State).Running <- true
+    let h2gDesc, h2gBuf, g2hDesc, g2hBuf = 0, 0x100, 0x800, 0x900
+    for key, value in
+        [ 0x0902u, ggtt + uint32 h2gBuf; 0x0903u, ggtt + uint32 h2gDesc; 0x0904u, 0x100u
+          0x0905u, ggtt + uint32 g2hBuf; 0x0906u, ggtt + uint32 g2hDesc; 0x0907u, 0x100u ] do
+        h.W32(scratch, 0x0508u)
+        h.W32(scratch + 4, (key <<< 16) ||| 1u)
+        h.W32(scratch + 8, value)
+        ringDoorbell ()
+    h.W32(scratch, 0x4509u)
+    h.W32(scratch + 4, 1u)
+    ringDoorbell ()
+    let master = I915_GEN11_GFX_MSTR_IRQ
+    let tile = Irq.DG1_MSTR_TILE_INTR
+    let enable = I915_GEN11_MASTER_IRQ_BIT
+    let gtBank = 0x190018
+    let gucBit = 1u <<< Guc.INTR_BIT
+    h.W32(Guc.GUC_SG_INTR_ENABLE, Guc.GUC_INTR_GUC2HOST <<< 16)
+    h.W32(master, enable)
+    let request pos fence =
+        put (h2gBuf + 4 * pos) ((fence <<< 16) ||| 3u)
+        put (h2gBuf + 4 * (pos + 1)) 0x550Au
+        put (h2gBuf + 4 * (pos + 2)) (ggtt + 0xC00u)
+        put (h2gBuf + 4 * (pos + 3)) 0u
+        put (h2gDesc + 4) (uint32 (pos + 4))
+        ringDoorbell ()
+    request 0 0x1234u
+    checkEq "MTL CT reply despite master disabled" (4u, 2u, 0x12340001u, 0xF0000000u)
+        (get h2gDesc, get (g2hDesc + 4), get g2hBuf, get (g2hBuf + 4))
+    checkEq "MTL GFX_MSTR is status only; tile shows pending with MSI disabled" (1u, 1u, 0)
+        (h.R32 master, h.R32 tile, h.Irq.Count)
+    h.W32(tile, enable)
+    checkEq "MTL tile re-enable delivers pending GuC MSI" (enable ||| 1u, 1) (h.R32 tile, h.Irq.Count)
+    h.W32(master, h.R32 master)
+    checkEq "MTL GFX_MSTR ack leaves pending GT level" (enable ||| 1u, 1) (h.R32 tile, h.Irq.Count)
+    h.W32(tile, 0u)
+    h.W32(0x190070, gucBit)
+    checkEq "MTL GT selects the GuC interrupt identity" 0x80048000u (h.R32 0x190060)
+    h.W32(0x190060, 1u <<< 31)
+    h.W32(gtBank, gucBit)
+    put g2hDesc 2u
+    h.W32(tile, enable)
+    checkEq "MTL GT ack clears tile pending without extra MSI" (0u, enable, 1) (h.R32 master, h.R32 tile, h.Irq.Count)
+    request 4 0x1235u
+    checkEq "MTL next CT request advances GT and signals a new MSI" (8u, 4u, 0x12350001u, 0xF0000000u, 2)
+        (get h2gDesc, get (g2hDesc + 4), get (g2hBuf + 8), get (g2hBuf + 12), h.Irq.Count)
+    // guc_send_invalidate_tlb: the waiter key is independent of the CT fence.
+    for pos, target, seqno in [ 8, 0u, 0x12345678u; 12, 3u, 0xABCDu ] do
+        let off = h2gBuf + 4 * pos
+        let reply = g2hBuf + int (get (g2hDesc + 4)) * 4
+        put off 0x12360003u
+        put (off + 4) 0x20007000u
+        put (off + 8) seqno
+        put (off + 12) (0x80000000u ||| target)
+        put (h2gDesc + 4) (uint32 (pos + 4))
+        ringDoorbell ()
+        checkEq "MTL GuC TLB done event, no fast-request reply" (2u, 0x90007001u, seqno, reply + 12)
+            (get reply, get (reply + 4), get (reply + 8), g2hBuf + int (get (g2hDesc + 4)) * 4)
+    // Linux emits CMD_3DSTATE_MESH_CONTROL on the Xe-LPG RCS before
+    // the context breadcrumb. A Gen12.0 decoder halts before the store.
+    let r = GtRig("mtl")
+    let ring = Array.append [| 0x78770003u; 0u; 0u; 0u; 0u; MI_NOOP |] (sdiGgtt (r.Ga 11) 0x5Au)
+    r.Ring 8 ring
+    r.Image 3 8 0 (ring.Length * 4)
+    r.Submit 0x2000 (r.Desc 2 1) 0UL
+    r.Run 100_000L
+    checkEq "MTL RCS reaches post-mesh breadcrumb" 0x5Au (r.Get 11 0)
+    // A >255-dword binder packet crosses a GSM page boundary. A store
+    // through the last new mapping must be visible before the next unbind.
+    let r = GtRig("mtl")
+    let first = 0x1FF
+    let count = 130
+    let last = first + count - 1
+    let update = (0x23u <<< 23)
+    let bind = Array.zeroCreate<uint32> (2 + count * 2)
+    bind.[0] <- update ||| uint32 (count * 2)
+    bind.[1] <- uint32 first <<< 12
+    bind.[2] <- 0x1234001u
+    bind.[3] <- 1u
+    bind.[2 * count] <- 0x2000B001u
+    let ring = Array.concat [ bind; sdiGgtt (uint32 last <<< 12) 0xA55Au; [| update ||| 2u; uint32 last <<< 12; 0u; 0u |] ]
+    r.Ring 10 ring
+    r.Image 7 10 0 (ring.Length * 4)
+    r.Submit 0x22000 (r.Desc 6 3) 0UL
+    r.Run 100_000L
+    let g = r.H.Model.State
+    checkEq "MTL MI_UPDATE_GTT stores full PTE in GSM" 0x101234001UL (g.Bar0.ReadU64(int64 (I915_GGTT_BASE + 8 * first)))
+    checkEq "MTL BCS store through bound GGTT" 0xA55Au (r.Get 11 0)
+    checkEq "MTL MI_UPDATE_GTT keeps first translation" 0x101234000UL g.Ggtt.[int64 first]
+    check "MTL MI_UPDATE_GTT unbinds last page" (not (g.Ggtt.ContainsKey(int64 last)))
+    let r = GtRig("mtl")
+    [| update ||| 2u; 0x200000u; 0x1234001u; 0u; MI_BBE |]
+    |> Array.iteri (fun i v -> r.VaPut (0x1000 + 4 * i) v)
+    r.Ring 8 (Array.append (bbStart true 0x1000u) [| MI_NOOP |])
+    r.Image 3 8 0 16
+    r.Submit 0x2000 (r.Desc 2 1) 0UL
+    r.Run 100_000L
+    checkEq "MTL unprivileged batch cannot bind GGTT" (1u, false)
+        (r.H.R32 0x20B0 &&& 1u, r.H.Model.State.Ggtt.ContainsKey 0x200L)
+    check "MTL GGTT PAT bits accepted" (h.Logs |> Seq.exists (fun l -> l.Contains "ggtt_pte_reserved_bits") |> not)
 
 let testCsDesync () =
     // Malformed command streams are linted (the CS still does what the dwords say).
@@ -1446,6 +1991,119 @@ let testDsc () =
     for _ in 1 .. 2 do h.NextVblank() |> ignore
     check "dsc picture" (h.Logs |> Seq.exists (fun l -> l.Contains "dp sink: picture dsc=True fec=True"))
 
+/// A DSC eDP panel (--edp-knobs dsc=1): eDP 1.4, DSC caps, no FEC; judged
+/// on the transcoder that selects DDI A.
+let testDscEdp () =
+    let h = Harness(fun o -> { o with EdpKnobs = Some "dsc=1"; HwLint = true })
+    let st = h.Model.State
+    let e = st.Edp
+    let rd a = (Aux.responseFromG st e [| byte (0x90 ||| (a >>> 16)); byte (a >>> 8); byte a; 0uy |]).[1]
+    let wr a (v: byte) = Aux.responseFromG st e [| byte (0x80 ||| (a >>> 16)); byte (a >>> 8); byte a; 0uy; v |] |> ignore
+    checkEq "edp dsc rev 1.4" 0x03uy (rd 0x700)
+    checkEq "edp dsc supported" 1uy (rd 0x060)
+    checkEq "edp no fec" 0uy (rd 0x090)
+    let plain = Harness(fun o -> o)
+    checkEq "plain edp rev 1.1" 0x01uy ((Aux.responseFromG plain.Model.State plain.Model.State.Edp [| 0x90uy; 0x07uy; 0x00uy; 0uy |]).[1])
+    h.EnablePipeA()
+    h.W32(I915_TRANS_DDI_FUNC_CTL 0, (1u <<< 31) ||| (1u <<< 27))     // transcoder A -> DDI A (TGL+: no TRANSCODER_EDP)
+    h.W32(0x64000, 1u <<< 31)
+    h.W32(Dsc.dssCtl2 0, 1u <<< 31)
+    h.W32(0x60200, 1u <<< 24)                                         // PPS SDP on transcoder A
+    for _ in 1 .. 4 do h.NextVblank() |> ignore
+    check "edp dsc mismatch lint" (h.Logs |> Seq.exists (fun l -> l.Contains "DSC edp panel shows no picture"))
+    wr 0x160 1uy
+    for _ in 1 .. 2 do h.NextVblank() |> ignore
+    check "edp dsc picture" (h.Logs |> Seq.exists (fun l -> l.Contains "edp panel: picture dsc=True"))
+
+/// DP monitor with speakers (MODE-audio): base + CTA extension with basic
+/// audio, ADB and SADB; no HDMI VSDB.  Works for MST dock ports too.
+let testDpAudioEdid () =
+    let s = Edid.external "dp:2560x1440-audio"
+    checkEq "dp audio name" "2560x1440-audio" s.Name
+    checkEq "dp audio edid len" 256 s.Edid.Length
+    checkEq "dp audio ext count" 1uy s.Edid.[126]
+    checkEq "dp audio base csum" 0 (Array.sumBy int s.Edid.[0..127] % 256)
+    checkEq "dp audio ext csum" 0 (Array.sumBy int s.Edid.[128..255] % 256)
+    checkEq "dp audio cta tag" 0x02uy s.Edid.[128]
+    check "dp audio basic audio" (s.Edid.[131] &&& 0x40uy <> 0uy)
+    checkEq "dp audio adb" Edid.audioBlocks s.Edid.[132 .. 132 + Edid.audioBlocks.Length - 1]
+    check "dp audio no hdmi vsdb" (not (s.Edid.[132 .. 160] |> Array.windowed 3 |> Array.exists (fun w -> w = [| 0x03uy; 0x0Cuy; 0x00uy |])))
+    checkEq "dp audio digital DP input" 0xA5uy s.Edid.[20]
+    checkEq "dp no audio stays 128" 128 (Edid.external "dp:2560x1440").Edid.Length
+    let m = Edid.external "mst:2560x1440-audio+1920x1080"
+    checkEq "mst audio port spec" "2560x1440-audio+1920x1080" m.Name
+    check "bad suffix rejected" (try Edid.external "dp:2560x1440-speakers" |> ignore; false with _ -> true)
+
+let testMst () =
+    let h = Harness(fun o -> { o with ExtSink = Some "mst:2560x1440+1920x1080+-"; HwLint = true })
+    let st = h.Model.State
+    let k = st.Ext.Value
+    let rd a n =
+        let r = Aux.responseFromG st k [| byte (0x90 ||| (a >>> 16)); byte (a >>> 8); byte a; byte (n - 1) |]
+        r.[1..]
+    let wr a (v: byte[]) =
+        Aux.responseFromG st k (Array.append [| byte (0x80 ||| (a >>> 16)); byte (a >>> 8); byte a; byte (v.Length - 1) |] v) |> ignore
+    checkEq "mstm cap" 1uy (rd 0x021 1).[0]
+    checkEq "sink count" 2uy (rd 0x200 1).[0]
+    checkEq "branch dfp" 1uy (rd 0x005 1).[0]
+    wr 0x111 [| 7uy |]
+    // one request: chunks written 16 bytes at a time from 0x1000; the reply
+    // read back chunk by chunk (DOWN_REP_MSG_RDY, ack, next chunk).
+    let send (body: byte[]) =
+        for c in Mst.chunks false false 0 body do
+            for o in 0 .. 16 .. c.Length - 1 do wr (0x1000 + o) c.[o .. min (c.Length - 1) (o + 15)]
+        let msg = ResizeArray<byte>()
+        let mutable fin = false
+        let mutable guard = 0
+        while not fin && guard < 20 do
+            guard <- guard + 1
+            check "down rep ready" ((rd 0x2003 1).[0] &&& 0x10uy <> 0uy)
+            let hdr = rd 0x1400 16
+            let len = int hdr.[1] &&& 0x3F
+            check "rep hdr crc" (Mst.crc4 hdr 5 = (hdr.[2] &&& 0xFuy))
+            let all = Array.concat [ yield hdr; for o in 16 .. 16 .. 3 + len - 1 -> rd (0x1400 + o) (min 16 (3 + len - o)) ]
+            check "rep body crc" (Mst.crc8 all 3 (len - 1) = all.[3 + len - 1])
+            msg.AddRange(all.[3 .. 3 + len - 2])
+            fin <- hdr.[2] &&& 0x40uy <> 0uy
+            wr 0x2003 [| 0x10uy |]
+        msg.ToArray()
+    let la = send [| 0x01uy |]
+    checkEq "link address ack" 0x01uy la.[0]
+    checkEq "link address ports" 4uy la.[17]
+    checkEq "port1 sst sink" 0x31uy la.[20]
+    checkEq "port3 empty" 0x03uy la.[20 + 20 + 20]
+    let ep = send [| 0x10uy; 0x10uy |]
+    checkEq "enum path full pbn" 2560 ((int ep.[2] <<< 8) ||| int ep.[3])
+    let edid = send [| 0x22uy; 0x11uy; 0x50uy; 1uy; 0uy; 0uy; 0x50uy; 128uy |]
+    checkEq "remote i2c len" 128uy edid.[2]
+    check "port1 edid" (edid.[3 .. 130] = (Edid.external "dp:2560x1440").Edid.[0 .. 127])
+    let nk = send [| 0x22uy; 0x31uy; 0x50uy; 1uy; 0uy; 0uy; 0x50uy; 128uy |]
+    check "empty port nak" (nk.[0] = 0xA2uy)
+    let ap = send [| 0x11uy; 0x10uy; 1uy; 0x03uy; 0xE8uy |]
+    checkEq "allocate ack pbn" 1000 ((int ap.[3] <<< 8) ||| int ap.[4])
+    wr 0x2C0 [| 1uy |]
+    wr 0x1C0 [| 1uy; 1uy; 26uy |]
+    checkEq "payload table updated" 1uy (rd 0x2C0 1).[0]
+    checkEq "slot 1 vcpi" 1uy (rd 0x2C1 1).[0]
+    checkEq "slot 27 free" 0uy (rd 0x2DB 1).[0]
+    // ACT: VC_PAYLOAD_ALLOC on an MST transcoder of the port, DP_TP_CTL MST
+    k.Trained <- true
+    h.W32(0x60540, (1u <<< 31) ||| (1u <<< 27) ||| (3u <<< 8))
+    h.W32(I915_TRANS_DDI_FUNC_CTL 0, (1u <<< 31) ||| (st.ExtDdiSelect <<< 27) ||| (3u <<< 24))
+    h.W32(0x60544, 1u <<< 24)
+    checkEq "act not sent yet" 0u (h.R32 0x60544 &&& (1u <<< 24))
+    h.W32(I915_TRANS_DDI_FUNC_CTL 0, (1u <<< 31) ||| (st.ExtDdiSelect <<< 27) ||| (3u <<< 24) ||| (1u <<< 8))
+    check "act sent" (h.R32 0x60544 &&& (1u <<< 24) <> 0u)
+    checkEq "act handled" 3uy (rd 0x2C0 1).[0]
+    // downstream unplug: CONNECTION_STATUS_NOTIFY up request
+    Mst.setPort st k 2 None |> ignore
+    check "up req ready" ((rd 0x2003 1).[0] &&& 0x20uy <> 0uy)
+    let up = Array.append (rd 0x1600 16) (rd 0x1610 8)
+    checkEq "csn type" 0x02uy up.[3]
+    checkEq "csn port" 0x20uy up.[4]
+    checkEq "csn unplugged" 0uy up.[21]
+    checkEq "sink count after unplug" 1uy (rd 0x200 1).[0]
+
 let testCrc () =
     let h = Harness()
     let ram = h.Dma.Map(0x400000UL, 1024 * 768 * 4)
@@ -1546,6 +2204,28 @@ let testAperture () =
     h2.M.BarRead(2, 0x40UL, b, 0, 1)
     checkEq "no-aperture plain" 9uy b.[0]
 
+let testWopcm () =
+    // GUC_WOPCM_SIZE / DMA_GUC_WOPCM_OFFSET: the first write latches and sets
+    // the lock / valid bit; later writes are ignored. i915 writes the size
+    // without bit 0 and verifies (size | LOCKED) on read-back.
+    let seed = IO.Path.Combine(__SOURCE_DIRECTORY__, "../../harness/reference/seed_laptop_edp1920x1080_tc1dp2560x1440.json")   // GOP-only handoff (display state only)
+    let cases =
+        [ "adl-s", (fun (o: ModelOptions) -> o)
+          "adl-p", (fun _ -> { ModelOptions.parse (Array.append canonicalArgv [| "--platform"; "adl-p" |]) with DisableTimers = true })
+          if IO.File.Exists seed then
+              "seed", (fun _ -> { ModelOptions.parse (Array.append canonicalArgv [| "--seed-state"; seed |]) with DisableTimers = true }) ]
+    for (name, f) in cases do
+        let h = Harness(f)
+        checkEq (name + " wopcm size reset") 0u (h.R32 0xC050)
+        h.W32(0xC050, 0x163000u)
+        checkEq (name + " wopcm size locks") 0x163001u (h.R32 0xC050)
+        h.W32(0xC050, 0x100000u)
+        checkEq (name + " wopcm size write-once") 0x163001u (h.R32 0xC050)
+        h.W32(0xC340, 0x200000u ||| 2u)
+        checkEq (name + " wopcm offset valid") 0x200003u (h.R32 0xC340)
+        h.W32(0xC340, 0x300000u)
+        checkEq (name + " wopcm offset write-once") 0x200003u (h.R32 0xC340)
+
 let testAdlp () =
     let adlpArgs extra = Array.concat [ canonicalArgv; [| "--platform"; "adl-p" |]; extra ]
     let o = ModelOptions.parse (adlpArgs [||])
@@ -1563,7 +2243,7 @@ let testAdlp () =
     checkEq "tbt pll lock" 0xC0000000u (h.R32 0x46020)
     // VBT
     let panel = h.Model.State.Edp.Spec
-    let vbt = Vbt.build panel None Vbt.onDdiB
+    let vbt = Vbt.build Platform.adlP panel None Vbt.onDdiB
     checkEq "vbt sig" "$VBT" (System.Text.Encoding.ASCII.GetString(vbt, 0, 4))
     checkEq "vbt checksum" 0 ((vbt |> Array.sumBy int) &&& 0xFF)
     checkEq "vbt size" (int (BitConverter.ToUInt16(vbt, 24))) vbt.Length
@@ -1622,7 +2302,7 @@ let testAdlp () =
     let (ed, _) = blocks.[27]
     checkEq "edp t1t3" 2000 (int (BitConverter.ToUInt16(vbt, ed + 10 * Vbt.PanelType)))
     // external HDMI on DDI B gets an EFP1 child
-    let vbt2 = Vbt.build panel (Some(Edid.external "hdmi:1920x1080")) Vbt.onDdiB
+    let vbt2 = Vbt.build Platform.adlP panel (Some(Edid.external "hdmi:1920x1080")) Vbt.onDdiB
     checkEq "efp child hdmi" 0x60D2 (int (BitConverter.ToUInt16(vbt2, 0x30 + 22 + 10 + 3 + 5 + 39 + 2)))
     // OpRegion written to guest memory at ASLS on first read of ASLS
     let addr = ModelOptions.opRegionAddr h.Model.State.Opts
@@ -1819,6 +2499,22 @@ let testDpt () =
 
 /// Runtime hot-plug on ADL-P Type-C ports: north DE HPD live/latch, TCSS and
 /// FIA status following the cable, and moving the cable between ports.
+/// IRQ_HPD on a real HPD wire (ADL-S DDI TC3, a native port): a ~1 ms low
+/// pulse, live reads low meanwhile, short pulse latched when it rises.
+let testIrqHpdWire () =
+    let h = Harness(fun _ -> { ModelOptions.parse (Array.append canonicalArgv [| "--ext-sink"; "dp:1920x1080" |]) with DisableTimers = true; HwLint = true })
+    let bit = 1u <<< 26
+    h.W32(0xC4034, 0x8u <<< 8)                          // SHOTPLUG_CTL_TC: TC3 detection on
+    h.W32(0xC4004, ~~~bit)                              // SDEIMR: unmask
+    h.W32(0xC400C, bit)                                 // SDEIER
+    checkEq "wire live" bit (h.R32 0xC4000 &&& bit)
+    let r = h.Model.Control "irq-hpd"
+    check ("wire irq-hpd ok: " + r) (r.StartsWith "ok")
+    checkEq "wire live low mid-pulse" 0u (h.R32 0xC4000 &&& bit)
+    h.AdvanceTo(h.Now + 2_000_000L)
+    checkEq "wire live back" bit (h.R32 0xC4000 &&& bit)
+    checkEq "wire short status" 0x100u (h.R32 0xC4034 &&& 0x300u)
+
 let testTcHotplug () =
     let mk (extra: string[]) =
         let argv = Array.concat [ canonicalArgv; [| "--platform"; "adl-p" |]; extra ]
@@ -1862,6 +2558,19 @@ let testTcHotplug () =
     checkEq "hp plug pin C" 3u (h.R32 0x163880 &&& 0xFu)
     h.AdvanceTo(h.Now + 5_000_000L)
     checkEq "hp plug iir" (1u <<< 16) (h.R32 0x44478 &&& (1u <<< 16))
+    // IRQ_HPD on DP-alt comes from the IOM (PD Attention VDM): live stays
+    // high throughout (i915 reads it once: intel_tc_port_handles_hpd_glitches)
+    h.W32(0x44478, 1u <<< 16)
+    h.W32(0x44038, h.R32 0x44038)
+    ok h "irq-hpd" |> ignore
+    checkEq "hp irq_hpd dp-alt live high" (1u <<< 16) (h.R32 0x44470 &&& (1u <<< 16))
+    h.AdvanceTo(h.Now + 500_000L)
+    checkEq "hp irq_hpd dp-alt live high mid-pulse" (1u <<< 16) (h.R32 0x44470 &&& (1u <<< 16))
+    h.AdvanceTo(h.Now + 2_000_000L)
+    checkEq "hp irq_hpd short status" 1u (h.R32 0x44038 &&& 3u)
+    checkEq "hp irq_hpd iir" (1u <<< 16) (h.R32 0x44478 &&& (1u <<< 16))
+    h.W32(0x44478, 1u <<< 16)
+    h.W32(0x44038, h.R32 0x44038)
     // addressing: wrong port, move while plugged, bad args
     err h "unplug port=tc2" |> ignore
     err h "plug port=tc2" |> ignore
@@ -1943,8 +2652,25 @@ let testBars () =
     let h2 = Harness(fun o -> { o with Bar32 = true })
     check "bar32" (h2.M.Bars |> List.forall (fun x -> not x.Is64 && not x.Prefetchable))
 
+/// Locate reference files at runtime, including for staged test binaries.
+let referenceFile (name: string) =
+    let rel = System.IO.Path.Combine("fakegpu", "harness", "reference", name)
+    let rec ancestors (d: string) =
+        if isNull d then [] else System.IO.Path.Combine(d, rel) :: ancestors (System.IO.Path.GetDirectoryName d)
+    let cands =
+        [ match System.Environment.GetEnvironmentVariable "FAKEGPU_REF" with
+          | null | "" -> ()
+          | d -> yield System.IO.Path.Combine(d, name)
+          yield! ancestors (System.IO.Path.GetFullPath System.Environment.CurrentDirectory)
+          yield! ancestors (System.IO.Path.GetFullPath System.AppContext.BaseDirectory)
+          yield System.IO.Path.GetFullPath(System.IO.Path.Combine(__SOURCE_DIRECTORY__, "../../harness/reference", name)) ]
+    match cands |> List.tryFind System.IO.File.Exists with
+    | Some f -> f
+    | None -> failwith ("reference file " + name + " not found; set FAKEGPU_REF to fakegpu/harness/reference. Tried: " + String.concat ", " cands)
+
 let testStolenSeed () =
-    let seed = System.IO.Path.Combine(__SOURCE_DIRECTORY__, "../../harness/reference/seed_gop_1024x768.json")
+    let seed = referenceFile "seed_gop_1024x768.json"
+    check "missing seed is an error" (try ModelOptions.parse (Array.append canonicalArgv [| "--seed-state"; seed + ".missing" |]) |> ignore; false with e -> e.Message.Contains(seed + ".missing"))
     let o = ModelOptions.parse (Array.append canonicalArgv [| "--seed-state"; seed |])
     checkEq "seed adopts stolen mb" 128 o.StolenMb
     checkEq "seed adopts stolen base" 0x28000000UL o.StolenBase
@@ -1959,9 +2685,260 @@ let testStolenSeed () =
     let h2 = Harness(fun o -> { o with StolenMb = 128; StolenBase = 0x28000000UL; SeedState = Some seed })
     checkEq "recorded base pte" 0x28000000UL h2.Model.State.Ggtt.[0x602L]
     // dumps record the stolen config
-    let path = "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackB/state_stolen_test.json"
-    h.M.DumpState path
-    checkEq "dump stolen roundtrip" (Some(128, 0x30000000UL)) (ModelOptions.seedStolen path)
+    let path = System.IO.Path.Combine(System.Environment.CurrentDirectory, System.IO.Path.GetRandomFileName())
+    try
+        h.M.DumpState path
+        checkEq "dump stolen roundtrip" (Some(128, 0x30000000UL)) (ModelOptions.seedStolen path)
+    finally
+        if System.IO.File.Exists path then System.IO.File.Delete path
+
+/// TGL-UP3 as a third platform: descriptor data (device, revision, VBT),
+/// six Type-C ports on three FIAs, TC-cold through pcode, PHY ownership in
+/// the FIA (tgl_tc_phy_ops), MG PLLs, AUX H/I.
+let testTgl () =
+    let mk (extra: string[]) =
+        let argv = Array.concat [ canonicalArgv; [| "--platform"; "tgl" |]; extra ]
+        Harness(fun _ -> { ModelOptions.parse argv with DisableTimers = true; HwLint = true })
+    let h = mk [| "--ext-sink"; "dp:1920x1080"; "--ext-port"; "tc5" |]
+    checkEq "tgl device" 0x9A498086u (h.M.RawConfigRead(0, 4))
+    checkEq "tgl revision" 1u (h.M.RawConfigRead(8, 1))
+    checkEq "tgl tc count" 6 (Platform.tcCount h.Model.State.Desc)
+    checkEq "tgl ext port = TC5 = PORT_H" 7 h.Model.State.ExtPortIdx
+    // VBT: TIGERLAKE signature; TC5 child = DVO_PORT_DPH (17), DP_AUX_H (0x80), DDC TGL_DDC_BUS_PORT_5 (8)
+    let vbt = Vbt.build h.Model.State.Desc h.Model.State.Edp.Spec None { Tc = 5; Mode = "dp-alt" }
+    checkEq "tgl vbt sig" "$VBT TIGERLAKE" (System.Text.Encoding.ASCII.GetString(vbt, 0, 14))
+    checkEq "tgl vbt checksum" 0 ((vbt |> Array.sumBy int) &&& 0xFF)
+    let hasChild (dvo: int) (aux: int) (ddc: int) =
+        let mutable found = false
+        for i in 0 .. vbt.Length - Vbt.ChildSize do
+            if int vbt.[i + 16] = dvo && int vbt.[i + 25] = aux && int vbt.[i + 19] = ddc && vbt.[i + 2] = 0xC6uy then found <- true
+        found
+    check "tgl vbt tc1 child" (hasChild 9 0x30 4)
+    check "tgl vbt tc6 child" (hasChild 19 0x90 9)
+    // TC-cold: FIA all-ones until pcode blocks it
+    checkEq "tgl fia cold" 0xFFFFFFFFu (h.R32 0x1638A0)
+    check "tgl cold lint" (hasLint h "tc_cold_access")
+    let pcode (data: uint32) =
+        h.W32(0x138128, data)
+        h.W32(0x138124, 0x80000000u ||| 0x26u)
+        checkEq "tgl pcode done" 0u (h.R32 0x138124 &&& 0x80000000u)
+    pcode 0u
+    check "tgl tc-cold blocked" h.Model.State.TcColdBlocked
+    checkEq "tgl pcode block ok" 0u (h.R32 0x138128 &&& 1u)
+    // FIA3 (0x16F000) serves TC5/TC6: modular, TC5 (idx 0) live in DP-alt, 4 lanes, pin C
+    checkEq "tgl fia3 dpsp" (0x10u ||| 0x20u ||| 0xFu) (h.R32 0x16F8A0)
+    checkEq "tgl fia3 pin C" 3u (h.R32 0x16F880 &&& 0xFu)
+    checkEq "tgl fia3 ppms" 1u (h.R32 0x16F890 &&& 1u)
+    checkEq "tgl fia1 nothing" 0x10u (h.R32 0x1638A0)
+    check "tgl no tcss ddi status" (not (Tc.owns h.Model.State 0x161500))
+    // Ownership via DFLEXDPCSSS NOT_SAFE: DDI_BUF enable without it is a lint
+    h.W32(0x64700, 0x80000000u)
+    check "tgl not owned lint" (hasLint h "tc_phy_not_owned")
+    h.W32(0x64700, 0u)
+    h.W32(0x16F894, 1u)
+    check "tgl ownership logged" (h.Logs |> Seq.exists (fun l -> l.Contains "i915 tc5 phy ownership=display mode=dp-alt"))
+    let before = (lintLines h).Length
+    h.W32(0x64700, 0x80000000u)
+    checkEq "tgl owned: no new lint" before (lintLines h).Length
+    // MG_PLL_ENABLE(TC6) locks, AUX I exists
+    h.W32(0x46044, 0x80000000u)
+    checkEq "tgl mg pll6 lock" 0xC0000000u (h.R32 0x46044)
+    check "tgl aux i" (Aux.isAuxCtl h.Model.State 0x64810)
+    check "tgl no aux c" (not (Aux.isAuxCtl h.Model.State 0x64210))
+    // ctl: tc6 is a port, tc7 is not
+    let ok (cmd: string) = let r = h.Model.Control cmd in check ("tgl ctl ok: " + cmd + " -> " + r) (r.StartsWith "ok")
+    let err (cmd: string) = let r = h.Model.Control cmd in check ("tgl ctl error: " + cmd + " -> " + r) (r.StartsWith "error")
+    err "plug port=tc7"
+    ok "unplug"
+    ok "plug port=tc6"
+    checkEq "tgl ext moved to PORT_I" 8 h.Model.State.ExtPortIdx
+    checkEq "tgl fia3 tc6 live" (0x10u ||| (0x20u <<< 8) ||| (0xFu <<< 8)) (h.R32 0x16F8A0)
+    // unblock: back to cold
+    pcode 1u
+    checkEq "tgl fia cold again" 0xFFFFFFFFu (h.R32 0x16F8A0)
+
+/// Raptor Lake: ADL descriptors with their own identity (device ID,
+/// production revid) and DRAM; selected by name, with or without the dash.
+let testRpl () =
+    let mk (plat: string) =
+        let argv = Array.concat [ canonicalArgv; [| "--platform"; plat |] ]
+        Harness(fun _ -> { ModelOptions.parse argv with DisableTimers = true; HwLint = true })
+    let s = mk "rpl-s"
+    checkEq "rpl-s device" 0xA7808086u (s.M.RawConfigRead(0, 4))
+    checkEq "rpl-s revision" 4u (s.M.RawConfigRead(8, 1))
+    check "rpl-s is ADL-S display" (s.Model.State.Desc.DisplayVer = 12 && not s.Model.State.Desc.HasTypeC && not s.Model.State.Desc.Laptop)
+    let p = mk "rplp"
+    checkEq "rpl-p device" 0xA7A08086u (p.M.RawConfigRead(0, 4))
+    checkEq "rpl-p revision" 4u (p.M.RawConfigRead(8, 1))
+    check "rpl-p is ADL-P display" (p.Model.State.Desc.DisplayVer = 13 && p.Model.State.Desc.HasTypeC && p.Model.State.Desc.Laptop)
+    checkEq "rpl-p stolen default" 128 p.Model.State.Opts.StolenMb
+    // pcode MEM_SS global info: RPL-S DDR5 (type 1), 2 channels, 3 QGV points
+    s.W32(0x138128, 0u)
+    s.W32(0x138124, 0x80000000u ||| 0x0Du)
+    checkEq "rpl-s mem info" (1u ||| (2u <<< 4) ||| (3u <<< 8)) (s.R32 0x138128 &&& 0xFFFu)
+    check "bad platform rejected" (try ModelOptions.parse [| "--platform"; "lnl" |] |> ignore; false with _ -> true)
+
+/// Linux i915 probe: gen12_sseu_info_init -> icl_wa_init_mcr and
+/// skl_read_wm_latency. Expected raw words from Intel CI (DERIVED.md).
+let testI915Probe () =
+    let harness name =
+        let argv = Array.append canonicalArgv [| "--platform"; name |]
+        Harness(fun _ -> { ModelOptions.parse argv with DisableTimers = true })
+    for name, dss, low, high, sagv in
+        [ "adl-s", 0x03u, 0x1E1E1300u, 0x7D5A2D1Eu, 20u
+          "adl-p", 0x3Fu, 0x63503300u, 0x00009090u, 35u
+          "rpl-s", 0x03u, 0x1E1E1300u, 0x90622D1Eu, 20u
+          "rpl-p", 0x3Fu, 0x63503300u, 0x00009B9Bu, 35u
+          "tgl",   0x3Fu, 0x33333300u, 0x706B4633u, 11u
+          "dg2",   0u,    0x1E1A1100u, 0xB4794B3Du, 10u ] do
+        let h = harness name
+        if name <> "dg2" then
+            checkEq (name + " one slice") 1u (h.R32 0x9138)
+            checkEq (name + " active DSS") dss (h.R32 0x913C)
+            h.W32(0x913C, 0u)
+            h.W32(0x9134, 0xFFu)
+            checkEq (name + " read-only DSS") dss (h.R32 0x913C)
+            checkEq (name + " all EU pairs active") 0u (h.R32 0x9134 &&& 0xFFu)
+        let read group =
+            h.W32(I915_PCU_DATA, group)
+            h.W32(I915_PCU_DATA1, 0u)
+            h.W32(I915_PCU_MAILBOX, 0x80000006u)
+            h.R32 I915_PCU_MAILBOX, h.R32 I915_PCU_DATA
+        checkEq (name + " WM0..3") (0u, low) (read 0u)
+        checkEq (name + " WM4..7") (0u, high) (read 1u)
+        checkEq (name + " invalid WM group") 3u (fst (read 2u))
+        checkEq (name + " read after bad selector") (0u, high) (read 1u)
+        h.W32(I915_PCU_MAILBOX, 0x80000023u)
+        checkEq (name + " SAGV block time") sagv (h.R32 I915_PCU_DATA)
+
+let testMtlPm () =
+    // MTL (display 14) power management: memory info over MMIO, PM Demand,
+    // the AUX power-well mirror, DMC counters, xelpd-style wells.
+    let h = Harness(fun _ -> { ModelOptions.parse (Array.append canonicalArgv [| "--platform"; "mtl" |]) with DisableTimers = true })
+    let g = h.Model.State
+    checkEq "mtl mem ss info" (2u ||| (8u <<< 4) ||| (1u <<< 8)) (h.R32 0x45700)
+    checkEq "mtl qgv low" (192u ||| (58u <<< 16) ||| (58u <<< 24)) (h.R32 0x45710)
+    checkEq "mtl qgv high" (29u ||| (134u <<< 8)) (h.R32 0x45714)
+    checkEq "mtl wm latency lp0/lp1" (85u <<< 16) (h.R32 0x45780)
+    checkEq "mtl wm latency lp2/lp3" (86u ||| (101u <<< 16)) (h.R32 0x45784)
+    checkEq "mtl wm latency lp4/lp5" (102u ||| (155u <<< 16)) (h.R32 0x45788)
+    h.W32(0x4578C, 0u)
+    checkEq "mtl sagv read-only" 10u (h.R32 0x4578C)
+    h.W32(I915_PCU_MAILBOX, 0x80000006u)
+    checkEq "mtl latency only via mmio" 0xFFu (h.R32 I915_PCU_MAILBOX)
+    h.W32(0x45700, 0u)
+    checkEq "mtl mem ss info read-only" (2u ||| (8u <<< 4) ||| (1u <<< 8)) (h.R32 0x45700)
+    // intel_cx0_phy_lane_reset and the C10 PLL message bus on port A.
+    checkEq "MTL PHY A ready and idle" 0x01000080u (h.R32 0x64004)
+    h.W32(0x64008, 0xC3220000u)
+    checkEq "MTL both lane resets acknowledged and powerdown applied" 0xF0220000u (h.R32 0x64008)
+    h.W32(0x64008, 0x30220000u)
+    checkEq "MTL lane reset released" 0x00220000u (h.R32 0x64008)
+    h.W32(0x640E0, 0xA0008400u)
+    checkEq "MTL lane 0 refclk and PLL acknowledged" 0xF0008400u (h.R32 0x640E0)
+    h.W32(0x64040, 0x885A0C00u)
+    checkEq "MTL posted PHY write completes without ACK" (0u, 0u)
+        (h.R32 0x64040 &&& 0x80000000u, h.R32 0x64048)
+    h.W32(0x64044, 0x909C0C00u)
+    checkEq "MTL committed lane 1 write ACK" 0xA8000000u (h.R32 0x6404C)
+    h.W32(0x6404C, 0x80008000u)
+    checkEq "MTL P2M READY W1C" 0u (h.R32 0x6404C &&& 0x80000000u)
+    h.W32(0x64044, 0x8000u)
+    checkEq "MTL bus reset clears transaction" (0u, 0u) (h.R32 0x64044, h.R32 0x6404C)
+    h.W32(0x64040, 0x98000C00u)
+    h.W32(0x64044, 0x98000C00u)
+    checkEq "MTL port A lane readbacks survive bus reset" (0xA05A0000u, 0xA09C0000u)
+        (h.R32 0x64048, h.R32 0x6404C)
+    h.W32(0x64004, 0x20000000u)
+    h.W32(0x64000, 0x80000000u)
+    checkEq "MTL D2D up, active PHY" 0x31000000u (h.R32 0x64004)
+    h.W32(0x64000, 0u)
+    checkEq "MTL PHY idle after DDI disable" 0x31000080u (h.R32 0x64004)
+    // PM Demand: REQ_ENABLE clears at once, DE_MISC bit 3 latches when unmasked.
+    h.W32(0x44464, ~~~(1u <<< 3))                                 // DE_MISC_IMR
+    h.W32(0x4446C, 1u <<< 3)                                      // DE_MISC_IER
+    h.W32(0x45230, (1u <<< 6) ||| (1u <<< 4) ||| 1u)              // 1 pipe, 1 dbuf, 1 phy, QGV 0
+    h.W32(0x45234, (1u <<< 31) ||| (307u <<< 20) ||| (1u <<< 4) ||| 1u)
+    checkEq "pmdemand req_enable cleared" (307u <<< 20) (h.R32 0x45234 &&& ~~~0xFFu)
+    checkEq "pmdemand fields kept" ((307u <<< 20) ||| (1u <<< 4) ||| 1u) (h.R32 0x45234)
+    check "pmdemand rsp latched" (h.R32 0x44468 &&& (1u <<< 3) <> 0u)
+    checkEq "pmdemand inflight clear" 0u (h.R32 0x46440 &&& (1u <<< 26))
+    checkEq "pmdemand count" 1 g.Pm.PmDemandCount
+    h.W32(0x44468, 1u <<< 3)
+    checkEq "pmdemand rsp w1c" 0u (h.R32 0x44468 &&& (1u <<< 3))
+    // Masked: completes, nothing latched.
+    h.W32(0x44464, 0xFFFFFFFFu)
+    h.W32(0x45234, 1u <<< 31)
+    checkEq "pmdemand masked completes" 0u (h.R32 0x45234 &&& (1u <<< 31))
+    checkEq "pmdemand masked no iir" 0u (h.R32 0x44468 &&& (1u <<< 3))
+    // AUX power: POWER_REQUEST (19) -> POWER_STATUS (18), on DDI A and USBC1.
+    for reg in [ 0x64010; 0x16F210 ] do
+        h.W32(reg, h.R32 reg ||| (1u <<< 19))
+        check (sprintf "aux 0x%x power status on" reg) (h.R32 reg &&& (1u <<< 18) <> 0u)
+        h.W32(reg, (h.R32 reg &&& ~~~(1u <<< 19)) ||| (1u <<< 18))    // status is read-only
+        checkEq (sprintf "aux 0x%x power status off" reg) 0u (h.R32 reg &&& (1u <<< 18))
+    // An unconnected USB-C AUX request times out and signals PICA, not
+    // DE_PORT. Test the two-stage mask/enable and ack sequence used by i915.
+    let send = DP_AUX_CH_CTL_SEND_BUSY ||| (1u <<< 29) ||| (1u <<< 19)
+    h.W32(0x16FE58, 0xFFFFFFFFu)
+    h.W32(0x16F410, send)
+    checkEq "MTL TC2 disconnected AUX, power stays up" 0x500C0000u (h.R32 0x16F410 &&& 0xD00C0000u)
+    checkEq "MTL PICA masked at reset" 0u (h.R32 0x16FE58)
+    h.W32(0x16FE54, ~~~0xF00u)
+    h.W32(0xC4004, 0x7FFFFFFFu)
+    h.W32(0xC400C, 0x80000000u)
+    h.W32(0x16F410, send)
+    checkEq "MTL PICA IER gates propagation" (0x200u, 0u) (h.R32 0x16FE58, h.R32 0xC4008)
+    h.W32(0x16FE5C, 0xF00u)
+    checkEq "MTL PICA unblocked raises SDE" 0x80000000u (h.R32 0xC4008)
+    h.W32(0x16FE5C, 0u)
+    h.W32(0x16FE58, 0x200u)
+    checkEq "MTL PICA ack independent of SDE" (0u, 0x80000000u) (h.R32 0x16FE58, h.R32 0xC4008)
+    h.W32(0xC4008, 0x80000000u)
+    h.W32(0x16FE5C, 0xF00u)
+    checkEq "MTL PICA ack leaves no parent IRQ" 0u (h.R32 0xC4008)
+    // DMC debug counters live in the DG1 block on display 14.
+    g.Pm.Dc5Count <- 3u
+    checkEq "mtl dmc dc5 count" 3u (h.R32 0x134154)
+    checkEq "mtl no tgl dc5 counter" 0u (h.R32 0x101084)
+    // Pipes A..D sit in PW_A..PW_D (idx 5..8), as on ADL-P.
+    check "mtl xelpd wells" (PowerMgmt.xelpdLayout g)
+    // Older parts: no PM Demand handshake (plain register), no MMIO mem info.
+    let s = Harness(fun _ -> { ModelOptions.parse canonicalArgv with DisableTimers = true })
+    s.W32(0x45234, 1u <<< 31)
+    checkEq "adl-s no pmdemand" (1u <<< 31) (s.R32 0x45234)
+    checkEq "adl-s no mmio mem info" 0u (s.R32 0x45700)
+
+let testMtlDesc () =
+    // MTL descriptor (stage 0: data + shared APIs for G1/G2/G3).
+    let d = Platform.ofName "mtl"
+    checkEq "mtl ids" (0x7D55us, 0x08uy, 1270, 1300, 14) (d.DeviceId, d.PciRevision, d.GraphicsVer, d.MediaVer, d.DisplayVer)
+    check "mtl media gt / mmio mem info / 4 MiB" (d.HasMediaGt && d.MemInfoMmio && d.MmioSize = 0x400000 && d.MaxDc = 4)
+    check "mtl xelpdp wells" (d.PowerWells = Platform.XelpdpWells)
+    checkEq "mtl c10 ports" [| 0; 1 |] (Platform.c10Ports d)
+    checkEq "mtl c20 ports" [| 3; 4; 5; 6 |] (Platform.c20Ports d)
+    checkEq "mtl no dekel tc" 0 (Platform.tcCount d)
+    check "mtl cx0 port" (Platform.isCx0 d 0 && Platform.isCx0 d 6 && not (Platform.isCx0 d 2))
+    checkEq "mtl dram" (2u, 8u, 1) (d.DramType, d.DramChannels, d.QgvPoints.Length)
+    check "older parts keep pcode mem info" (Platform.all |> List.forall (fun p -> p.Name = "mtl" || (not p.MemInfoMmio && not p.HasMediaGt)))
+    checkEq "dg2 max dc" 1 Platform.dg2.MaxDc
+    let o = ModelOptions.parse (Array.append canonicalArgv [| "--platform"; "mtl" |])
+    checkEq "mtl option" ("mtl", 0x7D55us) (o.Platform, o.Device)
+    // Cx0 lane registers, commit hooks and the C10 PLL view.
+    let h = Harness(fun _ -> { ModelOptions.parse (Array.append canonicalArgv [| "--platform"; "mtl" |]) with DisableTimers = true })
+    let g = h.Model.State
+    let seen = ResizeArray<int * int * int * byte>()
+    let hook = fun (_: Gpu) (port: int) (lane: int) (addr: int) (v: byte) -> seen.Add((port, lane, addr, v))
+    Cx0.onLaneCommit.Value <- hook :: Cx0.onLaneCommit.Value
+    check "cx0 no pll" (match Cx0.pllState g 0 with Cx0.NoPll -> true | _ -> false)
+    for i in 0 .. Cx0.C10_PLL_BYTES - 1 do Cx0.commit g 0 0 (Cx0.C10_VDR_PLL0 + i) (byte (i + 1))
+    Cx0.commit g 1 1 0x5 0xABuy
+    Cx0.onLaneCommit.Value <- Cx0.onLaneCommit.Value |> List.filter (fun f -> not (obj.ReferenceEquals(f, hook)))
+    checkEq "cx0 hook calls" 21 seen.Count
+    checkEq "cx0 hook last" (1, 1, 5, 0xABuy) seen.[20]
+    checkEq "cx0 lane reg" (0xABuy, 0uy) (Cx0.laneReg g 1 1 0x5, Cx0.laneReg g 1 0 0x5)
+    check "cx0 c10 pll" (match Cx0.pllState g 0 with Cx0.C10Pll b -> b.Length = 20 && b.[0] = 1uy && b.[19] = 20uy | _ -> false)
+    check "cx0 c20 pll later" (match Cx0.pllState g 3 with Cx0.NoPll -> true | _ -> false)
 
 let testPlatformHooks () =
     // Descriptors (Platform.fs) and --platform dg2.
@@ -1970,8 +2947,10 @@ let testPlatformHooks () =
     checkEq "desc dg2" (true, 1255, 0x400000) (let d = Platform.dg2 in d.IsDgfx, d.GraphicsVer, d.MmioSize)
     let o = ModelOptions.parse (Array.append canonicalArgv [| "--platform"; "dg2" |])
     checkEq "dg2 option" ("dg2", 0x56A5us) (o.Platform, o.Device)
+    // (0x101030: a register no real DG2 unit owns, so Dg2.fs's handler,
+    // registered first, leaves it to this one.)
     let handler (seen: ResizeArray<int * uint32 * uint32>) =
-        { Name = "test"; Owns = (fun r -> r = 0x101010)
+        { Name = "test"; Owns = (fun r -> r = 0x101030)
           Read = (fun _ -> 0xC0DEu); Write = (fun r old v -> seen.Add((r, old, v))) }
     // ADL: LM GGTT PTEs are not mappings, PPGTT bit 11 is not decoded,
     // MMIO handlers are never consulted.
@@ -1980,8 +2959,8 @@ let testPlatformHooks () =
     checkEq "adl desc" "adl-s" ga.Desc.Name
     let seenA = ResizeArray()
     ga.MmioHandlers.Add(handler seenA)
-    a.W32(0x101010, 5u)
-    checkEq "adl: handler ignored (read)" 5u (a.R32 0x101010)
+    a.W32(0x101030, 5u)
+    checkEq "adl: handler ignored (read)" 5u (a.R32 0x101030)
     checkEq "adl: handler ignored (write)" 0 seenA.Count
     a.W64(I915_GGTT_BASE + 0x10 * 8, 0x40000000UL ||| 3UL)
     check "adl: LM ggtt pte not mapped" (not (ga.Ggtt.ContainsKey 0x10L))
@@ -1996,9 +2975,9 @@ let testPlatformHooks () =
     g.LocalMem <- Some(lmem :> IDmaMemory)
     let seen = ResizeArray()
     g.MmioHandlers.Add(handler seen)
-    d.W32(0x101010, 7u)
-    checkEq "dg2: handler read" 0xC0DEu (d.R32 0x101010)
-    checkEq "dg2: handler write" [ (0x101010, 0u, 7u) ] (List.ofSeq seen)
+    d.W32(0x101030, 7u)
+    checkEq "dg2: handler read" 0xC0DEu (d.R32 0x101030)
+    checkEq "dg2: handler write" [ (0x101030, 0u, 7u) ] (List.ofSeq seen)
     d.W32(0x101014, 9u)
     checkEq "dg2: unowned reg built-in" 9u (d.R32 0x101014)
     // GGTT page 0x10 -> LMEM 0x3000, page 0x11 -> system 0x40000000
@@ -2017,23 +2996,88 @@ let testPlatformHooks () =
     Array.blit (BitConverter.GetBytes(0x3000UL ||| 3UL)) 0 lm 0x2000 8
     d.W64(I915_GGTT_BASE + 0x20 * 8, 0x2000UL ||| 3UL)
     checkEq "dg2: dpt read lmem" (Some 0x5Auy) (Dpt.readBytes g true 0x20000L 5L 1 |> Option.map (fun b -> b.[0]))
-    // PPGTT (tables in system memory, leaf PTE with LM) -> LMEM page
-    let pt = d.Dma.Map(0x50000000UL, 4 * 4096)
-    let put (tbl: int) (idx: int) (v: uint64) = Array.blit (BitConverter.GetBytes v) 0 pt (tbl * 4096 + idx * 8) 8
-    put 0 0 (0x50001000UL ||| 3UL)
-    put 1 0 (0x50002000UL ||| 3UL)
-    put 2 0 (0x50003000UL ||| 3UL)
-    put 3 1 (0x3000UL ||| 0x800UL ||| 3UL)                 // va 0x1000 -> LMEM 0x3000
+    // PPGTT on Xe-HP: every table level lives in LMEM (i915 alloc_pt_lmem;
+    // PML4 root and PDEs carry no LM bit); leaves select LMEM with bit 11.
+    let put (off: int) (idx: int) (v: uint64) = Array.blit (BitConverter.GetBytes v) 0 lm (off + idx * 8) 8
+    put 0x10000 0 (0x11000UL ||| 3UL)                       // PML4 @ LMEM 0x10000
+    put 0x11000 0 (0x12000UL ||| 3UL)                       // PDP
+    put 0x12000 0 (0x13000UL ||| 3UL)                       // PD
+    put 0x13000 1 (0x3000UL ||| 0x800UL ||| 3UL)            // va 0x1000 -> LMEM 0x3000
+    put 0x13000 2 (0x40000000UL ||| 3UL)                    // va 0x2000 -> system 0x40000000
     let gm = Ppgtt.GtMem(g)
-    let r = gm.Walk(Ppgtt.Ppgtt 0x50000000UL, 0x1005UL)
+    let r = gm.Walk(Ppgtt.Ppgtt 0x10000UL, 0x1005UL)
     checkEq "dg2: ppgtt LM leaf" (Mem.Local 0x3000UL) (Mem.target r)
     let page = gm.PhysPage r
     check "dg2: ppgtt lmem page" (not (isNull page) && page.[5] = 0x5Auy)
-    // dg2 compact 64K PT bit is bit 6, not bit 11
-    put 2 1 (0x50003000UL ||| 0x40UL ||| 3UL)
-    put 3 16 (0x10000UL ||| 0x800UL ||| 3UL)
+    checkEq "dg2: ppgtt sys leaf" (Mem.Sys 0x40000000UL) (Mem.target (gm.Walk(Ppgtt.Ppgtt 0x10000UL, 0x2000UL)))
+    // GEN12_PDE_64K (PDE bit 6): compact table of 32 64K entries, entry
+    // index = pte index / 16 (gen8_ppgtt.c xehp_ppgtt_insert_huge).
+    put 0x12000 1 (0x14000UL ||| 0x40UL ||| 3UL)           // va 2M..4M: compact PT @ 0x14000
+    put 0x14000 1 (0x20000UL ||| 0x800UL ||| 3UL)          // va 2M+64K -> LMEM 0x20000
     gm.BeginSlice()
-    checkEq "dg2: 64K PT via bit 6" (Mem.Local 0x13000UL) (Mem.target (gm.Walk(Ppgtt.Ppgtt 0x50000000UL, 0x213000UL)))
+    checkEq "dg2: compact 64K PT" (Mem.Local 0x23000UL) (Mem.target (gm.Walk(Ppgtt.Ppgtt 0x10000UL, 0x213000UL)))
+    // Flat CCS: XY_CTRL_SURF_COPY_BLT indirect (CCS of an LMEM surface)
+    // <-> direct (plain memory), 1 block = 256 CCS bytes = 64 KiB of main.
+    let ccsBase = 0x30000UL
+    put 0x13000 0x20 (0x20000UL ||| 0x800UL ||| 3UL)       // va 0x20000.. -> LMEM 0x20000 (16 pages)
+    for i in 1 .. 15 do put 0x13000 (0x20 + i) ((0x20000UL + uint64 i * 0x1000UL) ||| 0x800UL ||| 3UL)
+    put 0x13000 0x40 (0x40000000UL ||| 3UL)                 // va 0x40000 -> system page (direct buffer)
+    gm.BeginSlice()
+    let ccsCmd (srcDirect: bool) (src: uint64) (dstDirect: bool) (dst: uint64) =
+        [| (2u <<< 29) ||| (0x48u <<< 22) ||| 3u ||| (if srcDirect then 1u <<< 21 else 0u) ||| (if dstDirect then 1u <<< 20 else 0u)
+           uint32 src; 0u; uint32 dst; 0u |]
+    Array.fill lm (int ccsBase + 0x20000 / 256) 256 0xC5uy
+    check "dg2: ctrl surf copy out" (match Blt.ctrlSurfCopy gm (Ppgtt.Ppgtt 0x10000UL) ccsBase (ccsCmd false 0x20000UL true 0x40000UL) with Blt.Done _ -> true | _ -> false)
+    let back = Array.zeroCreate<byte> 256
+    check "dg2: ccs bytes copied" (gm.Read(Ppgtt.Ppgtt 0x10000UL, 0x40000UL, back, 0, 256) && back |> Array.forall ((=) 0xC5uy))
+    Array.fill lm (int ccsBase + 0x20000 / 256) 256 0uy
+    check "dg2: ctrl surf copy in" (match Blt.ctrlSurfCopy gm (Ppgtt.Ppgtt 0x10000UL) ccsBase (ccsCmd true 0x40000UL false 0x20000UL) with Blt.Done _ -> true | _ -> false)
+    check "dg2: ccs restored" (lm.[int ccsBase + 0x20000 / 256 + 255] = 0xC5uy)
+    check "dg2: ctrl surf indirect sys refused" (match Blt.ctrlSurfCopy gm (Ppgtt.Ppgtt 0x10000UL) ccsBase (ccsCmd false 0x40000UL true 0x40000UL) with Blt.Unsupported _ -> true | _ -> false)
+    // Display clocking (Dg2Display): CDCLK from DE PLL ratio, CD2X and squash.
+    g.Put(0x46070, 0x80000000u ||| 0x40000000u ||| 34u)       // ratio 34 x 38.4 MHz, locked
+    g.Put(0x46000, 0u)
+    g.Put(0x46008, 0u)
+    checkEq "dg2: cdclk unsquashed" 652800 (Dg2Display.cdclkKHz g)
+    g.Put(0x46008, (1u <<< 31) ||| (0xFu <<< 24) ||| 0x8888u)
+    checkEq "dg2: cdclk squash 4/16" 163200 (Dg2Display.cdclkKHz g)
+    // Pixel clock: TRANS_CLK_SEL -> PHY B, whose MPLLB must be enabled + locked.
+    checkEq "dg2: no clk sel, no clock" false (Dg2Display.pipeClocked g 0)
+    d.W32(0x46140, 2u <<< 28)                                // TGL_TRANS_CLK_SEL_PORT(PHY B)
+    checkEq "dg2: pll off, no clock" false (Dg2Display.pipeClocked g 0)
+    d.W32(0x46014, 0x80000000u)                              // DG2_PLL_ENABLE(B)
+    checkEq "dg2: no force-en, no lock" false (Dg2Display.pipeClocked g 0)
+    d.W32(0x169004, 0x80000000u)                             // MPLLB_DIV(B).FORCE_EN
+    checkEq "dg2: locked, clocked" true (Dg2Display.pipeClocked g 0)
+    checkEq "dg2: lock bit" 0xC0000000u (d.R32 0x46014 &&& 0xC0000000u)
+    checkEq "adl: always clocked" true (Dg2Display.pipeClocked ga 0)
+    // Pipe enabled before its clock: no vblanks meanwhile, and once the
+    // clock comes on the timing generator starts there (no burst of the
+    // frames that never ran).
+    let u = Harness(fun o -> { ModelOptions.parse (Array.append canonicalArgv [| "--platform"; "dg2" |]) with DisableTimers = true })
+    let gu = u.Model.State
+    u.EnablePipeA()
+    u.AdvanceTo(u.Now + 1_000_000_000L)
+    checkEq "dg2: unclocked pipe, no vblanks" 0L gu.Pipes.[0].VblanksDone
+    u.W32(0x46140, 2u <<< 28)
+    u.W32(0x46014, 0x80000000u)
+    u.W32(0x169004, 0x80000000u)
+    let frame = int64 gu.Pipes.[0].FrameNs
+    u.AdvanceTo(u.Now + frame / 2L)
+    checkEq "dg2: no vblank burst at clock-on" 0L gu.Pipes.[0].VblanksDone
+    u.AdvanceTo(u.Now + 3L * frame)
+    let n = gu.Pipes.[0].VblanksDone
+    check ("dg2: ~1 vblank per frame after clock-on (" + string n + ")") (n >= 2L && n <= 4L)
+    // An LMEM GGTT mapping survives dump -> seed as the PTE the driver wrote
+    // (offset | GEN12_GGTT_PTE_LM | valid), not the model's tagged address.
+    let ptOff = 0x800000 + 0x2000 * 8
+    u.W64(ptOff, 0x810003UL)
+    checkEq "dg2: lm ggtt resolved" (Mem.Local 0x810000UL) (Mem.target gu.Ggtt.[0x2000L])
+    let v = Harness(fun o -> { ModelOptions.parse (Array.append canonicalArgv [| "--platform"; "dg2" |]) with DisableTimers = true })
+    DeviceState.apply v.Model.State (DeviceState.parse (DeviceState.write gu "test"))
+    let rd = Array.zeroCreate<byte> 8
+    v.M.BarRead(0, uint64 ptOff, rd, 0, 8)
+    checkEq "dg2: seeded lm ggtt pte" 0x810003UL (BitConverter.ToUInt64(rd, 0))
 
 let testClock () =
     let c = ManualClock()
@@ -2135,13 +3179,31 @@ let testGtFreq () =
     slpc 6 [| 21u; 1u |]                                       // GUCRC_NO_RC6
     checkEq "slpc gucrc override" 1 g.Pm.Gt.GucRcOverride
 
-[<EntryPoint>]
-let main _ =
+/// Block-compressed texel decode (RenderTexc), known answers from the
+/// Khronos Data Format Specification block rules.
+let testTexc () =
+    let px (name: string) (b: byte[]) x y =
+        let o = Array.zeroCreate<uint32> 4
+        let ok = FakeGpu.RenderTexc.decodeTexel name b x y o
+        ok, o |> Array.map (fun u -> int (Math.Round(float (BitConverter.UInt32BitsToSingle u) * 255.0)))
+    // ETC1 individual mode: base 0x88/0/0, table 0 (+-2, +-8)
+    let etc = [| 0x88uy; 0uy; 0uy; 0uy; 0uy; 0x10uy; 0uy; 0x01uy |]
+    checkEq "etc1 (0,0) +8" (true, [| 144; 8; 8; 255 |]) (px "ETC1_RGB8" etc 0 0)
+    checkEq "etc1 (1,0) -2" (true, [| 134; 0; 0; 255 |]) (px "ETC1_RGB8" etc 1 0)
+    checkEq "etc1 (0,1) +2" (true, [| 138; 2; 2; 255 |]) (px "ETC1_RGB8" etc 0 1)
+    // BC1 four-colour mode: c0 red, c1 blue
+    let bc1 = [| 0x00uy; 0xF8uy; 0x1Fuy; 0x00uy; 0x04uy; 0uy; 0uy; 0uy |]
+    checkEq "bc1 c0" (true, [| 255; 0; 0; 255 |]) (px "BC1_UNORM" bc1 0 0)
+    checkEq "bc1 c1" (true, [| 0; 0; 255; 255 |]) (px "BC1_UNORM" bc1 1 0)
+    check "bc7 not decoded" (not (fst (px "BC7_UNORM" bc1 0 0)))
+
+let testAll () =
     testOptions ()
     testConfigAndDefaults ()
     testShims ()
     testIrqChain ()
     testAux ()
+    testDg2Dp ()
     testScanout ()
     testFlipDone ()
     testDsb ()
@@ -2150,9 +3212,12 @@ let main _ =
     testThreads ()
     testClock ()
     testGt ()
+    testSpinnerFastForward ()
     testBlt ()
     testTlbInv ()
+    testVcsGprNonpriv ()
     testCompute ()
+    testTexc ()
     testFaultRegs ()
     testCsDesync ()
     testGucMmio ()
@@ -2167,13 +3232,32 @@ let main _ =
     testHdcp ()
     testAudio ()
     testDsc ()
+    testDscEdp ()
+    testDpAudioEdid ()
+    testMst ()
     testBars ()
     testAdlp ()
+    testWopcm ()
     testTc ()
+    testIrqHpdWire ()
     testTcHotplug ()
     testDpt ()
     testGtFreq ()
     testEventsSnapshot ()
     testPlatformHooks ()
+    testTgl ()
+    testRpl ()
+    testI915Probe ()
+    testMtlDesc ()
+    testMtlPm ()
+    testMtlGuC ()
+
+[<EntryPoint>]
+let main args =
+    match args with
+    | [| "--i915-probe" |] -> testI915Probe (); testMtlPm ()
+    | [| "--mtl-gt" |] -> testMtlGuC ()
+    | [| "--dg2-dp" |] -> testDg2Dp ()
+    | _ -> testAll ()
     printfn "%d passed, %d failed" passes failures
     if failures = 0 then 0 else 1

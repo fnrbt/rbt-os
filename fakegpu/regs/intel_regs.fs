@@ -18,7 +18,7 @@ module IntelRegs
 // All MMIO offsets are relative to BAR0 (GTTMMADR).
 //
 // ---- Rules for this file (it must compile under fsc AND .NET) -------------
-//  * Only constants, tiny arithmetic functions and [<Struct>] register types.
+//  * Only constants, tiny arithmetic functions and [<Struct; RawOverlay>] register types.
 //    fsc's code generator is fragile with large function bodies.
 //  * No literal >= 0x80000000: in .NET `int` that is negative, and fsc would
 //    sign-extend it to 64 bits, so it would never compare equal to a
@@ -33,6 +33,7 @@ module IntelRegs
 // overflow bit 31 starts a new 4-byte container.  Every register struct below
 // declares contiguous fields (with explicit rsvdN fillers) summing to exactly
 // 32 bits per dword, so field order == hardware bit order, low bit first.
+// RawOverlay also marks these layouts as memory views in standard F# builds.
 // Usage from the OS:
 //     let mutable pc = structAt<PlaneCtl> (bar0 + regPlaneCtl 0 0)
 //     pc.enable <- 1           // read-modify-write of bit 31 only
@@ -62,7 +63,7 @@ let regGsmBase = 0x108100               // GEN6_GSMBASE (GTT stolen base)
 // GGC layout (identical Gen8..Gen12; Gen6/7 used GGMS 9:8, GMS 7:3).
 // bit 0 GGCLCK and bit 1 IVD (VGA disable) are from the Intel datasheet;
 // Linux only defines GMS_MASK 15:8 and GGMS_MASK 7:6.
-[<Struct>]
+[<Struct; RawOverlay>]
 type Ggc = {
     [<Bits 1>]  mutable lock: int        // [0]     GGC lock
     [<Bits 1>]  mutable ivd: int         // [1]     IGD VGA disable
@@ -74,7 +75,7 @@ type Ggc = {
 let ggcGgms8M = 3
 
 // GEN6_DSMBASE (64-bit): base in bits 63:20 (Gen11+), 31:20 (Gen6-9 BDSM).
-[<Struct>]
+[<Struct; RawOverlay>]
 type DsmBase = {
     [<Bits 1>]  mutable lock: int        // [0]
     [<Bits 19>] mutable rsvd0: int       // [19:1]
@@ -94,7 +95,7 @@ let ggttPteAddr (gfxAddr: int) = ggttOffset + (gfxAddr / ggttPageSize) * ggttPte
 
 // Gen12 GGTT PTE.  Gen9: address is bits 38:12 (GEN8 PTE), no LM bit.
 // GEN12_GGTT_PTE_ADDR_MASK = GENMASK_ULL(45, 12); LM (bit 1) = discrete LMEM.
-[<Struct>]
+[<Struct; RawOverlay>]
 type GgttPte = {
     [<Bits 1>]  mutable present: int     // [0]     GEN8_PAGE_PRESENT
     [<Bits 1>]  mutable lm: int          // [1]     GEN12_GGTT_PTE_LM (Gen9: GEN8_PAGE_RW, ignored in GGTT)
@@ -127,13 +128,13 @@ let forcewakeKernelFallback = 0x8000     // FORCEWAKE_KERNEL_FALLBACK (bit 15)
 let maskedBitEnable (b: int) = (b <<< 16) ||| b
 let maskedBitDisable (b: int) = b <<< 16
 
-[<Struct>]
+[<Struct; RawOverlay>]
 type MaskedReg = {
     [<Bits 16>] mutable value: int       // [15:0]
     [<Bits 16>] mutable mask: int        // [31:16] write-enable for bits 15:0
 }
 
-[<Struct>]
+[<Struct; RawOverlay>]
 type ForcewakeAck = {
     [<Bits 1>]  mutable kernel: int      // [0]
     [<Bits 1>]  mutable user: int        // [1]
@@ -158,7 +159,7 @@ let engineBaseVcs2 = 0x1D0000
 let engineBaseVecs0 = 0x1C8000
 let regRingResetCtl (engineBase: int) = engineBase + 0xD0
 
-[<Struct>]
+[<Struct; RawOverlay>]
 type RingResetCtl = {
     [<Bits 1>]  mutable requestReset: int // [0]  RESET_CTL_REQUEST_RESET
     [<Bits 1>]  mutable readyToReset: int // [1]  RESET_CTL_READY_TO_RESET
@@ -169,7 +170,7 @@ type RingResetCtl = {
 
 // SKL_FUSE_STATUS: PG_DIST_STATUS(pg) = bit (27 - pg)
 let regFuseStatus = 0x42000
-[<Struct>]
+[<Struct; RawOverlay>]
 type FuseStatus = {
     [<Bits 22>] mutable rsvd0: int       // [21:0]
     [<Bits 1>]  mutable pg5Dist: int     // [22]
@@ -192,7 +193,7 @@ let pcodeMemSubsystemInfo = 0x0D        // ICL_PCODE_MEM_SUBSYSYSTEM_INFO
 let pcodeSagvDeMemSsConfig = 0x0E       // ICL_PCODE_SAGV_DE_MEM_SS_CONFIG
 let pcodeMemSsReadGlobalInfo = 0        // param1 = 0
 let pcodeMemSsReadQgvPointInfo = 1      // param1 = 1, param2 = point
-[<Struct>]
+[<Struct; RawOverlay>]
 type PcodeMailbox = {
     [<Bits 8>]  mutable command: int     // [7:0]   command in, error code out
     [<Bits 8>]  mutable param1: int      // [15:8]
@@ -210,7 +211,7 @@ type PcodeMailbox = {
 // IIR registers are write-1-to-clear; IMR defaults to all ones (masked).
 // ----------------------------------------------------------------------------
 let regGfxMstrIrq = 0x190010
-[<Struct>]
+[<Struct; RawOverlay>]
 type GfxMstrIrq = {
     [<Bits 1>]  mutable gtDw0: int       // [0]  GEN11_GT_DW0_IRQ
     [<Bits 1>]  mutable gtDw1: int       // [1]  GEN11_GT_DW1_IRQ
@@ -223,7 +224,7 @@ type GfxMstrIrq = {
 }
 
 let regDisplayIntCtl = 0x44200          // GEN11_DISPLAY_INT_CTL (Gen9: GEN8_MASTER_IRQ)
-[<Struct>]
+[<Struct; RawOverlay>]
 type DisplayIntCtl = {
     [<Bits 16>] mutable rsvd0: int       // [15:0]
     [<Bits 1>]  mutable dePipeA: int     // [16] GEN11_DE_PIPE_A
@@ -241,7 +242,7 @@ type DisplayIntCtl = {
 let displayIntCtlPipeBit (pipe: int) = 16 + pipe   // bit number
 
 // Gen9 only: GEN8_MASTER_IRQ at 0x44200
-[<Struct>]
+[<Struct; RawOverlay>]
 type Gen8MasterIrq = {
     [<Bits 1>]  mutable gtRcs: int       // [0]
     [<Bits 1>]  mutable gtBcs: int       // [1]
@@ -294,7 +295,7 @@ let dePipeScanLineBit = 2
 let dePipePlaneFlipDoneBit (plane: int) = if plane >= 4 then 12 + plane else 3 + plane
 let dePipeFifoUnderrunBit = 31
 
-[<Struct>]
+[<Struct; RawOverlay>]
 type DePipeIrq = {
     [<Bits 1>]  mutable vblank: int          // [0]  GEN8_PIPE_VBLANK
     [<Bits 1>]  mutable vsync: int           // [1]  GEN8_PIPE_VSYNC
@@ -372,7 +373,7 @@ let planeStrideUnitY = 128
 // ARB_SLOTS); bit 23 PIPE_CSC_ENABLE (ICL+: format LSB); bits 5:4 ALPHA
 // (TGL+: bit 4 MEDIA_DECOMPRESSION_ENABLE); bit 13 PLANE_GAMMA_DISABLE (TGL+:
 // CLEAR_COLOR_DISABLE); bit 28 YUV_RANGE_CORRECTION_DISABLE (pre-ICL).
-[<Struct>]
+[<Struct; RawOverlay>]
 type PlaneCtl = {
     [<Bits 2>]  mutable rotate: int          // [1:0]   0/90/180/270
     [<Bits 2>]  mutable rsvd0: int           // [3:2]
@@ -395,28 +396,28 @@ type PlaneCtl = {
     [<Bits 1>]  mutable enable: int          // [31]
 }
 
-[<Struct>]
+[<Struct; RawOverlay>]
 type PlaneStride = {
     [<Bits 12>] mutable stride: int      // [11:0] in 64B (linear) / tile-width units
     [<Bits 20>] mutable rsvd0: int       // [31:12]
 }
 
 // PLANE_POS / PLANE_OFFSET: x in 15:0, y in 31:16
-[<Struct>]
+[<Struct; RawOverlay>]
 type PlaneXY = {
     [<Bits 16>] mutable x: int           // [15:0]
     [<Bits 16>] mutable y: int           // [31:16]
 }
 
 // PLANE_SIZE: (width-1) in 15:0, (height-1) in 31:16
-[<Struct>]
+[<Struct; RawOverlay>]
 type PlaneSize = {
     [<Bits 16>] mutable widthM1: int     // [15:0]
     [<Bits 16>] mutable heightM1: int    // [31:16]
 }
 
 // PLANE_SURF: GGTT address, 4K aligned; writing it arms the (async) flip.
-[<Struct>]
+[<Struct; RawOverlay>]
 type PlaneSurf = {
     [<Bits 1>]  mutable asyncUpdate: int // [0]
     [<Bits 1>]  mutable rsvd0: int       // [1]
@@ -427,7 +428,7 @@ type PlaneSurf = {
 
 // PLANE_BUF_CFG: DBUF block range. Gen9 10-bit fields, ICL 11, ADL-P+ 12,
 // Xe3p 13 (Linux masks 12:0 and 28:16).
-[<Struct>]
+[<Struct; RawOverlay>]
 type PlaneBufCfg = {
     [<Bits 13>] mutable start: int       // [12:0]
     [<Bits 3>]  mutable rsvd0: int       // [15:13]
@@ -436,7 +437,7 @@ type PlaneBufCfg = {
 }
 
 // PLANE_WM(level), PLANE_WM_TRANS, PLANE_WM_SAGV*
-[<Struct>]
+[<Struct; RawOverlay>]
 type PlaneWm = {
     [<Bits 13>] mutable blocks: int      // [12:0]
     [<Bits 1>]  mutable rsvd0: int       // [13]
@@ -465,19 +466,19 @@ let regTglDpTpCtl (trans: int) = transAddr 0x60540 trans  // TGL+: DP_TP per tra
 let regTglDpTpStatus (trans: int) = transAddr 0x60544 trans
 
 // TRANS_HTOTAL / TRANS_VTOTAL: active-1 in 15:0, total-1 in 31:16
-[<Struct>]
+[<Struct; RawOverlay>]
 type TransTotal = {
     [<Bits 16>] mutable activeM1: int    // [15:0]  HACTIVE / VACTIVE
     [<Bits 16>] mutable totalM1: int     // [31:16] HTOTAL / VTOTAL
 }
 // TRANS_HBLANK/HSYNC/VBLANK/VSYNC: start-1 in 15:0, end-1 in 31:16
-[<Struct>]
+[<Struct; RawOverlay>]
 type TransStartEnd = {
     [<Bits 16>] mutable startM1: int     // [15:0]
     [<Bits 16>] mutable endM1: int       // [31:16]
 }
 // PIPESRC: NOTE height is the LOW half, width the HIGH half.
-[<Struct>]
+[<Struct; RawOverlay>]
 type PipeSrc = {
     [<Bits 16>] mutable heightM1: int    // [15:0]
     [<Bits 16>] mutable widthM1: int     // [31:16]
@@ -485,7 +486,7 @@ type PipeSrc = {
 
 // TRANS_DDI_FUNC_CTL (TGL+ layout; Gen9: port select is 30:28 = port,
 // TGL+: 30:27 = port+1).
-[<Struct>]
+[<Struct; RawOverlay>]
 type TransDdiFuncCtl = {
     [<Bits 1>]  mutable hdmiScrambling: int  // [0]
     [<Bits 3>]  mutable portWidth: int       // [3:1]  lanes-1
@@ -522,7 +523,7 @@ let regPipeFlipCount (pipe: int) = pipeAddr 0x70044 pipe  // g4x+: 32-bit flip c
 let regPipeFrame (pipe: int) = pipeAddr 0x70040 pipe
 let regPipeFramePixel (pipe: int) = pipeAddr 0x70044 pipe
 
-[<Struct>]
+[<Struct; RawOverlay>]
 type TransConf = {
     [<Bits 21>] mutable rsvd0: int       // [20:0]
     [<Bits 2>]  mutable interlace: int   // [22:21] TRANSCONF_INTERLACE_MASK_HSW
@@ -531,19 +532,19 @@ type TransConf = {
     [<Bits 1>]  mutable enable: int      // [31] TRANSCONF_ENABLE
 }
 
-[<Struct>]
+[<Struct; RawOverlay>]
 type PipeDsl = {
     [<Bits 20>] mutable line: int        // [19:0] current scanline
     [<Bits 11>] mutable rsvd0: int       // [30:20]
     [<Bits 1>]  mutable currField: int   // [31]
 }
 
-[<Struct>]
+[<Struct; RawOverlay>]
 type PipeFrameLegacy = {
     [<Bits 16>] mutable frameHigh: int   // [15:0]
     [<Bits 16>] mutable rsvd0: int       // [31:16]
 }
-[<Struct>]
+[<Struct; RawOverlay>]
 type PipeFramePixelLegacy = {
     [<Bits 24>] mutable pixel: int       // [23:0]
     [<Bits 8>]  mutable frameLow: int    // [31:24]
@@ -574,7 +575,7 @@ let regDbufCtlS0 = 0x45008
 let regDbufCtlS1 = 0x44FE8
 let regDbufCtlS2 = 0x44300             // Gen12 4-slice parts only
 let regDbufCtlS3 = 0x44304
-[<Struct>]
+[<Struct; RawOverlay>]
 type DbufCtl = {
     [<Bits 16>] mutable rsvd0: int       // [15:0]
     [<Bits 3>]  mutable minTrackerStateService: int // [18:16] ADL-P+
@@ -599,7 +600,7 @@ let regCdclkPllEnable = 0x46070         // BXT_DE_PLL_ENABLE (Gen11+ CDCLK PLL)
 // ICL_DPLL_ENABLE(id) for ADL-S DPLL0..3
 let regAdlsDpllEnable (id: int) = if id < 3 then 0x46010 + id * 4 else 0x46030
 
-[<Struct>]
+[<Struct; RawOverlay>]
 type PllEnable = {
     [<Bits 22>] mutable rsvd0: int       // [21:0]
     [<Bits 1>]  mutable freqReqAck: int  // [22] BXT_DE_PLL_FREQ_REQ_ACK (CDCLK PLL only)
@@ -623,7 +624,7 @@ let regDpTpStatus (port: int) = portAddr 0x64044 port
 let regDpAuxCtl (auxCh: int) = portAddr 0x64010 auxCh   // aux_ch A.., USBC1 = D
 let regDpAuxData (auxCh: int) (i: int) = portAddr 0x64014 auxCh + i * 4  // 5 dwords
 
-[<Struct>]
+[<Struct; RawOverlay>]
 type DdiBufCtl = {
     [<Bits 1>]  mutable rsvd0: int       // [0]
     [<Bits 3>]  mutable portWidth: int   // [3:1]  lanes: 1->0, 2->1, 3->4, 4->3
@@ -649,7 +650,7 @@ let dpTpLinkTrainNormal = 3
 let dpTpLinkTrainPat3 = 4
 let dpTpLinkTrainPat4 = 5
 
-[<Struct>]
+[<Struct; RawOverlay>]
 type DpTpCtl = {
     [<Bits 7>]  mutable rsvd0: int       // [6:0]
     [<Bits 1>]  mutable scrambleDisable: int // [7]
@@ -668,7 +669,7 @@ type DpTpCtl = {
     [<Bits 1>]  mutable enable: int      // [31]
 }
 
-[<Struct>]
+[<Struct; RawOverlay>]
 type DpTpStatus = {
     [<Bits 24>] mutable rsvd0: int       // [23:0]
     [<Bits 1>]  mutable actSent: int     // [24]
@@ -685,7 +686,7 @@ let dpAuxNativeRead = 0x9
 let dpAuxI2cWrite = 0x0
 let dpAuxI2cRead = 0x1
 let dpAuxI2cMot = 0x4
-[<Struct>]
+[<Struct; RawOverlay>]
 type DpAuxCtl = {
     [<Bits 5>]  mutable syncPulse: int   // [4:0]   (count-1)
     [<Bits 5>]  mutable fwSyncPulse: int // [9:5]   (count-1)
@@ -717,7 +718,7 @@ let ppSeqStateOffIdle = 0x0
 let ppSeqStateOnIdle = 0x8
 let ppUnlockKey = 0xABCD                // PP_CONTROL[31:16] unlock value
 
-[<Struct>]
+[<Struct; RawOverlay>]
 type PpStatus = {
     [<Bits 4>]  mutable seqState: int    // [3:0]   PP_SEQUENCE_STATE
     [<Bits 23>] mutable rsvd0: int       // [26:4]
@@ -727,7 +728,7 @@ type PpStatus = {
     [<Bits 1>]  mutable on: int          // [31]    PP_ON
 }
 
-[<Struct>]
+[<Struct; RawOverlay>]
 type PpControl = {
     [<Bits 1>]  mutable powerOn: int     // [0]  PANEL_POWER_ON (target)
     [<Bits 1>]  mutable powerReset: int  // [1]
@@ -760,7 +761,7 @@ let dsbOpIndexedWrite = 0x9
 let dsbOpPoll = 0xA
 let dsbOpGosub = 0xC                    // PTL+ (upper dword: head<<26 | tail, in 64B units)
 
-[<Struct>]
+[<Struct; RawOverlay>]
 type DsbCtrl = {
     [<Bits 1>]  mutable statusBusy: int  // [0]
     [<Bits 7>]  mutable rsvd0: int       // [7:1]
@@ -776,7 +777,7 @@ type DsbCtrl = {
 }
 
 // Upper dword of a DSB instruction (lower dword = data)
-[<Struct>]
+[<Struct; RawOverlay>]
 type DsbInsnHi = {
     [<Bits 20>] mutable reg: int         // [19:0] DSB_REG_VALUE_MASK
     [<Bits 4>]  mutable byteEn: int      // [23:20] DSB_BYTE_EN

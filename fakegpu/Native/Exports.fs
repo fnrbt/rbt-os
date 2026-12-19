@@ -93,7 +93,19 @@ let barInfo (m: nativeint) (i: int) (out: nativeint) : unit =
 /// INTA#) plus the model's capabilities from 0xD0 (PCI Power Management).
 [<UnmanagedCallersOnly(EntryPoint = "fakegpu_pci_caps")>]
 let pciCaps (m: nativeint) (c: nativeint) : int =
-    withHost "fakegpu_pci_caps" m 0 (fun _ ->
+    withHost "fakegpu_pci_caps" m 0 (fun h ->
+      if h.IsDgfx then
+        // DG2: host MSI at 0xAC ([LSPCI] 56a5), 64-bit, per-vector mask;
+        // the model's chain (vendor 0x40 -> PCIe 0x70 -> PM 0xD0) follows.
+        Marshal.WriteInt32(c, 4, 1)                 // FSC_CAP_MSI
+        Marshal.WriteByte(c, 8, byte h.MsiCapOff)   // msi_off
+        Marshal.WriteByte(c, 9, 1uy)                // msi_vectors
+        Marshal.WriteByte(c, 10, 1uy)               // msi_64bit
+        Marshal.WriteByte(c, 11, 1uy)               // msi_maskable
+        Marshal.WriteByte(c, 15, byte FakeGpu.Dg2.CapHead)  // model_cap_head
+        Marshal.WriteByte(c, 18, 1uy)               // INTA#
+        1
+      else
         Marshal.WriteInt32(c, 4, 1)                 // FSC_CAP_MSI
         Marshal.WriteByte(c, 8, 0x80uy)             // msi_off
         Marshal.WriteByte(c, 9, 1uy)                // msi_vectors
@@ -245,3 +257,30 @@ let control (m: nativeint) (cmd: nativeint) : int =
             match h.Model with
             | :? FakeGpu.IntelGpuModel as im -> if (im.Control s).StartsWith "ok" then 0 else 1
             | _ -> 1)
+
+[<UnmanagedCallersOnly(EntryPoint = "fakegpu_attach_host_ext")>]
+let attachHostExt (m: nativeint) (ext: nativeint) : unit =
+    withHost "attach_host_ext" m () (fun h -> if ext <> 0n then h.AttachExt ext)
+
+/// Draft 9: local memory.  fakegpu_lmem_desc { size u32; bar u32;
+/// lmem_size u64; bar_size u64; rebar_sizes u64; rebar_off u16; pad[3] }.
+[<UnmanagedCallersOnly(EntryPoint = "fakegpu_lmem_info")>]
+let lmemInfo (m: nativeint) (out: nativeint) : int =
+    withHost "lmem_info" m 0 (fun h ->
+        match h.LmemInfo with
+        | Some(struct (bar, lmem, barSize, sizes, rebarOff)) when out <> 0n && Marshal.ReadInt32(out, 0) >= 40 ->
+            Marshal.WriteInt32(out, 4, bar)
+            Marshal.WriteInt64(out, 8, int64 lmem)
+            Marshal.WriteInt64(out, 16, int64 barSize)
+            Marshal.WriteInt64(out, 24, int64 sizes)
+            Marshal.WriteInt16(out, 32, int16 rebarOff)
+            1
+        | _ -> 0)
+
+[<UnmanagedCallersOnly(EntryPoint = "fakegpu_lmem_attach")>]
+let lmemAttach (m: nativeint) (ptr: nativeint) (size: uint64) : unit =
+    withHost "lmem_attach" m () (fun h -> if ptr <> 0n then h.LmemAttach(ptr, size))
+
+[<UnmanagedCallersOnly(EntryPoint = "fakegpu_lmem_bar_resized")>]
+let lmemBarResized (m: nativeint) (bar: uint32) (size: uint64) : unit =
+    withHost "lmem_bar_resized" m () (fun h -> h.LmemBarResized(int bar, size))

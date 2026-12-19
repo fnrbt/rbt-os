@@ -35,8 +35,22 @@ let I915_FORCEWAKE_REQ_ACK =
       0xA540, 0x0D50
       0xA548, 0x0D58
       0xA560, 0x0D70 ]
+/// MTL primary GT/RENDER, then media GT/VDBOX0/VDBOX2/VEBOX0/GSC.
+let I915_FORCEWAKE_REQ_ACK_MTL =
+    [ 0xA188, 0x0DFC
+      0xA278, 0x0D84
+      0x38A188, 0x380DFC
+      0x38A540, 0x380D50
+      0x38A548, 0x380D58
+      0x38A560, 0x380D70
+      0x38A618, 0x380DF8 ]
 let I915_RESET_CTL_REGS = [ 0x20D0; 0x220D0; 0x1C00D0; 0x1D00D0; 0x1C80D0 ]
-let I915_SELF_CLEAR_REGS = [ 0x941C ]
+/// CCS0 and media GSC RING_RESET_CTL; the latter is not a GSI register.
+let I915_RESET_CTL_REGS_MTL = I915_RESET_CTL_REGS @ [ 0x1A0D0; 0x11A0D0 ]
+let GU_CNTL_PROTECTED = 0x10100C
+/// Standalone media GT's replicated GT register window. Engine rings are
+/// outside GSI: e.g. VCS0 is still at 0x1C0000.
+let MTL_MEDIA_GSI = 0x380000
 /// Reset values (ADL-S).  IMRs reset to all-masked; GUC_STATUS reports the
 /// GuC MIA core held in reset (GS_MIA_IN_RESET) since no GuC firmware runs.
 let I915_PROBE_DEFAULTS =
@@ -149,7 +163,6 @@ let I915_DBUF_CTL_REGS = [ 0x45008; 0x44FE8 ]
 let I915_ADLP_DBUF_CTL_EXTRA = [ 0x44300; 0x44304 ]
 /// ADL-P PLLs besides DPLL0/1: TBT_PLL_ENABLE and the four Type-C (Dekel)
 /// PLLs, ADLP_PORTTC_PLL_ENABLE(tc) = 0x46038 + 8 * tc (intel_tc_pll_enable_reg).
-let I915_ADLP_PLL_EXTRA = [ 0x46020; 0x46038; 0x46040; 0x46048; 0x46050 ]
 /// SKL_FUSE_STATUS on ADL-P: also PG6..PG9 (PW_A..PW_D, hsw.idx 5..8 ->
 /// pw_idx_to_pg = idx + 1, bit 27 - pg).
 let I915_ADLP_FUSE_STATUS = 0x8FFC0000u
@@ -162,6 +175,7 @@ let I915_PCU_READY = 1u <<< 31
 let I915_PCU_ERROR_MASK = 0xFFu
 /// ADL-S DPLL0..3 (ICL_DPLL_ENABLE) + the CDCLK PLL (BXT_DE_PLL_ENABLE).
 let I915_PLL_LOCK_REGS = [ 0x46010; 0x46014; 0x46018; 0x46030; 0x46070 ]
+let SKL_DSSM = 0x51004
 let I915_CDCLK_PLL_ENABLE = 0x46070
 let I915_PLL_ENABLE_BIT = 1u <<< 31
 let I915_PLL_LOCK_BIT = 1u <<< 30

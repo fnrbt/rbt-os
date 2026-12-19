@@ -8,6 +8,12 @@
 #     keys   platform=adl-s|adl-p sink=dp:1920x1080 port= tcmode= edp= seed=
 #            ctl=none|file|qmp (default none: any model .so)  knobs=k=v;k=v  timeout=SECS (per test binary, default 120)
 #            verdict=0 (do not let the strict i915 verdict fail the device)
+#            sleep=s2idle|deep  system sleep for suspend tests: mem_sleep_default (s2idle =
+#            suspend-to-idle / S0ix as on ADL-P laptops, deep = S3).  s2idle also gets
+#            -rtc clock=vm so the rtcwake alarm counts guest time (under icount sleep=off
+#            a host-clock alarm fires ~20x late in guest time).  Not with deep: in S3 every
+#            vCPU is parked, virtual time stops and a clock=vm alarm never fires, so a
+#            forced S3 (e.g. i915_suspend@basic-s3-*) never wakes in an s2idle run.
 #            mem=MiB guest RAM (default 2048).  List entries may carry a "mem=MiB"
 #            tag (e.g. gem_linear_blits sizes its working set from the 4 GiB GTT:
 #            "gem_linear_blits@basic mem=6144"); the VM gets the largest of the
@@ -26,7 +32,8 @@
 # dynamic binaries + every shared library they need, laid out as a root tree.
 # Results: linux/igt/results.txt "test@subtest PASS|SKIP|FAIL|CRASH|TIMEOUT|MISSING secs";
 # per-binary output in linux/igt/guest.log; dmesg in linux/dmesg.txt.
-# Device FAIL: any FAIL/CRASH/TIMEOUT/MISSING/NOTRUN, or (verdict=1) a strict verdict FAIL.
+# Device FAIL: no requested PASS, any FAIL/CRASH/TIMEOUT/MISSING/NOTRUN,
+# or (verdict=1) a strict verdict FAIL. SKIPs remain advisory.
 # shellcheck disable=SC1091
 source "$DEV_HOOK_DIR/../_fgpu.sh"
 DEV_KSITE='i915|drm|gpu/drm'
@@ -48,6 +55,7 @@ for _x in "${_kv[@]:1}"; do
         ctl=*) FGPU_CTL=${_x#*=} ;;
         timeout=*) IGT_TIMEOUT=${_x#*=} ;;
         budget=*) IGT_BUDGET=${_x#*=} ;;
+        sleep=*) IGT_SLEEP=${_x#*=} ;;
         verdict=*) IGT_VERDICT=${_x#*=} ;;
         mem=*) IGT_MEM=${_x#*=} ;;
     esac
@@ -117,7 +125,8 @@ dev_kmods() { echo i915; echo vgem; }     # vgem: gem_ringfill, prime tests (dma
 dev_guest_timeout() { echo "$IGT_BUDGET"; }
 dev_memory() { local t; t=$(igt_list_mem); (( ${t:-0} > IGT_MEM )) && echo "$t" || echo "$IGT_MEM"; }
 dev_kmod_args() { echo "i915 enable_guc=0 reset=0 dmc_firmware_path=/dev/null enable_dc=0 disable_power_well=0 enable_fbc=0 enable_psr=0 enable_sagv=0"; }
-dev_qemu_args() { fgpu_qemu_args; }
+dev_qemu_args() { fgpu_qemu_args; [[ "${IGT_SLEEP:-}" = s2idle ]] && printf '%s\n' -rtc clock=vm; return 0; }
+dev_kernel_append() { [[ -n "${IGT_SLEEP:-}" ]] && echo "mem_sleep_default=$IGT_SLEEP"; return 0; }
 # i915 module options.  Default: none -- i915 runs fully at its defaults
 # (GuC submission + SLPC, DMC, DC states, PSR, FBC, SAGV, reset policy as on
 # real hardware).  I915_ARGS_MODE=legacy restores the old workaround set (the
@@ -130,6 +139,18 @@ if [[ -z "${I915_ARGS+x}" ]]; then
 fi
 dev_kmod_args() { echo "i915 $I915_ARGS"; }
 
+# Match a result against the requested binary and subtest glob. Dynamic
+# results may also satisfy a request for their parent subtest.
+igt_result_matches() {
+    local entry=$1 name=$2 test=${1%%@*} result_test=${2%%@*}
+    [[ $name == "$entry" ]] && return 0 # guest's entry-level result
+    [[ $result_test == "$test" ]] || return 1
+    [[ $entry != *@* ]] && return 0
+    [[ $name == *@* ]] || return 1
+    local pattern=${entry#*@} sub=${name#*@}
+    [[ $sub == $pattern || ${sub%%@*} == $pattern ]]
+}
+
 dev_linux_check() {
     local bad=0 vbad=0
     # allow_hang entries: linux_verdict.py --allow-hang FILE (entries as written).
@@ -137,19 +158,30 @@ dev_linux_check() {
     [[ -s "$DEV_DIR/allow_hang.txt" ]] && FGPU_VERDICT_ARGV=(--allow-hang "$DEV_DIR/allow_hang.txt")
     fgpu_verdict >"$DEV_DIR/verdict.txt" 2>&1 || vbad=1
     sed -n 's/^\[igt\] RESULT //p' "$DEV_GUEST_LOG" >"$DEV_DIR/results.txt" 2>/dev/null
-    # list entries that produced no result line at all
-    local e
-    # (exact entry, its dynamic subtests, or for glob entries any subtest of the binary)
+    # Each entry must have a matching result, not merely another subtest
+    # of the same binary. A dynamic yield also covers its parent.
+    local e name status rest found matched_pass=0
+    local -a missing=()
     while read -r e; do
-        local key=$e; [[ $e = *[*?[]* ]] && key=${e%%@*}
-        awk -v k="$key" 'index($0, k " ") == 1 || index($0, k "@") == 1 { f = 1 } END { exit !f }' "$DEV_DIR/results.txt" \
-            || echo "$e MISSING 0" >>"$DEV_DIR/results.txt"
+        found=0
+        while read -r name status rest; do
+            if igt_result_matches "$e" "$name"; then
+                found=1
+                [[ $status == PASS ]] && matched_pass=1
+            fi
+        done <"$DEV_DIR/results.txt"
+        (( found )) || missing+=("$e")
     done <"$DEV_DIR/list.txt"
+    for e in "${missing[@]}"; do echo "$e MISSING 0" >>"$DEV_DIR/results.txt"; done
     local p s f
     p=$(grep -c ' PASS ' "$DEV_DIR/results.txt"); s=$(grep -c ' SKIP ' "$DEV_DIR/results.txt")
     f=$(grep -cE ' (FAIL|CRASH|TIMEOUT|MISSING|NOTRUN) ' "$DEV_DIR/results.txt")
     grep -E ' (FAIL|CRASH|TIMEOUT|MISSING|NOTRUN) ' "$DEV_DIR/results.txt" | head -5
     (( f > 0 )) && bad=1
+    if (( ! matched_pass )); then
+        echo "igt: no requested subtest PASS"
+        bad=1
+    fi
     if (( vbad )); then
         grep -m1 VERDICT "$DEV_DIR/verdict.txt"
         (( IGT_VERDICT )) && bad=1

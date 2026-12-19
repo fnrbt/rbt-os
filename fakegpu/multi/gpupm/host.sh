@@ -42,7 +42,7 @@ dev_qemu_args() { fgpu_qemu_args; }
 dev_linux_check() {
     local bad=0
     fgpu_verdict >"$DEV_DIR/verdict.txt" 2>&1 || { grep -m1 VERDICT "$DEV_DIR/verdict.txt"; bad=1; }
-    python3 -I "$DEV_HOOK_DIR/check.py" "$DEV_GUEST_LOG" "$GPUPM_PSR" >"$DEV_DIR/check.txt" 2>&1 || bad=1
+    python3 -I "$DEV_HOOK_DIR/check.py" "$DEV_GUEST_LOG" "$GPUPM_PSR" "${QEMU_STDERR:-$DEV_DIR/../qemu-stderr.log}" >"$DEV_DIR/check.txt" 2>&1 || bad=1
     grep '^FAIL' "$DEV_DIR/check.txt" | head -5
     tail -n 1 "$DEV_DIR/check.txt"
     return $bad

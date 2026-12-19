@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
-# Regression gate for fsc + the emulated Intel GPU.  Run before declaring a
-# change good.
+# Regression gate for the RBT compiler, OS and emulated Intel GPU.
 #
 #   fakegpu/harness/check_all.sh [quick|full]
 #
 # quick (~5 min):
-#   fsc-build      build the compiler from a snapshot of the current sources
-#                  (into the check dir; the tree's bin/ obj/ are not touched)
-#   fsc-tests      every compiler/tests/test_*.fsx with that compiler (pass = exit 0 and a
-#                  "Result:" line); FSC_XFAIL tests may fail
+#   rbtc-build     resolve the compiler built from the pinned RBT sources
+#   rbt-tests      run the compiler regressions with that compiler
 #   core-tests     fakegpu/Core/Tests (dotnet run -c Release)
 #   regs-check     fakegpu/regs/RegsCheck
 #   native-host    fakegpu/Native/test/host_test.c against the published .so
 #   linux          Linux i915 strict verdict, in-QEMU, unseeded
 #   os-gop         accept_os.sh on seed_gop_1024x768 (OS takeover + golden +
-#                  Linux reverse check); its EFI is reused by the full tier
+#                  Linux reverse check)
+#   os-virtio-desktop  the stock-QEMU desktop milestone: scripts/test_os_desktop.sh
+#                  with DEVICES="virtio bochs" (stock QEMU + OVMF, headless, no fake
+#                  GPU): typed command reaches the console, screen equals the goldens
+#                  fakegpu/harness/reference/os_desktop_{virtio,bochs}.png
 # full: quick plus, for every fakegpu/harness/reference/seed_*.json,
 #   os-<seed>      accept_os.sh SEED_STATE=<seed> (sink flags from the seed)
 #   linux-<seed>   Linux strict verdict seeded with <seed>
@@ -22,12 +23,15 @@
 #                  /sys/class/backlight writes must reach the model PWM duty)
 #   multi-quick    harness/multi combined boot (q35; Linux + OS) of every
 #                  device: gpu nvme ahci xhci-kbd nic touchpad (quick tier)
-#   os-kvm-smp1/smp4/mdai-smp4  full tier: OS boot under real KVM (-cpu host;
-#                  local nested KVM and the mdai pool): console + ring-3 heartbeat
-#   igt-kms-adls/adlp, gem, igt-gem-bat, gpupm   full tier: GPU-area regression
+#   multi-desktop  full tier: paired laptop profile with audio, EC and three NICs
+#   os-kvm-smp1/smp4  full tier: OS boot under real KVM (-cpu host;
+#                  local nested KVM; the mdai pool item retired 12-16): console + ring-3 heartbeat
+#   igt-kms-adls/adlp, gem, igt-gem-bat, gpupm, igt-pm-adlp/adls, igt-rps-adls, igt-freq-adlp   full tier: GPU-area regression
 #                  boots (Linux; IGT kms lists on ADL-S/ADL-P, G3 GEM, G2 PM)
 #   multi-*        full tier: pc variant, dual-pipe / 4K GPU sets, storage,
-#                  nic and touchpad alone.  Unbuilt device models are SKIP.
+#                  nic and touchpad alone. Every requested device must pass.
+#   fch-core-tests full tier: fakefch/Core/Tests (AMD FCH GPIO/I2C model unit
+#                  tests; build output under the check dir, not the tree)
 #   linux-q35, linux-q35-<seed>  the same on MACHINE=q35 + OVMF (BARs above
 #                  4G) for gop_1024x768, edp1920x1080_dp2560x1440, edp_3840x2160
 #   os-q35-<seed>  accept_os.sh MACHINE=q35 on those three seeds (golden +
@@ -39,25 +43,21 @@
 #   JOBS=N         max concurrent items (default 3; nproc/2 in wave gates)
 #   RETRY=0        do not rerun a failed item (default: rerun once; a pass on
 #                  the rerun is reported as "PASS (retry)" -- flaky)
-#   BUILD_FSC=0    use FSC (default bin/Debug/net10.0/fsc) instead of
-#                  building the current sources
-#   FSC_XFAIL      space-separated expected-fail compiler tests
-#                  (default: test_ptr32_uefi -- needs host port I/O)
 #   ONLY=regex     run only items whose name matches
-#   USE_BUILD_SERVICE=0  do not go through tools/build/b (see below)
+#   USE_BUILD_SERVICE=0  do not re-execute under `b run`; resolve RBT artifacts
+#                       from the build store as needed
 # Logs: fakegpu/runs/check-<timestamp>/ (summary.txt, <item>.log, item WORKDIRs).
-# Exit 0 iff every item passes (XFAIL tests may fail; an XPASS is reported).
+# Exit 0 iff every item passes or is skipped.
 # The published model .so and QEMU prefix are tested as they are: rebuild
 # them first (fakegpu/Native: dotnet publish -c Release -r linux-x64;
 # fakegpu/qemu/build.sh) if your change touches them.  Never uses /tmp.
 #
 # Build service (tools/build/README.md): by default this script re-executes
 # itself as `tools/build/b run fakegpu/harness/check_all.sh ...`, which pins
-# the compiler (built from the current sources, content-addressed and shared
-# between agents), the OS EFI, the Core tests, RegsCheck, and snapshots of
-# the published model .so and QEMU prefix, and runs snapshot copies of the
-# harness scripts.  Edits or rebuilds during the check cannot affect it; the
-# pins are recorded in <check dir>/pins.txt.  USE_BUILD_SERVICE=0 = old way.
+# the RBT compiler and linker, the OS EFI, the Core tests, RegsCheck, and
+# snapshots of the published model .so and QEMU prefix, and then runs
+# snapshot copies of the harness scripts. Edits or rebuilds during the
+# check cannot affect it; pins are recorded in <check dir>/pins.txt.
 set -uo pipefail
 # The whole body is one { } block, so bash parses all of it before running:
 # editing this file while a check is in progress cannot break that check.
@@ -66,11 +66,14 @@ TIER="${1:-quick}"
 case "$TIER" in quick|full) ;; *) echo "usage: $0 [quick|full]" >&2; exit 2 ;; esac
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
-if [[ -z "${B_PINNED:-}" && "${USE_BUILD_SERVICE:-1}" = "1" && -x "$ROOT/tools/build/b" ]]; then
-    B_ROOT="${B_ROOT:-$ROOT}" "$ROOT/tools/build/b" run "$ROOT/fakegpu/harness/check_all.sh" "$@"
+B="$ROOT/tools/build/b"
+if [[ -z "${B_PINNED:-}" && "${USE_BUILD_SERVICE:-1}" = "1" ]]; then
+    B_ROOT="${B_ROOT:-$ROOT}" "$B" run "$ROOT/fakegpu/harness/check_all.sh" "$@"
     rc=$?
-    (( rc != 97 )) && exit $rc
-    echo "check_all: build service setup failed; running unpinned" >&2
+    if (( rc == 97 )); then
+        echo "check_all: build service setup failed; not running without pins" >&2
+    fi
+    exit "$rc"
 fi
 TS="$(date +%m%d-%H%M%S)"
 C="$(cd "$ROOT/fakegpu/runs" && pwd -P)/check-$TS"   # physical path (pinned runs use a shadow root)
@@ -84,8 +87,6 @@ ulimit -c 0   # no core dumps in the repo from crashing tests
 # Default 3 concurrent items (VM fair share per track); wave gates (B_VM_PRIO=1) use nproc/2.
 JOBS="${JOBS:-$( [[ "${B_VM_PRIO:-0}" != 0 ]] && echo $(( $(nproc) / 2 )) || echo 3 )}"; (( JOBS < 1 )) && JOBS=1
 RETRY="${RETRY:-1}"
-BUILD_FSC="${BUILD_FSC:-1}"
-FSC_XFAIL="${FSC_XFAIL-test_ptr32_uefi}"
 ONLY="${ONLY:-.}"
 REF="$ROOT/fakegpu/harness/reference"
 H="$ROOT/fakegpu/harness"
@@ -93,65 +94,37 @@ MODEL_SO="$ROOT/fakegpu/Native/bin/Release/net10.0/linux-x64/publish/libfakegpu_
 QEMU_BIN="$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64"
 
 {
-    echo "tier=$TIER jobs=$JOBS retry=$RETRY build_fsc=$BUILD_FSC"
+    echo "tier=$TIER jobs=$JOBS retry=$RETRY"
     echo "git_head=$(git rev-parse --short HEAD 2>/dev/null)"
     [[ -n "${B_PIN_DIR:-}" ]] && echo "pinned=$B_PIN_DIR/pins.txt (copied to pins.txt)"
-    for f in "$MODEL_SO" "$QEMU_BIN" "$ROOT/bin/Debug/net10.0/fsc.dll"; do
+    for f in "$MODEL_SO" "$QEMU_BIN"; do
         [[ -e "$f" ]] && echo "artifact $(date -r "$f" '+%F %T') $(sha256sum "$f" | cut -c1-12) ${f#$ROOT/}" \
                       || echo "artifact MISSING ${f#$ROOT/}"
     done
 } >"$C/env.txt"
 cat "$C/env.txt"
 [[ -n "${B_PIN_DIR:-}" && -r "$B_PIN_DIR/pins.txt" ]] && cp "$B_PIN_DIR/pins.txt" "$C/pins.txt"
-# Pinned (build service) artifacts; only used for the default BUILD_FSC=1.
-PIN_FSC=""; [[ "$BUILD_FSC" = "1" && -x "${B_PIN_FSC:-}" ]] && PIN_FSC=$B_PIN_FSC
 
 # ---------------------------------------------------------------- items
 # Each item is a function; it runs with cwd=$ROOT, its log is $C/<name>.log
 # and its scratch dir is $C/<name>/ (passed as $1).  Return 0 = PASS.
 
-item_fsc_build() {
-    local d=$1
-    if [[ "$BUILD_FSC" != "1" ]]; then
-        echo "BUILD_FSC=0: using ${FSC:-$ROOT/bin/Debug/net10.0/fsc}"
-        return 0
+rbtc_path() {
+    local rbtc=${B_PIN_RBTC:-}
+    if [[ -z "${B_PINNED:-}$rbtc" ]]; then
+        rbtc=$("$B" path rbtc) || return
     fi
-    if [[ -n "$PIN_FSC" ]]; then
-        echo "build service: $PIN_FSC (current sources, content-addressed)"
-        return 0
-    fi
-    mkdir -p "$d/src"
-    cp "$ROOT"/compiler/*.fs "$ROOT/compiler/fsc.fsproj" "$d/src/"
-    dotnet build "$d/src/fsc.fsproj" -c Release -o "$C/fsc" -nologo -v q 2>&1 | tail -n 20
-    [[ -x "$C/fsc/fsc" ]]
+    [[ -x "$rbtc" ]] || { echo "no executable rbtc at ${rbtc:-B_PIN_RBTC unset}" >&2; return 1; }
+    printf '%s\n' "$rbtc"
 }
-fsc_path() { if [[ -n "$PIN_FSC" ]]; then echo "$PIN_FSC"; elif [[ "$BUILD_FSC" = "1" ]]; then echo "$C/fsc/fsc"; else echo "${FSC:-$ROOT/bin/Debug/net10.0/fsc}"; fi; }
 
-item_fsc_tests() {
-    local d=$1 fsc; fsc=$(fsc_path)
-    [[ -x "$fsc" ]] || { echo "no compiler at $fsc"; return 1; }
-    mkdir -p "$d"
-    export FSCBIN="$fsc" OUTD="$d"
-    ls compiler/tests/test_*.fsx | xargs -P 6 -I{} bash -c '
-        f={}; b=$(basename "${f%.fsx}"); mkdir -p "$OUTD/tmp/$b"
-        TMPDIR="$OUTD/tmp/$b" timeout 300 "$FSCBIN" "$f" >"$OUTD/$b.out" 2>"$OUTD/$b.err"; rc=$?
-        res=$(grep -a "^Result:" "$OUTD/$b.out" | tail -n 1)
-        if [[ $rc -eq 0 && -n "$res" ]]; then echo "$b PASS rc=$rc $res"; else echo "$b FAIL rc=$rc $res"; fi >"$OUTD/$b.sum"'
-    rm -rf "$d/tmp"
-    local pass=0 fail=0 xfail=0 xpass=0 bad=() xp=() s name res rest total
-    for s in "$d"/*.sum; do
-        read -r name res rest <"$s"
-        if [[ " $FSC_XFAIL " = *" $name "* ]]; then
-            if [[ $res = PASS ]]; then xpass=$((xpass+1)); xp+=("$name")
-                echo "XPASS $name ($rest) -- UNEXPECTEDLY PASSED: drop it from FSC_XFAIL once its fix is confirmed"
-            else xfail=$((xfail+1)); echo "XFAIL $name ($rest)"; fi
-        elif [[ $res = PASS ]]; then pass=$((pass+1))
-        else fail=$((fail+1)); bad+=("$name"); echo "FAIL  $name ($rest)"; fi
-    done
-    total=$((pass+fail+xfail+xpass))
-    echo "fsc-tests: $((pass+xpass))/$total pass, $fail unexpected fail, $xfail xfail, $xpass xpass"
-    echo "NOTE=$((pass+xpass))/$total pass, $xfail xfail${bad:+, FAIL: ${bad[*]}}${xp:+; UNEXPECTEDLY PASSED (xfail): ${xp[*]}}" >"$d/note"
-    (( fail == 0 ))
+item_rbtc_build() { rbtc_path; }
+
+item_rbt_tests() {
+    local d=$1 rbtc
+    rbtc=$(rbtc_path) || return
+    mkdir -p "$d/tmp" || return
+    RBTC="$rbtc" TMPDIR="$d/tmp" bash harness/rbt/regress.sh
 }
 
 item_core_tests() {
@@ -163,6 +136,19 @@ item_core_tests() {
         dotnet run -c Release --project fakegpu/Core/Tests/FakeGpu.Core.Tests.fsproj 2>&1 | tail -n 40
     fi
     local rc=${PIPESTATUS[0]}
+    return $rc
+}
+
+item_fch_core_tests() {
+    local d=$1; mkdir -p "$d"
+    if ! tools/build/dn build fakefch/Core/Tests/FakeFch.Core.Tests.fsproj -c Release \
+            --artifacts-path "$d/art" -nodeReuse:false -v q >"$d/build.log" 2>&1; then
+        grep -E "error" "$d/build.log" | head -n 20; echo "fakefch Core tests do not build"; return 1
+    fi
+    local dll; dll=$(find "$d/art" -name FakeFch.Core.Tests.dll -path "*bin*" | head -n 1)
+    dotnet "$dll" 2>&1 | tail -n 40
+    local rc=${PIPESTATUS[0]}
+    rm -rf "$d/art"
     return $rc
 }
 
@@ -254,16 +240,39 @@ item_linux() {  # $1 dir, $2 optional seed, $3 machine (pc|q35)
     return $rc
 }
 
-item_os() {  # $1 dir, $2 seed (or ""), $3 variant
-    local d=$1 seed=${2:-} variant=${3:-base}
-    rm -rf "$d"; mkdir -p "$d"
-    local env=(FSC="$(fsc_path)" VARIANT="$variant" WORKDIR="$d")
-    [[ -n "$seed" ]] && env+=(SEED_STATE="$seed")
-    # Reuse the EFI built by os-gop (same compiler, same sources).
-    if [[ -s "$C/os-gop/fsc-fakegpu-vfio-BOOTX64.EFI" && "$d" != "$C/os-gop" ]]; then
-        cp "$C/os-gop/fsc-fakegpu-vfio-BOOTX64.EFI" "$d/"
-        env+=(SKIP_BUILD=1)
+# Manual runs resolve one shared EFI from the store, even if ONLY selects
+# just a combined boot. A pinned run must use its native EFI pin.
+gate_efi() {
+    local efi=${B_PIN_EFI:-}
+    if [[ -n "${B_PINNED:-}$efi${B_PIN_EFI_COMPILER:-}" ]]; then
+        if [[ "${B_PIN_EFI_COMPILER:-}" != rbt || ! -s "$efi" ]]; then
+            echo "check_all: missing native EFI pin (B_PIN_EFI=${efi:-unset}, B_PIN_EFI_COMPILER=${B_PIN_EFI_COMPILER:-unset})" >&2
+            return 1
+        fi
+        printf '%s\n' "$efi"
+    else
+        shared_efi
     fi
+}
+
+shared_efi() (
+    flock 9 || return
+    local efi
+    if [[ -s "$C/os-efi.path" ]]; then
+        IFS= read -r efi <"$C/os-efi.path" || return
+        if [[ -s "$efi" ]]; then printf '%s\n' "$efi"; return; fi
+    fi
+    efi=$("$B" path efi --files-from "$ROOT/os/files.txt") || return
+    [[ -s "$efi" ]] || { echo "check_all: missing EFI at $efi" >&2; return 1; }
+    printf '%s\n' "$efi" | tee "$C/os-efi.path"
+) 9>"$C/os-efi.lock"
+
+item_os() {  # $1 dir, $2 seed (or ""), $3 variant
+    local d=$1 seed=${2:-} variant=${3:-base} efi
+    rm -rf "$d"; mkdir -p "$d"
+    efi=$(gate_efi) || return
+    local env=(VARIANT="$variant" WORKDIR="$d" B_PIN_EFI="$efi" B_PIN_EFI_COMPILER=rbt SKIP_BUILD=0)
+    [[ -n "$seed" ]] && env+=(SEED_STATE="$seed")
     env "${env[@]}" "$H/accept_os.sh"
 }
 
@@ -302,12 +311,14 @@ w_linux_q35() { local seed=$1 d=$2; item_linux "$d" "$seed" q35; }
 w_os() { local seed=$1 variant=$2 d=$3; item_os "$d" "$seed" "$variant"; }
 w_os_q35() { local seed=$1 d=$2; MACHINE=q35 item_os "$d" "$seed" base; }
 # Combined boots (harness/multi): one QEMU, many devices, Linux and OS.
-# rc 77 (every device's model/hook missing) = SKIP.
+# A missing requested device fails the paired verdict.
 w_multi() {  # machine "devices" dir
     local machine=$1 devs=$2 d=$3 rc
     rm -rf "$d"
+    local efi="${OS_EFI:-}"
+    [[ -n "$efi" ]] || efi=$(gate_efi) || return
     # shellcheck disable=SC2086
-    WORKDIR="$d" "$ROOT/harness/multi/multi.sh" --mode both --machine "$machine" $devs
+    OS_EFI="$efi" USE_BUILD_SERVICE=0 WORKDIR="$d" "$ROOT/harness/multi/multi.sh" --mode both --require-all --machine "$machine" $devs
     rc=$?
     { printf 'NOTE='; awk '$1 ~ /^(linux|os)$/ && $3 ~ /^(PASS|FAIL)$/ {printf "%s/%s=%s ", $1, $2, $3}' "$d/summary.txt" 2>/dev/null
       echo; } >"$d.note"
@@ -332,28 +343,37 @@ w_multi_linux() {  # machine "devices" dir
 w_os_kvm() {  # smp where(local|remote) dir
     local smp=$1 where=$2 d=$3
     rm -rf "$d"; mkdir -p "$d"
-    SMP=$smp OS_KVM_WHERE=$where WORKDIR="$d" bash "$ROOT/scripts/os_kvm.sh"
+    local efi="${OS_EFI:-}"
+    [[ -n "$efi" ]] || efi=$(gate_efi) || return
+    OS_EFI="$efi" SMP=$smp OS_KVM_WHERE=$where WORKDIR="$d" bash "$ROOT/scripts/os_kvm.sh"
+}
+# The OS as a desktop on stock QEMU devices (virtio-gpu; bochs-display = the
+# GOP fallback): the user's stock-QEMU desktop milestone.  Uses the pinned EFI
+# when b pinned one (same os/files.txt).
+w_os_desktop() {  # dir
+    local d=$1
+    rm -rf "$d"; mkdir -p "$d"
+    DEVICES="virtio bochs" WORKDIR="$d" EFI="${B_PIN_EFI:-}" bash "$ROOT/scripts/test_os_desktop.sh"
 }
 # long IGT lists (G3's gem BAT: ~240 s of tests + boot) get a longer budget
 w_multi_linux_long() { TIMEOUT=900 GUEST_TIMEOUT=800 w_multi_linux "$@"; }
 MULTI_ALL="gpu nvme ahci xhci-kbd nic touchpad"
 
 T0=$(date +%s)
-# Phase 1: builds and fast independent checks.
-run_item fsc-build   item_fsc_build
+# Base checks. The regressions resolve rbtc independently so ONLY can
+# select either compiler item.
+run_item rbtc-build  item_rbtc_build
 run_item core-tests  item_core_tests
 run_item regs-check  item_regs_check
 run_item native-host item_native_host
 run_item host-paths  item_host_paths
 run_item linux       w_linux ""
-# Phase 2 needs the compiler; a pinned one is ready now, so don't wait.
-[[ -n "$PIN_FSC" ]] || wait_all
-# Phase 2: things needing the compiler.
-run_item fsc-tests   item_fsc_tests
+run_item rbt-tests   item_rbt_tests
 run_item os-gop      w_os "$REF/seed_gop_1024x768.json" base
 run_item multi-quick w_multi q35 "$MULTI_ALL"
+run_item os-virtio-desktop w_os_desktop
 if [[ "$TIER" = "full" ]]; then
-    wait_all   # os-gop's EFI is reused by the matrix
+    wait_all   # finish the base checks before starting the full matrix
     for s in "$REF"/seed_*.json; do
         n=$(basename "$s" .json); n=${n#seed_}
         [[ "$n" = gop_1024x768 ]] || run_item "os-$n" w_os "$s" base
@@ -366,24 +386,37 @@ if [[ "$TIER" = "full" ]]; then
         run_item "linux-q35-$n" w_linux_q35 "$REF/seed_$n.json"
         run_item "os-q35-$n" w_os_q35 "$REF/seed_$n.json"
     done
-    # Combined-boot matrix; devices whose model is not built yet are SKIPs.
+    # Paired boots require every device on both guest kernels.
+    # Read the ACPI baseline before EC battery injection. Exercise the lid
+    # and backlight before the GPU probe takes DRM master until shutdown.
+    run_item multi-desktop  w_multi q35 "acpi ec gpu:laptop_edp_1920x1080 audio:analog=alc256 nvme ahci xhci-kbd nic nic2 vnet touchpad:apic"
     run_item multi-pc       w_multi pc  "$MULTI_ALL"
     run_item multi-dual     w_multi q35 "gpu:edp1920x1080_dp2560x1440 nic touchpad"
     run_item multi-4k       w_multi q35 "gpu:edp_3840x2160 nvme ahci"
     run_item multi-storage  w_multi q35 "nvme ahci xhci-kbd"
     run_item multi-nic      w_multi q35 "nic"
     run_item multi-touchpad w_multi q35 "touchpad"
+    run_item fch-core-tests item_fch_core_tests
     # GPU areas: KMS (ADL-S, ADL-P), GEM (G3's gemtest + IGT gem BAT list), PM (G2)
     run_item igt-kms-adls   w_multi_linux q35 "igt:kms"
     run_item igt-kms-adlp   w_multi_linux q35 "igt:kms,platform=adl-p"
     run_item gem            w_multi_linux q35 "gem"
     run_item igt-gem-bat    w_multi_linux_long q35 "igt:$ROOT/fakegpu/multi/gem/igt_gem_bat.txt"
     run_item gpupm          w_multi_linux q35 "gpupm"
+    run_item igt-pm-adlp    w_multi_linux q35 "igt:pm_s2idle_adlp,platform=adl-p,seed=laptop_edp_1920x1080,sleep=s2idle,timeout=240"
+    run_item igt-pm-adls    w_multi_linux q35 "igt:pm_s3_adls,sleep=deep,timeout=240"
+    run_item igt-rps-adls   w_multi_linux q35 "igt:pm_rps_adls,timeout=240"
+    run_item igt-freq-adlp  w_multi_linux q35 "igt:pm_freq_adlp,platform=adl-p,seed=laptop_edp_1920x1080,timeout=240"
     # OS under real KVM (L owns the ring-3 #GP under -cpu host: registered known failure)
     run_item os-kvm-smp1      w_os_kvm 1 local
     run_item os-kvm-smp4      w_os_kvm 4 local
-    run_item os-kvm-mdai-smp4 w_os_kvm 4 remote
 fi
+wait_all
+# Buf capabilities (track M) over every OS boot of this run: FAIL on a
+# [BUFCAP] STRICT line (a converted subsystem used/passed a buf it was not
+# given); the note counts the remaining implicit transfers (audit mode).
+item_bufcap_audit() { local d=$1; mkdir -p "$d"; bash "$ROOT/scripts/bufcap_audit.sh" "$C" "$d.note"; }
+run_item bufcap-audit item_bufcap_audit
 wait_all
 T1=$(date +%s)
 
@@ -397,10 +430,16 @@ note_for() {
 nfail=0
 {
     printf '%-34s %-13s %6s  %s\n' ITEM RESULT SECONDS NOTE
+    if (( ${#ORDER[@]} == 0 )); then
+        echo "FAIL: ONLY=$ONLY matched no $TIER checks"
+        nfail=1
+    fi
     for n in "${ORDER[@]}"; do
         if [[ -f "$C/$n.status" ]]; then read -r rc tries secs <"$C/$n.status"; else rc=99 tries=1 secs=0; fi
         if (( rc == 0 )); then res=PASS; (( tries > 1 )) && res="PASS (retry)"
-        elif (( rc == 77 )); then res=SKIP
+        elif (( rc == 77 )); then
+            res=SKIP
+            if [[ "$ONLY" != . ]]; then nfail=$((nfail+1)); fi
         else res=FAIL; nfail=$((nfail+1)); fi
         printf '%-34s %-13s %6s  %s\n' "$n" "$res" "$secs" "$(note_for "$n")"
     done

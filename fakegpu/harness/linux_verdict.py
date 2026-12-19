@@ -25,6 +25,7 @@ Strict mode fails on any complaint in a FAIL category:
   atomic_update_failure  "*ERROR* Atomic update failure"
   i915_error           any other i915 "*ERROR*"
   gt_wedged            GT declared wedged (e.g. intel_gt_set_wedged_on_init)
+  gt_topology          i915_sseu_status reports no available subslices or EUs
   gpu_hang             GPU hang / engine or GT reset reported by i915 ("GPU HANG:",
                        "Resetting <engine> for ...", "context reset due to GPU hang",
                        "Resetting chip for ...")
@@ -74,7 +75,7 @@ CHECKSUM_FB1 = "0xab171509"
 CHECKSUM_FB2 = "0x17c9f800"  # drm_kms_probe inverted-gradient flip buffer
 
 FAIL_CATS = [
-    "backend_error", "scanout", "bug_oops_panic", "gt_wedged", "gpu_hang", "warn", "call_trace",
+    "backend_error", "scanout", "bug_oops_panic", "gt_wedged", "gt_topology", "gpu_hang", "warn", "call_trace",
     "pipe_state_mismatch", "flip_done_timeout", "commit_wait_timeout",
     "timeout_other", "atomic_update_failure", "i915_error", "iir_not_zero",
     "kms_userspace", "hwlint",
@@ -271,6 +272,10 @@ def analyse_guest_flow(qemu_lines, c):
     done = False
     for l in qemu_lines:
         l = ANSI_RE.sub("", l)
+        # A zero DSS fuse can still produce correct scanout. Only the
+        # available topology is invariant; idle GTs may have zero enabled EUs.
+        if "Available " in l and re.fullmatch(r"\s*Available (?:Subslice|EU) Total:\s*0\s*", l):
+            c.add("gt_topology", l.strip())
         if l.startswith("[kms]") and re.search(r"(failed|\bno \w+)", l) and "holding display" not in l:
             c.add("kms_userspace", re.sub(r"\s+", " ", l.strip()))
         if l.startswith("[kms] flip event not delivered"):
