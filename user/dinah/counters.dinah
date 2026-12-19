@@ -153,4 +153,22 @@ check(image.call(pair) == 0xff001020 && worker.blend(pair) == 0xff001020, "local
 check(image.release() == 0 && status() == 0, "release image")
 check(image.call(pair) eq null && worker.blend(0xff123456) == 0xff123456, "independent route")
 check(worker.release() == 0 && status() == 0, "close worker")
+
+var widget = root.resolve("wisp")
+if widget eq null {
+  check(status() == 5, "display setup failed")
+} else {
+  var enabled = 0
+  check(widget.show(enabled) == enabled, "first frame")
+  while true {
+    var event = widget.next(0)
+    check(status() == 0, "widget disconnected")
+    if event == -1 { break }
+    if event == 1 {
+      enabled = 1 - enabled
+      check(widget.show(enabled) == enabled, "repaint")
+    }
+  }
+  check(widget.release() == 0 && status() == 0, "close widget")
+}
 total

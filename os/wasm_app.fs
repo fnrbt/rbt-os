@@ -2,13 +2,13 @@ module WasmApp
 
 open AppCanvas
 
-// The two scalar Wasm exports own the puzzle rules and pixel art. The host
-// keeps the returned bitboard between events, maps input and scales spans.
+// Each instance gives Wasm a private page. View is the last moves:board
+// reply for painting; inputs never send the board or move count back.
 type private State =
-    { mutable Board: int64
+    { Memory: byte[]
+      mutable View: int64
       mutable Cursor: int
       mutable Level: int
-      mutable Moves: int
       mutable Down: bool
       mutable Left: int
       mutable Top: int
@@ -16,25 +16,39 @@ type private State =
       mutable Side: int
       mutable MenuTop: int }
 
+let private board s = s.View &&& 0xffffffffL
+
+let private lights input = Some (WasmLights.run input)
+
+let private step s action =
+    match WasmHistory.run s.Memory lights (int64 action) with
+    | None -> false
+    | Some view ->
+        s.View <- view
+        true
+
 let private start s level =
-    s.Board <- WasmLights.run (int64 (25 + level) <<< 32)
-    s.Level <- level
-    s.Cursor <- 12
-    s.Moves <- 0
-    true
+    if step s (25 + level) then
+        s.Level <- level
+        s.Cursor <- 12
+        true
+    else false
+
+let private move s action =
+    let before = s.View
+    step s action && s.View <> before
 
 let private press s tile =
-    if s.Board = 0L then false
-    else
-        s.Board <- WasmLights.run (s.Board ||| (int64 tile <<< 32))
+    if move s tile then
         s.Cursor <- tile
-        s.Moves <- s.Moves + 1
         true
+    else false
 
 let private key s code _mods =
     match code with
     | 2 | 3 | 4 -> start s (code - 2)
     | 19 -> start s s.Level
+    | 44 -> move s 28 // Z: undo, including the winning move
     | 57 | 28 -> press s s.Cursor
     | _ ->
         let i = s.Cursor
@@ -45,7 +59,7 @@ let private key s code _mods =
             elif code = 106 && i % 5 < 4 then i + 1
             else i
         s.Cursor <- target
-        target <> i && s.Board <> 0L
+        target <> i && board s <> 0L
 
 let private pointer s x y down =
     let clicked = down && not s.Down
@@ -67,7 +81,7 @@ let private pointer s x y down =
 let private drawBoard s (canvas: Canvas) =
     let size = 50 * s.Scale
     canvas.Fill (s.Left - 4) (s.Top - 4) (size + 8) (size + 8) 0x101927
-    let scene = s.Board ||| (int64 s.Cursor <<< 40)
+    let scene = board s ||| (int64 s.Cursor <<< 40)
     for tile = 0 to 24 do
         let sprite = scene ||| (int64 tile <<< 32)
         let left = s.Left + (tile % 5) * 10 * s.Scale
@@ -97,7 +111,7 @@ let private paint s (canvas: Canvas) =
     s.MenuTop <- (h - 216) / 2
     canvas.Fill 0 0 w h 0x182336
     drawBoard s canvas
-    let won = s.Board = 0L
+    let won = board s = 0L
     let accent = 0x63EAD0
     if wide then
         let x = s.Side
@@ -110,7 +124,7 @@ let private paint s (canvas: Canvas) =
             canvas.Fill left (y + 28) 48 26 (if selected then accent else 0x25344A)
             canvas.Text (left + 20) (y + 33) (if selected then 0x101927 else 0xDEEAFF) (string (i + 1))
         canvas.Text x (y + 66) 0xDEEAFF "Moves"
-        canvas.Text (x + 56) (y + 66) 0xDEEAFF (string s.Moves)
+        canvas.Text (x + 56) (y + 66) 0xDEEAFF (string (int (s.View >>> 32)))
         canvas.Text x (y + 96) accent (if won then "All dark! Solved." else "Turn all lights off")
         canvas.Text x (y + 120) 0xA2B5D0 "Tap to flip a cross"
         canvas.Text x (y + 140) 0xA2B5D0 "Arrows + Space"
@@ -123,7 +137,7 @@ let private paint s (canvas: Canvas) =
 
 let create () : App =
     let s =
-        { Board = 0L; Cursor = 12; Level = 0; Moves = 0; Down = false
+        { Memory = Array.zeroCreate<byte> 65536; View = 0L; Cursor = 12; Level = 0; Down = false
           Left = 0; Top = 0; Scale = 0; Side = 0; MenuTop = 0 }
     start s 0 |> ignore
     { Paint = paint s; Key = key s; Pointer = pointer s }

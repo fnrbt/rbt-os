@@ -3,8 +3,42 @@ module ForeignApp
 open UmSection
 open CapRpc
 
+// Dinah owns the model. Only the Wisp provider sees window events and
+// writable pixels; its client receives activation, dismissal or idle.
+let private checkbox surface =
+    let mutable over = false
+    let paint on handle length =
+        let fb = bufAddrPtr handle
+        if kIsNull fb then false
+        else
+            gpuFillSpanK fb (length / 4) 0x192333
+            let ink y text = gpuDrawInk fb 1280 0 0 320 144 24 y 320 text 0xE4E6EA
+            ink 20 "Dinah + Wisp"
+            drawCheckbox (kAdd fb ((60 * 320 + 24) * 4<bytes>)) 1280<bytes> on
+            gpuDrawInk fb 1280 0 0 320 144 52 60 320 "Use blue accent" 0xE4E6EA
+            ink 106 "Space to toggle   Esc to quit"
+            for y = 0 to 5 do
+                gpuFillSpanK (kAdd fb (y * 1280<bytes>)) 320 (if on then 0x5C9AE8 else 0x526174)
+            true
+    service "Checkbox/1" [|
+        methodOf 2 "show" wordKind wordKind (fun arg ->
+            match arg with
+            | Word n when n = 0L || n = 1L ->
+                if RawSurface.presentWith surface (paint (n = 1L)) then Word n else Error closed
+            | _ -> Error badType)
+        methodOf 3 "next" wordKind wordKind (fun _ ->
+            match (RawSurface.poll surface).Scalar with
+            | -1 | 0x06000000 | 0x01010001 -> Word -1L
+            | 0x01010039 -> Word 1L
+            | 0x03010110 when over -> Word 1L
+            | p when p >>> 24 = 2 ->
+                over <- Wisp.Checkbox.contains ((p &&& 4095) - 24) (((p >>> 12) &&& 4095) - 60)
+                Word 0L
+            | _ -> Word 0L)
+    |]
+
 // The service heap owns all counter state. Only wire values cross to the VM.
-let private provider (channel, image) =
+let private provider (channel, (image, port)) =
     if not (boxTake image) then failwith "module provider grant"
     let counter () =
         let mutable value = 0L
@@ -21,8 +55,16 @@ let private provider (channel, image) =
         Box.Managed ("counter", counter)
         Box.Scalar { Name = "rbt.renderer"; Image = image; Interface = "Renderer/1"; Method = "blend" }
     |]
-    serve channel (environment [| "modules" |] (fun name ->
-        if name = "modules" then modules else Error denied))
+    let surface = if gpuPortAvailable port then RawSurface.openClient port 320 144 else None
+    let widget = Option.map checkbox surface
+    match surface with Some _ -> putS "[WISP] configured\n" | None -> ()
+    let names = if gpuPortAvailable port then [| "modules"; "wisp" |] else [| "modules" |]
+    serve channel (environment names (fun name ->
+        if name = "modules" then modules
+        elif name = "wisp" && gpuPortAvailable port then
+            match widget with Some value -> value | None -> Error closed
+        else Error denied))
+    Option.iter RawSurface.retire surface
 
 let private arena = umUserWindowBase + 0x20000000L<userva>
 let private ceiling = int64 umUserWindowBase + 0x40000000L
@@ -217,12 +259,16 @@ let private execute gate root entry input worker =
     pageFreeK state
     status
 
-let private run (gate, root, entry, input, image) =
+let private run (gate, root, entry, input, image, port) =
     bufCapStrict ()
     let mutable status = -1L
     if (input = noFrozenBuf || bufFrozenTake input) && boxTake image then
         match spawn "modules" 0 (heapSize 524288L<bytes>) 65536L<bytes>
-                  (fun child -> if boxShare image child then Some image else None) (boxReclaim image) provider with
+                  (fun child ->
+                      let bound = gpuBindPort port child
+                      if (not (gpuPortAvailable port) || gpuPortAvailable bound) && boxShare image child then
+                          Some (image, bound)
+                      else None) (boxReclaim image) provider with
         | Some worker ->
             boxRelease image
             status <- execute gate root entry input worker
@@ -244,7 +290,7 @@ let private read name =
     for i = 0 to size - 1 do kWr8 p (i * 1<bytes>) (fwcfgByte ())
     h
 
-let boot gate dinah =
+let boot gate dinah port =
     let elf = read (if dinah then "opt/fsc/dinah" else "opt/fsc/caps")
     let input = if dinah then bufFreeze (read "opt/fsc/dinah-unit") else noFrozenBuf
     if dinah && input = noFrozenBuf then failwith "Dinah unit grant"
@@ -257,10 +303,12 @@ let boot gate dinah =
     bufRelease elf
     let id = spawnWithWiring (if dinah then "dinah" else "c-caps") 0 (heapSize 1048576L<bytes>) 131072L<bytes>
                  (fun child ->
-                     if (not dinah || bufFrozenShare input child) && boxShare image child then
-                         Some (gate, root, entry, input, image)
+                     let moved = gpuMovePort port child
+                     if (not (gpuPortAvailable port) || gpuPortAvailable moved) &&
+                        (not dinah || bufFrozenShare input child) && boxShare image child then
+                         Some (gate, root, entry, input, image, moved)
                      else None)
-                 run (fun child -> bufFrozenReclaim input child; boxReclaim image child)
+                 run (fun child -> endpointAbort child; bufFrozenReclaim input child; boxReclaim image child)
     if dinah then bufFrozenRelease input
     boxRelease image
     if int64 id = 0L then

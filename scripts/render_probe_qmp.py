@@ -60,7 +60,10 @@ SIZE = (1024, 768)
 class SerialProof:
     def __init__(self, stream, mode):
         self.stream = stream
-        if mode == "apps":
+        if mode == "wisp":
+            self.required = (b"[WISP] configured",)
+            self.opposite = (b"[FOREIGN] fault",)
+        elif mode == "apps":
             self.required = tuple(f"[APPS] ready {i} 480 320".encode() for i in range(4))
             self.opposite = ()
         else:
@@ -216,7 +219,7 @@ def exercise_nested_window(qmp, vm, proof, work, deadline):
     print("RENDER-PROBE: nested checkbox, alpha blend and restore PASS", flush=True)
 
 
-def exercise_apps(qmp, vm, proof, work, deadline):
+def exercise_apps(qmp, vm, proof, work, deadline, mode):
     def witness(name, check):
         end = min(deadline, time.monotonic() + 4)
         shot = work / "apps.ppm"
@@ -262,6 +265,27 @@ def exercise_apps(qmp, vm, proof, work, deadline):
             if down:
                 go(px + dx, py + dy)
 
+    if mode == "wisp":
+        def frame(im, enabled):
+            return (im.getpixel((200, 99)) == ((92, 154, 232) if enabled else (82, 97, 116))
+                    and im.getpixel((128, 164)) == ((248, 250, 253) if enabled else (44, 46, 52)))
+        witness("dinah", lambda im: frame(im, False))
+        drag(128, 164)
+        go(500, 300)
+        witness("dinah-click", lambda im: frame(im, True))
+        key("spc")
+        witness("dinah-key", lambda im: frame(im, False))
+        key("esc")
+        witness("dinah-closed", lambda im: im.getpixel((200, 99)) != (82, 97, 116))
+        log = work / "serial.log"
+        while b"[DINAH] exit=0" not in log.read_bytes():
+            check_guest(vm, proof)
+            if time.monotonic() > deadline:
+                raise RuntimeError("Dinah failed to exit")
+            time.sleep(.05)
+        print("WISP: Dinah pointer, keyboard, repaint and close PASS", flush=True)
+        return
+
     sky, red = (175, 139, 155), (232, 88, 88)
     paper = (532, 82)
     first = witness("desktop", lambda im: im.getpixel((170, 162)) == sky and
@@ -293,6 +317,10 @@ def exercise_apps(qmp, vm, proof, work, deadline):
     drag(669, 560)
     go(840, 590)
     witness("lights-click", lambda im: lights(im, lit))
+    key("z")
+    witness("lights-undo", lambda im: lights(im, dark))
+    key("spc")
+    witness("lights-replay", lambda im: lights(im, lit))
     key("r")
     witness("lights-reset", lambda im: lights(im, dark))
     key("spc")
@@ -310,8 +338,8 @@ def probe(qmp, vm, proof, work, mode, capture, deadline):
             raise RuntimeError(f"missing serial proofs: {missing}")
         time.sleep(0.1)
 
-    if mode == "apps":
-        exercise_apps(qmp, vm, proof, work, deadline)
+    if mode in ("apps", "wisp"):
+        exercise_apps(qmp, vm, proof, work, deadline, mode)
         qmp.command("quit")
         if vm.wait(timeout=5) != 0:
             raise RuntimeError("QEMU failed on exit")

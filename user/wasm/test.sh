@@ -16,17 +16,22 @@ compile() {
         -Wl,--no-entry,--strip-all,--stack-first,-z,stack-size=0,--export="$entry" \
         "$@" "$here/$entry.c" -o "$work/$entry.wasm"
 }
+# Address zero is the first byte of Wasm memory, not a null dereference.
+linear() {
+    compile "$1" -fno-delete-null-pointer-checks -Wl,--initial-memory=65536,--max-memory=65536
+}
 compile lights
+linear history
 compile lamp
 if [[ ${1:-} == --app ]]; then
     node "$here/test-app.mjs" "$work"
     exit
 fi
-# Address zero is the first byte of Wasm memory, not a null dereference.
-compile composite -fno-delete-null-pointer-checks -Wl,--initial-memory=65536,--max-memory=65536
+linear composite
 if [[ ${1:-} == --generate ]]; then
     # Unlike the scalar RBX ABI, these modules are linked with explicit hosts.
     node "$here/lower.mjs" --linear "$work/composite.wasm" > "$work/WasmMemory.fs"
+    node "$here/lower.mjs" --linear --kernel History "$work/history.wasm" > "$work/WasmHistory.fs"
     for entry in lights lamp; do
         node "$here/lower.mjs" --kernel "${entry^}" "$work/$entry.wasm" > "$work/Wasm${entry^}.fs"
     done

@@ -447,10 +447,9 @@ let private checkY = int gfxProbeHeight - Wisp.Checkbox.size - 2
 
 // This backend paints only into the client's unshared XRGB grant. It has no
 // framebuffer or input-device endpoint, even when running under another desktop.
-let private gfxProbeControls target tint =
-    let origin = kAdd target (checkY * gfxProbeStride + checkX * 4<bytes>)
+let drawCheckbox origin (stride: int<bytes>) tint =
     let plot x y color =
-        if Wisp.Checkbox.contains x y then kWr32 origin (y * gfxProbeStride + x * 4<bytes>) color
+        if Wisp.Checkbox.contains x y then kWr32 origin (y * stride + x * 4<bytes>) color
     let fill side radius on =
         let color = if on then 0x5C9AE8 else 0x2C2E34
         // Test pixel centers in doubled coordinates, without an FPU dependency.
@@ -462,6 +461,10 @@ let private gfxProbeControls target tint =
     let stroke x0 y0 x1 y1 width () =
         Rbt.Renderer.PixelRaster.line x0 y0 x1 y1 (width / 2) (fun x y -> plot x y 0xF8FAFD)
     Wisp.Checkbox.paint tint fill stroke
+
+let private gfxProbeControls target tint =
+    let origin = kAdd target (checkY * gfxProbeStride + checkX * 4<bytes>)
+    drawCheckbox origin gfxProbeStride tint
     let label = "Tint"
     for i = 0 to label.Length - 1 do
         let glyph = strByteAt label i * fontH
@@ -710,9 +713,9 @@ let private gpuDisplayRoot () =
             displays <- { Bdf = bdf; Vendor = vendor; Device = device; Revision = pciRevOf i } :: displays
     { Gop = gop; Shared = List.rev shared; Displays = List.rev displays }
 
-type GpuBootPorts = { Guest0: GpuPort; Guest1: GpuPort; Linux: GpuPort; Console: GpuPort }
+type GpuBootPorts = { Guest0: GpuPort; Guest1: GpuPort; Linux: GpuPort; Console: GpuPort; Widget: GpuPort }
 
-let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (audioPort: DisplayAudioPort) firmware guest0 guest1 mixed presentation renderEnv appFile =
+let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (audioPort: DisplayAudioPort) firmware guest0 guest1 mixed presentation renderEnv appFile widget =
     let root = gpuDisplayRoot ()
     let proof = gfxRenderProbeMode ()
     let presentation = if proof = RenderProbeOff then presentation else GpuApplicationDesktop
@@ -739,6 +742,8 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
     let struct (appClients, appServers) =
         if appFile <> 0L then AppHost.wire () else struct ([||], [||])
     let ports = if appServers.Length = 0 then ports else Array.append ports appServers
+    let struct (widgetClient, widgetServer) = gpuWirePort true false false "Dinah" 0 0 widget
+    let ports = if widget then Array.append ports [| widgetServer |] else ports
     let wire owner =
         let moved = Array.zeroCreate<GpuServerPort> ports.Length
         let mutable wired = true
@@ -771,12 +776,13 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
         gpuClosePort guestA
         gpuClosePort guestB
         gpuClosePort linux
+        gpuClosePort widgetClient
         gpuClosePort console
         gpuClosePort outer
         gpuClosePort render
         kernelPanic "GPU endpoint wiring"
     AppHost.start appClients appFile
-    { Guest0 = guestA; Guest1 = guestB; Linux = linux; Console = console }
+    { Guest0 = guestA; Guest1 = guestB; Linux = linux; Console = console; Widget = widgetClient }
 
 // Panic path (ap.fs): no closures, no locks; draws were already made to the
 // scanout by the panic screen code.  virtio-gpu needs a transfer + flush to

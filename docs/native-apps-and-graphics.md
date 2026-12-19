@@ -24,7 +24,9 @@ For the interactive test, run `scripts/test_render_probe.sh` with `GL=0`, a pinn
 
 ## Native desktop and Dinah
 
-With a pinned EFI, run `GL=0 NATIVE_APPS=1 bash scripts/test_render_probe.sh`. This opens four independent native clients. Draw on the image, press Z/Y to undo/redo, turn PDF pages with Left/Right and fit width with 0, or edit the F# scratch buffer with Ctrl+Z undo. In Wasm Lights, click a tile or press Space to toggle lights; R resets the board. Edits are in memory. These are ports of application features, not the complete desktop executables.
+Build the Dinah unit with `sh user/dinah/build.sh .cache/unit`. Run `GL=0 WISP_UNIT=$PWD/.cache/unit bash scripts/test_render_probe.sh` with a pinned EFI for a dedicated desktop. The Dinah client discovers `wisp` and controls a checkbox using `show` and `next`. Only the F# provider holds a compositor port. The probe clicks the box, toggles it back with Space and exits with Escape. The headless run gets no display authority.
+
+With a pinned EFI, run `GL=0 NATIVE_APPS=1 bash scripts/test_render_probe.sh`. This opens four independent native clients. Draw on the image, press Z/Y to undo/redo, turn PDF pages with Left/Right and fit width with 0, or edit the F# scratch buffer with Ctrl+Z undo. In Wasm Lights, click a tile or press Space to toggle lights, Z to undo and R to reset. Edits are in memory. These are ports of application features, not the complete desktop executables.
 
 The viewer uses pages 10, 16 and 17 of *The Jungle* (1920), rendered on the host by `rbt-pdf/tools/PdfPack`. The command in `Program.fs` generates `PdfPages.fs` and its companion `PdfPages.rbp`. Keep them together. `PDF_PACK` overrides the path to the packed document for a remote VM. The guest resamples the pages; it does not parse a PDF file.
 

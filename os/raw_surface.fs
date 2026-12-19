@@ -201,10 +201,8 @@ let private snapshot section handle length =
         offset <- offset + count
     ok
 
-// The caller must keep the section writer stopped until this returns.
-// Pixels are top-down B,G,R,X with exactly Width * 4 bytes per row.
-// gpuCall grants a reference only to the completed snapshot.
-let present (s: Client) (section: UmSection.Section) : bool =
+// Paint only into an unshared back buffer. The writer must not retain it.
+let presentWith (s: Client) paint =
     if not s.Configured || s.CloseRequested || not (gpuClientAvailable s.Gpu) then false
     else
         let handle = backBuffer s
@@ -212,7 +210,7 @@ let present (s: Client) (section: UmSection.Section) : bool =
         else
             let m = message COMP_SURF_PRESENT_SIZE COMP_SURF_PRESENT_HDR
             if m <= 0 then false
-            elif not (snapshot section handle s.Length) then
+            elif not (paint handle s.Length) then
                 msgRelease m
                 false
             else
@@ -232,6 +230,10 @@ let present (s: Client) (section: UmSection.Section) : bool =
                 let accepted = gpuCall s.Gpu m handle = 1
                 if not (gpuClientAvailable s.Gpu) then disconnect s
                 accepted
+
+// Keep the section writer stopped until the B,G,R,X snapshot is complete.
+let present (s: Client) (section: UmSection.Section) : bool =
+    presentWith s (snapshot section)
 
 let poll (s: Client) : RawInput =
     if s.Sid < 0 || s.CloseRequested || not (gpuClientAvailable s.Gpu) then scalar -1

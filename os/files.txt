@@ -118,6 +118,7 @@ os/pdf_app.fs
 ../rbt-wisp/editor/KeyMap.fs
 os/editor_app.fs
 user/boxes/WasmLights.fs
+user/boxes/WasmHistory.fs
 user/boxes/WasmLamp.fs
 os/wasm_app.fs
 os/app_host.fs
