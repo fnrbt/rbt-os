@@ -2,6 +2,7 @@
 # mkimg.sh IMG SS KIND [EFI]
 #  KIND full    : GPT: ESP (EFI if given) + FSCTEST-FAT (host files) + FSCTEST-RAW + "Linux data" + FSCVM-selftest (VM disk)
 #       rawonly : GPT: FSCTEST-RAW + "Linux data" (controller recovery)
+#       jfsonly : GPT: FSCTEST-JFS + "Linux data" (sibling namespace)
 #       jfs     : GPT: ESP + FSCTEST-JFS (blank) + "Linux data"
 #       rawfat  : no partition table, whole-disk FAT32 labelled FSCTEST (host files)
 #       foreign : GPT: ESP + "Basic data" FAT32 (host files, NOT test-marked) + "Linux data"
@@ -59,8 +60,9 @@ jfs)
   python3 -I -c "import sys,random; open(sys.argv[1],'wb').write(random.Random(7).randbytes(16<<20))" $W/linux.img
   put $(off "Linux data") $W/linux.img
   ;;
-rawonly)
-  python3 -I $T/gptmake.py $IMG 64 $SS "FSCTEST-RAW:linux:1:32" "Linux data:linux:33:16" > $W/layout
+rawonly|jfsonly)
+  testpart=${KIND%only}
+  python3 -I $T/gptmake.py $IMG 64 $SS "FSCTEST-${testpart^^}:linux:1:32" "Linux data:linux:33:16" > $W/layout
   python3 -I -c "import sys,random; open(sys.argv[1],'wb').write(random.Random(7).randbytes(16<<20))" $W/linux.img
   put $(off "Linux data") $W/linux.img
   ;;
@@ -85,7 +87,7 @@ while IFS== read name rest; do
   echo "$name $o $s $h" >> $IMG.meta
 done < $W/layout
 if [ $KIND != rawfat ]; then echo "GPTHEAD 0 1048576 $(head -c 1048576 $IMG | sha256sum | cut -c1-16)" >> $IMG.meta; fi
-if [ $KIND = rawonly ]; then
+if [[ $KIND = rawonly || $KIND = jfsonly ]]; then
   echo "GPTTAIL $((63 << 20)) 1048576 $(tail -c 1048576 "$IMG" | sha256sum | cut -c1-16)" >> "$IMG.meta"
 fi
 cat $IMG.meta

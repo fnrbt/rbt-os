@@ -16,7 +16,7 @@ type private Pm4Step =
     | Ok of int
     | Wait
     | Partial
-    | Ib of addr: uint64 * sizeDw: int * vmid: int * len: int
+    | Ib of addr: uint64 * sizeDw: int * vmid: int * len: int * chain: bool
 
 /// One hardware queue: gfx ring 0 (Me = 0) or a MEC HQD (Me 1/2).
 type CpQueue(me: int, pipe: int, queue: int) =
@@ -216,6 +216,19 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             // the reference is masked too (write-then-wait passes the whole
             // invalidate request as reference with mask = 1 << vmid)
             if Cmp.test func (v &&& mask) (refv &&& mask) then Ok len else Wait
+        | 0x93u ->                                                     // WAIT_REG_MEM64
+            let ctl = dw 1
+            let func = ctl &&& 7u
+            let space = (ctl >>> 4) &&& 3u
+            let operation = (ctl >>> 6) &&& 3u
+            if len <> 9 || space <> 1u || operation <> 0u || func = 7u then
+                ctx.Lint("pm4_wait_reg_mem64", string ctl, $"CP {q.Name}: unsupported WAIT_REG_MEM64 control 0x{ctl:x}, length {len}")
+                Ok len
+            else
+                let value = view.Read64(mc (dw 2 &&& 0xFFFFFFF8u) (dw 3))
+                let reference = mc (dw 4) (dw 5)
+                let mask = mc (dw 6) (dw 7)
+                if Cmp.test func (value &&& mask) reference then Ok len else Wait
         | 0x1Eu ->                                                     // ATOMIC_MEM
             if len <> 9 then
                 ctx.Lint("pm4_atomic_mem", string len, $"CP {q.Name}: ATOMIC_MEM length {len}, expected 9")
@@ -271,8 +284,32 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
              | _ -> ())
             if intSel <> 0u then raiseEop q
             Ok len
-        | 0x3Fu | 0x33u ->                                             // INDIRECT_BUFFER(_CONST)
-            Ib(mc (dw 1 &&& 0xFFFFFFFCu) (dw 2 &&& 0xFFFFu), int (dw 3 &&& 0xFFFFFu), int ((dw 3 >>> 24) &&& 0xFu), len)
+        | 0x3Fu | 0x33u ->                                             // (COND_)INDIRECT_BUFFER(_CONST)
+            // PAL's BuildCondIndirectBuffer uses the same opcode, but has
+            // two branch descriptors and no VMID field. Fetch only the
+            // selected descriptor, in the current address space.
+            let target i vmid chain =
+                Ib(mc (dw i &&& 0xFFFFFFFCu) (dw (i + 1) &&& 0xFFFFu),
+                   int (dw (i + 2) &&& 0xFFFFFu), vmid, len, chain)
+            match len with
+            | 4 -> target 1 (int ((dw 3 >>> 24) &&& 0xFu)) (dw 3 &&& (1u <<< 20) <> 0u)
+            | 14 ->
+                let mode = dw 1 &&& 3u
+                let func = (dw 1 >>> 8) &&& 7u
+                if (mode <> 1u && mode <> 2u) || func = 7u then
+                    ctx.Lint("pm4_cond_ib", string (dw 1), $"CP {q.Name}: invalid conditional IB control 0x{dw 1:x}")
+                    Ok len
+                else
+                    // PAL accepts dword-aligned comparisons, not just qwords.
+                    let value = view.Read64(mc (dw 2 &&& 0xFFFFFFFCu) (dw 3))
+                    let mask = mc (dw 4) (dw 5)
+                    let reference = mc (dw 6) (dw 7)
+                    if Cmp.test func (value &&& mask) reference then target 8 view.Vmid false
+                    elif mode = 2u then target 11 view.Vmid false
+                    else Ok len
+            | _ ->
+                ctx.Lint("pm4_ib_size", string len, $"CP {q.Name}: invalid IB packet length {len}")
+                Ok len
         | 0x22u ->                                                     // COND_EXEC
             let v = view.Read32(mc (dw 1 &&& 0xFFFFFFFCu) (dw 2))
             let skip = int (dw 4 &&& 0x3FFFu)
@@ -365,35 +402,39 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         Buffer.BlockCopy(b, 0, d, 0, b.Length)
         d
 
-    /// Continue the queue's IB chain; false when blocked.
-    let rec runIbs (q: CpQueue) =
+    // PAL implements loops by chaining back to a conditional IB. Yield
+    // between blocks so even a loop waiting for another engine can progress.
+    let ibBudget = 4096  // dwords per slice, charging at least 64 per block
+    let rec runIbs (q: CpQueue) budget =
         match q.Ibs with
-        | [] -> true
+        | [] -> Idle
+        | _ when budget <= 0 -> Busy
         | (buf, pos, vmid) :: rest ->
             let mutable p = pos
             let mutable blocked = false
-            let mutable nested = None
-            while not blocked && nested.IsNone && p < buf.Length do
+            let mutable pending = rest
+            while not blocked && p < buf.Length do
                 match exec q views.[vmid] buf p (buf.Length - p) with
                 | Ok k -> p <- p + k; packets <- packets + 1L
                 | Wait -> blocked <- true
                 | Partial -> p <- buf.Length
-                | Ib (a, sz, v, len) -> p <- p + len; nested <- Some (loadIb a sz v, v)
+                | Ib (a, sz, _, len, chain) ->
+                    // Only a ring packet supplies a VMID. A chained jump
+                    // replaces this block; a call returns to the next packet.
+                    p <- p + len
+                    let resume = not chain && p < buf.Length
+                    if resume && rest.Length >= 3 then
+                        ctx.Lint("pm4_ib_depth", q.Name, $"CP {q.Name}: IB nesting deeper than the CP supports")
+                    else
+                        let stack = if resume then (buf, p, vmid) :: rest else rest
+                        pending <- (loadIb a sz vmid, 0, vmid) :: stack
+                        p <- buf.Length
             if blocked then
                 q.Ibs <- (buf, p, vmid) :: rest
-                false
+                Waiting 2000L
             else
-                match nested with
-                | Some (nb, nv) when rest.Length < 3 ->
-                    q.Ibs <- (nb, 0, nv) :: (buf, p, vmid) :: rest
-                    runIbs q
-                | Some _ ->
-                    ctx.Lint("pm4_ib_depth", q.Name, $"""CP {q.Name}: IB nesting deeper than the CP supports""")
-                    q.Ibs <- (buf, p, vmid) :: rest
-                    runIbs q
-                | None ->
-                    q.Ibs <- rest
-                    runIbs q
+                q.Ibs <- pending
+                runIbs q (budget - max 64 (buf.Length - pos))
 
     let runQueue (q: CpQueue) : RunResult =
         if not (active q) || halted q then Idle
@@ -402,38 +443,39 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             if q.Wptr <> q.Rptr && slot.ReportMissing() then
                 ctx.Lint("engine_without_firmware", slot.Name, $"""CP {q.Name} kicked but {slot.Name} firmware was never loaded""")
             Idle
-        elif not (runIbs q) then Waiting 2000L
         else
-            let size = sizeDwOf q
-            let rp = q.Rptr % size
-            let avail = int ((q.Wptr % size + size - rp) % size)
-            if avail = 0 then Idle
+            let pending = runIbs q ibBudget
+            if pending <> Idle then pending
             else
-                let view = views.[vmidOf q]
-                let baseA = baseOf q
-                let raw = Array.zeroCreate<byte> (avail * 4)
-                let first = min avail (int (size - rp))
-                view.ReadBytes(baseA + rp * 4UL, raw, 0, first * 4) |> ignore
-                if avail > first then view.ReadBytes(baseA, raw, first * 4, (avail - first) * 4) |> ignore
-                let buf = Array.zeroCreate<uint32> avail
-                Buffer.BlockCopy(raw, 0, buf, 0, raw.Length)
-                let mutable p = 0
-                let mutable result = Idle
-                let mutable stop = false
-                while not stop && p < avail do
-                    match exec q view buf p (avail - p) with
-                    | Ok k -> p <- p + k; packets <- packets + 1L
-                    | Wait -> result <- Waiting 2000L; stop <- true
-                    | Partial -> stop <- true
-                    | Ib (a, sz, v, len) ->
-                        p <- p + len
-                        q.Ibs <- [ (loadIb a sz v, 0, v) ]
-                        if not (runIbs q) then
-                            result <- Waiting 2000L
-                            stop <- true
-                q.Rptr <- (rp + uint64 (min p avail)) % size
-                reportRptr q
-                result
+                let size = sizeDwOf q
+                let rp = q.Rptr % size
+                let avail = int ((q.Wptr % size + size - rp) % size)
+                if avail = 0 then Idle
+                else
+                    let view = views.[vmidOf q]
+                    let baseA = baseOf q
+                    let raw = Array.zeroCreate<byte> (avail * 4)
+                    let first = min avail (int (size - rp))
+                    view.ReadBytes(baseA + rp * 4UL, raw, 0, first * 4) |> ignore
+                    if avail > first then view.ReadBytes(baseA, raw, first * 4, (avail - first) * 4) |> ignore
+                    let buf = Array.zeroCreate<uint32> avail
+                    Buffer.BlockCopy(raw, 0, buf, 0, raw.Length)
+                    let mutable p = 0
+                    let mutable result = Idle
+                    let mutable stop = false
+                    while not stop && p < avail do
+                        match exec q view buf p (avail - p) with
+                        | Ok k -> p <- p + k; packets <- packets + 1L
+                        | Wait -> result <- Waiting 2000L; stop <- true
+                        | Partial -> stop <- true
+                        | Ib (a, sz, v, len, _) ->
+                            p <- p + len
+                            q.Ibs <- [ (loadIb a sz v, 0, v) ]
+                            result <- runIbs q ibBudget
+                            stop <- result <> Idle
+                    q.Rptr <- (rp + uint64 (min p avail)) % size
+                    reportRptr q
+                    result
 
     let run () =
         let mutable res = Idle

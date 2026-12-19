@@ -56,8 +56,9 @@ type FwSlot(name: string) =
     member _.ReportMissing() = if reported then false else (reported <- true; true)
 
 module Cmp =
-    /// WAIT_REG_MEM / POLL_REGMEM compare functions.
-    let test (func: uint32) (v: uint32) (refv: uint32) =
+    /// PM4 waits, conditional IBs and SDMA POLL_REGMEM share the unsigned
+    /// comparison codes; the packet determines the operand width.
+    let inline test (func: uint32) v refv =
         match func with
         | 0u -> true
         | 1u -> v < refv

@@ -6,7 +6,8 @@ sources only:
 
 - the amdgpu driver source;
 - the register headers under `drivers/gpu/drm/amd/include`;
-- atomfirmware.h.
+- atomfirmware.h;
+- AMD's public PAL and ROCr packet builders.
 
 No firmware is shipped and none is executed. PSP, SMU, RLC, CP/MEC, SDMA and
 VCN firmware are high-level emulated (HLE) at their driver-visible
@@ -123,6 +124,21 @@ callbacks serialize these operations with other GPU packets, not with
 concurrent guest CPU stores. The model polls at the same cadence as the
 other packet waits rather than simulating the loop interval in GPU cycles.
 Floating-point and encrypted atomics are not supported.
+
+The final submission follows PAL's [`While` and `EndWhile`](https://github.com/GPUOpen-Drivers/pal/blob/dev/src/core/hw/gfxip/gfxCmdStream.cpp).
+The 14-dword `COND_INDIRECT_BUFFER` shares its opcode with the 4-dword
+`INDIRECT_BUFFER`. The first descriptor selects the loop body, the second
+the exit ([`PatchCondIndirectBuffer`](https://github.com/GPUOpen-Drivers/pal/blob/dev/src/core/hw/gfxip/gfx9/gfx9CmdStream.cpp)).
+The body chains back in the submission's GPU address space. The guest
+counts 69 iterations across bit 63, checks that a masked `WAIT_REG_MEM64`
+stalls despite a matching low word, then signals the high word with SDMA
+and checks that the exit ran only once. Packet layouts and comparison
+codes follow PAL's [GFX9 builders](https://github.com/GPUOpen-Drivers/pal/blob/dev/src/core/hw/gfxip/gfx9/gfx9CmdUtil.cpp)
+and [generated headers](https://github.com/GPUOpen-Drivers/pal/tree/dev/src/core/hw/gfxip/gfx9/chip).
+Only ordinary memory-space waits are modeled for `WAIT_REG_MEM64`, not
+register or preemptable operations. These 64-bit comparisons mask the
+memory operand as described by [PAL](https://github.com/GPUOpen-Drivers/pal/blob/dev/inc/core/palCmdBuffer.h);
+the guest uses references with zero bits outside the mask.
 
 KFD can submit to its high-priority queue immediately after committing the
 KIQ mapping, without a wait between the doorbells

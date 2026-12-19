@@ -202,6 +202,49 @@ let run (chipName: string) =
         (host.R32(phys atom) = 0xBEEFu && host.R32(phys atom + 4UL) = 0x13579BDFu &&
          host.R32(phys atom + 8UL) = 0xD00Du && host.R32(phys wbOff + 0x40UL) = uint32 atomEnd) "wrong exchange, fence or rptr"
 
+    // IF_THEN false must not fetch either IB. Compare a dword-aligned
+    // qword straddling a page, with mask bits set in both halves.
+    let predicate, call, leaf = wbOff + 0xFFCUL, 0x840000UL, 0x850000UL
+    let predLo, predHi = uint32 (mcOf predicate), uint32 (mcOf predicate >>> 32)
+    host.W64(phys predicate, 0xAA000001BB000002UL)
+    let putIb offset words =
+        words |> Array.iteri (fun i d -> host.W32(phys offset + uint64 (4 * i), d))
+    let writeScratch v = [| 0xC0017900u; 0x40u; v |]
+    let cond =
+        [| 0xC00C3F00u; 0x301u; predLo; predHi; 0xFFu; 0xFFu; 2u; 2u
+           uint32 (mcOf call); uint32 (mcOf call >>> 32); 7u
+           uint32 (mcOf leaf); uint32 (mcOf leaf >>> 32); 12u |]
+    let jump = [| 0xC0023F00u; uint32 (mcOf leaf); uint32 (mcOf leaf >>> 32); 0x10000Cu |]
+    let wait64 = [| 0xC0079300u; 0x13u; lo; hi; 0xEFu; 0x08u; 0xFFu; 0xFFu; 32u |]
+    putIb call (Array.append jump (writeScratch 0xBADu))
+    putIb leaf (Array.append wait64 (writeScratch 0xCA11u))
+    let firstCond = gfxRing + uint64 (pm4.Length * 4)
+    host.W32(phys atom + 4UL, 8u) // an unexpected branch must not block before writing scratch
+    putIb firstCond cond
+    let condEnd = uint64 (pm4.Length + cond.Length)
+    doorbell64 0x116 condEnd
+    settle ()
+    check "CP IF_THEN skips both arms on failed high dword"
+        (uint64 (rreg Gc.CP_RB0_RPTR) = condEnd && rreg Gc.SCRATCH_REG0 = 0xDEADBEEFu) "unexpected branch"
+    host.W64(phys predicate, 0xAA000002BB000002UL)
+    host.W32(phys atom + 4UL, 7u)
+    putIb (firstCond + uint64 (cond.Length * 4)) cond
+    let tail = condEnd + uint64 cond.Length
+    putIb (gfxRing + tail * 4UL) [| 0xC0017900u; 0x41u; 0xD00Du |]
+    doorbell64 0x116 (tail - 1UL)
+    settle ()
+    check "CP waits for complete conditional IB"
+        (uint64 (rreg Gc.CP_RB0_RPTR) = condEnd) "partial branch consumed"
+    doorbell64 0x116 (tail + 3UL)
+    settle ()
+    check "CP chained WAIT_REG_MEM64 blocks ring continuation"
+        (uint64 (rreg Gc.CP_RB0_RPTR) = tail && rreg Gc.SCRATCH_REG0 = 0xDEADBEEFu) "wait ignored or low word only"
+    host.W32(phys atom + 4UL, 0x12340008u)
+    settle ()
+    check "CP masked wait resumes, chain drops caller tail and returns to ring"
+        (uint64 (rreg Gc.CP_RB0_RPTR) = tail + 3UL && rreg Gc.SCRATCH_REG0 = 0xCA11u &&
+         rreg (Gc.SCRATCH_REG0 + 1) = 0xD00Du) "wrong chain continuation or mask"
+
     // KFD can publish the HIQ doorbell immediately after committing
     // MAP_QUEUES to the KIQ. No clock advance between the two doorbells.
     let kiq, hiq, mqd = 0x810000UL, 0x820000UL, 0x830000UL

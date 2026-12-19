@@ -255,6 +255,74 @@ static void check_atomics(int fd, uint32_t ctx, uint32_t bo, volatile uint32_t *
     puts("VEGA-LINUX PASS GFX9 atomic return32/64 CAS miss, SDMA4 ADD64, two-way CAS64 blocked and resumed");
 }
 
+/* PAL-style while: COND_INDIRECT_BUFFER selects the body or exit. The
+ * body chains back without a new submission or a deeper call stack.
+ * Cross bit 63, then wait for SDMA to change just the high signal word. */
+static void check_control_flow(int fd, uint32_t ctx, uint32_t bo, volatile uint32_t *mem)
+{
+    enum {
+        COUNT = SOURCE, READY = COUNT + 8, SIGNAL = READY + 8, RESULT = SIGNAL + 8,
+        VISITS = RESULT + 8, BODY = IMAGE_SRC, EXIT_IB = IMAGE_DST,
+        BLOCK_DW = 16, CHAIN = 1u << 20, COPY64 = (1u << 20) | (1u << 16) | (2u << 8) | 2u,
+    };
+    const uint32_t lo = (uint32_t)gpu_va, hi = gpu_va >> 32;
+    const uint32_t test[] = {
+        pm4(0x10, 2), 0,
+        pm4(0x3f, 14), (1u << 8) | 2u, lo + COUNT, hi, UINT32_MAX, UINT32_MAX,
+        65, 0x80000000, lo + BODY, hi, BLOCK_DW, lo + EXIT_IB, hi, GFX_DW,
+    };
+    const uint32_t body[] = {
+        pm4(0x1e, 9), 0x2f, lo + COUNT, hi, 1, 0, 0, 0, 0,
+        pm4(0x10, 3), 0, 0,
+        pm4(0x3f, 4), lo + GFX_IB, hi, CHAIN | BLOCK_DW,
+    };
+    const uint32_t finish[] = {
+        pm4(0x1e, 9), 0x0f, lo + VISITS, hi, 1, 0, 0, 0, 0,
+        pm4(0x40, 6), COPY64, lo + COUNT, hi, lo + READY, hi,
+        pm4(0x93, 9), 0x13, lo + SIGNAL, hi, 0x555, 3, 0xffff, UINT32_MAX, 0x20,
+        pm4(0x40, 6), COPY64, lo + SIGNAL, hi, lo + RESULT, hi,
+        pm4(0x10, 2), 0,
+    };
+    const uint32_t sdma[SDMA_DW] = { 5, lo + SIGNAL + 4, hi, 3 };
+    _Static_assert(sizeof(test) == 4 * BLOCK_DW && sizeof(body) == sizeof(test) &&
+                   sizeof(finish) == 4 * GFX_DW, "conditional IB sizes");
+    mem[COUNT / 4] = 0xfffffffc;
+    mem[COUNT / 4 + 1] = 0x7fffffff;
+    mem[SIGNAL / 4] = 0xface0555;
+    mem[SIGNAL / 4 + 1] = 2;
+    mem[READY / 4] = mem[READY / 4 + 1] = 0;
+    mem[RESULT / 4] = mem[RESULT / 4 + 1] = 0;
+    mem[VISITS / 4] = 0;
+    for (unsigned i = 0; i < BLOCK_DW; ++i) {
+        mem[GFX_IB / 4 + i] = test[i];
+        mem[BODY / 4 + i] = body[i];
+    }
+    for (unsigned i = 0; i < GFX_DW; ++i)
+        mem[EXIT_IB / 4 + i] = finish[i];
+    for (unsigned i = 0; i < SDMA_DW; ++i)
+        mem[SDMA_IB / 4 + i] = sdma[i];
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint64_t gfx_cs = submit(fd, ctx, bo, AMDGPU_HW_IP_GFX, GFX_IB, BLOCK_DW);
+    uint64_t until = monotonic_ns() + 1000000000;
+    while (mem[READY / 4 + 1] != 0x80000000) {
+        if (monotonic_ns() >= until)
+            fail("conditional IB loop did not reach exit");
+    }
+    if (completed(fd, ctx, AMDGPU_HW_IP_GFX, gfx_cs, 2000000) ||
+        mem[READY / 4] != 65 || mem[VISITS / 4] != 1 ||
+        mem[RESULT / 4] != 0 || mem[RESULT / 4 + 1] != 0)
+        fail("wrong conditional IB branch or premature WAIT_REG_MEM64 completion");
+    uint64_t sdma_cs = submit(fd, ctx, bo, AMDGPU_HW_IP_DMA, SDMA_IB, SDMA_DW);
+    if (!completed(fd, ctx, AMDGPU_HW_IP_DMA, sdma_cs, 1000000000) ||
+        !completed(fd, ctx, AMDGPU_HW_IP_GFX, gfx_cs, 1000000000))
+        fail("conditional IB wait did not retire");
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (mem[RESULT / 4] != 0xface0555 || mem[RESULT / 4 + 1] != 3 ||
+        mem[COUNT / 4] != 65 || mem[COUNT / 4 + 1] != 0x80000000 || mem[VISITS / 4] != 1)
+        fail("conditional IB count, wait result or exit replay mismatch");
+    puts("VEGA-LINUX PASS GFX9 conditional IB loop=69 chained, WAIT_REG_MEM64 blocked and resumed by SDMA4");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2)
@@ -328,6 +396,7 @@ int main(int argc, char **argv)
     }
     check_subwindow(fd, ctx.out.alloc.ctx_id, bo.out.handle, mem);
     check_atomics(fd, ctx.out.alloc.ctx_id, bo.out.handle, mem);
+    check_control_flow(fd, ctx.out.alloc.ctx_id, bo.out.handle, mem);
     munmap(mapping, BO_BYTES);
     close(fd);
     return EXIT_SUCCESS;
