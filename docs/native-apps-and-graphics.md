@@ -14,7 +14,11 @@ Run `scripts/test_box.sh` on a KVM host with the sibling renderer checkout, or s
 
 The caller gets a root environment, not the names of globally reachable servers. It can enumerate services, resolve `modules`, and discover method names, numeric IDs and argument/result kinds. A registry can offer `load` (an image grant for local calls) or `open` (an object). Passing an idle client connection moves the route to the recipient. Returning a wrapper instead keeps calls at the wrapper; its caller cannot query through it to the original object. The restricted environment omits storage and exposes only `open` for the renderer.
 
-Calls are synchronous, one outstanding per connection. Scalars travel in the ring. Larger data travels by frozen, reference-counted grants; input bytes are borrowed during a call. Release returned buffers, images and remote references when finished. Closing the root closes the connection. This experiment does not implement promise pipelining, automatic distributed garbage collection or a general managed-code loader.
+A connection has one synchronous call or one group of up to seven pipelined sends. A send can target an earlier answer before the client receives it. The provider holds temporary objects until the client waits for one scalar answer, or disconnects. Waiting finishes the entire group. A failed send propagates its error to dependent calls. This is not a general asynchronous scheduler: independent groups, callbacks and transferring promises across connections are not supported.
+
+Scalars travel in the ring. Larger data travels by frozen, reference-counted grants; input bytes are borrowed during a call. Release returned buffers, images and remote references when finished. Closing the root closes the connection. There is no distributed garbage collection or general managed-code loader.
+
+Run `bash scripts/test_caps.sh` for a freestanding C caller with no collector. It uses the same environment and method discovery as Dinah. The C ABI returns full 64-bit words and separate status codes.
 
 For the interactive test, run `scripts/test_render_probe.sh` with `GL=0`, a pinned EFI and `RENDER_BOX` set to either the F# blend image or `wasm-blend.rbx` from `user/wasm/test.sh`. The leaf loads `rbt.renderer` through its supplied environment, disconnects from the registry and uses the image when **Tint** is clicked. Without `RENDER_BOX` the software probe uses the built-in blend function.
 

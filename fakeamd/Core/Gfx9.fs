@@ -143,9 +143,10 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         q.Rptr <- uint64 b.[Hqd.idx Gc.CP_HQD_PQ_RPTR]
         q.AtomicReturn <- 0UL
         q.WptrPollAddr <- wptrAddr
-        match postedDoorbells.Remove doorbell with
-        | true, value -> setQueueWptr q value
-        | _ -> q.Wptr <- (if wptrAddr <> 0UL then view.Read64 wptrAddr else mc b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_LO] b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_HI])
+        let mutable posted = 0UL
+        if postedDoorbells.Remove(doorbell, &posted) then setQueueWptr q posted
+        elif wptrAddr <> 0UL then q.Wptr <- view.Read64 wptrAddr
+        else q.Wptr <- mc b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_LO] b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_HI]
         q.Ibs <- []
         ctx.Log($"""CP: MAP_QUEUES {q.Name} doorbell 0x{doorbell:x} ring 0x{baseOf q:x} ({sizeDwOf q} dw)""")
         runner.Kick()
@@ -166,7 +167,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         q.Me = int ((s >>> 5) &&& 3u) && q.Pipe = int ((s >>> 3) &&& 3u) && q.Queue = int (s &&& 7u)
     let kiqPending () =
         queues.Values |> Seq.exists (fun q ->
-            isKiq q && active q && not (halted q) &&
+            q.Me <> 0 && isKiq q && active q && not (halted q) &&
             (not q.Ibs.IsEmpty || q.Rptr <> q.Wptr % sizeDwOf q))
 
     // ---- PM4
@@ -459,8 +460,8 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
     member _.ShMemConfig(vmid: int) = shMemConfig.[vmid]
     member _.ShMemBases(vmid: int) = shMemBases.[vmid]
 
-    /// A CP doorbell (any dword outside the SDMA/IH/VCN ranges).  Returns
-    /// false when no gfx ring or mapped HQD owns it.
+    /// A CP doorbell outside the SDMA/IH/VCN ranges. An unowned doorbell
+    /// may be posted to an in-flight KIQ mapping; otherwise return false.
     member _.Doorbell(index: int, value: uint64) : bool =
         if doorbellOf gfxQ = index then
             gfxQ.Wptr <- value

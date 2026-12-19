@@ -155,7 +155,8 @@ let private stormLevel =
         let d = fwcfgByte () - 0x30
         if d > 0 && d <= 9 then d else 0
 let private dinahProbe = fwcfgFind "opt/fsc/dinah" <> 0
-let private userBoot = usermodeInit (dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe) stormLevel
+let private capsProbe = fwcfgFind "opt/fsc/caps" <> 0
+let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe) stormLevel
 let private hvInput = hvBoot ()
 let private mixedDesktop =
     match hvInput with
@@ -1022,7 +1023,8 @@ if faultProbeKey <> 0 then
 let umHostPid = usermodeStartIsolated userBoot
 umLatStart userBoot
 if componentProbe then umComponentStart userBoot.Gate
-if dinahProbe then Dinah.boot userBoot.Gate
+if dinahProbe then ForeignApp.boot userBoot.Gate true
+if capsProbe then ForeignApp.boot userBoot.Gate false
 let private startPager diskBoot =
     let profile =
         if fwcfgFind "opt/fsc/engine" <> 0 then 10

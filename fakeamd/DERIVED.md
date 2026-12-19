@@ -124,6 +124,13 @@ concurrent guest CPU stores. The model polls at the same cadence as the
 other packet waits rather than simulating the loop interval in GPU cycles.
 Floating-point and encrypted atomics are not supported.
 
+KFD can submit to its high-priority queue immediately after committing the
+KIQ mapping, without a wait between the doorbells
+([`kgd_gfx_v9_hiq_mqd_load`](https://github.com/torvalds/linux/blob/v7.0/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gfx_v9.c)
+and [`kq_submit_packet`](https://github.com/torvalds/linux/blob/v7.0/drivers/gpu/drm/amd/amdkfd/kfd_kernel_queue.c)).
+The CP keeps the posted write pointer until `MAP_QUEUES` claims its
+doorbell. An unclaimed doorbell still triggers HWLINT when the KIQ drains.
+
 ## Unverified (Linux cannot observe it, or does not yet)
 
 - WAIT_REG_MEM / POLL_REGMEM mask the reference value as well as the register.

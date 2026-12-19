@@ -92,7 +92,12 @@ if [[ ${OS_KVM_COMPONENTS:-0} = 1 ]]; then extra+=(-fw_cfg name=opt/fsc/componen
 if [[ -n ${OS_KVM_DINAH:-} ]]; then
     extra+=(-fw_cfg name=opt/fsc/dinah,file="$OS_KVM_DINAH/dinah.elf"
             -fw_cfg name=opt/fsc/dinah-unit,file="$OS_KVM_DINAH/counters.dnu"
-            -fw_cfg name=opt/fsc/dinah-box,file="$OS_KVM_DINAH/blend.rbx")
+            -fw_cfg name=opt/fsc/caps-box,file="$OS_KVM_DINAH/blend.rbx")
+elif [[ -n ${OS_KVM_CAPS:-} ]]; then
+    extra+=(-fw_cfg name=opt/fsc/caps-box,file="$OS_KVM_CAPS/blend.rbx")
+fi
+if [[ -n ${OS_KVM_CAPS:-} ]]; then
+    extra+=(-fw_cfg name=opt/fsc/caps,file="$OS_KVM_CAPS/client.elf")
 fi
 if [[ ${OS_KVM_APP_PROBE:-0} = 1 ]]; then extra+=(-fw_cfg name=opt/fsc/app-probe,string=1); fi
 if [[ -n ${OS_KVM_BOX:-} ]]; then extra+=(-fw_cfg "name=opt/fsc/box,file=$OS_KVM_BOX"); fi

@@ -22,6 +22,14 @@ fun send(target, method, input, arg) {
   machine(target, method | 65536, i)
 }
 
+# Check only the selected method: an interface may also offer operations
+# with wire types this client doesn't use (e.g. service enumeration).
+fun signature(entry) {
+  var method = entry & 65535, input = (entry >> 16) & 255, output = (entry >> 24) & 255
+  check(method > 1 && (input == 1 || input == 2) && (output == 1 || output == 4 || output == 8), "unexpected RPC signature")
+  {method, input, output}
+}
+
 # Snapshot the methods, not the first receiver's ticket. A later shape
 # miss must still work if the first receiver has already been released.
 var interfaces = {=>}, negotiations = 0
@@ -38,21 +46,56 @@ fun endpoint(handle) {
       slots[spelling()] = entry
       ordinal = ordinal + 1
     }
-    interfaces[key] = shape((name, setter) -> do {
+    var direct = shape((name, setter) -> do {
       if setter { throw "RPC setters are unsupported" }
       if name == "release" { return target -> machine(target, 1, 0) }
       if !slots.has(name) { throw "unknown RPC: " + name }
       negotiations = negotiations + 1
-      var entry = slots[name], method = entry & 65535, input = (entry >> 16) & 255, output = (entry >> 24) & 255
-      check(method > 1 && (input == 1 || input == 2) && (output == 1 || output == 4 || output == 8), "unexpected RPC signature")
+      var {method, input, output} = signature(slots[name])
       (target, arg) -> do {
         var result = send(target, method, input, arg)
         if status() != 0 { return null }
         if output == 1 then result else endpoint(result)
       }
     })
+    interfaces[key] = {direct, slots}
   }
-  interfaces[key].create(handle)
+  interfaces[key].direct.create(handle)
+}
+
+# Here the provider queues sends, not a local scheduler. A promised
+# receiver binds against the already discovered interface, never its ticket.
+fun promised(api, operation, resultKind, wrap) = shape((name, setter) -> do {
+  check(!setter && name == operation, "unsupported pipeline send")
+  var {method, input, output} = signature(api.slots[name])
+  check(output == resultKind, "unexpected pipeline result")
+  (target, arg) -> do {
+    var ticket = send(target, method | 131072, input, arg)
+    check(status() == 0 && ticket < 0, "enqueue failed")
+    wrap(ticket)
+  }
+})
+
+# Only a word can be selected. Finishing retires the whole batch, so
+# remember both fulfillment and rejection before returning to the caller.
+fun answer(ticket) {
+  var code = null, value = null
+  object {
+    wait() {
+      if code eq null {
+        value = machine(ticket, 262144, 0)
+        code = status()
+        check(code == 0 || value == 0, "nonzero rejected payload")
+      }
+      if code != 0 { throw code }
+      value
+    }
+  }
+}
+
+fun rejection(promise) {
+  try { promise.wait() } catch reason { return reason }
+  throw "expected rejection"
 }
 
 var root = endpoint(0), modules = root.resolve("modules")
@@ -75,6 +118,34 @@ while i < 70 {
 }
 check(add(second, 1) == 10, "release affected another endpoint")
 check(second.release() == 0 && negotiations == 4, "expected one resolution per method")
+
+var registry = interfaces["Modules/1"]
+var counters = promised(interfaces["Counter/1"], "add", 1, answer)
+var factories = promised(registry, "open", 4, ticket -> counters.create(ticket))
+fun eventual(client) {
+  var handle = registry.direct.payloadOf(client)
+  check(handle neq null, "expected a module registry")
+  factories.create(handle)
+}
+
+var pending = eventual(modules).open("counter")
+var expired = pending.add(17), selected = pending.add(25)
+pending.add(100)
+check(selected.wait() == 42, "ordered sends and middle result")
+var next = eventual(modules).open("counter").add(-9)
+check(rejection(expired) == 1, "old ticket selected a new answer")
+check(selected.wait() == 42 && status() == 1, "lost cached answer")
+check(next.wait() == -9 && status() == 0, "stale wait disturbed next batch")
+
+var broken = eventual(modules).open("missing").add(1)
+check(rejection(broken) == 2 && status() == 2, "lost parent rejection")
+i = 0
+while i < 70 {
+  check(eventual(modules).open("counter").add(42 - i).wait() == 42 - i && status() == 0, "batch leaked counter")
+  i = i + 1
+}
+check(rejection(broken) == 2 && status() == 0, "lost cached rejection")
+
 var image = modules.load("rbt.renderer"), worker = modules.open("rbt.renderer")
 check(modules.release() == 0 && status() == 0, "release registry")
 var pair = 0x20001020ff000000

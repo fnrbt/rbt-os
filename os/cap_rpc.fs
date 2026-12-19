@@ -1,6 +1,6 @@
 module CapRpc
 
-// v1: one outstanding request per pair of directed endpoints. No global
+// One synchronous call or one bounded pipeline per endpoint pair. No global
 // object IDs. Target zero is the bootstrap capability supplied by the host.
 // Frame: [method << 8 | kind, target, lo, hi]. Replies have method zero.
 // For text/bytes lo is a channel-bound frozen grant. For a description hi
@@ -14,6 +14,13 @@ let private descriptionKind = 5
 let private errorKind = 6
 let private introductionTag = 7
 let moduleKind = 8
+
+// In a pipeline, negative targets address earlier answers (-1 = first).
+// The provider retains the answers, not the caller. Finish selects one
+// word/error reply and releases the entire group, including unused forks.
+let private queued = 65536
+let private finish = 131072
+let private maxPending = 7
 
 let closed = 1
 let unknown = 2
@@ -179,6 +186,53 @@ let invoke target id arg =
                 else decode channel.Receive tag lo hi
     | _ -> Error badType
 
+// Never expose wire positions as durable handles. Each pipeline has its
+// own route, and client tickets decrease monotonically across groups.
+type Pipeline = private {
+    mutable Route: Channel option
+    mutable Next: int64
+    mutable Count: int
+}
+
+let newPipeline () = { Route = None; Next = -1L; Count = 0 }
+let pending p = p.Count > 0
+
+let private answerTarget p ticket =
+    if ticket <= p.Next || ticket > p.Next + int64 p.Count then 0
+    else int (ticket - p.Next) - p.Count - 1
+
+let enqueue p receiver ticket id arg =
+    let publish channel target =
+        if not (send channel.Send (queued ||| id) target arg) then Error closed
+        else
+            if p.Count = 0 then p.Route <- Some channel
+            let key = p.Next
+            p.Next <- key - 1L
+            p.Count <- p.Count + 1
+            Word key
+    if id < 2 || id > 65535 || (kind arg <> textKind && kind arg <> wordKind) then Error badType
+    elif p.Count = maxPending || p.Next = -0x4000000000000000L then Error exhausted
+    else
+        match p.Route, receiver with
+        | None, Remote r -> publish r.Route r.Target
+        | Some route, Empty ->
+            let target = answerTarget p ticket
+            if target = 0 then Error closed else publish route target
+        | _ -> Error closed
+
+let awaitAnswer p ticket =
+    let target = answerTarget p ticket
+    match p.Route with
+    | Some route when target <> 0 ->
+        p.Route <- None
+        p.Count <- 0
+        if not (send route.Send finish target Empty) then Error closed
+        else
+            match receive route.Receive with
+            | Some (tag, _, lo, hi) when tag = wordKind || tag = errorKind -> decode route.Receive tag lo hi
+            | _ -> Error closed
+    | _ -> Error closed
+
 let describe target index = invoke target 0 (Word (int64 index))
 let release target = invoke target 1 Empty
 
@@ -210,17 +264,40 @@ let serve channel bootstrap =
     tickets.[0] <- 0
     let mutable next = 1
     let mutable running = true
+    let mutable answers = [||]
+    let mutable count = 0
     while running do
         match receive channel.Receive with
         | None -> running <- false
         | Some (tag, target, lo, hi) ->
-            let id = tag >>> 8
+            let op = tag >>> 8
+            let piped = op &&& queued <> 0
+            let id = op &&& 65535
             let introduced = tag &&& 255 = introductionTag
             let arg = if introduced then accept channel.Receive lo hi else decode channel.Receive tag lo hi
             let mutable slot = 0
-            while slot < tickets.Length && tickets.[slot] <> target do slot <- slot + 1
+            if target >= 0 then
+                while slot < tickets.Length && tickets.[slot] <> target do slot <- slot + 1
             let result =
-                if target < 0 || slot = tickets.Length then Error unknown
+                if op = finish then
+                    let answer =
+                        if target >= 0 || target < -count then Error unknown
+                        else answers.[-target - 1]
+                    for i = 0 to count - 1 do answers.[i] <- Empty
+                    count <- 0
+                    match answer with Word _ | Error _ -> answer | _ -> Error badType
+                elif piped then
+                    if id < 2 || (kind arg <> textKind && kind arg <> wordKind) then Error badType
+                    elif count >= maxPending then Error exhausted
+                    elif count = 0 && target >= 0 && slot < tickets.Length then invoke exports.[slot] id arg
+                    elif target < 0 && target >= -count then
+                        match answers.[-target - 1] with
+                        | Capability _ as cap -> invoke cap id arg
+                        | Error code -> Error code
+                        | _ -> Error badType
+                    else Error unknown
+                elif count <> 0 || op <> id then Error badType
+                elif target < 0 || slot = tickets.Length then Error unknown
                 elif id = 1 && target > 0 then
                     tickets.[slot] <- -1
                     exports.[slot] <- Empty
@@ -234,6 +311,20 @@ let serve channel bootstrap =
             | Image image -> boxRelease image
             | _ -> ()
             match result with
+            | _ when piped ->
+                // Do not retain transport grants or mint an export for a
+                // temporary. Only provider-local objects may be chained.
+                let answer =
+                    match result with
+                    | Capability _ | Word _ | Error _ -> result
+                    | Handoff client -> close client; Error badType
+                    | Bytes b -> bufFrozenRelease b; Error badType
+                    | _ -> Error badType
+                if count = maxPending then running <- false
+                else
+                    if answers.Length = 0 then answers <- Array.create maxPending Empty
+                    answers.[count] <- answer
+                    count <- count + 1
             | Handoff client ->
                 if not (send channel.Send 0 0 result) then
                     close client
@@ -272,7 +363,8 @@ let wireClient worker owner transferable =
 let handoff worker = Handoff worker.Client
 
 let spawn name cpu heap stack wire abort ([<HeapEntry>] entry: Channel * 'R -> unit) =
-    let struct (_, tx, requests) = endpointCreate 8
+    // Seven four-word sends and Finish fit without a receiver turn.
+    let struct (_, tx, requests) = endpointCreate 64
     let struct (_, replies, rx) = endpointCreate 8
     let id =
         if tx = 0L<sendendpoint> || replies = 0L<sendendpoint> then 0L<procidentity>

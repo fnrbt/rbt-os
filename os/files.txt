@@ -207,7 +207,7 @@ os/hv_nettest.fs
 os/hv_assign.fs
 os/hv_fb.fs
 os/hv_boot.fs
-os/dinah.fs
+os/foreign_app.fs
 os/hv_vmm.fs
 os/hv_manager.fs
 os/hv_compose.fs

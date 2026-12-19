@@ -86,7 +86,8 @@ def main():
     first = check_bind("first", bdf, "\n".join(mine[:split]), guest, bad)
     phases = {"first": first}
     if a.rebind == "1":
-        rebound = check_bind("rebind", bdf, "\n".join(mine[unbound[0] if unbound else split:]), guest, bad)
+        start = unbound[0] if unbound else split
+        rebound = check_bind("rebind", bdf, "\n".join(mine[start:]), guest, bad)
         phases["rebind"] = rebound
         if first["fence_rings"] != rebound["fence_rings"]:
             bad.append("rebind: different set of rings reported")

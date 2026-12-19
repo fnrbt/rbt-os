@@ -1,4 +1,4 @@
-module Dinah
+module ForeignApp
 
 open UmSection
 open CapRpc
@@ -59,7 +59,8 @@ let private textArg root dest length =
 
 // Tickets outlive slot reuse. Images remain in the host's grant table;
 // ring 3 gets only the scalar ABI, never executable addresses.
-let private bridge root serviceRoot =
+let private bridge root serviceRoot tagged =
+    let pipeline = newPipeline ()
     let imports = Array.create 64 Empty
     let tickets = Array.create 64 -1L
     let images = Array.create 64 None
@@ -95,19 +96,27 @@ let private bridge root serviceRoot =
             ok tickets.[i]
     fun handle methodId arg dest ->
         let mutable i = 0
-        while i < tickets.Length && tickets.[i] <> handle do i <- i + 1
-        if handle < 0L || i = tickets.Length then error closed
-        elif methodId < 0L || methodId > 131071L then error badType
+        if handle >= 0L then
+            while i < tickets.Length && tickets.[i] <> handle do i <- i + 1
+        let queued = methodId &&& 131072L <> 0L
+        let finish = methodId = 262144L
+        if methodId < 0L || methodId > 262144L then error badType
+        elif pending pipeline && not (queued || finish) then error denied
+        elif i = tickets.Length || (handle < 0L && not (queued || finish)) then error closed
         elif methodId = 1L then
             if i = 0 then error denied
             else
                 match drop i with Empty -> ok 0L | _ -> error closed
         else
             let id = int methodId &&& 65535
-            let input = if methodId > 65535L then textArg root dest arg else Word arg
+            let input = if methodId &&& 65536L <> 0L then textArg root dest arg else Word arg
             let result =
                 match input with
                 | Error _ -> input
+                | _ when finish -> awaitAnswer pipeline handle
+                | _ when queued ->
+                    let receiver = if handle < 0L then Empty else imports.[i]
+                    enqueue pipeline receiver handle id input
                 | _ when id = 1 -> Error badType
                 | _ -> invoke imports.[i] id input
             let output name bits =
@@ -115,7 +124,7 @@ let private bridge root serviceRoot =
             match result with
             | Text name when id = 0 -> output name 0L
             | Description s -> output s.Name (int64 s.Id ||| (int64 s.Input <<< 16) ||| (int64 s.Output <<< 24))
-            | Word n when n >= -0x4000000000000000L && n < 0x4000000000000000L -> ok n
+            | Word n when not tagged || (n >= -0x4000000000000000L && n < 0x4000000000000000L) -> ok n
             | Remote _ | Image _ -> insert result
             | Bytes b -> bufFrozenRelease b; error badType
             | Error code -> error code
@@ -154,7 +163,7 @@ let private change root start finish protection =
 
 let private execute gate root entry input worker =
     let state = umNewTable ()
-    let call = bridge root (remote worker)
+    let call = bridge root (remote worker) (input <> noFrozenBuf)
     let mutable cursor = 0
     let mutable next = int64 arena
     let mutable running = entry <> 0L<userva> && allocate root (ceiling - 1048576L) ceiling
@@ -165,7 +174,7 @@ let private execute gate root entry input worker =
         let reason = umResumeSlice gate root state 0L<userva>
         if reason = 2 then yield_ ()
         elif reason <> 1 then
-            putS "[DINAH] fault rip="; putxL (kRd64 state 128<bytes>); nl ()
+            putS "[FOREIGN] fault rip="; putxL (kRd64 state 128<bytes>); nl ()
             running <- false
         else
             let nr = kRd64 state 0<bytes>
@@ -181,7 +190,7 @@ let private execute gate root entry input worker =
                 let struct (payload, code) = call a b c d
                 result <- payload
                 kWr64 state 24<bytes> code
-            elif nr = 0L && a = 0L && c >= 0L then
+            elif nr = 0L && a = 0L && c >= 0L && input <> noFrozenBuf then
                 let n = min (bufFrozenLength input - cursor) (int (min c (4096L - (b &&& 4095L))))
                 let dst = address root b true
                 if n = 0 then result <- 0L
@@ -211,7 +220,7 @@ let private execute gate root entry input worker =
 let private run (gate, root, entry, input, image) =
     bufCapStrict ()
     let mutable status = -1L
-    if bufFrozenTake input && boxTake image then
+    if (input = noFrozenBuf || bufFrozenTake input) && boxTake image then
         match spawn "modules" 0 (heapSize 524288L<bytes>) 65536L<bytes>
                   (fun child -> if boxShare image child then Some image else None) (boxReclaim image) provider with
         | Some worker ->
@@ -219,38 +228,41 @@ let private run (gate, root, entry, input, image) =
             status <- execute gate root entry input worker
             stop worker |> ignore
         | None -> ()
-        bufFrozenRelease input
+        if input <> noFrozenBuf then bufFrozenRelease input
     umFreeUserTable root 4
-    putS "[DINAH] exit="; putd (int status); nl ()
+    putS (if input = noFrozenBuf then "[C-CAPS] exit=" else "[DINAH] exit=")
+    putd (int status); nl ()
 
 let private read name =
     let file = hvFwcfgFile name
     let size = int (file >>> 16)
-    if size <= 0 || size > 2097152 then failwith "Dinah boot file size"
+    if size <= 0 || size > 2097152 then failwith "foreign boot file size"
     let h = bufAllocPrivate (size * 1<bytes>)
-    if h = 0 then failwith "Dinah boot buffer"
+    if h = 0 then failwith "foreign boot buffer"
     let p = bufAddrPtr h
     fwcfgSel (int (file &&& 65535L))
     for i = 0 to size - 1 do kWr8 p (i * 1<bytes>) (fwcfgByte ())
     h
 
-let boot gate =
-    let elf = read "opt/fsc/dinah"
-    let input = bufFreeze (read "opt/fsc/dinah-unit")
+let boot gate dinah =
+    let elf = read (if dinah then "opt/fsc/dinah" else "opt/fsc/caps")
+    let input = if dinah then bufFreeze (read "opt/fsc/dinah-unit") else noFrozenBuf
+    if dinah && input = noFrozenBuf then failwith "Dinah unit grant"
     let image =
-        match boxSeal (read "opt/fsc/dinah-box") with
+        match boxSeal (read "opt/fsc/caps-box") with
         | Some image -> image
-        | None -> failwith "Dinah renderer image"
+        | None -> failwith "foreign renderer image"
     let root = umCreateAddressSpace ()
     let entry = umLoadElfBelow arena root (bufAddrPtr elf) (bufLen elf * 1<bytes>) rw
     bufRelease elf
-    let id = spawnWithWiring "dinah" 0 (heapSize 1048576L<bytes>) 131072L<bytes>
+    let id = spawnWithWiring (if dinah then "dinah" else "c-caps") 0 (heapSize 1048576L<bytes>) 131072L<bytes>
                  (fun child ->
-                     if bufFrozenShare input child && boxShare image child then Some (gate, root, entry, input, image)
+                     if (not dinah || bufFrozenShare input child) && boxShare image child then
+                         Some (gate, root, entry, input, image)
                      else None)
                  run (fun child -> bufFrozenReclaim input child; boxReclaim image child)
-    bufFrozenRelease input
+    if dinah then bufFrozenRelease input
     boxRelease image
     if int64 id = 0L then
         umFreeUserTable root 4
-        kernelPanic "Dinah spawn"
+        kernelPanic "foreign process spawn"
