@@ -14,7 +14,7 @@ module IntelPll
 let mdPllEnRegs : int[] = [| 0x46010; 0x46014; 0x46018; 0x46030 |]
 let mdPllCfg0Regs : int[] = [| 0x164284; 0x16428C; 0x164294; 0x1642C0 |]
 let mdPllCfg1Regs : int[] = [| 0x164288; 0x164290; 0x164298; 0x1642C4 |]
-let mdPllCount () = if mdAdlp = 1 then 2 else 4
+let mdPllCount () = (mdI ()).PllCount
 
 let mdPllUsers : int[] = Array.zeroCreate 4     // bit mask of output slots
 let mdPllCfg0 : int[] = Array.zeroCreate 4
@@ -123,7 +123,7 @@ let mdCalcWrpll (portClock: int) =
     let mid = (dcoMin + dcoMax) / 2
     let mutable bestDiv = 0
     let mutable bestDco = 0
-    let mutable bestCent = 1 <<< 40
+    let mutable bestCent = dcoMax - dcoMin
     let mutable i = 0
     while i < mdWrpllDividers.Length do
         let dco = afe * mdWrpllDividers.[i]
@@ -137,7 +137,7 @@ let mdCalcWrpll (portClock: int) =
     if bestDiv = 0 then 0
     else
     mdWrpllMult bestDiv
-    let dco = (bestDco * 32768) / (mdWrpllRef ())
+    let dco = int (int64 bestDco * 32768L / int64 (mdWrpllRef ()))
     let qmode = if mdWpQ = 1 then 0 else 1
     mdCalcCfg0 <- ((mdFrac (dco &&& 0x7FFF)) <<< 10) ||| (dco >>> 15)
     mdCalcCfg1 <- mdCfg1 mdWpQ qmode (mdKdivReg mdWpK) (mdPdivReg mdWpP)
@@ -164,13 +164,13 @@ let mdPllAlloc (slot: int) =
 // combo_pll_enable: power, dividers, enable, lock.
 let mdPllOn (pll: int) =
     let en = mdPllEnRegs.[pll]
-    if (intelRd en) &&& pllLock <> 0 then 1
+    if (intelRd (en * 1<regoff>)) &&& pllLock <> 0 then 1
     else
     mdRmw en 0 pllPowerEnable
     let p = mdWait en pllPowerState pllPowerState 100
-    intelWr mdPllCfg0Regs.[pll] mdPllCfg0.[pll]
-    intelWr mdPllCfg1Regs.[pll] mdPllCfg1.[pll]
-    let _ = intelRd mdPllCfg1Regs.[pll]
+    intelWr (mdPllCfg0Regs.[pll] * 1<regoff>) mdPllCfg0.[pll]
+    intelWr (mdPllCfg1Regs.[pll] * 1<regoff>) mdPllCfg1.[pll]
+    let _ = intelRd (mdPllCfg1Regs.[pll] * 1<regoff>)
     mdRmw en 0 pllEnable
     let l = mdWait en pllLock pllLock 500
     putS "[MODESET] DPLL"
@@ -200,8 +200,8 @@ let mdPllRelease (slot: int) (pll: int) =
 // select at phy * 2.  Clock-off bits (both): A 10, B 11, C 24, D 4, E 5.
 // ----------------------------------------------------------------------------
 let mdClkOffBits : int[] = [| 10; 11; 24; 4; 5 |]
-let mdDpclkaReg (phy: int) = if mdAdlp = 0 && phy >= 3 then 0x1642BC else 0x164280
-let mdDpclkaShift (phy: int) = if mdAdlp = 1 then phy * 2 else (phy % 3) * 2
+let mdDpclkaReg (phy: int) = if phy >= (mdI ()).DpclkaHiPhy then 0x1642BC else 0x164280
+let mdDpclkaShift (phy: int) = (phy % (mdI ()).DpclkaMod) * 2
 
 let mdDdiClockOn (phy: int) (pll: int) =
     let r = mdDpclkaReg phy
@@ -217,33 +217,16 @@ let mdDdiClockOff (phy: int) =
 // post cursor 2, post cursor 1 (intel_ddi_buf_trans icl entries).
 // DP levels index (vswing, pre-emphasis): 0..3/0..3 -> 0,1,2,3,4,5,6,7,8,9
 // ----------------------------------------------------------------------------
-let mdTransTglDpHbr : int[] =
-    [| 0xA; 0x32; 0x3F; 0; 0x00;  0xA; 0x4F; 0x37; 0; 0x08;  0xC; 0x71; 0x2F; 0; 0x10;  0x6; 0x7D; 0x2B; 0; 0x14
-       0xA; 0x4C; 0x3F; 0; 0x00;  0xC; 0x73; 0x34; 0; 0x0B;  0x6; 0x7F; 0x2F; 0; 0x10;  0xC; 0x6C; 0x3C; 0; 0x03
-       0x6; 0x7F; 0x35; 0; 0x0A;  0x6; 0x7F; 0x3F; 0; 0x00 |]
-let mdTransAdlsDpHbr2 : int[] =
-    [| 0xA; 0x35; 0x3F; 0; 0x00;  0xA; 0x4F; 0x37; 0; 0x08;  0xC; 0x63; 0x31; 0; 0x0E;  0x6; 0x7F; 0x2C; 0; 0x13
-       0xA; 0x47; 0x3F; 0; 0x00;  0xC; 0x63; 0x37; 0; 0x08;  0x6; 0x73; 0x32; 0; 0x0D;  0xC; 0x58; 0x3F; 0; 0x00
-       0x6; 0x7F; 0x35; 0; 0x0A;  0x6; 0x7F; 0x3F; 0; 0x00 |]
-let mdTransAdlpDpHbr : int[] =
-    [| 0xA; 0x35; 0x3F; 0; 0x00;  0xA; 0x4F; 0x37; 0; 0x08;  0xC; 0x71; 0x31; 0; 0x0E;  0x6; 0x7F; 0x2C; 0; 0x13
-       0xA; 0x4C; 0x3F; 0; 0x00;  0xC; 0x73; 0x34; 0; 0x0B;  0x6; 0x7F; 0x2F; 0; 0x10;  0xC; 0x7C; 0x3C; 0; 0x03
-       0x6; 0x7F; 0x35; 0; 0x0A;  0x6; 0x7F; 0x3F; 0; 0x00 |]
-let mdTransAdlpDpHbr2 : int[] =
-    [| 0xA; 0x35; 0x3F; 0; 0x00;  0xA; 0x4F; 0x37; 0; 0x08;  0xC; 0x71; 0x30; 0; 0x0F;  0x6; 0x7F; 0x2B; 0; 0x14
-       0xA; 0x4C; 0x3F; 0; 0x00;  0xC; 0x73; 0x34; 0; 0x0B;  0x6; 0x7F; 0x30; 0; 0x0F;  0xC; 0x63; 0x3F; 0; 0x00
-       0x6; 0x7F; 0x38; 0; 0x07;  0x6; 0x7F; 0x3F; 0; 0x00 |]
-let mdTransHdmi : int[] =
-    [| 0xA; 0x60; 0x3F; 0; 0x00;  0xB; 0x73; 0x36; 0; 0x09;  0x6; 0x7F; 0x31; 0; 0x0E;  0xB; 0x73; 0x3F; 0; 0x00
-       0x6; 0x7F; 0x37; 0; 0x08;  0x6; 0x7F; 0x3F; 0; 0x00;  0x6; 0x7F; 0x35; 0; 0x0A |]
+// (combo buf-trans tables: device info, intel_platforms.fs)
 let mdHdmiDefaultLevel = 6
 
 // Table for an output: hdmi = 1 for TMDS; rate = port clock (kHz).  eDP
 // without a low-vswing VBT uses the DP tables (adls/adlp_get_combo_buf_trans).
 let mdTransTable (hdmi: int) (rate: int) =
-    if hdmi = 1 then mdTransHdmi
-    elif mdAdlp = 1 then (if rate > 270000 then mdTransAdlpDpHbr2 else mdTransAdlpDpHbr)
-    else (if rate > 270000 then mdTransAdlsDpHbr2 else mdTransTglDpHbr)
+    let i = mdI ()
+    if hdmi = 1 then i.TransHdmi
+    elif rate > 270000 then i.TransDpHbr2
+    else i.TransDpHbr
 
 // (vswing, pre-emphasis) -> table index (intel_ddi_dp_level).
 let mdDpLevel (vs: int) (pe: int) =
@@ -263,9 +246,9 @@ let mdSetLevelsCombo (phy: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) 
     let t = mdTransTable hdmi rate
     let e = level * 5
     // 1. PCS_DW1 common keeper: on for DP/eDP, off for HDMI.
-    let pcs = intelRd (b + phyPcsDw1Ln0)
+    let pcs = intelRd ((b + phyPcsDw1Ln0) * 1<regoff>)
     let pcs2 = if hdmi = 1 then pcs &&& ~~~(1 <<< 26) else pcs ||| (1 <<< 26)
-    intelWr (b + phyPcsDw1Grp) pcs2
+    intelWr ((b + phyPcsDw1Grp) * 1<regoff>) pcs2
     // 2. loadgen select per lane.
     let mutable ln = 0
     while ln < 4 do
@@ -274,11 +257,11 @@ let mdSetLevelsCombo (phy: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) 
     // 3. CL_DW5 SUS clock config 11b.
     mdRmw (b + phyClDw5) 0 3
     // 4. clear TX training enable.
-    intelWr (b + phyTxDwGrp 5) ((intelRd (mdPhyLane b 5 0)) &&& ~~~(1 <<< 31))
+    intelWr ((b + phyTxDwGrp 5) * 1<regoff>) ((intelRd ((mdPhyLane b 5 0) * 1<regoff>)) &&& ~~~(1 <<< 31))
     // 5. swing / de-emphasis (icl_ddi_combo_vswing_program).
     if edp = 1 then mdRmw (b + phyClDw10) ((1 <<< 14) ||| (1 <<< 15)) 0
-    let dw5 = (intelRd (mdPhyLane b 5 0)) &&& ~~~((7 <<< 18) ||| (7 <<< 3) ||| (1 <<< 27) ||| (1 <<< 26) ||| (1 <<< 30) ||| (1 <<< 29))
-    intelWr (b + phyTxDwGrp 5) (dw5 ||| (2 <<< 18) ||| (6 <<< 3) ||| (1 <<< 29))
+    let dw5 = (intelRd ((mdPhyLane b 5 0) * 1<regoff>)) &&& ~~~((7 <<< 18) ||| (7 <<< 3) ||| (1 <<< 27) ||| (1 <<< 26) ||| (1 <<< 30) ||| (1 <<< 29))
+    intelWr ((b + phyTxDwGrp 5) * 1<regoff>) (dw5 ||| (2 <<< 18) ||| (6 <<< 3) ||| (1 <<< 29))
     let sw = t.[e]
     ln <- 0
     while ln < 4 do
@@ -293,15 +276,19 @@ let mdSetLevelsCombo (phy: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) 
         mdRmw (mdPhyLane b 7 ln) (0x7F <<< 24) (t.[e + 1] <<< 24)
         ln <- ln + 1
     // 6. set TX training enable to latch.
-    intelWr (b + phyTxDwGrp 5) ((intelRd (mdPhyLane b 5 0)) ||| (1 <<< 31))
+    intelWr ((b + phyTxDwGrp 5) * 1<regoff>) ((intelRd ((mdPhyLane b 5 0) * 1<regoff>)) ||| (1 <<< 31))
 
-let mdSetLevels (phy: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) (level: int) =
-    if mdAdlp = 1 && phy >= 2 then tcSetLevels (phy - 2) hdmi rate level
-    else mdSetLevelsCombo phy hdmi edp rate lanes level
+// PHY dispatch: slot s.
+let mdSetLevels (s: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) (level: int) =
+    if mdPhyType s = phyDkl then tcSetLevels (mdPt s).Tc hdmi rate level
+    elif mdPhyType s = phySnps then snpsSetLevels (mdPt s).Phy hdmi level
+    else mdSetLevelsCombo (mdPt s).Phy hdmi edp rate lanes level
 
 // intel_ddi_power_up_lanes: CL_DW10 power down none (4 lanes).
-let mdPowerUpLanes (phy: int) (lanes: int) =
-    if mdAdlp = 1 && phy >= 2 then () else
+let mdPowerUpLanesCombo (phy: int) (lanes: int) =
     let b = mdPhyBase phy
     let pd = if lanes = 4 then 0 elif lanes = 2 then 0xC else 0xE
     mdRmw (b + phyClDw10) (0xF <<< 4) (pd <<< 4)
+
+let mdPowerUpLanes (s: int) (lanes: int) =
+    if mdPhyType s = phyCombo then mdPowerUpLanesCombo (mdPt s).Phy lanes

@@ -41,8 +41,13 @@ type ApSta(mac: byte[]) =
     member val Akm = 0 with get, set
     member val Mfp = false with get, set
     member val Qos = false with get, set
+    /// highest HE-MCS (1 SS) both sides support, from the STA's HE capabilities at
+    /// association; -1 = the STA is not HE (data then goes out as HT)
+    member val HeMcs = -1 with get, set
     member val Pmk : byte[] = null with get, set
     member val Pmkid : byte[] = null with get, set
+    /// true when the current authentication was SAE (PMK fresh), false for open
+    member val SaeAuthed = false with get, set
     member val Anonce : byte[] = null with get, set
     member val Kck : byte[] = null with get, set
     member val Kek : byte[] = null with get, set
@@ -67,6 +72,8 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
     let log (lvl: int) (msg: string) = medium.Log.Log(lvl, $"ap[{spec0.Ssid}]: {msg}")
     let mutable spec = spec0
     let stas = Dictionary<string, ApSta>()
+    /// PMKSA cache (hostapd keeps it apart from STA entries): STA MAC -> (PMK, PMKID)
+    let pmksa = Dictionary<string, byte[] * byte[]>()
     let mutable mgmtSeq = 0
     let dataSeq = Array.zeroCreate<int> 17
     let mutable nextAid = 1
@@ -82,6 +89,8 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
     let mutable groupPn = 0UL
     let mutable ipn = 0UL
     let mutable dtimCount = 0
+    /// group-addressed frames held while any associated STA dozes (sent after the DTIM beacon)
+    let groupBuf = Queue<byte[]>()
     let mutable beacons = 0L
     let mutable port : RadioPort = null
     let ssidBytes () = Text.Encoding.UTF8.GetBytes spec.Ssid
@@ -121,6 +130,16 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
         d.[2] <- 0x17uy                              // A-MPDU 64K, density 8us
         d.[3] <- 0xFFuy; d.[4] <- 0xFFuy             // MCS 0-15
         Ie.make Ie.HT_CAP d
+    /// VHT capabilities / operation on 5 GHz: an 802.11ax AP on 5 GHz is also VHT
+    /// (mac80211 keeps HE off on 5 GHz when the AP shows no VHT). Max MPDU 3895,
+    /// no SGI/LDPC/beamforming; Rx/Tx VHT-MCS map 2 SS MCS 0-9 (0xFFFA); operation
+    /// width 0 = 20/40 MHz per the HT operation, basic set 1 SS MCS 0-7.
+    let vhtIes () =
+        if spec.Channel.Band = Band.B5G then
+            Array.append
+                (Ie.make Ie.VHT_CAP [| 0uy; 0uy; 0uy; 0uy; 0xFAuy; 0xFFuy; 0uy; 0uy; 0xFAuy; 0xFFuy; 0uy; 0uy |])
+                (Ie.make Ie.VHT_OPER [| 0uy; 0uy; 0uy; 0xFCuy; 0xFFuy |])
+        else [||]
     let htOper () =
         let d = Array.zeroCreate<byte> 22
         d.[0] <- byte spec.Channel.Number
@@ -139,7 +158,10 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
         let heCap =
             Ie.makeExt 35 (Array.concat [
                 [| 0x01uy; 0x00uy; 0x08uy; 0x12uy; 0x00uy; 0x10uy |]                  // HE MAC capabilities
-                [| 0x00uy; 0x20uy; 0x02uy; 0xC0uy; 0x0Fuy; 0x03uy; 0x95uy; 0x18uy; 0x00uy; 0xCCuy; 0x00uy |] // HE PHY capabilities
+                // HE PHY capabilities. Byte 6 bit 7 (PPE Thresholds Present) stays clear:
+                // this element carries no PPE field, and with the bit set mac80211's
+                // ieee80211_he_capa_size_ok drops the whole HE capability (6 GHz then refused)
+                [| 0x00uy; 0x20uy; 0x02uy; 0xC0uy; 0x0Fuy; 0x03uy; 0x15uy; 0x18uy; 0x00uy; 0xCCuy; 0x00uy |]
                 [| 0xFAuy; 0xFFuy; 0xFAuy; 0xFFuy |] ])                                   // <=80 MHz rx/tx MCS map
         let ch = spec.Channel.Number
         let oper =
@@ -161,6 +183,23 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
         Ie.make Ie.VENDOR [| 0x00uy; 0x50uy; 0xF2uy; 0x02uy; 0x01uy; 0x01uy; 0x00uy; 0x00uy
                              0x03uy; 0xA4uy; 0x00uy; 0x00uy; 0x27uy; 0xA4uy; 0x00uy; 0x00uy
                              0x42uy; 0x43uy; 0x5Euy; 0x00uy; 0x62uy; 0x32uy; 0x2Fuy; 0x00uy |]
+    /// TIM (IEEE 802.11-2020 9.4.2.5): bitmap control bit 0 = group traffic buffered
+    /// (DTIM beacons only), bits 1-7 = N1/2; partial virtual bitmap = octets N1..N2
+    /// of the AID bitmap of dozing STAs with buffered unicast.
+    let timIe () =
+        let aids =
+            [ for st in stas.Values do
+                if st.State >= 3 && st.PowerSave && st.PsBuffer.Count > 0 && st.Aid > 0 && st.Aid < 2008 then yield st.Aid ]
+        let bmp = Array.zeroCreate<byte> 251
+        for a in aids do bmp.[a / 8] <- bmp.[a / 8] ||| (1uy <<< (a % 8))
+        let group = dtimCount = 0 && groupBuf.Count > 0
+        let ctl0 = if group then 1uy else 0uy
+        if aids.IsEmpty then Ie.make Ie.TIM [| byte dtimCount; byte spec.DtimPeriod; ctl0; 0uy |]
+        else
+            let first = aids |> List.map (fun a -> a / 8) |> List.min
+            let last = aids |> List.map (fun a -> a / 8) |> List.max
+            let n1 = first &&& ~~~1                          // N1 is even
+            Ie.make Ie.TIM (Array.append [| byte dtimCount; byte spec.DtimPeriod; ctl0 ||| byte n1 |] bmp.[n1 .. last])
     let commonIes (forBeacon: bool) =
         let ssidIe = if forBeacon && spec.Hidden then Ie.make Ie.SSID [||] else Ie.make Ie.SSID (ssidBytes ())
         let r = ratesIes ()
@@ -168,7 +207,7 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
             yield ssidIe
             yield r.Head
             if spec.Channel.Band = Band.B2G4 then yield Ie.make Ie.DS_PARAMS [| byte spec.Channel.Number |]
-            if forBeacon then yield Ie.make Ie.TIM [| byte dtimCount; byte spec.DtimPeriod; 0uy; 0uy |]
+            if forBeacon then yield timIe ()
             yield countryIe ()
             if is2g () then yield Ie.make Ie.ERP [| 0uy |]
             yield! r.Tail
@@ -176,6 +215,7 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
             if spec.Channel.Band <> Band.B6G then
                 yield htCap ()
                 yield htOper ()
+            yield vhtIes ()
             yield extCap ()
             yield heIes ()
             yield rsnxe ()
@@ -222,7 +262,7 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
             if not (isNull sta.Tk) then protectUnicast sta f.[0 .. hl - 1] f.[hl..]
             else f
         sta.TxBytes <- sta.TxBytes + int64 eth.Length
-        send frame (dataRate ())
+        send frame (if sta.HeMcs >= 0 then He(sta.HeMcs, 1, 20, 0) else dataRate ())
 
     let sendGroupData (eth: byte[]) =
         dataSeq.[16] <- (dataSeq.[16] + 1) &&& 0xFFF
@@ -323,6 +363,7 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
         for r in ratesIes () do w.AddRange r
         if spec.Channel.Band <> Band.B6G then
             w.AddRange(htCap ()); w.AddRange(htOper ())
+        w.AddRange(vhtIes ())
         w.AddRange(extCap ())
         w.AddRange(heIes ())
         w.AddRange(wmmParam ())
@@ -351,8 +392,10 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
             let sta = getSta f.A2
             match alg with
             | 0 when trans = 1 ->
-                let okAlg = match spec.Security with Wpa3 _ -> false | _ -> true
-                if okAlg then
+                // hostapd's default auth_algs includes open even on an SAE BSS: an STA with
+                // a PMKSA authenticates open and presents the PMKID at association
+                sta.SaeAuthed <- false
+                if true then
                     if sta.State >= 2 && sta.Mfp then
                         // PMF: an authenticated association isn't torn down by an
                         // unprotected Authentication frame (the SA query path decides)
@@ -393,6 +436,12 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
                             | Some _ when not (List.contains Suite.CCMP r.Pairwise) -> 42, 0, false
                             | Some _ when pmfMode () = 2 && not mfpc -> 31, 0, false   // robust mgmt policy violation
                             | Some _ when mfpr && pmfMode () = 0 -> 31, 0, false
+                            | Some a when a = Suite.AKM_SAE && not sta.SaeAuthed ->
+                                // open auth: PMKSA caching; the PMKID must name a cached PMKSA
+                                match pmksa.TryGetValue(staKey sta.Mac) with
+                                | true, (pmk, pmkid) when r.Pmkids |> List.exists (fun x -> Mac.eq x pmkid) ->
+                                    sta.Pmk <- pmk; sta.Pmkid <- pmkid; 0, a, (mfpc && pmfMode () >= 1)
+                                | _ -> 53, 0, false                              // invalid PMKID
                             | Some a when a = Suite.AKM_SAE && (isNull sta.Pmk || sta.Akm <> Suite.AKM_SAE) -> 53, 0, false  // invalid PMKID
                             | Some a -> 0, a, (mfpc && pmfMode () >= 1)
                 if status = 0 && sta.State >= 3 && sta.Mfp && not (isNull sta.Tk) then
@@ -405,6 +454,14 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
                 else
                     if sta.Aid = 0 then sta.Aid <- nextAid; nextAid <- nextAid + 1
                     sta.Qos <- wmm || (Ie.find Ie.HT_CAP ies).IsSome
+                    // HE capabilities: MAC 6 + PHY 11, then the <=80 MHz Rx HE-MCS map;
+                    // 1-SS field 0 = MCS 0-7, 1 = 0-9, 2 = 0-11, 3 = not supported
+                    // (this AP's own map supports 0-11)
+                    sta.HeMcs <-
+                        match Ie.findExt 35 ies with
+                        | Some d when d.Length >= 19 ->
+                            match int d.[17] &&& 3 with 0 -> 7 | 1 -> 9 | 2 -> 11 | _ -> -1
+                        | _ -> -1
                     sta.Akm <- akm
                     sta.Mfp <- mfp
                     sta.Tk <- null
@@ -520,8 +577,12 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
         if enabled then
             beacons <- beacons + 1L
             let body = Array.append (fixedFields ()) (commonIes true)
+            let wasDtim = dtimCount = 0
             dtimCount <- (if dtimCount = 0 then spec.DtimPeriod - 1 else dtimCount - 1)
             send (Array.append (Mgmt.header Fc.BEACON Mac.broadcast spec.Bssid spec.Bssid (nextSeq ())) body) (mgmtRate ())
+            // buffered group traffic goes out right after the DTIM beacon
+            if wasDtim then
+                while groupBuf.Count > 0 do sendGroupData (groupBuf.Dequeue())
 
     let rec scheduleBeacon () =
         let tu = int64 spec.BeaconTu * 1024_000L
@@ -587,7 +648,8 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
     member _.SendAuth(sta: ApSta, alg: int, trans: int, status: int, rest: byte[]) =
         sendMgmtTo sta Fc.AUTH (Mgmt.auth alg trans status rest)
     member _.SetPmk(sta: ApSta, pmk: byte[], pmkid: byte[]) =
-        sta.Pmk <- pmk; sta.Pmkid <- pmkid; sta.Akm <- Suite.AKM_SAE
+        sta.Pmk <- pmk; sta.Pmkid <- pmkid; sta.Akm <- Suite.AKM_SAE; sta.SaeAuthed <- true
+        pmksa.[staKey sta.Mac] <- (pmk, pmkid)
 
     member _.SaQuery(sta: ApSta) =
         let tid = random 2
@@ -604,6 +666,26 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
     /// Deauthenticate everyone (broadcast; BIP-protected when PMF is in use).
     member this.DeauthAll(reason: int) =
         for s in List.ofSeq stas.Values do this.Deauth(s, reason)
+
+    /// AP-initiated disassociation: the STA stays authenticated (state 1); its keys
+    /// and association are gone (CCMP-protected under MFP, like deauth).
+    member _.Disassoc(sta: ApSta, reason: int) =
+        sendMgmtTo sta Fc.DISASSOC (Mgmt.reason reason)
+        clock.Schedule(clock.NowNs() + 100_000L, fun () ->
+            if sta.State >= 2 then
+                sta.State <- 1; sta.Tk <- null; sta.HsStep <- 0
+                if not (isNull sta.HsTimer) then sta.HsTimer.Dispose()) |> ignore
+    member this.DisassocAll(reason: int) =
+        for s in List.ofSeq stas.Values do if s.State >= 2 then this.Disassoc(s, reason)
+
+    /// Unprotected deauthentication even under MFP (an attacker's frame, in effect):
+    /// a PMF STA must drop it and start an SA Query, which this AP answers; the
+    /// association is kept.
+    member _.DeauthUnprotected(reason: int) =
+        for sta in List.ofSeq stas.Values do
+            let hdr = Mgmt.header Fc.DEAUTH sta.Mac spec.Bssid spec.Bssid (nextSeq ())
+            sendSoon (Array.append hdr (Mgmt.reason reason)) (mgmtRate ())
+            if not sta.Mfp then clock.Schedule(clock.NowNs() + 100_000L, fun () -> stas.Remove(staKey sta.Mac) |> ignore) |> ignore
 
     member internal _.SetPowerSave(sta: ApSta, ps: bool) =
         sta.PowerSave <- ps
@@ -625,19 +707,17 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
 
     /// Ethernet frame from the uplink for this BSS (unicast to a STA or group).
     member this.FromUplink(eth: byte[]) =
-        let da = eth.[0..5]
-        if Mac.isGroup da then
-            if stas.Values |> Seq.exists (fun s -> s.State >= 3) then sendGroupData eth
+        if not enabled then false
+        elif eth.[0] &&& 1uy <> 0uy then
+            if stas.Values |> Seq.exists (fun s -> s.State >= 3) then
+                if stas.Values |> Seq.exists (fun s -> s.State >= 3 && s.PowerSave) then
+                    (if groupBuf.Count < 64 then groupBuf.Enqueue eth)
+                else sendGroupData eth
             true
         else
-            match stas.TryGetValue(staKey da) with
+            match stas.TryGetValue(staKey eth.[0..5]) with
             | true, sta when sta.State >= 3 -> this.ToSta(sta, eth); true
             | _ -> false
-
-    member _.HasSta(m: byte[]) =
-        match stas.TryGetValue(staKey m) with
-        | true, s -> s.State >= 3
-        | _ -> false
 
     member _.Stop() =
         if not (isNull beaconTimer) then beaconTimer.Dispose()

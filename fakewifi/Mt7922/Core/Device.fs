@@ -59,8 +59,46 @@ type Mt7922Device(opts: MtOptions, host: IMtHost, clock: IDeviceClock, qemuMac: 
     // the radio environment (simulated APs) behind the QEMU netdev
     let mediumLog = { new IMediumLog with member _.Log(l, m) = host.Log(l, m) }
     let mutable upTrace = 40
+    // A wired host behind the APs (the slirp gateway's addresses), driven by the
+    // "wired arp|ping" controls: slirp never starts traffic toward the guest, so
+    // inbound traffic to a dozing station needs a source on the wired side.
+    let gwMac = Mac.parse "52:55:0a:00:02:02"
+    let gwIp = [| 10uy; 0uy; 2uy; 2uy |]
+    let wiredIcmpId = 0xf5c0
+    let parseIp (t: string) =
+        let p = t.Split('.')
+        let ok, v = (p.Length = 4), Array.zeroCreate<byte> 4
+        if not ok then None
+        else
+            let good = p |> Array.mapi (fun i x -> let r, b = Byte.TryParse x in v.[i] <- b; r) |> Array.forall id
+            if good then Some v else None
+    /// RFC 1071 Internet checksum
+    let inetSum (b: byte[]) =
+        let mutable sum = 0
+        let mutable i = 0
+        while i + 1 < b.Length do
+            sum <- sum + ((int b.[i] <<< 8) ||| int b.[i + 1]); i <- i + 2
+        if i < b.Length then sum <- sum + (int b.[i] <<< 8)
+        while sum > 0xffff do sum <- (sum &&& 0xffff) + (sum >>> 16)
+        (~~~sum) &&& 0xffff
+    let mutable wiredArpSent = 0
+    let mutable wiredArpReplies = 0
+    let mutable wiredPingSent = 0
+    let mutable wiredPingReplies = 0
+    let mutable wiredMagicSent = 0
+    let noteWiredReply (eth: byte[]) =
+        if eth.Length >= 42 && Mac.eq eth.[0..5] gwMac then
+            let et = (int eth.[12] <<< 8) ||| int eth.[13]
+            if et = 0x0806 && eth.[20] = 0uy && eth.[21] = 2uy && eth.[38..41] = gwIp then
+                wiredArpReplies <- wiredArpReplies + 1
+            elif et = 0x0800 && eth.[23] = 1uy then
+                let ihl = (int eth.[14] &&& 0xf) * 4
+                let o = 14 + ihl
+                if eth.Length >= o + 8 && eth.[o] = 0uy && ((int eth.[o + 4] <<< 8) ||| int eth.[o + 5]) = wiredIcmpId then
+                    wiredPingReplies <- wiredPingReplies + 1
     let uplink = { new IUplink with
                      member _.Send(eth) =
+                        noteWiredReply eth
                         let ok = host.HasBackend && host.Send(eth, eth.Length)
                         if opts.Verbose && upTrace > 0 && eth.Length >= 14 then
                             upTrace <- upTrace - 1
@@ -72,15 +110,28 @@ type Mt7922Device(opts: MtOptions, host: IMtHost, clock: IDeviceClock, qemuMac: 
     let scanner = Scanner(opts, clock, fw, radio, mac, log, lint)
     let data = DataPath(opts, clock, wfdma, dmaPort, fw, radio, log, lint)
     let pm = StaPm(opts, clock, fw, radio, mac, log, lint)
+    let wow =
+        WowCtl(opts, fw, data, pm, mac,
+               (fun reason ->
+                    let asserted = pci.AssertPme()
+                    if asserted then log 0 ($"PME# asserted (wake: {reason}), PMCSR D{pci.PowerState}")
+                    asserted),
+               log, lint)
     do
         radio.Attach env
         radio.OnRxFrame <- (fun f i -> scanner.OnRx f i)
         fw.OnRadioChange <- (fun () -> radio.Retune())
+        fw.OnBssChange <- pm.OnBssChange
         fw.OnCe <- (fun c -> radio.OnCe c || scanner.OnCe c || pm.OnCe c)
         radio.OnBeacon <- (fun f i -> pm.OnBeacon f i)
+        // the firmware's offload responders see frames after the hardware decryptor (a protected
+        // group ARP is decrypted with the installed GTK); undecryptable frames are not intercepted
+        radio.RxIntercept <- (fun f w a -> match data.Plain(f, w, a) with Some p -> pm.RxIntercept(p, (fun r -> data.Protect(r, w))) | None -> false)
         data.OnActivity <- (fun tx -> pm.Activity tx)
         fw.OnExt <- (fun c -> radio.OnExt c)
-        fw.OnUni <- (fun c -> radio.OnUni c || data.OnUni c)
+        fw.OnUni <- (fun c -> radio.OnUni c || data.OnUni c || pm.OnUni c || wow.OnUni c)
+        radio.WowRx <- (fun f w a -> wow.OnRx f w a)
+        pm.OnLoss <- (fun i -> wow.OnBeaconLoss i)
         radio.RxData <- data.RxData
         dataTx <- data.OnTx
 
@@ -134,7 +185,7 @@ type Mt7922Device(opts: MtOptions, host: IMtHost, clock: IDeviceClock, qemuMac: 
             log 0 "WFSYS reset asserted"
             wfsysRst <- 0u
             if not (isNull wfsysTimer) then (wfsysTimer.Dispose(); wfsysTimer <- null)
-            scanner.Reset(); fw.WfsysReset false; radio.Reset(); data.Reset(); pm.Reset()
+            scanner.Reset(); fw.WfsysReset false; radio.Reset(); data.Reset(); pm.Reset(); wow.Reset()
             wfdma.DropPending()
         elif not wasOut && nowOut then
             wfsysRst <- Regs.wfsysRstB
@@ -266,12 +317,101 @@ type Mt7922Device(opts: MtOptions, host: IMtHost, clock: IDeviceClock, qemuMac: 
         len
     member _.BackendLinkChanged(_up: bool) = ()
 
+    member _.WiredPing(m: string, ip: string, delayMs: int64) : int =
+        match parseIp ip with
+        | None -> log 1 ($"wired ping: bad address '{ip}'"); 1
+        | Some tip ->
+            let dst = try Some (Mac.parse m) with _ -> None
+            match dst with
+            | Some d when d.Length = 6 ->
+                let send () =
+                    wiredPingSent <- wiredPingSent + 1
+                    let seq = wiredPingSent
+                    let icmp = Array.zeroCreate<byte> 40
+                    icmp.[0] <- 8uy
+                    icmp.[4] <- byte (wiredIcmpId >>> 8); icmp.[5] <- byte wiredIcmpId
+                    icmp.[6] <- byte (seq >>> 8); icmp.[7] <- byte seq
+                    for i in 8 .. 39 do icmp.[i] <- byte i
+                    let c = inetSum icmp
+                    icmp.[2] <- byte (c >>> 8); icmp.[3] <- byte c
+                    let ip4 = Array.zeroCreate<byte> 20
+                    ip4.[0] <- 0x45uy
+                    let tl = 20 + icmp.Length
+                    ip4.[2] <- byte (tl >>> 8); ip4.[3] <- byte tl
+                    ip4.[4] <- byte (seq >>> 8); ip4.[5] <- byte seq
+                    ip4.[8] <- 64uy; ip4.[9] <- 1uy
+                    Array.blit gwIp 0 ip4 12 4; Array.blit tip 0 ip4 16 4
+                    let hc = inetSum ip4
+                    ip4.[10] <- byte (hc >>> 8); ip4.[11] <- byte hc
+                    let eth = Array.concat [ d; gwMac; [| 0x08uy; 0x00uy |]; ip4; icmp ]
+                    log 0 ($"wired: echo request {seq} to {ip}")
+                    env.UplinkReceive eth
+                if delayMs = 0L then send ()
+                else clock.Schedule(clock.NowNs() + delayMs * 1_000_000L, fun () -> send ()) |> ignore
+                0
+            | _ -> log 1 ($"wired ping: bad MAC '{m}'"); 1
+
+    member _.WiredArp(ip: string, delayMs: int64) : int =
+        match parseIp ip with
+        | None -> log 1 ($"wired arp: bad address '{ip}'"); 1
+        | Some tip ->
+            // broadcast who-has from the wired host
+            let send () =
+                let arp = Array.concat [ [| 0uy; 1uy; 8uy; 0uy; 6uy; 4uy; 0uy; 1uy |]; gwMac; gwIp; Array.zeroCreate 6; tip ]
+                let eth = Array.concat [ Mac.broadcast; gwMac; [| 0x08uy; 0x06uy |]; arp; Array.zeroCreate 18 ]
+                wiredArpSent <- wiredArpSent + 1
+                log 0 ($"wired: who-has {ip} tell 10.0.2.2")
+                env.UplinkReceive eth
+            if delayMs = 0L then send ()
+            else clock.Schedule(clock.NowNs() + delayMs * 1_000_000L, fun () -> send ()) |> ignore
+            0
+
+    /// Wake-on-LAN magic packet (EtherType 0x0842: 6 x 0xFF + 16 x MAC) from the wired host.
+    member _.WiredMagic(m: string, delayMs: int64) : int =
+        match (try Some (Mac.parse m) with _ -> None) with
+        | Some d when d.Length = 6 ->
+            let send () =
+                let payload = Array.append (Array.create 6 0xFFuy) (Array.concat (List.replicate 16 d))
+                let eth = Array.concat [ d; gwMac; [| 0x08uy; 0x42uy |]; payload ]
+                wiredMagicSent <- wiredMagicSent + 1
+                log 0 ($"wired: magic packet for {m}")
+                env.UplinkReceive eth
+            if delayMs = 0L then send ()
+            else clock.Schedule(clock.NowNs() + delayMs * 1_000_000L, fun () -> send ()) |> ignore
+            0
+        | _ -> log 1 ($"wired magic: bad MAC '{m}'"); 1
+
     member this.Control(cmd: string) : int =
         let parts = cmd.Trim().Split([| ' ' |], StringSplitOptions.RemoveEmptyEntries)
         match parts with
         | [| "rfkill"; "on" |] -> fw.RfSwitchOn <- true; 0
         | [| "rfkill"; "off" |] -> fw.RfSwitchOn <- false; 0
-        | [| "status" |] -> log 0 ("status: " + this.Summary()); log 0 (wfdma.Describe()); 0
+        | [| "status" |] ->
+            try log 0 ("status: " + this.Summary()); log 0 (wfdma.Describe()); 0
+            with ex -> log 2 ("status failed: " + ex.ToString()); 1
+        | [| "wired"; "arp"; ip |] -> this.WiredArp(ip, 0L)
+        | [| "wired"; "magic"; m |] -> this.WiredMagic(m, 0L)
+        | [| "wired"; "wow-arm"; m; ip |] ->
+            // handshake now (an echo request the guest can count), then traffic while the
+            // host sleeps: who-has (ARP offload), a unicast echo (no trigger: held back), a magic packet
+            match this.WiredPing(m, ip, 0L) with
+            | 0 ->
+                wow.OnHifSuspend <- (fun () ->
+                    wow.OnHifSuspend <- ignore
+                    log 0 "wired: host suspended, sending ARP / echo / magic packet"
+                    this.WiredArp(ip, 300L) |> ignore
+                    this.WiredPing(m, ip, 600L) |> ignore
+                    this.WiredMagic(m, 900L) |> ignore)
+                log 0 ($"wired: armed for the next host suspend ({m} {ip})")
+                0
+            | r -> r
+        | [| "wired"; "ping"; m; ip |] -> this.WiredPing(m, ip, 0L)
+        | [| "wired"; "ping"; m; ip; delayMs |] ->
+            // delay in model (virtual) time, so a burst of control commands still
+            // reaches the air spaced out
+            match Int64.TryParse delayMs with
+            | true, d when d >= 0L -> this.WiredPing(m, ip, d)
+            | _ -> log 1 ($"wired ping: bad delay '{delayMs}'"); 1
         | _ when parts.Length > 0 && (parts.[0] = "ap" || parts.[0] = "aps") ->
             let r = env.Control cmd
             log 0 ($"env: {cmd} -> {r}")
@@ -280,4 +420,4 @@ type Mt7922Device(opts: MtOptions, host: IMtHost, clock: IDeviceClock, qemuMac: 
 
     member _.Passed = fw.ProtocolErrors = 0 && wfdma.DmaErrors = 0
     member _.Summary() =
-        $"{fw.Summary()} {radio.Summary()} {scanner.Summary()} {data.Summary()} {pm.Summary()} irqs={irqCount} own_transitions={ownTransitions} fw_own_mmio={fwOwnMmio} lint={lintCount} dma_err={wfdma.DmaErrors} rx_pkts={wfdma.RxPackets} tx_pkts={wfdma.TxPackets} rx_drops={wfdma.RxDrops}"
+        $"{fw.Summary()} {radio.Summary()} {scanner.Summary()} {data.Summary()} {pm.Summary()} {wow.Summary()} wired arp={wiredArpSent}/{wiredArpReplies} ping={wiredPingSent}/{wiredPingReplies} magic={wiredMagicSent} irqs={irqCount} own_transitions={ownTransitions} fw_own_mmio={fwOwnMmio} lint={lintCount} dma_err={wfdma.DmaErrors} rx_pkts={wfdma.RxPackets} tx_pkts={wfdma.TxPackets} rx_drops={wfdma.RxDrops}"

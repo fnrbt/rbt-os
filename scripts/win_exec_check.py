@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Prove the Win32 executive on the native scanout and PS/2 input path."""
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+
+from PIL import Image, ImageChops
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / 'storage'))
+from qemu_session import qmp, qmp_session, stop_process
+
+
+SCREEN = (1600, 900)
+CLIENT = (320, 200)
+RED = (0xe9, 0x43, 0x27)
+GREEN = (0x4d, 0xc2, 0x7a)
+BLUE = (0x32, 0x69, 0xdf)
+WHITE = (255, 255, 255)
+MARKERS = ((17, 11, 76, 34), (309, 193, 320, 200))
+CURSOR_SIZE = 9
+CLOSE_BUTTON = (0xbd, 0x57, 0x57)
+PASS = b'[WIN] executive PASS'
+BAD = re.compile(rb'\[WIN\][^\n]*\bFAIL\b|KERNEL PANIC|\[PANIC\]|\*\*\* system halted')
+
+
+def client_pattern(color):
+    image = Image.new('RGB', CLIENT, color)
+    for rect in MARKERS:
+        image.paste(WHITE, rect)
+    return image
+
+
+PATTERNS = {color: client_pattern(color) for color in (RED, GREEN, BLUE)}
+COLOR_LUTS = {color: [[255 if i == value else 0 for i in range(256)] for value in color]
+              for color in PATTERNS}
+
+
+def colored_clients(image, cursor=None):
+    """Locate the patterned windows and verify every visible client pixel."""
+    if image.size != SCREEN or image.mode != 'RGB':
+        return None
+    channels = image.split()
+    boxes = {}
+    for color, pattern in PATTERNS.items():
+        r, g, b = (channel.point(lut) for channel, lut in zip(channels, COLOR_LUTS[color]))
+        box = ImageChops.darker(ImageChops.darker(r, g), b).getbbox()
+        if box is None:
+            continue
+        x, y, right, bottom = box
+        if (right - x, bottom - y) != CLIENT:
+            return None
+        diff = ImageChops.difference(image.crop(box), pattern)
+        if cursor is not None:
+            cx, cy = cursor[0] - x, cursor[1] - y
+            diff.paste(0, (cx, cy, cx + CURSOR_SIZE, cy + CURSOR_SIZE))
+        if diff.getbbox() is not None:
+            return None
+        boxes[color] = box
+    return boxes
+
+
+def center(box):
+    x, y, right, bottom = box
+    return (x + right) // 2, (y + bottom) // 2
+
+
+def titlebar_close(shot, box):
+    # gpuSurfBlitBox paints a 10x10 close button here in the native frame.
+    _, y, right, _ = box
+    point = right - 10, y - 11
+    with Image.open(shot + '.ppm') as image:
+        if y < 16 or image.getpixel(point) != CLOSE_BUTTON:
+            raise RuntimeError(f'{shot}: native titlebar close button not visible at {point}')
+    return point
+
+
+class Proof:
+    def __init__(self, proc, qmp_stream, serial, deadline):
+        self.proc = proc
+        self.qmp = qmp_stream
+        self.serial = serial
+        self.deadline = deadline
+        self.log = b''
+        # gpuProc initializes the native pointer to the scanout center.
+        self.pointer = (SCREEN[0] // 2, SCREEN[1] // 2)
+
+    def update(self):
+        self.log += self.serial.read()
+        bad = BAD.search(self.log)
+        if bad:
+            raise RuntimeError(bad.group().decode('ascii', 'replace'))
+        if self.proc.poll() is not None:
+            raise RuntimeError(f'QEMU exited before the proof completed (rc={self.proc.returncode})')
+
+    def until(self, label, observe, seconds=None, interval=.15):
+        end = self.deadline if seconds is None else min(self.deadline, time.monotonic() + seconds)
+        while time.monotonic() < end:
+            self.update()
+            result = observe()
+            if result is not None:
+                return result
+            time.sleep(interval)
+        raise RuntimeError(f'timed out waiting for {label}')
+
+    def picture(self, name, matches, seconds=15, vacated=(), cursor=None):
+        path = name + '.ppm'
+
+        def observe():
+            qmp(self.qmp, 'screendump', filename=path)
+            observed = time.monotonic_ns()
+            with Image.open(path) as image:
+                boxes = colored_clients(image, cursor)
+                if boxes is not None and matches(boxes) and all(
+                        image.getpixel(point) != CLOSE_BUTTON for point in vacated):
+                    return boxes, observed
+            return None
+
+        return self.until(path, observe, seconds, interval=.02 if cursor else .15)
+
+    def send_mouse(self, *events):
+        qmp(self.qmp, 'input-send-event', events=events)
+
+    def move(self, target):
+        while self.pointer != target:
+            x, y = self.pointer
+            # Pace bounded deltas so PS/2 never saturates a report.
+            dx = max(-100, min(100, target[0] - x))
+            dy = max(-100, min(100, target[1] - y))
+            self.send_mouse({'type': 'rel', 'data': {'axis': 'x', 'value': dx}},
+                            {'type': 'rel', 'data': {'axis': 'y', 'value': dy}})
+            self.pointer = x + dx, y + dy
+            time.sleep(.06)
+
+    def button(self, down):
+        self.send_mouse({'type': 'btn', 'data': {'button': 'left', 'down': down}})
+
+    def click(self, where):
+        self.move(where)
+        self.button(True)
+        time.sleep(.1)
+        self.button(False)
+        self.move((0, 0))
+
+    def repaint(self, name, box, expected, vacated=()):
+        where = center(box)
+        self.move(where)
+        # Measure input submission to the first matching scanout readback,
+        # not the paint RPC or the later cursor-cleared verification shot.
+        submitted = time.monotonic_ns()
+        self.button(True)
+        def matches(boxes):
+            return boxes == expected
+
+        _, observed = self.picture(f'{name}-sampled', matches, vacated=vacated, cursor=where)
+        self.button(False)
+        self.move((0, 0))
+        self.picture(name, matches, vacated=vacated)
+        bound_us = (observed - submitted + 999) // 1000
+        print(f'{name}: PS/2 press to first matching scanout <= {bound_us} us', flush=True)
+        return name, submitted, observed, bound_us
+
+    def run(self):
+        self.until('native PS/2 mouse', lambda: b'[PS2] mouse ready' in self.log or None)
+        both, _ = self.picture('before', lambda boxes: boxes.keys() == {RED, GREEN}, 45)
+        red, green = both[RED], both[GREEN]
+
+        first = self.repaint('first-blue', red, {BLUE: red, GREEN: green})
+
+        first_close = titlebar_close('first-blue', red)
+        self.click(first_close)
+        self.picture('survivor', lambda boxes: boxes == {GREEN: green}, vacated=(first_close,))
+
+        second = self.repaint('survivor-blue', green, {BLUE: green}, vacated=(first_close,))
+
+        self.update()
+        if PASS in self.log:
+            raise RuntimeError('executive reported PASS before closing the survivor')
+        last_close = titlebar_close('survivor-blue', green)
+        self.click(last_close)
+        self.picture('closed', lambda boxes: not boxes, vacated=(first_close, last_close))
+        self.until(PASS.decode(), lambda: PASS in self.log or None, 15)
+        with open('presentation.tsv', 'w', encoding='ascii') as report:
+            report.write('event\tinput_monotonic_ns\tscanout_monotonic_ns\tupper_bound_us\n')
+            for event, start, observed, bound in (first, second):
+                report.write(f'{event}\t{start}\t{observed}\t{bound}\n')
+
+
+def main():
+    work, seconds, *command = sys.argv[1:]
+    os.chdir(work)
+    Path('presentation.tsv').unlink(missing_ok=True)
+    deadline = time.monotonic() + int(seconds)
+    socket = Path('qmp.sock')
+    socket.unlink(missing_ok=True)
+    with ExitStack() as stack:
+        stack.callback(socket.unlink, missing_ok=True)
+        out = stack.enter_context(open('qemu.out', 'wb'))
+        serial = stack.enter_context(open('serial.log', 'w+b'))
+        proc = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT)
+        stack.callback(stop_process, proc)
+        stream = qmp_session(proc, stack, deadline)
+        Proof(proc, stream, serial, deadline).run()
+        qmp(stream, 'quit')
+        if proc.wait(timeout=5) != 0:
+            raise RuntimeError(f'QEMU shutdown failed (rc={proc.returncode})')
+    print(f'PASS: Win32 DIB pixels reached scanout; both sessions repainted and closed independently ({work})')
+
+
+if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, lambda signo, _: sys.exit(128 + signo))
+    try:
+        main()
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        sys.exit(f'Win executive proof: {exc} (see {sys.argv[1]}/serial.log and qemu.out)')

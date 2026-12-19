@@ -4,9 +4,8 @@ module IntelDp
 // ============================================================================
 // Outputs and DisplayPort (track J2).
 //
-// Output slots: ADL-S = port A (eDP) + TC1..TC4 (DDI D..G on combo PHYs
-// B..E); ADL-P = ports A (eDP) and B (combo PHYs A, B).  Type-C PHY ports
-// of ADL-P are not driven yet.
+// Output slots: per platform in the device info (port, PHY type, HPD,
+// GMBUS pin); see intel_platforms.fs.
 //
 // DP: DPCD caps, link configuration choice (lowest rate, then fewest lanes,
 // that carries the mode, as intel_dp_compute_link_config; eDP uses its max),
@@ -14,53 +13,47 @@ module IntelDp
 // requests, channel equalisation with TPS2/3/4, fallback on failure).
 // ============================================================================
 
-let moSlots () = if mdAdlp = 1 then 6 else 5
-let moPortS : int[] = [| 0; 3; 4; 5; 6 |]
-let moPortP : int[] = [| 0; 1; 3; 4; 5; 6 |]
-let moPort (s: int) = if mdAdlp = 1 then moPortP.[s] else moPortS.[s]
-let moPhy (s: int) = s
-// ADL-P Type-C slot (TC1..TC4 = slots 2..5): 1 if so.
-let moIsTc (s: int) = if mdAdlp = 1 && s >= 2 then 1 else 0
-let moTc (s: int) = s - 2
-// SDE (PCH) hotplug bit: ADL-S DDI A 16, TC n 23+n; ADL-P DDI A 16, B 17,
-// TC n (legacy) 23+n.  (ADL-P DP-alt / TBT: north DE HPD, see intel_hpd.)
-let moHpdBit (s: int) = if s = 0 then 16 elif mdAdlp = 1 && s = 1 then 17 elif mdAdlp = 1 then 22 + s else 23 + s
-// GMBUS pin: ADL-S A 1, TC n n+8; ADL-P A 1, B 2, TC n n+8.
-let moPin (s: int) = if s = 0 then 1 elif mdAdlp = 1 && s = 1 then 2 elif mdAdlp = 1 then 7 + s else 8 + s
+// Output slots come from the device info (intel_info.fs / intel_platforms.fs).
+let moSlots () = (mdI ()).Ports.Length
+let moPort (s: int) = (mdPt s).Port
+let moPhy (s: int) = (mdPt s).Phy
+// Type-C port (TC subsystem: FIA, PHY ownership, TC-cold): 1 if so.
+let moIsTc (s: int) = if (mdPt s).Tc >= 0 then 1 else 0
+let moTc (s: int) = (mdPt s).Tc
+// SDE (PCH) hotplug bit.  (Type-C DP-alt / TBT: north DE HPD, intel_hpd.)
+let moHpdBit (s: int) = (mdPt s).SdeBit
+let moPin (s: int) = (mdPt s).GmbusPin
 
 // Per-slot state.
-let moKind : int[] = Array.zeroCreate 6        // 0 none, 1 DP, 2 HDMI, 3 DVI, 4 eDP
-let moPipe : int[] = [| -1; -1; -1; -1; -1; -1 |]
-let moPll : int[] = [| -1; -1; -1; -1; -1; -1 |]
-let moMode : int[] = [| -1; -1; -1; -1; -1; -1 |]
-let moRate : int[] = Array.zeroCreate 6         // DP link rate / HDMI TMDS clock, kHz
-let moLanes : int[] = Array.zeroCreate 6
-let moLimited : int[] = Array.zeroCreate 6      // RGB limited range (CEA mode)
-let moVic : int[] = Array.zeroCreate 6
-let moScramble : int[] = Array.zeroCreate 6
+let moKind : int[] = Array.zeroCreate 8        // 0 none, 1 DP, 2 HDMI, 3 DVI, 4 eDP
+let moPipe : int[] = [| -1; -1; -1; -1; -1; -1; -1; -1 |]
+let moPll : int[] = [| -1; -1; -1; -1; -1; -1; -1; -1 |]
+let moMode : int[] = [| -1; -1; -1; -1; -1; -1; -1; -1 |]
+let moRate : int[] = Array.zeroCreate 8
+let moLanes : int[] = Array.zeroCreate 8
+let moLimited : int[] = Array.zeroCreate 8
+let moVic : int[] = Array.zeroCreate 8
+let moScramble : int[] = Array.zeroCreate 8
 // DPCD caps.
-let moDpcdRev : int[] = Array.zeroCreate 6
-let moMaxRate : int[] = Array.zeroCreate 6
-let moMaxLanes : int[] = Array.zeroCreate 6
-let moTps3 : int[] = Array.zeroCreate 6
-let moTps4 : int[] = Array.zeroCreate 6
-let moAuxRdInt : int[] = Array.zeroCreate 6
-let moRateSel : int[] = [| -1; -1; -1; -1; -1; -1 |]   // eDP 1.4 rate table index
-let moEdpRates : int[] = Array.zeroCreate (6 * 8)
-let moTrainFails : int[] = Array.zeroCreate 6
+let moDpcdRev : int[] = Array.zeroCreate 8
+let moMaxRate : int[] = Array.zeroCreate 8
+let moMaxLanes : int[] = Array.zeroCreate 8
+let moTps3 : int[] = Array.zeroCreate 8
+let moTps4 : int[] = Array.zeroCreate 8
+let moAuxRdInt : int[] = Array.zeroCreate 8
+let moRateSel : int[] = [| -1; -1; -1; -1; -1; -1; -1; -1 |]
+let moEdpRates : int[] = Array.zeroCreate (8 * 8)
+let moTrainFails : int[] = Array.zeroCreate 8
 
 let moIsDp (s: int) = if moKind.[s] = 1 || moKind.[s] = 4 then 1 else 0
 
 let mdPutSlot (s: int) =
     putS "port "
     putc (65 + moPort s)
-    if s > 0 && mdAdlp = 0 then
+    let l = (mdPt s).Label
+    if l > 0 then
         putS " (TC"
-        putd s
-        putc 41
-    if moIsTc s = 1 then
-        putS " (TC"
-        putd (s - 1)
+        putd l
         putc 41
 
 // ----------------------------------------------------------------------------
@@ -88,13 +81,15 @@ let mdReadDpcd (s: int) =
     else
     moDpcdRev.[s] <- mdRx.[1]
     let bw = mdRx.[2]
-    moMaxRate.[s] <- if bw >= 0x1E then 810000 elif bw >= 0x14 then 540000 elif bw >= 0x0A then 270000 else 162000
     moMaxLanes.[s] <- gpuMax 1 (mdRx.[3] &&& 0x1F)
     if moIsTc s = 1 then moMaxLanes.[s] <- gpuMin moMaxLanes.[s] tcLanes.[moTc s]
     moTps3.[s] <- (mdRx.[3] >>> 6) &&& 1
     moTps4.[s] <- (mdRx.[4] >>> 7) &&& 1
+    // HBR3 requires TPS4 (i915 max_dprx_rate); don't train it with TPS3
+    // if a sink advertises the HBR3 rate but omits TPS4.
+    moMaxRate.[s] <- if bw >= 0x1E && moTps4.[s] = 1 then 810000 elif bw >= 0x14 then 540000 elif bw >= 0x0A then 270000 else 162000
     moAuxRdInt.[s] <- mdRx.[15] &&& 0x7F
-    if s = 0 && moDpcdRev.[s] >= 0x13 then mdReadEdpRates s port
+    if s = 0 && (mdI ()).HasEdp = 1 && moDpcdRev.[s] >= 0x13 then mdReadEdpRates s port
     1
 
 let mdLogDpcd (s: int) =
@@ -121,26 +116,31 @@ let mdSinkMaxRate (s: int) =
 // Link config for pixel clock `clk` at 24 bpp.  Returns 1 if one fits.
 let mdFits (clk: int) (rate: int) (lanes: int) = if clk * 3 <= rate * lanes then 1 else 0
 
+// Select the next SST configuration in rate/width order. A failed tuple does
+// not rule out a higher rate on fewer lanes (a bad lane can block x4 or x2).
+let mdPickSstLinkAfter (s: int) (clk: int) (maxRate: int) (maxLanes: int) (rate: int) (lanes: int) =
+    let mutable found = 0
+    let mutable i = 0
+    while found = 0 && i < mdRates.Length && mdRates.[i] <= maxRate do
+        let r = mdRates.[i]
+        if r >= rate && mdRateOk r = 1 then
+            let mutable l = if r = rate then lanes * 2 else 1
+            while found = 0 && l <= maxLanes do
+                if mdFits clk r l = 1 then
+                    moRate.[s] <- r
+                    moLanes.[s] <- l
+                    found <- 1
+                l <- l * 2
+        i <- i + 1
+    found
+
 let mdPickLink (s: int) (clk: int) (maxRate: int) (maxLanes: int) =
-    moRate.[s] <- 0
-    moLanes.[s] <- 0
-    if moKind.[s] = 4 then
-        if mdFits clk maxRate maxLanes = 1 then
-            moRate.[s] <- maxRate
-            moLanes.[s] <- maxLanes
+    if moKind.[s] <> 4 then mdPickSstLinkAfter s clk maxRate maxLanes 0 0
+    elif mdFits clk maxRate maxLanes = 0 then 0
     else
-        let mutable i = 0
-        while i < mdRates.Length do
-            let r = mdRates.[i]
-            if moRate.[s] = 0 && r <= maxRate && mdRateOk r = 1 then
-                let mutable l = 1
-                while l <= maxLanes do
-                    if moRate.[s] = 0 && mdFits clk r l = 1 then
-                        moRate.[s] <- r
-                        moLanes.[s] <- l
-                    l <- l * 2
-            i <- i + 1
-    if moRate.[s] > 0 then 1 else 0
+        moRate.[s] <- maxRate
+        moLanes.[s] <- maxLanes
+        1
 
 // ----------------------------------------------------------------------------
 // Transcoder-side DP registers (transcoder = pipe here).
@@ -151,7 +151,7 @@ let mdRegDdiBuf (port: int) = 0x64000 + port * 0x100
 let tpEnable = 1 <<< 31
 let tpEnhanced = 1 <<< 18
 
-let mdTpCtl (t: int) (pat: int) = intelWr (mdRegTpCtl t) (tpEnable ||| tpEnhanced ||| (pat <<< 8))
+let mdTpCtl (t: int) (pat: int) = intelWr ((mdRegTpCtl t) * 1<regoff>) (tpEnable ||| tpEnhanced ||| (pat <<< 8))
 
 // Current drive settings (same on all lanes).
 let mutable mdVs = 0
@@ -163,7 +163,7 @@ let mdLaneSet () =
     if mdPe = 3 then v2 ||| 0x20 else v2
 
 let mdApplyLevels (s: int) =
-    mdSetLevels (moPhy s) 0 (if moKind.[s] = 4 then 1 else 0) moRate.[s] moLanes.[s] (mdDpLevel mdVs mdPe)
+    mdSetLevels s 0 (if moKind.[s] = 4 then 1 else 0) moRate.[s] moLanes.[s] (mdDpLevel mdVs mdPe)
 
 // TRAINING_PATTERN_SET plus TRAINING_LANEx_SET in one write.
 let mdWritePattern (s: int) (pat: int) =
@@ -215,38 +215,42 @@ let mdAdjust (s: int) =
         vs <- gpuMax vs (a &&& 3)
         pe <- gpuMax pe ((a >>> 2) &&& 3)
         l <- l + 1
-    // pre-emphasis limit by swing level (vswing + preemph <= 3)
-    mdVs <- vs
-    mdPe <- gpuMin pe (3 - vs)
+    // DP caps the swing at the voltage allowed for the requested pre-emphasis.
+    mdVs <- gpuMin vs (3 - pe)
+    mdPe <- pe
 
 let mdCrDelay (s: int) = delayUs 100
 let mdEqDelay (s: int) =
     let i = moAuxRdInt.[s]
     delayUs (if i = 0 then 400 else gpuMin 16000 (i * 4000))
 
-// Clock recovery: TPS1, up to 10 rounds, give up after 5 at the same swing
-// or when max swing is requested and not met.
+// Clock recovery: abort this tuple on AUX failure, after five identical
+// settings, or once the highest swing was tried without receiver lock.
 let mdTrainCr (s: int) =
     let t = moPipe.[s]
     mdVs <- 0
     mdPe <- 0
     mdApplyLevels s
     mdTpCtl t 0
-    let _ = mdWritePattern s 0x21
+    let mutable pending = if mdWritePattern s 0x21 = 1 + moLanes.[s] then 1 else 0
     let mutable ok = 0
     let mutable tries = 0
-    let mutable same = 0
-    while ok = 0 && tries < 10 && same < 5 do
+    let mutable same = 1
+    let limit = if moDpcdRev.[s] >= 0x14 then 10 else 80
+    while pending = 1 && tries < limit do
         mdCrDelay s
-        let _ = mdReadStatus s
-        if mdCrDone s = 1 then ok <- 1
+        if mdReadStatus s <> 6 then pending <- 0
+        elif mdCrDone s = 1 then
+            ok <- 1
+            pending <- 0
+        elif same >= 5 || mdVs = 3 then pending <- 0
         else
             let oldVs = mdVs
+            let oldPe = mdPe
             mdAdjust s
-            if mdVs = oldVs then same <- same + 1 else same <- 0
+            if mdVs = oldVs && mdPe = oldPe then same <- same + 1 else same <- 1
             mdApplyLevels s
-            let _ = mdWriteLaneSet s
-            ()
+            if mdWriteLaneSet s <> moLanes.[s] then pending <- 0
         tries <- tries + 1
     ok
 
@@ -264,30 +268,34 @@ let mdEqPatTp (s: int) =
 let mdTrainEq (s: int) =
     let t = moPipe.[s]
     mdTpCtl t (mdEqPatTp s)
-    let _ = mdWritePattern s (mdEqPatDpcd s)
+    let mutable pending = if mdWritePattern s (mdEqPatDpcd s) = 1 + moLanes.[s] then 1 else 0
     let mutable ok = 0
-    let mutable lost = 0
     let mutable tries = 0
-    while ok = 0 && lost = 0 && tries < 5 do
+    while pending = 1 && tries < 5 do
         mdEqDelay s
-        let _ = mdReadStatus s
-        if mdCrDone s = 0 then lost <- 1
-        elif mdEqDone s = 1 then ok <- 1
+        if mdReadStatus s <> 6 || mdCrDone s = 0 then pending <- 0
+        elif mdEqDone s = 1 then
+            ok <- 1
+            pending <- 0
         else
             mdAdjust s
             mdApplyLevels s
-            let _ = mdWriteLaneSet s
-            ()
+            if mdWriteLaneSet s <> moLanes.[s] then pending <- 0
         tries <- tries + 1
     ok
 
 // End of training: pattern off in the sink, idle then normal in the source.
-let mdTrainEnd (s: int) =
+let private mdTrainEnd (s: int) (trained: int) =
     let t = moPipe.[s]
-    let _ = mdDpcdWrite1 (moPort s) 0x102 0
-    mdTpCtl t 2
-    let _ = mdWait (mdRegTpStatus t) (1 <<< 25) (1 <<< 25) 1000
-    mdTpCtl t 3
+    let stopped = mdDpcdWrite1 (moPort s) 0x102 0
+    if trained = 0 || stopped <> 1 then 0
+    else
+        mdTpCtl t 2
+        let idle = mdWait (mdRegTpStatus t) (1 <<< 25) (1 <<< 25) 2000
+        if idle = 0 then 0
+        else
+            mdTpCtl t 3
+            if mdReadStatus s = 6 && mdCrDone s = 1 && mdEqDone s = 1 then 1 else 0
 
 // LINK_BW_SET / LANE_COUNT_SET (or eDP LINK_RATE_SET), downspread off,
 // 8b/10b channel coding.
@@ -295,21 +303,18 @@ let mdLinkConfig (s: int) =
     let port = moPort s
     mdTx.[4] <- 0
     mdTx.[5] <- 1
-    let _ = mdDpcdWrite port 0x107 2
-    if moRateSel.[s] >= 0 && moKind.[s] = 4 then
-        let _ = mdDpcdWrite1 port 0x101 (moLanes.[s] ||| 0x80)
+    if mdDpcdWrite port 0x107 2 <> 2 then 0
+    elif moRateSel.[s] >= 0 && moKind.[s] = 4 then
         let mutable sel = 0
         let mutable i = 0
         while i < 8 do
             if moEdpRates.[s * 8 + i] = moRate.[s] then sel <- i
             i <- i + 1
-        let _ = mdDpcdWrite1 port 0x115 sel
-        ()
+        if mdDpcdWrite1 port 0x101 (moLanes.[s] ||| 0x80) = 1 && mdDpcdWrite1 port 0x115 sel = 1 then 1 else 0
     else
         mdTx.[4] <- moRate.[s] / 27000
         mdTx.[5] <- moLanes.[s] ||| 0x80
-        let _ = mdDpcdWrite port 0x100 2
-        ()
+        if mdDpcdWrite port 0x100 2 = 2 then 1 else 0
 
 let mdLogTrain (s: int) (ok: int) =
     putS "[MODESET] "
@@ -328,8 +333,11 @@ let mdLogTrain (s: int) (ok: int) =
 // One attempt with the current moRate/moLanes; the DDI buffer is enabled by
 // the caller (mdDdiBufOn) before this.
 let mdTrainOnce (s: int) =
-    mdLinkConfig s
-    let cr = mdTrainCr s
-    let eq = if cr = 1 then mdTrainEq s else 0
-    mdLogTrain s eq
-    eq
+    let ok =
+        if mdLinkConfig s = 0 then 0
+        else
+            let cr = mdTrainCr s
+            let eq = if cr = 1 then mdTrainEq s else 0
+            mdTrainEnd s eq
+    mdLogTrain s ok
+    ok

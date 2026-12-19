@@ -1,0 +1,2988 @@
+[<AutoOpen>]
+module HvVmm
+
+// ============================================================================
+// VMM (track H): one native ring-0 proc per guest owns the VM (guest RAM,
+// nested page tables, vCPU, platform devices) and runs the exit loop. It
+// talks to other procs only through rings. See HYPERVISOR.md.
+//
+// Boot: -fw_cfg name=opt/fsc/hv,string=<cfg> turns it on (default off).
+//   cfg "test"  : built-in test guest (prints, timer IRQ, IOAPIC MMIO, halts)
+//   cfg "linux" : Linux 64-bit boot protocol from fw_cfg files
+//                 opt/fsc/hv/kernel (bzImage), opt/fsc/hv/initrd (optional),
+//                 opt/fsc/hv/cmdline (optional, appended), opt/fsc/hv/input
+//                 (optional bytes fed to the guest's COM1 once it listens),
+//                 opt/fsc/hv/ram-mib (optional even MiB, 64..4096),
+//                 opt/fsc/hv/fb or opt/fsc/hv/gpu (e.g. 800x600).
+// Guest RAM consists of independent 2 MiB host chunks mapped by the NPT/EPT;
+// only explicitly mapped device apertures are accessible outside RAM.
+// ============================================================================
+
+let HV_KERNEL_GPA = 0x1000000
+let HV_GDT_GPA = 0x1000
+let HV_PML4_GPA = 0x2000
+let HV_PDPT_GPA = 0x3000
+let HV_PD_GPA = 0x4000          // up to 5 PDs for the boot identity map
+let HV_BOOTP_GPA = 0x10000
+let HV_CMDLINE_GPA = 0x20000
+let HV_MPTABLE_GPA = 0xF0000
+let HV_TEST_GPA = 0x100000
+
+// VMM-side per-vCPU fields (vCPU block, after the vendor layer's fields)
+let VX_HALTED = 0x200
+let VX_KVMCLK = 0x208
+let VX_RUNSTATE = 0x210         // 0 running, 1 waiting for SIPI, 2 stopped
+let VX_YIELD = 0x218          // PAUSE exit asked to end the current host slice
+let VX_SIPI = 0x220             // pending SIPI: vector + 1 (applied when this vCPU is loaded)
+
+let VX_RING = 0x228             // this vCPU proc's inbound ring
+let VX_POWER = 0x230            // last power state reported to the VMM (0/1, -1 = none yet)
+let VX_UART_TX = 0x238          // count << 24 | pending COM1 data bytes
+let private VX_FREEZE_REQ = 0x240<bytes>
+
+// The lifecycle messages are disjoint from device replies and vCPU events.
+let private HVM_FREEZE = 0xF0001
+let private HVM_FROZEN = 0xF0002
+let private HVM_THAWED = 0xF0003
+let private HV_THAW_BYTES = 8
+let private VM_PCI_PROFILE = 16L
+let private vmSetPciProfile (vm: KPtr) =
+    kWr64 vm (VM_FLAGS * 1<bytes>) (kRd64 vm (VM_FLAGS * 1<bytes>) ||| VM_PCI_PROFILE)
+let private hvVcpuPciProfile (vs: KPtr) =
+    kRd64 vs (VM_FLAGS * 1<bytes>) &&& VM_PCI_PROFILE <> 0L
+
+let vmPutHexLine (tag: string) (x: int) =
+    putS tag
+    putx x
+    nl ()
+
+// ============================================================================
+// VM creation: block, guest RAM, nested page tables
+// ============================================================================
+
+let vmFreePages (basePtr: KPtr) (pages: int) =
+    let mutable i = 0
+    while i < pages do
+        pageFreeK (kAddL basePtr (int64 i * 4096L<bytes>))
+        i <- i + 1
+
+// Convert an offset within the RAM capacity to a guest physical address.
+let private vmRamGpa (offset: int64<bytes>) =
+    let n = int64 offset
+    if n < HV_RAM_LOW_LIMIT then n else HV_RAM_HIGH_BASE + n - HV_RAM_LOW_LIMIT
+
+// Only RAM leaves are owned here. Other NPT mappings may belong to devices.
+let vmFreeRam (root: KPtr) (size: int64<bytes>) =
+    let mutable offset = 0L<bytes>
+    while offset < size do
+        let chunk = hvNptHost root (vmRamGpa offset)
+        pageFreeGuestRamP (paddrOfKva chunk)
+        offset <- offset + 0x200000L<bytes>
+
+// VMM-owned snapshots: one 64-bit counter for every normalized exit and worker.
+let private VM_EXIT_STATS = 0xE410<bytes>
+let private vmExitStats (vm: KPtr) = kRdPtr vm VM_EXIT_STATS
+let private vmExitStatOff (vcpu: int) (reason: int) = (vcpu * HX_REASON_COUNT + reason) * 8<bytes>
+
+let vmResetExitStats (vm: KPtr) =
+    kZero (vmExitStats vm) (int (kRd64 vm (VM_NVCPU * 1<bytes>)) * HX_REASON_COUNT * 8<bytes>)
+
+// The freeze or park acknowledgment follows the snapshot on the same ring.
+// vcpu = -1 selects all vCPUs; reason is a normalized HX_* exit code.
+let vmExitReasonCount (vm: KPtr) (vcpu: int) (reason: int) =
+    let n = int (kRd64 vm (VM_NVCPU * 1<bytes>))
+    if reason < 0 || reason >= HX_REASON_COUNT || vcpu < -1 || vcpu >= n then 0L
+    else
+        let p = vmExitStats vm
+        if vcpu >= 0 then kRd64 p (vmExitStatOff vcpu reason)
+        else
+            let mutable i = 0
+            let mutable total = 0L
+            while i < n do
+                total <- total + kRd64 p (vmExitStatOff i reason)
+                i <- i + 1
+            total
+
+let vmVcpuExitCount (vm: KPtr) (vcpu: int) =
+    let mutable total = 0L
+    let mutable reason = 1
+    while reason < HX_REASON_COUNT do
+        total <- total + vmExitReasonCount vm vcpu reason
+        reason <- reason + 1
+    total
+
+let vmCreate (vendor: int) (ramBytes: int64<bytes>) (id: int) : KPtr =
+    let vm = pageAllocContiguousK VM_PAGES
+    if kIsNull vm then kptrNull
+    else
+        kZero vm ((VM_PAGES * 4096) * 1<bytes>)
+        kWr64 vm (VM_VENDOR * 1<bytes>) (int64 vendor)
+        kWr64 vm (VM_ID * 1<bytes>) (int64 id)
+        let hz = if tscPerUs > 0 then int64 tscPerUs * 1000000L else 2000000000L
+        kWr64 vm (VM_TSCHZ * 1<bytes>) hz
+        kWr64 vm (VM_BOOTTSC * 1<bytes>) (int64 (cycles ()))
+        kWr64 vm (VM_RAMSIZE * 1<bytes>) (int64 ramBytes)
+        let root = pageAllocK ()
+        let stats = pageAllocK ()
+        if kIsNull root || kIsNull stats then
+            if not (kIsNull root) then pageFreeK root
+            if not (kIsNull stats) then pageFreeK stats
+            vmFreePages vm VM_PAGES
+            kptrNull
+        else
+            kZero root 4096<bytes>
+            kZero stats 4096<bytes>
+            kWrPtr vm VM_EXIT_STATS stats
+            kWr64 vm (VM_NPTROOT * 1<bytes>) (int64 (paddrOfKva root))
+            let mutable offset = 0L<bytes>
+            let mutable ok = true
+            while offset < ramBytes && ok do
+                let chunk = pageAllocGuestRamP ()
+                if int64 chunk = 0L then ok <- false
+                elif hvNptMap2M vendor root (vmRamGpa offset) chunk = 0 then
+                    pageFreeGuestRamP chunk
+                    ok <- false
+                else
+                    kZero (kvaOfPaddr chunk) 0x200000<bytes>
+                    offset <- offset + 0x200000L<bytes>
+                    // A second guest must not monopolize its sibling's VMM
+                    // CPU while clearing RAM. The new root is still private.
+                    if offset % 0x800000L<bytes> = 0L<bytes> && offset < ramBytes then yield_ ()
+            if not ok then
+                putS "[HV] no memory for guest RAM after MiB="
+                putd (int (offset / 1048576L<bytes>))
+                putS " free pages="
+                putd (pageFreeCount ())
+                nl ()
+                vmFreeRam root offset
+                hvNptFree root
+                pageFreeK stats
+                vmFreePages vm VM_PAGES
+                kptrNull
+            else
+                if not (hvGuestMemPublish vm) then
+                    vmFreeRam root ramBytes
+                    hvNptFree root
+                    pageFreeK stats
+                    vmFreePages vm VM_PAGES
+                    kptrNull
+                else
+                    vIoapicReset vm
+                    vPitReset vm
+                    vUartReset vm
+                    kWr64 vm (VM_PICMASK * 1<bytes>) 0xFFFFL
+                    vm
+
+let vmHost (vm: KPtr) (gpa: int64) =
+    hvGpaHost vm gpa
+
+// Boot media and guest RAM are independently scattered.
+let private vmBootCopy (vm: KPtr) media file (off: int<bytes>) (len: int<bytes>) (gpa: int64) =
+    let size = kRd64 vm (VM_RAMSIZE * 1<bytes>)
+    if off < 0<bytes> || len < 0<bytes> || off > hvBootFileSize media file - len ||
+       not (hvRamRange size gpa (int64 len * 1L<bytes>)) then false
+    else
+        let mutable done_ = 0<bytes>
+        let mutable ok = true
+        while done_ < len && ok do
+            let at = gpa + int64 done_
+            let count = min (len - done_) ((0x200000 - int (at &&& 0x1FFFFFL)) * 1<bytes>)
+            let dst = vmHost vm at
+            ok <- not (kIsNull dst) && hvBootCopy media file (off + done_) dst count
+            done_ <- done_ + count
+        ok
+
+
+// Identity page tables for boot (2 MiB pages) and the GDT in guest RAM.
+let vmBuildBootTables (vm: KPtr) =
+    let pml4 = vmHost vm (int64 HV_PML4_GPA)
+    let pdpt = vmHost vm (int64 HV_PDPT_GPA)
+    kZero pml4 4096<bytes>
+    kZero pdpt 4096<bytes>
+    kWr64 pml4 0<bytes> (int64 HV_PDPT_GPA ||| 3L)
+    let ram = kRd64 vm (VM_RAMSIZE * 1<bytes>)
+    let pdCount = if ram > HV_RAM_LOW_LIMIT then 5 else 4
+    let mutable i = 0
+    while i < pdCount do
+        let pdg = HV_PD_GPA + i * 4096
+        kWr64 pdpt ((i * 8) * 1<bytes>) (int64 pdg ||| 3L)
+        let pd = vmHost vm (int64 pdg)
+        let mutable j = 0
+        while j < 512 do
+            let idx = i * 512 + j
+            kWr64 pd ((j * 8) * 1<bytes>) ((int64 idx * 0x200000L) ||| 0x83L)
+            j <- j + 1
+        i <- i + 1
+    let gdt = vmHost vm (int64 HV_GDT_GPA)
+    kZero gdt 32<bytes>
+    kWr32 gdt 16<bytes> 0xFFFF                 // 0x10: code64
+    kWr32 gdt 20<bytes> 0x00AF9A00
+    kWr32 gdt 24<bytes> 0xFFFF                 // 0x18: data
+    kWr32 gdt 28<bytes> 0x00CF9200
+
+// ============================================================================
+// MP table (no ACPI: the guest boots with acpi=off and finds CPUs, the
+// IOAPIC and the ISA IRQ routing here)
+// ============================================================================
+
+let mpSum (a: KPtr) (n: int) =
+    let mutable s = 0
+    let mutable i = 0
+    while i < n do
+        s <- s + kRd8 a (i * 1<bytes>)
+        i <- i + 1
+    (0x100 - (s &&& 0xFF)) &&& 0xFF
+
+// s padded with spaces to n bytes
+let mpPutStr (a: KPtr) (s: string) (n: int) =
+    let mutable i = int (strCopyBytes s a (n * 1<bytes>))
+    while i < n do
+        kWr8 a (i * 1<bytes>) 32
+        i <- i + 1
+
+let vmBuildMpTable (vm: KPtr) (cpuSig: int) (cpuFeat: int) =
+    let fp = vmHost vm (int64 HV_MPTABLE_GPA)
+    kZero fp 4096<bytes>
+    let ct = kAdd fp 16<bytes>
+    let nc = int (kRd64 vm (VM_NVCPU * 1<bytes>))
+    let ioapicId = nc
+    let mutable off = 44
+    let mutable count = 0
+    let mutable c = 0
+    while c < nc do
+        let e = kAdd ct (off * 1<bytes>)
+        kWr8 e 0<bytes> 0
+        kWr8 e 1<bytes> c
+        kWr8 e 2<bytes> 0x14
+        kWr8 e 3<bytes> (if c = 0 then 3 else 1)
+        kWr32 e 4<bytes> cpuSig
+        kWr32 e 8<bytes> cpuFeat
+        off <- off + 20
+        count <- count + 1
+        c <- c + 1
+    let bus = kAdd ct (off * 1<bytes>)
+    kWr8 bus 0<bytes> 1
+    kWr8 bus 1<bytes> 0
+    mpPutStr (kAdd bus 2<bytes>) "ISA" 6
+    off <- off + 8
+    count <- count + 1
+    let apic = kAdd ct (off * 1<bytes>)
+    kWr8 apic 0<bytes> 2
+    kWr8 apic 1<bytes> ioapicId
+    kWr8 apic 2<bytes> 0x11
+    kWr8 apic 3<bytes> 1
+    kWr32 apic 4<bytes> (int IOAPIC_GPA)
+    off <- off + 8
+    count <- count + 1
+    let mutable irq = 0
+    while irq < 16 do
+        if irq <> 2 then
+            let e = kAdd ct (off * 1<bytes>)
+            kWr8 e 0<bytes> 3
+            kWr8 e 1<bytes> 0
+            kWr16 e 2<bytes> 0
+            kWr8 e 4<bytes> 0
+            kWr8 e 5<bytes> irq
+            kWr8 e 6<bytes> ioapicId
+            kWr8 e 7<bytes> (if irq = 0 then 2 else irq)
+            off <- off + 8
+            count <- count + 1
+        irq <- irq + 1
+    // LINT0 = ExtINT, LINT1 = NMI on all local APICs
+    let mutable lint = 0
+    while lint < 2 do
+        let e = kAdd ct (off * 1<bytes>)
+        kWr8 e 0<bytes> 4
+        kWr8 e 1<bytes> (if lint = 0 then 3 else 1)
+        kWr16 e 2<bytes> 0
+        kWr8 e 4<bytes> 0
+        kWr8 e 5<bytes> 0
+        kWr8 e 6<bytes> 0xFF
+        kWr8 e 7<bytes> lint
+        off <- off + 8
+        lint <- lint + 1
+    count <- count + 2
+    mpPutStr ct "PCMP" 4
+    kWr16 ct 4<bytes> off
+    kWr8 ct 6<bytes> 4
+    mpPutStr (kAdd ct 8<bytes>) "FSCHV" 8
+    mpPutStr (kAdd ct 16<bytes>) "VMM" 12
+    kWr16 ct 34<bytes> count
+    kWr32 ct 36<bytes> (0xFEE <<< 20)
+    kWr8 ct 7<bytes> (mpSum ct off)
+    // floating pointer
+    mpPutStr fp "_MP_" 4
+    kWr32 fp 4<bytes> (HV_MPTABLE_GPA + 16)
+    kWr8 fp 8<bytes> 1
+    kWr8 fp 9<bytes> 4
+    kWr8 fp 10<bytes> (mpSum fp 16)
+
+// ============================================================================
+// CPUID the guest sees: host values filtered to what this VMM supports,
+// plus the KVM signature (kvmclock, x2APIC, TSC-deadline).
+// ============================================================================
+
+let hvBit (n: int) = 1 <<< n
+let hvMaskBits (lst: int[]) =
+    let mutable m = 0
+    let mutable i = 0
+    while i < Array.length lst do
+        m <- m ||| (1 <<< lst.[i])
+        i <- i + 1
+    m
+
+let cpuidKeep1C = hvMaskBits [| 0; 1; 9; 12; 13; 17; 19; 20; 22; 23; 25; 26; 28; 29; 30 |]
+let cpuidKeep1D = hvMaskBits [| 0; 1; 2; 3; 4; 5; 6; 8; 9; 11; 13; 15; 16; 17; 19; 23; 24; 25; 26 |]
+let cpuidKeep7B = hvMaskBits [| 0; 3; 5; 7; 8; 9; 10; 18; 19; 20; 23; 24; 29 |]
+let cpuidKeep7C = hvMaskBits [| 8; 9; 10 |]
+let cpuidKeepX1C = hvMaskBits [| 0; 5; 6; 7; 8; 11; 16; 21 |]
+let cpuidKeepX1D = hvMaskBits [| 11; 20; 22; 25; 26; 29 |]
+
+let hvCpuidEmulate (vm: KPtr) (v: KPtr) =
+    let s = hvS v
+    let leaf = kRd32 v ((GR_RAX * 8) * 1<bytes>)
+    let sub = kRd32 v ((GR_RCX * 8) * 1<bytes>)
+    let id = int (kRd64 v (VC_ID * 1<bytes>))
+    let nc = int (kRd64 vm (VM_NVCPU * 1<bytes>))
+    let extBase = 0x8000 <<< 16
+    hvCpuidRaw s leaf sub
+    let mutable a = sx32 (hvCpuidA s)
+    let mutable b = sx32 (hvCpuidB s)
+    let mutable c = sx32 (hvCpuidC s)
+    let mutable d = sx32 (hvCpuidD s)
+    if leaf = 0 then
+        if a > 0xD then a <- 0xD
+    elif leaf = 1 then
+        b <- (b &&& 0xFFFF) ||| (nc <<< 16) ||| (id <<< 24)
+        let osx = if (hvCr4 v >>> 18) &&& 1L = 1L then hvBit 27 else 0
+        c <- (c &&& cpuidKeep1C) ||| hvBit 21 ||| hvBit 24 ||| hvBit 31 ||| osx
+        d <- (d &&& cpuidKeep1D) ||| (if nc > 1 then hvBit 28 else 0)
+    elif leaf = 2 || leaf = 4 then ()
+    elif leaf = 7 then
+        if sub = 0 then
+            a <- 0
+            b <- b &&& cpuidKeep7B
+            // VMX secondary controls leave INVPCID disabled (#UD), even
+            // when the host advertises it. Linux uses it for early TLB flushes.
+            if not (hvIsSvm v) then b <- b &&& ~~~(hvBit 10)
+            c <- c &&& cpuidKeep7C
+            d <- d &&& hvBit 4
+        else
+            a <- 0
+            b <- 0
+            c <- 0
+            d <- 0
+    elif leaf = 0xB then
+        if sub = 0 then
+            a <- 0
+            b <- 1
+            c <- 0x100
+        elif sub = 1 then
+            let mutable sh = 0
+            while (1 <<< sh) < nc do sh <- sh + 1
+            a <- sh
+            b <- nc
+            c <- 0x201
+        else
+            a <- 0
+            b <- 0
+            c <- sub
+        d <- id
+    elif leaf = 0xD then
+        if sub = 0 then
+            a <- a &&& 7
+            d <- 0
+            let avx = (a >>> 2) &&& 1
+            let gx = kRd64 v (VC_GXCR0 * 1<bytes>)
+            b <- if gx &&& 4L <> 0L then 832 else 576
+            c <- if avx = 1 then 832 else 576
+        elif sub = 1 then
+            // XSAVEOPT/XSAVEC/XGETBV1, no XSAVES. EBX = compacted size for
+            // XCR0|XSS (Linux uses it as the kernel buffer size with XSAVEC)
+            a <- a &&& 7
+            let gx = kRd64 v (VC_GXCR0 * 1<bytes>)
+            b <- if gx &&& 4L <> 0L then 832 else 576
+            c <- 0
+            d <- 0
+        elif sub = 2 then ()
+        else
+            a <- 0
+            b <- 0
+            c <- 0
+            d <- 0
+    elif leaf = (0x4000 <<< 16) then
+        a <- (0x4000 <<< 16) ||| 1
+        b <- 0x4B4D564B
+        c <- 0x564B4D56
+        d <- 0x4D
+    elif leaf = ((0x4000 <<< 16) ||| 1) then
+        // CLOCKSOURCE2, NOP_IO_DELAY, CLOCKSOURCE_STABLE
+        a <- hvBit 3 ||| hvBit 1 ||| hvBit 24
+        b <- 0
+        c <- 0
+        d <- 0
+    elif leaf = extBase then
+        if a - extBase > 8 then a <- extBase + 8
+    elif leaf = extBase + 1 then
+        b <- 0
+        c <- c &&& cpuidKeepX1C
+        d <- (d &&& cpuidKeepX1D) ||| (d &&& cpuidKeep1D &&& 0x1FFFF)
+    elif leaf >= extBase + 2 && leaf <= extBase + 6 then ()
+    elif leaf = extBase + 7 then
+        a <- 0
+        b <- 0
+        c <- 0
+        d <- d &&& hvBit 8
+    elif leaf = extBase + 8 then
+        b <- 0
+        c <- nc - 1
+        d <- 0
+    else
+        a <- 0
+        b <- 0
+        c <- 0
+        d <- 0
+    // CPUID zero-extends: 32-bit halves, so bit 31 never sign-extends
+    kWr64 v ((GR_RAX * 8) * 1<bytes>) (int64 a &&& 0xFFFFFFFFL)
+    kWr64 v ((GR_RBX * 8) * 1<bytes>) (int64 b &&& 0xFFFFFFFFL)
+    kWr64 v ((GR_RCX * 8) * 1<bytes>) (int64 c &&& 0xFFFFFFFFL)
+    kWr64 v ((GR_RDX * 8) * 1<bytes>) (int64 d &&& 0xFFFFFFFFL)
+
+// ============================================================================
+// MSRs
+// ============================================================================
+
+let MSR_KVM_WALL = (0x4B56 <<< 16) ||| 0x4D00
+let MSR_KVM_SYSTIME = (0x4B56 <<< 16) ||| 0x4D01
+
+// Small sticky table for harmless MSRs the guest reads back (KVM keeps
+// these too): 32 entries of (msr, value) at VM + 0x3000.
+let vmMsrSlot (vm: KPtr) (msr: int) (create: int) : KPtr =
+    let t = kAdd vm 0x3000<bytes>
+    let mutable r = kptrNull
+    let mutable i = 0
+    while i < 32 && kIsNull r do
+        let off = (i * 16) * 1<bytes>
+        let m = kRd64 t off
+        let key = (int64 msr &&& 0xFFFFFFFFL) + 1L
+        if m = key then r <- kAdd t (off + 8<bytes>)
+        elif m = 0L && create = 1 then
+            kWr64 t off key
+            r <- kAdd t (off + 8<bytes>)
+        i <- i + 1
+    r
+
+// Accepted with reads of 0 / last write (no host effect)
+let hvMsrHarmless (msr: int) : int =
+    let hi = (msr >>> 16) &&& 0xFFFF
+    if msr = 0x8B || msr = 0x79 || msr = 0x17 then 1
+    elif hi = 0xC001 then
+        let lo = msr &&& 0xFFFF
+        if lo = 0x0015 || lo = 0x1029 || lo = 0x001F || lo = 0x0010 || lo = 0x1022 || lo = 0x1020 || lo = 0x1023 || lo = 0x00140 || lo = 0x0141 then 1
+        else 0
+    else 0
+
+let hvGuestRange (vm: KPtr) (gpa: int64) (len: int64<bytes>) =
+    hvCpuRamRange vm (guestPA gpa) len
+
+let hvGuestRead32 (vm: KPtr) (gpa: int64) =
+    if (gpa &&& 0x1FFFFFL) <= 0x1FFFFCL then
+        kRd32 (hvGpaHost vm gpa) 0<bytes>
+    else
+        let mutable value = 0
+        let mutable i = 0
+        while i < 4 do
+            value <- value ||| (kRd8 (hvGpaHost vm (gpa + int64 i)) 0<bytes> <<< (8 * i))
+            i <- i + 1
+        value
+
+let hvGuestWrite (vm: KPtr) (gpa: int64) (value: int64) (len: int) =
+    if (gpa &&& 0x1FFFFFL) + int64 len <= 0x200000L then
+        let p = hvGpaHost vm gpa
+        if len = 8 then kWr64 p 0<bytes> value
+        elif len = 4 then kWr32 p 0<bytes> (int value)
+        else kWr8 p 0<bytes> (int value)
+    else
+        let mutable i = 0
+        while i < len do
+            kWr8 (hvGpaHost vm (gpa + int64 i)) 0<bytes> (int ((value >>> (i * 8)) &&& 255L))
+            i <- i + 1
+
+let hvKvmclockUpdate (vm: KPtr) (v: KPtr) =
+    let m = kRd64 v (VX_KVMCLK * 1<bytes>)
+    if m &&& 1L = 1L then
+        let gpa = m &&& ~~~1L
+        if hvGuestRange vm gpa 30L<bytes> then
+            let hz = kRd64 vm (VM_TSCHZ * 1<bytes>)
+            // ns = (tsc_delta << shift) * mul >> 32
+            let mutable shift = 0
+            let mutable mul = (1000000000L <<< 32) / hz
+            while mul >= (1L <<< 32) do
+                shift <- shift + 1
+                mul <- (1000000000L <<< 32) / (hz <<< shift)
+            while mul < (1L <<< 31) && shift > -8 do
+                shift <- shift - 1
+                mul <- ((1000000000L <<< 32) / hz) <<< (0 - shift)
+            let now = vmClockNow vm
+            let ver = hvGuestRead32 vm gpa
+            hvGuestWrite vm gpa (int64 (ver + 1)) 4
+            cpuMfence ()
+            hvGuestWrite vm (gpa + 8L) now 8
+            hvGuestWrite vm (gpa + 16L) (hvTscToNs vm (now - kRd64 vm (VM_BOOTTSC * 1<bytes>))) 8
+            hvGuestWrite vm (gpa + 24L) mul 4
+            hvGuestWrite vm (gpa + 28L) (int64 (shift &&& 0xFF)) 1
+            hvGuestWrite vm (gpa + 29L) 1L 1 // PVCLOCK_TSC_STABLE_BIT
+            cpuMfence ()
+            hvGuestWrite vm gpa (int64 (ver + 2)) 4
+
+let hvKvmWallClock (vm: KPtr) (gpa: int64) =
+    if hvGuestRange vm gpa 12L<bytes> then
+        let ver = hvGuestRead32 vm gpa
+        hvGuestWrite vm gpa (int64 (ver + 1)) 4
+        hvGuestWrite vm (gpa + 4L) HV_EPOCH 4
+        hvGuestWrite vm (gpa + 8L) 0L 4
+        hvGuestWrite vm gpa (int64 (ver + 2)) 4
+
+// Half of a 64-bit register pair as a 32-bit x2APIC register
+let hvHalf64 (p: KPtr) (off: int) (idx: int) : int64 =
+    (kRd64 p (((off + (idx / 2) * 8)) * 1<bytes>) >>> (32 * (idx &&& 1))) &&& 0xFFFFFFFFL
+
+// x2APIC register read (msr 0x800..0x8FF). -1 = #GP
+let hvX2apicRead (vm: KPtr) (la: KPtr) (reg: int) : int64 =
+    if reg = 0x02 then kRd64 la ((LA_ID) * 1<bytes>)
+    elif reg = 0x03 then 0x50014L
+    elif reg = 0x08 then kRd64 la ((LA_TPR) * 1<bytes>)
+    elif reg = 0x0A then int64 (vLapicPpr la)
+    elif reg = 0x0D then kRd64 la ((LA_LDR) * 1<bytes>)
+    elif reg = 0x0F then kRd64 la ((LA_SVR) * 1<bytes>)
+    elif reg >= 0x10 && reg < 0x18 then hvHalf64 la LA_ISR (reg - 0x10)
+    elif reg >= 0x18 && reg < 0x20 then hvHalf64 la LA_TMR (reg - 0x18)
+    elif reg >= 0x20 && reg < 0x28 then hvHalf64 la LA_IRR (reg - 0x20)
+    elif reg = 0x28 then kRd64 la ((LA_ESR) * 1<bytes>)
+    elif reg = 0x2F then kRd64 (vLapicLvt la 6) ((0) * 1<bytes>)
+    elif reg = 0x30 then kRd64 la ((LA_ICR) * 1<bytes>)
+    elif reg >= 0x32 && reg <= 0x37 then kRd64 (vLapicLvt la (reg - 0x32)) ((0) * 1<bytes>)
+    elif reg = 0x38 then kRd64 la ((LA_TMICT) * 1<bytes>)
+    elif reg = 0x39 then vLapicCurrentCount vm la
+    elif reg = 0x3E then kRd64 la ((LA_TDCR) * 1<bytes>)
+    else -1L
+
+// Inbound message for a vCPU proc (anything but a reply).
+let hvVcpuOnMsg (vs: KPtr) (v: KPtr) (x: int) =
+    let k = x &&& 0xF0000
+    if x = RING_CLOSED then kWr64 vs (VM_STOPPING * 1<bytes>) 2L
+    elif hvRingUnpack x <> 0 then ()
+    elif k = HVM_IRQ then vLapicAccept (vmLapic vs (int (kRd64 v (VC_ID * 1<bytes>)))) (x &&& 0xFF) ((x >>> 8) &&& 1)
+    elif k = HVM_INIT then
+        let id = int (kRd64 v (VC_ID * 1<bytes>))
+        if id <> 0 && kRd64 v (VX_RUNSTATE * 1<bytes>) <> 2L then
+            // Reset the AP's local interrupt state at INIT, not at SIPI:
+            // its old timer must stop even while it waits for a new vector.
+            // The hardware vCPU may be unloaded here; vcPoll resets it later.
+            vLapicReset (vmLapic vs id) id 0
+            kWr64 v (VX_RUNSTATE * 1<bytes>) 1L
+            kWr64 v (VX_SIPI * 1<bytes>) 0L
+            kWr64 v (VX_HALTED * 1<bytes>) 0L
+    elif k = HVM_SIPI then
+        // Another SIPI in the same ring batch cannot replace the first one.
+        if kRd64 v (VX_RUNSTATE * 1<bytes>) = 1L && kRd64 v (VX_SIPI * 1<bytes>) = 0L then
+            kWr64 v (VX_SIPI * 1<bytes>) (int64 ((x &&& 0xFF) + 1))
+    elif k = HVM_PARK then kWr64 vs (VM_STOPPING * 1<bytes>) 1L
+    elif k = HVM_EXIT then kWr64 vs (VM_STOPPING * 1<bytes>) 2L
+    elif k = HVM_START then
+        kWr64 vs (VM_STOPPING * 1<bytes>) (int64 (0x100 ||| (x &&& 0xFF)))
+        vUartReset vs
+    elif k = HVM_UART then kWr64 vs ((VM_UART + 64) * 1<bytes>) (if x &&& 1 = 1 then 0L else -1L)
+    elif x = HVM_FREEZE then kWr32 v VX_FREEZE_REQ 1
+
+// Reload may happen in the middle of exit emulation. Never return to that
+// caller without the vCPU: even its next register access needs the VMCS.
+let private hvVcpuReload (v: KPtr) =
+    if hvVcpuLoad v = 0 then kernelPanic "HV: vCPU reload failed"
+
+// An up-ring send cannot be waiting for a reply yet. On backpressure
+// consume VMM notifications before yielding so both directions can drain.
+let private hvVcpuSubmit (vs: KPtr) (v: KPtr) (x: int) =
+    let up = int (kRd64 vs (VM_RING * 1<bytes>))
+    let sent = ringTryWriteWake up x
+    let posted =
+        if sent <> 0 then sent = 1
+        else
+            let down = int (kRd64 v (VX_RING * 1<bytes>))
+            let reload = hvIsSvm v || kRd64 v (VC_LOADED * 1<bytes>) = 1L
+            hvVcpuPut v
+            let evt = Choose (Send (up, x), Recv down)
+            let deadline = deadlineInMs 5000L<ms>
+            let mutable r = syncUntil evt deadline
+            // No reply can be outstanding while sending its request. The
+            // up value and the down notifications cannot alias here.
+            while r <> x && r <> NOT_READY && r <> RING_CLOSED do
+                hvVcpuOnMsg vs v r
+                r <- syncUntil evt deadline
+            if reload then hvVcpuReload v
+            r = x
+    if not posted then
+        let msg = hvRingUnpack x
+        if msg <> 0 then msgRelease msg
+        kWr64 vs (VM_STOPPING * 1<bytes>) 2L
+    posted
+
+let hvVcpuSend vs v x = hvVcpuSubmit vs v x |> ignore
+
+let hvUartTxFlush (vs: KPtr) (v: KPtr) =
+    let packet = kRd32 v (VX_UART_TX * 1<bytes>)
+    if packet <> 0 then
+        hvVcpuSend vs v (HVM_UART_TX ||| packet)
+        kWr32 v (VX_UART_TX * 1<bytes>) 0
+
+let hvUartTxAppend (vs: KPtr) (v: KPtr) (b: int) =
+    let packet = kRd32 v (VX_UART_TX * 1<bytes>)
+    let count = packet >>> 24
+    kWr32 v (VX_UART_TX * 1<bytes>) ((packet + (1 <<< 24)) ||| (b <<< (8 * count)))
+    if count = 2 then hvUartTxFlush vs v
+
+// IPI from the x2APIC ICR.
+// Is vCPU i a destination of this ICR (x2APIC: 32-bit dest, cluster logical)?
+let vmIpiTarget (vm: KPtr) (me: int) (icr: int64) (i: int) : int =
+    let sh = int ((icr >>> 18) &&& 3L)
+    let dest = (icr >>> 32) &&& 0xFFFFFFFFL
+    if sh = 1 then (if i = me then 1 else 0)
+    elif sh = 2 then 1
+    elif sh = 3 then (if i <> me then 1 else 0)
+    elif dest = 0xFFFFFFFFL then 1
+    elif (icr >>> 11) &&& 1L = 1L then
+        if (dest >>> 16) = int64 (i >>> 4) && (dest &&& 0xFFFFL) &&& (1L <<< (i &&& 15)) <> 0L then 1 else 0
+    elif dest = int64 i then 1
+    else 0
+
+// ICR write (vCPU proc). Self-IPIs stay local; the rest go up to the VMM
+// proc, which forwards them to the target's down ring.
+let hvIpi (vm: KPtr) (v: KPtr) (la: KPtr) (icr: int64) =
+    let vec = int (icr &&& 0xFFL)
+    let mode = int ((icr >>> 8) &&& 7L)
+    let me = int (kRd64 la ((LA_ID) * 1<bytes>))
+    let n = int (kRd64 vm ((VM_NVCPU) * 1<bytes>))
+    // INIT level de-assert is a no-op
+    let deassert = if mode = 5 && (icr >>> 15) &&& 1L = 1L && (icr >>> 14) &&& 1L = 0L then 1 else 0
+    let mutable i = 0
+    while i < n do
+        if vmIpiTarget vm me icr i = 1 then
+            if i = me then
+                if mode = 0 || mode = 1 then vLapicAccept la vec 0
+            elif deassert = 0 && (mode = 0 || mode = 1 || mode = 5 || mode = 6) then
+                hvVcpuSend vm v (HVM_IPI ||| vec ||| (mode <<< 8) ||| (i <<< 12))
+        i <- i + 1
+
+let hvX2apicWrite (vm: KPtr) (v: KPtr) (la: KPtr) (reg: int) (x: int64) : int =
+    if reg = 0x08 then
+        kWr64 la ((LA_TPR) * 1<bytes>) (x &&& 0xFFL)
+        1
+    elif reg = 0x0B then
+        let vector = vLapicEoi la
+        if vector >= 0 then hvVcpuSend vm v (HVM_EOI ||| vector)
+        1
+    elif reg = 0x0F then
+        kWr64 la ((LA_SVR) * 1<bytes>) (x &&& 0x13FFL)
+        1
+    elif reg = 0x28 then
+        kWr64 la ((LA_ESR) * 1<bytes>) 0L
+        1
+    elif reg = 0x2F then
+        kWr64 (vLapicLvt la 6) ((0) * 1<bytes>) (x &&& 0x117FFL)
+        1
+    elif reg = 0x30 then
+        kWr64 la ((LA_ICR) * 1<bytes>) x
+        hvIpi vm v la x
+        1
+    elif reg = 0x32 then
+        let old = vLapicTimerMode la
+        kWr64 (vLapicLvt la LVT_TIMER) ((0) * 1<bytes>) (x &&& 0x701FFL)
+        let mode = vLapicTimerMode la
+        if mode <> old then
+            kWr64 la ((LA_DEADLINE) * 1<bytes>) 0L
+            kWr64 la ((LA_TSCDL) * 1<bytes>) 0L
+            kWr64 la ((LA_TMICT) * 1<bytes>) 0L
+        1
+    elif reg >= 0x33 && reg <= 0x37 then
+        kWr64 (vLapicLvt la (reg - 0x32)) ((0) * 1<bytes>) (x &&& 0x1F7FFL)
+        1
+    elif reg = 0x38 then
+        if vLapicTimerMode la <> 2 then
+            kWr64 la ((LA_TMICT) * 1<bytes>) (x &&& 0xFFFFFFFFL)
+            vLapicTimerArmCount vm la
+        1
+    elif reg = 0x3E then
+        kWr64 la ((LA_TDCR) * 1<bytes>) (x &&& 0xBL)
+        1
+    elif reg = 0x3F then
+        vLapicAccept la (int (x &&& 0xFFL)) 0
+        1
+    else 0
+
+let vmLogMsr (vm: KPtr) (msr: int) (isWrite: int) =
+    let n = int (kRd64 vm ((VM_MSRLOG) * 1<bytes>))
+    if n < 64 then
+        kWr64 vm ((VM_MSRLOG) * 1<bytes>) (int64 (n + 1))
+        putS (if isWrite = 1 then "[HV] unhandled wrmsr " else "[HV] unhandled rdmsr ")
+        putxL ((int64 msr &&& 0xFFFFFFFFL))
+        nl ()
+
+// Returns 1 if handled (value in RDX:RAX), 0 = inject #GP
+let hvRdmsr (vm: KPtr) (v: KPtr) (msr: int) : int =
+    let la = vmLapic vm (int (kRd64 v ((VC_ID) * 1<bytes>)))
+    let mutable value = 0L
+    let mutable ok = 1
+    if msr = 0x1B then value <- kRd64 la ((LA_BASE) * 1<bytes>)
+    elif msr = 0x10 then value <- vmClockNow vm
+    // Intel Linux reads IA32_MISC_ENABLE before installing its #GP handler.
+    // Fixed guest policy: fast strings, no BTS/PEBS, no CPUID limit or XD disable.
+    elif msr = 0x1A0 && not (hvIsSvm v) then value <- 0x1801L
+    elif msr = 0x6E0 then value <- kRd64 la ((LA_TSCDL) * 1<bytes>)
+    elif msr >= 0x800 && msr <= 0x8FF then
+        let reg = msr - 0x800
+        if reg = 2 || reg = 3 || reg = 8 || reg = 0x0A || reg = 0x0D || reg = 0x0F || (reg >= 0x10 && reg <= 0x28) || reg = 0x2F || reg = 0x30 || (reg >= 0x32 && reg <= 0x39) || reg = 0x3E then
+            value <- hvX2apicRead vm la reg
+        else ok <- 0
+    elif msr = hvMsrEfer then value <- hvEfer v
+    elif msr = MSR_KVM_SYSTIME then value <- kRd64 v ((VX_KVMCLK) * 1<bytes>)
+    elif msr = MSR_KVM_WALL then value <- 0L
+    elif hvMsrHarmless msr = 1 then
+        let slot = vmMsrSlot vm msr 0
+        value <- if kIsNull slot then 0L else kRd64 slot ((0) * 1<bytes>)
+    else ok <- 0
+    if ok = 1 then
+        hvSetGpr v GR_RAX (value &&& 0xFFFFFFFFL)
+        hvSetGpr v GR_RDX ((value >>> 32) &&& 0xFFFFFFFFL)
+    else vmLogMsr vm msr 0
+    ok
+
+let hvWrmsr (vm: KPtr) (v: KPtr) (msr: int) : int =
+    let la = vmLapic vm (int (kRd64 v ((VC_ID) * 1<bytes>)))
+    let value = (hvGpr v GR_RAX &&& 0xFFFFFFFFL) ||| ((hvGpr v GR_RDX &&& 0xFFFFFFFFL) <<< 32)
+    let mutable ok = 1
+    if msr = 0x1B then
+        // x2APIC stays enabled; keep EN/EXTD/BSP as they are
+        ()
+    elif msr = 0x10 then ()
+    elif msr = 0x6E0 then vLapicSetTscDeadline la value
+    elif msr >= 0x800 && msr <= 0x8FF then ok <- hvX2apicWrite vm v la (msr - 0x800) value
+    elif msr = hvMsrEfer then hvSetEfer v value
+    elif msr = MSR_KVM_SYSTIME then
+        kWr64 v ((VX_KVMCLK) * 1<bytes>) value
+        hvKvmclockUpdate vm v
+    elif msr = MSR_KVM_WALL then hvKvmWallClock vm value
+    elif hvMsrHarmless msr = 1 then
+        let slot = vmMsrSlot vm msr 1
+        if not (kIsNull slot) then kWr64 slot ((0) * 1<bytes>) value
+    else ok <- 0
+    if ok = 0 then vmLogMsr vm msr 1
+    ok
+
+// ============================================================================
+// Port I/O
+// ============================================================================
+
+let private vmAcpi (vm: KPtr) = kAdd vm 0xC000<bytes>
+
+let hvAcpiInit (vm: KPtr) pciProfile viot =
+    hvAcpiConfigure (vmAcpi vm) pciProfile viot
+
+let private vmAcpiUpdateSci (vm: KPtr) =
+    vIoapicSetIrq vm HV_SCI (if hvAcpiSci (vmAcpi vm) then 1 else 0)
+
+let hvAcpiPowerButton (vm: KPtr) =
+    let acpi = vmAcpi vm
+    if not (hvAcpiEnabled acpi) || kRd64 vm (VM_STATE * 1<bytes>) <> 0L then false
+    else
+        hvAcpiPress acpi
+        vmAcpiUpdateSci vm
+        true
+
+let vmLogIo (vm: KPtr) (port: int) (isIn: int) =
+    let n = int (kRd64 vm ((VM_IOLOG) * 1<bytes>))
+    // Super I/O config ports are probed by the 8250 driver; absent is normal
+    let quiet = if port = 0x2E || port = 0x2F || port = 0x4E || port = 0x4F then 1 else 0
+    if n < 32 && quiet = 0 then
+        kWr64 vm ((VM_IOLOG) * 1<bytes>) (int64 (n + 1))
+        putS (if isIn = 1 then "[HV] io in " else "[HV] io out ")
+        putx port
+        nl ()
+
+let private vmVirtioPciPresent (vm: KPtr) (slot: int) =
+    slot >= 0 && slot < VIRTIO_NSLOTS && kRd64 (vioSlot vm slot) (VIO_DEVID * 1<bytes>) <> 0L
+
+let private vmResetPciFunction (vm: KPtr) (slot: int) =
+    let reset =
+        if slot = 6 then
+            HvXhci.xhciReset vm
+            true
+        elif vmVirtioPciPresent vm slot then vPciVirtioDeviceReset vm slot
+        else true
+    if reset then pciResetEndpoint vm slot
+    reset
+
+let private hvPciConfigWrite (vm: KPtr) (slot: int) (off: int) (size: int) (value: int64) =
+    if slot >= 0 then
+        let old = pciCommand vm slot
+        let reset = pciBridgeInReset vm
+        if pciConfigWrite vm slot off size value >= 0 then
+            if not reset && pciBridgeInReset vm then
+                let mutable child = 0
+                while child < PCI_SLOTS do
+                    if pciBehindBridge vm child && not (vmResetPciFunction vm child) then
+                        kWr64 vm (VM_STATE * 1<bytes>) 3L
+                    child <- child + 1
+            elif vmVirtioPciPresent vm slot then
+                let command = pciCommand vm slot
+                if command <> old then vPciVirtioCommand vm slot old command
+                elif off >= 0x50 && off < 0x68 then vPciVirtioSyncIntx vm slot
+
+let hvIoRead (vm: KPtr) (port: int) (size: int) : int64 =
+    if port >= 0x3F8 && port <= 0x3FF then int64 (vUartRead vm (port - 0x3F8))
+    elif (port >= 0x40 && port <= 0x43) || port = 0x61 then int64 (vPitRead vm port)
+    elif port = 0x21 then int64 (int (kRd64 vm ((VM_PICMASK) * 1<bytes>)) &&& 0xFF)
+    elif port = 0xA1 then int64 ((int (kRd64 vm ((VM_PICMASK) * 1<bytes>)) >>> 8) &&& 0xFF)
+    elif port = 0x20 || port = 0xA0 then 0L
+    elif port = 0x71 then
+        if hvAcpiEnabled (vmAcpi vm) then hvSizeMask size else int64 (vCmosRead vm)
+    elif port = 0x70 then
+        if hvAcpiEnabled (vmAcpi vm) then hvSizeMask size else kRd64 vm (VM_CMOSIDX * 1<bytes>)
+    elif port = 0x60 || port = 0x64 then 0xFFL
+    elif hvAcpiPmPort port && hvAcpiEnabled (vmAcpi vm) then
+        if hvAcpiTimerPort port size then
+            hvAcpiTimerRead port size (vmHz vm) (vmClockNow vm - kRd64 vm (VM_BOOTTSC * 1<bytes>))
+        else hvAcpiPmRead (vmAcpi vm) port size
+    elif port >= 0x2F8 && port <= 0x2FF then 0xFFL          // no COM2-4
+    elif port >= 0x3E8 && port <= 0x3EF then 0xFFL
+    elif port >= 0x2E8 && port <= 0x2EF then 0xFFL
+    elif port >= 0xCFC && port <= 0xCFF then
+        let struct (slot, off) = pciPioTarget vm port size
+        pciConfigRead vm slot off size
+    elif pciPioPort port then pciPioAddressRead vm port size
+    elif port = 0x80 || port = 0xED then 0xFFL
+    else
+        vmLogIo vm port 1
+        hvSizeMask size
+
+let hvIoWrite (vm: KPtr) (port: int) (size: int) (x: int) =
+    if port >= 0x3F8 && port <= 0x3FF then vUartWrite vm (port - 0x3F8) x
+    elif (port >= 0x40 && port <= 0x43) || port = 0x61 then vPitWrite vm port x
+    elif port = 0x21 then kWr64 vm ((VM_PICMASK) * 1<bytes>) (int64 ((int (kRd64 vm ((VM_PICMASK) * 1<bytes>)) &&& 0xFF00) ||| (x &&& 0xFF)))
+    elif port = 0xA1 then kWr64 vm ((VM_PICMASK) * 1<bytes>) (int64 ((int (kRd64 vm ((VM_PICMASK) * 1<bytes>)) &&& 0xFF) ||| ((x &&& 0xFF) <<< 8)))
+    elif port = 0x20 || port = 0xA0 then ()
+    elif port = 0x70 then
+        if not (hvAcpiEnabled (vmAcpi vm)) then kWr64 vm (VM_CMOSIDX * 1<bytes>) (int64 (x &&& 0xFF))
+    elif port = 0x71 then ()
+    elif port = 0x64 then
+        if x &&& 0xFF = 0xFE then
+            putS "[HV] guest reset (i8042)\n"
+            kWr64 vm ((VM_STATE) * 1<bytes>) (int64 2)
+    elif hvAcpiPmPort port && hvAcpiEnabled (vmAcpi vm) then
+        let poweroff = kRd64 vm (VM_STATE * 1<bytes>) = 0L && hvAcpiPmWrite (vmAcpi vm) port size x
+        vmAcpiUpdateSci vm
+        if poweroff then
+            hvConsoleLineFlush vm
+            putS "[HV] guest entered ACPI S5 (power off)\n"
+            kWr64 vm (VM_STATE * 1<bytes>) 1L
+    elif port = HV_ACPI_RESET && size = 1 then
+        if x &&& 4 <> 0 then
+            putS "[HV] guest reset (0xCF9)\n"
+            kWr64 vm ((VM_STATE) * 1<bytes>) (int64 2)
+    elif port = 0x92 then
+        if x &&& 1 <> 0 then kWr64 vm ((VM_STATE) * 1<bytes>) (int64 2)
+    elif port = 0x80 || port = 0xED || port = 0x60 then ()
+    elif port >= 0xCFC && port <= 0xCFF then
+        let struct (slot, off) = pciPioTarget vm port size
+        hvPciConfigWrite vm slot off size (int64 x)
+    elif pciPioPort port then pciPioAddressWrite vm port size (int64 x)
+    elif port >= 0x2E8 && port <= 0x2FF then ()
+    elif port >= 0x3E8 && port <= 0x3EF then ()
+    else vmLogIo vm port 0
+
+// ---- vCPU proc side: device accesses become requests to the VMM proc ----
+// Scoped request: +0 kind (1 port I/O, 2 MMIO), +8 port/gpa, +16 size,
+// +24 value, +32 write, +48 guest RIP, +56 result. The up ring identifies
+// the caller and its fixed reply channel; the message supplies neither.
+// Posted requests are released by the VMM. Reads and acknowledged writes
+// wait for the same message handle to come back on the vCPU's ring.
+let HVR_PIO = 1
+let HVR_MMIO = 2
+let HVR_UARTACK = 4           // posted: the guest read IIR = THRE (the VMM clears it, as a real read would)
+let HVR_UART_CONFIG = 5       // acknowledged write on a shared UART, including THR
+let HV_WRITE_FENCED = 2
+
+let hvVcpuRequest (vs: KPtr) (v: KPtr) (kind: int) (addr: int64) (size: int) (isW: int) (value: int64) : int64 =
+    let ring = int (kRd64 v (VX_RING * 1<bytes>))
+    let mutable m = msgAllocScoped 64
+    // Don't lose the reset fence, a retained kick, or an ordered UART
+    // control write when the message pool is temporarily exhausted.
+    if m = 0 && (kind = HVR_MMIO || kind = HVR_UART_CONFIG ||
+                 (kind = HVR_PIO && hvVcpuPciProfile vs && pciPioPort (int addr))) then
+        hvVcpuPut v
+        while m = 0 && kRd64 vs (VM_STOPPING * 1<bytes>) = 0L do
+            let x = ringTryRead ring
+            if x = RING_CLOSED then kWr64 vs (VM_STOPPING * 1<bytes>) 2L
+            elif x <> NOT_READY then hvVcpuOnMsg vs v x
+            else yield_ ()
+            if kRd64 vs (VM_STOPPING * 1<bytes>) = 0L then m <- msgAllocScoped 64
+        hvVcpuReload v
+    if m = 0 then hvSizeMask size
+    else
+        msgWriteI64 m 0 kind
+        kWr64 (msgPayloadK m) ((8) * 1<bytes>) addr
+        msgWriteI64 m 16 size
+        kWr64 (msgPayloadK m) ((24) * 1<bytes>) value
+        msgWriteI64 m 32 isW
+        kWr64 (msgPayloadK m) ((48) * 1<bytes>) (hvRip v)
+        kWr64 (msgPayloadK m) ((56) * 1<bytes>) (hvSizeMask size)
+        if not (hvVcpuSubmit vs v (hvRingPack m)) then hvSizeMask size
+        elif isW = 1 then 0L
+        else
+            hvVcpuPut v
+            let t0 = int64 (cycles ())
+            let reply = Recv ring
+            let deadline = deadlineInMs 5000L<ms>
+            let mutable x = syncUntil reply deadline
+            while hvRingUnpack x <> m && x <> NOT_READY && x <> RING_CLOSED do
+                hvVcpuOnMsg vs v x
+                x <- syncUntil reply deadline
+            let hz = vmHz vs
+            if int64 (cycles ()) - t0 > hz then
+                putS "[HV] vcpu "
+                putd (int (kRd64 v ((VC_ID) * 1<bytes>)))
+                putS " waited "
+                putd (int ((int64 (cycles ()) - t0) / (hz / 1000L)))
+                putS " ms for the VMM: kind "
+                putd kind
+                putS " addr "
+                putxL addr
+                nl ()
+            let r =
+                if hvRingUnpack x = m then
+                    let value = kRd64 (msgPayloadK m) 56<bytes>
+                    msgRelease m
+                    value
+                else
+                    kWr64 vs (VM_STOPPING * 1<bytes>) 2L
+                    hvSizeMask size
+            hvVcpuReload v
+            r
+
+// COM1 register shadow in the vCPU's private block. With one vCPU only
+// RBR reads need the VMM's answer (writes are posted to the VMM):
+// LSR (the console's per-character poll), IIR, IER, LCR, MCR, MSR, SCR and
+// the divisor come from the shadow (a THRE IIR read is posted as an ack).
+// With several vCPUs a shadow would go stale when another vCPU writes, so
+// only LSR is local there (THRE/TEMT always set; DR comes from the VMM's
+// HVM_UART broadcasts, which reach every vCPU). -1 = not local.
+let hvUartLocalRead (vs: KPtr) (off: int) : int =
+    let u = kAdd vs ((VM_UART) * 1<bytes>)
+    if off = 5 then (if kRd64 u 64<bytes> >= 0L then 0x61 else 0x60)
+    elif kRd64 vs (VM_NVCPU * 1<bytes>) > 1L then -1
+    elif off = 0 then (if kRd64 u 8<bytes> &&& 0x80L <> 0L then int (kRd64 u 32<bytes>) else -1)
+    elif off = 1 then (if kRd64 u 8<bytes> &&& 0x80L <> 0L then int (kRd64 u 40<bytes>) else int (kRd64 u 0<bytes>))
+    elif off = 2 then
+        // IIR from the shadow (same rules as vUartIir)
+        let ier = int (kRd64 u ((0) * 1<bytes>))
+        let fifo = if int (kRd64 u ((48) * 1<bytes>)) &&& 1 <> 0 then 0xC0 else 0
+        if ier &&& 1 <> 0 && kRd64 u 64<bytes> >= 0L then 0x04 ||| fifo
+        elif ier &&& 2 <> 0 && int (kRd64 u ((56) * 1<bytes>)) = 1 then 0x02 ||| fifo
+        else 0x01 ||| fifo
+    elif off = 3 then int (kRd64 u ((8) * 1<bytes>))
+    elif off = 4 then int (kRd64 u ((16) * 1<bytes>))
+    elif off = 6 then
+        let mcr = int (kRd64 u ((16) * 1<bytes>))
+        if mcr &&& 0x10 <> 0 then
+            ((mcr &&& 1) <<< 5) ||| ((mcr &&& 2) <<< 3) ||| ((mcr &&& 4) <<< 4) ||| ((mcr &&& 8) <<< 4)
+        else 0xB0
+    else int (kRd64 u ((24) * 1<bytes>))
+
+let hvUartLocalWrite (vs: KPtr) (off: int) (value: int) =
+    let u = kAdd vs ((VM_UART) * 1<bytes>)
+    let x = value &&& 0xFF
+    let dlab = (int (kRd64 u ((8) * 1<bytes>)) >>> 7) &&& 1
+    if off = 0 then (if dlab = 1 then kWr64 u ((32) * 1<bytes>) (int64 x) else kWr64 u ((56) * 1<bytes>) (int64 1))
+    elif off = 1 then
+        if dlab = 1 then kWr64 u ((40) * 1<bytes>) (int64 x)
+        else
+            if x &&& 2 <> 0 && int (kRd64 u ((0) * 1<bytes>)) &&& 2 = 0 then kWr64 u ((56) * 1<bytes>) (int64 1)
+            kWr64 u ((0) * 1<bytes>) (int64 (x &&& 0x0F))
+    elif off = 2 then kWr64 u ((48) * 1<bytes>) (int64 x)
+    elif off = 3 then kWr64 u ((8) * 1<bytes>) (int64 x)
+    elif off = 4 then kWr64 u ((16) * 1<bytes>) (int64 (x &&& 0x1F))
+    elif off = 7 then kWr64 u ((24) * 1<bytes>) (int64 x)
+
+// Ports whose reads are constants (no device behind them): answered by the
+// vCPU itself. Linux's i8042 reset path polls 0x64 up to 64K times.
+// -1 = not constant (a 4-byte all-ones read is 0xFFFFFFFF, not -1).
+let hvIoLocalConst (port: int) (size: int) : int64 =
+    if port = 0x60 || port = 0x64 || port = 0x80 || port = 0xED then 0xFFL
+    elif (port >= 0x2F8 && port <= 0x2FF) || (port >= 0x3E8 && port <= 0x3EF) || (port >= 0x2E8 && port <= 0x2EF) then 0xFFL
+    elif port = 0x20 || port = 0xA0 then 0L
+    elif pciPioPort port then hvSizeMask size
+    else -1L
+
+let hvHandleIo (vm: KPtr) (v: KPtr) =
+    let port = int (kRd64 v ((VC_Q1) * 1<bytes>))
+    let q = int (kRd64 v ((VC_Q2) * 1<bytes>))
+    let size = q &&& 0xFF
+    let isIn = (q >>> 8) &&& 1
+    let str = (q >>> 9) &&& 1
+    if str = 1 then
+        vmLogIo vm port isIn
+        hvSkip v
+    else
+        let uoff = port - 0x3F8
+        let isUart = if uoff >= 0 && uoff < 8 && size = 1 then 1 else 0
+        let local =
+            if isUart = 1 && isIn = 1 then int64 (hvUartLocalRead vm uoff)
+            elif isIn = 1 && not (pciPioPort port && hvVcpuPciProfile vm) then hvIoLocalConst port size
+            else -1L
+        // a THRE IIR read acknowledges the interrupt: clear it here and post it
+        if isUart = 1 && isIn = 1 && uoff = 2 && local &&& 0x0FL = 0x02L then
+            kWr64 vm (((VM_UART + 56)) * 1<bytes>) (int64 0)
+            hvUartTxFlush vm v
+            let _ = hvVcpuRequest vm v HVR_UARTACK 0L 1 1 0L
+            ()
+        if isIn = 1 then
+            if local < 0L then hvUartTxFlush vm v
+            let r = if local >= 0L then local else hvVcpuRequest vm v HVR_PIO (int64 port) size 0 0L
+            let m = hvSizeMask size
+            let old = hvGpr v GR_RAX
+            let nv = if size = 4 then r &&& 0xFFFFFFFFL else (old &&& ~~~m) ||| (r &&& m)
+            hvSetGpr v GR_RAX nv
+        elif isUart = 1 then
+            let value = int (hvGpr v GR_RAX &&& 0xFFL)
+            let single = kRd64 vm (VM_NVCPU * 1<bytes>) = 1L
+            if single then
+                hvUartLocalWrite vm uoff value
+                if uoff = 0 then hvUartTxAppend vm v value
+                else
+                    hvUartTxFlush vm v
+                    hvVcpuSend vm v (HVM_UART_WRITE ||| (uoff <<< 8) ||| value)
+            else
+                // Linux can move a tty drain between CPUs at any byte.
+                // A partial local packet or two independent posted rings
+                // would outlive the guest's port lock and reorder bytes.
+                hvVcpuRequest vm v HVR_UART_CONFIG (int64 uoff) 1 0 (int64 value) |> ignore
+        else
+            hvUartTxFlush vm v
+            // CONFIG_ADDRESS and CONFIG_DATA are ordered under a guest lock.
+            // A posted write could race the next owner of that lock.
+            let how = if pciPioPort port && hvVcpuPciProfile vm then HV_WRITE_FENCED else 1
+            let _ = hvVcpuRequest vm v HVR_PIO (int64 port) size how (hvGpr v GR_RAX &&& hvSizeMask size)
+            ()
+        hvSkip v
+
+// ============================================================================
+// MMIO (nested page faults on unmapped GPAs)
+// ============================================================================
+
+let VIRTIO_MMIO_GPA = VIRTIO_MMIO_BASE
+let VIRTIO_SLOTS = VIRTIO_NSLOTS
+let VIRTIO_MMIO_END = VIRTIO_MMIO_GPA + int64 (VIRTIO_SLOTS * 0x1000)
+
+let vmLogMmio (vm: KPtr) (gpa: int64) (isWrite: int) (value: int64) (rip: int64) =
+    let n = int (kRd64 vm ((VM_MMIOLOG) * 1<bytes>))
+    if n < 64 then
+        kWr64 vm ((VM_MMIOLOG) * 1<bytes>) (int64 (n + 1))
+        putS (if isWrite = 1 then "[HV] mmio W " else "[HV] mmio R ")
+        putxL gpa
+        putS " = "
+        putxL value
+        putS " rip="
+        putxL rip
+        nl ()
+
+// x2APIC is enabled from reset, so xAPIC MMIO reads as all ones (as on
+// hardware once EXTD is set); IOAPIC and virtio-mmio are real devices.
+let hvMmioIsDev (pci: bool) (gpa: int64) =
+    if (gpa &&& ~~~0xFFFL) = IOAPIC_GPA then 1
+    elif pci then if pciEcamAddress gpa || pciBarAddress gpa then 1 else 0
+    elif gpa >= VIRTIO_MMIO_GPA && gpa < VIRTIO_MMIO_END then 1
+    else 0
+
+let private hvPciBarRead (vm: KPtr) (gpa: int64) (size: int) =
+    let struct (slot, off) = pciBarTarget vm gpa size
+    if slot < 0 then hvSizeMask size
+    elif hvMsixBarOwns vm slot off size then hvMsixBarRead vm slot off size
+    elif hvMsiMode vm slot = 2 && off >= 0x8000 && off < 0xA000 then hvSizeMask size
+    elif slot = 6 then HvXhci.xhciRead vm off size
+    else vPciVirtioRead vm slot off size
+
+let private hvPciBarWrite (vm: KPtr) (gpa: int64) (size: int) (value: int64) =
+    let struct (slot, off) = pciBarTarget vm gpa size
+    if slot < 0 then ()
+    elif hvMsixBarOwns vm slot off size then hvMsixBarWrite vm slot off size value
+    elif hvMsiMode vm slot = 2 && off >= 0x8000 && off < 0xA000 then ()
+    elif slot = 6 then HvXhci.xhciWrite vm off size value
+    else vPciVirtioWrite vm slot off size value
+
+// VMM proc: device MMIO
+let hvMmioRead (vm: KPtr) (gpa: int64) (size: int) (rip: int64) : int64 =
+    let page = gpa &&& ~~~0xFFFL
+    if page = IOAPIC_GPA then vIoapicRead vm (int (gpa &&& 0xFFL))
+    elif pciEnabled vm && pciEcamAddress gpa then
+        let struct (slot, off) = pciEcamTarget vm gpa size
+        pciConfigRead vm slot off size
+    elif pciEnabled vm && pciBarAddress gpa then hvPciBarRead vm gpa size
+    elif not (pciEnabled vm) && gpa >= VIRTIO_MMIO_GPA && gpa < VIRTIO_MMIO_END then
+        vioMmioReadSized vm (int ((gpa - VIRTIO_MMIO_GPA) >>> 12)) (int (gpa &&& 0xFFFL)) size
+    else
+        vmLogMmio vm gpa 0 0L rip
+        hvSizeMask size
+
+let hvMmioWrite (vm: KPtr) (gpa: int64) (size: int) (x: int64) (rip: int64) =
+    let page = gpa &&& ~~~0xFFFL
+    if page = IOAPIC_GPA then vIoapicWrite vm (int (gpa &&& 0xFFL)) x
+    elif pciEnabled vm && pciEcamAddress gpa then
+        let struct (slot, off) = pciEcamTarget vm gpa size
+        hvPciConfigWrite vm slot off size x
+    elif pciEnabled vm && pciBarAddress gpa then hvPciBarWrite vm gpa size x
+    elif not (pciEnabled vm) && gpa >= VIRTIO_MMIO_GPA && gpa < VIRTIO_MMIO_END then
+        vioMmioWrite vm (int ((gpa - VIRTIO_MMIO_GPA) >>> 12)) (int (gpa &&& 0xFFFL)) x
+    else vmLogMmio vm gpa 1 x rip
+
+// vCPU proc: decode the faulting instruction here (guest registers are
+// ours), then send device accesses to the VMM proc. x2APIC is enabled from
+// reset, so other unmapped MMIO (xAPIC page included) reads as all ones.
+// Returns 1 if emulated, 0 if the instruction could not be decoded.
+let hvHandleNpf (vm: KPtr) (v: KPtr) : int =
+    let gpa = kRd64 v ((VC_Q1) * 1<bytes>)
+    let d = hvDecodeMmio vm v
+    if d = -1 then
+        putS "[HV] MMIO decode failed gpa="
+        putxL gpa
+        putS " rip="
+        putxL (hvRip v)
+        nl ()
+        0
+    else
+        let sz = (d >>> 8) &&& 15
+        let isW = (d >>> 12) &&& 1
+        let len = (d >>> 16) &&& 0xFF
+        let pci = hvVcpuPciProfile vm
+        let dev = hvMmioIsDev pci gpa
+        if isW = 1 then
+            let x = hvMmioWriteValue vm v d
+            if dev = 1 then
+                // Queue disable and reset retire guest buffers before the
+                // instruction returns; other writes stay posted.
+                let off = gpa &&& 0xFFFL
+                let fenced =
+                    if pci then pciEcamAddress gpa || pciBarAddress gpa
+                    else
+                        gpa >= VIRTIO_MMIO_GPA && gpa < VIRTIO_MMIO_END &&
+                        ((off = 0x044L && x &&& 1L = 0L) || (off = 0x070L && x &&& hvM32 = 0L))
+                let _ = hvVcpuRequest vm v HVR_MMIO gpa sz (if fenced then HV_WRITE_FENCED else 1) x
+                ()
+            else vmLogMmio vm gpa 1 x (hvRip v)
+        else
+            let r =
+                if dev = 1 then hvVcpuRequest vm v HVR_MMIO gpa sz 0 0L
+                else
+                    vmLogMmio vm gpa 0 0L (hvRip v)
+                    hvSizeMask sz
+            hvMmioReadComplete v d r
+        hvSetRip v (hvRip v + int64 len)
+        1
+
+// ============================================================================
+// Timers and input
+// ============================================================================
+
+let vmInputReady (vm: KPtr) =
+    kRd64 vm (VM_UART * 1<bytes>) &&& 1L <> 0L &&
+    kRd64 vm ((VM_UART + 64) * 1<bytes>) < 0L
+
+// VMM proc: PIT and scripted console input
+let vmTick (vm: KPtr) media =
+    if not (vmClockFrozen vm) then
+        let now = vmClockNow vm
+        let _ = vPitTick vm now
+        let flags = kRd64 vm (VM_FLAGS * 1<bytes>)
+        if flags &&& (VM_PROMPT ||| VM_SYNC_ACK) <> 0L && vmInputReady vm then
+            if flags &&& VM_SYNC_ACK <> 0L then
+                // A drain acknowledgment is independent of the shell script.
+                let _ = vUartRx vm 10
+                kWr64 vm (VM_FLAGS * 1<bytes>) (flags &&& ~~~VM_SYNC_ACK)
+            else
+                let pos = kRd64 vm (VM_INPUTPOS * 1<bytes>)
+                if pos < kRd64 vm (VM_INPUTLEN * 1<bytes>) && now >= kRd64 vm (VM_INPUTNEXT * 1<bytes>) then
+                    let ch = hvBootInputByte media (int pos * 1<bytes>)
+                    let _ = vUartRx vm ch
+                    if ch = 10 || ch = 13 then kWr64 vm (VM_FLAGS * 1<bytes>) (flags &&& ~~~VM_PROMPT)
+                    kWr64 vm (VM_INPUTPOS * 1<bytes>) (pos + 1L)
+                    kWr64 vm (VM_INPUTNEXT * 1<bytes>) (now + vmHz vm / 1000L)
+
+// VMM proc: earliest PIT / input deadline (0 = none)
+let vmNextDeadline (vm: KPtr) : int64 =
+    if vmClockFrozen vm then 0L
+    else
+        let p = kRd64 (vPitCh vm 0) 48<bytes>
+        if kRd64 vm (VM_FLAGS * 1<bytes>) &&& VM_PROMPT <> 0L &&
+           vmInputReady vm && kRd64 vm (VM_INPUTPOS * 1<bytes>) < kRd64 vm (VM_INPUTLEN * 1<bytes>) then
+            let t = kRd64 vm (VM_INPUTNEXT * 1<bytes>)
+            if t = 0L then vmClockNow vm
+            elif p = 0L || t < p then t else p
+        else p
+
+// vCPU proc: deliver the highest pending LAPIC vector, or ask for a window
+let vmInjectPending (vm: KPtr) (v: KPtr) =
+    let la = vmLapic vm (int (kRd64 v (VC_ID * 1<bytes>)))
+    let vec = vLapicPending la
+    if vec < 0 then hvIrqWindow v 0
+    elif hvInterruptible v = 1 then
+        vLapicAck la vec
+        hvInjectIrq v vec
+        hvIrqWindow v 0
+    else hvIrqWindow v 1
+
+// ============================================================================
+// Loaders
+// ============================================================================
+
+// Loaders write guest memory (VMM proc); vCPU 0's proc sets its registers
+// for the entry point when it gets START (vmEntryRegs).
+let vmLoadTestGuest (vm: KPtr) =
+    let dst = vmHost vm (int64 HV_TEST_GPA)
+    let mutable i = hvStubOff_hv_tguest
+    while i < hvStubOff_hv_end do
+        kWr8 dst ((i - hvStubOff_hv_tguest) * 1<bytes>) hvStubBytes.[i]
+        i <- i + 1
+    vmBuildBootTables vm
+
+let vmEntryRegs (v: KPtr) (mode: int) =
+    if mode = 1 then hvSetupLongMode v (int64 HV_TEST_GPA) 0x80000L (int64 HV_PML4_GPA) (int64 HV_GDT_GPA)
+    else
+        hvSetupLongMode v (int64 (HV_KERNEL_GPA + 0x200)) 0x8F000L (int64 HV_PML4_GPA) (int64 HV_GDT_GPA)
+        hvSetGpr v GR_RSI (int64 HV_BOOTP_GPA)
+
+let vmPutStrAt (h: KPtr) (s: string) : int = vmPutStrAtRaw h s
+
+let vmE820 (bp: KPtr) (idx: int) (bse: int64) (size: int64) (typ: int) =
+    let e = kAdd bp ((0x2D0 + idx * 20) * 1<bytes>)
+    kWr64 e 0<bytes> bse
+    kWr64 e 8<bytes> size
+    kWr32 e 16<bytes> typ
+
+// Linux x86 64-bit boot protocol. Returns 1 on success.
+let vmLoadLinux (vm: KPtr) (boot: HvBootInput) : int =
+    let media = boot.Media
+    let ksize = int (hvBootFileSize media HvBootFile.Kernel)
+    let bp = vmHost vm (int64 HV_BOOTP_GPA)
+    kZero bp 4096<bytes>
+    let hdr = vmHost vm 0x30000L
+    let hdrSize = min ksize 4096
+    let hdrOk = hdrSize >= 0x264 && hvBootCopy media HvBootFile.Kernel 0<bytes> hdr (hdrSize * 1<bytes>)
+    let setupSects0 = kRd8 hdr 0x1F1<bytes>
+    let setupSects = if setupSects0 = 0 then 4 else setupSects0
+    let setupBytes = (setupSects + 1) * 512
+    let magic = kRd32 hdr 0x202<bytes>
+    let ver = kRd16 hdr 0x206<bytes>
+    let xlf = kRd16 hdr 0x236<bytes>
+    let hdrEnd = 0x202 + kRd8 hdr 0x201<bytes>
+    if not hdrOk || hdrEnd > hdrSize || magic <> 0x53726448 || ver < 0x20C || xlf &&& 1 = 0 then
+        putS "[HV] not a 64-bit bzImage (protocol "
+        putx ver
+        putS ")\n"
+        0
+    else
+    let mutable i = 0x1F1
+    while i < hdrEnd do
+        kWr8 bp (i * 1<bytes>) (kRd8 hdr (i * 1<bytes>))
+        i <- i + 1
+    // protected-mode kernel at 16 MiB
+    let pmSize = if ksize > setupBytes then ksize - setupBytes else -1
+    let ram = kRd64 vm (VM_RAMSIZE * 1<bytes>)
+    let lowEnd = hvLowRamEnd ram
+    let initSize = int64 (kRd32 hdr 0x260<bytes>) &&& 0xFFFFFFFFL
+    let kernelEnd = int64 HV_KERNEL_GPA + max (int64 pmSize) initSize
+    let ok =
+        pmSize > 0 && kernelEnd <= lowEnd &&
+        vmBootCopy vm media HvBootFile.Kernel (setupBytes * 1<bytes>) (pmSize * 1<bytes>) (int64 HV_KERNEL_GPA)
+    if not ok then
+        putS "[HV] kernel read failed\n"
+        0
+    else
+    putS "[HV] kernel "
+    putd pmSize
+    putS " bytes at 16M, protocol "
+    putx ver
+    putS " init_size "
+    putx (kRd32 hdr 0x260<bytes>)
+    nl ()
+    // The 32-bit initrd boot fields use low RAM, below initrd_addr_max.
+    let isize = hvBootFileSize media HvBootFile.Initrd
+    let mutable initrdOk = true
+    if isize > 0<bytes> then
+        let maxA = int64 (kRd32 hdr 0x22C<bytes>) &&& 0xFFFFFFFFL
+        let top = min lowEnd (maxA + 1L)
+        let at = (top - int64 isize - 4096L) &&& ~~~0xFFFL
+        if at >= kernelEnd && vmBootCopy vm media HvBootFile.Initrd 0<bytes> isize at then
+            kWr32 bp 0x218<bytes> (int at)
+            kWr32 bp 0x21C<bytes> (int isize)
+            putS "[HV] initrd "
+            putd (int isize)
+            putS " bytes at "
+            putxL at
+            nl ()
+        else
+            putS "[HV] initrd read failed\n"
+            initrdOk <- false
+    // command line
+    let cl = vmHost vm (int64 HV_CMDLINE_GPA)
+    kZero cl 4096<bytes>
+    let acpi = vmAcpi vm
+    let pciProfile = hvAcpiEnabled acpi
+    let mutable n = vmPutStrAt cl "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 nokaslr no_timer_check tsc=reliable rdinit=/init panic=-1 i8042.noaux i8042.nokbd"
+    if not pciProfile then
+        n <- n + vmPutStrAt (kAdd cl (n * 1<bytes>)) " acpi=off pci=off"
+    let fbMode = hvFbMode vm
+    // A serial-only guest may never print to a VT. Activate simpledrm's
+    // fbdev scanout even then, rather than leaving /dev/fb0 in shadow RAM.
+    if fbMode <> 0 then
+        n <- n + vmPutStrAt (kAdd cl (n * 1<bytes>)) " fbcon=nodefer"
+    if not pciProfile then
+        n <- n + vioCmdline vm (kAdd cl (n * 1<bytes>))
+    // hvboot=N: which boot this is (1 = first; a guest reboot reloads with N+1)
+    n <- n + vmPutStrAt (kAdd cl (n * 1<bytes>)) " hvboot="
+    let bt = int (kRd64 vm (VM_BOOTS * 1<bytes>))
+    if bt >= 10 then
+        kWr8 cl (n * 1<bytes>) (48 + (bt / 10) % 10)
+        n <- n + 1
+    kWr8 cl (n * 1<bytes>) (48 + bt % 10)
+    n <- n + 1
+    let clen = hvBootFileSize media HvBootFile.Cmdline
+    let cmdlineOk =
+        clen = 0<bytes> || hvBootCopy media HvBootFile.Cmdline 0<bytes> (kAdd cl ((n + 1) * 1<bytes>)) clen
+    if cmdlineOk && clen > 0<bytes> then
+        kWr8 cl (n * 1<bytes>) 32
+        n <- n + 1 + int clen
+        // Drop trailing newlines / NULs.
+        while n > 0 && (kRd8 cl ((n - 1) * 1<bytes>) = 10 || kRd8 cl ((n - 1) * 1<bytes>) = 0) do
+            n <- n - 1
+        kWr8 cl (n * 1<bytes>) 0
+    kWr32 bp 0x228<bytes> HV_CMDLINE_GPA
+    kWr8 bp 0x210<bytes> 0xFF
+    kWr8 bp 0x211<bytes> (kRd8 bp 0x211<bytes> ||| 0x80)
+    kWr16 bp 0x224<bytes> 0xFE00
+    // e820
+    vmE820 bp 0 0L 0x9FC00L 1
+    vmE820 bp 1 0x9FC00L 0x400L 2
+    vmE820 bp 2 0xF0000L 0x10000L 2
+    vmE820 bp 3 0x100000L (lowEnd - 0x100000L) 1
+    let mutable entries = 4
+    if fbMode <> 0 then
+        hvFbScreenInfo bp fbMode
+        vmE820 bp entries HV_FB_GPA (int64 (int (hvFbReservedBytes fbMode))) 2
+        entries <- entries + 1
+    if ram > lowEnd then
+        vmE820 bp entries HV_RAM_HIGH_BASE (ram - lowEnd) 1
+        entries <- entries + 1
+    if pciProfile then
+        hvAcpiBuild (vmHost vm HV_ACPI_GPA) (vmHost vm HV_FACS_GPA) (int (kRd64 vm (VM_NVCPU * 1<bytes>))) (hvAcpiHasViot acpi)
+        kWr64 bp 0x70<bytes> HV_ACPI_GPA
+        vmE820 bp entries HV_ACPI_GPA 4096L 3
+        vmE820 bp (entries + 1) HV_FACS_GPA 4096L 4
+        vmE820 bp (entries + 2) PCI_ECAM_BASE (PCI_ECAM_END - PCI_ECAM_BASE) 2
+        entries <- entries + 3
+    kWr8 bp 0x1E8<bytes> entries
+    if initrdOk && cmdlineOk then
+        // Position lives with the VM, so scripted input continues on reboot.
+        kWr64 vm (VM_INPUTLEN * 1<bytes>) (int64 (hvBootInputSize media))
+        if boot.ConsoleSync then
+            kWr64 vm (VM_FLAGS * 1<bytes>) (kRd64 vm (VM_FLAGS * 1<bytes>) ||| VM_SYNC_CONSOLE)
+        vmBuildBootTables vm
+        1
+    else 0
+
+// ============================================================================
+// Proc layout (one guest):
+//   VMM proc        platform devices (IOAPIC, PIT, 16550, CMOS, i8042 reset),
+//                   virtio-mmio transport, guest image loading, power/reboot
+//   vCPU proc x N   runs one vCPU: VMRUN/VMLAUNCH, its LAPIC + timer, CPUID,
+//                   MSRs, MMIO decode; device accesses go up as requests
+//   backend procs   virtio console / blk / net queues (hv_virtio.fs)
+// Every ring has one writer and one reader: per vCPU a down and an up ring,
+// per backend a down and an up ring. Shared memory is guest RAM only (and
+// the NPT the VMM built for it, read by the hardware).
+// ============================================================================
+
+let VM_NUP = 0x2B30            // up rings the VMM proc reads (vCPUs, then backends)
+let VM_POWEROFF = 0x2B38       // bitmask: vCPUs that reported "off"
+let VM_PARKED = 0x2B40         // bitmask: vCPUs parked
+let VM_UPR = 0x2C00            // 16 x up ring
+let private VM_UP_CLOSED = 0x2B48<bytes>
+let private HVM_EXIT_STATS = 0x20000000
+let private HV_STAT_FRAGMENT = 0x3FFFF
+let HV_RING_CAP = 512          // one page per ring
+
+let vmUp (vm: KPtr) (k: int) = int (kRd64 vm ((VM_UPR + k * 8) * 1<bytes>))
+
+// VMM-only records, in up-ring order: vCPUs first, then backends.
+let private VM_WORKERS = 0x2E00 // 16 x (spawn identity, down ring, backend slot or -1)
+let private vmWorker (vm: KPtr) (k: int) = kAdd vm ((VM_WORKERS + k * 16) * 1<bytes>)
+
+let private vmAddWorker (vm: KPtr) (identity: ProcIdentity) (up: int) (down: int) (slot: int) =
+    let k = int (kRd64 vm (VM_NUP * 1<bytes>))
+    let w = vmWorker vm k
+    kWr64 w 0<bytes> (int64 identity)
+    kWr32 w 8<bytes> down
+    kWr32 w 12<bytes> slot
+    kWr64 vm ((VM_UPR + k * 8) * 1<bytes>) (int64 up)
+    kWr64 vm (VM_NUP * 1<bytes>) (int64 (k + 1))
+
+let private vmWorkerChannels worker =
+    let owner = currentProcIdentity ()
+    let down = ringCreateBoundMessages HV_RING_CAP owner worker
+    let up = if down = 0 then 0 else ringCreateBoundMessages HV_RING_CAP worker owner
+    struct (down, up)
+
+// VMM -> vCPU i, with bounded backpressure and a terminal peer failure.
+let vmDown (vm: KPtr) (i: int) (x: int) =
+    let r = int (kRd64 vm ((VM_VCPUS + i * 8) * 1<bytes>))
+    if r <> 0 && not (hvSendBound r x) then kWr64 vm (VM_STATE * 1<bytes>) 3L
+
+let vmDownAll (vm: KPtr) (x: int) =
+    let n = int (kRd64 vm (VM_NVCPU * 1<bytes>))
+    let mutable i = 0
+    while i < n do
+        vmDown vm i x
+        i <- i + 1
+
+// Track each successful spawn before waiting for startup. FAILED and a
+// startup timeout both leave ring ownership with the teardown path.
+let private vmStartBackendWired (vm: KPtr) (slot: int) (devId: int) (irq: int) (nq: int) (features: int64)
+                   (name: string) (wire: ProcIdentity -> 'R option) ([<HeapEntry>] entry: int * int * 'R -> unit) =
+    let mutable ring = 0
+    let mutable up = 0
+    let identity =
+        spawnWithEndpointWiring name 0 (heapSize 262144L<bytes>) 0L<bytes> (fun worker ->
+            let struct (down, back) = vmWorkerChannels worker
+            ring <- down
+            up <- back
+            if up = 0 || not (hvGuestMemBindDma vm worker slot GuestDmaDirection.GuestDmaReadWrite) then None
+            else
+                match wire worker with
+                | Some root -> Some (ring, up, root)
+                | None -> None) entry
+    let result =
+        if identity = 0L<procidentity> then VIO_CODE_FAILED
+        else
+            vmAddWorker vm identity up ring slot
+            vioAwaitBackend up slot VIO_CODE_READY (deadlineInMs 5000L<ms>)
+    if result = VIO_CODE_READY then vioAdd vm slot devId irq nq features ring up
+    if result <> VIO_CODE_READY then
+        putS "[HV] backend startup failed: "
+        putS name
+        nl ()
+    result = VIO_CODE_READY
+
+let vmStartBackend vm slot devId irq nq features name root ([<HeapEntry>] entry: int * int * 'R -> unit) =
+    vmStartBackendWired vm slot devId irq nq features name (fun _ -> Some root) entry
+
+let HV_BLK_SECTORS = 16384  // 8 MiB RAM disk
+
+let vmAddDesktop (vm: KPtr) (graphics: GpuPort) (width: int) (height: int) (acpiPower: bool) =
+    if width < 320 || width > 1920 || height < 200 || height > 1080 then
+        putS "[HV] invalid desktop dimensions\n"
+        false
+    elif not (gpuPortAvailable graphics) then
+        putS "[HV] desktop compositor grant absent\n"
+        false
+    else
+        let struct (keysCtl, keys, keyRx) = endpointCreate 512
+        let struct (pointerCtl, pointer, pointerRx) = endpointCreate 512
+        let moveInput (rx: RecvEndpoint) owner =
+            let moved = endpointMoveRecv rx owner false
+            if int64 moved <> 0L then Some moved else None
+        let ok =
+            if int64 keys = 0L || int64 pointer = 0L then false
+            elif not (vmStartBackendWired vm 4 18 11 2 0L "hv-keyboard" (moveInput keyRx)
+                        (fun (r, up, ev) -> hvInputProc r up 4 ev)) then false
+            elif not (vmStartBackendWired vm 5 18 12 2 0L "hv-tablet" (moveInput pointerRx)
+                        (fun (r, up, ev) -> hvInputProc r up 5 ev)) then false
+            else
+                kWr64 (vioSlot vm 4) (VIO_KIND * 1<bytes>) 1L
+                kWr64 (vioSlot vm 5) (VIO_KIND * 1<bytes>) 2L
+                let wire owner =
+                    let port = gpuBindPort graphics owner
+                    let k = endpointMoveSend keys owner false
+                    let p = endpointMoveSend pointer owner false
+                    if gpuPortAvailable port && int64 k <> 0L && int64 p <> 0L then Some (port, k, p, width, height, acpiPower)
+                    else None
+                vmStartBackendWired vm 3 16 10 2 2L "hv-gpu" wire
+                    (fun (r, up, (port, k, p, w, h, power)) -> hvGpuProc r up 3 port k p w h power)
+        if ok then
+            kWr32 (vioSlot vm 3) ((VIO_CFG + 8) * 1<bytes>) 1
+            putS "[HV] virtio-gpu + keyboard + tablet\n"
+        else
+            if int64 keysCtl <> 0L then endpointRevoke keysCtl |> ignore
+            if int64 pointerCtl <> 0L then endpointRevoke pointerCtl |> ignore
+            gpuClosePort graphics
+        ok
+
+let private vmAddDevices (vm: KPtr) (disk: HvDiskPort option) (network: NdPort) agent =
+    let id = int (kRd64 vm (VM_ID * 1<bytes>))
+    let console =
+        match agent with
+        | None -> vmStartBackend vm 0 3 5 2 0L "hv-console" id (fun (r, up, vmId) -> hvConProc r up 0 vmId)
+        | Some (grant, server) ->
+            let wire child =
+                match server with
+                | None -> Some (grant, None)
+                | Some port ->
+                    match hvAgentMoveServer port child false with
+                    | Some bound -> Some (grant, Some bound)
+                    | None -> None
+            vmStartBackendWired vm 0 3 5 2 0L "hv-agent" wire
+                (fun (r, up, (g, port)) -> hvAgentConProc r up 0 g port)
+    if not console then false
+    else
+        // VIRTIO_BLK_F_FLUSH (9); capacity in 512-byte sectors.
+        let blkOk =
+            match disk with
+            | Some backing ->
+                vmStartBackendWired vm 1 2 6 1 (1L <<< 9) "hv-block" (fun child -> hvDiskMove backing child false)
+                    (fun (r, up, port) -> hvBlkDevProc r up 1 port)
+            | None -> vmStartBackend vm 1 2 6 1 (1L <<< 9) "hv-block" HV_BLK_SECTORS (fun (r, up, sectors) -> hvBlkProc r up 1 sectors)
+        if not blkOk then false
+        else
+            kWr64 (vioSlot vm 1) (VIO_CFG * 1<bytes>) (match disk with Some port -> hvDiskCapacity port | None -> int64 HV_BLK_SECTORS)
+            if not (ndPortValid network) then true
+            elif not (vmStartBackendWired vm 2 1 7 2 (1L <<< 5) "hv-net"
+                        (fun child ->
+                            let port = ndMovePort network child false
+                            if ndPortValid port then Some port else None)
+                        (fun (r, up, port) -> hvNetProc r up 2 port)) then false
+            else
+                let nc = kAdd (vioSlot vm 2) (VIO_CFG * 1<bytes>)
+                kWr32 nc 0<bytes> ndGuestMacLo
+                kWr16 nc 4<bytes> (ndGuestMacHi (ndVmSubnet network))
+                true
+
+let private vmAddSound vm (port: HvSoundPort) =
+    if vmStartBackendWired vm hvSoundSlot hvSoundId hvSoundIrq 4 0L "hv-sound"
+            (fun child -> hvSoundMove port child false)
+            (fun (ring, up, grant) -> hvSoundProc ring up hvSoundSlot grant) then
+        let config = kAdd (vioSlot vm hvSoundSlot) (VIO_CFG * 1<bytes>)
+        kWr32 config 4<bytes> (hvSoundStreams port)
+        true
+    else false
+
+let private vmInitViommu (vm: KPtr) desktop net =
+    let mask = 3 ||| (if net then 4 else 0) ||| (if desktop then 56 else 0)
+    viommuInit vm mask && hvGuestMemEnableIommu vm
+
+let private vmAddViommu (vm: KPtr) =
+    let writers = Array.create 6 0L<procidentity>
+    for i in 0 .. int (kRd64 vm (VM_NUP * 1<bytes>)) - 1 do
+        let worker = vmWorker vm i
+        let slot = kRd32 worker 12<bytes>
+        if slot >= 0 && slot < writers.Length then writers.[slot] <- kRd64 worker 0<bytes> * 1L<procidentity>
+    if vmStartBackend vm viommuSlot 23 13 2 viommuFeatures "hv-iommu" writers (fun (r, up, senders) -> hvViommuProc r up senders) then
+        viommuConfigure vm
+        true
+    else false
+
+// Composition runs after the backend slots are installed, before guest entry.
+let vmInitPci (vm: KPtr) (bridgeXhci: bool) =
+    pciReset vm
+    let mutable slot = 0
+    while slot < PCI_SLOTS do
+        if vmVirtioPciPresent vm slot then vPciVirtioInit vm slot
+        slot <- slot + 1
+    HvXhci.xhciInit vm
+    if bridgeXhci then pciPlaceBehindBridge vm 6
+
+// All vCPUs are parked. Fence every backend before reusing guest RAM.
+let vmResetPlatform (vm: KPtr) =
+    let mutable i = 0
+    let mutable ok = true
+    while i < VIRTIO_SLOTS && ok do
+        if vmVirtioPciPresent vm i then
+            ok <- if pciEnabled vm then vPciVirtioDeviceReset vm i else vioReset vm i
+        i <- i + 1
+    if ok then
+        if pciEnabled vm then
+            HvXhci.xhciReset vm
+            pciResetBus vm
+        vIoapicReset vm
+        hvAcpiReset (vmAcpi vm)
+        kWr32 vm vmProbeOffset 0
+        vPitReset vm
+        vUartReset vm
+        kWr64 vm (VM_PICMASK * 1<bytes>) 0xFFFFL
+        kWr64 vm (VM_LINELEN * 1<bytes>) 0L
+        kWr64 vm (VM_FLAGS * 1<bytes>) (kRd64 vm (VM_FLAGS * 1<bytes>) &&& ~~~(VM_PROMPT ||| VM_SYNC_ACK))
+        kWr64 vm (VM_STATE * 1<bytes>) 0L
+    ok
+
+let private vmLoadTestPayload (vm: KPtr) media =
+    let len = hvBootFileSize media HvBootFile.TestPayload
+    if vmBootCopy vm media HvBootFile.TestPayload 0<bytes> len (int64 HV_TEST_GPA) then
+        vmBuildBootTables vm
+        1
+    else
+        putS "[HV] invalid test payload\n"
+        0
+
+let vmLoad (vm: KPtr) (boot: HvBootInput) : int =
+    if boot.Mode = 1 then
+        if hvHasTestPayload boot.Media then vmLoadTestPayload vm boot.Media
+        else
+            vmLoadTestGuest vm
+            1
+    else vmLoadLinux vm boot
+
+// ============================================================================
+// vCPU proc
+// ============================================================================
+
+let vmDump (vm: KPtr) (v: KPtr) (why: string) =
+    putS "[HV] stop: "
+    putS why
+    putS " vcpu="
+    putd (int (kRd64 v (VC_ID * 1<bytes>)))
+    putS " exit="
+    putd (int (kRd64 v (VC_EXIT * 1<bytes>)))
+    putS " raw="
+    putxL (kRd64 v (VC_RAW * 1<bytes>))
+    putS " q1="
+    putxL (kRd64 v (VC_Q1 * 1<bytes>))
+    putS " q2="
+    putxL (kRd64 v (VC_Q2 * 1<bytes>))
+    putS " rip="
+    putxL (hvRip v)
+    putS " cr0="
+    putxL (hvCr0 v)
+    putS " cr3="
+    putxL (hvCr3 v)
+    putS " efer="
+    putxL (hvEfer v)
+    putS " exits="
+    putxL (kRd64 v (VC_EXITS * 1<bytes>))
+    nl ()
+
+// Handle one exit. Returns 0 to continue, 1 to stop the VM.
+let vmHandleExit (vm: KPtr) (v: KPtr) (code: int) : int =
+    if code = HX_IO then
+        hvHandleIo vm v
+        0
+    elif code = HX_HLT then
+        hvUartTxFlush vm v
+        hvSkip v
+        kWr64 v (VX_HALTED * 1<bytes>) 1L
+        0
+    elif code = HX_PAUSE then
+        // Retire the intercepted PAUSE before yielding to the peer it waits for.
+        hvSkip v
+        kWr64 v (VX_YIELD * 1<bytes>) 1L
+        0
+    elif code = HX_INTR || code = HX_PREEMPT || code = HX_NMI then 0
+    elif code = HX_IRQWIN then
+        hvIrqWindow v 0
+        0
+    elif code = HX_RDMSR then
+        if hvRdmsr vm v (kRd32 v (VC_Q1 * 1<bytes>)) = 1 then hvSkip v else hvInjectGp v
+        0
+    elif code = HX_WRMSR then
+        if hvWrmsr vm v (kRd32 v (VC_Q1 * 1<bytes>)) = 1 then hvSkip v else hvInjectGp v
+        0
+    elif code = HX_CPUID then
+        hvCpuidEmulate vm v
+        hvSkip v
+        0
+    elif code = HX_NPF then
+        if hvHandleNpf vm v = 1 then 0
+        else
+            vmDump vm v "mmio"
+            1
+    elif code = HX_XSETBV then
+        let x = (hvGpr v GR_RAX &&& 0xFFFFFFFFL) ||| ((hvGpr v GR_RDX &&& 0xFFFFFFFFL) <<< 32)
+        let sup = kRd64 v (VC_HXCR0 * 1<bytes>)
+        if hvGpr v GR_RCX &&& 0xFFFFFFFFL <> 0L || x &&& 1L = 0L || x &&& ~~~sup <> 0L || (x &&& 4L <> 0L && x &&& 2L = 0L) then hvInjectGp v
+        else
+            hvSetXcr0 v x
+            hvSkip v
+        0
+    elif code = HX_VMCALL then
+        hvSetGpr v GR_RAX (-1000L)
+        hvSkip v
+        0
+    elif code = HX_UD then
+        hvInjectUd v
+        0
+    elif code = HX_INVD then
+        hvSkip v
+        0
+    elif code = HX_SHUTDOWN then
+        vmDump vm v "triple fault"
+        1
+    else
+        vmDump vm v "unhandled exit"
+        1
+
+// Power-on state of this vCPU (loaded): BSP runs, APs wait for SIPI
+let vmResetVcpu (vs: KPtr) (v: KPtr) (i: int) =
+    hvVcpuResetState v
+    kWr64 v (VX_HALTED * 1<bytes>) (int64 0)
+    kWr64 v (VX_KVMCLK * 1<bytes>) 0L
+    kWr64 v (VX_SIPI * 1<bytes>) (int64 0)
+    kWr64 v (VX_YIELD * 1<bytes>) 0L
+    kWr32 v (VX_UART_TX * 1<bytes>) 0
+    kWr64 v (VX_POWER * 1<bytes>) (int64 (-1))
+    kWr64 v (VX_RUNSTATE * 1<bytes>) (int64 (if i = 0 then 0 else 1))
+    vLapicReset (vmLapic vs i) i (if i = 0 then 1 else 0)
+
+// Off = waiting for SIPI, stopped, or halted with interrupts disabled.
+// Reported to the VMM on every change (it powers the guest off when all are).
+let vcPower (vs: KPtr) (v: KPtr) (i: int) =
+    let rs = (int (kRd64 v (VX_RUNSTATE * 1<bytes>)))
+    let off =
+        if rs <> 0 then 1
+        elif (int (kRd64 v (VX_HALTED * 1<bytes>))) = 1 && hvRflags v &&& 0x200L = 0L then 1
+        else 0
+    if off <> (int (kRd64 v (VX_POWER * 1<bytes>))) then
+        kWr64 v (VX_POWER * 1<bytes>) (int64 off)
+        hvVcpuSend vs v (HVM_POWER ||| (off <<< 8) ||| (i <<< 12))
+
+// Pending SIPI and halt wake-up (loaded)
+let vcPoll (vs: KPtr) (v: KPtr) (la: KPtr) =
+    let sipi = (int (kRd64 v (VX_SIPI * 1<bytes>)))
+    if sipi <> 0 then
+        hvVcpuResetState v
+        hvSetupRealMode v ((sipi - 1) <<< 8) 0
+        kWr64 v (VX_SIPI * 1<bytes>) (int64 0)
+        kWr64 v (VX_RUNSTATE * 1<bytes>) (int64 0)
+        kWr64 v (VX_HALTED * 1<bytes>) (int64 0)
+    if (int (kRd64 v (VX_RUNSTATE * 1<bytes>))) = 0 && (int (kRd64 v (VX_HALTED * 1<bytes>))) = 1 then
+        if vLapicPending la >= 0 && hvRflags v &&& 0x200L <> 0L then kWr64 v (VX_HALTED * 1<bytes>) (int64 0)
+
+// Translate the guest device deadline, not the scheduler's host deadline.
+let vcEnter (vs: KPtr) (v: KPtr) (la: KPtr) (sliceEnd: int64<tsc>) =
+    let dl = kRd64 la (LA_DEADLINE * 1<bytes>)
+    let offset = vmClockOffset vs
+    let lim = if dl = 0L then sliceEnd else min sliceEnd ((dl - offset) * 1L<tsc>)
+    if lim > cycles () then
+        hvVcpuSetTscOffset v offset
+        vmInjectPending vs v
+        let code = hvVcpuRun v lim
+        let stop =
+            if code = HX_FAIL then
+                vmDump vs v "VM entry failed"
+                1
+            else vmHandleExit vs v code
+        if stop = 1 then
+            kWr64 v (VX_RUNSTATE * 1<bytes>) 2L
+            if kRd64 vs (VM_STOPPING * 1<bytes>) = 0L then kWr64 vs (VM_STOPPING * 1<bytes>) 1L
+            hvVcpuSend vs v (HVM_CRASH ||| ((int (kRd64 v (VC_ID * 1<bytes>))) <<< 12))
+
+// Wait time (TSC ticks, at most 100 ms) until a deadline; 0 = due
+let hvWaitTicks (hz: int64) (dl: int64) (now: int64) : int64 =
+    if dl = 0L then hz / 10L elif dl <= now then 0L elif dl - now > hz / 10L then hz / 10L else dl - now
+
+// Sleep until a message or this vCPU's LAPIC deadline (unloaded meanwhile)
+let vcSleep (vs: KPtr) (v: KPtr) (la: KPtr) =
+    hvVcpuPut v
+    let t = hvWaitTicks (vmHz vs) (kRd64 la (LA_DEADLINE * 1<bytes>)) (vmClockNow vs)
+    if t > 0L then
+        let us = max 1L (t * 1000000L / vmHz vs)
+        let r = syncUntil (Recv (int (kRd64 v (VX_RING * 1<bytes>)))) (deadlineInUs (us * 1L<us>))
+        if r = RING_CLOSED then kWr64 vs (VM_STOPPING * 1<bytes>) 2L
+        elif r <> NOT_READY then hvVcpuOnMsg vs v r
+    hvVcpuReload v
+
+// Snapshots precede freeze and park acknowledgements on this worker's ring.
+let hvVcpuStats (vs: KPtr) (v: KPtr) =
+    let mutable reason = 1
+    while reason < HX_REASON_COUNT do
+        let mutable count = hvVcpuExitReason v reason
+        let mutable part = 0
+        while count <> 0L do
+            hvVcpuSend vs v (HVM_EXIT_STATS ||| (reason <<< 20) ||| (part <<< 18) ||| (int count &&& HV_STAT_FRAGMENT))
+            count <- int64 (uint64 count >>> 18)
+            part <- part + 1
+        reason <- reason + 1
+
+// The offset message can also arrive while parked, when a paused guest
+// was reset rather than resumed. In either case it precedes guest entry.
+let private vcAcceptThaw (vs: KPtr) (m: int) =
+    let thaw = msgSize m = HV_THAW_BYTES
+    if thaw then vmClockSetOffset vs (kRd64 (msgPayloadK m) 0<bytes>)
+    msgRelease m
+    if thaw then
+        let up = int (kRd64 vs (VM_RING * 1<bytes>))
+        if not (hvSendBound up HVM_THAWED) then kWr64 vs (VM_STOPPING * 1<bytes>) 2L
+    thaw
+
+let private vcFreeze (vs: KPtr) (v: KPtr) (down: int) =
+    // Finish the current exit (including any synchronous I/O), publish
+    // pending output and relinquish the hardware before acknowledging.
+    hvUartTxFlush vs v
+    hvVcpuPut v
+    hvVcpuStats vs v
+    let up = int (kRd64 vs (VM_RING * 1<bytes>))
+    if not (hvSendBound up HVM_FROZEN) then kWr64 vs (VM_STOPPING * 1<bytes>) 2L
+    let mutable frozen = true
+    let command = Recv down
+    while frozen && kRd64 vs (VM_STOPPING * 1<bytes>) = 0L do
+        let x = syncUntil command deadlineNever
+        let m = hvRingUnpack x
+        if m <> 0 then frozen <- not (vcAcceptThaw vs m)
+        else hvVcpuOnMsg vs v x
+    kWr32 v VX_FREEZE_REQ 0
+    if kRd64 vs (VM_STOPPING * 1<bytes>) = 0L then hvVcpuReload v
+
+// Run until the VMM parks this vCPU (or tells it to exit)
+let vcLoop (vs: KPtr) (v: KPtr) =
+    let i = (int (kRd64 v (VC_ID * 1<bytes>)))
+    let hz = vmHz vs
+    let quantum = (hz / 500L) * 1L<tsc>       // 2 ms on the host CPU, then yield
+    let la = vmLapic vs i
+    let down = (int (kRd64 v (VX_RING * 1<bytes>)))
+    let mutable sliceEnd = cycles () + quantum
+    // scheduling health: the longest gap between two passes of this loop
+    let mutable prevTop = int64 (cycles ())
+    let mutable maxGap = 0L
+    while (int (kRd64 vs (VM_STOPPING * 1<bytes>))) = 0 do
+        let top = int64 (cycles ())
+        if top - prevTop > maxGap then maxGap <- top - prevTop
+        if top - prevTop > hz then
+            putS "[HV] vcpu "
+            putd i
+            putS " was not run for "
+            putd (int ((top - prevTop) / (hz / 1000L)))
+            putS " ms\n"
+        prevTop <- top
+        // Bounded sampling prevents a refilling peer from starving guest entry.
+        let mutable remaining = 32
+        while remaining > 0 && cycles () < sliceEnd do
+            let x = ringTryRead down
+            if x = NOT_READY then remaining <- 0
+            else
+                hvVcpuOnMsg vs v x
+                remaining <- if x = RING_CLOSED then 0 else remaining - 1
+        if kRd64 vs (VM_STOPPING * 1<bytes>) = 0L then
+            if kRd32 v VX_FREEZE_REQ <> 0 then
+                vcFreeze vs v down
+                prevTop <- int64 (cycles ())
+                sliceEnd <- cycles () + quantum
+            else
+                vcPoll vs v la
+                let _ = vLapicTimerTick la (vmClockNow vs)
+                vcPoll vs v la
+                vcPower vs v i
+                if kRd64 vs (VM_STOPPING * 1<bytes>) = 0L && kRd32 v VX_FREEZE_REQ = 0 then
+                    if (int (kRd64 v (VX_RUNSTATE * 1<bytes>))) = 0 && (int (kRd64 v (VX_HALTED * 1<bytes>))) = 0 then
+                        vcEnter vs v la sliceEnd
+                        if kRd64 vs (VM_STOPPING * 1<bytes>) = 0L &&
+                           (kRd64 v (VX_YIELD * 1<bytes>) = 1L || cycles () >= sliceEnd) then
+                            kWr64 v (VX_YIELD * 1<bytes>) 0L
+                            hvUartTxFlush vs v
+                            hvVcpuPut v
+                            yield_ ()
+                            hvVcpuReload v
+                            sliceEnd <- cycles () + quantum
+                    else
+                        vcSleep vs v la
+                        sliceEnd <- cycles () + quantum
+    hvUartTxFlush vs v
+    hvVcpuPut v
+    if maxGap > hz / 10L then
+        putS "[HV] vcpu "
+        putd i
+        putS " longest gap between runs="
+        putd (int (maxGap / (hz / 1000L)))
+        putS " ms\n"
+
+type private VcpuBoot =
+    { Index: int; Vendor: int64; HostCpu: int; Access: GuestDmaView; Count: int; Hz: int64; Boot: int64
+      Up: int; Down: int; VmId: int64; Flags: int64 }
+
+let private hvVcpuInitVs (vs: KPtr) (pm: VcpuBoot) =
+    kZero vs (VM_PAGES * pageBytes)
+    kWr64 vs (VM_VENDOR * 1<bytes>) pm.Vendor
+    hvGuestMemSetCpuView vs pm.Access
+    kWr64 vs (VM_NVCPU * 1<bytes>) (int64 pm.Count)
+    kWr64 vs (VM_TSCHZ * 1<bytes>) pm.Hz
+    kWr64 vs (VM_BOOTTSC * 1<bytes>) pm.Boot
+    kWr64 vs (VM_RING * 1<bytes>) (int64 pm.Up)
+    kWr64 vs (VM_ID * 1<bytes>) pm.VmId
+    kWr64 vs (VM_FLAGS * 1<bytes>) pm.Flags
+
+
+let private hvVcpuProc (pm: VcpuBoot) =
+    let i = pm.Index
+    if cpuIndex () <> pm.HostCpu then kernelPanic "VMM: wrong vCPU affinity"
+    let up = pm.Up
+    let down = pm.Down
+    let vs = pageAllocContiguousK VM_PAGES
+    let mutable v = kptrNull
+    if not (kIsNull vs) then
+        hvVcpuInitVs vs pm
+        v <- hvGuestMemVcpuAlloc vs i
+    let mutable ok = 0
+    if not (kIsNull v) then
+        kWr64 v (VX_RING * 1<bytes>) (int64 down)
+        kWr64 v (VX_RUNSTATE * 1<bytes>) (int64 2)
+        if hvVcpuLoad v = 0 then putS "[HV] cannot enable virtualization on this CPU\n"
+        else
+            hvVcpuPut v
+            ok <- 1
+    else putS "[HV] vCPU alloc failed\n"
+    let started = hvSendBound up (if ok = 1 then HVM_PARKED else HVM_CRASH)
+    let mutable alive = if started then ok else 0
+    while alive = 1 do
+        let st = int (kRd64 vs (VM_STOPPING * 1<bytes>))
+        if st = 2 then alive <- 0
+        elif st >= 0x100 then
+            kWr64 vs (VM_STOPPING * 1<bytes>) (int64 0)
+            hvVcpuReload v
+            vmResetVcpu vs v i
+            hvVcpuResetExitStats v
+            if i = 0 then vmEntryRegs v (st &&& 0xFF)
+            vcLoop vs v
+            kWr32 v VX_FREEZE_REQ 0
+            hvVcpuStats vs v
+            kWr64 v (VX_RUNSTATE * 1<bytes>) (int64 2)
+            if (int (kRd64 vs (VM_STOPPING * 1<bytes>))) = 1 then kWr64 vs (VM_STOPPING * 1<bytes>) (int64 0)
+            hvVcpuSend vs v HVM_PARKED
+        else
+            let r = syncUntil (Recv down) deadlineNever
+            let m = hvRingUnpack r
+            if m <> 0 then vcAcceptThaw vs m |> ignore
+            elif r <> NOT_READY then hvVcpuOnMsg vs v r
+    if not (kIsNull v) then hvVcpuFree v
+    if not (kIsNull vs) then
+        let mutable p = 0
+        while p < VM_PAGES do
+            pageFreeK (kAdd vs ((p * 4096) * 1<bytes>))
+            p <- p + 1
+    hvSendBound up HVM_GONE |> ignore
+
+// ============================================================================
+// VMM proc
+// ============================================================================
+
+// VMM: serve one request from a vCPU proc.
+let private vmServe (vm: KPtr) (source: int) (m: int) =
+    let payload = msgPayloadK m
+    let kind = msgReadI64 m 0
+    let addr = kRd64 payload 8<bytes>
+    let size = msgReadI64 m 16
+    let value = kRd64 payload 24<bytes>
+    let isW = msgReadI64 m 32
+    let rip = kRd64 payload 48<bytes>
+    let mutable r = hvSizeMask size
+    if kind = HVR_PIO then
+        if isW <> 0 then
+            if kRd64 vm (VM_STATE * 1<bytes>) = 0L then hvIoWrite vm (int addr) size (int value)
+        else r <- hvIoRead vm (int addr) size
+    elif kind = HVR_MMIO then
+        if isW = 0 then r <- hvMmioRead vm addr size rip
+        elif kRd64 vm (VM_STATE * 1<bytes>) = 0L then hvMmioWrite vm addr size value rip
+    elif kind = HVR_UARTACK then
+        kWr64 vm ((VM_UART + 56) * 1<bytes>) 0L
+        vUartUpdateIrq vm
+    elif kind = HVR_UART_CONFIG then vUartWrite vm (int addr) (int value)
+    if isW = 1 then msgRelease m
+    else
+        kWr64 payload 56<bytes> r
+        let reply = kRd32 (vmWorker vm source) 8<bytes>
+        // A failed retirement must park the writer before it can resume
+        // the guest with old backend work still outstanding.
+        let parked =
+            isW <> HV_WRITE_FENCED || kRd64 vm (VM_STATE * 1<bytes>) = 0L ||
+            hvSendBound reply HVM_PARK
+        if not parked || not (hvSendBound reply (hvRingPack m)) then
+            msgRelease m
+            kWr64 vm (VM_STATE * 1<bytes>) 3L
+
+// One message from an up ring (vCPU or backend)
+// A vCPU's posted writes must reach the devices before another vCPU's read
+// that the guest ordered after them (e.g. under the 8250 port lock). Defer
+// reads for a snapshot pass across the up rings. Each deferred entry retains
+// both the message and its authenticated worker index.
+let VM_RDQ = 0x2F00
+let VM_RDQMAX = 16
+
+// VMM-owner state. Acknowledgement bits identify worker up rings, not PIDs,
+// timer samples, or guest-provided identifiers.
+let private VP_PHASE = 0xE000<bytes>
+let private VP_ACK = 0xE004<bytes>
+let private VP_THAW_MSG = 0xE008<bytes>  // one unsent message handle per vCPU
+let private vpIdle = 0
+let private vpRunning = 1
+let private vpFreezing = 2
+let private vpFrozen = 3
+let private vpThawing = 4
+
+let private vmPauseAck (vm: KPtr) (source: int) (x: int) =
+    let phase = kRd32 vm VP_PHASE
+    if phase = vpFreezing || phase = vpThawing then
+        let freezing = phase = vpFreezing
+        let expected =
+            if source < int (kRd64 vm (VM_NVCPU * 1<bytes>)) then
+                x = (if freezing then HVM_FROZEN else HVM_THAWED)
+            else
+                let code = if freezing then VIO_CODE_FROZEN else VIO_CODE_THAWED
+                x &&& 0xFF00 = (code ||| VIO_PAUSE_VM)
+        if expected then kWr32 vm VP_ACK (kRd32 vm VP_ACK ||| (1 <<< source))
+
+// A vCPU fault is recoverable only once PARK has completed. Keep it
+// distinct from a broken worker ring, failed barrier or backend fault.
+let private vmGuestFaulted = 4L
+
+let vmOnUp (vm: KPtr) (source: int) (x: int) =
+    let slot = kRd32 (vmWorker vm source) 12<bytes>
+    let bit = 1 <<< source
+    let m = hvRingUnpack x
+    if x = RING_CLOSED then
+        kWr32 vm VM_UP_CLOSED (kRd32 vm VM_UP_CLOSED ||| bit)
+        kWr64 vm (VM_STATE * 1<bytes>) 3L
+    elif m <> 0 then
+        if slot >= 0 || msgSize m <> 64 then msgRelease m
+        else
+            let n = int (kRd64 vm (VM_RDQ * 1<bytes>))
+            if msgReadI64 m 32 <> 0 || n >= VM_RDQMAX then vmServe vm source m
+            else
+                let entry = kAdd vm ((VM_RDQ + 8 + n * 8) * 1<bytes>)
+                kWr32 entry 0<bytes> m
+                kWr32 entry 4<bytes> source
+                kWr64 vm (VM_RDQ * 1<bytes>) (int64 (n + 1))
+    elif slot >= 0 then
+        let kind = x &&& 0xF000
+        if x &&& 15 = slot && (kind = VIO_CODE_FROZEN || kind = VIO_CODE_THAWED) then vmPauseAck vm source x
+        elif kRd64 vm (VM_STATE * 1<bytes>) = 0L then
+            if slot = 3 && x = (HVM_ACPI_POWER ||| slot) then hvAcpiPowerButton vm |> ignore
+            elif x &&& 15 = slot && (kind = VIO_CODE_IRQ || kind = VIO_CODE_CFG) then vPciVirtioBackendEvent vm x
+    elif x = HVM_FROZEN || x = HVM_THAWED then vmPauseAck vm source x
+    elif x &&& HVM_EXIT_STATS <> 0 then
+        let reason = (x >>> 20) &&& 31
+        if int64 source < kRd64 vm (VM_NVCPU * 1<bytes>) && reason > 0 && reason < HX_REASON_COUNT then
+            let shift = ((x >>> 18) &&& 3) * 18
+            let p = vmExitStats vm
+            let off = vmExitStatOff source reason
+            let mask = int64 HV_STAT_FRAGMENT <<< shift
+            let bits = int64 (x &&& HV_STAT_FRAGMENT) <<< shift
+            kWr64 p off ((kRd64 p off &&& ~~~mask) ||| bits)
+    elif x &&& HVM_UART_TX <> 0 then vUartTx vm x
+    else
+        let k = x &&& 0xF0000
+        if k = HVM_EOI then vIoapicEoi vm (x &&& 0xFF)
+        elif k = HVM_UART_WRITE then vUartWrite vm ((x >>> 8) &&& 7) (x &&& 0xFF)
+        elif k = HVM_POWER then
+            let old = kRd64 vm (VM_POWEROFF * 1<bytes>)
+            kWr64 vm (VM_POWEROFF * 1<bytes>) (if (x >>> 8) &&& 1 = 1 then old ||| int64 bit else old &&& ~~~(int64 bit))
+        elif k = HVM_IPI then
+            let tgt = (x >>> 12) &&& 15
+            let mode = (x >>> 8) &&& 7
+            let vec = x &&& 0xFF
+            if int64 tgt < kRd64 vm (VM_NVCPU * 1<bytes>) then
+                if mode = 0 || mode = 1 then vmDown vm tgt (HVM_IRQ ||| vec)
+                elif mode = 5 then vmDown vm tgt HVM_INIT
+                elif mode = 6 then vmDown vm tgt (HVM_SIPI ||| vec)
+        elif k = HVM_CRASH then
+            let state = kRd64 vm (VM_STATE * 1<bytes>)
+            let fault = if state = 0L || state = vmGuestFaulted then vmGuestFaulted else 3L
+            kWr64 vm (VM_STATE * 1<bytes>) fault
+            kWr64 vm (VM_POWEROFF * 1<bytes>) (kRd64 vm (VM_POWEROFF * 1<bytes>) ||| int64 bit)
+        elif k = HVM_PARKED then kWr64 vm (VM_PARKED * 1<bytes>) (kRd64 vm (VM_PARKED * 1<bytes>) ||| int64 bit)
+
+// A continuously refilled serial ring must not starve other devices or
+// the VMM's CPU. In the read fence only drain writes already published
+// when each ring is sampled, never wait for a producer to become idle.
+let vmDrainRound (vm: KPtr) (fence: bool) =
+    let n = int (kRd64 vm (VM_NUP * 1<bytes>))
+    let mutable c = 0
+    let mutable k = 0
+    while k < n do
+        let r = vmUp vm k
+        let mutable left =
+            if kRd32 vm VM_UP_CLOSED &&& (1 <<< k) <> 0 then 0
+            elif fence then ringUsed r
+            else 32
+        while left > 0 do
+            let x = ringTryRead r
+            if x = NOT_READY then left <- 0
+            else
+                vmOnUp vm k x
+                c <- c + 1
+                left <- if x = RING_CLOSED then 0 else left - 1
+                if c % 32 = 0 then yield_ ()
+        k <- k + 1
+    c
+
+let vmDrainUp (vm: KPtr) : int =
+    let c = vmDrainRound vm false
+    let q = int (kRd64 vm (VM_RDQ * 1<bytes>))
+    if q = 0 then c
+    else
+        let fenced = vmDrainRound vm true
+        let mutable j = 0
+        while j < q do
+            let entry = kAdd vm ((VM_RDQ + 8 + j * 8) * 1<bytes>)
+            vmServe vm (kRd32 entry 4<bytes>) (kRd32 entry 0<bytes>)
+            j <- j + 1
+        // Reads received during this fence need a fence of their own.
+        let tail = int (kRd64 vm (VM_RDQ * 1<bytes>)) - q
+        j <- 0
+        while j < tail do
+            kWr64 vm ((VM_RDQ + 8 + j * 8) * 1<bytes>) (kRd64 vm ((VM_RDQ + 8 + (q + j) * 8) * 1<bytes>))
+            j <- j + 1
+        kWr64 vm (VM_RDQ * 1<bytes>) (int64 tail)
+        c + fenced + q
+
+// Sleep until any up ring has a message, or t TSC ticks. The event is built
+// per call (it lives in this proc's GC heap).
+let vmWaitUp (vm: KPtr) (t: int64) =
+    let n = int (kRd64 vm (VM_NUP * 1<bytes>))
+    let mutable source = 0
+    let fromRing i = Wrap (Recv (vmUp vm i), fun x -> source <- i; x)
+    let mutable e = Never
+    let mutable k = 0
+    while k < n do
+        if kRd32 vm VM_UP_CLOSED &&& (1 <<< k) = 0 then e <- Choose (fromRing k, e)
+        k <- k + 1
+    let delayUs = (t + int64 tscPerUs - 1L) / int64 tscPerUs
+    let r = syncUntil e (deadlineInUs (delayUs * 1L<us>))
+    if r <> NOT_READY then vmOnUp vm source r
+
+let private vmWaitVcpus (vm: KPtr) (all: int64) =
+    let hz = vmHz vm
+    let deadline = deadlineInMs 5000L<ms>
+    while kRd64 vm (VM_PARKED * 1<bytes>) <> all && kRd64 vm (VM_STATE * 1<bytes>) = 0L &&
+          not (deadlinePassed deadline) do
+        if vmDrainUp vm = 0 then vmWaitUp vm (hz / 100L)
+    kRd64 vm (VM_PARKED * 1<bytes>) = all && kRd64 vm (VM_STATE * 1<bytes>) = 0L
+
+let private vpMessageOffset i = VP_THAW_MSG + i * 4<bytes>
+
+// Keep serving outstanding vCPU requests and backend completions while
+// waiting. In particular a vCPU may need its MMIO response before it can
+// leave the exit handler and acknowledge FREEZE.
+let private vmPauseBarrier (vm: KPtr) (targets: int) (thaw: bool) (deadline: Deadline) =
+    let n = int (kRd64 vm (VM_NVCPU * 1<bytes>))
+    let workers = int (kRd64 vm (VM_NUP * 1<bytes>))
+    let mutable unsent = targets
+    while kRd32 vm VP_ACK &&& targets <> targets && kRd64 vm (VM_STATE * 1<bytes>) = 0L &&
+          not (deadlinePassed deadline) do
+        let mutable i = n
+        let mutable count = 0
+        while count < workers && unsent <> 0 do
+            if i = workers then i <- 0
+            let bit = 1 <<< i
+            if unsent &&& bit <> 0 then
+                let cmd =
+                    if i >= n then (if thaw then VIO_CODE_THAW else VIO_CODE_FREEZE) ||| VIO_PAUSE_VM
+                    elif thaw then hvRingPack (kRd32 vm (vpMessageOffset i))
+                    else HVM_FREEZE
+                let down = kRd32 (vmWorker vm i) 8<bytes>
+                let sent = ringTryWriteWake down cmd
+                if sent = RING_CLOSED then kWr64 vm (VM_STATE * 1<bytes>) 3L
+                elif sent = 1 then
+                    unsent <- unsent &&& ~~~bit
+                    if i < n && thaw then kWr32 vm (vpMessageOffset i) 0
+            i <- i + 1
+            count <- count + 1
+        if vmDrainUp vm = 0 && kRd32 vm VP_ACK &&& targets <> targets then vmWaitUp vm (vmHz vm / 1000L)
+    kRd32 vm VP_ACK &&& targets = targets && kRd64 vm (VM_STATE * 1<bytes>) = 0L
+
+let private vmPauseFailed (vm: KPtr) (why: string) =
+    putS "[HV] worker "
+    putS why
+    putS " barrier failed\n"
+    kWr64 vm (VM_STATE * 1<bytes>) 3L
+    kWr32 vm VP_PHASE vpIdle
+    false
+
+// Local to the VM owner, not a capability that may be sent to a manager.
+// A successful return fences all guest entry and guest-memory backend work.
+let vmFreeze (vm: KPtr) : bool =
+    let phase = kRd32 vm VP_PHASE
+    if kRd64 vm (VM_STATE * 1<bytes>) <> 0L then false
+    elif phase = vpFrozen then true
+    elif phase <> vpRunning then false
+    else
+        let cpus = (1 <<< int (kRd64 vm (VM_NVCPU * 1<bytes>))) - 1
+        let workers = (1 <<< int (kRd64 vm (VM_NUP * 1<bytes>))) - 1
+        let deadline = deadlineInMs 5000L<ms>
+        kWr32 vm VP_PHASE vpFreezing
+        kWr32 vm VP_ACK 0
+        // Stop producers first. Device kicks already queued can complete;
+        // unsent transport work is retained for thaw.
+        if vmPauseBarrier vm cpus false deadline &&
+           vmPauseBarrier vm (workers &&& ~~~cpus) false deadline then
+            vmClockFreeze vm (int64 (cycles ()))
+            kWr32 vm VP_PHASE vpFrozen
+            true
+        else vmPauseFailed vm "freeze"
+
+let private vmResumeWorkers (vm: KPtr) (targets: int) =
+    let n = int (kRd64 vm (VM_NVCPU * 1<bytes>))
+    let mutable allocated = 0
+    let mutable space = true
+    while allocated < n && space do
+        let m = msgAllocScoped HV_THAW_BYTES
+        if m = 0 then space <- false
+        else
+            kWr32 vm (vpMessageOffset allocated) m
+            allocated <- allocated + 1
+    // Do not alter the paused clock or release a subset on allocation failure.
+    let mutable resumed = false
+    if space then
+        let offset = vmClockThaw vm (int64 (cycles ()))
+        let mutable i = 0
+        while i < n do
+            kWr64 (msgPayloadK (kRd32 vm (vpMessageOffset i))) 0<bytes> offset
+            i <- i + 1
+        kWr32 vm VP_PHASE vpThawing
+        kWr32 vm VP_ACK 0
+        // A resumed vCPU can immediately issue a PCI bus-master fence. Finish
+        // backend thaw first so that fence cannot consume a THAWED event.
+        let cpuMask = (1 <<< n) - 1
+        let deadline = deadlineInMs 5000L<ms>
+        resumed <- vmPauseBarrier vm (targets &&& ~~~cpuMask) true deadline &&
+                   vmPauseBarrier vm (targets &&& cpuMask) true deadline
+        if not resumed then vmPauseFailed vm "thaw" |> ignore
+    let mutable i = 0
+    while i < allocated do
+        let at = vpMessageOffset i
+        let m = kRd32 vm at
+        if m <> 0 then
+            msgRelease m
+            kWr32 vm at 0
+        i <- i + 1
+    resumed
+
+let vmThaw (vm: KPtr) : bool =
+    let phase = kRd32 vm VP_PHASE
+    if kRd64 vm (VM_STATE * 1<bytes>) <> 0L then false
+    elif phase = vpRunning then true
+    elif phase <> vpFrozen then false
+    elif vmResumeWorkers vm ((1 <<< int (kRd64 vm (VM_NUP * 1<bytes>))) - 1) then
+        kWr32 vm VP_PHASE vpRunning
+        true
+    else false
+
+// START once, then keep polling management in the VM-owner proc, including
+// while quiescent. A stop request can PARK a frozen vCPU without thawing it.
+let private vmRunCore (vm: KPtr) (boot: HvBootInput) (display: HvFbDisplay option) (poll: (KPtr -> unit) option) =
+    let mode = boot.Mode
+    let n = int (kRd64 vm (VM_NVCPU * 1<bytes>))
+    let all = int64 ((1 <<< n) - 1)
+    let hz = kRd64 vm (VM_TSCHZ * 1<bytes>)
+    let waitCap = if Option.isSome poll then hz / 100L elif Option.isSome display then hz / 16L else hz / 10L
+    kWr64 vm (VM_POWEROFF * 1<bytes>) 0L
+    vmResetExitStats vm
+    // A reset may leave the clock frozen and vCPUs parked. RESET already
+    // retired the old queues. Install the same offset on CPUs before START.
+    if not (vmClockFrozen vm) || vmResumeWorkers vm (int all) then
+        kWr64 vm (VM_PARKED * 1<bytes>) 0L
+        kWr32 vm VP_PHASE vpRunning
+        vmDownAll vm (HVM_START ||| mode)
+        let mutable stopping = false
+        let mutable parkDeadline = deadlineNever
+        let mutable parkPending = int all
+        let mutable finished = false
+        while not finished do
+            let served = vmDrainUp vm
+            if kRd64 vm (VM_STATE * 1<bytes>) = 0L then
+                match poll with
+                | Some step -> step vm
+                | None -> ()
+            let running = kRd32 vm VP_PHASE = vpRunning && kRd64 vm (VM_STATE * 1<bytes>) = 0L
+            let retryVirtio = running && vioFlush vm
+            let retryMsi = running && pciEnabled vm && hvMsiRetry vm
+            if running then
+                vmTick vm boot.Media
+                if pciEnabled vm then
+                    let flags = kRd64 vm (VM_FLAGS * 1<bytes>)
+                    if flags &&& VM_XHCI_TEST_READY <> 0L then
+                        kWr64 vm (VM_FLAGS * 1<bytes>) (flags &&& ~~~(VM_XHCI_TEST_ARM ||| VM_XHCI_TEST_READY))
+                        HvXhci.xhciKey vm 30 1
+                        HvXhci.xhciKey vm 30 0
+                    HvXhci.xhciPoll vm
+                vIoapicRetry vm
+                if kRd64 vm (VM_POWEROFF * 1<bytes>) = all then
+                    hvConsoleLineFlush vm
+                    putS "[HV] guest halted with interrupts off (power off)\n"
+                    kWr64 vm (VM_STATE * 1<bytes>) 1L
+            if kRd64 vm (VM_STATE * 1<bytes>) <> 0L then
+                if not stopping then
+                    stopping <- true
+                    parkDeadline <- deadlineInMs 5000L<ms>
+                let mutable i = 0
+                while i < n && parkPending <> 0 do
+                    let bit = 1 <<< i
+                    if parkPending &&& bit <> 0 && ringTryWriteWake (vmVcpu vm i) HVM_PARK = 1 then
+                        parkPending <- parkPending &&& ~~~bit
+                    i <- i + 1
+                if kRd64 vm (VM_PARKED * 1<bytes>) = all then finished <- true
+                elif deadlinePassed parkDeadline then
+                    // Reboot cannot reuse RAM without every vCPU parked.
+                    vmPauseFailed vm "park" |> ignore
+                    finished <- true
+            if not finished then
+                if running && not stopping then hvFbRefresh vm display
+                let dl = if running && not stopping then vmNextDeadline vm else 0L
+                let cap =
+                    if stopping || retryVirtio || retryMsi || (running && vIoapicPending vm <> 0) then hz / 1000L
+                    else waitCap
+                let t = if dl = 0L then cap else min cap (hvWaitTicks hz dl (vmClockNow vm))
+                if served = 0 && t > 0L then vmWaitUp vm t else yield_ ()
+    else
+        kWr64 vm (VM_STATE * 1<bytes>) 3L
+    kWr32 vm VP_PHASE vpIdle
+    // Exit reports precede PARKED on each up ring.
+    hvConsoleLineFlush vm
+
+let vmRunWithControl (vm: KPtr) (boot: HvBootInput) (display: HvFbDisplay option) (poll: KPtr -> unit) =
+    vmRunCore vm boot display (Some poll)
+
+let vmRun (vm: KPtr) (boot: HvBootInput) (display: HvFbDisplay option) =
+    vmRunCore vm boot display None
+
+// Standalone Linux claim: pause with the real console/block/net drivers
+// configured, check the clock while held, then let their I/O checks run.
+let vmRunPauseTest (vm: KPtr) (boot: HvBootInput) (display: HvFbDisplay option) =
+    let mutable stage = 0
+    let mutable until = deadlineNever
+    let mutable pausedAt = 0L
+    let driverReady vm slot = kRd64 (vioSlot vm slot) (VIO_STATUS * 1<bytes>) &&& 4L <> 0L
+    vmRunWithControl vm boot display (fun owner ->
+        if stage = 0 && driverReady owner 0 && driverReady owner 1 && driverReady owner 2 then
+            if vmFreeze owner then
+                pausedAt <- vmClockNow owner
+                until <- deadlineInMs 250L<ms>
+                putS "[HV] pause-test frozen\n"
+                stage <- 1
+            else kWr64 owner (VM_STATE * 1<bytes>) 3L
+        elif stage = 1 && deadlinePassed until then
+            if vmClockNow owner = pausedAt then
+                putS "[HV] pause-test releasing\n"
+                if vmThaw owner then
+                    putS "[HV] pause-test thawed\n"
+                    stage <- 2
+                else kWr64 owner (VM_STATE * 1<bytes>) 3L
+            else kWr64 owner (VM_STATE * 1<bytes>) 3L)
+
+// Guest execution has stopped. Consume a snapshot without issuing new I/O.
+let private vmDiscardWorkerMessages (r: int) =
+    let mutable left = ringUsed r
+    while left > 0 do
+        let m = hvRingUnpack (ringTryRead r)
+        if m <> 0 then msgRelease m
+        left <- left - 1
+
+// A GONE/FAILED message may be visible while its producer still accesses the
+// ring's waiter word. Only the scheduler can confirm that the exact worker
+// cannot touch the ring again. Drain up rings while trying to send EXIT; a
+// worker might be blocked publishing its final message, or have exited already.
+let private vmRetireWorkers (vm: KPtr) (count: int) =
+    let vcpus = int (kRd64 vm (VM_NVCPU * 1<bytes>))
+    let deadline = deadlineInMs 5000L<ms>
+    let mutable pending = (1 <<< count) - 1
+    let mutable sent = 0
+    let mutable timeLeft = true
+    while pending <> 0 && timeLeft do
+        // Take a final retirement sample after the last sleep, even if the
+        // deadline passed. Do not send any further commands after it.
+        timeLeft <- not (deadlinePassed deadline)
+        let mutable i = 0
+        while i < count do
+            let bit = 1 <<< i
+            if pending &&& bit <> 0 then
+                let w = vmWorker vm i
+                let identity = kRd64 w 0<bytes> * 1L<procidentity>
+                if rtProcRetired identity then pending <- pending &&& ~~~bit
+                elif timeLeft then
+                    vmDiscardWorkerMessages (vmUp vm i)
+                    if sent &&& bit = 0 then
+                        let down = kRd32 w 8<bytes>
+                        let cmd = if i < vcpus then HVM_EXIT else VIO_CODE_EXIT
+                        if ringTryWriteWake down cmd = 1 then sent <- sent ||| bit
+            i <- i + 1
+        if pending <> 0 && timeLeft then
+            syncUntil Never (deadlineEarliest deadline (deadlineInMs 1L<ms>)) |> ignore
+    if pending <> 0 then
+        putS "[HV] teardown: procs not gone (worker mask "
+        putxL (int64 pending)
+        putS ")\n"
+    pending = 0
+
+// A timeout is not permission to free memory that a worker may still use.
+let vmTeardown (vm: KPtr) =
+    let count = int (kRd64 vm (VM_NUP * 1<bytes>))
+    hvGuestMemStopDma vm
+    let deferred = int (kRd64 vm (VM_RDQ * 1<bytes>))
+    for i in 0 .. deferred - 1 do
+        msgRelease (kRd32 vm ((VM_RDQ + 8 + i * 8) * 1<bytes>))
+    kWr64 vm (VM_RDQ * 1<bytes>) 0L
+    let retired = vmRetireWorkers vm count && hvGuestMemRetire vm
+    if retired then
+        let mutable i = 0
+        while i < count do
+            ringFree (kRd32 (vmWorker vm i) 8<bytes>)
+            ringFree (vmUp vm i)
+            i <- i + 1
+        let root = kvaOfPaddr (paddrOf (kRd64 vm (VM_NPTROOT * 1<bytes>)))
+        hvMsiClear vm
+        viommuFree vm
+        vmFreeRam root (kRd64 vm (VM_RAMSIZE * 1<bytes>) * 1L<bytes>)
+        hvNptFree root
+        hvFbFree vm
+        hvDetachEdu vm
+        pageFreeK (vmExitStats vm)
+        vmFreePages vm VM_PAGES
+    retired
+
+let private dmaProbeIova = 0x1000000L<guestiova>
+let private dmaProbeCrossPage = 0x1800000L<guestiova>
+
+let private vmProbeDma (down: RecvEndpoint, up: SendEndpoint, kind: int) =
+    let until = deadlineInMs 5000L<ms>
+    let receive () = syncUntil (endpointRecvEvent down) until
+    let serial = receive ()
+    let pid = receive ()
+    let page = pageAllocK ()
+    let mutable passed = false
+    if serial > 0 && pid > 0 && not (kIsNull page) then
+        kZero page pageBytes
+        let view = hvGuestDmaView 0
+        let peer = int64 (procIdentityOf (pid * 1<pid>) serial) * 1L<guestdmaview>
+        let rd = GuestDmaDirection.GuestDmaRead
+        let wr = GuestDmaDirection.GuestDmaWrite
+        let addr =
+            if kind = 0 then 0x1000L<guestiova>
+            elif kind = 1 then dmaProbeIova
+            else dmaProbeIova + 8192L<guestiova>
+        let struct (absent, _) = bqRead page addr 8
+        hvGuestDmaWriteView page 40<bytes> peer
+        let struct (foreign, _) = bqRead page addr 8
+        let denied = not absent && not foreign && hvGuestDmaView 1 = noGuestDmaView &&
+                     not (bqWrite page addr 8 0x12345678L)
+        hvGuestDmaWriteView page 40<bytes> view
+        let struct (read, marker) = bqRead page addr 8
+        if kind = 1 then
+            passed <- denied && read && marker = 0x2222L &&
+                      not (bqRange page wr addr 8L<bytes>) && not (bqWrite page addr 8 0x3333L)
+        elif kind = 2 then
+            let src = kAdd page 128<bytes>
+            let cross = dmaProbeCrossPage + 4092L<guestiova>
+            let struct (unmapped, _) = bqRead page dmaProbeIova 1
+            kWr64 src 0<bytes> -1L
+            let wrote = bqWrite page cross 4 0x76543210L
+            let deniedCross = not (bqCopy page cross src 8<bytes> wr) && not (bqWrite page cross 8 -1L)
+            let struct (crossOk, after) = bqRead page cross 8
+            passed <- denied && read && marker = 0x2222L && not unmapped &&
+                      wrote && deniedCross && crossOk && after = 0x76543210L
+        else
+            let setup = msgAlloc VIO_SETUP_SIZE
+            if setup <> 0 then
+                let m = msgPayloadK setup
+                kWr64 m 0<bytes> 0L
+                kWr64 m 8<bytes> 4L
+                kWr64 m 16<bytes> 0x1FFFF0L
+                kWr64 m 24<bytes> 0x3FFFFCL
+                kWr64 m 32<bytes> 0x5FFFFCL
+                hvGuestDmaWriteView m 40<bytes> peer
+                bqSetup page setup
+                let foreignSetup = bqReady page <> 0
+                hvGuestDmaWriteView m 40<bytes> view
+                bqSetup page setup
+                msgRelease setup
+
+                let src = kAdd page 128<bytes>
+                let dst = kAdd page 256<bytes>
+                let mutable i = 0
+                while i < 64 do
+                    kWr8 src (i * 1<bytes>) (i + 1)
+                    i <- i + 1
+                let data = 0x1FFFF0L<guestiova>
+                let mmio = guestIOVA HV_RAM_LOW_LIMIT
+                let offEnd = 0x7FFFFFL<guestiova>
+                let copied = bqCopy page data src 64<bytes> wr && bqCopy page data dst 64<bytes> rd
+                let deniedBounds =
+                    not (bqCopy page offEnd src 2<bytes> wr) &&
+                    not (bqRange page rd (0x7FFFFFFFFFFFFFFFL * 1L<guestiova>) 2L<bytes>) &&
+                    not (bqRange page rd (guestIOVA -1L) 1L<bytes>) &&
+                    not (bqRange page rd mmio 0L<bytes>) &&
+                    not (bqWrite page mmio 1 0x44L) &&
+                    not (bqRange page rd (guestIOVA HV_RAM_HIGH_BASE) 1L<bytes>)
+                let struct (lastOk, last) = bqRead page offEnd 1
+                let struct (descOk, desc, _, _, _) = bqDesc page 1
+                let avail = bqWrite page 0x3FFFFEL<guestiova> 2 1L && bqWrite page 0x400000L<guestiova> 2 2L
+                let completed = bqPop page = 2 && bqPush page 2 37
+                let struct (idxOk, usedIdx) = bqRead page 0x5FFFFEL<guestiova> 2
+                let struct (entryOk, entry) = bqRead page 0x600000L<guestiova> 8
+                passed <- denied && read && marker = 0x1111L && not foreignSetup && copied &&
+                          deniedBounds && lastOk && last = 0L && descOk && int64 desc = 0x1817161514131211L &&
+                          avail && completed && idxOk && usedIdx = 1L && entryOk && entry = (37L <<< 32) + 2L
+                i <- 0
+                while passed && i < 64 do
+                    passed <- kRd8 src (i * 1<bytes>) = kRd8 dst (i * 1<bytes>)
+                    i <- i + 1
+    if endpointTrySend up (if passed then 1 else 0) = 1 && kind <> 2 && receive () = 1 then
+        let address = if kind = 0 then 0x1000L<guestiova> else dmaProbeIova
+        let struct (stillAllowed, marker) = if kIsNull page then struct (false, 0L) else bqRead page address 8
+        let settled = passed &&
+                      (if kind = 0 then not stillAllowed && not (bqWrite page address 8 0x5555L)
+                       else stillAllowed && marker = 0x2222L)
+        endpointTrySend up (if settled then 1 else 0) |> ignore
+    if not (kIsNull page) then pageFreeK page
+
+let private vmStartDmaProbe (vm: KPtr) (kind: int) =
+    let struct (cmd, tx, rx) = endpointCreate 4
+    let struct (result, fromWorker, toOwner) = endpointCreate 4
+    let direction = if kind = 1 then GuestDmaDirection.GuestDmaRead else GuestDmaDirection.GuestDmaReadWrite
+    let cpu = (kind + 1) % rtOnlineCpus
+    let child =
+        if cmd = 0L<endpointctl> || result = 0L<endpointctl> then 0L<procidentity>
+        else
+            spawnWithEndpointWiring "hv-dma-probe" cpu (heapSize 262144L<bytes>) 0L<bytes> (fun worker ->
+                let childRx = endpointMoveRecv rx worker false
+                let childTx = endpointMoveSend fromWorker worker false
+                if childRx = 0L<recvendpoint> || childTx = 0L<sendendpoint> ||
+                   not (hvGuestMemBindDma vm worker 0 direction) then None
+                else Some (childRx, childTx, kind)) vmProbeDma
+    struct (child, cmd, result, tx, toOwner)
+
+let private vmProbeTicket (tx: SendEndpoint) (worker: ProcIdentity) (pid: Pid) =
+    endpointTrySend tx (int (int64 worker >>> 32)) = 1 && endpointTrySend tx (int pid) = 1
+
+let private vmProbeAck (rx: RecvEndpoint) = syncUntil (endpointRecvEvent rx) (deadlineInMs 5000L<ms>) = 1
+
+let private vmProbeRetire (worker: ProcIdentity) (cmd: EndpointCtl) (result: EndpointCtl) =
+    endpointRevoke cmd |> ignore
+    endpointRevoke result |> ignore
+    if worker = 0L<procidentity> then false
+    else
+        let deadline = deadlineInMs 5000L<ms>
+        while not (rtProcRetired worker) && not (deadlinePassed deadline) do yield_ ()
+        rtProcRetired worker
+
+// Two live independent VM roots exercise the same GPA concurrently. Retire
+// one while its worker is still live, then replace the other worker and try a
+// ticket carrying the retired serial and the new worker's own PID.
+let vmCheckRamCross (vm: KPtr) =
+    let vendor = int (kRd64 vm (VM_VENDOR * 1<bytes>))
+    let a = vmCreate vendor 0x800000L<bytes> 0
+    let b = vmCreate vendor 0x200000L<bytes> 1
+    let tested =
+        if kIsNull a || kIsNull b then false
+        else
+            let root = kvaOfPaddr (paddrOf (kRd64 a (VM_NPTROOT * 1<bytes>)))
+            let first = paddrOfKva (vmHost a 0L)
+            let second = paddrOfKva (vmHost a 0x200000L)
+            if int64 second = int64 first + 0x200000L then
+                hvNptMap2M vendor root 0L second |> ignore
+                hvNptMap2M vendor root 0x200000L first |> ignore
+            let backing = vmHost a 0L
+            let mapped = hvNptMapMmio vendor root HV_RAM_LOW_LIMIT (paddrOfKva backing) = 1
+            if not mapped || not (viommuInit b 1 && hvGuestMemEnableIommu b) then false
+            else
+                let iommu = viommuCompartment b
+                let original = int64 dmaProbeIova
+                let cross = int64 dmaProbeCrossPage
+                let map first gpa rights = viommuMap iommu 1 first (first + 4095L) gpa rights = viommuOk
+                let remapped = viommuAttach iommu 1 8 0 = viommuOk &&
+                               map original 0x1000L 1 && map (original + 8192L) 0x1000L 1 &&
+                               map cross 0x3000L 3 && map (cross + 4096L) 0x4000L 1
+                if not remapped then false
+                else
+                    kWr64 (vmHost a 0x1000L) 0<bytes> 0x1111L
+                    kWr64 (vmHost b 0x1000L) 0<bytes> 0x2222L
+                    let struct (aid, ac, ar, atx, arx) = vmStartDmaProbe a 0
+                    let struct (bid, bc, br, btx, brx) = vmStartDmaProbe b 1
+                    let aSent = aid <> 0L<procidentity> && bid <> 0L<procidentity> && vmProbeTicket atx bid (procIdentityPid bid)
+                    let bSent = aSent && vmProbeTicket btx aid (procIdentityPid aid)
+                    let initial = bSent && vmProbeAck arx && vmProbeAck brx
+                    let refusedWhileLive = initial && not (hvGuestMemRetire a)
+                    let aEnd = refusedWhileLive && endpointTrySend atx 1 = 1
+                    let bEnd = refusedWhileLive && endpointTrySend btx 1 = 1
+                    let settled = aEnd && bEnd && vmProbeAck arx && vmProbeAck brx
+                    let aGone = vmProbeRetire aid ac ar
+                    let bGone = vmProbeRetire bid bc br
+                    let staleDenied =
+                        if not (bGone && hvGuestMemReleaseDma b 0) ||
+                           viommuUnmap iommu 1 original (original + 4095L) <> viommuOk then false
+                        else
+                            let struct (cid, cc, cr, ctx, crx) = vmStartDmaProbe b 2
+                            let denied = cid <> 0L<procidentity> && vmProbeTicket ctx bid (procIdentityPid cid) && vmProbeAck crx
+                            vmProbeRetire cid cc cr && denied
+                    hvNptHost root HV_RAM_LOW_LIMIT = backing &&
+                    kIsNull (hvNptHostRange root (HV_RAM_LOW_LIMIT + 4095L) 2L<bytes>) &&
+                    kRd8 backing 0<bytes> = 0 && settled && aGone && staleDenied && viommuHasFault iommu &&
+                    kRd64 (vmHost a 0x1000L) 0<bytes> = 0x1111L && kRd64 (vmHost b 0x1000L) 0<bytes> = 0x2222L
+    let aFreed = not (kIsNull a) && vmTeardown a
+    let bFreed = not (kIsNull b) && vmTeardown b
+    procReapDead ()
+    let ok = tested && aFreed && bFreed
+    putS (if ok then "[HV] GuestMem OK\n[HV] RAM-cross OK\n" else "[HV] GuestMem FAIL\n[HV] RAM-cross FAIL\n")
+    ok
+
+// Spawn vCPU proc i (rings first; the proc copies its parameters)
+let vmSpawnVcpu (vm: KPtr) (i: int) (cpu: int) : int =
+    let count = int (kRd64 vm (VM_NVCPU * 1<bytes>))
+    let mutable down = 0
+    let mutable up = 0
+    let identity =
+        spawnWithEndpointWiring "hv-vcpu" cpu (heapSize 262144L<bytes>) 0L<bytes> (fun worker ->
+            let struct (d, u) = vmWorkerChannels worker
+            down <- d
+            up <- u
+            if up = 0 || not (hvGuestMemBindCpu vm worker i) then None
+            else
+                Some { Index = i; Vendor = kRd64 vm (VM_VENDOR * 1<bytes>)
+                       HostCpu = cpu; Access = int64 worker * 1L<guestdmaview>; Count = count; Hz = kRd64 vm (VM_TSCHZ * 1<bytes>)
+                       Boot = kRd64 vm (VM_BOOTTSC * 1<bytes>); Up = up; Down = down
+                       VmId = kRd64 vm (VM_ID * 1<bytes>); Flags = kRd64 vm (VM_FLAGS * 1<bytes>) }) hvVcpuProc
+    if identity <> 0L<procidentity> then
+        kWr64 vm ((VM_VCPUS + i * 8) * 1<bytes>) (int64 down)
+        vmAddWorker vm identity up down -1
+    int (procIdentityPid identity)
+
+let private vmRingProbeTarget (gate, down, up) =
+    let limit = deadlineInMs 5000L<ms>
+    if (syncUntil (Recv gate) limit) = 1 then
+        let m = hvRingUnpack (syncUntil (Recv down) limit)
+        if m <> 0 then
+            let valid = msgReadI32 m 0 = 613 && ringTryRead down = 7 && ringTryRead down = 8
+            msgWriteI32 m 0 (if valid then 614 else 0)
+            if ringTryWriteWake up (hvRingPack m) <> 1 then msgRelease m
+        if (syncUntil (Recv gate) limit) = 2 then
+            // Exit with one checked-out message and another still queued.
+            // The scheduler discards both before publishing retirement.
+            ringTryRead down |> ignore
+
+let private vmRingProbeForeign (foreignDown, foreignUp, foreignMsg, closing, verdict) =
+    ringFree foreignDown
+    ringFree foreignUp
+    ringSetReader foreignDown
+    ringSetWaiterWord foreignDown (int (selfPid ()))
+    let rejected =
+        ringTryWriteWake foreignDown 9 = RING_CLOSED &&
+        ringTryWriteWake (foreignDown &&& ~~~0x8000) 9 = 0 &&
+        ringTryRead foreignUp = RING_CLOSED &&
+        trySync (Recv foreignDown) = RING_CLOSED &&
+        ringReaderSerial foreignDown = -1 &&
+        kIsNull (msgAtK foreignMsg 0 4)
+    msgRelease foreignMsg
+    let queued = msgAllocScoped 4
+    let pending = msgAllocScoped 4
+    if rejected && queued <> 0 && pending <> 0 && ringTryWriteWake closing (hvRingPack queued) = 1 then
+        msgWriteI32 pending 0 721
+        if ringTryWriteWake verdict 1 = 1 then
+            let result = syncUntil (Send (closing, hvRingPack pending)) (deadlineInMs 5000L<ms>)
+            let ok = result = RING_CLOSED && msgValid queued = 0 && msgReadI32 pending 0 = 721
+            if msgValid pending = 1 then msgRelease pending
+            ringTryWriteWake verdict (if ok then 2 else 0) |> ignore
+    else ringTryWriteWake verdict 0 |> ignore
+
+let private vmRingProbe () =
+    let owner = currentProcIdentity ()
+    let cpu = if rtOnlineCpus > 1 then 1 else 0
+    let mutable gate = 0
+    let mutable down = 0
+    let mutable up = 0
+    let target =
+        spawnWithEndpointWiring "ring-target" cpu (heapSize 262144L<bytes>) 0L<bytes> (fun child ->
+            gate <- ringCreateBound 2 owner child
+            down <- ringCreateBoundMessages 4 owner child
+            up <- ringCreateBoundMessages 2 child owner
+            if gate = 0 || down = 0 || up = 0 then None else Some (gate, down, up)) vmRingProbeTarget
+    let m = msgAllocScoped 4
+    let pending = msgAllocScoped 4
+    let tail = msgAllocScoped 4
+    let deadline = deadlineInMs 5000L<ms>
+    let mutable closing = 0
+    let mutable verdict = 0
+    let mutable peer = 0L<procidentity>
+    let mutable carried = false
+    if target <> 0L<procidentity> && m <> 0 && pending <> 0 && tail <> 0 then
+        msgWriteI32 m 0 613
+        msgWriteI32 pending 0 722
+        if ringTryWriteWake down (hvRingPack m) = 1 &&
+           ringTryWriteWake down 7 = 1 && ringTryWriteWake down 8 = 1 &&
+           ringTryWriteWake down (hvRingPack pending) = 0 && msgReadI32 pending 0 = 722 &&
+           msgValid m = 0 && ringTryRead down = RING_CLOSED && ringTryWriteWake up 9 = RING_CLOSED then
+            peer <-
+                spawnWithEndpointWiring "ring-foreign" cpu (heapSize 262144L<bytes>) 0L<bytes> (fun child ->
+                    closing <- ringCreateBoundMessages 2 child owner
+                    verdict <- ringCreateBound 4 child owner
+                    if closing = 0 || verdict = 0 then None else Some (down, up, m, closing, verdict)) vmRingProbeForeign
+            if peer <> 0L<procidentity> && (syncUntil (Recv verdict) deadline) = 1 then
+                ringFree closing
+                if (syncUntil (Recv verdict) deadline) = 2 && ringTryWriteWake gate 1 = 1 then
+                    let returned = hvRingUnpack (syncUntil (Recv up) deadline)
+                    carried <- returned = m && msgReadI32 m 0 = 614 &&
+                               ringTryWriteWake down (hvRingPack pending) = 1 &&
+                               ringTryWriteWake down (hvRingPack tail) = 1 &&
+                               ringTryWriteWake gate 2 = 1
+    if msgValid m = 1 then msgRelease m
+    if msgValid pending = 1 then msgRelease pending
+    if msgValid tail = 1 then msgRelease tail
+    // Closing the gate cancels early failures. On success the target exits
+    // with work pending, and its exact old identity may no longer be wired.
+    if not carried then ringFree gate
+    while target <> 0L<procidentity> && not (rtProcRetired target) && not (deadlinePassed deadline) do yield_ ()
+    while peer <> 0L<procidentity> && not (rtProcRetired peer) && not (deadlinePassed deadline) do yield_ ()
+    let stale =
+        if carried && rtProcRetired target then
+            ringTryWriteWake down 11 = RING_CLOSED && ringTryRead up = RING_CLOSED &&
+            ringCreateBound 2 owner target = 0 && ringUsed down = 0
+        else false
+    ringFree gate
+    ringFree down
+    ringFree up
+    ringFree closing
+    ringFree verdict
+    procReapDead ()
+    let ok = stale && rtProcRetired peer
+    putS (if ok then "[HV] ring authority OK\n" else "[HV] ring authority FAIL\n")
+    ok
+
+let vmReport (vm: KPtr) =
+    putS "[HV] VM stopped state="
+    let state = kRd64 vm (VM_STATE * 1<bytes>)
+    putd (if state = vmGuestFaulted then 3 else int state)
+    putS " exits=0x"
+    putxL (vmVcpuExitCount vm -1)
+    putS " free pages="
+    putd (pageFreeCount ())
+    nl ()
+    let n = int (kRd64 vm (VM_NVCPU * 1<bytes>))
+    let mutable cpu = 0
+    while cpu < n do
+        putS "[HV] exit reasons vm="
+        putd (int (kRd64 vm (VM_ID * 1<bytes>)))
+        putS " vcpu="
+        putd cpu
+        let mutable reason = 1
+        while reason < HX_REASON_COUNT do
+            let count = vmExitReasonCount vm cpu reason
+            if count <> 0L then
+                putS " "
+                putd reason
+                putS "="
+                putxL count
+            reason <- reason + 1
+        nl ()
+        cpu <- cpu + 1
+
+// Lifecycle requests are serviced by this VM's owner. The manager never
+// receives a VM pointer or touches the exit or I/O rings.
+type VmControl =
+    { Id: int; Port: VmServer; mutable State: int; mutable Starting: bool
+      MaxBoots: int; mutable Abandoned: bool; mutable Retired: bool }
+
+let private vmServiceControl (control: VmControl) lifeInput crashed (vm: KPtr) =
+    let answer value =
+        if not (vmReply control.Port value) then control.Abandoned <- true
+    if control.Starting then
+        control.State <- vmRunning
+        control.Starting <- false
+        answer vmRunning
+    let cmd =
+        if crashed then syncUntil (endpointRecvEvent control.Port.Commands) (deadlineInMs 10L<ms>)
+        else endpointTryRecv control.Port.Commands
+    if cmd = ENDPOINT_CLOSED then control.Abandoned <- true
+    elif cmd >= 0 then
+        let op = cmd * 1<vmop>
+        if op = vmQuery then answer control.State
+        elif op = vmProgress then answer (kRd32 vm vmBeatOffset)
+        elif op = vmNetworkReady then answer (kRd32 vm vmProbeOffset)
+        elif op = vmPause && control.State = vmRunning then
+            if vmFreeze vm then
+                control.State <- vmSuspended
+                answer vmSuspended
+            else answer vmFailed
+        elif op = vmResume && control.State = vmSuspended then
+            if vmThaw vm then
+                control.State <- vmRunning
+                answer vmRunning
+            else answer vmFailed
+        elif op = vmLifecycleInput && lifeInput && control.State = vmRunning &&
+             kRd64 vm (VM_BOOTS * 1<bytes>) = 1L then
+            // The serial console masks IER during printk. That gates IRQ
+            // delivery, not receipt; vUartRx still rejects a full register.
+            answer (if vUartRx vm 10 = 1 then vmRunning else vmBadState)
+        elif op = vmReset && (control.State = vmRunning || control.State = vmSuspended || control.State = vmCrashed) &&
+             kRd64 vm (VM_BOOTS * 1<bytes>) < int64 control.MaxBoots then
+            // The acknowledgement belongs to the next successful START.
+            control.Starting <- true
+            kWr64 vm (VM_STATE * 1<bytes>) 2L
+        elif op = vmDestroy then
+            kWr64 vm (VM_STATE * 1<bytes>) 1L
+        elif op = vmShutdown && control.State = vmRunning && hvAcpiPowerButton vm then
+            control.State <- vmStopping
+            answer vmStopping
+        else answer vmBadState
+    if control.Abandoned then kWr64 vm (VM_STATE * 1<bytes>) 1L
+
+// mode: 1 = test guest, 2 = Linux
+let hvVmmProc (boot: HvBootInput) (placement: int array) (disk: HvDiskPort option) (record: int)
+              (network: NdPort) (graphics: GpuPort) (display: HvFbDisplay option) (edu: EduGrant option)
+              (sound: HvSoundPort option) (control: VmControl option) (agent: (HvAgentGrant * VmServer option) option) =
+    let mode = boot.Mode
+    let ncpu = boot.CpuCount
+    let maxBoots = boot.MaxBoots
+    let gpuMode = boot.GpuMode
+    let fbMode = boot.FbMode
+    let vendor = hvHwVendor ()
+    let desktop = gpuMode > 0
+    let width = gpuMode &&& 0xFFFF
+    let height = gpuMode >>> 16
+    let standalone = match control with None -> true | Some _ -> false
+    let drainBuffers = desktop || Option.isSome sound
+    if standalone && drainBuffers then bufPoolDrain ()
+    let free0 = (pageFreeCount ())
+    let guard0 = pageGuardTablePages
+    let cpu0 = hvResidentCpuPages ()
+    let high0 = pageGuestHighFree ()
+    putS "[HV] VMM proc pid="
+    putd (getMyPid ())
+    putS (if vendor = HV_SVM then " AMD SVM" elif vendor = HV_VMX then " Intel VMX" else " none")
+    putS " vcpus="
+    putd ncpu
+    nl ()
+    if vendor <> HV_NONE then
+        let mib = boot.RamMiB
+        let ram = int64 mib * 1048576L<bytes>
+        let id = match control with Some c -> c.Id | None -> 0
+        let vm = vmCreate vendor ram id
+        if kIsNull vm then
+            putS "[HV] VM create failed\n"
+            false
+        else
+            match control with
+            | Some c -> c.Retired <- false
+            | None -> ()
+            putS "[HV] RAM high host chunks="
+            putd (high0 - pageGuestHighFree ())
+            nl ()
+            kWr64 vm (VM_NVCPU * 1<bytes>) (int64 ncpu)
+            if boot.PciProfile then vmSetPciProfile vm
+            if boot.XhciTest then kWr64 vm (VM_FLAGS * 1<bytes>) (kRd64 vm (VM_FLAGS * 1<bytes>) ||| VM_XHCI_TEST_ARM)
+            if not standalone then kWr32 vm vmBeatEnabled 1
+            if desktop then kWr64 vm (VM_RECORD * 1<bytes>) (int64 record)
+            let mutable i = 0
+            let fbOk = hvFbMap vm fbMode
+            if not fbOk then putS "[HV-FB] guest aperture mapping failed\n"
+            let mutable spawnOk = fbOk && (not standalone || ((not boot.RingProbe || vmRingProbe ()) && vmCheckRamCross vm)) &&
+                                  (not boot.Viommu || vmInitViommu vm desktop (ndPortValid network))
+            while i < ncpu && spawnOk do
+                let cpu = placement.[i]
+                let pid = vmSpawnVcpu vm i cpu
+                putS "[HV] vcpu "
+                putd i
+                putS " pid="
+                putd pid
+                putS " host-cpu="
+                putd cpu
+                nl ()
+                if pid = 0 then spawnOk <- false
+                else i <- i + 1
+            if not spawnOk then kWr64 vm (VM_NVCPU * 1<bytes>) (int64 i)
+            let all = (1L <<< ncpu) - 1L
+            let ready = spawnOk && vmWaitVcpus vm all
+            let testDevices = mode = 1 && hvHasTestPayload boot.Media
+            if not ready then putS "[HV] vCPU procs failed to start\n"
+            elif (mode = 1 && (not testDevices || vmAddDevices vm disk network None)) ||
+                 (mode = 2 && vmAddDevices vm disk network agent &&
+                  (not desktop || vmAddDesktop vm graphics width height boot.PciProfile) &&
+                  (not boot.Viommu || vmAddViommu vm) &&
+                  (match sound with Some port -> vmAddSound vm port | None -> true) &&
+                  hvAttachEdu vm edu boot.EduProbe) then
+                if boot.PciProfile then
+                    vmInitPci vm boot.BridgeXhci
+                    hvAcpiInit vm true boot.Viommu
+                // a stub page of our own for CPUID (the vCPUs have theirs)
+                let s = kAdd vm 0xF000<bytes>
+                hvStubInstall s
+                hvCpuidRaw s 1 0
+                vmBuildMpTable vm (int (hvCpuidA s)) (int (hvCpuidD s))
+                let mutable again = 1
+                while again = 1 do
+                    again <- 0
+                    kWr64 vm (VM_BOOTS * 1<bytes>) (kRd64 vm (VM_BOOTS * 1<bytes>) + 1L)
+                    if vmLoad vm boot = 1 then
+                        putS "[HV] guest start, RAM "
+                        putd mib
+                        putS " MiB scatter"
+                        putS " boot "
+                        putd (int (kRd64 vm (VM_BOOTS * 1<bytes>)))
+                        putS " free pages="
+                        putd (pageFreeCount ())
+                        nl ()
+                        if mode = 2 then hvGrantEdu vm edu
+                        match control with
+                        | Some c ->
+                            if endpointRecvChannel c.Port.Commands = 0L || endpointSendChannel c.Port.Responses = 0L then
+                                c.Abandoned <- true
+                                kWr64 vm (VM_STATE * 1<bytes>) 1L
+                            else
+                                let lifeInput = boot.ManagedLifecycle && id = 0
+                                vmRunWithControl vm boot display (vmServiceControl c lifeInput false)
+                        | None ->
+                            if boot.PauseTest then vmRunPauseTest vm boot display
+                            else vmRun vm boot display
+                        if mode = 2 then hvRevokeEdu vm edu
+                        vmReport vm
+                        match control with
+                        | Some c when kRd64 vm (VM_STATE * 1<bytes>) = vmGuestFaulted && not c.Starting ->
+                            // Core only leaves this fault intact after all
+                            // vCPUs park. Backends may finish issued work, but
+                            // only a successful platform reset permits START.
+                            c.State <- vmCrashed
+                            while kRd64 vm (VM_STATE * 1<bytes>) = vmGuestFaulted do
+                                vmDrainUp vm |> ignore
+                                if kRd64 vm (VM_STATE * 1<bytes>) = vmGuestFaulted then
+                                    vmServiceControl c false true vm
+                        | _ -> ()
+                        // reboot: reset the platform and boot again (bounded)
+                        if kRd64 vm (VM_STATE * 1<bytes>) = 2L && mode = 2 && kRd64 vm (VM_BOOTS * 1<bytes>) < int64 maxBoots then
+                            if vmResetPlatform vm then
+                                hvFbReset vm
+                                putS "[HV] guest reboot\n"
+                                again <- 1
+            let stopped = kRd64 vm (VM_STATE * 1<bytes>) = 1L
+            let gone = vmTeardown vm
+            // The scheduler has already retired each worker on success.
+            if standalone then
+                procReapDead ()
+                if drainBuffers then bufPoolDrain ()
+            let highAfter = pageGuestHighFree ()
+            // Guard splits remain installed after their stacks are reclaimed.
+            let guardPages = pageGuardTablePages - guard0
+            let freeAfter = (pageFreeCount ())
+            putS "[HV] teardown: high chunks before="
+            putd high0
+            putS " after="
+            putd highAfter
+            nl ()
+            putS "[HV] teardown: free pages before="
+            putd free0
+            putS " after="
+            putd freeAfter
+            putS " guard-tables="
+            putd guardPages
+            let resident = hvResidentCpuPages () - cpu0
+            putS " host-cpu-pages="
+            putd resident
+            match control with
+            | Some c ->
+                // Global free counts include the sibling's live allocations.
+                // The graph owner checks them after *both* VMMs retire.
+                putS (if gone then " RETIRED\n" else " LEAK\n")
+                c.Retired <- gone
+                ready && stopped && gone && not c.Starting && not c.Abandoned
+            | None ->
+                let reclaimed = gone && freeAfter + guardPages + resident >= free0 && highAfter = high0
+                putS (if reclaimed then " OK\n" else " LEAK\n")
+                ready && reclaimed
+    else false
+

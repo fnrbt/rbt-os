@@ -342,6 +342,15 @@ static int ODevType (int t)
     return t == ACPI_TYPE_DEVICE || t == ACPI_TYPE_PROCESSOR || t == ACPI_TYPE_THERMAL || t == ACPI_TYPE_POWER;
 }
 
+static void ODumpPower (ACPI_HANDLE h, const char *name)
+{
+    if (!OChild (h, name)) return;
+    printf ("@%s ", name + 1);
+    OPath (h);
+    OEval (h, name, "v", NULL);
+    printf ("\n");
+}
+
 static ACPI_STATUS ODevCb (ACPI_HANDLE h, UINT32 level, void *ctx, void **ret)
 {
     ACPI_NAMESPACE_NODE *n = h;
@@ -378,6 +387,13 @@ static ACPI_STATUS ODevCb (ACPI_HANDLE h, UINT32 level, void *ctx, void **ret)
         if (o) AcpiOsFree (o);
     }
     if (OChild (h, "_PRT")) { printf ("@PRT "); OPath (h); OEval (h, "_PRT", "prt", NULL); printf ("\n"); }
+    if (n->Type == ACPI_TYPE_PROCESSOR || n->Type == ACPI_TYPE_DEVICE)
+    {
+        ODumpPower (h, "_CST");
+        ODumpPower (h, "_PCT");
+        ODumpPower (h, "_PSS");
+        ODumpPower (h, "_PPC");
+    }
     return AE_OK;
 }
 

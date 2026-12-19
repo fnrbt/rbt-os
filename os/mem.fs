@@ -5,13 +5,13 @@ module Mem
 // OS layer v1 (track RB5 for RC): bulk memory operations, byte order and checksums.
 // Interface: docs/handoff/RC/layer/v1/mem.fsi. Drivers never write their own
 // byte loops; the hot loops are here, marked `// RC-HOT`: each takes the raw
-// int64 address once per call and loops on int64 indices, so the code is the
-// same under fsc (64-bit int) and the int32 preludes (fsc --int32, rbt).
+// int64 address once per call and loops on int64 indices.
 // 32-bit results are in canonical form (sx32: low 32 bits, sign-extended).
 //
-// Interim names: addr.fs still has kCopy/kZero with int byte counts; the
-// int64<bytes> versions are kCopyB/kZeroB until RC's rename migration.
-// Not here yet: kStaticBlock and the overlays (RC).
+// Lengths (RC.30, main 2026-12-16): int<bytes>, like addr.fs kCopy/kZero. Kernel buffers over 2 GB use
+// the L forms, kCopyL/kZeroL (int64<bytes>), as kAddL does for offsets.
+// Overlays: overlay/overlayStride here.
+// Not here yet: kStaticBlock (RB2).
 // ============================================================================
 
 open Raw
@@ -19,16 +19,27 @@ open Raw
 // ---- copy / zero / fill ----
 
 /// Forward copy of n bytes: 8-byte words (Raw.copyWords), then the byte tail. Safe when dst <= src.
-let memCopyFwd (d: int64) (s: int64) (n: int64) =   // RC-HOT
-    let words = n >>> 3
-    if words > 0L then copyWords d s (int words)
-    let mutable i = words <<< 3
+let private memCopyFwd (dst: KPtr) (src: KPtr) (n: int64) =   // RC-HOT
+    let d = int64 dst
+    let s = int64 src
+    // Raw.copyWords takes an int. Keep both its word count and its byte span
+    // representable on int32, even when the entire range is larger.
+    let mutable i = 0L
+    while n - i >= 1073741824L do
+        copyWords (d + i) (s + i) 134217728
+        i <- i + 1073741824L
+    let words = (n - i) >>> 3
+    if words > 0L then
+        copyWords (d + i) (s + i) (int words)
+        i <- i + (words <<< 3)
     while i < n do
         wr8 (d + i) (rd8 (s + i))
         i <- i + 1L
 
 /// Backward copy of n bytes: the byte tail first, then 8-byte words from the end. Safe when dst > src.
-let memCopyBack (d: int64) (s: int64) (n: int64) =   // RC-HOT
+let private memCopyBack (dst: KPtr) (src: KPtr) (n: int64) =   // RC-HOT
+    let d = int64 dst
+    let s = int64 src
     let words = n >>> 3
     let mutable i = n
     while i > (words <<< 3) do
@@ -39,15 +50,15 @@ let memCopyBack (d: int64) (s: int64) (n: int64) =   // RC-HOT
         wr64 (d + i) (rd64 (s + i))
 
 /// Copy len bytes from src to dst. Overlapping ranges are copied as if through a temporary (memmove).
-let kCopyB (dst: KPtr) (src: KPtr) (len: int64<bytes>) =
+let kCopyL (dst: KPtr) (src: KPtr) (len: int64<bytes>) =
     let d = int64 dst
     let s = int64 src
     let n = int64 len
-    // (memCopyFwd of n <= 0 copies nothing.)
-    if d > s && d < s + n then memCopyBack d s n else memCopyFwd d s n
+    if n > 0L && d <> s then
+        if d > s && d - s < n then memCopyBack dst src n else memCopyFwd dst src n
 
 /// Zero len bytes at k (8-byte words, byte tail).
-let kZeroB (k: KPtr) (len: int64<bytes>) =   // RC-HOT
+let kZeroL (k: KPtr) (len: int64<bytes>) =   // RC-HOT
     let a = int64 k
     let n = int64 len
     let n8 = (n >>> 3) <<< 3
@@ -69,7 +80,9 @@ let kFill32 (k: KPtr) (count: int) (value: int) =   // RC-HOT
         i <- i + 4L
 
 /// One row of kCopyRows: rowBytes (a multiple of 4) as 8-byte words and a 4-byte tail.
-let memCopyRow (d: int64) (s: int64) (rowBytes: int64) =   // RC-HOT
+let private memCopyRow (dst: KPtr) (src: KPtr) (rowBytes: int64) =   // RC-HOT
+    let d = int64 dst
+    let s = int64 src
     let n8 = (rowBytes >>> 3) <<< 3
     let mutable i = 0L
     while i < n8 do
@@ -80,16 +93,14 @@ let memCopyRow (d: int64) (s: int64) (rowBytes: int64) =   // RC-HOT
 /// Strided 2-D copy: rows of rowBytes (any multiple of 4, 4-byte alignment) from src (srcStride apart) to dst
 /// (dstStride apart). Either stride may be the larger one (tiled <-> linear both ways). Rows must not overlap.
 let kCopyRows (dst: KPtr) (dstStride: int<bytes>) (src: KPtr) (srcStride: int<bytes>) (rowBytes: int<bytes>) (rows: int) =   // RC-HOT
-    let ds = int64 (int dstStride)
-    let ss = int64 (int srcStride)
     let rb = int64 (int rowBytes)
-    let mutable d = int64 dst
-    let mutable s = int64 src
+    let mutable d = dst
+    let mutable s = src
     let mutable r = 0
     while r < rows do
         memCopyRow d s rb
-        d <- d + ds
-        s <- s + ss
+        d <- kAdd d dstStride
+        s <- kAdd s srcStride
         r <- r + 1
 
 // ---- cache flush ----
@@ -98,25 +109,27 @@ let kCopyRows (dst: KPtr) (dstStride: int<bytes>) (src: KPtr) (srcStride: int<by
 /// takes the clflush path, which is correct everywhere (just slower on CPUs that have clflushopt).
 let memHasClflushopt () : bool = false
 
-let memFlushLines (a: int64) (e: int64) =   // RC-HOT
-    let mutable p = a
+let private memFlushLines (start: KPtr) (finish: KPtr) =   // RC-HOT
+    let mutable p = int64 start
+    let e = int64 finish
     while p < e do
         clflush p
         p <- p + 64L
 
-let memFlushLinesOpt (a: int64) (e: int64) =   // RC-HOT
-    let mutable p = a
+let private memFlushLinesOpt (start: KPtr) (finish: KPtr) =   // RC-HOT
+    let mutable p = int64 start
+    let e = int64 finish
     while p < e do
         clflushopt p
         p <- p + 64L
 
 /// Write back and invalidate every 64-byte cache line of [k, k + len). No fence: flush all spans, then call
 /// kFlushFence once.
-let kFlushRange (k: KPtr) (len: int64<bytes>) =
+let kFlushRange (k: KPtr) (len: int<bytes>) =
     let a = int64 k
-    let e = a + int64 len
-    let first = (a >>> 6) <<< 6
-    if memHasClflushopt () then memFlushLinesOpt first e else memFlushLines first e
+    let finish = kAdd k len
+    let first = kptrOf ((a >>> 6) <<< 6)
+    if memHasClflushopt () then memFlushLinesOpt first finish else memFlushLines first finish
 
 /// Orders the preceding kFlushRange flushes (clflushopt needs a fence; mfence also covers clflush).
 let kFlushFence () = mfence ()
@@ -124,9 +137,9 @@ let kFlushFence () = mfence ()
 // ---- sums and compares ----
 
 /// Sum (wrapping) of the 64-bit words of [k, k + len); a partial last word is ignored.
-let kSum64 (k: KPtr) (len: int64<bytes>) : int64 =   // RC-HOT
+let kSum64 (k: KPtr) (len: int<bytes>) : int64 =   // RC-HOT
     let a = int64 k
-    let n8 = (int64 len >>> 3) <<< 3
+    let n8 = (int64 (int len) >>> 3) <<< 3
     let mutable sum = 0L
     let mutable i = 0L
     while i < n8 do
@@ -135,10 +148,10 @@ let kSum64 (k: KPtr) (len: int64<bytes>) : int64 =   // RC-HOT
     sum
 
 /// True when the len bytes at x and y are equal.
-let kEq (x: KPtr) (y: KPtr) (len: int64<bytes>) : bool =   // RC-HOT
+let kEq (x: KPtr) (y: KPtr) (len: int<bytes>) : bool =   // RC-HOT
     let a = int64 x
     let b = int64 y
-    let n = int64 len
+    let n = int64 (int len)
     let n8 = (n >>> 3) <<< 3
     let mutable same = true
     let mutable i = 0L
@@ -152,10 +165,12 @@ let kEq (x: KPtr) (y: KPtr) (len: int64<bytes>) : bool =   // RC-HOT
 
 // ---- byte order (big-endian fields at k + off; little-endian = kRd16/kRd32/kRd64) ----
 
-let memBe32At (p: int64) : int64 =
+let private memBe32At (ptr: KPtr) : int64 =
+    let p = int64 ptr
     (int64 (rd8 p) <<< 24) ||| (int64 (rd8 (p + 1L)) <<< 16) ||| (int64 (rd8 (p + 2L)) <<< 8) ||| int64 (rd8 (p + 3L))
 
-let memSetBe32At (p: int64) (v: int64) =
+let private memSetBe32At (ptr: KPtr) (v: int64) =
+    let p = int64 ptr
     wr8 p (int ((v >>> 24) &&& 255L))
     wr8 (p + 1L) (int ((v >>> 16) &&& 255L))
     wr8 (p + 2L) (int ((v >>> 8) &&& 255L))
@@ -167,12 +182,12 @@ let be16 (k: KPtr) (off: int<bytes>) : int =
     (rd8 p <<< 8) ||| rd8 (p + 1L)
 
 /// The big-endian 32-bit field at k + off, in canonical form (sx32).
-let be32 (k: KPtr) (off: int<bytes>) : int = sx32 (memBe32At (int64 k + int64 (int off)))
+let be32 (k: KPtr) (off: int<bytes>) : int = sx32 (memBe32At (kAdd k off))
 
 /// The big-endian 64-bit field at k + off.
 let be64 (k: KPtr) (off: int<bytes>) : int64 =
-    let p = int64 k + int64 (int off)
-    (memBe32At p <<< 32) ||| memBe32At (p + 4L)
+    let p = kAdd k off
+    (memBe32At p <<< 32) ||| memBe32At (kAdd p 4<bytes>)
 
 let setBe16 (k: KPtr) (off: int<bytes>) (v: int) =
     let p = int64 k + int64 (int off)
@@ -181,12 +196,12 @@ let setBe16 (k: KPtr) (off: int<bytes>) (v: int) =
     wr8 (p + 1L) (int (w &&& 255L))
 
 /// Stores the low 32 bits of v big-endian at k + off.
-let setBe32 (k: KPtr) (off: int<bytes>) (v: int) = memSetBe32At (int64 k + int64 (int off)) (u32ToI64 v)
+let setBe32 (k: KPtr) (off: int<bytes>) (v: int) = memSetBe32At (kAdd k off) (u32ToI64 v)
 
 let setBe64 (k: KPtr) (off: int<bytes>) (v: int64) =
-    let p = int64 k + int64 (int off)
+    let p = kAdd k off
     memSetBe32At p ((v >>> 32) &&& 4294967295L)
-    memSetBe32At (p + 4L) (v &&& 4294967295L)
+    memSetBe32At (kAdd p 4<bytes>) (v &&& 4294967295L)
 
 // ---- checksums ----
 
@@ -209,7 +224,8 @@ let inetSum (k: KPtr) (len: int<bytes>) (init: int) : int =   // RC-HOT
 
 /// Reflected CRC update over [a, a + n) with polynomial poly (reflected form), table-free: 8 branch-free
 /// shift/xor steps per byte. crc is the 32-bit register as an int64 in 0..2^32-1.
-let memCrcUpdate (poly: int64) (crc: int64) (a: int64) (n: int64) : int64 =   // RC-HOT
+let private memCrcUpdate (poly: int64) (crc: int64) (addr: KPtr) (n: int64) : int64 =   // RC-HOT
+    let a = int64 addr
     let mutable c = crc
     let mutable i = 0L
     while i < n do
@@ -227,14 +243,24 @@ let memCrc32cPoly : int64 = 2197175160L
 
 /// CRC32 incrementally: crc32Finish (crc32Update (crc32Update crc32Init k1 n1) k2 n2).
 let crc32Init : int = ones32
-let crc32Update (crc: int) (k: KPtr) (len: int64<bytes>) : int =
-    sx32 (memCrcUpdate memCrc32Poly (u32ToI64 crc) (int64 k) (int64 len))
+let crc32Update (crc: int) (k: KPtr) (len: int<bytes>) : int =
+    sx32 (memCrcUpdate memCrc32Poly (u32ToI64 crc) k (int64 (int len)))
 let crc32Finish (crc: int) : int = sx32 (u32ToI64 crc ^^^ 4294967295L)
 /// CRC32 (IEEE) of [k, k + len): check value of "123456789" is 0xCBF43926.
-let crc32 (k: KPtr) (len: int64<bytes>) : int = crc32Finish (crc32Update crc32Init k len)
+let crc32 (k: KPtr) (len: int<bytes>) : int = crc32Finish (crc32Update crc32Init k len)
 
 /// CRC32C incrementally, with the same init (crc32Init) and finish (crc32Finish) as crc32.
-let crc32cUpdate (crc: int) (k: KPtr) (len: int64<bytes>) : int =
-    sx32 (memCrcUpdate memCrc32cPoly (u32ToI64 crc) (int64 k) (int64 len))
+let crc32cUpdate (crc: int) (k: KPtr) (len: int<bytes>) : int =
+    sx32 (memCrcUpdate memCrc32cPoly (u32ToI64 crc) k (int64 (int len)))
 /// CRC32C (Castagnoli) of [k, k + len): check value of "123456789" is 0xE3069283.
-let crc32c (k: KPtr) (len: int64<bytes>) : int = crc32Finish (crc32cUpdate crc32Init k len)
+let crc32c (k: KPtr) (len: int<bytes>) : int = crc32Finish (crc32cUpdate crc32Init k len)
+
+// ---- typed overlays (RC.30) ----
+
+/// The [<Struct; RawOverlay>] record 'T viewed at k: field reads/writes go to memory (the record type IS
+/// the layout). Replaces kStruct, which stays as an alias until its callers move.
+let overlay<'T> (k: KPtr) : 'T = Raw.structAt<'T> (int64 k)
+/// Element index of an array of 'T laid out with an explicit stride (on-disk/variable strides, GPT; or any
+/// array until overlayAt exists).
+let overlayStride<'T> (k: KPtr) (stride: int<bytes>) (index: int) : 'T =
+    Raw.structAt<'T> (int64 k + int64 (int stride) * int64 index)

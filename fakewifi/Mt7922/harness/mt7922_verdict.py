@@ -76,9 +76,14 @@ def main():
 
     lines, have = dmesg_lines(serial)
     check("dmesg-captured", have)
+    # The roam test powers an AP off on purpose; mac80211 may still try it from a
+    # cached scan result before the next scan, and that auth must time out.  Only
+    # the AP the guest announced is excused, nothing else.
+    gone = [re.escape(b) for b in re.findall(r"\[t\] roam-ap-off ([0-9a-f:]{17})", serial)]
+    expected = [rf"authentication with {b} timed out" for b in gone]
     problems = []
     for lvl, msg in lines:
-        if any(re.search(p, msg) for p in ADVISORY):
+        if any(re.search(p, msg) for p in ADVISORY + expected):
             continue
         for pat, tag in KERNEL_BAD:
             if re.search(pat, msg):
@@ -99,7 +104,7 @@ def main():
     t = {}
     for m in re.finditer(r"^\[t\] (\S+) (\S+)(.*)$", serial, re.M):
         t.setdefault(m.group(1), []).append((m.group(2), m.group(3).strip()))
-    for name in ["probe", "up", "scan", "scan6g", "connect", "dhcp", "ping", "wpa2", "wpa3", "roam", "ps", "rfkill", "reload", "rmmod"]:
+    for name in ["probe", "up", "scan", "scan6g", "psc", "connect", "dhcp", "ping", "wpa2", "wpa3", "auth-recovery", "roam", "ps", "rfkill", "wowlan", "apdeauth", "apdisassoc", "reload", "rmmod"]:
         key = name
         if name == "rmmod":
             if "reload" not in tests:
@@ -119,12 +124,98 @@ def main():
         if not re.search(r"\[t\] scan6g OK .*freq: ?6135", serial):
             res["scan6g"] = {"verdict": "FAIL", "detail": "6 GHz AP (6g:37, 6135 MHz) not in the scan"}
 
-    if "ps" in tests and res.get("ps", {}).get("verdict") == "PASS":
-        d = re.findall(r"status: .*?ps dozes=(\d+) wakes=(\d+) tim_wakes=(\d+)", model)
-        if not d or int(d[-1][0]) == 0:
-            res["ps"] = {"verdict": "FAIL", "detail": "firmware never dozed (no PS in the model)"}
+    if "psc" in tests and res.get("psc", {}).get("verdict") == "PASS":
+        # the firmware must have been handed PSC-only 6 GHz lists (co-located / plain scan) and a
+        # non-PSC channel only on request, which it scanned passively (no probe requests there)
+        six = re.findall(r"scan \d+: 6 GHz channels \[[^\]]*\] \((\d+) PSC, (\d+) non-PSC\)", model)
+        psc_only = any(int(a) > 0 and int(b) == 0 for a, b in six)
+        nonpsc = any(int(b) > 0 for a, b in six)
+        st = [l for l in model.splitlines() if "status: " in l and "passive6g=" in l]
+        m = re.search(r"probes6g=(\d+) passive6g=(\d+)", st[-1]) if st else None
+        why = []
+        if not psc_only:
+            why.append("no PSC-only 6 GHz scan request reached the firmware")
+        if not nonpsc:
+            why.append("the requested non-PSC channel never reached the firmware")
+        if not m or int(m.group(2)) == 0:
+            why.append("no passive non-PSC 6 GHz channel visit")
+        if why:
+            res["psc"] = {"verdict": "FAIL", "detail": "; ".join(why)}
         else:
-            res["ps"]["detail"] += f" [fw dozes={d[-1][0]} wakes={d[-1][1]} tim_wakes={d[-1][2]}]"
+            res["psc"]["detail"] += f" [fw 6 GHz probes={m.group(1)} (PSC only), passive non-PSC visits={m.group(2)}]"
+    if "wowlan" in tests and res.get("wowlan", {}).get("verdict") == "PASS":
+        # the firmware side of WoWLAN, from the model log, in order
+        ctl = read(os.path.join(a.rundir, "ctl.log"))
+        steps = [
+            (r"WoW start: triggers 0x[0-9a-f]+ \([^)]*magic[^)]*disconnect[^)]*\), wakeup via HIF 2", "WoW armed for magic+disconnect over PCIe"),
+            (r"OFFLOAD bss \d+: ARP offload on \(suspend\)", "ARP offload enabled for suspend"),
+            (r"HIF suspended: WoW armed", "host interface suspended with WoW armed"),
+            (r"WoW wake: magic packet; PME# asserted", "magic packet woke the host (PME#)"),
+            (r"HIF resumed", "host interface resumed"),
+            (r"WoW stop", "WoW stopped after resume"),
+            (r"OFFLOAD bss \d+: ARP offload off \(resume\)", "ARP offload back to runtime"),
+        ]
+        pos, missing = 0, []
+        for pat, what in steps:
+            m = re.compile(pat).search(model, pos)
+            if not m:
+                missing.append(what)
+            else:
+                pos = m.end()
+        if "PME relay" not in ctl:
+            missing.append("PME# was not relayed to the platform")
+        st = [l for l in model.splitlines() if "status: " in l and "wow starts=" in l]
+        held = re.search(r"rx_held=(\d+)", st[-1]) if st else None
+        arpw = re.search(r"fw_arp_wow=(\d+)", st[-1]) if st else None
+        if not arpw or int(arpw.group(1)) == 0:
+            missing.append("the firmware did not answer ARP while the host slept")
+        if not held or int(held.group(1)) == 0:
+            missing.append("no frame was held back by the firmware during suspend")
+        wirq = re.search(r"\[wowlan\] resumed rc=\w+ wakeup_irq=(\S+)", serial)
+        if wirq and wirq.group(1) not in ("1", "?"):
+            missing.append(f"the system woke from IRQ {wirq.group(1)}, not the relayed PME# (i8042 IRQ 1)")
+        if missing:
+            res["wowlan"] = {"verdict": "FAIL", "detail": "; ".join(missing)}
+        else:
+            res["wowlan"]["detail"] += f" [fw: magic-packet wake with PME#, ARP offload in suspend, {held.group(1)} frame(s) held back]"
+    for kick in ("apdeauth", "apdisassoc"):
+        if kick in tests and res.get(kick, {}).get("verdict") == "PASS":
+            # the WPA3 run's frame is a CCMP-protected robust management frame: the hardware
+            # decrypts it (mt76 then checks its PN in the management PN space)
+            st = [l for l in model.splitlines() if "status: " in l and "rx_dec_mgmt=" in l]
+            m = re.search(r"rx_dec_mgmt=(\d+)", st[-1]) if st else None
+            if not m or int(m.group(1)) == 0:
+                res[kick] = {"verdict": "FAIL", "detail": "no protected management frame decrypted by the firmware/hardware"}
+            else:
+                res[kick]["detail"] += f" [hw-decrypted mgmt frames={m.group(1)}]"
+    if "ps" in tests and res.get("ps", {}).get("verdict") == "PASS":
+        st = [l for l in model.splitlines() if "status: " in l and "ps dozes=" in l]
+        kv = {}
+        if st:
+            for k, v in re.findall(r"(\w+)=(\S+)", st[-1].split(" ps ", 1)[-1]):
+                kv.setdefault(k, v)
+        def n(k):
+            try:
+                return int(kv.get(k, "0"))
+            except ValueError:
+                return 0
+        wired = re.search(r"wired arp=(\d+)/(\d+) ping=(\d+)/(\d+)", st[-1]) if st else None
+        ping_rx = int(wired.group(4)) if wired else 0
+        detail = (f" [fw dozes={n('dozes')} wakes={n('wakes')} tim_wakes={n('tim_wakes')}"
+                  f" dtim_listens={n('dtim_listens')} fw_arp={n('fw_arp')} inbound_ping={ping_rx}]")
+        why = []
+        if n("dozes") == 0:
+            why.append("firmware never dozed")
+        if n("tim_wakes") == 0:
+            why.append("no TIM wake for inbound unicast")
+        if n("fw_arp") == 0:
+            why.append("firmware ARP offload never answered")
+        if ping_rx == 0:
+            why.append("no echo reply to the inbound pings")
+        if why:
+            res["ps"] = {"verdict": "FAIL", "detail": "; ".join(why) + detail}
+        else:
+            res["ps"]["detail"] += detail
     if "roam" in tests and res.get("roam", {}).get("verdict") == "PASS":
         if not re.search(r"beacon loss on bss", model):
             notes.append("roam: no firmware beacon-loss event (mac80211 detected the loss itself)")
@@ -140,7 +231,7 @@ def main():
     lints = re.findall(r"hw-lint: .*", model)
     if lints:
         notes.append(f"{len(lints)} hw-lint lines, first: {lints[0]}")
-    unk = re.findall(r"(unhandled \S+ \S+|unmodelled register 0x[0-9a-f]+|unknown tag \d+)", model)
+    unk = re.findall(r"(unhandled \S+ \S+|unmodelled register 0x[0-9a-f]+|unknown tag \d+|legacy \S+ is not a RAM-firmware command)", model)
     if unk:
         notes.append("model unknowns: " + ", ".join(sorted(set(unk))[:20]))
 

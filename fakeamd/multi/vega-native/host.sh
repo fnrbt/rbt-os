@@ -1,0 +1,87 @@
+# shellcheck shell=bash
+# Cross-engine Raven/Picasso acceptance, through Linux amdgpu and native RBT.
+source "$ROOT/fakeamd/multi/vega/host.sh"
+
+dev_prepare() (
+    source "$ROOT/fakeamd/multi/vega/host.sh"
+    dev_prepare || return
+    if [[ "$MODE" = linux ]]; then
+        TMPDIR="$DEV_DIR" gcc -O2 -Wall -Wextra -Werror -static \
+            -o "$DEV_DIR/vega-cross-engine" "$DEV_HOOK_DIR/cross_engine.c"
+        return
+    fi
+    local ip fw
+    for ip in sdma pfp ce me; do
+        fw="$FW_DIR/amdgpu/${AMD_CHIP}_$ip.bin"
+        if [[ -r "$fw" ]]; then
+            cp -L "$fw" "$DEV_DIR/$ip.bin" || return
+        elif [[ -r "$fw.zst" ]]; then
+            zstd -dq -c <"$fw.zst" >"$DEV_DIR/$ip.bin" || return
+        else
+            echo "missing firmware: $fw (or .zst)"; return 77
+        fi
+    done
+)
+
+dev_files() {
+    printf '%s\n' "$DEV_DIR/vega-cross-engine bin/vega-cross-engine" \
+        "$ROOT/fakeamd/multi/vega/guest.sh bin/vega-bind-check"
+}
+
+dev_linux_check() {
+    # The shared bind verdict expects the vega hook name in the harness end
+    # marker. Translate the tag in its input copy, preserving the exit code.
+    local bind_log="$DEV_DIR/vega-bind.log"
+    sed 's/^@@multi end vega-native rc=/@@multi end vega rc=/' "$DEV_GUEST_LOG" >"$bind_log" || return 1
+    (
+        source "$ROOT/fakeamd/multi/vega/host.sh"
+        DEV_GUEST_LOG="$bind_log" dev_linux_check
+    ) || {
+        grep -a '^VEGA-LINUX ' "$DEV_GUEST_LOG"
+        echo "$AMD_CHIP: Linux guest or amdgpu bind verdict failed"; return 1
+    }
+    if ! diff -u <(printf '%s\n' \
+        'VEGA-LINUX PASS SDMA->GFX9 round=1 blocked copy=1024 sdma_fence=0x51daf00d gfx_fence=0x6f580001' \
+        'VEGA-LINUX PASS SDMA->GFX9 round=2 blocked copy=1024 sdma_fence=0x51daf00e gfx_fence=0x6f580002' \
+        'VEGA-LINUX PASS SDMA subwindow=17x4x2 pitch=48->64 GFX9 L2 copy=8192 padding intact' \
+        'VEGA-LINUX PASS GFX9 atomic return32/64 CAS miss, SDMA4 ADD64, two-way CAS64 blocked and resumed') \
+        <(grep -a '^VEGA-LINUX ' "$DEV_GUEST_LOG"); then
+        echo "$AMD_CHIP: missing ordered Linux SDMA->GFX9 submissions"; return 1
+    fi
+    echo "$AMD_CHIP: Linux SDMA->GFX9 dependency and fences verified twice, pitched SDMA, GFX9 L2 copy and two-way atomic handshake verified"
+}
+
+dev_os_qemu_args() {
+    dev_qemu_args || return
+    local ip
+    printf '%s\n' -fw_cfg name=opt/fsc/vega-native,string=1
+    for ip in sdma pfp ce me; do
+        printf '%s\n' -fw_cfg "name=opt/fsc/vega-$ip,file=$DEV_DIR/$ip.bin"
+    done
+}
+
+# The diagnostic finishes before dispatch; let multi wait for the usual OS
+# readiness marker as well, so a passing diagnostic cannot cut boot short.
+dev_os_done() { echo '^\[RBT\] dispatch'; }
+
+dev_os_check() {
+    local ids did prefix
+    ids=$(_amd_ids) || return 1
+    read -r _ did _ <<<"$ids"
+    prefix="[VEGA-NATIVE] PASS 1002:${did#0x}"
+    rm -f "$DEV_DIR/model.so" "$DEV_DIR"/{sdma,pfp,ce,me}.bin
+    if ! diff -u <(printf '%s\n' \
+        "$prefix SDMA->GFX9 direct blocked copy=1024 sdma_fence=0x51daf00d sdma_rptr=64 gfx_fence=0x6f580001 gfx_rptr_dw=256" \
+        "$prefix SDMA->GFX9 indirect blocked copy=1024 sdma_fence=0x51daf00e sdma_rptr=128 gfx_fence=0x6f580002 gfx_rptr_dw=512" \
+        "$prefix SDMA->GFX9 queues stopped") \
+        <(grep -aE '^\[VEGA-NATIVE\] (PASS|FAIL) ' "$SERIAL_LOG"); then
+        grep -a '^\[VEGA-NATIVE\]' "$SERIAL_LOG"
+        echo "$AMD_CHIP: missing ordered native SDMA->GFX9 submissions or clean shutdown"; return 1
+    fi
+    if grep -Fq " FAIL $AMD_CHIP " "$DEV_DIR/model.log" ||
+       ! grep -Eq " PASS $AMD_CHIP 1002:${did#0x} .*HWLINT 0 .*CP [1-9][0-9]* packets 0 EOPs; SDMA [1-9][0-9]* packets 0 traps$" "$DEV_DIR/model.log"; then
+        tail -n 20 "$DEV_DIR/model.log"
+        echo "$AMD_CHIP: missing clean model completion with CP and SDMA packets executed"; return 1
+    fi
+    echo "$AMD_CHIP: SDMA->GFX9 direct/indirect dependency, ordered fences and pointer writeback, HWLINT 0"
+}

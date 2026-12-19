@@ -10,7 +10,7 @@ module GtProc
 // The reply is a msg on the client's ring: +0 result, +4.. extra.
 // BO handles, VAs and fences travel as ints: zero copy (gpu_bo.fs).
 //
-//   GT_OPEN                         -> client id (own PPGTT + bcs/rcs contexts)
+//   GT_OPEN                         -> client id (own PPGTT, lazy engine contexts)
 //   GT_CLOSE cid                    -> 1 (waits for its jobs, unmaps, frees)
 //   GT_BO_NEW cid bytes place       -> bo (the client owns one reference)
 //   GT_BO_MAP cid bo                -> va (lo) / +4 va (hi) in the client PPGTT
@@ -18,7 +18,6 @@ module GtProc
 //   GT_EXEC cid eng bo vaLo vaHi n bo1..bo5 -> fence (batch at va, holds bos)
 //   GT_FILL bo off pitch x y w h argb       -> fence (kernel blitter job)
 //   GT_COPY sbo soff spitch sx sy dbo doff dpitch dx dy w h -> fence
-//   GT_FILL_PHYS lo hi bytesK pitch x y w h argb uc -> fence (compositor targets)
 //   GT_WAIT fence                   -> 1 ok / -1 error (replied when signalled)
 //   GT_STATS                        -> prints counters, 1
 let GT_OPEN = 1
@@ -31,24 +30,24 @@ let GT_FILL = 7
 let GT_COPY = 8
 let GT_WAIT = 9
 let GT_STATS = 10
-let GT_FILL_PHYS = 11
 let GT_SET_HANG_US = 12
 let GT_BO_MIGRATE = 13              // bo target(BO_SYS/BO_VRAM) -> 1 / 0 busy / -1
 let GT_BO_INFO = 14                 // bo -> current placement | refs << 8 | pins << 16
 
+// The opt-in legacy batch diagnostics use this ring; the compositor does not
+// receive it and normal boot does not create it.
 let mutable gtReqRing = 0
-let mutable gtIrqFlag = 0          // page: +0 flag (ISR sets), +4 waiter state
 let mutable gtProcPid = -1
-let mutable gtWantIrq = 0          // J's MSI stub carries our GT handler
 
 // ---- clients ----
-let gtCliMax = 16
-let gtCliUsed : int[] = Array.zeroCreate 16
-let gtCliVm : int[] = Array.zeroCreate 16
-let gtCliCtx : int[] = Array.zeroCreate 32      // cid*2 + engine
+let gtCliMax = gtVmMax
+let gtCliUsed : int[] = Array.zeroCreate gtCliMax
+let gtCliVm : int[] = Array.zeroCreate gtCliMax
+let gtCliCtx : int[] = Array.zeroCreate (gtCliMax * gtEngMax)
+let gtCliCtxSlot (cid: int) (e: int) = cid * gtEngMax + e
 let gtMapMax = 64
 let gtMapBo : int[] = Array.zeroCreate 1024     // cid*64 + i
-let gtMapVa : int[] = Array.zeroCreate 1024
+let gtMapVa : GpuVa[] = Array.zeroCreate 1024
 let gtMapPages : int[] = Array.zeroCreate 1024
 
 // ---- fence waiters ----
@@ -59,11 +58,11 @@ let mutable gtWaitN = 0
 
 // Device operations of the GT, handed to the BO layer per call (runs here,
 // in the GT proc; nothing is stored).
-let gtDevOps (op: int) (d: int) (a: int) (b: int) (c: int) =
+let gtDevOps (op: int) (d: int) (a: DmaAddr) (b: DmaAddr) (c: int) =
     if op = GPU_OP_COPY then gtDevCopy d a b c
-    elif op = GPU_OP_CLEAR then gtDevClear d a b c
+    elif op = GPU_OP_CLEAR then gtDevClear d a c 0
     else
-        gtService ()
+        gtSvc ()
         0
 
 let gtReply (ring: int) (v: int) (v2: int) =
@@ -81,13 +80,11 @@ let gtCliOpen () =
     let vm = gtVmNew ()
     if vm = 0 then -1
     else
-    let cb = gtCtxNew GT_BCS vm cid
-    let cr = gtCtxNew GT_RCS vm cid
-    if cb < 0 || cr < 0 then -1
-    else
     gtCliVm.[cid] <- vm
-    gtCliCtx.[cid * 2 + GT_RCS] <- cr
-    gtCliCtx.[cid * 2 + GT_BCS] <- cb
+    let mutable e = 0
+    while e < gtEngCount do
+        gtCliCtx.[gtCliCtxSlot cid e] <- -1
+        e <- e + 1
     gtCliUsed.[cid] <- 1
     let mutable i = 0
     while i < gtMapMax do
@@ -100,21 +97,21 @@ let gtCliOk (cid: int) = if cid > 0 && cid < gtCliMax && gtCliUsed.[cid] = 1 the
 // Map a BO into the client's PPGTT (only that client's address space).
 let gtCliMap (cid: int) (bo: int) =
     if gtCliOk cid = 0 || boValid bo = 0 then
-        0
+        gpuVaOf 0L
     else
     let mutable slot = -1
     let mutable i = 0
     while slot < 0 && i < gtMapMax do
         if gtMapBo.[cid * gtMapMax + i] = 0 then slot <- i
         i <- i + 1
-    if slot < 0 then 0
+    if slot < 0 then gpuVaOf 0L
     else
     let vm = gtCliVm.[cid]
     let bytes = boSize bo
     let pages = bytes / 4096
     let va = gtVmAllocVa vm bytes
-    let ok = gtVmMapPhys vm va (boDmaAddr bo 0) pages (boCache bo)
-    if ok = 0 then 0
+    let ok = gtVmMapPhys vm va (boDmaAddr bo 0<bytes>) pages (boCache bo)
+    if ok = 0 then gpuVaOf 0L
     else
     boRetain bo                                 // the mapping holds a reference
     boPin bo                                    // and keeps it in place
@@ -147,10 +144,18 @@ let gtCliUnmap (cid: int) (bo: int) =
         i <- i + 1
     r
 
-let gtCtxIdle (c: int) = if gtJobOldest c < 0 && gtEngInflight.[gtCtxEng.[c]] - 1 <> c && gtEngPending.[gtCtxEng.[c]] - 1 <> c then 1 else 0
+let gtCtxIdle (c: int) =
+    if gtGuc = 1 then gtGucCtxIdle c
+    elif gtJobOldest c < 0 && gtEngInflight.[gtCtxEng.[c]] - 1 <> c && gtEngPending.[gtCtxEng.[c]] - 1 <> c then 1 else 0
 
 let gtCliCanClose (cid: int) =
-    if gtCtxIdle gtCliCtx.[cid * 2] = 1 && gtCtxIdle gtCliCtx.[cid * 2 + 1] = 1 then 1 else 0
+    let mutable e = 0
+    let mutable idle = 1
+    while idle = 1 && e < gtEngCount do
+        let c = gtCliCtx.[gtCliCtxSlot cid e]
+        if c >= 0 then idle <- gtCtxIdle c
+        e <- e + 1
+    idle
 
 let gtCtxFree (c: int) =
     gtGgttUnmap gtCtxLrcGgtt.[c] gtCtxLrcPages.[c]
@@ -164,8 +169,11 @@ let gtCliClose (cid: int) =
     while i < gtMapMax do
         gtCliUnmapSlot cid i
         i <- i + 1
-    gtCtxFree gtCliCtx.[cid * 2]
-    gtCtxFree gtCliCtx.[cid * 2 + 1]
+    let mutable e = 0
+    while e < gtEngCount do
+        let c = gtCliCtx.[gtCliCtxSlot cid e]
+        if c >= 0 then gtCtxFree c
+        e <- e + 1
     gtVmFree gtCliVm.[cid]
     gtCliUsed.[cid] <- 0
 
@@ -182,11 +190,23 @@ let gtAddWaiter (f: int) (ring: int) =
 
 let gtFenceStatus (f: int) = if gpuFenceError f = 1 then -1 else 1
 
+// Error fences cannot be observed as finished while the GuC can still DMA
+// through the failed job's BOs.
+let gtFenceReady (f: int) =
+    let mutable ready = gpuFenceDone f
+    let mutable j = 0
+    while ready = 1 && j < gtJobMax do
+        if gtJobUsed.[j] = 1 && gtJobFence.[j] = f then
+            let c = gtJobCtx.[j]
+            if gtEngQuarantined.[gtCtxEng.[c]] = 1 || (gtGuc = 1 && gtCtxBanned.[c] = 1) then ready <- 0
+        j <- j + 1
+    ready
+
 let gtWaitersPoll () =
     let mutable i = 0
     while i < gtWaitN do
         let f = gtWaitFence.[i]
-        if gpuFenceDone f = 1 then
+        if gtFenceReady f = 1 then
             gtReply gtWaitRing.[i] (gtFenceStatus f) 0
             gtWaitN <- gtWaitN - 1
             gtWaitFence.[i] <- gtWaitFence.[gtWaitN]
@@ -226,12 +246,12 @@ let gtStatsPrint () =
     nl ()
 
 let gtA (m: int) (i: int) = msgReadI32 m (4 + 4 * i)
-let gtA64 (m: int) (i: int) = (msgReadI32 m (4 + 4 * i)) ||| ((msgReadI32 m (8 + 4 * i)) <<< 32)
+let gtA64 (m: int) (i: int) = (int64 (msgReadI32 m (4 + 4 * i)) &&& 4294967295L) ||| ((int64 (msgReadI32 m (8 + 4 * i)) &&& 4294967295L) <<< 32)
 
 let gtDoExec (m: int) =
     let cid = gtA m 0
     let eng = gtA m 1
-    if gtCliOk cid = 0 || eng < 0 || eng > 1 then -1
+    if gtCliOk cid = 0 || eng < 0 || eng >= gtEngCount then -1
     else
     let bos : int[] = Array.zeroCreate 6
     bos.[0] <- gtA m 2
@@ -246,13 +266,22 @@ let gtDoExec (m: int) =
         if boValid bos.[k] = 0 then ok <- 0
         k <- k + 1
     if ok = 0 then -1
-    else gtSubmitBatch gtCliCtx.[cid * 2 + eng] (gtA64 m 3) bos (if n + 1 > 6 then 6 else n + 1)
+    else
+        let slot = gtCliCtxSlot cid eng
+        let c =
+            if gtCliCtx.[slot] >= 0 then gtCliCtx.[slot]
+            else
+                let next = gtCtxNew eng gtCliVm.[cid] cid
+                gtCliCtx.[slot] <- next
+                next
+        if c < 0 then -1
+        else gtSubmitBatch c (gpuVaOf (gtA64 m 3)) bos (if n + 1 > 6 then 6 else n + 1)
 
 let gtDoFill (m: int) =
     let bo = gtA m 0
     if boValid bo = 0 then -1
     else
-    let bas = boDmaAddr bo (gtA m 1)
+    let bas = boDmaAddr bo (gtA m 1 * 1<bytes>)
     gtBlitFill bas (boSize bo - gtA m 1) (gtA m 2) (gtA m 3) (gtA m 4) (gtA m 5) (gtA m 6) (gtA m 7) (boCache bo) bo
 
 let gtDoCopy (m: int) =
@@ -260,34 +289,33 @@ let gtDoCopy (m: int) =
     let dbo = gtA m 5
     if boValid sbo = 0 || boValid dbo = 0 then -1
     else
-    let s = boDmaAddr sbo (gtA m 1)
-    let d = boDmaAddr dbo (gtA m 6)
+    let s = boDmaAddr sbo (gtA m 1 * 1<bytes>)
+    let d = boDmaAddr dbo (gtA m 6 * 1<bytes>)
     gtBlitCopy s (boSize sbo - gtA m 1) (gtA m 2) (gtA m 3) (gtA m 4) d (boSize dbo - gtA m 6) (gtA m 7) (gtA m 8) (gtA m 9) (gtA m 10) (gtA m 11) sbo dbo
 
 let gtHandle (m: int) =
     let op = msgReadI32 m 0
-    let ring = msgReadI64 m 56
+    let ring = msgReadI32 m 56
     let mutable r = 0
     let mutable r2 = 0
     let mutable deferred = 0
-    if op = GT_OPEN then r <- gtCliOpen ()
+    if gtUp = 0 then r <- -1
+    elif op = GT_OPEN then r <- gtCliOpen ()
     elif op = GT_BO_NEW then
         let dev = if gtA m 3 > 0 then gtA m 3 else gtDev
-        r <- if gtCliOk (gtA m 0) = 1 && gdCopyKind.[dev] = 1 then boCreate gtDevOps dev (gtA m 1) (gtA m 2) else 0
+        r <- if gtCliOk (gtA m 0) = 1 && (gdCopyKind (dev)) = 1 then boCreate gtDevOps dev (gtA m 1) (gtA m 2) else 0
     elif op = GT_BO_MAP then
         let va = gtCliMap (gtA m 0) (gtA m 1)
-        r <- va &&& gpuM32
-        r2 <- va >>> 32
+        r <- int (int64 va &&& 4294967295L)
+        r2 <- int (int64 va >>> 32)
     elif op = GT_BO_UNMAP then r <- gtCliUnmap (gtA m 0) (gtA m 1)
     elif op = GT_EXEC then r <- gtDoExec m
     elif op = GT_FILL then r <- gtDoFill m
     elif op = GT_COPY then r <- gtDoCopy m
-    elif op = GT_FILL_PHYS then
-        r <- gtBlitFill (gtA64 m 0) (gtA m 2 * 1024) (gtA m 3) (gtA m 4) (gtA m 5) (gtA m 6) (gtA m 7) (gtA m 8) (if gtA m 9 = 1 then BO_CACHE_UC else BO_CACHE_WB) 0
     elif op = GT_WAIT then
         let f = gtA m 0
-        gtService ()                        // faults / retire before answering
-        if gpuFenceDone f = 1 then r <- gtFenceStatus f
+        gtSvc ()                        // faults / retire before answering
+        if gtFenceReady f = 1 then r <- gtFenceStatus f
         else
             gtAddWaiter f ring
             deferred <- 1
@@ -312,57 +340,391 @@ let gtHandle (m: int) =
     msgRelease m
     if deferred = 0 then gtReply ring r r2
 
-let gtProcMain () =
-    gpuDevSetOwner gtDev (getMyPid ())
-    gtInit ()
-    if gtWantIrq = 1 && gtUp = 1 then gtIrqArm ()
+// The display gets a single ordered BCS queue. The target is fixed at wiring:
+// one linear shadow plus two display-owned scanout allocations. Copy inputs
+// must be separately granted for each operation, and are mapped read-only.
+let private gtSurfaceFillOp = 1
+let private gtSurfaceCopyOp = 2
+let private gtSurfacePresentOp = 3
+let private gtSurfaceRequestBytes = 36
+let private gtSurfaceShadowVa = gpuVaOf 0x100000000L
+let private gtSurfaceScanout0Va = gpuVaOf 0x200000000L
+let private gtSurfaceScanout1Va = gpuVaOf 0x300000000L
+let private gtSurfaceSourceVa = gpuVaOf 0x400000000L
+
+[<Struct>]
+type GtSurfacePort =
+    private
+        { Commands: SendEndpoint
+          Completions: RecvEndpoint
+          Request: int }
+
+[<Struct>]
+type private GtSurfaceTarget =
+    { Shadow: int
+      Pitch: int<bytes>
+      Width: int
+      Height: int
+      Scanout0: DmaAddr
+      Scanout1: DmaAddr
+      ScanoutPitch: int<bytes>
+      ScanoutPages: int
+      Tiling: int }
+
+type private GtSurfaceOwner =
+    { Target: GtSurfaceTarget
+      Commands: RecvEndpoint
+      Completions: SendEndpoint
+      DisplaySerial: int
+      Request: int
+      mutable StallAt: int
+      mutable Vm: int
+      mutable Ctx: int
+      mutable Pending: int
+      mutable Source: int
+      mutable SourcePages: int
+      mutable Closed: bool }
+
+let private gtSurfaceScanoutVa slot =
+    if slot = 0 then gtSurfaceScanout0Va else gtSurfaceScanout1Va
+
+let private gtSurfaceMapTarget (d: GtSurfaceOwner) =
+    let t = d.Target
+    let bytes = (int t.Pitch) * t.Height
+    let pages = (bytes + 4095) / 4096
+    let shadow = bufAddrPtr t.Shadow
+    let vm = gtVmNew ()
+    d.Vm <- vm
+    if vm = 0 || kIsNull shadow || bytes > bufCap t.Shadow then false
+    else
+    gtVmMapPhys vm gtSurfaceShadowVa (gpuDmaMap gtDev shadow) pages BO_CACHE_WB = 1 &&
+        gtVmMapPhys vm gtSurfaceScanout0Va t.Scanout0 t.ScanoutPages BO_CACHE_WB = 1 &&
+        gtVmMapPhys vm gtSurfaceScanout1Va t.Scanout1 t.ScanoutPages BO_CACHE_WB = 1 &&
+        gtInvalidateEngineTlb GT_BCS
+
+let private gtSurfaceDropSource (d: GtSurfaceOwner) =
+    if d.Source <> 0 then
+        // The preceding fence has been retired, or no job was submitted.
+        // Invalidate before a future submission can reference this VA.
+        if d.SourcePages > 0 then gtVmClearRange d.Vm gtSurfaceSourceVa d.SourcePages
+        d.SourcePages <- 0
+        bufRelease d.Source
+        d.Source <- 0
+
+let private gtSurfaceMapSource (d: GtSurfaceOwner) (bytes: int64<bytes>) =
+    let src = d.Source
+    if src = 0 || src = d.Target.Shadow || bytes > int64 (bufCap src) * 1L<bytes> then false
+    else
+        let pages = int ((bytes + 4095L<bytes>) / 4096L<bytes>)
+        let mutable chunk = 0
+        let mutable ok = true
+        let baseCount = gtVmMapped.[d.Vm]
+        while ok && d.SourcePages < pages do
+            let ptr = bufChunkPtr src chunk
+            let n = min (pages - d.SourcePages) (bufChunkBytes src chunk / 4096)
+            ok <- n > 0 && not (kIsNull ptr) &&
+                  gtVmMapReadOnly d.Vm (gpuVaAdd gtSurfaceSourceVa (d.SourcePages * 4096<bytes>)) (gpuDmaMap gtDev ptr) n = 1
+            d.SourcePages <- gtVmMapped.[d.Vm] - baseCount
+            chunk <- chunk + 1
+        ok && gtInvalidateEngineTlb GT_BCS
+
+let private gtSurfaceRearm (c: int) =
+    // A private timeline is reused only after all failed work retired and
+    // the hardware context stopped. No old completion escapes the port.
+    let tl = gtCtxTl.[c]
+    gtCtxInitRegs c
+    kWr32 (gtCtxBc c) 0<bytes> (fenceTlLast tl)
+    fenceTimelineResume tl
+    gtCtxBanned.[c] <- 0
+    gucCtxSince.[c] <- 0L<us>
+    putS "[GT-D] BCS context rearmed\n"
+
+let private gtSurfaceStall (c: int) =
+    let scratch = gtCtxBcGgtt c + 16
+    kWr32 (gtCtxBc c) 16<bytes> 0
+    gtEmit c ((0x1C <<< 23) ||| (1 <<< 22) ||| (1 <<< 15) ||| (4 <<< 12) ||| 2)
+    gtEmit c 1
+    gtEmit c scratch
+    gtEmit c 0
+
+let private gtSurfaceReply (d: GtSurfaceOwner) status =
+    if bufGiveTo d.Request d.DisplaySerial = 1 then
+        let _ = endpointTrySendTo d.Completions d.DisplaySerial status
+        ()
+    else
+        bufRelease d.Request
+        d.Closed <- true
+
+let private gtSurfaceSubmit (d: GtSurfaceOwner) op a b sx sy x y w h =
+    let t = d.Target
+    let p = int t.Pitch
+    let slot = a
+    let sp = b
+    let validRect =
+        x >= 0 && y >= 0 && w > 0 && h > 0 && w <= t.Width - x && h <= t.Height - y &&
+        x + w <= 32767 && y + h <= 32767
+    let validSource =
+        op <> gtSurfaceCopyOp ||
+        (sx >= 0 && sy >= 0 && sp > 0 && sp <= 65535 && (sp &&& 3) = 0 &&
+         w <= sp / 4 - sx && sy <= 32767 - h)
+    let scanoutPitch = if t.Tiling = 0 then int t.ScanoutPitch else int t.ScanoutPitch / 4
+    if gtUp = 0 || d.Closed || d.Pending <> 0 || gtEngQuarantined.[GT_BCS] <> 0 ||
+       not validRect || not validSource || p <= 0 || p > 65535 ||
+       (op = gtSurfacePresentOp && (slot < 0 || slot > 1 || scanoutPitch > 65535)) then 0
+    else
+        gtUnpark ()
+        if d.Ctx < 0 && d.Vm = 0 then
+            if gtSurfaceMapTarget d then d.Ctx <- gtCtxNew GT_BCS d.Vm 0
+            if d.Ctx < 0 && d.Vm <> 0 then
+                gtVmFree d.Vm
+                d.Vm <- 0
+        let c = d.Ctx
+        if c < 0 || (gtCtxBanned.[c] = 1 && gtCtxIdle c = 0) then 0
+        else
+            if gtCtxBanned.[c] = 1 then gtSurfaceRearm c
+            let mapped =
+                if op <> gtSurfaceCopyOp then true
+                else
+                    let last = (int64 (sy + h - 1) * int64 sp + 4L * int64 (sx + w)) * 1L<bytes>
+                    gtSurfaceMapSource d last
+            let j = if mapped && gtRingSpace c >= 256 then gtJobNew c else -1
+            if j < 0 then
+                gtSurfaceDropSource d
+                0
+            else
+                gtEmit c MI_ARB_CHECK
+                if d.StallAt > 0 then
+                    d.StallAt <- d.StallAt - 1
+                    if d.StallAt = 0 then gtSurfaceStall c
+                if op = gtSurfaceFillOp then gtEmitFastColor c gtSurfaceShadowVa p x y w h a gtMocsWb
+                elif op = gtSurfaceCopyOp then gtEmitFastCopy c gtSurfaceSourceVa sp sx sy gtSurfaceShadowVa p x y w h 0
+                else gtEmitFastCopy c gtSurfaceShadowVa p x y (gtSurfaceScanoutVa slot) (int t.ScanoutPitch) x y w h t.Tiling
+                gtJobClose j c
+
+let private gtSurfaceReceiveSource (d: GtSurfaceOwner) (request: KPtr) op =
+    if op = gtSurfaceCopyOp then
+        let src = kRd32 request 4<bytes>
+        if bufTakeFrom src d.DisplaySerial = 1 then d.Source <- src
+
+let private gtSurfaceRequest (d: GtSurfaceOwner) =
+    if bufTakeFrom d.Request d.DisplaySerial = 1 then
+        let request = bufAddrPtr d.Request
+        let op = kRd32 request 0<bytes>
+        gtSurfaceReceiveSource d request op
+        if op = gtSurfaceFillOp || op = gtSurfaceCopyOp || op = gtSurfacePresentOp then
+            d.Pending <-
+                gtSurfaceSubmit d op (kRd32 request 4<bytes>) (kRd32 request 8<bytes>)
+                    (kRd32 request 12<bytes>) (kRd32 request 16<bytes>) (kRd32 request 20<bytes>)
+                    (kRd32 request 24<bytes>) (kRd32 request 28<bytes>) (kRd32 request 32<bytes>)
+        if d.Pending = 0 then
+            gtSurfaceDropSource d
+            gtSurfaceReply d 0
+
+let private gtSurfacePoll (d: GtSurfaceOwner) =
+    // On a reset timeout the engine can still DMA; do not acknowledge and
+    // do not release or unmap memory. The previous scanout remains live.
+    if d.Pending <> 0 && gtFenceReady d.Pending = 1 then
+        let error = gpuFenceError d.Pending = 1
+        if not error || gtCtxIdle d.Ctx = 1 then
+            gtSurfaceDropSource d
+            d.Pending <- 0
+            if not d.Closed then gtSurfaceReply d (if error then 2 else 1)
+            else bufRelease d.Request
+    if d.Closed && d.Pending = 0 && (d.Ctx < 0 || gtCtxIdle d.Ctx = 1) then
+        // Controller death cancels unread endpoint words. The exclusively
+        // transferred request still carries its source grant, if any.
+        if bufTakeFrom d.Request d.DisplaySerial = 1 then
+            let request = bufAddrPtr d.Request
+            gtSurfaceReceiveSource d request (kRd32 request 0<bytes>)
+            gtSurfaceDropSource d
+            bufRelease d.Request
+        if d.Ctx >= 0 then
+            gtUnpark ()
+            gtCtxFree d.Ctx
+        if d.Vm <> 0 then gtVmFree d.Vm
+        bufRelease d.Target.Shadow
+        true
+    else false
+
+type private GtProcWiring =
+    { DiagnosticRequests: int
+      Irq: IrqWait
+      UseIrq: bool
+      DeviceId: int
+      Revision: int
+      Firmware: FwPort
+      Display: GtSurfaceOwner option }
+
+let private gtProcMain (w: GtProcWiring) =
+    gpuDevSetOwner gtDev (int (selfPid ()))
+    gtInit w.DeviceId
+    if gtUp = 1 && gtInfo.Guc = 1 then gtGucBringUp w.DeviceId w.Revision (fwClientOpen w.Firmware) "i915/adlp_guc_70.bin" "i915/tgl_huc.bin"
+    if w.UseIrq && gtUp = 1 then gtIrqArm ()
     putS "[GT-P] started irq="
     putd gtIrqOn
     nl ()
-    let req = gtReqRing
-    let flag = gtIrqFlag
-    let mutable running = 1
-    while running = 1 do
-        // Without the GT interrupt (or while it is not armed) poll every
-        // 100 us while the GPU has work; block otherwise.
-        let busy = gtAnyBusy ()
-        // With the GT interrupt armed the poll is only a safety net.
-        let tmo = if busy = 1 || gtWaitN > 0 then gtUs (if gtIrqOn = 1 then 2000 else 100) else 0
-        let m = sync (Choose(Recv req, Wrap(WaitFlag flag, fun _ -> 1))) tmo
-        if m > 1 then gtHandle m
-        if m = 1 then gtIrqs <- gtIrqs + 1
-        gtService ()
-        gtWaitersPoll ()
+    bufCapStrict ()
+    let mutable display =
+        match w.Display with
+        | Some d when bufTakeFrom d.Target.Shadow d.DisplaySerial = 1 -> w.Display
+        | _ -> None
+    let mutable surfaceEvent = false
+    let irq = Wrap(WaitIrq w.Irq, fun _ -> 1)
+    let diagnostic = if w.DiagnosticRequests <> 0 then Choose(Recv w.DiagnosticRequests, irq) else irq
+    let displayEvents =
+        match display with
+        | Some d ->
+            let receive =
+                Wrap(endpointRecvEvent d.Commands, fun m ->
+                    surfaceEvent <- true
+                    m)
+            Choose(receive, diagnostic)
+        | None -> diagnostic
+    // The engine owner outlives a display connection. Device-wide HWSP,
+    // interrupt and GuC allocations are not display-owned and must remain
+    // pinned until the device itself is shut down.
+    while true do
+        let busy = gtAnyBusy () ||| (if gtGuc = 1 then gucPending () else 0)
+        let draining = match display with Some d -> d.Pending <> 0 || d.Closed | None -> false
+        let deadline =
+            if busy = 1 || gtWaitN > 0 || draining then
+                deadlineInUs ((if gtIrqOn = 1 then 2000L else 100L) * 1L<us>)
+            elif display.IsSome then deadlineInMs 20L<ms>
+            else deadlineNever
+        surfaceEvent <- false
+        let events = match display with Some d when not d.Closed -> displayEvents | _ -> diagnostic
+        let m = syncUntil events deadline
+        if surfaceEvent then
+            match display with
+            | Some d ->
+                if m = ENDPOINT_CLOSED || procSerialAlive d.DisplaySerial = 0 then d.Closed <- true
+                elif m = 1 then gtSurfaceRequest d
+            | None -> ()
+        elif m > 1 then gtHandle m
+        elif m = 1 then gtIrqs <- gtIrqs + 1
+        gtSvc ()
+        if w.DiagnosticRequests <> 0 then gtWaitersPoll ()
+        match display with
+        | Some d ->
+            if procSerialAlive d.DisplaySerial = 0 then d.Closed <- true
+            if gtSurfacePoll d then display <- None
+        | None -> ()
 
-// Start the GT owner proc (Intel GPU bound).
-let gtStart () =
-    if intelBar0 <> 0 && gtProcPid < 0 then
-        // generic BO layer (tables only) + this device
-        gpuBoInit ()
-        gtDev <- gpuDevRegister GPU_DEV_IGPU_INTEL GPU_DF_SYS_COHERENT
-        gdCopyKind.[gtDev] <- 1
-        gtReqRing <- ringCreate 64
-        let pg = pageAlloc ()
-        if pg <> 0 && gtReqRing <> 0 then
-            memzero pg 4096
-            gtIrqFlag <- pg
-            gtIrqFlagPage <- pg
-            // GT interrupt: our handshake bytes go into J's MSI stub; the
-            // emitter runs here and now (kernel, at boot, by intelRebuildIsr),
-            // never in another proc.  Armed by the GT proc after bring-up.
-            intelIsrEmitExtra <- (fun () -> gtEmitIsrGt ())
-            gtWantIrq <- intelRebuildIsr ()
-            intelIsrEmitExtra <- (fun () -> ())
-            gtProcPid <- spawnWith 0 0 50 (fun () -> gtProcMain ())
-            putS "[GT] owner proc pid="
-            putd gtProcPid
-            nl ()
+// Compose the fixed display grant from the bound Intel primary. Only the
+// endpoints and a buffer recipient are returned to the compositor.
+let gtStart (firmware: FwPort) (diagnostics: bool) (stallAt: int) : GtSurfacePort option =
+    let did = if int64 intelMmio <> 0L then gpuPciDid else 0
+    let surface = intelDispOn = 1 && intelShadowBuf <> 0 && intelIsDgfx = 0
+    if not (gtSupportsSurfaceCommands did) then
+        if diagnostics && did <> 0 then putS "[GT] init FAILED: no supported GT record\n"
+        None
+    elif not surface && not diagnostics then None
+    else
+        let target =
+            if not surface then None
+            else
+                Some
+                    { Shadow = intelShadowBuf; Pitch = intelShadowStride * 1<bytes>; Width = intelModeW; Height = intelModeH
+                      Scanout0 = dmaOfPaddr (paddrOf (intelBufPhys 0)); Scanout1 = dmaOfPaddr (paddrOf (intelBufPhys 1))
+                      ScanoutPitch = intelFbStride * 1<bytes>; ScanoutPages = intelFbPages
+                      Tiling = if intelTiling = planeTileX then 1 elif intelTiling = planeTileY then 2 else 0 }
+        let req = if diagnostics then ringCreate 64 else 0
+        let struct (cmdCtl, cmdTx, cmdRx) =
+            if surface then endpointCreate 2 else struct (0L<endpointctl>, 0L<sendendpoint>, 0L<recvendpoint>)
+        let struct (doneCtl, doneTx, doneRx) =
+            if surface then endpointCreate 2 else struct (0L<endpointctl>, 0L<sendendpoint>, 0L<recvendpoint>)
+        let h = bufAlloc 4096
+        let request = if surface then bufAlloc gtSurfaceRequestBytes else 0
+        let serial = bufMe ()
+        let identity =
+            if h = 0 || (diagnostics && req = 0) || (surface && (request = 0 || int64 cmdTx = 0L || int64 doneRx = 0L)) then 0L<procidentity>
+            else
+                gpuBoInit ()
+                gtDev <- gpuDevRegister GPU_DEV_IGPU_INTEL GPU_DF_SYS_COHERENT
+                gdSetCopyKind gtDev 1
+                let irq = irqWaitAlloc ()
+                let useIrq =
+                    let extra = bufAddrPtr h
+                    let extraBytes = gtBuildIsrExtra extra (rtIrqCounter irq)
+                    intelRebuildIsr extra extraBytes = 1
+                spawnWithEndpointWiring "gt" 0 (heapSize 1048576L<bytes>) 0L<bytes>
+                    (fun child ->
+                        let fw = if gtWantsGuCFirmware did then fwMovePort firmware child false else Some fwNoPort
+                        match fw with
+                        | None -> None
+                        | Some assigned ->
+                            match target with
+                            | None ->
+                                Some { DiagnosticRequests = req; Irq = irq; UseIrq = useIrq; DeviceId = did; Revision = gpuPciRevision; Firmware = assigned; Display = None }
+                            | Some target ->
+                                let rx = endpointMoveRecv cmdRx child false
+                                let tx = endpointMoveSend doneTx child false
+                                let childSerial = int (int64 child >>> 32)
+                                if int64 rx = 0L || int64 tx = 0L || bufShareTo target.Shadow childSerial <> 1 then None
+                                else
+                                    let d =
+                                        { Target = target; Commands = rx; Completions = tx; DisplaySerial = serial
+                                          Request = request; StallAt = stallAt; Vm = 0; Ctx = -1; Pending = 0; Source = 0
+                                          SourcePages = 0; Closed = false }
+                                    Some { DiagnosticRequests = req; Irq = irq; UseIrq = useIrq; DeviceId = did; Revision = gpuPciRevision; Firmware = assigned; Display = Some d })
+                    gtProcMain
+        if h <> 0 then bufRelease h
+        if int64 identity = 0L then
+            let _ = endpointRevoke cmdCtl
+            let _ = endpointRevoke doneCtl
+            if request <> 0 then bufRelease request
+            if req <> 0 then ringFree req
+            None
+        else
+            if diagnostics then
+                gtReqRing <- req
+                gtProcPid <- int (procIdentityPid identity)
+            if surface then Some { Commands = cmdTx; Completions = doneRx; Request = request } else None
 
-// ============================================================================
-// Client side (any proc).  Each client proc owns a reply ring.
-// ============================================================================
+// Move the reusable request buffer to the worker, which moves it back after
+// retirement. Endpoint closure is not evidence that dispatched DMA stopped.
+let private gtcSurfaceCall (port: GtSurfacePort) op a b sx sy x y w h =
+    let worker = endpointReceiverForSend port.Commands
+    if worker <= 0 then 0
+    elif op = gtSurfaceCopyOp && bufShareTo a worker <> 1 then 0
+    else
+        let request = bufAddrPtr port.Request
+        kWr32 request 0<bytes> op
+        kWr32 request 4<bytes> a
+        kWr32 request 8<bytes> b
+        kWr32 request 12<bytes> sx
+        kWr32 request 16<bytes> sy
+        kWr32 request 20<bytes> x
+        kWr32 request 24<bytes> y
+        kWr32 request 28<bytes> w
+        kWr32 request 32<bytes> h
+        dmaWmb ()
+        if bufGiveTo port.Request worker <> 1 then
+            if op = gtSurfaceCopyOp then bufCancelGrant a worker
+            0
+        elif endpointTrySendTo port.Commands worker 1 <> 1 then
+            bufReclaim port.Request worker
+            if op = gtSurfaceCopyOp then bufCancelGrant a worker
+            0
+        else
+            let doneStatus = syncUntil (endpointRecvEvent port.Completions) deadlineNever
+            if doneStatus = ENDPOINT_CLOSED || bufTakeFrom port.Request worker <> 1 then
+                // Keep the scanout and backing pinned if the owner vanished
+                // without publishing that this operation's DMA had stopped.
+                syncUntil Never deadlineNever
+            else doneStatus
+
+let gtcSurfaceFill port x y w h color =
+    gtcSurfaceCall port gtSurfaceFillOp color 0 0 0 x y w h
+
+let gtcSurfaceCopy port source (pitch: int<bytes>) sx sy x y w h =
+    gtcSurfaceCall port gtSurfaceCopyOp source (int pitch) sx sy x y w h
+
+let gtcSurfacePresent port slot x y w h =
+    gtcSurfaceCall port gtSurfacePresentOp slot 0 0 0 x y w h
+
+// Legacy diagnostic client.
 let gtcRingNew () = ringCreate 16
-let gtSx32 (v: int) = (v <<< 32) >>> 32
 
 let gtcCall (rr: int) (op: int) (args: int[]) (n: int) =
     let m = msgAlloc 64
@@ -373,13 +735,13 @@ let gtcCall (rr: int) (op: int) (args: int[]) (n: int) =
     while i < 13 do
         msgWriteI32 m (4 + 4 * i) (if i < n then args.[i] else 0)
         i <- i + 1
-    msgWriteI64 m 56 rr
+    msgWriteI32 m 56 rr
     if ringTryWriteWake gtReqRing m <> 1 then
         msgRelease m
         -1
     else
-    let resp = sync (Recv rr) 0
-    let v = gtSx32 (msgReadI32 resp 0)
+    let resp = syncUntil (Recv rr) deadlineNever
+    let v = sx32 (int64 (msgReadI32 resp 0))
     msgRelease resp
     v
 
@@ -392,12 +754,12 @@ let gtcCall2 (rr: int) (op: int) (args: int[]) (n: int) (hiOut: int[]) =
     while i < 13 do
         msgWriteI32 m (4 + 4 * i) (if i < n then args.[i] else 0)
         i <- i + 1
-    msgWriteI64 m 56 rr
+    msgWriteI32 m 56 rr
     if ringTryWriteWake gtReqRing m <> 1 then
         msgRelease m
         -1
     else
-    let resp = sync (Recv rr) 0
+    let resp = syncUntil (Recv rr) deadlineNever
     let v = msgReadI32 resp 0
     hiOut.[0] <- msgReadI32 resp 4
     msgRelease resp

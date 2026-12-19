@@ -11,11 +11,12 @@ the test runs cannot reach it.
 ## Commands
 
 ```sh
-tools/build/b path fsc            # build if needed; print .../out/fsc
-tools/build/b path efi            # OS EFI (default file list = OS_FILES in scripts/run_fake_gpu_vfio_user.sh)
-tools/build/b path efi --files os/base.fs ... os/kernel.fs
-tools/build/b build fsc so efi    # several at once ("comp key path" per line)
-tools/build/b warm                # background build of fsc efi coretests regscheck; returns at once
+tools/build/b path rbtc           # compiler built from tools/build/rbt.pin in ../rbt-compiler
+tools/build/b path osimg          # native EFI linker
+tools/build/b path efi            # OS EFI (default file list = os/files.txt)
+tools/build/b path efi --files-from my-files.txt
+tools/build/b build rbtc so efi    # several at once ("comp key path" per line)
+tools/build/b warm                # background build of rbtc efi coretests regscheck; returns at once
 tools/build/b run CMD ARGS...     # pinned run (below)
 tools/build/b publish so          # build the .so from source, then atomically replace the legacy .so
 tools/build/b publish qemu        # build QEMU from source, then point fakegpu/qemu/prefix at it (symlink swap)
@@ -27,14 +28,15 @@ Components:
 
 | comp | inputs (hashed) | recipe | artifact |
 |---|---|---|---|
-| `fsc` | `fsc.fsproj` + its `<Compile>` files, dotnet version | `dotnet build -c Release` | `out/fsc` |
+| `rbtc` | pinned compiler revision and build recipe | .NET build | RBT compiler |
+| `osimg` | linker project and encoder sources | .NET build | `osimg.dll` |
 | `so` | `fakegpu/Core` (not Tests/Replay), `fakegpu/Native` sources | `dotnet publish -c Release -r linux-x64` (NativeAOT) | `libfakegpu_model.so` |
 | `coretests` | `fakegpu/Core` incl. Tests | `dotnet build` | `out/FakeGpu.Core.Tests.dll` |
 | `regscheck` | `fakegpu/regs` | `dotnet build` | `out/RegsCheck.dll` |
 | `qemu` | `fakegpu/qemu/{build.sh,qemu-version.sh,patches,device,abi,stub}`, ABI header, gcc version | a snapshot of **the owner's `build.sh`**, run in a private incremental work tree (`KEEP_SRC=1` when version, patches and build.sh are unchanged) | `prefix/bin/qemu-system-x86_64` |
 | `native:<dir>` | any NativeAOT shared-library project in `<dir>` (e.g. `native:fakenic/Native`, `native:fakehid/Native`): its sources, its `ProjectReference`s (followed, with `$(Prop)` defaults resolved), and out-of-dir `<Compile Include="../x.fs">` items; sub-projects such as Tests/ are excluded | `dotnet publish -c Release -r linux-x64` | `<AssemblyName>.so` |
 | `igt` | everything in `fakegpu/igt/` except `work/` (G1's `build.sh` pins the IGT tag and .deb versions itself), gcc and dpkg arch | `fakegpu/igt/build.sh WORK OUT`; WORK is a persistent private sysroot at `.cache/b/work/igt` (locked; `gc --drop-work` drops it) | `out/MANIFEST.txt` (OUT = the initrd overlay: `usr/libexec/igt-gpu-tools/`, libs, data) |
-| `efi` | the fsc key, the OS file list and contents, every `FSC_*` env var | `fsc --emit-pe` | `BOOTX64.EFI` |
+| `efi` | compiler and linker keys, native prelude and ordered source manifest | `rbtc --kernel` then `osimg` | `BOOTX64.EFI` |
 
 **Project references.** The inputs of `so`, `coretests`, `regscheck` and
 `native:*` come from the `.fsproj` itself. That means the project dir (minus
@@ -87,7 +89,7 @@ machine), QEMU `make -j$B_JOBS` (default nproc/2), and dotnet builds use
    harness therefore runs private copies.
 2. Pins the artifacts and overlays them at their legacy paths inside the
    shadow, so the scripts' defaults pick them up unchanged:
-   * `bin/Debug/net10.0` points to the fsc built from the current sources (`B_FSC=published` pins the in-tree prebuilt instead).
+   * `RBTC` and `OSIMG` point to the pinned native compiler and EFI linker.
    * `fakegpu/Native/.../libfakegpu_model.so` points to a snapshot of the published `.so` (`B_SO=source` builds it from source instead).
    * `fakegpu/qemu/prefix` points to a snapshot of the published QEMU prefix (`B_QEMU=source` builds it).
    * Every other NativeAOT model (`fake*/Native` with `PublishAot` + `NativeLib=Shared`, e.g. the NIC
@@ -96,10 +98,10 @@ machine), QEMU `make -j$B_JOBS` (default nproc/2), and dotnet builds use
    * `fakegpu/igt/out` points to the `igt` build, but only when the run uses the `igt` device (named in
      the args or `DEVICES`, or in the multi lines of the command script, such as check_all's `MULTI_*`
      sets). Its path is also in `B_PIN_IGT`.
-   * `B_PIN_EFI` is the OS EFI built by that compiler. `run_fake_gpu_vfio_user.sh` reuses it when `FSC` is the same compiler. This saves the ~30 s OS compile per OS run.
+   * `B_PIN_EFI` is the canonical RBT OS image. Custom manifests have distinct keys.
    * `B_PIN_CORETESTS` and `B_PIN_REGSCHECK` are used by `check_all.sh`.
 
-   An explicit `FSC=`, `MODEL_SO=` or `QEMU_BIN=` from the caller is respected and left unpinned.
+   An explicit `MODEL_SO=` or `QEMU_BIN=` from the caller is respected and left unpinned.
    A failed source build is left unpinned, never replaced by an older build. The harness
    then builds it itself and reports the real error.
 3. Writes `pins.txt` (component, key, sha256, path, plus the hash of every
@@ -146,8 +148,8 @@ Without these, runs refill the disk in hours: a 4K OS run keeps 185 MB, a full c
 
 ## Env
 
-`B_SLOTS B_JOBS B_KEEP` (limits); `B_FSC B_SO B_QEMU` = `source|published` (pin
-modes); `B_NATIVE=source|published` (all `native:` models); `B_PINS="fsc so qemu efi native:fakenic/Native ..."`
+`B_SLOTS B_JOBS B_KEEP` (limits); `B_SO B_QEMU` = `source|published` (pin
+modes); `B_NATIVE=source|published` (all `native:` models); `B_PINS="so qemu efi native:fakenic/Native ..."`
 (what `b run` pins; default = all, models auto-discovered); `B_SNAPSHOT` (extra snapshot roots); `B_SALT=x` (extra
 key input, e.g. to force a fresh build for a test); `B_RETRY_FAILED=1`;
 `B_FAIL_TTL` (s); `B_STORE`, `B_ROOT` (tests).
@@ -185,7 +187,7 @@ while VM runs are queued and load > 1.5 x nproc.
     tools/build/b slot [--tag T] -- CMD...     (= b exec --build -- CMD...)
     tools/build/dn build X.fsproj ...          (= b slot -- dotnet build ...)
 
-Runs any build (dotnet build/test/run, fsc compiles, make) holding one of the
+Runs any build (dotnet build/test/run, RBT compiles, make) holding one of the
 3 host-wide build slots (`~/.cache/fsc-b/buildslots`, shared with the
 service's own builds).  Builds yield to queued VMs when load > 1.5 x nproc
 unless B_VM_PRIO=1.  Nested use (inside b build or b slot) is a no-op.

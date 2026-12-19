@@ -1,112 +1,18 @@
 #!/usr/bin/env bash
-# Claimed test (track RB8 = RB7.4): os/page.fs under both integer models.
-#  1. fsc JIT (fsc prelude: int is 64-bit): allocator checks (bitmap words,
-#     wrap-around, contiguous runs across a 64-page word, free, range limits,
-#     typed and int APIs) on a bitmap placed in a test buffer.
-#  2. dotnet fsi --define:ADDR64 (standard int32 semantics, the rbt model):
-#     a. page.fs type-checks against os/rbt_prelude.fs (the int32 port);
-#     b. with a host prelude (same signatures, a fake 64 MiB physical memory)
-#        pageInit runs on a synthetic UEFI map (stack window, RAM at 2 GiB and
-#        above 4 GiB) and must place the bitmap and count pages as expected;
-#        then the checks of 1 run again.
-#  3. If $RBTC_LAYER names an rbtc that handles units of measure (rbt fsc-os 99dea2c9+; the
-#     pinned $RBTC that b exports does not yet), rbtc compiles page.fs (ADDR64).
-#     Otherwise this part prints SKIP.
-# base.fs is replaced by a stub of the names page.fs uses (as base.fs types
-# them today); the stub goes when base.fs is ported.
-set -u
+# Check the typed page allocator against a synthetic native boot map under
+# .NET's int32 semantics, then compile and link the real layer with pinned RBTC.
+set -eu -o pipefail
 R=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-W=$(mktemp -d -p "${TMPDIR:-$R/.cache}" pageint32.XXXXXX) || exit 2
+B="$R/tools/build/b"
+mkdir -p "$R/.cache"
+W=$(mktemp -d "$R/.cache/pageint32.XXXXXX")
 trap 'rm -rf "$W"' EXIT
-fail=0
 
-cat > "$W/basestub.fs" <<'EOF'
-[<AutoOpen>]
-module BaseStub
-let ctxMemoryMapBase = 40
-let ctxMemoryMapCount = 48
-let ctxMemoryMapDescSize = 56
-let mutable pageAllocLock = 0
-let spinLock (lockAddr: int) = ()
-let spinUnlock (lockAddr: int) = ()
-let mutable logRingBase = 0
-let mutable logRingSize = 8192
-let mutable logRingPos = 0
-let mutable logRingPosSlot = 0
-let putS (s: string) = ()
-let putd (n: int) = ()
-let putc (c: int) = ()
-EOF
+# Compile the prerequisite layers in their canonical order.
+mapfile -t layers < <(awk '$1 !~ /^#/ && NF { print $1 } $1 == "os/rt_boot.fs" { exit }' "$R/os/files.txt")
+layers+=(os/page.fs)
 
-# Allocator checks; the caller has pointed pageBitmapBase at 128 KiB of zeroes.
-cat > "$W/body.fs" <<'EOF'
-let pt () =
-    let mutable i = 0
-    while i < 200 do
-        bitmapSet i
-        freePages <- freePages + 1
-        i <- i + 1
-    nextFreeHint <- 0
-    let a = pageAlloc ()
-    printfn "A %d" (a / 4096)
-    let c = pageAllocContiguous 70
-    printfn "B %d" ((c - 0x100000) / 4096)
-    printfn "C %d" freePages
-    pageFree (c + 63 * 4096)
-    let c2 = pageAllocContiguousP 129
-    printfn "D %d" (pageIdxOfPaddr c2)
-    let d = pageAllocK ()
-    printfn "E %d" (pageIdxOfPaddr (paddrOfKva d))
-    printfn "F %d" (pageAlloc () + int (int64 (pageAllocContiguousK 2)))
-    pt2 ()
-EOF
-cat > "$W/body2.fs" <<'EOF'
-let pt2 () =
-    bitmapSet 63
-    bitmapSet 127
-    printfn "G %d" (bitmapTest 62 * 1000 + bitmapTest 63 * 100 + bitmapTest 64 * 10 + bitmapTest 127)
-    bitmapClear 63
-    printfn "H %d" (bitmapTest 63 * 10 + bitmapTest 127)
-    printfn "I %d" (pageIdxOfPaddr (paddrOf 0xFFFFFL))
-    printfn "J %d" (pageIdxOfPaddr (paddrOf 0x100000000L))
-    printfn "K %d" (pageIdxOfPaddr (paddrOf 0xFFFFF000L))
-    let before = freePages
-    pageFreeP (paddrOf 0x100001000L)
-    pageFreeK (kptrOf 0x100000L)
-    printfn "L %d" (freePages - before)
-    printfn "M %d" (int (pageAlignUp 0x1001L + pageAlignDown 0x1FFFL))
-    printfn "N %d" (pageIdxClamp 0x200000000000L + pageIdxClamp 0x1000L)
-    printfn "O %d" (int (pagePdptSpanL >>> 30))
-EOF
-want="A 256 B 1 C 129 D 71 E 64 F 0 G 101 H 1 I -1 J -1 K 1048319 L 1 M 12288 N 1048320 O 512 "
-
-check() {  # name file want
-  got=$(grep -aE '^[A-Z][A-Z0-9]? -?[0-9]+$' "$2" | tr '\n' ' ')
-  if [ "$got" = "$3" ]; then echo "PASS: $1"
-  else echo "got:  $got"; echo "want: $3"; tail -20 "$2"; echo "FAIL: $1"; fail=1; fi
-}
-
-# 1. fsc JIT (64-bit int model). The bitmap goes in an fsc int[] (8-byte slots,
-#    data at +16: fsc's layout, test-only).
-FSC=${FSC:-$("$R/tools/build/b" path fsc | tail -1)}
-{ sed '1,2d' "$R/os/units.fs"; echo "module Raw ="; sed '1d' "$R/os/raw.fs" | sed 's/^/    /'
-  sed '1,2d' "$R/os/addr.fs"; sed '1,2d' "$W/basestub.fs"; sed '1,2d' "$R/os/page.fs"
-  cat "$W/body2.fs" "$W/body.fs"
-  echo 'let pageTestBuf : int[] = Array.zeroCreate 16400'
-  echo 'pageBitmapBase <- kAdd (kptrOfObj pageTestBuf) 16'
-  echo 'pt ()'; } > "$W/fsc_test.fsx"
-(cd "$W" && TMPDIR="$W" timeout 600 "$FSC" "$W/fsc_test.fsx") > "$W/fsc.out" 2>&1
-check "page.fs allocator under fsc (64-bit int)" "$W/fsc.out" "$want"
-
-# 2a. Type check against the rbt prelude (nothing runs: the stubs are no-ops).
-cat > "$W/tc.fsx" <<EOF
-#load "$R/os/rbt_prelude.fs" "$R/os/units.fs" "$R/os/raw.fs" "$R/os/addr.fs" "$W/basestub.fs" "$R/os/page.fs"
-printfn "TC 1"
-EOF
-(cd "$W" && timeout 600 dotnet fsi --quiet --nologo --define:ADDR64 "$W/tc.fsx") > "$W/tc.out" 2>&1
-check "page.fs type-checks as the int32 port (dotnet fsi, ADDR64, rbt_prelude.fs)" "$W/tc.out" "TC 1 "
-
-# 2b. Run under int32 semantics with a host prelude over fake physical memory.
+# The real layers run over a 64 MiB host buffer, not physical memory.
 cat > "$W/hostprelude.fs" <<'EOF'
 [<AutoOpen>]
 module HostPrelude
@@ -125,7 +31,7 @@ let ptrWrite8 (addr: int64) (value: int) : unit = hostMem.[hostAt addr 1] <- byt
 let ptrWrite16 (addr: int64) (value: int) : unit = hostPut addr (System.BitConverter.GetBytes(uint16 value))
 let ptrWrite32 (addr: int64) (value: int) : unit = hostPut addr (System.BitConverter.GetBytes value)
 let ptrWrite64 (addr: int64) (value: int64) : unit = hostPut addr (System.BitConverter.GetBytes value)
-// (RB7.4) Every other intrinsic os/raw.fs wraps comes from os/rbt_prelude.fs, loaded first; this module shadows it.
+// Unused intrinsics still come from the real prelude.
 let memCopyWords (dst: int64) (src: int64) (nWords: int) : unit =
     for w in 0 .. nWords - 1 do ptrWrite64 (dst + int64 w * 8L) (ptrRead64 (src + int64 w * 8L))
 let cpuXchg64 (addr: int64) (value: int64) : int64 =
@@ -134,14 +40,14 @@ let cpuXchg64 (addr: int64) (value: int64) : int64 =
     old
 let structAt<'T> (addr: int64) : 'T = Unchecked.defaultof<'T>
 let objAddr (_x: 'a) : int64 = 0L
-let hostCtx : int64[] = Array.zeroCreate 64
-let ctxRead64 (offset: int) : int64 = hostCtx.[offset / 8]
+let ctxSelfAddr () = 0x2000L
+let ctxRead64 (offset: int) = ptrRead64 (ctxSelfAddr () + int64 offset)
 let mutable hostRsp = 0L
 let cpuReadRsp () : int64 = hostRsp
 let mutable hostCr0 = 0x80050033L
 let cpuReadCr0 () : int64 = hostCr0
 let cpuWriteCr0 (v: int64) : unit = hostCr0 <- v
-let cpuReadCr3 () : int64 = 0L
+let cpuReadCr3 () : int64 = 0x5000L
 let cpuWriteCr3 (v: int64) : unit = ()
 EOF
 cat > "$W/run.fs" <<'EOF'
@@ -152,67 +58,142 @@ let desc (i: int) (typ: int) (phys: int64) (pages: int64) =
     ptrWrite64 (d + 8L) phys
     ptrWrite64 (d + 24L) pages
 let pinit () =
-    // 1-2 MiB (below the 16 MiB floor), LoaderData, 16-60 MiB, 1 MiB at 2 GiB, 16 MiB at 4 GiB.
+    // Low RAM, LoaderData, 16-60 MiB, 1 MiB at 2 GiB, guest RAM with
+    // a 2 MiB hole at 4 GiB. The last descriptor overlaps the previous one.
     desc 0 7 0x100000L 0x100L
     desc 1 2 0x200000L 0x800L
     desc 2 7 0x1000000L 0x2C00L
     desc 3 7 0x80000000L 0x100L
-    desc 4 7 0x100000000L 0x1000L
-    hostCtx.[5] <- 0x1000L
-    hostCtx.[6] <- 5L
-    hostCtx.[7] <- 48L
+    desc 4 7 0x100000000L 0x400L
+    desc 5 7 0x100600000L 0x400L
+    desc 6 7 0x100600000L 0x200L
+    ptrWrite64 0x5000L 0x6003L
+    ptrWrite64 0x6000L 0x8000000000001183L
+    ptrWrite64 0x6020L 0x100000083L
+    // Populate the native runtime's ctx-120 boot-info pointer and descriptors.
+    ptrWrite64 (ctxSelfAddr () - 120L) 0x3000L
+    let map = 0x3050L
+    ptrWrite64 (map + 8L) 7L
+    ptrWrite64 (map + 16L) 48L
+    if pageUefiTypeAt (paddrOf 0x200000L) <> -1 then failwith "missing map"
+    ptrWrite64 map 0x1000L
+    ptrWrite64 (map + 16L) 0L
+    if pageUefiTypeAt (paddrOf 0x100000L) <> -1 then failwith "zero descriptor stride"
+    ptrWrite64 (map + 16L) 48L
+    if pageUefiTypeAt (paddrOf 0x200000L) <> 2 then failwith "LoaderData"
+    if pageUefiTypeAt (paddrOf 0x100000000L) <> 7 then failwith "high RAM"
     hostRsp <- 0x1400000L   // 20 MiB: reserve window is [0, 52 MiB)
     pageInit ()
-    printfn "P1 %d" totalPages
-    printfn "P2 %d" freePages
-    printfn "P3 %d" (int (int64 pageBitmapBase >>> 12))
-    printfn "P4 %d" (pageAlloc () / 4096)
-    printfn "P5 %d" (int (int64 (pageAllocContiguousP 1000) >>> 12))
-    printfn "P6 %d" (int (int64 (pageAllocContiguousK 1015) >>> 12))
-    let hi = pageAllocP ()
-    printfn "P7 %d" (int (int64 hi >>> 12))
-    printfn "P8 %d" freePages
-    pageFreeP hi
-    printfn "P9 %d" (freePages * 10 + pageIdxOfPaddr (paddrOf 0x100000000L))
-    let wp = pageWpOff ()
-    printfn "Q1 %d" (int ((hostCr0 >>> 16) &&& 1L) * 10 + int ((wp >>> 16) &&& 1L))
-    pageWpRestore wp
-    printfn "Q2 %d" (int ((hostCr0 >>> 16) &&& 1L))
-    // Reset for the allocator checks.
-    kZero pageBitmapBase bitmapBytes
-    freePages <- 0
 EOF
-{ echo "module PageTest"; echo "open PageRun"; cat "$W/body2.fs" "$W/body.fs"; echo "pinit ()"; echo "pt ()"; } > "$W/pagetest.fs"
-cat > "$W/run.fsx" <<EOF
-#load "$R/os/rbt_prelude.fs" "$W/hostprelude.fs" "$R/os/units.fs" "$R/os/raw.fs" "$R/os/addr.fs" "$W/basestub.fs" "$R/os/page.fs" "$W/run.fs" "$W/pagetest.fs"
-EOF
-(cd "$W" && timeout 600 dotnet fsi --quiet --nologo --define:ADDR64 "$W/run.fsx") > "$W/fsi.out" 2>&1
-check "pageInit + allocator under int32 semantics (dotnet fsi, ADDR64, host prelude)" "$W/fsi.out" \
-  "P1 11520 P2 2272 P3 13312 P4 13344 P5 13345 P6 14345 P7 524288 P8 255 P9 2559 Q1 1 Q2 1 $want"
+cat > "$W/pagetest.fs" <<'EOF'
+module PageTest
+open PageRun
 
-# 3. rbtc (opt-in until tools/build/rbt.pin moves past rbt fsc-os 99dea2c9: the pinned rbtc
-#    rejects units of measure in addr.fs, "unsupported scalar conversion UnknownValue").
-if [ -n "${RBTC_LAYER:-}" ]; then
-  RAWF=""; for f in units raw; do [ -f "$R/os/$f.fs" ] && RAWF="$RAWF $R/os/$f.fs"; done
-  cat > "$W/main.fs" <<'EOF'
-module PageMain
-let main (x: int) : int =
-    if x > 100 then
-        let p = pageAllocP ()
-        pageFreeK (kvaOfPaddr p)
-        pageMapIdentityRangeP p 8192 + logTailStartK logPersistBase 16384 x 4
-    else bitmapTest x
+let check message ok = if not ok then failwith message
+let pool = pinit ()
+let initial = pagePoolFreeCount pool
+let alloc n = pagePoolAllocK pool (n * 1<pages>) 1<pages>
+let release k n = pagePoolFreeK pool k (n * 1<pages>)
+check "low RAM accounting (stack, metadata, high pool)" (initial = 2238)
+let wp = pageWpOff ()
+check "CR0.WP disabled" (hostCr0 &&& 0x10000L = 0L)
+pageWpRestore wp
+check "CR0.WP restored" (hostCr0 &&& 0x10000L <> 0L)
+
+let extent = alloc 1982
+let separate = alloc 256
+check "stack, kernel metadata and high bitmap excluded" (int64 extent = 0x3442000L)
+check "separate conventional extent" (int64 separate = 0x80000000L)
+check "both extents exhausted" (pagePoolFreeCount pool = 0 && alloc 1 = kptrNull)
+for k in [kptrOf 0x100000L; kptrOf 0x200000L; kptrOf 0x3400000L; kptrOf 0x100000000L; kAdd extent 1<bytes>] do
+    check "non-owned frame was admitted" (not (release k 1))
+check "oversized release altered accounting" (not (release separate 257) && pagePoolFreeCount pool = 0)
+let originalPdpte = ptrRead64 0x6000L
+let guard = paddrOfKva extent
+check "no frames for guard split" (not (pageTryStackGuard pool guard))
+let spare = kAdd extent (1981 * 4096<bytes>)
+check "guard pressure setup" (release spare 1)
+check "1 GiB guard needs two tables" (not (pageTryStackGuard pool guard))
+check "failed split mutated page tables or leaked a frame"
+    (ptrRead64 0x6000L = originalPdpte && pagePoolFreeCount pool = 1 && alloc 1 = spare)
+
+let at n = kAdd extent (n * 4096<bytes>)
+check "left release" (release extent 65)
+check "right release" (release (at 66) 64)
+check "fragmentation differs from exhaustion" (pagePoolFreeCount pool = 129 && alloc 66 = kptrNull)
+check "left run reused" (alloc 65 = extent)
+check "separator release" (release (at 65) 1)
+check "left run released again" (release extent 65)
+check "invalid request changed accounting" (alloc 0 = kptrNull && alloc -1 = kptrNull && pageAllocAlignedP 1 0 = paddrOf 0L && pagePoolFreeCount pool = 130)
+check "physically contiguous run across next-fit hint" (alloc 130 = extent)
+check "release one" (release extent 1)
+check "mixed live/free range rejected atomically" (not (release extent 2) && pagePoolFreeCount pool = 1)
+check "word-boundary neighbours still live" (release (at 1) 1981)
+check "duplicate release did not admit new pages" (not (release (at 1) 1981))
+check "separate release" (release separate 256 && pagePoolFreeCount pool = initial)
+
+let guest = [| for _ in 1 .. 4 -> pageAllocGuestRamP () |]
+check "only mapped high chunks, excluding the hole and duplicate descriptor"
+    (Array.map int64 guest = [|0x100000000L; 0x100200000L; 0x100600000L; 0x100800000L|] && pageGuestHighFree () = 0)
+let low = pageAllocGuestRamP ()
+check "aligned low guest fallback" (int64 low > 0L && int64 low < 0x100000000L && int64 low % pagePtSpanL = 0L)
+check "ordinary pages account for low guest chunks" (pagePoolFreeCount pool = initial - 512)
+pageFreeP low
+pageFreeGuestRamP (paddrOf (int64 low + 4096L))
+pageFreeGuestRamP (paddrOf 0x100400000L)
+pageFreeGuestRamP (paddrOf 0x8000000000L)
+check "foreign or unaligned release changed a pool" (pagePoolFreeCount pool = initial - 512 && pageGuestHighFree () = 0)
+pageFreeGuestRamP low
+pageFreeGuestRamP low
+check "duplicate low guest release" (pagePoolFreeCount pool = initial)
+let normal = pageAllocAlignedP 512 512
+check "ordinary aligned allocation" (int64 normal > 0L && int64 normal % pagePtSpanL = 0L)
+pageFreeGuestRamP normal
+check "guest release cannot release ordinary allocation" (pagePoolFreeCount pool = initial - 512)
+check "ordinary aligned release" (release (kvaOfPaddr normal) 512)
+for p in guest do
+    pageFreeGuestRamP p
+    pageFreeGuestRamP p
+check "duplicate high guest release" (pageGuestHighFree () = 4 && pagePoolFreeCount pool = initial)
+
+let stack = alloc 1
+let frame = paddrOfKva stack
+let p = int64 frame
+check "guard allocation after pressure" (stack <> kptrNull && pageTryStackGuard pool frame)
+let pd = ptrRead64 0x6000L &&& 0x000FFFFFFFFFF000L
+let pt = ptrRead64 (pd + ((p >>> 21) &&& 511L) * 8L) &&& 0x000FFFFFFFFFF000L
+let leaf = pt + ((p >>> 12) &&& 511L) * 8L
+check "split preserves NX, PAT and global flags in the saved nonpresent leaf"
+    (ptrRead64 leaf = (p ||| 0x8000000000000182L) && pagePoolFreeCount pool = initial - 3)
+check "identity mapping cannot replace a guard" (pageMapIdentity4kP frame = 0)
+pageStackUnguard frame
+check "unguard restores original permissions and retains only the two tables"
+    (ptrRead64 leaf = (p ||| 0x8000000000000183L) && release stack 1 && pagePoolFreeCount pool = initial - 2)
+printfn "PAGE allocator checks passed"
 EOF
-  case "$RBTC_LAYER" in *.dll) RB=(dotnet "$RBTC_LAYER") ;; *) RB=("$RBTC_LAYER") ;; esac
-  if "${RB[@]}" -o "$W/page.rbo" --define ADDR64 "$R/os/rbt_prelude.fs" $RAWF "$R/os/addr.fs" \
-       "$W/basestub.fs" "$R/os/page.fs" "$W/main.fs" > "$W/rbtc.out" 2>&1; then
-    echo "PASS: rbtc compiles page.fs (ADDR64)"
-  else
-    tail -15 "$W/rbtc.out"; echo "FAIL: rbtc page.fs"; fail=1
-  fi
-else
-  echo "SKIP: rbtc part (set RBTC_LAYER=path/to/rbtc with units support)"
+{
+    printf '#load "%s" "%s"\n' "$R/os/rbt_prelude.fs" "$W/hostprelude.fs"
+    printf '#load "%s"\n' "${layers[@]/#/$R/}"
+    printf '#load "%s" "%s"\n' "$W/run.fs" "$W/pagetest.fs"
+} > "$W/run.fsx"
+if ! B_SLOT_AUTO_REMOTE=0 "$B" slot --tag page-int32 -- \
+    dotnet fsi --quiet --nologo --define:ADDR64 --define:RBT "$W/run.fsx" > "$W/fsi.out" 2>&1; then
+    cat "$W/fsi.out"
+    exit 1
 fi
+grep -aqx 'PAGE allocator checks passed' "$W/fsi.out" || { cat "$W/fsi.out"; exit 1; }
 
-if [ $fail -ne 0 ]; then echo "FAIL: test_page_int32"; exit 1; fi
-echo "PASS: test_page_int32"
+cat > "$W/main.fs" <<'EOF'
+module PageMain
+let main () : int64 =
+    pageInit () |> ignore
+    let p = pageAllocP ()
+    let k = pageAllocK ()
+    pageFreeK k
+    pageFreeP p
+    int64 (pageMapIdentityRangeP p 8192 + logTailStartK logPersistBase 16384 3 4)
+EOF
+printf '%s\n' "${layers[@]}" "${W#"$R"/}/main.fs" > "$W/files.txt"
+efi=$(B_ROOT="$R" B_EFI_COMPILER=rbt "$B" path efi --files-from "$W/files.txt")
+[[ -s $efi ]] || { echo "FAIL: no native page allocator image"; exit 1; }
+echo "PASS: synthetic boot-map and allocator checks; pinned RBTC builds the native page layer"

@@ -1,0 +1,116 @@
+#!/bin/busybox sh
+set -eu
+export PATH=/bin
+/bin/busybox --install -s /bin
+
+finish() {
+    rc=$?
+    trap - EXIT
+    echo IOMMU-DMESG-BEGIN
+    dmesg
+    echo IOMMU-DMESG-END
+    echo "IOMMU-GUEST-EXIT $rc"
+    poweroff -f
+}
+trap finish EXIT
+fail() { echo "IOMMU-GUEST-FAIL $*" >&2; exit 1; }
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tracefs tracefs /sys/kernel/tracing
+tracing=/sys/kernel/tracing
+cmdline=" $(cat /proc/cmdline) "
+case "$cmdline" in
+    *' storage=nvme '*) disks=nvme0n1 ;;
+    *' storage=ahci '*) disks=sda ;;
+    *' storage=dual '*) disks='nvme0n1 sda' ;;
+    *' storage=triple '*) disks='nvme0n1 sda nvme1n1' ;;
+    *) fail 'missing storage profile' ;;
+esac
+case "$cmdline" in
+    *' oracle=intel '*) table=DMAR ;;
+    *' oracle=intel-ir '*) table=DMAR ;;
+    *' oracle=amd '*|*' oracle=amd-ir '*) table=IVRS ;;
+    *) fail 'missing IOMMU oracle profile' ;;
+esac
+test -s "/sys/firmware/acpi/tables/$table" || fail "missing ACPI $table"
+echo "IOMMU-ACPI $table"
+echo "IOMMU-KERNEL $(uname -r)"
+
+# Load the storage driver and its dependencies in modprobe order.
+while read -r module; do
+    # Keep the namespace directly under the controller, not a virtual multipath device.
+    case $module in
+        nvme-core.ko) insmod "/modules/$module" multipath=0 ;;
+        *) insmod "/modules/$module" ;;
+    esac
+done < /modules/load
+for disk in $disks; do
+    case "$disk" in
+        nvme0n1) bdf=0000:00:06.0; expected_serial=IOMMU-ORACLE ;;
+        nvme1n1) bdf=0000:00:07.0; expected_serial=IOMMU-PEER ;;
+        sda) bdf=0000:00:1f.2 ;;
+    esac
+    pci=/sys/bus/pci/devices/$bdf
+    # Disk discovery runs asynchronously after PCI probe.
+    for i in $(seq 1 50); do
+        test ! -b "/dev/$disk" || break
+        sleep 0.1
+    done
+    test -b "/dev/$disk" || fail 'scratch disk did not appear'
+    case "$(readlink -f "/sys/class/block/$disk")" in
+        "$(readlink -f "$pci")"/*) ;;
+        *) fail "$disk is not on $bdf" ;;
+    esac
+    case "$disk" in
+        nvme*)
+            read -r serial < "$pci/nvme/${disk%n1}/serial"
+            test "$serial" = "$expected_serial" || fail "unexpected NVMe serial: $serial" ;;
+        *) test "$(basename "$(readlink "$pci/driver")")" = ahci || fail 'Linux did not bind ahci' ;;
+    esac
+    test "$(cat "/sys/block/$disk/size")" = 32768 || fail 'expected a 16 MiB scratch disk'
+    test "$(cat "/sys/block/$disk/queue/logical_block_size")" = 512 || fail 'expected 512-byte LBAs'
+    group=$(readlink "$pci/iommu_group")
+    type=$(cat "$pci/iommu_group/type")
+    echo "IOMMU-GROUP $bdf ${group##*/} $type"
+    test "$type" = DMA || fail "expected strict DMA group, got $type"
+done
+case "$cmdline" in
+    *' oracle=intel-ir '*) dmesg | grep -q 'Enabled IRQ remapping' || fail 'Intel IRQ remapping not enabled' ;;
+    *' oracle=amd-ir '*) dmesg | grep -q 'AMD-Vi: Interrupt remapping enabled' || fail 'AMD IRQ remapping not enabled' ;;
+esac
+# Exactly one page at LBA 2048 on each disposable disk. Distinct payloads
+# catch cross-device writes; O_DIRECT prevents cached readback.
+echo 1 > "$tracing/events/iommu/map/enable"
+echo 1 > "$tracing/events/iommu/io_page_fault/enable"
+echo 1 > "$tracing/tracing_on"
+nvme_irqs() { awk '/IR-PCI-MSI.*nvme/ {s += $2} END {print s+0}' /proc/interrupts; }
+case "$cmdline" in
+    *' oracle=intel-ir '*|*' oracle=amd-ir '*)
+        grep -q 'IR-PCI-MSI.*nvme' /proc/interrupts || fail 'no remapped NVMe MSI interrupt'
+        echo 'IOMMU-IRQ-REMAPPING enabled'
+        irq_before=$(nvme_irqs)
+        ;;
+esac
+for disk in $disks; do
+    case "$disk" in nvme0n1) seed=0; block=256 ;; sda) seed=128; block=256 ;; nvme1n1) seed=256; block=512 ;; esac
+    awk -v seed="$seed" 'BEGIN { for (i=0; i<128; i++) printf "IOMMU-oracle-LBA-2048.%09d\n", i+seed }' > /expected
+    test "$(wc -c < /expected)" -eq 4096
+    dd if=/expected of="/dev/$disk" bs=4096 count=1 seek="$block" oflag=direct conv=fsync status=none
+    dd if="/dev/$disk" of=/actual bs=4096 count=1 skip="$block" iflag=direct status=none
+    cmp /expected /actual
+    set -- $(sha256sum /actual)
+    echo "IOMMU-IO $disk 4096 $1"
+done
+case "$cmdline" in
+    *' oracle=intel-ir '*|*' oracle=amd-ir '*)
+        irq_after=$(nvme_irqs)
+        test "$irq_after" -gt "$irq_before" || fail 'NVMe remapped interrupts did not advance'
+        echo "IOMMU-IRQ-NVME $irq_before $irq_after"
+        ;;
+esac
+echo 0 > "$tracing/tracing_on"
+echo IOMMU-TRACE-BEGIN
+cat "$tracing/trace"
+echo IOMMU-TRACE-END

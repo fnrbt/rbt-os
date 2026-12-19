@@ -28,7 +28,7 @@ up_wait() {  # $1 = tenths of a second
     i=0; while [ $i -lt $1 ]; do
         [ "$(carrier)" = 1 ] && { say "carrier up after ${i}00ms"; return 0; }
         sleep 0.1; i=$((i+1)); done
-    say "carrier timeout"; return 1; }
+    say "${2:-carrier timeout}"; return 1; }
 down_wait() {
     i=0; while [ $i -lt $1 ]; do
         [ "$(carrier)" != 1 ] && { say "carrier down after ${i}00ms"; return 0; }
@@ -100,6 +100,15 @@ if has offload; then
     ip link del $IF.5 2>/dev/null
     pingt ping-offload 2
 fi
+if has role; then
+    # Master/slave timing applies only at 1000BASE-T and above. Observe the
+    # resolved role after each renegotiation, not just the requested setting.
+    for role in forced-master forced-slave preferred-master preferred-slave; do
+        if ethtool -s $IF master-slave "$role" && down_wait 20 && up_wait 100; then
+            ethtool $IF | sed -n "s/^[[:space:]]*\\(master-slave .*\\|Speed: .*\\|Link detected: .*\\)$/[role-$role] \\1/p"
+        fi
+    done
+fi
 if has flap; then
     # PHY-side: restart autonegotiation; MAC-side: cable pulls (host QMP set_link)
     ethtool -r $IF && say "autoneg restart"
@@ -111,10 +120,18 @@ if has flap; then
             k=$((k+1)); done
         pingt ping-flap 3
     fi
-    ethtool -s $IF speed 1000 duplex full autoneg on 2>&1 | sed 's/^/[ethtool-s] /'
-    down_wait 20; up_wait 100; say "forced-adv speed=$(cat /sys/class/net/$IF/speed)"
-    ethtool -s $IF advertise 0x80000000002f 2>&1 | sed 's/^/[ethtool-s] /'   # back to all modes incl. 2500
-    down_wait 20; up_wait 100; say "readv speed=$(cat /sys/class/net/$IF/speed)"
+    # A 10/100 partner has no common mode while only 1000/Full is advertised.
+    if ethtool -s $IF speed 1000 duplex full autoneg on && down_wait 20; then
+        if up_wait 100 "1000-only advertisement did not link"; then
+            say "forced-adv speed=$(cat /sys/class/net/$IF/speed)"
+        elif [ "$(carrier)" = 0 ]; then
+            say "forced-adv no carrier"
+        fi
+    fi
+    # Back to all modes including 2500.
+    if ethtool -s $IF advertise 0x80000000002f && down_wait 20 && up_wait 100; then
+        say "readv speed=$(cat /sys/class/net/$IF/speed)"
+    fi
     pingt ping-readv 2
 fi
 if has rpm && [ "$HOSTCTL" = 1 ]; then

@@ -1,0 +1,146 @@
+# fakeamd: where the model's behaviour comes from
+
+The model emulates an AMD Raven/Picasso APU (GC 9.1.0) at the interface
+Linux amdgpu (v7.0) programs. Every behaviour below is derived from public
+sources only:
+
+- the amdgpu driver source;
+- the register headers under `drivers/gpu/drm/amd/include`;
+- atomfirmware.h.
+
+No firmware is shipped and none is executed. PSP, SMU, RLC, CP/MEC, SDMA and
+VCN firmware are high-level emulated (HLE) at their driver-visible
+interfaces. The `vega` device in the Linux multi harness checks
+initialization, IB tests and fence completion on first bind and again
+after unbind/rebind, without a PCI reset or module reload. `AMD_REBIND=0`
+runs only the first-bind checks. QEMU must support RAM-backed BARs
+(`fakegpu_bar_ram_alias`); BAR0 accesses the carve-out independently of PCI
+bus mastering.
+
+## Navi 22 discovery-stage device
+
+`navi22` is a separate discrete PCI function, not a Vega APU: 1002:73df,
+gfx1031 ISA, GC IP 10.3.2, SDMA IP 5.2.2 and MP0/MP1 IP 11.0.11
+(`amdgpu_ucode.c`). Linux maps GC 10.3.1 to the Van Gogh APU, despite the
+similar ISA name. The Linux hardware matrix also lists Navi 22 VCN 3.0.0 and
+DCN 3.0.0, unlike Raven's VCN 1.0 and DCN 1.0
+(https://docs.kernel.org/gpu/amdgpu/amd-hardware-list-info.html).
+AMD specifies 40 CUs and 12 GB for RX 6700 XT
+(https://www.amd.com/en/products/graphics/desktops/radeon/6000-series/amd-radeon-rx-6700-xt.html);
+other Navi 22 variants may be harvested differently, so these product figures
+do not establish discovery register bases or per-array fuse masks.
+The model uses a 12 GiB local-memory backing and a 256 MiB
+BAR0 aperture through the QEMU LMEM ABI, with MM_INDEX/MM_INDEX_HI/MM_DATA
+access to the same backing. It does not reserve guest system RAM. NBIO
+`RCC_CONFIG_MEMSIZE` reports that size in MiB; the GFXHUB framebuffer
+base, inclusive top and physical offset report its range in 16 MiB units
+(`nbio_v2_3.c`, `gfxhub_v2_1.c`, and their register headers).
+
+AMD's original [Navy Flounder support](https://github.com/torvalds/linux/commit/c8c959f601dcb64a4e152716099b727e3417ddaf)
+explicitly selects [`sienna_cichlid_ip_offset.h`](https://github.com/torvalds/linux/blob/v7.0/drivers/gpu/drm/amd/include/sienna_cichlid_ip_offset.h)
+for this chip. The public UMR 1.0.5 `navy_flounder.asic` in the
+[Fedora package](https://www.rpmfind.net/linux/RPM/epel/8/ppc64le/Packages/u/umr-1.0.5-1.el8.ppc64le.html)
+independently selects `sienna_cichlid.soc15` and specifies the compatible
+ATHUB 2.1.0, HDP 5.0.0, MMHUB 2.0.0, NBIO 2.3.0 and OSSSYS 5.0.0
+register layouts. For GC, SDMA, MP0/MP1, DCN and VCN the model uses the
+Navy Flounder versions from the Linux hardware matrix, not UMR's shared
+register-definition versions. This is a driver-compatible discovery subset,
+not a board capture: those layouts do not establish original discovery
+revision bytes, fuse masks, UMC topology or other table contents. The model
+lists VCN instance zero and does not infer additional active instances.
+
+The separate `navi22` Linux multi hook has three independent checks. With the
+build-service environment configured, run:
+```
+B_PINS='qemu native:fakeamd/Native nonative' NAVI22_STAGE=aperture tools/build/b run harness/multi/multi.sh --mode linux --require-all navi22
+B_PINS='qemu native:fakeamd/Native nonative' NAVI22_STAGE=discovery KERNEL_APPEND=drm.debug=1 tools/build/b run harness/multi/multi.sh --mode linux --require-all navi22
+B_PINS='qemu native:fakeamd/Native nonative' NAVI22_STAGE=bind tools/build/b run harness/multi/multi.sh --mode linux --require-all navi22
+```
+`aperture` checks PCI identity, the reported framebuffer range and
+BAR0/indirect VRAM coherence, including an indirect access above 4 GiB.
+It does not load amdgpu and will not overwrite VRAM once a driver owns it.
+`discovery` checks that stock amdgpu decodes GC, MP0, MMHUB and DMU in the
+model's v4 table at the top of VRAM minus 64 KiB and selects GMC, PSP and
+Display Manager for this PCI function. Selection is not initialization.
+The boot mailbox C2PMSG_33 is at dword 0x16061 (`amdgpu_discovery.c`),
+offset 0x61 in MP0 segment zero (`mp_11_0_offset.h`); ready means the
+table is in memory, not that PSP firmware or rings have initialized.
+`bind` separately requires the driver symlink; it is expected to fail
+without a Navi 22 VBIOS. There is no PSP ring, GPU page-table or DCN
+engine implementation. The discrete PCI capability image is provisional,
+not a hardware capture.
+
+For the full register map, `NAVI22_DISCOVERY=/absolute/path/to/capture`
+selects a trusted Linux `amdgpu_discovery` debugfs export for the card,
+not a ROM or firmware image. On Linux this is under
+`/sys/kernel/debug/dri/<card>/amdgpu_discovery`. Keep it outside the tree.
+The model checks binary and IP checksums, die and record bounds, GC and
+MP0 identity before exposing it in VRAM. This input supplies metadata, not
+the missing IP implementations; `bind` still requires real driver binding.
+
+The Linux firmware mappings for this profile include `navy_flounder_sos.bin`,
+`navy_flounder_ta.bin`, `navy_flounder_smc.bin`, `navy_flounder_sdma.bin`,
+`navy_flounder_vcn.bin`, and `navy_flounder_{ce,pfp,me,mec,mec2,rlc}.bin`
+(`psp_v11_0.c`, `smu_v11_0.c`, `sdma_v5_2.c`, `gfx_v10_0.c`,
+`amdgpu_ucode.c`). Actual requirements depend on enabled blocks and firmware
+load path. These files must come from the host; none is shipped here.
+
+## Sources per block
+
+| Block | Source (Linux v7.0) |
+|---|---|
+| Register map | `regs/gen_regs.py` over `asic_reg/*` (gc_9_0, mmhub_1_0, sdma0_4_1 (+PHASE2 from 4_0), vcn_1_0, mp_10_0, nbio_7_0, ...) with the vega10_ip_offset.h segment bases |
+| VBIOS / VFCT | atomfirmware.h, amdgpu_bios.c, amdgpu_atomfirmware.c; no display object table (amdgpu: "No object header, skipping DM") |
+| NBIO | nbio_v7_0.c, soc15.c (doorbell ranges, HDP flush, indirect access, strap/rev id) |
+| GMC/GART/VM | gmc_v9_0.c, gfxhub_v1_0.c, mmhub_v1_0.c (FB/AGP/system aperture, flat VMID0 GART, 4-level walk, invalidation engines, MMHUB semaphore) |
+| IH | vega10_ih.c (ring 0, wptr writeback, rptr doorbell, 32-byte IVs) |
+| PSP 10 | psp_v10_0.c, amdgpu_psp.c, psp_gfx_if.h (C2PMSG ring, GPCOM frames, command responses, TMR copy, TA invoke) |
+| SMU 10 | smu10_smumgr.c, smu10_hwmgr.c, rv_ppsmc.h, smu10_driver_if.h |
+| GFX 9 CP/KIQ/MEC | gfx_v9_0.c, soc15d.h, v9_structs.h (PM4 subset, HQD banking, MQD load on MAP_QUEUES, EOP IVs) |
+| SDMA 4.1 | sdma_v4_0.c, vega10_sdma_pkt_open.h |
+| VCN 1.0 / JPEG | vcn_v1_0.c, jpeg_v1_0.c, amdgpu_vcn.[ch] |
+
+The `vega-native` Linux test submits SDMA and GFX9 IBs through amdgpu on
+the PCI function's render node. After two fence-ordered linear copies, it
+blits a 17×4×2 subwindow between images with different row and slice
+pitches, then copies the entire destination through GFX9 L2. A CPU check
+covers the source, copied pixels and untouched padding. The packet fields
+come from Linux's [SDMA4 header](https://github.com/torvalds/linux/blob/v7.0/drivers/gpu/drm/amd/amdgpu/vega10_sdma_pkt_open.h)
+and [soc15d.h](https://github.com/torvalds/linux/blob/v7.0/drivers/gpu/drm/amd/amdgpu/soc15d.h).
+AMD's [ROCr SDMA blitter](https://github.com/ROCm/ROCR-Runtime/blob/amd-staging/runtime/hsa-runtime/core/runtime/amd_blit_sdma.cpp)
+shows the pre-GFX12 element sizes and minus-one pitch and extent encoding.
+The model uses coherent memory for L2, not a cache timing simulation.
+Subwindows with TMZ or byte swapping are not supported.
+
+The same test exchanges a 64-bit signal between GFX9 and SDMA4. It checks
+a failed single-pass compare-and-swap, `COPY_DATA` of the old 32- and
+64-bit values, addition across a dword boundary and a stalled graphics
+submission. SDMA then adds −1 as in ROCr's `BuildAtomicDecrementCommand`.
+Each queue must resume a looping compare-and-swap on the other's result.
+Linux's [Vega TC_OP table](https://github.com/torvalds/linux/blob/v7.0/drivers/gpu/drm/amd/include/vega10_enum.h)
+defines the integer operations used by both packet formats. Engine
+callbacks serialize these operations with other GPU packets, not with
+concurrent guest CPU stores. The model polls at the same cadence as the
+other packet waits rather than simulating the loop interval in GPU cycles.
+Floating-point and encrypted atomics are not supported.
+
+## Unverified (Linux cannot observe it, or does not yet)
+
+- WAIT_REG_MEM / POLL_REGMEM mask the reference value as well as the register.
+  This is inferred from the KIQ write-then-wait VM flush passing the whole
+  invalidate request as the reference.
+- The PSP copies firmware into the TMR, but nothing executes it. Engines only
+  check that their firmware was loaded.
+- SMU clock values (DpmClocks), the 45 degC temperature and the SMU version
+  numbers are plausible values, not measured ones.
+- The VCN decode/encode/JPEG engines accept session messages without
+  decoding or encoding anything. Producing real H.264 is a later milestone.
+- COND_EXEC and SDMA PTEPDE copy are untested by Linux so far. Beyond
+  amdgpu's kernel paths, the Linux checks exercise COPY_DATA from the
+  atomic return register to L2, ATOMIC_MEM and SDMA ATOMIC for integer
+  add and compare-and-swap, and DMA_DATA memory-to-memory and L2-to-L2.
+- Compute dispatch is not connected to a shader engine yet: DISPATCH_* raises
+  HWLINT.
+- SMN NBIF_MGCG_CTRL_LCLK and PCIE_CNTL2, and Raven MMHUB
+  DAGB0_CNTL_MISC2, are stored with zero reset values; the clock-gating bits
+  have no effect in the model.

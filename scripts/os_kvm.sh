@@ -8,17 +8,24 @@
 # proof "isolated proc preempted n=3" (yield/preempt demo) or a run of five
 # "." ticks (the sleeping ring-3 proc, SYSCALL 0x61).
 # Env: SMP (1), TIMEOUT (120 s), WORKDIR, MEMORY (2048), OS_KVM_READY,
-#      OS_KVM_HELLO, OS_KVM_ALIVE (ERE), B_REMOTE (mdai),
+#      OS_KVM_HELLO, OS_KVM_ALIVE (ERE), OS_EFI (explicit image), B_REMOTE (mdai),
 #      OS_KVM_WHERE: auto (local /dev/kvm if usable, else remote) | local | remote.
 # Exit: 0 PASS, 1 FAIL, 77 SKIP (no KVM anywhere).
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SMP="${SMP:-1}"; TIMEOUT="${TIMEOUT:-120}"; MEMORY="${MEMORY:-2048}"
 WORKDIR="${WORKDIR:-$ROOT/fakegpu/runs/os-kvm-smp$SMP-$(date +%m%d-%H%M%S)-$$}"
-READY="${OS_KVM_READY:-[fsc] Ready.}"
+READY="${OS_KVM_READY:-[RBT] Ready.}"
 HELLO="${OS_KVM_HELLO:-Hello from C in ring 3!}"
 ALIVE="${OS_KVM_ALIVE:-isolated proc preempted n=3|\.\.\.\.\.}"
-BAD='KERNEL PANIC|\*\*\* system halted|#(GP|PF|UD|DF|TS|NP|SS|MC)[^+]*vector=|\[HV\] stop:'   # not '[UM] exception + #PF + timer handlers wired'
+BAD='KERNEL PANIC|\[PANIC\]|\*\*\* system halted|#(GP|PF|UD|DF|TS|NP|SS|MC)[^+]*vector=|\[HV\] stop:'
+
+# A dispatched KVM run must reach the pool, not retry itself if b falls back
+# locally. In particular, a local fallback cannot count as a remote pass.
+if [[ -n "${OS_KVM_REMOTE_DISPATCH:-}" && -z "${B_REMOTE_RUN:-}" ]]; then
+    echo "os-kvm: SKIP (remote pool unavailable)"
+    exit 77
+fi
 
 # /dev/kvm through the kvm group: shells from before `usermod -aG kvm` lack the
 # gid (and the seat ACL comes and goes), so re-exec under `sg kvm` when needed
@@ -31,28 +38,72 @@ WHERE="${OS_KVM_WHERE:-auto}"
 [[ $WHERE = auto ]] && { if [[ -w /dev/kvm ]]; then WHERE=local; else WHERE=remote; fi; }
 if [[ $WHERE = remote ]]; then
     [[ -x "$ROOT/tools/build/b" ]] || { echo "os-kvm: SKIP (no /dev/kvm, no build service)"; exit 77; }
+    pool=${B_REMOTE-mdai}
+    case "${pool//[[:space:]]/}" in
+        ''|0|local|no|off) echo "os-kvm: SKIP (remote pool disabled)"; exit 77 ;;
+    esac
+    pins=qemu
+    image=${OS_EFI:-}
+    ship=${B_REMOTE_SHIP:-}
+    if [[ -n "$image" ]]; then
+        [[ -s "$image" ]] || { echo "os-kvm: FAIL: missing OS EFI ($image)" >&2; exit 1; }
+        image=$(realpath -e -- "$image") || exit 1
+        # b splits B_REMOTE_SHIP on whitespace.
+        [[ "$image" != *[[:space:]]* ]] || {
+            echo "os-kvm: FAIL: cannot ship OS_EFI with whitespace in its path ($image)" >&2
+            exit 1
+        }
+        ship+="${ship:+ }$image"
+    else
+        pins+=" efi"
+    fi
     mkdir -p "$WORKDIR"
-    B_REMOTE="${B_REMOTE:-mdai}" B_PINS="fsc qemu efi" B_REMOTE_MEM=$(( MEMORY + 512 )) WORKDIR="$WORKDIR" \
+    OS_KVM_REMOTE_DISPATCH=1 OS_EFI="$image" B_REMOTE_SHIP="$ship" \
+        B_REMOTE="$pool" B_PINS="$pins" B_REMOTE_MEM=$(( MEMORY + 512 )) WORKDIR="$WORKDIR" \
         "$ROOT/tools/build/b" run "$ROOT/scripts/os_kvm.sh" "$@"
     rc=$?
     (( rc == 97 )) && { echo "os-kvm: SKIP (remote pool unavailable)"; exit 77; }
     exit $rc
 fi
 [[ -w /dev/kvm ]] || { echo "os-kvm: SKIP (no usable /dev/kvm on $(hostname))"; exit 77; }
+EFI="${OS_EFI:-}"
+if [[ -z "$EFI" ]]; then
+    [[ ${B_PIN_EFI_COMPILER:-} = rbt ]] || {
+        echo "os-kvm: FAIL: pass OS_EFI or run with a pinned RBT EFI" >&2
+        exit 1
+    }
+    EFI=${B_PIN_EFI:-}
+fi
+[[ -s "$EFI" ]] || { echo "os-kvm: FAIL: missing OS EFI (${EFI:-unset})" >&2; exit 1; }
 # a local VM slot + one of the few KVM slots (nested KVM on devt); no-op remotely (B_VM_HELD)
 if [[ -x "$ROOT/tools/build/b" ]]; then
     "$ROOT/tools/build/b" vm hold --pid "$BASHPID" --kvm --mem "$MEMORY" --max "$TIMEOUT" --tag "os-kvm smp=$SMP" || true
 fi
 
 QEMU="${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
-EFI="${OS_EFI:-${B_PIN_EFI:-}}"
-[[ -s "$EFI" ]] || { echo "os-kvm: FAIL: no OS EFI (B_PIN_EFI/OS_EFI)"; exit 1; }
 source "$ROOT/scripts/hostfiles.sh"   # pinned OVMF / firmware / modules (b run)
 OVMF="$OVMF_CODE"
 mkdir -p "$WORKDIR/esp/EFI/BOOT"; cp "$EFI" "$WORKDIR/esp/EFI/BOOT/BOOTX64.EFI"
 LOG="$WORKDIR/serial.log"; : >"$LOG"
 echo "os-kvm: host $(hostname) smp=$SMP mem=$MEMORY timeout=${TIMEOUT}s qemu=$("$QEMU" --version | head -1)"
-"$QEMU" -enable-kvm -cpu host -machine q35 -m "$MEMORY" -smp "$SMP" \
+extra=()
+if [[ ${OS_KVM_USER_DIVIDE:-0} = 1 ]]; then extra+=(-fw_cfg name=opt/fsc/user-divide,string=1); fi
+if [[ ${OS_KVM_COMPONENTS:-0} = 1 ]]; then extra+=(-fw_cfg name=opt/fsc/components,string=1); fi
+if [[ -n ${OS_KVM_DINAH:-} ]]; then
+    extra+=(-fw_cfg name=opt/fsc/dinah,file="$OS_KVM_DINAH/dinah.elf"
+            -fw_cfg name=opt/fsc/dinah-unit,file="$OS_KVM_DINAH/counters.dnu"
+            -fw_cfg name=opt/fsc/dinah-box,file="$OS_KVM_DINAH/blend.rbx")
+fi
+if [[ ${OS_KVM_APP_PROBE:-0} = 1 ]]; then extra+=(-fw_cfg name=opt/fsc/app-probe,string=1); fi
+if [[ -n ${OS_KVM_BOX:-} ]]; then extra+=(-fw_cfg "name=opt/fsc/box,file=$OS_KVM_BOX"); fi
+if [[ -n ${OS_KVM_BOX_WASM:-} ]]; then extra+=(-fw_cfg "name=opt/fsc/box-wasm,file=$OS_KVM_BOX_WASM"); fi
+if [[ -n ${OS_KVM_PAGER:-} ]]; then extra+=(-fw_cfg "name=opt/fsc/pager,file=$OS_KVM_PAGER"); fi
+if [[ ${OS_KVM_LOCAL_PAGER:-0} = 1 ]]; then extra+=(-fw_cfg "name=opt/fsc/local-pager,string=1"); fi
+if [[ ${OS_KVM_PAGER_PAIR:-0} = 1 ]]; then extra+=(-fw_cfg "name=opt/fsc/pager-pair,string=1"); fi
+if [[ ${OS_KVM_ENGINE:-0} = 1 ]]; then extra+=(-fw_cfg "name=opt/fsc/engine,string=1"); fi
+if [[ ${OS_KVM_NT:-0} = 1 ]]; then extra+=(-fw_cfg name=opt/fsc/nt-probe,string=1); fi
+if [[ -n ${OS_KVM_NT_PAGES:-} ]]; then extra+=(-fw_cfg "name=opt/fsc/nt-pages,file=$OS_KVM_NT_PAGES"); fi
+"$QEMU" -enable-kvm -cpu host -machine q35 -m "$MEMORY" -smp "$SMP" "${extra[@]}" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF" \
     -drive "format=raw,file=fat:rw:$WORKDIR/esp" \
     -display none -vga none -monitor none -no-reboot -net none \

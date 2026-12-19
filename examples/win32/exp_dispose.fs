@@ -1,44 +1,40 @@
-/// Experiment 2 — disposal: bridging computation lifetime to HWND lifetime.
-/// Two labels, each served by one effect. "Destroy" destroys BOTH labels but
-/// disposes only the first label's effect. Console alphabet (one char per
-/// event, newline after each tick handler):
-///   T = tick clicked   D = destroy clicked
-///   A = bound effect ran (disposed on destroy)
-///   L = leaky effect ran (NOT disposed — the negative control)
-/// Expected: each tick before destroy logs "T AL" (order may vary); after
-/// destroy, ticks log "T L" only — A stops (disposed), L keeps running
-/// against a dead HWND (the leak the disposal bridge prevents).
+/// Experiment 2 — tie a reactive computation's lifetime to its HWND.
+/// Before Destroy, each tick logs T AL (effects may run in either order).
+/// Destroy logs D and destroys both labels, but disposes only A's effect.
+/// Subsequent ticks log T L: the negative control still runs against a dead HWND.
 [<AutoOpen>]
 module ExpDispose
 
-let s = createSignal 0
+open System
 
-let _ = createUIWindow "Dispose Experiment" 420 200 (rgb 240 240 240)
+let run () =
+    let signal = createSignal 0
 
-let lblA = addLabel "0" 20 20 120 20
-let lblL = addLabel "0" 20 50 120 20
-let _ = addLabel "<- disposed with its effect" 150 20 240 20
-let _ = addLabel "<- destroyed, effect leaked" 150 50 240 20
+    createUIWindow "Dispose Experiment" 420 200 (rgb 240 240 240) |> ignore
+    let boundLabel = addLabel "0" 20 20 120 20
+    let leakedLabel = addLabel "0" 20 50 120 20
+    addLabel "<- disposed with its effect" 150 20 240 20 |> ignore
+    addLabel "<- destroyed, effect leaked" 150 50 240 20 |> ignore
 
-let effA = createEffect (fun () ->
-    setInt lblA (get s)
-    win32Putc 65)         // 'A'
+    let boundEffect =
+        createEffect (fun () ->
+            setInt boundLabel (get signal)
+            Console.Write 'A')
 
-let _ = createEffect (fun () ->
-    setInt lblL (get s)
-    win32Putc 76)         // 'L'
+    createEffect (fun () ->
+        setInt leakedLabel (get signal)
+        Console.Write 'L') |> ignore
+    Console.WriteLine ()
 
-let _ = addButton "Tick" 20 100 80 28 (fun _ ->
-    win32Putc 84          // 'T'
-    win32Putc 32
-    set s (get s + 1)
-    win32Putc 10)
+    addButton "Tick" 20 100 80 28 (fun _ ->
+        Console.Write "T "
+        set signal (get signal + 1)
+        Console.WriteLine ()) |> ignore
 
-let _ = addButton "Destroy" 110 100 100 28 (fun _ ->
-    win32Putc 68          // 'D'
-    win32Putc 10
-    dispose effA          // unsubscribe the bound effect...
-    destroyCtrl lblA      // ...then destroy its control
-    destroyCtrl lblL)     // destroyed WITHOUT disposing its effect (leak demo)
+    addButton "Destroy" 110 100 100 28 (fun _ ->
+        Console.WriteLine 'D'
+        dispose boundEffect
+        destroyCtrl boundLabel
+        destroyCtrl leakedLabel) |> ignore
 
-runUI ()
+    runUI ()

@@ -27,6 +27,7 @@ type RtlPhy(clock: IDeviceClock, opts: RtlOptions, log: string -> unit,
     let mutable bmsrLinkLatch = false
     let mutable speed = 0
     let mutable fullDuplex = false
+    let mutable master = false
     let mutable linkUps = 0
     let mutable resetUntil = 0L
     // PHY MCU patch state
@@ -47,6 +48,14 @@ type RtlPhy(clock: IDeviceClock, opts: RtlOptions, log: string -> unit,
     let anEnabled () = bmcr () &&& miiBmcrAnEnable <> 0
     let loopback () = bmcr () &&& miiBmcrLoopback <> 0
     let inReset () = clock.NowNs() < resetUntil
+
+    // The partner advertises its capabilities, not the negotiated line rate.
+    // EEE ability word 1 bits 1/2 are 100TX/1000T; 2.5GT is in word 2.
+    let lpEee =
+        if not opts.LinkPartnerEee || opts.LinkPartnerMbps < 100 then 0us
+        elif opts.LinkPartnerMbps < 1000 then 0x0002us
+        else 0x0006us
+    let lpEee2 = if opts.LinkPartnerEee && opts.LinkPartnerMbps >= 2500 then 0x0001us else 0us
 
     let sramWord a = (uint16 sram.[a &&& 0xFFFF] <<< 8) ||| uint16 sram.[(a + 1) &&& 0xFFFF]
     let sramPut a (v: uint16) =
@@ -103,6 +112,7 @@ type RtlPhy(clock: IDeviceClock, opts: RtlOptions, log: string -> unit,
             if not up then
                 bmsrLinkLatch <- false
                 speed <- 0
+                master <- false
             else linkUps <- linkUps + 1
             if opts.Verbose then log ($"""phy: link {(if up then "up" else "down")} {speed} Mb/s {(if fullDuplex then "FD" else "HD")}""")
             onLinkChange ()
@@ -118,6 +128,11 @@ type RtlPhy(clock: IDeviceClock, opts: RtlOptions, log: string -> unit,
             | Some(s, fd) ->
                 speed <- s
                 fullDuplex <- fd
+                // The auto-configured, single-port partner wins equal-preference
+                // ties. Latch the result until link loss, not on GBCR writes.
+                let gbcr = int (get phyOcpGbcr)
+                let roleBit = if gbcr &&& miiGbcrForceRole <> 0 then miiGbcrAsMaster else miiGbcrPreferMaster
+                master <- s >= 1000 && gbcr &&& roleBit <> 0
                 anDone <- true
                 setLink true
             | None -> anDone <- true
@@ -171,10 +186,7 @@ type RtlPhy(clock: IDeviceClock, opts: RtlOptions, log: string -> unit,
                 set phyOcpBmcr (v &&& ~~~(uint16 miiBmcrAnRestart))
                 let changed = (old ^^^ v) &&& uint16 (miiBmcrPowerDown ||| miiBmcrAnEnable ||| miiBmcrLoopback ||| miiBmcrSpeed100 ||| miiBmcrSpeed1000 ||| miiBmcrFullDuplex ||| miiBmcrIsolate)
                 if int v &&& miiBmcrAnRestart <> 0 || changed <> 0us then
-                    if powerDown () then
-                        linkTimer.Cancel()
-                        setLink false
-                    else restartLink ()
+                    restartLink ()
         | x when x = phyOcpBmsr || x = phyOcpId1 || x = phyOcpId2 || x = phyOcpAnlpar || x = phyOcpAner
                  || x = phyOcpGbsr || x = phyOcpEstatus || x = phyOcpPhysr || x = phyOcp10gbtStat
                  || x = phyOcpEeeLpAble || x = phyOcpEeeLpAble2 || x = phyOcpPmaSpeed || x = phyOcpEeeAble
@@ -199,8 +211,7 @@ type RtlPhy(clock: IDeviceClock, opts: RtlOptions, log: string -> unit,
             if now' && not was then
                 patchReq <- true
                 patchReady <- false
-                linkTimer.Cancel()
-                setLink false
+                restartLink ()
                 readyTimer.ArmAt(clock.NowNs() + opts.PatchReadyNs)
             elif was && not now' then
                 patchReq <- false
@@ -245,11 +256,13 @@ type RtlPhy(clock: IDeviceClock, opts: RtlOptions, log: string -> unit,
             let mutable v = 0
             if anDone && opts.LinkPartnerMbps >= 1000 then v <- v ||| miiGbsr1000Fd
             if link && speed >= 1000 then v <- v ||| miiGbsrLocalOk ||| miiGbsrRemoteOk
+            if master then v <- v ||| miiGbsrMaster
             uint16 v
         | x when x = phyOcp10gbtStat ->
             let mutable v = 0
             if anDone && opts.LinkPartnerMbps >= 2500 then v <- v ||| an10gbtLp2500
             if link && speed = 2500 then v <- v ||| an10gbtLocOk ||| an10gbtRemOk
+            if master && speed = 2500 then v <- v ||| an10gbtMaster
             uint16 v
         | x when x = phyOcpPhysr ->
             if not link then 0us
@@ -260,9 +273,9 @@ type RtlPhy(clock: IDeviceClock, opts: RtlOptions, log: string -> unit,
                     | 1000 -> 0x0020
                     | 100 -> 0x0010
                     | _ -> 0
-                uint16 (physrLink ||| sp ||| (if fullDuplex then physrDuplex else 0))
-        | x when x = phyOcpEeeLpAble -> if anDone && opts.LinkPartnerEee then 0x0006us else 0us
-        | x when x = phyOcpEeeLpAble2 -> if anDone && opts.LinkPartnerEee && opts.LinkPartnerMbps >= 2500 then 0x0001us else 0us
+                uint16 (physrLink ||| sp ||| (if fullDuplex then physrDuplex else 0) ||| (if master then physrMaster else 0))
+        | x when x = phyOcpEeeLpAble -> if anDone then lpEee else 0us
+        | x when x = phyOcpEeeLpAble2 -> if anDone then lpEee2 else 0us
         | x when x = phyOcpMmdCtrl || x = phyOcpMmdData -> 0us
         | x when x = phyOcpParamAddr -> uint16 paramAddr
         | x when x = phyOcpParamData ->

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Combined device harness: ONE QEMU boot tests many devices.
 #
-#   harness/multi/multi.sh [--mode linux|os|both] [--machine q35|pc] DEV[:ARG]...
+#   harness/multi/multi.sh [--mode linux|os|both] [--require-all] [--machine q35|pc] DEV[:ARG]...
 #   e.g. harness/multi/multi.sh --mode both gpu:gop_1024x768 nvme ahci xhci-kbd nic touchpad
 #
 # Each DEV is a hook directory (see harness/multi/README.md), looked up as
@@ -16,19 +16,20 @@
 #          turn, then dmesg is dumped; every hook's dev_linux_check judges it,
 #          plus a "linux-kernel" check (boot finished, no unclaimed
 #          WARN/BUG/Oops/panic, no QEMU errors).
-#   os     boots the fsc OS (EFI from OS_EFI, the build service's pin or
-#          `tools/build/b path efi`) on the same device set; every hook's
+#   os     boots the OS (EFI from OS_EFI or the build service's pin,
+#          B_PIN_EFI tagged as RBT; neither = "EFI BUILD FAILED") on the same device set; every hook's
 #          dev_os_check judges the OS serial log, plus "os-kernel" (no panic).
 # Output: RUN/summary.txt (per-device PASS/FAIL/SKIP + overall), RUN/<mode>/:
 #   serial.log, qemu-stderr.log, qemu-cmdline.txt, dmesg.txt, <dev>/ (the
 #   device's guest.log, check.log and whatever its hook wrote).
-# Exit: 0 all ran devices PASS (SKIPs allowed), 1 any FAIL, 77 nothing ran
+# --require-all: require every requested device and kernel to pass in every selected mode.
+# Exit: 0 all ran devices PASS (SKIPs allowed by default), 1 any FAIL, 77 nothing ran
 # (every device skipped), 2 usage.
 #
 # Env: WORKDIR (default fakegpu/runs/multi-<ts>-<pid>), MODE, MACHINE,
 #   MEMORY (MiB, default 1024), TIMEOUT (Linux, default 300), OS_TIMEOUT
 #   (default 90; a backstop: the OS phase stops 2 s (DONE_GRACE) after every
-#   device's dev_os_done regex -- default OS_READY_RE '[fsc] Ready.' --
+#   device's dev_os_done regex -- defaults to OS_READY_RE (RBT dispatch) --
 #   appeared, or at once on STOP_NOW_RE (panic), or POST_READY_MAX (10) s
 #   after OS_READY_RE for markers that never come; OS_EARLY_STOP=0 waits it
 #   out), ICOUNT (default shift=1,sleep=off; off = none), KVER,
@@ -39,11 +40,11 @@ set -uo pipefail
 {
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
-if [[ -z "${B_PINNED:-}" && "${USE_BUILD_SERVICE:-1}" = "1" && -x "$ROOT/tools/build/b" ]]; then
-    B_PINS="${B_PINS:-fsc so qemu efi}" "$ROOT/tools/build/b" run "$ROOT/harness/multi/multi.sh" "$@"
-    rc=$?
-    (( rc != 97 )) && exit $rc
-    echo "multi: build service setup failed; running unpinned" >&2
+if [[ -z "${B_PINNED:-}" && "${USE_BUILD_SERVICE:-1}" = "1" ]]; then
+    pins="so qemu"
+    [[ -n "${OS_EFI:-}" ]] || pins+=" efi"
+    B_PINS="${B_PINS:-$pins}" "$ROOT/tools/build/b" run "$ROOT/harness/multi/multi.sh" "$@"
+    exit $?
 fi
 
 # Guest-side host files (remote runs ship the build host's: tools/build/b
@@ -74,11 +75,13 @@ kmod_files() {
 
 MODE="${MODE:-linux}"
 LIST_KMODS=0
+REQUIRE_ALL=0
 MACHINE="${MACHINE:-q35}"
 DEVS=()
 while (( $# )); do
     case "$1" in
         --mode) MODE=$2; shift 2 ;;
+        --require-all) REQUIRE_ALL=1; shift ;;
         --machine) MACHINE=$2; shift 2 ;;
         --list-kmods) LIST_KMODS=1; shift ;;   # print the module files for DEV... (modprobe names) and exit
         -h|--help) sed -n '2,32p' "${BASH_SOURCE[0]}"; exit 0 ;;
@@ -119,9 +122,10 @@ GUEST_TIMEOUT_SET="${GUEST_TIMEOUT:-}"
 TIMEOUT="${TIMEOUT:-300}"
 OS_TIMEOUT="${OS_TIMEOUT:-90}"
 GUEST_TIMEOUT="${GUEST_TIMEOUT:-150}"
+source "$ROOT/scripts/timescale.sh"
 OS_EARLY_STOP="${OS_EARLY_STOP:-1}"
-OS_READY_RE="${OS_READY_RE:-\[fsc\] Ready\.}"
-STOP_NOW_RE="${STOP_NOW_RE:-KERNEL PANIC|\*\*\* system halted}"
+OS_READY_RE="${OS_READY_RE:-\[RBT\] dispatch}"
+STOP_NOW_RE="${STOP_NOW_RE:-KERNEL PANIC|\[PANIC\]|\*\*\* system halted}"
 DONE_GRACE="${DONE_GRACE:-2}"
 POST_READY_MAX="${POST_READY_MAX:-10}"
 ICOUNT="${ICOUNT:-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=
@@ -178,7 +182,7 @@ hook() {
     (
         set +u
         cd "$ROOT"
-        export DEV=$d DEV_ARG="${ARG[$d]}" DEV_HOOK_DIR="${HOOK[$d]}" MODE=$m
+        export DEV=$d DEV_ARG="${ARG[$d]}" DEV_HOOK_DIR="${HOOK[$d]}" MODE=$m MULTI_MODE=$MODE
         export DEV_DIR="$RUN/$m/$d" SERIAL_LOG="$RUN/$m/serial.log" QEMU_STDERR="$RUN/$m/qemu-stderr.log"
         export DMESG="$RUN/$m/dmesg.txt" DEV_GUEST_LOG="$RUN/$m/$d/guest.log"
         mkdir -p "$DEV_DIR"
@@ -195,7 +199,7 @@ hook() {
         case "$fn" in
             dev_check_available|dev_prepare) exit 0 ;;
             dev_os_qemu_args) declare -F dev_qemu_args >/dev/null && { dev_qemu_args "$@"; exit $?; }; exit 0 ;;
-            dev_qemu_args|dev_kmods|dev_kmod_args|dev_files|dev_kernel_append|dev_os_done|dev_os_env|dev_memory|dev_guest_timeout) exit 0 ;;
+            dev_qemu_args|dev_kmods|dev_kmod_args|dev_fw_filter|dev_files|dev_kernel_append|dev_os_done|dev_os_env|dev_memory|dev_guest_timeout) exit 0 ;;
             dev_linux_check|dev_os_check) echo "hook has no $fn"; exit 77 ;;
         esac
         echo "multi: unknown hook function $fn" >&2; exit 3
@@ -296,6 +300,7 @@ run_qemu() {
         fi
     fi
     wait "$tp"; QEMU_RC=$?
+    printf '%s\n' "$QEMU_RC" >"$RUN/$m/qemu-exit.txt"
     tr -d '\r' <"$raw" >"$RUN/$m/serial.log"; rm -f "$raw"
     QEMU_SECS=$(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN{printf "%.0f", b-a}')
     [[ -n "$QEMU_STOP" ]] && QEMU_SECS+="s, early stop: $QEMU_STOP" || QEMU_SECS+="s"
@@ -324,6 +329,7 @@ run_linux() {
     qemu_base $m
     local kmods=(evdev) append="" W="$RUN/$m/initrd"
     declare -A margs=()
+    declare -A fwre=()   # dev_fw_filter: MODULE -> ERE of the firmware names to ship
     rm -rf "$W"; mkdir -p "$W"/{bin,dev,proc,sys,tmp,mods,multi,lib/firmware}
     cp "$BUSYBOX" "$W/bin/busybox"; ln -s busybox "$W/bin/sh"
     # /bin/monotonic: guest CLOCK_MONOTONIC in s, which (unlike /proc/uptime and
@@ -342,6 +348,7 @@ MONO
         mapfile -t l < <(hook "$d" $m dev_qemu_args); QEMU_ARGS+=("${l[@]}")
         mapfile -t l < <(hook "$d" $m dev_kmods); kmods+=("${l[@]}")
         while read -r f l; do [[ -n "$f" ]] && margs[${f//-/_}]=$l; done < <(hook "$d" $m dev_kmod_args)
+        while read -r f l; do [[ -n "$f" ]] && fwre[${f//-/_}]=$l; done < <(hook "$d" $m dev_fw_filter)
         append+=" $(hook "$d" $m dev_kernel_append | tr '\n' ' ')"
         while read -r src dst; do
             [[ -n "$src" ]] || continue
@@ -372,12 +379,29 @@ MONO
             seen[$base]=1; cp "$mp" "$W/mods/$base"; ins+=("$base")
             while IFS= read -r fw; do
                 [[ -n "$fw" ]] || continue
+                l=${base%%.ko*}; l=${fwre[${l//-/_}]:-}
+                [[ -z "$l" || "$fw" =~ $l ]] || continue
                 mkdir -p "$W/lib/firmware/$(dirname "$fw")"
                 if [[ -r "$FWROOT/$fw" ]]; then cp -L "$FWROOT/$fw" "$W/lib/firmware/$fw"
                 elif [[ -r "$FWROOT/$fw.zst" ]]; then zstd -dqf -c "$FWROOT/$fw.zst" >"$W/lib/firmware/$fw" 2>/dev/null; fi
             done < <("${MODI[@]}" -F firmware "$mp" 2>/dev/null)
         done < <(kmod_files "$f")
     done
+    # The same modules as a kmod tree (/lib/modules/$KVER + depmod indexes and
+    # modprobe.d options = the insmod args), like an installed system: tests
+    # that unload and reload a driver through libkmod (IGT igt_i915_driver_load,
+    # i915_suspend@*-without-i915, module reload tests) find it by name.
+    local km="$W/lib/modules/$KVER" mr="${MODROOT:-}/lib/modules/$KVER"
+    mkdir -p "$km/kernel/multi" "$W/etc/modprobe.d"
+    for f in "${ins[@]}"; do
+        ln "$W/mods/$f" "$km/kernel/multi/$f" 2>/dev/null || cp "$W/mods/$f" "$km/kernel/multi/$f"
+        l=${f%%.ko*}; l=${l//-/_}
+        [[ -n "${margs[$l]:-}" ]] && echo "options $l ${margs[$l]}" >>"$W/etc/modprobe.d/multi.conf"
+    done
+    for f in modules.builtin modules.builtin.modinfo modules.order; do
+        [[ -r "$mr/$f" ]] && cp "$mr/$f" "$km/$f"
+    done
+    "$(command -v depmod || echo /sbin/depmod)" -b "$W" "$KVER" 2>/dev/null || echo "multi: depmod failed (module reload by name unavailable)" >&2
     {
         echo '#!/bin/sh'
         echo '/bin/busybox --install -s /bin'
@@ -400,14 +424,17 @@ MONO
     } >"$W/init"
     chmod +x "$W/init"
     (cd "$W" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -1 >"$RUN/$m/initrd.cpio.gz")
-    local K="$RUNS/.kernel/vmlinuz-$KVER"
-    if [[ ! -r "$K" ]]; then
-        mkdir -p "$RUNS/.kernel"; sudo -n cp "/boot/vmlinuz-$KVER" "$K" && sudo -n chown "$(id -u):$(id -g)" "$K"
+    local K=${VMLINUZ:-}
+    if [[ -z $K && -z ${B_PINNED:-} ]]; then
+        K="$RUNS/.kernel/vmlinuz-$KVER"
+        [[ -r $K ]] || K="/boot/vmlinuz-$KVER"
     fi
+    [[ -r $K && -s $K ]] || { echo "multi: missing Linux kernel for $KVER; run under b run" >&2; exit 1; }
     QEMU_ARGS+=(-bios "$OVMF_LINUX" -kernel "$K" -initrd "$RUN/$m/initrd.cpio.gz"
         -append "console=ttyS0 earlycon=uart,io,0x3f8,115200 loglevel=8 log_buf_len=8M panic=-1 rdinit=/init$append ${KERNEL_APPEND:-}")
     # shellcheck disable=SC2206
     [[ -n "${EXTRA_QEMU_ARGS:-}" ]] && QEMU_ARGS+=($EXTRA_QEMU_ARGS)
+    ts_scale TIMEOUT
     echo "multi linux: ${#ACTIVE[@]} device(s) [${ACTIVE[*]}], ${#ins[@]} modules, timeout ${TIMEOUT}s"
     run_qemu $m "$TIMEOUT"
     # per-device guest logs and the dmesg dump
@@ -442,8 +469,23 @@ EOF
 
 # ------------------------------------------------------------ os
 run_os() {
-    local m=os d l efi="${OS_EFI:-}" envnote=""
+    local m=os d l efi="${OS_EFI:-}" origin=OS_EFI envnote=""
     mkdir -p "$RUN/$m"
+    # An explicit image wins. Otherwise a missing or wrong pin is a setup
+    # failure: building another image here would test the wrong tree.
+    if [[ -z "$efi" ]]; then
+        if [[ ${B_PIN_EFI_COMPILER:-} != rbt ]]; then
+            echo "EFI BUILD FAILED: no OS_EFI and no RBT EFI pin (B_PIN_EFI_COMPILER=${B_PIN_EFI_COMPILER:-unset}); run under tools/build/b run or pass OS_EFI" \
+                | tee "$RUN/$m/efi-build.log" >&2
+            RES[$m/kernel]=FAIL; NOTE[$m/kernel]="EFI BUILD FAILED (no OS_EFI or RBT EFI pin)"; return
+        fi
+        efi=${B_PIN_EFI:-}
+        origin=B_PIN_EFI
+    fi
+    if [[ ! -s "$efi" ]]; then
+        echo "EFI BUILD FAILED: $origin=${efi:-unset} is missing or empty" | tee "$RUN/$m/efi-build.log" >&2
+        RES[$m/kernel]=FAIL; NOTE[$m/kernel]="EFI BUILD FAILED ($origin missing)"; return
+    fi
     setup_devices $m
     if (( ${#ACTIVE[@]} == 0 )); then RES[$m/kernel]=SKIP; NOTE[$m/kernel]="no device to test"; return; fi
     # dev_os_env: KEY=VAL lines a device needs for the OS run (a workaround;
@@ -467,17 +509,12 @@ run_os() {
             esac
         done < <(hook "$d" $m dev_os_env)
     done
+    ts_scale OS_TIMEOUT
     if [[ -n "$envnote" ]]; then
         echo "multi os: dev_os_env workaround in use: $envnote-> ICOUNT=${ICOUNT:-off} OS_TIMEOUT=$OS_TIMEOUT POST_READY_MAX=$POST_READY_MAX" \
             | tee "$RUN/$m/os-env.txt"
     fi
-    if [[ -z "$efi" && -s "${B_PIN_EFI:-}" ]]; then efi=$B_PIN_EFI; fi
-    if [[ -z "$efi" && -x "$ROOT/tools/build/b" ]]; then
-        efi=$("$ROOT/tools/build/b" path efi 2>"$RUN/$m/efi-build.log" | tail -n 1)
-    fi
-    if [[ ! -s "$efi" ]]; then
-        RES[$m/kernel]=FAIL; NOTE[$m/kernel]="no OS EFI (set OS_EFI=; see $RUN/$m/efi-build.log)"; return
-    fi
+    echo "EFI: $efi sha256=$(sha256sum "$efi" | cut -c1-16) built=$(stat -c %Y "$efi")" | tee "$RUN/$m/efi-id.txt"
     echo "$efi" >"$RUN/$m/efi-path.txt"
     qemu_base $m
     mkdir -p "$RUN/$m/esp/EFI/BOOT"; cp "$efi" "$RUN/$m/esp/EFI/BOOT/BOOTX64.EFI"
@@ -512,20 +549,23 @@ run_os() {
 # Each phase runs in its own subshell (in parallel) and hands its verdicts
 # back through RUN/<mode>/results.tsv.
 phase() {  # mode
-    local m=$1 k
+    local m=$1 k vm_watchdog=1800
     mkdir -p "$RUN/$m"
     # Host-wide VM run slot: wait here (before any timer starts) until one of the
     # shared slots is free; held until this shell exits.  `tools/build/b status --vm`.
-    if [[ -x "$ROOT/tools/build/b" ]]; then "$ROOT/tools/build/b" vm hold --pid "$BASHPID" --mem "$(( ${MEMORY:-1024} + VM_MEM_EXTRA ))" --max "1800" --tag "multi $m $RUN" || true; fi
+    ts_scale vm_watchdog
+    "$ROOT/tools/build/b" vm hold --pid "$BASHPID" --mem "$(( ${MEMORY:-1024} + VM_MEM_EXTRA ))" --max "$vm_watchdog" --tag "multi $m $RUN" || exit 1
     if [[ $m = linux ]]; then run_linux; else run_os; fi
     for k in "${!RES[@]}"; do
         [[ $k = "$m/"* ]] && printf '%s\t%s\t%s\n' "$k" "${RES[$k]}" "${NOTE[$k]:-}"
-    done >"$RUN/$m/results.tsv"
+    done >"$RUN/$m/results.tsv.tmp"
+    mv "$RUN/$m/results.tsv.tmp" "$RUN/$m/results.tsv"
 }
 T0=$(date +%s)
 PH=()
 [[ $MODE = linux || $MODE = both ]] && PH+=(linux)
 [[ $MODE = os || $MODE = both ]] && PH+=(os)
+for m in "${PH[@]}"; do rm -f "$RUN/$m/results.tsv" "$RUN/$m/results.tsv.tmp"; done
 for m in "${PH[@]}"; do phase "$m" >"$RUN/$m.phase.log" 2>&1 & done
 wait
 for m in "${PH[@]}"; do
@@ -542,6 +582,10 @@ nfail=0; nrun=0
         [[ $MODE = $m || $MODE = both ]] || continue
         for d in kernel "${NAMES[@]}"; do
             r=${RES[$m/$d]:-${RES[$d]:-SKIP}}; n=${NOTE[$m/$d]:-${NOTE[$d]:-}}
+            if (( REQUIRE_ALL )) && [[ $r != PASS && $r != FAIL ]]; then
+                n="required check did not pass ($r): ${n:-no result}"
+                r=FAIL
+            fi
             [[ $d = kernel ]] && d=$m-kernel
             [[ $r = FAIL ]] && nfail=$((nfail+1))
             [[ $r = PASS && $d != *-kernel ]] && nrun=$((nrun+1))

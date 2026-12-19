@@ -1,20 +1,21 @@
 /// Experiment 8 — dialog keyboard: Tab order, mnemonics, accelerators.
-/// Console alphabet: 1/2/3 = which edit's EN_CHANGE fired (typing location),
-/// S = Ctrl+S fired (accelerator or menu), B = &Go button (mnemonic target).
+/// Console: 1/2/3 = which edit changed; S = Ctrl+S or Save menu item;
+/// B = &Go button (the mnemonic target).
 [<AutoOpen>]
 module ExpKeys
 
-let frm = newForm "Keys Experiment" 380 260
+open System
 
-let _ =
-    menuBar frm
-    let mFile = menu frm "&File"
-    menuItemA mFile "&Save\tCtrl+S" 83 (fun () -> win32Putc 83; win32Putc 10)
-    menuDone frm
+let run () =
+    let form = newForm "Keys Experiment" 380 260
+    menuBar form
+    let fileMenu = menu form "&File"
+    menuItemA fileMenu "&Save\tCtrl+S" (int 'S') (fun () -> Console.WriteLine 'S')
+    menuDone form
 
-let e1 = addEdit "" 20 20 200 23 (fun _ -> win32Putc 49)
-let e2 = addEdit "" 20 53 200 23 (fun _ -> win32Putc 50)
-let e3 = addEdit "" 20 86 200 23 (fun _ -> win32Putc 51)
-let _ = addButton "&Go" 20 120 75 23 (fun _ -> win32Putc 66; win32Putc 10)
+    addEdit "" 20 20 200 23 (fun _ -> Console.Write '1') |> ignore
+    addEdit "" 20 53 200 23 (fun _ -> Console.Write '2') |> ignore
+    addEdit "" 20 86 200 23 (fun _ -> Console.Write '3') |> ignore
+    addButton "&Go" 20 120 75 23 (fun _ -> Console.WriteLine 'B') |> ignore
 
-runForm ()
+    runForm ()

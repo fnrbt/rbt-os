@@ -22,97 +22,95 @@ module AcpiButtons
 // No closures cross procs: requests and notifications are ring msgs.
 // ============================================================================
 
-let mutable btnDev = 0
-let mutable btnNotifies = 0
-let mutable btnPosted = 0
-let mutable btnScratch = 0       // page: +0 lid path, +256 power button path, +512 intel-hid path
-let mutable btnLidState = -1
-
-// NUL-terminated byte strings in raw memory
-let bstrLen (p: int) =
-    let mutable n = 0
-    while n < 250 && ptrRead8 (p + n) <> 0 do
-        n <- n + 1
+// NUL-terminated paths in raw message payloads and the driver's path page.
+let private bstrLen (p: KPtr) =
+    let mutable n = 0<bytes>
+    while n < 250<bytes> && kRd8 p n <> 0 do
+        n <- n + 1<bytes>
     n
 
-let bstrEq (a: int) (b: int) =
+let private bstrEq (a: KPtr) (b: KPtr) =
     let la = bstrLen a
-    if la = 0 || la <> bstrLen b then 0
+    if la = 0<bytes> || la <> bstrLen b then false
     else
-        let mutable ok = 1
-        let mutable i = 0
-        while i < la do
-            if ptrRead8 (a + i) <> ptrRead8 (b + i) then ok <- 0
-            i <- i + 1
+        let mutable ok = true
+        let mutable i = 0<bytes>
+        while ok && i < la do
+            ok <- kRd8 a i = kRd8 b i
+            i <- i + 1<bytes>
         ok
 
-let bstrCopy (dst: int) (src: int) (max: int) =
-    let mutable i = 0
-    while i < max - 1 && ptrRead8 (src + i) <> 0 do
-        ptrWrite8 (dst + i) (ptrRead8 (src + i))
-        i <- i + 1
-    ptrWrite8 (dst + i) 0
+let private bstrCopy (dst: KPtr) (src: KPtr) (capacity: int<bytes>) =
+    let mutable i = 0<bytes>
+    let mutable more = true
+    while more && i < capacity - 1<bytes> do
+        let c = kRd8 src i
+        if c = 0 then more <- false
+        else
+            kWr8 dst i c
+            i <- i + 1<bytes>
+    kWr8 dst i 0
 
-let bstrPut (p: int) =
+let private bstrPut (p: KPtr) =
     let n = bstrLen p
-    let mutable i = 0
+    let mutable i = 0<bytes>
     while i < n do
-        putc (ptrRead8 (p + i))
-        i <- i + 1
+        putc (kRd8 p i)
+        i <- i + 1<bytes>
 
 // FIND the first present device with this _HID/_CID; its path -> dst (256 bytes)
-let btnFind (hid: int[]) (dst: int) =
-    ptrWrite8 dst 0
-    let m = msgAlloc 256
-    if m <> 0 then
-        let p = msgPayload m
-        ptrWrite32 p 1
-        ptrWrite32 (p + 16) 0
+let private btnFind (client: AcpiClient option) (hid: int[]) (dst: KPtr) =
+    kWr8 dst 0<bytes> 0
+    let h = bufAlloc 256
+    if h <> 0 then
+        let p = (acpiPacket h).AcpiPayload
+        kWr32 p 0<bytes> 1
+        kWr32 p 16<bytes> 0
         let mutable i = 0
         while i < Array.length hid do
-            ptrWrite8 (p + 24 + i) hid.[i]
+            kWr8 p (24<bytes> + i * 1<bytes>) hid.[i]
             i <- i + 1
-        ptrWrite8 (p + 24 + i) 0
-        acpiCall m |> ignore
-        if ptrRead32 (p + 4) = 0 then bstrCopy dst (p + 24) 200
-        msgRelease m
+        kWr8 p (24<bytes> + i * 1<bytes>) 0
+        let r = acpiCall client h
+        if r > 0 then
+            let reply = (acpiPacket r).AcpiPayload
+            if kRd32 reply 4<bytes> = 0 then bstrCopy dst (kAdd reply 24<bytes>) 200<bytes>
+            bufRelease r
 
 // EVAL <path>.<4-char method> with no arguments -> integer, -1 on failure
-let btnEvalInt (path: int) (m0: int) (m1: int) (m2: int) (m3: int) =
-    let m = msgAlloc 256
-    if m = 0 then -1
+let private btnEvalInt (client: AcpiClient option) (path: KPtr) (m0: int) (m1: int) (m2: int) (m3: int) =
+    let h = bufAlloc 256
+    if h = 0 then -1
     else
-        let p = msgPayload m
-        ptrWrite32 p 2
-        ptrWrite32 (p + 16) 0
+        let p = (acpiPacket h).AcpiPayload
+        kWr32 p 0<bytes> 2
+        kWr32 p 16<bytes> 0
         let n = bstrLen path
-        bstrCopy (p + 40) path 200
-        ptrWrite8 (p + 40 + n) 0x2E
-        ptrWrite8 (p + 41 + n) m0
-        ptrWrite8 (p + 42 + n) m1
-        ptrWrite8 (p + 43 + n) m2
-        ptrWrite8 (p + 44 + n) m3
-        ptrWrite8 (p + 45 + n) 0
-        acpiCall m |> ignore
-        let v = if ptrRead32 (p + 4) = 0 && ptrRead32 (p + 16) = 1 then ptrRead32 (p + 24) else -1
-        msgRelease m
-        v
+        bstrCopy (kAdd p 40<bytes>) path 200<bytes>
+        kWr8 p (40<bytes> + n) 0x2E
+        kWr8 p (41<bytes> + n) m0
+        kWr8 p (42<bytes> + n) m1
+        kWr8 p (43<bytes> + n) m2
+        kWr8 p (44<bytes> + n) m3
+        kWr8 p (45<bytes> + n) 0
+        let r = acpiCall client h
+        if r <= 0 then -1
+        else
+            let p = (acpiPacket r).AcpiPayload
+            let v = if kRd32 p 4<bytes> = 0 && kRd32 p 16<bytes> = 1 then kRd32 p 24<bytes> else -1
+            bufRelease r
+            v
 
-let btnKey (code: int) =
-    inputPost INPUT_KEY btnDev code 1
-    inputPost INPUT_SYN btnDev 0 0
-    inputPost INPUT_KEY btnDev code 0
-    inputPost INPUT_SYN btnDev 0 0
-    btnPosted <- btnPosted + 1
+let private btnKey (ports: InputOutputs) code =
+    for value = 1 downto 0 do
+        inputPublish ports INPUT_KEY 6 code value |> ignore
+        inputSend ports.Desktop INPUT_SYN 6 0 0
 
-let btnLid () =
-    let v = btnEvalInt btnScratch 0x5F 0x4C 0x49 0x44     // _LID
+let private btnLid client (ports: InputOutputs) (lid: KPtr) =
+    let v = btnEvalInt client lid 0x5F 0x4C 0x49 0x44     // _LID
     if v >= 0 then
-        let closed = if v = 0 then 1 else 0
-        btnLidState <- closed
-        inputPost INPUT_SW btnDev SW_LID closed
-        inputPost INPUT_SYN btnDev 0 0
-        btnPosted <- btnPosted + 1
+        inputSend ports.Monitor INPUT_SW 6 SW_LID (if v = 0 then 1 else 0)
+        inputSend ports.Desktop INPUT_SYN 6 0 0
     v
 
 // intel-hid keymap index -> consumer code (0 = not a key we map)
@@ -124,7 +122,7 @@ let btnHidKey (idx: int) =
     elif idx = 20 then 0x0C70
     else 0
 
-let btnLogNotify (path: int) (v: int) (what: int) =
+let private btnLogNotify (path: KPtr) (v: int) (what: int) =
     putS "[KEYS] notify "
     bstrPut path
     putS " 0x"
@@ -136,98 +134,95 @@ let btnLogNotify (path: int) (v: int) (what: int) =
     else putS "unmapped"
     nl ()
 
-let btnNotify (path: int) (v: int) =
-    btnNotifies <- btnNotifies + 1
-    let isPwr = bstrEq path (btnScratch + 256) = 1 || (ptrRead32 path = 0x50584E4C && ptrRead32 (path + 4) = 0x4E425257)  // "LNXPWRBN"
-    if v = 0x80 && bstrLen btnScratch > 0 && bstrEq path btnScratch = 1 then
-        btnLid () |> ignore
+let private btnNotify client (ports: InputOutputs) (lid: KPtr) (power: KPtr) (hid: KPtr) (path: KPtr) (v: int) =
+    if v = 0x80 && bstrEq path lid then
+        btnLid client ports lid |> ignore
         btnLogNotify path v 1
-    elif v = 0x80 && isPwr then
-        btnKey 0x0C30
+    elif v = 0x80 && (bstrEq path power || (kRd32 path 0<bytes> = 0x50584E4C && kRd32 path 4<bytes> = 0x4E425257)) then // "LNXPWRBN"
+        btnKey ports 0x0C30
         btnLogNotify path v 2
     elif v = 0x86 then
-        btnKey 0x0C6F
+        btnKey ports 0x0C6F
         btnLogNotify path v 2
     elif v = 0x87 then
-        btnKey 0x0C70
+        btnKey ports 0x0C70
         btnLogNotify path v 2
-    elif v = 0xC0 && bstrLen (btnScratch + 512) > 0 && bstrEq path (btnScratch + 512) = 1 then
-        let idx = btnEvalInt (btnScratch + 512) 0x48 0x44 0x45 0x4D   // HDEM
+    elif v = 0xC0 && bstrEq path hid then
+        let idx = btnEvalInt client hid 0x48 0x44 0x45 0x4D   // HDEM
         let code = btnHidKey idx
         if code <> 0 then
-            btnKey code
+            btnKey ports code
             btnLogNotify path v 2
         else btnLogNotify path v 3
     else btnLogNotify path v 0
 
-let pnp0c0d : int[] = [| 0x50; 0x4E; 0x50; 0x30; 0x43; 0x30; 0x44 |]
-let pnp0c0c : int[] = [| 0x50; 0x4E; 0x50; 0x30; 0x43; 0x30; 0x43 |]
-let int33d5 : int[] = [| 0x49; 0x4E; 0x54; 0x33; 0x33; 0x44; 0x35 |]
+[<Immutable>]
+let private pnp0c0d : int[] = [| 0x50; 0x4E; 0x50; 0x30; 0x43; 0x30; 0x44 |]
+[<Immutable>]
+let private pnp0c0c : int[] = [| 0x50; 0x4E; 0x50; 0x30; 0x43; 0x30; 0x43 |]
+[<Immutable>]
+let private int33d5 : int[] = [| 0x49; 0x4E; 0x54; 0x33; 0x33; 0x44; 0x35 |]
 
-let btnProc (ring: int) =
-    // wait for the ACPI service (it may be absent: then there is nothing to do)
-    let mutable w = 0
-    while acpiSvcUp = 0 && acpiReqRing <> 0 && w < 3000 do
-        let _ = sync Never (10 * 1000 * (if tscPerUs > 0 then tscPerUs else 1000))
-        w <- w + 1
-    if acpiSvcUp = 0 || acpiReqRing = 0 then putS "[KEYS] no ACPI service: lid/hotkeys off\n"
-    else
-        btnScratch <- pageAllocContiguous 1
-        memzero btnScratch 4096
-        let m = msgAlloc 256
-        if m <> 0 then
-            ptrWrite32 (msgPayload m) 5
-            ptrWrite64 (msgPayload m + 24) ring
-            acpiCall m |> ignore
-            msgRelease m
-        btnFind pnp0c0d btnScratch
-        btnFind pnp0c0c (btnScratch + 256)
-        btnFind int33d5 (btnScratch + 512)
-        btnDev <- inputDevRegister 5 0 0 0 0 0
+let btnProc (client: AcpiClient option, ports: InputOutputs) =
+    bufCapStrict ()
+    match client with
+    | Some c when acpiSimple client 5 = 0 ->
+        let lid = pageAllocK ()
+        let power = kAdd lid 256<bytes>
+        let hid = kAdd lid 512<bytes>
+        btnFind client pnp0c0d lid
+        btnFind client pnp0c0c power
+        btnFind client int33d5 hid
         putS "[KEYS] platform buttons: input device "
-        putd btnDev
+        putd 6
         putS " lid="
-        bstrPut btnScratch
+        bstrPut lid
         putS " power="
-        bstrPut (btnScratch + 256)
+        bstrPut power
         putS " intel-hid="
-        bstrPut (btnScratch + 512)
+        bstrPut hid
         nl ()
-        if bstrLen btnScratch > 0 then
-            let v = btnLid ()
+        if bstrLen lid > 0<bytes> then
+            let v = btnLid client ports lid
             putS "[KEYS] lid initial _LID="
             putd v
             nl ()
-        while true do
-            let r = sync (Recv ring) 0
-            if r > 0 then
-                let p = msgPayload r
-                if ptrRead32 p = 6 then btnNotify (p + 24) (ptrRead32 (p + 16))
-                msgRelease r
+        let mutable running = true
+        while running do
+            let r = acpiRecvPacket c.Events deadlineNever
+            if r <= 0 then running <- false
+            else
+                let p = (acpiPacket r).AcpiPayload
+                if kRd32 p 0<bytes> = 6 then btnNotify client ports lid power hid (kAdd p 24<bytes>) (kRd32 p 16<bytes>)
+                bufRelease r
+        pageFreeK lid
+    | _ -> putS "[KEYS] no ACPI service: lid/hotkeys off\n"
 
 // --- monitor: KEY codes >= 0x100 and SW events out of an input ring ---------
-let btnMonProc (ring: int) =
-    let ev : int[] = Array.zeroCreate 3
-    while true do
-        if inputRead ring ev 0 = 1 then
-            let w0 = ev.[0]
-            let k = inputKind w0
-            if k = INPUT_SW || (k = INPUT_KEY && inputCode w0 >= 0x100) then
-                putS "[KEYS] input dev="
-                putd (inputDev w0)
-                if k = INPUT_SW then putS " SW code=" else putS " KEY code=0x"
-                if k = INPUT_SW then putd (inputCode w0) else putx16 (inputCode w0)
-                putS " value="
-                putd ev.[1]
-                nl ()
+let btnMonProc (ring: RecvEndpoint) =
+    let ev = { Header = 0; Value = 0; Timestamp = 0L<tsc> }
+    while inputRead ring ev deadlineNever = 1 do
+        let w0 = ev.Header
+        let k = inputKind w0
+        if k = INPUT_SW || (k = INPUT_KEY && inputCode w0 >= 0x100) then
+            putS "[KEYS] input dev="
+            putd (inputDev w0)
+            if k = INPUT_SW then putS " SW code=" else putS " KEY code=0x"
+            if k = INPUT_SW then putd (inputCode w0) else putx16 (inputCode w0)
+            putS " value="
+            putd ev.Value
+            nl ()
 
-let btnStart () =
-    let ring = ringCreate 32
-    let mon = inputSubscribe ((1 <<< INPUT_KEY) ||| (1 <<< INPUT_SW))
-    let p = spawnWith 0 0 50 (fun () -> btnProc ring)
-    let q = spawnWith 0 0 50 (fun () -> btnMonProc mon)
-    putS "[KEYS] lid/hotkey pid="
-    putd p
-    putS " monitor pid="
-    putd q
-    nl ()
+let btnStart desktop client =
+    let struct (monitor, rx) = inputOpen ()
+    let hs = heapSize 1048576L<bytes>
+    let monWire owner = Some (inputMoveRecv rx owner)
+    let q = spawnWithEndpointWiring "keymon" 0 hs 0L<bytes> monWire btnMonProc
+    let wire owner =
+        match acpiBindClient client owner with
+        | Some bound -> Some (bound, inputMoveOutputs { Monitor = monitor; Desktop = desktop } owner)
+        | None -> None
+    let p = spawnWithEndpointWiring "acpibtn" 0 hs 0L<bytes> wire btnProc
+    if p = 0L<procidentity> || q = 0L<procidentity> then kernelPanic "ACPI button input spawn"
+    putS "[KEYS] lid/hotkey pid="; putd (int (procIdentityPid p))
+    putS " monitor pid="; putd (int (procIdentityPid q)); nl ()

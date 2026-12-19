@@ -124,3 +124,65 @@ QEMU fixes found by this oracle (they are in track Q's QEMU set):
   dump exists.
 - The C270 VS header says bNumFormats=3 for 2 formats. This is a quirk of the
   reference and is kept.
+
+## UAC2 dock audio (`--profile dock-audio`, track A)
+
+The audio function of the Lenovo ThinkPad USB-C Dock Gen2 (17ef:30d1,
+"ThinkPad USB-C Dock Gen2 USB Audio"): a full-speed USB Audio Class 2.0
+device with one combo headset jack. It is the second, dissimilar audio
+device next to the PCH HD Audio codecs. `Core/Uac2.fs` is its own model
+(`Uac2Model`, behind the `IUsbModel` interface that `Native/Host.fs` drives;
+cameras are adapted to the same interface). The descriptors are byte-exact
+from `refs/thinkpad_dock_gen2_audio_lsusb.txt` (`Profiles/DockAudio.gen.fs`;
+`lsusb2desc.py` learned the UAC2 field widths, and its output for the
+camera dumps is unchanged).
+
+- **Topology**: clock 40 -> IT 36 (USB streaming, 2 ch) -> FU 37 -> OT 38
+  (Headset); clock 39 -> IT 33 (Microphone) -> FU 34 -> OT 35 (USB
+  streaming). AS 1 = capture (16-bit mono, EP 0x81, 96 B/ms); AS 2 =
+  playback (16-bit or 24-bit stereo, EP 0x01, 384 or 576 B/ms), both iso
+  adaptive. AC interrupt EP 0x82; HID interface 3 (EP 0x84, 35 B).
+- **Requests**: clock frequency CUR/RANGE (r/w) and validity; feature unit
+  mute (master) and per-channel volume CUR/RANGE; terminal connector CUR
+  (bNrChannels 0 when the jack is empty). Unsupported selectors STALL.
+  There are no requests on AS interfaces or endpoints: their bmControls are 0.
+- **Jack**: ctl `jack headset|headphone|none`, or `--jack` at power-on. Each
+  terminal whose connector changed posts one UAC2 interrupt data message
+  (CUR, CONNECTOR << 8, terminal << 8 | 0). Linux re-reads it into its
+  `... Jack` controls.
+- **Playback** is checked frame by frame against the pcmpat pattern, either
+  16-bit, or 24-bit with the sample in the top bytes. The model logs one
+  `uac2: playback ... pattern ok K bad B tail T lead-zero Z packets P
+  irregular I measured-rate R` line per stream; an irregular packet holds
+  more than rate/1000 frames +-1. **Capture** is paced on the device clock
+  and carries the pattern's L channel while a mic is plugged and unmuted,
+  silence otherwise.
+- **HID**: ctl `button vol-up|vol-down|mute|play` sends report 1 (press,
+  release).
+- **[DERIVED]** (no dump shows these): the clock RANGEs, the volume RANGEs,
+  the HID report descriptor and the serial string.
+  - Clock RANGEs: playback 44.1/48/96 kHz and capture 44.1/48 kHz, the
+    standard rates that the packet sizes carry at 1 ms (96 frames/ms out,
+    48 frames/ms in).
+  - Volume RANGEs: playback -64..0 dB in 0.5 dB steps; mic -12..+30 dB in
+    0.75 dB steps.
+  - HID report descriptor: 56 bytes = wDescriptorLength. It holds consumer
+    keys plus a 34-byte vendor report; 1 + 34 = the 35-byte EP 0x84 packet.
+- **Gaps**:
+  - The dock's hub and its other functions are not modelled: the audio
+    device sits directly on an xHCI port.
+  - Gain is not applied to the synthetic mic signal (only mute is).
+  - No vendor HID protocol.
+
+Linux verdict: multi hook `headset` (`multi/headset`, own xHCI at 00:0d.0,
+not together with `webcam`), judged by `harness/uac2_verdict.py`. It checks:
+
+- enumeration at full speed;
+- the snd-usb-audio card;
+- a clean usb/snd dmesg;
+- aplay 48 kHz/16-bit, 96 kHz/24-bit and 44.1 kHz/16-bit, frame-exact at the
+  device;
+- arecord 48 and 44.1 kHz, frame-exact in the guest (`harness/uac2pat.c`);
+- the jack walk headset -> headphone -> none -> headset through the ALSA jack
+  controls, relayed over QMP (`harness/uac2_qmp.py`);
+- no HWLINT.

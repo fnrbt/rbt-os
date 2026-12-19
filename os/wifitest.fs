@@ -1,0 +1,601 @@
+[<AutoOpen>]
+module WifiTest
+
+// ============================================================================
+// wifitest: a Wi-Fi API client proc that runs a test script (track WF).
+// Script from fw_cfg "opt/fsc/wifitest" (default "scan"), space-separated:
+//   scan                     list the BSSs                 [WIFITEST] bss ... / scan N
+//   connect:<ssid>[:<pw>]    connect, wait for the result  [WIFITEST] connected / FAIL
+//   wait:<event>             connected|roaming|disconnected|rfkill|rfkill-off (60 s)
+//   ctl:<cmd>                "[ctl] <cmd>" for the harness ('_' = space)
+//   sleep:<ms>  status  disconnect  dhcp  ping:<n>  tcp:<port>
+// Every step prints one result line; the last line is "[WIFITEST] done ok=N fail=M".
+// It talks only to its wired station and network session.
+// int32-clean (os/addr.fs): raw memory is KPtr; ring items / buf handles stay int until M6.
+// ============================================================================
+
+type WifiTestPorts = {
+    Requests: SendEndpoint
+    Replies: RecvEndpoint
+    Network: NetEndpoint
+    Device: int
+    Script: string
+}
+
+type WifiTestState = {
+    Ports: WifiTestPorts
+    mutable wtOk: int
+    mutable wtFail: int
+    mutable wtScript: KPtr
+    mutable wtLen: int
+    mutable wtLastEv: int
+    mutable wtLastArg: int
+    mutable NetOpened: bool
+    mutable Request: int
+    mutable wnSock: int
+    mutable wnF: KPtr
+    mutable wnNd: int
+    mutable wnIp: int
+    mutable wnGw: int
+}
+
+let private newWifiTestState ports =
+    {
+      Ports = ports
+      wtOk = 0
+      wtFail = 0
+      wtScript = kptrNull
+      wtLen = 0
+      wtLastEv = 0
+      wtLastArg = 0
+      NetOpened = false
+      Request = 0
+      wnSock = 0
+      wnF = kptrNull
+      wnNd = -1
+      wnIp = 0
+      wnGw = 0
+    }
+
+
+let wtTag () = putS "[WIFITEST] "
+let wtPass (state0: WifiTestState) (what: string) =
+    state0.wtOk <- state0.wtOk + 1
+    wtTag ()
+    putS what
+    nl ()
+let wtFailed (state0: WifiTestState) (what: string) =
+    state0.wtFail <- state0.wtFail + 1
+    wtTag ()
+    putS "FAIL "
+    putS what
+    nl ()
+
+let wtSend (state0: WifiTestState) (kind: int) (tail: KPtr) (tl: int) (fill: KPtr -> unit) =
+    let h = wfMsgAlloc kind tl
+    if h > 0 then
+        fill (wfBody h)
+        if tl > 0 then kCopy (wfTailAddr h) tail (tl * 1<bytes>)
+        wfSend state0.Ports.Requests h |> ignore
+
+// Next response within ms; 0 = timeout.  Events are remembered.
+let wtRecv (state0: WifiTestState) (ms: int) =
+    let r = syncUntil (endpointRecvEvent state0.Ports.Replies) (deadlineInMs (int64 ms * 1L<ms>))
+    if wfTake state0.Ports.Replies r then
+        if wfKind r = wukEvent then
+            let m = kStruct<WuMsg> (wfBody r)
+            state0.wtLastEv <- m.op
+            state0.wtLastArg <- m.arg
+        r
+    else 0
+
+let wtSecName (s: int) = if s = wfSecOpen then "open" elif s = wfSecWpa2 then "wpa2" elif s = wfSecWpa3 then "wpa3" else "unsupported"
+
+let wtScan (state0: WifiTestState) =
+    wtSend state0 wukScan kptrNull 0 (fun _ -> ())
+    let t0 = deadlineInMs (int64 30000 * 1L<ms>)
+    let mutable n = 0
+    let mutable fin = 0
+    while fin = 0 && not (deadlinePassed t0) do
+        let h = wtRecv state0 1000
+        if h > 0 then
+            let k = wfKind h
+            let m = kStruct<WuMsg> (wfBody h)
+            if k = wukBss then
+                n <- n + 1
+                wtTag ()
+                putS "bss '"
+                putBytesStr (wfTailAddr h) m.ssidLen
+                putS "' "
+                putMac m.bssidLo m.bssidHi
+                putS " band "
+                putd m.band
+                putS " ch "
+                putd m.chan
+                putS " rssi "
+                putd (wfSx32 m.rssi)
+                putS " sec "
+                putS (wtSecName m.sec)
+                putS " mfp "
+                putd m.arg
+                putS " h2e "
+                putd m.arg2
+                nl ()
+            elif k = wukScanEnd then fin <- if m.status = 0 && m.arg = n then 1 else -1
+            bufRelease h
+    wtTag ()
+    putS "scan "
+    putd n
+    nl ()
+    if fin = 1 && n > 0 then state0.wtOk <- state0.wtOk + 1 else state0.wtFail <- state0.wtFail + 1
+
+let wtEvName (e: int) =
+    if e = 1 then "connected" elif e = 2 then "disconnected" elif e = 3 then "roaming" elif e = 4 then "rfkill" else "failed"
+
+// wait for event code ev (with rfkill arg for 4); 1 = seen
+let wtWaitEv (state0: WifiTestState) (ev: int) (arg: int) (ms: int) =
+    let t0 = deadlineInMs (int64 ms * 1L<ms>)
+    let mutable seen = 0
+    while seen = 0 && not (deadlinePassed t0) do
+        let h = wtRecv state0 500
+        if h > 0 then
+            if wfKind h = wukEvent then
+                wtTag ()
+                putS "event "
+                putS (wtEvName state0.wtLastEv)
+                putS " "
+                putd state0.wtLastArg
+                nl ()
+                if state0.wtLastEv = ev && (ev <> 4 || state0.wtLastArg = arg) then seen <- 1
+                if ev = 1 && state0.wtLastEv = 5 then seen <- 2
+            bufRelease h
+    seen
+
+let wtStatus (state0: WifiTestState) =
+    wtSend state0 wukStatus kptrNull 0 (fun _ -> ())
+    let t0 = deadlineInMs (int64 5000 * 1L<ms>)
+    let mutable fin = 0
+    while fin = 0 && not (deadlinePassed t0) do
+        let h = wtRecv state0 500
+        if h > 0 then
+            if wfKind h = wukStatus then
+                let m = kStruct<WuMsg> (wfBody h)
+                wtTag ()
+                putS "status state "
+                putd m.state
+                putS " bssid "
+                putMac m.bssidLo m.bssidHi
+                putS " ch "
+                putd m.chan
+                putS " rssi "
+                putd (wfSx32 m.rssi)
+                putS " sec "
+                putS (wtSecName m.sec)
+                putS " roams "
+                putd m.arg
+                nl ()
+                fin <- 1
+            bufRelease h
+    if fin = 1 then state0.wtOk <- state0.wtOk + 1 else wtFailed state0 "status"
+
+// connect:<ssid>[:<pw>] at p (len n)
+let wtConnect (state0: WifiTestState) (p: KPtr) (n: int) =
+    let mutable sl = 0
+    while sl < n && kRd8 p (sl * 1<bytes>) <> 58 do sl <- sl + 1
+    let pw = if sl < n then kAdd p ((sl + 1) * 1<bytes>) else kAdd p (n * 1<bytes>)
+    let pl = if sl < n then n - sl - 1 else 0
+    let buf = kAdd state0.wtScript 2048<bytes>
+    kCopy buf p (sl * 1<bytes>)
+    kCopy (kAdd buf (sl * 1<bytes>)) pw (pl * 1<bytes>)
+    wtSend state0 wukConnect buf (sl + pl) (fun b ->
+        let mutable m = kStruct<WuMsg> b
+        m.ssidLen <- sl
+        m.pwLen <- pl)
+    let r = wtWaitEv state0 1 0 60000
+    if r = 1 then
+        wtTag ()
+        putS "connected '"
+        putBytesStr p sl
+        putS "'\n"
+        state0.wtOk <- state0.wtOk + 1
+    else wtFailed state0 "connect"
+
+let wtEvCode (p: KPtr) (n: int) =
+    if n = 9 && kRd8 p 0<bytes> = 99 then 1                  // connected
+    elif n = 7 && kRd8 p 0<bytes> = 114 then 3               // roaming
+    elif n = 12 then 2                                // disconnected
+    elif n = 6 then 4                                 // rfkill
+    elif n = 10 then 14                               // rfkill-off
+    else 0
+
+let wtNum (p: KPtr) (n: int) =
+    let mutable v = 0
+    let mutable i = 0
+    while i < n do
+        v <- v * 10 + (kRd8 p (i * 1<bytes>) - 48)
+        i <- i + 1
+    v
+
+let wtIs (p: KPtr) (n: int) (s: string) =
+    // compare a token prefix with s (ASCII)
+    let sl = s.Length
+    if n < sl then 0
+    else
+        let mutable ok = 1
+        let mutable i = 0
+        while i < sl && ok = 1 do
+            if kRd8 p (i * 1<bytes>) <> int (s.[i]) then ok <- 0
+            i <- i + 1
+        ok
+
+let wtCtl (state0: WifiTestState) (p: KPtr) (n: int) =
+    putS "[ctl] "
+    let mutable i = 0
+    while i < n do
+        let c = kRd8 p (i * 1<bytes>)
+        putc (if c = 95 then 32 else c)
+        i <- i + 1
+    nl ()
+    state0.wtOk <- state0.wtOk + 1
+
+
+// ---------------------------------------------------------------- netsvc client (DHCP / ping through the one stack)
+
+let wnGet (state0: WifiTestState) (i: int) : int = int (kRd64 state0.wnF ((8 * i) * 1<bytes>))
+
+// wait for a reply with op; 1 = got it (fields in wnF: nd ip port arg arg2 arg3 len status)
+let wnWait (state0: WifiTestState) (op: int) (request: int) (ms: int) =
+    let t0 = deadlineInMs (int64 ms * 1L<ms>)
+    let mutable got = 0
+    while got = 0 && not (deadlinePassed t0) do
+        let h = syncUntil (netRecvEvent state0.Ports.Network) (deadlineInMs 50L<ms>)
+        if netTake state0.Ports.Network h = 1 then
+            let m = netMsgOf h
+            if int m.op = op && (request = 0 || int m.req = request) then
+                kWr64 state0.wnF 0<bytes> m.sock
+                kWr64 state0.wnF 8<bytes> m.nd
+                kWr64 state0.wnF 16<bytes> m.ip
+                kWr64 state0.wnF 24<bytes> m.port
+                kWr64 state0.wnF 32<bytes> m.arg
+                kWr64 state0.wnF 40<bytes> m.arg2
+                kWr64 state0.wnF 48<bytes> m.arg3
+                kWr64 state0.wnF 56<bytes> m.len
+                kWr64 state0.wnF 64<bytes> m.status
+                got <- 1
+            bufRelease h
+    got
+
+let wnCall (state0: WifiTestState) (op: int) (nd: int) (ip: int) (arg: int) (port: int) (ms: int) =
+    let h = netMsgAlloc op
+    if h <= 0 then 0
+    else
+        state0.Request <- state0.Request + 1
+        let mutable m = netMsgOf h
+        m.sock <- int64 state0.wnSock
+        m.nd <- int64 nd
+        m.ip <- int64 ip
+        m.arg <- int64 arg
+        m.port <- int64 port
+        m.req <- int64 state0.Request
+        if netSend state0.Ports.Network h = 1 then wnWait state0 op state0.Request ms
+        else
+            bufRelease h
+            0
+
+let wnInit (state0: WifiTestState) =
+    if not state0.NetOpened && netOpen state0.Ports.Network = 1 && wnWait state0 nmOpen 0 5000 = 1 then
+        state0.wnSock <- wnGet state0 0
+        state0.NetOpened <- true
+    state0.NetOpened
+
+// The one Wi-Fi adapter granted to this session supplies the DHCP lease.
+let wtDhcp (state0: WifiTestState) =
+    let t0 = deadlineInMs 60000L<ms>
+    let mutable fin = 0
+    if wnInit state0 then
+        while fin = 0 && not (deadlinePassed t0) do
+            let mutable nd = 0
+            let mutable count = 1
+            while nd < count && fin = 0 do
+                if wnCall state0 nmStatus nd 0 0 0 1000 = 1 then
+                    count <- wnGet state0 7
+                    if wnGet state0 0 = state0.Ports.Device && wnGet state0 5 = ndKindWifi && wnGet state0 8 = 2 then
+                        state0.wnNd <- wnGet state0 1
+                        state0.wnIp <- wnGet state0 2
+                        state0.wnGw <- wnGet state0 4
+                        fin <- 1
+                nd <- nd + 1
+            if fin = 0 then wfSleepMs 500
+    if fin = 1 then
+        wtTag ()
+        putS "dhcp ip "
+        netPutIp state0.wnIp
+        putS " gw "
+        netPutIp state0.wnGw
+        putS " nd "
+        putd state0.wnNd
+        nl ()
+        state0.wtOk <- state0.wtOk + 1
+    else wtFailed state0 "dhcp"
+
+let wtPing (state0: WifiTestState) (count: int) =
+    let ready = wnInit state0 && state0.wnNd >= 0
+    let mutable ok = 0
+    let mutable i = 0
+    while ready && i < count do
+        if wnCall state0 nmPing state0.wnNd state0.wnGw i 0 3000 = 1 && wnGet state0 8 = 0 then
+            ok <- ok + 1
+            wtTag ()
+            putS "ping reply seq "
+            putd i
+            putS " rtt "
+            putd (wnGet state0 5)
+            putS " us\n"
+        i <- i + 1
+    wtTag ()
+    putS "ping "
+    putd ok
+    putc 47
+    putd count
+    nl ()
+    if ok = count && count > 0 then state0.wtOk <- state0.wtOk + 1 else wtFailed state0 "ping"
+
+// The host fixture echoes a small request on the real QEMU uplink. Test
+// application bytes, not just association or an endpoint OPEN reply.
+let private wtTcp (state0: WifiTestState) (port: int) =
+    let ready = wnInit state0 && state0.wnNd >= 0
+    let connected = ready && wnCall state0 nmTcpConnect state0.wnNd state0.wnGw 0 port 10000 = 1
+    if not connected || wnGet state0 8 <> 0 then
+        if connected then
+            wtTag ()
+            putS "tcp connect status "
+            putd (wnGet state0 8)
+            nl ()
+        wtFailed state0 "tcp connect"
+    else
+        let conn = wnGet state0 0
+        let h = netMsgAlloc nmTcpSend
+        let mutable sent = false
+        if h > 0 then
+            let mutable m = netMsgOf h
+            m.sock <- int64 conn
+            m.len <- 5L
+            let data = netData h
+            kWr8 data 0<bytes> 69 // 'E' selects echo in the host peer
+            kWr32 data 1<bytes> 0x46534321
+            sent <- netSend state0.Ports.Network h = 1
+            if not sent then bufRelease h
+        let mutable got = 0
+        let mutable valid = sent
+        let until = deadlineInMs 10000L<ms>
+        let reply = netRecvEvent state0.Ports.Network
+        while valid && got < 4 && not (deadlinePassed until) do
+            let r = syncUntil reply until
+            if netTake state0.Ports.Network r = 1 then
+                let m = netMsgOf r
+                if int m.sock = conn && int m.op = nmTcpData then
+                    let n = int m.len
+                    if n <= 0 || n > 4 - got then valid <- false
+                    else
+                        let data = netData r
+                        for i in 0 .. n - 1 do
+                            valid <- valid && kRd8 data (i * 1<bytes>) = ((0x46534321 >>> ((got + i) * 8)) &&& 255)
+                        got <- got + n
+                elif int m.sock = conn && int m.op = nmTcpEof then valid <- false
+                bufRelease r
+            elif r = ENDPOINT_CLOSED then valid <- false
+        let close = netMsgAlloc (if valid && got = 4 then nmTcpClose else nmTcpAbort)
+        if close > 0 then
+            let mutable m = netMsgOf close
+            m.sock <- int64 conn
+            if netSend state0.Ports.Network close <> 1 then bufRelease close
+        if valid && got = 4 then wtPass state0 "tcp echo" else wtFailed state0 "tcp echo"
+
+let wtStep (state0: WifiTestState) (p: KPtr) (n: int) =
+    wtTag ()
+    putS "step "
+    let connect = wtIs p n "connect:" = 1
+    if connect then putS "connect" else putBytesStr p n
+    nl ()
+    if wtIs p n "scan" = 1 then wtScan state0
+    elif connect then wtConnect state0 (kAdd p 8<bytes>) (n - 8)
+    elif wtIs p n "wait:" = 1 then
+        let c = wtEvCode (kAdd p 5<bytes>) (n - 5)
+        let ev = if c = 14 then 4 else c
+        let arg = if c = 14 then 0 else 1
+        if c = 0 then wtFailed state0 "bad wait"
+        elif wtWaitEv state0 ev arg 60000 = 1 then wtPass state0 "wait ok"
+        else wtFailed state0 "wait"
+    elif wtIs p n "ctl:" = 1 then wtCtl state0 (kAdd p 4<bytes>) (n - 4)
+    elif wtIs p n "sleep:" = 1 then
+        wfSleepMs (wtNum (kAdd p 6<bytes>) (n - 6))
+        state0.wtOk <- state0.wtOk + 1
+    elif wtIs p n "status" = 1 then wtStatus state0
+    elif wtIs p n "disconnect" = 1 then
+        wtSend state0 wukDisconnect kptrNull 0 (fun _ -> ())
+        if wtWaitEv state0 2 0 10000 = 1 then wtPass state0 "disconnected" else wtFailed state0 "disconnect"
+    elif wtIs p n "dhcp" = 1 then wtDhcp state0
+    elif wtIs p n "ping:" = 1 then wtPing state0 (wtNum (kAdd p 5<bytes>) (n - 5))
+    elif wtIs p n "tcp:" = 1 then wtTcp state0 (wtNum (kAdd p 4<bytes>) (n - 4))
+    elif wtIs p n "ps:" = 1 then
+        let v = wtNum (kAdd p 3<bytes>) (n - 3)
+        wtSend state0 wukPs kptrNull 0 (fun b ->
+            let mutable m = kStruct<WuMsg> b
+            m.arg <- v)
+        let deadline = deadlineInMs 5000L<ms>
+        let mutable result = -1
+        while result = -1 && not (deadlinePassed deadline) do
+            let h = wtRecv state0 500
+            if h > 0 then
+                if wfKind h = wukPs then
+                    let m = kStruct<WuMsg> (wfBody h)
+                    result <- m.status
+                bufRelease h
+        if result = 95 then wtFailed state0 "ps unsupported"
+        elif result = 0 then wtFailed state0 "ps unverified"
+        else wtFailed state0 "ps"
+    else wtFailed state0 "unknown step"
+
+let wtRun (state0: WifiTestState) =
+    // wait for a Wi-Fi device to register with wlan (firmware load can take a while)
+    let t0 = deadlineInMs (int64 90000 * 1L<ms>)
+    let mutable devs = 0
+    while devs = 0 && not (deadlinePassed t0) do
+        wtSend state0 wukStatus kptrNull 0 (fun _ -> ())
+        let r = wtRecv state0 1000
+        if r > 0 then
+            if wfKind r = wukStatus then
+                let m = kStruct<WuMsg> (wfBody r)
+                devs <- m.arg2
+            bufRelease r
+        if devs = 0 then wfSleepMs 1000
+    wtTag ()
+    putS "devices "
+    putd devs
+    nl ()
+    let mutable i = 0
+    while i < state0.wtLen do
+        let mutable j = i
+        while j < state0.wtLen && kRd8 state0.wtScript (j * 1<bytes>) <> 32 do j <- j + 1
+        if j > i then wtStep state0 (kAdd state0.wtScript (i * 1<bytes>)) (j - i)
+        i <- j + 1
+    wtTag ()
+    putS "done ok="
+    putd state0.wtOk
+    putS " fail="
+    putd state0.wtFail
+    nl ()
+
+let wifiTestMain (ports: WifiTestPorts) =
+    bufCapStrict ()
+    let state0 = newWifiTestState ports
+    state0.wtScript <- pageAllocK ()
+    state0.wnF <- pageAllocK ()
+    if not (kIsNull state0.wtScript || kIsNull state0.wnF) then
+        state0.wtLen <- int (strCopyBytes ports.Script state0.wtScript 2000<bytes>)
+        if state0.wtLen > 0 then wtRun state0
+    if not (kIsNull state0.wtScript) then
+        kZero state0.wtScript 4096<bytes>
+        pageFreeK state0.wtScript
+    if not (kIsNull state0.wnF) then pageFreeK state0.wnF
+
+let private wifiResource (i: int) =
+    let bus = pciBusOf i
+    let dev = pciDevOf i
+    let fn = pciFnOf i
+    let bdf = bdfOf bus dev fn
+    let bar = barMap (pciBarOf bdf 0)
+    let irq = irqWaitAlloc ()
+    pciEnableMemoryBusMaster bus dev fn
+    let msi = msiProgram bdf (irqWaitVector irq) 0
+    if msi then pciWrite16 bus dev fn 4 (pciRead16 bus dev fn 4 ||| 0x400)
+    { Bar = bar; Irq = irq; Msi = msi; Bdf = (bus <<< 8) ||| (dev <<< 3) ||| fn; DeviceId = pciDeviceOf i }
+
+let private wifiScript (name: string) =
+    let key = fwcfgFind name
+    if key = 0 then ""
+    else
+        let p = pageAllocK ()
+        if kIsNull p then ""
+        else
+            fwcfgSel key
+            let mutable len = 0
+            let mutable c = fwcfgByte ()
+            while len < 2000 && c <> 0 do
+                kWr8 p (len * 1<bytes>) c
+                len <- len + 1
+                c <- fwcfgByte ()
+            let script = strFromBytes p (len * 1<bytes>)
+            kZero p 4096<bytes>
+            pageFreeK p
+            script
+
+let private wifiStart (name: string) (radio: WfRadioResource) (nd: NdPort) (fw: FwPort)
+                      (test: NetEndpoint option) (script: string) ([<HeapEntry>] driver: WfDriverPorts -> unit) =
+    let struct (cc, ct, cr) = endpointCreate 64
+    let struct (ec, et, er) = endpointCreate 256
+    let struct (sc, st, sr) = endpointCreate 64
+    let struct (pc, pt, pr) = endpointCreate 64
+    let struct (qc, qt, qr) = if test.IsSome then endpointCreate 16 else struct (0L<endpointctl>, 0L<sendendpoint>, 0L<recvendpoint>)
+    let struct (ac, at, ar) = if test.IsSome then endpointCreate 64 else struct (0L<endpointctl>, 0L<sendendpoint>, 0L<recvendpoint>)
+    let close () =
+        fwClosePort fw
+        ndClosePort nd
+        match test with Some app -> netCloseEndpoint app | None -> ()
+        endpointRevoke cc |> ignore
+        endpointRevoke ec |> ignore
+        endpointRevoke sc |> ignore
+        endpointRevoke pc |> ignore
+        if int64 qc <> 0L then endpointRevoke qc |> ignore
+        if int64 ac <> 0L then endpointRevoke ac |> ignore
+    if int64 cc = 0L || int64 ec = 0L || int64 sc = 0L || int64 pc = 0L ||
+       (test.IsSome && (int64 qc = 0L || int64 ac = 0L)) then close ()
+    else
+        let hs = heapSize 1048576L<bytes>
+        let wpa = spawnWithEndpointWiring "wpa" 0 hs 0L<bytes> (fun child ->
+            let rx = endpointMoveRecv sr child false
+            let tx = endpointMoveSend pt child false
+            if int64 rx = 0L || int64 tx = 0L then None else Some (rx, tx)) wpaMain
+        let wlan =
+            if int64 wpa = 0L then 0L<procidentity>
+            else
+                spawnWithEndpointWiring "wlan" 0 hs 0L<bytes> (fun child ->
+                    let dtx = endpointMoveSend ct child false
+                    let drx = endpointMoveRecv er child false
+                    let stx = endpointMoveSend st child false
+                    let srx = endpointMoveRecv pr child false
+                    let trx = if test.IsSome then endpointMoveRecv qr child false else 0L<recvendpoint>
+                    let ttx = if test.IsSome then endpointMoveSend at child false else 0L<sendendpoint>
+                    if int64 dtx = 0L || int64 drx = 0L || int64 stx = 0L || int64 srx = 0L ||
+                       (test.IsSome && (int64 trx = 0L || int64 ttx = 0L)) then None
+                    else Some { Commands = dtx; Events = drx; Supplicant = stx; SupplicantEvents = srx; Requests = trx; Replies = ttx }) wlanMain
+        let hw =
+            if int64 wlan = 0L then 0L<procidentity>
+            else
+                spawnWithEndpointWiring name 0 hs 0L<bytes> (fun child ->
+                    let rx = endpointMoveRecv cr child false
+                    let tx = endpointMoveSend et child false
+                    let network = ndMovePort nd child false
+                    let firmware = fwMovePort fw child false
+                    match firmware with
+                    | Some f when int64 rx <> 0L && int64 tx <> 0L && ndPortValid network ->
+                        Some { Radio = radio; Commands = rx; Events = tx; Firmware = f; Network = network }
+                    | _ -> None) driver
+        if int64 hw = 0L then close ()
+        else
+            match test with
+            | None -> ()
+            | Some app ->
+                let tester = spawnWithEndpointWiring "wifitest" 0 hs 0L<bytes> (fun child ->
+                    let tx = endpointMoveSend qt child false
+                    let rx = endpointMoveRecv ar child false
+                    let net = netMoveEndpoint app child false
+                    if int64 tx = 0L || int64 rx = 0L || not (netEndpointValid net) then None
+                    else Some { Requests = tx; Replies = rx; Network = net; Device = radio.Bdf; Script = script }) wifiTestMain
+                if int64 tester = 0L then
+                    netCloseEndpoint app
+                    endpointRevoke qc |> ignore
+                    endpointRevoke ac |> ignore
+
+// Board composition: bind the specifically granted AX211 and MT7922 resources.
+// A test is an ordinary control peer of exactly one station, not a global admin.
+let wifiBoot (iwlNet: NdPort) (mtNet: NdPort) (app: NetEndpoint) (iwlFw: FwPort) (mtFw: FwPort) =
+    let iwl = pciFindIds [| 0x51F08086; 0x7AF08086; 0x51F18086; 0x7A708086 |] 0
+    let mt = pciFindId 0x14C3 0x0616 0
+    let iwlScript = wifiScript "opt/fsc/wifitest/iwl"
+    let mtScript = wifiScript "opt/fsc/wifitest/mt7922"
+    let startIwl = iwl >= 0 && ndPortValid iwlNet
+    let startMt = mt >= 0 && ndPortValid mtNet
+    let onlyIwl = startIwl && iwlScript <> "" && mtScript = "" && netEndpointValid app
+    let onlyMt = startMt && mtScript <> "" && iwlScript = "" && netEndpointValid app
+    if startIwl then
+        wifiStart "iwl" (wifiResource iwl) iwlNet iwlFw (if onlyIwl then Some app else None) iwlScript iwlMain
+    else
+        fwClosePort iwlFw
+        ndClosePort iwlNet
+    if startMt then
+        wifiStart "mt7922" (wifiResource mt) mtNet mtFw (if onlyMt then Some app else None) mtScript mtMain
+    else
+        fwClosePort mtFw
+        ndClosePort mtNet
+    if not (onlyIwl || onlyMt) then netCloseEndpoint app

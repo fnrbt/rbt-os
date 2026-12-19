@@ -8,17 +8,19 @@ device-model `.so`s, QEMU, and the Linux-guest harnesses. Everything listed as
 
 | path | what |
 |---|---|
-| `compiler/` | fsc, the F#-subset → x86-64 / x86 compiler. `compiler/fsc.fsproj`; regression tests in `compiler/tests/test_*.fsx`; `compiler/tools/fuzz_join.py`. `compiler/Directory.Build.props` puts the build output at the **repo root** `bin/Debug/net10.0/fsc[.dll]`, the path every script uses. |
+| `tools/build/rbt.pin` | Source revision of the RBT compiler, built from the sibling `rbt-compiler` checkout or the location specified by `B_RBT_DIR`. |
+| `../rbt-composit/` | Required sibling checkout. The desktop and OS compile the same `src/ResizeGeometry.fs` for edge and corner drags. The OS links it into the native EFI; it does not load a desktop assembly. |
+| `../rbt-renderer/`, `../rbt-wisp/` | Required sibling checkouts. `PixelRaster.fs` and `Checkbox.fs` compile into the same EFI. Boot with `-fw_cfg name=opt/fsc/render-probe,string=software` and click **Tint** in the nested window. |
 | `os/` | the hobby OS (UEFI kernel, drivers, procs). Build list in compile order: `os/files.txt`. `user/`: ring-3 C demo, whose bytes are generated into `os/user_blobs.fs` (committed). |
 | `gpu/` | F# GPU kernel compiler (AMD GCN3, Intel Gen12, SPIR-V/GLSL backends + emulators), imported with history from the former `../gpu` repo. `gpu/src/Intel/Gpu.Intel.fsproj` is referenced by `fakegpu/Core`. |
 | `fakegpu/` | emulated Intel Gen12 GPU: `Core/` (F# model + Tests), `Native/` (NativeAOT C-ABI `.so`), `Vfu/` (vfio-user frontend), `qemu/` (in-QEMU `fsc-pci-model` device: `device/` sources, `patches/`, `build.sh`, pinned version), `harness/` (Linux i915 verdict harness, reference seeds), `igt/build.sh`, `multi/` hooks, `regs/`, `native/build.sh` (libvfio-user). |
 | `fakenic/`, `fakehid/`, `fakeusb/`, `fakewifi/` | other device models (I226 + RTL8125 NICs; I2C-HID touchpad/LPSS/GPIO/EC; UVC webcam; iwlwifi AX211 + MT7922 + air medium), same Core/Native/harness/multi pattern. |
-| `harness/` | cross-device harnesses: `multi/multi.sh` (one VM, many devices), `acpi/` difftest, `cryptotest/`, `noalloc/`, `fsc/` (compiler repro/crypto). |
+| `harness/` | cross-device harnesses: `multi/multi.sh` (one VM, many devices), `acpi/` difftest, `cryptotest/`, `noalloc/`, `rbt/` (compiler regression and reproducibility checks). |
 | `scripts/` | OS build/run helpers (`run_fake_gpu_vfio_user.sh` = the main OS-in-QEMU launcher), Python vfio-user GPU backend (Intel + AMD), Linux probe scripts, storage/test scripts. |
 | `tools/build/` | `b`: content-addressed build store + VM/build slot service; `dn` = dotnet through a build slot. |
 | `tools/wave/` | `w`: wave integration (sets, 3-way composition, gate, landing, per-wave commits); `tools/wave/policy/` = versioned xfail approvals / owners. |
 | `docs/` | design docs (x86-gc, win32-reactivity, review notes, AMD roadmap + dispatch dump format, intel roadmap, fake_gpu_qemu, this file). |
-| `examples/win32/` | Win32 PE32 demos for `--emit-win32`. |
+| `examples/win32/` | .NET F# demos using Win32. Cross-build all x86 examples with `bash examples/win32/build.sh`. |
 
 History: master holds the original compiler history, branch `amd` merged in
 (AMD vfio-user GPU backend work), and `gpu/` merged in with its own history.
@@ -56,11 +58,13 @@ Developed on Ubuntu 26.04 x86_64 (kernel `7.0.0-48-generic`), 18 cores.
 
 All builds go through `tools/build/b` / `tools/build/dn` (host build slots); outputs are keyed by input hashes.
 
-1. **Compiler**: `tools/build/dn build compiler/fsc.fsproj -nodeReuse:false` → `bin/Debug/net10.0/fsc`
-   (or `tools/build/b path fsc` → store copy). Smoke: `bin/Debug/net10.0/fsc compiler/tests/test_gc_simple.fsx`.
-   Full compiler test list: `fakegpu/harness/check_all.sh` item `fsc-tests` (runs every `compiler/tests/test_*.fsx`).
-2. **OS EFI**: `tools/build/b path efi` (file list = `os/files.txt`), or by hand
-   `bin/Debug/net10.0/fsc --emit-pe os/esp/EFI/BOOT/BOOTX64.EFI $(grep -v '^#' os/files.txt)`.
+1. **Compiler**: Have the commit named in `tools/build/rbt.pin` available in the
+   sibling `rbt-compiler` checkout (or set `B_RBT_DIR` to its location). Run
+   `tools/build/b path rbtc` for the built compiler and `tools/build/b path osimg`
+   for the OS linker. Run compiler regressions with `tools/build/b run bash harness/rbt/regress.sh`
+   or the `rbt-tests` item of `fakegpu/harness/check_all.sh`.
+2. **OS EFI**: `tools/build/b path efi` (file list = `os/files.txt`).
+   For a custom OS source list, run `tools/build/b path efi --files-from PATH`.
    Boot under QEMU: `scripts/run_fake_gpu_vfio_user.sh` (with the fake GPU) or `os/run.sh` (virtio devices).
 3. **fakegpu model .so**: `tools/build/b path so` (NativeAOT publish of `fakegpu/Native`, pulls in `fakegpu/Core` and `gpu/src/Intel`).
    Other models: `tools/build/b path native:fakenic/Native` (likewise `fakenic/NativeRtl8125`, `fakehid/Native`, `fakehid/NativeEc`, `fakeusb/Native`, `fakewifi/Native`, `fakewifi/NativeMt7922`).
@@ -96,10 +100,9 @@ track scripts as defaults for `TMPDIR` (e.g. `fakewifi/Mt7922/harness/run_mt7922
 ## Verifying a fresh clone
 
 ```sh
-tools/build/dn build compiler/fsc.fsproj -nodeReuse:false
-tools/build/b build efi so coretests
+tools/build/b build rbtc osimg efi so coretests
 tools/build/dn run -c Release --project fakegpu/Core/Tests/FakeGpu.Core.Tests.fsproj
-bash harness/fsc/repro.sh bin/Debug/net10.0/fsc      # deterministic output across dirs
-bash harness/noalloc/run.sh bin/Debug/net10.0/fsc
+tools/build/b run bash harness/rbt/repro.sh      # deterministic output across dirs
+tools/build/b run bash harness/noalloc/run.sh
 tools/build/b publish qemu && fakegpu/harness/check_all.sh quick
 ```

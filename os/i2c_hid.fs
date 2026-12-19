@@ -23,703 +23,717 @@ module I2cHid
 // multitouch protocol B like Linux hid-multitouch: contact id -> MT slot,
 // MT_TRACKING_ID -1 on lift, MT_TOOL_TYPE palm for confidence 0, BTN,
 // MSC_TIMESTAMP, SYN); a monitor proc subscribed to them logs [INPUT] lines.
+//
+// ACPI bytes and transfer buffers are KPtr; the runtime owns IRQ delivery.
 // ============================================================================
 
 // --- discovery results ----------------------------------------------------
-let mutable tpdAddr = 0           // 7-bit I2C address, 0 = none
-let mutable tpdSpeed = 0
-let mutable tpdDescReg = -1       // HID descriptor register, -1 = unknown
-let mutable tpdIrqKind = 0        // 0 none, 1 Interrupt(GSI), 2 GpioInt(pin)
-let mutable tpdGsi = -1
-let mutable tpdIrqLevel = 1       // 1 level, 0 edge
-let mutable tpdIrqLow = 1         // 1 active low
-let mutable tpdGpioPin = -1
-let mutable tpdCtrlDevfn = -1     // controller devfn from the resource source (QEMU \_SB.PCI0.Sxx)
-let mutable tpdAcpiVia = 0        // 0 not found, 1 string _HID/_CID, 2 EISAID
-let mutable tpdAcpiTable = 0
+type TouchpadDiscovery =
+    { mutable Address: int
+      mutable Speed: int<hz>
+      mutable DescriptorReg: int
+      mutable IrqKind: int
+      mutable Gsi: int
+      mutable IrqLevel: int
+      mutable IrqLow: int
+      mutable GpioPin: int
+      mutable ControllerDevfn: int
+      mutable ControllerSourceEnd: KPtr
+      mutable DiscoveryKind: int
+      mutable AcpiTable: KPtr
+      mutable ElanHid: KPtr }
+
+let private touchpadDiscovery () : TouchpadDiscovery =
+    { Address = 0
+      Speed = 0<hz>
+      DescriptorReg = -1
+      IrqKind = 0
+      Gsi = -1
+      IrqLevel = 1
+      IrqLow = 1
+      GpioPin = -1
+      ControllerDevfn = -1
+      ControllerSourceEnd = kptrNull
+      DiscoveryKind = 0
+      AcpiTable = kptrNull
+      ElanHid = kptrNull }
+
+type TouchpadDevice =
+    { Controller: I2cController
+      Config: TouchpadDiscovery
+      mutable Irq: IrqWait
+      mutable AwaitIrq: Event
+      mutable RouteReg: int<regoff>
+      mutable Route: int
+      mutable IrqCount: int }
 
 // I2cSerialBus (large item 0x0E -> 0x8E, serial bus type 1)
-let tpdParseI2c (r: int) =
-    tpdSpeed <- ptrRead32 (r + 12)
-    tpdAddr <- ptrRead16 (r + 16) &&& 0x3FF
+let tpdParseI2c (s: TouchpadDiscovery) (r: KPtr) =
+    s.Speed <- kRd32 r 12<bytes> * 1<hz>
+    s.Address <- kRd16 r 16<bytes> &&& 0x3FF
     // resource source after the type-specific data: QEMU names the PCI
     // function \_SB.PCI0.Sxx with xx = devfn in hex
-    let tdl = ptrRead16 (r + 10)
-    let s = r + 12 + tdl
-    let mutable e = s
-    while ptrRead8 e <> 0 && e < s + 64 do
-        e <- e + 1
-    if e - s >= 4 && ptrRead8 (e - 3) = 0x53 && ptrRead8 (e - 4) = 0x2E then
+    let src = kAdd r ((12 + kRd16 r 10<bytes>) * 1<bytes>)
+    let mutable n = 0<bytes>
+    while n < 64<bytes> && kRd8 src n <> 0 do
+        n <- n + 1<bytes>
+    let e = kAdd src n
+    if n >= 4<bytes> && kRd8 e 0<bytes> = 0 then s.ControllerSourceEnd <- e
+    if n >= 4<bytes> && kRd8 e (-3<bytes>) = 0x53 && kRd8 e (-4<bytes>) = 0x2E then
         let hexv (c: int) = if c >= 0x41 then c - 0x41 + 10 else c - 0x30
-        tpdCtrlDevfn <- (hexv (ptrRead8 (e - 2)) <<< 4) ||| hexv (ptrRead8 (e - 1))
+        s.ControllerDevfn <- (hexv (kRd8 e ((-2) * 1<bytes>)) <<< 4) ||| hexv (kRd8 e ((-1) * 1<bytes>))
 
 // Extended Interrupt (0x89)
-let tpdParseIrq (r: int) =
-    let fl = ptrRead8 (r + 3)
-    tpdIrqKind <- 1
-    tpdIrqLevel <- if (fl &&& 2) <> 0 then 0 else 1
-    tpdIrqLow <- if (fl &&& 4) <> 0 then 1 else 0
-    tpdGsi <- ptrRead32 (r + 5)
+let tpdParseIrq (s: TouchpadDiscovery) (r: KPtr) =
+    let fl = kRd8 r 3<bytes>
+    s.IrqKind <- 1
+    s.IrqLevel <- if (fl &&& 2) <> 0 then 0 else 1
+    s.IrqLow <- if (fl &&& 4) <> 0 then 1 else 0
+    s.Gsi <- kRd32 r 5<bytes>
 
 // GpioInt (0x8C, connection type 0)
-let tpdParseGpioInt (r: int) =
-    let fl = ptrRead16 (r + 7)
-    tpdIrqKind <- 2
-    tpdIrqLevel <- if (fl &&& 1) <> 0 then 0 else 1
-    tpdIrqLow <- if ((fl >>> 1) &&& 3) = 1 then 1 else 0
-    tpdGpioPin <- ptrRead16 (r + ptrRead16 (r + 14))
+let tpdParseGpioInt (s: TouchpadDiscovery) (r: KPtr) =
+    let fl = kRd16 r 7<bytes>
+    s.IrqKind <- 2
+    s.IrqLevel <- if (fl &&& 1) <> 0 then 0 else 1
+    s.IrqLow <- if ((fl >>> 1) &&& 3) = 1 then 1 else 0
+    s.GpioPin <- kRd16 r ((kRd16 r 14<bytes>) * 1<bytes>)
 
-let tpdScanResource (p: int) =
-    let b = ptrRead8 p
-    let len = ptrRead16 (p + 1)
-    if b = 0x8E && tpdAddr = 0 && ptrRead8 (p + 5) = 1 && len >= 15 && len < 256 then tpdParseI2c p
-    if b = 0x89 && tpdIrqKind = 0 && len >= 6 && len < 64 then tpdParseIrq p
-    if b = 0x8C && tpdIrqKind = 0 && ptrRead8 (p + 4) = 0 && len >= 22 && len < 256 then tpdParseGpioInt p
+let tpdScanResource (s: TouchpadDiscovery) (p: KPtr) =
+    let b = kRd8 p 0<bytes>
+    let len = kRd16 p 1<bytes>
+    if b = 0x8E && s.Address = 0 && kRd8 p 5<bytes> = 1 && len >= 15 && len < 256 then tpdParseI2c s p
+    if b = 0x89 && s.IrqKind = 0 && len >= 6 && len < 64 then tpdParseIrq s p
+    if b = 0x8C && s.IrqKind = 0 && kRd8 p 4<bytes> = 0 && len >= 22 && len < 256 then tpdParseGpioInt s p
 
 // _DSM: first "Return (integer)" (A4 0A b / A4 0B w) = HID descriptor register
-let tpdScanDsm (p: int) =
-    if tpdDescReg < 0 && ptrRead8 p = 0xA4 then
-        let op = ptrRead8 (p + 1)
-        if op = 0x0A then tpdDescReg <- ptrRead8 (p + 2)
-        if op = 0x0B then tpdDescReg <- ptrRead16 (p + 2)
+let tpdScanDsm (s: TouchpadDiscovery) (p: KPtr) =
+    if s.DescriptorReg < 0 && kRd8 p 0<bytes> = 0xA4 then
+        let op = kRd8 p 1<bytes>
+        if op = 0x0A then s.DescriptorReg <- kRd8 p 2<bytes>
+        if op = 0x0B then s.DescriptorReg <- kRd16 p 2<bytes>
 
-let tpdScanDevice () =
+let tpdScanDevice (s: TouchpadDiscovery) =
+    let e = devEnd
     let mutable p = devStart
     let mutable dsm = 0
-    while p < devEnd do
-        tpdScanResource p
-        if ptrRead8 p = 0x5F && ptrRead8 (p + 1) = 0x44 && ptrRead8 (p + 2) = 0x53 && ptrRead8 (p + 3) = 0x4D then dsm <- 1
-        if dsm = 1 then tpdScanDsm p
-        p <- p + 1
+    while kDiff e p > 0L<bytes> do
+        tpdScanResource s p
+        if kRd8 p 0<bytes> = 0x5F && kRd8 p 1<bytes> = 0x44 && kRd8 p 2<bytes> = 0x53 && kRd8 p 3<bytes> = 0x4D then dsm <- 1
+        if dsm = 1 then tpdScanDsm s p
+        p <- kAdd p 1<bytes>
 
 // an ELAN native-protocol touchpad _HID: 0D "ELAN" 4 hex digits 00
 // (ELAN0000..ELAN06xx, Linux elan-i2c-ids.h; never with a PNP0C50 _CID)
 let elanHex (c: int) = if (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46) then 1 else 0
-let elanHidAt (p: int) =
-    if ptrRead8 p = 0x0D && ptrRead32 (p + 1) = 0x4E414C45 && ptrRead8 (p + 9) = 0 then
-        elanHex (ptrRead8 (p + 5)) * elanHex (ptrRead8 (p + 6)) * elanHex (ptrRead8 (p + 7)) * elanHex (ptrRead8 (p + 8))
+let elanHidAt (p: KPtr) =
+    if kRd8 p 0<bytes> = 0x0D && kRd32 p 1<bytes> = 0x4E414C45 && kRd8 p 9<bytes> = 0 then
+        elanHex (kRd8 p 5<bytes>) * elanHex (kRd8 p 6<bytes>) * elanHex (kRd8 p 7<bytes>) * elanHex (kRd8 p 8<bytes>)
     else 0
 
 // PNP0C50 as a string (0D "PNP0C50" 00) or EISAID (0C D0 41 0C 50): 1 / 2;
 // an ELAN native-protocol touchpad: 3
-let mutable tpdElanHid = 0        // AML address of the ELANxxxx string
-let tpdHitAt (p: int) =
-    if ptrRead8 p = 0x0D && amlMatch (p + 1) pnp0c50 = 1 then 1
-    elif ptrRead8 p = 0x0C && ptrRead32 (p + 1) = 0x500C41D0 then 2
+let tpdHitAt (s: TouchpadDiscovery) (p: KPtr) =
+    if kRd8 p 0<bytes> = 0x0D && amlMatch (kAdd p 1<bytes>) pnp0c50 = 1 then 1
+    elif kRd8 p 0<bytes> = 0x0C && kRd32 p 1<bytes> = 0x500C41D0 then 2
     elif elanHidAt p = 1 then
-        tpdElanHid <- p + 1
+        s.ElanHid <- kAdd p 1<bytes>
         3
     else 0
 
-let tpdScanTable (t: int) =
-    let len = ptrRead32 (t + 4)
-    let mutable p = t + 36
-    while tpdAddr = 0 && p < t + len - 8 do
-        let h = tpdHitAt p
+let tpdScanTable (s: TouchpadDiscovery) (t: KPtr) =
+    let e = kAdd t ((kRd32 t 4<bytes> - 8) * 1<bytes>)
+    let mutable p = kAdd t 36<bytes>
+    while s.Address = 0 && kDiff e p > 0L<bytes> do
+        let h = tpdHitAt s p
         if h <> 0 then
             amlEnclosingDevice t p
-            if devStart <> 0 then
-                tpdScanDevice ()
-                if tpdAddr <> 0 then
-                    tpdAcpiVia <- h
-                    tpdAcpiTable <- t
-        p <- p + 1
+            if devStart <> kptrNull then
+                tpdScanDevice s
+                if s.Address <> 0 then
+                    s.DiscoveryKind <- h
+                    s.AcpiTable <- t
+        p <- kAdd p 1<bytes>
 
 // The one discovery entry point (to be replaced by the AML interpreter's
 // "devices with _HID/_CID PNP0C50 + decoded _CRS" query).
-let tpdDiscover () =
+let private tpdDiscover () =
+    let s = touchpadDiscovery ()
     tpdCollectTables ()
     let mutable i = 0
-    while tpdAddr = 0 && i < tpdTableCount do
-        tpdScanTable tpdTables.[i]
+    while s.Address = 0 && i < tpdTableCount do
+        tpdScanTable s (tpdTables.[i])
         i <- i + 1
     putS "[TPD] ACPI: tables="
     putd tpdTableCount
-    if tpdAddr <> 0 then
-        if tpdAcpiVia = 3 then
+    if s.Address <> 0 then
+        if s.DiscoveryKind = 3 then
             putS " "
             let mutable k = 0
             while k < 8 do
-                putc (ptrRead8 (tpdElanHid + k))
+                putc (kRd8 s.ElanHid (k * 1<bytes>))
                 k <- k + 1
             putS " (ELAN protocol) via string"
         else
             putS " PNP0C50 via "
-            if tpdAcpiVia = 1 then putS "string" else putS "EISAID"
+            if s.DiscoveryKind = 1 then putS "string" else putS "EISAID"
         putS " in "
-        putc (ptrRead8 tpdAcpiTable); putc (ptrRead8 (tpdAcpiTable + 1)); putc (ptrRead8 (tpdAcpiTable + 2)); putc (ptrRead8 (tpdAcpiTable + 3))
+        putc (kRd8 s.AcpiTable 0<bytes>); putc (kRd8 s.AcpiTable 1<bytes>); putc (kRd8 s.AcpiTable 2<bytes>); putc (kRd8 s.AcpiTable 3<bytes>)
         putS " i2c=0x"
-        putx8 tpdAddr
+        putx8 s.Address
         putS " speed="
-        putd tpdSpeed
+        putd (int s.Speed)
         putS " ctrl-devfn="
-        putd tpdCtrlDevfn
+        putd s.ControllerDevfn
         putS " desc-reg="
-        putd tpdDescReg
+        putd s.DescriptorReg
         putS " irq-kind="
-        putd tpdIrqKind
+        putd s.IrqKind
         putS " gsi="
-        putd tpdGsi
+        putd s.Gsi
         putS " gpio-pin="
-        putd tpdGpioPin
+        putd s.GpioPin
         putS " level="
-        putd tpdIrqLevel
+        putd s.IrqLevel
         putS " low="
-        putd tpdIrqLow
+        putd s.IrqLow
     else putS " no PNP0C50 or ELAN device (static scan)"
     nl ()
+    s
 
 // --- HID over I2C ---------------------------------------------------------
-let mutable hidLen = 0
-let mutable hidBcd = 0
-let mutable hidRdLen = 0
-let mutable hidRdReg = 0
-let mutable hidInReg = 0
-let mutable hidMaxIn = 0
-let mutable hidOutReg = 0
-let mutable hidCmdReg = 0
-let mutable hidDataReg = 0
-let mutable hidVid = 0
-let mutable hidPid = 0
-let mutable hidVer = 0
-let mutable hidRdesc = 0          // report descriptor copy (outside the GC heap)
-let mutable hidInBuf = 0          // input report buffer
+let maxFingers = 10
 
-let rd16 (p: int) = ptrRead8 p ||| (ptrRead8 (p + 1) <<< 8)
+type HidState =
+    { Device: TouchpadDevice
+      mutable ReportLength: int<bytes>
+      mutable ReportReg: int
+      mutable InputLength: int<bytes>
+      mutable CommandReg: int
+      mutable DataReg: int
+      mutable Vendor: int
+      mutable Product: int
+      mutable Version: int
+      TipOff: int[]
+      ConfidenceOff: int[]
+      IdOff: int[]
+      IdSize: int[]
+      XOff: int[]
+      XSize: int[]
+      YOff: int[]
+      YSize: int[]
+      mutable Fingers: int
+      mutable TouchId: int
+      mutable CountOff: int
+      mutable CountSize: int
+      mutable ScanOff: int
+      mutable ScanSize: int
+      mutable ButtonOff: int
+      mutable InputModeId: int
+      mutable ContactMaxId: int
+      mutable ContactMaxOff: int
+      mutable ContactMaxSize: int
+      mutable MaxX: int
+      mutable MaxY: int
+      mutable PhysicalX: int
+      mutable PhysicalY: int
+      mutable Exponent: int
+      mutable UsagePage: int
+      mutable LogicalMax: int
+      mutable PhysicalMax: int
+      mutable UnitExponent: int
+      mutable ReportSize: int
+      mutable ReportCount: int
+      mutable ReportId: int
+      Usages: int[]
+      mutable UsageCount: int
+      mutable UsageMin: int
+      mutable UsageMax: int
+      InputBits: int[]
+      FeatureBits: int[]
+      mutable CollectionDepth: int
+      mutable FingerDepth: int
+      mutable CurrentFinger: int
+      Outputs: InputOutputs
+      mutable InputDrops: int
+      mutable Frames: int
+      mutable Empty: int
+      mutable BadReports: int
+      SlotKey: int[] }
 
-// read len bytes from a 16-bit register into i2cRBuf
-let hidRegRead (reg: int) (len: int) =
-    i2cWBuf.[0] <- reg &&& 0xFF
-    i2cWBuf.[1] <- (reg >>> 8) &&& 0xFF
-    i2cXfer tpdAddr 2 len
+let private hidState (device: TouchpadDevice) outputs : HidState =
+    { Device = device
+      ReportLength = 0<bytes>
+      ReportReg = 0
+      InputLength = 0<bytes>
+      CommandReg = 0
+      DataReg = 0
+      Vendor = 0
+      Product = 0
+      Version = 0
+      TipOff = Array.zeroCreate maxFingers
+      ConfidenceOff = Array.zeroCreate maxFingers
+      IdOff = Array.zeroCreate maxFingers
+      IdSize = Array.zeroCreate maxFingers
+      XOff = Array.zeroCreate maxFingers
+      XSize = Array.zeroCreate maxFingers
+      YOff = Array.zeroCreate maxFingers
+      YSize = Array.zeroCreate maxFingers
+      Fingers = 0
+      TouchId = -1
+      CountOff = -1
+      CountSize = 0
+      ScanOff = -1
+      ScanSize = 0
+      ButtonOff = -1
+      InputModeId = -1
+      ContactMaxId = -1
+      ContactMaxOff = 0
+      ContactMaxSize = 0
+      MaxX = 0
+      MaxY = 0
+      PhysicalX = 0
+      PhysicalY = 0
+      Exponent = 0
+      UsagePage = 0
+      LogicalMax = 0
+      PhysicalMax = 0
+      UnitExponent = 0
+      ReportSize = 0
+      ReportCount = 0
+      ReportId = 0
+      Usages = Array.zeroCreate 64
+      UsageCount = 0
+      UsageMin = -1
+      UsageMax = -1
+      InputBits = Array.zeroCreate 256
+      FeatureBits = Array.zeroCreate 256
+      CollectionDepth = 0
+      FingerDepth = -1
+      CurrentFinger = -1
+      Outputs = outputs
+      InputDrops = 0
+      Frames = 0
+      Empty = 0
+      BadReports = 0
+      SlotKey = Array.zeroCreate 16 }
 
-let hidTryDesc (reg: int) =
-    let r = hidRegRead reg 30
-    if r = 0 && rd16 i2cRBuf = 30 && rd16 (i2cRBuf + 2) = 0x0100 then 1 else 0
+let rd16 (p: KPtr) (off: int) = kRd8 p (off * 1<bytes>) ||| (kRd8 p ((off + 1) * 1<bytes>) <<< 8)
 
-let hidLoadDesc () =
-    let b = i2cRBuf
-    hidLen <- rd16 b
-    hidBcd <- rd16 (b + 2)
-    hidRdLen <- rd16 (b + 4)
-    hidRdReg <- rd16 (b + 6)
-    hidInReg <- rd16 (b + 8)
-    hidMaxIn <- rd16 (b + 10)
-    hidOutReg <- rd16 (b + 12)
-    hidCmdReg <- rd16 (b + 16)
-    hidDataReg <- rd16 (b + 18)
-    hidVid <- rd16 (b + 20)
-    hidPid <- rd16 (b + 22)
-    hidVer <- rd16 (b + 24)
+let private hidTryDesc (s: HidState) (reg: int) =
+    let ctl = s.Device.Controller
+    let r = i2cReadRegister ctl s.Device.Config.Address reg 30<bytes>
+    if r = 0 && rd16 ctl.ReadBuffer 0 = 30 && rd16 ctl.ReadBuffer 2 = 0x0100 then 1 else 0
 
+let hidLoadDesc (s: HidState) =
+    let b = s.Device.Controller.ReadBuffer
+    s.ReportLength <- rd16 b 4 * 1<bytes>
+    s.ReportReg <- rd16 b 6
+    s.InputLength <- rd16 b 10 * 1<bytes>
+    s.CommandReg <- rd16 b 16
+    s.DataReg <- rd16 b 18
+    s.Vendor <- rd16 b 20
+    s.Product <- rd16 b 22
+    s.Version <- rd16 b 24
+
+[<Immutable>]
 let tpdProbeAddrs : int[] = [| 0x2C; 0x15; 0x2A; 0x20; 0x10; 0x38; 0x5D; 0x24 |]
+[<Immutable>]
 let tpdProbeRegs : int[] = [| 0x20; 0x01; 0x00 |]
 
 // Find the HID descriptor: ACPI register first, then the common ones; with
 // no ACPI device, probe the common addresses too. 1 = found.
-let hidFindDesc () =
+let hidFindDesc (s: HidState) =
     let mutable ok = 0
-    if tpdAddr <> 0 && tpdDescReg >= 0 then ok <- hidTryDesc tpdDescReg
+    if s.Device.Config.Address <> 0 && s.Device.Config.DescriptorReg >= 0 then ok <- hidTryDesc s s.Device.Config.DescriptorReg
     let mutable i = 0
-    while ok = 0 && tpdAddr <> 0 && i < Array.length tpdProbeRegs do
-        tpdDescReg <- tpdProbeRegs.[i]
-        ok <- hidTryDesc tpdDescReg
+    while ok = 0 && s.Device.Config.Address <> 0 && i < Array.length tpdProbeRegs do
+        s.Device.Config.DescriptorReg <- tpdProbeRegs.[i]
+        ok <- hidTryDesc s s.Device.Config.DescriptorReg
         i <- i + 1
     let mutable a = 0
-    while ok = 0 && tpdAcpiVia = 0 && a < Array.length tpdProbeAddrs do
-        tpdAddr <- tpdProbeAddrs.[a]
+    while ok = 0 && s.Device.Config.DiscoveryKind = 0 && a < Array.length tpdProbeAddrs do
+        s.Device.Config.Address <- tpdProbeAddrs.[a]
         let mutable j = 0
         while ok = 0 && j < Array.length tpdProbeRegs do
-            tpdDescReg <- tpdProbeRegs.[j]
-            ok <- hidTryDesc tpdDescReg
+            s.Device.Config.DescriptorReg <- tpdProbeRegs.[j]
+            ok <- hidTryDesc s s.Device.Config.DescriptorReg
             j <- j + 1
         a <- a + 1
-    if ok = 1 then hidLoadDesc ()
+    if ok = 1 then hidLoadDesc s
     ok
 
 // command register write: [cmd lo, cmd hi, b0, b1] + extra bytes already in i2cWBuf[4..]
-let hidCommand (op: int) (arg: int) (extra: int) =
-    i2cWBuf.[0] <- hidCmdReg &&& 0xFF
-    i2cWBuf.[1] <- (hidCmdReg >>> 8) &&& 0xFF
-    i2cWBuf.[2] <- arg &&& 0xFF
-    i2cWBuf.[3] <- op &&& 0x0F
-    i2cXfer tpdAddr (4 + extra) 0
+let hidCommand (s: HidState) (op: int) (arg: int) (extra: int<bytes>) =
+    let ctl = s.Device.Controller
+    let w = ctl.WriteBuffer
+    w.[0] <- s.CommandReg &&& 0xFF
+    w.[1] <- (s.CommandReg >>> 8) &&& 0xFF
+    w.[2] <- arg &&& 0xFF
+    w.[3] <- op &&& 0x0F
+    i2cXfer ctl s.Device.Config.Address (4<bytes> + extra) 0<bytes>
 
-let hidSetPower (on: int) = hidCommand 0x08 (if on = 1 then 0 else 1) 0
-let hidReset () = hidCommand 0x01 0 0
+let hidSetPower (s: HidState) (on: int) = hidCommand s 0x08 (if on = 1 then 0 else 1) 0<bytes>
+let hidReset (s: HidState) = hidCommand s 0x01 0 0<bytes>
 
 // SET_REPORT(feature, id, value bytes in i2cWBuf from index 9) -- payload = id + n bytes
-let hidSetFeature (id: int) (n: int) =
-    i2cWBuf.[4] <- hidDataReg &&& 0xFF
-    i2cWBuf.[5] <- (hidDataReg >>> 8) &&& 0xFF
-    i2cWBuf.[6] <- (3 + n) &&& 0xFF
-    i2cWBuf.[7] <- 0
-    i2cWBuf.[8] <- id
-    hidCommand 0x03 (0x30 ||| (id &&& 0x0F)) (5 + n)
+let hidSetFeature (s: HidState) (id: int) (n: int<bytes>) =
+    let ctl = s.Device.Controller
+    let w = ctl.WriteBuffer
+    w.[4] <- s.DataReg &&& 0xFF
+    w.[5] <- (s.DataReg >>> 8) &&& 0xFF
+    w.[6] <- (3 + int n) &&& 0xFF
+    w.[7] <- 0
+    w.[8] <- id
+    hidCommand s 0x03 (0x30 ||| (id &&& 0x0F)) (5<bytes> + n)
 
 // GET_REPORT(feature, id): command then read the data register (length-prefixed)
-let hidGetFeature (id: int) (len: int) =
-    i2cWBuf.[0] <- hidCmdReg &&& 0xFF
-    i2cWBuf.[1] <- (hidCmdReg >>> 8) &&& 0xFF
-    i2cWBuf.[2] <- 0x30 ||| (id &&& 0x0F)
-    i2cWBuf.[3] <- 0x02
-    i2cWBuf.[4] <- hidDataReg &&& 0xFF
-    i2cWBuf.[5] <- (hidDataReg >>> 8) &&& 0xFF
-    i2cXfer tpdAddr 6 len
+let hidGetFeature (s: HidState) (id: int) (len: int<bytes>) =
+    let ctl = s.Device.Controller
+    let w = ctl.WriteBuffer
+    w.[0] <- s.CommandReg &&& 0xFF
+    w.[1] <- (s.CommandReg >>> 8) &&& 0xFF
+    w.[2] <- 0x30 ||| (id &&& 0x0F)
+    w.[3] <- 0x02
+    w.[4] <- s.DataReg &&& 0xFF
+    w.[5] <- (s.DataReg >>> 8) &&& 0xFF
+    i2cXfer ctl s.Device.Config.Address 6<bytes> len
 
 // --- report descriptor parser (just the PTP fields) -----------------------
-let maxFingers = 10
-// per finger: bit offset (in the report, after the report ID) and size
-let fTipOff : int[] = Array.zeroCreate 10
-let fConfOff : int[] = Array.zeroCreate 10
-let fIdOff : int[] = Array.zeroCreate 10
-let fIdSize : int[] = Array.zeroCreate 10
-let fXOff : int[] = Array.zeroCreate 10
-let fXSize : int[] = Array.zeroCreate 10
-let fYOff : int[] = Array.zeroCreate 10
-let fYSize : int[] = Array.zeroCreate 10
-let mutable fingers = 0
-let mutable touchId = -1          // input report with Contact Count
-let mutable ccOff = -1
-let mutable ccSize = 0
-let mutable scanOff = -1
-let mutable scanSize = 0
-let mutable btnOff = -1
-let mutable inputModeId = -1      // feature report with Input Mode
-let mutable contactMaxId = -1
-let mutable contactMaxOff = 0
-let mutable contactMaxSize = 0
-let mutable xMax = 0
-let mutable yMax = 0
-let mutable xPhys = 0
-let mutable yPhys = 0
-let mutable xExp = 0
-let mutable xUnit = 0
-
-// parser state
-let mutable pPage = 0
-let mutable pLMax = 0
-let mutable pPMax = 0
-let mutable pExp = 0
-let mutable pUnit = 0
-let mutable pSize = 0
-let mutable pCount = 0
-let mutable pId = 0
-let usages : int[] = Array.zeroCreate 64
-let mutable nUsages = 0
-let mutable usageMin = -1
-let mutable usageMax = -1
-let inBits : int[] = Array.zeroCreate 256      // bit offset per input report id
-let featBits : int[] = Array.zeroCreate 256
-let mutable depth = 0
-let mutable fingerDepth = -1                   // collection depth of the current finger collection
-let mutable curFinger = -1
-let mutable fingerUsed = 0                     // current finger already got a field in this report
-
-let pUsage (i: int) =
-    if i < nUsages then usages.[i]
-    elif usageMin >= 0 then usageMin + i
-    elif nUsages > 0 then usages.[nUsages - 1]
+let pUsage (s: HidState) (i: int) =
+    if i < s.UsageCount then s.Usages.[i]
+    elif s.UsageMin >= 0 then s.UsageMin + i
+    elif s.UsageCount > 0 then s.Usages.[s.UsageCount - 1]
     else 0
 
-let pFull (u: int) = if u > 0xFFFF then u else (pPage <<< 16) ||| u
+let pFull (s: HidState) (u: int) = if u > 0xFFFF then u else (s.UsagePage <<< 16) ||| u
 
-let pInputField (u: int) (off: int) =
+let pInputField (s: HidState) (u: int) (off: int) =
     if u = 0x0D0054 then
-        touchId <- pId
-        ccOff <- off
-        ccSize <- pSize
+        s.TouchId <- s.ReportId
+        s.CountOff <- off
+        s.CountSize <- s.ReportSize
     if u = 0x0D0056 then
-        scanOff <- off
-        scanSize <- pSize
-    if u = 0x090001 && pId = touchId then btnOff <- off
-    if curFinger >= 0 && curFinger < maxFingers then
-        if u = 0x0D0042 then fTipOff.[curFinger] <- off
-        if u = 0x0D0047 then fConfOff.[curFinger] <- off
+        s.ScanOff <- off
+        s.ScanSize <- s.ReportSize
+    if u = 0x090001 && s.ReportId = s.TouchId then s.ButtonOff <- off
+    if s.CurrentFinger >= 0 && s.CurrentFinger < maxFingers then
+        if u = 0x0D0042 then s.TipOff.[s.CurrentFinger] <- off
+        if u = 0x0D0047 then s.ConfidenceOff.[s.CurrentFinger] <- off
         if u = 0x0D0051 then
-            fIdOff.[curFinger] <- off
-            fIdSize.[curFinger] <- pSize
+            s.IdOff.[s.CurrentFinger] <- off
+            s.IdSize.[s.CurrentFinger] <- s.ReportSize
         if u = 0x010030 then
-            fXOff.[curFinger] <- off
-            fXSize.[curFinger] <- pSize
-            xMax <- pLMax
-            xPhys <- pPMax
-            xExp <- pExp
-            xUnit <- pUnit
+            s.XOff.[s.CurrentFinger] <- off
+            s.XSize.[s.CurrentFinger] <- s.ReportSize
+            s.MaxX <- s.LogicalMax
+            s.PhysicalX <- s.PhysicalMax
+            s.Exponent <- s.UnitExponent
+
         if u = 0x010031 then
-            fYOff.[curFinger] <- off
-            fYSize.[curFinger] <- pSize
-            yMax <- pLMax
-            yPhys <- pPMax
+            s.YOff.[s.CurrentFinger] <- off
+            s.YSize.[s.CurrentFinger] <- s.ReportSize
+            s.MaxY <- s.LogicalMax
+            s.PhysicalY <- s.PhysicalMax
 
-let pInput (flags: int) =
+let pInput (s: HidState) (flags: int) =
     let mutable i = 0
-    while i < pCount do
-        let off = inBits.[pId] + i * pSize
-        if (flags &&& 1) = 0 then pInputField (pFull (pUsage i)) off
+    while i < s.ReportCount do
+        let off = s.InputBits.[s.ReportId] + i * s.ReportSize
+        if (flags &&& 1) = 0 then pInputField s (pFull s (pUsage s i)) off
         i <- i + 1
-    inBits.[pId] <- inBits.[pId] + pCount * pSize
+    s.InputBits.[s.ReportId] <- s.InputBits.[s.ReportId] + s.ReportCount * s.ReportSize
 
-let pFeature () =
+let pFeature (s: HidState) =
     let mutable i = 0
-    while i < pCount do
-        let u = pFull (pUsage i)
-        if u = 0x0D0052 then inputModeId <- pId
+    while i < s.ReportCount do
+        let u = pFull s (pUsage s i)
+        if u = 0x0D0052 then s.InputModeId <- s.ReportId
         if u = 0x0D0055 then
-            contactMaxId <- pId
-            contactMaxOff <- featBits.[pId] + i * pSize
-            contactMaxSize <- pSize
+            s.ContactMaxId <- s.ReportId
+            s.ContactMaxOff <- s.FeatureBits.[s.ReportId] + i * s.ReportSize
+            s.ContactMaxSize <- s.ReportSize
         i <- i + 1
-    featBits.[pId] <- featBits.[pId] + pCount * pSize
+    s.FeatureBits.[s.ReportId] <- s.FeatureBits.[s.ReportId] + s.ReportCount * s.ReportSize
 
-let pCollection (kind: int) =
-    let u = pFull (pUsage 0)
-    depth <- depth + 1
+let pCollection (s: HidState) (kind: int) =
+    let u = pFull s (pUsage s 0)
+    s.CollectionDepth <- s.CollectionDepth + 1
     if kind = 2 && u = 0x0D0022 then
-        fingerDepth <- depth
-        curFinger <- curFinger + 1
-        if curFinger + 1 > fingers then fingers <- curFinger + 1
+        s.FingerDepth <- s.CollectionDepth
+        s.CurrentFinger <- s.CurrentFinger + 1
+        if s.CurrentFinger + 1 > s.Fingers then s.Fingers <- s.CurrentFinger + 1
 
-let pEndCollection () =
-    if depth = fingerDepth then
-        fingerDepth <- -1
-    depth <- depth - 1
+let pEndCollection (s: HidState) =
+    if s.CollectionDepth = s.FingerDepth then
+        s.FingerDepth <- -1
+    s.CollectionDepth <- s.CollectionDepth - 1
 
-let pClearLocals () =
-    nUsages <- 0
-    usageMin <- -1
-    usageMax <- -1
+let pClearLocals (s: HidState) =
+    s.UsageCount <- 0
+    s.UsageMin <- -1
+    s.UsageMax <- -1
 
 let sext (v: int) (size: int) =
     if size = 1 && v >= 0x80 then v - 0x100
     elif size = 2 && v >= 0x8000 then v - 0x10000
-    elif size = 4 && v >= (1 <<< 31) then v - (1 <<< 32)
+    elif size = 4 then
+        // Sign-extend the low 32 bits.
+        let u = int64 v &&& 0xFFFFFFFFL
+        int (if u >= 0x80000000L then u - 0x100000000L else u)
     else v
 
-let pMain (tag: int) (v: int) =
-    if tag = 8 then pInput v
-    if tag = 0xB then pFeature ()
-    if tag = 0xA then pCollection v
-    if tag = 0xC then pEndCollection ()
-    if tag = 9 then ()
-    pClearLocals ()
+let pMain (s: HidState) (tag: int) (v: int) =
+    if tag = 8 then pInput s v
+    if tag = 0xB then pFeature s
+    if tag = 0xA then pCollection s v
+    if tag = 0xC then pEndCollection s
 
-let pGlobal (tag: int) (v: int) (size: int) =
-    if tag = 0 then pPage <- v
-    if tag = 2 then pLMax <- sext v size
-    if tag = 4 then pPMax <- sext v size
-    if tag = 5 then pExp <- (if v >= 8 then v - 16 else v)
-    if tag = 6 then pUnit <- v
-    if tag = 7 then pSize <- v
+    pClearLocals s
+
+let pGlobal (s: HidState) (tag: int) (v: int) (size: int) =
+    if tag = 0 then s.UsagePage <- v
+    if tag = 2 then s.LogicalMax <- sext v size
+    if tag = 4 then s.PhysicalMax <- sext v size
+    if tag = 5 then s.UnitExponent <- (if v >= 8 then v - 16 else v)
+
+    if tag = 7 then s.ReportSize <- v
     if tag = 8 then
-        pId <- v &&& 0xFF
+        s.ReportId <- v &&& 0xFF
         // a new touch report starts the finger numbering again
-        if curFinger >= 0 && fingerDepth < 0 then curFinger <- -1
-    if tag = 9 then pCount <- v
+        if s.CurrentFinger >= 0 && s.FingerDepth < 0 then s.CurrentFinger <- -1
+    if tag = 9 then s.ReportCount <- v
 
-let pLocal (tag: int) (v: int) (size: int) =
-    let full = if size = 4 then v else v
-    if tag = 0 && nUsages < 64 then
-        usages.[nUsages] <- full
-        nUsages <- nUsages + 1
-    if tag = 1 then usageMin <- full
-    if tag = 2 then usageMax <- full
+let pLocal (s: HidState) (tag: int) (v: int) =
+    if tag = 0 && s.UsageCount < 64 then
+        s.Usages.[s.UsageCount] <- v
+        s.UsageCount <- s.UsageCount + 1
+    if tag = 1 then s.UsageMin <- v
+    if tag = 2 then s.UsageMax <- v
 
-let pItemValue (p: int) (size: int) =
-    if size = 1 then ptrRead8 p
-    elif size = 2 then rd16 p
-    elif size = 4 then ptrRead32 p
+let pItemValue (p: KPtr) (off: int) (size: int) =
+    if size = 1 then kRd8 p (off * 1<bytes>)
+    elif size = 2 then rd16 p off
+    elif size = 4 then kRd32 p (off * 1<bytes>)
     else 0
 
-let hidParse (rd: int) (len: int) =
-    let mutable p = rd
-    while p < rd + len do
-        let b = ptrRead8 p
-        if b = 0xFE then p <- p + 3 + ptrRead8 (p + 1)
+let hidParse (s: HidState) (rd: KPtr) (len: int) =
+    let mutable p = 0
+    while p < len do
+        let b = kRd8 rd (p * 1<bytes>)
+        if b = 0xFE then p <- p + 3 + kRd8 rd ((p + 1) * 1<bytes>)
         else
             let size = if (b &&& 3) = 3 then 4 else b &&& 3
             let typ = (b >>> 2) &&& 3
             let tag = b >>> 4
-            let v = pItemValue (p + 1) size
-            if typ = 0 then pMain tag v
-            if typ = 1 then pGlobal tag v size
-            if typ = 2 then pLocal tag v size
+            let v = pItemValue rd (p + 1) size
+            if typ = 0 then pMain s tag v
+            if typ = 1 then pGlobal s tag v size
+            if typ = 2 then pLocal s tag v
             p <- p + 1 + size
 
 // --- report field access ----------------------------------------------------
-let getBits (buf: int) (off: int) (size: int) =
+let getBits (buf: KPtr) (off: int) (size: int) =
     let mutable v = 0
     let mutable i = 0
     while i < size do
         let bit = off + i
-        if ((ptrRead8 (buf + (bit >>> 3)) >>> (bit &&& 7)) &&& 1) <> 0 then v <- v ||| (1 <<< i)
+        if ((kRd8 buf ((bit >>> 3) * 1<bytes>) >>> (bit &&& 7)) &&& 1) <> 0 then v <- v ||| (1 <<< i)
         i <- i + 1
     v
 
 // --- interrupt ----------------------------------------------------------------
-let tpdVector = 0x46
-let mutable tpdIrqFlag = 0        // page: [+0] flag set by the ISR
-let mutable tpdIrqOn = 0
-let mutable tpdIoapicIdx = -1
-let mutable tpdRedir = 0          // unmasked redirection low dword
-let mutable tpdIrqCount = 0
+// The EC diagnostics can read this hardware entry without access to the touchpad heap.
+let mutable private tpdActiveReg = 0<regoff>
+let tpdRedirection () =
+    if tpdActiveReg = 0<regoff> then 0 else ioapicReadReg tpdActiveReg
 
-let le32 (v: int) (k: int) = (v >>> (8 * k)) &&& 0xFF
+let tpdUnmask (d: TouchpadDevice) =
+    if d.Irq <> 0<irqwait> then ioapicWriteReg d.RouteReg d.Route
 
-// push rax; push rcx; [flag] = 1; IOAPIC[sel] |= MASK; [EOI] = 0; pop; iretq
-// The IOAPIC index register (IOREGSEL) is saved and restored around the mask:
-// the interrupt can land between another ioapicWrite's index and data writes,
-// which would otherwise write that value into this entry (1-CPU stalls).
-let tpdBuildIsr (pg: int) (flag: int) (sel: int) =
-    let eoi = (0xFEE <<< 20) + 0xB0
-    let io = ioapicBase
-    // flag word = 1, then wake a sync (WaitFlag flag) waiter: [flag+4] holds
-    // its procState address; SLEEPING -> READY with lock cmpxchg (never a
-    // plain store: the proc may not have gone to sleep yet).
-    let code = [| 0x50; 0x51; 0x52
-                  0xB9; le32 flag 0; le32 flag 1; le32 flag 2; le32 flag 3
-                  0xC7; 0x01; 0x01; 0x00; 0x00; 0x00
-                  0x8B; 0x51; 0x04                         // mov edx, [rcx+4]
-                  0x85; 0xD2                               // test edx, edx
-                  0x74; 0x0E                               // jz +14
-                  0xB8; 0x03; 0x00; 0x00; 0x00             // mov eax, PROC_SLEEPING
-                  0xB9; 0x01; 0x00; 0x00; 0x00             // mov ecx, PROC_READY
-                  0xF0; 0x0F; 0xB1; 0x0A                   // lock cmpxchg [rdx], ecx
-                  0xB9; le32 io 0; le32 io 1; le32 io 2; le32 io 3
-                  0x8B; 0x11                               // mov edx, [rcx]: save IOREGSEL
-                  0xC7; 0x01; le32 sel 0; le32 sel 1; le32 sel 2; le32 sel 3
-                  0x8B; 0x41; 0x10
-                  0x0D; 0x00; 0x00; 0x01; 0x00
-                  0x89; 0x41; 0x10
-                  0x89; 0x11                               // mov [rcx], edx: restore it
-                  0xB9; le32 eoi 0; le32 eoi 1; le32 eoi 2; le32 eoi 3
-                  0x31; 0xC0
-                  0x89; 0x01
-                  0x5A; 0x59; 0x58; 0x48; 0xCF |]
-    let mutable i = 0
-    while i < Array.length code do
-        ptrWrite8 (pg + i) code.[i]
-        i <- i + 1
-
-let tpdUnmask () =
-    if tpdIrqOn = 1 then
-        let ifOn = cpuIfEnabled ()
-        cpuCli ()
-        ioapicWrite (0x10 + tpdIoapicIdx * 2) tpdRedir
-        if ifOn <> 0 then cpuSti ()
-
-// Route the touchpad GSI (level/low from _CRS) to tpdVector, masked.
-// Route a GSI (level/edge, polarity) to tpdVector through the mask-in-ISR stub.
-let tpdRouteGsi (gsi: int) (level: int) (low: int) =
+// Keep the IOAPIC entry masked from delivery until the driver drains reports.
+let private tpdRouteGsi (d: TouchpadDevice) (gsi: int) (level: int) (low: int) =
     ioapicInit ()
     let idx = gsi - acpiIoapicGsiBase
-    let pg = pageAllocContiguous 1
-    if ioapicBase <> 0 && pg <> 0 && idx >= 0 && idx <= ioapicMaxRedir then
-        memzero pg 4096
-        tpdIrqFlag <- pg + 2048
-        tpdBuildIsr pg tpdIrqFlag (0x10 + idx * 2)
-        idtSetEntry tpdVector pg
-        tpdIoapicIdx <- idx
+    let baseM = ioapicBaseM ()
+    if baseM <> mmioOf 0L && idx >= 0 && idx <= ioapicMaxRedir then
+        let reg = 0x10<regoff> + idx * 2<regoff>
+        let w = irqWaitAlloc ()
         let pol = if low = 1 then 1 <<< 13 else 0
         let trig = if level = 1 then 1 <<< 15 else 0
-        tpdRedir <- tpdVector ||| pol ||| trig
-        ioapicWrite (0x10 + idx * 2) (1 <<< 16)
-        ioapicWrite (0x11 + idx * 2) ((getLapicId () &&& 0xFF) <<< 24)
-        ioapicWrite (0x10 + idx * 2) (tpdRedir ||| (1 <<< 16))
-        tpdIrqOn <- 1
+        let route = int (irqWaitVector w) ||| pol ||| trig
+        let masked = route ||| (1 <<< 16)
+        irqWaitMaskIoapic w baseM (ioapicLock ()) reg masked
+        ioapicWriteReg reg (1 <<< 16)
+        ioapicWriteReg (reg + 1<regoff>) (rtLapicId () <<< 24)
+        ioapicWriteReg reg masked
+        d.RouteReg <- reg
+        d.Route <- route
+        d.Irq <- w
+        d.AwaitIrq <- WaitIrq w
+        tpdActiveReg <- reg
     putS "[TPD] irq: gsi="
     putd gsi
     putS " ioapic-pin="
     putd idx
     putS " vector="
-    putx8 tpdVector
+    putx8 (int (irqWaitVector d.Irq))
     if level = 1 then putS " level" else putS " edge"
     if low = 1 then putS " active-low" else putS " active-high"
-    if tpdIrqKind = 2 then putS " (PCH GPIO controller, touchpad on its pad)"
-    if tpdIrqOn = 1 then putS " routed\n" else putS " NOT routed (polling)\n"
+    if d.Config.IrqKind = 2 && agOn = 1 then putS " (AMD GPIO controller, touchpad on its pin)"
+    if d.Config.IrqKind = 2 && agOn = 0 then putS " (PCH GPIO controller, touchpad on its pad)"
+    if d.Irq <> 0<irqwait> then putS " routed\n" else putS " NOT routed (polling)\n"
 
-let tpdIrqSetup () =
-    if tpdIrqKind = 1 then tpdRouteGsi tpdGsi tpdIrqLevel tpdIrqLow
-    if tpdIrqKind = 2 then
-        if gpioSetup tpdGpioPin tpdIrqLevel tpdIrqLow = 1 then tpdRouteGsi gpioGsi gpioIrqLevel gpioIrqLow
+let tpdIrqSetup (d: TouchpadDevice) =
+    if d.Config.IrqKind = 1 then tpdRouteGsi d d.Config.Gsi d.Config.IrqLevel d.Config.IrqLow
+    if d.Config.IrqKind = 2 then
+        if agSetup d.Config.GpioPin d.Config.IrqLevel d.Config.IrqLow = 1 then tpdRouteGsi d agGsi agLevel agLow
+        elif gpioSetup d.Config.GpioPin d.Config.IrqLevel d.Config.IrqLow = 1 then tpdRouteGsi d gpioGsi gpioIrqLevel gpioIrqLow
         else putS "[TPD] irq: GpioInt pin unusable, polling\n"
 
 // After the device was drained: GPIO mode acks the pad (level: re-latches if
 // the device still asserts), then the IOAPIC entry is unmasked.
-let tpdIrqDone () =
-    if tpdIrqKind = 2 then
-        gpioAck ()
+let tpdIrqDone (d: TouchpadDevice) =
+    if d.Config.IrqKind = 2 then
+        if agOn = 1 then agAck () else gpioAck ()
         gpEvents <- gpEvents + 1
-    tpdUnmask ()
+    tpdUnmask d
 
-let ms (n: int) = n * 1000 * (if tscPerUs > 0 then tscPerUs else 1000)
-
-// Timed wait on an ISR/producer flag word: sync (WaitFlag flag) with a
-// timeout (sync returns NOT_READY at the deadline since L's proc.fs fix).
-// The ISR stubs and flagSignal wake the sleeper.  flag = 0: just sleep.
-// 1 = flag was set (cleared now), 0 = timed out.
-let waitFlagFor (flag: int) (timeoutMs: int) =
-    if flag = 0 then
-        let _ = sync Never (ms timeoutMs)
-        0
+// Wait for a routed IRQ, or poll at the same cadence when no route is available.
+let tpdWaitIrq (d: TouchpadDevice) (timeout: int64<ms>) =
+    let deadline = deadlineInMs timeout
+    let r = syncUntil d.AwaitIrq deadline
+    if d.Irq = 0<irqwait> then 1
+    elif r = NOT_READY then 0
     else
-        let r = sync (WaitFlag flag) (ms timeoutMs)
-        if r = NOT_READY then 0 else 1
-
-// Producer side for a proc-to-proc flag: set it, then wake the waiter
-// (SLEEPING -> READY under schedLock, as ringTryWriteWake does).
-let flagSignal (flag: int) =
-    ptrWrite32 flag 1
-    spinLock schedLock
-    let st = ptrRead32 (flag + 4)
-    if st <> 0 && ptrRead64 st = PROC_SLEEPING then ptrWrite64 st PROC_READY
-    spinUnlock schedLock
-
-// wait for the touchpad interrupt (without one: poll every timeoutMs)
-let tpdWaitIrq (timeoutMs: int) =
-    if tpdIrqOn = 1 then
-        let r = waitFlagFor tpdIrqFlag timeoutMs
-        if r > 0 then tpdIrqCount <- tpdIrqCount + 1
-        r
-    else
-        let _ = waitFlagFor 0 timeoutMs
+        d.IrqCount <- d.IrqCount + 1
         1
 
 // --- input reports -> pointer queue -----------------------------------------
-let mutable tpdDevId = 0
-let mutable tpdFrames = 0
-let mutable tpdPrevBtn = 0
-let mutable tpdEmpty = 0
-let mutable tpdBadReports = 0
-
-// MT slots keyed by contact id (cid + 1; 0 = free), like input_mt_get_slot_by_key
-let tpdSlotKey : int[] = Array.zeroCreate 16
-let tpdSlotFor (cid: int) (alloc: int) =
-    let mutable s = -1
+let tpdSlotFor (s: HidState) (cid: int) (alloc: int) =
+    let mutable slot = -1
     let mutable i = 0
-    while i < 16 do
-        if s < 0 && tpdSlotKey.[i] = cid + 1 then s <- i
+    while slot < 0 && i < s.SlotKey.Length do
+        if s.SlotKey.[i] = cid + 1 then slot <- i
         i <- i + 1
-    if s < 0 && alloc = 1 then
+    if slot < 0 && alloc = 1 then
         i <- 0
-        while i < 16 do
-            if s < 0 && tpdSlotKey.[i] = 0 then s <- i
+        while slot < 0 && i < s.SlotKey.Length do
+            if s.SlotKey.[i] = 0 then slot <- i
             i <- i + 1
-        if s >= 0 then tpdSlotKey.[s] <- cid + 1
-    s
+        if slot >= 0 then s.SlotKey.[slot] <- cid + 1
+    slot
 
-let tpdContact (rep: int) (f: int) =
-    let tip = getBits rep fTipOff.[f] 1
-    let conf = getBits rep fConfOff.[f] 1
-    let cid = getBits rep fIdOff.[f] fIdSize.[f]
-    let x = getBits rep fXOff.[f] fXSize.[f]
-    let y = getBits rep fYOff.[f] fYSize.[f]
+let tpdContact (s: HidState) (rep: KPtr) (f: int) =
+    let tip = getBits rep s.TipOff.[f] 1
+    let conf = getBits rep s.ConfidenceOff.[f] 1
+    let cid = getBits rep s.IdOff.[f] s.IdSize.[f]
+    let x = getBits rep s.XOff.[f] s.XSize.[f]
+    let y = getBits rep s.YOff.[f] s.YSize.[f]
     // a lifted contact that was never down has no slot: dropped, as Linux does
-    let s = tpdSlotFor cid tip
-    if s >= 0 then
-        inputPost INPUT_ABS tpdDevId ABS_MT_SLOT s
-        inputPost INPUT_ABS tpdDevId ABS_MT_TRACKING_ID (if tip = 1 then cid else -1)
-        inputPost INPUT_ABS tpdDevId ABS_MT_POSITION_X x
-        inputPost INPUT_ABS tpdDevId ABS_MT_POSITION_Y y
-        inputPost INPUT_ABS tpdDevId ABS_MT_TOOL_TYPE (if conf = 1 then MT_TOOL_FINGER else MT_TOOL_PALM)
-        if tip = 0 then tpdSlotKey.[s] <- 0
+    let slot = tpdSlotFor s cid tip
+    if slot >= 0 then
+        s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_SLOT slot)
+        s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_TRACKING_ID (if tip = 1 then cid else -1))
+        s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_POSITION_X x)
+        s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_POSITION_Y y)
+        s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_TOOL_TYPE (if conf = 1 then MT_TOOL_FINGER else MT_TOOL_PALM))
+        if tip = 0 then s.SlotKey.[slot] <- 0
 
-let tpdTouchReport (rep: int) =
-    let cc = if ccOff >= 0 then getBits rep ccOff ccSize else fingers
-    let n = if cc > fingers then fingers else cc
+let tpdTouchReport (s: HidState) (rep: KPtr) =
+    let cc = if s.CountOff >= 0 then getBits rep s.CountOff s.CountSize else s.Fingers
+    let n = if cc > s.Fingers then s.Fingers else cc
     let mutable f = 0
     while f < n do
-        tpdContact rep f
+        tpdContact s rep f
         f <- f + 1
-    let btn = if btnOff >= 0 then getBits rep btnOff 1 else 0
-    inputPost INPUT_BTN tpdDevId 0 btn
-    tpdPrevBtn <- btn
-    let st = if scanOff >= 0 then getBits rep scanOff scanSize else 0
-    inputPost INPUT_MSC tpdDevId MSC_TIMESTAMP st
-    inputPost INPUT_SYN tpdDevId 0 n
-    tpdFrames <- tpdFrames + 1
+    let btn = if s.ButtonOff >= 0 then getBits rep s.ButtonOff 1 else 0
+    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_BTN 5 0 btn)
+    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_SYN 5 0 n)
+    s.Frames <- s.Frames + 1
 
 // read one input report; 0 = empty (device idle), 1 = got one, -1 = I2C error
-let tpdReadInput () =
-    let r = i2cXfer tpdAddr 0 hidMaxIn
+let tpdReadInput (s: HidState) =
+    let ctl = s.Device.Controller
+    let r = i2cXfer ctl s.Device.Config.Address 0<bytes> s.InputLength
     if r <> 0 then -1
     else
-        let len = rd16 i2cRBuf
+        let len = rd16 ctl.ReadBuffer 0
         if len = 0 || len = 0xFFFF then
-            tpdEmpty <- tpdEmpty + 1
+            s.Empty <- s.Empty + 1
             0
         else
-            let id = ptrRead8 (i2cRBuf + 2)
-            if id = touchId then tpdTouchReport (i2cRBuf + 3)
-            else tpdBadReports <- tpdBadReports + 1
+            let id = kRd8 ctl.ReadBuffer 2<bytes>
+            if id = s.TouchId then tpdTouchReport s (kAdd ctl.ReadBuffer 3<bytes>)
+            else s.BadReports <- s.BadReports + 1
             1
 
-let tpdDrain () =
+let tpdDrain (s: HidState) =
     let mutable more = 1
     let mutable g = 0
     while more = 1 && g < 64 do
-        inputBackoff ()
-        more <- tpdReadInput ()
+        inputBackoff s.Outputs
+        more <- tpdReadInput s
         g <- g + 1
-    tpdIrqDone ()
+    tpdIrqDone s.Device
 
 // --- bring-up -----------------------------------------------------------------
-let tpdRes () =
+let tpdRes (s: HidState) =
     // units per mm from the X logical/physical range (unit cm, exponent -1/-2)
-    if xPhys <= 0 then 0
-    elif xExp = -2 then (xMax * 10) / xPhys
-    elif xExp = -1 then xMax / xPhys
+    if s.PhysicalX <= 0 then 0
+    elif s.Exponent = -2 then (s.MaxX * 10) / s.PhysicalX
+    elif s.Exponent = -1 then s.MaxX / s.PhysicalX
     else 0
 
-let tpdReportLayout () =
+let tpdReportLayout (s: HidState) =
     putS "[TPD] report: touch id="
-    putd touchId
-    putS " fingers="
-    putd fingers
+    putd s.TouchId
+    putS " s.Fingers="
+    putd s.Fingers
     putS " x-max="
-    putd xMax
+    putd s.MaxX
     putS " y-max="
-    putd yMax
+    putd s.MaxY
     putS " res="
-    putd (tpdRes ())
+    putd (tpdRes s)
     putS " contact-count@"
-    putd ccOff
+    putd s.CountOff
     putS " button@"
-    putd btnOff
+    putd s.ButtonOff
     putS " input-mode-feature="
-    putd inputModeId
+    putd s.InputModeId
     putS " contact-max-feature="
-    putd contactMaxId
+    putd s.ContactMaxId
     nl ()
 
-let tpdHidReport () =
+let tpdHidReport (s: HidState) =
     putS "[TPD] HID descriptor @0x"
-    putx16 tpdDescReg
+    putx16 s.Device.Config.DescriptorReg
     putS ": "
-    putx16 hidVid
+    putx16 s.Vendor
     putc 58
-    putx16 hidPid
+    putx16 s.Product
     putS " v"
-    putx16 hidVer
+    putx16 s.Version
     putS " rdesc="
-    putd hidRdLen
+    putd (int s.ReportLength)
     putS " max-input="
-    putd hidMaxIn
+    putd (int s.InputLength)
     putS " cmd=0x"
-    putx16 hidCmdReg
+    putx16 s.CommandReg
     putS " data=0x"
-    putx16 hidDataReg
+    putx16 s.DataReg
     nl ()
 
 // RESET and its completion: an empty input report with the interrupt
-let tpdResetHandshake () =
-    let _ = hidSetPower 1
-    delayUs 1000
-    let r = hidReset ()
-    tpdUnmask ()
-    let w = tpdWaitIrq 1000
-    let e = tpdReadInput ()
-    tpdIrqDone ()
+let tpdResetHandshake (s: HidState) =
+    let _ = hidSetPower s 1
+    spinUs 1000L<us>
+    let r = hidReset s
+    tpdUnmask s.Device
+    let w = tpdWaitIrq s.Device 1000L<ms>
+    let e = tpdReadInput s
+    tpdIrqDone s.Device
     putS "[TPD] reset: cmd="
     putd r
     putS " irq="
@@ -728,158 +742,167 @@ let tpdResetHandshake () =
     if e = 0 then putS "ok" else putS "MISSING"
     nl ()
 
-let tpdLoadRdesc () =
-    hidRdesc <- pageAllocContiguous 2
-    i2cRBuf <- hidRdesc
-    let r = hidRegRead hidRdReg hidRdLen
-    i2cRBuf <- hidInBuf
-    if r = 0 then
-        hidParse hidRdesc hidRdLen
-        1
+let tpdLoadRdesc (s: HidState) =
+    let ctl = s.Device.Controller
+    let r = i2cReadRegister ctl s.Device.Config.Address s.ReportReg s.ReportLength
+    if r = 0 then hidParse s ctl.ReadBuffer (int s.ReportLength)
+    r = 0
+
+let tpdContactMax (s: HidState) =
+    if s.ContactMaxId >= 0 then
+        let r = hidGetFeature s s.ContactMaxId 8<bytes>
+        if r = 0 then getBits (kAdd s.Device.Controller.ReadBuffer 3<bytes>) s.ContactMaxOff s.ContactMaxSize else 0
     else 0
 
-let tpdContactMax () =
-    if contactMaxId >= 0 then
-        let r = hidGetFeature contactMaxId 8
-        if r = 0 then getBits (i2cRBuf + 3) contactMaxOff contactMaxSize else 0
-    else 0
-
-let tpdSetPtpMode () =
-    if inputModeId >= 0 then
-        i2cWBuf.[9] <- 3
-        let r = hidSetFeature inputModeId 1
+let tpdSetPtpMode (s: HidState) =
+    if s.InputModeId >= 0 then
+        s.Device.Controller.WriteBuffer.[9] <- 3
+        let r = hidSetFeature s s.InputModeId 1<bytes>
         putS "[TPD] input mode -> PTP (feature "
-        putd inputModeId
+        putd s.InputModeId
         putS "): "
         putd r
         nl ()
 
 let tpdInit () =
-    tpdDiscover ()
-    lpssWantDevfn <- tpdCtrlDevfn
-    if lpssI2cStart () = 0 then 0
-    elif tpdAcpiVia = 3 then 2      // ELAN native protocol: elan_i2c.fs takes over
+    let config = tpdDiscover ()
+    // An AMDI0010 controller named by the resource source, else PCI LPSS.
+    let ctl =
+        match amdI2cStart config.ControllerSourceEnd with
+        | Some c -> Some c
+        | None -> lpssI2cStart config.ControllerDevfn
+    match ctl with
+    | Some c ->
+        Some { Controller = c; Config = config; Irq = 0<irqwait>; AwaitIrq = Never
+               RouteReg = 0<regoff>; Route = 0; IrqCount = 0 }
+    | None -> None
+
+let tpdInitHid (d: TouchpadDevice) outputs =
+    let s = hidState d outputs
+    if hidFindDesc s = 0 then
+        putS "[TPD] no HID-over-I2C descriptor found\n"
+        None
     else
-        hidInBuf <- i2cRBuf
-        if hidFindDesc () = 0 then
-            putS "[TPD] no HID-over-I2C descriptor found\n"
-            0
+        tpdHidReport s
+        tpdIrqSetup d
+        tpdResetHandshake s
+        if not (tpdLoadRdesc s) then
+            putS "[TPD] report descriptor read failed\n"
+            None
         else
-            tpdHidReport ()
-            tpdIrqSetup ()
-            tpdResetHandshake ()
-            if tpdLoadRdesc () = 0 then
-                putS "[TPD] report descriptor read failed\n"
-                0
-            else
-                tpdReportLayout ()
-                let cmax = tpdContactMax ()
-                tpdDevId <- inputDevRegister 1 xMax yMax (tpdRes ()) (tpdRes ()) cmax
-                putS "[TPD] touchpad registered as input device "
-                putd tpdDevId
-                putS " max-contacts="
-                putd cmax
-                nl ()
-                tpdSetPtpMode ()
-                1
+            tpdReportLayout s
+            let cmax = tpdContactMax s
+            putS "[TPD] touchpad registered as input device 5"
+            putS " max-contacts="
+            putd cmax
+            nl ()
+            tpdSetPtpMode s
+            Some s
 
-let tpdStatus () =
+let tpdStatus (s: HidState) =
     putS "[TPD] status: frames="
-    putd tpdFrames
+    putd s.Frames
     putS " irqs="
-    putd tpdIrqCount
+    putd s.Device.IrqCount
     putS " empty="
-    putd tpdEmpty
+    putd s.Empty
     putS " other-reports="
-    putd tpdBadReports
+    putd s.BadReports
     putS " i2c xfers="
-    putd i2cXfers
+    putd s.Device.Controller.Transfers
     putS " aborts="
-    putd i2cAborts
+    putd s.Device.Controller.Aborts
     putS " timeouts="
-    putd i2cTimeouts
+    putd s.Device.Controller.Timeouts
     putS " dropped="
-    putd (inputDroppedAll ())
+    putd s.InputDrops
     nl ()
-
 // --- input monitor: the pointer queue as [INPUT] log lines ---------------------
-let monX : int[] = Array.zeroCreate 16
-let monY : int[] = Array.zeroCreate 16
-let monTip : int[] = Array.zeroCreate 16
-let monCid : int[] = Array.zeroCreate 16
-let mutable monN = 0
-let mutable monBtn = 0
-let mutable monFrames = 0
-let mutable monSlot = 0
+type InputMonitor =
+    { X: int[]
+      Y: int[]
+      Tip: int[]
+      ContactId: int[]
+      mutable Count: int
+      mutable Button: int
+      mutable Frames: int
+      mutable Slot: int
+      SlotContactId: int[]
+      mutable Current: int }
 
-let monPrintFrame (dev: int) =
+let private inputMonitor () : InputMonitor =
+    { X = Array.zeroCreate 16
+      Y = Array.zeroCreate 16
+      Tip = Array.zeroCreate 16
+      ContactId = Array.zeroCreate 16
+      Count = 0
+      Button = 0
+      Frames = 0
+      Slot = 0
+      SlotContactId = Array.zeroCreate 16
+      Current = -1 }
+
+let monPrintFrame (s: InputMonitor) (dev: int) =
     putS "[INPUT] dev="
     putd dev
     putS " n="
-    putd monFrames
+    putd s.Frames
     putS " contacts="
     let mutable i = 0
-    while i < monN do
+    while i < s.Count do
         if i > 0 then putc 44
-        putd monCid.[i]
+        putd s.ContactId.[i]
         putc 58
-        putd monTip.[i]
+        putd s.Tip.[i]
         putc 58
-        putd monX.[i]
+        putd s.X.[i]
         putc 58
-        putd monY.[i]
+        putd s.Y.[i]
         i <- i + 1
     putS " btn="
-    putd monBtn
+    putd s.Button
     nl ()
-    monFrames <- monFrames + 1
-    monN <- 0
+    s.Frames <- s.Frames + 1
+    s.Count <- 0
 
 // evdev MT protocol B back to one entry per reported contact, in report order
-let monSlotCid : int[] = Array.zeroCreate 16
-let mutable monCur = -1
-
-let monAbs (code: int) (v: int) =
+let monAbs (s: InputMonitor) (code: int) (v: int) =
     if code = ABS_MT_SLOT then
-        if monN < 16 && v >= 0 && v < 16 then
-            monCur <- monN
-            monCid.[monN] <- monSlotCid.[v]
-            monTip.[monN] <- 0
-            monX.[monN] <- 0
-            monY.[monN] <- 0
-            monN <- monN + 1
-            monSlot <- v
-        else monCur <- -1
-    elif monCur >= 0 then
+        if s.Count < 16 && v >= 0 && v < 16 then
+            s.Current <- s.Count
+            s.ContactId.[s.Count] <- s.SlotContactId.[v]
+            s.Tip.[s.Count] <- 0
+            s.X.[s.Count] <- 0
+            s.Y.[s.Count] <- 0
+            s.Count <- s.Count + 1
+            s.Slot <- v
+        else s.Current <- -1
+    elif s.Current >= 0 then
         if code = ABS_MT_TRACKING_ID then
             if v >= 0 then
-                monSlotCid.[monSlot] <- v
-                monCid.[monCur] <- v
-                monTip.[monCur] <- 1
-            else monTip.[monCur] <- 0
-        elif code = ABS_MT_POSITION_X then monX.[monCur] <- v
-        elif code = ABS_MT_POSITION_Y then monY.[monCur] <- v
+                s.SlotContactId.[s.Slot] <- v
+                s.ContactId.[s.Current] <- v
+                s.Tip.[s.Current] <- 1
+            else s.Tip.[s.Current] <- 0
+        elif code = ABS_MT_POSITION_X then s.X.[s.Current] <- v
+        elif code = ABS_MT_POSITION_Y then s.Y.[s.Current] <- v
 
-let monEvent (ev: int[]) =
-    let w0 = ev.[0]
+let monEvent (s: InputMonitor) (ev: InputEvent) =
+    let w0 = ev.Header
     let kind = inputKind w0
-    if kind = INPUT_ABS then monAbs (inputCode w0) ev.[1]
+    if kind = INPUT_ABS then monAbs s (inputCode w0) ev.Value
     elif kind = INPUT_BTN then
-        if inputCode w0 = 0 then monBtn <- ev.[1]
+        if inputCode w0 = 0 then s.Button <- ev.Value
     elif kind = INPUT_SYN then
-        monPrintFrame (inputDev w0)
-        monCur <- -1
+        monPrintFrame s (inputDev w0)
+        s.Current <- -1
 
-let inputMonProc (ring: int) =
-    let ev : int[] = Array.zeroCreate 3
-    let mutable quiet = 0
-    while quiet < 4000 do
-        if inputRead ring ev (ms 10) = 0 then quiet <- quiet + 1
-        else
-            monEvent ev
-            quiet <- 0
-    putS "[INPUT] monitor done frames="
-    putd monFrames
-    putS " dropped="
-    putd (inputDropped ring)
-    nl ()
+let inputMonProc (rx: RecvEndpoint) =
+    let s = inputMonitor ()
+    let ev = { Header = 0; Value = 0; Timestamp = 0L<tsc> }
+    let mutable open_ = true
+    while open_ do
+        if inputRead rx ev deadlineNever = 1 then monEvent s ev
+        else open_ <- false
+    if s.Frames > 0 then
+        putS "[INPUT] monitor done frames="; putd s.Frames; nl ()

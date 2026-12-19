@@ -11,17 +11,11 @@ module Raw
 // lint (scripts/check_hw_abstraction.sh) fails any other use, and the host
 // build (RB6) makes it a compile error: its Raw is internal to the layer.
 //
-// Addresses and 64-bit words are int64 here. `word` turns them into the type
-// the intrinsics take: int under fsc's default prelude (64-bit int there),
-// int64 under the int32 preludes (fsc --int32, rbt), which define ADDR64.
+// Addresses and machine words use int64 at the intrinsic boundary.
 // Interface: docs/handoff/RC/layer/v1/raw.fsi.
 // ============================================================================
 
-#if ADDR64
 let word (x: int64) : int64 = x
-#else
-let word (x: int64) : int = int x
-#endif
 
 // ---- memory ----
 let rd8 (a: int64) : int = ptrRead8 (word a)
@@ -83,3 +77,70 @@ let ltr (sel: int) = cpuLtr sel
 // ---- runtime (rt.fs and stubs.fs only) ----
 let objAddr (x: 'a) : int64 = int64 (objAddr x)
 let processSwitch (save: int64) (load: int64) (ctx: int64) = processSwitch (word save) (word load) (word ctx)
+let ctxBase () : int64 = int64 (ctxSelfAddr ())
+let ctxRead64 (off: int) : int64 = int64 (ctxRead64 off)
+let ctxWrite64 (off: int) (v: int64) = ctxWrite64 off (word v)
+
+// ---- rbt native-host runtime (rt.fs and stubs.fs only; track RB3) ----
+/// rt_proc_entry / rt_closure_entry code addresses.
+let procEntryAddr () : int64 = procEntryAddr ()
+let closureEntryAddr () : int64 = closureEntryAddr ()
+/// A 28-byte arg-shifting thunk at dst entering rt_closure_entry with record {ctx; root index}.
+let closureThunkWrite (dst: int64) (record: int64) = closureThunkWrite dst record
+/// Raw machine code at `code`, SysV (RDI, RSI, RDX -> RAX). Must not re-enter the calling heap.
+let callRaw1 (code: int64) (a: int64) : int64 = rtCallRaw1 code a
+let callRaw2 (code: int64) (a: int64) (b: int64) : int64 = rtCallRaw2 code a b
+let callRaw3 (code: int64) (a: int64) (b: int64) (c: int64) : int64 = rtCallRaw3 code a b c
+/// The current heap's strong root table.
+let rootSet (index: int64) (v: 'a) = rtRootSet index v
+let rootClear (index: int64) = rtRootSet index 0L
+let rootGet<'a> (index: int64) : 'a = rtRootGet index
+/// Cleaner on owner (cookie into the fired list when it dies); 1, or 0 when the table is full.
+let cleanerAdd (owner: 'a) (cookie: int64) : int64 = rtCleanerAdd owner cookie
+/// Collect the current heap now; returns the live bytes.
+let gcCollect () : int64 = rtGcCollect ()
+/// Lay out a heap window; returns its ctx.
+let heapWindowInit (start: int64) (total: int64) (permSrc: int64) (permBytes: int64) (cleanerCap: int64) (roots: int64) : int64 =
+    rtHeapWindowInit start total permSrc permBytes cleanerCap roots
+/// Copy root (+ the module record restricted to slotSet; 0 = all) into the heap of dstCtx; the
+/// copy's ref there, 0 when it does not fit.
+let copyGraph (root: 'a) (dstCtx: int64) (slotSet: int64) : int64 = rtCopyGraph root dstCtx 0L slotSet
+/// The module slot set the front end passes with the [<HeapEntry>] argument f (forwarded by the caller).
+let heapEntrySlots ([<RcAttrs.HeapEntry>] f: 'a -> unit) : int64 = heapEntrySlots f
+
+// ---- scratch memory (tests and early boot, where no page allocator exists) ----
+// Raw zeroed bytes, never freed; 0 when unavailable. The memory lives in the calling heap and must not move:
+// use it only where that heap never collects (kernel PID 0, the JIT-mode layer tests). Requests of a page or
+// more are page-aligned, smaller ones 16-byte aligned. This is the only code that knows where an array's data
+// starts; everything else asks for scratch through addr.fs kScratch.
+// rbt: one region of its own pages, handed over once at boot (rt.fs rtMemoryInit:
+// 256 KiB from the page allocator); 0 before that and in hosts without it (the JIT-mode layer tests).
+// Zeroed when handed over, bump-allocated, never freed. Its top word is a canary (scratchCanaryOk, checked
+// by rt.fs at every switch) as a backup against a scratch user writing past its block. Statics are shared
+// by all heaps (rbt __rbt_statics), which this single global region needs; not SMP-safe (boot/tests only).
+let scratchCanary = 0x5C2A7C40CA4A2E5L
+let mutable scratchBase = 0L
+let mutable scratchNext = 0L
+let mutable scratchEnd = 0L
+/// Hand the scratch its region (once; later calls are ignored).
+let scratchInit (regionBase: int64) (bytes: int64) : unit =
+    if scratchBase = 0L && regionBase <> 0L && bytes >= 4096L then
+        let mutable i = 0L
+        while i < bytes do
+            wr64 (regionBase + i) 0L
+            i <- i + 8L
+        wr64 (regionBase + bytes - 8L) scratchCanary
+        scratchNext <- regionBase
+        scratchEnd <- regionBase + bytes - 16L
+        scratchBase <- regionBase
+let scratch (bytes: int) : int64 =
+    if scratchBase = 0L || bytes <= 0 then 0L
+    else
+        let align = if bytes >= 4096 then 4096L else 16L
+        let p = (scratchNext + align - 1L) &&& ~~~(align - 1L)
+        if p + int64 bytes > scratchEnd then 0L
+        else
+            scratchNext <- p + int64 bytes
+            p
+/// false when something wrote past the scratch region (its top-word canary is broken).
+let scratchCanaryOk () : bool = scratchBase = 0L || rd64 (scratchEnd + 8L) = scratchCanary

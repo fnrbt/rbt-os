@@ -1,0 +1,13 @@
+LIBRARY user32.dll
+EXPORTS
+    RegisterClassW
+    CreateWindowExW
+    GetMessageW
+    DispatchMessageW
+    DefWindowProcW
+    BeginPaint=NtUserBeginPaint
+    FillRect
+    EndPaint=NtUserEndPaint
+    InvalidateRect=NtUserInvalidateRect
+    DestroyWindow=NtUserDestroyWindow
+    PostQuitMessage

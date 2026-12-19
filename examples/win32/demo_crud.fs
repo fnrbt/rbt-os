@@ -1,232 +1,176 @@
-/// 7GUIs Task 5 — CRUD — written the VB6 way against the forms layer:
-/// a filter box, a name list, Name/Surname fields, Create/Update/Delete,
-/// a menu bar and a status bar. Records are runtime data (user-typed
-/// strings), stored in a VirtualAlloc arena of fixed 64-byte slots:
-///   [0..3] used flag   [4..31] name (NUL-term)   [32..63] surname
-/// The list is refreshed by an effect watching a data-version signal, and
-/// the status bar entry count rides a second signal — change notification
-/// flows through the reactive graph, the data lives in the arena.
+/// 7GUIs Task 5 — a contact list with live surname-prefix filtering,
+/// Create/Update/Delete, and File menu actions with last-document restoration.
 [<AutoOpen>]
 module DemoCrud
 
-// ---- data arena ----
-let arena = win32Call4 W32_VirtualAlloc 0 65536 0x3000 4   // COMMIT|RESERVE, RW
-let maxRecs = 64
-let recPtr (i: int) : int = arena + i * 64
-let rowSlot (r: int) : int = ptrRead32 (arena + 8192 + r * 4)
-let setRowSlot (r: int) (s: int) : unit = ptrWrite32 (arena + 8192 + r * 4) s
-let filterBuf = arena + 12288
-let composeBuf = arena + 12352
-let statusBuf = arena + 12432
+open System
+open System.Buffers.Binary
+open System.IO
+open System.Text
 
-let copyZ (src: int) (dst: int) (maxn: int) : unit =
-    let mutable i = 0
-    let mutable go = true
-    while go do
-        let c = ptrRead8 (src + i)
-        if c <> 0 && i < maxn - 1 then
-            ptrWrite8 (dst + i) c
-            i <- i + 1
-        else go <- false
-    ptrWrite8 (dst + i) 0
+// Keep the original .dat format: 64 slots of 64 bytes, with a little-endian
+// used flag followed by 28-byte name and 32-byte surname (NUL-terminated ANSI).
+let private slotSize = 64
+let private capacity = 64
+let private documentSize = slotSize * capacity
 
-/// Does s start with the (NUL-terminated) prefix at pfx?
-let prefixOk (pfx: int) (s: int) : bool =
-    let mutable i = 0
-    let mutable ok = true
-    let mutable go = true
-    while go do
-        let c = ptrRead8 (pfx + i)
-        if c = 0 then go <- false
-        elif ptrRead8 (s + i) <> c then
-            ok <- false
-            go <- false
-        else i <- i + 1
-    ok
+let private fieldBytes (bytes: byte[]) offset width =
+    let field = ReadOnlySpan<byte>(bytes, offset, width)
+    let endOfText = field.IndexOf 0uy
+    if endOfText < 0 then field else field.Slice(0, endOfText)
 
-/// "Surname, Name" for the list row.
-let composeRow (slot: int) : int =
-    let mutable o = 0
-    let mutable i = 0
-    let mutable go = true
-    while go do
-        let c = ptrRead8 (recPtr slot + 32 + i)
-        if c <> 0 then
-            ptrWrite8 (composeBuf + o) c
-            o <- o + 1
-            i <- i + 1
-        else go <- false
-    ptrWrite8 (composeBuf + o) 44       // ','
-    ptrWrite8 (composeBuf + o + 1) 32
-    o <- o + 2
-    i <- 0
-    go <- true
-    while go do
-        let c = ptrRead8 (recPtr slot + 4 + i)
-        if c <> 0 then
-            ptrWrite8 (composeBuf + o) c
-            o <- o + 1
-            i <- i + 1
-        else go <- false
-    ptrWrite8 (composeBuf + o) 0
-    composeBuf
+let run () =
+    let encoding =
+        match CodePagesEncodingProvider.Instance.GetEncoding(0) with
+        | null -> Encoding.UTF8
+        | ansi -> ansi
+    let encoder = encoding.GetEncoder()
+    let data = Array.zeroCreate<byte> documentSize
+    let filter = Array.zeroCreate<byte> 30
+    let rowSlots = Array.zeroCreate<int> capacity
+    let mutable filterLength = 0
 
-let readEdit (ed: int) (dst: int) (maxn: int) : unit =
-    let _ = win32Call3 W32_GetWindowTextA ed dst maxn
-    ()
+    let storeText (buffer: byte[]) offset width (text: string) =
+        let field = buffer.AsSpan(offset, width)
+        field.Clear()
+        encoder.Reset()
+        let mutable charsUsed = 0
+        let mutable bytesUsed = 0
+        let mutable completed = false
+        encoder.Convert(text.AsSpan(), field.Slice(0, width - 1), true, &charsUsed, &bytesUsed, &completed)
+        bytesUsed
 
-let findFree () : int =
-    let mutable i = 0
-    let mutable slot = -1
-    while i < maxRecs do
-        if slot < 0 && ptrRead32 (recPtr i) = 0 then slot <- i
-        i <- i + 1
-    slot
+    let inUse slot = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(slot * slotSize, 4)) = 1
+    let markSlot slot used = BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(slot * slotSize, 4), used)
+    let name slot = encoding.GetString(fieldBytes data (slot * slotSize + 4) 28)
+    let surname slot = encoding.GetString(fieldBytes data (slot * slotSize + 32) 32)
+    let writeContact slot first last =
+        storeText data (slot * slotSize + 4) 28 first |> ignore
+        storeText data (slot * slotSize + 32) 32 last |> ignore
+        markSlot slot 1
 
-/// Repopulate the list from the arena through the filter; returns the count.
-let refreshList (lst: int) : int =
-    let _ = sendMsg lst 0x184 0 0                       // LB_RESETCONTENT
-    let mutable row = 0
-    let mutable i = 0
-    while i < maxRecs do
-        if ptrRead32 (recPtr i) = 1 && prefixOk filterBuf (recPtr i + 32) then
-            let _ = sendMsg lst 0x180 0 (composeRow i)  // LB_ADDSTRING
-            setRowSlot row i
-            row <- row + 1
-        i <- i + 1
-    row
+    let mutable lastPath = ""
+    let iniName = Path.GetFullPath "crud.ini"
+    let rememberPath path =
+        lastPath <- path
+        iniWrite iniName "crud" "LastFile" path |> ignore
 
-let seed (i: int) (nm: string) (sn: string) : unit =
-    ptrWrite32 (recPtr i) 1
-    copyZ (strData nm) (recPtr i + 4) 28
-    copyZ (strData sn) (recPtr i + 32) 32
+    let readDoc path =
+        try
+            use stream = File.OpenRead path
+            let document = Array.zeroCreate<byte> documentSize
+            if stream.ReadAtLeast(document.AsSpan(), document.Length, false) = document.Length then
+                document.CopyTo(data, 0)
+                true
+            else
+                false
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException -> false
 
-// ---- reactive plumbing: data version -> list refresh -> entry count ----
-let dataVer = createSignal 0
-let count = createSignal 0
-let bump () = set dataVer (get dataVer + 1)
+    let saveDoc path =
+        try
+            File.WriteAllBytes(path, data)
+            rememberPath path
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException -> ()
 
-// ---- document persistence: the 4 KB slot region IS the file format ----
-let lastPath = arena + 12500          // remembered document path (260 bytes)
-let iniName = ".\\crud.ini"
+    let dataVersion = createSignal 0
+    let count = createSignal 0
+    let bump () = set dataVersion (get dataVersion + 1)
+    let frm = newForm "Contacts - F#/.NET (7GUIs CRUD)" 440 420
+    let contactsDescription = "Contacts (*.dat)"
+    let contactsPattern = "*.dat"
+    let saveAs () =
+        saveFileDlg frm contactsDescription contactsPattern "dat" |> Option.iter saveDoc
 
-let rememberPath (p: int) : unit =
-    copyZ p lastPath 260
-    iniWritePtr iniName "crud" "LastFile" lastPath
-
-let saveDoc (p: int) : unit =
-    if fileWrite p arena 4096 then rememberPath p
-
-let loadDoc (p: int) : unit =
-    if fileRead p arena 4096 > 0 then
-        rememberPath p
-        bump ()
-
-// ---- the form ----
-let frm = newForm "Contacts - fsc forms (7GUIs CRUD)" 440 420
-
-let _ =
     menuBar frm
-    let mFile = menu frm "&File"
-    menuItemA mFile "&Open...\tCtrl+O" 79 (fun () ->
-        let p = openFileDlg frm "Contacts (*.dat)" "*.dat" "dat"
-        if p <> 0 then loadDoc p)
-    menuItemA mFile "&Save\tCtrl+S" 83 (fun () ->
-        if ptrRead8 lastPath <> 0 then saveDoc lastPath
-        else
-            let p = saveFileDlg frm "Contacts (*.dat)" "*.dat" "dat"
-            if p <> 0 then saveDoc p)
-    menuItem mFile "Save &As..." (fun () ->
-        let p = saveFileDlg frm "Contacts (*.dat)" "*.dat" "dat"
-        if p <> 0 then saveDoc p)
-    menuSep mFile
-    menuItem mFile "E&xit" (fun () -> quitApp ())
-    let mHelp = menu frm "&Help"
-    menuItem mHelp "&About..." (fun () ->
-        msgBox frm "About Contacts" "A 7GUIs CRUD written like a VB6 form: compiled F#, raw Win32, no runtime.")
+    let fileMenu = menu frm "&File"
+    menuItemA fileMenu "&Open...\tCtrl+O" 79 (fun () ->
+        openFileDlg frm contactsDescription contactsPattern "dat"
+        |> Option.iter (fun path ->
+            if readDoc path then
+                rememberPath path
+                bump ()))
+    menuItemA fileMenu "&Save\tCtrl+S" 83 (fun () ->
+        if lastPath = "" then saveAs () else saveDoc lastPath)
+    menuItem fileMenu "Save &As..." saveAs
+    menuSep fileMenu
+    menuItem fileMenu "E&xit" quitApp
+    let helpMenu = menu frm "&Help"
+    menuItem helpMenu "&About..." (fun () ->
+        msgBox frm "About Contacts" "A 7GUIs CRUD written like a VB6 form, using F# and native Win32 controls.")
     menuDone frm
 
-let _ = (frm.labelW <- 70)
-
-let filterEd = textBoxOn frm "Filter prefix:" (fun self ->
-    readEdit self filterBuf 30
-    bump ())
-
-let _ = spacer frm
-
-// right column first so the list handler below can capture the edits
-let top = colStart frm
-let _ = colRight frm 190 top
-let nameEd = textBox frm "Name:"
-let surEd = textBox frm "Surname:"
-let rightBot = frm.cy
-
-let _ = colLeft frm 190 top
-let lst = listBox frm 8 (fun self ->
-    let row = lbSel self
-    if row >= 0 then
-        let slot = rowSlot row
-        setTextPtr nameEd (recPtr slot + 4)
-        setTextPtr surEd (recPtr slot + 32))
-let leftBot = frm.cy
-let _ = colEnd frm (if leftBot > rightBot then leftBot else rightBot)
-
-let _ = spacer frm
-let _ = button frm "&Create" (fun _ ->
-    let slot = findFree ()
-    if slot >= 0 then
-        readEdit nameEd (recPtr slot + 4) 28
-        readEdit surEd (recPtr slot + 32) 32
-        ptrWrite32 (recPtr slot) 1
+    frm.labelW <- 70
+    textBoxOn frm "Filter prefix:" (fun self ->
+        filterLength <- storeText filter 0 filter.Length (getText self)
         bump ())
-let _ = button frm "&Update" (fun _ ->
-    let row = lbSel lst
-    if row >= 0 then
-        let slot = rowSlot row
-        readEdit nameEd (recPtr slot + 4) 28
-        readEdit surEd (recPtr slot + 32) 32
-        bump ())
-let _ = button frm "&Delete" (fun _ ->
-    let row = lbSel lst
-    if row >= 0 then
-        ptrWrite32 (recPtr (rowSlot row)) 0
-        setText nameEd ""
-        setText surEd ""
-        bump ())
-let _ = endRow frm
+    |> ignore
+    spacer frm
 
-let _ = statusBar frm "0 entries"
+    // Lay out the right column first so the list handler can fill its edits.
+    let top = colStart frm
+    colRight frm 190 top
+    let nameEd = textBox frm "Name:"
+    let surnameEd = textBox frm "Surname:"
+    let rightBottom = frm.cy
 
-// seed before the effects run their initial pass
-let _ =
-    seed 0 "Hans" "Emil"
-    seed 1 "Max" "Mustermann"
-    seed 2 "Roman" "Tisch"
+    colLeft frm 190 top
+    let list = listBox frm 8 (fun self ->
+        let row = lbSel self
+        if row >= 0 then
+            let slot = rowSlots[row]
+            setText nameEd (name slot)
+            setText surnameEd (surname slot))
+    colEnd frm (max frm.cy rightBottom)
 
-let _ = createEffect (fun () ->
-    let _ = get dataVer
-    set count (refreshList lst))
+    let storeEdits slot =
+        writeContact slot (getText nameEd) (getText surnameEd)
+        bump ()
 
-let _ = createEffect (fun () ->
-    let n = get count
-    let p = writeDigits statusBuf 0 n
-    // " entries"
-    ptrWrite8 (statusBuf + p) 32
-    ptrWrite8 (statusBuf + p + 1) 101
-    ptrWrite8 (statusBuf + p + 2) 110
-    ptrWrite8 (statusBuf + p + 3) 116
-    ptrWrite8 (statusBuf + p + 4) 114
-    ptrWrite8 (statusBuf + p + 5) 105
-    ptrWrite8 (statusBuf + p + 6) 101
-    ptrWrite8 (statusBuf + p + 7) 115
-    ptrWrite8 (statusBuf + p + 8) 0
-    setStatusPtr frm statusBuf)
+    spacer frm
+    button frm "&Create" (fun _ ->
+        let mutable slot = 0
+        while slot < capacity && inUse slot do slot <- slot + 1
+        if slot < capacity then storeEdits slot)
+    |> ignore
+    button frm "&Update" (fun _ ->
+        let row = lbSel list
+        if row >= 0 then storeEdits rowSlots[row])
+    |> ignore
+    button frm "&Delete" (fun _ ->
+        let row = lbSel list
+        if row >= 0 then
+            markSlot rowSlots[row] 0
+            setText nameEd ""
+            setText surnameEd ""
+            bump ())
+    |> ignore
+    endRow frm
+    statusBar frm "0 entries" |> ignore
 
-// reopen the last document (remembered in crud.ini), like a real app
-let _ =
-    let n = iniRead iniName "crud" "LastFile" lastPath 260
-    if n > 0 then
-        if fileRead lastPath arena 4096 > 0 then bump ()
+    writeContact 0 "Hans" "Emil"
+    writeContact 1 "Max" "Mustermann"
+    writeContact 2 "Roman" "Tisch"
 
-let _ = fitForm frm
-runForm ()
+    let previousPath = iniValue iniName "crud" "LastFile"
+    if previousPath <> "" && readDoc previousPath then lastPath <- previousPath
+
+    createEffect (fun () ->
+        get dataVersion |> ignore
+        sendMsg list 0x184 0 0n |> ignore // LB_RESETCONTENT
+        let prefix = ReadOnlySpan<byte>(filter, 0, filterLength)
+        let mutable row = 0
+        for slot = 0 to capacity - 1 do
+            if inUse slot && (fieldBytes data (slot * slotSize + 32) 32).StartsWith(prefix) then
+                lbAdd list $"{surname slot}, {name slot}"
+                rowSlots[row] <- slot
+                row <- row + 1
+        set count row)
+    |> ignore
+    createEffect (fun () -> setStatus frm $"{get count} entries") |> ignore
+
+    fitForm frm
+    runForm ()

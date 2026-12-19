@@ -1,22 +1,36 @@
 #!/usr/bin/env bash
-# Claimed wave test (track T): the touchpad OS driver (os/acpi_scan, lpss_i2c,
-# pch_gpio, i2c_hid; input events through os/input.fs rings) as listed in
-# os/files.txt and started by os/kernel.fs.  Builds the EFI from the list,
-# then multi --mode os touchpad on q35 (gpio and apic interrupt wiring) and
-# pc (gpio).  Run outputs under fakehid/runs; never uses /tmp.
-set -uo pipefail
+# Native OS laptop input matrix. Exercise the touchpad and EC together so
+# lid/hotkey reports cannot masquerade as frames from the touchpad.
+set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+if [[ -z ${B_PINNED:-} ]]; then
+    export WORKDIR="$(realpath -m "${WORKDIR:-$ROOT/fakehid/runs/wave-input-$$}")"
+    export B_SNAPSHOT="${B_SNAPSHOT:+$B_SNAPSHOT }fakehid/osdev"
+    export B_PINS='qemu efi native:fakehid/Native native:fakehid/NativeEc native:fakefch/Native nonative'
+    export B_QEMU=source B_NATIVE=source B_STRICT=1
+    exec "$ROOT/tools/build/b" run bash fakehid/osdev/wave_test.sh
+fi
+
 cd "$ROOT"
-G=fakehid/runs/wave-tp-$$
-mkdir -p "$G"
-EFI=$(fakehid/osdev/build_efi.sh | tail -n 1)
-[[ -r "$EFI" ]] || { echo "wave_test: EFI build failed"; exit 1; }
+unset OS_EFI
+base="${WORKDIR:-$ROOT/fakehid/runs}"
+mkdir -p "$base"
+G=$(mktemp -d "$base/matrix-XXXXXXXX")
 rc=0
-for spec in "q35 touchpad:gpio" "q35 touchpad:apic" "pc touchpad:gpio"; do
-    set -- $spec
-    W="$ROOT/$G/run-$1-${2#touchpad:}"
-    OS_EFI="$EFI" WORKDIR="$W" harness/multi/multi.sh --mode os --machine "$1" "$2" >"$W.out" 2>&1 || rc=1
-    grep -E '^os +touchpad|^MULTI' "$W.out"
-done
+run_leg() {
+    local w="$G/$1" machine=$2
+    shift 2
+    if WORKDIR="$w" harness/multi/multi.sh --mode os --require-all --machine "$machine" "$@" | tee "$w.out"; then
+        tools/build/b slim "$w" --pass
+    else
+        rc=1
+    fi
+}
+run_leg q35-gpio q35 touchpad:gpio ec
+run_leg q35-apic q35 touchpad:apic
+run_leg pc-gpio pc touchpad:gpio ec
+run_leg pc-elan pc elan:gpio ec
+run_leg q35-picasso q35 amdfch:picasso
+run_leg pc-cezanne pc amdfch:cezanne ec
 echo "rc=$rc" >"$G/result.txt"
-exit $rc
+exit "$rc"

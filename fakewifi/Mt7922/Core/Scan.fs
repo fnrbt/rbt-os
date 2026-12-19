@@ -37,6 +37,8 @@ type Scanner(opts: MtOptions, clock: IDeviceClock, fw: Firmware, radio: Radio, m
     let mutable seqCtl = 0
     let mutable scans = 0
     let mutable probesSent = 0
+    let mutable probes6g = 0          // probe requests sent on 6 GHz (PSC only)
+    let mutable passive6g = 0         // non-PSC 6 GHz channel visits (passive)
     // scheduled scan
     let mutable schedReq : ScanReq option = None
     let mutable schedMatch : byte[] list = []
@@ -147,19 +149,29 @@ type Scanner(opts: MtOptions, clock: IDeviceClock, fw: Firmware, radio: Radio, m
                 let chan = Channel.make band ch
                 radio.SetScanChannel(Some chan)
                 let flags = radio.ChanFlags(band, ch)
-                let passive = not req.Active || flags &&& 2u <> 0u || flags &&& 8u <> 0u
-                let dwell = if req.DwellMs > 0 then req.DwellMs elif passive then 110 else 40
+                // 6 GHz (802.11ax-2021 26.17.2.3): probe requests only on preferred scanning
+                // channels, and only after the probe delay (20 TU) in which unsolicited probe
+                // responses / FILS discovery may arrive; other 6 GHz channels are scanned passively
+                // (mt7921 passes no RNR-derived BSSID list that would allow a directed probe).
+                let is6g = band = Band.B6G
+                let psc = is6g && ch % 16 = 5
+                if is6g && not psc then passive6g <- passive6g + 1
+                let passive = not req.Active || flags &&& 2u <> 0u || flags &&& 8u <> 0u || (is6g && not psc)
+                let dwell = if req.DwellMs > 0 then req.DwellMs elif passive then 110 else (if is6g then 60 else 40)
                 if not passive then
                     let ssids = if req.Ssids.IsEmpty then [ [||] ] else req.Ssids
                     let n = max 1 req.ProbeNum
-                    clock.Schedule(clock.NowNs() + 2_000_000L, fun () ->
+                    let probeDelayNs = if is6g then 20_480_000L else 2_000_000L
+                    clock.Schedule(clock.NowNs() + probeDelayNs, fun () ->
                         if cur.IsSome && radio.Tuned = Some chan then
                             for s in ssids do
                                 for _ in 1 .. n do
                                     let f = probeReq req band ch s
                                     let rate = if band = Band.B2G4 then Legacy 1000 else Legacy 6000
                                     match radio.Transmit(f, rate, true, 1) with
-                                    | Some _ -> probesSent <- probesSent + 1
+                                    | Some _ ->
+                                        probesSent <- probesSent + 1
+                                        if is6g then probes6g <- probes6g + 1
                                     | None -> ()) |> ignore
                 completed <- completed + 1
                 timer <- clock.Schedule(clock.NowNs() + int64 dwell * 1_000_000L, fun () -> timer <- null; visit ())
@@ -177,6 +189,10 @@ type Scanner(opts: MtOptions, clock: IDeviceClock, fw: Firmware, radio: Radio, m
         radio.Scanning <- true
         radio.ScanAddr <- (match req.RandomMac with Some m -> m | None -> null)
         log 0 ($"""{(if req.Sched then "sched " else "")}scan {req.SeqNum}: {(if req.Active then "active" else "passive")} {chans.Length} channels, ssids [{String.Join(",", req.Ssids |> List.map Text.Encoding.UTF8.GetString)}], ies {req.Ies.Length}B{(if req.RandomMac.IsSome then ", random MAC" else "")}""")
+        let six = chans |> List.filter (fun (b, _) -> b = Band.B6G) |> List.map snd
+        if not six.IsEmpty then
+            let npsc = six |> List.filter (fun c -> c % 16 = 5) |> List.length
+            log 0 ($"scan {req.SeqNum}: 6 GHz channels [{String.Join(',', six)}] ({npsc} PSC, {six.Length - npsc} non-PSC)")
         // the firmware starts after it has processed the command
         timer <- clock.Schedule(clock.NowNs() + 1_000_000L, fun () -> timer <- null; visit ())
 
@@ -294,4 +310,4 @@ type Scanner(opts: MtOptions, clock: IDeviceClock, fw: Firmware, radio: Radio, m
         cur <- None; schedOn <- false; schedReq <- None
         radio.Scanning <- false
 
-    member _.Summary() = $"scans={scans}"
+    member _.Summary() = $"scans={scans} probes6g={probes6g} passive6g={passive6g}"

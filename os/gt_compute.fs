@@ -65,10 +65,10 @@ let gkpCheck (p: int64[]) =
     else 1
 
 // Copy `bytes` of the package from byte offset `off` to CPU address `dst`.
-let gkpCopy (p: int64[]) (off: int) (bytes: int) (dst: int) =
+let gkpCopy (p: int64[]) (off: int) (bytes: int) (dst: KPtr) =
     let mutable i = 0
     while i < bytes / 4 do
-        ptrWrite32 (dst + i * 4) (gkpDw p (off / 4 + i))
+        kWr32 dst ((i * 4) * 1<bytes>) (gkpDw p (off / 4 + i))
         i <- i + 1
 
 // state BO layout (64 KiB): binding table @0x400, surface states @0x800,
@@ -79,107 +79,106 @@ let gtcCurbeOff = 0x2000
 let gtcIddOff = 0x3000
 
 // RAW SURFTYPE_BUFFER surface state for `bytes` at GPU address va.
-let gtcSurfBuffer (ss: int) (va: int) (bytes: int) =
-    memzero ss 64
+let gtcSurfBuffer (ss: KPtr) (va: GpuVa) (bytes: int) =
+    kZero ss 64<bytes>
     let sz = bytes - 1
-    ptrWrite32 ss ((4 <<< 29) ||| (0x1FF <<< 18))
-    ptrWrite32 (ss + 4) ((gtMocsWb <<< 1) <<< 24)
-    ptrWrite32 (ss + 8) ((sz &&& 0x7F) ||| (((sz >>> 7) &&& 0x3FFF) <<< 16))
-    ptrWrite32 (ss + 12) (((sz >>> 21) &&& 0x7FF) <<< 21)
-    ptrWrite32 (ss + 32) (va &&& gpuM32)
-    ptrWrite32 (ss + 36) (va >>> 32)
+    kWr32 ss 0<bytes> ((4 <<< 29) ||| (0x1FF <<< 18))
+    kWr32 ss 4<bytes> ((gtMocsWb <<< 1) <<< 24)
+    kWr32 ss 8<bytes> ((sz &&& 0x7F) ||| (((sz >>> 7) &&& 0x3FFF) <<< 16))
+    kWr32 ss 12<bytes> (((sz >>> 21) &&& 0x7FF) <<< 21)
+    kWr32 ss 32<bytes> (int (int64 va &&& 4294967295L))
+    kWr32 ss 36<bytes> (int (int64 va >>> 32))
 
-let gtcEmitP = Array.zeroCreate<int> 1
-let gtcE (b: int) (v: int) =
-    ptrWrite32 (b + gtcEmitP.[0]) v
-    gtcEmitP.[0] <- gtcEmitP.[0] + 4
-let gtcE64 (b: int) (v: int) =
-    gtcE b (v &&& gpuM32)
-    gtcE b (v >>> 32)
+let gtcE (pos: int[]) (b: KPtr) (v: int) =
+    kWr32 b (pos.[0] * 1<bytes>) v
+    pos.[0] <- pos.[0] + 4
+let gtcE64 (pos: int[]) (b: KPtr) (v: int64) =
+    gtcE pos b (int (v &&& 4294967295L))
+    gtcE pos b (int (v >>> 32))
 
-let gtcSba (b: int) (stateVa: int) (isaVa: int) =
+let gtcSba (pos: int[]) (b: KPtr) (stateVa: GpuVa) (isaVa: GpuVa) =
     let size = (0xFFFFF <<< 12) ||| 1
-    gtcE b (0x61010000 ||| 20)
-    gtcE64 b 1                                     // general state base 0 (modify)
-    gtcE b 0                                       // stateless data port MOCS
-    gtcE64 b (stateVa ||| 1)                       // surface state base
-    gtcE64 b (stateVa ||| 1)                       // dynamic state base
-    gtcE64 b 1                                     // indirect object base 0
-    gtcE64 b (isaVa ||| 1)                         // instruction base
-    gtcE b size
-    gtcE b size
-    gtcE b size
-    gtcE b size
-    gtcE64 b 0                                     // bindless surface (unmodified)
-    gtcE b 0
-    gtcE64 b 0                                     // bindless sampler
-    gtcE b 0
+    gtcE pos b (0x61010000 ||| 20)
+    gtcE64 pos b 1L                                    // general state base 0 (modify)
+    gtcE pos b 0                                       // stateless data port MOCS
+    gtcE64 pos b (int64 stateVa ||| 1L)                // surface state base
+    gtcE64 pos b (int64 stateVa ||| 1L)                // dynamic state base
+    gtcE64 pos b 1L                                    // indirect object base 0
+    gtcE64 pos b (int64 isaVa ||| 1L)                  // instruction base
+    gtcE pos b size
+    gtcE pos b size
+    gtcE pos b size
+    gtcE pos b size
+    gtcE64 pos b 0L                                    // bindless surface (unmodified)
+    gtcE pos b 0
+    gtcE64 pos b 0L                                    // bindless sampler
+    gtcE pos b 0
 
-let gtcPipeControl (b: int) (flags: int) =
-    gtcE b PIPE_CONTROL6
-    gtcE b flags
-    gtcE b 0
-    gtcE b 0
-    gtcE b 0
-    gtcE b 0
+let gtcPipeControl (pos: int[]) (b: KPtr) (flags: int) =
+    gtcE pos b PIPE_CONTROL6
+    gtcE pos b flags
+    gtcE pos b 0
+    gtcE pos b 0
+    gtcE pos b 0
+    gtcE pos b 0
 
 // Build the dispatch batch; returns its length in bytes.
-let gtcBuildBatch (b: int) (p: int64[]) (stateVa: int) (isaVa: int) (groupsX: int) (curbeBytes: int) =
-    gtcEmitP.[0] <- 0
-    gtcE b 0x69040302                              // PIPELINE_SELECT GPGPU
+let gtcBuildBatch (b: KPtr) (p: int64[]) (stateVa: GpuVa) (isaVa: GpuVa) (groupsX: int) (curbeBytes: int) =
+    let pos = Array.zeroCreate<int> 1
+    gtcE pos b 0x69040302                              // PIPELINE_SELECT GPGPU
     // CS stall | instruction cache invalidate | state cache invalidate | texture invalidate
-    gtcPipeControl b ((1 <<< 20) ||| (1 <<< 11) ||| (1 <<< 2) ||| (1 <<< 10))
-    gtcSba b stateVa isaVa
+    gtcPipeControl pos b ((1 <<< 20) ||| (1 <<< 11) ||| (1 <<< 2) ||| (1 <<< 10))
+    gtcSba pos b stateVa isaVa
     // MEDIA_VFE_STATE: scratch enc, max threads (96 EUs x 7 - 1), 2 URB
     // entries of 2, CURBE allocation in 256-bit units.
-    gtcE b (0x70000000 ||| 7)
-    gtcE b (gkpDw p gkpHScratchEnc)
-    gtcE b 0
-    gtcE b (((96 * 7 - 1) <<< 16) ||| (2 <<< 8))
-    gtcE b 0
-    gtcE b ((2 <<< 16) ||| ((curbeBytes + 31) / 32))
-    gtcE b 0
-    gtcE b 0
-    gtcE b 0
-    gtcE b (0x70010000 ||| 2)                      // MEDIA_CURBE_LOAD
-    gtcE b 0
-    gtcE b curbeBytes
-    gtcE b gtcCurbeOff
-    gtcE b (0x70020000 ||| 2)                      // MEDIA_INTERFACE_DESCRIPTOR_LOAD
-    gtcE b 0
-    gtcE b 32
-    gtcE b gtcIddOff
+    gtcE pos b (0x70000000 ||| 7)
+    gtcE pos b (gkpDw p gkpHScratchEnc)
+    gtcE pos b 0
+    gtcE pos b (((96 * 7 - 1) <<< 16) ||| (2 <<< 8))
+    gtcE pos b 0
+    gtcE pos b ((2 <<< 16) ||| ((curbeBytes + 31) / 32))
+    gtcE pos b 0
+    gtcE pos b 0
+    gtcE pos b 0
+    gtcE pos b (0x70010000 ||| 2)                      // MEDIA_CURBE_LOAD
+    gtcE pos b 0
+    gtcE pos b curbeBytes
+    gtcE pos b gtcCurbeOff
+    gtcE pos b (0x70020000 ||| 2)                      // MEDIA_INTERFACE_DESCRIPTOR_LOAD
+    gtcE pos b 0
+    gtcE pos b 32
+    gtcE pos b gtcIddOff
     // GPGPU_WALKER
-    gtcE b (0x71050000 ||| 13)
-    gtcE b 0                                       // IDD index 0
-    gtcE b 0                                       // no indirect data
-    gtcE b 0
-    gtcE b (((gkpDw p gkpHWalkerSimd) <<< 30) ||| (gkpDw p gkpHThreads - 1))
-    gtcE b 0                                       // X start
-    gtcE b 0
-    gtcE b groupsX                                 // X dimension
-    gtcE b 0                                       // Y start
-    gtcE b 0
-    gtcE b 1                                       // Y dimension
-    gtcE b 0                                       // Z start
-    gtcE b 1                                       // Z dimension
-    gtcE b (gkpDw p gkpHRightMask)
-    gtcE b ((1 <<< 32) - 1)                        // bottom mask
-    gtcE b 0x70040000                              // MEDIA_STATE_FLUSH
-    gtcE b 0
-    gtcPipeControl b ((1 <<< 20) ||| (1 <<< 5))    // CS stall | DC flush
-    gtcE b MI_BB_END
-    gtcE b 0
-    gtcEmitP.[0]
+    gtcE pos b (0x71050000 ||| 13)
+    gtcE pos b 0                                       // IDD index 0
+    gtcE pos b 0                                       // no indirect data
+    gtcE pos b 0
+    gtcE pos b (((gkpDw p gkpHWalkerSimd) <<< 30) ||| (gkpDw p gkpHThreads - 1))
+    gtcE pos b 0                                       // X start
+    gtcE pos b 0
+    gtcE pos b groupsX                                 // X dimension
+    gtcE pos b 0                                       // Y start
+    gtcE pos b 0
+    gtcE pos b 1                                       // Y dimension
+    gtcE pos b 0                                       // Z start
+    gtcE pos b 1                                       // Z dimension
+    gtcE pos b (gkpDw p gkpHRightMask)
+    gtcE pos b gpuM32                                  // bottom mask
+    gtcE pos b 0x70040000                              // MEDIA_STATE_FLUSH
+    gtcE pos b 0
+    gtcPipeControl pos b ((1 <<< 20) ||| (1 <<< 5))    // CS stall | DC flush
+    gtcE pos b MI_BB_END
+    gtcE pos b 0
+    pos.[0]
 
 // CURBE: cross-thread block, then one per-thread block per thread; KIND 1 =
 // thread index.
-let gtcBuildCurbe (c: int) (p: int64[]) =
+let gtcBuildCurbe (c: KPtr) (p: int64[]) =
     let cross = gkpDw p gkpHCross * 32
     let per = gkpDw p gkpHPer * 32
     let threads = gkpDw p gkpHThreads
     let total = cross + threads * per
-    memzero c total
+    kZero c (total * 1<bytes>)
     let n = gkpDw p gkpHCurbeCount
     let bas = gkpDw p gkpHCurbeOff / 4
     let mutable k = 0
@@ -190,13 +189,13 @@ let gtcBuildCurbe (c: int) (p: int64[]) =
         if region = 1 && kind = 1 then
             let mutable t = 0
             while t < threads do
-                ptrWrite32 (c + cross + t * per + off) t
+                kWr32 c ((cross + t * per + off) * 1<bytes>) t
                 t <- t + 1
         k <- k + 1
     total
 
 // A loaded kernel: BOs + VAs for one client.
-type GtKernel = { Cid: int; Isa: int; IsaVa: int; State: int; StateVa: int; Batch: int; BatchVa: int; Pkg: int64[] }
+type GtKernel = { Cid: int; Isa: int; IsaVa: GpuVa; State: int; StateVa: GpuVa; Batch: int; BatchVa: GpuVa; Pkg: int64[] }
 
 let gtcLoadKernel (rr: int) (cid: int) (p: int64[]) : GtKernel option =
     if gkpCheck p = 0 then None
@@ -214,30 +213,30 @@ let gtcLoadKernel (rr: int) (cid: int) (p: int64[]) : GtKernel option =
     Some { Cid = cid; Isa = isa; IsaVa = isaVa; State = st; StateVa = stVa; Batch = bat; BatchVa = batVa; Pkg = p }
 
 // Dispatch with buffer BOs bound at BTI 0..n-1 (bufs = (bo, va) pairs).
-let gtcDispatch (rr: int) (k: GtKernel) (bos: int[]) (vas: int[]) (nb: int) (groupsX: int) =
+let gtcDispatch (rr: int) (k: GtKernel) (bos: int[]) (vas: GpuVa[]) (nb: int) (groupsX: int) =
     let p = k.Pkg
     let s = boCpuMap k.State
     // binding table + surfaces
     let mutable i = 0
     while i < nb do
-        gtcSurfBuffer (s + gtcSsOff + i * 64) vas.[i] (boSize bos.[i])
-        ptrWrite32 (s + gtcBtOff + i * 4) (gtcSsOff + i * 64)
+        gtcSurfBuffer (kAdd s ((gtcSsOff + i * 64) * 1<bytes>)) vas.[i] (boSize bos.[i])
+        kWr32 s ((gtcBtOff + i * 4) * 1<bytes>) (gtcSsOff + i * 64)
         i <- i + 1
-    let curbe = gtcBuildCurbe (s + gtcCurbeOff) p
+    let curbe = gtcBuildCurbe (kAdd s (gtcCurbeOff * 1<bytes>)) p
     // IDD: template, then KSP (offset 0 in the ISA BO) and BT pointer
-    gkpCopy p (gkpDw p gkpHIddOff) 32 (s + gtcIddOff)
-    ptrWrite32 (s + gtcIddOff) 0
-    ptrWrite32 (s + gtcIddOff + 4) 0
-    ptrWrite32 (s + gtcIddOff + 16) ((ptrRead32 (s + gtcIddOff + 16)) ||| (gtcBtOff &&& 0xFFE0))
+    gkpCopy p (gkpDw p gkpHIddOff) 32 (kAdd s (gtcIddOff * 1<bytes>))
+    kWr32 s (gtcIddOff * 1<bytes>) 0
+    kWr32 s ((gtcIddOff + 4) * 1<bytes>) 0
+    kWr32 s ((gtcIddOff + 16) * 1<bytes>) ((kRd32 s ((gtcIddOff + 16) * 1<bytes>)) ||| (gtcBtOff &&& 0xFFE0))
     boCpuUnmap k.State
     let _ = gtcBuildBatch (boCpuMap k.Batch) p k.StateVa k.IsaVa groupsX curbe
     boCpuUnmap k.Batch
-    gttA0 ()
+    let gttArgs = Array.zeroCreate<int> 14
     gttArgs.[0] <- k.Cid
     gttArgs.[1] <- GT_RCS
     gttArgs.[2] <- k.Batch
-    gttArgs.[3] <- k.BatchVa &&& gpuM32
-    gttArgs.[4] <- k.BatchVa >>> 32
+    gttArgs.[3] <- int (int64 k.BatchVa &&& 4294967295L)
+    gttArgs.[4] <- int (int64 k.BatchVa >>> 32)
     gttArgs.[5] <- nb + 2
     gttArgs.[6] <- k.Isa
     gttArgs.[7] <- k.State

@@ -1,0 +1,11 @@
+--- syspte.c
++++ syspte.c
+@@ -280,7 +280,7 @@
+     //
+     // Zero PTEs
+     //
+-    RtlZeroMemory(StartingPte, NumberOfPtes * sizeof(MMPTE));
++    RbtEraseRange(StartingPte, NumberOfPtes);
+ 
+     //
+     // Acquire the System PTE lock

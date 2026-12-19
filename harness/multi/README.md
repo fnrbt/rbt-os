@@ -1,7 +1,7 @@
 # harness/multi: one QEMU boot, many devices
 
 ```sh
-harness/multi/multi.sh [--mode linux|os|both] [--machine q35|pc] DEV[:ARG]...
+harness/multi/multi.sh [--mode linux|os|both] [--require-all] [--machine q35|pc] DEV[:ARG]...
 harness/multi/multi.sh --mode both gpu:gop_1024x768 nvme ahci xhci-kbd nic touchpad
 ```
 
@@ -12,8 +12,8 @@ listed device at its fixed PCI slot. It then runs two boots:
   `fakegpu/runs/.kernel/`) with one busybox initrd. The initrd holds the
   modules (with their dependencies and firmware) and the `guest.sh` of every
   device. Each `guest.sh` runs in turn, then the full dmesg is dumped.
-* **os**: boots the fsc OS on the same devices. The EFI comes from `OS_EFI`,
-  from the build service's pin, or from `tools/build/b path efi`.
+* **os**: boots the OS on the same devices. Pass `OS_EFI` or use the build
+  service's pinned EFI; the OS phase fails if neither is available.
 
 The two boots run in parallel. The OS boot ends early once every device's
 `dev_os_done` regex has appeared in its log (see below). Every run directory
@@ -29,6 +29,12 @@ After each boot, every device's hook judges the result. A boot-wide check
   errors.
 * `os-kernel` fails on `KERNEL PANIC`, if the PCI scan never finished, or on
   QEMU errors.
+
+Use `--mode both --require-all` for a Linux/OS comparison. Every named
+device and both kernel checks must pass; an unavailable hook, skipped check
+or missing result fails the run. This requires coverage, not identical guest
+output: each device hook still defines the evidence it checks. Omit
+`--require-all` for discovery runs where some devices may be unavailable.
 
 Results are in `<run>/summary.txt`: one PASS / FAIL / SKIP line per mode and
 device, then `MULTI: PASS|FAIL|SKIP`. The exit status is 0 for PASS (SKIPs
@@ -55,7 +61,7 @@ Env:
 | `MEMORY` | 1024 | guest RAM in MiB |
 | `TIMEOUT` | 300 | Linux boot time limit in seconds |
 | `OS_TIMEOUT` | 90 | OS boot time limit in seconds; the OS never powers off, so the timeout is the normal end |
-| `GUEST_TIMEOUT` | 150 | time limit for each `guest.sh`, in seconds |
+| `GUEST_TIMEOUT` | 150 | guest time limit for each `guest.sh`, in seconds |
 | `ICOUNT` | `shift=1,sleep=off` | QEMU icount setting; `off` disables it |
 | `KVER` | | guest kernel version |
 | `QEMU_BIN` | `fakegpu/qemu/prefix` | QEMU binary |
@@ -63,6 +69,10 @@ Env:
 | `EXTRA_QEMU_ARGS` | | extra QEMU arguments |
 | `KERNEL_APPEND` | | extra kernel command line |
 | `USE_BUILD_SERVICE` | 1 | set to 0 to skip the `tools/build/b run` pinning |
+
+`tools/build/b run` scales the host wall-clock budgets `TIMEOUT` and `OS_TIMEOUT`
+by `B_TIME_SCALE` on a loaded host. `GUEST_TIMEOUT` and QEMU virtual time are
+unchanged.
 
 Nothing goes to `/tmp`.
 
@@ -73,6 +83,7 @@ Nothing goes to `/tmp`.
 | 00:02.0 | Intel GPU (`fsc-intel-gpu`) | `harness/multi/devices/gpu` |
 | 00:04.0 | NVMe (QEMU `nvme`) | `harness/multi/devices/nvme` |
 | 00:05.0 | reserved: I226 NIC (track I) | `fakenic/multi/nic` |
+| 00:06.0 | virtio-net (QEMU `virtio-net-pci`, own user-net 10.0.4.0/24; OS driver os/vnet.fs, track N2) | `fakenic/multi/vnet` |
 | 00:07.0 | RTL8125B 2.5GbE NIC (fakenic rtl8125 model, own user-net 10.0.3.0/24; track N2) | `fakenic/multi/nic2` |
 | 00:14.0 | xHCI + USB keyboard (QEMU `qemu-xhci`, `usb-kbd`) | `harness/multi/devices/xhci-kbd` |
 | 00:15.0 | reserved: LPSS I2C controller + touchpad (track T) | `fakehid/multi/touchpad` |
@@ -85,7 +96,7 @@ devices claiming the same slot both fail.
 
 * **INTx routing.** On q35, slot `s` pin A goes to GSI `20 + s % 4`. GSIs
   16-19 are used only by slots 25-31: AHCI and SMBus sit on 16. The plan
-  above gives 02.0 → 22, 04.0 → 20, 05.0 → 21, 07.0 → 23, 14.0 → 20, 15.0 → 21, and
+  above gives 02.0 → 22, 04.0 → 20, 05.0 → 21, 06.0 → 22 (shared with 02.0; the OS driver uses MSI-X), 07.0 → 23, 14.0 → 20, 15.0 → 21, and
   1f.2 → 16, so **GSI 19 stays free**.
 * **Touchpad aux interrupt.** The touchpad's `aux-gsi` is **19 on q35** and
   **20 on pc**. pc routes PCI INTx through PIRQ GSIs 10/11, so 20 is free
@@ -142,7 +153,7 @@ Functions. Every one is optional except `dev_qemu_args`.
 | `dev_kernel_append` | Extra kernel command-line words. |
 | `dev_files` | `SRC DST` lines: copy host file SRC into the initrd at DST (relative to `/`). |
 | `dev_linux_check` | After the Linux boot: judge the device. Print findings; the **last line is the summary**. Status 0 is PASS, 77 is SKIP, anything else is FAIL. |
-| `dev_os_done` | One ERE: the OS serial-log line after which `dev_os_check` can decide (success or definitive failure). The OS phase stops QEMU 2 s after every device's regex has matched, or at once on a panic; Once `[fsc] Ready.` has appeared, the phase waits at most `POST_READY_MAX` (10 s) for markers that never come, for example because the EFI has no driver for the device yet. `OS_TIMEOUT` is only a backstop. Default: the OS's end-of-init line `[fsc] Ready.` (`OS_READY_RE`). Give one if your driver finishes later than that, asynchronously. |
+| `dev_os_done` | One ERE: the OS serial-log line after which `dev_os_check` can decide (success or definitive failure). The OS phase stops QEMU 2 s after every device's regex has matched, or at once on a panic. After `OS_READY_RE` matches (by default `[RBT] dispatch` or `[fsc] Ready.`), it waits at most `POST_READY_MAX` (10 s) for missing markers. `OS_TIMEOUT` is only a backstop. Devices without `dev_os_done` use `OS_READY_RE`. Give one if your driver finishes later, asynchronously. |
 | `dev_os_env` | Workaround knob: `KEY=VAL` lines applied to the OS run when this device is in the set. Allowed keys: `ICOUNT` (`off` wins; disagreement means off), and `OS_TIMEOUT`, `POST_READY_MAX`, `DONE_GRACE` (the largest wins). Every use is logged (`os/os-env.txt` and the `os-kernel` note). Example: the touchpad needs `ICOUNT=off` and `POST_READY_MAX=60` until the OS halts the CPU when idle. |
 | `dev_os_check` | Same, after the OS boot, for example by grepping the OS log for the driver's lines. Return 77 while the OS has no driver for the device. |
 

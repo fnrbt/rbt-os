@@ -8,8 +8,8 @@
             which equals the platform events' queries, mostly via the SCI
   ram       the OS's final EC RAM dump equals the model's
   driver    [EC] status: timeouts=0, msg_dropped=0
-  keys      (with the ACPI service in the EFI) every lid / hotkey event came
-            out of the OS input rings (os/acpi_buttons.fs [KEYS] lines), in
+  keys      every lid / hotkey event came out of the OS input rings
+            (os/acpi_buttons.fs [KEYS] lines), in
             order: lid -> SW_LID 1/0 (after the initial state), brightness /
             power / volume / mute -> KEY 0x0Cxx down + up
   model     model PASS (no HWLINT), script done, nothing pending
@@ -97,20 +97,26 @@ def main():
         init = re.search(r'\[KEYS\] lid initial _LID=(-?\d+)', ser)
         want = (['SW 0 %d' % (0 if init.group(1) == '1' else 1)] if init and init.group(1) != '-1' else [])
         want += [w for c in cmds for w in want_of.get(c, [])]
-        # events of the fixed power button (another device's test, e.g. the acpi
-        # hook's system_powerdown) are not the EC's: skip what follows
-        # "[KEYS] notify LNXPWRBN" up to the next notify line
-        got, fixed = [], False
-        for m2 in re.finditer(r'\[KEYS\] (notify (\S+)|input dev=\d+ (SW code=(\d+)|KEY code=0x([0-9a-fA-F]+)) value=(-?\d+))', ser):
-            if m2.group(2):
-                fixed = m2.group(2) == 'LNXPWRBN'
-            elif not fixed:
-                got.append(('SW %s %s' % (m2.group(4), m2.group(6))) if m2.group(4) else ('KEY %s %s' % (m2.group(5).lower(), m2.group(6))))
+        # The button producer logs Notify after enqueueing; the input monitor
+        # can lag by several notifications. Match power pairs in FIFO order,
+        # never discard a lid or hotkey just because LNXPWRBN was logged.
+        power_sources = re.findall(r'\[KEYS\] notify (\S+) 0x80 -> key', ser)
+        got = []
+        for sw, key, value in re.findall(r'\[KEYS\] input dev=\d+ (?:SW code=(\d+)|KEY code=0x([0-9a-fA-F]+)) value=(-?\d+)', ser):
+            got.append(f'SW {sw} {value}' if sw else f'KEY {key.lower()} {value}')
+        pair = want_of['key power']
+        starts = [i for i, event in enumerate(got) if event == pair[0]]
+        if len(starts) == len(power_sources):
+            for i, source in reversed(list(zip(starts, power_sources))):
+                if source == 'LNXPWRBN' and got[i:i+2] == pair:
+                    del got[i:i+2]
+        else:
+            got.append(f'power presses={len(starts)} notifications={len(power_sources)}')
         check('keys', want and got == want,
               '%d lid/hotkey input events as expected (%s)' % (len(got), ', '.join(sorted(set(c for c in cmds if want_of.get(c)))))
               if got == want else 'want %s got %s' % (want, got))
-    elif '[KEYS] no ACPI service' in ser:
-        check('keys', True, 'skipped: no ACPI service in this EFI (lid/hotkeys need it)')
+    else:
+        check('keys', False, 'no platform button input device (lid/hotkeys require the ACPI service)')
 
     summ = re.findall(r'(PASS|FAIL) ec: summary (.*)', mlog)
     hw = [l for l in mlog.splitlines() if 'HWLINT' in l and '[vfio-fakegpu]' not in l]

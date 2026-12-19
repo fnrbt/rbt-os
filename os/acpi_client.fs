@@ -1,171 +1,258 @@
 [<AutoOpen>]
 module AcpiClient
 
-// Client side of the ACPI service (track P). Small and early in the build
-// (needs only ipc.fs + proc.fs) so drivers anywhere can call it; the
-// interpreter itself runs in its own proc (acpi_svc.fs, near the end).
+// The composer creates a separate request/reply pair for each client and
+// moves its ends to the two process identities before either one can run.
+// An optional event stream and reverse RPC response are separate from replies.
+type AcpiRole =
+    | AcpiRoute
+    | AcpiButtons
+    | AcpiNamespace
+    | AcpiPower
+    | AcpiEmbeddedControl
+    | AcpiQuiesce
 
-let mutable acpiReqRing = 0       // set by acpiStart before any proc runs
-let mutable acpiSvcUp = 0         // 1 once the namespace is initialised
+[<Struct>]
+type AcpiClient =
+    { Request: SendEndpoint
+      Reply: RecvEndpoint
+      Events: RecvEndpoint
+      Return: SendEndpoint }
 
-// EmbeddedControl (track T's ecProc): acpiEcRing is the EC's request ring, set
-// by ecStart at kernel init. ecProc sends EC_UP (kind 8, +8 = acpiEcRing) and
-// keeps serving EC_RW while it waits for REG_DONE: the service's _REG run
-// does EC accesses. One access = kind 20 EC_RW: +4 status (0 ok, -1 EC timeout
-// / not up), +8 reply ring, +16 address i32, +20 bits (8/16/32/64), +24 1 =
-// write, +32 value i64 (in for writes, out for reads). No closures cross procs.
-let mutable acpiEcRing = 0
-let mutable acpiEcBound = 0
+[<Struct>]
+type AcpiProvider =
+    { Role: AcpiRole
+      Request: RecvEndpoint
+      Reply: SendEndpoint
+      Events: SendEndpoint
+      Return: RecvEndpoint }
 
-let mutable acpiEcReply = 0      // the ACPI proc's EC reply ring
-// one EC access from the ACPI proc; status -1 if the EC is gone
-let acpiEcRw (addr: int) (bits: int) (write: int) (v: int64) (st: int[]) : int64 =
-    if acpiEcRing = 0 || acpiEcBound = 0 then
-        st.[0] <- -1
-        0L
+type AcpiReady = RecvEndpoint
+
+let acpiPort (role: AcpiRole) : AcpiClient option * AcpiProvider option =
+    let struct (rqCtl, send, recv) = endpointCreate 4
+    let struct (rpCtl, reply, response) = endpointCreate 4
+    let events = role = AcpiButtons || role = AcpiEmbeddedControl || role = AcpiQuiesce
+    let reverse = role = AcpiEmbeddedControl || role = AcpiQuiesce
+    let struct (evCtl, post, watch) = if events then endpointCreate 32 else struct (0L<_>, 0L<_>, 0L<_>)
+    let struct (rtCtl, back, ack) = if reverse then endpointCreate 4 else struct (0L<_>, 0L<_>, 0L<_>)
+    if send = 0L<_> || reply = 0L<_> || (events && post = 0L<_>) || (reverse && back = 0L<_>) then
+        if send <> 0L<_> then endpointRevoke rqCtl |> ignore
+        if reply <> 0L<_> then endpointRevoke rpCtl |> ignore
+        if post <> 0L<_> then endpointRevoke evCtl |> ignore
+        if back <> 0L<_> then endpointRevoke rtCtl |> ignore
+        None, None
     else
-        if acpiEcReply = 0 then acpiEcReply <- ringCreate 2
-        let m = msgAlloc 64
-        if m = 0 then
-            st.[0] <- -1
+        Some { Request = send; Reply = response; Events = watch; Return = back },
+        Some { Role = role; Request = recv; Reply = reply; Events = post; Return = ack }
+
+let acpiReadyPort () : AcpiReady option * SendEndpoint option =
+    let struct (_, tx, rx) = endpointCreate 2
+    if tx = 0L<_> then None, None else Some rx, Some tx
+
+let acpiBindReady (ready: AcpiReady option) (id: ProcIdentity) =
+    match ready with
+    | None -> Some None
+    | Some r ->
+        let rx = endpointMoveRecv r id false
+        if rx = 0L<_> then None else Some (Some rx)
+
+let acpiBindClient (client: AcpiClient option) (id: ProcIdentity) : AcpiClient option option =
+    match client with
+    | None -> Some None
+    | Some c ->
+        let tx = endpointMoveSend c.Request id false
+        let rx = endpointMoveRecv c.Reply id false
+        let events = if c.Events = 0L<_> then c.Events else endpointMoveRecv c.Events id false
+        let back = if c.Return = 0L<_> then c.Return else endpointMoveSend c.Return id false
+        if tx = 0L<_> || rx = 0L<_> || (c.Events <> 0L<_> && events = 0L<_>) || (c.Return <> 0L<_> && back = 0L<_>) then None
+        else Some (Some { Request = tx; Reply = rx; Events = events; Return = back })
+
+let acpiCloseReady (ready: AcpiReady option) =
+    match ready with
+    | Some rx -> endpointCloseRecv rx |> ignore
+    | None -> ()
+
+let acpiCloseClient (client: AcpiClient option) =
+    match client with
+    | Some c ->
+        endpointCloseSend c.Request |> ignore
+        endpointCloseRecv c.Reply |> ignore
+        if c.Events <> 0L<_> then endpointCloseRecv c.Events |> ignore
+        if c.Return <> 0L<_> then endpointCloseSend c.Return |> ignore
+    | None -> ()
+
+let acpiBindProvider (c: AcpiProvider) (id: ProcIdentity) =
+    let rx = endpointMoveRecv c.Request id false
+    let tx = endpointMoveSend c.Reply id false
+    let events = if c.Events = 0L<_> then c.Events else endpointMoveSend c.Events id false
+    let back = if c.Return = 0L<_> then c.Return else endpointMoveRecv c.Return id false
+    if rx = 0L<_> || tx = 0L<_> || (c.Events <> 0L<_> && events = 0L<_>) || (c.Return <> 0L<_> && back = 0L<_>) then None
+    else Some { Role = c.Role; Request = rx; Reply = tx; Events = events; Return = back }
+
+// Readiness is a one-shot observation, not an ACPI request grant. Absence
+// and provider retirement are terminal; only a pending connection can time out.
+let acpiAwaitReady (ready: AcpiReady option) (deadline: Deadline) =
+    match ready with
+    | None -> true
+    | Some rx ->
+        let signal = syncUntil (endpointRecvEvent rx) deadline
+        signal <> NOT_READY
+
+// Only an authenticated endpoint sender can publish a packet. The recipient
+// must also import its explicit buffer grant; process retirement sweeps grants.
+[<Struct>]
+type AcpiPacket =
+    { AcpiHandle: int
+      AcpiPayload: KPtr
+      AcpiSize: int }
+
+let acpiPacket (h: int) =
+    { AcpiHandle = h; AcpiPayload = bufAddrK (bufH h); AcpiSize = bufLen h }
+let acpiRead32 (m: AcpiPacket) off = kRd32 m.AcpiPayload (off * 1<bytes>)
+let acpiWrite32 (m: AcpiPacket) off v = kWr32 m.AcpiPayload (off * 1<bytes>) v
+
+let acpiSendPacket (tx: SendEndpoint) (h: int) =
+    let serial = endpointReceiverForSend tx
+    if serial <= 0 || bufShareTo h serial = 0 then -2
+    else
+        let sent = endpointTrySendTo tx serial h
+        if sent = 1 then bufRelease h
+        else bufCancelGrant h serial |> ignore
+        sent
+let acpiAcceptPacket (rx: RecvEndpoint) (h: int) = bufTakeFrom h (endpointSenderForRecv rx) = 1
+
+let acpiRecvPacket (rx: RecvEndpoint) (deadline: Deadline) =
+    let evt = endpointRecvEvent rx
+    let mutable h = syncUntil evt deadline
+    while h >= 0 && not (acpiAcceptPacket rx h) do
+        h <- syncUntil evt deadline
+    h
+
+// Successful enqueue transfers the sole reference. After enqueue a timeout
+// must never dereference it; late replies are dropped by the next wait or
+// by the polling power client when the console is idle.
+let acpiRequest (c: AcpiClient option) (h: int) (deadline: Deadline) =
+    let mutable sent = -2
+    match c with
+    | Some port ->
+        sent <- acpiSendPacket port.Request h
+        while sent = 0 && not (deadlinePassed deadline) do
+            yieldProc ()
+            sent <- acpiSendPacket port.Request h
+    | None -> ()
+    if sent <> 1 then
+        acpiWrite32 (acpiPacket h) 4 -1
+        h
+    else
+        match c with
+        | Some port ->
+            let mutable r = acpiRecvPacket port.Reply deadline
+            while r > 0 && r <> h do
+                bufRelease r
+                r <- acpiRecvPacket port.Reply deadline
+            r
+        | None -> NOT_READY
+
+let acpiCall (c: AcpiClient option) (h: int) = acpiRequest c h deadlineNever
+
+let acpiSimple (c: AcpiClient option) (kind: int) =
+    let h = match c with Some _ -> bufAlloc 256 | None -> 0
+    if h = 0 then -1
+    else
+        acpiWrite32 (acpiPacket h) 0 kind
+        let r = acpiCall c h
+        if r <= 0 then -1
+        else
+            let status = acpiRead32 (acpiPacket r) 4
+            bufRelease r
+            status
+
+// PCI INTx (_PRT, link devices, and bridge swizzle). Pin 1..4; status -1
+// means no route, otherwise gsi | (activeLow << 24) | (level << 25).
+let pciIrqRoute (c: AcpiClient option) (bus: int) (dev: int) (pin: int) =
+    let h = match c with Some _ -> bufAlloc 256 | None -> 0
+    if h = 0 then -1
+    else
+        let m = acpiPacket h
+        acpiWrite32 m 0 10
+        acpiWrite32 m 16 bus
+        acpiWrite32 m 20 dev
+        acpiWrite32 m 24 pin
+        let r = acpiCall c h
+        if r <= 0 then -1
+        else
+            let m = acpiPacket r
+            let route = if acpiRead32 m 4 = 0 then acpiRead32 m 16 else -1
+            bufRelease r
+            route
+
+// EC region traffic uses its separately bound reverse RPC pair, so _REG
+// can access EC registers while the EC is waiting for its normal reply.
+let acpiEcRw (tx: SendEndpoint) (rx: RecvEndpoint) (addr: int<regoff>) bits write (v: int64) (st: int[]) =
+    let h = if tx = 0L<_> then 0 else bufAlloc 64
+    st.[0] <- -1
+    if h = 0 then 0L
+    else
+        let m = acpiPacket h
+        acpiWrite32 m 0 20
+        acpiWrite32 m 16 (int addr)
+        acpiWrite32 m 20 bits
+        acpiWrite32 m 24 (if write then 1 else 0)
+        kWr64 m.AcpiPayload 32<bytes> v
+        let mutable sent = acpiSendPacket tx h
+        while sent = 0 do
+            yieldProc ()
+            sent <- acpiSendPacket tx h
+        if sent <> 1 then
+            bufRelease h
             0L
         else
-            let p = msgPayload m
-            ptrWrite32 p 20
-            ptrWrite32 (p + 4) -1
-            ptrWrite64 (p + 8) acpiEcReply
-            ptrWrite32 (p + 16) addr
-            ptrWrite32 (p + 20) bits
-            ptrWrite32 (p + 24) write
-            ptrWrite64 (p + 32) (int v)
-            let mutable sent = 0
-            while sent = 0 && acpiEcRing <> 0 do
-                sent <- ringTryWriteWake acpiEcRing m
-                if sent = 0 then yield_ ()
-            if sent = 0 then
-                msgRelease m
-                st.[0] <- -1
-                0L
+            let r = acpiRecvPacket rx deadlineNever
+            if r <= 0 then 0L
             else
-                let r = sync (Recv acpiEcReply) 0
-                let rp = msgPayload r
-                st.[0] <- ptrRead32 (rp + 4)
-                let out = int64 (ptrRead64 (rp + 32))
-                msgRelease r
+                let m = acpiPacket r
+                st.[0] <- acpiRead32 m 4
+                let out = kRd64 m.AcpiPayload 32<bytes>
+                bufRelease r
                 out
 
-// one blocking request: m filled by the caller (kind at +0); returns m answered
-let acpiReplyRings : int[] = Array.zeroCreate 256   // one per pid, reused
-let acpiCall (m: int) : int =
-    let pid = getMyPid () &&& 255
-    if acpiReplyRings.[pid] = 0 then acpiReplyRings.[pid] <- ringCreate 2
-    let reply = acpiReplyRings.[pid]
-    ptrWrite64 (msgPayload m + 8) reply
-    let mutable sent = 0
-    while sent = 0 && acpiReqRing <> 0 do
-        sent <- ringTryWriteWake acpiReqRing m
-        if sent = 0 then yield_ ()
-    // no service (withdrawn): status -1 in the request itself
-    if sent = 0 then
-        ptrWrite32 (msgPayload m + 4) -1
-        m
-    else sync (Recv reply) 0
-
-// PCI INTx routing (_PRT + link devices + bridge swizzle). pin 1..4.
-// -1 = no route, else gsi ||| (activeLow <<< 24) ||| (level <<< 25)
-let pciIrqRoute (bus: int) (dev: int) (pin: int) : int =
-    if acpiReqRing = 0 then -1
+// The console receives both narrow service and readiness ends explicitly.
+// Direct power remains the fallback when no service is ready or on failure.
+let acpiSvcPower (client: AcpiClient option) (kind: int) =
+    let h = match client with Some _ -> bufAlloc 256 | None -> 0
+    if h = 0 then false
     else
-        while acpiSvcUp = 0 && acpiReqRing <> 0 do yield_ ()
-        let m = if acpiSvcUp = 0 then 0 else msgAlloc 256
-        if m = 0 then -1
-        else
-            let p = msgPayload m
-            ptrWrite32 p 10
-            ptrWrite32 (p + 16) bus
-            ptrWrite32 (p + 20) dev
-            ptrWrite32 (p + 24) pin
-            acpiCall m |> ignore
-            let st = ptrRead32 (p + 4)
-            let v = if st = 0 then ptrRead32 (p + 16) else -1
-            msgRelease m
-            v
+        acpiWrite32 (acpiPacket h) 0 kind
+        let r = acpiRequest client h (deadlineInMs 30000L<ms>)
+        if r > 0 then bufRelease r
+        r = NOT_READY
 
-// simple request with no arguments; status (0 ok), -1 if no service
-let acpiSimple (kind: int) : int =
-    if acpiReqRing = 0 || acpiSvcUp = 0 then -1
+let acpiDrainPowerReply (client: AcpiClient option) =
+    match client with
+    | None -> true
+    | Some c ->
+        let h = endpointTryRecv c.Reply
+        if h > 0 && acpiAcceptPacket c.Reply h then bufRelease h
+        h <> NOT_READY
+
+let acpiQuiesceRegister (client: AcpiClient option) (timeoutMs: int) (order: int) (name: string) =
+    let h = match client with Some _ -> bufAlloc 256 | None -> 0
+    if h = 0 then -1
     else
-        let m = msgAlloc 256
-        if m = 0 then -1
+        let m = acpiPacket h
+        acpiWrite32 m 0 14
+        acpiWrite32 m 24 timeoutMs
+        acpiWrite32 m 28 order
+        let n = strCopyBytes name (kAdd m.AcpiPayload 32<bytes>) 63<bytes>
+        kWr8 m.AcpiPayload (32<bytes> + n) 0
+        let r = acpiCall client h
+        if r <= 0 then -1
         else
-            ptrWrite32 (msgPayload m) kind
-            acpiCall m |> ignore
-            let st = ptrRead32 (msgPayload m + 4)
-            msgRelease m
-            st
+            let status = acpiRead32 (acpiPacket r) 4
+            bufRelease r
+            status
 
-// request with a deadline: NOT_READY (-1) if no reply in time
-let acpiCallTmo (m: int) (tmoTsc: int) : int =
-    let pid = getMyPid () &&& 255
-    if acpiReplyRings.[pid] = 0 then acpiReplyRings.[pid] <- ringCreate 2
-    let reply = acpiReplyRings.[pid]
-    ptrWrite64 (msgPayload m + 8) reply
-    let mutable sent = 0
-    while sent = 0 && acpiReqRing <> 0 do
-        sent <- ringTryWriteWake acpiReqRing m
-        if sent = 0 then yield_ ()
-    if sent = 0 then -1 else sync (Recv reply) tmoTsc
-
-// Orderly poweroff / reboot (track P): the ACPI service quiesces every
-// driver that registered (kind 14), runs _TTS/_PTS/_SST like Linux, then
-// writes PM1 / resets (pci.fs acpiPoweroff / acpiReboot). It answers only
-// if that failed. With no service, or no answer within 30 s, this falls back
-// to the direct pci.fs path. Call from a proc with interrupts on; the panic
-// screen (interrupts off) keeps calling acpiPoweroff/acpiReboot directly.
-let acpiSvcPower (kind: int) =
-    if acpiReqRing <> 0 && acpiSvcUp <> 0 then
-        let m = msgAlloc 256
-        if m <> 0 then
-            ptrWrite32 (msgPayload m) kind
-            let r = acpiCallTmo m (30000000 * (if tscPerUs > 0 then tscPerUs else 3000))
-            if r > 0 then msgRelease r
-let acpiSvcPoweroff () =
-    acpiSvcPower 11
-    acpiPoweroff ()
-let acpiSvcReboot () =
-    acpiSvcPower 12
-    acpiReboot ()
-
-// ---- driver side of the quiesce protocol --------------------------------------------
-// At bind: acpiQuiesceRegister myRing timeoutMs order "name" (order: lower
-// quiesced first; 10 display, 20 net, 30 USB, 40 storage, 0 = 50). The driver's proc then
-// gets a msg with kind 15 (QUIESCE; +16 target: 5 poweroff, 6 reboot, 3 S3)
-// on myRing; it stops its device (DMA, interrupts, queues) and answers with
-// acpiQuiesceAck m (same msg back, kind 16). Status 0 = registered.
-let acpiQuiesceRegister (ring: int) (timeoutMs: int) (order: int) (name: string) : int =
-    if acpiReqRing = 0 then -1
-    else
-        while acpiSvcUp = 0 && acpiReqRing <> 0 do yield_ ()
-        let m = if acpiSvcUp = 0 then 0 else msgAlloc 256
-        if m = 0 then -1
-        else
-            let p = msgPayload m
-            ptrWrite32 p 14
-            ptrWrite64 (p + 16) ring
-            ptrWrite32 (p + 24) timeoutMs
-            ptrWrite32 (p + 28) order
-            let n = if name.Length < 63 then name.Length else 63
-            let mutable i = 0
-            while i < n do
-                ptrWrite8 (p + 32 + i) (int name.[i])
-                i <- i + 1
-            ptrWrite8 (p + 32 + n) 0
-            acpiCall m |> ignore
-            let st = ptrRead32 (p + 4)
-            msgRelease m
-            st
-let acpiQuiesceAck (m: int) =
-    let p = msgPayload m
-    ptrWrite32 p 16
-    let back = ptrRead64 (p + 8)
-    if back = 0 || ringTryWriteWake back m = 0 then msgRelease m
+let acpiQuiesceAck (client: AcpiClient) (h: int) =
+    acpiWrite32 (acpiPacket h) 0 16
+    if acpiSendPacket client.Return h <> 1 then bufRelease h

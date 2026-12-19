@@ -170,6 +170,65 @@ def judge(guest, dmesg, peer, model, tests, speed, bdf=None):
     else:
         v.add("tcp-bulk", None, "not run")
 
+    # ---- offloads: ethtool -K off/on must take effect, the software paths must
+    # carry content-checked data, iperf3 must run in both states, and the
+    # model must have executed the hardware paths (summary counters).
+    def kstate(tag):
+        return dict(re.findall(r"\[" + tag + r"\] ([a-z0-9-]+): (on|off)", guest))
+
+    def iperf(tag):
+        # receiver-side rate of the summary (iperf3 prints sender + receiver)
+        m = re.findall(r"\[" + tag + r"\] \[(?:SUM|\s*\d+)\]\s+[\d.]+-[\d.]+\s+sec\s+[\d.]+ \w?Bytes\s+([\d.]+) Mbits/sec.*receiver", guest)
+        return float(m[-1]) if m else None
+    summ = next((l for l in model.splitlines() if "resets=" in l), "")
+    mc = {k: x for k, x in re.findall(r"\b(tso|txcsum|rxcsum|rxhash|rxq)=(\S+)", summ)}
+    if has("offload"):
+        notes = []
+        koff, kon = kstate("offload-koff"), kstate("offload-kon")
+        feats = ("tx-checksumming", "rx-checksumming", "tcp-segmentation-offload", "scatter-gather", "receive-hashing")
+        for f in feats:
+            if koff.get(f) != "off": notes.append(f"{f} not off ({koff.get(f)})")
+            if kon.get(f) != "on": notes.append(f"{f} not back on ({kon.get(f)})")
+        for tag in ("bulk-nooffload", "bulk-reoffload"):
+            r = bulk_ok(tag)
+            if not r or not all(x[0] for x in r): notes.append(f"{tag} {'MISMATCH' if r else 'missing'}")
+        rates = {t: iperf(t) for t in ("iperf-on-tx", "iperf-on-rx", "iperf-off-tx", "iperf-off-rx")}
+        for t, r in rates.items():
+            if not r or r <= 0: notes.append(f"{t} no result")
+        tso = mc.get("tso", "0/0").split("/")
+        if not mc: notes.append("model summary has no offload counters")
+        else:
+            if int(tso[0]) <= 0: notes.append("model saw no TSO super-frame with tso on")
+            if int(mc.get("txcsum", 0)) <= 0: notes.append("model saw no TX checksum insertion")
+            if int(mc.get("rxcsum", 0)) <= 0: notes.append("model reported no RX checksum status")
+        det = " ".join(f"{t[6:]}={r:.0f}" if r else f"{t[6:]}=-" for t, r in rates.items()) + " Mbit/s"
+        if mc: det += f"; model tso={mc.get('tso')} txcsum={mc.get('txcsum')} rxcsum={mc.get('rxcsum')}"
+        v.add("offload", not notes, ("; ".join(notes) + " | " if notes else "") + det)
+    else:
+        v.add("offload", None, "not run")
+
+    # ---- RSS: >= 2 RX queues carried the 4 parallel host -> guest flows
+    if has("rss"):
+        cpus = re.search(r"\[igc\] iface \S+ pci \S+ driver=\S+ cpus=(\d+)", guest)
+        ncpu = int(cpus.group(1)) if cpus else 1
+        q0 = {k: int(x) for k, x in re.findall(r"\[rss-q0\]\s+(rx_queue_\d+)_packets: (\d+)", guest)}
+        q1 = {k: int(x) for k, x in re.findall(r"\[rss-q1\]\s+(rx_queue_\d+)_packets: (\d+)", guest)}
+        used = sorted(k for k in q1 if q1[k] - q0.get(k, 0) > 50)
+        rate = iperf("iperf-rss")
+        reta = re.search(r"\[rss-x\] RX flow hash indirection table for \S+ with (\d+) RX ring", guest)
+        if ncpu < 2:
+            v.add("rss", None, f"guest has {ncpu} CPU: igc runs one queue")
+        else:
+            notes = []
+            if len(used) < 2: notes.append(f"flows on {len(used)} queue(s) {used}")
+            if not reta: notes.append("no RSS indirection table (ethtool -x)")
+            if not rate: notes.append("iperf3 -P 4 no result")
+            if mc and int(mc.get("rxhash", 0)) <= 0: notes.append("model hashed no frame")
+            v.add("rss", not notes, ("; ".join(notes) + " | " if notes else "")
+                  + f"rings={reta and reta.group(1)} queues={used} rate={rate} Mbit/s model rxq={mc.get('rxq')}")
+    else:
+        v.add("rss", None, "not run")
+
     # ---- offline self-test
     if has("selftest"):
         st = re.search(r"\[selftest\] The test result is (\w+)", guest)

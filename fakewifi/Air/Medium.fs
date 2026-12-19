@@ -137,6 +137,7 @@ and Medium(clock: IDeviceClock, log: IMediumLog) =
     let mutable nextId = 0
     let lossTbl = Dictionary<struct (int * int), int>()
     let mutable txCount = 0L
+    let busyUntil = Dictionary<struct (Band * int), int64>()
     member val DefaultLossDb = 60 with get, set
     member _.Clock = clock
     member _.Log = log
@@ -158,11 +159,17 @@ and Medium(clock: IDeviceClock, log: IMediumLog) =
 
     member this.Transmit(src: RadioPort, frame: byte[], tx: TxRequest) : TxResult =
         txCount <- txCount + 1L
-        let now = clock.NowNs()
         let air = PhyRate.airtimeNs tx.Rate frame.Length
         match src.Channel with
-        | None -> { Acked = false; Attempts = 1; DoneNs = now + air; AckRssiDbm = -127 }
+        | None -> let now = clock.NowNs() in { Acked = false; Attempts = 1; DoneNs = now + air; AckRssiDbm = -127 }
         | Some ch ->
+            // the medium is serial per channel: a frame starts when the previous
+            // exchange (frame + SIFS/ACK) on that channel has ended, so frames from one
+            // transmitter arrive in the order they were sent
+            let key = struct (ch.Band, ch.Number)
+            let now = match busyUntil.TryGetValue key with
+                      | true, b when b > clock.NowNs() -> b
+                      | _ -> clock.NowNs()
             let ra = if frame.Length >= 10 then frame.AsSpan(4, 6).ToArray() else Array.zeroCreate 6
             let group = ra.[0] &&& 1uy = 1uy
             // ACK-eligible frame types: not control frames (except BAR/PS-Poll), unicast
@@ -185,8 +192,11 @@ and Medium(clock: IDeviceClock, log: IMediumLog) =
                                 try p.Radio.Receive(copy, info)
                                 with ex -> log.Log(2, $"air: {p.Radio.Name} receive failed: {ex}")) |> ignore
                     | _ -> ()
-            if not wantAck then { Acked = not group && tx.NoAck; Attempts = 1; DoneNs = now + air; AckRssiDbm = -127 }
-            elif isNull acker then
-                let n = max 1 tx.MaxAttempts
-                { Acked = false; Attempts = n; DoneNs = now + int64 n * (air + 44_000L); AckRssiDbm = -127 }
-            else { Acked = true; Attempts = 1; DoneNs = now + air + 44_000L; AckRssiDbm = 20 - this.Loss(src, acker) }
+            let res =
+                if not wantAck then { Acked = not group && tx.NoAck; Attempts = 1; DoneNs = now + air; AckRssiDbm = -127 }
+                elif isNull acker then
+                    let n = max 1 tx.MaxAttempts
+                    { Acked = false; Attempts = n; DoneNs = now + int64 n * (air + 44_000L); AckRssiDbm = -127 }
+                else { Acked = true; Attempts = 1; DoneNs = now + air + 44_000L; AckRssiDbm = 20 - this.Loss(src, acker) }
+            busyUntil.[key] <- res.DoneNs
+            res

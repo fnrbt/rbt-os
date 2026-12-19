@@ -276,6 +276,7 @@ let an10gbtAdv2500 = 0x0080
 let an10gbtLp2500 = 0x0020
 let an10gbtLocOk = 0x2000
 let an10gbtRemOk = 0x1000
+let an10gbtMaster = 0x4000
 
 // MII bits used by both sides
 let miiBmcrResetBit = 15
@@ -297,6 +298,9 @@ let miiAnarPause = 0x0400
 let miiAnarAsym = 0x0800
 let miiGbcr1000Fd = 0x0200
 let miiGbcr1000Hd = 0x0100
+let miiGbcrPreferMaster = 0x0400
+let miiGbcrAsMaster = 0x0800
+let miiGbcrForceRole = 0x1000
 let miiGbsr1000Fd = 0x0800
 let miiGbsrLocalOk = 0x2000
 let miiGbsrRemoteOk = 0x1000

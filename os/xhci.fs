@@ -5,27 +5,21 @@ module Xhci
 // xHCI USB 3.0 Host Controller + USB Keyboard / Mouse / Mass Storage
 // ============================================================================
 
-// --- Helpers ---
-let memcpy (dst: int) (src: int) (len: int) =
-    let mutable i = 0
-    while i < len do
-        ptrWrite8 (dst + i) (ptrRead8 (src + i))
-        i <- i + 1
-
-let pciReadBar64 (bus: int) (dev: int) (func: int) (barIdx: int) =
-    let lo = pciRead32 bus dev func (0x10 + barIdx * 4)
-    let hi = pciRead32 bus dev func (0x10 + (barIdx + 1) * 4)
-    (lo &&& ~~~0xF) ||| (hi <<< 32)
-
 // --- TRB type constants ---
 let TRB_NORMAL = 1
 let TRB_SETUP = 2
 let TRB_DATA = 3
 let TRB_STATUS = 4
+let private TRB_ISOCH = 5
 let TRB_LINK = 6
 let TRB_ENABLE_SLOT = 9
+let private TRB_DISABLE_SLOT = 10
 let TRB_ADDRESS_DEVICE = 11
 let TRB_CONFIGURE_EP = 12
+let private TRB_EVALUATE_CTX = 13
+let private TRB_RESET_EP = 14
+let private TRB_STOP_EP = 15
+let private TRB_SET_TR_DEQUEUE = 16
 let TRB_NOOP_CMD = 23
 let TRB_TRANSFER_EVENT = 32
 let TRB_CMD_COMPLETION = 33
@@ -46,6 +40,10 @@ let USB_DESC_INTERFACE = 4
 let USB_DESC_ENDPOINT = 5
 let USB_CLASS_HID = 3
 let USB_CLASS_MSC = 8
+let private USB_CLASS_HUB = 9
+let private USB_DESC_HID = 0x21
+let private USB_DESC_HID_REPORT = 0x22
+let private USB_DESC_HUB = 0x29
 let HID_PROTO_KBD = 1
 let HID_PROTO_MOUSE = 2
 let CBW_SIG = 0x43425355
@@ -53,9 +51,10 @@ let CSW_SIG = 0x53425355
 let CMD_RING_SIZE = 64
 let EVT_RING_SIZE = 256
 let TR_RING_SIZE = 64
+let private xhciSlotLimit = 64
 
 // --- Struct types ---
-[<Struct>]
+[<Struct; RawOverlay>]
 type Trb = {
     mutable paramLo: int
     mutable paramHi: int
@@ -63,7 +62,7 @@ type Trb = {
     mutable control: int
 }
 
-[<Struct>]
+[<Struct; RawOverlay>]
 type ErstEntry = {
     mutable rsBaseLo: int
     mutable rsBaseHi: int
@@ -72,7 +71,7 @@ type ErstEntry = {
 }
 
 // xHCI Slot Context (32 bytes)
-[<Struct>]
+[<Struct; RawOverlay>]
 type XhciSlotCtx = {
     [<Bits 20>] mutable routeString: int
     [<Bits 4>]  mutable speed: int
@@ -92,7 +91,7 @@ type XhciSlotCtx = {
 }
 
 // xHCI Endpoint Context (32 bytes)
-[<Struct>]
+[<Struct; RawOverlay>]
 type XhciEpCtx = {
     [<Bits 3>]  mutable epState: int
     [<Bits 5>]  mutable rsvd0: int
@@ -117,7 +116,7 @@ type XhciEpCtx = {
 }
 
 // xHCI Input Control Context (32 bytes)
-[<Struct>]
+[<Struct; RawOverlay>]
 type XhciInputCtrlCtx = {
     mutable dropFlags: int
     mutable addFlags: int
@@ -130,7 +129,7 @@ type XhciInputCtrlCtx = {
 }
 
 // xHCI Interrupter Register Set (32 bytes)
-[<Struct>]
+[<Struct; RawOverlay>]
 type XhciIntr = {
     mutable iman: int
     mutable imod: int
@@ -142,91 +141,312 @@ type XhciIntr = {
     mutable erdpHi: int
 }
 
-// --- xHCI global state ---
-let mutable xhciFound = 0
-let mutable xhciBus = 0
-let mutable xhciDev = 0
-let mutable xhciFunc = 0
-let mutable xhciBar = 0
+// Topology records are private to the controller process.
+[<Struct; RawOverlay>]
+type private XhciDevice = {
+    mutable rootPort: int
+    mutable route: int
+    mutable parent: int
+    mutable port: int
+    mutable depth: int
+    mutable speed: int
+    mutable input: int
+    mutable output: int
+    mutable hubPorts: int
+    mutable hubDci: int
+    mutable hubBuffer: int
+    mutable hubEvent: int
+    mutable failed: int
+    mutable hubTrbLo: int
+    mutable hubTrbHi: int
+}
 
-let mutable xhciOpBase = 0
-let mutable xhciRtBase = 0
-let mutable xhciDbBase = 0
-let mutable xhciMaxSlots = 0
-let mutable xhciMaxPorts = 0
-let mutable xhciCtxSize = 32
+type UsbClassBinding = { Class: int; Subclass: int; Protocol: int; NoticePort: SendEndpoint }
 
-// Command ring
-let mutable xhciCmdRing = 0
-let mutable xhciCmdIdx = 0
-let mutable xhciCmdCycle = 1
+type UsbClassNotice = {
+    Kind: int
+    Unit: int
+    Speed: int
+    Length: int
+    Buffer: BufH
+    Request: int
+    Root: int
+    Interface: int
+    ClassKey: int
+}
 
-// Event ring
-let mutable xhciEvtRing = 0
-let mutable xhciEvtIdx = 0
-let mutable xhciEvtCycle = 1
-let mutable xhciEvtErst = 0
+let private usbNoticeBytes = 32
 
-// DCBAAP
-let mutable xhciDcbaap = 0
+let usbClassAlloc () = msgAllocScoped 72
+let usbClassSend ring msg = ringTryWriteWake ring (~~~msg)
+let usbClassDecode word =
+    if word < RING_CLOSED then ~~~word
+    elif word < 0 then word
+    else 0
 
-// Per-slot context pages
-let mutable xhciOutCtx = Array.zeroCreate<int> 128
-let mutable xhciInCtx = Array.zeroCreate<int> 128
+// An ATTACH returns a held reference to descriptor bytes at offset zero.
+let usbClassNotice (port: RecvEndpoint) word =
+    if word <= 0 || bufTakeFrom word (endpointSenderForRecv port) <> 1 then None
+    else
+        let length = bufLen word - usbNoticeBytes
+        let handle = bufH word
+        let p = if length >= 0 then bufAtK handle length usbNoticeBytes else kptrNull
+        if kIsNull p then
+            bufRelease word
+            None
+        else
+            let kind = kRd32 p 0<bytes>
+            let notice =
+                { Kind = kind; Unit = kRd32 p 4<bytes>; Speed = kRd32 p 8<bytes>; Length = length
+                  Buffer = (if kind = 1 then handle else 0<bufh>); Request = kRd32 p 12<bytes>
+                  Root = kRd32 p 16<bytes>; Interface = kRd32 p 20<bytes>; ClassKey = kRd32 p 24<bytes> }
+            if kind <> 1 then bufRelease word
+            Some notice
+
+type UsbMscPort = {
+    Commands: SendEndpoint
+    Results: RecvEndpoint
+    Changes: RecvEndpoint
+}
+
+type UsbControlPort = { Commands: SendEndpoint; Results: RecvEndpoint }
+
+type private UsbMedia = { Root: int; Route: int; VidPid: int; Serial: int[] }
+
+[<Struct>]
+type private UsbPointerField = { Bit: int; Width: int; Min: int; Max: int }
+
+type private UsbTabletReport = { Bytes: int<bytes>; Id: int; Fields: UsbPointerField[] }
+
+type private ControllerMode = Running | Suspended | Unavailable
+
+type private Controller = {
+    bdf: Bdf
+    bar: MmioBase
+    classes: UsbClassBinding[]
+    input: SendEndpoint
+    keyboard: int
+    mouse: int
+    mscRequests: RecvEndpoint
+    mscResults: SendEndpoint
+    mscChanges: SendEndpoint
+    controlRequests: RecvEndpoint
+    controlResults: SendEndpoint
+    qualifyStale: bool
+    mscFrame: int[]
+    mutable mscWords: int
+    mutable publishedMedia: int
+    mutable media: UsbMedia option
+    mutable blocks: int64<blk>
+    mutable blockSize: int<bytes/blk>
+    mutable mode: ControllerMode
+    mutable xhciOpBase: MmioBase
+    mutable xhciRtBase: MmioBase
+    mutable xhciDbBase: MmioBase
+    mutable xhciMaxSlots: int
+    mutable xhciMaxPorts: int
+    mutable xhciCtxSize: int
+    mutable xhciCmdRing: DmaBuf
+    mutable xhciEvtRing: DmaBuf
+    mutable xhciEvtIdx: int
+    mutable xhciEvtCycle: int
+    mutable xhciEvtErst: DmaBuf
+    mutable xhciDcbaap: DmaBuf
+    mutable xhciDevices: KPtr
+    hubDebounce: KPtr[]
+    mutable xhciTrTab: KPtr
+    mutable xEvtParamLo: int
+    mutable xEvtParamHi: int
+    mutable xEvtStatus: int
+    mutable xEvtControl: int
+    mutable kbdReady: int
+    mutable mouseReady: int
+    mutable hidUnplug: int
+    mutable cmdIndex: int
+    mutable cmdPhase: int
+    mutable kbdEndpoint: int
+    mutable mouseEndpoint: int
+    mutable kbdTrb: DmaAddr
+    mutable mouseTrb: DmaAddr
+    mutable kbdReport: KPtr
+    mutable mouseReport: KPtr
+    mutable tablet: UsbTabletReport option
+    mutable mscSlot: int
+    mutable mscIn: int
+    mutable mscOut: int
+    mutable mscTag: int
+    mutable mscEpoch: int
+    mutable mscGeneration: int
+    mutable mscScratch: KPtr
+    mutable scratchArray: DmaBuf
+    mutable usbCeTable: KPtr
+    mutable usbClsState: KPtr
+    mutable usbClsNewRing: DmaBuf[]
+    mutable usbClsNewIf: int[]
+    mutable usbClsIsoAddr: DmaAddr[]
+    mutable usbClsIsoLen: int[]
+    mutable xhciDescBuf: KPtr
+    mutable xhciNextRootScan: Deadline
+    mutable usbKbdPrev: int[]
+    mutable usbMouseButtons: int
+}
+
+let private controller bdf bar classes input keyboard mouse mscRequests mscResults mscChanges controlRequests controlResults qualifyStale =
+    { xhciNextRootScan = deadlineNever
+      bdf = bdf; bar = bar; classes = classes
+      input = input; keyboard = keyboard; mouse = mouse
+      mscRequests = mscRequests; mscResults = mscResults; mscChanges = mscChanges
+      controlRequests = controlRequests; controlResults = controlResults; qualifyStale = qualifyStale
+      mscFrame = Array.zeroCreate 8; mscWords = 0; publishedMedia = -1
+      media = None; blocks = 0L<blk>; blockSize = 0<bytes/blk>; mode = Running
+      xhciOpBase = mmioOf 0L
+      xhciRtBase = mmioOf 0L
+      xhciDbBase = mmioOf 0L
+      xhciMaxSlots = 0
+      xhciMaxPorts = 0
+      xhciCtxSize = 32
+      xhciCmdRing = 0<dmabuf>
+      xhciEvtRing = 0<dmabuf>
+      xhciEvtIdx = 0
+      xhciEvtCycle = 1
+      xhciEvtErst = 0<dmabuf>
+      xhciDcbaap = 0<dmabuf>
+      xhciDevices = kptrNull
+      hubDebounce = Array.zeroCreate (xhciSlotLimit + 1)
+      xhciTrTab = kptrNull
+      xEvtParamLo = 0
+      xEvtParamHi = 0
+      xEvtStatus = 0
+      xEvtControl = 0
+      kbdReady = 0
+      mouseReady = 0
+      hidUnplug = 0
+      cmdIndex = 0
+      cmdPhase = 1
+      kbdEndpoint = 0
+      mouseEndpoint = 0
+      kbdTrb = dmaOfDevice 0L
+      mouseTrb = dmaOfDevice 0L
+      kbdReport = kptrNull
+      mouseReport = kptrNull
+      tablet = None
+      mscSlot = 0
+      mscIn = 0
+      mscOut = 0
+      mscTag = 1
+      mscEpoch = 0
+      mscGeneration = 0
+      mscScratch = kptrNull
+      scratchArray = 0<dmabuf>
+      usbCeTable = kptrNull
+      usbClsState = kptrNull
+      usbClsNewRing = Array.zeroCreate 32
+      usbClsNewIf = Array.zeroCreate 32
+      usbClsIsoAddr = Array.zeroCreate 32
+      usbClsIsoLen = Array.zeroCreate 32
+      xhciDescBuf = kptrNull
+      usbKbdPrev = Array.zeroCreate 8
+      usbMouseButtons = 0 }
+
+let private xhciDevicePtr (hc: Controller) slot = kAdd hc.xhciDevices (slot * 64<bytes>)
+let private xhciDevice (hc: Controller) slot = kStruct<XhciDevice> (xhciDevicePtr hc slot)
+let private xhciInputBuf (hc: Controller) slot = (xhciDevice hc slot).input * 1<dmabuf>
+let private xhciOutputBuf (hc: Controller) slot = (xhciDevice hc slot).output * 1<dmabuf>
 
 // Transfer rings: indexed by slot*32+dci
-let mutable xhciTrBase = Array.zeroCreate<int> 4096
-let mutable xhciTrIdx = Array.zeroCreate<int> 4096
-let mutable xhciTrCycle = Array.zeroCreate<int> 4096
+// Transfer-ring state per (slot * 32 + dci): base, write index, cycle, in a
+// controller-owned table (24 bytes per entry).
+let private xhciTrTabInit (hc: Controller) () =
+    let length = (hc.xhciMaxSlots + 1) * 32 * 24
+    let table = pageAllocContiguousK ((length + 4095) / 4096)
+    if kIsNull table then failwith "xhci: transfer table allocation failed"
+    kZero table (length * 1<bytes>)
+    hc.xhciTrTab <- table
+let private xhciTrGet (hc: Controller) (idx: int) (k: int) : int = kRd32 hc.xhciTrTab ((idx * 24 + k * 8) * 1<bytes>)
+let private xhciTrSet (hc: Controller) (idx: int) (k: int) (v: int) = kWr32 hc.xhciTrTab ((idx * 24 + k * 8) * 1<bytes>) v
+let private xhciTrRingSize (hc: Controller) (idx: int) = kRd32 hc.xhciTrTab ((idx * 24 + 4) * 1<bytes>)
+let private xhciTrSetRingSize (hc: Controller) (idx: int) (n: int) = kWr32 hc.xhciTrTab ((idx * 24 + 4) * 1<bytes>) n
 
-// Device info per slot
-let mutable xhciSlotPort = Array.zeroCreate<int> 128
-let mutable xhciSlotSpeed = Array.zeroCreate<int> 128
+let private usbCeEndpoints = 32
+let private usbCeDepth = 16
+let private usbCeStride = 16<bytes> + usbCeDepth * 12<bytes>
+let private USB_CLS_RING_SIZE = 256
+let private usbCeEventCapacity = 8192
+let private usbCeEventStart = 8192<bytes>
+let private usbCeIfStart = usbCeEventStart + usbCeEventCapacity * 8<bytes>
+let private usbCeAltStart = usbCeIfStart + 128 * 32 * 4<bytes>
 
-// Interrupt notification
-let mutable xhciEvtFlag = 0
+let private usbCeInit (hc: Controller) () =
+    if kIsNull hc.usbCeTable then
+        let t = pageAllocContiguousK 30
+        if not (kIsNull t) then
+            kZero t (usbCeAltStart + 128 * 256 * 1<bytes>)
+            hc.usbCeTable <- t
+    not (kIsNull hc.usbCeTable)
 
-// Current event TRB (set by xhciPollEvent)
-let mutable xEvtParamLo = 0
-let mutable xEvtParamHi = 0
-let mutable xEvtStatus = 0
-let mutable xEvtControl = 0
+let private usbClsStateInit (hc: Controller) () =
+    if kIsNull hc.usbClsState then
+        let p = pageAllocContiguousK 3
+        if kIsNull p then failwith "xhci: class state allocation failed"
+        kZero p (3 * 4096 * 1<bytes>)
+        hc.usbClsState <- p
 
-// USB device tracking
-let mutable usbKbdSlot = 0
-let mutable usbKbdDci = 0
-let mutable usbKbdBuf = 0
-let mutable usbMouseSlot = 0
-let mutable usbMouseDci = 0
-let mutable usbMouseBuf = 0
-let mutable usbMscSlot = 0
-let mutable usbMscDciIn = 0
-let mutable usbMscDciOut = 0
-let mutable usbMscBuf = 0
-let mutable usbMscTag = 0
+let private usbClsGet (hc: Controller) (slot: int) (field: int) =
+    kRd32 hc.usbClsState ((256 + slot * 64 + field * 4) * 1<bytes>)
 
-// --- PCI discovery ---
-let xhciPciScan () =
-    let mutable dev = 0
-    while dev < 32 do
-        let mutable func = 0
-        while func < 8 do
-            if xhciFound = 0 then
-                let id = pciRead32 0 dev func 0x00
-                let vid = id &&& 0xFFFF
-                if vid <> 0xFFFF then
-                    let classCode = pciRead32 0 dev func 0x08
-                    let baseClass = (classCode >>> 24) &&& 0xFF
-                    let subClass = (classCode >>> 16) &&& 0xFF
-                    let progIf = (classCode >>> 8) &&& 0xFF
-                    if baseClass = 0x0C && subClass = 0x03 && progIf = 0x30 then
-                        xhciBar <- pciReadBar64 0 dev func 0
-                        xhciBus <- 0
-                        xhciDev <- dev
-                        xhciFunc <- func
-                        xhciFound <- 1
-            func <- func + 1
-        dev <- dev + 1
+let private usbClsSet (hc: Controller) (slot: int) (field: int) (value: int) =
+    kWr32 hc.usbClsState ((256 + slot * 64 + field * 4) * 1<bytes>) value
+
+let private usbClsCfgPtr (hc: Controller) (slot: int) =
+    kptrOf (kRd64 hc.usbClsState ((256 + slot * 64 + 32) * 1<bytes>))
+
+let private usbClsCfgPtrSet (hc: Controller) (slot: int) (p: KPtr) =
+    kWr64 hc.usbClsState ((256 + slot * 64 + 32) * 1<bytes>) (int64 p)
+
+// The request ring grants references to this process, which releases them
+// before returning the original message. ISO requests carry two grants.
+let private usbClsDone (m: int) (status: int) =
+    let p = msgPayloadK m
+    let op = int (kRd64 p 0<bytes>)
+    let b = int (kRd64 p 32<bytes>)
+    if b <> 0 then
+        kWr64 p 32<bytes> 0L
+        bufRelease b
+    if op = 14 || op = 17 then
+        let r = int (kRd64 p 64<bytes>)
+        if r <> 0 then
+            kWr64 p 64<bytes> 0L
+            bufRelease r
+    kWr64 p 48<bytes> (int64 status)
+    let reply = int (kRd64 p 40<bytes>)
+    if reply = 0 || usbClassSend reply m <> 1 then msgRelease m
+
+let private usbClsTake serial (m: int) =
+    let p = msgPayloadK m
+    let op = int (kRd64 p 0<bytes>)
+    let b = int (kRd64 p 32<bytes>)
+    let mutable ok = true
+    if b <> 0 && bufTakeFrom b serial <> 1 then
+        kWr64 p 32<bytes> 0L
+        ok <- false
+    if op = 14 || op = 17 then
+        let r = int (kRd64 p 64<bytes>)
+        if r <> 0 && bufTakeFrom r serial <> 1 then
+            kWr64 p 64<bytes> 0L
+            ok <- false
+    ok
+
+let private usbClsMatch (hc: Controller) cls sub proto =
+    let mutable best = 0
+    let mutable score = -1
+    for i = 0 to hc.classes.Length - 1 do
+        let b = hc.classes.[i]
+        if b.Class = cls && (b.Subclass = -1 || b.Subclass = sub) && (b.Protocol = -1 || b.Protocol = proto) then
+            let n = (if b.Subclass >= 0 then 2 else 0) + (if b.Protocol >= 0 then 1 else 0)
+            if n > score && endpointReceiverForSend b.NoticePort > 0 then
+                best <- i + 1
+                score <- n
+    best
 
 // --- TRB helpers ---
 let trbType (ctrl: int) = (ctrl >>> 10) &&& 0x3F
@@ -234,109 +454,234 @@ let trbSlotId (ctrl: int) = (ctrl >>> 24) &&& 0xFF
 let trbCompCode (st: int) = (st >>> 24) &&& 0xFF
 
 // --- Ring management ---
-let xhciCmdPut (plo: int) (phi: int) (st: int) (ty: int) (flags: int) =
-    let off = xhciCmdRing + xhciCmdIdx * 16
-    let mutable t = structAt<Trb> off
+let private xhciCmdPut (hc: Controller) (plo: int) (phi: int) (st: int) (ty: int) (flags: int) =
+    let index = hc.cmdIndex
+    let phase = hc.cmdPhase
+    let mutable t = kStruct<Trb> (ringSlotK hc.xhciCmdRing 16<bytes> index)
     t.paramLo <- plo
     t.paramHi <- phi
     t.status <- st
-    t.control <- xhciCmdCycle ||| (ty <<< 10) ||| flags
-    xhciCmdIdx <- xhciCmdIdx + 1
-    if xhciCmdIdx >= CMD_RING_SIZE - 1 then
-        let loff = xhciCmdRing + xhciCmdIdx * 16
-        let mutable lt = structAt<Trb> loff
-        lt.paramLo <- xhciCmdRing &&& 0xFFFFFFFF
-        lt.paramHi <- (xhciCmdRing >>> 32) &&& 0xFFFFFFFF
+    dmaWmb ()
+    t.control <- phase ||| (ty <<< 10) ||| flags
+    let next = index + 1
+    if next = CMD_RING_SIZE - 1 then
+        let mutable lt = kStruct<Trb> (ringSlotK hc.xhciCmdRing 16<bytes> next)
+        lt.paramLo <- dmaLo32 (dmaBufDma hc.xhciCmdRing)
+        lt.paramHi <- dmaHi32 (dmaBufDma hc.xhciCmdRing)
         lt.status <- 0
-        lt.control <- xhciCmdCycle ||| (TRB_LINK <<< 10) ||| (1 <<< 1)
-        xhciCmdCycle <- xhciCmdCycle ^^^ 1
-        xhciCmdIdx <- 0
-    ptrWrite32 (xhciDbBase + 0) 0
+        dmaWmb ()
+        lt.control <- phase ||| (TRB_LINK <<< 10) ||| (1 <<< 1)
+        hc.cmdPhase <- (phase ^^^ 1)
+        hc.cmdIndex <- 0
+    else hc.cmdIndex <- next
+    dmaWmb ()
+    regWr32 hc.xhciDbBase 0<regoff> 0
+    ringSlotDma hc.xhciCmdRing 16<bytes> index
 
-let xhciAllocTrRing (slot: int) (dci: int) =
+let private xhciAllocTrRing (hc: Controller) (slot: int) (dci: int) =
     let idx = slot * 32 + dci
-    let page = pageAlloc ()
-    if page <> 0 then
-        memzero page 4096
-        xhciTrBase.[idx] <- page
-        xhciTrIdx.[idx] <- 0
-        xhciTrCycle.[idx] <- 1
-    page
+    let ring = dmaPages 1<pages>
+    xhciTrSet hc idx 0 (int ring)
+    xhciTrSetRingSize hc idx TR_RING_SIZE
+    xhciTrSet hc idx 1 0
+    xhciTrSet hc idx 2 1
+    ring
 
-let xhciTrPut (slot: int) (dci: int) (plo: int) (phi: int) (st: int) (ctrl: int) =
+let private xhciTrPutOwned (hc: Controller) (slot: int) (dci: int) (plo: int) (phi: int) (st: int) (ctrl: int) (owned: bool) =
     let idx = slot * 32 + dci
-    let ring = xhciTrBase.[idx]
-    let wi = xhciTrIdx.[idx]
-    let cyc = xhciTrCycle.[idx]
-    let off = ring + wi * 16
-    let mutable t = structAt<Trb> off
+    let ring = xhciTrGet hc idx 0 * 1<dmabuf>
+    let wi = xhciTrGet hc idx 1
+    let cyc = xhciTrGet hc idx 2
+    let mutable t = kStruct<Trb> (ringSlotK ring 16<bytes> wi)
     t.paramLo <- plo
     t.paramHi <- phi
     t.status <- st
     // Write control last — cycle bit ownership transfer
-    cpuMfence ()
-    t.control <- (ctrl &&& ~~~1) ||| cyc
+    dmaWmb ()
+    t.control <- (ctrl &&& ~~~1) ||| (if owned then cyc else cyc ^^^ 1)
     let nextWi = wi + 1
-    if nextWi >= TR_RING_SIZE - 1 then
-        let loff = ring + nextWi * 16
-        let mutable lt = structAt<Trb> loff
-        lt.paramLo <- ring &&& 0xFFFFFFFF
-        lt.paramHi <- (ring >>> 32) &&& 0xFFFFFFFF
+    if nextWi >= xhciTrRingSize hc idx - 1 then
+        let mutable lt = kStruct<Trb> (ringSlotK ring 16<bytes> nextWi)
+        lt.paramLo <- dmaLo32 (dmaBufDma ring)
+        lt.paramHi <- dmaHi32 (dmaBufDma ring)
         lt.status <- 0
-        cpuMfence ()
-        lt.control <- cyc ||| (TRB_LINK <<< 10) ||| (1 <<< 1)
-        xhciTrCycle.[idx] <- cyc ^^^ 1
-        xhciTrIdx.[idx] <- 0
+        dmaWmb ()
+        lt.control <- cyc ||| (TRB_LINK <<< 10) ||| (1 <<< 1) ||| (ctrl &&& 0x10)
+        xhciTrSet hc idx 2 (cyc ^^^ 1)
+        xhciTrSet hc idx 1 0
     else
-        xhciTrIdx.[idx] <- nextWi
+        xhciTrSet hc idx 1 nextWi
 
-let xhciRingDoorbell (slot: int) (dci: int) =
-    cpuMfence ()
-    ptrWrite32 (xhciDbBase + slot * 4) dci
+let private xhciTrPut (hc: Controller) (slot: int) (dci: int) (plo: int) (phi: int) (st: int) (ctrl: int) =
+    xhciTrPutOwned hc slot dci plo phi st ctrl true
 
-let xhciPollEvent () =
-    let off = xhciEvtRing + xhciEvtIdx * 16
-    let ctrl = ptrRead32 (off + 12)
-    if (ctrl &&& 1) = xhciEvtCycle then
-        xEvtParamLo <- ptrRead32 off
-        xEvtParamHi <- ptrRead32 (off + 4)
-        xEvtStatus <- ptrRead32 (off + 8)
-        xEvtControl <- ctrl
+let private xhciRingDoorbell (hc: Controller) (slot: int) (dci: int) =
+    dmaWmb ()
+    regWr32 hc.xhciDbBase ((slot * 4) * 1<regoff>) dci
+
+let private xhciPollEvent (hc: Controller) () =
+    let entry = ringSlotK hc.xhciEvtRing 16<bytes> hc.xhciEvtIdx
+    let ctrl = kRd32 entry 12<bytes>
+    if (ctrl &&& 1) = hc.xhciEvtCycle then
+        dmaRmb ()
+        hc.xEvtParamLo <- kRd32 entry 0<bytes>
+        hc.xEvtParamHi <- kRd32 entry 4<bytes>
+        hc.xEvtStatus <- kRd32 entry 8<bytes>
+        hc.xEvtControl <- ctrl
         1
     else 0
 
-let xhciAckEvent () =
-    xhciEvtIdx <- xhciEvtIdx + 1
-    if xhciEvtIdx >= EVT_RING_SIZE then
-        xhciEvtIdx <- 0
-        xhciEvtCycle <- xhciEvtCycle ^^^ 1
-    let erdp = xhciEvtRing + xhciEvtIdx * 16
-    let mutable intr = structAt<XhciIntr> (xhciRtBase + 0x20)
-    intr.erdpLo <- (erdp &&& 0xFFFFFFFF) ||| 0x8
-    intr.erdpHi <- (erdp >>> 32) &&& 0xFFFFFFFF
+let private xhciAckEvent (hc: Controller) () =
+    hc.xhciEvtIdx <- hc.xhciEvtIdx + 1
+    if hc.xhciEvtIdx >= EVT_RING_SIZE then
+        hc.xhciEvtIdx <- 0
+        hc.xhciEvtCycle <- hc.xhciEvtCycle ^^^ 1
+    let erdp = ringSlotDma hc.xhciEvtRing 16<bytes> hc.xhciEvtIdx
+    regWrDmaFlagsHalves hc.xhciRtBase 0x38<regoff> erdp 0x8
 
-let xhciWaitEvent (evtType: int) =
+let private xhciPointerBytes (hc: Controller) =
+    match hc.tablet with
+    | Some report -> report.Bytes
+    | None -> 8<bytes>
+
+// Keep completed HID buffers owned by software until the input process has
+// consumed them. This also prevents a synchronous storage waiter from
+// discarding a HID completion.
+let private xhciInputComplete (hc: Controller) () =
+    if trbType hc.xEvtControl = TRB_TRANSFER_EVENT then
+        let slot = trbSlotId hc.xEvtControl
+        let dci = (hc.xEvtControl >>> 16) &&& 0x1F
+        let cc = trbCompCode hc.xEvtStatus
+        let key = slot * 32 + dci
+        if slot > 0 && slot <= hc.xhciMaxSlots && dci >= 2 && (cc < 26 || cc > 28) &&
+           hc.xEvtControl &&& 4 = 0 then
+            let mutable dev = xhciDevice hc slot
+            let ready = cc = CC_SUCCESS || cc = CC_SHORT_PACKET
+            if key = hc.kbdEndpoint then
+                if hc.xEvtParamLo = dmaLo32 hc.kbdTrb && hc.xEvtParamHi = dmaHi32 hc.kbdTrb then
+                    if ready then hc.kbdReady <- 1 else dev.failed <- 1
+            elif key = hc.mouseEndpoint then
+                if hc.xEvtParamLo = dmaLo32 hc.mouseTrb && hc.xEvtParamHi = dmaHi32 hc.mouseTrb then
+                    if ready then
+                        // Store length plus one so even an empty short report is retired.
+                        hc.mouseReady <- max 0 (int (xhciPointerBytes hc) - (hc.xEvtStatus &&& 0xFFFFFF)) + 1
+                    else dev.failed <- 1
+            elif dci = dev.hubDci && hc.xEvtParamLo = dev.hubTrbLo && hc.xEvtParamHi = dev.hubTrbHi then
+                dev.hubEvent <- cc
+
+// One report is owned by hardware until completion. Re-arm only once the
+// old report is consumed (which may be after another waiter drains the event).
+let private xhciHidArm (hc: Controller) (slot: int) (dci: int) (buf: KPtr) =
+    let address = dmaOfKva buf
+    let control = (TRB_NORMAL <<< 10) ||| (1 <<< 5) ||| (1 <<< 2)
+    let key = slot * 32 + dci
+    let trb = ringSlotDma (xhciTrGet hc key 0 * 1<dmabuf>) 16<bytes> (xhciTrGet hc key 1)
+    let keyboard = key = hc.kbdEndpoint
+    let size = if keyboard then 8<bytes> else xhciPointerBytes hc
+    kZero buf size
+    if keyboard then hc.kbdTrb <- trb
+    else hc.mouseTrb <- trb
+    xhciTrPut hc slot dci (dmaLo32 address) (dmaHi32 address) (int size) control
+    xhciRingDoorbell hc slot dci
+
+let USB_ESTALL = -32
+let USB_ENOSPC = -28
+let USB_EGONE = -19
+let USB_EBADREQ = -22
+let USB_EAGAIN = -11
+let USB_EPROTO = -71
+let USB_ETIMEDOUT = -110
+let USB_ECANCELED = -125
+
+let usbCcStatus (cc: int) =
+    if cc = CC_SUCCESS || cc = CC_SHORT_PACKET then 0
+    elif cc = 6 then USB_ESTALL
+    elif cc = 0 then USB_ETIMEDOUT
+    elif cc = 7 || cc = 8 then USB_ENOSPC
+    elif cc >= 26 && cc <= 28 then USB_ECANCELED
+    else USB_EPROTO
+
+let private usbCeFind (hc: Controller) (key: int) =
+    let mutable e = kptrNull
+    if not (kIsNull hc.usbCeTable) then
+        let mutable i = 0
+        while i < usbCeEndpoints && kIsNull e do
+            let q = kAdd hc.usbCeTable (16<bytes> + i * usbCeStride)
+            if kRd32 q 0<bytes> = key then e <- q
+            i <- i + 1
+    e
+
+let private usbCeEventSlot (hc: Controller) (i: int) =
+    kAdd hc.usbCeTable (usbCeEventStart + i * 8<bytes>)
+
+let private usbCeRing (hc: Controller) (slot: int) (dci: int) =
+    xhciTrGet hc (slot * 32 + dci) 0 * 1<dmabuf>
+
+let private usbClsTransferEvent (hc: Controller) () =
+    if trbType hc.xEvtControl <> TRB_TRANSFER_EVENT || kIsNull hc.usbCeTable then false
+    else
+        let slot = trbSlotId hc.xEvtControl
+        let dci = (hc.xEvtControl >>> 16) &&& 31
+        let key = slot * 32 + dci
+        let e = if slot > 0 && slot < 128 && dci >= 2 then usbCeFind hc key else kptrNull
+        if kIsNull e then false
+        else
+            let cc = trbCompCode hc.xEvtStatus
+            // Underrun/overrun and stop events don't retire any TRBs.
+            // This driver doesn't use Event Data TRBs.
+            if cc <> 14 && cc <> 15 && (cc < 26 || cc > 28) && (hc.xEvtControl &&& 4) = 0 then
+                let ring = usbCeRing hc slot dci
+                let pos = ((int64 hc.xEvtParamHi <<< 32) ||| (int64 hc.xEvtParamLo &&& 0xFFFFFFFFL)) - dmaRaw (dmaBufDma ring)
+                if pos >= 0L && pos < int64 ((USB_CLS_RING_SIZE - 1) * 16) && pos % 16L = 0L then
+                    // At most one event per submitted TRB. The endpoint/ring
+                    // limits (32 * 254 TRBs) are below this staging capacity.
+                    let tail = kRd32 hc.usbCeTable 4<bytes>
+                    let ev = usbCeEventSlot hc tail
+                    kWr32 ev 0<bytes> ((key <<< 8) ||| int (pos / 16L))
+                    kWr32 ev 4<bytes> hc.xEvtStatus
+                    kWr32 hc.usbCeTable 4<bytes> ((tail + 1) &&& (usbCeEventCapacity - 1))
+            true
+
+let private xhciDispatchEvent (hc: Controller) () =
+    if not (usbClsTransferEvent hc ()) then xhciInputComplete hc ()
+
+let private xhciDrainEvents (hc: Controller) () =
+    let mutable n = 0
+    while n < EVT_RING_SIZE && xhciPollEvent hc () = 1 do
+        xhciDispatchEvent hc ()
+        xhciAckEvent hc ()
+        n <- n + 1
+
+let private xhciWaitEvent (hc: Controller) evtType slot dci (command: DmaAddr) =
     let mutable found = 0
     let mutable loops = 0
     let mutable acks = 0
-    while found = 0 && loops < 2000000 do
-        if xhciPollEvent () = 1 then
-            let ty = trbType xEvtControl
-            if ty = evtType then
+    let deadline = deadlineInMs 2000L<ms>
+    while found = 0 && not (deadlinePassed deadline) do
+        if xhciPollEvent hc () = 1 then
+            let ty = trbType hc.xEvtControl
+            let matched =
+                if ty <> evtType then false
+                elif ty = TRB_CMD_COMPLETION then
+                    hc.xEvtParamLo = dmaLo32 command && hc.xEvtParamHi = dmaHi32 command
+                else
+                    let cc = trbCompCode hc.xEvtStatus
+                    (cc < 26 || cc > 28) && trbSlotId hc.xEvtControl = slot && ((hc.xEvtControl >>> 16) &&& 0x1F) = dci
+            if matched then
                 found <- 1
             else
                 acks <- acks + 1
-                xhciAckEvent ()
+                xhciDispatchEvent hc ()
+                xhciAckEvent hc ()
         else
             // I/O port access forces QEMU TCG to trap → process device events
             if loops &&& 15 = 0 then
-                let _ = portIn8 0x80
-                ()
+                ioWait ()
             cpuPause ()
         loops <- loops + 1
     if found = 1 then
-        let cc = trbCompCode xEvtStatus
-        xhciAckEvent ()
+        let cc = trbCompCode hc.xEvtStatus
+        xhciAckEvent hc ()
         cc
     else
         putS " TO lp="
@@ -344,19 +689,19 @@ let xhciWaitEvent (evtType: int) =
         putS " ack="
         putd acks
         putS " idx="
-        putd xhciEvtIdx
+        putd hc.xhciEvtIdx
         putS " cyc="
-        putd xhciEvtCycle
+        putd hc.xhciEvtCycle
         putS "]\n"
         0
 
-let xhciCommand (plo: int) (phi: int) (st: int) (ty: int) (flags: int) =
-    xhciCmdPut plo phi st ty flags
-    xhciWaitEvent TRB_CMD_COMPLETION
+let private xhciCommand (hc: Controller) (plo: int) (phi: int) (st: int) (ty: int) (flags: int) =
+    let command = xhciCmdPut hc plo phi st ty flags
+    xhciWaitEvent hc TRB_CMD_COMPLETION 0 0 command
 
 // --- Context helpers using struct types ---
-let xhciInputCtrlCtx (inCtx: int) (addFlags: int) (dropFlags: int) =
-    let mutable ctx = structAt<XhciInputCtrlCtx> inCtx
+let xhciInputCtrlCtx (inCtx: KPtr) (addFlags: int) (dropFlags: int) =
+    let mutable ctx = kStruct<XhciInputCtrlCtx> inCtx
     ctx.dropFlags <- dropFlags
     ctx.addFlags <- addFlags
     ctx.dw2 <- 0
@@ -366,8 +711,8 @@ let xhciInputCtrlCtx (inCtx: int) (addFlags: int) (dropFlags: int) =
     ctx.dw6 <- 0
     ctx.dw7 <- 0
 
-let xhciWriteSlotCtx (inCtx: int) (spd: int) (routeStr: int) (ctxEntries: int) (port: int) =
-    let mutable sc = structAt<XhciSlotCtx> (inCtx + xhciCtxSize)
+let private xhciWriteSlotCtx (hc: Controller) (inCtx: KPtr) (spd: int) (routeStr: int) (ctxEntries: int) (port: int) =
+    let mutable sc = kStruct<XhciSlotCtx> (kAdd inCtx (hc.xhciCtxSize * 1<bytes>))
     sc.routeString <- routeStr
     sc.speed <- spd
     sc.rsvd0 <- 0
@@ -384,8 +729,8 @@ let xhciWriteSlotCtx (inCtx: int) (spd: int) (routeStr: int) (ctxEntries: int) (
     sc.dw6 <- 0
     sc.dw7 <- 0
 
-let xhciWriteEpCtx (inCtx: int) (dci: int) (epTy: int) (maxPacket: int) (maxBurst: int) (intv: int) (trDeqAddr: int) (dcs: int) =
-    let mutable ep = structAt<XhciEpCtx> (inCtx + (dci + 1) * xhciCtxSize)
+let private xhciWriteEpCtx (hc: Controller) (inCtx: KPtr) (dci: int) (epTy: int) (maxPacket: int) (maxBurst: int) (intv: int) (trDeqAddr: DmaAddr) (dcs: int) =
+    let mutable ep = kStruct<XhciEpCtx> (kAdd inCtx (((dci + 1) * hc.xhciCtxSize) * 1<bytes>))
     ep.epState <- 0
     ep.rsvd0 <- 0
     ep.mult <- 0
@@ -399,8 +744,8 @@ let xhciWriteEpCtx (inCtx: int) (dci: int) (epTy: int) (maxPacket: int) (maxBurs
     ep.rsvd4 <- 0
     ep.maxBurstSize <- maxBurst
     ep.maxPacketSize <- maxPacket
-    ep.trDeqLo <- (trDeqAddr &&& 0xFFFFFFFF) ||| dcs
-    ep.trDeqHi <- (trDeqAddr >>> 32) &&& 0xFFFFFFFF
+    ep.trDeqLo <- dmaLo32 trDeqAddr ||| dcs
+    ep.trDeqHi <- dmaHi32 trDeqAddr
     let avgTrb = if epTy = EP_CONTROL then 8 elif epTy = EP_INTR_IN then maxPacket else 1024
     ep.avgTrbLen <- avgTrb
     ep.maxESITPayload <- 0
@@ -413,101 +758,125 @@ let xhciWriteEpCtx (inCtx: int) (dci: int) (epTy: int) (maxPacket: int) (maxBurs
 // Real PCs may still drive the controller from SMM (legacy keyboard
 // emulation). Take ownership and switch its SMIs off before resetting it;
 // QEMU's xHCI has no such capability, so this is a no-op there.
-let xhciFindExtCap (bar: int) (capId: int) =
-    let hcc1 = ptrRead32 (bar + 0x10)
-    let mutable off = ((hcc1 >>> 16) &&& 0xFFFF) * 4
-    let mutable found = 0
-    let mutable safety = 64
-    while off <> 0 && found = 0 && safety > 0 do
-        let v = ptrRead32 (bar + off)
-        if v &&& 0xFF = capId then found <- bar + off
-        else
-            let next = ((v >>> 8) &&& 0xFF) * 4
-            let nextOff = if next = 0 then 0 else off + next
-            off <- nextOff
-        safety <- safety - 1
-    found
-
-let xhciBiosHandoff (bar: int) =
-    let cap = xhciFindExtCap bar 1
-    if cap <> 0 then
-        ptrWrite8 (cap + 3) 1                       // HC OS Owned Semaphore
-        let mutable w = 0
-        while w < 5000000 && (ptrRead8 (cap + 2) &&& 1) <> 0 do
-            cpuPause ()
-            w <- w + 1
-        let biosStill = ptrRead8 (cap + 2) &&& 1
-        if biosStill <> 0 then ptrWrite8 (cap + 2) 0  // firmware never let go: take it
+let xhciBiosHandoff (bar: MmioBase) =
+    let first = (((regRd32 bar 0x10<regoff> >>> 16) &&& 0xFFFF) * 4) * 1<regoff>
+    let capOff = regFindExtCap bar first 1
+    if capOff <> 0<regoff> then
+        let cap = regSub bar capOff
+        regWr8 cap 3<regoff> 1                       // HC OS Owned Semaphore
+        let deadline = deadlineInMs 5000L<ms>
+        while not (deadlinePassed deadline) && (regRd8 cap 2<regoff> &&& 1) <> 0 do
+            cpuRelax ()
+        let biosStill = regRd8 cap 2<regoff> &&& 1
+        if biosStill <> 0 then regWr8 cap 2<regoff> 0  // firmware never let go: take it
         // USBLEGCTLSTS: SMI enables off, write-1-to-clear the SMI events
-        let ctl = ptrRead32 (cap + 4)
+        let ctl = regRd32 cap 4<regoff>
         let keep = ctl &&& ((7 <<< 1) ||| (0xFF <<< 5) ||| (7 <<< 17))
-        ptrWrite32 (cap + 4) (keep ||| (7 <<< 29))
+        regWr32 cap 4<regoff> (keep ||| (7 <<< 29))
         putS "[XHCI] BIOS handoff"
         if biosStill <> 0 then putS " (forced)"
         nl ()
 
-let xhciInit () =
-    if xhciFound = 0 then ()
-    else
+let private xhciStop (hc: Controller) =
+    let op = hc.xhciOpBase
+    regWr32 op 0<regoff> (regRd32 op 0<regoff> &&& ~~~5)
+    let deadline = deadlineInMs 100L<ms>
+    while regRd32 op 0x04<regoff> &&& 1 = 0 && not (deadlinePassed deadline) do cpuPause ()
+    regRd32 op 0x04<regoff> &&& 1 <> 0
 
-    let bar = xhciBar
-    pciEnableMemoryBusMaster xhciBus xhciDev xhciFunc
+let private xhciReset (hc: Controller) =
+    let op = hc.xhciOpBase
+    // HCRST is legal only after HCHalted. Don't retire DMA on a timeout.
+    regWr32 op 0<regoff> 2
+    let deadline = deadlineInMs 1000L<ms>
+    let pending () = regRd32 op 0<regoff> &&& 2 <> 0 || regRd32 op 4<regoff> &&& 0x0800 <> 0
+    while pending () && not (deadlinePassed deadline) do cpuPause ()
+    not (pending ())
+
+let private xhciRun (hc: Controller) =
+    let op = hc.xhciOpBase
+    kZero (dmaBufK hc.xhciDcbaap) pageBytes
+    kZero (dmaBufK hc.xhciCmdRing) pageBytes
+    kZero (dmaBufK hc.xhciEvtRing) (EVT_RING_SIZE * 16<bytes>)
+    hc.cmdIndex <- 0
+    hc.cmdPhase <- 1
+    hc.xhciEvtIdx <- 0
+    hc.xhciEvtCycle <- 1
+    hc.xEvtParamLo <- 0
+    hc.xEvtParamHi <- 0
+    hc.xEvtStatus <- 0
+    hc.xEvtControl <- 0
+    if hc.scratchArray <> 0<dmabuf> then dmaWrAddrAt hc.xhciDcbaap 0 (dmaBufDma hc.scratchArray)
+    let evt = dmaBufDma hc.xhciEvtRing
+    let mutable erst = kStruct<ErstEntry> (dmaBufK hc.xhciEvtErst)
+    erst.rsBaseLo <- dmaLo32 evt
+    erst.rsBaseHi <- dmaHi32 evt
+    erst.rsSize <- EVT_RING_SIZE
+    erst.rsvd <- 0
+    dmaWmb ()
+    regWr32 op 0x38<regoff> hc.xhciMaxSlots
+    regWrDmaHalves op 0x30<regoff> (dmaBufDma hc.xhciDcbaap)
+    regWrDmaFlagsHalves op 0x18<regoff> (dmaBufDma hc.xhciCmdRing) 1
+    // Polling owner: the event ring is independent of interrupt delivery.
+    let mutable intr0 = regStruct<XhciIntr> (regSub hc.xhciRtBase 0x20<regoff>)
+    intr0.erstsz <- 1
+    intr0.erdpLo <- dmaLo32 evt
+    intr0.erdpHi <- dmaHi32 evt
+    intr0.erstbaLo <- dmaLo32 (dmaBufDma hc.xhciEvtErst)
+    intr0.erstbaHi <- dmaHi32 (dmaBufDma hc.xhciEvtErst)
+    intr0.imod <- 0
+    intr0.iman <- 1
+    regWr32 op 0<regoff> 1
+    let deadline = deadlineInMs 100L<ms>
+    while regRd32 op 4<regoff> &&& 1 <> 0 && not (deadlinePassed deadline) do cpuPause ()
+    let running = regRd32 op 4<regoff> &&& 1 = 0
+    if running then putS "[XHCI] Running\n"
+    running
+
+let private xhciInit (hc: Controller) () =
+    let bar = hc.bar
+    hc.xhciDevices <- pageAllocContiguousK 2
+    if kIsNull hc.xhciDevices then failwith "xhci: state allocation failed"
+    hc.kbdReport <- pageAllocContiguousK 1
+    hc.mouseReport <- pageAllocContiguousK 1
+    hc.mscScratch <- pageAllocContiguousK 1
+    hc.xhciDescBuf <- pageAllocContiguousK 1
+    if kIsNull hc.kbdReport || kIsNull hc.mouseReport || kIsNull hc.mscScratch || kIsNull hc.xhciDescBuf then
+        failwith "xhci: transfer buffer allocation failed"
+    kZero hc.xhciDevices 8192<bytes>
+    usbClsStateInit hc ()
+    pciEnable (hc.bdf) true false true
     xhciBiosHandoff bar
 
-    let capLen = ptrRead32 bar &&& 0xFF
-    let hcsParams1 = ptrRead32 (bar + 0x04)
-    let hcsParams2 = ptrRead32 (bar + 0x08)
-    let hccParams1 = ptrRead32 (bar + 0x10)
-    let dbOff = ptrRead32 (bar + 0x14)
-    let rtsOff = ptrRead32 (bar + 0x18)
+    let capLen = regRd32 bar 0<regoff> &&& 0xFF
+    let hcsParams1 = regRd32 bar 0x04<regoff>
+    let hcsParams2 = regRd32 bar 0x08<regoff>
+    let hccParams1 = regRd32 bar 0x10<regoff>
+    let dbOff = regRd32 bar 0x14<regoff>
+    let rtsOff = regRd32 bar 0x18<regoff>
 
-    xhciOpBase <- bar + capLen
-    xhciDbBase <- bar + (dbOff &&& ~~~3)
-    xhciRtBase <- bar + (rtsOff &&& ~~~0x1F)
-    xhciMaxSlots <- hcsParams1 &&& 0xFF
-    xhciMaxPorts <- (hcsParams1 >>> 24) &&& 0xFF
-    if hccParams1 &&& 0x04 <> 0 then xhciCtxSize <- 64
+    hc.xhciOpBase <- regSub bar (capLen * 1<regoff>)
+    hc.xhciDbBase <- regSub bar ((dbOff &&& ~~~3) * 1<regoff>)
+    hc.xhciRtBase <- regSub bar ((rtsOff &&& ~~~0x1F) * 1<regoff>)
+    hc.xhciMaxSlots <- min xhciSlotLimit (hcsParams1 &&& 0xFF)
+    hc.xhciMaxPorts <- (hcsParams1 >>> 24) &&& 0xFF
+    if hccParams1 &&& 0x04 <> 0 then hc.xhciCtxSize <- 64
 
     putS "[XHCI] slots="
-    putd xhciMaxSlots
+    putd hc.xhciMaxSlots
     putS " ports="
-    putd xhciMaxPorts
+    putd hc.xhciMaxPorts
     putS " ctx="
-    putd xhciCtxSize
+    putd hc.xhciCtxSize
     nl ()
 
-    let op = xhciOpBase
-
-    // Stop controller
-    let cmd = ptrRead32 op
-    ptrWrite32 op (cmd &&& ~~~1)
-    let mutable w = 0
-    while w < 100000 && (ptrRead32 (op + 0x04) &&& 1) = 0 do
-        cpuPause ()
-        w <- w + 1
-
-    // Reset controller
-    ptrWrite32 op 0x02
-    w <- 0
-    while w < 1000000 && (ptrRead32 op &&& 0x02) <> 0 do
-        cpuPause ()
-        w <- w + 1
-    w <- 0
-    while w < 1000000 && (ptrRead32 (op + 0x04) &&& 0x0800) <> 0 do
-        cpuPause ()
-        w <- w + 1
-
+    if not (xhciStop hc) || not (xhciReset hc) then failwith "xhci: initial reset failed"
     putS "[XHCI] Reset OK\n"
-
-    // Configure max device slots
-    let maxSlots = if xhciMaxSlots > 64 then 64 else xhciMaxSlots
-    ptrWrite32 (op + 0x38) maxSlots
-
-    // Allocate DCBAAP
-    xhciDcbaap <- pageAlloc ()
-    memzero xhciDcbaap 4096
-    ptrWrite32 (op + 0x30) (xhciDcbaap &&& 0xFFFFFFFF)
-    ptrWrite32 (op + 0x34) ((xhciDcbaap >>> 32) &&& 0xFFFFFFFF)
+    xhciTrTabInit hc ()
+    hc.xhciDcbaap <- dmaPages 1<pages>
+    hc.xhciCmdRing <- dmaPages 1<pages>
+    hc.xhciEvtRing <- dmaPages 1<pages>
+    hc.xhciEvtErst <- dmaPages 1<pages>
 
     // Handle scratchpad buffers
     let spHi = (hcsParams2 >>> 21) &&& 0x1F
@@ -517,114 +886,65 @@ let xhciInit () =
         putS "[XHCI] SP="
         putd scratchCount
         nl ()
-        let spArray = pageAlloc ()
-        memzero spArray 4096
+        hc.scratchArray <- dmaPages (((scratchCount + 511) / 512) * 1<pages>)
         let mutable si = 0
-        while si < scratchCount && si < 256 do
-            let spPage = pageAlloc ()
-            if spPage <> 0 then
-                memzero spPage 4096
-                ptrWrite64 (spArray + si * 8) spPage
+        while si < scratchCount do
+            let page = pageAllocContiguousP 1
+            if page = paddrOf 0L then failwith "xhci: scratchpad allocation failed"
+            kZero (kvaOfPaddr page) 4096<bytes>
+            dmaWrAddrAt hc.scratchArray si (dmaOfPaddr page)
             si <- si + 1
-        ptrWrite64 xhciDcbaap spArray
 
-    // Allocate command ring
-    xhciCmdRing <- pageAlloc ()
-    memzero xhciCmdRing 4096
-    xhciCmdIdx <- 0
-    xhciCmdCycle <- 1
-    ptrWrite32 (op + 0x18) ((xhciCmdRing &&& 0xFFFFFFFF) ||| 1)
-    ptrWrite32 (op + 0x1C) ((xhciCmdRing >>> 32) &&& 0xFFFFFFFF)
-
-    // Allocate event ring + ERST
-    xhciEvtRing <- pageAllocContiguous 2
-    memzero xhciEvtRing 8192
-    xhciEvtIdx <- 0
-    xhciEvtCycle <- 1
-
-    xhciEvtErst <- pageAlloc ()
-    memzero xhciEvtErst 4096
-    let mutable erst = structAt<ErstEntry> xhciEvtErst
-    erst.rsBaseLo <- xhciEvtRing &&& 0xFFFFFFFF
-    erst.rsBaseHi <- (xhciEvtRing >>> 32) &&& 0xFFFFFFFF
-    erst.rsSize <- EVT_RING_SIZE
-    erst.rsvd <- 0
-
-    // Configure interrupter 0
-    let mutable intr0 = structAt<XhciIntr> (xhciRtBase + 0x20)
-    intr0.erstsz <- 1
-    intr0.erdpLo <- xhciEvtRing &&& 0xFFFFFFFF
-    intr0.erdpHi <- (xhciEvtRing >>> 32) &&& 0xFFFFFFFF
-    intr0.erstbaLo <- xhciEvtErst &&& 0xFFFFFFFF
-    intr0.erstbaHi <- (xhciEvtErst >>> 32) &&& 0xFFFFFFFF
-    intr0.imod <- 0
-    intr0.iman <- 0x02
-
-    // Enable MSI-X if available
-    let msixCap = pciFindCap xhciBus xhciDev xhciFunc 0x11
-    if msixCap > 0 then
-        let evtFlagPage = pageAlloc ()
-        if evtFlagPage <> 0 then
-            memzero evtFlagPage 4096
-            xhciEvtFlag <- evtFlagPage
-            msixEnable xhciBus xhciDev xhciFunc msixCap
-            msixSetEntry msixLastTableBase 0 52
-            msixUnmask xhciBus xhciDev xhciFunc msixCap
-            // Build ISR stub for vector 52
-            if isrStubPage <> 0 then
-                // isrStubPage layout: +0 timer, +64 net RX, +128 net TX,
-                // +256 IDTR (APs load it from there, see ap.fs), +512 xHCI.
-                // This stub used to sit at +256 and overwrite the IDTR.
-                let stub52 = isrStubPage + 512
-                // flag + wake (a proc in sync (WaitFlag xhciEvtFlag) blocks
-                // instead of polling) + EOI: the shared path, proc.fs isrWake
-                let _ = isrEmitWakeStub stub52 xhciEvtFlag
-                idtSetEntry 52 stub52
-            putS "[XHCI] MSI-X OK\n"
-
-    // Start controller
-    ptrWrite32 op 0x05
-    w <- 0
-    while w < 10000 do
-        cpuPause ()
-        w <- w + 1
-
-    putS "[XHCI] Running\n"
+    if not (xhciRun hc) then failwith "xhci: start failed"
 
 // --- Control transfer ---
-let xhciControlXfer (slot: int) (bmReqType: int) (bRequest: int) (wValue: int) (wIndex: int) (wLength: int) (dataBuf: int) (dataDir: int) =
+let private xhciControlXfer (hc: Controller) (slot: int) (bmReqType: int) (bRequest: int) (wValue: int) (wIndex: int) (wLength: int) (dataBuf: KPtr) (dataDir: int) =
     let dci = 1
     let setupLo = (bmReqType &&& 0xFF) ||| ((bRequest &&& 0xFF) <<< 8) ||| ((wValue &&& 0xFFFF) <<< 16)
     let setupHi = (wIndex &&& 0xFFFF) ||| ((wLength &&& 0xFFFF) <<< 16)
     let trt = if wLength = 0 then 0 elif dataDir = 1 then 3 else 2
     let setupCtrl = (TRB_SETUP <<< 10) ||| (1 <<< 6) ||| (trt <<< 16)
-    xhciTrPut slot dci setupLo setupHi 8 setupCtrl
+    xhciTrPut hc slot dci setupLo setupHi 8 setupCtrl
 
     if wLength > 0 then
-        let dataLo = dataBuf &&& 0xFFFFFFFF
-        let dataHi = (dataBuf >>> 32) &&& 0xFFFFFFFF
+        let dma = dmaOfKva dataBuf
+        let dataLo = dmaLo32 dma
+        let dataHi = dmaHi32 dma
         let dir = if dataDir = 1 then (1 <<< 16) else 0
         let dataCtrl = (TRB_DATA <<< 10) ||| dir
-        xhciTrPut slot dci dataLo dataHi (wLength &&& 0x1FFFF) dataCtrl
+        xhciTrPut hc slot dci dataLo dataHi (wLength &&& 0x1FFFF) dataCtrl
 
     let statusDir = if dataDir = 1 && wLength > 0 then 0 else (1 <<< 16)
     let statusCtrl = (TRB_STATUS <<< 10) ||| (1 <<< 5) ||| statusDir
-    xhciTrPut slot dci 0 0 0 statusCtrl
-    xhciRingDoorbell slot dci
-    xhciWaitEvent TRB_TRANSFER_EVENT
+    xhciTrPut hc slot dci 0 0 0 statusCtrl
+    xhciRingDoorbell hc slot dci
+    let cc = xhciWaitEvent hc TRB_TRANSFER_EVENT slot dci (dmaOfDevice 0L)
+    if cc = 0 then
+        // A timeout does not return ownership of the data buffer. Stop EP0
+        // and advance its dequeue past the abandoned TD before callers may
+        // release or reuse that buffer.
+        let stopped = xhciCommand hc 0 0 0 TRB_STOP_EP ((slot <<< 24) ||| (dci <<< 16))
+        if stopped <> CC_SUCCESS then kernelPanic "xhci: timed-out control endpoint did not stop"
+        let idx = slot * 32 + dci
+        let ring = xhciTrGet hc idx 0 * 1<dmabuf>
+        let deq = ringSlotDma ring 16<bytes> (xhciTrGet hc idx 1)
+        let reset = xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc idx 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE ((slot <<< 24) ||| (dci <<< 16))
+        if reset <> CC_SUCCESS then kernelPanic "xhci: control dequeue update failed"
+        putS "[XHCI] timed-out control endpoint stopped\n"
+    cc
 
 // --- USB standard requests ---
-let usbGetDescriptor (slot: int) (descType: int) (descIdx: int) (buf: int) (len: int) =
-    xhciControlXfer slot 0x80 6 ((descType <<< 8) ||| descIdx) 0 len buf 1
+let private usbGetDescriptor (hc: Controller) (slot: int) (descType: int) (descIdx: int) (buf: KPtr) (len: int) =
+    xhciControlXfer hc slot 0x80 6 ((descType <<< 8) ||| descIdx) 0 len buf 1
 
-let usbSetConfig (slot: int) (configVal: int) =
-    xhciControlXfer slot 0x00 9 configVal 0 0 0 0
+let private usbSetConfig (hc: Controller) (slot: int) (configVal: int) =
+    xhciControlXfer hc slot 0x00 9 configVal 0 0 kptrNull 0
 
-let usbSetProtocol (slot: int) (ifNum: int) (proto: int) =
-    xhciControlXfer slot 0x21 0x0B proto ifNum 0 0 0
+let private usbSetProtocol (hc: Controller) (slot: int) (ifNum: int) (proto: int) =
+    xhciControlXfer hc slot 0x21 0x0B proto ifNum 0 kptrNull 0
 
-let usbSetIdle (slot: int) (ifNum: int) =
-    xhciControlXfer slot 0x21 0x0A 0 ifNum 0 0 0
+let private usbSetIdle (hc: Controller) (slot: int) (ifNum: int) =
+    xhciControlXfer hc slot 0x21 0x0A 0 ifNum 0 kptrNull 0
 
 // --- Device enumeration ---
 let xhciEp0MaxPacket (spd: int) =
@@ -634,560 +954,1823 @@ let xhciEp0MaxPacket (spd: int) =
     elif spd = XSPEED_SUPER then 512
     else 64
 
-let xhciAddressDevice (port: int) (spd: int) =
-    let cc = xhciCommand 0 0 0 TRB_ENABLE_SLOT 0
+let private xhciInputCommand (hc: Controller) slot ty =
+    let dma = dmaBufDma (xhciInputBuf hc slot)
+    xhciCommand hc (dmaLo32 dma) (dmaHi32 dma) 0 ty (slot <<< 24)
+
+let private xhciDisableSlot (hc: Controller) slot =
+    xhciCommand hc 0 0 0 TRB_DISABLE_SLOT (slot <<< 24) = CC_SUCCESS
+
+// Call only after Disable Slot completed: no endpoint can DMA to these
+// buffers after they are returned, including when an Address Device failed.
+let private xhciFreeSlot (hc: Controller) slot =
+    dmaWrAddrAt hc.xhciDcbaap slot (dmaOfDevice 0L)
+    for dci = 1 to 31 do
+        let key = slot * 32 + dci
+        dmaFree (xhciTrGet hc key 0 * 1<dmabuf>)
+        xhciTrSet hc key 0 0
+    dmaFree (xhciInputBuf hc slot)
+    dmaFree (xhciOutputBuf hc slot)
+    dmaFree ((xhciDevice hc slot).hubBuffer * 1<dmabuf>)
+    let debounce = hc.hubDebounce.[slot]
+    if not (kIsNull debounce) then
+        hc.hubDebounce.[slot] <- kptrNull
+        pageFreeK debounce
+    kZero (xhciDevicePtr hc slot) 64<bytes>
+
+let private xhciAddressDevice (hc: Controller) parent port spd =
+    let cc = xhciCommand hc 0 0 0 TRB_ENABLE_SLOT 0
     if cc <> CC_SUCCESS then
         putS "[XHCI] EnableSlot fail\n"
         0
     else
-    let slot = trbSlotId xEvtControl
-    putS "[XHCI] slot="
-    putd slot
-    putS " port="
-    putd port
-    putS " spd="
-    putd spd
-    nl ()
+        let slot = trbSlotId hc.xEvtControl
+        let mutable dev = xhciDevice hc slot
+        dev.parent <- parent
+        dev.port <- port
+        dev.speed <- spd
+        dev.rootPort <- port
+        if parent <> 0 then
+            let hub = xhciDevice hc parent
+            dev.rootPort <- hub.rootPort
+            dev.depth <- hub.depth + 1
+            dev.route <- hub.route ||| ((min port 15) <<< (hub.depth * 4))
 
-    xhciSlotPort.[slot] <- port
-    xhciSlotSpeed.[slot] <- spd
+        let outCtx = dmaPages 1<pages>
+        let inCtxBuf = dmaPages 1<pages>
+        dev.output <- int outCtx
+        dev.input <- int inCtxBuf
+        dmaWrAddrAt hc.xhciDcbaap slot (dmaBufDma outCtx)
+        let inCtx = dmaBufK inCtxBuf
 
-    let outCtx = pageAlloc ()
-    memzero outCtx 4096
-    xhciOutCtx.[slot] <- outCtx
-    ptrWrite64 (xhciDcbaap + slot * 8) outCtx
-
-    let inCtx = pageAlloc ()
-    memzero inCtx 4096
-    xhciInCtx.[slot] <- inCtx
-
-    let ep0Ring = xhciAllocTrRing slot 1
-    if ep0Ring = 0 then
-        putS "[XHCI] EP0 alloc fail\n"
-        0
-    else
-
-    let maxPkt = xhciEp0MaxPacket spd
-    xhciInputCtrlCtx inCtx 0x03 0
-    xhciWriteSlotCtx inCtx spd 0 1 port
-    xhciWriteEpCtx inCtx 1 EP_CONTROL maxPkt 0 0 ep0Ring 1
-
-    let inCtxLo = inCtx &&& 0xFFFFFFFF
-    let inCtxHi = (inCtx >>> 32) &&& 0xFFFFFFFF
-    let addrCc = xhciCommand inCtxLo inCtxHi 0 TRB_ADDRESS_DEVICE (slot <<< 24)
-    if addrCc <> CC_SUCCESS then
-        putS "[XHCI] Addr fail cc="
-        putd addrCc
-        nl ()
-        0
-    else
-        putS "[XHCI] Addressed\n"
-        slot
-
-let xhciConfigureEndpoints (slot: int) (numEps: int) (epDcis: int) (epTypes: int) (epMaxPkts: int) (epIntervals: int) =
-    let inCtx = xhciInCtx.[slot]
-    memzero inCtx 4096
-    let spd = xhciSlotSpeed.[slot]
-    let port = xhciSlotPort.[slot]
-
-    let mutable addFlags = 1
-    let mutable maxDci = 1
-    let mutable ei = 0
-    while ei < numEps do
-        let dci = ptrRead32 (epDcis + ei * 8)
-        addFlags <- addFlags ||| (1 <<< dci)
-        if dci > maxDci then maxDci <- dci
-        ei <- ei + 1
-
-    xhciInputCtrlCtx inCtx addFlags 0
-    xhciWriteSlotCtx inCtx spd 0 maxDci port
-
-    let ep0Ring = xhciTrBase.[slot * 32 + 1]
-    let ep0MaxPkt = xhciEp0MaxPacket spd
-    xhciWriteEpCtx inCtx 1 EP_CONTROL ep0MaxPkt 0 0 ep0Ring 1
-
-    ei <- 0
-    while ei < numEps do
-        let dci = ptrRead32 (epDcis + ei * 8)
-        let epTy = ptrRead32 (epTypes + ei * 8)
-        let maxPkt = ptrRead32 (epMaxPkts + ei * 8)
-        let intv = ptrRead32 (epIntervals + ei * 8)
-        let trRing = xhciAllocTrRing slot dci
-        xhciWriteEpCtx inCtx dci epTy maxPkt 0 intv trRing 1
-        ei <- ei + 1
-
-    let inCtxLo = inCtx &&& 0xFFFFFFFF
-    let inCtxHi = (inCtx >>> 32) &&& 0xFFFFFFFF
-    xhciCommand inCtxLo inCtxHi 0 TRB_CONFIGURE_EP (slot <<< 24)
-
-// --- Parse config descriptor and enumerate device ---
-let mutable xhciDescBuf = 0
-
-let xhciEnumerateDevice (slot: int) =
-    if xhciDescBuf = 0 then
-        xhciDescBuf <- pageAlloc ()
-        if xhciDescBuf <> 0 then memzero xhciDescBuf 4096
-
-    if xhciDescBuf = 0 then 0
-    else
-
-    let buf = xhciDescBuf
-    memzero buf 4096
-
-    let devCc = usbGetDescriptor slot USB_DESC_DEVICE 0 buf 18
-    if devCc <> CC_SUCCESS && devCc <> CC_SHORT_PACKET then
-        putS "[XHCI] DevDesc fail\n"
-        0
-    else
-
-    let devClass = ptrRead8 (buf + 4)
-    let numConfigs = ptrRead8 (buf + 17)
-    putS "[XHCI] devCls="
-    putx8 devClass
-    putS " cfgs="
-    putd numConfigs
-    nl ()
-
-    if numConfigs = 0 then 0
-    else
-
-    memzero buf 4096
-    let cfgCc = usbGetDescriptor slot USB_DESC_CONFIG 0 buf 9
-    if cfgCc <> CC_SUCCESS && cfgCc <> CC_SHORT_PACKET then 0
-    else
-    let totalLen = ptrRead8 (buf + 2) ||| (ptrRead8 (buf + 3) <<< 8)
-    let configVal = ptrRead8 (buf + 5)
-    let fetchLen = if totalLen > 512 then 512 else totalLen
-
-    memzero buf 4096
-    let cfgCc2 = usbGetDescriptor slot USB_DESC_CONFIG 0 buf fetchLen
-    if cfgCc2 <> CC_SUCCESS && cfgCc2 <> CC_SHORT_PACKET then 0
-    else
-
-    putS "[XHCI] cfgLen="
-    putd totalLen
-    nl ()
-
-    let epDcis = xhciDescBuf + 2048
-    let epTypes = xhciDescBuf + 2048 + 128
-    let epMaxPkts = xhciDescBuf + 2048 + 256
-    let epIntervals = xhciDescBuf + 2048 + 384
-    let mutable numEps = 0
-    let mutable deviceKind = 0
-    let mutable ifClass = 0
-    let mutable ifSubClass = 0
-    let mutable ifProtocol = 0
-    let mutable ifNum = 0
-    let mutable pos = 0
-    while pos < fetchLen - 1 do
-        let dLen = ptrRead8 (buf + pos)
-        let dType = ptrRead8 (buf + pos + 1)
-        if dLen < 2 then pos <- fetchLen
+        let ep0Ring = xhciAllocTrRing hc slot 1
+        xhciInputCtrlCtx inCtx 0x03 0
+        xhciWriteSlotCtx hc inCtx spd dev.route 1 dev.rootPort
+        if spd < XSPEED_HIGH then
+            // The first HS ancestor owns the TT, on the branch toward this
+            // device (which can include additional full-speed hubs).
+            let mutable tt = parent
+            let mutable ttPort = port
+            while tt <> 0 && (xhciDevice hc tt).speed <> XSPEED_HIGH do
+                let ancestor = xhciDevice hc tt
+                ttPort <- ancestor.port
+                tt <- ancestor.parent
+            if tt <> 0 then
+                let mutable sc = kStruct<XhciSlotCtx> (kAdd inCtx (hc.xhciCtxSize * 1<bytes>))
+                sc.dw2 <- tt ||| (ttPort <<< 8)
+        xhciWriteEpCtx hc inCtx 1 EP_CONTROL (xhciEp0MaxPacket spd) 0 0 (dmaBufDma ep0Ring) 1
+        let addrCc = xhciInputCommand hc slot TRB_ADDRESS_DEVICE
+        if addrCc <> CC_SUCCESS then
+            putS "[XHCI] Addr fail cc="
+            putd addrCc
+            nl ()
+            if xhciDisableSlot hc slot then xhciFreeSlot hc slot
+            0
         else
-        if dType = USB_DESC_INTERFACE then
-            ifNum <- ptrRead8 (buf + pos + 2)
-            ifClass <- ptrRead8 (buf + pos + 5)
-            ifSubClass <- ptrRead8 (buf + pos + 6)
-            ifProtocol <- ptrRead8 (buf + pos + 7)
-            putS "[XHCI] if="
-            putd ifNum
-            putS " cls="
-            putx8 ifClass
-            putc 46; putx8 ifSubClass
-            putc 46; putx8 ifProtocol
-            nl ()
-            if ifClass = USB_CLASS_HID && ifProtocol = HID_PROTO_KBD then
-                deviceKind <- 1
-            elif ifClass = USB_CLASS_HID && ifProtocol = HID_PROTO_MOUSE then
-                deviceKind <- 2
-            elif ifClass = USB_CLASS_MSC then
-                deviceKind <- 3
-        elif dType = USB_DESC_ENDPOINT && numEps < 16 then
-            let epAddr = ptrRead8 (buf + pos + 2)
-            let epAttr = ptrRead8 (buf + pos + 3)
-            let epMaxPkt = ptrRead8 (buf + pos + 4) ||| (ptrRead8 (buf + pos + 5) <<< 8)
-            let epInterval = ptrRead8 (buf + pos + 6)
-            let epNum = epAddr &&& 0x0F
-            let epDirIn = (epAddr >>> 7) &&& 1
-            let dci = epNum * 2 + epDirIn
-            let xferType = epAttr &&& 0x03
-            let epTy =
-                if xferType = 2 then
-                    if epDirIn = 1 then EP_BULK_IN else EP_BULK_OUT
-                elif xferType = 3 then
-                    if epDirIn = 1 then EP_INTR_IN else EP_INTR_IN // both IN for boot protocol
-                else EP_CONTROL
-            let intv =
-                if xferType = 3 then
-                    let sp = xhciSlotSpeed.[slot]
-                    if sp = XSPEED_HIGH || sp = XSPEED_SUPER then
-                        if epInterval > 0 then epInterval else 1
-                    else
-                        if epInterval <= 1 then 3
-                        elif epInterval <= 2 then 4
-                        elif epInterval <= 4 then 5
-                        elif epInterval <= 8 then 6
-                        elif epInterval <= 16 then 7
-                        else 8
-                else 0
-            ptrWrite32 (epDcis + numEps * 8) dci
-            ptrWrite32 (epTypes + numEps * 8) epTy
-            ptrWrite32 (epMaxPkts + numEps * 8) epMaxPkt
-            ptrWrite32 (epIntervals + numEps * 8) intv
-
-            putS "[XHCI] ep"
-            putd epNum
-            if epDirIn = 1 then putS "IN" else putS "OUT"
-            putS " dci="
-            putd dci
-            putS " mp="
-            putd epMaxPkt
-            nl ()
-
-            if deviceKind = 1 && epTy = EP_INTR_IN then
-                usbKbdDci <- dci
-            elif deviceKind = 2 && epTy = EP_INTR_IN then
-                usbMouseDci <- dci
-            elif deviceKind = 3 then
-                if epTy = EP_BULK_IN then usbMscDciIn <- dci
-                elif epTy = EP_BULK_OUT then usbMscDciOut <- dci
-
-            numEps <- numEps + 1
-        pos <- pos + dLen
-
-    if numEps = 0 then 0
-    else
-
-    let setCfgCc = usbSetConfig slot configVal
-    if setCfgCc <> CC_SUCCESS then
-        putS "[XHCI] SetCfg fail\n"
-
-    let cfgCc3 = xhciConfigureEndpoints slot numEps epDcis epTypes epMaxPkts epIntervals
-    if cfgCc3 <> CC_SUCCESS then
-        putS "[XHCI] CfgEP fail cc="
-        putd cfgCc3
-        nl ()
-        0
-    else
-
-    if deviceKind = 1 then
-        usbKbdSlot <- slot
-        let _ = usbSetProtocol slot ifNum 0
-        let _ = usbSetIdle slot ifNum
-        usbKbdBuf <- pageAlloc ()
-        if usbKbdBuf <> 0 then memzero usbKbdBuf 4096
-        putS "[USB] Keyboard ready\n"
-        1
-    elif deviceKind = 2 then
-        usbMouseSlot <- slot
-        let _ = usbSetProtocol slot ifNum 0
-        let _ = usbSetIdle slot ifNum
-        usbMouseBuf <- pageAlloc ()
-        if usbMouseBuf <> 0 then memzero usbMouseBuf 4096
-        putS "[USB] Mouse ready\n"
-        2
-    elif deviceKind = 3 then
-        usbMscSlot <- slot
-        usbMscBuf <- pageAlloc ()
-        if usbMscBuf <> 0 then memzero usbMscBuf 4096
-        usbMscTag <- 1
-        putS "[USB] Storage ready\n"
-        3
-    else
-        putS "[USB] Unknown device\n"
-        0
-
-// --- Port scanning ---
-let xhciEnumeratePorts () =
-    if xhciFound = 0 then ()
-    else
-    if xhciDescBuf = 0 then
-        xhciDescBuf <- pageAlloc ()
-        if xhciDescBuf <> 0 then memzero xhciDescBuf 4096
-
-    let mutable port = 1
-    while port <= xhciMaxPorts do
-        let portsc = ptrRead32 (xhciOpBase + 0x400 + (port - 1) * 16)
-        let ccs = portsc &&& 1
-        let ped = (portsc >>> 1) &&& 1
-        let spd = (portsc >>> 10) &&& 0xF
-        if ccs = 1 then
-            putS "[XHCI] Port "
+            putS "[XHCI] Addressed slot="
+            putd slot
+            putS " root="
+            putd dev.rootPort
+            putS " route="
+            putxL (int64 dev.route)
+            putS " parent="
+            putd parent
+            putS " port="
             putd port
-            putS " CCS spd="
+            putS " speed="
             putd spd
             nl ()
+            slot
 
-            if ped = 0 then
-                ptrWrite32 (xhciOpBase + 0x400 + (port - 1) * 16) (0x10 ||| (portsc &&& 0x0E000000))
-                let mutable rw = 0
-                while rw < 1000000 do
-                    let ps2 = ptrRead32 (xhciOpBase + 0x400 + (port - 1) * 16)
-                    if (ps2 >>> 21) &&& 1 = 1 then
-                        rw <- 1000000
+// --- USB class endpoints (W.4 + UAC) ---
+// Each queue entry owns its request and buffer grants until all TDs retire.
+let private usbCeIf (key: int) = usbCeIfStart + key * 4<bytes>
+let private usbCeNeedsDequeue = 512
+
+let private usbCeHead (e: KPtr) =
+    kAdd e (16<bytes> + kRd32 e 4<bytes> * 12<bytes>)
+
+let private usbCePush (hc: Controller) (slot: int) (dci: int) (m: int) (trbs: int) =
+    let key = slot * 32 + dci
+    let old = usbCeFind hc key
+    let e = if kIsNull old then usbCeFind hc 0 else old
+    if kIsNull e || kRd32 e 8<bytes> = usbCeDepth || kRd32 e 12<bytes> + trbs > USB_CLS_RING_SIZE - 2 then false
+    else
+        let n = kRd32 e 8<bytes>
+        let q = kAdd e (16<bytes> + ((kRd32 e 4<bytes> + n) &&& (usbCeDepth - 1)) * 12<bytes>)
+        kWr32 q 0<bytes> m
+        kWr32 q 4<bytes> (xhciTrGet hc key 1)
+        kWr32 q 8<bytes> trbs
+        kWr32 e 0<bytes> key
+        kWr32 e 8<bytes> (n + 1)
+        kWr32 e 12<bytes> (kRd32 e 12<bytes> + trbs)
+        true
+
+let private usbCePop (e: KPtr) =
+    let q = usbCeHead e
+    let m = kRd32 q 0<bytes>
+    let n = kRd32 e 8<bytes> - 1
+    kWr32 e 4<bytes> ((kRd32 e 4<bytes> + 1) &&& (usbCeDepth - 1))
+    kWr32 e 8<bytes> n
+    kWr32 e 12<bytes> (kRd32 e 12<bytes> - kRd32 q 8<bytes>)
+    if n = 0 then kWr32 e 0<bytes> 0
+    m
+
+let private usbCeFlush (hc: Controller) (key: int) (status: int) =
+    let e = usbCeFind hc key
+    if not (kIsNull e) then
+        while kRd32 e 8<bytes> > 0 do usbClsDone (usbCePop e) status
+
+let private usbCeNext (i: int) =
+    if i + 1 = USB_CLS_RING_SIZE - 1 then 0 else i + 1
+
+let private usbCeTrbLength (ring: DmaBuf) (i: int) =
+    kRd32 (ringSlotK ring 16<bytes> i) 8<bytes> &&& 0x1FFFF
+
+let private usbClsIsoTd (e: KPtr) (q: KPtr) (p: KPtr) (ring: DmaBuf) (cc: int) (resid: int) =
+    let remaining = kRd32 q 8<bytes>
+    let trb = kRd32 q 4<bytes>
+    let td = int (kRd64 p 16<bytes>) - remaining
+    let result = bufAtK (bufH (int (kRd64 p 64<bytes>))) (td * 8) 8
+    // Use the length actually submitted, not the caller's ISO OUT input
+    // slot (which is also where the result is written).
+    let actual = max 0 (usbCeTrbLength ring trb - resid)
+    kWr64 result 0<bytes> (int64 actual ||| (int64 cc <<< 32))
+    if remaining = 1 then usbClsDone (usbCePop e) 0
+    else
+        kWr32 q 4<bytes> (usbCeNext trb)
+        kWr32 q 8<bytes> (remaining - 1)
+        kWr32 e 12<bytes> (kRd32 e 12<bytes> - 1)
+
+let private usbClsCompleteEvent (hc: Controller) (key: int) (trb: int) (status: int) =
+    let e = usbCeFind hc key
+    if not (kIsNull e) then
+        let q = usbCeHead e
+        let p = msgPayloadK (kRd32 q 0<bytes>)
+        let op = kRd64 p 0<bytes>
+        let cc = trbCompCode status
+        let resid = status &&& 0xFFFFFF
+        let ring = usbCeRing hc (key / 32) (key &&& 31)
+        let head = kRd32 q 4<bytes>
+        if op = 14L || op = 17L then
+            if trb = head then usbClsIsoTd e q p ring cc resid
+        else
+            let mutable i = head
+            let mutable prior = 0
+            let mutable left = kRd32 q 8<bytes>
+            while left > 0 && i <> trb do
+                prior <- prior + usbCeTrbLength ring i
+                i <- usbCeNext i
+                left <- left - 1
+            if left > 0 then
+                let actual = prior + max 0 (usbCeTrbLength ring i - resid)
+                kWr64 p 24<bytes> (int64 actual)
+                usbClsDone (usbCePop e) (usbCcStatus cc)
+
+let private usbClsDrainEvents (hc: Controller) () =
+    if not (kIsNull hc.usbCeTable) then
+        let mutable head = kRd32 hc.usbCeTable 0<bytes>
+        let tail = kRd32 hc.usbCeTable 4<bytes>
+        while head <> tail do
+            let ev = usbCeEventSlot hc head
+            let key = kRd32 ev 0<bytes>
+            usbClsCompleteEvent hc (key >>> 8) (key &&& 255) (kRd32 ev 4<bytes>)
+            head <- (head + 1) &&& (usbCeEventCapacity - 1)
+        kWr32 hc.usbCeTable 0<bytes> head
+
+let private usbClsEpOff (hc: Controller) (slot: int) (dci: int) (status: int) =
+    let key = slot * 32 + dci
+    usbCeFlush hc key status
+    dmaFree (usbCeRing hc slot dci)
+    xhciTrSet hc key 0 0
+    kWr32 hc.usbCeTable (usbCeIf key) 0
+
+let private usbClsFlushSlot (hc: Controller) (slot: int) =
+    usbClsDrainEvents hc ()
+    if not (kIsNull hc.usbCeTable) then
+        for dci = 2 to 31 do
+            if kRd32 hc.usbCeTable (usbCeIf (slot * 32 + dci)) <> 0 then
+                usbClsEpOff hc slot dci USB_EGONE
+
+let private usbClsEpContext (hc: Controller) (slot: int) (dci: int) =
+    kAdd (dmaBufK (xhciOutputBuf hc slot)) (dci * hc.xhciCtxSize * 1<bytes>)
+
+let private usbClsInterval (speed: int) (kind: int) (interval: int) =
+    let bi = max 1 interval
+    if kind = 2 then 0
+    elif speed >= XSPEED_HIGH then min 15 (bi - 1)
+    elif kind = 1 then min 18 (bi + 2)
+    else
+        let mutable n = 0
+        let mutable v = bi
+        while v > 1 do
+            v <- v >>> 1
+            n <- n + 1
+        min 10 (n + 3)
+
+
+let private usbClsWriteEndpoint (hc: Controller) (ctx: KPtr) (cfg: KPtr) (next: int<bytes>) (cfgLen: int<bytes>) (speed: int) (dci: int) (kind: int) (ring: DmaBuf) =
+    let ty = kind + (if dci &&& 1 <> 0 then 4 else 0)
+    let iso = kind = 1
+    let periodic = kind <> 2
+    let rawPacket = kRd16 cfg 4<bytes>
+    let packet = rawPacket &&& 0x7FF
+    let mutable burst = if periodic && speed = XSPEED_HIGH then (rawPacket >>> 11) &&& 3 else 0
+    let mutable mult = 0
+    let mutable esit = if periodic then packet * (burst + 1) else 0
+    let mutable valid = burst <= 2
+    if speed >= XSPEED_SUPER then
+        valid <- false
+        if next + 6<bytes> <= cfgLen then
+            let ss = kAdd cfg next
+            let len = kRd8 ss 0<bytes> * 1<bytes>
+            if len >= 6<bytes> && next + len <= cfgLen && kRd8 ss 1<bytes> = 48 then
+                burst <- kRd8 ss 2<bytes>
+                if iso then mult <- kRd8 ss 3<bytes> &&& 3
+                if periodic then esit <- kRd16 ss 4<bytes>
+                valid <- burst <= 15 && mult <= 2 && (not periodic || (esit > 0 && esit <= packet * (burst + 1) * (mult + 1)))
+    if valid then
+        xhciWriteEpCtx hc ctx dci ty packet burst (usbClsInterval speed kind (kRd8 cfg 6<bytes>)) (dmaBufDma ring) 1
+        let mutable ep = kStruct<XhciEpCtx> (kAdd ctx ((dci + 1) * hc.xhciCtxSize * 1<bytes>))
+        ep.mult <- mult
+        if iso then ep.cErr <- 0
+        if periodic then ep.avgTrbLen <- esit
+        ep.maxESITPayload <- esit
+    valid
+
+// Prepare replacement rings without publishing them. A failed Configure
+// Endpoint command leaves the old rings and their grants intact.
+let private usbClsConfigure (hc: Controller) (slot: int) (ifNum: int) (alt: int) =
+    if not (usbCeInit hc ()) then 7
+    else
+        let inBuf = xhciInputBuf hc slot
+        let inCtx = dmaBufK inBuf
+        let cfg = usbClsCfgPtr hc slot
+        let cfgLen = usbClsGet hc slot 4 * 1<bytes>
+        let speed = usbClsGet hc slot 6
+        let mutable drop = 0
+        let mutable add = 1
+        let mutable cc = CC_SUCCESS
+        let mutable found = ifNum < 0
+        let mutable selected = false
+        let mutable curIf = 0
+        let mutable pos = 0<bytes>
+        for dci = 2 to 31 do
+            if ifNum >= 0 && (kRd32 hc.usbCeTable (usbCeIf (slot * 32 + dci)) &&& 511) = ifNum + 1 then
+                drop <- drop ||| (1 <<< dci)
+        kZero inCtx 4096<bytes>
+        while pos + 2<bytes> <= cfgLen && cc = CC_SUCCESS do
+            let desc = kAdd cfg pos
+            let len = kRd8 desc 0<bytes> * 1<bytes>
+            let kind = kRd8 desc 1<bytes>
+            if len < 2<bytes> || pos + len > cfgLen then cc <- 17
+            else
+                if kind = USB_DESC_INTERFACE && len >= 9<bytes> then
+                    curIf <- kRd8 desc 2<bytes>
+                    selected <- (ifNum < 0 || curIf = ifNum) && kRd8 desc 3<bytes> = alt
+                    found <- found || selected
+                elif selected && kind = USB_DESC_ENDPOINT && len >= 7<bytes> then
+                    let a = kRd8 desc 2<bytes>
+                    let dci = (a &&& 15) * 2 + (a >>> 7)
+                    let ty = kRd8 desc 3<bytes> &&& 3
+                    let packet = kRd16 desc 4<bytes> &&& 0x7FF
+                    let flag = 1 <<< dci
+                    let occupied = kRd32 hc.usbCeTable (usbCeIf (slot * 32 + dci)) <> 0
+                    if dci < 2 || ty = 0 || (packet = 0 && ty <> 1) || (add &&& flag) <> 0 || (occupied && (drop &&& flag) = 0) then cc <- 17
+                    elif packet <> 0 then
+                        let ring = dmaPagesTry 1<pages>
+                        if not (dmaBufValid ring) then cc <- 7
+                        else
+                            hc.usbClsNewRing.[dci] <- ring
+                            hc.usbClsNewIf.[dci] <- curIf + 1
+                            add <- add ||| flag
+                            if not (usbClsWriteEndpoint hc inCtx desc len (cfgLen - pos) speed dci ty ring) then cc <- 17
+                pos <- pos + len
+        if not found && cc = CC_SUCCESS then cc <- 17
+        if cc = CC_SUCCESS && (add <> 1 || drop <> 0) then
+            let mutable highest = 1
+            for dci = 2 to 31 do
+                let flag = 1 <<< dci
+                if (add &&& flag) <> 0 || ((drop &&& flag) = 0 && kRd32 hc.usbCeTable (usbCeIf (slot * 32 + dci)) <> 0) then highest <- dci
+            xhciInputCtrlCtx inCtx add drop
+            let slotCtx = kAdd inCtx (hc.xhciCtxSize * 1<bytes>)
+            kCopy slotCtx (dmaBufK (xhciOutputBuf hc slot)) (hc.xhciCtxSize * 1<bytes>)
+            let mutable sc = kStruct<XhciSlotCtx> slotCtx
+            sc.ctxEntries <- highest
+            let dma = dmaBufDma inBuf
+            cc <- xhciCommand hc (dmaLo32 dma) (dmaHi32 dma) 0 TRB_CONFIGURE_EP (slot <<< 24)
+            usbClsDrainEvents hc ()
+        for dci = 2 to 31 do
+            let flag = 1 <<< dci
+            let key = slot * 32 + dci
+            if cc = CC_SUCCESS && (drop &&& flag) <> 0 then usbClsEpOff hc slot dci USB_ECANCELED
+            if (add &&& flag) <> 0 then
+                let ring = hc.usbClsNewRing.[dci]
+                if cc <> CC_SUCCESS then dmaFree ring
+                else
+                    xhciTrSet hc key 0 (int ring)
+                    xhciTrSetRingSize hc key USB_CLS_RING_SIZE
+                    xhciTrSet hc key 1 0
+                    xhciTrSet hc key 2 1
+                    kWr32 hc.usbCeTable (usbCeIf key) hc.usbClsNewIf.[dci]
+                hc.usbClsNewRing.[dci] <- 0<dmabuf>
+        cc
+
+let private usbClsMarkDequeue (hc: Controller) (key: int) =
+    let at = usbCeIf key
+    kWr32 hc.usbCeTable at (kRd32 hc.usbCeTable at ||| usbCeNeedsDequeue)
+
+let private usbClsSetDequeue (hc: Controller) (slot: int) (dci: int) =
+    let key = slot * 32 + dci
+    // Do not restart a stopped endpoint on the failed TD's old dequeue
+    // pointer, even if Reset Endpoint succeeded and Set Dequeue did not.
+    if dci >= 2 then usbClsMarkDequeue hc key
+    let deq = ringSlotDma (usbCeRing hc slot dci) 16<bytes> (xhciTrGet hc key 1)
+    let cc = xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc key 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE ((slot <<< 24) ||| (dci <<< 16))
+    if cc = CC_SUCCESS && dci >= 2 then
+        let at = usbCeIf key
+        kWr32 hc.usbCeTable at (kRd32 hc.usbCeTable at &&& ~~~usbCeNeedsDequeue)
+    cc
+
+let private usbClsResetEp (hc: Controller) (slot: int) (dci: int) =
+    if dci >= 2 then usbClsMarkDequeue hc (slot * 32 + dci)
+    let cc = xhciCommand hc 0 0 0 TRB_RESET_EP ((slot <<< 24) ||| (dci <<< 16))
+    if cc <> CC_SUCCESS then cc else usbClsSetDequeue hc slot dci
+
+let private usbClsEpReady (hc: Controller) (slot: int) (dci: int) =
+    let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
+    let key = slot * 32 + dci
+    let needsDequeue = (kRd32 hc.usbCeTable (usbCeIf key) &&& usbCeNeedsDequeue) <> 0
+    if ep.epState = 2 || (ep.epState = 3 && needsDequeue) then
+        let cc = if ep.epState = 2 then usbClsResetEp hc slot dci else usbClsSetDequeue hc slot dci
+        usbClsDrainEvents hc ()
+        if cc = CC_SUCCESS then usbCeFlush hc key USB_ECANCELED
+        cc
+    elif ep.epState = 1 || ep.epState = 3 then CC_SUCCESS
+    else 19
+
+let private usbClsEpActive (hc: Controller) (slot: int) (dci: int) =
+    slot > 0 && slot < 128 && dci >= 2 && dci <= 31 && not (kIsNull hc.usbCeTable) &&
+        kRd32 hc.usbCeTable (usbCeIf (slot * 32 + dci)) <> 0
+
+let private usbClsStop (hc: Controller) (m: int) (slot: int) (dci: int) =
+    if not (usbClsEpActive hc slot dci) then usbClsDone m USB_EBADREQ
+    else
+        let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
+        let cc =
+            if ep.epState = 2 then usbClsResetEp hc slot dci
+            elif ep.epState = 3 then usbClsSetDequeue hc slot dci
+            else
+                let stopped = xhciCommand hc 0 0 0 TRB_STOP_EP ((slot <<< 24) ||| (dci <<< 16))
+                if stopped = CC_SUCCESS then usbClsSetDequeue hc slot dci
+                elif ep.epState = 2 then usbClsResetEp hc slot dci
+                else stopped
+        usbClsDrainEvents hc ()
+        if cc = CC_SUCCESS then usbCeFlush hc (slot * 32 + dci) USB_ECANCELED
+        usbClsDone m (usbCcStatus cc)
+
+let private usbClsBoundary (a: DmaAddr) = 65536 - int (dmaRaw a &&& 0xFFFFL)
+
+let private usbClsNormal (hc: Controller) (slot: int) (dci: int) (a: DmaAddr) (len: int) (tdSize: int) (flags: int) (owned: bool) =
+    xhciTrPutOwned hc slot dci (dmaLo32 a) (dmaHi32 a) (len ||| (tdSize <<< 17)) ((TRB_NORMAL <<< 10) ||| flags) owned
+
+let private usbClsBulk (hc: Controller) (m: int) (slot: int) (dci: int) (out: bool) (maxPacket: int) =
+    let p = msgPayloadK m
+    let len64 = kRd64 p 16<bytes>
+    let off64 = kRd64 p 56<bytes>
+    kWr64 p 24<bytes> 0L
+    if len64 <= 0L || len64 > (if out then 262144L else 65536L) || off64 < 0L || off64 > 2147483647L - len64 then
+        usbClsDone m USB_EBADREQ
+    else
+        let len = int len64
+        let data = bufAtK (bufH (int (kRd64 p 32<bytes>))) (int off64) len
+        if kIsNull data then usbClsDone m USB_EBADREQ
+        else
+            let a = dmaOfKva data
+            let room = usbClsBoundary a
+            let zlp = out && (kRd64 p 64<bytes> &&& 1L) <> 0L && len % maxPacket = 0
+            let trbs = 1 + (max 0 (len - room) + 65535) / 65536 + (if zlp then 1 else 0)
+            if not out && trbs <> 1 then usbClsDone m USB_EBADREQ
+            else
+                let cc = usbClsEpReady hc slot dci
+                if cc <> CC_SUCCESS then usbClsDone m (usbCcStatus cc)
+                elif not (usbCePush hc slot dci m trbs) then usbClsDone m USB_EAGAIN
+                else
+                    let key = slot * 32 + dci
+                    let start = xhciTrGet hc key 1
+                    let cycle = xhciTrGet hc key 2
+                    let mutable pos = 0
+                    while pos < len do
+                        let addr = dmaAdd a (int64 pos * 1L<bytes>)
+                        let n = min (len - pos) (usbClsBoundary addr)
+                        let owned = pos <> 0 || trbs = 1
+                        pos <- pos + n
+                        let last = pos = len && not zlp
+                        let tds = if last then 0 else min 31 ((len + maxPacket - 1) / maxPacket - pos / maxPacket)
+                        let flags = if last then 32 ||| (if out then 0 else 4) else 16
+                        usbClsNormal hc slot dci addr n tds flags owned
+                    if zlp then usbClsNormal hc slot dci (dmaOfDevice 0L) 0 0 32 true
+                    // If the endpoint is already running it may fetch the
+                    // first TRB before the doorbell. Publish the chain last.
+                    if trbs > 1 then
+                        let entry = ringSlotK (usbCeRing hc slot dci) 16<bytes> start
+                        let ctrl = kRd32 entry 12<bytes>
+                        dmaWmb ()
+                        kWr32 entry 12<bytes> ((ctrl &&& ~~~1) ||| cycle)
+                    xhciRingDoorbell hc slot dci
+
+
+let private usbClsIsoTrb (hc: Controller) (slot: int) (dci: int) (a: DmaAddr) (len: int) (maxPacket: int) (burst: int) (super: bool) =
+    let packets = max 1 ((len + maxPacket - 1) / maxPacket)
+    let perBurst = burst + 1
+    let tbc = if super then (packets - 1) / perBurst else 0
+    let tlbpc = if super then (packets - 1) % perBurst else 0
+    let ctrl = (TRB_ISOCH <<< 10) ||| 32 ||| 4 ||| (tbc <<< 7) ||| (tlbpc <<< 16) ||| (1 <<< 31)
+    xhciTrPut hc slot dci (dmaLo32 a) (dmaHi32 a) len ctrl
+
+let private usbClsIso (hc: Controller) (m: int) (slot: int) (dci: int) (out: bool) (maxPacket: int) (burst: int) (esit: int) =
+    let p = msgPayloadK m
+    let n64 = kRd64 p 16<bytes>
+    let stride64 = kRd64 p 24<bytes>
+    let off64 = kRd64 p 56<bytes>
+    if n64 < 1L || n64 > 32L || stride64 <= 0L || stride64 > 2147483647L / n64 || off64 < 0L || off64 > 2147483647L - n64 * stride64 || esit <= 0 then
+        usbClsDone m USB_EBADREQ
+    else
+        let n = int n64
+        let stride = int stride64
+        let off = int off64
+        let data = bufH (int (kRd64 p 32<bytes>))
+        let results = bufAtK (bufH (int (kRd64 p 64<bytes>))) 0 (n * 8)
+        let tdMax = min esit stride
+        let mutable ok = not (kIsNull results) && off + n * stride <= bufCap (bufRaw data)
+        let mutable i = 0
+        // Validate and snapshot each TD before publishing any TRB. Buffers
+        // can be scatter-gather as long as each individual TD is contiguous.
+        while ok && i < n do
+            let len64 = if out then kRd64 results (i * 8<bytes>) else int64 tdMax
+            if len64 < 0L || len64 > int64 tdMax then ok <- false
+            else
+                let len = int len64
+                let addr = bufAtK data (off + i * stride) len
+                if kIsNull addr then ok <- false
+                else
+                    let dma = dmaOfKva addr
+                    if len > usbClsBoundary dma then ok <- false
                     else
-                        cpuPause ()
-                    rw <- rw + 1
-                let ps3 = ptrRead32 (xhciOpBase + 0x400 + (port - 1) * 16)
-                ptrWrite32 (xhciOpBase + 0x400 + (port - 1) * 16) (ps3 ||| (1 <<< 21))
+                        hc.usbClsIsoAddr.[i] <- dma
+                        hc.usbClsIsoLen.[i] <- len
+            i <- i + 1
+        if not ok then usbClsDone m USB_EBADREQ
+        else
+            let cc = usbClsEpReady hc slot dci
+            if cc <> CC_SUCCESS then usbClsDone m (usbCcStatus cc)
+            elif not (usbCePush hc slot dci m n) then usbClsDone m USB_EAGAIN
+            else
+                if not out then kWr64 p 24<bytes> (int64 tdMax)
+                let super = usbClsGet hc slot 6 >= XSPEED_SUPER
+                for td = 0 to n - 1 do
+                    usbClsIsoTrb hc slot dci hc.usbClsIsoAddr.[td] hc.usbClsIsoLen.[td] maxPacket burst super
+                xhciRingDoorbell hc slot dci
 
-            let portsc2 = ptrRead32 (xhciOpBase + 0x400 + (port - 1) * 16)
-            let ped2 = (portsc2 >>> 1) &&& 1
-            let spd2 = (portsc2 >>> 10) &&& 0xF
-            if ped2 = 1 && spd2 > 0 then
-                let mutable drain = 1
-                while drain = 1 do
-                    if xhciPollEvent () = 1 then
-                        xhciAckEvent ()
-                    else drain <- 0
-
-                let slot = xhciAddressDevice port spd2
-                if slot > 0 then
-                    let kind = xhciEnumerateDevice slot
-                    if kind > 0 then ()
-        port <- port + 1
-
-// --- HID Keyboard ---
-let usbKbdPoll () =
-    if usbKbdSlot = 0 || usbKbdDci = 0 || usbKbdBuf = 0 then 0
+let private usbClsAsync (hc: Controller) (m: int) (slot: int) (dci: int) (op: int) =
+    if not (usbClsEpActive hc slot dci) then usbClsDone m USB_EBADREQ
     else
-    let slot = usbKbdSlot
-    let dci = usbKbdDci
-    let bufLo = usbKbdBuf &&& 0xFFFFFFFF
-    let bufHi = (usbKbdBuf >>> 32) &&& 0xFFFFFFFF
-    let ctrl = (TRB_NORMAL <<< 10) ||| (1 <<< 5)
-    xhciTrPut slot dci bufLo bufHi 8 ctrl
-    xhciRingDoorbell slot dci
-    let cc = xhciWaitEvent TRB_TRANSFER_EVENT
-    if cc = CC_SUCCESS || cc = CC_SHORT_PACKET then
-        let residue = xEvtStatus &&& 0xFFFFFF
-        8 - residue
-    else 0
+        let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
+        if (op = 12 && ep.epType = EP_BULK_IN) || (op = 13 && ep.epType = EP_INTR_IN) || (op = 16 && ep.epType = EP_BULK_OUT) then
+            usbClsBulk hc m slot dci (op = 16) ep.maxPacketSize
+        elif (op = 14 && ep.epType = 5) || (op = 17 && ep.epType = 1) then
+            usbClsIso hc m slot dci (op = 17) ep.maxPacketSize ep.maxBurstSize ep.maxESITPayload
+        else usbClsDone m USB_EBADREQ
 
-let usbKbdDecode () =
-    if usbKbdBuf = 0 then 0
+// A control Data Stage TRB must not cross a 64 KiB boundary. Reserve enough
+// contiguous pages to select such a span, returning the unused pages.
+let usbClsCfgAlloc (len: int) =
+    let pages = (len + 4095) / 4096
+    let extra = if pages > 1 then 15 else 0
+    let raw = pageAllocContiguousK (pages + extra)
+    if kIsNull raw then kptrNull
     else
-    let mutable i = 2
-    let mutable key = 0
-    while i < 8 && key = 0 do
-        let k = ptrRead8 (usbKbdBuf + i)
-        if k <> 0 then key <- k
+        let mis = int (int64 (dmaOfKva raw) &&& 65535L)
+        let skip = if pages = 1 || mis = 0 then 0 else (65536 - mis) / 4096
+        let mutable i = 0
+        while i < pages + extra do
+            if i < skip || i >= skip + pages then pageFreeK (kAdd raw ((i * 4096) * 1<bytes>))
+            i <- i + 1
+        kAdd raw ((skip * 4096) * 1<bytes>)
+
+let usbClsCfgFree (cfg: KPtr) (len: int) =
+    let mutable i = 0
+    while i < (len + 4095) / 4096 do
+        pageFreeK (kAdd cfg ((i * 4096) * 1<bytes>))
         i <- i + 1
-    key
 
-// --- HID Mouse ---
-let usbMousePoll () =
-    if usbMouseSlot = 0 || usbMouseDci = 0 || usbMouseBuf = 0 then 0
+// Probe registered interfaces before handing an unclaimed device to the
+// built-in HID/MSC paths. Keep the complete descriptor in kernel memory until
+// the class controller process has configured and announced the slot.
+let private usbClsProbe (hc: Controller) (slot: int) =
+    if hc.classes.Length = 0 then 0
     else
-    let slot = usbMouseSlot
-    let dci = usbMouseDci
-    let bufLo = usbMouseBuf &&& 0xFFFFFFFF
-    let bufHi = (usbMouseBuf >>> 32) &&& 0xFFFFFFFF
-    let ctrl = (TRB_NORMAL <<< 10) ||| (1 <<< 5)
-    xhciTrPut slot dci bufLo bufHi 8 ctrl
-    xhciRingDoorbell slot dci
-    let cc = xhciWaitEvent TRB_TRANSFER_EVENT
-    if cc = CC_SUCCESS || cc = CC_SHORT_PACKET then
-        let residue = xEvtStatus &&& 0xFFFFFF
-        8 - residue
-    else 0
+        let cfg = pageAllocContiguousK 1
+        if kIsNull cfg then 0
+        else
+            kZero cfg 4096<bytes>
+            let hcc = usbGetDescriptor hc slot USB_DESC_CONFIG 0 cfg 9
+            let len = kRd8 cfg 2<bytes> ||| (kRd8 cfg 3<bytes> <<< 8)
+            if (hcc <> CC_SUCCESS && hcc <> CC_SHORT_PACKET) || len < 9 then
+                pageFreeK cfg
+                0
+            else
+                let cfg2 =
+                    if len <= 4096 then cfg
+                    else
+                        pageFreeK cfg
+                        usbClsCfgAlloc len
+                if kIsNull cfg2 then 0
+                else
+                let cfg = cfg2
+                kZero cfg (len * 1<bytes>)
+                let cc = usbGetDescriptor hc slot USB_DESC_CONFIG 0 cfg len
+                let mutable pos = 0
+                let mutable ring = 0
+                let mutable ifnum = 0
+                let mutable key = 0
+                if cc = CC_SUCCESS || cc = CC_SHORT_PACKET then
+                    while pos + 2 <= len && ring = 0 do
+                        let n = kRd8 cfg (pos * 1<bytes>)
+                        if n < 2 || pos + n > len then pos <- len
+                        else
+                            if kRd8 cfg ((pos + 1) * 1<bytes>) = USB_DESC_INTERFACE && n >= 9 then
+                                let c = kRd8 cfg ((pos + 5) * 1<bytes>)
+                                let s = kRd8 cfg ((pos + 6) * 1<bytes>)
+                                let p = kRd8 cfg ((pos + 7) * 1<bytes>)
+                                ring <- usbClsMatch hc c s p
+                                if ring <> 0 then
+                                    ifnum <- kRd8 cfg ((pos + 2) * 1<bytes>)
+                                    key <- c ||| (s <<< 8) ||| (p <<< 16)
+                            pos <- pos + n
+                if ring = 0 then
+                    usbClsCfgFree cfg len
+                    0
+                else
+                    let dest = hc.classes.[ring - 1].NoticePort
+                    let reader = procIdentityForSerial (endpointReceiverForSend dest)
+                    let req = ringCreateBoundMessages 64 reader (currentProcIdentity ())
+                    let setcc = usbSetConfig hc slot (kRd8 cfg 5<bytes>)
+                    if req = 0 || setcc <> CC_SUCCESS then
+                        if req <> 0 then ringFree req
+                        usbClsCfgFree cfg len
+                        0
+                    else
+                        usbClsSet hc slot 0 ring
+                        usbClsSet hc slot 1 ifnum
+                        usbClsSet hc slot 2 key
+                        usbClsSet hc slot 3 req
+                        usbClsSet hc slot 4 len
+                        usbClsSet hc slot 5 (xhciDevice hc slot).rootPort
+                        usbClsSet hc slot 6 (xhciDevice hc slot).speed
+                        usbClsCfgPtrSet hc slot cfg
+                        putS "[USB] class claimed slot="
+                        putd slot
+                        putS " if="
+                        putd ifnum
+                        nl ()
+                        1
 
-let usbMouseDecode () =
-    if usbMouseBuf = 0 then 0
+let private usbClsNotice (hc: Controller) slot kind =
+    let binding = usbClsGet hc slot 0
+    let tx = hc.classes.[binding - 1].NoticePort
+    let receiver = endpointReceiverForSend tx
+    if receiver <= 0 then false
     else
-    let buttons = ptrRead8 usbMouseBuf
-    let dx = ptrRead8 (usbMouseBuf + 1)
-    let dy = ptrRead8 (usbMouseBuf + 2)
-    let sdx = if dx > 127 then dx - 256 else dx
-    let sdy = if dy > 127 then dy - 256 else dy
-    buttons ||| ((sdx &&& 0xFF) <<< 8) ||| ((sdy &&& 0xFF) <<< 16)
+        let len = if kind = 1 then usbClsGet hc slot 4 else 0
+        let n = len + usbNoticeBytes
+        let buf = bufAlloc n
+        if buf = 0 then false
+        else
+            let ptr = bufAtK (bufH buf) 0 n
+            if kind = 1 then kCopy ptr (usbClsCfgPtr hc slot) (len * 1<bytes>)
+            let p = kAdd ptr (len * 1<bytes>)
+            kWr32 p 0<bytes> kind
+            kWr32 p 4<bytes> (slot <<< 8)
+            kWr32 p 8<bytes> (usbClsGet hc slot 6)
+            kWr32 p 12<bytes> (usbClsGet hc slot 3)
+            kWr32 p 16<bytes> (usbClsGet hc slot 5)
+            kWr32 p 20<bytes> (usbClsGet hc slot 1)
+            kWr32 p 24<bytes> (usbClsGet hc slot 2)
+            bufSetLen buf n
+            let mutable sent = false
+            if bufShareTo buf receiver = 1 then
+                sent <- endpointTrySendTo tx receiver buf = 1
+                if not sent then bufCancelGrant buf receiver
+            bufRelease buf
+            sent
+
+let private usbClsPrepareReply req m =
+    let p = msgPayloadK m
+    let writer = ringBoundWriterIdentity req
+    let reply = int (kRd64 p 40<bytes>)
+    let valid = writer <> 0L<procidentity> && ringBoundReaderIdentity reply = writer &&
+                ringBoundWriterIdentity reply = currentProcIdentity ()
+    if not valid then kWr64 p 40<bytes> 0L
+    let taken = usbClsTake (int (int64 writer >>> 32)) m
+    valid && taken
+
+let private usbClsCtrl (hc: Controller) (m: int) (slot: int) =
+    let p = msgPayloadK m
+    let setup = kRd64 p 16<bytes>
+    let bm = int (setup &&& 255L)
+    let rq = int ((setup >>> 8) &&& 255L)
+    let value = int ((setup >>> 16) &&& 65535L)
+    let index = int ((setup >>> 32) &&& 65535L)
+    let len64 = kRd64 p 24<bytes>
+    let off64 = kRd64 p 56<bytes>
+    let b = int (kRd64 p 32<bytes>)
+    let valid = len64 >= 0L && len64 <= 65535L && off64 >= 0L && off64 <= 2147483647L - len64
+    let len = if valid then int len64 else 0
+    let data = if valid && len > 0 then bufAtK (bufH b) (int off64) len else kptrNull
+    let owned = (bm &&& 0x60) = 0 && (rq = 5 || rq = 9 || rq = 11)
+    if owned || not valid || (len > 0 && kIsNull data) then
+        usbClsDone m -22
+    else
+        let crosses = len > 0 && (int64 (dmaOfKva data) &&& 65535L) + int64 len > 65536L
+        let bounce = if crosses then usbClsCfgAlloc len else kptrNull
+        if crosses && kIsNull bounce then usbClsDone m -12
+        else
+            let dir = (bm >>> 7) &&& 1
+            let dmaData = if crosses then bounce else data
+            if crosses && dir = 0 then kCopy bounce data (len * 1<bytes>)
+            let cc = xhciControlXfer hc slot bm rq value index len dmaData dir
+            if cc = 6 then usbClsResetEp hc slot 1 |> ignore
+            let residue = hc.xEvtStatus &&& 0xFFFFFF
+            let actual = if cc = CC_SHORT_PACKET && residue <= len then len - residue else len
+            if crosses then
+                if dir = 1 && (cc = CC_SUCCESS || cc = CC_SHORT_PACKET) then
+                    kCopy data bounce (actual * 1<bytes>)
+                usbClsCfgFree bounce len
+            kWr64 p 24<bytes> (int64 actual)
+            usbClsDone m (usbCcStatus cc)
+
+let private usbClsServe (hc: Controller) (owner: int) (m: int) =
+    let p = msgPayloadK m
+    let op = int (kRd64 p 0<bytes>)
+    let unit = int (kRd64 p 8<bytes>)
+    let slot = unit >>> 8
+    let dci = unit &&& 31
+    if not (usbClsPrepareReply (usbClsGet hc owner 3) m) then usbClsDone m -22
+    elif slot = 0 || slot <> owner || usbClsGet hc slot 0 = 0 then usbClsDone m -19
+    elif op = 10 then usbClsCtrl hc m slot
+    elif op = 11 then
+        let arg = int (kRd64 p 16<bytes>)
+        let ifnum = arg &&& 255
+        let alt = (arg >>> 8) &&& 255
+        let altOff = usbCeAltStart + (slot * 256 + ifnum) * 1<bytes>
+        let previous = kRd8 hc.usbCeTable altOff
+        let cc = usbClsConfigure hc slot ifnum alt
+        if cc <> CC_SUCCESS then usbClsDone m (usbCcStatus cc)
+        else
+            let cc2 = xhciControlXfer hc slot 1 11 alt ifnum 0 kptrNull 0
+            if cc2 = CC_SUCCESS then kWr8 hc.usbCeTable altOff alt
+            else
+                if cc2 = 6 then usbClsResetEp hc slot 1 |> ignore
+                let restored = usbClsConfigure hc slot ifnum previous
+                if restored <> CC_SUCCESS then
+                    putS "[USB] failed to restore interface after SET_INTERFACE error\n"
+            usbClsDone m (usbCcStatus cc2)
+    elif op = 15 then usbClsStop hc m slot dci
+    elif op = 12 || op = 13 || op = 14 || op = 16 || op = 17 then usbClsAsync hc m slot dci op
+    else usbClsDone m -22
+
+// Hardware is quiesced. Close request publication before settling every
+// accepted message and dropping its grant, then tell the bound notice peer.
+let private usbClsRetire (hc: Controller) slot =
+    if usbClsGet hc slot 0 <> 0 then
+        let req = usbClsGet hc slot 3
+        ringStopBoundWriter req |> ignore
+        usbClsFlushSlot hc slot
+        let mutable m = usbClassDecode (ringTryRead req)
+        while m > 0 do
+            if msgSize m = 72 then
+                usbClsPrepareReply req m |> ignore
+                usbClsDone m USB_EGONE
+            else msgRelease m
+            m <- usbClassDecode (ringTryRead req)
+        if usbClsGet hc slot 7 = 2 then usbClsNotice hc slot 2 |> ignore
+        ringFree req
+        usbClsCfgFree (usbClsCfgPtr hc slot) (usbClsGet hc slot 4)
+        kZero (kAdd hc.usbClsState ((256 + slot * 64) * 1<bytes>)) 64<bytes>
+
+// --- Device descriptors and built-in classes ---
+
+let private usbTransferOk cc = cc = CC_SUCCESS || cc = CC_SHORT_PACKET
+
+let private xhciDeviceDescriptor (hc: Controller) slot =
+    let speed = (xhciDevice hc slot).speed
+    let buf = hc.xhciDescBuf
+    // A full-speed device can advertise a larger EP0 packet size than the
+    // 8-byte default. Update the controller before fetching the full descriptor.
+    let mutable ok = true
+    if speed = XSPEED_FULL then
+        ok <- usbTransferOk (usbGetDescriptor hc slot USB_DESC_DEVICE 0 buf 8)
+        if ok then
+            let packet = kRd8 buf 7<bytes>
+            if packet = 16 || packet = 32 || packet = 64 then
+                let ctx = dmaBufK (xhciInputBuf hc slot)
+                let ep = kAdd ctx (2 * hc.xhciCtxSize * 1<bytes>)
+                kCopy ep (usbClsEpContext hc slot 1) (hc.xhciCtxSize * 1<bytes>)
+                let mutable ep0 = kStruct<XhciEpCtx> ep
+                ep0.maxPacketSize <- packet
+                xhciInputCtrlCtx ctx 2 0
+                ok <- xhciInputCommand hc slot TRB_EVALUATE_CTX = CC_SUCCESS
+            elif packet <> 8 then ok <- false
+    ok && usbTransferOk (usbGetDescriptor hc slot USB_DESC_DEVICE 0 buf 18)
+
+let private xhciDci (desc: KPtr) =
+    let addr = kRd8 desc 2<bytes>
+    (addr &&& 15) * 2 + (addr >>> 7)
+
+let private xhciBuiltinEp (hc: Controller) slot ctx (cfg: KPtr) cfgLen (desc: KPtr) kind =
+    let dci = xhciDci desc
+    let remaining = cfgLen - int (kDiff desc cfg) * 1<bytes>
+    let ring = xhciAllocTrRing hc slot dci
+    usbClsWriteEndpoint hc ctx desc (kRd8 desc 0<bytes> * 1<bytes>) remaining (xhciDevice hc slot).speed dci kind ring
+
+let private xhciConfigureBuiltin (hc: Controller) slot cfg cfgLen inDesc outDesc kind ports ttt =
+    let ctx = dmaBufK (xhciInputBuf hc slot)
+    kZero ctx 4096<bytes>
+    let inDci = xhciDci inDesc
+    let outDci = if kIsNull outDesc then 0 else xhciDci outDesc
+    let add = 1 ||| (1 <<< inDci) ||| (1 <<< outDci)
+    xhciInputCtrlCtx ctx add 0
+    let scPtr = kAdd ctx (hc.xhciCtxSize * 1<bytes>)
+    kCopy scPtr (dmaBufK (xhciOutputBuf hc slot)) (hc.xhciCtxSize * 1<bytes>)
+    let mutable sc = kStruct<XhciSlotCtx> scPtr
+    sc.ctxEntries <- max inDci outDci
+    sc.dw3 <- 0
+    if ports <> 0 then
+        sc.hub <- 1
+        sc.numPorts <- ports
+        // Use the default (single-TT) interface on high-speed USB2 hubs.
+        sc.dw2 <- sc.dw2 ||| (ttt <<< 16)
+    xhciBuiltinEp hc slot ctx cfg cfgLen inDesc kind &&
+        (outDci = 0 || xhciBuiltinEp hc slot ctx cfg cfgLen outDesc kind) &&
+        xhciInputCommand hc slot TRB_CONFIGURE_EP = CC_SUCCESS
+
+let private usbHubControl (hc: Controller) slot bm request value index len buf =
+    let cc = xhciControlXfer hc slot bm request value index len buf (bm >>> 7)
+    if cc = 6 then usbClsResetEp hc slot 1 |> ignore
+    cc
+
+let private usbHubPortFeature (hc: Controller) slot request feature port =
+    usbHubControl hc slot 0x23 request feature port 0 kptrNull = CC_SUCCESS
+
+let private xhciWaitMs (duration: int64<ms>) =
+    let deadline = deadlineInMs duration
+    while not (deadlinePassed deadline) do
+        ioWait ()
+        cpuPause ()
+
+// One private page per hub: the earliest pending sample at offset zero,
+// then up to 127 port records (next sample, limit, stable-until, level).
+let private usbHubMaxPorts = 127
+let private usbHubPortState state port = kAdd state (port * 32<bytes>)
+
+let private xhciConfigureHub (hc: Controller) slot cfg cfgLen ep =
+    let desc = kAdd hc.xhciDescBuf 4080<bytes>
+    kZero desc 7<bytes>
+    let cc = usbHubControl hc slot 0xA0 6 (USB_DESC_HUB <<< 8) 0 7 desc
+    let ports = kRd8 desc 2<bytes>
+    let chars = kRd16 desc 3<bytes>
+    let powerDelay = int64 (kRd8 desc 5<bytes>) * 2L<ms>
+    let mutable dev = xhciDevice hc slot
+    let packet = kRd16 ep 4<bytes> &&& 0x7FF
+    if usbTransferOk cc && kRd8 desc 1<bytes> = USB_DESC_HUB &&
+        ports > 0 && ports <= usbHubMaxPorts && packet >= ports / 8 + 1 then
+        let ttt = if dev.speed = XSPEED_HIGH then (chars >>> 5) &&& 3 else 0
+        if xhciConfigureBuiltin hc slot cfg cfgLen ep kptrNull 3 ports ttt then
+            let debounce = pageAllocK ()
+            if not (kIsNull debounce) then
+                let bitmap = dmaPagesTry 1<pages>
+                if not (dmaBufValid bitmap) then pageFreeK debounce
+                else
+                    hc.hubDebounce.[slot] <- debounce
+                    kWrDeadline debounce 0<bytes> deadlineNever
+                    dev.hubPorts <- ports
+                    dev.hubDci <- xhciDci ep
+                    dev.hubBuffer <- int bitmap
+                    // All USB2 ports are powered before the initial scan; later
+                    // scans are driven by the hub's status change endpoint.
+                    for port = 1 to ports do
+                        kWrDeadline (usbHubPortState debounce port) 0<bytes> deadlineNever
+                        if not (usbHubPortFeature hc slot 3 8 port) then putS "[USB] Hub port power failed\n"
+                    xhciWaitMs (max powerDelay 100L<ms>)
+                    dev.hubEvent <- -1
+                    putS "[USB] Hub ready slot="
+                    putd slot
+                    putS " ports="
+                    putd ports
+                    nl ()
+
+let private xhciMedia (hc: Controller) slot =
+    let buf = hc.xhciDescBuf
+    let mutable id = 0
+    let mutable serial = [||]
+    if usbTransferOk (usbGetDescriptor hc slot USB_DESC_DEVICE 0 buf 18) then
+        id <- kRd32 buf 8<bytes>
+        let index = kRd8 buf 16<bytes>
+        if index <> 0 && usbTransferOk (usbGetDescriptor hc slot 3 0 buf 4) &&
+           kRd8 buf 0<bytes> >= 4 && kRd8 buf 1<bytes> = 3 then
+            let lang = kRd16 buf 2<bytes>
+            let setup = (3 <<< 8) ||| index
+            if usbTransferOk (xhciControlXfer hc slot 0x80 6 setup lang 254 buf 1) then
+                let len = kRd8 buf 0<bytes>
+                if len > 2 && len <= 254 && len &&& 1 = 0 && kRd8 buf 1<bytes> = 3 then
+                    serial <- Array.zeroCreate ((len - 2) / 2)
+                    for i = 0 to serial.Length - 1 do serial.[i] <- kRd16 buf ((2 + 2 * i) * 1<bytes>)
+    let dev = xhciDevice hc slot
+    { Root = dev.rootPort; Route = dev.route; VidPid = id; Serial = serial }
+
+let private xhciSameMedia a b =
+    match a, b with
+    | Some x, Some y when x.Root = y.Root && x.Route = y.Route && x.VidPid = y.VidPid &&
+                          x.Serial.Length > 0 && x.Serial.Length = y.Serial.Length ->
+        let mutable i = 0
+        while i < x.Serial.Length && x.Serial.[i] = y.Serial.[i] do i <- i + 1
+        i = x.Serial.Length
+    | _ -> false
+
+// A report-protocol pointer supplies the bit layout, not a boot-mouse packet.
+// This built-in path accepts one input report in a Generic Desktop Mouse
+// application (optionally numbered), with absolute axes and optional wheel/buttons.
+let private usbTabletLayout (desc: KPtr) length packet =
+    let fields: UsbPointerField[] = Array.zeroCreate 8
+    let usages = Array.zeroCreate 8
+    let mutable valid = true
+    let mutable pos = 0
+    let mutable bits = 0
+    let mutable page = 0
+    let mutable low = 0
+    let mutable high = 0
+    let mutable width = 0
+    let mutable count = 0
+    let mutable id = 0
+    let mutable depth = 0
+    let mutable application = false
+    let mutable locals = 0
+    let mutable usageMin = -1
+    let mutable usageMax = -1
+    while valid && pos < length do
+        let prefix = kRd8 desc (pos * 1<bytes>)
+        let bytes = prefix &&& 3
+        if prefix = 0xFE || bytes = 3 || pos + 1 + bytes > length then valid <- false
+        else
+            let payload = (pos + 1) * 1<bytes>
+            let value = if bytes = 2 then kRd16 desc payload elif bytes = 1 then kRd8 desc payload else 0
+            let signedValue = if bytes > 0 && value >= (1 <<< (8 * bytes - 1)) then value - (1 <<< (8 * bytes)) else value
+            let tag = prefix >>> 4
+            match (prefix >>> 2) &&& 3 with
+            | 0 ->
+                if tag = 10 then
+                    if depth = 0 then
+                        valid <- not application && value = 1 && page = 1 && locals = 1 && usages.[0] = 2
+                        application <- valid
+                    depth <- depth + 1
+                elif tag = 12 then
+                    depth <- depth - 1
+                    valid <- depth >= 0
+                elif tag = 8 then
+                    valid <- depth > 0 && width > 0 && width <= 16 && count > 0 &&
+                             count <= (8 * packet - bits) / width
+                    if valid then
+                        if value &&& 3 = 2 then
+                            for i = 0 to count - 1 do
+                                let usage =
+                                    if i < locals then usages.[i]
+                                    elif usageMin >= 0 && usageMax >= usageMin then min usageMax (usageMin + i)
+                                    elif locals > 0 then usages.[locals - 1]
+                                    else -1
+                                let field =
+                                    if page = 1 && value &&& 4 = 0 && high > low &&
+                                       (usage = 0x30 || usage = 0x31) then usage - 0x30
+                                    elif page = 1 && value &&& 4 <> 0 && usage = 0x38 && low < 0 then 2
+                                    elif page = 9 && width = 1 && usage >= 1 && usage <= 5 then usage + 2
+                                    else -1
+                                if field >= 0 then
+                                    if fields.[field].Width <> 0 then valid <- false
+                                    else fields.[field] <- { Bit = bits + i * width; Width = width; Min = low; Max = high }
+                        bits <- bits + width * count
+                locals <- 0
+                usageMin <- -1
+                usageMax <- -1
+            | 1 ->
+                match tag with
+                | 0 -> page <- value
+                | 1 -> low <- signedValue
+                | 2 -> high <- if low < 0 then signedValue else value
+                | 7 -> width <- value
+                | 8 ->
+                    valid <- bits = 0 && value > 0 && value <= 255
+                    id <- value
+                    bits <- 8
+                | 9 -> count <- value
+                | 10 | 11 -> valid <- false // No global state stack in a single-report pointer.
+                | _ -> ()
+            | 2 ->
+                if tag = 0 then
+                    if locals = usages.Length then valid <- false
+                    else
+                        usages.[locals] <- value
+                        locals <- locals + 1
+                elif tag = 1 then usageMin <- value
+                elif tag = 2 then usageMax <- value
+            | _ -> valid <- false
+            pos <- pos + 1 + bytes
+    if valid && application && depth = 0 && fields.[0].Width > 0 && fields.[1].Width > 0 then
+        Some { Bytes = ((bits + 7) / 8) * 1<bytes>; Id = id; Fields = fields }
+    else None
+
+let private xhciTabletReport (hc: Controller) slot intf length packet =
+    let buf = hc.mouseReport
+    if length <= 0 || length > 4096 then None
+    else
+        kZero buf (length * 1<bytes>)
+        let cc = xhciControlXfer hc slot 0x81 6 (USB_DESC_HID_REPORT <<< 8) intf length buf 1
+        if usbTransferOk cc then usbTabletLayout buf length packet
+        else
+            if cc = 6 then usbClsResetEp hc slot 1 |> ignore
+            None
+
+let private xhciBuiltinDevice (hc: Controller) slot devClass =
+    let cfg = hc.xhciDescBuf
+    if usbTransferOk (usbGetDescriptor hc slot USB_DESC_CONFIG 0 cfg 9) then
+        let cfgLen = min 4080 (kRd16 cfg 2<bytes>) * 1<bytes>
+        let config = kRd8 cfg 5<bytes>
+        if cfgLen >= 9<bytes> && config <> 0 && usbTransferOk (usbGetDescriptor hc slot USB_DESC_CONFIG 0 cfg (int cfgLen)) then
+            let mutable pos = 0<bytes>
+            let mutable kind = 0
+            let mutable ifNum = 0
+            let mutable hidReportLength = 0
+            let mutable tablet = None
+            let mutable inDesc = kptrNull
+            let mutable outDesc = kptrNull
+            let mutable configured = false
+            let mutable selected = false
+            while not selected && pos + 2<bytes> <= cfgLen do
+                let desc = kAdd cfg pos
+                let len = kRd8 desc 0<bytes> * 1<bytes>
+                if len < 2<bytes> || pos + len > cfgLen then pos <- cfgLen
+                else
+                    let ty = kRd8 desc 1<bytes>
+                    if ty = USB_DESC_INTERFACE && len >= 9<bytes> then
+                        ifNum <- kRd8 desc 2<bytes>
+                        kind <- 0
+                        hidReportLength <- 0
+                        inDesc <- kptrNull
+                        outDesc <- kptrNull
+                        if kRd8 desc 3<bytes> = 0 then
+                            let cls = kRd8 desc 5<bytes>
+                            let sub = kRd8 desc 6<bytes>
+                            let proto = kRd8 desc 7<bytes>
+                            if cls = USB_CLASS_HID then
+                                if sub = 1 && proto = HID_PROTO_KBD && hc.kbdEndpoint = 0 then kind <- 1
+                                elif hc.mouseEndpoint = 0 then
+                                    if sub = 1 && proto = HID_PROTO_MOUSE then kind <- 2
+                                    elif sub = 0 && proto = 0 then kind <- 5
+                            elif cls = USB_CLASS_MSC && sub = 6 && proto = 0x50 &&
+                                 hc.mscSlot = 0 then kind <- 3
+                            elif devClass = USB_CLASS_HUB && cls = USB_CLASS_HUB &&
+                                 (xhciDevice hc slot).speed < XSPEED_SUPER then kind <- 4
+                    elif kind = 5 && ty = USB_DESC_HID && len >= 9<bytes> then
+                        let mutable entry = 6<bytes>
+                        let mutable count = kRd8 desc 5<bytes>
+                        while count > 0 && entry + 3<bytes> <= len && hidReportLength = 0 do
+                            if kRd8 desc entry = USB_DESC_HID_REPORT then hidReportLength <- kRd16 desc (entry + 1<bytes>)
+                            entry <- entry + 3<bytes>
+                            count <- count - 1
+                    elif kind <> 0 && ty = USB_DESC_ENDPOINT && len >= 7<bytes> then
+                        let dci = xhciDci desc
+                        let trType = kRd8 desc 3<bytes> &&& 3
+                        let packet = kRd16 desc 4<bytes> &&& 0x7FF
+                        if dci >= 2 && packet > 0 && trType = (if kind = 3 then 2 else 3) then
+                            if dci &&& 1 <> 0 then inDesc <- desc
+                            elif kind = 3 then outDesc <- desc
+                        if not (kIsNull inDesc) then
+                            if kind = 5 && hidReportLength > 0 then
+                                if not configured then configured <- usbSetConfig hc slot config = CC_SUCCESS
+                                if not configured then pos <- cfgLen
+                                else
+                                    tablet <- xhciTabletReport hc slot ifNum hidReportLength packet
+                                    match tablet with
+                                    | Some _ -> selected <- true
+                                    | None -> kind <- 0
+                            elif kind <> 5 then selected <- kind <> 3 || not (kIsNull outDesc)
+                    pos <- pos + len
+            if selected && (configured || usbSetConfig hc slot config = CC_SUCCESS) then
+                if kind = 4 then xhciConfigureHub hc slot cfg cfgLen inDesc
+                elif xhciConfigureBuiltin hc slot cfg cfgLen inDesc outDesc (if kind = 3 then 2 else 3) 0 0 then
+                    if kind = 3 then
+                        hc.mscSlot <- slot
+                        hc.mscIn <- xhciDci inDesc
+                        hc.mscOut <- xhciDci outDesc
+                        hc.mscTag <- 1
+                        hc.mscEpoch <- hc.mscEpoch + 1
+                        hc.mscGeneration <- hc.mscEpoch
+                        hc.media <- Some (xhciMedia hc slot)
+                        putS "[USB] Storage ready\n"
+                    elif kind = 5 then
+                        hc.tablet <- tablet
+                        let dci = xhciDci inDesc
+                        hc.mouseEndpoint <- (slot * 32 + dci)
+                        xhciHidArm hc slot dci hc.mouseReport
+                        putS "[USB] Tablet ready\n"
+                    elif usbSetProtocol hc slot ifNum 0 = CC_SUCCESS then
+                        let dci = xhciDci inDesc
+                        if kind = 1 then
+                            if usbSetIdle hc slot ifNum = 6 then usbClsResetEp hc slot 1 |> ignore
+                            let buf = hc.kbdReport
+                            if not (kIsNull buf) then
+                                hc.kbdEndpoint <- (slot * 32 + dci)
+                                xhciHidArm hc slot dci buf
+                                putS "[USB] Keyboard ready\n"
+                        else
+                            let buf = hc.mouseReport
+                            if not (kIsNull buf) then
+                                hc.mouseEndpoint <- (slot * 32 + dci)
+                                xhciHidArm hc slot dci buf
+                                putS "[USB] Mouse ready\n"
+
+let private xhciProbePort (hc: Controller) parent port speed =
+    let slot = xhciAddressDevice hc parent port speed
+    if slot <> 0 && xhciDeviceDescriptor hc slot then
+        let cls = kRd8 hc.xhciDescBuf 4<bytes>
+        if cls = USB_CLASS_HUB || usbClsProbe hc slot = 0 then
+            xhciBuiltinDevice hc slot cls
+
+// --- USB2 hub and root port topology ---
+let private xhciChild (hc: Controller) parent port =
+    let mutable result = 0
+    let mutable slot = 1
+    while slot <= hc.xhciMaxSlots && result = 0 do
+        let dev = xhciDevice hc slot
+        if dev.port = port && dev.parent = parent then result <- slot
+        slot <- slot + 1
+    result
+
+// A slot may be retired after Disable Slot, or once HCRST has destroyed
+// the entire controller routing table. A failed stop alone is not proof.
+let private xhciRetireSlot (hc: Controller) slot =
+    usbClsRetire hc slot
+    if slot = hc.kbdEndpoint / 32 then
+        hc.kbdEndpoint <- 0
+        hc.kbdReady <- 0
+        hc.hidUnplug <- hc.hidUnplug ||| 1
+    if slot = hc.mouseEndpoint / 32 then
+        hc.mouseEndpoint <- 0
+        hc.mouseReady <- 0
+        hc.tablet <- None
+        hc.hidUnplug <- hc.hidUnplug ||| 2
+    if slot = hc.mscSlot then
+        hc.mscSlot <- 0
+        hc.mscGeneration <- 0
+        hc.media <- None
+        hc.blocks <- 0L<blk>
+        hc.blockSize <- 0<bytes/blk>
+    putS "[XHCI] Detached slot="
+    putd slot
+    putS " parent="
+    putd (xhciDevice hc slot).parent
+    putS " port="
+    putd (xhciDevice hc slot).port
+    nl ()
+    xhciFreeSlot hc slot
+
+let rec private xhciRemoveTree (hc: Controller) slot =
+    // A lost port stops accepting I/O even if Disable Slot takes another
+    // attempt. Only successful teardown lets us free or reuse the slot.
+    let mutable dev = xhciDevice hc slot
+    dev.failed <- 1
+    let mutable ok = true
+    let mutable child = 1
+    while child <= hc.xhciMaxSlots && ok do
+        if (xhciDevice hc child).parent = slot then ok <- xhciRemoveTree hc child
+        child <- child + 1
+    if ok && xhciDisableSlot hc slot then
+        xhciRetireSlot hc slot
+        true
+    else false
+
+let private usbHubPortStatus (hc: Controller) slot port =
+    let buf = hc.xhciDescBuf
+    if usbHubControl hc slot 0xA3 0 0 port 4 buf = CC_SUCCESS then kRd32 buf 0<bytes>
+    else -1
+
+let private usbPortConnected = 1
+let private usbPortEnabled = 2
+let private usbCHubConnection = 1 <<< 16
+let private usbCHubReset = 1 <<< 20
+
+let private usbHubClearPortChanges (hc: Controller) slot port status =
+    for feature = 17 to 20 do
+        if status &&& (1 <<< feature) <> 0 then usbHubPortFeature hc slot 1 feature port |> ignore
+
+let private usbHubFinishPort (hc: Controller) slot port status vacant =
+    usbHubClearPortChanges hc slot port status
+    if status &&& usbPortConnected <> 0 && vacant && (xhciDevice hc slot).depth < 5 &&
+        usbHubPortFeature hc slot 3 4 port then
+        let deadline = deadlineInMs 250L<ms>
+        let flags = usbCHubReset ||| usbCHubConnection ||| usbPortConnected
+        let mutable reset = usbHubPortStatus hc slot port
+        while reset >= 0 && reset &&& flags = usbPortConnected &&
+            not (deadlinePassed deadline) do
+            xhciWaitMs 1L<ms>
+            reset <- usbHubPortStatus hc slot port
+        let enabled = usbPortEnabled ||| usbPortConnected
+        let ready = usbCHubReset ||| enabled
+        if reset >= 0 && reset &&& (ready ||| usbCHubConnection) = ready then
+            usbHubClearPortChanges hc slot port reset
+            xhciWaitMs 10L<ms>
+            let recovered = usbHubPortStatus hc slot port
+            if recovered >= 0 && recovered &&& (usbCHubConnection ||| enabled) = enabled then
+                let speed =
+                    if recovered &&& (1 <<< 9) <> 0 then XSPEED_LOW
+                    elif recovered &&& (1 <<< 10) <> 0 then XSPEED_HIGH
+                    else XSPEED_FULL
+                xhciProbePort hc slot port speed
+
+// Like Linux hub_port_debounce, sample every 25 ms and require 100 ms
+// without an edge, with a separate time limit that no edge may extend.
+// Check the level as well as the change latch: an edge between GET_STATUS
+// and CLEAR_FEATURE may share the latch we just acknowledged.
+let private usbHubDebounce (hc: Controller) slot port state =
+    let debounceCutoff = kRdDeadline state 8<bytes>
+    let status = if deadlinePassed debounceCutoff then -1 else usbHubPortStatus hc slot port
+    if deadlinePassed debounceCutoff then
+        // Don't consume any late change; a new indication can start a fresh
+        // debounce window, but this one cannot authorize a reset.
+        kWrDeadline state 0<bytes> deadlineNever
+        putS "[USB] Hub debounce timeout slot="
+        putd slot
+        putS " port="
+        putd port
+        nl ()
+    elif status < 0 then kWrDeadline state 0<bytes> deadlineNever
+    else
+        let changed = status &&& usbCHubConnection <> 0
+        let level = status &&& usbPortConnected
+        if changed && not (usbHubPortFeature hc slot 1 16 port) then
+            kWrDeadline state 0<bytes> deadlineNever
+        elif changed || level <> kRd32 state 24<bytes> then
+            kWr32 state 24<bytes> level
+            kWrDeadline state 16<bytes> (deadlineInMs 100L<ms>)
+            kWrDeadline state 0<bytes> (deadlineEarliest debounceCutoff (deadlineInMs 25L<ms>))
+        elif deadlinePassed (kRdDeadline state 16<bytes>) then
+            kWrDeadline state 0<bytes> deadlineNever
+            usbHubFinishPort hc slot port status true
+        else kWrDeadline state 0<bytes> (deadlineEarliest debounceCutoff (deadlineInMs 25L<ms>))
+
+let private usbHubScanPort (hc: Controller) boot slot port =
+    let debounce = hc.hubDebounce.[slot]
+    let state = usbHubPortState debounce port
+    if deadlineIsNever (kRdDeadline state 0<bytes>) then
+        let status = usbHubPortStatus hc slot port
+        if status >= 0 then
+            let child = xhciChild hc slot port
+            let connected = status &&& usbPortConnected <> 0
+            let changed = status &&& usbCHubConnection <> 0
+            let lost = child <> 0 && (not connected || changed || status &&& usbPortEnabled = 0 ||
+                                      (xhciDevice hc child).failed <> 0)
+            if not lost || xhciRemoveTree hc child then
+                let vacant = child = 0 || lost
+                if changed || (vacant && connected && not boot) then
+                    let portDebounceCutoff = deadlineInMs 2000L<ms>
+                    usbHubClearPortChanges hc slot port status
+                    if not changed || usbHubPortFeature hc slot 1 16 port then
+                        let cutoffOffset = 8<bytes>
+                        let sampleOffset = 0<bytes>
+                        let firstPortSample = deadlineEarliest portDebounceCutoff (deadlineInMs 25L<ms>)
+                        kWrDeadline state cutoffOffset portDebounceCutoff
+                        kWrDeadline state 16<bytes> (deadlineInMs 100L<ms>)
+                        kWr32 state 24<bytes> (status &&& usbPortConnected)
+                        kWrDeadline state sampleOffset firstPortSample
+                        kWrDeadline debounce sampleOffset (deadlineEarliest (kRdDeadline debounce sampleOffset) firstPortSample)
+                else usbHubFinishPort hc slot port status vacant
+
+let private usbHubArm (hc: Controller) slot dci (buf: DmaBuf) len =
+    let addr = dmaBufDma buf
+    let trb = ringSlotDma (usbCeRing hc slot dci) 16<bytes> (xhciTrGet hc (slot * 32 + dci) 1)
+    let mutable dev = xhciDevice hc slot
+    dev.hubTrbLo <- dmaLo32 trb
+    dev.hubTrbHi <- dmaHi32 trb
+    kZero (dmaBufK buf) (len * 1<bytes>)
+    xhciTrPut hc slot dci (dmaLo32 addr) (dmaHi32 addr) len ((TRB_NORMAL <<< 10) ||| 32 ||| 4)
+    xhciRingDoorbell hc slot dci
+
+let private usbHubService (hc: Controller) boot slot =
+    let state = hc.hubDebounce.[slot]
+    if not (kIsNull state) then
+        let mutable dev = xhciDevice hc slot
+        // Boot settles the initial scan only. Keep later change completions
+        // for the normal owner loop so churn can't extend boot discovery.
+        let event = if boot && dev.hubEvent <> -1 then 0 else dev.hubEvent
+        if event <> 0 || deadlinePassed (kRdDeadline state 0<bytes>) then
+            if event <> 0 then dev.hubEvent <- 0
+            let dci = dev.hubDci
+            let bitmap = dev.hubBuffer * 1<dmabuf>
+            let buf = dmaBufK bitmap
+            let changed = usbTransferOk event
+            if changed && kRd8 buf 0<bytes> &&& 1 <> 0 then
+                if usbHubControl hc slot 0xA0 0 0 0 4 hc.xhciDescBuf = CC_SUCCESS then
+                    let changes = kRd16 hc.xhciDescBuf 2<bytes>
+                    for feature = 0 to 1 do
+                        if changes &&& (1 <<< feature) <> 0 then
+                            usbHubControl hc slot 0x20 1 feature 0 0 kptrNull |> ignore
+            let sampleOffset = 0<bytes>
+            let mutable earliestHubSample = deadlineNever
+            for port = 1 to dev.hubPorts do
+                let p = usbHubPortState state port
+                if deadlinePassed (kRdDeadline p sampleOffset) then usbHubDebounce hc slot port p
+                elif event = -1 || (changed && kRd8 buf ((port / 8) * 1<bytes>) &&& (1 <<< (port &&& 7)) <> 0) then
+                    usbHubScanPort hc boot slot port
+                earliestHubSample <- deadlineEarliest earliestHubSample (kRdDeadline p sampleOffset)
+            kWrDeadline state sampleOffset earliestHubSample
+            if event = -1 || changed then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)
+            elif event <> 0 then
+                let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
+                let flags = (slot <<< 24) ||| (dci <<< 16)
+                let key = slot * 32 + dci
+                let mutable ready = ep.epState = 1
+                if ep.epState = 2 && xhciCommand hc 0 0 0 TRB_RESET_EP flags = CC_SUCCESS then
+                    let deq = ringSlotDma (usbCeRing hc slot dci) 16<bytes> (xhciTrGet hc key 1)
+                    ready <- xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc key 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE flags = CC_SUCCESS
+                if ready then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)
+                else dev.failed <- 1
+
+let private xhciRootChanges = 0x00FE0000
+let private xhciRootConnectionChange = 1 <<< 17
+let private xhciRootResetChange = 1 <<< 21
+let private xhciRootWarmResetChange = 1 <<< 19
+// Preserve ordinary R/W fields only. Writing a read-back PED would disable
+// an enabled port; writing back a change bit would acknowledge it.
+let private xhciRootNeutral status = status &&& 0x0E00C200
+
+let private xhciScanRoot (hc: Controller) boot port =
+    let reg = (0x400 + (port - 1) * 16) * 1<regoff>
+    let status = regRd32 hc.xhciOpBase reg
+    let child = xhciChild hc 0 port
+    let connected = status &&& usbPortConnected <> 0
+    let changed = status &&& xhciRootConnectionChange <> 0
+    let failed = child <> 0 && (xhciDevice hc child).failed <> 0
+    let lost = child <> 0 && (not connected || changed || status &&& usbPortEnabled = 0 || failed)
+    if not lost || xhciRemoveTree hc child then
+        if status &&& xhciRootChanges <> 0 then
+            regWr32 hc.xhciOpBase reg (xhciRootNeutral status ||| (status &&& xhciRootChanges))
+        if connected && (child = 0 || lost) then
+            xhciWaitMs 100L<ms>
+            let mutable ps = regRd32 hc.xhciOpBase reg
+            if ps &&& (xhciRootConnectionChange ||| usbPortConnected) = usbPortConnected then
+                let mutable resetChange = 0
+                if boot || ps &&& usbPortEnabled = 0 || failed then
+                    let warm = (ps >>> 10) &&& 0xF >= XSPEED_SUPER
+                    let reset = if warm then 1 <<< 31 else 0x10
+                    resetChange <- if warm then xhciRootWarmResetChange else xhciRootResetChange
+                    regWr32 hc.xhciOpBase reg (xhciRootNeutral ps ||| reset)
+                    let deadline = deadlineInMs 250L<ms>
+                    ps <- regRd32 hc.xhciOpBase reg
+                    while ps &&& (resetChange ||| usbPortConnected ||| xhciRootConnectionChange) = usbPortConnected &&
+                        not (deadlinePassed deadline) do
+                        ioWait ()
+                        cpuPause ()
+                        ps <- regRd32 hc.xhciOpBase reg
+                let ready = usbPortEnabled ||| usbPortConnected ||| resetChange
+                if ps &&& (xhciRootConnectionChange ||| ready) = ready then
+                    regWr32 hc.xhciOpBase reg (xhciRootNeutral ps ||| (ps &&& xhciRootChanges))
+                    xhciWaitMs 10L<ms>
+                    let speed = (ps >>> 10) &&& 0xF
+                    if speed > 0 then xhciProbePort hc 0 port speed
+
+let private xhciEnumeratePorts (hc: Controller) () =
+    for port = 1 to hc.xhciMaxPorts do xhciScanRoot hc true port
+    // Discover settled boot media before the first storage publication.
+    // A newly configured hub can be assigned a slot we already visited.
+    let mutable pending = true
+    while pending do
+        for slot = 1 to hc.xhciMaxSlots do usbHubService hc true slot
+        pending <- false
+        for slot = 1 to hc.xhciMaxSlots do
+            let state = hc.hubDebounce.[slot]
+            if not (kIsNull state) then
+                if (xhciDevice hc slot).hubEvent = -1 || not (deadlineIsNever (kRdDeadline state 0<bytes>)) then
+                    pending <- true
+        if pending then yield_ ()
 
 // --- USB Mass Storage Bulk-Only Transport ---
-// Per-command trace "[MC cbw d<data> s<csw>/<status>]" (1 = on). Off by
-// default: with the log mirrored on screen it buries everything else when
-// booting from USB storage. Failures are always reported.
-let mutable usbMscTrace = 0
-let mscTr (c: int) (v: int) =
-    if usbMscTrace = 1 then
-        putc c
-        putd v
-let mscTrOpen (v: int) =
-    if usbMscTrace = 1 then
-        putS "[MC "
-        putd v
-let mscTrClose () =
-    if usbMscTrace = 1 then putS "]\n"
-let mscFail (stage: int) (cc: int) =
-    putS "[MSC] transfer failed stage="
+// At most 33 Normal TRBs, including an unaligned first segment; even
+// a TD spanning the Link TRB fits in the 63 usable transfer ring entries.
+let usbMscMaxTransfer = 2097152<bytes>
+
+let private usbMscActive (hc: Controller) () =
+    let slot = hc.mscSlot
+    if slot = 0 || (xhciDevice hc slot).failed <> 0 then 0
+    else hc.mscGeneration
+
+let private usbMscBulk (hc: Controller) (slot: int) (dci: int) (buf: KPtr) (len: int<bytes>) =
+    let addr = dmaOfKva buf
+    if len <= usbClsBoundary addr * 1<bytes> then usbClsNormal hc slot dci addr (int len) 0 32 true
+    else
+        let key = slot * 32 + dci
+        let start = ringSlotK (usbCeRing hc slot dci) 16<bytes> (xhciTrGet hc key 1)
+        let phase = xhciTrGet hc key 2
+        let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
+        let mps = ep.maxPacketSize * 1<bytes>
+        let packets = (len + mps - 1<bytes>) / mps
+        let mutable offset = 0<bytes>
+        while offset < len do
+            let next = dmaAdd addr (int64 offset * 1L<bytes>)
+            let size = min (len - offset) (usbClsBoundary next * 1<bytes>)
+            let owned = offset <> 0<bytes>
+            offset <- offset + size
+            let last = offset = len
+            let tdSize = if last then 0 else min 31 (packets - offset / mps)
+            usbClsNormal hc slot dci next (int size) tdSize (if last then 32 else 16) owned
+        // Publish the complete chain before the controller can fetch its head.
+        let ctrl = kRd32 start 12<bytes>
+        dmaWmb ()
+        kWr32 start 12<bytes> ((ctrl &&& ~~~1) ||| phase)
+    xhciRingDoorbell hc slot dci
+    let cc = xhciWaitEvent hc TRB_TRANSFER_EVENT slot dci (dmaOfDevice 0L)
+    if cc = 0 then
+        // The client may release its buffer as soon as we reply. Until the
+        // timed-out endpoint is halted or stopped, the controller owns it.
+        let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
+        if ep.epState = 1 then
+            let stopped = xhciCommand hc 0 0 0 TRB_STOP_EP ((slot <<< 24) ||| (dci <<< 16))
+            if stopped <> CC_SUCCESS && ep.epState = 1 then
+                kernelPanic "xhci: timed-out storage endpoint did not stop"
+    cc
+
+let private usbMscFault (hc: Controller) slot stage cc =
+    let mutable dev = xhciDevice hc slot
+    dev.failed <- 1
+    putS "[MSC] transport error; resetting port, stage="
     putd stage
     putS " cc="
     putd cc
     nl ()
+    -1
 
-let usbMscCommand (cdb: int) (cdbLen: int) (dataDir: int) (dataBuf: int) (dataLen: int) =
-    if usbMscSlot = 0 || usbMscBuf = 0 then -1
+let private usbMscBot (hc: Controller) opcode (block: int64<blk>) (count: int<blk>) cdbLen input (dataBuf: KPtr) (len: int<bytes>) =
+    let slot = hc.mscSlot
+    let dciIn = hc.mscIn
+    let dciOut = hc.mscOut
+    let cbw = hc.mscScratch
+    let csw = kAdd cbw 64<bytes>
+    let tag = hc.mscTag
+    hc.mscTag <- (tag + 1)
+
+    kZero cbw 32<bytes>
+    kWr32 cbw 0<bytes> CBW_SIG
+    kWr32 cbw 4<bytes> tag
+    kWr32 cbw 8<bytes> (int len)
+    kWr8 cbw 12<bytes> (if input then 0x80 else 0)
+    kWr8 cbw 14<bytes> cdbLen
+    kWr8 cbw 15<bytes> opcode
+    if opcode = 0x28 || opcode = 0x2A then
+        let lba = int (int64 block)
+        kWr8 cbw 17<bytes> ((lba >>> 24) &&& 255)
+        kWr8 cbw 18<bytes> ((lba >>> 16) &&& 255)
+        kWr8 cbw 19<bytes> ((lba >>> 8) &&& 255)
+        kWr8 cbw 20<bytes> (lba &&& 255)
+        kWr8 cbw 22<bytes> (int count >>> 8)
+        kWr8 cbw 23<bytes> (int count &&& 255)
+
+    let cbwCc = usbMscBulk hc slot dciOut cbw 31<bytes>
+    if cbwCc <> CC_SUCCESS then usbMscFault hc slot 0 cbwCc
     else
-    let slot = usbMscSlot
-    let dciIn = usbMscDciIn
-    let dciOut = usbMscDciOut
-    let cbw = usbMscBuf
-    let csw = usbMscBuf + 64
+        let dataCc = if len = 0<bytes> then CC_SUCCESS else usbMscBulk hc slot (if input then dciIn else dciOut) dataBuf len
+        if not (usbTransferOk dataCc) then usbMscFault hc slot 1 dataCc
+        else
+            kZero csw 16<bytes>
+            let cswCc = usbMscBulk hc slot dciIn csw 13<bytes>
+            let status = kRd8 csw 12<bytes>
+            if cswCc <> CC_SUCCESS || kRd32 csw 0<bytes> <> CSW_SIG ||
+               kRd32 csw 4<bytes> <> tag || status > 1 ||
+               (status = 0 && (dataCc <> CC_SUCCESS || kRd32 csw 8<bytes> <> 0)) then
+                usbMscFault hc slot 2 cswCc
+            else status
 
-    memzero cbw 32
-    ptrWrite32 cbw CBW_SIG
-    ptrWrite32 (cbw + 4) usbMscTag
-    usbMscTag <- usbMscTag + 1
-    ptrWrite32 (cbw + 8) dataLen
-    ptrWrite8 (cbw + 12) (if dataDir = 1 then 0x80 else 0x00)
-    ptrWrite8 (cbw + 13) 0
-    ptrWrite8 (cbw + 14) cdbLen
-    let mutable ci = 0
-    while ci < cdbLen && ci < 16 do
-        ptrWrite8 (cbw + 15 + ci) (ptrRead8 (cdb + ci))
-        ci <- ci + 1
+let private usbMscRefresh (hc: Controller) =
+    hc.blocks <- 0L<blk>
+    hc.blockSize <- 0<bytes/blk>
+    if usbMscActive hc () <> 0 then
+        // TUR clears re-enumeration Unit Attention before READ CAPACITY.
+        let tur = usbMscBot hc 0x00 0L<blk> 0<blk> 6 false kptrNull 0<bytes>
+        if tur >= 0 && usbMscBot hc 0x00 0L<blk> 0<blk> 6 false kptrNull 0<bytes> >= 0 then
+            let cap = kAdd hc.mscScratch 128<bytes>
+            if usbMscBot hc 0x25 0L<blk> 0<blk> 10 true cap 8<bytes> = 0 then
+                let last = u32ToI64 (be32 cap 0<bytes>)
+                let size = be32 cap 4<bytes>
+                if last < 4294967295L && size >= 512 && size <= 65536 && size % 512 = 0 then
+                    hc.blocks <- (last + 1L) * 1L<blk>
+                    hc.blockSize <- size * 1<bytes/blk>
 
-    let cbwLo = cbw &&& 0xFFFFFFFF
-    let cbwHi = (cbw >>> 32) &&& 0xFFFFFFFF
-    let outCtrl = (TRB_NORMAL <<< 10) ||| (1 <<< 5)
-    xhciTrPut slot dciOut cbwLo cbwHi 31 outCtrl
-    xhciRingDoorbell slot dciOut
-    let cbwCc = xhciWaitEvent TRB_TRANSFER_EVENT
-    mscTrOpen cbwCc
-    if cbwCc <> CC_SUCCESS then mscFail 0 cbwCc; -1
+let private usbMscMedia (hc: Controller) =
+    if hc.blocks > 0L<blk> && hc.mode = Running then usbMscActive hc () else 0
+
+let private usbMscPublish (hc: Controller) =
+    let current = usbMscMedia hc
+    if current <> hc.publishedMedia then
+        // Don't lose the removal if the replacement was discovered in the
+        // same scan or while the change queue was full.
+        if hc.publishedMedia > 0 && endpointTrySend hc.mscChanges 0 = 1 then
+            hc.publishedMedia <- 0
+        if hc.publishedMedia <= 0 && current <> hc.publishedMedia &&
+           endpointTrySend hc.mscChanges current = 1 then
+            hc.publishedMedia <- current
+
+// An authenticated single writer can have one frame in flight. A frame
+// contains no addresses: the owner maps only a received buffer reference.
+let private usbMscCall (port: UsbMscPort) generation op (lba: int64<blk>) buf (off: int<bytes>) (len: int<bytes>) =
+    if generation <= 0 || lba < 0L<blk> || lba > 4294967295L<blk> || off < 0<bytes> || len < 0<bytes> ||
+       endpointSendRoom port.Commands < 8 then USB_EBADREQ
     else
+        let serial = endpointReceiverForSend port.Commands
+        if serial <= 0 || (buf <> 0 && bufShareTo buf serial <> 1) then USB_EGONE
+        else
+            let low = int (int64 lba &&& 2147483647L)
+            let high = int (int64 lba >>> 31)
+            if endpointTrySend4 port.Commands op generation low high = 1 &&
+               endpointTrySend4 port.Commands buf (int off) (int len) 0 = 1 then
+                let result = sync (endpointRecvEvent port.Results) 0
+                if result = 0 then 0 else USB_EGONE
+            else
+                if buf <> 0 then bufCancelGrant buf serial
+                USB_EGONE
 
-    if dataLen > 0 then
-        let dataLo = dataBuf &&& 0xFFFFFFFF
-        let dataHi = (dataBuf >>> 32) &&& 0xFFFFFFFF
-        let dataDci = if dataDir = 1 then dciIn else dciOut
-        let dataCtrl = (TRB_NORMAL <<< 10) ||| (1 <<< 5)
-        xhciTrPut slot dataDci dataLo dataHi dataLen dataCtrl
-        xhciRingDoorbell slot dataDci
-        let dataCc = xhciWaitEvent TRB_TRANSFER_EVENT
-        mscTr 100 dataCc  // 'd' + cc
-        if dataCc <> CC_SUCCESS && dataCc <> CC_SHORT_PACKET then
-            ()
+let usbMscReadCapacity port generation buf =
+    usbMscCall port generation 1 0L<blk> buf 0<bytes> 8<bytes>
 
-    memzero csw 16
-    let cswLo = csw &&& 0xFFFFFFFF
-    let cswHi = (csw >>> 32) &&& 0xFFFFFFFF
-    let inCtrl = (TRB_NORMAL <<< 10) ||| (1 <<< 5)
-    xhciTrPut slot dciIn cswLo cswHi 13 inCtrl
-    xhciRingDoorbell slot dciIn
-    let cswCc = xhciWaitEvent TRB_TRANSFER_EVENT
-    mscTr 115 cswCc  // 's' + cc
-    if cswCc <> CC_SUCCESS && cswCc <> CC_SHORT_PACKET then
-        mscFail 2 cswCc; -1
-    else
-    let cswSig = ptrRead32 csw
-    let cswSt = ptrRead8 (csw + 12)
-    mscTr 47 cswSt  // '/' + status
-    mscTrClose ()
-    if cswSig <> CSW_SIG then
-        -1
-    else
-    cswSt
+let usbMscRead10 port generation lba buf off len =
+    usbMscCall port generation 2 lba buf off len
 
-let usbMscTestUnitReady () =
-    if usbMscBuf = 0 then -1
-    else
-    let cdb = usbMscBuf + 128
-    memzero cdb 16
-    ptrWrite8 cdb 0x00
-    usbMscCommand cdb 6 0 0 0
+let usbMscWrite10 port generation lba buf off len =
+    usbMscCall port generation 3 lba buf off len
 
-let usbMscReadCapacity (dataBuf: int) =
-    if usbMscBuf = 0 then -1
-    else
-    let cdb = usbMscBuf + 128
-    memzero cdb 16
-    ptrWrite8 cdb 0x25
-    usbMscCommand cdb 10 1 dataBuf 8
+let usbMscSyncCache port generation =
+    usbMscCall port generation 4 0L<blk> 0 0<bytes> 0<bytes>
 
-let usbMscRead10 (lba: int) (dataBuf: int) (blockSize: int) =
-    if usbMscBuf = 0 then -1
-    else
-    let cdb = usbMscBuf + 128
-    memzero cdb 16
-    ptrWrite8 cdb 0x28
-    ptrWrite8 (cdb + 2) ((lba >>> 24) &&& 0xFF)
-    ptrWrite8 (cdb + 3) ((lba >>> 16) &&& 0xFF)
-    ptrWrite8 (cdb + 4) ((lba >>> 8) &&& 0xFF)
-    ptrWrite8 (cdb + 5) (lba &&& 0xFF)
-    ptrWrite8 (cdb + 7) 0
-    ptrWrite8 (cdb + 8) 1
-    usbMscCommand cdb 10 1 dataBuf blockSize
+let private usbMscRequest (hc: Controller) =
+    let f = hc.mscFrame
+    let op = f.[0]
+    let lba = ((int64 f.[3] <<< 31) ||| int64 f.[2]) * 1L<blk>
+    let handle = f.[4]
+    let off = f.[5]
+    let length = f.[6]
+    let held = handle <> 0 && bufTakeFrom handle (endpointSenderForRecv hc.mscRequests) = 1
+    let mutable status = 1
+    if f.[1] > 0 && f.[1] = usbMscMedia hc && f.[3] <= 1 && f.[7] = 0 then
+        if op = 4 && handle = 0 && off = 0 && length = 0 then
+            status <- usbMscBot hc 0x35 0L<blk> 0<blk> 10 false kptrNull 0<bytes>
+        elif held && bufIsContig handle = 1 then
+            if op = 1 && length = 8 && off = 0 then
+                let data = bufAtK (bufH handle) 0 8
+                if not (kIsNull data) then
+                    kCopy data (kAdd hc.mscScratch 128<bytes>) 8<bytes>
+                    status <- 0
+            elif (op = 2 || op = 3) && length > 0 && length <= int usbMscMaxTransfer && lba < hc.blocks then
+                let size = hc.blockSize
+                let bytes = length * 1<bytes>
+                let count = bytes / size
+                if bytes = count * size && int64 count * 1L<blk> <= hc.blocks - lba then
+                    let data = bufAtK (bufH handle) off length
+                    if not (kIsNull data) then
+                        let read = op = 2
+                        status <- usbMscBot hc (if read then 0x28 else 0x2A) lba count 10 read data bytes
+    if held then bufRelease handle
+    endpointTrySend hc.mscResults (if status = 0 then 0 else 1) |> ignore
 
-let usbMscWrite10 (lba: int) (dataBuf: int) (blockSize: int) =
-    if usbMscBuf = 0 then -1
-    else
-    let cdb = usbMscBuf + 128
-    memzero cdb 16
-    ptrWrite8 cdb 0x2A
-    ptrWrite8 (cdb + 2) ((lba >>> 24) &&& 0xFF)
-    ptrWrite8 (cdb + 3) ((lba >>> 16) &&& 0xFF)
-    ptrWrite8 (cdb + 4) ((lba >>> 8) &&& 0xFF)
-    ptrWrite8 (cdb + 5) (lba &&& 0xFF)
-    ptrWrite8 (cdb + 7) 0
-    ptrWrite8 (cdb + 8) 1
-    usbMscCommand cdb 10 0 dataBuf blockSize
-
-let usbMscInquiry (dataBuf: int) =
-    if usbMscBuf = 0 then -1
-    else
-    let cdb = usbMscBuf + 128
-    memzero cdb 16
-    ptrWrite8 cdb 0x12
-    ptrWrite8 (cdb + 4) 36
-    usbMscCommand cdb 6 1 dataBuf 36
+let private usbMscService (hc: Controller) =
+    let mutable word = endpointTryRecv hc.mscRequests
+    while word >= 0 && hc.mscWords < hc.mscFrame.Length do
+        hc.mscFrame.[hc.mscWords] <- word
+        hc.mscWords <- hc.mscWords + 1
+        if hc.mscWords < hc.mscFrame.Length then word <- endpointTryRecv hc.mscRequests
+    if hc.mscWords = hc.mscFrame.Length then
+        hc.mscWords <- 0
+        usbMscRequest hc
+    elif word = ENDPOINT_CLOSED then hc.mscWords <- 0
 
 // ============================================================================
 // USB HID keyboard report -> input queue (press/release by diffing reports)
 // ============================================================================
-let usbKbdPrev : int[] = Array.zeroCreate 8
 
-let usbKbdInReport (rep: int) (k: int) =
+let private xhciReportByte (rep: KPtr) off =
+    if kIsNull rep then 0 else kRd8 rep off
+
+let usbKbdInReport (rep: KPtr) (k: int) =
     let mutable f = 0
     let mutable i = 2
     while i < 8 do
-        if ptrRead8 (rep + i) = k then f <- 1
+        if xhciReportByte rep (i * 1<bytes>) = k then f <- 1
         i <- i + 1
     f
 
-let usbKbdInPrev (k: int) =
+let private usbKeyboardPost (hc: Controller) (usage: int) (pressed: int) =
+    inputSendKey hc.input hc.keyboard usage pressed
+
+let private usbKbdInPrev (hc: Controller) (k: int) =
     let mutable f = 0
     let mutable i = 2
     while i < 8 do
-        if usbKbdPrev.[i] = k then f <- 1
+        if hc.usbKbdPrev.[i] = k then f <- 1
         i <- i + 1
     f
 
-let usbKbdReportToInput (rep: int) =
-    let mods = ptrRead8 rep
-    let changed = mods ^^^ usbKbdPrev.[0]
+let private usbKbdReportToInput (hc: Controller) (rep: KPtr) =
+    let mods = xhciReportByte rep 0<bytes>
+    let changed = mods ^^^ hc.usbKbdPrev.[0]
     let mutable b = 0
     while b < 8 do
-        if (changed >>> b) &&& 1 = 1 then inputKeyPush (0xE0 + b) ((mods >>> b) &&& 1)
+        if (changed >>> b) &&& 1 = 1 then usbKeyboardPost hc (0xE0 + b) ((mods >>> b) &&& 1)
         b <- b + 1
     let mutable i = 2
     while i < 8 do
-        let k = usbKbdPrev.[i]
-        if k > 3 && usbKbdInReport rep k = 0 then inputKeyPush k 0
+        let k = hc.usbKbdPrev.[i]
+        if k > 3 && usbKbdInReport rep k = 0 then usbKeyboardPost hc k 0
         i <- i + 1
     i <- 2
     while i < 8 do
-        let k = ptrRead8 (rep + i)
-        if k > 3 && usbKbdInPrev k = 0 then inputKeyPush k 1
+        let k = xhciReportByte rep (i * 1<bytes>)
+        if k > 3 && usbKbdInPrev hc k = 0 then usbKeyboardPost hc k 1
         i <- i + 1
     i <- 0
     while i < 8 do
-        usbKbdPrev.[i] <- ptrRead8 (rep + i)
+        hc.usbKbdPrev.[i] <- xhciReportByte rep (i * 1<bytes>)
         i <- i + 1
+
+
+let private usbPointerFinish (hc: Controller) btn wheel moved =
+    if wheel <> 0 then inputSend hc.input INPUT_REL hc.mouse 8 wheel
+    let mutable b = 0
+    while b < 5 do
+        let now = (btn >>> b) &&& 1
+        if now <> ((hc.usbMouseButtons >>> b) &&& 1) then inputSend hc.input INPUT_BTN hc.mouse b now
+        b <- b + 1
+    if moved || wheel <> 0 || btn <> hc.usbMouseButtons then
+        inputSend hc.input INPUT_SYN hc.mouse 0 0
+    hc.usbMouseButtons <- btn
+
+let private usbMouseReportToInput (hc: Controller) rep =
+    let signedByte off =
+        let v = kRd8 rep off
+        if v > 127 then v - 256 else v
+    let sx = signedByte 1<bytes>
+    let sy = signedByte 2<bytes>
+    if sx <> 0 then inputSend hc.input INPUT_REL hc.mouse 0 sx
+    if sy <> 0 then inputSend hc.input INPUT_REL hc.mouse 1 sy
+    usbPointerFinish hc (kRd8 rep 0<bytes>) (signedByte 3<bytes>) (sx <> 0 || sy <> 0)
+
+let private usbPointerValue rep (f: UsbPointerField) =
+    if f.Width = 0 then 0
+    else
+        let off = (f.Bit / 8) * 1<bytes>
+        let shift = f.Bit &&& 7
+        let mutable raw = kRd8 rep off
+        if shift + f.Width > 8 then raw <- raw ||| (kRd8 rep (off + 1<bytes>) <<< 8)
+        if shift + f.Width > 16 then raw <- raw ||| (kRd8 rep (off + 2<bytes>) <<< 16)
+        let value = (raw >>> shift) &&& ((1 <<< f.Width) - 1)
+        if f.Min < 0 && value >= (1 <<< (f.Width - 1)) then value - (1 <<< f.Width) else value
+
+let private usbTabletReportToInput (hc: Controller) (layout: UsbTabletReport) rep length =
+    if length = int layout.Bytes && (layout.Id = 0 || kRd8 rep 0<bytes> = layout.Id) then
+        for axis = ABS_X to ABS_Y do
+            let f = layout.Fields.[axis]
+            let value = max f.Min (min f.Max (usbPointerValue rep f))
+            let scaled = int (32767L * int64 (value - f.Min) / int64 (f.Max - f.Min))
+            inputSend hc.input INPUT_ABS hc.mouse axis scaled
+        let mutable buttons = 0
+        for i = 0 to 4 do
+            if usbPointerValue rep layout.Fields.[i + 3] <> 0 then buttons <- buttons ||| (1 <<< i)
+        usbPointerFinish hc buttons (usbPointerValue rep layout.Fields.[2]) true
+
+let private xhciHidService (hc: Controller) () =
+    xhciDrainEvents hc ()
+    let gone = hc.hidUnplug
+    if gone <> 0 then
+        hc.hidUnplug <- 0
+        if gone &&& 1 <> 0 then usbKbdReportToInput hc kptrNull
+        if gone &&& 2 <> 0 then usbPointerFinish hc 0 0 false
+    if hc.kbdReady <> 0 then
+        hc.kbdReady <- 0
+        let key = hc.kbdEndpoint
+        let buf = hc.kbdReport
+        usbKbdReportToInput hc buf
+        xhciHidArm hc (key / 32) (key &&& 31) buf
+    if hc.mouseReady <> 0 then
+        let length = hc.mouseReady - 1
+        hc.mouseReady <- 0
+        let key = hc.mouseEndpoint
+        let buf = hc.mouseReport
+        match hc.tablet with
+        | Some report -> usbTabletReportToInput hc report buf length
+        | None -> usbMouseReportToInput hc buf
+        xhciHidArm hc (key / 32) (key &&& 31) buf
+
+let private usbClsBindSlot (hc: Controller) slot =
+    let req = usbClsGet hc slot 3
+    if req <> 0 then
+        if usbClsGet hc slot 7 = 0 then
+            let cc = usbClsConfigure hc slot (-1) 0
+            usbClsDrainEvents hc ()
+            if cc = CC_SUCCESS then usbClsSet hc slot 7 1
+            else
+                putS "[USB] class endpoint configuration failed slot="
+                putd slot
+                putS " cc="
+                putd cc
+                nl ()
+                usbClsRetire hc slot
+        if usbClsGet hc slot 7 = 1 && usbClsNotice hc slot 1 then usbClsSet hc slot 7 2
+
+let private xhciPendingCompletions (hc: Controller) =
+    let first = xhciCmdPut hc 0 0 0 TRB_NOOP_CMD 0
+    let second = xhciCmdPut hc 0 0 0 TRB_NOOP_CMD 0
+    let deadline = deadlineInMs 1000L<ms>
+    let mutable index = hc.xhciEvtIdx
+    let mutable phase = hc.xhciEvtCycle
+    let mutable count = 0
+    let mutable scanned = 0
+    // Inspect without advancing ERDP: leave both hardware-produced events
+    // owned by software across HCRST, as if recovery interrupted dispatch.
+    while count < 2 && scanned < EVT_RING_SIZE && not (deadlinePassed deadline) do
+        let event = ringSlotK hc.xhciEvtRing 16<bytes> index
+        let ctrl = kRd32 event 12<bytes>
+        if ctrl &&& 1 = phase then
+            dmaRmb ()
+            if trbType ctrl = TRB_CMD_COMPLETION && trbCompCode (kRd32 event 8<bytes>) = CC_SUCCESS then
+                let target = if count = 0 then first else second
+                if kRd32 event 0<bytes> = dmaLo32 target && kRd32 event 4<bytes> = dmaHi32 target then
+                    count <- count + 1
+            scanned <- scanned + 1
+            index <- index + 1
+            if index = EVT_RING_SIZE then
+                index <- 0
+                phase <- phase ^^^ 1
+        else ioWait ()
+    count = 2
+
+let private xhciRebuild (hc: Controller) =
+    let oldMedia, oldGeneration = hc.media, usbMscActive hc ()
+    let oldBlocks, oldSize = hc.blocks, hc.blockSize
+    if not (xhciReset hc) then false
+    else
+        putS "[XHCI] Reset OK\n"
+        // HCRST made old contexts and events unreachable by hardware. It
+        // is now safe to settle queued class work and release its DMA.
+        for slot = hc.xhciMaxSlots downto 1 do
+            if (xhciDevice hc slot).port <> 0 then xhciRetireSlot hc slot
+        if not (kIsNull hc.usbCeTable) then kZero hc.usbCeTable (usbCeAltStart + 128 * 256<bytes>)
+        xhciHidService hc ()
+        if not (xhciRun hc) then false
+        else
+            xhciEnumeratePorts hc ()
+            usbMscRefresh hc
+            if oldGeneration > 0 && oldBlocks > 0L<blk> && oldBlocks = hc.blocks && oldSize = hc.blockSize &&
+               xhciSameMedia oldMedia hc.media then
+                hc.mscGeneration <- oldGeneration
+            hc.xhciNextRootScan <- deadlineInMs 100L<ms>
+            true
+
+[<Literal>]
+let USB_CONTROLLER_RESET = 1
+[<Literal>]
+let USB_CONTROLLER_SUSPEND = 2
+[<Literal>]
+let USB_CONTROLLER_RESUME = 3
+
+let private xhciTransition (hc: Controller) op =
+    match hc.mode with
+    | Running when op = USB_CONTROLLER_RESET ->
+        // Qualification leaves real pre-reset completions owned by SW.
+        let ready = not hc.qualifyStale || xhciPendingCompletions hc
+        if not ready then false
+        else
+            hc.mode <- Unavailable
+            if xhciStop hc && xhciRebuild hc then
+                if hc.qualifyStale then putS "[XHCI] Retired two pending pre-reset command completions\n"
+                hc.mode <- Running
+                true
+            else false
+    | Running when op = USB_CONTROLLER_SUSPEND ->
+        hc.mode <- Unavailable
+        if xhciStop hc then
+            hc.mode <- Suspended
+            true
+        else false
+    | Suspended when op = USB_CONTROLLER_RESUME ->
+        hc.mode <- Unavailable
+        pciEnable hc.bdf true false true
+        if xhciStop hc && xhciRebuild hc then
+            hc.mode <- Running
+            true
+        else false
+    | _ -> false
+
+let usbControllerCall (port: UsbControlPort) op =
+    op > 0 && endpointTrySend port.Commands op = 1 &&
+    syncUntil (endpointRecvEvent port.Results) (deadlineInMs 8000L<ms>) = op
+
+let private xhciOwner (bdf, bar, classes, input, keyboard, mouse, requests, results, changes, control, reported, qualify) =
+    let hc = controller bdf (barMap bar) classes input keyboard mouse requests results changes control reported qualify
+    xhciInit hc ()
+    xhciEnumeratePorts hc ()
+    usbMscRefresh hc
+    putS "[USB] xHCI owner started\n"
+    while true do
+        if hc.controlRequests <> 0L<recvendpoint> then
+            let cmd = endpointTryRecv hc.controlRequests
+            if cmd >= 0 then
+                let result = if xhciTransition hc cmd then cmd else 0
+                endpointTrySend hc.controlResults result |> ignore
+        if hc.mode = Running then
+            let status = regRd32 hc.xhciOpBase 4<regoff>
+            if status &&& 0x1004 <> 0 then
+                hc.mode <- Unavailable
+                if xhciStop hc && xhciRebuild hc then hc.mode <- Running
+            else
+                xhciDrainEvents hc ()
+                usbClsDrainEvents hc ()
+                xhciHidService hc ()
+                let epoch = hc.mscEpoch
+                if deadlineIsNever hc.xhciNextRootScan || deadlinePassed hc.xhciNextRootScan then
+                    for port = 1 to hc.xhciMaxPorts do xhciScanRoot hc false port
+                    hc.xhciNextRootScan <- deadlineInMs 100L<ms>
+                for slot = 1 to hc.xhciMaxSlots do
+                    let dev = xhciDevice hc slot
+                    if dev.failed <> 0 && dev.parent <> 0 then usbHubScanPort hc false dev.parent dev.port
+                    usbHubService hc false slot
+                    usbClsBindSlot hc slot
+                    let req = usbClsGet hc slot 3
+                    if req <> 0 && usbClsGet hc slot 7 = 2 then
+                        let m = usbClassDecode (ringTryRead req)
+                        if m > 0 then
+                            if msgSize m = 72 then usbClsServe hc slot m else msgRelease m
+                        elif m = RING_CLOSED then
+                            let mutable gone = xhciDevice hc slot
+                            gone.failed <- 1
+                if epoch <> hc.mscEpoch then usbMscRefresh hc
+        // A suspend is not a detach. New requests during it fail without
+        // touching hardware; a resumed client keeps its media generation.
+        if hc.mode <> Suspended then usbMscPublish hc
+        usbMscService hc
+        yield_ ()
+
+let private usbOpen cap =
+    let struct (ctl, tx, rx) = endpointCreate cap
+    if ctl = 0L<endpointctl> then kernelPanic "xhci: endpoint allocation"
+    struct (tx, rx)
+
+let usbClassOpen () = usbOpen 256
+
+let private usbMoveSend tx owner =
+    let moved = endpointMoveSend tx owner false
+    if moved = 0L<sendendpoint> then kernelPanic "xhci: send endpoint wiring"
+    moved
+
+let private usbMoveRecv rx owner =
+    let moved = endpointMoveRecv rx owner false
+    if moved = 0L<recvendpoint> then kernelPanic "xhci: receive endpoint wiring"
+    moved
+
+let usbMoveMsc (port: UsbMscPort) owner : UsbMscPort =
+    { Commands = usbMoveSend port.Commands owner; Results = usbMoveRecv port.Results owner
+      Changes = usbMoveRecv port.Changes owner }
+
+let usbMoveControl (port: UsbControlPort) owner : UsbControlPort =
+    { Commands = usbMoveSend port.Commands owner; Results = usbMoveRecv port.Results owner }
+
+let xhciStart bdf bar (classes: UsbClassBinding[]) input keyboard mouse qualifyStale =
+    let struct (mscTx, mscRx) = usbOpen 16
+    let struct (resultTx, resultRx) = usbOpen 2
+    let struct (changesTx, changesRx) = usbOpen 8
+    let struct (ctlTx, ctlRx) = if qualifyStale then usbOpen 4 else struct (0L<sendendpoint>, 0L<recvendpoint>)
+    let struct (ackTx, ackRx) = if qualifyStale then usbOpen 4 else struct (0L<sendendpoint>, 0L<recvendpoint>)
+    let owner = spawnWithEndpointWiring "usb-xhci" 0 (heapSize 1048576L<bytes>) 65536L<bytes>
+                    (fun id ->
+                        let inputTx = if input = inputNoSend then input else usbMoveSend input id
+                        let control = if qualifyStale then usbMoveRecv ctlRx id else ctlRx
+                        let reported = if qualifyStale then usbMoveSend ackTx id else ackTx
+                        let notices = Array.map (fun b -> { b with NoticePort = usbMoveSend b.NoticePort id }) classes
+                        Some (bdf, bar, notices, inputTx, keyboard, mouse, usbMoveRecv mscRx id,
+                              usbMoveSend resultTx id, usbMoveSend changesTx id, control, reported, qualifyStale))
+                    xhciOwner
+    if procIdentityPid owner = 0<pid> then kernelPanic "xhci: owner spawn"
+    let msc: UsbMscPort = { Commands = mscTx; Results = resultRx; Changes = changesRx }
+    let control: UsbControlPort = { Commands = ctlTx; Results = ackRx }
+    struct (msc, control)
 
 // IOAPIC helpers (ioapicInit, ioapicRouteIsa, ioapicRouteGsi): os/ioapic.fs
 
 // ============================================================================
-// i8042 PS/2 keyboard
+// i8042 PS/2 keyboard and desktop auxiliary mouse
 // ============================================================================
 // scancode set 1 make code -> HID usage
 let ps2Set1Hid : int[] = [|
@@ -1236,87 +2819,82 @@ let hidAsciiShift : int[] = [|
     0x23; 0x24; 0x25; 0x5E; 0x26; 0x2A; 0x28; 0x29; 0x00; 0x00; 0x00; 0x00; 0x20; 0x5F; 0x2B; 0x7B
     0x7D; 0x7C; 0x00; 0x3A; 0x22; 0x7E; 0x3C; 0x3E; 0x3F; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00 |]
 
-let ps2Vector = 0x41
-let mutable ps2Present = 0
-let mutable ps2Xlat = 0        // 1 = controller translates to set 1
-let mutable ps2Irq = 0         // 1 = IRQ1 routed through the IOAPIC
-let mutable ps2Ring = 0        // ISR ring: [+0] u32 write count, [+16..+271] bytes
-let mutable ps2RingTail = 0
-let mutable ps2E0 = 0
-let mutable ps2F0 = 0
-let mutable ps2Skip = 0        // bytes left of a Pause (E1) sequence
-let mutable ps2Trace = 0       // 1 = log each key event
 
-let ps2WaitIn () =
-    let mutable g = 0
-    while (portIn8 0x64 &&& 2) <> 0 && g < 200000 do
-        let _ = portIn8 0x80
-        g <- g + 1
+type private Ps2Irq = { Redir: int<regoff>; Vector: int<vector>; Mode: int }
+
+[<Struct>]
+type Ps2Wiring =
+    private { Data: IoPort; Command: IoPort; Eoi: MmioBase; Ioapic: MmioBase
+              Keyboard: Ps2Irq; Mouse: Ps2Irq; Dest: int; Translate: bool; Pointer: bool }
+
+type Ps2State =
+    private { Wiring: Ps2Wiring; Present: bool; Xlat: bool; Ring: KPtr; MouseRing: KPtr; MouseBytes: int
+              mutable RingTail: int; mutable E0: int; mutable F0: int; mutable Skip: int
+              mutable MouseTail: int; mutable MouseAt: int; mutable MousePacket: int; mutable MouseButtons: int }
+
+// Emergency kernel panic takeover, never used by the input owners.
+let mutable ps2Present = 0
+let mutable ps2Xlat = 0
+let mutable ps2Irq = 0
+
+let private ps2WaitIn (w: Ps2Wiring) =
+    let deadline = deadlineInMs 200L<ms>
+    while (ioRd8 w.Command 0<regoff> &&& 2) <> 0 && not (deadlinePassed deadline) do
+        ioWait ()
 
 // next byte from the controller, -1 after ~50 ms
-let ps2ReadTimeout () =
+let private ps2ReadTimeout (w: Ps2Wiring) =
+    let deadline = deadlineInMs 50L<ms>
+    while (ioRd8 w.Command 0<regoff> &&& 1) = 0 && not (deadlinePassed deadline) do
+        ioWait ()
+    if (ioRd8 w.Command 0<regoff> &&& 1) = 0 then -1 else ioRd8 w.Data 0<regoff>
+
+let private ps2Cmd (w: Ps2Wiring) (c: int) =
+    ps2WaitIn w
+    ioWr8 w.Command 0<regoff> c
+
+let private ps2CmdData (w: Ps2Wiring) (c: int) (d: int) =
+    ps2Cmd w c
+    ps2WaitIn w
+    ioWr8 w.Data 0<regoff> d
+
+let private ps2Flush (w: Ps2Wiring) =
     let mutable g = 0
-    while (portIn8 0x64 &&& 1) = 0 && g < 50000 do
-        let _ = portIn8 0x80
-        g <- g + 1
-    if (portIn8 0x64 &&& 1) = 0 then -1 else portIn8 0x60
-
-let ps2Cmd (c: int) =
-    ps2WaitIn ()
-    portOut8 0x64 c
-
-let ps2CmdData (c: int) (d: int) =
-    ps2Cmd c
-    ps2WaitIn ()
-    portOut8 0x60 d
-
-let ps2Flush () =
-    let mutable g = 0
-    while (portIn8 0x64 &&& 1) <> 0 && g < 64 do
-        let _ = portIn8 0x60
+    while (ioRd8 w.Command 0<regoff> &&& 1) <> 0 && g < 64 do
+        let _ = ioRd8 w.Data 0<regoff>
         g <- g + 1
 
 // keyboard command; returns the first reply byte (0xFA = ACK), -1 = none
-let ps2KbdCmd (c: int) =
-    ps2WaitIn ()
-    portOut8 0x60 c
-    ps2ReadTimeout ()
+let private ps2KbdCmd (w: Ps2Wiring) (c: int) =
+    ps2WaitIn w
+    ioWr8 w.Data 0<regoff> c
+    ps2ReadTimeout w
 
-// ISR: in al,0x60; ring[count & 255] = al; count++; LAPIC EOI; iretq
-let ps2BuildIsr (pg: int) =
-    let ring = pg + 2048
-    let eoi = lapicBase + 0xB0
-    let code = [| 0x50; 0x51; 0x52; 0xE4; 0x60; 0x48; 0xB9; 0; 0; 0; 0; 0; 0; 0; 0;
-                  0x8B; 0x11; 0x81; 0xE2; 0xFF; 0x00; 0x00; 0x00; 0x88; 0x44; 0x11; 0x10;
-                  0xFF; 0x01; 0x48; 0xB9; 0; 0; 0; 0; 0; 0; 0; 0; 0x31; 0xC0; 0x89; 0x01;
-                  0x5A; 0x59; 0x58; 0x48; 0xCF |]
-    let mutable i = 0
-    while i < Array.length code do
-        ptrWrite8 (pg + i) code.[i]
-        i <- i + 1
-    ptrWrite64 (pg + 7) ring
-    ptrWrite64 (pg + 31) eoi
-    // RAM survives a warm reset: a stale count would replay the last boot's keys
-    ptrWrite64 ring 0
-    ps2RingTail <- 0
-    ps2Ring <- ring
+// Both IRQ lines read the same data port; each has its own ISR byte ring.
+let private ps2BuildIsr (w: Ps2Wiring) (ring: KPtr) =
+    let code = [| 0x50uy; 0x51uy; 0x52uy; 0xE4uy; byte (int w.Data); 0x48uy; 0xB9uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy
+                  0x8Buy; 0x11uy; 0x81uy; 0xE2uy; 0xFFuy; 0x00uy; 0x00uy; 0x00uy; 0x88uy; 0x44uy; 0x11uy; 0x10uy
+                  0xFFuy; 0x01uy; 0x48uy; 0xB9uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0x31uy; 0xC0uy; 0x89uy; 0x01uy
+                  0x5Auy; 0x59uy; 0x58uy; 0x48uy; 0xCFuy |]
+    kZero ring 272<bytes>
+    stubInstall "ps2" code [ (7<bytes>, int64 ring); (31<bytes>, int64 w.Eoi) ]
 
 // Self-test and set up the controller and keyboard. 1 = keyboard usable.
-let ps2Probe () =
-    if portIn8 0x64 = 0xFF then 0          // nothing decodes the ports
+let private ps2Probe (w: Ps2Wiring) =
+    if ioRd8 w.Command 0<regoff> = 0xFF then 0 // nothing decodes the ports
     else
-        ps2Cmd 0xAD                          // disable keyboard port
-        ps2Cmd 0xA7                          // disable mouse port
-        ps2Flush ()
-        ps2Cmd 0x20
-        let cfg0 = ps2ReadTimeout ()
+        ps2Cmd w 0xAD                          // disable keyboard port
+        ps2Cmd w 0xA7                          // disable mouse port
+        ps2Flush w
+        ps2Cmd w 0x20
+        let cfg0 = ps2ReadTimeout w
         let cfg = if cfg0 < 0 then 0 else cfg0
-        ps2CmdData 0x60 (cfg &&& ~~~0x43)      // IRQs and translation off for the tests
-        ps2Cmd 0xAA
-        let st = ps2ReadTimeout ()
-        ps2CmdData 0x60 (cfg &&& ~~~0x43)      // some controllers reset the config
-        ps2Cmd 0xAB
-        let port1 = ps2ReadTimeout ()
+        ps2CmdData w 0x60 (cfg &&& ~~~0x43)      // IRQs and translation off for the tests
+        ps2Cmd w 0xAA
+        let st = ps2ReadTimeout w
+        ps2CmdData w 0x60 (cfg &&& ~~~0x43)      // some controllers reset the config
+        ps2Cmd w 0xAB
+        let port1 = ps2ReadTimeout w
         putS "[PS2] self-test="
         putx16 st
         putS " port1-test="
@@ -1326,17 +2904,44 @@ let ps2Probe () =
         nl ()
         if st <> 0x55 || port1 <> 0 then 0
         else
-            ps2Cmd 0xAE                      // enable keyboard port
-            let ack = ps2KbdCmd 0xFF         // reset keyboard
-            let bat = ps2ReadTimeout ()
-            ps2Flush ()
-            let _ = ps2KbdCmd 0xF4           // enable scanning
+            ps2Cmd w 0xAE                      // enable keyboard port
+            let ack = ps2KbdCmd w 0xFF         // reset keyboard
+            let bat = ps2ReadTimeout w
+            ps2Flush w
             putS "[PS2] kbd reset ack="
             putx16 ack
             putS " bat="
             putx16 bat
             nl ()
             if ack = 0xFA then 1 else 0
+
+let private ps2MouseCmd (w: Ps2Wiring) (cmd: int) =
+    ps2CmdData w 0xD4 cmd
+    ps2ReadTimeout w
+
+let private ps2MouseRate (w: Ps2Wiring) (rate: int) =
+    ps2MouseCmd w 0xF3 = 0xFA && ps2MouseCmd w rate = 0xFA
+
+// While querying the auxiliary port, the keyboard cannot interleave bytes.
+let private ps2MouseProbe (w: Ps2Wiring) =
+    ps2Cmd w 0xAD
+    ps2Cmd w 0xA9
+    let mutable packetBytes = 0
+    if ps2ReadTimeout w = 0 then
+        ps2Cmd w 0xA8
+        let ack = ps2MouseCmd w 0xFF
+        if ack = 0xFA then
+            let bat = ps2ReadTimeout w
+            let id = ps2ReadTimeout w
+            if bat = 0xAA && id = 0 then
+                packetBytes <- 3
+                // Sample-rate sequence enables the 4-byte wheel report.
+                if ps2MouseRate w 200 && ps2MouseRate w 100 && ps2MouseRate w 80 && ps2MouseCmd w 0xF2 = 0xFA then
+                    if ps2ReadTimeout w = 3 then packetBytes <- 4
+                if ps2MouseCmd w 0xF4 <> 0xFA then packetBytes <- 0
+    if packetBytes = 0 then ps2Cmd w 0xA7
+    ps2Cmd w 0xAE
+    packetBytes
 
 // QEMU test knob opt/fsc/ps2: 'r' = keep the controller in raw set 2
 // (software translation), 'p' = no IRQ (polling fallback)
@@ -1347,97 +2952,200 @@ let ps2TestKnob () =
         fwcfgSel key
         fwcfgByte ()
 
-let ps2Init () =
-    ps2Present <- ps2Probe ()
-    let knob = ps2TestKnob ()
-    if ps2Present = 1 then
-        // IRQ1 + translation (set 2 -> set 1) on, mouse IRQ off
-        ps2Cmd 0x20
-        let c = ps2ReadTimeout ()
-        let cfg = if c < 0 then 0 else c
-        let xl = if knob = 0x72 then 0 else 0x40
-        ps2CmdData 0x60 ((cfg &&& ~~~0x52) ||| 0x01 ||| xl)
-        ps2Cmd 0x20
-        let c2 = ps2ReadTimeout ()
-        let xl = if c2 >= 0 && (c2 &&& 0x40) <> 0 then 1 else 0
-        ps2Xlat <- xl
-        let pg = pageAllocContiguous 1
-        ioapicInit ()
-        if pg <> 0 && ioapicBase <> 0 && knob <> 0x70 then
-            ps2BuildIsr pg
-            idtSetEntry ps2Vector pg
-            ps2Irq <- ioapicRouteIsa 1 ps2Vector (getLapicId ())
-        putS "[PS2] keyboard ready xlat="
-        putd ps2Xlat
-        putS " irq="
-        putd ps2Irq
-        putS " ioapic="
-        putx32 ioapicBase
-        putS " gsi="
-        putd acpiIsoGsi.[1]
-        nl ()
-    else putS "[PS2] no i8042 keyboard\n"
+// Leave IRQs masked until their rings, IDT entries and routes are ready.
+let private ps2Configure (w: Ps2Wiring) (translate: bool) =
+    ps2Cmd w 0x20
+    let c = ps2ReadTimeout w
+    let cfg = if c < 0 then 0 else c
+    let xl = if translate then 0x40 else 0
+    let mode = (cfg &&& ~~~0x53) ||| xl
+    ps2CmdData w 0x60 mode
+    ps2Cmd w 0x20
+    let applied = ps2ReadTimeout w
+    let ack = ps2KbdCmd w 0xF4
+    if ack = 0xFA && applied >= 0 && applied &&& 0x43 = xl then mode else -1
 
-let ps2Set1Code (code: int) =
+// Resolve firmware and ISA interrupt bindings at composition, before giving
+// the owner the ports and the two lines on this controller only.
+let ps2BootWiring pointer =
+    let knob = ps2TestKnob ()
+    ioapicInit ()
+    let baseM = ioapicBaseM ()
+    let bind irq vector =
+        let idx = acpiIsoGsi.[irq] - acpiIoapicGsiBase
+        let flags = acpiIsoFlags.[irq]
+        let pol = if flags &&& 3 = 3 then 1 <<< 13 else 0
+        let trig = if (flags >>> 2) &&& 3 = 3 then 1 <<< 15 else 0
+        let reg =
+            if knob <> 0x70 && baseM <> mmioOf 0L && idx >= 0 && idx <= ioapicMaxRedir then
+                0x10<regoff> + idx * 2<regoff>
+            else 0<regoff>
+        { Redir = reg; Vector = vector; Mode = int vector ||| pol ||| trig }
+    { Data = ioPortOf 0x60; Command = ioPortOf 0x64; Eoi = regSub lapicMmio 0xB0<regoff>
+      Ioapic = baseM; Keyboard = bind 1 0x41<vector>; Mouse = bind 12 0x42<vector>
+      Dest = bspLapicId; Translate = knob <> 0x72; Pointer = pointer }
+
+let private ps2Route (w: Ps2Wiring) (pin: Ps2Irq) enable =
+    let l = ioapicLock ()
+    let enabled = irqSaveDisable ()
+    spinLockK l
+    regWr32 w.Ioapic 0<regoff> (int pin.Redir)
+    regWr32 w.Ioapic 0x10<regoff> (pin.Mode ||| (1 <<< 16))
+    if enable then
+        regWr32 w.Ioapic 0<regoff> (int pin.Redir + 1)
+        regWr32 w.Ioapic 0x10<regoff> ((w.Dest &&& 0xFF) <<< 24)
+        regWr32 w.Ioapic 0<regoff> (int pin.Redir)
+        regWr32 w.Ioapic 0x10<regoff> pin.Mode
+    spinUnlockK l
+    irqRestore enabled
+
+let ps2Init (w: Ps2Wiring) =
+    let present = ps2Probe w = 1
+    let mouseBytes = if present && w.Pointer then ps2MouseProbe w else 0
+    let mode = if present then ps2Configure w w.Translate else -1
+    let ring =
+        if mode >= 0 && w.Keyboard.Redir <> 0<regoff> && (mouseBytes = 0 || w.Mouse.Redir <> 0<regoff>) then
+            pageAllocK ()
+        else kptrNull
+    let mouseRing = if mouseBytes <> 0 && not (kIsNull ring) then kAdd ring 512<bytes> else kptrNull
+    let irq = not (kIsNull ring)
+    if irq then
+        Stubs.idtSetEntry w.Keyboard.Vector (ps2BuildIsr w ring)
+        ps2Route w w.Keyboard true
+        if mouseBytes <> 0 then
+            Stubs.idtSetEntry w.Mouse.Vector (ps2BuildIsr w mouseRing)
+            ps2Route w w.Mouse true
+        ps2CmdData w 0x60 (mode ||| (if mouseBytes = 0 then 1 else 3))
+    let xlat = mode >= 0 && w.Translate
+    ps2Present <- if present then 1 else 0
+    ps2Xlat <- if xlat then 1 else 0
+    ps2Irq <- if irq then 1 else 0
+    if present then
+        putS "[PS2] keyboard ready xlat="; putd ps2Xlat
+        putS " irq="; putd ps2Irq
+        putS " ioapic="; putxL (int64 w.Ioapic); nl ()
+        if mouseBytes <> 0 then
+            putS "[PS2] mouse ready packet-bytes="; putd mouseBytes; nl ()
+    else putS "[PS2] no i8042 keyboard\n"
+    { Wiring = w; Present = present; Xlat = xlat; Ring = ring; MouseRing = mouseRing; MouseBytes = mouseBytes
+      RingTail = 0; E0 = 0; F0 = 0; Skip = 0; MouseTail = 0; MouseAt = 0; MousePacket = 0; MouseButtons = 0 }
+
+let ps2Ready (s: Ps2State) = s.Present
+let ps2InterruptReady (s: Ps2State) = not (kIsNull s.Ring)
+
+let ps2PowerQuiesce (s: Ps2State) =
+    let w = s.Wiring
+    ps2Route w w.Keyboard false
+    if ps2KbdCmd w 0xF5 <> 0xFA then kernelPanic "PS/2 S3 cannot disable scanning"
+    ps2Cmd w 0xAD
+    ps2Cmd w 0x20
+    let cfg = ps2ReadTimeout w
+    if cfg < 0 then kernelPanic "PS/2 S3 cannot read controller configuration"
+    ps2CmdData w 0x60 (cfg &&& ~~~1)
+    ps2Flush w
+    s.RingTail <- kRd32 s.Ring 0<bytes>
+    s.E0 <- 0
+    s.F0 <- 0
+    s.Skip <- 0
+
+let ps2PowerRestore (s: Ps2State) =
+    let w = s.Wiring
+    ps2Route w w.Keyboard false
+    let mode = if ps2Probe w = 1 then ps2Configure w s.Xlat else -1
+    if mode < 0 then kernelPanic "PS/2 S3 controller restore failed"
+    ps2Route w w.Keyboard true
+    ps2CmdData w 0x60 (mode ||| 1)
+
+let private ps2Set1Code (s: Ps2State) (tx: SendEndpoint) (code: int) =
     let pressed = if code &&& 0x80 = 0 then 1 else 0
     let k = code &&& 0x7F
-    let usage = if ps2E0 = 1 then ps2Set1E0Hid.[k] else ps2Set1Hid.[k]
-    ps2E0 <- 0
-    if ps2Trace = 1 then
-        putS "[KBD] usage="
-        putx16 usage
-        if pressed = 1 then putS " down\n"
-        else putS " up\n"
-    if usage <> 0 then inputKeyPush usage pressed
+    let usage = if s.E0 = 1 then ps2Set1E0Hid.[k] else ps2Set1Hid.[k]
+    s.E0 <- 0
+    if usage <> 0 then inputSendKey tx 1 usage pressed
 
 // raw set 2 (controller not translating)
-let ps2Set2Byte (b: int) =
-    if b = 0xE0 then ps2E0 <- 1
-    elif b = 0xF0 then ps2F0 <- 1
+let private ps2Set2Byte (s: Ps2State) (tx: SendEndpoint) (b: int) =
+    if b = 0xE0 then s.E0 <- 1
+    elif b = 0xF0 then s.F0 <- 1
     else
         let s1 = if b = 0x83 then 0x41 elif b < 0x80 then ps2Set2To1.[b] else 0
-        let brk = if ps2F0 = 1 then 0x80 else 0
-        ps2F0 <- 0
-        if s1 <> 0 then ps2Set1Code (s1 ||| brk) else ps2E0 <- 0
+        let brk = if s.F0 = 1 then 0x80 else 0
+        s.F0 <- 0
+        if s1 <> 0 then ps2Set1Code s tx (s1 ||| brk) else s.E0 <- 0
 
-let ps2Byte (b: int) =
-    if ps2Skip > 0 then ps2Skip <- ps2Skip - 1
-    elif ps2Xlat = 0 then
-        if b = 0xE1 then ps2Skip <- 7 else ps2Set2Byte b
-    elif b = 0xE1 then ps2Skip <- 5
-    elif b = 0xE0 then ps2E0 <- 1
+let private ps2Byte (s: Ps2State) (tx: SendEndpoint) (b: int) =
+    if s.Skip > 0 then s.Skip <- s.Skip - 1
+    elif not s.Xlat then
+        if b = 0xE1 then s.Skip <- 7 else ps2Set2Byte s tx b
+    elif b = 0xE1 then s.Skip <- 5
+    elif b = 0xE0 then s.E0 <- 1
     elif b = 0xFA || b = 0xFE || b = 0x00 || b = 0xFF then ()
-    else ps2Set1Code b
+    else ps2Set1Code s tx b
 
-// Drain the ISR ring, or poll the controller when IRQ1 isn't routed
-let ps2Service () =
-    if ps2Present = 1 then
-        if ps2Irq = 1 then
-            let head = ptrRead32 ps2Ring
-            while ps2RingTail <> head do
-                ps2Byte (ptrRead8 (ps2Ring + 16 + (ps2RingTail &&& 255)))
-                ps2RingTail <- (ps2RingTail + 1) &&& 0xFFFFFFFF
+let private ps2MouseReport (s: Ps2State) (tx: SendEndpoint) (p: int) =
+    let buttons = p &&& 7
+    let dx = if p &&& 0x40 <> 0 then 0 else ((p >>> 8) &&& 255) - ((p &&& 0x10) <<< 4)
+    let dy = if p &&& 0x80 <> 0 then 0 else ((p &&& 0x20) <<< 3) - ((p >>> 16) &&& 255)
+    let wheel = p >>> 24
+    let changed = buttons ^^^ s.MouseButtons
+    if dx <> 0 then inputSend tx INPUT_REL 2 0 dx
+    if dy <> 0 then inputSend tx INPUT_REL 2 1 dy
+    if wheel <> 0 then inputSend tx INPUT_REL 2 8 wheel
+    let mutable i = 0
+    while i < 3 do
+        if (changed >>> i) &&& 1 <> 0 then inputSend tx INPUT_BTN 2 i ((buttons >>> i) &&& 1)
+        i <- i + 1
+    if dx <> 0 || dy <> 0 || wheel <> 0 || changed <> 0 then inputSend tx INPUT_SYN 2 0 0
+    s.MouseButtons <- buttons
+
+let private ps2MouseByte (s: Ps2State) (tx: SendEndpoint) (b: int) =
+    if s.MouseAt <> 0 || b &&& 0x08 <> 0 then
+        s.MousePacket <- s.MousePacket ||| (b <<< (s.MouseAt * 8))
+        s.MouseAt <- s.MouseAt + 1
+        if s.MouseAt = s.MouseBytes then
+            ps2MouseReport s tx s.MousePacket
+            s.MouseAt <- 0
+            s.MousePacket <- 0
+
+// Drain the ISR rings, or select the source from the controller status
+// when using polling for both ports.
+let ps2Service (s: Ps2State) (tx: SendEndpoint) =
+    if s.Present then
+        if not (kIsNull s.Ring) then
+            let head = kRd32 s.Ring 0<bytes>
+            while s.RingTail <> head do
+                ps2Byte s tx (kRd8 s.Ring ((16 + (s.RingTail &&& 255)) * 1<bytes>))
+                s.RingTail <- sx32 (int64 s.RingTail + 1L)
+            if s.MouseBytes <> 0 then
+                let next = kRd32 s.MouseRing 0<bytes>
+                if sx32 (int64 next - int64 s.MouseTail) > 256 then
+                    s.MouseTail <- next
+                    s.MouseAt <- 0
+                    s.MousePacket <- 0
+                while s.MouseTail <> next do
+                    ps2MouseByte s tx (kRd8 s.MouseRing ((16 + (s.MouseTail &&& 255)) * 1<bytes>))
+                    s.MouseTail <- sx32 (int64 s.MouseTail + 1L)
         else
             let mutable g = 0
-            while (portIn8 0x64 &&& 0x21) = 1 && g < 64 do
-                ps2Byte (portIn8 0x60)
+            let mutable status = ioRd8 s.Wiring.Command 0<regoff>
+            while status &&& 1 <> 0 && g < 64 do
+                let b = ioRd8 s.Wiring.Data 0<regoff>
+                if status &&& 0x20 = 0 then ps2Byte s tx b
+                elif s.MouseBytes <> 0 then ps2MouseByte s tx b
+                status <- ioRd8 s.Wiring.Command 0<regoff>
                 g <- g + 1
 
 // ============================================================================
 // Console: a line editor on the input queue; commands help/reboot/poweroff
 // ============================================================================
-let conLine : int[] = Array.zeroCreate 80
-let mutable conLen = 0
-let mutable conShift = 0
-let mutable conCtrl = 0
+type private ConsoleState =
+    { Line: int[]; mutable Len: int; mutable Shift: int; mutable Trace: bool; Graphics: GpuClient }
 
-let conLineIs (s: string) =
-    let a = objAddr s
-    let len = (ptrRead64 a >>> 16) &&& 0xFFFF
-    let mutable same = if len = conLen then 1 else 0
+let private conLineIs (con: ConsoleState) (s: string) =
+    let mutable same = if s.Length = con.Len then 1 else 0
     let mutable i = 0
-    while same = 1 && i < len do
-        if ptrRead8 (a + 16 + i) <> conLine.[i] then same <- 0
+    while same = 1 && i < s.Length do
+        if int s.[i] <> con.Line.[i] then same <- 0
         i <- i + 1
     same
 
@@ -1446,44 +3154,92 @@ let conHeap () =
     procHeapDump ()
     bufStatsPrint ()
 
-let conExec () =
+type private ConPower =
+    { Client: AcpiClient option
+      Ready: AcpiReady option
+      Hardware: AcpiPowerHardware option
+      mutable Started: bool
+      mutable Pending: bool }
+
+let private conPowerCommand (p: ConPower) (kind: int) =
+    if not p.Started then
+        match p.Ready with
+        | Some rx -> p.Started <- endpointTryRecv rx = 1
+        | None -> ()
+    if p.Started && not p.Pending then p.Pending <- acpiSvcPower p.Client kind
+    match p.Hardware with
+    | Some hw when kind = 11 -> acpiPoweroffWith hw hw.SleepA hw.SleepB
+    | Some hw -> acpiRebootWith hw
+    | None -> ()
+
+let private conExec (con: ConsoleState) (power: ConPower) =
     putS "[CON] $ "
     let mutable i = 0
-    while i < conLen do
-        putc conLine.[i]
+    while i < con.Len do
+        putc con.Line.[i]
         i <- i + 1
     nl ()
-    if conLineIs "help" = 1 then putS "[CON] commands: help, reboot, poweroff, keys (toggle key trace), heap, brightness [0-100]\n"
-    elif conLineIs "reboot" = 1 then acpiSvcReboot ()
-    elif conLineIs "poweroff" = 1 then acpiSvcPoweroff ()
-    elif conLineIs "keys" = 1 then ps2Trace <- 1 - ps2Trace
-    elif conLineIs "heap" = 1 then conHeap ()
-    elif gpuConBrightness conLine conLen = 1 then ()   // gpu_drv.fs (J)
-    elif conLen > 0 then putS "[CON] unknown command (try help)\n"
-    conLen <- 0
+    if conLineIs con "help" = 1 then putS "[CON] commands: help, reboot, poweroff, keys (toggle key trace), heap, brightness [0-100]\n"
+    elif conLineIs con "reboot" = 1 then conPowerCommand power 12
+    elif conLineIs con "poweroff" = 1 then conPowerCommand power 11
+    elif conLineIs con "keys" = 1 then con.Trace <- not con.Trace
+    elif conLineIs con "heap" = 1 then conHeap ()
+    elif gpuConBrightness con.Graphics con.Line con.Len = 1 then ()   // gpu_drv.fs (J)
+    elif con.Len > 0 then putS "[CON] unknown command (try help)\n"
+    con.Len <- 0
 
-let conKeyDown (u: int) =
-    if u = 0x28 || u = 0x58 then conExec ()
+let private conKeyDown (con: ConsoleState) power (u: int) =
+    if u = 0x28 || u = 0x58 then conExec con power
     elif u = 0x2A then
-        if conLen > 0 then conLen <- conLen - 1
+        if con.Len > 0 then con.Len <- con.Len - 1
     elif u < 64 then
-        let c = if conShift = 1 then hidAsciiShift.[u] else hidAscii.[u]
-        if c <> 0 && conLen < 80 then
-            conLine.[conLen] <- c
-            conLen <- conLen + 1
+        let c = if con.Shift <> 0 then hidAsciiShift.[u] else hidAscii.[u]
+        if c <> 0 && con.Len < 80 then
+            con.Line.[con.Len] <- c
+            con.Len <- con.Len + 1
 
-let conEvent (ev: int) =
-    let u = ev &&& 0xFF
-    let down = (ev >>> 8) &&& 1
-    if u = 0xE1 || u = 0xE5 then conShift <- down
-    elif u = 0xE0 || u = 0xE4 then conCtrl <- down
-    elif down = 1 then conKeyDown u
+let private conEvent (con: ConsoleState) power header value =
+    let kind = inputKind header
+    let code = inputCode header
+    if kind = INPUT_KEY && code <= 0xFF then
+        if con.Trace then
+            putS "[KBD] usage="; putx16 code
+            if value <> 0 then putS " down\n" else putS " up\n"
+        if code = 0xE1 || code = 0xE5 then
+            let bit = if code = 0xE1 then 1 else 2
+            con.Shift <- if value = 0 then con.Shift &&& (~~~bit) else con.Shift ||| bit
+        elif value <> 0 then conKeyDown con power code
+    elif con.Trace && (kind = INPUT_REL || kind = INPUT_BTN || kind = INPUT_ABS) then
+        if kind = INPUT_REL then putS "[PTR] rel dev="
+        elif kind = INPUT_ABS then putS "[PTR] abs dev="
+        else putS "[PTR] btn dev="
+        putd (inputDev header); putS " code="; putd code; putS " value="; putd value; nl ()
 
-let rec conProc () =
-    ps2Service ()
-    let mutable ev = inputKeyPop ()
-    while ev >= 0 do
-        conEvent ev
-        ev <- inputKeyPop ()
-    yield_ ()
-    conProc ()
+let private conProc (wiring, ps2Output, inputs, graphics, client, ready, hw) =
+    bufCapStrict ()
+    let ps2 = ps2Init wiring
+    let con = { Line = Array.zeroCreate 80; Len = 0; Shift = 0; Trace = false; Graphics = gpuOpen graphics }
+    let power = { Client = client; Ready = ready; Hardware = hw; Started = false; Pending = false }
+    while true do
+        if power.Pending && acpiDrainPowerReply power.Client then power.Pending <- false
+        ps2Service ps2 ps2Output
+        for rx in inputs do
+            let mutable remaining = 64
+            while remaining > 0 do
+                let struct (header, value, _, _) = endpointTryRecv4 rx
+                if header < 0 then remaining <- 0
+                else
+                    conEvent con power header value
+                    remaining <- remaining - 1
+        yield_ ()
+
+let conStart wiring ps2Output inputs graphics client ready hardware =
+    let wire owner =
+        let brightness = gpuBindPort graphics owner
+        match acpiBindClient client owner, acpiBindReady ready owner with
+        | Some power, Some startup when not (gpuPortAvailable graphics) || gpuPortAvailable brightness ->
+            Some (wiring, inputMoveSend ps2Output owner, List.map (fun rx -> inputMoveRecv rx owner) inputs, brightness, power, startup, hardware)
+        | _ -> None
+    let identity = spawnWithEndpointWiring "console" 0 (heapSize 1048576L<bytes>) 0L<bytes> wire conProc
+    if identity = 0L<procidentity> then kernelPanic "console input owner spawn"
+    procIdentityPid identity

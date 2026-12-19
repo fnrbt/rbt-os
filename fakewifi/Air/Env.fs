@@ -58,10 +58,18 @@ type Environment(clock: IDeviceClock, log: IMediumLog, uplink: IUplink, specText
     let aps = List<AccessPoint>()
     let losses = Dictionary<AccessPoint, int>()
     let mutable deviceMacs : byte[] list = []
-    /// The uplink seen from one AP: frames go to the real uplink.
-    let apUplink =
+    let learned = Dictionary<uint64, int>()
+    let macKey (eth: byte[]) off =
+        let mutable key = 0UL
+        for i in off .. off + 5 do key <- (key <<< 8) ||| uint64 eth.[i]
+        key
+    /// The wired distribution system learns the last AP that forwarded a
+    /// source, rather than choosing the first BSS retaining its association.
+    let apUplink idx =
         { new IUplink with
-            member _.Send(eth) = uplink.Send eth }
+            member _.Send(eth) =
+                if eth.Length >= 14 && eth.[6] &&& 1uy = 0uy then learned.[macKey eth 6] <- idx
+                uplink.Send eth }
     static member DefaultSpec =
         "ssid=fsc-open,ch=6,sec=open,bssid=02:f5:c0:00:00:01;" +
         "ssid=fsc-wpa2,ch=36,sec=wpa2:fsc-passphrase,bssid=02:f5:c0:00:00:02;" +
@@ -72,7 +80,7 @@ type Environment(clock: IDeviceClock, log: IMediumLog, uplink: IUplink, specText
         text.Split(';', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries)
         |> Array.iteri (fun i s ->
             let spec, loss = EnvSpec.parseAp i s
-            let ap = AccessPoint(medium, apUplink, spec)
+            let ap = AccessPoint(medium, apUplink i, spec)
             SaeAp.attach ap
             aps.Add ap
             match loss with Some l -> losses.[ap] <- l | None -> ()
@@ -87,15 +95,20 @@ type Environment(clock: IDeviceClock, log: IMediumLog, uplink: IUplink, specText
         deviceMacs <- mac :: deviceMacs
         for KeyValue(ap, l) in losses do medium.SetLoss(p, ap.Port, l)
         p
-    /// Ethernet frame from the wired side: delivered by the AP the destination is
-    /// associated with (or flooded to every AP for group frames).
+    /// Forward a known destination to its learned BSS. Group and unknown
+    /// destinations are flooded; only an enabled AP can consume a frame.
     member _.UplinkReceive(eth: byte[]) =
         if eth.Length >= 14 then
-            if Mac.isGroup eth.[0..5] then
+            let forwarded =
+                if eth.[0] &&& 1uy <> 0uy then false
+                else
+                    match learned.TryGetValue(macKey eth 0) with
+                    | true, idx -> aps.[idx].FromUplink eth
+                    | _ -> false
+            if not forwarded then
                 for ap in aps do ap.FromUplink eth |> ignore
-            else
-                aps |> Seq.exists (fun ap -> ap.HasSta eth.[0..5] && ap.FromUplink eth) |> ignore
-    /// Runtime control: "ap <ssid|bssid> off|on|loss N|power N|chan C|deauth [reason]".
+    /// Runtime control: "ap <ssid|bssid> off|on|loss N|power N|chan C|deauth [reason]|
+    /// disassoc [reason]|deauth-unprot [reason]".
     member this.Control(cmd: string) : string =
         match cmd.Split(' ', StringSplitOptions.RemoveEmptyEntries) |> List.ofArray with
         | "ap" :: key :: rest ->
@@ -113,6 +126,10 @@ type Environment(clock: IDeviceClock, log: IMediumLog, uplink: IUplink, specText
                 | [ "chan"; c ] -> ap.Channel <- EnvSpec.parseChannel c; "ok"
                 | [ "deauth" ] -> ap.DeauthAll 3; "ok"
                 | [ "deauth"; r ] -> ap.DeauthAll(int r); "ok"
+                | [ "disassoc" ] -> ap.DisassocAll 8; "ok"
+                | [ "disassoc"; r ] -> ap.DisassocAll(int r); "ok"
+                | [ "deauth-unprot" ] -> ap.DeauthUnprotected 7; "ok"
+                | [ "deauth-unprot"; r ] -> ap.DeauthUnprotected(int r); "ok"
                 | _ -> "bad ap command"
         | [ "aps" ] ->
             String.Join("; ", aps |> Seq.map (fun a -> $"{a.Ssid} {Mac.str a.Bssid} {a.Channel} on={a.Enabled} stas={a.Stations.Length} beacons={a.Beacons}"))

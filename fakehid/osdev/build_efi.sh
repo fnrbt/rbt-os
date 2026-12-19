@@ -4,5 +4,12 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
-mapfile -t files < <(bash scripts/os_files.sh)
-tools/build/b path efi --files "${files[@]}"
+if [[ -n "${B_PIN_EFI:-}${B_PIN_EFI_COMPILER:-}" ]]; then
+    [[ ${B_PIN_EFI_COMPILER:-} = rbt && -s ${B_PIN_EFI:-} ]] || {
+        echo "Expected a pinned RBT EFI (B_PIN_EFI=${B_PIN_EFI:-unset}, B_PIN_EFI_COMPILER=${B_PIN_EFI_COMPILER:-unset})" >&2
+        exit 1
+    }
+    printf '%s\n' "$B_PIN_EFI"
+else
+    tools/build/b path efi
+fi

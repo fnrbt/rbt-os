@@ -5,185 +5,1459 @@ module Ipc
 // Ring buffer (physical memory, lock-free SPSC)
 // ============================================================================
 
-let ringCreate (cap: int) =
-    let mutable result = 0
-    if cap > 1 && (cap &&& (cap - 1)) = 0 then
-        let pages = ((16 + cap * 4) + 4095) / 4096
-        let addr = pageAllocContiguous pages
-        if addr <> 0 then
-            ptrWrite32 addr 0
-            ptrWrite32Off addr 4 0
-            ptrWrite32Off addr 8 cap
-            ptrWrite32Off addr 12 0
-            result <- addr
-    result
 
-let ringTryWrite (rb: int) (value: int) =
-    let head = ptrRead32 rb
-    let tail = ptrRead32Off rb 4
-    let cap = ptrRead32Off rb 8
-    let mask = cap - 1
-    let nextHead = (head + 1) &&& mask
-    if nextHead = tail then 0
+let ipcSelf () : KPtr = procBlockOf (selfPid ())
+
+let ipcCapStrictOf (pid: int) : int =
+    let b = ipcProcOf pid
+    if ipcProcOk b then int (overlay<IpcProc> b).CapStrict else 0
+let ipcCapImplicitOf (pid: int) : int =
+    let b = ipcProcOf pid
+    if ipcProcOk b then int (overlay<IpcProc> b).CapImplicit else 0
+let ipcCapDeniedOf (pid: int) : int =
+    let b = ipcProcOf pid
+    if ipcProcOk b then int (overlay<IpcProc> b).CapDenied else 0
+
+
+// Ring handles (track M, M7a): ringCreate returns a handle, never an address;
+// procs pass handles (in msgs, in other rings) and only ipc.fs/proc.fs turn
+// one into memory (ringMem). Table entry, 16 bytes: [ring memory: KPtr][gen].
+// Handle = (gen <<< 16) ||| idx, gen 1..0x7FFF: never 0, always >= 0x10000.
+// Ring memory: a RingHdr, then cap x 32-bit slots, then the creator's spawn
+// serial (a spare word) and the reader's serial + 1 (0 = none).
+[<Struct; RawOverlay>]
+type private RingHdr =
+    { mutable Head: int
+      mutable Tail: int
+      mutable Cap: int
+      mutable Waiter: int }
+let private ringHdrBytes = 16<bytes>
+let private ringSlotBytes = 4<bytes>
+let private ringSlotsEnd (cap: int) : int<bytes> = ringHdrBytes + cap * ringSlotBytes
+let private ringSpareOff (cap: int) = ringSlotsEnd cap
+let private ringOwnerSerialOff (cap: int) = ringSlotsEnd cap + 8<bytes>
+let private ringReaderOff (cap: int) = ringSlotsEnd cap + 16<bytes>
+let private ringPostLockOff (cap: int) = ringSlotsEnd cap + 24<bytes>
+let private ringTailBytes = 32<bytes>
+let private ringEndpointBytes = 28<bytes>
+
+let private ringTabCap = 4096
+let private ringTabEntry = 16<bytes>
+let private ringEntGen = 8<bytes>
+let private ringEntNext = 12<bytes>
+let mutable private ringTab = kptrNull
+let mutable private ringTabNext = 0
+let mutable private ringTabFree = 0
+let mutable private ringTabLock = kptrNull
+let mutable ringBadCount = 0
+
+let private ringHIdx (h: int) = h &&& 0x7FFF
+let private ringHGen (h: int) = (h >>> 16) &&& 0x7FFF
+let private ringEnt (idx: int) : KPtr = kAdd ringTab (idx * ringTabEntry)
+
+let private ringTabInit () =
+    if int64 ringTab = 0L then
+        let t = pageAllocContiguousK (ringTabCap * ringTabEntry / pageBytes)
+        let l = pageAllocK ()
+        if int64 t <> 0L && int64 l <> 0L then
+            kZero t (ringTabCap * ringTabEntry)
+            kZero l pageBytes
+            ringTabLock <- l
+            ringTab <- t
+
+// The pointer tag is published with the address. The fixed-holder ABI also
+// tags the handle so a stale CML operation can report closure, not raw-empty.
+let private ringTag (p: KPtr) = int (int64 p &&& 3L)
+let private ringIsEndpoint p = ringTag p = 1
+let private ringIsBound p = ringTag p = 2
+let private ringBoundId (h: int) = h &&& 0x8000 <> 0
+let private ringBase p = kAdd p (-(ringTag p) * 1<bytes>)
+
+let private ringLookup (rb: int) : KPtr =
+    let idx = ringHIdx rb
+    if rb <= 0 || int64 ringTab = 0L || idx >= ringTabNext then kptrNull
     else
-        ptrWrite32Idx rb 16 head 4 value
-        ptrWrite32 rb nextHead
+        let e = ringEnt idx
+        if kRd32 e ringEntGen <> ringHGen rb then kptrNull
+        else
+            let p = kRdPtr e 0<bytes>
+            if ringIsBound p = ringBoundId rb then p else kptrNull
+
+let private ringMem (rb: int) : KPtr =
+    let p = ringLookup rb
+    if ringTag p = 0 then p else kptrNull
+
+let private ringBad (rb: int) =
+    ringBadCount <- ringBadCount + 1
+    if ringBadCount <= 16 then
+        putS "[RINGCAP] bad ring handle h="
+        putd rb
+        putS "\n"
+
+let private ringHdr (m: KPtr) : RingHdr = overlay<RingHdr> m
+let private ringCapOf (m: KPtr) = (ringHdr m).Cap
+
+// Spawn serial of the running proc: its identity for buf ownership (0 =
+// kernel / AP scheduler context; serials never repeat, pids do).
+let bufMe () : int =
+    let b = ipcSelf ()
+    if ipcProcOk b then int (overlay<IpcProc> b).Serial else 0
+
+let private ringTabAddLocked (m: KPtr) : int =
+    let idx =
+        if ringTabFree <> 0 then
+            let i = ringTabFree - 1
+            ringTabFree <- kRd32 (ringEnt i) ringEntNext
+            i
+        elif ringTabNext < ringTabCap then
+            let i = ringTabNext
+            ringTabNext <- i + 1
+            i
+        else -1
+    if idx >= 0 then
+        let e = ringEnt idx
+        let oldGen = kRd32 e ringEntGen
+        let gen = if oldGen = 0 then 1 else oldGen
+        kWrPtr e 0<bytes> m
+        kWr32 e ringEntGen gen
+        (gen <<< 16) ||| idx ||| (if ringIsBound m then 0x8000 else 0)
+    else 0
+
+let private ringPages cap extra =
+    (ringSlotsEnd cap + ringTailBytes + extra + pageBytes - 1<bytes>) / pageBytes
+
+let private ringReleasePages m pages =
+    let mutable i = 0
+    while i < pages do
+        pageFreeK (kAdd m (i * pageBytes))
+        i <- i + 1
+
+let private ringAlloc cap extra serial =
+    if cap <= 1 || cap > (1 <<< 28) || (cap &&& (cap - 1)) <> 0 then kptrNull
+    else
+        let m = pageAllocContiguousK (ringPages cap extra)
+        if not (kIsNull m) then
+            let mutable r = ringHdr m
+            r.Head <- 0
+            r.Tail <- 0
+            r.Cap <- cap
+            r.Waiter <- 0
+            kWr64 m (ringSpareOff cap) 0L
+            kWr64 m (ringOwnerSerialOff cap) (int64 serial)
+            kWr64 m (ringReaderOff cap) 0L
+            kWr64 m (ringPostLockOff cap) 0L
+        m
+
+let ringCreate (cap: int) : int =
+    ringTabInit ()
+    if kIsNull ringTab then 0
+    else
+        let m = ringAlloc cap 0<bytes> (bufMe ())
+        if kIsNull m then 0
+        else
+            spinLockK ringTabLock
+            let h = ringTabAddLocked m
+            spinUnlockK ringTabLock
+            if h = 0 then ringReleasePages m (ringPages cap 0<bytes>)
+            h
+
+let private ringFreeLocked (idx: int) (m: KPtr) extra =
+    let e = ringEnt idx
+    let gen = kRd32 e ringEntGen + 1
+    kWrPtr e 0<bytes> kptrNull
+    kWr32 e ringEntGen gen
+    if gen <= 0x7FFF then
+        kWr32 e ringEntNext ringTabFree
+        ringTabFree <- idx + 1
+    ringReleasePages m (ringPages (ringCapOf m) extra)
+
+// The raw owner must first stop all users and drain any owned contents.
+let private ringFreeRaw (rb: int) =
+    if not (kIsNull ringTab) then
+        spinLockK ringTabLock
+        let m = ringMem rb
+        if not (kIsNull m) then ringFreeLocked (ringHIdx rb) m 0<bytes>
+        spinUnlockK ringTabLock
+
+let private ringOwnerSerialRaw (rb: int) : int =
+    let m = ringMem rb
+    if int64 m = 0L then 0 else int (kRd64 m (ringOwnerSerialOff (ringCapOf m)))
+
+// The reader of a ring registers itself (once, before data flows); bufs sent
+// with ringSendBuf are then given to it. -1 = no reader registered.
+let ringSetReaderSerial (rb: int) (serial: int) =
+    let m = ringMem rb
+    if int64 m = 0L then ringBad rb
+    else kWr64 m (ringReaderOff (ringCapOf m)) (int64 serial + 1L)
+let ringSetReader (rb: int) = ringSetReaderSerial rb (bufMe ())
+let private ringReaderSerialRaw (rb: int) : int =
+    let m = ringMem rb
+    if int64 m = 0L then -1 else int (kRd64 m (ringReaderOff (ringCapOf m))) - 1
+
+// Waiter word (pid + 1 of a proc blocked on this ring; proc.fs).
+let ringWaiter (rb: int) : int =
+    let m = ringMem rb
+    if int64 m = 0L then 0 else (ringHdr m).Waiter
+let private ringSetWaiterRaw (rb: int) (v: int) =
+    let m = ringMem rb
+    if int64 m <> 0L then
+        let mutable r = ringHdr m
+        r.Waiter <- v
+
+// The reader and writer each publish and clear only their own registration.
+// Recheck readiness after arming; a peer must publish the index before
+// looking for a sleeper. Wait cells are stable across context switches.
+let private ringSetWriterRaw (rb: int) (pid: int) =
+    let m = ringMem rb
+    if not (kIsNull m) then kWr32 m (ringSpareOff (ringCapOf m)) pid
+
+let ringSignal (pid: int) =
+    if pid > 0 then
+        let b = ipcProcOf pid
+        if kRd64 b 64<bytes> = 3L then kWr64 b 64<bytes> 1L
+
+let private ringPublished (m: KPtr) =
+    dmaRmb ()
+    ringSignal (ringHdr m).Waiter
+
+let private ringSlotWrite (m: KPtr) (i: int) (v: int) = kWr32 m (ringHdrBytes + i * ringSlotBytes) v
+let private ringSlotRead (m: KPtr) (i: int) : int = kRd32 m (ringHdrBytes + i * ringSlotBytes)
+
+let private ringTryWriteMem (m: KPtr) (value: int) : int =
+    let mutable r = ringHdr m
+    let head = r.Head
+    let nextHead = (head + 1) &&& (r.Cap - 1)
+    if nextHead = r.Tail then 0
+    else
+        ringSlotWrite m head value
+        r.Head <- nextHead
+        ringPublished m
         1
 
-let ringTryRead (rb: int) =
-    let head = ptrRead32 rb
-    let tail = ptrRead32Off rb 4
-    if head = tail then -1
+let private ringTryWriteRaw (rb: int) (value: int) : int =
+    let m = ringMem rb
+    if int64 m = 0L then
+        ringBad rb
+        0
+    else ringTryWriteMem m value
+
+// A legacy block queue can have several producers.
+let ringTryWriteSerialized (rb: int) (value: int) : int =
+    let m = ringMem rb
+    if kIsNull m then 0
     else
-        let cap = ptrRead32Off rb 8
-        let mask = cap - 1
-        let value = ptrRead32Idx rb 16 tail 4
-        ptrWrite32Off rb 4 ((tail + 1) &&& mask)
+        let lk = kAdd m (ringPostLockOff (ringCapOf m))
+        spinLockK lk
+        let posted = ringTryWriteMem m value
+        spinUnlockK lk
+        posted
+
+let private ringTryReadMem (m: KPtr) : int =
+    let mutable r = ringHdr m
+    let tail = r.Tail
+    if r.Head = tail then -1
+    else
+        let value = ringSlotRead m tail
+        r.Tail <- (tail + 1) &&& (r.Cap - 1)
+        dmaRmb ()
+        ringSignal (kRd32 m (ringSpareOff r.Cap))
         value
+
+let private ringTryReadRaw (rb: int) : int =
+    let m = ringMem rb
+    if int64 m = 0L then
+        ringBad rb
+        -1
+    else ringTryReadMem m
+
+// Capacity in slots and slots in use (producer backpressure), 0 for a bad handle.
+let private ringCapacityRaw (rb: int) : int =
+    let m = ringMem rb
+    if int64 m = 0L then 0 else (ringHdr m).Cap
+
+let private ringUsedMem m =
+    let r = ringHdr m
+    (r.Head - r.Tail) &&& (r.Cap - 1)
+
+let private ringUsedRaw (rb: int) : int =
+    let m = ringMem rb
+    if kIsNull m then 0 else ringUsedMem m
+
+// Several slots in one go (multi-word records, e.g. input events): all
+// four or nothing. 1 = written.
+let private ringTryWrite4Mem m (a: int) (b: int) (c: int) (d: int) : int =
+    let mutable r = ringHdr m
+    let head = r.Head
+    let mask = r.Cap - 1
+    let used = (head - r.Tail) &&& mask
+    if used + 4 > mask then 0
+    else
+        ringSlotWrite m head a
+        ringSlotWrite m ((head + 1) &&& mask) b
+        ringSlotWrite m ((head + 2) &&& mask) c
+        ringSlotWrite m ((head + 3) &&& mask) d
+        cpuMfence ()
+        r.Head <- (head + 4) &&& mask
+        ringPublished m
+        1
+
+let private ringTryWrite4Raw (rb: int) (a: int) (b: int) (c: int) (d: int) : int =
+    let m = ringMem rb
+    if kIsNull m then 0 else ringTryWrite4Mem m a b c d
+
+[<Measure>] type endpointctl
+[<Measure>] type sendendpoint
+[<Measure>] type recvendpoint
+type EndpointCtl = int64<endpointctl>
+type SendEndpoint = int64<sendendpoint>
+type RecvEndpoint = int64<recvendpoint>
+
+[<Literal>]
+let ENDPOINT_CLOSED = -2
+
+// Endpoint metadata shares the ring's allocation, and is only accessible
+// while holding ringTabLock. The nonwrapping ticket authenticates an
+// incarnation of one right, not the whole ring. Every move changes it.
+let private epCtl = 0<bytes>
+let private epSend = 4<bytes>
+let private epRecv = 8<bytes>
+let private epSender = 12<bytes>
+let private epReceiver = 16<bytes>
+let private epMoveRights = 20<bytes>
+let private epPrev = 24<bytes>
+// The ring table's lock page also owns its endpoint bookkeeping.
+let private epTicketOff = 8<bytes>
+let private epLiveOff = 12<bytes> // intrusive list head: ring slot + 1
+
+let private epMeta m = kAdd m (ringSlotsEnd (ringCapOf m) + ringTailBytes)
+let private epOwner m = int (kRd64 m (ringOwnerSerialOff (ringCapOf m)))
+let private epIdentity rb ticket = (int64 ticket <<< 32) ||| int64 rb
+let private epMe () =
+    let serial = bufMe ()
+    if serial <> 0 || cpuIndex () = 0 then serial else -1
+
+let private epLocate (token: int64) =
+    let p = ringLookup (int token)
+    if ringIsEndpoint p then kAdd p -1<bytes> else kptrNull
+
+let private epAuthorized (token: int64) right holder =
+    let m = epLocate token
+    let ticket = int (token >>> 32)
+    if kIsNull m || ticket <= 0 then kptrNull
+    else
+        let meta = epMeta m
+        if kRd32 meta right = ticket && kRd32 meta holder = epMe () then m
+        else kptrNull
+
+let private ringLinkProtected idx m =
+    let first = kRd32 ringTabLock epLiveOff
+    kWr32 (epMeta m) epPrev 0
+    kWr32 (ringEnt idx) ringEntNext first
+    if first <> 0 then
+        let p = kRdPtr (ringEnt (first - 1)) 0<bytes>
+        kWr32 (epMeta (ringBase p)) epPrev (idx + 1)
+    kWr32 ringTabLock epLiveOff (idx + 1)
+
+let private ringCloseProtected idx m =
+    // Wake before returning storage, while exact waiter identities are live.
+    let r = ringHdr m
+    ringSignal r.Waiter
+    ringSignal (kRd32 m (ringSpareOff r.Cap))
+    let e = ringEnt idx
+    let prev = kRd32 (epMeta m) epPrev
+    let next = kRd32 e ringEntNext
+    if prev = 0 then kWr32 ringTabLock epLiveOff next
+    else kWr32 (ringEnt (prev - 1)) ringEntNext next
+    if next <> 0 then
+        let p = kRdPtr (ringEnt (next - 1)) 0<bytes>
+        kWr32 (epMeta (ringBase p)) epPrev prev
+    ringFreeLocked idx m ringEndpointBytes
+
+let endpointCreate (cap: int) : struct (EndpointCtl * SendEndpoint * RecvEndpoint) =
+    let serial = epMe ()
+    if serial < 0 || kIsNull ringTab then struct (0L<endpointctl>, 0L<sendendpoint>, 0L<recvendpoint>)
+    else
+        let m = ringAlloc cap ringEndpointBytes serial
+        if kIsNull m then struct (0L<endpointctl>, 0L<sendendpoint>, 0L<recvendpoint>)
+        else
+            spinLockK ringTabLock
+            let last = kRd32 ringTabLock epTicketOff
+            let rb =
+                if last <= 2147483644 then ringTabAddLocked (kAdd m 1<bytes>)
+                else 0
+            let ctl = if rb = 0 then 0 else last + 1
+            if rb <> 0 then
+                kWr32 ringTabLock epTicketOff (last + 3)
+                let meta = epMeta m
+                kWr32 meta epCtl ctl
+                kWr32 meta epSend (ctl + 1)
+                kWr32 meta epRecv (ctl + 2)
+                kWr32 meta epSender serial
+                kWr32 meta epReceiver serial
+                kWr32 meta epMoveRights 3
+                ringLinkProtected (ringHIdx rb) m
+            spinUnlockK ringTabLock
+            if rb = 0 then
+                ringReleasePages m (ringPages cap ringEndpointBytes)
+                struct (0L<endpointctl>, 0L<sendendpoint>, 0L<recvendpoint>)
+            else
+                struct (epIdentity rb ctl * 1L<endpointctl>,
+                        epIdentity rb (ctl + 1) * 1L<sendendpoint>,
+                        epIdentity rb (ctl + 2) * 1L<recvendpoint>)
+
+let private epMove (token: int64) (dest: ProcIdentity) keepTransfer right holder mask =
+    if kIsNull ringTab then 0L
+    else
+        let serial = int (int64 dest >>> 32)
+        spinLockK ringTabLock
+        let m = epAuthorized token right holder
+        let last = kRd32 ringTabLock epTicketOff
+        let moved =
+            if kIsNull m || serial <= 0 || last = 2147483647 ||
+               serial <> ipcSerialOfPid (int (procIdentityPid dest)) then 0L
+            else
+                let meta = epMeta m
+                let rights = kRd32 meta epMoveRights
+                // A move must not change the recorded author or recipient
+                // of words already queued.
+                if rights < 0 || rights &&& mask = 0 || ringUsedMem m <> 0 then 0L
+                else
+                    let ticket = last + 1
+                    kWr32 ringTabLock epTicketOff ticket
+                    kWr32 meta right ticket
+                    kWr32 meta holder serial
+                    if not keepTransfer then kWr32 meta epMoveRights (rights &&& ~~~mask)
+                    epIdentity (int token) ticket
+        spinUnlockK ringTabLock
+        moved
+
+let endpointMoveSend (tx: SendEndpoint) dest keepTransfer : SendEndpoint =
+    epMove (int64 tx) dest keepTransfer epSend epSender 1 * 1L<sendendpoint>
+
+let endpointMoveRecv (rx: RecvEndpoint) dest keepTransfer : RecvEndpoint =
+    epMove (int64 rx) dest keepTransfer epRecv epReceiver 2 * 1L<recvendpoint>
+
+let endpointRevoke (ctl: EndpointCtl) =
+    if kIsNull ringTab then false
+    else
+        let token = int64 ctl
+        spinLockK ringTabLock
+        let m = epLocate token
+        let valid = not (kIsNull m) && kRd32 (epMeta m) epCtl = int (token >>> 32) && epOwner m = epMe ()
+        if valid then ringCloseProtected (ringHIdx (int token)) m
+        spinUnlockK ringTabLock
+        valid
+
+let private epStopSendLocked m =
+    // The reader can inspect the sending identity before observing EOF.
+    kWr32 (epMeta m) epSend 0
+    kWr32 m (ringSpareOff (ringCapOf m)) 0
+    ringSignal (ringHdr m).Waiter
+
+let private epClose token right holder send =
+    if kIsNull ringTab then false
+    else
+        spinLockK ringTabLock
+        let m = epAuthorized token right holder
+        let valid = not (kIsNull m)
+        if valid then
+            if send then epStopSendLocked m else ringCloseProtected (ringHIdx (int token)) m
+        spinUnlockK ringTabLock
+        valid
+
+let endpointCloseSend (tx: SendEndpoint) = epClose (int64 tx) epSend epSender true
+let endpointCloseRecv (rx: RecvEndpoint) = epClose (int64 rx) epRecv epReceiver false
+
+let private epChannel token right holder =
+    if kIsNull ringTab then 0L
+    else
+        spinLockK ringTabLock
+        let m = epAuthorized token right holder
+        let channel = if kIsNull m then 0L else epIdentity (int token) (kRd32 (epMeta m) epCtl)
+        spinUnlockK ringTabLock
+        channel
+
+let endpointSendChannel (tx: SendEndpoint) = epChannel (int64 tx) epSend epSender
+let endpointRecvChannel (rx: RecvEndpoint) = epChannel (int64 rx) epRecv epReceiver
+
+let private epPeer token right holder peer =
+    if kIsNull ringTab then 0
+    else
+        spinLockK ringTabLock
+        let m = epAuthorized token right holder
+        let serial = if kIsNull m then 0 else kRd32 (epMeta m) peer
+        spinUnlockK ringTabLock
+        serial
+
+let endpointReceiverForSend (tx: SendEndpoint) = epPeer (int64 tx) epSend epSender epReceiver
+let endpointSenderForRecv (rx: RecvEndpoint) = epPeer (int64 rx) epRecv epReceiver epSender
+
+let private epSendTarget (tx: SendEndpoint) expectedSerial =
+    let m = epAuthorized (int64 tx) epSend epSender
+    if not (kIsNull m) && expectedSerial > 0 && kRd32 (epMeta m) epReceiver <> expectedSerial then kptrNull
+    else m
+
+let private epTrySend (tx: SendEndpoint) expectedSerial value =
+    if value < 0 || kIsNull ringTab then ENDPOINT_CLOSED
+    else
+        spinLockK ringTabLock
+        let m = epSendTarget tx expectedSerial
+        let rc = if kIsNull m then ENDPOINT_CLOSED else ringTryWriteMem m value
+        spinUnlockK ringTabLock
+        rc
+
+let endpointSendRoom (tx: SendEndpoint) =
+    if kIsNull ringTab then ENDPOINT_CLOSED
+    else
+        spinLockK ringTabLock
+        let m = epAuthorized (int64 tx) epSend epSender
+        let room = if kIsNull m then ENDPOINT_CLOSED else ringCapOf m - 1 - ringUsedMem m
+        spinUnlockK ringTabLock
+        room
+
+let endpointTrySend tx value = epTrySend tx 0 value
+let endpointTrySendTo tx expectedSerial value =
+    if expectedSerial <= 0 then ENDPOINT_CLOSED else epTrySend tx expectedSerial value
+
+let private epTrySend4 (tx: SendEndpoint) expectedSerial a b c d =
+    if a < 0 || kIsNull ringTab then ENDPOINT_CLOSED
+    else
+        spinLockK ringTabLock
+        let m = epSendTarget tx expectedSerial
+        let rc = if kIsNull m then ENDPOINT_CLOSED else ringTryWrite4Mem m a b c d
+        spinUnlockK ringTabLock
+        rc
+
+// Hand off an idle client pair, including its lifetime, in one ring record.
+// Only the owner can introduce a pair; both server halves must already be
+// fixed to the same peer. A negative move mask binds acceptance to the
+// delivering channel's unique ticket. No PID or ambient connector is exposed.
+let endpointIntroduce (via: SendEndpoint) tag target (requests: SendEndpoint) (replies: RecvEndpoint) =
+    spinLockK ringTabLock
+    let carrier = epAuthorized (int64 via) epSend epSender
+    let req = epAuthorized (int64 requests) epSend epSender
+    let rep = epAuthorized (int64 replies) epRecv epReceiver
+    let last = kRd32 ringTabLock epTicketOff
+    let mutable sent = false
+    if not (kIsNull carrier || kIsNull req || kIsNull rep) && req <> rep && req <> carrier && rep <> carrier &&
+       tag >= 0 && last <= 2147483645 && epOwner req = epMe () && epOwner rep = epMe () &&
+       ringUsedMem req = 0 && ringUsedMem rep = 0 then
+        let dest = kRd32 (epMeta carrier) epReceiver
+        let server = kRd32 (epMeta req) epReceiver
+        let reqMeta = epMeta req
+        let repMeta = epMeta rep
+        if dest > 0 && dest <> epMe () && server > 0 && server <> dest && server <> epMe () &&
+           kRd32 repMeta epSender = server && kRd32 repMeta epSend <> 0 &&
+           kRd32 reqMeta epMoveRights = 1 && kRd32 repMeta epMoveRights = 2 &&
+           ringTryWrite4Mem carrier tag target (int requests) (int replies) = 1 then
+            let pending = -(kRd32 (epMeta carrier) epCtl)
+            kWr32 ringTabLock epTicketOff (last + 2)
+            kWr64 req (ringOwnerSerialOff (ringCapOf req)) (int64 dest)
+            kWr64 rep (ringOwnerSerialOff (ringCapOf rep)) (int64 dest)
+            kWr32 reqMeta epSender dest
+            kWr32 repMeta epReceiver dest
+            kWr32 reqMeta epSend (last + 1)
+            kWr32 repMeta epRecv (last + 2)
+            kWr32 reqMeta epMoveRights pending
+            kWr32 repMeta epMoveRights pending
+            sent <- true
+    spinUnlockK ringTabLock
+    sent
+
+// The wire names rings, not rights. Only a pending pair assigned together
+// to this recipient on this channel can be converted into endpoint tickets.
+let endpointAccept (via: RecvEndpoint) (requestRing: int) (replyRing: int) =
+    spinLockK ringTabLock
+    let carrier = epAuthorized (int64 via) epRecv epReceiver
+    let req = epLocate (int64 requestRing)
+    let rep = epLocate (int64 replyRing)
+    let mutable tx = 0L
+    let mutable rx = 0L
+    if not (kIsNull carrier || kIsNull req || kIsNull rep) && req <> rep then
+        let pending = -(kRd32 (epMeta carrier) epCtl)
+        let first = kRd32 (epMeta req) epSend
+        if first > 0 && kRd32 (epMeta rep) epRecv = first + 1 &&
+           kRd32 (epMeta req) epSender = epMe () && kRd32 (epMeta rep) epReceiver = epMe () &&
+           kRd32 (epMeta req) epMoveRights = pending && kRd32 (epMeta rep) epMoveRights = pending then
+            kWr32 (epMeta req) epMoveRights 1
+            kWr32 (epMeta rep) epMoveRights 2
+            tx <- epIdentity requestRing first
+            rx <- epIdentity replyRing (first + 1)
+    spinUnlockK ringTabLock
+    struct (tx * 1L<sendendpoint>, rx * 1L<recvendpoint>)
+
+let endpointTrySend4 tx a b c d = epTrySend4 tx 0 a b c d
+let endpointTrySend4To tx expectedSerial a b c d =
+    if expectedSerial <= 0 then ENDPOINT_CLOSED else epTrySend4 tx expectedSerial a b c d
+
+// Inline bounded control records. Only the nonnegative length is consumed
+// by an event; all following words are committed atomically with it. Neither
+// a process pointer nor ownership of a heap allocation enters the queue.
+let endpointTrySendBytesTo (tx: SendEndpoint) expectedSerial (payload: KPtr) (length: int<bytes>) =
+    if expectedSerial <= 0 || length <= 0<bytes> || length > 64<bytes> || kIsNull ringTab then ENDPOINT_CLOSED
+    else
+        spinLockK ringTabLock
+        let m = epAuthorized (int64 tx) epSend epSender
+        let result =
+            if kIsNull m || kRd32 (epMeta m) epReceiver <> expectedSerial then ENDPOINT_CLOSED
+            else
+                let mutable r = ringHdr m
+                let words = (length + 3<bytes>) / 4<bytes>
+                let head = r.Head
+                let mask = r.Cap - 1
+                let used = (head - r.Tail) &&& mask
+                if used + words + 1 > mask then 0
+                else
+                    ringSlotWrite m head (int length)
+                    let full = length / 4<bytes>
+                    for i = 0 to full - 1 do
+                        ringSlotWrite m ((head + 1 + i) &&& mask) (kRd32 payload (i * 4<bytes>))
+                    if words > full then
+                        let mutable tail = 0
+                        for j = 0 to int length % 4 - 1 do
+                            tail <- tail ||| (kRd8 payload (full * 4<bytes> + j * 1<bytes>) <<< (8*j))
+                        ringSlotWrite m ((head + 1 + full) &&& mask) tail
+                    cpuMfence ()
+                    r.Head <- (head + words + 1) &&& mask
+                    ringPublished m
+                    1
+        spinUnlockK ringTabLock
+        result
+
+let endpointTrySendRecordTo tx expectedSerial payload (length: int<bytes>) =
+    if int length &&& 3 <> 0 then ENDPOINT_CLOSED
+    else endpointTrySendBytesTo tx expectedSerial payload length
+
+// Read the body after consuming its frame length; a null destination skips
+// a complete frame. Even signed body words are ordinary data here.
+let endpointReadRecord (rx: RecvEndpoint) (payload: KPtr) (length: int<bytes>) =
+    if length <= 0<bytes> || length > 64<bytes> || int length &&& 3 <> 0 || kIsNull ringTab then ENDPOINT_CLOSED
+    else
+        spinLockK ringTabLock
+        let m = epAuthorized (int64 rx) epRecv epReceiver
+        let result =
+            if kIsNull m then ENDPOINT_CLOSED
+            elif ringUsedMem m < length / 4<bytes> then 0
+            else
+                let mutable r = ringHdr m
+                let words = length / 4<bytes>
+                let tail = r.Tail
+                let mask = r.Cap - 1
+                if not (kIsNull payload) then
+                    for i = 0 to words - 1 do
+                        kWr32 payload (i * 4<bytes>) (ringSlotRead m ((tail + i) &&& mask))
+                r.Tail <- (tail + words) &&& mask
+                ringSignal (kRd32 m (ringSpareOff r.Cap))
+                1
+        spinUnlockK ringTabLock
+        result
+let private epEmpty token m =
+    if kRd32 (epMeta m) epSend <> 0 then -1
+    else
+        ringCloseProtected (ringHIdx (int token)) m
+        ENDPOINT_CLOSED
+
+let endpointTryRecv (rx: RecvEndpoint) =
+    if kIsNull ringTab then ENDPOINT_CLOSED
+    else
+        let token = int64 rx
+        spinLockK ringTabLock
+        let m = epAuthorized token epRecv epReceiver
+        let rc =
+            if kIsNull m then ENDPOINT_CLOSED
+            else
+                let value = ringTryReadMem m
+                if value = -1 then epEmpty token m else value
+        spinUnlockK ringTabLock
+        rc
+
+// For a four-word protocol polled without events, or for reading the
+// three signed words after consuming its nonnegative header via RecvEvent.
+let private epTryReadWords (rx: RecvEndpoint) n =
+    if kIsNull ringTab then struct (ENDPOINT_CLOSED, 0, 0, 0, 0)
+    else
+        let token = int64 rx
+        spinLockK ringTabLock
+        let m = epAuthorized token epRecv epReceiver
+        let words =
+            if kIsNull m then struct (ENDPOINT_CLOSED, 0, 0, 0, 0)
+            elif ringUsedMem m < n then struct (epEmpty token m, 0, 0, 0, 0)
+            else
+                let mutable r = ringHdr m
+                let tail = r.Tail
+                let mask = r.Cap - 1
+                let a = ringSlotRead m tail
+                let b = ringSlotRead m ((tail + 1) &&& mask)
+                let c = ringSlotRead m ((tail + 2) &&& mask)
+                let d = if n = 4 then ringSlotRead m ((tail + 3) &&& mask) else 0
+                r.Tail <- (tail + n) &&& mask
+                ringSignal (kRd32 m (ringSpareOff r.Cap))
+                struct (1, a, b, c, d)
+        spinUnlockK ringTabLock
+        words
+
+let endpointTryRecv4 rx =
+    let struct (status, a, b, c, d) = epTryReadWords rx 4
+    if status = 1 then struct (a, b, c, d) else struct (status, 0, 0, 0)
+
+// Status is separate from the signed body; a successful read returns 1.
+let endpointTryRead3 rx =
+    let struct (status, a, b, c, _) = epTryReadWords rx 3
+    struct (status, a, b, c)
+
+let private epReady token right holder sending =
+    if kIsNull ringTab then true
+    else
+        spinLockK ringTabLock
+        let m = epAuthorized token right holder
+        let ready =
+            if kIsNull m then true
+            elif sending then ringUsedMem m < ringCapOf m - 1
+            else ringUsedMem m <> 0 || kRd32 (epMeta m) epSend = 0
+        spinUnlockK ringTabLock
+        ready
+
+let private epArm token right holder writer armed =
+    if not (kIsNull ringTab) then
+        spinLockK ringTabLock
+        let m = epAuthorized token right holder
+        if not (kIsNull m) then
+            let pid = if armed then int (selfPid ()) else 0
+            let mutable r = ringHdr m
+            if writer then kWr32 m (ringSpareOff r.Cap) pid
+            else r.Waiter <- pid
+        spinUnlockK ringTabLock
+
+let internal endpointArmSend (tx: SendEndpoint) armed = epArm (int64 tx) epSend epSender true armed
+let internal endpointArmRecv (rx: RecvEndpoint) armed = epArm (int64 rx) epRecv epReceiver false armed
+
+// Fixed two-party rings use the same table and retirement lock as endpoints.
+// Their compatibility ABI carries a 32-bit handle (including signed words).
+[<Literal>]
+let RING_CLOSED = -2
+
+let currentProcIdentity () : ProcIdentity =
+    let serial = bufMe ()
+    if serial > 0 then procIdentityOf (selfPid ()) serial else 0L<procidentity>
+
+let procIdentityForSerial serial : ProcIdentity =
+    let mutable pid = 1
+    while serial > 0 && pid < rtMaxPids && ipcSerialOfPid pid <> serial do pid <- pid + 1
+    if serial > 0 && pid < rtMaxPids then procIdentityOf (pid * 1<pid>) serial else 0L<procidentity>
+
+let private ringIdentitySerial (identity: ProcIdentity) = int (int64 identity >>> 32)
+let private ringIdentityLive identity =
+    let serial = ringIdentitySerial identity
+    serial > 0 && ipcSerialOfPid (int (procIdentityPid identity)) = serial
+
+let private boundWriterOff = 0<bytes>
+let private boundReaderOff = 8<bytes>
+let private boundMessagesOff = 16<bytes>
+let private boundStateOff = 20<bytes>
+let private boundCanMove = 1
+let private boundStopped = 2
+let private boundParty m off = kRd64 (epMeta m) off * 1L<procidentity>
+let private boundMessages m = kRd32 (epMeta m) boundMessagesOff <> 0
+let private boundWriterOpen m = kRd32 (epMeta m) boundStateOff &&& boundStopped = 0
+
+let private boundLocate rb =
+    let p = ringLookup rb
+    if ringIsBound p then ringBase p else kptrNull
+
+let private boundAuthorized rb off =
+    let m = boundLocate rb
+    if not (kIsNull m) && boundParty m off = currentProcIdentity () then m else kptrNull
+
+let private boundMember rb =
+    let m = boundLocate rb
+    if kIsNull m then kptrNull
+    else
+        let me = currentProcIdentity ()
+        if boundParty m boundReaderOff = me || boundParty m boundWriterOff = me then m else kptrNull
+
+let private boundCreate cap writer reader messages =
+    let me = currentProcIdentity ()
+    if kIsNull ringTab || me = 0L<procidentity> || (me <> writer && me <> reader) then 0
+    else
+        let m = ringAlloc cap ringEndpointBytes (ringIdentitySerial me)
+        if kIsNull m then 0
+        else
+            spinLockK ringTabLock
+            let rb =
+                if ringIdentityLive writer && ringIdentityLive reader then ringTabAddLocked (kAdd m 2<bytes>)
+                else 0
+            if rb <> 0 then
+                let meta = epMeta m
+                kWr64 meta boundWriterOff (int64 writer)
+                kWr64 meta boundReaderOff (int64 reader)
+                kWr32 meta boundMessagesOff messages
+                // A non-owner writer may delegate once, on an empty ring.
+                kWr32 meta boundStateOff (if writer <> me then boundCanMove else 0)
+                ringLinkProtected (ringHIdx rb) m
+            spinUnlockK ringTabLock
+            if rb = 0 then ringReleasePages m (ringPages cap ringEndpointBytes)
+            rb
+
+let ringCreateBound cap writer reader = boundCreate cap writer reader 0
+let ringCreateBoundMessages cap writer reader = boundCreate cap writer reader 1
+
+let private boundIdentity rb off =
+    if not (ringBoundId rb) || kIsNull ringTab then 0L<procidentity>
+    else
+        spinLockK ringTabLock
+        let m = boundMember rb
+        let id = if kIsNull m then 0L<procidentity> else boundParty m off
+        spinUnlockK ringTabLock
+        id
+
+let ringBoundReaderIdentity rb = boundIdentity rb boundReaderOff
+let ringBoundWriterIdentity rb = boundIdentity rb boundWriterOff
+
+let ringMoveBoundWriter rb dest =
+    if not (ringBoundId rb) || kIsNull ringTab then false
+    else
+        spinLockK ringTabLock
+        let m = boundAuthorized rb boundWriterOff
+        let moved =
+            not (kIsNull m) && kRd32 (epMeta m) boundStateOff = boundCanMove &&
+            ringUsedMem m = 0 && ringIdentityLive dest &&
+            ringIdentityLive (boundParty m boundReaderOff) && dest <> currentProcIdentity ()
+        if moved then
+            let meta = epMeta m
+            kWr64 meta boundWriterOff (int64 dest)
+            kWr32 meta boundStateOff 0
+        spinUnlockK ringTabLock
+        moved
+
+// Stop publication without dropping unread values or the original sender
+// identity. The owning reader can now drain grants before freeing the ring.
+let ringStopBoundWriter rb =
+    if not (ringBoundId rb) || kIsNull ringTab then false
+    else
+        spinLockK ringTabLock
+        let m = boundAuthorized rb boundReaderOff
+        let valid = not (kIsNull m) && epOwner m = bufMe ()
+        if valid then
+            kWr32 (epMeta m) boundStateOff boundStopped
+            let r = ringHdr m
+            let writer = ringSpareOff r.Cap
+            ringSignal (kRd32 m writer)
+            kWr32 m writer 0
+            ringSignal r.Waiter
+        spinUnlockK ringTabLock
+        valid
 
 // ============================================================================
 // Ref-counted message buffers (slab allocator)
 // ============================================================================
-// Layout: [refcount:i32][size:i32][payload...]
-// Small messages (<= 256 bytes total) use arena + free lists.
-// Large messages get dedicated page(s).
+// Block layout: [refcount:i32][size:i32][payload...] (msgHdrBytes = 8).
+// Small messages (<= 1 KiB total) use an arena + free lists (the link is a
+// 64-bit word at +0 of a free block); larger ones get dedicated page(s).
+let msgHdrBytes = 8<bytes>
+let msgSmallMax = 1024<bytes>
 
-let mutable msgArenaBase = 0
-let mutable msgArenaOff = 0
-let mutable msgArenaEnd = 0
-let mutable msgAllocLock = 0  // SMP lock for msgAlloc/msgRelease (0 = no-op before init)
+// The arena: small blocks are cut from [msgArenaNext, msgArenaEnd); kernel
+// init reserves a first run (msgArenaReserve) so early messages do not hit
+// the page allocator. The lock word is set by proc.fs perCpuInit.
+let mutable msgArenaNext = kptrNull
+let mutable msgArenaEnd = kptrNull
+let mutable msgAllocLock = kptrNull
+// Single-threaded boot may allocate messages before installing SMP locks.
+let ipcLock (l: KPtr) = if not (kIsNull l) then spinLockK l
+let ipcUnlock (l: KPtr) = if not (kIsNull l) then spinUnlockK l
 
-// Free lists for small allocations, indexed by (totalSize / 8 - 1).
-// 32 entries covers sizes 8..256 bytes in 8-byte steps.
-let msgFreeLists : int[] = Array.zeroCreate 128
+// Msg handles (track M, M6a; KPtr port M7a): msgAlloc returns a handle, never
+// an address. Rings and other procs only ever see handles; msgPayloadK/msgAt
+// resolve one in the caller. The table holds the tagged block pointer,
+// generation, owner/free link and scoped retirement links out of GC heaps.
+// Handle = (gen <<< 16) ||| idx, gen 1..0x7FFF: never 0, never negative,
+// always >= 0x10000 (callers tell msgs from small status values with
+// `m > 0x10000`, e.g. acpi_svc). Only msgHIdx/msgHGen know the split.
+// The small-block free-list heads live in the msgMeta page (128 x 8 bytes).
+let msgTabCap = 32768
+let private msgTabEntry = 24<bytes>
+let private msgEntGen = 8<bytes>
+// Free-list link in a free row. In a scoped row: holder serial, or the
+// negated handle of the ring that owns a message until its reader pops it.
+let private msgEntNext = 12<bytes>
+let private msgEntPrevScoped = 16<bytes>
+let private msgEntNextScoped = 20<bytes>
+let msgMetaSlot (idx: int) : int<bytes> = idx * 8<bytes>
+let mutable private msgTab = kptrNull
+let mutable private msgMeta = kptrNull
+let mutable private msgSink = kptrNull // stand-in for bad *legacy* handles
+let mutable private msgTabNext = 0     // next never-used index
+let mutable private msgTabFree = 0     // free index + 1 (0 = none)
+let mutable private msgTabLive = 0
+let mutable private msgTabFull = 0
+let mutable private msgBadCount = 0
 
-let msgAlign8 (n: int) = (n + 7) &&& ~~~7
+// Read-only audit counters; a diagnostic must never reset another client's evidence.
+let msgLiveCount () = msgTabLive
+let msgInvalidCount () = msgBadCount
 
-let mutable msgPagePool = 0
+let private msgHIdx (h: int) = h &&& 0x7FFF
+let private msgHGen (h: int) = (h >>> 16) &&& 0x7FFF
+let private msgEnt (idx: int) : KPtr = kAdd msgTab (idx * msgTabEntry)
+let private msgScopedId h = h &&& 0x8000 <> 0
+let private msgScopedPtr (p: KPtr) = int64 p &&& 1L <> 0L
+let private msgScopedHeadOff = 2056<bytes>
+
+// under msgAllocLock (or single-threaded boot)
+let private msgTabInit () =
+    if kIsNull msgTab then
+        let m = pageAllocK ()
+        let sk = pageAllocK ()
+        let t = pageAllocContiguousK (msgTabCap * msgTabEntry / pageBytes)
+        if not (kIsNull m) && not (kIsNull sk) && not (kIsNull t) then
+            kZero m pageBytes
+            kZero sk pageBytes
+            kZero t (msgTabCap * msgTabEntry)
+            msgMeta <- m
+            msgSink <- sk
+            msgTab <- t
+
+let private msgFreeHead (idx: int) : KPtr = kRdPtr msgMeta (msgMetaSlot idx)
+let private msgSetFreeHead (idx: int) (v: KPtr) = kWrPtr msgMeta (msgMetaSlot idx) v
+
+let private msgTabTakeNew () : int =
+    if msgTabNext < msgTabCap then
+        let idx = msgTabNext
+        msgTabNext <- idx + 1
+        idx
+    else -1
+
+let private msgTabTake () : int =
+    if msgTabFree <> 0 then
+        let idx = msgTabFree - 1
+        msgTabFree <- kRd32 (msgEnt idx) msgEntNext
+        idx
+    else msgTabTakeNew ()
+
+// under msgAllocLock: a handle for block b (0 = table full)
+let private msgTabGet (b: KPtr) serial : int =
+    let idx = msgTabTake ()
+    if idx < 0 then
+        msgTabFull <- msgTabFull + 1
+        0
+    else
+        let e = msgEnt idx
+        let g0 = kRd32 e msgEntGen
+        let g = if g0 = 0 then 1 else g0
+        kWr32 e msgEntGen g
+        kWr32 e msgEntNext serial
+        if serial > 0 then
+            let first = kRd32 msgMeta msgScopedHeadOff
+            kWr32 e msgEntPrevScoped 0
+            kWr32 e msgEntNextScoped first
+            if first <> 0 then kWr32 (msgEnt (first - 1)) msgEntPrevScoped (idx + 1)
+            kWr32 msgMeta msgScopedHeadOff (idx + 1)
+        kWrPtr e 0<bytes> (if serial > 0 then kAdd b 1<bytes> else b)
+        msgTabLive <- msgTabLive + 1
+        (g <<< 16) ||| idx ||| (if serial > 0 then 0x8000 else 0)
+
+// under msgAllocLock: retire a handle (its gen moves on: stale copies fail)
+let private msgTabPut (idx: int) =
+    let e = msgEnt idx
+    if msgScopedPtr (kRdPtr e 0<bytes>) then
+        let prev = kRd32 e msgEntPrevScoped
+        let next = kRd32 e msgEntNextScoped
+        if prev = 0 then kWr32 msgMeta msgScopedHeadOff next
+        else kWr32 (msgEnt (prev - 1)) msgEntNextScoped next
+        if next <> 0 then kWr32 (msgEnt (next - 1)) msgEntPrevScoped prev
+    kWrPtr e 0<bytes> kptrNull
+    let g = kRd32 e msgEntGen + 1
+    kWr32 e msgEntGen g
+    if g <= 0x7FFF then
+        kWr32 e msgEntNext msgTabFree
+        msgTabFree <- idx + 1
+    msgTabLive <- msgTabLive - 1
+
+// Table entry for a handle, kptrNull = out of range (gen not checked).
+let private msgEntOf (h: int) : KPtr =
+    let idx = msgHIdx h
+    if h > 0 && not (kIsNull msgTab) && idx < msgTabNext then msgEnt idx else kptrNull
+
+let private msgLookup h =
+    let e = msgEntOf h
+    if not (kIsNull e) && kRd32 e msgEntGen = msgHGen h then kRdPtr e 0<bytes> else kptrNull
+
+let private msgHeldLocked h =
+    let p = msgLookup h
+    if msgScopedPtr p then
+        if msgScopedId h && kRd32 (msgEnt (msgHIdx h)) msgEntNext = bufMe () then kAdd p -1<bytes>
+        else kptrNull
+    elif msgScopedId h then kptrNull
+    else p
+
+let private msgBlk h =
+    if msgScopedId h then
+        ipcLock msgAllocLock
+        let b = msgHeldLocked h
+        ipcUnlock msgAllocLock
+        b
+    else
+        let p = msgLookup h
+        if msgScopedPtr p then kptrNull else p
+
+let msgBad (op: int) (h: int) =
+    msgBadCount <- msgBadCount + 1
+    if msgBadCount <= 16 then
+        putS "[MSGCAP] bad handle op="
+        putd op
+        putS " h="
+        putd h
+        putS " serial="
+        putd (bufMe ())
+        putS "\n"
+
+// Preserve the old audit sink for legacy messages only. Scoped denial
+// exposes no storage and cannot alter another operation's result.
+let private msgBlkChecked (op: int) (h: int) : KPtr =
+    let b = msgBlk h
+    if not (kIsNull b) || msgScopedId h then b
+    else
+        msgBad op h
+        msgSink
+
+let msgAlign8 (n: int<bytes>) : int<bytes> = (int n + 7 &&& ~~~7) * 1<bytes>
+let msgRefs (b: KPtr) = kRd32 b 0<bytes>
+let msgSetRefs (b: KPtr) (n: int) = kWr32 b 0<bytes> n
+let msgBlkSize (b: KPtr) = kRd32 b 4<bytes>
+
+let mutable msgPagePool = kptrNull
 let mutable msgPagePoolN = 0
 let mutable msgPagePoolHits = 0
 
-let msgAlloc (payloadSize: int) : int =
-    spinLock msgAllocLock
-    let totalSize = msgAlign8 (8 + payloadSize)
-    let result =
-        if totalSize <= 1024 then
-            let idx = totalSize / 8 - 1
-            let head = msgFreeLists.[idx]
-            if head <> 0 then
-                msgFreeLists.[idx] <- ptrRead32 head
-                ptrWrite32 head 1
-                ptrWrite32Off head 4 payloadSize
-                head
-            else
-                if msgArenaOff + totalSize > msgArenaEnd then
-                    let page = pageAlloc ()
-                    if page = 0 then 0
-                    else
-                        msgArenaBase <- page
-                        msgArenaOff <- page
-                        msgArenaEnd <- page + 4096
-                        let addr = msgArenaOff
-                        msgArenaOff <- addr + totalSize
-                        ptrWrite32 addr 1
-                        ptrWrite32Off addr 4 payloadSize
-                        addr
-                else
-                    let addr = msgArenaOff
-                    msgArenaOff <- addr + totalSize
-                    ptrWrite32 addr 1
-                    ptrWrite32Off addr 4 payloadSize
-                    addr
+let msgBlkInit (b: KPtr) (payloadSize: int) : KPtr =
+    if not (kIsNull b) then
+        msgSetRefs b 1
+        kWr32 b 4<bytes> payloadSize
+    b
+
+// under msgAllocLock
+let msgArenaTake (totalSize: int<bytes>) (payloadSize: int) : KPtr =
+    if kIsNull msgArenaNext || kDiff msgArenaEnd msgArenaNext < bytesI64 totalSize then
+        let page = pageAllocK ()
+        if kIsNull page then kptrNull
         else
-            let pages = (totalSize + 4095) / 4096
-            // one-page messages (packets): recycled through a small pool
-            // instead of a page alloc + free per packet (track M)
-            let pooled = if pages = 1 then msgPagePool else 0
-            if pooled <> 0 then
-                msgPagePool <- ptrRead64 pooled
-                msgPagePoolN <- msgPagePoolN - 1
-                msgPagePoolHits <- msgPagePoolHits + 1
-            let addr = if pooled <> 0 then pooled else pageAllocContiguous pages
-            if addr <> 0 then
-                ptrWrite32 addr 1
-                ptrWrite32Off addr 4 payloadSize
-            addr
-    spinUnlock msgAllocLock
-    if result > 0 then
-        let verify = ptrRead32 result
-        if verify <> 1 then
-            putS "[MA! rc="
-            putd verify
-            putS " a="
-            putd result
-            putS "]\n"
-    result
+            msgArenaNext <- kAdd page totalSize
+            msgArenaEnd <- kAdd page pageBytes
+            msgBlkInit page payloadSize
+    else
+        let b = msgArenaNext
+        msgArenaNext <- kAdd b totalSize
+        msgBlkInit b payloadSize
 
-let msgPayload (msg: int) = msg + 8
-let msgSize (msg: int) = ptrRead32Off msg 4
-let msgRefCount (msg: int) = ptrRead32 msg
+// Kernel init: a first arena run of `pages` pages.
+let msgArenaReserve (pages: int) =
+    let k = pageAllocContiguousK pages
+    if not (kIsNull k) then
+        msgArenaNext <- k
+        msgArenaEnd <- kAdd k (pages * pageBytes)
 
-let msgAddRef (msg: int) =
-    spinLock msgAllocLock
-    ptrWrite32 msg (ptrRead32 msg + 1)
-    spinUnlock msgAllocLock
+// Free-list slot of a small block size class.
+let msgClass (totalSize: int<bytes>) : int = totalSize / 8<bytes> - 1
 
-// Messages over 1 KB come straight from pageAllocContiguous (see msgAlloc):
+// under msgAllocLock
+let msgAllocSmall (totalSize: int<bytes>) (payloadSize: int) : KPtr =
+    let idx = msgClass totalSize
+    let head = msgFreeHead idx
+    if not (kIsNull head) then
+        msgSetFreeHead idx (kRdPtr head 0<bytes>)
+        msgBlkInit head payloadSize
+    else msgArenaTake totalSize payloadSize
+
+let msgPagesFor (totalSize: int<bytes>) : int = (totalSize + pageBytes - 1<bytes>) / pageBytes
+
+// under msgAllocLock
+let msgAllocLarge (totalSize: int<bytes>) (payloadSize: int) : KPtr =
+    let pages = msgPagesFor totalSize
+    // one-page messages (packets): recycled through a small pool
+    // instead of a page alloc + free per packet (track M)
+    let pooled = if pages = 1 then msgPagePool else kptrNull
+    if not (kIsNull pooled) then
+        msgPagePool <- kRdPtr pooled 0<bytes>
+        msgPagePoolN <- msgPagePoolN - 1
+        msgPagePoolHits <- msgPagePoolHits + 1
+    let b = if not (kIsNull pooled) then pooled else pageAllocContiguousK pages
+    msgBlkInit b payloadSize
+
+// Messages over 1 KB come straight from the page allocator (see msgAlloc):
 // give their pages back. (They used to leak: one page per received packet.)
-let msgFreeLarge (msg: int) (totalSize: int) =
-    let pages = (totalSize + 4095) / 4096
+let msgFreeLarge (b: KPtr) (totalSize: int<bytes>) =
+    let pages = msgPagesFor totalSize
     if pages = 1 && msgPagePoolN < 64 then
-        ptrWrite64 msg msgPagePool
-        msgPagePool <- msg
+        kWrPtr b 0<bytes> msgPagePool
+        msgPagePool <- b
         msgPagePoolN <- msgPagePoolN + 1
     else
         let mutable i = 0
         while i < pages do
-            pageFree (msg + i * 4096)
+            pageFreeK (kAdd b (i * pageBytes))
             i <- i + 1
 
-let msgReleaseSmall (msg: int) (totalSize: int) =
-    let idx = totalSize / 8 - 1
-    ptrWrite32 msg msgFreeLists.[idx]
-    msgFreeLists.[idx] <- msg
+let msgReleaseSmall (b: KPtr) (totalSize: int<bytes>) =
+    let idx = msgClass totalSize
+    kWrPtr b 0<bytes> (msgFreeHead idx)
+    msgSetFreeHead idx b
+
+let msgTotalFor (payloadSize: int) : int<bytes> = msgAlign8 (msgHdrBytes + payloadSize * 1<bytes>)
+
+// under msgAllocLock: give a block back
+let msgFreeBlk (b: KPtr) =
+    let totalSize = msgTotalFor (msgBlkSize b)
+    if totalSize <= msgSmallMax then msgReleaseSmall b totalSize
+    else msgFreeLarge b totalSize
+
+let private msgFreeScoped b =
+    kZero (kAdd b msgHdrBytes) (msgBlkSize b * 1<bytes>)
+    msgFreeBlk b
+
+// under msgAllocLock: block + handle (0 = out of memory or handles)
+let private msgAllocLocked (payloadSize: int) serial : int =
+    msgTabInit ()
+    if kIsNull msgTab then 0
+    else
+        let totalSize = msgTotalFor payloadSize
+        let b = if totalSize <= msgSmallMax then msgAllocSmall totalSize payloadSize else msgAllocLarge totalSize payloadSize
+        if kIsNull b then 0
+        else
+            let h = msgTabGet b serial
+            if h = 0 then msgFreeBlk b
+            elif serial > 0 then kZero (kAdd b msgHdrBytes) (payloadSize * 1<bytes>)
+            h
+
+// Returns a msg handle (> 0x10000), 0 on failure.
+let msgAlloc (payloadSize: int) : int =
+    ipcLock msgAllocLock
+    let h = msgAllocLocked payloadSize 0
+    ipcUnlock msgAllocLock
+    h
+
+// A scoped message is exclusive: it can be sent only on a scoped ring,
+// cannot be refcount-shared, and belongs to no process while queued.
+let msgAllocScoped payloadSize =
+    let serial = bufMe ()
+    let maxPayload = 2147483647 - int msgHdrBytes - int pageBytes - 7
+    if serial <= 0 || payloadSize < 0 || payloadSize > maxPayload then 0
+    else
+        ipcLock msgAllocLock
+        let h = msgAllocLocked payloadSize serial
+        ipcUnlock msgAllocLock
+        h
+
+// Payload of a msg (unchecked range; hot paths).
+let msgPayloadK (msg: int) : KPtr =
+    let b = msgBlkChecked 1 msg
+    if kIsNull b then kptrNull else kAdd b msgHdrBytes
+let msgSize (msg: int) =
+    let b = msgBlkChecked 2 msg
+    if kIsNull b then 0 else msgBlkSize b
+let msgRefCount (msg: int) =
+    let b = msgBlkChecked 3 msg
+    if kIsNull b then 0 else msgRefs b
+// 1 = a live msg handle
+let msgValid (msg: int) = if kIsNull (msgBlk msg) then 0 else 1
+
+// Payload bytes [off, off+n) of a live msg, kptrNull = bad handle or range.
+let msgAtK (msg: int) (off: int) (n: int) : KPtr =
+    let b = msgBlk msg
+    if not (kIsNull b) && off >= 0 && n >= 0 && off <= msgBlkSize b - n then kAdd b (msgHdrBytes + off * 1<bytes>)
+    else
+        msgBad 4 msg
+        kptrNull
+
+let msgAddRef (msg: int) =
+    ipcLock msgAllocLock
+    let b = if msgScopedId msg then kptrNull else msgHeldLocked msg
+    if not (kIsNull b) then msgSetRefs b (msgRefs b + 1)
+    ipcUnlock msgAllocLock
+    if kIsNull b then msgBad 5 msg
+
+// under msgAllocLock: 1 = released, 0 = bad handle
+let private msgReleaseLocked (msg: int) : int =
+    let b = msgHeldLocked msg
+    if kIsNull b then 0
+    else
+        let rc = msgRefs b - 1
+        if rc <= 0 then
+            if msgScopedId msg then msgFreeScoped b else msgFreeBlk b
+            msgTabPut (msgHIdx msg)
+        else msgSetRefs b rc
+        1
 
 let msgRelease (msg: int) =
-    spinLock msgAllocLock
-    let rc = ptrRead32 msg - 1
-    if rc <= 0 then
-        let totalSize = msgAlign8 (8 + ptrRead32Off msg 4)
-        if totalSize <= 1024 then msgReleaseSmall msg totalSize
-        else msgFreeLarge msg totalSize
-    else
-        ptrWrite32 msg rc
-    spinUnlock msgAllocLock
+    ipcLock msgAllocLock
+    let ok = msgReleaseLocked msg
+    ipcUnlock msgAllocLock
+    if ok = 0 then msgBad 6 msg
+
+let private msgField msg off size op =
+    let b = msgBlkChecked op msg
+    if not (kIsNull b) && (not (msgScopedId msg) || (off >= 0 && off <= msgBlkSize b - size)) then
+        kAdd b (msgHdrBytes + off * 1<bytes>)
+    else kptrNull
 
 let msgWriteI32 (msg: int) (off: int) (v: int) =
-    ptrWrite32Idx msg 8 off 1 v
+    let p = msgField msg off 4 7
+    if not (kIsNull p) then kWr32 p 0<bytes> v
 
 let msgReadI32 (msg: int) (off: int) =
-    ptrRead32Idx msg 8 off 1
+    let p = msgField msg off 4 8
+    if kIsNull p then 0 else kRd32 p 0<bytes>
 
 let msgWriteI64 (msg: int) (off: int) (v: int) =
-    ptrWrite64 (msg + 8 + off) v
+    let p = msgField msg off 8 9
+    if not (kIsNull p) then kWr64 p 0<bytes> (int64 v)
 
 let msgReadI64 (msg: int) (off: int) =
-    ptrRead64 (msg + 8 + off)
+    let p = msgField msg off 8 10
+    if kIsNull p then 0 else int (kRd64 p 0<bytes>)
+
+// Scoped queue ownership changes only while holding ringTabLock followed
+// by msgAllocLock. A failed publication makes no ownership change.
+let private boundTransfer rb m value =
+    let h = ~~~value
+    ipcLock msgAllocLock
+    let sent =
+        if not (msgScopedId h) || kIsNull (msgHeldLocked h) then RING_CLOSED
+        else
+            kWr32 (msgEnt (msgHIdx h)) msgEntNext (-rb)
+            ringTryWriteMem m value
+    ipcUnlock msgAllocLock
+    sent
+
+let private boundAccept rb value =
+    let h = ~~~value
+    ipcLock msgAllocLock
+    let e = msgEnt (msgHIdx h)
+    if not (msgScopedPtr (msgLookup h)) || kRd32 e msgEntNext <> -rb then
+        kernelPanic "scoped ring lost message ownership"
+    kWr32 e msgEntNext (bufMe ())
+    ipcUnlock msgAllocLock
+
+let private boundDiscard rb m =
+    if boundMessages m && ringUsedMem m <> 0 then
+        ipcLock msgAllocLock
+        let mutable r = ringHdr m
+        while r.Tail <> r.Head do
+            let value = ringSlotRead m r.Tail
+            if value < RING_CLOSED then
+                let h = ~~~value
+                let p = msgLookup h
+                let idx = msgHIdx h
+                if not (msgScopedPtr p) || kRd32 (msgEnt idx) msgEntNext <> -rb then
+                    kernelPanic "scoped ring lost queued message"
+                msgFreeScoped (kAdd p -1<bytes>)
+                msgTabPut idx
+            r.Tail <- (r.Tail + 1) &&& (r.Cap - 1)
+        ipcUnlock msgAllocLock
+
+let ringTryWrite rb value =
+    if not (ringBoundId rb) then ringTryWriteRaw rb value
+    elif kIsNull ringTab || value = -1 || value = RING_CLOSED then RING_CLOSED
+    else
+        spinLockK ringTabLock
+        let m = boundAuthorized rb boundWriterOff
+        let result =
+            if kIsNull m || not (boundWriterOpen m) || not (ringIdentityLive (boundParty m boundReaderOff)) then RING_CLOSED
+            elif ringUsedMem m = ringCapOf m - 1 then 0
+            elif boundMessages m && value < RING_CLOSED then boundTransfer rb m value
+            else ringTryWriteMem m value
+        spinUnlockK ringTabLock
+        result
+
+let ringTryRead rb =
+    if not (ringBoundId rb) then ringTryReadRaw rb
+    elif kIsNull ringTab then RING_CLOSED
+    else
+        spinLockK ringTabLock
+        let m = boundAuthorized rb boundReaderOff
+        let result =
+            if kIsNull m then RING_CLOSED
+            else
+                let value = ringTryReadMem m
+                if value = -1 && (not (boundWriterOpen m) || not (ringIdentityLive (boundParty m boundWriterOff))) then RING_CLOSED
+                else
+                    if value < RING_CLOSED && boundMessages m then boundAccept rb value
+                    value
+        spinUnlockK ringTabLock
+        result
+
+let ringTryWrite4 rb a b c d =
+    if not (ringBoundId rb) then ringTryWrite4Raw rb a b c d
+    elif kIsNull ringTab then RING_CLOSED
+    else
+        spinLockK ringTabLock
+        let m = boundAuthorized rb boundWriterOff
+        let result =
+            if kIsNull m || boundMessages m || not (boundWriterOpen m) || not (ringIdentityLive (boundParty m boundReaderOff)) ||
+               a = -1 || a = RING_CLOSED || b = -1 || b = RING_CLOSED ||
+               c = -1 || c = RING_CLOSED || d = -1 || d = RING_CLOSED then RING_CLOSED
+            else ringTryWrite4Mem m a b c d
+        spinUnlockK ringTabLock
+        result
+
+let ringFree rb =
+    if not (ringBoundId rb) then ringFreeRaw rb
+    elif not (kIsNull ringTab) then
+        spinLockK ringTabLock
+        let m = boundLocate rb
+        if not (kIsNull m) && epOwner m = bufMe () then
+            boundDiscard rb m
+            ringCloseProtected (ringHIdx rb) m
+        spinUnlockK ringTabLock
+
+let ringOwnerSerial rb =
+    if not (ringBoundId rb) then ringOwnerSerialRaw rb
+    elif kIsNull ringTab then 0
+    else
+        spinLockK ringTabLock
+        let m = boundMember rb
+        let owner = if kIsNull m then 0 else epOwner m
+        spinUnlockK ringTabLock
+        owner
+
+let ringReaderSerial rb =
+    if not (ringBoundId rb) then ringReaderSerialRaw rb
+    else
+        let reader = ringBoundReaderIdentity rb
+        if reader = 0L<procidentity> then -1 else ringIdentitySerial reader
+
+let private boundCount rb capacity =
+    if kIsNull ringTab then 0
+    else
+        spinLockK ringTabLock
+        let m = boundMember rb
+        let count = if kIsNull m then 0 elif capacity then ringCapOf m else ringUsedMem m
+        spinUnlockK ringTabLock
+        count
+
+let ringUsed rb = if ringBoundId rb then boundCount rb false else ringUsedRaw rb
+let ringCapacity rb = if ringBoundId rb then boundCount rb true else ringCapacityRaw rb
+
+let private boundArm rb off pid =
+    if not (kIsNull ringTab) && (pid = 0 || pid = int (selfPid ())) then
+        spinLockK ringTabLock
+        let m = boundAuthorized rb off
+        if not (kIsNull m) then
+            let mutable r = ringHdr m
+            if off = boundWriterOff then
+                if boundWriterOpen m then kWr32 m (ringSpareOff r.Cap) pid
+            else r.Waiter <- pid
+        spinUnlockK ringTabLock
+
+let ringSetWriter rb pid =
+    if ringBoundId rb then boundArm rb boundWriterOff pid else ringSetWriterRaw rb pid
+
+let ringSetWaiterWord rb pid =
+    if ringBoundId rb then boundArm rb boundReaderOff pid else ringSetWaiterRaw rb pid
+
+let private boundReady rb off peer sending =
+    if kIsNull ringTab then true
+    else
+        spinLockK ringTabLock
+        let m = boundAuthorized rb off
+        let ready =
+            kIsNull m || not (boundWriterOpen m) || not (ringIdentityLive (boundParty m peer)) ||
+            (if sending then ringUsedMem m < ringCapOf m - 1 else ringUsedMem m <> 0)
+        spinUnlockK ringTabLock
+        ready
+
+let private msgRetireScoped serial =
+    if not (kIsNull msgMeta) then
+        ipcLock msgAllocLock
+        let mutable link = kRd32 msgMeta msgScopedHeadOff
+        while link <> 0 do
+            let idx = link - 1
+            let e = msgEnt idx
+            link <- kRd32 e msgEntNextScoped
+            if kRd32 e msgEntNext = serial then
+                msgFreeScoped (kAdd (kRdPtr e 0<bytes>) -1<bytes>)
+                msgTabPut idx
+        ipcUnlock msgAllocLock
+
+// Invalidate identities under the same lock used by transfers and waiter
+// signaling, before the scheduler can recycle the retiring proc's slot.
+let private epRetire pid serial abort =
+    if kIsNull ringTab then ipcClearProc pid
+    else
+        spinLockK ringTabLock
+        ipcClearProc pid
+        if serial > 0 then
+            let identity = procIdentityOf (pid * 1<pid>) serial
+            let mutable link = kRd32 ringTabLock epLiveOff
+            while link <> 0 do
+                let idx = link - 1
+                let e = ringEnt idx
+                let p = kRdPtr e 0<bytes>
+                let m = ringBase p
+                let meta = epMeta m
+                link <- kRd32 e ringEntNext
+                if ringIsBound p then
+                    let writer = boundParty m boundWriterOff = identity
+                    let reader = boundParty m boundReaderOff = identity
+                    if writer || reader then
+                        let mutable r = ringHdr m
+                        if writer then kWr32 m (ringSpareOff r.Cap) 0
+                        if reader then r.Waiter <- 0
+                        let rb = (kRd32 e ringEntGen <<< 16) ||| 0x8000 ||| idx
+                        if abort || epOwner m = serial then
+                            boundDiscard rb m
+                            ringCloseProtected idx m
+                        elif reader then
+                            boundDiscard rb m
+                            ringSignal (kRd32 m (ringSpareOff r.Cap))
+                        else ringSignal r.Waiter
+                elif epOwner m = serial || kRd32 meta epReceiver = serial then ringCloseProtected idx m
+                elif kRd32 meta epSender = serial && kRd32 meta epSend <> 0 then
+                    if abort then ringCloseProtected idx m else epStopSendLocked m
+            msgRetireScoped serial
+        spinUnlockK ringTabLock
+
+let internal endpointRetire pid serial = epRetire pid serial false
+let internal endpointAbort (identity: ProcIdentity) =
+    epRetire (int (procIdentityPid identity)) (ringIdentitySerial identity) true
 
 // ============================================================================
 // CML event type (uses raw memory ring buffers)
 // ============================================================================
 
 type Event =
-    | Recv of int              // receive from ring buffer (raw address)
-    | Send of int * int        // send value to ring buffer (raw address, value)
+    | Recv of int              // receive from ring handle
+    | Send of int * int        // send value to ring handle
+    | EndpointRecv of RecvEndpoint
+    | EndpointSend of SendEndpoint * int
     | Always of int            // always succeeds with value
     | Never                    // never succeeds
     | Choose of Event * Event  // try first, fallback to second
     | Wrap of Event * (int -> int)  // transform result with function
-    | WaitFlag of int          // check+clear a flag word at addr; [addr+4]=waiter state addr
+    | WaitIrq of IrqWait       // counted, single consumer; returns 1 on a new delivery
 
 let NOT_READY = -1
+
+let endpointRecvEvent rx = EndpointRecv rx
+let endpointSendEvent tx value = EndpointSend(tx, value)
+
+// The scheduler probes after registering waiters. Never consume, wake a
+// peer or run a Wrap function here: any of those can re-enter schedLock.
+let rec evtReady (evt: Event) : bool =
+    match evt with
+    | Always _ -> true
+    | Never -> false
+    | Recv rb ->
+        if ringBoundId rb then boundReady rb boundReaderOff boundWriterOff false else ringUsedRaw rb > 0
+    | Send(rb, value) ->
+        if ringBoundId rb then value = -1 || value = RING_CLOSED || boundReady rb boundWriterOff boundReaderOff true
+        else
+            let cap = ringCapacityRaw rb
+            cap > 0 && ringUsedRaw rb < cap - 1
+    | EndpointRecv rx -> epReady (int64 rx) epRecv epReceiver false
+    | EndpointSend(tx, value) -> value < 0 || epReady (int64 tx) epSend epSender true
+    | Choose(a, b) -> evtReady a || evtReady b
+    | Wrap(inner, _) -> evtReady inner
+    | WaitIrq w -> irqPending w
 
 let rec trySync (evt: Event) : int =
     match evt with
@@ -192,8 +1466,12 @@ let rec trySync (evt: Event) : int =
     | Recv rb ->
         ringTryRead rb
     | Send(rb, v) ->
-        if ringTryWrite rb v = 1 then v
-        else NOT_READY
+        let sent = ringTryWrite rb v
+        if sent = 1 then v elif sent = 0 then NOT_READY else sent
+    | EndpointRecv rx -> endpointTryRecv rx
+    | EndpointSend(tx, value) ->
+        let sent = endpointTrySend tx value
+        if sent = 1 then value elif sent = 0 then NOT_READY else sent
     | Choose(a, b) ->
         let r = trySync a
         if r <> NOT_READY then r
@@ -202,42 +1480,59 @@ let rec trySync (evt: Event) : int =
         let r = trySync inner
         if r <> NOT_READY then f r
         else NOT_READY
-    | WaitFlag addr ->
-        let v = ptrRead32 addr
-        if v <> 0 then
-            ptrWrite32 addr 0
-            v
-        else NOT_READY
+    | WaitIrq w -> if irqConsume w then 1 else NOT_READY
 
 // ============================================================================
 // Bufs: page-granular, ref-counted, out-of-heap bulk data (track M)
 // ============================================================================
 // Bulk data (pixels, disk blocks, file contents, packets) never lives in a GC
 // heap. A buf is a run of 2^k physical pages owned by a global table and named
-// by a handle = (gen << 16) | index: an int that can go through rings, be
-// checked (stale/forged handles fail), and be mapped into a ring-3 page table.
+// by a handle = (gen << 12) | index (legacy generations are randomized;
+// private roots and region tokens occupy disjoint generation ranges).
+// A handle can go through rings, be checked (stale/forged
+// handles fail), and be mapped into a ring-3 page table. Every reference has
+// an owning proc (capabilities, below): only holders may use a buf.
 //   bufAlloc bytes -> handle (refcount 1; 0 = out of memory)
 //   bufRetain h / bufRelease h         refcount; 0 -> pages back to the pool
-//   bufAddr h  (trusted native code / DMA), bufLen, bufCap, bufSetLen
+//   bufAddrPtr h  (trusted native code / DMA), bufLen, bufCap, bufSetLen
 //   bufRd8/32/64, bufWr8/32/64         bounds-checked accessors
 //   bufCopy dst doff src soff n        counted (bufCopiedBytes) bulk copy
+//   bufMetaGet h k / bufMetaSet h k v  two metadata words (k = 0..1)
 //   bufHold h -> BufRef                GC'd owner: a cleaner releases h when
 //                                      the BufRef dies or its proc exits
-// Passing through a ring transfers one reference (the sender does not
-// release). The pool keeps freed runs per size class so hot paths do not hit
+// Passing a buf to another proc is explicit: bufGive / bufShare + bufTake
+// on the other side (ringSendBuf for a ring with a registered reader). The pool keeps freed runs per size class so hot paths do not hit
 // the page allocator.
 
 [<Literal>]
 let bufMax = 4096
 [<Literal>]
-let bufEntry = 32
+let bufEntry = 64
 [<Literal>]
-let bufOrders = 10          // 1 .. 512 pages
-let mutable bufTable = 0
-let mutable bufLock = 0
+let bufOrders = 13          // 1 .. 4096 pages (16 MiB: a 2560x1600 XRGB frame)
+
+// One buf table entry (bufEntry = 64 bytes).
+[<Struct; RawOverlay>]
+type BufEnt =
+    { mutable Mem: KPtr         // run base, or the chunk-list page of a scatter buf
+      mutable Order: int        // run order (contiguous) / bufSgOrder (scatter)
+      mutable Refs: int         // reference count (0 = free entry)
+      mutable Len: int          // bytes in use (bufSetLen)
+      mutable Gen: int          // handle generation
+      mutable NextFree: int     // free-entry list (index + 1)
+      mutable Private: int     // never exported by the whole-buffer protocol
+      mutable Meta0: int64      // bufMetaGet/Set k = 0
+      mutable Meta1: int64      //                k = 1
+      mutable Holders: int      // holder list head (index + 1)
+      mutable PrivateGen: int  // last private generation, even after a legacy use
+      mutable SgN: int          // chunk count (0 = contiguous)
+      mutable CapPages: int }   // capacity in pages
+
+let mutable bufTable = kptrNull
+let mutable bufLock = kptrNull
 let mutable bufFreeIdx = 0     // free-entry list head (index + 1; 0 = empty)
 let mutable bufNextIdx = 1     // never-used entries start here (0 is invalid)
-let mutable bufPool = 0        // bufOrders heads, then bufOrders counts
+let mutable bufPool = kptrNull // bufOrders heads (+o*8), then counts (+128+o*8)
 let mutable bufLive = 0
 let mutable bufPeak = 0
 let mutable bufPagesLive = 0
@@ -250,52 +1545,413 @@ let mutable bufCopiedBytes = 0
 let mutable bufCopies = 0
 let mutable bufPoolKeep = 64   // max cached runs per order
 
-let bufE (idx: int) = bufTable + idx * bufEntry
+let bufEntBytes = 64<bytes>
+let bufE (idx: int) : KPtr = kAdd bufTable (idx * bufEntBytes)
+let bufEnt (e: KPtr) : BufEnt = overlay<BufEnt> e
+let bufIdxOf (e: KPtr) : int = int (kDiff e bufTable / bytesI64 bufEntBytes)
+
+// --- Capabilities: who holds a reference --------------------------------------
+// Every reference has an owner: held references are keyed by proc serial;
+// pending grants are keyed by recipient and grantor serial. A grantor may
+// undo only its own undelivered grant. A proc may only use, retain, release or pass on
+// a buf it holds (or was given). Passing is explicit:
+//   bufGiveTo h ser   my reference -> a pending grant for proc `ser`
+//   bufShareTo h ser  an extra reference for `ser` (I keep mine)
+//   bufTake h         turn a grant to me into a held reference (1 = ok)
+// (bufGive / bufShare h pid in proc.fs; ringSendBuf gives to a ring's reader).
+// A use without a reference is a capability violation: counted per proc and
+// globally, the first bufCapLogMax logged as [BUFCAP] lines. bufCapMode:
+//   1 = audit: the violation is carried out as the implicit transfer the old
+//       model meant (books stay balanced: the reference moves from a holder)
+//   2 = enforce: denied (returns 0 / does nothing), never dereferenced.
+// A proc that has converted calls bufCapStrict (): its own violations are
+// denied even in audit mode and logged as STRICT (the gate fails on those).
+// Identity is the spawn serial (bufMe), so a reused pid never inherits refs.
+[<Literal>]
+let bufHMax = 16384
+[<Literal>]
+let bufHEnt = 32
+
+// One holder record (bufHEnt = 32 bytes).
+[<Struct; RawOverlay>]
+type BufHolder =
+    { mutable Next: int         // next record of the buf (index + 1)
+      mutable BufIdx: int
+      mutable Serial: int64     // owning proc's spawn serial (bufBearer = anyone)
+      mutable Held: int
+      mutable Pend: int         // grants not yet taken
+      mutable Grantor: int }    // -2 held; below -2 reserved for a specific endpoint; otherwise sender
+
+let mutable bufHTab = kptrNull
+let mutable bufHFree = 0       // free record list (index + 1)
+let mutable bufHNext = 1       // never-used records start here
+let mutable bufHLive = 0
+let mutable bufHFails = 0      // holder pool exhausted
+let mutable bufCapMode = 1
+let mutable bufCapImplicit = 0
+let mutable bufCapDenied = 0
+let mutable bufCapStrictEv = 0
+let mutable bufCapLogged = 0
+let mutable bufCapBearer = 0   // bufs sent on rings with no registered reader
+let mutable bufCapLogMax = 64
+let mutable bufGenSeed = 0L
+let bufBearer = -1             // pending grant anyone may take (ring w/o reader)
+let private bufHeldKey = -2
+
+let bufHEntBytes = 32<bytes>
+let bufHR (i: int) : KPtr = kAdd bufHTab (i * bufHEntBytes)
+let bufHRec (a: KPtr) : BufHolder = overlay<BufHolder> a
+let bufHIdxOf (a: KPtr) : int = int (kDiff a bufHTab / bytesI64 bufHEntBytes)
+let bufHeld (a: KPtr) = (bufHRec a).Held
+let bufPend (a: KPtr) = (bufHRec a).Pend
+let bufHSetHeld (a: KPtr) (v: int) =
+    let mutable r = bufHRec a
+    r.Held <- v
+let bufHSetPend (a: KPtr) (v: int) =
+    let mutable r = bufHRec a
+    r.Pend <- v
+let bufHNextOf (a: KPtr) = (bufHRec a).Next
+let bufHSetNext (a: KPtr) (v: int) =
+    let mutable r = bufHRec a
+    r.Next <- v
+let bufHSerial (a: KPtr) : int = int (bufHRec a).Serial
+let bufEHolders (e: KPtr) = (bufEnt e).Holders
+let bufESetHolders (e: KPtr) (v: int) =
+    let mutable b = bufEnt e
+    b.Holders <- v
+
+// The running proc's capability fields (IpcProc; kernel: none).
+let bufMeStrict () : int =
+    let b = ipcSelf ()
+    if ipcProcOk b then int (overlay<IpcProc> b).CapStrict else 0
+let bufMePid () : int =
+    let b = ipcSelf ()
+    if ipcProcOk b then int (overlay<IpcProc> b).Pid else 0
+let bufMeSetStrict (v: int64) =
+    let b = ipcSelf ()
+    if ipcProcOk b then
+        let mutable r = overlay<IpcProc> b
+        r.CapStrict <- v
+let bufMeImplicit () =
+    let b = ipcSelf ()
+    if ipcProcOk b then
+        let mutable r = overlay<IpcProc> b
+        r.CapImplicit <- r.CapImplicit + 1L
+let bufMeDenied () =
+    let b = ipcSelf ()
+    if ipcProcOk b then
+        let mutable r = overlay<IpcProc> b
+        r.CapDenied <- r.CapDenied + 1L
+
+// This proc follows the capability rules: enforce them for it.
+let bufCapStrict () = bufMeSetStrict 1L
+
+// Self-tests that provoke violations on purpose: enforced, not STRICT.
+let bufCapEnforceTest () = bufMeSetStrict 2L
+
+let private bufHFind (e: KPtr) (ser: int) (key: int) : KPtr =
+    let mutable i = bufEHolders e
+    let mutable r = kptrNull
+    while i <> 0 && kIsNull r do
+        let a = bufHR (i - 1)
+        if bufHSerial a = ser && (bufHRec a).Grantor = key then r <- a
+        else i <- bufHNextOf a
+    r
+
+let private bufHFindPending (e: KPtr) (ser: int) : KPtr =
+    let mutable i = bufEHolders e
+    let mutable r = kptrNull
+    while i <> 0 && kIsNull r do
+        let a = bufHR (i - 1)
+        if bufHSerial a = ser && bufPend a > 0 && (bufHRec a).Grantor >= bufBearer then r <- a
+        else i <- bufHNextOf a
+    r
+
+let bufHNewIdx () : int =
+    if bufHFree <> 0 then
+        let f = bufHFree - 1
+        bufHFree <- bufHNextOf (bufHR f)
+        f
+    elif bufHNext < bufHMax then
+        let f = bufHNext
+        bufHNext <- f + 1
+        f
+    else -1
+
+let private bufHAdd (e: KPtr) (ser: int) (key: int) : KPtr =
+    let i = bufHNewIdx ()
+    if i < 0 then
+        bufHFails <- bufHFails + 1
+        kptrNull
+    else
+        let a = bufHR i
+        let mutable r = bufHRec a
+        r.Next <- bufEHolders e
+        r.BufIdx <- bufIdxOf e
+        r.Serial <- int64 ser
+        r.Held <- 0
+        r.Pend <- 0
+        r.Grantor <- key
+        bufESetHolders e (i + 1)
+        bufHLive <- bufHLive + 1
+        a
+
+let private bufHGet (e: KPtr) (ser: int) (key: int) : KPtr =
+    let a = bufHFind e ser key
+    if not (kIsNull a) then a else bufHAdd e ser key
+
+let bufHFreeRec (a: KPtr) =
+    bufHSetNext a bufHFree
+    bufHFree <- bufHIdxOf a + 1
+    bufHLive <- bufHLive - 1
+
+// Unlink + free a record that holds nothing any more.
+let bufHDrop (e: KPtr) (a: KPtr) =
+    if not (kIsNull a) && bufHeld a = 0 && bufPend a = 0 then
+        let ai = bufHIdxOf a + 1
+        if bufEHolders e = ai then bufESetHolders e (bufHNextOf a)
+        else
+            let mutable p = bufHR (bufEHolders e - 1)
+            while bufHNextOf p <> ai && bufHNextOf p <> 0 do
+                p <- bufHR (bufHNextOf p - 1)
+            if bufHNextOf p = ai then bufHSetNext p (bufHNextOf a)
+        bufHFreeRec a
+
+// All records of a buf being freed
+let bufHFreeAll (e: KPtr) =
+    let mutable i = bufEHolders e
+    while i <> 0 do
+        let a = bufHR (i - 1)
+        i <- bufHNextOf a
+        bufHFreeRec a
+    bufESetHolders e 0
+
+// Implicit-transfer donor: another holder, a pending grant first.
+let bufHScore (a: KPtr) (me: int) : int =
+    if bufHSerial a = me then 0
+    elif bufPend a > 0 then 2
+    elif bufHeld a > 0 then 1
+    else 0
+
+let bufHDonor (e: KPtr) (me: int) : KPtr =
+    let mutable i = bufEHolders e
+    let mutable best = kptrNull
+    let mutable bs = 0
+    while i <> 0 do
+        let a = bufHR (i - 1)
+        let sc = bufHScore a me
+        if sc > bs then
+            best <- a
+            bs <- sc
+        i <- bufHNextOf a
+    best
+
+let private bufHDec (e: KPtr) (a: KPtr) =
+    if bufHeld a > 0 then bufHSetHeld a (bufHeld a - 1)
+    else bufHSetPend a (bufPend a - 1)
+    bufHDrop e a
+
+let private bufHOwned (e: KPtr) (ser: int) : KPtr =
+    let a = bufHFind e ser bufHeldKey
+    if not (kIsNull a) then a else bufHFindPending e ser
+
+let bufOpName (op: int) =
+    if op = 1 then "use"
+    elif op = 2 then "retain"
+    elif op = 3 then "release"
+    elif op = 4 then "give"
+    elif op = 5 then "share"
+    elif op = 6 then "take"
+    else "send"
+
+let bufCapLog (kind: string) (op: int) (h: int) (e: KPtr) =
+    if bufCapLogged < bufCapLogMax then
+        bufCapLogged <- bufCapLogged + 1
+        let d = if not (kIsNull e) then bufHDonor e (bufMe ()) else kptrNull
+        putS "[BUFCAP] "
+        putS kind
+        putS " op="
+        putS (bufOpName op)
+        putS " h="
+        putx h
+        putS " pid="
+        putd (bufMePid ())
+        putS " serial="
+        putd (bufMe ())
+        putS " holder-serial="
+        putd (if not (kIsNull d) then bufHSerial d else -2)
+        nl ()
+
+// A use without a reference. 1 = carry out as an implicit transfer (audit),
+// 0 = denied. take: a converted receiver of an unconverted sender's buf is
+// not its fault, so a strict proc's take falls back to the implicit
+// transfer. Strict level 2 (bufCapEnforceTest, self-tests) denies
+// everything and logs "denied (test)" rather than STRICT.
+let bufCapViolation (op: int) (h: int) (e: KPtr) : int =
+    let lvl = bufMeStrict ()
+    let strict = if op = 6 && lvl = 1 then 0 else lvl
+    if bufCapMode = 2 || strict >= 1 then
+        bufCapDenied <- bufCapDenied + 1
+        bufMeDenied ()
+        if strict = 1 then
+            bufCapStrictEv <- bufCapStrictEv + 1
+            bufCapLog "STRICT denied" op h e
+        elif strict = 2 then bufCapLog "denied (test)" op h e
+        else bufCapLog "denied" op h e
+        0
+    else
+        bufCapImplicit <- bufCapImplicit + 1
+        bufMeImplicit ()
+        bufCapLog "implicit" op h e
+        1
+
+// May the running proc touch buf entry e? (holds it or was given it)
+let private bufIsPrivate (e: KPtr) = (bufEnt e).Private = 1
+let private bufHeldBy (e: KPtr) (ser: int) =
+    not (kIsNull (bufHFind e ser bufHeldKey))
+
+let bufCanUse (e: KPtr) (h: int) : int =
+    if bufIsPrivate e then (if bufHeldBy e (bufMe ()) then 1 else 0)
+    elif not (kIsNull (bufHOwned e (bufMe ()))) then 1
+    else bufCapViolation 1 h e
+
+let private bufPrivateGenBit = 0x40000
+let private bufRegionGenBit = 0x60000
+let private bufScopedGenMask = 0x1FFFF
+let private bufGenMask = 0x3FFFF
+
+let bufGenNext (old: int) : int =
+    if bufGenSeed = 0L then bufGenSeed <- int64 (cycles ()) ||| 1L
+    let mutable x = bufGenSeed
+    x <- x ^^^ (x <<< 13)
+    x <- x ^^^ (x >>> 7)
+    x <- x ^^^ (x <<< 17)
+    bufGenSeed <- x
+    let g = int ((x >>> 23) &&& int64 bufGenMask)
+    let prev = old &&& bufGenMask
+    if g = 0 || g = prev then (if prev = bufGenMask then 1 else prev + 1) else g
+
+
+// SMP: one-time setup of shared runtime state (buf table, cleaner-cell stub,
+// GC shim, RFLAGS stub, spawn lock) runs under ipcInitLock and re-checks its
+// guard inside, so two CPUs can't both initialise (the second would replace
+// a live table). The locks live in the per-CPU lock page (perCpuInit); before
+// that, the null lock is a no-op and boot is single-threaded.
+let mutable ipcInitLock = kptrNull
+
+// Region grants are terminal: only a backing owner can issue one, and a
+// receiver gets byte access (never a raw buffer handle, address or mapping).
+// The table is kernel resource bookkeeping, protected by bufLock. If a
+// connection closes while both peers stay live, the provider revokes its
+// outstanding grants; retirement revokes them automatically on peer death.
+[<Measure>]
+type bufregion
+[<Measure>]
+type bufrights
+
+let bufRegionRead = 1<bufrights>
+let bufRegionWrite = 2<bufrights>
+let bufRegionReadWrite = 3<bufrights>
+
+[<Struct; RawOverlay>]
+type private BufRegionEntry =
+    { mutable Channel: int64
+      mutable Issuer: int
+      mutable Receiver: int
+      mutable Backing: int
+      mutable Offset: int<bytes>
+      mutable Length: int<bytes>
+      mutable Access: int<bufrights>
+      mutable Generation: int
+      mutable State: int        // 0 free, 1 pending, 2 accepted
+      mutable Next: int
+      mutable Pad: int }
+
+let private bufRegionSlots = 4096
+let private bufRegionStride = 48<bytes>
+let mutable private bufRegionTable = kptrNull
+let mutable private bufRegionNext = 1
+let mutable private bufRegionFree = 0
+let private bufRegionRecord i =
+    overlay<BufRegionEntry> (kAdd bufRegionTable (i * bufRegionStride))
 
 let bufInit () =
-    if bufTable = 0 then
-        let t = pageAllocContiguous (bufMax * bufEntry / 4096)
-        let pl = pageAllocContiguous 1
-        if t <> 0 && pl <> 0 then
-            memzero t (bufMax * bufEntry)
-            memzero pl 4096
-            bufLock <- pl + 2048
+    ipcLock ipcInitLock
+    if kIsNull bufTable then
+        let t = pageAllocContiguousK (bufMax * bufEntry / 4096)
+        let pl = pageAllocContiguousK 1
+        let ht = pageAllocContiguousK (bufHMax * bufHEnt / 4096)
+        let regions = pageAllocContiguousK (bufRegionSlots * bufRegionStride / pageBytes)
+        if not (kIsNull t) && not (kIsNull pl) && not (kIsNull ht) && not (kIsNull regions) then
+            kZero t (bufMax * bufEntBytes)
+            kZero pl pageBytes
+            kZero regions (bufRegionSlots * bufRegionStride)
+            bufLock <- kAdd pl 2048<bytes>
             bufPool <- pl
+            bufHTab <- ht
+            bufRegionTable <- regions
             bufTable <- t
+        else
+            // No partially initialized tables may survive an allocation failure.
+            for i = 0 to bufMax * bufEntBytes / pageBytes - 1 do
+                if not (kIsNull t) then pageFreeK (kAdd t (i * pageBytes))
+            if not (kIsNull pl) then pageFreeK pl
+            for i = 0 to bufHMax * bufHEntBytes / pageBytes - 1 do
+                if not (kIsNull ht) then pageFreeK (kAdd ht (i * pageBytes))
+            for i = 0 to bufRegionSlots * bufRegionStride / pageBytes - 1 do
+                if not (kIsNull regions) then pageFreeK (kAdd regions (i * pageBytes))
+    ipcUnlock ipcInitLock
 
 let bufOrderOf (pages: int) =
     let mutable o = 0
     while (1 <<< o) < pages do o <- o + 1
     o
 
+let bufPoolHeadOff (o: int) : int<bytes> = o * 8<bytes>
+let bufPoolCountOff (o: int) : int<bytes> = 128<bytes> + o * 8<bytes>
+let bufPoolHead (o: int) : KPtr = kRdPtr bufPool (bufPoolHeadOff o)
+let bufPoolSetHead (o: int) (k: KPtr) = kWrPtr bufPool (bufPoolHeadOff o) k
+let bufPoolCount (o: int) : int = int (kRd64 bufPool (bufPoolCountOff o))
+let bufPoolSetCount (o: int) (n: int) = kWr64 bufPool (bufPoolCountOff o) (int64 n)
+
 // Pages for one run of order o: pool first, page allocator otherwise.
-let bufRunGet (o: int) : int =
-    let head = ptrRead64 (bufPool + o * 8)
-    if head <> 0 then
-        ptrWrite64 (bufPool + o * 8) (ptrRead64 head)
-        ptrWrite64 (bufPool + 128 + o * 8) (ptrRead64 (bufPool + 128 + o * 8) - 1)
+let bufRunGet (o: int) : KPtr =
+    let head = bufPoolHead o
+    if not (kIsNull head) then
+        bufPoolSetHead o (kRdPtr head 0<bytes>)
+        bufPoolSetCount o (bufPoolCount o - 1)
         bufPoolHits <- bufPoolHits + 1
         head
     else
         bufPageAllocs <- bufPageAllocs + 1
-        pageAllocContiguous (1 <<< o)
+        pageAllocContiguousK (1 <<< o)
 
-let bufRunPut (o: int) (addr: int) =
-    let n = ptrRead64 (bufPool + 128 + o * 8)
-    if n < bufPoolKeep then
-        ptrWrite64 addr (ptrRead64 (bufPool + o * 8))
-        ptrWrite64 (bufPool + o * 8) addr
-        ptrWrite64 (bufPool + 128 + o * 8) (n + 1)
+// Runs cached per order: bufPoolKeep for small runs, fewer for big ones
+// (at most ~8 MiB cached per order above 128 KiB).
+let bufKeepFor (o: int) =
+    if o <= 5 then bufPoolKeep
     else
-        let mutable i = 0
-        while i < (1 <<< o) do
-            pageFree (addr + i * 4096)
-            i <- i + 1
+        let k = 2048 >>> o
+        if k < 1 then 1 else k
+
+let bufPagesFree (run: KPtr) (pages: int) =
+    let mutable i = 0
+    while i < pages do
+        pageFreeK (kAdd run (i * pageBytes))
+        i <- i + 1
+
+let bufRunPut (o: int) (run: KPtr) =
+    let n = bufPoolCount o
+    if n < bufKeepFor o then
+        kWrPtr run 0<bytes> (bufPoolHead o)
+        bufPoolSetHead o run
+        bufPoolSetCount o (n + 1)
+    else bufPagesFree run (1 <<< o)
 
 let bufEntryGet () : int =
     if bufFreeIdx <> 0 then
         let i = bufFreeIdx - 1
-        bufFreeIdx <- ptrRead32 (bufE i + 24)
+        bufFreeIdx <- (bufEnt (bufE i)).NextFree
         i
     elif bufNextIdx < bufMax then
         let i = bufNextIdx
@@ -303,264 +1959,1089 @@ let bufEntryGet () : int =
         i
     else 0
 
-let bufAllocLocked (bytes: int) : int =
-    let pages0 = (bytes + 4095) / 4096
-    let pages = if pages0 < 1 then 1 else pages0
-    let o = bufOrderOf pages
-    if o >= bufOrders then 0
+// --- Large bufs ---------------------------------------------------------------
+// One handle for any size up to bufMaxBytes. Up to 16 MiB a buf is one
+// physically contiguous run when the page allocator has one; otherwise (or
+// above 16 MiB) it is a scatter list of 2 MiB contiguous chunks (the last
+// one smaller) behind the same handle. Entry: Mem = chunk-list page (8-byte
+// words: chunk address | order), SgN = chunk count, CapPages = capacity.
+// Contiguous: SgN = 0. Accessors work on both; bufAddrPtr is only for
+// contiguous bufs (0 for a scatter buf): DMA / GPU code walks the chunks
+// (bufChunks / bufChunkAddr / bufChunkBytes) or pages (bufPageAddr).
+[<Literal>]
+let bufSgOrder = 9             // 2 MiB chunks
+[<Literal>]
+let bufSgMax = 512             // chunks per buf: 1 GiB
+let bufMaxBytes = bufSgMax * (4096 <<< bufSgOrder)
+let mutable bufSgAllocs = 0
+let mutable bufSgAddrDenied = 0
+
+let bufIsSg (e: KPtr) = if (bufEnt e).SgN <> 0 then 1 else 0
+let bufCapPagesE (e: KPtr) =
+    let b = bufEnt e
+    if b.SgN <> 0 then b.CapPages else 1 <<< b.Order
+let bufMemOf (e: KPtr) : KPtr = (bufEnt e).Mem
+
+// Chunk list words: chunk address | order (chunks are page aligned).
+let bufSgWord (lst: KPtr) (i: int) : KPtr = kRdPtr lst (i * 8<bytes>)
+let bufSgChunkOrder (v: KPtr) : int = int (int64 v &&& 0xFFFL)
+let bufSgChunk (v: KPtr) : KPtr = kAdd v (-(bufSgChunkOrder v) * 1<bytes>)
+
+// Free the chunks of a scatter list (count n) and the list page.
+let bufSgFree (lst: KPtr) (n: int) =
+    let mutable i = 0
+    while i < n do
+        let v = bufSgWord lst i
+        bufRunPut (bufSgChunkOrder v) (bufSgChunk v)
+        i <- i + 1
+    pageFreeK lst
+
+// Build a scatter list for `pages` pages: list page or kptrNull (nothing kept).
+let bufSgBuild (pages: int) : KPtr =
+    let per = 1 <<< bufSgOrder
+    let n = (pages + per - 1) / per
+    if n > bufSgMax then kptrNull
+    else
+        let lst = pageAllocK ()
+        if kIsNull lst then kptrNull
+        else
+            let mutable i = 0
+            let mutable ok = 1
+            while i < n && ok = 1 do
+                let left = pages - i * per
+                let o = if left >= per then bufSgOrder else bufOrderOf left
+                let a = bufRunGet o
+                if kIsNull a then ok <- 0
+                else
+                    kWrPtr lst (i * 8<bytes>) (kAdd a (o * 1<bytes>))
+                    i <- i + 1
+            if ok = 1 then lst
+            else
+                bufSgFree lst i
+                kptrNull
+
+// Fill a fresh entry with its already reserved owner record.
+let bufEntrySet (idx: int) (mem: KPtr) (o: int) (sgN: int) (pages: int) (bytes: int) (isPrivate: bool) : int =
+    let e = bufE idx
+    let mutable b = bufEnt e
+    let gen =
+        if isPrivate then
+            b.PrivateGen <- b.PrivateGen + 1
+            bufPrivateGenBit ||| b.PrivateGen
+        else bufGenNext b.Gen
+    b.Private <- if isPrivate then 1 else 0
+    b.Mem <- mem
+    b.Order <- o
+    b.Len <- bytes
+    b.Gen <- gen
+    b.Meta0 <- 0L
+    b.Meta1 <- 0L
+    b.SgN <- sgN
+    b.CapPages <- pages
+    b.Refs <- 1
+    bufLive <- bufLive + 1
+    if bufLive > bufPeak then bufPeak <- bufLive
+    bufPagesLive <- bufPagesLive + pages
+    bufAllocs <- bufAllocs + 1
+    (gen <<< 12) ||| idx
+
+let bufEntryPut (idx: int) =
+    let mutable b = bufEnt (bufE idx)
+    // Never recycle a private handle's generation.
+    if b.PrivateGen < bufScopedGenMask then
+        b.NextFree <- bufFreeIdx
+        bufFreeIdx <- idx + 1
+
+let bufAllocSg (idx: int) (pages: int) (bytes: int) (isPrivate: bool) : int =
+    let lst = bufSgBuild pages
+    if kIsNull lst then
+        bufEntryPut idx
+        0
+    else
+        bufSgAllocs <- bufSgAllocs + 1
+        let per = 1 <<< bufSgOrder
+        bufEntrySet idx lst bufSgOrder ((pages + per - 1) / per) pages bytes isPrivate
+
+let bufAllocLocked (bytes: int) (isPrivate: bool) : int =
+    if bytes < 0 || bytes > bufMaxBytes then 0
     else
         let idx = bufEntryGet ()
         if idx = 0 then 0
         else
-            let addr = bufRunGet o
-            if addr = 0 then
-                ptrWrite32 (bufE idx + 24) bufFreeIdx
-                bufFreeIdx <- idx + 1
+            let e = bufE idx
+            let hr = bufHAdd e (bufMe ()) bufHeldKey
+            if kIsNull hr then
+                bufEntryPut idx
                 0
             else
-                let e = bufE idx
-                let gen = ((ptrRead32 (e + 20) + 1) &&& 0x7FFF) ||| 1
-                ptrWrite64 e addr
-                ptrWrite32 (e + 8) o
-                ptrWrite32 (e + 12) 1
-                ptrWrite32 (e + 16) bytes
-                ptrWrite32 (e + 20) gen
-                bufLive <- bufLive + 1
-                if bufLive > bufPeak then bufPeak <- bufLive
-                bufPagesLive <- bufPagesLive + (1 <<< o)
-                bufAllocs <- bufAllocs + 1
-                (gen <<< 16) ||| idx
+                bufHSetHeld hr 1
+                let pages = max 1 ((bytes + 4095) / 4096)
+                let o = bufOrderOf pages
+                // contiguous first (up to 16 MiB), else 2 MiB chunks
+                let run = if o < bufOrders then bufRunGet o else kptrNull
+                let h =
+                    if not (kIsNull run) then bufEntrySet idx run o 0 (1 <<< o) bytes isPrivate
+                    elif o <= bufSgOrder then
+                        bufEntryPut idx
+                        0
+                    else bufAllocSg idx pages bytes isPrivate
+                if h = 0 then bufHFreeAll e
+                h
 
-let bufAlloc (bytes: int) : int =
-    if bufTable = 0 then bufInit ()
-    spinLock bufLock
-    let h = bufAllocLocked bytes
-    spinUnlock bufLock
-    h
+// Buf memory pressure -> GC. A BufRef that dies only gives its pages back
+// when its proc next collects; a small heap that allocates little may not
+// collect for a long time (the classic finalizer problem). So:
+//  * every proc counts the bytes of bufs it put under cleaners since its
+//    last collection (ctx gstBufPress, see bufHold) and collects at its next
+//    safe point once that reaches bufPressBytes;
+//  * when free pages fall below bufLowWaterPages (or an allocation fails),
+//    bufGcEpoch is bumped: every proc collects at its next safe point;
+//  * a failing bufAlloc in a GC'd proc collects right away (bufGcNow) and
+//    retries once.
+// The normal path should still release explicitly (hand-off / bufRelease);
+// cleaners are the safety net for error paths and proc death.
+let mutable bufPressBytes = 1048576
+let mutable bufLowWaterPages = 2048     // 8 MiB
+let mutable bufGcEpoch = 0
+let mutable bufGcNow : unit -> int = fun () -> 0   // set by gcHeapInit
+let mutable bufPressGcs = 0
 
-// Entry address for a live handle, 0 for a stale/forged one.
-let bufCheck (h: int) : int =
-    let idx = h &&& 0xFFFF
-    let gen = (h >>> 16) &&& 0x7FFF
-    if h <= 0 || idx = 0 || idx >= bufMax || bufTable = 0 then 0
+let private bufAllocTryKind (bytes: int) (isPrivate: bool) : int =
+    if kIsNull bufTable then bufInit ()
+    if kIsNull bufTable then 0
+    else
+        ipcLock bufLock
+        let h = bufAllocLocked bytes isPrivate
+        ipcUnlock bufLock
+        if h = 0 || pageFreeCount () < bufLowWaterPages then bufGcEpoch <- bufGcEpoch + 1
+        h
+
+let bufAllocTry (bytes: int) = bufAllocTryKind bytes false
+
+let private bufAllocKind (bytes: int) (isPrivate: bool) =
+    let h = bufAllocTryKind bytes isPrivate
+    if h <> 0 then h
+    elif bufGcNow () = 1 then bufAllocTryKind bytes isPrivate
+    else 0
+
+let bufAlloc (bytes: int) = bufAllocKind bytes false
+
+// Entry for a live handle, kptrNull for a stale/forged one.
+let bufCheck (h: int) : KPtr =
+    let idx = h &&& 0xFFF
+    let gen = (h >>> 12) &&& 0x7FFFF
+    if h <= 0 || idx = 0 || idx >= bufMax || kIsNull bufTable then kptrNull
     else
         let e = bufE idx
-        if ptrRead32 (e + 20) = gen && ptrRead32 (e + 12) > 0 then e else 0
+        let b = bufEnt e
+        if b.Gen = gen && b.Refs > 0 then e else kptrNull
 
-let bufValid (h: int) = if bufCheck h <> 0 then 1 else 0
+let bufValid (h: int) = if kIsNull (bufCheck h) then 0 else 1
+
+// Immutable bulk data. The first non-handle generation bit removes a sealed
+// entry from all legacy buffer access, including the implicit audit path.
+[<Struct>]
+type FrozenBuf = private FrozenBuf of int
+
+let noFrozenBuf = FrozenBuf 0
+
+let private bufFrozenBit = 0x80000
+// Not in the wire handle. A data grant can never be relabelled executable.
+let private bufExecutableBit = 0x100000
+
+let private bufCheckFrozen (h: int) =
+    let idx = h &&& 0xFFF
+    let gen = (h >>> 12) &&& 0x7FFFF
+    if h <= 0 || idx = 0 || idx >= bufMax || kIsNull bufTable then kptrNull
+    else
+        let e = bufE idx
+        let b = bufEnt e
+        if (b.Gen &&& ~~~bufExecutableBit) = (gen ||| bufFrozenBit) && b.Refs > 0 then e else kptrNull
+
+let bufRcAdd (e: KPtr) (d: int) =
+    let mutable b = bufEnt e
+    b.Refs <- b.Refs + d
+
+let private bufAddHeld (e: KPtr) (ser: int) =
+    let a = bufHGet e ser bufHeldKey
+    if not (kIsNull a) then
+        bufHSetHeld a (bufHeld a + 1)
+        bufRcAdd e 1
+
+// One more reference for the caller (a holder, or one given it).
+let bufRetainLocked (h: int) (e: KPtr) =
+    let me = bufMe ()
+    if bufIsPrivate e then
+        if bufHeldBy e me then bufAddHeld e me
+    elif not (kIsNull (bufHOwned e me)) || bufCapViolation 2 h e = 1 then bufAddHeld e me
 
 let bufRetain (h: int) =
-    spinLock bufLock
+    ipcLock bufLock
     let e = bufCheck h
-    if e <> 0 then ptrWrite32 (e + 12) (ptrRead32 (e + 12) + 1)
+    if not (kIsNull e) then bufRetainLocked h e
     else bufBadHandle <- bufBadHandle + 1
-    spinUnlock bufLock
+    ipcUnlock bufLock
 
-let bufFreeLocked (e: int) =
-    let o = ptrRead32 (e + 8)
-    bufRunPut o (ptrRead64 e)
-    ptrWrite64 e 0
-    ptrWrite32 (e + 12) 0
+let bufFreeLocked (e: KPtr) =
+    let mutable b = bufEnt e
+    let pages = bufCapPagesE e
+    if b.SgN <> 0 then bufSgFree (bufMemOf e) b.SgN
+    else bufRunPut b.Order (bufMemOf e)
+    b.Mem <- kptrNull
+    b.Refs <- 0
+    b.SgN <- 0
+    bufHFreeAll e
     bufLive <- bufLive - 1
-    bufPagesLive <- bufPagesLive - (1 <<< o)
-    ptrWrite32 (e + 24) bufFreeIdx
-    bufFreeIdx <- (e - bufTable) / bufEntry + 1
+    bufPagesLive <- bufPagesLive - pages
+    bufEntryPut (bufIdxOf e)
+
+// Metadata is protected by the same capability check as payload access.
+let bufMetaGet (h: int) (k: int) : int =
+    ipcLock bufLock
+    let e = bufCheck h
+    let value =
+        if kIsNull e || k < 0 || k > 1 || bufCanUse e h = 0 then 0
+        else int (if k = 0 then (bufEnt e).Meta0 else (bufEnt e).Meta1)
+    ipcUnlock bufLock
+    value
+
+let bufMetaSet (h: int) (k: int) (v: int) =
+    ipcLock bufLock
+    let e = bufCheck h
+    if not (kIsNull e) && k >= 0 && k <= 1 && bufCanUse e h = 1 then
+        let mutable b = bufEnt e
+        if k = 0 then b.Meta0 <- int64 v else b.Meta1 <- int64 v
+    ipcUnlock bufLock
+
+// Drop one reference count; free at zero.
+let bufRcDec (e: KPtr) =
+    let mutable b = bufEnt e
+    let rc = b.Refs - 1
+    if rc <= 0 then bufFreeLocked e
+    else b.Refs <- rc
+
+let private bufRefFor (e: KPtr) (h: int) (me: int) (op: int) =
+    let a = bufHOwned e me
+    if not (kIsNull a) then a
+    elif not (bufIsPrivate e) && bufCapViolation op h e = 1 then bufHDonor e me
+    else kptrNull
+
+// Release one of the caller's references (held first, else decline a grant).
+let bufReleaseLocked (h: int) (e: KPtr) =
+    let a = bufRefFor e h (bufMe ()) 3
+    if not (kIsNull a) then
+        bufHDec e a
+        bufRcDec e
 
 let bufRelease (h: int) =
-    spinLock bufLock
+    ipcLock bufLock
     let e = bufCheck h
-    if e = 0 then bufBadHandle <- bufBadHandle + 1
-    else
-        let rc = ptrRead32 (e + 12) - 1
-        if rc <= 0 then bufFreeLocked e
-        else ptrWrite32 (e + 12) rc
-    spinUnlock bufLock
+    if kIsNull e then bufBadHandle <- bufBadHandle + 1
+    else bufReleaseLocked h e
+    ipcUnlock bufLock
 
-let bufAddr (h: int) =
+// A sole owner may freeze its completed buffer; any borrowed writable address
+// (including DMA) must already be quiescent. On failure it still owns h.
+let private bufSeal (h: int) flags =
+    ipcLock bufLock
     let e = bufCheck h
-    if e = 0 then 0 else ptrRead64 e
+    let result =
+        if kIsNull e || (bufEnt e).Refs <> 1 || kIsNull (bufHFind e (bufMe ()) bufHeldKey) then noFrozenBuf
+        else
+            let mutable b = bufEnt e
+            b.Gen <- b.Gen ||| bufFrozenBit ||| flags
+            FrozenBuf h
+    ipcUnlock bufLock
+    result
+
+let bufFreeze h = bufSeal h 0
+
+// Sharing requires a held reference, not just a supplied number or pending
+// grant. A receiver may decline its pending grant without taking it.
+let bufFrozenRelease (FrozenBuf h) =
+    if h <> 0 then
+        ipcLock bufLock
+        let e = bufCheckFrozen h
+        if not (kIsNull e) then
+            let a = bufHOwned e (bufMe ())
+            if not (kIsNull a) then
+                bufHDec e a
+                bufRcDec e
+        ipcUnlock bufLock
+
+// Move a reference to the specified ownership bucket, without changing the
+// total. A single-reference bucket can be rekeyed without another slot.
+let private bufMoveRef (e: KPtr) (a: KPtr) (ser: int) (key: int) =
+    let g = bufHFind e ser key
+    if g = a then 1
+    elif not (kIsNull g) then
+        if key = bufHeldKey then bufHSetHeld g (bufHeld g + 1)
+        else bufHSetPend g (bufPend g + 1)
+        bufHDec e a
+        1
+    elif bufHeld a + bufPend a = 1 then
+        let mutable r = bufHRec a
+        r.Serial <- int64 ser
+        r.Grantor <- key
+        r.Held <- if key = bufHeldKey then 1 else 0
+        r.Pend <- 1 - r.Held
+        1
+    else
+        let g = bufHAdd e ser key
+        if kIsNull g then 0
+        else
+            if key = bufHeldKey then bufHSetHeld g 1 else bufHSetPend g 1
+            bufHDec e a
+            1
+
+// Called under bufLock. Retirement clears the serial before acquiring
+// that lock to sweep; a grant is either swept or rejected, never orphaned.
+let bufDestinationLive (ser: int) =
+    let mutable p = 1
+    while ser > 0 && p < rtMaxPids && ipcSerialOfPid p <> ser do p <- p + 1
+    p < rtMaxPids
+
+let bufFrozenShare (FrozenBuf h) (identity: ProcIdentity) =
+    if h = 0 then true
+    else
+        let ser = int (int64 identity >>> 32)
+        ipcLock bufLock
+        let e = bufCheckFrozen h
+        let me = bufMe ()
+        let ok =
+            if kIsNull e || ser <= 0 || kIsNull (bufHFind e me bufHeldKey) ||
+               ipcSerialOfPid (int (procIdentityPid identity)) <> ser then false
+            else
+                let a = bufHGet e ser me
+                if kIsNull a then false
+                else
+                    bufHSetPend a (bufPend a + 1)
+                    bufRcAdd e 1
+                    true
+        ipcUnlock bufLock
+        ok
+
+// Cancel only a grant issued by this caller that the child has not taken.
+// Used when a spawn reserves an identity but cannot publish its heap.
+let bufFrozenReclaim (FrozenBuf h) (identity: ProcIdentity) =
+    if h <> 0 then
+        let ser = int (int64 identity >>> 32)
+        ipcLock bufLock
+        let e = bufCheckFrozen h
+        if not (kIsNull e) then
+            let a = bufHFind e ser (bufMe ())
+            if not (kIsNull a) && bufPend a > 0 then
+                bufHDec e a
+                bufRcDec e
+        ipcUnlock bufLock
+
+let bufFrozenTake (FrozenBuf h) =
+    if h = 0 then true
+    else
+        ipcLock bufLock
+        let e = bufCheckFrozen h
+        let me = bufMe ()
+        let ok =
+            if kIsNull e then false
+            else
+                let a = bufHFindPending e me
+                not (kIsNull a) && bufMoveRef e a me bufHeldKey = 1
+        ipcUnlock bufLock
+        ok
+
+// Attach a frozen grant to a four-word frame. The channel's non-recycled
+// control ticket, not a sender-supplied serial, selects the pending bucket.
+// As for region grants, lock order is bufLock then ringTabLock.
+let private frozenChannelKey (channel: int64) = -2 - int (channel >>> 32)
+
+let bufFrozenSend4 tx tag target (FrozenBuf h) extra =
+    ipcLock bufLock
+    let e = bufCheckFrozen h
+    let dest = endpointReceiverForSend tx
+    let channel = endpointSendChannel tx
+    let mutable sent = false
+    if not (kIsNull e) && bufHeldBy e (bufMe ()) && channel <> 0L && dest > 0 && bufDestinationLive dest then
+        let a = bufHGet e dest (frozenChannelKey channel)
+        if not (kIsNull a) then
+            bufHSetPend a (bufPend a + 1)
+            bufRcAdd e 1
+            sent <- endpointTrySend4To tx dest tag target h extra = 1
+            if not sent then
+                bufHDec e a
+                bufRcDec e
+    ipcUnlock bufLock
+    sent
+
+let bufFrozenReceive rx h =
+    ipcLock bufLock
+    let e = bufCheckFrozen h
+    let channel = endpointRecvChannel rx
+    let me = bufMe ()
+    let mutable result = noFrozenBuf
+    if not (kIsNull e) && channel <> 0L then
+        let a = bufHFind e me (frozenChannelKey channel)
+        if not (kIsNull a) && bufPend a > 0 then
+            if bufMoveRef e a me bufHeldKey = 1 then result <- FrozenBuf h
+            else
+                bufHDec e a
+                bufRcDec e
+    ipcUnlock bufLock
+    result
+
+// Move my reference to proc (it must bufTake it). 1 = given.
+let bufGiveTo (h: int) (ser: int) : int =
+    ipcLock bufLock
+    let e = bufCheck h
+    let r =
+        if kIsNull e || ser < bufBearer then
+            bufBadHandle <- bufBadHandle + 1
+            0
+        elif bufIsPrivate e || not (bufDestinationLive ser) then 0
+        else
+            let me = bufMe ()
+            let a = bufRefFor e h me 4
+            if kIsNull a then 0 else bufMoveRef e a ser me
+    ipcUnlock bufLock
+    r
+
+// Return -1 for the unbound ABI. For a bound ring, check room and the exact
+// reader before moving a reference, with retirement excluded until publish.
+let internal ringTrySendBoundBuf rb h =
+    if not (ringBoundId rb) then -1
+    elif kIsNull ringTab then 0
+    else
+        spinLockK ringTabLock
+        let m = boundAuthorized rb boundWriterOff
+        let sent =
+            if kIsNull m || not (boundWriterOpen m) || ringUsedMem m = ringCapOf m - 1 then 0
+            else
+                let reader = boundParty m boundReaderOff
+                if ringIdentityLive reader && bufGiveTo h (ringIdentitySerial reader) = 1 then ringTryWriteMem m h
+                else 0
+        spinUnlockK ringTabLock
+        sent
+
+// An extra reference for proc `ser`; I keep mine. 1 = shared.
+let bufShareTo (h: int) (ser: int) : int =
+    ipcLock bufLock
+    let e = bufCheck h
+    let r =
+        if kIsNull e || ser < bufBearer then
+            bufBadHandle <- bufBadHandle + 1
+            0
+        elif bufIsPrivate e || not (bufDestinationLive ser) then 0
+        else
+            let me = bufMe ()
+            if kIsNull (bufHOwned e me) && bufCapViolation 5 h e = 0 then 0
+            else
+                let g = bufHGet e ser me
+                if kIsNull g then 0
+                else
+                    bufHSetPend g (bufPend g + 1)
+                    bufRcAdd e 1
+                    1
+    ipcUnlock bufLock
+    r
+
+// Accept a grant (to me, else a bearer grant). 1 = I now hold it.
+let bufTakeLocked (h: int) (e: KPtr) : int =
+    let me = bufMe ()
+    if bufIsPrivate e then (if bufHeldBy e me then 1 else 0)
+    else
+        let a = bufHFindPending e me
+        if not (kIsNull a) then bufMoveRef e a me bufHeldKey
+        elif bufHeldBy e me then 1
+        else
+            let b = bufHFindPending e bufBearer
+            if not (kIsNull b) then bufMoveRef e b me bufHeldKey
+            elif bufCapViolation 6 h e = 1 then
+                let d = bufHDonor e me
+                if kIsNull d then 0 else bufMoveRef e d me bufHeldKey
+            else 0
+
+let bufTake (h: int) : int =
+    ipcLock bufLock
+    let e = bufCheck h
+    let r =
+        if kIsNull e then
+            bufBadHandle <- bufBadHandle + 1
+            0
+        else bufTakeLocked h e
+    ipcUnlock bufLock
+    r
+
+// A protocol import must consume a grant, rather than succeed because the
+// receiver already holds a reference or because the legacy audit mode can
+// infer a transfer. Replay without another explicit grant returns 0.
+let bufTakeGrant (h: int) : int =
+    ipcLock bufLock
+    let e = bufCheck h
+    let r =
+        if kIsNull e then 0
+        else
+            let me = bufMe ()
+            let a = bufHFindPending e me
+            let a = if kIsNull a then bufHFindPending e bufBearer else a
+            if kIsNull a then 0 else bufMoveRef e a me bufHeldKey
+    ipcUnlock bufLock
+    r
+
+// Consume one pending grant from the authenticated sender of a message.
+// Never accept a bearer, an already-held reference or another peer's grant.
+let bufTakeFrom (h: int) (senderSerial: int) : int =
+    ipcLock bufLock
+    let e = bufCheck h
+    let r =
+        if kIsNull e || senderSerial <= 0 then 0
+        else
+            let me = bufMe ()
+            let a = bufHFind e me senderSerial
+            if kIsNull a || bufPend a <= 0 then 0 else bufMoveRef e a me bufHeldKey
+    ipcUnlock bufLock
+    r
+
+// Cancel one unpublished shared reference. If peer exit has already swept
+// the grant, the sender's original reference must not be touched.
+let bufCancelGrant (h: int) (receiver: int) =
+    ipcLock bufLock
+    let e = bufCheck h
+    if not (kIsNull e) then
+        let a = bufHFind e receiver (bufMe ())
+        if not (kIsNull a) && bufPend a > 0 then
+            bufHDec e a
+            bufRcDec e
+    ipcUnlock bufLock
+
+// Undo my undelivered grant (ring full); never take another sender's grant.
+let bufReclaim (h: int) (ser: int) =
+    ipcLock bufLock
+    let e = bufCheck h
+    if not (kIsNull e) then
+        let me = bufMe ()
+        let g = bufHFind e ser me
+        if not (kIsNull g) then bufMoveRef e g me bufHeldKey |> ignore
+    ipcUnlock bufLock
+
+// Retirement drops all incoming grants. Release held references for a proc
+// that used explicit capabilities; preserve the legacy implicit hand-offs
+// of unconverted procs in audit mode.
+let private bufCapSweepOne (e: KPtr) (ser: int) (enforced: bool) =
+    let mutable i = bufEHolders e
+    let mutable prev = kptrNull
+    let mutable n = 0
+    let heldToo = enforced || (bufEnt e).Gen &&& bufFrozenBit <> 0
+    while i <> 0 do
+        let a = bufHR (i - 1)
+        i <- bufHNextOf a
+        if bufHSerial a = ser && (heldToo || bufPend a > 0) then
+            n <- n + bufHeld a + bufPend a
+            if kIsNull prev then bufESetHolders e i else bufHSetNext prev i
+            bufHFreeRec a
+        else prev <- a
+    if n > 0 then
+        if (bufEnt e).Refs = n then bufFreeLocked e
+        else bufRcAdd e (-n)
+    n
+
+let private bufRegionDrop i =
+    let mutable r = bufRegionRecord i
+    let backing = r.Backing
+    r.State <- 0
+    if r.Generation < bufScopedGenMask then
+        r.Next <- bufRegionFree
+        bufRegionFree <- i
+    bufRcDec (bufE backing)
+
+let mutable bufCapSwept = 0
+let bufCapSweep (ser: int) (enforced: bool) =
+    if not (kIsNull bufTable) && ser > 0 then
+        ipcLock bufLock
+        for i = 1 to bufRegionNext - 1 do
+            let r = bufRegionRecord i
+            if r.State <> 0 && (r.Receiver = ser || r.Issuer = ser) then bufRegionDrop i
+        let mutable i = 1
+        while i < bufNextIdx do
+            let e = bufE i
+            if (bufEnt e).Refs > 0 then
+                bufCapSwept <- bufCapSwept + bufCapSweepOne e ser (enforced || bufCapMode = 2 || bufIsPrivate e)
+            i <- i + 1
+        ipcUnlock bufLock
+
+// Spawn adoption: a copied BufRef in the child (serial ser) owns its own
+// reference, created from the spawner's.
+let bufAdoptFor (h: int) (ser: int) =
+    ipcLock bufLock
+    let e = bufCheck h
+    if not (kIsNull e) && not (bufIsPrivate e) && bufDestinationLive ser then
+        if not (kIsNull (bufHOwned e (bufMe ()))) || bufCapViolation 5 h e = 1 then
+            bufAddHeld e ser
+    ipcUnlock bufLock
+
+
+// Base of a contiguous buf (DMA, trusted native code). A scatter buf has
+// none: kptrNull (counted) -- use bufChunk* / bufPageAddr.
+let bufAddrPtr (h: int) : KPtr =
+    ipcLock bufLock
+    let e = bufCheck h
+    let addr =
+        if kIsNull e || bufCanUse e h = 0 then kptrNull
+        elif bufIsSg e = 1 then
+            bufSgAddrDenied <- bufSgAddrDenied + 1
+            kptrNull
+        else bufMemOf e
+    ipcUnlock bufLock
+    addr
 let bufCap (h: int) =
     let e = bufCheck h
-    if e = 0 then 0 else 4096 <<< ptrRead32 (e + 8)
+    if kIsNull e then 0 else bufCapPagesE e * 4096
 let bufLen (h: int) =
     let e = bufCheck h
-    if e = 0 then 0 else ptrRead32 (e + 16)
+    if kIsNull e then 0 else (bufEnt e).Len
 let bufRefs (h: int) =
     let e = bufCheck h
-    if e = 0 then 0 else ptrRead32 (e + 12)
+    if kIsNull e then 0 else (bufEnt e).Refs
 let bufSetLen (h: int) (n: int) =
+    ipcLock bufLock
     let e = bufCheck h
-    if e <> 0 then
-        let cap = 4096 <<< ptrRead32 (e + 8)
-        ptrWrite32 (e + 16) (if n < 0 then 0 elif n > cap then cap else n)
+    if not (kIsNull e) && bufCanUse e h = 1 then
+        let cap = bufCapPagesE e * 4096
+        let mutable b = bufEnt e
+        b.Len <- (if n < 0 then 0 elif n > cap then cap else n)
+    ipcUnlock bufLock
 
-// Address of [off, off+n) inside the buf, 0 when out of bounds.
-let bufAt (h: int) (off: int) (n: int) : int =
+// [off, off+n) in a scatter buf: kptrNull if it crosses a chunk end
+// (counted as oob; bulk ops go through bufSpan pieces instead).
+let mutable bufSgCross = 0
+let bufSgAt (e: KPtr) (off: int) (n: int) : KPtr =
+    let cs = 4096 <<< bufSgOrder
+    let ci = off / cs
+    let v = if ci < (bufEnt e).SgN then bufSgWord (bufMemOf e) ci else kptrNull
+    let within = off - ci * cs
+    if kIsNull v then kptrNull
+    elif within + n > (4096 <<< bufSgChunkOrder v) then
+        bufSgCross <- bufSgCross + 1
+        kptrNull
+    else kAdd (bufSgChunk v) (within * 1<bytes>)
+
+// [off, off+n) inside the buf, kptrNull when out of bounds.
+let bufAtPtr (h: int) (off: int) (n: int) : KPtr =
+    ipcLock bufLock
     let e = bufCheck h
-    if e = 0 then
-        bufBadHandle <- bufBadHandle + 1
-        0
-    elif off < 0 || n < 0 || off + n > (4096 <<< ptrRead32 (e + 8)) then
-        bufOob <- bufOob + 1
-        0
-    else ptrRead64 e + off
+    let addr =
+        if kIsNull e then
+            bufBadHandle <- bufBadHandle + 1
+            kptrNull
+        elif off < 0 || n < 0 || off > bufCapPagesE e * 4096 - n then
+            bufOob <- bufOob + 1
+            kptrNull
+        elif bufCanUse e h = 0 then kptrNull
+        elif bufIsSg e = 0 then kAdd (bufMemOf e) (off * 1<bytes>)
+        else bufSgAt e off n
+    ipcUnlock bufLock
+    addr
+
+// Contiguous bytes available at off (to the end of its chunk / the buf).
+let bufSpan (h: int) (off: int) : int =
+    ipcLock bufLock
+    let e = bufCheck h
+    let span =
+        if kIsNull e || off < 0 then 0
+        else
+            let cap = bufCapPagesE e * 4096
+            if off >= cap || bufCanUse e h = 0 then 0
+            elif bufIsSg e = 0 then cap - off
+            else
+                let cs = 4096 <<< bufSgOrder
+                let ci = off / cs
+                let v = bufSgWord (bufMemOf e) ci
+                let clen = 4096 <<< bufSgChunkOrder v
+                clen - (off - ci * cs)
+    ipcUnlock bufLock
+    span
+
+// Chunks of a buf (1 for a contiguous buf), their addresses and sizes, and
+// the physical page holding byte off (GPU / IOMMU mapping, ring-3 maps).
+let bufChunks (h: int) : int =
+    let e = bufCheck h
+    if kIsNull e then 0
+    elif bufIsSg e = 1 then (bufEnt e).SgN
+    else 1
+let bufChunkPtr (h: int) (i: int) : KPtr =
+    ipcLock bufLock
+    let e = bufCheck h
+    let addr =
+        if kIsNull e || bufCanUse e h = 0 then kptrNull
+        elif bufIsSg e = 0 then (if i = 0 then bufMemOf e else kptrNull)
+        elif i < 0 || i >= (bufEnt e).SgN then kptrNull
+        else bufSgChunk (bufSgWord (bufMemOf e) i)
+    ipcUnlock bufLock
+    addr
+let bufChunkBytes (h: int) (i: int) : int =
+    ipcLock bufLock
+    let e = bufCheck h
+    let size =
+        if kIsNull e || bufCanUse e h = 0 then 0
+        elif bufIsSg e = 0 then (if i = 0 then bufCapPagesE e * 4096 else 0)
+        elif i < 0 || i >= (bufEnt e).SgN then 0
+        else 4096 <<< bufSgChunkOrder (bufSgWord (bufMemOf e) i)
+    ipcUnlock bufLock
+    size
+let bufIsContig (h: int) : int =
+    let e = bufCheck h
+    if kIsNull e then 0 else 1 - bufIsSg e
+let bufPagePtr (h: int) (off: int) : KPtr = bufAtPtr h ((off / 4096) * 4096) 4096
+
+let private bufFrozenRange (h: int) (off: int<bytes>) (n: int<bytes>) =
+    ipcLock bufLock
+    let e = bufCheckFrozen h
+    let result =
+        if kIsNull e || off < 0<bytes> || n < 0<bytes> || off > (bufEnt e).Len * 1<bytes> - n ||
+           kIsNull (bufHFind e (bufMe ()) bufHeldKey) then kptrNull
+        else e
+    ipcUnlock bufLock
+    result
+
+// No pointer into a sealed buffer escapes. Its holder pins it until the
+// current process releases the grant or retires.
+let bufFrozenCopyOut (FrozenBuf h) (off: int<bytes>) (dst: KPtr) (n: int<bytes>) =
+    let e = bufFrozenRange h off n
+    if kIsNull e then false
+    else
+        let b = bufEnt e
+        if b.SgN = 0 then kCopy dst (kAdd b.Mem off) n
+        else
+            let chunkBytes = (4096 <<< bufSgOrder) * 1<bytes>
+            let mutable at = 0<bytes>
+            while at < n do
+                let start = off + at
+                let count = min (n - at) (chunkBytes - start % chunkBytes)
+                kCopy (kAdd dst at) (bufSgAt e (int start) (int count)) count
+                at <- at + count
+        true
+
+let bufFrozenRd8 (FrozenBuf h) (off: int<bytes>) =
+    let e = bufFrozenRange h off 1<bytes>
+    if kIsNull e then -1
+    else
+        let p = if bufIsSg e = 0 then kAdd (bufMemOf e) off else bufSgAt e (int off) 1
+        kRd8 p 0<bytes>
+
+let bufFrozenLength (FrozenBuf h) =
+    let e = bufFrozenRange h 0<bytes> 0<bytes>
+    if kIsNull e then -1 else (bufEnt e).Len
+
+// Bounded protocol strings only. Conversion allocates in the receiver's heap;
+// the held grant pins the source throughout, without exposing a writable alias.
+let bufFrozenText (FrozenBuf h) =
+    let e = bufFrozenRange h 0<bytes> 0<bytes>
+    if kIsNull e || (bufEnt e).Len > 4096 || bufIsSg e <> 0 then None
+    else Some (strFromBytes (bufMemOf e) ((bufEnt e).Len * 1<bytes>))
+
+// Trusted compiler output only. A frozen data grant alone is NOT executable.
+// Private generations never recycle; an old port cannot call a replacement.
+[<Struct>]
+type BoxImage = private BoxImage of FrozenBuf
+
+// RBX1: magic, byte length, entry, text end. The packer has already
+// resolved internal PC-relative references. Consume the builder on success.
+let boxSeal h =
+    let size = bufLen h
+    let p = if size < 17 || size > 2097152 || bufIsContig h <> 1 then kptrNull else bufAtPtr h 0 size
+    if kIsNull p || not (bufIsPrivate (bufCheck h)) ||
+       kRd32 p 0<bytes> <> 0x31584252 || kRd32 p 4<bytes> <> size ||
+       kRd32 p 8<bytes> < 16 || kRd32 p 8<bytes> >= kRd32 p 12<bytes> ||
+       kRd32 p 12<bytes> > size then None
+    else
+        let image = bufSeal h bufExecutableBit
+        if image = noFrozenBuf then None else Some (BoxImage image)
+
+let boxSend tx tag (BoxImage image) = bufFrozenSend4 tx tag 0 image 0
+
+let boxReceive rx handle =
+    let image = bufFrozenReceive rx handle
+    let e = bufFrozenRange handle 0<bytes> 16<bytes>
+    if image = noFrozenBuf then None
+    elif not (kIsNull e) && (bufEnt e).Gen &&& bufExecutableBit <> 0 then Some (BoxImage image)
+    else
+        bufFrozenRelease image
+        None
+
+let boxShare (BoxImage image) id = bufFrozenShare image id
+let boxReclaim (BoxImage image) id = bufFrozenReclaim image id
+let boxTake (BoxImage image) = bufFrozenTake image
+let boxRelease (BoxImage image) = bufFrozenRelease image
+
+let internal bufFrozenRefs (FrozenBuf h) =
+    ipcLock bufLock
+    let e = bufCheckFrozen h
+    let count = if kIsNull e then 0 else (bufEnt e).Refs
+    ipcUnlock bufLock
+    count
+
+let internal boxRefs (BoxImage image) = bufFrozenRefs image
+
+// The held grant pins the bytes until this process releases or retires.
+// No callbacks, suspension, heap objects or escaping native pointers.
+let boxCall (BoxImage (FrozenBuf h)) (word: int64) =
+    let e = bufFrozenRange h 0<bytes> 16<bytes>
+    if kIsNull e then None
+    else
+        let p = bufMemOf e
+        let ctx = rtHeapBlock () + 2048L
+        Raw.wr64 (ctx - 8L) word
+        Raw.wr64 (ctx + 48L) (ctx + rtCtxBytes)
+        Some (Raw.callRaw1 (int64 p + int64 (kRd32 p 8<bytes>)) ctx)
 
 let bufRd8 (h: int) (off: int) =
-    let a = bufAt h off 1
-    if a = 0 then 0 else ptrRead8 a
+    let a = bufAtPtr h off 1
+    if kIsNull a then 0 else kRd8 a 0<bytes>
 let bufRd32 (h: int) (off: int) =
-    let a = bufAt h off 4
-    if a = 0 then 0 else ptrRead32 a
+    let a = bufAtPtr h off 4
+    if kIsNull a then 0 else kRd32 a 0<bytes>
 let bufRd64 (h: int) (off: int) =
-    let a = bufAt h off 8
-    if a = 0 then 0 else ptrRead64 a
+    let a = bufAtPtr h off 8
+    if kIsNull a then 0 else int (kRd64 a 0<bytes>)
 let bufWr8 (h: int) (off: int) (v: int) =
-    let a = bufAt h off 1
-    if a <> 0 then ptrWrite8 a v
+    let a = bufAtPtr h off 1
+    if not (kIsNull a) then kWr8 a 0<bytes> v
 let bufWr32 (h: int) (off: int) (v: int) =
-    let a = bufAt h off 4
-    if a <> 0 then ptrWrite32 a v
+    let a = bufAtPtr h off 4
+    if not (kIsNull a) then kWr32 a 0<bytes> v
 let bufWr64 (h: int) (off: int) (v: int) =
-    let a = bufAt h off 8
-    if a <> 0 then ptrWrite64 a v
+    let a = bufAtPtr h off 8
+    if not (kIsNull a) then kWr64 a 0<bytes> (int64 v)
 
-// Raw copy (8 bytes at a time, byte tail). Counted: zero-copy paths prove
-// themselves by leaving bufCopiedBytes alone.
-let memCopy (dst: int) (src: int) (n: int) =
-    let n8 = n &&& ~~~7
-    let mutable i = 0
-    while i < n8 do
-        ptrWrite64 (dst + i) (ptrRead64 (src + i))
-        i <- i + 8
-    while i < n do
-        ptrWrite8 (dst + i) (ptrRead8 (src + i))
-        i <- i + 1
-
+// Copy n bytes buf -> buf, piece by piece across chunk ends. Returns n,
+// or 0 (nothing copied) when either range is out of bounds / not allowed.
 let bufCopy (dst: int) (doff: int) (src: int) (soff: int) (n: int) : int =
-    let d = bufAt dst doff n
-    let s = bufAt src soff n
-    if d = 0 || s = 0 then 0
+    let d0 = bufAtPtr dst doff 0
+    let s0 = bufAtPtr src soff 0
+    if n <= 0 || kIsNull d0 || kIsNull s0 || doff > bufCap dst - n || soff > bufCap src - n then 0
     else
-        memCopy d s n
+        let mutable done_ = 0
+        while done_ < n do
+            let ds = bufSpan dst (doff + done_)
+            let ss = bufSpan src (soff + done_)
+            let k0 = if ds < ss then ds else ss
+            let k = if k0 < n - done_ then k0 else n - done_
+            kCopy (bufAtPtr dst (doff + done_) k) (bufAtPtr src (soff + done_) k) (k * 1<bytes>)
+            done_ <- done_ + k
         bufCopiedBytes <- bufCopiedBytes + n
         bufCopies <- bufCopies + 1
         n
 
-let bufFill (h: int) (off: int) (n: int) (byteVal: int) =
-    let a = bufAt h off n
-    if a <> 0 then
-        let b = byteVal &&& 0xFF
+let bufFillRaw (a: KPtr) (n: int) (byteVal: int) =
+    if not (kIsNull a) then
+        let b = int64 (byteVal &&& 0xFF)
         let w2 = b ||| (b <<< 8)
         let w4 = w2 ||| (w2 <<< 16)
         let w = w4 ||| (w4 <<< 32)
         let n8 = n &&& ~~~7
         let mutable i = 0
         while i < n8 do
-            ptrWrite64 (a + i) w
+            kWr64 a (i * 1<bytes>) w
             i <- i + 8
         while i < n do
-            ptrWrite8 (a + i) b
+            kWr8 a (i * 1<bytes>) (byteVal &&& 0xFF)
             i <- i + 1
 
+let bufFill (h: int) (off: int) (n: int) (byteVal: int) =
+    if n > 0 && off >= 0 && off <= bufCap h - n && not (kIsNull (bufAtPtr h off 0)) then
+        let mutable done_ = 0
+        while done_ < n do
+            let sp = bufSpan h (off + done_)
+            let k = if sp < n - done_ then sp else n - done_
+            bufFillRaw (bufAtPtr h (off + done_) k) k byteVal
+            done_ <- done_ + k
+
+// Allocate a backing owner local to this proc. Never expose data from a
+// recycled run, including padding that a later bufSetLen could make visible.
+let bufAllocPrivate (length: int<bytes>) : int =
+    let h = bufAllocKind (int length) true
+    if h <> 0 then
+        for i = 0 to bufChunks h - 1 do
+            kZero (bufChunkPtr h i) (bufChunkBytes h i * 1<bytes>)
+    h
+
+let private bufRegionFits (size: int<bytes>) (off: int<bytes>) (n: int<bytes>) =
+    off >= 0<bytes> && n > 0<bytes> && off <= size - n
+
+let private bufRegionNew () =
+    if bufRegionFree <> 0 then
+        let i = bufRegionFree
+        bufRegionFree <- (bufRegionRecord i).Next
+        i
+    elif bufRegionNext < bufRegionSlots then
+        let i = bufRegionNext
+        bufRegionNext <- i + 1
+        i
+    else 0
+
+let private bufRegionIndex (h: int<bufregion>) =
+    let i = int h &&& 0xFFF
+    let gen = int h >>> 12
+    if gen <= bufRegionGenBit || gen > (bufRegionGenBit ||| bufScopedGenMask) ||
+       i <= 0 || i >= bufRegionNext then 0
+    else
+        let r = bufRegionRecord i
+        if r.State = 0 || r.Generation <> (gen &&& bufScopedGenMask) then 0 else i
+
+// Publish just the token. The queue owns no storage: retirement can revoke
+// pending grants even if their words were never read. The sender always
+// keeps its original backing reference; a failed enqueue creates no grant.
+let bufRegionSend (tx: SendEndpoint) (h: int) (off: int<bytes>) (n: int<bytes>)
+                  (access: int<bufrights>) : int<bufregion> =
+    if access < bufRegionRead || access > bufRegionReadWrite then 0<bufregion>
+    else
+        ipcLock bufLock
+        let e = bufCheck h
+        let me = bufMe ()
+        let mutable token = 0<bufregion>
+        if me > 0 && not (kIsNull e) && bufIsPrivate e && bufHeldBy e me &&
+           bufRegionFits ((bufEnt e).Len * 1<bytes>) off n then
+            let dest = endpointReceiverForSend tx
+            let channel = endpointSendChannel tx
+            if dest > 0 && channel <> 0L && bufDestinationLive dest then
+                let i = bufRegionNew ()
+                if i <> 0 then
+                    let mutable r = bufRegionRecord i
+                    r.Channel <- channel
+                    r.Issuer <- me
+                    r.Receiver <- dest
+                    r.Backing <- bufIdxOf e
+                    r.Offset <- off
+                    r.Length <- n
+                    r.Access <- access
+                    r.Generation <- r.Generation + 1
+                    r.State <- 1
+                    bufRcAdd e 1
+                    let wire = ((bufRegionGenBit ||| r.Generation) <<< 12) ||| i
+                    if endpointTrySendTo tx dest wire = 1 then token <- wire * 1<bufregion>
+                    else bufRegionDrop i
+        ipcUnlock bufLock
+        token
+
+// A token is importable only on its destination connection and only once.
+let bufRegionTake (rx: RecvEndpoint) (h: int<bufregion>) =
+    ipcLock bufLock
+    let i = bufRegionIndex h
+    let ok =
+        if i = 0 then false
+        else
+            let mutable r = bufRegionRecord i
+            if r.State <> 1 || r.Receiver <> bufMe () || r.Channel <> endpointRecvChannel rx then false
+            else
+                r.State <- 2
+                true
+    ipcUnlock bufLock
+    ok
+
+// Either the recipient declines/releases the grant or the original issuer
+// revokes it. The same lock protects data use and retirement on either death.
+let private bufRegionClose (h: int<bufregion>) (issuer: bool) =
+    ipcLock bufLock
+    let i = bufRegionIndex h
+    let ok =
+        if i = 0 then false
+        else
+            let r = bufRegionRecord i
+            let owner = if issuer then r.Issuer else r.Receiver
+            if owner <> bufMe () then false
+            else
+                bufRegionDrop i
+                true
+    ipcUnlock bufLock
+    ok
+
+let bufRegionRelease h = bufRegionClose h false
+let bufRegionRevoke h = bufRegionClose h true
+
+let private bufRegionSpan (e: KPtr) (off: int) =
+    if bufIsSg e = 0 then bufCapPagesE e * 4096 - off
+    else
+        let chunkSize = 4096 <<< bufSgOrder
+        let word = bufSgWord (bufMemOf e) (off / chunkSize)
+        (4096 <<< bufSgChunkOrder word) - (off % chunkSize)
+
+let private bufRegionAddr (e: KPtr) (off: int) (n: int) =
+    if bufIsSg e = 0 then kAdd (bufMemOf e) (off * 1<bytes>)
+    else bufSgAt e off n
+
+let private bufRegionCopy (h: int<bufregion>) (off: int<bytes>) (localBuf: int)
+                          (localOff: int<bytes>) (n: int<bytes>) (write: bool) =
+    ipcLock bufLock
+    let i = bufRegionIndex h
+    let mutable copied = 0<bytes>
+    if i <> 0 then
+        let r = bufRegionRecord i
+        let right = if write then bufRegionWrite else bufRegionRead
+        if r.State = 2 && r.Receiver = bufMe () && (int r.Access &&& int right) <> 0 &&
+           bufRegionFits r.Length off n then
+            let local = bufCheck localBuf
+            if not (kIsNull local) && bufHeldBy local (bufMe ()) &&
+               bufRegionFits ((bufEnt local).Len * 1<bytes>) localOff n then
+                let remote = bufE r.Backing
+                let remoteOff = r.Offset + off
+                // Overlap is not supported by kCopy; do not partially copy.
+                if remote <> local || remoteOff >= localOff + n || localOff >= remoteOff + n then
+                    while copied < n do
+                        let ro = int (remoteOff + copied)
+                        let lo = int (localOff + copied)
+                        let count = min (int (n - copied)) (min (bufRegionSpan remote ro) (bufRegionSpan local lo))
+                        let ra = bufRegionAddr remote ro count
+                        let la = bufRegionAddr local lo count
+                        if write then kCopy ra la (count * 1<bytes>)
+                        else kCopy la ra (count * 1<bytes>)
+                        copied <- copied + count * 1<bytes>
+                    bufCopiedBytes <- bufCopiedBytes + int n
+                    bufCopies <- bufCopies + 1
+    ipcUnlock bufLock
+    copied
+
+let bufRegionCopyOut h off localBuf localOff n = bufRegionCopy h off localBuf localOff n false
+let bufRegionCopyIn h off localBuf localOff n = bufRegionCopy h off localBuf localOff n true
+
 // --- GC'd owners -------------------------------------------------------------
-// A BufRef is a tiny heap object owning one reference. Its cleaner callback
-// is a raw 32-byte cell outside every heap, shaped like a closure:
-// [0][stub][next][handle]. The stub is raw code (the collector calls it from
-// inside the allocation slow path, where F# must not run): it only links the
-// cell onto the proc's pending-release list (ctx+bufPendOff). F# drains the
-// list at safe points (bufDrainReleases: sync, yield, exit), releasing the
-// handles. Registering allocates nothing on the GC heap, so it can be done
-// for a child's heap at spawn time too.
+// A BufRef is a tiny heap object owning one reference, through an rt cleaner
+// (kind bufKind, token = the handle): when the BufRef dies or its proc exits,
+// rt runs bufRelease at the proc's next safe point. Spawn's graph copy adopts
+// a copied BufRef: bufKind's adopt gives the child its own reference.
 
 [<NoEquality; NoComparison>]
 type BufRef = { BufH: int }
 
-[<Literal>]
-let bufPendOff = 2384        // ctx+2048+336: pending-release list head
-let mutable bufCellCode = 0  // stub address
-let mutable bufCellFree = 0
-let mutable bufCellsLive = 0
-let mutable bufRefTypeId = -1
-let mutable bufDrained = 0
+let bufRefMake (h: int) : BufRef = { BufH = h }
 
-// stub: mov rax,[r14+bufPendOff]; mov [rdi+16],rax; mov [r14+bufPendOff],rdi;
-//       xor eax,eax; ret
-let bufCellInit () =
-    if bufCellCode = 0 then
-        let pg = pageAlloc ()
-        if pg <> 0 then
-            let code = [| 0x49; 0x8B; 0x86; 0x50; 0x09; 0x00; 0x00;
-                          0x48; 0x89; 0x47; 0x10;
-                          0x49; 0x89; 0xBE; 0x50; 0x09; 0x00; 0x00;
-                          0x31; 0xC0; 0xC3 |]
-            let mutable i = 0
-            while i < Array.length code do
-                ptrWrite8 (pg + i) code.[i]
-                i <- i + 1
-            let r = { BufH = 0 }
-            bufRefTypeId <- ptrRead16 (objAddr r + 5)
-            bufCellCode <- pg
-
-// Release every handle whose BufRef died (or whose proc is exiting).
-let bufDrainReleases () =
-    let ctx = ctxSelfAddr ()
-    let mutable c = ptrRead64 (ctx + bufPendOff)
-    ptrWrite64 (ctx + bufPendOff) 0
-    while c <> 0 do
-        let nx = ptrRead64 (c + 16)
-        bufRelease (ptrRead64 (c + 24))
-        spinLock bufLock
-        ptrWrite64 c bufCellFree
-        bufCellFree <- c
-        bufCellsLive <- bufCellsLive - 1
-        spinUnlock bufLock
-        bufDrained <- bufDrained + 1
-        c <- nx
-
-let bufCellGet (h: int) : int =
-    spinLock bufLock
-    if bufCellFree = 0 then
-        let pg = pageAlloc ()
-        if pg <> 0 then
-            let mutable i = 0
-            while i < 4096 do
-                ptrWrite64 (pg + i) bufCellFree
-                bufCellFree <- pg + i
-                i <- i + 32
-    let c = bufCellFree
-    if c <> 0 then
-        bufCellFree <- ptrRead64 c
-        ptrWrite64 c 0
-        ptrWrite64 (c + 8) bufCellCode
-        ptrWrite64 (c + 16) 0
-        ptrWrite64 (c + 24) h
-        bufCellsLive <- bufCellsLive + 1
-    spinUnlock bufLock
-    c
-
-// Append (obj, cell) to the cleaner table of the proc whose ctx is `ctx`.
-let bufCleanerAdd (ctx: int) (obj: int) (h: int) : int =
-    let tb = ptrRead64 (ctx + ctxCleanerTableBase)
-    let n = ptrRead64 (ctx + ctxCleanerTableCount)
-    if tb = 0 || n >= ptrRead64 (ctx + ctxCleanerTableCap) || bufCellCode = 0 then 0
-    else
-        let c = bufCellGet h
-        if c = 0 then 0
-        else
-            ptrWrite64 (tb + n * 16) obj
-            ptrWrite64 (tb + n * 16 + 8) c
-            ptrWrite64 (ctx + ctxCleanerTableCount) (n + 1)
-            1
+// The native cleaner table needs pages. Register after pageInit, before the first spawn.
+let bufRegisterKind () =
+    cleanerKindWithAdopt
+        (fun t ->
+            gcPressureAdd (-(int64 (bufCap (int t))) * 1L<bytes>)
+            bufRelease (int t))
+        (fun t child ->
+            bufAdoptFor (int t) (ipcSerialOfPid (int child))
+            // Spawn adopts before the child's heap block is installed.
+            let b = procBlockOf child
+            kWr64 b 96<bytes> (kRd64 b 96<bytes> + int64 (bufCap (int t))))
+let mutable bufKind = { Kind = -1 }
+let ipcInit () =
+    ringTabInit ()
+    msgTabInit ()
+    bufInit ()
+    if kIsNull ringTab || kIsNull msgTab || kIsNull bufTable then kernelPanic "IPC tables"
+    msgAllocLock <- kAdd msgMeta 2048<bytes>
+    if bufKind.Kind < 0 then bufKind <- bufRegisterKind ()
 
 let mutable bufHoldFails = 0
 
 // Take ownership of one reference of h. If the proc's cleaner table is full
 // the reference cannot be tracked: count it (bufHoldFails) so leaks show.
 let bufHold (h: int) : BufRef =
-    if bufCellCode = 0 then bufCellInit ()
-    let r = { BufH = h }
-    if bufCleanerAdd (ctxSelfAddr ()) (objAddr r) h = 0 then
+    let r = bufRefMake h
+    if not (cleanerAdd r bufKind (int64 h)) then
         bufHoldFails <- bufHoldFails + 1
+    else
+        gcPressureAdd (int64 (bufCap h) * 1L<bytes>)
     r
 
 let bufOwn (bytes: int) : BufRef =
@@ -569,21 +3050,18 @@ let bufOwn (bytes: int) : BufRef =
 
 // Return every pooled run to the page allocator (leak checks, low memory).
 let bufPoolDrain () =
-    spinLock bufLock
+    ipcLock bufLock
     let mutable o = 0
     while o < bufOrders do
-        let mutable head = ptrRead64 (bufPool + o * 8)
-        while head <> 0 do
-            let nx = ptrRead64 head
-            let mutable i = 0
-            while i < (1 <<< o) do
-                pageFree (head + i * 4096)
-                i <- i + 1
+        let mutable head = bufPoolHead o
+        while not (kIsNull head) do
+            let nx = kRdPtr head 0<bytes>
+            bufPagesFree head (1 <<< o)
             head <- nx
-        ptrWrite64 (bufPool + o * 8) 0
-        ptrWrite64 (bufPool + 128 + o * 8) 0
+        bufPoolSetHead o kptrNull
+        bufPoolSetCount o 0
         o <- o + 1
-    spinUnlock bufLock
+    ipcUnlock bufLock
 
 let bufStatsPrint () =
     putS "[BUF] live="
@@ -599,7 +3077,7 @@ let bufStatsPrint () =
     putS " page-allocs="
     putd bufPageAllocs
     putS " cells="
-    putd bufCellsLive
+    putd (gcCleanersLiveAll ())
     putS " copied="
     putd bufCopiedBytes
     putS " bad="
@@ -609,6 +3087,27 @@ let bufStatsPrint () =
     putS " holdfail="
     putd bufHoldFails
     nl ()
+    putS "[BUFCAP] mode="
+    putS (if bufCapMode = 2 then "enforce" else "audit")
+    putS " implicit="
+    putd bufCapImplicit
+    putS " denied="
+    putd bufCapDenied
+    putS " strict="
+    putd bufCapStrictEv
+    putS " bearer="
+    putd bufCapBearer
+    putS " sg-bufs="
+    putd bufSgAllocs
+    putS " sg-cross="
+    putd bufSgCross
+    putS " swept="
+    putd bufCapSwept
+    putS " holders="
+    putd bufHLive
+    putS " holder-fails="
+    putd bufHFails
+    nl ()
 
 // --- ring-3 mapping ------------------------------------------------------------
 // Map a buf's pages into a user PML4 at va (4 KiB aligned) with U/S=1 and
@@ -617,663 +3116,52 @@ let bufStatsPrint () =
 // The buf must stay referenced while mapped (hold one ref for the mapping;
 // bufUnmapUser clears the PTEs, then release).
 
-let bufPtEnsure (entryAddr: int) : int =
-    let e = ptrRead64 entryAddr
-    if e &&& 1 = 1 then ((e &&& ((1 <<< 52) - 1)) >>> 12) <<< 12
+// A user page-table entry: present | writable | user, table memory zeroed.
+let bufPtUser = 7L
+
+let bufPtEnsure (entry: KPtr) : KPtr =
+    let e = kRd64 entry 0<bytes>
+    if e &&& 1L = 1L then kvaOfPaddr ((((e &&& ((1L <<< 52) - 1L)) >>> 12) <<< 12) * 1L<paddr>)
     else
-        let p = pageAllocContiguous 1
-        if p <> 0 then
-            memzero p 4096
-            ptrWrite64 entryAddr (p ||| 7)
+        let p = pageAllocK ()
+        if not (kIsNull p) then
+            kZero p pageBytes
+            kWr64 entry 0<bytes> (int64 (paddrOfKva p) ||| bufPtUser)
         p
 
-let bufPteAddr (pml4: int) (va: int) : int =
-    let pdpt = bufPtEnsure (pml4 + ((va >>> 39) &&& 0x1FF) * 8)
-    if pdpt = 0 then 0
-    else
-        let pd = bufPtEnsure (pdpt + ((va >>> 30) &&& 0x1FF) * 8)
-        if pd = 0 then 0
-        else
-            let pt = bufPtEnsure (pd + ((va >>> 21) &&& 0x1FF) * 8)
-            if pt = 0 then 0 else pt + ((va >>> 12) &&& 0x1FF) * 8
+let bufPtSlot (table: KPtr) (va: int64) (shift: int) : KPtr =
+    kAdd table (int ((va >>> shift) &&& 0x1FFL) * 8<bytes>)
 
-let bufMapUser (pml4: int) (h: int) (va: int) (writable: int) : int =
-    let a = bufAddr h
-    if a = 0 || pml4 = 0 then 0
+let bufPtePtr (pml4: KPtr) (va: int64) : KPtr =
+    let pdpt = bufPtEnsure (bufPtSlot pml4 va 39)
+    if kIsNull pdpt then kptrNull
+    else
+        let pd = bufPtEnsure (bufPtSlot pdpt va 30)
+        if kIsNull pd then kptrNull
+        else
+            let pt = bufPtEnsure (bufPtSlot pd va 21)
+            if kIsNull pt then kptrNull else bufPtSlot pt va 12
+
+let bufMapUser (root: KPtr) (h: int) (va: int64) (writable: int) : int =
+    let a = bufPagePtr h 0
+    if kIsNull a || kIsNull root then 0
     else
         let pages = bufCap h / 4096
-        let flags = if writable = 1 then 7 else 5
+        let flags = if writable = 1 then 7L else 5L
         let mutable i = 0
         while i < pages do
-            let pte = bufPteAddr pml4 (va + i * 4096)
-            if pte <> 0 then ptrWrite64 pte ((a + i * 4096) ||| flags)
+            let pte = bufPtePtr root (va + int64 (i * 4096))
+            if not (kIsNull pte) then kWr64 pte 0<bytes> (int64 (paddrOfKva (bufPagePtr h (i * 4096))) ||| flags)
             i <- i + 1
         pages
 
-let bufUnmapUser (pml4: int) (va: int) (pages: int) =
+let bufUnmapUser (root: KPtr) (va: int64) (pages: int) =
     let mutable i = 0
     while i < pages do
-        let pte = bufPteAddr pml4 (va + i * 4096)
-        if pte <> 0 then ptrWrite64 pte 0
+        let pte = bufPtePtr root (va + int64 (i * 4096))
+        if not (kIsNull pte) then kWr64 pte 0<bytes> 0L
         i <- i + 1
-    cpuWriteCr3 (cpuReadCr3 ())
+    pageTlbFlushAll ()
 
-
-// ============================================================================
-// Per-process GC heaps: sizing, growth, pause stats (track M)
-// ============================================================================
-// A spawned proc's ctx page (4 KiB) only uses its first 224 bytes for the
-// compiler's runtime context; bytes 2048.. hold this section's per-process
-// state and 3072..4095 a ring of the last 128 collections.
-//
-// The proc's GC trampoline (ctx+72) is gcShimCode (raw x86, no F#, no heap):
-// it times the real collector with RDTSC and records each collection as one
-// 64-bit sample  idle<<63 | live<<32 | ticks  in the ring. Everything else
-// (stats, budgets, growth decisions, freeing retired semispaces) runs in F#
-// at safe points: when the proc blocks (sync) or yields (gcSafePoint).
-//
-// Growth: the policy keeps live <= 1/2 of a semispace by preparing a bigger
-// pair (gcGrowPrep: the next collection copies into a 2x to-space, the shim
-// then swaps in a matching 2x to-space). For bursts between safe points it
-// also keeps a reserve pair (2x): if an allocation still does not fit right
-// after a collection (no progress), the shim switches to the reserve on its
-// own and collects again. No reserve (cap reached / no memory) = trap with
-// ctx GC-active set: the panic screen says "GC heap exhausted".
-//
-// The collector traps when *everything* in from-space survives (it cannot
-// tell a full to-space from a grown one), so the shim first bumps the alloc
-// pointer over a 16-byte dead gap (allocEnd is kept 16 bytes short).
-//
-// Rule: GC heaps hold structure (records, DUs, lists, closures, small
-// strings). Bulk data lives in bufs (below). gcBigLimit flags violations:
-// survivors larger than the limit are counted per proc (gstBigCount/Max).
-
-[<Literal>]
-let gstBase = 2048
-[<Literal>]
-let gstCount = 0
-[<Literal>]
-let gstTotal = 8
-[<Literal>]
-let gstMax = 16
-[<Literal>]
-let gstLastLive = 24
-[<Literal>]
-let gstMaxLive = 32
-[<Literal>]
-let gstGrows = 40
-[<Literal>]
-let gstSmId = 48
-[<Literal>]
-let gstRbp = 56
-[<Literal>]
-let gstPostAp = 64
-[<Literal>]
-let gstLastPause = 72
-[<Literal>]
-let gstMaxSize = 80
-[<Literal>]
-let gstAllocTotal = 88
-[<Literal>]
-let gstIdle = 96
-[<Literal>]
-let gstPid = 104
-[<Literal>]
-let gstShrinks = 112
-[<Literal>]
-let gstHookOn = 120
-[<Literal>]
-let gstPendA = 128
-[<Literal>]
-let gstPendB = 136
-[<Literal>]
-let gstOldSize = 144
-[<Literal>]
-let gstHotCount = 152
-[<Literal>]
-let gstHotMax = 160
-[<Literal>]
-let gstBigCount = 168
-[<Literal>]
-let gstBigMax = 176
-[<Literal>]
-let gstBigKind = 184
-[<Literal>]
-let gstStartSize = 192
-[<Literal>]
-let gstHotTotal = 200
-[<Literal>]
-let gstBudget = 208      // pause budget in TSC ticks (0 = none)
-[<Literal>]
-let gstOver = 216        // collections that exceeded the budget
-[<Literal>]
-let gstLiveSum = 224     // sum of live bytes over all collections
-[<Literal>]
-let gstLiveWarn = 232    // live set exceeded what the budget allows (count)
-[<Literal>]
-let gstIdleDiv = 240     // idle-collect when used > size / gstIdleDiv
-[<Literal>]
-let gstStackPages = 248  // (proc.fs)
-[<Literal>]
-let gstAcct = 256        // samples accounted so far
-[<Literal>]
-let gstIdleF = 264       // shim: 1 = idle entry
-[<Literal>]
-let gstRaw = 272         // shim: collections recorded
-[<Literal>]
-let gstRet1 = 280        // shim: retired from-space (gstOldSize bytes)
-[<Literal>]
-let gstRet2 = 288        // shim: retired to-space (gstOldSize bytes)
-[<Literal>]
-let gstResA = 296        // reserve pair for no-progress growth
-[<Literal>]
-let gstResB = 304
-[<Literal>]
-let gstResSize = 312
-[<Literal>]
-let gstNoProg = 320      // shim: reserve used (no-progress growth)
-[<Literal>]
-let gstPauseTotalAll = 328
-[<Literal>]
-let gstRetN = 392        // shim: retired regions queued (addr, bytes) x 4 at gstRetQ
-[<Literal>]
-let gstRetQ = 400
-[<Literal>]
-let gstSamples = 1024    // 128 x 8 bytes
-[<Literal>]
-let gcGap = 16
-[<Literal>]
-let gcShimEntryB = 16
-
-// Default semispace for spawn (0 = this). 256 KiB until the compiler stops
-// scanning stale caller-frame slots (K); then 16 KiB (small heaps grow on
-// demand: see gcPolicy). spawnWith takes an explicit size.
-let mutable gcMinHeapBytes = 262144
-let mutable gcMaxHeapBytes = 16 * 1048576   // growth cap per semispace
-let mutable gcReserveMax = 1048576          // keep a reserve pair up to this semispace size
-let mutable gcBigLimit = 4096               // "bulk data in a GC heap" detector (0 = off)
-let mutable gcShimPage = 0
-let mutable gcCheneyAddr = 0
-// Track M demo/benchmark entry (os/mbench.fs sets it when linked; the kernel
-// calls it once after spawning the drivers).
-let mutable mprocHook : unit -> unit = fun () -> ()
-
-let gcShimCode = [| 0x49; 0xC7; 0x86; 0x08; 0x09; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0xE9; 0x1E; 0x00; 0x00; 0x00; 0x49; 0xC7; 0x86; 0x08; 0x09; 0x00; 0x00; 0x01; 0x00; 0x00; 0x00; 0x48; 0xC7; 0xC7; 0xFF; 0xFF; 0xFF; 0xFF; 0x49; 0x8B; 0xB6; 0x38; 0x08; 0x00; 0x00; 0xE9; 0x00; 0x00; 0x00; 0x00; 0x53; 0x41; 0x55; 0x41; 0x57; 0x48; 0x89; 0xFB; 0x49; 0x89; 0xF5; 0x49; 0x83; 0xBE; 0x08; 0x09; 0x00; 0x00; 0x00; 0x0F; 0x85; 0xD1; 0x00; 0x00; 0x00; 0x49; 0x83; 0xBE; 0x10; 0x09; 0x00; 0x00; 0x00; 0x0F; 0x84; 0xC3; 0x00; 0x00; 0x00; 0x49; 0x8B; 0x86; 0x00; 0x00; 0x00; 0x00; 0x49; 0x3B; 0x86; 0x40; 0x08; 0x00; 0x00; 0x0F; 0x85; 0xAF; 0x00; 0x00; 0x00; 0x49; 0x83; 0xBE; 0x80; 0x08; 0x00; 0x00; 0x00; 0x0F; 0x85; 0xA1; 0x00; 0x00; 0x00; 0x49; 0x83; 0xBE; 0x28; 0x09; 0x00; 0x00; 0x00; 0x0F; 0x84; 0x9C; 0x01; 0x00; 0x00; 0x49; 0x83; 0xBE; 0x88; 0x09; 0x00; 0x00; 0x02; 0x0F; 0x8F; 0x8E; 0x01; 0x00; 0x00; 0x49; 0x8B; 0x8E; 0x18; 0x00; 0x00; 0x00; 0x49; 0x8B; 0x86; 0x20; 0x00; 0x00; 0x00; 0x49; 0x89; 0x86; 0x90; 0x08; 0x00; 0x00; 0x49; 0x8B; 0x96; 0x88; 0x09; 0x00; 0x00; 0x48; 0xC1; 0xE2; 0x04; 0x49; 0x89; 0x8C; 0x16; 0x90; 0x09; 0x00; 0x00; 0x49; 0x89; 0x84; 0x16; 0x98; 0x09; 0x00; 0x00; 0x49; 0xFF; 0x86; 0x88; 0x09; 0x00; 0x00; 0x49; 0x8B; 0x86; 0x28; 0x09; 0x00; 0x00; 0x49; 0x89; 0x86; 0x18; 0x00; 0x00; 0x00; 0x49; 0x89; 0x86; 0x80; 0x08; 0x00; 0x00; 0x49; 0x8B; 0x8E; 0x30; 0x09; 0x00; 0x00; 0x49; 0x89; 0x8E; 0x88; 0x08; 0x00; 0x00; 0x49; 0x8B; 0x8E; 0x38; 0x09; 0x00; 0x00; 0x49; 0x89; 0x8E; 0x20; 0x00; 0x00; 0x00; 0x49; 0xC7; 0x86; 0x28; 0x09; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x49; 0xC7; 0x86; 0x30; 0x09; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x49; 0xFF; 0x86; 0x40; 0x09; 0x00; 0x00; 0x49; 0x83; 0x06; 0x10; 0x0F; 0x31; 0x48; 0xC1; 0xE2; 0x20; 0x48; 0x09; 0xD0; 0x49; 0x89; 0xC7; 0x48; 0x89; 0xDF; 0x4C; 0x89; 0xEE; 0x48; 0xB8; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0xFF; 0xD0; 0x48; 0x89; 0xC3; 0x0F; 0x31; 0x48; 0xC1; 0xE2; 0x20; 0x48; 0x09; 0xD0; 0x4C; 0x29; 0xF8; 0x49; 0x89; 0xC7; 0x49; 0x8B; 0x86; 0x80; 0x08; 0x00; 0x00; 0x48; 0x85; 0xC0; 0x0F; 0x84; 0x5E; 0x00; 0x00; 0x00; 0x49; 0x3B; 0x46; 0x10; 0x0F; 0x85; 0x54; 0x00; 0x00; 0x00; 0x49; 0x8B; 0x8E; 0x18; 0x00; 0x00; 0x00; 0x49; 0x8B; 0x86; 0x90; 0x08; 0x00; 0x00; 0x49; 0x8B; 0x96; 0x88; 0x09; 0x00; 0x00; 0x48; 0xC1; 0xE2; 0x04; 0x49; 0x89; 0x8C; 0x16; 0x90; 0x09; 0x00; 0x00; 0x49; 0x89; 0x84; 0x16; 0x98; 0x09; 0x00; 0x00; 0x49; 0xFF; 0x86; 0x88; 0x09; 0x00; 0x00; 0x49; 0x8B; 0x8E; 0x88; 0x08; 0x00; 0x00; 0x49; 0x89; 0x8E; 0x18; 0x00; 0x00; 0x00; 0x49; 0xC7; 0x86; 0x80; 0x08; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x49; 0xC7; 0x86; 0x88; 0x08; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x49; 0x8B; 0x86; 0x10; 0x00; 0x00; 0x00; 0x49; 0x03; 0x46; 0x20; 0x48; 0x83; 0xE8; 0x10; 0x49; 0x89; 0x86; 0x08; 0x00; 0x00; 0x00; 0x49; 0x8B; 0x86; 0x00; 0x00; 0x00; 0x00; 0x49; 0x89; 0x86; 0x40; 0x08; 0x00; 0x00; 0x44; 0x89; 0xF8; 0x48; 0x89; 0xD9; 0x48; 0xC1; 0xE1; 0x20; 0x48; 0x09; 0xC8; 0x49; 0x8B; 0x8E; 0x08; 0x09; 0x00; 0x00; 0x48; 0xC1; 0xE1; 0x3F; 0x48; 0x09; 0xC8; 0x49; 0x8B; 0x96; 0x10; 0x09; 0x00; 0x00; 0x48; 0x89; 0xD1; 0x81; 0xE1; 0x7F; 0x00; 0x00; 0x00; 0x49; 0x89; 0x84; 0xCE; 0x00; 0x0C; 0x00; 0x00; 0x48; 0xFF; 0xC2; 0x49; 0x89; 0x96; 0x10; 0x09; 0x00; 0x00; 0x41; 0x5F; 0x41; 0x5D; 0x5B; 0xC3; 0x49; 0xC7; 0x86; 0xA0; 0x00; 0x00; 0x00; 0x01; 0x00; 0x00; 0x00; 0x0F; 0x0B |]
-
-let gcStatAt (ctx: int) (off: int) = ptrRead64 (ctx + gstBase + off)
-let gcStatSetAt (ctx: int) (off: int) (v: int) = ptrWrite64 (ctx + gstBase + off) v
-let gcStatAddAt (ctx: int) (off: int) (v: int) = gcStatSetAt ctx off (gcStatAt ctx off + v)
-
-let gcFreeRegion (addr: int) (bytes: int) =
-    if addr <> 0 then
-        let mutable i = 0
-        while i < bytes do
-            pageFree (addr + i)
-            i <- i + 4096
-
-// The real collector: gcRealCollector (base.fs; set by panicInit before the
-// kernel's own ctx+72 becomes a UD2 stub: PID 0 never collects). Falls back
-// to ctx+72 for images that still have the collector there.
-// Shim page: +0 code (entry A = slow path, +16 entry B = idle), +1024 fake
-// closure [0][entry B] for callRaw0, +1056 fake closure [0][rbp stub],
-// +1088 rbp stub (mov rax, rbp; ret).
-let gcHeapInit () =
-    gcCheneyAddr <- if gcRealCollector <> 0 then gcRealCollector else ctxRead64 ctxGcTrampoline
-    if gcCheneyAddr <> 0 && gcShimPage = 0 then
-        let pg = pageAllocContiguous 1
-        if pg <> 0 then
-            memzero pg 4096
-            let code = gcShimCode
-            let mutable i = 0
-            while i < Array.length code do
-                ptrWrite8 (pg + i) code.[i]
-                i <- i + 1
-            ptrWrite64 (pg + 304) gcCheneyAddr      // movabs rax, collector
-            ptrWrite64 (pg + 1032) (pg + gcShimEntryB)
-            ptrWrite64 (pg + 1064) (pg + 1088)
-            ptrWrite8 (pg + 1088) 0x48
-            ptrWrite8 (pg + 1089) 0x89
-            ptrWrite8 (pg + 1090) 0xE8
-            ptrWrite8 (pg + 1091) 0xC3
-            gcShimPage <- pg
-
-// --- accounting (F#, at safe points) ----------------------------------------
-
-// Cost model for pause budgets: collection cycles per live byte, x256,
-// measured from every collection with a non-trivial live set.
-let mutable gcCostTsc = 0
-let mutable gcCostLive = 0
-let gcCyclesPerLiveByteX256 () =
-    if gcCostLive > 0 then (gcCostTsc * 256) / gcCostLive else 0
-// Largest live set (bytes) whose collection fits `budget` TSC ticks.
-let gcMaxLiveFor (budget: int) =
-    let c = gcCyclesPerLiveByteX256 ()
-    if c > 0 then (budget * 256) / c else 0
-
-let gcAccountOne (ctx: int) (smp: int) =
-    let dt = smp &&& ((1 <<< 32) - 1)
-    let live = (smp >>> 32) &&& 0x7FFFFFFF
-    let idle = (smp >>> 63) &&& 1
-    gcStatAddAt ctx gstCount 1
-    gcStatAddAt ctx gstTotal dt
-    gcStatSetAt ctx gstLastPause dt
-    gcStatSetAt ctx gstLastLive live
-    gcStatAddAt ctx gstLiveSum live
-    if dt > gcStatAt ctx gstMax then gcStatSetAt ctx gstMax dt
-    if live > gcStatAt ctx gstMaxLive then gcStatSetAt ctx gstMaxLive live
-    if idle = 1 then gcStatAddAt ctx gstIdle 1
-    else
-        gcStatAddAt ctx gstHotCount 1
-        gcStatAddAt ctx gstHotTotal dt
-        if dt > gcStatAt ctx gstHotMax then gcStatSetAt ctx gstHotMax dt
-    if live >= 1024 then
-        gcCostTsc <- gcCostTsc + dt
-        gcCostLive <- gcCostLive + live
-    let b = gcStatAt ctx gstBudget
-    if b > 0 then
-        if dt > b then gcStatAddAt ctx gstOver 1
-        let m = gcMaxLiveFor b
-        if m > 0 && live > m then gcStatAddAt ctx gstLiveWarn 1
-
-let gcAccount (ctx: int) =
-    let raw = gcStatAt ctx gstRaw
-    let mutable a = gcStatAt ctx gstAcct
-    if raw - a > 128 then a <- raw - 128
-    while a < raw do
-        gcAccountOne ctx (ptrRead64 (ctx + gstBase + gstSamples + (a &&& 127) * 8))
-        a <- a + 1
-    gcStatSetAt ctx gstAcct raw
-
-// --- bulk-data detector: walk survivors [from, allocPtr) ---------------------
-
-// Same rules as the runtime's objectSizeAt (slot count 0xFFFF = big
-// array/string: the real count is in slot 0).
-let gcObjSize (a: int) =
-    let kind = ptrRead8 a
-    let slots0 = ptrRead16 (a + 2)
-    let slots =
-        if slots0 <> 0xFFFF then slots0
-        elif kind = 3 then 1 + ptrRead64 (a + 8)
-        elif kind = 4 then ptrRead64 (a + 8)
-        else slots0
-    if kind = 4 then 16 + ((slots + 8) &&& ~~~7)
-    else
-        let raw = 8 + slots * 8
-        if raw < 16 then 16 else raw
-
-let gcBigScan (ctx: int) =
-    let lim = gcBigLimit
-    if lim > 0 then
-        let mutable p = ptrRead64 (ctx + ctxYoungFromBase)
-        let e = gcStatAt ctx gstPostAp
-        while p < e do
-            let sz = gcObjSize p
-            if sz > lim then
-                gcStatAddAt ctx gstBigCount 1
-                if sz > gcStatAt ctx gstBigMax then
-                    gcStatSetAt ctx gstBigMax sz
-                    gcStatSetAt ctx gstBigKind (ptrRead8 p)
-            p <- p + sz
-
-// --- growth policy (F#, between collections) ------------------------------------
-
-let gcFreeRetired (ctx: int) =
-    let n = gcStatAt ctx gstRetN
-    let mutable i = 0
-    while i < n do
-        gcFreeRegion (gcStatAt ctx (gstRetQ + i * 16)) (gcStatAt ctx (gstRetQ + i * 16 + 8))
-        i <- i + 1
-    gcStatSetAt ctx gstRetN 0
-
-let gcAllocPair (ctx: int) (size: int) : int =
-    let a = pageAllocContiguous (size / 4096)
-    if a = 0 then 0
-    else
-        let b = pageAllocContiguous (size / 4096)
-        if b = 0 then
-            gcFreeRegion a size
-            0
-        else
-            gcStatSetAt ctx gstResA a
-            gcStatSetAt ctx gstResB b
-            gcStatSetAt ctx gstResSize size
-            1
-
-let gcDropReserve (ctx: int) =
-    let sz = gcStatAt ctx gstResSize
-    gcFreeRegion (gcStatAt ctx gstResA) sz
-    gcFreeRegion (gcStatAt ctx gstResB) sz
-    gcStatSetAt ctx gstResA 0
-    gcStatSetAt ctx gstResB 0
-    gcStatSetAt ctx gstResSize 0
-
-// Keep a reserve pair of twice the current semispace (small heaps only).
-let gcEnsureReserve (ctx: int) =
-    let size = ptrRead64 (ctx + ctxYoungSize)
-    let want = size * 2
-    if gcStatAt ctx gstResA <> 0 && gcStatAt ctx gstResSize <> want then gcDropReserve ctx
-    if gcStatAt ctx gstResA = 0 && want <= gcMaxHeapBytes && size <= gcReserveMax then
-        let _ = gcAllocPair ctx want
-        ()
-
-// Make the next collection copy into a fresh semispace of newSize (grow or
-// shrink): pair A/B allocated, current to-space freed (unused between
-// collections), to-space := A. The shim swaps in B after that collection.
-let gcResizePrep (ctx: int) (newSize: int) : int =
-    if gcStatAt ctx gstPendA <> 0 then 0
-    else
-        let a = pageAllocContiguous (newSize / 4096)
-        if a = 0 then 0
-        else
-            let b = pageAllocContiguous (newSize / 4096)
-            if b = 0 then
-                gcFreeRegion a newSize
-                0
-            else
-                let oldSize = ptrRead64 (ctx + ctxYoungSize)
-                gcFreeRegion (ptrRead64 (ctx + ctxYoungToBase)) oldSize
-                gcStatSetAt ctx gstOldSize oldSize
-                ptrWrite64 (ctx + ctxYoungToBase) a
-                ptrWrite64 (ctx + ctxYoungSize) newSize
-                gcStatSetAt ctx gstPendB b
-                gcStatSetAt ctx gstPendA a
-                1
-
-let gcPolicy (ctx: int) =
-    gcAccount ctx
-    gcFreeRetired ctx
-    let size = ptrRead64 (ctx + ctxYoungSize)
-    if size > gcStatAt ctx gstMaxSize then gcStatSetAt ctx gstMaxSize size
-    if gcStatAt ctx gstPendA = 0 && gcStatAt ctx gstLastLive * 2 > size && size * 2 <= gcMaxHeapBytes then
-        if gcResizePrep ctx (size * 2) = 1 then gcStatAddAt ctx gstGrows 1
-    gcEnsureReserve ctx
-
-// --- idle collection -------------------------------------------------------------
-// Called by a proc about to block (sync): collects through the shim's idle
-// entry. The collector scans the callers' frames (rbp of this frame, no
-// stack map of its own: this frame holds no heap references). Shrinks a
-// heap whose live set has fallen below 1/8 (only when what is allocated
-// now surely fits the smaller to-space).
-
-let gcIdleShrink (ctx: int) =
-    let size = ptrRead64 (ctx + ctxYoungSize)
-    let half = size / 2
-    let used = ptrRead64 (ctx + ctxAllocPtr) - ptrRead64 (ctx + ctxYoungFromBase)
-    if half >= gcStatAt ctx gstStartSize && gcStatAt ctx gstLastLive * 8 < size && used + 2 * gcGap < half then
-        if gcResizePrep ctx half = 1 then gcStatAddAt ctx gstShrinks 1
-
-let mutable gcDebugPid = -1
-let gcDebugLine (ctx: int) (tag: int) =
-    putc tag
-    putS " from="
-    putx (ptrRead64 (ctx + ctxYoungFromBase))
-    putS " to="
-    putx (ptrRead64 (ctx + ctxYoungToBase))
-    putS " size="
-    putd (ptrRead64 (ctx + ctxYoungSize))
-    putS " ap="
-    putx (ptrRead64 (ctx + ctxAllocPtr))
-    putS " end="
-    putx (ptrRead64 (ctx + ctxAllocEnd))
-    putS " post="
-    putx (gcStatAt ctx gstPostAp)
-    putS " pend="
-    putx (gcStatAt ctx gstPendA)
-    putS " raw="
-    putd (gcStatAt ctx gstRaw)
-    nl ()
-
-let gcIdleCollect () =
-    let ctx = ctxSelfAddr ()
-    let rbp = callRaw0 (gcShimPage + 1056)
-    gcStatSetAt ctx gstRbp rbp
-    gcIdleShrink ctx
-    if gcStatAt ctx gstPid = gcDebugPid then gcDebugLine ctx 71
-    let _ = callRaw0 (gcShimPage + 1024)
-    bufDrainReleases ()
-    gcPolicy ctx
-    gcBigScan ctx
-
-// Safe point (sync, yield): account, run the growth policy, and collect now
-// if a 1/gstIdleDiv share of the semispace was allocated since the last
-// collection, so the next burst of work starts with an empty nursery.
-let gcSafePoint (idleOk: int) =
-    if gcShimPage <> 0 then
-        let ctx = ctxSelfAddr ()
-        if gcStatAt ctx gstHookOn = 1 then
-            bufDrainReleases ()
-            gcPolicy ctx
-            if idleOk = 1 then
-                let used = ptrRead64 (ctx + ctxAllocPtr) - gcStatAt ctx gstPostAp
-                if used * gcStatAt ctx gstIdleDiv > ptrRead64 (ctx + ctxYoungSize) then gcIdleCollect ()
-
-let gcIdleMaybe () = gcSafePoint 1
-
-// Called by spawn for a fresh ctx page (zeroed, heap fields set).
-let gcHeapSetup (ctx: int) (pid: int) (fromBase: int) (size: int) =
-    if gcRealCollector <> 0 then ptrWrite64 (ctx + ctxGcTrampoline) gcRealCollector
-    ptrWrite64 (ctx + gstBase + gstIdleDiv) 4
-    ptrWrite64 (ctx + gstBase + gstPid) pid
-    ptrWrite64 (ctx + gstBase + gstMaxSize) size
-    ptrWrite64 (ctx + gstBase + gstStartSize) size
-    ptrWrite64 (ctx + gstBase + gstPostAp) fromBase
-    if gcShimPage <> 0 then
-        ptrWrite64 (ctx + ctxGcTrampoline) gcShimPage
-        ptrWrite64 (ctx + ctxAllocEnd) (fromBase + size - gcGap)
-        ptrWrite64 (ctx + gstBase + gstHookOn) 1
-        gcEnsureReserve ctx
-
-// Free a dead proc's heap regions (current pair, pending, reserve, retired).
-let gcHeapFree (ctx: int) =
-    let size = ptrRead64 (ctx + ctxYoungSize)
-    let pa = gcStatAt ctx gstPendA
-    // a pending resize: to-space (= PendA) and PendB have the new size, the
-    // current from-space still has the old one
-    let fromSize = if pa <> 0 then gcStatAt ctx gstOldSize else size
-    gcFreeRegion (ptrRead64 (ctx + ctxYoungFromBase)) fromSize
-    gcFreeRegion (ptrRead64 (ctx + ctxYoungToBase)) size
-    if pa <> 0 then gcFreeRegion (gcStatAt ctx gstPendB) size
-    gcStatSetAt ctx gstPendA 0
-    gcFreeRetired ctx
-    gcDropReserve ctx
-
-// Pause budget for a proc (microseconds; 0 = none). Latency-critical procs
-// collect at every safe point with anything allocated (gstIdleDiv 64), so
-// collections rarely land on their hot path.
-let gcSetBudgetUs (ctx: int) (us: int) (tscPerUs: int) =
-    let t = if tscPerUs > 0 then tscPerUs else 1000
-    ptrWrite64 (ctx + gstBase + gstBudget) (us * t)
-    if us > 0 then ptrWrite64 (ctx + gstBase + gstIdleDiv) 64
-
-// Percentile (0..100) of a proc's recorded pauses (last <= 128), by counting.
-let gcSampleDt (ctx: int) (i: int) = ptrRead64 (ctx + gstBase + gstSamples + i * 8) &&& ((1 <<< 32) - 1)
-let gcPausePct (ctx: int) (pct: int) : int =
-    let n0 = gcStatAt ctx gstRaw
-    let n = if n0 > 128 then 128 else n0
-    if n = 0 then 0
-    else
-        let rank = (n * pct + 99) / 100
-        let want = if rank < 1 then 1 else rank
-        let mutable best = 0
-        let mutable i = 0
-        while i < n do
-            let v = gcSampleDt ctx i
-            let mutable below = 0
-            let mutable j = 0
-            while j < n do
-                if gcSampleDt ctx j <= v then below <- below + 1
-                j <- j + 1
-            if below >= want then
-                if best = 0 || v < best then best <- v
-            i <- i + 1
-        best
-
-// ============================================================================
-// Closure-graph copy into a child heap (spawn from a process)
-// ============================================================================
-// A closure made by a *process* lives in that process's heap, which its own
-// collector moves and reuses. A child must not run off it: spawn copies the
-// object graph reachable from the closure (pointer slots that point into the
-// parent's semispace) into the child's from-space. Objects outside the
-// parent's heap (kernel heap, statics) are shared as before. Message-passing
-// semantics: captured mutable boxes are copied too, so parent and child do
-// not share heap state. Forwarding uses a side table (the parent's objects
-// are not touched), at most gcCopyMax objects.
-
-[<Literal>]
-let gcCopyMax = 1024
-let mutable gcCopyTable = 0     // 2 pages: (old, new) pairs
-let mutable gcCopyCount = 0
-
-let gcCopyLookup (old: int) : int =
-    let mutable i = 0
-    let mutable r = 0
-    while i < gcCopyCount && r = 0 do
-        if ptrRead64 (gcCopyTable + i * 16) = old then r <- ptrRead64 (gcCopyTable + i * 16 + 8)
-        i <- i + 1
-    r
-
-let gcCopyBytes (dst: int) (src: int) (n: int) =
-    let mutable i = 0
-    while i < n do
-        ptrWrite64 (dst + i) (ptrRead64 (src + i))
-        i <- i + 8
-
-// A copied BufRef owns its own reference: retain it and register a cleaner
-// in the child (gcCopyChildCtx).
-let mutable gcCopyChildCtx = 0
-let gcCopyAdoptBuf (obj: int) =
-    let h = ptrRead64 (obj + 8)
-    if bufValid h = 1 then
-        bufRetain h
-        if bufCleanerAdd gcCopyChildCtx obj h = 0 then bufHoldFails <- bufHoldFails + 1
-
-// Returns the copy's address, or 0 when out of room / table full.
-let gcCopyOne (old: int) (freeAddr: int) (limit: int) : int =
-    let known = gcCopyLookup old
-    if known <> 0 then known
-    else
-        let sz = gcObjSize old
-        let fp = ptrRead64 freeAddr
-        if fp + sz > limit || gcCopyCount >= gcCopyMax then 0
-        else
-            gcCopyBytes fp old sz
-            ptrWrite8 (fp + 4) 0
-            if ptrRead16 (fp + 5) = bufRefTypeId then gcCopyAdoptBuf fp
-            ptrWrite64 (gcCopyTable + gcCopyCount * 16) old
-            ptrWrite64 (gcCopyTable + gcCopyCount * 16 + 8) fp
-            gcCopyCount <- gcCopyCount + 1
-            ptrWrite64 freeAddr (fp + sz)
-            fp
-
-// Same slot rules as the collector's gcScanObject.
-let gcCopyScanSlots (obj: int) (lo: int) (hi: int) (freeAddr: int) (limit: int) : int =
-    let kind = ptrRead8 obj
-    let slots = ptrRead16 (obj + 2)
-    let tdb = ctxRead64 ctxTypeDescTable
-    let bitmask = if tdb <> 0 then ptrRead64 (tdb + ptrRead16 (obj + 5) * 8) else 0
-    let start = if kind = 2 || kind = 3 then 1 else 0
-    let count = if kind = 4 then 0 elif start = 1 then (if slots > 1 then slots - 1 else 0) else slots
-    let mutable ok = 1
-    let mutable si = start
-    while si < start + count do
-        let scan = if bitmask = 0 then 1 else (bitmask >>> si) &&& 1
-        if scan = 1 then
-            let a = obj + 8 + si * 8
-            let v = ptrRead64 a
-            if v >= lo && v < hi then
-                let nv = gcCopyOne v freeAddr limit
-                if nv = 0 then ok <- 0 else ptrWrite64 a nv
-        si <- si + 1
-    ok
-
-// Copy the graph rooted at `root` (inside [lo, hi)) to [dst, dstEnd).
-// Returns the new root (0 = failed); *freeAddr = end of the copied data.
-let gcCopyGraph (root: int) (lo: int) (hi: int) (dst: int) (dstEnd: int) (freeAddr: int) : int =
-    if gcCopyTable = 0 then gcCopyTable <- pageAllocContiguous 4
-    gcCopyCount <- 0
-    ptrWrite64 freeAddr dst
-    let r = if gcCopyTable = 0 then 0 else gcCopyOne root freeAddr dstEnd
-    let mutable ok = if r = 0 then 0 else 1
-    let mutable scan = dst
-    while ok = 1 && scan < ptrRead64 freeAddr do
-        ok <- gcCopyScanSlots scan lo hi freeAddr dstEnd
-        scan <- scan + gcObjSize scan
-    if ok = 1 then r else 0
-
-// Run every cleaner of the current proc (it is exiting): releases the bufs
-// it still holds, then empties the table.
-// --- Pinned closures: GC-safe handler tables --------------------------------
-// The collector's only roots are the stack and the cleaner table, so a
-// closure stored in a module-level table (kernel boot heap, or raw memory)
-// is invisible to its proc's collector and dangles after the next
-// collection. gcPin registers the closure as a cleaner-table entry whose
-// object is outside every heap (never dies): the collector keeps it alive
-// and updates the entry when it moves it. Pins sit in a prefix of the
-// table (inserted in front of buf cells): compaction is stable and pins
-// never die, so a pin's index never changes. Tables store (pid, index).
-// Calls must run in the pinning proc (same ctx).
-[<Literal>]
-let gstPins = 336 + 16   // pin count (ctx+2048+352)
-let gcPinMark = 8        // out-of-heap "object" for pins (never a heap address)
-
-let gcPinRaw (cl: int) : int =
-    let ctx = ctxSelfAddr ()
-    let tb = ptrRead64 (ctx + ctxCleanerTableBase)
-    let n = ptrRead64 (ctx + ctxCleanerTableCount)
-    let np = gcStatAt ctx gstPins
-    if tb = 0 then -1
-    else
-        // reuse a free pin slot
-        let mutable idx = -1
-        let mutable i = 0
-        while i < np do
-            if idx < 0 && ptrRead64 (tb + i * 16 + 8) = 0 then idx <- i
-            i <- i + 1
-        if idx >= 0 then
-            ptrWrite64 (tb + idx * 16 + 8) cl
-            idx
-        elif n >= ptrRead64 (ctx + ctxCleanerTableCap) then -1
-        else
-            // shift entries [np, n) up one slot, put the pin at np
-            let mutable j = n
-            while j > np do
-                ptrWrite64 (tb + j * 16) (ptrRead64 (tb + (j - 1) * 16))
-                ptrWrite64 (tb + j * 16 + 8) (ptrRead64 (tb + (j - 1) * 16 + 8))
-                j <- j - 1
-            ptrWrite64 (tb + np * 16) gcPinMark
-            ptrWrite64 (tb + np * 16 + 8) cl
-            ptrWrite64 (ctx + ctxCleanerTableCount) (n + 1)
-            gcStatSetAt ctx gstPins (np + 1)
-            np
-
-let gcPin1 (f: int -> unit) : int = gcPinRaw (objAddr f)
-let gcPin0 (f: unit -> unit) : int = gcPinRaw (objAddr f)
-let gcPinned (idx: int) : int =
-    if idx < 0 then 0 else ptrRead64 (ctxRead64 ctxCleanerTableBase + idx * 16 + 8)
-let gcPinCall1 (idx: int) (arg: int) =
-    let c = gcPinned idx
-    if c <> 0 then
-        let _ = callClosure1 c arg
-        ()
-let gcPinCall0 (idx: int) =
-    let c = gcPinned idx
-    if c <> 0 then
-        let _ = callClosure0 c
-        ()
-let gcUnpin (idx: int) =
-    if idx >= 0 then ptrWrite64 (ctxRead64 ctxCleanerTableBase + idx * 16 + 8) 0
-
-let gcRunAllCleaners () =
-    let tb = ctxRead64 ctxCleanerTableBase
-    let n = ctxRead64 ctxCleanerTableCount
-    if tb <> 0 then
-        let mutable i = 0
-        while i < n do
-            let cb = ptrRead64 (tb + i * 16 + 8)
-            if cb <> 0 && ptrRead64 (tb + i * 16) <> gcPinMark then
-                let _ = callClosure0 cb
-                ()
-            i <- i + 1
-        ctxWrite64 ctxCleanerTableCount 0
-    bufDrainReleases ()
+// (The per-process GC heap policy and the spawn-time closure-graph copy
+// moved verbatim to os/rt_heap.fs: runtime-aware code, owned by RB3/RB7.)

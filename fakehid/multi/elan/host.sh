@@ -10,9 +10,7 @@
 # gesture script (the model starts it after the resume) checked in evdev.
 DEV_SLOT=15.0
 DEV_KSITE='pinctrl|INTC1055|i2c.designware|i2c_designware|elan_i2c|ELAN0634|intel.lpss|idma64'
-# The model .so is built from this tree's sources by the build service (the
-# legacy published .so may predate the ELAN model); FAKEHID_SO overrides.
-HID_SO="${FAKEHID_SO:-}"
+HID_SO="${FAKEHID_SO:-$ROOT/fakehid/Native/bin/Release/net10.0/linux-x64/publish/libfakehid_model.so}"
 HID_H="$ROOT/fakehid/harness"
 # DEV_ARG: comma-separated words: apic|gpio (interrupt wiring, default apic)
 # and a gesture name (fakehid/harness/gestures/NAME.gesture) or path.
@@ -24,13 +22,8 @@ done
 
 hid_gsi() { [[ $MACHINE = q35 ]] && echo 19 || echo 20; }
 
-# every hook function runs in its own shell: resolve the .so each time (a
-# cache hit after the first build)
-hid_so() { [[ -n $HID_SO ]] || HID_SO=$("$ROOT/tools/build/b" path native:fakehid/Native 2>/dev/null | tail -n 1); }
-
 dev_check_available() {
-    hid_so
-    [[ -r $HID_SO ]] || { echo "no model .so (tools/build/b path native:fakehid/Native failed)"; return 1; }
+    [[ -r $HID_SO ]] || { echo "no $HID_SO (run under tools/build/b run to pin native:fakehid/Native)"; return 1; }
     [[ -r $HID_GESTURE ]] || { echo "no gesture script $HID_GESTURE"; return 1; }
 }
 
@@ -45,7 +38,6 @@ dev_prepare() {
 }
 
 dev_qemu_args() {
-    hid_so
     printf '%s\n' -acpitable "file=$DEV_DIR/fakehid-ssdt.aml" -device
     python3 -I -c 'import json,sys; print(json.dumps({"driver":"fsc-pci-model","model":sys.argv[1],
         "args":"--pad elan --gesture " + sys.argv[2] + " --irq " + sys.argv[6],"addr":sys.argv[3],"aux-gsi":int(sys.argv[4]),"romfile":"",

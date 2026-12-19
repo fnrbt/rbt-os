@@ -16,7 +16,7 @@ import re
 import sys
 
 sys.path.insert(0, __import__("os").path.dirname(__file__))
-from verdict import parse_frames, read  # noqa: E402
+from verdict import parse_contacts, parse_frames, read  # noqa: E402
 
 
 def main():
@@ -38,9 +38,13 @@ def main():
     acpi = re.search(r"\[TPD\] ACPI: (.*)", serial)
     want = "(ELAN protocol)" if a.pad == "elan" else "PNP0C50"
     check("discover", acpi and "i2c=0x" in acpi.group(1) and want in acpi.group(1), acpi.group(1) if acpi else "no [TPD] ACPI line")
-    i2c = re.search(r"\[I2C\] (LPSS .*)", serial)
-    check("lpss", i2c, i2c.group(1) if i2c else "no [I2C] LPSS line: " +
+    # the controller: Intel LPSS (PCI) or AMD AMDI0010 (ACPI platform device)
+    i2c = re.search(r"\[I2C\] ((?:LPSS|AMD AMDI0010) .*)", serial)
+    check("lpss", i2c, i2c.group(1) if i2c else "no [I2C] LPSS/AMD controller line: " +
           "; ".join(re.findall(r"\[I2C\] (.*)", serial)[:2]))
+    pad_tag = "ELAN" if a.pad == "elan" else "TPD"
+    registered = re.search(rf"\[{pad_tag}\] [^\n]*(touchpad registered as input device ([1-9]\d*)\b.*)", serial)
+    device = int(registered.group(2)) if registered else None
     if a.pad == "elan":
         rs = re.search(r"\[ELAN\] reset: (.*)", serial)
         ds = re.search(r"\[ELAN\] descriptors: (.*)", serial)
@@ -49,52 +53,51 @@ def main():
         reg = re.search(r"\[ELAN\] absolute mode=(.*)", serial)
         ok = (rs and "ack=ok" in rs.group(1) and "irq=0" not in rs.group(1) and ds and "device=ok vendor=04f3" in ds.group(1)
               and " read" in ds.group(1) and ids and ids.group(1).startswith("Module ID: 0x0074 Firmware: 0x0003 Sample: 0x0005 IAP: 0x0001")
-              and geo and "x-max=3200 y-max=2198" in geo.group(1) and "res=35" in geo.group(1) and reg and reg.group(1).startswith("0 wake=0"))
+              and geo and "x-max=3200 y-max=2198" in geo.group(1) and "res=35" in geo.group(1) and reg and reg.group(1).startswith("0 wake=0")
+              and registered)
         check("elan", ok, " | ".join(m.group(1) for m in (rs, ds, ids, geo, reg) if m) or "no [ELAN] lines")
     else:
         hd = re.search(r"\[TPD\] (HID descriptor .*)", serial)
         rs = re.search(r"\[TPD\] reset: (.*)", serial)
         rl = re.search(r"\[TPD\] report: (.*)", serial)
-        reg = re.search(r"\[TPD\] touchpad registered (.*)", serial)
-        ok = hd and rs and "sentinel=ok" in rs.group(1) and "irq=0" not in rs.group(1) and rl and reg
-        check("hid", ok, " | ".join(m.group(1) for m in (hd, rs, rl, reg) if m) or "no [TPD] HID lines")
+        ok = hd and rs and "sentinel=ok" in rs.group(1) and "irq=0" not in rs.group(1) and rl and registered
+        check("hid", ok, " | ".join(m.group(1) for m in (hd, rs, rl, registered) if m) or "no [TPD] HID lines")
     irq = re.search(r"\[TPD\] irq: (.*)", serial)
     check("irq", irq and "routed" in irq.group(1) and "NOT" not in irq.group(1), irq.group(1) if irq else "no [TPD] irq line")
     lint = [l for l in model.splitlines() if "HWLINT" in l]
     passed = None
-    for passed in re.finditer(r"\[fakehid\] (PASS|FAIL) (.*)", model):
+    # fakehid's own end line, or the fakefch model's (same fakehid devices inside)
+    for passed in re.finditer(r"(?:\[fakehid\]|fakefch:) (PASS|FAIL) (.*)", model):
         pass
     check("model", not lint and passed and passed.group(1) == "PASS",
           (passed.group(0) if passed else "no PASS/FAIL line (model still running?)") + ("; " + " | ".join(lint[:4]) if lint else ""))
 
     script, sent = parse_frames(model)
-    got = [dict(c=[tuple(int(v) for v in p.split(":")) for p in filter(None, m.group(1).split(","))], btn=int(m.group(2)))
-           for m in re.finditer(r"\[INPUT\] dev=\d+ n=\d+ contacts=(\S*) btn=(\d)", serial)]
-    # reports the device dropped because the host read too slowly (queue
-    # overflow) never reached the OS: judge the ones it transmitted
-    dropped = set(re.findall(r"queue full, dropped report bytes=([0-9A-F]+)", model))
-    bymodel = {m.group(1): m.group(2) for m in re.finditer(r"(?:ptp|elan): frame n=(\d+) .*? bytes=([0-9A-F]+)", model)}
-    ndrop = sum(1 for n, b in bymodel.items() if b in dropped)
-    sent_all = sent
-    sent = [f for f in sent if bymodel.get(str(f["n"])) not in dropped]
+    got = [dict(dev=int(m.group(1)), c=parse_contacts(m.group(2)), btn=int(m.group(3)))
+           for m in re.finditer(r"\[INPUT\] dev=(\d+) n=\d+ contacts=(\S*) btn=(\d)", serial)]
     problems = []
     if not script:
         problems.append("no gesture script in model log")
-    if len(sent_all) != len(script):
-        problems.append("device sent %d of %d scripted frames" % (len(sent_all), len(script)))
+    if [f["n"] for f in sent] != [f["n"] for f in script]:
+        problems.append("sent reports do not match scripted frame sequence (%d sent, %d scripted)" % (len(sent), len(script)))
+    ndrop = model.count("queue full, dropped report bytes=")
+    if ndrop:
+        problems.append("device queue dropped %d reports" % ndrop)
+    foreign = sorted({g["dev"] for g in got if g["dev"] != device})
+    if foreign:
+        problems.append("touchpad monitor logged other input devices: %s (touchpad: %s)" % (foreign, device))
     if len(got) != len(sent):
         problems.append("OS logged %d input frames for %d sent reports" % (len(got), len(sent)))
     mism = 0
     for f, g in zip(sent, got):
-        if [tuple(c) for c in f["c"]] != g["c"] or f["btn"] != g["btn"]:
+        if f["c"] != g["c"] or f["btn"] != g["btn"]:
             mism += 1
             if mism <= 3:
                 problems.append("frame %d (%s): OS %s btn=%d, device %s btn=%d" % (f["n"], f["g"], g["c"], g["btn"], f["c"], f["btn"]))
     gest = sorted(set(f["g"] for f in sent), key=lambda s: int(s.split("#")[1]) if "#" in s else 0)
-    note = "" if not ndrop else "; %d reports dropped by the device (host read latency > queue depth)" % ndrop
-    check("gestures", not problems, ("%d frames (%s) delivered through the OS input queue exactly%s" % (len(got), ", ".join(gest), note))
+    check("gestures", not problems, ("%d frames (%s) delivered through the OS input queue exactly" % (len(got), ", ".join(gest)))
           if not problems else "; ".join(problems))
-    st = re.search(r"\[%s\] status: (.*)" % ("ELAN" if a.pad == "elan" else "TPD"), serial)
+    st = re.search(rf"\[{pad_tag}\] status: (.*)", serial)
     check("driver", st and " aborts=0 " in st.group(1) + " " and "timeouts=0" in st.group(1) and "dropped=0" in st.group(1),
           st.group(1) if st else "no status line (driver still running or crashed)")
 

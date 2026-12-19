@@ -23,6 +23,13 @@ ALLOW = [
     r"Direct firmware load for regulatory.db failed",
     r"Direct firmware load for iwl-debug-yoyo.bin failed",
     r"iwlwifi .*: WRT: Invalid buffer destination",
+    # rfkill test: Linux reports every kill-line edge at warning level
+    r"RF_KILL bit toggled to (disable|enable) radio\.",
+    r"reporting RF_KILL \(radio (disabled|enabled)\)",
+    # MODPARAMS=swcrypto=1: iwlmvm (ops.c) refuses it at load and keeps HW crypto
+    r"iwlmvm doesn't allow to disable HW crypto, check swcrypto module parameter",
+    # APPEND=pci=nomsi: iwlwifi logs the refused MSI and falls back to INTx
+    r"iwlwifi .*: pci_enable_msi failed - -22",
 ]
 BAD_ANY = [r"Microcode SW error", r"FW error", r"firmware crashed", r"Start IWL Error Log Dump",
            r"Hardware error detected", r"HW error", r"restart", r"Failed to", r"timeout", r"Timeout",
@@ -47,6 +54,7 @@ def main():
     # connect tests (open/wpa2/wpa3) report sub-steps as <test>-<step>
     steps = {"open": ["assoc", "dhcp", "ping", "tcp-rx", "tcp-tx"]}
     for k in ("wpa2", "wpa3"): steps[k] = steps["open"]
+    steps["h2e"] = steps["open"] + ["pwe"]
     for t in a.tests.split():
         names = [t] if t not in steps or t in marks else [f"{t}-{s}" for s in steps[t]]
         for n in names:

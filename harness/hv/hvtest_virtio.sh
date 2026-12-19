@@ -1,0 +1,212 @@
+#!/bin/busybox sh
+# Guest-side checks for the VMM's virtio devices (run by /init).
+# Direct I/O makes the read reach the backend rather than the guest page cache.
+blk_roundtrip() {
+  dd if=/dev/urandom of=/tmp/w bs="$1" count="$2" iflag=fullblock status=none &&
+    [ "$(wc -c </tmp/w)" -eq "$(($1 * $2))" ] &&
+    dd if=/tmp/w of=/dev/vda bs="$1" count="$2" seek="$3" oflag=direct conv=notrunc,fsync status=none &&
+    dd if=/dev/vda of=/tmp/r bs="$1" count="$2" skip="$3" iflag=direct status=none &&
+    cmp -s /tmp/w /tmp/r
+}
+
+net_roundtrip() {
+  ping -q -I eth0 -c "$1" -i "$2" -w 8 -W 2 10.0.100.1 >/tmp/ping 2>&1 &&
+    grep -q "^$1 packets transmitted, $1 packets received," /tmp/ping
+}
+
+pci_bindings() {
+  irq=intx
+  case " $(cat /proc/cmdline) " in
+    *" pci=nomsi "*) ;;
+    *) irq=msix ;;
+  esac
+  for pair in 01:1043 02:1042 03:1041; do
+    bdf=0000:00:${pair%:*}.0
+    p=/sys/bus/pci/devices/$bdf
+    driver=$(readlink "$p/driver")
+    device=$(cat "$p/device")
+    if [ "${driver##*/}" != virtio-pci ] || [ "$device" != "0x${pair#*:}" ]; then
+      echo "HV-VIRTIO-PCI-FAIL $bdf driver=${driver##*/} device=$device"
+      return 1
+    fi
+    set -- "$p"/msi_irqs/*
+    if [ "$irq" = msix ]; then
+      [ -e "$1" ] && [ "$(cat "$1")" = msix ] || {
+        echo "HV-VIRTIO-PCI-FAIL $bdf missing MSI-X"
+        return 1
+      }
+    elif [ -e "$1" ]; then
+      echo "HV-VIRTIO-PCI-FAIL $bdf unexpectedly uses MSI with pci=nomsi"
+      return 1
+    fi
+    echo "HV-VIRTIO-PCI $bdf device=$device irq=$irq"
+  done
+}
+
+pci_command_byte() {
+  printf "\\$(printf '%03o' "$2")" | dd of="$1" bs=1 seek=4 conv=notrunc status=none
+}
+
+pci_dma_fence() {
+  cfg=/sys/bus/pci/devices/0000:00:02.0/config
+  cmd=$(od -An -j4 -N1 -tu1 "$cfg")
+  [ -n "$cmd" ] && [ "$((cmd & 4))" -ne 0 ] || return 1
+  pci_command_byte "$cfg" "$((cmd & ~4))" || return 1
+
+  # This request must reach the block driver but not complete until the PCI
+  # command is restored. Another function must still make progress meanwhile.
+  dd if=/dev/vda of=/tmp/fenced bs=512 count=1 iflag=direct status=none &
+  reader=$!
+  tries=0
+  inflight=0
+  while [ "$tries" -lt 20 ]; do
+    read -r inflight writes </sys/block/vda/inflight || break
+    [ "$inflight" -eq 0 ] || break
+    tries=$((tries + 1))
+    sleep 0.05
+  done
+  blocked=0
+  if [ "$inflight" -gt 0 ] && net_roundtrip 1 0.2 && [ ! -s /tmp/fenced ]; then
+    read -r inflight writes </sys/block/vda/inflight && [ "$inflight" -gt 0 ] && blocked=1
+  fi
+
+  pci_command_byte "$cfg" "$cmd" &&
+    wait "$reader" &&
+    [ "$blocked" -eq 1 ] &&
+    cmp -s /tmp/w /tmp/fenced
+}
+
+virtio_checks() {
+  for d in /sys/bus/virtio/devices/virtio*; do
+    [ -e "$d" ] || continue
+    driver=$(readlink "$d/driver")
+    echo "HV-VIRTIO ${d##*/} id=$(cat "$d/device") drv=${driver##*/}"
+  done
+  if [ ! -b /dev/vda ]; then echo HV-BLK-MISSING; return 1; fi
+  echo "HV-BLK size=$(cat /sys/block/vda/size)"
+  if blk_roundtrip 512 1 0; then echo HV-BLK-RW-OK; else echo HV-BLK-RW-FAIL; return 1; fi
+  if [ ! -c /dev/hvc0 ]; then echo HV-HVC-MISSING; return 1; fi
+  if echo "HVC-HELLO-FROM-GUEST boot=${HV_BOOT:-1}" >/dev/hvc0; then
+    echo HV-HVC-WRITE-OK
+  else
+    echo HV-HVC-WRITE-FAIL
+    return 1
+  fi
+  if [ ! -d /sys/class/net/eth0 ]; then echo HV-NET-MISSING; return 1; fi
+  if ip link set lo up && ip link set eth0 up && ip addr add 10.0.100.2/24 dev eth0 &&
+     net_roundtrip 3 0.2; then
+    echo HV-PING-OK
+  else
+    echo HV-PING-FAIL
+    [ ! -f /tmp/ping ] || cat /tmp/ping
+    return 1
+  fi
+}
+
+# The first sector still holds the random per-boot block test data. Check it
+# from the BSP with the AP offline, then from a task bound to the restarted AP.
+cpu_hotplug() (
+  cpu=$1
+  online=/sys/devices/system/cpu/cpu$cpu/online
+  echo 0 >"$online" && [ "$(cat "$online")" = 0 ] &&
+    taskset 1 dd if=/dev/vda of=/tmp/r bs=512 count=1 iflag=direct status=none &&
+    cmp -s /tmp/w /tmp/r || return 1
+  echo "HV-HOTPLUG-OFFLINE cpu=$cpu direct-read=ok"
+  echo 1 >"$online" && [ "$(cat "$online")" = 1 ] &&
+    taskset "$(printf '%x' "$((1 << cpu))")" dd if=/dev/vda of=/tmp/r bs=512 count=1 iflag=direct status=none &&
+    cmp -s /tmp/w /tmp/r || return 1
+  echo "HV-HOTPLUG-ONLINE cpu=$cpu direct-read=ok"
+)
+
+uptime_cs() {
+  awk '{split($1, t, "."); print t[1]*100+t[2]}' /proc/uptime
+}
+
+hvsoak() (
+  # Busy CPUs that do not need emulated I/O exits must still take timer IRQs.
+  workers=
+  trap 'for pid in $workers; do kill "$pid" 2>/dev/null || :; done; wait' EXIT
+  target=$1
+  cpus=$(awk '$1 == "LOC:" {for (i = 2; $i ~ /^[0-9]+$/; i++) n++} END {print n+0}' /proc/interrupts)
+  if [ "$cpus" -eq 0 ]; then echo "HV-SOAK-FAIL no local timers"; return 1; fi
+  awk '$1 == "LOC:" {print}' /proc/interrupts >/tmp/hv-local-ticks
+  cpu=0
+  while [ "$cpu" -lt "$cpus" ]; do
+    taskset "$(printf '%x' "$((1 << cpu))")" awk 'BEGIN { while (1) {} }' &
+    workers="$workers $!"
+    cpu=$((cpu + 1))
+  done
+  start=$(uptime_cs)
+  echo "HV-SOAK-BEGIN secs=$target"
+  n=0; elapsed=0
+  # Rotate 256 KiB ranges across the disk. Each pass must transfer every byte,
+  # receive every ping reply and write a serial-numbered virtio console line.
+  # Leave the first range to the per-boot check and the persistent marker.
+  ranges=$(( $(cat /sys/block/vda/size) / 512 - 1 ))
+  if [ "$ranges" -le 0 ]; then echo HV-SOAK-FAIL; return 1; fi
+  while [ "$elapsed" -lt "$((100 * target))" ]; do
+    n=$((n+1))
+    if ! blk_roundtrip 4096 64 "$((((n - 1) % ranges + 1) * 64))" ||
+       ! net_roundtrip 5 0.2 || ! echo "soak $n" >/dev/hvc0; then
+      echo "HV-SOAK-FAIL n=$n"
+      [ ! -f /tmp/ping ] || cat /tmp/ping
+      return 1
+    fi
+    next=$(( $(uptime_cs) - start ))
+    # A recovered stall must not turn into a passing soak just by consuming
+    # the test duration. Allow the 8s ping deadline plus 7s for block/console.
+    if [ "$((next - elapsed))" -gt 1500 ]; then
+      echo "HV-SOAK-FAIL n=$n stalled_cs=$((next - elapsed))"
+      return 1
+    fi
+    elapsed=$next
+    [ $((n % 20)) -ne 0 ] || echo "HV-SOAK-PROGRESS n=$n bad=0"
+  done
+  for pid in $workers; do
+    if ! kill -0 "$pid"; then echo "HV-SOAK-FAIL worker exited"; return 1; fi
+  done
+  if ! awk -v cpus="$cpus" '
+      NR == 1 { for (i = 2; i <= cpus + 1; i++) before[i] = $i; next }
+      $1 == "LOC:" {
+        found = 1
+        for (i = 2; i <= cpus + 1; i++) if ($i <= before[i]) exit 1
+      }
+      END { if (!found) exit 1 }
+    ' /tmp/hv-local-ticks /proc/interrupts; then
+    echo "HV-SOAK-FAIL local timer stalled"
+    return 1
+  fi
+  echo "HV-SOAK-TIMERS cpus=$cpus"
+  echo "HV-SOAK-OK n=$n elapsed_cs=$elapsed"
+)
+
+# On x86-64, Normal follows DMA32. Allocations in Normal prove that Linux
+# used the e820 RAM above 4 GiB, not only that it parsed the range.
+case " $(cat /proc/cmdline) " in
+  *" hvramhigh=1 "*)
+    if awk '$1 == "pgalloc_normal" && $2 > 0 { ok = 1 } END { exit !ok }' /proc/vmstat; then
+      echo HV-HIGH-RAM-OK
+    else
+      echo HV-HIGH-RAM-FAIL
+      exit 1
+    fi ;;
+esac
+pci=0
+case " $(cat /proc/cmdline) " in
+  *" hvpci=1 "*) pci=1; pci_bindings || exit 1 ;;
+esac
+virtio_checks || exit 1
+if [ "$pci" -eq 1 ]; then
+  if pci_dma_fence; then
+    echo HV-PCI-DMA-FENCE-OK
+  else
+    echo HV-PCI-DMA-FENCE-FAIL
+    exit 1
+  fi
+fi
+for opt in $(cat /proc/cmdline); do
+  case "$opt" in
+    hvhotplug=*) cpu_hotplug "${opt#*=}" || { echo HV-HOTPLUG-FAIL; exit 1; } ;;
+  esac
+done
+if [ -n "${1:-}" ]; then hvsoak "$1"; fi

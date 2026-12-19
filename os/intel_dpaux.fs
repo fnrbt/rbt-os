@@ -30,7 +30,7 @@ let mdAuxCtlVal (n: int) =
 // One raw transaction: mdTx[0..n) out, reply into mdRx; returns the reply
 // length (>= 1, mdRx[0] = reply code) or -1 (timeout / receive error).
 // Extra AUX_CH_CTL bits per port (DP_AUX_CH_CTL_TBT_IO for a TBT tunnel).
-let mdAuxIo : int[] = Array.zeroCreate 8
+let mdAuxIo : int[] = Array.zeroCreate 9
 
 let mdAuxRaw (port: int) (n: int) =
     let mutable w = 0
@@ -42,20 +42,20 @@ let mdAuxRaw (port: int) (n: int) =
             let byte = if k < n then mdTx.[k] &&& 0xFF else 0
             v <- v ||| (byte <<< (24 - 8 * b))
             b <- b + 1
-        intelWr (regAuxData port w) v
+        intelWr ((regAuxData port w) * 1<regoff>) v
         w <- w + 1
     let ctl = regAuxCtl port
-    intelWr ctl ((mdAuxCtlVal n) ||| mdAuxIo.[port])
+    intelWr (ctl * 1<regoff>) ((mdAuxCtlVal n) ||| mdAuxIo.[port])
     let ok = mdWait ctl auxSendBusy 0 10000
-    let st = intelRd ctl
+    let st = intelRd (ctl * 1<regoff>)
     // Clear the status bits (W1C) without starting anything.
-    intelWr ctl (st &&& ~~~auxSendBusy)
+    intelWr (ctl * 1<regoff>) (st &&& ~~~auxSendBusy)
     if ok = 0 || st &&& (auxTimeout ||| auxRxError) <> 0 then -1
     else
     let len = (st >>> 20) &&& 0x1F
     let mutable i = 0
     while i < len && i < 20 do
-        let v = intelRd (regAuxData port (i / 4))
+        let v = intelRd ((regAuxData port (i / 4)) * 1<regoff>)
         mdRx.[i] <- (v >>> (24 - 8 * (i % 4))) &&& 0xFF
         i <- i + 1
     if len = 0 then -1 else len
@@ -112,8 +112,8 @@ let mdDpcdWrite1 (port: int) (addr: int) (v: int) =
 // EDID buffer: up to 8 blocks per output slot (bytes in an int array).
 // ----------------------------------------------------------------------------
 let mdEdidMax = 1024
-let mdEdid : int[] = Array.zeroCreate (6 * 1024)
-let mdEdidLen : int[] = Array.zeroCreate 6
+let mdEdid : int[] = Array.zeroCreate (8 * 1024)
+let mdEdidLen : int[] = Array.zeroCreate 8
 
 let mdEdidAt (slot: int) (i: int) = mdEdid.[slot * mdEdidMax + i]
 
@@ -174,42 +174,42 @@ let gmActive = 1 <<< 9
 
 let mdGmbusWaitRdy () =
     let mutable n = 0
-    while (intelRd regGmbus2) &&& (gmHwRdy ||| gmSatoer) = 0 && n < 50000 do
+    while (intelRd (regGmbus2 * 1<regoff>)) &&& (gmHwRdy ||| gmSatoer) = 0 && n < 50000 do
         delayUs 1
         n <- n + 1
-    let st = intelRd regGmbus2
+    let st = intelRd (regGmbus2 * 1<regoff>)
     if st &&& gmSatoer <> 0 then -1 elif st &&& gmHwRdy <> 0 then 1 else 0
 
 let mdGmbusStop () =
-    intelWr regGmbus1 (gmSwRdy ||| gmCycleStop)
+    intelWr (regGmbus1 * 1<regoff>) (gmSwRdy ||| gmCycleStop)
     let _ = mdWait regGmbus2 gmActive 0 10000
-    intelWr regGmbus1 0
-    intelWr regGmbus0 0
+    intelWr (regGmbus1 * 1<regoff>) 0
+    intelWr (regGmbus0 * 1<regoff>) 0
 
 // Clear a NAK: SW_CLR_INT pulse (gmbus_xfer error path).
 let mdGmbusClear () =
-    intelWr regGmbus1 (1 <<< 31)
-    intelWr regGmbus1 0
-    intelWr regGmbus0 0
+    intelWr (regGmbus1 * 1<regoff>) (1 <<< 31)
+    intelWr (regGmbus1 * 1<regoff>) 0
+    intelWr (regGmbus0 * 1<regoff>) 0
 
 // Write one byte to `addr` (segment pointer): data first, then the command.
 let mdGmbusWrite1 (addr: int) (v: int) =
-    intelWr regGmbus3 v
-    intelWr regGmbus1 (gmSwRdy ||| gmCycleWait ||| (1 <<< 16) ||| (addr <<< 1))
+    intelWr (regGmbus3 * 1<regoff>) v
+    intelWr (regGmbus1 * 1<regoff>) (gmSwRdy ||| gmCycleWait ||| (1 <<< 16) ||| (addr <<< 1))
     let r = mdGmbusWaitRdy ()
     let _ = mdWait regGmbus2 (gmHwWaitPhase ||| gmSatoer) gmHwWaitPhase 10000
     r
 
 // Indexed read of 128 bytes from 0x50 at `index` into the slot.
 let mdGmbusRead128 (slot: int) (dst: int) (index: int) =
-    intelWr regGmbus1 (gmSwRdy ||| gmCycleIndex ||| gmCycleWait ||| (128 <<< 16) ||| (index <<< 8) ||| (0x50 <<< 1) ||| 1)
+    intelWr (regGmbus1 * 1<regoff>) (gmSwRdy ||| gmCycleIndex ||| gmCycleWait ||| (128 <<< 16) ||| (index <<< 8) ||| (0x50 <<< 1) ||| 1)
     let mutable ok = 1
     let mutable i = 0
     while ok = 1 && i < 128 do
         let r = mdGmbusWaitRdy ()
         if r <> 1 then ok <- 0
         else
-            let v = intelRd regGmbus3
+            let v = intelRd (regGmbus3 * 1<regoff>)
             let mutable b = 0
             while b < 4 do
                 mdEdid.[slot * mdEdidMax + dst + i + b] <- (v >>> (8 * b)) &&& 0xFF
@@ -221,7 +221,7 @@ let mdGmbusRead128 (slot: int) (dst: int) (index: int) =
     ok
 
 let mdGmbusEdidBlock (pin: int) (slot: int) (block: int) =
-    intelWr regGmbus0 pin
+    intelWr (regGmbus0 * 1<regoff>) pin
     let seg = block / 2
     let s = if seg > 0 then mdGmbusWrite1 0x30 seg else 1
     let ok = if s < 0 then 0 else mdGmbusRead128 slot (block * 128) ((block % 2) * 128)

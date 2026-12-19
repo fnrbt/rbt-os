@@ -1836,8 +1836,7 @@ let initDispatch () =
     mainTab.[0x13] <- opVarPackage
     mainTab.[0x14] <- opMethod
     mainTab.[0x15] <- opExternal
-    // (fsc: a partial application of a *mutable* loop variable captures the
-    // variable, not its value, so install these through a helper parameter)
+    // Install each opcode through a helper parameter to capture its value.
     let mutable i = 0
     while i < 8 do
         setLocalOp i

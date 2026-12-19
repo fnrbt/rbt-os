@@ -1,413 +1,445 @@
 [<AutoOpen>]
 module Ap
 
-// ============================================================================
-// SMP: Collect sleep deadlines (moved here so AP/BSP scheduler can use it)
-// ============================================================================
+// AP state shared with the trampoline and with each scheduler heap.
+let mutable apTramp = kptrNull
+let mutable smpCpusOnline = 1
+let mutable apSchedCount = 0
 
-// Allocation-free (scheduler path): recursion, no mutable locals
-let rec collectSleepFrom (pi: int) =
-    if pi < maxProcs then
-        let d = procDesc pi
-        if ptrRead64 (d + procState) = PROC_SLEEPING then
-            let deadline = ptrRead64 (d + procWakeDeadline)
-            if deadline > 0 then
-                ptrWrite64 (d + procWakeDeadline) 0
-                timerInsert deadline pi
-        collectSleepFrom (pi + 1)
-
-let collectSleepDeadlines () = collectSleepFrom 1
-
-// ============================================================================
-// SMP: AP entry function
-// ============================================================================
-
-let mutable apSchedCount = 0  // count of AP-scheduled process switches
-
-// Flag in the trampoline page (+0x300): 0 = APs wait, 1 = APs may schedule.
-// Set by bootAPs once the trampoline page is chosen (0 = no APs started).
-let mutable apReadyFlag = 0
-
-// Per-CPU descriptor setup run on each AP (usermode.fs: own GDT + TSS)
-let mutable apCpuSetupHook : unit -> unit = fun () -> ()
-
-let apEntry () =
-    lapicInit ()
-    apCpuSetupHook ()
-    let cpuId = getLapicId ()
-    setMyPid 0
-    // Store AP's context pointer in per-CPU table
-    ptrWrite64 (perCpuTable + cpuId * perCpuEntrySize + 32) (ctxSelfAddr ())
-    putS "[AP] CPU "
-    putd cpuId
-    // trampoline +0x2A8 (= ready flag - 0x58): the BSP's IA32_PAT
-    if cpuReadMsr 0x277 = ptrRead64 (apReadyFlag - 0x58) then putS " online pat=bsp\n"
-    else putS " online PAT MISMATCH\n"
-    // Wait for BSP to finish init before scheduling
-    while ptrRead64 apReadyFlag = 0 do
-        cpuPause ()
-    putS "[AP] sched start cpu="; putd cpuId; nl ()
-    // AP scheduler loop — uses while loop (not let rec) to avoid closure allocation on AP heap
-    // No `let mutable` in this loop: fsc boxes mutable locals on the heap and
-    // this AP context has no collector (schedAllocCheck guards it).
-    kernelHeapFreezeHere ()   // this AP's idle context must not allocate from here on
-    while apReadyFlag <> 0 do
-        let mark = allocPtrNow ()
-        // Check if sync transferred schedLock to us via per-CPU flag at offset 40
-        let hasLock = ptrRead32 (perCpuTable + cpuId * perCpuEntrySize + 40)
-        if hasLock = 1 then
-            ptrWrite32 (perCpuTable + cpuId * perCpuEntrySize + 40) 0
-        else
-            spinLock schedLock
-        // Convert YIELDING→READY (state is now fully saved by processSwitch)
-        schedYieldingToReady 1
-        collectSleepDeadlines ()
-        checkTimers ()
-        schedAllocCheck mark "AP scheduler allocated (YIELDING scan / checkTimers)"
-        let next = findNextReady ()
-        schedAllocCheck mark "AP scheduler allocated (findNextReady)"
-        if next <> -1 then
-            schedBusy cpuId
-            apSchedCount <- apSchedCount + 1
-            if apSchedCount < 0 then
-                putS "[AP] d="; putd next; nl ()
-            let save = perCpuTable + cpuId * perCpuEntrySize + 8
-            ptrWrite64 (procDesc next + procState) PROC_RUNNING
-            setMyPid next
-            let nextCtx = ptrRead64 (procDesc next + procCtxPtr)
-            spinUnlock schedLock
-            processSwitch save (procDesc next + procSaveRSP) nextCtx
-            // Resume: immediately re-enter loop (do NOT HLT — sync may have transferred lock)
-            schedAllocCheck mark "AP scheduler allocated (dispatch / processSwitch return)"
-        else
-            spinUnlock schedLock
-            // Idle: spin a little, then HLT until a timer/IPI/MSI (proc.fs)
-            schedIdle cpuId
-            schedAllocCheck mark "AP scheduler allocated (idle)"
-
-// ============================================================================
-// SMP: AP trampoline and boot
-// ============================================================================
-
-// Busy-wait loop for INIT-SIPI-SIPI delays
-let busyWait (count: int) =
+let apCopyBytes (dst: KPtr) (data: int[]) =
     let mutable i = 0
-    while i < count do
+    while i < data.Length do
+        kWr8 dst (i * 1<bytes>) data.[i]
         i <- i + 1
 
-// Trampoline page (SIPI vector = page >> 12). Prefers 0x8000; on real
-// firmware it is picked from the UEFI memory map (below 64 KiB, since the
-// real-mode code addresses its data with DS=0), never from LoaderCode/Data
-// (our own image, GC heap, memory map) and never page 0x1000 (GOP info).
-let mutable apTramp = 0
-// Layout (offsets from apTramp):
-//   +0x000 16-bit code   +0x040 32-bit code   +0x100 64-bit code
-//   +0x200 GDT (8 entries: 0x08 64-bit code, 0x10 data, 0x30 32-bit code;
-//          0x08/0x10 match the kernel GDT so IDT gates work on APs)
-//   +0x240 GDT pointer   +0x250 PML4 below 4 GiB (for 32-bit mov cr3)
-//   +0x258 AP closure    +0x260 AP ready counter   +0x268 IDTR address
-//   +0x270 slot claim counter (starts at 1)   +0x278 slot limit
-//   +0x288 real CR3      +0x290 EFER   +0x298 CR4   +0x2A0 CR0   +0x2A8 IA32_PAT
-//   +0x300 apReadyFlag   +0x400 per-slot stack tops   +0x600 per-slot ctx
-// An AP claims a slot with lock xadd (so sparse or large APIC IDs are fine);
-// APs beyond the slot limit park in cli/hlt.
-let apMaxSlots = 64
-
-let apCopyBytes (dst: int) (bytes: int[]) =
+let apUefiTypeAt (address: PAddr) =
+    let mutable result = -1
     let mutable i = 0
-    while i < Array.length bytes do
-        ptrWrite8 (dst + i) bytes.[i]
+    while i < bootMemDescCount () do
+        let baseAddr = int64 (bootMemDescPhys i)
+        let a = int64 address
+        if a >= baseAddr && a + 4096L <= baseAddr + bootMemDescPages i * 4096L then
+            result <- bootMemDescType i
         i <- i + 1
+    result
 
-let apWriteCode16 (tb: int) =
-    // cli; xor ax,ax; mov ds,ax; lgdt [tb+0x240]; mov eax,cr0; or al,1;
-    // mov cr0,eax; jmp far 0x0030:tb+0x40
-    apCopyBytes tb [| 0xFA; 0x31; 0xC0; 0x8E; 0xD8;
-                      0x66; 0x0F; 0x01; 0x16; 0x00; 0x00;
-                      0x0F; 0x20; 0xC0; 0x0C; 0x01; 0x0F; 0x22; 0xC0;
-                      0xEA; 0x00; 0x00; 0x30; 0x00 |]
-    ptrWrite16 (tb + 9) (tb + 0x240)
-    ptrWrite16 (tb + 20) (tb + 0x40)
+let apPageUsable (address: PAddr) (pass: int) =
+    let t = apUefiTypeAt address
+    t = 7 || (pass = 1 && (t = 3 || t = 4))
 
-let apWriteCode32 (tb: int) =
-    // segments; cr4 = BSP CR4; cr3 = low PML4; EFER = BSP EFER; cr0 = BSP CR0
-    // (paging on, caches on); jmp far 0x0008:tb+0x80
-    let c = tb + 0x40
-    apCopyBytes c [| 0x66; 0xB8; 0x10; 0x00; 0x8E; 0xD8; 0x8E; 0xC0; 0x8E; 0xD0;
-                     0xA1; 0; 0; 0; 0; 0x0F; 0x22; 0xE0;                  // cr4
-                     0xA1; 0; 0; 0; 0; 0x0F; 0x22; 0xD8;                  // cr3
-                     0xB9; 0x80; 0x00; 0x00; 0xC0;
-                     0xA1; 0; 0; 0; 0; 0x31; 0xD2; 0x0F; 0x30;            // EFER
-                     0xB9; 0x77; 0x02; 0x00; 0x00;                        // ecx = IA32_PAT
-                     0xA1; 0; 0; 0; 0; 0x8B; 0x15; 0; 0; 0; 0; 0x0F; 0x30; // PAT = BSP's (before paging)
-                     0xA1; 0; 0; 0; 0; 0x0F; 0x22; 0xC0;                  // cr0 (paging on)
-                     0xEA; 0; 0; 0; 0; 0x08; 0x00 |]
-    ptrWrite32 (c + 11) (tb + 0x298)
-    ptrWrite32 (c + 19) (tb + 0x250)
-    ptrWrite32 (c + 32) (tb + 0x290)
-    ptrWrite32 (c + 46) (tb + 0x2A8)
-    ptrWrite32 (c + 52) (tb + 0x2AC)
-    ptrWrite32 (c + 59) (tb + 0x2A0)
-    ptrWrite32 (c + 67) (tb + 0x100)
-
-let apWriteCode64 (tb: int) =
-    let c = tb + 0x100
-    apCopyBytes c [| 0xB8; 0x10; 0x00; 0x00; 0x00; 0x8E; 0xD8; 0x8E; 0xD0;   // ds=ss=0x10
-                     0x48; 0x8B; 0x04; 0x25; 0; 0; 0; 0; 0x0F; 0x22; 0xD8;  // cr3 = real CR3
-                     0xB8; 0x01; 0x00; 0x00; 0x00;                          // eax = 1
-                     0xF0; 0x0F; 0xC1; 0x04; 0x25; 0; 0; 0; 0;             // lock xadd [claim],eax
-                     0x3B; 0x04; 0x25; 0; 0; 0; 0;                         // cmp eax,[limit]
-                     0x73; 0x43;                                           // jae park
-                     0xB9; 0; 0; 0; 0; 0x48; 0x8B; 0x24; 0xC1;             // rsp = stacks[slot]
-                     0xB9; 0; 0; 0; 0; 0x4C; 0x8B; 0x34; 0xC1;             // r14 = ctx[slot]
-                     0x4D; 0x8B; 0x26;                                     // r12 = [r14]
-                     0xF0; 0x48; 0xFF; 0x04; 0x25; 0; 0; 0; 0;             // lock inc [ready]
-                     0xB8; 0; 0; 0; 0; 0x48; 0x8B; 0x00; 0x0F; 0x01; 0x18; // lidt [[idtr]]
-                     0xB8; 0; 0; 0; 0; 0x48; 0x8B; 0x18;                   // rbx = closure
-                     0xFB;                                                 // sti
-                     0x48; 0x89; 0xDF; 0x4C; 0x8B; 0x5F; 0x08;             // rdi=rbx; r11=[rdi+8]
-                     0x55; 0x48; 0x89; 0xE5; 0x41; 0xFF; 0xD3;             // push rbp; mov rbp,rsp; call r11
-                     0xF4; 0xEB; 0xFD;                                     // hlt loop
-                     0xFA; 0xF4; 0xEB; 0xFD |]                             // park: cli; hlt loop
-    ptrWrite32 (c + 13) (tb + 0x288)
-    ptrWrite32 (c + 30) (tb + 0x270)
-    ptrWrite32 (c + 37) (tb + 0x278)
-    ptrWrite32 (c + 44) (tb + 0x400)
-    ptrWrite32 (c + 53) (tb + 0x600)
-    ptrWrite32 (c + 69) (tb + 0x260)
-    ptrWrite32 (c + 74) (tb + 0x268)
-    ptrWrite32 (c + 85) (tb + 0x258)
-
-let apGdtEntry (g: int) (access: int) (flags: int) =
-    ptrWrite16 g 0xFFFF
-    ptrWrite16 (g + 2) 0
-    ptrWrite8 (g + 4) 0
-    ptrWrite8 (g + 5) access
-    ptrWrite8 (g + 6) flags
-    ptrWrite8 (g + 7) 0
-
-let apWriteGdt (tb: int) =
-    let g = tb + 0x200
-    apGdtEntry (g + 0x08) 0x9A 0xAF   // 64-bit code (L=1)
-    apGdtEntry (g + 0x10) 0x92 0xCF   // data
-    apGdtEntry (g + 0x30) 0x9A 0xCF   // 32-bit code (protected-mode stage)
-    ptrWrite16 (tb + 0x240) 63
-    ptrWrite32 (tb + 0x242) g
-
-let writeApTrampoline (tb: int) =
-    memzero tb 4096
-    apWriteCode16 tb
-    apWriteCode32 tb
-    apWriteCode64 tb
-    apWriteGdt tb
-
-// UEFI memory type covering [addr, addr+4K), or -1
-let apUefiTypeAt (addr: int) =
-    let mapBase = ctxRead64 ctxMemoryMapBase
-    let mapCount = ctxRead64 ctxMemoryMapCount
-    let descSize = ctxRead64 ctxMemoryMapDescSize
-    let mutable typ = -1
-    let mutable di = 0
-    if mapBase <> 0 && descSize <> 0 then
-        while di < mapCount do
-            let desc = mapBase + di * descSize
-            let phys = ptrRead64 (desc + 8)
-            let bytes = ptrRead64 (desc + 24) * 4096
-            if addr >= phys && addr + 4096 <= phys + bytes then typ <- ptrRead32 desc
-            di <- di + 1
-    typ
-
-// 7 = Conventional; 3/4 = BootServices code/data (free after ExitBootServices)
-let apPageUsable (addr: int) (pass: int) =
-    let t = apUefiTypeAt addr
-    if t = 7 then 1
-    elif pass = 1 && (t = 3 || t = 4) then 1
-    else 0
-
-let apPickTrampoline () =
-    if ctxRead64 ctxMemoryMapBase = 0 then 0x8000
-    elif apPageUsable 0x8000 0 = 1 then 0x8000
+let apPickTrampoline () : PAddr =
+    if bootMemDescCount () = 0 || apPageUsable (paddrOf 0x8000L) 0 then paddrOf 0x8000L
     else
-        let mutable pick = 0
+        let mutable found = paddrOf 0L
         let mutable pass = 0
-        while pass < 2 && pick = 0 do
-            let mutable a = 0x2000
-            while a <= 0xF000 && pick = 0 do
-                if apPageUsable a pass = 1 then pick <- a
-                a <- a + 0x1000
+        while pass < 2 && found = paddrOf 0L do
+            let mutable a = 0x2000L
+            while a <= 0xF000L && found = paddrOf 0L do
+                let p = paddrOf a
+                if apPageUsable p pass then found <- p
+                a <- a + 0x1000L
             pass <- pass + 1
-        pick
+        found
 
-// CPUs to run (BSP included): MADT count capped at maxCpus; without a MADT,
-// maxCpus (with a broadcast SIPI, extra APs park).
-let apWantCpus () =
-    if acpiCpuCount > 0 && acpiCpuCount < maxCpus then acpiCpuCount else maxCpus
+// The first two stages run below 64 KiB; all their address fields are physical.
+let apWriteTrampoline (tb: KPtr) (phys: PAddr) =
+    let a = int (int64 phys)
+    kZero tb 4096<bytes>
+    apCopyBytes tb [| 0xFA; 0x31; 0xC0; 0x8E; 0xD8; 0x66; 0x0F; 0x01; 0x16; 0; 0;
+                      0x0F; 0x20; 0xC0; 0x0C; 1; 0x0F; 0x22; 0xC0; 0xEA; 0; 0; 0x30; 0 |]
+    kWr16 tb 9<bytes> (a + 0x240)
+    kWr16 tb 20<bytes> (a + 0x40)
+    let c = kAdd tb 0x40<bytes>
+    apCopyBytes c [| 0x66; 0xB8; 0x10; 0; 0x8E; 0xD8; 0x8E; 0xC0; 0x8E; 0xD0;
+                     0xA1; 0; 0; 0; 0; 0x0F; 0x22; 0xE0;
+                     0xA1; 0; 0; 0; 0; 0x0F; 0x22; 0xD8;
+                     0xB9; 0x80; 0; 0; 0xC0; 0xA1; 0; 0; 0; 0; 0x31; 0xD2; 0x0F; 0x30;
+                     0xB9; 0x77; 2; 0; 0; 0xA1; 0; 0; 0; 0; 0x8B; 0x15; 0; 0; 0; 0; 0x0F; 0x30;
+                     0xA1; 0; 0; 0; 0; 0x0F; 0x22; 0xC0; 0xEA; 0; 0; 0; 0; 8; 0 |]
+    kWr32 c 11<bytes> (a + 0x298)
+    kWr32 c 19<bytes> (a + 0x250)
+    kWr32 c 32<bytes> (a + 0x290)
+    kWr32 c 46<bytes> (a + 0x2A8)
+    kWr32 c 52<bytes> (a + 0x2AC)
+    kWr32 c 59<bytes> (a + 0x2A0)
+    kWr32 c 67<bytes> (a + 0x100)
+    let x = kAdd tb 0x100<bytes>
+    // CPUID leaf 1 gives the initial xAPIC ID even when MMIO is still disabled.
+    // Announce it, then wait for the BSP to publish this CPU's runtime block.
+    apCopyBytes x [| 0xB8; 0x10; 0; 0; 0; 0x8E; 0xD8; 0x8E; 0xD0;
+                     0x48; 0x8B; 0x04; 0x25; 0; 0; 0; 0; 0x0F; 0x22; 0xD8;
+                     0x48; 0x8B; 0x04; 0x25; 0; 0; 0; 0; 0x0F; 0x01; 0x18;
+                     0xB8; 1; 0; 0; 0; 0x0F; 0xA2; 0xC1; 0xEB; 24;
+                     0xBF; 0; 0; 0; 0; 0xC6; 0x04; 0x1F; 1;
+                     0xBF; 0; 0; 0; 0; 0x48; 0x8B; 0x3C; 0xDF;
+                     0x48; 0x85; 0xFF; 0x74; 0xF2;
+                     0xFF; 0x24; 0x25; 0; 0; 0; 0 |]
+    kWr32 x 13<bytes> (a + 0x288)
+    kWr32 x 24<bytes> (a + 0x268)
+    kWr32 x 42<bytes> (a + 0x500)
+    kWr32 x 51<bytes> (a + 0x600)
+    kWr32 x 67<bytes> (a + 0x260)
+    let g = kAdd tb 0x200<bytes>
+    kWr16 g 8<bytes> 0xFFFF; kWr8 g 13<bytes> 0x9A; kWr8 g 14<bytes> 0xAF
+    kWr16 g 16<bytes> 0xFFFF; kWr8 g 21<bytes> 0x92; kWr8 g 22<bytes> 0xCF
+    kWr16 g 48<bytes> 0xFFFF; kWr8 g 53<bytes> 0x9A; kWr8 g 54<bytes> 0xCF
+    kWr16 tb 0x240<bytes> 63
+    kWr32 tb 0x242<bytes> (a + 0x200)
+    // The protected-mode stage disables PCIDE; do not load the BSP's PCID
+    // as reserved CR3 bits on the AP. Preserve PWT/PCD.
+    let cr3 = hwReadCr3 () &&& ~~~0xFE7L
+    kWr64 tb 0x288<bytes> cr3
+    let low =
+        if cr3 < 0x100000000L then cr3
+        else
+            let pg = pageAllocK ()
+            if pg = kptrNull || int64 (paddrOfKva pg) >= 0x100000000L then kernelPanic "AP low PML4"
+            kCopy pg (kvaOfPaddr (paddrOf (cr3 &&& ~~~0xFFFL))) 4096<bytes>
+            int64 (paddrOfKva pg)
+    kWr64 tb 0x250<bytes> low
+    kWr64 tb 0x290<bytes> ((hwReadMsr 0xC0000080 &&& ~~~0x400L) ||| 0x100L)
+    kWr64 tb 0x298<bytes> ((hwReadCr4 () &&& ~~~((1L <<< 17) ||| (1L <<< 23))) ||| 0x20L)
+    kWr64 tb 0x2A0<bytes> (hwReadCr0 () ||| (1L <<< 31) ||| 1L)
+    kWr64 tb 0x2A8<bytes> (hwReadMsr 0x277)
+    kWrPtr tb 0x268<bytes> nativeIdtr
+    kWr64 tb 0x260<bytes> (int64 (cpuEnterCode ()))
 
-// Values the 32-bit stage loads (the BSP's control registers, so caching,
-// NX (EFER.NXE, needed if firmware page tables use the XD bit), SSE and WP
-// match). PCIDE/CET can't be set in that stage and are left off.
-let apStoreCpuState (tb: int) =
-    let cr3 = cpuReadCr3 ()
-    ptrWrite64 (tb + 0x288) cr3
-    let low = if cr3 < (1 <<< 32) then cr3 else 0
-    ptrWrite64 (tb + 0x250) low
-    let efer = cpuReadMsr 0xC0000080
-    ptrWrite64 (tb + 0x290) ((efer &&& ~~~0x400) ||| 0x100)
-    let cr4 = cpuReadCr4 ()
-    ptrWrite64 (tb + 0x298) ((cr4 &&& ~~~((1 <<< 17) ||| (1 <<< 23))) ||| 0x20)
-    ptrWrite64 (tb + 0x2A0) (cpuReadCr0 () ||| (1 <<< 31) ||| 1)
-    // IA32_PAT (J maps the GPU aperture WC via PAT entry 4): every CPU must
-    // use the same PAT, so APs load the BSP's before enabling paging.
-    ptrWrite64 (tb + 0x2A8) (cpuReadMsr 0x277)
+let private pageGuardTestWait (stage: int) =
+    let limit = deadlineInMs 30000L<ms>
+    while kRd32 apTramp 0xE00<bytes> <> stage && not (deadlinePassed limit) do cpuRelax ()
+    if kRd32 apTramp 0xE00<bytes> <> stage then kernelPanic "[GUARDTEST] rendezvous timeout"
 
-// The BSP's PML4 must be below 4 GiB for the 32-bit mov cr3; if it isn't,
-// give the APs a low copy for the switch (they reload the real CR3 at once).
-let apLowPml4 (tb: int) =
-    if ptrRead64 (tb + 0x250) = 0 then
-        let pg = pageAllocContiguous 1
-        if pg <> 0 then
-            let src = cpuReadCr3 () &&& ~~~0xFFF
-            let mutable i = 0
-            while i < 4096 do
-                ptrWrite64 (pg + i) (ptrRead64 (src + i))
-                i <- i + 8
-            ptrWrite64 (tb + 0x250) pg
+let pageGuardTestAp () =
+    if cpuIndex () = 1 && kRd32 apTramp 0xE10<bytes> = 1 then
+        pageGuardTestWait 2
+        let guard = kRdPtr apTramp 0xE08<bytes>
+        if kRd64 guard 0<bytes> <> 0x4761726454657374L then kernelPanic "[GUARDTEST] prime failed"
+        kWr32 apTramp 0xE00<bytes> 3
+        pageGuardTestWait 4
+        if kRd64 guard 0<bytes> <> 0x4761726454657374L then kernelPanic "[GUARDTEST] restored access failed"
+        kWr32 apTramp 0xE00<bytes> 5
+        pageGuardTestWait 6
+        let value = kRd64 guard 0<bytes>
+        putS "[GUARDTEST] FAIL stale mapping value="; putxL value; nl ()
+        kernelPanic "[GUARDTEST] guard did not fault"
 
-// Scheduler stack + context (own heap, shared code tables) for one AP slot
-let apPrepareSlot (tb: int) (slot: int) =
-    // 256KB per AP scheduler stack (same as spawned procs): fsc frames
-    // run 4-40KB each (putS alone is ~9KB), so 16KB overflowed.
-    let apStackPages = 64
-    let stack = pageAllocContiguous apStackPages
-    let ctx = pageAllocContiguous 1
-    if ctx <> 0 then
-        memzero ctx 4096
-        // AP heap: 64 pages (256KB) — closures capture many module globals
-        let apHeapPages = 64
-        let apHeap = pageAllocContiguous apHeapPages
-        if apHeap <> 0 then
-            ptrWrite64 (ctx + ctxAllocPtr) apHeap
-            ptrWrite64 (ctx + ctxAllocEnd) (apHeap + apHeapPages * 4096)
-        // Copy shared tables from BSP context
-        let copyCtxField off = ptrWrite64 (ctx + off) (ctxRead64 off)
-        copyCtxField ctxTypeDescTable; copyCtxField ctxTypeDescCount
-        copyCtxField ctxStackMapTable; copyCtxField ctxStackMapCount
-        copyCtxField ctxFuncTableBase; copyCtxField ctxFuncTableCount
-        copyCtxField ctxBuiltinTableBase; copyCtxField ctxBuiltinTableCount
-        copyCtxField ctxFuncGcInfoBase; copyCtxField ctxFuncGcInfoCount
-        copyCtxField ctxCodeBaseAddr; copyCtxField ctxGcTrampoline
-    if stack <> 0 && ctx <> 0 then
-        ptrWrite64 (tb + 0x400 + slot * 8) (stack + apStackPages * 4096)
-        ptrWrite64 (tb + 0x600 + slot * 8) ctx
-        1
-    else 0
+/// BSP, after apSignalReady; requires at least two CPUs and the shared IDT.
+let pageGuardTestStart () =
+    if apTramp <> kptrNull && kRd32 apTramp 0xE10<bytes> <> 0 then
+        if smpCpusOnline < 2 then kernelPanic "[GUARDTEST] requires an AP"
+        let user = paddrOf (int64 umUserWindowBase)
+        if pageMapIdentity4kP user <> 0 || pageMapWcEarly user 4096L<bytes> <> kptrNull then
+            kernelPanic "[GUARDTEST] mapped private user window"
+        let pid = spawnProc "guardtest" 0 (heapSize 1048576L<bytes>) 0L<bytes> (fun () -> ())
+        if int pid = 0 then kernelPanic "[GUARDTEST] spawn failed"
+        let guard = kAdd (kRdPtr (kptrOf (rtProcRec (int pid))) 40<bytes>) -4096<bytes>
+        let phys = paddrOfKva guard
+        pageStackUnguard phys
+        kWr64 guard 0<bytes> 0x4761726454657374L
+        kWrPtr apTramp 0xE08<bytes> guard
+        kWr32 apTramp 0xE00<bytes> 2
+        pageGuardTestWait 3
+        pageStackGuard phys
+        pageStackUnguard phys
+        kWr32 apTramp 0xE00<bytes> 4
+        pageGuardTestWait 5
+        pageStackGuard phys
+        if pageMapIdentity4kP phys <> 0 || pageMapIdentityRangeP phys 4096 <> 0 then
+            kernelPanic "[GUARDTEST] identity mapping replaced guard"
+        if pageMapWcEarly phys 4096L<bytes> <> kptrNull then
+            kernelPanic "[GUARDTEST] WC mapping replaced guard"
+        putS "[GUARDTEST] primed and restored on AP; fault address="; putxL (int64 guard); nl ()
+        kWr32 apTramp 0xE00<bytes> 6
+        while true do cpuRelax ()
 
-// kernel.fs: let the started APs enter their schedulers
-let apSignalReady () =
-    if apReadyFlag <> 0 then
-        ptrWrite64 apReadyFlag 1
+let private apStartupSlot cpu = (0x400 + cpu * 4) * 1<bytes>
+let private apArrived = 1
+let private apAdmitted = 2
 
-let lapicIcrLo = lapicBase + 0x300
-let lapicIcrHi = lapicBase + 0x310
+let private apInitLocal (tb: KPtr) =
+    umApCpuSetup ()
+    // x2APIC must first be disabled before selecting xAPIC MMIO mode.
+    let apic = hwReadMsr 0x1B
+    let keep = apic &&& 0x100L
+    if (apic &&& 0x400L) <> 0L then hwWriteMsr 0x1B ((apic &&& ~~~0xFFFL) ||| keep)
+    hwWriteMsr 0x1B (int64 lapicMmio ||| keep ||| 0x800L)
+    regWr32 lapicMmio 0xF0<regoff> 0x1FF
+    regWr32 lapicMmio 0x3E0<regoff> 0x0B
+    regWr32 lapicMmio 0x320<regoff> (0x10000 ||| 48)
+    regWr32 lapicMmio 0x380<regoff> 0
+    let cpu = cpuIndex ()
+    if hwReadMsr 0x277 <> kRd64 tb 0x2A8<bytes> then kernelPanic "AP PAT mismatch"
+    kWr32 tb (apStartupSlot cpu) apArrived
+    while kRd32 tb 0x300<bytes> = 0 do cpuRelax ()
+    cpu
+
+let private apActivate () =
+    hwEnableInterrupts ()
+    pageGuardCpuOnline ()
+
+let private apEntry (tb: KPtr) =
+    let cpu = apInitLocal tb
+    // A late AP must not enter the scheduler uncounted. The BSP grants
+    // admission before releasing the common boot barrier.
+    if kRd32 tb (apStartupSlot cpu) <> apAdmitted then
+        while true do Raw.hlt ()
+    apActivate ()
+    pageGuardTestAp ()
+    putS "[AP] sched start cpu="; putd (getLapicId ()); nl ()
+    procSchedule cpu
 
 let apIcrWait () =
-    let mutable n = 1000000
-    while (ptrRead32 lapicIcrLo) &&& 0x1000 <> 0 && n > 0 do
-        cpuPause ()
-        n <- n - 1
+    let limit = deadlineInUs 100000L<us>
+    while (regRd32 lapicMmio 0x300<regoff> &&& 0x1000) <> 0 && not (deadlinePassed limit) do cpuRelax ()
+    if (regRd32 lapicMmio 0x300<regoff> &&& 0x1000) <> 0 then kernelPanic "AP ICR timeout"
 
-// INIT, then SIPI twice (per the MP spec) to one APIC ID
-let apStartOne (apicId: int) (vector: int) =
+let apSend (id: int) (cmd: int) =
     apIcrWait ()
-    ptrWrite32 lapicIcrHi (apicId <<< 24)
-    ptrWrite32 lapicIcrLo 0x00004500
-    delayUs 10000      // SDM: 10 ms after INIT
-    apIcrWait ()
-    ptrWrite32 lapicIcrHi (apicId <<< 24)
-    ptrWrite32 lapicIcrLo (0x00004600 ||| vector)
-    delayUs 200        // 200 us after each SIPI
-    apIcrWait ()
-    ptrWrite32 lapicIcrHi (apicId <<< 24)
-    ptrWrite32 lapicIcrLo (0x00004600 ||| vector)
-    delayUs 200
+    regWr32 lapicMmio 0x310<regoff> (id <<< 24)
+    regWr32 lapicMmio 0x300<regoff> cmd
 
-// No MADT: broadcast to all-excluding-self (extra APs park)
-let apStartBroadcast (vector: int) =
-    ptrWrite32 lapicIcrLo 0x000C4500
-    delayUs 10000
-    ptrWrite32 lapicIcrLo (0x000C4600 ||| vector)
-    delayUs 200
-    ptrWrite32 lapicIcrLo (0x000C4600 ||| vector)
-    delayUs 200
+let apPrepareCpu (tb: KPtr) (id: int) =
+    let cpu = cpuIndexFor id
+    startCpu cpu (heapSize 1048576L<bytes>) (fun () -> apEntry tb)
+    kWrPtr tb ((0x600 + id * 8) * 1<bytes>) (perCpuBlock cpu)
+    cpu
 
-// Start the MADT's enabled APs (not the BSP), at most `limit`
-let apStartListed (vector: int) (limit: int) =
-    let bspId = getLapicId ()
-    let mutable started = 0
-    let mutable i = 0
-    while i < acpiCpuCount && i < acpiMaxCpuIds && started < limit do
-        let id = acpiCpuIds.[i]
-        if id <> bspId then
-            apStartOne id vector
-            started <- started + 1
-        i <- i + 1
-    started
+// A SIPI is asynchronous: a virtual AP can be runnable without having been
+// scheduled by the machine monitor yet. Do not admit it until setup finishes.
+let private apStartupDeadline () = deadlineInMs 5000L<ms>
 
-// Up to ~1 s for the started APs to check in
-let apWaitReady (tb: int) (want: int) =
-    let mutable ready = ptrRead64 (tb + 0x260)
-    let mutable ms = 0
-    while ready < want && ms < 1000 do
-        delayUs 1000
-        ready <- ptrRead64 (tb + 0x260)
-        ms <- ms + 1
-    ready
+let apAwaitCpu (tb: KPtr) (id: int) (cpu: int) =
+    let slot = apStartupSlot cpu
+    let limit = apStartupDeadline ()
+    while kRd32 tb slot = 0 && not (deadlinePassed limit) do cpuRelax ()
+    if kRd32 tb slot = apArrived then
+        smpCpusOnline <- smpCpusOnline + 1
+        rtOnlineCpus <- smpCpusOnline
+        kWr32 tb slot apAdmitted
+        putS "[AP] CPU "; putd id; putS " online pat=bsp\n"
+        true
+    else
+        putS "[SMP] AP did not start: "; putd id; nl ()
+        false
 
 let bootAPs () =
-    let want = apWantCpus () - 1
-    let tb = apPickTrampoline ()
-    putS "[SMP] trampoline="
-    putx32 tb
-    putS " uefi-type="
-    putd (apUefiTypeAt tb)
-    putS " gop-page-type="
-    putd (apUefiTypeAt 0x1000)
-    nl ()
-    if want <= 0 then
-        putS "[SMP] 1 CPUs online\n"
-    elif tb = 0 then
-        putS "[SMP] no free page below 64K for the AP trampoline; APs not started\n"
+    let phys = apPickTrampoline ()
+    if phys = paddrOf 0L then putS "[SMP] no trampoline page\n"
     else
+        putS "[SMP] trampoline="
+        putx32 (int phys)
+        putS " uefi-type="
+        putd (apUefiTypeAt phys)
+        nl ()
+        let tb = kvaOfPaddr phys
         apTramp <- tb
-        apReadyFlag <- tb + 0x300
-        writeApTrampoline tb
-        apStoreCpuState tb
-        apLowPml4 tb
-        ptrWrite64 (tb + 0x260) 0
-        ptrWrite64 apReadyFlag 0
-        ptrWrite64 (tb + 0x268) (isrStubPage + 256)  // BSP's IDTR (shared IDT)
-        ptrWrite64 (tb + 0x258) (objAddr (fun () -> apEntry ()))
-        ptrWrite64 (tb + 0x270) 1
-        let mutable slots = 1
-        while slots <= want && slots < apMaxSlots && apPrepareSlot tb slots = 1 do
-            slots <- slots + 1
-        ptrWrite64 (tb + 0x278) slots
-        let vector = tb / 4096
-        // line-atomic console + per-CPU log lines before any AP can print
+        apWriteTrampoline tb phys
+        // The opt-in test rendezvous occupies the unused end of this shared page.
+        if fwcfgFind "opt/fsc/guardtest" <> 0 then
+            kWr32 tb 0xE00<bytes> 1
+            kWr32 tb 0xE10<bytes> 1
+        // All idle heaps must inherit the same process table, not lazily
+        // allocate a separate table when their first scheduler scan runs.
+        rtProcAreaGet () |> ignore
+        // Publish console SMP mode before startCpu copies the AP heap.
         putcSmp <- 1
         logRingSmp <- 1
-        let sent = if acpiCpuCount > 1 then apStartListed vector (slots - 1) else 0
-        if acpiCpuCount <= 1 then apStartBroadcast vector
-        let ready = apWaitReady tb (slots - 1)
-        smpCpusOnline <- ready + 1
-        if ready > 0 then isrWakeSetSmp 1
-        putS "[SMP] "
-        putd (ready + 1)
-        putS " CPUs online (madt="
-        putd acpiCpuCount
-        putS " sent="
-        putd sent
-        putS ")\n"
+        let bsp = getLapicId ()
+        let vector = int (int64 phys / 4096L)
+        if acpiCpuCount > 1 then
+            let mutable i = 0
+            let mutable failed = false
+            while i < acpiCpuCount && i < acpiMaxCpuIds && smpCpusOnline < rtMaxCpus && not failed do
+                let id = acpiCpuIds.[i]
+                if id <> bsp then
+                    let cpu = apPrepareCpu tb id
+                    apSend id 0x4500
+                    spinUs 10000L<us>
+                    apSend id (0x4600 ||| vector)
+                    spinUs 200L<us>
+                    apSend id (0x4600 ||| vector)
+                    failed <- not (apAwaitCpu tb id cpu)
+                i <- i + 1
+        elif acpiCpuCount = 0 then
+            // All-excluding-self broadcast; excess APs stay parked in the
+            // trampoline until a block is published for their APIC ID.
+            apIcrWait (); regWr32 lapicMmio 0x300<regoff> 0xC4500
+            spinUs 10000L<us>
+            apIcrWait (); regWr32 lapicMmio 0x300<regoff> (0xC4600 ||| vector)
+            spinUs 200L<us>
+            apIcrWait (); regWr32 lapicMmio 0x300<regoff> (0xC4600 ||| vector)
+            let mutable limit = apStartupDeadline ()
+            let mutable failed = false
+            while not (deadlinePassed limit) && smpCpusOnline < rtMaxCpus && not failed do
+                let mutable id = 0
+                while id < 256 && smpCpusOnline < rtMaxCpus && not failed do
+                    if id <> bsp && kRd8 tb ((0x500 + id) * 1<bytes>) <> 0 && kRdPtr tb ((0x600 + id * 8) * 1<bytes>) = kptrNull then
+                        let cpu = apPrepareCpu tb id
+                        failed <- not (apAwaitCpu tb id cpu)
+                        limit <- apStartupDeadline ()
+                    id <- id + 1
+                cpuRelax ()
+        putS "[SMP] "; putd smpCpusOnline; putS " CPUs online (madt="; putd acpiCpuCount; putS ")\n"
+
+let apSignalReady () =
+    if apTramp <> kptrNull then kWr32 apTramp 0x300<bytes> 1
+
+// Suspend from a scheduler boundary, with no process stack selected. Each
+// AP retains its scheduler heap, stack, IDT, GDT/TSS and all proc slots.
+let private cpuSleepPhase = 576<bytes>
+let private cpuSleepFloor = 584<bytes>
+let private cpuSleepRunning = 1
+let private cpuSleepRequest = 2
+let private cpuSleepParked = 3
+let private cpuSleepRestored = 4
+
+[<Struct>]
+type CpuSleepRegisters = {
+    Apic: int64
+    Svr: int
+    Lvt: int
+    Divide: int
+    Fs: int64
+    Gs: int64
+    KernelGs: int64
+    Tsc: int64
+}
+
+let cpuSleepSave () =
+    { Apic = hwReadMsr 0x1B; Svr = regRd32 lapicMmio 0xF0<regoff>
+      Lvt = regRd32 lapicMmio 0x320<regoff>; Divide = regRd32 lapicMmio 0x3E0<regoff>
+      Fs = hwReadMsr 0xC0000100; Gs = hwReadMsr 0xC0000101; KernelGs = hwReadMsr 0xC0000102
+      Tsc = hwReadMsr 0x10 }
+
+let cpuSleepRestore (saved: CpuSleepRegisters) (floor: int64) =
+    let tsc = max saved.Tsc floor
+    if hwReadMsr 0x10 < tsc then hwWriteMsr 0x10 tsc
+    hwWriteMsr 0xC0000100 saved.Fs
+    hwWriteMsr 0xC0000101 saved.Gs
+    hwWriteMsr 0xC0000102 saved.KernelGs
+    hwWriteMsr 0x1B saved.Apic
+    regWr32 lapicMmio 0xF0<regoff> saved.Svr
+    regWr32 lapicMmio 0x3E0<regoff> saved.Divide
+    regWr32 lapicMmio 0x320<regoff> saved.Lvt
+    procTimerStop ()
+
+/// Save native ABI state, GDTR, IDTR and the aligned FXSAVE image (at +64).
+/// Both sleep instructions leave the frame intact until reset-vector entry.
+let cpuSleepCode (body: byte[]) =
+    let save =
+        [| 0x55uy; 0x53uy; 0x41uy; 0x54uy; 0x41uy; 0x55uy; 0x41uy; 0x56uy; 0x41uy; 0x57uy
+           0x48uy; 0x89uy; 0x27uy                                        // mov [rdi],rsp
+           0x48uy; 0x8Duy; 0x05uy; byte (17 + body.Length); 0uy; 0uy; 0uy // lea rax,[rip+restore]
+           0x48uy; 0x89uy; 0x47uy; 8uy                                   // mov [rdi+8],rax
+           0x0Fuy; 0x01uy; 0x4Fuy; 16uy                                  // sidt [rdi+16]
+           0x0Fuy; 0x01uy; 0x47uy; 26uy                                  // sgdt [rdi+26]
+           0x48uy; 0x0Fuy; 0xAEuy; 0x47uy; 64uy |]                         // fxsave64 [rdi+64]
+    let restore = [| 0x41uy; 0x5Fuy; 0x41uy; 0x5Euy; 0x41uy; 0x5Duy; 0x41uy; 0x5Cuy; 0x5Buy; 0x5Duy; 0xC3uy |]
+    Array.append save (Array.append body restore)
+
+let private cpuSleepRetarget (phys: PAddr) (ctx: KPtr) =
+    kWrPtr (kvaOfPaddr phys) 0x102<bytes> ctx
+
+let cpuSleepVector (phys: PAddr) (ctx: KPtr) =
+    // No AP executes this page while it is rewritten. Install the long-mode
+    // resume entry over the cold-start entry, keeping its 16/32-bit stages.
+    let tb = kvaOfPaddr phys
+    apWriteTrampoline tb phys
+    let stage = kAdd tb 0x100<bytes>
+    apCopyBytes stage
+        [| 0x48; 0xBF; 0; 0; 0; 0; 0; 0; 0; 0      // mov rdi,context
+           0x66; 0xB8; 0x10; 0; 0x8E; 0xD8; 0x8E; 0xC0; 0x8E; 0xD0
+           0x0F; 0x01; 0x57; 26                     // lgdt [rdi+26]
+           0x48; 0x8B; 0x47; 28                     // mov rax,[rdi+28] (GDT base)
+           0x80; 0x60; 45; 0xFD                     // clear TSS busy bit
+           0x66; 0xB8; 0x28; 0; 0x0F; 0x00; 0xD8  // mov ax,0x28; ltr ax
+           0x0F; 0x01; 0x5F; 16                     // lidt [rdi+16]
+           0x48; 0x0F; 0xAE; 0x4F; 64               // fxrstor64 [rdi+64]
+           0xFC; 0x48; 0x8B; 0x27                   // cld; mov rsp,[rdi]
+           0xB8; 1; 0; 0; 0; 0xFF; 0x67; 8 |]      // mov eax,1; jmp [rdi+8]
+    cpuSleepRetarget phys ctx
+
+[<Struct>]
+type private ApSleepTarget = { Id: int; Cpu: int; Context: KPtr }
+
+type ApSleepGroup = private { Trampoline: PAddr; Targets: ApSleepTarget[] }
+
+let private apSleepAwait (ctx: KPtr) (phase: int) (until: Deadline) =
+    while kRd32 ctx cpuSleepPhase <> phase && not (deadlinePassed until) do cpuRelax ()
+    if kRd32 ctx cpuSleepPhase <> phase then kernelPanic "S3 AP rendezvous timeout"
+
+let private apSleepAtBoundary (ctx: KPtr) (park: CodePtr) =
+    if kRd32 ctx cpuSleepPhase = cpuSleepRequest then
+        let enabled = irqSaveDisable ()
+        let saved = cpuSleepSave ()
+        procTimerStop ()
+        // The stub publishes Parked only after saving the continuation.
+        // With IF clear it cannot continue without an INIT/SIPI.
+        if callCode2 park (int64 ctx) (int64 (kAdd ctx cpuSleepPhase)) <> 1L then
+            kernelPanic "S3 AP returned without restart"
+        cpuSleepRestore saved (kRd64 ctx cpuSleepFloor)
+        kWr32 ctx cpuSleepPhase cpuSleepRestored
+        // No dispatch until all CPUs have acknowledged restart.
+        while kRd32 ctx cpuSleepPhase <> cpuSleepRunning do cpuRelax ()
+        irqRestore enabled
+
+let private apStartAt (id: int) (phys: PAddr) =
+    let vector = int (int64 phys / 4096L)
+    apSend id 0x4500
+    spinUs 10000L<us>
+    apSend id (0x4600 ||| vector)
+    spinUs 200L<us>
+    apSend id (0x4600 ||| vector)
+    apIcrWait ()
+
+/// This lane starts only the explicitly wired MADT APs. It does not
+/// broadcast SIPIs or publish the low handoff page as ordinary AP state.
+let apSleepStart (phys: PAddr) (ids: int[]) =
+    if phys = paddrOf 0L || ids.Length = 0 || ids.Length >= rtMaxCpus then
+        kernelPanic "S3 AP configuration unavailable"
+    let tb = kvaOfPaddr phys
+    apWriteTrampoline tb phys
+    rtProcAreaGet () |> ignore
+    putcSmp <- 1
+    logRingSmp <- 1
+    let park = stubInstall "s3-ap-park" (cpuSleepCode
+                   [| 0x0Fuy; 0x09uy                                    // wbinvd
+                      0xC7uy; 0x06uy; byte cpuSleepParked; 0uy; 0uy; 0uy // mov dword [rsi],Parked
+                      0xF4uy; 0xEBuy; 0xFDuy |]) []                    // hlt; jmp hlt
+    let targets =
+        Array.map (fun id ->
+            let cpu = cpuIndexFor id
+            let ctx = pageAllocK ()
+            if ctx = kptrNull then kernelPanic "S3 AP context allocation failed"
+            kZero ctx pageBytes
+            startCpu cpu (heapSize 1048576L<bytes>) (fun () ->
+                let local = apInitLocal tb
+                apActivate ()
+                kWr32 ctx cpuSleepPhase cpuSleepRunning
+                procScheduleWith local (fun () -> apSleepAtBoundary ctx park))
+            kWrPtr tb ((0x600 + id * 8) * 1<bytes>) (perCpuBlock cpu)
+            { Id = id; Cpu = cpu; Context = ctx }) ids
+    kWr32 tb 0x300<bytes> 1
+    for target in targets do apStartAt target.Id phys
+    let until = deadlineInMs 1000L<ms>
+    for target in targets do apSleepAwait target.Context cpuSleepRunning until
+    rtOnlineCpus <- targets.Length + 1
+    { Trampoline = phys; Targets = targets }
+
+let apSleepCpus (group: ApSleepGroup) = Array.map (fun target -> target.Cpu) group.Targets
+
+let apSleepPark (group: ApSleepGroup) =
+    for target in group.Targets do kWr32 target.Context cpuSleepPhase cpuSleepRequest
+    let until = deadlineInMs 1000L<ms>
+    for target in group.Targets do apSleepAwait target.Context cpuSleepParked until
+
+let apSleepRestart (group: ApSleepGroup) =
+    for target in group.Targets do
+        kWr64 target.Context cpuSleepFloor (hwReadMsr 0x10)
+        cpuSleepRetarget group.Trampoline target.Context
+        apStartAt target.Id group.Trampoline
+        apSleepAwait target.Context cpuSleepRestored (deadlineInMs 1000L<ms>)
+    for target in group.Targets do kWr32 target.Context cpuSleepPhase cpuSleepRunning
 
 // ============================================================================
 // Kernel panic: serial report + crash screen drawn straight into the
@@ -419,32 +451,26 @@ let bootAPs () =
 // rdi r8..r15), +128 vector (255 = software panic), +136 error code, +144 RIP,
 // +152 CS, +160 RFLAGS, +168 RSP, +176 SS, +184 CR2, +192 CR3,
 // +256 lock word (first CPU to panic wins; the rest park).
-let mutable panicArea = 0
-let mutable panicStackTop = 0
-let mutable panicCtx = 0
-let mutable panicRbpStub = 0     // fake closure: mov rax, rbp ; ret
-let mutable panicMsg = ""
-
-let panicAreaInit () =
-    if panicArea = 0 then
-        let pg = pageAllocContiguous 1
-        if pg <> 0 then memzero pg 4096
-        panicArea <- pg
+let mutable panicArea = kptrNull
+let mutable private panicNativeStackLow = 0L
+let mutable private panicNativeStackHigh = 0L
+let mutable private panicNativeMessage = kptrNull
+let mutable private panicNativeMessageLen = 0
 
 // --- framebuffer text (8x16 font from font.fs, read-only) ---
-let mutable panicFb = 0
+let mutable panicFb = kptrNull
 let mutable panicStride = 0
 let mutable panicW = 0
 let mutable panicH = 0
 
 let panicFill (color: int) =
-    let pair = (color <<< 32) ||| color
+    let pair = (int64 color <<< 32) ||| int64 color
     let mutable y = 0
     while y < panicH do
-        let row = panicFb + y * panicStride
+        let row = kAdd panicFb ((y * panicStride) * 1<bytes>)
         let mutable x = 0
         while x + 1 < panicW do
-            ptrWrite64 (row + x * 4) pair
+            kWr64 row ((x * 4) * 1<bytes>) pair
             x <- x + 2
         y <- y + 1
 
@@ -455,12 +481,12 @@ let panicDrawChar (col: int) (rowIdx: int) (ch: int) (fg: int) (bg: int) =
         let c = if ch < 32 || ch > 126 then 63 else ch
         let mutable r = 0
         while r < 16 do
-            let bits = fontGlyphs.[c * 16 + r]
-            let p = panicFb + (y0 + r) * panicStride + x0 * 4
+            let bits = kRd8 panicArea ((2048 + c * 16 + r) * 1<bytes>)
+            let p = kAdd panicFb (((y0 + r) * panicStride + x0 * 4) * 1<bytes>)
             let mutable b = 0
             while b < 8 do
                 let px = if (bits >>> (7 - b)) &&& 1 = 1 then fg else bg
-                ptrWrite32 (p + b * 4) px
+                kWr32 p ((b * 4) * 1<bytes>) px
                 b <- b + 1
             r <- r + 1
 
@@ -489,314 +515,110 @@ let panicDrawText (str: string) =
         panicCh (strByteAt str i)
         i <- i + 1
 
-let panicHexN (v: int) (digits: int) =
-    let mutable i = (digits - 1) * 4
-    while i >= 0 do
-        let d = (v >>> i) &&& 0xF
+let panicHex64 (v: int64) =
+    let mutable sh = 60
+    while sh >= 0 do
+        let d = int ((v >>> sh) &&& 15L)
         panicCh (if d < 10 then 48 + d else 87 + d)
-        i <- i - 4
+        sh <- sh - 4
 
-let panicHex (v: int) = panicHexN v 16
+let panicNativeDec (n: int) =
+    if n >= 100 then panicCh (48 + n / 100)
+    if n >= 10 then panicCh (48 + (n / 10) % 10)
+    panicCh (48 + n % 10)
 
-let panicDec (v: int) =
-    if v < 0 then
-        panicCh 45
-        panicHexN (0 - v) 16
-    else
-        let mutable div = 1
-        while div * 10 <= v do
-            div <- div * 10
-        let mutable n = v
-        while div > 0 do
-            panicCh (48 + n / div)
-            n <- n - (n / div) * div
-            div <- div / 10
+let panicA (off: int) = kRd64 panicArea (off * 1<bytes>)
 
-// --- report pieces (drawn on the current surface) ---
-let panicExcNames = [| "#DE divide error"; "#DB debug"; "NMI"; "#BP breakpoint";
-                        "#OF overflow"; "#BR bound range"; "#UD invalid opcode";
-                        "#NM device not available"; "#DF double fault"; "CPU exception";
-                        "#TS invalid TSS"; "#NP segment not present"; "#SS stack-segment fault";
-                        "#GP general protection"; "#PF page fault"; "CPU exception";
-                        "#MF x87 FP error"; "#AC alignment check"; "#MC machine check";
-                        "#XM SIMD FP" |]
-
-// The GC traps with UD2 when a process's heap is exhausted; tell that apart
-// by the faulting context (saved R14) being mid-collection.
-// Also: the allocation slow path calls ctx[72] (GC trampoline). Kernel
-// contexts get a UD2 stub there (panicInit), so RIP = that stub means the
-// kernel heap ran out (or, in an image without a collector, any heap).
-let mutable panicGcStub = 0
-
-let panicIsGcOom () =
-    let r14 = ptrRead64 (panicArea + 112)
-    if ptrRead64 (panicArea + 128) <> 6 && ptrRead64 (panicArea + 128) <> 13 && ptrRead64 (panicArea + 128) <> 14 then 0
-    elif r14 < 0x1000 || r14 >= (1 <<< 32) || r14 &&& 7 <> 0 then 0
-    elif ptrRead64 (panicArea + 128) = 6 && ptrRead64 (r14 + 160) <> 0 then 1   // ctx[160] = GC active
-    elif panicGcStub <> 0 && ptrRead64 (panicArea + 144) = panicGcStub then 2
-    else 0
-
-let panicOnPid0 () =
-    if perCpuTable = 0 then 1
-    elif getMyPid () = 0 then 1
-    else 0
-
-let panicExcName (v: int) =
-    if panicIsGcOom () = 1 then "GC heap exhausted (UD2 trap in the collector)"
-    elif panicIsGcOom () = 2 && panicOnPid0 () = 1 && kernelHeapFrozen = 1 then "kernel allocated after init (kernel heap is frozen; see the frames below)"
-    elif panicIsGcOom () = 2 && panicOnPid0 () = 1 then "kernel heap exhausted (kernel context has no collector)"
-    elif panicIsGcOom () = 2 then "GC heap exhausted (process heap full; no collector wired for it)"
-    elif v = 255 then "kernel panic"
-    elif v >= 0 && v < 20 then panicExcNames.[v]
-    else "CPU exception"
-
-let panicA (off: int) = ptrRead64 (panicArea + off)
-
-let panicReg (name: string) (off: int) =
+let panicNativeReg (name: string) (off: int) =
     panicDrawText name
     panicCh 61
-    panicHex (panicA off)
+    panicHex64 (panicA off)
     panicDrawText "  "
 
 let panicDrawHeader (cpu: int) (pid: int) =
-    let v = panicA 128
     panicFg <- 0xFFFF40
-    panicDrawText "*** fsc OS: KERNEL PANIC ***"
-    panicNl ()
+    panicDrawText "*** KERNEL PANIC ***"
     panicNl ()
     panicFg <- 0xFFFFFF
-    panicDrawText (panicExcName v)
-    if v <> 255 then
-        panicDrawText "  (vector "
-        panicDec v
-        panicDrawText ", error code "
-        panicHex (panicA 136)
-        panicCh 41
+    if panicA 128 = 255L then
+        panicDrawText "software panic: "
+        let mutable i = 0
+        while i < panicNativeMessageLen do
+            panicCh (kRd8 panicNativeMessage (i * 1<bytes>))
+            i <- i + 1
     else
-        panicDrawText ": "
-        panicDrawText panicMsg
-    panicNl ()
-    panicDrawText "cpu (LAPIC id) "
-    panicDec cpu
-    panicDrawText "   process pid "
-    panicDec pid
+        panicDrawText "vector "
+        panicNativeDec (int (panicA 128))
+        panicDrawText " error "
+        panicHex64 (panicA 136)
+    panicDrawText " cpu "
+    panicNativeDec cpu
+    panicDrawText " pid "
+    panicNativeDec pid
     panicNl ()
 
 let panicDrawRegs () =
-    panicReg "RIP" 144
-    panicReg "CS" 152
-    panicReg "RFLAGS" 160
-    panicNl ()
-    panicReg "RSP" 168
-    panicReg "SS" 176
-    panicReg "CR2" 184
-    panicReg "CR3" 192
-    panicNl ()
-    panicReg "RAX" 0
-    panicReg "RBX" 24
-    panicReg "RCX" 8
-    panicReg "RDX" 16
-    panicNl ()
-    panicReg "RSI" 48
-    panicReg "RDI" 56
-    panicReg "RBP" 40
-    panicReg "R8 " 64
-    panicNl ()
-    panicReg "R9 " 72
-    panicReg "R10" 80
-    panicReg "R11" 88
-    panicReg "R12" 96
-    panicNl ()
-    panicReg "R13" 104
-    panicReg "R14" 112
-    panicReg "R15" 120
-    panicNl ()
+    panicNativeReg "RIP" 144; panicNativeReg "CS" 152; panicNativeReg "RFLAGS" 160; panicNl ()
+    panicNativeReg "RSP" 168; panicNativeReg "SS" 176; panicNativeReg "CR2" 184; panicNl ()
+    panicNativeReg "CR3" 192; panicNativeReg "RAX" 0; panicNativeReg "RBX" 24; panicNl ()
+    panicNativeReg "RCX" 8; panicNativeReg "RDX" 16; panicNativeReg "RSI" 48; panicNl ()
+    panicNativeReg "RDI" 56; panicNativeReg "RBP" 40; panicNativeReg "R8" 64; panicNl ()
+    panicNativeReg "R9" 72; panicNativeReg "R10" 80; panicNativeReg "R11" 88; panicNl ()
+    panicNativeReg "R12" 96; panicNativeReg "R13" 104; panicNativeReg "R14" 112; panicNl ()
+    panicNativeReg "R15" 120; panicNl ()
 
-// Frame-pointer chain: [rbp] = caller's rbp, [rbp+8] = return address.
-// Stops on anything implausible (null, unaligned, non-increasing, > 4 GiB).
-let panicFrameOk (rbp: int) (prev: int) =
-    if rbp = 0 then 0
-    elif rbp &&& 7 <> 0 then 0
-    elif rbp <= prev then 0
-    elif rbp < 0x1000 || rbp >= (1 <<< 32) then 0
-    else 1
-
-// Code base = address of compiler code offset 0, so "code+X" matches the
-// compiler's layout (func[name] = X in the build log / <image>.map):
-// ctx[192], else boot-info v2 +0x48, else unknown (0: offsets not shown).
-// (Function-table entry 0 is NOT offset 0: the runtime comes first.)
-let panicCodeBase () =
-    let cb = ctxRead64 ctxCodeBaseAddr
-    if cb <> 0 then cb
-    elif bootInfoAddr <> 0 && ptrRead64 (bootInfoAddr + 0x38) >= 2 then ptrRead64 (bootInfoAddr + 0x48)
-    else 0
-
-// Lowest function entry (lower bound of the fsc code when the base is unknown)
-let panicCodeLow () =
-    let ft = ctxRead64 ctxFuncTableBase
-    let n = ctxRead64 ctxFuncTableCount
-    let mutable lo = 0
-    let mutable i = 0
-    if ft <> 0 then
-        while i < n do
-            let e = ptrRead64 (ft + i * 8)
-            if lo = 0 || e < lo then lo <- e
-            i <- i + 1
-    lo
-
-// Code end ~ last function-table entry (+ slack for its body)
-let panicCodeEnd () =
-    let ft = ctxRead64 ctxFuncTableBase
-    let n = ctxRead64 ctxFuncTableCount
-    let mutable hi = 0
-    let mutable i = 0
-    if ft <> 0 then
-        while i < n do
-            let e = ptrRead64 (ft + i * 8)
-            if e > hi then hi <- e
-            i <- i + 1
-    if hi = 0 then 0 else hi + 0x100000
-
-let panicInCode (addr: int) =
-    let cb = panicCodeBase ()
-    let lo = if cb <> 0 then cb else panicCodeLow ()
-    if lo <> 0 && addr >= lo && addr < panicCodeEnd () then 1 else 0
-
-let panicCodeOff (addr: int) = addr - panicCodeBase ()
-
-// Index of the function containing addr (largest entry point <= addr), -1
-let mutable panicFnStart = 0
-let panicFnIndex (addr: int) =
-    let ft = ctxRead64 ctxFuncTableBase
-    let n = ctxRead64 ctxFuncTableCount
-    let mutable best = -1
-    let mutable bestAddr = 0
-    let mutable i = 0
-    if ft <> 0 then
-        while i < n do
-            let e = ptrRead64 (ft + i * 8)
-            if e <= addr && e >= bestAddr then
-                best <- i
-                bestAddr <- e
-            i <- i + 1
-    panicFnStart <- bestAddr
-    best
-
-// "code+XXXXXXXX fn#N+off"
-// Symbol table (boot-info v2 +0x40, "FSCSYM1"; see Main.fs buildSymTab):
-// returns the 24-byte entry covering addr, or 0.
-let panicSymTab () =
-    if bootInfoAddr = 0 then 0
-    elif ptrRead64 (bootInfoAddr + 0x38) < 2 then 0
+// Walk the faulting address space without allocating or changing mappings.
+// This permits kernel-stack traces without dereferencing an unmapped frame.
+let panicNativeMapped (address: int64) =
+    if address < 0L || address >= 0x0000800000000000L then false
     else
-        let t = ptrRead64 (bootInfoAddr + 0x40)
-        if t <> 0 && ptrRead64 t = ((0x314D59 <<< 32) ||| 0x53435346) then t else 0
+        let mask = 0x000FFFFFFFFFF000L
+        let mutable table = kvaOfPaddr (paddrOf (panicA 192 &&& mask))
+        let mutable shift = 39
+        let mutable present = true
+        let mutable leaf = false
+        while shift >= 12 && present && not leaf do
+            let index = int ((address >>> shift) &&& 0x1FFL)
+            let entry = kRd64 table ((index * 8) * 1<bytes>)
+            if entry &&& 1L = 0L then present <- false
+            elif shift = 12 || (shift < 39 && entry &&& 0x80L <> 0L) then leaf <- true
+            else
+                table <- kvaOfPaddr (paddrOf (entry &&& mask))
+                shift <- shift - 9
+        present && leaf
 
-let panicSymEntry (addr: int) =
-    let t = panicSymTab ()
-    let cb = panicCodeBase ()
-    let mutable found = 0
-    if t <> 0 && cb <> 0 && addr >= cb then
-        let off = addr - cb
-        // binary search: last entry with offset <= off (entries are sorted)
-        let mutable lo = 0
-        let mutable hi = ptrRead64 (t + 8) - 1
-        let mutable best = -1
-        while lo <= hi do
-            let mid = (lo + hi) / 2
-            if ptrRead32 (t + 16 + mid * 24) <= off then
-                best <- mid
-                lo <- mid + 1
-            else hi <- mid - 1
-        if best >= 0 then
-            let e = t + 16 + best * 24
-            if off < ptrRead32 e + ptrRead32 (e + 4) then found <- e
-    found
-
-// name bytes of a symbol entry, at most 40, through emit (screen or serial)
-let panicSymName (e: int) (emit: int -> unit) =
-    let t = panicSymTab ()
-    let p = t + ptrRead32 (e + 8)
-    let len = ptrRead32 (e + 12)
-    let n = if len > 40 then 40 else len
-    let mutable i = 0
-    while i < n do
-        emit (ptrRead8 (p + i))
-        i <- i + 1
-
-let panicDrawSym (addr: int) =
-    let e = panicSymEntry addr
-    if e <> 0 then
-        panicDrawText "  "
-        panicSymName e (fun c -> panicCh c)
-        panicCh 43
-        panicHexN (addr - panicCodeBase () - ptrRead32 e) 4
-
-let panicDrawWhereIn (addr: int) =
-    if panicCodeBase () <> 0 then
-        panicDrawText "  code+"
-        panicHexN (panicCodeOff addr) 8
-    let fi = panicFnIndex addr
-    if fi < 0 then panicDrawText "  (top-level/main code)"
-    if fi >= 0 then
-        panicDrawText "  fn#"
-        panicDec fi
-        panicCh 43
-        panicHexN (addr - panicFnStart) 4
-
-let panicDrawWhere (addr: int) =
-    if panicInCode addr = 0 then panicDrawText "  (not in fsc code)"
-    else
-        panicDrawWhereIn addr
-        panicDrawSym addr
+let panicNativeFrameOk (p: int64) (previous: int64) =
+    let inStack =
+        if panicNativeStackHigh <> 0L then
+            p >= panicNativeStackLow && p <= panicNativeStackHigh - 16L
+        else
+            let rsp = panicA 168
+            panicA 152 &&& 3L = 0L && p >= rsp && p - rsp < 1048576L
+    p > previous && p &&& 7L = 0L && inStack &&
+    panicNativeMapped p && panicNativeMapped (p + 15L)
 
 let panicDrawBacktrace () =
     panicFg <- 0x80FFFF
-    panicDrawText "backtrace (return addresses; code+offset = compiler offset; fn#N = function-table index):"
+    panicDrawText "backtrace (return addresses):"
     panicNl ()
     panicFg <- 0xFFFFFF
     panicDrawText "  #0  "
-    panicHex (panicA 144)
-    panicDrawWhere (panicA 144)
+    panicHex64 (panicA 144)
     panicNl ()
-    // [RSP]: the caller's return address when RIP came from a bad call/jump
-    let rsp = panicA 168
-    if panicFrameOk rsp 0 = 1 then
-        panicDrawText "  [rsp] "
-        panicHex (ptrRead64 rsp)
-        panicDrawWhere (ptrRead64 rsp)
-        panicNl ()
-    let mutable rbp = panicA 40
-    let mutable prev = 0
+    let mutable fp = panicA 40
+    let mutable previous = 0L
     let mutable n = 1
-    while n < 12 && panicFrameOk rbp prev = 1 do
-        let ret = ptrRead64 (rbp + 8)
+    while n < 12 && panicNativeFrameOk fp previous do
+        let p = kptrOf fp
         panicDrawText "  #"
-        panicDec n
-        panicCh 32
-        if n < 10 then panicCh 32
-        panicHex ret
-        panicDrawWhere ret
+        panicNativeDec n
+        panicDrawText "  "
+        panicHex64 (kRd64 p 8<bytes>)
         panicNl ()
-        prev <- rbp
-        rbp <- ptrRead64 rbp
+        previous <- fp
+        fp <- kRd64 p 0<bytes>
         n <- n + 1
 
-// The last log lines that fit on screen
-let mutable panicLogEnd = 0      // log position before the serial report
-
-let panicDrawLog () =
-    let rowsLeft = panicH / 16 - panicRow - 2
-    if rowsLeft > 2 && logRingBase <> 0 then
-        panicFg <- 0x80FFFF
-        panicDrawText "last log lines:"
-        panicNl ()
-        panicFg <- 0xC0C0C0
-        let start = logTailStart logRingBase logRingSize panicLogEnd (rowsLeft - 1)
-        let mutable k = start
-        while k < panicLogEnd && panicRow < panicH / 16 do
-            panicCh (ptrRead8 (logRingBase + (k &&& (logRingSize - 1))))
-            k <- k + 1
 
 let panicDrawScreen (cpu: int) (pid: int) =
     panicFill panicBg
@@ -811,11 +633,9 @@ let panicDrawScreen (cpu: int) (pid: int) =
     panicDrawRegs ()
     panicNl ()
     panicDrawBacktrace ()
-    panicNl ()
-    panicDrawLog ()
 
-let panicSurface (fb: int) (stride: int) (cpu: int) (pid: int) =
-    if fb <> 0 && stride >= panicW * 4 then
+let panicSurface (fb: KPtr) (stride: int) (cpu: int) (pid: int) =
+    if not (kIsNull fb) && stride >= panicW * 4 then
         panicFb <- fb
         panicStride <- stride
         panicDrawScreen cpu pid
@@ -827,190 +647,157 @@ let panicDrawAll (cpu: int) (pid: int) =
         panicW <- gpuFbWidth
         panicH <- gpuFbHeight
         if gpuBackend = 2 && intelTiling = 0 then
-            panicSurface (intelBufCpu 0) intelFbStride cpu pid
-            panicSurface (intelBufCpu 1) intelFbStride cpu pid
-        panicSurface gpuFbAddr gpuFbStride cpu pid
-    elif bootGopInfo () <> 0 then
+            panicSurface (intelBufCpuK 0) intelFbStride cpu pid
+            panicSurface (intelBufCpuK 1) intelFbStride cpu pid
+        panicSurface (gpuFbK ()) gpuFbStride cpu pid
+    elif bootGopInfo () <> kptrNull then
         let gi = bootGopInfo ()
-        panicW <- ptrRead32 (gi + 0x10)
-        panicH <- ptrRead32 (gi + 0x14)
-        panicSurface (ptrRead64 gi) ((ptrRead32 (gi + 0x18)) * 4) cpu pid
+        panicW <- kRd32 gi 16<bytes>
+        panicH <- kRd32 gi 20<bytes>
+        panicSurface (kvaOfPaddr (paddrOf (kRd64 gi 0<bytes>))) (kRd32 gi 24<bytes> * 4) cpu pid
     cpuWbinvd ()   // the display engine doesn't snoop CPU caches
 
-// --- serial report ---
-let panicSerialReg (name: string) (off: int) =
-    putS name
-    putc 61
-    putx (panicA off)
-    putc 32
+let panicNativeSerialText (s: string) =
+    let mutable i = 0
+    let n = int (strByteLen s)
+    while i < n do
+        panicPutByte (strByteAt s i)
+        i <- i + 1
 
-// " 0x<addr> code+XXXXXXXX fn#N+off" (or "not in fsc code")
-let panicSerialWhere (addr: int) =
-    putS " "
-    putx addr
-    if panicInCode addr = 0 then putS " (not in fsc code)"
-    else
-        if panicCodeBase () <> 0 then
-            putS " code+"
-            putx32 (panicCodeOff addr)
-        let fi = panicFnIndex addr
-        if fi < 0 then putS " (top-level/main code)"
-        if fi >= 0 then
-            putS " fn#"
-            putd fi
-            putS "+"
-            putx32 (addr - panicFnStart)
-        let e = panicSymEntry addr
-        if e <> 0 then
-            putS " "
-            panicSymName e (fun c -> putc c)
+let panicNativeSerialReg (name: string) (off: int) =
+    panicNativeSerialText name
+    panicPutByte 61
+    panicPutHex (panicA off)
+    panicPutByte 32
 
-let panicSerialReport (cpu: int) (pid: int) =
-    let v = panicA 128
-    putS "\n*** KERNEL PANIC: "
-    putS (panicExcName v)
-    if v = 255 then
-        putS ": "
-        putS panicMsg
-    putS " vector="
-    putd v
-    putS " err="
-    putx (panicA 136)
-    putS " cpu="
-    putd cpu
-    putS " pid="
-    putd pid
-    nl ()
-    panicSerialReg "RIP" 144
-    panicSerialReg "RSP" 168
-    panicSerialReg "RBP" 40
-    panicSerialReg "CR2" 184
-    panicSerialReg "CR3" 192
-    nl ()
-    let mutable rbp = panicA 40
-    let mutable prev = 0
+let panicNativeSerialReport () =
+    panicNativeSerialReg "RIP" 144; panicNativeSerialReg "CS" 152
+    panicNativeSerialReg "RFLAGS" 160; panicPutByte 10
+    panicNativeSerialReg "RSP" 168; panicNativeSerialReg "SS" 176
+    panicNativeSerialReg "CR2" 184; panicNativeSerialReg "CR3" 192; panicPutByte 10
+    panicNativeSerialReg "RAX" 0; panicNativeSerialReg "RBX" 24
+    panicNativeSerialReg "RCX" 8; panicNativeSerialReg "RDX" 16; panicPutByte 10
+    panicNativeSerialReg "RSI" 48; panicNativeSerialReg "RDI" 56
+    panicNativeSerialReg "RBP" 40; panicNativeSerialReg "R8" 64; panicPutByte 10
+    panicNativeSerialReg "R9" 72; panicNativeSerialReg "R10" 80
+    panicNativeSerialReg "R11" 88; panicNativeSerialReg "R12" 96; panicPutByte 10
+    panicNativeSerialReg "R13" 104; panicNativeSerialReg "R14" 112
+    panicNativeSerialReg "R15" 120; panicPutByte 10
+    panicNativeSerialText "backtrace: "
+    panicPutHex (panicA 144)
+    let mutable fp = panicA 40
+    let mutable previous = 0L
     let mutable n = 1
-    putS "  [rsp]"
-    if panicFrameOk (panicA 168) 0 = 1 then panicSerialWhere (ptrRead64 (panicA 168))
-    nl ()
-    putS "  #0"
-    panicSerialWhere (panicA 144)
-    nl ()
-    while n < 12 && panicFrameOk rbp prev = 1 do
-        putS "  #"
-        putd n
-        panicSerialWhere (ptrRead64 (rbp + 8))
-        nl ()
-        prev <- rbp
-        rbp <- ptrRead64 rbp
+    while n < 12 && panicNativeFrameOk fp previous do
+        let p = kptrOf fp
+        panicPutByte 32
+        panicPutHex (kRd64 p 8<bytes>)
+        previous <- fp
+        fp <- kRd64 p 0<bytes>
         n <- n + 1
+    panicPutByte 10
 
-// Freeze the other CPUs: NMI to all-excluding-self; their NMI lands in the
-// exception stub, finds the panic lock taken and parks in cli/hlt.
-let panicStopOthers () =
-    if apReadyFlag <> 0 then
-        ptrWrite32 (lapicBase + 0x300) 0x000C4400
-
-// Poll the i8042 directly (interrupts off; IRQ1 masked at the IOAPIC so a
-// parked CPU can't take the bytes). Set 1 (translated) or raw set 2 codes.
-let panicKeyIs (b: int) (set1: int) (set2: int) =
-    if ps2Present = 1 && ps2Xlat = 0 then (if b = set2 then 1 else 0)
-    else (if b = set1 then 1 else 0)
-
-let panicWaitKey () =
+let mutable private panicKeyboardGsi = 0
+let panicNativeWaitKey () =
     if ps2Irq = 1 then
-        let idx = acpiIsoGsi.[1] - acpiIoapicGsiBase
-        ioapicWrite (0x10 + idx * 2) (1 <<< 16)
-    let mutable go = 1
-    while go = 1 do
-        if (portIn8 0x64 &&& 0x21) = 1 then
-            let b = portIn8 0x60
-            if panicKeyIs b 0x13 0x2D = 1 then acpiReboot ()
-            if panicKeyIs b 0x19 0x4D = 1 then acpiPoweroff ()
-        else cpuPause ()
+        let idx = panicKeyboardGsi - acpiIoapicGsiBase
+        // CPUs are stopped and may own the ordinary IOAPIC lock.
+        let m = ioapicBaseM ()
+        regWr32 m 0<regoff> (0x10 + idx * 2)
+        regWr32 m 0x10<regoff> (1 <<< 16)
+    let status = ioPortOf 0x64
+    let data = ioPortOf 0x60
+    while true do
+        if ioRd8 status 0<regoff> &&& 0x21 = 1 then
+            let b = ioRd8 data 0<regoff>
+            let set2 = ps2Present = 1 && ps2Xlat = 0
+            if b = (if set2 then 0x2D else 0x13) then acpiReboot ()
+            if b = (if set2 then 0x4D else 0x19) then acpiPoweroff ()
+        else cpuRelax ()
 
-let panicReport () =
-    panicActive <- 1
-    putcHookActive <- 0     // no screen-console hook, no line lock: raw serial
-    logRingFlushMine ()
-    putcSmp <- 0
-    logRingSmp <- 0
-    panicStopOthers ()
-    let cpu = getLapicId ()
-    let pid = if perCpuTable <> 0 then getMyPid () else 0
-    panicLogEnd <- logRingPos
-    panicSerialReport cpu pid
-    panicDrawAll cpu pid
-    putS "*** system halted ***\n"
-    if gpuReady = 1 && gpuBackend <> 2 then
-        let _ = gpuDoFlush 0 0 gpuFbWidth gpuFbHeight   // virtio etc.: best effort, last
-        ()
-    putS "press R to reboot, P to power off (PS/2 keyboard)\n"
-    cpuCli ()
-    panicWaitKey ()
+[<NoAlloc>]
+let panicNativeEntry (vector: int64) (saved: int64) : int64 =
+    let sf = kptrOf saved
+    // Copy the original registers before any report code may fault.
+    let mutable i = 0
+    while i < 16 do
+        if i <> 4 then
+            let off = if i < 4 then 128 - i * 8 else 136 - i * 8
+            kWr64 panicArea ((i * 8) * 1<bytes>) (kRd64 sf (off * 1<bytes>))
+        i <- i + 1
+    kWr64 panicArea 128<bytes> vector
+    kWr64 panicArea 136<bytes> (kRd64 sf 136<bytes>)
+    kWr64 panicArea 144<bytes> (kRd64 sf 144<bytes>)
+    kWr64 panicArea 152<bytes> (kRd64 sf 152<bytes>)
+    kWr64 panicArea 160<bytes> (kRd64 sf 160<bytes>)
+    kWr64 panicArea 168<bytes> (kRd64 sf 168<bytes>)
+    kWr64 panicArea 32<bytes> (kRd64 sf 168<bytes>)
+    kWr64 panicArea 176<bytes> (kRd64 sf 176<bytes>)
+    kWr64 panicArea 184<bytes> (kRd64 sf 8<bytes>)
+    kWr64 panicArea 192<bytes> (kRd64 sf 0<bytes>)
+    let ctx =
+        if kRd64 sf 152<bytes> &&& 3L = 3L then 0L
+        else rtCtxOfR14 (kRd64 sf 24<bytes>)
+    let pid = int (procOfContext ctx)
+    if pid <> 0 then
+        let recp = kptrOf (rtProcRec pid)
+        panicNativeStackLow <- kRd64 recp 40<bytes>
+        panicNativeStackHigh <- panicNativeStackLow + (kRd64 recp 48<bytes> - 1L) * 4096L
+    else
+        panicNativeStackLow <- 0L
+        panicNativeStackHigh <- 0L
+    panicNativeSerialReport ()
+    panicDrawAll (getLapicId ()) pid
+    gpuPanicFlush ()
+    panicNativeSerialText "press R to reboot, P to power off (PS/2 keyboard)\n"
+    panicNativeWaitKey ()
+    0L
 
-// Entered from the exception stub on the panic stack, panic context
-let panicFromException () =
-    panicReport ()
+[<NoAlloc>]
+let panicNativeSoftware (message: int64) (length: int64) : int64 =
+    // kernelPanic owns the same first-fault lock as the exception stubs.
+    regWr32 lapicMmio 0x300<regoff> 0x000C4400
+    kZero panicArea 256<bytes>
+    kWr64 panicArea 128<bytes> 255L
+    panicNativeMessage <- kptrOf message
+    panicNativeMessageLen <- int length
+    panicNativeStackLow <- 0L
+    panicNativeStackHigh <- 0L
+    panicNativeSerialText "\n*** KERNEL PANIC: "
+    let mutable i = 0
+    while i < panicNativeMessageLen do
+        panicPutByte (kRd8 panicNativeMessage (i * 1<bytes>))
+        i <- i + 1
+    panicPutByte 10
+    let slot = putcSlot 0
+    panicDrawAll (getLapicId ()) (if slot < processSlotCount then slot else 0)
+    gpuPanicFlush ()
+    panicNativeSerialText "press R to reboot, P to power off (PS/2 keyboard)\n"
+    panicNativeWaitKey ()
+    0L
 
-let panicReadRbp () =
-    if panicRbpStub = 0 then 0 else callClosure1 panicRbpStub 0
-
-// Software panic (kernelPanic): same report, registers mostly unknown
-let panicSoftware (msg: string) =
-    cpuCli ()
-    if panicArea <> 0 then
-        if cpuXchg64 (panicArea + 256) 1 = 0 then
-            panicMsg <- msg
-            ptrWrite64 (panicArea + 128) 255
-            ptrWrite64 (panicArea + 40) (panicReadRbp ())
-            ptrWrite64 (panicArea + 168) (cpuReadRsp ())
-            ptrWrite64 (panicArea + 192) (cpuReadCr3 ())
-            panicReport ()
-    while 1 = 1 do
-        cpuHlt ()
-
-// Panic stack (256 KiB) + its own context and heap, so the report runs even
-// when the faulting stack or allocator state is wrecked. The rbp stub page
-// holds the fake closure [0][code]: mov rax, rbp ; ret.
 let panicInit () =
-    panicAreaInit ()
-    let stack = pageAllocContiguous 64
-    if stack <> 0 then panicStackTop <- stack + 64 * 4096
-    let ctx = pageAllocContiguous 1
-    let heap = pageAllocContiguous 32
-    if ctx <> 0 && heap <> 0 then
-        memzero ctx 4096
-        let copyCtxField off = ptrWrite64 (ctx + off) (ctxRead64 off)
-        copyCtxField ctxTypeDescTable; copyCtxField ctxTypeDescCount
-        copyCtxField ctxStackMapTable; copyCtxField ctxStackMapCount
-        copyCtxField ctxFuncTableBase; copyCtxField ctxFuncTableCount
-        copyCtxField ctxBuiltinTableBase; copyCtxField ctxBuiltinTableCount
-        copyCtxField ctxFuncGcInfoBase; copyCtxField ctxFuncGcInfoCount
-        copyCtxField ctxCodeBaseAddr; copyCtxField ctxGcTrampoline
-        ptrWrite64 (ctx + ctxAllocPtr) heap
-        ptrWrite64 (ctx + ctxAllocEnd) (heap + 32 * 4096)
-        panicCtx <- ctx
-    let st = pageAlloc ()
-    if st <> 0 then
-        ptrWrite64 st 0
-        ptrWrite64 (st + 8) (st + 16)
-        ptrWrite8 (st + 16) 0x48   // mov rax, rbp
-        ptrWrite8 (st + 17) 0x89
-        ptrWrite8 (st + 18) 0xE8
-        ptrWrite8 (st + 19) 0xC3   // ret
-        panicRbpStub <- st
-    // Kernel contexts (PID 0, APs, panic) must never collect: ctx[72] becomes
-    // a UD2 stub; the real collector is kept for spawned processes.
-    if st <> 0 then
-        ptrWrite8 (st + 64) 0x0F
-        ptrWrite8 (st + 65) 0x0B
-        panicGcStub <- st + 64
-        let real = ctxRead64 72
-        if real <> 0 && real <> panicGcStub then gcRealCollector <- real
-        ctxWrite64 72 panicGcStub
-        if panicCtx <> 0 then ptrWrite64 (panicCtx + 72) panicGcStub
-    panicHook <- fun m -> panicSoftware m
+    panicArea <- pageAllocK ()
+    if kIsNull panicArea then kernelPanic "panic area allocation failed"
+    kZero panicArea 4096<bytes>
+    // The report stack cannot allocate an exception for an array bounds check.
+    // Snapshot the printable glyphs and keyboard route before arming the gates.
+    for i in 32 * 16 .. 127 * 16 - 1 do
+        kWr8 panicArea ((2048 + i) * 1<bytes>) fontGlyphs.[i]
+    panicKeyboardGsi <- acpiIsoGsi.[1]
+    rtInstallPanicReport (fsharpEntry2 "panicReport" (fun v p -> panicNativeEntry v p))
+    let softwareEntry = fsharpEntry2 "panicSoftware" (fun msg len -> panicNativeSoftware msg len)
+    // SysV arguments survive the switch to the same emergency stack used by
+    // exceptions; the F# entry runs on its registered kernel heap.
+    let softwareStub =
+        stubInstall "panicSoftwareStack"
+            [| 0x48uy; 0xBCuy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy
+               0x48uy; 0x83uy; 0xE4uy; 0xF0uy
+               0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy
+               0xFFuy; 0xD0uy; 0xFAuy; 0xF4uy; 0xEBuy; 0xFDuy |]
+            [ (2<bytes>, int64 (excEmergencyStackTop ())); (16<bytes>, int64 softwareEntry) ]
+    panicHookMsg <- kAdd panicArea 512<bytes>
+    panicHookCode <- kptrOfCode softwareStub
 
 // ============================================================================
 // Crash tests (QEMU: -fw_cfg name=opt/fsc/debug,string=<m>). Lower case =
@@ -1038,16 +825,7 @@ let debugExhaustHeap () =
     | DNil -> 0
     | DCons (_, _) -> n
 
-let debugRawStub (code: int[]) =
-    let pg = pageAlloc ()
-    if pg <> 0 then
-        ptrWrite64 pg 0
-        ptrWrite64 (pg + 8) (pg + 16)
-        let mutable i = 0
-        while i < Array.length code do
-            ptrWrite8 (pg + 16 + i) code.[i]
-            i <- i + 1
-    pg
+let debugRawStub (code: byte[]) = stubInstall "debugFault" code []
 
 let debugCrash (mode: int) =
     let m = mode ||| 0x20
@@ -1055,18 +833,15 @@ let debugCrash (mode: int) =
     putc mode
     nl ()
     if m = 0x70 then
-        if ptrRead64 ((0x7FFF <<< 32) ||| (0xFFFF <<< 16)) = 12345 then putS "?\n"
+        if kRd64 (kptrOf 0x00007FFFFFFF0000L) 0<bytes> = 12345L then putS "?\n"
     if m = 0x67 then
-        if ptrRead64 (0x8000 <<< 48) = 12345 then putS "?\n"
+        if kRd64 (kptrOf 0x8000000000000000L) 0<bytes> = 12345L then putS "?\n"
     if m = 0x7A then
-        putd (100 / debugZero)
+        callCode0 (debugRawStub [| 0x31uy; 0xD2uy; 0x31uy; 0xC9uy; 0xF7uy; 0xF1uy |]) |> ignore
     if m = 0x75 then
-        let _ = callClosure0 (debugRawStub [| 0x0F; 0x0B |])
-        ()
+        callCode0 (debugRawStub [| 0x0Fuy; 0x0Buy |]) |> ignore
     if m = 0x64 then
-        // movabs rsp, 0x8000000000000000 ; push rax  -> #SS -> #DF (IST1)
-        let _ = callClosure0 (debugRawStub [| 0x48; 0xBC; 0; 0; 0; 0; 0; 0; 0; 0x80; 0x50 |])
-        ()
+        callCode0 (debugRawStub [| 0x48uy; 0xBCuy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0x80uy; 0x50uy |]) |> ignore
     if m = 0x61 then
         kernelPanic "debug assert (opt/fsc/debug)"
     if m = 0x6F then
@@ -1089,40 +864,38 @@ let debugCrashProc (mode: int) =
 // some of it live, yield and sleep on timers. Proc 0 of the set prints a
 // heartbeat about every 10 s. Exercises the scheduler loops on every CPU.
 // ---------------------------------------------------------------------------
-let mutable churnTotal = 0
-let mutable churnT0 = 0
-
+// Heartbeat updates cross heaps through a ring; no process shares a GC object.
 let churnWork (id: int) (keep: int[][]) (n: int) =
     let a : int[] = Array.zeroCreate (16 + (n &&& 63))
     a.[0] <- n
     keep.[n &&& 31] <- a
-    let l = [ n; id; n + 1 ]
-    List.length l
+    List.length [ n; id; n + 1 ]
 
-let rec churnLoop (id: int) (keep: int[][]) (n: int) (lastBeat: int) =
-    let _ = churnWork id keep n
-    churnTotal <- churnTotal + 1
-    if (n &&& 7) = 0 then
-        let _ = sync Never (tscPerUs * 200)
-        ()
-    else yield_ ()
-    let now = cpuRdtsc ()
-    if id = 0 && now - lastBeat > tscPerUs * 10000000 then
-        putS "[CHURN] t="
-        putd ((now - churnT0) / (tscPerUs * 1000000))
-        putS "s iterations="
-        putd churnTotal
-        putS " cpu="
-        putd (getLapicId ())
-        putS " halts="
-        putd schedHaltCount
-        nl ()
-        churnLoop id keep (n + 1) now
-    else churnLoop id keep (n + 1) lastBeat
-
-let churnProc (id: int) =
+let churnProc (id: int, counts: int[]) =
     let keep : int[][] = Array.zeroCreate 32
-    churnLoop id keep 0 (cpuRdtsc ())
+    let start = nowUs ()
+    let mutable beat = deadlineInUs 10000000L<us>
+    let mutable n = 0
+    let mutable total = 0
+    while true do
+        churnWork id keep n |> ignore
+        n <- n + 1
+        if (n &&& 255) = 0 then ringTryWriteWake counts.[id] 256 |> ignore
+        if (n &&& 7) = 0 then syncUntil Never (deadlineInUs 200L<us>) |> ignore
+        else yield_ ()
+        if id = 0 then
+            let mutable r = 0
+            while r < counts.Length do
+                let mutable value = ringTryRead counts.[r]
+                while value <> NOT_READY do
+                    total <- total + value
+                    value <- ringTryRead counts.[r]
+                r <- r + 1
+            if deadlinePassed beat then
+                putS "[CHURN] t="; putd (int ((nowUs () - start) / 1000000L<us>))
+                putS "s iterations="; putd total
+                putS " cpu="; putd (getLapicId ()); nl ()
+                beat <- deadlineInUs 10000000L<us>
 
 let churnStart () =
     let key = fwcfgFind "opt/fsc/churn"
@@ -1130,52 +903,132 @@ let churnStart () =
         fwcfgSel key
         let d = fwcfgByte () - 0x30
         if d > 0 && d <= 9 then
-            churnT0 <- cpuRdtsc ()
+            let counts : int[] = Array.zeroCreate (d * 2)
             let mutable i = 0
+            while i < counts.Length do
+                counts.[i] <- ringCreate 256
+                if counts.[i] = 0 then kernelPanic "churn ring"
+                i <- i + 1
+            i <- 0
             while i < d * 2 do
-                let id = i
-                let pid = spawn (fun () -> churnProc id)
-                putS "[CHURN] pid="
-                putd pid
-                nl ()
+                let pid = Rt.spawnWith "churn" (i % smpCpusOnline) (heapSize 1048576L<bytes>) 0L<bytes> (i, counts) churnProc
+                if pid = 0<pid> then kernelPanic "churn spawn"
+                putS "[CHURN] pid="; putd (int pid); nl ()
                 i <- i + 1
 
-// ---------------------------------------------------------------------------
-// Interrupt storm (QEMU: -fw_cfg name=opt/fsc/irqstorm,string=<digit>): PIT
-// channel 0 periodic at digit x 5 kHz, routed (IOAPIC, ISA IRQ 0) to the
-// EOI-only wake vector on the BSP, plus one proc in a tight yield_ loop.
-// Asynchronous interrupts at a high rate land in every window of the
-// scheduler and the ring-3 dispatch path (stress for switch/IF races).
-// ---------------------------------------------------------------------------
-let mutable stormYields = 0
-let mutable stormOn = 0   // 1: ring-3 hello keeps busy-looping (usermode.fs)
-
-let rec stormYieldLoop (n: int) =
-    yield_ ()
-    stormYields <- stormYields + 1
-    stormYieldLoop (n + 1)
+let stormYieldProc () =
+    while true do yield_ ()
 
 let stormPit (hz: int) =
-    let div = 1193182 / hz
-    portOut8 0x43 0x34                 // ch0, lo/hi, mode 2 (rate generator)
-    portOut8 0x40 (div &&& 0xFF)
-    portOut8 0x40 ((div >>> 8) &&& 0xFF)
+    let divisor = 1193182 / hz
+    ioWr8 (ioPortOf 0x43) 0<regoff> 0x34
+    ioWr8 (ioPortOf 0x40) 0<regoff> (divisor &&& 0xFF)
+    ioWr8 (ioPortOf 0x40) 0<regoff> (divisor >>> 8)
 
-let irqStormStart () =
-    let key = fwcfgFind "opt/fsc/irqstorm"
+let irqStormStart d =
+    if d > 0 then
+        ioapicInit ()
+        let irq = irqWaitAlloc ()
+        let routed = ioapicRouteIsa 0 (int (irqWaitVector irq)) (getLapicId ())
+        if routed = 0 then kernelPanic "irqstorm route"
+        stormPit (d * 5000)
+        let pid = Rt.spawnProc "irqstorm" 0 (heapSize 1048576L<bytes>) 0L<bytes> stormYieldProc
+        if pid = 0<pid> then kernelPanic "irqstorm spawn"
+        putS "[STORM] PIT irq0 at "; putd (d * 5); putS " kHz routed="; putd routed
+        putS " yield pid="; putd (int pid); nl ()
+
+// A blocking receive resets a nearly exhausted budget. Check the next yield
+// at exactly 64 immediate successes, then run beside a three-round sleeper.
+let private syncHogStep (evt: Event) =
+    if syncUntil evt deadlineNever <> 1 then kernelPanic "[HOG] lost ready result"
+
+let private syncHogProc (cpu: int, progress: int, control: int) =
+    if cpuIndex () <> cpu then kernelPanic "[HOG] hog affinity"
+    let evt = Always 1
+    for i in 1 .. 63 do syncHogStep evt
+    ringTryWrite progress 1 |> ignore
+    if syncUntil (Recv control) deadlineNever <> 1 then kernelPanic "[HOG] wake result"
+    for i in 1 .. 63 do syncHogStep evt
+    ringTryWrite progress 1 |> ignore
+    syncHogStep evt
+    if ringTryRead control <> 1 then kernelPanic "[HOG] did not yield on success 64"
+    while ringTryRead control = NOT_READY do
+        ringTryWrite progress 1 |> ignore
+        for i in 1 .. 64 do syncHogStep evt
+    ringFree progress
+    ringFree control
+    putS "[HOG] PASS victim ran 3 rounds\n"
+
+let private syncHogVictim (cpu: int, progress: int, control: int) =
+    if cpuIndex () <> cpu then kernelPanic "[HOG] victim affinity"
+    if ringTryRead progress <> 1 then kernelPanic "[HOG] yielded before blocking"
+    ringTryWrite control 1 |> ignore
+    yield_ ()
+    if ringTryRead progress <> 1 then kernelPanic "[HOG] yielded before success 64"
+    ringTryWrite control 1 |> ignore
+    for i in 1 .. 3 do
+        syncUntil Never (deadlineInMs 10L<ms>) |> ignore
+        if syncUntil (Recv progress) (deadlineInMs 100L<ms>) <> 1 then
+            kernelPanic "[HOG] hog stopped making progress"
+    ringTryWrite control 1 |> ignore
+
+let syncHogStart () =
+    if fwcfgFind "opt/fsc/synchog" <> 0 then
+        let evt = Always 1
+        for i in 1 .. 64 do syncHogStep evt // PID 0 cannot yield.
+        let cpu = smpCpusOnline - 1
+        let progress = ringCreate 2
+        let control = ringCreate 2
+        if progress = 0 || control = 0 then kernelPanic "[HOG] rings"
+        let hs = heapSize 1048576L<bytes>
+        let hp = Rt.spawnWith "sync-hog" cpu hs 0L<bytes> (cpu, progress, control) syncHogProc
+        let vp = Rt.spawnWith "sync-victim" cpu hs 0L<bytes> (cpu, progress, control) syncHogVictim
+        if hp = 0<pid> || vp = 0<pid> then kernelPanic "[HOG] spawn"
+        putS "[HOG] hog pid="; putd (int hp); putS " victim pid="; putd (int vp)
+        putS " cpu="; putd cpu; nl ()
+
+let swProducer (a: int) =
+    let mutable n = 1
+    while true do
+        ringTryWriteWake a n |> ignore
+        let mutable i = (n * 37) &&& 255
+        while i > 0 do cpuRelax (); i <- i - 1
+        if (n &&& 7) = 0 then syncUntil Never (deadlineInUs (int64 (50 + (n &&& 127)) * 1L<us>)) |> ignore
+        n <- n + 1
+
+let swConsumer (a: int, b: int) =
+    while true do
+        let fwd v = ringTryWriteWake b v |> ignore; v
+        syncUntil (Wrap(Recv a, fwd)) (deadlineInUs 10000L<us>) |> ignore
+
+let swSink (id: int, b: int) =
+    let start = nowUs ()
+    let mutable beat = deadlineInUs 10000000L<us>
+    let mutable forwarded = 0
+    while true do
+        if syncUntil (Recv b) (deadlineInUs 10000L<us>) <> NOT_READY then forwarded <- forwarded + 1
+        if id = 0 && deadlinePassed beat then
+            putS "[SYNCWRAP] t="; putd (int ((nowUs () - start) / 1000000L<us>))
+            putS "s fwd="; putd forwarded; nl ()
+            beat <- deadlineInUs 10000000L<us>
+
+let swStartPair (id: int) =
+    let a = ringCreate 64
+    let b = ringCreate 64
+    if a = 0 || b = 0 then kernelPanic "syncwrap ring"
+    let cpu = id % smpCpusOnline
+    let hs = heapSize 1048576L<bytes>
+    let sink = Rt.spawnWith "sw-sink" cpu hs 0L<bytes> (id, b) swSink
+    let consumer = Rt.spawnWith "sw-consumer" cpu hs 0L<bytes> (a, b) swConsumer
+    let producer = Rt.spawnWith "sw-producer" cpu hs 0L<bytes> a swProducer
+    if sink = 0<pid> || consumer = 0<pid> || producer = 0<pid> then kernelPanic "syncwrap spawn"
+
+let syncWrapStart () =
+    let key = fwcfgFind "opt/fsc/syncwrap"
     if key <> 0 then
         fwcfgSel key
         let d = fwcfgByte () - 0x30
-        if d > 0 && d <= 9 then
-            ioapicInit ()
-            let routed = ioapicRouteIsa 0 SCHED_WAKE_VECTOR (getLapicId ())
-            stormOn <- 1
-            stormPit (d * 5000)
-            let pid = spawn (fun () -> stormYieldLoop 0)
-            putS "[STORM] PIT irq0 at "
-            putd (d * 5)
-            putS " kHz routed="
-            putd routed
-            putS " yield pid="
-            putd pid
-            nl ()
+        if d > 0 && d <= 4 then
+            let mutable i = 0
+            while i < d do swStartPair i; i <- i + 1
+            putS "[SYNCWRAP] pairs="; putd d; nl ()

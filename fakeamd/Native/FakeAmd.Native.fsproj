@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    NativeAOT shared library: the AMD Vega APU model behind the fsc-pci-model C ABI
+    (fakegpu/qemu/abi/fakegpu_model.h + fsc_pci_model.h).
+    Build:  dotnet publish -c Release -r linux-x64 -o out
+    Output: out/libfakeamd.so
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>libfakeamd</AssemblyName>
+    <RootNamespace>FakeAmd.Native</RootNamespace>
+    <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <SelfContained>true</SelfContained>
+    <NoWarn>$(NoWarn);9;202</NoWarn>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <IlcGenerateStackTraceData>true</IlcGenerateStackTraceData>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Host.fs" />
+    <Compile Include="Exports.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <DirectPInvoke Include="libc" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Core/FakeAmd.Core.fsproj" />
+  </ItemGroup>
+</Project>

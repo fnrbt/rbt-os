@@ -5,17 +5,18 @@
 # then judge with r8169_verdict.py (strict).
 #
 # Env:
-#   NAME        run dir fakenic/runs/<NAME> (default r8125-<pid>)
+#   NAME        run dir fakenic/runs/<NAME>.<pid> (default NAME r8125-<pid>)
 #   MACHINE     pc (default) | q35 (PCIe: extended caps reachable, ASPM/L1SS)
 #   SMP         guest CPUs (default 2)
 #   IRQ         msix (default) | msi (model --no-msix) | intx (pci=nomsi)
 #   ICOUNT      default shift=1,sleep=off (deterministic guest time); off = none
-#   TESTS       default "probe link ethtool net dhcp bulk offload flap rpm suspend stats reload"
+#   TESTS       default "probe link ethtool net dhcp bulk offload role flap rpm suspend stats reload"
 #   SOAK_S      soak seconds of guest time (default 120)
 #   BULK_MB     TCP bulk size per direction (default 8)
 #   MODEL_ARGS  extra model args (e.g. --link-speed 1000); --hw-lint is always on
 #   MODEL_SO    model library (default fakenic/NativeRtl8125/out/libfakenic_rtl8125.so)
-#   TIMEOUT     host safety timeout seconds (default 1800)
+#   TIMEOUT     host safety timeout seconds (default 300; 1800 when TESTS has soak).
+#               A normal run takes 40-90 s; a stalled guest must not hold a VM slot long.
 # Never uses /tmp or a display.  Exit status = verdict (0 = PASS).
 set -uo pipefail
 H="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,32 +26,40 @@ export TMPDIR="${TMPDIR:-$ROOT/fakenic/runs/.tmp}"
 mkdir -p "$TMPDIR"
 unset DISPLAY WAYLAND_DISPLAY
 
-KVER="${KVER:-7.0.0-48-generic}"
+source "$ROOT/scripts/hostfiles.sh"
+_hf BUSYBOX /usr/bin/busybox
 NAME="${NAME:-r8125-$$}"
 MACHINE="${MACHINE:-pc}"
 SMP="${SMP:-2}"
 IRQ="${IRQ:-msix}"
 ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
-TESTS="${TESTS:-probe link ethtool net dhcp bulk offload flap rpm suspend stats reload}"
+TESTS="${TESTS:-probe link ethtool net dhcp bulk offload role flap rpm suspend stats reload}"
 SOAK_S="${SOAK_S:-120}"
 BULK_MB="${BULK_MB:-8}"
-TIMEOUT="${TIMEOUT:-1800}"
+case " $TESTS " in *" soak "*) TIMEOUT="${TIMEOUT:-1800}" ;; *) TIMEOUT="${TIMEOUT:-300}" ;; esac
+source "$ROOT/scripts/timescale.sh"
+ts_scale TIMEOUT
 MODEL_SO="${MODEL_SO:-$ROOT/fakenic/NativeRtl8125/out/libfakenic_rtl8125.so}"
 QEMU="${QEMU:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
-W="${WORKDIR:-$ROOT/fakenic/runs/$NAME}"
+# unique per run: concurrent runs with the same NAME (wave gates, selftests)
+# must not share (and wipe) one dir
+W="${WORKDIR:-$ROOT/fakenic/runs/$NAME.$$}"
 mkdir -p "$W" && find "$W" -mindepth 1 -maxdepth 1 ! -name 'pins.*' -exec rm -rf {} +
 W="$(cd "$W" && pwd)"
 if [[ -n "${B_SOCK_DIR:-}" ]]; then QS="$B_SOCK_DIR/r8125-$$.qmp"; else QS="$W/qmp.sock"; fi   # 108-byte socket path limit
 LOG="$W/serial.log"
 MAC="${MAC:-52:54:00:81:25:01}"
-KM="/lib/modules/$KVER/kernel/drivers/net"
+KM="$MOD_DIR/kernel/drivers/net"
 
-KC="$ROOT/fakegpu/runs/.kernel/vmlinuz-$KVER"
-if [[ ! -r "$KC" ]]; then
-    mkdir -p "$(dirname "$KC")"
-    sudo -n cp "/boot/vmlinuz-$KVER" "$KC" && sudo -n chown "$(id -u):$(id -g)" "$KC" || {
-        echo "cannot copy /boot/vmlinuz-$KVER" >&2; exit 3; }
+if [[ -z ${VMLINUZ:-} ]]; then
+    _hf VMLINUZ "$ROOT/fakegpu/runs/.kernel/vmlinuz-$KVER"
+    if [[ ! -r "$VMLINUZ" ]]; then
+        mkdir -p "$(dirname "$VMLINUZ")"
+        sudo -n cp "/boot/vmlinuz-$KVER" "$VMLINUZ" && sudo -n chown "$(id -u):$(id -g)" "$VMLINUZ" || {
+            echo "cannot copy /boot/vmlinuz-$KVER" >&2; exit 3; }
+    fi
 fi
+[[ -r "$VMLINUZ" ]] || { echo "guest kernel missing: $VMLINUZ" >&2; exit 3; }
 [[ -r "$MODEL_SO" ]] || { echo "model .so missing: $MODEL_SO" >&2; exit 3; }
 cp "$MODEL_SO" "$W/model.so"
 
@@ -66,7 +75,7 @@ trap 'kill $PEER $CTL 2>/dev/null' EXIT
 # ---- initrd: busybox + ethtool (+libs) + phylink/realtek/r8169 + firmware
 I="$W/initrd"
 mkdir -p "$I"/{bin,dev,proc,sys,tmp,mods,lib64,lib/x86_64-linux-gnu,lib/firmware/rtl_nic,etc}
-cp /usr/bin/busybox "$I/bin/"
+cp "$BUSYBOX" "$I/bin/busybox" || exit 3
 ln -s busybox "$I/bin/sh"
 cp /usr/sbin/ethtool "$I/bin/ethtool"
 for lib in $(ldd /usr/sbin/ethtool | awk '/=>/ {print $3} /ld-linux/ {print $1}'); do
@@ -76,12 +85,12 @@ for m in phy/phylink phy/realtek/realtek ethernet/realtek/r8169; do
     zstd -q -d -c "$KM/$m.ko.zst" >"$I/mods/$(basename $m).ko"
 done
 # 802.1Q for the VLAN offload check (dependency order: llc stp garp mrp 8021q)
-KN="/lib/modules/$KVER/kernel/net"
+KN="$MOD_DIR/kernel/net"
 for m in llc/llc 802/stp 802/garp 802/mrp 8021q/8021q; do
     zstd -q -d -c "$KN/$m.ko.zst" >"$I/mods/$(basename $m).ko" 2>/dev/null || rm -f "$I/mods/$(basename $m).ko"
 done
 # the firmware exactly as the distro ships it (zstd; FW_LOADER_COMPRESS_ZSTD=y)
-cp /lib/firmware/rtl_nic/rtl8125b-2.fw.zst "$I/lib/firmware/rtl_nic/"
+cp "$FW_DIR/rtl_nic/rtl8125b-2.fw.zst" "$I/lib/firmware/rtl_nic/" || exit 3
 cp "$H/r8125_guest.sh" "$I/bin/r8125_guest.sh"
 cp "$H/udhcpc.script" "$I/bin/udhcpc.script"
 cat >"$I/init" <<EOF2
@@ -116,11 +125,11 @@ case "$IRQ" in
 esac
 FW=()
 if [[ "$MACHINE" = q35 ]]; then
-    FW=(-bios "${OVMF_FD:-/usr/share/ovmf/OVMF.fd}")
+    FW=(-bios "$OVMF_FD")
     DEVPROPS="${DEVPROPS/addr=03.0/addr=07.0}"
 fi
 ICARGS=(); [[ -n "$ICOUNT" ]] && ICARGS=(-icount "$ICOUNT")
-CMD=("$QEMU" -machine "$MACHINE" -accel tcg "${ICARGS[@]}" "${FW[@]}" -kernel "$KC" -initrd "$W/initrd.cpio.gz"
+CMD=("$QEMU" -machine "$MACHINE" -accel tcg "${ICARGS[@]}" "${FW[@]}" -kernel "$VMLINUZ" -initrd "$W/initrd.cpio.gz"
      -append "console=ttyS0 loglevel=7 panic=-1 rdinit=/init $EXTRA_APPEND ${APPEND:-}"
      -netdev user,id=n0
      -device "fsc-pci-model,$DEVPROPS,args=$ARGS"

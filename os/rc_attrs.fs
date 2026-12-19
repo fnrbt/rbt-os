@@ -2,7 +2,7 @@
 module RcAttrs
 
 // Module-level state markers for the rbt switch (docs/handoff/RC.md 9.3; track RC, set RC.8).
-// fsc ignores them. rbt's front end reads them by name when it checks what each heap-entry root
+// rbt's front end reads them by name when it checks what each heap-entry root
 // (spawn closure, AP entry, native-entry closure) can reach:
 //   [<PerProc>]    a module-level F# heap value (array, record, closure) that each heap gets its own
 //                  private copy of. Use for state written and read under one proc only.
@@ -19,4 +19,10 @@ type ImmutableAttribute() =
     inherit System.Attribute()
 
 type HeapEntryAttribute() =
+    inherit System.Attribute()
+
+/// [<NoAllocArg>] on a function-typed parameter (rt.fs isrFsharp, fsharpEntry1/2): the argument
+/// must be a lambda or a [<NoAlloc>] function; rbt checks it transitively.
+[<System.AttributeUsage(System.AttributeTargets.Parameter)>]
+type NoAllocArgAttribute() =
     inherit System.Attribute()

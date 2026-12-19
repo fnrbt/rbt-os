@@ -13,6 +13,8 @@ The project is run by one coordinator ("main") and about 34 parallel track agent
 - Own every OS or compiler bug you find, and keep working.
 
 ### OS model
+- [Service blocks and authority](../../../os/ARCHITECTURE.md) is the design contract. No ambient authority: wire dependencies explicitly, keep state per instance, and preserve protocols through multiplexers. The kernel bootstraps the graph, not a global registry.
+- Correct implicit authority on every changed path, including callers, recovery and test wiring. Require denial and cross-instance isolation checks, not just successful I/O.
 - Separate processes, each with a small GC heap. GC heaps hold data structures only.
 - Bulk data lives out of the heap, in refcounted buffers passed through rings.
 - Processes talk only by message passing: no callbacks, no addresses across processes.

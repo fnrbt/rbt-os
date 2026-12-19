@@ -1,6 +1,8 @@
 [<AutoOpen>]
 module Storage
 
+open BlockCache
+
 // ============================================================================
 // Storage bring-up + FAT32 volume access on bdev handles (track V).
 //
@@ -33,35 +35,66 @@ let FC_SLOTOFF = 72
 let FC_LIST = 80      // listing page
 let FC_C = 88         // second FAT buffer (alloc link)
 let FC_CHUNKM = 96    // chunk buffer handle
+let FC_AM = 104
+let FC_BM = 112
+let FC_CM = 120
 let fcChunkBytes = 131072
 
-let fcGet (fc: int) (off: int) = ptrRead64 (fc + off)
-let fcSet (fc: int) (off: int) (v: int) = ptrWrite64 (fc + off) v
+let fcGet (fc: KPtr) (off: int) = int (kRd64 fc (off * 1<bytes>))
+let fcSet (fc: KPtr) (off: int) (v: int) = kWr64 fc (off * 1<bytes>) (int64 v)
+let fcGet64 (fc: KPtr) (off: int) = kRd64 fc (off * 1<bytes>)
+let fcSet64 (fc: KPtr) (off: int) (v: int64) = kWr64 fc (off * 1<bytes>) v
+let fcPtr (fc: KPtr) (off: int) = kRdPtr fc (off * 1<bytes>)
 
-let fcOpen (pi: int) =
-    let fc = pageAlloc ()
-    if fc = 0 then 0
+let fcClose (fc: KPtr) =
+    let a = fcGet fc FC_AM
+    let b = fcGet fc FC_BM
+    let c = fcGet fc FC_CM
+    let chunk = fcGet fc FC_CHUNKM
+    let list = fcPtr fc FC_LIST
+    if a <> 0 then bdevBufFree a
+    if b <> 0 then bdevBufFree b
+    if c <> 0 then bdevBufFree c
+    if chunk <> 0 then bdevBufFree chunk
+    if not (kIsNull list) then pageFreeK list
+    bdevClose (fcGet fc FC_H)
+    pageFreeK fc
+
+let private fcOpenHandle h needsWriteScratch =
+    if h = 0 then kptrNull
     else
-        memzero fc 4096
-        let h = bdevOpen pi
-        let a = bdevBufAlloc 512
-        let b = bdevBufAlloc 512
-        let c = bdevBufAlloc 512
-        let ch = bdevBufAlloc fcChunkBytes
-        let lst = pageAlloc ()
-        if h = 0 || a = 0 || b = 0 || c = 0 || ch = 0 || lst = 0 then 0
+        let fc = pageAllocK ()
+        if kIsNull fc then
+            bdevClose h
+            kptrNull
         else
+            kZero fc 4096<bytes>
             fcSet fc FC_H h
-            fcSet fc FC_A (bdevBufAddr a)
-            fcSet fc FC_B (bdevBufAddr b)
-            fcSet fc FC_C (bdevBufAddr c)
-            fcSet fc FC_CHUNK (bdevBufAddr ch)
+            let a = bdevBufAlloc 512
+            let b = bdevBufAlloc 512
+            let c = if needsWriteScratch then bdevBufAlloc 512 else 0
+            let ch = bdevBufAlloc fcChunkBytes
+            let list = if needsWriteScratch then pageAllocK () else kptrNull
+            fcSet fc FC_AM a
+            fcSet fc FC_BM b
+            fcSet fc FC_CM c
             fcSet fc FC_CHUNKM ch
-            fcSet fc FC_CSEC -1
-            fcSet fc FC_LIST lst
-            fc
+            kWrPtr fc (FC_LIST * 1<bytes>) list
+            if a = 0 || b = 0 || ch = 0 || (needsWriteScratch && (c = 0 || kIsNull list)) then
+                fcClose fc
+                kptrNull
+            else
+                kWrPtr fc (FC_A * 1<bytes>) (bufAddrK (bufH a))
+                kWrPtr fc (FC_B * 1<bytes>) (bufAddrK (bufH b))
+                if c <> 0 then kWrPtr fc (FC_C * 1<bytes>) (bufAddrK (bufH c))
+                kWrPtr fc (FC_CHUNK * 1<bytes>) (bufAddrK (bufH ch))
+                fcSet fc FC_CSEC -1
+                fc
 
-let fcH (fc: int) = fcGet fc FC_H
+let fcOpen (pi: int) = fcOpenHandle (bdevOpen pi) true
+let fcOpenReadGrant grants index = fcOpenHandle (bdevOpenReadGrant grants index) false
+
+let fcH (fc: KPtr) = fcGet fc FC_H
 
 // ---------------------------------------------------------------------------
 // FAT32 volume (shared page, one per mounted partition)
@@ -77,41 +110,39 @@ let FV_HINT = 56
 let FV_LOCK = 64
 let FV_FSINFO = 72
 let FV_WR = 80
-let FV_PART = 88
 let FV_CBYTES = 96
 
-let fvGet (v: int) (off: int) = ptrRead64 (v + off)
-let fvSet (v: int) (off: int) (x: int) = ptrWrite64 (v + off) x
+let fvGet (v: KPtr) (off: int) = int (kRd64 v (off * 1<bytes>))
+let fvSet (v: KPtr) (off: int) (x: int) = kWr64 v (off * 1<bytes>) (int64 x)
+let fvGet64 (v: KPtr) (off: int) = kRd64 v (off * 1<bytes>)
+let fvSet64 (v: KPtr) (off: int) (x: int64) = kWr64 v (off * 1<bytes>) x
 
-let fvLock (v: int) =
-    while cpuXchg64 (v + FV_LOCK) 1 <> 0 do
+let fvLock (v: KPtr) =
+    while kXchg64 v (FV_LOCK * 1<bytes>) 1L <> 0L do
         yield_ ()
-
-let fvUnlock (v: int) =
-    cpuMfence ()
-    ptrWrite64 (v + FV_LOCK) 0
+let fvUnlock (v: KPtr) = spinUnlockK (kAdd v (FV_LOCK * 1<bytes>))
 
 let fatEoc = 0x0FFFFFF8
 let fatMask = 0x0FFFFFFF
 
-let clusSec (v: int) (cl: int) = fvGet v FV_DATA + (cl - 2) * fvGet v FV_SPC
+let clusSec (v: KPtr) (cl: int) = fvGet64 v FV_DATA + int64 (cl - 2) * int64 (fvGet v FV_SPC)
 
 // FAT sector I/O
-let fatReadSec (v: int) (fc: int) (sec: int) (buf: int) =
-    bdevRead512 (fcH fc) (fvGet v FV_FAT + sec) buf
+let fatReadSec (v: KPtr) (fc: KPtr) (sec: int) (buf: KPtr) =
+    bdevRead512K64 (fcH fc) (fvGet64 v FV_FAT + int64 sec) buf
 
-let fatWriteSec (v: int) (fc: int) (sec: int) (buf: int) =
+let fatWriteSec (v: KPtr) (fc: KPtr) (sec: int) (buf: KPtr) =
     let mutable st = 0
     let mutable k = 0
     while k < fvGet v FV_NFATS && st = 0 do
-        st <- bdevWrite512 (fcH fc) (fvGet v FV_FAT + k * fvGet v FV_FATSZ + sec) buf
+        st <- bdevWrite512K64 (fcH fc) (fvGet64 v FV_FAT + int64 k * fvGet64 v FV_FATSZ + int64 sec) buf
         k <- k + 1
     st
 
 // FAT entry via the per-process cache (chains of finished files only)
-let fatGet (v: int) (fc: int) (cl: int) =
+let fatGet (v: KPtr) (fc: KPtr) (cl: int) =
     let sec = cl / 128
-    let a = fcGet fc FC_A
+    let a = fcPtr fc FC_A
     let ok =
         if fcGet fc FC_CSEC = sec then 0
         else
@@ -119,23 +150,23 @@ let fatGet (v: int) (fc: int) (cl: int) =
             fcSet fc FC_CSEC (if st = 0 then sec else -1)
             st
     if ok <> 0 then fatEoc
-    else (ptrRead32 (a + (cl - sec * 128) * 4)) &&& fatMask
+    else kRd32 a ((cl - sec * 128) * 4 * 1<bytes>) &&& fatMask
 
 // Read-modify-write one FAT entry (uncached; caller holds the lock)
-let fatSetEntry (v: int) (fc: int) (cl: int) (value: int) =
+let fatSetEntry (v: KPtr) (fc: KPtr) (cl: int) (value: int) =
     let sec = cl / 128
-    let c = fcGet fc FC_C
+    let c = fcPtr fc FC_C
     let st = fatReadSec v fc sec c
     if st <> 0 then st
     else
-        let e = c + (cl - sec * 128) * 4
-        ptrWrite32 e (((ptrRead32 e) &&& (0xF <<< 28)) ||| (value &&& fatMask))
+        let e = kAdd c ((cl - sec * 128) * 4 * 1<bytes>)
+        kWr32 e 0<bytes> ((kRd32 e 0<bytes> &&& (0xF <<< 28)) ||| (value &&& fatMask))
         fatWriteSec v fc sec c
 
 // Allocate a chain of n clusters linked after `prev` (0 = new chain).
 // Caller holds the lock. Returns first cluster or 0.
-let fatAllocChain (v: int) (fc: int) (n: int) (prev0: int) =
-    let a = fcGet fc FC_A
+let fatAllocChain (v: KPtr) (fc: KPtr) (n: int) (prev0: int) =
+    let a = fcPtr fc FC_A
     fcSet fc FC_CSEC -1
     let ncl = fvGet v FV_NCLUS + 2
     let mutable need = n
@@ -157,13 +188,13 @@ let fatAllocChain (v: int) (fc: int) (n: int) (prev0: int) =
                 let mutable i = 0
                 while i < 128 && need > 0 do
                     let cl = sec * 128 + i
-                    let e = a + i * 4
-                    if cl >= 2 && cl < ncl && ((ptrRead32 e) &&& fatMask) = 0 then
-                        ptrWrite32 e (((ptrRead32 e) &&& (0xF <<< 28)) ||| fatMask)
+                    let e = kAdd a (i * 4 * 1<bytes>)
+                    if cl >= 2 && cl < ncl && (kRd32 e 0<bytes> &&& fatMask) = 0 then
+                        kWr32 e 0<bytes> ((kRd32 e 0<bytes> &&& (0xF <<< 28)) ||| fatMask)
                         if prev <> 0 then
                             if prev / 128 = sec then
-                                let pe = a + (prev - sec * 128) * 4
-                                ptrWrite32 pe (((ptrRead32 pe) &&& (0xF <<< 28)) ||| cl)
+                                let pe = kAdd a ((prev - sec * 128) * 4 * 1<bytes>)
+                                kWr32 pe 0<bytes> ((kRd32 pe 0<bytes> &&& (0xF <<< 28)) ||| cl)
                             elif fatSetEntry v fc prev cl <> 0 then fail <- 1
                         if first = 0 then first <- cl
                         prev <- cl
@@ -181,36 +212,39 @@ let fatAllocChain (v: int) (fc: int) (n: int) (prev0: int) =
 
 // Iterate the runs of contiguous clusters of a chain covering `bytes`.
 // f sector byteCount byteOffset -> status. Runs are at most 128 KiB.
-let fatRuns (v: int) (fc: int) (clus: int) (bytes: int) (f: int -> int -> int -> int) =
+let fatRuns (v: KPtr) (fc: KPtr) (clus: int) (bytes: int64) (f: int64 -> int -> int64 -> int) =
+    // Finished chains are immutable, but a cached FAT sector can also hold
+    // entries allocated by another client since our last traversal.
+    fcSet fc FC_CSEC -1
     let cb = fvGet v FV_CBYTES
     let mutable cur = clus
     let mutable left = bytes
-    let mutable off = 0
+    let mutable off = 0L
     let mutable st = 0
-    while left > 0 && st = 0 do
+    while left > 0L && st = 0 do
         if cur < 2 || cur >= fatEoc then
             putS "[FAT] chain ends early: first="
             putd clus
             putS " at="
             putd cur
             putS " left="
-            putd left
+            putxL left
             putS " of "
-            putd bytes
+            putxL bytes
             nl ()
             st <- -10
         else
             let start = cur
             let mutable run = 1
             let mutable next = fatGet v fc cur
-            while next = cur + 1 && (run + 1) * cb <= fcChunkBytes && run * cb < left do
+            while next = cur + 1 && (run + 1) * cb <= fcChunkBytes && int64 (run * cb) < left do
                 cur <- next
                 run <- run + 1
                 next <- fatGet v fc cur
-            let n = if run * cb < left then run * cb else left
+            let n = if int64 (run * cb) < left then run * cb else int left
             st <- f (clusSec v start) n off
-            left <- left - n
-            off <- off + n
+            left <- left - int64 n
+            off <- off + int64 n
             cur <- next
             yield_ ()
     st
@@ -218,18 +252,18 @@ let fatRuns (v: int) (fc: int) (clus: int) (bytes: int) (f: int -> int -> int ->
 // ---------------------------------------------------------------------------
 // Directories (root or any directory cluster); 8.3 names, 11 bytes
 // ---------------------------------------------------------------------------
-let fatNameEq (e: int) (name: int) =
+let fatNameEq (e: KPtr) (name: KPtr) =
     let mutable ok = 1
     let mutable i = 0
     while i < 11 && ok = 1 do
-        if ptrRead8 (e + i) <> ptrRead8 (name + i) then ok <- 0
+        if kRd8 e (i * 1<bytes>) <> kRd8 name (i * 1<bytes>) then ok <- 0
         i <- i + 1
     ok
 
 // Visit every directory sector: f sectorLba buf -> 0 continue, 1 stop.
 // Returns 1 if stopped by f, 0 at end of directory, <0 on error.
-let dirSectors (v: int) (fc: int) (dirClus: int) (f: int -> int -> int) =
-    let b = fcGet fc FC_B
+let dirSectors (v: KPtr) (fc: KPtr) (dirClus: int) (f: int64 -> KPtr -> int) =
+    let b = fcPtr fc FC_B
     let spc = fvGet v FV_SPC
     let mutable cl = dirClus
     let mutable r = 0
@@ -239,8 +273,8 @@ let dirSectors (v: int) (fc: int) (dirClus: int) (f: int -> int -> int) =
         else
             let mutable s = 0
             while s < spc && fin = 0 do
-                let lba = clusSec v cl + s
-                if bdevRead512 (fcH fc) lba b <> 0 then
+                let lba = clusSec v cl + int64 s
+                if bdevRead512K64 (fcH fc) lba b <> 0 then
                     r <- -1
                     fin <- 1
                 else
@@ -255,40 +289,40 @@ let dirSectors (v: int) (fc: int) (dirClus: int) (f: int -> int -> int) =
     r
 
 // Scan one directory sector for name; 1 = found (sets FC_F*), 2 = end marker
-let dirScanSec (fc: int) (b: int) (name: int) =
+let dirScanSec (fc: KPtr) (b: KPtr) (name: KPtr) =
     let mutable r = 0
     let mutable o = 0
     while o < 512 && r = 0 do
-        let e = b + o
-        let b0 = ptrRead8 e
+        let e = kAdd b (o * 1<bytes>)
+        let b0 = kRd8 e 0<bytes>
         if b0 = 0 then r <- 2
-        elif b0 <> 0xE5 && (ptrRead8 (e + 11) &&& 0x08) = 0 && fatNameEq e name = 1 then
-            fcSet fc FC_FCLUS (((ptrRead16 (e + 20)) <<< 16) ||| ptrRead16 (e + 26))
-            fcSet fc FC_FSIZE (ptrRead32 (e + 28))
-            fcSet fc FC_FATTR (ptrRead8 (e + 11))
+        elif b0 <> 0xE5 && (kRd8 e 11<bytes> &&& 0x08) = 0 && fatNameEq e name = 1 then
+            fcSet fc FC_FCLUS ((kRd16 e 20<bytes> <<< 16) ||| kRd16 e 26<bytes>)
+            fcSet64 fc FC_FSIZE (u32ToI64 (kRd32 e 28<bytes>))
+            fcSet fc FC_FATTR (kRd8 e 11<bytes>)
             r <- 1
         o <- o + 32
     r
 
-let dirLookup (v: int) (fc: int) (dirClus: int) (name: int) =
+let dirLookup (v: KPtr) (fc: KPtr) (dirClus: int) (name: KPtr) =
     let r = dirSectors v fc dirClus (fun _ b -> dirScanSec fc b name)
     if r = 1 then 1 else 0
 
 // Free slot search: sets FC_SLOTSEC/OFF; returns 1 if found
-let dirSlotSec (fc: int) (lba: int) (b: int) =
+let dirSlotSec (fc: KPtr) (lba: int64) (b: KPtr) =
     let mutable r = 0
     let mutable o = 0
     while o < 512 && r = 0 do
-        let b0 = ptrRead8 (b + o)
+        let b0 = kRd8 b (o * 1<bytes>)
         if b0 = 0 || b0 = 0xE5 then
-            fcSet fc FC_SLOTSEC lba
+            fcSet64 fc FC_SLOTSEC lba
             fcSet fc FC_SLOTOFF o
             r <- 1
         o <- o + 32
     r
 
 // Last cluster of a chain
-let fatLast (v: int) (fc: int) (cl0: int) =
+let fatLast (v: KPtr) (fc: KPtr) (cl0: int) =
     let mutable cl = cl0
     let mutable next = fatGet v fc cl
     while next >= 2 && next < fatEoc do
@@ -297,24 +331,28 @@ let fatLast (v: int) (fc: int) (cl0: int) =
     cl
 
 // Zero all sectors of a cluster (used for new directory clusters)
-let fatZeroClus (v: int) (fc: int) (cl: int) =
-    let ch = fcGet fc FC_CHUNK
+let fatZeroClus (v: KPtr) (fc: KPtr) (cl: int) =
+    let ch = fcPtr fc FC_CHUNK
     let cb = fvGet v FV_CBYTES
-    memzero ch cb
-    bdevWrite512N (fcH fc) (clusSec v cl) (cb / 512) (fcGet fc FC_CHUNKM) 0
+    kZero ch (cb * 1<bytes>)
+    bdevWrite512N64 (fcH fc) (clusSec v cl) (cb / 512) (fcGet fc FC_CHUNKM) 0
 
 // Find (or make, by extending the directory) a free entry slot. Lock held.
-let dirFindSlot (v: int) (fc: int) (dirClus: int) =
+let dirFindSlot (v: KPtr) (fc: KPtr) (dirClus: int) =
     let r = dirSectors v fc dirClus (fun lba b -> dirSlotSec fc lba b)
     if r = 1 then 1
+    elif r < 0 then 0
     else
         fcSet fc FC_CSEC -1
         let last = fatLast v fc dirClus
-        let nc = fatAllocChain v fc 1 last
+        // Initialize and commit the new cluster before it is reachable
+        // as part of the directory.
+        let nc = fatAllocChain v fc 1 0
         if nc = 0 then 0
-        elif fatZeroClus v fc nc <> 0 then 0
+        elif fatZeroClus v fc nc <> 0 || bdevFlush (fcH fc) <> 0 then 0
+        elif fatSetEntry v fc last nc <> 0 then 0
         else
-            fcSet fc FC_SLOTSEC (clusSec v nc)
+            fcSet64 fc FC_SLOTSEC (clusSec v nc)
             fcSet fc FC_SLOTOFF 0
             1
 
@@ -322,89 +360,102 @@ let dirFindSlot (v: int) (fc: int) (dirClus: int) =
 let fatDate = ((2026 - 1980) <<< 9) ||| (12 <<< 5) ||| 14
 let fatTime = 12 <<< 11
 
-let dirWriteEnt (v: int) (fc: int) (name: int) (clus: int) (size: int) (attr: int) =
-    let b = fcGet fc FC_B
-    let lba = fcGet fc FC_SLOTSEC
-    let st = bdevRead512 (fcH fc) lba b
+let dirWriteEnt (v: KPtr) (fc: KPtr) (name: KPtr) (clus: int) (size: int) (attr: int) =
+    let b = fcPtr fc FC_B
+    let lba = fcGet64 fc FC_SLOTSEC
+    let st = bdevRead512K64 (fcH fc) lba b
     if st <> 0 then st
     else
-        let e = b + fcGet fc FC_SLOTOFF
-        memzero e 32
-        bdevCopy e name 11
-        ptrWrite8 (e + 11) attr
-        ptrWrite16 (e + 14) fatTime
-        ptrWrite16 (e + 16) fatDate
-        ptrWrite16 (e + 18) fatDate
-        ptrWrite16 (e + 20) ((clus >>> 16) &&& 0xFFFF)
-        ptrWrite16 (e + 22) fatTime
-        ptrWrite16 (e + 24) fatDate
-        ptrWrite16 (e + 26) (clus &&& 0xFFFF)
-        ptrWrite32 (e + 28) size
-        bdevWrite512 (fcH fc) lba b
+        let e = kAdd b (fcGet fc FC_SLOTOFF * 1<bytes>)
+        kZero e 32<bytes>
+        kCopy e name 11<bytes>
+        kWr8 e 11<bytes> attr
+        kWr16 e 14<bytes> fatTime
+        kWr16 e 16<bytes> fatDate
+        kWr16 e 18<bytes> fatDate
+        kWr16 e 20<bytes> ((clus >>> 16) &&& 0xFFFF)
+        kWr16 e 22<bytes> fatTime
+        kWr16 e 24<bytes> fatDate
+        kWr16 e 26<bytes> (clus &&& 0xFFFF)
+        kWr32 e 28<bytes> size
+        bdevWrite512K64 (fcH fc) lba b
 
 // ---------------------------------------------------------------------------
 // Mount
 // ---------------------------------------------------------------------------
 // FSInfo: invalidate free count / next-free hint (we don't track them)
-let fatFsInfoInvalidate (v: int) (fc: int) =
-    let s = fvGet v FV_FSINFO
-    if s > 0 && s < 0xFFFF then
-        let b = fcGet fc FC_B
-        if bdevRead512 (fcH fc) s b = 0 then
+let fatFsInfoInvalidate (v: KPtr) (fc: KPtr) =
+    let s = fvGet64 v FV_FSINFO
+    if s > 0L then
+        let b = fcPtr fc FC_B
+        if bdevRead512K64 (fcH fc) s b = 0 then
             let sig1 = (0x4161 <<< 16) ||| 0x5252   // "RRaA"
-            if ptrRead32 b = sig1 then
-                ptrWrite32 (b + 488) u32Mask
-                ptrWrite32 (b + 492) u32Mask
-                let _ = bdevWrite512 (fcH fc) s b
+            if kRd32 b 0<bytes> = sig1 then
+                kWr32 b 488<bytes> -1
+                kWr32 b 492<bytes> -1
+                let _ = bdevWrite512K64 (fcH fc) s b
                 ()
 
-// Mount the FAT32 on partition pi using fc's handle. Returns volume page or 0.
 let fatBpsOk (bps: int) = if bps = 512 || bps = 1024 || bps = 2048 || bps = 4096 then 1 else 0
 
 // All volume geometry is kept in 512-byte units (k = bytesPerSector / 512),
 // so 4Kn volumes work through the same 512-byte sector view.
-let fatMount (pi: int) (fc: int) =
-    let b = fcGet fc FC_B
-    if bdevRead512 (fcH fc) 0 b <> 0 then 0
-    elif fatBpbIsFat32 b = 0 || fatBpsOk (ptrRead16 (b + 11)) = 0 then
+let fatMountReadOnly (fc: KPtr) =
+    let b = fcPtr fc FC_B
+    if bdevRead512K (fcH fc) 0 b <> 0 then kptrNull
+    elif fatBpbIsFat32K b = 0 || fatBpsOk (kRd16 b 11<bytes>) = 0 then
         putS "[FAT] not a FAT32 volume\n"
-        0
+        kptrNull
+    elif kRd8 b 13<bytes> = 0 ||
+         u32ToI64 (kRd32 b 32<bytes>) < int64 (kRd16 b 14<bytes>) + int64 (kRd8 b 16<bytes>) * u32ToI64 (kRd32 b 36<bytes>) ||
+         (u32ToI64 (kRd32 b 32<bytes>) - int64 (kRd16 b 14<bytes>) - int64 (kRd8 b 16<bytes>) * u32ToI64 (kRd32 b 36<bytes>)) / int64 (kRd8 b 13<bytes>) >= int64 fatEoc then
+        putS "[FAT] invalid geometry\n"
+        kptrNull
     else
-        let v = pageAlloc ()
-        memzero v 4096
-        let k = ptrRead16 (b + 11) / 512
-        let spc = ptrRead8 (b + 13) * k
-        let rsv = ptrRead16 (b + 14) * k
-        let nf = ptrRead8 (b + 16)
-        let fsz = ptrRead32 (b + 36) * k
-        let tot = ptrRead32 (b + 32) * k
+        let v = pageAllocK ()
+        if kIsNull v then kernelPanic "fatMount: no memory"
+        kZero v 4096<bytes>
+        let k = kRd16 b 11<bytes> / 512
+        let spc = kRd8 b 13<bytes> * k
+        let rsv = kRd16 b 14<bytes> * k
+        let nf = kRd8 b 16<bytes>
+        let fsz = u32ToI64 (kRd32 b 36<bytes>) * int64 k
+        let tot = u32ToI64 (kRd32 b 32<bytes>) * int64 k
+        let data = int64 rsv + int64 nf * fsz
+        let nclus = (tot - data) / int64 spc
         fvSet v FV_SPC spc
-        fvSet v FV_FAT rsv
+        fvSet64 v FV_FAT (int64 rsv)
         fvSet v FV_NFATS nf
-        fvSet v FV_FATSZ fsz
-        fvSet v FV_DATA (rsv + nf * fsz)
-        fvSet v FV_ROOT (ptrRead32 (b + 44))
-        fvSet v FV_NCLUS ((tot - (rsv + nf * fsz)) / spc)
+        fvSet64 v FV_FATSZ fsz
+        fvSet64 v FV_DATA data
+        fvSet v FV_ROOT (kRd32 b 44<bytes>)
+        fvSet v FV_NCLUS (int nclus)
         fvSet v FV_HINT 2
-        fvSet v FV_FSINFO (ptrRead16 (b + 48) * k)
-        fvSet v FV_WR (partWritable pi)
-        fvSet v FV_PART pi
+        let fsinfo = kRd16 b 48<bytes>
+        fvSet64 v FV_FSINFO (if fsinfo = 0xFFFF then 0L else int64 (fsinfo * k))
         fvSet v FV_CBYTES (spc * 512)
+        v
+
+let fatMount (pi: int) (fc: KPtr) =
+    let v = fatMountReadOnly fc
+    if not (kIsNull v) then
+        let writable = partWritable pi
+        fvSet v FV_WR writable
         putS "[FAT] part"
         putd pi
         putS " bps="
-        putd (k * 512)
+        putd (kRd16 (fcPtr fc FC_B) 11<bytes>)
         putS " spc512="
-        putd spc
+        putd (fvGet v FV_SPC)
         putS " fats="
-        putd nf
+        putd (fvGet v FV_NFATS)
         putS " clusters="
         putd (fvGet v FV_NCLUS)
         putS " root="
         putd (fvGet v FV_ROOT)
-        putSel (partWritable pi = 1) " rw\n" " ro\n"
-        if partWritable pi = 1 then fatFsInfoInvalidate v fc
-        v
+        putSel (writable = 1) " rw\n" " ro\n"
+        if writable = 1 then fatFsInfoInvalidate v fc
+    v
 
 // ---------------------------------------------------------------------------
 // Files
@@ -412,7 +463,7 @@ let fatMount (pi: int) (fc: int) =
 
 // Create file `name` in dir with len bytes from buffer handle `data` (must
 // be padded with zeros to a cluster multiple). Returns 0 or error.
-let fatCreate (v: int) (fc: int) (dirClus: int) (name: int) (data: int) (len: int) =
+let fatCreate (v: KPtr) (fc: KPtr) (dirClus: int) (name: KPtr) (data: int) (len: int) =
     if fvGet v FV_WR <> 1 then BDEV_EROFS
     else
         let cb = fvGet v FV_CBYTES
@@ -427,121 +478,125 @@ let fatCreate (v: int) (fc: int) (dirClus: int) (name: int) (data: int) (len: in
             let h = fcH fc
             let st =
                 if n = 0 then 0
-                else fatRuns v fc first len (fun sec cnt off -> bdevWrite512N h sec ((cnt + 511) / 512) data off)
+                else
+                    let w = fatRuns v fc first (int64 len) (fun sec cnt off -> bdevWrite512N64 h sec ((cnt + 511) / 512) data (int off))
+                    // Commit the chain and contents before exposing a name.
+                    if w = 0 then bdevFlush h else w
             if st <> 0 then st
             else
                 fvLock v
                 let st2 = if dirFindSlot v fc dirClus = 1 then dirWriteEnt v fc name first len 0x20 else -22
+                let commit = if st2 = 0 then bdevFlush h else st2
                 fvUnlock v
-                st2
+                commit
 
 // Stream a file through the chunk buffer: g addr bytes -> unit
-let fatReadStream (v: int) (fc: int) (clus: int) (size: int) (g: int -> int -> unit) =
+let fatReadStream (v: KPtr) (fc: KPtr) (clus: int) (size: int64) (g: KPtr -> int -> unit) =
     let h = fcH fc
-    let ch = fcGet fc FC_CHUNK
+    let ch = fcPtr fc FC_CHUNK
     let chm = fcGet fc FC_CHUNKM
     fatRuns v fc clus size (fun sec cnt _ ->
-        let st = bdevRead512N h sec ((cnt + 511) / 512) chm 0
+        let st = bdevRead512N64 h sec ((cnt + 511) / 512) chm 0
         if st = 0 then g ch cnt
         st)
 
-let fatFileCrc (v: int) (fc: int) (clus: int) (size: int) =
-    let mutable crc = u32Mask
-    let st = fatReadStream v fc clus size (fun a n -> crc <- crc32Update crc a n)
-    if st <> 0 then -1 else crc ^^^ u32Mask
+let fatFileCrc (v: KPtr) (fc: KPtr) (clus: int) (size: int64) =
+    let mutable crc = Mem.crc32Init
+    let st = fatReadStream v fc clus size (fun a n -> crc <- Mem.crc32Update crc a (n * 1<bytes>))
+    if st <> 0 then -1L else u32ToI64 (Mem.crc32Finish crc)
 
 // Test pattern: byte i of a file with seed s
 let patByte (seed: int) (i: int) = (i * 31 + seed * 17 + (i >>> 11)) &&& 0xFF
 
-let patFill (buf: int) (seed: int) (len: int) (padTo: int) =
+let patFill (buf: KPtr) (seed: int) (len: int) (padTo: int) =
     let mutable i = 0
     while i < len do
-        ptrWrite8 (buf + i) (patByte seed i)
+        kWr8 buf (i * 1<bytes>) (patByte seed i)
         i <- i + 1
     while i < padTo do
-        ptrWrite8 (buf + i) 0
+        kWr8 buf (i * 1<bytes>) 0
         i <- i + 1
 
 // 1 if the file's content equals the pattern
-let fatVerifyPat (v: int) (fc: int) (clus: int) (size: int) (seed: int) =
+let fatVerifyPat (v: KPtr) (fc: KPtr) (clus: int) (size: int) (seed: int) =
     let mutable pos = 0
     let mutable bad = 0
-    let st = fatReadStream v fc clus size (fun a n ->
+    let st = fatReadStream v fc clus (int64 size) (fun a n ->
         let mutable i = 0
         while i < n && bad = 0 do
-            if ptrRead8 (a + i) <> patByte seed (pos + i) then bad <- 1
+            if kRd8 a (i * 1<bytes>) <> patByte seed (pos + i) then bad <- 1
             i <- i + 1
         pos <- pos + n)
     if st = 0 && bad = 0 && pos = size then 1 else 0
 
 // Path lookup "EFI/BOOT/BOOTX64.EFI" given as consecutive 11-byte names
-let fatWalk (v: int) (fc: int) (names: int) (count: int) =
+let fatWalk (v: KPtr) (fc: KPtr) (names: KPtr) (count: int) =
     let mutable dir = fvGet v FV_ROOT
     let mutable ok = 1
     let mutable i = 0
     while i < count && ok = 1 do
-        if dirLookup v fc dir (names + i * 11) = 0 then ok <- 0
+        if dirLookup v fc dir (kAdd names (i * 11 * 1<bytes>)) = 0 then ok <- 0
         else dir <- fcGet fc FC_FCLUS
         i <- i + 1
     ok
 
 // 8.3 name helpers: write an 11-char literal, set a decimal digit
-let nameSet (buf: int) (s: string) = bdevCopy buf (objAddr s + 16) 11
-let nameDigit (buf: int) (pos: int) (d: int) = ptrWrite8 (buf + pos) (48 + d)
+let nameSet (buf: KPtr) (s: string) = strCopyBytes s buf 11<bytes> |> ignore
+let nameDigit (buf: KPtr) (pos: int) (d: int) = kWr8 buf (pos * 1<bytes>) (48 + d)
 
-let fatPutName (e: int) =
+let fatPutName (e: KPtr) =
     let mutable i = 0
     while i < 11 do
-        putc (ptrRead8 (e + i))
+        putc (kRd8 e (i * 1<bytes>))
         i <- i + 1
 
 // Collect root-dir regular files into the list page (32 B each, max 120):
 // name(11) | pad | clus @16 | size @24. Returns count.
-let dirCollectSec (fc: int) (b: int) =
-    let lst = fcGet fc FC_LIST
+let dirCollectSec (fc: KPtr) (b: KPtr) =
+    let lst = fcPtr fc FC_LIST
     let mutable r = 0
     let mutable o = 0
     while o < 512 && r = 0 do
-        let e = b + o
-        let b0 = ptrRead8 e
-        let attr = ptrRead8 (e + 11)
-        let n = ptrRead64 (lst + 4088)
+        let e = kAdd b (o * 1<bytes>)
+        let b0 = kRd8 e 0<bytes>
+        let attr = kRd8 e 11<bytes>
+        let n = int (kRd64 lst 4088<bytes>)
         if b0 = 0 then r <- 1
         elif b0 <> 0xE5 && (attr &&& 0x0F) <> 0x0F && (attr &&& 0x18) = 0 && n < 120 then
-            let d = lst + n * 32
-            bdevCopy d e 11
-            ptrWrite64 (d + 16) (((ptrRead16 (e + 20)) <<< 16) ||| ptrRead16 (e + 26))
-            ptrWrite64 (d + 24) (ptrRead32 (e + 28))
-            ptrWrite64 (lst + 4088) (n + 1)
+            let d = kAdd lst (n * 32 * 1<bytes>)
+            kCopy d e 11<bytes>
+            kWr64 d 16<bytes> (int64 ((kRd16 e 20<bytes> <<< 16) ||| kRd16 e 26<bytes>))
+            kWr64 d 24<bytes> (u32ToI64 (kRd32 e 28<bytes>))
+            kWr64 lst 4088<bytes> (int64 (n + 1))
         o <- o + 32
     r
 
-let dirCollect (v: int) (fc: int) (dirClus: int) =
-    ptrWrite64 (fcGet fc FC_LIST + 4088) 0
+let dirCollect (v: KPtr) (fc: KPtr) (dirClus: int) =
+    kWr64 (fcPtr fc FC_LIST) 4088<bytes> 0L
     let _ = dirSectors v fc dirClus (fun _ b -> dirCollectSec fc b)
-    ptrRead64 (fcGet fc FC_LIST + 4088)
+    int (kRd64 (fcPtr fc FC_LIST) 4088<bytes>)
 
 // Print name/size/crc of every regular file whose name starts with "H"
 // (host-written files). Returns number of files with read errors.
-let fatReportHostFiles (v: int) (fc: int) (tag: string) =
+let fatReportHostFiles (v: KPtr) (fc: KPtr) (tag: string) =
     fvLock v
     let n = dirCollect v fc (fvGet v FV_ROOT)
     fvUnlock v
-    let lst = fcGet fc FC_LIST
+    let lst = fcPtr fc FC_LIST
     let mutable errs = 0
     let mutable i = 0
     while i < n do
-        let d = lst + i * 32
-        if ptrRead8 d = 72 then
-            let crc = fatFileCrc v fc (ptrRead64 (d + 16)) (ptrRead64 (d + 24))
-            if crc < 0 then errs <- errs + 1
+        let d = kAdd lst (i * 32 * 1<bytes>)
+        if kRd8 d 0<bytes> = 72 then
+            let crc = fatFileCrc v fc (int (kRd64 d 16<bytes>)) (kRd64 d 24<bytes>)
+            if crc < 0L then errs <- errs + 1
             putS tag
             putS " host file "
             fatPutName d
             putS " size="
-            putd (ptrRead64 (d + 24))
+            putxL (kRd64 d 24<bytes>)
             putS " crc="
-            putx32 crc
+            putx32 (int crc)
             nl ()
         i <- i + 1
     errs
@@ -551,57 +606,72 @@ let fatReportHostFiles (v: int) (fc: int) (tag: string) =
 // ---------------------------------------------------------------------------
 let storageCheckEsp (pi: int) =
     let fc = fcOpen pi
-    if fc <> 0 then
+    if not (kIsNull fc) then
         let v = fatMount pi fc
-        if v <> 0 then
-            let names = pageAlloc ()
+        if not (kIsNull v) then
+            let names = pageAllocK ()
             nameSet names "EFI        "
-            nameSet (names + 11) "BOOT       "
-            nameSet (names + 22) "BOOTX64 EFI"
+            nameSet (kAdd names 11<bytes>) "BOOT       "
+            nameSet (kAdd names 22<bytes>) "BOOTX64 EFI"
             if fatWalk v fc names 3 = 1 then
                 let clus = fcGet fc FC_FCLUS
-                let size = fcGet fc FC_FSIZE
-                let t0 = cpuRdtsc ()
+                let size = fcGet64 fc FC_FSIZE
+                let t0 = nowUs ()
                 let crc = fatFileCrc v fc clus size
-                let us = (cpuRdtsc () - t0) / bdevTscPerUs ()
+                let us = nowUs () - t0
                 putS "[STOR] ESP part"
                 putd pi
                 putS " BOOTX64.EFI size="
-                putd size
+                putxL size
                 putS " crc="
-                putx32 crc
+                putx32 (int crc)
                 putS " read in "
-                putd (us / 1000)
+                putd (int (us / 1000L<us>))
                 putS " ms\n"
             else
                 putS "[STOR] ESP part"
                 putd pi
                 putS " has no EFI/BOOT/BOOTX64.EFI\n"
-            pageFree names
+            pageFreeK names
 
 // ---------------------------------------------------------------------------
 // Raw block stress on an FSCTEST-RAW partition region
 // ---------------------------------------------------------------------------
 // Fill block-sized words with (lba, seed) stamps; verify them
-let rawStamp (buf: int) (bs: int) (lba: int) (cnt: int) (seed: int) =
+let rawStamp (buf: KPtr) (bs: int) (lba: int64) (cnt: int) (seed: int) =
     let mutable b = 0
     while b < cnt do
         let mutable o = 0
         while o < bs do
-            ptrWrite64 (buf + b * bs + o) (((lba + b) <<< 20) ||| (seed <<< 8) ||| ((o >>> 3) &&& 0xFF))
+            kWr64 buf ((b * bs + o) * 1<bytes>) (((lba + int64 b) <<< 20) ||| (int64 seed <<< 8) ||| int64 ((o >>> 3) &&& 0xFF))
             o <- o + 8
         b <- b + 1
 
-let rawCheck (buf: int) (bs: int) (lba: int) (cnt: int) (seed: int) =
+let rawCheck (buf: KPtr) (bs: int) (lba: int64) (cnt: int) (seed: int) =
     let mutable bad = 0
     let mutable b = 0
     while b < cnt && bad = 0 do
         let mutable o = 0
         while o < bs && bad = 0 do
-            if ptrRead64 (buf + b * bs + o) <> (((lba + b) <<< 20) ||| (seed <<< 8) ||| ((o >>> 3) &&& 0xFF)) then bad <- 1
+            if kRd64 buf ((b * bs + o) * 1<bytes>) <> (((lba + int64 b) <<< 20) ||| (int64 seed <<< 8) ||| int64 ((o >>> 3) &&& 0xFF)) then bad <- 1
             o <- o + 8
         b <- b + 1
     bad
+
+// First write to the raw test partition is held by the q35 recovery harness.
+// The regular workload overwrites this LBA and verifies media after recovery.
+let rawExpectTimeout (pi: int) =
+    let h = bdevOpen pi
+    if h = 0 then 1
+    else
+        let buf = hBounceBuf h
+        rawStamp (bufAddrK (bufH buf)) (hBs h) 0L 1 0x123
+        putS "[STOR-RECOVERY] issuing probe write\n"
+        let st = bdevIo64 h BDEV_WRITE 0L 1 buf 0
+        putS "[STOR-RECOVERY] probe status="
+        putd st
+        nl ()
+        if st = BDEV_ETIMEDOUT then 0 else 1
 
 // Worker k of n: own slice of the partition; mixed transfer sizes.
 let rawStress (pi: int) (k: int) (n: int) (rounds: int) =
@@ -609,44 +679,43 @@ let rawStress (pi: int) (k: int) (n: int) (rounds: int) =
     let bs = hBs h
     let maxN = fcChunkBytes / bs
     let buf = bdevBufAlloc fcChunkBytes
-    let slice = hBlocks h / n
-    let sbase = slice * k
+    let slice = hBlocks64 h / int64 n
+    let sbase = slice * int64 k
     let mutable lba = sbase
     let mutable errs = 0
     let mutable ios = 0
     let mutable r = 0
     while r < rounds && errs = 0 do
         let cnt0 = ((r * 7 + k * 3) % maxN) + 1
-        let cnt = if lba + cnt0 > sbase + slice then sbase + slice - lba else cnt0
+        let remaining = sbase + slice - lba
+        let cnt = if int64 cnt0 > remaining then int remaining else cnt0
         if cnt <= 0 then lba <- sbase
         else
-            let a = bdevBufAddr buf
+            let a = bufAddrK (bufH buf)
             rawStamp a bs lba cnt (k + r)
-            let wst = bdevIo h BDEV_WRITE lba cnt buf 0
+            let wst = bdevIo64 h BDEV_WRITE lba cnt buf 0
             if wst <> 0 then
                 putS "[STRESS] raw write st="
                 putd wst
                 nl ()
                 errs <- errs + 1
-            memzero a (cnt * bs)
-            if bdevIo h BDEV_READ lba cnt buf 0 <> 0 then errs <- errs + 1
+            kZero a (cnt * bs * 1<bytes>)
+            if bdevIo64 h BDEV_READ lba cnt buf 0 <> 0 then errs <- errs + 1
             elif rawCheck a bs lba cnt (k + r) <> 0 then
                 putS "[STRESS] raw mismatch lba="
-                putd lba
+                putxL lba
                 putS " cnt="
                 putd cnt
                 putS " got="
-                putx (ptrRead64 a)
-                putS " a="
-                putx a
+                putxL (kRd64 a 0<bytes>)
                 putS " rep="
-                putx (ptrRead64 (h + 32))
+                putx (hReply h)
                 nl ()
                 errs <- errs + 1
             ios <- ios + 2
-            lba <- lba + cnt
+            lba <- lba + int64 cnt
         r <- r + 1
-    let _ = bdevFlush h
+    if bdevFlush h <> 0 then errs <- errs + 1
     bdevBufFree buf
     putS "[STRESS] raw worker "
     putd k
@@ -654,6 +723,137 @@ let rawStress (pi: int) (k: int) (n: int) (rounds: int) =
     putd ios
     putSel (errs = 0) " OK\n" " FAIL\n"
     errs
+
+// The durability profile uses the same block-client contract for native
+// partition providers and caches. Only this composer resolves the fixture.
+let private durableLink writable =
+    match blockLink writable with
+    | Some link -> link
+    | None -> failwith "durability: no block link"
+
+let private durableSlice backing first blocks =
+    match bdevPartitionSlice backing first blocks true with
+    | Some scope -> scope
+    | None -> failwith "durability: fixture too small or read-only"
+
+let private durableConnect backing lines links =
+    let native = durableLink true
+    let driver = blockStartNative backing native
+    let geo =
+        { BlockBytes = bdevPartitionBlockBytes backing; Blocks = bdevPartitionBlocks backing
+          Writable = bdevPartitionWritable backing }
+    let cache = blockStartCache geo lines links (blockLinkClient native)
+    if driver = 0L<procidentity> || cache = 0L<procidentity> then
+        for link in links do blockRevoke link
+        blockRevoke native
+        failwith "durability: block provider or cache spawn failed"
+    struct (cache, driver, native)
+
+let private durableStop (links: BlockLink[]) (struct (cache, driver, native)) =
+    for link in links do blockCloseClient (blockLinkClient link)
+    while not (rtProcRetired cache) do yield_ ()
+    while not (rtProcRetired driver) do yield_ ()
+    for link in links do blockRevoke link
+    blockRevoke native
+
+let private durableWorker (port, foreign, doneTx, bs, worker) =
+    bufCapStrict ()
+    let buf = bufAlloc bs
+    let mutable result = 0
+    if buf <> 0 then
+        if worker = 4 then
+            // Leave a real data grant queued on a stalled service and exit
+            // without receiving. The write must be cancelled, not persisted.
+            rawStamp (bufAddrPtr buf) bs 254L 1 0xBAD
+            if blockBegin port BDEV_WRITE 254L buf 0<bytes> = 0 then result <- buf
+        elif blockBegin foreign BDEV_WRITE 130L buf 0<bytes> = blockDisconnected then
+            let first = 8L + int64 worker * 16L
+            let mutable i = 0
+            let mutable st = 0
+            while i < 4 && st = 0 do
+                let lba = first + int64 i
+                rawStamp (bufAddrPtr buf) bs lba 1 (0x240 + worker)
+                st <- blockCall port BDEV_WRITE lba buf 0<bytes>
+                i <- i + 1
+            if st = 0 then result <- 1
+        bufRelease buf
+    endpointTrySend doneTx result |> ignore
+
+let private durableStartWorker link foreign bs worker =
+    let struct (ctl, tx, rx) = endpointCreate 2
+    if ctl = 0L<endpointctl> then failwith "durability: no worker result endpoint"
+    let p = spawnWithEndpointWiring "durable-writer" 0 (heapSize 0L<bytes>) 0L<bytes>
+                (fun owner ->
+                    let doneTx = endpointMoveSend tx owner false
+                    match blockMoveClient (blockLinkClient link) owner with
+                    | Some port when doneTx <> 0L<sendendpoint> -> Some (port, foreign, doneTx, bs, worker)
+                    | _ -> None) durableWorker
+    if p = 0L<procidentity> then
+        endpointRevoke ctl |> ignore
+        failwith "durability: writer spawn failed"
+    struct (ctl, rx, p)
+
+let private durableJoin (struct (ctl, rx, p)) =
+    let result = sync (endpointRecvEvent rx) 0
+    while not (rtProcRetired p) do yield_ ()
+    endpointRevoke ctl |> ignore
+    result
+
+let private storageDurability backing =
+    let links = Array.init 7 (fun i -> durableLink (i <> 6))
+    let neighbour = [| durableLink true |]
+    let main = durableConnect (durableSlice backing 0L 256L) 32 links
+    let peer = durableConnect (durableSlice backing 256L 16L) 1 neighbour
+    let port = blockLinkClient links.[0]
+    let other = blockLinkClient neighbour.[0]
+    let ro = blockLinkClient links.[6]
+    let bs = int (bdevPartitionBlockBytes backing)
+    let buf = bufAlloc bs
+    if buf = 0 then failwith "durability: no data buffer"
+    let addr = bufAddrPtr buf
+    rawStamp addr bs 0L 1 0x621
+    if blockCall other BDEV_WRITE 0L buf 0<bytes> <> 0 ||
+       blockCall port BDEV_READ 0L buf 0<bytes> <> 0 || kRd64 addr 0<bytes> <> 0L ||
+       blockCall other BDEV_READ 0L buf 0<bytes> <> 0 || rawCheck addr bs 0L 1 0x621 <> 0 then
+        failwith "durability: cache instance alias"
+    if blockCall port BDEV_WRITE 257L buf 0<bytes> <> BDEV_EBOUNDS ||
+       blockCall port BDEV_WRITE 130L 0 0<bytes> <> BDEV_EINVAL ||
+       blockCall port BDEV_WRITE 130L buf (bufCap buf * 1<bytes>) <> BDEV_EINVAL ||
+       blockCall ro BDEV_WRITE 130L buf 0<bytes> <> BDEV_EROFS || bufRefs buf <> 1 then
+        failwith "durability: unauthorized write accepted"
+    rawStamp addr bs 128L 1 0x123
+    if blockCall port BDEV_WRITE 128L buf 0<bytes> <> 0 then failwith "durability: cache write"
+    putS "[STOR-DURABILITY] issuing probe flush\n"
+    if blockBegin port BDEV_FLUSH 0L 0 0<bytes> <> 0 then failwith "durability: no probe fence"
+    // Let the cache take the fence before offering the younger commands.
+    // The sole test CPU is also the cache's affinity; there are no other clients yet.
+    yield_ ()
+    let workers = Array.init 5 (fun i -> durableStartWorker links.[i + 1] port bs i)
+    if blockBegin (blockLinkClient links.[1]) BDEV_READ 8L buf 0<bytes> <> blockDisconnected then
+        failwith "durability: reused stale client grant"
+    let st = blockAwait port
+    putS "[STOR-DURABILITY] probe status="
+    putd st
+    nl ()
+    if st <> BDEV_ETIMEDOUT then failwith "durability: expected failed backing fence"
+    for i in 0 .. 3 do
+        if durableJoin workers.[i] <> 1 then failwith "durability: peer writer failed"
+    let abandoned = durableJoin workers.[4]
+    putS "[STOR-DURABILITY] bounds, buffer and foreign channel denied\n"
+    if blockCall ro BDEV_READ 128L buf 0<bytes> <> 0 || rawCheck addr bs 128L 1 0x123 <> 0 ||
+       abandoned <= 0 || bufValid abandoned <> 0 then failwith "durability: lost dirty data or leaked dead client grant"
+    putS "[STOR-DURABILITY] dirty read, peer and abandoned grant verified\n"
+    putS "[STOR-DURABILITY] issuing final flush\n"
+    if blockCall port BDEV_FLUSH 0L 0 0<bytes> <> 0 then failwith "durability: retry fence"
+    // The peer has only one line. A miss forces dirty eviction and its own
+    // fence; the next miss must recover the same bytes from the backing.
+    if blockCall other BDEV_READ 1L buf 0<bytes> <> 0 ||
+       blockCall other BDEV_READ 0L buf 0<bytes> <> 0 || rawCheck addr bs 0L 1 0x621 <> 0 then
+        failwith "durability: dirty eviction or backing reload failed"
+    bufRelease buf
+    durableStop links main
+    durableStop neighbour peer
+    putS "[STOR-DURABILITY] PASS\n"
 
 // ---------------------------------------------------------------------------
 // FAT32 stress worker: one big + many small files, verify, read host files
@@ -665,7 +865,7 @@ let fatWorkerSeedBig (k: int) = 100 + k
 let fatWorkerSeedSmall (k: int) (i: int) = 1000 + k * 100 + i
 
 // name "W<k>BIG   BIN" / "W<k>S<ii>  DAT"
-let fatWorkerName (buf: int) (k: int) (i: int) =
+let fatWorkerName (buf: KPtr) (k: int) (i: int) =
     if i < 0 then
         nameSet buf "W0BIG   BIN"
         nameDigit buf 1 k
@@ -675,28 +875,28 @@ let fatWorkerName (buf: int) (k: int) (i: int) =
         nameDigit buf 3 (i / 10)
         nameDigit buf 4 (i % 10)
 
-let fatWriteOne (v: int) (fc: int) (name: int) (seed: int) (len: int) (bufm: int) =
-    let buf = bdevBufAddr bufm
+let fatWriteOne (v: KPtr) (fc: KPtr) (name: KPtr) (seed: int) (len: int) (bufm: int) =
+    let buf = bufAddrK (bufH bufm)
     let cb = fvGet v FV_CBYTES
     let pad = ((len + cb - 1) / cb) * cb
     patFill buf seed len pad
     fatCreate v fc (fvGet v FV_ROOT) name bufm len
 
-let fatCheckOne (v: int) (fc: int) (name: int) (seed: int) (len: int) =
+let fatCheckOne (v: KPtr) (fc: KPtr) (name: KPtr) (seed: int) (len: int) =
     if dirLookup v fc (fvGet v FV_ROOT) name = 0 then 0
-    elif fcGet fc FC_FSIZE <> len then 0
+    elif fcGet64 fc FC_FSIZE <> int64 len then 0
     else fatVerifyPat v fc (fcGet fc FC_FCLUS) len seed
 
-let fatWorker (pi: int) (k: int) (v: int) =
+let fatWorker (pi: int) (k: int) (v: KPtr) =
     let fc = fcOpen pi
-    let name = pageAlloc ()
+    let name = pageAllocK ()
     let bigLen = fatWorkerBigSize k
     let bigBuf = bdevBufAlloc (bigLen + 65536)
     let mutable errs = 0
-    if fc = 0 || name = 0 || bigBuf = 0 then errs <- 1
+    if kIsNull fc || kIsNull name || bigBuf = 0 then errs <- 1
     else
         let buf = bigBuf
-        let t0 = cpuRdtsc ()
+        let t0 = nowUs ()
         fatWorkerName name k (-1)
         let st = fatWriteOne v fc name (fatWorkerSeedBig k) bigLen buf
         if st <> 0 then
@@ -710,8 +910,7 @@ let fatWorker (pi: int) (k: int) (v: int) =
             let s = fatWriteOne v fc name (fatWorkerSeedSmall k i) (fatWorkerSmallSize k i) buf
             if s <> 0 then errs <- errs + 1
             i <- i + 1
-        let _ = bdevFlush (fcH fc)
-        let t1 = cpuRdtsc ()
+        let t1 = nowUs ()
         fatWorkerName name k (-1)
         if fatCheckOne v fc name (fatWorkerSeedBig k) bigLen = 0 then errs <- errs + 1
         i <- 0
@@ -727,7 +926,7 @@ let fatWorker (pi: int) (k: int) (v: int) =
         putS " wrote "
         putd (fatWorkerSmallCount + 1)
         putS " files in "
-        putd ((t1 - t0) / bdevTscPerUs () / 1000)
+        putd (int ((t1 - t0) / 1000L<us>))
         putS " ms, verify "
         putSel (errs = 0) "OK\n" "FAIL\n"
         bdevBufFree bigBuf
@@ -741,7 +940,7 @@ let vfsCall (req: int) (resp: int) (m: int) =
     sync (Recv resp) 0
 
 let vfsCopyIn (m: int) (off: int) (s: string) (n: int) =
-    bdevCopy (msgPayload m + off) (objAddr s + 16) n
+    strCopyBytes s (kAdd (msgPayloadK m) (off * 1<bytes>)) (n * 1<bytes>) |> ignore
 
 // create file "nvme.dat" under root, write `chunks` x 1000 pattern bytes, read back
 let storageVfsTest (req: int) (resp: int) (chunks: int) =
@@ -764,9 +963,10 @@ let storageVfsTest (req: int) (resp: int) (chunks: int) =
         msgWriteI32 m 8 ino
         msgWriteI32 m 12 (c * 1000)
         msgWriteI32 m 16 1000
+        let payload = msgPayloadK m
         let mutable i = 0
         while i < 1000 do
-            ptrWrite8 (msgPayload m + 20 + i) (patByte 7 (c * 1000 + i))
+            kWr8 payload ((20 + i) * 1<bytes>) (patByte 7 (c * 1000 + i))
             i <- i + 1
         let r = vfsCall req resp m
         if r <= 0 || msgReadI32 r 4 <> 1000 then errs <- errs + 1
@@ -783,9 +983,10 @@ let storageVfsTest (req: int) (resp: int) (chunks: int) =
         let r = vfsCall req resp m
         if r <= 0 || msgReadI32 r 0 <> 1 || msgReadI32 r 4 <> 1000 then errs <- errs + 1
         else
+            let payload = msgPayloadK r
             let mutable i = 0
             while i < 1000 do
-                if ptrRead8 (msgPayload r + 8 + i) <> patByte 7 (c * 1000 + i) then errs <- errs + 1
+                if kRd8 payload ((8 + i) * 1<bytes>) <> patByte 7 (c * 1000 + i) then errs <- errs + 1
                 i <- i + 1
         if r > 0 then msgRelease r
         c <- c + 1
@@ -796,49 +997,61 @@ let storageVfsTest (req: int) (resp: int) (chunks: int) =
     putSel (errs = 0) " bytes OK\n" " bytes FAIL\n"
     errs
 
-let storageStartJfs (pi: int) =
-    let h = bdevOpen pi
-    let cmdR = ringCreate 16
-    let respR = ringCreate 16
-    let wrCmdR = ringCreate 16
-    let wrRespR = ringCreate 16
+// Hand the VFS ring pair to the launcher's ring `out` (track E's recorder):
+// vReq then vResp once the self-test passed, else 0 0; nothing when out = 0.
+let storageVfsOut (out: int) (vReq: int) (vResp: int) =
+    if out <> 0 then
+        let _ = ringTryWriteWake out vReq
+        let _ = ringTryWriteWake out vResp
+        ()
+
+let storageStartJfs (pi: int) (out: int) =
+    // jfsProc opens its own handle on partition pi (sent as pi + 1)
+    let partR = ringCreate 4
+    let _ = ringTryWrite partR (pi + 1)
     let fsReq = ringCreate 16
     let fsResp = ringCreate 16
-    let jfsMem = pageAllocContiguous 19
-    memzero jfsMem (19 * 4096)
-    ptrWrite64 (jfsMem + 18 * 4096) fsReq
-    ptrWrite64 (jfsMem + 18 * 4096 + 8) fsResp
+    let jfsMem = pageAllocContiguousK 19
+    if kIsNull jfsMem then kernelPanic "storageStartJfs: no JFS memory"
+    kZero jfsMem (19 * 4096 * 1<bytes>)
+    kWr64 jfsMem (18 * 4096 * 1<bytes>) (int64 fsReq)
+    kWr64 jfsMem ((18 * 4096 + 8) * 1<bytes>) (int64 fsResp)
     let vReq = ringCreate 16
     let vResp = ringCreate 16
-    let vfsMem = pageAllocContiguous 6
-    memzero vfsMem (6 * 4096)
-    let p1 = spawn (fun () -> bdevLegacyProc h cmdR respR wrCmdR wrRespR)
-    let p2 = spawn (fun () -> jfsProc "NVME" cmdR respR wrCmdR wrRespR jfsMem)
-    let p3 = spawn (fun () -> vfsProc fsReq fsResp vReq vResp vfsMem)
+    let vfsMem = pageAllocContiguousK 6
+    if kIsNull vfsMem then kernelPanic "storageStartJfs: no VFS memory"
+    kZero vfsMem (6 * 4096 * 1<bytes>)
+    let p2 = Rt.spawnWith "jfs" 0 (Rt.heapSize 0L<bytes>) 0L<bytes> (partR, jfsMem)
+                (fun (r, m) -> jfsProc "NVME" r m)
+    let p3 = Rt.spawnWith "vfs" 0 (Rt.heapSize 0L<bytes>) 0L<bytes> (fsReq, fsResp, vReq, vResp, vfsMem)
+                (fun (fr, fp, vr, vp, m) -> vfsProc fr fp vr vp m)
     putS "[STOR] JFS stack pids "
-    putd p1
+    putd (int p2)
     putc 32
-    putd p2
-    putc 32
-    putd p3
+    putd (int p3)
     nl ()
-    if p1 < 0 || p2 < 0 || p3 < 0 then 1
-    else storageVfsTest vReq vResp 40
+    if int p2 = 0 || int p3 = 0 then
+        storageVfsOut out 0 0
+        1
+    else
+        let e = storageVfsTest vReq vResp 40
+        if e = 0 then storageVfsOut out vReq vResp else storageVfsOut out 0 0
+        e
 
 // ---------------------------------------------------------------------------
 // Manager process
 // ---------------------------------------------------------------------------
 let mutable storDoneRing = 0
-let mutable storDoneLock = 0
+let mutable storDoneLock = kptrNull
 
 let storSignal (v: int) =
-    spinLock storDoneLock
+    spinLockK storDoneLock
     let _ = ringTryWriteWake storDoneRing (v + 1)
-    spinUnlock storDoneLock
+    spinUnlockK storDoneLock
 
 // Worker k: FAT files (+ raw slice when a raw test partition exists)
-let storWorker (fatPi: int) (rawPi: int) (k: int) (n: int) (v: int) =
-    let e1 = if v <> 0 then fatWorker fatPi k v else 0
+let storWorker (fatPi: int) (rawPi: int) (k: int) (n: int) (v: KPtr) =
+    let e1 = if not (kIsNull v) then fatWorker fatPi k v else 0
     let e2 = if rawPi >= 0 then rawStress rawPi k n 64 else 0
     storSignal (e1 + e2)
 
@@ -847,24 +1060,26 @@ let storRawFatPi () =
     let r = partFind PART_RAW_FAT 0
     if r >= 0 && partWritable r = 1 then r else -1
 
-let storageRunTests () =
+let storageRunTests (out: int) =
     let fatPi0 = partFind PART_TEST_FAT 0
     let fatPi = if fatPi0 >= 0 then fatPi0 else storRawFatPi ()
     let rawPi = partFind PART_TEST_RAW 0
     let jfsPi = partFind PART_TEST_JFS 0
     let mutable errs = 0
     if fatPi >= 0 || rawPi >= 0 then
-        let fc = if fatPi >= 0 then fcOpen fatPi else 0
-        let v = if fc <> 0 then fatMount fatPi fc else 0
-        if v <> 0 then errs <- errs + fatReportHostFiles v fc "[STOR]"
+        if rawPi >= 0 && fwcfgFind "opt/fsc/storage_recovery" <> 0 then
+            errs <- errs + rawExpectTimeout rawPi
+        let fc = if fatPi >= 0 then fcOpen fatPi else kptrNull
+        let v = if not (kIsNull fc) then fatMount fatPi fc else kptrNull
+        if not (kIsNull v) then errs <- errs + fatReportHostFiles v fc "[STOR]"
         let n = 4
         storDoneRing <- ringCreate 16
-        storDoneLock <- pageAlloc ()
-        memzero storDoneLock 64
+        storDoneLock <- pageAllocK ()
+        kZero storDoneLock 64<bytes>
         let mutable k = 1
         while k < n do
-            let kk = k
-            let _ = spawn (fun () -> storWorker fatPi rawPi kk n v)
+            let _ = Rt.spawnWith "storage-worker" 0 (heapSize 0L<bytes>) 0L<bytes> (fatPi, rawPi, k, n, v)
+                        (fun (fp, rp, worker, count, volume) -> storWorker fp rp worker count volume)
             k <- k + 1
         storWorker fatPi rawPi 0 n v
         let mutable got = 0
@@ -872,7 +1087,8 @@ let storageRunTests () =
             let r = sync (Recv storDoneRing) 0
             errs <- errs + r - 1
             got <- got + 1
-    if jfsPi >= 0 then errs <- errs + storageStartJfs jfsPi
+    if jfsPi >= 0 then errs <- errs + storageStartJfs jfsPi out
+    else storageVfsOut out 0 0
     if fatPi >= 0 || rawPi >= 0 || jfsPi >= 0 then
         putS "[STOR] self-test "
         putSel (errs = 0) "PASS\n" "FAIL\n"
@@ -882,14 +1098,18 @@ let storageScanAll () =
     putS "[STOR] manager: bdevs="
     putd bdevCount
     nl ()
+    // NVMe / AHCI disks only: SCSI / USB disks register from their own
+    // driver procs and are served by the FS stacks kernel.fs starts on them
+    let n0 = bdevCount
     let mutable d = 0
-    while d < bdevCount do
-        let n = bdevScanDisk d reply
-        putS "[STOR] bdev"
-        putd d
-        putS " partitions="
-        putd n
-        nl ()
+    while d < n0 do
+        if bdevKind d = BDEV_NVME || bdevKind d = BDEV_AHCI then
+            let n = bdevScanDisk d reply
+            putS "[STOR] bdev"
+            putd d
+            putS " partitions="
+            putd n
+            nl ()
         d <- d + 1
 
 let storageEspAll () =
@@ -900,16 +1120,238 @@ let storageEspAll () =
         e <- e + 1
         pi <- partFind PART_ESP e
 
-let storageMain () =
+// VM-disk lookup check: the test image carries FSCVM-selftest
+let storageVmCheck () =
+    if partFind PART_VM 0 >= 0 then
+        let pi = partFindName "FSCVM-selftest"
+        if pi >= 0 && partKind pi = PART_VM && partWritable pi = 1 then
+            putS "[STOR] vm-disk FSCVM-selftest found pi="
+            putd pi
+            nl ()
+        else putS "[STOR] vm-disk FSCVM-selftest lookup FAILED\n"
+
+let private storageDmaDisk (kind: int) (controller: int) =
+    let mutable found = -1
+    let mutable pi = 0
+    while pi < partCount do
+        let dev = partDev pi
+        if partKind pi = PART_TEST_RAW && bdevKind dev = kind && bdevCtrl dev = controller then
+            if found >= 0 then kernelPanic "IOMMU: ambiguous FSCTEST-RAW fixture"
+            found <- pi
+        pi <- pi + 1
+    if found < 0 then kernelPanic "IOMMU: missing FSCTEST-RAW fixture"
+    found
+
+let private storageDmaIo (pi: int) (seed: int) =
+    let h = bdevOpen pi
+    let buf = bdevBufAlloc (int pageBytes)
+    if h = 0 || buf = 0 then kernelPanic "IOMMU: cannot open block test fixture"
+    let bs = hBs h
+    let blocks = int pageBytes / bs
+    let addr = bufAddrK (bufH buf)
+    rawStamp addr bs 0L blocks seed
+    if bdevIo64 h BDEV_WRITE 0L blocks buf 0 <> 0 || bdevFlush h <> 0 then
+        kernelPanic "IOMMU: translated block write or flush failed"
+    kZero addr pageBytes
+    if bdevIo64 h BDEV_READ 0L blocks buf 0 <> 0 || rawCheck addr bs 0L blocks seed <> 0 then
+        kernelPanic "IOMMU: translated block readback failed"
+    bdevBufFree buf
+    bdevClose h
+
+let private storageDmaIoTests (triple: bool) =
+    storageDmaIo (storageDmaDisk BDEV_NVME 0) 0x33
+    storageDmaIo (storageDmaDisk BDEV_AHCI 0) 0x77
+    putS "[IOMMU] NVMe and AHCI block write/flush/read verified\n"
+    if triple then
+        storageDmaIo (storageDmaDisk BDEV_NVME 1) 0xB9
+        putS "[IOMMU] Secondary NVMe block write/flush/read verified\n"
+
+// The storage composer delegates only whole readable FAT partitions, in
+// lookup order. The firmware process never enumerates the block inventory.
+let private storagePublishFirmware (tx: SendEndpoint) =
+    let grants = bdevReadGrantsAlloc ()
+    let mutable count = 0
+    let addKind kind =
+        let mutable i = 0
+        let mutable pi = partFind kind i
+        while pi >= 0 do
+            match bdevPartition pi with
+            | Some part when bdevReadGrantsPut grants count part -> count <- count + 1
+            | _ -> ()
+            i <- i + 1
+            pi <- partFind kind i
+    addKind PART_ESP
+    addKind PART_MBR_FAT
+    addKind PART_RAW_FAT
+    bdevReadGrantsSend grants tx count |> ignore
+
+let storageMain (out: int, nvmes: DmaBuf[], ahcis: DmaBuf[], isolation: bool, triple: bool, durable: bool, scan: SendEndpoint, firmware: SendEndpoint) =
     storageScanAll ()
+    cpuMfence ()
+    partScanDone <- 1
+    if firmware <> 0L<sendendpoint> then storagePublishFirmware firmware
+    if scan <> 0L<sendendpoint> then
+        // The boot composer owns the receive right. Do not publish before
+        // it is installed, since endpoints with pending words cannot move.
+        let limit = deadlineInMs 10000L<ms>
+        while endpointReceiverForSend scan = 0 && endpointSendChannel scan <> 0L && not (deadlinePassed limit) do
+            syncUntil Never (deadlineInMs 1L<ms>) |> ignore
+        if endpointReceiverForSend scan > 0 then endpointTrySend scan 1 |> ignore
+        endpointCloseSend scan |> ignore
+    storageVmCheck ()
     storageEspAll ()
-    storageRunTests ()
+    if isolation then
+        storageDmaIoTests triple
+        storageVfsOut out 0 0
+    elif durable then
+        match bdevPartition (partFind PART_TEST_RAW 0) with
+        | Some backing -> storageDurability backing
+        | None -> failwith "durability: missing native test partition"
+        storageVfsOut out 0 0
+    else storageRunTests out
+    putS "[STOR] lost-interrupts="
+    let mutable lost = 0
+    for c in nvmes do
+        if dmaBufValid c then lost <- lost + nvmeLost c
+    for h in ahcis do
+        if dmaBufValid h then lost <- lost + ahciLost h
+    putd lost
+    nl ()
     putS "[STOR] DONE\n"
 
-// Kernel entry: probe, start drivers, start the manager. 1 if any disk.
-let storageInit () =
-    let nn = nvmeProbeAll ()
-    let na = ahciProbeAll ()
+let private storageDmaCanary (buf: KPtr) (start: int<bytes>) =
+    let mutable off = start
+    while off < pageBytes do
+        if kRd32 buf off <> 0xA55AA55A then kernelPanic "IOMMU: cross-domain DMA modified a guard"
+        off <- off + 4<bytes>
+
+// Each controlled IDENTIFY fault occurs while both peers remain mapped at
+// the same address. Run peer commands before acknowledging the fault and
+// repair only the revoked domain, to a new page rather than the old backing.
+let private storageDmaIsolation (nvmes: DmaBuf[]) (ahci: DmaBuf) =
+    let h = dmaBufK ahci
+    let mutable port = 0
+    while port < 32 && kIsNull (ahGetPtr h (AH_PORTS + port * 8)) do port <- port + 1
+    if port = 32 then kernelPanic "IOMMU: no AHCI test disk"
+    let ps = ahGetPtr h (AH_PORTS + port * 8)
+    let addr = ioSlot 3071<pages>
+    let count = nvmes.Length + 1
+    let pages = dmaPages ((2 * count) * 1<pages>)
+    let base_ = dmaBufK pages
+    let backing = Array.zeroCreate<KPtr> count
+    let contexts = Array.zeroCreate<KPtr> count
+    let domains = Array.create count ioNoDomain
+    let identify i =
+        if i = 1 then ahciIoIdentify ps addr
+        else nvmeAdmin contexts.[i] 6 0 addr 1 0
+    let check i =
+        if identify i <> 0 then kernelPanic "IOMMU: live peer IDENTIFY failed"
+        if i = 1 then
+            if kRd16 backing.[i] 166<bytes> &&& 0x400 = 0 then kernelPanic "IOMMU: missing AHCI IDENTIFY payload"
+            storageDmaCanary backing.[i] ahciSectorBytes
+        elif kRd16 backing.[i] 0<bytes> <> pciRd16 (nvmeBdf contexts.[i]) 0<regoff> then
+            kernelPanic "IOMMU: missing NVMe IDENTIFY payload"
+    for i = 0 to count - 1 do
+        if i = 1 then domains.[i] <- ahciDmaDomain h
+        else
+            let c = dmaBufK nvmes.[if i = 0 then 0 else i - 1]
+            contexts.[i] <- c
+            domains.[i] <- nvmeDmaDomain c
+        let buf = kAdd base_ (i * pageBytes)
+        backing.[i] <- buf
+        kFill32 buf (int pageBytes / 4) 0xA55AA55A
+        ioDomainMap domains.[i] addr buf 1<pages> true |> ignore
+        ioDomainFlush domains.[i]
+    for i = 0 to count - 1 do
+        check i
+        for j = i + 1 to count - 1 do storageDmaCanary backing.[j] 0<bytes>
+
+    for i = 0 to count - 1 do
+        let d = domains.[i]
+        let old = backing.[i]
+        ioDomainRevoke d addr 1<pages>
+        for buf in backing do kFill32 buf (int pageBytes / 4) 0xA55AA55A
+        let denied = identify i
+        for buf in backing do storageDmaCanary buf 0<bytes>
+        for j = 0 to count - 1 do
+            if j <> i then
+                if ioDomainDenied domains.[j] addr true then kernelPanic "IOMMU: another domain consumed the fault"
+                check j
+        if (if i = 1 then denied < 0 else denied <> 0 && denied <> 4) || not (ioDomainDenied d addr true) then
+            kernelPanic "IOMMU: missing requester-local IDENTIFY fault"
+        let fresh = kAdd base_ ((i + count) * pageBytes)
+        backing.[i] <- fresh
+        kFill32 fresh (int pageBytes / 4) 0xA55AA55A
+        ioDomainMap d addr fresh 1<pages> true |> ignore
+        ioDomainFlush d
+        check i
+        storageDmaCanary old 0<bytes>
+        if count = 2 then
+            if i = 0 then putS "[IOMMU] NVMe peer access blocked; AHCI still translated\n"
+            else putS "[IOMMU] AHCI peer access blocked; NVMe still translated\n"
+        else
+            putS "[IOMMU] fault contained and repaired; both peers progressed phase="
+            putd (i + 1)
+            nl ()
+    for d in domains do ioDomainRevoke d addr 1<pages>
+    dmaFree pages
+
+let private storageControllers (subclass: int) (progIf: int) (maxDevices: int) =
+    let devices = Array.zeroCreate<Bdf> maxDevices
+    let mutable idx = pciFindClass 1 subclass progIf 0
+    let mutable n = 0
+    while idx >= 0 && n < maxDevices do
+        devices.[n] <- pciEntBdf idx
+        n <- n + 1
+        idx <- pciFindClass 1 subclass progIf (idx + 1)
+    devices.[0 .. n - 1]
+
+let private storageProbe (devices: Bdf[]) (domains: IoDomain[]) (offset: int)
+                         (test: bool) (fault: bool) (probe: int -> Bdf -> IoDomain -> bool -> bool -> DmaBuf) =
+    let owners = Array.zeroCreate<DmaBuf> devices.Length
+    let mutable count = 0
+    for i = 0 to devices.Length - 1 do
+        let owner = probe count devices.[i] domains.[offset + i] test fault
+        if dmaBufValid owner then
+            owners.[count] <- owner
+            count <- count + 1
+    owners.[0 .. count - 1]
+
+// The boot composer installs requester domains before starting either driver.
+// `out` is the optional VFS ring handoff; it carries no DMA authority.
+let storageInitOutWired (reserved: bool) (out: int) (scan: SendEndpoint) (firmware: SendEndpoint) =
+    let ahciProfile = fwcfgFind "opt/fsc/iommu-ahci" <> 0
+    let nvmeProfile = fwcfgFind "opt/fsc/iommu" <> 0
+    let triple = fwcfgFind "opt/fsc/iommu-triple" <> 0
+    let test = fwcfgFind "opt/fsc/iommu-test" <> 0
+    let fault = fwcfgFind "opt/fsc/stor_fault" <> 0
+    let durable = fwcfgFind "opt/fsc/storage_durability" <> 0
+    let amdIr = fwcfgFind "opt/fsc/amdvi-ir" <> 0
+    let vtdIr = fwcfgFind "opt/fsc/vtd-ir" <> 0
+    let isolation = nvmeProfile && ahciProfile && test
+    if (reserved && (nvmeProfile || ahciProfile || triple)) || (triple && not (nvmeProfile && ahciProfile)) then
+        kernelPanic "storage: incompatible IOMMU profile"
+    if (amdIr && (acpiIvrs = acpiNone || vtdIr)) || (vtdIr && acpiDmar = acpiNone) ||
+       ((amdIr || vtdIr) && (not nvmeProfile || ahciProfile)) then
+        kernelPanic "storage: invalid interrupt remapping profile"
+    let nvmes =
+        if reserved || (ahciProfile && not nvmeProfile) then [||]
+        else storageControllers 8 2 nvmeMaxCtrl
+    let ahcis =
+        if reserved || (nvmeProfile && not ahciProfile) then [||]
+        else storageControllers 6 1 ahciMaxHba
+    if (nvmeProfile && nvmes.Length <> (if triple then 2 else 1)) || (ahciProfile && ahcis.Length <> 1) then
+        kernelPanic "storage: IOMMU requester count does not match profile"
+    let domains =
+        if nvmeProfile || ahciProfile then ioMakeDomains (Array.append nvmes ahcis) (amdIr || vtdIr)
+        else Array.create (nvmes.Length + ahcis.Length) ioNoDomain
+    let nc = storageProbe nvmes domains 0 test fault nvmeProbe
+    let ac = storageProbe ahcis domains nvmes.Length test fault ahciProbe
+    let nn = nc.Length
+    let na = ac.Length
+    if (nvmeProfile && nn <> nvmes.Length) || (ahciProfile && na <> ahcis.Length) then
+        kernelPanic "storage: IOMMU requester failed to start"
+    if isolation then storageDmaIsolation nc ac.[0]
     putS "[STOR] nvme="
     putd nn
     putS " ahci="
@@ -918,12 +1360,25 @@ let storageInit () =
     putd bdevCount
     nl ()
     if bdevCount > 0 then
-        let _ = nvmeStartDrivers ()
-        let _ = ahciStartDrivers ()
-        let pid = spawn (fun () ->
-            storageMain ())
+        for c in nc do nvmeStartDriver c isolation
+        for h in ac do ahciStartDriver h
+        if isolation then putS "[IOMMU] stale and missing domain grants rejected\n"
+        let noPort = 0L<sendendpoint>
+        let identity =
+            spawnWithEndpointWiring "storage" 0 (Rt.heapSize 1048576L<bytes>) 0L<bytes>
+                (fun child ->
+                    let ready = if scan = noPort then noPort else endpointMoveSend scan child false
+                    let storage = if firmware = noPort then noPort else endpointMoveSend firmware child false
+                    if (scan <> noPort && ready = noPort) || (firmware <> noPort && storage = noPort) then None
+                    else Some (out, nc, ac, isolation, triple, durable, ready, storage)) storageMain
         putS "[STOR] manager pid="
-        putd pid
+        putd (int (procIdentityPid identity))
         nl ()
-        1
-    else 0
+        if identity = 0L<procidentity> then
+            endpointCloseSend firmware |> ignore
+            0
+        else 1
+    else
+        endpointCloseSend firmware |> ignore
+        storageVfsOut out 0 0
+        0

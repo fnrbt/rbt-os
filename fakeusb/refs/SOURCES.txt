@@ -23,3 +23,11 @@ laptop_ir_lsusb.txt - Lenovo ThinkPad X1 Carbon Gen 10 (21CBCTO1WW, Alder Lake),
   Realtek ISP inside (iExtension "Realtek Extended Controls Unit"; Windows driver listed as Realtek for VID_04F2&PID_B751).
 
 laptop_ctrls.txt - NOT CREATED: no public v4l2-ctl output found for 04f2:b751 (the linux-hardware v4l2 log is access-restricted).
+
+thinkpad_dock_gen2_audio_lsusb.txt - Lenovo ThinkPad USB-C Dock Gen2 USB Audio, 17ef:30d1 (fetched 2026-12-16, track A)
+  https://github.com/linuxhw/LsUSB  file Notebook/Lenovo/ThinkPad/ThinkPad T14 Gen 1 20S0000NRI/E3B6C993F2FB/UBUNTU-23.04/6.2.0-20-GENERIC/X86_64/5101F4E19D
+    (linux-hardware.org probe 5101F4E19D, lsusb -v; device block extracted verbatim; the collector shows the serial as '--';
+     the HID report descriptor is "** UNAVAILABLE **").  Chosen after surveying the LsUSB headset/USB-audio entries: nearly
+     every USB headset there is UAC1; this dock's audio is UAC2 (bcdADC 2.00, IP_VERSION_02_00) with a combo headset jack
+     (IT Microphone + OT Headset, both with connector controls) and an AC interrupt endpoint.  The Apple USB-C headphone
+     adapter 05ac:110a (also UAC2) was rejected: Linux picks its UAC3 configuration and the available dump has no mic.

@@ -57,12 +57,23 @@ module Mvm =
             let code = (int newMcc.[0] <<< 8) ||| int newMcc.[1]
             let prof = Regd.forMcc newMcc
             let rv = u.NotifVer(Grp.LONG, 0xc8, 0)
+            // cap: the widths/MCS the regulatory domain allows, in the layout the
+            // driver decodes for this response version (iwl_get_reg_capa): v8+ 80 (bit 4)
+            // + 160 (bit 3), 40 implicit; v6/v7 40 (bit 8) + 80 (4) + 160 (3) + MCS 8/9
+            // (5, 6); older 160 (2) + 80 (3) + MCS 8/9 (4, 5), 40 not forbidden (bit 7
+            // clear). With cap 0, v6/v7 means "no 40 MHz", so the whole 5 GHz band went
+            // 20 MHz/NO-80MHZ and mac80211 kept 5 GHz links at HT (no VHT/HE). The
+            // per-channel width flags of the profile still restrict each channel.
+            let cap =
+                if rv >= 8 then 0x18u
+                elif rv >= 6 then 0x178u
+                else 0x3Cu
             let w = LeWriter()
             w.U32(if same then 1u else 0u).U16(code) |> ignore
             if rv >= 8 then
-                w.U16(0).U32(0u).U16(0).U16(0).U8(src).Zero(3) |> ignore
+                w.U16(0).U32(cap).U16(0).U16(0).U8(src).Zero(3) |> ignore
             elif u.HasCapa 89 then
-                w.U16(0).U16(0).U16(0).U8(src).Zero(3) |> ignore
+                w.U16(int cap).U16(0).U16(0).U8(src).Zero(3) |> ignore
             else fw.Error($"MCC_UPDATE response v{rv} not modelled")
             w.U32(uint32 prof.Length) |> ignore
             for f in prof do w.U32(f) |> ignore
@@ -131,15 +142,20 @@ module Mvm =
             for i in 0 .. n - 1 do
                 let o = 4 + 32 * i
                 let qn = int c.Data.[o]
-                let en = c.Data.[o + 1] <> 0uy
+                // 'enable' (byte 1) is never set by Linux (iwl_configure_rxq); the
+                // firmware configures every listed queue
                 let stts = Le.u64 c.Data (o + 4)
                 let fr = Le.u64 c.Data (o + 12)
                 let ur = Le.u64 c.Data (o + 20)
                 let wid = int (Le.u32 c.Data (o + 28))
                 if qn < 1 || qn > 15 then fw.Error($"RFH_QUEUE_CONFIG: queue {qn} out of range")
-                elif en then
+                else
+                    // fr_bd_wid is the driver's idea of the initial free index (always 0 from
+                    // Linux); the driver has already restocked the queue through
+                    // RFH_Q_FRBDCB_WIDX_TRG during rx init, and that register state wins.
+                    let w = (fw.Trans.RxQueue qn).Widx
                     fw.Trans.ConfigureRxQueue(qn, fr, ur, stts, q0.Size)
-                    (fw.Trans.RxQueue qn).Widx <- wid
+                    (fw.Trans.RxQueue qn).Widx <- (if w <> 0 then w else wid)
             ok)
         // RSS_CONFIG_CMD: flags, hash_mask, secret key[10], indirection table[128]
         fw.On(Grp.LONG, 0xb3, fun c ->

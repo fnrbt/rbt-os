@@ -74,9 +74,8 @@ let dumpNs () =
         aOutC 10
         n <- nsWalkNext 0 n
 
-// " key=value" for child seg of n; returns the value (ONone if absent/failed)
-let evalKey (n: int) (seg: int) (key: string) : AObj =
-    let v = evalChild n seg
+// Render the last evalChild result, including its childFound/aErr status.
+let private outKey (key: string) (v: AObj) : AObj =
     aOutC 0x20
     aOutS key
     aOutC 0x3D
@@ -90,6 +89,9 @@ let evalKey (n: int) (seg: int) (key: string) : AObj =
     else
         outValue v
         v
+
+let evalKey (n: int) (seg: int) (key: string) : AObj =
+    outKey key (evalChild n seg)
 
 let outSrc (r: ARes) =
     aOutS " src="
@@ -302,6 +304,10 @@ let segCID = nsSegOf "_CID"
 let segUID = nsSegOf "_UID"
 let segCRS = nsSegOf "_CRS"
 let segPRT = nsSegOf "_PRT"
+let private segCST = nsSegOf "_CST"
+let private segPCT = nsSegOf "_PCT"
+let private segPSS = nsSegOf "_PSS"
+let private segPPC = nsSegOf "_PPC"
 
 let outResList (n: int) (b: ABuf) =
     if b.BLen = 0 then
@@ -321,7 +327,6 @@ let outResList (n: int) (b: ABuf) =
             aOutS "@RES "
             outPath n
             aOutS " BAD"
-// (kept flat: fsc miscompiles nested if/match chains here)
 let outCrsValue (n: int) (o: AObj) =
     outValue o
     match o with
@@ -341,6 +346,17 @@ let dumpCrs (n: int) =
     aErr <- 0
     if childFound then dumpCrsFound n o failed
 
+let private dumpNamedValue (n: int) (seg: int) (label: string) (key: string) =
+    if nsChild n seg >= 0 then
+        let v = evalChild n seg
+        // Evaluation and long package dumps get separate scheduling slices.
+        aYield ()
+        aOutS label
+        outPath n
+        outKey key v |> ignore
+        aOutC 10
+        aYield ()
+
 let dumpDev (n: int) =
     aOutS "@DEV "
     outPath n
@@ -353,11 +369,14 @@ let dumpDev (n: int) =
     evalKey n segADR "adr" |> ignore
     aOutC 10
     dumpCrs n
-    if nsChild n segPRT >= 0 then
-        aOutS "@PRT "
-        outPath n
-        evalKey n segPRT "prt" |> ignore
-        aOutC 10
+    dumpNamedValue n segPRT "@PRT " "prt"
+    // Both Processor objects and modern processor devices can carry these
+    // names. Dump firmware values, not an inferred cpuidle/cpufreq policy.
+    if nsType.[n] = tyProc || nsType.[n] = tyDevice then
+        dumpNamedValue n segCST "@CST " "v"
+        dumpNamedValue n segPCT "@PCT " "v"
+        dumpNamedValue n segPSS "@PSS " "v"
+        dumpNamedValue n segPPC "@PPC " "v"
 
 let dumpDevs () =
     let mutable n = nsWalkNext 0 0

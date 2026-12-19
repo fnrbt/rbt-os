@@ -19,5 +19,14 @@ blk_os_check() {  # OS log tag regex
     if grep -aEi 'fail|error|timeout|unsupported' "$DEV_DIR/os-lines.txt" >/dev/null; then
         echo "OS: $(grep -aEi -m1 'fail|error|timeout|unsupported' "$DEV_DIR/os-lines.txt" | cut -c1-120)"; return 1
     fi
-    echo "OS: $(wc -l <"$DEV_DIR/os-lines.txt") driver line(s), no errors"
+    # A successful PCI probe alone says nothing about usable disks.
+    if ! grep -Eq -- "$2 -> bdev[0-9]+" "$DEV_DIR/os-lines.txt" ||
+       ! grep -Eq 'driver running, irq vector=' "$DEV_DIR/os-lines.txt"; then
+        echo "OS: missing disk registration or driver process"; return 1
+    fi
+    if ! grep -aEq '\[STOR\] lost-interrupts=0([^0-9]|$)' "$SERIAL_LOG" ||
+       ! grep -aFq '[STOR] DONE' "$SERIAL_LOG"; then
+        echo "OS: incomplete storage scan or lost interrupts"; return 1
+    fi
+    echo "OS: registered disk and finished storage scan without lost interrupts"
 }

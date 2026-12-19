@@ -12,10 +12,7 @@
 module Reactive
 
 // state: 0 = clean, 1 = stale
-// `compute` holds a memo's recompute fn; `effect` holds an effect's side-effect
-// fn. They are stored UNWRAPPED (the user closure directly) — wrapping a closure
-// that captures a module-level mutable in another closure loses the box, so the
-// effect must be the user's own closure, not an adapter around it.
+// `compute` holds a memo's recompute fn; `effect` holds an effect's side-effect fn.
 type Node = {
     mutable value: int
     mutable compute: unit -> int
@@ -28,9 +25,8 @@ type Node = {
 }
 and NodeList = NNil | NCons of Node * NodeList
 
-// ---- identity-based node lists (records would compare structurally and loop
-//      on the cyclic graph, so compare heap addresses via objAddr) ----
-let nodeEq (a: Node) (b: Node) : bool = objAddr a = objAddr b
+// Records would compare structurally and loop on the cyclic graph.
+let nodeEq (a: Node) (b: Node) : bool = System.Object.ReferenceEquals(a, b)
 
 let rec listHas (n: Node) (lst: NodeList) : bool =
     match lst with

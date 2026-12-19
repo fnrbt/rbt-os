@@ -47,12 +47,13 @@ BTOOL = HERE.parent / "build" / "b"
 NPROC = os.cpu_count() or 4
 
 # ------------------------------------------------------------------ scope
-SCOPE_TOP_DIRS = ("os", "harness", "scripts", "tools", "compiler", "gpu", "docs", "examples")   # plus fake*/ (tools/wave itself excluded)
+SCOPE_TOP_DIRS = ("os", "user", "harness", "scripts", "tools", "compiler", "gpu", "docs", "examples")   # plus fake*/ (tools/wave itself excluded)
 WALK_PATHS = {"tools/build"}                                   # a scope dir whose name is in LINK_DIRS
 SKIP_DIRS = {"bin", "obj", "out", "__pycache__", ".vs", "node_modules"}   # build output: absent in candidates
 LINK_DIRS = {"runs", "dl", "build", "prefix", "prefixes"}                 # data/artifacts: symlink to the shared tree
 LINK_PATHS = {"tools/wave", "fakegpu/qemu/src", "fakegpu/native/src", "fakegpu/native/meson", "fakegpu/native/deps"}
 SKIP_EXT = (".img", ".EFI", ".efi", ".so", ".dll", ".o", ".a", ".pdb", ".dbg", ".blink")
+GENERATED = {"user/hello.elf"}  # regenerated alongside the checked-in os/user_blobs.fs
 MAX_FILE = 8 << 20
 
 
@@ -61,14 +62,14 @@ def scope_top(name):
 
 
 def root_file_tracked(name):
-    return name.endswith(".fs") or name == "fsc.fsproj" or (name.startswith("test_") and name.endswith(".fsx"))
+    return name.endswith(".fs") or (name.startswith("test_") and name.endswith(".fsx"))
 
 
 def file_tracked(rel, path):
     p = Path(rel)
     if len(p.parts) == 1:
         return root_file_tracked(p.name)
-    if not scope_top(p.parts[0]) or p.name.endswith(SKIP_EXT) or p.name.startswith(".wave-tmp"):
+    if rel in GENERATED or not scope_top(p.parts[0]) or p.name.endswith(SKIP_EXT) or p.name.startswith(".wave-tmp"):
         return False
     try:
         st = os.lstat(path)
@@ -206,75 +207,6 @@ def load_baseline(bid):
     return json.loads((STATE / "baselines" / f"{bid}.json").read_text())
 
 
-# ------------------------------------------------------------------ compiler/ flip (track Z): path remap
-def compiler_flipped():
-    return (ROOT / "compiler" / "fsc.fsproj").is_file() and not (ROOT / "fsc.fsproj").exists()
-
-
-def map_compiler(rel):
-    """Old top-level compiler path -> its place under compiler/ (others unchanged)."""
-    if "/" in rel:
-        return rel
-    if rel == "fsc.fsproj" or rel.endswith(".fs"):
-        return f"compiler/{rel}"
-    if rel.startswith("test_") and rel.endswith(".fsx"):
-        return f"compiler/tests/{rel}"
-    if rel == "fuzz_join.py":
-        return "compiler/tools/fuzz_join.py"
-    if rel == "REVIEW_NOTES.md":
-        return "docs/review-notes.md"
-    return rel
-
-
-def remap_baseline(bid):
-    """Id of bid's manifest with compiler paths mapped (itself if nothing maps)."""
-    man = load_baseline(bid)
-    new = {map_compiler(r): v for r, v in man.items()}
-    if new == man:
-        return bid
-    nid = manifest_id(new)
-    bp = STATE / "baselines" / f"{nid}.json"
-    if not bp.exists():
-        tmp = bp.with_suffix(f".{os.getpid()}")
-        tmp.write_text(json.dumps(new))
-        os.replace(tmp, bp)
-        with open(STATE / "baselines.log", "a") as f:
-            f.write(f"{time.strftime('%F %T')} {nid} remap of {bid} (compiler/ flip)\n")
-    return nid
-
-
-def cmd_remap(args):
-    """w remap --compiler [--dry-run]: at the compiler/ flip, rewrite every pending
-    set's paths (top-level *.fs, fsc.fsproj -> compiler/, test_*.fsx ->
-    compiler/tests/, fuzz_join.py -> compiler/tools/) and point it at a remapped
-    copy of its base manifest.  Content references inside files are NOT rewritten."""
-    if "--compiler" not in args:
-        sys.exit("usage: w remap --compiler [--dry-run]")
-    dry = "--dry-run" in args
-    for p in sorted((STATE / "pending").iterdir()):
-        if not p.is_symlink():
-            continue
-        d = Path(os.readlink(p))
-        mf = d / "meta.json"
-        m = json.loads(mf.read_text())
-        ch = [[map_compiler(r), b, n, x] for r, b, n, x in m["changes"]]
-        nb = m["base"] if dry else remap_baseline(m["base"])
-        moved = [f"{r}->{c[0]}" for (r, *_), c in zip(m["changes"], ch) if r != c[0]]
-        if not moved and nb == m["base"]:
-            continue
-        print(f"{m['track']}/{m['id']}: {len(moved)} path(s) {' '.join(moved[:6])}; base {m['base']} -> {nb}")
-        if dry:
-            continue
-        m["changes"], m["base"] = ch, nb
-        m.setdefault("remapped", []).append(time.strftime("%F %T") + " compiler/ flip")
-        for f in (mf, d / "changes.diff"):
-            os.chmod(f, 0o644)
-        mf.write_text(json.dumps(m, indent=1))
-        (d / "changes.diff").write_text("".join(unified(r, a, b) for r, a, b, x in ch))
-        for f in (mf, d / "changes.diff"):
-            os.chmod(f, 0o444)
-
-
 def current_baseline():
     p = STATE / "baseline"
     if p.exists():
@@ -337,18 +269,14 @@ JUNK_RE = re.compile(r"(\.orig|\.rej|~|\.sw[a-p]|\.bak|\.BACKUP\.\d+.*|\.LOCAL\.
 def overlay_changes(ov, base_man):
     """[(rel, base_sha|None, new_sha|None, exe)] for the overlay vs its base."""
     changes, skipped = [], []
-    flip = compiler_flipped()
     junk = sorted(r for r in overlay_files(ov) if JUNK_RE.search(r))
     if junk and os.environ.get("W_ALLOW_JUNK") != "1":
         # 12-16 (RB8): an overlay nearly submitted scripts/test_rbt_prelude.sh.orig
         sys.exit("refused: the overlay holds merge/editor leftovers (delete them, or W_ALLOW_JUNK=1 if "
                  "one is really meant to land): " + " ".join(junk))
-    for rel0, p in sorted(overlay_files(ov).items()):
-        rel = map_compiler(rel0) if flip else rel0      # old-layout overlays keep working after the flip
-        if rel != rel0:
-            log(f"overlay {rel0} -> {rel} (compiler/ layout)")
+    for rel, p in sorted(overlay_files(ov).items()):
         if not in_scope(rel) or not file_tracked(rel, p):
-            skipped.append(rel0)
+            skipped.append(rel)
             continue
         s, exe = sha_file(p), os.access(p, os.X_OK)
         b = base_man.get(rel)
@@ -739,8 +667,13 @@ def cmd_submit(args, enqueue=True):
         why = "shared tree now (overlay has no .wave/base)"
         dep_man = None
         if dep_sets:
-            dep_man, _, drej = compose(S, dep_sets, STATE / "tmp-submit")
-            shutil.rmtree(STATE / "tmp-submit", ignore_errors=True)
+            # Concurrent submit and selftest processes must not unlink each
+            # other's merge inputs. Thread IDs are process-local.
+            tmpd = STATE / f"tmp-submit.{os.getpid()}"
+            try:
+                dep_man, _, drej = compose(S, dep_sets, tmpd)
+            finally:
+                shutil.rmtree(tmpd, ignore_errors=True)
             if drej:
                 sys.exit("submit: the --after chain does not compose on the shared tree: "
                          + "; ".join(f"{x['track']}: {' '.join(r for r, _, _ in c)}" for x, c in drej))
@@ -753,8 +686,6 @@ def cmd_submit(args, enqueue=True):
         # Stale full copies are caught by content, not mtime: the deletion guard below
         # refuses any overlay that lacks lines another track landed (hint: w rebase).
     ov = src
-    if compiler_flipped():
-        bid = remap_baseline(bid)       # an old-layout .wave/base: compare against its compiler/ view
     base_man = load_baseline(bid)
     if dep_sets and dep_man is not None:
         base_man = dep_man            # changes are recorded against baseline + the --after chain
@@ -888,8 +819,6 @@ def next_rebase(ov, track, dep_man, why, desc, shared=None):
     ob, how = overlay_base(ov)
     st = STATE / "staging" / f"{track}.{os.getpid()}.next"
     shutil.rmtree(st, ignore_errors=True)
-    if ob and compiler_flipped():
-        ob = remap_baseline(ob)
     if not ob or not (STATE / "baselines" / f"{ob}.json").exists():
         drops = []
         for rel, p in sorted(overlay_files(ov).items()):
@@ -916,8 +845,7 @@ def next_rebase(ov, track, dep_man, why, desc, shared=None):
     tmpd = STATE / "tmp"
     dl0 = ov / ".wave/delete"
     deleted = set(dl0.read_text().split()) if dl0.exists() else set()
-    for rel0, p in sorted(overlay_files(ov).items()):
-        rel = map_compiler(rel0) if compiler_flipped() else rel0
+    for rel, p in sorted(overlay_files(ov).items()):
         if not in_scope(rel) or not file_tracked(rel, p):
             continue
         mine, exe = sha_file(p), os.access(p, os.X_OK)
@@ -1460,12 +1388,14 @@ def materialize(man, dest):
     data/artifact dirs symlinked to the shared tree, build-output dirs absent."""
     dest.mkdir(parents=True)
     for c in ROOT.iterdir():
+        if c.name in SKIP_DIRS:
+            continue
         scoped_dir = c.is_dir() and not c.is_symlink() and scope_top(c.name)
         tracked_file = c.is_file() and not c.is_symlink() and root_file_tracked(c.name)
         if c.name == ".cache" and c.is_dir():
             private_cache(c, dest / ".cache")
         elif not scoped_dir and not tracked_file:
-            (dest / c.name).symlink_to(c)        # bin, tools, docs, ...
+            (dest / c.name).symlink_to(c)
     for top in ROOT.iterdir():
         if not top.is_dir() or top.is_symlink() or not scope_top(top.name):
             continue
@@ -1484,7 +1414,7 @@ def materialize(man, dest):
             dns[:] = keep
             for f in fns:
                 rel = str(rd / f)
-                if not file_tracked(rel, os.path.join(dp, f)) and not (dest / rel).exists():
+                if rel not in GENERATED and not file_tracked(rel, os.path.join(dp, f)) and not (dest / rel).exists():
                     (dest / rel).symlink_to(Path(dp) / f)    # untracked data stays visible
     for rel, (s, exe) in man.items():
         p = dest / rel
@@ -1549,29 +1479,9 @@ def link_siblings(dest):
                 link.symlink_to(real)
 
 
-def live_b(tree, subs):
-    """12-16 (N2.4 killed twice while queued): a tree's tools/build/b is the baseline's,
-    which can lag the live b by hours of fixes (queue accounting, admission).  Unless a
-    set under test changes b itself, the tree runs the live b (committed on master)."""
-    tb = tree / "tools/build/b"
-    if os.environ.get("W_TREE_B") == "0" or touched(subs, ("tools/build/b",)) or not tb.is_file() \
-            or tb.is_symlink() or not BTOOL.is_file():
-        return
-    try:
-        tmp = tb.with_name(".b.live")
-        shutil.copy2(BTOOL, tmp)
-        os.replace(tmp, tb)
-    except OSError:
-        pass
-
-
-def touched(subs, prefixes):
-    return any(rel.startswith(prefixes) for s in subs for rel, *_ in s["changes"])
-
-
 # ------------------------------------------------------------------ gate
 KEEP_ENV = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "SHELL", "DOTNET_ROOT", "NUGET_PACKAGES")
-DROP_B = ("B_PINNED", "B_PINS", "B_SALT", "B_ROOT", "B_VM_HELD", "B_BUILD_HELD", "B_TRACK", "B_PIN_DIR", "B_PIN_ID")
+DROP_B = ("B_PINNED", "B_PINS", "B_SALT", "B_ROOT", "B_VM_HELD", "B_BUILD_HELD", "B_TRACK", "B_PIN_DIR", "B_PIN_ID", "B_EFI_COMPILER")
 
 
 def scrubbed_env(vd):
@@ -1670,6 +1580,30 @@ def _not_run(lf):
         return False
 
 
+def candidate_claims(man, subs):
+    """Resolve historical commands against the same snapshot as the gate.
+
+    Pending and landed submissions are immutable. A toolchain migration can
+    replace an exact retired command without rewriting the old submissions
+    or changing the commands run when attributing failures to older trees.
+    """
+    claims = {f"claim:{s['track']}:{n}": t for s in subs for n, t in enumerate(s["tests"])}
+    claims.update(keep_claims({s["track"] for s in subs}))
+    if "scripts/test_os_usb_input.sh" in man:
+        for name, cmd in claims.items():
+            if cmd == "bash docs/handoff/L/overlay/LU/scripts/test_os_usb_input.sh":
+                claims[name] = "bash scripts/test_os_usb_input.sh"
+    if "harness/rbt/regress.sh" in man and "harness/fsc/crypto.sh" not in man:
+        # Only the coordinator may remap a gate, never the candidate under test.
+        replacements = json.loads((HERE / "claim-migrations.json").read_text())
+        for name, cmd in claims.items():
+            new = replacements.get(cmd, cmd)
+            if not isinstance(new, str) or not new.strip():
+                raise ValueError(f"empty replacement for {name}")
+            claims[name] = new
+    return claims
+
+
 class Wave:
     def __init__(self, wid, tier, jobs):
         self.id, self.tier, self.jobs = wid, tier, jobs
@@ -1695,8 +1629,7 @@ class Wave:
             return self._variant(name, man, subs, items, jobs)
         key = f"{manifest_id(man)}-{self.tier}"
         cf = STATE / "spec" / f"{key}.json"
-        want = {f"claim:{s['track']}:{n}": t for s in subs for n, t in enumerate(s["tests"])}
-        want.update(keep_claims({s["track"] for s in subs}))
+        want = candidate_claims(man, subs)
         norm = lambda c: re.sub(r"\s+", " ", c.strip())
         try:
             c = json.loads(cf.read_text())
@@ -1717,8 +1650,7 @@ class Wave:
         res = self._variant(name, man, subs, items, jobs)
         try:
             cf.parent.mkdir(parents=True, exist_ok=True)
-            claims = {f"claim:{s['track']}:{n}": t for s in subs for n, t in enumerate(s["tests"])}
-            claims.update(keep_claims({s["track"] for s in subs}))
+            claims = want
             tmp = cf.with_suffix(".tmp")
             tmp.write_text(json.dumps(dict(wave=self.id, when=time.strftime("%F %T"), results=res,
                                            cmds={k: v for k, v in claims.items() if k in res})))
@@ -1735,7 +1667,6 @@ class Wave:
             shutil.rmtree(tree)
         vd.mkdir(parents=True, exist_ok=True)
         materialize(man, tree)
-        live_b(tree, subs)
         (tree / ".wave").mkdir(exist_ok=True)
         (tree / ".wave/tree.json").write_text(json.dumps(dict(
             kind="wave-candidate", wave=self.id, variant=name, baseline=getattr(self, "base_id", None),
@@ -1753,17 +1684,21 @@ class Wave:
                    B_BUILD_PRIO="0" if self.id.startswith(("selftest-", "master-", "spec-")) else "1")
         if self.id.startswith(("spec-", "selftest-")):     # not the landing gate: builds may use the pool
             env["B_REMOTE_STRICT_OK"] = "1"      # spec builds may go to the pool (byte-identical outputs)   # waves: priority build lane
-        for k in ("FSC", "MODEL_SO", "QEMU_BIN", "BUILD_FSC", "ONLY", "B_PINS", "B_SALT"):
+        for k in ("MODEL_SO", "QEMU_BIN", "ONLY", "B_PINS", "B_SALT"):
             env.pop(k, None)
         results = {}
         # build every component once against this tree (b caches by content)
         natives = [f"native:{p.parent.relative_to(tree)}" for p in sorted(tree.glob("fake*/Native*/*.fsproj"))
                    if "<PublishAot>true" in p.read_text() and "<NativeLib>Shared" in p.read_text()
                    and not str(p).startswith(str(tree / "fakegpu/"))]
-        comps = ["fsc", "so", "coretests", "regscheck", "efi", *natives] + (["qemu"] if qemu == "source" else []) \
+        comps = ["so", "coretests", "regscheck", "efi", *natives] + (["qemu"] if qemu == "source" else []) \
             + (["igt"] if (tree / "fakegpu/igt/build.sh").exists() else [])
+        bt = tree / "tools/build/b" if (tree / "tools/build/b").is_file() else BTOOL
+        driver = bt.read_bytes()
+        for component, source in (("rbtc", "tools/build/rbt.pin"), ("osimg", "tools/osimg/osimg.fsproj")):
+            if source in man and f'"{component}": dict(inputs='.encode() in driver:
+                comps.append(component)
         with open(vd / "build.log", "w") as bl:
-            bt = tree / "tools/build/b" if (tree / "tools/build/b").is_file() else BTOOL   # the candidate's own b
             rb = subprocess.run([str(bt), "build", *comps], cwd=tree, env=env, stdout=bl, stderr=subprocess.STDOUT)
         built, bfailed = build_results(vd / "build.log")
         if rb.returncode != 0 or bfailed:
@@ -1774,11 +1709,9 @@ class Wave:
             self.note(f"{name}: {msg}")
         check_items = [i for i in (items or []) if not i.startswith(("claim:", "keep:"))]
         claim_items = [i for i in (items or []) if i.startswith(("claim:", "keep:"))]
-        keep = keep_claims({s["track"] for s in subs})       # landed sets' claims are permanent gate items
+        claims = candidate_claims(man, subs)
         if items is None:
-            claim_items = [f"claim:{s['track']}:{n}" for s in subs for n in range(len(s["tests"]))] + list(keep)
-        claims = {f"claim:{s['track']}:{n}": t for s in subs for n, t in enumerate(s["tests"])}
-        claims.update(keep)
+            claim_items = list(claims)
         xfails = {f"claim:{s['track']}:{n}": s.get("xfail_reason") or "?" for s in subs for n in (s.get("xfail") or [])}
 
         def run_check():
@@ -1814,7 +1747,11 @@ class Wave:
                     if it.is_dir():
                         subprocess.run([str(BTOOL), "slim", str(it), "--pass"],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            # An item newly introduced by a candidate has no baseline verdict.
+            # Do not turn an absent item into a pre-existing failure.
             for it in check_items:
+                if name == "baseline" and it not in results and it in ("rbtc-build", "rbt-tests") and "harness/rbt/regress.sh" not in man:
+                    continue
                 results.setdefault(it, (False, str(vd / "check_all.out")))
             for it, (ok_, lg) in list(results.items()):
                 bad = ok_ and pin_integrity(Path(lg), built, bfailed)
@@ -1880,10 +1817,20 @@ class Wave:
                     f.write(f"\n[wave] FAILED rc={rc}: this log {lf}; the run's work dirs (serial logs) are kept "
                             f"{KEEP_FAILED_H} h under {tree}/.cache and {STORE_PINS}/<run id>/root\n")
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1 + max(1, min(12, len(claim_items)))) as ex:
-            futs = [ex.submit(run_check)] + [ex.submit(run_claim, c) for c in claim_items if c in claims]
+        # Several historical checks now share one native regression. Keep
+        # attribution for each claim, but never share an expected failure.
+        owners = {}
+        aliases = {}
+        for c in claim_items:
+            if c in claims:
+                owner = c if c in xfails else owners.setdefault(claims[c], c)
+                aliases[c] = owner
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1 + max(1, min(12, len(aliases)))) as ex:
+            futs = [ex.submit(run_check)] + [ex.submit(run_claim, c) for c in dict.fromkeys(aliases.values())]
             for f in futs:
                 f.result()
+        for c, owner in aliases.items():
+            results[c] = results[owner]
         bad = sorted(k for k, (ok_, _) in results.items() if not ok_)
         if bad:
             (vd / "failed.txt").write_text("failed: " + " ".join(bad) + "\n")
@@ -3043,14 +2990,6 @@ def cmd_rebase(args):
         sys.exit(f"rebase: unknown baseline {old} ({how})")
     print(f"{ov}: old base {old} from {how}")
     (ov / ".wave").mkdir(exist_ok=True)
-    if compiler_flipped():          # an old-layout overlay: move its compiler files, compare to the remapped base
-        for rel0, p0 in sorted(overlay_files(ov).items()):
-            rel = map_compiler(rel0)
-            if rel != rel0:
-                (ov / rel).parent.mkdir(parents=True, exist_ok=True)
-                os.replace(p0, ov / rel)
-                print(f"  moved {rel0} -> {rel}")
-        old = remap_baseline(old)
     new = current_baseline()
     if old == new:
         print(f"{ov}: already at baseline {new}")
@@ -3913,7 +3852,7 @@ def main():
         return run_wave(tier, land="--no-land" not in args, batch=batch, only=only)
     fn = dict(prio=cmd_prio, known=cmd_known, checkout=cmd_checkout, submit=cmd_submit, withdraw=cmd_withdraw, diff=cmd_diff, rebase=cmd_rebase,
               status=cmd_status, daemon=cmd_daemon, preflight=cmd_preflight, hold=cmd_hold, resume=cmd_resume, unittest=cmd_unittest,
-              **{"land-hold": cmd_land_hold, "land-release": cmd_land_release}, remap=cmd_remap,
+              **{"land-hold": cmd_land_hold, "land-release": cmd_land_release},
               selftest=cmd_selftest, provenance=cmd_provenance, **{"check-master": cmd_check_master}, spec=cmd_spec, guard=cmd_guard, reland=cmd_reland).get(cmd)
     if not fn:
         sys.exit(f"unknown command {cmd}\n{__doc__}")

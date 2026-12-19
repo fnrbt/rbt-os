@@ -1,7 +1,11 @@
 /// Console demo: FizzBuzz + a small multiplication table, printed to stdout.
-///   dotnet run --project compiler -- --emit-win32 fizz.exe examples/win32/win32.fs examples/win32/demo_console.fs
 [<AutoOpen>]
 module DemoConsole
+
+let putStr (s: string) = System.Console.Write(s)
+let putLine (s: string) = System.Console.WriteLine(s)
+let putc (c: int) = System.Console.Write(char c)
+let putInt (n: int) = System.Console.Write(n)
 
 let fizzbuzz (n: int) : unit =
     let mutable i = 1
@@ -27,8 +31,9 @@ let table (n: int) : unit =
         putc 10
         r <- r + 1
 
-putLine "FizzBuzz 1..20:"
-fizzbuzz 20
-putc 10
-putLine "Multiplication table 1..9:"
-table 9
+let run () =
+    putLine "FizzBuzz 1..20:"
+    fizzbuzz 20
+    putc 10
+    putLine "Multiplication table 1..9:"
+    table 9

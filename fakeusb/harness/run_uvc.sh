@@ -36,6 +36,8 @@ TESTS="${TESTS:-enum formats compliance capture controls unplug suspend audio}"
 ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
 ACCEL="${ACCEL:-tcg}"
 TIMEOUT="${TIMEOUT:-2400}"
+source "$ROOT/scripts/timescale.sh"
+ts_scale TIMEOUT
 MODEL_SO="${MODEL_SO:-$ROOT/fakeusb/Native/out/libfakeusb_model.so}"
 QEMU="${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
 if [[ -z "${PORT:-}" ]]; then [[ $PROFILE = b751 ]] && PORT=8 || PORT=2; fi

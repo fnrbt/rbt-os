@@ -61,13 +61,26 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
     // interrupts
     let mutable fhCauses = 0u
     let mutable hwCauses = 0u
-    let mutable fhMask = 0xFFFFFFFFu
+    /// MSI-X FH cause bits that exist (RX queues 0-15, D2S_CH0/1, S2D, FH_ERR); the
+    /// rest of CSR_MSIX_FH_INT_MASK_AD reads 0 (real 22000/AX2xx trace: writing
+    /// 0xfffffff8 reads back 0x2bfff8)
+    let fhImplemented = 0x002BFFFFu
+    let mutable fhMask = fhImplemented
+    /// MAC clock comes up ~0.6 ms after INIT_DONE (real trace: 16 polls, 0.6 ms)
+    let mutable clockReadyAt = 0L
+    /// STOP_MASTER -> MASTER_DISABLED takes a few tens of us (real trace: 2 polls)
+    let mutable masterDisabledAt = 0L
+    let mutable quiet = false
     let mutable hwMask = 0xFFFFFFFFu
     let mutable automask = 0u
     let rxIvar = Array.zeroCreate<byte> 16
     let ivar = Array.zeroCreate<byte> 48
     // legacy (MSI/INTx) interrupt state
     let mutable intCsr = 0u
+    let mutable ictBase = 0UL
+    let mutable ictEnabled = false
+    let mutable ictWp = 0
+    let mutable intxLine = false
     let mutable intMask = 0u
     // boot / power
     let mutable powered = true
@@ -117,9 +130,10 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
         csr.[Csr.MAC_ADDR1_STRAP] <- 0u
         if full then defaultPrph ()
         fhCauses <- 0u; hwCauses <- 0u
-        fhMask <- 0xFFFFFFFFu; hwMask <- 0xFFFFFFFFu
+        fhMask <- fhImplemented; hwMask <- 0xFFFFFFFFu
         automask <- 0u
         intCsr <- 0u; intMask <- 0u
+        ictBase <- 0UL; ictEnabled <- false; ictWp <- 0; intxLine <- false
         Array.Clear(rxIvar)
         Array.Clear(ivar)
         for q in rxq do
@@ -154,10 +168,33 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
         let v = ivar.[bit + 16]
         int (v &&& 0x0Fuy), (v &&& 0x80uy) = 0uy
 
-    /// Legacy CSR_INT view of the pending causes (MSI / INTx mode).
-    let legacyUpdate () =
+    /// ICT (interrupt cause table, legacy MSI / INTx mode): with CSR_DRAM_INT_TBL
+    /// bit 31 set, the device writes each interrupt's causes to the next 32-bit
+    /// entry of the 4 KiB table at (reg << 12) before signalling: CSR_INT bits
+    /// 0-7 in entry bits 0-7, bits 24-31 in entry bits 8-15. Bit 28 rewinds the
+    /// write pointer. The driver's ISR reads causes from the table, not CSR_INT.
+    let ictPost (p: uint32) =
+        if ictEnabled then
+            let v = (p &&& 0xFFu) ||| ((p >>> 16) &&& 0xFF00u)
+            if v <> 0u then
+                let b = Array.zeroCreate<byte> 4
+                for i in 0 .. 3 do b.[i] <- byte (v >>> (8 * i))
+                dmaWrite (ictBase + uint64 (ictWp * 4)) b
+                ictWp <- (ictWp + 1) &&& 1023
+
+    /// Legacy signalling (MSI / INTx). `fresh` = causes that just became pending
+    /// and unmasked: they get an ICT entry and an MSI message; INTx is level-
+    /// triggered on CSR_INT & CSR_INT_MASK.
+    let legacySignal (fresh: uint32) =
         let pending = intCsr &&& intMask
-        if host.IrqMode() = 0 then host.SetIntx(pending <> 0u)
+        if fresh &&& pending <> 0u then
+            ictPost pending
+            if opts.TraceRegs then log 0 ($"irq legacy 0x{pending:x8} @{clock.NowNs() / 1000L}")
+            if host.IrqMode() = 1 then host.RaiseVector 0
+        if host.IrqMode() = 0 && (pending <> 0u) <> intxLine then
+            intxLine <- pending <> 0u
+            host.SetIntx intxLine
+    let legacyUpdate () = legacySignal 0u
 
     let rec msixFire () =
         // For each vector not automasked, fire if any unmasked cause maps to it.
@@ -176,6 +213,7 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
         for v in fired do
             if (automask >>> v) &&& 1u = 0u then
                 automask <- automask ||| (1u <<< v)
+                if opts.TraceRegs then log 0 ($"irq msix {v} @{clock.NowNs() / 1000L}")
                 host.RaiseVector v
 
     let raiseFh (bits: uint32) =
@@ -183,26 +221,24 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
         if msix () then msixFire ()
         else
             // legacy: RX queue causes -> CSR_INT FH_RX, others below
+            let before = intCsr
             if bits &&& 0xFFFFu <> 0u then intCsr <- intCsr ||| Csr.INT_FH_RX
             if bits &&& Csr.FH_ERR <> 0u then intCsr <- intCsr ||| Csr.INT_SW_ERR
             if bits &&& Csr.FH_D2S_CH0 <> 0u then intCsr <- intCsr ||| Csr.INT_FH_TX
-            if host.IrqMode() = 1 then
-                if intCsr &&& intMask <> 0u then host.RaiseVector 0
-            else legacyUpdate ()
+            legacySignal (intCsr &&& ~~~before)
 
     let raiseHw (bits: uint32) =
         hwCauses <- hwCauses ||| bits
         if msix () then msixFire ()
         else
+            let before = intCsr
             if bits &&& Csr.HW_ALIVE <> 0u then intCsr <- intCsr ||| Csr.INT_ALIVE
             if bits &&& Csr.HW_RF_KILL <> 0u then intCsr <- intCsr ||| Csr.INT_RF_KILL
             if bits &&& Csr.HW_SW_ERR <> 0u then intCsr <- intCsr ||| Csr.INT_SW_ERR
             if bits &&& Csr.HW_HW_ERR <> 0u then intCsr <- intCsr ||| Csr.INT_HW_ERR
             if bits &&& Csr.HW_RESET_DONE <> 0u then intCsr <- intCsr ||| Csr.INT_RESET_DONE
             if bits &&& Csr.HW_WAKEUP <> 0u && fwRunning then intCsr <- intCsr ||| Csr.INT_WAKEUP
-            if host.IrqMode() = 1 then
-                if intCsr &&& intMask <> 0u then host.RaiseVector 0
-            else legacyUpdate ()
+            legacySignal (intCsr &&& ~~~before)
 
     // ---------------------------------------------------------------- RX path
     let writeStts (q: RxQueue) =
@@ -211,12 +247,25 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
             Le.put16 b 0 (q.Closed &&& 0xFFF)
             dmaWrite q.SttsAddr b
 
+    /// Free-RBD source for a completion on queue q. A queue with an empty free
+    /// table draws from the default queue's (RFH_GEN_CFG_DEFAULT_RXQ_NUM = 0):
+    /// Linux stocks only queue 0 at init (iwl_pcie_gen2_rx_init / _iwl_pcie_rx_init);
+    /// queues 1..N get RBDs from the allocator only after they have used some
+    /// (used_count >= RX_CLAIM_REQ_ALLOC), and RBs are tracked by a global vid.
+    let freeSource (q: RxQueue) =
+        if q.Ridx <> q.Widx then Some q
+        else
+            let d = rxq.[0]
+            if q.Id <> 0 && d.Enabled && d.Size > 0 && d.Ridx <> d.Widx then Some d else None
+
     let deliver (q: RxQueue) =
         let mutable any = false
-        while q.Enabled && q.Pending.Count > 0 && q.Size > 0 && q.Ridx <> q.Widx do
+        let mutable src = if q.Enabled && q.Size > 0 then freeSource q else None
+        while q.Pending.Count > 0 && src.IsSome do
+            let f = src.Value
             let pkt = q.Pending.Dequeue()
-            let idx = q.Ridx &&& (q.Size - 1)
-            let rbd = dmaRead (q.FreeBase + uint64 (idx * 16)) 16
+            let idx = f.Ridx &&& (f.Size - 1)
+            let rbd = dmaRead (f.FreeBase + uint64 (idx * 16)) 16
             let rbid = Le.u16 rbd 0
             let addr = Le.u64 rbd 8
             if pkt.Length + 4 > rbBytes then
@@ -227,7 +276,7 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
                 Array.blit pkt 0 buf 0 pkt.Length
                 Le.put32 buf pkt.Length 0x55550000u
                 dmaWrite addr buf
-            q.Ridx <- (q.Ridx + 1) &&& (q.Size - 1)
+            f.Ridx <- (f.Ridx + 1) &&& (f.Size - 1)
             // completion descriptor (32 bytes): reserved1, rbid, flags
             let cd = Array.zeroCreate<byte> 32
             Le.put16 cd 4 rbid
@@ -235,6 +284,7 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
             q.Closed <- (q.Closed + 1) &&& 0xFFF
             writeStts q
             any <- true
+            src <- freeSource q
         if any then raiseFh (1u <<< q.Id)
         if q.Pending.Count > 0 && opts.Verbose then
             log 0 ($"RX q{q.Id}: {q.Pending.Count} pending, no free RB (ridx {q.Ridx} widx {q.Widx} size {q.Size} enabled {q.Enabled})")
@@ -319,8 +369,11 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
         else
             booting <- true
             let t0 = clock.NowNs()
-            // ROM: image loader (IML) authenticated and running after ~2 ms
-            bootTimer <- clock.Schedule(t0 + 2_000_000L, fun () ->
+            // ROM loads + authenticates the IML, which reports through the IML HW cause.
+            // DERIVED (no so-a0 sample yet): 25 ms, from the driver's own AX210 comment in
+            // iwl_pcie_spin_for_iml ("in practice, this seems to complete in around 20-30ms").
+            // The real 22000 (AX200, no IML) trace has ALIVE 45.6 ms after UREG_CPU_INIT_RUN.
+            bootTimer <- clock.Schedule(t0 + 25_000_000L, fun () ->
                 let imlAddr = (uint64 (rd Csr.IML_DATA_ADDR)) ||| (uint64 (rd (Csr.IML_DATA_ADDR + 4)) <<< 32)
                 let imlLen = int (rd Csr.IML_SIZE_ADDR)
                 let iml = dmaRead imlAddr imlLen
@@ -331,7 +384,9 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
                     csr.[Csr.LTR_LAST_MSG] <- 0x80000000u
                     hwCauses <- hwCauses ||| Csr.HW_IML     // polled by the host; normally masked
                     if msix () then msixFire ()
-                    bootTimer <- clock.Schedule(clock.NowNs() + 15_000_000L, fun () -> this.LoadImage()))
+                    // IML -> firmware sections -> ALIVE: DERIVED, 20 ms (ALIVE ~45 ms after
+                    // CPU_INIT_RUN, as on the real AX200 trace, harness/hwtrace/traces/)
+                    bootTimer <- clock.Schedule(clock.NowNs() + 20_000_000L, fun () -> this.LoadImage()))
 
     member this.LoadImage() =
         let ctxAddr = (uint64 (rd Csr.CTXT_INFO_ADDR)) ||| (uint64 (rd (Csr.CTXT_INFO_ADDR + 4)) <<< 32)
@@ -460,12 +515,12 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
     member this.ReadPrph(addr: int) =
         let a = addr &&& Prph.MASK
         let v = match prph.TryGetValue a with | true, v -> v | _ -> 0u
-        if opts.TraceRegs then log 0 ($"prph rd 0x{a:x6} = 0x{v:x8}")
+        if opts.TraceRegs then log 0 ($"prph rd 0x{a:x6} = 0x{v:x8} @{clock.NowNs() / 1000L}")
         v
 
     member this.WritePrph(addr: int, v: uint32) =
         let a = addr &&& Prph.MASK
-        if opts.TraceRegs then log 0 ($"prph wr 0x{a:x6} = 0x{v:x8}")
+        if opts.TraceRegs then log 0 ($"prph wr 0x{a:x6} = 0x{v:x8} @{clock.NowNs() / 1000L}")
         if a = Prph.UREG_CPU_INIT_RUN then
             if v = 1u then
                 if rd Csr.HW_IF_CONFIG &&& Csr.BOOT_ENA = 0u then
@@ -487,9 +542,12 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
             | o when o = Csr.INT_MASK -> intMask
             | o when o = Csr.GP_CNTRL ->
                 let g = rd Csr.GP_CNTRL
-                let awake = powered && (g &&& (Csr.GP_INIT_DONE ||| Csr.GP_MAC_ACCESS_REQ) <> 0u)
+                let awake = powered && (g &&& (Csr.GP_INIT_DONE ||| Csr.GP_MAC_ACCESS_REQ) <> 0u) && clock.NowNs() >= clockReadyAt
                 (g &&& ~~~Csr.GP_MAC_CLOCK_READY) ||| (if awake then Csr.GP_MAC_CLOCK_READY else 0u)
-            | o when o = Csr.RESET -> rd Csr.RESET
+            | o when o = Csr.RESET ->
+                let r = rd Csr.RESET
+                if r &&& Csr.RST_STOP_MASTER <> 0u && clock.NowNs() >= masterDisabledAt then r ||| Csr.RST_MASTER_DISABLED
+                else r &&& ~~~Csr.RST_MASTER_DISABLED
             | o when o = Csr.HBUS_TARG_PRPH_RDAT -> this.ReadPrph prphRaddr
             | o when o = Csr.HBUS_TARG_MEM_RDAT ->
                 let v = this.Sram memRaddr
@@ -509,18 +567,27 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
                 g 0 ||| (g 1 <<< 8) ||| (g 2 <<< 16) ||| (g 3 <<< 24)
             | o when o = Csr.MAC_ADDR0_OTP || o = Csr.MAC_ADDR1_OTP || o = Csr.MAC_ADDR0_STRAP || o = Csr.MAC_ADDR1_STRAP -> rd o
             | o -> rd o
-        if opts.TraceRegs then log 0 ($"rd 0x{off:x4} = 0x{v:x8}")
+        if opts.TraceRegs && not quiet then log 0 ($"rd 0x{off:x4} = 0x{v:x8} @{clock.NowNs() / 1000L}")
         v
 
     member this.Write32(off: int, v: uint32) =
-        if opts.TraceRegs then log 0 ($"wr 0x{off:x4} = 0x{v:x8}")
+        if opts.TraceRegs && not quiet then log 0 ($"wr 0x{off:x4} = 0x{v:x8} @{clock.NowNs() / 1000L}")
         match off with
         | o when o = Csr.HW_IF_CONFIG ->
             // PCI_OWN_SET is granted at once (no ME/AMT owner); BOOT_ENA
             // (bit 1) arms the context-info boot.
             csr.[o] <- v
         | o when o = Csr.INT -> intCsr <- intCsr &&& ~~~v; legacyUpdate ()
-        | o when o = Csr.INT_MASK -> intMask <- v; legacyUpdate ()
+        | o when o = Csr.INT_MASK ->
+            // causes latched while masked are signalled when unmasked
+            let newly = v &&& ~~~intMask
+            intMask <- v
+            if not (msix ()) then legacySignal newly
+        | o when o = Csr.DRAM_INT_TBL ->
+            csr.[o] <- v
+            ictEnabled <- v &&& 0x80000000u <> 0u
+            ictBase <- uint64 (v &&& 0x07FFFFFFu) <<< 12   // bits 27 (WRAP_CHECK), 28, 31 are flags
+            if v &&& 0x10000000u <> 0u then ictWp <- 0
         | o when o = Csr.RESET ->
             if v &&& Csr.RST_SW_RESET <> 0u then
                 // controller reset: firmware stops, CSRs to defaults (prph keeps PRPH power-on values)
@@ -532,13 +599,19 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
                 warns.Add("host forced an NMI (CSR_RESET_REG_FLAG_FORCE_NMI)")
                 csr.[o] <- v &&& ~~~Csr.RST_FORCE_NMI
             else
-                // STOP_MASTER -> MASTER_DISABLED immediately
-                csr.[o] <- (if v &&& Csr.RST_STOP_MASTER <> 0u then v ||| Csr.RST_MASTER_DISABLED else v &&& ~~~Csr.RST_MASTER_DISABLED)
+                // STOP_MASTER -> MASTER_DISABLED once the bus master has drained
+                if v &&& Csr.RST_STOP_MASTER <> 0u && rd o &&& Csr.RST_STOP_MASTER = 0u then
+                    masterDisabledAt <- clock.NowNs() + 30_000L
+                csr.[o] <- v &&& ~~~Csr.RST_MASTER_DISABLED
                 if v &&& Csr.RST_STOP_MASTER <> 0u then this.StopFw()
         | o when o = Csr.GP_CNTRL ->
             let keep = rd o &&& Csr.GP_HW_RF_KILL_SW
             let nv = (v &&& ~~~(Csr.GP_HW_RF_KILL_SW ||| Csr.GP_MAC_CLOCK_READY)) ||| keep
             if (rd o &&& Csr.GP_INIT_DONE) <> 0u && (nv &&& Csr.GP_INIT_DONE) = 0u then this.StopFw()
+            // MAC clock request from a cold MAC (neither INIT_DONE nor MAC_ACCESS_REQ held)
+            let req = Csr.GP_INIT_DONE ||| Csr.GP_MAC_ACCESS_REQ
+            if rd o &&& req = 0u && nv &&& req <> 0u && clock.NowNs() >= clockReadyAt then
+                clockReadyAt <- clock.NowNs() + (if nv &&& Csr.GP_INIT_DONE <> 0u then 600_000L else 0L)
             csr.[o] <- nv
         | o when o = Csr.UCODE_DRV_GP1_SET -> csr.[Csr.UCODE_DRV_GP1] <- rd Csr.UCODE_DRV_GP1 ||| v
         | o when o = Csr.UCODE_DRV_GP1_CLR -> csr.[Csr.UCODE_DRV_GP1] <- rd Csr.UCODE_DRV_GP1 &&& ~~~v
@@ -554,22 +627,30 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
             q.Widx <- int (v &&& 0xFFFu)
             if opts.TraceRegs then log 0 ($"RX q{q.Id}: widx {q.Widx}")
             deliver q
+            // queues waiting on the default queue's free RBDs
+            if q.Id = 0 then
+                for o in rxq do if o.Id <> 0 && o.Pending.Count > 0 then deliver o
         | o when o = Csr.MSIX_FH_INT_CAUSES_AD -> fhCauses <- fhCauses &&& ~~~v
         | o when o = Csr.MSIX_HW_INT_CAUSES_AD -> hwCauses <- hwCauses &&& ~~~v
-        | o when o = Csr.MSIX_FH_INT_MASK_AD -> fhMask <- v; msixFire ()
+        | o when o = Csr.MSIX_FH_INT_MASK_AD -> fhMask <- v &&& fhImplemented; msixFire ()
         | o when o = Csr.MSIX_HW_INT_MASK_AD -> hwMask <- v; msixFire ()
         | o when o = Csr.MSIX_AUTOMASK_ST_AD -> automask <- automask &&& ~~~v; msixFire ()
         | o when o = Csr.DOORBELL_VECTOR -> this.OnDoorbell v
         | o -> csr.[o] <- v
 
     member this.Write8(off: int, v: byte) =
+        if opts.TraceRegs then log 0 ($"wr8 0x{off:x4} = 0x{v:x2} @{clock.NowNs() / 1000L}")
         if off >= Csr.MSIX_RX_IVAR_AD && off < Csr.MSIX_RX_IVAR_AD + 16 then rxIvar.[off - Csr.MSIX_RX_IVAR_AD] <- v
         elif off >= Csr.MSIX_IVAR_AD && off < Csr.MSIX_IVAR_AD + 48 then ivar.[off - Csr.MSIX_IVAR_AD] <- v
         else
             let a = off &&& ~~~3
             let sh = 8 * (off &&& 3)
-            let cur = this.Read32 a
-            this.Write32(a, (cur &&& ~~~(0xFFu <<< sh)) ||| (uint32 v <<< sh))
+            // byte lane of a 32-bit register: no extra read/write in the trace
+            quiet <- true
+            try
+                let cur = this.Read32 a
+                this.Write32(a, (cur &&& ~~~(0xFFu <<< sh)) ||| (uint32 v <<< sh))
+            finally quiet <- false
 
     member this.BarRead(off: uint64, buf: byte[], len: int) =
         let o = int off

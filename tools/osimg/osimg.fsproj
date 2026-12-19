@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- osimg: links rbt AOT modules (.rbo) into a UEFI BOOTX64.EFI.
+       Build: tools/build/dn build tools/osimg/osimg.fsproj -c Release -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <NoWarn>NU1605;NU1504</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="BinaryWriter.fs" />
+    <Compile Include="Encoding.fs" />
+    <Compile Include="X64Codec.fs" />
+    <Compile Include="AotFile.fs" />
+    <Compile Include="GcTable.fs" />
+    <Compile Include="Pe.fs" />
+    <Compile Include="UefiStub.fs" />
+    <Compile Include="Link.fs" />
+    <Compile Include="TestModules.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+</Project>

@@ -15,6 +15,8 @@ type FwState =
     | Rom           // ROM code: download protocol only
     | Booting       // FW_START accepted, RAM code starting
     | Running
+    // explicit: the default DU printer goes through reflection, which NativeAOT lacks
+    override s.ToString() = match s with Off -> "Off" | Rom -> "Rom" | Booting -> "Booting" | Running -> "Running"
 
 type Download =
     { Kind: string        // "patch" | "ram"
@@ -36,13 +38,20 @@ type Firmware(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, mac: byte[],
     let mutable bootTimer : IDisposable = null
     let mutable fwLogCtrl = 0
     let mutable deepSleep = false
-    let mutable radioOn = false
+    let mutable radioOn = false       // MAC/RF enabled (EXT MAC_INIT_CTRL)
+    let mutable ledState = 0          // EXT RADIO_ON_OFF_CTRL: 1 LED ctrl enable, 2 radio-on LED, 3 radio-off LED
+    // UNI HIF_CTRL suspend: the host interface is asleep; unsolicited events wait in the
+    // firmware until the host resumes it (command responses still go out: the driver waits
+    // for the HIF_CTRL result itself)
+    let mutable hifSuspended = false
+    let pendingEvents = System.Collections.Generic.Queue<byte[]>()
     let mutable rfSwitchOn = opts.RfkillSwitchOn
     let mutable clcCount = 0
     let mutable unknownCmds = 0
     let mutable protocolErrors = 0
     let mutable cmdCount = 0
     let mutable onRadioChange : unit -> unit = ignore
+    let mutable onBssChange : unit -> unit = ignore
     let seen = SortedDictionary<string, int>()
 
     let owns = Array.init 4 (fun i -> { OmacIdx = i; BandIdx = 0; Active = false; Addr = Array.zeroCreate 6 })
@@ -71,6 +80,7 @@ type Firmware(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, mac: byte[],
     /// Generic response: legacy/CE commands answer with EVENT_GENERIC (or EXT for
     /// extended ones); unified commands with UNI_EVENT_RESULT {cid, status}.
     let mutable suppressedAcks = 0
+    let mutable legacyUnknown = 0
     let reply (c: McuCmd) (payload: byte[]) =
         if c.Uni then
             if c.Option &&& 1 <> 0 then emit (Mcu.uniResult c 0)
@@ -173,6 +183,7 @@ type Firmware(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, mac: byte[],
                         log 0 ($"BSS_INFO {idx} BCNFT")
                     | 1 | 4 | 5 | 11 | 15 | 16 | 17 | 19 | 23 | 25 | 27 -> ()
                     | _ -> log 1 ($"BSS_INFO_UPDATE {idx}: unknown tag {tag} len {len}")
+                onBssChange ()
 
     // ------------------------------------------------------------------ dispatch
     let romCommand (c: McuCmd) =
@@ -237,6 +248,15 @@ type Firmware(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, mac: byte[],
                     onRadioChange ()
                     setN9Ready true
                     log 0 "WM firmware running (N9 ready)")
+        | _ when state = Running ->
+            // Not a RAM-firmware command either; the WM answers with a generic event and
+            // does nothing.  Known source: mt7921_mcu_set_ipv6_ns_filter sends its UNI OFFLOAD
+            // (ND, suspend mode) as bare MCU_UNI_CMD_OFFLOAD, i.e. legacy cid 0x06 -- the IPv6
+            // NS offload is therefore NOT enabled for suspend on this chip.
+            let why = if c.Cid = 0x06 then " (mt7921 ipv6_ns_filter: UNI OFFLOAD sent without the UNI flag; ND offload not enabled)" else ""
+            log 1 ($"legacy {Mcu.name c} is not a RAM-firmware command{why}: generic event, no effect")
+            legacyUnknown <- legacyUnknown + 1
+            reply c [||]
         | _ -> protoErr ($"ROM: unsupported command {Mcu.name c}")
 
     member val OnUni : McuCmd -> bool = (fun _ -> false) with get, set
@@ -260,11 +280,22 @@ type Firmware(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, mac: byte[],
         and set v = (rfSwitchOn <- v; onRadioChange ())
 
     /// Emit an event now (+latency) on the current event ring.
-    member _.Emit(ev: byte[]) = emit ev
-    member _.EmitAt(delayNs: int64, ev: byte[]) = emitAt delayNs ev
+    member _.Emit(ev: byte[]) =
+        if hifSuspended then pendingEvents.Enqueue ev else emit ev
+    member _.EmitAt(delayNs: int64, ev: byte[]) =
+        if hifSuspended then pendingEvents.Enqueue ev else emitAt delayNs ev
+    member _.LedState = ledState
+    member _.HifSuspended = hifSuspended
+    /// HIF_CTRL suspend/resume, applied after the command's own response was queued.
+    member _.SetHifSuspended(v: bool) =
+        if hifSuspended && not v then
+            if pendingEvents.Count > 0 then log 0 ($"HIF resumed: delivering {pendingEvents.Count} held event(s)")
+            while pendingEvents.Count > 0 do emit (pendingEvents.Dequeue())
+        hifSuspended <- v
     member _.ProtoErr(msg: string) = protoErr msg
     /// Radio power / RF switch / firmware state changed (the radio retunes).
     member _.OnRadioChange with get () = onRadioChange and set v = onRadioChange <- v
+    member _.OnBssChange with get () = onBssChange and set v = onBssChange <- v
     member _.Reply(c: McuCmd, payload: byte[]) = reply c payload
 
     /// WFSYS reset asserted (false) / released (true).
@@ -282,6 +313,9 @@ type Firmware(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, mac: byte[],
             ramBytes <- 0
             dl <- None
             radioOn <- false
+            ledState <- 0
+            hifSuspended <- false
+            pendingEvents.Clear()
             // firmware RAM is gone: own MACs, BSS and WTBL state with it
             for o in owns do o.Active <- false
             for i in 0 .. bss.Length - 1 do bss.[i] <- Lmac.newBss i
@@ -314,7 +348,7 @@ type Firmware(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, mac: byte[],
                 let legacy = not c.Uni && c.Cid <> Mcu.CMD_EXT_CID && c.SetQuery = 3
                 if legacy then romCommand c
                 elif state <> Running then
-                    protoErr ($"{name} sent before the RAM firmware is running (state {state}); the ROM ignores it")
+                    protoErr ($"{name} sent before the RAM firmware is running (state {state.ToString()}); the ROM ignores it")
                 else
                     this.Dispatch c
 
@@ -342,11 +376,21 @@ type Firmware(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, mac: byte[],
                     reply c r; true
                 | 0x21 -> reply c [| 0uy; 0uy; 0uy; 0uy |]; true          // EFUSE_BUFFER_MODE
                 | 0x3e -> reply c [||]; true                              // PROTECT_CTRL (RTS)
-                | 0x46 -> reply c [||]; true                              // MAC_INIT_CTRL
-                | 0x05 ->                                                 // RADIO_ON_OFF_CTRL
+                | 0x46 ->                                                 // MAC_INIT_CTRL {enable, band}
+                    if p.Length < 2 then protoErr "MAC_INIT_CTRL too short"
+                    else
+                        if p.[1] <> 0uy then lint ($"MAC_INIT_CTRL band {p.[1]} (MT7922 has band 0 only)")
+                        radioOn <- p.[0] <> 0uy
+                        if opts.Verbose then log 0 ("MAC " + (if radioOn then "enabled" else "disabled"))
+                        onRadioChange ()
+                    reply c [||]; true
+                | 0x05 ->                                                 // RADIO_ON_OFF_CTRL {ctrlid}: radio LED
+                    // mt7921: 1 LED control enable, 2 radio-on LED, 3 radio-off LED (sent at
+                    // stop and at PCI suspend, where WoWLAN keeps the MAC running); the MAC
+                    // itself is switched by MAC_INIT_CTRL
                     let v = if p.Length > 0 then int p.[0] else 0
-                    if v = 2 then radioOn <- true elif v = 3 then radioOn <- false
-                    onRadioChange ()
+                    if v >= 1 && v <= 3 then ledState <- v
+                    else log 1 ($"RADIO_ON_OFF_CTRL: unknown ctrlid {v}")
                     reply c [||]; true
                 | 0x2c ->                                                 // THERMAL_CTRL (query: temperature)
                     let r = Array.zeroCreate<byte> 8
@@ -385,4 +429,4 @@ type Firmware(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, mac: byte[],
 
     member _.Summary() =
         let parts = [ for kv in seen -> $"{kv.Key}x{kv.Value}" ]
-        $"fw={state} patch={patchBytes}B ram={ramRegions}regions/{ramBytes}B cmds={cmdCount} unknown={unknownCmds} protoErr={protocolErrors} [{String.Join(' ', parts)}]"
+        $"fw={state.ToString()} patch={patchBytes}B ram={ramRegions}regions/{ramBytes}B cmds={cmdCount} unknown={unknownCmds} legacy_unknown={legacyUnknown} protoErr={protocolErrors} [{String.Join(' ', parts)}]"

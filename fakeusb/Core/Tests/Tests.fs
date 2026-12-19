@@ -225,6 +225,8 @@ let run (outDir: string option) =
     check "bulk frames" (frames.Count = 2 && frames |> Seq.forall (fun (_, b, _) -> b.Length = 160 * 120 * 2))
     check "bulk wakeup used" (host3.Wakes.Count > 0)
     check "no lint" (m.Lint = 0 && m2.Lint = 0 && m3.Lint = 0)
+    // UAC2 dock audio (track A)
+    Uac2Tests.run check
     for l in logs |> Seq.truncate 20 do printfn "  log: %s" l
     printfn "%s" (if failures = 0 then "ALL PASS" else $"{failures} FAILURES")
     if failures = 0 then 0 else 1

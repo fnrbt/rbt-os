@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>fsc → Win32: a fine-grained reactive UI gallery</title>
+<title>F# → Win32: a fine-grained reactive UI gallery</title>
 <style>
   :root { --ink:#1d2430; --mut:#5a6675; --line:#e3e7 ; --accent:#3b82f6; --bg:#f6f7f9; }
   * { box-sizing: border-box; }
@@ -42,8 +42,8 @@
 <body>
 <header>
   <h1>A fine-grained reactive UI, compiled F# → 32-bit Win32</h1>
-  <p class="sub">Native windows and controls driven by SolidJS-style signals — built with the
-  <code>fsc</code> compiler (F# subset → x86 machine code → PE32), no .NET, no runtime.</p>
+  <p class="sub">Native windows and controls driven by SolidJS-style signals, using
+  F# on .NET and Win32 P/Invoke.</p>
 </header>
 
 <main>
@@ -193,7 +193,8 @@ fitForm frm                                   <span class="c">// shrink-wrap the
 </main>
 
 <footer>
-  Compiled with <code>fsc --emit-win32</code> and run under wine. Sources in
+  Cross-build the x86 Windows examples with <code>examples/win32/build.sh</code>.
+  Screenshots show an earlier version of the examples. Sources in
   <code>examples/win32/</code>: <code>reactive.fs</code> (core), <code>win32ui.fs</code> (widgets),
   and <code>demo_counter.fs</code> / <code>demo_temp.fs</code> / <code>demo_timer.fs</code> /
   <code>demo_widgets.fs</code>.

@@ -1,7 +1,8 @@
 #!/bin/sh
 # igc acceptance steps inside a busybox guest (shared by run_igc.sh and the
 # multi-device hook).  Env: TESTS, IFACE (default: netdev of DEV_PCI or eth0),
-# PORT (host bulk peer, via 10.0.2.2), SOAK_S, BULK_MB, IGC_KO (for reload).
+# PORT (host bulk peer, via 10.0.2.2), IPORT (host iperf3 server, via
+# 10.0.2.2; offload/rss), IPERF_S, SOAK_S, BULK_MB, IGC_KO (for reload).
 # Prints "[igc] ..." / "[<tag>] ..." lines; never powers off.
 TESTS="${TESTS:-link ethtool net bulk selftest stats}"
 SOAK_S="${SOAK_S:-60}"; BULK_MB="${BULK_MB:-4}"
@@ -28,6 +29,12 @@ bulk() {  # $1 = bytes, $2 = tag
     T1=$(cut -d' ' -f1 /proc/uptime)
     say "$2 out_sha $(sha256sum /tmp/igc_out | cut -d' ' -f1) in_sha $(sha256sum /tmp/igc_in | cut -d' ' -f1) bytes $1 got $(wc -c </tmp/igc_in) guest_s $T0-$T1"
     rm -f /tmp/igc_in /tmp/igc_out
+}
+# iperf3 to the host server: $1 = tag, rest = extra args (-R = host -> guest)
+iperf() {
+    t=$1; shift
+    if [ -z "$IPORT" ] || ! command -v iperf3 >/dev/null; then say "$t skipped (no iperf3/IPORT)"; return; fi
+    iperf3 -c 10.0.2.2 -p $IPORT -t ${IPERF_S:-5} -f m "$@" 2>&1 | sed "s/^/[$t] /"
 }
 IF="${IFACE:-$(find_if)}"
 D=$(readlink -f /sys/class/net/$IF/device)
@@ -57,6 +64,33 @@ if has selftest; then
     ethtool -t $IF offline 2>&1 | sed 's/^/[selftest] /'
     up_wait 150
     has net && { ipcfg; ping -c 3 -W 3 10.0.2.2 | sed 's/^/[ping-after-test] /'; }
+fi
+# Offloads (ethtool -k/-K): throughput with everything on, everything off
+# (software checksum/segmentation paths, content-checked bulk) and on again.
+if has offload; then
+    ethtool -k $IF | sed 's/^/[offload-k0] /'
+    iperf iperf-on-tx
+    iperf iperf-on-rx -R
+    ethtool -K $IF tx off rx off tso off gso off gro off sg off rxhash off 2>&1 | sed 's/^/[offload-set-off] /'
+    ethtool -k $IF | sed 's/^/[offload-koff] /'
+    [ -n "$PORT" ] && bulk 1048576 bulk-nooffload
+    iperf iperf-off-tx
+    iperf iperf-off-rx -R
+    ethtool -K $IF tx on rx on tso on gso on gro on sg on rxhash on 2>&1 | sed 's/^/[offload-set-on] /'
+    ethtool -k $IF | sed 's/^/[offload-kon] /'
+    [ -n "$PORT" ] && bulk 1048576 bulk-reoffload
+    ping -c 3 -W 3 10.0.2.2 | sed 's/^/[ping-offload] /'
+fi
+# RSS / multi-queue: 4 parallel host -> guest flows must spread over >= 2 RX
+# queues (needs >= 2 CPUs: igc uses min(4, cpus) queues).
+if has rss; then
+    ethtool -l $IF | sed 's/^/[rss-l] /'
+    ethtool -x $IF 2>&1 | sed 's/^/[rss-x] /'
+    ethtool -n $IF rx-flow-hash tcp4 2>&1 | sed 's/^/[rss-n] /'
+    ethtool -S $IF | grep -E 'rx_queue_[0-9]+_packets' | sed 's/^/[rss-q0] /'
+    iperf iperf-rss -R -P 4
+    ethtool -S $IF | grep -E 'rx_queue_[0-9]+_packets' | sed 's/^/[rss-q1] /'
+    grep -E "$IF" /proc/interrupts | sed 's/^/[rss-irq] /'
 fi
 if has soak; then
     say "soak ${SOAK_S}s"

@@ -138,6 +138,54 @@ let link (mode: int) =
     check "BMSR link latched low, then up" (bmsr0 &&& miiBmsrLink = 0 && bmsr1 &&& miiBmsrLink <> 0)
     t
 
+/// r8169/realtek expose these two words as ethtool --show-eee partner modes.
+let eee () =
+    for speed, expected in [ 10, (0, 0); 100, (2, 0); 1000, (6, 0); 2500, (6, 1) ] do
+        let t = Dut [| "--link-speed"; string speed |]
+        t.Clock.Advance 4_000_000_000L
+        check $"EEE partner at {speed} Mb/s" ((t.PhyR phyOcpEeeLpAble, t.PhyR phyOcpEeeLpAble2) = expected)
+    let t = Dut [| "--lp-no-eee" |]
+    t.Clock.Advance 4_000_000_000L
+    check "EEE disabled by partner only" (t.PhyR phyOcpEeeLpAble = 0 && t.PhyR phyOcpEeeLpAble2 = 0
+                                          && t.PhyR phyOcpEeeAble = 6 && t.PhyR phyOcpEeeAble2 = 1)
+    let t = Dut [||]
+    t.PhyW phyOcp10gbtCtrl 0
+    t.PhyW phyOcpGbcr 0
+    t.PhyW phyOcpBmcr (miiBmcrAnEnable ||| miiBmcrAnRestart)
+    t.Clock.Advance 4_000_000_000L
+    check "local 100M limit preserves partner EEE modes" (t.R16 rtlPhyStatus &&& uint32 phySts100 <> 0u
+                                                         && t.PhyR phyOcpEeeLpAble = 6 && t.PhyR phyOcpEeeLpAble2 = 1)
+    t.PhyW phyOcpBmcr (miiBmcrAnEnable ||| miiBmcrPowerDown)
+    check "power-down clears AN and partner abilities" (t.PhyR phyOcpBmsr &&& miiBmsrAnComplete = 0
+                                                       && t.PhyR phyOcpEeeLpAble = 0 && t.PhyR phyOcpEeeLpAble2 = 0)
+
+/// Linux sets MII_CTRL1000, then reads resolved status after a new AN.
+let masterSlave () =
+    for speed in [ 2500; 1000; 100 ] do
+        let t = Dut [| "--link-speed"; string speed |]
+        let role () =
+            (t.PhyR phyOcpPhysr &&& physrMaster <> 0,
+             t.PhyR phyOcpGbsr &&& miiGbsrMaster <> 0,
+             t.PhyR phyOcp10gbtStat &&& an10gbtMaster <> 0)
+        let restart () = t.PhyW phyOcpBmcr (miiBmcrAnEnable ||| miiBmcrAnRestart)
+        let resolved = (speed >= 1000, speed >= 1000, speed = 2500)
+        let cleared = (false, false, false)
+        t.PhyW phyOcpGbcr (miiGbcr1000Fd ||| miiGbcrForceRole ||| miiGbcrAsMaster)
+        restart ()
+        t.Clock.Advance 4_000_000_000L
+        check $"forced master status at {speed}" (role () = resolved)
+        // Forced slave overrides even a pending master preference.
+        t.PhyW phyOcpGbcr (miiGbcr1000Fd ||| miiGbcrForceRole ||| miiGbcrPreferMaster)
+        check $"pending role does not change live link at {speed}" (role () = resolved)
+        restart ()
+        check $"role cleared during AN at {speed}" (role () = cleared)
+        t.Clock.Advance 4_000_000_000L
+        check $"forced slave at {speed}" (t.PhyR phyOcpPhysr &&& physrLink <> 0 && role () = cleared)
+        t.PhyW phyOcpGbcr (miiGbcr1000Fd ||| miiGbcrPreferMaster)
+        restart ()
+        t.Clock.Advance 4_000_000_000L
+        check $"preferred master at {speed}" (role () = resolved)
+
 let setupRings (t: Dut) (nrx: int) =
     let m = t.Host.Mem
     Array.fill m txRing 0x2000 0uy
@@ -227,6 +275,8 @@ let main _ =
     probe ()
     link 0 |> ignore
     link 1 |> ignore
+    eee ()
+    masterSlave ()
     datapath ()
     Console.WriteLine(if failures = 0 then "ALL PASS" else $"""{failures} FAILED""")
     if failures = 0 then 0 else 1

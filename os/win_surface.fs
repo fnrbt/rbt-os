@@ -1,0 +1,619 @@
+module WinSurface
+
+let private maxWidth = 1600
+let private maxHeight = 900
+let private validSize w h = w > 0 && w <= maxWidth && h > 0 && h <= maxHeight
+let private pagesFor w h = (w * h * 4<bytes> + pageBytes - 1<bytes>) / pageBytes
+
+// Matches user/win/win_protocol.h. The launcher maps a fresh RW/NX grant
+// at this VA in each GUI root; neither its VA nor its frames are wire fields.
+let grantBase : UserVa = umUserWindowBase + 0x2000000L<userva>
+let grantPages = pagesFor maxWidth maxHeight
+
+type private PixelGrant = { Token: int; Frames: KPtr[] }
+
+let private copyGrant (grant: PixelGrant) offset target length =
+    let mutable src = offset
+    let finish = offset + length
+    while src < finish do
+        let within = src % pageBytes
+        let n = min (finish - src) (pageBytes - within)
+        let frame = grant.Frames.[src / pageBytes]
+        kCopyL (kAdd target (src - offset)) (kAdd frame within) (int64 n * 1L<bytes>)
+        src <- src + n
+
+type private SurfaceEventKind =
+    | Empty = 0
+    | Ignored = 1
+    | Disconnected = 2
+    | Configure = 3
+    | Close = 5
+    | FocusIn = 6
+    | FocusOut = 7
+    | Pointer = 8
+    | Button = 9
+    | Key = 10
+
+[<Struct>]
+type private SurfaceEvent =
+    { Kind: SurfaceEventKind; X: int; Y: int; Code: int; Value: int; Mods: int; Stamp: int64<tsc> }
+
+// The endpoint translator has no compositor handles. An offscreen consumer
+// can exercise the same record decoder and page reader without compositor IPC.
+type private Surface =
+    { OpenWindow: int -> int -> bool -> bool
+      Present: PixelGrant -> int64
+      ReadEvent: unit -> SurfaceEvent
+      DestroyWindow: unit -> bool
+      Dispose: unit -> unit }
+
+let private event kind =
+    { Kind = kind; X = 0; Y = 0; Code = 0; Value = 0; Mods = 0; Stamp = 0L<tsc> }
+
+let private decodeEvent sid (p: KPtr) n =
+    if n < 12 || kRd32 p 8<bytes> <> sid then event SurfaceEventKind.Ignored
+    elif n = COMP_EV_CONFIGURE_SIZE && compMsgOk p COMP_EV_CONFIGURE_HDR = 1 then
+        let q = kStruct<CompEvConfigure> p
+        { Kind = SurfaceEventKind.Configure; X = q.W; Y = q.H; Code = q.Serial; Value = 0; Mods = 0; Stamp = 0L<tsc> }
+    elif n = COMP_EV_CLOSE_SIZE && compMsgOk p COMP_EV_CLOSE_HDR = 1 then
+        event SurfaceEventKind.Close
+    elif n = COMP_EV_FOCUS_SIZE && compMsgOk p COMP_EV_FOCUS_HDR = 1 then
+        let q = kStruct<CompEvFocus> p
+        match q.In with
+        | 0 -> event SurfaceEventKind.FocusOut
+        | 1 -> event SurfaceEventKind.FocusIn
+        | _ -> event SurfaceEventKind.Ignored
+    elif n = COMP_EV_POINTER_SIZE && compMsgOk p COMP_EV_POINTER_HDR = 1 then
+        let q = kStruct<CompEvPointer> p
+        { Kind = SurfaceEventKind.Pointer; X = q.X >>> 8; Y = q.Y >>> 8; Code = 0; Value = 0; Mods = 0; Stamp = 0L<tsc> }
+    elif n = COMP_EV_BUTTON_SIZE && compMsgOk p COMP_EV_BUTTON_HDR = 1 then
+        let q = kStruct<CompEvButton> p
+        let button = q.Code - 0x110
+        if button < 0 || button > 1 || q.Value < 0 || q.Value > 1 then event SurfaceEventKind.Ignored
+        else
+            { Kind = SurfaceEventKind.Button; X = 0; Y = 0; Mods = 0
+              Code = button; Value = q.Value; Stamp = q.Tsc * 1L<tsc> }
+    elif n = COMP_EV_KEY_SIZE && compMsgOk p COMP_EV_KEY_HDR = 1 then
+        let q = kStruct<CompEvKey> p
+        if q.Value < 0 || q.Value > 2 then event SurfaceEventKind.Ignored
+        else { Kind = SurfaceEventKind.Key; X = 0; Y = 0; Code = q.Code; Value = q.Value; Mods = q.Mods; Stamp = 0L<tsc> }
+    else event SurfaceEventKind.Ignored
+
+module private CompositorSurface =
+    type State =
+        { Client: GpuClient; Events: Event
+          mutable Sid: int; mutable Serial: int
+          mutable ViewW: int; mutable ViewH: int }
+
+    let private message size hdr =
+        let m = msgAlloc size
+        if m > 0 then compMsgInit (msgPayloadK m) hdr |> ignore
+        m
+
+    let private dispose s =
+        gpuClose s.Client
+        s.Sid <- -1
+
+    let private openWindow s w h resizable =
+        if not (gpuClientAvailable s.Client) then false
+        else
+            let m = message COMP_SURF_CREATE_SIZE COMP_SURF_CREATE_HDR
+            if m <= 0 then false
+            else
+                let mutable q = kStruct<CompSurfCreate> (msgPayloadK m)
+                q.W <- w
+                q.H <- h
+                let resize = if resizable then COMP_F_RESIZABLE else 0
+                q.Flags <- COMP_F_OPAQUE ||| COMP_F_DECORATED ||| resize
+                // Coordinates are the content origin, inside the native frame.
+                q.X <- 96
+                q.Y <- 96
+                q.Pad <- 0
+                let sid = gpuCreateWindow s.Client m
+                if sid < 0 then false
+                else
+                    s.Sid <- sid
+                    s.Serial <- 0
+                    s.ViewW <- w
+                    s.ViewH <- h
+                    true
+
+    let private destroyWindow s =
+        let m = message COMP_SURF_DESTROY_SIZE COMP_SURF_DESTROY_HDR
+        let ok =
+            if m <= 0 then false
+            else
+                let mutable q = kStruct<CompSurfDestroy> (msgPayloadK m)
+                q.Sid <- s.Sid
+                q.Pad <- 0
+                gpuCall s.Client m 0 = 1
+        // If the RPC failed, closure of the lane reaps any surviving surface.
+        if ok then s.Sid <- -1 else dispose s
+        ok
+
+    let private copyPixels grant buf dstOff srcOff length =
+        let mutable copied = 0<bytes>
+        while copied < length do
+            let dst = int (dstOff + copied)
+            let n = min (length - copied) (bufSpan buf dst * 1<bytes>)
+            copyGrant grant (srcOff + copied) (bufAtK (bufH buf) dst (int n)) n
+            copied <- copied + n
+
+    // The guest thread is stopped. Snapshot its grant straight into the
+    // compositor buffer, never lending it writable guest pages.
+    let private viewBuffer s grant (stride: int<bytes>) =
+        let length = stride * s.ViewH
+        let handle = bufAllocTry (int length)
+        if handle <> 0 then copyPixels grant handle 0<bytes> 0<bytes> length
+        handle
+
+    let private present s grant =
+        if not (gpuClientAvailable s.Client) then -1L
+        else
+            let started = nowUs ()
+            let m = message COMP_SURF_PRESENT_SIZE COMP_SURF_PRESENT_HDR
+            if m <= 0 then -1L
+            else
+                let stride = s.ViewW * 4<bytes>
+                let handle = viewBuffer s grant stride
+                if handle = 0 then
+                    msgRelease m
+                    -1L
+                else
+                    let mutable q = kStruct<CompSurfPresent> (msgPayloadK m)
+                    q.Sid <- s.Sid
+                    q.Stride <- int stride
+                    q.Buf <- int64 handle
+                    q.Fence <- 0L
+                    q.Fmt <- COMP_FMT_XRGB8888
+                    q.Serial <- s.Serial
+                    q.Dx <- 0
+                    q.Dy <- 0
+                    q.Dw <- 0
+                    q.Dh <- 0
+                    let reply = gpuCall s.Client m handle
+                    let elapsed = nowUs () - started
+                    bufRelease handle
+                    if reply = 1 then
+                        putS "[WIN] present accepted bytes="
+                        putd (int (stride * s.ViewH))
+                        putS " service_us="
+                        putd (int elapsed)
+                        nl ()
+                    if reply = 1 || reply = 2 then int64 reply else -1L
+
+    let private configure s (e: SurfaceEvent) =
+        let w = e.X
+        let h = e.Y
+        if validSize w h &&
+           (e.Code <> s.Serial || w <> s.ViewW || h <> s.ViewH) then
+            s.Serial <- e.Code
+            s.ViewW <- w
+            s.ViewH <- h
+            e
+        else event SurfaceEventKind.Ignored
+
+    let private readEvent s =
+        if not (gpuClientAvailable s.Client) then event SurfaceEventKind.Disconnected
+        else
+            let n = trySync s.Events
+            if n = NOT_READY then event SurfaceEventKind.Empty
+            elif n = ENDPOINT_CLOSED then event SurfaceEventKind.Disconnected
+            else
+                let m = gpuClientReadEvent s.Client n
+                if m <= 0 then event SurfaceEventKind.Ignored
+                else
+                    let e = decodeEvent s.Sid (msgPayloadK m) (msgSize m)
+                    msgRelease m
+                    if e.Kind = SurfaceEventKind.Configure then configure s e else e
+
+    let create port =
+        let client = gpuOpen port
+        let s =
+            { Client = client; Events = gpuClientEvents client; Sid = -1; Serial = 0
+              ViewW = 0; ViewH = 0 }
+        { OpenWindow = openWindow s; Present = present s
+          ReadEvent = (fun () -> readEvent s); DestroyWindow = (fun () -> destroyWindow s)
+          Dispose = (fun () -> dispose s) }
+
+// US Windows virtual keys for the ordinary PC set-1 scan codes (the
+// corresponding evdev codes are identical). Extended keys use E0 scans.
+[<Immutable>]
+let private vkByScan = [|
+    0;    0x1B; 0x31; 0x32; 0x33; 0x34; 0x35; 0x36; 0x37; 0x38; 0x39; 0x30; 0xBD; 0xBB; 0x08; 0x09
+    0x51; 0x57; 0x45; 0x52; 0x54; 0x59; 0x55; 0x49; 0x4F; 0x50; 0xDB; 0xDD; 0x0D; 0x11; 0x41; 0x53
+    0x44; 0x46; 0x47; 0x48; 0x4A; 0x4B; 0x4C; 0xBA; 0xDE; 0xC0; 0x10; 0xDC; 0x5A; 0x58; 0x43; 0x56
+    0x42; 0x4E; 0x4D; 0xBC; 0xBE; 0xBF; 0x10; 0x6A; 0x12; 0x20; 0x14; 0x70; 0x71; 0x72; 0x73; 0x74
+    0x75; 0x76; 0x77; 0x78; 0x79; 0x90; 0x91; 0x67; 0x68; 0x69; 0x6D; 0x64; 0x65; 0x66; 0x6B; 0x61
+    0x62; 0x63; 0x60; 0x6E
+|]
+
+let private winKey code =
+    if code > 0 && code < vkByScan.Length then
+        struct (vkByScan.[code], (if code = 69 then 0x145 else code)) // Num Lock is extended.
+    else
+        // Scan bit 8 represents the E0 prefix and becomes lParam bit 24.
+        match code with
+        | 86 -> struct (0xE2, 0x56) // OEM_102
+        | 87 -> struct (0x7A, 0x57)
+        | 88 -> struct (0x7B, 0x58)
+        | 96 -> struct (0x0D, 0x11C) // Keypad Enter
+        | 97 -> struct (0x11, 0x11D) // Right Ctrl
+        | 98 -> struct (0x6F, 0x135) // Keypad Divide
+        | 99 -> struct (0x2C, 0x137) // Print Screen
+        | 100 -> struct (0x12, 0x138) // Right Alt
+        | 102 -> struct (0x24, 0x147) // Home
+        | 103 -> struct (0x26, 0x148) // Up
+        | 104 -> struct (0x21, 0x149) // Page Up
+        | 105 -> struct (0x25, 0x14B) // Left
+        | 106 -> struct (0x27, 0x14D) // Right
+        | 107 -> struct (0x23, 0x14F) // End
+        | 108 -> struct (0x28, 0x150) // Down
+        | 109 -> struct (0x22, 0x151) // Page Down
+        | 110 -> struct (0x2D, 0x152) // Insert
+        | 111 -> struct (0x2E, 0x153) // Delete
+        | 113 -> struct (0xAD, 0x120) // Mute
+        | 114 -> struct (0xAE, 0x12E) // Volume Down
+        | 115 -> struct (0xAF, 0x130) // Volume Up
+        | 119 -> struct (0x13, 0x45) // Pause
+        | 125 -> struct (0x5B, 0x15B) // Left Windows
+        | 126 -> struct (0x5C, 0x15C) // Right Windows
+        | 127 -> struct (0x5D, 0x15D) // Application menu
+        | 194 -> struct (0x87, 0x76) // F24
+        | _ when code >= 183 && code <= 193 -> struct (0x7C + code - 183, 0x64 + code - 183)
+        | _ -> struct (0, 0)
+
+type State = private {
+    Surface: Surface; Grant: PixelGrant; mutable Open: bool; mutable Retired: bool; mutable Paint: bool
+    EnsurePages: int -> bool; mutable Width: int; mutable Height: int
+    Keys: int[]; mutable Focused: bool; mutable AltMenuTap: bool
+    mutable MouseX: int; mutable MouseY: int; mutable Buttons: int
+    mutable ClickButton: int; mutable ClickX: int; mutable ClickY: int; mutable ClickAt: int64<tsc> }
+
+let private withSurface surface token frames ensure =
+    { Surface = surface; Grant = { Token = token; Frames = frames }
+      EnsurePages = ensure; Width = 0; Height = 0
+      Open = false; Retired = false; Paint = false
+      Keys = Array.zeroCreate (194 / 32 + 1); Focused = false; AltMenuTap = false
+      MouseX = -1; MouseY = -1; Buttons = 0
+      ClickButton = 0; ClickX = 0; ClickY = 0; ClickAt = 0L<tsc> }
+
+let create (port: GpuPort) token frames ensure = withSurface (CompositorSurface.create port) token frames ensure
+
+let retire state =
+    if not state.Retired then
+        state.Retired <- true
+        state.Open <- false
+        state.Surface.Dispose ()
+
+let private resetInput state =
+    state.Focused <- false
+    state.AltMenuTap <- false
+    state.MouseX <- -1
+    state.MouseY <- -1
+    state.Buttons <- 0
+    state.ClickButton <- 0
+    for i = 0 to state.Keys.Length - 1 do state.Keys.[i] <- 0
+
+// WinPoll: bits 63:32 lParam, bits 31:16 wParam, bits 15:0 Win32 message.
+// Legacy paint/focus/close/pointer replies are
+// unchanged. USER32 derives mouse MK_* flags and applies CS_DBLCLKS.
+let private mouseMessage state message =
+    let lParam = (int64 state.MouseX &&& 0xFFFFL) ||| ((int64 state.MouseY &&& 0xFFFFL) <<< 16)
+    (lParam <<< 32) ||| message
+
+let private inClient state =
+    state.MouseX >= 0 && state.MouseX < state.Width && state.MouseY >= 0 && state.MouseY < state.Height
+
+// Default Win32 settings: strictly within 500 ms and half of a 4x4 box.
+let private doubleClickInterval () =
+    usToCycles 500000L<us>
+
+let private buttonMessage state (e: SurfaceEvent) =
+    let bit = 1 <<< e.Code
+    let down = 0x201L + 3L * int64 e.Code // WM_LBUTTONDOWN / WM_RBUTTONDOWN
+    let held = (state.Buttons &&& bit) <> 0
+    if e.Value = 0 then
+        if not held then 0L
+        else
+            state.Buttons <- state.Buttons &&& (~~~bit)
+            mouseMessage state (down + 1L)
+    elif held || (state.Buttons = 0 && not (inClient state)) then 0L
+    else
+        state.Buttons <- state.Buttons ||| bit
+        let doubleClick =
+            if state.ClickButton <> bit || abs (state.MouseX - state.ClickX) >= 2 ||
+               abs (state.MouseY - state.ClickY) >= 2 then false
+            else
+                let delta = e.Stamp - state.ClickAt
+                delta >= 0L<tsc> && delta < doubleClickInterval ()
+        if doubleClick then
+            state.ClickButton <- 0
+            mouseMessage state (down + 2L)
+        else
+            state.ClickButton <- bit
+            state.ClickX <- state.MouseX
+            state.ClickY <- state.MouseY
+            state.ClickAt <- e.Stamp
+            mouseMessage state down
+
+let private keyMessage state (e: SurfaceEvent) =
+    let struct (vk, scan) = winKey e.Code
+    if vk = 0 then 0L
+    else
+        let word = e.Code >>> 5
+        let bit = 1 <<< (e.Code &&& 31)
+        let keys = state.Keys.[word]
+        let held = (keys &&& bit) <> 0
+        let up = e.Value = 0
+        if not held && e.Value <> 1 then 0L
+        else
+            state.Keys.[word] <- if up then keys &&& (~~~bit) else keys ||| bit
+            let alt = (e.Mods &&& 0x44) <> 0
+            let ctrl = (e.Mods &&& 0x11) <> 0
+            let menu = vk = 0x12
+            let system = vk = 0x79 || (alt && not ctrl) || (menu && state.AltMenuTap) // F10 or Alt
+            if system then state.AltMenuTap <- menu && not up
+            let message = (if system then 0x104L else 0x100L) + (if up then 1L else 0L)
+            let lParam = 1L ||| (int64 scan <<< 16) ||| (if alt then 0x20000000L else 0L) |||
+                         (if held then 0x40000000L else 0L) ||| (if up then 0x80000000L else 0L)
+            (lParam <<< 32) ||| (int64 vk <<< 16) ||| message
+
+let private poll state =
+    if state.Paint then
+        state.Paint <- false
+        15L // WM_PAINT immediately after create, independent of the GPU event queue.
+    else
+        let mutable reply = 0L
+        let mutable remaining = 32
+        while remaining > 0 && reply = 0L do
+            remaining <- remaining - 1
+            let e = state.Surface.ReadEvent ()
+            match e.Kind with
+            | SurfaceEventKind.Empty -> remaining <- 0
+            | SurfaceEventKind.Disconnected -> retire state; reply <- -1L
+            | SurfaceEventKind.Configure ->
+                if not (validSize e.X e.Y && state.EnsurePages (pagesFor e.X e.Y)) then
+                    retire state
+                    reply <- -1L
+                else
+                    state.Width <- e.X
+                    state.Height <- e.Y
+                    reply <- (int64 e.Y <<< 48) ||| (int64 e.X <<< 32) ||| 5L // WM_SIZE
+            | SurfaceEventKind.Close -> reply <- 16L // WM_CLOSE
+            | SurfaceEventKind.FocusIn ->
+                state.Focused <- true
+                reply <- 7L // WM_SETFOCUS
+            | SurfaceEventKind.FocusOut ->
+                resetInput state
+                reply <- 8L // WM_KILLFOCUS
+            | SurfaceEventKind.Pointer when state.Focused ->
+                state.MouseX <- e.X
+                state.MouseY <- e.Y
+                if state.Buttons <> 0 || inClient state then
+                    reply <- mouseMessage state 0x200L // WM_MOUSEMOVE
+            | SurfaceEventKind.Button when state.Focused -> reply <- buttonMessage state e
+            | SurfaceEventKind.Key when state.Focused -> reply <- keyMessage state e
+            | _ -> ()
+        reply
+
+let private dispatch state op hwnd a b c d e reserved : int64 =
+    if state.Retired || reserved <> 0 then -1L
+    elif op = 1 then
+        if state.Open || hwnd <> 0 || not (validSize a b) || (c <> 0 && c <> 1) || d <> 0 || e <> 0 then -1L
+        elif not (state.EnsurePages (pagesFor a b) && state.Surface.OpenWindow a b (c = 1)) then -1L
+        else
+            state.Width <- a
+            state.Height <- b
+            state.Open <- true
+            state.Paint <- true
+            resetInput state
+            putS "[WIN] created hwnd=1\n"
+            (int64 state.Grant.Token <<< 32) ||| 1L
+    elif not state.Open || hwnd <> 1 then -1L
+    elif op = 3 then
+        // Only the current negotiated extent is readable, even after a shrink.
+        let stride = state.Width * 4<bytes>
+        if a <> state.Grant.Token || b <> 0 || c <> int (stride * state.Height) ||
+           d <> int stride || e <> COMP_FMT_XRGB8888 then -1L
+        else state.Surface.Present state.Grant
+    elif a <> 0 || b <> 0 || c <> 0 || d <> 0 || e <> 0 then -1L
+    elif op = 4 then poll state
+    elif op = 6 then int64 (nowMs ())
+    elif op = 5 then
+        let closed = state.Surface.DestroyWindow ()
+        state.Open <- false
+        if closed then
+            putS "[WIN] closed hwnd=1\n"
+            1L
+        else -1L
+    else -1L
+
+let request state (record: KPtr) (size: int<bytes>) : int64 =
+    if size <> 32<bytes> || kIsNull record then -1L
+    else
+        let op = kRd32 record 0<bytes>
+        let reply =
+            dispatch state op (kRd32 record 4<bytes>)
+                (kRd32 record 8<bytes>) (kRd32 record 12<bytes>) (kRd32 record 16<bytes>)
+                (kRd32 record 20<bytes>) (kRd32 record 24<bytes>) (kRd32 record 28<bytes>)
+        let message = reply &&& 0xFFFFL
+        if op = 4 && (message = 0x201L || message = 0x203L) then
+            putS "[WIN] click hwnd=1 x="
+            putd state.MouseX
+            putS " y="
+            putd state.MouseY
+            nl ()
+        reply
+
+// Exercise the request and compositor record decoders, and the page reader
+// across a split page and the bottom-right pixel of distinct grants.
+let checkOffscreen () =
+    let width, height = 320, 200
+    let strideBytes = width * 4<bytes>
+    let grantSize = strideBytes * height
+    let grantPages = pagesFor width height
+    let ensure n = n <= grantPages
+    let page = pageAllocK ()
+    let left = Array.init grantPages (fun _ -> pageAllocK ())
+    let right = Array.init grantPages (fun _ -> pageAllocK ())
+    let ok =
+        if kIsNull page || Array.exists kIsNull left || Array.exists kIsNull right then false
+        else
+            let across = pageBytes - 4<bytes>
+            let tail = (grantSize - 4<bytes>) % pageBytes
+            let seed (frames: KPtr[]) a b c =
+                kWr32 frames.[0] across a
+                kWr32 frames.[1] 0<bytes> b
+                kWr32 frames.[grantPages - 1] tail c
+            seed left 0x00123456 0x00765432 0x0043a1c9
+            seed right 0x00df6932 0x004dc27a 0x00e94327
+
+            let empty = struct (0, 0, 0)
+            let mutable displayedLeft = empty
+            let mutable displayedRight = empty
+            let mutable disposed = 0
+            let payload = kAdd page 32<bytes>
+            let sid = 17
+            let mutable eventBytes = 0
+            let read () =
+                let n = eventBytes
+                eventBytes <- 0
+                if n = 0 then event SurfaceEventKind.Empty
+                else decodeEvent sid payload n
+            let target display readEvent =
+                { OpenWindow = (fun w h _ -> w = width && h = height)
+                  Present = (fun grant ->
+                      copyGrant grant across page 8<bytes>
+                      copyGrant grant (grantSize - 4<bytes>) (kAdd page 8<bytes>) 4<bytes>
+                      display (struct (kRd32 page 0<bytes>, kRd32 page 4<bytes>, kRd32 page 8<bytes>))
+                      1L)
+                  ReadEvent = readEvent
+                  DestroyWindow = (fun () -> true)
+                  Dispose = (fun () -> disposed <- disposed + 1) }
+            let a = withSurface (target (fun value -> displayedLeft <- value) read) 41 left ensure
+            let b = withSurface (target (fun value -> displayedRight <- value) (fun () -> event SurfaceEventKind.Empty)) 42 right ensure
+            let p = kAdd page (pageBytes - 32<bytes>)
+            kZero p 32<bytes>
+            kWr32 p 0<bytes> 1
+            kWr32 p 8<bytes> width
+            kWr32 p 12<bytes> height
+            let openOk = dispatch a 1 0 (maxWidth + 1) 1 0 0 0 0 = -1L &&
+                         dispatch a 1 0 1 (maxHeight + 1) 0 0 0 0 = -1L &&
+                         request a p 31<bytes> = -1L && request a p 33<bytes> = -1L &&
+                         request a p 32<bytes> = ((41L <<< 32) ||| 1L) &&
+                         request b p 32<bytes> = ((42L <<< 32) ||| 1L)
+            let send s op = dispatch s op 1 0 0 0 0 0 0
+            let present s token off length stride fmt =
+                kWr32 p 0<bytes> 3
+                kWr32 p 4<bytes> 1
+                kWr32 p 8<bytes> token
+                kWr32 p 12<bytes> off
+                kWr32 p 16<bytes> length
+                kWr32 p 20<bytes> stride
+                kWr32 p 24<bytes> fmt
+                request s p 32<bytes>
+            let submit s token = present s token 0 (int grantSize) (int strideBytes) COMP_FMT_XRGB8888
+            let shrink () =
+                let mutable q = kStruct<CompEvConfigure> (compMsgInit payload COMP_EV_CONFIGURE_HDR)
+                q.Sid <- sid
+                q.W <- 240
+                q.H <- 160
+                eventBytes <- COMP_EV_CONFIGURE_SIZE
+                send a 4 = 0x00A000F000000005L && submit a 41 = -1L
+            let focus surface value =
+                let mutable q = kStruct<CompEvFocus> (compMsgInit payload COMP_EV_FOCUS_HDR)
+                q.Sid <- surface
+                q.In <- value
+                eventBytes <- COMP_EV_FOCUS_SIZE
+                send a 4
+            let pointer x y =
+                let mutable q = kStruct<CompEvPointer> (compMsgInit payload COMP_EV_POINTER_HDR)
+                q.Sid <- sid
+                q.X <- (x <<< 8) + 127
+                q.Y <- y <<< 8
+                eventBytes <- COMP_EV_POINTER_SIZE
+                send a 4
+            let button code value (at: int64<tsc>) =
+                let mutable q = kStruct<CompEvButton> (compMsgInit payload COMP_EV_BUTTON_HDR)
+                q.Sid <- sid
+                q.Code <- code
+                q.Value <- value
+                q.Tsc <- int64 at
+                eventBytes <- COMP_EV_BUTTON_SIZE
+                send a 4
+            let key code value mods =
+                let mutable q = kStruct<CompEvKey> (compMsgInit payload COMP_EV_KEY_HDR)
+                q.Sid <- sid
+                q.Code <- code
+                q.Value <- value
+                q.Mods <- mods
+                eventBytes <- COMP_EV_KEY_SIZE
+                // Exercise the guest's exact WinPoll record for keyboard input.
+                kZero p 32<bytes>
+                kWr32 p 0<bytes> 4
+                kWr32 p 4<bytes> 1
+                request a p 32<bytes>
+            let close () =
+                let mutable q = kStruct<CompEvClose> (compMsgInit payload COMP_EV_CLOSE_HDR)
+                q.Sid <- sid
+                eventBytes <- COMP_EV_CLOSE_SIZE
+                send a 4
+            let inputOk () =
+                let t0 = 10L<tsc>
+                let nearly = t0 + doubleClickInterval () - 1L<tsc>
+                let atLimit = nearly + doubleClickInterval ()
+                focus (sid + 1) 1 = 0L && key 2 1 0 = 0L &&
+                focus sid 1 = 7L && send b 4 = 0L &&
+                key 2 1 0 = 0x0002000100310100L && key 2 2 0 = 0x4002000100310100L &&
+                key 2 0 0 = 0xC002000100310101L &&
+                key 82 1 0 = 0x0052000100600100L &&
+                key 111 1 0 = 0x01530001002E0100L &&
+                key 100 1 0x40 = 0x2138000100120104L &&
+                key 100 0 0 = 0xC138000100120105L &&
+                key 56 1 0x04 = 0x2038000100120104L &&
+                key 30 1 0x04 = 0x201E000100410104L &&
+                key 29 1 0x05 = 0x201D000100110100L &&
+                pointer 17 29 = 0x001D001100000200L &&
+                button 0x111 1 t0 = 0x001D001100000204L &&
+                button 0x111 0 t0 = 0x001D001100000205L &&
+                pointer 18 29 = 0x001D001200000200L &&
+                button 0x111 1 nearly = 0x001D001200000206L &&
+                button 0x111 0 nearly = 0x001D001200000205L &&
+                button 0x111 1 nearly = 0x001D001200000204L &&
+                button 0x111 0 nearly = 0x001D001200000205L &&
+                button 0x111 1 atLimit = 0x001D001200000204L &&
+                button 0x111 0 atLimit = 0x001D001200000205L &&
+                pointer 20 29 = 0x001D001400000200L &&
+                button 0x111 1 atLimit = 0x001D001400000204L &&
+                pointer 321 31 = 0x001F014100000200L &&
+                button 0x111 0 atLimit = 0x001F014100000205L &&
+                pointer 17 29 = 0x001D001100000200L &&
+                button 0x110 1 atLimit = 0x001D001100000201L &&
+                button 0x110 0 atLimit = 0x001D001100000202L &&
+                button 0x110 1 atLimit = 0x001D001100000203L &&
+                button 0x110 0 atLimit = 0x001D001100000202L &&
+                button 0x110 1 atLimit = 0x001D001100000201L &&
+                focus sid 0 = 8L && focus sid 1 = 7L &&
+                button 0x110 0 atLimit = 0L && key 82 0 0 = 0L && key 56 0 0 = 0L &&
+                key 82 1 0 = 0x0052000100600100L &&
+                pointer 17 29 = 0x001D001100000200L &&
+                button 0x110 1 atLimit = 0x001D001100000201L
+            let ok =
+                openOk && send a 4 = 15L && send b 4 = 15L && send a 2 = -1L &&
+                submit a 42 = -1L && submit b 41 = -1L &&
+                present a 41 4 (int grantSize) (int strideBytes) COMP_FMT_XRGB8888 = -1L &&
+                present a 41 0 2147483647 (int strideBytes) COMP_FMT_XRGB8888 = -1L &&
+                present a 41 0 (int grantSize) (int strideBytes + 4) COMP_FMT_XRGB8888 = -1L &&
+                present a 41 0 (int grantSize) (int strideBytes) 0 = -1L &&
+                displayedLeft = empty && displayedRight = empty &&
+                submit a 41 = 1L && displayedLeft = struct (0x00123456, 0x00765432, 0x0043a1c9) &&
+                displayedRight = empty && inputOk () && shrink () && close () = 16L && send a 5 = 1L && submit a 41 = -1L &&
+                submit b 42 = 1L && displayedRight = struct (0x00df6932, 0x004dc27a, 0x00e94327)
+            retire a
+            retire b
+            ok && disposed = 2
+    if not (kIsNull page) then pageFreeK page
+    for frame in left do if not (kIsNull frame) then pageFreeK frame
+    for frame in right do if not (kIsNull frame) then pageFreeK frame
+    ok

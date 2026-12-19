@@ -53,8 +53,31 @@ let regStructAt<'T> (m: MmioBase) (stride: int<regoff>) (index: int) : 'T =
 let dmaWmb () = sfence ()
 /// Order reads of device-written completions after the status read that announced them.
 let dmaRmb () = mfence ()
+// ---- CPU power-management registers ---------------------------------------
+/// AMD family 17h/19h P0 core frequency. Call only on hardware advertising HwPstate.
+let cpuAmdP0Frequency () : int<mhz> =
+    let p0 = rdmsr (sx32 0xC0010064L)
+    let dfs = int ((p0 >>> 8) &&& 0x3FL)
+    if (p0 &&& (1L <<< 63)) = 0L || dfs = 0 then 0<mhz>
+    else 200<mhz> * int (p0 &&& 0xFFL) / dfs
+
+/// AMD HWCR.TscFreqSel: the invariant TSC uses the P0 rate. Not a calibration source.
+let cpuAmdTscAtP0 () : bool =
+    rdmsr (sx32 0xC0010015L) &&& (1L <<< 24) <> 0L
+
 /// The pause hint for poll loops.
 let cpuRelax () = pause ()
+
+// Privileged CPU state for AP bring-up and virtualization.
+let hwReadCr0 () = readCr0 ()
+let hwWriteCr0 v = writeCr0 v
+let hwReadCr3 () = readCr3 ()
+let hwReadCr4 () = readCr4 ()
+let hwWriteCr4 v = writeCr4 v
+let hwReadMsr msr = rdmsr msr
+let hwWriteMsr msr v = wrmsr msr v
+let hwEnableInterrupts () = sti ()
+let hwLoadIdtr (descriptor: KPtr) = lidt (int64 descriptor)
 
 // ---- polling with a deadline -----------------------------------------------
 // Result of regWait32 (opaque: use the predicates).
@@ -100,6 +123,32 @@ let ioWr8 (p: IoPort) (off: int<regoff>) (v: int) = out8 (int p + int off) v
 let ioWr16 (p: IoPort) (off: int<regoff>) (v: int) = out16 (int p + int off) v
 let ioWr32 (p: IoPort) (off: int<regoff>) (v: int) = out32 (int p + int off) v
 
+// ---- the console UART: the one place that names the console device --------
+// A 16550-compatible UART at COM1. base.fs putc and the panic writers use these names; to move the
+// console elsewhere change uartConsole (and uartTxReady for a different UART).
+let uartConsole : IoPort = ioPortOf 0x3F8
+let uartLsr = 5<regoff>
+let uartThr = 0<regoff>
+/// The transmit holding register is empty (a byte may be written).
+let uartTxReady () : bool = (ioRd8 uartConsole uartLsr &&& 0x20) <> 0
+/// Panic output: one byte, polled with a bounded spin, no lock and no hook, so it works from a fault
+/// taken anywhere (even inside putc holding the line lock).
+[<NoAlloc>]
+let panicPutByte (c: int) : unit =
+    let mutable spins = 100000
+    while spins > 0 && not (uartTxReady ()) do spins <- spins - 1
+    ioWr8 uartConsole uartThr c
+/// Panic output: "0x" and 16 hex digits.
+[<NoAlloc>]
+let panicPutHex (v: int64) : unit =
+    panicPutByte 48
+    panicPutByte 120
+    let mutable sh = 60
+    while sh >= 0 do
+        let d = int ((v >>> sh) &&& 0xFL)
+        panicPutByte (if d < 10 then 48 + d else 87 + d)
+        sh <- sh - 4
+
 // ---- PCI configuration space ------------------------------------------------
 // Bdf is opaque: (bus << 8) | (dev << 3) | fn behind bdfOf/bdfBus/bdfDev/bdfFn.
 [<Measure>] type bdf
@@ -110,35 +159,54 @@ let bdfDev (b: Bdf) : int = (int b >>> 3) &&& 31
 let bdfFn (b: Bdf) : int = int b &&& 7
 
 // ECAM (from the ACPI MCFG) when the kernel has handed it over, else ports 0xCF8/0xCFC (first 256 bytes).
-let mutable lyrHwEcamBase = 0L
-let mutable lyrHwEcamBusEnd = -1
-/// Kernel boot (pci.fs, after parsing MCFG): the ECAM window, already mapped.
-let hwSetEcam (ecamBase: int64) (busEnd: int) =
-    lyrHwEcamBase <- ecamBase
-    lyrHwEcamBusEnd <- busEnd
-let lyrHwEcamAddr (b: Bdf) (off: int<regoff>) : int64 =
-    lyrHwEcamBase + (int64 (bdfBus b) <<< 20) + (int64 (bdfDev b) <<< 15) + (int64 (bdfFn b) <<< 12) + int64 (int off &&& 0xFFC)
+let mutable lyrHwEcamBase = mmioOf 0L
+let mutable pciEcamBusEnd = 0
+let pciHasEcam () = lyrHwEcamBase <> mmioOf 0L
+let pciEcamBase () : MmioBase = lyrHwEcamBase
+/// MCFG reports a physical base. The kernel maps ECAM in the direct map.
+let hwSetEcam (basePhys: PAddr) (busEnd: int) =
+    lyrHwEcamBase <- mmioOf (int64 (kvaOfPaddr basePhys))
+    pciEcamBusEnd <- busEnd
+let lyrHwEcamOff (b: Bdf) (off: int<regoff>) : int<regoff> =
+    ((bdfBus b <<< 20) ||| (bdfDev b <<< 15) ||| (bdfFn b <<< 12) ||| (int off &&& 0xFFC)) * 1<regoff>
 let lyrHwCf8 (b: Bdf) (off: int<regoff>) : int =
     sx32 (2147483648L ||| (int64 (bdfBus b) <<< 16) ||| (int64 (bdfDev b) <<< 11) ||| (int64 (bdfFn b) <<< 8) ||| int64 (int off &&& 0xFC))
+// CF8 is a single machine-wide selector. Keep each selector/data pair
+// together once the APs can run. Early BSP enumeration needs no lock.
+let mutable lyrCf8Lock : SpinLock = kptrNull
+let hwSetCf8Lock (l: SpinLock) = lyrCf8Lock <- l
 let pciRd32 (b: Bdf) (off: int<regoff>) : int =
-    if lyrHwEcamBase <> 0L && bdfBus b <= lyrHwEcamBusEnd then rd32 (lyrHwEcamAddr b off)
+    if pciHasEcam () && bdfBus b <= pciEcamBusEnd then regRd32 lyrHwEcamBase (lyrHwEcamOff b off)
     elif int off >= 256 then -1
     else
+        let l = lyrCf8Lock
+        if not (kIsNull l) then spinLockK l
         out32 0xCF8 (lyrHwCf8 b off)
-        in32 0xCFC
+        let v = in32 0xCFC
+        if not (kIsNull l) then spinUnlockK l
+        v
 let pciWr32 (b: Bdf) (off: int<regoff>) (v: int) =
-    if lyrHwEcamBase <> 0L && bdfBus b <= lyrHwEcamBusEnd then wr32 (lyrHwEcamAddr b off) v
+    if pciHasEcam () && bdfBus b <= pciEcamBusEnd then regWr32 lyrHwEcamBase (lyrHwEcamOff b off) v
     elif int off < 256 then
+        let l = lyrCf8Lock
+        if not (kIsNull l) then spinLockK l
         out32 0xCF8 (lyrHwCf8 b off)
         out32 0xCFC v
+        if not (kIsNull l) then spinUnlockK l
 let pciRd16 (b: Bdf) (off: int<regoff>) : int = lsr32 (pciRd32 b ((int off &&& 0xFFC) * 1<regoff>)) ((int off &&& 2) * 8) &&& 0xFFFF
 let pciRd8 (b: Bdf) (off: int<regoff>) : int = lsr32 (pciRd32 b ((int off &&& 0xFFC) * 1<regoff>)) ((int off &&& 3) * 8) &&& 255
 let pciWr16 (b: Bdf) (off: int<regoff>) (v: int) =
-    let at = (int off &&& 0xFFC) * 1<regoff>
-    let sh = (int off &&& 2) * 8
-    let old = u32ToI64 (pciRd32 b at)
-    let mask = ~~~(65535L <<< sh)
-    pciWr32 b at (sx32 ((old &&& mask) ||| (int64 (v &&& 0xFFFF) <<< sh)))
+    // A dword RMW would write back adjacent write-one-to-clear status bits.
+    let lane = int off &&& 2
+    let value = v &&& 0xFFFF
+    if pciHasEcam () && bdfBus b <= pciEcamBusEnd then
+        regWr16 lyrHwEcamBase (lyrHwEcamOff b off + lane * 1<regoff>) value
+    elif int off < 256 then
+        let l = lyrCf8Lock
+        if not (kIsNull l) then spinLockK l
+        out32 0xCF8 (lyrHwCf8 b off)
+        out16 (0xCFC + lane) value
+        if not (kIsNull l) then spinUnlockK l
 /// Capability offset of capId (0 = absent); pciCapFindFrom continues after a previous hit (repeated ids).
 let pciCapFindFrom (b: Bdf) (capId: int) (after: int<regoff>) : int<regoff> =
     if pciRd16 b 6<regoff> &&& 0x10 = 0 then 0<regoff>

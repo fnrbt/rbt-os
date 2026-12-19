@@ -6,18 +6,14 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-ESP_DIR="$SCRIPT_DIR/esp"
+source "$SCRIPT_DIR/../scripts/interactive_efi.sh"
 source "$SCRIPT_DIR/../scripts/hostfiles.sh"   # pinned OVMF (b run)
 OVMF="$OVMF_CODE"
 DISK="$SCRIPT_DIR/disk.img"
 SCSI_DISK="$SCRIPT_DIR/scsi_disk.img"
 USB_DISK="$SCRIPT_DIR/usb_disk.img"
 
-if [ ! -f "$ESP_DIR/EFI/BOOT/BOOTX64.EFI" ]; then
-    echo "Error: BOOTX64.EFI not found. Run from repo root:"
-    echo "  dotnet run --project compiler -- --emit-pe os/esp/EFI/BOOT/BOOTX64.EFI $(bash "$SCRIPT_DIR/../scripts/os_files.sh" | tr '\n' ' ')"
-    exit 1
-fi
+stage_interactive_efi "$SCRIPT_DIR/.."
 
 # Reuse the disk images created by run.sh if they exist.
 for img in "$DISK" "$SCSI_DISK" "$USB_DISK"; do
@@ -40,7 +36,7 @@ echo "---"
 #                   DRI3 on the X server (Xorg yes, plain Xvnc no).
 DISPLAY_BACKEND="${VIRGL_DISPLAY:-egl-headless}"
 
-qemu-system-x86_64 \
+"$SCRIPT_DIR/../tools/build/b" vm -- qemu-system-x86_64 \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
     -drive format=raw,file=fat:rw:"$ESP_DIR" \
     -drive file="$DISK",if=none,id=blk0,format=raw \

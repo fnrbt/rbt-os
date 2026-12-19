@@ -1,199 +1,141 @@
-/// Widget gallery — a clone of Microsoft Control Spy's layout: a list box
-/// sidebar selects which control demo is hosted in the main pane. The roster
-/// of sections follows the Qt Widget Gallery (buttons, check boxes, radio
-/// buttons, edit, list box, combo box, slider + progress bar).
-///
-/// Every section is wired the reactive way: control notifications set signals,
-/// and effects update exactly the dependent controls (no section rebuilds —
-/// all controls exist from startup and visibility is toggled per section).
+/// A Control Spy-style gallery of native controls. Notifications feed signals,
+/// and effects update the dependent controls without rebuilding any section.
 [<AutoOpen>]
 module DemoWidgets
 
-// (section index, control hwnd) — visibility registry for section switching.
-type SecList =
-    | SecNil
-    | SecCons of int * int * SecList
+let run () =
+    let sections = [|
+        "Buttons", "Buttons send BN_CLICKED through WM_COMMAND; a click bumps a signal, and an effect updates the counter."
+        "Check boxes", "Independent check boxes feed signals. A memo sums them so one toggle updates the count once."
+        "Radio buttons", "Auto radio buttons are exclusive within their WS_GROUP. A signal carries the selection to the label."
+        "Edit", "The EDIT control reports each keystroke with EN_CHANGE. The handler mirrors the text and signals its length."
+        "List box", "LBN_SELCHANGE reports a selection. LB_GETTEXT reads that row back into the label."
+        "Combo box", "A drop-down list (CBS_DROPDOWNLIST) reports CBN_SELCHANGE."
+        "Slider and progress", "The trackbar reports WM_HSCROLL. A position signal drives both the progress bar and the value label."
+    |]
+    let controls = Array.init sections.Length (fun _ -> ResizeArray<nativeint>())
+    let register section hwnd =
+        controls[section].Add hwnd
+        hwnd
 
-let mutable secCtrls = SecNil
+    createUIWindow "Win32 Widget Gallery - F#/.NET" 660 470 (rgb 240 240 240) |> ignore
 
-let reg (sec: int) (h: int) : int =
-    secCtrls <- SecCons (sec, h, secCtrls)
-    h
+    let header = addLabel "" 180 14 400 20
+    let description = addLabel "" 180 36 460 36
 
-// Section switch in three steps: hide everything, synchronously erase the
-// freed background (a group box never repaints its interior, so revealing it
-// over stale pixels would ghost), then show the new section on the clean slate.
-let rec hideAllSec (lst: SecList) : unit =
-    match lst with
-    | SecNil -> ()
-    | SecCons (_, h, rest) ->
-        hideCtrl h
-        hideAllSec rest
+    let label section text x y w h = register section (addLabel text x y w h)
+    let counter section text x y w h = register section (addLabelR text x y w h)
 
-let rec showOnlySec (cur: int) (lst: SecList) : unit =
-    match lst with
-    | SecNil -> ()
-    | SecCons (s, h, rest) ->
-        (if s = cur then showCtrl h)
-        showOnlySec cur rest
+    let buildButtons () =
+        let reg hwnd = register 0 hwnd
+        let clicks = createSignal 0
+        label 0 "Clicks:" 180 100 50 18 |> ignore
+        let value = counter 0 "0" 232 100 40 18
+        reg (addButton "Click me" 180 130 100 28 (fun _ -> set clicks (get clicks + 1))) |> ignore
+        reg (addButton "Reset" 290 130 80 28 (fun _ -> set clicks 0)) |> ignore
+        let disabled = reg (addButton "Disabled" 380 130 80 28 ignore)
+        W32_EnableWindow disabled 0 |> ignore
+        createEffect (fun () -> setInt value (get clicks)) |> ignore
 
-let showSec (cur: int) (lst: SecList) : unit =
-    hideAllSec lst
-    damageAll ()
-    paintNow ()
-    showOnlySec cur lst
+    let buildChecks () =
+        let reg hwnd = register 1 hwnd
+        let cheese = createSignal 0
+        let mushrooms = createSignal 0
+        let olives = createSignal 1
+        reg (addGroupBox "Pizza toppings" 180 95 200 120) |> ignore
+        reg (addCheckbox "Cheese" 196 120 160 22 (fun self -> set cheese (isChecked self))) |> ignore
+        reg (addCheckbox "Mushrooms" 196 148 160 22 (fun self -> set mushrooms (isChecked self))) |> ignore
+        let last = reg (addCheckbox "Olives" 196 176 160 22 (fun self -> set olives (isChecked self)))
+        setChecked last 1
+        let total = createMemo (fun () -> get cheese + get mushrooms + get olives)
+        label 1 "Checked:" 400 120 64 18 |> ignore
+        let value = counter 1 "1" 466 120 30 18
+        createEffect (fun () -> setInt value (get total)) |> ignore
 
-let _ = createUIWindow "Widget Gallery - fsc Win32" 660 470 (rgb 240 240 240)
+    let buildRadios () =
+        let reg hwnd = register 2 hwnd
+        let selection = createSignal 0
+        reg (addGroupBox "Size" 180 95 160 120) |> ignore
+        let sizes = [| "Small"; "Medium"; "Large" |]
+        for i = 0 to sizes.Length - 1 do
+            let first = i = 0
+            let radio = reg (addRadio sizes[i] 196 (120 + i * 28) 120 22 first (fun _ -> set selection i))
+            if first then setChecked radio 1
+        label 2 "Picked:" 360 120 56 18 |> ignore
+        let value = label 2 "Small" 418 120 90 18
+        createEffect (fun () -> setText value sizes[get selection]) |> ignore
 
-let header = addLabel "" 180 14 400 20
-let desc = addLabel "" 180 36 460 36
+    let buildEdit () =
+        let length = createSignal 5
+        label 3 "Mirror:" 180 170 50 18 |> ignore
+        let mirror = label 3 "Hello" 232 170 260 18
+        register 3 (addEdit "Hello" 180 120 220 24 (fun self ->
+            let text = getText self
+            setText mirror text
+            set length text.Length))
+        |> ignore
+        label 3 "Length:" 420 124 54 18 |> ignore
+        let value = counter 3 "5" 476 124 30 18
+        createEffect (fun () -> setInt value (get length)) |> ignore
 
-let applyHeader (s: int) : unit =
-    if s = 0 then
-        setText header "Buttons"
-        setText desc "Push buttons send BN_CLICKED through WM_COMMAND; a click bumps a signal and one effect repaints just the counter label."
-    elif s = 1 then
-        setText header "Check boxes"
-        setText desc "Auto check boxes are non-exclusive. Each box feeds a signal; a memo sums them, so one toggle runs the count effect once."
-    elif s = 2 then
-        setText header "Radio buttons"
-        setText desc "Auto radio buttons are exclusive within their WS_GROUP. The selection flows through a signal into the label."
-    elif s = 3 then
-        setText header "Edit"
-        setText desc "The EDIT control reports every keystroke via EN_CHANGE; the handler mirrors the text and routes the length through a signal."
-    elif s = 4 then
-        setText header "List box"
-        setText desc "LBN_SELCHANGE fires on selection; LB_GETTEXT reads the row back and updates only the label."
-    elif s = 5 then
-        setText header "Combo box"
-        setText desc "A drop-down list (CBS_DROPDOWNLIST) reporting CBN_SELCHANGE."
-    else
-        setText header "Slider and progress"
-        setText desc "The trackbar reports WM_HSCROLL; its position signal fans out to two effects - the progress bar and the value label."
+    let buildList () =
+        label 4 "Selected:" 360 124 64 18 |> ignore
+        let value = label 4 "(none)" 360 146 130 18
+        let list = register 4 (addListbox 180 120 150 140 (fun self ->
+            let selected = lbSel self
+            setText value (if selected < 0 then "(none)" else lbItemText self selected)))
+        for fruit in ["Apple"; "Banana"; "Cherry"; "Date"; "Elderberry"] do
+            lbAdd list fruit
 
-// ---- section 0: buttons ----
-let buildButtons () =
-    let clicks = createSignal 0
-    let _ = reg 0 (addLabel "Clicks:" 180 100 50 18)
-    let v = reg 0 (addLabelR "0" 232 100 40 18)
-    let _ = reg 0 (addButton "Click me" 180 130 100 28 (fun _ -> set clicks (get clicks + 1)))
-    let _ = reg 0 (addButton "Reset" 290 130 80 28 (fun _ -> set clicks 0))
-    let d = reg 0 (addButton "Disabled" 380 130 80 28 (fun _ -> ()))
-    let _ = win32Call2 W32_EnableWindow d 0
-    createEffect (fun () -> setInt v (get clicks))
+    let buildCombo () =
+        label 5 "Selected:" 360 124 64 18 |> ignore
+        let value = label 5 "Spring" 360 146 130 18
+        let combo = register 5 (addCombo 180 120 150 200 (fun self ->
+            let selected = cbSel self
+            setText value (if selected < 0 then "(none)" else cbItemText self selected)))
+        for season in ["Spring"; "Summer"; "Autumn"; "Winter"] do
+            cbAdd combo season
+        cbSetSel combo 0
 
-// ---- section 1: check boxes (Qt group box example: non-exclusive group) ----
-let buildChecks () =
-    let c0 = createSignal 0
-    let c1 = createSignal 0
-    let c2 = createSignal 1
-    let _ = reg 1 (addGroupBox "Pizza toppings" 180 95 200 120)
-    let _ = reg 1 (addCheckbox "Cheese" 196 120 160 22 (fun self -> set c0 (isChecked self)))
-    let _ = reg 1 (addCheckbox "Mushrooms" 196 148 160 22 (fun self -> set c1 (isChecked self)))
-    let k2 = reg 1 (addCheckbox "Olives" 196 176 160 22 (fun self -> set c2 (isChecked self)))
-    setChecked k2 1
-    let total = createMemo (fun () -> get c0 + get c1 + get c2)
-    let _ = reg 1 (addLabel "Checked:" 400 120 64 18)
-    let v = reg 1 (addLabelR "1" 466 120 30 18)
-    createEffect (fun () -> setInt v (get total))
+    let buildSlider () =
+        let value = createSignal 30
+        let trackbar = register 6 (addTrackbar 180 120 260 30 (fun self -> set value (trackPos self)))
+        let progress = register 6 (addProgress 180 162 260 18)
+        label 6 "Value:" 460 126 46 18 |> ignore
+        let output = counter 6 "30" 508 126 36 18
+        setTrack trackbar 30
+        createEffect (fun () -> setProgress progress (get value)) |> ignore
+        createEffect (fun () -> setInt output (get value)) |> ignore
 
-// ---- section 2: radio buttons (exclusive group) ----
-let buildRadios () =
-    let sel = createSignal 0
-    let _ = reg 2 (addGroupBox "Size" 180 95 160 120)
-    let r0 = reg 2 (addRadio "Small" 196 120 120 22 true (fun _ -> set sel 0))
-    let _ = reg 2 (addRadio "Medium" 196 148 120 22 false (fun _ -> set sel 1))
-    let _ = reg 2 (addRadio "Large" 196 176 120 22 false (fun _ -> set sel 2))
-    setChecked r0 1
-    let _ = reg 2 (addLabel "Picked:" 360 120 56 18)
-    let v = reg 2 (addLabel "Small" 418 120 90 18)
-    createEffect (fun () ->
-        let s = get sel
-        if s = 0 then setText v "Small"
-        elif s = 1 then setText v "Medium"
-        else setText v "Large")
+    buildButtons ()
+    buildChecks ()
+    buildRadios ()
+    buildEdit ()
+    buildList ()
+    buildCombo ()
+    buildSlider ()
 
-// ---- section 3: edit ----
-let buildEdit () =
-    let len = createSignal 5
-    let _ = reg 3 (addLabel "Mirror:" 180 170 50 18)
-    let mirror = reg 3 (addLabel "Hello" 232 170 260 18)
-    let e = reg 3 (addEdit "Hello" 180 120 220 24 (fun self ->
-        let buf = win32Scratch () + 832
-        let n = win32Call3 W32_GetWindowTextA self buf 60
-        setTextPtr mirror buf
-        set len n))
-    let _ = e
-    let _ = reg 3 (addLabel "Length:" 420 124 54 18)
-    let v = reg 3 (addLabelR "5" 476 124 30 18)
-    createEffect (fun () -> setInt v (get len))
-
-// ---- section 4: list box ----
-let buildList () =
-    let _ = reg 4 (addLabel "Selected:" 360 124 64 18)
-    let v = reg 4 (addLabel "(none)" 360 146 130 18)
-    let lb = addListbox 180 120 150 140 (fun self ->
-        let buf = win32Scratch () + 704
-        lbText self (lbSel self) buf
-        setTextPtr v buf)
-    let _ = reg 4 lb
-    lbAdd lb "Apple"
-    lbAdd lb "Banana"
-    lbAdd lb "Cherry"
-    lbAdd lb "Date"
-    lbAdd lb "Elderberry"
-
-// ---- section 5: combo box ----
-let buildCombo () =
-    let _ = reg 5 (addLabel "Selected:" 360 124 64 18)
-    let v = reg 5 (addLabel "Spring" 360 146 130 18)
-    let cb = addCombo 180 120 150 200 (fun self ->
-        let buf = win32Scratch () + 704
-        cbText self (cbSel self) buf
-        setTextPtr v buf)
-    let _ = reg 5 cb
-    cbAdd cb "Spring"
-    cbAdd cb "Summer"
-    cbAdd cb "Autumn"
-    cbAdd cb "Winter"
-    cbSetSel cb 0
-
-// ---- section 6: slider + progress ----
-let buildSlider () =
-    let v = createSignal 30
-    let tb = reg 6 (addTrackbar 180 120 260 30 (fun self -> set v (trackPos self)))
-    let pb = reg 6 (addProgress 180 162 260 18)
-    let _ = reg 6 (addLabel "Value:" 460 126 46 18)
-    let vl = reg 6 (addLabelR "30" 508 126 36 18)
-    setTrack tb 30
-    createEffect (fun () -> setProgress pb (get v))
-    createEffect (fun () -> setInt vl (get v))
-
-buildButtons ()
-buildChecks ()
-buildRadios ()
-buildEdit ()
-buildList ()
-buildCombo ()
-buildSlider ()
-
-// ---- sidebar (Control Spy style): pick the hosted demo ----
-let section = createSignal 0
-
-let sidebar = addListbox 10 10 150 390 (fun self -> set section (lbSel self))
-let _ =
-    lbAdd sidebar "Buttons"
-    lbAdd sidebar "Check boxes"
-    lbAdd sidebar "Radio buttons"
-    lbAdd sidebar "Edit"
-    lbAdd sidebar "List box"
-    lbAdd sidebar "Combo box"
-    lbAdd sidebar "Slider + progress"
+    let section = createSignal 0
+    let sidebar = addListbox 10 10 150 390 (fun self ->
+        let selected = lbSel self
+        if selected >= 0 then set section selected)
+    for i = 0 to sections.Length - 1 do
+        let title, _ = sections[i]
+        lbAdd sidebar (if i = 6 then "Slider + progress" else title)
     lbSetSel sidebar 0
 
-createEffect (fun () ->
-    let s = get section
-    applyHeader s
-    showSec s secCtrls)
+    createEffect (fun () ->
+        let selected = get section
+        let title, detail = sections[selected]
+        setText header title
+        setText description detail
 
-runUI ()
+        // Group boxes do not erase their interiors. Paint the cleared pane before showing the next page.
+        for group in controls do
+            for hwnd in group do hideCtrl hwnd
+        damageAll ()
+        paintNow ()
+        for hwnd in controls[selected] do showCtrl hwnd)
+    |> ignore
+
+    runUI ()

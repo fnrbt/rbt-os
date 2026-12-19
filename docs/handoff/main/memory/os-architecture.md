@@ -1,4 +1,8 @@
-# OS Architecture — Two-Level Design
+# OS architecture — historical implementation notes
+
+The current contract is [OS service blocks and authority](../../../../os/ARCHITECTURE.md).
+The implementation details below describe an earlier build, not a template for
+new code. In particular, a ring number is not permission to use a service.
 
 ## Overview
 Microkernel-style: kernel (PID 0) manages hardware init + scheduling with no GC.
@@ -29,10 +33,9 @@ full F# runtime features (closures, DUs, CML combinators, arrays, strings).
   - Cleaners/finalizers: when a process's GC collects a msg buffer reference,
     the cleaner automatically calls `msgRelease`, decrementing the ref count
   - When ref count hits 0, buffer returns to slab free list
-- **Zero-copy data flow**: producer reads data directly into msgAlloc'd buffer,
-  passes buffer address through ring buffer to consumer. Consumer reads same
-  physical memory. E.g., SCSI driver reads sector into msg buffer → passes to
-  FAT32 process → FAT32 reads sector data in-place, no memcpy.
+- **Zero-copy data flow**: the producer fills an out-of-heap buffer and grants
+  the consumer access to the required region through an explicitly wired
+  endpoint. No buffer address crosses the process boundary.
 - **CML events**: `sync`/`trySync` with `Recv`/`Send`/`Choose`/`Wrap`/`Always`/`Never`
   - Processes can block on `sync` (scheduler puts them to sleep)
   - `WaitFlag` for ISR→process wakeup
@@ -58,7 +61,7 @@ Each should be a `spawn`ed process with its own GC heap:
 - **Net test**: already spawned (`netTestProc`)
 - **Keyboard/Mouse**: input event processing
 
-## Current State
+## Historical state
 - Hardware init (PCI probe, virtio setup, xHCI enum) runs inline in kernel main
 - Block drivers (SCSI, USB MSC) run as spawned processes via ring IPC
 - FAT32 reader runs as spawned process on SCSI block driver
@@ -66,20 +69,8 @@ Each should be a `spawn`ed process with its own GC heap:
 - VFS runs as spawned process, mediates client access to JFS with capability-based permissions
 - NIC runs as spawned driver + net stack process (ARP, ICMP, UDP, DHCP, DNS, TCP)
 
-## IPC Protocol Pattern
-```
-// Producer process (e.g., SCSI driver)
-let driverProc (cmdRing: int) (respRing: int) =
-    // Init device...
-    // Event loop (use while, not let rec — compiler closure bug):
-    let mutable running = 1
-    while running = 1 do
-        let cmd = sync (Recv cmdRing) 0  // block for command
-        let op = msgReadI32 cmd 0
-        putd op  // codegen stabilizer (see bugs.md)
-        // Dispatch by op, write result to msg buffer
-        let resp = msgAlloc 512
-        // ... fill resp ...
-        let _ = ringTryWriteWake respRing resp
-        msgRelease cmd
-```
+## IPC ownership
+
+An endpoint grant defines who can submit or receive messages. A failed send
+does not transfer the message. The sender must retain it for a retry or release
+it, including any attached grants. See the current contract for teardown.

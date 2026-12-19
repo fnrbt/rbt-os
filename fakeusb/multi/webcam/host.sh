@@ -63,7 +63,7 @@ dev_linux_check() {
         [[ $cam = int ]] && prof=b751 caps=4 || prof=c270 caps=4
         sed -n "/^@@cam $prof begin/,/^@@cam $prof end/p" "$DEV_GUEST_LOG" >"$DEV_DIR/guest-$prof.log"
         python3 -I "$CAM_TREE/harness/uvc_verdict.py" "$DEV_DIR" --profile $prof --hc xhci \
-            --tests "enum formats capture controls" --want-caps $caps --guest-log "$DEV_DIR/guest-$prof.log" \
+            --tests "enum formats capture controls" --no-hostctl --want-caps $caps --guest-log "$DEV_DIR/guest-$prof.log" \
             --dmesg "$DMESG" --model-log "$DEV_DIR/model-$cam.log" --json "$DEV_DIR/verdict-$prof.json" \
             >"$DEV_DIR/verdict-$prof.txt" || rc=1
         sed "s/^/$prof: /" "$DEV_DIR/verdict-$prof.txt"

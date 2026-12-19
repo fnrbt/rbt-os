@@ -7,7 +7,7 @@ module Kernel
 
 // --- Init UART ---
 uartInit ()
-putS "[fsc] "
+putS "[RBT] "
 putS "Booting...\n"
 
 // --- Disable legacy PIC ---
@@ -15,13 +15,16 @@ picDisable ()
 putS "[PIC] Disabled\n"
 
 // --- ACPI: MADT (CPUs, LAPIC/IOAPIC) and MCFG (PCIe ECAM) before any PCI use ---
-acpiInit ()
+let bootPciEcam = acpiInit ()
 
 // --- Init page allocator ---
-pageInit ()
+rtMemoryInit (pageInit ())
 putS "[PAGE] "
-putd freePages
+putd (pageFreeCount ())
 putS " free pages\n"
+
+// --- PCI device table: every bus, unconfigured bridges numbered (pci_enum.fs) ---
+pciEnumInit ()
 
 // --- Boot log ring -> fixed reserved region (survives warm resets) ---
 logPersistInit ()
@@ -33,44 +36,21 @@ putS " previous log="
 putd (if logPrevSlot >= 0 then 1 else 0)
 nl ()
 
-// --- Move the BSP off UEFI's stack onto a kernel-owned 1 MiB stack ---
-// (must be called from top level, see bootStackPrepare in proc.fs)
-let bootStackCl = bootStackPrepare ()
-if bootStackCl <> 0 then
-    let _ = callClosure0 bootStackCl
-    ()
-putS "[BOOT] rsp="
-putx32 (cpuReadRsp ())
-putS " stack="
-putx32 bootStackLow
-putS "..+1MiB\n"
 
-
-// Draws the gfx.fs demo scene (text, rects, lines, gradients, console) on
-// whatever GPU backend is bound; replaces the old raw colour bars.
-let drawGpuTestBars () =
-    if gpuReady = 1 then gfxDemoScene ()
-
-// Let host-side ivshmem experiments complete before later driver init.
-let _ = gpuDetectIvshmemFake ()
-if gpuReady = 0 then
-    let _ = gpuDetectFakeDisplay ()
-    ()
-drawGpuTestBars ()
+// Display: detected, bound and drawn by the GPU proc (gpu_main.fs gpuStart,
+// spawned below), not at boot.
 
 // --- PCI scan ---
 putS "[PCI] Bus scan:\n"
-pciScan ()
+pciTablePrint ()
 putS "[PCI] Scan done\n"
 
 // --- BGA framebuffer (legacy, before GPU abstraction takes over) ---
 bgaFind ()
 if bgaFound = 1 then
     putS "[VGA] bar0="
-    putx32 bgaFbAddr
+    putxL (int64 bgaFb)
     nl ()
-    bgaSetMode bgaFbAddr 640 480
-    putS "[VGA] 640x480x32\n"
 
 // --- Find virtio-blk ---
 virtioBlkFind ()
@@ -78,17 +58,17 @@ if vblkFound = 1 then
     putS "[BLK] Found bar0="
     putx32 vblkBar0
     nl ()
-    pciEnableBusMaster vblkBus vblkDev vblkFunc
+    pciEnable (bdfOf vblkBus vblkDev vblkFunc) false false true
 
     // Reset device
-    let nb = vblkBar0
-    portOut8 (nb + 0x12) 0       // reset
-    portOut8 (nb + 0x12) 1       // ACKNOWLEDGE
-    portOut8 (nb + 0x12) 3       // ACKNOWLEDGE + DRIVER
+    let nb = ioPortOf vblkBar0
+    ioWr8 nb 0x12<regoff> 0       // reset
+    ioWr8 nb 0x12<regoff> 1       // ACKNOWLEDGE
+    ioWr8 nb 0x12<regoff> 3       // ACKNOWLEDGE + DRIVER
 
     // Read and accept features
-    let _ = portIn32 (nb + 0x00)
-    portOut32 (nb + 0x04) 0      // accept no optional features
+    let _ = ioRd32 nb 0x00<regoff>
+    ioWr32 nb 0x04<regoff> 0      // accept no optional features
 
     // Init queue
     virtioBlkInitQueue ()
@@ -97,41 +77,39 @@ if vblkFound = 1 then
     nl ()
 
     // DRIVER_OK
-    portOut8 (nb + 0x12) 7
+    ioWr8 nb 0x12<regoff> 7
 
     // Read sector 0 (MBR / FAT boot sector)
-    let sectorBuf = pageAlloc ()
-    if sectorBuf <> 0 then
-        let rc = virtioBlkRead 0 sectorBuf
+    let sectorBuf = pageAllocK ()
+    if sectorBuf <> kptrNull then
+        let rc = virtioBlkReadK 0L sectorBuf
         if rc = 1 then
             putS "[BLK] Sector 0: "
             // Print first 16 bytes as hex
             let mutable i = 0
             while i < 16 do
-                putx8 (ptrRead8 (sectorBuf + i))
+                putx8 (kRd8 sectorBuf (i * 1<bytes>))
                 putc 32
                 i <- i + 1
             nl ()
 
             // Check for FAT signature at offset 510: 0x55 0xAA
-            let sig0 = ptrRead8 (sectorBuf + 510)
-            let sig1 = ptrRead8 (sectorBuf + 511)
+            let sig0 = kRd8 sectorBuf 510<bytes>
+            let sig1 = kRd8 sectorBuf 511<bytes>
             if sig0 = 0x55 && sig1 = 0xAA then
                 putS "[BLK] Valid boot sig\n"
             else
                 putS "[BLK] No boot sig\n"
         else
             putS "[BLK] Read failed\n"
+        pageFreeK sectorBuf
     else
         putS "[BLK] No mem\n"
 else
     putS "[BLK] Not found\n"
 
 // --- Init generalized virtqueue context (needed before SCSI/NET init) ---
-if vqCtxBase = 0 then
-    vqCtxBase <- pageAllocContiguous 1
-    if vqCtxBase <> 0 then
-        memzero vqCtxBase 4096
+vqCtxInit ()
 
 // --- Find and init virtio-scsi ---
 virtioScsiFind ()
@@ -143,143 +121,301 @@ if vscsiFound = 1 then
 else
     putS "[SCSI] Not found\n"
 
-// --- Read current CS for IDT entries ---
-currentCS <- cpuReadCS ()
+#if !NETWORK_PROBE
+let interruptStack = pageAllocContiguousK 32
+if interruptStack = kptrNull then kernelPanic "no interrupt stack"
+umBspCpuSetup (kAdd interruptStack (32 * pageBytes))
+#endif
+nativeExceptionsInit ()
+CpuInfo.printBootInventory ()
+let apicMsr = hwReadMsr 0x1B
+if apicMsr &&& 0x400L <> 0L then hwWriteMsr 0x1B (apicMsr &&& ~~~0xC00L)
+hwWriteMsr 0x1B (int64 lapicMmio ||| (apicMsr &&& 0x100L) ||| 0x800L)
+let spurious = stubInstall "spurious" [| 0x48uy; 0xCFuy |] []
+idtSetEntry 255<vector> spurious
+ioapicInit ()
+procInit (int (procPitTicks () / 10000L<tsc>))
+rtConsoleInit ()
+#if !NETWORK_PROBE
+panicInit ()
+let private componentProbe = fwcfgFind "opt/fsc/components" <> 0
+let private pagerProbe = fwcfgFind "opt/fsc/pager" <> 0
+let private ntProbe = fwcfgFind "opt/fsc/nt-probe" <> 0
+let private winProbe = fwcfgFind "opt/fsc/win-probe" <> 0
+let private engineScreen = fwcfgFind "opt/fsc/engine-screen" <> 0
+let private localDesktop = engineScreen || winProbe
+let private appFile = hvFwcfgFile "opt/fsc/apps"
+let private nativeApps = appFile <> 0L
+let private operatorProbe = fwcfgFind "opt/fsc/hv/rbt-operator" <> 0
+let private stormLevel =
+    let key = fwcfgFind "opt/fsc/irqstorm"
+    if key = 0 then 0
+    else
+        fwcfgSel key
+        let d = fwcfgByte () - 0x30
+        if d > 0 && d <= 9 then d else 0
+let private dinahProbe = fwcfgFind "opt/fsc/dinah" <> 0
+let private userBoot = usermodeInit (dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe) stormLevel
+let private hvInput = hvBoot ()
+let private mixedDesktop =
+    match hvInput with
+    | Some b when engineScreen && b.Mode = 2 && b.GpuMode > 0 && b.Managed = 0 && b.Repeats = 1 -> true
+    | Some _ when localDesktop ->
+        kernelPanic "unsupported desktop composition"
+        false
+    | _ -> false
+if engineScreen && (winProbe || not pagerProbe || fwcfgFind "opt/fsc/engine" = 0) then
+    kernelPanic "engine display requires exclusive engine wiring"
+let private ntDisksRequested =
+    let first = fwcfgFind "opt/fsc/nt/disk0" <> 0
+    let second = fwcfgFind "opt/fsc/nt/disk1" <> 0
+    if first || second then
+        if not (engineScreen && first && second) then
+            kernelPanic "NT disks require both labels on the engine desktop"
+        if fwcfgFind "opt/fsc/hv/disk" <> 0 || fwcfgFind "opt/fsc/hv/disk2" <> 0 ||
+           fwcfgFind "opt/fsc/hv/cow-base" <> 0 then
+            kernelPanic "NT disks conflict with Linux disk grants"
+    first
+let private hvDiskLabels =
+    match hvInput with
+    | Some b when b.Mode = 2 || hvHasTestPayload b.Media ->
+        hvDiskLabel "opt/fsc/hv/disk", hvDiskLabel "opt/fsc/hv/disk2", hvDiskLabel "opt/fsc/hv/cow-base"
+    | _ -> -1, -1, -1
+let private hvCowRollback = fwcfgFind "opt/fsc/hv/cow-rollback" <> 0
+#endif
+hwEnableInterrupts ()
+pageGuardShootdownInit 0xF1<vector>
+#if !NETWORK_PROBE
+let private powerSuspendBoot () : Power.S3Boot =
+    { Firmware =
+        { Fadt = acpiFadt; Dsdt = acpiDsdt; Rsdp = acpiRsdp; Pm1a = acpiPm1aCnt; Pm1b = acpiPm1bCnt
+          SmiCommand = acpiSmiCmd; EnableValue = acpiEnableVal; BootArch = acpiBootArch
+          Cmos = ioPortOf 0x70; Serial = uartConsole }
+      Devices = Array.init (pciCount ()) pciEntBdf; Trampoline = apPickTrampoline () }
 
-// --- Replace UEFI GDT with our own (kernel+user segments, TSS), set up the
-// LAPIC, IDT (#PF + ring-3-aware timer ISR) and SYSCALL MSRs. The ring-3
-// isolated proc itself is spawned near the end of init, as a scheduled proc.
-usermodeInit ()
-usermodeLoadGdt ()
-currentCS <- 0x08
-lapicInit ()
-putS "[LAPIC] Init base="
-putx32 lapicBase
-putS " firmware-base="
-putx lapicMsrBase
-putS " was-x2apic="
-putd lapicWasX2
-nl ()
-idtInit ()
-putS "[IDT] Init\n"
-panicInit ()   // panic area/stack/context: CPU exceptions -> crash screen
-putS "[PANIC] area="
-putx32 panicArea
-putS " stack top="
-putx32 panicStackTop
-putS " ctx="
-putx32 panicCtx
-putS " gc-trampoline="
-putx (ctxRead64 72)
-putS " code-base="
-putx (panicCodeBase ())
-nl ()
-usermodeRegisterFaultHandlers ()
-usermodeInitSyscall ()
-// Every vector that can fire now has a handler (exceptions, LAPIC timer,
-// spurious, device MSIs as their drivers install them), so run the kernel
-// with interrupts on. (usermodeLoadGdt's cli used to leave them off for good.)
-cpuSti ()
-putS "[CPU] IF="
-putd (cpuIfEnabled ())
-nl ()
+PciSlots.boot bootPciEcam (fwcfgFind "opt/fsc/pcie_native")
+let private usbControllers =
+    [| for i = 0 to pciCount () - 1 do
+           let bdf = pciEntBdf i
+           if pciRd32 bdf 8<regoff> >>> 8 = 0x0C0330 then
+               let bar = pciBarOf bdf 0
+               if barIsMem bar then yield struct (bdf, bar) |]
 
-// --- Calibrate TSC ---
-calibrateTsc ()
-putS "[TSC] "
-putd tscPerLapicX256
-putS " rx256\n"
-tscCalibrateAbs ()
-timeSetTscPerUs (int64 tscPerUs)  // hand the calibration to the layer's time.fs (nowUs panics until this runs)
-putS "[TSC] "
-putd tscPerUs
-putS " MHz via="
-putd tscCalibSource
-putS " (1=PM timer 2=PIT 3=HPET 4=CPUID.15 5=CPUID.16 0=none) invariant="
-putd tscInvariant
-putS " cpuid15-hz="
-putd tscCpuidHz
-putS " cpuid16-mhz="
-putd tscCpuidMhz16
-putS " hpet="
-putx hpetBase
-putS " period-fs="
-putd hpetPeriodFs
-nl ()
+if fwcfgFind "opt/fsc/xhci-recovery" <> 0 then
+    if acpiCpuCount <> 1 || usbControllers.Length <> 1 then
+        kernelPanic "xHCI recovery requires one CPU and one controller"
+    let boot = powerSuspendBoot ()
+    let struct (bdf, bar) = usbControllers.[0]
+    startXhciRecovery boot.Firmware boot.Devices boot.Trampoline bdf bar
+    putS "[RBT] Ready.\n[RBT] dispatch\n"
+    procSchedule 0
 
-putS "[TMR] Skip\n"
-
-// --- Init process table ---
-procTableInit ()
-putS "[PROC] Init\n"
-
-// --- Init per-CPU state and locks ---
-perCpuInit ()
-setMyPid 0  // BSP is PID 0
+if fwcfgFind "opt/fsc/rtc-s3-live" <> 0 then
+    let boot = powerSuspendBoot ()
+    if pciRd32 (bdfOf 0 0 0) 0<regoff> <> 0x29C08086 || boot.Devices.Length <> 4 then
+        kernelPanic "S3 live qualification requires the headless Q35 PCI topology"
+    if fwcfgFind "opt/fsc/iommu-ahci" <> 0 || fwcfgFind "opt/fsc/hv/edu" <> 0 then
+        kernelPanic "S3 live qualification requires untranslated SATA DMA"
+    let ids = [| for i in 0 .. acpiCpuCount - 1 do
+                    if acpiCpuIds.[i] <> bspLapicId then yield acpiCpuIds.[i] |]
+    let sata = bdfOf 0 31 2
+    if pciRd32 sata 8<regoff> >>> 8 <> 0x010601 then kernelPanic "S3 missing Q35 SATA controller"
+    let scratch = { Device = sata; Port = 1; GrantedSectors = 12 }
+    Power.startLiveSuspendTest boot ids scratch (ps2BootWiring false)
+    putS "[RBT] Ready.\n[RBT] dispatch\n"
+    procSchedule 0
+if fwcfgFind "opt/fsc/rtc-s3" <> 0 then
+    if acpiCpuCount <> 1 then kernelPanic "S3 boot test requires one CPU"
+    Power.bootSuspendTest (powerSuspendBoot ())
+VegaNative.boot ()
+do
+    let navi22Port = hvFwcfgFile "opt/fsc/navi22-native"
+    if navi22Port <> 0L then
+        if navi22Port >>> 16 <> 3L then putS "[NAVI22-NATIVE] FAIL invalid boot port descriptor\n"
+        else
+            fwcfgSel (int (navi22Port &&& 0xFFFFL))
+            let bus = fwcfgByte ()
+            let slot = fwcfgByte ()
+            let fn = fwcfgByte ()
+            if slot >= 32 || fn >= 8 then putS "[NAVI22-NATIVE] FAIL invalid boot port BDF\n"
+            else Navi22Native.probeBootFunction (bdfOf bus slot fn)
+Power.bootWakeTest (ioPortOf 0x70)
+#endif
+// rt.fs check on the BSP; also sets up rt's area (procBlock) before any AP or proc runs
+putS "[RT] BSP: selfPid="
+putd (int (selfPid ()))
+if procBlock () <> kptrNull then putS " procBlock ok\n" else putS " procBlock NULL\n"
+let rtCheckProc () =
+    let fast = procBlock ()
+    if fast <> kptrNull && fast = procBlock () && fast = procBlockOf (selfPid ()) then putS "[RT] proc block ok\n"
+    else putS "[RT] proc block MISMATCH\n"
+let rtCheckPid = spawnProc "rtcheck" 0 (heapSize 0L<bytes>) 0L<bytes> rtCheckProc
 putS "[SMP] Per-CPU init\n"
 
 // --- Init timer queue ---
-timerInit ()
 
-// --- GPU detection and init ---
-if gpuReady = 0 then
-    gopReadInfo ()  // Try to read UEFI GOP info from 0x1000
-    gpuDetect ()    // Scan PCI for display controllers, bind backend
-    drawGpuTestBars ()
-gfxAfterBind ()  // gfx.fs: demo frames, then mirror the kernel log on screen
 logPrintPrevious 12   // last lines of the previous boot (e.g. its panic), on screen too
 
-// --- Hypervisor init (Intel VMX or AMD SVM) ---
-// Only when there is a guest to run: VMXON/SVME change CPU state (CR0/CR4
-// fixed bits, IA32_FEATURE_CONTROL lock) for nothing on a plain PC.
-if hvLinuxTestReady () = 1 then
-    hvInit ()
-    if hvEnabled = 1 then
-        hvTestHlt ()
-else
-    putS "[HV] init skipped (no guest disk: needs virtio-blk and hvLinuxTest=1)\n"
+#if !NETWORK_PROBE || FIRMWARE_PROBE
+type private FirmwareBoot =
+    { Bluetooth: FwPort[]; Graphics: FwPort; IntelWifi: FwPort; MediaTekWifi: FwPort
+      Test: (FwPort * FwPort) option; Storage: SendEndpoint }
 
-// --- Find and init virtio-net ---
-virtioNetFind ()
-if vnetFound = 1 then
-    putS "[NET] Found bar0="
-    putx32 vnetBar0
-    nl ()
+// Each consumer has its own endpoint and filename policy.
+let private wireFirmware bluetoothCount withGraphics =
+    let bluetooth = Array.init bluetoothCount (fun _ -> fwLink ())
+    let gpu = if withGraphics then Some (fwLink ()) else None
+    let struct (iwl, iwlService) = fwLink ()
+    let struct (mt, mtService) = fwLink ()
+    let test =
+        if fwcfgFind "opt/fsc/fw-selftest" <> 0 then
+            let struct (primary, first) = fwLink ()
+            let struct (peer, second) = fwLink ()
+            Some (primary, peer, first, second)
+        else None
+    let bluetoothNames =
+        [| "intel/ibt-0040-0041.sfi"; "intel/ibt-0040-0041.ddc"
+           "mediatek/BT_RAM_CODE_MT7922_1_1_hdr.bin" |]
+    let storage =
+        fwsvcStart
+            [| for struct (_, service) in bluetooth do yield service, bluetoothNames
+               match gpu with
+               | Some (struct (_, service)) -> yield service, [| "i915/adlp_guc_70.bin"; "i915/tgl_huc.bin" |]
+               | None -> ()
+               yield iwlService, [| "iwlwifi-so-a0-gf-a0-89.ucode"; "iwlwifi-so-a0-gf-a0.pnvm" |]
+               yield mtService, [| "mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin"; "mediatek/WIFI_RAM_CODE_MT7922_1.bin" |]
+               match test with
+               | Some (_, _, first, second) ->
+                   let names = fwSelfTestNames ()
+                   yield first, names
+                   yield second, names
+               | None -> () |]
+    { Bluetooth = Array.map (fun struct (client, _) -> client) bluetooth
+      Graphics = match gpu with Some (struct (client, _)) -> client | None -> fwNoPort
+      IntelWifi = iwl; MediaTekWifi = mt
+      Test = Option.map (fun (primary, peer, _, _) -> primary, peer) test
+      Storage = storage }
 
-    // Allocate notification page
-    notifyPage <- pageAllocContiguous 1
-    if notifyPage <> 0 then
-        memzero notifyPage 4096
-        vnetRxFlag <- notifyPage  // RX flag at notifyPage+0
+let private startFirmwareTest started ports =
+    match ports with
+    | Some (primary, peer) when started <> 0 -> fwSelfTestStart primary peer
+    | Some (primary, peer) ->
+        fwClosePort primary
+        fwClosePort peer
+    | None -> ()
+#endif
 
-    // Set up MSI-X ISR stubs (needs isrStubPage from IDT init)
-    msixIsrSetup vnetRxFlag
+#if !NETWORK_PROBE
+[<Struct>]
+type private InputLink = { Tx: SendEndpoint; Rx: RecvEndpoint }
+let private inputLink enabled =
+    let struct (tx, rx) = if enabled then inputOpen () else struct (inputNoSend, inputNoRecv)
+    { Tx = tx; Rx = rx }
 
-    // Init device (queues, MSI-X, DRIVER_OK, read MAC)
-    virtioNetInit ()
-else
-    putS "[NET] Not found\n"
+// The compositor owns the native producers only for an admitted desktop.
+let desktopInput =
+    match hvInput with
+    | Some boot -> boot.GpuMode > 0
+    | None -> nativeApps || localDesktop || fwcfgFind "opt/fsc/render-probe" <> 0
+let guestDisplay0 = match hvInput with Some boot -> boot.GpuMode > 0 || boot.FbMode > 0 | None -> localDesktop
+let guestDisplay1 = localDesktop || (match hvInput with Some boot -> boot.Managed <> 0 && boot.GpuMode > 0 | None -> false)
+let private ps2Input = inputLink true
+let private consoleInput = inputLink desktopInput
+let private touchpadInput = inputLink desktopInput
+let private buttonInput = inputLink desktopInput
+let private usbInputs = Array.init usbControllers.Length (fun _ -> inputLink true)
 
-// --- Find and init xHCI USB controller ---
-xhciPciScan ()
-if xhciFound = 1 then
-    putS "[XHCI] Found bar="
-    putx xhciBar
-    nl ()
-    xhciInit ()
-    xhciEnumeratePorts ()
-else
-    putS "[XHCI] Not found\n"
+let private usbTestController config =
+    let selector = fwcfgFind config
+    if selector = 0 then
+        if usbControllers.Length <> 1 then kernelPanic "USB test requires an explicit controller"
+        0
+    else
+        let hex c =
+            if c >= 48 && c <= 57 then c - 48
+            elif c >= 97 && c <= 102 then c - 87
+            else -1
+        fwcfgSel selector
+        let b0, b1, colon = hex (fwcfgByte ()), hex (fwcfgByte ()), fwcfgByte ()
+        let d0, d1, dot, fn = hex (fwcfgByte ()), hex (fwcfgByte ()), fwcfgByte (), hex (fwcfgByte ())
+        if min (min b0 b1) (min d0 d1) < 0 || colon <> 58 || dot <> 46 || fn < 0 || fn > 7 || d0 > 1 then
+            kernelPanic "invalid USB test controller (expected bb:dd.f)"
+        let bdf = bdfOf (b0 * 16 + b1) (d0 * 16 + d1) fn
+        match Array.tryFindIndex (fun struct (candidate, _) -> candidate = bdf) usbControllers with
+        | Some i -> i
+        | None -> failwith "USB test controller not present"
 
-// --- Direct ptrWrite32/ptrRead32 test ---
+let private btTestIndex =
+    if fwcfgFind "opt/fsc/bt_peer_test" <> 0 then usbTestController "opt/fsc/bt-controller" else -1
+let private uacTestIndex =
+    if fwcfgFind "opt/fsc/uactest" <> 0 then usbTestController "opt/fsc/uac-controller" else -1
+let private uvcTestIndex =
+    if fwcfgFind "opt/fsc/uvctest" <> 0 then usbTestController "opt/fsc/uvc-controller" else -1
+let private btInput1 = inputLink (desktopInput && btTestIndex >= 0)
+let private btInput2 = inputLink (desktopInput && btTestIndex >= 0)
+let private nativeInputs = ps2Input.Rx :: (usbInputs |> Array.map (fun p -> p.Rx) |> Array.toList)
+let private desktopInputs =
+    if desktopInput then
+        let native = touchpadInput.Rx :: buttonInput.Rx :: nativeInputs
+        if btTestIndex >= 0 then btInput1.Rx :: btInput2.Rx :: native else native
+    else []
+let private consoleInputs = if desktopInput then [consoleInput.Rx] else nativeInputs
+
+let hdaController = hdaSelect ()
+let private hdaTest = fwcfgFind "opt/fsc/hdatest" <> 0
+let private audioTestGates =
+    if hdaTest && Option.isSome hdaController && uacTestIndex >= 0 && fwcfgFind "opt/fsc/audio-sync" <> 0 then
+        audioTestGateCreate ()
+    else struct (audioTestGateAbsent, audioTestGateAbsent)
+let private firmware = wireFirmware usbControllers.Length true
+
+// Wire class owners before starting each USB bus; all buses get independent input and MSC ports.
+let private usbBuses =
+    usbControllers |> Array.mapi (fun i (struct (bdf, bar)) ->
+        let struct (btNotice, btReceive) = usbClassOpen ()
+        let bindings =
+            if i = btTestIndex then
+                BtUsb.testBindings 1 2 btInput1.Tx btInput2.Tx (fwcfgFind "opt/fsc/bt_sco_test" <> 0)
+            else []
+        let store = BtUsb.boot btReceive firmware.Bluetooth.[i] bindings
+        let mutable classes = [{ Class = 0xE0; Subclass = 1; Protocol = 1; NoticePort = btNotice }]
+        if i = uvcTestIndex then
+            fwcfgSel (fwcfgFind "opt/fsc/uvctest")
+            let setting = fwcfgBE 2
+            let frames = (setting >>> 8) - 48
+            let cutPort = max 0 ((setting &&& 255) - 48)
+            let struct (cameraNotice, cameraReceive) = usbClassOpen ()
+            if not (Uvc.bootCameraTest cameraReceive frames cutPort) then kernelPanic "UVC test wiring"
+            classes <- { Class = 0x0E; Subclass = -1; Protocol = -1; NoticePort = cameraNotice } :: classes
+        let struct (audioNotice, audioReceive) = usbClassOpen ()
+        let struct (server, client) = audioConnectionCreate ()
+        Uac.uacBoot server audioReceive
+        if i = uacTestIndex then
+            let struct (_, gate) = audioTestGates
+            UacTest.uacTestStart client gate
+        classes <- { Class = 1; Subclass = 1; Protocol = 0x20; NoticePort = audioNotice } :: classes
+        let keyboard = if i = 0 then 3 else 32 + (i - 1) * 2
+        let struct (msc, _) = xhciStart bdf bar (List.toArray classes) usbInputs.[i].Tx keyboard (keyboard + 1) false
+        struct (msc, store))
+
+let private btVfsRing =
+    if btTestIndex < 0 then 0<ringh>
+    else
+        let struct (_, store) = usbBuses.[btTestIndex]
+        store
+#endif
+
+// --- Check 32-bit typed memory accesses ---
 putS "[P32] "
-let p32buf = pageAllocContiguous 1
-ptrWrite32 p32buf 0xAA
-ptrWrite32Off p32buf 4 0xBB
-ptrWrite32Off p32buf 8 0xCC
-let p32_v0 = ptrRead32 p32buf
-let p32_v1 = ptrRead32Off p32buf 4
-let p32_v2 = ptrRead32Off p32buf 8
+let p32buf = pageAllocK ()
+if p32buf = kptrNull then kernelPanic "P32 allocation"
+kWr32 p32buf 0<bytes> 0xAA
+kWr32 p32buf 4<bytes> 0xBB
+kWr32 p32buf 8<bytes> 0xCC
+let p32_v0 = kRd32 p32buf 0<bytes>
+let p32_v1 = kRd32 p32buf 4<bytes>
+let p32_v2 = kRd32 p32buf 8<bytes>
+pageFreeK p32buf
 putd p32_v0; putc 32; putd p32_v1; putc 32; putd p32_v2; nl ()
 // Expected: [P32] 170 187 204
 
@@ -404,10 +540,12 @@ msgRelease m3b  // refcount 1 -> 0 (freed to slab)
 
 // Test 4: slab reclaim — alloc, release, alloc should reuse same address
 let m4 = msgAlloc 8
-let m4_addr = m4
-msgRelease m4  // freed to slab
-let m5 = msgAlloc 8  // should reuse m4's slot
-let m5_reused = if m5 = m4_addr then 1 else 0
+let m4_addr = msgPayloadK m4
+msgRelease m4
+let m5 = msgAlloc 8
+// The slab address is reusable; the released capability must stay invalid.
+let m5_reused = if msgPayloadK m5 = m4_addr && msgValid m4 = 0 then 1 else 0
+msgRelease m5
 putd m5_reused; putc 32
 // Expected: ... 1 ...
 
@@ -425,112 +563,103 @@ nl ()
 // Full line: [MSG] 1234 5678 1 4242 999 999 1 1 7777
 
 // Pre-allocate message arena (16 pages = 64KB) to avoid pageAlloc contention
-let arenaPool = pageAllocContiguous 16
-if arenaPool <> 0 then
-    msgArenaBase <- arenaPool
-    msgArenaOff <- arenaPool
-    msgArenaEnd <- arenaPool + 16 * 4096
+msgArenaReserve 16
 
 // --- Spawn test ---
 let testRb = ringCreate 16
 
-let pid1 = spawn (fun () ->
+let pid1 = Rt.spawnWith "spawn-test" 0 (heapSize 0L<bytes>) 0L<bytes> testRb (fun testRb ->
     let _ = ringTryWrite testRb 42
     let _ = ringTryWrite testRb 99
     ()
 )
 putS "[SPAWN] "
 putS "pid="
-putd pid1
+putd (int pid1)
 nl ()
 
 // --- Timed sleep test ---
-// Spawn a process that sleeps for a known TSC duration and reports elapsed time
-let sleepTestRb = ringCreate 16
-
-// Target: ~50ms worth of TSC ticks (use calibration data)
-// LAPIC ticks for 50ms ≈ 50000 * (lapic freq / 1000)
-// We know tscPerLapicTick from calibration, so TSC ticks for N LAPIC ticks = N * tscPerLapicTick
-// Use 500000 LAPIC ticks as the sleep duration
-// Sleep for 100M LAPIC ticks — calculate TSC equivalent using x256 ratio
+// The sync API takes a bounded tick count. Actual wakeup can take longer
+// than 2^31 cycles when the VM is descheduled; keep the measurement wide.
 let sleepLapicTicks = 100000000
-let sleepTscTimeout = (sleepLapicTicks / 256) * tscPerLapicX256
+let sleepTscTimeout = int (min 2147483647L (int64 (sleepLapicTicks / 256) * int64 tscPerLapicX256))
 
 // sync with a timeout must return NOT_READY once the time has passed
 // (it used to re-arm forever, so `sync Never t` never returned).
 let sleepTestOne (name: string) (evt: Event) (t: int) =
-    let tBefore = cpuRdtsc ()
+    let tBefore = cycles ()
     let rc = sync evt t
-    let elapsed = cpuRdtsc () - tBefore
+    let elapsed = cycles () - tBefore
     putS "[SLEEP] "
     putS name
     putS " rc="
     putd rc
     putS " elapsed/expected="
-    putd ((elapsed * 100) / t)
+    putd (int (int64 elapsed * 100L / int64 t))
     putS "% "
-    if rc = NOT_READY && elapsed >= t then putS "PASS\n"
+    if rc = NOT_READY && elapsed >= int64 t * 1L<tsc> then putS "PASS\n"
     else
         putS "FAIL\n"
         kernelPanic "sync timeout test failed (see [SLEEP] line)"
-    elapsed
 
 let sleepTestRun () =
-    let elapsed = sleepTestOne "sync Never" Never sleepTscTimeout
+    sleepTestOne "sync Never" Never sleepTscTimeout
     let emptyRb = ringCreate 4
-    let _ = sleepTestOne "sync Recv(empty)" (Recv emptyRb) (sleepTscTimeout / 4)
-    let _ = ringTryWrite sleepTestRb elapsed
-    let _ = ringTryWrite sleepTestRb sleepTscTimeout
-    ()
+    sleepTestOne "sync Recv(empty)" (Recv emptyRb) (sleepTscTimeout / 4)
 
-let pid2 = spawn (fun () -> sleepTestRun ())
+let pid2 = Rt.spawnProc "sleep-test" 0 (heapSize 0L<bytes>) 0L<bytes> sleepTestRun
 putS "[SLEEP] "
 putS "pid="
-putd pid2
+putd (int pid2)
 putS " timeout="
 putd sleepTscTimeout
 nl ()
 
 cryptoSelfTest ()
 
+#if !NETWORK_PROBE
 // --- Spawn SCSI block driver + FAT32 ---
 if vscsiFound = 1 then
-    let scsiCmdRing = ringCreate 16
-    let scsiRespRing = ringCreate 16
-    let scsiWrCmdRing = ringCreate 16
-    let scsiWrRespRing = ringCreate 16
-    let scsiPid = spawn (fun () -> scsiBlkProc scsiCmdRing scsiRespRing scsiWrCmdRing scsiWrRespRing)
-    let scsiFsPid = spawn (fun () -> fat32Proc "SCSI" scsiCmdRing scsiRespRing scsiWrCmdRing scsiWrRespRing)
+    // bdev request ring (driver) + boot handshake ring (driver -> FS)
+    let scsiReqRing = ringCreate 16
+    let scsiPartRing = ringCreate 4
+    let scsiPid = int (Rt.spawnWith "scsi-blk" 0 (Rt.heapSize 0L<bytes>) 0L<bytes> (scsiReqRing, scsiPartRing)
+                           (fun (req, part) -> scsiBlkProc req part))
+    let scsiFsPid = int (Rt.spawnWith "fat32-scsi" 0 (Rt.heapSize 0L<bytes>) 0L<bytes> scsiPartRing
+                             (fun part -> fat32Proc "SCSI" part))
     putS "[SCSI] blk="
     putd scsiPid
     putS " fs="
     putd scsiFsPid
     nl ()
 
-// --- Spawn USB block driver + JFS + VFS ---
-if usbMscSlot > 0 then
-    let usbCmdRing = ringCreate 16
-    let usbRespRing = ringCreate 16
-    let usbWrCmdRing = ringCreate 16
-    let usbWrRespRing = ringCreate 16
-    let usbPid = spawn (fun () -> usbBlkProc usbCmdRing usbRespRing usbWrCmdRing usbWrRespRing)
+// Only the first controller's boot partition is eligible for this mount.
+let private usbFilesMount (partition, usbPid) =
+    let jfsPart = ringCreate 4
+    ringTryWriteWake jfsPart partition |> ignore
     // FS ring pair (JFS <-> VFS)
     let fsReqRing = ringCreate 16
     let fsRespRing = ringCreate 16
-    let jfsMem = pageAllocContiguous 19
-    if jfsMem = 0 then putS "[JFS] pre-alloc fail\n"
-    else memzero jfsMem (19 * 4096)
-    // Store FS ring addresses in jfsMem page 18 (spare) to keep jfsProc at 6 params
-    ptrWrite64 (jfsMem + 18 * 4096) fsReqRing
-    ptrWrite64 (jfsMem + 18 * 4096 + 8) fsRespRing
-    let usbFsPid = spawn (fun () -> jfsProc "USB" usbCmdRing usbRespRing usbWrCmdRing usbWrRespRing jfsMem)
+    let fsRespRing = ringCreate 16
+    let usbFsPid =
+        int (Rt.spawnWith "jfs-usb" 0 (heapSize 0L<bytes>) 0L<bytes> (jfsPart, fsReqRing, fsRespRing)
+                (fun (part, req, reply) ->
+                    let mem = pageAllocContiguousK 19
+                    if kIsNull mem then kernelPanic "USB JFS memory"
+                    kZero mem (19 * pageBytes)
+                    kWr64 mem (18 * pageBytes) (int64 req)
+                    kWr64 mem (18 * pageBytes + 8<bytes>) (int64 reply)
+                    jfsProc "USB" part mem))
     // VFS ring pair (client <-> VFS)
     let vfsReqRing = ringCreate 16
     let vfsRespRing = ringCreate 16
-    let vfsMem = pageAllocContiguous 6
-    if vfsMem = 0 then putS "[VFS] pre-alloc fail\n"
-    else memzero vfsMem (6 * 4096)
-    let vfsPid = spawn (fun () -> vfsProc fsReqRing fsRespRing vfsReqRing vfsRespRing vfsMem)
+    let vfsPid =
+        int (Rt.spawnWith "vfs" 0 (heapSize 0L<bytes>) 0L<bytes> (fsReqRing, fsRespRing, vfsReqRing, vfsRespRing)
+                (fun (fr, fp, vr, vp) ->
+                    let mem = pageAllocContiguousK 6
+                    if kIsNull mem then kernelPanic "USB VFS memory"
+                    kZero mem (6 * pageBytes)
+                    vfsProc fr fp vr vp mem))
     putS "[USB] blk="
     putd usbPid
     putS " jfs="
@@ -539,13 +668,13 @@ if usbMscSlot > 0 then
     putd vfsPid
     nl ()
     // --- VFS test ---
-    let vfsTestPid = spawn (fun () ->
+    let vfsTestPid = Rt.spawnWith "vfs-test" 0 (Rt.heapSize 0L<bytes>) 0L<bytes> (vfsReqRing, vfsRespRing) (fun (vfsReqRing, vfsRespRing) ->
         let vfsSend (msg: int) =
             let _ = ringTryWriteWake vfsReqRing msg
             sync (Recv vfsRespRing) 0
         // Helper: copy string bytes into msg payload at offset
         let copyName (msg: int) (off: int) (name: string) (len: int) =
-            strCopyBytes name (kptrOf (int64 (msgPayload msg + off))) (len * 1<bytes>) |> ignore
+            strCopyBytes name (kAdd (msgPayloadK msg) (off * 1<bytes>)) (len * 1<bytes>) |> ignore
         let mutable dataIno = 0
         let mutable helloIno = 0
         let mutable capId = 0
@@ -633,15 +762,17 @@ if usbMscSlot > 0 then
                     let rlen = msgReadI32 r5 4
                     putS "[VFS-T] read="
                     if rst = 1 then
-                        let rrp = msgPayload r5 + 8
+                        let rrp = kAdd (msgPayloadK r5) 8<bytes>
                         let mutable ri = 0
                         while ri < rlen do
-                            putc (ptrRead8 (rrp + ri))
+                            putc (kRd8 rrp (ri * 1<bytes>))
                             ri <- ri + 1
                     else
                         putS "FAIL"
                     nl ()
                     msgRelease r5
+
+            vfsTestHandles vfsReqRing vfsRespRing helloIno
 
         if dataIno > 0 && helloIno > 0 then
             // 6. SET_PERM p:app=READ on /data (VFS_SET_PERM=11)
@@ -715,12 +846,12 @@ if usbMscSlot > 0 then
                 msgWriteI32 m10 8 helloIno
                 msgWriteI32 m10 12 0
                 msgWriteI32 m10 16 5
-                let wp = msgPayload m10 + 20
-                ptrWrite8 wp 104
-                ptrWrite8 (wp + 1) 97
-                ptrWrite8 (wp + 2) 99
-                ptrWrite8 (wp + 3) 107
-                ptrWrite8 (wp + 4) 0
+                let wp = kAdd (msgPayloadK m10) 20<bytes>
+                kWr8 wp 0<bytes> 104
+                kWr8 wp 1<bytes> 97
+                kWr8 wp 2<bytes> 99
+                kWr8 wp 3<bytes> 107
+                kWr8 wp 4<bytes> 0
                 let r10 = vfsSend m10
                 if r10 > 0 then
                     putS "[VFS-T] cap_write(deny)="
@@ -731,32 +862,241 @@ if usbMscSlot > 0 then
         putS "[VFS-T] done\n"
     )
     putS "[VFS-T] pid="
-    putd vfsTestPid
+    putd (int vfsTestPid)
     nl ()
 
-// --- Spawn GPU driver process ---
-if gpuReady = 1 then
-    let gpuReqRing = ringCreate 16
-    let gpuRespRing = ringCreate 16
-    let gpuPid = spawn (fun () -> gpuProc gpuReqRing gpuRespRing)
-    putS "[GPU] pid="
-    putd gpuPid
-    nl ()
-gtBoot ()   // track J3: Intel GT owner proc (+ self-test with fw_cfg opt/fsc/gttest)
+let private usbFilesBoot (boot, usbPid) =
+    let partition = sync (Recv boot) 0
+    ringFree boot
+    if partition > 0 then usbFilesMount (partition, usbPid)
 
-// --- Spawn merged network stack process ---
-if vnetFound = 1 then
-    let netPid = spawn (fun () -> netProc ())
-    putS "[NET] pid="
-    putd netPid
-    nl ()
+for i = 0 to usbBuses.Length - 1 do
+    let struct (msc, _) = usbBuses.[i]
+    let req = ringCreate 16
+    let boot = if i = 0 then ringCreate 4 else 0
+    let wire child = Some (req, boot, usbMoveMsc msc child)
+    let owner = spawnWithEndpointWiring "usb-blk" 0 (heapSize 1048576L<bytes>) 0L<bytes> wire usbBlkProc
+    if procIdentityPid owner = 0<pid> then kernelPanic "USB block adapter spawn"
+    if boot <> 0 then
+        let worker = Rt.spawnWith "usb-files" 0 (heapSize 1048576L<bytes>) 0L<bytes>
+                         (boot, int (procIdentityPid owner)) usbFilesBoot
+        if worker = 0<pid> then kernelPanic "USB boot mount process spawn"
 
-// --- Intel I225/I226 NIC (os/igc.fs): probe, init, driver + test procs ---
-igcBoot ()
+// The graphics actor has distinct console, capture, audio and guest clients.
+let private displayAudio =
+    match hdaController with
+    | Some _ -> displayAudioConnect ()
+    | None -> struct (displayAudioAbsent, displayAudioAbsent)
+pageInitPatWc ()
+let recPlan = recPrepare ()
+let graphics =
+    let struct (_, gpuAudio) = displayAudio
+    let presentation =
+        if fwcfgFind "opt/fsc/compblit-test" <> 0 then GpuSurfaceProof
+        elif fwcfgFind "opt/fsc/compdemo" <> 0 then GpuCompositorDemo
+        elif nativeApps || engineScreen || (winProbe && fwcfgFind "opt/fsc/win-left" <> 0) then GpuApplicationDesktop
+        else GpuDemoDesktop
+    let renderEnv = if fwcfgFind "opt/fsc/render-probe" <> 0 then BoxProbe.renderEnvironment () else None
+    gpuStart desktopInputs consoleInput.Tx (recCaptureServer recPlan) gpuAudio firmware.Graphics guestDisplay0 guestDisplay1 mixedDesktop presentation renderEnv appFile
+
+// Start the namespace with separate clients for each role. A failed or absent
+// namespace leaves the console its explicit FADT power fallback.
+type private BootAcpiPorts =
+    { Rtl: AcpiClient option; Igc: AcpiClient option; Buttons: AcpiClient option
+      Ec: AcpiClient option; Console: AcpiClient option; ConsoleReady: AcpiReady option
+      HvReady: AcpiReady option }
+let acpiPowerHw = acpiPowerHardware ()
+let private bootAcpi =
+    let absent =
+        { Rtl = None; Igc = None; Buttons = None; Ec = None; Console = None; ConsoleReady = None; HvReady = None }
+    if acpiRsdp = acpiNone then absent
+    else
+        let rtl, rtlProvider = acpiPort AcpiRoute
+        let igc, igcProvider = acpiPort AcpiRoute
+        let buttons, buttonsProvider = acpiPort AcpiButtons
+        let ec, ecProvider = acpiPort AcpiEmbeddedControl
+        let console, consoleProvider = acpiPort AcpiPower
+        let consoleReady, consoleObserver = acpiReadyPort ()
+        let hvObserve = match hvInput with Some boot -> boot.Managed <> 0 || boot.Repeats > 1 | None -> false
+        let hvReady, hvObserver = if hvObserve then acpiReadyPort () else None, None
+        let bridges = Array.create 256 -1<bdf>
+        let pin i =
+            let bdf = pciEntBdf i
+            let bus = pciSecBusOf i
+            if bus > 0 && bridges.[bus] < 0<bdf> then bridges.[bus] <- bdf
+            bdf, pciRd8 bdf 0x3D<regoff>
+        let routes = { IsaGsi = acpiIsoGsi; Bridges = bridges; Pins = Array.init (pciCount ()) pin }
+        let sci =
+            { Ioapic = ioapicBaseM (); GsiBase = acpiIoapicGsiBase
+              RedirMax = ioapicMaxRedir; IsaFlags = acpiIsoFlags }
+        let ports = [| rtlProvider; igcProvider; buttonsProvider; ecProvider; consoleProvider |]
+        let observers = [| consoleObserver; hvObserver |]
+        let id = acpiStart acpiPowerHw routes sci (acpiRsdp, acpiDsdt, acpiFadt) ports observers
+        if id = 0L<procidentity> then
+            for port in [| rtl; igc; buttons; ec; console |] do acpiCloseClient port
+            acpiCloseReady consoleReady
+            acpiCloseReady hvReady
+            absent
+        else
+            let consolePort, ready =
+                match console, consoleReady with
+                | Some _, Some _ -> console, consoleReady
+                | _ ->
+                    acpiCloseClient console
+                    acpiCloseReady consoleReady
+                    None, None
+            { Rtl = rtl; Igc = igc; Buttons = buttons; Ec = ec; Console = consolePort
+              ConsoleReady = ready; HvReady = hvReady }
+let hvAcpiReady = bootAcpi.HvReady
+#endif
+
+// --- Wired network provider, NICs and clients ---
+let network =
+#if !NETWORK_PROBE
+    match hvInput with
+    | Some boot when boot.Managed <> 0 -> netBoot 2 true (hvBootNetForward 2)
+    | Some boot when boot.Mode = 2 || hvHasTestPayload boot.Media ->
+        netBoot boot.Repeats false (hvBootNetForward boot.Repeats)
+    | _ -> netBoot 0 false None
+#else
+    netBoot 0 false None
+#endif
+let vnetRestart = vnetBoot network.vnet network.vnetReplacement
+#if !NETWORK_PROBE
+rtlBoot network.rtl bootAcpi.Rtl
+igcBoot network.igc bootAcpi.Igc
+#else
+rtlBoot network.rtl None
+igcBoot network.igc None
+#endif
+#if TCP_PROBE
+tcp6ProbeBoot network.probe network.probeWitness
+#endif
+#if !TCP_PROBE && !FIRMWARE_PROBE
+ndTestBoot network.test network.dummy vnetRestart
+#endif
+#if NETWORK_PROBE && FIRMWARE_PROBE
+do
+    let firmware = wireFirmware 0 false
+    let started = storageInitOutWired false 0 0L<sendendpoint> firmware.Storage
+    startFirmwareTest started firmware.Test
+    wifiBoot network.iwl network.mt network.wifi firmware.IntelWifi firmware.MediaTekWifi
+#endif
+
+#if !NETWORK_PROBE
+let private hvAudio =
+    match hdaController with
+    | Some (struct (bdf, device)) ->
+        let struct (audioServer, audioClient) = audioConnectionCreate ()
+        let struct (hdaDisplay, _) = displayAudio
+        let driver = hdaBoot audioServer hdaDisplay bdf device
+        if driver <> 0L<procidentity> && hdaTest then
+            let struct (gate, _) = audioTestGates
+            hdaTestStart audioClient gate
+            None
+        elif driver <> 0L<procidentity> then
+            match hvInput with
+            | Some boot when boot.Sound <> 0 ->
+                Some (hvSoundGrant audioClient (boot.Sound <> 3) (boot.Sound = 2) (boot.Sound >= 3))
+            | _ -> None
+        else None
+    | None -> None
 
 // --- Spawn the ring-3 isolated proc (run by a native host proc) ---
-let umHostPid = usermodeStartIsolated ()
-umLatStart ()
+// A private user mapping for the fault-containment test. The second process
+// runs the normal hello ELF in a different address space at the same VA.
+let faultProbeKey = fwcfgFind "opt/fsc/user-divide"
+if faultProbeKey <> 0 then
+    let root = umCreateAddressSpace ()
+    let code = umNewTable ()
+    let stack = umNewTable ()
+    let entry = umUserWindowBase
+    let stackVa = entry + 0x2000L<userva>
+    // xor edx,edx; xor ecx,ecx; div ecx; ud2
+    kWr64 code 0<bytes> 0x0B0FF1F7C931D231L
+    umMapUserPage root entry (paddrOfKva code) 5L
+    umMapUserPage root stackVa (paddrOfKva stack) userBoot.DataFlags
+    let faultPid = spawnIsolated userBoot.Gate (paddrOfKva root) entry (stackVa + 4080L<userva>) userBoot.DataFlags
+    if int faultPid = 0 then kernelPanic "user-divide spawn"
+    putS "[RING3] divide pid="; putd (int faultPid); nl ()
+let umHostPid = usermodeStartIsolated userBoot
+umLatStart userBoot
+if componentProbe then umComponentStart userBoot.Gate
+if dinahProbe then Dinah.boot userBoot.Gate
+let private startPager diskBoot =
+    let profile =
+        if fwcfgFind "opt/fsc/engine" <> 0 then 10
+        elif fwcfgFind "opt/fsc/pager-pair" <> 0 then 8
+        elif fwcfgFind "opt/fsc/local-pager" <> 0 then 4
+        else 0
+    let limit = if profile = 10 then 16392<pages> elif profile = 8 then 4094<pages> else 34<pages>
+    let struct (media, size) = fwBootPages "opt/fsc/pager" limit
+    let left, right = if engineScreen then graphics.Guest0, graphics.Guest1 else gpuNoPort, gpuNoPort
+    umPagerStart userBoot.Gate media size profile left right diskBoot
+if pagerProbe && not ntDisksRequested then startPager None
+if ntProbe then
+    // RCS1 bundles three separately validated RBP images in one grant.
+    let struct (media, size) = fwBootPages "opt/fsc/nt-pages" 8192<pages>
+    umNtStart userBoot.Gate media size
+if winProbe then
+    let struct (left, leftSize) = fwBootPages "opt/fsc/win-left" 4094<pages>
+    let struct (right, rightSize) = fwBootPages "opt/fsc/win-right" 4094<pages>
+    if leftSize = 0<bytes> && rightSize = 0<bytes> then
+        umWinStart userBoot.Gate graphics.Guest0 graphics.Guest1
+    else
+        // Epoch is an explicit launch input, never a clock-device handle.
+        let key = fwcfgFind "opt/fsc/win-epoch"
+        if key = 0 || leftSize <= 0<bytes> || rightSize <= 0<bytes> then kernelPanic "incomplete Windows launch grants"
+        fwcfgSel key
+        let mutable epoch = 0L<ms>
+        for i = 1 to 13 do
+            let digit = fwcfgByte () - 48
+            if digit < 0 || digit > 9 then kernelPanic "bad Windows clock grant"
+            epoch <- epoch * 10L + int64 digit * 1L<ms>
+        if fwcfgByte () <> 0 then kernelPanic "oversized Windows clock grant"
+        umWinAppStart userBoot.Gate graphics.Guest0 left leftSize epoch 1
+        umWinAppStart userBoot.Gate graphics.Guest1 right rightSize epoch 2
+
+// --- NVMe / AHCI storage: publish scan and firmware readiness on separate endpoints ---
+type private StorageBoot = { Started: int; HvControl: EndpointCtl; HvReceive: RecvEndpoint }
+let needHvScan = hvDiskNeedsScan hvDiskLabels
+let private edu =
+    let exclusive =
+        match hvInput with
+        | Some b -> b.Mode = 2 && b.Managed = 0 && not b.PciProfile && not ntDisksRequested && hvDiskLabels = (-1, -1, -1)
+        | None -> false
+    hvReserveEdu exclusive
+let eduReserved = Option.isSome edu
+let recVfsRing = ringCreate 4
+let private storageBoot =
+    let struct (ctl, tx, rx) =
+        if needHvScan || ntDisksRequested then
+            let struct (ctl, tx, rx) = endpointCreate 2
+            if ctl = 0L<endpointctl> then kernelPanic "guest storage scan endpoint"
+            struct (ctl, tx, rx)
+        else struct (0L<endpointctl>, 0L<sendendpoint>, 0L<recvendpoint>)
+    let started = storageInitOutWired eduReserved (BtUsb.storageHandoff recVfsRing btVfsRing) tx firmware.Storage
+    if ntDisksRequested then
+        if started = 0 then
+            endpointRevoke ctl |> ignore
+            kernelPanic "NT disk storage provider unavailable"
+        let first = hvDiskLabel "opt/fsc/nt/disk0"
+        let second = hvDiskLabel "opt/fsc/nt/disk1"
+        let labels = first, second, -1
+        if first <= 0 || second <= 0 then
+            hvDiskReleaseLabels labels
+            endpointRevoke ctl |> ignore
+            kernelPanic "invalid NT disk labels"
+        // The scheduler has not started. Only the page owner can await
+        // scan publication; give it the one-shot receive right and labels.
+        startPager (Some (labels, rx))
+    if needHvScan then { Started = started; HvControl = ctl; HvReceive = rx }
+    else { Started = started; HvControl = 0L<endpointctl>; HvReceive = 0L<recvendpoint> }
+let recTriggerRing = recBoot recPlan recVfsRing
+startFirmwareTest storageBoot.Started firmware.Test
+
+// --- Wi-Fi: wired control, network and per-radio firmware clients ---
+wifiBoot network.iwl network.mt network.wifi firmware.IntelWifi firmware.MediaTekWifi
 
 // --- Boot APs ---
 bootAPs ()
@@ -764,32 +1104,58 @@ bootAPs ()
 // --- SMP test: processes that yield to exercise AP scheduling ---
 let mutable si = 0
 while si < 4 do
-    let p = spawn (fun () ->
+    let target = si % smpCpusOnline
+    let p = Rt.spawnProc "smp-test" target (heapSize 0L<bytes>) 0L<bytes> (fun () ->
         let mutable j = 0
         while j < 3 do
             yield_ ()
             j <- j + 1
     )
     putS "[SMP-T] pid="
-    putd p
+    putd (int p)
     nl ()
     si <- si + 1
 
-// --- ACPI namespace service (track P: os/acpi_*.fs; SCI, events, power, quiesce) ---
-acpiStart ()
-
-// --- PS/2 keyboard (i8042, IRQ1 via the IOAPIC) + console proc ---
-ps2Init ()
-let conPid = spawnWith 16384 0 50 (fun () -> conProc ())
+// --- PS/2 keyboard, console input, graphics controls and power fallback ---
+let conPid =
+    conStart (ps2BootWiring desktopInput) ps2Input.Tx consoleInputs graphics.Console
+        bootAcpi.Console bootAcpi.ConsoleReady (Some acpiPowerHw)
 putS "[CON] console pid="
-putd conPid
+putd (int conPid)
 putS " (type help + Enter)\n"
-mprocHook ()   // track M: no-op unless fw_cfg opt/fsc/mbench is set
+if fwcfgFind "opt/fsc/ipc-bench" <> 0 then IpcBench.ipcBenchBoot smpCpusOnline
+if fwcfgFind "opt/fsc/mbench" <> 0 then
+    let benchPid = spawnProc "heapbench" 0 (heapSize 1048576L<bytes>) 0L<bytes> rtNativeHeapBenchWorker
+    if int benchPid = 0 then kernelPanic "native heap benchmark spawn"
 
-// --- HID-over-I2C touchpad (LPSS I2C) + ACPI Embedded Controller (track T) ---
-tpdStart ()
-ecStart ()
-btnStart ()
+// --- HID-over-I2C touchpad and ACPI embedded controller / buttons ---
+tpdStart touchpadInput.Tx
+ecStart bootAcpi.Ec
+btnStart buttonInput.Tx bootAcpi.Buttons
+
+if fwcfgFind "opt/fsc/buf-regions" <> 0 then bufRegionTestBoot ()
+if fwcfgFind "opt/fsc/facet-lab" <> 0 then FacetLab.boot ()
+if fwcfgFind "opt/fsc/app-probe" <> 0 then AppProbe.boot ()
+if fwcfgFind "opt/fsc/box" <> 0 then BoxProbe.boot ()
+
+// --- Hypervisor: a VMM proc per guest, only with fw_cfg opt/fsc/hv (track H) ---
+hvNetTestBoot network.hvTest0 network.hvTest1
+let private hvLaunched =
+    if needHvScan && storageBoot.Started = 0 then
+        hvDiskReleaseLabels hvDiskLabels
+        match hvInput with
+        | Some boot -> hvReleaseBootMedia boot.Media
+        | None -> ()
+        putS "[HV] storage provider unavailable\n"
+        false
+    else
+        let primary, secondary =
+            if mixedDesktop then graphics.Linux, gpuNoPort
+            else graphics.Guest0, graphics.Guest1
+        HvCompose.launch hvInput hvDiskLabels hvCowRollback storageBoot.HvReceive hvAcpiReady network.guests
+                         primary secondary recTriggerRing edu
+                         (if operatorProbe then Some userBoot.Gate else None) hvAudio
+if needHvScan && not hvLaunched then endpointRevoke storageBoot.HvControl |> ignore
 
 
 // --- Crash tests (QEMU fw_cfg opt/fsc/debug) ---
@@ -799,114 +1165,31 @@ if debugMode <> 0 then
     putc debugMode
     nl ()
     if debugMode >= 0x41 && debugMode <= 0x5A then
-        let _ = spawn (fun () -> debugCrashProc debugMode)
+        let _ = Rt.spawnWith "crash" 0 (heapSize 0L<bytes>) 0L<bytes> debugMode debugCrashProc
         ()
     else
         debugCrash debugMode
 
-// --- Done with init, enter scheduler ---
-bootStackCheck ()
-putS "[BOOT] rsp="
-putx32 (cpuReadRsp ())
-nl ()
-putS "[fsc] Ready.\n"
+#endif
+// The runtime restores the idle stack before publishing the next process state.
+let kernelSchedule () : int64 =
+    // Refer to the module's boot results: RBT triggers value initializers on
+    // a value read, not on a call to a function defined in the module.
+    if int rtCheckPid = 0 || int pid1 = 0 || int pid2 = 0 then kernelPanic "boot worker spawn"
+    putS "[RBT] dispatch\n"
+    procSchedule 0
+    0L
 
-let mutable dbgCount = 0
-// BSP Scheduler loop (PID 0)
-// Lock protocol: we hold schedLock at the start of each iteration.
-// On first entry and after HLT, we acquire it explicitly.
-// On return from processSwitch, we inherit it from yield_/processExit/sync.
-let rec schedulerLoop () =
-    // schedLock is held here
-    let mark = allocPtrNow ()
-    // Convert YIELDING→READY (AP yield_ sets YIELDING; state saved by processSwitch)
-    schedYieldingToReady 1
-    checkTimers ()
-    collectSleepDeadlines ()
-    checkTimers ()
-    schedAllocCheck mark "BSP scheduler allocated (timers / sleep deadlines)"
-    let next = findNextReady ()
-    schedAllocCheck mark "BSP scheduler allocated (findNextReady)"
-    if next = -1 then
-        // No ready process — check if any processes are still alive
-        let anyAlive = schedAnyAlive 1
-        spinUnlock schedLock
-        if anyAlive = 0 then
-            putS "[SCH] done ap="
-            putd apSchedCount
-            nl ()
-        else
-            // (no checkTimers here: schedLock is released, and the timer heap
-            // is shared with the AP schedulers; the next round checks it
-            // under the lock)
-            // Yield CPU time in idle loop (critical for QEMU TCG mode)
-            schedIdle bspLapicId
-            schedAllocCheck mark "BSP scheduler allocated (idle)"
-            spinLock schedLock
-            schedulerLoop ()
-    else
-        // Mark target RUNNING while holding lock
-        schedBusy bspLapicId
-        ptrWrite64 (procDesc next + procState) PROC_RUNNING
-        currentPid <- next
-        setMyPid next
-        spinUnlock schedLock
-        // Context switch — when process yields/exits, it acquires schedLock
-        // before processSwitch back to us, so we inherit the lock
-        let prev = procDesc 0
-        let nextCtx = ptrRead64 (procDesc next + procCtxPtr)
-        processSwitch (prev + procSaveRSP) (procDesc next + procSaveRSP) nextCtx
-        // Returned: we hold schedLock (transferred from yield_/processExit/sync)
-        procStackCheck next
-        schedAllocCheck mark "BSP scheduler allocated (dispatch / procStackCheck)"
-        schedulerLoop ()
-
-// Signal APs they can start scheduling
-churnStart ()
-irqStormStart ()
-delayInstallSleep ()
-putS "[SCHED] alloc guard self-test bytes="
-putd (schedAllocProbe ())
-putS " guard="
-putd schedAllocGuard
-nl ()
-putS "[BSP] setting apReadyFlag\n"
-apSignalReady ()
-cpuMfence ()
-putS "[BSP] flag set, entering scheduler\n"
-
-// Initial lock acquisition, then enter scheduler
-kernelHeapFreeze ()      // PID 0 must not allocate from here on (ap.fs / proc.fs)
-spinLock schedLock
-schedulerLoop ()
-
-// --- Check spawn test results ---
-putS "[TEST] "
-let tv1 = ringTryRead testRb
-let tv2 = ringTryRead testRb
-putd tv1; putc 32; putd tv2; nl ()
-// Expected: [TEST] 42 99
-
-// --- Check sleep test results ---
-let sleepElapsed = ringTryRead sleepTestRb
-let sleepExpected = ringTryRead sleepTestRb
-putS "[SLEEP] "
-putS "elapsed="
-putd sleepElapsed
-putS " expected="
-putd sleepExpected
-nl ()
-// If elapsed ≈ expected (within ~2x), the timer is working correctly
-// Ratio = elapsed / expected (should be close to 1)
-if sleepExpected > 0 then
-    let pct = (sleepElapsed * 100) / sleepExpected
-    putS "[SLEEP] "
-    putS "ratio="
-    putd pct
-    putS "%\n"
-
-// Halt loop
-let rec halt () =
-    cpuHlt ()
-    halt ()
-halt ()
+#if !NETWORK_PROBE
+let main () : int64 =
+    churnStart ()
+    irqStormStart stormLevel
+    syncWrapStart ()
+    syncHogStart ()
+    apSignalReady ()
+    pageGuardTestStart ()
+    lineTestStart ()
+    dmaWmb ()
+    putS "[RBT] Ready.\n"
+    kernelSchedule ()
+#endif

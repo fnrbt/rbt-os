@@ -33,9 +33,9 @@ tools/wave/w rebase <overlay>               # 3-way update of the overlay to the
   count). New files are simply present. To delete a file, list its path in
   `<overlay>/.wave/delete`. `w checkout` copies files from the current baseline
   and records that baseline in `.wave/base`.
-* **Scope.** These paths are in scope: `os/`, the root compiler sources
-  (`*.fs`, `fsc.fsproj`), the tests (`test_*.fsx`), `fake*/`, `harness/` and
-  `scripts/`. Build output (`bin obj out __pycache__`), run and artifact dirs
+* **Scope.** `os/`, `user/`, `fake*/`, `harness/`, `scripts/`, `tools/` except
+  `tools/wave/`, `gpu/`, `docs/`, `examples/` and root F# sources are in scope.
+  Build output (`bin obj out __pycache__`), run and artifact dirs
   (`runs dl build prefix prefixes`, `fakegpu/qemu/src`, `fakegpu/native/*`),
   binaries (`.img .EFI .so .dll .o`) and files over 8 MB are not tracked.
   `submit` ignores out-of-scope files and lists them.
@@ -45,9 +45,12 @@ tools/wave/w rebase <overlay>               # 3-way update of the overlay to the
   never change. `.cache/wave/pending/<track>` points at the track's current set,
   so a resubmit swaps it in place.
 * **Claimed tests.** `--test 'CMD'` is run as `bash -c CMD` from the candidate
-  tree's root, inside a b-pinned run. The pinned compiler is at
-  `bin/Debug/net10.0/fsc` and the harness scripts are under their usual paths.
-  A non-zero exit means FAIL.
+  tree's root, inside a b-pinned run. `RBTC` and `OSIMG` name the pinned
+  compiler and linker. A non-zero exit means FAIL. Historical commands
+  retired by a toolchain change are mapped by exact command text in the
+  coordinator's `tools/wave/claim-migrations.json` after the native
+  regression harness replaces the old one. Earlier snapshots still run
+  their original commands.
 
 ## What a wave does
 
@@ -56,7 +59,7 @@ tools/wave/w rebase <overlay>               # 3-way update of the overlay to the
 | snapshot | Hashes every tracked file of the shared tree (memoised) into the content store `.cache/wave/blobs`; the baseline id is the manifest hash. |
 | compose | Applies the sets in submission order. A file the candidate hasn't changed since the set's base is taken as is; otherwise `git merge-file` does a 3-way merge. A set with any conflict is rejected whole, with a report and the conflicting merge output in `waves/<id>/conflicts/<track>/`; the wave continues without it. |
 | candidate tree | `waves/<id>/<variant>/tree`. Tracked files are read-only hardlinks to blobs, so a candidate costs no file data. Data and artifact dirs are symlinks to the shared tree, and build-output dirs are left out. |
-| build | `b build fsc so coretests regscheck efi native:* [qemu if fakegpu/qemu or the ABI header changed]` with `B_ROOT=<tree>`. b caches by content, so unchanged components cost nothing. |
+| build | The candidate's `b build so coretests regscheck efi native:* qemu rbtc osimg` with `B_ROOT=<tree>`. b caches by content, so unchanged components cost nothing. |
 | gate | `check_all.sh <tier>` with `B_SO=source B_NATIVE=source`, running in parallel with every set's claimed tests, all pinned via `b run`. |
 | attribution | Only when something fails. The failing items alone are rerun, in parallel, on the **baseline** and on **all minus one set** for each set. Items that also fail on the baseline count as pre-existing and don't block. A set is a culprit if its own claimed test fails, or if every failing item passes without it. With several culprits, the remaining sets are re-verified on the failing items. If no set explains the failures, nothing lands. |
 | land | Checks that every file to be written still matches the snapshot; if any moved, landing aborts and the sets stay queued. Otherwise every file is staged as `.wave-tmp-*` next to its target and then renamed into place (unlinked for deletions), with a rollback to the snapshot on any error. The shared tree is re-snapshotted to give the new baseline (`.cache/wave/baseline`, history in `baselines.log`). |

@@ -19,6 +19,8 @@ IRQ_INTX_COUNT="${IRQ_INTX_COUNT:-0}"
 IRQ_MSI_COUNT="${IRQ_MSI_COUNT:-0}"
 TRACE_LIMIT="${TRACE_LIMIT:-1024}"
 TIMEOUT="${TIMEOUT:-35}"
+source "$ROOT/scripts/timescale.sh"
+ts_scale TIMEOUT
 MEMORY="${MEMORY:-768}"
 SHARED_MEMORY="${SHARED_MEMORY:-0}"
 WRITE_FB0="${WRITE_FB0:-0}"
@@ -46,6 +48,9 @@ FIRMWARE_FILTER="${FIRMWARE_FILTER:-}"
 #   DMA_SNAPSHOT_DIR passed through as --dma-snapshot-dir DIR
 WORKDIR="${WORKDIR:-$ROOT/fakegpu/runs/probe}"
 #   KMS_HOLD      seconds drm_kms_probe holds its fb after SETCRTC (default 5)
+#   PROBE_PRE_KMS_DIR   optional guest payload directory; /bin/sh runs its
+#                `run` script before starting the canonical KMS probe. Other
+#                files in the directory are copied beside `run`.
 #   HOLD_DISPLAY=1  drm_kms_probe holds the display forever (fd, fb and DRM
 #                master stay open); init waits for its ready marker (at most
 #                HOLD_WAIT s), then ends the VM with sysrq-b (immediate reset,
@@ -144,10 +149,10 @@ if [[ -n "$SEED_STATE" && ! " $EXTRA_MODEL_ARGS " =~ \ --stolen-mb ]]; then
     seed_stolen_mb=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("stolen", {}).get("mb", ""))' "$SEED_STATE" 2>/dev/null)
     [[ -n "$seed_stolen_mb" ]] && EXTRA_MODEL_ARGS="$EXTRA_MODEL_ARGS --stolen-mb $seed_stolen_mb"
 fi
-# ADL-P laptop firmware always reserves stolen memory: the model defaults to
+# Laptop (ADL-P, TGL, RPL-P) firmware always reserves stolen memory: the model defaults to
 # 128 MiB (Core Options.fs).  Make it explicit so the base below follows
 # this guest's low RAM instead of the model's fixed default (0x20000000).
-if [[ " $EXTRA_MODEL_ARGS " =~ \ --platform[\ =]+adl-p\  && ! " $EXTRA_MODEL_ARGS " =~ \ --stolen-mb ]]; then
+if [[ " $EXTRA_MODEL_ARGS " =~ \ --platform[\ =]+(adl-p|tgl|rpl-p)\  && ! " $EXTRA_MODEL_ARGS " =~ \ --stolen-mb ]]; then
     EXTRA_MODEL_ARGS="$EXTRA_MODEL_ARGS --stolen-mb 128"
 fi
 if [[ " $EXTRA_MODEL_ARGS " =~ \ --stolen-mb[\ =]+([0-9]+) ]]; then
@@ -227,6 +232,10 @@ rm -rf "$WORK"
 mkdir -p "$WORK/bin" "$WORK/dev" "$WORK/proc" "$WORK/sys" "$WORK/tmp" "$WORK/mods" "$WORK/lib/firmware"
 cp /usr/bin/busybox "$WORK/bin/busybox"
 ln -s busybox "$WORK/bin/sh"
+if [[ -n "${PROBE_PRE_KMS_DIR:-}" ]]; then
+    [[ -f "$PROBE_PRE_KMS_DIR/run" ]] || { echo "missing PROBE_PRE_KMS_DIR/run" >&2; exit 2; }
+    cp -a -- "$PROBE_PRE_KMS_DIR" "$WORK/probe-pre-kms"
+fi
 if [[ "$KMS_PROBE" = "1" ]]; then
     gcc -O2 -Wall -Wextra -static -I/usr/include \
         -o "$WORK/bin/drm_kms_probe" scripts/drm_kms_probe.c
@@ -262,7 +271,7 @@ for module_path in "${MODULE_PATHS[@]}"; do
             fi
         done < <(modinfo -F firmware "$module_path" 2>/dev/null || true)
     fi
-    if [[ "$base" = "$DRIVER.ko.zst" && -n "$MODULE_ARGS" ]]; then
+    if [[ -n "$MODULE_ARGS" && ( "$base" = "$DRIVER.ko" || "$base" = "$DRIVER.ko."* ) ]]; then
         INIT_LINES+=("insmod /mods/$base $MODULE_ARGS || true")
     else
         INIT_LINES+=("insmod /mods/$base || true")
@@ -337,6 +346,14 @@ if [ "$FORCE_FB_MODE" = "1" ]; then
         sleep 1
     fi
 fi
+$( [ -n "${PROBE_PRE_KMS_DIR:-}" ] && cat <<'EOB'
+if ! /bin/sh /probe-pre-kms/run; then
+    echo "[probe] pre-kms hook failed"
+    echo b >/proc/sysrq-trigger
+    exit 1
+fi
+EOB
+)
 if [ "$KMS_PROBE" = "1" ]; then
     if [ -x /bin/drm_kms_probe ] && [ -e /dev/dri/card0 ]; then
         echo "[probe] starting kms probe"

@@ -16,8 +16,16 @@ REQUIRE_FLUSH="${REQUIRE_FLUSH:-0}"
 
 cd "$ROOT"
 
-mapfile -t OS_FILES < <(bash "$ROOT/scripts/os_files.sh")
-dotnet run --project compiler/fsc.fsproj -- --emit-pe "$EFI" "${OS_FILES[@]}"
+image="${B_PIN_EFI:-}"
+if [[ -n "$image${B_PIN_EFI_COMPILER:-}" ]]; then
+    [[ ${B_PIN_EFI_COMPILER:-} = rbt && -s "$image" ]] || {
+        echo "EFI BUILD FAILED: expected a pinned RBT EFI (B_PIN_EFI=${image:-unset})" >&2
+        exit 1
+    }
+else
+    image=$("$ROOT/tools/build/b" path efi)
+fi
+cp "$image" "$EFI"
 
 rm -rf "$ESP"
 mkdir -p "$ESP/EFI/BOOT"
@@ -36,14 +44,14 @@ if [[ "$REQUIRE_FLUSH" = "1" ]]; then
     WATCHER_ARGS+=(--require-flush)
 fi
 
+# Host-wide VM run slot: wait here (before any timer starts) until one of the
+# shared slots is free; held until this shell exits.  `tools/build/b status --vm`.
+if [[ -x "$ROOT/tools/build/b" ]]; then "$ROOT/tools/build/b" vm hold --pid "$BASHPID" --max "35" --tag "ivshmem $WORKDIR" || true; fi
 python3 scripts/fake_gpu_ivshmem_host.py "${WATCHER_ARGS[@]}" &
 WATCHER_PID=$!
 
 set +e
-# Host-wide VM run slot: wait here (before any timer starts) until one of the
-# shared slots is free; held until this shell exits.  `tools/build/b status --vm`.
-if [[ -x "$ROOT/tools/build/b" ]]; then "$ROOT/tools/build/b" vm hold --pid "$BASHPID" --max "35" --tag "ivshmem $WORKDIR" || true; fi
-timeout 35s qemu-system-x86_64 \
+timeout 35s "${QEMU_BIN:-qemu-system-x86_64}" \
     -global i440FX-pcihost.pci-hole64-size=0 \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
     -drive format=raw,file=fat:rw:"$ESP" \

@@ -1,0 +1,85 @@
+require machine
+
+fun check(ok, reason) { if !ok { throw reason } }
+fun status() = machine.readByte(64)
+
+fun spelling() {
+  var bytes = "".utf8(), i = 0
+  while i < 64 {
+    var c = machine.readByte(i)
+    if c == 0 { return bytes.utf8() }
+    bytes.u8(c)
+    i = i + 1
+  }
+  throw "unterminated interface spelling"
+}
+
+fun send(target, method, input, arg) {
+  if input == 1 { return machine(target, method, arg) }
+  var bytes = arg.utf8(), i = 0
+  check(bytes.size() > 0 && bytes.size() <= 64, "bad name length")
+  for c in bytes { machine.writeByte(i, c); i = i + 1 }
+  machine(target, method | 65536, i)
+}
+
+# Snapshot the methods, not the first receiver's ticket. A later shape
+# miss must still work if the first receiver has already been released.
+var interfaces = {=>}, negotiations = 0
+fun endpoint(handle) {
+  machine(handle, 0, -1)
+  check(status() == 0, "unknown endpoint")
+  var key = spelling()
+  if !interfaces.has(key) {
+    var slots = {=>}, ordinal = 0
+    while true {
+      var entry = machine(handle, 0, ordinal)
+      if status() == 2 { break }
+      check(status() == 0, "discovery failed")
+      slots[spelling()] = entry
+      ordinal = ordinal + 1
+    }
+    interfaces[key] = shape((name, setter) -> do {
+      if setter { throw "RPC setters are unsupported" }
+      if name == "release" { return target -> machine(target, 1, 0) }
+      if !slots.has(name) { throw "unknown RPC: " + name }
+      negotiations = negotiations + 1
+      var entry = slots[name], method = entry & 65535, input = (entry >> 16) & 255, output = (entry >> 24) & 255
+      check(method > 1 && (input == 1 || input == 2) && (output == 1 || output == 4 || output == 8), "unexpected RPC signature")
+      (target, arg) -> do {
+        var result = send(target, method, input, arg)
+        if status() != 0 { return null }
+        if output == 1 then result else endpoint(result)
+      }
+    })
+  }
+  interfaces[key].create(handle)
+}
+
+var root = endpoint(0), modules = root.resolve("modules")
+check(root.resolve("storage") eq null && status() == 5, "ambient authority")
+check(modules.load("counter") eq null && status() == 5, "managed code escaped")
+check(modules.open("missing") eq null && status() == 2, "missing module")
+var first = modules.open("counter"), second = modules.open("counter")
+fun add(counter, delta) = counter.add(delta)
+check(add(first, 17) == 17 && add(second, 9) == 9, "independent counters")
+var total = add(first, 25)
+check(total == 42 && second.add(0) == 9, "cached binding used wrong handle")
+check(first.release() == 0 && status() == 0, "release first")
+var i = 0
+while i < 70 {
+  var fresh = modules.open("counter")
+  check(add(fresh, -1) == -1 && status() == 0, "signed payload")
+  check(add(first, 1) eq null && status() == 1, "stale ticket")
+  check(fresh.release() == 0 && status() == 0, "release fresh")
+  i = i + 1
+}
+check(add(second, 1) == 10, "release affected another endpoint")
+check(second.release() == 0 && negotiations == 4, "expected one resolution per method")
+var image = modules.load("rbt.renderer"), worker = modules.open("rbt.renderer")
+check(modules.release() == 0 && status() == 0, "release registry")
+var pair = 0x20001020ff000000
+check(image.call(pair) == 0xff001020 && worker.blend(pair) == 0xff001020, "local/worker mismatch")
+check(image.release() == 0 && status() == 0, "release image")
+check(image.call(pair) eq null && worker.blend(0xff123456) == 0xff123456, "independent route")
+check(worker.release() == 0 && status() == 0, "close worker")
+total

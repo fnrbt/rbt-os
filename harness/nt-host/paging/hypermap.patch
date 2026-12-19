@@ -1,0 +1,16 @@
+--- hypermap.c
++++ hypermap.c
+@@ -97,7 +97,7 @@
+     //
+     // Blow away the mapping
+     //
+-    MiAddressToPte(Address)->u.Long = 0;
++    MI_ERASE_PTE(MiAddressToPte(Address));
+ 
+     //
+     // Release the hyperlock
+@@ -205,3 +205,3 @@
+     //
+-    RtlZeroMemory(PointerPte, NumberOfPages * sizeof(MMPTE));
++    RbtEraseRange(PointerPte, NumberOfPages);
+ }

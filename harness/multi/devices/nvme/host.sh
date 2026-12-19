@@ -17,4 +17,5 @@ dev_qemu_args() {
 dev_kmods() { echo nvme; }
 . "$DEV_HOOK_DIR/../_blk_common.sh" 2>/dev/null || . "$ROOT/harness/multi/devices/_blk_common.sh"
 dev_linux_check() { blk_linux_check nvme 'nvme.*(timeout|I/O error|failed|reset)'; }
-dev_os_check() { blk_os_check '\[NVME'; }
+dev_os_done() { echo '\[STOR\] DONE'; }
+dev_os_check() { blk_os_check '\[NVME' 'ns 1'; }

@@ -28,6 +28,7 @@ type DataPath(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, dma: IDmaPort,
     let txPn = Dictionary<struct (int * int), uint64>()
     let mutable rxDecrypted = 0L
     let mutable rxMicErr = 0L
+    let mutable rxDecMgmt = 0L
     let mutable txEncrypted = 0L
     let mutable onActivity : bool -> unit = ignore
     let mutable traceLeft = 60
@@ -362,6 +363,55 @@ type DataPath(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, dma: IDmaPort,
                             if wantTxs && pid > 0 then pushTxs wcid pid false rate tid seq 1 fixRate 0 20
                             pushFree wcid token false 1) |> ignore
 
+    /// Group-addressed RX key: the GTK lives in the WTBL entry of the transmitting BSS's
+    /// broadcast/multicast wcid (BSS_INFO BASIC bmc_wcid; mt7921 STA installs it on
+    /// mvif->sta.wcid = that entry), else on a wcid set up as CONNECTION_INFRA_BC.
+    let groupKey (frame: byte[]) (kid: int) : (int * byte[]) option =
+        let ta = frame.[10..15]
+        let viaBss =
+            fw.Bss |> Array.tryPick (fun b ->
+                if b.Active && b.BmcWlanIdx > 0 && Mac.eq b.Bssid ta then
+                    match keys.TryGetValue(struct (b.BmcWlanIdx, kid)) with
+                    | true, v -> Some v
+                    | _ -> None
+                else None)
+        match viaBss with
+        | Some v -> Some v
+        | None ->
+            keys |> Seq.tryFind (fun kv ->
+                let struct (wi, k) = kv.Key
+                k = kid && (match connType.TryGetValue wi with | true, ct -> ct &&& 0x20u <> 0u | _ -> false))
+            |> Option.map (fun kv -> kv.Value)
+
+    /// Plaintext of a received frame as the hardware decryptor sees it (WoWLAN pattern / magic
+    /// matching in the firmware): Some frame (unprotected as is, protected decrypted with the
+    /// protected bit cleared), None when it cannot be decrypted (no key, MIC failure).
+    let plainOf (frame: byte[]) (wcid: uint32) (addrType: uint32) : byte[] option =
+        let ftype = if frame.Length >= 24 then (int frame.[0] >>> 2) &&& 3 else 1
+        let prot = ftype <> 1 && frame.Length >= 24 && (int frame.[1] &&& 0x40) <> 0
+        if not prot then Some frame
+        else
+            let hl = Rxd.hdrLenOf frame
+            if frame.Length < hl + 8 then None
+            else
+                let kid = int (frame.[hl + 3] >>> 6) &&& 3
+                let entry =
+                    if addrType >= 2u then
+                        groupKey frame kid
+                    else
+                        match keys.TryGetValue(struct (int wcid, kid)) with
+                        | true, v -> Some v
+                        | _ -> None
+                match entry with
+                | None -> None
+                | Some (cipher, key) ->
+                    match openBody cipher frame.[.. hl - 1] frame.[hl ..] key with
+                    | Some (true, _, pt) ->
+                        let h = frame.[.. hl - 1]
+                        h.[1] <- h.[1] &&& 0xBFuy
+                        Some (Array.append h pt)
+                    | _ -> None
+
     // ------------------------------------------------------------------ RX
     // Header translation (WTBL HDR_TRANS) applies to individually addressed data only: the host
     // reports group-addressed frames against the vif's BC wcid, which has no station, and mac80211
@@ -387,10 +437,7 @@ type DataPath(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, dma: IDmaPort,
                 let group = addrType >= 2u
                 let entry =
                     if group then
-                        keys |> Seq.tryFind (fun kv ->
-                            let struct (wi, k) = kv.Key
-                            k = kid && (match connType.TryGetValue wi with | true, ct -> ct &&& 0x20u <> 0u | _ -> false))
-                        |> Option.map (fun kv -> kv.Value)
+                        groupKey frame kid
                     else
                         match keys.TryGetValue(struct (int wcid, kid)) with
                         | true, v -> Some v
@@ -410,6 +457,7 @@ type DataPath(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, dma: IDmaPort,
         | Some (-1, _, _, _) -> Some [||]                    // ICV/MIC error: dropped by the hardware
         | Some (cipher, kid, pn, pt) ->
             rxDecrypted <- rxDecrypted + 1L
+            if ftype = 0 then rxDecMgmt <- rxDecMgmt + 1L
             let plainFrame = Array.append frame.[.. hl - 1] pt
             let sec = secModeOf cipher
             match wtblByIdx (int wcid) with
@@ -436,6 +484,23 @@ type DataPath(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, dma: IDmaPort,
         else transmit pkt
 
     member _.RxData = rxData
+    member _.Plain(frame: byte[], wcid: uint32, addrType: uint32) = plainOf frame wcid addrType
+    /// Firmware-originated frame (offload responder) to the peer of `wcid`: protected with that
+    /// peer's pairwise TX key when one is installed, else returned as is.
+    member _.Protect(f: byte[], wcid: uint32) : byte[] =
+        let wi = int wcid
+        match txKeyId.TryGetValue wi with
+        | true, kid when keys.ContainsKey(struct (wi, kid)) ->
+            let cipher, key = keys.[struct (wi, kid)]
+            let hl = Rxd.hdrLenOf f
+            let hdr = f.[.. hl - 1]
+            hdr.[1] <- hdr.[1] ||| 0x40uy
+            let pn = txPn.[struct (wi, kid)] + 1UL
+            txPn.[struct (wi, kid)] <- pn
+            match seal cipher hdr f.[hl ..] key pn kid with
+            | Some body -> txEncrypted <- txEncrypted + 1L; Array.append hdr body
+            | None -> lint ($"firmware TX with {cipherName cipher}: not modelled, sent in the clear"); f
+        | _ -> f
     member _.OnActivity with get () = onActivity and set v = onActivity <- v
 
     member _.OnUni(c: McuCmd) : bool =
@@ -448,4 +513,4 @@ type DataPath(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, dma: IDmaPort,
         peers.Clear(); Array.Clear(txSeq, 0, txSeq.Length)
         keys.Clear(); txKeyId.Clear(); txPn.Clear(); connType.Clear(); peerNss.Clear()
     member _.Summary() =
-        $"data tx={txPkts} tx_bad={txBad} tx_enc={txEncrypted} txs={txs} tx_free={frees} rx_8023={rxTrans} rx_dec={rxDecrypted} rx_micerr={rxMicErr}"
+        $"data tx={txPkts} tx_bad={txBad} tx_enc={txEncrypted} txs={txs} tx_free={frees} rx_8023={rxTrans} rx_dec={rxDecrypted} rx_micerr={rxMicErr} rx_dec_mgmt={rxDecMgmt}"

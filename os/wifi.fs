@@ -1,0 +1,433 @@
+[<AutoOpen>]
+module Wifi
+
+// ============================================================================
+// OS Wi-Fi class interface (track WF).  Chip-agnostic contract between:
+//   * chip driver procs   (iwl.fs: Intel AX211, mt7922.fs: MediaTek MT7922)
+//   * the 802.11 layer    (wlan.fs: scan cache, BSS selection, auth/assoc
+//                          state machine, key install, power-save policy)
+//   * the supplicant      (wpa.fs: WPA2-PSK 4-way, WPA3-SAE group 19, PMF)
+//   * user API clients    (wifitest.fs, a shell, ...)
+// Procs share only bound endpoints and ownership-transferred buffers. Every
+// message is a buf: an 8-byte header (kind | size << 16 | hash << 32, hash 0
+// until K's [<Message(kind)>] lands) then a [<Struct; RawOverlay>] body at +8, then a
+// variable tail (frame / SSID / key bytes) at wfTail.  Kind range 0x0E00-
+// 0x0EFF (docs/globals-design.md registry).  A handle written to a ring moves
+// its reference to the reader, which releases it.
+//
+// Data frames never pass through here: each driver registers a netdev
+// (netdev.fs, ndKindWifi) and exchanges 802.3 frames with the one network
+// stack; it reports LINK up only once wlan says the port is authorized.
+// EAPOL (0x888E) is diverted by the driver to wlan (WfRxEapol), and wlan to
+// the supplicant.  Management frames are 802.11 both ways (WfRxMgmt /
+// WfTxMgmt).  Both chips are soft-MAC with firmware offloads, so the hw-ops
+// below are mac80211-shaped (see X2's notes, WIFI_CLASS_API): scan, join
+// (channel + BSS context + AP station before auth), assoc state, keys, port,
+// leave, power save.  Nothing here is shaped around one chip.
+// ============================================================================
+
+let wfTail = 128                 // variable data starts here in every message
+let wfMaxTail = 2048
+
+// ---------------------------------------------------------------- kinds
+// wlan -> driver (cmd ring)
+let wfkScan = 0x0E01
+let wfkScanAbort = 0x0E02
+let wfkJoin = 0x0E03
+let wfkTxMgmt = 0x0E04
+let wfkAssoc = 0x0E05
+let wfkSetKey = 0x0E06
+let wfkPort = 0x0E07
+let wfkLeave = 0x0E08
+let wfkPs = 0x0E09
+let wfkTxEapol = 0x0E0A
+// driver -> its station (on the wired event endpoint)
+let wfkRegister = 0x0E40
+let wfkDone = 0x0E41
+let wfkRxMgmt = 0x0E42
+let wfkRxEapol = 0x0E43
+let wfkScanDone = 0x0E44
+let wfkTxStatus = 0x0E45
+let wfkBeaconLoss = 0x0E46
+let wfkRfkill = 0x0E47
+// wlan <-> supplicant
+let wskStart = 0x0E80
+let wskSaeRx = 0x0E81
+let wskSaeTx = 0x0E82
+let wskSaeDone = 0x0E83
+let wskEapolRx = 0x0E84
+let wskEapolTx = 0x0E85
+let wskSetKey = 0x0E86
+let wskDone = 0x0E87
+let wskStop = 0x0E88
+// user API (client <-> wlan)
+let wukScan = 0x0EC1
+let wukBss = 0x0EC2
+let wukScanEnd = 0x0EC3
+let wukConnect = 0x0EC4
+let wukDisconnect = 0x0EC5
+let wukStatus = 0x0EC6
+let wukPs = 0x0EC7             // reply status 95: power save unsupported
+let wukEvent = 0x0EC8
+
+// chip kinds
+let wfChipIwl = 1
+let wfChipMt = 2
+// capability bits (WfRegister.caps)
+let wfCapBand2 = 1
+let wfCapBand5 = 2
+let wfCapBand6 = 4
+let wfCapPmf = 8
+let wfCapHwCrypto = 16           // CCMP in hardware (both chips)
+let wfCapFwBeaconLoss = 32       // firmware reports beacon loss
+let wfCapPs = 64                 // firmware power save
+// bands (as 802.11 operating bands)
+let wfBand2 = 0
+let wfBand5 = 1
+let wfBand6 = 2
+// security (user API and BSS entries)
+let wfSecOpen = 0
+let wfSecWpa2 = 1
+let wfSecWpa3 = 2
+// cipher suites (WfSetKey.cipher): 802.11 suite types
+let wfCipherCcmp = 4
+let wfCipherBipCmac = 6
+let wfCipherGcmp = 8
+// key flags
+let wfKeyPairwise = 1
+let wfKeyGroup = 2
+let wfKeyIgtk = 4
+let wfKeyDel = 8
+// connection states (wukStatus / wukEvent)
+let wfStIdle = 0
+let wfStScanning = 1
+let wfStAuth = 2
+let wfStAssoc = 3
+let wfStHandshake = 4
+let wfStConnected = 5
+let wfStRfkill = 6
+
+// ---------------------------------------------------------------- messages
+// Bodies at +8 of the buf (structAt (wfBody h)).  Fields: scalars only.
+
+[<Struct; RawOverlay>]
+type WfRegister = {
+    mutable chip: int
+    mutable caps: int
+    mutable macLo: int           // MAC bytes 0..3 (byte 0 lowest)
+    mutable macHi: int           // bytes 4..5
+    mutable rfkill: int          // 1 = hardware rfkill asserted at registration
+}
+
+// Scan: tail = SSID (directed probe) when ssidLen > 0
+[<Struct; RawOverlay>]
+type WfScan = {
+    mutable cookie: int
+    mutable bands: int           // wfCapBand* mask
+    mutable passive: int
+    mutable ssidLen: int
+}
+
+[<Struct; RawOverlay>]
+type WfCookie = {
+    mutable cookie: int
+    mutable arg: int
+}
+
+// Join: before authentication.  The driver sets up the channel, the BSS
+// (MAC/link) context and the AP station, and protects the session so the
+// auth/assoc exchange can happen.
+[<Struct; RawOverlay>]
+type WfJoin = {
+    mutable cookie: int
+    mutable band: int
+    mutable chan: int
+    mutable beaconInt: int
+    mutable bssidLo: int
+    mutable bssidHi: int
+    mutable dtim: int
+    mutable mfp: int
+}
+
+// Management frame TX: tail = 802.11 frame (header + body, no FCS)
+[<Struct; RawOverlay>]
+type WfTxMgmt = {
+    mutable cookie: int
+    mutable len: int
+    mutable noAck: int
+    mutable protect: int         // 1 = robust frame to protect (PMF, needs keys)
+}
+
+[<Struct; RawOverlay>]
+type WfAssoc = {
+    mutable cookie: int
+    mutable assoc: int           // 1 associated, 0 not
+    mutable aid: int
+    mutable qos: int
+    mutable dtim: int
+    mutable beaconInt: int
+    mutable mfp: int
+    mutable ht: int
+}
+
+// Key install: tail = key bytes
+[<Struct; RawOverlay>]
+type WfSetKey = {
+    mutable cookie: int
+    mutable cipher: int
+    mutable keyIdx: int
+    mutable flags: int           // wfKey*
+    mutable keyLen: int
+    mutable pad0: int
+    mutable rsc: int64           // receive sequence counter (group keys)
+}
+
+// Completion of any hw-op
+[<Struct; RawOverlay>]
+type WfDone = {
+    mutable cookie: int
+    mutable op: int              // kind of the request
+    mutable status: int          // 0 ok
+    mutable arg: int
+}
+
+// Received management frame: tail = 802.11 frame
+[<Struct; RawOverlay>]
+type WfRxMgmt = {
+    mutable band: int
+    mutable chan: int
+    mutable rssi: int            // dBm
+    mutable len: int
+    mutable flags: int           // 1 = decrypted (robust mgmt)
+    mutable pad0: int
+    mutable tsf: int64
+}
+
+// EAPOL frame both ways: tail = 802.3 frame
+[<Struct; RawOverlay>]
+type WfEapol = {
+    mutable cookie: int
+    mutable len: int
+}
+
+[<Struct; RawOverlay>]
+type WfEvent = {
+    mutable code: int
+    mutable arg: int
+}
+
+// supplicant start: tail = passphrase | SSID | AP RSNE | own RSNE (lengths below)
+[<Struct; RawOverlay>]
+type WsStart = {
+    mutable attempt: int
+    mutable akm: int             // 2 PSK, 8 SAE
+    mutable mfp: int             // 0 off, 1 capable, 2 required
+    mutable pwLen: int
+    mutable ssidLen: int
+    mutable apRsneLen: int
+    mutable ownRsneLen: int
+    mutable pad0: int
+    mutable ownLo: int
+    mutable ownHi: int
+    mutable bssidLo: int
+    mutable bssidHi: int
+    mutable h2e: int             // 1 = use SAE hash-to-element
+    mutable pad1: int
+}
+
+// supplicant frames (SAE auth bodies, EAPOL bodies): tail = data
+[<Struct; RawOverlay>]
+type WsData = {
+    mutable attempt: int
+    mutable len: int
+    mutable status: int
+    mutable seq: int             // SAE transaction / status
+}
+
+[<Struct; RawOverlay>]
+type WsKey = {
+    mutable attempt: int
+    mutable cipher: int
+    mutable keyIdx: int
+    mutable flags: int
+    mutable keyLen: int
+    mutable pad0: int
+    mutable rsc: int64
+}
+
+// user API request/reply: tail = SSID then passphrase (connect), SSID (BSS)
+[<Struct; RawOverlay>]
+type WuMsg = {
+    mutable op: int
+    mutable status: int
+    mutable state: int
+    mutable sec: int
+    mutable ssidLen: int
+    mutable pwLen: int
+    mutable chan: int
+    mutable band: int
+    mutable rssi: int
+    mutable bssidLo: int
+    mutable bssidHi: int
+    mutable arg: int
+    mutable arg2: int
+}
+
+// ---------------------------------------------------------------- buf helpers
+let wfMsgAlloc (kind: int) (tailBytes: int) =
+    let h = if tailBytes < 0 || tailBytes > wfMaxTail then 0 else bufAlloc (wfTail + tailBytes)
+    if h > 0 then
+        let a = bufAddrPtr h
+        kZero a (wfTail * 1<bytes>)
+        kWr64 a 0<bytes> (int64 (kind ||| ((wfTail + tailBytes) <<< 16)))
+        bufSetLen h (wfTail + tailBytes)
+    h
+let wfKind (h: int) = int (kRd64 (bufAddrPtr h) 0<bytes>) &&& 0xFFFF
+let wfBody (h: int) : KPtr = kAdd (bufAddrPtr h) 8<bytes>
+let wfTailAddr (h: int) : KPtr = kAdd (bufAddrPtr h) (wfTail * 1<bytes>)
+let wfValid (h: int) =
+    let len = bufLen h
+    len >= wfTail && len <= wfTail + wfMaxTail && bufIsContig h = 1 &&
+    ((kRd64 (bufAddrPtr h) 0<bytes> >>> 16) &&& 0xFFFFL) = int64 len
+let wfFits (h: int) (len: int) = len >= 0 && len <= bufLen h - wfTail
+
+// Consume the sender's buffer. First bind ownership to the live reader of
+// this endpoint, then enqueue only if that exact reader is still attached.
+let wfSend (tx: SendEndpoint) (h: int) =
+    let serial = endpointReceiverForSend tx
+    if serial <= 0 || bufGiveTo h serial <> 1 then
+        bufRelease h
+        0
+    elif endpointTrySendTo tx serial h = 1 then 1
+    else
+        bufCancelGrant h serial
+        0
+
+let wfTake (rx: RecvEndpoint) (h: int) =
+    h > 0 && bufTakeFrom h (endpointSenderForRecv rx) = 1
+
+// ---------------------------------------------------------------- bytes
+let rd8 (a: KPtr) = kRd8 a 0<bytes>
+let rd16le (a: KPtr) = kRd16 a 0<bytes>
+let rd32le (a: KPtr) = kRd32 a 0<bytes>
+let rd16be (a: KPtr) = (rd8 a <<< 8) ||| rd8 (kAdd a 1<bytes>)
+let wr16be (a: KPtr) (v: int) =
+    kWr8 a 0<bytes> ((v >>> 8) &&& 0xFF)
+    kWr8 a 1<bytes> (v &&& 0xFF)
+let wr16le (a: KPtr) (v: int) = kWr16 a 0<bytes> v
+let wr32le (a: KPtr) (v: int) = kWr32 a 0<bytes> v
+let bytesEq (a: KPtr) (b: KPtr) (n: int) =
+    let mutable ok = 1
+    let mutable i = 0
+    while i < n && ok = 1 do
+        if kRd8 a (i * 1<bytes>) <> kRd8 b (i * 1<bytes>) then ok <- 0
+        i <- i + 1
+    ok
+let macLoAt (a: KPtr) = rd32le a
+let macHiAt (a: KPtr) = rd16le (kAdd a 4<bytes>)
+let macPut (a: KPtr) (lo: int) (hi: int) =
+    wr32le a lo
+    wr16le (kAdd a 4<bytes>) hi
+let putMac (lo: int) (hi: int) =
+    let mutable i = 0
+    while i < 6 do
+        let b = if i < 4 then (lo >>> (8 * i)) &&& 0xFF else (hi >>> (8 * (i - 4))) &&& 0xFF
+        putx8 b
+        if i < 5 then putc 58
+        i <- i + 1
+let putBytesStr (a: KPtr) (n: int) =
+    let mutable i = 0
+    while i < n do
+        let c = kRd8 a (i * 1<bytes>)
+        putc (if c >= 32 && c < 127 then c else 63)
+        i <- i + 1
+
+// 32-bit signal values are represented as signed ints.
+let wfSx32 (v: int) = sx32 (int64 v)
+// Yielding sleep (delayUs spins and starves the other native procs on -smp 1)
+let wfSleepMs (ms: int) = syncUntil Never (deadlineInMs (int64 ms * 1L<ms>)) |> ignore
+
+// Explicit hardware boot resource. Only the composer enumerates PCI or enables
+// the function; drivers are given its mapped register window and IRQ wait slot.
+type WfRadioResource = {
+    Bar: MmioBase
+    Irq: IrqWait
+    Msi: bool
+    Bdf: int
+    DeviceId: int
+}
+
+type WfDriverPorts = {
+    Radio: WfRadioResource
+    Commands: RecvEndpoint
+    Events: SendEndpoint
+    Firmware: FwPort
+    Network: NdPort
+}
+
+let wfDrvRegister (events: SendEndpoint) (chip: int) (caps: int) (macLo: int) (macHi: int) (rfkill: int) =
+    let h = wfMsgAlloc wfkRegister 0
+    if h <= 0 then 0
+    else
+        let mutable m = kStruct<WfRegister> (wfBody h)
+        m.chip <- chip
+        m.caps <- caps
+        m.macLo <- macLo
+        m.macHi <- macHi
+        m.rfkill <- rfkill
+        wfSend events h
+
+let wfDrvDone (evtRing: SendEndpoint) (cookie: int) (op: int) (status: int) (arg: int) =
+    let h = wfMsgAlloc wfkDone 0
+    if h > 0 then
+        let mutable m = kStruct<WfDone> (wfBody h)
+        m.cookie <- cookie
+        m.op <- op
+        m.status <- status
+        m.arg <- arg
+        wfSend evtRing h |> ignore
+
+let wfDrvEvent (evtRing: SendEndpoint) (kind: int) (code: int) (arg: int) =
+    let h = wfMsgAlloc kind 0
+    if h > 0 then
+        let mutable m = kStruct<WfEvent> (wfBody h)
+        m.code <- code
+        m.arg <- arg
+        wfSend evtRing h |> ignore
+
+// ---------------------------------------------------------------- 802.11 bits
+let fcProbeReq = 0x40
+let fcProbeResp = 0x50
+let fcBeacon = 0x80
+let fcAuth = 0xB0
+let fcDeauth = 0xC0
+let fcDisassoc = 0xA0
+let fcAssocReq = 0x00
+let fcAssocResp = 0x10
+let fcReassocResp = 0x30
+let fcAction = 0xD0
+let ieSsid = 0
+let ieRates = 1
+let ieDs = 3
+let ieTim = 5
+let ieCountry = 7
+let ieHtCap = 45
+let ieRsn = 48
+let ieExtRates = 50
+let ieHtOper = 61
+let ieRsnx = 244
+let ieExt = 255
+
+// Find IE id in [p, p+len): address of the element (id byte) or 0
+let ieFind (p: KPtr) (len: int) (id: int) : KPtr =
+    let mutable o = 0
+    let mutable r = kptrNull
+    while kIsNull r && o + 2 <= len do
+        let l = kRd8 p ((o + 1) * 1<bytes>)
+        if o + 2 + l > len then o <- len
+        elif kRd8 p (o * 1<bytes>) = id then r <- kAdd p (o * 1<bytes>)
+        else o <- o + 2 + l
+    r
+
+let llcSnapOk (p: KPtr) =
+    if kRd8 p 0<bytes> = 0xAA && kRd8 p 1<bytes> = 0xAA && kRd8 p 2<bytes> = 3 && kRd8 p 3<bytes> = 0 && kRd8 p 4<bytes> = 0 && kRd8 p 5<bytes> = 0 then 1 else 0

@@ -1,65 +1,116 @@
 module Win
 
-// Drain pending window messages (kept in its own function to avoid nested loops).
-let pump (msgPtr: int) : unit =
-    let mutable go = true
-    while go do
-        let got = win32Call5 W32_PeekMessageA msgPtr 0 0 0 1
-        if got = 0 then go <- false
-        else
-            let _ = win32Call1 W32_TranslateMessage msgPtr
-            let _ = win32Call1 W32_DispatchMessageA msgPtr
-            ()
+open System
+open System.Runtime.InteropServices
+open System.Threading
 
-let fillRect (hdc: int) (l: int) (t: int) (r: int) (b: int) (color: int) : unit =
-    let sc = win32Scratch ()
-    ptrWrite32 (sc + 128) l
-    ptrWrite32 (sc + 132) t
-    ptrWrite32 (sc + 136) r
-    ptrWrite32 (sc + 140) b
-    let br = win32Call1 W32_CreateSolidBrush color
-    let _ = win32Call3 W32_FillRect hdc (sc + 128) br
-    let _ = win32Call1 W32_DeleteObject br
-    ()
+[<UnmanagedFunctionPointer(CallingConvention.Winapi)>]
+type WndProc = delegate of nativeint * uint32 * nativeint * nativeint -> nativeint
 
-let drawText (hdc: int) (x: int) (y: int) (s: string) : unit =
-    let _ = win32Call2 W32_SetBkMode hdc 1
-    let _ = win32Call2 W32_SetTextColor hdc 0x00F0F0F0
-    let _ = win32Call5 W32_TextOutA hdc x y (strData s) (String.length s)
-    ()
+[<Struct; StructLayout(LayoutKind.Sequential)>]
+type WndClass =
+    val mutable style: uint32
+    val mutable wndProc: nativeint
+    val mutable clsExtra: int
+    val mutable wndExtra: int
+    val mutable instance: nativeint
+    val mutable icon: nativeint
+    val mutable cursor: nativeint
+    val mutable background: nativeint
+    val mutable menuName: nativeint
+    val mutable className: nativeint
 
-let sc = win32Scratch ()
-let hInst = win32Call1 W32_GetModuleHandleA 0
+[<Struct; StructLayout(LayoutKind.Sequential)>]
+type Msg =
+    val mutable hwnd: nativeint
+    val mutable message: uint32
+    val mutable wparam: nativeint
+    val mutable lparam: nativeint
+    val mutable time: uint32
+    val mutable x: int
+    val mutable y: int
+    val mutable privateData: uint32
 
-// WNDCLASSA at scratch+0
-let bg = win32Call1 W32_CreateSolidBrush 0x00201810
-ptrWrite32 (sc + 0) 0
-ptrWrite32 (sc + 4) (win32IatPtr W32_DefWindowProcA)
-ptrWrite32 (sc + 8) 0
-ptrWrite32 (sc + 12) 0
-ptrWrite32 (sc + 16) hInst
-ptrWrite32 (sc + 20) 0
-ptrWrite32 (sc + 24) 0
-ptrWrite32 (sc + 28) bg
-ptrWrite32 (sc + 32) 0
-ptrWrite32 (sc + 36) (strData "fscwin")
-let _ = win32Call1 W32_RegisterClassA sc
+[<Struct; StructLayout(LayoutKind.Sequential)>]
+type Rect =
+    val mutable left: int
+    val mutable top: int
+    val mutable right: int
+    val mutable bottom: int
 
-let style = 0x10CF0000   // WS_OVERLAPPEDWINDOW | WS_VISIBLE
-let hwnd = win32Call12 W32_CreateWindowExA 0 (strData "fscwin") (strData "fsc-compiled x86 window") style 140 120 660 480 0 0 hInst 0
-let _ = win32Call2 W32_ShowWindow hwnd 5
-let _ = win32Call1 W32_UpdateWindow hwnd
+[<DllImport("kernel32.dll", CharSet = CharSet.Unicode)>]
+extern nativeint GetModuleHandleW(string name)
+[<DllImport("user32.dll", CharSet = CharSet.Unicode)>]
+extern nativeint DefWindowProcW(nativeint hwnd, uint32 msg, nativeint wp, nativeint lp)
+[<DllImport("user32.dll", CharSet = CharSet.Unicode)>]
+extern uint16 RegisterClassW(WndClass& cls)
+[<DllImport("user32.dll", CharSet = CharSet.Unicode)>]
+extern nativeint CreateWindowExW(uint32 exStyle, string cls, string title, uint32 style, int x, int y, int width, int height, nativeint parent, nativeint menu, nativeint instance, nativeint param)
+[<DllImport("user32.dll")>]
+extern bool ShowWindow(nativeint hwnd, int cmd)
+[<DllImport("user32.dll")>]
+extern bool UpdateWindow(nativeint hwnd)
+[<DllImport("user32.dll", CharSet = CharSet.Unicode)>]
+extern bool PeekMessageW(Msg& msg, nativeint hwnd, uint32 min, uint32 max, uint32 remove)
+[<DllImport("user32.dll")>]
+extern bool TranslateMessage(Msg& msg)
+[<DllImport("user32.dll", CharSet = CharSet.Unicode)>]
+extern nativeint DispatchMessageW(Msg& msg)
+[<DllImport("user32.dll")>]
+extern nativeint GetDC(nativeint hwnd)
+[<DllImport("user32.dll")>]
+extern int ReleaseDC(nativeint hwnd, nativeint dc)
+[<DllImport("user32.dll")>]
+extern int FillRect(nativeint dc, Rect& rect, nativeint brush)
+[<DllImport("gdi32.dll")>]
+extern nativeint CreateSolidBrush(uint32 color)
+[<DllImport("gdi32.dll")>]
+extern bool DeleteObject(nativeint obj)
+[<DllImport("gdi32.dll")>]
+extern int SetBkMode(nativeint dc, int mode)
+[<DllImport("gdi32.dll")>]
+extern uint32 SetTextColor(nativeint dc, uint32 color)
+[<DllImport("gdi32.dll", CharSet = CharSet.Unicode)>]
+extern bool TextOutW(nativeint dc, int x, int y, string text, int length)
 
-let mutable i = 0
-while i < 160 do
-    pump (sc + 64)
-    let hdc = win32Call1 W32_GetDC hwnd
-    fillRect hdc 30 30 300 130 0x00C04020
-    fillRect hdc 320 30 610 130 0x002080D0
-    let x = 30 + (i % 80) * 5
-    fillRect hdc x 180 (x + 120) 300 0x0030C060
-    drawText hdc 40 350 "Hello from F# compiled straight to a 32-bit PE."
-    drawText hdc 40 380 "GDI rectangles drawn via user32 + gdi32 imports."
-    let _ = win32Call2 W32_ReleaseDC hwnd hdc
-    let _ = win32Sleep 30
-    i <- i + 1
+let fillRect dc l t r b color =
+    let mutable rect = Rect(left = l, top = t, right = r, bottom = b)
+    let brush = CreateSolidBrush(color)
+    FillRect(dc, &rect, brush) |> ignore
+    DeleteObject(brush) |> ignore
+
+let drawText dc x y (text: string) =
+    SetBkMode(dc, 1) |> ignore
+    SetTextColor(dc, 0x00F0F0F0u) |> ignore
+    TextOutW(dc, x, y, text, text.Length) |> ignore
+
+[<STAThread; EntryPoint>]
+let main _ =
+    let instance = GetModuleHandleW(null)
+    let proc = WndProc(fun hwnd msg wp lp -> DefWindowProcW(hwnd, msg, wp, lp))
+    let className = Marshal.StringToHGlobalUni("fsharpwin")
+    let mutable cls = WndClass(wndProc = Marshal.GetFunctionPointerForDelegate(proc), instance = instance,
+                               background = CreateSolidBrush(0x00201810u), className = className)
+    let registered = RegisterClassW(&cls)
+    Marshal.FreeHGlobal(className)
+    if registered = 0us then failwith "RegisterClassW failed"
+    let hwnd = CreateWindowExW(0u, "fsharpwin", "F# window", 0x10CF0000u, 140, 120, 660, 480, 0n, 0n, instance, 0n)
+    if hwnd = 0n then failwith "CreateWindowExW failed"
+    ShowWindow(hwnd, 5) |> ignore
+    UpdateWindow(hwnd) |> ignore
+    let mutable msg = Unchecked.defaultof<Msg>
+    for i in 0 .. 159 do
+        while PeekMessageW(&msg, 0n, 0u, 0u, 1u) do
+            TranslateMessage(&msg) |> ignore
+            DispatchMessageW(&msg) |> ignore
+        let dc = GetDC(hwnd)
+        fillRect dc 30 30 300 130 0x00C04020u
+        fillRect dc 320 30 610 130 0x002080D0u
+        let x = 30 + (i % 80) * 5
+        fillRect dc x 180 (x + 120) 300 0x0030C060u
+        drawText dc 40 350 "Hello from F# on .NET."
+        drawText dc 40 380 "GDI rectangles drawn via user32 + gdi32 imports."
+        ReleaseDC(hwnd, dc) |> ignore
+        Thread.Sleep(30)
+    GC.KeepAlive(proc)
+    0

@@ -98,7 +98,11 @@ type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> str
         trans.RaiseHw Csr.HW_ALIVE
         this.Notify(Grp.LEGACY, 1, w.ToArray())
 
-    member this.Stop() = alive <- false
+    /// Run when the firmware stops (device reset / power down): its RAM state is gone.
+    member val StopHooks = System.Collections.Generic.List<unit -> unit>()
+    member this.Stop() =
+        alive <- false
+        for h in this.StopHooks do h ()
 
     member this.Doorbell(v: uint32) =
         if v &&& Prph.DOORBELL_PNVM <> 0u then

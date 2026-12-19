@@ -7,21 +7,17 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-ESP_DIR="$SCRIPT_DIR/esp"
+source "$SCRIPT_DIR/../scripts/interactive_efi.sh"
 source "$SCRIPT_DIR/../scripts/hostfiles.sh"   # pinned OVMF (b run)
 OVMF="$OVMF_CODE"
 
-if [ ! -f "$ESP_DIR/EFI/BOOT/BOOTX64.EFI" ]; then
-    echo "Error: BOOTX64.EFI not found. Run from repo root:"
-    echo "  dotnet run --project compiler -- --emit-pe os/esp/EFI/BOOT/BOOTX64.EFI $(bash "$SCRIPT_DIR/../scripts/os_files.sh" | tr '\n' ' ')"
-    exit 1
-fi
+stage_interactive_efi "$SCRIPT_DIR/.."
 
 echo "Booting fsc OS with GTK display (serial on stdio)..."
 echo "Press Ctrl-A X to exit QEMU (terminal), or close the window."
 echo "---"
 
-qemu-system-x86_64 \
+"$SCRIPT_DIR/../tools/build/b" vm -- qemu-system-x86_64 \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
     -drive format=raw,file=fat:rw:"$ESP_DIR" \
     -smp 1 -m 256 \

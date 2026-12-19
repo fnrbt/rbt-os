@@ -2,21 +2,14 @@
 module GpuAmd
 
 // ============================================================================
-// AMD RDNA GPU backend (stub)
+// AMD display fallback. The generic PCI probe handles synthetic FSGP devices
+// before selecting this backend. Native AMD modesetting is not implemented.
 // ============================================================================
 
-let mutable amdBar0 = 0
-
-// Bind AMD GPU backend
 let amdGpuBind () =
-    amdBar0 <- gpuPciBar0
-    pciEnableMemoryBusMaster gpuPciBus gpuPciDev gpuPciFunc
-    putS "[GPU-AMD] Bound bar0="
-    putx32 amdBar0
-    nl ()
-    let fake = fakeGpuTryBind "AMD" amdBar0
-    if fake = 0 && gpuFbAddr <> 0 then
+    if kIsNull (gpuFbK ()) then
+        putS "[GPU-AMD] No firmware framebuffer; AMD modesetting unavailable\n"
+    else
         putS "[GPU-AMD] Using GOP framebuffer\n"
         gpuReady <- 1
 
-gpuBindAmd <- fun () -> amdGpuBind ()

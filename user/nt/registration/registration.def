@@ -1,0 +1,20 @@
+LIBRARY registration.dll
+EXPORTS
+    KeAddSystemServiceTable
+    KeRemoveSystemServiceTable
+    PsEstablishWin32Callouts
+    KeServiceDescriptorTableShadow DATA
+    PspW32ProcessCallout DATA
+    PspW32ThreadCallout DATA
+    PspW32JobCallout DATA
+    ExpWindowStationObjectParse DATA
+    ExpWindowStationObjectDelete DATA
+    ExpWindowStationObjectOkToClose DATA
+    ExpDesktopObjectOkToClose DATA
+    ExpDesktopObjectDelete DATA
+    ExpDesktopObjectOpen DATA
+    ExpDesktopObjectClose DATA
+    PopEventCallout DATA
+    KeGdiFlushUserBatch DATA
+    ExWindowStationObjectType DATA
+    ExDesktopObjectType DATA

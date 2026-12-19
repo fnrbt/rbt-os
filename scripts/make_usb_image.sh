@@ -7,10 +7,9 @@
 #
 # usage: scripts/make_usb_image.sh [-o OUT.img] [-e BOOTX64.EFI] [-s SIZE_MiB]
 #   -o  output image            (default: fsc-usb.img)
-#   -e  existing EFI binary     (default: build the OS with the repo compiler)
+#   -e  existing EFI binary     (default: use the build service's RBT EFI)
 #   -s  image size in MiB       (default: 128; ESP = image minus 2 MiB of GPT)
-#   FSC=/path/to/fsc            compiler used when building (default: repo's)
-#   OS_FILES="..."              source list override (default: the standard one)
+#   OS_FILES="..."              build this source list instead of os/files.txt
 #
 # No root, no loop devices: sgdisk/sfdisk write the GPT, mkfs.fat --offset
 # formats the partition in place, mtools copy the file in.
@@ -39,22 +38,20 @@ for t in mkfs.fat mcopy mmd; do
     command -v "$t" >/dev/null || { echo "missing tool: $t (dosfstools / mtools)" >&2; exit 2; }
 done
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/fsc-usb.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
-
 if [[ -z "$EFI" ]]; then
-    FSC="${FSC:-$ROOT/bin/Debug/net10.0/fsc}"
-    # default list: os/files.txt (kept in one place)
-    if [[ -z "${OS_FILES:-}" ]]; then
-        OS_FILES="$(bash "$ROOT/scripts/os_files.sh" | tr '\n' ' ')"
+    if [[ -n "${OS_FILES:-}" ]]; then
+        read -r -d '' -a sources <<<"$OS_FILES" || true
+        ((${#sources[@]})) || { echo "OS_FILES is empty" >&2; exit 2; }
+        EFI=$("$ROOT/tools/build/b" path efi --files "${sources[@]}")
+    elif [[ -n "${B_PIN_EFI:-}${B_PIN_EFI_COMPILER:-}" ]]; then
+        [[ ${B_PIN_EFI_COMPILER:-} = rbt ]] || {
+            echo "Expected a pinned RBT EFI (B_PIN_EFI_COMPILER=${B_PIN_EFI_COMPILER:-unset})" >&2
+            exit 1
+        }
+        EFI=${B_PIN_EFI:-}
+    else
+        EFI=$("$ROOT/tools/build/b" path efi)
     fi
-    [[ -n "$OS_FILES" ]] || { echo "could not read the OS file list (os/files.txt)" >&2; exit 1; }
-    EFI="$WORK/BOOTX64.EFI"
-    echo "building OS with $FSC ..."
-    # shellcheck disable=SC2086
-    (cd "$ROOT" && "$FSC" --emit-pe "$EFI" $OS_FILES) >"$WORK/build.log" 2>&1 \
-        || { tail -20 "$WORK/build.log"; exit 1; }
-    tail -1 "$WORK/build.log"
 fi
 [[ -s "$EFI" ]] || { echo "no EFI binary at $EFI" >&2; exit 1; }
 

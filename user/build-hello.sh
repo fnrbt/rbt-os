@@ -1,27 +1,25 @@
 #!/bin/bash
-# Compile hello.c into an ELF for ring-3 execution, then dump the bytes into
-# an F# array literal for the kernel to embed.
-set -e
+# Build the two ring-3 programs and embed them in the kernel's blob module.
+set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
-# User VA the OS maps ring-3 code at (matches umUserVaBase in os/usermode.fs).
+# Match umUserWindowBase. The worker ELF is an intermediate; only its
+# embedded copy is needed by the OS.
 USER_VA=0x8000000000
+work=$(mktemp -d "$SCRIPT_DIR/.build-hello.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+export TMPDIR="$work"
 
-clang \
-    -ffreestanding -nostdlib -fno-pic -fno-stack-protector \
-    -mcmodel=large -mno-red-zone \
-    -static \
-    -Wl,--build-id=none -Wl,--image-base=$USER_VA -Wl,-e_start \
-    -O2 \
-    -o hello.elf hello.c
+for name in hello worker; do
+    clang \
+        -ffreestanding -nostdlib -fno-pic -fno-stack-protector \
+        -mcmodel=large -mno-red-zone -static -O2 -Wall -Wextra -Werror \
+        -Wl,--build-id=none,-Ttext-segment="$USER_VA",-z,separate-code,-e,_start,-s \
+        -o "$work/$name.elf" "$name.c"
+done
 
-# Strip section headers / symbols / debug to keep the embedded blob small.
-strip --strip-all hello.elf 2>/dev/null || true
-
-# Generate os/user_blobs.fs with the ELF bytes as an int[] literal.
-python3 emit-blob.py hello.elf > "$SCRIPT_DIR/../os/user_blobs.fs"
-
-ls -l hello.elf
-echo "Wrote os/user_blobs.fs"
+python3 emit-blob.py "$work/hello.elf" "$work/worker.elf" > "$work/user_blobs.fs"
+mv "$work/hello.elf" hello.elf
+mv "$work/user_blobs.fs" ../os/user_blobs.fs

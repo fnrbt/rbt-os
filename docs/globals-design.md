@@ -179,6 +179,7 @@ A kind is never reused once it has shipped.
 | 0x0400-0x04FF | J     | compositor (os/comp_proto.fs): 0x0401.., 0x0410.., 0x0440.. |
 | 0x0D00-0x0DFF | E     | encoder service 0x0D01.. req, 0x0D40.. events, 0x0D80 reply; recorder control 0x0D20.., events 0x0D60.. |
 | 0x0E00-0x0EFF | WF    | Wi-Fi: 0x0E01.. driver hw-ops, 0x0E40.. driver events, 0x0E80.. wlan<->supplicant, 0x0EC0.. user API |
+| 0x0F00-0x0FFF | V     | storage: firmware service (os/fwsvc.fs) 0x0F01 FwReq, 0x0F80 FwResp; 0x0F10.. reserved for the bdev REQ protocol |
 
 ## Staged rollout
 

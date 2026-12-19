@@ -1,0 +1,147 @@
+/// fakebt unit tests: Core 5.3 Vol 3 Part H Appendix D crypto sample data,
+/// and two controllers on one Air medium (inquiry, BR/EDR connect, LE
+/// advertise / scan / connect).  `dotnet run`: exit 0 iff all pass.
+module FakeBt.Tests.Program
+
+open System
+open FakeBt
+
+let mutable failures = 0
+let check (name: string) (ok: bool) (detail: string) =
+    if not ok then failures <- failures + 1
+    Console.WriteLine((if ok then "PASS " else "FAIL ") + name + (if ok then "" else "  " + detail))
+let eqHex name (got: byte[]) (want: string) =
+    let w = want.Replace(" ", "").ToLowerInvariant()
+    check name (Hex.str got = w) ($"got {Hex.str got} want {w}")
+
+let h = Hex.parse
+
+/// Vectors: Linux v7.0 net/bluetooth/smp.c (test_ah, test_c1, test_s1,
+/// test_f4, test_f5, test_f6, test_g2, test_h6) and net/bluetooth/selftest.c
+/// (test_ecdh: priv/pub/dhkey sets 1-3), extracted verbatim into
+/// KernelVectors.gen.fs by harness/kvectors2fs.py.  The kernel stores them
+/// little endian; Bt.* take MSB-first, hence the reversals.
+let crypto () =
+    let r = Bt.rev
+    let pad16 (b: byte[]) = Array.append b (Array.zeroCreate (16 - b.Length))
+    let eqLe name (got: byte[]) (wantLe: byte[]) = eqHex name got (Hex.str (r wantLe))
+    eqLe "ah (smp.c test_ah)" (Bt.ah (r KernelVectors.test_ah_irk) (r KernelVectors.test_ah_r)) KernelVectors.test_ah_exp
+    eqLe "c1 (smp.c test_c1)"
+        (Bt.c1 (r KernelVectors.test_c1_k) (r KernelVectors.test_c1_r) (r KernelVectors.test_c1_pres) (r KernelVectors.test_c1_preq)
+               KernelVectors.test_c1_iat (r KernelVectors.test_c1_ia) KernelVectors.test_c1_rat (r KernelVectors.test_c1_ra))
+        KernelVectors.test_c1_exp
+    eqLe "s1 (smp.c test_s1)"
+        (Bt.s1 (r KernelVectors.test_s1_k) (r (pad16 KernelVectors.test_s1_r1)) (r (pad16 KernelVectors.test_s1_r2)))
+        KernelVectors.test_s1_exp
+    eqLe "f4 (smp.c test_f4)"
+        (Bt.f4 (r KernelVectors.test_f4_u) (r KernelVectors.test_f4_v) (r KernelVectors.test_f4_x) KernelVectors.test_f4_z)
+        KernelVectors.test_f4_exp
+    let (mac, ltk) = Bt.f5 (r KernelVectors.test_f5_w) (r KernelVectors.test_f5_n1) (r KernelVectors.test_f5_n2)
+                           (r KernelVectors.test_f5_a1) (r KernelVectors.test_f5_a2)
+    eqLe "f5 mackey (smp.c test_f5)" mac KernelVectors.test_f5_exp_mackey
+    eqLe "f5 ltk (smp.c test_f5)" ltk KernelVectors.test_f5_exp_ltk
+    eqLe "f6 (smp.c test_f6)"
+        (Bt.f6 (r KernelVectors.test_f6_w) (r KernelVectors.test_f6_n1) (r KernelVectors.test_f6_n2) (r KernelVectors.test_f6_r)
+               (r KernelVectors.test_f6_io_cap) (r KernelVectors.test_f6_a1) (r KernelVectors.test_f6_a2))
+        KernelVectors.test_f6_exp
+    let g = Bt.g2 (r KernelVectors.test_g2_u) (r KernelVectors.test_g2_v) (r KernelVectors.test_g2_x) (r KernelVectors.test_g2_y)
+    check "g2 (smp.c test_g2)" (g % 1000000u = KernelVectors.test_g2_exp_val) ($"got {g % 1000000u}")
+    eqLe "h6 (smp.c test_h6)" (Bt.h6 (r KernelVectors.test_h6_w) (r KernelVectors.test_h6_key_id)) KernelVectors.test_h6_exp
+    // ECDH (selftest.c test_ecdh): public keys from private, and both DH directions
+    let ecdh n (privA: byte[]) (pubA: byte[]) (privB: byte[]) (pubB: byte[]) (dh: byte[]) =
+        let x (p: byte[]) = r p.[0..31]
+        let y (p: byte[]) = r p.[32..63]
+        let ka = P256Key(r privA)
+        let kb = P256Key(r privB)
+        check ($"ecdh {n} pub A") (ka.X = x pubA && ka.Y = y pubA) ""
+        check ($"ecdh {n} pub B") (kb.X = x pubB && kb.Y = y pubB) ""
+        match ka.DhKey(x pubB, y pubB), kb.DhKey(x pubA, y pubA) with
+        | Some d1, Some d2 -> check ($"ecdh {n} dhkey (selftest.c test_ecdh)") (d1 = r dh && d2 = r dh) ($"got {Hex.str d1}")
+        | _ -> check ($"ecdh {n} dhkey") false "point rejected"
+    ecdh 1 KernelVectors.priv_a_1 KernelVectors.pub_a_1 KernelVectors.priv_b_1 KernelVectors.pub_b_1 KernelVectors.dhkey_1
+    ecdh 2 KernelVectors.priv_a_2 KernelVectors.pub_a_2 KernelVectors.priv_b_2 KernelVectors.pub_b_2 KernelVectors.dhkey_2
+    ecdh 3 KernelVectors.priv_a_3 KernelVectors.pub_a_3 KernelVectors.priv_a_3 KernelVectors.pub_a_3 KernelVectors.dhkey_3
+    let k1 = P256Key(r KernelVectors.priv_a_1)
+    check "p256 rejects off-curve" ((k1.DhKey(k1.X, Array.zeroCreate 32)).IsNone) "accepted"
+
+/// Collects a controller's events.
+type Host(name: string, ctl: Controller) =
+    let events = Collections.Generic.List<byte[]>()
+    do ctl.OnEvent <- fun e -> events.Add e
+    member _.Events = events
+    member _.Cmd(op: int, pars: byte[]) =
+        ctl.Command(Array.concat [ Le.b16 op; [| byte pars.Length |]; pars ])
+    member _.Has(code: int) = events |> Seq.exists (fun e -> int e.[0] = code)
+    member _.HasLe(sub: int) = events |> Seq.exists (fun e -> e.[0] = 0x3Euy && int e.[2] = sub)
+    member _.Find(code: int) = events |> Seq.tryFind (fun e -> int e.[0] = code)
+    member _.FindLe(sub: int) = events |> Seq.tryFind (fun e -> e.[0] = 0x3Euy && int e.[2] = sub)
+    member _.Status(op: int) =
+        events |> Seq.tryPick (fun e ->
+            if e.[0] = 0x0Euy && Le.u16 e 3 = op then Some e.[5]
+            elif e.[0] = 0x0Fuy && Le.u16 e 4 = op then Some e.[2]
+            else None)
+
+let radio () =
+    let clock = ManualClock()
+    let lines = Collections.Generic.List<string>()
+    let log l (m: string) = lines.Add m
+    let medium = AirMedium(clock, { new IAirLog with member _.Log(l, m) = log l m })
+    let mk name (addr: string) =
+        let c = Controller(name, Chips.ax211Ident, Addr.parse addr, clock, medium, log)
+        medium.Attach c
+        let hst = Host(name, c)
+        hst.Cmd(Op.Reset, [||])
+        hst.Cmd(Op.SetEventMask, [| 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy; 0xBFuy; 0x3Duy |])
+        hst.Cmd(Op.LeSetEventMask, [| 0xFFuy; 0xFFuy; 0x0Fuy; 0uy; 0uy; 0uy; 0uy; 0uy |])
+        c, hst
+    let ca, a = mk "A" "00:1B:DC:00:00:0A"
+    let cb, b = mk "B" "00:1B:DC:00:00:0B"
+    clock.Advance 1_000_000L
+    check "reset ok" (a.Status Op.Reset = Some 0uy) "no CC"
+    // ---- inquiry
+    b.Cmd(Op.WriteScanEnable, [| 3uy |])
+    a.Cmd(Op.Inquiry, [| 0x33uy; 0x8Buy; 0x9Euy; 2uy; 0uy |])
+    clock.Advance 3_000_000_000L
+    let found = a.Events |> Seq.exists (fun e -> (e.[0] = 0x02uy || e.[0] = 0x22uy || e.[0] = 0x2Fuy) && Addr.eq (Le.sub e 3 6) cb.Address)
+    check "inquiry finds peer" found ($"{a.Events.Count} events")
+    check "inquiry complete" (a.Has 0x01) ""
+    // ---- BR/EDR connect
+    a.Cmd(Op.CreateConn, Array.concat [ cb.Address; Le.b16 0xCC18; [| 1uy; 0uy |]; Le.b16 0; [| 1uy |] ])
+    clock.Advance 50_000_000L
+    match b.Find 0x04 with
+    | Some _ -> b.Cmd(Op.AcceptConnReq, Array.append ca.Address [| 1uy |])
+    | None -> check "conn request" false "B got no Connection Request"
+    clock.Advance 200_000_000L
+    let ok e = match e with Some (ev: byte[]) -> ev.[2] = 0uy | None -> false
+    check "BR/EDR conn complete A" (ok (a.Find 0x03)) ""
+    check "BR/EDR conn complete B" (ok (b.Find 0x03)) ""
+    // ---- LE advertise / scan / connect
+    b.Cmd(Op.LeSetAdvParam, Array.concat [ Le.b16 0x30; Le.b16 0x30; [| 0uy; 0uy; 0uy |]; Array.zeroCreate 6; [| 7uy; 0uy |] ])
+    let ad = Array.concat [ [| 2uy; 1uy; 6uy; 5uy; 9uy |]; "peer"B ]
+    b.Cmd(Op.LeSetAdvData, Array.concat [ [| byte ad.Length |]; ad; Array.zeroCreate (31 - ad.Length) ])
+    b.Cmd(Op.LeSetAdvEnable, [| 1uy |])
+    a.Cmd(Op.LeSetScanParam, Array.concat [ [| 1uy |]; Le.b16 0x60; Le.b16 0x30; [| 0uy; 0uy |] ])
+    a.Cmd(Op.LeSetScanEnable, [| 1uy; 1uy |])
+    clock.Advance 500_000_000L
+    check "LE scan sees advertiser" (a.HasLe 0x02) ""
+    a.Cmd(Op.LeSetScanEnable, [| 0uy; 0uy |])
+    // as Linux does at init: suggested default data length = controller maximum
+    a.Cmd(Op.LeWriteDefDataLen, Array.append (Le.b16 251) (Le.b16 2120))
+    b.Cmd(Op.LeWriteDefDataLen, Array.append (Le.b16 251) (Le.b16 2120))
+    a.Cmd(Op.LeCreateConn, Array.concat [ Le.b16 0x60; Le.b16 0x30; [| 0uy; 0uy |]; cb.Address; [| 0uy |]
+                                          Le.b16 0x18; Le.b16 0x28; Le.b16 0; Le.b16 0x2A; Le.b16 0; Le.b16 0 ])
+    clock.Advance 500_000_000L
+    let leOk (h: Host) =
+        match h.FindLe 0x01 |> Option.orElse (h.FindLe 0x0A) with
+        | Some e -> e.[3] = 0uy
+        | None -> false
+    check "LE conn complete central" (leOk a) ""
+    check "LE conn complete peripheral" (leOk b) ""
+    check "Data Length Change" (a.HasLe 0x07 && b.HasLe 0x07) ""
+
+[<EntryPoint>]
+let main _ =
+    crypto ()
+    (try radio () with ex -> check "radio" false (ex.ToString()))
+    Console.WriteLine(if failures = 0 then "ALL PASS" else $"{failures} FAILED")
+    if failures = 0 then 0 else 1

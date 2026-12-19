@@ -1,5 +1,50 @@
+OS ARCHITECTURE: THE PORT'S GOVERNING RULES (user, verbatim, 2026-12-16)
+  "we should 1) abstract hardware details, 2) don't assume compiler/runtime knowledge, 3) use f# units"
+  "make sure the port fixes things the right way so we don't have to do big ports/refactors like this in the future"
+These are permanent OS architecture, not port-time instructions. The deliverable is the LAYER below; per-file ports
+only move onto it.
+
+THE LAYER (docs/handoff/RC/layer/v1/: README.txt + one .fsi per module; RC owns the interface, owners per module)
+  rc_attrs  units  raw  addr  time  hw  mem  rt_str   (early, before base.fs)
+  rt (after page.fs)  stubs  dma/dev (after page/ipc: BAR mapping, MSI-X, DMA buffers and rings)
+  - Only layer files (and page.fs) may use module Raw (os/raw.fs, NOT AutoOpen): every intrinsic lives there.
+  - Only rt.fs/rt_str.fs know the runtime (object layout, ctx, heaps, GC, cleaners, closures, the process switch);
+    only stubs.fs knows the native-entry contract; only time.fs knows the TSC; only addr/raw know address spaces.
+  - Units of measure on every dimensioned number (units.fs); conversions are functions, never bare multiplications.
+  - OPAQUE value types: Deadline, Bdf, DmaBuf, MemDesc, IrqWait, ... are used only through constructor/accessor
+    functions, never field syntax or their representation, so moving the representation never touches a driver.
+  - A missing helper is added to the layer (ask RC), never open-coded in a driver.
+  Enforcement: scripts/check_hw_abstraction.sh (raw-use ratchet per file, Raw outside the layer fails, RC-HOOK
+  ratchet); the host build (RB6, tools/hostbuild: drivers compiled on .NET against layer fakes with no Raw, so raw
+  access does not compile; driver unit tests without a VM); reviews reject sets that only widen int -> int64.
+  A file is DONE when: hw lint 0, no Raw, no certain/likely --int32-report rows, registers via hw.fs, DMA via dma,
+  time via time.fs, strings/procs via rt, stubs via stubs.fs, units on dimensioned numbers, host-clean.
+
+TEMPORARY RUNTIME HOOKS (rt.fs, RB7.9; fsc-only, kernel-internal, absent from the rbt build; count must reach 0 by S5)
+  Removal schedule (RC reminds main when each predecessor lands):
+   1-6  spawn, selfPid, yield, exit, switchFromIdle, switchToIdle -> set "rt-proc", after M2, L, LS, LY  (RB8 + M)
+   7    startCpu                                                   -> "rt-ap", after J's ap.fs flip set   (RB8 + J)
+   8    spawnIsolated                                              -> "rt-usermode", after La            (RB8 + L)
+   9-11 gcCollect, gcSafePoint, gcPolicy                           -> "rt-gc", after M2, M3               (RB8 + M)
+   12-13 cleanerAdd, cleanersDrain                                 -> "rt-cleaners", after M3             (RB8 + M)
+  Also open until rt-gc: ipc.fs gcSafePoint/gcPolicy shadow rt's names for later files (rename in rt-gc or earlier).
+
+TEMPORARY FILES (RC.23; line ratchet in docs/handoff/RC/temp_baseline.txt, enforced by check_hw_abstraction.sh; gone by S5)
+  os/rt_heap.fs     runtime moved verbatim out of ipc.fs by M8 (heap policy/resize, GC shim, spawn graph copy, cleaner scan).
+                    Owner RB3 + RB8 (rt). Folds into rt.fs after M7a (it depends on the buf API until then).
+  os/pci_compat.fs  MSI-X compat (old msixEnable/msixSetEntry/msixUnmask) right after dev.fs. Owner RB8. Every function is
+                    tagged `// RC-COMPAT: <caller tracks>` and deleted when its last caller moves to dev.fs msixOn/msixSetVector.
+
+LAYER CONVENTIONS ADDED 2026-12-16 (RC.20-RC.22)
+  - KPtr offsets/lengths are int<bytes> (kAddL/kDiff int64<bytes>) in every signature; plain int only inside layer bodies.
+    Driver call sites: run scripts/retype_offsets.py FILE, then fix the REVIEW lines (give the variable <bytes> at its source).
+  - Layer internals are named lyr*; using one outside the layer fails the lint.
+  - Outside the layer, #if/#elif may test ADDR64 only (no RBT/FSC_INT32/compiler defines).
+  - Deadline is opaque outside time.fs: only pass it to/return it from time.fs functions (no int64 d, arithmetic, compares).
+  - time.fs panics if read before kernel.fs hands over the TSC calibration (timeSetTscPerUs).
+
 FOR ALL OS TRACKS: rbt-compiler switch (2026-12-16 05:40, user: "rc's plan can take precedence over all os work")
-The OS moves from fsc to ../rbt-compiler; the plan is in handoff/RBT/PLAN.txt. Switch work gets build/VM priority over everything else.
+The OS moves from fsc to ../rbt-compiler; the plan is in docs/handoff/RBT/PLAN.txt (this repo copy is authoritative; the scratch copy is retired). Switch work gets build/VM priority over everything else.
 
 FREEZE (don't start new work in these areas; in-flight bug-fix sets land as they are):
  a) New fsc intrinsics or prelude changes (compiler/Main.fs userPrelude, CodeGen builtins), including new crypto_*.
@@ -7,10 +52,10 @@ FREEZE (don't start new work in these areas; in-flight bug-fix sets land as they
  c) Boot handoff: BootImage.fs/generateUefiStub, the boot-info page, GOP info at 0x1000.
  d) Code that pokes fsc object layouts: string header/putS-style, obj_addr, gc_slot_bytes, call_closure*/call_raw0.
  e) Big new features in the core files (base, page, proc, ipc, kernel, ap, usermode/ring-3 stubs).
- f) (added 05:50) NO new "fake closure" stub calls (callClosure0/1/callRaw0 on a [0][codePtr] block) and NO new ISR/raw stubs that call F# closures. rbt closures hold a table index, not a code pointer. New stubs wait for RB3's native entry contract (callRaw0/1/2 + a closure-entry thunk builtin).
+ f) (added 05:50) NO new "fake closure" stub calls (callClosure0/1/callRaw0 on a [0][codePtr] block) and NO new ISR/raw stubs that call F# closures. rbt closures hold a table index, not a code pointer. New stubs follow the NATIVE ENTRY CONTRACT section below.
 New driver and leaf files are fine, as long as they're written int32-clean against os/addr.fs from day one.
 
-PORT YOUR OWN os/ FILES to standard F# int32 semantics (priority over new features). Submit --after RC/1216-044233-644669 (R0, os/addr.fs) until it lands:
+PORT YOUR OWN os/ FILES to standard F# int32 semantics (priority over new features). Submit --after RC.4 (os/addr.fs + kRaw/rawWord; includes RC and RC.2) until it lands:
  Rule: `int` is a 32-bit value; anything that is an address or may exceed 2^31 is not `int`.
  - Kernel/raw memory pointers -> KPtr (kptrOf, kAdd k off, kRd8..64/kWr8..64, kRdPtr/kWrPtr, kStruct<'T>)
  - Physical addresses -> PAddr (paddrOf, kvaOfPaddr/paddrOfKva)
@@ -20,8 +65,9 @@ PORT YOUR OWN os/ FILES to standard F# int32 semantics (priority over new featur
  - Other 64-bit quantities (TSC, MSR values, sizes >= 2 GiB, 64-bit register images) -> int64 with L literals
  - Leave rings/msgs alone: they become RingH/MsgH in M's M6.
  - Do NOT use +/- directly on unit-typed values (crashes fsc at run time); use kAdd/kDiff.
- - Worklist: docs/handoff/RC/intcat_files.tsv; rerun with `python3 docs/handoff/RC/intcat.py os/yourfile.fs` (advisory: addr high/med rows are almost certainly addresses, low rows need judgement).
- - Gate: today the normal wave gate plus your file's claims. Once K's `fsc --int32-report` lands, your file must report clean.
+ - Worklist: K's `fsc --int32-report` (section INT32 REPORT below). Your file must end with no certain/likely rows
+   (`--int32-report-files os/yourfile.fs`). The older intcat.py worklist (docs/handoff/RC/) is superseded.
+ - Gate: the normal wave gate plus your file's claims, plus the report check above.
  - Under today's fsc the port is behaviour-neutral (int is 64-bit there), so it's low-risk. Submit small sets (a few files each) with --next.
  - Ask RC (agent a03f98aecb829e11b) about anything ambiguous.
 
@@ -41,3 +87,61 @@ INT32 PORT OWNERSHIP (07:25) — docs/handoff/RC/owners.txt is authoritative
   (touched by other procs/CPUs) become raw pages/static raw blocks with typed views (KPtr + RawOverlay, kRd*/kWr*).
   F# heap values are per proc. xhci.fs = L (W ports its usbCls* sections after).
   S-gate VM runs: B_SGATE=1 or tag s1..s5 → gate priority.
+
+MODULE-LEVEL STATE (RC.md 9.3; attributes in RC.8, os/rc_attrs.fs, first in files.txt)
+  Shared state is scalars (a static area under rbt) or raw memory with typed views; F# heap values are per proc.
+  [<PerProc>]   a module-level F# heap value private to each proc (copied per heap)
+  [<Immutable>] filled at init, never written afterwards (copied as a constant)
+  [<HeapEntry>] on a parameter whose closure starts on another heap (spawn, AP entry, native entry)
+  rbt rejects a spawned/AP/native-entry closure that reaches a mutable module-level F# heap value without one of these.
+  Audit with every binding classified: docs/handoff/RC/globals_audit.tsv (shared-table rows -> raw views in the owner's port).
+  Chain marking sets --after RC.8.
+
+S-GATE STATUS
+  S1 PASSED 2026-12-16 (rbt kernel banner on COM1, OVMF q35; RB2 + RB3 + RB4). S2 (procs + GC heaps + cleaners, booted)
+  in progress: RB2 + RB3. S3 plan: RB4 (docs/handoff/RC/S3-plan.txt). rbtc pin: tools/build/rbt.pin (RC owns bumps).
+
+INT32 REPORT (track K)
+Prebuilt compiler (until the K int32-report set lands on master):
+  /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackK/int32rep-fsc/fsc.dll
+
+Rerun on your own tree (run from the tree root; ~0.7 GB, ~1 min on mdai, so use a slot):
+  cd <your tree>
+  tools/build/b slot --remote-ok --ship /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackK/int32rep-fsc --ship $PWD -- bash -c \
+    'mapfile -t F < <(bash scripts/os_files.sh); mkdir -p .cache/i32; TMPDIR=$PWD/.cache/i32 \
+     dotnet /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackK/int32rep-fsc/fsc.dll --int32-report $PWD/int32.tsv \
+       --int32-report-files os/mine.fs,os/other.fs --emit-pe .cache/i32/os.efi "${F[@]}"'
+  (--int32-report-files is optional: a comma list of path suffixes; leave it out for every file.
+   Env equivalents: FSC_INT32_REPORT=<path>, FSC_INT32_REPORT_FILES=<list>. The image is unchanged.)
+
+Full report on master os/files.txt (11695 rows):
+  /home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackK/rep/os-int32-report.tsv
+
+Columns: file line col endLine endCol function category confidence binding declType callee
+         origin snippet detail key
+  key = file|function|category|fnv(snippet)|n  -- stable across line shifts, use it to diff runs.
+Categories: ARITH SHIFT32 PTR RING32 CONV HEX DIV GLOBAL (definitions: compiler/Int32Report.fs header).
+  certain = definite change; likely = value flows from an address producer
+  (origin col; one call level: detail "[param X gets <origin> at file:line]"); possible = review.
+  Constant masks into bit 31 (1 <<< 31) are ARITH possible: same 32-bit pattern, keep them as is
+  (do NOT rewrite as hex >= 0x80000000: fsc sign-extends those).
+  GLOBAL = module-level heap values only (arrays/records/closures/strings); scalar
+  'let mutable' globals are fine (RC.md 9.3) and are not listed.
+
+HARDWARE ABSTRACTION: THE GOAL OF THE PORT (user direction 2026-12-16: "we should abstract hardware details like that")
+  Driver code does not handle raw addresses, register widths, the TSC or compiler object layout at all. Only os/addr.fs,
+  os/addr_k.fs, the page allocator and the runtime know about 64-bit physical addresses, the TSC and object layout.
+  - Register blocks: [<Struct; RawOverlay>] records over an MmioBase (mmioStruct), or mmioRd*/mmioWr* with NAMED offsets.
+    No `base + off` integer arithmetic in drivers.
+  - DMA memory: through the buffer API (BufH -> DmaAddr/KPtr: bufDmaK, bufAddrK), never raw page addresses.
+  - Time: syncUs / microsecond values, never TSC ticks.
+  - Strings and arrays: only through runtime APIs (s.Length, s.[i], strByteLen/strCopyBytes), never object-layout pokes
+    (kptrOfObj is identity only, RC.md 9.1).
+  - Stubs: behind the native-entry contract (section above).
+  A port that only swaps `int` for `int64` without moving onto these abstractions is NOT done. "Done" for a file means:
+  hardware lint 0 outside the allowlist, no certain/likely --int32-report rows, and the five points above.
+  Missing helper? Ask RC: it gets added once to addr.fs/addr_k.fs, not open-coded at 50 call sites.
+  Lint: `bash scripts/check_hw_abstraction.sh` counts ptrRead*/ptrWrite*/objAddr/cpuRdtsc/structAt per os/ file outside the
+  allowlist (addr, addr_k, page) against docs/handoff/RC/hw_baseline.tsv. A count may only go down; a new file must be 0.
+  Report-only at first (--report); main switches it to enforcing. Baseline 2026-12-16: 2733 raw uses (jfs 267,
+  usermode 218, udp 191, vmx 187, ipc 185, ...).

@@ -1,159 +1,217 @@
 [<AutoOpen>]
 module AcpiPlatOs
 
+open RcAttrs
+
 // OS platform layer for the AML interpreter (track P). Compiled after pci.fs
 // / page.fs / ipc.fs / proc.fs and before acpi_obj.fs.
 
 let aOutS (s: string) = putS s
 let aOutC (c: int) = if c = 10 then nl () else putc c
+let aYield () = yield_ ()
 
-// tables live in firmware memory, identity mapped by pci.fs's acpiInit
-let tb (a: int64) : int = ptrRead8 (int a)
+// AML interpreter entry points encode firmware addresses as AML integers.
+let tb (a: int64) : int = kRd8 (kvaOfPaddr (paddrOf a)) 0<bytes>
 
 // DSDT + every SSDT from the XSDT/RSDT, DSDT first
-let acpiAmlTabs : int[] = Array.zeroCreate 128
+[<PerProc>]
+let acpiAmlTabs : PAddr[] = Array.zeroCreate 128
+[<PerProc>]
 let mutable acpiAmlCount = 0
-let acpiAmlNote (t: int) =
-    if t <> 0 && acpiAmlCount < 128 then
-        let s = ptrRead32 t
+let acpiAmlNote (t: PAddr) =
+    if t <> acpiNone && acpiAmlCount < acpiAmlTabs.Length then
+        let s = kRd32 (kvaOfPaddr t) 0<bytes>
         if s = 0x54445353 then                  // "SSDT"
             acpiAmlTabs.[acpiAmlCount] <- t
             acpiAmlCount <- acpiAmlCount + 1
-let acpiAmlCollect () =
+let acpiAmlCollectFrom (rsdpTable: PAddr) (dsdtTable: PAddr) (fadt: PAddr) =
     acpiAmlCount <- 0
-    let mutable dsdt = acpiDsdt
-    if dsdt = 0 && acpiFadt <> 0 then
-        let x = if ptrRead32 (acpiFadt + 4) >= 148 then ptrRead64 (acpiFadt + 140) else 0
-        dsdt <- if x <> 0 then x else ptrRead32 (acpiFadt + 40)
-    if dsdt <> 0 then
+    let mutable dsdt = dsdtTable
+    if dsdt = acpiNone && fadt <> acpiNone then
+        let f = kvaOfPaddr fadt
+        let x = if kRd32 f 4<bytes> >= 148 then kRd64 f 140<bytes> else 0L
+        dsdt <- paddrOf (if x <> 0L then x else u32ToI64 (kRd32 f 40<bytes>))
+    if dsdt <> acpiNone then
         acpiAmlTabs.[0] <- dsdt
         acpiAmlCount <- 1
-    let rsdp = acpiRsdp
-    if rsdp <> 0 then
-        let rev = ptrRead8 (rsdp + 15)
-        let xsdt = if rev >= 2 then ptrRead64 (rsdp + 24) else 0
-        let sdt = if xsdt <> 0 then xsdt else ptrRead32 (rsdp + 16)
-        let esz = if xsdt <> 0 then 8 else 4
-        if sdt <> 0 then
-            let count = (ptrRead32 (sdt + 4) - 36) / esz
+    if rsdpTable <> acpiNone then
+        let rsdp = kvaOfPaddr rsdpTable
+        let rev = kRd8 rsdp 15<bytes>
+        let xsdt = if rev >= 2 then kRd64 rsdp 24<bytes> else 0L
+        let root = paddrOf (if xsdt <> 0L then xsdt else u32ToI64 (kRd32 rsdp 16<bytes>))
+        let esz = if xsdt <> 0L then 8<bytes> else 4<bytes>
+        if root <> acpiNone then
+            let sdt = kvaOfPaddr root
+            let count = (kRd32 sdt 4<bytes> * 1<bytes> - 36<bytes>) / esz
             let mutable i = 0
             while i < count do
-                let ep = sdt + 36 + i * esz
-                acpiAmlNote (if esz = 8 then ptrRead64 ep else ptrRead32 ep)
+                let off = 36<bytes> + i * esz
+                let t = if esz = 8<bytes> then kRd64 sdt off else u32ToI64 (kRd32 sdt off)
+                acpiAmlNote (paddrOf t)
                 i <- i + 1
+
 let aTableCount () = acpiAmlCount
 let aTableAddr (i: int) : int64 = int64 acpiAmlTabs.[i]
 
 // ---- address spaces --------------------------------------------------------
+[<PerProc>]
 let mutable aRegStatus = 0
 
-// EmbeddedControl: EC_RW messages to track T's ecProc (acpi_client.fs acpiEcRw)
-
-// SystemMemory: map pages on first use (pages already covered by large
-// mappings are left alone by pageMapIdentity4k)
-let acpiMapped : int[] = Array.zeroCreate 256
-let mutable acpiMappedN = 0
-let acpiEnsureMapped (addr: int) =
-    let pg = addr &&& ~~~0xFFF
-    let mutable hit = false
+// SystemMemory: map pages on first use. The page layer owns mapping attributes.
+[<PerProc>]
+let private acpiMapped : PAddr[] = Array.zeroCreate 256
+[<PerProc>]
+let mutable private acpiMappedN = 0
+let private acpiEnsureMapped (pg: PAddr) =
     let mutable i = 0
-    while i < acpiMappedN && not hit do
-        if acpiMapped.[i] = pg then hit <- true
+    while i < acpiMappedN && acpiMapped.[i] <> pg do
         i <- i + 1
-    if not hit then
-        pageMapIdentityRange pg 4096 |> ignore
-        if acpiMappedN < 256 then
+    if i < acpiMappedN then true
+    elif pageMapIdentityRangeP pg (int pageBytes) = 0 then false
+    else
+        if acpiMappedN < acpiMapped.Length then
             acpiMapped.[acpiMappedN] <- pg
             acpiMappedN <- acpiMappedN + 1
+        true
 
-let memRd (a: int) (bits: int) : int64 =
-    acpiEnsureMapped a
-    acpiEnsureMapped (a + bits / 8 - 1)
-    if bits <= 8 then int64 (ptrRead8 a)
-    elif bits <= 16 then int64 (ptrRead16 a)
-    elif bits <= 32 then int64 (ptrRead32 a) &&& 0xFFFFFFFFL
-    else int64 (ptrRead64 a)
-let memWr (a: int) (bits: int) (v: int64) =
-    acpiEnsureMapped a
-    acpiEnsureMapped (a + bits / 8 - 1)
-    if bits <= 8 then ptrWrite8 a (int v)
-    elif bits <= 16 then ptrWrite16 a (int v)
-    elif bits <= 32 then ptrWrite32 a (int v)
-    else ptrWrite64 a (int v)
-
-let ioRd (p: int) (bits: int) : int64 =
-    if bits <= 8 then int64 (portIn8 p)
-    elif bits <= 16 then int64 (portIn16 p)
-    elif bits <= 32 then int64 (portIn32 p) &&& 0xFFFFFFFFL
-    else (int64 (portIn32 p) &&& 0xFFFFFFFFL) ||| (int64 (portIn32 (p + 4)) <<< 32)
-let ioWr (p: int) (bits: int) (v: int64) =
-    if bits <= 8 then portOut8 p (int v)
-    elif bits <= 16 then portOut16 p (int v)
-    elif bits <= 32 then portOut32 p (int v)
+let private memReady (a: PAddr) (width: int<bytes>) =
+    let first = paddrOf (pageAlignDown (int64 a))
+    let last = paddrOf (pageAlignDown (int64 a + int64 width - 1L))
+    if acpiEnsureMapped first && (last = first || acpiEnsureMapped last) then true
     else
-        portOut32 p (int v)
-        portOut32 (p + 4) (int (v >>> 32))
+        aRegStatus <- 1
+        false
 
-// PCI_Config: pci = seg<<32 | bus<<16 | dev<<8 | fn; byte-wise through dwords
-let pciCfgByte (pci: int64) (off: int) : int =
-    let bus = int ((pci >>> 16) &&& 0xFFL)
-    let dev = int ((pci >>> 8) &&& 0x1FL)
-    let fn = int (pci &&& 7L)
-    let d = pciRead32 bus dev fn (off &&& 0xFFC)
-    (d >>> ((off &&& 3) * 8)) &&& 0xFF
-let pciCfgSetByte (pci: int64) (off: int) (v: int) =
-    let bus = int ((pci >>> 16) &&& 0xFFL)
-    let dev = int ((pci >>> 8) &&& 0x1FL)
-    let fn = int (pci &&& 7L)
-    let d = pciRead32 bus dev fn (off &&& 0xFFC)
-    let sh = (off &&& 3) * 8
-    pciWrite32 bus dev fn (off &&& 0xFFC) ((d &&& ~~~(0xFF <<< sh)) ||| ((v &&& 0xFF) <<< sh))
-let pciRd (pci: int64) (off: int) (bits: int) : int64 =
+let private accessWidth (bits: int) =
+    if bits <= 8 then 1<bytes>
+    elif bits <= 16 then 2<bytes>
+    elif bits <= 32 then 4<bytes>
+    else 8<bytes>
+
+let private memRd (a: PAddr) (width: int<bytes>) : int64 =
+    if not (memReady a width) then 0L
+    else
+        let k = kvaOfPaddr a
+        if width = 1<bytes> then int64 (kRd8 k 0<bytes>)
+        elif width = 2<bytes> then int64 (kRd16 k 0<bytes>)
+        elif width = 4<bytes> then u32ToI64 (kRd32 k 0<bytes>)
+        else kRd64 k 0<bytes>
+
+let private memWr (a: PAddr) (width: int<bytes>) (v: int64) =
+    if memReady a width then
+        let k = kvaOfPaddr a
+        if width = 1<bytes> then kWr8 k 0<bytes> (int (v &&& 0xFFL))
+        elif width = 2<bytes> then kWr16 k 0<bytes> (int (v &&& 0xFFFFL))
+        elif width = 4<bytes> then kWr32 k 0<bytes> (sx32 v)
+        else kWr64 k 0<bytes> v
+
+let private readPort (p: IoPort) (width: int<bytes>) : int64 =
+    if width = 1<bytes> then int64 (ioRd8 p 0<regoff>)
+    elif width = 2<bytes> then int64 (ioRd16 p 0<regoff>)
+    elif width = 4<bytes> then u32ToI64 (ioRd32 p 0<regoff>)
+    else u32ToI64 (ioRd32 p 0<regoff>) ||| (u32ToI64 (ioRd32 p 4<regoff>) <<< 32)
+
+let private writePort (p: IoPort) (width: int<bytes>) (v: int64) =
+    if width = 1<bytes> then ioWr8 p 0<regoff> (int (v &&& 0xFFL))
+    elif width = 2<bytes> then ioWr16 p 0<regoff> (int (v &&& 0xFFFFL))
+    elif width = 4<bytes> then ioWr32 p 0<regoff> (sx32 v)
+    else
+        ioWr32 p 0<regoff> (sx32 v)
+        ioWr32 p 4<regoff> (sx32 (v >>> 32))
+
+// The AML interpreter encodes PCI as segment<<32 | bus<<16 | device<<8 | fn.
+let private regionBdf (pci: int64) : Bdf =
+    bdfOf (int ((pci >>> 16) &&& 0xFFL)) (int ((pci >>> 8) &&& 0x1FL)) (int (pci &&& 7L))
+
+let private pciCfgSetByte (b: Bdf) (off: int<regoff>) (v: int) =
+    let dw = (int off &&& 0xFFC) * 1<regoff>
+    let sh = (int off &&& 3) * 8
+    let old = pciRd32 b dw
+    pciWr32 b dw ((old &&& ~~~(0xFF <<< sh)) ||| (v <<< sh))
+
+let private readPci (b: Bdf) (off: int<regoff>) (width: int<bytes>) : int64 =
     let mutable v = 0L
     let mutable i = 0
-    while i < bits / 8 do
-        v <- v ||| (int64 (pciCfgByte pci (off + i)) <<< (8 * i))
+    while i < int width do
+        v <- v ||| (int64 (pciRd8 b (off + i * 1<regoff>)) <<< (8 * i))
         i <- i + 1
     v
-let pciWr (pci: int64) (off: int) (bits: int) (v: int64) =
+
+let private writePci (b: Bdf) (off: int<regoff>) (width: int<bytes>) (v: int64) =
     let mutable i = 0
-    while i < bits / 8 do
-        pciCfgSetByte pci (off + i) (int ((v >>> (8 * i)) &&& 0xFFL))
+    while i < int width do
+        pciCfgSetByte b (off + i * 1<regoff>) (int ((v >>> (8 * i)) &&& 0xFFL))
         i <- i + 1
 
-let ecSt : int[] = Array.zeroCreate 1
-let ecRd (a: int) (bits: int) : int64 =
-    let v = acpiEcRw a bits 0 0L ecSt
+// EmbeddedControl accesses are messages to the EC owning proc.
+[<PerProc>]
+let private ecSt : int[] = Array.zeroCreate 1
+[<PerProc>]
+let mutable private ecTx : SendEndpoint = 0L<_>
+[<PerProc>]
+let mutable private ecRx : RecvEndpoint = 0L<_>
+let aBindEc tx rx =
+    ecTx <- tx
+    ecRx <- rx
+let private accessEc (addr: int<regoff>) (bits: int) (write: bool) (v: int64) =
+    let value = acpiEcRw ecTx ecRx addr bits write v ecSt
     if ecSt.[0] <> 0 then aRegStatus <- 1
-    v
-let ecWr (a: int) (bits: int) (v: int64) =
-    acpiEcRw a bits 1 v ecSt |> ignore
-    if ecSt.[0] <> 0 then aRegStatus <- 1
+    value
 
+type private AmlRegisterWiring = { Ports: (IoPort * int<bytes>)[]; Devices: Bdf[] }
+
+[<PerProc>]
+let mutable private registerWiring : AmlRegisterWiring option = None
+
+/// The private firmware interpreter for a power session does not inherit
+/// the full ACPI service's region providers. Grant only selected I/O and PCI.
+let acpiAmlBindRegisters (ports: (IoPort * int<bytes>)[]) (devices: Bdf[]) =
+    registerWiring <- Some { Ports = ports; Devices = devices }
+
+let acpiAmlUnbindRegisters () = registerWiring <- None
+
+let private regionGranted (space: int) (addr: int64) (width: int<bytes>) (pci: int64) =
+    match registerWiring with
+    | None -> true
+    | Some wiring ->
+        if space = 1 then
+            Array.exists (fun (port, length) ->
+                let baseAddr = int64 port
+                addr >= baseAddr && addr <= baseAddr + int64 length - int64 width) wiring.Ports
+        elif space = 2 && pci >>> 32 = 0L then
+            let b = regionBdf pci
+            Array.exists (fun granted -> b = granted) wiring.Devices
+        else false
+
+// Narrow firmware integers only once their register-space bounds are known.
 let aRegRead (space: int) (addr: int64) (bits: int) (pci: int64) : int64 =
-    if space = 0 || space = 0x7E then memRd (int addr) bits
-    elif space = 1 then ioRd (int addr) bits
-    elif space = 2 then pciRd pci (int addr) bits
-    elif space = 3 then ecRd (int addr) bits
+    let width = accessWidth bits
+    if not (regionGranted space addr width pci) then
+        aRegStatus <- 1
+        0L
+    elif space = 0 || space = 0x7E then memRd (paddrOf addr) width
+    elif space = 1 && addr >= 0L && addr <= 0x10000L - int64 width then readPort (ioPortOf (int addr)) width
+    elif space = 2 && pci >>> 32 = 0L && addr >= 0L && addr <= 0x1000L - int64 width then
+        readPci (regionBdf pci) (int addr * 1<regoff>) width
+    elif space = 3 && addr >= 0L && addr <= 0x100L - int64 width then
+        accessEc (int addr * 1<regoff>) bits false 0L
     else
         aRegStatus <- 1
         0L
-let aRegWrite (space: int) (addr: int64) (bits: int) (value: int64) (pci: int64) =
-    if space = 0 then memWr (int addr) bits value
-    elif space = 1 then ioWr (int addr) bits value
-    elif space = 2 then pciWr pci (int addr) bits value
-    elif space = 3 then ecWr (int addr) bits value
-    elif space = 0x7E then ()
-    else aRegStatus <- 1
 
-// Stall: busy wait (microseconds); Sleep: milliseconds (busy for now: the
-// interpreter runs in its own proc, so this only delays ACPI requests)
+let aRegWrite (space: int) (addr: int64) (bits: int) (value: int64) (pci: int64) =
+    let width = accessWidth bits
+    if not (regionGranted space addr width pci) then aRegStatus <- 1
+    elif space = 0 then memWr (paddrOf addr) width value
+    elif space = 1 && addr >= 0L && addr <= 0x10000L - int64 width then writePort (ioPortOf (int addr)) width value
+    elif space = 2 && pci >>> 32 = 0L && addr >= 0L && addr <= 0x1000L - int64 width then
+        writePci (regionBdf pci) (int addr * 1<regoff>) width value
+    elif space = 3 && addr >= 0L && addr <= 0x100L - int64 width then
+        accessEc (int addr * 1<regoff>) bits true value |> ignore
+    elif space <> 0x7E then aRegStatus <- 1
+
+// AML passes a raw integer amount; Stall busy-waits, Sleep parks the service.
 let aStall (us: int64) =
-    let t0 = cpuRdtsc ()
-    let lim = int64 us * 3000L         // ~3 GHz upper bound; Stall is <= 100 us
-    while int64 (cpuRdtsc () - t0) < lim do cpuPause ()
+    if us > 0L then spinUs (us * 1L<us>)
 let aSleep (ms: int64) =
-    let mutable i = 0L
-    while i < ms do
-        aStall 1000L
-        i <- i + 1L
+    if ms > 0L then syncUntil Never (deadlineInMs (ms * 1L<ms>)) |> ignore

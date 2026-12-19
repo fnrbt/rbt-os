@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""Prepare real NT test media, or verify a stopped run: engine_nt_disks.py verify WORKDIR."""
+from bisect import bisect_right
+from collections import defaultdict, deque
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import zlib
+
+
+SECTOR = 512
+FAT_SECTORS = 32768
+HIVE_OFFSET = FAT_SECTORS + 1
+HIVE_SECTORS = 1024
+BANK_SECTORS = HIVE_SECTORS // 2
+SLOT_SECTORS = 128
+SLOTS = (('SYSTEM', 1), ('SOFTWARE', 129), ('DEFAULT', 257))
+HIVE_BYTES = HIVE_SECTORS * SECTOR
+HBLOCK = 4096
+PART_SECTORS = HIVE_OFFSET + HIVE_SECTORS
+LINUX_DATA = '0FC63DAF-8483-4772-8E79-3D69D8477DE4'
+# Marker, GPT start, FAT volume ID, and the desktop mode that owns the grant.
+VOLUMES = (('A', 2048, 0x4E54000A, 10), ('B', 36864, 0x4E54000B, 11))
+IMAGE = 'nt-disks.raw'
+BASELINE = 'nt-disks.before.sha256'
+BASELINE_HIVES = 'nt-disks.before.hives'
+TRACE = 'nt-disks.trace'
+FLUSH = 'pci_nvme_flush_ns'
+OTHER_MUTATIONS = ('pci_nvme_copy', 'pci_nvme_dsm_deallocate', 'pci_nvme_format_set')
+TRACE_EVENTS = ('pci_nvme_read', 'pci_nvme_write', FLUSH, 'pci_nvme_err_req_status', *OTHER_MUTATIONS)
+
+
+def gpt_name(marker):
+    return f'FSCVM-nt-{marker.lower()}'
+
+
+def proof_sector(marker):
+    return f'FSC-NT-DISK-{marker}\n'.encode().ljust(SECTOR, b'\0')
+
+
+def tool(*args):
+    return subprocess.run(args, check=True, capture_output=True, text=True).stdout
+
+
+def create(image):
+    # Publish only fully formatted media, and never replace a prior backing file.
+    with TemporaryDirectory(prefix='.nt-disks-', dir=image.parent) as temporary:
+        candidate = Path(temporary) / IMAGE
+        with candidate.open('wb') as disk:
+            disk.truncate(35 * 1024 * 1024)
+        gpt = []
+        for idx, (marker, start, _, _) in enumerate(VOLUMES, 1):
+            gpt += ['-n', f'{idx}:{start}:{start + PART_SECTORS - 1}',
+                    '-t', f'{idx}:8300', '-c', f'{idx}:{gpt_name(marker)}']
+        tool('sgdisk', '-o', *gpt, candidate)
+        for marker, start, serial, _ in VOLUMES:
+            # mkfs.fat's size argument is in KiB; the proof and hive sectors are outside FAT.
+            tool('mkfs.fat', '-F', '16', '-S', str(SECTOR), '-s', '4', '-h', '0',
+                 '-i', f'{serial:08x}', '-n', f'NT-{marker}', '--offset', str(start),
+                 candidate, str(FAT_SECTORS * SECTOR // 1024))
+        with candidate.open('r+b') as disk:
+            for marker, start, _, _ in VOLUMES:
+                disk.seek((start + FAT_SECTORS) * SECTOR)
+                disk.write(proof_sector(marker))
+        check_media(candidate)
+        os.link(candidate, image)
+
+
+def check_media(image):
+    table = json.loads(tool('sfdisk', '--json', image))['partitiontable']
+    entries = [(p['name'], p['start'], p['size'], p['type']) for p in table['partitions']]
+    expected = [(gpt_name(marker), start, PART_SECTORS, LINUX_DATA)
+                for marker, start, _, _ in VOLUMES]
+    if table['label'] != 'gpt' or table['sectorsize'] != SECTOR or entries != expected:
+        raise ValueError(f'{image}: incorrect FSCVM GPT layout: {entries}')
+    with image.open('rb') as disk:
+        for marker, start, serial, _ in VOLUMES:
+            disk.seek(start * SECTOR)
+            boot = disk.read(SECTOR)
+            # A FAT12/16 BPB: total sectors may be in either the 16- or 32-bit field.
+            sector, spc, reserved, fats, roots, small, _, fatsz = struct.unpack_from('<HBHBHHBH', boot, 11)
+            hidden, large = struct.unpack_from('<II', boot, 28)
+            root_sectors = (roots * 32 + SECTOR - 1) // SECTOR
+            data_sectors = FAT_SECTORS - reserved - fats * fatsz - root_sectors
+            if (boot[510:] != b'\x55\xaa' or sector != SECTOR or (small or large) != FAT_SECTORS
+                    or hidden != 0 or not (reserved and spc and fats and roots and fatsz)
+                    or not 4085 <= data_sectors // spc < 65525
+                    or boot[38] != 0x29 or struct.unpack_from('<I', boot, 39)[0] != serial):
+                raise ValueError(f'{image}: {gpt_name(marker)} is not the expected FAT16 volume {serial:08x}')
+            disk.seek((start + FAT_SECTORS) * SECTOR)
+            if disk.read(SECTOR) != proof_sector(marker):
+                raise ValueError(f'{image}: {gpt_name(marker)} original proof sector differs')
+
+
+def snapshot(image):
+    # Keep only the small hive grants; hash all other bytes (including restored proof sectors).
+    immutable = hashlib.sha256()
+    grants = []
+    with image.open('rb') as disk:
+        for _, start, _, _ in VOLUMES:
+            remaining = (start + HIVE_OFFSET) * SECTOR - disk.tell()
+            while remaining:
+                data = disk.read(min(remaining, 1024 * 1024))
+                if not data:
+                    raise ValueError(f'{image}: truncated before the hive grant')
+                immutable.update(data)
+                remaining -= len(data)
+            grant = disk.read(HIVE_BYTES)
+            if len(grant) != HIVE_BYTES:
+                raise ValueError(f'{image}: truncated hive grant')
+            grants.append(grant)
+        for data in iter(lambda: disk.read(1024 * 1024), b''):
+            immutable.update(data)
+    return immutable.hexdigest(), grants
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    generation: int
+    manifest: int
+    images: tuple[range, ...]
+
+    def regions(self):
+        return (range(self.manifest, self.manifest + 1), *self.images)
+
+
+def offsets(cell, count, start=0, stride=4):
+    if start + count * stride > len(cell):
+        raise ValueError('out-of-bounds hive index')
+    return (struct.unpack_from('<I', cell, start + i * stride)[0] for i in range(count))
+
+
+def hive_name(cell, start, length, compressed):
+    if start + length > len(cell):
+        raise ValueError('out-of-bounds hive name')
+    return bytes(cell[start:start + length]).decode('latin-1' if compressed else 'utf-16-le')
+
+
+def verify_probe(cells, root, identity, generation):
+    # Walk the stable SYSTEM key to prove the committed images contain the
+    # persisted values, not just a manifest asserting this generation.
+    def children(index, allow_root=True):
+        cell = cells[index]
+        kind, count = struct.unpack_from('<2sH', cell)
+        if kind == b'ri' and allow_root:
+            for leaf in offsets(cell, count, start=4):
+                yield from children(leaf, False)
+        elif kind in (b'li', b'lf', b'lh'):
+            yield from offsets(cell, count, start=4, stride=4 if kind == b'li' else 8)
+        else:
+            raise ValueError('invalid hive subkey index')
+
+    cell = cells[root]
+    for name in ('controlset001', 'control', 'rbt'):
+        count = struct.unpack_from('<I', cell, 20)[0]
+        index = struct.unpack_from('<I', cell, 28)[0]
+        matches = []
+        if count:
+            for child in children(index):
+                node = cells[child]
+                kind, flags = struct.unpack_from('<2sH', node)
+                length = struct.unpack_from('<H', node, 72)[0]
+                if kind != b'nk' or flags & 1:
+                    raise ValueError('invalid stable hive key')
+                if hive_name(node, 76, length, flags & 0x20).casefold() == name:
+                    matches.append(node)
+        if len(matches) != 1:
+            raise ValueError(f'missing or ambiguous SYSTEM probe path component {name}')
+        cell = matches[0]
+
+    count, index = struct.unpack_from('<II', cell, 36)
+    expected = {'identity': identity, 'bootcount': generation}
+    for entry in offsets(cells[index], count):
+        value = cells[entry]
+        kind, length, size, data, typ, flags = struct.unpack_from('<2sHIIIH', value)
+        if kind != b'vk':
+            raise ValueError('invalid hive value')
+        name = hive_name(value, 20, length, flags & 1).casefold()
+        if name in ('identity', 'bootcount'):
+            if size != 0x80000004 or typ != 4 or data != expected.pop(name, None):
+                raise ValueError(f'incorrect SYSTEM probe {name}={data}')
+    if expected:
+        raise ValueError(f'missing SYSTEM probe value(s): {", ".join(expected)}')
+
+
+def verify_hive(image, identity, generation, name):
+    signature, seq1, seq2 = struct.unpack_from('<4sII', image)
+    major, minor, typ, fmt, root, length, cluster = struct.unpack_from('<7I', image, 20)
+    checksum = 0
+    for word in struct.unpack_from('<127I', image):
+        checksum ^= word
+    checksum = {0: 1, 0xffffffff: 0xfffffffe}.get(checksum, checksum)
+    if (signature != b'regf' or seq1 != seq2 or seq1 < 2 or not 3 <= minor <= 5
+            or (major, typ, fmt, cluster) != (1, 0, 1, 1) or length != len(image) - HBLOCK
+            or checksum != struct.unpack_from('<I', image, 0x1fc)[0]):
+        raise ValueError('invalid Cmlib regf header')
+
+    cells = {}
+    start = HBLOCK
+    while start < len(image):
+        signature, offset, size = struct.unpack_from('<4sII', image, start)
+        end = start + size
+        if (signature != b'hbin' or offset != start - HBLOCK
+                or not size or size % HBLOCK or end > len(image)):
+            raise ValueError('invalid Cmlib hive bin')
+        pos = start + 32
+        while pos < end:
+            size = struct.unpack_from('<i', image, pos)[0]
+            length = abs(size)
+            if not length or length % 8 or pos + length > end:
+                raise ValueError('invalid Cmlib hive cell extent')
+            if size < 0 and (name == 'SYSTEM' or pos - HBLOCK == root):
+                cells[pos - HBLOCK] = image[pos + 4:pos + length]
+            pos += length
+        start = end
+    if cells[root][:2] != b'nk':
+        raise ValueError('invalid Cmlib hive root cell')
+    if name == 'SYSTEM':
+        verify_probe(cells, root, identity, generation)
+
+
+def checkpoints(grant, start, mode):
+    banks = {}
+    view = memoryview(grant)
+    for i in range(2):
+        bank = i * BANK_SECTORS
+        manifest = bytes(view[bank * SECTOR:(bank + 1) * SECTOR])
+        if manifest == bytes(SECTOR):
+            if any(view[bank * SECTOR:(bank + BANK_SECTORS) * SECTOR]):
+                raise ValueError(f'desktop {mode}: nonblank hive data without a manifest in bank {i}')
+            continue
+        magic, generation, identity, *fields, crc = struct.unpack_from('<8s9I', manifest)
+        if (magic != b'RBTHIVE1' or identity != mode or not generation
+                or (generation - 1) % 2 != i or any(manifest[44:])
+                or zlib.crc32(manifest[:40] + bytes(SECTOR - 40)) != crc):
+            raise ValueError(f'desktop {mode}: invalid hive manifest in bank {i}')
+        images = []
+        for j, (name, slot) in enumerate(SLOTS):
+            size, crc = fields[2 * j:2 * j + 2]
+            lba = bank + slot
+            if not 2 * HBLOCK <= size <= SLOT_SECTORS * SECTOR or size % HBLOCK:
+                raise ValueError(f'desktop {mode}: invalid {name} image length in generation {generation}')
+            image = view[lba * SECTOR:lba * SECTOR + size]
+            try:
+                if zlib.crc32(image) != crc:
+                    raise ValueError('image CRC mismatch')
+                verify_hive(image, identity, generation, name)
+            except (ValueError, KeyError, struct.error) as error:
+                raise ValueError(f'desktop {mode}: {name} in generation {generation}: {error}') from error
+            images.append(range(start + lba, start + lba + size // SECTOR))
+        banks[generation] = Checkpoint(generation, start + bank, tuple(images))
+
+    newest = max(banks, default=0)
+    if sorted(banks) != list(range(max(1, newest - 1), newest + 1)):
+        raise ValueError(f'desktop {mode}: nonconsecutive checkpoint generations {sorted(banks)}')
+    return banks
+
+
+def prepare(work):
+    image = work / IMAGE
+    if image.exists():
+        check_media(image)
+    else:
+        create(image)
+    immutable, grants = snapshot(image)
+    for (_, start, _, mode), grant in zip(VOLUMES, grants):
+        checkpoints(grant, start + HIVE_OFFSET, mode)
+    (work / BASELINE).write_text(immutable + '\n', encoding='ascii')
+    with (work / BASELINE_HIVES).open('wb') as baseline:
+        for grant in grants:
+            baseline.write(grant)
+    (work / 'nt-disks.events').write_text('\n'.join(TRACE_EVENTS) + '\n', encoding='ascii')
+    (work / TRACE).unlink(missing_ok=True)
+
+
+def verify_unchanged(old, new, start, banks):
+    old, new = memoryview(old), memoryview(new)
+    pos = 0
+    for bank in sorted(banks.values(), key=lambda bank: bank.manifest):
+        for region in bank.regions():
+            lo, hi = ((lba - start) * SECTOR for lba in (region.start, region.stop))
+            if old[pos:lo] != new[pos:lo]:
+                raise ValueError(f'hive padding changed between LBAs {start + pos // SECTOR} and {region.start}')
+            pos = hi
+    if old[pos:] != new[pos:]:
+        raise ValueError(f'hive padding changed after LBA {start + pos // SECTOR - 1}')
+
+
+def verify_volume_trace(proof, prior, saved, reads, writes, flush_windows, end):
+    last_write = 0
+
+    def next_read(sector, before):
+        times = reads.get(sector, ())
+        i = bisect_right(times, last_write)
+        if i == len(times) or times[i] >= before:
+            raise ValueError(f'missing NVMe read at LBA {sector} before trace line {before}')
+        return times[i]
+
+    def write(sector, flushed=False):
+        nonlocal last_write
+        if not writes:
+            raise ValueError(f'missing NVMe write at LBA {sector}')
+        line, actual = writes.popleft()
+        if actual != sector:
+            raise ValueError(f'NVMe trace line {line}: wrote LBA {actual}, expected {sector}')
+        if flushed:
+            flush_windows.append((last_write, line))
+        last_write = line
+
+    def next_write_line():
+        return writes[0][0] if writes else end
+
+    for loaded, checkpoint in zip((prior, saved[0]), saved):
+        # These reads must precede the disk proof, not be checkpoint readbacks.
+        grant = proof + 1
+        restore = (range(grant, grant + HIVE_SECTORS),) if loaded is None else loaded.regions()
+        boundary = next_write_line()
+        first_read = min(next_read(sector, boundary) for region in restore for sector in region)
+        for bank in range(2):
+            first_read = min(first_read, next_read(grant + bank * BANK_SECTORS, boundary))
+        if last_write:
+            flush_windows.append((last_write, first_read))
+
+        next_read(proof, boundary)
+        write(proof)
+        flush_windows.append((last_write, next_read(proof, next_write_line())))
+        write(proof)
+        flush_windows.append((last_write, next_read(proof, next_write_line())))
+
+        for image in checkpoint.images:
+            # HvWriteHive writes the incomplete header, all stable bins, then
+            # the completed header. Its two flushes enclose the second header.
+            header_end = image.start + HBLOCK // SECTOR
+            for sector in image:
+                write(sector)
+            for sector in range(image.start, header_end):
+                write(sector, flushed=sector == image.start)
+            # Finish this hive before starting the next hive or the manifest.
+            flush_windows.append((last_write, next_write_line()))
+        write(checkpoint.manifest)
+
+    flush_windows.append((last_write, end))
+    if writes:
+        raise ValueError(f'unexpected extra NVMe write at trace line {writes[0][0]}')
+
+
+def verify_trace(path, runs):
+    # The controller trace, not guest output, witnesses proof and hive I/O.
+    request = re.compile(r"pci_nvme_(read|write) cid \d+ (?:opname '([^']+)' )?"
+                         r'nsid (\d+) nlb (\d+) count (\d+) lba 0x([0-9a-fA-F]+)$')
+    flush = re.compile(r'pci_nvme_flush_ns nsid 0x0*1$')
+    failed = re.compile(r'pci_nvme_err_req_status (?:.* opc 0x0*1|.* nsid 1 .* opc 0x0+)$')
+    owners = {lba: mode for _, start, _, mode in VOLUMES
+              for lba in range(start + FAT_SECTORS, start + PART_SECTORS)}
+    reads = defaultdict(list)
+    writes = defaultdict(deque)
+    flushes = []
+    line = 0
+    with path.open(encoding='ascii', errors='replace') as trace:
+        for line, record in enumerate(trace, 1):
+            record = record.rstrip()
+            if failed.search(record) or any(event in record for event in OTHER_MUTATIONS):
+                raise ValueError(f'unexpected NVMe media operation: {record}')
+            if f'{FLUSH} ' in record:
+                if not flush.search(record):
+                    raise ValueError(f'unexpected NVMe flush: {record}')
+                flushes.append(line)
+            if 'pci_nvme_read ' not in record and 'pci_nvme_write ' not in record:
+                continue
+            match = request.search(record)
+            if match is None:
+                raise ValueError(f'unrecognized NVMe trace record: {record}')
+            op, verb, nsid, nlb, size, lba = match.groups()
+            sector = int(lba, 16)
+            mode = owners.get(sector)
+            single = nsid == '1' and nlb == '1' and size == str(SECTOR)
+            if op == 'read':
+                if single and mode is not None:
+                    reads[sector].append(line)
+            else:
+                if not single or verb != 'NVME_NVM_CMD_WRITE' or mode is None:
+                    raise ValueError(f'unexpected NVMe write: {record}')
+                writes[mode].append((line, sector))
+
+    flush_windows = []
+    for _, start, _, mode in VOLUMES:
+        prior, saved = runs[mode]
+        verify_volume_trace(start + FAT_SECTORS, prior, saved, reads, writes[mode], flush_windows, line + 1)
+    # Flushes are namespace-wide. Match distinct events to each required fence,
+    # even when the two desktops' command streams interleave.
+    for start, end in sorted(flush_windows, key=lambda window: window[1]):
+        i = bisect_right(flushes, start)
+        if i == len(flushes) or flushes[i] >= end:
+            raise ValueError(f'missing NVMe flush between trace lines {start} and {end}')
+        del flushes[i]
+
+
+def verify_logs(serial, runs):
+    reports = defaultdict(list)
+    expected = {}
+    for marker, _, volume, mode in VOLUMES:
+        prior, saved = runs[mode]
+        loaded = prior.generation if prior else 0
+        proof = f'RBT disk proof PASS id={volume:08x} marker={marker}'.encode()
+        expected[str(mode).encode()] = [
+            f'RBT hive loaded generation={loaded} identity={mode}'.encode(),
+            proof,
+            f'RBT hive saved generation={saved[0].generation} identity={mode}'.encode(),
+            f'RBT hive loaded generation={saved[0].generation} identity={mode}'.encode(),
+            proof,
+            f'RBT hive saved generation={saved[1].generation} identity={mode}'.encode(),
+        ]
+    for mode, message in re.findall(
+            rb'(?m)^\[COMP-LOG\] (\d+): (RBT (?:hive\b|disk proof PASS\b)[^\r\n]*)\r?$', serial):
+        disk = re.fullmatch(rb'(RBT disk proof PASS id=)([0-9a-fA-F]{8})( marker=[AB])', message)
+        if disk:
+            prefix, volume, marker = disk.groups()
+            message = prefix + volume.lower() + marker
+        reports[mode].append(message)
+    if reports != expected:
+        raise ValueError(f'unexpected NT disk/hive proof reports: {dict(reports)}; expected {expected}')
+
+
+def verify(work):
+    image = work / IMAGE
+    check_media(image)
+    immutable, grants = snapshot(image)
+    if immutable != (work / BASELINE).read_text(encoding='ascii').strip():
+        raise ValueError(f'{image}: raw media changed outside the hive grants (including GPT/FAT16/proof)')
+    baseline = memoryview((work / BASELINE_HIVES).read_bytes())
+    if len(baseline) != len(VOLUMES) * HIVE_BYTES:
+        raise ValueError('incorrect hive baseline size')
+    runs = {}
+    for i, ((_, start, _, mode), new) in enumerate(zip(VOLUMES, grants)):
+        start += HIVE_OFFSET
+        old = baseline[i * HIVE_BYTES:(i + 1) * HIVE_BYTES]
+        before = checkpoints(old, start, mode)
+        prior = before[max(before)] if before else None
+        generation = prior.generation if prior else 0
+        after = checkpoints(new, start, mode)
+        expected = [generation + 1, generation + 2]
+        if sorted(after) != expected:
+            raise ValueError(f'desktop {mode}: saved generations {sorted(after)}, expected {expected}')
+        verify_unchanged(old, new, start, after)
+        runs[mode] = prior, [after[generation] for generation in expected]
+
+    verify_trace(work / TRACE, runs)
+    verify_logs((work / 'serial.log').read_bytes(), runs)
+    spans = ', '.join(f'{mode}: {prior.generation if prior else 0}->{saved[-1].generation}'
+                      for mode, (prior, saved) in runs.items())
+    print(f'PASS: both desktops proved their own NT disk and saved two Cmlib checkpoints ({spans}); '
+          'NVMe witnessed the restores and confined writes to the proof and active hive sectors; '
+          'proof sectors restored and all other media bytes unchanged')
+
+
+def main():
+    if len(sys.argv) < 3:
+        sys.exit(f'usage: {sys.argv[0]} prepare|verify WORKDIR | run WORKDIR SECONDS QEMU [ARGS...]')
+    action, directory, *args = sys.argv[1:]
+    work = Path(directory).resolve()
+    if action in ('prepare', 'run'):
+        work.mkdir(parents=True, exist_ok=True)
+    with (work / '.nt-disks.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if action == 'prepare' and not args:
+            prepare(work)
+        elif action == 'verify' and not args:
+            verify(work)
+        elif action == 'run' and len(args) >= 2:
+            prepare(work)
+            oracle = str(Path(__file__).with_name('engine_windows.py'))
+            sys.argv = [oracle, str(work), *args]
+            runpy.run_path(oracle, run_name='__main__')
+            verify(work)
+        else:
+            raise ValueError('expected prepare|verify WORKDIR or run WORKDIR SECONDS QEMU [ARGS...]')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(f'NT disks: {error}\n{error.stdout}{error.stderr}')
+    except (OSError, ValueError) as error:
+        sys.exit(f'NT disks: {error}')

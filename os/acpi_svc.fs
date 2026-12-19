@@ -1,13 +1,13 @@
 [<AutoOpen>]
 module AcpiSvc
 
+open RcAttrs
+
 // ACPI service proc (track P): owns the AML namespace in its own GC heap and
-// answers requests over a ring. Protocol (all offsets into msgPayload):
-//
-//   client: m = msgAlloc 4096; fill request; ringTryWriteWake acpiReqRing m
-//           then sync (Recv replyRing) -> the same m comes back, answered.
-//   request  +0 kind (i32)   +8 reply ring (i64)   +16.. kind-specific
-//   reply    +4 status (i32: 0 ok, <0 error)        +16.. kind-specific
+// accepts explicitly wired client connections. One request buffer travels
+// to the service and back on that client's own pair of endpoints.
+//   request  +0 kind (i32)   +16.. kind-specific
+//   reply    +4 status (i32: 0 ok, <0 error)   +16.. kind-specific
 //
 //   1 FIND     +16 index n (i32), +24 HID/CID string (NUL-terminated).
 //              n-th present device (by _STA) whose _HID or _CID matches.
@@ -23,7 +23,7 @@ module AcpiSvc
 //   4 PRT      +40 bridge path; reply +16 count, entries of 64 bytes from +32:
 //              +0 address (i64) +8 pin +16 source index / GSI +24 resolved GSI
 //              (link device's current IRQ, -1 if none) +32 source path (32 bytes)
-//   5 SUBSCRIBE +24 ring for notifications; each Notify sends a fresh msg:
+//   5 SUBSCRIBE to the connection's events; each Notify sends a fresh buffer:
 //              kind 6 NOTIFY, +16 value, +24 path of the notified node
 //   7 EC_QUERY +16 query number: evaluates <EC>._Qxx, then drains Notify
 //   8 EC_UP    EC driver ready: runs the EmbeddedControl _REG(3,1)
@@ -34,41 +34,45 @@ module AcpiSvc
 //   11 POWEROFF: quiesce drivers (kind 15/16), _TTS(5), \_S5 -> SLP_TYPa/b,
 //              _PTS(5), _SST, then the PM1 write (pci.fs acpiPoweroff)
 //   12 REBOOT: quiesce, _TTS(5), reset (pci.fs acpiReboot)
-//              both reply only on failure (acpi_client.fs acpiSvcPoweroff/Reboot)
-//   14 QUIESCE_REGISTER +16 ring +24 timeout ms +28 order +32 name (below)
-//   13 GPE_REGISTER +16 gpe, +24 ring: the service enables the GPE and sends
-//              gpe+1 to the ring on each event (EC driver)
+//              both reply only on failure
+//   14 QUIESCE_REGISTER +24 timeout ms +28 order +32 name (below)
+//   13 GPE_REGISTER +16 gpe: the service sends gpe+1 on the EC event port.
 // Events: the service owns the SCI. Fixed power/sleep button -> NOTIFY
 // "LNXPWRBN"/"LNXSLPBN" 0x80; GPE _Lxx/_Exx run here, their Notify()s go to
 // subscribers (kind 6). Boot log: @ADEV (devices), @GPE, @TZ (thermal zones),
-// @AC/@BAT (power supply), INTx routes.
+// @AC/@BAT (power supply), @CST/@PCT/@PSS/@PPC (firmware CPU power data),
+// INTx routes.
 
-let acpiSubs : int[] = Array.zeroCreate 16
-let mutable acpiSubN = 0
+[<PerProc>]
+let private acpiSubs : SendEndpoint[] = Array.zeroCreate 16
+[<PerProc>]
+let mutable private acpiSubN = 0
 
-let pRd32 (m: int) (off: int) = ptrRead32 (msgPayload m + off)
-let pWr32 (m: int) (off: int) (v: int) = ptrWrite32 (msgPayload m + off) v
-let pRd64 (m: int) (off: int) = ptrRead64 (msgPayload m + off)
-let pWr64 (m: int) (off: int) (v: int) = ptrWrite64 (msgPayload m + off) v
+let private pRd64 (m: AcpiPacket) (off: int<bytes>) = kRd64 m.AcpiPayload off
+let private pWr64 (m: AcpiPacket) (off: int<bytes>) (v: int64) = kWr64 m.AcpiPayload off v
 
-let pStr (m: int) (off: int) : ABuf =
-    let a = msgPayload m + off
+let private pStr (m: AcpiPacket) (off: int<bytes>) : ABuf =
+    let a = kAdd m.AcpiPayload off
+    let cap = min 255 (m.AcpiSize - int off)
     let mutable n = 0
-    while n < 255 && ptrRead8 (a + n) <> 0 do n <- n + 1
+    while n < cap && kRd8 a (n * 1<bytes>) <> 0 do n <- n + 1
     let b = abNew n
     let mutable i = 0
     while i < n do
-        abSet b i (ptrRead8 (a + i))
+        abSet b i (kRd8 a (i * 1<bytes>))
         i <- i + 1
     b
-let pPutBuf (m: int) (off: int) (b: ABuf) (maxLen: int) =
-    let a = msgPayload m + off
-    let n = if b.BLen < maxLen - 1 then b.BLen else maxLen - 1
+
+let private pPutBuf (m: AcpiPacket) (off: int<bytes>) (b: ABuf) (maxLen: int<bytes>) : int =
+    let a = kAdd m.AcpiPayload off
+    let cap = min (int maxLen) (m.AcpiSize - int off)
+    let n = max 0 (min b.BLen (cap - 1))
     let mutable i = 0
     while i < n do
-        ptrWrite8 (a + i) (abGet b i)
+        kWr8 a (i * 1<bytes>) (abGet b i)
         i <- i + 1
-    ptrWrite8 (a + n) 0
+    if cap > 0 then kWr8 a (n * 1<bytes>) 0
+    n
 
 // path of a node as a byte string
 let rec pathAdd (sb: ABuild) (n: int) =
@@ -175,15 +179,18 @@ let drainNotify () =
         putS " 0x"
         outHex (int64 v)
         nl ()
-        let mutable i = 0
-        while i < acpiSubN do
-            let m = msgAlloc 256
-            if m <> 0 then
-                pWr32 m 0 6
-                pWr32 m 16 v
-                pPutBuf m 24 (pathOf n) 200
-                if ringTryWriteWake acpiSubs.[i] m = 0 then msgRelease m
-            i <- i + 1
+        if acpiSubN > 0 then
+            let path = pathOf n
+            let mutable i = 0
+            while i < acpiSubN do
+                let h = bufAlloc 256
+                if h <> 0 then
+                    let m = acpiPacket h
+                    acpiWrite32 m 0 6
+                    acpiWrite32 m 16 v
+                    pPutBuf m 24<bytes> path 200<bytes> |> ignore
+                    if acpiSendPacket acpiSubs.[i] h <> 1 then bufRelease h
+                i <- i + 1
 
 // ---- SCI, fixed events, GPEs -------------------------------------------------------
 // The service owns the SCI (FADT SCI_INT through the IOAPIC). Model: ACPICA's
@@ -191,85 +198,114 @@ let drainNotify () =
 // GPEs with a \_GPE._Lxx/_Exx method that no device lists in _PRW (wake-only)
 // are enabled, plus GPEs a driver registered (EC: acpiGpeRegister). The fixed
 // power/sleep buttons are enabled when the FADT says they are fixed hardware.
-// The ISR masks the SCI pin, sets sciFlag and wakes the service proc, which
-// dispatches and unmasks.
-let mutable sciPm1a = 0
-let mutable sciPm1b = 0
-let mutable sciPm1Len = 0
-let mutable sciGpe0 = 0
-let mutable sciGpe0Len = 0
-let mutable sciGpe1 = 0
-let mutable sciGpe1Len = 0
-let mutable sciGpe1Base = 0
-let mutable sciGpeCount = 0
-let mutable sciIrq = -1
-let mutable sciGsi = -1
-let mutable sciRedir = 0
-let mutable sciIoIdx = -1
-let mutable sciPage = 0            // +0 flag, +4 waiter state addr, +64 ISR
-let mutable sciFixedPwr = 0
-let mutable sciFixedSlp = 0
-let mutable sciCount = 0
-let sciVector = 0x4B
-let mutable sciUseIrq = 1          // route the SCI (0: poll only)
-let mutable sciUseFlag = 1         // wait on the ISR flag (0: poll only)
+// The indexed IOAPIC wake stub masks the SCI before EOI. The service drains
+// the controller and unmasks the line.
+type AcpiRoutes =
+    { IsaGsi: int[]
+      Bridges: Bdf[]
+      Pins: (Bdf * int)[] }
+
+[<Struct>]
+type AcpiSci =
+    { Ioapic: MmioBase
+      GsiBase: int
+      RedirMax: int
+      IsaFlags: int[] }
+
+let private noPort = ioPortOf 0
+[<PerProc>]
+let mutable private sciPm1a = noPort
+[<PerProc>]
+let mutable private sciPm1Len = 0<bytes>
+[<PerProc>]
+let mutable private sciGpe0 = noPort
+[<PerProc>]
+let mutable private sciGpe0Len = 0<bytes>
+[<PerProc>]
+let mutable private sciGpe1 = noPort
+[<PerProc>]
+let mutable private sciGpe1Len = 0<bytes>
+[<PerProc>]
+let mutable private sciGpe1Base = 0
+[<PerProc>]
+let mutable private sciGpeCount = 0
+[<PerProc>]
+let mutable private sciIrq = -1
+[<PerProc>]
+let mutable private sciGsi = -1
+[<PerProc>]
+let mutable private sciRedir = 0
+[<PerProc>]
+let mutable private sciIoIdx = -1
+[<PerProc>]
+let mutable private sciWait = 0<irqwait>
+[<PerProc>]
+let mutable private sciFixedPwr = 0
+[<PerProc>]
+let mutable private sciFixedSlp = 0
 // per GPE: 0 none, 1 level method, 2 edge method, 3 driver ring; wake marks
+[<PerProc>]
 let gpeKind : int[] = Array.zeroCreate 256
+[<PerProc>]
 let gpeNode : int[] = Array.create 256 -1
+[<PerProc>]
 let gpeWake : int[] = Array.zeroCreate 256
+[<PerProc>]
 let gpeOn : int[] = Array.zeroCreate 256
+[<PerProc>]
 let gpeCount : int[] = Array.zeroCreate 256
-let gpeRing : int[] = Array.zeroCreate 256
+[<PerProc>]
+let private gpePortTx : SendEndpoint[] = Array.zeroCreate 256
 
-let fadtIoAddr (legacyOff: int) (gasOff: int) : int =
-    let f = acpiFadt
-    let lg = ptrRead32 (f + legacyOff)
-    if lg <> 0 then lg
-    elif ptrRead32 (f + 4) > gasOff + 4 then ptrRead32 (f + gasOff + 4)
-    else 0
-let sciReadFadt () =
-    let f = acpiFadt
-    if f <> 0 then
-        sciIrq <- ptrRead16 (f + 46)
-        sciPm1a <- fadtIoAddr 56 148
-        sciPm1b <- fadtIoAddr 60 160
-        sciPm1Len <- ptrRead8 (f + 88)
-        sciGpe0 <- fadtIoAddr 80 220
-        sciGpe1 <- fadtIoAddr 84 232
-        sciGpe0Len <- ptrRead8 (f + 92)
-        sciGpe1Len <- ptrRead8 (f + 93)
-        sciGpe1Base <- ptrRead8 (f + 94)
-        let flags = ptrRead32 (f + 112)
-        sciFixedPwr <- if ((flags >>> 4) &&& 1) = 0 then 1 else 0
-        sciFixedSlp <- if ((flags >>> 5) &&& 1) = 0 then 1 else 0
-        let n0 = if sciGpe0 <> 0 then sciGpe0Len * 4 else 0
-        let n1 = if sciGpe1 <> 0 then sciGpe1Base + sciGpe1Len * 4 else 0
-        let n = if n1 > n0 then n1 else n0
-        sciGpeCount <- if n > 256 then 256 else n
+let private fadtIoAddr (f: KPtr) (legacyOff: int<bytes>) (gasOff: int<bytes>) : IoPort =
+    let lg = u32ToI64 (kRd32 f legacyOff)
+    let addr =
+        if lg <> 0L then lg
+        elif kRd32 f 4<bytes> * 1<bytes> >= gasOff + 12<bytes> && kRd8 f gasOff = 1 then
+            kRd64 f (gasOff + 4<bytes>)
+        else 0L
+    if addr > 0L && addr < 0x10000L then ioPortOf (int addr) else noPort
 
-// GPE register ports: (status port, enable port, bit); status port 0 = none
-let gpeStsPort (g: int) : int =
-    if sciGpe0 <> 0 && g < sciGpe0Len * 4 then sciGpe0 + g / 8
-    elif sciGpe1 <> 0 && g >= sciGpe1Base && g < sciGpe1Base + sciGpe1Len * 4 then sciGpe1 + (g - sciGpe1Base) / 8
-    else 0
-let gpeEnPort (g: int) : int =
-    if sciGpe0 <> 0 && g < sciGpe0Len * 4 then sciGpe0 + sciGpe0Len / 2 + g / 8
-    elif sciGpe1 <> 0 && g >= sciGpe1Base && g < sciGpe1Base + sciGpe1Len * 4 then sciGpe1 + sciGpe1Len / 2 + (g - sciGpe1Base) / 8
-    else 0
-let gpeBit (g: int) : int =
-    let b = if g >= sciGpe1Base && sciGpe1 <> 0 && g >= sciGpe0Len * 4 then g - sciGpe1Base else g
+let private sciReadFadt (fadt: PAddr) =
+    if fadt <> acpiNone then
+        let f = kvaOfPaddr fadt
+        sciIrq <- kRd16 f 46<bytes>
+        sciPm1a <- fadtIoAddr f 56<bytes> 148<bytes>
+        sciPm1Len <- kRd8 f 88<bytes> * 1<bytes>
+        sciGpe0 <- fadtIoAddr f 80<bytes> 220<bytes>
+        sciGpe1 <- fadtIoAddr f 84<bytes> 232<bytes>
+        sciGpe0Len <- kRd8 f 92<bytes> * 1<bytes>
+        sciGpe1Len <- kRd8 f 93<bytes> * 1<bytes>
+        sciGpe1Base <- kRd8 f 94<bytes>
+        let flags = kRd32 f 112<bytes>
+        sciFixedPwr <- if (flags &&& 0x10) = 0 then 1 else 0
+        sciFixedSlp <- if (flags &&& 0x20) = 0 then 1 else 0
+        let n0 = if sciGpe0 <> noPort then int sciGpe0Len * 4 else 0
+        let n1 = if sciGpe1 <> noPort then sciGpe1Base + int sciGpe1Len * 4 else 0
+        sciGpeCount <- min 256 (max n0 n1)
+
+// GPE register index within its status or enable bank. The blocks are
+// contiguous I/O ports; the first half is status and the second is enable.
+let private gpePort (g: int) (enable: bool) : IoPort =
+    if sciGpe0 <> noPort && g < int sciGpe0Len * 4 then
+        sciGpe0 + ((if enable then int sciGpe0Len / 2 else 0) + g / 8) * 1<ioport>
+    elif sciGpe1 <> noPort && g >= sciGpe1Base && g < sciGpe1Base + int sciGpe1Len * 4 then
+        sciGpe1 + ((if enable then int sciGpe1Len / 2 else 0) + (g - sciGpe1Base) / 8) * 1<ioport>
+    else noPort
+let private gpeBit (g: int) : int =
+    let b = if g >= sciGpe1Base && sciGpe1 <> noPort && g >= int sciGpe0Len * 4 then g - sciGpe1Base else g
     1 <<< (b % 8)
 let gpeSetEnable (g: int) (on: int) =
-    let p = gpeEnPort g
-    if p <> 0 then
-        let v = portIn8 p
-        portOut8 p (if on <> 0 then v ||| gpeBit g else v &&& ~~~(gpeBit g))
+    let p = gpePort g true
+    if p <> noPort then
+        let v = ioRd8 p 0<regoff>
+        ioWr8 p 0<regoff> (if on <> 0 then v ||| gpeBit g else v &&& ~~~(gpeBit g))
 let gpeClearStatus (g: int) =
-    let p = gpeStsPort g
-    if p <> 0 then portOut8 p (gpeBit g)
+    let p = gpePort g false
+    if p <> noPort then ioWr8 p 0<regoff> (gpeBit g)
 let gpeStatus (g: int) : int =
-    let p = gpeStsPort g
-    if p = 0 then 0 elif (portIn8 p &&& gpeBit g) <> 0 then 1 else 0
+    let p = gpePort g false
+    if p = noPort then 0 elif (ioRd8 p 0<regoff> &&& gpeBit g) <> 0 then 1 else 0
 
 let hexVal (c: int) : int =
     if c >= 0x30 && c <= 0x39 then c - 0x30
@@ -307,68 +343,38 @@ let gpeScanWake () =
         if nsType.[n] = tyDevice then markWakeOf n
         n <- nsWalkNext 0 n
 
-// ISR: mask the SCI pin, flag = 1, wake the waiter (SLEEPING -> READY), EOI
-let sciBuildIsr () =
-    let pg = sciPage
-    let isr = pg + 64
-    let code = [| 0x50; 0x51; 0x52;
-                  0x48; 0xB9; 0; 0; 0; 0; 0; 0; 0; 0;          // mov rcx, ioapicBase   (+3, imm at +5)
-                  0xC7; 0x01; 0; 0; 0; 0;                      // mov dword [rcx], reg   (imm at +15)
-                  0xC7; 0x41; 0x10; 0; 0; 0; 0;                // mov dword [rcx+16], redir|mask (imm at +22)
-                  0x48; 0xB9; 0; 0; 0; 0; 0; 0; 0; 0;          // mov rcx, flag          (imm at +28)
-                  0xC7; 0x01; 0x01; 0x00; 0x00; 0x00;          // mov dword [rcx], 1
-                  0xFF; 0x41; 0x08;                            // inc dword [rcx+8] (ISR count)
-                  0x8B; 0x49; 0x04;                            // mov ecx, [rcx+4]
-                  0x85; 0xC9;                                  // test ecx, ecx
-                  0x74; 0x10;                                  // jz +16
-                  0xB8; 0x03; 0x00; 0x00; 0x00;                // mov eax, SLEEPING
-                  0xBA; 0x01; 0x00; 0x00; 0x00;                // mov edx, READY
-                  0xF0; 0x48; 0x0F; 0xB1; 0x11;                // lock cmpxchg [rcx], rdx
-                  0x90;
-                  0x48; 0xB9; 0; 0; 0; 0; 0; 0; 0; 0;          // mov rcx, eoi           (imm at +70)
-                  0xC7; 0x01; 0x00; 0x00; 0x00; 0x00;          // mov dword [rcx], 0
-                  0x5A; 0x59; 0x58; 0x48; 0xCF |]
-    let mutable i = 0
-    while i < Array.length code do
-        ptrWrite8 (isr + i) code.[i]
-        i <- i + 1
-    ptrWrite64 (isr + 5) ioapicBase
-    ptrWrite32 (isr + 15) (0x10 + sciIoIdx * 2)
-    ptrWrite32 (isr + 22) (sciRedir ||| 0x10000)
-    ptrWrite64 (isr + 28) pg
-    ptrWrite64 (isr + 70) (lapicBase + 0xB0)
-    idtSetEntry sciVector isr
-
-// SCI pin: the ISO's flags; "conforming" means level/active-low for the SCI
-let sciRoute () =
-    ioapicInit ()
-    if sciIrq >= 0 && ioapicBase <> 0 then
-        let gsi = if sciIrq < 16 then acpiIsoGsi.[sciIrq] else sciIrq
-        let flags = if sciIrq < 16 then acpiIsoFlags.[sciIrq] else 0
-        let idx = gsi - acpiIoapicGsiBase
-        if idx >= 0 && idx <= ioapicMaxRedir then
+// SCI pin: the ISO's flags; "conforming" means level/active-low for the SCI.
+let private sciRoute (isoGsi: int[]) (sci: AcpiSci) =
+    let io = sci.Ioapic
+    if sciIrq >= 0 && io <> mmioOf 0L then
+        let gsi = if sciIrq < 16 then isoGsi.[sciIrq] else sciIrq
+        let flags = if sciIrq < 16 then sci.IsaFlags.[sciIrq] else 0
+        let idx = gsi - sci.GsiBase
+        if idx >= 0 && idx <= sci.RedirMax then
             let pol = if (flags &&& 3) = 1 then 0 else 1 <<< 13
             let trig = if ((flags >>> 2) &&& 3) = 1 then 0 else 1 <<< 15
+            let reg = 0x10<regoff> + idx * 2<regoff>
+            let wait = irqWaitAlloc ()
+            let redir = int (irqWaitVector wait) ||| pol ||| trig
+            irqWaitMaskIoapic wait io (ioapicLock ()) reg (redir ||| 0x10000)
+            sciWait <- wait
             sciGsi <- gsi
             sciIoIdx <- idx
-            sciRedir <- sciVector ||| pol ||| trig
-            sciBuildIsr ()
-            ioapicWrite (0x10 + idx * 2) 0x10000
-            ioapicWrite (0x11 + idx * 2) ((getLapicId () &&& 0xFF) <<< 24)
-            ioapicWrite (0x10 + idx * 2) sciRedir
+            sciRedir <- redir
+            ioapicWriteRegAt io reg (redir ||| 0x10000)
+            ioapicWriteRegAt io (reg + 1<regoff>) (rtLapicId () <<< 24)
+            ioapicWriteRegAt io reg redir
 
-let pm1EnPort () = sciPm1a + sciPm1Len / 2
-let sciInit () =
-    sciReadFadt ()
-    if sciPage = 0 then sciPage <- pageAllocContiguous 1
-    ptrWrite64 sciPage 0
-    acpiEnterAcpiMode ()
+let private pm1EnOff () = int sciPm1Len / 2 * 1<regoff>
+let sciInit mode fadt isoGsi sci =
+    sciReadFadt fadt
+    acpiEnterMode mode
     // fixed events: all off and clear, then the buttons ACPI owns
-    if sciPm1a <> 0 && sciPm1Len >= 4 then
-        portOut16 (pm1EnPort ()) 0
-        portOut16 sciPm1a 0xFFFF
+    if sciPm1a <> noPort && sciPm1Len >= 4<bytes> then
+        ioWr16 sciPm1a (pm1EnOff ()) 0
+        ioWr16 sciPm1a 0<regoff> 0xFFFF
         let en = (if sciFixedPwr <> 0 then 0x100 else 0) ||| (if sciFixedSlp <> 0 then 0x200 else 0)
-        portOut16 (pm1EnPort ()) en
+        ioWr16 sciPm1a (pm1EnOff ()) en
     // GPEs: disable + clear all, then enable runtime ones (ACPICA
     // AcpiEvInitializeGpeBlock + AcpiUpdateAllGpes)
     let mutable g = 0
@@ -384,7 +390,7 @@ let sciInit () =
             gpeOn.[g] <- 1
             gpeSetEnable g 1
         g <- g + 1
-    if sciUseIrq <> 0 then sciRoute ()
+    sciRoute isoGsi sci
     putS "[acpi] SCI irq="
     putd sciIrq
     putS " gsi="
@@ -394,24 +400,23 @@ let sciInit () =
     putS " gpe0="
     outHex (int64 sciGpe0)
     putS "/"
-    putd sciGpe0Len
+    putd (int sciGpe0Len)
     putS " gpes="
     putd sciGpeCount
     putS " flags="
     putd (if sciIrq >= 0 && sciIrq < 16 then acpiIsoFlags.[sciIrq] else -1)
     putS " pm1sts="
-    outHex (int64 (portIn16 sciPm1a))
+    outHex (if sciPm1a = noPort then 0L else int64 (ioRd16 sciPm1a 0<regoff>))
     putS " pm1en="
-    outHex (int64 (portIn16 (pm1EnPort ())))
+    outHex (if sciPm1a = noPort then 0L else int64 (ioRd16 sciPm1a (pm1EnOff ())))
     putS " cnt="
-    outHex (int64 (portIn16 acpiPm1aCnt))
+    outHex (if acpiPm1aCnt = 0 then 0L else int64 (ioRd16 (ioPortOf acpiPm1aCnt) 0<regoff>))
     putS " fixed pwr="
     putd sciFixedPwr
     putS " slp="
     putd sciFixedSlp
     nl ()
 
-// (separate helpers: putS of an if-expression of literals prints garbage)
 let gpeKindStr (g: int) =
     if gpeKind.[g] = 1 then putS " L"
     elif gpeKind.[g] = 2 then putS " E"
@@ -439,27 +444,30 @@ let logGpes () =
 let notifySubsFixed (name: string) (v: int) =
     let mutable i = 0
     while i < acpiSubN do
-        let m = msgAlloc 256
-        if m <> 0 then
-            pWr32 m 0 6
-            pWr32 m 16 v
-            pPutBuf m 24 (abOfString name) 200
-            if ringTryWriteWake acpiSubs.[i] m = 0 then msgRelease m
+        let h = bufAlloc 256
+        if h <> 0 then
+            let m = acpiPacket h
+            acpiWrite32 m 0 6
+            acpiWrite32 m 16 v
+            let path = kAdd m.AcpiPayload 24<bytes>
+            let len = strCopyBytes name path 199<bytes>
+            kWr8 path len 0
+            if acpiSendPacket acpiSubs.[i] h <> 1 then bufRelease h
         i <- i + 1
 
 let sciFixed () =
-    if sciPm1a <> 0 && sciPm1Len >= 4 then
-        let st = portIn16 sciPm1a
-        let en = portIn16 (pm1EnPort ())
+    if sciPm1a <> noPort && sciPm1Len >= 4<bytes> then
+        let st = ioRd16 sciPm1a 0<regoff>
+        let en = ioRd16 sciPm1a (pm1EnOff ())
         if (st &&& en &&& 0x100) <> 0 then
-            portOut16 sciPm1a 0x100
+            ioWr16 sciPm1a 0<regoff> 0x100
             putS "[acpi] event: fixed power button (isr="
-            putd (ptrRead32 (sciPage + 8))
+            putd (if sciIoIdx < 0 then 0 else irqWaitCount sciWait)
             putS ")"
             nl ()
             notifySubsFixed "LNXPWRBN" 0x80
         if (st &&& en &&& 0x200) <> 0 then
-            portOut16 sciPm1a 0x200
+            ioWr16 sciPm1a 0<regoff> 0x200
             putS "[acpi] event: fixed sleep button"
             nl ()
             notifySubsFixed "LNXSLPBN" 0x80
@@ -471,7 +479,10 @@ let gpeDispatch (g: int) =
     nl ()
     if gpeKind.[g] = 3 then
         gpeClearStatus g
-        ringTryWriteWake gpeRing.[g] (g + 1) |> ignore
+        if endpointTrySend gpePortTx.[g] (g + 1) = -2 then
+            gpePortTx.[g] <- 0L<_>
+            gpeOn.[g] <- 0
+            gpeSetEnable g 0
     else
         // edge: clear before the method; level: after (ACPICA AcpiEvGpeDispatch)
         if gpeKind.[g] = 2 then gpeClearStatus g
@@ -481,91 +492,95 @@ let gpeDispatch (g: int) =
         if gpeKind.[g] = 1 then gpeClearStatus g
         drainNotify ()
 
-let sciPoll () =
-    ptrWrite32 sciPage 0
+let sciPoll (sci: AcpiSci) =
     sciFixed ()
     let mutable g = 0
     while g < sciGpeCount do
         if gpeOn.[g] <> 0 && gpeStatus g <> 0 then gpeDispatch g
         g <- g + 1
-    sciCount <- sciCount + 1
-    if sciIoIdx >= 0 then ioapicWrite (0x10 + sciIoIdx * 2) sciRedir
+    if sciIoIdx >= 0 then ioapicWriteRegAt sci.Ioapic (0x10<regoff> + sciIoIdx * 2<regoff>) sciRedir
 
-// kind 13 GPE_REGISTER: +16 gpe, +24 ring. The service enables that GPE and,
-// on each SCI with its status set, clears the status and sends (gpe + 1) to
-// the ring (the EC driver then drains its queries).
-let reqGpeRegister (m: int) =
-    let g = pRd32 m 16
-    if g < 0 || g >= 256 || gpeStsPort g = 0 then pWr32 m 4 -1
+let reqGpeRegister (tx: SendEndpoint) (m: AcpiPacket) =
+    let g = acpiRead32 m 16
+    if g < 0 || g >= 256 || gpePort g false = noPort then acpiWrite32 m 4 -1
     else
         gpeKind.[g] <- 3
-        gpeRing.[g] <- pRd64 m 24
+        gpePortTx.[g] <- tx
         gpeOn.[g] <- 1
         gpeClearStatus g
         gpeSetEnable g 1
         logGpe g
-        pWr32 m 4 0
+        acpiWrite32 m 4 0
 
 // ---- request handlers ------------------------------------------------------------
-let reqFind (m: int) =
-    let n = findDevice (pStr m 24) (pRd32 m 16)
-    if n < 0 then pWr32 m 4 -1
+let reqFind (m: AcpiPacket) =
+    let n = findDevice (pStr m 24<bytes>) (acpiRead32 m 16)
+    if n < 0 then acpiWrite32 m 4 -1
     else
-        pWr32 m 4 0
-        pWr32 m 16 n
-        pPutBuf m 24 (pathOf n) 256
+        acpiWrite32 m 4 0
+        acpiWrite32 m 16 n
+        pPutBuf m 24<bytes> (pathOf n) 256<bytes> |> ignore
 
-let putValue (m: int) (v: AObj) =
+let putValue (m: AcpiPacket) (v: AObj) =
     match v with
     | OInt x ->
-        pWr32 m 16 1
-        pWr64 m 24 (int x)
+        acpiWrite32 m 16 1
+        pWr64 m 24<bytes> x
     | OStr b ->
-        pWr32 m 16 2
-        pWr64 m 24 b.BLen
-        pPutBuf m 32 b 3000
+        acpiWrite32 m 16 2
+        pWr64 m 24<bytes> (int64 (pPutBuf m 32<bytes> b 3000<bytes>))
     | OBuf b ->
-        pWr32 m 16 3
-        pWr64 m 24 b.BLen
-        pPutBuf m 32 b 3000
+        acpiWrite32 m 16 3
+        pWr64 m 24<bytes> (int64 (pPutBuf m 32<bytes> b 3000<bytes>))
     | OPkg a ->
-        pWr32 m 16 4
-        pWr64 m 24 a.Length
-    | _ -> pWr32 m 16 0
+        acpiWrite32 m 16 4
+        pWr64 m 24<bytes> (int64 a.Length)
+    | _ -> acpiWrite32 m 16 0
 
-let reqEval (m: int) =
-    let n = resolveStrPath (pStr m 40) 0
-    if n < 0 then pWr32 m 4 -1
+let reqEval (role: AcpiRole) (m: AcpiPacket) =
+    let n = resolveStrPath (pStr m 40<bytes>) 0
+    let argc = acpiRead32 m 16
+    let permitted =
+        if n < 0 then false
+        elif role = AcpiNamespace then true
+        elif argc <> 0 then false
+        else
+            let seg = nsName.[n]
+            let owner = nsParent.[n]
+            (seg = nsSegOf "_LID" && devHasId owner (abOfString "PNP0C0D")) ||
+            (seg = nsSegOf "HDEM" && devHasId owner (abOfString "INT33D5"))
+    if not permitted || argc < 0 || argc > 2 then acpiWrite32 m 4 -1
     else
-        let argc = pRd32 m 16
         let args = Array.create argc ONone
-        if argc > 0 then args.[0] <- OInt (int64 (pRd64 m 24))
-        if argc > 1 then args.[1] <- OInt (int64 (pRd64 m 32))
+        if argc > 0 then args.[0] <- OInt (pRd64 m 24<bytes>)
+        if argc > 1 then args.[1] <- OInt (pRd64 m 32<bytes>)
         let v = evalNode n args
         if aErr <> 0 then
-            pWr32 m 4 (-100 - aErr)
+            acpiWrite32 m 4 (-100 - aErr)
             aErr <- 0
         else
-            pWr32 m 4 0
+            acpiWrite32 m 4 0
             putValue m v
 
-let putRes (m: int) (k: int) (r: ARes) =
+let putRes (m: AcpiPacket) (k: int) (r: ARes) =
     let e = 32 + k * 208
-    pWr32 m e r.RKind
-    pWr32 m (e + 4) r.RV.Length
-    pWr32 m (e + 8) r.RList.Length
+    acpiWrite32 m e r.RKind
+    acpiWrite32 m (e + 4) r.RV.Length
+    acpiWrite32 m (e + 8) r.RList.Length
     let mutable j = 0
     while j < 16 do
         let v =
             if j < r.RV.Length then r.RV.[j]
             elif j - r.RV.Length < r.RList.Length then r.RList.[j - r.RV.Length]
             else 0L
-        pWr64 m (e + 16 + 8 * j) (int v)
+        pWr64 m ((e + 16 + 8 * j) * 1<bytes>) v
         j <- j + 1
-    pPutBuf m (e + 144) (if r.RHasSrc then r.RSrc else abNew 0) 64
+    let src = (e + 144) * 1<bytes>
+    if r.RHasSrc then pPutBuf m src r.RSrc 64<bytes> |> ignore
+    else kWr8 m.AcpiPayload src 0
 
-let reqRes (m: int) =
-    let n = resolveStrPath (pStr m 40) 0
+let reqRes (m: AcpiPacket) =
+    let n = resolveStrPath (pStr m 40<bytes>) 0
     let v = if n < 0 then ONone else evalChild n segCRS
     let ok = n >= 0 && childFound && aErr = 0
     aErr <- 0
@@ -573,15 +588,15 @@ let reqRes (m: int) =
     | OBuf b when ok ->
         (match resDecode b with
          | Some rs ->
-            let cnt = if rs.Length > 19 then 19 else rs.Length
+            let cnt = min rs.Length (min 19 ((m.AcpiSize - 32) / 208))
             let mutable k = 0
             while k < cnt do
                 putRes m k rs.[k]
                 k <- k + 1
-            pWr32 m 16 cnt
-            pWr32 m 4 0
-         | None -> pWr32 m 4 -2)
-    | _ -> pWr32 m 4 -1
+            acpiWrite32 m 16 cnt
+            acpiWrite32 m 4 0
+         | None -> acpiWrite32 m 4 -2)
+    | _ -> acpiWrite32 m 4 -1
 
 // current GSI of a PCI interrupt link device (first IRQ of its _CRS)
 let linkGsi (n: int) : int64 =
@@ -602,39 +617,39 @@ let linkGsi (n: int) : int64 =
          | None -> -1L)
     | _ -> -1L
 
-let putPrtEntry (m: int) (k: int) (e: AObj) =
-    let off = 32 + k * 64
+let putPrtEntry (m: AcpiPacket) (k: int) (e: AObj) =
+    let off = 32<bytes> + k * 64<bytes>
     match e with
     | OPkg a when a.Length >= 4 ->
-        pWr64 m off (int (toInt a.[0]))
-        pWr64 m (off + 8) (int (toInt a.[1]))
-        pWr64 m (off + 16) (int (toInt a.[3]))
+        pWr64 m off (toInt a.[0])
+        pWr64 m (off + 8<bytes>) (toInt a.[1])
+        pWr64 m (off + 16<bytes>) (toInt a.[3])
         aErr <- 0
         (match a.[2] with
          | ORefNode ln ->
-            pWr64 m (off + 24) (int (linkGsi ln))
-            pPutBuf m (off + 32) (pathOf ln) 32
+            pWr64 m (off + 24<bytes>) (linkGsi ln)
+            pPutBuf m (off + 32<bytes>) (pathOf ln) 32<bytes> |> ignore
          | _ ->
-            pWr64 m (off + 24) (int (toInt a.[3]))
-            pPutBuf m (off + 32) (abNew 0) 32)
+            pWr64 m (off + 24<bytes>) (toInt a.[3])
+            kWr8 m.AcpiPayload (off + 32<bytes>) 0)
         aErr <- 0
     | _ -> ()
 
-let reqPrt (m: int) =
-    let n = resolveStrPath (pStr m 40) 0
+let reqPrt (m: AcpiPacket) =
+    let n = resolveStrPath (pStr m 40<bytes>) 0
     let v = if n < 0 then ONone else evalChild n segPRT
     let ok = n >= 0 && childFound && aErr = 0
     aErr <- 0
     match v with
     | OPkg a when ok ->
-        let cnt = if a.Length > 60 then 60 else a.Length
+        let cnt = min a.Length (min 60 ((m.AcpiSize - 32) / 64))
         let mutable k = 0
         while k < cnt do
             putPrtEntry m k a.[k]
             k <- k + 1
-        pWr32 m 16 cnt
-        pWr32 m 4 0
-    | _ -> pWr32 m 4 -1
+        acpiWrite32 m 16 cnt
+        acpiWrite32 m 4 0
+    | _ -> acpiWrite32 m 4 -1
 
 // the EC device: _HID PNP0C09 with an EmbeddedControl region
 let ecNode () : int = findDevice (abOfString "PNP0C09") 0
@@ -645,27 +660,28 @@ let hexSeg2 (q: int) : int =
     let lo = hexDigit (q &&& 0xF)
     0x5F ||| (0x51 <<< 8) ||| (hi <<< 16) ||| (lo <<< 24)
 
-let reqEcQuery (m: int) =
+let reqEcQuery (m: AcpiPacket) =
     let ec = ecNode ()
-    let q = pRd32 m 16
-    if ec < 0 then pWr32 m 4 -1
+    let q = acpiRead32 m 16
+    if ec < 0 then acpiWrite32 m 4 -1
     else
         evalChild ec (hexSeg2 q) |> ignore
-        pWr32 m 4 (if childFound && aErr = 0 then 0 else -1)
+        acpiWrite32 m 4 (if childFound && aErr = 0 then 0 else -1)
         aErr <- 0
         drainNotify ()
 
 // set by EC_UP: the main loop re-prints @AC/@BAT once the EC is bound (like
 // Linux, whose ec driver probes before battery/ac); the last line per device
 // is its state
-let mutable powerLogPending = 0
-let reqEcUp (m: int) =
-    acpiEcBound <- 1
+[<PerProc>]
+let mutable private powerLogPending = 0
+let reqEcUp (port: AcpiProvider) (m: AcpiPacket) =
+    aBindEc port.Events port.Return
     regMask <- regMask ||| 8
     runRegs 3
     powerLogPending <- 1
-    pWr32 m 0 9
-    pWr32 m 4 0
+    acpiWrite32 m 0 9
+    acpiWrite32 m 4 0
 
 
 // ---- PCI INTx routing (kind 10: +16 bus +20 dev +24 pin -> +16 packed) --------
@@ -703,41 +719,20 @@ let childWithAdr (parent: int) (adr: int64) : int =
             aErr <- 0
         c <- nsNext.[c]
     r
-// the bridge (bus, dev, fn) whose secondary bus is `bus`; -1 if none
-let mutable brBus = 0
-let mutable brDev = 0
-let mutable brFn = 0
-let findParentBridge (bus: int) : bool =
-    let mutable found = false
-    let mutable b = 0
-    while b < bus && not found do
-        let mutable d = 0
-        while d < 32 && not found do
-            let mutable f = 0
-            while f < 8 && not found do
-                let id = pciRead32 b d f 0
-                if (id &&& 0xFFFF) <> 0xFFFF then
-                    let ht = (pciRead32 b d f 0x0C >>> 16) &&& 0x7F
-                    if ht = 1 && ((pciRead32 b d f 0x18 >>> 8) &&& 0xFF) = bus then
-                        found <- true
-                        brBus <- b
-                        brDev <- d
-                        brFn <- f
-                f <- f + 1
-            d <- d + 1
-        b <- b + 1
-    found
-let rec acpiNodeForBus (bus: int) : int =
+// The bridge whose secondary bus is bus, from the wired routing snapshot.
+let private parentBridge (routes: AcpiRoutes) (bus: int) =
+    if bus > 0 && bus < routes.Bridges.Length then routes.Bridges.[bus] else -1<bdf>
+
+let rec acpiNodeForBus (routes: AcpiRoutes) (bus: int) : int =
     let h = hostBridgeFor bus
     if h >= 0 then h
-    elif bus = 0 then -1
-    elif findParentBridge bus then
-        let pb = brBus
-        let pd = brDev
-        let pf = brFn
-        let pn = acpiNodeForBus pb
-        if pn < 0 then -1 else childWithAdr pn ((int64 pd <<< 16) ||| int64 pf)
-    else -1
+    else
+        let bridge = parentBridge routes bus
+        if bridge < 0<bdf> then -1
+        else
+            let pn = acpiNodeForBus routes (bdfBus bridge)
+            if pn < 0 then -1
+            else childWithAdr pn ((int64 (bdfDev bridge) <<< 16) ||| int64 (bdfFn bridge))
 
 // first IRQ/XIRQ in a template: packed gsi/flags, -1 if none
 let firstIrq (b: ABuf) : int =
@@ -796,8 +791,11 @@ let srsTemplate (b: ABuf) (irq: int) : ABuf =
             i <- i + 1 + l
     out
 // remembered link choices (node -> packed)
+[<PerProc>]
 let linkChoiceNode : int[] = Array.create 32 -1
+[<PerProc>]
 let linkChoiceVal : int[] = Array.zeroCreate 32
+[<PerProc>]
 let mutable linkChoiceN = 0
 // Linux pci_link.c: ISA IRQ penalties, plus PCI_USING per link on the IRQ;
 // lowest wins, ties go to the later _PRS entry
@@ -868,17 +866,17 @@ let linkRoute (ln: int) : int =
             linkChoiceN <- linkChoiceN + 1
         v
 // ISA IRQs from links go through the MADT source overrides
-let isaFix (v: int) : int =
+let isaFix (isoGsi: int[]) (v: int) : int =
     let irq = v &&& 0xFFFFFF
-    if v >= 0 && irq < 16 then (v &&& ~~~0xFFFFFF) ||| acpiIsoGsi.[irq] else v
-let prtEntryRoute (node: int) (e: AObj[]) : int =
+    if v >= 0 && irq < 16 then (v &&& ~~~0xFFFFFF) ||| isoGsi.[irq] else v
+let prtEntryRoute isoGsi (node: int) (e: AObj[]) : int =
     match e.[2] with
-    | ORefNode ln -> isaFix (linkRoute ln)
+    | ORefNode ln -> isaFix isoGsi (linkRoute ln)
     | OStr s ->
         let ln = resolveStrPath s node
-        if ln >= 0 then isaFix (linkRoute ln) else -1
+        if ln >= 0 then isaFix isoGsi (linkRoute ln) else -1
     | _ -> (int (toInt e.[3]) &&& 0xFFFFFF) ||| (1 <<< 24) ||| (1 <<< 25)
-let prtLookup (node: int) (dev: int) (pin: int) : int =
+let prtLookup isoGsi (node: int) (dev: int) (pin: int) : int =
     let v = evalChild node segPRT
     let ok = childFound && aErr = 0
     aErr <- 0
@@ -893,33 +891,36 @@ let prtLookup (node: int) (dev: int) (pin: int) : int =
                 let p = toInt e.[1]
                 aErr <- 0
                 if int ((adr >>> 16) &&& 0xFFFFL) = dev && int p = pin - 1 then
-                    r <- prtEntryRoute node e
+                    r <- prtEntryRoute isoGsi node e
                 aErr <- 0
              | _ -> ())
             i <- i + 1
         r
     | _ -> -3       // no _PRT here
-let rec routeIrq (bus: int) (dev: int) (pin: int) (depth: int) : int =
-    let node = acpiNodeForBus bus
-    let r = if node >= 0 then prtLookup node dev pin else -3
+let rec routeIrq (routes: AcpiRoutes) (bus: int) (dev: int) (pin: int) (depth: int) : int =
+    let node = acpiNodeForBus routes bus
+    let r = if node >= 0 then prtLookup routes.IsaGsi node dev pin else -3
     if r <> -3 then (if r < 0 then -1 else r)
-    elif depth > 8 || not (findParentBridge bus) then -1
+    elif depth > 8 then -1
     else
-        let pb = brBus
-        let pd = brDev
-        routeIrq pb pd (((pin - 1 + dev) % 4) + 1) (depth + 1)
-let reqRoute (m: int) =
-    let v = routeIrq (pRd32 m 16) (pRd32 m 20) (pRd32 m 24) 0
-    if v < 0 then pWr32 m 4 -1
+        let bridge = parentBridge routes bus
+        if bridge < 0<bdf> then -1
+        else routeIrq routes (bdfBus bridge) (bdfDev bridge) (((pin - 1 + dev) % 4) + 1) (depth + 1)
+let reqRoute routes (m: AcpiPacket) =
+    let bus = acpiRead32 m 16
+    let dev = acpiRead32 m 20
+    let pin = acpiRead32 m 24
+    let v = if bus >= 0 && bus < 256 && dev >= 0 && dev < 32 && pin >= 1 && pin <= 4 then routeIrq routes bus dev pin 0 else -1
+    if v < 0 then acpiWrite32 m 4 -1
     else
-        pWr32 m 4 0
-        pWr32 m 16 v
+        acpiWrite32 m 4 0
+        acpiWrite32 m 16 v
 
 // ---- power: kinds 11 POWEROFF-prepare, 12 REBOOT-prepare ----------------------
 // What Linux does before the PM1/reset-register write (drivers/acpi/sleep.c):
 // reboot notifier _TTS(5); for S5 also AcpiEnterSleepStatePrep: \_S5 package
 // -> SLP_TYPa/b, _PTS(5), \_SI._SST(0). The register write itself stays in
-// L's acpiPoweroff/acpiReboot (pci.fs), called by the client afterwards.
+// the power hardware functions in pci.fs.
 let evalPathInt (path: string) (arg: int) : bool =
     let n = resolveStrPath (abOfString path) 0
     if n < 0 then false
@@ -927,86 +928,88 @@ let evalPathInt (path: string) (arg: int) : bool =
         evalNode n (Array.create 1 (OInt (int64 arg))) |> ignore
         aErr <- 0
         true
-let readSleepType (state: int) : bool =
-    let n = resolveStrPath (abOfString (if state = 5 then "\\_S5_" elif state = 4 then "\\_S4_" else "\\_S3_")) 0
+let sleepTypes (path: string) =
+    let n = resolveStrPath (abOfString path) 0
     let v = if n < 0 then ONone else evalNode n (Array.create 0 ONone)
-    let ok = n >= 0 && aErr = 0
+    let types =
+        match v with
+        | OPkg a when aErr = 0 && a.Length >= 2 ->
+            let ta = int (toInt a.[0]) &&& 0xFF
+            let tb = int (toInt a.[1]) &&& 0xFF
+            Some (ta, tb)
+        | OPkg a when aErr = 0 && a.Length = 1 ->
+            let x = int (toInt a.[0])
+            Some (x &&& 0xFF, (x >>> 8) &&& 0xFF)
+        | _ -> None
     aErr <- 0
-    match v with
-    | OPkg a when ok && a.Length >= 2 ->
-        acpiSlpTypA <- int (toInt a.[0]) &&& 0xFF
-        acpiSlpTypB <- int (toInt a.[1]) &&& 0xFF
-        aErr <- 0
-        true
-    | OPkg a when ok && a.Length = 1 ->
-        let x = int (toInt a.[0])
-        acpiSlpTypA <- x &&& 0xFF
-        acpiSlpTypB <- (x >>> 8) &&& 0xFF
-        aErr <- 0
-        true
-    | _ -> false
+    types
 // ---- orderly shutdown: quiesce, then the ACPI state ----------------------------------
-// kind 14 QUIESCE_REGISTER (driver, at bind): +16 ring, +24 timeout ms,
-// +28 order (lower first), +32 name. On poweroff/reboot the service sends every registered ring a
-// fresh msg: kind 15 QUIESCE, +8 ack ring, +16 target (5 = S5 poweroff,
-// 6 = reboot, 3 = S3), +20 slot. The driver stops DMA/interrupts, then
-// returns the same msg with kind 16 QUIESCED (acpiQuiesceAck m). The service
-// waits for every ack up to each driver's timeout, logs stragglers, and goes on.
-let qRing : int[] = Array.zeroCreate 32
-let qTmo : int[] = Array.zeroCreate 32
+// Registration selects timeout, order and name, never the destination.
+// Each driver stops DMA/interrupts and returns the same buffer on its own
+// ack endpoint; timeouts and ascending-order power groups are unchanged.
+[<PerProc>]
+let private qEvents : SendEndpoint[] = Array.zeroCreate 32
+[<PerProc>]
+let private qReturn : RecvEndpoint[] = Array.zeroCreate 32
+[<PerProc>]
+let qTmo : int64<ms>[] = Array.zeroCreate 32
+[<PerProc>]
 let qPend : int[] = Array.zeroCreate 32
+[<PerProc>]
 let qOrder : int[] = Array.zeroCreate 32
+[<PerProc>]
 let qName : ABuf[] = Array.create 32 (abNew 0)
-let mutable qN = 0
-let mutable qAckRing = 0
-let reqQuiesceRegister (m: int) =
-    if qN >= 32 then pWr32 m 4 -1
+[<PerProc>]
+let mutable private qN = 0
+let reqQuiesceRegister (port: AcpiProvider) (m: AcpiPacket) =
+    let mutable i = 0
+    while i < qN && qEvents.[i] <> port.Events do i <- i + 1
+    if i >= 32 then acpiWrite32 m 4 -1
     else
-        qRing.[qN] <- pRd64 m 16
-        let t = pRd32 m 24
-        qTmo.[qN] <- if t > 0 then t else 2000
-        qName.[qN] <- pStr m 32
-        let o = pRd32 m 28
-        qOrder.[qN] <- if o > 0 then o else 50
-        qN <- qN + 1
-        pWr32 m 4 0
-let usToTsc (us: int) : int = us * (if tscPerUs > 0 then tscPerUs else 3000)
+        qEvents.[i] <- port.Events
+        qReturn.[i] <- port.Return
+        let t = acpiRead32 m 24
+        qTmo.[i] <- if t > 0 then int64 t * 1L<ms> else 2000L<ms>
+        qName.[i] <- pStr m 32<bytes>
+        let o = acpiRead32 m 28
+        qOrder.[i] <- if o > 0 then o else 50
+        if i = qN then qN <- qN + 1
+        acpiWrite32 m 4 0
 let putQName (i: int) =
     putS "[acpi] quiesce "
     putBytes qName.[i]
 let quiesceSend (i: int) (target: int) =
-    let m = msgAlloc 256
+    let h = bufAlloc 256
     qPend.[i] <- 0
-    if m <> 0 then
-        pWr32 m 0 15
-        pWr64 m 8 qAckRing
-        pWr32 m 16 target
-        pWr32 m 20 i
-        if ringTryWriteWake qRing.[i] m = 0 then
-            msgRelease m
+    if h <> 0 then
+        let m = acpiPacket h
+        acpiWrite32 m 0 15
+        acpiWrite32 m 16 target
+        if acpiSendPacket qEvents.[i] h <> 1 then
+            bufRelease h
             putQName i
-            putS ": ring full, skipped"
+            putS ": channel unavailable, skipped"
             nl ()
-        else qPend.[i] <- 1
-let quiesceAck (r: int) (t0: int) =
-    let i = pRd32 r 20
-    if pRd32 r 0 = 16 && i >= 0 && i < qN && qPend.[i] <> 0 then
-        qPend.[i] <- 0
-        putQName i
-        putS ": done in "
-        putd ((cpuRdtsc () - t0) / usToTsc 1000)
-        putS " ms"
-        nl ()
-    msgRelease r
-let quiesceExpire (t0: int) =
-    let now = cpuRdtsc ()
+        else qPend.[i] <- h
+let quiesceAck (i: int) (elapsed: int64<ms>) =
+    let r = endpointTryRecv qReturn.[i]
+    if r > 0 && acpiAcceptPacket qReturn.[i] r then
+        if r = qPend.[i] && acpiRead32 (acpiPacket r) 0 = 16 then
+            qPend.[i] <- 0
+            putQName i
+            putS ": done in "
+            putd (int elapsed)
+            putS " ms"
+            nl ()
+        bufRelease r
+let quiesceExpire (elapsed: int64<ms>) =
     let mutable i = 0
     while i < qN do
-        if qPend.[i] <> 0 && now - t0 > usToTsc (qTmo.[i] * 1000) then
+        if qPend.[i] <> 0 && elapsed >= qTmo.[i] then
             qPend.[i] <- 0
             putQName i
             putS ": no ack within "
-            putd qTmo.[i]
+            putd (int qTmo.[i])
             putS " ms, going on"
             nl ()
         i <- i + 1
@@ -1018,15 +1021,19 @@ let quiescePending () : int =
         i <- i + 1
     n
 let quiesceGroup (order: int) (target: int) =
-    let t0 = cpuRdtsc ()
+    let t0 = nowUs ()
     let mutable i = 0
     while i < qN do
         if qOrder.[i] = order then quiesceSend i target
         i <- i + 1
     while quiescePending () > 0 do
-        let r = sync (Recv qAckRing) (usToTsc 10000)
-        if r > 0x10000 then quiesceAck r t0
-        quiesceExpire t0
+        let elapsed = usToMsFloor (nowUs () - t0)
+        let mutable j = 0
+        while j < qN do
+            if qPend.[j] <> 0 then quiesceAck j elapsed
+            j <- j + 1
+        quiesceExpire elapsed
+        if quiescePending () > 0 then syncUntil Never (deadlineInMs 10L<ms>) |> ignore
 let nextOrder (level: int) : int =
     let mutable next = -1
     let mutable i = 0
@@ -1041,7 +1048,6 @@ let quiesceGroups (target: int) =
         level <- nextOrder level
 let quiesceAll (target: int) =
     if qN > 0 then
-        if qAckRing = 0 then qAckRing <- ringCreate 64
         putS "[acpi] quiesce: "
         putd qN
         putS " driver(s), target "
@@ -1051,48 +1057,58 @@ let quiesceAll (target: int) =
         // default); one group at a time, its drivers in parallel
         quiesceGroups target
 
-let reqPoweroff (m: int) =
+let reqPoweroff (hw: AcpiPowerHardware) (m: AcpiPacket) =
     quiesceAll 5
     evalPathInt "\\_TTS" 5 |> ignore
-    let ok = readSleepType 5
+    let types = sleepTypes "\\_S5_"
+    let ta, tb = match types with Some value -> value | None -> hw.SleepA, hw.SleepB
     evalPathInt "\\_PTS" 5 |> ignore
     evalPathInt "\\_SI_._SST" 0 |> ignore
     putS "[acpi] S5 prepared: SLP_TYPa="
-    putd acpiSlpTypA
+    putd ta
     putS " SLP_TYPb="
-    putd acpiSlpTypB
+    putd tb
     nl ()
     // the PM1 write itself (pci.fs); returns only on failure
-    if ok then acpiPoweroff ()
-    pWr32 m 4 -1
-let reqReboot (m: int) =
+    if Option.isSome types then acpiPoweroffWith hw ta tb
+    acpiWrite32 m 4 -1
+let reqReboot hw (m: AcpiPacket) =
     quiesceAll 6
     evalPathInt "\\_TTS" 5 |> ignore
-    acpiReboot ()
-    pWr32 m 4 -1
+    acpiRebootWith hw
+    acpiWrite32 m 4 -1
 
-let acpiHandle (m: int) =
-    let kind = pRd32 m 0
-    if kind = 1 then reqFind m
-    elif kind = 2 then reqEval m
-    elif kind = 3 then reqRes m
-    elif kind = 4 then reqPrt m
-    elif kind = 5 then
-        if acpiSubN < 16 then
-            acpiSubs.[acpiSubN] <- pRd64 m 24
+let private acpiSubscribe (tx: SendEndpoint) (m: AcpiPacket) =
+    let mutable i = 0
+    while i < acpiSubN && acpiSubs.[i] <> tx do i <- i + 1
+    if i >= acpiSubs.Length then acpiWrite32 m 4 -1
+    else
+        if i = acpiSubN then
+            acpiSubs.[i] <- tx
             acpiSubN <- acpiSubN + 1
-        pWr32 m 4 0
-    elif kind = 7 then reqEcQuery m
-    elif kind = 8 then reqEcUp m
-    elif kind = 10 then reqRoute m
-    elif kind = 11 then reqPoweroff m
-    elif kind = 12 then reqReboot m
-    elif kind = 13 then reqGpeRegister m
-    elif kind = 14 then reqQuiesceRegister m
-    else pWr32 m 4 -1
-    drainNotify ()
-    let reply = pRd64 m 8
-    if reply = 0 || ringTryWriteWake reply m = 0 then msgRelease m
+        acpiWrite32 m 4 0
+
+let private acpiHandle hw routes (port: AcpiProvider) (h: int) =
+    let m = acpiPacket h
+    if m.AcpiSize < 8 then bufRelease h
+    else
+        let kind = acpiRead32 m 0
+        match port.Role with
+        | AcpiButtons | AcpiNamespace when kind = 1 && m.AcpiSize >= 25 -> reqFind m
+        | AcpiButtons | AcpiNamespace when kind = 2 && m.AcpiSize >= 41 -> reqEval port.Role m
+        | AcpiNamespace when kind = 3 && m.AcpiSize >= 41 -> reqRes m
+        | AcpiNamespace when kind = 4 && m.AcpiSize >= 41 -> reqPrt m
+        | AcpiButtons when kind = 5 -> acpiSubscribe port.Events m
+        | AcpiEmbeddedControl when kind = 7 && m.AcpiSize >= 20 -> reqEcQuery m
+        | AcpiEmbeddedControl when kind = 8 -> reqEcUp port m
+        | AcpiEmbeddedControl when kind = 13 && m.AcpiSize >= 20 -> reqGpeRegister port.Events m
+        | AcpiRoute when kind = 10 && m.AcpiSize >= 28 -> reqRoute routes m
+        | AcpiPower when kind = 11 -> reqPoweroff hw m
+        | AcpiPower when kind = 12 -> reqReboot hw m
+        | AcpiQuiesce when kind = 14 && m.AcpiSize >= 33 -> reqQuiesceRegister port m
+        | _ -> acpiWrite32 m 4 -1
+        drainNotify ()
+        if (port.Role = AcpiEmbeddedControl && kind = 7) || acpiSendPacket port.Reply h <> 1 then bufRelease h
 
 // ---- boot log: devices as Linux's /sys/bus/acpi would show them ------------------
 // "@ADEV <path> <hid|-> <sta decimal|->": one line per ACPI device object,
@@ -1119,46 +1135,48 @@ let adevLine (n: int) =
     let sok = aErr = 0
     aErr <- 0
     adevPrint n h hf st sf sok
-let logRoutes () =
-    let mutable d = 0
-    while d < 32 do
-        let mutable f = 0
-        while f < 8 do
-            let id = pciRead32 0 d f 0
-            if (id &&& 0xFFFF) <> 0xFFFF then
-                let pin = (pciRead32 0 d f 0x3C >>> 8) &&& 0xFF
-                if pin >= 1 && pin <= 4 then
-                    let v = routeIrq 0 d pin 0
-                    putS "[acpi] INTx 00:"
-                    putd d
-                    putS "."
-                    putd f
-                    putS " pin "
-                    putd pin
-                    if v < 0 then putS " -> none"
-                    else
-                        putS " -> gsi "
-                        putd (v &&& 0xFFFFFF)
-                        putS " level="
-                        putd ((v >>> 25) &&& 1)
-                        putS " low="
-                        putd ((v >>> 24) &&& 1)
-                    nl ()
-            f <- f + 1
-        d <- d + 1
+let logRoutes (routes: AcpiRoutes) =
+    let mutable i = 0
+    while i < routes.Pins.Length do
+        let bdf, pin = routes.Pins.[i]
+        if pin >= 1 && pin <= 4 then
+            let b = bdfBus bdf
+            let d = bdfDev bdf
+            // AML evaluation can block; finish it before printing the line.
+            let v = routeIrq routes b d pin 0
+            putS "[acpi] INTx "
+            putx8 b
+            putS ":"
+            putd d
+            putS "."
+            putd (bdfFn bdf)
+            putS " pin "
+            putd pin
+            if v < 0 then putS " -> none"
+            else
+                putS " -> gsi "
+                putd (v &&& 0xFFFFFF)
+                putS " level="
+                putd ((v >>> 25) &&& 1)
+                putS " low="
+                putd ((v >>> 24) &&& 1)
+            nl ()
+        i <- i + 1
 
 // Linux's pci_link driver disables every interrupt link when it binds and
 // re-enables it (_SRS) on first use; do the same so _STA/_CRS agree with it
 let segDIS = nsSegOf "_DIS"
 let disableLinks () =
-    let mutable k = 0
-    let mutable n = findDevice (abOfString "PNP0C0F") 0
+    // A _DIS can change _STA. Walk once rather than repeatedly indexing
+    // the changing list of present links and re-evaluating earlier devices.
+    let link = abOfString "PNP0C0F"
+    let mutable n = nsWalkNext 0 0
     while n >= 0 do
-        let d = nsChild n segDIS
-        if d >= 0 then evalNode d (Array.create 0 ONone) |> ignore
-        aErr <- 0
-        k <- k + 1
-        n <- findDevice (abOfString "PNP0C0F") k
+        if nsType.[n] = tyDevice && devHasId n link && devPresent n then
+            let d = nsChild n segDIS
+            if d >= 0 then evalNode d (Array.create 0 ONone) |> ignore
+            aErr <- 0
+        n <- nsWalkNext 0 n
 // after EC_UP: _STA of EC-backed devices (battery present bit) can change;
 // the last @ADEV line per path is the state (harness/multi/devices/acpi)
 let relistDevices () =
@@ -1166,11 +1184,14 @@ let relistDevices () =
     while n >= 0 do
         if nsType.[n] = tyDevice || nsType.[n] = tyProc || nsType.[n] = tyThermal || nsType.[n] = tyPower then adevLine n
         n <- nsWalkNext 0 n
-let logDevices () =
+let logDevices routes =
     disableLinks ()
+    yield_ ()
     // route INTx of every PCI function first: Linux enables (_SRS) a link
     // when a driver enables the device, before userspace looks at _STA
-    logRoutes ()
+    logRoutes routes
+    // Keep the root bridge's large _PRT dump separate from route evaluation.
+    yield_ ()
     adevLine 0
     let mutable n = nsWalkNext 0 0
     let mutable count = 0
@@ -1179,6 +1200,8 @@ let logDevices () =
             dumpDev n
             adevLine n
             count <- count + 1
+            // Synchronous UART output must not occupy an entire CPU sweep.
+            if count &&& 3 = 0 then yield_ ()
         n <- nsWalkNext 0 n
     putS "[acpi] devices: "
     putd count
@@ -1205,6 +1228,7 @@ let tzPut (label: string) (v: int64) =
 // Each @-line is printed in one go AFTER every evaluation it needs: an
 // evaluation may block on another proc (EC_RW to the EC driver), and that
 // proc's output would land in the middle of a half-printed line.
+[<PerProc>]
 let tzVals : int64[] = Array.zeroCreate 14
 let tzActivePut (i: int) (v: int64) =
     if v > 0L then
@@ -1329,37 +1353,38 @@ let logPower () =
 // dangling. Until globals are GC roots (track K) this proc must never
 // collect: a large heap, idle collections off, and a tripwire that withdraws
 // the service (clients fall back) if a collection happens anyway.
-let acpiHeapBytes = 32 * 1024 * 1024
-let mutable acpiGc0 = 0
+let acpiHeapBytes = 32L * 1024L * 1024L<bytes>
+[<PerProc>]
+let mutable private acpiGc0 = 0
 let acpiHeapLine () =
-    let ctx = ctxSelfAddr ()
     putS "[acpi] heap used="
-    putd ((ptrRead64 (ctx + ctxAllocPtr) - ptrRead64 (ctx + ctxYoungFromBase)) / 1024)
+    putd (int (gcUsedBytes () / 1024L<bytes>))
     putS " KB of "
-    putd (ptrRead64 (ctx + ctxYoungSize) / 1024)
+    putd (int (gcSemispaceBytes () / 1024L<bytes>))
     putS " KB, collections="
-    putd (gcStatAt ctx gstCount - acpiGc0)
+    putd (gcCollections () - acpiGc0)
     nl ()
 let acpiGcTripped () : bool =
-    gcStatAt (ctxSelfAddr ()) gstCount <> acpiGc0
-let acpiWithdraw () =
-    acpiSvcUp <- 0
-    acpiReqRing <- 0
+    gcCollections () <> acpiGc0
+let acpiWithdraw (sci: AcpiSci) =
+    if sciIoIdx >= 0 then ioapicWriteRegAt sci.Ioapic (0x10<regoff> + sciIoIdx * 2<regoff>) (sciRedir ||| 0x10000)
     putS "[acpi] FATAL: the ACPI proc's heap was collected; AML state is not GC-rooted. Service withdrawn."
     nl ()
     acpiHeapLine ()
 
-let acpiMain () =
-    let ctx0 = ctxSelfAddr ()
-    gcStatSetAt ctx0 gstIdleDiv 0
-    acpiGc0 <- gcStatAt ctx0 gstCount
-    acpiAmlCollect ()
+let private acpiMain ((hw: AcpiPowerHardware), routes, sci, (rsdp, dsdt, fadt), (ports: AcpiProvider option[]), (observers: SendEndpoint option[])) =
+    bufCapStrict ()
+    gcDisableIdle ()
+    acpiGc0 <- gcCollections ()
+    acpiAmlCollectFrom rsdp dsdt fadt
     putS "[acpi] AML tables: "
     putd acpiAmlCount
     nl ()
     // handlers present in the OS: memory, I/O, PCI config; EC once bound
-    regMask <- if acpiEcBound <> 0 then 0x0F else 0x07
+    regMask <- 0x07
+    yield_ ()
     acpiBringUp ()
+    yield_ ()
     // APIC mode, as Linux's acpi_bus_init_irq does (selects the GSI _PRTs)
     let pic = resolveStrPath (abOfString "\\_PIC") 0
     if pic >= 0 then
@@ -1372,36 +1397,109 @@ let acpiMain () =
     nl ()
     putS "@BEGIN"
     nl ()
-    logDevices ()
+    logDevices routes
     putS "@END"
     nl ()
-    sciInit ()
+    yield_ ()
+    sciInit hw.Mode fadt routes.IsaGsi sci
     logGpes ()
     logThermal ()
     logPower ()
     acpiHeapLine ()
-    acpiSvcUp <- 1
     putS "[acpi] service ready"
     nl ()
-    let rb = acpiReqRing
-    // the SCI wakes us; a slow poll (~100 ms) covers lost or unrouted SCIs
-    let tmo = if sciIoIdx >= 0 then 300000000 else 60000000
-    while acpiReqRing <> 0 do
-        let m = if sciUseFlag <> 0 then sync (Choose (Recv rb, WaitFlag sciPage)) tmo else sync (Recv rb) tmo
-        if acpiGcTripped () then acpiWithdraw ()
-        else
-            if m > 0x10000 then acpiHandle m
+    for observer in observers do
+        match observer with
+        | Some tx -> endpointTrySend tx 1 |> ignore
+        | None -> ()
+    let selected = Array.create 1 -1
+    let irq = if sciIoIdx >= 0 then WaitIrq sciWait else Never
+    let requestEvent () =
+        let mutable event = irq
+        for i in 0 .. ports.Length - 1 do
+            match ports.[i] with
+            | Some p ->
+                event <- Choose (Wrap (endpointRecvEvent p.Request, fun h -> selected.[0] <- i; h), event)
+            | None -> ()
+        event
+    let mutable evt = requestEvent ()
+    // Poll as well, in case an SCI is lost or the pin cannot be routed.
+    let poll = if sciIoIdx >= 0 then 100L<ms> else 20L<ms>
+    while not (acpiGcTripped ()) do
+        // One request per connection per slice, even if another client floods.
+        yield_ ()
+        let mutable work = false
+        let mutable rebuild = false
+        let mutable i = 0
+        while i < ports.Length && not (acpiGcTripped ()) do
+            match ports.[i] with
+            | Some p ->
+                let h = endpointTryRecv p.Request
+                if h = -2 then
+                    ports.[i] <- None
+                    rebuild <- true
+                elif h >= 0 then
+                    work <- true
+                    if acpiAcceptPacket p.Request h then acpiHandle hw routes p h
+            | None -> ()
+            i <- i + 1
+        if not (acpiGcTripped ()) && rebuild then evt <- requestEvent ()
+        if not (acpiGcTripped ()) && not work then
+            selected.[0] <- -1
+            let h = syncUntil evt (deadlineInMs poll)
+            let i = selected.[0]
+            if i >= 0 then
+                if h = -2 then
+                    ports.[i] <- None
+                    evt <- requestEvent ()
+                elif h >= 0 then
+                    match ports.[i] with
+                    | Some p when acpiAcceptPacket p.Request h -> acpiHandle hw routes p h
+                    | _ -> ()
+        if not (acpiGcTripped ()) then
             if powerLogPending <> 0 then
                 powerLogPending <- 0
                 relistDevices ()
                 logPower ()
-            sciPoll ()
-            if acpiGcTripped () then acpiWithdraw ()
-    // withdrawn: keep the proc parked (its heap must not be touched again)
-    while true do
-        sync Never 0 |> ignore
+            sciPoll sci
+    // Retirement closes the endpoints and drops any queued buffer grants.
+    acpiWithdraw sci
 
-// spawn the service proc (call after acpiInit / pciInit, with procs running)
-let acpiStart () =
-    if acpiReqRing = 0 then acpiReqRing <- ringCreate 64
-    spawnWith acpiHeapBytes 16 0 acpiMain |> ignore
+// Spawn after ACPI/PCI discovery, with the scheduler and clock ready.
+let acpiStart hw routes sci tables (ports: AcpiProvider option[]) (observers: SendEndpoint option[]) =
+    let wire id =
+        let mutable ok = true
+        let bindPort port =
+            match port with
+            | None -> None
+            | Some p ->
+                let b = acpiBindProvider p id
+                if Option.isNone b then ok <- false
+                b
+        let bindObserver observer =
+            match observer with
+            | None -> None
+            | Some tx ->
+                let e = endpointMoveSend tx id false
+                if e = 0L<_> then
+                    ok <- false
+                    None
+                else Some e
+        let bound = Array.map bindPort ports
+        let ready = Array.map bindObserver observers
+        if ok then Some (hw, routes, sci, tables, bound, ready) else None
+    let id = spawnWithEndpointWiring "acpi" 0 (heapSize acpiHeapBytes) 65536L<bytes> wire acpiMain
+    if id = 0L<procidentity> then
+        for port in ports do
+            match port with
+            | Some p ->
+                endpointCloseRecv p.Request |> ignore
+                endpointCloseSend p.Reply |> ignore
+                if p.Events <> 0L<_> then endpointCloseSend p.Events |> ignore
+                if p.Return <> 0L<_> then endpointCloseRecv p.Return |> ignore
+            | None -> ()
+        for ready in observers do
+            match ready with
+            | Some tx -> endpointCloseSend tx |> ignore
+            | None -> ()
+    id

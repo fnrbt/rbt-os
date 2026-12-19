@@ -128,13 +128,20 @@ type Radio(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, fw: Firmware, mac
     let powerLimit = Dictionary<struct (Band * int), int>()     // half-dBm, OFDM
     let mutable rxFilter = 0u
     let edca = Array.init 4 (fun _ -> (15, 1023, 0, 2))           // cw_min cw_max txop aifs per ACI
+    // HE MU EDCA (802.11ax 26.2.7): ECWmin ECWmax AIFSN MU-EDCA-timer per ACI; replaces the EDCA set
+    // for the timer after the STA answers a Trigger frame (HE TB PPDU). Nothing in this model's
+    // environment sends Triggers, so the set is kept for that case only.
+    let muEdca = Array.init 4 (fun _ -> (0, 0, 0, 0))
+    let mutable muEdcaSets = 0
     let mutable rxvSeq = 0
     let mutable rxFrames = 0L
     let mutable rxDropFilter = 0L
+    let mutable rxWow = 0L
     let mutable rxDropOff = 0L
     let mutable txFrames = 0L
     let mutable lastTxNs = 0L
     let beaconCrc = Dictionary<string, uint32>()
+    let mutable rfcrDrop = 0u                  // RMAC RFCR drop bits set via SET_RX_FILTER bitmap mode
 
     let bandOf (code: int) = match code with 1 -> Band.B2G4 | 3 -> Band.B6G | _ -> Band.B5G
     /// SET_RX_PATH / CHANNEL_SWITCH: channel_band = nl80211 band (0 2.4, 1 5, 2 6)
@@ -187,9 +194,13 @@ type Radio(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, fw: Firmware, mac
     member val OnRxFrame : byte[] -> RxInfo -> unit = (fun _ _ -> ()) with get, set
     /// Every beacon heard on the tuned channel, before RX filtering.
     member val OnBeacon : byte[] -> RxInfo -> unit = (fun _ _ -> ()) with get, set
+    /// Firmware offloads that consume a frame before it reaches the host.
+    member val RxIntercept : byte[] -> uint32 -> uint32 -> bool = (fun _ _ _ -> false) with get, set
     /// Data-path RX (header translation / hardware decryption): frame, info,
     /// wlan idx, addr type, rxv seq -> Some RX packet, or None for the plain 802.11 RXD.
     member val RxData : byte[] -> RxInfo -> uint32 -> uint32 -> int -> byte[] option = (fun _ _ _ _ _ -> None) with get, set
+    /// Frames received while the host interface is suspended (WoWLAN filter).
+    member val WowRx : byte[] -> uint32 -> uint32 -> unit = (fun _ _ _ -> ()) with get, set
 
     /// Beacon content hash without timestamp (body 0..7) and TIM element.
     member _.BeaconCrc(frame: byte[]) =
@@ -276,12 +287,16 @@ type Radio(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, fw: Firmware, mac
                 if ftype = 0 then
                     match sub with
                     | 8 | 5 ->   // beacon / probe response
-                        if this.Scanning || conn.Length = 0 || otherBss then true, addrType
+                        // a beacon that bypasses the filter resets its tracking: after a (re)join the
+                        // firmware always passes the first beacon of the BSS up
+                        let dropOther = rfcrDrop &&& (1u <<< 11) <> 0u      // DROP_OTHER_BEACON
+                        if not this.Scanning && conn.Length > 0 && not fromOurBss && dropOther then false, addrType
+                        elif this.Scanning || conn.Length = 0 || otherBss then (beaconCrc.Remove(Mac.str a2) |> ignore; true, addrType)
                         elif fromOurBss then
                             // beacon filter offload: the firmware tracks the AP's beacons itself
                             // (passes a beacon up when its contents changed - TSF and TIM aside)
                             let filtered = conn |> Array.exists (fun b -> ourBss b && b.BcnFilter)
-                            if sub = 5 || not filtered then true, addrType
+                            if sub = 5 || not filtered then ((if not filtered then beaconCrc.Remove(Mac.str a2) |> ignore); true, addrType)
                             else
                                 let crc = this.BeaconCrc frame
                                 let key = Mac.str a2
@@ -314,16 +329,23 @@ type Radio(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, fw: Firmware, mac
                     this.OnRxFrame frame info
                     let ta = if frame.Length >= 16 then frame.[10..15] else Array.zeroCreate 6
                     let wcid = wcidOf ta
-                    let isBeacon = frame.[0] = 0x80uy
-                    rxvSeq <- (rxvSeq + 1) &&& 0xFF
-                    let tid =
-                        if (int frame.[0] &&& 0x8c) = 0x88 && frame.Length >= 26 then int frame.[24] &&& 0xF else 0
-                    match this.RxData frame info wcid addrType rxvSeq with
-                    | Some pkt when pkt.Length = 0 -> rxDropFilter <- rxDropFilter + 1L   // dropped by the data path (MIC failure)
-                    | Some pkt -> wfdma.PushRx(Regs.rxRingData, pkt)
-                    | None ->
-                        let pkt = Rxd.build frame info wcid addrType rxvSeq 0u 0u None tid isBeacon
-                        wfdma.PushRx(Regs.rxRingData, pkt)
+                    if not (this.RxIntercept frame wcid addrType) then
+                        let isBeacon = frame.[0] = 0x80uy
+                        rxvSeq <- (rxvSeq + 1) &&& 0xFF
+                        let tid =
+                            if (int frame.[0] &&& 0x8c) = 0x88 && frame.Length >= 26 then int frame.[24] &&& 0xF else 0
+                        if fw.HifSuspended then
+                            // WoWLAN: the host interface sleeps; the firmware matches wake
+                            // triggers and nothing is DMA'd to the host
+                            rxWow <- rxWow + 1L
+                            this.WowRx frame wcid addrType
+                        else
+                            match this.RxData frame info wcid addrType rxvSeq with
+                            | Some pkt when pkt.Length = 0 -> rxDropFilter <- rxDropFilter + 1L   // dropped by the data path (MIC failure)
+                            | Some pkt -> wfdma.PushRx(Regs.rxRingData, pkt)
+                            | None ->
+                                let pkt = Rxd.build frame info wcid addrType rxvSeq 0u 0u None tid isBeacon
+                                wfdma.PushRx(Regs.rxRingData, pkt)
 
     // ------------------------------------------------------------------ commands
     member _.OnCe(c: McuCmd) : bool =
@@ -369,10 +391,16 @@ type Radio(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, fw: Firmware, mac
             else
                 let mode = int p.[4]
                 if mode = 1 then rxFilter <- Le.u32 p 8
-                else
+                elif mode = 2 then
+                    // bitmap update of the RMAC RFCR drop bits: bit_op BIT(0) set, BIT(1) clear
                     let bitMap = Le.u32 p 12
-                    rxFilter <- (if p.[16] <> 0uy then rxFilter ||| bitMap else rxFilter &&& ~~~bitMap)
-                log 0 ($"rx filter 0x{rxFilter:x} (fcsfail={rxFilter &&& 4u <> 0u} control={rxFilter &&& 32u <> 0u} other_bss={rxFilter &&& 64u <> 0u})")
+                    match int p.[16] with
+                    | 1 -> rfcrDrop <- rfcrDrop ||| bitMap
+                    | 2 -> rfcrDrop <- rfcrDrop &&& ~~~bitMap
+                    | 0 -> ()                                  // fif 0 with no bitmap op: nothing to change
+                    | op -> fw.ProtoErr ($"SET_RX_FILTER bit_op {op}")
+                else fw.ProtoErr ($"SET_RX_FILTER mode {mode}")
+                log 0 ($"rx filter fif 0x{rxFilter:x} (fcsfail={rxFilter &&& 4u <> 0u} control={rxFilter &&& 32u <> 0u} other_bss={rxFilter &&& 64u <> 0u}) rfcr_drop 0x{rfcrDrop:x}")
             fw.Reply(c, [||]); true
         | 0x1d ->   // SET_EDCA_PARMS {cw_min, cw_max, txop, aifs le16, guardtime, acm} * 4 + bss_idx qos wmm_idx pad
             if p.Length < 44 then fw.ProtoErr "SET_EDCA_PARMS too short"
@@ -381,6 +409,18 @@ type Radio(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, fw: Firmware, mac
                     let o = aci * 10
                     edca.[aci] <- (int (Le.u16 p o), int (Le.u16 p (o + 2)), int (Le.u16 p (o + 4)), int (Le.u16 p (o + 6)))
                 if opts.Verbose then log 0 ("EDCA bss " + string p.[40] + " qos " + string p.[41] + ": " + String.Join(" ", edca |> Array.mapi (fun i (cmin, cmax, txop, aifs) -> $"ac{i} cw {cmin}-{cmax} aifs {aifs} txop {txop}")))
+            fw.Reply(c, [||]); true
+        | 0xb0 ->   // SET_MU_EDCA_PARMS {ver, pad, len le16, bss_idx, qos, wmm_idx, pad, {cw_min, cw_max, aifsn, acm, timer, pad[3]} * 4, pad[32]}
+            if p.Length < 40 then fw.ProtoErr "SET_MU_EDCA_PARMS too short"
+            else
+                for aci in 0 .. 3 do
+                    let o = 8 + aci * 8
+                    if p.[o] > 15uy || p.[o + 1] > 15uy then lint ($"MU EDCA ac{aci}: ECW {p.[o]}/{p.[o + 1]} out of range (4-bit exponents)")
+                    muEdca.[aci] <- (int p.[o], int p.[o + 1], int p.[o + 2], int p.[o + 4])
+                muEdcaSets <- muEdcaSets + 1
+                if opts.Verbose then
+                    let acs = String.Join(" ", muEdca |> Array.mapi (fun i (emin, emax, aifsn, tmr) -> $"ac{i} ecw {emin}-{emax} aifsn {aifsn} timer {tmr * 8} TU"))
+                    log 0 ($"MU EDCA bss {p.[4]} qos {p.[5]} wmm {p.[6]}: {acs} (applies after a Trigger frame; none in this environment)")
             fw.Reply(c, [||]); true
         | _ -> false
 
@@ -447,9 +487,10 @@ type Radio(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, fw: Firmware, mac
 
     member _.Reset() =
         opChan <- None; rocChan <- None; scanChan <- None
-        domain.Clear(); powerLimit.Clear(); rxFilter <- 0u; beaconCrc.Clear()
+        domain.Clear(); powerLimit.Clear(); rxFilter <- 0u; rfcrDrop <- 0u; beaconCrc.Clear()
+        for i in 0 .. 3 do (edca.[i] <- (15, 1023, 0, 2); muEdca.[i] <- (0, 0, 0, 0))
         this.Scanning <- false
         retune ()
 
     member _.Summary() =
-        "radio tuned=" + (match tuned with Some c -> string c | None -> "off") + $" domain='{alpha2}'/{domain.Count}ch rx={rxFrames} rx_filtered={rxDropFilter} rx_off={rxDropOff} tx={txFrames}"
+        "radio tuned=" + (match tuned with Some c -> string c | None -> "off") + $" domain='{alpha2}'/{domain.Count}ch rx={rxFrames} rx_filtered={rxDropFilter} rx_wow={rxWow} mu_edca_sets={muEdcaSets} rx_off={rxDropOff} tx={txFrames}"

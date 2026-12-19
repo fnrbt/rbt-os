@@ -13,7 +13,9 @@
 #   MSIX        1 (default) | 0: model --no-msix (no MSI-X capability), igc
 #               falls back to MSI
 #   ICOUNT      default shift=1,sleep=off (deterministic guest time); off = none
-#   TESTS       space list (default "probe link ethtool net bulk selftest stats soak reload")
+#   TESTS       space list (default "probe link ethtool net bulk offload rss selftest stats soak reload");
+#               offload/rss use iperf3 (pinned debs, fakenic/harness/get_iperf3.sh)
+#   IPERF_S     seconds per iperf3 run (default 5)
 #   SOAK_S      soak seconds of guest time (default 120)
 #   BULK_MB     TCP bulk size per direction (default 8)
 #   MODEL_ARGS  extra model args (e.g. --link-speed 1000, --hw-lint is always on)
@@ -23,7 +25,7 @@
 set -uo pipefail
 H="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$H/../.." && pwd)"
-export TMPDIR="${TMPDIR_TRACKI:-/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackI/tmp}"
+export TMPDIR="${TMPDIR_TRACKI:-$ROOT/fakenic/runs/.tmp}"
 mkdir -p "$TMPDIR"
 unset DISPLAY WAYLAND_DISPLAY
 
@@ -34,10 +36,12 @@ MACHINE="${MACHINE:-pc}"
 SMP="${SMP:-2}"
 MSIX="${MSIX:-1}"
 ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
-TESTS="${TESTS:-link ethtool net bulk selftest stats soak reload}"
+TESTS="${TESTS:-link ethtool net bulk offload rss selftest stats soak reload}"
 SOAK_S="${SOAK_S:-120}"
 BULK_MB="${BULK_MB:-8}"
 TIMEOUT="${TIMEOUT:-1500}"
+source "$ROOT/scripts/timescale.sh"
+ts_scale TIMEOUT
 MODEL_SO="${MODEL_SO:-$ROOT/fakenic/Native/out/libfakenic_igc.so}"
 QEMU="$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64"
 W="${WORKDIR:-$ROOT/fakenic/runs/$NAME}"
@@ -60,7 +64,15 @@ cp "$MODEL_SO" "$W/model.so"
 PORT=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
 python3 -I "$H/bulk_peer.py" "$PORT" "$W/bulk_peer.log" &
 PEER=$!
-trap 'kill $PEER 2>/dev/null' EXIT
+IPERF=; IPORT=
+case " $TESTS " in *" offload "*|*" rss "*)
+    IP3=$("$H/get_iperf3.sh") || { echo "iperf3 unavailable" >&2; exit 3; }
+    IPLIB=$IP3/usr/lib/x86_64-linux-gnu
+    IPORT=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
+    LD_LIBRARY_PATH=$IPLIB "$IP3/usr/bin/iperf3" -s -B 127.0.0.1 -p "$IPORT" --logfile "$W/iperf3_server.log" &
+    IPERF=$!
+esac
+trap 'kill $PEER $IPERF 2>/dev/null' EXIT
 
 # ---- initrd: busybox + ethtool (+libs) + igc.ko
 I="$W/initrd"
@@ -71,6 +83,16 @@ cp /usr/sbin/ethtool "$I/bin/ethtool"
 for lib in $(ldd /usr/sbin/ethtool | awk '/=>/ {print $3} /ld-linux/ {print $1}'); do
     mkdir -p "$I$(dirname "$lib")"; cp -L "$lib" "$I$lib"
 done
+if [[ -n $IPORT ]]; then
+    cp "$IP3/usr/bin/iperf3" "$I/bin/iperf3"
+    for lib in $(LD_LIBRARY_PATH=$IPLIB ldd "$IP3/usr/bin/iperf3" | awk '/=>/ {print $3} /ld-linux/ {print $1}'); do
+        case $lib in "$IP3"/*) dst=/usr/lib/x86_64-linux-gnu/$(basename "$lib");; *) dst=$lib;; esac
+        mkdir -p "$I$(dirname "$dst")"; cp -L "$lib" "$I$dst"
+    done
+    # glibc dlopens libgcc_s for pthread_cancel (iperf3 -t ends its threads that way)
+    g=$(ldconfig -p | awk '/libgcc_s.so.1 .*x86-64/ {print $NF; exit}')
+    [[ -n $g ]] && { mkdir -p "$I$(dirname "$g")"; cp -L "$g" "$I$g"; }
+fi
 zstd -q -d -c "$MOD_DIR/kernel/drivers/net/ethernet/intel/igc/igc.ko.zst" >"$I/mods/igc.ko"
 cp "$H/igc_guest.sh" "$I/bin/igc_guest.sh"
 cat >"$I/init" <<EOF
@@ -81,7 +103,7 @@ mount -t tmpfs tmpfs /tmp
 echo "[igc] start \$(uname -r)"
 insmod /mods/igc.ko
 sleep 2
-TESTS="$TESTS" SOAK_S=$SOAK_S BULK_MB=$BULK_MB PORT=$PORT IGC_KO=/mods/igc.ko sh /bin/igc_guest.sh
+TESTS="$TESTS" SOAK_S=$SOAK_S BULK_MB=$BULK_MB PORT=$PORT IPORT=$IPORT IPERF_S=${IPERF_S:-5} IGC_KO=/mods/igc.ko sh /bin/igc_guest.sh
 echo "[probe] dmesg-begin"
 dmesg -r
 echo "[probe] dmesg-end"
@@ -115,7 +137,7 @@ timeout "${TIMEOUT}s" "${CMD[@]}" </dev/null >"$LOG" 2>"$W/qemu.stderr"
 qrc=$?
 end=$(date +%s.%N)
 elapsed=$(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.1f", b-a}')
-kill $PEER 2>/dev/null; wait $PEER 2>/dev/null
+kill $PEER $IPERF 2>/dev/null; wait $PEER 2>/dev/null
 echo "workdir=$W machine=$MACHINE smp=$SMP msix=$MSIX icount=${ICOUNT:-off} append='${APPEND:-}' qemu_rc=$qrc elapsed=${elapsed}s"
 python3 -I "$H/igc_verdict.py" "$W" --tests "$TESTS" --json "$W/verdict.json" | tee "$W/verdict.txt"
 rc=${PIPESTATUS[0]}

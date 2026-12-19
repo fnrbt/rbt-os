@@ -1,7 +1,7 @@
 #!/usr/bin/env -S python3 -I
-"""b: content-addressed, single-flight build service for fsc + fakegpu.
+"""b: content-addressed, single-flight build service for the OS + fakegpu.
 
-    tools/build/b path  COMP [--files F...]   build if needed, print the artifact path
+    tools/build/b path  COMP [--files-from LIST | --files F...]   build and print the artifact path
     tools/build/b build COMP...               build, print "comp key path" per comp
     tools/build/b key   COMP                  print the input key (no build)
     tools/build/b warm  [COMP...]             build in the background (default: all)
@@ -19,14 +19,16 @@
     tools/build/b slim DIR [--pass|--fail|--auto] [--dry-run]   run-dir retention
     tools/build/b gpu-pin [--snapshot]           "HEAD FINGERPRINT [DIR]" of ../gpu (same definition as scripts/gpu_pin.sh)
     tools/build/b lease DIR... -- CMD           run CMD; cleaners (prune/trim/gc) leave DIR alone meanwhile
-    tools/build/b selftest [--quick]           real fsc (dotnet) + qemu (build.sh/make) builds through THIS file
+    tools/build/b selftest [--quick]           real RBT toolchain + qemu (build.sh/make) builds through THIS file
                                               under a fresh B_SALT; run on a candidate before installing:
                                               B_ROOT=<repo> python3 -I CANDIDATE selftest
     tools/build/b prune [--older-than HOURS] [--trim] [--dry-run]   slim old PASS runs in fake*/runs;
                                               --trim: also drop bulk (images, dumps, traces, non-golden PNGs) of ANY old run
 
-Components: fsc so qemu efi coretests regscheck, and native:<dir> for any
+Components: rbtc osimg so qemu efi coretests regscheck, and native:<dir> for any
 NativeAOT shared-library project (e.g. native:fakenic/Native).  See tools/build/README.md.
+EFI always uses the pinned RBT compiler and osimg linker. A custom --files-from
+list uses the same format as os/files.txt, regardless of its filename.
 """
 import concurrent.futures
 import ctypes
@@ -59,12 +61,10 @@ RC_SETUP = 97                  # `b run` could not set up (callers fall back)
 RC_DISK = 98                   # `b run` refused: disk too full (callers must not fall back)
 
 LEGACY = {
-    "fsc": ROOT / "bin/Debug/net10.0",
     "so": ROOT / "fakegpu/Native/bin/Release/net10.0/linux-x64/publish/libfakegpu_model.so",
     "qemu": ROOT / "fakegpu/qemu/prefix",
 }
 OVERLAY = {  # shadow-root path -> what the pin puts there (dir or file)
-    "fsc": "bin/Debug/net10.0",
     "so": "fakegpu/Native/bin/Release/net10.0/linux-x64/publish",
     "qemu": "fakegpu/qemu/prefix",
 }
@@ -188,54 +188,31 @@ def dotnet_tc():
 
 
 # ------------------------------------------------------------------ components
-def fsc_proj():
-    """fsc.fsproj at the root (old layout) or compiler/fsc.fsproj (after track Z's flip)."""
-    return "compiler/fsc.fsproj" if (ROOT / "compiler/fsc.fsproj").is_file() else "fsc.fsproj"
-
-
-def fsc_inputs(ctx):
-    pr = fsc_proj()
-    d = os.path.dirname(pr)
-    proj = (ROOT / pr).read_text()
-    out = [pr] + [os.path.normpath(os.path.join(d, x)) for x in re.findall(r'<Compile Include="([^"]+)"', proj)]
-    for extra in ("Directory.Build.props", "Directory.Build.targets"):
-        if d and (ROOT / d / extra).is_file():
-            out.append(f"{d}/{extra}")
-    return out
+OS_MANIFEST = "os/files.txt"
+RBT_PRELUDE = "os/rbt_prelude.fs"
+EFI_DEPS = ("rbtc", "osimg")
+EFI_FLAGS = ("--kernel", "--entry", "main", "--define", "ADDR64", "--define", "RBT")
 
 
 def os_files_from(path):
-    """OS source list in compile order. os/files.txt (the single source of
-    truth): one path per line, '#' comments. A script with a literal
-    OS_FILES=( ... ) array (the pre-files.txt layout) is still accepted."""
-    path = Path(path)
-    text = path.read_text()
-    if path.suffix == ".txt":
-        files = [w for line in text.splitlines() for w in line.split("#", 1)[0].split()]
-        if not files:
-            raise BuildError(f"empty OS file list {path}")
-        return files
-    m = re.search(r"^OS_FILES=\((.*?)^\)", text, re.S | re.M)
-    if not m:
-        raise BuildError(f"no OS_FILES=( ... ) in {path}")
-    return m.group(1).split()
+    """Read the OS source list in compile order, with '#' comments."""
+    files = [w for line in Path(path).read_text().splitlines() for w in line.split("#", 1)[0].split()]
+    if not files:
+        raise BuildError(f"empty OS file list {path}")
+    return files
 
 
-def os_list_path(root):
-    """os/files.txt when the tree has it, else the legacy script array."""
-    p = Path(root) / "os/files.txt"
-    return p if p.exists() else Path(root) / "scripts/run_fake_gpu_vfio_user.sh"
-
-
-def efi_files(ctx):
-    # The efi key (efi_extra) carries this list in order; key_of hashes every listed file.
-    return ctx.get("files") or os_files_from(ctx.get("files_from") or os_list_path(ROOT))
+def require_rbt():
+    compiler = os.environ.get("B_EFI_COMPILER", "")
+    if compiler not in ("", "rbt"):
+        raise BuildError(f"invalid B_EFI_COMPILER={compiler!r}; only rbt is supported")
 
 
 def efi_extra(ctx):
-    fsc = ctx["fsc"]  # (key, path)
-    env = " ".join(f"{k}={v}" for k, v in sorted(os.environ.items()) if k.startswith("FSC_"))
-    return f"fsc={fsc[0]} files={' '.join(efi_files(ctx))} env[{env}] recipe={EFI_FIXED}"
+    # key_of hashes every input; carry the source order in the key as well.
+    # rbt2 also drops cached failures from when crypto was mandatory.
+    return (f"rbtc={ctx['rbtc'][0]} osimg={ctx['osimg'][0]} "
+            f"files={' '.join(ctx['efi_files'])} {' '.join(EFI_FLAGS)} recipe=rbt2")
 
 
 def qemu_inputs(ctx):
@@ -447,7 +424,7 @@ RBT_PATHS = ["Directory.Build.props", "Directory.Build.targets", "rbtc", "compil
 def rbt_pin():
     f = ROOT / "tools/build/rbt.pin"
     if not f.is_file():
-        raise BuildError("no tools/build/rbt.pin (an rbt fsc-os commit id)")
+        raise BuildError("no tools/build/rbt.pin (an rbt-compiler commit id)")
     c = (f.read_text().split() + [""])[0]
     if not re.fullmatch(r"[0-9a-f]{7,40}", c):
         raise BuildError(f"tools/build/rbt.pin: not a commit id: {c!r}")
@@ -490,8 +467,9 @@ def recipe_rbtc(ctx, stage, logf):
 COMPONENTS = {
     "rbtc": dict(inputs=lambda c: ["tools/build/rbt.pin"], extra=lambda c: dotnet_tc() + f" cfg=Release rbt={rbt_pin()}",
                  art="out/rbtc"),
+    "osimg": dict(inputs=lambda c: proj_closure(ROOT / "tools/osimg/osimg.fsproj"),
+                  extra=lambda c: dotnet_tc() + " cfg=Release", art="out/osimg.dll"),
     # name: inputs(ctx) -> [rel], extra(ctx) -> str, artifact (relative to build dir)
-    "fsc": dict(inputs=fsc_inputs, extra=lambda c: dotnet_tc() + " cfg=Release", art="out/fsc"),
     "so": dict(inputs=lambda c: proj_closure(ROOT / "fakegpu/Native/FakeGpu.Native.fsproj"),
                extra=lambda c: dotnet_tc() + " cfg=Release rid=linux-x64", art="libfakegpu_model.so"),
     "coretests": dict(inputs=lambda c: proj_closure(ROOT / "fakegpu/Core/Tests/FakeGpu.Core.Tests.fsproj"),
@@ -500,13 +478,13 @@ COMPONENTS = {
                       extra=lambda c: dotnet_tc() + " cfg=Release", art="out/RegsCheck.dll"),
     "qemu": dict(inputs=qemu_inputs, extra=lambda c: qemu_base_extra(),
                  art="prefix/bin/qemu-system-x86_64"),
-    "efi": dict(inputs=efi_files, extra=efi_extra, art="BOOTX64.EFI"),
+    "efi": dict(inputs=lambda c: c["efi_files"], extra=efi_extra, art="BOOTX64.EFI"),
     "igt": dict(inputs=igt_inputs, extra=lambda c: f"gcc={tool_version('gcc --version')} "
                 f"arch={tool_version('dpkg --print-architecture')}", art="out/MANIFEST.txt"),
     "media": dict(inputs=media_inputs, extra=lambda c: f"gcc={tool_version('gcc --version')} "
                   f"arch={tool_version('dpkg --print-architecture')}", art="out/MEDIA_PINS.txt"),
 }
-ALL = ["fsc", "so", "coretests", "regscheck", "qemu", "efi"]   # + igt, media, native:<dir> (on demand)
+ALL = [*EFI_DEPS, "so", "coretests", "regscheck", "qemu", "efi"]   # + igt, media, native:<dir> (on demand)
 
 
 # ------------------------------------------------------------------ locking
@@ -584,17 +562,15 @@ def slot_track_queued(track):
 
 def cmd_slot(args):
     """b slot [--tag T] [--remote-ok [--ship DIR]...] -- CMD...  (alias: b exec
-    --build -- CMD...): run any build command (dotnet build/test/run, fsc, make)
+    --build -- CMD...): run any build command (dotnet build/test/run, rbtc, make)
     holding one of the host-wide build slots.  Nested use (inside a b build or
     another b slot) is a no-op.  At most SLOT_TRACK_CAP (3) queued per track:
     more is refused (rc 75) -- batch them into one command.
     --remote-ok: after B_REMOTE_BUILD_AFTER s in the queue the command may run
     on the remote pool instead (see remote_slot_exec); only for commands that
     read the cwd / --ship dirs / paths in their args and write under them;
-    not NativeAOT publishes (no clang there).
-    OS compiles (`--emit-pe` anywhere in CMD) are memory-gated instead of
-    slot-gated, see slot_pe: they need --remote-ok or --pe, else refused."""
-    tag, remote_ok, ships, pe_mark = None, False, [], False
+    not NativeAOT publishes (no clang there)."""
+    tag, remote_ok, ships = None, False, []
     if args and args[0] == "--build":
         args = args[1:]
     while args and args[0] != "--" and args[0].startswith("--"):
@@ -602,8 +578,6 @@ def cmd_slot(args):
             tag, args = args[1], args[2:]
         elif args[0] == "--remote-ok":
             remote_ok, args = True, args[1:]
-        elif args[0] == "--pe":
-            pe_mark, args = True, args[1:]
         elif args[0] == "--ship" and len(args) > 1:
             ships.append(args[1])
             args = args[2:]
@@ -612,17 +586,11 @@ def cmd_slot(args):
     if args[:1] == ["--"]:
         args = args[1:]
     if not args:
-        sys.exit("usage: b slot [--tag T] [--pe] [--remote-ok [--ship DIR]...] -- CMD...")
-    if any("--emit-pe" in a for a in args) and not os.environ.get("B_PE_HELD"):
-        return slot_pe(args, tag, remote_ok, ships, pe_mark)
-    auto = False
+        sys.exit("usage: b slot [--tag T] [--remote-ok [--ship DIR]...] -- CMD...")
     if not os.environ.get("B_BUILD_HELD") and os.environ.get("B_SLOTS") != "0":
         what = tag or " ".join(args)[:120]
-        if slot_is_light(args):
-            LIGHT[0] = True
-            what = "[light] " + what
-        elif not remote_ok and slot_auto_remote(args) and os.environ.get("B_SLOT_AUTO_REMOTE", "1") not in ("", "0"):
-            remote_ok = auto = True
+        if not remote_ok and slot_auto_remote(args) and os.environ.get("B_SLOT_AUTO_REMOTE", "1") not in ("", "0"):
+            remote_ok = True
             ships = ships + project_ship_dirs(args)
         elif remote_ok and any(re.search(r"\bdotnet\b|\.(?:fs|cs)proj\b", a) for a in args):
             ships = ships + project_ship_dirs(args)     # explicit --remote-ok: ProjectReference closure too
@@ -665,7 +633,7 @@ def cmd_slot(args):
                 hold["h"].unlink(missing_ok=True)
                 (rdir(host) / "last-used").touch()
                 remote_idle_timer(host)
-            # fall back here: setup/infra failures always; for auto-offloaded commands any failure
+            # Infrastructure failures and missing inputs aren't build verdicts.
             if rc is not None and rc not in (70, 75, 126, 127, 255) and not (rc != 0 and REMOTE_MISSING):
                 return rc     # a real verdict (a build/test that fails on the pool fails here too)
             if REMOTE_MISSING:
@@ -680,114 +648,6 @@ def cmd_slot(args):
         os.execvp(args[0], args)
     except OSError as e:
         sys.exit(f"b slot: {args[0]}: {e}")
-
-
-def slot_pe(args, tag, remote_ok, ships, pe_mark):
-    """`b slot` of an OS compile (fsc --emit-pe).  One takes 4-13 GiB and the host
-    has no swap, so these never just take a build slot: they hold a pe_admit
-    token (at most PE_PAR locally, memory-checked) and run in a capped scope.
-      --remote-ok: run here if a token is free right now, else on the remote
-                   pool as soon as it has room (preferred: frees this host);
-      --pe:        wait here for a token (for runs that must be local);
-      neither:     treated as --pe (logged; the remote pool needs the caller's
-                   promise that the command only uses cwd / --ship paths)."""
-    what = tag or " ".join(args)[:120]
-    host = remote_policy_host() if remote_ok else None
-    if not (pe_mark or remote_ok):     # existing claim scripts: never refuse, gate it locally (as --pe)
-        log("b slot: note: OS compile (fsc --emit-pe) without --pe/--remote-ok: memory-gated here as --pe "
-            "(deprecated: mark it --pe, or --remote-ok if it only uses cwd/--ship paths)")
-        pe_mark = True
-    res = pe_reserve(args)
-    hold = {}
-    gate_pool = False
-    if not host and res >= PE_RESERVE_BIG and build_prio() and GATE_REMOTE_EFI and not remote_off() \
-            and os.environ.get("B_REMOTE_BUILD", "auto").strip() not in ("", "0", "off", "no") \
-            and not os.environ.get("B_REMOTE_RUN") and mem_available() < res + PE_FLOOR:
-        # a gate's full-tree OS compile does not fit here (17 GiB of 31): the pool, like gate efi
-        # builds; any doubt (infra, output not back) -> here
-        host, gate_pool = next(iter(REMOTE_HOSTS)), True
-
-    t_wait = time.time()
-    pool_ok = os.environ.get("B_REMOTE_BUILD", "auto").strip() not in ("", "0", "off", "no") \
-        and not os.environ.get("B_REMOTE_RUN") and bool(REMOTE_HOSTS)
-
-    def escape():
-        nonlocal host
-        now = time.time()
-        if now < hold.get("next", 0):
-            return False
-        hold["next"] = now + 15
-        if not host:
-            if not (pool_ok and now - t_wait >= PE_POOL_AFTER) or remote_off():
-                return False
-            host = next(iter(REMOTE_HOSTS))     # waited too long here: the pool (any doubt -> here)
-            log(f"slot {what}: waited {int(now - t_wait)} s for local memory: trying the pool ({host})")
-        try:
-            h = remote_acquire(host, res, f"slot {what}", wait=False)
-        except Exception:
-            h = None
-        if h:
-            hold["h"] = h
-        return bool(h)
-    if host and (os.environ.get("B_REMOTE_BUILD") == "force" or gate_pool or (res >= PE_RESERVE_BIG and not build_prio())):
-        hold["h"], fd = remote_acquire(host, res, f"slot {what}"), None     # full tree, not a gate: the pool
-    else:
-        fd = pe_admit(res, f"slot {what}", escape)
-    if fd is None:
-        log(f"slot {what}: OS compile runs on {host}")
-        rc = None
-        try:
-            rc = remote_slot_exec(host, args, ships)
-        except (BuildError, OSError, subprocess.SubprocessError) as e:
-            log(f"remote {host}: {e}")
-        finally:
-            hold["h"].unlink(missing_ok=True)
-            (rdir(host) / "last-used").touch()
-            remote_idle_timer(host)
-        outs = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "--emit-pe"]
-        if rc == 0 and any(not os.path.isfile(o) for o in outs):
-            log(f"remote {host}: the OS image did not come back ({' '.join(outs)}): compiling here")
-            rc = None
-        if rc == 0:
-            return rc
-        if rc is not None:      # an OS compile from the pool is never a verdict: any failure is redone here
-            log(f"remote {host}: OS compile rc {rc} there: compiling here (the pool never decides a verdict)")
-        print(f"[b] ==== remote {host}: {'failed' if rc is None else f'rc {rc}'} (infra); any output above from "
-              f"the remote run is VOID; rerunning here ====", file=sys.stderr, flush=True)
-        fd = pe_admit(res, f"slot {what}", None)
-    os.set_inheritable(fd, True)
-    os.environ.update(B_BUILD_HELD="1", B_PE_HELD="1")
-    argv = pe_scope(args, res)
-    try:
-        os.execvp(argv[0], argv)
-    except OSError as e:
-        sys.exit(f"b slot: {argv[0]}: {e}")
-
-
-LIGHT = [False]     # this b slot is a light job (small fsc test compile): the light lane
-
-
-def light_slots():
-    """Light lane (12-16): small `fsc` test compiles (no --emit-pe) get their own
-    slots so they never queue behind dotnet/NativeAOT/OS builds.
-    BUILD_SLOT_DIR/light-capacity, default 4."""
-    try:
-        return max(1, int((BUILD_SLOT_DIR / "light-capacity").read_text().split()[0]))
-    except (OSError, ValueError, IndexError):
-        return int(os.environ.get("B_LIGHT_SLOTS") or 4)
-
-
-_FSC_BIN = re.compile(r"(?:^|/)fsc(?:\.dll)?$")
-
-
-def slot_is_light(args):
-    """A plain fsc compile (test .fsx/.fs, no --emit-pe), maybe under timeout/env."""
-    a = list(args)
-    while a and (a[0] in ("timeout", "env", "nice", "ionice") or re.fullmatch(r"-\S*|\d+[smh]?|[A-Za-z_]\w*=.*", a[0])):
-        a = a[1:]
-    if a[:1] == ["dotnet"] and len(a) > 1 and _FSC_BIN.search(a[1]):
-        a = a[1:]
-    return bool(a) and bool(_FSC_BIN.search(a[0])) and not any("--emit-pe" in x for x in args)
 
 
 _AUTO_REMOTE_NO = re.compile(r"\bsudo\b|DISPLAY=|qemu|PublishAot|-r\s+linux|--runtime|/dev/|\bb (?:run|vm|slot)\b")
@@ -1064,13 +924,11 @@ def _acquire_slot(d, what, prio, said, lane=False, escape=None):
             nb = BUILD_LOAD_FLOOR          # host overloaded: the slots above the floor wait (gates exempt)
         names = [f"slot.{i}" for i in range(nb)]
         new = "slots"
-        if LIGHT[0]:
-            names = [f"light.{i}" for i in range(light_slots())]
         if lane:
             names.append("slot.prio")      # reserved for the priority lane
         elif prio_waiting(d):
             names, new = [], "prio"        # priority work is queued: let it go first
-        elif not rbt_class() and not LIGHT[0] and not aged and rbt_waiting(d):
+        elif not rbt_class() and not aged and rbt_waiting(d):
             names, new = [], "rbt"         # rbt (user priority) work is queued: it goes next
         elif not prio and mem_available() < BUILD_MEM_FLOOR:
             names, new = [], "lowmem"      # host nearly out of memory: only priority work starts
@@ -1934,8 +1792,8 @@ def dotnet(stage, verb, proj, logf, extra=()):
                logf, env=build_env(stage))
 
 
-def recipe_fsc(ctx, stage, logf):
-    dotnet(stage, "build", fsc_proj(), logf)
+def recipe_osimg(ctx, stage, logf):
+    dotnet(stage, "build", "tools/osimg/osimg.fsproj", logf)
 
 
 def recipe_so(ctx, stage, logf):
@@ -1957,83 +1815,11 @@ def recipe_regscheck(ctx, stage, logf):
     dotnet(stage, "build", "fakegpu/regs/RegsCheck/RegsCheck.fsproj", logf)
 
 
-EFI_FIXED = "fixedcwd1"     # recipe version in the key: compile at one fixed path
-
-
-PE_PAR = int(os.environ.get("B_PE_PAR") or os.environ.get("B_EFI_PAR") or 4)   # local fsc --emit-pe at once (KM landed 12-16 10:26: compiles by its fsc peak ~0.75 GB; reservations follow pe-peak.log)
-PE_RESERVE = int(os.environ.get("B_PE_RESERVE_MB") or 7168)      # MiB one OS compile may grow to
-PE_RESERVE_BIG = int(os.environ.get("B_PE_RESERVE_BIG_MB") or 17408)   # ... the full composed tree (K: 16.3 GB peak,
-#   91 files, 509 s): only one at a time here (token 0 only), MemoryMax 24 GiB; non-gate ones go to the pool
-PE_BIG_FILES = 60                                                 # .fs inputs that make a tree "big"
+PE_PAR = int(os.environ.get("B_PE_PAR") or os.environ.get("B_EFI_PAR") or 4)
+PE_RESERVE = int(os.environ.get("B_PE_RESERVE_MB") or 7168)      # MiB per RBT EFI build
 PE_FLOOR = int(os.environ.get("B_PE_FLOOR_MB") or 6144)
-PE_POOL_AFTER = int(os.environ.get("B_PE_POOL_AFTER") or 600)       # s an OS compile waits here before the pool
-PE_IDLE_MIN = int(os.environ.get("B_PE_IDLE_MIN_MB") or 8192)       # idle host: admit one compile above this
-B_STARTED = time.time()          # MiB always left for VMs + agents
-
-
-PE_PEAK_LOG = STORE / "pe-peak.log"     # "FSCKEY CLASS PEAK_KB RC" per local OS compile (measured)
-PE_PAR_SMALL = int(os.environ.get("B_PE_PAR_SMALL") or 4)   # OS compiles at once when each is measured small
-_fsc_keys = {}
-
-
-def pe_class(argv):
-    n = sum(len(re.findall(r"\.fs\b", str(a))) for a in argv)
-    return "big" if n > PE_BIG_FILES else "small"
-
-
-def pe_fsc_key(argv):
-    """Identity of the fsc binary an OS-compile command runs (its build key, else
-    a content hash), or None when argv does not name an fsc binary."""
-    for a in map(str, argv[:4]):
-        if os.path.basename(a) != "fsc":
-            continue
-        p = shutil.which(a) or a
-        try:
-            rp = os.path.realpath(p)
-            st = os.stat(rp)
-        except OSError:
-            return None
-        m = re.search(r"/builds/fsc/([0-9a-f]{8,})/", rp)
-        if m:
-            return m.group(1)[:20]
-        k = (rp, st.st_size, st.st_mtime)
-        if k not in _fsc_keys:
-            h = hashlib.sha256()
-            with open(rp, "rb") as f:
-                for ch in iter(lambda: f.read(1 << 20), b""):
-                    h.update(ch)
-            _fsc_keys[k] = "sha-" + h.hexdigest()[:16]
-        return _fsc_keys[k]
-    return None
-
-
-def pe_measured_mb(key, cls):
-    """Largest measured peak (MiB) of successful compiles by this fsc and class, or None."""
-    if not key:
-        return None
-    try:
-        with open(PE_PEAK_LOG, "rb") as f:
-            f.seek(0, 2)
-            f.seek(max(0, f.tell() - (1 << 20)))
-            lines = f.read().decode(errors="replace").splitlines()
-    except OSError:
-        return None
-    pk = [int(x[2]) for x in (l.split() for l in lines)
-          if len(x) >= 4 and x[0] == key and x[1] == cls and x[3] == "0" and x[2].isdigit()]
-    return max(pk) // 1024 if pk else None
-
-
-def pe_reserve(argv):
-    """Reservation (MiB) for an `fsc --emit-pe` command line: the class default
-    (small 7 GiB / big 17 GiB), lowered to 1.3 x the measured peak + 512 MiB once
-    a compile by the same fsc binary and class has been measured (12-16: KM's fsc
-    peaks at ~0.9 GB; the reservation follows the compiler actually run)."""
-    cls = pe_class(argv)
-    dflt = PE_RESERVE_BIG if cls == "big" else PE_RESERVE
-    if os.environ.get("B_PE_MEASURED", "1") in ("", "0"):
-        return dflt
-    m = pe_measured_mb(pe_fsc_key(argv), cls)
-    return dflt if m is None else min(dflt, max(1536, int(m * 1.3) + 512))
+PE_IDLE_MIN = int(os.environ.get("B_PE_IDLE_MIN_MB") or 8192)   # admit one build on an idle host above this
+B_STARTED = time.time()
 
 
 def _tree_rss_mb(pid):
@@ -2059,15 +1845,12 @@ def _tree_rss_mb(pid):
     return tot
 
 
-def pe_admit(reserve, what, escape=None, nowait=False):
-    """Host-wide gate for OS compiles (`fsc --emit-pe`: b efi, b slot): no swap
-    here and one compile takes 4-13 GiB, so at most PE_PAR run at once and a new
-    one starts only if MemAvailable, minus what the running ones may still grow
-    by (their reservation minus their current RSS), covers its own reservation
-    plus PE_FLOOR.  Token files STORE/locks/pe-par.N hold "PID RESERVE WHAT".
-    Returns the token fd (held for the compile's life; inheritable), or None
-    when escape() says the work went elsewhere, or (nowait) nothing is free."""
-    said, d = None, STORE / "locks"
+def pe_admit(reserve, what):
+    """Gate RBT EFI builds on available memory as well as concurrency. Account
+    for running builds' remaining growth (reservation minus current RSS).
+    Token files STORE/locks/pe-par.N hold "PID RESERVE WHAT"; the returned fd
+    holds the token through compilation and linking."""
+    d = STORE / "locks"
     prio = build_prio()
     pmark = d / f"pe-prio.{os.getpid()}"
     wmark = d / f"pe-wait.{os.getpid()}.{threading.get_ident()}"
@@ -2076,7 +1859,7 @@ def pe_admit(reserve, what, escape=None, nowait=False):
     wmark.write_text(f"{what[:100]}{' [PRIO]' if prio else ' [RBT]' if rbt_class() else ''} since {time.time():.0f}\n")   # for b status
     qm = queue_mark("pe")
     try:
-        return _pe_admit(reserve, what, escape, nowait, prio, said, d)
+        return _pe_admit(reserve, what, prio, d)
     finally:
         if qm:
             qm.unlink(missing_ok=True)
@@ -2107,22 +1890,21 @@ def pe_reexec_check(d):
     os.execv(sys.executable, [sys.executable, "-I", tgt, *sys.argv[1:]])
 
 
-def _pe_tokens_idle(d):
-    for j in range(max(PE_PAR, PE_PAR_SMALL)):
+def _pe_running(d, own=-1):
+    """A b run can outlive its compiler by minutes. Only locked tokens count."""
+    for j in range(PE_PAR):
+        if j == own:
+            continue
         try:
-            pid = int((Path(d / f"pe-par.{j}").read_text().split() + ["0"])[0])
+            with (d / f"pe-par.{j}").open() as token:
+                try:
+                    fcntl.flock(token, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pid, res, *what = token.read().split(None, 2)
+                    if int(pid) > 0 and pid_alive(int(pid)):
+                        yield int(pid), int(res), " ".join(what).strip()
         except (OSError, ValueError):
             continue
-        if pid > 0 and pid_alive(pid):
-            fd = os.open(d / f"pe-par.{j}", os.O_RDWR | os.O_CREAT, 0o644)
-            try:                         # a live pid in the file but no lock: a stale record
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except BlockingIOError:
-                return False
-            finally:
-                os.close(fd)
-    return True
 
 
 def _pe_older_prio(d, t_mine):
@@ -2144,8 +1926,8 @@ def _pe_older_prio(d, t_mine):
 PE_AGE = float(os.environ.get("B_PE_AGE") or 1800)     # s: an OS compile waiting longer is treated like a gate's
 
 
-def _pe_admit(reserve, what, escape, nowait, prio, said, d):
-    t_q = time.time()
+def _pe_admit(reserve, what, prio, d):
+    t_q, said = time.time(), None
     for f in d.glob("pe-prio.*"):          # markers of dead waiters (crashed / killed b processes)
         try:
             if f.name.split(".")[1].isdigit() and not pid_alive(int(f.name.split(".")[1])):
@@ -2160,18 +1942,15 @@ def _pe_admit(reserve, what, escape, nowait, prio, said, d):
             prio = True
             (d / f"pe-prio.{os.getpid()}").write_text(f"{what[:100]} [aged]\nsince {t_q:.0f}\n")
             log(f"{what}: waited {int(time.time() - t_q)} s for an OS-compile slot: now first in line (aging)")
-        why = f"{PE_PAR} OS compiles (fsc --emit-pe) already running here"
+        why = f"{PE_PAR} RBT EFI builds already running here"
         gate_waiting = not prio and any(pid_alive(int(f.name.split(".")[1])) for f in d.glob("pe-prio.*")
                                         if f.name.split(".")[1].isdigit())
         if not prio and not gate_waiting and not rbt_class() and rbt_waiting(d, "pe-wait.*"):
             gate_waiting = True            # rbt OS compiles go before other non-gate ones
         if prio and not gate_waiting and _pe_older_prio(d, t_q):
-            # 12-16 (E2, 4.5 h): among first-in-line compiles FIFO, so smaller later ones do not
-            # keep taking the memory a big one at the head is waiting for
+            # First-in-line builds enter in queue order.
             gate_waiting = True
-        order = range(1) if reserve >= PE_RESERVE_BIG else \
-            reversed(range(max(PE_PAR, PE_PAR_SMALL) if reserve < 4096 else PE_PAR))  # big: token 0 only
-        for i in ([] if gate_waiting else order):
+        for i in (() if gate_waiting else range(PE_PAR)):
             fd = os.open(d / f"pe-par.{i}", os.O_RDWR | os.O_CREAT, 0o644)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2181,35 +1960,26 @@ def _pe_admit(reserve, what, escape, nowait, prio, said, d):
             gate = lock(d / "pe-mem.lock", "OS compile memory admission")
             try:
                 grow = 0
-                for j in range(max(PE_PAR, PE_PAR_SMALL)):
-                    try:
-                        pid, res = (Path(d / f"pe-par.{j}").read_text().split() + ["0", "0"])[:2]
-                        pid, res = int(pid), int(res)
-                    except (OSError, ValueError):
-                        continue
-                    if j != i and pid > 0 and pid_alive(pid):
-                        grow += max(0, res - _tree_rss_mb(pid))
+                idle = True
+                for pid, res, _ in _pe_running(d, i):
+                    idle = False
+                    grow += max(0, res - _tree_rss_mb(pid))
                 m = mem_available()
-                floor = 2048 if prio and reserve >= PE_RESERVE_BIG else PE_FLOOR   # a gate's full tree must fit
-                idle = m >= PE_IDLE_MIN and _pe_tokens_idle(d)     # nothing compiling here: never starve
-                if m - grow >= reserve + floor or idle:
-                    if idle and m - grow < reserve + floor:
+                enough = m - grow >= reserve + PE_FLOOR
+                if enough or (m >= PE_IDLE_MIN and idle):
+                    if not enough:
                         log(f"{what}: admitted on an idle host below the floor (MemAvailable {m} MiB)")
                     os.ftruncate(fd, 0)
                     os.pwrite(fd, f"{os.getpid()} {reserve} {what[:100]}\n".encode(), 0)
                     return fd
                 why = (f"MemAvailable {m} MiB - {grow} MiB still to come from running compiles "
-                       f"< {reserve} reserved + {floor} floor")
+                       f"< {reserve} reserved + {PE_FLOOR} floor")
             finally:
                 unlock(gate)
             os.close(fd)
             break
         if gate_waiting:
             why = "a gate's OS compile is waiting for memory: it goes first"
-        if nowait:
-            return None
-        if escape is not None and escape():
-            return None
         if why != said:
             log(f"{what}: waiting to start the OS compile: {why}")
             said = why
@@ -2223,8 +1993,7 @@ def mem_scope(argv, max_mb, what="b", oom_adj=600):
     """Wrap argv to run in its own systemd user scope with MemoryMax=max_mb and
     OOMPolicy=continue (same pid: systemd-run --scope execs in place).  An OOM
     kill, cgroup-local or global, then stays inside this scope and never makes
-    systemd stop the caller's session scope with it (12-16 03:33: one 8.3 GB
-    fsc took every agent down).  Plain argv if B_SCOPE=0 or systemd-run --user
+    systemd stop the caller's session scope with it.  Plain argv if B_SCOPE=0 or systemd-run --user
     does not work here (probed once)."""
     global _SCOPE_OK
     if os.environ.get("B_SCOPE", "1") == "0" or os.environ.get("B_PE_SCOPE") == "0":
@@ -2247,42 +2016,33 @@ def mem_scope(argv, max_mb, what="b", oom_adj=600):
             *map(str, argv)]
 
 
-def pe_scope(argv, reserve):
-    """OS compile: capped at its class default + 4 GiB (full tree: 24 GiB), so a runaway
-    dies alone (rc 137) -- the class cap, not the (possibly measured, smaller)
-    reservation.  The peak RSS is measured (/usr/bin/time) into PE_PEAK_LOG."""
-    cls = pe_class(argv)
-    key = pe_fsc_key(argv)
-    if key and os.path.exists("/usr/bin/time") and re.fullmatch(r"[\w.-]+", key):
-        pf = STORE / "locks" / f"pe-peak.{os.getpid()}.{os.urandom(3).hex()}"
-        argv = ["sh", "-c", f'/usr/bin/time -q -f %M -o {pf} "$@"; rc=$?; '
-                f'p=$(tail -n1 {pf} 2>/dev/null); rm -f {pf}; '
-                f'case "$p" in (*[!0-9]*|"") ;; (*) echo "{key} {cls} $p $rc" >> {PE_PEAK_LOG};; esac; exit $rc',
-                "sh", *map(str, argv)]
-    return mem_scope(argv, 24576 if cls == "big" else PE_RESERVE + 4096, "fsc --emit-pe", 800)
-
-
 def recipe_efi(ctx, stage, logf):
-    """Compile in the staging dir.  fsc output used to depend on cwd/TMPDIR/
-    output path (K's path bug), so efi was serialised in one fixed work dir;
-    checked 12-16 (same 55 inputs, different cwd/TMPDIR/output path: identical
-    EFI and map), so builds now run in parallel.  The key's recipe tag stays
-    (identical bytes, cached EFIs remain valid)."""
-    fsc = ctx["fsc"][1]
-    (stage / "out").mkdir(exist_ok=True)
+    work = stage / "out"
+    work.mkdir()
     env = build_env(stage)
-    argv = [fsc, "--emit-pe", stage / "out/BOOTX64.EFI", *efi_files(ctx)]
-    res = pe_reserve(argv)
-    tok = pe_admit(res, f"efi {stage.name}")
+    argv = [ctx["rbtc"][1], *EFI_FLAGS, "-o", work / "k.rbo", *ctx["efi_files"]]
+    tok = pe_admit(PE_RESERVE, f"efi {stage.name}")
     try:
-        run_logged(pe_scope(argv, res), logf, cwd=stage / "src", env=env)
+        run_logged(mem_scope(argv, PE_RESERVE + 4096, "rbtc --kernel", 800),
+                   logf, cwd=stage / "src", env=env)
+        objects = [work / n for n in ("k.rbo", "k.kernel.rbo", "k.runtime.rbo")]
+        crypto = work / "k.crypto.rbo"
+        if crypto.exists():
+            objects.append(crypto)
+        if any(not p.is_file() or p.stat().st_size == 0 for p in objects):
+            raise BuildError("rbtc did not produce all kernel objects")
+        run_logged(mem_scope(["dotnet", ctx["osimg"][1], "link", "-o", stage / "BOOTX64.EFI",
+                              "--map", stage / "image.map", *objects],
+                             SCOPE_DOTNET_MB, "osimg link"),
+                   logf, cwd=stage / "src", env=env)
     finally:
-        os.close(tok)
-    if not (stage / "out/BOOTX64.EFI").exists():
-        raise BuildError("fsc exited 0 but wrote no EFI")
-    shutil.move(stage / "out/BOOTX64.EFI", stage / "BOOTX64.EFI")
-    rmtree_force(stage / "out")
-    shutil.copy(logf, stage / "fsc-build.log")
+        try:
+            os.ftruncate(tok, 0)
+        finally:
+            os.close(tok)
+    if not (stage / "BOOTX64.EFI").is_file():
+        raise BuildError("osimg exited 0 but wrote no EFI")
+    rmtree_force(work)
 
 
 def recipe_qemu(ctx, stage, logf):
@@ -2347,8 +2107,8 @@ def recipe_qemu(ctx, stage, logf):
         raise BuildError("fsc-intel-gpu missing from -device help")
 
 
-RECIPES = dict(rbtc=recipe_rbtc, igt=recipe_igt, media=recipe_media, fsc=recipe_fsc, so=recipe_so, coretests=recipe_coretests, regscheck=recipe_regscheck,
-               qemu=recipe_qemu, efi=recipe_efi)
+RECIPES = dict(rbtc=recipe_rbtc, osimg=recipe_osimg, igt=recipe_igt, media=recipe_media, so=recipe_so,
+               coretests=recipe_coretests, regscheck=recipe_regscheck, qemu=recipe_qemu, efi=recipe_efi)
 
 
 # ------------------------------------------------------------------ build
@@ -2376,9 +2136,16 @@ def isolate_snapshot(src, rels):
 
 
 def resolve_deps(comp, ctx):
-    if comp == "efi" and "fsc" not in ctx:
-        k, p = ensure("fsc", {})
-        ctx["fsc"] = (k, p)
+    if comp != "efi":
+        return
+    require_rbt()
+    files = ctx["files"] if "files" in ctx else os_files_from(ctx.get("files_from", ROOT / OS_MANIFEST))
+    if not files:
+        raise BuildError("empty OS file list")
+    ctx["efi_files"] = [RBT_PRELUDE, *(f for f in files if f != RBT_PRELUDE)]
+    for dep in EFI_DEPS:
+        if dep not in ctx:
+            ctx[dep] = ensure(dep, {})
 
 
 def compute_key(comp, ctx, base=ROOT):
@@ -2444,7 +2211,8 @@ def ensure(comp, ctx):
             spath = STORE / "locks" / f"{SERIAL_LOCK[comp][0]}.lock"
             sfd = lock(spath, SERIAL_LOCK[comp][1])
             _PRETAKEN.add(str(spath))
-        rhost, rhold = remote_build_host(comp), {}
+        rhost = remote_build_host(comp)
+        rhold = {}
 
         def escape():
             """Queued locally for B_REMOTE_BUILD_AFTER s and a remote pool slot is free: build there."""
@@ -2453,9 +2221,8 @@ def ensure(comp, ctx):
                 return False
             rhold["next"] = now + 20
             try:
-                h = remote_acquire(rhost, PE_RESERVE_BIG if comp == "efi" else 6144 if comp == "so" or is_native(comp)
-                                   else REMOTE_BUILD_MEM, f"build {comp} {key}", wait=False,
-                                   cpus=2 if comp == "efi" else 4)
+                h = remote_acquire(rhost, 6144 if comp == "so" or is_native(comp) else REMOTE_BUILD_MEM,
+                                   f"build {comp} {key}", wait=False, cpus=4)
             except Exception:
                 h = None
             if h:
@@ -2463,26 +2230,8 @@ def ensure(comp, ctx):
             return bool(h)
         t_slot = time.time()
         try:
-            if rhost and comp == "efi" and os.environ.get("B_REMOTE_BUILD") != "force":
-                # every efi: the pool first (2-3x faster than here under load, byte-identical);
-                # here only when it has no room right now -- except a non-gate full tree, which waits for it
-                gate = build_prio() or os.environ.get("B_STRICT", "0") not in ("", "0")
-                big = pe_reserve(efi_files(ctx)) >= PE_RESERVE_BIG
-                try:
-                    rhold["h"] = remote_acquire(rhost, PE_RESERVE_BIG if big else PE_RESERVE, f"build {comp} {key}",
-                                                cpus=2, wait=big and not gate)
-                except Exception as e:
-                    log(f"efi {key}: pool unavailable ({e})")
-                    rhold["h"] = None
-                if rhold["h"]:
-                    log(f"efi {key}: OS compile on the pool")
-                    slot = None
-                else:
-                    log(f"efi {key}: OS compile: no pool room right now; building here")
-                    slot = acquire_slot(f"{comp} {key}", None)
-            elif rhost and os.environ.get("B_REMOTE_BUILD") == "force":     # tests: always remote
-                rhold["h"] = remote_acquire(rhost, PE_RESERVE_BIG if comp == "efi" else REMOTE_BUILD_MEM,
-                                             f"build {comp} {key}", cpus=2 if comp == "efi" else 4)
+            if rhost and os.environ.get("B_REMOTE_BUILD") == "force":     # tests: always remote
+                rhold["h"] = remote_acquire(rhost, REMOTE_BUILD_MEM, f"build {comp} {key}", cpus=4)
                 slot = None
             else:
                 slot = acquire_slot(f"{comp} {key}", escape if rhost else None)
@@ -2497,7 +2246,7 @@ def ensure(comp, ctx):
         try:
             if slot is None:
                 try:
-                    remote_build(rhost, comp, key, ctx, stage, logf)
+                    remote_build(rhost, comp, key, stage, logf)
                 except (BuildError, BuildTransient, OSError, subprocess.SubprocessError) as e:
                     # never a verdict from the pool: build here (a real compile error fails here too)
                     log(f"{comp} {key}: pool build failed ({str(e).splitlines()[0][:200]}); building here")
@@ -2544,7 +2293,9 @@ def ensure(comp, ctx):
                     extra=spec(comp)["extra"](ctx), inputs=manifest,
                     artifact=art, artifact_sha256=sha_file(stage / art), files=files)
         if comp == "efi":
-            meta["fsc"] = list(ctx["fsc"])
+            meta["compiler"] = "rbt"
+            for dep in EFI_DEPS:
+                meta[dep] = list(ctx[dep])
         (stage / "META.json").write_text(json.dumps(meta, indent=1))
         make_readonly(stage)
         os.rename(stage, final)  # atomic publish
@@ -2591,8 +2342,8 @@ def import_published(comp):
                 rels.append(rels[0] + ".dbg")
         key = "p" + h.hexdigest()[:19]
         save_memo()
-        top = {"fsc": "out", "qemu": "prefix"}.get(comp, "")
-        art = {"fsc": "out/fsc", "qemu": "prefix/bin/qemu-system-x86_64"}.get(comp, rels[0])
+        top = "prefix" if comp == "qemu" else ""
+        art = COMPONENTS["qemu"]["art"] if comp == "qemu" else rels[0]
         final = bdir(comp, key)
         if final.is_dir():
             touch_used(comp, key)
@@ -2653,7 +2404,7 @@ def renameat2_exchange(a, b):
 def cmd_publish(args):
     comp = args[0] if args else ""
     if comp not in ("so", "qemu"):
-        sys.exit("usage: b publish so|qemu   (fsc: K owns bin/Debug; pinned runs make that safe)")
+        sys.exit("usage: b publish so|qemu")
     key, art = ensure(comp, {})
     legacy = LEGACY[comp]
     if comp == "so":
@@ -2705,7 +2456,8 @@ def materialize(shadow, rel):
     return cur_s
 
 
-SNAP_SKIP_DIRS = {"reference", "runs", "__pycache__", "bin", "obj", "out", ".git"}
+ROOT_OUTPUT_DIRS = {"bin", "obj"}
+SNAP_SKIP_DIRS = ROOT_OUTPUT_DIRS | {"reference", "runs", "__pycache__", "out", ".git"}
 SNAP_MAX = 2 << 20   # bigger files stay symlinked (data, not code)
 
 
@@ -2713,7 +2465,9 @@ def snapshot_roots():
     roots = ["scripts", "harness"] + sorted(str(p.relative_to(ROOT)) for pat in ("*/harness", "*/multi")
                                             for p in ROOT.glob(pat) if p.is_dir())
     roots += os.environ.get("B_SNAPSHOT", "").split()
-    return [r for r in dict.fromkeys(roots) if (ROOT / r).is_dir()]
+    return [r for r in dict.fromkeys(roots)
+            if (ROOT / r).is_dir() and not any(Path(os.path.normpath(ROOT / r)).is_relative_to(ROOT / d)
+                                              for d in ROOT_OUTPUT_DIRS)]
 
 
 def snapshot_tree(shadow, rel, copied):
@@ -2721,7 +2475,7 @@ def snapshot_tree(shadow, rel, copied):
     (data dirs like reference/ stay symlinks to the live tree)."""
     d = materialize(shadow, rel)
     for c in sorted((ROOT / rel).iterdir()):
-        if c.is_symlink():
+        if c.is_symlink() or (d == shadow and c.name in ROOT_OUTPUT_DIRS):
             continue
         if c.is_dir():
             if c.name not in SNAP_SKIP_DIRS:
@@ -2875,7 +2629,7 @@ def pin_one(comp, mode, ctx):
             if m == "source" and mode == "source" and os.environ.get("B_STRICT", "0") not in ("", "0"):
                 # gates (B_STRICT=1): a failing source build is fatal, never a silent older binary
                 raise SystemExit(f"b run: {comp} source build failed (B_STRICT): {errs[-1]}")
-            if (comp not in LEGACY and not is_native(comp)) or (comp == "fsc" and m == "source"):
+            if comp not in LEGACY and not is_native(comp):
                 # Source-only artifacts: never substitute an older build; leave
                 # it unpinned so the harness builds it and reports the error.
                 log(f"pin {comp}: {e}")
@@ -2960,6 +2714,12 @@ def cmd_run(argv):
         run_timeout, argv = int(float(argv[1])), argv[2:]
     if not argv:
         sys.exit("usage: b run [--timeout N] CMD [ARGS...]")
+    require_rbt()
+    is_check = Path(argv[0]).name == "check_all.sh"
+    want = (os.environ.get("B_PINS") or ("so qemu efi coretests regscheck" if is_check else "so qemu efi")).split()
+    for c in want:
+        if c != "nonative" and c not in COMPONENTS and not is_native(c):
+            raise BuildError(f"unknown component {c} in B_PINS; known: {' '.join(ALL)}")
     t0 = time.time()
     disk_guard()
 
@@ -2983,13 +2743,11 @@ def cmd_run(argv):
         shadow = P / "root"
         shadow.mkdir()
         for c in ROOT.iterdir():
-            (shadow / c.name).symlink_to(c)
+            if c.name not in ROOT_OUTPUT_DIRS:
+                (shadow / c.name).symlink_to(c)
         copied = []
         for rel in snapshot_roots():
             snapshot_tree(shadow, rel, copied)
-        is_check = Path(argv[0]).name == "check_all.sh"
-        want = os.environ.get("B_PINS") or ("fsc so qemu efi coretests regscheck" if is_check else "fsc so qemu efi")
-        want = want.split()
         # Device models are pinned whenever they exist (a content-hash import
         # is cheap), even with an explicit B_PINS, so combined VMs (multi.sh)
         # can't pick up a live .so.  B_PINS="... nonative" opts out.
@@ -2998,24 +2756,16 @@ def cmd_run(argv):
         want = [w for w in want if w != "nonative"]
         if "igt" not in want and igt_used(argv, shadow):
             want.append("igt")
-        if "rbtc" not in want and (shadow / "tools/build/rbt.pin").is_file():
-            want.append("rbtc")         # $RBTC for every claim (rbt switch)
+        want.extend(c for c in EFI_DEPS if c not in want)
         if "media" not in want and dev_used("media", argv, shadow) and not (
                 os.environ.get("MEDIA_ROOT") and os.environ.get("B_STRICT") != "1"):
             want.append("media")        # the caller's own MEDIA_ROOT wins, except in a gate
-        # The caller's explicit choices win and are left unpinned.  (check_all
-        # reads FSC only with BUILD_FSC=0.)
-        if os.environ.get("FSC") and (not is_check or os.environ.get("BUILD_FSC") == "0"):
-            want = [w for w in want if w not in ("fsc", "efi")]
-        # check_all BUILD_FSC=0 means "the prebuilt bin/Debug compiler": pin that.
-        fsc_mode = os.environ.get("B_FSC") or (
-            "published" if is_check and os.environ.get("BUILD_FSC") == "0" else "source")
         # A tree other than the one b lives in (a track's own checkout): pin
         # builds of *its* sources, not whatever binaries happen to sit in it.
         dflt = "published" if ROOT == HERE.parent.parent.resolve() else "source"
-        modes = dict(igt="source", media="source", fsc=fsc_mode, so=os.environ.get("B_SO", dflt),
+        modes = dict(igt="source", media="source", so=os.environ.get("B_SO", dflt),
                      qemu=os.environ.get("B_QEMU", dflt),
-                     coretests="source", regscheck="source", efi="source", rbtc="source")
+                     coretests="source", regscheck="source", efi="source", rbtc="source", osimg="source")
         for c in want:
             if is_native(c):        # 12-16: always the tree's sources (cached by key); the in-tree
                 # publish dirs were absent or stale, so "published" fell back to whatever build was latest
@@ -3028,14 +2778,20 @@ def cmd_run(argv):
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
             futs = {c: ex.submit(pin_one, c, modes[c], {}) for c in want if c != "efi"}
             for c, f in futs.items():
-                if f.result():
-                    pins[c] = f.result()
-        if "efi" in want and "fsc" in pins:
-            r = pin_one("efi", "source", {"fsc": pins["fsc"][:2],
-                                          "files_from": os_list_path(shadow)})
-            if r:
-                pins["efi"] = r
+                r = f.result()
+                if r:
+                    pins[c] = r
+                elif c in EFI_DEPS:
+                    raise BuildError(f"required {c} source build failed; refusing to run without its pin")
+        if "efi" in want:
+            efi_ctx = {"files_from": shadow / OS_MANIFEST, **{dep: pins[dep][:2] for dep in EFI_DEPS}}
+            r = pin_one("efi", "source", efi_ctx)
+            if not r:
+                raise BuildError("requested EFI source build failed; refusing to run without its pin")
+            pins["efi"] = r
         env = dict(os.environ)
+        for var in ("B_PIN_EFI", "B_PIN_EFI_COMPILER"):
+            env.pop(var, None)
         env.update(B_PINNED="1", B_PIN_DIR=str(P), B_PIN_ID=rid,
                    B_PIN_DIRS=":".join([d for d in (os.environ.get("B_PIN_DIRS") or os.environ.get("B_PIN_DIR") or "").split(":") if d] + [str(P)]))
         sd = sock_dir(rid)
@@ -3047,9 +2803,6 @@ def cmd_run(argv):
         except (OSError, subprocess.SubprocessError, BuildError) as e:
             pin_host_line = f"host       NOT PINNED: {e}"
             log(f"host files not pinned: {e}")
-        if "fsc" in pins:
-            overlay(shadow, OVERLAY["fsc"], Path(pins["fsc"][1]).parent)
-            env["B_PIN_FSC"] = pins["fsc"][1]
         if "so" in pins:
             overlay(shadow, OVERLAY["so"] + "/libfakegpu_model.so", pins["so"][1])
         if "qemu" in pins:
@@ -3064,11 +2817,12 @@ def cmd_run(argv):
             if is_native(c):  # every place a consumer may look for it
                 for rel in native_legacy_candidates(c):
                     overlay(shadow, rel, pins[c][1])
-        if "rbtc" in pins:
-            env["RBTC"] = env["B_PIN_RBTC"] = pins["rbtc"][1]
+        for dep in EFI_DEPS:
+            name = dep.upper()
+            env[name] = env[f"B_PIN_{name}"] = pins[dep][1]
         if "efi" in pins:
             env["B_PIN_EFI"] = pins["efi"][1]
-            env["B_PIN_EFI_FSC"] = pins["fsc"][1]
+            env["B_PIN_EFI_COMPILER"] = "rbt"
         for c, var in (("coretests", "B_PIN_CORETESTS"), ("regscheck", "B_PIN_REGSCHECK")):
             if c in pins:
                 env[var] = pins[c][1]
@@ -3386,9 +3140,8 @@ if remote_off():
         os.environ["B_REMOTE_OFF_SAID"] = "1"
     os.environ["B_REMOTE_BUILD"] = "off"
     os.environ["B_REMOTE"] = "0"
-    os.environ["B_GATE_REMOTE_EFI"] = "0"
 
-REMOTE_HOSTS = {"mdai": dict(slots=32, efi_max=4, mem=100 << 10, cpus=48, disk=40 << 30, load_max=44.0, avail_min=40 << 10)}
+REMOTE_HOSTS = {"mdai": dict(slots=32, mem=100 << 10, cpus=48, disk=40 << 30, load_max=44.0, avail_min=40 << 10)}
 # mdai is the PHYSICAL host of devt (this VM) and runs the user's other services: a
 # memory relief valve with spare cores, not free capacity.  Our total there: at most
 # `cpus` CPUs' worth and `mem` MiB reserved; a job is admitted only while load1 <
@@ -3499,8 +3252,6 @@ def remote_acquire(host, mem, tag, wait=True, cpus=2):
                 why = f"remote memory budget {used_mem}+{mem} MiB > {cfg['mem']}"
             elif hs and used_cpu + cpus > cfg["cpus"]:
                 why = f"remote CPU budget {used_cpu}+{cpus} > {cfg['cpus']}"
-            elif mem >= PE_RESERVE_BIG and sum(1 for h in hs if h["mem"] >= PE_RESERVE_BIG) >= cfg.get("efi_max", 4):
-                why = f"{cfg.get('efi_max', 4)} full-tree OS compiles already running there"
             else:
                 try:
                     load, du = remote_probe(host)
@@ -3846,7 +3597,7 @@ def remote_needs_rtcwake(argv, shadow):
 
 
 REMOTE_SUSPEND = re.compile(r"suspend|rtcwake|s2idle|hibernat|\bresume\b", re.I)
-REMOTE_AUTO_NO = re.compile(r"\bsudo\b|\bdotnet\b|DISPLAY=|\bb slot\b|--emit-pe")
+REMOTE_AUTO_NO = re.compile(r"\bsudo\b|\bdotnet\b|DISPLAY=|\bb slot\b")
 # timing-sensitive claims never leave this host (L latency, Z console, SMP stress, KVM timing)
 REMOTE_LOCAL_ONLY = re.compile(os.environ.get("B_REMOTE_LOCAL_ONLY") or
                                r"smp_|_stress|lat(?:ency)?[_.-]|\blat\b|console|mbench|os_kvm|timing|bench|B_LOCAL_ONLY")
@@ -4050,6 +3801,7 @@ bash dotnet-install.sh --version {ver} --install-dir {dst} --no-path >/dev/null
 rm -f dotnet-install.sh; ./dotnet --version""", timeout=1800)
             remote_fill(host, rb, have, sdk_rel, fill_sdk)
             renv["DOTNET_ROOT"] = f"{rb}/cache/{sdk_rel}"
+            renv["PATH"] = f"{renv['DOTNET_ROOT']}:{renv['PATH']}"
         if "B_ROOT" in env:
             renv["B_ROOT"] = rr
         mx = int(os.environ.get("B_REMOTE_MAX") or VM_HARD_MAX)
@@ -4138,8 +3890,8 @@ rm -f dotnet-install.sh; ./dotnet --version""", timeout=1800)
 # runs/build-<id> (deleted after; all of it goes with the idle clean).
 # NativeAOT (so, native:*) needs clang and qemu needs meson/ninja + dev
 # headers, which the host lacks: those stay local.
-REMOTE_BUILD_COMPS = {"fsc": "fsc", "coretests": "fakegpu/Core/Tests/FakeGpu.Core.Tests.fsproj",
-                      "regscheck": "fakegpu/regs/RegsCheck/RegsCheck.fsproj", "efi": None}
+REMOTE_BUILD_COMPS = {"coretests": "fakegpu/Core/Tests/FakeGpu.Core.Tests.fsproj",
+                      "regscheck": "fakegpu/regs/RegsCheck/RegsCheck.fsproj"}
 REMOTE_BUILD_AFTER = int(os.environ.get("B_REMOTE_BUILD_AFTER") or 0)   # 12-16: pool first when local slots are busy
 REMOTE_BUILD_MEM = int(os.environ.get("B_REMOTE_BUILD_MEM") or 3072)
 
@@ -4158,25 +3910,16 @@ def remote_policy_host():
 
 
 REMOTE_NATIVE = os.environ.get("B_REMOTE_NATIVE", "1") not in ("", "0")   # NativeAOT on the pool (toolchain bundle)
-GATE_REMOTE_EFI = os.environ.get("B_GATE_REMOTE_EFI", "1") not in ("", "0")
 
 
 def remote_build_host(comp):
-    """Pool host for a build of comp, or None.  Gates (priority lane / B_STRICT)
-    may send efi there too (B_GATE_REMOTE_EFI, default on): a full-tree OS compile
-    needs ~17 GB, which this host rarely has free with agents running, and the
-    remote EFI is byte-identical (checked 12-16); they fall back to local if the
-    pool has no room right now."""
-    if remote_off() or comp not in REMOTE_BUILD_COMPS and not ((comp == "so" or is_native(comp)) and REMOTE_NATIVE):
-        return None
-    h = remote_policy_host()
-    if h is None and comp == "efi" and GATE_REMOTE_EFI and not os.environ.get("B_REMOTE_RUN") \
-            and os.environ.get("B_REMOTE_BUILD", "auto").strip() not in ("", "0", "off", "no"):
-        h = next(iter(REMOTE_HOSTS))
-    return h
+    """Pool host for a build of comp, or None. RBT EFI builds stay local."""
+    if comp in REMOTE_BUILD_COMPS or (comp == "so" or is_native(comp)) and REMOTE_NATIVE:
+        return remote_policy_host()
+    return None
 
 
-def remote_build(host, comp, key, ctx, stage, logf):
+def remote_build(host, comp, key, stage, logf):
     t0 = time.time()
     home = rhome(host)
     rb = f"{home}/{RBASE}"
@@ -4209,14 +3952,8 @@ rm -f dotnet-install.sh; ./dotnet --version""", timeout=1800)
                 str(native_proj(native_rel(comp)).relative_to(ROOT))
             cmd = (f"cd {d} && timeout 3000 dotnet publish src/{proj} -c Release -r linux-x64 -o {d}/pub -nologo "
                    f"-v q -nodeReuse:false")
-        elif comp == "efi":
-            fk, fp = ctx["fsc"]
-            frel = f"pins/fsc/{fk}"
-            remote_ship(host, rb, have, frel, Path(fp).parent, ["-L"])
-            files = " ".join(shlex.quote(f) for f in efi_files(ctx))
-            cmd = f"cd {d}/src && timeout 3000 {rb}/cache/{frel}/fsc --emit-pe {d}/out/BOOTX64.EFI {files}"
         else:
-            proj = fsc_proj() if comp == "fsc" else REMOTE_BUILD_COMPS[comp]
+            proj = REMOTE_BUILD_COMPS[comp]
             cmd = (f"cd {d} && timeout 3000 dotnet build src/{proj} -c Release -o {d}/out -nologo -v q "
                    f"-nodeReuse:false -maxcpucount:8")
         with open(logf, "a") as lf:
@@ -4237,9 +3974,6 @@ rm -f dotnet-install.sh; ./dotnet --version""", timeout=1800)
                 rsync(["-a", f"{host}:{d}/pub/{so}.dbg", f"{stage}/{so}.dbg"])
             except BuildError:
                 pass
-        elif comp == "efi":
-            rsync(["-a", f"{host}:{d}/out/BOOTX64.EFI", f"{stage}/BOOTX64.EFI"])
-            shutil.copy(logf, stage / "fsc-build.log")
         else:
             (stage / "out").mkdir(exist_ok=True)
             rsync(["-a", f"{host}:{d}/out/", f"{stage}/out/"])
@@ -4261,7 +3995,7 @@ def remote_slot_ship_dirs(argv, ships):
     nested ones fold into their parent.  None if a dir is too broad."""
     home = os.path.realpath(os.path.expanduser("~"))
     cands = [os.getcwd()] + ships
-    for a in argv:                                      # argv[0] too: an fsc build named by path
+    for a in argv:                                      # argv[0] can also name a cached build
         for tok in re.split(r"[\s=,:;'\"()]+", a):      # also inside `bash -c "..."` strings
             if tok.startswith("/") and os.path.exists(tok):
                 cands.append(tok if os.path.isdir(tok) else os.path.dirname(tok))
@@ -4274,7 +4008,7 @@ def remote_slot_ship_dirs(argv, ships):
         if c in (home, os.path.dirname(str(ROOT)), os.path.realpath(os.path.expanduser("~/.cache"))):
             return None
         # fold into a shipped parent, unless the path runs through a dir the ship excludes
-        # (an fsc build under .cache/b/builds named from the repo root: ship it on its own)
+        # (a build under .cache/b/builds named from the repo root: ship it on its own)
         if not any((c == d or c.startswith(d + "/")) and not re.search(r"/(?:\.cache|\.git|runs|obj)(?:/|$)",
                                                                        c[len(d):]) for d in out):
             out.append(c)
@@ -5321,15 +5055,9 @@ def cmd_status(args):
             pw.append((now - float(since), w_))
         except (OSError, ValueError, IndexError):
             pass
-    toks = []
-    for i in range(max(PE_PAR, PE_PAR_SMALL)):
-        try:
-            pid, res, *w_ = (STORE / "locks" / f"pe-par.{i}").read_text().split(None, 2)
-            if pid_alive(int(pid)):
-                toks.append(f"pid {pid} {_tree_rss_mb(int(pid)) >> 10}/{int(res) >> 10} GiB {' '.join(w_)[:60]}")
-        except (OSError, ValueError):
-            pass
-    print(f"OS compiles here (fsc --emit-pe): {len(toks)}/{PE_PAR} tokens"
+    toks = [f"pid {pid} {_tree_rss_mb(pid) >> 10}/{res >> 10} GiB {what[:60]}"
+            for pid, res, what in _pe_running(STORE / "locks")]
+    print(f"RBT EFI builds here: {len(toks)}/{PE_PAR} tokens"
           + "".join(f"\n  running {t}" for t in toks)
           + f"; {len(pw)} waiting for memory/token; MemAvailable {mem_available()} MiB")
     for secs, w_ in sorted(pw, reverse=True)[:20]:
@@ -5364,7 +5092,7 @@ def cmd_status(args):
 
 
 def cmd_warm(args):
-    comps = args or (["fsc", "efi", "coretests", "regscheck"]
+    comps = args or ([*EFI_DEPS, "efi", "coretests", "regscheck"]
                      + [c for c, v in (("so", "B_SO"), ("qemu", "B_QEMU")) if os.environ.get(v) == "source"])
     (STORE / "logs").mkdir(parents=True, exist_ok=True)
     lf = STORE / "logs" / f"warm-{time.strftime('%m%d-%H%M%S')}-{os.getpid()}.log"
@@ -5381,7 +5109,9 @@ def parse_ctx(args):
         if a == "--files":
             ctx["files"] = list(it)
         elif a == "--files-from":
-            ctx["files_from"] = next(it)
+            ctx["files_from"] = next(it, None)
+            if ctx["files_from"] is None:
+                raise BuildError("--files-from requires a manifest path")
         else:
             comps.append(a)
     for c in comps:
@@ -5615,7 +5345,7 @@ def jobs_gc(days=2.0):
 
 
 def cmd_selftest(args):
-    """Build fsc (the dotnet() helper) and qemu (build.sh -> make -jJOBS) for real
+    """Build the RBT toolchain, EFI and qemu (build.sh -> make -jJOBS) for real
     through this very file, under a fresh B_SALT so nothing comes from the cache,
     via the normal detached `b path` route.  Catches module-level breakage (e.g. a
     name like JOBS rebound) that only shows when a recipe actually runs."""
@@ -5628,7 +5358,8 @@ def cmd_selftest(args):
     env = dict(os.environ, B_ROOT=str(ROOT), B_STORE=str(STORE), B_SALT=salt, B_DETACH="1")
     for k in ("B_DETACHED", "B_PINNED", "B_PIN_DIR", "B_PIN_DIRS"):
         env.pop(k, None)
-    comps = [a for a in args if not a.startswith("-")] or (["fsc"] if "--quick" in args else ["fsc", "efi", "qemu"])
+    comps = [a for a in args if not a.startswith("-")] or (
+        list(EFI_DEPS) if "--quick" in args else [*EFI_DEPS, "efi", "qemu"])
     made = []
     for c in comps:
         t0 = time.time()
@@ -5657,8 +5388,8 @@ def cmd_selftest(args):
 
 
 def warn_private_tree():
-    """B_ROOT unset but the cwd is inside another fsc tree (a track's private tree
-    or overlay): b would build/pin the SHARED tree's components (QEMU, fsc, os/,
+    """B_ROOT unset but the cwd is inside another project tree (a track's private
+    tree or overlay): b would build/pin the SHARED tree's components (QEMU, OS,
     models) and a script testing the private tree silently tests the shared one.
     Loud warning; B_ROOT=<that tree> makes b use it."""
     if os.environ.get("B_ROOT") or os.environ.get("B_DETACHED"):
@@ -5670,13 +5401,12 @@ def warn_private_tree():
     if d == STORE or STORE in d.parents or d == ROOT or ROOT in d.parents:
         return                                  # the shared tree itself / b's pinned run roots
     for t in [d, *d.parents]:
-        if (t / "os").is_dir() and (t / "fakegpu").is_dir() and ((t / "fsc.fsproj").exists()
-                                                                  or (t / "compiler").is_dir()):
+        if (t / OS_MANIFEST).is_file() and (t / "tools/build/rbt.pin").is_file() and (t / "fakegpu").is_dir():
             if t != ROOT:
                 bar = "!" * 78
                 print(f"{bar}\n[b] WARNING: the current directory is inside the tree {t}\n"
                       f"[b]   but B_ROOT is not set, so b uses the SHARED tree {ROOT}:\n"
-                      f"[b]   its QEMU / fsc / os / models, NOT this tree's.  To test this tree:\n"
+                      f"[b]   its QEMU / OS / models, NOT this tree's.  To test this tree:\n"
                       f"[b]     export B_ROOT={t}\n{bar}", file=sys.stderr)
             return
 

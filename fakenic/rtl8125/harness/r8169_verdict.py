@@ -79,14 +79,14 @@ def mbps(m):
     return int(v)
 
 
-def judge(guest, dmesg, peer, model, hostctl, tests, speed, irq, machine, bdf=None):
+def judge(guest, dmesg, peer, model, hostctl, tests, speed, irq, machine, bdf=None, lp_eee=True):
     v = V()
     has = lambda t: t in tests
     lines = dmesg_lines(dmesg)
     dev_rx = re.escape(bdf) if bdf else r"0000:00:0[37]\.0"
     is_ours = lambda msg: re.search(r"\br8169\b|r8169-|RTL8125|NBASE-T|rtl_nic|eth\d|enp\d|" + dev_rx, msg)
     standalone = bdf is None
-    expect_down = has("flap") or has("rpm") or has("suspend") or has("reload")
+    expect_down = has("role") or has("flap") or has("rpm") or has("suspend") or has("reload")
 
     # ---- probe
     probe = [m for _, m in lines if re.search(r"r8169 \S+ (eth\d+|enp\S+): RTL8125B, ([0-9a-f:]{17}), XID 641, IRQ \d+", m)]
@@ -168,8 +168,20 @@ def judge(guest, dmesg, peer, model, hostctl, tests, speed, irq, machine, bdf=No
         ok = bool(sp and sp.group(1) == f"{speed}Mb/s" and det and det.group(1) == "yes" and drv
                   and drv.group(1) == "r8169") and adv
         v.add("ethtool", ok, f"speed={sp and sp.group(1)} link={det and det.group(1)} 2500-supported={adv} {fk}")
+
+        # ethtool wraps each additional speed onto its own tagged line.
+        eee = " ".join(s.strip() for s in re.findall(r"\[ethtool-eee\] (.*)", guest))
+        status = re.search(r"EEE status: enabled - (active|inactive)\b", eee)
+        partner = re.search(r"Link partner advertised EEE link modes:\s*(.*)", eee)
+        modes = [f"{s}baseT/Full" for s in (100, 1000, 2500) if lp_eee and s <= speed]
+        want = "active" if modes else "inactive"
+        expected = " ".join(modes) or "Not reported"
+        actual = " ".join(partner.group(1).split()) if partner else "missing"
+        ok = bool(status and status.group(1) == want and actual == expected)
+        v.add("eee", ok, f"status={status and status.group(1)} partner={actual}; want {want}, {expected}")
     else:
         v.add("ethtool", None, "not run")
+        v.add("eee", None, "not run")
 
     def ping(tag):
         m = re.search(r"\[" + tag + r"\] (\d+) packets transmitted, (\d+) (?:packets )?received", guest)
@@ -223,6 +235,19 @@ def judge(guest, dmesg, peer, model, hostctl, tests, speed, irq, machine, bdf=No
     else:
         v.add("offload-toggle", None, "not run")
 
+    if has("role"):
+        notes = []
+        for role in ("forced-master", "forced-slave", "preferred-master", "preferred-slave"):
+            fields = dict(re.findall(rf"\[role-{role}\] ([^:\r\n]+): ([^\r\n]+)", guest))
+            expected = role.split("-")[1] if speed >= 1000 else None
+            if (fields.get("master-slave cfg") != role.replace("-", " ")
+                    or fields.get("master-slave status") != expected
+                    or fields.get("Speed") != f"{speed}Mb/s" or fields.get("Link detected") != "yes"):
+                notes.append(f"{role}: {fields}")
+        v.add("master-slave", not notes, "; ".join(notes) or f"forced and preferred roles at {speed}Mb/s")
+    else:
+        v.add("master-slave", None, "not run")
+
     # ---- link flaps
     if has("flap"):
         notes = []
@@ -231,9 +256,10 @@ def judge(guest, dmesg, peer, model, hostctl, tests, speed, irq, machine, bdf=No
         flaps = len(re.findall(r"\[r8125\] flap \d+ up", guest))
         if flaps != 3: notes.append(f"{flaps}/3 cable flaps relinked"); ok = False
         if not ping_ok("ping-flap"): notes.append(f"ping-flap {ping('ping-flap')}"); ok = False
-        fa = re.search(r"\[r8125\] forced-adv speed=(\d+)", guest)
+        fa = re.search(r"\[r8125\] forced-adv (speed=\d+|no carrier)\r?$", guest, re.M)
         ra = re.search(r"\[r8125\] readv speed=(\d+)", guest)
-        if not (fa and fa.group(1) == "1000"): notes.append(f"adv-1000 speed={fa and fa.group(1)}"); ok = False
+        want = "speed=1000" if speed >= 1000 else "no carrier"
+        if not (fa and fa.group(1) == want): notes.append(f"adv-1000 {fa and fa.group(1)}, want {want}"); ok = False
         if not (ra and ra.group(1) == str(speed)): notes.append(f"readv speed={ra and ra.group(1)}"); ok = False
         if not ping_ok("ping-readv"): notes.append("ping-readv"); ok = False
         downs = len(re.findall(r"Link is Down", dmesg))
@@ -326,12 +352,13 @@ def judge(guest, dmesg, peer, model, hostctl, tests, speed, irq, machine, bdf=No
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("rundir", nargs="?")
-    ap.add_argument("--tests", default="probe link ethtool net dhcp bulk offload flap rpm suspend stats reload")
+    ap.add_argument("--tests", default="probe link ethtool net dhcp bulk offload role flap rpm suspend stats reload")
     ap.add_argument("--irq", default="msix")
     ap.add_argument("--machine", default="pc")
     ap.add_argument("--json")
     ap.add_argument("--guest-log"); ap.add_argument("--dmesg"); ap.add_argument("--peer-log")
     ap.add_argument("--model-log"); ap.add_argument("--speed", type=int, default=2500); ap.add_argument("--bdf")
+    ap.add_argument("--lp-no-eee", action="store_true")
     a = ap.parse_args()
     hostctl = ""
     if a.rundir:
@@ -340,12 +367,15 @@ def main():
         peer = read(os.path.join(a.rundir, "bulk_peer.log"))
         model = read(os.path.join(a.rundir, "model.log"))
         hostctl = read(os.path.join(a.rundir, "hostctl.log"))
-        m = re.search(r"--link-speed[ =](\d+)", read(os.path.join(a.rundir, "cmdline.txt")))
-        if m: a.speed = int(m.group(1))
+        # run_r8125.sh records the device args with bash printf %q.
+        cmd = read(os.path.join(a.rundir, "cmdline.txt")).replace(r"\ ", " ")
+        speeds = re.findall(r"--link-speed[ =]+(\d+)", cmd)
+        if speeds: a.speed = int(speeds[-1])
+        if "--lp-no-eee" in cmd.split(): a.lp_no_eee = True
     else:
         guest, dmesg = read(a.guest_log), read(a.dmesg)
         peer, model = read(a.peer_log or ""), read(a.model_log or "")
-    v = judge(guest, dmesg, peer, model, hostctl, set(a.tests.split()), a.speed, a.irq, a.machine, a.bdf)
+    v = judge(guest, dmesg, peer, model, hostctl, set(a.tests.split()), a.speed, a.irq, a.machine, a.bdf, not a.lp_no_eee)
     for c in v.checks:
         print(f"{c['status']:4}  {c['check']:17} {c['detail']}")
     ok = not v.failed

@@ -13,9 +13,14 @@ module PchGpio
 // pad * 16 (4 DWs per pad from revision 0x92 on, else 2).
 // An ACPI GpioInt pin number is the Linux/Windows "GPIO base" numbering:
 // each pad group has a gpio_base (see the tables below).
+//
+// int32-clean (os/addr.fs): community windows are PAddr (int64) from _CRS,
+// mapped as MmioBase; the pad's registers are offsets into its community.
+// AML bytes are read as KPtr through acpi_scan.fs.
 // ============================================================================
 
-let gpioWin : int[] = Array.zeroCreate 8     // community window bases
+[<PerProc>]
+let gpioWin : PAddr[] = Array.zeroCreate 8   // community window bases (physical)
 let mutable gpioWins = 0
 let mutable gpioGsi = -1
 let mutable gpioIrqLevel = 1
@@ -23,9 +28,13 @@ let mutable gpioIrqLow = 1
 let mutable gpioFound = 0                    // 1 = INTC1055-style controller found in ACPI
 
 // TGL-LP / ADL-P pad groups: community index, reg_num, size, gpio_base (-1 = no mapping)
+[<Immutable>]
 let gpGrpComm : int[] = [| 0; 0; 0;  1; 1; 1; 1; 1;  2; 2; 2; 2; 2;  3; 3 |]
+[<Immutable>]
 let gpGrpReg : int[] = [| 0; 1; 2;  0; 1; 2; 3; 4;  0; 1; 2; 3; 4;  0; 1 |]
+[<Immutable>]
 let gpGrpSize : int[] = [| 26; 16; 25;  8; 24; 21; 24; 27;  24; 25; 6; 25; 9;  8; 9 |]
+[<Immutable>]
 let gpGrpBase : int[] = [| 0; 32; 64;  96; 128; 160; 192; 224;  256; 288; -1; 320; -1;  352; -1 |]
 
 // the touchpad pad, resolved from its ACPI pin
@@ -33,50 +42,54 @@ let mutable gpComm = -1
 let mutable gpReg = -1
 let mutable gpBit = -1
 let mutable gpPad = -1
-let mutable gpDw0 = 0                         // address of the pad's DW0
-let mutable gpIsAddr = 0
-let mutable gpIeAddr = 0
+let mutable gpWin = mmioOf 0L                 // the pad's community window
+let mutable gpDw0 = 0<regoff>                 // register offsets in gpWin: the pad's DW0,
+let mutable gpIsOff = 0<regoff>               // its GPI_IS and GPI_IE words
+let mutable gpIeOff = 0<regoff>
 let mutable gpEvents = 0
 
+[<Immutable>]
 let intc1055 : int[] = [| 0x49; 0x4E; 0x54; 0x43; 0x31; 0x30; 0x35; 0x35; 0x00 |]
+[<Immutable>]
 let int34c5 : int[] = [| 0x49; 0x4E; 0x54; 0x33; 0x34; 0x43; 0x35; 0x00 |]
 
-let gpioScanResource (p: int) =
-    let b = ptrRead8 p
-    if b = 0x86 && ptrRead16 (p + 1) = 9 && gpioWins < 8 then
-        gpioWin.[gpioWins] <- ptrRead32 (p + 4)
+let gpioScanResource (p: KPtr) =
+    let b = kRd8 p 0<bytes>
+    if b = 0x86 && kRd16 p 1<bytes> = 9 && gpioWins < 8 then
+        gpioWin.[gpioWins] <- paddrOf (int64 (kRd32 p 4<bytes>) &&& 0xFFFFFFFFL)
         gpioWins <- gpioWins + 1
     if b = 0x89 && gpioGsi < 0 then
-        let fl = ptrRead8 (p + 3)
+        let fl = kRd8 p 3<bytes>
         gpioIrqLevel <- if (fl &&& 2) <> 0 then 0 else 1
         gpioIrqLow <- if (fl &&& 4) <> 0 then 1 else 0
-        gpioGsi <- ptrRead32 (p + 5)
+        gpioGsi <- kRd32 p 5<bytes>
 
 let gpioScanDevice () =
+    let e = devEnd
     let mutable p = devStart
-    while p < devEnd do
+    while kDiff e p > 0L<bytes> do
         gpioScanResource p
-        p <- p + 1
+        p <- kAdd p 1<bytes>
 
-let gpioHitAt (p: int) =
-    if ptrRead8 p = 0x0D && (amlMatch (p + 1) intc1055 = 1 || amlMatch (p + 1) int34c5 = 1) then 1 else 0
+let gpioHitAt (p: KPtr) =
+    if kRd8 p 0<bytes> = 0x0D && (amlMatch (kAdd p 1<bytes>) intc1055 = 1 || amlMatch (kAdd p 1<bytes>) int34c5 = 1) then 1 else 0
 
-let gpioScanTable (t: int) =
-    let len = ptrRead32 (t + 4)
-    let mutable p = t + 36
-    while gpioFound = 0 && p < t + len - 10 do
+let gpioScanTable (t: KPtr) =
+    let e = kAdd t ((kRd32 t 4<bytes> - 10) * 1<bytes>)
+    let mutable p = kAdd t 36<bytes>
+    while gpioFound = 0 && kDiff e p > 0L<bytes> do
         if gpioHitAt p = 1 then
             amlEnclosingDevice t p
-            if devStart <> 0 then
+            if devStart <> kptrNull then
                 gpioScanDevice ()
                 if gpioWins >= 4 then gpioFound <- 1
-        p <- p + 1
+        p <- kAdd p 1<bytes>
 
 let gpioDiscover () =
     if tpdTableCount = 0 then tpdCollectTables ()
     let mutable i = 0
     while gpioFound = 0 && i < tpdTableCount do
-        gpioScanTable tpdTables.[i]
+        gpioScanTable (tpdTables.[i])
         i <- i + 1
 
 // ACPI pin -> community / group / bit / pad index. 1 = mapped.
@@ -101,8 +114,10 @@ let gpioMapPin (pin: int) =
 let gpioMapWindows () =
     let mutable i = 0
     while i < gpioWins do
-        let _ = pageMapIdentityRange gpioWin.[i] 0x10000
+        let _ = paddrMapRange gpioWin.[i] 0x10000
         i <- i + 1
+
+let gpioWinM (c: int) : MmioBase = mmioOf (int64 gpioWin.[c])
 
 // mask and clear every group of every community (like pinctrl-intel's init)
 let gpioMaskAll () =
@@ -110,31 +125,32 @@ let gpioMaskAll () =
     let mutable g = 0
     while g < Array.length gpGrpComm do
         c <- gpGrpComm.[g]
-        let w = gpioWin.[c]
-        ptrWrite32 (w + 0x120 + gpGrpReg.[g] * 4) 0
-        ptrWrite32 (w + 0x100 + gpGrpReg.[g] * 4) 0xFFFF
+        let w = gpioWinM c
+        regWr32 w ((0x120 + gpGrpReg.[g] * 4) * 1<regoff>) 0
+        regWr32 w ((0x100 + gpGrpReg.[g] * 4) * 1<regoff>) 0xFFFF
         g <- g + 1
 
 // Pad as a level/edge, active-low/high GPIO input interrupt in driver mode.
 let gpioConfigPad (level: int) (low: int) =
-    let w = gpioWin.[gpComm]
-    let rev = (ptrRead32 w >>> 16) &&& 0xFFFF
-    let padbar = ptrRead32 (w + 0x0C)
+    let w = gpioWinM gpComm
+    gpWin <- w
+    let rev = (regRd32 w 0<regoff> >>> 16) &&& 0xFFFF
+    let padbar = regRd32 w 0x0C<regoff>
     let dws = if rev >= 0x92 then 16 else 8
-    gpDw0 <- w + padbar + gpPad * dws
-    gpIsAddr <- w + 0x100 + gpReg * 4
-    gpIeAddr <- w + 0x120 + gpReg * 4
-    let own = ptrRead32 (w + 0x20 + ((gpPad / 8) * 4))
-    let host = (ptrRead32 (w + 0xB0 + gpReg * 4) >>> gpBit) &&& 1
-    let lock = (ptrRead32 (w + 0x80 + gpReg * 8) >>> gpBit) &&& 1
-    let old = ptrRead32 gpDw0
+    gpDw0 <- (padbar + gpPad * dws) * 1<regoff>
+    gpIsOff <- (0x100 + gpReg * 4) * 1<regoff>
+    gpIeOff <- (0x120 + gpReg * 4) * 1<regoff>
+    let own = regRd32 w ((0x20 + ((gpPad / 8) * 4)) * 1<regoff>)
+    let host = (regRd32 w ((0xB0 + gpReg * 4) * 1<regoff>) >>> gpBit) &&& 1
+    let lock = (regRd32 w ((0x80 + gpReg * 8) * 1<regoff>) >>> gpBit) &&& 1
+    let old = regRd32 w gpDw0
     // RXEVCFG (26:25) = 0 level / 1 edge; RXINV (23) for active low; PMODE (13:10) = GPIO;
     // RXDIS (9) = 0, TXDIS (8) = 1; no NMI/SMI/SCI/IOxAPIC routing (20:17)
     let mutable v = old &&& ~~~(3 <<< 25) &&& ~~~(1 <<< 23) &&& ~~~(15 <<< 17) &&& ~~~(15 <<< 10) &&& ~~~(1 <<< 9)
     v <- v ||| (1 <<< 8)
     if level = 0 then v <- v ||| (1 <<< 25)
     if low = 1 then v <- v ||| (1 <<< 23)
-    if lock = 0 then ptrWrite32 gpDw0 v
+    if lock = 0 then regWr32 w gpDw0 v
     putS "[GPIO] pad community-idx="
     putd gpComm
     putS " group="
@@ -156,15 +172,15 @@ let gpioConfigPad (level: int) (low: int) =
     putS " dw0 "
     putx32 old
     putS " -> "
-    putx32 (ptrRead32 gpDw0)
+    putx32 (regRd32 w gpDw0)
     nl ()
     host
 
-let gpioAck () = ptrWrite32 gpIsAddr (1 <<< gpBit)
+let gpioAck () = regWr32 gpWin gpIsOff (1 <<< gpBit)
 let gpioUnmaskPad () =
     gpioAck ()
-    ptrWrite32 gpIeAddr (ptrRead32 gpIeAddr ||| (1 <<< gpBit))
-let gpioPending () = ((ptrRead32 gpIsAddr &&& ptrRead32 gpIeAddr) >>> gpBit) &&& 1
+    regWr32 gpWin gpIeOff (regRd32 gpWin gpIeOff ||| (1 <<< gpBit))
+let gpioPending () = ((regRd32 gpWin gpIsOff &&& regRd32 gpWin gpIeOff) >>> gpBit) &&& 1
 
 // Set up the controller and the device's pad. 1 = interrupt path ready.
 let gpioSetup (pin: int) (level: int) (low: int) =
@@ -174,7 +190,7 @@ let gpioSetup (pin: int) (level: int) (low: int) =
     putS " windows="
     putd gpioWins
     putS " first="
-    putx32 gpioWin.[0]
+    putx32 (int (int64 gpioWin.[0] &&& 0xFFFFFFFFL))
     putS " gsi="
     putd gpioGsi
     putS " pin="
@@ -183,7 +199,7 @@ let gpioSetup (pin: int) (level: int) (low: int) =
     if gpioFound = 0 || gpioMapPin pin = 0 then 0
     else
         gpioMapWindows ()
-        if ptrRead32 gpioWin.[0] = (1 <<< 32) - 1 then
+        if regRd32 (gpioWinM 0) 0<regoff> = -1 || int64 (regRd32 (gpioWinM 0) 0<regoff>) = 0xFFFFFFFFL then
             putS "[GPIO] community 0 does not answer\n"
             0
         else

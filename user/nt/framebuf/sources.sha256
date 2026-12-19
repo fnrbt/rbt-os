@@ -1,0 +1,3 @@
+c9ebe73ec597864dfa2390112d9616364b5f21e8350bb4ed2a42d50d2c8c1852  win32ss/drivers/displays/framebuf/surface.c
+453ff3678a2faee0b9cfd8fb4842e0c3f8af37487c41725eb1df916b17f574f1  win32ss/drivers/displays/framebuf/palette.c
+854286e65448d077c59758f8de77dccbf14196d665d4d20f3ff34b9e6798492a  win32ss/gdi/dib/dib32bppc.c

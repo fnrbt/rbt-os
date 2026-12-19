@@ -28,7 +28,7 @@ module Eapol =
     let ETHERTYPE = 0x888E
     /// Serialise (802.1X v2 header + RSN key descriptor), micLen 16.
     let build (k: EapolKey) : byte[] =
-        let body = Array.zeroCreate<byte> (95 + k.Mic.Length + 2 + k.Data.Length)
+        let body = Array.zeroCreate<byte> (77 + k.Mic.Length + 2 + k.Data.Length)
         body.[0] <- 2uy
         Buffers.Binary.BinaryPrimitives.WriteUInt16BigEndian(Span(body, 1, 2), uint16 k.Info)
         Buffers.Binary.BinaryPrimitives.WriteUInt16BigEndian(Span(body, 3, 2), uint16 k.KeyLen)
@@ -44,7 +44,8 @@ module Eapol =
         let hdr = [| 2uy; 3uy; byte (body.Length >>> 8); byte body.Length |]
         Array.append hdr body
     let parse (micLen: int) (f: byte[]) : EapolKey option =
-        if f.Length < 4 + 95 + micLen + 2 || f.[1] <> 3uy || f.[4] <> 2uy then None
+        // header(4) + descriptor type .. reserved (77) + MIC + key data length (2)
+        if f.Length < 4 + 77 + micLen + 2 || f.[1] <> 3uy || f.[4] <> 2uy then None
         else
             let b = f.[4..]
             let o = 77 + micLen

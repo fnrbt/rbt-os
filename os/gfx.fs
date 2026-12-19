@@ -4,20 +4,20 @@ module Gfx
 // ============================================================================
 // Drawing layer over whatever GPU backend is bound (gpu_drv.fs globals):
 // rects, copies, lines, 8x16 text (os/font.fs), a scrolling text console,
-// and gfxPresent (dirty-rect present through gpuDoFlush).
+// and gfxPresent (dirty-rect present through gpuFlush).
 //
-// All drawing goes to gpuFbAddr (the backend's draw / back buffer) and marks
+// All drawing goes to gpuFbK () (the backend's draw / back buffer) and marks
 // gpu_drv's dirty box.  Nothing is visible until gfxPresent ().
-// Colors are 0x00RRGGBB.  fsc: keep functions small.
+// Colors are 0x00RRGGBB.
 // ============================================================================
 
 let gfxRgb (r: int) (g: int) (b: int) = ((r &&& 0xFF) <<< 16) ||| ((g &&& 0xFF) <<< 8) ||| (b &&& 0xFF)
 
-let gfxReady () = if gpuReady = 1 && gpuFbAddr <> 0 then 1 else 0
+let gfxReady () = if gpuReady = 1 && int64 (gpuFbK ()) <> 0L then 1 else 0
 
 // --- Rectangles ---
 let gfxFill (x: int) (y: int) (w: int) (h: int) (c: int) =
-    let _ = gpuDoFillRect x y w h c
+    let _ = gpuFillRect x y w h c
     ()
 
 let gfxRectOutline (x: int) (y: int) (w: int) (h: int) (c: int) =
@@ -29,26 +29,30 @@ let gfxRectOutline (x: int) (y: int) (w: int) (h: int) (c: int) =
 let gfxClear (c: int) = gfxFill 0 0 gpuFbWidth gpuFbHeight c
 
 // Blit from another surface into the framebuffer (backend fast path).
-let gfxBlit (src: int) (srcStride: int) (sx: int) (sy: int) (dx: int) (dy: int) (w: int) (h: int) =
-    let _ = gpuDoBlit src sx sy dx dy w h srcStride
+let gfxBlit (src: KPtr) (srcStride: int) (sx: int) (sy: int) (dx: int) (dy: int) (w: int) (h: int) =
+    let _ = gpuBlitK src sx sy dx dy w h srcStride
     ()
 
 // Copy a rect inside the framebuffer.  Overlap-safe when moving up
 // (dy <= sy, rows copied top-down) or down (rows copied bottom-up).
 let gfxCopyRowsDown (sx: int) (sy: int) (dx: int) (dy: int) (w: int) (h: int) =
     let mutable r = 0
+    let fb = gpuFbK ()
     while r < h do
-        let src = gpuFbAddr + (sy + r) * gpuFbStride + sx * 4
-        let dst = gpuFbAddr + (dy + r) * gpuFbStride + dx * 4
-        gpuCopySpan dst src w
+        let src = kAdd fb (((sy + r) * gpuFbStride + sx * 4) * 1<bytes>)
+        let dst = kAdd fb (((dy + r) * gpuFbStride + dx * 4) * 1<bytes>)
+        gpuCopySpanK dst src w
+        gpuYieldPoint ()
         r <- r + 1
 
 let gfxCopyRowsUp (sx: int) (sy: int) (dx: int) (dy: int) (w: int) (h: int) =
     let mutable r = h - 1
+    let fb = gpuFbK ()
     while r >= 0 do
-        let src = gpuFbAddr + (sy + r) * gpuFbStride + sx * 4
-        let dst = gpuFbAddr + (dy + r) * gpuFbStride + dx * 4
-        gpuCopySpan dst src w
+        let src = kAdd fb (((sy + r) * gpuFbStride + sx * 4) * 1<bytes>)
+        let dst = kAdd fb (((dy + r) * gpuFbStride + dx * 4) * 1<bytes>)
+        gpuCopySpanK dst src w
+        gpuYieldPoint ()
         r <- r - 1
 
 // Source and destination must lie inside the framebuffer (no clipping).
@@ -60,7 +64,7 @@ let gfxCopyRect (sx: int) (sy: int) (dx: int) (dy: int) (w: int) (h: int) =
 // --- Pixels and lines ---
 let gfxPlot (x: int) (y: int) (c: int) =
     if x >= 0 && y >= 0 && x < gpuFbWidth && y < gpuFbHeight then
-        ptrWrite32 (gpuFbAddr + y * gpuFbStride + x * 4) c
+        kWr32 (gpuFbK ()) ((y * gpuFbStride + x * 4) * 1<bytes>) c
 
 let gfxPixel (x: int) (y: int) (c: int) =
     gfxPlot x y c
@@ -115,12 +119,12 @@ let gfxGradientH (x: int) (y: int) (w: int) (h: int) (c0: int) (c1: int) =
         i <- i + 1
 
 // --- Text (8x16, opaque background) ---
-let gfxGlyphRow (px: int) (bits: int) (fg: int) (bg: int) =
+let gfxGlyphRow (px: KPtr) (bits: int) (fg: int) (bg: int) =
     let mutable i = 0
     while i < 8 do
         let on = (bits >>> (7 - i)) &&& 1
         let col = if on = 1 then fg else bg
-        ptrWrite32 (px + i * 4) col
+        kWr32 px ((i * 4) * 1<bytes>) col
         i <- i + 1
 
 let gfxCharClipped (x: int) (y: int) (ch: int) (fg: int) (bg: int) =
@@ -138,9 +142,10 @@ let gfxCharClipped (x: int) (y: int) (ch: int) (fg: int) (bg: int) =
 
 let gfxCharFast (x: int) (y: int) (ch: int) (fg: int) (bg: int) =
     let g = (ch &&& 0x7F) * fontH
+    let fb = gpuFbK ()
     let mutable r = 0
     while r < fontH do
-        gfxGlyphRow (gpuFbAddr + (y + r) * gpuFbStride + x * 4) fontGlyphs.[g + r] fg bg
+        gfxGlyphRow (kAdd fb (((y + r) * gpuFbStride + x * 4) * 1<bytes>)) fontGlyphs.[g + r] fg bg
         r <- r + 1
 
 let gfxChar (x: int) (y: int) (ch: int) (fg: int) (bg: int) =
@@ -149,15 +154,12 @@ let gfxChar (x: int) (y: int) (ch: int) (fg: int) (bg: int) =
     else gfxCharClipped x y ch fg bg
     gpuMarkDirty x y 8 16
 
-let gfxStrLen (s: string) = ((ptrRead64 (objAddr s)) >>> 16) &&& 0xFFFF
-let gfxStrByte (s: string) (i: int) = ptrRead8 (objAddr s + 16 + i)
-
 // Returns the x after the last character.
 let gfxText (x: int) (y: int) (s: string) (fg: int) (bg: int) =
-    let n = gfxStrLen s
+    let n = int (strByteLen s)
     let mutable i = 0
     while i < n do
-        gfxChar (x + i * 8) y (gfxStrByte s i) fg bg
+        gfxChar (x + i * 8) y (strByteAt s i) fg bg
         i <- i + 1
     x + n * 8
 
@@ -186,7 +188,7 @@ let gfxPresent () =
     if gpuDirtyAny = 1 then
         let x = gpuDirtyX0
         let y = gpuDirtyY0
-        let _ = gpuDoFlush x y (gpuDirtyX1 - x) (gpuDirtyY1 - y)
+        let _ = gpuFlush x y (gpuDirtyX1 - x) (gpuDirtyY1 - y)
         ()
 
 // ============================================================================
@@ -226,16 +228,19 @@ let conScroll () =
     gfxFill conX (conY + (conRows - 1) * 16) w 16 conBg
     conScrolls <- conScrolls + 1
 
+let mutable conBatch = 0      // 1: scrolling was done up front (conDrainQueued)
+
 let conNewline () =
     conCol <- 0
     conRow <- conRow + 1
     if conRow >= conRows then
-        conScroll ()
+        if conBatch = 0 then conScroll ()
         conRow <- conRows - 1
 
+// conRow < 0: a line that scrolled off within the current batch (not drawn).
 let conGlyph (c: int) =
     if conCol >= conCols then conNewline ()
-    gfxChar (conX + conCol * 8) (conY + conRow * 16) c conFg conBg
+    if conRow >= 0 then gfxChar (conX + conCol * 8) (conY + conRow * 16) c conFg conBg
     conCol <- conCol + 1
 
 let conPutcOn (c: int) =
@@ -247,10 +252,10 @@ let conPutc (c: int) =
     if conOn = 1 then conPutcOn c
 
 let conPutS (s: string) =
-    let n = gfxStrLen s
+    let n = int (strByteLen s)
     let mutable i = 0
     while i < n do
-        conPutc (gfxStrByte s i)
+        conPutc (strByteAt s i)
         i <- i + 1
 
 let conPutd (v: int) =
@@ -278,16 +283,89 @@ let conPutx32 (v: int) =
 
 let conFlush () = gfxPresent ()
 
+// ----------------------------------------------------------------------------
+// Batched rendering of the GPU proc's log queue (gpu_drv.fs gpuConDrain):
+// simulate the cursor over the queued bytes to count the scrolls, scroll once
+// by that many lines, then draw the bytes with scrolling off (lines that
+// scrolled off within the batch are skipped).  One band move per batch
+// instead of one per line.
+// ----------------------------------------------------------------------------
+let mutable conSimCol = 0
+let mutable conSimRow = 0
+let mutable conSimK = 0
+
+let conSimNewline () =
+    conSimCol <- 0
+    conSimRow <- conSimRow + 1
+    if conSimRow >= conRows then
+        conSimK <- conSimK + 1
+        conSimRow <- conRows - 1
+
+let conSimByte (c: int) =
+    if c = 10 then conSimNewline ()
+    elif c = 13 then conSimCol <- 0
+    else
+        if conSimCol >= conCols then conSimNewline ()
+        conSimCol <- conSimCol + 1
+
+let conSimScrolls (t0: int) (n: int) =
+    conSimCol <- conCol
+    conSimRow <- conRow
+    conSimK <- 0
+    let mutable i = 0
+    while i < n do
+        conSimByte (gpuLogByte (t0 + i))
+        i <- i + 1
+        // The prepass can cover 16 KiB before drawing the first row.
+        if (i &&& 63) = 0 then gpuYieldPoint ()
+    conSimK
+
+let conScrollBy (k: int) =
+    let w = conCols * 8
+    if k >= conRows then gfxFill conX conY w (conRows * 16) conBg
+    else
+        gfxCopyRect conX (conY + 16 * k) conX conY w ((conRows - k) * 16)
+        gfxFill conX (conY + (conRows - k) * 16) w (16 * k) conBg
+    conScrolls <- conScrolls + k
+    conRow <- conRow - k
+
+let conDrainBytes (t0: int) (n: int) =
+    let mutable i = 0
+    while i < n do
+        conPutc (gpuLogByte (t0 + i))
+        gpuYieldPoint ()
+        i <- i + 1
+
+let conDrainQueued () =
+    let n = gpuMin (gpuLogAvail ()) 16384
+    let t0 = gpuLogTail
+    let k = conSimScrolls t0 n
+    if k > 0 then conScrollBy k
+    conBatch <- 1
+    conDrainBytes t0 n
+    conBatch <- 0
+    gpuLogTail <- t0 + n
+    gpuConBytes <- gpuConBytes + n
+
 // ============================================================================
 // Demo scene (deterministic: the visual acceptance test compares it with a
 // golden image).  Scales with the mode; clipped on small framebuffers.
 // ============================================================================
+// One subtitle per backend (Intel's is the one in the Intel goldens).
+let gfxDemoSubtitle (x: int) =
+    let s =
+        if gpuBackend = 2 then "- Intel display takeover, double-buffered, dirty-rect present"
+        elif gpuBackend = 1 then "- virtio-gpu 2D, dirty-rect transfer + flush"
+        elif gpuBackend = 4 then "- UEFI GOP framebuffer (bochs/std VGA)"
+        else "- framebuffer"
+    let _ = gfxText x 8 s 0x90C8FF 0x101828
+    ()
+
 let gfxDemoTitle (w: int) =
     gfxFill 0 0 w 32 0x101828
     gfxFill 0 32 w 2 0x40A0FF
     let x = gfxText 12 8 "fsc OS" 0xFFFFFF 0x101828
-    let _ = gfxText (x + 8) 8 "- Intel display takeover, double-buffered, dirty-rect present" 0x90C8FF 0x101828
-    ()
+    gfxDemoSubtitle (x + 8)
 
 // Layout from the mode (gfxLayout): the 1024x768 golden is the reference
 // (fan r=120 at (680,200), frame box at (560,340), log band from y=518).
@@ -298,15 +376,21 @@ let mutable gfxFrameX = 560
 let mutable gfxFrameY = 340
 let mutable gfxBandTop = 518      // log band: [gfxBandTop, height), full width
 
+let private gfxFanRadius h = gpuMax 16 ((h * 5) / 32)
+let private gfxFanCenterY r = 80 + r
+let private gfxFrameTop r = gfxFanCenterY r + r + 20
+let private gfxLogTop h frameY = gpuMin (gpuMax 518 (frameY + 64)) (gpuMax 0 (h - 48))
+let gfxLogBandTop h = gfxLogTop h (gfxFrameTop (gfxFanRadius h))
+
 let gfxLayout () =
     let w = gpuFbWidth
     let h = gpuFbHeight
-    gfxFanR <- gpuMax 16 ((h * 5) / 32)
-    gfxFanY <- 80 + gfxFanR
+    gfxFanR <- gfxFanRadius h
+    gfxFanY <- gfxFanCenterY gfxFanR
     gfxFanX <- gpuMax (560 + gfxFanR) (w - 224 - gfxFanR)
     gfxFrameX <- gfxFanX - gfxFanR
-    gfxFrameY <- gfxFanY + gfxFanR + 20
-    gfxBandTop <- gpuMin (gpuMax 518 (gfxFrameY + 64)) (gpuMax 0 (h - 48))
+    gfxFrameY <- gfxFrameTop gfxFanR
+    gfxBandTop <- gfxLogTop h gfxFrameY
 
 let gfxDemoMode (y: int) =
     let bg = 0x183040
@@ -321,12 +405,14 @@ let gfxDemoMode (y: int) =
     let _ = gfxNum x6 (y + 4) gpuBackend 0xFFFF80 bg
     ()
 
+// Module-level (not per call: an array literal in a body allocates each call).
+let gfxDemoColors = [| 0xFF0000; 0x00FF00; 0x0000FF; 0xFFFF00; 0x00FFFF; 0xFF00FF; 0xFFFFFF; 0x808080 |]
+
 let gfxDemoBox (i: int) (y: int) =
-    let colors = [| 0xFF0000; 0x00FF00; 0x0000FF; 0xFFFF00; 0x00FFFF; 0xFF00FF; 0xFFFFFF; 0x808080 |]
     let x = 16 + i * 64
-    gfxFill x y 56 56 colors.[i]
+    gfxFill x y 56 56 gfxDemoColors.[i]
     gfxRectOutline (x - 2) (y - 2) 60 60 0xFFFFFF
-    let _ = gfxNum (x + 4) (y + 20) i 0x000000 colors.[i]
+    let _ = gfxNum (x + 4) (y + 20) i 0x000000 gfxDemoColors.[i]
     ()
 
 let gfxDemoBoxes (y: int) =
@@ -359,26 +445,29 @@ let gfxDemoConsole (x: int) (y: int) =
     conPutS "scrolls="
     conPutd conScrolls
 
+let gfxDrawDemoScene () =
+    let w = gpuFbWidth
+    let h = gpuFbHeight
+    gfxGradientV 0 0 w h 0x102040 0x206060
+    gfxLayout ()
+    gfxDemoTitle w
+    gfxDemoMode 48
+    gfxDemoBoxes 96
+    gfxGradientH 16 176 (w / 2) 24 0x000000 0xFFFFFF
+    gfxGradientH 16 204 (w / 2) 24 0xFF0000 0x0000FF
+    gfxDemoFan gfxFanX gfxFanY gfxFanR
+    gfxDemoConsole 24 360
+
 let gfxDemoScene () =
     if gfxReady () = 1 then
-        let w = gpuFbWidth
-        let h = gpuFbHeight
-        let t0 = cpuRdtsc ()
-        gfxGradientV 0 0 w h 0x102040 0x206060
-        gfxLayout ()
-        gfxDemoTitle w
-        gfxDemoMode 48
-        gfxDemoBoxes 96
-        gfxGradientH 16 176 (w / 2) 24 0x000000 0xFFFFFF
-        gfxGradientH 16 204 (w / 2) 24 0xFF0000 0x0000FF
-        gfxDemoFan gfxFanX gfxFanY gfxFanR
-        gfxDemoConsole 24 360
-        let t1 = cpuRdtsc ()
+        let t0 = int64 (cycles ())
+        gfxDrawDemoScene ()
+        let t1 = int64 (cycles ())
         gfxPresent ()
         putS "[GFX] demo scene presented draw="
-        putd ((t1 - t0) / 1000)
+        putd (int ((t1 - t0) / 1000L))
         putS "kcyc present="
-        putd ((cpuRdtsc () - t1) / 1000)
+        putd (int ((int64 (cycles ()) - t1) / 1000L))
         putS "kcyc\n"
 
 // Incremental updates after boot (called once the IDT is up, so a backend
@@ -395,33 +484,32 @@ let gfxDemoFrame (i: int) (n: int) =
     let _ = gfxNum x3 (fy + 4) n 0xFFFF80 bg
     gfxFill (fx + 12) (fy + 24) ((216 * i) / n) 8 0x40FF40
 
+let private gfxDemoFrameCount = 5
+let gfxDrawDemoFinalFrame () = gfxDemoFrame gfxDemoFrameCount gfxDemoFrameCount
+
 let gfxDemoAnimate () =
     if gfxReady () = 1 then
-        let n = 5
+        let n = gfxDemoFrameCount
         let mutable i = 1
         while i <= n do
             gfxDemoFrame i n
-            let t0 = cpuRdtsc ()
+            let t0 = int64 (cycles ())
             gfxPresent ()
             putS "[GFX] frame "
             putd i
             putS " present="
-            putd ((cpuRdtsc () - t0) / 1000)
+            putd (int ((int64 (cycles ()) - t0) / 1000L))
             putS "kcyc\n"
             i <- i + 1
 
 // ============================================================================
-// Kernel log mirror: base.fs putc hands every byte to putcHook once
-// putcHookActive = 1.  The log gets its own console band at the bottom of the
-// screen (below the demo scene, sized to what is left of the mode), enabled
-// only after the demo scene and the animation, so everything above the band
-// stays deterministic; the visual acceptance test masks the band
-// (accept_os.sh takes the rectangle from the "band=" log line).
-// One present per line (the hook sees CR before LF; CR only rewinds).
+// Kernel log console: a band at the bottom of the screen (below the demo
+// scene, sized to what is left of the mode), set up in the GPU proc after
+// the demo scene and the animation, so everything above the band stays
+// deterministic; the visual acceptance test masks the band (accept_os.sh
+// takes the rectangle from the "band=" log line).  The GPU proc tails the
+// log ring into it (gpu_drv.fs gpuConDrain); putc never draws.
 // ============================================================================
-let gfxLogPutc (c: int) =
-    conPutc c
-    if c = 10 then gfxPresent ()
 
 let gfxLogMirrorOn () =
     if gfxReady () = 1 then
@@ -440,8 +528,8 @@ let gfxLogMirrorOn () =
         putS " rows="
         putd rows
         nl ()
-        putcHook <- gfxLogPutc
-        putcHookActive <- 1
+        gpuConBandY <- top                 // the GPU proc adopts the band as a surface
+        gpuConBandH <- gpuFbHeight - top
 
 // Called once after gpuDetect: incremental demo frames, then the log mirror.
 // Laptop panels: step the backlight (30%, 70%) once the demo is up, then
@@ -455,74 +543,3 @@ let gfxBrightnessDemo () =
         putS "[GFX] brightness demo: 30% -> 70% -> "
         putd orig
         putS "% (as found)\n"
-
-// ============================================================================
-// Compositor demo client (gpu_drv.fs GPU_SURF_*): surfaces are bufs, painted
-// by the client and handed to the GPU proc.  Off by default (it changes the
-// screen, so the demo goldens would not hold); QEMU
-// -fw_cfg name=opt/fsc/compdemo,string=1 turns it on.  It runs as its own
-// proc once the scheduler starts and the GPU proc is up.
-// ============================================================================
-let mutable gfxCompDemoForce = 0
-
-let gfxSurfPaint (h: int) (w: int) (hh: int) (c0: int) (c1: int) (edge: int) =
-    let p0 = bufAddr h
-    let stride = w * 4
-    let mutable y = 0
-    while y < hh do
-        let c = if y < 3 || y >= hh - 3 then edge else gfxLerpRgb c0 c1 y hh
-        let row = p0 + y * stride
-        let mutable x = 0
-        while x < w do
-            let px = if x < 3 || x >= w - 3 then edge else c
-            ptrWrite32 (row + x * 4) px
-            x <- x + 1
-        y <- y + 1
-
-let gfxCompLog (what: string) (rc: int) =
-    putS "[GFX] compositor client: "
-    putS what
-    putS " -> "
-    putd rc
-    nl ()
-
-let gfxCompSurf (w: int) (h: int) (c0: int) (c1: int) =
-    let b = bufAlloc (w * h * 4)
-    if b <> 0 then gfxSurfPaint b w h c0 c1 0xFFFFFF
-    b
-
-let gfxCompClient () =
-    let mutable spins = 0
-    while gpuReqRingG = 0 && spins < 100000 do
-        yield_ ()
-        spins <- spins + 1
-    let a = gpuCall GPU_SURF_CREATE 120 140 320 200
-    gfxCompLog "create A 320x200 at 120,140" a
-    gfxCompLog "present A blue" (gpuCall GPU_SURF_PRESENT a (gfxCompSurf 320 200 0x2050C0 0x60A0FF) 0 0)
-    gfxCompLog "present A green (replaces blue)" (gpuCall GPU_SURF_PRESENT a (gfxCompSurf 320 200 0x208040 0x80E0A0) 0 0)
-    let b = gpuCall GPU_SURF_CREATE 300 220 260 160
-    gfxCompLog "create B 260x160 at 300,220" b
-    gfxCompLog "present B orange (over A)" (gpuCall GPU_SURF_PRESENT b (gfxCompSurf 260 160 0xC06020 0xFFC080) 0 0)
-    gfxCompLog "move A to 160,180" (gpuCall GPU_SURF_MOVE a 160 180 0)
-    gfxCompLog "destroy B" (gpuCall GPU_SURF_DESTROY b 0 0 0)
-    gfxCompLog "present to a stale sid" (gpuCall GPU_SURF_PRESENT b (gfxCompSurf 16 16 0 0) 0 0)
-    putS "[GFX] compositor client done: composes="
-    putd gpuSurfComposes
-    putS " bufs released by the GPU proc="
-    putd gpuSurfReleased
-    nl ()
-    bufStatsPrint ()
-
-let gfxCompDemoStart () =
-    let on = if gfxCompDemoForce = 1 || fwcfgFind "opt/fsc/compdemo" <> 0 then 1 else 0
-    if on = 1 && gfxReady () = 1 then
-        let pid = spawnWith 0 0 0 gfxCompClient
-        putS "[GFX] compositor demo client pid="
-        putd pid
-        nl ()
-
-let gfxAfterBind () =
-    gfxDemoAnimate ()
-    gfxBrightnessDemo ()
-    gfxLogMirrorOn ()
-    gfxCompDemoStart ()

@@ -11,52 +11,54 @@ module LpssI2c
 //   RAW_INTR_STAT (TX_ABRT bit 6, STOP_DET bit 9), TX_ABRT_SOURCE
 // One transfer = optional write phase then optional read phase (repeated
 // START between them, STOP after the last byte), like an i2c_msg pair.
+//
+// The register window is a MmioBase and the read buffer a KPtr.
 // ============================================================================
 
-let DW_CON = 0x00
-let DW_TAR = 0x04
-let DW_DATA_CMD = 0x10
-let DW_SS_HCNT = 0x14
-let DW_SS_LCNT = 0x18
-let DW_FS_HCNT = 0x1C
-let DW_FS_LCNT = 0x20
-let DW_INTR_MASK = 0x30
-let DW_RAW_INTR_STAT = 0x34
-let DW_RX_TL = 0x38
-let DW_TX_TL = 0x3C
-let DW_CLR_INTR = 0x40
-let DW_CLR_TX_ABRT = 0x54
-let DW_CLR_STOP_DET = 0x60
-let DW_ENABLE = 0x6C
-let DW_STATUS = 0x70
-let DW_TXFLR = 0x74
-let DW_RXFLR = 0x78
-let DW_SDA_HOLD = 0x7C
-let DW_TX_ABRT_SOURCE = 0x80
-let DW_ENABLE_STATUS = 0x9C
-let DW_COMP_PARAM_1 = 0xF4
-let DW_COMP_VERSION = 0xF8
-let DW_COMP_TYPE = 0xFC
-let LPSS_RESETS = 0x204
-let LPSS_REMAP_LO = 0x240
-let LPSS_REMAP_HI = 0x244
-let LPSS_CAPS = 0x2FC
+let DW_CON = 0x00<regoff>
+let DW_TAR = 0x04<regoff>
+let DW_DATA_CMD = 0x10<regoff>
+let DW_SS_HCNT = 0x14<regoff>
+let DW_SS_LCNT = 0x18<regoff>
+let DW_FS_HCNT = 0x1C<regoff>
+let DW_FS_LCNT = 0x20<regoff>
+let DW_INTR_MASK = 0x30<regoff>
+let DW_RAW_INTR_STAT = 0x34<regoff>
+let DW_RX_TL = 0x38<regoff>
+let DW_TX_TL = 0x3C<regoff>
+let DW_CLR_INTR = 0x40<regoff>
+let DW_CLR_TX_ABRT = 0x54<regoff>
+let DW_CLR_STOP_DET = 0x60<regoff>
+let DW_ENABLE = 0x6C<regoff>
+let DW_STATUS = 0x70<regoff>
+let DW_TXFLR = 0x74<regoff>
+let DW_RXFLR = 0x78<regoff>
+let DW_SDA_HOLD = 0x7C<regoff>
+let DW_TX_ABRT_SOURCE = 0x80<regoff>
+let DW_ENABLE_STATUS = 0x9C<regoff>
+let DW_COMP_PARAM_1 = 0xF4<regoff>
+let DW_COMP_VERSION = 0xF8<regoff>
+let DW_COMP_TYPE = 0xFC<regoff>
+let LPSS_RESETS = 0x204<regoff>
+let LPSS_REMAP_LO = 0x240<regoff>
+let LPSS_CAPS = 0x2FC<regoff>
 
-let mutable i2cBar = 0          // BAR0 (identity-mapped), 0 = no controller
-let mutable i2cBus = 0
-let mutable i2cDev = 0
-let mutable i2cFunc = 0
-let mutable i2cDevId = 0
-let mutable i2cFifo = 16        // TX/RX FIFO depth from COMP_PARAM_1
-let mutable i2cAborts = 0
-let mutable i2cTimeouts = 0
-let mutable i2cXfers = 0
-let mutable i2cLastAbort = 0
+// Owned by the touchpad proc. Only the transfer buffer leaves its GC heap.
+type I2cController =
+    { Registers: MmioBase
+      WriteBuffer: int[]
+      ReadBuffer: KPtr
+      Fifo: int
+      mutable Transfers: int
+      mutable Aborts: int
+      mutable Timeouts: int }
 
-let i2cRd (off: int) = ptrRead32 (i2cBar + off)
-let i2cWr (off: int) (v: int) = ptrWrite32 (i2cBar + off) v
+let i2cMapMmio (p: PAddr) (size: int<bytes>) : MmioBase =
+    if paddrMapRange p (int size) = 0 then mmioOf 0L
+    else mmioOf (int64 (kvaOfPaddr p))
 
 // LPSS I2C PCI device IDs (Linux intel-lpss-pci, I2C functions)
+[<Immutable>]
 let lpssI2cIds : int[] = [|
     0x51E8; 0x51E9; 0x51EA; 0x51EB; 0x51C5; 0x51C6; 0x51D8; 0x51D9    // Alder Lake-P
     0xA0E8; 0xA0E9; 0xA0EA; 0xA0EB; 0xA0C5; 0xA0C6; 0xA0D8; 0xA0D9    // Tiger Lake-LP
@@ -71,194 +73,169 @@ let lpssIsI2cId (did: int) =
         i <- i + 1
     hit
 
-// Wanted devfn (from the ACPI I2cSerialBus resource source; -1 = any)
-let mutable lpssWantDevfn = -1
+// Find the named LPSS function on the root bus, or the first LPSS controller
+// when the resource source does not identify a function.
+let private lpssFind (wantDevfn: int) =
+    let mutable found = -1
+    let mutable i = pciFindId 0x8086 -1 0
+    while found < 0 && i >= 0 do
+        if lpssIsI2cId (pciDeviceOf i) = 1 then
+            let b = pciEntBdf i
+            let devfn = (bdfDev b <<< 3) ||| bdfFn b
+            if wantDevfn < 0 || (bdfBus b = 0 && wantDevfn = devfn) then found <- i
+        if found < 0 then i <- pciFindId 0x8086 -1 (i + 1)
+    found
 
-let lpssCheckFn (dev: int) (fn: int) =
-    let id = pciRead32 0 dev fn 0
-    if i2cBar = 0 && (id &&& 0xFFFF) = 0x8086 then
-        let did = (id >>> 16) &&& 0xFFFF
-        let devfn = (dev <<< 3) ||| fn
-        if lpssIsI2cId did = 1 && (lpssWantDevfn < 0 || lpssWantDevfn = devfn) then
-            i2cDev <- dev
-            i2cFunc <- fn
-            i2cDevId <- did
-            i2cBar <- 1
-
-// Find the controller on bus 0. 1 = found (BAR not yet mapped).
-let lpssFind () =
-    let mutable d = 0
-    while d < 32 do
-        let mutable f = 0
-        while f < 8 do
-            lpssCheckFn d f
-            f <- f + 1
-        d <- d + 1
-    if i2cBar = 1 then 1 else 0
-
-// PCI power: PM capability PMCSR -> D0
-let lpssPowerD0 () =
-    let pm = pciFindCap i2cBus i2cDev i2cFunc 0x01
-    if pm > 0 then
-        let csr = pciRead16 i2cBus i2cDev i2cFunc (pm + 4)
+let private lpssPowerD0 (b: Bdf) =
+    let pm = pciCapFind b 0x01
+    if pm > 0<regoff> then
+        let csr = pciRd16 b (pm + 4<regoff>)
         if (csr &&& 3) <> 0 then
-            pciWrite16 i2cBus i2cDev i2cFunc (pm + 4) (csr &&& ~~~3)
-            delayUs 10000
+            pciWr16 b (pm + 4<regoff>) (csr &&& ~~~3)
+            syncUntil Never (deadlineInMs 10L<ms>) |> ignore
 
-// Map BAR0, D0, decode on, function out of reset. 1 = DW core answers.
-let lpssBringUp () =
-    lpssPowerD0 ()
-    let lo = pciRead32 i2cBus i2cDev i2cFunc 0x10
-    let hi = if (lo &&& 6) = 4 then pciRead32 i2cBus i2cDev i2cFunc 0x14 else 0
-    let bar = ((hi &&& 0xFFFFFFFF) <<< 32) ||| (lo &&& 0xFFFFF000)
-    pciEnableMemoryBusMaster i2cBus i2cDev i2cFunc
-    let _ = pageMapIdentityRange bar 0x1000
-    i2cBar <- bar
-    // intel-lpss: assert then release the function and iDMA resets, remap
-    i2cWr LPSS_RESETS 0
-    i2cWr LPSS_RESETS 7
-    i2cWr LPSS_REMAP_LO (bar &&& 0xFFFFFFFF)
-    i2cWr LPSS_REMAP_HI ((bar >>> 32) &&& 0xFFFFFFFF)
-    if i2cRd DW_COMP_TYPE = 0x44570140 then 1 else 0
+let private lpssBringUp (b: Bdf) =
+    lpssPowerD0 b
+    let phys = barPhys (pciBarOf b 0)
+    pciEnable b true false true
+    let m = i2cMapMmio phys 0x1000<bytes>
+    if m <> mmioOf 0L then
+        // intel-lpss: assert then release the function and iDMA resets, remap.
+        regWr32 m LPSS_RESETS 0
+        regWr32 m LPSS_RESETS 7
+        regWr64Halves m LPSS_REMAP_LO (int64 phys)
+    m
 
-let i2cDisable () =
-    i2cWr DW_ENABLE 0
+let private i2cDisable (m: MmioBase) =
+    regWr32 m DW_ENABLE 0
     let mutable g = 0
-    while (i2cRd DW_ENABLE_STATUS &&& 1) <> 0 && g < 1000 do
-        delayUs 25
+    while (regRd32 m DW_ENABLE_STATUS &&& 1) <> 0 && g < 1000 do
+        spinUs 25L<us>
         g <- g + 1
 
-// Master, fast mode (400 kHz), restart enabled, slave disabled. Counts for
-// a 133 MHz input clock (ADL-P), or the ACPI FMCN values when given.
-let mutable i2cFsHcnt = 117
-let mutable i2cFsLcnt = 212
-let mutable i2cSdaHold = 28
+let private i2cReadPages = 2
+let private i2cWriteBytes = 64
 
-let i2cInit () =
-    i2cDisable ()
-    let p1 = i2cRd DW_COMP_PARAM_1
-    i2cFifo <- ((p1 >>> 16) &&& 0xFF) + 1
-    i2cWr DW_CON 0x65
-    i2cWr DW_FS_HCNT i2cFsHcnt
-    i2cWr DW_FS_LCNT i2cFsLcnt
-    i2cWr DW_SDA_HOLD i2cSdaHold
-    i2cWr DW_TX_TL 0
-    i2cWr DW_RX_TL 0
-    i2cWr DW_INTR_MASK 0
-    let _ = i2cRd DW_CLR_INTR
-    ()
+// Master, fast mode (400 kHz), restart enabled, slave disabled.
+let i2cInit (m: MmioBase) (hcnt: int) (lcnt: int) (hold: int) =
+    let buf = pageAllocContiguousK i2cReadPages
+    if kIsNull buf then None
+    else
+        i2cDisable m
+        let fifo = ((regRd32 m DW_COMP_PARAM_1 >>> 16) &&& 0xFF) + 1
+        regWr32 m DW_CON 0x65
+        regWr32 m DW_FS_HCNT hcnt
+        regWr32 m DW_FS_LCNT lcnt
+        regWr32 m DW_SDA_HOLD hold
+        regWr32 m DW_TX_TL 0
+        regWr32 m DW_RX_TL 0
+        regWr32 m DW_INTR_MASK 0
+        regRd32 m DW_CLR_INTR |> ignore
+        Some { Registers = m; WriteBuffer = Array.zeroCreate i2cWriteBytes; ReadBuffer = buf
+               Fifo = fifo; Transfers = 0; Aborts = 0; Timeouts = 0 }
 
-// --- one transfer -----------------------------------------------------------
-// Bytes to write in i2cWBuf[0..wlen), bytes read into i2cRBuf (raw memory).
-let i2cWBuf : int[] = Array.zeroCreate 64
-let mutable i2cRBuf = 0           // page(s) outside the GC heap
-let mutable xSent = 0
-let mutable xReadsPushed = 0
-let mutable xGot = 0
-let mutable xTotal = 0
-let mutable xWlen = 0
-let mutable xRlen = 0
-let mutable xAbort = 0
+let private i2cAbortStatus (m: MmioBase) =
+    if (regRd32 m DW_RAW_INTR_STAT &&& 0x40) = 0 then 0
+    else
+        let code = regRd32 m DW_TX_ABRT_SOURCE ||| 0x40000000
+        regRd32 m DW_CLR_TX_ABRT |> ignore
+        code
 
-let xCmd (i: int) =
-    let isRead = if i >= xWlen then 1 else 0
-    let mutable c = if isRead = 1 then 0x100 else i2cWBuf.[i] &&& 0xFF
-    if i = xTotal - 1 then c <- c ||| 0x200                     // STOP
-    if isRead = 1 && i = xWlen && xWlen > 0 then c <- c ||| 0x400   // RESTART
-    c
+// 0 = OK; -1 = timeout; -2 = invalid hardware transfer length;
+// 0x40000000 | TX_ABRT_SOURCE = aborted (bit 0 = address NACK).
+let i2cXfer (ctl: I2cController) (addr: int) (wlen: int<bytes>) (rlen: int<bytes>) =
+    if wlen > i2cWriteBytes * 1<bytes> || rlen > i2cReadPages * pageBytes then -2
+    else
+        ctl.Transfers <- ctl.Transfers + 1
+        let m = ctl.Registers
+        i2cDisable m
+        regWr32 m DW_TAR (addr &&& 0x3FF)
+        regWr32 m DW_ENABLE 1
+        regRd32 m DW_CLR_INTR |> ignore
+        let total = wlen + rlen
+        let mutable sent = 0<bytes>
+        let mutable reads = 0
+        let mutable got = 0<bytes>
+        let mutable abort = 0
+        let mutable timedOut = false
+        // 1 s, like the Linux DesignWare adapter timeout, plus 100 us per byte.
+        let deadline = deadlineInUs (1000000L<us> + int64 (int total) * 100L<us>)
+        while abort = 0 && not timedOut && (sent < total || got < rlen) do
+            let mutable room = ctl.Fifo - regRd32 m DW_TXFLR
+            while sent < total && room > 0 && reads - int got < ctl.Fifo - 1 do
+                let isRead = sent >= wlen
+                let mutable cmd = if isRead then 0x100 else ctl.WriteBuffer.[int sent] &&& 0xFF
+                if sent = total - 1<bytes> then cmd <- cmd ||| 0x200 // STOP
+                if isRead then
+                    if sent = wlen && wlen > 0<bytes> then cmd <- cmd ||| 0x400 // RESTART
+                    reads <- reads + 1
+                regWr32 m DW_DATA_CMD cmd
+                sent <- sent + 1<bytes>
+                room <- room - 1
+            let mutable n = regRd32 m DW_RXFLR
+            while n > 0 && got < rlen do
+                kWr8 ctl.ReadBuffer got (regRd32 m DW_DATA_CMD &&& 0xFF)
+                got <- got + 1<bytes>
+                n <- n - 1
+            abort <- i2cAbortStatus m
+            timedOut <- deadlinePassed deadline
+        while abort = 0 && not timedOut && (regRd32 m DW_RAW_INTR_STAT &&& 0x200) = 0 do
+            abort <- i2cAbortStatus m
+            timedOut <- deadlinePassed deadline
+        regRd32 m DW_CLR_STOP_DET |> ignore
+        regRd32 m DW_CLR_INTR |> ignore
+        i2cDisable m
+        if abort <> 0 then
+            ctl.Aborts <- ctl.Aborts + 1
+            abort
+        elif timedOut then
+            ctl.Timeouts <- ctl.Timeouts + 1
+            -1
+        else 0
 
-let xPush () =
-    let mutable room = i2cFifo - i2cRd DW_TXFLR
-    while xSent < xTotal && room > 0 && (xReadsPushed - xGot) < i2cFifo - 1 do
-        let c = xCmd xSent
-        if xSent >= xWlen then xReadsPushed <- xReadsPushed + 1
-        i2cWr DW_DATA_CMD c
-        xSent <- xSent + 1
-        room <- room - 1
+// Read a controller register using a repeated START. The result is in ReadBuffer.
+let i2cReadRegister (ctl: I2cController) (addr: int) (reg: int) (len: int<bytes>) =
+    ctl.WriteBuffer.[0] <- reg &&& 0xFF
+    ctl.WriteBuffer.[1] <- (reg >>> 8) &&& 0xFF
+    i2cXfer ctl addr 2<bytes> len
 
-let xDrain () =
-    let mutable n = i2cRd DW_RXFLR
-    while n > 0 && xGot < xRlen do
-        ptrWrite8 (i2cRBuf + xGot) (i2cRd DW_DATA_CMD &&& 0xFF)
-        xGot <- xGot + 1
-        n <- n - 1
-
-let xCheckAbort () =
-    if (i2cRd DW_RAW_INTR_STAT &&& 0x40) <> 0 then
-        xAbort <- i2cRd DW_TX_ABRT_SOURCE ||| 0x40000000
-        let _ = i2cRd DW_CLR_TX_ABRT
-        ()
-
-// 0 = OK, 0x40000000 | TX_ABRT_SOURCE = aborted (bit 0 = address NACK),
-// -1 = timeout
-let i2cXfer (addr: int) (wlen: int) (rlen: int) =
-    i2cXfers <- i2cXfers + 1
-    i2cDisable ()
-    i2cWr DW_TAR (addr &&& 0x3FF)
-    i2cWr DW_ENABLE 1
-    let _ = i2cRd DW_CLR_INTR
-    xSent <- 0
-    xReadsPushed <- 0
-    xGot <- 0
-    xWlen <- wlen
-    xRlen <- rlen
-    xTotal <- wlen + rlen
-    xAbort <- 0
-    let t0 = cpuRdtsc ()
-    // 1 s, like the Linux DesignWare adapter timeout (a host-side stall of the
-    // emulator must not fail a transfer the device has already completed)
-    let limit = (1000000 + (wlen + rlen) * 100) * (if tscPerUs > 0 then tscPerUs else 1000)
-    let mutable timedOut = 0
-    while xAbort = 0 && timedOut = 0 && (xSent < xTotal || xGot < xRlen) do
-        xPush ()
-        xDrain ()
-        xCheckAbort ()
-        if cpuRdtsc () - t0 > limit then timedOut <- 1
-    // wait for the STOP condition
-    while xAbort = 0 && timedOut = 0 && (i2cRd DW_RAW_INTR_STAT &&& 0x200) = 0 do
-        xCheckAbort ()
-        if cpuRdtsc () - t0 > limit then timedOut <- 1
-    let _ = i2cRd DW_CLR_STOP_DET
-    let _ = i2cRd DW_CLR_INTR
-    i2cDisable ()
-    if xAbort <> 0 then
-        i2cAborts <- i2cAborts + 1
-        i2cLastAbort <- xAbort
-        xAbort
-    elif timedOut = 1 then
-        i2cTimeouts <- i2cTimeouts + 1
-        -1
-    else 0
-
-let i2cReport () =
+let private lpssReport (b: Bdf) (did: int) (ctl: I2cController) =
+    let m = ctl.Registers
     putS "[I2C] LPSS 8086:"
-    putx16 i2cDevId
-    putS " at 00:"
-    putx8 i2cDev
+    putx16 did
+    putS " at "
+    putx8 (bdfBus b)
+    putc 58
+    putx8 (bdfDev b)
     putc 46
-    putd i2cFunc
+    putd (bdfFn b)
     putS " bar-hi="
-    putx32 (i2cBar >>> 32)
+    putx32 (sx32 (int64 m >>> 32))
     putS " bar-lo="
-    putx32 i2cBar
+    putx32 (sx32 (int64 m))
     putS " comp="
-    putx32 (i2cRd DW_COMP_VERSION)
+    putx32 (regRd32 m DW_COMP_VERSION)
     putS " fifo="
-    putd i2cFifo
+    putd ctl.Fifo
     putS " caps="
-    putx32 (i2cRd LPSS_CAPS)
+    putx32 (regRd32 m LPSS_CAPS)
     nl ()
 
-// Bring the first (or ACPI-named) LPSS I2C controller up. 1 = ready.
-let lpssI2cStart () =
-    if lpssFind () = 0 then
+let lpssI2cStart (wantDevfn: int) =
+    let i = lpssFind wantDevfn
+    if i < 0 then
         putS "[I2C] no LPSS I2C controller\n"
-        0
-    elif lpssBringUp () = 0 then
-        putS "[I2C] LPSS function does not answer (COMP_TYPE)\n"
-        0
+        None
     else
-        i2cRBuf <- pageAllocContiguous 2
-        i2cInit ()
-        i2cReport ()
-        1
+        let b = pciEntBdf i
+        let m = lpssBringUp b
+        if m = mmioOf 0L || regRd32 m DW_COMP_TYPE <> 0x44570140 then
+            putS "[I2C] LPSS function does not answer (COMP_TYPE)\n"
+            None
+        else
+            // Fast-mode counts for the LPSS 133 MHz input clock (ADL-P).
+            let ctl = i2cInit m 117 212 28
+            match ctl with
+            | Some c -> lpssReport b (pciDeviceOf i) c
+            | None -> putS "[I2C] no memory for the controller read buffer\n"
+            ctl

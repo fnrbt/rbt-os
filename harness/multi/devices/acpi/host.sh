@@ -12,25 +12,28 @@
 # it in /sys/firmware/acpi/interrupts/ff_pwr_btn, the OS must log
 # "[acpi] event: fixed power button". The GPEs the OS enables at runtime must
 # be the ones Linux shows "enabled" (ACPICA: _Lxx/_Exx minus _PRW wake GPEs).
-# ACPI_POWEROFF_TEST=1 (harness/acpi/os_test.sh): no button press; the OS
-# powers itself off through the service; done = the PM1 write.
+# ACPI_POWEROFF_TEST=1 (harness/acpi/os_test.sh): do not inject a button press.
+# Boot with a QMP observer and require a guest shutdown event and clean exit.
 dev_qemu_args() {
+    local sock="${DEV_SOCK_DIR:-$DEV_DIR}/qmp.sock"
     printf '%s\n' -acpitable "file=$DEV_HOOK_DIR/tz.aml"
-    [[ -n "${ACPI_POWEROFF_TEST:-}" ]] && return 0
-    local marker='ACPI-PWRBTN-READY'
-    [[ $MODE = os ]] && marker='[acpi] service ready'
-    rm -f "${DEV_SOCK_DIR:-$DEV_DIR}/qmp.sock"
-    ( python3 -I "$DEV_HOOK_DIR/inject.py" "${DEV_SOCK_DIR:-$DEV_DIR}/qmp.sock" "$(dirname "$SERIAL_LOG")" "$marker" ) \
-        > "$DEV_DIR/inject.log" 2>&1 < /dev/null &
-    printf '%s\n' -qmp "unix:${DEV_SOCK_DIR:-$DEV_DIR}/qmp.sock,server=on,wait=off"
+    rm -f "$sock"
+    if [[ -n "${ACPI_POWEROFF_TEST:-}" ]]; then
+        python3 -I "$DEV_HOOK_DIR/inject.py" "$sock" > "$DEV_DIR/inject.log" 2>&1 < /dev/null &
+        printf '%s\n' -chardev "socket,id=acpi-qmp,path=$sock,server=on,wait=on,logfile=$DEV_DIR/qmp.log" \
+            -mon chardev=acpi-qmp,mode=control
+    else
+        local marker='ACPI-PWRBTN-READY'
+        [[ $MODE = os ]] && marker='[acpi] service ready'
+        python3 -I "$DEV_HOOK_DIR/inject.py" "$sock" "$(dirname "$SERIAL_LOG")" "$marker" \
+            > "$DEV_DIR/inject.log" 2>&1 < /dev/null &
+        printf '%s\n' -qmp "unix:$sock,server=on,wait=off"
+    fi
 }
 dev_kmods() { echo button; echo thermal; echo ac; echo battery; }
-# the ACPI service finishes after [fsc] Ready.; give the event test time
+# The ACPI service finishes after dispatch; give the event test time.
 dev_os_env() { echo POST_READY_MAX=60; }
-dev_os_done() {
-    if [[ -n "${ACPI_POWEROFF_TEST:-}" ]]; then echo '\[PWR\] poweroff'
-    else echo '\[acpi\] event: fixed power button'; fi
-}
+dev_os_done() { echo '\[acpi\] event: fixed power button'; }
 dev_linux_check() {
     grep -q '^ADEV-END' "$DEV_GUEST_LOG" 2>/dev/null || { echo "guest listing missing"; return 1; }
     grep '^ADEV ' "$DEV_GUEST_LOG" | cut -d' ' -f2- | sort > "$DEV_DIR/linux-devs.txt"
@@ -42,22 +45,46 @@ dev_linux_check() {
     [[ "${pb:-0}" -gt 0 ]] || { echo "power button press not seen by Linux (ff_pwr_btn=${pb:-?})"; return 1; }
     echo "$(wc -l < "$DEV_DIR/linux-devs.txt") ACPI device objects listed, GPEs enabled: $(tr '\n' ' ' < "$DEV_DIR/linux-gpes.txt")power button seen"
 }
+dev_os_poweroff_check() {
+    local seq status="$(dirname "$SERIAL_LOG")/qemu-exit.txt"
+    seq=$(grep -aoE 'quiesce test-ok: done|quiesce test-stuck: no ack within 300 ms|\[acpi\] S5 prepared|\[PWR\] poweroff s5=' "$SERIAL_LOG" | tr '\n' '|')
+    if [[ $seq != 'quiesce test-ok: done|quiesce test-stuck: no ack within 300 ms|[acpi] S5 prepared|[PWR] poweroff s5=|' ]] ||
+        grep -aqE 'poweroff failed|KERNEL PANIC' "$SERIAL_LOG"; then
+        echo "quiesce/poweroff sequence failed: $seq"
+        return 1
+    fi
+    if [[ ! -r $status || $(<"$status") != 0 ]] ||
+        ! python3 -I "$DEV_HOOK_DIR/inject.py" --check-shutdown "$DEV_DIR/qmp.log"; then
+        echo "QEMU did not exit cleanly after a guest-requested shutdown"
+        return 1
+    fi
+    echo "quiesce + S5 guest poweroff"
+}
 dev_os_check() {
+    if [[ -n "${ACPI_POWEROFF_TEST:-}" ]]; then dev_os_poweroff_check; return; fi
+    local run lin t=0
+    run=$(dirname "$(dirname "$DEV_DIR")"); lin="$run/linux/$DEV/linux-devs.txt"
+    if [[ "${MULTI_MODE:-os}" = both ]]; then
+        # The listing is written before the other evidence; wait for the
+        # complete phase verdict rather than observing a partially written list.
+        while [[ ! -f "$run/linux/results.tsv" && $t -lt 600 ]]; do sleep 2; t=$((t + 2)); done
+        if ! awk -F '\t' -v key="linux/$DEV" '$1 == key && $2 == "PASS" { found = 1 } END { exit !found }' "$run/linux/results.tsv" 2>/dev/null; then
+            echo "Linux ACPI check did not pass or did not finish"; return 1
+        fi
+        if [[ ! -s "$lin" || ! -f "$run/linux/$DEV/linux-tz.txt" || ! -f "$run/linux/$DEV/linux-ps.txt" || ! -f "$run/linux/$DEV/linux-gpes.txt" ]]; then
+            echo "Linux ACPI comparison evidence missing"; return 1
+        fi
+    fi
     # OS markers are matched anywhere in a line: other procs' output can share it
     # the last @ADEV line per path is the state (re-listed once the EC is bound)
     grep -ao '@ADEV .*' "$SERIAL_LOG" | tr -d '\r' | cut -d' ' -f2- | awk '{ last[$1] = $0 } END { for (k in last) print last[k] }' | sort > "$DEV_DIR/os-devs.txt"
     [[ -s "$DEV_DIR/os-devs.txt" ]] || { echo "no @ADEV lines from the OS ACPI service: SKIP"; return 77; }
     local n; n=$(wc -l < "$DEV_DIR/os-devs.txt")
     grep -aq '\[acpi\] service ready' "$SERIAL_LOG" || { echo "ACPI service did not finish ($n devices)"; return 1; }
-    local run lin t=0
-    run=$(dirname "$(dirname "$DEV_DIR")"); lin="$run/linux/$DEV/linux-devs.txt"
-    if [[ -f "$run/linux.phase.log" ]]; then   # a Linux phase runs in this set
-        while [[ ! -s "$lin" && ! -s "$run/linux/results.tsv" && $t -lt 600 ]]; do sleep 2; t=$((t + 2)); done
-    fi
     # the last @GPE line per GPE is its state (a driver may take a GPE later)
     grep -ao '@GPE .*' "$SERIAL_LOG" | tr -d '\r' | awk '{ st[$2] = $5 } END { for (g in st) if (st[g] == "enabled") print g }' | sort > "$DEV_DIR/os-gpes.txt"
     grep -aq '\[acpi\] event: fixed power button' "$SERIAL_LOG" || { echo "OS: no power button event"; return 1; }
-    [[ -s "$lin" ]] || { echo "$n ACPI devices, power button event (no Linux list to compare)"; return 0; }
+    [[ "${MULTI_MODE:-os}" = both ]] || { echo "$n ACPI devices, power button event (no Linux list to compare)"; return 0; }
     grep -ao '@TZ .*' "$SERIAL_LOG" | tr -d '\r' | while read -r _ p rest; do echo "$p $(printf '%s\n' $rest | sort | tr '\n' ' ')"; done | sort > "$DEV_DIR/os-tz.txt"
     if ! diff "$run/linux/$DEV/linux-tz.txt" "$DEV_DIR/os-tz.txt" > "$DEV_DIR/tz-diff.txt"; then
         echo "thermal zones differ: $(grep -c '^[<>]' "$DEV_DIR/tz-diff.txt") line(s), e.g. $(grep -m1 '^[<>]' "$DEV_DIR/tz-diff.txt")"; return 1

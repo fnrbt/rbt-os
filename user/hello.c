@@ -1,66 +1,53 @@
-/*
- * hello.c — tiny user-space test for the fsc OS ring-3 path.
- *
- * Build (run from repo root):
- *   bash user/build-hello.sh
- *
- * The OS exposes one syscall:
- *   rax = 0x55, rdi = byte → writes the low 8 bits of rdi to UART (COM1).
- * That's all we need to print a string.
- *
- * Linked statically at user VA 0x80_0000_0000 (matches usermode.fs).
- */
-
-static inline long do_syscall(long a, long d) {
-    register long rax __asm__("rax") = a;
-    register long rdi __asm__("rdi") = d;
-    // OS syscall stub clobbers r10 (scratch) and rdx (UART port). See
-    // memory/syscall-stub-clobbers.md.
-    __asm__ volatile("syscall"
-                     : "+r"(rax)
-                     : "r"(rdi)
-                     : "rcx", "r11", "r10", "rdx", "memory");
-    return rax;
-}
-
-static inline long syscall_putc(unsigned char c) {
-    return do_syscall(0x55, (long)c);
-}
-
-// Trigger the kernel's "drain shared page" path — see umBuildSyscallStub.
-// Reads zero-terminated bytes from the kernel's DrainBase slot (=ipc shared
-// page + 128) and OUTs each to UART.
-static inline void syscall_drain(void) {
-    do_syscall(0x55, 0xFF);
-}
-
-// Yield: return control to the kernel scheduler. Does not return (yet) — the
-// kernel halts after handling for now. Later, kernel will dispatch other
-// procs and eventually re-enter us.
-static inline void syscall_yield(void) {
-    do_syscall(0x60, 0);
-}
+/* Freestanding ring-3 client. Rebuild with bash user/build-hello.sh. */
+#include "abi.h"
 
 static void print(const char *s) {
-    while (*s) syscall_putc((unsigned char)*s++);
+    while (*s) um_putc((unsigned char)*s++);
+}
+
+static void require(int ok, const char *check) {
+    if (ok) return;
+    print("[user-exec] FAIL: ");
+    print(check);
+    print("\n");
+    um_exit(1);
+}
+
+static void exercise_processes(void) {
+    require(um_spawn(0, 0) == -UM_ENOENT, "unknown executable");
+    require(um_wait(1) == -UM_ECHILD, "wait without a child");
+
+    long child = um_spawn(UM_WORKER, 42);
+    require(child > 0, "spawn");
+    require(um_spawn(UM_WORKER, 1) == -UM_EBUSY, "one unreaped child");
+    require(um_wait(child + 1) == -UM_ECHILD, "wait for unrelated PID");
+    require(um_wait(child) == 42, "wait returns child exit status");
+    require(um_wait(child) == -UM_ECHILD, "status consumed exactly once");
+
+    // A new instance has fresh BSS even after the first dirtied its globals.
+    child = um_spawn(UM_WORKER, 0);
+    require(child > 0 && um_wait(child) == 0, "fresh child data and zero status");
+
+    // This worker tries to read the parent's IPC VA, absent in the child.
+    child = um_spawn(UM_WORKER, 256);
+    require(child > 0 && um_wait(child) == UM_FAULT_BASE + 14,
+            "parent IPC page is not inherited; wait reports #PF");
+    require(*(volatile unsigned char *)UM_BOOT_IPC_VA == 'i', "parent survived");
+    print("[user-exec] spawn, wait, isolated pages and fault status PASS\n");
 }
 
 void _start(void) {
     print("Hello from C in ring 3!\n");
 
-    // Read kernel-supplied bytes from the IPC shared page (mapped at
-    // umIpcSharedVa in os/usermode.fs, U/S=1). Proves that ring 3 can touch
-    // a page the kernel populated and aliased into our user half — the
-    // foundation for ring-IPC.
-    volatile unsigned char *shared = (volatile unsigned char *)0x8000010000UL;
+    // This bootstrap client's IPC page is shared with the kernel only.
+    volatile unsigned char *shared = (volatile unsigned char *)UM_BOOT_IPC_VA;
     print("[ipc] kernel sent: ");
     for (int i = 0; i < 128 && shared[i]; i++) {
-        syscall_putc(shared[i]);
+        um_putc(shared[i]);
     }
 
     // Other direction: write a message into the ring-3 → kernel region of
-    // the shared page, then ask the kernel to drain it. The kernel reads from
-    // its DrainBase slot (= shared + 128) and OUTs each byte.
+    // the shared page, then ask the kernel to drain its bytes to serial.
     print("[ipc] ring 3 sends: ");
     const char *msg = "hi from ring 3 via shared page!\n";
     int i = 0;
@@ -69,23 +56,23 @@ void _start(void) {
         i++;
     }
     shared[128 + i] = 0;
-    syscall_drain();
+    um_putc(0xFF); // Drain the bootstrap client's zero-terminated message.
 
-    syscall_yield();
-    syscall_putc('A');
-    syscall_yield();
-    syscall_putc('B');
-    syscall_yield();
-    syscall_putc('C');
-    syscall_putc('\n');
+    exercise_processes();
 
-    // Idle loop that prints '.' periodically — proves ring 3 keeps running
-    // even while the LAPIC timer ISR preempts it (we should see '.' and 'T'
-    // interleaved).
-    unsigned long spin = 0;
+    um_yield();
+    um_putc('A');
+    um_yield();
+    um_putc('B');
+    um_yield();
+    um_putc('C');
+    um_putc('\n');
+
+    // Stay runnable while measuring preemption (and throughout storm mode).
+    // Once released by the latency observer, heartbeat without burning a slice.
+    while (!shared[120]) __asm__ volatile("pause");
     for (;;) {
-        spin++;
-        if ((spin & 0x3FFFFFF) == 0) syscall_putc('.');
-        __asm__ volatile("pause");
+        um_call(0x61, 1000000, 0);
+        um_putc('.');
     }
 }

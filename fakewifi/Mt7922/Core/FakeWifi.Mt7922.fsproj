@@ -25,6 +25,7 @@
     <Compile Include="Scan.fs" />
     <Compile Include="Data.fs" />
     <Compile Include="Pm.fs" />
+    <Compile Include="Wow.fs" />
     <Compile Include="Device.fs" />
   </ItemGroup>
   <ItemGroup>

@@ -1,39 +1,38 @@
 #!/usr/bin/env python3
-"""Build a host-mode (fsc JIT) program that runs the OS AML interpreter
+"""Build an F# Interactive script that runs the OS AML interpreter
 (os/acpi_*.fs) over the given ACPI tables and prints the canonical dump.
 
 usage: gen.py OUT.fsx TABLE.aml [TABLE.aml ...]   (DSDT first)
 env: TRACE=all|dump, DIAG=1 (load errors), EVAL=\\PATH,\\PATH (extra values)
 """
 import os
+from pathlib import Path
 import sys
 
-here = os.path.dirname(os.path.abspath(__file__))
-osdir = os.path.join(here, '..', '..', 'os')
-out = sys.argv[1]
-blobs = [open(f, 'rb').read() for f in sys.argv[2:]]
+here = Path(__file__).resolve().parent
+osdir = here.parent.parent / 'os'
+out, *tables = map(Path, sys.argv[1:])
 offs = []
-data = b''
-for b in blobs:
+data = bytearray()
+for table in tables:
     offs.append(len(data))
-    data += b
-    while len(data) % 8:
-        data += b'\0'
-parts = ['let amlHex = "%s"\n' % data.hex().upper(),
+    data.extend(table.read_bytes())
+    data.extend(b'\0' * (-len(data) % 8))
+parts = ['let amlBytes = System.Convert.FromHexString("%s")\n' % data.hex(),
          'let amlOffs : int64[] = [| %s |]\n' % '; '.join('%dL' % o for o in offs)]
 
 
 def strip(path):
-    lines = open(path).read().split('\n')
+    lines = path.read_text().split('\n')
     return '\n'.join(l for l in lines
                      if not l.startswith('[<AutoOpen>]') and not l.startswith('module ')) + '\n'
 
 
-parts.append(strip(os.path.join(here, 'plat_host.fs')))
+parts.append((here / 'plat_host.fs').read_text())
 for f in ['acpi_obj.fs', 'acpi_field.fs', 'acpi_aml.fs', 'acpi_res.fs', 'acpi_init.fs', 'acpi_dump.fs']:
-    parts.append('// ---- %s\n' % f + strip(os.path.join(osdir, f)))
+    parts.append('\n// ---- %s\n' % f + strip(osdir / f))
 env = os.environ.get
-main = 'initChars ()\ndecodeTables ()\nhsInit 4096\n'
+main = ''
 if env('TRACE') == 'all':
     main += 'aTrace <- 1\n'
 if env('DIAG'):
@@ -46,4 +45,4 @@ for e in (env('EVAL') or '').split(','):
     if e:
         main += 'evalPrint "%s"\n' % e.replace('\\', '\\\\')
 parts.append(main)
-open(out, 'w').write(''.join(parts))
+out.write_text(''.join(parts))

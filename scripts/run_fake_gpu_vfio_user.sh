@@ -2,17 +2,62 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-source "$ROOT/scripts/hostfiles.sh"   # pinned OVMF / firmware / modules (b run)
-OVMF="$OVMF_CODE"
 WORKDIR="${WORKDIR:-$ROOT/fakegpu/runs/fsc-vfio}"
 mkdir -p "$WORKDIR"
+WORKDIR="$(cd "$WORKDIR" && pwd)"
 EFI="$WORKDIR/fsc-fakegpu-vfio-BOOTX64.EFI"
-ESP="$WORKDIR/fsc-fakegpu-vfio-esp"
-SOCK="$(sock_dir "$WORKDIR")/fsc-fakegpu-vfio.sock"   # 108-byte socket path limit
+BUILD_LOG="$WORKDIR/fsc-build.log"
 PROOF="$WORKDIR/fsc-fakegpu-vfio.proof"
 PPM="$WORKDIR/fsc-fakegpu-vfio.ppm"
 LOG="$WORKDIR/fsc-fakegpu-vfio-qemu.log"
 BACKEND_LOG="$WORKDIR/fsc-fakegpu-vfio-backend.log"
+
+# --build-only prepares the workdir's EFI without starting a VM.
+# An explicit source list builds that list, ignoring the canonical EFI pin.
+# SKIP_BUILD=1 explicitly reuses the workdir's EFI.
+build_only=0
+if [[ "${1:-}" = --build-only ]]; then build_only=1; shift; fi
+if [[ "${1:-}" = --files-from && $# -eq 2 ]]; then
+    set -- --files-from "$(realpath -m -- "$2")"
+elif ! (( $# == 0 )) && [[ "${1:-}" != --files || $# -lt 2 ]]; then
+    echo "usage: $0 [--build-only] [--files SOURCE... | --files-from MANIFEST]" >&2
+    exit 2
+fi
+
+prepare_efi() {
+    local image pin=${B_PIN_EFI:-} pin_compiler=${B_PIN_EFI_COMPILER:-}
+    if (( $# == 0 )) && [[ -n "${B_PINNED:-}$pin_compiler$pin" ]]; then
+        [[ "$pin_compiler" = rbt && -s "$pin" ]] || {
+            echo "EFI BUILD FAILED: expected a pinned RBT EFI (B_PIN_EFI=${pin:-unset}, B_PIN_EFI_COMPILER=${pin_compiler:-unset})" >&2
+            return 1
+        }
+        cp "$pin" "$EFI"
+        echo "build service: pinned EFI $pin" | tee "$BUILD_LOG"
+    else
+        image=$(B_ROOT="${B_ROOT:-$ROOT}" "$ROOT/tools/build/b" path efi "$@" 2>"$BUILD_LOG") \
+            && [[ -s "$image" ]] || {
+                echo "EFI BUILD FAILED: RBT (see $BUILD_LOG)" >&2
+                tail -30 "$BUILD_LOG" >&2
+                return 1
+            }
+        cp "$image" "$EFI"
+        echo "build service: RBT EFI $image"
+    fi
+}
+
+cd "$ROOT"
+(( build_only )) || rm -f "$LOG" "$BACKEND_LOG" "$PROOF" "$PPM"
+if [[ "${SKIP_BUILD:-0}" != 1 ]]; then
+    rm -f "$EFI"
+    prepare_efi "$@"
+fi
+[[ -s "$EFI" ]] || { echo "EFI BUILD FAILED: missing $EFI" >&2; exit 1; }
+(( build_only == 0 )) || exit 0
+
+source "$ROOT/scripts/hostfiles.sh"   # pinned OVMF / firmware / modules (b run)
+OVMF="$OVMF_CODE"
+ESP="$WORKDIR/fsc-fakegpu-vfio-esp"
+SOCK="$(sock_dir "$WORKDIR")/fsc-fakegpu-vfio.sock"   # 108-byte socket path limit
 REQUIRE_FLUSH="${REQUIRE_FLUSH:-0}"
 # BACKEND_CMD: backend executable (empty = python3 scripts/fake_gpu_vfio_user.py),
 #   e.g. BACKEND_CMD=fakegpu/Vfu/bin/Release/net10.0/FakeGpu.Vfu (same CLI flags).
@@ -20,13 +65,11 @@ REQUIRE_FLUSH="${REQUIRE_FLUSH:-0}"
 #   virtual eDP, GGTT/plane sniffing) with the flags run_linux_probe.sh uses.
 # TRACE=1 (default): --trace-access --trace-bar-all, TRACE_LIMIT lines.
 # SHARED_MEMORY=1 (default): memfd guest RAM so the backend can DMA-read it.
-# SKIP_BUILD=1: reuse an existing $EFI.
 BACKEND_CMD="${BACKEND_CMD:-}"
 I915="${I915:-1}"
 TRACE="${TRACE:-1}"
 TRACE_LIMIT="${TRACE_LIMIT:-4000}"
 SHARED_MEMORY="${SHARED_MEMORY:-1}"
-SKIP_BUILD="${SKIP_BUILD:-0}"
 # SEED_STATE=FILE: start the model from a saved device state (e.g. the GOP
 #   handoff fakegpu/harness/reference/seed_gop_1024x768.json).
 # DUMP_STATE=FILE: save the device state the OS leaves behind at exit.
@@ -71,10 +114,28 @@ QEMU_RTC="${QEMU_RTC:-}"
 SEED_STATE="${SEED_STATE:-}"
 DUMP_STATE="${DUMP_STATE:-}"
 TIMEOUT="${TIMEOUT:-40}"
+source "$ROOT/scripts/timescale.sh"
+ts_scale TIMEOUT
 SMP="${SMP:-1}"          # guest CPUs (-smp)
 MEMORY_GIVEN="${MEMORY:-}"
 # MACHINE=pc (default, i440fx) | q35 (64G 64-bit PCI hole, ECAM); both OVMF.
 MACHINE="${MACHINE:-pc}"
+# PLATFORM=dg2 selects the discrete model (LMEM_GB optionally sets its LMEM)
+# and implies GPU_BEHIND_RP=1. The topology alone can also be requested:
+# Q35 with the GPU at 01:00.0 behind a root port at GPU_ADDR (default 1c.0).
+PLATFORM="${PLATFORM:-}"
+GPU_BEHIND_RP="${GPU_BEHIND_RP:-0}"
+VM_LMEM_TOUCH=0
+if [[ "$PLATFORM" = dg2 ]]; then
+    GPU_BEHIND_RP=1
+    VM_LMEM_TOUCH=256
+fi
+if [[ "$GPU_BEHIND_RP" = 1 ]]; then
+    [[ "$BACKEND_MODE" = inqemu ]] || { echo "GPU_BEHIND_RP/PLATFORM=dg2 need BACKEND_MODE=inqemu" >&2; exit 2; }
+    MACHINE=q35
+    RP_ADDR="${GPU_ADDR:-1c.0}"
+    if [[ "$RP_ADDR" = 02.0 ]]; then RP_ADDR=1c.0; fi
+fi
 case "$MACHINE" in pc|q35) ;; *) echo "MACHINE must be pc or q35, got '$MACHINE'" >&2; exit 2 ;; esac
 MEMORY="${MEMORY:-256}"
 VENDOR="${VENDOR:-0x8086}"
@@ -83,41 +144,10 @@ VENDOR_DEC=$((VENDOR))
 DEVICE_DEC=$((DEVICE))
 CLASS_DEC=$((0x030000))
 
-cd "$ROOT"
-
-# FSC=/path/to/fsc: compiler executable (default: the repo's prebuilt
-#   bin/Debug/net10.0/fsc; FSC=dotnet-run builds and runs compiler/fsc.fsproj instead).
-FSC="${FSC:-$ROOT/bin/Debug/net10.0/fsc}"
-# OS source list: os/files.txt (single source of truth, compile order)
-mapfile -t OS_FILES < <(bash "$ROOT/scripts/os_files.sh")
-((${#OS_FILES[@]})) || { echo "empty OS file list" >&2; exit 1; }
-# Build service (tools/build/b run): B_PIN_EFI is this file list built by the
-# compiler B_PIN_EFI_FSC; reuse it when FSC is that same compiler.
-if [[ "$SKIP_BUILD" != "1" && -s "${B_PIN_EFI:-}" && -n "${B_PIN_EFI_FSC:-}" && "$FSC" != "dotnet-run" ]] \
-   && [[ "$(realpath -q -- "$FSC" || true)" == "$(realpath -q -- "${B_PIN_EFI_FSC:-}" || true)" ]]; then
-    cp "$B_PIN_EFI" "$EFI"
-    SKIP_BUILD=1
-    echo "build service: pinned EFI $B_PIN_EFI" | tee "$WORKDIR/fsc-build.log"
-fi
-if [[ "$SKIP_BUILD" != "1" ]]; then
-    # fsc writes its prelude to a fixed name in TMPDIR (_prelude.fs):
-    # concurrent builds need private temp dirs.
-    mkdir -p "$WORKDIR/fsc-tmp"
-    export TMPDIR="$WORKDIR/fsc-tmp"
-    if [[ "$FSC" != "dotnet-run" ]]; then
-        "$FSC" --emit-pe "$EFI" "${OS_FILES[@]}" >"$WORKDIR/fsc-build.log" 2>&1 \
-            || { tail -30 "$WORKDIR/fsc-build.log"; exit 1; }
-    else
-        dotnet run --project compiler/fsc.fsproj -- --emit-pe "$EFI" "${OS_FILES[@]}" >"$WORKDIR/fsc-build.log" 2>&1 \
-            || { tail -30 "$WORKDIR/fsc-build.log"; exit 1; }
-    fi
-    tail -1 "$WORKDIR/fsc-build.log"
-fi
-
 rm -rf "$ESP"
 mkdir -p "$ESP/EFI/BOOT"
 cp "$EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
-rm -f "$SOCK" "$PROOF" "$PPM" "$LOG" "$BACKEND_LOG"
+rm -f "$SOCK"
 
 BACKEND_ARGS=(
     --socket "$SOCK"
@@ -181,6 +211,10 @@ if [[ -n "$EXTRA_MODEL_ARGS" ]]; then
     # shellcheck disable=SC2206
     BACKEND_ARGS+=($EXTRA_MODEL_ARGS)
 fi
+if [[ "$PLATFORM" = dg2 ]]; then
+    BACKEND_ARGS+=(--platform dg2)
+    if [[ -n "${LMEM_GB:-}" ]]; then BACKEND_ARGS+=(--lmem-gb "$LMEM_GB"); fi
+fi
 if [[ "$HW_LINT" = "1" ]]; then
     BACKEND_ARGS+=(--hw-lint)
 fi
@@ -219,6 +253,9 @@ fi
 if [[ "$MACHINE" = "q35" ]]; then
     QEMU_EXTRA_ARGS+=(-machine q35 -global q35-pcihost.pci-hole64-size=64G)
 fi
+if [[ "$GPU_BEHIND_RP" = 1 ]]; then
+    QEMU_EXTRA_ARGS+=(-device "pcie-root-port,id=rp0,bus=pcie.0,chassis=1,slot=1,addr=$RP_ADDR")
+fi
 if [[ -n "${FW_CFG:-}" ]]; then
     IFS=';' read -ra fw_items <<<"$FW_CFG"
     for fw_item in "${fw_items[@]}"; do QEMU_EXTRA_ARGS+=(-fw_cfg "$fw_item"); done
@@ -226,7 +263,9 @@ fi
 
 # Host-wide VM run slot: wait here (before any timer starts) until one of the
 # shared slots is free; held until this shell exits.  `tools/build/b status --vm`.
-if [[ -x "$ROOT/tools/build/b" ]]; then "$ROOT/tools/build/b" vm hold --pid "$BASHPID" --mem "${MEMORY:-1024}" --max "$TIMEOUT" --tag "run_fake_gpu_vfio_user $WORKDIR" || true; fi
+vm_mem="$MEMORY"
+if (( VM_LMEM_TOUCH > 0 )); then vm_mem=$(( MEMORY + VM_LMEM_TOUCH )); fi
+if [[ -x "$ROOT/tools/build/b" ]]; then "$ROOT/tools/build/b" vm hold --pid "$BASHPID" --mem "$vm_mem" --max "$TIMEOUT" --tag "run_fake_gpu_vfio_user $WORKDIR" || true; fi
 if [[ "$BACKEND_MODE" = "inqemu" ]]; then
     QEMU_BIN="${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
     MODEL_SO="${MODEL_SO:-$ROOT/fakegpu/Native/bin/Release/net10.0/linux-x64/publish/libfakegpu_model.so}"
@@ -241,13 +280,13 @@ if [[ "$BACKEND_MODE" = "inqemu" ]]; then
         if [[ "$a" = "--socket" ]]; then skip=1; continue; fi
         MODEL_ARGV+=("$a")
     done
-    # Like a real iGPU: slot 00:02.0 (GPU_ADDR, "" = QEMU's choice), no
-    # expansion ROM BAR.
+    # An iGPU stays at 00:02.0 by default; a discrete GPU uses the root port.
     DEVICE_JSON=$(python3 -I -c '
 import json, sys
 d = {"driver": "fsc-intel-gpu", "model": sys.argv[1], "args": sys.argv[2], "romfile": ""}
-if sys.argv[3]: d["addr"] = sys.argv[3]
-print(json.dumps(d))' "$MODEL_SO" "${MODEL_ARGV[*]}" "${GPU_ADDR-02.0}")
+if sys.argv[4] == "1": d.update(bus="rp0", addr="00.0", express="on")
+elif sys.argv[3]: d["addr"] = sys.argv[3]
+print(json.dumps(d))' "$MODEL_SO" "${MODEL_ARGV[*]}" "${GPU_ADDR-02.0}" "$GPU_BEHIND_RP")
     BACKEND_PID=
 else
     QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
@@ -285,7 +324,7 @@ QEMU_CMD=(
 )
 # DONE_RE=ERE: stop QEMU (SIGTERM: the model still dumps state and logs its
 # PASS/FAIL line) DONE_GRACE (2) s after the serial log matches it; TIMEOUT
-# is then only a backstop.  E.g. '\[fsc\] Ready\.|KERNEL PANIC'.
+# is then only a backstop.  E.g. '\[RBT\] dispatch|KERNEL PANIC'.
 QEMU_CMD+=(-pidfile "$WORKDIR/qemu.pid")
 rm -f "$WORKDIR/qemu.pid"
 WATCH_PID=

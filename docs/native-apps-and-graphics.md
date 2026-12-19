@@ -1,0 +1,69 @@
+# Native F# applications and recursive graphics
+
+This is an experiment, not a stable application ABI. The unit to share is an immutable **implementation**, not a live instance. Run the same implementation with a fresh heap and a different set of connections. A service can be a library call inside the instance or a port to a separate worker. Knowing its record layout or its numeric slot doesn't supply an endpoint.
+
+## Results on QEMU/KVM
+
+- Linked EFI `98cd73309ec0cd42a79d`: both workers and the replacement reached RVA `0x7d9663` inside `AppProbe_application` starting at `0x7d95fb`. All three retained 1,051,144 live bytes each after collection in 8 MiB heap windows. The 20-column layout had 20,480 rows (digest 3574873); 32 columns had 14,336 (7207245). The restart reproduced the first digest. All matched the .NET reference.
+- Two levels of composition passed. A 160×120 client inside a 320×240 parent reached the 1024×768 outer display. Both QMP software scanout and the actual SDL GL window passed RGB region checks. In both runs a subsequent QMP `a` key reached the leaf. Stale surfaces, missing and undersized grants, and cross-lane submissions were rejected. The previous frame reference was released. The existing native compositor test also passed with 600/600 console lines.
+- VirGL capset 1, version 1, submitted the draw and completed fenced readback. The old query opcode `0x107` meant detach backing; capability discovery requires `0x108`. Context-zero fence completions on this backend use 32-bit cookies; arbitrary 64-bit cycle counters timed out. The experiment uses one synchronous outstanding operation. No physical GPU, arbitrary shader interface, zero-copy presentation, nested pointer test or throughput claim.
+
+## Capability and shared image experiment
+
+Run `scripts/test_box.sh` on a KVM host with the sibling renderer checkout, or supply `OS_KVM_BOX` pointing to an already packaged blend image. `OS_KVM_BOX_WASM` optionally adds the scalar `wasm.fold` sample. Boot media is trusted compiler output, **not** an upload interface for arbitrary native code.
+
+The caller gets a root environment, not the names of globally reachable servers. It can enumerate services, resolve `modules`, and discover method names, numeric IDs and argument/result kinds. A registry can offer `load` (an image grant for local calls) or `open` (an object). Passing an idle client connection moves the route to the recipient. Returning a wrapper instead keeps calls at the wrapper; its caller cannot query through it to the original object. The restricted environment omits storage and exposes only `open` for the renderer.
+
+Calls are synchronous, one outstanding per connection. Scalars travel in the ring. Larger data travels by frozen, reference-counted grants; input bytes are borrowed during a call. Release returned buffers, images and remote references when finished. Closing the root closes the connection. This experiment does not implement promise pipelining, automatic distributed garbage collection or a general managed-code loader.
+
+For the interactive test, run `scripts/test_render_probe.sh` with `GL=0`, a pinned EFI and `RENDER_BOX` set to either the F# blend image or `wasm-blend.rbx` from `user/wasm/test.sh`. The leaf loads `rbt.renderer` through its supplied environment, disconnects from the registry and uses the image when **Tint** is clicked. Without `RENDER_BOX` the software probe uses the built-in blend function.
+
+## Native desktop and Dinah
+
+With a pinned EFI, run `GL=0 NATIVE_APPS=1 bash scripts/test_render_probe.sh`. This opens four independent native clients. Draw on the image, press Z/Y to undo/redo, turn PDF pages with Left/Right and fit width with 0, or edit the F# scratch buffer with Ctrl+Z undo. In Wasm Lights, click a tile or press Space to toggle lights; R resets the board. Edits are in memory. These are ports of application features, not the complete desktop executables.
+
+The viewer uses pages 10, 16 and 17 of *The Jungle* (1920), rendered on the host by `rbt-pdf/tools/PdfPack`. The command in `Program.fs` generates `PdfPages.fs` and its companion `PdfPages.rbp`. Keep them together. `PDF_PACK` overrides the path to the packed document for a remote VM. The guest resamples the pages; it does not parse a PDF file.
+
+Run `bash scripts/test_dinah.sh` with the sibling Dinah and renderer checkouts, or supply `OS_KVM_DINAH` pointing to the `dinah.elf`, `counters.dnu` and `blend.rbx` produced by `user/dinah/build.sh`. The ring-3 VM reads the compiled unit on stdin. It resolves `modules` from its environment and discovers method signatures by name. `open("counter")` creates a managed F# object in the provider's heap; `load("counter")` is denied. The renderer supports both `open` (another worker) and `load` (a local scalar call in the VM host, not a native pointer in ring 3). Releasing the registry does not release either result.
+
+Dinah's signed 63-bit payload and `status()` are separate: `-1` is a valid result. The unit checks that cached methods continue working across F# collections and more than one table's worth of released handles, then compares both renderer paths before printing `42`.
+
+The box test also runs a translated Wasm component with one private 64 KiB memory and an imported blend operation. It checks both a local implementation and a wrapped remote one, including whether a bounds trap happens before or after the call.
+
+## Running the application without .NET
+
+`os/app_probe.fs` uses the pinned `rbt-compiler` native frontend and the same static image as the OS. `tools/build/b` runs the compiler and `osimg` on the development machine. There is no CLR, FSI, .NET callback process or browser JIT in the running workload. The .NET differential check runs on the host **after** QEMU exits.
+
+The supervisor creates two fresh application instances and wires each to its own viewport service. The service computes the available content width. The worker parses 8,192 paragraphs drawn from four source lines, computes line breaks, builds a topic index and maintains independent search cursors. Each worker roots its own catalog and forces collection between queries. The caller checks offsets and row spans, retires one instance, continues searching on the other, launches a replacement and checks both cursor reset and stale-channel rejection. The host recomputes the full layout digest at both widths and after restart. This exercises a large live graph, **not** a large library dependency graph.
+
+A matching closure slot can identify a compiler-generated adapter rather than the app itself. Instead, the supervisor supplies an x86-64 test instrument that returns its caller's continuation PC. Each worker samples the same call site inside the application. Only the image-relative offset travels over IPC. The harness checks that it falls in the single application implementation in the linked EFI's `image.map`. The native actors are trusted, in the same address space; private heaps are not hardware isolation.
+
+### Moving an existing split application
+
+1. Keep one source corpus. Start at a deterministic input-to-output boundary, for example document bytes and viewport in, display list out. Compile it under .NET for comparison and under `rbtc --kernel` for execution. Include the app's complete transitive source set, not a CLR assembly or a snapshot containing managed callbacks. Count unsupported lowerings and unresolved runtime imports separately; require a successful native link.
+2. Move startup, host APIs and callbacks to explicit adapters. Pass the worker endpoint tickets and plain configuration before publication. Construct mutable objects, subscriptions and caches in the destination heap. Give children narrower or wrapped ports for bytes, fonts, clocks, rendering and windows. No global import resolver, default filesystem or process-wide catalog. Reject application-defined intrinsics and shared mutable statics; the current trusted build does not enforce that policy.
+3. Run small allocation-heavy cases before growing the corpus. Budget for header, roots, cleaners and **two** semispaces. The runtime reserves additional space for the literal data it still copies per heap. Keep large documents, fonts and tables out of generated F# literals. Strings, exceptions, generic containers and .NET library calls need actual lowering and runtime coverage, not just successful F# typechecking.
+4. Use the existing image first. Separate distribution is a later linker/runtime step: package RX text, read-only constants and GC maps, with private imports, mutable state and heap-local literals. Link once per compatible image set, never patch a shared page per instance. Use context-relative data for co-resident actors; a fixed virtual address for private imports works only across distinct address spaces. Verify that two *different* apps referencing the same package share the same implementation before claiming dynamic library support.
+
+The older `user/components/operator.fsx` experiment accepts one text page with no relocations, data or runtime helpers. It is not a general F# loader. The sibling compiler's `docs/SHARED-CODE-IMAGE.md` is relevant to separating imports from immutable code, but its Linux snapshot mapping and .NET delegates are not the native OS path.
+
+### Reproduction
+
+Run from the composed tree with KVM. The application check uses `image.map` beside the EFI. The 2D control uses pinned QEMU. For VirGL the pinned build here lacks the GL device, so the test explicitly selects stock QEMU, an isolated Xvfb display and Mesa software GL. This checks the command path, not physical GPU acceleration or performance. The SDL capture checks the visible window instead of assuming a GL texture is mirrored into QEMU's software screendump.
+
+```sh
+B_PINS='efi qemu nonative' tools/build/b run bash scripts/test_app_probe.sh
+GL=0 B_PINS='efi qemu nonative' tools/build/b run bash scripts/test_render_probe.sh
+GL=1 GL_DISPLAY=sdl,gl=on QEMU_BIN=/usr/bin/qemu-system-x86_64 \
+  B_PINS='efi nonative' tools/build/b run bash scripts/test_render_probe.sh
+```
+
+## Display and rendering are different grants
+
+The root display worker owns VirtIO queues and scanout. A child compositor receives only a parent window port and its own client lanes. Both run `gpuRun` in `os/gpu_comp.fs`: the same surface ownership, configure serials, retained frames, focus, hit testing, window decorations and event loop. The child targets a private drawing buffer; its output is an ordinary typed `CompSurfPresent` to the parent. It receives the parent's surface-local events, not a second PS/2 device. Its clients need not know that it is nested. The child gets no display discovery, brightness, capture, native input or GPU submission endpoint. This is a wiring property, not confinement against arbitrary ring-0 code.
+
+The application holds two XRGB buffers. A present grants a separate reference to the receiving process. The application writes again only when it is the sole holder. The parent-facing compositor also rotates snapshots so that the parent never reads a buffer while the child redraws it. The child does not resolve device-global fence numbers. Its parent backing is fixed size in this experiment; there is no claim of a zero-copy or dynamically scaled hierarchy.
+
+A separate render lane authorizes one bounded VirGL operation. The driver constructs the command stream, owns resource IDs, creates a private context, binds a texture and a vertex buffer, submits shaders and a draw, waits for the matching fence, then transfers back into driver-owned DMA storage. Only completed bytes are copied to the granted output. The app presents that output through the child, not directly to scanout. The CPU depth reference draws two intersecting triangles in opposite orders; the VirGL workload draws a **different**, single triangle. The CPU reference is not evidence of GPU depth testing.
+
+For general 3D, extend this seam with per-connection resource slots and generations, typed create/upload/draw and present operations, explicit byte ranges and formats, and completion and release events. Keep GPU virtual addresses, page tables and native commands inside the driver. Delegate a read-only completed image plus an acquire fence to a compositor; return a release fence before reuse. A nested compositor can pass that grant onward or compose into a new texture. Avoid CPU readback when producer and consumer share a device; keep an explicit copy path for other devices. Bound in-flight buffers and retire outstanding DMA before recycling pages after client death.

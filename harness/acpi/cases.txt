@@ -7,3 +7,4 @@ ops2 ops2.aml
 touchpad_gpio q35.dsdt slot15.aml tp_gpio.aml
 touchpad_apic q35.dsdt slot15.aml tp_apic.aml
 ec q35.dsdt ec.aml
+cpu q35.dsdt cpu.aml

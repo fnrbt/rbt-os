@@ -1,0 +1,1327 @@
+[<AutoOpen>]
+module Iwl
+
+// ============================================================================
+// Intel Wi-Fi 6E AX211 (CNVi 8086:51F0 ADL-P / 8086:7AF0 ADL-S, MAC SO + CRF
+// GF) driver proc (track WF).  Programming follows Linux iwlwifi (pcie/
+// ctxt-info-v2.c, pcie/gen1_2/*.c, mvm/*.c) for the firmware image
+// iwlwifi-so-a0-gf-a0-89.ucode (its CMD_VERSIONS table fixes the command
+// layouts used below).
+//
+// One proc owns the device: PCI/MMIO, DMA rings, firmware boot (context info
+// v2: IML + DRAM sections + PNVM), the MVM host commands, the TX/RX data
+// path and 802.3 <-> 802.11 conversion.  It talks to nobody except through
+// rings: the wlan proc (os/wifi.fs hw-ops / events) and, once N2's netdev
+// lands, the network stack.  Every DMA area is pageAlloc memory owned by this
+// proc; frames in flight are bufs.
+// int32-clean (os/addr.fs): BAR = MmioBase, DMA areas = KPtr (identity-mapped, programmed
+// as DmaAddr), ring items / buf handles stay int until M6.
+// ============================================================================
+
+// ---------------------------------------------------------------- CSR
+let csrHwIfConfig = 0x000
+let csrInt = 0x008
+let csrIntMask = 0x00c
+let csrFhIntStatus = 0x010
+let csrReset = 0x020
+let csrGpCntrl = 0x024
+let csrHwRev = 0x028
+let csrUcodeGp1Clr = 0x05c
+let csrMacShadowCtrl = 0x0a8
+let csrCtxtInfoAddr = 0x118
+let csrImlDataAddr = 0x120
+let csrImlSize = 0x128
+let csrMacOtp0 = 0x380
+let csrMacOtp1 = 0x384
+let csrPrphWaddr = 0x444
+let csrPrphRaddr = 0x448
+let csrPrphWdat = 0x44c
+let csrPrphRdat = 0x450
+let csrWrptr = 0x460
+let csrRfhQ0Widx = 0x1C80
+// GP_CNTRL bits
+let gpMacClockReady = 1
+let gpInitDone = 4
+let gpMacAccessReq = 8
+let gpRfKillSw = 1 <<< 27
+// CSR_INT bits (MSI / INTx mode)
+let intAlive = 1
+let intWakeup = 2
+let intSwRx = 8
+let intCtKill = 0x40
+let intRfKill = 0x80
+let intSwErr = 1 <<< 25
+let intFhTx = 1 <<< 27
+let intHwErr = 1 <<< 29
+let intFhRx = 1 <<< 31
+let iwlIntMask = intAlive ||| intWakeup ||| intSwRx ||| intCtKill ||| intRfKill ||| intSwErr ||| intFhTx ||| intHwErr ||| intFhRx
+// PRPH (UMAC, AX210 family: mask 0xFFFFFF)
+let prphUmac = 0x300000
+let prphCpuInitRun = 0xA05C44 + prphUmac
+let prphDoorbellIsr6 = 0xA05C04 + prphUmac
+let doorbellPnvm = 1 <<< 20
+
+// ---------------------------------------------------------------- firmware ids
+let grpLong = 1
+let grpSystem = 2
+let grpMacConf = 3
+let grpPhyOps = 4
+let grpDataPath = 5
+let grpRegNvm = 0xc
+
+// ---------------------------------------------------------------- sizes
+let iwlRxN = 256                  // RX queue 0 entries (mcr_size = 8)
+let iwlRxLog = 8
+let iwlCmdN = 32                  // command queue TFDs (mtr_size = log2 - 3 = 2)
+let iwlTxN = 256                  // data TX queue TFDs (cb_size = 5)
+let iwlTfdBytes = 256
+
+// ---------------------------------------------------------------- state (driver proc only)
+type IwlState = {
+    Ports: WfDriverPorts
+    mutable StationAttached: bool
+    mutable TxQuarantined: bool
+    mutable MacLo: int
+    mutable MacHi: int
+    mutable HwRev: int
+    mutable FwBuf: int
+    mutable SecTab: KPtr
+    mutable SecCount: int
+    mutable ImlAddr: KPtr
+    mutable ImlLen: int
+    mutable PhySku: int
+    mutable PnvmBuf: int
+    mutable SkuA: int
+    mutable SkuB: int
+    mutable SkuC: int
+    mutable Ctxt: KPtr
+    mutable PrphInfo: KPtr
+    mutable Scratch: KPtr
+    mutable Iml: KPtr
+    mutable PnvmDma: KPtr
+    mutable RxFree: KPtr
+    mutable RxUsed: KPtr
+    mutable RxStts: KPtr
+    mutable RbTab: KPtr
+    mutable RxRead: int
+    mutable RxWrite: int
+    mutable CmdTfd: KPtr
+    mutable CmdBufs: KPtr
+    mutable CmdPtr: int
+    mutable CmdScratch: KPtr
+    mutable Resp: KPtr
+    mutable RespLen: int
+    mutable RespSeq: int
+    mutable TxQid: int
+    mutable TxTfd: KPtr
+    mutable TxBc: KPtr
+    mutable TxHdr: KPtr
+    mutable TxSlotBuf: KPtr
+    mutable TxPtr: int
+    mutable TxInFlight: int
+    mutable TxSeqCtl: int
+    mutable Alive: int
+    mutable PnvmDone: int
+    mutable InitDone: int
+    mutable Scanning: int
+    mutable ScanUid: int
+    mutable ScanCookie: int
+    mutable ScanStatus: int
+    mutable SessionStarted: int
+    mutable Errors: int
+    mutable Irqs: int
+    mutable RxPkts: int
+    mutable Rfkill: int
+    mutable LinkUp: int
+    mutable Assoc: int
+    mutable BssidLo: int
+    mutable BssidHi: int
+    mutable Chan: int
+    mutable Band: int
+    mutable Ptk: int
+    mutable Port: int
+    mutable NdTx: int
+    mutable NdRx: int
+    mutable NdCtl: int
+    mutable NdEvt: int
+    mutable CmdVerTab: KPtr
+    mutable CmdVerLen: int
+    mutable RxData: int
+    mutable RxDrop: int
+    mutable RxEapolN: int
+    mutable TxOk: int
+    mutable TxFail: int
+    mutable TxDrop: int
+    mutable PendH: int
+}
+
+let private newIwlState (ports: WfDriverPorts) =
+    {
+      Ports = ports
+      StationAttached = true
+      TxQuarantined = false
+      MacLo = 0
+      MacHi = 0
+      HwRev = 0
+      FwBuf = 0
+      SecTab = kptrNull
+      SecCount = 0
+      ImlAddr = kptrNull
+      ImlLen = 0
+      PhySku = 0
+      PnvmBuf = 0
+      SkuA = 0
+      SkuB = 0
+      SkuC = 0
+      Ctxt = kptrNull
+      PrphInfo = kptrNull
+      Scratch = kptrNull
+      Iml = kptrNull
+      PnvmDma = kptrNull
+      RxFree = kptrNull
+      RxUsed = kptrNull
+      RxStts = kptrNull
+      RbTab = kptrNull
+      RxRead = 0
+      RxWrite = 0
+      CmdTfd = kptrNull
+      CmdBufs = kptrNull
+      CmdPtr = 0
+      CmdScratch = kptrNull
+      Resp = kptrNull
+      RespLen = 0
+      RespSeq = -1
+      TxQid = 0
+      TxTfd = kptrNull
+      TxBc = kptrNull
+      TxHdr = kptrNull
+      TxSlotBuf = kptrNull
+      TxPtr = 0
+      TxInFlight = 0
+      TxSeqCtl = 0
+      Alive = 0
+      PnvmDone = 0
+      InitDone = 0
+      Scanning = 0
+      ScanUid = 0
+      ScanCookie = 0
+      ScanStatus = 0
+      SessionStarted = 0
+      Errors = 0
+      Irqs = 0
+      RxPkts = 0
+      Rfkill = 0
+      LinkUp = 0
+      Assoc = 0
+      BssidLo = 0
+      BssidHi = 0
+      Chan = 0
+      Band = 0
+      Ptk = 0
+      Port = 0
+      NdTx = 0
+      NdRx = 0
+      NdCtl = 0
+      NdEvt = 0
+      CmdVerTab = kptrNull
+      CmdVerLen = 0
+      RxData = 0
+      RxDrop = 0
+      RxEapolN = 0
+      TxOk = 0
+      TxFail = 0
+      TxDrop = 0
+      PendH = 0
+    }
+
+// firmware image
+// DMA
+// TX data queue
+// firmware state
+// connection
+// rings
+
+let iwlTag () = putS "[IWL] "
+
+// ---------------------------------------------------------------- MMIO
+let iwlR (state0: IwlState) (off: int) = mmioRd32 state0.Ports.Radio.Bar off
+let iwlW (state0: IwlState) (off: int) (v: int) = mmioWr32 state0.Ports.Radio.Bar off v
+let iwlW64 (state0: IwlState) (off: int) (d: DmaAddr) =
+    iwlW state0 off (dmaLo32 d)
+    iwlW state0 (off + 4) (dmaHi32 d)
+/// a DMA address field (64-bit) in a host structure
+let iwlDmaPut (k: KPtr) (o: int) (p: KPtr) = kWr64 k ((o) * 1<bytes>) (dmaRaw (dmaOfKva p))
+let iwlSetBit (state0: IwlState) (off: int) (m: int) = iwlW state0 off (iwlR state0 off ||| m)
+let iwlClrBit (state0: IwlState) (off: int) (m: int) = iwlW state0 off (iwlR state0 off &&& ~~~m)
+
+// Poll (off & mask) = want for up to us microseconds; 1 = ok
+let iwlPoll (state0: IwlState) (off: int) (mask: int) (want: int) (us: int) =
+    let mutable ok = 0
+    let mutable t = 0
+    while ok = 0 && t < us do
+        if (iwlR state0 off &&& mask) = want then ok <- 1
+        else
+            delayUs 10
+            t <- t + 10
+    if (iwlR state0 off &&& mask) = want then 1 else ok
+
+// NIC access (iwl_trans_grab_nic_access): MAC_ACCESS_REQ + clock ready
+let iwlGrab (state0: IwlState) =
+    iwlSetBit state0 csrGpCntrl gpMacAccessReq
+    iwlPoll state0 csrGpCntrl gpMacClockReady gpMacClockReady 20000
+let iwlRelease (state0: IwlState) = iwlClrBit state0 csrGpCntrl gpMacAccessReq
+
+let iwlPrphW (state0: IwlState) (addr: int) (v: int) =
+    let _ = iwlGrab state0
+    iwlW state0 csrPrphWaddr ((addr &&& 0xFFFFFF) ||| (3 <<< 24))
+    iwlW state0 csrPrphWdat v
+    iwlRelease state0
+
+let iwlPrphR (state0: IwlState) (addr: int) =
+    let _ = iwlGrab state0
+    iwlW state0 csrPrphRaddr ((addr &&& 0xFFFFFF) ||| (3 <<< 24))
+    let v = iwlR state0 csrPrphRdat
+    iwlRelease state0
+    v
+
+// ---------------------------------------------------------------- memory
+let iwlDma (bytes: int) : KPtr =
+    dmaBufK (dmaPages (((bytes + 4095) / 4096) * 1<pages>))
+
+// ---------------------------------------------------------------- firmware image
+let iwlSecAddr (state0: IwlState) (i: int) : KPtr = kRdPtr state0.SecTab ((i * 16) * 1<bytes>)
+let iwlSecLen (state0: IwlState) (i: int) = int (kRd64 state0.SecTab ((i * 16 + 8) * 1<bytes>))
+let iwlSepLmac = (0xFFFF <<< 16) ||| 0xCCCC
+let iwlSepPaging = (0xAAAA <<< 16) ||| 0xBBBB
+
+// Parse the TLV image: SEC_RT sections, IML, PHY SKU.  1 = ok.
+// FW_CMD_VERSIONS (TLV 48): {cmd, group, cmd_ver, notif_ver} entries
+let iwlCmdVer (state0: IwlState) (grp: int) (cmd: int) (dflt: int) =
+    let mutable v = dflt
+    let mutable i = 0
+    while i + 4 <= state0.CmdVerLen do
+        if kRd8 state0.CmdVerTab ((i) * 1<bytes>) = cmd && kRd8 state0.CmdVerTab ((i + 1) * 1<bytes>) = grp then v <- kRd8 state0.CmdVerTab ((i + 2) * 1<bytes>)
+        i <- i + 4
+    v
+
+let iwlParseUcode (state0: IwlState) (h: int) =
+    let bp = bufAddrK (bufH h)
+    let size = bufLen h
+    if size < 88 || kRd32 bp 0<bytes> <> 0 || kRd32 bp 4<bytes> <> 0x0a4c5749 then 0
+    else
+        state0.SecTab <- iwlDma 4096
+        let mutable off = 88
+        while off + 8 <= size do
+            let t = kRd32 bp ((off) * 1<bytes>)
+            let l = kRd32 bp ((off + 4) * 1<bytes>)
+            let d = kAdd bp ((off + 8) * 1<bytes>)
+            if t = 19 && state0.SecCount < 250 then
+                let so = kRd32 d 0<bytes>
+                kWrPtr state0.SecTab ((state0.SecCount * 16) * 1<bytes>) (kAdd d 4<bytes>)
+                kWr64 state0.SecTab ((state0.SecCount * 16 + 8) * 1<bytes>) (int64 (if so = iwlSepLmac || so = iwlSepPaging then -1 else l - 4))
+                state0.SecCount <- state0.SecCount + 1
+            if t = 52 then
+                state0.ImlAddr <- d
+                state0.ImlLen <- l
+            if t = 23 then state0.PhySku <- kRd32 d 0<bytes>
+            if t = 48 then
+                state0.CmdVerTab <- d
+                state0.CmdVerLen <- l
+            off <- off + 8 + ((l + 3) &&& ~~~3)
+        if state0.SecCount > 0 && state0.ImlLen > 0 then 1 else 0
+
+// Copy sections [from, first separator) into their own DMA chunks; their
+// addresses go to the dram array at scratch + arrOff.  Returns the index
+// after the separator.
+let iwlPlaceSections (state0: IwlState) (from: int) (arrOff: int) =
+    let mutable i = from
+    let mutable n = 0
+    let mutable fin = 0
+    while fin = 0 && i < state0.SecCount do
+        let len = iwlSecLen state0 i
+        if len < 0 then fin <- 1
+        else
+            let p = iwlDma len
+            kCopy p (iwlSecAddr state0 i) ((len) * 1<bytes>)
+            iwlDmaPut state0.Scratch (arrOff + 8 * n) p
+            n <- n + 1
+        i <- i + 1
+    iwlTag ()
+    putS "dram "
+    putd n
+    putS " sections at scratch+"
+    putd arrOff
+    nl ()
+    i
+
+// ---------------------------------------------------------------- RX queue 0
+let iwlRbAddr (state0: IwlState) (rbid: int) : KPtr = kRdPtr state0.RbTab ((((rbid - 1) * 8)) * 1<bytes>)
+
+// Post free RBD for rbid at the next free slot
+let iwlRxPost (state0: IwlState) (rbid: int) =
+    let e = kAdd state0.RxFree ((((state0.RxWrite &&& (iwlRxN - 1)) * 16)) * 1<bytes>)
+    kWr64 e 0<bytes> (int64 rbid)
+    iwlDmaPut e 8 (iwlRbAddr state0 rbid)
+    state0.RxWrite <- state0.RxWrite + 1
+
+let iwlRxKick (state0: IwlState) = iwlW state0 csrRfhQ0Widx ((state0.RxWrite &&& (iwlRxN - 1)) &&& ~~~7)
+
+let iwlRxAlloc (state0: IwlState) =
+    state0.RxFree <- iwlDma (iwlRxN * 16)
+    state0.RxUsed <- iwlDma (iwlRxN * 32)
+    state0.RxStts <- iwlDma 4096
+    state0.RbTab <- iwlDma 4096
+    let mutable i = 0
+    while i < iwlRxN do
+        let rb = pageAllocK ()
+        kWrPtr state0.RbTab ((i * 8) * 1<bytes>) rb
+        i <- i + 1
+    // stock all but 8 entries (the ring keeps one write group free)
+    state0.RxWrite <- 0
+    state0.RxRead <- 0
+    i <- 1
+    while i <= iwlRxN - 8 do
+        iwlRxPost state0 i
+        i <- i + 1
+
+// ---------------------------------------------------------------- command queue
+let iwlCmdAlloc (state0: IwlState) =
+    state0.CmdTfd <- iwlDma (iwlCmdN * iwlTfdBytes)
+    state0.CmdBufs <- iwlDma (iwlCmdN * 4096)
+    state0.CmdScratch <- iwlDma 4096
+    state0.Resp <- iwlDma 4096
+    state0.CmdPtr <- 0
+
+// Write a TFD: tbs as (addr, len) pairs from a little table
+let iwlTfdSet (tfd: KPtr) (n: int) =
+    kZero tfd ((iwlTfdBytes) * 1<bytes>)
+    kWr16 tfd 0<bytes> n
+
+let iwlTfdTb (tfd: KPtr) (i: int) (buf: KPtr) (len: int) =
+    let o = 2 + i * 10
+    let a = dmaOfKva buf
+    kWr16 tfd ((o) * 1<bytes>) len
+    kWr32 tfd ((o + 2) * 1<bytes>) (dmaLo32 a)
+    kWr32 tfd ((o + 6) * 1<bytes>) (dmaHi32 a)
+
+// Enqueue a host command (wide header) from iwlCmdScratch; returns its seq
+let iwlCmdSend (state0: IwlState) (grp: int) (cmd: int) (len: int) =
+    let slot = state0.CmdPtr &&& (iwlCmdN - 1)
+    let b = kAdd state0.CmdBufs ((slot * 4096) * 1<bytes>)
+    kWr8 b 0<bytes> cmd
+    kWr8 b 1<bytes> grp
+    kWr16 b 2<bytes> slot
+    kWr16 b 4<bytes> len
+    kWr8 b 6<bytes> 0
+    kWr8 b 7<bytes> 0
+    kCopy (kAdd b 8<bytes>) state0.CmdScratch ((len) * 1<bytes>)
+    let total = 8 + len
+    let tfd = kAdd state0.CmdTfd ((slot * iwlTfdBytes) * 1<bytes>)
+    if total > 20 then
+        iwlTfdSet tfd 2
+        iwlTfdTb tfd 0 b 20
+        iwlTfdTb tfd 1 (kAdd b 20<bytes>) (total - 20)
+    else
+        iwlTfdSet tfd 1
+        iwlTfdTb tfd 0 b total
+    // The hardware cursor is 16-bit; only the descriptor index wraps at the ring size.
+    state0.CmdPtr <- (state0.CmdPtr + 1) &&& 0xFFFF
+    state0.RespSeq <- -1
+    iwlW state0 csrWrptr state0.CmdPtr
+    slot
+
+// Clear the scratch payload area
+let iwlCmdBegin (state0: IwlState) = kZero state0.CmdScratch 2048<bytes>
+let iwlP32 (state0: IwlState) (o: int) (v: int) = kWr32 state0.CmdScratch ((o) * 1<bytes>) v
+let iwlP16 (state0: IwlState) (o: int) (v: int) = kWr16 state0.CmdScratch ((o) * 1<bytes>) v
+let iwlP8 (state0: IwlState) (o: int) (v: int) = kWr8 state0.CmdScratch ((o) * 1<bytes>) v
+let iwlPMac (state0: IwlState) (o: int) (lo: int) (hi: int) = macPut (kAdd state0.CmdScratch ((o) * 1<bytes>)) lo hi
+let iwlPMemcpy (state0: IwlState) (o: int) (src: KPtr) (n: int) = kCopy (kAdd state0.CmdScratch ((o) * 1<bytes>)) src ((n) * 1<bytes>)
+
+// ---------------------------------------------------------------- error report
+let iwlFail (state0: IwlState) (what: string) =
+    state0.Errors <- state0.Errors + 1
+    iwlTag ()
+    putS "ERROR: "
+    putS what
+    nl ()
+
+// ---------------------------------------------------------------- RX: frames to wlan / stack
+let iwlBandOf (phyBand: int) = if phyBand = 1 then wfBand2 elif phyBand = 2 then wfBand6 else wfBand5
+
+let iwlRxMgmt (state0: IwlState) (f: KPtr) (len: int) (band: int) (chan: int) (rssi: int) (status: int) =
+    let prot = kRd8 f 1<bytes> &&& 0x40 <> 0
+    let group = kRd8 f 4<bytes> &&& 1 <> 0
+    let dec = status &&& 0x800 <> 0
+    if state0.StationAttached && (not prot || group || dec) then
+        let skip = if prot && not group then 8 else 0
+        let flen = len - skip
+        if flen >= 24 then
+            let h = wfMsgAlloc wfkRxMgmt flen
+            if h > 0 then
+                let t = wfTailAddr h
+                kCopy t f 24<bytes>
+                kCopy (kAdd t 24<bytes>) (kAdd f ((24 + skip) * 1<bytes>)) ((flen - 24) * 1<bytes>)
+                if skip <> 0 then kWr8 t 1<bytes> (kRd8 t 1<bytes> &&& ~~~0x40)
+                let mutable m = kStruct<WfRxMgmt> (wfBody h)
+                m.band <- band
+                m.chan <- chan
+                m.rssi <- rssi
+                m.len <- flen
+                m.flags <- if dec then 1 else 0
+                wfSend state0.Ports.Events h |> ignore
+
+// Data frame from the AP (FromDS): to an 802.3 frame (DA = A1, SA = A3)
+let iwlRxDataFrame (state0: IwlState) (f: KPtr) (len: int) (status: int) =
+    let fc = kRd8 f 0<bytes>
+    let fc1 = kRd8 f 1<bytes>
+    let sub = (fc >>> 4) &&& 0xF
+    let hl0 = if (fc1 &&& 3) = 3 then 30 else 24
+    let hl = if sub &&& 8 <> 0 then hl0 + 2 else hl0
+    let prot = fc1 &&& 0x40
+    let dec = if status &&& 0x800 <> 0 then 1 else 0
+    if sub &&& 4 <> 0 then ()
+    elif (fc1 &&& 3) <> 2 || prot <> 0 && dec = 0 then state0.RxDrop <- state0.RxDrop + 1
+    else
+        let po = hl + (if prot <> 0 then 8 else 0)
+        let p = kAdd f ((po) * 1<bytes>)
+        let plen = len - po
+        if plen < 8 || llcSnapOk p = 0 then state0.RxDrop <- state0.RxDrop + 1
+        else
+            let et = rd16be (kAdd p 6<bytes>)
+            let elen = 14 + plen - 8
+            if et = 0x888E && state0.StationAttached then
+                state0.RxEapolN <- state0.RxEapolN + 1
+                let h = wfMsgAlloc wfkRxEapol elen
+                if h > 0 then
+                    let t = wfTailAddr h
+                    kCopy t (kAdd f 4<bytes>) 6<bytes>
+                    kCopy (kAdd t 6<bytes>) (kAdd f 16<bytes>) 6<bytes>
+                    kCopy (kAdd t 12<bytes>) (kAdd p 6<bytes>) ((plen - 6) * 1<bytes>)
+                    let mutable m = kStruct<WfEapol> (wfBody h)
+                    m.len <- elen
+                    wfSend state0.Ports.Events h |> ignore
+            elif state0.Port = 1 && state0.NdRx <> 0 && elen <= 1518 then
+                let h = ndBufAlloc ()
+                if h > 0 then
+                    let t = ndFrameK h
+                    kCopy t (kAdd f 4<bytes>) 6<bytes>
+                    kCopy (kAdd t 6<bytes>) (kAdd f 16<bytes>) 6<bytes>
+                    kCopy (kAdd t 12<bytes>) (kAdd p 6<bytes>) ((plen - 6) * 1<bytes>)
+                    ndSetLen h elen
+                    state0.RxData <- state0.RxData + 1
+                    if ndDrvDeliver state0.NdRx h = 0 then state0.RxDrop <- state0.RxDrop + 1
+            else state0.RxDrop <- state0.RxDrop + 1
+
+// RX_MPDU notification: 64-byte descriptor then the MPDU
+let iwlOnRxMpdu (state0: IwlState) (pl: KPtr) (plen: int) =
+    let mlen = kRd16 pl 0<bytes>
+    let status = kRd32 pl 12<bytes>
+    let band = iwlBandOf ((kRd8 pl 7<bytes> >>> 6) &&& 3)
+    let chan = kRd8 pl 42<bytes>
+    let rssi = 0 - kRd8 pl 40<bytes>
+    let f = kAdd pl 64<bytes>
+    if mlen >= 24 && 64 + mlen <= plen && (status &&& 1) <> 0 then
+        let ftype = (kRd8 f 0<bytes> >>> 2) &&& 3
+        if ftype = 0 then iwlRxMgmt state0 f mlen band chan rssi status
+        elif ftype = 2 then iwlRxDataFrame state0 f mlen status
+
+// ---------------------------------------------------------------- TX completion
+let iwlSlotBuf (state0: IwlState) (slot: int) = int (kRd64 state0.TxSlotBuf ((slot * 8) * 1<bytes>))
+let iwlSlotCookie (state0: IwlState) (slot: int) = int (kRd64 state0.TxSlotBuf ((2048 + slot * 8) * 1<bytes>))
+
+let iwlOnTxResp (state0: IwlState) (seq: int) (pl: KPtr) =
+    let slot = seq &&& (iwlTxN - 1)
+    let st = kRd16 pl 40<bytes> &&& 0xFF
+    let ok = if st = 1 then 1 else 0
+    if ok = 1 then state0.TxOk <- state0.TxOk + 1 else state0.TxFail <- state0.TxFail + 1
+    let h = iwlSlotBuf state0 slot
+    if h > 0 then bufRelease h
+    kWr64 state0.TxSlotBuf ((slot * 8) * 1<bytes>) 0L
+    let c = iwlSlotCookie state0 slot
+    kWr64 state0.TxSlotBuf ((2048 + slot * 8) * 1<bytes>) 0L
+    if state0.TxInFlight > 0 then state0.TxInFlight <- state0.TxInFlight - 1
+    if c <> 0 then wfDrvEvent state0.Ports.Events wfkTxStatus c ok
+
+// ---------------------------------------------------------------- notifications
+let iwlOnAlive (state0: IwlState) (pl: KPtr) =
+    let st = kRd16 pl 0<bytes>
+    state0.SkuA <- kRd32 pl 116<bytes>
+    state0.SkuB <- kRd32 pl 120<bytes>
+    state0.SkuC <- kRd32 pl 124<bytes>
+    iwlTag ()
+    putS "ALIVE status="
+    putx16 st
+    putS " lmac "
+    putd (kRd32 pl 4<bytes>)
+    putc 46
+    putx32 (kRd32 pl 8<bytes>)
+    putS " sku "
+    putx32 state0.SkuA
+    nl ()
+    state0.Alive <- if st = 0xCAFE then 1 else 2
+
+let iwlOnNotif (state0: IwlState) (grp: int) (cmd: int) (pl: KPtr) (plen: int) =
+    let legacy = grp = 0 || grp = 1
+    if legacy && cmd = 0xc1 then iwlOnRxMpdu state0 pl plen
+    elif legacy && cmd = 1 then iwlOnAlive state0 pl
+    elif legacy && cmd = 4 then state0.InitDone <- 1
+    elif grp = grpRegNvm && cmd = 0xfe then state0.PnvmDone <- 1
+    elif legacy && cmd = 0x0f && plen >= 7 && state0.Scanning = 1 && kRd32 pl 0<bytes> = state0.ScanUid then
+        state0.ScanStatus <- kRd8 pl 6<bytes>
+        state0.Scanning <- 0
+        if state0.StationAttached then wfDrvDone state0.Ports.Events state0.ScanCookie wfkScan (if state0.ScanStatus = 1 then 0 else state0.ScanStatus) 0
+    elif grp = grpMacConf && cmd = 0xfb then
+        state0.SessionStarted <- kRd32 pl 8<bytes>
+    elif (grp = grpMacConf && cmd = 0xf6) || (legacy && cmd = 0xa2) then
+        if state0.Port = 1 && state0.StationAttached then wfDrvEvent state0.Ports.Events wfkBeaconLoss 0 0
+
+// One RX packet at p (one per RB)
+let iwlRxPacket (state0: IwlState) (p: KPtr) =
+    let lnf = kRd32 p 0<bytes>
+    let size = lnf &&& 0x3FFF
+    if size >= 4 && size <= 4088 then
+        state0.RxPkts <- state0.RxPkts + 1
+        let cmd = kRd8 p 4<bytes>
+        let grp = kRd8 p 5<bytes>
+        let seq = kRd16 p 6<bytes>
+        let pl = kAdd p 8<bytes>
+        let plen = size - 4
+        if seq &&& 0x8000 <> 0 then iwlOnNotif state0 grp cmd pl plen
+        else
+            let qid = (seq >>> 8) &&& 0x1F
+            if qid = 0 then
+                let n = if plen > 4096 then 4096 else plen
+                kCopy state0.Resp pl ((n) * 1<bytes>)
+                state0.RespLen <- n
+                state0.RespSeq <- seq &&& 0xFF
+            elif cmd = 0x1c then iwlOnTxResp state0 seq pl
+
+// Reap closed RBs of queue 0 and give them back
+let iwlRxService (state0: IwlState) =
+    let closed = kRd16 state0.RxStts 0<bytes> &&& 0xFFF
+    let mutable n = 0
+    while state0.RxRead <> closed do
+        let cd = kAdd state0.RxUsed ((((state0.RxRead &&& (iwlRxN - 1)) * 32)) * 1<bytes>)
+        let rbid = kRd16 cd 4<bytes>
+        if rbid >= 1 && rbid <= iwlRxN then
+            iwlRxPacket state0 (iwlRbAddr state0 rbid)
+            iwlRxPost state0 rbid
+        state0.RxRead <- (state0.RxRead + 1) &&& 0xFFF
+        n <- n + 1
+    if n > 0 then iwlRxKick state0
+    n
+
+// Interrupt causes (MSI/legacy): ack, react, then reap RX
+let iwlService (state0: IwlState) =
+    let st = iwlR state0 csrInt
+    if st <> 0 && not ((int64 st &&& 0xFFFFFFFFL) = 0xFFFFFFFFL) then
+        iwlW state0 csrInt st
+        if st &&& intAlive <> 0 then iwlRxKick state0
+        if st &&& intRfKill <> 0 then
+            let rk = if iwlR state0 csrGpCntrl &&& gpRfKillSw = 0 then 1 else 0
+            if rk <> state0.Rfkill then
+                state0.Rfkill <- rk
+                iwlTag ()
+                putS (if rk = 1 then "rfkill ON\n" else "rfkill off\n")
+                if state0.StationAttached then wfDrvEvent state0.Ports.Events wfkRfkill rk 0
+        if st &&& (intSwErr ||| intHwErr) <> 0 then iwlFail state0 "firmware/hardware error interrupt"
+    iwlRxService state0 |> ignore
+
+// Wait up to ms for cond, servicing the device
+let iwlWaitUntil (state0: IwlState) (ms: int) (cond: unit -> bool) =
+    let deadline = deadlineInMs (int64 ms * 1L<ms>)
+    iwlService state0
+    while not (cond ()) && not (deadlinePassed deadline) do
+        let _ = syncUntil (WaitIrq state0.Ports.Radio.Irq) (deadlineEarliest deadline (deadlineInMs 2L<ms>))
+        iwlService state0
+    if cond () then 1 else 0
+
+// Send a command and wait for its response (1 = got it)
+let iwlCmd (state0: IwlState) (grp: int) (cmd: int) (len: int) =
+    let seq = iwlCmdSend state0 grp cmd len
+    let ok = iwlWaitUntil state0 500 (fun () -> state0.RespSeq = seq)
+    if ok = 0 then
+        iwlTag ()
+        putS "ERROR: no response to command "
+        putx8 grp
+        putc 46
+        putx8 cmd
+        nl ()
+        state0.Errors <- state0.Errors + 1
+    ok
+
+// ---------------------------------------------------------------- boot
+let iwlCtxtBuild (state0: IwlState) =
+    state0.Ctxt <- iwlDma 4096
+    state0.PrphInfo <- iwlDma 4096
+    state0.Scratch <- iwlDma 4096
+    let c = state0.Ctxt
+    iwlDmaPut c 8 state0.PrphInfo
+    iwlDmaPut c 16 state0.RxStts
+    iwlDmaPut c 24 (kAdd state0.PrphInfo 2048<bytes>)
+    iwlDmaPut c 32 (kAdd state0.PrphInfo 3072<bytes>)
+    iwlDmaPut c 52 state0.CmdTfd
+    iwlDmaPut c 60 state0.RxUsed
+    kWr16 c 68<bytes> 2                    // TFD_QUEUE_CB_SIZE(32) = log2(32) - 3
+    kWr16 c 70<bytes> iwlRxLog             // RX_QUEUE_CB_SIZE(256)
+    iwlDmaPut c 88 state0.Scratch
+    kWr32 c 96<bytes> 1660                   // offsetofend(prph_scratch, dram.common)
+    let s = state0.Scratch
+    kWr16 s 0<bytes> (state0.HwRev &&& 0xFFFF) // version.mac_id
+    kWr16 s 2<bytes> 0
+    kWr16 s 4<bytes> (1668 / 4)            // sizeof(prph_scratch) / 4
+    // control: RB_SIZE_4K | MTR_MODE | MTR_FORMAT_256B
+    kWr32 s 8<bytes> ((1 <<< 16) ||| (1 <<< 17) ||| (3 <<< 18))
+    iwlDmaPut s 48 state0.RxFree          // rbd_cfg.free_rbd_addr
+    // firmware sections: lmac | CPU1_CPU2 separator | umac | PAGING separator | paging
+    let a = iwlPlaceSections state0 0 636
+    let b = iwlPlaceSections state0 a 124
+    iwlPlaceSections state0 b 1148 |> ignore
+    state0.Iml <- iwlDma state0.ImlLen
+    kCopy state0.Iml state0.ImlAddr ((state0.ImlLen) * 1<bytes>)
+
+// apm init + context-info kick (iwl_trans_pcie_gen2_start_fw for AX210)
+let iwlStartFw (state0: IwlState) =
+    iwlW state0 csrReset 0x80                                   // SW_RESET
+    delayUs 2000
+    iwlSetBit state0 csrGpCntrl gpInitDone
+    if iwlPoll state0 csrGpCntrl gpMacClockReady gpMacClockReady 25000 = 0 then iwlFail state0 "MAC clock not ready"
+    iwlW state0 csrInt -1
+    iwlW state0 csrUcodeGp1Clr (2 ||| 4)                        // SW_BIT_RFKILL | CMD_BLOCKED
+    iwlW state0 csrInt -1
+    state0.Rfkill <- if iwlR state0 csrGpCntrl &&& gpRfKillSw = 0 then 1 else 0
+    iwlW state0 csrIntMask iwlIntMask
+    iwlSetBit state0 csrMacShadowCtrl ((0x800 <<< 20) ||| 0xFFFFF)
+    iwlCtxtBuild state0
+    iwlRxKick state0
+    iwlW64 state0 csrCtxtInfoAddr (dmaOfKva state0.Ctxt)
+    iwlW64 state0 csrImlDataAddr (dmaOfKva state0.Iml)
+    iwlW state0 csrImlSize state0.ImlLen
+    iwlSetBit state0 csrHwIfConfig 2                            // CSR_AUTO_FUNC_BOOT_ENA
+    iwlPrphW state0 prphCpuInitRun 1
+    iwlWaitUntil state0 3000 (fun () -> state0.Alive <> 0)
+
+// PNVM: the payload chunks of the SKU section matching ALIVE's sku_id, contiguous
+let iwlLoadPnvm (state0: IwlState) =
+    if state0.PnvmBuf <= 0 then 0
+    else
+        let bp = bufAddrK (bufH state0.PnvmBuf)
+        let size = bufLen state0.PnvmBuf
+        state0.PnvmDma <- iwlDma (size + 4096)
+        let mutable inSku = 0
+        let mutable used = 0
+        let mutable chunks = 0
+        let mutable off = 0
+        while off + 8 <= size do
+            let t = kRd32 bp ((off) * 1<bytes>)
+            let l = kRd32 bp ((off + 4) * 1<bytes>)
+            let d = kAdd bp ((off + 8) * 1<bytes>)
+            if t = 64 then
+                inSku <- if kRd32 d 0<bytes> = state0.SkuA && kRd32 d 4<bytes> = state0.SkuB && kRd32 d 8<bytes> = state0.SkuC then 1 else 0
+            if t = 19 && inSku = 1 && l > 4 then
+                kCopy (kAdd state0.PnvmDma ((used) * 1<bytes>)) (kAdd d 4<bytes>) ((l - 4) * 1<bytes>)
+                used <- used + l - 4
+                chunks <- chunks + 1
+            off <- off + 8 + ((l + 3) &&& ~~~3)
+        iwlTag ()
+        putS "PNVM "
+        putd chunks
+        putS " chunks "
+        putd used
+        putS " bytes for sku "
+        putx32 state0.SkuA
+        nl ()
+        if used = 0 then 0
+        else
+            iwlDmaPut state0.Scratch 16 state0.PnvmDma
+            kWr32 state0.Scratch 24<bytes> used
+            iwlPrphW state0 prphDoorbellIsr6 doorbellPnvm
+            iwlWaitUntil state0 1000 (fun () -> state0.PnvmDone = 1)
+
+// ---------------------------------------------------------------- MVM init commands
+let iwlInitCmds (state0: IwlState) =
+    let mutable ok = 1
+    iwlCmdBegin state0
+    iwlP32 state0 0 2                                           // INIT_EXTENDED_CFG: BIT(IWL_INIT_NVM)
+    ok <- ok &&& iwlCmd state0 grpSystem 0x03 4
+    iwlCmdBegin state0
+    ok <- ok &&& iwlCmd state0 grpRegNvm 0x00 4                 // NVM_ACCESS_COMPLETE
+    if iwlWaitUntil state0 1000 (fun () -> state0.InitDone = 1) = 0 then
+        iwlFail state0 "no INIT_COMPLETE"
+        ok <- 0
+    iwlCmdBegin state0
+    ok <- ok &&& iwlCmd state0 grpRegNvm 0x02 4                 // NVM_GET_INFO
+    let macSku = kRd32 state0.Resp 8<bytes>
+    let lar = kRd32 state0.Resp 20<bytes>
+    iwlTag ()
+    putS "NVM mac_sku="
+    putx32 macSku
+    putS " lar="
+    putd lar
+    putS " channels="
+    putd (kRd32 state0.Resp 24<bytes>)
+    nl ()
+    iwlCmdBegin state0
+    iwlP32 state0 0 3
+    ok <- ok &&& iwlCmd state0 grpLong 0x98 4                   // TX_ANT_CONFIGURATION: A+B
+    iwlCmdBegin state0
+    iwlP32 state0 0 state0.PhySku
+    // PHY_CONFIGURATION: v3 = 28 B (+ calib/filter chains), else 12 B
+    ok <- ok &&& iwlCmd state0 grpLong 0x6a (if iwlCmdVer state0 0 0x6a 1 = 3 then 28 else 12)
+    iwlCmdBegin state0
+    iwlP16 state0 0 ((85 <<< 8) ||| 83)                         // MCC_UPDATE "US"
+    ok <- ok &&& iwlCmd state0 grpLong 0xc8 28
+    // MAC context 0: BSS station, not associated
+    iwlCmdBegin state0
+    iwlP32 state0 0 0
+    iwlP32 state0 4 1
+    iwlP32 state0 8 5
+    iwlPMac state0 12 state0.MacLo state0.MacHi
+    iwlP32 state0 20 (4 ||| 8 ||| 16)                           // ACCEPT_GRP | BEACON | BCAST_PROBE_RESP
+    ok <- ok &&& iwlCmd state0 grpMacConf 0x08 52
+    ok
+
+// ---------------------------------------------------------------- scan (SCAN_REQ_UMAC v17)
+let iwlPhyBand (band: int) = if band = wfBand2 then 1 elif band = wfBand6 then 2 else 0
+
+let iwlScanChan (state0: IwlState) (n: int) (band: int) (ch: int) (flags: int) =
+    let o = 48 + 8 * n
+    iwlP32 state0 o (flags ||| (iwlPhyBand band <<< 30))
+    iwlP8 state0 (o + 4) ch
+    iwlP8 state0 (o + 5) 1                                      // iter_count
+
+// Probe template: header + empty SSID | band IEs | common IEs (offsets in buf @616)
+let iwlScanTemplate (state0: IwlState) =
+    let b = kAdd state0.CmdScratch 616<bytes>
+    kWr8 b 0<bytes> 0x40
+    let mutable i = 0
+    while i < 6 do
+        kWr8 b ((4 + i) * 1<bytes>) 0xFF
+        kWr8 b ((16 + i) * 1<bytes>) 0xFF
+        i <- i + 1
+    macPut (kAdd b 10<bytes>) state0.MacLo state0.MacHi
+    // empty SSID element at 24..25 (zeroed)
+    iwlP16 state0 596 0
+    iwlP16 state0 598 26
+    // 2.4 GHz: rates 1/2/5.5/11 (basic), ext rates, DS parameter set
+    let r2 = [| 1; 4; 0x82; 0x84; 0x8b; 0x96; 50; 8; 0x0c; 0x12; 0x18; 0x24; 0x30; 0x48; 0x60; 0x6c; 3; 1; 0 |]
+    i <- 0
+    while i < Array.length r2 do
+        kWr8 b ((26 + i) * 1<bytes>) r2.[i]
+        i <- i + 1
+    iwlP16 state0 600 26
+    iwlP16 state0 602 (Array.length r2)
+    // 5 / 6 GHz: OFDM rates
+    let r5 = [| 1; 8; 0x8c; 0x12; 0x98; 0x24; 0xb0; 0x48; 0x60; 0x6c |]
+    let o5 = 26 + Array.length r2
+    i <- 0
+    while i < Array.length r5 do
+        kWr8 b ((o5 + i) * 1<bytes>) r5.[i]
+        i <- i + 1
+    iwlP16 state0 604 o5
+    iwlP16 state0 606 (Array.length r5)
+    iwlP16 state0 608 o5
+    iwlP16 state0 610 (Array.length r5)
+    iwlP16 state0 612 (o5 + Array.length r5)
+    iwlP16 state0 614 0
+
+// One SCAN_REQ_UMAC for the bands in mask (wfCapBand*): 2.4 + 5 GHz active
+// where the regulatory domain allows, 6 GHz PSC channels passive (53 <= 67)
+let iwlScanStart (state0: IwlState) (bands: int) (ssid: KPtr) (ssidLen: int) =
+    iwlCmdBegin state0
+    state0.ScanUid <- (state0.ScanUid + 1) &&& 7
+    iwlP32 state0 0 state0.ScanUid
+    iwlP16 state0 8 2                                           // PASS_ALL
+    iwlP8 state0 11 0                                           // MAC context 0
+    let sb = if ssidLen > 0 then 1 else 0
+    let mutable n = 0
+    if bands &&& wfCapBand2 <> 0 then
+        let mutable c = 1
+        while c <= 13 do
+            iwlScanChan state0 n wfBand2 c sb
+            n <- n + 1
+            c <- c + 1
+    if bands &&& wfCapBand5 <> 0 then
+        let mutable c = 36
+        while c <= 165 do
+            iwlScanChan state0 n wfBand5 c sb
+            n <- n + 1
+            c <- c + 4
+            if c = 68 then c <- 100
+            if c = 148 then c <- 149
+    if bands &&& wfCapBand6 <> 0 then
+        let mutable c = 5
+        while c <= 229 do
+            iwlScanChan state0 n wfBand6 c (1 <<< 26)
+            n <- n + 1
+            c <- c + 16
+    iwlP8 state0 45 n
+    iwlScanTemplate state0
+    if ssidLen > 0 then
+        iwlP8 state0 1132 ieSsid
+        iwlP8 state0 1133 ssidLen
+        iwlPMemcpy state0 1134 ssid ssidLen
+    state0.Scanning <- 1
+    state0.ScanStatus <- 0
+    let ok = iwlCmd state0 grpLong 0x0d 1940
+    if ok = 0 then state0.Scanning <- 0
+    ok
+
+// ---------------------------------------------------------------- TX data queue
+let iwlCmdPeer () = 0                  // AP station id
+let iwlLinkId = 0
+let iwlPhyId = 0
+
+let iwlTxAlloc (state0: IwlState) =
+    if state0.TxTfd = kptrNull then
+        state0.TxTfd <- iwlDma (iwlTxN * iwlTfdBytes)
+        state0.TxBc <- iwlDma 4096
+        state0.TxHdr <- iwlDma (iwlTxN * 128)
+        state0.TxSlotBuf <- iwlDma 4096
+
+// SCD_QUEUE_CONFIG ADD: tid 0 queue for the AP station (sta 0); 1 = ok
+let iwlTxQueueAdd (state0: IwlState) =
+    iwlTxAlloc state0
+    kZero state0.TxTfd ((iwlTxN * iwlTfdBytes) * 1<bytes>)
+    kZero state0.TxBc 4096<bytes>
+    state0.TxPtr <- 0
+    state0.TxInFlight <- 0
+    iwlCmdBegin state0
+    iwlP32 state0 0 0
+    iwlP32 state0 4 1
+    iwlP8 state0 8 0
+    iwlP32 state0 16 5                                         // TFD_QUEUE_CB_SIZE(256)
+    iwlDmaPut state0.CmdScratch 20 state0.TxBc
+    iwlDmaPut state0.CmdScratch 28 state0.TxTfd
+    if iwlCmd state0 grpDataPath 0x17 36 = 0 then 0
+    else
+        state0.TxQid <- kRd16 state0.Resp 0<bytes>
+        iwlTag ()
+        putS "tx queue "
+        putd state0.TxQid
+        nl ()
+        if state0.TxQid > 0 then 1 else 0
+
+let iwlTxQueueRemove (state0: IwlState) =
+    if state0.TxQid > 0 then
+        iwlCmdBegin state0
+        iwlP32 state0 0 1
+        iwlP32 state0 4 1
+        iwlP32 state0 8 0
+        if iwlCmd state0 grpDataPath 0x17 36 = 0 then
+            state0.TxQuarantined <- true
+        else
+            // frames still owned by the queue are dropped with it
+            let mutable i = 0
+            while i < iwlTxN do
+                let h = iwlSlotBuf state0 i
+                if h > 0 then bufRelease h
+                kWr64 state0.TxSlotBuf ((i * 8) * 1<bytes>) 0L
+                kWr64 state0.TxSlotBuf ((2048 + i * 8) * 1<bytes>) 0L
+                i <- i + 1
+            state0.TxQid <- 0
+            state0.TxInFlight <- 0
+
+// Queue one frame.  hdr (24 B) is copied into the slot's header area; the
+// body is (snap? 8-byte LLC/SNAP for ethertype et) + [bodyAddr, bodyLen) of
+// buf h (released on TX status).  rate: 0 = firmware rate scaling.
+let iwlTxQueue (state0: IwlState) (hdr: KPtr) (snapEt: int) (bodyAddr: KPtr) (bodyLen: int) (h: int) (cookie: int) (rate: int) =
+    if state0.TxQid = 0 || state0.TxInFlight >= iwlTxN - 8 then
+        if h > 0 then bufRelease h
+        0
+    else
+        let slot = state0.TxPtr &&& (iwlTxN - 1)
+        let a = kAdd state0.TxHdr ((slot * 128) * 1<bytes>)
+        kZero a 128<bytes>
+        let snapLen = if snapEt <> 0 then 8 else 0
+        let flen = 24 + snapLen + bodyLen
+        kWr8 a 0<bytes> 0x1c
+        kWr8 a 1<bytes> 0
+        kWr16 a 2<bytes> ((state0.TxQid <<< 8) ||| slot)
+        kWr16 a 4<bytes> flen                                 // tx_cmd_gen3.len
+        kWr16 a 6<bytes> (if rate <> 0 then 1 else 0)         // IWL_TX_FLAGS_CMD_RATE
+        kWr32 a 20<bytes> rate
+        kCopy (kAdd a 32<bytes>) hdr 24<bytes>
+        // 802.11 sequence number (non-QoS: the driver assigns it)
+        kWr16 a ((32 + 22) * 1<bytes>) ((state0.TxSeqCtl &&& 0xFFF) <<< 4)
+        state0.TxSeqCtl <- state0.TxSeqCtl + 1
+        if snapEt <> 0 then
+            kWr8 a 96<bytes> 0xAA
+            kWr8 a 97<bytes> 0xAA
+            kWr8 a 98<bytes> 3
+            wr16be (kAdd a 102<bytes>) snapEt
+        let tfd = kAdd state0.TxTfd ((slot * iwlTfdBytes) * 1<bytes>)
+        let n = 2 + (if snapLen > 0 then 1 else 0) + (if bodyLen > 0 then 1 else 0)
+        iwlTfdSet tfd n
+        iwlTfdTb tfd 0 a 20
+        iwlTfdTb tfd 1 (kAdd a 20<bytes>) (12 + 24)
+        let mutable k = 2
+        if snapLen > 0 then
+            iwlTfdTb tfd k (kAdd a 96<bytes>) 8
+            k <- k + 1
+        if bodyLen > 0 then iwlTfdTb tfd k bodyAddr bodyLen
+        // byte-count table (AX210: bytes | fetch chunks << 14)
+        let filled = 2 + n * 10
+        kWr16 state0.TxBc ((slot * 2) * 1<bytes>) (flen ||| (((filled + 63) / 64 - 1) <<< 14))
+        kWr64 state0.TxSlotBuf ((slot * 8) * 1<bytes>) (int64 h)
+        kWr64 state0.TxSlotBuf ((2048 + slot * 8) * 1<bytes>) (int64 cookie)
+        state0.TxInFlight <- state0.TxInFlight + 1
+        state0.TxPtr <- (state0.TxPtr + 1) &&& 0xFFFF
+        iwlW state0 csrWrptr (state0.TxPtr ||| (state0.TxQid <<< 16))
+        1
+
+let iwlMgmtRate (state0: IwlState) = if state0.Band = wfBand2 then 0x4000 else 0x4100
+
+// 802.3 frame (DA, SA, type, payload) -> ToDS data frame to the AP
+let iwlTxEth (state0: IwlState) (h: int) (f: KPtr) (len: int) (et: int) (cookie: int) =
+    let hd = kAdd state0.CmdScratch 3072<bytes>
+    kZero hd 24<bytes>
+    kWr8 hd 0<bytes> 0x08
+    kWr8 hd 1<bytes> (if state0.Ptk = 1 then 0x41 else 0x01)
+    macPut (kAdd hd 4<bytes>) state0.BssidLo state0.BssidHi
+    macPut (kAdd hd 10<bytes>) state0.MacLo state0.MacHi
+    kCopy (kAdd hd 16<bytes>) f 6<bytes>
+    let rate = if et = 0x888E && state0.StationAttached then iwlMgmtRate state0 else 0
+    iwlTxQueue state0 hd et (kAdd f 14<bytes>) (len - 14) h cookie rate
+
+// ---------------------------------------------------------------- join / assoc / keys / leave
+let iwlPhyCtx (state0: IwlState) (action: int) =
+    iwlCmdBegin state0
+    iwlP32 state0 0 iwlPhyId
+    iwlP32 state0 4 action
+    iwlP32 state0 8 state0.Chan
+    iwlP8 state0 12 (iwlPhyBand state0.Band)
+    iwlP8 state0 13 0                                           // 20 MHz
+    iwlP8 state0 14 0
+    iwlP32 state0 16 0                                          // lmac 0
+    iwlP32 state0 20 ((1 <<< 1) ||| (1 <<< 10) ||| (1 <<< 12))  // rxchain_info: A valid, 1 / 1 MIMO
+    iwlCmd state0 grpLong 0x08 32
+
+let iwlLinkCfg (state0: IwlState) (action: int) (active: int) (bi: int) (dtim: int) =
+    iwlCmdBegin state0
+    iwlP32 state0 0 action
+    iwlP32 state0 4 iwlLinkId
+    iwlP32 state0 8 0
+    iwlP32 state0 12 iwlPhyId
+    iwlPMac state0 16 state0.MacLo state0.MacHi
+    iwlP32 state0 24 (if action = 2 then 1 else 0xFFFF)          // modify: ACTIVE
+    iwlP32 state0 28 active
+    iwlP32 state0 36 (if state0.Band = wfBand2 then 0xF else 0)       // CCK 1/2/5.5/11
+    iwlP32 state0 40 0x15                                       // OFDM 6/12/24 basic
+    iwlP32 state0 48 1
+    iwlP32 state0 136 bi
+    iwlP32 state0 140 dtim
+    iwlPMac state0 168 state0.BssidLo state0.BssidHi
+    iwlCmd state0 grpMacConf 0x09 208
+
+let iwlStaCfg (state0: IwlState) (aid: int) (mfp: int) =
+    iwlCmdBegin state0
+    iwlP32 state0 0 (iwlCmdPeer ())
+    iwlP32 state0 4 iwlLinkId
+    iwlPMac state0 8 state0.BssidLo state0.BssidHi
+    iwlPMac state0 16 state0.BssidLo state0.BssidHi
+    iwlP32 state0 24 0                                          // STATION_TYPE_PEER
+    iwlP32 state0 28 aid
+    iwlP32 state0 36 mfp
+    iwlP32 state0 52 1                                          // ack_enabled
+    iwlCmd state0 grpMacConf 0x0a 104
+
+let iwlMacCfg (state0: IwlState) (assoc: int) (aid: int) =
+    iwlCmdBegin state0
+    iwlP32 state0 0 0
+    iwlP32 state0 4 2
+    iwlP32 state0 8 5
+    iwlPMac state0 12 state0.MacLo state0.MacHi
+    iwlP32 state0 20 (if assoc = 1 then 4 else 4 ||| 8 ||| 16)
+    iwlP8 state0 36 assoc
+    iwlP16 state0 40 aid
+    iwlCmd state0 grpMacConf 0x08 52
+
+let iwlSessionProt (state0: IwlState) (action: int) (tu: int) =
+    iwlCmdBegin state0
+    iwlP32 state0 0 iwlLinkId
+    iwlP32 state0 4 action
+    iwlP32 state0 8 0                                           // SESSION_PROTECT_CONF_ASSOC
+    iwlP32 state0 12 tu
+    iwlP32 state0 16 1
+    iwlCmd state0 grpMacConf 0x05 24
+
+let iwlLeaveNow (state0: IwlState) (keepLink: int) =
+    if state0.LinkUp = 1 then
+        state0.Port <- 0
+        state0.Ptk <- 0
+        if not state0.TxQuarantined then iwlTxQueueRemove state0
+        iwlSessionProt state0 3 0 |> ignore
+        iwlCmdBegin state0
+        iwlP32 state0 0 (iwlCmdPeer ())
+        iwlCmd state0 grpMacConf 0x0c 4 |> ignore               // STA_REMOVE
+        iwlMacCfg state0 0 0 |> ignore
+        iwlLinkCfg state0 2 0 0 0 |> ignore
+        iwlLinkCfg state0 3 0 0 0 |> ignore
+        iwlPhyCtx state0 3 |> ignore
+        state0.LinkUp <- 0
+        state0.Assoc <- 0
+    if state0.NdEvt <> 0 && keepLink = 0 then ndDrvLink state0.NdEvt 0 0 |> ignore
+
+// Tune to the BSS and set up the AP station + its queue; 0 = ok
+let iwlJoin (state0: IwlState) (band: int) (chan: int) (bi: int) (dtim: int) (lo: int) (hi: int) (mfp: int) =
+    iwlLeaveNow state0 1
+    if state0.TxQuarantined then 5 else
+        state0.Band <- band
+        state0.Chan <- chan
+        state0.BssidLo <- lo
+        state0.BssidHi <- hi
+        state0.TxSeqCtl <- 0
+        let mutable ok = iwlPhyCtx state0 1
+        ok <- ok &&& iwlLinkCfg state0 1 0 bi dtim
+        ok <- ok &&& iwlLinkCfg state0 2 1 bi dtim
+        ok <- ok &&& iwlStaCfg state0 0 mfp
+        ok <- ok &&& iwlTxQueueAdd state0
+        state0.SessionStarted <- 0
+        ok <- ok &&& iwlSessionProt state0 1 900
+        if ok = 1 then
+            state0.LinkUp <- 1
+            ok <- iwlWaitUntil state0 200 (fun () -> state0.SessionStarted = 1)
+        if ok = 1 then 0 else 1
+
+let iwlSetAssoc (state0: IwlState) (assoc: int) (aid: int) (mfp: int) =
+    let mutable ok = iwlMacCfg state0 assoc aid
+    ok <- ok &&& iwlStaCfg state0 aid mfp
+    state0.Assoc <- assoc
+    if assoc = 1 then iwlSessionProt state0 3 0 |> ignore
+    if ok = 1 then 0 else 1
+
+// SEC_KEY add / remove; 0 = ok
+let iwlSecKey (state0: IwlState) (cipher: int) (idx: int) (flags: int) (key: KPtr) (klen: int) (rsc: int64) =
+    let c = if cipher = wfCipherGcmp then 5 else 2
+    let f0 = c ||| (if klen = 32 then 0x10 else 0) ||| (if flags &&& wfKeyGroup <> 0 then 0x40 else 0)
+    let kf = if flags &&& wfKeyIgtk <> 0 then 2 ||| 0x08 ||| 0x40 else f0
+    iwlCmdBegin state0
+    if flags &&& wfKeyDel <> 0 then
+        iwlP32 state0 0 3
+        iwlP32 state0 4 1
+        iwlP32 state0 8 idx
+        iwlP32 state0 12 kf
+    else
+        iwlP32 state0 0 1
+        iwlP32 state0 4 1
+        iwlP32 state0 8 idx
+        iwlP32 state0 12 kf
+        iwlPMemcpy state0 16 key klen
+        kWr64 state0.CmdScratch 64<bytes> rsc
+    let ok = iwlCmd state0 grpDataPath 0x18 80
+    if flags &&& wfKeyPairwise <> 0 && flags &&& wfKeyDel = 0 && ok = 1 then state0.Ptk <- 1
+    if ok = 1 then 0 else 1
+
+// ---------------------------------------------------------------- bring-up
+let iwlReadMac (state0: IwlState) =
+    let _ = iwlGrab state0
+    let a = iwlR state0 csrMacOtp0
+    let b = iwlR state0 csrMacOtp1
+    iwlRelease state0
+    state0.MacLo <- ((a >>> 24) &&& 0xFF) ||| (((a >>> 16) &&& 0xFF) <<< 8) ||| (((a >>> 8) &&& 0xFF) <<< 16) ||| ((a &&& 0xFF) <<< 24)
+    state0.MacHi <- ((b >>> 8) &&& 0xFF) ||| ((b &&& 0xFF) <<< 8)
+
+// Returns 1 when the firmware is up and configured
+let iwlBringUp (state0: IwlState) =
+    state0.HwRev <- iwlR state0 csrHwRev
+    iwlTag ()
+    putS "dev 8086:"
+    putx16 state0.Ports.Radio.DeviceId
+    putS " hw_rev "
+    putx32 state0.HwRev
+    nl ()
+    iwlReadMac state0
+    iwlTag ()
+    putS "mac "
+    putMac state0.MacLo state0.MacHi
+    putS (if state0.Ports.Radio.Msi then " MSI\n" else " polled\n")
+    let firmware = fwClientOpen state0.Ports.Firmware
+    state0.FwBuf <- fwLoad firmware "iwlwifi-so-a0-gf-a0-89.ucode" 120000000
+    state0.PnvmBuf <- fwLoad firmware "iwlwifi-so-a0-gf-a0.pnvm" 120000000
+    fwClosePort state0.Ports.Firmware
+    if state0.FwBuf <= 0 then
+        iwlFail state0 "no firmware image (ESP:/firmware/iwlwifi-so-a0-gf-a0-89.ucode)"
+        0
+    elif iwlParseUcode state0 state0.FwBuf = 0 then
+        iwlFail state0 "bad ucode image"
+        0
+    else
+        iwlTag ()
+        putS "ucode: "
+        putd state0.SecCount
+        putS " SEC_RT, IML "
+        putd state0.ImlLen
+        putS " B, phy_sku "
+        putx32 state0.PhySku
+        nl ()
+        iwlRxAlloc state0
+        iwlCmdAlloc state0
+        if iwlStartFw state0 = 0 || state0.Alive <> 1 then
+            iwlFail state0 "firmware did not report ALIVE"
+            0
+        elif iwlLoadPnvm state0 = 0 then
+            iwlFail state0 "PNVM not accepted"
+            0
+        elif iwlInitCmds state0 = 0 then
+            iwlFail state0 "init commands failed"
+            0
+        else
+            iwlTag ()
+            putS "firmware up\n"
+            1
+
+// ---------------------------------------------------------------- serving wlan + the stack
+
+
+let iwlOnScan (state0: IwlState) (h: int) =
+    let m = kStruct<WfScan> (wfBody h)
+    let cookie = m.cookie
+    if not (wfFits h m.ssidLen) || m.ssidLen > 32 then wfDrvDone state0.Ports.Events cookie wfkScan 22 0
+    elif state0.Scanning = 1 then wfDrvDone state0.Ports.Events cookie wfkScan 16 0
+    elif state0.Rfkill = 1 then wfDrvDone state0.Ports.Events cookie wfkScan 132 0
+    else
+        state0.ScanCookie <- cookie
+        let bands = if m.bands = 0 then wfCapBand2 ||| wfCapBand5 ||| wfCapBand6 else m.bands
+        if iwlScanStart state0 bands (wfTailAddr h) m.ssidLen = 0 then
+            wfDrvDone state0.Ports.Events cookie wfkScan 5 0
+
+let iwlOnCmd (state0: IwlState) (h: int) =
+    let k = wfKind h
+    let b = wfBody h
+    if k = wfkScan then
+        iwlOnScan state0 h
+        bufRelease h
+    elif k = wfkScanAbort then
+        let c = kStruct<WfCookie> b
+        if state0.Scanning = 1 && c.arg = state0.ScanCookie then
+            iwlCmdBegin state0
+            iwlP32 state0 0 state0.ScanUid
+            iwlCmd state0 grpLong 0x0e 8 |> ignore
+        wfDrvDone state0.Ports.Events c.cookie k 0 0
+        bufRelease h
+    elif k = wfkJoin then
+        let j = kStruct<WfJoin> b
+        let st = if state0.Rfkill = 1 then 132 else iwlJoin state0 j.band j.chan j.beaconInt j.dtim j.bssidLo j.bssidHi j.mfp
+        wfDrvDone state0.Ports.Events j.cookie k st 0
+        bufRelease h
+    elif k = wfkTxMgmt then
+        let t = kStruct<WfTxMgmt> b
+        let cookie = t.cookie
+        let len = t.len
+        if len < 24 || not (wfFits h len) || (t.protect = 1 && state0.Ptk = 0) then
+            bufRelease h
+            wfDrvEvent state0.Ports.Events wfkTxStatus cookie 0
+        else
+            let a = wfTailAddr h
+            if t.protect = 1 && state0.Ptk = 1 then kWr8 a 1<bytes> (kRd8 a 1<bytes> ||| 0x40)
+            // The queue owns the buffer until TX completion, or releases it on failure.
+            if iwlTxQueue state0 a 0 (kAdd a 24<bytes>) (len - 24) h cookie (iwlMgmtRate state0) = 0 then
+                wfDrvEvent state0.Ports.Events wfkTxStatus cookie 0
+    elif k = wfkTxEapol then
+        let e = kStruct<WfEapol> b
+        let cookie = e.cookie
+        let len = e.len
+        if len < 14 || not (wfFits h len) || state0.LinkUp = 0 then
+            bufRelease h
+            wfDrvEvent state0.Ports.Events wfkTxStatus cookie 0
+        elif iwlTxEth state0 h (wfTailAddr h) len 0x888E cookie = 0 then
+            wfDrvEvent state0.Ports.Events wfkTxStatus cookie 0
+    elif k = wfkAssoc then
+        let m = kStruct<WfAssoc> b
+        let st = iwlSetAssoc state0 m.assoc m.aid m.mfp
+        wfDrvDone state0.Ports.Events m.cookie k st 0
+        bufRelease h
+    elif k = wfkSetKey then
+        let m = kStruct<WfSetKey> b
+        let st = if m.keyLen = 16 && wfFits h m.keyLen then iwlSecKey state0 m.cipher m.keyIdx m.flags (wfTailAddr h) m.keyLen m.rsc else 22
+        kZero (wfTailAddr h) ((bufLen h - wfTail) * 1<bytes>)
+        wfDrvDone state0.Ports.Events m.cookie k st m.flags
+        bufRelease h
+    elif k = wfkPort then
+        let c = kStruct<WfCookie> b
+        state0.Port <- c.arg
+        if state0.NdEvt <> 0 then ndDrvLink state0.NdEvt c.arg 1200 |> ignore
+        wfDrvDone state0.Ports.Events c.cookie k 0 0
+        bufRelease h
+    elif k = wfkLeave then
+        let c = kStruct<WfCookie> b
+        iwlLeaveNow state0 c.arg
+        wfDrvDone state0.Ports.Events c.cookie k 0 0
+        bufRelease h
+    elif k = wfkPs then
+        let c = kStruct<WfCookie> b
+        wfDrvDone state0.Ports.Events c.cookie k 95 0
+        bufRelease h
+    else bufRelease h
+
+// 802.3 frame from the stack
+let iwlOnNdTx (state0: IwlState) (h: int) =
+    let len = bufLen h
+    if state0.Port = 0 || len < 14 || len > 1514 then
+        state0.TxDrop <- state0.TxDrop + 1
+        bufRelease h
+    else
+        let f = ndFrameK h
+        let et = rd16be (kAdd f 12<bytes>)
+        if iwlTxEth state0 h f len et 0 = 0 then state0.TxDrop <- state0.TxDrop + 1
+
+// Wraps are pure (they only stash the handle): work that wakes other procs runs after sync
+let private iwlEvent (state0: IwlState) =
+    let network = Choose(Wrap(Recv state0.NdTx, fun h -> state0.PendH <- h; 4),
+                         Wrap(Recv state0.NdCtl, fun _ -> 0))
+    let requests = if state0.StationAttached then
+                       Choose(Wrap(endpointRecvEvent state0.Ports.Commands, fun h -> state0.PendH <- h; 3), network)
+                   else network
+    if state0.Ports.Radio.Msi then Choose(Wrap(WaitIrq state0.Ports.Radio.Irq, fun _ -> 2), requests)
+    else requests
+
+let private iwlDispatch (state0: IwlState) (r: int) =
+    if r = 2 then state0.Irqs <- state0.Irqs + 1
+    elif r = 3 then
+        if state0.PendH = -2 then
+            state0.StationAttached <- false
+            iwlLeaveNow state0 0
+        elif wfTake state0.Ports.Commands state0.PendH then
+            if wfValid state0.PendH then iwlOnCmd state0 state0.PendH
+            else bufRelease state0.PendH
+    elif r = 4 && state0.PendH > 0 && bufTake state0.PendH = 1 then iwlOnNdTx state0 state0.PendH
+
+let private iwlServe (state0: IwlState) =
+    state0.NdTx <- ringCreate 256
+    state0.NdRx <- ringCreate 256
+    state0.NdCtl <- ringCreate 16
+    state0.NdEvt <- ringCreate 16
+    let caps = wfCapBand2 ||| wfCapBand5 ||| wfCapBand6 ||| wfCapPmf ||| wfCapHwCrypto ||| wfCapFwBeaconLoss
+    let registered = ndDrvRegister state0.Ports.Network ndKindWifi 0 1500 state0.Ports.Radio.Bdf
+                                  state0.MacLo state0.MacHi state0.NdTx state0.NdRx state0.NdCtl state0.NdEvt
+    if registered = 1 then
+        state0.StationAttached <- wfDrvRegister state0.Ports.Events wfChipIwl caps state0.MacLo state0.MacHi state0.Rfkill = 1
+        iwlTag ()
+        putS "serving wlan + netdev\n"
+        let mutable evt = iwlEvent state0
+        while true do
+            let r = syncUntil evt (deadlineInMs 10L<ms>)
+            let attached = state0.StationAttached
+            iwlDispatch state0 r
+            if attached && not state0.StationAttached then evt <- iwlEvent state0
+            iwlService state0
+    else
+        ringFree state0.NdTx
+        ringFree state0.NdRx
+        ringFree state0.NdCtl
+        ringFree state0.NdEvt
+        iwlTag ()
+        putS "netdev registration rejected\n"
+
+let iwlMain (ports: WfDriverPorts) =
+    bufCapStrict ()
+    let state0 = newIwlState ports
+    let ready = iwlBringUp state0
+    if state0.FwBuf > 0 then bufRelease state0.FwBuf
+    if state0.PnvmBuf > 0 then bufRelease state0.PnvmBuf
+    if ready = 0 then
+        iwlTag ()
+        putS "bring-up FAILED\n"
+    else iwlServe state0

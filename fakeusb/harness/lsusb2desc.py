@@ -78,6 +78,13 @@ def blocks(lines):
         yield cur
 
 
+# UAC2 (bInterfaceProtocol IP_VERSION_02_00 on an audio interface): its
+# class-specific bm* fields are 1, 2 or 4 bytes wide by descriptor, and lsusb
+# prints each with exactly that many hex digits (bmChannelConfig 0x00000003,
+# terminal bmControls 0x0004, clock bmControls 0x07, bmaControls 0x0000000c).
+UAC2 = {"on": False}
+
+
 def encode(title, fields, raw, strings, speed_ma=2):
     if raw is not None:
         return raw
@@ -106,6 +113,8 @@ def encode(title, fields, raw, strings, speed_ma=2):
             w = 3
         elif name.startswith(("w", "id", "bcd")):
             w = 2
+        elif UAC2["on"] and name.startswith("bm") and val.split()[0].startswith("0x"):
+            w = (len(val.split()[0]) - 2 + 1) // 2
         elif name in ("bmControls",) and idx is None:
             w = ctrl_size or 1
         elif name == "bmaControls":
@@ -175,6 +184,7 @@ def main():
             continue
         if title == "Interface Descriptor":
             vc_if = len(b) >= 7 and b[5] == 14 and b[6] == 1
+            UAC2["on"] = len(b) >= 8 and b[5] == 1 and b[7] == 0x20
         if title == "VideoControl Endpoint Descriptor":
             saw_cs_ep = True
         if where == "cfg":

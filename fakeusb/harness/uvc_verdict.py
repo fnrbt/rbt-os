@@ -49,6 +49,18 @@ UNPLUG_OK = [
     r"usb \S+: Failed to (query|set) .* \(-(19|71|110|32)\)",
     r"uvcvideo .*Failed to (resubmit|submit) .*\(-(19|1)\)",
 ]
+# expected at any STREAMOFF, by design of the driver (Linux v7.0):
+#  * drivers/media/usb/uvc/uvc_video.c:1849-1864 uvc_video_stop_transfer()
+#    poisons the URBs "to ensure that even after the completion handler
+#    returns, any asynchronous workqueues will be prevented from
+#    resubmitting the URBs", then flushes async_wq;
+#  * a copy work queued by the last completion (uvc_video_copy_data_work,
+#    uvc_video.c:1292-1311) then resubmits, usb_submit_urb() returns -EPERM
+#    for a poisoned URB (drivers/usb/core/urb.c:785, usb_block_urb /
+#    usb_poison_urb doc) and the work logs dev_err "Failed to resubmit video
+#    URB (-1)". Timing-dependent (SMP guests); real cameras log it as well.
+#    Only -1 (EPERM) is accepted.
+STOP_OK = [r"uvcvideo .*Failed to resubmit video URB \(-1\)"]
 
 
 def split_dmesg(serial):
@@ -96,7 +108,7 @@ def parse_formats(txt):
 VIDPID = {"c270": "046d:0825", "b751": "04f2:b751"}
 
 
-def judge(rundir, profile, hc, tests, guest_log=None, dmesg_file=None, model_log=None, want_caps=None):
+def judge(rundir, profile, hc, tests, guest_log=None, dmesg_file=None, model_log=None, want_caps=None, hostctl=True):
     if guest_log:
         # multi hook: guest output and dmesg are separate files
         serial = open(guest_log, errors="replace").read()
@@ -141,6 +153,8 @@ def judge(rundir, profile, hc, tests, guest_log=None, dmesg_file=None, model_log
     problems = []
     for lvl, msg in lines:
         if unplugging and any(re.search(rx, msg) for rx in UNPLUG_OK):
+            continue
+        if any(re.search(rx, msg) for rx in STOP_OK):
             continue
         for rx, cat in BAD:
             if re.search(rx, msg):
@@ -236,7 +250,9 @@ def judge(rundir, profile, hc, tests, guest_log=None, dmesg_file=None, model_log
         oklines = [ln for ln in guest if ln.startswith(f"[uvc] OK {key}")]
         bad = [ln for ln in guest if ln.startswith(f"[uvc] FAIL {key.split()[0]}") or
                (t == "controls" and ln.startswith("[uvc] FAIL privacy"))]
-        if t == "controls" and profile == "b751":
+        # the privacy shutter is toggled through host control (run_uvc.sh);
+        # a boot without it (the multi hook) can't exercise it
+        if t == "controls" and profile == "b751" and hostctl:
             oklines += [ln for ln in guest if ln.startswith("[uvc] OK privacy")]
             okc = len(oklines) == 2 and not bad
         else:
@@ -259,8 +275,9 @@ def main():
     ap.add_argument("--dmesg")
     ap.add_argument("--model-log")
     ap.add_argument("--want-caps", type=int)
+    ap.add_argument("--no-hostctl", action="store_true", help="no host control channel: skip the privacy shutter requirement")
     a = ap.parse_args()
-    v = judge(a.rundir, a.profile, a.hc, a.tests, a.guest_log, a.dmesg, a.model_log, a.want_caps)
+    v = judge(a.rundir, a.profile, a.hc, a.tests, a.guest_log, a.dmesg, a.model_log, a.want_caps, not a.no_hostctl)
     ok = all(i["ok"] for i in v.items)
     for i in v.items:
         print(f"{'PASS' if i['ok'] else 'FAIL'}  {i['check']:<13} {i['detail']}")

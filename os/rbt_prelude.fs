@@ -1,9 +1,6 @@
 // rbt_prelude.fs: the intrinsic prelude for building the OS with rbt-compiler.
 //
-// rbt builds pass this file FIRST (it is not in os/files.txt; fsc never compiles it: fsc has
-// its own prelude in compiler/Main.fs userPrelude). It declares the same stubs as fsc's
-// userPrelude, minus the win32_* family and the Win32 constants, with the int32 signatures
-// (shared with fsc --int32, which K matches to this file):
+// Passed before the ordered os/files.txt inputs. Intrinsic signatures:
 //   - every address is int64 (ptr*/mem*/obj_addr/struct_at/clflush/lidt/lgdt/xchg64/vmx and
 //     svm regions/ctx save areas/closure pointers/crypto buffers);
 //   - ptrRead8/16 return int, zero-extended; ptrRead32 returns int (the raw 32-bit pattern);
@@ -22,7 +19,7 @@ type CompilerIntrinsicAttribute(name: string) =
     inherit System.Attribute()
 type BitsAttribute(n: int) =
     inherit System.Attribute()
-/// fsc rejects any heap allocation in this function or anything it calls
+/// The compiler rejects any heap allocation in this function or anything it calls
 type NoAllocAttribute() =
     inherit System.Attribute()
 let registerCleaner (_obj: 'a) (_callback: unit -> unit) : unit = ()
@@ -199,10 +196,13 @@ let cpuClgi () : unit = ()
 let cpuStgi () : unit = ()
 [<CompilerIntrinsic("struct_at")>]
 let structAt<'T> (addr: int64) : 'T = Unchecked.defaultof<'T>
-/// Type id carried in the header of every object of record type 'T (fsc wave a878107; rbt needs a
-/// type_id_of builtin before an OS file that calls it compiles there)
+/// Type id carried in the header of every object of record type 'T
 [<CompilerIntrinsic("type_id_of")>]
 let typeIdOf<'T> () : int = 0
+/// Byte span of a layout record (end of its last field or bitfield container,
+/// no tail padding): a compile-time constant.
+[<CompilerIntrinsic("overlay_size_of")>]
+let overlaySizeOf<'T> () : int = 0
 
 // Crypto intrinsics (Crypto*.fs). Pointer + length API over caller memory
 // (bufs / stack); `feat` = cryptoCpuFeatures () mask (1 AES-NI, 2 PCLMULQDQ,
@@ -303,6 +303,24 @@ let cryptoP256Reduce (out: int64) (inp: int64) (inLen: int) (which: int) : int =
 let cryptoP256ScalarAdd (out: int64) (a: int64) (b: int64) : int = 0
 [<CompilerIntrinsic("crypto_p256_scalar_check")>]
 let cryptoP256ScalarCheck (s: int64) : int = 0
+[<CompilerIntrinsic("crypto_le_f4")>]
+let cryptoLeF4 (out: int64) (u: int64) (v: int64) (x: int64) (z: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_le_f5")>]
+let cryptoLeF5 (out: int64) (w: int64) (n1: int64) (n2: int64) (a1: int64) (a2: int64) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_le_f6")>]
+let cryptoLeF6 (out: int64) (w: int64) (n1: int64) (n2: int64) (r: int64) (iocap: int64) (a1: int64) (a2: int64) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_le_g2")>]
+let cryptoLeG2 (u: int64) (v: int64) (x: int64) (y: int64) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_le_ah")>]
+let cryptoLeAh (out: int64) (irk: int64) (r: int64) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_p256_ecdsa_verify")>]
+let cryptoP256EcdsaVerify (sigIn: int64) (pub: int64) (hash: int64) (hashLen: int) : int = 0
+[<CompilerIntrinsic("crypto_rsa_public")>]
+let cryptoRsaPublic (out: int64) (inp: int64) (inLen: int) (n: int64) (nLen: int) (e: int) : int = 0
+[<CompilerIntrinsic("crypto_rsa_pkcs1_verify")>]
+let cryptoRsaPkcs1Verify (sigIn: int64) (sigLen: int) (n: int64) (nLen: int) (e: int) (hash: int64) (hashAlg: int) : int = 0
+[<CompilerIntrinsic("crypto_rsa_pss_verify")>]
+let cryptoRsaPssVerify (sigIn: int64) (sigLen: int) (n: int64) (nLen: int) (e: int) (mHash: int64) (hashAlg: int) (mgfAlg: int) (sLen: int) (feat: int) : int = 0
 [<CompilerIntrinsic("crypto_sae_pwe_hnp")>]
 let cryptoSaePweHnp (out: int64) (pw: int64) (pwLen: int) (addr1: int64) (addr2: int64) (feat: int) : int = 0
 [<CompilerIntrinsic("crypto_sae_pt")>]
@@ -317,21 +335,65 @@ let cryptoEd25519Sign (sigOut: int64) (sk: int64) (msg: int64) (len: int) (feat:
 let cryptoEd25519Verify (sigIn: int64) (pub: int64) (msg: int64) (len: int) (feat: int) : int = 0
 
 // ============================================================================
-// rbt-only intrinsics: builtins rbt provides that fsc has no counterpart for.
-// Each attribute line carries the `rbt-only` marker; the name-parity check in
-// scripts/test_rbt_prelude.sh skips those lines. Use only from rbt-only code
-// (`#if RBT`) until fsc gains the same names.
-// ============================================================================
-
 // UTF-8 strings (rbt FSharpNativeRuntime stringPack; track RB5).
 /// UTF-8 byte count of s (a raw int64, not a tagged small int).
-[<CompilerIntrinsic("fsharp_string_utf8_length")>] // rbt-only
+[<CompilerIntrinsic("fsharp_string_utf8_length")>]
 let strUtf8Length (s: string) : int64 = 0L
 /// Writes whole code points of s into [dst, dst+cap) and returns the bytes written.
 /// dst = 0: count only. Does not allocate (NoGc).
-[<CompilerIntrinsic("fsharp_string_utf8_encode")>] // rbt-only
+[<CompilerIntrinsic("fsharp_string_utf8_encode")>]
 let strUtf8Encode (s: string) (dst: int64) (cap: int64) : int64 = 0L
 /// A new string from len UTF-8 bytes at the absolute address src (invalid bytes
 /// become U+FFFD). Allocates.
-[<CompilerIntrinsic("fsharp_string_from_utf8")>] // rbt-only
+[<CompilerIntrinsic("fsharp_string_from_utf8")>]
 let strFromUtf8 (src: int64) (len: int64) : string = ""
+/// The UTF-16 code unit of s at i, with no bounds check (0 <= i < s.Length is the caller's duty;
+/// outside it the result is undefined). Non-allocating and non-throwing, so [<NoAlloc>] code may
+/// use it where s.[i] (bounds-checked, may throw) is rejected. (rbt 11503d06, RB2)
+[<CompilerIntrinsic("str_char_unchecked")>]
+let strCharUnchecked (s: string) (i: int) : int = 0
+
+// Native-host runtime (rbt compiler/NativeHost; track RB3). Used only by the runtime bodies
+// of os/rt.fs and os/stubs.fs: nothing else may name them.
+/// Code address of rt_proc_entry (first switch into a fresh proc stack).
+[<CompilerIntrinsic("proc_entry_addr")>]
+let procEntryAddr () : int64 = 0L
+/// Code address of rt_closure_entry (native entry: RDI = {ctx; root index}, args RSI/RDX).
+[<CompilerIntrinsic("closure_entry_addr")>]
+let closureEntryAddr () : int64 = 0L
+/// Writes a 28-byte thunk at dst (executable) that enters rt_closure_entry with `record`;
+/// a plain SysV caller passes arg1 in RDI and arg2 in RSI.
+[<CompilerIntrinsic("closure_thunk_write")>]
+let closureThunkWrite (dst: int64) (record: int64) : unit = ()
+/// Calls raw machine code at `code` (SysV, args RDI/RSI/RDX, result RAX). The callee must
+/// not re-enter the calling heap.
+[<CompilerIntrinsic("call_raw1")>]
+let rtCallRaw1 (code: int64) (a: int64) : int64 = 0L
+[<CompilerIntrinsic("call_raw2")>]
+let rtCallRaw2 (code: int64) (a: int64) (b: int64) : int64 = 0L
+[<CompilerIntrinsic("call_raw3")>]
+let rtCallRaw3 (code: int64) (a: int64) (b: int64) (c: int64) : int64 = 0L
+/// Strong root table of the current heap (indices 0 .. roots-1).
+[<CompilerIntrinsic("root_set")>]
+let rtRootSet (index: int64) (value: 'a) : unit = ()
+[<CompilerIntrinsic("root_get")>]
+let rtRootGet (index: int64) : 'a = Unchecked.defaultof<'a>
+/// Registers a cleaner on `owner`; `cookie` lands in the fired list when owner dies.
+/// Returns 1, or 0 when the table is full.
+[<CompilerIntrinsic("cleaner_add")>]
+let rtCleanerAdd (owner: 'a) (cookie: int64) : int64 = 0L
+/// Collects the current heap now; returns the live bytes.
+[<CompilerIntrinsic("gc_collect")>]
+let rtGcCollect () : int64 = 0L
+/// Lays out a heap window [start, start+total) (header, ctx, literals, semispaces, tables)
+/// and returns its ctx address.
+[<CompilerIntrinsic("rt_heap_window_init")>]
+let rtHeapWindowInit (start: int64) (total: int64) (permSrc: int64) (permBytes: int64) (cleanerCap: int64) (roots: int64) : int64 = 0L
+/// Deep-copies `root` (plus the module record restricted to slotSet; moduleRec 0 = the
+/// current one, slotSet 0 = all slots) into the heap of dstCtx; returns the copy's address
+/// there, or 0 when it does not fit.
+[<CompilerIntrinsic("rt_copy_graph")>]
+let rtCopyGraph (root: 'a) (dstCtx: int64) (moduleRec: int64) (slotSet: int64) : int64 = 0L
+/// The module slot-set address the front end passes with a [<HeapEntry>] parameter f.
+[<CompilerIntrinsic("heap_entry_slots")>]
+let heapEntrySlots (f: 'a) : int64 = 0L

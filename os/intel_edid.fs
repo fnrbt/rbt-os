@@ -24,13 +24,13 @@ let mfFlags = 9       // bit 0 +hsync, bit 1 +vsync, bit 2 preferred
 let mfN = 10
 let mdModesMax = 24
 
-let mdModes : int[] = Array.zeroCreate (6 * 24 * 10)
-let mdModeCount : int[] = Array.zeroCreate 6
-let mdSinkHdmi : int[] = Array.zeroCreate 6       // HDMI VSDB present
-let mdSinkMaxTmds : int[] = Array.zeroCreate 6    // kHz, 0 = not stated
-let mdSinkScdc : int[] = Array.zeroCreate 6
-let mdSinkCta : int[] = Array.zeroCreate 6
-let mdSinkYcc : int[] = Array.zeroCreate 6
+let mdModes : int[] = Array.zeroCreate (8 * 24 * 10)
+let mdModeCount : int[] = Array.zeroCreate 8
+let mdSinkHdmi : int[] = Array.zeroCreate 8       // HDMI VSDB present
+let mdSinkMaxTmds : int[] = Array.zeroCreate 8    // kHz, 0 = not stated
+let mdSinkScdc : int[] = Array.zeroCreate 8
+let mdSinkCta : int[] = Array.zeroCreate 8
+let mdSinkYcc : int[] = Array.zeroCreate 8
 
 let mdModeAt (slot: int) (m: int) (f: int) = mdModes.[(slot * mdModesMax + m) * mfN + f]
 let mdModeSet (slot: int) (m: int) (f: int) (v: int) = mdModes.[(slot * mdModesMax + m) * mfN + f] <- v
@@ -214,8 +214,8 @@ let mdPreferred (slot: int) =
     best
 
 let mdRefreshMilliHz (slot: int) (m: int) =
-    let tot = (mdModeAt slot m mfHtot) * (mdModeAt slot m mfVtot)
-    if tot = 0 then 0 else ((mdModeAt slot m mfClock) * 1000000) / tot
+    let tot = int64 (mdModeAt slot m mfHtot) * int64 (mdModeAt slot m mfVtot)
+    if tot = 0L then 0 else int (int64 (mdModeAt slot m mfClock) * 1000000L / tot)
 
 let mdLogMode (slot: int) (m: int) =
     putd (mdModeAt slot m mfHact)

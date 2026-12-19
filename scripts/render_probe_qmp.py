@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+import json
+from pathlib import Path
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+from PIL import Image
+
+KEY = b"[NEST] key delivered"
+COMMON = (
+    b"[GPU-V] Bound",
+    b"[RENDER-PROBE] software reference PASS",
+    b"[RENDER-PROBE] compositor rejected stale/wrong/undersized and released grants PASS",
+    b"[NEST] parent surface configured",
+)
+MODE = {
+    "software": (
+        b"[GPU-V] VIRGL not offered (2D-only)",
+        b"[RENDER-PROBE] nested software PASS",
+    ),
+    "virgl": (
+        b"[GPU-V] VIRGL accepted",
+        b"[VIRGL] draw fenced readback PASS",
+        b"[RENDER-PROBE] nested VirGL PASS",
+    ),
+}
+BAD = re.compile(
+    rb"\[(?:RENDER-PROBE|VIRGL|NEST|APPS)\].*\bFAIL\b|KERNEL PANIC|\[PANIC\]|"
+    rb"\*\*\* system halted|#(?:GP|PF|UD|DF|TS|NP|SS|MC)[^+]*vector="
+)
+# Screen-space centers in the parent at (100,100), child at (112,128).
+# Check a 5x5 region at each center, away from triangle edges and window chrome.
+PATCHES = {
+    "software": (
+        (144, 160, "ff0000"),  # First triangle alone.
+        (182, 168, "ff0000"),  # First triangle occludes second at overlap.
+        (212, 176, "00ff00"),
+        (260, 236, "102040"),
+    ),
+    "virgl": (
+        (167, 188, "ff8000"),
+        (192, 188, "ff8000"),
+        (222, 188, "ff8000"),
+        (120, 136, "102040"),
+        (262, 188, "102040"),
+        (192, 138, "102040"),
+        (116, 216, "388cfa"),  # Clipped at the left edge.
+        (148, 214, "388cfa"),  # Rect over triangle.
+        (180, 222, "64de95"),  # Last rect wins.
+        (245, 231, "64de95"),
+    ),
+}
+SIZE = (1024, 768)
+
+
+class SerialProof:
+    def __init__(self, stream, mode):
+        self.stream = stream
+        if mode == "apps":
+            self.required = tuple(f"[APPS] ready {i} 480 320".encode() for i in range(4))
+            self.opposite = ()
+        else:
+            self.required = COMMON + MODE[mode]
+            self.opposite = MODE["software" if mode == "virgl" else "virgl"]
+        self.seen = set()
+
+    def read(self):
+        while line := self.stream.readline():
+            if not line.endswith(b"\n"):
+                self.stream.seek(-len(line), 1)
+                return
+            if BAD.search(line) or any(marker in line for marker in self.opposite):
+                raise RuntimeError(f"guest reported {line.decode(errors='replace').strip()}")
+            for marker in (*self.required, KEY):
+                if marker in line:
+                    self.seen.add(marker)
+
+    def missing(self):
+        return ", ".join(marker.decode() for marker in self.required if marker not in self.seen)
+
+
+class Qmp:
+    def __init__(self, stream):
+        self.stream = stream
+        if "QMP" not in self.receive():
+            raise RuntimeError("invalid QMP greeting")
+        self.command("qmp_capabilities")
+
+    def receive(self):
+        while line := self.stream.readline():
+            message = json.loads(line)
+            if "event" not in message:
+                return message
+        raise RuntimeError("QMP disconnected")
+
+    def command(self, name, **arguments):
+        self.stream.write(json.dumps({"execute": name, "arguments": arguments}) + "\n")
+        self.stream.flush()
+        reply = self.receive()
+        if "return" not in reply:
+            raise RuntimeError(f"QMP {name}: {reply}")
+        return reply["return"]
+
+
+def check_guest(vm, proof):
+    proof.read()
+    if vm.poll() is not None:
+        raise RuntimeError(f"QEMU exited early (status {vm.returncode})")
+
+
+def connect(channel, sock, vm, proof, deadline):
+    while time.monotonic() < deadline:
+        check_guest(vm, proof)
+        try:
+            channel.connect(str(sock))
+            return
+        except (FileNotFoundError, ConnectionRefusedError):
+            time.sleep(0.1)
+    raise RuntimeError("timed out opening QMP")
+
+
+def screen_error(path, mode):
+    with Image.open(path) as im:
+        if im.format != "PPM" or im.mode != "RGB" or im.size != SIZE:
+            return f"expected {SIZE} RGB PPM; got {im.size} {im.mode} {im.format}"
+        for x, y, hexrgb in (*PATCHES[mode], (380, 300, "1e2430")):
+            expected = tuple(bytes.fromhex(hexrgb))
+            for py in range(y - 2, y + 3):
+                for px in range(x - 2, x + 3):
+                    actual = im.getpixel((px, py))
+                    if actual != expected:
+                        return f"({px},{py}): RGB {bytes(actual).hex()}, expected {hexrgb}"
+    return None
+
+
+def x11_capture(path):
+    # SDL presents VirGL's texture in its window, not in the Pixman surface
+    # returned by screendump. The X server is private to this test run.
+    windows = subprocess.check_output(["xwininfo", "-root", "-tree"], timeout=5)
+    window = re.search(rb'^\s*(0x[0-9a-f]+) "QEMU \(render-probe(?:-0)?\)[^"]*":', windows, re.M)
+    if window is None:
+        return False
+    # Read visible screen pixels, not the X drawable's backing pixmap:
+    # GLX can present without updating that pixmap.
+    subprocess.run(["import", "-silent", "-screen", "-window", window[1].decode(), "-depth", "8", str(path)],
+                   check=True, timeout=5)
+    return True
+
+
+def exercise_nested_window(qmp, vm, proof, work, deadline):
+    def send(*events):
+        qmp.command("input-send-event", events=list(events))
+        time.sleep(0.04)
+
+    def move(dx, dy):
+        send(*({"type": "rel", "data": {"axis": axis, "value": value}}
+               for axis, value in zip("xy", (dx, dy)) if value))
+
+    # Rebase the PS/2 pointer, then pull the top-left frame toward the
+    # center. A move or a bottom-right resize must not pass this check.
+    for _ in range(11):
+        move(-100, -100)
+    move(98, 79)
+    send({"type": "btn", "data": {"button": "left", "down": True}})
+    move(32, 24)
+    send({"type": "btn", "data": {"button": "left", "down": False}})
+    move(-60, -50)
+    shot = work / "resized.ppm"
+    end = min(deadline, time.monotonic() + 5)
+    while True:
+        check_guest(vm, proof)
+        qmp.command("screendump", filename=str(shot), device="render-gpu", head=0, format="ppm")
+        with Image.open(shot) as image:
+            # New left and top frame, unchanged right and bottom, translated leaf.
+            if (all(image.getpixel(p) == (51, 94, 147) for p in
+                    ((130, 200), (200, 103), (422, 200), (200, 342))) and
+                    image.getpixel((176, 184)) == (255, 0, 0) and
+                    image.getpixel((98, 200)) == (30, 36, 48)):
+                print("RENDER-PROBE: anchored top-left resize PASS", flush=True)
+                break
+        if time.monotonic() >= end:
+            raise RuntimeError(f"wrong parent geometry or child pixels after resize: {shot}")
+        time.sleep(0.1)
+
+
+    # The leaf moved with its parent: its new origin is (144,152). Click
+    # through both compositors and move off the check mark before sampling.
+    move(88, 100)
+    move(0, 100)
+    move(0, 9)
+    for enabled in (True, False):
+        for down in (True, False):
+            send({"type": "btn", "data": {"button": "left", "down": down}})
+        move(50, 0)
+        shot = work / ("tinted.ppm" if enabled else "restored.ppm")
+        expected = ("7f4080", "00bf80", "f8fafd", "5c9ae8") if enabled else (
+            "ff0000", "00ff00", "2c2e34", "2c2e34")
+        end = min(deadline, time.monotonic() + 5)
+        while True:
+            check_guest(vm, proof)
+            qmp.command("screendump", filename=str(shot), device="render-gpu", head=0, format="ppm")
+            with Image.open(shot) as image:
+                actual = tuple(bytes(image.getpixel(p)).hex() for p in
+                               ((176, 184), (244, 200), (156, 265), (153, 257)))
+            if actual == expected:
+                break
+            if time.monotonic() >= end:
+                raise RuntimeError(f"{shot}: expected {expected}, got {actual}")
+            time.sleep(0.1)
+        if enabled:
+            move(-50, 0)
+    print("RENDER-PROBE: nested checkbox, alpha blend and restore PASS", flush=True)
+
+
+def exercise_apps(qmp, vm, proof, work, deadline):
+    def witness(name, check):
+        end = min(deadline, time.monotonic() + 4)
+        shot = work / "apps.ppm"
+        while True:
+            check_guest(vm, proof)
+            qmp.command("screendump", filename=str(shot), device="render-gpu", head=0, format="ppm")
+            with Image.open(shot) as im:
+                if im.size == SIZE and check(im):
+                    im.save(work / f"{name}.png")
+                    return im.copy()
+            if time.monotonic() > end:
+                raise RuntimeError(f"wrong desktop pixels: {name}")
+            time.sleep(.08)
+
+    def send(events):
+        qmp.command("input-send-event", events=events)
+        time.sleep(.05)
+
+    def key(*keys):
+        qmp.command("send-key", keys=[{"type": "qcode", "data": k} for k in keys], **{"hold-time": 60})
+        time.sleep(.12)
+
+    def move(dx, dy):
+        send([{"type": "rel", "data": {"axis": axis, "value": value}}
+              for axis, value in zip("xy", (dx, dy)) if value])
+
+    for _ in range(11):
+        move(-100, -100)
+    x = y = 0
+
+    def go(px, py):
+        nonlocal x, y
+        while (x, y) != (px, py):
+            dx, dy = (min(100, max(-100, d)) for d in (px - x, py - y))
+            move(dx, dy)
+            x += dx
+            y += dy
+
+    def drag(px, py, dx=0, dy=0):
+        go(px, py)
+        for down in (True, False):
+            send([{"type": "btn", "data": {"button": "left", "down": down}}])
+            if down:
+                go(px + dx, py + dy)
+
+    sky, red = (175, 139, 155), (232, 88, 88)
+    paper = (532, 82)
+    first = witness("desktop", lambda im: im.getpixel((170, 162)) == sky and
+                    im.getpixel(paper) == (82, 97, 116) and im.getpixel((764, 82)) == (255, 255, 255))
+    drag(120, 142, 80, 40)
+    witness("paint", lambda im: im.getpixel((170, 162)) == red)
+    key("z")
+    witness("undo", lambda im: im.getpixel((170, 162)) == sky)
+    key("y")
+    witness("redo", lambda im: im.getpixel((170, 162)) == red)
+    drag(594, 58)
+    page = (684, 90, 844, 345)
+    witness("chapter", lambda im: im.crop(page).tobytes() != first.crop(page).tobytes())
+    key("0")
+    witness("width", lambda im: im.getpixel(paper) == (255, 255, 255))
+    drag(68, 436)
+    go(32, 410)
+    caret = (122, 172, 250)
+    witness("caret", lambda im: im.getpixel((68, 432)) == caret)
+    key("shift", "a")
+    witness("insert", lambda im: im.getpixel((76, 432)) == caret)
+    key("ctrl", "z")
+    witness("restored", lambda im: im.getpixel((68, 432)) == caret and im.getpixel((170, 162)) == red)
+    dark, lit = (37, 52, 74), (255, 209, 102)
+    def lights(im, color):
+        return (im.getpixel((669, 560)) == color and im.getpixel((669, 510)) == color
+                and im.getpixel((619, 510)) == lit)
+    witness("lights", lambda im: lights(im, dark))
+    drag(669, 560)
+    go(840, 590)
+    witness("lights-click", lambda im: lights(im, lit))
+    key("r")
+    witness("lights-reset", lambda im: lights(im, dark))
+    key("spc")
+    witness("lights-key", lambda im: lights(im, lit))
+    print("APPS: image drag/undo/redo, PDF page/fit width, F# insert/undo, Wasm click/reset/space PASS", flush=True)
+
+
+def probe(qmp, vm, proof, work, mode, capture, deadline):
+    while True:
+        check_guest(vm, proof)
+        missing = proof.missing()
+        if not missing:
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"missing serial proofs: {missing}")
+        time.sleep(0.1)
+
+    if mode == "apps":
+        exercise_apps(qmp, vm, proof, work, deadline)
+        qmp.command("quit")
+        if vm.wait(timeout=5) != 0:
+            raise RuntimeError("QEMU failed on exit")
+        proof.read()
+        return
+
+    qmp_shot = work / "qmp.ppm"
+    shot = qmp_shot if capture == "qmp" else work / "screen.ppm"
+    deadline_frame = min(deadline, time.monotonic() + 12)
+    while True:
+        check_guest(vm, proof)
+        if capture == "qmp":
+            qmp.command("screendump", filename=str(qmp_shot), device="render-gpu", head=0, format="ppm")
+            mismatch = screen_error(shot, mode)
+        elif x11_capture(shot):
+            mismatch = screen_error(shot, mode)
+        else:
+            mismatch = "QEMU's SDL window was not found"
+        if mismatch is None:
+            break
+        if time.monotonic() >= deadline_frame:
+            raise RuntimeError(f"{capture} scanout does not match: {mismatch}")
+        time.sleep(0.2)
+    # SDL GL scanout has a texture, not a QEMU software DisplaySurface.
+    # The pixel check above samples the displayed X11 window in that mode.
+    print(f"RENDER-PROBE: {capture} scanout RGB regions match ({shot})", flush=True)
+
+    check_guest(vm, proof)
+    if KEY in proof.seen:
+        raise RuntimeError("nested key marker preceded QMP key injection")
+    qmp.command("send-key", keys=[{"type": "qcode", "data": "a"}], **{"hold-time": 80})
+    deadline_key = min(deadline, time.monotonic() + 10)
+    while True:
+        check_guest(vm, proof)
+        if KEY in proof.seen:
+            break
+        if time.monotonic() >= deadline_key:
+            raise RuntimeError("nested compositor did not deliver QMP key 'a'")
+        time.sleep(0.1)
+    if mode == "software":
+        exercise_nested_window(qmp, vm, proof, work, deadline)
+    qmp.command("quit")
+    if vm.wait(timeout=5) != 0:
+        raise RuntimeError(f"QEMU exited with status {vm.returncode} after quit")
+    proof.read()
+
+
+def main():
+    mode, capture, limit, workdir, sockpath, *command = sys.argv[1:]
+    work, sock = Path(workdir), Path(sockpath)
+    serial = work / "serial.log"
+    serial.touch()
+    deadline = time.monotonic() + int(limit)
+    with serial.open("rb") as stream, (work / "qemu.log").open("wb") as log:
+        vm = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        try:
+            proof = SerialProof(stream, mode)
+            with socket.socket(socket.AF_UNIX) as channel:
+                connect(channel, sock, vm, proof, deadline)
+                channel.settimeout(5)
+                with channel.makefile("rw", encoding="utf-8") as monitor:
+                    probe(Qmp(monitor), vm, proof, work, mode, capture, deadline)
+        finally:
+            if vm.poll() is None:
+                vm.terminate()
+                try:
+                    vm.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    vm.kill()
+                    vm.wait()
+            sock.unlink(missing_ok=True)
+    print(f"RENDER-PROBE: PASS ({mode}; guest proofs, visible regions and QMP key; {work})")
+
+
+def stop(_signal, _frame):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+        print(f"RENDER-PROBE: FAIL: {error or 'interrupted'} (logs: {sys.argv[4]})", file=sys.stderr)
+        sys.exit(1)

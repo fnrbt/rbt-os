@@ -5,6 +5,7 @@
     <NoWarn>$(NoWarn);3370</NoWarn>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="Uac2Tests.fs" />
     <Compile Include="Tests.fs" />
   </ItemGroup>
   <ItemGroup>

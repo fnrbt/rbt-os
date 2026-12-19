@@ -3,8 +3,7 @@ module CryptoTest.Program
 open System
 open CryptoTest.Tests
 
-[<EntryPoint>]
-let main argv =
+let private runSuites (argv: string[]) =
     let only = if argv.Length > 0 then Set.ofArray argv else Set.empty
     verbose <- Environment.GetEnvironmentVariable "CT_VERBOSE" = "1"
     printfn "crypto routines: %d bytes; host features 0x%x" Native.codeSize hostFeat
@@ -31,6 +30,15 @@ let main argv =
         "p256sae", TestsEc.testP256Sae
         "sae", TestsEc.testSae
         "ed25519", TestsEc.testEd25519
+        "ecdsa", TestsPk.testEcdsa
+        "rsapub", TestsPk.testRsaPublic
+        "pkcs1", TestsPk.testRsaPkcs1
+        "pss", TestsPk.testRsaPss
+        "lesc", TestsPk.testLeSc
+        "lesclinux", TestsPk.testLeScLinux
+        "cavpsha", TestsCavp.testCavpSha
+        "cavpaes", TestsCavp.testCavpAes
+        "rfc9380", TestsCavp.testRfc9380
         "timing", TestsTiming.testTiming
     ]
     // "timing" is advisory (noise-sensitive on a loaded host): only when named
@@ -47,3 +55,10 @@ let main argv =
         fails <- fails + kv.Value.Fail
     printfn "TOTAL failures: %d" fails
     if fails = 0 then 0 else 1
+
+[<EntryPoint>]
+let main argv =
+    match argv with
+    | [| "host" |] -> TestsHost.run false
+    | [| "host-gc" |] -> TestsHost.run true
+    | _ -> runSuites argv

@@ -8,7 +8,7 @@ linux: the guest init finished ("[probe] done"), the dmesg dump is complete,
 no insmod failed, every WARN / BUG / Oops / panic / Call Trace is claimed by
 a device (its hook's DEV_KSITE regex matches the splat line; that device's
 own check judges it), and QEMU printed no errors.
-os: no KERNEL PANIC, the OS reached its PCI scan, QEMU printed no errors.
+os: PCI scan and native dispatch completed, no fatal errors or denied buffer transfers.
 Prints findings; the last line is the summary.  Exit 0 = PASS, 1 = FAIL.
 """
 import os
@@ -80,10 +80,12 @@ def osboot(d):
     fails, notes = [], []
     serial = read(os.path.join(d, "serial.log")) or []
     for i, l in enumerate(serial):
-        if "KERNEL PANIC" in l:
+        if any(marker in l for marker in ("KERNEL PANIC", "[PANIC]", "*** system halted", "[BUFCAP] STRICT denied")):
             fails.append("OS " + " | ".join(x.strip() for x in serial[i:i + 2])[:200])
     if not any("[PCI] Scan done" in l for l in serial):
         fails.append("OS never finished its PCI scan")
+    if not any("[RBT] dispatch" in l for l in serial):
+        fails.append("OS never reached native dispatch")
     qemu_errors(d, fails, notes)
     return fails, notes
 

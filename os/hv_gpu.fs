@@ -1,0 +1,983 @@
+[<AutoOpen>]
+module HvGpu
+
+// virtio-gpu 2D: guest backing and queue data are accessed through the current
+// NPT, and only handle-owned presentation buffers cross to the compositor.
+let private vgMaxDim = 4096
+let private vgResourceCount = 64
+let private vgResourceBytes = 48<bytes>
+let private vgHostLimit = 96 * 1048576<bytes>
+let private vgMaxEntries = vgMaxDim * vgMaxDim * 4 / 4096
+let private vgMaxRequest = 32<bytes> + vgMaxEntries * 16<bytes>
+let private vgMaxResponse = 1056<bytes>
+let private vgQueueMax = 256
+let private vgCursorDim = 64
+let private vgCursorPages = 4
+let private vgStagePages = (vgMaxRequest + vgMaxResponse + 4095<bytes>) / 4096<bytes>
+
+let private vgOk = 0x1100
+let private vgErr = 0x1200
+let private vgOom = 0x1201
+let private vgInvalidScanout = 0x1202
+let private vgInvalidResource = 0x1203
+let private vgInvalidParam = 0x1205
+
+[<Struct; RawOverlay>]
+type private VgResource = {
+    mutable Pixels: KPtr
+    mutable Entries: KPtr
+    mutable Total: int64<bytes>
+    mutable Id: int
+    mutable Format: int
+    mutable W: int
+    mutable H: int
+    mutable Pages: int
+    mutable EntryCount: int
+}
+
+[<Struct>]
+type private VgBox = { X0: int; Y0: int; X1: int; Y1: int }
+
+type private VgBuffer = { mutable Handle: BufH; mutable Dirty: VgBox; mutable Cursor: VgBox }
+
+type private VgState = {
+    Resources: KPtr
+    Ctrl: KPtr
+    Cursorq: KPtr
+    Request: KPtr
+    Response: KPtr
+    WriteDesc: KPtr
+    mutable Writes: int
+    mutable HostBytes: int<bytes>
+    mutable ScanId: int
+    mutable Scan: VgBox
+    mutable Cursor: KPtr
+    mutable CursorId: int
+    mutable CursorW: int
+    mutable CursorH: int
+    mutable CursorX: int
+    mutable CursorY: int
+    mutable HotX: int
+    mutable HotY: int
+    mutable DisplayW: int
+    mutable DisplayH: int
+    Compositor: GpuClient
+    mutable Sid: int
+    mutable SurfaceW: int
+    mutable SurfaceH: int
+    mutable Serial: int
+    mutable ResizeW: int
+    mutable ResizeH: int
+    mutable AwaitSerial: bool
+    mutable AwaitScanout: bool
+    mutable Keyboard: SendEndpoint
+    mutable Tablet: SendEndpoint
+    mutable InputMsg: int
+    mutable InputTo: int
+    mutable Damage: VgBox
+    mutable Front: int
+    Buffers: VgBuffer[]
+}
+
+let private vgEmpty = { X0 = 0; Y0 = 0; X1 = 0; Y1 = 0 }
+let private vgIsEmpty (b: VgBox) = b.X0 >= b.X1 || b.Y0 >= b.Y1
+let private vgBox x y w h = { X0 = x; Y0 = y; X1 = x + w; Y1 = y + h }
+let private vgIntersect (a: VgBox) (b: VgBox) =
+    { X0 = max a.X0 b.X0; Y0 = max a.Y0 b.Y0; X1 = min a.X1 b.X1; Y1 = min a.Y1 b.Y1 }
+let private vgUnion (a: VgBox) (b: VgBox) =
+    if vgIsEmpty a then b
+    elif vgIsEmpty b then a
+    else { X0 = min a.X0 b.X0; Y0 = min a.Y0 b.Y0; X1 = max a.X1 b.X1; Y1 = max a.Y1 b.Y1 }
+let private vgSize (s: VgState) = vgBox 0 0 (s.Scan.X1 - s.Scan.X0) (s.Scan.Y1 - s.Scan.Y0)
+let private vgPageCount (n: int<bytes>) = (n + 4095<bytes>) / 4096<bytes>
+let private vgFreePages (p: KPtr) count =
+    if not (kIsNull p) then
+        for i = 0 to count - 1 do pageFreeK (kAdd p (i * 4096<bytes>))
+
+let private vgResource (s: VgState) index = kAdd s.Resources (index * vgResourceBytes)
+let private vgFind (s: VgState) id =
+    let mutable p = kptrNull
+    let mutable i = 0
+    while i < vgResourceCount && kIsNull p do
+        let q = vgResource s i
+        if (kStruct<VgResource> q).Id = id then p <- q
+        i <- i + 1
+    p
+
+let private vgAttachPages n = vgPageCount (n * 24<bytes>)
+
+let private vgDetach (s: VgState) (p: KPtr) =
+    let mutable e = kStruct<VgResource> p
+    if not (kIsNull e.Entries) then
+        let n = vgAttachPages e.EntryCount
+        vgFreePages e.Entries n
+        s.HostBytes <- s.HostBytes - n * 4096<bytes>
+        e.Entries <- kptrNull
+        e.EntryCount <- 0
+        e.Total <- 0L<bytes>
+
+let private vgUnref (s: VgState) (p: KPtr) =
+    vgDetach s p
+    let e = kStruct<VgResource> p
+    vgFreePages e.Pixels e.Pages
+    s.HostBytes <- s.HostBytes - e.Pages * 4096<bytes>
+    kZero p vgResourceBytes
+
+let private vgFormatOk f = f = 1 || f = 2 || f = 3 || f = 4 || f = 67 || f = 68 || f = 121 || f = 134
+
+let private vgCreate (s: VgState) (q: KPtr) =
+    let id = kRd32 q 24<bytes>
+    let fmt = kRd32 q 28<bytes>
+    let w = kRd32 q 32<bytes>
+    let h = kRd32 q 36<bytes>
+    if id = 0 || not (kIsNull (vgFind s id)) then vgInvalidResource
+    elif not (vgFormatOk fmt) || w <= 0 || h <= 0 || w > vgMaxDim || h > vgMaxDim then vgInvalidParam
+    else
+        let n = vgPageCount (w * h * 4<bytes>)
+        let slot = vgFind s 0
+        if kIsNull slot || s.HostBytes + n * 4096<bytes> > vgHostLimit then vgOom
+        else
+            let p = pageAllocContiguousK n
+            if kIsNull p then vgOom
+            else
+                kZero p (n * 4096<bytes>)
+                let mutable e = kStruct<VgResource> slot
+                e.Pixels <- p
+                e.Id <- id
+                e.Format <- fmt
+                e.W <- w
+                e.H <- h
+                e.Pages <- n
+                s.HostBytes <- s.HostBytes + n * 4096<bytes>
+                vgOk
+
+// Return a valid backing resource for a nonzero wire id, never a free slot.
+let private vgGet (s: VgState) id = if id = 0 then kptrNull else vgFind s id
+
+let private vgAttach (s: VgState) (q: KPtr) (len: int<bytes>) =
+    let p = vgGet s (kRd32 q 24<bytes>)
+    let n = kRd32 q 28<bytes>
+    if kIsNull p then vgInvalidResource
+    elif n <= 0 || n > vgMaxEntries || n * 16<bytes> > len - 32<bytes> then vgInvalidParam
+    else
+        let mutable e = kStruct<VgResource> p
+        let pages = vgAttachPages n
+        if not (kIsNull e.Entries) then vgErr
+        elif s.HostBytes + pages * 4096<bytes> > vgHostLimit then vgOom
+        else
+            let entries = pageAllocContiguousK pages
+            if kIsNull entries then vgOom
+            else
+                let mutable total = 0L<bytes>
+                let mutable valid = true
+                let mutable i = 0
+                while i < n && valid do
+                    let src = 32<bytes> + i * 16<bytes>
+                    let address = kRd64 q src
+                    let bytes = (int64 (kRd32 q (src + 8<bytes>)) &&& 0xFFFFFFFFL) * 1L<bytes>
+                    if bytes = 0L<bytes> || not (bqRange s.Ctrl GuestDmaDirection.GuestDmaRead (guestIOVA address) bytes) then valid <- false
+                    else
+                        let dst = i * 24<bytes>
+                        kWr64 entries dst address
+                        kWr64 entries (dst + 8<bytes>) (int64 bytes)
+                        kWr64 entries (dst + 16<bytes>) (int64 total)
+                        total <- total + bytes
+                    i <- i + 1
+                if not valid then
+                    vgFreePages entries pages
+                    vgInvalidParam
+                else
+                    e.Entries <- entries
+                    e.EntryCount <- n
+                    e.Total <- total
+                    s.HostBytes <- s.HostBytes + pages * 4096<bytes>
+                    vgOk
+
+let private vgCopyBacking (bq: KPtr) (entries: KPtr) count (offset: int64<bytes>) (dst: KPtr) (len: int<bytes>) =
+    let mutable lo = 0
+    let mutable hi = count - 1
+    while lo < hi do
+        let mid = (lo + hi + 1) / 2
+        if kRd64 entries (mid * 24<bytes> + 16<bytes>) <= int64 offset then lo <- mid else hi <- mid - 1
+    let mutable i = lo
+    let mutable doneBytes = 0<bytes>
+    let mutable ok = true
+    while doneBytes < len && i < count && ok do
+        let at = i * 24<bytes>
+        let within = int64 offset + int64 doneBytes - kRd64 entries (at + 16<bytes>)
+        let take = int (min (int64 (len - doneBytes)) (kRd64 entries (at + 8<bytes>) - within)) * 1<bytes>
+        ok <- bqCopy bq (guestIOVA (kRd64 entries at + within)) (kAdd dst doneBytes) take GuestDmaDirection.GuestDmaRead
+        doneBytes <- doneBytes + take
+        i <- i + 1
+    ok && doneBytes = len
+
+// Virtio coordinates are unsigned. Reject the upper half before performing
+// any sum or computing a pointer. Subtraction makes the containment test safe.
+let private vgRect (q: KPtr) w h =
+    let x = kRd32 q 24<bytes>
+    let y = kRd32 q 28<bytes>
+    let rw = kRd32 q 32<bytes>
+    let rh = kRd32 q 36<bytes>
+    if x >= 0 && y >= 0 && rw >= 0 && rh >= 0 && x <= w && y <= h && rw <= w - x && rh <= h - y then
+        vgBox x y rw rh
+    else vgBox -1 0 0 0
+
+let private vgTransfer (s: VgState) (q: KPtr) =
+    let p = vgGet s (kRd32 q 48<bytes>)
+    if kIsNull p then vgInvalidResource
+    else
+        let e = kStruct<VgResource> p
+        let b = vgRect q e.W e.H
+        let offset = kRd64 q 40<bytes> * 1L<bytes>
+        if b.X0 < 0 then vgInvalidParam
+        elif kIsNull e.Entries then vgErr
+        elif vgIsEmpty b then vgOk
+        else
+            let len = (b.X1 - b.X0) * 4<bytes>
+            let stride = e.W * 4<bytes>
+            let extent = int64 ((b.Y1 - b.Y0 - 1) * stride + len) * 1L<bytes>
+            if offset < 0L<bytes> || extent > e.Total || offset > e.Total - extent then vgInvalidParam
+            else
+                let mutable y = b.Y0
+                let mutable ok = true
+                while y < b.Y1 && ok do
+                    let src = offset + int64 ((y - b.Y0) * stride) * 1L<bytes>
+                    let dst = kAdd e.Pixels (y * stride + b.X0 * 4<bytes>)
+                    ok <- vgCopyBacking s.Ctrl e.Entries e.EntryCount src dst len
+                    y <- y + 1
+                if ok then vgOk else vgInvalidParam
+
+// 32-bit virtio pixel formats to little-endian B,G,R,X.
+let private vgPixel fmt (p: int) =
+    if fmt = 1 || fmt = 2 then p
+    elif fmt = 3 || fmt = 4 then
+        ((p >>> 24) &&& 255) ||| ((p >>> 8) &&& 0xFF00) ||| ((p <<< 8) &&& 0xFF0000)
+    elif fmt = 67 || fmt = 134 then
+        ((p >>> 16) &&& 255) ||| (p &&& 0xFF00) ||| ((p &&& 255) <<< 16)
+    else (p >>> 8) &&& 0xFFFFFF
+
+// Linux can upload its ARGB cursor in a dumb XRGB resource. The scanout
+// ignores X, but the cursor plane must preserve that byte as coverage.
+let private vgCursorAlpha fmt (p: int) =
+    if fmt = 1 || fmt = 2 || fmt = 67 || fmt = 134 then (p >>> 24) &&& 255
+    else p &&& 255
+
+let private vgCursorBox (s: VgState) =
+    if s.CursorId = 0 then vgEmpty
+    else vgIntersect (vgSize s) (vgBox (s.CursorX - s.HotX) (s.CursorY - s.HotY) s.CursorW s.CursorH)
+
+let private vgDamage (s: VgState) (box: VgBox) =
+    if not (vgIsEmpty box) then
+        s.Damage <- vgUnion s.Damage box
+        for i = 0 to s.Buffers.Length - 1 do
+            let b = s.Buffers.[i]
+            if bufRaw b.Handle <> 0 then b.Dirty <- vgUnion b.Dirty box
+
+let private vgScanChanged (s: VgState) =
+    let size = vgSize s
+    s.Damage <- size
+    for i = 0 to s.Buffers.Length - 1 do
+        let b = s.Buffers.[i]
+        if bufRaw b.Handle <> 0 then b.Dirty <- size
+
+let private vgContains (a: VgBox) (b: VgBox) =
+    a.X0 <= b.X0 && a.Y0 <= b.Y0 && a.X1 >= b.X1 && a.Y1 >= b.Y1
+
+let private vgRowEqual (e: VgResource) (scan: VgBox) (handle: BufH) (linear: KPtr) y x0 x1 =
+    let stride = (scan.X1 - scan.X0) * 4
+    let src = kAdd e.Pixels (((scan.Y0 + y) * e.W + scan.X0 + x0) * 4<bytes>)
+    let row = y * stride + x0 * 4
+    let len = (x1 - x0) * 4
+    if not (kIsNull linear) then kEq src (kAdd linear (row * 1<bytes>)) (len * 1<bytes>)
+    else
+        let mutable same = true
+        let mutable off = 0
+        while same && off < len do
+            let start = row + off
+            let n = min (len - off) (bufSpan (bufRaw handle) start)
+            same <- kEq (kAdd src (off * 1<bytes>)) (bufAtK handle start n) (n * 1<bytes>)
+            off <- off + n
+        same
+
+// Some guest stacks upload and flush the entire scanout for a tiny write.
+// Compare that request against the last submitted immutable RGB buffer, not
+// a partially updated reusable buffer. Narrow only when their layouts match
+// and nothing has composited a cursor into the front image.
+let private vgFlushDamage (s: VgState) (e: VgResource) (box: VgBox) =
+    let size = vgSize s
+    if s.Front < 0 || box <> size || vgContains s.Damage box || (e.Format <> 1 && e.Format <> 2) then box
+    else
+        let front = s.Buffers.[s.Front]
+        if not (vgIsEmpty front.Cursor) then box
+        else
+            let handle = front.Handle
+            let linear = if bufChunks (bufRaw handle) = 1 then bufAddrK handle else kptrNull
+            let mutable top = box.Y0
+            while top < box.Y1 && vgRowEqual e s.Scan handle linear top box.X0 box.X1 do top <- top + 1
+            if top = box.Y1 then vgEmpty
+            else
+                let mutable bottom = box.Y1 - 1
+                while bottom > top && vgRowEqual e s.Scan handle linear bottom box.X0 box.X1 do bottom <- bottom - 1
+                let mutable left = box.X1
+                let mutable right = box.X0
+                let mutable y = top
+                while y <= bottom && (left > box.X0 || right < box.X1) do
+                    if not (vgRowEqual e s.Scan handle linear y box.X0 left) then
+                        let mutable lo = box.X0
+                        let mutable hi = left - 1
+                        while lo < hi do
+                            let mid = (lo + hi) / 2
+                            if vgRowEqual e s.Scan handle linear y lo (mid + 1) then lo <- mid + 1 else hi <- mid
+                        left <- lo
+                    if not (vgRowEqual e s.Scan handle linear y right box.X1) then
+                        let mutable lo = right + 1
+                        let mutable hi = box.X1
+                        while lo < hi do
+                            let mid = (lo + hi) / 2
+                            if vgRowEqual e s.Scan handle linear y mid hi then hi <- mid else lo <- mid + 1
+                        right <- hi
+                    y <- y + 1
+                { X0 = left; Y0 = top; X1 = right; Y1 = bottom + 1 }
+
+let private vgCopyBox (s: VgState) (p: KPtr) (handle: BufH) (box: VgBox) =
+    let e = kStruct<VgResource> p
+    let w = s.Scan.X1 - s.Scan.X0
+    let h = bufRaw handle
+    let stride = w * 4<bytes>
+    let mutable y = box.Y0
+    while y < box.Y1 do
+        let src = kAdd e.Pixels (((s.Scan.Y0 + y) * e.W + s.Scan.X0 + box.X0) * 4<bytes>)
+        let row = y * stride + box.X0 * 4<bytes>
+        let len = (box.X1 - box.X0) * 4<bytes>
+        let mutable off = 0<bytes>
+        while off < len do
+            let start = row + off
+            let n = min (len - off) (bufSpan h (int start) * 1<bytes>)
+            let dst = bufAtK handle (int start) (int n)
+            if e.Format = 1 || e.Format = 2 then kCopy dst (kAdd src off) n
+            else
+                let mutable x = 0<bytes>
+                while x < n do
+                    kWr32 dst x (vgPixel e.Format (kRd32 src (off + x)))
+                    x <- x + 4<bytes>
+            off <- off + n
+        y <- y + 1
+
+let private vgBlend (src: int) (dst: int) alpha =
+    let mutable p = 0
+    let mutable shift = 0
+    while shift < 24 do
+        let sc = (src >>> shift) &&& 255
+        let dc = (dst >>> shift) &&& 255
+        p <- p ||| (((sc * alpha + dc * (255 - alpha)) / 255) <<< shift)
+        shift <- shift + 8
+    p
+
+let private vgDrawCursor (s: VgState) (handle: BufH) (box: VgBox) =
+    let w = s.Scan.X1 - s.Scan.X0
+    let ox = s.CursorX - s.HotX
+    let oy = s.CursorY - s.HotY
+    let mutable y = box.Y0
+    while y < box.Y1 do
+        let mutable x = box.X0
+        while x < box.X1 do
+            let pixel = kRd32 s.Cursor (((y - oy) * s.CursorW + x - ox) * 4<bytes>)
+            let a = (pixel >>> 24) &&& 255
+            if a > 0 then
+                let dst = bufAtK handle ((y * w + x) * 4) 4
+                let color = if a = 255 then pixel else vgBlend pixel (kRd32 dst 0<bytes>) a
+                kWr32 dst 0<bytes> color
+            x <- x + 1
+        y <- y + 1
+
+let private vgReleaseBuffers (s: VgState) =
+    s.Front <- -1
+    for i = 0 to s.Buffers.Length - 1 do
+        let b = s.Buffers.[i]
+        if bufRaw b.Handle <> 0 then bufRelease (bufRaw b.Handle)
+        b.Handle <- bufH 0
+        b.Dirty <- vgEmpty
+        b.Cursor <- vgEmpty
+
+let private vgUpdateCursor (s: VgState) (q: KPtr) =
+    let id = kRd32 q 40<bytes>
+    if id = 0 then
+        s.CursorId <- 0
+        true
+    else
+        let p = vgGet s id
+        if kIsNull p then false
+        else
+            let e = kStruct<VgResource> p
+            let hx = kRd32 q 44<bytes>
+            let hy = kRd32 q 48<bytes>
+            if e.W > vgCursorDim || e.H > vgCursorDim || hx < 0 || hx >= e.W || hy < 0 || hy >= e.H then false
+            else
+                if kIsNull s.Cursor then s.Cursor <- pageAllocContiguousK vgCursorPages
+                if kIsNull s.Cursor then false
+                else
+                    for i = 0 to e.W * e.H - 1 do
+                        let at = i * 4<bytes>
+                        let raw = kRd32 e.Pixels at
+                        let rgb = vgPixel e.Format raw &&& 0xFFFFFF
+                        kWr32 s.Cursor at (rgb ||| (vgCursorAlpha e.Format raw <<< 24))
+                    s.CursorId <- id
+                    s.CursorW <- e.W
+                    s.CursorH <- e.H
+                    s.HotX <- hx
+                    s.HotY <- hy
+                    true
+
+let private vgCursorCommand (s: VgState) (q: KPtr) =
+    let typ = kRd32 q 0<bytes>
+    if kRd32 q 24<bytes> = 0 && (typ = 0x0300 || typ = 0x0301) then
+        let x = max (-vgCursorDim) (min (vgMaxDim + vgCursorDim) (kRd32 q 28<bytes>))
+        let y = max (-vgCursorDim) (min (vgMaxDim + vgCursorDim) (kRd32 q 32<bytes>))
+        let old = vgCursorBox s
+        if (typ = 0x0301 && (x <> s.CursorX || y <> s.CursorY)) || (typ = 0x0300 && vgUpdateCursor s q) then
+            s.CursorX <- x
+            s.CursorY <- y
+            s.Damage <- vgUnion s.Damage (vgUnion old (vgCursorBox s))
+
+// Retain the window through a disabled scanout. During a compositor
+// resize, leave its last good image in place until the new mode arrives.
+let private vgDisableScanout (s: VgState) =
+    if s.ScanId <> 0 then
+        s.ScanId <- 0
+        s.Scan <- vgEmpty
+        s.Damage <- vgBox 0 0 s.SurfaceW s.SurfaceH
+
+let private vgSetScanout (s: VgState) (q: KPtr) =
+    let id = kRd32 q 44<bytes>
+    if kRd32 q 40<bytes> <> 0 then vgInvalidScanout
+    elif id = 0 then
+        vgDisableScanout s
+        vgOk
+    else
+        let p = vgGet s id
+        if kIsNull p then vgInvalidResource
+        else
+            let e = kStruct<VgResource> p
+            let b = vgRect q e.W e.H
+            if vgIsEmpty b then vgInvalidParam
+            else
+                if s.ScanId <> id || s.Scan <> b then
+                    s.ScanId <- id
+                    s.Scan <- b
+                    if not s.AwaitSerial then
+                        s.ResizeW <- 0
+                        s.ResizeH <- 0
+                    vgScanChanged s
+                vgOk
+
+let private vgFlush (s: VgState) (q: KPtr) =
+    let id = kRd32 q 40<bytes>
+    let p = vgGet s id
+    if kIsNull p then vgInvalidResource
+    else
+        let e = kStruct<VgResource> p
+        let b = vgRect q e.W e.H
+        if b.X0 < 0 then vgInvalidParam
+        else
+            if id = s.ScanId then
+                let b = vgIntersect b s.Scan
+                let damage = { X0 = b.X0 - s.Scan.X0; Y0 = b.Y0 - s.Scan.Y0
+                               X1 = b.X1 - s.Scan.X0; Y1 = b.Y1 - s.Scan.Y0 }
+                vgDamage s (vgFlushDamage s e damage)
+            vgOk
+
+let private vgDisplayInfo (s: VgState) =
+    kZero (kAdd s.Response 24<bytes>) (16 * 24<bytes>)
+    kWr32 s.Response 32<bytes> s.DisplayW
+    kWr32 s.Response 36<bytes> s.DisplayH
+    kWr32 s.Response 40<bytes> 1
+
+let private vgEdid (s: VgState) =
+    let r = s.Response
+    kZero (kAdd r 24<bytes>) (vgMaxResponse - 24<bytes>)
+    kWr32 r 24<bytes> 128
+    let e = kAdd r 32<bytes>
+    kWr64 e 0<bytes> 0x00FFFFFFFFFFFF00L
+    kWr16 e 8<bytes> 0x631A // FSC manufacturer letters, big-endian
+    kWr16 e 10<bytes> 1
+    kWr8 e 16<bytes> 1
+    kWr8 e 17<bytes> 36 // 2026
+    kWr8 e 18<bytes> 1
+    kWr8 e 19<bytes> 4
+    kWr8 e 20<bytes> 0x80 // digital
+    kWr8 e 23<bytes> 120 // gamma 2.2
+    kWr8 e 24<bytes> 2 // preferred timing is the first DTD
+    kWr64 e 38<bytes> 0x0101010101010101L // no standard timings
+    kWr64 e 46<bytes> 0x0101010101010101L
+    let w = s.DisplayW
+    let h = s.DisplayH
+    let d = kAdd e 54<bytes>
+    // Preferred timing: active pixels plus fixed digital blanking, nominal
+    // 60 Hz. The largest modes fit the 16-bit 10 kHz pixel clock at lower Hz.
+    kWr16 d 0<bytes> (min 65535 ((w + 160) * (h + 32) * 6 / 1000))
+    kWr8 d 2<bytes> (w &&& 255)
+    kWr8 d 3<bytes> 160
+    kWr8 d 4<bytes> ((w >>> 8) <<< 4)
+    kWr8 d 5<bytes> (h &&& 255)
+    kWr8 d 6<bytes> 32
+    kWr8 d 7<bytes> ((h >>> 8) <<< 4)
+    kWr8 d 8<bytes> 48
+    kWr8 d 9<bytes> 32
+    kWr8 d 10<bytes> 0x35
+    kWr8 d 17<bytes> 0x1A
+    kWr8 e 75<bytes> 0xFC
+    let _ = strCopyBytes "FSC display\n " (kAdd e 77<bytes>) 13<bytes>
+    kWr8 e 93<bytes> 0x10
+    kWr8 e 111<bytes> 0x10
+    let mutable sum = 0
+    for i = 0 to 126 do sum <- sum + kRd8 e (i * 1<bytes>)
+    kWr8 e 127<bytes> ((-sum) &&& 255)
+
+let private vgControl (s: VgState) (q: KPtr) (len: int<bytes>) =
+    let r = s.Response
+    let typ = kRd32 q 0<bytes>
+    let mutable responseLen = 24<bytes>
+    let rc =
+        if typ = 0x0100 then
+            vgDisplayInfo s
+            responseLen <- 408<bytes>
+            0x1101
+        elif typ = 0x0101 && len >= 40<bytes> then vgCreate s q
+        elif typ = 0x0102 && len >= 32<bytes> then
+            let id = kRd32 q 24<bytes>
+            let p = vgGet s id
+            if kIsNull p then vgInvalidResource
+            else
+                if id = s.CursorId then
+                    let old = vgCursorBox s
+                    s.CursorId <- 0
+                    s.Damage <- vgUnion s.Damage old
+                if id = s.ScanId then vgDisableScanout s
+                vgUnref s p
+                vgOk
+        elif typ = 0x0103 && len >= 48<bytes> then vgSetScanout s q
+        elif typ = 0x0104 && len >= 48<bytes> then vgFlush s q
+        elif typ = 0x0105 && len >= 56<bytes> then vgTransfer s q
+        elif typ = 0x0106 && len >= 32<bytes> then vgAttach s q len
+        elif typ = 0x0107 && len >= 32<bytes> then
+            let p = vgGet s (kRd32 q 24<bytes>)
+            if kIsNull p then vgInvalidResource
+            else
+                vgDetach s p
+                vgOk
+        elif typ = 0x010A && len >= 32<bytes> then
+            if kRd32 q 24<bytes> <> 0 then vgInvalidScanout
+            else
+                vgEdid s
+                responseLen <- vgMaxResponse
+                0x1104
+        else vgErr
+    kWr32 r 0<bytes> rc
+    let flags = kRd32 q 4<bytes> &&& 1
+    kWr32 r 4<bytes> flags
+    kWr64 r 8<bytes> (if flags = 1 then kRd64 q 8<bytes> else 0L)
+    kWr64 r 16<bytes> 0L
+    responseLen
+
+// Read each descriptor once and snapshot the writable spans before running
+// the request. SPLIT descriptors only: INDIRECT_DESC was not negotiated.
+let private vgGather (s: VgState) (bq: KPtr) head (cursor: bool) =
+    let num = bqNum bq
+    let mutable d = head
+    let mutable count = 0
+    let mutable writes = 0
+    let mutable readLen = 0<bytes>
+    let mutable capacity = 0<bytes>
+    let mutable doneChain = false
+    let mutable ok = true
+    while not doneChain && ok && count < num do
+        let struct (valid, iova, len, flags, next) = bqDesc bq d
+        if not valid || len < 0<bytes> || flags &&& ~~~3 <> 0 then ok <- false
+        elif flags &&& 2 <> 0 then
+            if cursor || not (bqRange bq GuestDmaDirection.GuestDmaWrite iova (int64 len * 1L<bytes>)) then ok <- false
+            else
+                let o = writes * 16<bytes>
+                kWr64 s.WriteDesc o (int64 iova)
+                kWr32 s.WriteDesc (o + 8<bytes>) (int len)
+                capacity <- capacity + min len (vgMaxResponse - capacity)
+                writes <- writes + 1
+        elif writes > 0 || len > vgMaxRequest - readLen then ok <- false
+        else
+            ok <- bqCopy bq iova (kAdd s.Request readLen) len GuestDmaDirection.GuestDmaRead
+            readLen <- readLen + len
+        doneChain <- flags &&& 1 = 0
+        d <- next
+        count <- count + 1
+    s.Writes <- writes
+    if ok && doneChain && (cursor || capacity >= 24<bytes>) then readLen else 0<bytes>
+
+let private vgScatter (s: VgState) (bq: KPtr) (len: int<bytes>) =
+    let mutable wrote = 0<bytes>
+    let mutable i = 0
+    let mutable ok = true
+    while wrote < len && i < s.Writes && ok do
+        let at = i * 16<bytes>
+        let n = min (len - wrote) (kRd32 s.WriteDesc (at + 8<bytes>) * 1<bytes>)
+        if n > 0<bytes> then
+            ok <- bqCopy bq (guestIOVA (kRd64 s.WriteDesc at)) (kAdd s.Response wrote) n GuestDmaDirection.GuestDmaWrite
+            if ok then wrote <- wrote + n
+        i <- i + 1
+    int wrote
+
+let private vgDrain (s: VgState) (bq: KPtr) (cursor: bool) =
+    bqNoNotify bq 1
+    let mutable count = 0
+    let mutable walked = 0
+    let mutable head = bqPop bq
+    while head >= 0 do
+        let len = vgGather s bq head cursor
+        let used =
+            if cursor then
+                if len >= 56<bytes> then vgCursorCommand s s.Request
+                0
+            elif len >= 24<bytes> then
+                let response = vgControl s s.Request len
+                vgScatter s bq response
+            else 0
+        if bqPush bq head used then count <- count + 1
+        walked <- walked + 1
+        // Recheck commands even against a perpetually replenished queue.
+        head <- if walked < 16 then bqPop bq else -1
+    bqNoNotify bq 0
+    count
+
+let private vgCompMsg (size: int) (header: int64) =
+    let m = msgAlloc size
+    if m > 0 then compMsgInit (msgPayloadK m) header |> ignore
+    m
+
+let private vgDropInput (s: VgState) =
+    if s.InputMsg > 0 then msgRelease s.InputMsg
+    s.InputMsg <- 0
+    s.InputTo <- 0
+
+let private vgDisconnect (s: VgState) =
+    vgDropInput s
+    if int64 s.Keyboard <> 0L then endpointCloseSend s.Keyboard |> ignore
+    if int64 s.Tablet <> 0L then endpointCloseSend s.Tablet |> ignore
+    s.Keyboard <- 0L<sendendpoint>
+    s.Tablet <- 0L<sendendpoint>
+    gpuClose s.Compositor
+    s.Sid <- -1
+    vgReleaseBuffers s
+
+let private vgCall (s: VgState) (m: int) (buf: BufH) =
+    let rc = gpuCall s.Compositor m (bufRaw buf)
+    if not (gpuClientAvailable s.Compositor) then vgDisconnect s
+    rc
+
+let private vgDestroy (s: VgState) =
+    vgDropInput s
+    if s.Sid >= 0 then
+        let m = vgCompMsg COMP_EV_FOCUS_SIZE COMP_EV_FOCUS_HDR
+        if m > 0 then
+            let mutable e = kStruct<CompEvFocus> (msgPayloadK m)
+            e.Sid <- s.Sid
+            e.In <- 0
+            e.Tsc <- int64 (cycles ())
+            s.InputMsg <- m
+            s.InputTo <- 3
+        let m = vgCompMsg COMP_SURF_DESTROY_SIZE COMP_SURF_DESTROY_HDR
+        if m > 0 then
+            let mutable d = kStruct<CompSurfDestroy> (msgPayloadK m)
+            d.Sid <- s.Sid
+            if vgCall s m (bufH 0) <> 1 then vgDisconnect s
+        else vgDisconnect s
+    s.Sid <- -1
+    s.SurfaceW <- 0
+    s.SurfaceH <- 0
+    s.ResizeW <- 0
+    s.ResizeH <- 0
+    s.Serial <- 0
+    s.AwaitSerial <- false
+    s.AwaitScanout <- false
+    vgReleaseBuffers s
+
+let private vgPresentDue (s: VgState) =
+    not (vgIsEmpty s.Damage) && not s.AwaitSerial &&
+    (if s.ScanId = 0 then s.Sid >= 0 && not s.AwaitScanout
+     else
+         let size = vgSize s
+         (size.X1 = s.SurfaceW && size.Y1 = s.SurfaceH) ||
+         (not s.AwaitScanout && (size.X1 <> s.ResizeW || size.Y1 <> s.ResizeH)))
+
+let private vgSurface (s: VgState) w h =
+    if s.Sid < 0 then
+        let m = vgCompMsg COMP_SURF_CREATE_SIZE COMP_SURF_CREATE_HDR
+        if m > 0 then
+            let mutable c = kStruct<CompSurfCreate> (msgPayloadK m)
+            c.W <- w
+            c.H <- h
+            c.Flags <- COMP_F_OPAQUE ||| COMP_F_DECORATED ||| COMP_F_RESIZABLE ||| COMP_F_HIDE_POINTER
+            c.X <- 0
+            c.Y <- 0
+            c.Pad <- 0
+            s.Sid <- vgCall s m (bufH 0)
+            if s.Sid >= 0 then
+                s.ResizeW <- w
+                s.ResizeH <- h
+                s.AwaitSerial <- true
+    elif w <> s.SurfaceW || h <> s.SurfaceH then
+        let m = vgCompMsg COMP_SURF_RESIZE_SIZE COMP_SURF_RESIZE_HDR
+        if m > 0 then
+            let mutable c = kStruct<CompSurfResize> (msgPayloadK m)
+            c.Sid <- s.Sid
+            c.W <- w
+            c.H <- h
+            c.Pad <- 0
+            // A resize can be refused (e.g. fullscreen). Retry only after
+            // new geometry or a different scanout, not every frame tick.
+            s.ResizeW <- w
+            s.ResizeH <- h
+            s.AwaitSerial <- vgCall s m (bufH 0) = 1
+    s.Sid >= 0 && not s.AwaitSerial && w = s.SurfaceW && h = s.SurfaceH
+
+let private vgPresent (s: VgState) =
+    if gpuClientAvailable s.Compositor && vgPresentDue s then
+        let p = vgGet s s.ScanId
+        let size = if s.ScanId = 0 then vgBox 0 0 s.SurfaceW s.SurfaceH else vgSize s
+        let w = size.X1
+        let h = size.Y1
+        if vgSurface s w h then
+            if s.ScanId <> 0 then s.AwaitScanout <- false
+            let mutable pick = -1
+            let mutable freeSlot = -1
+            let mutable i = 0
+            while pick < 0 && i < s.Buffers.Length do
+                let handle = bufRaw s.Buffers.[i].Handle
+                if handle = 0 then freeSlot <- i
+                elif bufRefs handle = 1 then pick <- i
+                i <- i + 1
+            if pick < 0 && freeSlot >= 0 then
+                let handle = bufAllocTry (w * h * 4)
+                if handle > 0 then
+                    pick <- freeSlot
+                    s.Buffers.[pick].Handle <- bufH handle
+                    s.Buffers.[pick].Dirty <- size
+            if pick >= 0 then
+                let m = vgCompMsg COMP_SURF_PRESENT_SIZE COMP_SURF_PRESENT_HDR
+                if m > 0 then
+                    let b = s.Buffers.[pick]
+                    if kIsNull p then
+                        bufFill (bufRaw b.Handle) 0 (w * h * 4) 0
+                        b.Cursor <- vgEmpty
+                    else
+                        // Restore only the source damage and this buffer's
+                        // old cursor, not the rectangle between old/new cursor
+                        // positions or between cursor and content damage.
+                        let cursor = vgCursorBox s
+                        if not (vgIsEmpty b.Dirty) then vgCopyBox s p b.Handle b.Dirty
+                        if not (vgIsEmpty b.Cursor) && not (vgContains b.Dirty b.Cursor) then
+                            vgCopyBox s p b.Handle b.Cursor
+                        vgDrawCursor s b.Handle cursor
+                        b.Cursor <- cursor
+                    b.Dirty <- vgEmpty
+                    let d = vgIntersect size s.Damage
+                    let mutable msg = kStruct<CompSurfPresent> (msgPayloadK m)
+                    msg.Sid <- s.Sid
+                    msg.Stride <- w * 4
+                    msg.Buf <- int64 (bufRaw b.Handle)
+                    msg.Fence <- 0L
+                    msg.Fmt <- COMP_FMT_XRGB8888
+                    msg.Serial <- s.Serial
+                    msg.Dx <- d.X0
+                    msg.Dy <- d.Y0
+                    msg.Dw <- d.X1 - d.X0
+                    msg.Dh <- d.Y1 - d.Y0
+                    if vgCall s m b.Handle = 1 then
+                        s.Front <- pick
+                        s.Damage <- vgEmpty
+
+let private vgQueueInput (s: VgState) destinations m =
+    s.InputMsg <- m
+    s.InputTo <- destinations
+
+// At most one retained record. Let the compositor's bounded event queue
+// apply backpressure instead of losing releases or overtaking a focus change
+// on either input link. VMM controls and GPU queues still run while waiting.
+let private vgFlushInput (s: VgState) =
+    if s.InputMsg > 0 then
+        let p = msgPayloadK s.InputMsg
+        let len = msgSize s.InputMsg * 1<bytes>
+        let send (target: SendEndpoint) =
+            let receiver = endpointReceiverForSend target
+            endpointTrySendRecordTo target receiver p len <> 0
+        if (s.InputTo &&& 1) <> 0 && send s.Keyboard then s.InputTo <- s.InputTo &&& ~~~1
+        if (s.InputTo &&& 2) <> 0 && send s.Tablet then s.InputTo <- s.InputTo &&& ~~~2
+        if s.InputTo = 0 then vgDropInput s
+
+let private vgTabletCoord x size =
+    if size <= 1 then 0
+    else
+        let span = (size - 1) * 256
+        int (int64 (max 0 (min span x)) * 32767L / int64 span)
+
+let private vgModeAxis n = max 64 (min (vgMaxDim - 1) n)
+
+let private vgEvent (s: VgState) up slot acpiPower m =
+    let p = msgPayloadK m
+    let len = msgSize m
+    // All surface events share the sid at payload offset 8.
+    if len < 12 || s.Sid < 0 || kRd32 p 8<bytes> <> s.Sid then msgRelease m
+    elif len = COMP_EV_CONFIGURE_SIZE && compMsgOk p COMP_EV_CONFIGURE_HDR = 1 then
+        let c = kStruct<CompEvConfigure> p
+        if s.SurfaceW <> c.W || s.SurfaceH <> c.H then vgReleaseBuffers s
+        s.SurfaceW <- c.W
+        s.SurfaceH <- c.H
+        s.Serial <- c.Serial
+        let size = vgSize s
+        let matches = size.X1 = c.W && size.Y1 = c.H
+        // If the scanout overtook our own create/resize request, negotiate
+        // its latest size again rather than waiting for Linux to go back.
+        let requested = s.AwaitSerial && c.W = s.ResizeW && c.H = s.ResizeH
+        s.AwaitScanout <- not matches && not requested
+        s.AwaitSerial <- false
+        s.ResizeW <- 0
+        s.ResizeH <- 0
+        if matches then vgScanChanged s
+        let w = vgModeAxis c.W
+        let h = vgModeAxis c.H
+        if s.DisplayW <> w || s.DisplayH <> h then
+            s.DisplayW <- w
+            s.DisplayH <- h
+            vioBackendSend up slot VIO_CODE_CFG
+        msgRelease m
+    elif len = COMP_EV_KEY_SIZE && compMsgOk p COMP_EV_KEY_HDR = 1 then vgQueueInput s 1 m
+    elif len = COMP_EV_FOCUS_SIZE && compMsgOk p COMP_EV_FOCUS_HDR = 1 then vgQueueInput s 3 m
+    elif len = COMP_EV_POINTER_SIZE && compMsgOk p COMP_EV_POINTER_HDR = 1 then
+        let mutable e = kStruct<CompEvPointer> p
+        e.X <- vgTabletCoord e.X s.SurfaceW
+        e.Y <- vgTabletCoord e.Y s.SurfaceH
+        vgQueueInput s 2 m
+    elif (len = COMP_EV_BUTTON_SIZE && compMsgOk p COMP_EV_BUTTON_HDR = 1) ||
+         (len = COMP_EV_AXIS_SIZE && compMsgOk p COMP_EV_AXIS_HDR = 1) then vgQueueInput s 2 m
+    // Request guest shutdown, never bypass its filesystem shutdown.
+    elif len = COMP_EV_CLOSE_SIZE && compMsgOk p COMP_EV_CLOSE_HDR = 1 then
+        if acpiPower then
+            msgRelease m
+            vioBackendSend up slot HVM_ACPI_POWER
+        else vgQueueInput s 1 m
+    else msgRelease m
+
+let private vgReset (s: VgState) =
+    for i = 0 to vgResourceCount - 1 do
+        let p = vgResource s i
+        if (kStruct<VgResource> p).Id <> 0 then vgUnref s p
+    kZero s.Ctrl (2 * BQ_SIZE * 1<bytes>)
+    s.ScanId <- 0
+    s.Scan <- vgEmpty
+    s.CursorId <- 0
+    vgFreePages s.Cursor vgCursorPages
+    s.Cursor <- kptrNull
+    s.Damage <- vgEmpty
+
+let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoint) (tabEv: SendEndpoint) (width: int) (height: int) (acpiPower: bool) =
+    bufCapStrict ()
+    let page = pageAllocK ()
+    let stage = pageAllocContiguousK vgStagePages
+    let writes = pageAllocK ()
+    if kIsNull page || kIsNull stage || kIsNull writes then
+        vgFreePages page 1
+        vgFreePages stage vgStagePages
+        vgFreePages writes 1
+        vioBackendSend up slot VIO_CODE_FAILED
+    else
+        kZero page 4096<bytes>
+        let bootW = vgModeAxis width
+        let bootH = vgModeAxis height
+        let s =
+            { Resources = kAdd page (2 * BQ_SIZE * 1<bytes>); Ctrl = page; Cursorq = kAdd page (BQ_SIZE * 1<bytes>)
+              Request = stage; Response = kAdd stage vgMaxRequest; WriteDesc = writes; Writes = 0
+              HostBytes = 0<bytes>; ScanId = 0; Scan = vgEmpty; Cursor = kptrNull; CursorId = 0
+              CursorW = 0; CursorH = 0; CursorX = 0; CursorY = 0; HotX = 0; HotY = 0
+              DisplayW = bootW; DisplayH = bootH
+              Compositor = gpuOpen port; Sid = -1
+              SurfaceW = 0; SurfaceH = 0; Serial = 0; ResizeW = 0; ResizeH = 0; AwaitSerial = false; AwaitScanout = false
+              Keyboard = kbdEv; Tablet = tabEv; InputMsg = 0; InputTo = 0; Damage = vgEmpty; Front = -1
+              Buffers = [| { Handle = bufH 0; Dirty = vgEmpty; Cursor = vgEmpty }
+                           { Handle = bufH 0; Dirty = vgEmpty; Cursor = vgEmpty }
+                           { Handle = bufH 0; Dirty = vgEmpty; Cursor = vgEmpty } |] }
+        let connected = gpuClientAvailable s.Compositor
+        if connected then vioBackendSend up slot VIO_CODE_READY
+        else putS "[HV] guest compositor connection failed\n"
+        let down = Recv r
+        let mutable compositor = false
+        let source = Choose (down, Wrap(gpuClientEvents s.Compositor, fun x -> compositor <- true; x))
+        let mutable ctrl = false
+        let mutable cursor = false
+        let mutable paused = 0
+        let mutable running = connected
+        while running do
+            compositor <- false
+            let online = gpuClientAvailable s.Compositor
+            let events = if online && s.InputMsg = 0 then source else down
+            let x =
+                if paused <> 0 then syncUntil down deadlineNever
+                elif ctrl || cursor then trySync events
+                elif s.InputMsg > 0 then syncUntil down (deadlineInMs 2L<ms>)
+                elif online && vgPresentDue s then syncUntil events (deadlineInMs 16L<ms>)
+                else syncUntil events deadlineNever
+            if compositor then
+                if x > 0 then
+                    let m = gpuClientReadEvent s.Compositor x
+                    if m > 0 then vgEvent s up slot acpiPower m
+                else vgDisconnect s
+            else
+                let m = hvRingUnpack x
+                if m <> 0 then
+                    if msgSize m = VIO_SETUP_SIZE then
+                        let payload = msgPayloadK m
+                        let q = kRd64 payload 0<bytes>
+                        let n = kRd64 payload 8<bytes>
+                        if n > 0L && n <= int64 vgQueueMax then
+                            if q = 0L then bqSetup s.Ctrl m
+                            elif q = 1L then bqSetup s.Cursorq m
+                    msgRelease m
+                elif vioIsPauseControl x then paused <- vioBackendPause up slot paused x
+                elif x &&& 0xF000 = VIO_CODE_RESET then
+                    ctrl <- false
+                    cursor <- false
+                    vgReset s
+                    vgDestroy s
+                    // The window is gone; its last resize is not the next
+                    // driver's preferred mode or EDID.
+                    s.DisplayW <- bootW
+                    s.DisplayH <- bootH
+                    paused <- paused &&& ~~~VIO_PAUSE_VM
+                    vioBackendSend up slot VIO_CODE_RESET_DONE
+                elif x = RING_CLOSED || x &&& 0xF000 = VIO_CODE_EXIT then running <- false
+                elif x &&& 0xF000 = VIO_CODE_DISABLE then
+                    let q = x &&& 0xFF
+                    if q = 0 then
+                        ctrl <- false
+                        kZero s.Ctrl (BQ_SIZE * 1<bytes>)
+                    elif q = 1 then
+                        cursor <- false
+                        kZero s.Cursorq (BQ_SIZE * 1<bytes>)
+                    vioBackendSend up slot (VIO_CODE_DISABLED ||| (q <<< 4))
+                elif x &&& 0xF000 = VIO_CODE_NOTIFY then
+                    if x &&& 0xFF = 0 then ctrl <- true
+                    elif x &&& 0xFF = 1 then cursor <- true
+            if running && paused = 0 then
+                vgFlushInput s
+                let mutable used = 0
+                if ctrl then
+                    if vgDrain s s.Ctrl false > 0 then used <- 1
+                    ctrl <- bqHasWork s.Ctrl = 1
+                if cursor then
+                    if vgDrain s s.Cursorq true > 0 then used <- used ||| 2
+                    cursor <- bqHasWork s.Cursorq = 1
+                vioBackendQueuesUsed up slot used
+                vgPresent s
+                if ctrl || cursor then yield_ ()
+        vgDisconnect s
+        vgReset s
+        vgFreePages writes 1
+        vgFreePages stage vgStagePages
+        vgFreePages page 1
+        vioBackendSend up slot (if connected then VIO_CODE_GONE else VIO_CODE_FAILED)

@@ -19,20 +19,12 @@ let mutable vgpuDev = 0
 let mutable vgpuFunc = 0
 
 let vgpuFind () =
-    let mutable dev = 0
-    while dev < 32 && vgpuFound = 0 do
-        let mutable func = 0
-        while func < 8 && vgpuFound = 0 do
-            let id = pciRead32 0 dev func 0x00
-            let vid = id &&& 0xFFFF
-            let did = (id >>> 16) &&& 0xFFFF
-            if vid = 0x1AF4 && did = 0x1050 then
-                vgpuBus <- 0
-                vgpuDev <- dev
-                vgpuFunc <- func
-                vgpuFound <- 1
-            func <- func + 1
-        dev <- dev + 1
+    let i = pciFindId 0x1AF4 0x1050 0
+    if vgpuFound = 0 && i >= 0 then
+        vgpuBus <- pciBusOf i
+        vgpuDev <- pciDevOf i
+        vgpuFunc <- pciFnOf i
+        vgpuFound <- 1
 
 let vgpuWriteHdr (buf: int) (cmdType: int) =
     ptrWrite32 buf cmdType

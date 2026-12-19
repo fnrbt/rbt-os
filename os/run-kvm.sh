@@ -4,17 +4,14 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-ESP_DIR="$SCRIPT_DIR/esp"
+source "$SCRIPT_DIR/../scripts/interactive_efi.sh"
 source "$SCRIPT_DIR/../scripts/hostfiles.sh"   # pinned OVMF (b run)
 OVMF="$OVMF_CODE"
 DISK="$SCRIPT_DIR/disk.img"
 SCSI_DISK="$SCRIPT_DIR/scsi_disk.img"
 USB_DISK="$SCRIPT_DIR/usb_disk.img"
 
-if [ ! -f "$ESP_DIR/EFI/BOOT/BOOTX64.EFI" ]; then
-    echo "Error: BOOTX64.EFI not found."
-    exit 1
-fi
+stage_interactive_efi "$SCRIPT_DIR/.."
 
 # Create disk images if needed
 if [ ! -f "$DISK" ]; then
@@ -33,7 +30,7 @@ echo "Booting fsc OS with KVM (VMX enabled)..."
 echo "Press Ctrl-A X to exit QEMU"
 echo "---"
 
-qemu-system-x86_64 \
+"$SCRIPT_DIR/../tools/build/b" vm -- qemu-system-x86_64 \
     -enable-kvm \
     -cpu host \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \

@@ -2,603 +2,486 @@
 module Net
 
 // ============================================================================
-// Virtio-net MSI-X ISR stubs
+// The network stack (track N2): ONE native proc (netsvc.fs: netProc) owns
+// every netdev device (os/netdev.fs) and all stack state below.  Files:
+//   net.fs     helpers, per-device state, frame building, TX, ARP, ICMP,
+//              the app message format
+//   udp.fs     DHCP client per device
+//   tcp.fs     TCP connections for apps
+//   netsvc.fs  app sessions, dispatch, the proc loop, netBoot
+// Applications speak NetMsg over a wired pair of endpoints. OPEN has no
+// payload: the request channel selects the session and the reply channel.
+// No closures, no shared tables, no kernel addresses in payloads.
 // ============================================================================
 
-let mutable notifyPage = 0
+let netMask32 = int 0xFFFFFFFFL
 
-let msixIsrSetup (rxFlagAddr: int) =
-    if isrStubPage = 0 then ()
-    else
-    let stub49 = isrStubPage + 64
-    let eoiAddr = (0xFEE <<< 20) + 0xB0
-    let ea0 = eoiAddr &&& 0xFF
-    let ea1 = (eoiAddr >>> 8) &&& 0xFF
-    let ea2 = (eoiAddr >>> 16) &&& 0xFF
-    let ea3 = (eoiAddr >>> 24) &&& 0xFF
-    // flag + wake + EOI: the shared ISR wake path (proc.fs isrWake)
-    let _ = isrEmitWakeStub stub49 rxFlagAddr
-    idtSetEntry 49 stub49
+// ---------------------------------------------------------------- helpers
+let netRd16 (a: KPtr) = (kRd8 a 0<bytes> <<< 8) ||| kRd8 a 1<bytes>
 
-    let stub50 = isrStubPage + 128
-    let txBytes = [| 0x50; 0x51;
-                     0xB9; ea0; ea1; ea2; ea3;
-                     0x31; 0xC0;
-                     0x89; 0x01;
-                     0x59; 0x58;
-                     0x48; 0xCF |]
-    let mutable j = 0
-    while j < Array.length txBytes do
-        ptrWrite8 (stub50 + j) txBytes.[j]
-        j <- j + 1
-    idtSetEntry 50 stub50
+let readBE32 (addr: KPtr) =
+    (kRd8 addr 0<bytes> <<< 24) ||| (kRd8 addr 1<bytes> <<< 16) ||| (kRd8 addr 2<bytes> <<< 8) ||| kRd8 addr 3<bytes>
 
-// ============================================================================
-// Virtio-net PCI discovery + initialization
-// ============================================================================
+let writeBE32 (addr: KPtr) (v: int) =
+    kWr8 addr 0<bytes> ((v >>> 24) &&& 0xFF)
+    kWr8 addr 1<bytes> ((v >>> 16) &&& 0xFF)
+    kWr8 addr 2<bytes> ((v >>> 8) &&& 0xFF)
+    kWr8 addr 3<bytes> (v &&& 0xFF)
 
-let mutable vnetBar0 = 0
-let mutable vnetBus = 0
-let mutable vnetDev = 0
-let mutable vnetFunc = 0
-let mutable vnetFound = 0
-let mutable vnetRxQI = 1
-let mutable vnetTxQI = 2
-let mutable vnetMsixCap = 0
-let mutable vnetMsixTableBase = 0
-let mutable vnetRxFlag = 0
+let writeBE16 (addr: KPtr) (v: int) =
+    kWr8 addr 0<bytes> ((v >>> 8) &&& 0xFF)
+    kWr8 addr 1<bytes> (v &&& 0xFF)
 
-let virtioNetFind () =
-    let mutable dev = 0
-    while dev < 32 do
-        let mutable func = 0
-        while func < 8 do
-            if vnetFound = 0 then
-                let id = pciRead32 0 dev func 0x00
-                let vid = id &&& 0xFFFF
-                let did = (id >>> 16) &&& 0xFFFF
-                if vid = 0x1AF4 && did = 0x1000 then
-                    vnetBar0 <- pciRead32 0 dev func 0x10 &&& ~~~3
-                    vnetBus <- 0
-                    vnetDev <- dev
-                    vnetFunc <- func
-                    vnetFound <- 1
-            func <- func + 1
-        dev <- dev + 1
+let netCopy (dst: KPtr) (src: KPtr) (n: int) =
+    kCopy dst src (n * 1<bytes>)
 
-let virtioNetInit () =
-    if vnetFound = 0 then ()
-    else
-    let bar0 = vnetBar0
-    pciEnableBusMaster vnetBus vnetDev vnetFunc
-
-    portOut8 (bar0 + 0x12) 0
-    portOut8 (bar0 + 0x12) 1
-    portOut8 (bar0 + 0x12) 3
-
-    let features = portIn32 (bar0 + 0x00)
-    portOut32 (bar0 + 0x04) (features &&& 0x20)
-
-    let msixCap = pciFindCap vnetBus vnetDev vnetFunc 0x11
-    if msixCap <> 0 then
-        vnetMsixCap <- msixCap
-        msixEnable vnetBus vnetDev vnetFunc msixCap
-        vnetMsixTableBase <- msixLastTableBase
-        msixSetEntry vnetMsixTableBase 0 49
-        msixSetEntry vnetMsixTableBase 1 50
-        portOut16 (bar0 + 0x14) 0xFFFF
-
-    let rxSize = vqInitQueue vnetRxQI bar0 0
-    if msixCap <> 0 then
-        portOut16 (bar0 + 0x0E) 0
-        portOut16 (bar0 + 0x16) 0
-
-    let txSize = vqInitQueue vnetTxQI bar0 1
-    if msixCap <> 0 then
-        portOut16 (bar0 + 0x0E) 1
-        portOut16 (bar0 + 0x16) 1
-
-    if msixCap <> 0 then
-        msixUnmask vnetBus vnetDev vnetFunc msixCap
-        putS "[NET] MSI-X enabled\n"
-
-    portOut8 (bar0 + 0x12) 7
-
-    let cfgOff = if msixCap <> 0 then 0x18 else 0x14
-    putS "[NET] MAC="
-    let mutable mi = 0
-    while mi < 6 do
-        let b = portIn8 (bar0 + cfgOff + mi)
-        putx8 b
-        if mi < 5 then putc 58
-        mi <- mi + 1
-    nl ()
-
-    putS "[NET] RXq="
-    putd rxSize
-    putS " TXq="
-    putd txSize
-    nl ()
-
-// ============================================================================
-// Network state globals
-// ============================================================================
-
-// IP addresses stored as 4 individual bytes (big-endian order)
-let mutable myIp0 = 10
-let mutable myIp1 = 0
-let mutable myIp2 = 2
-let mutable myIp3 = 15
-
-let mutable gwIp0 = 10
-let mutable gwIp1 = 0
-let mutable gwIp2 = 2
-let mutable gwIp3 = 2
-
-let mutable dnsIp0 = 10
-let mutable dnsIp1 = 0
-let mutable dnsIp2 = 2
-let mutable dnsIp3 = 3
-
-// Gateway MAC (6 bytes stored individually)
-let mutable gwMac0 = 0
-let mutable gwMac1 = 0
-let mutable gwMac2 = 0
-let mutable gwMac3 = 0
-let mutable gwMac4 = 0
-let mutable gwMac5 = 0
-let mutable gwMacKnown = 0
-
-// ============================================================================
-// Packet helpers
-// ============================================================================
-
-let vnetCfgOff () = if vnetMsixCap <> 0 then 0x18 else 0x14
-
-// Write our MAC at dst
-let writeSrcMac (dst: int) =
-    let cfgOff = vnetCfgOff ()
-    let mutable i = 0
-    while i < 6 do
-        ptrWrite8 (dst + i) (portIn8 (vnetBar0 + cfgOff + i))
-        i <- i + 1
-
-// Write gateway MAC at dst
-let writeGwMac (dst: int) =
-    ptrWrite8 dst gwMac0
-    ptrWrite8 (dst + 1) gwMac1
-    ptrWrite8 (dst + 2) gwMac2
-    ptrWrite8 (dst + 3) gwMac3
-    ptrWrite8 (dst + 4) gwMac4
-    ptrWrite8 (dst + 5) gwMac5
-
-// Zero N bytes
-let zeroN (addr: int) (n: int) =
-    let mutable i = 0
-    while i < n do
-        ptrWrite8 (addr + i) 0
-        i <- i + 1
-
-// IP checksum over len bytes at addr
-let ipChecksum (addr: int) (len: int) =
+let ipChecksum (addr: KPtr) (len: int) =
     let mutable sum = 0
     let mutable i = 0
     while i < len do
-        sum <- sum + ((ptrRead8 (addr + i) <<< 8) ||| ptrRead8 (addr + i + 1))
+        let hi = kRd8 addr (i * 1<bytes>) <<< 8
+        let lo = if i + 1 < len then kRd8 addr ((i + 1) * 1<bytes>) else 0
+        sum <- sum + (hi ||| lo)
         i <- i + 2
     sum <- (sum &&& 0xFFFF) + (sum >>> 16)
     sum <- (sum &&& 0xFFFF) + (sum >>> 16)
     (~~~sum) &&& 0xFFFF
 
-// Write ethernet header: dst MAC from gwMac globals, src MAC from device, ethertype
-let writeEthHdr (eth: int) (ethertype: int) =
-    writeGwMac eth
-    writeSrcMac (eth + 6)
-    ptrWrite8 (eth + 12) ((ethertype >>> 8) &&& 0xFF)
-    ptrWrite8 (eth + 13) (ethertype &&& 0xFF)
+let netPutIp (ip: int) =
+    putd ((ip >>> 24) &&& 0xFF); putc 46
+    putd ((ip >>> 16) &&& 0xFF); putc 46
+    putd ((ip >>> 8) &&& 0xFF); putc 46
+    putd (ip &&& 0xFF)
 
-// Write ethernet header with broadcast dst
-let writeEthHdrBcast (eth: int) (ethertype: int) =
-    let mutable i = 0
-    while i < 6 do
-        ptrWrite8 (eth + i) 0xFF
-        i <- i + 1
-    writeSrcMac (eth + 6)
-    ptrWrite8 (eth + 12) ((ethertype >>> 8) &&& 0xFF)
-    ptrWrite8 (eth + 13) (ethertype &&& 0xFF)
+let netIpAt (a: KPtr) = readBE32 a
 
-// Write ethernet header with specific dst MAC from memory
-let writeEthHdrTo (eth: int) (dstMacAddr: int) (ethertype: int) =
-    let mutable i = 0
-    while i < 6 do
-        ptrWrite8 (eth + i) (ptrRead8 (dstMacAddr + i))
-        i <- i + 1
-    writeSrcMac (eth + 6)
-    ptrWrite8 (eth + 12) ((ethertype >>> 8) &&& 0xFF)
-    ptrWrite8 (eth + 13) (ethertype &&& 0xFF)
+let netTag (nd: int) =
+    putS "[NET nd"
+    putd nd
+    putS "] "
 
-// Write IPv4 header (20 bytes) at addr. Caller sets transport payload after.
-// proto: 1=ICMP, 6=TCP, 17=UDP
-let writeIpHdr (ip: int) (proto: int) (ipTotalLen: int) (dstIp0: int) (dstIp1: int) (dstIp2: int) (dstIp3: int) =
-    ptrWrite8 ip 0x45
-    ptrWrite8 (ip + 1) 0
-    ptrWrite8 (ip + 2) ((ipTotalLen >>> 8) &&& 0xFF)
-    ptrWrite8 (ip + 3) (ipTotalLen &&& 0xFF)
-    ptrWrite8 (ip + 4) 0; ptrWrite8 (ip + 5) 0  // identification
-    ptrWrite8 (ip + 6) 0x40; ptrWrite8 (ip + 7) 0  // flags=DF, frag=0
-    ptrWrite8 (ip + 8) 64  // TTL
-    ptrWrite8 (ip + 9) proto
-    ptrWrite8 (ip + 10) 0; ptrWrite8 (ip + 11) 0  // checksum placeholder
-    ptrWrite8 (ip + 12) myIp0; ptrWrite8 (ip + 13) myIp1
-    ptrWrite8 (ip + 14) myIp2; ptrWrite8 (ip + 15) myIp3
-    ptrWrite8 (ip + 16) dstIp0; ptrWrite8 (ip + 17) dstIp1
-    ptrWrite8 (ip + 18) dstIp2; ptrWrite8 (ip + 19) dstIp3
-    let ck = ipChecksum ip 20
-    ptrWrite8 (ip + 10) ((ck >>> 8) &&& 0xFF)
-    ptrWrite8 (ip + 11) (ck &&& 0xFF)
+// ---------------------------------------------------------------- app messages
+// One NetMsg at ndFrame of a buf (flags ndfMsg); data ops carry the payload at
+// ndFrame + netMsgData.  All fields int64.
+[<Struct; RawOverlay>]
+type NetMsg = {
+    mutable op: int64
+    mutable sock: int64      // TCP connection id / session id
+    mutable nd: int64
+    mutable ip: int64
+    mutable port: int64
+    mutable arg: int64
+    mutable arg2: int64
+    mutable arg3: int64
+    mutable len: int64
+    mutable status: int64    // 0 ok, < 0 error
+    mutable req: int64       // request id: a reply carries its request's id
+}
+let netMsgBytes = 88
+let netMsgData = 128
+let netMaxData = 1460
 
-// Allocate a TX msg with virtio-net header + eth + IP headers filled in.
-// Returns msg address (0 on failure). Transport header starts at msgPayload(msg) + 4 + 10 + 14 + 20.
-// pktLen is stored at msg payload offset 0.
-let txAllocIp (proto: int) (transportLen: int) (dstIp0: int) (dstIp1: int) (dstIp2: int) (dstIp3: int) =
-    let ipLen = 20 + transportLen
-    let frameLen = 14 + ipLen
-    let msg = msgAlloc (4 + 10 + frameLen)
-    if msg <> 0 then
-        let pp = msgPayload msg
-        msgWriteI32 msg 0 (10 + frameLen)
-        zeroN (pp + 4) 10  // virtio-net header
-        let eth = pp + 4 + 10
-        writeEthHdr eth 0x0800
-        writeIpHdr (eth + 14) proto ipLen dstIp0 dstIp1 dstIp2 dstIp3
-    msg
+let nmOpen = 1          // opens the wired session; reply nmOpen sock=session
+let nmStatus = 2        // {nd} -> {nd sock=bdf ip port=prefix arg=gw arg2=kind arg3=mbps(0 down) status=configured len=devices}
+let nmStats = 3         // {nd} -> {nd ip=rxFrames port=txFrames arg=rxDrops arg2=irqs arg3=lost len=linkFlaps status=txDrops}
+let nmPing = 4          // {ip arg=seq} -> {ip arg=seq arg2=rtt us status 0 / -1 timeout}
+let nmTcpConnect = 5    // {ip port} -> {sock status}
+let nmTcpSend = 6       // {sock len + data}; no reply (credit arrives as nmTcpSent)
+let nmTcpSent = 7       // stack -> app {sock len = bytes acked}
+let nmTcpData = 8       // stack -> app {sock len + data}
+let nmTcpEof = 9        // stack -> app {sock}: peer closed its side
+let nmTcpClose = 10     // app -> stack {sock}; reply nmTcpClosed
+let nmTcpClosed = 11    // stack -> app {sock status arg=retransmits arg2=out-of-order}
+let nmTcpAbort = 12     // app -> stack {sock}: RST
+let nmRoute = 13        // {ip} -> {ip nd (-1 unreachable) arg=next hop}
+let nmArp = 14          // {nd ip} -> {nd ip arg=mac bytes 0-1 arg2=mac bytes 2-5 status 0 / -1 asked}
+let nmBufCaps = 15      // ownership audit for this session, stack and registered drivers
+let nmFeatures = 16    // {nd arg=enabled cap mask (-1 query)} -> {nd arg=tsoSegs arg2=rxCsumOk
+                       // arg3=enabled caps ip=rxHashed port=stack TSO frames len=stack SW RX checks status}
+let nmTcpConnect6 = 17 // {ip=high64 arg=low64 port nd=scope (-1: unscoped)} -> {sock status}
 
-// Allocate TX msg with broadcast ethernet dst (for DHCP)
-let txAllocIpBcast (proto: int) (transportLen: int) (dstIp0: int) (dstIp1: int) (dstIp2: int) (dstIp3: int) =
-    let ipLen = 20 + transportLen
-    let frameLen = 14 + ipLen
-    let msg = msgAlloc (4 + 10 + frameLen)
-    if msg <> 0 then
-        let pp = msgPayload msg
-        msgWriteI32 msg 0 (10 + frameLen)
-        zeroN (pp + 4) 10
-        let eth = pp + 4 + 10
-        writeEthHdrBcast eth 0x0800
-        writeIpHdr (eth + 14) proto ipLen dstIp0 dstIp1 dstIp2 dstIp3
-    msg
+// Message bufs.  netCurReq: id of the request being served (stack proc);
+// a reply made while serving it carries it, so the app can match replies to
+// requests (a late reply to a timed-out request is not the answer to a new one)
+[<PerProc>]
+let mutable netCurReq = 0L
+let netMsgAllocWithReq (op: int) (req: int64) =
+    let h = ndBufAlloc ()
+    if h > 0 then
+        kZero (ndFrameK h) (netMsgBytes * 1<bytes>)
+        ndSetFlags h ndfMsg
+        ndSetAux h op
+        ndSetLen h netMsgBytes
+        let mutable m = overlay<NetMsg> (ndFrameK h)
+        m.op <- int64 op
+        m.req <- req
+    h
 
-// Submit a TX message directly to virtio TX queue and poll completion
-let txSubmit (msg: int) =
-    let pp = msgPayload msg
-    let pktLen = msgReadI32 msg 0
-    let di = vqAllocDescQ vnetTxQI
-    if di >= 0 then
-        vqSetDesc vnetTxQI di (pp + 4) pktLen 0
-        vqPushAvail vnetTxQI di
-        portOut16 (vnetBar0 + 0x10) 1
-        // Poll TX completion
-        let mutable txDone = 0
-        let mutable txTimeout = 100000
-        while txDone = 0 && txTimeout > 0 do
-            let ud = vqPollUsed vnetTxQI
-            if ud >= 0 then
-                vqFreeDescQ vnetTxQI ud
-                txDone <- 1
-            else
-                txTimeout <- txTimeout - 1
-                cpuPause ()
-    msgRelease msg
+let netMsgAlloc (op: int) = netMsgAllocWithReq op netCurReq
 
-// Transport header pointer from msg
-let txTransport (msg: int) = msgPayload msg + 4 + 10 + 14 + 20
+let netMsgOf (h: int) = overlay<NetMsg> (ndFrameK h)
+let netMsgOp (h: int) = int (overlay<NetMsg> (ndFrameK h)).op
+let netData (h: int) = kAdd (ndFrameK h) (netMsgData * 1<bytes>)
 
-// ============================================================================
-// ARP send/handle
-// ============================================================================
+// ---------------------------------------------------------------- app port
+type NetEndpoint = private { request: SendEndpoint; response: RecvEndpoint }
+type NetSession = { receive: RecvEndpoint; reply: SendEndpoint; subnet: int }
 
-let sendArpRequest (targetIp0: int) (targetIp1: int) (targetIp2: int) (targetIp3: int) =
-    let msg = msgAlloc (4 + 10 + 42)
-    if msg <> 0 then
-        let pp = msgPayload msg
-        msgWriteI32 msg 0 52
-        zeroN (pp + 4) 10
-        let eth = pp + 4 + 10
-        writeEthHdrBcast eth 0x0806
-        // ARP: HTYPE=1 PTYPE=0x0800 HLEN=6 PLEN=4 OPER=1 (request)
-        ptrWrite8 (eth + 14) 0x00; ptrWrite8 (eth + 15) 0x01
-        ptrWrite8 (eth + 16) 0x08; ptrWrite8 (eth + 17) 0x00
-        ptrWrite8 (eth + 18) 6; ptrWrite8 (eth + 19) 4
-        ptrWrite8 (eth + 20) 0x00; ptrWrite8 (eth + 21) 0x01
-        writeSrcMac (eth + 22)
-        ptrWrite8 (eth + 28) myIp0; ptrWrite8 (eth + 29) myIp1
-        ptrWrite8 (eth + 30) myIp2; ptrWrite8 (eth + 31) myIp3
-        zeroN (eth + 32) 6  // target HA
-        ptrWrite8 (eth + 38) targetIp0; ptrWrite8 (eth + 39) targetIp1
-        ptrWrite8 (eth + 40) targetIp2; ptrWrite8 (eth + 41) targetIp3
-        txSubmit msg
-        putS "[NET] ARP req\n"
+let netEndpointCreate reqCapacity replyCapacity subnet =
+    let struct (reqCtl, reqTx, reqRx) = endpointCreate reqCapacity
+    let struct (rspCtl, rspTx, rspRx) = endpointCreate replyCapacity
+    struct (reqCtl, rspCtl, { request = reqTx; response = rspRx },
+            { receive = reqRx; reply = rspTx; subnet = subnet })
 
-let handleArpReply (eth: int) =
-    // Sender HA at eth+22, sender PA at eth+28
-    let sIp0 = ptrRead8 (eth + 28)
-    let sIp1 = ptrRead8 (eth + 29)
-    let sIp2 = ptrRead8 (eth + 30)
-    let sIp3 = ptrRead8 (eth + 31)
-    if sIp0 = gwIp0 && sIp1 = gwIp1 && sIp2 = gwIp2 && sIp3 = gwIp3 then
-        gwMac0 <- ptrRead8 (eth + 22)
-        gwMac1 <- ptrRead8 (eth + 23)
-        gwMac2 <- ptrRead8 (eth + 24)
-        gwMac3 <- ptrRead8 (eth + 25)
-        gwMac4 <- ptrRead8 (eth + 26)
-        gwMac5 <- ptrRead8 (eth + 27)
-        gwMacKnown <- 1
-        putS "[NET] GW MAC="
-        putx8 gwMac0; putc 58; putx8 gwMac1; putc 58; putx8 gwMac2; putc 58
-        putx8 gwMac3; putc 58; putx8 gwMac4; putc 58; putx8 gwMac5
-        nl ()
+let netEndpointValid (app: NetEndpoint) = int64 app.request <> 0L && int64 app.response <> 0L
 
-let sendArpReply (eth: int) =
-    let reply = msgAlloc (4 + 10 + 42)
-    if reply <> 0 then
-        let rp = msgPayload reply
-        msgWriteI32 reply 0 52
-        zeroN (rp + 4) 10
-        let reth = rp + 4 + 10
-        // Dst MAC = sender from request
-        let mutable i = 0
-        while i < 6 do
-            ptrWrite8 (reth + i) (ptrRead8 (eth + 22 + i))
-            i <- i + 1
-        writeSrcMac (reth + 6)
-        ptrWrite8 (reth + 12) 0x08; ptrWrite8 (reth + 13) 0x06
-        ptrWrite8 (reth + 14) 0x00; ptrWrite8 (reth + 15) 0x01
-        ptrWrite8 (reth + 16) 0x08; ptrWrite8 (reth + 17) 0x00
-        ptrWrite8 (reth + 18) 6; ptrWrite8 (reth + 19) 4
-        ptrWrite8 (reth + 20) 0x00; ptrWrite8 (reth + 21) 0x02
-        writeSrcMac (reth + 22)
-        // Sender PA = target PA from request
-        let mutable pi = 0
-        while pi < 4 do
-            ptrWrite8 (reth + 28 + pi) (ptrRead8 (eth + 38 + pi))
-            pi <- pi + 1
-        // Target HA = sender from request
-        let mutable ti = 0
-        while ti < 6 do
-            ptrWrite8 (reth + 32 + ti) (ptrRead8 (eth + 22 + ti))
-            ti <- ti + 1
-        // Target PA = sender PA from request
-        let mutable qi = 0
-        while qi < 4 do
-            ptrWrite8 (reth + 38 + qi) (ptrRead8 (eth + 28 + qi))
-            qi <- qi + 1
-        txSubmit reply
+// Composer cleanup for an unopened app connection that will not be handed off.
+let netCloseEndpoint (app: NetEndpoint) =
+    endpointCloseSend app.request |> ignore
+    endpointCloseRecv app.response |> ignore
 
-// ============================================================================
-// ICMP echo reply
-// ============================================================================
+let netMoveEndpoint (app: NetEndpoint) identity keepTransfer =
+    { request = endpointMoveSend app.request identity keepTransfer
+      response = endpointMoveRecv app.response identity keepTransfer }
 
-let handleIcmpEchoReq (eth: int) =
-    let ipTotalLen = (ptrRead8 (eth + 16) <<< 8) ||| ptrRead8 (eth + 17)
-    let frameLen = 14 + ipTotalLen
-    let reply = msgAlloc (4 + 10 + frameLen)
-    if reply <> 0 then
-        let rp = msgPayload reply
-        msgWriteI32 reply 0 (10 + frameLen)
-        zeroN (rp + 4) 10
-        let reth = rp + 4 + 10
-        // Copy original frame
-        let mutable ci = 0
-        while ci < frameLen do
-            ptrWrite8 (reth + ci) (ptrRead8 (eth + ci))
-            ci <- ci + 1
-        // Swap MACs
-        let mutable mi = 0
-        while mi < 6 do
-            let tmp = ptrRead8 (reth + mi)
-            ptrWrite8 (reth + mi) (ptrRead8 (reth + 6 + mi))
-            ptrWrite8 (reth + 6 + mi) tmp
-            mi <- mi + 1
-        // Swap IPs
-        let mutable ii = 0
-        while ii < 4 do
-            let tmp = ptrRead8 (reth + 26 + ii)
-            ptrWrite8 (reth + 26 + ii) (ptrRead8 (reth + 30 + ii))
-            ptrWrite8 (reth + 30 + ii) tmp
-            ii <- ii + 1
-        // ICMP type=0 (reply)
-        ptrWrite8 (reth + 34) 0
-        ptrWrite8 (reth + 35) 0
-        // Checksum adjust: type changed from 8 to 0
-        let oldCk = (ptrRead8 (reth + 36) <<< 8) ||| ptrRead8 (reth + 37)
-        let mutable newCk = oldCk + 0x0800
-        if newCk > 0xFFFF then newCk <- (newCk &&& 0xFFFF) + 1
-        ptrWrite8 (reth + 36) ((newCk >>> 8) &&& 0xFF)
-        ptrWrite8 (reth + 37) (newCk &&& 0xFF)
-        txSubmit reply
+let netSpawn name heap stack app ([<HeapEntry>] entry: NetEndpoint -> unit) =
+    spawnWithEndpointWiring name 0 heap stack (fun child ->
+        let moved = netMoveEndpoint app child false
+        if netEndpointValid moved then Some moved else None) entry
+    |> procIdentityPid
 
-// ============================================================================
-// UDP port dispatch (closure-based)
-// ============================================================================
+let netSend (app: NetEndpoint) h = ndSendBuf app.request h
+let netRecvEvent (app: NetEndpoint) = endpointRecvEvent app.response
+let netTake (app: NetEndpoint) h =
+    if h <= 0 then 0 else bufTakeFrom h (endpointSenderForRecv app.response)
 
-// Handlers are pinned closures (gcPin1): the tables live in the kernel boot
-// heap, which no proc's collector scans, so storing closure pointers here
-// dangled after the registering proc's first collection. A handler is only
-// called from the proc that registered it (its pin lives in that ctx).
-let mutable udpHandlers : int[] = Array.zeroCreate 32
-let mutable udpOwners : int[] = Array.zeroCreate 32
-let mutable udpPorts : int[] = Array.zeroCreate 32
-let mutable udpPortCount = 0
+let netTryRecv (app: NetEndpoint) =
+    let h = endpointTryRecv app.response
+    if netTake app h = 1 then h else 0
 
-let udpListen (port: int) (handler: int -> unit) =
-    udpPorts.[udpPortCount] <- port
-    udpHandlers.[udpPortCount] <- gcPin1 handler
-    udpOwners.[udpPortCount] <- getMyPid ()
-    udpPortCount <- udpPortCount + 1
-
-// Dispatch incoming UDP: eth points to ethernet header
-let udpDispatch (eth: int) =
-    let ip = eth + 14
-    let ihl = (ptrRead8 ip &&& 0x0F) * 4
-    let udp = ip + ihl
-    let dstPort = (ptrRead8 (udp + 2) <<< 8) ||| ptrRead8 (udp + 3)
-    let mutable i = 0
-    let mutable handled = 0
-    while i < udpPortCount && handled = 0 do
-        if udpPorts.[i] = dstPort && udpOwners.[i] = getMyPid () then
-            gcPinCall1 udpHandlers.[i] eth
-            handled <- 1
-        i <- i + 1
-
-// ============================================================================
-// TCP connection dispatch (closure-based)
-// ============================================================================
-
-let mutable tcpHandlers : int[] = Array.zeroCreate 32   // pin indices (see udpHandlers)
-let mutable tcpOwners : int[] = Array.zeroCreate 32
-let mutable tcpLocalPorts : int[] = Array.zeroCreate 32
-let mutable tcpRemotePorts : int[] = Array.zeroCreate 32
-let mutable tcpRemoteIps : int[] = Array.zeroCreate 32  // packed IP
-let mutable tcpConnCount = 0
-
-let tcpRegister (localPort: int) (remoteIp: int) (remotePort: int) (handler: int -> unit) =
-    tcpLocalPorts.[tcpConnCount] <- localPort
-    tcpRemoteIps.[tcpConnCount] <- remoteIp
-    tcpRemotePorts.[tcpConnCount] <- remotePort
-    tcpHandlers.[tcpConnCount] <- gcPin1 handler
-    tcpOwners.[tcpConnCount] <- getMyPid ()
-    tcpConnCount <- tcpConnCount + 1
-
-let tcpUnregister (localPort: int) =
-    let mutable i = 0
-    while i < tcpConnCount do
-        if tcpLocalPorts.[i] = localPort then
-            if tcpOwners.[i] = getMyPid () then gcUnpin tcpHandlers.[i]
-            // Shift remaining entries down
-            let mutable j = i
-            while j < tcpConnCount - 1 do
-                tcpLocalPorts.[j] <- tcpLocalPorts.[j + 1]
-                tcpRemoteIps.[j] <- tcpRemoteIps.[j + 1]
-                tcpRemotePorts.[j] <- tcpRemotePorts.[j + 1]
-                tcpHandlers.[j] <- tcpHandlers.[j + 1]
-                tcpOwners.[j] <- tcpOwners.[j + 1]
-                j <- j + 1
-            tcpConnCount <- tcpConnCount - 1
-        else
-            i <- i + 1
-
-// Dispatch incoming TCP: eth points to ethernet header
-let tcpDispatch (eth: int) =
-    let ip = eth + 14
-    let ihl = (ptrRead8 ip &&& 0x0F) * 4
-    let tcp = ip + ihl
-    let srcPort = (ptrRead8 tcp <<< 8) ||| ptrRead8 (tcp + 1)
-    let dstPort = (ptrRead8 (tcp + 2) <<< 8) ||| ptrRead8 (tcp + 3)
-    // Pack source IP for comparison
-    let srcIp = (ptrRead8 (ip + 12) <<< 24) ||| (ptrRead8 (ip + 13) <<< 16) ||| (ptrRead8 (ip + 14) <<< 8) ||| ptrRead8 (ip + 15)
-    let mutable i = 0
-    let mutable handled = 0
-    while i < tcpConnCount && handled = 0 do
-        if tcpLocalPorts.[i] = dstPort && tcpRemotePorts.[i] = srcPort && tcpRemoteIps.[i] = srcIp && tcpOwners.[i] = getMyPid () then
-            gcPinCall1 tcpHandlers.[i] eth
-            handled <- 1
-        i <- i + 1
-
-// ============================================================================
-// Merged NIC + network stack process
-// ============================================================================
-
-let mutable rxDescMap = 0
-
-// Drain all completed RX descriptors, dispatch packets.
-// Split into small helpers: the single big drainRx (while + nested
-// if/else-if chains) miscompiled with the current fsc and hung in its
-// msgAlloc/pageAllocContiguous call once it actually ran at boot.
-let rxDispatchArp (eth: int) =
-    let arpOp = (ptrRead8 (eth + 20) <<< 8) ||| ptrRead8 (eth + 21)
-    if arpOp = 2 then handleArpReply eth
-    if arpOp = 1 then sendArpReply eth
-
-let rxDispatchIcmp (eth: int) =
-    let icmpType = ptrRead8 (eth + 34)
-    if icmpType = 8 then handleIcmpEchoReq eth
-    if icmpType = 0 then putS "[NET] PONG\n"
-
-let rxDispatchIp (eth: int) =
-    let ipProto = ptrRead8 (eth + 23)
-    if ipProto = 1 then rxDispatchIcmp eth
-    if ipProto = 17 then udpDispatch eth
-    if ipProto = 6 then tcpDispatch eth
-
-let rxDispatchMsg (msg: int) =
-    // Skip 10-byte virtio-net header
-    let eth = msgPayload msg + 10
-    let ethertype = (ptrRead8 (eth + 12) <<< 8) ||| ptrRead8 (eth + 13)
-    if ethertype = 0x0806 then rxDispatchArp eth
-    if ethertype = 0x0800 then rxDispatchIp eth
-    msgRelease msg
-
-let rxPostMsg (newMsg: int) =
-    let di = vqAllocDescQ vnetRxQI
-    if di >= 0 then
-        vqSetDesc vnetRxQI di (msgPayload newMsg) 1600 2
-        vqPushAvail vnetRxQI di
-        ptrWrite64 (rxDescMap + di * 8) newMsg
-        portOut16 (vnetBar0 + 0x10) 0
-
-// Post a replacement RX buffer
-let rxRepost () =
-    let newMsg = msgAlloc 1600
-    if newMsg <> 0 then rxPostMsg newMsg
-
-let rxHandleOne (ud: int) =
-    let msg = ptrRead64 (rxDescMap + ud * 8)
-    if msg <> 0 then rxDispatchMsg msg
-    vqFreeDescQ vnetRxQI ud
-    rxRepost ()
-
-let drainRx () =
-    let mutable ud = vqPollUsed vnetRxQI
-    while ud >= 0 do
-        rxHandleOne ud
-        ud <- vqPollUsed vnetRxQI
-
-// App request ring for external processes to send commands to netProc
-let mutable netAppRing = 0
-
-let netProc () =
-    rxDescMap <- pageAlloc ()
-    if rxDescMap = 0 then ()
+let netOpen app =
+    let h = netMsgAlloc nmOpen
+    if h <= 0 then 0
+    elif netSend app h = 1 then 1
     else
-    memzero rxDescMap 4096
+        bufRelease h
+        0
 
-    // Pre-populate RX queue
-    let mutable posted = 0
+// ---------------------------------------------------------------- device state
+// (stack proc only)
+[<PerProc>]
+let netDhcp : int[] = Array.zeroCreate ndMax       // 0 idle, 1 discovering, 2 requesting, 3 bound, 4 static
+[<PerProc>]
+let netXid : int[] = Array.zeroCreate ndMax
+[<PerProc>]
+let netOffer : int[] = Array.zeroCreate ndMax
+[<PerProc>]
+let netServer : int[] = Array.zeroCreate ndMax
+[<PerProc>]
+let netOfferMask : int[] = Array.zeroCreate ndMax
+[<PerProc>]
+let netOfferGw : int[] = Array.zeroCreate ndMax
+[<PerProc>]
+let netOfferDns : int[] = Array.zeroCreate ndMax
+[<PerProc>]
+let netDhcpAt : int64<us>[] = Array.zeroCreate ndMax // time of the next (re)send
+[<PerProc>]
+let netDhcpTries : int[] = Array.zeroCreate ndMax
+[<PerProc>]
+let netLinkSeen : int[] = Array.zeroCreate ndMax
+[<PerProc>]
+let netArpAt : int64<us>[] = Array.zeroCreate ndMax // last ARP request time
+[<PerProc>]
+let netSlotSeen : int[] = Array.zeroCreate ndMax   // ndSlotGen last seen
+[<PerProc>]
+let netAddrChanged : int[] = Array.zeroCreate ndMax // DHCP bound a new address: end its TCP
+
+let netIp (nd: int) = ndIp.[nd]
+let netPrefixOf (mask: int) =
+    let mutable n = 0
+    let mutable b = 31
+    while b >= 0 && ((mask >>> b) &&& 1) = 1 do
+        n <- n + 1
+        b <- b - 1
+    n
+
+// ---------------------------------------------------------------- frames out
+// Ethernet header; dst = 6 bytes at dstMac (0 = broadcast)
+let netEth (f: KPtr) (nd: int) (dstMac: KPtr) (ethType: int) =
     let mutable i = 0
-    while i < 16 do
-        let msg = msgAlloc 1600
-        if msg <> 0 then
-            let di = vqAllocDescQ vnetRxQI
-            if di >= 0 then
-                vqSetDesc vnetRxQI di (msgPayload msg) 1600 2
-                vqPushAvail vnetRxQI di
-                ptrWrite64 (rxDescMap + di * 8) msg
-                posted <- posted + 1
+    while i < 6 do
+        kWr8 f (i * 1<bytes>) (if kIsNull dstMac then 0xFF else kRd8 dstMac (i * 1<bytes>))
+        kWr8 f ((6 + i) * 1<bytes>) (ndMac nd i)
         i <- i + 1
-    portOut16 (vnetBar0 + 0x10) 0
-    putS "[NET] RX posted "
-    putd posted
-    putS " bufs\n"
+    writeBE16 (kAdd f 12<bytes>) ethType
 
-    // ARP for gateway
-    sendArpRequest gwIp0 gwIp1 gwIp2 gwIp3
+// Ethernet header to a packed 48-bit link address.
+let netEthMac (f: KPtr) (nd: int) (mac: int64) (ethType: int) =
+    let hi = int (mac >>> 32)
+    let lo = int mac
+    kWr8 f 0<bytes> ((hi >>> 8) &&& 0xFF)
+    kWr8 f 1<bytes> (hi &&& 0xFF)
+    kWr8 f 2<bytes> ((lo >>> 24) &&& 0xFF)
+    kWr8 f 3<bytes> ((lo >>> 16) &&& 0xFF)
+    kWr8 f 4<bytes> ((lo >>> 8) &&& 0xFF)
+    kWr8 f 5<bytes> (lo &&& 0xFF)
+    let mutable i = 0
+    while i < 6 do
+        kWr8 f ((6 + i) * 1<bytes>) (ndMac nd i)
+        i <- i + 1
+    writeBE16 (kAdd f 12<bytes>) ethType
 
-    // Main event loop
-    let mutable running = 1
-    while running = 1 do
-        drainRx ()
-        let pollTimeout = (5000000 / 256) * tscPerLapicX256
-        if vnetRxFlag <> 0 then
-            let _ = sync (WaitFlag vnetRxFlag) pollTimeout
-            ()
+let netMacAt (a: KPtr) = (int64 (netRd16 a) <<< 32) ||| u32ToI64 (readBE32 (kAdd a 2<bytes>))
+
+let netEthTo (f: KPtr) (nd: int) (ai: int) (ethType: int) =
+    netEthMac f nd ((int64 ndArpMacHi.[ai] <<< 32) ||| u32ToI64 ndArpMacLo.[ai]) ethType
+
+[<PerProc>]
+let mutable netIpId = 1
+
+// IPv4 header at f+14 (checksum filled by the transmit path).
+let netIpHdrId (f: KPtr) (src: int) (dst: int) (proto: int) (l4len: int) (id: int) =
+    let ip = kAdd f 14<bytes>
+    kWr8 ip 0<bytes> 0x45
+    kWr8 ip 1<bytes> 0
+    writeBE16 (kAdd ip 2<bytes>) (20 + l4len)
+    writeBE16 (kAdd ip 4<bytes>) id
+    writeBE16 (kAdd ip 6<bytes>) 0x4000
+    kWr8 ip 8<bytes> 64
+    kWr8 ip 9<bytes> proto
+    writeBE16 (kAdd ip 10<bytes>) 0
+    writeBE32 (kAdd ip 12<bytes>) src
+    writeBE32 (kAdd ip 16<bytes>) dst
+
+let netIpHdr (f: KPtr) (src: int) (dst: int) (proto: int) (l4len: int) =
+    netIpHdrId f src dst proto l4len netIpId
+    netIpId <- (netIpId + 1) &&& 0xFFFF
+
+// Pseudo-header sum (folded, not inverted): the L4 checksum field starts as it
+let netPseudo (src: int) (dst: int) (proto: int) (l4len: int) =
+    let mutable s = ((src >>> 16) &&& 0xFFFF) + (src &&& 0xFFFF) + ((dst >>> 16) &&& 0xFFFF) + (dst &&& 0xFFFF) + proto + l4len
+    s <- (s &&& 0xFFFF) + (s >>> 16)
+    s <- (s &&& 0xFFFF) + (s >>> 16)
+    s
+
+[<PerProc>]
+let mutable netTxDrops = 0
+[<PerProc>]
+let netTsoFrames : int[] = Array.zeroCreate ndMax
+let netTsoOk (nd: int) =
+    let need = ndCapTso4 ||| ndCapTxIpCsum ||| ndCapTxL4Csum
+    (ndFeatures.[nd] &&& ndCaps.[nd] &&& need) = need
+
+// Send a built frame: flags = ndfTx* checksum requests.  Devices without the
+// offload get the checksums done here.
+let netTxFrame (nd: int) (h: int) (len: int) (flags: int) =
+    ndSetLen h len
+    ndSetFlags h flags
+    // offloads in effect (ndCtlFeatures may have turned some off)
+    let fe = ndFeatures.[nd] &&& ndCaps.[nd]
+    let need = (if flags &&& ndfTxIpCsum <> 0 && fe &&& ndCapTxIpCsum = 0 then 1 else 0) +
+               (if flags &&& ndfTxL4Csum <> 0 && fe &&& ndCapTxL4Csum = 0 then 1 else 0)
+    if need > 0 then ndSwCsum h
+    ndSend nd h
+
+let netTx (nd: int) (h: int) (len: int) (flags: int) =
+    if netTxFrame nd h len flags = 0 then netTxDrops <- netTxDrops + 1
+
+// ---------------------------------------------------------------- ARP
+let netArpSend (nd: int) (op: int) (dstMacAddr: KPtr) (tip: int) =
+    let h = ndBufAlloc ()
+    if h > 0 then
+        let f = ndFrameK h
+        kZero f 64<bytes>
+        netEth f nd dstMacAddr 0x0806
+        let a = kAdd f 14<bytes>
+        writeBE16 a 1
+        writeBE16 (kAdd a 2<bytes>) 0x0800
+        kWr8 a 4<bytes> 6
+        kWr8 a 5<bytes> 4
+        writeBE16 (kAdd a 6<bytes>) op
+        let mutable j = 0
+        while j < 6 do
+            kWr8 a ((8 + j) * 1<bytes>) (ndMac nd j)
+            kWr8 a ((18 + j) * 1<bytes>) (if kIsNull dstMacAddr then 0 else kRd8 dstMacAddr (j * 1<bytes>))
+            j <- j + 1
+        writeBE32 (kAdd a 14<bytes>) (netIp nd)
+        writeBE32 (kAdd a 24<bytes>) tip
+        netTx nd h 60 0
+
+// Ask for ip's MAC on nd (at most every 100 ms per device)
+let netArpResolve (nd: int) (ip: int) =
+    let now = nowUs ()
+    if now - netArpAt.[nd] > 100000L<us> then
+        netArpAt.[nd] <- now
+        netArpSend nd 1 kptrNull ip
+
+let netOnArp (nd: int) (f: KPtr) =
+    let a = kAdd f 14<bytes>
+    let op = netRd16 (kAdd a 6<bytes>)
+    let sip = netIpAt (kAdd a 14<bytes>)
+    let tip = netIpAt (kAdd a 24<bytes>)
+    let hi = netRd16 (kAdd a 8<bytes>)
+    let lo = readBE32 (kAdd a 10<bytes>)
+    if sip <> 0 then ndArpLearn nd sip hi lo
+    if op = 1 && tip = netIp nd && netIp nd <> 0 then netArpSend nd 2 (kAdd a 8<bytes>) sip
+
+// Next hop for dst: (nd <<< 32) | ip, or -1
+let netRoute (dst: int) = ndRoute64 dst
+
+// ARP entry for the next hop of dst on nd, or -1 (a request goes out)
+let netNextHopMac (nd: int) (hop: int) =
+    let ai = ndArpFind nd hop
+    if ai < 0 then netArpResolve nd hop
+    ai
+
+// ---------------------------------------------------------------- ICMP
+let netPingMax = 16
+[<PerProc>]
+let netPingSess : int[] = Array.zeroCreate netPingMax   // session + 1, 0 = free
+[<PerProc>]
+let private netPingIp : int[] = Array.zeroCreate netPingMax
+[<PerProc>]
+let private netPingReq : int64[] = Array.zeroCreate netPingMax
+[<PerProc>]
+let private netPingSeq : int[] = Array.zeroCreate netPingMax
+[<PerProc>]
+let private netPingWire : int[] = Array.zeroCreate netPingMax
+[<PerProc>]
+let private netPingT0 : int64<us>[] = Array.zeroCreate netPingMax
+[<PerProc>]
+let private netPingRoute : int64[] = Array.zeroCreate netPingMax
+[<PerProc>]
+let private netPingGen : int[] = Array.zeroCreate netPingMax
+[<PerProc>]
+let private netPingSent : bool[] = Array.zeroCreate netPingMax
+[<PerProc>]
+let mutable private netPingNext = 0x4E540000
+
+let netIcmpEcho (nd: int) (ai: int) (dst: int) (typ: int) (ident: int) (seq: int) (data: KPtr) (dlen: int) =
+    let h = ndBufAlloc ()
+    if h > 0 then
+        let f = ndFrameK h
+        let l4 = 8 + dlen
+        netEthTo f nd ai 0x0800
+        netIpHdr f (netIp nd) dst 1 l4
+        let c = kAdd f 34<bytes>
+        kWr8 c 0<bytes> typ
+        kWr8 c 1<bytes> 0
+        writeBE16 (kAdd c 2<bytes>) 0
+        writeBE16 (kAdd c 4<bytes>) ident
+        writeBE16 (kAdd c 6<bytes>) seq
+        let mutable i = 0
+        while i < dlen do
+            kWr8 c ((8 + i) * 1<bytes>) (if kIsNull data then 0x40 + (i &&& 0x3F) else kRd8 data (i * 1<bytes>))
+            i <- i + 1
+        writeBE16 (kAdd c 2<bytes>) (ipChecksum c l4)
+        netTx nd h (14 + 20 + l4) ndfTxIpCsum
+
+// ---------------------------------------------------------------- sessions
+// This adapter is installed only in the stack proc's heap from its spawn
+// root, for IPv4 ping and TCP replies. No client reads these module slots.
+[<PerProc>]
+let mutable private netReplies : NetSession[] = [||]
+
+let netInstallReplies (sessions: NetSession[]) = netReplies <- sessions
+
+// Reply buf h to session s (released if the app's ring is full).  1 = sent.
+let netReply (s: int) (h: int) =
+    if s >= 0 && s < netReplies.Length && ndSendBuf netReplies.[s].reply h = 1 then 1
+    else
+        bufRelease h
+        0
+
+// Reply with a fresh message: op, sock, nd, ip, port, status
+let netReplyMsg (s: int) (op: int) (sock: int) (nd: int) (ip: int) (port: int) (status: int) =
+    let h = netMsgAlloc op
+    if h > 0 then
+        let mutable m = netMsgOf h
+        m.sock <- int64 sock
+        m.nd <- int64 nd
+        m.ip <- int64 ip
+        m.port <- int64 port
+        m.status <- int64 status
+        netReply s h |> ignore
+
+// ---------------------------------------------------------------- ping
+let netPingFinish (i: int) (status: int) =
+    let s = netPingSess.[i] - 1
+    netPingSess.[i] <- 0
+    let h = netMsgAllocWithReq nmPing netPingReq.[i]
+    if h > 0 then
+        let mutable m = netMsgOf h
+        m.ip <- int64 netPingIp.[i]
+        m.arg <- int64 netPingSeq.[i]
+        m.arg2 <- int64 (nowUs () - netPingT0.[i])
+        m.status <- int64 status
+        netReply s h |> ignore
+
+// Try to send ping slot i (needs the next hop's MAC)
+let netPingTry (i: int) =
+    let r = netPingRoute.[i]
+    let nd = int (r >>> 32)
+    if ndLive nd = 0 || ndSlotGen.[nd] <> netPingGen.[i] then netPingFinish i -3
+    else
+        let ai = netNextHopMac nd (int r)
+        if ai >= 0 then
+            let token = netPingWire.[i]
+            netIcmpEcho nd ai netPingIp.[i] 8 ((token >>> 16) &&& 0xFFFF) (token &&& 0xFFFF) kptrNull 32
+            netPingSent.[i] <- true
+
+let netPingStart (s: int) (ip: int) (seq: int) (req: int64) =
+    let mutable slot = -1
+    let mutable i = 0
+    while i < netPingMax do
+        if slot < 0 && netPingSess.[i] = 0 then slot <- i
+        i <- i + 1
+    if slot < 0 then netReplyMsg s nmPing 0 0 ip 0 -2
+    else
+        netPingNext <- netPingNext + 1
+        netPingSess.[slot] <- s + 1
+        netPingIp.[slot] <- ip
+        netPingReq.[slot] <- req
+        netPingSeq.[slot] <- seq
+        netPingWire.[slot] <- netPingNext
+        netPingT0.[slot] <- nowUs ()
+        netPingSent.[slot] <- false
+        let route = netRoute ip
+        if route < 0L then netPingFinish slot -3
         else
-            yield_ ()
+            netPingRoute.[slot] <- route
+            netPingGen.[slot] <- ndSlotGen.[int (route >>> 32)]
+            netPingTry slot
+
+// Tick: unsent pings retry (ARP pending), old ones time out (1 s)
+let netPingTick () =
+    let mutable i = 0
+    while i < netPingMax do
+        if netPingSess.[i] <> 0 then
+            if nowUs () - netPingT0.[i] > 1000000L<us> then netPingFinish i -1
+            elif not netPingSent.[i] then netPingTry i
+        i <- i + 1
+
+let netOnIcmp (nd: int) (f: KPtr) =
+    let ihl = (kRd8 f 14<bytes> &&& 15) * 4
+    let c = kAdd f ((14 + ihl) * 1<bytes>)
+    let total = netRd16 (kAdd f 16<bytes>)
+    let typ = kRd8 c 0<bytes>
+    let src = netIpAt (kAdd f 26<bytes>)
+    if typ = 8 then
+        // echo request: answer from the device it came in on, same payload
+        let ai = netNextHopMac nd src
+        if ai >= 0 then
+            let dlen = total - ihl - 8
+            if dlen >= 0 && dlen <= 1472 then
+                netIcmpEcho nd ai src 0 (netRd16 (kAdd c 4<bytes>)) (netRd16 (kAdd c 6<bytes>)) (kAdd c 8<bytes>) dlen
+    if typ = 0 then
+        let token = readBE32 (kAdd c 4<bytes>)
+        let mutable i = 0
+        let mutable matched = false
+        while i < netPingMax && not matched do
+            if netPingSess.[i] <> 0 && netPingSent.[i] && int (netPingRoute.[i] >>> 32) = nd &&
+               netPingGen.[i] = ndSlotGen.[nd] && netPingIp.[i] = src && netPingWire.[i] = token then
+                netPingFinish i 0
+                matched <- true
+            i <- i + 1

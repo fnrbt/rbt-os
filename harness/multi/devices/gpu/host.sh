@@ -93,13 +93,20 @@ dev_linux_check() {
         --backend-log "$DEV_DIR/backend.log" --warn-filter "$DEV_KSITE" --json "$DEV_DIR/verdict.json"
 }
 
+# OS early stop: the takeover and demo run in the GPU proc after "[fsc] Ready."
+dev_os_done() { echo '\[GPU-P\] console is surface'; }
+
 # OS: takeover + demo scene presented, no HWLINT, model PASS.
 dev_os_check() {
     grep -a '\[vfio-fakegpu\]\|fsc-intel-gpu' "$QEMU_STDERR" >"$DEV_DIR/backend.log"
     local bad=0 p
-    for p in '\[GPU-INTEL\] takeover OK' '\[GFX\] demo scene presented'; do
+    for p in '\[GPU-INTEL\] takeover OK' '\[GFX\] demo scene presented' '\[GFX\] frame 5 present=' '\[GFX\] kernel log mirrored' '\[GPU-P\] console is surface'; do
         grep -aq "$p" "$SERIAL_LOG" || { echo "OS log: missing /$p/"; bad=1; }
     done
+    if ! grep -aEq '\[vfio-fakegpu\] PASS .*saw_pixels=True' "$DEV_DIR/backend.log" ||
+       ! grep -aFq 'model stopped (qemu exit), passed=1' "$DEV_DIR/backend.log"; then
+        echo 'backend did not confirm scanout and clean device completion'; bad=1
+    fi
     if grep -aq HWLINT "$DEV_DIR/backend.log"; then
         echo "HWLINT: $(grep -ac HWLINT "$DEV_DIR/backend.log") finding(s), e.g. $(grep -a -m1 HWLINT "$DEV_DIR/backend.log" | cut -c1-120)"; bad=1
     fi

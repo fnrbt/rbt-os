@@ -19,11 +19,7 @@ ec_video_slot() { if ec_with_gpu; then echo 0x02; else echo "0x${DEV_SLOT%.*}"; 
 ec_bochs() { [[ $MODE != os ]] && ! ec_with_gpu; }
 ec_video_args() { if ec_with_gpu || ec_bochs; then echo --video-slot "$(ec_video_slot)"; else echo --no-video; fi; }
 DEV_KSITE='ACPI: EC|ec_sys|acpi.video|video|battery|ACPI: AC|button|PNP0C0[9ACD]|ACPI0003'
-# The model .so is built from this tree's sources by the build service (a
-# legacy published .so may predate the model); FAKEEC_SO overrides.  Every
-# hook function runs in its own shell: ec_so resolves it each time (cache hit).
-EC_SO="${FAKEEC_SO:-}"
-ec_so() { [[ -n $EC_SO ]] || EC_SO=$("$ROOT/tools/build/b" path native:fakehid/NativeEc 2>/dev/null | tail -n 1); }
+EC_SO="${FAKEEC_SO:-$ROOT/fakehid/NativeEc/bin/Release/net10.0/linux-x64/publish/libfakeec_model.so}"
 EC_H="$ROOT/fakehid/harness"
 # DEV_ARG: a script name (fakehid/harness/ec/NAME.ecs) or path; default basic.
 EC_SCRIPT=${DEV_ARG:-basic}
@@ -32,8 +28,7 @@ EC_SCRIPT=${DEV_ARG:-basic}
 ec_gpe() { [[ $MACHINE = q35 ]] && echo 22 || echo 7; }
 
 dev_check_available() {
-    ec_so
-    [[ -r $EC_SO ]] || { echo "no model .so (tools/build/b path native:fakehid/NativeEc failed)"; return 1; }
+    [[ -r $EC_SO ]] || { echo "no $EC_SO (run under tools/build/b run to pin native:fakehid/NativeEc)"; return 1; }
     [[ -r $EC_SCRIPT ]] || { echo "no EC script $EC_SCRIPT"; return 1; }
 }
 
@@ -45,7 +40,6 @@ dev_prepare() {
 }
 
 dev_qemu_args() {
-    ec_so
     printf '%s\n' -acpitable "file=$DEV_DIR/fakeec-ssdt.aml"
     ec_bochs && printf '%s\n' -device "bochs-display,addr=0x${DEV_SLOT%.*}.0"
     # No log= file: the EC's lines go to QEMU's stderr, interleaved in order

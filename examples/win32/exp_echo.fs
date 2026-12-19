@@ -1,22 +1,21 @@
-/// Experiment 1 — the EN_CHANGE echo.
-/// A bidirectional Celsius/Fahrenheit pair with NO re-entrancy protection in
-/// user code: each handler writes the opposite field, and SetWindowText on an
-/// EDIT echoes EN_CHANGE synchronously. Built once against the unguarded
-/// framework (negative control), once against the selfWrite guard.
+/// Experiment 1 — the synchronous EN_CHANGE echo. Each edit converts into
+/// the other, with no reentrancy protection in these handlers. The UI's text
+/// write guard must suppress SetWindowText's echo to avoid recursive updates.
 [<AutoOpen>]
 module ExpEcho
 
-type Fields = { mutable c: int; mutable f: int }
-let fld = { c = 0; f = 0 }
+let run () =
+    let mutable celsius = 0n
+    let mutable fahrenheit = 0n
 
-let _ = createUIWindow "Echo Experiment" 384 92 (rgb 240 240 240)
+    createUIWindow "Echo Experiment" 384 92 (rgb 240 240 240) |> ignore
 
-fld.c <- addEdit "" 24 28 64 24 (fun self ->
-    setInt fld.f (getInt self * 9 / 5 + 32))
-let _ = addLabel "Celsius   =" 96 31 74 18
+    celsius <- addEdit "" 24 28 64 24 (fun self ->
+        setInt fahrenheit (getInt self * 9 / 5 + 32))
+    addLabel "Celsius   =" 96 31 74 18 |> ignore
 
-fld.f <- addEdit "" 196 28 64 24 (fun self ->
-    setInt fld.c ((getInt self - 32) * 5 / 9))
-let _ = addLabel "Fahrenheit" 268 31 88 18
+    fahrenheit <- addEdit "" 196 28 64 24 (fun self ->
+        setInt celsius ((getInt self - 32) * 5 / 9))
+    addLabel "Fahrenheit" 268 31 88 18 |> ignore
 
-runUI ()
+    runUI ()

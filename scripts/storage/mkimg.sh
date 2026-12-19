@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # mkimg.sh IMG SS KIND [EFI]
-#  KIND full    : GPT: ESP (EFI if given) + FSCTEST-FAT (host files) + FSCTEST-RAW + "Linux data"
+#  KIND full    : GPT: ESP (EFI if given) + FSCTEST-FAT (host files) + FSCTEST-RAW + "Linux data" + FSCVM-selftest (VM disk)
+#       rawonly : GPT: FSCTEST-RAW + "Linux data" (controller recovery)
 #       jfs     : GPT: ESP + FSCTEST-JFS (blank) + "Linux data"
 #       rawfat  : no partition table, whole-disk FAT32 labelled FSCTEST (host files)
 #       foreign : GPT: ESP + "Basic data" FAT32 (host files, NOT test-marked) + "Linux data"
@@ -28,17 +29,28 @@ PY
 }
 espfill() {
   if [ -n "$EFI" ]; then mmd -i $1 ::EFI ::EFI/BOOT; mcopy -i $1 $EFI ::EFI/BOOT/BOOTX64.EFI; fi
+  # Preserve the mixed-case LFN while optionally testing a real firmware image.
+  if [[ -n ${FW_STORAGE_FIXTURE:-} ]]; then
+    cp -- "$FW_STORAGE_FIXTURE" "$W/Known-Firmware_Long.Name.bin"
+  else
+    python3 -I -c "import sys,random; open(sys.argv[1],'wb').write(random.Random(4242).randbytes(300*1024+77))" "$W/Known-Firmware_Long.Name.bin"
+  fi
+  mmd -i $1 ::firmware ::firmware/fsc-test; mcopy -i $1 "$W/Known-Firmware_Long.Name.bin" ::firmware/fsc-test/
 }
 put() { dd if=$2 of=$IMG bs=1M seek=$(( $1 >> 20 )) conv=notrunc,sparse status=none; }
 off() { grep "^$1=" $W/layout | cut -d= -f2 | cut -d: -f1; }
 case $KIND in
 full)
   python3 -I $T/gptmake.py $IMG $TOTAL $SS "EFI system:esp:1:$ESPM" "FSCTEST-FAT:data:$((ESPM+1)):$FATM" \
-     "FSCTEST-RAW:linux:$((ESPM+FATM+1)):32" "Linux data:linux:$((ESPM+FATM+33)):16" > $W/layout
+     "FSCTEST-RAW:linux:$((ESPM+FATM+1)):32" "Linux data:linux:$((ESPM+FATM+33)):16" \
+     "FSCVM-selftest:linux:$((ESPM+FATM+49)):8" > $W/layout
   mkfat $W/esp.img $ESPM EFI; espfill $W/esp.img; put $(off "EFI system") $W/esp.img
   mkfat $W/fat.img $FATM FSCTEST; hostfiles $W/fat.img; put $(off FSCTEST-FAT) $W/fat.img
   python3 -I -c "import sys,random; open(sys.argv[1],'wb').write(random.Random(7).randbytes(16<<20))" $W/linux.img
   put $(off "Linux data") $W/linux.img
+  # a VM disk (writable for a VMM, never touched by the storage manager)
+  python3 -I -c "import sys,random; open(sys.argv[1],'wb').write(random.Random(9).randbytes(8<<20))" $W/vm.img
+  put $(off FSCVM-selftest) $W/vm.img
   ;;
 jfs)
   python3 -I $T/gptmake.py $IMG $TOTAL $SS "EFI system:esp:1:$ESPM" "FSCTEST-JFS:linux:$((ESPM+1)):32" \
@@ -73,4 +85,7 @@ while IFS== read name rest; do
   echo "$name $o $s $h" >> $IMG.meta
 done < $W/layout
 if [ $KIND != rawfat ]; then echo "GPTHEAD 0 1048576 $(head -c 1048576 $IMG | sha256sum | cut -c1-16)" >> $IMG.meta; fi
+if [ $KIND = rawonly ]; then
+  echo "GPTTAIL $((63 << 20)) 1048576 $(tail -c 1048576 "$IMG" | sha256sum | cut -c1-16)" >> "$IMG.meta"
+fi
 cat $IMG.meta

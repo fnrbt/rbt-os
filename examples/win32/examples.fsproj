@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <PlatformTarget>x86</PlatformTarget>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AssemblyName>$(Demo)</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <IntermediateOutputPath>obj/$(Configuration)/$(TargetFramework)/$(Demo)/</IntermediateOutputPath>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(Demo)' != 'messagebox' and '$(Demo)' != 'window' and '$(Demo)' != 'exp_gc' and '$(Demo)' != 'demo_console'">
+    <Compile Include="win32.fs" />
+    <Compile Include="reactive.fs" />
+    <Compile Include="win32ui.fs" />
+    <Compile Include="forms.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="$(Demo).fs" />
+    <Compile Include="launcher.fs" Condition="'$(Demo)' != 'window' and '$(Demo)' != 'messagebox'" />
+  </ItemGroup>
+  <Target Name="CheckDemo" BeforeTargets="PrepareForBuild" Condition="'$(Demo)' == ''">
+    <Error Text="Set Demo to the example's file name without .fs." />
+  </Target>
+</Project>

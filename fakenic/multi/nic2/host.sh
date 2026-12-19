@@ -45,7 +45,20 @@ dev_qemu_args() {
 # OS boot: same device, plus the bulk peer's port for the netdev test client
 dev_os_qemu_args() {
     dev_qemu_args
+    # ND_SMP=N: boot the OS on N CPUs (multi.sh pins -smp 1; the later -smp wins).
+    # ND_KVM=1: KVM instead of TCG (run under B_KVM=1 so b vm takes a KVM slot).
+    [[ -n "${ND_SMP:-}" ]] && printf '%s\n' -smp "$ND_SMP"
+    [[ "${ND_KVM:-0}" = 1 ]] && printf '%s\n' -accel kvm -cpu host
     printf '%s\n' -fw_cfg "name=opt/fsc/nd_port_rtl8125,string=$(cat "$DEV_DIR/port")"
+    # Offload comparison in KiB each way, including after interrupt recovery.
+    printf '%s\n' -fw_cfg "name=opt/fsc/nd_perf_kb,string=${NIC2_PERF_KB:-1024}"
+    # NIC2_IRQMAX=0|1|2: select INTx, MSI or MSI-X and require that mode.
+    if [[ -n "${NIC2_IRQMAX:-}" ]]; then
+        printf '%s\n' -fw_cfg "name=opt/fsc/rtl_irq,string=$NIC2_IRQMAX"
+    fi
+    # NIC2_FAULT=1: drop one IMR re-enable. The dual-fault test requires
+    # positive recovery; standalone injection remains a negative self-test.
+    [[ "${NIC2_FAULT:-0}" = 1 ]] && printf '%s\n' -fw_cfg "name=opt/fsc/rtl_fault,string=1"
 }
 dev_os_done() { echo '\[ND\] (ALL PASS|FAIL)'; }
 dev_os_env() { printf '%s\n' ICOUNT=off POST_READY_MAX=90; }
@@ -73,28 +86,81 @@ dev_linux_check() {
         --peer-log "$DEV_DIR/bulk_peer.log" --model-log "$DEV_DIR/model.log" --bdf "$DEV_PCI" \
         --irq msix --machine "${MACHINE:-q35}" --tests "$NIC2_TESTS" --json "$DEV_DIR/verdict.json"
 }
+_nic2_bulk_sha() {
+    python3 -I -c 'import hashlib,sys; n=int(sys.argv[1]); print(hashlib.sha256(bytes((((i*0x7E3779B1)>>16)^(i>>8))&0xFF for i in range(n))).hexdigest())' "$1"
+}
+
 dev_os_check() {
     _nic2_stop_peer
     rm -f "$DEV_DIR/model.so"
     grep -a '\[ND[0-9]*:rtl8125\]\|\[RTL8125\|\[ND\] ' "$SERIAL_LOG" | tr -d '\r' >"$DEV_DIR/os-rtl8125.log"
     grep -q 'rtl8125\]' "$DEV_DIR/os-rtl8125.log" || { echo "no fsc OS rtl8125 netdev output"; return 77; }
     cat "$DEV_DIR/os-rtl8125.log"
-    local L="$DEV_DIR/os-rtl8125.log" fail=0
+    local L="$DEV_DIR/os-rtl8125.log" fail=0 irq=
+    # The standalone fault intentionally fails the NIC test, not ownership.
+    grep -Fxq '[ND] buffer ownership PASS' "$L" || { echo "FAIL: strict buffer ownership audit did not pass"; fail=1; }
+    case "${NIC2_IRQMAX:-}" in
+        '') ;;
+        0) irq='intx gsi=' ;;
+        1) irq='msi rings ' ;;
+        2) irq='msix rings ' ;;
+        *) echo "FAIL: NIC2_IRQMAX must be 0, 1 or 2"; fail=1 ;;
+    esac
+    if [[ -n "$irq" ]] && ! grep -qE "\[RTL8125\.[0-9]+\] irq $irq" "$L"; then
+        echo "FAIL: requested IRQ mode not active ($irq)"; fail=1
+    fi
+    # Both verdicts require the full deterministic transfer: the guest
+    # checks the echo, and the peer log supplies the upload digest.
+    local bulk_bytes=262144 bulk want perf= kb="${NIC2_PERF_KB:-1024}"
+    bulk=$(grep -m1 -E '\[ND[0-9]+:rtl8125\] tcp bulk sent=' "$L")
+    [[ "$bulk " == *" tcp bulk sent=$bulk_bytes recv=$bulk_bytes errors=0 "* ]] ||
+        { echo "FAIL: expected tcp bulk sent=$bulk_bytes recv=$bulk_bytes errors=0; got ${bulk:-no result}"; fail=1; }
+    want=$(_nic2_bulk_sha "$bulk_bytes")
+    [[ -n "$want" ]] && grep -q "^conn 1 len $bulk_bytes recv_sha $want " "$DEV_DIR/bulk_peer.log" ||
+        { echo "FAIL: peer upload mismatch for baseline transfer"; fail=1; }
+    if [[ ! "$kb" =~ ^(0|[1-9][0-9]{0,5})$ ]]; then
+        echo "FAIL: NIC2_PERF_KB must be a nonnegative KiB count"; fail=1
+    elif (( kb > 0 )); then
+        local bytes=$((kb * 1024)) mode conn=2
+        want=$(_nic2_bulk_sha "$bytes")
+        for mode in off on; do
+            grep -qE "\[ND[0-9]+:rtl8125\] perf offload=$mode .* bytes=$bytes .* ok=1$" "$L" ||
+                { echo "FAIL: offload=$mode transfer or counters did not pass"; fail=1; }
+            [[ -n "$want" ]] && grep -q "^conn $conn len $bytes recv_sha $want " "$DEV_DIR/bulk_peer.log" ||
+                { echo "FAIL: peer upload mismatch for offload=$mode"; fail=1; }
+            (( conn += 1 ))
+        done
+        perf=", offloads off/on (${bytes}B each way) verified"
+    fi
+    if grep -a 'HWLINT' "$DEV_DIR/model.log"; then
+        echo "FAIL: model HWLINT under the OS driver"; fail=1
+    elif [[ $? != 1 ]]; then
+        echo "FAIL: could not check model log for HWLINT"; fail=1
+    fi
+    local lost=0
+    if [[ "${NIC2_FAULT:-0}" = 1 ]]; then
+        lost=1
+        grep -q 'fault: IMR re-enable dropped' "$L" || { echo "FAIL: fault not injected"; fail=1; }
+        grep -qE '\[RTL8125\.[0-9]+\] warn: lost interrupt .* lost=1$' "$L" || { echo "FAIL: watchdog did not report the lost interrupt"; fail=1; }
+        if [[ "${NIC_FAULT:-0}" != 1 ]]; then
+            grep -qE '\[ND[0-9]+:rtl8125\] driver rx=.* lost=1$' "$L" || { echo "FAIL: stats do not show lost=1"; fail=1; }
+            grep -qE '\[ND[0-9]+:rtl8125\] TEST FAIL' "$L" || { echo "FAIL: test did not fail on the lost interrupt"; fail=1; }
+            grep -qE '\[ND[0-9]+:rtl8125\] ping summary [34]/4' "$L" || { echo "FAIL: ping did not recover"; fail=1; }
+            (( fail == 0 )) || { echo "OS rtl8125 fault self-test: FAIL"; return 1; }
+            echo "OS rtl8125 fault self-test: dropped unmask caught (lost=1, TEST FAIL), tcp ${bulk_bytes}B each way verified${perf}"
+            return 0
+        fi
+        grep -Fxq '[ND] ALL PASS' "$L" || { echo "FAIL: concurrent recovery did not pass"; fail=1; }
+    fi
     grep -qE '\[ND[0-9]+:rtl8125\] link up mbps=2500' "$L" || { echo "FAIL: no 2500 link"; fail=1; }
     grep -qE "\[ND[0-9]+:rtl8125\] dhcp lease $NIC2_NET\." "$L" || { echo "FAIL: no DHCP lease on $NIC2_NET"; fail=1; }
     grep -qE '\[ND[0-9]+:rtl8125\] ping summary [34]/4' "$L" || { echo "FAIL: ping"; fail=1; }
-    grep -qE '\[ND[0-9]+:rtl8125\] (FAIL|warn)|\[RTL8125\.[0-9]\] warn' "$L" && { echo "FAIL: driver/test reported FAIL/warn"; fail=1; }
+    local warnings
+    warnings=$(grep -E '\[ND[0-9]+:rtl8125\] (FAIL|warn)|\[RTL8125\.[0-9]+\] warn' "$L")
+    if (( lost == 1 )); then warnings=$(grep -vE '\[RTL8125\.[0-9]+\] warn: lost interrupt .* lost=1$' <<<"$warnings"); fi
+    [[ -z "$warnings" ]] || { echo "FAIL: driver/test reported FAIL/warn"; fail=1; }
     grep -qE '\[ND[0-9]+:rtl8125\] TEST PASS' "$L" || { echo "FAIL: no TEST PASS"; fail=1; }
-    local n want got
-    n=$(grep -oP '\[ND\d+:rtl8125\] tcp bulk sent=\K\d+' "$L" | tail -1)
-    if [[ -n "$n" ]]; then
-        want=$(python3 -I -c 'import hashlib,sys; n=int(sys.argv[1]); print(hashlib.sha256(bytes((((i*0x7E3779B1)>>16)^(i>>8))&0xFF for i in range(n))).hexdigest())' "$n")
-        got=$(grep -oP 'recv_sha \K\w+' "$DEV_DIR/bulk_peer.log" 2>/dev/null | tail -1)
-        [[ "$want" = "$got" ]] || { echo "FAIL: peer received sha $got, expected $want"; fail=1; }
-    else
-        echo "FAIL: no tcp bulk result"; fail=1
-    fi
-    grep -a 'HWLINT' "$DEV_DIR/model.log" && { echo "FAIL: model HWLINT under the OS driver"; fail=1; }
+    grep -qE "\[ND[0-9]+:rtl8125\] driver rx=.* irqs=[1-9][0-9]* lost=$lost$" "$L" || { echo "FAIL: unexpected interrupt stats"; fail=1; }
     (( fail == 0 )) || { echo "OS rtl8125: FAIL"; return 1; }
-    echo "OS rtl8125: $(grep -oh 'link up.*' "$L" | head -1), lease, ping, tcp ${n}B each way verified"
+    echo "OS rtl8125: $(grep -oh 'link up.*' "$L" | head -1), lease, ping, tcp ${bulk_bytes}B each way verified${perf}"
 }

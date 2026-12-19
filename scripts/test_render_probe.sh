@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# RBT render probe under tools/build/b run. GL=0 is the no-VirGL control.
+# GL_DISPLAY=sdl,gl=on uses a private Xvfb and software GL for hosts where
+# the EGL render node is unavailable; otherwise the GL run uses egl-headless.
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+fail() { echo "RENDER-PROBE: FAIL: $*" >&2; exit 1; }
+
+EFI="${B_PIN_EFI:?run scripts/test_render_probe.sh with tools/build/b run}"
+[[ -s "$EFI" ]] || fail "missing pinned EFI: $EFI"
+source "$HERE/hostfiles.sh"
+QEMU="${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
+command -v "$QEMU" >/dev/null || fail "QEMU not found: $QEMU"
+[[ -r /dev/kvm && -w /dev/kvm ]] || fail "KVM requires read/write access to /dev/kvm"
+limit="${TIMEOUT:-120}"
+[[ "$limit" =~ ^[1-9][0-9]*$ ]] || fail "TIMEOUT must be a positive integer"
+
+runner=()
+capture=qmp
+case "${GL:-1}" in
+    1)
+        mode=virgl
+        device=virtio-gpu-gl-pci
+        display="${GL_DISPLAY:-egl-headless,rendernode=/dev/dri/renderD128}"
+        case "$display" in
+            egl-headless,rendernode=/dev/dri/renderD128)
+                [[ -r /dev/dri/renderD128 && -w /dev/dri/renderD128 ]] ||
+                    fail "no read/write access to /dev/dri/renderD128; use GL_DISPLAY=sdl,gl=on for Xvfb"
+                ;;
+            sdl,gl=on)
+                for cmd in xvfb-run Xvfb xauth xwininfo import; do
+                    command -v "$cmd" >/dev/null || fail "Xvfb capture requires $cmd"
+                done
+                runner=(env LIBGL_ALWAYS_SOFTWARE=1 SDL_VIDEODRIVER=x11 SDL_VIDEO_WINDOW_POS=0,0
+                        xvfb-run -a -s '-screen 0 1920x1440x24')
+                capture=x11
+                ;;
+            *) fail "GL_DISPLAY must be egl-headless,rendernode=/dev/dri/renderD128 or sdl,gl=on" ;;
+        esac
+        ;;
+    0) mode=software; device=virtio-gpu-pci; display=none ;;
+    *) fail "GL must be 0 or 1" ;;
+esac
+
+devices=$("$QEMU" -device help 2>&1) || fail "cannot query QEMU devices: $devices"
+[[ "$devices" == *"name \"$device\""* ]] ||
+    fail "$QEMU lacks $device; set QEMU_BIN=/usr/bin/qemu-system-x86_64 explicitly for VirGL"
+backends=$("$QEMU" -display help 2>&1) || fail "cannot query QEMU displays: $backends"
+grep -Fxq "${display%%,*}" <<< "$backends" || fail "$QEMU lacks display backend ${display%%,*}"
+
+extra=()
+probe="name=opt/fsc/render-probe,string=$mode"
+if [[ ${NATIVE_APPS:-0} = 1 ]]; then
+    [[ $mode = software && -z ${RENDER_BOX:-} ]] || fail "NATIVE_APPS requires GL=0 without RENDER_BOX"
+    mode=apps
+    document=${PDF_PACK:-$ROOT/../rbt-wisp/pdfviewer/PdfPages.rbp}
+    [[ -s $document ]] || fail "missing PDF_PACK: $document"
+    probe="name=opt/fsc/apps,file=${document//,/,,}"
+fi
+if [[ -n ${RENDER_BOX:-} ]]; then
+    [[ $mode = software && -s $RENDER_BOX ]] || fail "RENDER_BOX requires GL=0 and a packaged blend image"
+    extra=(-fw_cfg "name=opt/fsc/render-box,file=$RENDER_BOX")
+fi
+base="${WORKDIR:-$ROOT/fakegpu/runs/render-probe}"
+mkdir -p "$base"
+base="$(cd "$base" && pwd)"
+work="$(mktemp -d "$base/$mode.XXXXXX")"
+mkdir -p "$work/esp/EFI/BOOT"
+cp "$EFI" "$work/esp/EFI/BOOT/BOOTX64.EFI"
+sock="$(sock_dir "$work")/qmp.sock"
+
+# Acquire local VM/KVM slots before starting the guest's deadline.
+"$ROOT/tools/build/b" vm hold --pid "$BASHPID" --kvm --mem 512 --max "$limit" --tag "render-probe $mode"
+printf 'RENDER-PROBE: %s (%s, %s, %s)\n' "$mode" "$QEMU" "$display" "$work"
+"${runner[@]}" python3 -I "$HERE/render_probe_qmp.py" "$mode" "$capture" "$limit" "$work" "$sock" \
+    "$QEMU" -enable-kvm -cpu host -machine q35 -smp 1 -m 512 \
+    -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
+    -drive "format=raw,file=fat:rw:$work/esp" \
+    -name render-probe -vga none -device "$device,id=render-gpu,xres=1024,yres=768" \
+    -display "$display" -monitor none -nic none -no-reboot \
+    -fw_cfg "$probe" \
+    "${extra[@]}" \
+    -serial "file:$work/serial.log" -qmp "unix:$sock,server=on,wait=off"
+if [[ -n ${RENDER_BOX:-} ]]; then
+    grep -aF '[RENDER-PROBE] loaded renderer tint PASS' "$work/serial.log"
+fi

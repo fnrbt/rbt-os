@@ -3,8 +3,9 @@
 # its own QEMU user-net backend.  Linux: igc probes, link 2500/Full, ethtool
 # (info, offline self-test, statistics), ping and a content-checked TCP bulk
 # transfer in both directions against a host peer; judged by
-# fakenic/harness/igc_verdict.py (strict dmesg).  OS: SKIP until the fsc OS
-# prints "[I226" driver lines.
+# fakenic/harness/igc_verdict.py (strict dmesg).  OS: the fsc OS igc driver
+# (os/igc.fs, "[I226] ..." lines) registers with netdev and the generic
+# netdev client (os/ndtest.fs, "[ND<n>:igc] ..." lines) tests it.
 DEV_SLOT=05.0
 DEV_KSITE='igc|enp0s5|eth[0-9]'
 # b run pins the model (native:fakenic/Native) into $ROOT/fakenic/Native/out.
@@ -35,16 +36,26 @@ dev_qemu_args() {
         "netdev":"mnic0","mac":sys.argv[4],"log":sys.argv[3],"romfile":"","addr":sys.argv[2],"args":"--hw-lint"}))' \
         "$DEV_DIR/model.so" "$DEV_ADDR" "$DEV_DIR/model.log" "$NIC_MAC"
 }
-# OS boot: same device, plus the bulk peer's port for the OS test client
+# OS boot: same device, plus the bulk peer's port for the netdev test client
 dev_os_qemu_args() {
     dev_qemu_args
-    printf '%s\n' -fw_cfg "name=opt/fsc/igc_port,string=$(cat "$DEV_DIR/port")"
+    printf '%s\n' -fw_cfg "name=opt/fsc/nd_port_igc,string=$(cat "$DEV_DIR/port")"
+    # driver self-test before interrupts: one 40000-byte TSO super-frame
+    # through MAC loopback, every segment checked (csum, seq, payload, PSH,
+    # RSS queue = RETA[hash])
+    printf '%s\n' -fw_cfg "name=opt/fsc/igc_selftest,string=1"
+    if [[ -n ${NIC_IRQMAX:-} ]]; then
+        printf '%s\n' -fw_cfg "name=opt/fsc/igc_irq,string=$NIC_IRQMAX"
+    fi
+    # NIC_FAULT=1: drop one unmask. The dual-fault test requires positive
+    # recovery; the standalone injection remains a negative self-test.
+    [[ "${NIC_FAULT:-0}" = 1 ]] && printf '%s\n' -fw_cfg "name=opt/fsc/igc_fault,string=1"
 }
-# The OS test client finishes asynchronously, after "[fsc] Ready."
-dev_os_done() { echo '\[I226\] TEST (PASS|FAIL)|\[I226\] FAIL'; }
+# The netdev test client finishes asynchronously, after "[fsc] Ready."
+dev_os_done() { echo '\[ND\] (ALL PASS|FAIL)'; }
 # Workaround until the OS halts when idle (L): under icount the OS's PAUSE
 # spins crawl virtual time and the native procs starve.
-dev_os_env() { printf '%s\n' ICOUNT=off POST_READY_MAX=60; }
+dev_os_env() { printf '%s\n' ICOUNT=off POST_READY_MAX=90; }
 dev_kmods() { echo igc; }
 dev_files() {
     echo "$NIC_TREE/harness/igc_guest.sh /bin/igc_guest.sh"
@@ -67,31 +78,62 @@ dev_linux_check() {
         --peer-log "$DEV_DIR/bulk_peer.log" --model-log "$DEV_DIR/model.log" --bdf "$DEV_PCI" \
         --tests "$NIC_TESTS" --json "$DEV_DIR/verdict.json"
 }
-# OS boot: the fsc OS igc driver (os/igc.fs) + its test client (os/igc_test.fs)
-# print "[I226] ..." lines: probe, MAC, link, DHCP lease, ARP, ping, TCP bulk.
+# OS boot: the fsc OS igc driver (os/igc.fs: probe, MAC, irq, link) and the
+# netdev test client (os/ndtest.fs: DHCP lease, ARP, ping, TCP bulk, stats).
 dev_os_check() {
     _nic_stop_peer
     rm -f "$DEV_DIR/model.so"
-    grep -a '\[I226' "$SERIAL_LOG" | tr -d '\r' >"$DEV_DIR/os-i226.log"
-    [[ -s "$DEV_DIR/os-i226.log" ]] || { echo "no fsc OS I226 driver output"; return 77; }
+    grep -a '\[I226\|\[ND[0-9]*:igc\]\|\[ND\] ' "$SERIAL_LOG" | tr -d '\r' >"$DEV_DIR/os-i226.log"
+    grep -q '\[I226\]' "$DEV_DIR/os-i226.log" || { echo "no fsc OS I226 driver output"; return 77; }
     cat "$DEV_DIR/os-i226.log"
-    local fail=0
-    grep -q '\[I226\] link up 2500 Mbps full' "$DEV_DIR/os-i226.log" || { echo "FAIL: no 2500/full link"; fail=1; }
-    grep -q '\[I226\] dhcp lease 10\.0\.2\.' "$DEV_DIR/os-i226.log" || { echo "FAIL: no DHCP lease"; fail=1; }
-    grep -q '\[I226\] ping summary [34]/4' "$DEV_DIR/os-i226.log" || { echo "FAIL: ping"; fail=1; }
-    grep -qE '\[I226\] (FAIL|warn)' "$DEV_DIR/os-i226.log" && { echo "FAIL: driver reported FAIL/warn"; fail=1; }
-    grep -q '\[I226\] TEST PASS' "$DEV_DIR/os-i226.log" || { echo "FAIL: no TEST PASS"; fail=1; }
-    # the bytes the OS sent must be exactly the deterministic stream (host-side SHA)
-    local n want got
-    n=$(grep -oP '\[I226\] tcp bulk sent=\K\d+' "$DEV_DIR/os-i226.log" | tail -1)
-    if [[ -n "$n" ]]; then
-        want=$(python3 -I -c 'import hashlib,sys; n=int(sys.argv[1]); print(hashlib.sha256(bytes((((i*0x7E3779B1)>>16)^(i>>8))&0xFF for i in range(n))).hexdigest())' "$n")
-        got=$(grep -oP 'recv_sha \K\w+' "$DEV_DIR/bulk_peer.log" 2>/dev/null | tail -1)
-        [[ "$want" = "$got" ]] || { echo "FAIL: peer received sha $got, expected $want"; fail=1; }
-    else
-        echo "FAIL: no tcp bulk result"; fail=1
+    local L="$DEV_DIR/os-i226.log" fail=0
+    grep -qE '\[ND[0-9]+:igc\]' "$L" || { echo "FAIL: the igc device never reached the netdev client"; fail=1; }
+    local irq queues=1
+    case ${NIC_IRQMAX:-2} in
+        0) irq='intx pin=' ;;
+        1) irq='msi rx/tx ring' ;;
+        2) irq='msix vectors=5 rxq=4'; queues=4 ;;
+        *) echo "FAIL: invalid NIC_IRQMAX"; return 1 ;;
+    esac
+    grep -Fq "[I226] irq $irq" "$L" || { echo "FAIL: missing interrupt mode $irq"; fail=1; }
+    grep -Fq "[I226] selftest tso ok segs=28 bytes=40000 rxq=$queues" "$L" || { echo "FAIL: TSO loopback on $queues queues"; fail=1; }
+    # Both modes must complete and validate the same deterministic transfer.
+    local bulk_bytes=262144 bulk want got
+    bulk=$(grep -E '\[ND[0-9]+:igc\] tcp bulk sent=' "$L" | tail -1)
+    [[ "$bulk " == *" tcp bulk sent=$bulk_bytes recv=$bulk_bytes errors=0 "* ]] ||
+        { echo "FAIL: expected tcp bulk sent=$bulk_bytes recv=$bulk_bytes errors=0; got ${bulk:-no result}"; fail=1; }
+    want=$(python3 -I -c 'import hashlib,sys; n=int(sys.argv[1]); print(hashlib.sha256(bytes((((i*0x7E3779B1)>>16)^(i>>8))&0xFF for i in range(n))).hexdigest())' "$bulk_bytes")
+    got=$(grep -oP 'recv_sha \K\w+' "$DEV_DIR/bulk_peer.log" 2>/dev/null | tail -1)
+    [[ -n "$want" && "$want" = "$got" ]] || { echo "FAIL: peer received sha ${got:-missing}, expected $want"; fail=1; }
+    if grep -a 'HWLINT' "$DEV_DIR/model.log"; then
+        echo "FAIL: model HWLINT under the OS driver"; fail=1
+    elif [[ $? != 1 ]]; then
+        echo "FAIL: could not check model log for HWLINT"; fail=1
     fi
-    grep -a 'HWLINT' "$DEV_DIR/model.log" && { echo "FAIL: model HWLINT under the OS driver"; fail=1; }
+    local lost=0
+    if [[ "${NIC_FAULT:-0}" = 1 ]]; then
+        lost=1
+        grep -q '\[I226\] fault: dropping one unmask' "$L" || { echo "FAIL: fault not injected"; fail=1; }
+        grep -q '\[I226\] warn: lost interrupt .* lost=1$' "$L" || { echo "FAIL: watchdog did not report the lost interrupt"; fail=1; }
+        if [[ "${NIC2_FAULT:-0}" != 1 ]]; then
+            grep -qE '\[ND[0-9]+:igc\] driver rx=.* lost=1$' "$L" || { echo "FAIL: stats do not show lost=1"; fail=1; }
+            grep -qE '\[ND[0-9]+:igc\] TEST FAIL' "$L" || { echo "FAIL: test did not fail on the lost interrupt"; fail=1; }
+            grep -qE '\[ND[0-9]+:igc\] ping summary [34]/4' "$L" || { echo "FAIL: ping did not recover"; fail=1; }
+            (( fail == 0 )) || { echo "OS igc fault self-test: FAIL"; return 1; }
+            echo "OS igc fault self-test: dropped unmask caught (lost=1, TEST FAIL), tcp ${bulk_bytes}B each way verified"
+            return 0
+        fi
+        grep -Fxq '[ND] ALL PASS' "$L" || { echo "FAIL: concurrent recovery did not pass"; fail=1; }
+    fi
+    grep -q '\[I226\] link up 2500 Mbps full' "$L" || { echo "FAIL: no 2500/full link"; fail=1; }
+    grep -qE '\[ND[0-9]+:igc\] dhcp lease 10\.0\.2\.' "$L" || { echo "FAIL: no DHCP lease"; fail=1; }
+    grep -qE '\[ND[0-9]+:igc\] ping summary [34]/4' "$L" || { echo "FAIL: ping"; fail=1; }
+    local warnings
+    warnings=$(grep -E '\[I226\] (FAIL|warn)|\[ND[0-9]+:igc\] (FAIL|warn)' "$L")
+    if (( lost == 1 )); then warnings=$(grep -vE '\[I226\] warn: lost interrupt .* lost=1$' <<<"$warnings"); fi
+    [[ -z "$warnings" ]] || { echo "FAIL: driver/test reported FAIL/warn"; fail=1; }
+    grep -qE '\[ND[0-9]+:igc\] TEST PASS' "$L" || { echo "FAIL: no TEST PASS"; fail=1; }
+    grep -qE "\[ND[0-9]+:igc\] driver rx=.* irqs=[1-9][0-9]* lost=$lost$" "$L" || { echo "FAIL: unexpected interrupt stats"; fail=1; }
     (( fail == 0 )) || { echo "OS igc: FAIL"; return 1; }
-    echo "OS igc: $(grep -oh 'link up.*' "$DEV_DIR/os-i226.log" | head -1), lease, ping, tcp ${n}B each way verified"
+    echo "OS igc: $(grep -oh 'link up.*' "$L" | head -1), lease, ping, tcp ${bulk_bytes}B each way verified"
 }

@@ -33,6 +33,8 @@ MODEL_ARGS="${MODEL_ARGS:-}"
 IRQ_MODE="${IRQ_MODE:-apic}"
 ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
 TIMEOUT="${TIMEOUT:-600}"
+source "$ROOT/scripts/timescale.sh"
+ts_scale TIMEOUT
 QEMU_BIN="${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
 source "$ROOT/scripts/hostfiles.sh"   # pinned OVMF / firmware / modules (b run)
 WORKDIR="${WORKDIR:-$ROOT/fakehid/runs/linux-$(date +%m%d-%H%M%S)-$$}"

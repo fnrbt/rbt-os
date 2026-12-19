@@ -1,0 +1,11 @@
+# ReactOS USER32 subset
+
+`build-client.sh` uses the shared source verifier and `reactos-sources.sha256` for ReactOS commit [`57f246028d7c0d0c4d31742f81d1becc991ff727`](https://github.com/reactos/reactos/tree/57f246028d7c0d0c4d31742f81d1becc991ff727). The upstream files retain their notices. `COPYING.reactos` is the pinned copy of ReactOS's GPLv2 text (SHA-256 `5dd08524bb37f07b4a6f548439ffcd8ec0444bc0ae92e0fe929ea70185cdbc62`). `draw.c` and its Wine-derived code are GPLv2-or-later as stated in the file header; `class.c`, `defwnd.c`, `message.c` and `painting.c` refer to ReactOS `COPYING`.
+
+- `windows/draw.c` is compiled in full without source edits. Only `FillRect` is reachable in the linked DLL. Drawing authors credited in that file are the ReactOS contributors Casper S. Hournstroup, Andrew Greenwood, Filip Navara, Matthias Kupfer and Katayama Hirofumi MZ, and Wine contributors Alexandre Julliard and Bill Medland.
+- `windows/defwnd.c`, `windows/message.c` and `windows/class.c`, credited to Casper S. Hornstrup, supply `GetSysColorBrush`, `DispatchMessageW` and its pointer-message table/predicate, `GetMessageW`, `PostQuitMessage` and `RegisterClassW` with its Win64 `WNDCLASSW` to `WNDCLASSEXW` conversion. There are no registered timer callbacks in the one-window environment.
+- `win32ss/user/ntuser/painting.c`, credited to Filip Navara, supplies `NtUserInvalidateRect`; the `.spec` aliases that function and the local `NtUserBeginPaint`, `NtUserEndPaint` and `NtUserDestroyWindow` under their public names. `CreateWindowExW` and `DefWindowProcW` remain local; the window manager, IME, theming and class machinery used by the full upstream modules are not part of this surface.
+
+The bounded port adapter supplies the registered Unicode callback, paint DC and stock-brush table, brush selection, and the `PATCOPY` blit. Client HWND/DC/brush values and WNDPROCs are private to a PE instance; the service receives only the bounded 320×200 surface requests. `FillRect` resolves the system color, selects its brush, blits and restores the former brush through the upstream call sequence. The final DLL has no PE imports; the client imports only its 11 USER32 functions.
+
+Build with Clang, same-version LLVM `opt`, lld-link, Zig's MinGW headers, and Python 3. Neither a Windows system DLL nor a Zig runtime is required.

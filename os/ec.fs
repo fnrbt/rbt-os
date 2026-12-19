@@ -7,19 +7,11 @@ module Ec
 // RD_EC / WR_EC / BE_EC / BD_EC / QR_EC with IBF/OBF handshakes, and its SCI
 // on the GPE named by _GPE (FADT GPE0_BLK, SCI_INT through the IOAPIC).
 //
-// All EC port I/O happens in the EC proc. Everything else talks to it through
-// its ring (acpiEcRing, acpi_client.fs), whose words are either a GPE int
-// (< 4096: gpe + 1 from the ACPI service, or 0 from our own SCI path) or a
-// msg (payload +0 kind, +4 status, +8 reply ring, +16..):
-//   in:  kind 20 EC_RW (ACPI service region handler, track P): +16 address,
-//        +20 bits (8..64, little-endian, burst mode above 8 like Linux),
-//        +24 1 = write, +32 value (i64, in or out); answered on +8
-//   in:  replies to our own requests: kind 9 REG_DONE (to EC_UP, kind 8:
-//        the service ran _REG(3,1)), kind 13 (to GPE_REGISTER; +4 status)
-//   out: kind 7 EC_QUERY q (fire and forget): the service evaluates _Qxx
-// The EC proc never blocks on the service: requests go out with reply ring =
-// acpiEcRing and the replies are handled in its loop, so _REG's own EC
-// accesses are served meanwhile. With the service owning the SCI (GPE_REGISTER
+// The EC owns its hardware. ACPI sends gpe + 1 and EC_RW (kind 20) on its
+// event port; EC returns EC_RW on its reverse-RPC response port. EC_UP
+// and GPE_REGISTER are asynchronous so _REG can access EC while the EC
+// waits for its normal response. EC_QUERY is fire and forget.
+// With the service owning the SCI (GPE_REGISTER
 // accepted) it gets gpe + 1 per EC GPE (edge: status cleared, never masked);
 // without a service, or when GPE_REGISTER is refused, the proc routes the SCI
 // itself (SCI_INT through the IOAPIC) and acks/enables its GPE.
@@ -27,457 +19,470 @@ module Ec
 // DSDT/SSDTs -> its two IO() descriptors and Name(_GPE, n).
 // ============================================================================
 
-let ecVector = 0x47
-let mutable ecData = 0
-let mutable ecCmd = 0
+let mutable ecData = ioPortOf 0
+let mutable ecCmd = ioPortOf 0
 let mutable ecGpe = -1
 let mutable ecFound = 0
-let mutable ecTable = 0
 let mutable ecDevName = 0          // NameSeg of the EC device
 let mutable ecTestRig = 0          // found in the fakehid test SSDT (OEM table ID "FAKEEC")
-let mutable ecSpaceStatus = 0
-let mutable ecStarted = 0
-let mutable ecRegDoneFlag = 0
-// counters
-let mutable ecTx = 0
-let mutable ecTimeouts = 0
-let mutable ecQueries = 0
-let mutable ecQueriesIrq = 0
-let mutable ecIrqs = 0
-let mutable ecBursts = 0
-// GPE / SCI
-let mutable ecGpeBlk = 0
-let mutable ecGpeLen = 0
-let mutable ecSciGsi = -1
-let mutable ecIrqFlag = 0
-let mutable ecIoapicIdx = -1
-let mutable ecRedir = 0
-let mutable ecIrqOn = 0
+// GPE block from the FADT, discovered during kernel initialization.
+let mutable ecGpeBlk = ioPortOf 0
+let mutable ecGpeLen = 0<bytes>
 
-let ecReady () = ecStarted
-// how long the driver waits for the ACPI service's GPE_REGISTER answer (it
-// comes after EC_UP's _REG(3,1)) before routing the SCI itself
-let mutable ecRegWaitMs = 10000
-// 0 = never route the SCI (poll only; debugging)
-let mutable ecUseSci = 1
-let ecRegDone () = ecRegDoneFlag <- 1
+// Wait for the service's GPE_REGISTER after EC_UP runs _REG(3,1).
+let ecRegWait = 10000L<ms>
 
-// --- EC -> ACPI service --------------------------------------------------
-let mutable ecRing = 0
-let mutable ecSvcGpe = 0           // 1 = the ACPI service owns the SCI
-let mutable ecGpeReplied = 0
-let mutable ecMsgDropped = 0
-let mutable ecRwServed = 0
-// queries waiting for room in the service's request ring
-let ecQPend : int[] = Array.zeroCreate 64
-let mutable ecQHead = 0
-let mutable ecQTail = 0
+type EcState =
+    { Client: AcpiClient option
+      mutable Connected: bool
+      mutable SpaceStatus: int
+      mutable Transactions: int
+      mutable Timeouts: int
+      mutable Queries: int
+      mutable IrqQueries: int
+      mutable Irqs: int
+      mutable Bursts: int
+      mutable SciGsi: int
+      mutable Irq: IrqWait
+      mutable IoapicIdx: int
+      mutable Redirection: int
+      mutable ServiceGpe: int
+      mutable GpeReplied: int
+      mutable Dropped: int
+      mutable RwServed: int
+      Pending: int[]
+      mutable Head: int
+      mutable Tail: int }
 
-// the service can withdraw at runtime (acpiReqRing back to 0): checked per send
-let ecSvcSend (kind: int) (a0: int) (a1: int) (reply: int) =
-    let rq = acpiReqRing
-    let m = if rq = 0 then 0 else msgAlloc 256
-    if m = 0 then 0
-    else
-        let p = msgPayload m
-        ptrWrite32 p kind
-        ptrWrite32 (p + 4) 0
-        ptrWrite64 (p + 8) reply
-        ptrWrite64 (p + 16) a0
-        ptrWrite64 (p + 24) a1
-        if ringTryWriteWake rq m = 1 then 1
+let private ecState (client: AcpiClient option) : EcState =
+    { Client = client
+      Connected = Option.isSome client
+      SpaceStatus = 0
+      Transactions = 0
+      Timeouts = 0
+      Queries = 0
+      IrqQueries = 0
+      Irqs = 0
+      Bursts = 0
+      SciGsi = -1
+      Irq = 0<irqwait>
+      IoapicIdx = -1
+      Redirection = 0
+      ServiceGpe = 0
+      GpeReplied = 0
+      Dropped = 0
+      RwServed = 0
+      Pending = Array.zeroCreate 64
+      Head = 0
+      Tail = 0 }
+
+let ecSvcSend (s: EcState) (kind: int) (arg: int) =
+    match s.Client with
+    | Some c when s.Connected ->
+        let h = bufAlloc 256
+        if h = 0 then 0
         else
-            msgRelease m
-            0
+            let m = acpiPacket h
+            acpiWrite32 m 0 kind
+            acpiWrite32 m 16 arg
+            let sent = acpiSendPacket c.Request h
+            if sent <> 1 then bufRelease h
+            sent
+    | _ -> -2
 
 // fire-and-forget EC_QUERY, in order; 0 = the request ring is full
-let ecFlushQueries () =
-    let mutable full = 0
-    while full = 0 && ecQHead <> ecQTail do
-        if ecSvcSend 7 ecQPend.[ecQHead &&& 63] 0 0 = 1 then ecQHead <- ecQHead + 1
-        else full <- 1
-let ecQueueQuery (q: int) =
-    if ecQTail - ecQHead >= 64 then ecMsgDropped <- ecMsgDropped + 1
+let ecFlushQueries (s: EcState) =
+    let mutable full = false
+    while not full && s.Head <> s.Tail do
+        if ecSvcSend s 7 s.Pending.[s.Head &&& 63] = 1 then s.Head <- s.Head + 1
+        else full <- true
+
+let ecQueueQuery (s: EcState) (q: int) =
+    if s.Tail - s.Head >= 64 then s.Dropped <- s.Dropped + 1
     else
-        ecQPend.[ecQTail &&& 63] <- q
-        ecQTail <- ecQTail + 1
-    ecFlushQueries ()
+        s.Pending.[s.Tail &&& 63] <- q
+        s.Tail <- s.Tail + 1
+    ecFlushQueries s
 
 // --- discovery -----------------------------------------------------------
 // Name(_HID, EisaId("PNP0C09")): '_HID' DWordPrefix 41 D0 0C 09
+[<Immutable>]
 let ecHidEisa : int[] = [| 0x5F; 0x48; 0x49; 0x44; 0x0C; 0x41; 0xD0; 0x0C; 0x09 |]
 // Name(_HID, "PNP0C09")
+[<Immutable>]
 let ecHidStr : int[] = [| 0x5F; 0x48; 0x49; 0x44; 0x0D; 0x50; 0x4E; 0x50; 0x30; 0x43; 0x30; 0x39; 0x00 |]
+[<Immutable>]
 let ecGpeName : int[] = [| 0x08; 0x5F; 0x47; 0x50; 0x45 |]
 
-let ecParseDevice (tbl: int) =
+let ecParseDevice (tbl: KPtr) =
     // device NameSeg after 5B 82 PkgLength
-    amlPkgLen (devStart + 2) |> ignore
-    ecDevName <- ptrRead32 (devStart + 2 + amlPkgBytes)
+    amlPkgLen (kAdd devStart 2<bytes>) |> ignore
+    ecDevName <- kRd32 devStart (2<bytes> + amlPkgBytes)
     let mutable ios = 0
     let mutable p = devStart
-    while p < devEnd - 8 do
+    while p < kAdd devEnd (-8<bytes>) do
         // IO descriptor: 47 info minLo minHi maxLo maxHi align len (min = max)
-        if ptrRead8 p = 0x47 && ptrRead8 (p + 1) <= 1 && ptrRead16 (p + 2) = ptrRead16 (p + 4) && ptrRead8 (p + 7) = 1 then
-            let port = ptrRead16 (p + 2)
+        if kRd8 p 0<bytes> = 0x47 && kRd8 p 1<bytes> <= 1 && kRd16 p 2<bytes> = kRd16 p 4<bytes> && kRd8 p 7<bytes> = 1 then
+            let port = ioPortOf (kRd16 p 2<bytes>)
             if ios = 0 then ecData <- port
             elif ios = 1 then ecCmd <- port
             ios <- ios + 1
-            p <- p + 8
+            p <- kAdd p 8<bytes>
         elif amlMatch p ecGpeName = 1 then
-            let v = ptrRead8 (p + 5)
-            if v = 0x0A then ecGpe <- ptrRead8 (p + 6)
+            let v = kRd8 p 5<bytes>
+            if v = 0x0A then ecGpe <- kRd8 p 6<bytes>
             elif v = 0x00 then ecGpe <- 0
             elif v = 0x01 then ecGpe <- 1
-            p <- p + 5
-        else p <- p + 1
+            p <- kAdd p 5<bytes>
+        else p <- kAdd p 1<bytes>
     if ios >= 2 then
         ecFound <- 1
-        ecTable <- tbl
         // the fakehid test rig: OEM table ID "FAKEEC  " (harness handshake allowed)
-        if ptrRead32 (tbl + 16) = 0x454B4146 && ptrRead16 (tbl + 20) = 0x4345 then ecTestRig <- 1
+        if kRd32 tbl 16<bytes> = 0x454B4146 && kRd16 tbl 20<bytes> = 0x4345 then ecTestRig <- 1
 
 let ecDiscover () =
     if tpdTableCount = 0 then tpdCollectTables ()
     let mutable t = 0
     while ecFound = 0 && t < tpdTableCount do
         let tbl = tpdTables.[t]
-        let len = ptrRead32 (tbl + 4)
-        let mutable p = tbl + 36
-        while ecFound = 0 && p < tbl + len - 13 do
+        let len = kRd32 tbl 4<bytes> * 1<bytes>
+        let mutable p = kAdd tbl 36<bytes>
+        while ecFound = 0 && p < kAdd tbl (len - 13<bytes>) do
             if amlMatch p ecHidEisa = 1 || amlMatch p ecHidStr = 1 then
                 amlEnclosingDevice tbl p
-                if devStart <> 0 then ecParseDevice tbl
-            p <- p + 1
+                if devStart <> kptrNull then ecParseDevice tbl
+            p <- kAdd p 1<bytes>
         t <- t + 1
 
 // --- host interface ------------------------------------------------------
-let ecStatus () = portIn8 ecCmd
+let ecStatus () = ioRd8 ecCmd 0<regoff>
 // 500 ms like Linux's ec_delay; 1 = condition met
-let ecWait (mask: int) (want: int) =
-    let deadline = cpuRdtsc () + ms 500
+let ecWait (s: EcState) (mask: int) (want: int) =
+    let deadline = deadlineInMs 500L<ms>
     let mutable ok = 0
     let mutable fin = 0
     while fin = 0 do
         if (ecStatus () &&& mask) = want then
             ok <- 1
             fin <- 1
-        elif cpuRdtsc () > deadline then fin <- 1
-        else delayUs 5
+        elif deadlinePassed deadline then fin <- 1
+        else spinUs 5L<us>
     if ok = 0 then
-        ecTimeouts <- ecTimeouts + 1
-        ecSpaceStatus <- 1
+        s.Timeouts <- s.Timeouts + 1
+        s.SpaceStatus <- 1
     ok
-let ecIbfClear () = ecWait 2 0
-let ecObfSet () = ecWait 1 1
+let ecIbfClear (s: EcState) = ecWait s 2 0
+let ecObfSet (s: EcState) = ecWait s 1 1
 
-let ecCommand (c: int) =
-    if ecIbfClear () = 1 then portOut8 ecCmd c
-let ecPutData (v: int) =
-    if ecIbfClear () = 1 then portOut8 ecData v
-let ecGetData () =
-    if ecObfSet () = 1 then portIn8 ecData else 0
+let ecCommand (s: EcState) (c: int) =
+    if ecIbfClear s = 1 then ioWr8 ecCmd 0<regoff> c
+let ecPutData (s: EcState) (v: int) =
+    if ecIbfClear s = 1 then ioWr8 ecData 0<regoff> v
+let ecGetData (s: EcState) =
+    if ecObfSet s = 1 then ioRd8 ecData 0<regoff> else 0
 
-let ecReadByte (a: int) =
-    ecTx <- ecTx + 1
-    ecCommand 0x80
-    ecPutData a
-    ecGetData ()
-let ecWriteByte (a: int) (v: int) =
-    ecTx <- ecTx + 1
-    ecCommand 0x81
-    ecPutData a
-    ecPutData v
-    ecIbfClear () |> ignore
-let ecBurstOn () =
-    ecBursts <- ecBursts + 1
-    ecCommand 0x82
-    ecGetData () |> ignore           // 0x90 burst acknowledge
-let ecBurstOff () =
-    ecCommand 0x83
-    ecIbfClear () |> ignore
-let ecQueryByte () =
-    ecCommand 0x84
-    ecGetData ()
+let ecReadByte (s: EcState) (a: int) =
+    s.Transactions <- s.Transactions + 1
+    ecCommand s 0x80
+    ecPutData s a
+    ecGetData s
+let ecWriteByte (s: EcState) (a: int) (v: int) =
+    s.Transactions <- s.Transactions + 1
+    ecCommand s 0x81
+    ecPutData s a
+    ecPutData s v
+    ecIbfClear s |> ignore
+let ecBurstOn (s: EcState) =
+    s.Bursts <- s.Bursts + 1
+    ecCommand s 0x82
+    ecGetData s |> ignore           // 0x90 burst acknowledge
+let ecBurstOff (s: EcState) =
+    ecCommand s 0x83
+    ecIbfClear s |> ignore
+let ecQueryByte (s: EcState) =
+    ecCommand s 0x84
+    ecGetData s
 
 // --- EmbeddedControl OperationRegion handler -----------------------------
-let ecSpaceRead (addr: int) (bits: int) : int =
-    ecSpaceStatus <- 0
-    if ecStarted = 0 then
-        ecSpaceStatus <- 1
-        0
-    else
-        let n = (bits + 7) / 8
-        if n > 1 then ecBurstOn ()
-        let mutable v = 0
-        let mutable i = 0
-        while i < n && ecSpaceStatus = 0 do
-            v <- v ||| (ecReadByte (addr + i) <<< (8 * i))
-            i <- i + 1
-        if n > 1 then ecBurstOff ()
-        v
-let ecSpaceWrite (addr: int) (bits: int) (v: int) =
-    ecSpaceStatus <- 0
-    if ecStarted = 0 then ecSpaceStatus <- 1
-    else
-        let n = (bits + 7) / 8
-        if n > 1 then ecBurstOn ()
-        let mutable i = 0
-        while i < n && ecSpaceStatus = 0 do
-            ecWriteByte (addr + i) ((v >>> (8 * i)) &&& 0xFF)
-            i <- i + 1
-        if n > 1 then ecBurstOff ()
+let ecSpaceRead (s: EcState) (addr: int) (bits: int) : int64 =
+    s.SpaceStatus <- 0
+    let n = (bits + 7) / 8
+    if n > 1 then ecBurstOn s
+    let mutable v = 0L
+    let mutable i = 0
+    while i < n && s.SpaceStatus = 0 do
+        v <- v ||| (int64 (ecReadByte s (addr + i)) <<< (8 * i))
+        i <- i + 1
+    if n > 1 then ecBurstOff s
+    v
+
+let ecSpaceWrite (s: EcState) (addr: int) (bits: int) (v: int64) =
+    s.SpaceStatus <- 0
+    let n = (bits + 7) / 8
+    if n > 1 then ecBurstOn s
+    let mutable i = 0
+    while i < n && s.SpaceStatus = 0 do
+        ecWriteByte s (addr + i) (int ((v >>> (8 * i)) &&& 0xFFL))
+        i <- i + 1
+    if n > 1 then ecBurstOff s
 
 // --- SCI / GPE -----------------------------------------------------------
-let ecGpeStsPort () = ecGpeBlk + ecGpe / 8
-let ecGpeEnPort () = ecGpeBlk + ecGpeLen / 2 + ecGpe / 8
+let ecGpeStsOff () = (ecGpe / 8) * 1<regoff>
+let ecGpeEnOff () = (int ecGpeLen / 2 + ecGpe / 8) * 1<regoff>
 let ecGpeBit () = 1 <<< (ecGpe % 8)
-let ecGpeAck () = portOut8 (ecGpeStsPort ()) (ecGpeBit ())
+let ecGpeAck () = ioWr8 ecGpeBlk (ecGpeStsOff ()) (ecGpeBit ())
 let ecGpeEnable () =
     ecGpeAck ()
-    portOut8 (ecGpeEnPort ()) (portIn8 (ecGpeEnPort ()) ||| ecGpeBit ())
+    let off = ecGpeEnOff ()
+    ioWr8 ecGpeBlk off (ioRd8 ecGpeBlk off ||| ecGpeBit ())
 
-let ecUnmask () =
-    if ecIrqOn = 1 then
-        let ifOn = cpuIfEnabled ()
-        cpuCli ()
-        ioapicWrite (0x10 + ecIoapicIdx * 2) ecRedir
-        if ifOn <> 0 then cpuSti ()
+let ecUnmask (s: EcState) =
+    if s.Irq <> 0<irqwait> then ioapicWriteReg (0x10<regoff> + s.IoapicIdx * 2<regoff>) s.Redirection
 
 // SCI_INT (an ISA IRQ, normally 9: level, active-high per the MADT override)
-// -> ecVector through the mask-in-ISR stub; unmasked after each drain.
-let ecRouteSci () =
-    let sci = ptrRead16 (acpiFadt + 46)
+// -> a counted IRQ wait; the IOAPIC line stays masked until after each drain.
+let ecRouteSci (s: EcState) =
+    let sci = kRd16 (kvaOfPaddr acpiFadt) 46<bytes>
     let irq = if sci < 16 then sci else 9
-    ecSciGsi <- if sci < 16 then acpiIsoGsi.[irq] else sci
+    s.SciGsi <- if sci < 16 then acpiIsoGsi.[irq] else sci
     let flags = if sci < 16 then acpiIsoFlags.[irq] else 0
     // MPS INTI flags: polarity bits 0-1 (3 = low), trigger bits 2-3 (1 = edge);
     // the SCI defaults to level, active-high
     let low = if (flags &&& 3) = 3 then 1 else 0
     let level = if ((flags >>> 2) &&& 3) = 1 then 0 else 1
     ioapicInit ()
-    let idx = ecSciGsi - acpiIoapicGsiBase
-    let pg = pageAllocContiguous 1
-    if ioapicBase <> 0 && pg <> 0 && idx >= 0 && idx <= ioapicMaxRedir then
-        memzero pg 4096
-        if ecIrqFlag = 0 then ecIrqFlag <- pg + 2048
-        tpdBuildIsr pg ecIrqFlag (0x10 + idx * 2)
-        idtSetEntry ecVector pg
-        ecIoapicIdx <- idx
-        ecRedir <- ecVector ||| (if low = 1 then 1 <<< 13 else 0) ||| (if level = 1 then 1 <<< 15 else 0)
-        ioapicWrite (0x10 + idx * 2) (1 <<< 16)
-        ioapicWrite (0x11 + idx * 2) ((getLapicId () &&& 0xFF) <<< 24)
-        ioapicWrite (0x10 + idx * 2) (ecRedir ||| (1 <<< 16))
-        ecIrqOn <- 1
+    let idx = s.SciGsi - acpiIoapicGsiBase
+    let baseM = ioapicBaseM ()
+    if baseM <> mmioOf 0L && idx >= 0 && idx <= ioapicMaxRedir then
+        let reg = 0x10<regoff> + idx * 2<regoff>
+        let w = irqWaitAlloc ()
+        let route =
+            int (irqWaitVector w)
+            ||| (if low = 1 then 1 <<< 13 else 0)
+            ||| (if level = 1 then 1 <<< 15 else 0)
+        let masked = route ||| (1 <<< 16)
+        irqWaitMaskIoapic w baseM (ioapicLock ()) reg masked
+        ioapicWriteReg reg (1 <<< 16)
+        ioapicWriteReg (reg + 1<regoff>) (rtLapicId () <<< 24)
+        ioapicWriteReg reg masked
+        s.IoapicIdx <- idx
+        s.Redirection <- route
+        s.Irq <- w
     putS "[EC] sci: irq="
     putd sci
     putS " gsi="
-    putd ecSciGsi
+    putd s.SciGsi
     if level = 1 then putS " level" else putS " edge"
     if low = 1 then putS " active-low" else putS " active-high"
     putS " gpe0_blk="
-    putx ecGpeBlk
+    putx (int ecGpeBlk)
     putS " len="
-    putd ecGpeLen
+    putd (int ecGpeLen)
     putS " gpe="
     putx ecGpe
-    if ecIrqOn = 0 then putS " (no IOAPIC route: polling)"
+    if s.Irq = 0<irqwait> then putS " (no IOAPIC route: polling)"
     nl ()
 
 // --- events --------------------------------------------------------------
-let mutable ecLastQ = 0
 // Drain every pending event: QR_EC while SCI_EVT (bit 5) is set.
-let ecDrain (fromIrq: int) =
+let ecDrain (s: EcState) (fromIrq: int) =
     let mutable guard = 0
     while (ecStatus () &&& 0x20) <> 0 && guard < 100 do
-        let q = ecQueryByte ()
+        let q = ecQueryByte s
         guard <- guard + 1
         if q <> 0 then
-            ecQueries <- ecQueries + 1
-            if fromIrq = 1 then ecQueriesIrq <- ecQueriesIrq + 1
-            ecLastQ <- q
-            if acpiReqRing <> 0 then ecQueueQuery q
+            s.Queries <- s.Queries + 1
+            if fromIrq = 1 then s.IrqQueries <- s.IrqQueries + 1
+            if s.Connected then ecQueueQuery s q
             putS "[EC] query 0x"
             putx8 q
             putS " n="
-            putd ecQueries
+            putd s.Queries
             if fromIrq = 1 then putS " (sci)" else putS " (poll)"
             nl ()
 
-let ecPrintRam () =
+let ecPrintRam (s: EcState) =
     putS "[EC] ram "
     let mutable a = 0
     while a < 256 do
-        let v = ecReadByte a
+        let v = ecReadByte s a
         putx8 v
         a <- a + 1
     nl ()
 
-let ecPrintStatus () =
+let ecPrintStatus (s: EcState) =
     putS "[EC] status: queries="
-    putd ecQueries
+    putd s.Queries
     putS " sci_queries="
-    putd ecQueriesIrq
+    putd s.IrqQueries
     putS " irqs="
-    putd ecIrqs
+    putd s.Irqs
     putS " tx="
-    putd ecTx
+    putd s.Transactions
     putS " bursts="
-    putd ecBursts
+    putd s.Bursts
     putS " timeouts="
-    putd ecTimeouts
+    putd s.Timeouts
     putS " msg_dropped="
-    putd ecMsgDropped
+    putd s.Dropped
     putS " rw_served="
-    putd ecRwServed
+    putd s.RwServed
     putS " gpe_via="
-    putS (if ecSvcGpe = 1 then "acpi" else (if ecIrqOn = 1 then "sci" else "poll"))
+    putS (if s.ServiceGpe = 1 then "acpi" elif s.Irq <> 0<irqwait> then "sci" else "poll")
     nl ()
-    // interrupt-path state at the end (IOAPIC entries, LAPIC ISR/IRR for vectors 0x40-0x5F)
-    let lap = 0xFEE <<< 20
+    // Interrupt-path state at the end: both IOAPIC entries and LAPIC TPR.
     putS "[EC] irqstate: sci-redir="
-    putx (if ecIoapicIdx >= 0 then ioapicRead (0x10 + ecIoapicIdx * 2) else 0)
+    putx (if s.IoapicIdx >= 0 then ioapicReadReg (0x10<regoff> + s.IoapicIdx * 2<regoff>) else 0)
     putS " tpd-redir="
-    putx (if tpdIoapicIdx >= 0 then ioapicRead (0x10 + tpdIoapicIdx * 2) else 0)
-    putS " lapic-isr2="
-    putx (ptrRead32 (lap + 0x120))
-    putS " lapic-irr2="
-    putx (ptrRead32 (lap + 0x220))
+    putx (tpdRedirection ())
+    if s.Irq <> 0<irqwait> then
+        let bank = (int (irqWaitVector s.Irq) / 32) * 16<regoff>
+        putS " lapic-isr="
+        putx (regRd32 lapicMmio (0x100<regoff> + bank))
+        putS " lapic-irr="
+        putx (regRd32 lapicMmio (0x200<regoff> + bank))
     putS " tpr="
-    putx (ptrRead32 (lap + 0x80))
+    putx (regRd32 lapicMmio 0x80<regoff>)
     nl ()
 
-let mutable ecRigStarted = 0
-let mutable ecRigNextCheck = 0
-
-// GPE: the service's (GPE_REGISTER accepted) or our own SCI route
-let ecSetupGpe () =
-    if ecSvcGpe = 1 then
+// GPE: the service's (GPE_REGISTER accepted) or our own SCI route.
+let ecSetupGpe (s: EcState) (recv: Event) =
+    if s.ServiceGpe = 1 then
         putS "[EC] gpe "
         putx ecGpe
         putS ": handler registered with the ACPI service\n"
-    elif ecUseSci = 1 && ecGpeBlk <> 0 && ecGpe >= 0 && ecGpe < ecGpeLen * 4 then
-        if acpiReqRing <> 0 then putS "[EC] GPE_REGISTER refused or unanswered: routing the SCI here\n"
-        ecRouteSci ()
+    elif ecGpeBlk <> ioPortOf 0 && ecGpe >= 0 && ecGpe < int ecGpeLen * 4 then
+        if s.Connected then putS "[EC] GPE_REGISTER refused or unanswered: routing the SCI here\n"
+        ecRouteSci s
         ecGpeEnable ()
     else putS "[EC] no usable GPE0 block / _GPE: polling\n"
+    if s.Irq = 0<irqwait> then recv
+    else Choose (recv, Wrap (WaitIrq s.Irq, fun _ -> 0))
 
 // one EmbeddedControl access for the AML interpreter
-let ecServeRw (m: int) =
-    let p = msgPayload m
-    let addr = ptrRead32 (p + 16)
-    let bits = ptrRead32 (p + 20)
-    if ptrRead32 (p + 24) = 1 then ecSpaceWrite addr bits (ptrRead64 (p + 32))
-    else ptrWrite64 (p + 32) (ecSpaceRead addr bits)
-    ptrWrite32 (p + 4) (if ecSpaceStatus = 0 then 0 else -1)
-    ecRwServed <- ecRwServed + 1
-    let reply = ptrRead64 (p + 8)
-    if reply = 0 || ringTryWriteWake reply m = 0 then msgRelease m
+let ecServeRw (s: EcState) (tx: SendEndpoint) (m: AcpiPacket) =
+    let p = m.AcpiPayload
+    let addr = kRd32 p 16<bytes>
+    let bits = kRd32 p 20<bytes>
+    if kRd32 p 24<bytes> = 1 then ecSpaceWrite s addr bits (kRd64 p 32<bytes>)
+    else kWr64 p 32<bytes> (ecSpaceRead s addr bits)
+    kWr32 p 4<bytes> (if s.SpaceStatus = 0 then 0 else -1)
+    s.RwServed <- s.RwServed + 1
+    if acpiSendPacket tx m.AcpiHandle <> 1 then bufRelease m.AcpiHandle
 
-let ecHandleMsg (m: int) =
-    let p = msgPayload m
-    let kind = ptrRead32 p
-    if kind = 20 then ecServeRw m
-    else
-        if kind = 9 then
-            ecRegDone ()
-            putS "[EC] _REG(3,1) done\n"
-        elif kind = 13 then
-            if ptrRead32 (p + 4) = 0 then ecSvcGpe <- 1
-            ecGpeReplied <- 1
-        msgRelease m
+let ecHandleMsg (s: EcState) (c: AcpiClient) (fromEvents: bool) (h: int) =
+    let rx = if fromEvents then c.Events else c.Reply
+    if acpiAcceptPacket rx h then
+        let m = acpiPacket h
+        let kind = acpiRead32 m 0
+        if fromEvents && kind = 20 then ecServeRw s c.Return m
+        else
+            if kind = 9 then putS "[EC] _REG(3,1) done\n"
+            elif kind = 13 then
+                if acpiRead32 m 4 = 0 then s.ServiceGpe <- 1
+                s.GpeReplied <- 1
+            bufRelease h
 
-let ecProc () =
-    // EC_UP (_REG(3,1)) then GPE_REGISTER, both answered on ecRing
-    let svc = if acpiReqRing <> 0 then 1 else 0
-    if svc = 1 then
-        ecSvcSend 8 0 0 ecRing |> ignore
-        if ecUseSci = 1 && ecGpe >= 0 then ecSvcSend 13 ecGpe ecRing ecRing |> ignore
-        else ecGpeReplied <- 1
+let ecProc (client: AcpiClient option) =
+    bufCapStrict ()
+    let s = ecState client
+    if s.Connected then
+        ecSvcSend s 8 0 |> ignore
+        if ecGpe >= 0 then ecSvcSend s 13 ecGpe |> ignore
+        else s.GpeReplied <- 1
     else
-        ecGpeReplied <- 1
+        s.GpeReplied <- 1
         putS "[EC] no ACPI service: _REG(3,1) not run, events still drained\n"
-    let regDeadline = cpuRdtsc () + ms ecRegWaitMs
-    let ev = Choose (Recv ecRing, Wrap (WaitFlag ecIrqFlag, fun (_: int) -> 0))
+    let regDeadline = deadlineInMs ecRegWait
+    let fromEvents = Array.create 1 false
+    let recv =
+        match client with
+        | Some c ->
+            Choose (Wrap (endpointRecvEvent c.Events, fun w -> fromEvents.[0] <- true; w),
+                    Wrap (endpointRecvEvent c.Reply, fun w -> fromEvents.[0] <- false; w))
+        | None -> Never
+    let mutable ev = recv
     let mutable setup = 0
     let mutable fin = 0
     let mutable doneAt = 0
     let mutable polls = 0
+    let mutable rigStarted = false
+    let mutable rigNextCheck = deadlineInMs 0L<ms>
     while fin = 0 do
-        if setup = 0 && (ecGpeReplied = 1 || cpuRdtsc () > regDeadline) then
+        if setup = 0 && (s.GpeReplied = 1 || deadlinePassed regDeadline) then
             setup <- 1
-            ecSetupGpe ()
-        let w = if ecIrqOn = 1 then sync ev (ms 50) else sync (Recv ecRing) (ms 50)
+            ev <- ecSetupGpe s (if s.Connected then recv else Never)
+        let w = syncUntil ev (deadlineInMs 50L<ms>)
         if w = NOT_READY then
             // lost-SCI safety net (Linux polls too when the GPE misbehaves)
-            if (ecStatus () &&& 0x20) <> 0 then ecDrain 0
-            if ecIrqOn = 1 then ecUnmask ()
+            if (ecStatus () &&& 0x20) <> 0 then ecDrain s 0
+            ecUnmask s
             polls <- polls + 1
+        elif w = -2 then
+            s.Connected <- false
+            s.GpeReplied <- 1
+            s.Head <- s.Tail
+            if s.ServiceGpe = 1 then
+                s.ServiceGpe <- 0
+                putS "[EC] ACPI service gone\n"
+                ev <- ecSetupGpe s Never
+            elif setup = 1 then
+                ev <- if s.Irq = 0<irqwait> then Never else Wrap (WaitIrq s.Irq, fun _ -> 0)
         elif w = 0 then
-            ecIrqs <- ecIrqs + 1
+            s.Irqs <- s.Irqs + 1
             ecGpeAck ()
-            ecDrain 1
-            ecUnmask ()
+            ecDrain s 1
+            ecUnmask s
         elif w < 4096 then
             // the service already cleared the GPE status (edge)
-            ecIrqs <- ecIrqs + 1
-            ecDrain 1
-        else ecHandleMsg w
-        if acpiReqRing = 0 then
-            ecQHead <- ecQTail
-            if ecSvcGpe = 1 then
-                // the service withdrew: take the SCI back
-                ecSvcGpe <- 0
-                putS "[EC] ACPI service gone\n"
-                ecSetupGpe ()
-        else ecFlushQueries ()
-        if setup = 1 && ecTestRig = 1 && doneAt = 0 && ecRigStarted = 0 then
+            s.Irqs <- s.Irqs + 1
+            ecDrain s 1
+        else
+            match client with
+            | Some c -> ecHandleMsg s c fromEvents.[0] w
+            | None -> ()
+        if s.Connected then ecFlushQueries s
+        if setup = 1 && ecTestRig = 1 && doneAt = 0 && not rigStarted then
             // fakehid harness: start the platform script (EC RAM 0xF0 = 0xA5)
-            ecWriteByte 0xF0 0xA5
-            ecRigStarted <- 1
+            ecWriteByte s 0xF0 0xA5
+            rigStarted <- true
             putS "[EC] test rig: script started\n"
-        if ecRigStarted = 1 && doneAt = 0 && cpuRdtsc () > ecRigNextCheck then
-            ecRigNextCheck <- cpuRdtsc () + ms 500
-            if ecReadByte 0xF2 = 0x5A then doneAt <- polls + 1
+        if rigStarted && doneAt = 0 && deadlinePassed rigNextCheck then
+            rigNextCheck <- deadlineInMs 500L<ms>
+            if ecReadByte s 0xF2 = 0x5A then doneAt <- polls + 1
         if doneAt <> 0 && polls - doneAt > 40 then fin <- 1
         // a real EC runs for good: status once after ~20 s
-        if ecTestRig = 0 && polls = 400 then ecPrintStatus ()
-    ecPrintRam ()
-    ecPrintStatus ()
+        if ecTestRig = 0 && polls = 400 then ecPrintStatus s
+    ecPrintRam s
+    ecPrintStatus s
 
 
-let ecHeapBytes = 0
-
-let ecStart () =
+let ecStart (client: AcpiClient option) =
     ecDiscover ()
-    if ecFound = 0 then putS "[EC] no PNP0C09 device: EC driver not started\n"
+    if ecFound = 0 then
+        acpiCloseClient client
+        putS "[EC] no PNP0C09 device: EC driver not started\n"
     else
         acpiEnterAcpiMode ()
-        ecGpeBlk <- ptrRead32 (acpiFadt + 80)
-        ecGpeLen <- ptrRead8 (acpiFadt + 92)
+        ecGpeBlk <- ioPortOf (kRd32 (kvaOfPaddr acpiFadt) 80<bytes>)
+        ecGpeLen <- kRd8 (kvaOfPaddr acpiFadt) 92<bytes> * 1<bytes>
         putS "[EC] PNP0C09 "
         putc (ecDevName &&& 0xFF)
         putc ((ecDevName >>> 8) &&& 0xFF)
         putc ((ecDevName >>> 16) &&& 0xFF)
         putc ((ecDevName >>> 24) &&& 0xFF)
         putS ": data="
-        putx ecData
+        putx (int ecData)
         putS " cmd="
-        putx ecCmd
+        putx (int ecCmd)
         putS " gpe="
         putx ecGpe
         putS " status=0x"
         putx8 (ecStatus ())
         if ecTestRig = 1 then putS " (fakehid test rig)"
         nl ()
-        ecStarted <- 1
-        // the EC proc's ring: created at kernel init, before any proc runs
-        ecRing <- ringCreate 64
-        acpiEcRing <- ecRing
-        if ecIrqFlag = 0 then
-            ecIrqFlag <- pageAlloc ()
-            memzero ecIrqFlag 64
-        let p = spawnWith ecHeapBytes 0 0 (fun () -> ecProc ())
+        let id = spawnWithEndpointWiring "ec" 0 (heapSize 1048576L<bytes>) 0L<bytes> (acpiBindClient client) ecProc
+        let p = procIdentityPid id
         putS "[EC] driver pid="
-        putd p
+        putd (int p)
         nl ()

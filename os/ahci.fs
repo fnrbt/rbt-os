@@ -14,8 +14,6 @@ module Ahci
 // ============================================================================
 
 let ahciMaxHba = 4
-let mutable ahciCount = 0
-let ahciHbas : int[] = Array.zeroCreate 4
 
 // HBA state page (i64): +0 abar +8 pi +16 ncs +24 s64a +32 vec +40 bus
 // +48 dev +56 func +64 ring +72 idx +80 port-state ptrs (32 x 8 @ +256)
@@ -28,13 +26,19 @@ let AH_DEV = 48
 let AH_FUNC = 56
 let AH_RING = 64
 let AH_IDX = 72
+let AH_LOST = 80       // lost interrupts detected by the watchdog
+let AH_WDPEND = 88     // watchdog: completion visible at the previous tick
+let AH_WDIRQ = 96      // watchdog: irq count at that tick
+let AH_FAULT = 104     // test knob: drop one interrupt (fw_cfg opt/fsc/stor_fault)
+let AH_IRQS = 112      // interrupt wakes seen
+let AH_IOMMU = 120
+let AH_UNMAPPED = 128  // reported first runtime payload revocation
 let AH_PORTS = 256
 
 // Port state page (i64)
 let AP_NUM = 0
 let AP_REGS = 8
 let AP_CLB = 16
-let AP_FB = 24
 let AP_CTBA = 32
 let AP_INFL = 40      // in-flight request msg (0 none)
 let AP_T0 = 48
@@ -46,279 +50,406 @@ let AP_DONE = 88
 let AP_ERRS = 96
 let AP_HBA = 104
 let AP_DEVIDX = 112
+let AP_CTBA_DMA = 120
+let AP_DMA_BYTES = 128
+let AP_BOUNCE = 136
+let private AP_DESCRIPTORS = 144
 
-let ahciTimeoutUs = 30000000
+let ahciTimeoutUs = 30000000L<us>
+let ahciMaxSectors = 256
+let ahciSectorBytes = 512<bytes>
+let private ahciFatalIrqs = 0x78000000 // task-file, host-bus and interface errors
 
-let ahGet (h: int) (off: int) = ptrRead64 (h + off)
-let ahSet (h: int) (off: int) (v: int) = ptrWrite64 (h + off) v
-let hbaR (h: int) (off: int) = ptrRead32 (ahGet h AH_ABAR + off)
-let hbaW (h: int) (off: int) (v: int) = ptrWrite32 (ahGet h AH_ABAR + off) v
-let portR (ps: int) (off: int) = ptrRead32 (ahGet ps AP_REGS + off)
-let portW (ps: int) (off: int) (v: int) = ptrWrite32 (ahGet ps AP_REGS + off) v
+let ahGet (h: KPtr) (off: int) = int (kRd64 h (off * 1<bytes>))
+let ahSet (h: KPtr) (off: int) (v: int) = kWr64 h (off * 1<bytes>) (int64 v)
+let ahGetPtr (h: KPtr) (off: int) = kRdPtr h (off * 1<bytes>)
+let ahSetPtr (h: KPtr) (off: int) (v: KPtr) = kWrPtr h (off * 1<bytes>) v
+let ahMmio (h: KPtr) (off: int) = mmioOf (kRd64 h (off * 1<bytes>))
+let ahSetMmio (h: KPtr) (off: int) (v: MmioBase) = kWr64 h (off * 1<bytes>) (int64 v)
+let ahDma (h: KPtr) (off: int) = dmaOfDevice (kRd64 h (off * 1<bytes>))
+let ahSetDma (h: KPtr) (off: int) (v: DmaAddr) = kWrDma h (off * 1<bytes>) v
+let hbaR (h: KPtr) (off: int<regoff>) = regRd32 (ahMmio h AH_ABAR) off
+let hbaW (h: KPtr) (off: int<regoff>) (v: int) = regWr32 (ahMmio h AH_ABAR) off v
+let portR (ps: KPtr) (off: int<regoff>) = regRd32 (ahMmio ps AP_REGS) off
+let portW (ps: KPtr) (off: int<regoff>) (v: int) = regWr32 (ahMmio ps AP_REGS) off v
+
+// Three descriptor pages and one 128 KiB payload window per port, including
+// inactive ports. Slot 0 is the only outstanding command on each port.
+let private ahciPortSlot (ps: KPtr) = ahGet ps AP_NUM * 35<pages>
+let private ahciDataWindow (ps: KPtr) = ioSlot (ahciPortSlot ps + 3<pages>)
+let ahciDmaDomain (h: KPtr) = ioLoadDomain h (AH_IOMMU * 1<bytes>)
+let private ahciPortDomain (ps: KPtr) = ahciDmaDomain (ahGetPtr ps AP_HBA)
+let private ahciTranslated (ps: KPtr) = ioDomainPresent (ahciPortDomain ps)
+let ahciBdf (h: KPtr) = bdfOf (ahGet h AH_BUS) (ahGet h AH_DEV) (ahGet h AH_FUNC)
 
 let bit31 = 1 <<< 31
 
-let ahciLog (h: int) (s: string) =
+let ahciLog (h: KPtr) (s: string) =
     putS "[AHCI"
     putd (ahGet h AH_IDX)
     putS "] "
     putS s
 
-let ahciPortLog (ps: int) (s: string) =
+let ahciPortLog (ps: KPtr) (s: string) =
     putS "[AHCI"
-    putd (ahGet (ahGet ps AP_HBA) AH_IDX)
+    putd (ahGet (ahGetPtr ps AP_HBA) AH_IDX)
     putS " p"
     putd (ahGet ps AP_NUM)
     putS "] "
     putS s
 
 // Wait until (portR off &&& mask) = want, up to us. 1 = ok
-let ahciPortWait (ps: int) (off: int) (mask: int) (want: int) (us: int) =
-    let dl = bdevDeadline us
+let ahciPortWait (ps: KPtr) (off: int<regoff>) (mask: int) (want: int) (timeout: int64<us>) =
+    let dl = deadlineInUs timeout
     let mutable ok = 0
     let mutable gone = 0
     while ok = 0 && gone = 0 do
         if (portR ps off &&& mask) = want then ok <- 1
-        elif bdevExpired dl = 1 then gone <- 1
-        else delayUs 10
+        elif deadlinePassed dl then gone <- 1
+        else spinUs 10L<us>
     ok
 
 // Stop command engine + FIS receive (PxCMD.ST, FRE; wait CR, FR clear)
-let ahciPortStop (ps: int) =
-    let cmd = portR ps 0x18
-    portW ps 0x18 (cmd &&& ~~~1)
-    let a = ahciPortWait ps 0x18 0x8000 0 500000
-    let cmd2 = portR ps 0x18
-    portW ps 0x18 (cmd2 &&& ~~~0x10)
-    let b = ahciPortWait ps 0x18 0x4000 0 500000
+let ahciPortStop (ps: KPtr) =
+    let cmd = portR ps 0x18<regoff>
+    portW ps 0x18<regoff> (cmd &&& ~~~1)
+    let a = ahciPortWait ps 0x18<regoff> 0x8000 0 500000L<us>
+    let cmd2 = portR ps 0x18<regoff>
+    portW ps 0x18<regoff> (cmd2 &&& ~~~0x10)
+    let b = ahciPortWait ps 0x18<regoff> 0x4000 0 500000L<us>
     a &&& b
 
-let ahciPortStart (ps: int) =
-    let _ = ahciPortWait ps 0x18 0x8000 0 500000
-    portW ps 0x18 (portR ps 0x18 ||| 0x10 ||| 1)
+let ahciPortStart (ps: KPtr) =
+    let _ = ahciPortWait ps 0x18<regoff> 0x8000 0 500000L<us>
+    portW ps 0x18<regoff> (portR ps 0x18<regoff> ||| 0x10 ||| 1)
 
 // Command header slot 0 + FIS + one PRD. write: 1 = host->device
-let ahciBuild (ps: int) (cmd: int) (lba: int) (cnt: int) (buf: int) (bytes: int) (write: int) =
-    let clb = ahGet ps AP_CLB
-    let ct = ahGet ps AP_CTBA
-    memzero ct 256
-    let prdtl = if bytes > 0 then 1 else 0
-    // DW0: CFL=5 dwords, W, C(clear BSY on R_OK), PRDTL
-    ptrWrite32 clb (5 ||| (write <<< 6) ||| (1 <<< 10) ||| (prdtl <<< 16))
-    ptrWrite32 (clb + 4) 0
-    ptrWrite32 (clb + 8) (ct &&& u32Mask)
-    ptrWrite32 (clb + 12) (ct >>> 32)
-    // H2D register FIS
-    ptrWrite8 ct 0x27
-    ptrWrite8 (ct + 1) 0x80
-    ptrWrite8 (ct + 2) cmd
-    ptrWrite8 (ct + 4) (lba &&& 0xFF)
-    ptrWrite8 (ct + 5) ((lba >>> 8) &&& 0xFF)
-    ptrWrite8 (ct + 6) ((lba >>> 16) &&& 0xFF)
-    ptrWrite8 (ct + 7) 0x40
-    ptrWrite8 (ct + 8) ((lba >>> 24) &&& 0xFF)
-    ptrWrite8 (ct + 9) ((lba >>> 32) &&& 0xFF)
-    ptrWrite8 (ct + 10) ((lba >>> 40) &&& 0xFF)
-    ptrWrite8 (ct + 12) (cnt &&& 0xFF)
-    ptrWrite8 (ct + 13) ((cnt >>> 8) &&& 0xFF)
-    if bytes > 0 then
-        let prd = ct + 0x80
-        ptrWrite32 prd (buf &&& u32Mask)
-        ptrWrite32 (prd + 4) (buf >>> 32)
-        ptrWrite32 (prd + 8) 0
-        ptrWrite32 (prd + 12) ((bytes - 1) ||| bit31)
+let ahciBuild (ps: KPtr) (cmd: int) (lba: int64) (cnt: int) (buf: DmaAddr) (bytes: int<bytes>) (write: int) =
+    let clb = ahGetPtr ps AP_CLB
+    let ct = ahGetPtr ps AP_CTBA
+    kZero ct 256<bytes>
+    let prdtl = if bytes > 0<bytes> then 1 else 0
+    kWr32 clb 0<bytes> (5 ||| (write <<< 6) ||| (1 <<< 10) ||| (prdtl <<< 16))
+    kWr32 clb 4<bytes> 0
+    kWrDma clb 8<bytes> (ahDma ps AP_CTBA_DMA)
+    kWr8 ct 0<bytes> 0x27
+    kWr8 ct 1<bytes> 0x80
+    kWr8 ct 2<bytes> cmd
+    kWr8 ct 4<bytes> (int (lba &&& 255L))
+    kWr8 ct 5<bytes> (int ((lba >>> 8) &&& 255L))
+    kWr8 ct 6<bytes> (int ((lba >>> 16) &&& 255L))
+    kWr8 ct 7<bytes> 0x40
+    kWr8 ct 8<bytes> (int ((lba >>> 24) &&& 255L))
+    kWr8 ct 9<bytes> (int ((lba >>> 32) &&& 255L))
+    kWr8 ct 10<bytes> (int ((lba >>> 40) &&& 255L))
+    kWr8 ct 12<bytes> (cnt &&& 255)
+    kWr8 ct 13<bytes> ((cnt >>> 8) &&& 255)
+    if bytes > 0<bytes> then
+        kWrDma ct 128<bytes> buf
+        kWr32 ct 136<bytes> 0
+        kWr32 ct 140<bytes> ((int bytes - 1) ||| bit31)
 
 // Issue slot 0
-let ahciIssue (ps: int) =
-    ahSet ps AP_T0 (cpuRdtsc ())
-    cpuMfence ()
-    portW ps 0x38 1
+let ahciIssue (ps: KPtr) =
+    kWrDeadline ps (AP_T0 * 1<bytes>) (deadlineInUs ahciTimeoutUs)
+    dmaWmb ()
+    portW ps 0x38<regoff> 1
 
 // Poll slot 0: -2 busy, 0 done ok, >0 error (TFD | 0x20000)
-let ahciPoll (ps: int) =
-    let is = portR ps 0x10
-    if (is &&& (1 <<< 30)) <> 0 then 0x20000 ||| (portR ps 0x20 &&& 0xFFFF)
-    elif (portR ps 0x38 &&& 1) <> 0 then -2
+let ahciPoll (ps: KPtr) =
+    let is = portR ps 0x10<regoff>
+    if (is &&& ahciFatalIrqs) <> 0 then 0x20000 ||| (portR ps 0x20<regoff> &&& 0xFFFF)
+    elif (portR ps 0x38<regoff> &&& 1) <> 0 then -2
     else
-        let tfd = portR ps 0x20
+        let tfd = portR ps 0x20<regoff>
         if (tfd &&& 1) <> 0 then 0x20000 ||| (tfd &&& 0xFFFF) else 0
 
 // Clear port + HBA interrupt status for this port
-let ahciAck (ps: int) =
-    portW ps 0x10 (portR ps 0x10)
-    let h = ahGet ps AP_HBA
-    hbaW h 0x08 (1 <<< ahGet ps AP_NUM)
+let ahciAck (ps: KPtr) =
+    portW ps 0x10<regoff> (portR ps 0x10<regoff>)
+    let h = ahGetPtr ps AP_HBA
+    hbaW h 0x08<regoff> (1 <<< ahGet ps AP_NUM)
 
-// Error recovery: restart the port engine, clear errors
-let ahciRecover (ps: int) =
-    let _ = ahciPortStop ps
-    portW ps 0x30 u32Mask
-    portW ps 0x10 u32Mask
-    let _ = ahciPortWait ps 0x20 0x88 0 1000000
-    ahciPortStart ps
+// Stop DMA and reset the SATA link before reusing slot 0 or returning its buffer.
+let ahciRecover (ps: KPtr) =
+    if ahciPortStop ps = 0 then
+        kernelPanic "AHCI port failed to quiesce after command error"
+    // Enable reception before COMRESET so the first D2H FIS can update PxTFD.
+    portW ps 0x18<regoff> (portR ps 0x18<regoff> ||| 0x10)
+    let ctl = portR ps 0x2C<regoff> &&& ~~~0xF
+    portW ps 0x2C<regoff> (ctl ||| 1)
+    spinUs 1000L<us>
+    portW ps 0x2C<regoff> ctl
+    let link = ahciPortWait ps 0x28<regoff> 0xF 3 1000000L<us>
+    let ready = link = 1 && ahciPortWait ps 0x20<regoff> 0x88 0 1000000L<us> = 1
+    portW ps 0x30<regoff> (-1)
+    ahciAck ps
+    if ready then ahciPortStart ps
+    ready
 
-// Synchronous polled command (init time). Returns 0 or error.
-let ahciExecPolled (ps: int) (cmd: int) (lba: int) (cnt: int) (buf: int) (bytes: int) (write: int) =
-    ahciBuild ps cmd lba cnt buf bytes write
+// Synchronous IDENTIFY (init only). A faulting command is quiesced before
+// returning to the owner of the DMA mapping.
+let private ahciIdentifyCommand (ps: KPtr) (buf: DmaAddr) (timeout: int64<us>) =
+    ahciBuild ps 0xEC 0L 0 buf ahciSectorBytes 0
     ahciIssue ps
-    let dl = bdevDeadline 5000000
+    let dl = deadlineInUs timeout
     let mutable st = -2
     while st = -2 do
         st <- ahciPoll ps
-        if st = -2 && bdevExpired dl = 1 then st <- -1
-        if st = -2 then delayUs 10
+        if st = -2 && deadlinePassed dl then st <- -1
+        if st = -2 then spinUs 10L<us>
     ahciAck ps
-    if st <> 0 then ahciRecover ps
+    if st <> 0 then
+        let _ = ahciRecover ps
+        ()
     st
 
+let ahciIoIdentify (ps: KPtr) (addr: DmaAddr) =
+    ahciIdentifyCommand ps addr 5000000L<us>
+
+let private ahciCheckCanary (buf: KPtr) =
+    let mutable off = 0<bytes>
+    while off < ahciSectorBytes do
+        if kRd32 buf off <> 0x5A5A5A5A then kernelPanic "AHCI: denied IDENTIFY modified memory"
+        off <- off + 4<bytes>
+
+let private ahciIsolationTest (ps: KPtr) (original: KPtr) (addr: DmaAddr) =
+    let d = ahciPortDomain ps
+    // Preserve the initial IDENTIFY result outside the device's PRD.
+    let expected = kAdd original ahciSectorBytes
+    kCopy expected original ahciSectorBytes
+    kFill32 original (int ahciSectorBytes / 4) 0x5A5A5A5A
+    ioDomainMap d addr original 1<pages> false |> ignore
+    ioDomainFlush d
+    if ahciIoIdentify ps addr < 0 || not (ioDomainDenied d addr true) then
+        kernelPanic "AHCI: missing write fault on read-only payload"
+    ahciCheckCanary original
+    putS "[IOMMU] AHCI write permission enforced\n"
+
+    ioDomainRevoke d addr 1<pages>
+    if ahciIoIdentify ps addr < 0 || not (ioDomainDenied d addr true) then
+        kernelPanic "AHCI: missing write fault on revoked payload"
+    ahciCheckCanary original
+    putS "[IOMMU] AHCI revoked write blocked\n"
+
+    let replacement = dmaPages 1<pages>
+    let dest = dmaBufK replacement
+    ioDomainMap d addr dest 1<pages> true |> ignore
+    ioDomainFlush d
+
+    // A fetch through the write-only command-table alias must fail before
+    // the device can execute IDENTIFY. This test never writes disk media.
+    let table = ahDma ps AP_CTBA_DMA
+    let deniedTable = ioSlot 2048<pages>
+    ioDomainMap d deniedTable (ahGetPtr ps AP_CTBA) 1<pages> true |> ignore
+    ioDomainFlush d
+    ahSetDma ps AP_CTBA_DMA deniedTable
+    let denied = ahciIdentifyCommand ps addr 100000L<us>
+    ahSetDma ps AP_CTBA_DMA table
+    if not (ioDomainDenied d deniedTable false) || denied = 0 then
+        kernelPanic "AHCI: missing read fault on write-only command table"
+    ioDomainRevoke d deniedTable 1<pages>
+    putS "[IOMMU] AHCI read permission enforced\n"
+
+    if ahciIoIdentify ps addr <> 0 then kernelPanic "AHCI: remapped IDENTIFY failed"
+    ioDomainRevoke d addr 1<pages>
+    let mutable off = 0<bytes>
+    while off < ahciSectorBytes do
+        if kRd32 dest off <> kRd32 expected off then kernelPanic "AHCI: incorrect IDENTIFY remap"
+        off <- off + 4<bytes>
+    ahciCheckCanary original
+    dmaFree replacement
+    putS "[IOMMU] AHCI remap verified\n"
+
 // Print ATA string (byte-swapped words)
-let ahciPutAta (a: int) (words: int) =
+let ahciPutAta (a: KPtr) (words: int) =
     let mutable i = 0
     let mutable last = 0
     while i < words * 2 do
-        let ch = ptrRead8 (a + (i ^^^ 1))
+        let ch = kRd8 a ((i ^^^ 1) * 1<bytes>)
         if ch <> 32 then last <- i + 1
         i <- i + 1
     i <- 0
     while i < last do
-        let ch = ptrRead8 (a + (i ^^^ 1))
+        let ch = kRd8 a ((i ^^^ 1) * 1<bytes>)
         putc (if ch >= 32 && ch < 127 then ch else 63)
         i <- i + 1
 
 // IDENTIFY DEVICE + register the disk
-let ahciIdentify (ps: int) =
-    let buf = pageAlloc ()
-    if buf = 0 then 0
+let ahciIdentify (ps: KPtr) (test: bool) =
+    let dma = dmaPagesTry 1<pages>
+    if not (dmaBufValid dma) then 0
+    elif ahGet (ahGetPtr ps AP_HBA) AH_S64 = 0 && dmaRaw (dmaBufDma dma) + int64 pageBytes > 4294967296L then
+        dmaFree dma
+        0
     else
-        memzero buf 4096
-        let st = ahciExecPolled ps 0xEC 0 0 buf 512 0
+        let buf = dmaBufK dma
+        let translated = ahciTranslated ps
+        let d = ahciPortDomain ps
+        let addr =
+            if translated then
+                let iova = ioDomainMap d (ahciDataWindow ps) buf 1<pages> true
+                ioDomainFlush d
+                iova
+            else dmaBufDma dma
+        let st = ahciIoIdentify ps addr
+        if translated then ioDomainRevoke d addr 1<pages>
         if st <> 0 then
             ahciPortLog ps "IDENTIFY failed st="
             putx st
             nl ()
-            pageFree buf
+            dmaFree dma
             0
         else
-            let w83 = ptrRead16 (buf + 166)
+            let w83 = kRd16 buf 166<bytes>
             let lba48 = (w83 >>> 10) &&& 1
-            let n48 = ptrRead64 (buf + 200) &&& ((1 <<< 48) - 1)
-            let n28 = ptrRead32 (buf + 120)
-            let nblk = if lba48 = 1 && n48 > 0 then n48 else n28
-            let w106 = ptrRead16 (buf + 212)
-            let lss = if (w106 &&& 0xC000) = 0x4000 && (w106 &&& 0x1000) <> 0 then ptrRead32 (buf + 234) * 2 else 512
+            let n48 = kRd64 buf 200<bytes> &&& ((1L <<< 48) - 1L)
+            let n28 = u32ToI64 (kRd32 buf 120<bytes>)
+            let nblk = if lba48 = 1 && n48 > 0L then n48 else n28
+            let w106 = kRd16 buf 212<bytes>
+            let lss = if (w106 &&& 0xC000) = 0x4000 && (w106 &&& 0x1000) <> 0 then kRd32 buf 234<bytes> * 2 else 512
             ahSet ps AP_BS lss
-            ahSet ps AP_NBLK nblk
+            kWr64 ps (AP_NBLK * 1<bytes>) nblk
             ahciPortLog ps "model=\""
-            ahciPutAta (buf + 54) 20
+            ahciPutAta (kAdd buf 54<bytes>) 20
             putS "\" sn=\""
-            ahciPutAta (buf + 20) 10
+            ahciPutAta (kAdd buf 20<bytes>) 10
             putS "\" lba48="
             putd lba48
             putS " "
-            putd nblk
+            putxL nblk
             putS " x "
             putd lss
             putS "B\n"
-            pageFree buf
-            if lba48 = 0 || lss <> 512 then
+            if translated && test then ahciIsolationTest ps buf addr
+            dmaFree dma
+            if lba48 = 0 || lss <> int ahciSectorBytes then
                 ahciPortLog ps "unsupported (needs LBA48, 512B logical sectors)\n"
                 0
             else 1
 
 // Bring up one port; returns port-state page or 0
-let ahciPortInit (h: int) (p: int) =
-    let ps = pageAllocContiguous 1
-    let mem = pageAllocContiguous 2
-    if ps = 0 || mem = 0 then 0
+let private ahciPortInit (h: KPtr) (p: int) (test: bool) (queued: bool) =
+    let ps = pageAllocK ()
+    let d = ahciDmaDomain h
+    let translated = ioDomainPresent d
+    let memPages = if translated then 3<pages> else 2<pages>
+    let dma = dmaPagesTry memPages
+    if kIsNull ps || not (dmaBufValid dma) then
+        if not (kIsNull ps) then pageFreeP (paddrOfKva ps)
+        if dmaBufValid dma then dmaFree dma
+        kptrNull
+    elif ahGet h AH_S64 = 0 && dmaRaw (dmaBufDma dma) + int64 (pagesToBytes memPages) > 4294967296L then
+        pageFreeP (paddrOfKva ps)
+        dmaFree dma
+        kptrNull
     else
-        memzero ps 4096
-        memzero mem 8192
+        let mem = dmaBufK dma
+        kZero ps 4096<bytes>
         ahSet ps AP_NUM p
-        ahSet ps AP_REGS (ahGet h AH_ABAR + 0x100 + p * 0x80)
-        ahSet ps AP_HBA h
-        ahSet ps AP_CLB mem
-        ahSet ps AP_FB (mem + 1024)
-        ahSet ps AP_CTBA (mem + 4096)
-        let _ = ahciPortStop ps
-        portW ps 0x00 (mem &&& u32Mask)
-        portW ps 0x04 (mem >>> 32)
-        portW ps 0x08 ((mem + 1024) &&& u32Mask)
-        portW ps 0x0C ((mem + 1024) >>> 32)
-        portW ps 0x30 u32Mask
-        portW ps 0x10 u32Mask
-        // FIS receive on, spin-up (staggered spin-up HBAs need SUD), power on
-        portW ps 0x18 (portR ps 0x18 ||| 0x10 ||| 0x2 ||| 0x4)
-        let link = ahciPortWait ps 0x28 0xF 3 1000000
-        if link = 0 then 0
+        ahSetMmio ps AP_REGS (regSub (ahMmio h AH_ABAR) ((0x100 + p * 0x80) * 1<regoff>))
+        ahSetPtr ps AP_HBA h
+        let ct = kAdd mem pageBytes
+        ahSetPtr ps AP_CLB mem
+        ahSetPtr ps AP_CTBA ct
+        if ahciPortStop ps = 0 then kernelPanic "AHCI: could not stop port before DMA setup"
+        let regs = ahMmio ps AP_REGS
+        if translated then
+            let slot = ahciPortSlot ps
+            // The HBA reads command headers and updates PRDBC in the same
+            // page. The FIS receive page is write-only, the command table read-only.
+            let clb = ioDomainMapBidirectional d (ioSlot slot) mem 1<pages>
+            let fb = ioDomainMap d (ioSlot (slot + 1<pages>)) (kAdd ct pageBytes) 1<pages> true
+            let ctba = ioDomainMap d (ioSlot (slot + 2<pages>)) ct 1<pages> false
+            ahSetDma ps AP_CTBA_DMA ctba
+            ioDomainFlush d
+            regWrDmaHalves regs 0<regoff> clb
+            regWrDmaHalves regs 8<regoff> fb
+            pciEnable (ahciBdf h) true false true
         else
-            portW ps 0x30 u32Mask
-            let ready = ahciPortWait ps 0x20 0x88 0 10000000
-            let sigv = portR ps 0x24
-            if ready = 0 then
-                ahciPortLog ps "device busy, skipped\n"
-                0
-            elif sigv <> 0x101 then
-                ahciPortLog ps "not an ATA disk, sig="
-                putx32 sigv
-                nl ()
-                0
+            ahSetDma ps AP_CTBA_DMA (dmaBufAt dma (bytesI64 pageBytes))
+            regWrDmaHalves regs 0<regoff> (dmaBufDma dma)
+            regWrDmaHalves regs 8<regoff> (dmaBufAt dma 1024L<bytes>)
+        portW ps 0x30<regoff> (-1)
+        portW ps 0x10<regoff> (-1)
+        // FIS receive on, spin-up (staggered spin-up HBAs need SUD), power on
+        portW ps 0x18<regoff> (portR ps 0x18<regoff> ||| 0x10 ||| 0x2 ||| 0x4)
+        let link = ahciPortWait ps 0x28<regoff> 0xF 3 1000000L<us>
+        let identified =
+            if link = 0 then false
             else
-                portW ps 0x10 u32Mask
-                portW ps 0x14 ((1 <<< 30) ||| (1 <<< 29) ||| (1 <<< 28) ||| (1 <<< 27) ||| 0xF)
-                ahciPortStart ps
-                if ahciIdentify ps = 0 then 0
+                portW ps 0x30<regoff> (-1)
+                let ready = ahciPortWait ps 0x20<regoff> 0x88 0 10000000L<us>
+                let sigv = portR ps 0x24<regoff>
+                if ready = 0 then
+                    ahciPortLog ps "device busy, skipped\n"
+                    false
+                elif sigv <> 0x101 then
+                    ahciPortLog ps "not an ATA disk, sig="
+                    putx32 sigv
+                    nl ()
+                    false
                 else
-                    ahSet ps AP_FIFO (ringCreate 64)
-                    ahSet ps AP_PRESENT 1
-                    ps
+                    portW ps 0x10<regoff> (-1)
+                    ahciPortStart ps
+                    ahciIdentify ps test = 1
+        let fifo = if identified && queued then ringCreate 64 else 0
+        if identified && (not queued || fifo <> 0) then
+            portW ps 0x14<regoff> (ahciFatalIrqs ||| 0xF)
+            ahSet ps AP_FIFO fifo
+            ahSet ps AP_DESCRIPTORS (int dma)
+            ahSet ps AP_PRESENT 1
+            ps
+        else
+            if ahciPortStop ps = 0 then kernelPanic "AHCI: could not stop unused port"
+            if translated then ioDomainRevoke d (ioSlot (ahciPortSlot ps)) memPages
+            dmaFree dma
+            pageFreeK ps
+            kptrNull
 
 // BIOS/OS handoff (CAP2.BOH): request ownership, wait for BIOS to release
-let ahciHandoff (h: int) =
-    if (hbaR h 0x24 &&& 1) <> 0 then
-        hbaW h 0x28 (hbaR h 0x28 ||| 2)
-        let dl = bdevDeadline 2000000
-        while (hbaR h 0x28 &&& 1) <> 0 && bdevExpired dl = 0 do
-            delayUs 100
+let ahciHandoff (h: KPtr) =
+    if (hbaR h 0x24<regoff> &&& 1) <> 0 then
+        hbaW h 0x28<regoff> (hbaR h 0x28<regoff> ||| 2)
+        let dl = deadlineInUs 2000000L<us>
+        while (hbaR h 0x28<regoff> &&& 1) <> 0 && not (deadlinePassed dl) do
+            spinUs 100L<us>
 
 // HBA reset; returns 1 ok
-let ahciReset (h: int) =
-    hbaW h 0x04 (hbaR h 0x04 ||| bit31)
-    hbaW h 0x04 (hbaR h 0x04 ||| 1)
-    let dl = bdevDeadline 1000000
-    while (hbaR h 0x04 &&& 1) <> 0 && bdevExpired dl = 0 do
-        delayUs 100
-    if (hbaR h 0x04 &&& 1) <> 0 then 0
+let ahciReset (h: KPtr) =
+    hbaW h 0x04<regoff> (hbaR h 0x04<regoff> ||| bit31)
+    hbaW h 0x04<regoff> (hbaR h 0x04<regoff> ||| 1)
+    let dl = deadlineInUs 1000000L<us>
+    while (hbaR h 0x04<regoff> &&& 1) <> 0 && not (deadlinePassed dl) do
+        spinUs 100L<us>
+    if (hbaR h 0x04<regoff> &&& 1) <> 0 then 0
     else
-        hbaW h 0x04 (hbaR h 0x04 ||| bit31)
+        hbaW h 0x04<regoff> (hbaR h 0x04<regoff> ||| bit31)
         1
 
 // 0 = no MSI, poll only (diagnostics)
 let ahciIrqEnable = 1
-let ahciSetupIrq (h: int) =
-    let bus = ahGet h AH_BUS
-    let dev = ahGet h AH_DEV
-    let fn = ahGet h AH_FUNC
-    let cap = pciFindCap bus dev fn 0x05
-    if cap <> 0 && ahciIrqEnable = 1 then
-        let v = bdevIrqAlloc ()
-        if v <> 0 then
-            let _ = msiSetup bus dev fn cap v
-            pciIntxOff bus dev fn
-            ahSet h AH_VEC v
-            hbaW h 0x08 u32Mask
-            hbaW h 0x04 (hbaR h 0x04 ||| 2)
+let ahciSetupIrq (h: KPtr) =
+    let b = bdfOf (ahGet h AH_BUS) (ahGet h AH_DEV) (ahGet h AH_FUNC)
+    if pciCapFind b 0x05 <> 0<regoff> && ahciIrqEnable = 1 then
+        let w = irqWaitAlloc ()
+        let _ = msiProgram b (irqWaitVector w) (rtLapicId ())
+        pciIntxDisable b
+        ahSet h AH_VEC (int w)
+        hbaW h 0x08<regoff> (-1)
+        hbaW h 0x04<regoff> (hbaR h 0x04<regoff> ||| 2)
 
 // Register every working port as a block device
-let ahciPorts (h: int) =
+let ahciPorts (h: KPtr) (test: bool) =
     let pi = ahGet h AH_PI
     let mutable n = 0
     let mutable p = 0
     while p < 32 do
         if ((pi >>> p) &&& 1) = 1 then
-            let ps = ahciPortInit h p
-            if ps <> 0 then
-                ahSet h (AH_PORTS + p * 8) ps
-                let d = bdevRegister BDEV_AHCI (ahGet h AH_RING) p 512 (ahGet ps AP_NBLK) 256 (ahGet h AH_IDX) 1
+            let ps = ahciPortInit h p test true
+            if not (kIsNull ps) then
+                ahSetPtr h (AH_PORTS + p * 8) ps
+                let d = bdevRegister64 BDEV_AHCI (ahGet h AH_RING) p (int ahciSectorBytes) (kRd64 ps (AP_NBLK * 1<bytes>)) ahciMaxSectors (ahGet h AH_IDX) 1
                 ahSet ps AP_DEVIDX d
                 ahciPortLog ps "-> bdev"
                 putd d
@@ -327,10 +458,10 @@ let ahciPorts (h: int) =
         p <- p + 1
     n
 
-let ahciInitHba (h: int) =
-    let cap = hbaR h 0x00
+let ahciInitHba (h: KPtr) (test: bool) =
+    let cap = hbaR h 0x00<regoff>
     ahSet h AH_S64 ((cap >>> 31) &&& 1)
-    let vs = hbaR h 0x10
+    let vs = hbaR h 0x10<regoff>
     ahciLog h "ver="
     putd (vs >>> 16)
     putc 46
@@ -342,86 +473,146 @@ let ahciInitHba (h: int) =
     putS " s64a="
     putd (ahGet h AH_S64)
     putS " pi="
-    putx32 (hbaR h 0x0C)
+    putx32 (hbaR h 0x0C<regoff>)
     nl ()
     ahciHandoff h
     if ahciReset h = 0 then
         ahciLog h "HBA reset timeout\n"
         0
     else
-        ahSet h AH_PI (hbaR h 0x0C)
-        ahciSetupIrq h
-        ahciPorts h
+        let d = ahciDmaDomain h
+        let translated = ioDomainPresent d
+        if translated && ahGet h AH_S64 = 0 then kernelPanic "AHCI: IOMMU window requires 64-bit DMA"
+        ahSet h AH_PI (hbaR h 0x0C<regoff>)
+        let n = ahciPorts h test
+        if n > 0 then
+            ahciSetupIrq h
+            if translated then
+                putS (if ioDomainAmd d then "[IOMMU] AMD-Vi translated AHCI\n" else "[IOMMU] VT-d translated AHCI\n")
+        n
 
-// PCI probe callback: class 01 / subclass 06 / prog-if 01
-let ahciProbeFn (bus: int) (dev: int) (fn: int) (cls: int) =
-    if (cls >>> 8) = 0x010601 && ahciCount < ahciMaxHba then
-        let h = pageAllocContiguous 1
-        if h <> 0 then
-            memzero h 4096
-            let idx = ahciCount
-            ahSet h AH_IDX idx
-            ahSet h AH_BUS bus
-            ahSet h AH_DEV dev
-            ahSet h AH_FUNC fn
-            pciEnableMemoryBusMaster bus dev fn
-            let abar = pciBarAddr bus dev fn 5
-            ahSet h AH_ABAR abar
-            let _ = pageMapIdentityRange abar 0x1100
-            ahSet h AH_RING (ringCreate 64)
-            ahciLog h "pci "
-            putd bus
-            putc 58
-            putd dev
-            putc 46
-            putd fn
-            putS " abar="
-            putx abar
-            nl ()
-            if abar <> 0 && ahGet h AH_RING <> 0 && ahciInitHba h > 0 then
-                ahciHbas.[idx] <- h
-                ahciCount <- idx + 1
-
-let ahciProbeAll () =
-    pciForEach ahciProbeFn
-    ahciCount
+let ahciProbe (idx: int) (b: Bdf) (d: IoDomain) (test: bool) (fault: bool) =
+    let mem = dmaPagesTry 1<pages>
+    if not (dmaBufValid mem) then 0<dmabuf>
+    else
+        let h = dmaBufK mem
+        ahSet h AH_IDX idx
+        ahSet h AH_BUS (bdfBus b)
+        ahSet h AH_DEV (bdfDev b)
+        ahSet h AH_FUNC (bdfFn b)
+        ioBindDomain h (AH_IOMMU * 1<bytes>) b d
+        pciEnable b true false (not (ioDomainPresent d))
+        let bar = pciBarOf b 5
+        let abar = if barIsMem bar then barMap bar else mmioOf 0L
+        ahSetMmio h AH_ABAR abar
+        let req = ringCreate 64
+        ahSet h AH_RING req
+        ahciLog h "pci "
+        putd (bdfBus b)
+        putc 58
+        putd (bdfDev b)
+        putc 46
+        putd (bdfFn b)
+        putS " abar="
+        putxL (int64 abar)
+        nl ()
+        if abar <> mmioOf 0L && req <> 0 && ahciInitHba h test > 0 then
+            ahSet h AH_FAULT (if ahGet h AH_VEC <> 0 && fault then 1 else 0)
+            mem
+        else
+            ioStopMaster b
+            if req <> 0 then ringFree req
+            dmaFree mem
+            0<dmabuf>
 
 // ============================================================================
 // Driver process
 // ============================================================================
 
+// Never expose another client's bytes on a partially shared page. Full
+// pages of the retained grant are mapped directly, without copying.
+let private ahciMapData (ps: KPtr) (buf: KPtr) (size: int<bytes>) (deviceWrites: bool) =
+    let pages = bytesToPagesCeil (bytesI64 size)
+    let partial = (int64 buf &&& 4095L) <> 0L || (int size &&& 4095) <> 0
+    let bounce = if partial then dmaPagesTry pages else 0<dmabuf>
+    if partial && not (dmaBufValid bounce) then 0L<dma>
+    else
+        let backing = if partial then dmaBufK bounce else buf
+        if partial && not deviceWrites then kCopy backing buf size
+        let d = ahciPortDomain ps
+        let addr = ioDomainMap d (ahciDataWindow ps) backing pages deviceWrites
+        ioDomainFlush d
+        ahSet ps AP_BOUNCE (int bounce)
+        ahSet ps AP_DMA_BYTES (int size)
+        addr
+
+let private ahciReleaseData (ps: KPtr) (m: int) (success: bool) =
+    let size = ahGet ps AP_DMA_BYTES * 1<bytes>
+    if size > 0<bytes> then
+        ioDomainRevoke (ahciPortDomain ps) (ahciDataWindow ps) (bytesToPagesCeil (bytesI64 size))
+        let bounce = ahGet ps AP_BOUNCE * 1<dmabuf>
+        if dmaBufValid bounce then
+            if success && kRd64 (msgPayloadK m) (REQ_OP * 1<bytes>) = int64 BDEV_READ then
+                kCopy (bdevReqAddrK m) (dmaBufK bounce) size
+            dmaFree bounce
+        ahSet ps AP_DMA_BYTES 0
+        let h = ahGetPtr ps AP_HBA
+        if ahGet h AH_UNMAPPED = 0 then
+            ahSet h AH_UNMAPPED 1
+            putS "[IOMMU] AHCI payload unmapped\n"
+
 // Start the next queued request on a port, if idle
-let ahciStartNext (ps: int) =
+let ahciStartNext (ps: KPtr) =
     if ahGet ps AP_INFL = 0 then
         let m = ringTryRead (ahGet ps AP_FIFO)
         if m > 0 then
-            let p = msgPayload m
-            let rop = ptrRead64 (p + REQ_OP)
-            let lba = ptrRead64 (p + REQ_LBA)
-            let cnt = ptrRead64 (p + REQ_CNT)
-            let acc = bdevAccept m (if rop = BDEV_FLUSH then 0 else cnt * 512)
-            let buf = if acc = 0 && rop <> BDEV_FLUSH then bdevReqAddr m else 0
-            // HBA without 64-bit DMA (CAP.S64A=0) cannot reach buffers above 4 GiB
-            let acc = if acc = 0 && buf + cnt * 512 > (1 <<< 32) && ahGet (ahGet ps AP_HBA) AH_S64 = 0 then BDEV_EINVAL else acc
-            if acc <> 0 then bdevComplete m acc
-            elif rop <> BDEV_READ && rop <> BDEV_WRITE && rop <> BDEV_FLUSH then bdevComplete m BDEV_EINVAL
-            elif rop = BDEV_FLUSH then
-                ahciBuild ps 0xEA 0 0 0 0 0
+            let p = msgPayloadK m
+            let rop = int (kRd64 p (REQ_OP * 1<bytes>))
+            let lba = bdevReqLba64 m
+            let count = kRd64 p (REQ_CNT * 1<bytes>)
+            if rop = BDEV_FLUSH then
+                let _ = bdevAccept m 0
+                ahciBuild ps 0xEA 0L 0 0L<dma> 0<bytes> 0
                 ahSet ps AP_INFL m
                 ahciIssue ps
-            elif cnt < 1 || cnt > 256 || (buf &&& 1) <> 0 then bdevComplete m BDEV_EINVAL
+            elif (rop <> BDEV_READ && rop <> BDEV_WRITE) || count < 1L || count > int64 ahciMaxSectors then
+                bdevComplete m BDEV_EINVAL
             else
-                let w = if rop = BDEV_WRITE then 1 else 0
-                ahciBuild ps (if w = 1 then 0x35 else 0x25) lba cnt buf (cnt * 512) w
-                ahSet ps AP_INFL m
-                ahciIssue ps
+                let cnt = int count
+                let size = cnt * ahciSectorBytes
+                let acc = bdevAccept m (int size)
+                if acc <> 0 then bdevComplete m acc
+                elif kIsNull (bufAddrPtr (int (kRd64 p (REQ_BUF * 1<bytes>)))) then bdevComplete m BDEV_EINVAL
+                else
+                    let kbuf = bdevReqAddrK m
+                    let translated = ahciTranslated ps
+                    let buf =
+                        if translated then ahciMapData ps kbuf size (rop = BDEV_READ)
+                        else dmaOfKva kbuf
+                    if translated && buf = 0L<dma> then bdevComplete m BDEV_ENOMEM
+                    elif not translated && ((dmaRaw buf &&& 1L) <> 0L ||
+                            (ahGet (ahGetPtr ps AP_HBA) AH_S64 = 0 && dmaRaw buf + int64 size > 4294967296L)) then
+                        bdevComplete m BDEV_EINVAL
+                    else
+                        let w = if rop = BDEV_WRITE then 1 else 0
+                        ahciBuild ps (if w = 1 then 0x35 else 0x25) lba cnt buf size w
+                        ahSet ps AP_INFL m
+                        ahciIssue ps
+
+let ahciOffline (ps: KPtr) =
+    ahSet ps AP_PRESENT 0
+    let fifo = ahGet ps AP_FIFO
+    let mutable queued = ringTryRead fifo
+    while queued > 0 do
+        bdevComplete queued BDEV_ETIMEDOUT
+        queued <- ringTryRead fifo
 
 // Check the in-flight command of a port; complete it when done
-let ahciCheck (ps: int) =
+let ahciCheck (ps: KPtr) =
     let m = ahGet ps AP_INFL
     if m <> 0 then
         let st = ahciPoll ps
-        let late = if cpuRdtsc () - ahGet ps AP_T0 > ahciTimeoutUs * bdevTscPerUs () then 1 else 0
+        let late = if deadlinePassed (kRdDeadline ps (AP_T0 * 1<bytes>)) then 1 else 0
         if st <> -2 || late = 1 then
             ahciAck ps
             ahSet ps AP_INFL 0
@@ -430,33 +621,40 @@ let ahciCheck (ps: int) =
                 ahciPortLog ps "command error st="
                 putx st
                 nl ()
-                ahciRecover ps
+                if ahciRecover ps then ahciPortLog ps "port restored after COMRESET\n"
+                else
+                    ahciPortLog ps "offline after COMRESET\n"
+                    ahciOffline ps
             else ahSet ps AP_DONE (ahGet ps AP_DONE + 1)
+            // Invalidate before returning the grant, even after recovery.
+            dmaRmb ()
+            ahciReleaseData ps m (st = 0)
             bdevComplete m (if st = -2 then BDEV_ETIMEDOUT else st)
 
 // Queue a request on its port's FIFO (or fail it)
-let ahciAccept (h: int) (m: int) =
-    let port = ptrRead64 (msgPayload m + REQ_UNIT)
-    let ps = if port >= 0 && port < 32 then ahGet h (AH_PORTS + port * 8) else 0
-    if ps = 0 then bdevComplete m BDEV_EINVAL
+let ahciAccept (h: KPtr) (m: int) =
+    let port = kRd64 (msgPayloadK m) (REQ_UNIT * 1<bytes>)
+    let ps = if port >= 0L && port < 32L then ahGetPtr h (AH_PORTS + int port * 8) else kptrNull
+    if kIsNull ps then bdevComplete m BDEV_EINVAL
+    elif ahGet ps AP_PRESENT = 0 then bdevComplete m BDEV_ETIMEDOUT
     elif ringTryWrite (ahGet ps AP_FIFO) m = 0 then bdevComplete m BDEV_ENOMEM
     else ()
 
 // One pass over all ports: retire finished commands, start queued ones.
 // Returns number of ports still busy.
-let ahciPass (h: int) =
+let ahciPass (h: KPtr) =
     let mutable busy = 0
     let mutable p = 0
     while p < 32 do
-        let ps = ahGet h (AH_PORTS + p * 8)
-        if ps <> 0 then
+        let ps = ahGetPtr h (AH_PORTS + p * 8)
+        if not (kIsNull ps) then
             ahciCheck ps
             ahciStartNext ps
             if ahGet ps AP_INFL <> 0 then busy <- busy + 1
         p <- p + 1
     busy
 
-let ahciDrain (h: int) =
+let ahciDrain (h: KPtr) =
     let ring = ahGet h AH_RING
     let mutable go = 1
     while go = 1 do
@@ -464,31 +662,274 @@ let ahciDrain (h: int) =
         if m <= 0 then go <- 0
         else ahciAccept h m
 
-let ahciServe (h: int) =
+// Start queued commands on idle ports without retiring any (new-request
+// wakes in interrupt mode). Returns number of busy ports.
+let ahciStartPass (h: KPtr) =
+    let mutable busy = 0
+    let mutable p = 0
+    while p < 32 do
+        let ps = ahGetPtr h (AH_PORTS + p * 8)
+        if not (kIsNull ps) then
+            ahciStartNext ps
+            if ahGet ps AP_INFL <> 0 then busy <- busy + 1
+        p <- p + 1
+    busy
+
+// Some port's in-flight command has finished (or failed) but is not retired
+let ahciWorkVisible (h: KPtr) =
+    let mutable v = 0
+    let mutable p = 0
+    while p < 32 do
+        let ps = ahGetPtr h (AH_PORTS + p * 8)
+        if not (kIsNull ps) && ahGet ps AP_INFL <> 0 && ahciPoll ps <> -2 then v <- 1
+        p <- p + 1
+    v
+
+// Lost-interrupt watchdog tick (see nvmeWdTick). 1 = caller must retire.
+let ahciWdTick (h: KPtr) (vec: int) =
+    let irq = irqWaitCount (vec * 1<irqwait>)
+    if ahciWorkVisible h = 0 then
+        ahSet h AH_WDPEND 0
+        0
+    elif ahGet h AH_WDPEND = 1 && ahGet h AH_WDIRQ = irq then
+        ahSet h AH_WDPEND 0
+        ahSet h AH_LOST (ahGet h AH_LOST + 1)
+        ahciLog h "warn: lost interrupt, completions found by watchdog lost="
+        putd (ahGet h AH_LOST)
+        nl ()
+        1
+    else
+        ahSet h AH_WDPEND 1
+        ahSet h AH_WDIRQ irq
+        0
+
+// Interrupt wake: 1 = retire. The fault knob ignores the 20th one.
+let ahciIrqWake (h: KPtr) =
+    ahSet h AH_IRQS (ahGet h AH_IRQS + 1)
+    ahSet h AH_WDPEND 0
+    if ahGet h AH_FAULT = 1 && ahGet h AH_IRQS = 20 then
+        ahSet h AH_FAULT 2
+        ahciLog h "fault knob: dropping one interrupt\n"
+        0
+    else 1
+
+// Retire + start. Single-message MSI: a port completing while another
+// port's PxIS/IS bit is still set may not raise a new message; the acks
+// happen inside the pass, so a second pass re-reads PxCI/PxIS after them.
+let ahciRetire (h: KPtr) =
+    let _ = ahciPass h
+    ahciPass h
+
+[<Struct>]
+type private AhciSleepPort = {
+    Port: KPtr
+    CommandList: DmaAddr
+    Fis: DmaAddr
+}
+
+let private ahciPowerStop (h: KPtr) (ps: KPtr) =
+    // The owner handles one FIFO request at a time: no new admission
+    // until after restoring the hardware, no in-flight DMA at this point.
+
+    hbaW h 0x04<regoff> (hbaR h 0x04<regoff> &&& ~~~2)
+    portW ps 0x14<regoff> 0
+    // Drain the disk's volatile cache before stopping its DMA engines.
+    ahciBuild ps 0xEA 0L 0 0L<dma> 0<bytes> 0
+    ahciIssue ps
+    let mutable st = ahciPoll ps
+    while st = -2 && not (deadlinePassed (kRdDeadline ps (AP_T0 * 1<bytes>))) do
+        spinUs 10L<us>
+        st <- ahciPoll ps
+    if st <> 0 then kernelPanic "AHCI S3 cache flush failed"
+    if ahciPortStop ps = 0 then kernelPanic "AHCI S3 port stop failed"
+    ahciAck ps
+    let regs = ahMmio ps AP_REGS
+    let b = ahciBdf h
+    let msi = pciCapFind b 0x05 + 2<regoff>
+    pciWr16 b msi (pciRd16 b msi &&& ~~~1)
+    pciWr32 b 4<regoff> (pciRd16 b 4<regoff> &&& ~~~4)
+    if pciRd16 b 4<regoff> &&& 4 <> 0 then kernelPanic "AHCI S3 bus mastering still enabled"
+    { Port = ps
+      CommandList = dmaOfDevice (regRd64Halves regs 0<regoff>)
+      Fis = dmaOfDevice (regRd64Halves regs 8<regoff>) }
+
+let private ahciPowerRestore (h: KPtr) (saved: AhciSleepPort) =
+    // PCI memory decode is restored by the BSP, with bus mastering still
+    // disabled. Reprogram DMA bases before restarting the engines.
+    ahciHandoff h
+    if ahciReset h = 0 || hbaR h 0x0C<regoff> <> ahGet h AH_PI then
+        kernelPanic "AHCI S3 HBA reset or port map changed"
+    let ps = saved.Port
+    let regs = ahMmio ps AP_REGS
+    if ahciPortStop ps = 0 then kernelPanic "AHCI S3 reset left port running"
+    regWrDmaHalves regs 0<regoff> saved.CommandList
+    regWrDmaHalves regs 8<regoff> saved.Fis
+    portW ps 0x18<regoff> (portR ps 0x18<regoff> ||| 0x6)
+    let b = ahciBdf h
+    pciEnable b true false true
+    if not (ahciRecover ps) || portR ps 0x24<regoff> <> 0x101 then
+        kernelPanic "AHCI S3 ATA link restore failed"
+    portW ps 0x14<regoff> (ahciFatalIrqs ||| 0xF)
+
+    let vec = ahGet h AH_VEC
+    if not (msiProgram b (irqWaitVector (vec * 1<irqwait>)) (rtLapicId ())) then
+        kernelPanic "AHCI S3 MSI restore failed"
+    pciIntxDisable b
+    hbaW h 0x08<regoff> (-1)
+    hbaW h 0x04<regoff> (hbaR h 0x04<regoff> ||| 2)
+
+let private ahciServe (h: KPtr) =
     let ring = ahGet h AH_RING
     let vec = ahGet h AH_VEC
-    let flag = if vec <> 0 then bdevIrqFlag vec else pageAlloc ()
-    let pollUs = if vec <> 0 then 10000 else 50
+    let irq = vec * 1<irqwait>
+    // Interrupt mode: only the interrupt path retires (new requests just
+    // start), and a 100 ms deadline runs the lost-interrupt watchdog.
+    // Polling mode: retire every 50 us.
+    let pollUs = if vec <> 0 then 100000L<us> else 50L<us>
+    let mutable nextTick = deadlineInUs pollUs
+    let mutable wake = 1
+    let request = Recv ring
+    let active =
+        if vec <> 0 then Choose(request, Wrap(WaitIrq irq, fun _ -> 0))
+        else request
+    let receive r =
+        if r > 0 then ahciAccept h r
+        elif r = 0 && vec <> 0 then wake <- ahciIrqWake h
     ahciLog h "driver running, irq vector="
     putd vec
     nl ()
     while 1 = 1 do
         ahciDrain h
-        let busy = ahciPass h
+        // Single-message MSI: a port completing while another port's PxIS/IS
+        // bit is still set may not raise a new message. Acks happen inside the
+        // pass, so a second pass re-reads PxCI/PxIS on every port after them.
+        let _ = ahciPass h
+        let busy = if vec = 0 || wake = 1 then ahciRetire h else ahciStartPass h
+        wake <- 0
         if busy > 0 then
-            let r = bdevSyncFor (Choose(Wrap(Recv ring, fun x -> x), Wrap(WaitFlag flag, fun _ -> 0))) (pollUs * bdevTscPerUs ())
-            if r > 0 then ahciAccept h r
-        else
-            let r = sync (Recv ring) 0
-            if r > 0 then ahciAccept h r
+            receive (syncUntil active nextTick)
+            if deadlinePassed nextTick then
+                nextTick <- deadlineInUs pollUs
+                if vec <> 0 && wake = 0 then wake <- ahciWdTick h vec
+        else receive (sync request 0)
 
-let ahciStartDrivers () =
-    let mutable i = 0
-    while i < ahciCount do
-        let h = ahciHbas.[i]
-        let pid = spawn (fun () -> ahciServe h)
-        ahciLog h "driver pid="
-        putd pid
-        nl ()
-        i <- i + 1
-    ahciCount
+let AHCI_QUIESCE = 4
+let AHCI_RESUME = 5
+let AHCI_STATUS_BIAS = 16
+
+[<Struct>]
+type AhciPowerPort = { Device: Bdf; Port: int; GrantedSectors: int }
+
+let private ahciPowerIo (ps: KPtr) (irq: IrqWait) (grant: AhciPowerPort) op lba buf =
+    // A request derives its reply and disk selection from the connection.
+    // It cannot address another port or substitute a reply endpoint.
+    let held = buf <> 0 && bufTakeGrant buf = 1
+    let status =
+        if op = BDEV_FLUSH && buf = 0 then
+            ahciBuild ps 0xEA 0L 0 0L<dma> 0<bytes> 0
+            0
+        elif (op <> BDEV_READ && op <> BDEV_WRITE) || not held ||
+             bufIsContig buf <> 1 || bufCap buf < int ahciSectorBytes then BDEV_EINVAL
+        elif lba < 0 || lba >= grant.GrantedSectors then BDEV_EBOUNDS
+        else
+            let addr = dmaOfKva (bufAddrPtr buf)
+            let write = if op = BDEV_WRITE then 1 else 0
+            ahciBuild ps (if write = 1 then 0x35 else 0x25) (int64 lba) 1 addr ahciSectorBytes write
+            0
+    let result =
+        if status <> 0 then status
+        else
+            let before = irqWaitCount irq
+            ahciIssue ps
+            let limit = deadlineInMs 1000L<ms>
+            let mutable st = -2
+            // An MSI is required, even if the command had already completed
+            // when the scheduler armed the counted interrupt wait.
+            while st = -2 && (syncUntil (WaitIrq irq) limit) = 1 do st <- ahciPoll ps
+            ahciAck ps
+            if st <> 0 || irqWaitCount irq = before then
+                if not (ahciRecover ps) then kernelPanic "S3 AHCI command could not be retired"
+                if st = -2 then BDEV_ETIMEDOUT else st
+            else st
+    if held then
+        dmaRmb ()
+        bufRelease buf
+    result
+
+/// A scoped AHCI owner for an untranslated port: one ordered request
+/// channel for one-sector I/O, flush and quiesce/resume; one status channel.
+let ahciPowerStart (grant: AhciPowerPort, request: RecvEndpoint, reply: SendEndpoint) =
+    bufCapStrict ()
+    let b = grant.Device
+    let h = pageAllocK ()
+    if h = kptrNull then kernelPanic "S3 AHCI state allocation failed"
+    kZero h pageBytes
+    ahSet h AH_BUS (bdfBus b)
+    ahSet h AH_DEV (bdfDev b)
+    ahSet h AH_FUNC (bdfFn b)
+    let abar = barMap (pciBarOf b 5)
+    if abar = mmioOf 0L then kernelPanic "S3 AHCI missing MMIO BAR"
+    ahSetMmio h AH_ABAR abar
+    pciEnable b true false true
+    ahSet h AH_S64 ((hbaR h 0<regoff> >>> 31) &&& 1)
+    if ahGet h AH_S64 = 0 then kernelPanic "S3 AHCI requires 64-bit DMA"
+    ahciHandoff h
+    if ahciReset h = 0 then kernelPanic "S3 AHCI reset failed"
+    let pi = hbaR h 0x0C<regoff>
+    ahSet h AH_PI pi
+    if grant.Port < 0 || grant.Port >= 32 || pi &&& (1 <<< grant.Port) = 0 then
+        kernelPanic "S3 AHCI port not implemented"
+    let ps = ahciPortInit h grant.Port false false
+    if ps = kptrNull || kRd64 ps (AP_NBLK * 1<bytes>) < int64 grant.GrantedSectors then
+        kernelPanic "S3 AHCI port too small"
+    ahciSetupIrq h
+    let vec = ahGet h AH_VEC
+    if vec = 0 then kernelPanic "S3 AHCI requires MSI"
+    let irq = vec * 1<irqwait>
+    let mutable parked = None
+    let mutable running = endpointTrySend reply AHCI_STATUS_BIAS = 1
+    while running do
+        let op = sync (endpointRecvEvent request) 0
+        if op = ENDPOINT_CLOSED then running <- false
+        else
+            let struct (frame, lba, buf, _) = endpointTryRead3 request
+            if frame <> 1 then kernelPanic "S3 AHCI incomplete request"
+            let status =
+                match parked with
+                | Some saved when op = AHCI_RESUME && buf = 0 ->
+                    ahciPowerRestore h saved
+                    parked <- None
+                    0
+                | None when op = AHCI_QUIESCE && buf = 0 ->
+                    parked <- Some (ahciPowerStop h ps)
+                    0
+                | None -> ahciPowerIo ps irq grant op lba buf
+                | Some _ ->
+                    if buf <> 0 && bufTakeGrant buf = 1 then bufRelease buf
+                    BDEV_EINVAL
+            running <- endpointTrySend reply (status + AHCI_STATUS_BIAS) = 1
+    if Option.isNone parked then ahciPowerStop h ps |> ignore
+    dmaFree (ahGet ps AP_DESCRIPTORS * 1<dmabuf>)
+    pageFreeK ps
+    pageFreeK h
+
+let ahciLost (mem: DmaBuf) = ahGet (dmaBufK mem) AH_LOST
+
+let ahciStartDriver (mem: DmaBuf) =
+    let h = dmaBufK mem
+    let start = ringCreate 2
+    if start = 0 then kernelPanic "AHCI: cannot schedule controller owner"
+    let identity =
+        Rt.spawnWithIdentity "ahci" 0 (heapSize 1048576L<bytes>) 0L<bytes> (mem, start)
+            (fun (state, ready) ->
+                sync (Recv ready) 0 |> ignore
+                ringFree ready
+                ahciServe (dmaBufK state))
+    if identity = 0L<procidentity> then kernelPanic "AHCI: cannot start controller owner"
+    let pid = procIdentityPid identity
+    ioMoveDomain (ahciDmaDomain h) identity
+    ringSetReaderSerial (ahGet h AH_RING) (procSerialOf (int pid))
+    if ringTryWriteWake start 1 <> 1 then kernelPanic "AHCI: cannot publish controller owner"
+    ahciLog h "driver pid="
+    putd (int pid)
+    nl ()

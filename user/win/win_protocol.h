@@ -1,0 +1,26 @@
+#ifndef RBT_WIN_PROTOCOL_H
+#define RBT_WIN_PROTOCOL_H
+
+#include <stdint.h>
+
+enum {
+    WinCompactWidth = 320, WinCompactHeight = 200,
+    WinXrgb8888 = 1,
+    WinOpen = 1, WinPresent = 3, WinPoll = 4, WinDestroy = 5, WinTicks = 6
+};
+
+#ifdef APP_DESKTOP
+// Each projection has a private writable data section. WinOpen requests
+// resize events in word 4; WinPoll delivers the granted extent as WM_SIZE.
+extern int WinWidth, WinHeight;
+#else
+enum { WinWidth = WinCompactWidth, WinHeight = WinCompactHeight };
+#endif
+#define WinStride (WinWidth * 4)
+#define WinPixelBytes (WinStride * WinHeight)
+
+// Maps this process's own zero-initialized grant. The wire carries only a
+// session token, offset, byte count, stride, and format, never this address.
+#define WIN_PIXEL_BASE UINT64_C(0x8002000000)
+
+#endif

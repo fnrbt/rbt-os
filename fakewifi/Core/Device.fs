@@ -18,7 +18,20 @@ type WifiDevice(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, qemuMac
     let fw = Firmware(opts, trans, ucode, log)
     let mutable pci : PciConfig = Unchecked.defaultof<_>
     let mediumLog = { new IMediumLog with member _.Log(l, m) = host.Log(l, m) }
-    let uplink = { new IUplink with member _.Send(eth) = host.HasBackend && host.Send(eth, eth.Length) }
+    /// --verbose: one line per IPv4 TCP frame across the uplink (first 400)
+    let mutable upLogged = 0
+    let upTrace (dir: string) (e: byte[]) =
+        if opts.Verbose && upLogged < 400 && e.Length >= 34 && e.[12] = 0x08uy && e.[13] = 0uy && e.[23] = 6uy then
+            upLogged <- upLogged + 1
+            let ihl = 4 * (int e.[14] &&& 0xF)
+            let t = 14 + ihl
+            if e.Length >= t + 14 then
+                let sp = (int e.[t] <<< 8) ||| int e.[t + 1]
+                let dp = (int e.[t + 2] <<< 8) ||| int e.[t + 3]
+                let total = (int e.[16] <<< 8) ||| int e.[17]
+                let csum = (int e.[t + 16] <<< 8) ||| int e.[t + 17]
+                log 0 ($"uplink {dir} tcp {e.[26]}.{e.[27]}.{e.[28]}.{e.[29]}:{sp} -> {e.[30]}.{e.[31]}.{e.[32]}.{e.[33]}:{dp} flags 0x{e.[t + 13]:x2} iplen {total} eth {e.Length} csum 0x{csum:x4}")
+    let uplink = { new IUplink with member _.Send(eth) = upTrace "out" eth; host.HasBackend && host.Send(eth, eth.Length) }
     let env = Environment(clock, mediumLog, uplink, opts.Env)
     do env.Build()
     let radio = Radio(fw, env, mac)
@@ -49,7 +62,9 @@ type WifiDevice(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, qemuMac
     member _.Radio = radio
     /// Ethernet frame from the QEMU netdev (the APs' wired side).
     member _.Receive(frame: byte[], len: int) : int =
-        env.UplinkReceive(if frame.Length = len then frame else frame.[0 .. len - 1])
+        let f = if frame.Length = len then frame else frame.[0 .. len - 1]
+        upTrace "in" f
+        env.UplinkReceive f
         len
     member _.BackendLinkChanged(_up: bool) = ()
     member _.PowerOn() = trans.PowerOn()

@@ -3,12 +3,9 @@ module AcpiObj
 
 // ACPI AML interpreter (track P): objects, byte buffers and the namespace.
 //
-// Written in the fsc subset so the same source runs in the OS (an acpi
-// process with its own GC heap), on the host under fsc's JIT mode and under
-// .NET (differential testing against ACPICA). Rules followed throughout:
-// int64 for every AML value and address, int only for small counts/indexes,
-// no .NET library calls beyond Array.create/zeroCreate/Length, while loops,
-// small functions.
+// The OS runs this in an acpi process with its own GC heap; it also runs
+// under .NET for differential testing against ACPICA. AML values and
+// addresses use int64; small counts and indexes use int.
 //
 // Platform hooks (acpi_plat*.fs, defined before this file):
 //   aOutS (s: string), aOutC (c: int), tb (addr: int64) : int  (table byte)

@@ -13,6 +13,9 @@ let f = d
 if deadlinePassed d then ()
 let r = remainingUs d
 let g (x: Deadline) = deadlinePassed x
+let mutable private nextScan = deadlineNever
+type Timer = { mutable Due: Deadline }
+let initial = { Due = deadlineNever }
 let s = "a < d" // d < e in a comment
 G
 cat > "$W/bad.fs" <<'B'
@@ -23,11 +26,15 @@ if d < e then ()
 let z = compare d e
 let w = 7L<deadline>
 let q (x: Deadline) = x > 0L<deadline>
+let mutable private nextScan = deadlineNever
+if nextScan = deadlineNever then ()
+type Timer = { mutable Due: Deadline }
+let forged = { Due = nextScan + 1L }
 B
 python3 "$R/scripts/check_deadline_opaque.py" "$W/good.fs" || { echo "DEADLINE-LINT FAIL: good file rejected"; exit 1; }
 n=$(python3 "$R/scripts/check_deadline_opaque.py" "$W/bad.fs" | grep -c '^FAIL')
-echo "bad-file findings: $n (want 8)"
+echo "bad-file findings: $n (want 10)"
 cp "$W/bad.fs" "$W/time.fs"
 python3 "$R/scripts/check_deadline_opaque.py" "$W/time.fs" >/dev/null || { echo "DEADLINE-LINT FAIL: time.fs not exempt"; exit 1; }
-[ "$n" = 8 ] && { echo "DEADLINE-LINT PASS"; exit 0; }
+[ "$n" = 10 ] && { echo "DEADLINE-LINT PASS"; exit 0; }
 echo "DEADLINE-LINT FAIL"; exit 1

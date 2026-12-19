@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# fsc OS I226 soak: boot an OS EFI (with os/igc.fs + os/igc_test.fs) on the
+# fsc OS I226 soak: boot an OS EFI (os/igc.fs driver + os/ndtest.fs client) on the
 # emulated I226, run back-to-back 1 MiB TCP connections both ways for SOAK_S
 # guest seconds while the host flaps the link (QEMU set_link) every FLAP_EVERY
 # seconds for FLAP_DOWN seconds, then verify every connection's data on the
@@ -12,7 +12,7 @@ ROOT=${FSC_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}
 M=${MACHINE:-q35}; N=${SMP:-1}; SOAK=${SOAK_S:-300}
 EVERY=${FLAP_EVERY:-60}; DOWN=${FLAP_DOWN:-3}
 W=${WORKDIR:-$ROOT/fakenic/runs/os-soak-$M-smp$N-$(date +%m%d-%H%M%S)}
-: "${OS_EFI:?set OS_EFI to an EFI built with os/igc.fs + os/igc_test.fs}"
+: "${OS_EFI:?set OS_EFI to an EFI built with os/igc.fs + os/netdev.fs + os/ndtest.fs}"
 rm -rf "$W"; mkdir -p "$W/esp/EFI/BOOT"
 cp "$OS_EFI" "$W/esp/EFI/BOOT/BOOTX64.EFI"
 Q=${QEMU:-$(cd "$ROOT" && tools/build/b path qemu 2>/dev/null | tail -1)}
@@ -35,14 +35,14 @@ DISK=(-drive if=none,id=esp,format=raw,file=fat:rw:$W/esp -device ide-hd,drive=e
 "$Q" -machine "$M" -m 1024 -smp "$N" -vga none -net none -display none \
    -serial "file:$W/serial.log" -monitor "unix:$MS,server=on,wait=off" -no-reboot "${FW[@]}" "${DISK[@]}" \
    -netdev user,id=n0 -device "fsc-pci-model,model=$SO,netdev=n0,mac=52:54:00:12:34:05,log=$W/model.log,addr=05.0,args=$ARGS" \
-   -fw_cfg "name=opt/fsc/igc_port,string=$PORT" -fw_cfg "name=opt/fsc/igc_soak,string=$SOAK" "${IRQ[@]}" 2>"$W/qemu.stderr" & QP=$!
+   -fw_cfg "name=opt/fsc/nd_port_igc,string=$PORT" -fw_cfg "name=opt/fsc/nd_soak,string=$SOAK" "${IRQ[@]}" 2>"$W/qemu.stderr" & QP=$!
 mon() { python3 -I -c 'import socket,sys,time
 s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall((sys.argv[2]+"\n").encode()); time.sleep(0.3); s.close()' "$MS" "$1" 2>/dev/null; }
 t0=$SECONDS; started=; flaps=0; next=0
-done_re='\[I226\] TEST (PASS|FAIL)|KERNEL PANIC'
+done_re='\[ND\] (ALL PASS|FAIL)|KERNEL PANIC'
 while kill -0 $QP 2>/dev/null; do
     grep -aqE "$done_re" "$W/serial.log" 2>/dev/null && break
-    if [[ -z $started ]] && grep -aq '\[I226\] soak start' "$W/serial.log" 2>/dev/null; then
+    if [[ -z $started ]] && grep -aqE '\[ND[0-9]+:igc\] soak start' "$W/serial.log" 2>/dev/null; then
         started=$SECONDS; next=$((SECONDS + EVERY))
     fi
     if [[ -n $started ]] && (( SECONDS >= next )) && (( SECONDS - started < SOAK - EVERY / 2 )); then
@@ -73,11 +73,11 @@ for l in open(sys.argv[1]):
     elif " error " in l: err += 1; print("ERR", l.strip())
 print(f"peer conns_ok={ok} bad={bad} errors={err}")
 PY
-grep -a '\[I226\] \(soak\|TEST\|FAIL\|warn\|link\)' "$W/serial.log" | sort | uniq -c | sort -rn | head -12
+grep -aE '\[I226\] (FAIL|warn|link)|\[ND[0-9]+:igc\] (soak|TEST|FAIL|warn|driver rx)' "$W/serial.log" | sort | uniq -c | sort -rn | head -12
 tail -1 "$W/peer-check.txt"; cat "$W/flaps.log" 2>/dev/null | tr '\n' ' '; echo
 tail -1 "$W/model.log"
 v=FAIL
-if grep -aq '\[I226\] TEST PASS' "$W/serial.log" && grep -q 'bad=0 errors=0' "$W/peer-check.txt" \
+if grep -aqE '\[ND[0-9]+:igc\] TEST PASS' "$W/serial.log" && grep -q 'bad=0 errors=0' "$W/peer-check.txt" \
    && ! grep -aq 'KERNEL PANIC' "$W/serial.log" && ! grep -q 'lint=[1-9]' "$W/model.log"; then
     sd=$(grep -aoE 'soak done secs=[0-9]+ conns=[0-9]+ fails=0' "$W/serial.log")
     [[ -n $sd ]] && (( flaps >= 1 || EVERY >= SOAK )) && v=PASS

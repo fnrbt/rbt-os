@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# CLANG and WASM_LD may point at an isolated LLVM toolchain. RBTC is
+# inherited by the existing box builder. No C library or WASI SDK required.
+set -euo pipefail
+if (( $# > 2 )) || [[ ${1:-} == --* && ( $# != 1 || ( $1 != --generate && $1 != --app ) ) ]]; then
+    echo 'usage: test.sh [FOLD.rbx [BLEND.rbx]] | --generate | --app' >&2
+    exit 2
+fi
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+ld=$(command -v "${WASM_LD:-wasm-ld}") || { echo 'set WASM_LD to wasm-ld' >&2; exit 1; }
+compile() {
+    local entry=$1; shift
+    "${CLANG:-clang}" --target=wasm32 -ffreestanding -nostdlib -O2 -fuse-ld="$ld" \
+        -Wl,--no-entry,--strip-all,--stack-first,-z,stack-size=0,--export="$entry" \
+        "$@" "$here/$entry.c" -o "$work/$entry.wasm"
+}
+compile lights
+compile lamp
+if [[ ${1:-} == --app ]]; then
+    node "$here/test-app.mjs" "$work"
+    exit
+fi
+# Address zero is the first byte of Wasm memory, not a null dereference.
+compile composite -fno-delete-null-pointer-checks -Wl,--initial-memory=65536,--max-memory=65536
+if [[ ${1:-} == --generate ]]; then
+    # Unlike the scalar RBX ABI, these modules are linked with explicit hosts.
+    node "$here/lower.mjs" --linear "$work/composite.wasm" > "$work/WasmMemory.fs"
+    for entry in lights lamp; do
+        node "$here/lower.mjs" --kernel "${entry^}" "$work/$entry.wasm" > "$work/Wasm${entry^}.fs"
+    done
+    for source in "$work"/Wasm*.fs; do
+        dest="$here/../boxes/${source##*/}"
+        [[ -f $dest ]] && cmp -s "$source" "$dest" || cp "$source" "$dest"
+    done
+    exit
+fi
+fold=${1:-$here/../../.cache/import/fold.rbx}
+blend=${2:-$(dirname "$fold")/wasm-blend.rbx}
+if [[ $fold == "$blend" || $fold -ef $blend ]]; then echo 'expected distinct output paths' >&2; exit 2; fi
+compile fold
+compile blend
+node "$here/test.mjs" "$work"
+node "$here/test-app.mjs" "$work"
+mkdir -p "$(dirname "$fold")" "$(dirname "$blend")"
+bash "$here/build.sh" "$fold" "$work/fold.wasm"
+bash "$here/build.sh" "$blend" "$work/blend.wasm"
+echo "Packaged $fold and $blend"
+# Reuse the renderer probe, with fold still in the optional sample slot.
+printf 'OS_KVM_BOX=%q OS_KVM_BOX_WASM=%q bash scripts/test_box.sh\n' "$blend" "$fold"

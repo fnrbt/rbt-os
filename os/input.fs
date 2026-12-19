@@ -23,14 +23,8 @@ module Input
 //   5 SYN  end of one device report; value = contact count (touch), else 0
 //   6 MSC  code 5 = MSC_TIMESTAMP (device scan time)
 //   7 SW   code 0 = SW_LID, value 1 closed / 0 open
-// dev = inputDevRegister id.
-//
-//   inputDevRegister kind maxX maxY resX resY maxContacts -> dev (1..15)
-//   inputSubscribe kindMask -> ring (bit 1 <<< kind); subscribe before the
-//       producers start and hand the ring to the consumer proc
-//   inputPost kind dev code value     any proc, any CPU
-//   inputRead ring ev timeoutTsc -> 1 (ev.[0] w0, ev.[1] value, ev.[2] tsc) | 0
-// A full ring drops the whole event and counts it (inputDropped ring).
+// Device ids are informational and are assigned by composition, not authority.
+// inputRead fills one event and returns 1, -1 on timeout or -2 on disconnect.
 // ============================================================================
 
 let INPUT_KEY = 1
@@ -57,172 +51,113 @@ let inputKind (w0: int) = (w0 >>> 24) &&& 0xFF
 let inputDev (w0: int) = (w0 >>> 16) &&& 0xFF
 let inputCode (w0: int) = w0 &&& 0xFFFF
 
-// --- device registry: kind (1 touchpad, 2 touchscreen, 3 mouse, 4 keyboard, 5 platform buttons),
-// maxX, maxY, resX, resY (units/mm), maxContacts
-let inputDevInfo : int[] = Array.zeroCreate 96
-let mutable inputDevCount = 0
+// USB HID keyboard-page usage -> Linux evdev KEY_*; zero means unmapped.
+[<Immutable>]
+let private inputEvdevKeys = [|
+    0; 0; 0; 0; 30; 48; 46; 32; 18; 33; 34; 35; 23; 36; 37; 38
+    50; 49; 24; 25; 16; 19; 31; 20; 22; 47; 17; 45; 21; 44; 2; 3
+    4; 5; 6; 7; 8; 9; 10; 11; 28; 1; 14; 15; 57; 12; 13; 26
+    27; 43; 43; 39; 40; 41; 51; 52; 53; 58; 59; 60; 61; 62; 63; 64
+    65; 66; 67; 68; 87; 88; 99; 70; 119; 110; 102; 104; 111; 107; 109; 106
+    105; 108; 103; 69; 98; 55; 74; 78; 96; 79; 80; 81; 75; 76; 77; 71
+    72; 73; 82; 83; 86; 127; 116; 117; 183; 184; 185; 186; 187; 188; 189; 190
+    191; 192; 193; 194; 0; 0; 0; 0; 0; 0; 0; 0; 0; 113; 115; 114
+|]
+[<Immutable>]
+let private inputEvdevMods = [| 29; 42; 56; 125; 97; 54; 100; 126 |]
 
-// --- subscribers (module-level arrays: kernel boot heap, shared by all procs)
-let inputSubMax = 16
-let inputSubRing : int[] = Array.zeroCreate 16
-let inputSubMask : int[] = Array.zeroCreate 16
-let inputSubDrops : int[] = Array.zeroCreate 16
-let mutable inputSubCount = 0
-let inputLockCell : int[] = Array.zeroCreate 1
-let inputLockAddr () = objAddr inputLockCell + 16
+let inputEvdevKey (usage: int) =
+    if usage >= 0 && usage < inputEvdevKeys.Length then inputEvdevKeys.[usage]
+    elif usage >= 0xE0 && usage <= 0xE7 then inputEvdevMods.[usage - 0xE0]
+    elif usage = 0x0CE2 then 113
+    elif usage = 0x0CE9 then 115
+    elif usage = 0x0CEA then 114
+    else 0
 
-let inputEvLock () =
-    let lk = inputLockAddr ()
-    while cpuXchg64 lk 1 <> 0 do
-        cpuPause ()
-let inputEvUnlock () =
-    ptrWrite64 (inputLockAddr ()) 0
-    cpuMfence ()
+// One producer and one consumer per channel; four words per event.
+let inputNoSend = 0L<sendendpoint>
+let inputNoRecv = 0L<recvendpoint>
 
-let inputDevRegister (kind: int) (maxX: int) (maxY: int) (resX: int) (resY: int) (maxContacts: int) =
-    inputEvLock ()
-    let id = inputDevCount + 1
-    let r =
-        if id < 16 then
-            let b = id * 6
-            inputDevInfo.[b] <- kind
-            inputDevInfo.[b + 1] <- maxX
-            inputDevInfo.[b + 2] <- maxY
-            inputDevInfo.[b + 3] <- resX
-            inputDevInfo.[b + 4] <- resY
-            inputDevInfo.[b + 5] <- maxContacts
-            inputDevCount <- id
-            id
-        else 0
-    inputEvUnlock ()
-    r
+let inputOpen () =
+    let struct (ctl, tx, rx) = endpointCreate 1024
+    if ctl = 0L<endpointctl> then kernelPanic "input endpoint allocation"
+    struct (tx, rx)
 
-// 256 events per consumer
-let inputRingWords = 1024
-
-let inputSubscribe (kindMask: int) =
-    let rb = ringCreate inputRingWords
-    if rb = 0 then 0
+let inputMoveSend tx owner =
+    if tx = inputNoSend then tx
     else
-        inputEvLock ()
-        let i = inputSubCount
-        let r =
-            if i < inputSubMax then
-                inputSubRing.[i] <- rb
-                inputSubMask.[i] <- kindMask
-                inputSubDrops.[i] <- 0
-                inputSubCount <- i + 1
-                rb
-            else 0
-        inputEvUnlock ()
-        r
+        let moved = endpointMoveSend tx owner false
+        if moved = inputNoSend then kernelPanic "input sender wiring"
+        moved
 
-let inputDropped (rb: int) =
-    let mutable d = 0
-    let mutable i = 0
-    while i < inputSubCount do
-        if inputSubRing.[i] = rb then d <- inputSubDrops.[i]
-        i <- i + 1
-    d
+let inputMoveRecv rx owner =
+    let moved = endpointMoveRecv rx owner false
+    if moved = inputNoRecv then kernelPanic "input receiver wiring"
+    moved
 
-let inputDroppedAll () =
-    let mutable d = 0
-    let mutable i = 0
-    while i < inputSubCount do
-        d <- d + inputSubDrops.[i]
-        i <- i + 1
-    d
+let private inputHeader kind dev code =
+    (kind <<< 24) ||| ((dev &&& 0xFF) <<< 16) ||| (code &&& 0xFFFF)
 
-// ring layout (ipc.fs): +0 head, +4 tail, +8 cap, +12 waiter pid, +16 32-bit slots
-// cap is a power of two >= 8, so a 4-word event never straddles the wrap
-let inputRingPut (rb: int) (w0: int) (v: int) (tsc: int) =
-    let head = ptrRead32 rb
-    let tail = ptrRead32 (rb + 4)
-    let cap = ptrRead32 (rb + 8)
-    let mask = cap - 1
-    let used = (head - tail) &&& mask
-    if cap - 1 - used < 4 then 0
-    else
-        ptrWrite32 (rb + 16 + head * 4) w0
-        ptrWrite32 (rb + 16 + ((head + 1) &&& mask) * 4) v
-        ptrWrite32 (rb + 16 + ((head + 2) &&& mask) * 4) (tsc &&& 0xFFFFFFFF)
-        ptrWrite32 (rb + 16 + ((head + 3) &&& mask) * 4) ((tsc >>> 16) >>> 16)
-        cpuMfence ()
-        ptrWrite32 rb ((head + 4) &&& mask)
-        1
+let private inputTrySendAt tx header value (stamp: int64<tsc>) =
+    endpointTrySend4 tx header value (sx32 (int64 stamp)) (sx32 (int64 stamp >>> 32))
 
-// wake the ring's reader the way ringTryWriteWake does (SLEEPING -> READY
-// under schedLock only)
-let inputWake (rb: int) =
-    let waiter = ptrRead32 (rb + 12)
-    if waiter > 0 then
-        ptrWrite32 (rb + 12) 0
-        spinLock schedLock
-        if ptrRead64 (procDesc waiter + procState) = PROC_SLEEPING then
-            ptrWrite64 (procDesc waiter + procState) PROC_READY
-        spinUnlock schedLock
+let inputSendAt tx header value stamp =
+    if tx <> inputNoSend then inputTrySendAt tx header value stamp |> ignore
 
-// Producer backpressure: a burst producer (a touchpad draining a backlog of
-// reports) yields while some frame consumer's ring (subscribed to SYN) has
-// room for less than about two frames (32 events, or half of a small
-// ring), so the consumer runs before events have to be dropped.  No yields in
-// the steady state; rings that never see SYN (key/switch-only consumers) are
-// not looked at.  Bounded: a stalled consumer delays the producer by at most
-// 32 yields per call, after which events drop (and are counted) as before.
-let inputLowRoom = 128            // ring words (32 events)
+let inputSend tx kind dev code value =
+    if tx <> inputNoSend then inputTrySendAt tx (inputHeader kind dev code) value (cycles ()) |> ignore
 
-let inputTight () =
-    let mutable tight = 0
-    let mutable i = 0
-    while i < inputSubCount do
-        if (inputSubMask.[i] &&& (1 <<< INPUT_SYN)) <> 0 then
-            let rb = inputSubRing.[i]
-            let cap = ptrRead32 (rb + 8)
-            let used = (ptrRead32 rb - ptrRead32 (rb + 4)) &&& (cap - 1)
-            let low = if cap / 2 < inputLowRoom then cap / 2 else inputLowRoom
-            if cap - 1 - used < low then tight <- 1
-        i <- i + 1
-    tight
+let inputSendKey tx dev usage pressed =
+    inputSend tx INPUT_KEY dev usage pressed
+    inputSend tx INPUT_SYN dev 0 0
 
-let inputBackoff () =
-    let mutable g = 0
-    while g < 32 && inputTight () = 1 do
+[<Struct>]
+type InputOutputs = { Monitor: SendEndpoint; Desktop: SendEndpoint }
+
+let inputMoveOutputs (ports: InputOutputs) owner =
+    { Monitor = inputMoveSend ports.Monitor owner; Desktop = inputMoveSend ports.Desktop owner }
+
+// The desktop receives the native desktop protocol, not multitouch slots or
+// lid-switch notifications. The owning driver chooses whether to wire it.
+let inputPublish (ports: InputOutputs) kind dev code value =
+    let header = inputHeader kind dev code
+    let stamp = cycles ()
+    let monitor =
+        if ports.Monitor <> inputNoSend && inputTrySendAt ports.Monitor header value stamp = 0 then 1 else 0
+    let desktop =
+        if ports.Desktop <> inputNoSend &&
+           (kind = INPUT_KEY || kind = INPUT_REL || kind = INPUT_BTN || kind = INPUT_SYN) &&
+           inputTrySendAt ports.Desktop header value stamp = 0 then 1 else 0
+    monitor + desktop
+
+// A pending burst can yield to the two consumers this driver is wired to.
+// Disconnected destinations report a negative room count and never delay it.
+let inputBackoff (ports: InputOutputs) =
+    let tight tx =
+        if tx = inputNoSend then false
+        else
+            let room = endpointSendRoom tx
+            room >= 0 && room < 128
+    let mutable tries = 0
+    while tries < 32 && (tight ports.Monitor || tight ports.Desktop) do
         yield_ ()
-        g <- g + 1
+        tries <- tries + 1
 
-let inputPost (kind: int) (dev: int) (code: int) (value: int) =
-    let w0 = ((kind &&& 0xFF) <<< 24) ||| ((dev &&& 0xFF) <<< 16) ||| (code &&& 0xFFFF)
-    let tsc = cpuRdtsc ()
-    let bit = 1 <<< kind
-    let mutable woke = 0
-    inputEvLock ()
-    let n = inputSubCount
-    let mutable i = 0
-    while i < n do
-        if (inputSubMask.[i] &&& bit) <> 0 then
-            if inputRingPut inputSubRing.[i] w0 value tsc = 1 then woke <- woke ||| (1 <<< i)
-            else inputSubDrops.[i] <- inputSubDrops.[i] + 1
-        i <- i + 1
-    inputEvUnlock ()
-    i <- 0
-    while i < n do
-        if ((woke >>> i) &&& 1) <> 0 then inputWake inputSubRing.[i]
-        i <- i + 1
+let inputStamp lo hi =
+    ((u32ToI64 hi <<< 32) ||| u32ToI64 lo) * 1L<tsc>
 
-// 32-bit ring word -> signed
-let inputS32 (v: int) =
-    let u = v &&& 0xFFFFFFFF
-    if u > 0x7FFFFFFF then u - 0x7FFFFFFF - 0x7FFFFFFF - 2 else u
+type InputEvent =
+    { mutable Header: int
+      mutable Value: int
+      mutable Timestamp: int64<tsc> }
 
-let inputRead (rb: int) (ev: int[]) (timeoutTsc: int) =
-    let w0 = sync (Recv rb) timeoutTsc
-    if w0 = NOT_READY then 0
+let inputRead rx (ev: InputEvent) (deadline: Deadline) =
+    let header = syncUntil (endpointRecvEvent rx) deadline
+    if header < 0 then header
     else
-        // the other three words were published together with w0
-        let v = ringTryRead rb
-        let lo = ringTryRead rb
-        let hi = ringTryRead rb
-        ev.[0] <- w0
-        ev.[1] <- inputS32 v
-        ev.[2] <- ((hi &&& 0xFFFFFFFF) <<< 16 <<< 16) ||| (lo &&& 0xFFFFFFFF)
-        1
+        let struct (status, value, lo, hi) = endpointTryRead3 rx
+        if status = 1 then
+            ev.Header <- header
+            ev.Value <- value
+            ev.Timestamp <- inputStamp lo hi
+        status

@@ -1,0 +1,5 @@
+# ReactOS 57f246028d7c0d0c4d31742f81d1becc991ff727
+0176843fc861033171c035d739878b6a09954705c665297ded83514cf04da2b0  subsystems/csr/csrlib/connect.c
+a52a0be79ee0066afbf4811dd34d77422098cce8fac13f2652b60dd0b63f6563  subsystems/csr/csrlib/capture.c
+9800fb92f1e2f286c2586890b66f6d8b21db99497d4a8b2f9e23d68224989615  sdk/include/reactos/subsys/csr/csrmsg.h
+9285a7f3303331e8bcedac0e952a356bc371c8b06792689a47a479b6653f08c7  sdk/include/ndk/lpctypes.h

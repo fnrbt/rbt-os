@@ -7,9 +7,7 @@ module Units
 // units": a number with a dimension carries its unit; drivers never multiply
 // by 4096/512/1000 themselves, they call a conversion here.
 //
-// Units are erased at compile time (zero cost) under fsc and rbt. fsc note
-// (5c60d58c): arithmetic directly on measured values aborts fsc-compiled code,
-// so every conversion strips the unit, computes, and re-tags (x * 1L<u>).
+// Units are erased at compile time (zero cost).
 // Interface and rationale: docs/handoff/RC/layer/v1/units.fsi.
 // ============================================================================
 
@@ -25,6 +23,7 @@ module Units
 [<Measure>] type ms
 [<Measure>] type tsc        // CPU timestamp ticks: time.fs and profiling only
 [<Measure>] type hz
+[<Measure>] type mhz
 // ---- hardware positions ----
 [<Measure>] type regoff     // byte offset of a register inside a register block
 [<Measure>] type ioport     // x86 I/O port number
@@ -59,10 +58,8 @@ let nsToUsCeil (n: int64<ns>) : int64<us> = ((int64 n + 999L) / 1000L) * 1L<us>
 let hzPeriodUs (f: int<hz>) : int64<us> = (1000000L / int64 (int f)) * 1L<us>
 
 // ---- 32-bit register / wire words ----
-// Defined arithmetically (decimal constants, masks on int64) so fsc (64-bit
-// int; a 32-bit register read comes back zero-extended) and int32 (rbt, fsc
-// --int32) give the same results. Canonical form of a 32-bit word held in an
-// int: its low 32 bits, sign-extended.
+// Canonical form of a 32-bit word held in an int: its low 32 bits,
+// sign-extended.
 /// Low 32 bits of x, sign-extended: the canonical int form of a 32-bit word.
 let sx32 (x: int64) : int =
     let lo = x &&& 4294967295L

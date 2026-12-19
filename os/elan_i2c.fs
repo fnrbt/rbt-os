@@ -23,57 +23,88 @@ module ElanI2c
 // data x = (b0 & 0xF0) << 4 | b1, y = max_y - ((b0 & 0x0F) << 8 | b2).
 // Fingers map to MT slots 0..4 one to one (tracking id = finger index); a
 // finger going invalid is posted as a lift at its last position.
+// Reports are read from the shared DesignWare driver's KPtr transfer buffer.
 // ============================================================================
 
-let mutable elanProduct = 0
-let mutable elanPattern = 0
-let mutable elanFw = 0
-let mutable elanIc = 0
-let mutable elanSm = 0
-let mutable elanIap = 0
-let mutable elanClickpad = 0
-let mutable elanMaxX = 0
-let mutable elanMaxY = 0
-let mutable elanRes = 0
-let mutable elanXTr = 0
-let mutable elanYTr = 0
-let mutable elanVendor = 0
-let mutable elanDev = 0
-let mutable elanFrames = 0
-let mutable elanEmpty = 0
-let mutable elanOther = 0
-let mutable elanErrors = 0
-let elanDown : int[] = Array.zeroCreate 5
-let elanLastX : int[] = Array.zeroCreate 5
-let elanLastY : int[] = Array.zeroCreate 5
+type ElanState =
+    { Device: TouchpadDevice
+      mutable Product: int
+      mutable Pattern: int
+      mutable Firmware: int
+      mutable Ic: int
+      mutable Sample: int
+      mutable Iap: int
+      mutable Clickpad: int
+      mutable MaxX: int
+      mutable MaxY: int
+      mutable Resolution: int
+      mutable TracesX: int
+      mutable TracesY: int
+      mutable Vendor: int
+      Outputs: InputOutputs
+      mutable InputDrops: int
+      mutable Frames: int
+      mutable Empty: int
+      mutable OtherReports: int
+      mutable Errors: int
+      Down: int[]
+      LastX: int[]
+      LastY: int[] }
+
+let private elanState (d: TouchpadDevice) outputs : ElanState =
+    { Device = d
+      Product = 0
+      Pattern = 0
+      Firmware = 0
+      Ic = 0
+      Sample = 0
+      Iap = 0
+      Clickpad = 0
+      MaxX = 0
+      MaxY = 0
+      Resolution = 0
+      TracesX = 0
+      TracesY = 0
+      Vendor = 0
+      Outputs = outputs
+      InputDrops = 0
+      Frames = 0
+      Empty = 0
+      OtherReports = 0
+      Errors = 0
+      Down = Array.zeroCreate 5
+      LastX = Array.zeroCreate 5
+      LastY = Array.zeroCreate 5 }
 
 // register write: [reg lo, reg hi, val lo, val hi]
-let elanW (reg: int) (v: int) =
-    i2cWBuf.[0] <- reg &&& 0xFF
-    i2cWBuf.[1] <- (reg >>> 8) &&& 0xFF
-    i2cWBuf.[2] <- v &&& 0xFF
-    i2cWBuf.[3] <- (v >>> 8) &&& 0xFF
-    let r = i2cXfer tpdAddr 4 0
-    if r <> 0 then elanErrors <- elanErrors + 1
+let elanW (s: ElanState) (reg: int) (v: int) =
+    let ctl = s.Device.Controller
+    let w = ctl.WriteBuffer
+    w.[0] <- reg &&& 0xFF
+    w.[1] <- (reg >>> 8) &&& 0xFF
+    w.[2] <- v &&& 0xFF
+    w.[3] <- (v >>> 8) &&& 0xFF
+    let r = i2cXfer ctl s.Device.Config.Address 4<bytes> 0<bytes>
+    if r <> 0 then s.Errors <- s.Errors + 1
     r
 
-// register read (2 bytes into i2cRBuf); 0 = ok
-let elanR (reg: int) =
-    let r = hidRegRead reg 2
-    if r <> 0 then elanErrors <- elanErrors + 1
+// register read (2 bytes into s.Device.Controller.ReadBuffer); 0 = ok
+let elanR (s: ElanState) (reg: int) =
+    let r = i2cReadRegister s.Device.Controller s.Device.Config.Address reg 2<bytes>
+    if r <> 0 then s.Errors <- s.Errors + 1
     r
 
-let elanB0 () = ptrRead8 i2cRBuf
-let elanB1 () = ptrRead8 (i2cRBuf + 1)
+let elanB0 (s: ElanState) = kRd8 s.Device.Controller.ReadBuffer 0<bytes>
+let elanB1 (s: ElanState) = kRd8 s.Device.Controller.ReadBuffer 1<bytes>
 
 // reset, the 00 00 acknowledgement (with its interrupt), the descriptors
-let elanReset () =
-    tpdUnmask ()
-    let r = elanW 0x0005 0x0100
-    let w = tpdWaitIrq 300
-    let a = i2cXfer tpdAddr 0 2
-    let ack = if a = 0 && rd16 i2cRBuf = 0 then 1 else 0
-    tpdIrqDone ()
+let elanReset (s: ElanState) =
+    tpdUnmask s.Device
+    let r = elanW s 0x0005 0x0100
+    let w = tpdWaitIrq s.Device 300L<ms>
+    let a = i2cXfer s.Device.Controller s.Device.Config.Address 0<bytes> 2<bytes>
+    let ack = if a = 0 && kRd16 s.Device.Controller.ReadBuffer 0<bytes> = 0 then 1 else 0
+    tpdIrqDone s.Device
     putS "[ELAN] reset: cmd="
     putd r
     putS " irq="
@@ -83,172 +114,170 @@ let elanReset () =
     nl ()
     ack
 
-let elanDescriptors () =
-    let d = hidRegRead 0x0001 30
-    let ok = if d = 0 && rd16 i2cRBuf = 30 then 1 else 0
-    if ok = 1 then elanVendor <- rd16 (i2cRBuf + 20)
-    let rdl = if ok = 1 then rd16 (i2cRBuf + 4) else 0
-    let r = hidRegRead 0x0002 158
+let elanDescriptors (s: ElanState) =
+    let d = i2cReadRegister s.Device.Controller s.Device.Config.Address 0x0001 30<bytes>
+    let ok = if d = 0 && kRd16 s.Device.Controller.ReadBuffer 0<bytes> = 30 then 1 else 0
+    if ok = 1 then s.Vendor <- kRd16 s.Device.Controller.ReadBuffer 20<bytes>
+    let rdl = if ok = 1 then kRd16 s.Device.Controller.ReadBuffer 4<bytes> else 0
+    let r = i2cReadRegister s.Device.Controller s.Device.Config.Address 0x0002 158<bytes>
     putS "[ELAN] descriptors: device="
     if ok = 1 then putS "ok" else putS "BAD"
     putS " vendor="
-    putx16 elanVendor
+    putx16 s.Vendor
     putS " report-desc="
     putd rdl
     if r = 0 then putS " read" else putS " FAILED"
     nl ()
     if ok = 1 && r = 0 then 1 else 0
 
-let elanQueryIds () =
-    if elanR 0x0101 = 0 then elanProduct <- rd16 i2cRBuf
-    if elanR 0x0100 = 0 then elanPattern <- (if rd16 i2cRBuf = 0xFFFF then 0 else elanB1 ())
-    if elanR 0x0102 = 0 then elanFw <- elanB0 ()
-    if elanR 0x0103 = 0 then elanIc <- (elanB0 () <<< 8) ||| elanB1 ()
-    if elanR 0x0104 = 0 then
-        elanSm <- elanB1 ()
-        elanClickpad <- (elanB0 () >>> 4) &&& 1
-    if elanR 0x0110 = 0 then elanIap <- elanB1 ()
+let elanQueryIds (s: ElanState) =
+    if elanR s 0x0101 = 0 then s.Product <- kRd16 s.Device.Controller.ReadBuffer 0<bytes>
+    if elanR s 0x0100 = 0 then s.Pattern <- (if kRd16 s.Device.Controller.ReadBuffer 0<bytes> = 0xFFFF then 0 else elanB1 s)
+    if elanR s 0x0102 = 0 then s.Firmware <- elanB0 s
+    if elanR s 0x0103 = 0 then s.Ic <- (elanB0 s <<< 8) ||| elanB1 s
+    if elanR s 0x0104 = 0 then
+        s.Sample <- elanB1 s
+        s.Clickpad <- (elanB0 s >>> 4) &&& 1
+    if elanR s 0x0110 = 0 then s.Iap <- elanB1 s
 
-let elanQueryGeometry () =
-    if elanR 0x0106 = 0 then elanMaxX <- rd16 i2cRBuf &&& 0x0FFF
-    if elanR 0x0107 = 0 then elanMaxY <- rd16 i2cRBuf &&& 0x0FFF
-    if elanR 0x0105 = 0 then
-        elanXTr <- elanB0 ()
-        elanYTr <- elanB1 ()
-    if elanR 0x0108 = 0 then
-        let v = elanB0 ()
+let elanQueryGeometry (s: ElanState) =
+    if elanR s 0x0106 = 0 then s.MaxX <- kRd16 s.Device.Controller.ReadBuffer 0<bytes> &&& 0x0FFF
+    if elanR s 0x0107 = 0 then s.MaxY <- kRd16 s.Device.Controller.ReadBuffer 0<bytes> &&& 0x0FFF
+    if elanR s 0x0105 = 0 then
+        s.TracesX <- elanB0 s
+        s.TracesY <- elanB1 s
+    if elanR s 0x0108 = 0 then
+        let v = elanB0 s
         let sv = if v >= 128 then v - 256 else v
-        let dpi = if elanPattern <= 1 then sv * 10 + 790 else (sv + 3) * 100
-        elanRes <- dpi * 10 / 254
+        let dpi = if s.Pattern <= 1 then sv * 10 + 790 else (sv + 3) * 100
+        s.Resolution <- dpi * 10 / 254
 
-let elanPrintIds () =
+let elanPrintIds (s: ElanState) =
     putS "[ELAN] Module ID: 0x"
-    putx16 elanProduct
+    putx16 s.Product
     putS " Firmware: 0x"
-    putx16 elanFw
+    putx16 s.Firmware
     putS " Sample: 0x"
-    putx16 elanSm
+    putx16 s.Sample
     putS " IAP: 0x"
-    putx16 elanIap
+    putx16 s.Iap
     putS " ic-type=0x"
-    putx16 elanIc
+    putx16 s.Ic
     putS " pattern="
-    putd elanPattern
+    putd s.Pattern
     putS " clickpad="
-    putd elanClickpad
+    putd s.Clickpad
     nl ()
     putS "[ELAN] geometry: x-max="
-    putd elanMaxX
+    putd s.MaxX
     putS " y-max="
-    putd elanMaxY
+    putd s.MaxY
     putS " traces="
-    putd elanXTr
+    putd s.TracesX
     putc 120
-    putd elanYTr
+    putd s.TracesY
     putS " res="
-    putd elanRes
+    putd s.Resolution
     nl ()
 
-// 1 = up and in absolute mode
-let elanInit () =
-    tpdIrqSetup ()
-    if elanReset () = 0 then 0
-    elif elanDescriptors () = 0 then 0
+// Return the native protocol state once the pad is in absolute mode.
+let elanInit (d: TouchpadDevice) outputs =
+    let s = elanState d outputs
+    tpdIrqSetup d
+    if elanReset s = 0 then None
+    elif elanDescriptors s = 0 then None
     else
-        elanQueryIds ()
-        elanQueryGeometry ()
-        elanPrintIds ()
-        let m = elanW 0x0300 0x0001
-        let w = elanW 0x0005 0x0800
-        elanDev <- inputDevRegister 1 elanMaxX elanMaxY elanRes elanRes 5
+        elanQueryIds s
+        elanQueryGeometry s
+        elanPrintIds s
+        let m = elanW s 0x0300 0x0001
+        let w = elanW s 0x0005 0x0800
         putS "[ELAN] absolute mode="
         putd m
         putS " wake="
         putd w
-        putS "; touchpad registered as input device "
-        putd elanDev
-        putS " max-contacts=5"
+        putS "; touchpad registered as input device 5 max-contacts=5"
         nl ()
-        if m = 0 && w = 0 && elanMaxX > 0 && elanMaxY > 0 then 1 else 0
+        if m = 0 && w = 0 && s.MaxX > 0 && s.MaxY > 0 then Some s else None
 
-let elanFinger (rep: int) (i: int) (off: int) =
-    let b0 = ptrRead8 (rep + off)
-    let x = ((b0 &&& 0xF0) <<< 4) ||| ptrRead8 (rep + off + 1)
-    let y = elanMaxY - (((b0 &&& 0x0F) <<< 8) ||| ptrRead8 (rep + off + 2))
-    inputPost INPUT_ABS elanDev ABS_MT_SLOT i
-    inputPost INPUT_ABS elanDev ABS_MT_TRACKING_ID i
-    inputPost INPUT_ABS elanDev ABS_MT_POSITION_X x
-    inputPost INPUT_ABS elanDev ABS_MT_POSITION_Y y
-    inputPost INPUT_ABS elanDev ABS_MT_TOOL_TYPE MT_TOOL_FINGER
-    elanDown.[i] <- 1
-    elanLastX.[i] <- x
-    elanLastY.[i] <- y
+let elanFinger (s: ElanState) (rep: KPtr) (i: int) (off: int<bytes>) =
+    let b0 = kRd8 rep off
+    let x = ((b0 &&& 0xF0) <<< 4) ||| kRd8 rep (off + 1<bytes>)
+    let y = s.MaxY - (((b0 &&& 0x0F) <<< 8) ||| kRd8 rep (off + 2<bytes>))
+    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_SLOT i)
+    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_TRACKING_ID i)
+    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_POSITION_X x)
+    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_POSITION_Y y)
+    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_TOOL_TYPE MT_TOOL_FINGER)
+    s.Down.[i] <- 1
+    s.LastX.[i] <- x
+    s.LastY.[i] <- y
 
-let elanLift (i: int) =
-    inputPost INPUT_ABS elanDev ABS_MT_SLOT i
-    inputPost INPUT_ABS elanDev ABS_MT_TRACKING_ID (-1)
-    inputPost INPUT_ABS elanDev ABS_MT_POSITION_X elanLastX.[i]
-    inputPost INPUT_ABS elanDev ABS_MT_POSITION_Y elanLastY.[i]
-    elanDown.[i] <- 0
+let elanLift (s: ElanState) (i: int) =
+    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_SLOT i)
+    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_TRACKING_ID (-1))
+    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_POSITION_X s.LastX.[i])
+    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_POSITION_Y s.LastY.[i])
+    s.Down.[i] <- 0
 
-let elanReport (rep: int) =
-    let tp = ptrRead8 (rep + 3)
-    let mutable off = 4
+let elanReport (s: ElanState) (rep: KPtr) =
+    let tp = kRd8 rep 3<bytes>
+    let mutable off = 4<bytes>
     let mutable n = 0
     let mutable i = 0
     while i < 5 do
         if ((tp >>> (3 + i)) &&& 1) = 1 then
-            elanFinger rep i off
-            off <- off + 5
+            elanFinger s rep i off
+            off <- off + 5<bytes>
             n <- n + 1
-        elif elanDown.[i] = 1 then elanLift i
+        elif s.Down.[i] = 1 then elanLift s i
         i <- i + 1
-    inputPost INPUT_BTN elanDev 0 (tp &&& 1)
-    inputPost INPUT_SYN elanDev 0 n
-    elanFrames <- elanFrames + 1
+    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_BTN 5 0 (tp &&& 1))
+    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_SYN 5 0 n)
+    s.Frames <- s.Frames + 1
 
 // one report: 1 = got one, 0 = nothing pending, -1 = I2C error
-let elanReadReport () =
-    let r = i2cXfer tpdAddr 0 34
+let elanReadReport (s: ElanState) =
+    let r = i2cXfer s.Device.Controller s.Device.Config.Address 0<bytes> 34<bytes>
     if r <> 0 then
-        elanErrors <- elanErrors + 1
+        s.Errors <- s.Errors + 1
         -1
-    elif ptrRead8 (i2cRBuf + 2) = 0x5D && ptrRead8 i2cRBuf = 34 then
-        elanReport i2cRBuf
+    elif kRd8 s.Device.Controller.ReadBuffer 2<bytes> = 0x5D && kRd8 s.Device.Controller.ReadBuffer 0<bytes> = 34 then
+        elanReport s s.Device.Controller.ReadBuffer
         1
-    elif rd16 i2cRBuf = 0 && ptrRead8 (i2cRBuf + 2) = 0 then
-        elanEmpty <- elanEmpty + 1
+    elif kRd16 s.Device.Controller.ReadBuffer 0<bytes> = 0 && kRd8 s.Device.Controller.ReadBuffer 2<bytes> = 0 then
+        s.Empty <- s.Empty + 1
         0
     else
-        elanOther <- elanOther + 1
+        s.OtherReports <- s.OtherReports + 1
         1
 
-let elanDrain () =
+let elanDrain (s: ElanState) =
     let mutable more = 1
     let mutable g = 0
     while more = 1 && g < 16 do
-        inputBackoff ()
-        more <- elanReadReport ()
+        inputBackoff s.Outputs
+        more <- elanReadReport s
         g <- g + 1
-    tpdIrqDone ()
+    tpdIrqDone s.Device
 
-let elanStatus () =
+let elanStatus (s: ElanState) =
     putS "[ELAN] status: frames="
-    putd elanFrames
+    putd s.Frames
     putS " irqs="
-    putd tpdIrqCount
+    putd s.Device.IrqCount
     putS " empty="
-    putd elanEmpty
+    putd s.Empty
     putS " other-reports="
-    putd elanOther
+    putd s.OtherReports
     putS " errors="
-    putd elanErrors
+    putd s.Errors
     putS " i2c xfers="
-    putd i2cXfers
+    putd s.Device.Controller.Transfers
     putS " aborts="
-    putd i2cAborts
+    putd s.Device.Controller.Aborts
     putS " timeouts="
-    putd i2cTimeouts
+    putd s.Device.Controller.Timeouts
     putS " dropped="
-    putd (inputDroppedAll ())
+    putd s.InputDrops
     nl ()

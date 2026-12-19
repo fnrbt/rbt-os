@@ -10,6 +10,7 @@ Deadline-valued names: bound by let/let mutable/<- from deadlineInUs/deadlineInM
 (or a field/param annotated `: Deadline`). Heuristic by design; exceptions go through RC."""
 import re, sys
 SRC = r'deadline(InUs|InMs|Next|Never)\b'
+LET = r'\blet\s+(?:(?:mutable|private|internal)\s+)*'
 OPS = r'(\+|-(?!>)|\*|/|%|<=|>=|<>|(?<![<-])<(?![-<])|(?<![-<>])>(?!>)|(?<![<>!:=])=(?!=))'
 fails = []
 for path in sys.argv[1:]:
@@ -23,13 +24,18 @@ for path in sys.argv[1:]:
     code = [re.sub(r'"(\\.|[^"\\])*"', '""', l) for l in code]
     names = set()
     for l in code:
-        for m in re.finditer(r'\blet\s+(?:mutable\s+)?([A-Za-z_][A-Za-z0-9_\']*)\s*(?::\s*Deadline\s*)?=\s*' + SRC, l):
+        for m in re.finditer(LET + r'([A-Za-z_][A-Za-z0-9_\']*)\s*(?::\s*Deadline\s*)?=\s*' + SRC, l):
             names.add(m.group(1))
         for m in re.finditer(r'\b([A-Za-z_][A-Za-z0-9_\']*)\s*<-\s*' + SRC, l):
             names.add(m.group(1))
         for m in re.finditer(r'\b([A-Za-z_][A-Za-z0-9_\']*)\s*:\s*Deadline\b', l):
             names.add(m.group(1))
+    record_depth = 0
     for i, l in enumerate(code, 1):
+        # In a record literal the first token on a continuation line or
+        # after a semicolon is another field label, not an equality test.
+        in_record = record_depth > 0
+        record_depth = max(0, record_depth + l.count('{') - l.count('}'))
         if '<deadline>' in l:
             fails.append(f'{path}:{i}: D1 raw <deadline> measure outside time.fs')
         for n in names:
@@ -40,11 +46,12 @@ for path in sys.argv[1:]:
                 fails.append(f'{path}:{i}: D3 compares deadline {n}')
             else:
                 # operand: NAME followed by an operator, or an operator followed by NAME (ignoring `let NAME =`, `NAME <-`)
-                after = re.search(r'(?<![.\w])' + q + r'\s*' + OPS + r'\s*\S', l)
+                # Ignore the binding label, not the expression that follows.
+                field = r'(?:^|[;{])\s*' if in_record else r'\{\s*'
+                rhs = re.sub(r'(?:' + LET + '|' + field + ')' + q + r'\s*(?::\s*\w+\s*)?=(?!=)', ' ', l)
+                after = re.search(r'(?<![.\w])' + q + r'\s*' + OPS + r'\s*\S', rhs)
                 before = re.search(OPS + r'\s*' + q + r'\b', l)
-                if after and re.search(r'\blet\s+(mutable\s+)?' + q + r'\s*(:\s*\w+\s*)?=', l):
-                    after = None
-                if before and re.search(r'(<-|\blet\s+(mutable\s+)?\w+\s*(:\s*\w+\s*)?=)\s*' + q + r'\s*$', l):
+                if before and re.search(r'(<-|' + LET + r'\w+\s*(:\s*\w+\s*)?=)\s*' + q + r'\s*$', l):
                     before = None  # plain copy: x <- d / let e = d
                 if after or before:
                     fails.append(f'{path}:{i}: D3 arithmetic/comparison on deadline {n}')

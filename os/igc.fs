@@ -8,136 +8,98 @@ module Igc
 // Init order follows Linux igc (igc_reset_hw_base, igc_init_hw_base,
 // igc_setup_copper_link, igc_configure_rx/tx, igc_configure_msix).
 //
-// Process model: igcProc is a small GC'd driver process.  Packet data never
-// lives in a GC heap: every frame is a buf (ipc.fs; out-of-heap,
-// ref-counted, named by a handle), allocated only through nicBufAlloc.
-// Hardware holds a reference while a descriptor owns the buf.
-//
-// Process model across procs: processes share nothing but rings and buf
-// handles.  The kernel only creates four rings and spawns the driver
-// (igcProc tx rx ctl st) and its client; the driver probes, resets and
-// owns the device and all igc* state.  Client view:
-//   tx  (client -> driver): frame bufs to send.  The reference moves to the
-//       driver, which releases it when the descriptor completes (DD), so
-//       nobody frees a buffer under DMA.  Keep one (retransmit): bufRetain.
-//   rx  (driver -> client): received frame bufs; the client releases them.
-//   ctl (client -> driver): requests, nicCtl* (nicCtlStats).
-//   st  (driver -> client): status bufs (nicSt* layout): nicStAbsent (no
-//       NIC, driver exits), nicStHello (after init: MAC, irq mode),
-//       nicStLink (every link change), nicStStats (reply to nicCtlStats).
-//       Every status buf is a full snapshot; the client releases it.
-// Frame bufs: nicBufAlloc () (0 = none), nicFrame h (bufAddr + 16),
-// nicFrameLen / nicSetFrameLen (= bufLen / bufSetLen), nicFlags /
-// nicSetFlags (bufAddr + 0):
-//   TX: bit0 = insert IPv4 header checksum, bit1 = insert TCP/UDP checksum
-//       (the stack leaves the pseudo-header sum, incl. length, in the L4
-//       checksum field, as for every Intel NIC)
-//   RX: bit0 = IP checksum checked, bit1 = L4 checksum checked,
-//       bit2 = IP checksum bad, bit3 = L4 checksum bad
+// Process model: igcProc is ONE small GC'd driver process that probes,
+// resets and owns the NIC and all igc* state (nothing here is touched by
+// another proc; the kernel only spawns it, igcBoot).  It talks to the
+// network stack through netdev (os/netdev.fs) only: it creates its own
+// TX/RX/CTL/EVT rings, announces the device with ndDrvRegister, reports
+// link changes (ndDrvLink) and, on ndCtlStats, its counters (ndDrvStats).
+// Packet data never lives in a GC heap: every frame is a netdev buf
+// (ndBufAlloc; flags at +0, frame at ndFrame = +32).  Hardware holds the
+// reference while a descriptor owns the buf.
 // ============================================================================
 
-let nicHeadroom = 16
-
-// Packet buffers are bufs (ipc.fs): out-of-heap, ref-counted, 32-bit handle.
-// One 4 KiB buf per frame (pooled). Layout: [0..3] flags, headroom, frame
-// at +16. bufLen = frame length.
-let nicBufAlloc () = bufAlloc 4096
-let nicBufRelease (h: int) = bufRelease h
-let nicFrame (h: int) = bufAddr h + nicHeadroom
-let nicFrameLen (h: int) = bufLen h
-let nicSetFrameLen (h: int) (n: int) = bufSetLen h n
-let nicFlags (h: int) = ptrRead32 (bufAddr h)
-let nicSetFlags (h: int) (f: int) = ptrWrite32 (bufAddr h) f
-
-// Status buf layout (driver -> client), 64-bit fields
-let nicStKind = 0
-let nicStMac = 8                 // byte 0 in bits 7:0 .. byte 5 in bits 47:40
-let nicStLinkUp = 16
-let nicStMbps = 24
-let nicStLinkDowns = 32
-let nicStTx = 40
-let nicStRx = 48
-let nicStRxDrops = 56
-let nicStIrqs = 64
-let nicStIrqMode = 72            // 2 MSI-X, 1 MSI, 3 INTx, 0 polling
-let nicStLost = 80               // lost interrupts caught by the watchdog
-let nicStBytes = 88
-let nicStAbsent = 0
-let nicStHello = 1
-let nicStLink = 2
-let nicStStats = 3
-// Control ring entries (client -> driver)
-let nicCtlStats = 1
-let nicMacByte (mac: int) (i: int) = (mac >>> (i * 8)) &&& 0xFF
+let igcMacByte (mac: int64) (i: int) = int ((mac >>> (i * 8)) &&& 0xFFL)
+// Offloads the hardware path implements: context descriptor IPv4 header +
+// TCP/UDP checksum, TCP segmentation (TSE), RX checksum status and, with
+// MSI-X, RSS over igcMaxQ RX queues (hash in the write-back).  No VLAN.
+let igcCapsBase = ndCapTxIpCsum ||| ndCapTxL4Csum ||| ndCapTso4 ||| ndCapRxCsum
+let igcMaxQ = 4
 
 // ============================================================================
 // Device state
 // ============================================================================
 
-// Driver-private: everything below is touched only by the driver process.
-let mutable igcTxRing = 0
-let mutable igcRxRing = 0
-let mutable igcCtlRing = 0
-let mutable igcStRing = 0
-let mutable igcMac = 0               // 48-bit, nicStMac layout
-let mutable igcLinkUp = 0
-let mutable igcLinkDowns = 0         // link up -> down transitions seen
-let mutable igcLinkMbps = 0
-let mutable igcFound = 0
-let mutable igcBus = 0
-let mutable igcDev = 0
-let mutable igcFunc = 0
-let mutable igcDevId = 0
-let mutable igcBar = 0
-let mutable igcIrqMode = 0          // 2 = MSI-X, 1 = MSI, 3 = INTx (IOAPIC), 0 = polling
-let mutable igcStubPage = 0
-let mutable igcFlagPage = 0         // +0 queue flag, +16 other flag (WaitFlag words)
-let mutable igcRxDesc = 0
-let mutable igcTxDesc = 0
-let mutable igcRxMap = 0            // buf handle per RX descriptor (hardware ref)
-let mutable igcTxMap = 0            // buf handle per TX descriptor (0 = none / context)
-let mutable igcRxNext = 0
-let mutable igcTxTail = 0
-let mutable igcTxClean = 0
-let mutable igcRxCount = 0
-let mutable igcTxCount = 0
-let mutable igcRxDrops = 0
-let mutable igcTxFull = 0
-let mutable igcIrqs = 0
-let mutable igcLost = 0              // events the hardware never signalled
-let mutable igcWdSeen = 0            // watchdog: work pending at the last quiet tick
-let mutable igcWdIrqs = 0            // igcIrqs at that tick
-let mutable igcFault = 0             // test knob opt/fsc/igc_fault: 1 = drop one unmask
-let mutable igcServices = 0
+// Allocated by igcProc in its own heap; never shared with the ISR.
+type IgcState =
+    { mutable igcTxRing: int
+      mutable igcRxRing: int
+      mutable igcCtlRing: int
+      mutable igcEvtRing: int
+      mutable igcMac: int64
+      mutable igcLinkUp: int
+      mutable igcLinkDowns: int
+      mutable igcLinkMbps: int
+      device: Bdf
+      igcBar: MmioBase
+      mutable igcIrqMode: int
+      queueIrq: IrqWait
+      otherIrq: IrqWait
+      igcRxDesc: DmaBuf
+      igcTxDesc: DmaBuf
+      igcRxMap: KPtr
+      igcTxMap: KPtr
+      mutable igcNq: int
+      mutable igcCaps: int
+      mutable igcFeatures: int
+      mutable igcTsoSegs: int
+      mutable igcRxHashed: int
+      mutable igcRxCsumOk: int
+      mutable igcStMode: int
+      mutable igcStGot: int
+      mutable igcStBad: int
+      mutable igcStQBad: int
+      mutable igcTxTail: int
+      mutable igcTxClean: int
+      mutable igcRxCount: int
+      mutable igcTxCount: int
+      mutable igcRxDrops: int
+      mutable igcTxFull: int
+      mutable igcTxDrops: int
+      mutable igcIrqs: int
+      mutable igcLost: int
+      mutable igcWdSeen: int
+      mutable igcWdIrqs: int
+      mutable igcFault: int
+      mutable igcServices: int
+      mutable igcTxPending: int
+      rxNextQ: int[] }
+
 
 let igcRingSize = 64
-let igcVecQueue = 0x58
-let igcVecOther = 0x59
-
-// 32-bit mask (a 0xFFFFFFFF literal sign-extends to -1 in fsc)
-let igcMask32 = (1 <<< 32) - 1
-let igcR (off: int) = ptrRead32 (igcBar + off) &&& igcMask32
-let igcW (off: int) (v: int) = ptrWrite32 (igcBar + off) (v &&& igcMask32)
-let igcFlush () = igcR regStatus |> ignore
+let igcR (s: IgcState) (off: int) = regRd32 s.igcBar (off * 1<regoff>)
+let igcW (s: IgcState) (off: int) (v: int) = regWr32 s.igcBar (off * 1<regoff>) v
+let igcFlush (s: IgcState) () = igcR s regStatus |> ignore
 let bit31 = 1 <<< 31
 
-// Snapshot to the client on the status ring (dropped when the ring is full)
-let igcSendStatus (kind: int) =
-    let h = bufAlloc nicStBytes
-    if h > 0 then
-        bufWr64 h nicStKind kind
-        bufWr64 h nicStMac igcMac
-        bufWr64 h nicStLinkUp igcLinkUp
-        bufWr64 h nicStMbps igcLinkMbps
-        bufWr64 h nicStLinkDowns igcLinkDowns
-        bufWr64 h nicStTx igcTxCount
-        bufWr64 h nicStRx igcRxCount
-        bufWr64 h nicStRxDrops igcRxDrops
-        bufWr64 h nicStIrqs igcIrqs
-        bufWr64 h nicStIrqMode igcIrqMode
-        bufWr64 h nicStLost igcLost
-        bufSetLen h nicStBytes
-        if ringTryWriteWake igcStRing h = 0 then bufRelease h
+let igcSendStats (s: IgcState) () =
+    ndDrvStatsX s.igcEvtRing s.igcRxCount s.igcTxCount s.igcRxDrops s.igcTxDrops s.igcIrqs s.igcLost
+                s.igcTsoSegs s.igcRxHashed s.igcRxCsumOk s.igcFeatures |> ignore
+
+// Queue q's descriptor ring / buf map (queues share one page each:
+// 64 x 16-byte descriptors = 1 KiB, 64 x 8-byte handles = 512 B)
+let igcRxD (s: IgcState) (q: int) (i: int) = ringSlotK s.igcRxDesc 16<bytes> (q * igcRingSize + i)
+let igcRxM (s: IgcState) (q: int) (i: int) : KPtr = kAdd s.igcRxMap ((q * 512 + i * 8) * 1<bytes>)
+let igcRxNextGet (s: IgcState) (q: int) = s.rxNextQ.[q]
+let igcRxNextSet (s: IgcState) (q: int) (v: int) = s.rxNextQ.[q] <- v
+let igcTxD (s: IgcState) (i: int) = ringSlotK s.igcTxDesc 16<bytes> i
+let igcTxM (s: IgcState) (i: int) : KPtr = kAdd s.igcTxMap ((i * 8) * 1<bytes>)
+// buf handle held by a descriptor slot (0 = none)
+let igcMapGet (m: KPtr) = int (kRd64 m 0<bytes>)
+let igcMapSet (m: KPtr) (buf: int) = kWr64 m 0<bytes> (int64 buf)
+// a netdev buf's frame: kernel pointer and bus address
+let igcFrameK (buf: int) : KPtr = ndFrameK buf
+let igcFrameDma (buf: int) : DmaAddr = dmaOfKva (igcFrameK buf)
 
 let igcIsId (did: int) =
     if did = 0x125C || did = 0x125B || did = 0x125D || did = 0x125F || did = 0x3102 || did = 0x5503 then 1
@@ -145,13 +107,13 @@ let igcIsId (did: int) =
     elif did = 0x0D9F || did = 0x3100 || did = 0x3101 || did = 0x5502 || did = 0x125E then 1
     else 0
 
-let igcPutBdf () =
-    putx8 igcBus; putc 58; putx8 igcDev; putc 46; putd igcFunc
+let igcPutBdf (s: IgcState) () =
+    putx8 (bdfBus s.device); putc 58; putx8 (bdfDev s.device); putc 46; putd (bdfFn s.device)
 
-let igcPutMac () =
+let igcPutMac (s: IgcState) () =
     let mutable i = 0
     while i < 6 do
-        putx8 (nicMacByte igcMac i)
+        putx8 (igcMacByte s.igcMac i)
         if i < 5 then putc 58
         i <- i + 1
 
@@ -159,217 +121,178 @@ let igcPutMac () =
 // PCI discovery (every bus: real boards put the NIC behind a root port)
 // ============================================================================
 
-let igcProbeFn (bus: int) (dev: int) (func: int) =
-    let id = pciRead32 bus dev func 0
-    if (id &&& 0xFFFF) = 0x8086 && igcFound = 0 then
-        let did = (id >>> 16) &&& 0xFFFF
-        if igcIsId did = 1 then
-            igcBus <- bus
-            igcDev <- dev
-            igcFunc <- func
-            igcDevId <- did
-            igcFound <- 1
-
-let igcScanDev (bus: int) (dev: int) =
-    let id = pciRead32 bus dev 0 0
-    if (id &&& 0xFFFF) <> 0xFFFF then
-        igcProbeFn bus dev 0
-        let hdr = pciRead8 bus dev 0 0x0E
-        if hdr &&& 0x80 <> 0 then
-            let mutable f = 1
-            while f < 8 do
-                igcProbeFn bus dev f
-                f <- f + 1
-
 let igcFind () =
-    let lastBus = if pciEcamBase <> 0 && pciEcamBusEnd > 0 then pciEcamBusEnd else 255
-    let mutable bus = 0
-    while bus <= lastBus && igcFound = 0 do
-        let mutable dev = 0
-        while dev < 32 do
-            igcScanDev bus dev
-            dev <- dev + 1
-        bus <- bus + 1
-    igcFound
-
-// Memory BAR base (32- or 64-bit)
-let igcBarBase (idx: int) =
-    let off = 0x10 + idx * 4
-    let lo = pciRead32 igcBus igcDev igcFunc off &&& igcMask32
-    if (lo &&& 6) = 4 then
-        let hi = pciRead32 igcBus igcDev igcFunc (off + 4) &&& igcMask32
-        (hi <<< 32) ||| (lo &&& ~~~0xF)
-    else lo &&& ~~~0xF
-
-let igcMapRange (start: int) (bytes: int) =
-    let mutable a = start
-    while a < start + bytes do
-        pageMapIdentity4k a |> ignore
-        a <- a + 4096
+    let mutable i = pciFindClass 2 0 (-1) 0
+    let mutable found = -1
+    while i >= 0 && found < 0 do
+        let id = pciRd32 (pciEntBdf i) 0<regoff>
+        if id &&& 0xFFFF = 0x8086 && igcIsId ((id >>> 16) &&& 0xFFFF) = 1 then found <- i
+        else i <- pciFindClass 2 0 (-1) (i + 1)
+    found
 
 // ============================================================================
 // Semaphores (SWSM + SW_FW_SYNC) and PHY access through MDIC
 // ============================================================================
 
-let igcGetHwSem () =
+let igcGetHwSem (s: IgcState) () =
     // SMBI: reading SWSM sets it when it was clear (read-to-acquire)
     let mutable ok = 0
     let mutable i = 0
     while ok = 0 && i < 2000 do
-        if igcR regSwsm &&& swsmSmbi = 0 then ok <- 1
+        if igcR s regSwsm &&& swsmSmbi = 0 then ok <- 1
         else
             delayUs 50
             i <- i + 1
     if ok = 1 then
-        igcW regSwsm (igcR regSwsm ||| swsmSwesmbi)
-        if igcR regSwsm &&& swsmSwesmbi = 0 then ok <- 0
+        igcW s regSwsm (igcR s regSwsm ||| swsmSwesmbi)
+        if igcR s regSwsm &&& swsmSwesmbi = 0 then ok <- 0
     ok
 
-let igcPutHwSem () =
-    igcW regSwsm (igcR regSwsm &&& ~~~(swsmSmbi ||| swsmSwesmbi))
+let igcPutHwSem (s: IgcState) () =
+    igcW s regSwsm (igcR s regSwsm &&& ~~~(swsmSmbi ||| swsmSwesmbi))
 
 // mask: SW bit; firmware's bit is mask << 16
-let igcAcquireSwFw (mask: int) =
+let igcAcquireSwFw (s: IgcState) (mask: int) =
     let mutable got = 0
     let mutable tries = 0
     while got = 0 && tries < 200 do
-        if igcGetHwSem () = 1 then
-            let sync = igcR regSwFwSync
+        if igcGetHwSem s () = 1 then
+            let sync = igcR s regSwFwSync
             if sync &&& (mask ||| (mask <<< 16)) = 0 then
-                igcW regSwFwSync (sync ||| mask)
+                igcW s regSwFwSync (sync ||| mask)
                 got <- 1
-            igcPutHwSem ()
+            igcPutHwSem s ()
         if got = 0 then
             delayUs 5000
             tries <- tries + 1
     got
 
-let igcReleaseSwFw (mask: int) =
-    if igcGetHwSem () = 1 then
-        igcW regSwFwSync (igcR regSwFwSync &&& ~~~mask)
-        igcPutHwSem ()
+let igcReleaseSwFw (s: IgcState) (mask: int) =
+    if igcGetHwSem s () = 1 then
+        igcW s regSwFwSync (igcR s regSwFwSync &&& ~~~mask)
+        igcPutHwSem s ()
 
 // -1 on error
-let igcMdicWait () =
+let igcMdicWait (s: IgcState) () =
     let mutable v = 0
     let mutable i = 0
     let mutable done_ = 0
     while done_ = 0 && i < 1920 do
         delayUs 50
-        v <- igcR regMdic
+        v <- igcR s regMdic
         if v &&& mdicReady <> 0 then done_ <- 1
         i <- i + 1
     if done_ = 0 then -1
     elif v &&& mdicError <> 0 then -1
     else v &&& 0xFFFF
 
-let igcPhyRead (reg: int) =
-    igcW regMdic ((reg <<< mdicRegShift) ||| mdicOpRead)
-    igcMdicWait ()
+let igcPhyRead (s: IgcState) (reg: int) =
+    igcW s regMdic ((reg <<< mdicRegShift) ||| mdicOpRead)
+    igcMdicWait s ()
 
-let igcPhyWrite (reg: int) (v: int) =
-    igcW regMdic ((v &&& 0xFFFF) ||| (reg <<< mdicRegShift) ||| mdicOpWrite)
-    igcMdicWait ()
+let igcPhyWrite (s: IgcState) (reg: int) (v: int) =
+    igcW s regMdic ((v &&& 0xFFFF) ||| (reg <<< mdicRegShift) ||| mdicOpWrite)
+    igcMdicWait s ()
 
 // MMD access through registers 13/14 (IEEE 802.3 clause 22 annex 22D)
-let igcMmdWrite (devad: int) (reg: int) (v: int) =
-    igcPhyWrite phyMmdCtrl devad |> ignore
-    igcPhyWrite phyMmdData reg |> ignore
-    igcPhyWrite phyMmdCtrl (mmdCtrlFuncData ||| devad) |> ignore
-    igcPhyWrite phyMmdData v
+let igcMmdWrite (s: IgcState) (devad: int) (reg: int) (v: int) =
+    igcPhyWrite s phyMmdCtrl devad |> ignore
+    igcPhyWrite s phyMmdData reg |> ignore
+    igcPhyWrite s phyMmdCtrl (mmdCtrlFuncData ||| devad) |> ignore
+    igcPhyWrite s phyMmdData v
 
-let igcMmdRead (devad: int) (reg: int) =
-    igcPhyWrite phyMmdCtrl devad |> ignore
-    igcPhyWrite phyMmdData reg |> ignore
-    igcPhyWrite phyMmdCtrl (mmdCtrlFuncData ||| devad) |> ignore
-    igcPhyRead phyMmdData
+let igcMmdRead (s: IgcState) (devad: int) (reg: int) =
+    igcPhyWrite s phyMmdCtrl devad |> ignore
+    igcPhyWrite s phyMmdData reg |> ignore
+    igcPhyWrite s phyMmdCtrl (mmdCtrlFuncData ||| devad) |> ignore
+    igcPhyRead s phyMmdData
 
 // ============================================================================
 // Reset, NVM / MAC
 // ============================================================================
 
-let igcWaitAutoRead () =
+let igcWaitAutoRead (s: IgcState) () =
     let mutable i = 0
-    while i < 100 && (igcR regEecd &&& eecdAutoRd) = 0 do
+    while i < 100 && (igcR s regEecd &&& eecdAutoRd) = 0 do
         delayUs 1000
         i <- i + 1
-    if igcR regEecd &&& eecdAutoRd = 0 then putS "[I226] warn: NVM auto-read timeout\n"
+    if igcR s regEecd &&& eecdAutoRd = 0 then putS "[I226] warn: NVM auto-read timeout\n"
 
-let igcReset () =
+let igcReset (s: IgcState) () =
     // Stop bus mastering first (GIO master disable handshake)
-    igcW regCtrl (igcR regCtrl ||| ctrlGioMasterDisable)
+    igcW s regCtrl (igcR s regCtrl ||| ctrlGioMasterDisable)
     let mutable i = 0
-    while i < 800 && (igcR regStatus &&& statusGioMasterEnable) <> 0 do
+    while i < 800 && (igcR s regStatus &&& statusGioMasterEnable) <> 0 do
         delayUs 100
         i <- i + 1
-    igcW regImc (0x7FFFFFFF ||| bit31)
-    igcW regRctl 0
-    igcW regTctl tctlPsp
-    igcFlush ()
+    igcW s regImc (0x7FFFFFFF ||| bit31)
+    igcW s regRctl 0
+    igcW s regTctl tctlPsp
+    igcFlush s ()
     delayUs 10000
-    igcW regCtrl (igcR regCtrl ||| ctrlRst)
+    igcW s regCtrl (igcR s regCtrl ||| ctrlRst)
     delayUs 1000
-    igcWaitAutoRead ()
-    igcW regImc (0x7FFFFFFF ||| bit31)
-    igcR regIcr |> ignore
+    igcWaitAutoRead s ()
+    igcW s regImc (0x7FFFFFFF ||| bit31)
+    igcR s regIcr |> ignore
 
-let igcNvmRead (word: int) =
-    igcW regEerd ((word <<< nvmRwAddrShift) ||| nvmRwStart)
+let igcNvmRead (s: IgcState) (word: int) =
+    igcW s regEerd ((word <<< nvmRwAddrShift) ||| nvmRwStart)
     let mutable v = 0
     let mutable i = 0
     while i < 100000 && (v &&& nvmRwDone) = 0 do
-        v <- igcR regEerd
+        v <- igcR s regEerd
         i <- i + 1
     (v >>> nvmRwDataShift) &&& 0xFFFF
 
-let igcReadMac () =
-    let ral = igcR (regRal 0)
-    let rah = igcR (regRah 0)
+let igcReadMac (s: IgcState) () =
+    let ral = igcR s (regRal 0)
+    let rah = igcR s (regRah 0)
     if (rah &&& (1 <<< rahAvBit)) <> 0 && (ral ||| (rah &&& 0xFFFF)) <> 0 then
-        igcMac <- ral ||| ((rah &&& 0xFFFF) <<< 32)
+        s.igcMac <- (int64 ral &&& 0xFFFFFFFFL) ||| (int64 (rah &&& 0xFFFF) <<< 32)
     else
         // no valid receive address yet: take it from the NVM
-        let w0 = igcNvmRead 0 &&& 0xFFFF
-        let w1 = igcNvmRead 1 &&& 0xFFFF
-        let w2 = igcNvmRead 2 &&& 0xFFFF
-        igcMac <- w0 ||| (w1 <<< 16) ||| (w2 <<< 32)
-        igcW (regRal 0) (w0 ||| (w1 <<< 16))
-        igcW (regRah 0) (w2 ||| (1 <<< rahAvBit))
+        let w0 = igcNvmRead s 0 &&& 0xFFFF
+        let w1 = igcNvmRead s 1 &&& 0xFFFF
+        let w2 = igcNvmRead s 2 &&& 0xFFFF
+        s.igcMac <- int64 w0 ||| (int64 w1 <<< 16) ||| (int64 w2 <<< 32)
+        igcW s (regRal 0) (w0 ||| (w1 <<< 16))
+        igcW s (regRah 0) (w2 ||| (1 <<< rahAvBit))
 
 // ============================================================================
 // PHY / link
 // ============================================================================
 
-let igcPhyReset () =
-    if igcAcquireSwFw swfwPhy0Sm = 1 then
-        igcW regCtrl (igcR regCtrl ||| (1 <<< ctrlPhyRstBit))
-        igcFlush ()
+let igcPhyReset (s: IgcState) () =
+    if igcAcquireSwFw s swfwPhy0Sm = 1 then
+        igcW s regCtrl (igcR s regCtrl ||| (1 <<< ctrlPhyRstBit))
+        igcFlush s ()
         delayUs 100
-        igcW regCtrl (igcR regCtrl &&& ~~~(1 <<< ctrlPhyRstBit))
-        igcFlush ()
+        igcW s regCtrl (igcR s regCtrl &&& ~~~(1 <<< ctrlPhyRstBit))
+        igcFlush s ()
         let mutable i = 0
-        while i < 100 && (igcR regPhpm &&& phpmRstComp) = 0 do
+        while i < 100 && (igcR s regPhpm &&& phpmRstComp) = 0 do
             delayUs 100
             i <- i + 1
-        igcReleaseSwFw swfwPhy0Sm
+        igcReleaseSwFw s swfwPhy0Sm
         delayUs 1000
 
 // Advertise 10/100/1000/2500 full (+half 10/100) with pause, restart autoneg.
-let igcSetupLink () =
-    igcW regCtrl ((igcR regCtrl ||| ctrlSlu) &&& ~~~(ctrlFrcspd ||| ctrlFrcdpx))
-    if igcAcquireSwFw swfwPhy0Sm = 1 then
-        let id1 = igcPhyRead phyId1
-        let id2 = igcPhyRead phyId2
+let igcSetupLink (s: IgcState) () =
+    igcW s regCtrl ((igcR s regCtrl ||| ctrlSlu) &&& ~~~(ctrlFrcspd ||| ctrlFrcdpx))
+    if igcAcquireSwFw s swfwPhy0Sm = 1 then
+        let id1 = igcPhyRead s phyId1
+        let id2 = igcPhyRead s phyId2
         putS "[I226] phy id="
         putx32 (((id1 &&& 0xFFFF) <<< 16) ||| (id2 &&& 0xFFFF))
         nl ()
-        igcPhyWrite phyAnar (0x01 ||| anar10Hd ||| anar10Fd ||| anar100Hd ||| anar100Fd ||| anarPause ||| anarAsmDir) |> ignore
-        igcPhyWrite phyGbcr gbcr1000Fd |> ignore
-        let mg = igcMmdRead mmdAn mmdAnMgbtCtrl
-        if mg >= 0 then igcMmdWrite mmdAn mmdAnMgbtCtrl (mg ||| mgbtCtrl2500Fd) |> ignore
-        let bmcr = igcPhyRead phyBmcr
-        if bmcr >= 0 then igcPhyWrite phyBmcr (bmcr ||| bmcrAnEnable ||| bmcrAnRestart) |> ignore
-        igcReleaseSwFw swfwPhy0Sm
+        igcPhyWrite s phyAnar (0x01 ||| anar10Hd ||| anar10Fd ||| anar100Hd ||| anar100Fd ||| anarPause ||| anarAsmDir) |> ignore
+        igcPhyWrite s phyGbcr gbcr1000Fd |> ignore
+        let mg = igcMmdRead s mmdAn mmdAnMgbtCtrl
+        if mg >= 0 then igcMmdWrite s mmdAn mmdAnMgbtCtrl (mg ||| mgbtCtrl2500Fd) |> ignore
+        let bmcr = igcPhyRead s phyBmcr
+        if bmcr >= 0 then igcPhyWrite s phyBmcr (bmcr ||| bmcrAnEnable ||| bmcrAnRestart) |> ignore
+        igcReleaseSwFw s swfwPhy0Sm
     else putS "[I226] warn: PHY semaphore busy\n"
 
 let igcSpeedOf (st: int) =
@@ -378,310 +301,503 @@ let igcSpeedOf (st: int) =
     elif st &&& statusSpeed100 <> 0 then 100
     else 10
 
-let igcCheckLink () =
-    let st = igcR regStatus
+let igcCheckLink (s: IgcState) () =
+    let st = igcR s regStatus
     let up = if st &&& statusLu <> 0 then 1 else 0
-    if up <> igcLinkUp then
-        igcLinkUp <- up
+    if up <> s.igcLinkUp then
+        s.igcLinkUp <- up
         if up = 1 then
-            igcLinkMbps <- igcSpeedOf st
+            s.igcLinkMbps <- igcSpeedOf st
             putS "[I226] link up "
-            putd igcLinkMbps
+            putd s.igcLinkMbps
             putS " Mbps "
             if st &&& statusFd <> 0 then putS "full" else putS "half"
             putS " duplex\n"
         else
-            igcLinkMbps <- 0
-            igcLinkDowns <- igcLinkDowns + 1
+            s.igcLinkMbps <- 0
+            s.igcLinkDowns <- s.igcLinkDowns + 1
             putS "[I226] link down\n"
-        igcSendStatus nicStLink
+        ndDrvLink s.igcEvtRing s.igcLinkUp s.igcLinkMbps |> ignore
 
 // ============================================================================
 // Rings
 // ============================================================================
 
-// Read-format RX descriptor for slot i with a fresh buffer
-let igcRxArm (i: int) =
-    let buf = nicBufAlloc ()
-    ptrWrite64 (igcRxMap + i * 8) buf
-    let d = igcRxDesc + i * 16
+// Read-format RX descriptor for slot i of queue q with a fresh buffer
+let igcRxArm (s: IgcState) (q: int) (i: int) =
+    let buf = ndBufAlloc ()
+    igcMapSet (igcRxM s q i) buf
+    let d = igcRxD s q i
     if buf <> 0 then
-        ptrWrite64 d (nicFrame buf)
-        ptrWrite64 (d + 8) 0
+        kWrDma d 0<bytes> (igcFrameDma buf)
+        kWr64 d 8<bytes> 0L
     else
-        ptrWrite64 d 0
-        ptrWrite64 (d + 8) 0
+        kWr64 d 0<bytes> 0L
+        kWr64 d 8<bytes> 0L
     buf
 
-let igcSetupRx () =
-    igcRxDesc <- pageAllocContiguous 1
-    igcRxMap <- pageAllocContiguous 1
-    memzero igcRxDesc 4096
-    memzero igcRxMap 4096
+let igcSetupRxQueue (s: IgcState) (q: int) =
     let mutable i = 0
     while i < igcRingSize do
-        igcRxArm i |> ignore
+        igcRxArm s q i |> ignore
         i <- i + 1
-    igcRxNext <- 0
+    igcRxNextSet s q 0
+    igcW s (regRxdctl q) 0
+    let bus = ringSlotDma s.igcRxDesc 16<bytes> (q * igcRingSize)
+    igcW s (regRdbal q) (dmaLo32 bus)
+    igcW s (regRdbah q) (dmaHi32 bus)
+    igcW s (regRdlen q) (igcRingSize * 16)
+    igcW s (regSrrctl q) (2 ||| srrctlDesctypeAdvOnebuf)     // 2 KiB buffers, advanced one-buffer
+    igcW s (regRdh q) 0
+    igcW s (regRdt q) 0
+    igcW s (regRxdctl q) (8 ||| (8 <<< 8) ||| (4 <<< 16) ||| rxdctlEnable)
+    let mutable w = 0
+    while w < 100 && (igcR s (regRxdctl q) &&& rxdctlEnable) = 0 do
+        delayUs 100
+        w <- w + 1
+    igcW s (regRdt q) (igcRingSize - 1)
+
+// RSS (Linux igc_setup_mrqc): Toeplitz key, the 128-entry redirection
+// table spread over the queues, hash fields; RXCSUM.PCSD puts the hash in
+// the write-back instead of the fragment checksum.
+let igcRetaQueue (s: IgcState) (idx: int) = idx % s.igcNq
+
+let igcSetupRss (s: IgcState) () =
+    // Toeplitz key (Linux igc's default), RSSRK words 0..9 (raw 32-bit bits)
+    igcW s (regRssrk 0) 0xda565a6d
+    igcW s (regRssrk 1) 0xc20e5b25
+    igcW s (regRssrk 2) 0x3d256741
+    igcW s (regRssrk 3) 0xb08fa343
+    igcW s (regRssrk 4) 0xcb2bcad0
+    igcW s (regRssrk 5) 0xb4307bae
+    igcW s (regRssrk 6) 0xa32dcb77
+    igcW s (regRssrk 7) 0x0cf23080
+    igcW s (regRssrk 8) 0x3bb7426a
+    igcW s (regRssrk 9) 0xfa01acbe
+    let mutable r = 0
+    while r < 32 do
+        let e = r * 4
+        igcW s (regReta r) (igcRetaQueue s e ||| (igcRetaQueue s (e + 1) <<< 8) ||| (igcRetaQueue s (e + 2) <<< 16) ||| (igcRetaQueue s (e + 3) <<< 24))
+        r <- r + 1
+    igcW s regMrqc (mrqcEnableRss ||| mrqcFieldIpv4 ||| mrqcFieldIpv4Tcp ||| mrqcFieldIpv6 ||| mrqcFieldIpv6Tcp ||| mrqcFieldIpv6TcpEx)
+
+let igcSetupRx (s: IgcState) () =
     // multicast table: nothing
     let mutable m = 0
     while m < 128 do
-        igcW (regMta + m * 4) 0
+        igcW s (regMta + m * 4) 0
         m <- m + 1
-    igcW (regRxdctl 0) 0
-    igcW (regRdbal 0) (igcRxDesc &&& igcMask32)
-    igcW (regRdbah 0) (igcRxDesc >>> 32)
-    igcW (regRdlen 0) (igcRingSize * 16)
-    igcW (regSrrctl 0) (2 ||| srrctlDesctypeAdvOnebuf)     // 2 KiB buffers, advanced one-buffer
-    igcW (regRdh 0) 0
-    igcW (regRdt 0) 0
-    igcW (regRxcsum) (rxcsumIpofl ||| rxcsumTuofl)
-    igcW (regRxdctl 0) (8 ||| (8 <<< 8) ||| (4 <<< 16) ||| rxdctlEnable)
-    let mutable w = 0
-    while w < 100 && (igcR (regRxdctl 0) &&& rxdctlEnable) = 0 do
-        delayUs 100
-        w <- w + 1
-    igcW (regRdt 0) (igcRingSize - 1)
-    igcW regRctl (rctlEn ||| rctlBam ||| rctlSecrc)
+    if s.igcNq > 1 then
+        igcSetupRss s ()
+        igcW s regRxcsum (rxcsumIpofl ||| rxcsumTuofl ||| rxcsumPcsd)
+    else
+        igcW s regMrqc 0
+        igcW s regRxcsum (rxcsumIpofl ||| rxcsumTuofl)
+    let mutable q = 0
+    while q < s.igcNq do
+        igcSetupRxQueue s q
+        q <- q + 1
+    igcW s regRctl (rctlEn ||| rctlBam ||| rctlSecrc)
 
-let igcSetupTx () =
-    igcTxDesc <- pageAllocContiguous 1
-    igcTxMap <- pageAllocContiguous 1
-    memzero igcTxDesc 4096
-    memzero igcTxMap 4096
-    igcTxTail <- 0
-    igcTxClean <- 0
-    igcW (regTxdctl 0) 0
-    igcW (regTdbal 0) (igcTxDesc &&& igcMask32)
-    igcW (regTdbah 0) (igcTxDesc >>> 32)
-    igcW (regTdlen 0) (igcRingSize * 16)
-    igcW (regTdh 0) 0
-    igcW (regTdt 0) 0
-    igcW (regTxdctl 0) (8 ||| (1 <<< 8) ||| txdctlEnable)
+let igcSetupTx (s: IgcState) () =
+    s.igcTxTail <- 0
+    s.igcTxClean <- 0
+    igcW s (regTxdctl 0) 0
+    let bus = dmaBufDma s.igcTxDesc
+    igcW s (regTdbal 0) (dmaLo32 bus)
+    igcW s (regTdbah 0) (dmaHi32 bus)
+    igcW s (regTdlen 0) (igcRingSize * 16)
+    igcW s (regTdh 0) 0
+    igcW s (regTdt 0) 0
+    igcW s (regTxdctl 0) (8 ||| (1 <<< 8) ||| txdctlEnable)
     let mutable w = 0
-    while w < 100 && (igcR (regTxdctl 0) &&& txdctlEnable) = 0 do
+    while w < 100 && (igcR s (regTxdctl 0) &&& txdctlEnable) = 0 do
         delayUs 100
         w <- w + 1
-    igcW regTctl (tctlEn ||| tctlPsp ||| (15 <<< 4) ||| (0x3F <<< 12) ||| tctlRtlc)
+    igcW s regTctl (tctlEn ||| tctlPsp ||| (15 <<< 4) ||| (0x3F <<< 12) ||| tctlRtlc)
 
 // Free descriptors in the TX ring (one slot stays empty)
-let igcTxFree () = (igcTxClean - igcTxTail - 1 + igcRingSize) % igcRingSize
+let igcTxFree (s: IgcState) () = (s.igcTxClean - s.igcTxTail - 1 + igcRingSize) % igcRingSize
 
-// Release buffers whose descriptors completed (DD written back)
-let igcTxReclaim () =
+// Release buffers whose packets completed.  A packet is a run of
+// descriptors (context, data..., last data); only the last one carries RS
+// and the buf handle (map 0 on the others), so DD is checked there.
+let igcTxPktEnd (s: IgcState) (start: int) =
+    let mutable i = start
+    while i <> s.igcTxTail && igcMapGet (igcTxM s i) = 0 do
+        i <- (i + 1) % igcRingSize
+    i
+
+let igcTxReclaim (s: IgcState) () =
     let mutable go = 1
-    while go = 1 && igcTxClean <> igcTxTail do
-        let d = igcTxDesc + igcTxClean * 16
-        let buf = ptrRead64 (igcTxMap + igcTxClean * 8)
-        if buf <> 0 then
-            if (ptrRead32 (d + 12) &&& txdStatDd) <> 0 then
-                nicBufRelease buf
-                ptrWrite64 (igcTxMap + igcTxClean * 8) 0
-                igcTxClean <- (igcTxClean + 1) % igcRingSize
-            else go <- 0
+    while go = 1 && s.igcTxClean <> s.igcTxTail do
+        let e = igcTxPktEnd s s.igcTxClean
+        if e = s.igcTxTail then go <- 0
+        elif (kRd32 (igcTxD s e) 12<bytes> &&& txdStatDd) = 0 then go <- 0
         else
-            // context descriptor: completes with the data descriptor after it
-            let nxt = (igcTxClean + 1) % igcRingSize
-            if nxt = igcTxTail then go <- 0
-            else
-                let nd = igcTxDesc + nxt * 16
-                if (ptrRead32 (nd + 12) &&& txdStatDd) <> 0 then igcTxClean <- nxt
-                else go <- 0
+            bufRelease (igcMapGet (igcTxM s e))
+            igcMapSet (igcTxM s e) 0
+            s.igcTxClean <- (e + 1) % igcRingSize
+
+let igcTxPutCtx (s: IgcState) (vml: int) (tucmd: int) (mli: int) =
+    let d = igcTxD s s.igcTxTail
+    kWr32 d 0<bytes> vml
+    kWr32 d 4<bytes> 0
+    kWr32 d 8<bytes> (txdDtypCtxt ||| txdCmdDext ||| tucmd)
+    kWr32 d 12<bytes> mli
+    igcMapSet (igcTxM s s.igcTxTail) 0
+    s.igcTxTail <- (s.igcTxTail + 1) % igcRingSize
 
 // Context descriptor for checksum offload of an IPv4 frame; returns 1 if written
-let igcTxContext (frame: int) (flags: int) =
-    let ethType = (ptrRead8 (frame + 12) <<< 8) ||| ptrRead8 (frame + 13)
+let igcTxContext (s: IgcState) (frame: KPtr) (flags: int) =
+    let ethType = (kRd8 frame 12<bytes> <<< 8) ||| kRd8 frame 13<bytes>
     if ethType <> 0x0800 then 0
     else
-        let ihl = (ptrRead8 (frame + 14) &&& 0x0F) * 4
-        let proto = ptrRead8 (frame + 23)
-        let mutable tucmd = txdDtypCtxt ||| txdCmdDext ||| txCtxTucmdIpv4
+        let ihl = (kRd8 frame 14<bytes> &&& 0x0F) * 4
+        let proto = kRd8 frame 23<bytes>
+        let mutable tucmd = txCtxTucmdIpv4
         if proto = 6 then tucmd <- tucmd ||| txCtxTucmdL4tTcp
         if proto = 17 then tucmd <- tucmd ||| txCtxTucmdL4tUdp
-        let d = igcTxDesc + igcTxTail * 16
-        ptrWrite32 d ((14 <<< txCtxMaclenShift) ||| ihl)
-        ptrWrite32 (d + 4) 0
-        ptrWrite32 (d + 8) tucmd
-        ptrWrite32 (d + 12) 0
-        ptrWrite64 (igcTxMap + igcTxTail * 8) 0
-        igcTxTail <- (igcTxTail + 1) % igcRingSize
+        igcTxPutCtx s ((14 <<< txCtxMaclenShift) ||| ihl) tucmd 0
         1
 
-// Queue one frame; 0 = ring full (caller keeps the buffer)
-let igcTxOne (buf: int) =
-    igcTxReclaim ()
-    if igcTxFree () < 2 then 0
+// Data descriptors for len bytes at addr, cut at igcTxChunk (Linux
+// IGC_MAX_DATA_PER_TXD); the first carries olinfo, the last EOP|RS + buf.
+let igcTxChunk = 32768
+
+let igcTxData (s: IgcState) (buf: int) (bus: DmaAddr) (len: int) (cmd: int) (olinfo: int) =
+    let mutable off = 0
+    while off < len do
+        let n = if len - off > igcTxChunk then igcTxChunk else len - off
+        let last = off + n >= len
+        let d = igcTxD s s.igcTxTail
+        kWrDma d 0<bytes> (dmaAdd bus (int64 off * 1L<bytes>))
+        let c = txdDtypData ||| txdCmdDext ||| txdCmdIfcs ||| cmd ||| n
+        kWr32 d 8<bytes> (if last then c ||| txdCmdEop ||| txdCmdRs else c)
+        kWr32 d 12<bytes> (if off = 0 then olinfo else 0)
+        igcMapSet (igcTxM s s.igcTxTail) (if last then buf else 0)
+        s.igcTxTail <- (s.igcTxTail + 1) % igcRingSize
+        off <- off + n
+
+// TSO (Linux igc_tso): context with MSS / L4LEN and the l2/l3 lengths from
+// the buf's +12 offsets; data descriptors with TSE and PAYLEN = bytes after
+// the headers.  The stack left the TCP checksum field = pseudo-header sum
+// without the length; the hardware fixes IP length/id/checksum, sequence
+// numbers, PSH/FIN (last) and CWR (first) per segment.
+let igcTxTso (s: IgcState) (buf: int) =
+    let frame = igcFrameK buf
+    let len = ndLen buf
+    let l3 = ndL3Off buf
+    let l4 = ndL4Off buf
+    let mss = ndAux buf &&& 0xFFFF
+    let l4len = ((kRd8 frame ((l4 + 12) * 1<bytes>) >>> 4) &&& 0xF) * 4
+    let hdr = l4 + l4len
+    if mss = 0 || l3 = 0 || l4 <= l3 || hdr >= len then 0
     else
-        let frame = nicFrame buf
-        let len = nicFrameLen buf
-        let flags = nicFlags buf &&& 3
-        let mutable popts = 0
-        if flags <> 0 then
-            if igcTxContext frame flags = 1 then
-                if flags &&& 1 <> 0 then popts <- popts ||| txdPoptsIxsm
-                if flags &&& 2 <> 0 then popts <- popts ||| txdPoptsTxsm
-        let d = igcTxDesc + igcTxTail * 16
-        ptrWrite64 d frame
-        ptrWrite32 (d + 8) (txdDtypData ||| txdCmdDext ||| txdCmdIfcs ||| txdCmdEop ||| txdCmdRs ||| (len &&& 0xFFFF))
-        ptrWrite32 (d + 12) (popts ||| (len <<< txdPaylenShift))
-        ptrWrite64 (igcTxMap + igcTxTail * 8) buf
-        igcTxTail <- (igcTxTail + 1) % igcRingSize
-        igcTxCount <- igcTxCount + 1
+        igcTxPutCtx s ((l3 <<< txCtxMaclenShift) ||| (l4 - l3)) (txCtxTucmdIpv4 ||| txCtxTucmdL4tTcp)
+                    ((mss <<< txCtxMssShift) ||| (l4len <<< txCtxL4lenShift))
+        let paylen = len - hdr
+        igcTxData s buf (igcFrameDma buf) len (1 <<< txdCmdTseBit) (txdPoptsIxsm ||| txdPoptsTxsm ||| (paylen <<< txdPaylenShift))
+        s.igcTsoSegs <- s.igcTsoSegs + (paylen + mss - 1) / mss
+        s.igcTxCount <- s.igcTxCount + 1
+        1
+
+// Descriptors a buf needs (context + data chunks)
+let igcTxNeed (buf: int) = 1 + (ndLen buf + igcTxChunk - 1) / igcTxChunk
+
+let igcTxPlain (s: IgcState) (buf: int) =
+    let frame = igcFrameK buf
+    let len = ndLen buf
+    let flags = ndFlags buf &&& (ndfTxIpCsum ||| ndfTxL4Csum)
+    let mutable popts = 0
+    if flags <> 0 then
+        if igcTxContext s frame flags = 1 then
+            if flags &&& 1 <> 0 then popts <- popts ||| txdPoptsIxsm
+            if flags &&& 2 <> 0 then popts <- popts ||| txdPoptsTxsm
+    igcTxData s buf (igcFrameDma buf) len 0 (popts ||| (len <<< txdPaylenShift))
+    s.igcTxCount <- s.igcTxCount + 1
+    1
+
+// Queue one frame; 0 = ring full (caller keeps the buffer).  A malformed
+// TSO request is dropped (consumed, counted), never sent half-built.
+let igcTxOne (s: IgcState) (buf: int) =
+    igcTxReclaim s ()
+    if igcTxFree s () < igcTxNeed buf then 0
+    elif ndFlags buf &&& ndfTxTso = 0 then igcTxPlain s buf
+    elif igcTxTso s buf = 1 then 1
+    else
+        putS "[I226] warn: bad TSO request dropped\n"
+        s.igcTxDrops <- s.igcTxDrops + 1
+        bufRelease buf
         1
 
 // A buffer sync already took off the TX ring (waiting on Recv dequeues it)
-let mutable igcTxPending = 0
 
-let igcTxSendOrDrop (buf: int) =
-    if igcLinkUp = 1 then
-        if igcTxOne buf = 0 then
-            igcTxPending <- buf
+let igcTxSendOrDrop (s: IgcState) (buf: int) =
+    if s.igcLinkUp = 1 then
+        if igcTxOne s buf = 0 then
+            s.igcTxPending <- buf
             0
         else 1
     else
-        nicBufRelease buf
+        s.igcTxDrops <- s.igcTxDrops + 1
+        bufRelease buf
         0
 
 // Drain the stack's TX ring into the hardware ring
-let igcTxPump () =
+let igcTxPump (s: IgcState) () =
     let mutable n = 0
     let mutable go = 1
-    if igcTxPending <> 0 then
-        let b = igcTxPending
-        igcTxPending <- 0
-        n <- n + igcTxSendOrDrop b
-        if igcTxPending <> 0 then go <- 0
-    while go = 1 do
-        if igcTxFree () < 2 then
-            igcTxReclaim ()
-        if igcTxFree () < 2 then
-            igcTxFull <- igcTxFull + 1
+    if s.igcTxPending <> 0 then
+        let b = s.igcTxPending
+        s.igcTxPending <- 0
+        n <- n + igcTxSendOrDrop s b
+        if s.igcTxPending <> 0 then go <- 0
+    while go = 1 && s.igcTxPending = 0 do
+        if igcTxFree s () < 2 then
+            igcTxReclaim s ()
+        if igcTxFree s () < 2 then
+            s.igcTxFull <- s.igcTxFull + 1
             go <- 0
         else
-            let buf = ringTryRead igcTxRing
+            let buf = ringTryRead s.igcTxRing
             if buf <= 0 then go <- 0
-            else n <- n + igcTxSendOrDrop buf
-    if n > 0 then igcW (regTdt 0) igcTxTail
-    igcTxReclaim ()
+            elif bufTake buf = 1 then n <- n + igcTxSendOrDrop s buf
+    if n > 0 then igcW s (regTdt 0) s.igcTxTail
+    igcTxReclaim s ()
 
-// RX write-back status -> NIC flag bits
-let igcRxFlags (st: int) =
+// RX write-back status -> NIC flag bits (only the offloads in effect, like
+// Linux igc_rx_checksum / igc_rx_hash honouring NETIF_F_RXCSUM / RXHASH)
+let igcRxFlags (s: IgcState) (st: int) =
     let mutable f = 0
-    if st &&& rxdStatIpcs <> 0 then f <- f ||| 1
-    if st &&& (rxdStatTcpcs ||| rxdStatUdpcs) <> 0 then f <- f ||| 2
-    if st &&& rxdErrIpe <> 0 then f <- f ||| 4
-    if st &&& rxdErrL4e <> 0 then f <- f ||| 8
+    if s.igcFeatures &&& ndCapRxCsum <> 0 then
+        if st &&& rxdStatIpcs <> 0 then f <- f ||| ndfRxIpOk
+        if st &&& (rxdStatTcpcs ||| rxdStatUdpcs) <> 0 then f <- f ||| ndfRxL4Ok
+        if st &&& rxdErrIpe <> 0 then f <- f ||| ndfRxIpBad
+        if st &&& rxdErrL4e <> 0 then f <- f ||| ndfRxL4Bad
     f
 
-let igcRxOne (i: int) (st: int) =
-    let d = igcRxDesc + i * 16
-    let len = ptrRead16 (d + 12)
-    let buf = ptrRead64 (igcRxMap + i * 8)
+// RSS type (write-back dword 0 bits 3:0) and hash (dword 1)
+let igcRxHash (s: IgcState) (buf: int) (d: KPtr) (f: int) =
+    let rssType = kRd32 d 0<bytes> &&& 0xF
+    if s.igcNq > 1 && rssType <> 0 && s.igcFeatures &&& ndCapRss <> 0 then
+        bufWr32 buf ndOffHash (kRd32 d 4<bytes>)
+        s.igcRxHashed <- s.igcRxHashed + 1
+        f ||| ndfRxHash
+    else f
+
+// ---- loopback self-test receive side (igcStMode = 1) -----------------------
+// The TSO self-test (igcSelfTest, below) sends one super-frame through MAC
+// loopback; every segment must come back on the queue the redirection table
+// names for its hash, with good IP + TCP checksums, the right length,
+// sequence number and payload, PSH only on the last.
+let igcStPayload = 40000
+let igcStMss = 1448
+let igcStSeq0 = 0x01020304
+let igcStSegs () = (igcStPayload + igcStMss - 1) / igcStMss
+let igcStByte (i: int) = (i * 7 + 3) &&& 0xFF
+
+let igcStCheckPayload (f: KPtr) (seg: int) (n: int) =
+    let mutable bad = 0
+    let mutable i = 0
+    while i < n do
+        if kRd8 f ((54 + i) * 1<bytes>) <> igcStByte (seg * igcStMss + i) then bad <- 1
+        i <- i + 1
+    bad
+
+// RSS: hashed, and on the queue RETA[hash & 127] names
+let igcStQueueBad (s: IgcState) (q: int) (buf: int) (fl: int) =
+    if s.igcNq <= 1 then 0
+    elif fl &&& ndfRxHash = 0 then 1
+    elif igcRetaQueue s (bufRd32 buf ndOffHash &&& 0x7F) <> q then 1
+    else 0
+
+let igcStCheck (s: IgcState) (q: int) (buf: int) (len: int) (fl: int) =
+    let f = igcFrameK buf
+    let seq = (kRd8 f 38<bytes> <<< 24) ||| (kRd8 f 39<bytes> <<< 16) ||| (kRd8 f 40<bytes> <<< 8) ||| kRd8 f 41<bytes>
+    let seg = (seq - igcStSeq0) / igcStMss
+    let last = seg = igcStSegs () - 1
+    let n = if last then igcStPayload - seg * igcStMss else igcStMss
+    let psh = (kRd8 f 47<bytes> &&& 8) <> 0
+    let mutable bad = 0
+    if fl &&& (ndfRxIpOk ||| ndfRxL4Ok) <> (ndfRxIpOk ||| ndfRxL4Ok) then bad <- 1
+    if fl &&& (ndfRxIpBad ||| ndfRxL4Bad) <> 0 then bad <- 1
+    if seq <> igcStSeq0 + seg * igcStMss || len <> 54 + n || psh <> last then bad <- 1
+    if bad = 0 then bad <- igcStCheckPayload f seg n
+    s.igcStQBad <- s.igcStQBad + igcStQueueBad s q buf fl
+    s.igcStGot <- s.igcStGot + 1
+    s.igcStBad <- s.igcStBad + bad
+    bufRelease buf
+
+let igcRxOne (s: IgcState) (q: int) (i: int) (st: int) =
+    let d = igcRxD s q i
+    let len = kRd16 d 12<bytes>
+    let buf = igcMapGet (igcRxM s q i)
     let good = (st &&& rxdStatEop) <> 0 && (st &&& (1 <<< rxdErrRxeBit)) = 0 && buf <> 0
     if good then
-        nicSetFrameLen buf len
-        nicSetFlags buf (igcRxFlags st)
-        igcRxCount <- igcRxCount + 1
-        if ringTryWriteWake igcRxRing buf = 0 then
-            igcRxDrops <- igcRxDrops + 1
-            nicBufRelease buf
+        ndSetLen buf len
+        let fl = igcRxHash s buf d (igcRxFlags s st)
+        ndSetFlags buf fl
+        if s.igcStMode = 1 then igcStCheck s q buf len fl
+        else
+            s.igcRxCount <- s.igcRxCount + 1
+            if fl &&& ndfRxL4Ok <> 0 then s.igcRxCsumOk <- s.igcRxCsumOk + 1
+            if ndDrvDeliver s.igcRxRing buf = 0 then s.igcRxDrops <- s.igcRxDrops + 1
     else
-        igcRxDrops <- igcRxDrops + 1
-        if buf <> 0 then nicBufRelease buf
-    igcRxArm i |> ignore
+        s.igcRxDrops <- s.igcRxDrops + 1
+        if buf <> 0 then bufRelease buf
+    igcRxArm s q i |> ignore
 
-let igcRxPoll () =
+let igcRxPollQ (s: IgcState) (q: int) =
     let mutable n = 0
     let mutable go = 1
+    let mutable nx = igcRxNextGet s q
     while go = 1 do
-        let d = igcRxDesc + igcRxNext * 16
-        let st = ptrRead32 (d + 8) &&& igcMask32
+        let st = kRd32 (igcRxD s q nx) 8<bytes>
         if st &&& rxdStatDd = 0 then go <- 0
         else
-            igcRxOne igcRxNext st
-            igcRxNext <- (igcRxNext + 1) % igcRingSize
+            igcRxOne s q nx st
+            nx <- (nx + 1) % igcRingSize
             n <- n + 1
             if n >= igcRingSize then go <- 0
+    igcRxNextSet s q nx
     if n > 0 then
-        igcW (regRdt 0) ((igcRxNext - 1 + igcRingSize) % igcRingSize)
+        igcW s (regRdt q) ((nx - 1 + igcRingSize) % igcRingSize)
     n
 
-// ============================================================================
-// Interrupts: ISR stubs set a flag word and wake the waiting driver
-// ============================================================================
+let igcRxPoll (s: IgcState) () =
+    let mutable n = 0
+    let mutable q = 0
+    while q < s.igcNq do
+        n <- n + igcRxPollQ s q
+        q <- q + 1
+    n
 
-// The wake is a lock cmpxchg SLEEPING(3) -> READY(1) on the waiter's state:
-// a plain "state = READY" store could hit a proc that is already running
-// (woken by another source, waiter not yet cleared) and let a second CPU
-// dispatch it from a stale save area. The flag word persists, so a skipped
-// wake is never lost: the proc's next sync sees the flag.
-let igcWriteStub (stub: int) (flagAddr: int) (flagVal: int) =
-    let eoiAddr = (0xFEE <<< 20) + 0xB0
-    let code = [| 0x50; 0x51; 0x52;                                   // push rax, rcx, rdx
-                  0xB9; flagAddr &&& 0xFF; (flagAddr >>> 8) &&& 0xFF; (flagAddr >>> 16) &&& 0xFF; (flagAddr >>> 24) &&& 0xFF;
-                  0xC7; 0x01; flagVal; 0x00; 0x00; 0x00;              // mov dword [rcx], flagVal
-                  0x8B; 0x41; 0x04;                                   // mov eax, [rcx+4]  (waiter state addr)
-                  0x85; 0xC0;                                         // test eax, eax
-                  0x74; 0x11;                                         // jz eoi
-                  0x48; 0x89; 0xC2;                                   // mov rdx, rax
-                  0xB8; 0x03; 0x00; 0x00; 0x00;                       // mov eax, PROC_SLEEPING
-                  0xB9; 0x01; 0x00; 0x00; 0x00;                       // mov ecx, PROC_READY
-                  0xF0; 0x0F; 0xB1; 0x0A;                             // lock cmpxchg [rdx], ecx
-                  0xB9; eoiAddr &&& 0xFF; (eoiAddr >>> 8) &&& 0xFF; (eoiAddr >>> 16) &&& 0xFF; (eoiAddr >>> 24) &&& 0xFF;
-                  0x31; 0xC0;                                         // xor eax, eax
-                  0x89; 0x01;                                         // mov [rcx], eax  (EOI)
-                  0x5A; 0x59; 0x58;                                   // pop rdx, rcx, rax
-                  0x48; 0xCF |]                                       // iretq
+// ---- loopback self-test send side -------------------------------------------
+let igcPut16be (f: KPtr) (off: int) (v: int) =
+    kWr8 f (off * 1<bytes>) ((v >>> 8) &&& 0xFF)
+    kWr8 f ((off + 1) * 1<bytes>) (v &&& 0xFF)
+
+let igcPut32be (f: KPtr) (off: int) (v: int) =
+    igcPut16be f off ((v >>> 16) &&& 0xFFFF)
+    igcPut16be f (off + 2) (v &&& 0xFFFF)
+
+let igcStMacTo (s: IgcState) (f: KPtr) (off: int) =
     let mutable i = 0
-    while i < Array.length code do
-        ptrWrite8 (stub + i) code.[i]
+    while i < 6 do
+        kWr8 f ((off + i) * 1<bytes>) (igcMacByte s.igcMac i)
         i <- i + 1
 
-// INTx is level-triggered: the line stays asserted until ICR is read, so the
-// ISR first masks every cause (IMC = all) and the driver re-enables IMS after
-// reading ICR. Prefix (18 bytes) falls through into a normal stub at +18:
-//   push rax ; movabs rax, bar+IMC ; mov dword [rax], -1 ; pop rax
-let igcWriteIntxStub (stub: int) (flagAddr: int) =
-    let a = igcBar + regImc
-    let pre = [| 0x50; 0x48; 0xB8;
-                 a &&& 0xFF; (a >>> 8) &&& 0xFF; (a >>> 16) &&& 0xFF; (a >>> 24) &&& 0xFF;
-                 (a >>> 32) &&& 0xFF; (a >>> 40) &&& 0xFF; (a >>> 48) &&& 0xFF; (a >>> 56) &&& 0xFF;
-                 0xC7; 0x00; 0xFF; 0xFF; 0xFF; 0xFF;
-                 0x58 |]
+// IPv4/TCP super-frame from igcMac to itself, 10.99.0.1 -> 10.99.0.2
+let igcStBuild (s: IgcState) (f: KPtr) =
+    kZero f 56<bytes>
+    igcStMacTo s f 0
+    igcStMacTo s f 6
+    igcPut16be f 12 0x0800
+    kWr8 f 14<bytes> 0x45
+    igcPut16be f 16 (40 + igcStMss)       // the first segment's length
+    igcPut16be f 18 0x1234
+    igcPut16be f 20 0x4000
+    kWr8 f 22<bytes> 64
+    kWr8 f 23<bytes> 6
+    let src = (10 <<< 24) ||| (99 <<< 16) ||| 1
+    let dst = (10 <<< 24) ||| (99 <<< 16) ||| 2
+    igcPut32be f 26 src
+    igcPut32be f 30 dst
+    igcPut16be f 34 40000
+    igcPut16be f 36 5201
+    igcPut32be f 38 igcStSeq0
+    kWr8 f 46<bytes> 0x50
+    kWr8 f 47<bytes> 0x18                   // ACK | PSH (hardware keeps PSH for the last)
+    igcPut16be f 48 0xFFFF
+    // pseudo-header sum without the length (the TSO contract)
+    let mutable ps = ((src >>> 16) &&& 0xFFFF) + (src &&& 0xFFFF) + ((dst >>> 16) &&& 0xFFFF) + (dst &&& 0xFFFF) + 6
+    ps <- (ps &&& 0xFFFF) + (ps >>> 16)
+    ps <- (ps &&& 0xFFFF) + (ps >>> 16)
+    igcPut16be f 50 ps
     let mutable i = 0
-    while i < Array.length pre do
-        ptrWrite8 (stub + i) pre.[i]
+    while i < igcStPayload do
+        kWr8 f ((54 + i) * 1<bytes>) (igcStByte i)
         i <- i + 1
-    igcWriteStub (stub + 18) flagAddr 1
 
-let igcSetupMsix (cap: int) =
-    let tableBase = igcBarBase 3 + (pciRead32 igcBus igcDev igcFunc (cap + 4) &&& ~~~7)
-    igcMapRange (tableBase &&& ~~~0xFFF) 8192
-    msixEnable igcBus igcDev igcFunc cap
-    msixSetEntry msixLastTableBase 0 igcVecQueue
-    msixSetEntry msixLastTableBase 1 igcVecOther
-    igcW regGpie (gpieMsixMode ||| (1 <<< gpiePbaBit) ||| gpieEiame ||| gpieNsicr)
-    // RX queue 0 -> vector 0 (bits 7:0), TX queue 0 -> vector 0 (bits 15:8)
-    igcW regIvar0 ((0 ||| ivarValid) ||| ((0 ||| ivarValid) <<< 8))
-    igcW regIvarMisc ((1 ||| ivarValid) <<< 8)
-    igcW (regEitr 0) (196 <<< 2)
-    igcW regEiac 3            // auto-clear both vectors (Linux: eims_enable_mask)
-    igcW regEiam 3
-    msixUnmask igcBus igcDev igcFunc cap
-    igcIrqMode <- 2
+let igcStReport (s: IgcState) (segs: int) =
+    if s.igcStGot = segs && s.igcStBad = 0 && s.igcStQBad = 0 then
+        putS "[I226] selftest tso ok segs="
+        putd segs
+        putS " bytes="
+        putd igcStPayload
+        putS " rxq="
+        putd s.igcNq
+        nl ()
+    else
+        putS "[I226] FAIL: selftest tso got="
+        putd s.igcStGot
+        putS "/"
+        putd segs
+        putS " bad="
+        putd s.igcStBad
+        putS " badq="
+        putd s.igcStQBad
+        nl ()
 
-let igcSetupMsi (cap: int) =
-    // 64-bit MSI: addr lo @+4, hi @+8, data @+12; 32-bit: data @+8
-    let ctl = pciRead16 igcBus igcDev igcFunc (cap + 2)
-    pciWrite32 igcBus igcDev igcFunc (cap + 4) (0xFEE <<< 20)
-    if ctl &&& 0x80 <> 0 then
-        pciWrite32 igcBus igcDev igcFunc (cap + 8) 0
-        pciWrite16 igcBus igcDev igcFunc (cap + 12) igcVecQueue
-    else pciWrite16 igcBus igcDev igcFunc (cap + 8) igcVecQueue
-    pciWrite16 igcBus igcDev igcFunc (cap + 2) ((ctl &&& ~~~0x70) ||| 1)
-    // INTx off while MSI is used
-    pciWrite16 igcBus igcDev igcFunc 0x04 (pciRead16 igcBus igcDev igcFunc 0x04 ||| 0x400)
-    igcIrqMode <- 1
+// fw_cfg opt/fsc/igc_selftest=1: before interrupts are enabled, put the MAC
+// in loopback, send one 40000-byte TSO super-frame and check the segments.
+let igcSelfTest (s: IgcState) () =
+    let h = bufAlloc ndTsoBufBytes
+    if h = 0 then putS "[I226] FAIL: selftest tso: no buf\n"
+    else
+        igcStBuild s (igcFrameK h)
+        ndSetLen h (54 + igcStPayload)
+        ndSetFlags h (ndfTxIpCsum ||| ndfTxL4Csum ||| ndfTxTso)
+        ndSetAux h igcStMss
+        ndSetHdrs h 14 34
+        let rctl = igcR s regRctl
+        igcW s regRctl (rctl ||| rctlLbmMac)
+        s.igcStMode <- 1
+        let segs = igcStSegs ()
+        let tso0 = s.igcTsoSegs
+        let tx0 = s.igcTxCount
+        if igcTxOne s h = 1 then igcW s (regTdt 0) s.igcTxTail
+        else bufRelease h
+        let mutable w = 0
+        while w < 2000 && s.igcStGot < segs do
+            delayUs 100
+            igcRxPoll s () |> ignore
+            w <- w + 1
+        igcTxReclaim s ()
+        s.igcStMode <- 0
+        igcW s regRctl rctl
+        s.igcTxCount <- tx0
+        s.igcTsoSegs <- tso0
+        igcStReport s segs
+
+// ============================================================================
+// Interrupt vectors and wakeup code are owned by the runtime.
+// ============================================================================
+
+// EIMS/EICR bits: queue vectors, then "other"
+let igcQueueBits (s: IgcState) () = (1 <<< s.igcNq) - 1
+let igcOtherBit (s: IgcState) () = 1 <<< s.igcNq
+let igcIvarRx (s: IgcState) (q: int) = if q < s.igcNq then q ||| ivarValid else 0
+
+let igcSetupMsix (s: IgcState) =
+    // Vectors 0..igcNq-1: RX queue q (TX queue 0 shares vector 0); vector
+    // igcNq: "other".  The queue vectors all enter one stub: the driver is
+    // one proc and drains every queue on any queue interrupt.
+    let mutable v = 0
+    while v < s.igcNq do
+        msixSetVector s.device v (irqWaitVector s.queueIrq) bspLapicId
+        igcW s (regEitr v) (196 <<< 2)
+        v <- v + 1
+    msixSetVector s.device s.igcNq (irqWaitVector s.otherIrq) bspLapicId
+    igcW s regGpie (gpieMsixMode ||| (1 <<< gpiePbaBit) ||| gpieEiame ||| gpieNsicr)
+    // IVAR(n): RX 2n bits 7:0, TX 2n bits 15:8, RX 2n+1 bits 23:16, TX 2n+1 bits 31:24
+    igcW s regIvar0 ((0 ||| ivarValid) ||| ((0 ||| ivarValid) <<< 8) ||| (igcIvarRx s 1 <<< 16))
+    igcW s (regIvar0 + 4) (igcIvarRx s 2 ||| (igcIvarRx s 3 <<< 16))
+    igcW s regIvarMisc ((s.igcNq ||| ivarValid) <<< 8)
+    igcW s regEiac (igcQueueBits s () ||| igcOtherBit s ())   // auto-clear all vectors (Linux: eims_enable_mask)
+    igcW s regEiam (igcQueueBits s () ||| igcOtherBit s ())
+    s.igcIrqMode <- 2
 
 // fw_cfg opt/fsc/igc_irq: highest interrupt mode to use (0 = INTx/poll,
 // 1 = MSI, 2 = MSI-X, the default), like Linux pci=nomsi. A test knob.
@@ -693,92 +809,89 @@ let igcCfgDigit (name: string) (dflt: int) =
         let c = fwcfgByte ()
         if c >= 48 && c <= 57 then c - 48 else dflt
 
-let igcIrqLimit () =
-    let key = fwcfgFind "opt/fsc/igc_irq"
-    if key = 0 then 2
-    else
-        fwcfgSel key
-        let c = fwcfgByte ()
-        if c >= 48 && c <= 50 then c - 48 else 2
-
-let igcSetupIrq () =
-    igcFlagPage <- pageAllocContiguous 1
-    let stubPage = pageAllocContiguous 1
-    igcStubPage <- stubPage
-    let lim = igcIrqLimit ()
-    if igcFlagPage = 0 || stubPage = 0 then igcIrqMode <- 0
-    else
-        memzero igcFlagPage 4096
-        igcWriteStub stubPage igcFlagPage 1
-        igcWriteStub (stubPage + 64) (igcFlagPage + 16) 2
-        idtSetEntry igcVecQueue stubPage
-        idtSetEntry igcVecOther (stubPage + 64)
-        let msix = pciFindCap igcBus igcDev igcFunc 0x11
-        let msi = pciFindCap igcBus igcDev igcFunc 0x05
-        if msix <> 0 && lim >= 2 then igcSetupMsix msix
-        elif msi <> 0 && lim >= 1 then igcSetupMsi msi
-        else igcIrqMode <- 0
+let igcSetupIrq (s: IgcState) irqMode =
+    if s.igcNq > 1 && msixOn s.device then igcSetupMsix s
+    elif irqMode >= 1 && msiProgram s.device (irqWaitVector s.queueIrq) bspLapicId then
+        pciIntxDisable s.device
+        s.igcIrqMode <- 1
 
 // Causes used with a single MSI / INTx vector
 let igcImsLegacy = icrRxt0 ||| icrTxdw ||| icrLsc ||| icrRxdmt0 ||| icrDrsta
 
 // Unmask what the driver handles
-let igcEnableIrqs () =
-    if igcIrqMode = 2 then
-        igcW regIms (icrLsc ||| icrDoutsync ||| icrDrsta)
-        igcW regEims 3
-    elif igcIrqMode = 1 || igcIrqMode = 3 then
-        igcW regIms igcImsLegacy
-    igcFlush ()
+let igcEnableIrqs (s: IgcState) () =
+    if s.igcIrqMode = 2 then
+        igcW s regIms (icrLsc ||| icrDoutsync ||| icrDrsta)
+        igcW s regEims (igcQueueBits s () ||| igcOtherBit s ())
+    elif s.igcIrqMode = 1 || s.igcIrqMode = 3 then
+        igcW s regIms igcImsLegacy
+    igcFlush s ()
 
 // ============================================================================
 // Bring-up (in the driver process) and the driver loop
 // ============================================================================
 
-let igcPutIrqMode () =
-    if igcIrqMode = 2 then putS "msix vectors=2"
-    elif igcIrqMode = 1 then putS "msi"
-    elif igcIrqMode = 3 then putS "intx"
+let igcPutIrqMode (s: IgcState) () =
+    if s.igcIrqMode = 2 then
+        putS "msix vectors="
+        putd (s.igcNq + 1)
+        putS " rxq="
+        putd s.igcNq
+    elif s.igcIrqMode = 1 then putS "msi"
+    elif s.igcIrqMode = 3 then putS "intx"
     else putS "poll"
 
-let igcInit () =
-    if igcFind () = 0 then 0
-    else
+// RSS needs a vector per queue: igcMaxQ RX queues with MSI-X (and the
+// igc_irq limit allowing it), else one.  Decided before registering.
+let igcPlanQueues (s: IgcState) irqMode =
+    if msixCount s.device > igcMaxQ && irqMode >= 2 then s.igcNq <- igcMaxQ else s.igcNq <- 1
+    s.igcCaps <- if s.igcNq > 1 then igcCapsBase ||| ndCapRss else igcCapsBase
+    s.igcFeatures <- s.igcCaps
+
+// Announce the device as soon as the MAC is known (the stack's client
+// waits for registrations; link and IRQ setup take a while)
+let igcRegister port (s: IgcState) =
+    let bdf = (bdfBus s.device <<< 8) ||| (bdfDev s.device <<< 3) ||| bdfFn s.device
+    let macLo = int (s.igcMac &&& 0xFFFFFFFFL)
+    let macHi = int ((s.igcMac >>> 32) &&& 0xFFFFL)
+    if ndDrvRegisterQ port ndKindIgc s.igcCaps 1500 bdf macLo macHi s.igcTxRing s.igcRxRing s.igcCtlRing s.igcEvtRing s.igcNq = 0 then
+        putS "[I226] warn: netdev registration failed\n"
+
+let igcInit port (s: IgcState) limit selfTest =
     putS "[I226] probe "
-    igcPutBdf ()
+    igcPutBdf s ()
     putS " 8086:"
-    putx16 igcDevId
-    igcBar <- igcBarBase 0
-    putS " bar0="
-    putx32 igcBar
+    putx16 (pciRd16 s.device 2<regoff>)
     nl ()
-    pciEnableMemoryBusMaster igcBus igcDev igcFunc
-    igcMapRange igcBar 0x20000
-    igcReset ()
-    igcReadMac ()
+    pciEnable s.device true false true
+    igcReset s ()
+    igcReadMac s ()
     putS "[I226] MAC "
-    igcPutMac ()
+    igcPutMac s ()
     nl ()
-    igcW regCtrlExt (igcR regCtrlExt ||| ctrlExtDrvLoad)
-    igcPhyReset ()
-    igcSetupLink ()
-    igcSetupIrq ()
-    igcSetupTx ()
-    igcSetupRx ()
-    igcEnableIrqs ()
+    igcPlanQueues s limit
+    igcRegister port s
+    igcW s regCtrlExt (igcR s regCtrlExt ||| ctrlExtDrvLoad)
+    igcPhyReset s ()
+    igcSetupLink s ()
+    igcSetupIrq s limit
+    igcSetupTx s ()
+    igcSetupRx s ()
+    if selfTest then igcSelfTest s ()
+    igcEnableIrqs s ()
     putS "[I226] irq "
-    igcPutIrqMode ()
+    igcPutIrqMode s ()
     putS " rx/tx ring "
     putd igcRingSize
     nl ()
     1
 
 // The "other" cause (link change, ...) in MSI-X mode; any cause in MSI mode
-let igcHandleOther () =
-    let icr = igcR regIcr
-    if icr &&& icrLsc <> 0 then igcCheckLink ()
+let igcHandleOther (s: IgcState) () =
+    let icr = igcR s regIcr
+    if icr &&& icrLsc <> 0 then igcCheckLink s ()
     if icr &&& icrDrsta <> 0 then putS "[I226] warn: device reset asserted\n"
-    if igcIrqMode = 2 then igcW regEims 2
+    if s.igcIrqMode = 2 then igcW s regEims (igcOtherBit s ())
 
 // Interrupt ordering (edge-triggered MSI/MSI-X: an event that races the ack
 // must not be lost). Every mode acks BEFORE it drains and unmasks AFTER:
@@ -790,20 +903,20 @@ let igcHandleOther () =
 //   INTx   the ISR masks (IMC = all); ICR read; drain; IMS rewrite: a cause
 //          latched meanwhile asserts the line again.
 // The watchdog (igcWdTick) checks that nothing slips through anyway.
-let igcUnmask () =
-    igcServices <- igcServices + 1
-    if igcFault = 1 && igcServices = 20 && igcIrqMode >= 2 then
+let igcUnmask (s: IgcState) () =
+    s.igcServices <- s.igcServices + 1
+    if s.igcFault = 1 && s.igcServices = 20 && s.igcIrqMode >= 2 then
         putS "[I226] fault: dropping one unmask (opt/fsc/igc_fault)\n"
     else
-        if igcIrqMode = 2 then igcW regEims 1
-        if igcIrqMode = 3 then igcW regIms igcImsLegacy     // the ISR masked everything
+        if s.igcIrqMode = 2 then igcW s regEims (igcQueueBits s ())
+        if s.igcIrqMode = 3 then igcW s regIms igcImsLegacy     // the ISR masked everything
 
-let igcService () =
-    if igcIrqMode = 1 || igcIrqMode = 3 then igcHandleOther ()
-    if igcIrqMode = 0 then igcCheckLink ()
-    igcRxPoll () |> ignore
-    igcTxPump ()
-    igcUnmask ()
+let igcService (s: IgcState) () =
+    if s.igcIrqMode = 1 || s.igcIrqMode = 3 then igcHandleOther s ()
+    if s.igcIrqMode = 0 then igcCheckLink s ()
+    igcRxPoll s () |> ignore
+    igcTxPump s ()
+    igcUnmask s ()
 
 // Lost-interrupt watchdog (interrupt modes). Only an interrupt drains RX
 // and unmasks; other wakes (TX buffers, client requests) just pump TX, so
@@ -813,47 +926,50 @@ let igcService () =
 // two ticks in a row with no interrupt in between was never signalled:
 // count it, warn, service it. (One tick is not proof: the interrupt may
 // be in flight or EITR-deferred.)
-let igcWorkPending () =
-    let rx = ptrRead32 (igcRxDesc + igcRxNext * 16 + 8) &&& rxdStatDd
-    let last = (igcTxTail - 1 + igcRingSize) % igcRingSize
-    let tx = if igcTxClean <> igcTxTail then ptrRead32 (igcTxDesc + last * 16 + 12) &&& txdStatDd else 0
+let igcWorkPending (s: IgcState) () =
+    let mutable rx = 0
+    let mutable q = 0
+    while q < s.igcNq do
+        rx <- rx ||| (kRd32 (igcRxD s q (igcRxNextGet s q)) 8<bytes> &&& rxdStatDd)
+        q <- q + 1
+    let last = (s.igcTxTail - 1 + igcRingSize) % igcRingSize
+    let tx = if s.igcTxClean <> s.igcTxTail then kRd32 (igcTxD s last) 12<bytes> &&& txdStatDd else 0
     if rx <> 0 || tx <> 0 then 1 else 0
 
-let igcWdLost () =
-    igcLost <- igcLost + 1
+let igcWdLost (s: IgcState) () =
+    s.igcLost <- s.igcLost + 1
     putS "[I226] warn: lost interrupt (work pending, no interrupt for 100 ms) lost="
-    putd igcLost
+    putd s.igcLost
     nl ()
-    igcWdSeen <- 0
-    igcService ()
+    s.igcWdSeen <- 0
+    igcService s ()
 
-let igcWdTick () =
-    if igcWorkPending () = 0 then igcWdSeen <- 0
-    elif igcWdSeen = 1 && igcWdIrqs = igcIrqs then igcWdLost ()
+let igcWdTick (s: IgcState) () =
+    if igcWorkPending s () = 0 then s.igcWdSeen <- 0
+    elif s.igcWdSeen = 1 && s.igcWdIrqs = s.igcIrqs then igcWdLost s ()
     else
-        igcWdSeen <- 1
-        igcWdIrqs <- igcIrqs
+        s.igcWdSeen <- 1
+        s.igcWdIrqs <- s.igcIrqs
 
 // No MSI/MSI-X: route INTx through the IOAPIC from the ACPI _PRT
 // (pciIrqRoute, track P's ACPI service; must run in a proc). Falls back to
 // polling when there is no pin, no route or no IOAPIC.
-let igcSetupIntx () =
-    let pin = pciRead8 igcBus igcDev igcFunc 0x3D
-    let r = if pin >= 1 && pin <= 4 then pciIrqRoute igcBus igcDev pin else -1
+let igcSetupIntx acpi (s: IgcState) =
+    let pin = pciRd8 s.device 0x3D<regoff>
+    let r = if pin >= 1 && pin <= 4 then pciIrqRoute acpi (bdfBus s.device) (bdfDev s.device) pin else -1
     if r < 0 then putS "[I226] irq intx: no route, polling\n"
     else
         let gsi = r &&& 0xFFFFFF
         let low = (r >>> 24) &&& 1
         let level = (r >>> 25) &&& 1
-        igcWriteIntxStub (igcStubPage + 128) igcFlagPage
-        idtSetEntry igcVecQueue (igcStubPage + 128)
-        if ioapicRouteGsi gsi igcVecQueue bspLapicId low level = 1 then
+        irqWaitMask s.queueIrq s.igcBar (regImc * 1<regoff>) (-1)
+        if ioapicRouteGsi gsi (int (irqWaitVector s.queueIrq)) bspLapicId low level = 1 then
             // ICR clears on read only while the interrupt is asserted, unless
             // GPIE.NSICR: the ISR has masked it (IMC) by the time we read ICR.
-            igcW regGpie (igcR regGpie ||| gpieNsicr)
-            pciWrite16 igcBus igcDev igcFunc 0x04 (pciRead16 igcBus igcDev igcFunc 0x04 &&& ~~~0x400)
-            igcIrqMode <- 3
-            igcEnableIrqs ()
+            igcW s regGpie (igcR s regGpie ||| gpieNsicr)
+            pciWr16 s.device 4<regoff> (pciRd16 s.device 4<regoff> &&& ~~~0x400)
+            s.igcIrqMode <- 3
+            igcEnableIrqs s ()
             putS "[I226] irq intx pin="
             putc (64 + pin)
             putS " gsi="
@@ -865,75 +981,139 @@ let igcSetupIntx () =
 // Wait for work. Interrupt modes block in an untimed sync (link changes
 // arrive as the LSC interrupt); polling mode never blocks, it yields.
 // Result: 1 = queue interrupt / poll pass, 2 = "other" interrupt (MSI-X),
-// >= igcCtlTag = a client request, else (> 2) a TX buffer taken from the
-// TX ring. The event is built once by the caller: the hot loop allocates
-// nothing, so the driver heap stays idle.
-let igcCtlTag = 1 <<< 40
+// <= igcCtlTag = a client request (word = igcCtlTag - r), else (> 2) a TX
+// buffer taken from the TX ring; NOT_READY (-1) = watchdog tick. Control
+// words are small and non-negative, so the negative encoding fits a 32-bit
+// int. The event is built once by the caller: the hot loop allocates
+// nothing, so the driver heap stays idle. The Wrap only tags (pure).
+let igcCtlTag = -16
 
-let igcWaitEvent (qFlag: int) (oFlag: int) =
-    let ctl = Wrap(Recv igcCtlRing, fun v -> v ||| igcCtlTag)
-    if igcIrqMode = 2 then Choose(WaitFlag qFlag, Choose(WaitFlag oFlag, Choose(ctl, Recv igcTxRing)))
-    else Choose(WaitFlag qFlag, Choose(ctl, Recv igcTxRing))
+let igcWaitEvent (s: IgcState) (tx: bool) =
+    let ctl = Wrap(Recv s.igcCtlRing, fun v -> igcCtlTag - v)
+    let work = if tx then Choose(ctl, Recv s.igcTxRing) else ctl
+    let rest = if s.igcIrqMode = 2 then Choose(Wrap(WaitIrq s.otherIrq, fun _ -> 2), work) else work
+    Choose(WaitIrq s.queueIrq, rest)
 
-let igcPollWait () =
-    let c = ringTryRead igcCtlRing
-    if c >= 0 then c ||| igcCtlTag
+let igcWait (s: IgcState) (evt: Event) (limit: Deadline) =
+    if s.igcIrqMode > 0 then syncUntil evt limit
     else
-        let b = ringTryRead igcTxRing
-        if b > 0 then b
+        let c = ringTryRead s.igcCtlRing
+        if c >= 0 then igcCtlTag - c
         else
-            yield_ ()
-            1
+            let b = if s.igcTxPending = 0 then ringTryRead s.igcTxRing else 0
+            if b > 0 then b
+            else
+                yieldProc ()
+                1
 
-let igcWdTsc () = if tscPerUs > 0 then 100000 * tscPerUs else 100000000
-let mutable igcWdNext = 0
+// Control words from the stack: (op <<< 24) ||| arg
+let igcSetPromisc (s: IgcState) (on: int) =
+    let v = igcR s regRctl
+    if on = 1 then igcW s regRctl (v ||| rctlUpe ||| rctlMpe)
+    else igcW s regRctl (v &&& ~~~(rctlUpe ||| rctlMpe))
 
-// NOT_READY (-1) = nothing until the next watchdog tick
-let igcWaitIrq (evt: Event) =
-    let left = igcWdNext - cpuRdtsc ()
-    if left <= 0 then NOT_READY else sync evt left
+// Multicast hash (12 bits, MO = 0): MTA[hash >> 5] bit (hash & 31)
+let igcMcAdd (s: IgcState) (hash: int) =
+    let reg = regMta + ((hash >>> 5) &&& 0x7F) * 4
+    igcW s reg (igcR s reg ||| (1 <<< (hash &&& 31)))
 
-let igcWait (evt: Event) =
-    if igcIrqMode > 0 then igcWaitIrq evt else igcPollWait ()
+let igcSetMtu (mtu: int) =
+    if mtu > 1500 then
+        putS "[I226] mtu "
+        putd mtu
+        putS " not supported (2 KiB buffers): keeping 1500\n"
 
-let igcWdDue () =
-    if igcIrqMode > 0 && cpuRdtsc () >= igcWdNext then
-        igcWdTick ()
-        igcWdNext <- cpuRdtsc () + igcWdTsc ()
+// ethtool -K: the stack decides the TX offloads (it reads the mask back
+// from STATS); RX csum / hash are reported only while enabled.
+let igcSetFeatures (s: IgcState) (mask: int) =
+    s.igcFeatures <- mask &&& s.igcCaps
+    igcSendStats s ()
 
-let igcOnCtl (r: int) =
-    if (r &&& 0xFF) = nicCtlStats then igcSendStatus nicStStats
+let igcOnCtl (s: IgcState) (r: int) =
+    let op = (r >>> 24) &&& 0xFF
+    let arg = r &&& 0xFFFFFF
+    if op = ndCtlStats then igcSendStats s ()
+    if op = ndCtlPromisc then igcSetPromisc s arg
+    if op = ndCtlMcAdd then igcMcAdd s arg
+    if op = ndCtlMtu then igcSetMtu arg
+    if op = ndCtlFeatures then igcSetFeatures s arg
 
-let igcOnTx (r: int) =
-    if igcTxPending = 0 then igcTxPending <- r
-    else nicBufRelease r
-
-let igcLoop () =
-    let qFlag = igcFlagPage
-    let oFlag = igcFlagPage + 16
-    if igcIrqMode = 0 && igcStubPage <> 0 then igcSetupIntx ()
-    let evt = igcWaitEvent qFlag oFlag
-    igcSendStatus nicStHello
-    igcCheckLink ()
+let igcLoop acpi (s: IgcState) =
+    if s.igcIrqMode = 0 then igcSetupIntx acpi s
+    let evt = igcWaitEvent s true
+    let busy = igcWaitEvent s false
+    igcCheckLink s ()
     putS "[I226] driver running\n"
-    igcWdNext <- cpuRdtsc () + igcWdTsc ()
+    let mutable nextWatchdog = deadlineInMs 100L<ms>
     let mutable running = 1
     while running = 1 do
-        let r = igcWait evt
-        if r = 1 || r = 2 then igcIrqs <- igcIrqs + 1
-        if r = 2 then igcHandleOther ()
-        if r >= igcCtlTag then igcOnCtl r
-        if r > 2 && r < igcCtlTag then igcOnTx r
-        if r = 1 || igcIrqMode = 0 then igcService () else igcTxPump ()
-        igcWdDue ()
+        let r = igcWait s (if s.igcTxPending = 0 then evt else busy) nextWatchdog
+        if s.igcIrqMode <> 0 && (r = 1 || r = 2) then s.igcIrqs <- s.igcIrqs + 1
+        if r = 2 then igcHandleOther s ()
+        if r <= igcCtlTag then igcOnCtl s (igcCtlTag - r)
+        if r > 2 && bufTake r = 1 then s.igcTxPending <- r
+        if r = 1 || s.igcIrqMode = 0 then igcService s () else igcTxPump s ()
+        if s.igcIrqMode > 0 && deadlinePassed nextWatchdog then
+            igcWdTick s ()
+            nextWatchdog <- deadlineInMs 100L<ms>
 
-// The driver process. Rings from the spawner (see the header); no NIC ->
-// one nicStAbsent status and exit.
-let igcProc (tx: int) (rx: int) (ctl: int) (st: int) =
-    igcTxRing <- tx
-    igcRxRing <- rx
-    igcCtlRing <- ctl
-    igcStRing <- st
-    igcFault <- igcCfgDigit "opt/fsc/igc_fault" 0
-    if igcInit () = 1 then igcLoop ()
-    else igcSendStatus nicStAbsent
+let private igcProc (port, acpi, (b: Bdf, limit, selfTest, fault)) =
+    bufCapStrict ()
+    let s =
+        { igcTxRing = 0
+          igcRxRing = 0
+          igcCtlRing = 0
+          igcEvtRing = 0
+          igcMac = 0L
+          igcLinkUp = 0
+          igcLinkDowns = 0
+          igcLinkMbps = 0
+          device = b
+          igcBar = barMap (pciBarOf b 0)
+          igcIrqMode = 0
+          queueIrq = irqWaitAlloc ()
+          otherIrq = irqWaitAlloc ()
+          igcRxDesc = dmaPages 1<pages>
+          igcTxDesc = dmaPages 1<pages>
+          igcRxMap = dmaBufK (dmaPages 1<pages>)
+          igcTxMap = dmaBufK (dmaPages 1<pages>)
+          igcNq = 1
+          igcCaps = igcCapsBase
+          igcFeatures = igcCapsBase
+          igcTsoSegs = 0
+          igcRxHashed = 0
+          igcRxCsumOk = 0
+          igcStMode = 0
+          igcStGot = 0
+          igcStBad = 0
+          igcStQBad = 0
+          igcTxTail = 0
+          igcTxClean = 0
+          igcRxCount = 0
+          igcTxCount = 0
+          igcRxDrops = 0
+          igcTxFull = 0
+          igcTxDrops = 0
+          igcIrqs = 0
+          igcLost = 0
+          igcWdSeen = 0
+          igcWdIrqs = 0
+          igcFault = fault
+          igcServices = 0
+          igcTxPending = 0
+          rxNextQ = Array.zeroCreate igcMaxQ }
+    s.igcTxRing <- ringCreate 256
+    s.igcRxRing <- ringCreate 256
+    s.igcCtlRing <- ringCreate 16
+    s.igcEvtRing <- ringCreate 16
+    if s.igcTxRing <> 0 && s.igcRxRing <> 0 && s.igcCtlRing <> 0 && s.igcEvtRing <> 0 then
+        if igcInit port s limit selfTest = 1 then igcLoop acpi s
+
+let igcBoot port acpi =
+    let i = igcFind ()
+    let entry =
+        if i < 0 then None
+        else Some (pciEntBdf i, min 2 (igcCfgDigit "opt/fsc/igc_irq" 2),
+                   igcCfgDigit "opt/fsc/igc_selftest" 0 = 1, igcCfgDigit "opt/fsc/igc_fault" 0)
+    let p = ndSpawnRouted "igc" port acpi entry igcProc
+    if entry.IsSome && p = 0<pid> then kernelPanic "igc wiring"

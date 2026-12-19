@@ -77,6 +77,14 @@ type PciConfig(onPowerState: int -> int -> unit) =
     static member MsiEnd = 0xF8
     member _.Reset() = init ()
     member _.PowerState = get16 0xFC &&& 3
+    /// PMCSR.PME_En (bit 8), set by the host when it allows this function to wake the system.
+    member _.PmeEnabled = get16 0xFC &&& 0x100 <> 0
+    /// Wake event: PMCSR.PME_Status (bit 15, RW1C) is set when PME_En allows it; true = PME# asserted.
+    member _.AssertPme() =
+        if get16 0xFC &&& 0x100 <> 0 then
+            put16 0xFC (get16 0xFC ||| 0x8000)
+            true
+        else false
     member _.ModelCapHead = 0x80
 
     member _.Read(off: int, len: int) : uint32 option =
