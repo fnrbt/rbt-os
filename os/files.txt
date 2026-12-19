@@ -187,6 +187,8 @@ os/win_image.fs
 os/win_surface.fs
 os/um_section.fs
 os/raw_surface.fs
+user/browser/BrowserPaint.fs
+os/browser_app.fs
 os/hv_cow.fs
 os/hv_block.fs
 os/nt_services.fs

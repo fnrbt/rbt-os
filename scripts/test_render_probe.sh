@@ -51,7 +51,12 @@ grep -Fxq "${display%%,*}" <<< "$backends" || fail "$QEMU lacks display backend 
 
 extra=()
 probe="name=opt/fsc/render-probe,string=$mode"
-if [[ -n ${WISP_UNIT:-} ]]; then
+if [[ -n ${BROWSER_SOCKET:-} ]]; then
+    [[ $mode = software && -z ${RENDER_BOX:-}${WISP_UNIT:-} && ${NATIVE_APPS:-0} != 1 ]] || fail "BROWSER_SOCKET requires GL=0 and a dedicated desktop"
+    mode=browser
+    probe="name=opt/fsc/browser,string=1"
+    extra=(-serial "unix:${BROWSER_SOCKET//,/,,}")
+elif [[ -n ${WISP_UNIT:-} ]]; then
     [[ $mode = software && -z ${RENDER_BOX:-} && ${NATIVE_APPS:-0} != 1 ]] || fail "WISP_UNIT requires GL=0 and a dedicated desktop"
     mode=wisp
     probe="name=opt/fsc/wisp,string=1"
@@ -87,8 +92,8 @@ printf 'RENDER-PROBE: %s (%s, %s, %s)\n' "$mode" "$QEMU" "$display" "$work"
     -name render-probe -vga none -device "$device,id=render-gpu,xres=1024,yres=768" \
     -display "$display" -monitor none -nic none -no-reboot \
     -fw_cfg "$probe" \
-    "${extra[@]}" \
-    -serial "file:$work/serial.log" -qmp "unix:$sock,server=on,wait=off"
+    -serial "file:$work/serial.log" "${extra[@]}" \
+    -qmp "unix:$sock,server=on,wait=off"
 if [[ -n ${RENDER_BOX:-} ]]; then
     grep -aF '[RENDER-PROBE] loaded renderer tint PASS' "$work/serial.log"
 fi

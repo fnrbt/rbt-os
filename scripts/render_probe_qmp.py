@@ -60,7 +60,10 @@ SIZE = (1024, 768)
 class SerialProof:
     def __init__(self, stream, mode):
         self.stream = stream
-        if mode == "wisp":
+        if mode == "browser":
+            self.required = (b"[WEB] ready",)
+            self.opposite = (b"[WEB] FAIL",)
+        elif mode == "wisp":
             self.required = (b"[WISP] configured",)
             self.opposite = (b"[FOREIGN] fault",)
         elif mode == "apps":
@@ -265,6 +268,21 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
             if down:
                 go(px + dx, py + dy)
 
+    if mode == "browser":
+        bg, mint, orange = (20, 35, 56), (57, 213, 176), (255, 144, 72)
+        def tiles(im, left, right):
+            return (im.getpixel((176, 196)) == left and im.getpixel((336, 196)) == right
+                    and im.getpixel((256, 196)) == bg)
+        witness("browser", lambda im: tiles(im, mint, bg))
+        key("spc")
+        witness("browser-moved", lambda im: tiles(im, bg, orange))
+        key("spc")
+        witness("browser-restored", lambda im: tiles(im, mint, bg))
+        key("esc")
+        witness("browser-closed", lambda im: im.getpixel((176, 196)) != mint)
+        print("WEB: live VM frames, Space round trip and close PASS", flush=True)
+        return
+
     if mode == "wisp":
         def frame(im, enabled):
             return (im.getpixel((200, 99)) == ((92, 154, 232) if enabled else (82, 97, 116))
@@ -338,7 +356,7 @@ def probe(qmp, vm, proof, work, mode, capture, deadline):
             raise RuntimeError(f"missing serial proofs: {missing}")
         time.sleep(0.1)
 
-    if mode in ("apps", "wisp"):
+    if mode in ("apps", "wisp", "browser"):
         exercise_apps(qmp, vm, proof, work, deadline, mode)
         qmp.command("quit")
         if vm.wait(timeout=5) != 0:

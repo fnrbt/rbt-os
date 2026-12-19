@@ -1,0 +1,16 @@
+<!doctype html>
+<style>
+  body { margin: 0 }
+  main { width: 320px; height: 200px; background: #142338 }
+  #tile { position: absolute; top: 60px; left: 40px; width: 80px; height: 80px; background: #39d5b0 }
+  #tile.right { left: 200px; background: #ff9048 }
+</style>
+<main><div id="tile"></div></main>
+<script>
+  document.addEventListener('keydown', event => {
+    if (event.key === ' ') {
+      event.preventDefault();
+      document.getElementById('tile').classList.toggle('right');
+    }
+  });
+</script>

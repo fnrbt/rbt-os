@@ -156,6 +156,8 @@ let private stormLevel =
         if d > 0 && d <= 9 then d else 0
 let private dinahProbe = fwcfgFind "opt/fsc/dinah" <> 0
 let private widget = dinahProbe && fwcfgFind "opt/fsc/wisp" <> 0
+let private web = fwcfgFind "opt/fsc/browser" <> 0
+let private appDesktop = nativeApps || widget || web
 let private capsProbe = fwcfgFind "opt/fsc/caps" <> 0
 let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe) stormLevel
 let private hvInput = hvBoot ()
@@ -318,7 +320,7 @@ let private inputLink enabled =
 let desktopInput =
     match hvInput with
     | Some boot -> boot.GpuMode > 0
-    | None -> nativeApps || widget || localDesktop || fwcfgFind "opt/fsc/render-probe" <> 0
+    | None -> appDesktop || localDesktop || fwcfgFind "opt/fsc/render-probe" <> 0
 let guestDisplay0 = match hvInput with Some boot -> boot.GpuMode > 0 || boot.FbMode > 0 | None -> localDesktop
 let guestDisplay1 = localDesktop || (match hvInput with Some boot -> boot.Managed <> 0 && boot.GpuMode > 0 | None -> false)
 let private ps2Input = inputLink true
@@ -891,15 +893,24 @@ let private displayAudio =
     | None -> struct (displayAudioAbsent, displayAudioAbsent)
 pageInitPatWc ()
 let recPlan = recPrepare ()
+let private widgetLane = gpuWirePort true false false "Dinah" 0 0 widget
+let private webLane = gpuWirePort true false false "Browser" (if widget then 360 else 0) 0 web
 let graphics =
     let struct (_, gpuAudio) = displayAudio
     let presentation =
         if fwcfgFind "opt/fsc/compblit-test" <> 0 then GpuSurfaceProof
         elif fwcfgFind "opt/fsc/compdemo" <> 0 then GpuCompositorDemo
-        elif nativeApps || widget || engineScreen || (winProbe && fwcfgFind "opt/fsc/win-left" <> 0) then GpuApplicationDesktop
+        elif appDesktop || engineScreen || (winProbe && fwcfgFind "opt/fsc/win-left" <> 0) then GpuApplicationDesktop
         else GpuDemoDesktop
     let renderEnv = if fwcfgFind "opt/fsc/render-probe" <> 0 then BoxProbe.renderEnvironment () else None
-    gpuStart desktopInputs consoleInput.Tx (recCaptureServer recPlan) gpuAudio firmware.Graphics guestDisplay0 guestDisplay1 mixedDesktop presentation renderEnv appFile widget
+    let struct (_, widgetServer) = widgetLane
+    let struct (_, webServer) = webLane
+    let ports =
+        if widget && web then [| widgetServer; webServer |]
+        elif widget then [| widgetServer |]
+        elif web then [| webServer |]
+        else [||]
+    gpuStart desktopInputs consoleInput.Tx (recCaptureServer recPlan) gpuAudio firmware.Graphics guestDisplay0 guestDisplay1 mixedDesktop presentation renderEnv appFile ports
 
 // Start the namespace with separate clients for each role. A failed or absent
 // namespace leaves the console its explicit FADT power fallback.
@@ -1024,7 +1035,12 @@ if faultProbeKey <> 0 then
 let umHostPid = usermodeStartIsolated userBoot
 umLatStart userBoot
 if componentProbe then umComponentStart userBoot.Gate
-if dinahProbe then ForeignApp.boot userBoot.Gate true graphics.Widget
+if web then
+    let struct (client, _) = webLane
+    BrowserApp.start client
+if dinahProbe then
+    let struct (client, _) = widgetLane
+    ForeignApp.boot userBoot.Gate true client
 if capsProbe then ForeignApp.boot userBoot.Gate false gpuNoPort
 let private startPager diskBoot =
     let profile =

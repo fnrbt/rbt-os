@@ -713,9 +713,9 @@ let private gpuDisplayRoot () =
             displays <- { Bdf = bdf; Vendor = vendor; Device = device; Revision = pciRevOf i } :: displays
     { Gop = gop; Shared = List.rev shared; Displays = List.rev displays }
 
-type GpuBootPorts = { Guest0: GpuPort; Guest1: GpuPort; Linux: GpuPort; Console: GpuPort; Widget: GpuPort }
+type GpuBootPorts = { Guest0: GpuPort; Guest1: GpuPort; Linux: GpuPort; Console: GpuPort }
 
-let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (audioPort: DisplayAudioPort) firmware guest0 guest1 mixed presentation renderEnv appFile widget =
+let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (audioPort: DisplayAudioPort) firmware guest0 guest1 mixed presentation renderEnv appFile (extra: GpuServerPort[]) =
     let root = gpuDisplayRoot ()
     let proof = gfxRenderProbeMode ()
     let presentation = if proof = RenderProbeOff then presentation else GpuApplicationDesktop
@@ -742,8 +742,7 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
     let struct (appClients, appServers) =
         if appFile <> 0L then AppHost.wire () else struct ([||], [||])
     let ports = if appServers.Length = 0 then ports else Array.append ports appServers
-    let struct (widgetClient, widgetServer) = gpuWirePort true false false "Dinah" 0 0 widget
-    let ports = if widget then Array.append ports [| widgetServer |] else ports
+    let ports = if extra.Length = 0 then ports else Array.append ports extra
     let wire owner =
         let moved = Array.zeroCreate<GpuServerPort> ports.Length
         let mutable wired = true
@@ -776,13 +775,12 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
         gpuClosePort guestA
         gpuClosePort guestB
         gpuClosePort linux
-        gpuClosePort widgetClient
         gpuClosePort console
         gpuClosePort outer
         gpuClosePort render
         kernelPanic "GPU endpoint wiring"
     AppHost.start appClients appFile
-    { Guest0 = guestA; Guest1 = guestB; Linux = linux; Console = console; Widget = widgetClient }
+    { Guest0 = guestA; Guest1 = guestB; Linux = linux; Console = console }
 
 // Panic path (ap.fs): no closures, no locks; draws were already made to the
 // scanout by the panic screen code.  virtio-gpu needs a transfer + flush to

@@ -24,6 +24,12 @@ To use a native C provider instead of F# or translated Wasm, run `bash user/boxe
 
 For the interactive test, run `scripts/test_render_probe.sh` with `GL=0`, a pinned EFI and `RENDER_BOX` set to either the F# blend image or `wasm-blend.rbx` from `user/wasm/test.sh`. The leaf loads `rbt.renderer` through its supplied environment, disconnects from the registry and uses the image when **Tint** is clicked. Without `RENDER_BOX` the software probe uses the built-in blend function.
 
+## Live browser display-list test
+
+With the sibling browser's Debug app and engine snapshot built, start `python3 user/browser/serve.py /tmp/rbt-browser.sock`. In another terminal, run `GL=0 BROWSER_SOCKET=/tmp/rbt-browser.sock bash scripts/test_render_probe.sh` with a pinned EFI. Use a private directory for the socket on shared systems.
+
+The browser VM runs **on the host**. The guest sends Space through a dedicated second serial port and paints the resulting `VmWire` display lists into its own window. This tests live JS-driven repaint, not a guest browser runtime. Only opaque fill colors and integer rectangles are accepted; unsupported frames are never presented.
+
 ## Native desktop and Dinah
 
 Build the Dinah unit with `sh user/dinah/build.sh .cache/unit`. Run `GL=0 WISP_UNIT=$PWD/.cache/unit bash scripts/test_render_probe.sh` with a pinned EFI for a dedicated desktop. The Dinah client discovers `wisp` and controls a checkbox using `show` and `next`. Only the F# provider holds a compositor port. The probe clicks the box, toggles it back with Space and exits with Escape. The headless run gets no display authority.
