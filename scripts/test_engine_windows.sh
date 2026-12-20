@@ -10,12 +10,13 @@
 # Add NOTEPAD=1 for fast Alt+Tab round trips and peer clipboard isolation.
 # NT_PUZZLES=1 builds Simon Tatham's Fifteen (F8) with the pinned MinGW
 # compiler and downloads verified headers/source, or use matching ENGINE_PAGES.
-# NT_DOCUMENTS=1 opens D:\notes.txt in Notepad (F9). The private flat D:
-# holds four files up to 4 KiB each. Both tests require NT_DISKS=1 to check
+# NT_DOCUMENTS=1 exercises Clipboard Viewer (F4), Notepad Save As/Open (F7)
+# and D:\notes.txt (F9). Each private flat D: holds four files up to 8 KiB
+# each. Both tests require NT_DISKS=1 to check
 # checkpoint persistence across F12; add NT_RECOVERY=1 WINAPPS=1 for cold boot.
 # LINUX_DESKTOP=1 checks the same xterm shell and Xorg scanout after each restart.
 # HOME_DESKTOP=1 adds Home, Dinah and the browser to that Linux run. Supply
-# HOME_RBO, WISP_UNIT and either BROWSER_JS or a listening BROWSER_SOCKET.
+# HOME_RBO, WISP_UNIT and either BROWSER_IMAGE or a listening BROWSER_SOCKET.
 # With the host producer, the socket serves only one boot.
 # COM2 remains connected until QEMU exits. The producer's own timeout (90s
 # in serve.py) is separate from TIMEOUT, including when using SSH forwarding.
@@ -35,23 +36,25 @@ if [[ ${HOME_DESKTOP:-0} == 1 ]]; then
         exit 2
     fi
     home=$(realpath -- "${HOME_RBO:?supply home.rbo}")
+    package=$(realpath -e -- "${COMPOSIT_RBO:-${home%/*}/Composit.rbo}")
     [[ -s $home ]] || { printf 'Missing Home RBO: %s\n' "$home" >&2; exit 2; }
     unit=$(realpath -- "${WISP_UNIT:?set WISP_UNIT to the normal Dinah client directory}")
     for file in dinah.elf counters.dnu blend.rbx; do
         [[ -s $unit/$file ]] || { printf 'Missing Wisp file: %s\n' "$unit/$file" >&2; exit 2; }
     done
-    if [[ -n ${BROWSER_JS:-} ]]; then
-        [[ -s $BROWSER_JS && -z ${BROWSER_SOCKET:-} ]] || { echo 'supply only one browser source' >&2; exit 2; }
-        image=$(realpath -- "$BROWSER_JS")
-        browser=(-fw_cfg "name=opt/fsc/browser-js,file=${image//,/,,}")
+    if [[ -n ${BROWSER_IMAGE:-} ]]; then
+        [[ -s $BROWSER_IMAGE && -z ${BROWSER_SOCKET:-} ]] || { echo 'supply only one browser source' >&2; exit 2; }
+        image=$(realpath -- "$BROWSER_IMAGE")
+        browser=(-fw_cfg "name=opt/fsc/browser-image,file=${image//,/,,}")
     else
-        socket=$(realpath -- "${BROWSER_SOCKET:?start the browser producer or set BROWSER_JS}")
+        socket=$(realpath -- "${BROWSER_SOCKET:?start the browser producer or set BROWSER_IMAGE}")
         [[ -S $socket ]] || { printf 'Missing browser socket: %s\n' "$socket" >&2; exit 2; }
         browser=(-serial "unix:${socket//,/,,}")
     fi
     # Combined boot media plus ACPI exceed QEMU's default 32 fw_cfg slots.
     browser+=(-global fw_cfg_io.x-file-slots=64
              -fw_cfg "name=opt/fsc/home,file=${home//,/,,}"
+             -fw_cfg "name=opt/fsc/compositor,file=${package//,/,,}"
              -fw_cfg name=opt/fsc/wisp,string=1
              -fw_cfg "name=opt/fsc/dinah,file=${unit//,/,,}/dinah.elf"
              -fw_cfg "name=opt/fsc/dinah-unit,file=${unit//,/,,}/counters.dnu"

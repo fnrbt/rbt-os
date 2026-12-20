@@ -41,6 +41,11 @@ type HvBootInput = {
     Media: HvBootMedia
 }
 
+// Both managed guests run concurrently, even with one manager. Repeated
+// single-guest boots do not overlap.
+let hvConcurrentVcpus (boot: HvBootInput) =
+    if boot.Managed = 0 then boot.CpuCount else boot.CpuCount * 2
+
 let hvShareBootMedia (media: HvBootMedia) identity = bufFrozenShare media.Bytes identity
 let hvTakeBootMedia (media: HvBootMedia) = bufFrozenTake media.Bytes
 let hvReleaseBootMedia (media: HvBootMedia) = bufFrozenRelease media.Bytes
@@ -197,11 +202,11 @@ let private fwRead (desc: KPtr) h (start: int<bytes>) (size: int<bytes>) file =
         ok
 
 // Boot composer only. Distinguish an absent optional grant from a damaged one.
-let fwBootPages name (limit: int<pages>) =
+let private fwBootFile name maximum pagesOnly =
     let file = hvFwcfgFile name
     let length = fwFileSize file
     if file = 0L then struct (noFrozenBuf, 0<bytes>)
-    elif length < 8192L || length > int64 limit * int64 pageBytes || length % int64 pageBytes <> 0L then
+    elif length <= 0L || length > maximum || (pagesOnly && (length < 8192L || length % int64 pageBytes <> 0L)) then
         struct (noFrozenBuf, -1<bytes>)
     else
         let size = int length * 1<bytes>
@@ -214,6 +219,13 @@ let fwBootPages name (limit: int<pages>) =
         if not (kIsNull desc) then pageFreeK desc
         if media = noFrozenBuf && h <> 0 then bufRelease h
         struct (media, size)
+
+let fwBootPages name (limit: int<pages>) =
+    fwBootFile name (int64 limit * int64 pageBytes) true
+
+let fwBootObject name (limit: int) =
+    let struct (media, _) = fwBootFile name (int64 limit) false
+    media
 
 let private fwMedia linux =
     let payload = if linux then 0L else hvFwcfgFile "opt/fsc/hv/test-payload"
@@ -308,8 +320,14 @@ let hvBoot () =
             match fwMedia linux with
             | None -> None
             | Some media ->
-                if managed <> 0 && fwSwitch "opt/fsc/hv/idle" = 1 then
+                // Install before AP heaps are copied. Managed and assigned
+                // Linux guests use bounded idle by default; an explicit zero
+                // keeps the polling scheduler available for comparisons.
+                let idle = "opt/fsc/hv/idle"
+                if linux && (managed <> 0 || hvFwcfgFile "opt/fsc/hv/edu" <> 0L) &&
+                   (hvFwcfgFile idle = 0L || fwSwitch idle = 1) then
                     procEnableHaltIdle ()
+                    rtEnableIdleWake ()
                     putS "[HV] bounded LAPIC idle enabled\n"
                 Some { Mode = mode; RamMiB = mib
                        CpuCount = if sn >= 1 && sn <= 8 then sn else 1

@@ -7,6 +7,7 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
 source scripts/hostfiles.sh
 home=$(realpath "${HOME_RBO:?supply a compiled Home application}")
+package=$(realpath -e -- "${COMPOSIT_RBO:-${home%/*}/Composit.rbo}")
 kernel=$(realpath "${VMLINUZ:?supply a Linux kernel}")
 efi=${OS_EFI:-${B_PIN_EFI:?supply an EFI or run with b}}
 qemu=$(realpath "${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}")
@@ -47,6 +48,7 @@ python3 -B harness/hv/home_linux.py "$work" "$seconds" "$qemu" \
     -monitor none -no-reboot -serial file:serial.log -qmp unix:qmp.sock,server=on,wait=off \
     -global fw_cfg_io.x-file-slots=64 \
     -fw_cfg "name=opt/fsc/home,file=${home//,/,,}" -fw_cfg name=opt/fsc/home-linux,string=1 \
+    -fw_cfg "name=opt/fsc/compositor,file=${package//,/,,}" \
     -fw_cfg "name=opt/fsc/home-clipboard,file=${work//,/,,}/clipboard" "${grants[@]}" \
     -fw_cfg name=opt/fsc/hv,string=linux -fw_cfg "name=opt/fsc/hv/kernel,file=${kernel//,/,,}" \
     -fw_cfg "name=opt/fsc/hv/initrd,file=${initrd//,/,,}" -fw_cfg "name=opt/fsc/hv/cmdline,string=loglevel=4 $proof=1" \

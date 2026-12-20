@@ -26,8 +26,7 @@ let private buffer (data: byte[]) =
     if h <> 0 then Rt.bytesCopyIn data (bufAddrPtr h)
     h
 
-let private grant data =
-    let h = buffer data
+let private grant h =
     if h = 0 then Error exhausted
     else
         let frozen = bufFreeze h
@@ -36,36 +35,50 @@ let private grant data =
             Error exhausted
         else Bytes frozen
 
-let private objectStore volume name initial =
+let private objectStore volume name initial limit =
     let mutable memory = initial
-    let read () = match volume with Some v -> RootVolume.read v name | None -> memory
-    let write data =
+    let read _ =
         match volume with
-        | Some v -> RootVolume.write v name data
-        | None -> memory <- Some data; true
+        | Some v ->
+            match RootVolume.readBuffer v name with
+            | None -> Error unknown
+            | Some h when bufLen h > limit -> bufRelease h; Error badType
+            | Some h -> grant h
+        | None ->
+            match memory with Some data -> grant (buffer data) | None -> Error unknown
+    let write b n =
+        match volume with
+        | Some v ->
+            // The writer still owns the frozen grant. Only a transferable
+            // DMA buffer crosses into JFS; no second managed array is needed.
+            let h = bufAlloc n
+            if h = 0 then false
+            elif bufFrozenCopyOut b 0<bytes> (bufAddrPtr h) (n * 1<bytes>) then RootVolume.writeBuffer v name h
+            else
+                bufRelease h
+                false
+        | None ->
+            match bufFrozenBytes b n with
+            | Some data -> memory <- Some data; true
+            | None -> false
     service "Blob/1" [|
-        methodOf 2 "read" wordKind bytesKind (fun _ ->
-            match read () with Some data -> grant data | None -> Error unknown)
+        methodOf 2 "read" wordKind bytesKind read
         methodOf 3 "write" bytesKind wordKind (fun arg ->
             match arg with
             | Bytes b ->
                 let n = bufFrozenLength b
-                if n < 1 || n > 65536 then Error badType
-                else
-                    match bufFrozenBytes b n with
-                    | Some data when write data -> Word (int64 n)
-                    | _ -> Error closed
+                if n < 1 || n > limit then Error badType
+                elif write b n then Word (int64 n)
+                else Error closed
             | _ -> Error badType)
     |]
-
-let private blob volume name = objectStore volume name None
 
 // Both grants come from the launching environment. Neither service can
 // reach the composer's private catalog or discover a different document.
 let private exchangeHost (channel, (document, clipboard)) =
     bufCapStrict ()
-    let doc = objectStore None "" document
-    let clip = objectStore None "" clipboard
+    let doc = objectStore None "" document 65536
+    let clip = objectStore None "" clipboard 65536
     let names = match document, clipboard with
                 | Some _, Some _ -> [| "document"; "clipboard" |]
                 | Some _, None -> [| "document" |]
@@ -82,7 +95,7 @@ let exchange document clipboard =
 
 let private storeHost (channel, (volume, name, role, allowed)) =
     bufCapStrict ()
-    let store = blob volume name
+    let store = objectStore volume name None (if role = "document" then AppCanvas.documentBytes else 65536)
     // A delegated document route remains checked even after resolve().
     let checkedStore =
         match volume with
@@ -132,7 +145,10 @@ let rec private serveInstallations (channel, scopes: Namespace list) =
                    scope.Prefix + "profile"; scope.Prefix + "pdf" |]
     let volumes = [| scope.Document; Some scope.Lights; Some scope.Image; Some scope.Copy; Some scope.Profile; Some scope.Pdf |]
     let mutable document = scope.Document.IsSome
-    let mutable copied = (RootVolume.read scope.Catalog names.[3]).IsSome
+    let mutable copied =
+        match RootVolume.readBuffer scope.Catalog names.[3] with
+        | None -> false
+        | Some h -> bufRelease h; true
     let writers : Worker option[] = Array.create (names.Length + 1) None
     let start i worker =
         match worker with
@@ -163,7 +179,7 @@ let rec private serveInstallations (channel, scopes: Namespace list) =
         | remaining ->
             spawn "installations" 0 (heapSize 2097152L<bytes>) 131072L<bytes>
                 (fun _ -> Some remaining) ignore serveInstallations |> start names.Length
-    let catalog = blob (Some scope.Catalog) (scope.Prefix + "installations")
+    let catalog = objectStore (Some scope.Catalog) (scope.Prefix + "installations") None 65536
     let modules = Array.create 2 None
     let resolve index =
         match modules.[index] with
@@ -173,6 +189,15 @@ let rec private serveInstallations (channel, scopes: Namespace list) =
             let image = RootVolume.read scope.Catalog name |> Option.bind Rbo.load
             modules.[index] <- image
             image
+    // Desktops may load the installed package, never address the staging
+    // file or publish executable bytes through their writable object stores.
+    let compositor arg =
+        match arg with
+        | Word 0L ->
+            match RootVolume.readBuffer scope.Catalog "Composit.rbo" with
+            | None -> Error denied
+            | Some h -> grant h
+        | _ -> Error denied
     let key = scope.Prefix + "desktop"
     let mutable current =
         match RootVolume.read scope.Catalog key with
@@ -199,8 +224,9 @@ let rec private serveInstallations (channel, scopes: Namespace list) =
         match arg with
         | Word 0L -> Word ((if document then 1L else 0L) + (if copied then 2L else 0L))
         | Word 1L when document && not copied && not (busy 3) ->
-            match RootVolume.read scope.Catalog names.[0] with
-            | Some data when RootVolume.write scope.Catalog names.[3] data -> copied <- true; Word 1L
+            match RootVolume.readBuffer scope.Catalog names.[0] with
+            | Some h when bufLen h > AppCanvas.documentBytes -> bufRelease h; Error badType
+            | Some h when RootVolume.writeBuffer scope.Catalog names.[3] h -> copied <- true; Word 1L
             | _ -> Error unknown
         | Word 2L when document ->
             if not (RootVolume.write scope.Catalog "grants" [| 1uy; 0uy |]) then Error closed
@@ -213,12 +239,17 @@ let rec private serveInstallations (channel, scopes: Namespace list) =
         methodOf 5 "load" textKind moduleKind load
         methodOf 6 "replace" wordKind wordKind replace
         methodOf 7 "documents" wordKind wordKind documents
+        methodOf 8 "compositor" wordKind bytesKind compositor
     |])
     for image in modules do Option.iter boxRelease image
     for writer in writers do Option.iter awaitRetirement writer
 
-let private installationHost (channel, revoke) =
+let private installationHost (channel, (revoke, installResource)) =
+    bufCapStrict ()
     let root = mount ()
+    if installResource then
+        if RootVolume.installResource root CompositImage.validate then putS "[ENV] compositor installed\n"
+        else putS "[ENV] compositor install refused\n"
     let document = if restoreDocument root revoke then Some (fork root) else None
     // Fork once, not per launch: VFS lanes belong to the mounted volume.
     let scope prefix catalog grant =
@@ -226,9 +257,12 @@ let private installationHost (channel, revoke) =
           Copy = fork root; Profile = fork root; Pdf = fork root }
     serveInstallations (channel, [scope "" root document; scope "inner-" (fork root) None; scope "inner-inner-" (fork root) None])
 
-let installations revoke =
-    spawn "installations" 0 (heapSize 4194304L<bytes>) 131072L<bytes>
-        (fun _ -> Some revoke) ignore installationHost |> required
+let installations revoke installResource =
+    let bytes =
+        if installResource then 2L * (int64 CompositImage.maxBytes + 2097152L) * 1L<bytes>
+        else 4194304L<bytes>
+    spawn "installations" 0 (heapSize bytes) 131072L<bytes>
+        (fun _ -> Some (revoke, installResource)) ignore installationHost |> required
 
 let private apps (clients, pages, memory, revoke) =
     let root = mount ()
@@ -245,14 +279,23 @@ let startApps clients pages memory revoke =
     spawnWithEndpointWiring "app-composer" 0 (heapSize 4194304L<bytes>) 131072L<bytes>
         (fun child -> Some (Array.map (fun port -> gpuMovePort port child) clients, pages, memory, revoke)) apps |> started
 
-let private browser (port, memory, image) =
+let private browser (gate, clock, port, memory, image) =
+    if not (bufFrozenTake image) then failwith "browser media"
     let profile = store (mount ()) memory "profile" "storage" true
-    BrowserApp.startWithProfile port (Some profile) image
+    BrowserApp.startWithProfile gate clock port (Some profile) image
+    bufFrozenRelease image
     awaitRetirement profile
 
-let startBrowser port memory image =
-    spawnWithEndpointWiring "web-composer" 0 (heapSize 2097152L<bytes>) 131072L<bytes>
-        (fun child -> Some (gpuMovePort port child, memory, image)) browser |> started
+let startBrowser gate clock port memory image =
+    let wire child =
+        if bufFrozenShare image child then Some (gate, clock, gpuMovePort port child, memory, image)
+        else None
+    let abort child =
+        bufFrozenReclaim image child
+        endpointAbort child
+    let id = spawnWithWiring "web-composer" 0 (heapSize 2097152L<bytes>) 131072L<bytes> wire browser abort
+    bufFrozenRelease image
+    started id
 
 let private cell volume name maximum =
     let mutable current =

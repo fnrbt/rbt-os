@@ -14,15 +14,13 @@ from functools import lru_cache
 from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from win_exec_check import CLOSE_BUTTON, Proof, SCREEN, qmp, qmp_session, stop_process, titlebar_close
+from engine_screen import FRAME, TITLE
+from win_exec_check import CLOSE_RIDGES, Proof, SCREEN, motif_frame, qmp, qmp_session, stop_process, titlebar_close
 
 CLIENT = (800, 600)
 CLOCK_CLIENT = (320, 200)
 
 
-FRAME = 4
-TITLE_HEIGHT = 22
-TITLE_COLORS = {(0x33, 0x5e, 0x93), (0x42, 0x49, 0x55)}
 COVERED = 9
 EXPLODED = 12
 SMILE = 4
@@ -73,27 +71,16 @@ def client_origins(image):
     if image.size != SCREEN or image.mode != 'RGB':
         return []
     scan = image.tobytes()
-    close_run = bytes(CLOSE_BUTTON) * 10
     origins = []
-    found = scan.find(close_run)
-    while found >= 0:
-        if found % 3 == 0:
-            row, col = divmod(found // 3, SCREEN[0])
-            for width, height in (CLIENT, CLOCK_CLIENT):
-                x, y = col - (width - 15), row + 16
-                if not (FRAME <= x <= SCREEN[0] - width - FRAME and
-                        TITLE_HEIGHT <= y <= SCREEN[1] - height - FRAME):
-                    continue
-                title = image.getpixel((x - FRAME, y - TITLE_HEIGHT))
-                title_row = image.crop(region((x, y), -FRAME, -TITLE_HEIGHT, width + 2 * FRAME, 1))
-                close = image.crop((col, row, col + 10, row + 10))
-                if (title in TITLE_COLORS and title_row.getcolors() == [(title_row.width, title)]
-                        and close.getcolors() == [(100, CLOSE_BUTTON)]
-                        and image.getpixel((x - FRAME, y + height // 2)) == title
-                        and image.getpixel((x + width, y + height // 2)) == title):
-                    origins.append((x, y))
-                    break
-        found = scan.find(close_run, found + 1)
+    for ridge in CLOSE_RIDGES.values():
+        found = scan.find(ridge)
+        while found >= 0:
+            if found % 3 == 0:
+                row, col = divmod(found // 3, SCREEN[0])
+                origin = (col - 3, row + 12)
+                if any(motif_frame(image, origin, size) for size in (CLIENT, CLOCK_CLIENT)):
+                    origins.append(origin)
+            found = scan.find(ridge, found + 1)
     return origins
 
 
@@ -173,7 +160,7 @@ def clock_seconds(image, grant):
 
 def movie_crop(grants):
     x = max(0, min(p[0] for p in grants) - FRAME - 24)
-    y = max(0, min(p[1] for p in grants) - TITLE_HEIGHT - 20)
+    y = max(0, min(p[1] for p in grants) - TITLE - 20)
     boxes = list(zip(grants, (CLIENT, CLOCK_CLIENT), strict=True))
     right = min(SCREEN[0], max(p[0] + size[0] for p, size in boxes) + FRAME + 24)
     bottom = min(SCREEN[1], max(p[1] + size[1] for p, size in boxes) + FRAME + 20)

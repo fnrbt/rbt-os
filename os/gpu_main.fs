@@ -621,7 +621,7 @@ let private gfxRenderProofStart outer render mode renderEnv =
     let servers = [| server; wrongServer |]
     let nested =
         if gpuPortAvailable outer && gpuPortAvailable client && gpuPortAvailable wrong then
-            spawnWithEndpointWiring "nested-compositor" 0 (heapSize 1048576L<bytes>) 0L<bytes>
+            spawnWithEndpointWiring "nested-compositor" 0 (heapSize 16777216L<bytes>) 524288L<bytes>
                 (fun owner ->
                     let parent = gpuBindPort outer owner
                     let child = gpuMoveServerPort server owner
@@ -769,7 +769,7 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
             let env = Option.map (fun worker -> CapRpc.wireClient worker owner true) renderEnv
             Some (root, captured, moved, keys, keyOut, audio, fw, a, b, presentation, outer, render, proof, env)
         | _ -> None
-    let pid = spawnWithEndpointWiring "gpu" 0 (heapSize 1048576L<bytes>) 0L<bytes> wire gpuMain
+    let pid = spawnWithEndpointWiring "gpu" 0 (heapSize 33554432L<bytes>) 524288L<bytes> wire gpuMain
     putS "[GPU] pid="
     putd (int (procIdentityPid pid))
     nl ()

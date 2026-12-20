@@ -1,6 +1,9 @@
 """HOME_DESKTOP=1: exercise native clients alongside both NT editors and Xorg."""
-from engine_screen import FOCUSED
+import os
+from composit_qmp import CARET, EDITOR, LIGHTS, active
+from engine_screen import close_point
 from engine_windows import INK, same_ink
+from home_lifetime import HomePanel
 from render_probe_qmp import lights
 
 
@@ -31,66 +34,76 @@ def exercise_home(ui, texts):
     def focus(name, origin, offset=140):
         x, y = origin
         ui.click((x + offset, y - 11))
-        ui.witness(name + '-focused', lambda im: im.getpixel((x + 220, y - 11)) == FOCUSED)
+        ui.witness(name + '-focused', lambda im: active(im, origin), 15)
 
     logged(0, b'[HOME] ready 1024 768\n', b'[WEB] ready\n', b'[WISP] configured\n')
-    # The left NT frame begins at x=20. Raise Home via its exposed title,
-    # without sending an extra click to the nested desktop or the editor.
-    focus('home', HOME, 5)
+    if os.environ.get('BROWSER_IMAGE'):
+        logged(0, b'[WEB] native engine ready\n')
+    # Lift Dinah out of the NT shadow first. The exposed part of Home's
+    # title is now its close button, so raise via the left bevel instead.
+    focus('dinah-initial', DINAH)
+    focus('home', HOME, -2)
     x, y = HOME
-
     def panel(im):
-        return (im.getpixel((x + 240, y + 10)) == (192, 192, 192)
-                and im.getpixel((x + 240, y + 34)) == (38, 75, 135))
+        # Sample beyond the task buttons, which grow as clients map.
+        return HomePanel.panel(im, HOME) and im.getpixel((x + 420, y + 10)) == (192, 192, 192)
 
     ui.witness('home-ready', lambda im: panel(im) and browser(im, False) and dinah(im, False), 15)
 
-    def launch(title, row, index):
-        ui.click((x + 32, y + 18))
-        ui.witness(f'home-menu-{index}', lambda im: im.getpixel((x + 240, y + 52)) == (255, 255, 255)
-                   and im.getpixel((x + 240, y + 90)) == (55, 107, 185))
+    def launch(title, query, witness, ready):
+        ui.chord('meta_l', 'e')
+        ui.witness(witness, lambda im: HomePanel.menu(im, HOME))
         start = len(ui.log)
-        ui.click((x + 96, y + row))
-        ui.move((x + 540, y + 60))
-        logged(start, f'[HOME] launch {title}\n'.encode(), f'[APPS] ready {index} 480 320\n'.encode())
+        ui.type_text(query)
+        ui.key('ret')
+        logged(start, f'[HOME] launch {title}\n'.encode(), ready)
 
-    ui.click((x + 32, y + 18))
-    ui.witness('outer-menu', lambda im: im.getpixel((x + 240, y + 52)) == (255, 255, 255))
+    inner = (x + 256, y + 192)
+    launch('Home', 'home', 'outer-menu', b'[HOME] ready 720 512\n')
+    ui.witness('inner-home', lambda im: active(im, inner) and HomePanel.panel(im, inner))
     start = len(ui.log)
-    ui.click((x + 96, y + 174))
-    logged(start, b'[HOME] ready 720 512\n')
-    ui.witness('inner-home', lambda im: im.getpixel((x + 496, y + 226)) == (38, 75, 135))
-    ui.click((x + 966, y + 181))
+    ui.click(close_point(inner))
     logged(start, b'[HOME] subtree retired\n')
 
-    launch('F# editor', 90, 2)
-    caret = (122, 172, 250)
+    editor = (x + EDITOR[0], y + EDITOR[1])
+    lights_origin = (x + LIGHTS[0], y + LIGHTS[1])
+    launch('F# editor', 'f', 'home-menu-2', b'[APPS] ready 2 480 320\n')
     # Exclude both caret positions: insertion must shift actual text.
     suffix = (x + 90, y + 128, x + 136, y + 144)
-    before = ui.witness('home-editor', lambda im: im.getpixel((x + 80, y + 128)) == caret and im.crop(suffix))
+    before = ui.witness('home-editor', lambda im: active(im, editor)
+                        and im.getpixel((x + 80, y + 128)) == CARET and im.crop(suffix))
     ui.key('a')
-    edited = ui.witness('home-edited', lambda im: im.getpixel((x + 88, y + 128)) == caret
+    edited = ui.witness('home-edited', lambda im: im.getpixel((x + 88, y + 128)) == CARET
                         and (text := im.crop(suffix)) != before and text)
 
-    launch('Wasm Lights', 118, 3)
-    cx = x + 48 + 145
-    ui.witness('home-lights', lambda im: lights(im, False, cx, y + 112 + 160))
+    launch('Wasm Lights', 'w', 'home-menu-3', b'[APPS] ready 3 480 320\n')
+    cx = lights_origin[0] + 145
+    ui.witness('home-lights', lambda im: active(im, lights_origin)
+               and lights(im, False, cx, lights_origin[1] + 160))
     # Stack Lights below the editor, leaving the entire Linux surface to
     # their right when the Linux title is raised for the full Xorg digest.
-    ui.move((x + 240, y + 112 - 11))
+    ui.move((x + 240, lights_origin[1] - 11))
     ui.button(True)
     ui.move((x + 240, y + 440 - 11))
     ui.button(False)
     cy = y + 440 + 160
-    ui.witness('home-arranged', lambda im: lights(im, False, cx, cy) and im.crop(suffix) == edited)
+    ui.witness('home-arranged', lambda im: active(im, (lights_origin[0], y + 440))
+               and lights(im, False, cx, cy) and im.crop(suffix) == edited, 15)
     ui.key('spc')
     ui.witness('home-played', lambda im: lights(im, True, cx, cy) and im.crop(suffix) == edited)
 
     focus('browser', BROWSER)
     ui.key('spc')
-    ui.witness('browser-toggle', lambda im: browser(im, True) and dinah(im, False), 20)
+    # The active frame's long shadow reaches the neighbouring client.
+    # Check the live response, then compare both exact palettes together
+    # after raising a distant window, with neither short shadow in the samples.
+    ui.witness('browser-played', lambda im: browser(im, True), 20)
+    focus('home-after-browser', HOME, -2)
+    ui.witness('browser-toggle', lambda im: browser(im, True) and dinah(im, False))
     focus('dinah', DINAH)
     ui.key('spc')
+    ui.witness('dinah-played', lambda im: dinah(im, True))
+    focus('home-after-dinah', HOME, -2)
     ui.witness('dinah-toggle', lambda im: browser(im, True) and dinah(im, True))
 
     originals = [text.point(INK) for text in texts]
@@ -108,7 +121,7 @@ def exercise_home(ui, texts):
     # Close the parent, not its children. Both apps must release their own
     # frames and the launcher must finish waiting for the subtree.
     start = len(ui.log)
-    ui.click((x + 1024 - 9, y - 11))
+    ui.click(close_point(HOME))
     closed('Home', start, b'[APPS] closed 2\n', b'[APPS] closed 3\n', b'[HOME] subtree retired\n')
     ui.witness('home-closed', lambda im: not panel(im) and browser(im, True) and dinah(im, True))
     focus('browser-return', BROWSER)

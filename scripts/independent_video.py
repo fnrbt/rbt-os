@@ -14,7 +14,8 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from PIL import Image
 from windows_apps_video import CLOCK_CLIENT, glyph_match, paint_text
-from win_exec_check import CLOSE_BUTTON
+from engine_screen import FRAME, TITLE
+from win_exec_check import motif_frame
 from windows_apps_video import (
     CLIENT, CLIP_NS, PERIOD_NS, SCREEN, Recording, client_origins, clock_seconds,
     movie_crop, qmp, qmp_session, region, stop_process, titlebar_close,
@@ -127,11 +128,12 @@ class ConverterRecording(Recording):
             image = self.shot()[0]
             left, top = origin
             return (self.text(image, origin, 12, 5, 18, WHITE, BACKGROUND) == 'Distance converter'
-                    and image.getpixel((left + width - 14, top - 14)) == CLOSE_BUTTON
+                    and motif_frame(image, origin, (width, height))
                     and image.getpixel((left + width - 20, top + height - 20)) == BACKGROUND) or None
 
-        moved = x + 32, y + 24
-        drag((x + 48, y - 10), (x + 80, y + 14))
+        # Move away from the clock so its left bevel remains unshaded.
+        moved = x - 32, y + 24
+        drag((x + 48, y - 10), (x + 16, y + 14))
         self.until('dragged converter and live sibling', lambda: restored(moved), 5)
         x, y = moved
         grip = (x + CLIENT[0] + 1, y + CLIENT[1] + 1)
@@ -140,9 +142,10 @@ class ConverterRecording(Recording):
         self.until('repainted larger client', lambda: framed(moved, CLIENT[0] + 32, CLIENT[1] + 24), 5)
         drag(grown, grip)
         self.until('restored viewport', lambda: restored(moved), 5)
-        self.click((x + CLIENT[0] - 26, y - 11))
-        self.until('maximized converter', lambda: framed((4, 22), SCREEN[0] - 8, SCREEN[1] - 26), 5)
-        self.click((SCREEN[0] - 30, 11))
+        self.click((x + CLIENT[0] - 10, y - 11))
+        self.until('maximized converter', lambda: framed((FRAME, TITLE), SCREEN[0] - 2 * FRAME,
+                                                        SCREEN[1] - TITLE - FRAME), 5)
+        self.click((SCREEN[0] - FRAME - 10, TITLE - 11))
         self.until('restored converter and unobscured sibling', lambda: restored(moved), 5)
         self.converter = moved
 

@@ -25,7 +25,7 @@ let load mode =
         if header >>> 24 &&& 255 <> tag then failwithf "%s: wrong profile tag on frame %d" mode i
         let size = header &&& 0xFFFFFF
         if size < 4 || size > 4096 then failwithf "invalid frame size %d" size
-        reader.ReadBytes size)
+        Array.append (BitConverter.GetBytes header) (reader.ReadBytes size))
     if stream.Position <> stream.Length then failwith "unexpected trailing frame data"
     let result = SceneChecks.check (mode = "right") frames
     if result <> 42 then failwithf "%s: scene check %d" mode result
@@ -34,7 +34,8 @@ let load mode =
 let legacy = load "legacy"
 let left = load "left"
 let right = load "right"
-if legacy <> left then failwith "legacy and profiled left produced different draw ops"
+if Array.exists2 (fun (a: byte[]) (b: byte[]) -> a.[4..] <> b.[4..]) legacy left then
+    failwith "legacy and profiled left produced different draw ops"
 
 // Never persist or publish even a valid prefix of an invalid frame.
 let display = BrowserPaint.create ()
@@ -42,7 +43,12 @@ let reject data size =
     if BrowserPaint.update display data size (fun () -> failwith "saved") (fun _ _ -> failwith "presented") then
         failwith "invalid frame accepted"
 let sample = legacy.[4]
-for n = 0 to sample.Length - 1 do reject sample n
+for n = 0 to sample.Length - 1 do
+    reject sample n
+    if n >= 4 then
+        let truncated = Array.copy sample
+        BitConverter.GetBytes(n - 4).CopyTo(truncated, 0)
+        reject truncated n
 reject sample (sample.Length + 1)
 reject (Array.append sample [| 0uy |]) (sample.Length + 1)
 let unsupported = Array.copy sample

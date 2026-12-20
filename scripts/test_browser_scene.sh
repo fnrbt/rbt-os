@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Host VM -> VmWire -> .NET and native retained renderer. No EFI required.
+# Host VM -> VmWire -> .NET and native retained renderer. With BROWSER_IMAGE
+# the exact freestanding ELF must send byte-identical frames. No EFI required.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-export TMPDIR=$work
+export TMPDIR=$work DOTNET_PROCESSOR_COUNT=${DOTNET_PROCESSOR_COUNT:-2}
 app=$(realpath "${BROWSER_BIN:-../browser/app/bin/Debug/net10.0}")
 export JS_SNAPSHOT_LOAD=$app/js-runtime-blv4.fsharp+javascript.snap
 compiler=("${RBTC:-$(tools/build/b path rbtc)}")
@@ -17,6 +18,15 @@ for mode in legacy left right; do
     if [[ $mode != legacy ]]; then args=("$mode"); imports=0; fi
     printf 'a Rs s' | BROWSER_IMPORTS=$imports \
         dotnet "$work/out/bin/Frames/debug/Frames.dll" "${args[@]}" >"$work/$mode.wire"
+    if [[ -n ${BROWSER_IMAGE:-} ]]; then
+        case $mode in
+            legacy) greeting='?' ;;
+            left) greeting='\x80' ;;
+            right) greeting='\x81' ;;
+        esac
+        printf '%ba Rs s' "$greeting" | timeout 5 "$BROWSER_IMAGE" >"$work/$mode.native"
+        cmp "$work/$mode.wire" "$work/$mode.native"
+    fi
 done
 
 dotnet fsi --exec scripts/test_browser_scene.fsx "$work"

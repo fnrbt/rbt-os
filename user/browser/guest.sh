@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
-# Compile the document offline. Neither the browser nor .NET runs beside QEMU.
+# Link the production BLV4 snapshot + document as a freestanding x86-64 ELF.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-[[ $# = 1 || $# = 2 ]] || { echo "usage: $0 IMAGE [HTML]" >&2; exit 2; }
-mkdir -p "$here/../../.cache"
-work=$(mktemp -d "$here/../../.cache/guest-js.XXXXXXXX")
+[[ $# = 1 || $# = 2 ]] || { echo "usage: $0 IMAGE.pages [HTML]" >&2; exit 2; }
+output=$(realpath -m -- "$1")
+html=$(realpath -- "${2:-$here/tile.html}")
+app=$(realpath -- "${BROWSER_BIN:-$here/../../../browser/app/bin/Debug/net10.0}")
+export JS_SNAPSHOT_LOAD="$app/js-runtime-blv4.fsharp+javascript.snap"
+unset JS_SNAPSHOT_ALLOW_STALE JS_SNAPSHOT_SAVE JS_GC_STRESS JS_GC_STRESS_FULL JS_GC_POISON
+work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-export TMPDIR=$work
-app=$(realpath "${BROWSER_BIN:-$here/../../../browser/app/bin/Debug/net10.0}")
-dotnet build "$here/GuestPack.fsproj" -p:BrowserBin="$app" --artifacts-path "$work/out" --nologo -v:q
-dotnet "$work/out/bin/GuestPack/debug/GuestPack.dll" "$app/js-runtime-blv4.fsharp+javascript.snap" "${2:-$here/tile.html}" "$1"
+export TMPDIR=$work DOTNET_PROCESSOR_COUNT=${DOTNET_PROCESSOR_COUNT:-2}
+cd "$work"
+dotnet build "$here/EngineImage.fsproj" -p:BrowserBin="$app" --artifacts-path "$work/out" --nologo -v:q
+dotnet "$work/out/bin/EngineImage/debug/EngineImage.dll" "$html" "$work/engine.pages"
+install -m 0755 engine.pages "$output"

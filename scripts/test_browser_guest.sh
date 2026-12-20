@@ -1,37 +1,44 @@
 #!/usr/bin/env bash
-# Offline JS compilation -> guest VM under .NET and freestanding rbtc.
+# Run the actual guest ELF under Linux, then compare its wire output with
+# the managed browser worker and run the native scene/loader checks.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-mkdir -p .cache
-work=$(mktemp -d "$PWD/.cache/browser-guest.XXXXXXXX")
+work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-export TMPDIR=$work
-app=$(realpath "${BROWSER_BIN:-../browser/app/bin/Debug/net10.0}")
-compiler=("${RBTC:-$(tools/build/b path rbtc)}")
-if [[ ${compiler[0]} == *.dll ]]; then compiler=(dotnet "${compiler[0]}"); fi
+export TMPDIR=$work DOTNET_PROCESSOR_COUNT=${DOTNET_PROCESSOR_COUNT:-2}
+export BROWSER_IMAGE="$work/guest.pages"
+bash user/browser/guest.sh "$BROWSER_IMAGE"
+bash scripts/test_browser_scene.sh
 
-dotnet build user/browser/GuestPack.fsproj -p:BrowserBin="$app" --artifacts-path "$work/out" --nologo -v:q
-pack=(dotnet "$work/out/bin/GuestPack/debug/GuestPack.dll" "$app/js-runtime-blv4.fsharp+javascript.snap")
-"${pack[@]}" user/browser/tile.html "$work/tile.rbj"
+# A different document must be compiled, not run while linking. Its state
+# depends on actual DOM event cancellation, modifiers, closures and Map.
 sed '/<script>/,$d' user/browser/tile.html >"$work/variant.html"
 cat >>"$work/variant.html" <<'HTML'
 <script>
-  let hits = 0;
-  const goal = 2 * 3;
+  const counts = new Map();
+  const tile = document.querySelector('#tile');
   document.addEventListener('keydown', e => {
     if (e.shiftKey && e.key === 'K') e.preventDefault();
-    if (e.defaultPrevented) hits = hits + 3;
-    if (e.key === 'x') document.getElementById('tile').classList.remove('right');
+    if (e.defaultPrevented) {
+      let total = counts.get('hits') || 0;
+      for (let i = 0; i < 3; i++) total++;
+      counts.set('hits', total);
+    }
+    if (e.key === 'x') tile.classList.remove('right');
+    if (e.key === 't') setTimeout(() => tile.classList.add('right'), 25);
   });
-  document.addEventListener('keyup', key => {
-    if (key.key === 'K' && hits === goal) document.getElementById('tile').classList.add('right');
+  document.addEventListener('keyup', e => {
+    if (e.key === 'K' && counts.get('hits') === 6) tile.classList.add('right');
   });
 </script>
 HTML
-"${pack[@]}" "$work/variant.html" "$work/variant.rbj"
-dotnet fsi --exec scripts/test_browser_guest.fsx "$work"
+bash user/browser/guest.sh "$work/variant.pages" "$work/variant.html"
+printf '\x80K\xcb\xcbx' | timeout 5 "$work/variant.pages" >"$work/variant.wire"
+printf '\x81x\xcb' | timeout 5 "$work/variant.pages" >"$work/reopen.wire"
+timeout 15 dotnet fsi --exec scripts/test_browser_guest.fsx "$work"
+compiler=("${RBTC:-$(tools/build/b path rbtc)}")
+if [[ ${compiler[0]} == *.dll ]]; then compiler=(dotnet "${compiler[0]}"); fi
 "${compiler[@]}" --run --entry main ../rbt-compiler/stdlib/BitConverter.fs \
-    ../rbt-composit/src/ScenePolicy.fs ../rbt-renderer/{PixelRaster,RectScene}.fs \
-    user/browser/{BrowserPaint,GuestJs,SceneChecks,GuestChecks}.fs "$work/Probe.fs" 2>&1 | tee "$work/native.log"
+    user/browser/EngineElf.fs "$work/ImageProbe.fs" 2>&1 | tee "$work/native.log"
 grep -qx 'result 42' "$work/native.log"
-echo 'PASS: freestanding guest JS execution, event imports, pixels, damage and private DOMs'
+echo 'PASS: native guest image, sparse load policy, document dispatch, real JS events and private DOMs'

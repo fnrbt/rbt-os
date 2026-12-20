@@ -7,8 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="$(BrowserBin)/*.dll" />
-    <Compile Include="../../../rbt-compiler/stdlib/BitConverter.fs" />
-    <Compile Include="GuestJs.fs" />
-    <Compile Include="GuestPack.fs" />
+    <Compile Include="EngineImage.fs" />
   </ItemGroup>
 </Project>

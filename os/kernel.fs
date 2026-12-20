@@ -19,6 +19,7 @@ let bootPciEcam = acpiInit ()
 
 // --- Init page allocator ---
 rtMemoryInit (pageInit ())
+let private initialFreePages = pageFreeCount ()
 putS "[PAGE] "
 putd (pageFreeCount ())
 putS " free pages\n"
@@ -164,7 +165,9 @@ let private directEditor = fwcfgFind "opt/fsc/direct-editor" <> 0
 let private appDesktop = nativeApps || widget || web || home || directEditor
 let private capsProbe = fwcfgFind "opt/fsc/caps" <> 0
 let private homeGuest = home && (fwcfgFind "opt/fsc/home-nt" <> 0 || fwcfgFind "opt/fsc/home-dinah" <> 0)
-let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest) stormLevel
+let private nativeWeb = (web || home) && fwcfgFind "opt/fsc/browser-image" <> 0
+let private wallClock = if home || web then DesktopHost.bootClock (ioPortOf 0x70) else 0L
+let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb) stormLevel
 let private hvInput = hvBoot ()
 let private mixedDesktop =
     match hvInput with
@@ -1061,9 +1064,11 @@ if faultProbeKey <> 0 then
 let umHostPid = usermodeStartIsolated userBoot
 umLatStart userBoot
 if componentProbe then umComponentStart userBoot.Gate
+// One immutable engine image for the initial browser and any launches from Home.
+let private browserImage = if nativeWeb then BrowserApp.readGuest () else noFrozenBuf
 if web && not rootEnv then
     let struct (client, _) = webLane
-    BrowserApp.start client
+    BrowserApp.startWithProfile userBoot.Gate wallClock client None browserImage
 if dinahProbe && not rootEnv then
     let struct (client, _) = widgetLane
     ForeignApp.boot userBoot.Gate true client
@@ -1140,9 +1145,11 @@ let private storageBoot =
 if home || directEditor then
     if (home && directEditor) || nativeApps || (rootEnv && (widget || web)) then kernelPanic "choose one initial app"
     let struct (client, _) = initialLane
-    let installs = if rootEnv then Some (RootEnv.installations (fwcfgFind "opt/fsc/revoke-document" <> 0)) else None
+    let installs =
+        if rootEnv then Some (RootEnv.installations (fwcfgFind "opt/fsc/revoke-document" <> 0) (fwcfgFind "opt/fsc/root-resource" <> 0))
+        else None
     let linux = if homeLinux then HvCompose.linux hvInput hvDiskLabels storageBoot.HvReceive network.guests else None
-    Home.start client directEditor installs userBoot.Gate linux
+    Home.start client directEditor installs userBoot.Gate linux browserImage wallClock initialFreePages
 elif rootEnv then
     if storageBoot.Started = 0 then kernelPanic "root storage unavailable"
     if (if rootPair then 1 else 0) + (if web then 1 else 0) + (if nativeApps then 1 else 0) <> 1 then
@@ -1154,10 +1161,11 @@ elif rootEnv then
         RootEnv.startPair userBoot.Gate left right
     elif web then
         let struct (client, _) = webLane
-        RootEnv.startBrowser client memory (BrowserApp.readGuest ())
+        RootEnv.startBrowser userBoot.Gate wallClock client memory browserImage
     else
         let struct (clients, _) = rootApps
         RootEnv.startApps clients (AppHost.readPages appFile) memory (fwcfgFind "opt/fsc/revoke-document" <> 0)
+if not (rootEnv && web) then bufFrozenRelease browserImage
 let recTriggerRing = recBoot recPlan recVfsRing
 startFirmwareTest storageBoot.Started firmware.Test
 

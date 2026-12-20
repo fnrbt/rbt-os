@@ -1,0 +1,138 @@
+/// Host end of a loaded desktop. Only integers and borrowed raw memory cross
+/// the entry; in particular every OS callback runs after the entry returns.
+module ShellClient
+
+open ShellWire
+module Services = Composit.Shell.Services
+
+type WindowInfo = { Id: int; Title: string; AppId: string; Focused: bool }
+
+type Layer =
+    { Server: CompositImage.Instance
+      Page: KPtr
+      Epoch: int64
+      ReadStats: unit -> Services.Stats
+      mutable Sampled: int64
+      Launch: int -> unit
+      Focus: int -> unit
+      Switch: int -> unit
+      Exit: unit -> unit
+      Request: unit -> unit
+      mutable Invalid: bool }
+
+let private invoke layer word =
+    let reply = CompositImage.shell layer.Server word
+    if reply &&& Repaint <> 0L then
+        layer.Invalid <- true
+        layer.Request ()
+    if reply &&& Pending <> 0L then
+        let mutable command = CompositImage.shell layer.Server (pack Poll 0L)
+        while command <> 0L do
+            match int (command >>> 56) with
+            | Launch -> layer.Launch (int command)
+            | Focus -> layer.Focus (int command)
+            | Switch -> layer.Switch (int command)
+            | Exit -> layer.Exit ()
+            | _ -> failwith "Invalid managed desktop command"
+            command <- CompositImage.shell layer.Server (pack Poll 0L)
+    int reply
+
+let private send layer op = invoke layer (pack op (int64 layer.Page))
+
+// The fixed Home catalog (including monitor rows) and at most eight window
+// labels fit in one page. Check the entire record before publishing its size.
+let private writeString page offset (value: string) =
+    let n = strByteLen value
+    let next = nextString offset (int n)
+    if next > pageSize then failwith "Desktop label exceeds control page"
+    kWr32 page (offset * 1<bytes>) (int n)
+    strCopyBytes value (kAdd page ((offset + 4) * 1<bytes>)) n |> ignore
+    next
+
+let private writeCatalog page (names: string[]) =
+    kWr32 page (CatalogOffset * 1<bytes>) names.Length
+    let mutable offset = CatalogOffset + 4
+    for name in names do offset <- writeString page offset name
+
+let private writeStats page (stats: Services.Stats) =
+    kWr32 page 16<bytes> (int (stats.CpuUsage * 1000000.0))
+    kWr64 page 24<bytes> stats.Uptime
+    kWr64 page 32<bytes> stats.MemUsed
+    kWr64 page 40<bytes> stats.MemTotal
+
+let create server width height epoch stats catalog launch focus switch exit request =
+    let page = pageAllocK ()
+    if kIsNull page then None
+    else
+        let now = int64 (nowMs ())
+        let layer =
+            { Server = server; Page = page; Epoch = epoch; ReadStats = stats; Sampled = now
+              Launch = launch; Focus = focus; Switch = switch; Exit = exit; Request = request; Invalid = true }
+        kWr32 page 0<bytes> width
+        kWr32 page 4<bytes> height
+        kWr64 page 8<bytes> (epoch + now)
+        writeStats page (stats ())
+        writeCatalog page catalog
+        if send layer Start = 1 then Some layer
+        else
+            pageFreeK page
+            None
+
+let setCatalog layer names =
+    writeCatalog layer.Page names
+    send layer Catalog |> ignore
+
+let updateWindows layer workspace (windows: WindowInfo list) =
+    let page = layer.Page
+    let rec write items =
+        match items with
+        | [] -> 8
+        | info :: tail ->
+            let offset = write tail
+            if offset + 8 > pageSize then failwith "Desktop windows exceed control page"
+            kWr32 page (offset * 1<bytes>) info.Id
+            kWr32 page ((offset + 4) * 1<bytes>) (if info.Focused then 1 else 0)
+            let afterTitle = writeString page (offset + 8) info.Title
+            writeString page afterTitle info.AppId
+    kWr32 page 0<bytes> workspace
+    kWr32 page 4<bytes> (List.length windows)
+    write windows |> ignore
+    send layer Windows |> ignore
+
+let tick layer =
+    let now = int64 (nowMs ())
+    if now - layer.Sampled >= 1000L then
+        layer.Sampled <- now
+        writeStats layer.Page (layer.ReadStats ())
+        send layer Stats |> ignore
+    invoke layer (pack Tick (layer.Epoch + now)) = 1
+
+let captures layer x y = invoke layer (CompositWire.request Captures x y) = 1
+let reservedTop layer = invoke layer (pack ReservedTop 0L)
+let panelMove layer x y = invoke layer (CompositWire.request Move x y) |> ignore
+let panelButton layer x y down = invoke layer (CompositWire.request (if down then Press else Release) x y) = 1
+let panelScroll layer x y delta = invoke layer (scroll x y delta) = 1
+let key layer (code: uint32) down = invoke layer (CompositWire.request Key (int code) (if down then 1 else 0)) = 1
+let launcher layer = invoke layer (pack Launcher 0L) |> ignore
+let toggleHelp layer = invoke layer (pack Help 0L) |> ignore
+let dismiss layer = invoke layer (pack Dismiss 0L) |> ignore
+
+// The parent already owns a contiguous XRGB scratch surface. Lend it for
+// this damage box instead of allocating a second overlay on the OS heap.
+let blit layer width height (target: KPtr) stride bx0 by0 bx1 by1 =
+    let page = layer.Page
+    kWrPtr page 0<bytes> target
+    kWr32 page 8<bytes> stride
+    kWr32 page 12<bytes> width
+    kWr32 page 16<bytes> height
+    kWr32 page 20<bytes> bx0
+    kWr32 page 24<bytes> by0
+    kWr32 page 28<bytes> bx1
+    kWr32 page 32<bytes> by1
+    kWr32 page 36<bytes> (if layer.Invalid then 1 else 0)
+    layer.Invalid <- false
+    if send layer Blit <> 1 then failwith "Invalid desktop framebuffer"
+
+let disposeDesktop layer =
+    invoke layer (pack Dispose 0L) |> ignore
+    pageFreeK layer.Page

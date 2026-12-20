@@ -14,10 +14,13 @@ from PIL import Image
 
 # The app launcher uses python3 -IB, which omits the script directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from composit_qmp import active
+from engine_screen import FRAME, TITLE
+from win_exec_check import motif_frame
 from windows_apps_video import glyph_match, paint_text
 from windows_apps_video import (
-    CLIENT, CLIP_NS, CLOCK_CLIENT, CLOSE_BUTTON, FRAME, PERIOD_NS, SCREEN, TITLE_COLORS,
-    TITLE_HEIGHT, Recording, client_origins, clock_seconds, movie_crop, qmp, qmp_session,
+    CLIENT, CLIP_NS, CLOCK_CLIENT, PERIOD_NS, SCREEN,
+    Recording, client_origins, clock_seconds, movie_crop, qmp, qmp_session,
     region, stop_process, titlebar_close,
 )
 
@@ -45,8 +48,6 @@ EDGE = (128, 128, 128)
 CARET = (16, 16, 16)
 SCROLL_WIDTH, STATUS_HEIGHT = 12, 16
 SCROLL_TRACK, CONTROL_GRAY = (224, 224, 224), (192, 192, 192)
-GRIP_WIDTH, GRIP_COLOR = 12, (0x94, 0xa9, 0xc1)
-DESKTOP = (0x1e, 0x24, 0x30)
 
 # The file pickers and the discard MessageBoxW center the same 280×120
 # panel in Notepad's restored content area, below the menu.
@@ -103,27 +104,39 @@ def solid(image, box, color):
 
 
 def grip_point(origin, size):
-    # Leave the upper rows of the bottom grip visible under the PS/2 cursor.
-    return origin[0] + size[0] - 2, origin[1] + size[1] + FRAME - 1
+    # Both axes must be in the five-pixel border to grab the Motif corner.
+    return origin[0] + size[0] + 1, origin[1] + size[1] + 1
 
 
 def frame_shows(image, origin, size):
     x, y, right, bottom = region(origin, 0, 0, *size)
-    left, top = x - FRAME, y - TITLE_HEIGHT
+    left, top = x - FRAME, y - TITLE
     outer_right, outer_bottom = right + FRAME, bottom + FRAME
-    grip_left, grip_top = right - GRIP_WIDTH, bottom - GRIP_WIDTH
-    title = image.getpixel((left, top))
-    return (title in TITLE_COLORS
-            and solid(image, (left, top, outer_right, top + 1), title)
-            and solid(image, (right - 15, y - 16, right - 5, y - 6), CLOSE_BUTTON)
-            and solid(image, (left, y, x, bottom), title)
-            and solid(image, (right, y, outer_right, grip_top), title)
-            and solid(image, (right, grip_top, outer_right, bottom), GRIP_COLOR)
-            and solid(image, (left, bottom, grip_left, outer_bottom), title)
-            and solid(image, (grip_left, bottom, outer_right, outer_bottom - 1), GRIP_COLOR)
-            # The frame must stop at these edges, even while the grip is held.
-            and solid(image, (outer_right, top, outer_right + 1, bottom), DESKTOP)
-            and solid(image, (left, outer_bottom, grip_left, outer_bottom + 1), DESKTOP))
+    if not motif_frame(image, origin, size):
+        return False
+    # Check the rails on all four edges, the lower resize segments and the
+    # transition to shadow. The pointer covers only the extreme corner.
+    if active(image, origin):
+        highlight, base = (137, 165, 203), (85, 136, 204)
+        upper_left = base
+        if image.getpixel((right + 1, bottom - 19)) != (71, 90, 116):
+            return False
+    else:
+        highlight, base = (157, 157, 157), (111, 111, 111)
+        upper_left = (90, 90, 90)  # Motif's inactive 36-pixel inset strip
+
+    def shadow(box):
+        # Neither the title rail nor the client may extend past the bevel.
+        return all(high < 80 for _, high in image.crop(box).getextrema())
+
+    return (solid(image, (x + 25, top, right - 40, top + 1), highlight)
+            and solid(image, (left + 3, y + 1, x - 1, y + 36), upper_left)
+            and solid(image, (left + 3, y + 36, x - 1, bottom - 20), base)
+            and solid(image, (right + 1, y + 1, right + 2, bottom - 20), base)
+            and solid(image, (right + 1, bottom - 16, right + 2, bottom - 1), base)
+            and solid(image, (x + 25, bottom + 1, right - 40, bottom + 2), base)
+            and shadow((outer_right, top, outer_right + 1, bottom))
+            and shadow((left, outer_bottom, right, outer_bottom + 1)))
 
 
 class NotepadRecording(Recording):

@@ -44,7 +44,9 @@ let private nameLength (name: string) =
 // None means absent, never a failed read: a service may create its defaults
 // only on proven absence. In particular, don't reset a persisted grant list
 // to its first-boot policy on an I/O error.
-let read (volume: Volume) (name: string) : byte[] option =
+// On success the caller owns one buffer reference. Larger resources need
+// not be materialized in the installer's managed heap.
+let readBuffer (volume: Volume) (name: string) : int option =
     let n = nameLength name
     if n = 0 then failwith "root: invalid name"
     let m = msgAlloc (12 + n)
@@ -61,39 +63,76 @@ let read (volume: Volume) (name: string) : byte[] option =
     msgRelease r
     if status = FS_ABSENT then None
     elif h = 0 || bufTakeFrom h (ringReaderSerial volume.Request) <> 1 then failwith "root: file read failed"
-    else
-        let data = Rt.bytesCopyOut (bufAddrPtr h) (bufLen h * 1<bytes>)
+    else Some h
+
+let read (volume: Volume) (name: string) : byte[] option =
+    match readBuffer volume name with
+    | None -> None
+    | Some h ->
+        let data = bufFreeze h
+        if data = noFrozenBuf then
+            bufRelease h
+            failwith "root: file ownership"
+        else
+            let bytes = bufFrozenBytes data (bufFrozenLength data)
+            bufFrozenRelease data
+            match bytes with
+            | Some _ -> bytes
+            | None -> failwith "root: file copy failed"
+
+// Consumes the caller's exclusive, transferable buffer even on failure.
+let private put volume name n h =
+    let m = if n = 0 || bufLen h > jfsPutLimit then 0 else msgAlloc (16 + n)
+    if m = 0 then
         bufRelease h
-        Some data
+        false
+    else
+        msgWriteI32 m 0 FS_PUT
+        msgWriteI32 m 4 0
+        msgWriteI32 m 8 n
+        msgWriteI32 m 12 h
+        vfsCopyIn m 16 name n
+        if fsTrySendBufMsg volume.Request m h <> 1 then
+            bufRelease h
+            msgRelease m
+            false
+        else
+            let r = sync (Recv volume.Reply) 0
+            if r <= 0 then false
+            else
+                let ok = msgReadI32 r 0 = 1
+                msgRelease r
+                ok
+
+let writeBuffer (volume: Volume) (name: string) (h: int) =
+    h <> 0 && put volume name (nameLength name) h
 
 let write (volume: Volume) (name: string) (bytes: byte[]) : bool =
     let n = nameLength name
     let len = bytes.Length
     if n = 0 || len > jfsPutLimit then false
     else
-        let m = msgAlloc (16 + n)
-        if m = 0 then false
+        let h = bufAlloc len
+        if h = 0 then false
         else
-            let h = bufAlloc (max 1 len)
-            if h = 0 then
-                msgRelease m
-                false
+            if bufIsContig h = 1 then Rt.bytesCopyIn bytes (bufAddrPtr h)
             else
-                Rt.bytesCopyIn bytes (bufAddrPtr h)
-                bufSetLen h len
-                msgWriteI32 m 0 FS_PUT
-                msgWriteI32 m 4 0
-                msgWriteI32 m 8 n
-                msgWriteI32 m 12 h
-                vfsCopyIn m 16 name n
-                if fsTrySendBufMsg volume.Request m h <> 1 then
-                    bufRelease h
-                    msgRelease m
-                    false
-                else
-                    let r = sync (Recv volume.Reply) 0
-                    if r <= 0 then false
-                    else
-                        let ok = msgReadI32 r 0 = 1
-                        msgRelease r
-                        ok
+                let mutable off = 0
+                while off < len do
+                    let span = min (len - off) (bufSpan h off)
+                    let dst = bufAtPtr h off span
+                    for i = 0 to span - 1 do kWr8 dst (i * 1<bytes>) (int bytes.[off + i])
+                    off <- off + span
+            put volume name n h
+
+// Only the trusted boot provider calls this, before opening any application
+// routes. Publish the exact bytes checked by the loader; never accept a
+// package or a target name from a client.
+let installResource volume validate =
+    match readBuffer volume "Composit.rbo.new" with
+    | None -> false
+    | Some h ->
+        if validate h then writeBuffer volume "Composit.rbo" h
+        else
+            bufRelease h
+            false

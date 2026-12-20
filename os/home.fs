@@ -1,7 +1,6 @@
 module Home
 
 open CapRpc
-module Launcher = Composit.Shell.PanelCore
 
 // A launch receives only explicitly wired resources. Nested desktops have
 // their own catalog and do not inherit boot media or host exchange grants.
@@ -9,20 +8,27 @@ type Resources =
     { Gate: Ring3Gate
       Linux: HvCompose.Linux option
       Nt: FrozenBuf
-      Browser: byte[]
+      Browser: FrozenBuf
       Widget: byte[] * byte[] * byte[]
       Pages: PdfPages.Page[]
       Document: byte[] option
       Clipboard: byte[] option }
+type private Compositor =
+    | FromProvider
+    | BootObject of FrozenBuf
+    | Linked of CompositImage.Image
 type private Session =
     { Display: GpuPort
       Width: int
       Height: int
       Depth: int
       ChildLimit: int
+      Clock: int64
+      PoolPages: int
       Vault: Value option
       Resources: Resources option
-      Program: BoxImage option }
+      Program: BoxImage option
+      Compositor: Compositor }
 
 let private save target (bindings: byte[]) =
     let h = bufAllocPrivate (bindings.Length * 1<bytes>)
@@ -69,7 +75,7 @@ let private launchApp port kind pages vault index start =
         | Remote _ as route -> start port kind pages (Some route)
         | _ -> gpuClosePort port; 0L<procidentity>
 
-let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width height depth childLimit vault resources program =
+let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width height depth childLimit vault resources program compositor clock poolPages =
     let wire child =
         // A failed policy load delegates this lane once to the recovery app.
         let display = gpuMovePort port child
@@ -79,23 +85,34 @@ let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width heigh
                 | None -> None
                 | Some r -> Some { r with Linux = HvCompose.bindLinux r.Linux child }
             let nt = match resources with Some r -> r.Nt | _ -> noFrozenBuf
-            if not (bufFrozenShare nt child) then None
-            elif (match program with Some code -> not (boxShare code child) | _ -> false) then
-                bufFrozenReclaim nt child
-                None
+            let browser = match resources with Some r -> r.Browser | _ -> noFrozenBuf
+            let shared =
+                match compositor with
+                | FromProvider -> true
+                | BootObject bytes -> bufFrozenShare bytes child
+                | Linked code -> CompositImage.share code child
+            if not (shared && bufFrozenShare nt child && bufFrozenShare browser child) then None
+            elif (match program with Some code -> not (boxShare code child) | _ -> false) then None
             else
                 Some { Display = display; Width = width; Height = height; Depth = depth; ChildLimit = childLimit; Vault = env
-                       Resources = bound; Program = program }
+                       Resources = bound; Program = program; Compositor = compositor; Clock = clock; PoolPages = poolPages }
         if not (gpuPortAvailable display) then None
         else
             match vault with
             | None -> session None
             | Some route -> Option.bind (fun bound -> session (Some bound)) (bindRoot route child)
     let abort child =
+        match compositor with
+        | FromProvider -> ()
+        | BootObject bytes -> bufFrozenReclaim bytes child
+        | Linked code -> CompositImage.reclaim code child
         Option.iter (fun code -> boxReclaim code child) program
-        Option.iter (fun r -> bufFrozenReclaim r.Nt child) resources
+        Option.iter (fun r -> bufFrozenReclaim r.Nt child; bufFrozenReclaim r.Browser child) resources
         endpointAbort child
-    spawnWithWiring "desktop" 0 (heapSize 8388608L<bytes>) 131072L<bytes> wire entry abort
+    // Wisp and its framebuffer live in the package's separate moving heap.
+    // The adapter needs one package during linking, then only cached chrome.
+    let window = 2 * (CompositImage.maxBytes + 2 * 1024 * 1024)
+    spawnWithWiring "desktop" 0 (heapSize (int64 window * 1L<bytes>)) 524288L<bytes> wire entry abort
 
 let private resolve vault =
     match vault with
@@ -122,6 +139,7 @@ let rec private run (session: Session) =
     match session.Resources with
     | Some r ->
         if not (bufFrozenTake r.Nt) then failwith "NT media"
+        if not (bufFrozenTake r.Browser) then failwith "browser media"
         HvCompose.takeLinux r.Linux
     | None -> ()
     let code =
@@ -132,18 +150,42 @@ let rec private run (session: Session) =
         match code with
         | Some image when version image >= 0 -> catalog session.Vault
         | _ -> None
-    match code, installation with
-    | Some image, Some (target, bindings) -> desktop session image target bindings
+    let compositor =
+        match session.Compositor with
+        | Linked code -> if CompositImage.take code then Some code else None
+        | BootObject bytes ->
+            if bytes = noFrozenBuf || not (bufFrozenTake bytes) then None
+            elif installation.IsNone then bufFrozenRelease bytes; None
+            else CompositImage.loadFrozen bytes
+        | FromProvider ->
+            match session.Vault with
+            | Some provider when installation.IsSome ->
+                match byName provider "compositor" (Word 0L) with
+                | Bytes package -> CompositImage.loadFrozen package
+                | _ -> None
+            | _ -> None
+    let server =
+        if installation.IsSome then Option.bind CompositImage.start compositor
+        else
+            Option.iter CompositImage.release compositor
+            None
+    match code, installation, server with
+    | Some image, Some (target, bindings), Some instance ->
+        putS "[HOME] loaded compositor\n"
+        desktop session instance image target bindings
     | _ ->
         // Recovery never inherits a damaged installation's document grant.
+        if installation.IsSome then
+            putS "[BOOT] compositor rejected\n"
+            Option.iter (fun (target, _) -> release target |> ignore) installation
         putS "[BOOT] desktop unavailable; opening isolated editor\n"
         direct (session.Display, None)
         Option.iter (fun route -> release route |> ignore) session.Vault
         Option.iter boxRelease code
         Option.iter (fun r -> HvCompose.closeLinux r.Linux) session.Resources
-    Option.iter (fun r -> bufFrozenRelease r.Nt) session.Resources
+    Option.iter (fun r -> bufFrozenRelease r.Nt; bufFrozenRelease r.Browser) session.Resources
 
-and private desktop (session: Session) initial target (bindings: byte[]) =
+and private desktop (session: Session) instance initial target (bindings: byte[]) =
     let mutable image = initial
     let mutable revision = version image
     let children = Array.create 11 0L<procidentity>
@@ -166,7 +208,7 @@ and private desktop (session: Session) initial target (bindings: byte[]) =
             let elf, _, _ = r.Widget
             if r.Nt <> noFrozenBuf then bits <- bits ||| 64
             if r.Linux.IsSome then bits <- bits ||| 128
-            if r.Browser.Length > 0 then bits <- bits ||| 256
+            if r.Browser <> noFrozenBuf then bits <- bits ||| 256
             if elf.Length > 0 then bits <- bits ||| 512
             if r.Pages.Length > 0 then bits <- bits ||| 1024
         | _ -> ()
@@ -208,7 +250,7 @@ and private desktop (session: Session) initial target (bindings: byte[]) =
                     count <- count + 1
             | _ -> ()
         commands <- items
-        Launcher.create (Array.init count (fun i -> caption (int (items.[i] &&& 255L))))
+        Array.init count (fun i -> caption (int (items.[i] &&& 255L)))
     let mutable panel = model ()
     let update index value =
         let old = bindings.[index]
@@ -222,6 +264,8 @@ and private desktop (session: Session) initial target (bindings: byte[]) =
         let startChild vault =
             spawnDesktop run client (min 720 (session.Width - 40)) (min 512 (session.Height - 80))
                 (session.Depth - 1) (min 2 session.ChildLimit) vault None (if vault.IsNone then Some image else None)
+                (if vault.IsSome then FromProvider else Linked (Option.get (CompositImage.image instance)))
+                session.Clock session.PoolPages
         match session.Vault with
         | None -> startChild None
         | Some parent ->
@@ -245,7 +289,7 @@ and private desktop (session: Session) initial target (bindings: byte[]) =
             exchange <- if r.Document.IsSome || r.Clipboard.IsSome then RootEnv.exchange r.Document r.Clipboard else None
             HvCompose.launchLinux r.Linux client (Option.map remote exchange)
         | 8, Some r ->
-            launchApp client 0 [||] session.Vault 4 (fun port _ _ env -> BrowserApp.startGuest port env r.Browser)
+            launchApp client 0 [||] session.Vault 4 (fun port _ _ env -> BrowserApp.startGuest r.Gate session.Clock port env r.Browser)
         | 9, Some r -> ForeignApp.launchWidget r.Gate client r.Widget
         | 10, Some r -> app 1 r.Pages 5 session.Vault
         | _ -> 0L<procidentity>
@@ -274,15 +318,13 @@ and private desktop (session: Session) initial target (bindings: byte[]) =
                 putS "[HOME] child "; putd i; putS " pages "; putd pages; nl ()
             else rows.[i] <- labels.[i] + " - stopped"
         monitor <- true
-        panel <- Launcher.create rows
-        Launcher.show panel
+        panel <- rows
     let report () =
         putS "[HOME] implementation "; putd revision; nl ()
     let select row =
         if monitor then
             monitor <- false
             panel <- model ()
-            Launcher.show panel
             None
         else
             let cmd = commands.[row]
@@ -328,7 +370,10 @@ and private desktop (session: Session) initial target (bindings: byte[]) =
                 if not monitor then panel <- model ()
                 None
     report ()
-    gpuDesktopProc session.Display session.Width session.Height { Panel = panel; Launch = select; Current = (fun () -> panel); Pending = -1 }
+    gpuDesktopProc session.Display session.Width session.Height
+        { Server = instance; Launch = select; Current = (fun () -> panel)
+          Clock = session.Clock; PoolPages = session.PoolPages; Reopen = (fun () -> monitor); Pending = -1 }
+    CompositImage.close instance
     Option.iter (fun r -> HvCompose.closeLinux r.Linux) session.Resources
     for i = 1 to children.Length - 1 do
         while live i do syncUntil Never (deadlineInMs 1L<ms>) |> ignore
@@ -346,7 +391,7 @@ let private seed name =
         fwcfgSel (int (file &&& 65535L))
         Some (Array.init (int length) (fun _ -> byte (fwcfgByte ())))
 
-let start client directEditor vault gate linux =
+let start client directEditor vault gate linux browser clock poolPages =
     let id =
         if directEditor then
             spawnWithEndpointWiring "launcher" 0 (heapSize 1048576L<bytes>) 131072L<bytes>
@@ -355,11 +400,14 @@ let start client directEditor vault gate linux =
             let struct (nt, _) = fwBootPages "opt/fsc/home-nt" 16392<pages>
             let pdf = hvFwcfgFile "opt/fsc/home-pdf"
             let resources =
-                { Gate = gate; Linux = linux; Nt = nt; Browser = BrowserApp.readGuest ()
+                { Gate = gate; Linux = linux; Nt = nt; Browser = browser
                   Widget = ForeignApp.widgetFiles (); Pages = if pdf = 0L then [||] else AppHost.readPages pdf
                   Document = seed "opt/fsc/home-document"; Clipboard = seed "opt/fsc/home-clipboard" }
             let image = if vault.IsSome then None else seed "opt/fsc/home" |> Option.bind Rbo.load
-            let child = spawnDesktop run client 1024 768 2 8 (Option.map remote vault) (Some resources) image
+            let package = if vault.IsSome then noFrozenBuf else fwBootObject "opt/fsc/compositor" CompositImage.maxBytes
+            let compositor = if vault.IsSome then FromProvider else BootObject package
+            let child = spawnDesktop run client 1024 768 2 8 (Option.map remote vault) (Some resources) image compositor clock poolPages
+            bufFrozenRelease package
             Option.iter boxRelease image
             bufFrozenRelease nt
             HvCompose.closeLinux linux

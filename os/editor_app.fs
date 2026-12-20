@@ -12,8 +12,7 @@ let private textX = 48
 let private textY = 32
 let private rowHeight = 18
 let private statusHeight = 24
-// A document grant is 64 KiB including the eight-byte AppState header.
-let private maxLength = 65536 - 8
+let private maxLength = documentBytes - stateHeaderBytes
 
 type private Prompt = Closed | Find | FindForReplace | Replacement | LineNumber
 

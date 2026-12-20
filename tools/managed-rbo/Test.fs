@@ -103,6 +103,165 @@ let run folder =
     expect "image released" 0 image.References
     printfn "PASS managed RBO"
 
+// Drive the real guest through the same transient, unshared control page
+// that the OS uses. Only the XRGB destination and command words escape.
+let private exerciseShell outer inner compact =
+    let width, height = 1024, 768
+    let stride = width * 4
+    let page = Marshal.AllocHGlobal(4096 + stride * height)
+    let pixels = page + 4096n
+    let put offset (value: int) = Marshal.WriteInt32(page, offset, value)
+    let send call op arg = CompositImage.shell call (ShellWire.pack op arg)
+    let start call w h =
+        put 0 w
+        put 4 h
+        Marshal.WriteInt64(page, 8, 1700000000000L)
+        for i = 16 to ShellWire.CatalogOffset - 1 do Marshal.WriteByte(page, i, 0uy)
+        put ShellWire.CatalogOffset 2
+        let mutable offset = ShellWire.CatalogOffset + 4
+        for title in [ "Editor"; "Browser" ] do
+            let data = System.Text.Encoding.UTF8.GetBytes title
+            put offset data.Length
+            Marshal.Copy(data, 0, page + nativeint (offset + 4), data.Length)
+            offset <- ShellWire.nextString offset data.Length
+        expect "shell start" 1 (int (send call ShellWire.Start (int64 page)))
+    let draw () =
+        Marshal.WriteInt64(page, 0, int64 pixels)
+        put 8 stride
+        put 12 width
+        put 16 height
+        put 20 0
+        put 24 0
+        put 28 width
+        put 32 height
+        put 36 1
+        expect "shell frame" 1 (int (send outer ShellWire.Blit (int64 page)))
+    try
+        start outer width height
+        start inner 720 512
+        let top = int (send outer ShellWire.ReservedTop 0L)
+        if top <= 0 || top >= height then failwithf "Invalid panel height %d" top
+        let menu = stride * (top + 24) + 24 * 4
+        Marshal.WriteInt32(pixels, 0, 0)
+        Marshal.WriteInt32(pixels, menu, 0)
+        draw ()
+        if Marshal.ReadInt32(pixels) = 0 then failwith "Missing panel pixels"
+        expect "transparent desktop" 0 (Marshal.ReadInt32(pixels, menu))
+        send outer ShellWire.Launcher 0L |> ignore
+        compact ()
+        draw ()
+        if Marshal.ReadInt32(pixels, menu) = 0 then failwith "Missing launcher pixels"
+        let key call code = CompositImage.shell call (CompositWire.request ShellWire.Key code 1)
+        expect "sibling keyboard isolation" 0 (int (key inner 28))
+        expect "launcher search" 1 (int (key outer 48)) // b
+        expect "pending launch" ShellWire.Pending (key outer 28 &&& ShellWire.Pending)
+        compact ()
+        expect "filtered launch" (ShellWire.pack ShellWire.Launch 1L) (send outer ShellWire.Poll 0L)
+        expect "launch consumed" 0L (send outer ShellWire.Poll 0L)
+        expect "no sibling command" 0L (send inner ShellWire.Poll 0L)
+        expect "toggle help" 1 (int (send outer ShellWire.Help 0L))
+        draw ()
+        compact ()
+        expect "dismiss help" 1 (int (key outer 1))
+        for call in [ inner; outer ] do
+            expect "dispose shell" 1 (int (send call ShellWire.Dispose 0L))
+    finally
+        Marshal.FreeHGlobal page
+
+let runCompositor file =
+    let bytes = System.IO.File.ReadAllBytes file
+    let valid =
+        match CompositImage.plan bytes with
+        | Some plan -> plan
+        | None -> failwith "Rejected Composit.rbo"
+    // A guest on the same root slot is not interchangeable with another
+    // interface. The provider rejects it before any initializers execute.
+    let lengths = Array.init 3 (fun i -> Rbo.wordAt bytes (4 + i * 4))
+    match prepareSingle (identity 0) bytes 16 lengths with
+    | None -> ()
+    | Some _ -> failwith "Compositor accepted as generic managed application"
+    bytes.[4] <- bytes.[4] ^^^ 1uy
+    if (CompositImage.plan bytes).IsSome then failwith "Accepted inconsistent RMC1 object lengths"
+    // Keep the total valid but move one byte from the first object to the
+    // second. No parser may borrow that byte from the adjacent object.
+    let length i value = System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(System.Span<byte>(bytes, 4 + i * 4, 4), value)
+    length 0 (lengths.[0] - 1)
+    length 1 (lengths.[1] + 1)
+    if (CompositImage.plan bytes).IsSome then failwith "Accepted overlapping object reads"
+    length 0 lengths.[0]
+    length 1 lengths.[1]
+    let image = Image(valid)
+    let mutable largestLive = 0L
+    let desktop run =
+        image.Retain()
+        try
+            use heap = new NativeHeap(CompositImage.semispace, permBytes = valid.Layout.LiteralSize)
+            image.Initialize heap
+            if heap.Root 0 = 0L then failwith "Missing compositor entry"
+            let call word =
+                let result = image.Run(heap, word)
+                expect "server exception" 0L (heap.Read NativeHost.EntryThrew)
+                result
+            let compact () =
+                let before, root = heap.GcCount, heap.Root 0
+                let live = call (CompositWire.request CompositWire.Collect 0 0)
+                largestLive <- max largestLive live
+                expect "collection" (before + 1L) heap.GcCount
+                if live <= 0L || root = heap.Root 0 then failwith "Server root did not move"
+            run call compact (image.CodeAddress(heap, 0)) heap
+        finally image.Release()
+    desktop (fun outer collectOuter code _ ->
+        desktop (fun inner collectInner innerCode heap ->
+            expect "shared code" code innerCode
+            image.Release()
+            exerciseShell outer inner collectOuter
+            for sid = 0 to CompositWire.capacity - 1 do CompositImage.map outer sid
+            CompositImage.raiseWindow outer 2
+            CompositImage.focus outer 2 |> ignore
+            CompositImage.moveToWorkspace outer 7 1
+            CompositImage.selectWorkspace inner 3 |> ignore
+            CompositImage.map inner 2
+            CompositImage.focus inner 2 |> ignore
+            let first = CompositImage.place outer 1024 768
+            collectOuter ()
+            collectInner ()
+            expect "nested placement" first (CompositImage.place inner 1024 768)
+            let next = CompositImage.place outer 1024 768
+            if next = first then failwith "Placement cursor reset"
+            expect "placement retained" next (CompositImage.place inner 1024 768)
+            expect "focus retained" 2 (CompositImage.focused outer)
+            expect "stack retained" 2 (CompositImage.item outer 0)
+            expect "unfiltered front" 2 (CompositImage.top outer 255)
+            expect "hidden and masked skipped" 5 (CompositImage.replacement outer 2 (255 - 64))
+            expect "remote assignment" 1 (CompositImage.workspaceOf outer 7)
+            expect "inner workspace" 3 (CompositImage.workspace inner)
+            expect "inner surface" 3 (CompositImage.workspaceOf inner 2)
+            // Reuse a surface ID in a non-default workspace through allocator
+            // slow paths as well as explicit collections. Keep a sibling live.
+            let before = heap.GcCount
+            let mutable n = 0
+            while heap.GcCount = before && n < 262144 do
+                n <- n + 1
+                CompositImage.map inner 5
+                CompositImage.remove inner 5
+            if heap.GcCount <= before then failwith "Allocation pressure did not collect"
+            expect "live sibling after churn" 2 (CompositImage.top inner 255)
+            CompositImage.remove inner 2
+            expect "nested removal" 0 (CompositImage.count inner))
+        expect "surviving desktop" 1 image.References
+        collectOuter ()
+        expect "isolated stack" CompositWire.capacity (CompositImage.count outer)
+        expect "workspace switch" true (CompositImage.selectWorkspace outer 1)
+        expect "visibility" false (CompositImage.isVisible outer 2)
+        expect "restored surface" 7 (CompositImage.top outer 255)
+        CompositImage.remove outer 7
+        CompositImage.focus outer -1 |> ignore
+        expect "no focus" -1 (CompositImage.focused outer)
+        expect "empty workspace" -1 (CompositImage.top outer 255))
+    expect "compositor released" 0 image.References
+    printfn "Composit.rbo: linked=%d max sampled live=%d semispace=%d" valid.Layout.Size largestLive CompositImage.semispace
+    printfn "PASS managed compositor: shared code, independent moving heaps, Wisp panel, launcher, workspace and focus transitions"
+
 [<EntryPoint>]
 let main args =
     match args with
@@ -111,5 +270,7 @@ let main args =
     | [| "emit-scene"; output |] -> emitScene output
     | [| "link-scene"; vm; rbo; output |] -> linkScene vm rbo output
     | [| "runtime"; folder |] -> emitRuntime folder
+    | _ when args.Length > 2 && args.[0] = "emit-compositor" -> emitCompositor args.[1] (List.ofArray args.[2..])
+    | [| "run-compositor"; file |] -> runCompositor file
     | _ -> failwith "Use tools/managed-rbo/run.sh"
     0

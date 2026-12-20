@@ -11,7 +11,9 @@ import time
 
 from PIL import Image, ImageChops
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / 'storage'))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from composit_qmp import ACTIVE
+from engine_screen import CURSOR, FRAME, TITLE, close_point
 from qemu_session import qmp, qmp_session, stop_process
 
 
@@ -22,8 +24,12 @@ GREEN = (0x4d, 0xc2, 0x7a)
 BLUE = (0x32, 0x69, 0xdf)
 WHITE = (255, 255, 255)
 MARKERS = ((17, 11, 76, 34), (309, 193, 320, 200))
-CURSOR_SIZE = 9
-CLOSE_BUTTON = (0xbd, 0x57, 0x57)
+# Motif menu-button ridge, nine pixels starting at client (3,-12).
+# The unfocused button is a separate greyscale sprite, not a tint.
+CLOSE_RIDGES = {
+    ACTIVE: bytes.fromhex('598BCE A2C4F1' + ' 9EC1EF' * 7),
+    (111, 111, 111): bytes(v for v in (154, 140, 143, 146, 147, 146, 143, 145, 148) for _ in range(3)),
+}
 PASS = b'[WIN] executive PASS'
 BAD = re.compile(rb'\[WIN\][^\n]*\bFAIL\b|KERNEL PANIC|\[PANIC\]|\*\*\* system halted')
 
@@ -57,7 +63,7 @@ def colored_clients(image, cursor=None):
         diff = ImageChops.difference(image.crop(box), pattern)
         if cursor is not None:
             cx, cy = cursor[0] - x, cursor[1] - y
-            diff.paste(0, (cx, cy, cx + CURSOR_SIZE, cy + CURSOR_SIZE))
+            diff.paste(0, (cx, cy), CURSOR)
         if diff.getbbox() is not None:
             return None
         boxes[color] = box
@@ -69,14 +75,32 @@ def center(box):
     return (x + right) // 2, (y + bottom) // 2
 
 
+def close_visible(image, origin):
+    x, y = origin
+    title = image.getpixel((x + 35, y - 11))
+    return (title in CLOSE_RIDGES and
+            image.crop((x + 3, y - 12, x + 12, y - 11)).tobytes() == CLOSE_RIDGES[title])
+
+
+def motif_frame(image, origin, size):
+    x, y = origin
+    w, h = size
+    if not (FRAME <= x <= image.width - w - FRAME and TITLE <= y <= image.height - h - FRAME
+            and close_visible(image, origin)):
+        return False
+    # The middle lane of each bevel and the title share the base colour.
+    base = image.getpixel((x + 35, y - 11))
+    return (image.getpixel((x - 2, y + h // 2)) == base
+            and image.getpixel((x + w + 1, y + h // 2)) == base
+            and image.getpixel((x + w // 2, y + h + 1)) == base)
+
+
 def titlebar_close(shot, box):
-    # gpuSurfBlitBox paints a 10x10 close button here in the native frame.
-    _, y, right, _ = box
-    point = right - 10, y - 11
+    origin = box[:2]
     with Image.open(shot + '.ppm') as image:
-        if y < 16 or image.getpixel(point) != CLOSE_BUTTON:
-            raise RuntimeError(f'{shot}: native titlebar close button not visible at {point}')
-    return point
+        if not close_visible(image, origin):
+            raise RuntimeError(f'{shot}: native titlebar close button not visible at {origin}')
+    return close_point(origin)
 
 
 class Proof:
@@ -116,7 +140,7 @@ class Proof:
             with Image.open(path) as image:
                 boxes = colored_clients(image, cursor)
                 if boxes is not None and matches(boxes) and all(
-                        image.getpixel(point) != CLOSE_BUTTON for point in vacated):
+                        not close_visible(image, origin) for origin in vacated):
                     return boxes, observed
             return None
 
@@ -173,16 +197,16 @@ class Proof:
 
         first_close = titlebar_close('first-blue', red)
         self.click(first_close)
-        self.picture('survivor', lambda boxes: boxes == {GREEN: green}, vacated=(first_close,))
+        self.picture('survivor', lambda boxes: boxes == {GREEN: green}, vacated=(red[:2],))
 
-        second = self.repaint('survivor-blue', green, {BLUE: green}, vacated=(first_close,))
+        second = self.repaint('survivor-blue', green, {BLUE: green}, vacated=(red[:2],))
 
         self.update()
         if PASS in self.log:
             raise RuntimeError('executive reported PASS before closing the survivor')
         last_close = titlebar_close('survivor-blue', green)
         self.click(last_close)
-        self.picture('closed', lambda boxes: not boxes, vacated=(first_close, last_close))
+        self.picture('closed', lambda boxes: not boxes, vacated=(red[:2], green[:2]))
         self.until(PASS.decode(), lambda: PASS in self.log or None, 15)
         with open('presentation.tsv', 'w', encoding='ascii') as report:
             report.write('event\tinput_monotonic_ns\tscanout_monotonic_ns\tupper_bound_us\n')

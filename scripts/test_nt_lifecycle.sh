@@ -14,7 +14,9 @@ case ${1:-pair} in
     home)
         mode=home; w=1024; h=768
         home=$(realpath -e -- "${HOME_RBO:?set HOME_RBO}")
+        package=$(realpath -e -- "${COMPOSIT_RBO:-${home%/*}/Composit.rbo}")
         args=(-fw_cfg "name=opt/fsc/home,file=${home//,/,,}" -fw_cfg "name=opt/fsc/home-nt,file=${pages//,/,,}")
+        args+=(-fw_cfg "name=opt/fsc/compositor,file=${package//,/,,}")
         ;;
     *) echo 'usage: test_nt_lifecycle.sh pair|home' >&2; exit 2 ;;
 esac

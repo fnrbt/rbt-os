@@ -2,7 +2,7 @@ module SceneChecks
 
 // Exercise the same decoded scene and alternating backing buffers on rbtc and
 // .NET. The reference image comes from the tile's CSS, not the op decoder.
-let checkWith startsRight frame =
+let check startsRight (frames: byte[][]) =
     let display = BrowserPaint.create ()
     let slots = [| Array.zeroCreate<uint32> 64000; Array.zeroCreate<uint32> 64000 |]
     let mutable front = 1
@@ -27,7 +27,8 @@ let checkWith startsRight frame =
                     for col = l to l + dw - 1 do
                         let index = row * 320 + col
                         pixels.[index] <- Rbt.Renderer.PixelRaster.blend color pixels.[index])
-        if not (frame display i persist present) then failure <- 200 + i
+        let data = frames.[i]
+        if not (BrowserPaint.update display data data.Length persist present) then failure <- 200 + i
         elif saved <> 1 || presented <> (if i = 1 then 0 else 1) then failure <- 300 + i
         elif (i = 1 || i = 3) && writes <> 0 then failure <- 400 + i
         elif i >= 4 && writes >= 64000 then failure <- 500 + i
@@ -44,8 +45,3 @@ let checkWith startsRight frame =
                     else (if shaded then 0xFF1C6A58u else 0xFF39D5B0u)
                 if pixels.[y * 320 + x] <> expected && failure = 0 then failure <- 600 + i
     if failure = 0 then 42 else failure
-
-let check startsRight (frames: byte[][]) =
-    checkWith startsRight (fun display i persist present ->
-        let data = frames.[i]
-        BrowserPaint.update display data data.Length persist present)

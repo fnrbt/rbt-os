@@ -2,13 +2,13 @@ module Rbo
 
 // Shared RBTAOTM1 reader. The provider must trust the compiler and the
 // source of these bytes: neither linker is an x64 sandbox.
-type Reader = { Input: byte[]; mutable Pos: int }
+type Reader = { Input: byte[]; mutable Pos: int; Limit: int }
 
 // Negative Pos is sticky. Check lengths by subtraction before advancing,
 // including for skipped records (the GC table is opaque to a scalar caller).
 let take r n =
     let p = r.Pos
-    if p < 0 || n < 0 || n > r.Input.Length - p then
+    if p < 0 || n < 0 || n > r.Limit - p then
         r.Pos <- -1
         -1
     else
@@ -59,7 +59,7 @@ let private limit = 2097152
 
 type Section = { Start: int; Length: int; Align: int }
 
-let private sections r maxData =
+let private sections r maxSection maxData =
     let parts = Array.zeroCreate<Section> 3
     let mutable seen = 0
     for i = 0 to 2 do
@@ -67,7 +67,7 @@ let private sections r maxData =
         let a = word r
         let n = word r
         let p = take r n
-        if k < 0 || seen &&& (1 <<< k) <> 0 || not (alignment a) || p < 0 || n > limit ||
+        if k < 0 || seen &&& (1 <<< k) <> 0 || not (alignment a) || p < 0 || n > maxSection ||
            (k = 2 && n > maxData) then r.Pos <- -1
         else
             seen <- seen ||| (1 <<< k)
@@ -118,25 +118,32 @@ let private symbols r version (parts: Section[]) (table: int[]) managed =
     entry
 
 type Object =
-    { Bytes: byte[]; Parts: Section[]; Symbols: int[]; Entry: int; Relocs: int }
+    { Bytes: byte[]; Parts: Section[]; Symbols: int[]; Entry: int; Relocs: int; Limit: int }
 
-let parse (input: byte[]) managed maxData =
-    let r = { Input = input; Pos = 0 }
+// A bundle's objects share the input array. Keep all offsets absolute but
+// constrain every read (including a malformed tail) to this object's slice.
+let parseRange (input: byte[]) start length managed maxData =
+    let valid = start >= 0 && length >= 0 && start <= input.Length - length
+    let r = { Input = input; Pos = (if valid then start else -1); Limit = start + length }
     let magic = word r
     let magic2 = word r
     let version = word r
     if magic <> 0x41544252 || magic2 <> 0x314D544F || (version <> 1 && version <> 2) ||
        word r <> 0 || word r <> 3 then None
     else
-        let parts = sections r maxData
+        let parts = sections r (if managed then length else limit) maxData
         let count = word r
         // Even a v1 symbol with a one-byte name takes at least 23 bytes.
-        if r.Pos < 0 || count <= 0 || count > (input.Length - r.Pos) / 23 then None
+        if r.Pos < 0 || count <= 0 || count > (r.Limit - r.Pos) / 23 then None
         else
             let table = Array.zeroCreate<int> (2 * count)
             let entry = symbols r version parts table managed
             if r.Pos < 0 then None
-            else Some { Bytes = input; Parts = parts; Symbols = table; Entry = entry; Relocs = r.Pos }
+            else Some { Bytes = input; Parts = parts; Symbols = table; Entry = entry; Relocs = r.Pos; Limit = r.Limit }
+
+let parse (input: byte[]) managed maxData = parseRange input 0 input.Length managed maxData
+
+let relocations m = { Input = m.Bytes; Pos = m.Relocs; Limit = m.Limit }
 
 // Return the validated symbol record offset, or zero for an unresolved name.
 let lookup m source p = m.Symbols.[slot source m.Bytes m.Symbols p]
@@ -197,7 +204,7 @@ let private build size write : BoxImage option =
 
 // Scalar boxes admit no imports, absolute addresses or data relocations.
 let private relocate m text ro image =
-    let r = { Input = m.Bytes; Pos = m.Relocs }
+    let r = relocations m
     let parts = m.Parts
     let count = word r
     let mutable i = 0
@@ -229,7 +236,7 @@ let private relocate m text ro image =
     // No data relocations. The GC blob must consume the entire remainder.
     if word r <> 0 then r.Pos <- -1
     let gcSize = word r
-    take r gcSize >= 0 && r.Pos = r.Input.Length
+    take r gcSize >= 0 && r.Pos = r.Limit
 
 let load (input: byte[]) =
     match parse input false 8 with

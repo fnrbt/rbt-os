@@ -6,8 +6,10 @@ import signal
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from engine_screen import PASS, SIZES, run_session
+from composit_qmp import active
+from engine_screen import PASS, SIZES, close_point, run_session
 from engine_windows import INK, Windows, same_ink
+from home_lifetime import HomePanel
 
 
 REAP = re.compile(rb'\[PAGER\] reap mode=(\d+) host=(\d+) forced=(\d+) roots=(\d+) '
@@ -26,8 +28,12 @@ class Lifecycle(Windows):
     def painted(self, i):
         self.generations[i] += 1
         self.ready(i, self.generations[i])
+        # The two initial NT windows overlap. Raise via an exposed title,
+        # without placing an insertion point in the new EDIT.
+        x, y = self.origin(i)
+        self.click((x + (600 if i else 140), y - 11))
         self.witness(f'clean-{i}-{self.generations[i]}', lambda image:
-                     self.editor_text(image, i).histogram()[255] > 9000 and
+                     active(image, (x, y)) and self.editor_text(image, i).histogram()[255] > 9000 and
                      sum(self.editor_text(image, i).histogram()[:125]) < 40)
 
     def fill(self, i, text):
@@ -69,8 +75,7 @@ class Lifecycle(Windows):
 
     def close(self, i):
         start = len(self.log)
-        x, y = self.origin(i)
-        self.click((x + SIZES[i][0] - 9, y - 11))
+        self.click(close_point(self.origin(i)))
         self.account(i, start, False)
 
     def run(self):
@@ -110,15 +115,17 @@ class HomeDesktop(Lifecycle):
         return 96, 112
 
     def launch(self):
-        self.click((32, 18))
-        self.witness(f'menu-{self.generations[1]}', lambda im: im.getpixel((240, 52)) == (255, 255, 255))
+        self.chord('meta_l', 'e')
+        self.witness(f'menu-{self.generations[1]}', HomePanel.menu)
+        start = len(self.log)
         self.type_text('nt desktop')
         self.key('ret')
+        self.until('Home launched NT', lambda: b'[HOME] launch NT desktop\n' in self.log[start:], 10)
         self.painted(1)
 
     def run(self):
         self.until('Home ready', lambda: b'[HOME] ready 1024 768' in self.log, 45)
-        self.witness('home', lambda im: im.size == (1024, 768) and im.getpixel((240, 34)) == (38, 75, 135))
+        self.witness('home', lambda im: im.size == (1024, 768) and HomePanel.panel(im))
         if b'[PAGER] report mode=' in self.log:
             raise RuntimeError('an engine ran before launch')
         self.pointer = (512, 384)

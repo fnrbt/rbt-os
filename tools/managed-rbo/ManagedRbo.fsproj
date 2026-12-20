@@ -13,6 +13,9 @@
     <Reference Include="$(CompilerDir)/Compiler*.dll" />
     <Compile Include="../../os/rbo.fs" />
     <Compile Include="../../os/managed_link.fs" />
+    <Compile Include="../../os/composit_wire.fs" />
+    <Compile Include="../../os/shell_wire.fs" />
+    <Compile Include="../../os/composit_image.fs" />
     <Compile Include="Compile.fs" />
     <Compile Include="Image.fs" />
     <Compile Include="Test.fs" />

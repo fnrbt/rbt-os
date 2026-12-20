@@ -12,8 +12,7 @@ let private tag index =
     | 2 -> 0x31434F44 // DOC1
     | _ -> 0x3154494C // LIT1
 
-let private header = 8
-let private limit = 65536
+let private limit index = if index = 2 then documentBytes else 65536
 
 let private report index message =
     putS message; putd index; nl ()
@@ -36,7 +35,7 @@ let private text p size =
 
 let private decode index grant consume =
     let n = bufFrozenLength grant
-    if n < header || n > limit then false
+    if n < stateHeaderBytes || n > limit index then false
     else
         // Copy once: no writable pointer into a frozen grant may escape,
         // and a per-byte frozen read would take the IPC lock for every byte.
@@ -44,8 +43,8 @@ let private decode index grant consume =
         if h = 0 then false
         else
             let p = bufAddrPtr h
-            let size = n - header
-            let body = kAdd p (header * 1<bytes>)
+            let size = n - stateHeaderBytes
+            let body = kAdd p (stateHeaderBytes * 1<bytes>)
             let ok =
                 bufFrozenCopyOut grant 0<bytes> p (n * 1<bytes>) &&
                 kRd32 p 0<bytes> = tag index && kRd32 p 4<bytes> = size &&
@@ -69,16 +68,16 @@ let private load index target id permitWrite consume =
     | other -> close other; report index "[APPS] FAIL read "; false
 
 let private encode index target id size produce =
-    if size < 0 || size > limit - header then false
+    if size < 0 || size > limit index - stateHeaderBytes then false
     else
-        let n = size + header
+        let n = size + stateHeaderBytes
         let h = bufAllocPrivate (n * 1<bytes>)
         if h = 0 then false
         else
             let p = bufAddrPtr h
             kWr32 p 0<bytes> (tag index)
             kWr32 p 4<bytes> size
-            let body = kAdd p (header * 1<bytes>)
+            let body = kAdd p (stateHeaderBytes * 1<bytes>)
             produce { Word = fun offset v -> kWr32 body (offset * 1<bytes>) v
                       Text = fun offset s -> strCopyBytes s (kAdd body (offset * 1<bytes>)) (s.Length * 1<bytes>) |> ignore }
             let grant = bufFreeze h

@@ -13,10 +13,14 @@ let umMapUserPage (root: KPtr) (va: UserVa) (page: PAddr) (flags: int64) : unit 
 
 // Copy only supervisor mappings. PML4[1] remains private, so its user
 // entries can coexist with kernel mappings in the rest of that PDPT.
+// Fixed-address images can also own previously vacant PML4 slots. Never
+// discard a private subtree (or expose a supervisor tree to user mode).
 let umSyncSupervisorMappings (kernel: KPtr) (user: KPtr) : unit =
     for i in 2 .. 255 do
         let off = (i * 8) * 1<bytes>
-        kWr64 user off (kRd64 kernel off &&& ~~~4L)
+        let supervisor = kRd64 kernel off &&& ~~~4L
+        if kRd64 user off &&& 4L = 0L then kWr64 user off supervisor
+        elif supervisor &&& 1L <> 0L then kernelPanic "ring-3 mapping conflicts with supervisor"
     let ke = kRd64 kernel 8<bytes>
     let ue = kRd64 user 8<bytes>
     if ke &&& 1L <> 0L && ue &&& 1L <> 0L then
@@ -166,6 +170,10 @@ let umNativePreemptsOff = 1224<bytes>
 let private umNativeFaultOff = 1232<bytes>
 let private faultAddress = 1248<bytes>
 let private faultError = 1256<bytes>
+
+let internal umPageFault state =
+    if kRd64 state umNativeFaultOff <> 14L then None
+    else Some (struct (kRd64 state faultAddress, kRd64 state faultError))
 
 // A continuation belongs to one stopped host, never to the component.
 // Preserve GPRs, CR3 and the entire user FXSAVE image across a local upcall.

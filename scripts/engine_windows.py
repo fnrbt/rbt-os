@@ -12,7 +12,8 @@ import time
 from PIL import Image, ImageChops
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from engine_screen import Drive, LAST, PASS, qmp, run_session
+from composit_qmp import active
+from engine_screen import Drive, FRAME, LAST, PASS, SCREEN, SIZES, close_point, qmp, run_session
 from qemu_session import io_break
 
 
@@ -114,13 +115,16 @@ class Windows(Drive):
 
     def arrange(self):
         # Keep the peer EDIT visible even when the left frame is on top.
-        # Align the 800-pixel surface and its 4-pixel border to screen right.
-        self.move((1240, 157))
+        # A new right-hand window starts at (544,168), even after restart.
+        # Drag its exposed title until the outer Motif bevel meets screen right.
+        right = SCREEN[0] - SIZES[1][0] - FRAME
+        self.move((544 + 696, 168 - 11))
         self.button(True)
-        self.move((1812, 157))
+        self.move((right + 696, 168 - 11))
         self.button(False)
-        self.right = 1116
-        self.pause(.35)
+        self.right = right
+        self.witness('arranged', lambda im: active(im, self.origin(1))
+                     and im.getpixel((SCREEN[0] - 1, 300)) == (22, 25, 29), 15)
 
     def focus(self, i):
         mark = f'{10+i}: Desktop: editor click'.encode()
@@ -268,7 +272,13 @@ class Windows(Drive):
         self.key('end')
         editor_ink = texts[0].point(INK)
         self.editor_ink(0, 'notepad-source', lambda im: same_ink(im, editor_ink))
-        editor_paper = self.witness('notepad-before-launch', self.edit_paper)
+        # With the left client raised its drop shadow falls across the first
+        # columns of the peer. Compare the same stacking order on every switch.
+        def baseline(image):
+            if active(image, self.origin(0)) and (paper := self.edit_paper(image)):
+                return paper, self.editor_text(image, 1).point(INK)
+
+        editor_paper, shaded_peer = self.witness('notepad-before-launch', baseline)
         self.launch(0, 'f7', 'notepad')
 
         def launched(image):
@@ -393,7 +403,7 @@ class Windows(Drive):
                     same_ink(self.notepad_ink(image, box), document))
 
         def peer_unchanged(image):
-            return (same_ink(self.editor_text(image, 1).point(INK), peer_ink) and
+            return (same_ink(self.editor_text(image, 1).point(INK), shaded_peer) and
                     blank_ink(self.editor_text(image, 1, 1).point(INK)))
 
         for turn in range(1, 5):
@@ -485,6 +495,8 @@ class Windows(Drive):
 
     def terminal(self, command, marker=None):
         self.click((1064, 437))
+        # Keep all 19 rows of the compositor cursor outside the Xorg digest.
+        self.move((1064, 410))
         start = len(self.log)
         for char in command:
             self.key({' ': 'spc', '-': 'minus', '=': 'equal'}.get(char, char))
@@ -562,6 +574,10 @@ class Windows(Drive):
             self.right = 1080
         for i in (0, 1):
             self.ready(i, 1)
+        if joined:
+            # Keep the left frame's shadow off the first line of the right EDIT.
+            x, y = self.origin(1)
+            self.click((x + 600, y - 11))
         def rendered():
             image = self.capture()
             # Home can obscure most of the left desktop, but neither first line.
@@ -715,8 +731,7 @@ class Windows(Drive):
         for i in (0, 1):
             mode = 10 + i
             start = len(self.log)
-            x, y = self.origin(i)
-            self.click((x + (1015 if i == 0 else 791), y - 11))
+            self.click(close_point(self.origin(i)))
             client = self.client_release(f'desktop {i}', start)
             clients.add(client[1])
             retired = f'[PAGER] retired desktop mode={mode}\n'.encode()

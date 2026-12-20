@@ -1,58 +1,76 @@
 #load "../../rbt-compiler/stdlib/BitConverter.fs"
-#load "../../rbt-composit/src/ScenePolicy.fs"
-#load "../../rbt-renderer/PixelRaster.fs"
-#load "../../rbt-renderer/RectScene.fs"
-#load "../user/browser/BrowserPaint.fs"
-#load "../user/browser/GuestJs.fs"
-#load "../user/browser/SceneChecks.fs"
-#load "../user/browser/GuestChecks.fs"
-
+#load "../user/browser/EngineElf.fs"
 open System
 open System.IO
 
-let dir = fsi.CommandLineArgs.[1]
-let image = File.ReadAllBytes(Path.Combine(dir, "tile.rbj"))
-let variant = File.ReadAllBytes(Path.Combine(dir, "variant.rbj"))
-let result = GuestChecks.check image variant
-if result <> 42 then failwithf "guest JS check %d" result
+let work = fsi.CommandLineArgs.[1]
+let file name = Path.Combine(work, name)
+let frames path expected =
+    use reader = new BinaryReader(File.OpenRead(file path))
+    let ops = expected |> Array.map (fun side ->
+        let header = reader.ReadUInt32()
+        if int (header >>> 24) <> 128 + side then failwithf "wrong profile: %s %x" path header
+        let size = int header &&& 0xFFFFFF
+        let data = reader.ReadBytes size
+        if size < 4 || data.Length <> size then failwith "invalid display list"
+        data)
+    if reader.BaseStream.Position <> reader.BaseStream.Length then failwith "trailing frame data"
+    ops
+let a = frames "variant.wire" [|0;0;0;1;0|]
+let b = frames "reopen.wire" [|1;0;0|]
+if a.[0] = a.[3] || b.[0] <> a.[3] || a.[4] <> a.[0] || b.[2] <> a.[0] then failwith "DOM paint/state disagreement"
 
-let reject label data =
-    if GuestJs.validate data then failwithf "Accepted %s" label
-let word off = BitConverter.ToInt32(image, off)
-let mutable p = 8
-for _ = 1 to word 4 do p <- p + 8 + word p
-let relocate (off: int) value =
-    let bad = Array.copy image
-    BitConverter.TryWriteBytes(bad.AsSpan(off), (value: int)) |> ignore
-    bad
-reject "misbound callback" (relocate p (word (p+4)))
-reject "invalid slot count" (relocate 4 Int32.MaxValue)
-reject "invalid key length" (relocate 8 -1)
-let imports = GuestJs.eventImports ()
-let name = Text.Encoding.ASCII.GetString(image).IndexOf(imports.[0], StringComparison.Ordinal)
-let badName = Array.copy image
-badName.[name] <- 0uy
-reject "missing required callback" badName
-let header = p + 4 * imports.Length
-let code = header + 28 + 28 * word (header+8)
-reject "impossible rule count" (relocate (header+8) Int32.MaxValue)
-reject "negative variable" (relocate code (GuestJs.Op.Read ||| (-1 <<< 8)))
-reject "backward branch" (relocate code (GuestJs.Op.Jump ||| (-1 <<< 8)))
-reject "branch past end" (relocate code (GuestJs.Op.Jump ||| (10000 <<< 8)))
-reject "invalid opcode" (relocate code 255)
-reject "stack underflow" (relocate code GuestJs.Op.Drop)
-reject "mismatched stack heights" (relocate (code+12) (GuestJs.Op.Or ||| (2 <<< 8)))
-for len = 0 to image.Length-1 do reject "truncated document" image.[0..len-1]
+// Keep stdin open with no further input. The VM itself must schedule the
+// third frame, not a subsequent keystroke or synthetic event from the test.
+let checkTimer () =
+    let start = Diagnostics.ProcessStartInfo(file "variant.pages", UseShellExecute=false, RedirectStandardInput=true, RedirectStandardOutput=true)
+    use worker = Diagnostics.Process.Start start
+    use reader = new BinaryReader(worker.StandardOutput.BaseStream)
+    worker.StandardInput.BaseStream.Write([|128uy; byte 't'|],0,2)
+    worker.StandardInput.BaseStream.Flush()
+    for i in [0;0;3] do
+        let header = reader.ReadUInt32()
+        let data = reader.ReadBytes(int header &&& 0xFFFFFF)
+        if data <> a.[i] then failwithf "timer paint mismatch %d" i
+    worker.StandardInput.Close()
+    if not (worker.WaitForExit 2000) || worker.ExitCode <> 0 then failwith "timer world did not retire"
+checkTimer ()
 
-// Feed these same images to freestanding rbtc, without a file API.
-let generate () =
-    use output = File.CreateText(Path.Combine(dir, "Probe.fs"))
-    output.WriteLine("module Probe\nlet main () =")
-    let literal name (data: byte[]) =
-        let body = data |> Array.map (fun b -> string b + "uy") |> String.concat ";"
-        output.WriteLine($"    let {name} = [|{body}|]")
-    literal "image" image
-    literal "variant" variant
-    output.WriteLine("    GuestChecks.check image variant")
-generate ()
-printfn "PASS: guest JS frames, profiles, keydown/up, instance isolation, rejected image corruption"
+let readHeader name =
+    use stream = File.OpenRead(file name)
+    use r = new BinaryReader(stream)
+    let head = r.ReadBytes EngineElf.headerSize
+    let size = int stream.Length
+    let image = EngineElf.parse head size |> Option.defaultWith (fun () -> failwithf "rejected %s" name)
+    for i,load in Array.indexed image.Loads do
+        if EngineElf.find image load.Start <> i || EngineElf.find image (load.Finish-1L) <> i || EngineElf.find image load.Finish = i then
+            failwithf "bad fault boundaries in load %d" i
+    if EngineElf.find image EngineElf.stackBase >= 0 then failwith "stack is executable image data"
+    let reject (index: int) (n: int64) =
+        let data = Array.copy head
+        BitConverter.GetBytes(int64 n).CopyTo(data,index)
+        if Option.isSome (EngineElf.parse data size) then failwithf "accepted malformed image at %d" index
+    reject 24 image.Loads.[0].Start // data entry
+    reject (64+8) (int64 size) // file overrun
+    reject (64+16) 0L // supervisor mapping
+    reject (64+40) Int64.MaxValue // end wraps
+    reject (64+56+16) image.Loads.[0].Start // overlap
+    if Option.isSome (EngineElf.parse head (size - 4096)) then failwith "accepted truncated ELF"
+    head, size
+let head, size = readHeader "guest.pages"
+readHeader "variant.pages" |> ignore
+// Pass the genuine client headers (including its RX entry) to rbtc. Omit
+// unrelated VM ranges so this probe does not compile a giant byte literal.
+let prefix = head.[0..64+4*56-1]
+prefix.[56] <- 4uy
+prefix.[57] <- 0uy
+let bytes = prefix |> Array.map (fun v -> string v + "uy") |> String.concat ";"
+File.WriteAllText(file "ImageProbe.fs", $"""module ImageProbe
+let main () =
+    let data = [|{bytes}|]
+    match EngineElf.parse data {size} with
+    | Some image when EngineElf.find image image.Entry = 1 && EngineElf.find image EngineElf.stackBase < 0 ->
+        data.[124] <- 7uy
+        match EngineElf.parse data {size} with None -> 42 | _ -> 1
+    | _ -> 2
+""")

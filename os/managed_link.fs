@@ -6,6 +6,10 @@ open Rbo
 // immediates, not relocations. The provider ABI assigns a range per guest at
 // compile time; an entry alias identifies the range even after a file rename.
 let functions = 32
+// A separately tagged, single-guest image has no neighbours to collide
+// with. Its function table starts at index zero and is sized from the RBO.
+let singleFunctions = 4096
+let singleBytes = 8 * 1024 * 1024
 let literalBytes = 4096
 let stdlibRoot = 5
 // Publication slots are compiled into the initializer. A library that
@@ -21,13 +25,13 @@ let files () = [| "App.rbo"; "Stdlib.rbo"; "First.rbo"; "Second.rbo"; "Stubs.rbo
 // both code and metadata when the last executing heap releases its grant.
 type Range = { Text: int; Length: int; Rodata: int; Map: int }
 type Layout =
-    { Ranges: Range[]; Table: int; Literals: int; Size: int; Entry: int; Initializers: int[] }
+    { Ranges: Range[]; Table: int; Literals: int; LiteralSize: int; Size: int; Entry: int; Initializers: int[] }
 type Plan = { Objects: Rbo.Object[]; Maps: int[]; Layout: Layout }
 
 // Parse RBTGCTB1 once, including the bounds of the indirect slices. Offsets
 // in this format are relative to the beginning of the whole object's text.
 let private gcStart m required =
-    let r = { Input = m.Bytes; Pos = m.Relocs }
+    let r = relocations m
     let skipRecords header limit =
         let count = word r
         if count < 0 || count > limit then r.Pos <- -1
@@ -39,10 +43,10 @@ let private gcStart m required =
             take r 8 |> ignore
             i <- i + 1
     skipRecords 10 m.Parts.[0].Length
-    skipRecords 4 functions
+    skipRecords 4 (m.Parts.[2].Length / 8)
     let size = word r
     let start = r.Pos
-    if start < 0 || size <> m.Bytes.Length - start then -1
+    if start < 0 || size <> m.Limit - start then -1
     elif size = 0 && not required then start
     elif size < 28 || word r <> 0x47544252 || word r <> 0x31425443 || word r <> 1 then -1
     else
@@ -82,8 +86,8 @@ let private gcStart m required =
                     j <- j + 1
             if r.Pos < 0 || next <> points then -1 else start
 
-let private guestAbi i m =
-    let tag = find m (identity i)
+let private guestAbi alias literalLimit m =
+    let tag = find m alias
     let blob = find m "__rbt_heap_literals"
     let table = find m "__rbt_functable"
     if m.Entry < 0 || tag = 0 || blob = 0 || table = 0 then false
@@ -92,51 +96,60 @@ let private guestAbi i m =
         let struct (section, offset, size, _) = symbol m blob
         let struct (data, first, bytes, _) = symbol m table
         k = 0 && exported && length > 0 && entry = m.Entry &&
-        section = 1 && offset = 8 && size + offset = m.Parts.[1].Length && size + offset <= literalBytes &&
-        data = 2 && first = 0 && bytes > 0 && bytes % 8 = 0 && bytes <= functions * 8 && bytes + 8 = m.Parts.[2].Length
+        section = 1 && offset = 8 && size + offset = m.Parts.[1].Length && size + offset <= literalLimit && size % 8 = 0 &&
+        data = 2 && first = 0 && bytes > 0 && bytes % 8 = 0 && bytes + 8 = m.Parts.[2].Length
 
 // Keep each text section intact (local branches may already be resolved).
 // The last two objects are the only providers of external native symbols.
-let prepare (inputs: byte[][]) =
-    let guests = inputs.Length - 2
-    if guests < 1 || guests > 16 then None
+let private prepareObjects single count input =
+    let guests = count - 2
+    let slotLimit, objectLimit, literalLimit =
+        match single with
+        | Some _ -> singleFunctions, singleBytes, singleBytes
+        | None -> functions, 65536, literalBytes
+    if guests < 1 || guests > 16 || (single.IsSome && guests <> 1) then None
     else
-        let objects = Array.zeroCreate<Rbo.Object> inputs.Length
-        let text = Array.zeroCreate<int> inputs.Length
-        let gc = Array.zeroCreate<int> inputs.Length
+        let objects = Array.zeroCreate<Rbo.Object> count
+        let text = Array.zeroCreate<int> count
+        let gc = Array.zeroCreate<int> count
         let mutable size = 0
         let reserve a n =
             let start = align size a
             size <- start + n
             start
         let mutable valid = true
-        for i = 0 to inputs.Length - 1 do
+        for i = 0 to count - 1 do
             let guest = i < guests
-            let bytes = inputs.[i]
-            if bytes.Length > 65536 then valid <- false
+            let struct (bytes, first, length) = input i
+            if length > objectLimit then valid <- false
             else
-                match parse bytes true (if guest then functions * 8 + 8 else 0) with
+                match parseRange bytes first length true (if guest then slotLimit * 8 + 8 else 0) with
                 | None -> valid <- false
                 | Some m ->
                     objects.[i] <- m
                     let code = m.Parts.[0]
-                    if code.Length = 0 || (guest && not (guestAbi i m)) then valid <- false
+                    if code.Length = 0 then valid <- false
+                    elif guest then
+                        let alias = match single with Some tag -> tag | None -> identity i
+                        if not (guestAbi alias literalLimit m) then valid <- false
                     text.[i] <- reserve (max 16 code.Align) code.Length
                     gc.[i] <- gcStart m guest
                     if gc.[i] < 0 then valid <- false
         if not valid then None
         else
-            let table = reserve 4096 (guests * functions * 8)
+            let tableBytes = if single.IsSome then objects.[0].Parts.[2].Length - 8 else guests * functions * 8
+            let table = reserve 4096 tableBytes
             // The size word immediately before each blob fits the preceding
             // slot's padding. Thus the heap template is the guests' rodata,
             // not a second copy of the permanent strings.
-            let literals = reserve 16 (8 + guests * literalBytes) + 8
+            let literalSize = if single.IsSome then objects.[0].Parts.[1].Length - 8 else guests * literalBytes
+            let literals = reserve 16 (8 + literalSize) + 8
             let ranges = Array.init objects.Length (fun i ->
                 let m = objects.[i]
                 let data = m.Parts.[1]
                 let ro = if i < guests then literals - 8 + i * literalBytes else reserve data.Align data.Length
                 if align ro data.Align <> ro then valid <- false
-                let bytes = m.Bytes.Length - gc.[i]
+                let bytes = m.Limit - gc.[i]
                 let map = if bytes = 0 then 0 else reserve 8 bytes
                 { Text = text.[i]; Length = m.Parts.[0].Length; Rodata = ro; Map = map })
             let stubs = objects.[guests]
@@ -147,10 +160,20 @@ let prepare (inputs: byte[][]) =
                 if k <> 0 || n = 0 || not exported then None
                 else
                     let layout =
-                        { Ranges = ranges; Table = table; Literals = literals; Size = align size 4096
+                        { Ranges = ranges; Table = table; Literals = literals; LiteralSize = literalSize; Size = align size 4096
                           Entry = text.[guests] + off
                           Initializers = Array.init guests (fun i -> text.[i] + objects.[i].Entry) }
                     Some { Objects = objects; Maps = gc; Layout = layout }
+
+let prepare (inputs: byte[][]) =
+    prepareObjects None inputs.Length (fun i -> struct (inputs.[i], 0, inputs.[i].Length))
+
+let prepareSingle alias bytes start (lengths: int[]) =
+    let mutable offset = start
+    prepareObjects (Some alias) lengths.Length (fun i ->
+        let first = offset
+        offset <- offset + lengths.[i]
+        struct (bytes, first, lengths.[i]))
 
 let private safepoint baseAddr range pc =
     let map = baseAddr + int64 range.Map
@@ -195,7 +218,7 @@ let private relocate plan i origin dst =
     let m = plan.Objects.[i]
     let layout = plan.Layout
     let range = layout.Ranges.[i]
-    let r = { Input = m.Bytes; Pos = m.Relocs }
+    let r = relocations m
     let count = word r
     for j = 0 to count - 1 do
         let ins = word r
@@ -223,15 +246,16 @@ let private relocate plan i origin dst =
     // Only local code may fill this guest's own immutable function slots.
     let slots = word r
     let guest = i < layout.Initializers.Length
-    let mutable seen = 0L
-    if not guest && slots <> 0 then r.Pos <- -1
+    let expected = if guest then m.Parts.[2].Length / 8 - 1 else 0
+    if slots <> expected then r.Pos <- -1
+    let seen = Array.zeroCreate<bool> expected
     for j = 0 to slots - 1 do
         let section = name r
         let off = word r
         let p = name r
         let delta = addend r
         if r.Pos < 0 || not (named m.Bytes section ".data") || off < 0 || off % 8 <> 0 ||
-           off > m.Parts.[2].Length - 16 || delta <> 0L || seen &&& (1L <<< (off / 8)) <> 0L then r.Pos <- -1
+           off / 8 >= expected || delta <> 0L || seen.[off / 8] then r.Pos <- -1
         else
             let q = lookup m m.Bytes p
             if q = 0 then r.Pos <- -1
@@ -239,9 +263,9 @@ let private relocate plan i origin dst =
                 let struct (k, offset, n, _) = symbol m q
                 if k <> 0 || n = 0 then r.Pos <- -1
                 else
-                    seen <- seen ||| (1L <<< (off / 8))
+                    seen.[off / 8] <- true
                     wr64 (dst + int64 (layout.Table + i * functions * 8 + off)) (origin + int64 (range.Text + offset))
-    r.Pos >= 0 && (not guest || seen = (1L <<< (m.Parts.[2].Length / 8 - 1)) - 1L)
+    r.Pos >= 0
 
 // Both in-place guest loading and the Dinah ELF staging path provide zeroed
 // storage. Only successful links may be sealed or executed.
@@ -258,7 +282,7 @@ let link plan origin dst =
         section 1 range.Rodata
         if range.Map <> 0 then
             let gc = plan.Maps.[i]
-            copyTo m.Bytes gc (m.Bytes.Length - gc) (dst + int64 range.Map)
+            copyTo m.Bytes gc (m.Limit - gc) (dst + int64 range.Map)
         valid <- relocate plan i origin dst
         i <- i + 1
     valid

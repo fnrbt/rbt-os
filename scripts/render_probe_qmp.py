@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import os
 from pathlib import Path
 import re
 import signal
@@ -225,11 +226,15 @@ def exercise_nested_window(qmp, vm, proof, work, deadline):
         check_guest(vm, proof)
         qmp.command("screendump", filename=str(shot), device="render-gpu", head=0, format="ppm")
         with Image.open(shot) as image:
-            # New left and top frame, unchanged right and bottom, translated leaf.
-            if (all(image.getpixel(p) == (51, 94, 147) for p in
-                    ((130, 200), (200, 103), (422, 200), (200, 342))) and
+            # Client (132,124)..(420,340): sample inside each Motif bevel.
+            # The vacated left edge now shows the desktop through a drop
+            # shadow. Allow one rounding step for the cached alpha composite.
+            old_edge = image.getpixel((98, 200))
+            if (all(image.getpixel(p) == (85, 136, 204) for p in
+                    ((130, 200), (200, 113), (421, 200), (200, 341))) and
                     image.getpixel((176, 184)) == (255, 0, 0) and
-                    image.getpixel((98, 200)) == (30, 36, 48)):
+                    image.getpixel((1, 200)) == (30, 36, 48) and
+                    all(abs(a - b) <= 1 for a, b in zip(old_edge, (29, 37, 50)))):
                 print("RENDER-PROBE: anchored top-left resize PASS", flush=True)
                 break
         if time.monotonic() >= end:
@@ -274,42 +279,33 @@ def lights(im, enabled, x=669, y=560):
             and im.getpixel((x - 50, y - 50)) == lit)
 
 
-def exercise_home(witness, drag, go, key, logged):
-    def panel(im, x=0, y=0):
-        return (im.getpixel((x + 240, y + 10)) == (192, 192, 192)
-                and im.getpixel((x + 240, y + 34)) == (38, 75, 135)
-                and im.getpixel((x + 240, y + 35)) == (104, 160, 230))
+def exercise_home(ui, logged):
+    from home_lifetime import editor_ink
 
-    def menu(im, x=0, y=0):
-        return (im.getpixel((x + 240, y + 52)) == (255, 255, 255)
-                and im.getpixel((x + 240, y + 90)) == (55, 107, 185))
-
-    def apps(name, x=0, y=0):
-        drag(x + 32, y + 18)
-        return witness(name, lambda im: menu(im, x, y))
-
-    desktop = witness("desktop", panel)
+    witness, drag, go, key = ui.witness, ui.drag, ui.go, ui.key
+    desktop = ui.desktop()
     menu_box = (16, 44, 248, 188)
     background = desktop.crop(menu_box)
-    first_row = (20, 80, 176, 100)
-    unfiltered = apps("apps").crop(first_row)
+    # Wisp puts the first result under the search field and count heading.
+    # Selection is hover-driven: inspect the rendered labels, not a fill.
+    first_row = (12, 94, 184, 115)
+    unfiltered = ui.open("apps").crop(first_row)
     key("w")
-    witness("search-wasm", lambda im: menu(im) and im.crop(first_row) != unfiltered)
+    witness("search-wasm", lambda im: ui.menu(im) and im.crop(first_row) != unfiltered
+            and im.crop(first_row).getchannel("R").getextrema()[0] < 128)
     key("x")
-    witness("search-empty", lambda im: im.getpixel((240, 52)) == (255, 255, 255)
-            and im.getpixel((240, 90)) == (192, 192, 192))
+    witness("search-empty", lambda im: ui.menu(im)
+            and im.crop(first_row).getchannel("R").getextrema() == (192, 192))
     key("esc")
     witness("escape", lambda im: im.crop(menu_box) == background)
-    apps("reopened")
+    ui.open("reopened", shortcut=True)
     drag(320, 60)
     witness("outside", lambda im: im.crop(menu_box) == background)
 
     caret = (122, 172, 250)
     text = (80, 128, 192, 144)
     editor = (32, 96, 512, 416)
-    apps("editor-menu")
-    drag(96, 90)
-    go(540, 60)
+    ui.choose("editor-menu")
     initial = witness("editor", lambda im: im.getpixel((80, 128)) == caret)
     logged(b"[HOME] launch F# editor")
     original = initial.crop(text)
@@ -320,23 +316,23 @@ def exercise_home(witness, drag, go, key, logged):
     edited = witness("insert", lambda im: im.getpixel((88, 128)) == caret and im.crop(suffix) != before)
     inserted = edited.crop(text)
 
-    apps("home-menu")
-    drag(96, 90 + 3 * 28)
-    witness("nested", lambda im: panel(im, 256, 192) and im.crop(text) == inserted)
+    origin = (256, 192)
+    ink = editor_ink(edited, text)
+    ui.choose("home-menu", "home")
+    covered = witness("nested", lambda im: ui.panel(im, origin) and editor_ink(im, text) == ink).crop(text)
     logged(b"[HOME] launch Home", b"[HOME] ready 720 512")
-    apps("nested-menu", 256, 192)
-    drag(256 + 96, 192 + 90 + 28)
+    ui.choose("nested-menu", "was", origin)
     # Same 480x320 board as the native-app probe, translated twice.
     cx, cy = 256 + 48 + 145, 192 + 112 + 160
     witness("nested-lights", lambda im: lights(im, False, cx, cy))
     logged(b"[HOME] launch Wasm Lights")
     drag(cx, cy)
     go(cx + 190, cy)
-    witness("nested-toggle", lambda im: lights(im, True, cx, cy) and im.crop(text) == inserted)
+    witness("nested-toggle", lambda im: lights(im, True, cx, cy) and im.crop(text) == covered)
 
     # Close the enclosing decoration, not Lights. Check the exposed editor
     # and desktop, then undo the original edit using the surviving history.
-    drag(256 + 720 - 10, 192 - 11)
+    ui.close(origin)
     go(988, 160)
     nested = (256, 192, 976, 704)
     underneath = edited.crop(nested)
@@ -346,13 +342,11 @@ def exercise_home(witness, drag, go, key, logged):
     go(240, 60)
     key("ctrl", "z")
     witness("outer-undo", lambda im: im.crop(text) == original)
-    drag(32 + 480 - 10, 96 - 11)
+    ui.close((32, 96))
     go(540, 60)
     empty = desktop.crop(editor)
     witness("editor-closed", lambda im: im.crop(editor) == empty)
-    apps("relaunch-menu")
-    drag(96, 90)
-    go(540, 60)
+    ui.choose("relaunch-menu", "f")
     witness("relaunched", lambda im: im.crop(text) == original)
     logged(b"[HOME] launch F# editor", count=2)
     key("shift", "a")
@@ -422,78 +416,83 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
 
     if mode in ("direct-editor", "home-recovery"):
         caret = (122, 172, 250)
-        witness("direct", lambda im: im.getpixel((52, 54)) == caret)
+        # Standalone app: 5px Motif border + 18px title above client (5,23).
+        witness("direct", lambda im: im.getpixel((40, 12)) == (85, 136, 204)
+                and im.getpixel((53, 55)) == caret)
         key("a")
-        witness("direct-insert", lambda im: im.getpixel((60, 54)) == caret)
+        witness("direct-insert", lambda im: im.getpixel((61, 55)) == caret)
         return
 
-    if mode.startswith("home-life-"):
+    if mode.startswith("home"):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from home_lifetime import exercise
-        exercise(witness, drag, go, key, logged, mode)
-        return
+        from home_lifetime import HomePanel, editor_ink, exercise
 
-    if mode.startswith("home-"):
-        def choose(row):
-            drag(32, 18)
-            witness(f"menu-{row}", lambda im: im.getpixel((240, 90)) == (55, 107, 185))
-            drag(96, 90 + row * 28)
-            go(600, 72)
+        if mode.startswith("home-life-"):
+            exercise(witness, drag, go, key, logged, mode)
+            return
+        ui = HomePanel(witness, drag, go, key)
+        if mode == "home":
+            exercise_home(ui, logged)
+            return
 
+        ui.desktop()
         caret = (122, 172, 250)
         if mode == "home-swap":
-            choose(3)
+            nested = (256, 192)
+            ui.choose("home-menu", "home")
             logged(b"[HOME] ready 720 512")
-            choose(9)
+            witness("nested", lambda im: ui.panel(im, nested))
+            catalog = ui.choose("monitor-menu", "mon")
             logged(b"[HOME] child 4 pages ")
-            witness("monitor", lambda im: im.getpixel((240, 90)) == (55, 107, 185))
-            drag(96, 90)
-            drag(96, 90 + 10 * 28)
+            first = (12, 94, 184, 115)
+            label = catalog.crop(first)
+            witness("monitor", lambda im: ui.menu(im) and im.crop(first) != label)
+            key("ret")  # Back to Apps closes the monitor popup.
+            witness("monitor-closed", lambda im: not ui.menu(im))
+            ui.choose("replace-menu", "rep")
             logged(b"[HOME] implementation 1")
             # The still-running nested desktop keeps the old menu and origin.
-            drag(288, 210)
-            witness("pinned-menu", lambda im: im.getpixel((496, 282)) == (55, 107, 185))
-            drag(352, 282)
+            ui.choose("pinned-menu", origin=nested)
             witness("pinned-editor", lambda im: im.getpixel((336, 320)) == caret)
-            drag(966, 181)
+            ui.close(nested)
             logged(b"[HOME] subtree retired")
-            choose(0)
+            ui.choose("studio-menu")
             logged(b"[HOME] launch Image editor", b"[APPS] ready 0")
             witness("studio", lambda im: im.getpixel((28, 94)) == (50, 103, 186))
             return
         if mode == "home-rollback":
             logged(b"[HOME] implementation 1")
-            choose(0)
+            ui.choose("studio-menu")
             logged(b"[APPS] ready 0")
-            choose(10)
+            ui.choose("rollback-menu", "roll")
             logged(b"[HOME] implementation 0")
-            choose(0)
+            ui.choose("home-menu")
             witness("rolled-back", lambda im: im.getpixel((80, 128)) == caret)
             return
         if mode == "home-default":
             logged(b"[HOME] implementation 0")
-            choose(0)
+            ui.choose("home-menu")
             witness("original", lambda im: im.getpixel((80, 128)) == caret)
             key("shift", "a")
             logged(b"[APPS] saved 2")
-            choose(11)
+            ui.choose("copy-menu", "copy")
             logged(b"[HOME] selected copy")
-            choose(13)
+            ui.choose("revoke-menu", "rev")
             logged(b"[HOME] document revoked")
-            drag(502, 85)
+            ui.close((32, 96))
             logged(b"[APPS] closed 2")
-            choose(0)
+            ui.choose("copied-menu")
             logged(b"[APPS] restored 2")
             key("shift", "b")
             logged(b"[APPS] saved 2", count=2)
             witness("copied", lambda im: im.getpixel((88, 128)) == caret)
             return
         if mode == "home-save":
-            choose(4)
+            ui.choose("clone-menu", "clone")
             logged(b"[HOME] binding 4 1")
-            choose(7)
+            ui.choose("lights-binding", "store")
             logged(b"[HOME] binding 2 0")
-        choose(0)
+        ui.choose("editor-menu")
         logged(b"[APPS] ready 2")
         if mode == "home-restore":
             logged(b"[APPS] restored 2")
@@ -513,17 +512,16 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
             outer = witness("outer-edit", lambda im: im.crop(text) == expected)
         else:
             outer = witness("outer-edit", lambda im: im.getpixel((88, 128)) == caret)
-        choose(4)
+        ui.choose("private-menu", "priv")
         logged(b"[HOME] launch F# editor (private)")
-        fresh = witness("private-clone", lambda im: im.getpixel((240, 208)) == caret)
-        assert outer.crop((90, 128, 136, 144)) != fresh.crop((250, 208, 296, 224))
+        line = (80, 128, 192, 144)
+        ink = editor_ink(outer, line)
+        fresh = witness("private-clone", lambda im: im.getpixel((240, 208)) == caret
+                        and editor_ink(im, line) == ink)
+        assert outer.crop(text) != fresh.crop((250, 208, 296, 224))
+        covered = fresh.crop(line)
         key("b")
-        witness("clone-edit", lambda im: im.getpixel((248, 208)) == caret
-                and im.crop((80, 128, 192, 144)) == outer.crop((80, 128, 192, 144)))
-        return
-
-    if mode == "home":
-        exercise_home(witness, drag, go, key, logged)
+        witness("clone-edit", lambda im: im.getpixel((248, 208)) == caret and im.crop(line) == covered)
         return
 
     if mode.startswith("pair-"):
@@ -753,7 +751,15 @@ def probe(qmp, vm, proof, work, mode, capture, deadline):
         time.sleep(0.1)
 
     if mode in ("apps", "wisp", "browser", "combined", "direct-editor") or mode.startswith(("pair-", "apps-", "web-", "home")):
-        exercise_apps(qmp, vm, proof, work, deadline, mode)
+        reference = os.environ.get("WAYLAND_REFERENCE")
+        if mode == "home" and reference:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from composit_qmp import Desktop, compare, exercise
+            desktop = Desktop(qmp, proof, work, deadline)
+            exercise(desktop)
+            compare(desktop, Path(reference))
+        else:
+            exercise_apps(qmp, vm, proof, work, deadline, mode)
         qmp.command("quit")
         if vm.wait(timeout=5) != 0:
             raise RuntimeError("QEMU failed on exit")

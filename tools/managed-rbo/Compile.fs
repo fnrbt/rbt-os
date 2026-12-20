@@ -19,7 +19,7 @@ let artifact folder id = Path.Combine(folder, names.[id])
 
 // One fresh compiler process per output. Use the normal frontend and AOT backend,
 // but install the host's table allocator and keep scalar globals on the heap.
-let private compile output id source args =
+let private buildGuest label id alias slots literalLimit source args =
     let opts =
         { defaultOptions ("Api.fs" :: source) "main" with
             LiteralAreaOffset = literalOffset id
@@ -37,7 +37,7 @@ let private compile output id source args =
     let mutable count = 0
     LowerToLowIR.funcTableSymbol <- Some FunctionTableSymbol
     LowerToLowIR.funcTableRegister <- fun _ ->
-        if count = functions then failwith "Function range exhausted"
+        if count = slots then failwith "Function range exhausted"
         count <- count + 1
         first + count - 1
     let low =
@@ -49,12 +49,43 @@ let private compile output id source args =
     for KeyValue(name, index) in LowerToLowIR.getLinearityFuncTableIndices () do
         table.[index - first] <- name
     let literals = pool.Bytes
-    if literals.Length + 8 > literalBytes then failwith "Literal range exhausted"
+    if literals.Length + 8 > literalLimit then failwith "Literal range exhausted"
     let m = compileLowered opts { Program = low; Table = table; Literals = literals; Statics = TL.lastStaticsLayout (); Roots = TL.lastHeapEntryRoots () }
     let entry = m.Symbols |> Array.find (fun s -> s.Name = EntrySymbol)
-    let tag = { entry with Name = identity id }
-    File.WriteAllBytes(output, writeModule { m with Symbols = Array.append m.Symbols [| tag |] })
-    printfn "%s: text=%d functions=%d literals=%d safepoints=%d" (Path.GetFileName output) m.Text.Length count literals.Length (m.GcTable |> Array.sumBy (fun g -> g.Safepoints.Length))
+    let tag = { entry with Name = alias }
+    printfn "%s: text=%d functions=%d literals=%d safepoints=%d" label m.Text.Length count literals.Length (m.GcTable |> Array.sumBy (fun g -> g.Safepoints.Length))
+    { m with Symbols = Array.append m.Symbols [| tag |] }
+
+let private compile (output: string) id source args =
+    let m = buildGuest (Path.GetFileName output) id (identity id) functions literalBytes source args
+    File.WriteAllBytes(output, writeModule m)
+
+// The compiler repeats each generated name in the symbol directory, GC
+// table and closure relocations. Give private code short, deterministic
+// names so the desktop package fits the 4 MiB JFS buffer class. Preserve
+// the entry, ABI tag, data and imports; all relocations remain symbolic.
+let private compactDesktop (m: AotModule) =
+    let names = System.Collections.Generic.Dictionary<string, string>()
+    let symbols = m.Symbols |> Array.mapi (fun i s ->
+        if s.Section <> ".text" || s.Name = EntrySymbol || s.Name = CompositImage.entryName then s
+        else
+            let key = "$" + i.ToString("x")
+            names.Add(s.Name, key)
+            { s with Name = key })
+    let rename key =
+        match names.TryGetValue key with
+        | true, value -> value
+        | _ -> key
+    { m with
+        Symbols = symbols
+        Relocations = m.Relocations |> Array.map (fun r -> { r with Symbol = rename r.Symbol })
+        DataRelocations = m.DataRelocations |> Array.map (fun r -> { r with Symbol = rename r.Symbol })
+        GcTable = m.GcTable |> Array.map (fun g -> { g with Name = rename g.Name }) }
+
+let compositor sources =
+    Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- [ CompilerDefine; "ADDR64" ]
+    buildGuest "Composit.rbo" 0 CompositImage.entryName singleFunctions singleBytes sources [ 0L ]
+    |> compactDesktop
 
 let emit folder stdlib id =
     let build = compile (artifact folder id) id

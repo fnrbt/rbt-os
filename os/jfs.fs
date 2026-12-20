@@ -43,7 +43,7 @@ let jfsTypeDir  = 2
 //   page 5-6: txnBuf (2 pages)
 //   page 7-14: txnPages (8 pages)
 //   page 15:  inoBuf (128 bytes used)
-//   page 16:  pathBuf
+//   page 16:  root file pointer pages, prior inode, directory block numbers
 //   page 17:  jfsRead partial-sector temp
 //   page 18:  spare
 // 1 if sector 0 carries the JFS magic or is all zero (blank disk), else 0
@@ -59,7 +59,7 @@ let jfsDiskIsOurs (secRead: int -> KPtr -> int) (buf: KPtr) =
             i <- i + 1
         if nz = 0 then 1 else 0
 
-let mutable jfsCopied = 0   // bytes JFS copied on the read path (partial sectors only)
+let mutable jfsCopied = 0   // bytes copied on FS_READ (partial sectors or scatter buffers)
 
 [<Literal>]
 let FS_HANDLE_MODE = 0x40000000
@@ -70,7 +70,7 @@ let FS_HANDLE_MODE = 0x40000000
 let FS_PUT = 15
 let FS_GET = 16
 let FS_ABSENT = 2
-let jfsPutLimit = 65536
+let jfsPutLimit = (12 + 128 + 128 * 128) * 512
 
 // A message carrying a buf owns its reference only once queued. On failure
 // both are still the caller's: 0 = no grant, -1 = could not queue.
@@ -854,19 +854,10 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
                 i <- i + 1
             acc
 
-    let pathBuf = kAdd jfsMem (16 * pageBytes)
-
-    // Read file data: returns bytes read
+    // The caller has loaded inoBuf and clipped the read to EOF.
     let jfsRead (ino: int) (offset: int) (bufH: int) (len: int) =
-        let buf = bufAddrPtr bufH
-        if jfsInodeRead ino inoBuf = 0 then -1
-        else
-        let fileSize = kRd32 inoBuf ((8) * 1<bytes>)
+        let direct = bufIsContig bufH = 1
         let mutable bytesLeft = len
-        if offset + bytesLeft > fileSize then
-            bytesLeft <- fileSize - offset
-        if bytesLeft <= 0 then 0
-        else
         let mutable pos = offset
         let mutable outOff = 0
         let mutable readOk = 1
@@ -877,12 +868,12 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
             if sec < 0 then readOk <- 0
             elif sec = 0 then
                 let n = min (512 - blkOff) bytesLeft
-                kZero (kAdd buf (outOff * 1<bytes>)) (n * 1<bytes>)
+                bufFill bufH outOff n 0
                 pos <- pos + n
                 outOff <- outOff + n
                 bytesLeft <- bytesLeft - n
             else
-                if blkOff = 0 && bytesLeft >= 512 then
+                if direct && blkOff = 0 && bytesLeft >= 512 then
                     // whole sector: DMA straight into the caller's buffer
                     if secReadBuf sec bufH outOff = 0 then readOk <- 0
                     else
@@ -890,16 +881,17 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
                         outOff <- outOff + 512
                         bytesLeft <- bytesLeft - 512
                 else
-                    // partial sector: DMA into a private temp page, copy the
-                    // piece (page 17 is only this temp now: FS_READ output
-                    // goes to a buf, so it no longer aliases the result)
+                    // An unaligned read may straddle two output chunks.
                     let tmpBuf = kAdd jfsMem ((17 * 4096) * 1<bytes>)
                     let rrc = secRead sec tmpBuf
                     if rrc = 0 then readOk <- 0
                     else
                         let copyLen = if 512 - blkOff < bytesLeft then 512 - blkOff else bytesLeft
-                        // int32-port: int addresses until jfs.fs moves to KPtr buffers
-                        kCopy (kAdd buf (outOff * 1<bytes>)) (kAdd tmpBuf (blkOff * 1<bytes>)) (copyLen * 1<bytes>)
+                        let mutable at = 0
+                        while at < copyLen do
+                            let n = min (bufSpan bufH (outOff + at)) (copyLen - at)
+                            kCopy (bufAtPtr bufH (outOff + at) n) (kAdd tmpBuf ((blkOff + at) * 1<bytes>)) (n * 1<bytes>)
+                            at <- at + n
                         jfsCopied <- jfsCopied + copyLen
                         pos <- pos + copyLen
                         outOff <- outOff + copyLen
@@ -993,11 +985,13 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
                     jfsTxnAddBlock (jfsDataStart + block) scratch
             if commitFile (if ok then ino else -1) true then ino else -1
 
-    // Root files fit in the direct and single-indirect pointers. Page 16 is
-    // otherwise used only by path parsing. Keep the old mapping live while
-    // writing new blocks, so a reset before publication retains the old file.
-    let oldMap = pathBuf
-    let newMap = kAdd pathBuf 1024<bytes>
+    // A dense root file can span all 12 + 128 + 128*128 data blocks.
+    // Stream the tree one leaf at a time. Fresh pointer pages, like fresh
+    // data, are unreachable until the journal publishes the inode + maps.
+    // They need the pre-publication flush, not space in the 64-sector log.
+    let leaf = kAdd jfsMem (16 * pageBytes)
+    let branches = kAdd leaf 512<bytes>
+    let prior = kAdd leaf 1024<bytes>
     let blockAt map i = kRd32 map (i * 4<bytes>)
 
     let loadFile ino =
@@ -1005,58 +999,101 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
         else
             let len = kRd32 inoBuf 8<bytes>
             let n = kRd32 inoBuf 12<bytes>
-            let ind = kRd32 inoBuf 80<bytes>
-            if len < 0 || len > jfsPutLimit || n <> (len + 511) / 512 || kRd32 inoBuf 84<bytes> <> 0 then -1
-            elif n > 12 && (not (validBlock ind) || secRead (jfsDataStart + ind) (kAdd oldMap 48<bytes>) <> 1) then -1
-            elif n <= 12 && ind <> 0 then -1
-            else
-                kCopy oldMap (kAdd inoBuf 32<bytes>) 48<bytes>
-                let mutable i = 0
-                while i < n && validBlock (blockAt oldMap i) do i <- i + 1
-                if i = n then len else -1
+            if len < 0 || len > jfsPutLimit || n <> (len + 511) / 512 ||
+               kRd32 inoBuf 4<bytes> <> 1 || kRd32 inoBuf 88<bytes> <> 0 ||
+               (n > 12) <> (kRd32 inoBuf 80<bytes> <> 0) ||
+               (n > 140) <> (kRd32 inoBuf 84<bytes> <> 0) then -1
+            else len
 
-    // Data buffers are page-rounded. Write zero padding in the last sector
-    // and DMA each contiguous run directly rather than copying via scratch.
-    let transferFile writing map h len =
-        let count = (len + 511) / 512
-        if writing && count * 512 > len then
-            kZero (kAdd (bufAddrPtr h) (len * 1<bytes>)) ((count * 512 - len) * 1<bytes>)
-        let mutable first = 0
-        let mutable status = 0
-        while first < count && status = 0 do
-            let block = blockAt map first
-            let mutable n = 1
-            while first + n < count && blockAt map (first + n) = block + n do n <- n + 1
-            status <-
-                if writing then bdevWrite512N bdh (jfsDataStart + block) n h (first * 512)
-                else bdevRead512N bdh (jfsDataStart + block) n h (first * 512)
-            first <- first + n
-        status = 0
+    // visit covers metadata AND data; process sees only data. The same
+    // traversal verifies ownership on mount, reads, builds and retires trees.
+    let walkFile node building visit process =
+        let count = kRd32 node 12<bytes>
+        let pointer slot =
+            if building then
+                let b = jfsBlockAlloc ()
+                if b > 0 then kWr32 slot 0<bytes> b
+                b
+            else
+                let b = kRd32 slot 0<bytes>
+                if visit b then b else -1
+        let openPage slot page =
+            let b = pointer slot
+            if b <= 0 then false
+            elif building then
+                kZero page 512<bytes>
+                true
+            else secRead (jfsDataStart + b) page = 1
+        let closePage slot page =
+            not building || secWrite (jfsDataStart + kRd32 slot 0<bytes>) page = 1
+        let data page first n =
+            let mutable i = 0
+            while i < n && pointer (kAdd page (i * 4<bytes>)) > 0 do i <- i + 1
+            i = n && process page first n
+        let indirect slot first =
+            openPage slot leaf && data leaf first (min 128 (count - first)) && closePage slot leaf
+        let mutable ok = data (kAdd node 32<bytes>) 0 (min 12 count)
+        if ok && count > 12 then ok <- indirect (kAdd node 80<bytes>) 12
+        if ok && count > 140 then
+            let dbl = kAdd node 84<bytes>
+            ok <- openPage dbl branches
+            let mutable i = 0
+            while ok && 140 + i * 128 < count do
+                ok <- indirect (kAdd branches (i * 4<bytes>)) (140 + i * 128)
+                i <- i + 1
+            ok <- ok && closePage dbl branches
+        ok
+
+    let noTransfer _ _ _ = true
+
+    // bdev requires a contiguous DMA buffer. Only a scatter allocation
+    // needs a bounce buffer; one 128-sector leaf bounds its size.
+    let transferFile writing h len =
+        let dma = if bufIsContig h = 1 then h else bufAlloc 65536
+        let transfer page first count =
+            let mutable i = 0
+            let mutable ok = true
+            while ok && i < count do
+                let block = blockAt page i
+                let off = (first + i) * 512
+                let limit = if dma = h then count else min count (i + bufSpan h off / 512)
+                let mutable n = 1
+                while i + n < limit && blockAt page (i + n) = block + n do n <- n + 1
+                let offset = if dma = h then off else 0
+                let size = n * 512
+                if dma <> h && writing then
+                    kCopy (bufAddrPtr dma) (bufAtPtr h off size) (size * 1<bytes>)
+                ok <-
+                    if writing then bdevWrite512N bdh (jfsDataStart + block) n dma offset = 0
+                    else bdevRead512N bdh (jfsDataStart + block) n dma offset = 0
+                if ok && dma <> h && not writing then
+                    kCopy (bufAtPtr h off size) (bufAddrPtr dma) (size * 1<bytes>)
+                i <- i + n
+            ok
+        if dma = 0 then false
+        else
+            let padding = (len + 511) / 512 * 512 - len
+            if writing && padding > 0 then kZero (bufAtPtr h len padding) (padding * 1<bytes>)
+            let ok = walkFile inoBuf writing validBlock transfer
+            if dma <> h then bufRelease dma
+            ok
 
     let replaceData h len =
         let count = (len + 511) / 512
-        let oldCount = kRd32 inoBuf 12<bytes>
-        let oldInd = kRd32 inoBuf 80<bytes>
-        kZero newMap (if count > 12 then 560<bytes> else 48<bytes>)
-        let mutable next = 1
-        let mutable i = 0
-        while i < count && next > 0 do
-            let block = jfsBlockAllocFrom next
-            kWr32 newMap (i * 4<bytes>) block
-            next <- block + 1
-            i <- i + 1
-        let ind = if next > 0 && count > 12 then jfsBlockAllocFrom next else 0
-        if next <= 0 || ind < 0 || not (transferFile true newMap h len) then false
+        let tables = if count <= 12 then 0 elif count <= 140 then 1 else 2 + (count - 140 + 127) / 128
+        if count + tables > sbFreeBlocks then false
         else
-            if ind > 0 then jfsTxnAddBlock (jfsDataStart + ind) (kAdd newMap 48<bytes>)
-            for j = 0 to oldCount - 1 do jfsBlockFree (blockAt oldMap j)
-            if oldInd > 0 then jfsBlockFree oldInd
+            kCopy prior inoBuf (jfsInodeSize * 1<bytes>)
+            kZero (kAdd inoBuf 32<bytes>) 56<bytes>
             kWr32 inoBuf 8<bytes> len
             kWr32 inoBuf 12<bytes> count
             kWr64 inoBuf 24<bytes> (int64 (cycles ()))
-            kCopy (kAdd inoBuf 32<bytes>) newMap 48<bytes>
-            kWr32 inoBuf 80<bytes> ind
-            true
+            // No allocations after freeing the first old block. Any failure
+            // while retiring the old tree rolls back the in-memory bitmaps.
+            let retire b =
+                jfsBlockFree b
+                not txnFailed
+            transferFile true h len && walkFile prior false retire noTransfer
 
     let putFile name nameLen h =
         let len = bufLen h
@@ -1220,7 +1257,7 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
             else
                 bmpSet seenBlocks b
                 blocks <- blocks + 1
-        let dir = kAdd pathBuf 2048<bytes>
+        let dir = kAdd leaf 2048<bytes>
         if jfsInodeRead 1 inoBuf <> 1 || kRd16 inoBuf 0<bytes> <> jfsTypeDir then false
         else
             let count = kRd32 inoBuf 12<bytes>
@@ -1249,11 +1286,7 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
                         if valid then
                             bmpSet seenInodes ino
                             files <- files + 1
-                            valid <- loadFile ino >= 0
-                            if valid then
-                                let n = kRd32 inoBuf 12<bytes>
-                                if n > 12 then visit (kRd32 inoBuf 80<bytes>)
-                                for k = 0 to n - 1 do visit (blockAt oldMap k)
+                            valid <- loadFile ino >= 0 && walkFile inoBuf false (fun b -> visit b; valid) noTransfer
                     j <- j + 1
                 i <- i + 1
             valid && files + 2 + sbFreeInodes = jfsMaxInodes && blocks + sbFreeBlocks = fsDataSectors
@@ -1306,7 +1339,7 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
         else
             let len = loadFile ino
             let h = if len < 0 then 0 else bufAlloc (max 1 len)
-            if h = 0 || not (transferFile false oldMap h len) then
+            if h = 0 || not (transferFile false h len) then
                 if h <> 0 then bufRelease h
                 replyStatus m 0
             else
@@ -1320,8 +1353,12 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
 
     // FS_READ: whole sectors DMA into a fresh buf. Grant it to the requester.
     let jfsReadBuf (ino: int) (offset: int) (len: int) =
-        let h = if len < 0 || offset < 0 || offset > 0x7FFFFFFF - len then 0 else bufAlloc (max 1 len)
-        let n = if h = 0 then -1 else jfsRead ino offset h len
+        let size =
+            if len < 0 || offset < 0 || offset > 0x7FFFFFFF - len || jfsInodeRead ino inoBuf = 0 then -1
+            else kRd32 inoBuf 8<bytes>
+        let count = if size < 0 || size > jfsPutLimit then -1 else min len (max 0 (size - offset))
+        let h = if count < 0 then 0 else bufAlloc count
+        let n = if h = 0 then -1 else jfsRead ino offset h count
         if n < 0 then
             if h <> 0 then bufRelease h
             fsSendReadReply fsRespRing 0 0
@@ -1331,7 +1368,7 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
 
     // Addressable sectors: 12 direct, 128 single-indirect, 128*128 double-indirect.
     let writeRangeValid (offset: int) (len: int) =
-        offset >= 0 && offset <= (12 + 128 + 128 * 128) * 512 - len
+        offset >= 0 && offset <= jfsPutLimit - len
 
     // FS_WRITE handle mode: take the granted buf and write each contiguous
     // span, advancing the file offset by the bytes actually written.
@@ -1375,7 +1412,7 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
                 if op = FS_PUT then
                     let h = if size >= 16 then msgReadI32 reqMsg 12 else 0
                     let held = h <> 0 && bufTakeGrant h = 1
-                    let ok = valid && held && bufIsContig h = 1 && putFile (msgAtK reqMsg header n) n h
+                    let ok = valid && held && bufRefs h = 1 && putFile (msgAtK reqMsg header n) n h
                     if held then bufRelease h
                     replyStatus reqMsg (if ok then 1 else 0)
                 elif valid then getFile reqMsg (msgAtK reqMsg header n) n

@@ -42,10 +42,16 @@ let private premultiply rgba =
     let channel shift = (((rgba >>> shift) &&& 255u) * a + 127u) / 255u
     (a <<< 24) ||| (channel 0 <<< 16) ||| (channel 8 <<< 8) ||| channel 16
 
+// Both the native document worker and the serial producer prefix VmWire
+// with a 24-bit payload length and one byte of profile state.
+let frameSize data = 4 + (BitConverter.ToInt32(data, 0) &&& 0xFFFFFF)
+
 let private decode scene (data: byte[]) size =
     RectScene.clear scene
-    let count = if size < 4 || size > data.Length then -1 else BitConverter.ToInt32(data, 0)
-    let mutable pos = 4
+    let count =
+        if size < 8 || size > data.Length || frameSize data <> size then -1
+        else BitConverter.ToInt32(data, 4)
+    let mutable pos = 8
     let mutable color = 0u
     let mutable hasColor = false
     let mutable valid = count >= 0 && count <= maxOps
@@ -94,13 +100,3 @@ let private commit display persist present =
 let update display data size persist present =
     decode display.Staging data size && commit display persist present
 
-// Guest DOM painting goes directly into the same staged scene as VmWire.
-let draw display render persist present =
-    RectScene.clear display.Staging
-    let mutable count = 0
-    render (fun x y w h rgba ->
-        if count < maxOps then
-            let struct (x, y, w, h) = Composit.ScenePolicy.clip 0 0 width height x y w h
-            RectScene.add display.Staging x y w h (premultiply rgba)
-        count <- count + 1)
-    count <= maxOps && commit display persist present

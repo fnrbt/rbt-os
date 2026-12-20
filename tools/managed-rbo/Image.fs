@@ -39,6 +39,18 @@ let emitRuntime folder =
     let guests = Array.init guestCount (fun i -> readModule (File.ReadAllBytes(artifact folder i)))
     support guests |> Array.iteri (fun i bytes -> File.WriteAllBytes(artifact folder (guestCount + i), bytes))
 
+let emitCompositor output sources =
+    let guest = compositor sources
+    let objects = Array.append [| writeModule guest |] (support [| guest |])
+    let size = 16 + Array.sumBy Array.length objects
+    if size > CompositImage.maxBytes then failwithf "Compositor bundle (%d bytes) exceeds %d bytes" size CompositImage.maxBytes
+    use file = File.Open(output, FileMode.CreateNew)
+    use writer = new BinaryWriter(file)
+    writer.Write CompositImage.magic
+    for bytes in objects do writer.Write bytes.Length
+    for bytes in objects do writer.Write bytes
+    printfn "Composit.rbo: %d bytes" size
+
 let private planFor inputs =
     match prepare inputs with
     | Some plan -> plan
@@ -106,8 +118,7 @@ let linkScene vmFile rboFile output =
 
 // The owner keeps a reference during loading. Each live instance retains this
 // same mapping until after its heap and all its callable roots have gone away.
-type Image(inputs: byte[][]) =
-    let plan = planFor inputs
+type Image(plan: Plan) =
     let layout = plan.Layout
     let length = unativeint layout.Size
     let address = mmap(0n, length, 3, 0x22, -1, 0L) // anonymous private RW
@@ -125,6 +136,7 @@ type Image(inputs: byte[][]) =
             check (munmap(address, length))
             reraise ()
     let mutable refs = 1
+    new(inputs: byte[][]) = Image(planFor inputs)
     member _.Retain() =
         if refs = 0 then invalidOp "Image already released"
         refs <- refs + 1
@@ -142,8 +154,9 @@ type Image(inputs: byte[][]) =
         Marshal.ReadInt64(address, layout.Table + offset)
     member _.Initialize(heap: NativeHeap) =
         memcpy(nativeint (heap.HeapBase + literalOffset 0), address + nativeint layout.Literals,
-               unativeint (initializers.Length * literalBytes)) |> ignore
+               unativeint layout.LiteralSize) |> ignore
         for init in initializers do
             init.Invoke(nativeint heap.Context) |> ignore
+            if heap.Read Js.Runtime.NativeHostLayout.NativeHost.EntryThrew <> 0L then failwith "Managed initializer threw"
             // <main> is the outer native entry, not a nested closure call.
             heap.Write(Js.IR.JitConvention.Context.EntryRBP, 0L)

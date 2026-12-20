@@ -8,6 +8,11 @@ type Canvas =
       Fill: int -> int -> int -> int -> int -> unit
       Text: int -> int -> int -> string -> unit }
 
+// The grant includes the tag and payload size. Only the document store
+// accepts the larger limit; settings and other application state stay small.
+let stateHeaderBytes = 8
+let documentBytes = 256 * 1024
+
 // Borrowed only for the duration of Load/Save. Offsets are in bytes.
 // The editor's keymap and console glyphs are ASCII, one byte per column.
 type Reader =

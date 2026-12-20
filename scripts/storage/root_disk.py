@@ -20,7 +20,8 @@ SECTORS = (PARTITION_MIB << 20) // SECTOR
 DATA_SECTORS = SECTORS - DATA_START
 INODE_BITMAP, BLOCK_BITMAP, INODE_TABLE = 1026, 1027, 1036
 DIRECT = 12
-MAX_FILE = 65536
+INDIRECT = SECTOR // 4
+MAX_FILE = (DIRECT + INDIRECT + INDIRECT * INDIRECT) * SECTOR
 
 
 def words(*values):
@@ -58,7 +59,11 @@ def seed(disk, files):
         struct.pack_into('<HHIII', raw, 0, kind, 0, 1, len(data) if kind == 1 else 0, len(blocks))
         refs = blocks[:DIRECT]
         if len(blocks) > DIRECT:
-            refs.append(allocate(words(*blocks[DIRECT:])))
+            refs.append(allocate(words(*blocks[DIRECT:DIRECT + INDIRECT])))
+        if len(blocks) > DIRECT + INDIRECT:
+            leaves = [allocate(words(*blocks[i:i + INDIRECT]))
+                      for i in range(DIRECT + INDIRECT, len(blocks), INDIRECT)]
+            refs.append(allocate(words(*leaves)))
         raw[32:32 + 4 * len(refs)] = words(*refs)
         put(INODE_TABLE + ino // 4, raw, (ino % 4) * 128)
 
@@ -83,11 +88,12 @@ def seed(disk, files):
 
 def provision(image, directory):
     files = sorted(directory.iterdir())
-    if len(files) + 2 > (DIRECT + SECTOR // 4) * 8:
+    if len(files) + 2 > (DIRECT + INDIRECT) * 8:
         raise ValueError('too many directory entries for direct and single-indirect blocks')
     def blocks(size):
         count = (size + SECTOR - 1) // SECTOR
-        return count + (count > DIRECT)
+        extra = max(0, count - DIRECT - INDIRECT)
+        return count + (count > DIRECT) + (extra > 0) + (extra + INDIRECT - 1) // INDIRECT
 
     used = blocks((len(files) + 2) * 64)
     for file in files:

@@ -12,7 +12,9 @@ import time
 
 from PIL import Image, ImageChops
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'storage'))
+from composit_qmp import active
 from qemu_session import qmp, qmp_session, stop_process
 
 
@@ -23,9 +25,18 @@ END = ((0x36, 0x7d, 0x42), (0x8c, 0x45, 0x95))
 BLACK = (0, 0, 0)
 LUTS = {value: [255 if i == value else 0 for i in range(256)]
         for color in START + END + (BLACK,) for value in color}
-FRAME = 4
-TITLE = 22
-FOCUSED = (0x33, 0x5e, 0x93)
+FRAME = 5
+TITLE = 23
+# Composit.Desktop.Scene.cursor: twelve-pixel arrow, hot spot (0,0).
+# Mask only opaque pixels so client data between the arrow and stem counts.
+CURSOR = Image.new('L', (12, 19))
+for y in range(12):
+    CURSOR.paste(255, (0, y, y + 1, y + 1))
+for y, width in enumerate((12, 8, 4, 3, 2), 12):
+    CURSOR.paste(255, (0, y, width, y + 1))
+CURSOR.paste(255, (5, 14, 9, 16))
+CURSOR.paste(255, (6, 16, 10, 18))
+CURSOR.paste(255, (7, 18, 9, 19))
 PASS = b'[PAGER] concurrent executive namespaces PASS\n'
 DONE = (b'[PAGER] report mode=10 word=0x000000000c200102\n',
         b'[PAGER] report mode=11 word=0x000000000c200000\n')
@@ -42,6 +53,11 @@ def inset(box, n):
 def frame(box):
     x, y, r, b = box
     return x - FRAME, y - TITLE, r + FRAME, b + FRAME
+
+
+def close_point(origin):
+    x, y = origin
+    return x + 9, y - 11
 
 
 def origins(bounds, size):
@@ -72,18 +88,52 @@ def exclusive_center(box, other):
 
 def cursor_at(image, point):
     x, y = point
-    return (image.getpixel((x, y)) == (0x10, 0x10, 0x14) and
-            image.getpixel((x + 1, y + 1)) == (255, 255, 255) and
-            image.getpixel((x + 1, y + 7)) == (255, 255, 255) and
-            image.getpixel((x + 7, y + 1)) == (255, 255, 255))
+    return (image.getpixel((x, y)) == BLACK and image.getpixel((x + 11, y + 11)) == BLACK
+            and image.getpixel((x + 7, y + 18)) == BLACK
+            and image.getpixel((x + 1, y + 2)) == (255, 255, 255)
+            and image.getpixel((x + 7, y + 17)) == (255, 255, 255))
+
+
+def shadow_pixels(image, missing, above, color):
+    """Only the rear client can be tinted, and only by the foreground Motif halo."""
+    bounds = missing.getbbox()
+    if bounds is None:
+        return True
+    if above is None:
+        return False
+    x, y, r, b = frame(above)
+    # Largest shadow: radius 56, three passes, offset (0, 20).
+    if bounds[0] < x - 168 or bounds[1] < y - 148 or bounds[2] > r + 168 or bounds[3] > b + 188:
+        return False
+    # Two black shadows attenuate the underlying RGB together. The accent
+    # adds a fraction of (92,149,219), not an arbitrary change of hue.
+    patch = image.crop(bounds)
+    patch.paste(color, mask=ImageChops.invert(missing.crop(bounds)))
+    # Check whether a single transmission factor works for all three
+    # channels, with the renderer's quantised (0..40/255) glow coverage.
+    # Each of the six box passes truncates by less than one level.
+    def shaded(rgb):
+        if color == BLACK:
+            return 0 <= rgb[0] <= rgb[1] <= rgb[2] <= 35
+        for tint in range(41):
+            lo, hi = .4, 1 - tint / 255
+            for p, c, g in zip(rgb, color, (92, 149, 219)):
+                value = p - g * tint / 255
+                lo, hi = max(lo, (value - 7) / c), min(hi, (value + 7) / c)
+                if lo > hi:
+                    break
+            else:
+                return True
+        return False
+
+    samples = patch.getcolors(16384)
+    return samples is not None and all(shaded(rgb) for _, rgb in samples)
 
 
 def surface_boxes(image, colors, cursor, boxes=None, focus=None):
-    """Compare the exact visible fills, allowing the other frame and the cursor to occlude them."""
-    if focus is not None:
-        x, y, r, _ = boxes[focus]
-        if image.getpixel(((x + r) // 2, y - TITLE + 1)) != FOCUSED:
-            return None
+    """Check exact GDI fills, except for cursor, occlusion and the rear client's shadow."""
+    if focus is not None and not active(image, boxes[focus][:2]):
+        return None
     channels = image.split()
 
     def mask(color):
@@ -100,9 +150,7 @@ def surface_boxes(image, colors, cursor, boxes=None, focus=None):
         if above is not None:
             field.paste(0, frame(layout[above]))
         if cursor is not None:
-            x, y = cursor
-            field.paste(0, (x, y, x + 3, y + 9))
-            field.paste(0, (x, y, x + 9, y + 3))
+            field.paste(0, cursor, CURSOR)
 
     black = None
 
@@ -113,15 +161,17 @@ def surface_boxes(image, colors, cursor, boxes=None, focus=None):
         inner = inset(box, 1)
         expected.paste(255, inner)
         visible(expected, layout, above)
-        if ImageChops.difference(expected, actual[index]).getbbox() is not None:
+        cover = layout[above] if above is not None else None
+        if (ImageChops.subtract(actual[index], expected).getbbox() is not None or
+                not shadow_pixels(image, ImageChops.subtract(expected, actual[index]), cover, colors[index])):
             return False
-        # A hidden border is fine; all border pixels that reach scanout are black.
+        # Verify the one-pixel black GDI border independently of the frame.
         if black is None:
             black = mask(BLACK)
         expected.paste(255, box)
         expected.paste(0, inner)
         visible(expected, layout, above)
-        return ImageChops.subtract(expected, black).getbbox() is None
+        return shadow_pixels(image, ImageChops.subtract(expected, black), cover, BLACK)
 
     for layout in layouts:
         for front in ((focus,) if focus is not None else (0, 1)):

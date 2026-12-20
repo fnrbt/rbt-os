@@ -50,8 +50,8 @@ backends=$("$QEMU" -display help 2>&1) || fail "cannot query QEMU displays: $bac
 grep -Fxq "${display%%,*}" <<< "$backends" || fail "$QEMU lacks display backend ${display%%,*}"
 
 extra=()
-if [[ -n ${BROWSER_JS:-} ]]; then
-    [[ -s $BROWSER_JS && -z ${BROWSER_SOCKET:-} ]] || fail "provide a browser image or socket, not both"
+if [[ -n ${BROWSER_IMAGE:-} ]]; then
+    [[ -s $BROWSER_IMAGE && -z ${BROWSER_SOCKET:-} ]] || fail "provide a browser image or socket, not both"
 fi
 probe="name=opt/fsc/render-probe,string=$mode"
 if [[ ${DIRECT_EDITOR:-0} = 1 ]]; then
@@ -68,6 +68,11 @@ elif [[ ${HOME_DESKTOP:-0} = 1 ]]; then
     if [[ ${HOME_RECOVERY:-0} = 1 ]]; then mode=home-recovery; fi
     : "${HOME_RBO:?supply home.rbo from user/home/build.sh}"
     probe="name=opt/fsc/home,file=${HOME_RBO//,/,,}"
+    if [[ $mode == home ]]; then
+        package=${COMPOSIT_RBO:-$(dirname -- "$HOME_RBO")/Composit.rbo}
+        [[ -s $package ]] || fail "missing desktop package: $package"
+        extra+=(-fw_cfg "name=opt/fsc/compositor,file=${package//,/,,}")
+    fi
 elif [[ -n ${ROOT_DISK:-} ]]; then
     [[ $mode = software && -z ${RENDER_BOX:-}${WISP_UNIT:-} && -f $ROOT_DISK ]] || fail "root desktop requires GL=0 and a provisioned disk"
     mode=${ROOT_CASE:?choose a root desktop probe}
@@ -85,12 +90,12 @@ elif [[ -n ${ROOT_DISK:-} ]]; then
             extra+=(-fw_cfg "name=opt/fsc/apps,file=${document//,/,,}")
             if [[ $mode = apps-revoke ]]; then extra+=(-fw_cfg name=opt/fsc/revoke-document,string=1); fi ;;
         web-save|web-restore|web-memory)
-            [[ -n ${BROWSER_JS:-}${BROWSER_SOCKET:-} ]] || fail "supply BROWSER_JS or BROWSER_SOCKET"
+            [[ -n ${BROWSER_IMAGE:-}${BROWSER_SOCKET:-} ]] || fail "supply BROWSER_IMAGE or BROWSER_SOCKET"
             extra+=(-fw_cfg name=opt/fsc/browser,string=1) ;;
         *) fail "unknown root desktop probe: $mode" ;;
     esac
     if [[ $mode = *-memory ]]; then extra+=(-fw_cfg name=opt/fsc/ephemeral,string=1); fi
-elif [[ -n ${BROWSER_SOCKET:-}${BROWSER_JS:-}${WISP_UNIT:-} ]]; then
+elif [[ -n ${BROWSER_SOCKET:-}${BROWSER_IMAGE:-}${WISP_UNIT:-} ]]; then
     [[ $mode = software && -z ${RENDER_BOX:-} && ${NATIVE_APPS:-0} != 1 ]] || fail "Browser and Wisp require GL=0 without RENDER_BOX or NATIVE_APPS"
     if [[ -n ${WISP_UNIT:-} ]]; then
         mode=wisp
@@ -99,7 +104,7 @@ elif [[ -n ${BROWSER_SOCKET:-}${BROWSER_JS:-}${WISP_UNIT:-} ]]; then
                -fw_cfg "name=opt/fsc/dinah-unit,file=${WISP_UNIT//,/,,}/counters.dnu"
                -fw_cfg "name=opt/fsc/caps-box,file=${WISP_UNIT//,/,,}/blend.rbx")
     fi
-    if [[ -n ${BROWSER_SOCKET:-}${BROWSER_JS:-} ]]; then
+    if [[ -n ${BROWSER_SOCKET:-}${BROWSER_IMAGE:-} ]]; then
         if [[ $mode = wisp ]]; then
             extra+=(-fw_cfg "$probe")
             mode=combined
@@ -115,8 +120,8 @@ elif [[ ${NATIVE_APPS:-0} = 1 ]]; then
     [[ -s $document ]] || fail "missing PDF_PACK: $document"
     probe="name=opt/fsc/apps,file=${document//,/,,}"
 fi
-if [[ -n ${BROWSER_JS:-} ]]; then
-    extra+=(-fw_cfg "name=opt/fsc/browser-js,file=${BROWSER_JS//,/,,}")
+if [[ -n ${BROWSER_IMAGE:-} ]]; then
+    extra+=(-fw_cfg "name=opt/fsc/browser-image,file=${BROWSER_IMAGE//,/,,}")
 elif [[ -n ${BROWSER_SOCKET:-} ]]; then
     extra+=(-serial "unix:${BROWSER_SOCKET//,/,,}")
 fi

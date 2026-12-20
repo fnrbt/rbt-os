@@ -10,10 +10,10 @@ type ManagedWindow =
 let rtManagedClose window =
     pageFreeContiguousK window.Base (window.Pages * 1<pages>)
 
-let rtManagedOpen code literalBase literalSize (initializers: int[]) =
+let rtManagedOpenSized semispace code literalBase literalSize (initializers: int[]) =
     let cleaners = 64L
     let roots = 16L
-    let bytes = 4096L + 8L + int64 literalSize + 2L * 65536L + cleaners * 24L + roots * 8L + 16L
+    let bytes = 4096L + 8L + int64 literalSize + 2L * int64 semispace + cleaners * 24L + roots * 8L + 16L
     let pages = int ((bytes + 4095L) / 4096L)
     let window = pageAllocContiguousK pages
     if kIsNull window then None
@@ -33,6 +33,9 @@ let rtManagedOpen code literalBase literalSize (initializers: int[]) =
         else
             rtManagedClose heap
             None
+
+let rtManagedOpen code literalBase literalSize initializers =
+    rtManagedOpenSized 65536 code literalBase literalSize initializers
 
 let rtManagedRoot heap slot = Raw.rd64 (heap.Roots + int64 slot * 8L)
 

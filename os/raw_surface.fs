@@ -12,6 +12,7 @@ type Client = private {
     mutable Sid: int
     mutable Serial: int
     mutable Configured: bool
+    mutable Presented: bool
     mutable InitialFocus: bool
     mutable CloseRequested: bool
     mutable First: int
@@ -40,6 +41,7 @@ let private clearSurface (s: Client) =
     s.Sid <- -1
     s.Serial <- -1
     s.Configured <- false
+    s.Presented <- false
     s.InitialFocus <- false
     s.CloseRequested <- false
     if s.First <> 0 then bufRelease s.First
@@ -178,7 +180,7 @@ let openClient (port: GpuPort) (width: int) (height: int) : Client option =
             let s =
                 { Gpu = gpu; Events = gpuClientEvents gpu; Width = width; Height = height
                   Stride = width * 4; Length = width * height * 4; Sid = -1; Serial = -1
-                  Configured = false; InitialFocus = false; CloseRequested = false
+                  Configured = false; Presented = false; InitialFocus = false; CloseRequested = false
                   First = 0; Second = 0 }
             if createSurface s then Some s
             else
@@ -232,11 +234,17 @@ let presentDamageWith (s: Client) (struct (x, y, w, h)) paint =
                 q.Dy <- y
                 q.Dw <- w
                 q.Dh <- h
-                // gpuCall consumes the message and grants a separate ref;
-                // the two client refs are retained until teardown.
-                let accepted = gpuCall s.Gpu m handle = 1
+                // The first frame completes window startup. Other clients
+                // may still be creating their own surfaces and composing
+                // the desktop. Keep the shorter deadline for live frames.
+                let reply =
+                    if s.Presented then gpuCall s.Gpu m handle
+                    else gpuFirstPresent s.Gpu m handle
+                if reply = 1 then s.Presented <- true
+                elif not s.Presented then
+                    putS "[GFX] first present sid="; putd s.Sid; putS " reply="; putd reply; nl ()
                 if not (gpuClientAvailable s.Gpu) then disconnect s
-                accepted
+                reply = 1
 
 let presentWith (s: Client) paint =
     presentDamageWith s (struct (0, 0, 0, 0)) (fun _ -> paint)
