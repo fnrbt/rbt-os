@@ -34,7 +34,7 @@ type TestHost(size: int) =
 
 let run (chipName: string) =
     Console.WriteLine("fakeamd self-test: " + chipName)
-    let opts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "16"; "--low-ram-mb"; "64" |]
+    let opts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "16"; "--low-ram-mb"; "64"; "--scanout" |]
     let host = TestHost(64 * 1048576)
     let clock = ManualClock()
     let dev = AmdApu(opts, host, clock)
@@ -54,6 +54,30 @@ let run (chipName: string) =
     let fb = Gmc9.FbMcBase                      // MC address of VRAM offset 0
     let mcOf (off: uint64) = fb + off
     let phys (off: uint64) = vram + off
+
+    // A high-only write cannot change the active image. Hold the low write
+    // over a vupdate with UPDATE_LOCK, unlock, then change only the high
+    // register before the next frame. The submitted pair must be immutable.
+    let flip, low, high, active = 0x3A4E, 0x3A3D, 0x3A3E, 0x3A57
+    let front () = (uint64 (rreg (active + 1)) <<< 32) ||| uint64 (rreg active)
+    let initial = front ()
+    let next = mcOf 0x800000UL
+    wreg flip 1u
+    wreg high (uint32 (next >>> 32))
+    wreg low (uint32 next)
+    clock.Advance 17_000_000L
+    check "DCN1 update lock holds the current scanout" (front () = initial) "locked write latched"
+    wreg flip 0u
+    wreg high 0u
+    check "DCN1 pending waits for vupdate" (rreg flip >>> 31 = 1u && front () = initial) "premature flip"
+    clock.Advance 17_000_000L
+    check "DCN1 low triggers the staged 48-bit address"
+        (front () = next && rreg flip >>> 31 = 0u && rreg 0x3A53 = uint32 next) "in-use or pending mismatch"
+    wreg high (uint32 (next >>> 32))
+    wreg low (uint32 (next + 4096UL))
+    dev.Reset()
+    clock.Advance 17_000_000L
+    check "DCN1 reset cancels pending flips" (front () = initial && rreg flip = 0u) "stale vupdate"
 
     // ---- identity
     let strap = rreg Nbio.RCC_DEV0_EPF0_STRAP0
@@ -202,6 +226,23 @@ let run (chipName: string) =
         (host.R32(phys atom) = 0xBEEFu && host.R32(phys atom + 4UL) = 0x13579BDFu &&
          host.R32(phys atom + 8UL) = 0xD00Du && host.R32(phys wbOff + 0x40UL) = uint32 atomEnd) "wrong exchange, fence or rptr"
 
+    // Exercise all fill widths, including the page-crossing tail. No
+    // rounded-up store may clobber the bytes past COUNT.
+    let target = mcOf 0x70FFF8UL
+    let fill =
+        [| 0x8000000Bu; uint32 target; uint32 (target >>> 32); 0x12345678u; 4099u
+           0x4000000Bu; uint32 target; uint32 (target >>> 32); 0xAABBCCDDu; 5u
+           11u; uint32 target; uint32 (target >>> 32); 0xFFEEDD11u; 2u |]
+    fill |> Array.iteri (fun i d -> host.W32(phys sdmaRing + atomEnd + uint64 (4 * i), d))
+    host.W32(phys 0x70FFF8UL + 4100UL, 0xBADCAFEu)
+    let fillEnd = atomEnd + uint64 (4 * fill.Length)
+    doorbell64 0x1E0 fillEnd
+    settle ()
+    check "SDMA byte, word and dword fill repeat and stop at the encoded byte count"
+        (host.R32(phys 0x70FFF8UL) = 0xCC111111u && host.R32(phys 0x70FFFCUL) = 0x1234CCDDu &&
+         host.R32(phys 0x710FF8UL) = 0x12345678u && host.R32(phys 0x710FFCUL) = 0xBADCAFEu)
+        "wrong pattern width, tail or guard"
+
     // IF_THEN false must not fetch either IB. Compare a dword-aligned
     // qword straddling a page, with mask bits set in both halves.
     let predicate, call, leaf = wbOff + 0xFFCUL, 0x840000UL, 0x850000UL
@@ -255,13 +296,13 @@ let run (chipName: string) =
            uint32 (mcOf dst); uint32 (mcOf dst >>> 32)
            uint32 (mcOf dst2); uint32 (mcOf dst2 >>> 32) |]
     host.W32(phys dst2, 0xBBBBBBBBu)
-    putIb (sdmaRing + atomEnd) broadcast
-    let copyEnd = atomEnd + uint64 (broadcast.Length * 4)
+    putIb (sdmaRing + fillEnd) broadcast
+    let copyEnd = fillEnd + uint64 (broadcast.Length * 4)
     doorbell64 0x1E0 (copyEnd - 4UL)
     settle ()
     check "SDMA waits for both broadcast addresses"
         (host.R32(phys dst) = 0xAA443322u && host.R32(phys dst2) = 0xBBBBBBBBu &&
-         host.R32(phys wbOff + 0x40UL) = uint32 atomEnd) "partial broadcast treated as ordinary copy"
+         host.R32(phys wbOff + 0x40UL) = uint32 fillEnd) "partial broadcast treated as ordinary copy"
     doorbell64 0x1E0 copyEnd
     settle ()
     check "SDMA three-byte broadcast preserves different tail bytes"

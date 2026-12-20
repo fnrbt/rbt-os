@@ -113,6 +113,24 @@ shows the pre-GFX12 element sizes and minus-one pitch and extent encoding.
 The model uses coherent memory for L2, not a cache timing simulation.
 Subwindows with TMZ or byte swapping are not supported.
 
+The native `vega-native` profile also enables `--scanout`, a firmware-posted
+DCN1 HUBP0 and OTG0, not a simulated ATOM modeset or physical connector.
+HUBP power, linear format, pitch, crossbar, viewport and flip registers follow
+[Linux HUBP1](https://github.com/torvalds/linux/blob/v7.0/drivers/gpu/drm/amd/display/dc/hubp/dcn10/dcn10_hubp.c)
+and [the DCN1 headers](https://github.com/torvalds/linux/blob/v7.0/drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_1_0_offset.h).
+The model latches address pairs on a 60 Hz virtual clock and hashes the visible
+dwords fetched from UMA at a flip. It does not model link training or scanlines.
+The `opt/fsc/vega-display` diagnostic owns VRAM from 8 MiB through 12 MiB plus
+five pages. It checks the latched frame and restores the posted primary before
+the normal display driver adopts it. Do not enable this on an unreserved device.
+
+Linux still skips DM. Its render node produces the same 1024×768 image with
+1088 pixels per row as the OS. SDMA performs a dword `CONST_FILL`, then waits
+for GFX9 `RELEASE_MEM` before blitting a 13×11 rectangle. Both guests verify
+all pixels and padding; the visible image hash must also match the DCN fetch.
+The fill size follows [ROCr](https://github.com/ROCm/ROCR-Runtime/blob/amd-staging/runtime/hsa-runtime/core/runtime/amd_blit_sdma.cpp);
+`POLL_REGMEM` follows [sdma_v4_0.c](https://github.com/torvalds/linux/blob/v7.0/drivers/gpu/drm/amd/amdgpu/sdma_v4_0.c).
+
 The same test exchanges a 64-bit signal between GFX9 and SDMA4. It checks
 a failed single-pass compare-and-swap, `COPY_DATA` of the old 32- and
 64-bit values, addition across a dword boundary and a stalled graphics

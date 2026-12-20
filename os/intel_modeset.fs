@@ -364,25 +364,9 @@ let mdTransOn (s: int) (p: int) (m: int) =
 
 // DP M/N (intel_link_compute_m_n): data = pixel * 24 bpp : link * lanes * 8
 // with N = 0x8000000 reduced to 24 bits; link = pixel : link with N 0x80000.
-let mutable mdMnM = 0
-let mutable mdMnN = 0
-let mdReduceMn (m: int) (n: int) =
-    mdMnM <- m
-    mdMnN <- n
-    while mdMnM > 0xFFFFFF || mdMnN > 0xFFFFFF do
-        mdMnM <- mdMnM >>> 1
-        mdMnN <- mdMnN >>> 1
-
 let mdDpMn (s: int) (p: int) =
-    let clk = mpClk.[p]
-    let dataN = 0x8000000
-    let dataM = int (int64 clk * 24L * int64 dataN / int64 (moRate.[s] * moLanes.[s] * 8))
-    mdReduceMn dataM dataN
-    let dm = mdMnM
-    let dn = mdMnN
-    let linkN = 0x80000
-    let linkM = int (int64 clk * int64 linkN / int64 moRate.[s])
-    intelWr ((regTr 0x60030 p) * 1<regoff>) ((63 <<< 25) ||| dm)
+    let struct (dm, dn, linkM, linkN) = IntelScanout.dpMn24 mpClk.[p] moRate.[s] moLanes.[s]
+    intelWr ((regTr 0x60030 p) * 1<regoff>) dm
     intelWr ((regTr 0x60034 p) * 1<regoff>) dn
     intelWr ((regTr 0x60040 p) * 1<regoff>) linkM
     intelWr ((regTr 0x60044 p) * 1<regoff>) linkN

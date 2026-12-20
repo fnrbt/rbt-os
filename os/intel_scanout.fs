@@ -62,17 +62,51 @@ let readPlane did gen pipe apertureBytes (read: int -> int) =
            read (offsetReg + delta) <> 0 || read (0x701AC + delta) &&& ~~~4095 <> surface then None
         else Some (struct (surface, w, h, pitch))
 
-// i915 intel_pch.c and intel_backlight.c: SPT/KBP use lpt_set_backlight.
-// CNP and the Gen9 SoCs use separate frequency/duty registers at overlapping
-// addresses. Never infer the register layout from the graphics version alone.
-let hasGen9Pwm did pch =
+// i915 soc/intel_pch.h + lpt_setup_backlight. Only these matched pairs
+// have the DDI/PPS + packed period/duty layout. IVB has no DDI, BXT/GLK
+// and CNP+ have separate registers at overlapping addresses.
+let pchPwm did pch =
     let family = pch &&& 0xFF80
-    generation did = 9 && (did >>> 8 = 0x19 || did >>> 8 = 0x59 || did = 0x87C0) &&
-    (family = 0xA100 || family = 0x9D00 || family = 0xA280)
+    let gen = generation did
+    if ((gen = 7 && did >= 0x0400) || gen = 8) &&
+       (family = 0x8C00 || family = 0x9C00 || family = 0x8C80 || family = 0x9C80) then 1
+    elif gen = 9 && (did >>> 8 = 0x19 || did >>> 8 = 0x59 || did = 0x87C0) &&
+         (family = 0xA100 || family = 0x9D00 || family = 0xA280) then 2
+    else 0
+
+// i915 lpt_digital_port_connected: SDEISR, not the W1C pulse bits.
+// B/C/D HPD is advisory (especially HDMI), not confirmation of a sink.
+let externalHpd (read: int -> int) =
+    let live = read 0xC4000
+    if live = -1 then -1 else (live >>> 21) &&& 7
+
+let private validWidth width = width = 0 || width = 2 || width = 6
+
+let private normalDp port width (read: int -> int) =
+    validWidth width &&
+    read (0x64000 + port * 256) &&& 0x8000008E = (0x80000000 ||| width) &&
+    read (0x64040 + port * 256) &&& 0x88000780 = 0x80000300
+
+// Pre-TGL DDI port selector is NOT the transcoder clock selector.
+let externalRoute pipe (read: int -> int) =
+    let delta = pipe * 0x1000
+    let trans = read (0x70008 + delta)
+    if trans = -1 || trans &&& 0xC0000000 <> 0xC0000000 then None
+    else
+        let ddi = read (0x60400 + delta)
+        let port = (ddi >>> 28) &&& 7
+        let mode = (ddi >>> 24) &&& 7
+        if ddi >= 0 || port < 1 || port > 3 || mode > 2 ||
+           read (0x46140 + pipe * 4) &&& 0xE0000000 <> ((port + 1) <<< 29) then None
+        elif mode = 2 && normalDp port (ddi &&& 14) read then Some (struct (port, mode))
+        elif mode < 2 && read (0x64000 + port * 256) &&& 0x80000080 = 0x80000000 &&
+             read (0x64040 + port * 256) >= 0 then Some (struct (port, mode))
+        else None
 
 // Adopt only a *lit* panel. A dark panel at boot may belong to firmware,
 // AUX or an external controller. Only reopen a gate that we closed ourselves.
-type Gen9Panel = private {
+type PchPanel = private {
+    Layout: int
     Pipe: int
     Ddi: int
     Power: int
@@ -85,7 +119,7 @@ type Gen9Panel = private {
 // i915 intel_ddi.c: eDP uses port A and one of two pipe A encodings,
 // or pipe B/C. Check the actual transport too: SST in normal operation,
 // scrambling on, matching 1/2/4 lane widths, not training or idle.
-let private gen9Registers pipe (read: int -> int) =
+let private panelRegisters layout pipe (read: int -> int) =
     let trans = read 0x7F008
     if trans = -1 || trans &&& 0xC0000000 <> 0xC0000000 then None
     else
@@ -94,39 +128,40 @@ let private gen9Registers pipe (read: int -> int) =
         let width = ddi &&& 14
         if pipe < 0 || pipe > 2 || ddi &&& 0xF7000000 <> 0x82000000 ||
            (source <> 4 + pipe && not (source = 0 && pipe = 0)) ||
-           (width <> 0 && width <> 2 && width <> 6) ||
-           read 0x64000 &&& 0x8000008E <> (0x80000000 ||| width) ||
-           read 0x64040 &&& 0x88000780 <> 0x80000300 ||
+           not (normalDp 0 width read) ||
            read 0xC7200 &&& 0xB800000F <> 0x80000008 then None
         else
             let power = read 0xC7204
             let ctl = read 0xC8250
-            let chicken = read 0xC2000
-            if power = -1 || power &&& 1 = 0 || ctl &&& 0x9FFFFFFF <> 0x80000000 ||
+            // LPT/WPT: never take ownership from CPU PWM. Only an already
+            // enabled PCH override can be adopted without changing the mux.
+            let chicken = read (if layout = 1 then 0xC2004 else 0xC2000)
+            if (layout <> 1 && layout <> 2) || (layout = 1 && ctl &&& 0x40000000 = 0) ||
+               power = -1 || power &&& 1 = 0 || ctl &&& 0x9FFFFFFF <> 0x80000000 ||
                chicken = -1 || read 0x48250 &&& 0x80000000 <> 0 then None
             else
                 let pwm = read 0xC8254
                 let period = (pwm >>> 16) &&& 0xFFFF
                 let duty = pwm &&& 0xFFFF
                 if pwm = -1 || duty = 0 || duty > period then None
-                else Some (struct (ddi, power, ctl, chicken &&& 1, period, duty))
+                else Some (struct (ddi, power, ctl, chicken &&& (if layout = 1 then 32 else 1), period, duty))
 
-let private gen9Percent period duty = max 1 ((100 * duty + period / 2) / period)
+let private panelPercent period duty = max 1 ((100 * duty + period / 2) / period)
 
-let readGen9Panel pipe read =
-    match gen9Registers pipe read with
+let readPchPanel layout pipe read =
+    match panelRegisters layout pipe read with
     | Some (struct (ddi, power, ctl, increment, period, duty)) when power &&& 4 <> 0 ->
         let panel =
-            { Pipe = pipe; Ddi = ddi; Power = power; PwmCtl = ctl
+            { Layout = layout; Pipe = pipe; Ddi = ddi; Power = power; PwmCtl = ctl
               Increment = increment; Period = period; Gated = false }
-        Some (struct (panel, gen9Percent period duty))
+        Some (struct (panel, panelPercent period duty))
     | _ -> None
 
 // Refuse a changed route, PPS state, PWM polarity, frequency or clock scale.
 // Zero is not a live duty: we blank using EDP_BLC_ENABLE, not a zero PWM.
-let private gen9Duty panel read =
+let private panelDuty panel read =
     let expectedPower = if panel.Gated then panel.Power &&& ~~~4 else panel.Power
-    match gen9Registers panel.Pipe read with
+    match panelRegisters panel.Layout panel.Pipe read with
     | Some (struct (ddi, power, ctl, increment, period, duty))
         when ddi = panel.Ddi && power = expectedPower && ctl = panel.PwmCtl &&
              increment = panel.Increment && period = panel.Period -> duty
@@ -136,15 +171,15 @@ let private gen9Duty panel read =
 // up to ms. Use the eDP spec fallback when firmware supplied no delay.
 // The panel itself never powers down; wait the full T8 before ungating
 // rather than assuming a firmware power-on timestamp.
-let private gen9DelayUs reg =
+let private panelDelayUs reg =
     let ticks = reg &&& 0x1FFF
     if ticks = 0 then 50000 else ((ticks + 9) / 10) * 1000
 
 // intel_pps_backlight_power: post the bit-only PP_CONTROL update, wait T9
 // after blanking. On wake set and verify the PWM while still dark, then
 // recheck the live route after sleeping. No panel power, PLL or AUX changes.
-let setGen9Panel panel pct read (write: int -> int -> unit) (delay: int -> unit) =
-    let duty = gen9Duty panel read
+let setPchPanel panel pct read (write: int -> int -> unit) (delay: int -> unit) =
+    let duty = panelDuty panel read
     if duty = 0 || pct < 0 || pct > 100 then false
     elif pct = 0 then
         if panel.Gated then true
@@ -158,14 +193,14 @@ let setGen9Panel panel pct read (write: int -> int -> unit) (delay: int -> unit)
                 if read 0xC7204 <> power then false
                 else
                     panel.Gated <- true
-                    delay (gen9DelayUs off)
+                    delay (panelDelayUs off)
                     true
     else
         let on = if panel.Gated then read 0xC7208 else 0
         // Preserve the exact (possibly fractional percent) firmware duty
         // when restoring the same brightness.
         let target =
-            if gen9Percent panel.Period duty = pct then duty
+            if panelPercent panel.Period duty = pct then duty
             else max 1 ((panel.Period * pct + 50) / 100)
         let value = (panel.Period <<< 16) ||| target
         if on = -1 || value = -1 then false
@@ -174,11 +209,219 @@ let setGen9Panel panel pct read (write: int -> int -> unit) (delay: int -> unit)
             if target <> duty && read 0xC8254 <> value then false
             elif not panel.Gated then true
             else
-                delay (gen9DelayUs on)
-                if gen9Duty panel read <> target || read 0xC7204 <> (panel.Power &&& ~~~4) then false
+                delay (panelDelayUs on)
+                if panelDuty panel read <> target || read 0xC7204 <> (panel.Power &&& ~~~4) then false
                 else
                     write 0xC7204 panel.Power
                     if read 0xC7204 <> panel.Power then false
                     else
                         panel.Gated <- false
                         true
+
+// i915 intel_link_compute_m_n, RGB 8 bpc, SST, 8b/10b. For a link that
+// fits, reducing the fixed data N from 2^27 to 24 bits always takes four
+// shifts. Integer truncation commutes with these shifts.
+let dpMn24 (clock: int) (rate: int) (lanes: int) =
+    let dataM = int (int64 clock * 3L * 0x800000L / int64 (rate * lanes))
+    let linkM = int (int64 clock * 0x80000L / int64 rate)
+    struct ((63 <<< 25) ||| dataM, 0x800000, linkM, 0x80000)
+
+// i915 skl_ddi_get_pll / skl_ddi_lcpll_get_freq. Never change a DPLL:
+// DPLL0 also feeds CDCLK. Return the DP symbol clock, not the VCO rate.
+let sklDpClock port (read: int -> int) =
+    let mux = read 0x6C05C
+    let pll = (mux >>> (port * 3 + 1)) &&& 3
+    let locks = read 0x6C060
+    let ctrl = (read 0x6C058 >>> (pll * 6)) &&& 63
+    if mux &&& (1 <<< (15 + port)) <> 0 || mux &&& (1 <<< (port * 3)) = 0 ||
+       locks = -1 || locks &&& (1 <<< (pll * 8)) = 0 || ctrl &&& 33 <> 1 then 0
+    else
+        match (ctrl >>> 1) &&& 7 with
+        | 0 -> 540000
+        | 1 -> 270000
+        | 2 -> 162000
+        | 3 -> 324000
+        | 4 -> 216000
+        | 5 -> 432000
+        | _ -> 0
+
+type SklLink = { Port: int; Rate: int; Lanes: int; Enhanced: bool }
+
+// Bounded cold *pipe* start on SKL/KBL, not a display core reset. Require
+// powered wells, a locked CDCLK, a single firmware-trained SST link, and an
+// idle display. No speculative reads of the other pipes with PW2 off.
+let sklIdleLink (read: int -> int) =
+    let wells = read 0x45404
+    let dbuf = read 0x45008
+    let pll = read 0x46010
+    let ctrl0 = read 0x6C058
+    if wells = -1 || wells &&& 0x50000001 <> 0x50000001 ||
+       dbuf = -1 || dbuf &&& 0xC0000000 <> 0xC0000000 ||
+       pll = -1 || pll &&& 0xC0000000 <> 0xC0000000 ||
+       // skl_dpll0_update: DPLL0 must be a valid LCPLL without SSC.
+       ctrl0 &&& 0x31 <> 1 || ctrl0 &&& 14 > 10 ||
+       read 0x6F800 < 0 || read 0x6F900 < 0 then None
+    else
+        let mutable idle = read 0x7F008 &&& 0xC0000000 = 0 && read 0x6F400 >= 0
+        // DDI E shares the A IO well and, on some machines, its lanes.
+        if wells &&& 4 <> 0 && read 0x64400 < 0 then idle <- false
+        for p = 0 to 2 do
+            let d = p * 0x1000
+            if read (0x70008 + d) &&& 0xC0000000 <> 0 || read (0x60400 + d) < 0 ||
+               read (0x70080 + d) &&& 63 <> 0 then idle <- false
+            for plane = 0 to 2 do
+                if read (0x70180 + d + plane * 256) < 0 then idle <- false
+        let mutable port = -1
+        for i = 0 to 3 do
+            if idle && wells &&& (4 <<< (i * 2)) <> 0 && read (0x64000 + i * 256) < 0 then
+                if port >= 0 then idle <- false
+                port <- i
+        if not idle || port < 0 then None
+        else
+            let width = read (0x64000 + port * 256) &&& 14
+            let rate = sklDpClock port read
+            let connected =
+                if port = 0 then
+                    // Respect firmware blanking. Do not infer permission to
+                    // power up a dark panel from the presence of a GOP buffer.
+                    let power = read 0xC7204
+                    power <> -1 && power &&& 5 = 5 && read 0xC7200 &&& 0xB800000F = 0x80000008
+                else
+                    let hpd = externalHpd read
+                    hpd >= 0 && hpd &&& (1 <<< (port - 1)) <> 0
+            if not connected || rate = 0 || not (normalDp port width read) then None
+            else
+                Some { Port = port; Rate = rate; Lanes = 1 + (width >>> 1)
+                       Enhanced = read (0x64040 + port * 256) &&& (1 <<< 18) <> 0 }
+
+// DP_LANE0_1_STATUS, DP_LANE2_3_STATUS, DP_LANE_ALIGN_STATUS_UPDATED.
+// A connected sink or a source in NORMAL mode alone is insufficient.
+let dpAligned lanes status01 status23 align =
+    align &&& 1 = 1 &&
+    (if lanes = 1 then status01 &&& 7 = 7
+     elif lanes = 2 then status01 &&& 0x77 = 0x77
+     else lanes = 4 && status01 &&& 0x77 = 0x77 && status23 &&& 0x77 = 0x77)
+
+type SklTiming = {
+    Clock: int
+    Width: int; HStart: int; HEnd: int; HTotal: int
+    Height: int; VStart: int; VEnd: int; VTotal: int
+    Flags: int
+}
+
+let private sklModeFits (link: SklLink) (m: SklTiming) =
+    // All locked SKL CDCLK selections exceed this ceiling. No PCU changes.
+    m.Clock >= 25000 && m.Clock <= 165000 && m.Clock * 3 <= link.Rate * link.Lanes &&
+    m.Width >= 320 && m.Width <= 2560 && m.Height >= 200 && m.Height <= 1600 &&
+    m.Width < m.HStart && m.HStart < m.HEnd && m.HEnd <= m.HTotal && m.HTotal <= 4096 &&
+    m.Height < m.VStart && m.VStart < m.VEnd && m.VEnd <= m.VTotal && m.VTotal <= 2048 &&
+    m.Clock * 1000 >= m.HTotal * m.VTotal * 24 && m.Clock * 1000 <= m.HTotal * m.VTotal * 120
+
+let private sklWait (read: int -> int) (delay: int -> unit) reg mask expected =
+    let mutable left = 2000
+    let mutable value = read reg
+    while left > 0 && value <> -1 && value &&& mask <> expected do
+        delay 50
+        left <- left - 1
+        value <- read reg
+    value <> -1 && value &&& mask = expected
+
+let private sklFrame (read: int -> int) (delay: int -> unit) =
+    let first = read 0x70040
+    let mutable last = first
+    let mutable left = 2000
+    while left > 0 && first <> -1 && last = first do
+        delay 50
+        left <- left - 1
+        last <- read 0x70040
+    last <> -1 && last <> first
+
+// hsw_crtc_enable, intel_set_transcoder_timings, intel_ddi_enable_transcoder_func.
+// Keep the GOP allocation, DDB and watermarks; never allocate a second scanout
+// behind the firmware's back. Only the unscaled, uncompressed primary on A.
+// Save double-buffered registers before touching the pipe. On failed start,
+// disarm the plane, stop the transcoder, then restore the disabled state.
+let startSklPipe (link: SklLink) (m: SklTiming) surface pitch (aperture: int64)
+                 (read: int -> int) (write: int -> int -> unit) delay =
+    let sameLink =
+        match sklIdleLink read with
+        | Some cur -> cur.Port = link.Port && cur.Rate = link.Rate && cur.Lanes = link.Lanes && cur.Enhanced = link.Enhanced
+        | None -> false
+    if not sameLink || not (sklModeFits link m) || surface < 0 || surface &&& 4095 <> 0 ||
+       pitch < m.Width * 4 || pitch > 32768 || pitch &&& 63 <> 0 ||
+       int64 surface + int64 pitch * int64 m.Height > aperture then false
+    else
+    let ddb = read 0x7027C
+    let wm = read 0x70240
+    let blocks = (ddb >>> 16) - (ddb &&& 65535) + 1
+    if (ddb >>> 16) >= 892 || blocks < (m.Width + 127) / 128 + 1 ||
+       wm >= 0 || wm &&& 0xFFF < (m.Width + 127) / 128 || wm &&& 0xFFF >= blocks ||
+       read 0x68180 < 0 || read 0x68280 < 0 then false
+    else
+        let t = if link.Port = 0 then 0x6F000 else 0x60000
+        let conf = t + 0x10008
+        let func = t + 0x400
+        let pair low high = ((high - 1) <<< 16) ||| (low - 1)
+        let struct (dm, dn, lm, ln) = dpMn24 m.Clock link.Rate link.Lanes
+        let ht = pair m.Width m.HTotal
+        let vt = pair m.Height m.VTotal
+        let ddi = 0x82000000 ||| (link.Port <<< 28) ||| ((m.Flags &&& 3) <<< 16) ||| ((link.Lanes - 1) <<< 1)
+        let mutable n = 0
+        let regs = Array.zeroCreate<int> 24
+        let saved = Array.zeroCreate<int> 24
+        let mutable ok = true
+        let set reg value =
+            if ok then
+                let old = read reg
+                if old = -1 then ok <- false
+                elif value <> old then
+                    regs.[n] <- reg
+                    saved.[n] <- old
+                    n <- n + 1
+                    write reg value
+                    ok <- read reg = value
+        if link.Port <> 0 then set 0x46140 ((link.Port + 1) <<< 29)
+        set 0x6001C (pair m.Height m.Width)
+        set 0x70030 0
+        set (t + 0x30) dm
+        set (t + 0x34) dn
+        set (t + 0x40) lm
+        set (t + 0x44) ln
+        set (t + 0x28) 0
+        set t ht
+        set (t + 4) ht
+        set (t + 8) (pair m.HStart m.HEnd)
+        set (t + 12) vt
+        set (t + 16) vt
+        set (t + 20) (pair m.VStart m.VEnd)
+        if link.Port <> 0 then set (t + 0x2C) 0
+        set 0x45270 (min 511 ((m.HTotal * 8000 + m.Clock - 1) / m.Clock))
+        set (t + 0x410) 0x21
+        set 0x70188 (pitch / 64)
+        set 0x7018C 0
+        set 0x70190 (pair m.Width m.Height)
+        set 0x701A4 0
+        set func ddi
+        let oldConf = read conf
+        let oldCtl = read 0x70180
+        let oldSurf = read 0x7019C
+        let start = ok && oldConf &&& 0xC0000000 = 0 && oldCtl >= 0 && oldSurf <> -1
+        if start then write conf 0x80000000
+        let running = start && sklWait read delay conf 0xC0000000 0xC0000000
+        if running then
+            write 0x70180 0x84000000
+            write 0x7019C surface
+        if running && sklFrame read delay && read 0x70180 = 0x84000000 &&
+           read 0x7019C = surface && read 0x701AC &&& ~~~4095 = surface &&
+           normalDp link.Port ((link.Lanes - 1) <<< 1) read then true
+        else
+            if running then
+                write 0x70180 oldCtl
+                write 0x7019C oldSurf
+                sklFrame read delay |> ignore
+            if start then write conf oldConf
+            if not start || sklWait read delay conf 0xC0000000 0 then
+                while n > 0 do
+                    n <- n - 1
+                    write regs.[n] saved.[n]
+            false

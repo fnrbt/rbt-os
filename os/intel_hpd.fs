@@ -629,6 +629,118 @@ let mdShutdown audio =
 // Bind hook: runs before gpu_intel.fs's bind.
 // ----------------------------------------------------------------------------
 
+// SKL/KBL have pre-TGL, port-indexed AUX channels. Verify the link at
+// both ends before starting an idle pipe. eDP 1.4 may use LINK_RATE_SET
+// instead of LINK_BW_SET. This does not train or change the sink.
+let private mdSklLinkOk (link: IntelScanout.SklLink) =
+    let port = link.Port
+    if mdDpcdRead port 0x100 3 <> 3 then false
+    else
+        let bw = mdRx.[1]
+        let lanes = mdRx.[2]
+        let training = mdRx.[3]
+        let rate =
+            if bw <> 0 then bw * 27000
+            elif port <> 0 then 0
+            else
+                let index = mdDpcdRead1 port 0x115
+                if index < 0 || index >= 8 || mdDpcdRead port (0x10 + index * 2) 2 <> 2 then 0
+                else (mdRx.[1] ||| (mdRx.[2] <<< 8)) * 20
+        rate = link.Rate && lanes = (link.Lanes ||| (if link.Enhanced then 128 else 0)) &&
+        training &&& 0x2F = 0 && mdDpcdRead port 0x202 6 = 6 &&
+        IntelScanout.dpAligned link.Lanes mdRx.[1] mdRx.[2] mdRx.[3]
+
+let private mdSklStart surface read =
+    match IntelScanout.sklIdleLink read with
+    | None -> ()
+    | Some link ->
+        let port = link.Port
+        // AUX helpers use intelMmio. Restore the previous value after the
+        // probe: GT diagnostics must not treat this as a bound Gen12 GPU.
+        let previous = intelMmio
+        intelSetBar0P gpuPciBar0P
+        // Require the base block's preferred, progressive RGB DTD, with
+        // separate sync and a mode matching the GOP allocation exactly.
+        let valid =
+            mdReadEdidBlock 0 port port 0 = 1 && mdEdidAt port 18 = 1 &&
+            mdEdidAt port 19 >= 3 && mdEdidAt port 20 &&& 128 <> 0 &&
+            (mdEdidAt port 19 < 4 || mdEdidAt port 20 &&& 0x70 <> 0x10) &&
+            mdEdidAt port 24 &&& 2 <> 0 && mdEdidAt port 71 &&& 0xF9 = 0x18
+        mdModeCount.[port] <- 0
+        if valid then mdParseDtd port 54 1
+        putS "[GPU-INTEL] Gen9 cold pipe A DDI "
+        putc (65 + port)
+        if mdModeCount.[port] = 0 then putS ": no preferred DP timing\n"
+        else
+            let get f = mdModeAt port 0 f
+            let timing: IntelScanout.SklTiming =
+                { Clock = get mfClock; Width = get mfHact; Height = get mfVact
+                  HStart = get mfHss; HEnd = get mfHse; HTotal = get mfHtot
+                  VStart = get mfVss; VEnd = get mfVse; VTotal = get mfVtot
+                  Flags = get mfFlags }
+            let write reg v = intelWr (reg * 1<regoff>) v
+            if timing.Width <> gpuFbWidth || timing.Height <> gpuFbHeight then putS ": GOP size mismatch\n"
+            elif not (mdSklLinkOk link) then putS ": sink link not trained\n"
+            elif IntelScanout.startSklPipe link timing surface gpuFbStride intelAperBytes read write delayUs then
+                putS ": DP SST latched\n"
+            else putS ": start failed\n"
+        intelMmio <- previous
+
+// BAR2 is the CPU view of the GGTT. Keep the firmware mapping, pitch and
+// padding. Earlier generations must not run the Gen12 power/PHY sequence.
+let intelBindScanout gen =
+    intelResetScanout ()
+    let bdf = bdfOf gpuPciBus gpuPciDev gpuPciFunc
+    let gop = gpuFbK ()
+    let regsBar = pciBarOf bdf 0
+    let matches = kIsNull gop || intelIsAper gop = 1
+    if matches && intelHasAper () = 1 && barPhys (pciBarOf bdf 2) = paddrOf (int64 intelAper) &&
+       barIsMem regsBar && barBytes regsBar >= 0x80000L<bytes> &&
+       int64 gpuPciBar0P <> 0L && pciRd16 bdf 4<regoff> &&& 2 <> 0 &&
+       pageMapIdentityRangeP gpuPciBar0P 0x80000 = 1 then
+        let regs = mmioOf (int64 gpuPciBar0P)
+        let read reg = regRd32 regs (reg * 1<regoff>)
+        let lpc = bdfOf 0 31 0
+        let layout =
+            if gen >= 7 && gen <= 9 && gpuPciBus = 0 && gpuPciDev = 2 && gpuPciFunc = 0 &&
+               pciRd16 lpc 0<regoff> = 0x8086 && pciRd16 lpc 10<regoff> = 0x0601 then
+                IntelScanout.pchPwm gpuPciDid (pciRd16 lpc 2<regoff>)
+            else 0
+        let ddi = layout <> 0 && barBytes regsBar >= 0xC9000L<bytes> && pageMapIdentityRangeP gpuPciBar0P 0xC9000 = 1
+        if ddi && layout = 2 && not (kIsNull gop) && kDiff gop intelAper <= 0x7FFFFFFFL<bytes> then
+            mdSklStart (int (kDiff gop intelAper)) read
+        let mutable pipe = 0
+        let count = if gen < 7 then 2 else 3
+        while pipe < count && gpuReady = 0 do
+            match IntelScanout.readPlane gpuPciDid gen pipe intelAperBytes read with
+            | Some (struct (surface, w, h, pitch)) ->
+                let fb = kAdd intelAper (surface * 1<bytes>)
+                if kIsNull gop || (gop = fb && gpuFbWidth = w && gpuFbHeight = h && gpuFbStride = pitch) then
+                    gpuSetFb fb
+                    gpuFbWidth <- w
+                    gpuFbHeight <- h
+                    gpuFbStride <- pitch
+                    gpuBackend <- 6
+                    gpuReady <- 1
+                    putS "[GPU-INTEL] aperture gen="
+                    putd gen
+                    putS " pipe="
+                    putd pipe
+                    putS " mode="
+                    putd w
+                    putc 120
+                    putd h
+                    putS " pitch="
+                    putd pitch
+                    nl ()
+                    if ddi then intelAdoptDdi layout pipe read
+            | None -> ()
+            pipe <- pipe + 1
+    if gpuReady = 0 then
+        gpuBackend <- 0
+        if not (kIsNull gop) then gpuReady <- 1
+        putS "[GPU-INTEL] no compatible primary; leaving firmware display unchanged\n"
+
 let mdBind audio =
     if intelBound = 0 then
         intelIsDgfx <- intelIsDgfxId gpuPciDid

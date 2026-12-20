@@ -175,14 +175,23 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 | AtomicResult.Retry -> Block
                 | _ -> Done 8
             | s -> s
-        | 11u -> // CONST_FILL
+        | 11u when sub = 0u -> // CONST_FILL: count is bytes minus one, even for dword fills
             match need 5 with
             | Done _ ->
                 let dst = mc (dw 1) (dw 2)
                 let count = int (dw 4 &&& 0x3FFFFFu) + 1
-                let pat = BitConverter.GetBytes(dw 3)
-                let b = Array.init count (fun i -> pat.[i &&& 3])
-                view.WriteBytes(dst, b, 0, count) |> ignore
+                let size = 1 <<< int (h >>> 30)
+                if size > 4 || h &&& 0x30000u <> 0u || (dst ||| uint64 count) &&& uint64 (size - 1) <> 0UL then
+                    ctx.Lint("sdma_fill", "", "SDMA0: unsupported or misaligned constant fill")
+                else
+                    let data = dw 3
+                    for i in 0 .. min count copyBuffer.Length - 1 do
+                        copyBuffer.[i] <- byte (data >>> (8 * (i &&& (size - 1))))
+                    let mutable pos = 0
+                    while pos < count do
+                        let n = min copyBuffer.Length (count - pos)
+                        if view.WriteBytes(dst + uint64 pos, copyBuffer, 0, n) then pos <- pos + n
+                        else pos <- count
                 Done 5
             | s -> s
         | 12u when sub = 0u -> // PTEPDE GEN

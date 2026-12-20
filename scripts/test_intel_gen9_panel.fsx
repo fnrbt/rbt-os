@@ -5,9 +5,13 @@ let check expected actual =
     if expected <> actual then failwithf "expected %A, got %A" expected actual
 
 for did, pch in [0x1916, 0x9D48; 0x5916, 0xA152; 0x591B, 0xA281] do
-    check true (hasGen9Pwm did pch)
+    check 2 (pchPwm did pch)
+for did, pch in [0x0A16, 0x9C43; 0x0412, 0x8C50; 0x1616, 0x9CC3; 0x1626, 0x8C97] do
+    check 1 (pchPwm did pch)
 for did, pch in [0x5916, 0x9D84; 0x1916, 0xFFFF; 0x3185, 0x9D48; 0x5A85, 0xA152; 0x191F, 0xA152; 0x9A49, 0xA281] do
-    check false (hasGen9Pwm did pch)
+    check 0 (pchPwm did pch)
+for did, pch in [0x0166, 0x9C43; 0x0166, 0x1E55; 0x1616, 0x9D48; 0x1916, 0x9C43] do
+    check 0 (pchPwm did pch)
 
 // Synthetic SPT register bank, not a dump from a laptop. The hardware
 // target is the HD 520 / 1080p ThinkPad T460 20FN002JUS.
@@ -21,7 +25,7 @@ let replace reg value addr = if addr = reg then value else read addr
 let forbidden reg value = failwithf "unexpected write %x <- %x" reg value
 let noWait us = failwithf "unexpected wait %d" us
 let adopt pipe read =
-    match readGen9Panel pipe read with
+    match readPchPanel 2 pipe read with
     | Some (struct (panel, pct)) -> panel, pct
     | None -> failwithf "rejected pipe %d" pipe
 
@@ -31,7 +35,7 @@ for pipe, source in [0,0; 0,4; 1,5; 2,6] do
             if addr = 0x64000 then 0x80000000 ||| width
             else replace 0x6F400 (0x82000000 ||| (source <<< 12) ||| width) addr
         check 50 (adopt pipe route |> snd)
-        check None (readGen9Panel ((pipe + 1) % 3) route)
+        check None (readPchPanel 2 ((pipe + 1) % 3) route)
 
 let rejected =
     [0x7F008, 0x80000000; 0x6F400, 0x83005006; 0x6F400, 0x80005006
@@ -43,21 +47,39 @@ let rejected =
      0xC8254, 0x03E80000]
 let panel, _ = adopt 1 read
 let threeLanes addr = if addr = 0x64000 then 0x80000004 else replace 0x6F400 0x82005004 addr
-check None (readGen9Panel 1 threeLanes)
-check false (setGen9Panel panel 75 threeLanes forbidden noWait)
+check None (readPchPanel 2 1 threeLanes)
+check false (setPchPanel panel 75 threeLanes forbidden noWait)
 for reg, value in rejected @ (registers |> List.map (fun (r, _) -> r, -1)) do
     let invalid = replace reg value
-    check None (readGen9Panel 1 invalid)
-    check false (setGen9Panel panel 75 invalid forbidden noWait)
+    check None (readPchPanel 2 1 invalid)
+    check false (setPchPanel panel 75 invalid forbidden noWait)
 // Valid in isolation but no longer the configuration we adopted.
 for reg, value in [0xC8254, 0x03E701F4; 0xC8250, 0x80000000; 0xC2000, 0; 0xC7204, 5; 0x6F400, 0x82025006] do
     let changed = replace reg value
     check 50 (adopt 1 changed |> snd)
-    check false (setGen9Panel panel 0 changed forbidden noWait)
-    check false (setGen9Panel panel 75 changed forbidden noWait)
-for pct in [-1; 101] do check false (setGen9Panel panel pct read forbidden noWait)
-check true (setGen9Panel panel 50 read forbidden noWait)
-check false (setGen9Panel panel 0 (replace 0xC720C -1) forbidden noWait)
+    check false (setPchPanel panel 0 changed forbidden noWait)
+    check false (setPchPanel panel 75 changed forbidden noWait)
+for pct in [-1; 101] do check false (setPchPanel panel pct read forbidden noWait)
+check true (setPchPanel panel 50 read forbidden noWait)
+check false (setPchPanel panel 0 (replace 0xC720C -1) forbidden noWait)
+
+// HSW/BDW with the CPU PWM muxed out, and SOUTH_CHICKEN2[5].
+let lpt addr =
+    if addr = 0xC2004 then 32
+    elif addr = 0xC2000 then failwith "SPT granularity on LPT"
+    else replace 0xC8250 0xE0000000 addr
+let lptPanel, lptPct =
+    match readPchPanel 1 1 lpt with
+    | Some (struct (p, pct)) -> p, pct
+    | None -> failwith "LPT PCH override rejected"
+check 50 lptPct
+for addr, value in [0xC8250, 0xA0000000; 0x48250, 0x80000000; 0xC2004, -1] do
+    check None (readPchPanel 1 1 (fun r -> if r = addr then value else lpt r))
+check false (setPchPanel lptPanel 25 (fun r -> if r = 0xC2004 then 0 else lpt r) forbidden noWait)
+let mutable duty = lpt 0xC8254
+check true (setPchPanel lptPanel 25 (fun r -> if r = 0xC8254 then duty else lpt r)
+                (fun r v -> check 0xC8254 r; duty <- v) noWait)
+check 0x03E800FA duty
 
 // Only the panel gate and PWM duty may change. Track posting reads of
 // PP_CONTROL, along with the delays, for comparison with Linux.
@@ -86,13 +108,13 @@ let cycle power pwm onDelay offDelay pct =
         regs.[addr] <- value
     let delay us = events.Add(sprintf "wait:%d" us)
     let p, _ = adopt 1 current
-    check true (setGen9Panel p 0 current write delay)
+    check true (setPchPanel p 0 current write delay)
     check (power &&& ~~~4) (current 0xC7204)
     check pwm (current 0xC8254)
-    check true (setGen9Panel p 0 current forbidden noWait)
-    check true (setGen9Panel p pct current write delay)
+    check true (setPchPanel p 0 current forbidden noWait)
+    check true (setPchPanel p pct current write delay)
     check power (current 0xC7204)
-    check true (setGen9Panel p pct current forbidden noWait)
+    check true (setPchPanel p pct current forbidden noWait)
     String.concat " " events
 
 // Duty 502/1000 rounds to 50%. Restore 502, not 500. T8=101 and T9=0.
@@ -109,20 +131,20 @@ faulty.[0xC7208] <- -1
 let peek addr = faulty.[addr]
 let poke addr value = faulty.[addr] <- value
 let dropped _ _ = ()
-check false (setGen9Panel panel 75 peek dropped noWait)
-check false (setGen9Panel panel 0 peek forbidden noWait)
+check false (setPchPanel panel 75 peek dropped noWait)
+check false (setPchPanel panel 0 peek forbidden noWait)
 faulty.[0xC7208] <- 111
-check false (setGen9Panel panel 0 peek dropped noWait)
-check true (setGen9Panel panel 0 peek poke (check 1000))
+check false (setPchPanel panel 0 peek dropped noWait)
+check true (setPchPanel panel 0 peek poke (check 1000))
 faulty.[0xC7208] <- -1
-check false (setGen9Panel panel 75 peek forbidden noWait)
+check false (setPchPanel panel 75 peek forbidden noWait)
 faulty.[0xC7208] <- 111
-check false (setGen9Panel panel 50 peek dropped (check 12000))
-check false (setGen9Panel panel 75 peek poke (fun us -> check 12000 us; poke 0x64040 0))
+check false (setPchPanel panel 50 peek dropped (check 12000))
+check false (setPchPanel panel 75 peek poke (fun us -> check 12000 us; poke 0x64040 0))
 check 3 (peek 0xC7204)
 check 750 (peek 0xC8254 &&& 0xFFFF)
 poke 0x64040 (read 0x64040)
-check true (setGen9Panel panel 75 peek poke (check 12000))
+check true (setPchPanel panel 75 peek poke (check 12000))
 check 7 (peek 0xC7204)
 printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore, lost route and failed posting reads"
 

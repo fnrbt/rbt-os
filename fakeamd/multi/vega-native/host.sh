@@ -43,6 +43,7 @@ dev_linux_check() {
     if ! diff -u <(printf '%s\n' \
         'VEGA-LINUX PASS SDMA->GFX9 round=1 blocked copy=1024 sdma_fence=0x51daf00d gfx_fence=0x6f580001' \
         'VEGA-LINUX PASS SDMA->GFX9 round=2 blocked copy=1024 sdma_fence=0x51daf00e gfx_fence=0x6f580002' \
+        'VEGA-LINUX PASS GFX9->SDMA blocked fill+blit 1024x768 pitch=4352 visible-fnv32=0x38a750f0' \
         'VEGA-LINUX PASS SDMA subwindow=17x4x2 pitch=48->64 GFX9 L2 copy=8192 padding intact' \
         'VEGA-LINUX PASS GFX9 atomic return32/64 CAS miss, SDMA4 ADD64, two-way CAS64 blocked and resumed' \
         'VEGA-LINUX PASS GFX9 conditional IB loop=69 chained, WAIT_REG_MEM64 blocked and resumed by SDMA4' \
@@ -54,17 +55,16 @@ dev_linux_check() {
 }
 
 dev_os_qemu_args() {
-    dev_qemu_args || return
+    AMD_SCANOUT=1 dev_qemu_args || return
     local ip
-    printf '%s\n' -fw_cfg name=opt/fsc/vega-native,string=1
+    printf '%s\n' -fw_cfg name=opt/fsc/vega-native,string=1 -fw_cfg name=opt/fsc/vega-display,string=1
     for ip in sdma pfp ce me; do
         printf '%s\n' -fw_cfg "name=opt/fsc/vega-$ip,file=$DEV_DIR/$ip.bin"
     done
 }
 
-# The diagnostic finishes before dispatch; let multi wait for the usual OS
-# readiness marker as well, so a passing diagnostic cannot cut boot short.
-dev_os_done() { echo '^\[RBT\] dispatch'; }
+# Wait for both the early queue/flip diagnostic and normal GPU process adoption.
+dev_os_done() { echo '^\[GPU-AMD\]'; }
 
 dev_os_check() {
     local ids did prefix
@@ -75,15 +75,22 @@ dev_os_check() {
     if ! diff -u <(printf '%s\n' \
         "$prefix SDMA->GFX9 direct blocked copy=1024 sdma_fence=0x51daf00d sdma_rptr=64 gfx_fence=0x6f580001 gfx_rptr_dw=256" \
         "$prefix SDMA->GFX9 indirect blocked copy=1024 sdma_fence=0x51daf00e sdma_rptr=128 gfx_fence=0x6f580002 gfx_rptr_dw=512" \
+        "$prefix GFX9->SDMA blocked fill+blit 1024x768 pitch=4352 visible-fnv32=0x38a750f0 DCN1 flip restored" \
         "$prefix SDMA->GFX9 queues stopped") \
         <(grep -aE '^\[VEGA-NATIVE\] (PASS|FAIL) ' "$SERIAL_LOG"); then
         grep -a '^\[VEGA-NATIVE\]' "$SERIAL_LOG"
         echo "$AMD_CHIP: missing ordered native SDMA->GFX9 submissions or clean shutdown"; return 1
+    fi
+    if ! grep -aFxq '[GPU-AMD] DCN1 HUBP=0 mode=1024x768 pitch=4352 BAR0+0x0000000000100000' "$SERIAL_LOG" ||
+       ! awk '/DCN1 HUBP0 latched offset=0x800000 visible-fnv32=0x38a750f0$/ { image = 1 }
+              /DCN1 HUBP0 latched offset=0x100000 / && image { restored = 1 }
+              END { exit !restored }' "$DEV_DIR/model.log"; then
+        echo "$AMD_CHIP: missing DCN1 fetched pixels, restoration or GPU process handoff"; return 1
     fi
     if grep -Fq " FAIL $AMD_CHIP " "$DEV_DIR/model.log" ||
        ! grep -Eq " PASS $AMD_CHIP 1002:${did#0x} .*HWLINT 0 .*CP [1-9][0-9]* packets 0 EOPs; SDMA [1-9][0-9]* packets 0 traps$" "$DEV_DIR/model.log"; then
         tail -n 20 "$DEV_DIR/model.log"
         echo "$AMD_CHIP: missing clean model completion with CP and SDMA packets executed"; return 1
     fi
-    echo "$AMD_CHIP: SDMA->GFX9 direct/indirect dependency, ordered fences and pointer writeback, HWLINT 0"
+    echo "$AMD_CHIP: two-way SDMA/GFX9 fences and writeback, DCN1 scanout, recovery and adoption, HWLINT 0"
 }

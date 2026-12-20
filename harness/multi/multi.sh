@@ -522,7 +522,9 @@ run_os() {
     echo "EFI: $efi sha256=$(sha256sum "$efi" | cut -c1-16) built=$(stat -c %Y "$efi")" | tee "$RUN/$m/efi-id.txt"
     echo "$efi" >"$RUN/$m/efi-path.txt"
     qemu_base $m
-    mkdir -p "$RUN/$m/esp/EFI/BOOT"; cp "$efi" "$RUN/$m/esp/EFI/BOOT/BOOTX64.EFI"
+    # vvfat mirrors host permissions. OVMF updates FAT metadata before
+    # booting; never propagate the build cache's read-only mode to this copy.
+    install -Dm0644 "$efi" "$RUN/$m/esp/EFI/BOOT/BOOTX64.EFI"
     QEMU_ARGS+=(-drive "if=pflash,format=raw,readonly=on,file=$OVMF_OS")
     if [[ $MACHINE = q35 ]]; then
         # ESP on the last ICH9 AHCI port (port 0 is the ahci device's test disk)

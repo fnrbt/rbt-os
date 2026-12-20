@@ -15,7 +15,7 @@ let gpuFlushOther (x: int) (y: int) (w: int) (h: int) =
     let rc =
         if vgpuBound = 1 then vgpuDoFlush x y w h
         elif fakeGpuActive () = 1 then fakeGpuActiveFlush x y w h
-        elif gpuBackend = 6 then
+        elif gpuBackend = 6 || gpuBackend = 3 then // drain Intel/AMD WC aperture writes
             cpuSfence ()
             1
         else 0

@@ -5,8 +5,8 @@
 # E820 like an SBIOS does; the VBIOS is published in an ACPI VFCT table.
 # Linux: amdgpu probes the device; judged by fakeamd/harness/amd_verdict.py
 # (strict dmesg: no amdgpu errors/warnings, IP blocks initialised, ring and
-# IB tests).  Display (DCN 1.0) is not modelled yet: the VBIOS has no display
-# object table, so amdgpu logs "No object header, skipping DM" and runs headless.
+# IB tests). The VBIOS has no display object table, so Linux runs headless;
+# the native display check separately requests a posted DCN1 linear primary.
 DEV_SLOT=08.0
 DEV_KSITE='amdgpu|drm|gpu/drm|ttm'
 AMD_TREE="$ROOT/fakeamd"
@@ -45,7 +45,7 @@ dev_qemu_args() {
     python3 -I -c 'import json,sys; print(json.dumps({"driver":"fsc-pci-model","model":sys.argv[1],
         "log":sys.argv[3],"romfile":"","addr":sys.argv[2],"args":sys.argv[4]}))' \
         "$DEV_DIR/model.so" "$DEV_ADDR" "$DEV_DIR/model.log" \
-        "--chip $AMD_CHIP --vram-mb $AMD_VRAM_MB --low-ram-mb $LOW_RAM_MB"
+        "--chip $AMD_CHIP --vram-mb $AMD_VRAM_MB --low-ram-mb $LOW_RAM_MB${AMD_SCANOUT:+ --scanout}"
 }
 dev_kmods() { echo amdgpu; }
 dev_kernel_append() { echo "fakeamd.rebind=$AMD_REBIND"; }

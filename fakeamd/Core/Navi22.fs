@@ -255,6 +255,10 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>) =
             elif off = romData then read (readRom ())
             elif off = 0UL then read mmIndex
             elif off = 24UL then read mmIndexHi
+            // A cold discrete device has gated HUBPs. Only DOMAINn_PG_STATUS
+            // is accessible, not a firmware-programmed DCN3 plane.
+            elif off >= mmio DCE 2 0x81 && off <= mmio DCE 2 0x95 &&
+                 (off - mmio DCE 2 0x81) % 16UL = 0UL then read 0x90000000u
             elif off = fbTop then read (uint32 ((vramSize - 1UL) >>> 24))
             elif off = fbBase || off = fbOffset then () // VRAM starts at GPU physical address zero.
             elif off = 4UL && mmIndex &&& 0x80000000u <> 0u then

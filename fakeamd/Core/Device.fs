@@ -58,7 +58,8 @@ type AmdApu(opts: AmdOptions, host: IAmdHost, clock: IDeviceClock) =
         for t, slot in gfx.Firmware do psp.Bind(t, slot)
     let blocks : IpBlock list =
         [ nbio :> IpBlock; gmc :> IpBlock; ih :> IpBlock; Hdp4(ctx) :> IpBlock; Athub1(ctx) :> IpBlock
-          SocMisc(ctx) :> IpBlock; psp :> IpBlock; smu :> IpBlock; gfx :> IpBlock; sdma :> IpBlock; vcn :> IpBlock ]
+          SocMisc(ctx) :> IpBlock; Dcn1(ctx) :> IpBlock; psp :> IpBlock; smu :> IpBlock
+          gfx :> IpBlock; sdma :> IpBlock; vcn :> IpBlock ]
 
     /// Doorbell routing (BAR2, dword index): the NBIO ranges select SDMA / IH /
     /// MMSCH (VCN); everything else goes to the CP.

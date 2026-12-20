@@ -19,7 +19,9 @@ enum {
     SDMA_DW = 16, GFX_DW = 32,
     IMAGE_BYTES = 2 * PAGE_BYTES,
     IMAGE_SRC = PAGE_BYTES, IMAGE_DST = IMAGE_SRC + IMAGE_BYTES,
-    IMAGE_OUT = IMAGE_DST + IMAGE_BYTES, BO_BYTES = IMAGE_OUT + IMAGE_BYTES,
+    IMAGE_OUT = IMAGE_DST + IMAGE_BYTES,
+    FRAME = IMAGE_OUT + IMAGE_BYTES, WIDTH = 1024, HEIGHT = 768, PITCH = 1088,
+    FRAME_BYTES = PITCH * HEIGHT * 4, BO_BYTES = FRAME + FRAME_BYTES,
 };
 
 static const uint64_t gpu_va = UINT64_C(0x100000000);
@@ -131,6 +133,69 @@ static bool completed(int fd, uint32_t ctx, uint32_t ip, uint64_t submission,
     };
     ioctl_ok(fd, DRM_IOCTL_AMDGPU_WAIT_CS, &wait, "WAIT_CS");
     return wait.out.status == 0;
+}
+
+/* Reverse the queue order. SDMA fills the padded image, signals READY,
+ * waits on GFX9's release, then blits the bottom-right 13x11 tile. These
+ * are the same packets and pixels the OS flips on DCN1, not a KMS test. */
+static void check_frame(int fd, uint32_t ctx, uint32_t bo, volatile uint32_t *mem)
+{
+    const uint32_t lo = (uint32_t)gpu_va, hi = gpu_va >> 32;
+    const uint32_t bg = 0x00334966, ready = 0x51daf00f, done = 0x51daf010, seq = 0x6f580003;
+    const uint32_t sdma[] = {
+        0x8000000b, lo + FRAME, hi, bg, FRAME_BYTES - 1, // CONST_FILL, dwords
+        5, lo + SDMA_FENCE, hi, ready,
+        0xb0000008, lo + GFX_FENCE, hi, seq, UINT32_MAX, 0x0fff0020, // POLL_REGMEM
+        0x40000401, lo + OUTPUT, hi, 3 | (2 << 16), 15 << 13, 255,
+        lo + FRAME, hi, (WIDTH - 13) | ((HEIGHT - 11) << 16),
+        (PITCH - 1) << 13, PITCH * HEIGHT - 1, 12 | (10 << 16), 0,
+        5, lo + SDMA_FENCE, hi, done,
+    };
+    const uint32_t gfx[] = {
+        pm4(0x50, 7), 1u << 31, lo + SOURCE, hi, lo + OUTPUT, hi, COPY_BYTES,
+        pm4(0x49, 8), 0x00238514, 1u << 29, lo + GFX_FENCE, hi, seq, 0, 0,
+        0xffff1000,
+    };
+    _Static_assert(sizeof(sdma) == GFX_IB - SDMA_IB && sizeof(gfx) == 64, "frame IB layout");
+    fill(mem, SOURCE, 0);
+    for (size_t i = 0; i < sizeof(sdma) / sizeof(*sdma); ++i)
+        mem[SDMA_IB / 4 + i] = sdma[i];
+    for (size_t i = 0; i < sizeof(gfx) / sizeof(*gfx); ++i)
+        mem[GFX_IB / 4 + i] = gfx[i];
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint64_t copy = submit(fd, ctx, bo, AMDGPU_HW_IP_DMA, SDMA_IB, sizeof(sdma) / 4);
+    uint64_t until = monotonic_ns() + 1000000000;
+    while (mem[SDMA_FENCE / 4] == 0x51daf00e) {
+        if (monotonic_ns() >= until)
+            fail("SDMA frame clear did not complete");
+    }
+    if (completed(fd, ctx, AMDGPU_HW_IP_DMA, copy, 2000000) ||
+        mem[SDMA_FENCE / 4] != ready || mem[GFX_FENCE / 4] != seq - 1 ||
+        mem[FRAME / 4 + (HEIGHT - 1) * PITCH + WIDTH - 1] != bg ||
+        !matches(mem, OUTPUT, 0x13579bdf))
+        fail("SDMA did not block before the GFX9 release");
+    uint64_t produce = submit(fd, ctx, bo, AMDGPU_HW_IP_GFX, GFX_IB, sizeof(gfx) / 4);
+    if (!completed(fd, ctx, AMDGPU_HW_IP_GFX, produce, 1000000000) ||
+        !completed(fd, ctx, AMDGPU_HW_IP_DMA, copy, 1000000000))
+        fail("GFX9 to SDMA frame did not retire");
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (mem[SDMA_FENCE / 4] != done || mem[GFX_FENCE / 4] != seq || !matches(mem, OUTPUT, 0))
+        fail("GFX9 to SDMA frame dependency mismatch");
+    uint32_t hash = 2166136261u;
+    for (unsigned y = 0; y < HEIGHT; ++y) {
+        for (unsigned x = 0; x < PITCH; ++x) {
+            uint32_t expected = bg;
+            if (y >= HEIGHT - 11 && x >= WIDTH - 13 && x < WIDTH)
+                expected = pattern(((y - (HEIGHT - 11) + 2) * 16 + x - (WIDTH - 13) + 3) * 4, 0);
+            uint32_t pixel = mem[FRAME / 4 + y * PITCH + x];
+            if (pixel != expected)
+                fail("frame pixel or pitch padding mismatch");
+            if (x < WIDTH)
+                hash = (hash ^ pixel) * 16777619u;
+        }
+    }
+    printf("VEGA-LINUX PASS GFX9->SDMA blocked fill+blit %ux%u pitch=%u visible-fnv32=0x%08x\n",
+           WIDTH, HEIGHT, PITCH * 4, hash);
 }
 
 /* SDMA4 COPY_LINEAR_SUBWIN (vega10_sdma_pkt_open.h) followed by a
@@ -487,6 +552,7 @@ int main(int argc, char **argv)
         previous_sdma = sdma_seq;
         previous_gfx = gfx_seq;
     }
+    check_frame(fd, ctx.out.alloc.ctx_id, bo.out.handle, mem);
     check_subwindow(fd, ctx.out.alloc.ctx_id, bo.out.handle, mem);
     check_atomics(fd, ctx.out.alloc.ctx_id, bo.out.handle, mem);
     check_control_flow(fd, ctx.out.alloc.ctx_id, bo.out.handle, mem);

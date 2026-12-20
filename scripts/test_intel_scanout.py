@@ -25,7 +25,7 @@ SIZE = 0x800000
 
 class Handoff(vf.VfioUserFakeGpu):
     def _init_bar(self):
-        legacy = self.args.device in (0x0126, 0x1616)
+        legacy = self.args.device in (0x0126, 0x0166, 0x0A16, 0x1616)
         # B only; the previous surface and each scanline's padding are guards.
         for reg, value in [(0x70180, 0x98000000 if legacy else 0x84000000),
                            (0x70188, PITCH if legacy else PITCH // 64),
@@ -69,6 +69,7 @@ def run(work, did, gen):
            '-object', 'memory-backend-memfd,id=ram,size=1024M,share=on', '-m', '1024',
            '-drive', 'if=pflash,format=raw,readonly=on,file=' + os.environ['OVMF_CODE'],
            '-drive', 'format=raw,file=fat:rw:' + str(work / 'esp'), '-device', json.dumps(device),
+           '-fw_cfg', 'name=opt/fsc/compdemo,string=1',
            '-vga', 'none', '-net', 'none', '-display', 'none', '-serial', 'stdio', '-no-reboot']
     with tempfile.TemporaryFile() as aperture:
         aperture.truncate(SIZE)
@@ -120,5 +121,5 @@ if __name__ == '__main__':
         boot = work / 'esp/EFI/BOOT'
         boot.mkdir(parents=True)
         shutil.copyfile(os.environ['OS_EFI'], boot / 'BOOTX64.EFI')
-        for case in [(0x0126, 6), (0x1616, 8), (0x1916, 9), (0x8a52, 11)]:
+        for case in [(0x0126, 6), (0x0166, 7), (0x0A16, 7), (0x1616, 8), (0x1916, 9), (0x8a52, 11)]:
             run(work, *case)

@@ -1,6 +1,6 @@
 module VegaNative
 
-// Raven/Picasso SDMA 4.1 → GFX9 ring 0 diagnostic, independent of GOP.
+// Opt-in Raven/Picasso SDMA 4.1 ↔ GFX9 ring 0 and DCN1 scanout diagnostic.
 // Register byte offsets and queue/packet layouts follow Linux amdgpu's
 // vega10_ip_offset.h, ASIC register headers, sdma_v4_0.c, gfx_v9_0.c and soc15d.h.
 let private configMemsize = 0x378C<regoff>
@@ -86,6 +86,20 @@ let private gfxIndirectFence = 0x6F580002
 let private cpHalt = 0x15000000 // ME, PFP, CE
 let private cpStop = cpHalt ||| 0x003F0150 // pipe reset and I-cache invalidate
 let private gfxBusy = (1 <<< 31) ||| (1 <<< 29) // GUI_ACTIVE and CP_BUSY
+
+// The display boot profile reserves [8,12) MiB for one linear buffer,
+// followed by five queue/data pages. Never allocate from live scanout.
+let private frameOffset = 0x800000L<bytes>
+let private queueOffset = 0xC00000L<bytes>
+let private frameClear = 0x00334966
+let private clearFence = 0x51DAF00F
+let private frameFence = 0x51DAF010
+let private tileFence = 0x6F580003
+
+[<Struct>]
+type private Display =
+    { Original: DmaAddr; Frame: DmaAddr; Pixels: KPtr
+      Width: int; Height: int; Pitch: int }
 
 let private fail (reason: string) =
     putS "[VEGA-NATIVE] FAIL "
@@ -390,6 +404,106 @@ let private crossEngineRound (regs: MmioBase) (doorbells: MmioBase) (scratch: KP
                 putS " gfx_rptr_dw="; putd (kRd32 scratch gfxRptrOff); nl ()
                 true
 
+// SDMA consumes GFX9 this time. Use the same surface, tile, guard columns
+// and queue order as the render-node check in multi/vega-native.
+let private emitFrame scratch sdmaMc start (display: Display) =
+    let frame = display.Frame
+    let tile = scratchDma sdmaMc outputOff
+    let fence = scratchDma sdmaMc sdmaFenceOff
+    let wait = scratchDma sdmaMc gfxFenceOff
+    let pixels = display.Pitch * display.Height
+    kWr32 scratch start 0x8000000B // CONST_FILL, dword data, byte count minus one
+    kWr32 scratch (start + 4<bytes>) (dmaLo32 frame)
+    kWr32 scratch (start + 8<bytes>) (dmaHi32 frame)
+    kWr32 scratch (start + 12<bytes>) frameClear
+    kWr32 scratch (start + 16<bytes>) (pixels * 4 - 1)
+    emitFence scratch (start + 20<bytes>) fence clearFence
+    kWr32 scratch (start + 36<bytes>) 0xB0000008 // POLL_REGMEM: memory, equal
+    kWr32 scratch (start + 40<bytes>) (dmaLo32 wait)
+    kWr32 scratch (start + 44<bytes>) (dmaHi32 wait)
+    kWr32 scratch (start + 48<bytes>) tileFence
+    kWr32 scratch (start + 52<bytes>) -1
+    kWr32 scratch (start + 56<bytes>) 0x0FFF0020
+    kWr32 scratch (start + 60<bytes>) 0x40000401 // COPY_LINEAR_SUBWIN, 4-byte elements
+    kWr32 scratch (start + 64<bytes>) (dmaLo32 tile)
+    kWr32 scratch (start + 68<bytes>) (dmaHi32 tile)
+    kWr32 scratch (start + 72<bytes>) (3 ||| (2 <<< 16))
+    kWr32 scratch (start + 76<bytes>) (15 <<< 13)
+    kWr32 scratch (start + 80<bytes>) 255
+    kWr32 scratch (start + 84<bytes>) (dmaLo32 frame)
+    kWr32 scratch (start + 88<bytes>) (dmaHi32 frame)
+    kWr32 scratch (start + 92<bytes>) ((display.Width - 13) ||| ((display.Height - 11) <<< 16))
+    kWr32 scratch (start + 96<bytes>) ((display.Pitch - 1) <<< 13)
+    kWr32 scratch (start + 100<bytes>) (pixels - 1)
+    kWr32 scratch (start + 104<bytes>) (12 ||| (10 <<< 16))
+    kWr32 scratch (start + 108<bytes>) 0
+    emitFence scratch (start + 112<bytes>) fence frameFence
+
+let private presentFrame regs did (display: Display) =
+    let mutable hash = 0x811C9DC5
+    let mutable valid = true
+    let mutable y = 0
+    while valid && y < display.Height do
+        let mutable x = 0
+        while valid && x < display.Pitch do
+            let expected =
+                if x >= display.Width - 13 && x < display.Width && y >= display.Height - 11 then
+                    let i = (y - display.Height + 13) * 16 + x - display.Width + 16
+                    pattern (i * 4<bytes>)
+                else frameClear
+            let pixel = kRd32 display.Pixels ((y * display.Pitch + x) * 4<bytes>)
+            valid <- pixel = expected
+            if x < display.Width then hash <- (hash ^^^ pixel) * 16777619
+            x <- x + 1
+        y <- y + 1
+    if not valid then
+        fail "SDMA frame pixel or padding mismatch"
+        false
+    else
+        let struct (shown, restored) = amdVegaShowAndRestore regs display.Original display.Frame
+        if not restored then fail "DCN1 firmware primary restoration failed"
+        elif not shown then fail "DCN1 frame did not latch"
+        else
+            putS "[VEGA-NATIVE] PASS 1002:"; putx16 did
+            putS " GFX9->SDMA blocked fill+blit "; putd display.Width; putc 120; putd display.Height
+            putS " pitch="; putd (display.Pitch * 4); putS " visible-fnv32="; putx32 hash
+            putS " DCN1 flip restored\n"
+        shown && restored
+
+let private frameRound regs doorbells scratch sdmaMc gfxMc did (display: Display) =
+    let start = sdmaSubmitBytes * 2
+    let sdmaEnd = start + 128<bytes>
+    let gfx = gfxRingOff + gfxSubmitBytes * 2
+    let gfxEnd = gfx + gfxSubmitBytes
+    fillBuffer scratch sourceOff 0
+    emitFrame scratch sdmaMc start display
+    pm4Copy scratch gfx (scratchDma gfxMc sourceOff) (scratchDma gfxMc outputOff)
+    pm4Release scratch (gfx + 28<bytes>) (scratchDma gfxMc gfxFenceOff) tileFence
+    pm4Nops scratch (gfx + 60<bytes>) gfxEnd
+    dmaWmb ()
+    regWr64 doorbells sdmaBell (int64 sdmaEnd)
+    let clearedBy = deadlineInMs 100L<ms>
+    while kRd32 scratch sdmaFenceOff = sdmaIndirectFence && not (deadlinePassed clearedBy) do cpuRelax ()
+    delayUs 50
+    dmaRmb ()
+    let corner = ((display.Height - 1) * display.Pitch + display.Width - 1) * 4<bytes>
+    if kRd32 scratch sdmaFenceOff <> clearFence || kRd32 scratch gfxFenceOff <> gfxIndirectFence
+       || kRd32 display.Pixels corner <> frameClear || not (bufferMatches scratch outputOff repeatMask) then
+        reportQueues regs scratch
+        fail "SDMA did not stop at GFX9 release dependency"
+        false
+    else
+        regWr32 regs cpWptrLo (dwords (gfxEnd - gfxRingOff))
+        let completedBy = deadlineInMs 100L<ms>
+        while kRd32 scratch sdmaFenceOff <> frameFence && not (deadlinePassed completedBy) do cpuRelax ()
+        dmaRmb ()
+        if kRd32 scratch sdmaFenceOff <> frameFence || kRd32 scratch gfxFenceOff <> tileFence
+           || not (bufferMatches scratch outputOff 0 && queuesRetired regs scratch sdmaEnd gfxEnd) then
+            reportQueues regs scratch
+            fail "GFX9 to SDMA frame dependency or retirement"
+            false
+        else presentFrame regs did display
+
 let private loadGfxFirmware (regs: MmioBase) (name: string) (addr: int<regoff>) (data: int<regoff>) =
     let firmware = selectFirmware (hvFwcfgFile name) 44 0x10009
     if firmware = 0L then
@@ -402,7 +516,7 @@ let private loadGfxFirmware (regs: MmioBase) (name: string) (addr: int<regoff>) 
         true
 
 let private runGfxQueue (regs: MmioBase) (doorbells: MmioBase) (scratch: KPtr)
-                        (sdmaMc: DmaAddr) (gfxMc: DmaAddr) (did: int) =
+                        (sdmaMc: DmaAddr) (gfxMc: DmaAddr) (did: int) (display: Display option) =
     let me = regRd32 regs cpMeControl
     if me &&& cpHalt <> cpHalt || regRd32 regs grbmStatus &&& gfxBusy <> 0
        || (regRd32 regs cpRptr ||| regRd32 regs cpWptrLo ||| regRd32 regs cpWptrHi) <> 0 then
@@ -444,6 +558,9 @@ let private runGfxQueue (regs: MmioBase) (doorbells: MmioBase) (scratch: KPtr)
             let retired =
                 crossEngineRound regs doorbells scratch sdmaMc gfxMc did false
                 && crossEngineRound regs doorbells scratch sdmaMc gfxMc did true
+                && (match display with
+                    | Some frame -> frameRound regs doorbells scratch sdmaMc gfxMc did frame
+                    | None -> true)
 
             regWr32 regs cpMeControl stopped
             delayUs 50
@@ -470,7 +587,7 @@ let private runGfxQueue (regs: MmioBase) (doorbells: MmioBase) (scratch: KPtr)
             false
 
 let private runQueues (regs: MmioBase) (doorbells: MmioBase) (scratch: KPtr)
-                      (sdmaMc: DmaAddr) (gfxMc: DmaAddr) (firmware: int64) (did: int) =
+                      (sdmaMc: DmaAddr) (gfxMc: DmaAddr) (firmware: int64) (did: int) (display: Display option) =
     let rptr = scratchDma sdmaMc sdmaRptrOff
     let ringSizeField = 11 <<< 1 // log2(8192 / 4) in RB_SIZE
     let f32 = regRd32 regs f32Control
@@ -503,7 +620,7 @@ let private runQueues (regs: MmioBase) (doorbells: MmioBase) (scratch: KPtr)
     regWr32 regs rbIbControl ((ibControl &&& ~~~0x10) ||| 1)
     regWr32 regs f32Control (f32 &&& ~~~1)
 
-    let retired = runGfxQueue regs doorbells scratch sdmaMc gfxMc did
+    let retired = runGfxQueue regs doorbells scratch sdmaMc gfxMc did display
 
     // Stop SDMA even when CP initialization or either submission fails.
     regWr32 regs rbControl 0
@@ -523,6 +640,22 @@ let private runQueues (regs: MmioBase) (doorbells: MmioBase) (scratch: KPtr)
         putx16 did
         putS " SDMA->GFX9 queues stopped\n"
 
+let private prepareDisplay regs vram visible first =
+    let dcnFirst = int64 (regRd32 regs 0xE54C<regoff> &&& 0xFFFFFF) <<< 24
+    let dcnLimit = (int64 (regRd32 regs 0xE550<regoff> &&& 0xFFFFFF) + 1L) <<< 24
+    match amdReadPrimary regs false 0 visible with
+    | Some (struct (off, width, height, pitch)) when width >= 13 && height >= 11 &&
+        dcnFirst = first && dcnLimit - first >= int64 queueOffset &&
+        visible >= queueOffset + int64 scratchBytes * 1L<bytes> &&
+        int64 (height * pitch) <= int64 (queueOffset - frameOffset) &&
+        int64 off + int64 (height * pitch) <= int64 frameOffset ->
+        let pixels = mapWindow vram frameOffset (height * pitch * 1<bytes>)
+        if kIsNull pixels then None
+        else
+            Some { Original = dmaOfDevice (first + int64 off); Frame = dmaOfDevice (first + int64 frameOffset)
+                   Pixels = pixels; Width = width; Height = height; Pitch = pitch / 4 }
+    | _ -> None
+
 let private runDevice (regs: MmioBase) (doorbells: MmioBase) (vram: Bar) (vramBytes: int64<bytes>) (did: int) =
     let first = int64 (regRd32 regs mmFbBase &&& 0xFFFFFF) <<< 24
     let limit = (int64 (regRd32 regs mmFbTop &&& 0xFFFFFF) + 1L) <<< 24
@@ -541,20 +674,23 @@ let private runDevice (regs: MmioBase) (doorbells: MmioBase) (vram: Bar) (vramBy
     elif (regRd32 regs rbControl ||| regRd32 regs rbIbControl) &&& 1 <> 0 then
         fail "SDMA queue already enabled"
     else
-        // Cold, headless diagnostic owns these last five visible VRAM pages.
-        let offset = visible - int64 scratchBytes * 1L<bytes>
-        let scratch = mapWindow vram offset scratchBytes
-        let firmwareFile = hvFwcfgFile "opt/fsc/vega-sdma"
-        if kIsNull scratch then fail "BAR0 scratch mapping unavailable"
+        let show = fwcfgFind "opt/fsc/vega-display" <> 0
+        let display = if show then prepareDisplay regs vram visible first else None
+        // The headless diagnostic owns the last five visible VRAM pages.
+        let offset = if show then queueOffset else visible - int64 scratchBytes * 1L<bytes>
+        if show && Option.isNone display then fail "no compatible DCN1 primary or display workspace"
         else
+            let scratch = mapWindow vram offset scratchBytes
+            let firmwareFile = hvFwcfgFile "opt/fsc/vega-sdma"
             let firmware = selectFirmware firmwareFile 48 0x10004
-            if firmware = 0L then fail "missing or invalid SDMA 4.1 firmware"
+            if kIsNull scratch then fail "BAR0 scratch mapping unavailable"
+            elif firmware = 0L then fail "missing or invalid SDMA 4.1 firmware"
             elif not (fillAperture scratch) then fail "BAR0 aperture readback mismatch"
             elif not (sdmaPower regs true) then fail "SMU refused SDMA power up"
             else
                 let sdmaMc = dmaOfDevice (first + int64 offset)
                 let gfxMc = dmaOfDevice (gfxFirst + int64 offset)
-                runQueues regs doorbells scratch sdmaMc gfxMc firmware did
+                runQueues regs doorbells scratch sdmaMc gfxMc firmware did display
 
 let private probe (bdf: Bdf) (did: int) =
     let vram = pciBarOf bdf 0
@@ -582,7 +718,7 @@ let private probe (bdf: Bdf) (did: int) =
                 pciWr16 bdf 4<regoff> command
 
 /// Opt-in on the BSP after PCI enumeration and timer calibration, before
-/// launching device owners. Never repurposes the normal AMD GOP backend.
+/// launching device owners. The optional display round restores the primary.
 let boot () =
     if fwcfgFind "opt/fsc/vega-native" <> 0 then
         let raven = pciFindId 0x1002 0x15DD 0

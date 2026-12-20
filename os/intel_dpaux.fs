@@ -22,7 +22,7 @@ let mdRx : int[] = Array.zeroCreate 20
 let mutable mdAuxErrors = 0
 
 // AUX_CH_CTL for a send of `n` bytes: busy, clear done/errors (W1C), max
-// timeout (3 << 26), size, SYNC_PULSE 32 and FW_SYNC_PULSE 18 (TGL+).
+// timeout (3 << 26), size, SYNC_PULSE 32 and FW_SYNC_PULSE 18 (SKL+).
 let mdAuxCtlVal (n: int) =
     auxSendBusy ||| auxDone ||| auxTimeout ||| (3 <<< 26) ||| auxRxError
     ||| (n <<< 20) ||| ((18 - 1) <<< 5) ||| (32 - 1)
@@ -33,6 +33,11 @@ let mdAuxCtlVal (n: int) =
 let mdAuxIo : int[] = Array.zeroCreate 9
 
 let mdAuxRaw (port: int) (n: int) =
+    let ctl = regAuxCtl port
+    // Don't overwrite a firmware transaction or interpret stale DATA as
+    // a reply after a failed send (intel_dp_aux_xfer).
+    if intelRd (ctl * 1<regoff>) &&& auxSendBusy <> 0 then -1
+    else
     let mutable w = 0
     while w < 5 do
         let mutable v = 0
@@ -44,21 +49,21 @@ let mdAuxRaw (port: int) (n: int) =
             b <- b + 1
         intelWr ((regAuxData port w) * 1<regoff>) v
         w <- w + 1
-    let ctl = regAuxCtl port
     intelWr (ctl * 1<regoff>) ((mdAuxCtlVal n) ||| mdAuxIo.[port])
     let ok = mdWait ctl auxSendBusy 0 10000
     let st = intelRd (ctl * 1<regoff>)
-    // Clear the status bits (W1C) without starting anything.
-    intelWr (ctl * 1<regoff>) (st &&& ~~~auxSendBusy)
-    if ok = 0 || st &&& (auxTimeout ||| auxRxError) <> 0 then -1
+    if ok = 0 || st &&& auxSendBusy <> 0 then -1
     else
+    intelWr (ctl * 1<regoff>) st
     let len = (st >>> 20) &&& 0x1F
+    if st &&& (auxDone ||| auxTimeout ||| auxRxError) <> auxDone || len < 1 || len > 20 then -1
+    else
     let mutable i = 0
-    while i < len && i < 20 do
+    while i < len do
         let v = intelRd ((regAuxData port (i / 4)) * 1<regoff>)
         mdRx.[i] <- (v >>> (24 - 8 * (i % 4))) &&& 0xFF
         i <- i + 1
-    if len = 0 then -1 else len
+    len
 
 // Header: request nibble + 20-bit address, then length-1 (if any).
 let mdAuxHdr (req: int) (addr: int) (len: int) =
@@ -79,8 +84,8 @@ let mdAuxXfer (port: int) (n: int) =
             if tries >= 4 then r <- -1
         else
             let code = mdRx.[0]
-            if code &&& 0x30 = 0x20 || code &&& 0xC0 = 0x80 then delayUs 500
-            elif code &&& 0x30 = 0x10 || code &&& 0xC0 = 0x40 then r <- -1
+            if code = 0x20 || code = 0x80 then delayUs 500
+            elif code <> 0 then r <- -1
             else r <- len
         tries <- tries + 1
     if r < 0 then
@@ -127,7 +132,8 @@ let mdI2cAddrOnly (port: int) (req: int) (addr: int) =
     mdAuxXfer port 3
 
 let mdI2cWrite1 (port: int) (addr: int) (v: int) =
-    let _ = mdI2cAddrOnly port 4 addr
+    if mdI2cAddrOnly port 4 addr < 0 then -1
+    else
     mdAuxHdr 4 addr 1
     mdTx.[4] <- v
     mdAuxXfer port 5
@@ -135,17 +141,14 @@ let mdI2cWrite1 (port: int) (addr: int) (v: int) =
 // Read one 128-byte block over I2C-over-AUX into the slot.
 let mdAuxEdidBlock (port: int) (slot: int) (block: int) =
     let seg = block / 2
-    if seg > 0 then
-        let _ = mdI2cWrite1 port 0x30 seg
-        ()
-    let w = mdI2cWrite1 port 0x50 ((block % 2) * 128)
-    let _ = mdI2cAddrOnly port 5 0x50
-    let mutable ok = if w < 0 then 0 else 1
+    let mutable ok =
+        if (seg = 0 || mdI2cWrite1 port 0x30 seg > 0) &&
+           mdI2cWrite1 port 0x50 ((block % 2) * 128) > 0 && mdI2cAddrOnly port 5 0x50 > 0 then 1 else 0
     let mutable off = 0
     while ok = 1 && off < 128 do
         mdAuxHdr 5 0x50 16
         let r = mdAuxXfer port 4
-        if r < 17 then ok <- 0
+        if r <> 17 then ok <- 0
         else
             let mutable i = 0
             while i < 16 do
@@ -237,8 +240,12 @@ let mdEdidBlockOk (slot: int) (block: int) =
     while i < 128 do
         sum <- sum + mdEdidAt slot (block * 128 + i)
         i <- i + 1
-    let hdr = if block > 0 then 1 elif mdEdidAt slot 0 = 0 && mdEdidAt slot 1 = 0xFF && mdEdidAt slot 7 = 0 then 1 else 0
-    if (sum &&& 0xFF) = 0 && hdr = 1 then 1 else 0
+    let mutable hdr = true
+    if block = 0 then
+        hdr <- mdEdidAt slot 0 = 0 && mdEdidAt slot 7 = 0
+        for j = 1 to 6 do
+            if mdEdidAt slot j <> 255 then hdr <- false
+    if (sum &&& 0xFF) = 0 && hdr then 1 else 0
 
 // via: 0 = AUX (port), 1 = GMBUS (pin)
 let mdReadEdidBlock (via: int) (portOrPin: int) (slot: int) (block: int) =

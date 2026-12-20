@@ -3,7 +3,7 @@ module GpuIntel
 
 // ============================================================================
 // Intel Gen12 display backend: "takeover" driver. Earlier generations
-// use intelBindScanout below, without programming the display engine.
+// use intelBindScanout (intel_hpd.fs), with a separate SKL pipe-start path.
 //
 // The firmware (UEFI GOP) leaves pipe/transcoder/PLL/DDI running.  We do NOT
 // modeset.  We only:
@@ -592,69 +592,52 @@ let intelAperInit (bdf: Bdf) =
     if int64 intelAper = 0L then putS "MiB: unusable, stolen accessed directly\n"
     else putS "MiB: mapped WC\n"
 
-let mutable private intelPanel : IntelScanout.Gen9Panel option = None
+let mutable private intelPanel : IntelScanout.PchPanel option = None
+let mutable private intelHpdStable = -1
+let mutable private intelHpdSample = -1
 
-let private intelAdoptPanel pipe read =
-    let lpc = bdfOf 0 31 0
-    if gpuPciBus = 0 && gpuPciDev = 2 && gpuPciFunc = 0 &&
-       pciRd16 lpc 0<regoff> = 0x8086 && pciRd16 lpc 10<regoff> = 0x0601 &&
-       IntelScanout.hasGen9Pwm gpuPciDid (pciRd16 lpc 2<regoff>) &&
-       pageMapIdentityRangeP gpuPciBar0P 0xC9000 = 1 then
-        match IntelScanout.readGen9Panel pipe read with
-        | Some (struct (panel, pct)) ->
-            intelPanel <- Some panel
-            gpuBrightnessPct <- pct
-            putS "[GPU-INTEL] eDP PCH brightness "
-            putd pct
-            putS "% (kept)\n"
-        | None -> ()
-
-// BAR2 is the CPU view of the GGTT, not a physical memory address from a
-// PTE. Keep the firmware mapping, including its pitch and any padding.
-let intelBindScanout gen =
+let intelResetScanout () =
     intelPanel <- None
     gpuBrightnessPct <- -1
-    let bdf = bdfOf gpuPciBus gpuPciDev gpuPciFunc
-    let gop = gpuFbK ()
-    let regsBar = pciBarOf bdf 0
-    let matches = kIsNull gop || intelIsAper gop = 1
-    if matches && intelHasAper () = 1 && barPhys (pciBarOf bdf 2) = paddrOf (int64 intelAper) &&
-       barIsMem regsBar && barBytes regsBar >= 0x80000L<bytes> &&
-       int64 gpuPciBar0P <> 0L && pciRd16 bdf 4<regoff> &&& 2 <> 0 &&
-       pageMapIdentityRangeP gpuPciBar0P 0x80000 = 1 then
-        let regs = mmioOf (int64 gpuPciBar0P)
-        let read reg = regRd32 regs (reg * 1<regoff>)
-        let mutable pipe = 0
-        let count = if gen < 7 then 2 else 3
-        while pipe < count && gpuReady = 0 do
-            match IntelScanout.readPlane gpuPciDid gen pipe intelAperBytes read with
-            | Some (struct (surface, w, h, pitch)) ->
-                let fb = kAdd intelAper (surface * 1<bytes>)
-                if kIsNull gop || (gop = fb && gpuFbWidth = w && gpuFbHeight = h && gpuFbStride = pitch) then
-                    gpuSetFb fb
-                    gpuFbWidth <- w
-                    gpuFbHeight <- h
-                    gpuFbStride <- pitch
-                    gpuBackend <- 6
-                    gpuReady <- 1
-                    putS "[GPU-INTEL] aperture gen="
-                    putd gen
-                    putS " pipe="
-                    putd pipe
-                    putS " mode="
-                    putd w
-                    putc 120
-                    putd h
-                    putS " pitch="
-                    putd pitch
-                    nl ()
-                    if gen = 9 && barBytes regsBar >= 0xC9000L<bytes> then intelAdoptPanel pipe read
-            | None -> ()
-            pipe <- pipe + 1
-    if gpuReady = 0 then
-        gpuBackend <- 0
-        if not (kIsNull gop) then gpuReady <- 1
-        putS "[GPU-INTEL] no compatible primary; leaving firmware display unchanged\n"
+    intelHpdStable <- -1
+    intelHpdSample <- -1
+
+let intelAdoptDdi layout pipe read =
+    match IntelScanout.readPchPanel layout pipe read with
+    | Some (struct (panel, pct)) ->
+        intelPanel <- Some panel
+        gpuBrightnessPct <- pct
+        putS "[GPU-INTEL] eDP PCH brightness "
+        putd pct
+        putS "% (kept)\n"
+    | None ->
+        match IntelScanout.externalRoute pipe read with
+        | Some (struct (port, mode)) ->
+            putS "[GPU-INTEL] external DDI "
+            putc (65 + port)
+            putS (if mode = 2 then " DP SST\n" elif mode = 1 then " DVI\n" else " HDMI\n")
+        | None -> ()
+    intelHpdStable <- IntelScanout.externalHpd read
+    intelHpdSample <- intelHpdStable
+    if intelHpdStable >= 0 then
+        putS "[GPU-INTEL] HPD B/C/D mask="
+        putd intelHpdStable
+        nl ()
+
+// Read only. Debounce over two GPU service ticks and never acknowledge
+// hotplug interrupts which a firmware handler may still own.
+let intelScanoutService () =
+    if intelHpdStable >= 0 then
+        let sample = IntelScanout.externalHpd (fun reg -> regRd32 (mmioOf (int64 gpuPciBar0P)) (reg * 1<regoff>))
+        if sample >= 0 && sample = intelHpdSample && sample <> intelHpdStable then
+            let changed = sample ^^^ intelHpdStable
+            intelHpdStable <- sample
+            for bit = 0 to 2 do
+                if changed &&& (1 <<< bit) <> 0 then
+                    putS "[GPU-INTEL] HPD DDI "
+                    putc (66 + bit)
+                    putS (if sample &&& (1 <<< bit) = 0 then " low\n" else " high\n")
+        intelHpdSample <- sample
 
 let intelLmemBlack () =
     if intelLmemBlackPg = 0L then
@@ -1710,14 +1693,14 @@ let intelPanelInit () =
     if intelBlc >= 0 && intelPanelIsOn () = 1 then intelBacklightInit ()
     intelPsrCheck ()
 
-// Gen9 gates the backlight at 0%; the Gen12 path uses the duty register.
+// HSW/BDW/SKL gate the backlight at 0%; Gen12 uses the duty register.
 let intelSetBrightness (pct: int) =
     if gpuBackend = 6 then
         let regs = mmioOf (int64 gpuPciBar0P)
         let read reg = regRd32 regs (reg * 1<regoff>)
         let write reg value = regWr32 regs (reg * 1<regoff>) value
         match intelPanel with
-        | Some panel when IntelScanout.setGen9Panel panel pct read write delayUs ->
+        | Some panel when IntelScanout.setPchPanel panel pct read write delayUs ->
             gpuBrightnessPct <- pct
             1
         | _ -> 0
