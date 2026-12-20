@@ -186,6 +186,7 @@ FONTS = ('tahoma.ttf', 'tahomabd.ttf', 'Marlett.ttf')
 APPLICATIONS = {
     'base/applications/games/winmine/winmine.exe': BASE + 0x2600000,
     'base/applications/calc/calc.exe': BASE + 0x2800000,
+    'base/applications/clipbrd/clipbrd.exe': BASE + 0x2900000,
     'base/applications/notepad/notepad.exe': BASE + 0x2a00000,
 }
 if os.getenv('NT_PUZZLES') == '1':

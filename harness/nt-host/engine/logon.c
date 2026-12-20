@@ -100,8 +100,9 @@ void WINAPI DesktopMain(void)
     MSG msg;
     BOOL result;
     while ((result = GetMessageW(&msg, NULL, 0, 0)) > 0) {
-        if (msg.message == WM_KEYDOWN && msg.wParam >= VK_F5 && msg.wParam <= VK_F9) {
+        if (msg.message == WM_KEYDOWN && msg.wParam >= VK_F4 && msg.wParam <= VK_F9) {
             static const PCWSTR apps[] = {
+                L"C:\\ReactOS\\System32\\clipbrd.exe",
                 L"C:\\ReactOS\\System32\\winmine.exe",
                 L"C:\\ReactOS\\System32\\calc.exe",
                 L"C:\\ReactOS\\System32\\notepad.exe",
@@ -110,8 +111,8 @@ void WINAPI DesktopMain(void)
             };
             if (!(msg.lParam & (1L << 30))) {
                 WCHAR notes[] = L"notepad.exe D:\\notes.txt";
-                launch(apps[msg.wParam - VK_F5], msg.wParam == VK_F9 ? notes : NULL,
-                       msg.wParam >= VK_F8 ? L"D:\\" : L"C:\\ReactOS\\System32");
+                launch(apps[msg.wParam - VK_F4], msg.wParam == VK_F9 ? notes : NULL,
+                       msg.wParam == VK_F5 || msg.wParam == VK_F6 ? L"C:\\ReactOS\\System32" : L"D:\\");
             }
             continue;
         }

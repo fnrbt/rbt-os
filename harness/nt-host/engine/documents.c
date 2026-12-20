@@ -11,7 +11,10 @@ extern BOOLEAN NTAPI RtlIsNameInExpression(PUNICODE_STRING, PUNICODE_STRING, BOO
 #define DOC_TAG 'coDR'
 #define DOC_COUNT 4
 #define DOC_NAME 64
-#define DOC_BYTES PAGE_SIZE
+/* An 8 KiB value needs at most three 4 KiB hive blocks including
+ * the bin/cell headers. Leave space in the 64 KiB DEFAULT slot for
+ * the registry's own keys and application preferences. */
+#define DOC_BYTES (2 * PAGE_SIZE)
 
 typedef struct {
     FSRTL_COMMON_FCB_HEADER Header;
@@ -19,7 +22,7 @@ typedef struct {
     SHARE_ACCESS Shares;
     UNICODE_STRING Name;
     WCHAR Chars[DOC_NAME];
-    UCHAR Bytes[DOC_BYTES];
+    PUCHAR Bytes;
     BOOLEAN Dirty;
 } DOCUMENT;
 
@@ -32,6 +35,7 @@ typedef struct {
 static PDEVICE_OBJECT drive;
 static ERESOURCE lock;
 static DOCUMENT root, files[DOC_COUNT];
+static UCHAR contents[DOC_COUNT][DOC_BYTES];
 static ULONG count;
 static UNICODE_STRING directory = RTL_CONSTANT_STRING(L"\\Registry\\User\\.Default\\Documents");
 
@@ -64,6 +68,7 @@ static VOID init_file(DOCUMENT *doc, PCUNICODE_STRING name)
     doc->Header.IsFastIoPossible = FastIoIsNotPossible;
     if (name) {
         doc->Header.AllocationSize.QuadPart = DOC_BYTES;
+        doc->Bytes = contents[doc - files];
         RtlInitEmptyUnicodeString(&doc->Name, doc->Chars, sizeof(doc->Chars));
         RtlCopyUnicodeString(&doc->Name, name);
     }
@@ -268,7 +273,7 @@ static NTSTATUS query(PIRP irp, PIO_STACK_LOCATION stack)
 {
     PFILE_OBJECT file = stack->FileObject;
     DOCUMENT *doc = file->FsContext;
-    ULONG attributes = doc == &root ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+    ULONG attributes = doc == &root ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE;
     PVOID buffer = irp->AssociatedIrp.SystemBuffer;
     ULONG size = stack->Parameters.QueryFile.Length;
     switch (stack->Parameters.QueryFile.FileInformationClass) {
@@ -373,7 +378,9 @@ static NTSTATUS enumerate(PIRP irp, PIO_STACK_LOCATION stack)
         if (stack->Parameters.QueryDirectory.Length < used) return STATUS_BUFFER_OVERFLOW;
         RtlZeroMemory(info, offset);
         info->FileIndex = search->Next++;
-        info->FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        /* Newly written files carry ARCHIVE. A zero DOS attribute mask
+         * would also match USER32's exclusive DDL_DIRECTORY filter. */
+        info->FileAttributes = FILE_ATTRIBUTE_ARCHIVE;
         info->AllocationSize = doc->Header.AllocationSize;
         info->EndOfFile = doc->Header.FileSize;
         info->FileNameLength = doc->Name.Length;

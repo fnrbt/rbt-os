@@ -1839,13 +1839,12 @@ let private vcFreeze (vs: KPtr) (v: KPtr) (down: int) =
     if kRd64 vs (VM_STOPPING * 1<bytes>) = 0L then hvVcpuReload v
 
 // Run until the VMM parks this vCPU (or tells it to exit)
-let vcLoop (vs: KPtr) (v: KPtr) =
+let private vcLoop (vs: KPtr) (v: KPtr) shared =
     let i = (int (kRd64 v (VC_ID * 1<bytes>)))
     let hz = vmHz vs
     // A co-scheduled vCPU may be spinning on the guest lock held by a
     // synchronous I/O issuer. Bound a full rotation of up to eight such
     // vCPUs to 2 ms, rather than charging 2 ms per peer per port access.
-    let shared = kRd64 vs (VM_NVCPU * 1<bytes>) > int64 rtOnlineCpus
     let quantum = (hz / (if shared then 4000L else 500L)) * 1L<tsc>
     let la = vmLapic vs i
     let down = (int (kRd64 v (VX_RING * 1<bytes>)))
@@ -1906,7 +1905,7 @@ let vcLoop (vs: KPtr) (v: KPtr) =
 
 type private VcpuBoot =
     { Index: int; Vendor: int64; HostCpu: int; Access: GuestDmaView; Count: int; Hz: int64; Boot: int64
-      Up: int; Down: int; VmId: int64; Flags: int64 }
+      Up: int; Down: int; VmId: int64; Flags: int64; Shared: bool }
 
 let private hvVcpuInitVs (vs: KPtr) (pm: VcpuBoot) =
     kZero vs (VM_PAGES * pageBytes)
@@ -1950,7 +1949,7 @@ let private hvVcpuProc (pm: VcpuBoot) =
             vmResetVcpu vs v i
             hvVcpuResetExitStats v
             if i = 0 then vmEntryRegs v (st &&& 0xFF)
-            vcLoop vs v
+            vcLoop vs v pm.Shared
             kWr32 v VX_FREEZE_REQ 0
             hvVcpuStats vs v
             kWr64 v (VX_RUNSTATE * 1<bytes>) (int64 2)
@@ -2632,7 +2631,7 @@ let vmCheckRamCross (vm: KPtr) =
     ok
 
 // Spawn vCPU proc i (rings first; the proc copies its parameters)
-let vmSpawnVcpu (vm: KPtr) (i: int) (cpu: int) : int =
+let private vmSpawnVcpu (vm: KPtr) (i: int) (cpu: int) shared : int =
     let count = int (kRd64 vm (VM_NVCPU * 1<bytes>))
     let mutable down = 0
     let mutable up = 0
@@ -2645,7 +2644,7 @@ let vmSpawnVcpu (vm: KPtr) (i: int) (cpu: int) : int =
             else
                 Some { Index = i; Vendor = kRd64 vm (VM_VENDOR * 1<bytes>)
                        HostCpu = cpu; Access = int64 worker * 1L<guestdmaview>; Count = count; Hz = kRd64 vm (VM_TSCHZ * 1<bytes>)
-                       Boot = kRd64 vm (VM_BOOTTSC * 1<bytes>); Up = up; Down = down
+                       Boot = kRd64 vm (VM_BOOTTSC * 1<bytes>); Up = up; Down = down; Shared = shared
                        VmId = kRd64 vm (VM_ID * 1<bytes>); Flags = kRd64 vm (VM_FLAGS * 1<bytes>) }) hvVcpuProc
     if identity <> 0L<procidentity> then
         kWr64 vm ((VM_VCPUS + i * 8) * 1<bytes>) (int64 down)
@@ -2883,9 +2882,12 @@ let hvVmmProc (boot: HvBootInput) (placement: int array) (disk: HvDiskPort optio
             if not fbOk then putS "[HV-FB] guest aperture mapping failed\n"
             let mutable spawnOk = fbOk && (not standalone || ((not boot.RingProbe || vmRingProbe ()) && vmCheckRamCross vm)) &&
                                   (not boot.Viommu || vmInitViommu vm desktop (ndPortValid network))
+            // A running sibling must not charge a full slice per emulated
+            // register access while the other guest boots or recovers.
+            let shared = hvConcurrentVcpus boot > rtOnlineCpus
             while i < ncpu && spawnOk do
                 let cpu = placement.[i]
-                let pid = vmSpawnVcpu vm i cpu
+                let pid = vmSpawnVcpu vm i cpu shared
                 putS "[HV] vcpu "
                 putd i
                 putS " pid="

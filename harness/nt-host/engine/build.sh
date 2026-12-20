@@ -146,12 +146,9 @@ SED
    }
 SED
     stage msgqueue.c.new msgqueue.c
-    # Without a shell namespace or COM server, use the upstream classic
-    # dialog for requests that do not ask for Explorer-style controls.
-    dialog="$cache/src/dll/win32/comdlg32/filedlg.c"
-    echo "1f19c7c55329d1b8f5d65b190b9004755f857fa52cfc2673f182491389a9e3ec  $dialog" | sha256sum -c --quiet
-    sed '4709,4710c\    return !(flags \& OFN_EXPLORER);' "$dialog" > filedlg.c.new
+    bash "$here/dialogs.sh" "$cache/src"
     stage filedlg.c.new filedlg.c
+    stage filedlg31.c.new filedlg31.c
     # Attaching changes only the root, not the calling thread's GS.
     sed '13a\extern VOID NTAPI RbtSwapProcessRoot(PKPROCESS, PKPROCESS);
          56i\    extern SIZE_T NTAPI RbtKernelStackSize(BOOLEAN);\n    StackLimit = (PUCHAR)StackBase - RbtKernelStackSize(TRUE);
@@ -180,7 +177,7 @@ SED
         -DSEPARATE_DBG=0 "-DCMAKE_C_FLAGS=-include $PWD/processor.h" "-DCMAKE_PROJECT_REACTOS_INCLUDE=$PWD/platform.cmake"
     targets=(ntoskrnl hal bootvid win32k ftfd framebuf dxg dxgthk smss rbtlogon)
     if [[ ${3:-} == --desktop ]]; then
-        targets+=(kbdus winmine calc notepad comdlg32 shcore)
+        targets+=(kbdus winmine clipbrd calc notepad comdlg32 shcore)
     fi
     ninja -C out -j"${JOBS:-6}" "${targets[@]}"
     if [[ ${3:-} == --desktop && ${NT_PUZZLES:-0} == 1 ]]; then

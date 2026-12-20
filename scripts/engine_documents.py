@@ -2,13 +2,14 @@
 import os
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from engine_windows import INK, blank_ink, overlay, same_ink
 from engine_nt_disks import SECTOR, active_hives, checkpoints
 
 
 NOTES = ('left account', 'right account')
+DRAFTS = ('left note', 'right note')
 TILE = 48
 EDGE = bytes((168, 165, 158)) * (4 * TILE + 4)
 
@@ -58,8 +59,12 @@ class Documents:
             banks = checkpoints(raw, 0, 10 + i)
             region = banks[max(banks)].images[2]
             data = raw[region.start * SECTOR:region.stop * SECTOR]
-            if self.notes and NOTES[i].encode() not in data:
-                raise RuntimeError(f'desktop {i}: note absent from committed DEFAULT')
+            if self.notes:
+                draft = b'\xff\xfe' + ((DRAFTS[i] + '\r\n') * 256 + 'finish').encode('utf-16le')
+                if NOTES[i].encode() not in data or draft not in data:
+                    raise RuntimeError(f'desktop {i}: truncated note or UTF-16 draft absent from DEFAULT')
+                if ('left desktop', 'right desktop')[i].encode('utf-16le') not in data:
+                    raise RuntimeError(f'desktop {i}: clipboard text absent from committed DEFAULT')
             if self.puzzles and (b"SAVEFILE:41:Simon Tatham's Portable Puzzle Collection" not in data or
                                  b'GAME    :7:Fifteen' not in data or b'\nMOVE    :4:M' not in data):
                 raise RuntimeError(f'desktop {i}: saved puzzle or move absent from committed DEFAULT')
@@ -67,6 +72,136 @@ class Documents:
             self.fifteen(i, editor, f'fifteen-{action}-{i}', verify)
         if self.notes:
             self.notepad(i, editor, f'notes-{action}-{i}', verify)
+            self.draft(i, editor, f'draft-{action}-{i}', verify)
+            self.clipboard(i, editor, f'clip-{action}-{i}', verify, restored)
+
+    def open_window(self, i, name, key, app):
+        ui = self.ui
+        old = ui.edit_paper(ui.capture(), i)
+        ui.launch(i, key, app)
+
+        def new_paper(image):
+            box = ui.edit_paper(image, i)
+            if box and box != old and box[3] - box[1] > 275:
+                return box
+
+        return old, ui.witness(name + '-opened', new_paper, 10)
+
+    def close_window(self, i, editor, name, old):
+        ui = self.ui
+        ui.chord('alt', 'f4')
+        ui.witness(name + '-closed', lambda im: ui.edit_paper(im, i) == old and
+                   same_ink(ui.editor_text(im, i).point(INK), editor))
+
+    def file_dialog(self, name, box, filename, verify, viewer=False):
+        ui = self.ui
+        x, y, right, bottom = box
+        # Keep the EDIT caret and scroll bars outside the comparison.
+        area = (x + 10, y + 2, right - 4, bottom - 4)
+        before = ui.capture().crop(area).convert('L')
+        if viewer:
+            ui.chord('alt', 'f')
+            ui.key('o' if verify else 'a')
+        else:
+            ui.chord('ctrl', 'o' if verify else 's')
+
+        def dialog(image):
+            diff = ImageChops.difference(before, image.crop(area).convert('L'))
+            bounds = diff.point(lambda v: 255 if v > 20 else 0).getbbox()
+            if bounds and bounds[2] - bounds[0] >= 405 and bounds[3] - bounds[1] >= 230:
+                return area[0] + bounds[0], area[1] + bounds[1]
+
+        left, top = ui.witness(name + '-dialog', dialog)
+        ui.type_text(filename)
+        if viewer and verify:
+            ui.key('dot')
+            ui.type_text('clp')
+        if not viewer and not verify:
+            # Notepad's own hook populates this custom child. Select
+            # Unicode, not its default UTF-8, and rely on CDN_FILEOK.
+            ui.click((left + 365, top + 250))
+            ui.move(self.park)
+            menu = (left + 190, top + 264, left + 370, top + 327)
+            ui.witness(name + '-encodings', lambda im: sum(im.crop(menu).convert('L').histogram()[:100]) > 1000)
+            ui.click((left + 225, top + 282))
+            ui.move(self.park)
+        start = len(ui.log)
+        ui.key('ret')
+        if viewer and verify:
+            ui.until(name + '-replace-clipboard', lambda: b'Clear contents of the Clipboard?' in ui.log[start:], 5)
+            ui.key('y')
+        elif not verify:
+            # Reusing a disk must ask before overwriting a saved document.
+            prompt = b'File already exists.'
+            ui.witness(name + '-save', lambda im: prompt in ui.log[start:] or not dialog(im))
+            if prompt in ui.log[start:]:
+                ui.key('y')
+        ui.witness(name + '-accepted', lambda im: not dialog(im))
+
+    def draft(self, i, editor, name, verify):
+        ui = self.ui
+        old, box = self.open_window(i, name, 'f7', 'notepad')
+        path = self.path / f'draft-{i}.png'
+        x, _, _, bottom = box
+
+        def tail(image):
+            return image.crop((x, bottom - 54, x + 150, bottom)).convert('L').point(INK)
+
+        if not verify:
+            # Grow the document through actual EDIT and clipboard commands.
+            # The final distinct line is beyond the first mapped page.
+            ui.type_text(DRAFTS[i])
+            ui.key('ret')
+            for _ in range(8):
+                for key in ('a', 'c', 'end', 'v'):
+                    ui.chord('ctrl', key)
+            ui.type_text('finish')
+            ui.pause(.35)
+            last = ui.witness(name + '-end', lambda im: sum(tail(im).getprojection()[0]) > 25 and tail(im))
+            last.save(path)
+            ui.chord('ctrl', 'home')
+            ui.pause(.2)
+        self.file_dialog(name, box, 'draft', verify)
+        if verify:
+            ui.chord('ctrl', 'end')
+            with Image.open(path) as expected:
+                ui.witness(name + '-end', lambda im: same_ink(tail(im), expected))
+        self.close_window(i, editor, name, old)
+        print(f'Notepad {i}: ' + ('reopened' if verify else 'saved') + ' 257-line Unicode D:\\draft.txt', flush=True)
+
+    def clipboard(self, i, editor, name, verify, restored):
+        ui = self.ui
+        path = self.path / f'clipboard-{i}.png'
+        if not verify:
+            editor.save(path)
+            ui.chord('ctrl', 'home')
+            ui.chord('shift', 'end')
+            ui.chord('ctrl', 'c')
+            ui.key('end')
+        old, box = self.open_window(i, name, 'f4', 'clipbrd')
+        self.file_dialog(name, box, 'snapshot', verify, viewer=True)
+        if verify:
+            # No typing of the saved string. Paste the viewer's result into
+            # the live editor, comparing with the original pre-F12 raster.
+            ui.chord('alt', 'tab')
+            ui.editor_ink(i, name + '-editor', lambda ink: same_ink(ink, editor))
+            ui.edit_blank_line(i, name + '-blank')
+            ui.chord('ctrl', 'v')
+            with Image.open(path) as expected:
+                ui.editor_ink(i, name + '-pasted', lambda ink: same_ink(ink, expected), 1)
+            ui.remove_last_line()
+            ui.chord('alt', 'tab')
+            ui.witness(name + '-viewer', lambda im: ui.edit_paper(im, i) == box)
+        start = len(ui.log)
+        ui.key('delete')
+        ui.until(name + '-confirm', lambda: b'Clear contents of the Clipboard?' in ui.log[start:], 5)
+        ui.key('y')
+        ui.witness(name + '-cleared', lambda im: blank_ink(ui.notepad_ink(im, box)))
+        self.close_window(i, editor, name, old)
+        if restored:
+            ui.clipboard_line(i, editor, name + '-reseed', seed=True)
+        print(f'Clipboard Viewer {i}: ' + ('opened and pasted' if verify else 'saved and cleared') +
+              ' D:\\snapshot.clp', flush=True)
 
     def fifteen(self, i, editor, name, verify):
         ui = self.ui
@@ -140,7 +275,13 @@ class Documents:
 
         def paper(image):
             box = ui.edit_paper(image, i)
-            if box and box != old and image.crop(center).convert('L').getextrema() == (255, 255):
+            if not box or box == old:
+                return None
+            # The saved Notepad width changes after each native grip
+            # resize, so the desktop center can straddle its scrollbar.
+            left, top, right, bottom = box
+            if bottom - top > 275 and image.crop((left + 150, top + 80, right - 10,
+                                                  bottom - 10)).convert('L').getextrema() == (255, 255):
                 return box
 
         def create(image):
@@ -176,8 +317,6 @@ class Documents:
             text = ui.witness(name + '-short', lambda im: sum(read(im).getprojection()[0]) > 25 and read(im))
             text.save(path)
             ui.chord('ctrl', 's')
-        ui.chord('alt', 'f4')
-        ui.witness(name + '-closed', lambda im: ui.edit_paper(im, i) == old and
-                   same_ink(ui.editor_text(im, i).point(INK), editor))
+        self.close_window(i, editor, name, old)
         print(f'Notepad {i}: ' + ('mapped and reopened' if verify else 'saved and truncated') +
               ' D:\\notes.txt', flush=True)
