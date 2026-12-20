@@ -107,13 +107,18 @@ case "$MODE" in linux|os|both) ;; *) echo "multi: --mode linux|os|both" >&2; exi
 case "$MACHINE" in q35|pc) ;; *) echo "multi: --machine q35|pc" >&2; exit 2 ;; esac
 (( ${#DEVS[@]} )) || { echo "usage: $0 [--mode linux|os|both] [--machine q35|pc] DEV[:ARG]..." >&2; exit 2; }
 
-RUNS="$(cd "$ROOT/fakegpu/runs" && pwd -P)"
+RUNS="${ROOT:?}/fakegpu/runs"
 RUN="${WORKDIR:-$RUNS/multi-$(date +%m%d-%H%M%S)-$$}"
-mkdir -p "$RUN"; RUN="$(cd "$RUN" && pwd -P)"
+mkdir -p -- "$RUN" || exit 2
+RUN="$(cd -- "$RUN" && pwd -P)" || exit 2
+[[ -n "$RUN" && "$RUN" != / ]] || { echo "multi: unsafe run directory" >&2; exit 2; }
 # provenance: exactly which tree this ran on (baseline + applied sets, or tree id + diff)
 if [[ -n "${B_PROVENANCE:-}" && -r "$B_PROVENANCE" ]]; then cp "$B_PROVENANCE" "$RUN/provenance.txt"
 elif [[ -x "$ROOT/tools/wave/w" ]]; then python3 -I "$ROOT/tools/wave/w" provenance "$ROOT" --out "$RUN/provenance.txt" >/dev/null 2>&1 || true; fi
-export TMPDIR="$RUN/tmp"; mkdir -p "$TMPDIR"
+# Never clean a caller's TMPDIR or a pre-existing directory in a reused run.
+scratch=$(mktemp -d -- "$RUN/tmp.XXXXXXXX") || exit 2
+readonly scratch
+export TMPDIR="$scratch"
 unset DISPLAY WAYLAND_DISPLAY
 MEMORY_SET="${MEMORY:-}"
 MEMORY="${MEMORY:-1024}"
@@ -597,7 +602,7 @@ nfail=0; nrun=0
     elif (( nrun == 0 )); then echo "MULTI: SKIP (no device ran; machine=$MACHINE; $RUN)"
     else echo "MULTI: PASS ($nrun device check(s); machine=$MACHINE; $(( $(date +%s) - T0 ))s; $RUN)"; fi
 } | tee "$RUN/summary.txt"
-rm -rf "$TMPDIR"
+rm -rf -- "${scratch:?}"
 rc=1
 grep -q '^MULTI: PASS' "$RUN/summary.txt" && rc=0
 grep -q '^MULTI: SKIP' "$RUN/summary.txt" && rc=77
