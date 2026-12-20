@@ -4187,7 +4187,7 @@ def parse_int(text):
     return int(text, 0)
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--socket", required=True)
     parser.add_argument("--width", type=int, default=320)
@@ -4238,9 +4238,11 @@ def main():
     parser.add_argument("--trace-jsonl-hash-over", type=parse_int, default=-1)
     parser.add_argument("--dma-snapshot-dir")
     parser.add_argument("--dma-snapshot-max-pages", type=parse_int, default=16384)
-    args = parser.parse_args()
+    return parser.parse_args(argv)
 
-    return VfioUserFakeGpu(args).serve()
+
+def main():
+    return VfioUserFakeGpu(parse_args()).serve()
 
 
 if __name__ == "__main__":

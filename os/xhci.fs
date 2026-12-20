@@ -2825,10 +2825,10 @@ type private Ps2Irq = { Redir: int<regoff>; Vector: int<vector>; Mode: int }
 [<Struct>]
 type Ps2Wiring =
     private { Data: IoPort; Command: IoPort; Eoi: MmioBase; Ioapic: MmioBase
-              Keyboard: Ps2Irq; Mouse: Ps2Irq; Dest: int; Translate: bool; Pointer: bool }
+              Keyboard: Ps2Irq; Mouse: Ps2Irq; Dest: int; Translate: bool; MaxMouseId: int }
 
 type Ps2State =
-    private { Wiring: Ps2Wiring; Present: bool; Xlat: bool; Ring: KPtr; MouseRing: KPtr; MouseBytes: int
+    private { Wiring: Ps2Wiring; Present: bool; Xlat: bool; Ring: KPtr; MouseRing: KPtr; MouseId: int
               mutable RingTail: int; mutable E0: int; mutable F0: int; mutable Skip: int
               mutable MouseTail: int; mutable MouseAt: int; mutable MousePacket: int; mutable MouseButtons: int }
 
@@ -2842,12 +2842,14 @@ let private ps2WaitIn (w: Ps2Wiring) =
     while (ioRd8 w.Command 0<regoff> &&& 2) <> 0 && not (deadlinePassed deadline) do
         ioWait ()
 
-// next byte from the controller, -1 after ~50 ms
-let private ps2ReadTimeout (w: Ps2Wiring) =
-    let deadline = deadlineInMs 50L<ms>
+// Device self-tests after an acknowledged reset can take hundreds of ms.
+let private ps2ReadWithin (w: Ps2Wiring) duration =
+    let deadline = deadlineInMs duration
     while (ioRd8 w.Command 0<regoff> &&& 1) = 0 && not (deadlinePassed deadline) do
         ioWait ()
     if (ioRd8 w.Command 0<regoff> &&& 1) = 0 then -1 else ioRd8 w.Data 0<regoff>
+
+let private ps2ReadTimeout w = ps2ReadWithin w 50L<ms>
 
 let private ps2Cmd (w: Ps2Wiring) (c: int) =
     ps2WaitIn w
@@ -2906,7 +2908,7 @@ let private ps2Probe (w: Ps2Wiring) =
         else
             ps2Cmd w 0xAE                      // enable keyboard port
             let ack = ps2KbdCmd w 0xFF         // reset keyboard
-            let bat = ps2ReadTimeout w
+            let bat = if ack = 0xFA then ps2ReadWithin w 1000L<ms> else -1
             ps2Flush w
             putS "[PS2] kbd reset ack="
             putx16 ack
@@ -2922,29 +2924,48 @@ let private ps2MouseCmd (w: Ps2Wiring) (cmd: int) =
 let private ps2MouseRate (w: Ps2Wiring) (rate: int) =
     ps2MouseCmd w 0xF3 = 0xFA && ps2MouseCmd w rate = 0xFA
 
+let private ps2MouseRates w a b c =
+    ps2MouseRate w a && ps2MouseRate w b && ps2MouseRate w c
+
+// The sample-rate sequences can change framing. Never guess the packet
+// size after a failed command or an unrecognized GETID response.
+let private ps2MouseIdentify w middle =
+    if ps2MouseRates w 200 middle 80 && ps2MouseCmd w 0xF2 = 0xFA then ps2ReadTimeout w
+    else -1
+
+let private ps2MouseProtocol (w: Ps2Wiring) =
+    if w.MaxMouseId = 0 then 0
+    else
+        let wheel = ps2MouseIdentify w 100
+        let id = if wheel = 3 && w.MaxMouseId = 4 then ps2MouseIdentify w 200 else wheel
+        if id = 4 && w.MaxMouseId = 4 then
+            // Explorer 4.0 tilt wheel; restore 100 Hz after the magic rates.
+            if ps2MouseRates w 200 80 40 && ps2MouseRate w 100 then 4 else -1
+        elif (id = 0 || id = 3) && ps2MouseRate w 100 then id
+        else -1
+
 // While querying the auxiliary port, the keyboard cannot interleave bytes.
 let private ps2MouseProbe (w: Ps2Wiring) =
     ps2Cmd w 0xAD
     ps2Cmd w 0xA9
-    let mutable packetBytes = 0
+    let mutable protocol = -1
     if ps2ReadTimeout w = 0 then
         ps2Cmd w 0xA8
-        let ack = ps2MouseCmd w 0xFF
-        if ack = 0xFA then
-            let bat = ps2ReadTimeout w
-            let id = ps2ReadTimeout w
-            if bat = 0xAA && id = 0 then
-                packetBytes <- 3
-                // Sample-rate sequence enables the 4-byte wheel report.
-                if ps2MouseRate w 200 && ps2MouseRate w 100 && ps2MouseRate w 80 && ps2MouseCmd w 0xF2 = 0xFA then
-                    if ps2ReadTimeout w = 3 then packetBytes <- 4
-                if ps2MouseCmd w 0xF4 <> 0xFA then packetBytes <- 0
-    if packetBytes = 0 then ps2Cmd w 0xA7
+        if ps2MouseCmd w 0xFF = 0xFA && ps2ReadWithin w 1000L<ms> = 0xAA && ps2ReadTimeout w = 0 then
+            let id = ps2MouseProtocol w
+            if id >= 0 && ps2MouseCmd w 0xF4 = 0xFA then protocol <- id
+    if protocol < 0 then
+        ps2Cmd w 0xA7
+        ps2Flush w
     ps2Cmd w 0xAE
-    packetBytes
+    protocol
+
+let private ps2PacketBytes id =
+    if id < 0 then 0 elif id = 0 then 3 else 4
 
 // QEMU test knob opt/fsc/ps2: 'r' = keep the controller in raw set 2
-// (software translation), 'p' = no IRQ (polling fallback)
+// (software translation), 'p' = no IRQ (polling fallback). For KVM switches
+// with limited mouse protocols, 'b' caps at bare PS/2, 'i' at IntelliMouse.
 let ps2TestKnob () =
     let key = fwcfgFind "opt/fsc/ps2"
     if key = 0 then 0
@@ -2983,7 +3004,8 @@ let ps2BootWiring pointer =
         { Redir = reg; Vector = vector; Mode = int vector ||| pol ||| trig }
     { Data = ioPortOf 0x60; Command = ioPortOf 0x64; Eoi = regSub lapicMmio 0xB0<regoff>
       Ioapic = baseM; Keyboard = bind 1 0x41<vector>; Mouse = bind 12 0x42<vector>
-      Dest = bspLapicId; Translate = knob <> 0x72; Pointer = pointer }
+      Dest = bspLapicId; Translate = knob <> 0x72
+      MaxMouseId = if not pointer then -1 elif knob = 0x62 then 0 elif knob = 0x69 then 3 else 4 }
 
 let private ps2Route (w: Ps2Wiring) (pin: Ps2Irq) enable =
     let l = ioapicLock ()
@@ -3001,8 +3023,10 @@ let private ps2Route (w: Ps2Wiring) (pin: Ps2Irq) enable =
 
 let ps2Init (w: Ps2Wiring) =
     let present = ps2Probe w = 1
-    let mouseBytes = if present && w.Pointer then ps2MouseProbe w else 0
+    // Finish keyboard command replies before enabling mouse streaming.
     let mode = if present then ps2Configure w w.Translate else -1
+    let mouseId = if present && w.MaxMouseId >= 0 then ps2MouseProbe w else -1
+    let mouseBytes = ps2PacketBytes mouseId
     let ring =
         if mode >= 0 && w.Keyboard.Redir <> 0<regoff> && (mouseBytes = 0 || w.Mouse.Redir <> 0<regoff>) then
             pageAllocK ()
@@ -3015,7 +3039,8 @@ let ps2Init (w: Ps2Wiring) =
         if mouseBytes <> 0 then
             Stubs.idtSetEntry w.Mouse.Vector (ps2BuildIsr w mouseRing)
             ps2Route w w.Mouse true
-        ps2CmdData w 0x60 (mode ||| (if mouseBytes = 0 then 1 else 3))
+        // The auxiliary port was still inhibited when we read mode.
+        ps2CmdData w 0x60 (if mouseBytes = 0 then mode ||| 1 else (mode &&& ~~~0x20) ||| 3)
     let xlat = mode >= 0 && w.Translate
     ps2Present <- if present then 1 else 0
     ps2Xlat <- if xlat then 1 else 0
@@ -3025,9 +3050,9 @@ let ps2Init (w: Ps2Wiring) =
         putS " irq="; putd ps2Irq
         putS " ioapic="; putxL (int64 w.Ioapic); nl ()
         if mouseBytes <> 0 then
-            putS "[PS2] mouse ready packet-bytes="; putd mouseBytes; nl ()
+            putS "[PS2] mouse ready packet-bytes="; putd mouseBytes; putS " id="; putd mouseId; nl ()
     else putS "[PS2] no i8042 keyboard\n"
-    { Wiring = w; Present = present; Xlat = xlat; Ring = ring; MouseRing = mouseRing; MouseBytes = mouseBytes
+    { Wiring = w; Present = present; Xlat = xlat; Ring = ring; MouseRing = mouseRing; MouseId = mouseId
       RingTail = 0; E0 = 0; F0 = 0; Skip = 0; MouseTail = 0; MouseAt = 0; MousePacket = 0; MouseButtons = 0 }
 
 let ps2Ready (s: Ps2State) = s.Present
@@ -3083,16 +3108,29 @@ let private ps2Byte (s: Ps2State) (tx: SendEndpoint) (b: int) =
     else ps2Set1Code s tx b
 
 let private ps2MouseReport (s: Ps2State) (tx: SendEndpoint) (p: int) =
-    let buttons = p &&& 7
     let dx = if p &&& 0x40 <> 0 then 0 else ((p >>> 8) &&& 255) - ((p &&& 0x10) <<< 4)
     let dy = if p &&& 0x80 <> 0 then 0 else ((p &&& 0x20) <<< 3) - ((p >>> 16) &&& 255)
-    let wheel = p >>> 24
+    let z = (p >>> 24) &&& 255
+    let tag = z &&& 0xC0
+    let explorer = s.MouseId = 4
+    // Explorer 4.0 tagged scroll packets have six delta bits and do not
+    // update the side buttons. Ordinary Explorer reports have four bits.
+    let tagged = explorer && (tag = 0x40 || tag = 0x80)
+    let side =
+        if not explorer then 0
+        elif tagged then s.MouseButtons &&& 0x18
+        else (z >>> 1) &&& 0x18
+    let buttons = (p &&& 7) ||| side
+    // Negate the signed delta for evdev (up/right positive).
+    let sign = if not explorer then 0x80 elif tagged then 0x20 else 8
+    let wheel = (z &&& sign) - (z &&& (sign - 1))
+    let axis = if tagged && tag = 0x40 then 6 else 8
     let changed = buttons ^^^ s.MouseButtons
     if dx <> 0 then inputSend tx INPUT_REL 2 0 dx
     if dy <> 0 then inputSend tx INPUT_REL 2 1 dy
-    if wheel <> 0 then inputSend tx INPUT_REL 2 8 wheel
+    if wheel <> 0 then inputSend tx INPUT_REL 2 axis wheel
     let mutable i = 0
-    while i < 3 do
+    while (changed >>> i) <> 0 do
         if (changed >>> i) &&& 1 <> 0 then inputSend tx INPUT_BTN 2 i ((buttons >>> i) &&& 1)
         i <- i + 1
     if dx <> 0 || dy <> 0 || wheel <> 0 || changed <> 0 then inputSend tx INPUT_SYN 2 0 0
@@ -3102,7 +3140,7 @@ let private ps2MouseByte (s: Ps2State) (tx: SendEndpoint) (b: int) =
     if s.MouseAt <> 0 || b &&& 0x08 <> 0 then
         s.MousePacket <- s.MousePacket ||| (b <<< (s.MouseAt * 8))
         s.MouseAt <- s.MouseAt + 1
-        if s.MouseAt = s.MouseBytes then
+        if s.MouseAt = ps2PacketBytes s.MouseId then
             ps2MouseReport s tx s.MousePacket
             s.MouseAt <- 0
             s.MousePacket <- 0
@@ -3116,7 +3154,7 @@ let ps2Service (s: Ps2State) (tx: SendEndpoint) =
             while s.RingTail <> head do
                 ps2Byte s tx (kRd8 s.Ring ((16 + (s.RingTail &&& 255)) * 1<bytes>))
                 s.RingTail <- sx32 (int64 s.RingTail + 1L)
-            if s.MouseBytes <> 0 then
+            if s.MouseId >= 0 then
                 let next = kRd32 s.MouseRing 0<bytes>
                 if sx32 (int64 next - int64 s.MouseTail) > 256 then
                     s.MouseTail <- next
@@ -3131,7 +3169,7 @@ let ps2Service (s: Ps2State) (tx: SendEndpoint) =
             while status &&& 1 <> 0 && g < 64 do
                 let b = ioRd8 s.Wiring.Data 0<regoff>
                 if status &&& 0x20 = 0 then ps2Byte s tx b
-                elif s.MouseBytes <> 0 then ps2MouseByte s tx b
+                elif s.MouseId >= 0 then ps2MouseByte s tx b
                 status <- ioRd8 s.Wiring.Command 0<regoff>
                 g <- g + 1
 

@@ -24,6 +24,7 @@ let mutable ntDevices = 0
 let ndKindName (k: int) =
     if k = ndKindVirtio then putS "virtio"
     elif k = ndKindIgc then putS "igc"
+    elif k = ndKindE1000 then putS "e1000"
     elif k = ndKindRtl8125 then putS "rtl8125"
     elif k = ndKindVmNet then putS "vmnet"
     elif k = ndKindWifi then putS "wifi"
@@ -296,6 +297,7 @@ let ntReadPort () =
     let mutable p = 0
     if ntKind = ndKindRtl8125 then p <- ntReadCfgNum "opt/fsc/nd_port_rtl8125"
     if ntKind = ndKindIgc then p <- ntReadCfgNum "opt/fsc/nd_port_igc"
+    if ntKind = ndKindE1000 then p <- ntReadCfgNum "opt/fsc/nd_port_e1000"
     if ntKind = ndKindVirtio then p <- ntReadCfgNum "opt/fsc/nd_port_virtio"
     if p = 0 then p <- ntReadCfgNum "opt/fsc/nd_port"
     p

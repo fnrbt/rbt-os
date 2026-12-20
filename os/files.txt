@@ -56,6 +56,7 @@ os/input.fs
 # NIC <-> stack interface, ring messages only (track N2)
 os/netdev.fs
 os/gpu_out.fs
+os/intel_scanout.fs
 os/gpu_drv.fs
 fakegpu/regs/intel_regs.fs
 os/font.fs
@@ -95,6 +96,7 @@ os/netsvc.fs
 # RTL8125B 2.5GbE driver + generic netdev test client (track N2)
 fakenic/regs/rtl8125_regs.fs
 os/rtl8125.fs
+os/e1000.fs
 os/vnet.fs
 os/ndtest.fs
 os/gpu_disp.fs
@@ -148,6 +150,7 @@ os/iommu.fs
 os/nvme.fs
 os/ahci.fs
 os/blk.fs
+os/sdhci.fs
 os/fat32.fs
 os/jfs.fs
 os/vfs.fs

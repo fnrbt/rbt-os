@@ -21,10 +21,10 @@ while read -r path rest; do
     [[ -n $path && $path != '#'* ]] || continue
     case $manifest:$path in
         full:*|*:os/rc_attrs.fs|*:os/units.fs|*:os/raw.fs|*:os/addr.fs|*:os/time.fs|*:os/hw.fs|*:os/mem.fs|*:os/stubs.fs|*:os/rt_str.fs|*:os/base.fs|*:os/rt_boot.fs|*:os/page.fs|*:os/dev.fs|*:os/rt.fs|*:os/ipc.fs|*:os/rt_heap.fs|*:os/proc.fs|*:os/addr_k.fs) ;;
-        net:os/kernel.fs|net:os/cpuinfo.fs|net:os/crypto.fs|net:os/scsi.fs|net:os/virtio.fs|net:os/pci.fs|net:os/pci_enum.fs|net:os/ioapic.fs|net:os/acpi_client.fs|net:os/netdev.fs|net:os/net.fs|net:os/udp.fs|net:os/ipv6.fs|net:os/tcp.fs|net:os/netsvc.fs|net:os/rtl8125.fs|net:os/vnet.fs|net:os/ndtest.fs|net:os/igc.fs|net:fakenic/regs/*.fs) ;;
+        net:os/kernel.fs|net:os/cpuinfo.fs|net:os/crypto.fs|net:os/scsi.fs|net:os/virtio.fs|net:os/pci.fs|net:os/pci_enum.fs|net:os/ioapic.fs|net:os/acpi_client.fs|net:os/netdev.fs|net:os/net.fs|net:os/udp.fs|net:os/ipv6.fs|net:os/tcp.fs|net:os/netsvc.fs|net:os/rtl8125.fs|net:os/e1000.fs|net:os/vnet.fs|net:os/ndtest.fs|net:os/igc.fs|net:fakenic/regs/*.fs) ;;
         *)
             case $profile:$path in
-                firmware:os/fwclient.fs|firmware:os/fwsvc.fs|firmware:os/bdev.fs|firmware:os/block_cache.fs|firmware:os/vtd.fs|firmware:os/amdvi.fs|firmware:os/iommu.fs|firmware:os/nvme.fs|firmware:os/ahci.fs|firmware:os/fat32.fs|firmware:os/jfs.fs|firmware:os/vfs.fs|firmware:os/storage.fs|firmware:os/wifi.fs|firmware:os/wlan.fs|firmware:os/wpa.fs|firmware:os/iwl.fs|firmware:os/mt7922.fs|firmware:os/wifitest.fs) ;;
+                firmware:os/fwclient.fs|firmware:os/fwsvc.fs|firmware:os/bdev.fs|firmware:os/block_cache.fs|firmware:os/vtd.fs|firmware:os/amdvi.fs|firmware:os/iommu.fs|firmware:os/nvme.fs|firmware:os/ahci.fs|firmware:os/sdhci.fs|firmware:os/fat32.fs|firmware:os/jfs.fs|firmware:os/vfs.fs|firmware:os/storage.fs|firmware:os/wifi.fs|firmware:os/wlan.fs|firmware:os/wpa.fs|firmware:os/iwl.fs|firmware:os/mt7922.fs|firmware:os/wifitest.fs) ;;
                 *) continue ;;
             esac ;;
     esac

@@ -975,6 +975,7 @@ let network =
     netBoot 0 false None
 #endif
 let vnetRestart = vnetBoot network.vnet network.vnetReplacement
+e1000Boot network.e1000
 #if !NETWORK_PROBE
 rtlBoot network.rtl bootAcpi.Rtl
 igcBoot network.igc bootAcpi.Igc
@@ -1137,7 +1138,7 @@ while si < 4 do
 
 // --- PS/2 keyboard, console input, graphics controls and power fallback ---
 let conPid =
-    conStart (ps2BootWiring desktopInput) ps2Input.Tx consoleInputs graphics.Console
+    conStart (ps2BootWiring (desktopInput || fwcfgFind "opt/fsc/ps2-mouse" <> 0)) ps2Input.Tx consoleInputs graphics.Console
         bootAcpi.Console bootAcpi.ConsoleReady (Some acpiPowerHw)
 putS "[CON] console pid="
 putd (int conPid)

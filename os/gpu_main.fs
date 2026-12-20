@@ -197,7 +197,9 @@ let private gfxAfterBind demoA demoB =
 
 // Bind the backend gpuDetect picked (direct calls, no registration closures).
 let private gpuBindDetected audio =
-    if gpuBackend = 2 then mdBind audio
+    if gpuBackend = 2 then
+        let gen = IntelScanout.generation gpuPciDid
+        if gen = 12 then mdBind audio else intelBindScanout gen
     elif gpuBackend = 3 then amdGpuBind ()
     elif gpuBackend = 1 then virtioGpuBind ()
     elif gpuBackend = 4 then swGpuBind ()
@@ -707,7 +709,7 @@ let private gpuDisplayRoot () =
         if vendor = 0x1AF4 && device = 0x1110 then shared <- pciEntBdf i :: shared
         if (pciClassOf i >>> 16) = 3 then
             let bdf = pciEntBdf i
-            if vendor = 0x8086 && not aperture then
+            if vendor = 0x8086 && not aperture && IntelScanout.generation device <> 0 then
                 intelAperInit bdf
                 aperture <- true
             displays <- { Bdf = bdf; Vendor = vendor; Device = device; Revision = pciRevOf i } :: displays

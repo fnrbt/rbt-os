@@ -356,6 +356,7 @@ let gfxDemoSubtitle (x: int) =
     let s =
         if gpuBackend = 2 then "- Intel display takeover, double-buffered, dirty-rect present"
         elif gpuBackend = 1 then "- virtio-gpu 2D, dirty-rect transfer + flush"
+        elif gpuBackend = 6 then "- Intel primary plane, firmware mode, linear aperture"
         elif gpuBackend = 4 then "- UEFI GOP framebuffer (bochs/std VGA)"
         else "- framebuffer"
     let _ = gfxText x 8 s 0x90C8FF 0x101828

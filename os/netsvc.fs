@@ -595,6 +595,7 @@ type NetWiring = {
     vnetReplacement: NdPort
     rtl: NdPort
     igc: NdPort
+    e1000: NdPort
     iwl: NdPort
     mt: NdPort
     guests: NdPort[]
@@ -616,6 +617,7 @@ let netBoot guestCount concurrent (forward: (int * NdForward) option) =
     let struct (vnetReplacement, vnetReplacementReg) = ndPortCreate ndKindVirtio -1
     let struct (rtl, rtlReg) = ndPortCreate ndKindRtl8125 -1
     let struct (igc, igcReg) = ndPortCreate ndKindIgc -1
+    let struct (e1000, e1000Reg) = ndPortCreate ndKindE1000 -1
     let struct (iwl, iwlReg) = ndPortCreate ndKindWifi -1
     let struct (mt, mtReg) = ndPortCreate ndKindWifi -1
     let guests = Array.zeroCreate<NdPort> guestCount
@@ -626,7 +628,7 @@ let netBoot guestCount concurrent (forward: (int * NdForward) option) =
     let struct (_, _, hvTest1, hvSession1) = netEndpointCreate 32 64 1
     let struct (_, _, probe, probeSession) = netEndpointCreate 32 64 -1
     let struct (_, _, probeWitness, probeWitnessSession) = netEndpointCreate 32 64 -1
-    let fixedPorts = [| uplink; vnetReplacementReg; rtlReg; igcReg; iwlReg; mtReg; dummyReg |]
+    let fixedPorts = [| uplink; vnetReplacementReg; rtlReg; igcReg; e1000Reg; iwlReg; mtReg; dummyReg |]
     let registrations = Array.init (fixedPorts.Length + guestCount) (fun i ->
         if i < fixedPorts.Length then fixedPorts.[i]
         else
@@ -648,6 +650,6 @@ let netBoot guestCount concurrent (forward: (int * NdForward) option) =
         else Some (Option.isSome forward, rs, ss)) netProc
     if int64 p = 0L then kernelPanic "network provider wiring"
     putS "[NET] stack pid="; putd (int (procIdentityPid p)); nl ()
-    { vnet = vnet; vnetReplacement = vnetReplacement; rtl = rtl; igc = igc; iwl = iwl; mt = mt
+    { vnet = vnet; vnetReplacement = vnetReplacement; rtl = rtl; igc = igc; e1000 = e1000; iwl = iwl; mt = mt
       guests = guests; dummy = dummy; test = test; wifi = wifi; hvTest0 = hvTest0; hvTest1 = hvTest1
       probe = probe; probeWitness = probeWitness }

@@ -2,7 +2,8 @@
 module GpuIntel
 
 // ============================================================================
-// Intel Gen9/Gen12 display backend: "takeover" driver.
+// Intel Gen12 display backend: "takeover" driver. Earlier generations
+// use intelBindScanout below, without programming the display engine.
 //
 // The firmware (UEFI GOP) leaves pipe/transcoder/PLL/DDI running.  We do NOT
 // modeset.  We only:
@@ -133,12 +134,6 @@ let intelPutxL (v: int64) =
 let intelTsc () : int64 = int64 (cycles ())
 
 let intelDelay (duration: int64<us>) = spinUs duration
-
-// Gen9 (SKL/KBL/CFL/CML/GLK) by device-id high byte; everything else Gen12.
-let intelGuessGen (did: int) =
-    let hi = (did >>> 8) &&& 0xFF
-    if hi = 0x19 || hi = 0x59 || hi = 0x3E || hi = 0x9B || hi = 0x87 || hi = 0x31 then 9
-    else 12
 
 // Display version 13 (XE_LPD): ADL-P / ADL-N / RPL-P / RPL-U device IDs
 // (i915 INTEL_ADLP_IDS, INTEL_ADLN_IDS, INTEL_RPLP_IDS, INTEL_RPLU_IDS).
@@ -596,6 +591,50 @@ let intelAperInit (bdf: Bdf) =
     putd (int (int64 size / 0x100000L))
     if int64 intelAper = 0L then putS "MiB: unusable, stolen accessed directly\n"
     else putS "MiB: mapped WC\n"
+
+// BAR2 is the CPU view of the GGTT, not a physical memory address from a
+// PTE. Keep the firmware mapping, including its pitch and any padding.
+let intelBindScanout gen =
+    let bdf = bdfOf gpuPciBus gpuPciDev gpuPciFunc
+    let gop = gpuFbK ()
+    let regsBar = pciBarOf bdf 0
+    let matches = kIsNull gop || intelIsAper gop = 1
+    if matches && intelHasAper () = 1 && barPhys (pciBarOf bdf 2) = paddrOf (int64 intelAper) &&
+       barIsMem regsBar && barBytes regsBar >= 0x80000L<bytes> &&
+       int64 gpuPciBar0P <> 0L && pciRd16 bdf 4<regoff> &&& 2 <> 0 &&
+       pageMapIdentityRangeP gpuPciBar0P 0x80000 = 1 then
+        let regs = mmioOf (int64 gpuPciBar0P)
+        let read reg = regRd32 regs (reg * 1<regoff>)
+        let mutable pipe = 0
+        let count = if gen < 7 then 2 else 3
+        while pipe < count && gpuReady = 0 do
+            match IntelScanout.readPlane gpuPciDid gen pipe intelAperBytes read with
+            | Some (struct (surface, w, h, pitch)) ->
+                let fb = kAdd intelAper (surface * 1<bytes>)
+                if kIsNull gop || (gop = fb && gpuFbWidth = w && gpuFbHeight = h && gpuFbStride = pitch) then
+                    gpuSetFb fb
+                    gpuFbWidth <- w
+                    gpuFbHeight <- h
+                    gpuFbStride <- pitch
+                    gpuBackend <- 6
+                    gpuReady <- 1
+                    putS "[GPU-INTEL] aperture gen="
+                    putd gen
+                    putS " pipe="
+                    putd pipe
+                    putS " mode="
+                    putd w
+                    putc 120
+                    putd h
+                    putS " pitch="
+                    putd pitch
+                    nl ()
+            | None -> ()
+            pipe <- pipe + 1
+    if gpuReady = 0 then
+        gpuBackend <- 0
+        if not (kIsNull gop) then gpuReady <- 1
+        putS "[GPU-INTEL] no compatible primary; leaving firmware display unchanged\n"
 
 let intelLmemBlack () =
     if intelLmemBlackPg = 0L then
@@ -1960,7 +1999,7 @@ let intelProbeMem () =
         intelReserveStolen ()
 
 let intelProbe () =
-    intelGen <- intelGuessGen gpuPciDid
+    intelGen <- IntelScanout.generation gpuPciDid
     intelDisplayVer <- if intelGen < 12 then intelGen elif intelIsDisplay13Id gpuPciDid = 1 || intelIsDgfx = 1 then 13 else 12
     putS "[GPU-INTEL] display version "
     putd intelDisplayVer

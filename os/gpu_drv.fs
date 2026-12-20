@@ -334,7 +334,7 @@ let mutable gpuPciDid = 0
 let mutable gpuPciRevision = 0
 [<PerProc>]
 let mutable gpuPciBar0P : PAddr = paddrOf 0L
-let mutable gpuBackend = 0  // 0=none, 1=virtio, 2=intel, 3=amd, 4=bga, 5=ivshmem-fake
+let mutable gpuBackend = 0  // 0=none/GOP, 1=virtio, 2=intel, 3=amd, 4=bga, 5=ivshmem-fake, 6=Intel aperture
 
 // BAR as a 64-bit physical address (I/O BARs: the port number).
 let gpuReadBarP (bus: int) (dev: int) (func: int) (barIdx: int) : PAddr =
@@ -409,7 +409,7 @@ let gpuTryBindDisplayFakeAt (bus: int) (dev: int) (func: int) =
 
 
 let gpuDetectPriority (vid: int) (did: int) =
-    if vid = 0x8086 then 10
+    if vid = 0x8086 && IntelScanout.generation did <> 0 then 10
     elif vid = 0x1002 then 8
     elif vid = 0x1AF4 && did = 0x1050 then 5
     elif vid = 0x1234 && did = 0x1111 then 2
@@ -456,7 +456,10 @@ let gpuDetect (displays: DisplayFunction list) =
         putxL (int64 gpuPciBar0P)
         nl ()
     else
-        putS "[GPU] No display controller\n"
+        if not (kIsNull (gpuFbK ())) then
+            gpuReady <- 1
+            putS "[GPU] keeping firmware scanout\n"
+        else putS "[GPU] No supported display controller\n"
 
 // Console log tail (the GPU proc draws the kernel log ring into the console
 // band; gfx.fs renders, gpu_comp.fs drives).  Here so gfx.fs can use them.

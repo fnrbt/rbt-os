@@ -1103,8 +1103,10 @@ let storageScanAll () =
     let n0 = bdevCount
     let mutable d = 0
     while d < n0 do
-        if bdevKind d = BDEV_NVME || bdevKind d = BDEV_AHCI then
+        let kind = bdevKind d
+        if kind = BDEV_NVME || kind = BDEV_AHCI || kind = BDEV_SDHCI then
             let n = bdevScanDisk d reply
+            if kind = BDEV_SDHCI then sdhciCheck d reply
             putS "[STOR] bdev"
             putd d
             putS " partitions="
@@ -1352,6 +1354,7 @@ let storageInitOutWired (reserved: bool) (out: int) (scan: SendEndpoint) (firmwa
     if (nvmeProfile && nn <> nvmes.Length) || (ahciProfile && na <> ahcis.Length) then
         kernelPanic "storage: IOMMU requester failed to start"
     if isolation then storageDmaIsolation nc ac.[0]
+    if not (reserved || nvmeProfile || ahciProfile) then sdhciInit ()
     putS "[STOR] nvme="
     putd nn
     putS " ahci="

@@ -77,6 +77,8 @@ let BDEV_AHCI = 2
 let BDEV_VIRTIO = 3      // virtio-blk (reserved; still on its own path)
 let BDEV_SCSI = 4        // virtio-scsi disk, os/blk.fs scsiBlkProc
 let BDEV_USB = 5         // USB mass storage (BOT), os/blk.fs usbBlkProc
+let BDEV_SDHCI = 6
+let BDEV_READ_ONLY = 2   // bit 0 is the volatile write cache flag
 
 let bdevEnt (d: int) : KPtr = kAdd bdevTab (d * bdevEntSize * 1<bytes>)
 
@@ -249,6 +251,11 @@ let partLen (i: int) = int (partLen64 i)
 let partKind (i: int) = int (kRd64 (partEnt i) 24<bytes>)
 let partWritable (i: int) = int (kRd64 (partEnt i) 32<bytes>)
 
+// Writes are allowed only to partitions we created: FSCTEST-* (tests) and
+// FSCVM-* (VM disks, created host-side on an image).
+let partWritableKind (k: int) =
+    if k = PART_TEST_FAT || k = PART_TEST_JFS || k = PART_TEST_RAW || k = PART_VM then 1 else 0
+
 let partAddLocked (dev: int) (start: int64) (len: int64) (kind: int) (wr: int) (idx: int) =
     if kIsNull partTab then
         let p = pageAllocK ()
@@ -258,6 +265,11 @@ let partAddLocked (dev: int) (start: int64) (len: int64) (kind: int) (wr: int) (
     if kIsNull partTab || partCount >= partMax then -1
     else
         let e = partEnt partCount
+        // Removable media labels cannot grant write access or nominate a
+        // read-only device as a scratch disk or writable VM backing.
+        let readOnly = int (kRd64 (bdevEnt dev) 64<bytes>) &&& BDEV_READ_ONLY <> 0
+        let kind = if readOnly && partWritableKind kind = 1 then PART_OTHER else kind
+        let wr = if readOnly then 0 else wr
         kWr64 e 0<bytes> (int64 dev)
         kWr64 e 8<bytes> start
         kWr64 e 16<bytes> len
@@ -355,14 +367,6 @@ let gptClassify (ent: KPtr) =
     elif gptIsEsp ent = 1 then PART_ESP
     elif gptIsBasicData ent = 1 then PART_DATA
     else PART_OTHER
-
-let partIsTestKind (k: int) =
-    if k = PART_TEST_FAT || k = PART_TEST_JFS || k = PART_TEST_RAW then 1 else 0
-
-// Writes are allowed only to partitions we created: FSCTEST-* (tests) and
-// FSCVM-* (VM disks, created host-side on an image)
-let partWritableKind (k: int) =
-    if partIsTestKind k = 1 || k = PART_VM then 1 else 0
 
 // Record partition pi's GPT name (UTF-16LE, up to 36 chars) as ASCII
 let partSetName (pi: int) (name16: KPtr) =
