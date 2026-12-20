@@ -78,13 +78,28 @@ extern NTSTATUS RbtProtectImage(PMMVAD, ULONG_PTR, ULONG_PTR, ULONG, PULONG);
 1303,1319c\
     /* No hardware MDL walk. Keep the native probes, rundown, process\
        attaches and bounded pool transfer for all copy sizes. */
-1500i\
-    /* Section commitment is authoritative in the prototype array.\
-       RBT owns hardware entries; never walk the Windows recursive map. */\
-    if (Vad->ControlArea && Vad->u.VadFlags.VadType == VadNone && !Vad->u.VadFlags.PrivateMemory)\
-        goto QueryPrototype;
-1617i\
-QueryPrototype:
+1483,1616c\
+    /* VirtualQuery must inspect the same section prototypes and private\
+       leaves as commit and fault; RBT owns the hardware page tables. */\
+    extern ULONG RbtImageProtection(PMMVAD, ULONG_PTR);\
+    PMMPTE ProtoPte;\
+    MMPTE TempProtoPte;\
+    ULONG State = MEM_RESERVE, Protect = 0;\
+    BOOLEAN DemandZeroPte = TRUE;\
+    *NextVa = (PUCHAR)Va + PAGE_SIZE;\
+    if (Vad->u.VadFlags.VadType == VadImageMap) {\
+        *ReturnedProtect = RbtImageProtection(Vad, (ULONG_PTR)Va);\
+        return *ReturnedProtect ? MEM_COMMIT : MEM_RESERVE;\
+    }\
+    if (Vad->u.VadFlags.PrivateMemory) {\
+        PMMPTE leaf = RbtLeaf(Vad, (ULONG_PTR)Va);\
+        if (leaf) {\
+            *ReturnedProtect = leaf->u.Hard.Valid ? PAGE_READWRITE :\
+                               leaf->u.Long ? MmProtectToValue[leaf->u.Soft.Protection] : 0;\
+            return leaf->u.Long ? MEM_COMMIT : MEM_RESERVE;\
+        }\
+    }
+1927d
 2170,2172d;2174d
 2251i\
     if (Vad->u.VadFlags.VadType == VadImageMap) {\

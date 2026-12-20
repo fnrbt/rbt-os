@@ -239,6 +239,32 @@ NTSTATUS RbtProtectImage(PMMVAD vad, ULONG_PTR start, ULONG_PTR end, ULONG acces
     return STATUS_SUCCESS;
 }
 
+/* The projected image has no Windows hardware PTEs. Derive VirtualQuery's
+ * per-page protection from its admitted PE, including Ldr's IAT write window. */
+ULONG RbtImageProtection(PMMVAD vad, ULONG_PTR address)
+{
+    ULONG_PTR base = vad->StartingVpn << PAGE_SHIFT;
+    ULONG_PTR offset = address - base;
+    PIMAGE_NT_HEADERS nt = RtlImageNtHeader((PVOID)base);
+    if (offset < nt->OptionalHeader.SizeOfHeaders) return PAGE_READONLY;
+    PIMAGE_DATA_DIRECTORY iat = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT];
+    if (iat->Size && offset >= PAGE_ROUND_DOWN(iat->VirtualAddress) &&
+        offset < iat->VirtualAddress + iat->Size) {
+        IMAGE_VIEW *image = mapped_image(client_images(PsGetCurrentProcess(), FALSE), vad);
+        if (image && image->writable) return PAGE_READWRITE;
+    }
+    PIMAGE_SECTION_HEADER section = IMAGE_FIRST_SECTION(nt);
+    for (ULONG i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section) {
+        if (offset < section->VirtualAddress) break;
+        if (offset - section->VirtualAddress >= max(section->Misc.VirtualSize, section->SizeOfRawData))
+            continue;
+        if (section->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) break;
+        if (section->Characteristics & IMAGE_SCN_MEM_EXECUTE) return PAGE_EXECUTE_READ;
+        return (section->Characteristics & IMAGE_SCN_MEM_WRITE) ? PAGE_READWRITE : PAGE_READONLY;
+    }
+    return 0;
+}
+
 static BOOLEAN bind_image(IMAGE_GRANT *image, PHANDLE handle)
 {
     PIMAGE_NT_HEADERS nt = RtlImageNtHeader(image->base);

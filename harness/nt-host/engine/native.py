@@ -1,5 +1,6 @@
 """Pack the upstream native child against this executive's mapped NTDLL."""
 
+import os
 from pathlib import Path
 from shutil import copyfile
 import struct
@@ -187,6 +188,8 @@ APPLICATIONS = {
     'base/applications/calc/calc.exe': BASE + 0x2800000,
     'base/applications/notepad/notepad.exe': BASE + 0x2a00000,
 }
+if os.getenv('NT_PUZZLES') == '1':
+    APPLICATIONS['fifteen.exe'] = BASE + 0x3e00000
 
 
 def _stage_gui(out, stage, session_image, desktop_out):
@@ -255,7 +258,11 @@ def _stage_gui(out, stage, session_image, desktop_out):
             artifacts += (name,)
         for path, address in APPLICATIONS.items():
             name = Path(path).name
-            subprocess.run(['llvm-objcopy', '--strip-debug', desktop_out / path, stage / name], check=True)
+            if name == 'fifteen.exe':
+                # This is the independent MinGW linker's output, byte for byte.
+                copyfile(desktop_out / path, stage / name)
+            else:
+                subprocess.run(['llvm-objcopy', '--strip-debug', desktop_out / path, stage / name], check=True)
             placements[name] = address
             roots += (name,)
             artifacts += (name,)

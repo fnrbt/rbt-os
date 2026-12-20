@@ -1,39 +1,87 @@
 [<AutoOpen>]
 module NtServices
 
-type DesktopF12 = Released | GuestKey | RestartKey
+type DesktopKey = Released | GuestKey | RestartKey
+type DesktopExit = Active | Closing | GracefulRestart | ForceRestart | DisplayLost
 
 type DesktopScreen = {
     Client: RawSurface.Client
-    mutable F12: DesktopF12
-    mutable Restart: bool
+    mutable F11: DesktopKey
+    mutable F12: DesktopKey
+    mutable Exit: DesktopExit
+    Pending: int[]
+    mutable Head: int
+    mutable Count: int
 }
 
-let desktopScreen client = { Client = client; F12 = Released; Restart = false }
+let desktopScreen client =
+    let queue = Array.zeroCreate 128
+    let focused = RawSurface.takeInitialFocus client
+    if focused then queue.[0] <- 0x05000001
+    { Client = client; F11 = Released; F12 = Released; Exit = Active
+      Pending = queue; Head = 0; Count = if focused then 1 else 0 }
 
-// Bind F12 on the first make, not on repeats or break: PS/2 repeats are
-// another make and the user can release the modifier first. Only a complete
-// plain press in one focused desktop requests its graceful close and restart.
-let desktopPoll (display: DesktopScreen) =
-    let input = RawSurface.poll display.Client
-    match input.Scalar with
-    | 0x01010058 | 0x01020058 ->
-        if input.Scalar = 0x01010058 && display.F12 = Released then
-            display.F12 <- if input.Mods = 0 then RestartKey else GuestKey
-        if display.F12 = GuestKey then input.Scalar else 0
-    | 0x01000058 ->
-        let owner = display.F12
-        display.F12 <- Released
-        match owner with
-        | GuestKey -> input.Scalar
-        | Released -> 0
-        | RestartKey ->
-            display.Restart <- true
+// Bind on first make, not repeats or break. Releasing the modifier first
+// must not turn a guest chord into a host command. Focus loss cancels both.
+let private desktopInput (display: DesktopScreen) (input: RawSurface.RawInput) =
+    let word = input.Scalar
+    match word with
+    | 0x01010057 | 0x01020057 | 0x01000057
+    | 0x01010058 | 0x01020058 | 0x01000058 ->
+        let force = word &&& 0xffff = 0x57
+        let key = if force then display.F11 else display.F12
+        let edge = (word >>> 16) &&& 3
+        let owner =
+            if edge = 1 && key = Released then
+                if input.Mods = 0 then RestartKey else GuestKey
+            else key
+        let next = if edge = 0 then Released else owner
+        if force then display.F11 <- next else display.F12 <- next
+        if owner = GuestKey then word
+        elif owner <> RestartKey || edge <> 0 then 0
+        elif force then
+            // This key never crosses the guest ABI, not even as CLOSE.
+            display.Exit <- ForceRestart
+            0
+        else
+            display.Exit <- GracefulRestart
             0x06000000
     | 0x05000000 ->
+        display.F11 <- Released
         display.F12 <- Released
-        input.Scalar
-    | _ -> input.Scalar
+        word
+    | 0x06000000 ->
+        display.Exit <- Closing
+        word
+    | -1 ->
+        display.Exit <- DisplayLost
+        0
+    | _ -> word
+
+// Multiplex the display with pager requests so F11 also stops an engine
+// which isn't polling. Keep guest events in order; apply backpressure
+// rather than dropping key releases or looking past a close.
+let desktopInputReady = -3
+
+let desktopRequests (display: DesktopScreen) requests =
+    let input = RawSurface.inputEvent display.Client (fun event ->
+        let word = desktopInput display event
+        if word <> 0 then
+            display.Pending.[(display.Head + display.Count) % display.Pending.Length] <- word
+            display.Count <- display.Count + 1
+        desktopInputReady)
+    Choose (requests, input)
+
+let desktopWatching (display: DesktopScreen) =
+    display.Exit = Active && display.Count < display.Pending.Length
+
+let desktopPoll (display: DesktopScreen) =
+    if display.Count = 0 then desktopInput display (RawSurface.poll display.Client)
+    else
+        let word = display.Pending.[display.Head]
+        display.Head <- (display.Head + 1) % display.Pending.Length
+        display.Count <- display.Count - 1
+        word
 
 type DesktopDisk = {
     Capacity: int64

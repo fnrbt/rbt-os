@@ -4,17 +4,20 @@
 #define MODULE_INVOLVED_IN_ARM3
 #include <mm/ARM3/miarm.h>
 #include "volume.h"
+#include "documents.h"
 
 NTSTATUS NTAPI RbtCreateDataSection(PVOID *result, ACCESS_MASK access,
                                    POBJECT_ATTRIBUTES attrs, PLARGE_INTEGER maximum,
                                    ULONG protection, ULONG allocation, PFILE_OBJECT file)
 {
     const RBT_FILE *grant = RbtDataFile(file);
-    if (!grant) return STATUS_INVALID_FILE_FOR_SECTION;
+    ULONG length;
+    if (grant) length = grant->Length;
+    else if (!RbtDocumentSize(file, &length)) return STATUS_INVALID_FILE_FOR_SECTION;
+    if (!length) return STATUS_MAPPED_FILE_SIZE_ZERO;
     if ((allocation & ~SEC_NO_CHANGE) != SEC_COMMIT) return STATUS_INVALID_PARAMETER_6;
     if (protection != PAGE_READONLY) return STATUS_INVALID_PAGE_PROTECTION;
 
-    ULONG length = grant->Length;
     if (maximum && maximum->QuadPart) {
         if (maximum->QuadPart < 0) return STATUS_INVALID_PARAMETER_4;
         if (maximum->QuadPart > length) return STATUS_SECTION_NOT_EXTENDED;
@@ -36,7 +39,8 @@ NTSTATUS NTAPI RbtCreateDataSection(PVOID *result, ACCESS_MASK access,
     if (NT_SUCCESS(status)) {
         LARGE_INTEGER offset = {0};
         IO_STATUS_BLOCK iosb;
-        status = RbtReadImage(file, &offset, view, length, &iosb);
+        status = grant ? RbtReadImage(file, &offset, view, length, &iosb) :
+                         RbtReadDocument(file, view, length, &iosb);
         if (NT_SUCCESS(status)) {
             if (iosb.Information == length)
                 RtlZeroMemory((PUCHAR)view + length, viewSize - length);

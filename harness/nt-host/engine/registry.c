@@ -1,5 +1,6 @@
 #include <ntoskrnl.h>
 #include "hive.h"
+#include "documents.h"
 
 extern BOOLEAN NTAPI CmpLinkKeyToHive(PCWSTR, PCWSTR);
 
@@ -270,8 +271,10 @@ BOOLEAN NTAPI RbtSaveHives(VOID)
 {
     if (!hive_granted) return TRUE;
     ULONG generation = loaded_generation + 1;
-    NTSTATUS status = RbtCheckRegistry(boot_identity) ?
-        RbtWriteHiveSet(boot_identity, generation, persistent_hives) : STATUS_DATA_ERROR;
+    NTSTATUS status = RbtSaveDocuments();
+    if (NT_SUCCESS(status))
+        status = RbtCheckRegistry(boot_identity) ?
+            RbtWriteHiveSet(boot_identity, generation, persistent_hives) : STATUS_DATA_ERROR;
     if (!NT_SUCCESS(status)) {
         DbgPrint("RBT hive save failed generation=%lu identity=%lu: 0x%08lx\n",
                  generation, boot_identity, (ULONG)status);

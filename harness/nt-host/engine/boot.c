@@ -25,6 +25,7 @@ extern BOOLEAN NTAPI RbtCreateChild(HANDLE, PHANDLE, BOOLEAN);
 #include "volume.h"
 #include "input.h"
 #include "disk.h"
+#include "documents.h"
 extern BOOLEAN NTAPI RbtFontSettings(VOID);
 extern BOOLEAN NTAPI RbtServerRan(HANDLE, BOOLEAN);
 extern BOOLEAN NTAPI RbtCheckServer(HANDLE);
@@ -146,6 +147,7 @@ VOID NTAPI RbtPhaseOne(PVOID context)
     CLIENT_ID id[2];
     BOOLEAN csr = RBT_BOOT_MEDIA->Count != 0;
     if (csr && !RbtStartVolume(RBT_BOOT_MEDIA)) exit_instance(78);
+    if (RBT_DESKTOP_BOOT && !RbtStartDocuments()) exit_instance(104);
     BOOLEAN gui = RBT_BOOT_MEDIA->Count > 2;
     ULONG width = identity & 1 ? 800 : 1024, height = identity & 1 ? 600 : 768;
     PDEVICE_OBJECT display = NULL;

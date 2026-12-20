@@ -146,6 +146,12 @@ SED
    }
 SED
     stage msgqueue.c.new msgqueue.c
+    # Without a shell namespace or COM server, use the upstream classic
+    # dialog for requests that do not ask for Explorer-style controls.
+    dialog="$cache/src/dll/win32/comdlg32/filedlg.c"
+    echo "1f19c7c55329d1b8f5d65b190b9004755f857fa52cfc2673f182491389a9e3ec  $dialog" | sha256sum -c --quiet
+    sed '4709,4710c\    return !(flags \& OFN_EXPLORER);' "$dialog" > filedlg.c.new
+    stage filedlg.c.new filedlg.c
     # Attaching changes only the root, not the calling thread's GS.
     sed '13a\extern VOID NTAPI RbtSwapProcessRoot(PKPROCESS, PKPROCESS);
          56i\    extern SIZE_T NTAPI RbtKernelStackSize(BOOLEAN);\n    StackLimit = (PUCHAR)StackBase - RbtKernelStackSize(TRUE);
@@ -166,7 +172,7 @@ SED
     done
     for unit in boot.c pool.c loader.c registry.c hive.c hive.h processor.h platform.cmake projection.c projection.h proof.c \
                 graphics.c client.c io.c stacks.c roots.c workers.c child.c nls.c parameters.c interrupts.c \
-                video.c video_settings.c video_probe.c volume.c volume.h disk.c disk.h input.c input.h logon.c; do
+                video.c video_settings.c video_probe.c volume.c volume.h documents.c documents.h disk.c disk.h input.c input.h logon.c; do
         stage "$here/$unit" "$unit"
     done
     cmake -G Ninja -S "$cache/src" -B out -DCMAKE_TOOLCHAIN_FILE="$cache/src/toolchain-gcc.cmake" \
@@ -177,5 +183,8 @@ SED
         targets+=(kbdus winmine calc notepad comdlg32 shcore)
     fi
     ninja -C out -j"${JOBS:-6}" "${targets[@]}"
+    if [[ ${3:-} == --desktop && ${NT_PUZZLES:-0} == 1 ]]; then
+        bash "$here/puzzles.sh" "$engine"
+    fi
 )
 python3 -B "$here/pack.py" "$cache" "$engine/out" "$work" "${@:3}"

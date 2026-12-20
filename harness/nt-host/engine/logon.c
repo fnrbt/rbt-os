@@ -16,13 +16,13 @@ static DECLSPEC_NORETURN void fail(const char *step)
     ExitProcess(error ? error : ERROR_GEN_FAILURE);
 }
 
-static void launch(PCWSTR image)
+static void launch(PCWSTR image, PWSTR command, PCWSTR directory)
 {
     STARTUPINFOW start = {0};
     PROCESS_INFORMATION child;
     start.cb = sizeof(start);
     start.lpDesktop = L"WinSta0\\Default";
-    if (!CreateProcessW(image, NULL, NULL, NULL, FALSE, 0, NULL, L"C:\\ReactOS\\System32", &start, &child)) {
+    if (!CreateProcessW(image, command, NULL, NULL, FALSE, 0, NULL, directory, &start, &child)) {
         DbgPrint("Desktop: %S launch failed: %lu status %08lx\n", image, GetLastError(), RtlGetLastNtStatus());
         return;
     }
@@ -100,11 +100,19 @@ void WINAPI DesktopMain(void)
     MSG msg;
     BOOL result;
     while ((result = GetMessageW(&msg, NULL, 0, 0)) > 0) {
-        if (msg.message == WM_KEYDOWN && msg.wParam >= VK_F5 && msg.wParam <= VK_F7) {
-            if (!(msg.lParam & (1L << 30)))
-                launch(msg.wParam == VK_F5 ? L"C:\\ReactOS\\System32\\winmine.exe" :
-                       msg.wParam == VK_F6 ? L"C:\\ReactOS\\System32\\calc.exe" :
-                                             L"C:\\ReactOS\\System32\\notepad.exe");
+        if (msg.message == WM_KEYDOWN && msg.wParam >= VK_F5 && msg.wParam <= VK_F9) {
+            static const PCWSTR apps[] = {
+                L"C:\\ReactOS\\System32\\winmine.exe",
+                L"C:\\ReactOS\\System32\\calc.exe",
+                L"C:\\ReactOS\\System32\\notepad.exe",
+                L"C:\\ReactOS\\System32\\fifteen.exe",
+                L"C:\\ReactOS\\System32\\notepad.exe",
+            };
+            if (!(msg.lParam & (1L << 30))) {
+                WCHAR notes[] = L"notepad.exe D:\\notes.txt";
+                launch(apps[msg.wParam - VK_F5], msg.wParam == VK_F9 ? notes : NULL,
+                       msg.wParam >= VK_F8 ? L"D:\\" : L"C:\\ReactOS\\System32");
+            }
             continue;
         }
         TranslateMessage(&msg);

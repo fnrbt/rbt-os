@@ -78,6 +78,9 @@ let private onBsp () = cpuIndex () = 0
 // contains incoming view slots and, only for owners, a pointer to a private
 // slot page. No heap refs cross proc boundaries.
 let private ownerSlots = pageBytes / 16<bytes>
+// The pager and host share this supervisor-only stop word on the BSP.
+// It belongs to one target lifetime, never to a reusable PID or user VA.
+let private stopOffset = 12<bytes>
 let private ownerOffset = 16<bytes>
 let private viewBase = 24<bytes>
 // The host and its caller retain separate leases to this cell. Only a
@@ -112,6 +115,8 @@ let private liveCell (target: Target) =
     if cell <> kptrNull && kRdPtr cell 0<bytes> <> kptrNull then cell else kptrNull
 
 let internal activeRoot (target: Target) = kRdPtr target.Cell activeOffset
+let internal stopTarget (target: Target) = kWr32 target.Cell stopOffset 1
+let internal stopped (target: Target) = kRd32 target.Cell stopOffset <> 0
 
 let internal selectRoot owner child =
     let cell = liveCell owner
@@ -144,7 +149,27 @@ let private frameSlot (offset: int<bytes>) = ((offset % chunkSpan) / pageBytes) 
 let private frameAt state offset = kRdPtr (kRdPtr state (chunkSlot offset)) (frameSlot offset)
 let private advance (va: UserVa) (offset: int<bytes>) = va + int64 offset * 1L<userva>
 
+// Charge each backing once, regardless of how many roots project it.
+// A live target owns its cell, an optional owner directory, and for each
+// section its header, frame vectors and data. Views live inside target cells.
+let internal ownership (target: Target) =
+    let cell = liveCell target
+    let mutable pages = 1
+    let mutable sections = 0
+    let mutable views = 0
+    if kRdPtr cell ownerOffset <> kptrNull then
+        pages <- pages + 1
+        for i = 0 to ownerSlots - 1 do
+            let state = kRdPtr (ownerSlot cell i) 0<bytes>
+            if state <> kptrNull then
+                let length = kRd32 state 0<bytes> * 1<bytes>
+                pages <- pages + 1 + (length + chunkSpan - 1<bytes>) / chunkSpan + length / pageBytes
+                sections <- sections + 1
+                views <- views + kRd32 state 4<bytes>
+    struct (pages, sections, views)
+
 let private freeBacking state =
+    let mutable freed = 0
     let mutable slot = 24<bytes>
     let mutable chunk = kRdPtr state slot
     while chunk <> kptrNull do
@@ -152,12 +177,15 @@ let private freeBacking state =
         let mutable frame = kRdPtr chunk offset
         while offset < pageBytes && frame <> kptrNull do
             pageFreeK frame
+            freed <- freed + 1
             offset <- offset + 8<bytes>
             if offset < pageBytes then frame <- kRdPtr chunk offset
         pageFreeK chunk
+        freed <- freed + 1
         slot <- slot + 8<bytes>
         chunk <- kRdPtr state slot
     pageFreeK state
+    freed + 1
 
 let create (owner: Target) (length: int<bytes>) allowOwnerWrite =
     if not (onBsp ()) || length <= 0<bytes> || length > maxSize || length % pageBytes <> 0<bytes> then None
@@ -190,7 +218,7 @@ let create (owner: Target) (length: int<bytes>) allowOwnerWrite =
                                 kWrPtr chunk slot frame
                                 allocated <- allocated + pageBytes
                     if not ok then
-                        freeBacking state
+                        freeBacking state |> ignore
                         None
                     else
                         let slot = ownerSlot cell i
@@ -243,13 +271,15 @@ let private closeSlot slot =
     freeBacking state
 
 let private retireCell cell =
+    let mutable freed = 0
     if kRdPtr cell 0<bytes> <> kptrNull then
         let owners = kRdPtr cell ownerOffset
         if owners <> kptrNull then
             for i in 0 .. ownerSlots - 1 do
                 let slot = ownerSlot cell i
-                if kRdPtr slot 0<bytes> <> kptrNull then closeSlot slot
+                if kRdPtr slot 0<bytes> <> kptrNull then freed <- freed + closeSlot slot
             pageFreeK owners
+            freed <- freed + 1
             kWrPtr cell ownerOffset kptrNull
         for i in 0 .. viewSlots - 1 do
             let view = viewSlot cell i
@@ -260,22 +290,29 @@ let private retireCell cell =
                 removeView link view
         kWrPtr cell 0<bytes> kptrNull
         kWrPtr cell activeOffset kptrNull
+    freed
 
 // Quiesce before destroying the page tables, regardless of who holds leases.
 let retireTarget (target: Target) =
     if not (onBsp ()) then kernelPanic "section target retire off BSP"
-    if target.Cell <> kptrNull then retireCell target.Cell
+    if target.Cell <> kptrNull then retireCell target.Cell |> ignore
 
-let releaseTarget (target: Target) =
+let internal releaseCounted (target: Target) =
     if not (onBsp ()) then kernelPanic "section target release off BSP"
     let cell = target.Cell
-    if cell <> kptrNull then
+    if cell = kptrNull then 0
+    else
         target.Cell <- kptrNull
         let refs = kRd32 cell 8<bytes> - 1
         if refs = 0 then
-            retireCell cell
+            let freed = retireCell cell
             pageFreeK cell
-        else kWr32 cell 8<bytes> refs
+            freed + 1
+        else
+            kWr32 cell 8<bytes> refs
+            0
+
+let releaseTarget target = releaseCounted target |> ignore
 
 let private fits (total: int<bytes>) (offset: int<bytes>) (length: int<bytes>) =
     offset >= 0<bytes> && length > 0<bytes> && offset <= total - length
@@ -401,5 +438,5 @@ let unmap section (target: Target) (va: UserVa) =
 let revoke section =
     if not (onBsp ()) || sectionState section = kptrNull then false
     else
-        closeSlot (ownerSlot section.Owner.Cell section.Slot)
+        closeSlot (ownerSlot section.Owner.Cell section.Slot) |> ignore
         true

@@ -285,16 +285,35 @@ let private umNativeOutput (shared: KPtr) (arg: int64) =
     else putcSerial (int (arg &&& 0xFFL))
 
 // A borrowed leaf or subtree belongs to the issuing address space.
-let rec umFreeUserTable (table: KPtr) (level: int) =
+let rec private releaseUserPages (table: KPtr) (level: int) =
+    let mutable freed = 0
     for i in 0 .. 511 do
         let entry = kRd64 table ((i * 8) * 1<bytes>)
         if entry &&& (umLoan ||| 5L) = 5L then
             let child = kvaOfPaddr (paddrOf (entry &&& umPageAddressMask))
             if level > 1 then
                 if entry &&& 0x80L <> 0L then kernelPanic "ring-3 large page ownership"
-                umFreeUserTable child (level - 1)
-            else pageFreeK child
+                freed <- freed + releaseUserPages child (level - 1)
+            else
+                pageFreeK child
+                freed <- freed + 1
     pageFreeK table
+    freed + 1
+
+let umFreeUserTable table level = releaseUserPages table level |> ignore
+
+// A subordinate root borrows whole executive tables as well as image
+// leaves. Never charge them again, or descend through a borrowed PDE.
+let rec private ntOwnedPages table level =
+    let mutable total = 1
+    for i = 0 to 511 do
+        let entry = kRd64 table (i * 8<bytes>)
+        if entry &&& (umLoan ||| 5L) = 5L then
+            if level > 1 then
+                let child = kvaOfPaddr (paddrOf (entry &&& umPageAddressMask))
+                total <- total + ntOwnedPages child (level - 1)
+            else total <- total + 1
+    total
 
 let private ntChangePage root va protection =
     let slot = umLeafSlot root va
@@ -631,12 +650,17 @@ let private umResumeWithTls (gate: Ring3Gate) state (teb: UserVa) (fs: UserVa) r
 let private umResumeRing3 gate state hasTeb remaining =
     umResumeWithTls gate state (if hasTeb then NtSession.teb else 0L<userva>) 0L<userva> remaining
 
+// Outside the guest exit range and the fault/invalid-exit statuses.
+let private pagerStopped = 513
+
 let rec umNativeHostLoop (h: UmHost) =
     let mutable child = 0<pid>
     let mutable completion = 0L<recvendpoint>
     let native = match h.Slots with Some slots -> slots.Native | None -> None
     let hasTeb = Option.isSome native
-    let fs = match h.Slots with Some { Pager = true } -> umExchangeVa | _ -> 0L<userva>
+    let pager = match h.Slots with Some { Pager = true; Sections = owner } -> owner | _ -> None
+    let fs = if Option.isSome pager then umExchangeVa else 0L<userva>
+    let stopped () = match pager with Some target -> UmSection.stopped target | None -> false
     let mutable gs = if hasTeb then NtSession.teb else fs
     let mutable resolving = false
     let csr = match native with Some view when view.Upstream -> Some (NtCsrEndpoint.create ()) | _ -> None
@@ -673,7 +697,14 @@ let rec umNativeHostLoop (h: UmHost) =
             // Do not let the one-shot expire in kernel mode before IRET enters ring 3.
             let wasEnabled = irqSaveDisable ()
             let remaining = deadline - cycles ()
-            if remaining <= 0L<tsc> then
+            // The owner can stop a running engine between timer slices, or
+            // wake it by closing the reply lane while a syscall is blocked.
+            if stopped () then
+                irqRestore wasEnabled
+                status <- pagerStopped
+                finished <- true
+                doneTurn <- true
+            elif remaining <= 0L<tsc> then
                 irqRestore wasEnabled
                 doneTurn <- true
             else
@@ -800,7 +831,7 @@ let rec umNativeHostLoop (h: UmHost) =
                 elif reason = 3 && kRd64 h.State umNativeFaultOff = 14L && not resolving &&
                      (let action = retryPage h
                       resolving <- action = 2
-                      action <> 0) then
+                      action <> 0 || stopped ()) then
                     doneTurn <- true
                 elif reason = 3 && kRd64 h.State umNativeFaultOff = 13L &&
                      (match native with Some v -> v.Upstream | None -> false) && ntDebugPrint h then ()
@@ -835,12 +866,14 @@ let rec umNativeHostLoop (h: UmHost) =
     | None -> ()
     match h.Slots with
     | Some { Sections = Some target } ->
-        UmSection.retireTarget target
+        // A pager retains the issuer's lease and reaps the whole root
+        // family only after this exact host generation has retired.
+        if Option.isNone pager then UmSection.retireTarget target
         UmSection.releaseTarget target
     | _ -> ()
     if h.WorkerImage <> kptrNull then umFreeImage h.WorkerImage workerElfLen
     if h.OwnsRoot || kRd64 h.State 1240<bytes> = 1L then
-        umFreeUserTable h.Root 4
+        if Option.isNone pager then umFreeUserTable h.Root 4
         pageFreeK h.State
     else
         // The latency observer still holds this baseline host's pages.
@@ -1740,9 +1773,39 @@ let private engineChild directory sharedData (image: LoadedImage) token =
             None
 
 let private retireEngineSpace (space: EngineSpace) =
-    UmSection.retireTarget space.Views
-    UmSection.releaseTarget space.Views
-    umFreeUserTable space.Tables 4
+    let freed = UmSection.releaseCounted space.Views
+    freed + releaseUserPages space.Tables 4
+
+// Count this generation, not a global free-page delta affected by its
+// live peer. Revoke all projections while their destination roots exist.
+// Immutable image frames and the worker's persistent disk are not charged.
+let private reapEngine mode host window root target (spaces: EngineSpace option[]) forced =
+    let struct (backing, sections, views) = UmSection.ownership target
+    let mutable privatePages = ntOwnedPages root 4
+    let mutable roots = 1
+    let mutable released = UmSection.releaseCounted target
+    for space in spaces do
+        match space with
+        | Some child ->
+            roots <- roots + 1
+            privatePages <- privatePages + ntOwnedPages child.Tables 4
+            released <- released + retireEngineSpace child
+        | None -> ()
+    released <- released + releaseUserPages root 4
+    // Each child owns one view target cell but no section directory.
+    let charged = privatePages + backing + roots - 1
+    putS "[PAGER] reap mode="; putd mode; putS " host="; putd (int (int64 host >>> 32))
+    putS " forced="; putd (if forced then 1 else 0)
+    putS " roots="; putd roots; putS " private="; putd privatePages
+    putS " sections="; putd sections; putS " views="; putd views
+    putS " backing="; putd backing; putS " released="; putd released
+    putS " host-pages="; putd window; nl ()
+    released = charged
+
+let private interrupted (screen: DesktopScreen option) =
+    match screen with
+    | Some display -> display.Exit = ForceRestart || display.Exit = DisplayLost
+    | None -> false
 
 // The decoded template is sorted and remains owned by the composer until
 // all roots retire. Sparse PE gaps never acquire a synthetic zero page.
@@ -1939,7 +2002,7 @@ let private serveEngine root target requests replies mode (peer: UmCall option) 
             else
                 match spaces.[index] with
                 | Some space ->
-                    retireEngineSpace space
+                    retireEngineSpace space |> ignore
                     spaces.[index] <- None
                     true
                 | None -> false
@@ -1982,9 +2045,13 @@ let private serveEngine root target requests replies mode (peer: UmCall option) 
                 remaining <- remaining + pages
                 true
             | _ -> false
+    let calls = endpointRecvEvent requests
+    let events = match screen with Some display -> desktopRequests display calls | None -> calls
     while serving do
-        let word = syncUntil (endpointRecvEvent requests) (deadlineInMs 10000L<ms>)
-        if word = ENDPOINT_CLOSED then serving <- false
+        let watch = joined && not complete && (match screen with Some display -> desktopWatching display | None -> false)
+        let word = syncUntil (if watch then events else calls) (deadlineInMs 10000L<ms>)
+        if word = desktopInputReady then serving <- not (interrupted screen)
+        elif word = ENDPOINT_CLOSED then serving <- false
         elif word < 0 then
             ok <- false
             serving <- false
@@ -2000,7 +2067,8 @@ let private serveEngine root target requests replies mode (peer: UmCall option) 
                     elif word = 0x39000002 then int (nowMs () - epoch) &&& 0x3fffffff
                     else desktopPoll display
                 | None -> if word = 0x39000001 then 0 else -1
-            if response < 0 || endpointTrySend replies response <> 1 then
+            if interrupted screen then serving <- false
+            elif response < 0 || endpointTrySend replies response <> 1 then
                 ok <- false
                 serving <- false
         elif pending < 0 && expected = 0 && not complete && (word >>> 24 = 0x3d || word >>> 24 = 0x37) then
@@ -2021,7 +2089,7 @@ let private serveEngine root target requests replies mode (peer: UmCall option) 
     if imageFaults > 0 then
         putS "[PAGER] image mode="; putd mode
         putS " faults="; putd imageFaults; putS " unmaps="; putd imageCloses; nl ()
-    ok && complete && joined && pending < 0 && expected = 0
+    ok && joined && (interrupted screen || (complete && pending < 0 && expected = 0))
 
 // One connection, one bounded data grant. The wire carries page ordinals
 // within that grant, never physical addresses. No executable authority.
@@ -2169,20 +2237,33 @@ let private pageInstance gate image mode peer (grants: int<bytes>[] option) scre
                     let port : UmCall = { Send = tx; Receive = rx }
                     let job = launchBound gate image instance mode false (Some port) None gpuNoPort target true
                     launched <- true
-                    if int64 job.Host <> 0L then
+                    if int64 job.Host = 0L then UmSection.releaseTarget t
+                    else
+                        // Sample the scheduler-owned heap/stack before the
+                        // first call. Retirement is fenced by joinInstance,
+                        // not inferred from a later lookup of this PID.
+                        let window = if mode >= 10 then rtProcWindowPages job.Host else 0
                         let spaces = Array.create (if mode >= 10 then 8 else 0) None
                         let protocol =
                             match section with
                             | Some pages -> servePages t pages requests replies mode frames peer
                             | None -> serveEngine instance.Root t requests replies mode peer screen image spaces disk diskPage
+                        let forced = interrupted screen
+                        if forced || not protocol then UmSection.stopTarget t
                         endpointCloseSend replies |> ignore
                         endpointCloseRecv requests |> ignore
-                        let retired = joinInstance job (if mode = 0 || mode = 4 || mode >= 8 then 0 else 270)
-                        for space in spaces do Option.iter retireEngineSpace space
-                        ok <- protocol && retired
+                        let expect = if forced then pagerStopped elif mode = 0 || mode = 4 || mode >= 8 then 0 else 270
+                        let retired = joinInstance job expect
+                        let reclaimed =
+                            if mode >= 10 then reapEngine mode job.Host window instance.Root t spaces forced
+                            else
+                                UmSection.releaseTarget t
+                                umFreeUserTable instance.Root 4
+                                true
+                        ok <- protocol && retired && reclaimed
                 endpointRevoke qc |> ignore
                 endpointRevoke rc |> ignore
-            UmSection.releaseTarget t
+            if not launched then UmSection.releaseTarget t
         | None -> ()
         if not launched then umFreeUserTable instance.Root 4
         ok
@@ -2194,48 +2275,98 @@ let private runPageWorker gate image mode peer grants port disk =
         else RawSurface.openClient port 800 600
     match screen with
     | None ->
-        not (gpuPortAvailable port) && pageInstance gate image mode (Some peer) grants None disk
+        not (gpuPortAvailable port) && pageInstance gate image mode peer grants None disk
     | Some client ->
-        let display = desktopScreen client
-        let mutable ok = pageInstance gate image mode (Some peer) grants (Some display) disk
-        while ok && display.Restart do
-            // Recreate the user root, retaining this worker's GPU and disk.
-            display.Restart <- false
-            putS "[PAGER] retired desktop mode="; putd mode; nl ()
-            ok <- RawSurface.reset client && pageInstance gate image mode None grants (Some display) disk
-        RawSurface.retire client
+        let mutable next = peer
+        let mutable running = true
+        let mutable ok = true
+        while running do
+            let display = desktopScreen client
+            ok <- pageInstance gate image mode next grants (Some display) disk
+            let restart = ok && (display.Exit = ForceRestart || display.Exit = GracefulRestart)
+            let snapshots = RawSurface.snapshotPages client
+            if restart then
+                // Retain the supervisor's bound GPU lane and disk, but no
+                // old input, surface, snapshot buffers or peer rendezvous.
+                next <- None
+                ok <- RawSurface.reset client
+                if ok then putS "[PAGER] retired desktop mode="; putd mode; nl ()
+            if not (restart && ok) then RawSurface.retire client
+            let remaining = RawSurface.snapshotPages client
+            putS "[PAGER] snapshots mode="; putd mode; putS " pages="; putd snapshots
+            putS " held="; putd remaining; nl ()
+            ok <- ok && remaining = 0
+            running <- restart && ok
         ok
 
 // The workers share only the immutable image, not their disk providers.
-let private pageWorker (gate, image, mode, peer, result, grants, port, diskGrant: HvDiskGrant option) =
-    let ok =
-        match diskGrant with
-        | None -> runPageWorker gate image mode peer grants port (desktopEnvironment None None)
-        | Some grant ->
-            bufCapStrict ()
-            match hvDiskOpen grant with
-            | None ->
-                gpuClosePort port
-                false
-            | Some lease ->
-                let diskPort = hvDiskForChild lease
-                let stage =
-                    if hvDiskCapacity diskPort = engineDiskSectors + engineHiveSectors then bufAllocTry (int HV_DISK_SECTOR)
-                    else 0
-                let buffer = if stage <> 0 then bufAddrPtr stage else kptrNull
-                let ran =
-                    if buffer = kptrNull then
-                        gpuClosePort port
-                        false
-                    else
-                        let disk = desktopBlockSlice diskPort 0L engineDiskSectors
-                        let hive = desktopBlockSlice diskPort engineDiskSectors engineHiveSectors
-                        let env = desktopDiskBind (desktopEnvironment disk hive) stage
-                        runPageWorker gate image mode peer grants port env
-                let closed = hvDiskClose lease
-                if stage <> 0 then bufRelease stage
-                ran && closed
+let private runDesktop gate image mode peer grants port (diskGrant: HvDiskGrant option) =
+    match diskGrant with
+    | None -> runPageWorker gate image mode peer grants port (desktopEnvironment None None)
+    | Some grant ->
+        bufCapStrict ()
+        match hvDiskOpen grant with
+        | None ->
+            gpuClosePort port
+            false
+        | Some lease ->
+            let diskPort = hvDiskForChild lease
+            let stage =
+                if hvDiskCapacity diskPort = engineDiskSectors + engineHiveSectors then bufAllocTry (int HV_DISK_SECTOR)
+                else 0
+            let buffer = if stage <> 0 then bufAddrPtr stage else kptrNull
+            let ran =
+                if buffer = kptrNull then
+                    gpuClosePort port
+                    false
+                else
+                    let disk = desktopBlockSlice diskPort 0L engineDiskSectors
+                    let hive = desktopBlockSlice diskPort engineDiskSectors engineHiveSectors
+                    let env = desktopDiskBind (desktopEnvironment disk hive) stage
+                    runPageWorker gate image mode peer grants port env
+            let closed = hvDiskClose lease
+            if stage <> 0 then bufRelease stage
+            ran && closed
+
+let private pageWorker (gate, image, mode, peer, result, grants, port, diskGrant) =
+    let ok = runDesktop gate image mode (Some peer) grants port diskGrant
     endpointTrySend result (if ok then mode else 0) |> ignore
+
+// An installation holds frozen boot media, not an already running engine.
+// Decode only in the new worker's heap. No global device lookup, pairing
+// barrier, or privilege to transfer the display escapes to the desktop.
+let private desktopWorker (gate, media, port, mode, disk) =
+    bufCapStrict ()
+    let mutable ok = false
+    if bufFrozenTake media then
+        let scratch = umTryNewPage ()
+        if scratch <> kptrNull then
+            let loaded = ntLoadPages true true media (bufFrozenLength media * 1<bytes>) scratch
+            pageFreeK scratch
+            bufFrozenRelease media
+            match loaded with
+            | Some (struct (image, grants)) ->
+                ok <- runDesktop gate image mode None grants port disk
+                releaseImage image
+            | None -> gpuClosePort port
+        else
+            bufFrozenRelease media
+            gpuClosePort port
+    else gpuClosePort port
+    if ok then putS "[PAGER] desktop released mode=" else putS "[PAGER] desktop failed mode="
+    putd mode; nl ()
+
+let umLaunchDesktop gate media port mode disk =
+    if (mode <> 10 && mode <> 11) || not (gpuPortAvailable port) || media = noFrozenBuf then 0L<procidentity>
+    else
+        let wire child =
+            let display = gpuBindPort port child
+            if gpuPortAvailable display && bufFrozenShare media child then Some (gate, media, display, mode, disk)
+            else None
+        let abort child =
+            bufFrozenReclaim media child
+            endpointAbort child
+        spawnWithWiring "nt-desktop" 0 (heapSize 2097152L<bytes>) 131072L<bytes> wire desktopWorker abort
 
 let private pagePair gate image profile grants displayA displayB (disks: HvBootDisks) =
     let struct (ab, a, b) = endpointCreate 4
@@ -2363,19 +2494,6 @@ let private ntCallbackModules gate media size scratch =
                     a && b
             releaseImage kernel
             ok
-
-// Count only owned tables and non-loaned leaves. The image template,
-// including initial writable data, is retained once by the composer.
-let rec private ntOwnedPages table level =
-    let mutable total = 1
-    for i = 0 to 511 do
-        let entry = kRd64 table (i * 8<bytes>)
-        if entry &&& 5L = 5L then
-            if level > 1 then
-                let child = kvaOfPaddr (paddrOf (entry &&& umPageAddressMask))
-                total <- total + ntOwnedPages child (level - 1)
-            elif entry &&& umLoan = 0L then total <- total + 1
-    total
 
 let private ntTwinModules gate media size scratch =
     match ntDecodePages true false media 0<bytes> size scratch with
